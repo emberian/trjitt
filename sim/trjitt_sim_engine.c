@@ -1230,6 +1230,45 @@ TRJITT_SIM_API int trjitt_sim_snapshot_get_account(const TrjittSimSnapshot *s,
     return 0;
 }
 
+TRJITT_SIM_API void trjitt_sim_snapshot_find_accounts(const TrjittSimSnapshot *s,
+                                                      const uint8_t *const *pubkeys, size_t n,
+                                                      TrjittSimAccountRef *out) {
+    enum { GROUP = 32 };
+    const SimPkIndex *ix = s ? s->pk_index : NULL;
+    for (size_t at = 0U; at < n; at += GROUP) {
+        const size_t m = (n - at < GROUP) ? n - at : GROUP;
+        uint32_t slot[GROUP], idx[GROUP];
+        for (size_t k = 0U; k < m && ix; k++) {
+            slot[k] = (uint32_t)sim_hash_pubkey(pubkeys[at + k]) & (ix->cap - 1U);
+            __builtin_prefetch(&ix->slots[slot[k]]);
+        }
+        for (size_t k = 0U; k < m && ix; k++) {
+            idx[k] = ix->slots[slot[k]];
+            if (idx[k] != UINT32_MAX) __builtin_prefetch(&s->accounts[idx[k]]);
+        }
+        for (size_t k = 0U; k < m && ix; k++) {
+            if (idx[k] == UINT32_MAX) continue;
+            const char *r = (const char *)s->accounts[idx[k]];
+            __builtin_prefetch(r); __builtin_prefetch(r + 64); __builtin_prefetch(r + 128); __builtin_prefetch(r + 256);
+        }
+        for (size_t k = 0U; k < m; k++) {
+            TrjittSimAccountRef *o = &out[at + k];
+            const SimAcctRec *a = NULL;
+            while (ix && idx[k] != UINT32_MAX) {
+                a = s->accounts[idx[k]];
+                if (memcmp(a->pubkey, pubkeys[at + k], 32U) == 0) break;
+                a = NULL;
+                slot[k] = (slot[k] + 1U) & (ix->cap - 1U);
+                idx[k] = ix->slots[slot[k]];
+            }
+            if (!a) { memset(o, 0, sizeof(*o)); continue; }
+            o->owner = a->owner; o->data = a->data;
+            o->lamports = a->lamports; o->data_len = a->data_len; o->rent_epoch = a->rent_epoch;
+            o->executable = a->executable;
+        }
+    }
+}
+
 /* ============================================================================
  * 3. Live Mainnet Fixture Loader (`285.bin`, `fee.bin`, `tx40.bin`, `tx49.bin`, etc.)
  * ============================================================================ */

@@ -17,6 +17,7 @@
 #define FX_A_IMM 1U             /* operand a is the constant `imm` (the node id `a` is 0) */
 #define FX_B_IMM 2U             /* operand b is the constant `imm` */
 #define FX_LOAD_LAMPORTS 0xFFFFFFF8U /* `x` of a LOAD of an account's lamports */
+#define FX_LOAD_KEY      0xFFFFFFC0U /* `x` of a LOAD of an account's address (32 bytes from here) */
 
 typedef struct FxNode {
     uint8_t  op;                /* TRJITT_FX_* */
@@ -87,6 +88,14 @@ typedef struct FxRawPath {
     uint32_t        n_sums;
     const TrjittSimdProgram *const *ro;     /* programs whose read-only data ROLOAD nodes read (`x` indexes it) */
     uint32_t        n_ro;
+    const struct FxPda *pda;     /* program-address queries on parameters */
+    const uint32_t *pda_uses;   /* how often the path searched for each (0 for a FX_PDA_CREATE) */
+    uint32_t        n_pda;
+    const struct FxIdent *ident; /* of own accounts `touched` says a sliced frame saw */
+    uint32_t        n_ident;
+    const uint8_t  *touched;    /* per account: 1 its final image is what `res`, `ident` and the sinks say,
+                                   0 it ends as it began */
+    const uint8_t  *lam_ident;  /* per account: its lamports end as they began */
     const TrjittSimResult *res; /* post images of the requested accounts */
     /* statistics */
     uint64_t        insns, tainted_insns, native_frames, sliced_frames;
@@ -100,7 +109,9 @@ typedef struct FxHotSet {
     const uint8_t (*keys)[32];
 } FxHotSet;
 
-FxSlicer *fx_slicer_new(const TrjittSimSnapshot *snap, const FxHotSet *hot);
+FxSlicer *fx_slicer_new(const TrjittSimSnapshot *snap);
+int       fx_slicer_set_hot(FxSlicer *s, const FxHotSet *hot);     /* `hot->keys` is borrowed */
+int       fx_slicer_bind(FxSlicer *s, const TrjittSimSnapshot *snap);
 void      fx_slicer_free(FxSlicer *s);
 TrjittSimWorker *fx_slicer_worker(FxSlicer *s);
 /* Certified intrinsics of the snapshot's programs (`pool_fission.c`). */
@@ -109,13 +120,76 @@ void      fx_slicer_set_intrinsics(FxSlicer *s, const struct TrjittFissionIntrin
 /* Instruction-data bytes that are parameters: a LOAD node with `a == FX_PARAM_ACCT` reads
  * `aux` bytes at `x & 0xFFF` of the data of top-level instruction `x >> 12`. */
 #define FX_PARAM_ACCT 127U
+#define FX_IX_PARAM_BYTES 4095U         /* longest instruction data that may hold parameters */
+/* Bytes a program-address query (`FxPda`) of the path answers with: a LOAD node with
+ * `a == FX_PDA_ACCT` reads at `x & 63` of answer `x >> 6` (the address, then the bump at 32). */
+#define FX_PDA_ACCT   126U
+
+/* What else of a transaction is a parameter. A family is a set of transactions of one structure;
+ * what differs between its members is symbolic while one of them is sliced: the address of an
+ * account, and, of an account only that transaction names, its lamports and bytes of its data. */
+typedef struct FxSymAcct {
+    uint8_t        key;         /* the address differs */
+    uint8_t        lam;         /* the lamports differ (own accounts only) */
+    uint8_t        pad[2];
+    uint32_t       dlen;
+    const uint8_t *dmask;       /* per data byte: it differs (own accounts only; NULL: none does) */
+} FxSymAcct;
+typedef struct FxSym {
+    const uint8_t *const *pmask;    /* per top-level instruction: which data bytes are parameters (or NULL) */
+    const FxSymAcct      *acct;     /* per account of the transaction (or NULL: none has a symbolic part) */
+} FxSym;
+
+/* A program-address derivation whose seeds are parameters. `e[k]` is the shadow entry of byte `k`
+ * of the seeds followed by the program address (0: the byte is `lit[k]`). A member takes the path
+ * only if its own derivation succeeds and, where `expect` is set, gives the address `xe`/`xlit`. */
+#define FX_PDA_FIND   1U        /* sol_try_find_program_address: the bump is searched */
+#define FX_PDA_CREATE 2U        /* the seeds as they are */
+#define FX_PDA_BYTES  288U      /* of seeds */
+#define FX_MAX_PDA    24U       /* per path */
+typedef struct FxPda {
+    uint8_t  kind, bump, expect, pad;
+    uint32_t n;                 /* seed bytes */
+    uint32_t e[FX_PDA_BYTES + 32U];
+    uint8_t  lit[FX_PDA_BYTES + 32U];
+    uint32_t xe[32];
+    uint8_t  xlit[32];
+} FxPda;
+
+/* Bytes of one of the transaction's own accounts that end as they began. */
+typedef struct FxIdent { uint32_t acct, off, len; } FxIdent;
+
+/* Shadow entries, as `FxPda` holds them (`pool_fission_slice.c`): bit 31 set, the account's index
+ * in bits 24..30, and an offset: into its data, or FX_KEY_OFF + k / FX_LAM_OFF + k. */
+#define FX_KEY_OFF 0xFFFFC0U
+#define FX_LAM_OFF 0xFFFFF8U
+static inline uint32_t fx_off_to_x(uint32_t off) { return off >= FX_KEY_OFF ? (off | 0xFF000000U) : off; }
+static inline uint32_t fx_x_to_off(uint32_t x)   { return x & 0xFFFFFFU; }
 
 /* Run `tx` on the snapshot with `state` laid over it, recording the path it takes as a function of
- * the shared accounts' bytes and, where `pmask[ix][byte]` is set, of its instruction data (`pmask`
- * or any `pmask[ix]` may be NULL). `req`/`n_req` are the accounts whose post images are wanted. */
+ * the shared accounts' bytes and of what `sym` names. `req`/`n_req` are the accounts whose post
+ * images are wanted. */
 int fx_slice_tx(FxSlicer *s, const TrjittSimTx *tx, const TrjittSimOptions *opts,
                 const TrjittSimAccountUpdate *state, size_t n_state,
-                const uint8_t (*req)[32], uint32_t n_req, const uint8_t *const *pmask, FxRawPath *out);
+                const uint8_t (*req)[32], uint32_t n_req, const FxSym *sym, FxRawPath *out);
+
+/* `SHA-256(msg, bump if not NULL, program, "ProgramDerivedAddress")` into `out`; 1 when that is an
+ * address (not a curve point). (`pool_fission_pda.c`) */
+int       fx_pda_derive(const uint8_t *msg, uint32_t n, const uint8_t *bump, const uint8_t program[32], uint8_t out[32]);
+
+/* One member's derivation: `n` seed bytes at `msg`, under `program`. FX_PDA_FIND searches the bump.
+ * `want`, when not NULL, is the address the path needs. `ok` is set when the derivation succeeds
+ * and gives it; then `bump` is what a search finds and `addr` the address. */
+typedef struct FxPdaJob {
+    const uint8_t *msg, *program, *want;
+    uint32_t n;
+    uint8_t  kind, bump, ok, pad;
+    uint8_t  addr[32];
+} FxPdaJob;
+typedef struct FxPdaSolver FxPdaSolver;
+FxPdaSolver *fx_pda_solver_new(void);
+void         fx_pda_solver_free(FxPdaSolver *z);
+int          fx_pda_solve(FxPdaSolver *z, FxPdaJob *jobs, size_t n);     /* 0, or -1 without memory */
 
 void      fx_slicer_set_summarize(FxSlicer *s, uint32_t guards);
 
@@ -127,6 +201,12 @@ int fx_call_replay(const FxCall *c, const uint64_t reg[5], const uint64_t *in,
 
 /* Exact value of one operation (shared by the slicer's checks, constant folding and both tape
  * evaluators). Division by zero yields 0: a guard on the divisor precedes every division. */
+static inline uint64_t fx_cmp8(uint64_t a, uint64_t b) {
+    const uint64_t x = a ^ b;
+    if (!x) return 0ULL;
+    const uint32_t s = (uint32_t)__builtin_ctzll(x) & 56U;
+    return (uint64_t)((int64_t)((a >> s) & 0xFFULL) - (int64_t)((b >> s) & 0xFFULL));
+}
 static inline uint64_t fx_eval_op(uint8_t op, uint64_t a, uint64_t b) {
     switch (op) {
         case TRJITT_FX_ADD:    return a + b;
@@ -162,6 +242,7 @@ static inline uint64_t fx_eval_op(uint8_t op, uint64_t a, uint64_t b) {
         case TRJITT_FX_LTS:    return (int64_t)a < (int64_t)b;
         case TRJITT_FX_LES:    return (int64_t)a <= (int64_t)b;
         case TRJITT_FX_SET:    return (a & b) != 0ULL;
+        case TRJITT_FX_CMP8:   return fx_cmp8(a, b);
         case TRJITT_FX_NEG:    return 0ULL - a;
         case TRJITT_FX_ZEXT32: return (uint64_t)(uint32_t)a;
         case TRJITT_FX_SEXT32: return (uint64_t)(int64_t)(int32_t)(uint32_t)a;
@@ -176,7 +257,7 @@ static inline int fx_op_is_unary(uint8_t op) {
     return op >= TRJITT_FX_NEG && op <= TRJITT_FX_BSWAP64;
 }
 static inline int fx_op_is_binary(uint8_t op) {
-    return op >= TRJITT_FX_ADD && op <= TRJITT_FX_SET;
+    return (op >= TRJITT_FX_ADD && op <= TRJITT_FX_SET) || op == TRJITT_FX_CMP8;
 }
 
 /* 128-bit quotient and remainder (`out` = quotient low, high, remainder low, high). The divisor is
@@ -187,5 +268,58 @@ static inline void fx_udivmod128(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, ui
     out[0] = (uint64_t)q; out[1] = (uint64_t)(q >> 64);
     out[2] = (uint64_t)r; out[3] = (uint64_t)(r >> 64);
 }
+
+/* ---- native code (`pool_fission_jit.c`) ----------------------------------------------------- */
+
+/* What a call exchanges with its callee: registers r1..r5 and the recorded input cells in, r0 and
+ * the output cells out. */
+typedef struct FxCallBlk { uint64_t reg[5], in[FX_CALL_MAX_IN], out[FX_CALL_MAX_OUT], r0; } FxCallBlk;
+/* Runs a callee on `blk`. Returns the instructions it executed, or a negative number when the run
+ * leaves what was recorded (or what the native code covers). */
+typedef int64_t (*FxCalleeFn)(FxCallBlk *blk);
+/* How a tape makes a call: `ctx` is the call site's. */
+typedef int64_t (*FxCallFn)(void *ctx, FxCallBlk *blk);
+
+/* A call as a tape's operations name it (`imm` of a CALLF). */
+typedef struct FxTapeCall {
+    void     *ctx;
+    uint32_t  n_in, n_out;
+    uint16_t  reg[5], in[FX_CALL_MAX_IN];
+} FxTapeCall;
+
+#define FX_TAPE_REDUCE 0U       /* LOAD reads `aux` bytes at `imm` of `mem` and leaves them at `out[d]`; STOREs go to `mem` */
+#define FX_TAPE_POST   1U       /* LOAD reads word `d` of `mem`; OUT writes word `imm` of `out` */
+
+/* Runs a tape. Returns 1 when every guard held (its STOREs are applied), else 0 (none is). */
+typedef int64_t (*FxTapeFn)(void *mem, const uint64_t *params, uint64_t *out);
+
+typedef struct FxTapeX {
+    uint32_t               kind;
+    uint32_t               n_params, n_consts, n_ops;   /* values are numbered in that order */
+    const TrjittFissionOp *ops;
+    const uint64_t        *consts;
+    FxTapeCall            *calls;
+    uint32_t               n_calls;
+    FxCallFn               call;
+    const TrjittSimdProgram *const *ro;
+    FxTapeFn               fn;          /* its native code, or NULL */
+    uint32_t               runs;        /* interpreted runs so far: when to compile */
+    const uint16_t        *takes;       /* pre and post tapes: which of the path's own words each parameter is */
+} FxTapeX;
+
+typedef struct FxCode FxCode;
+FxCode    *fx_code_new(void);           /* NULL where there is no code generator */
+void       fx_code_free(FxCode *c);
+void       fx_code_reset(FxCode *c);    /* forget all of it; none of it may be running */
+size_t     fx_code_bytes(const FxCode *c);
+/* NULL when the tape or the callee has something the generator does not cover. */
+FxTapeFn   fx_jit_tape(FxCode *c, const FxTapeX *t);
+/* `known[i]`: register r(i + 1) always holds `k->reg[i].val`. */
+FxCalleeFn fx_jit_callee(FxCode *c, const FxCall *k, const uint8_t known[5]);
+
+/* The interpreter of the same tapes; `v` has room for every value. */
+int64_t    fx_tape_run(const FxTapeX *t, void *mem, const uint64_t *params, uint64_t *out, uint64_t *v);
+/* Run it for the operation at which it is given up, or UINT32_MAX when it holds (and is applied). */
+uint32_t   fx_tape_where(const FxTapeX *t, void *mem, const uint64_t *params, uint64_t *out, uint64_t *v);
 
 #endif /* TRJITT_POOL_FISSION_INTERNAL_H */

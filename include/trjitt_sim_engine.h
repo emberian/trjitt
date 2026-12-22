@@ -473,6 +473,20 @@ int      trjitt_sim_snapshot_get_account(const TrjittSimSnapshot *snap,
                                          const uint8_t pubkey[32],
                                          TrjittSimAccountView *out_view);
 
+/* An account of the snapshot by reference: `owner` is NULL when the snapshot has none at that key. */
+typedef struct TrjittSimAccountRef {
+    const uint8_t *owner;       /* 32 bytes */
+    const uint8_t *data;
+    uint64_t       lamports, data_len, rent_epoch;
+    uint8_t        executable;
+} TrjittSimAccountRef;
+
+/* Look up `n` keys at once, overlapping their cache misses. The references live as long as the
+ * snapshot. */
+void     trjitt_sim_snapshot_find_accounts(const TrjittSimSnapshot *snap,
+                                           const uint8_t *const *pubkeys, size_t n,
+                                           TrjittSimAccountRef *out);
+
 /* Load a captured mainnet live transaction/quote fixture (`285.bin`, `fee.bin`, `tx40.bin`,
  * `tx49.bin`, `tx285.bin`, `tx356.bin`, `route296.bin`, `route302.bin` + ELF directory)
  * directly into a sealed `TrjittSimSnapshot` and populate `*out_tx` (with owned message storage

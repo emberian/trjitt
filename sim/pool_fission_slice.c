@@ -17,6 +17,7 @@
 #define _GNU_SOURCE
 #include "pool_fission_internal.h"
 
+#include <pthread.h>
 #include <stdio.h>
 
 #define FX_MM_STACK 0x200000000ULL
@@ -36,7 +37,7 @@
 #define FX_STACK_BYTES 262144U
 #define FX_HEAP_BYTES  262144U
 #define FX_IX_BYTES    1536U
-#define FX_LAM_OFF     0xFFFFF8U
+#define FX_MAX_IDENT   1024U
 
 /* syscall hashes (`sim/trjitt_sim_engine.c`) */
 #define SYS_LOG 0x207559bdU
@@ -71,8 +72,10 @@
 /* ---- shadow memory --------------------------------------------------------------------------- */
 
 /* entry: 0 = no dependence; bit 31 clear = byte (e & 7) of node (e >> 3); bit 31 set = byte
- * (e & 0xFFFFFF) of the shared account at index ((e >> 24) & 127) of the transaction's accounts,
- * as it was before the transaction (FX_LAM_OFF + k is byte k of its lamports). */
+ * (e & 0xFFFFFF) of the account at index ((e >> 24) & 127) of the transaction's accounts, as it was
+ * before the transaction (FX_LAM_OFF + k is byte k of its lamports, FX_KEY_OFF + k of its address):
+ * a shared account's, or a parameter (`FxSym`). FX_PARAM_ACCT and FX_PDA_ACCT stand for the
+ * instruction data and for the answers of program-address queries. */
 #define SH_NODE(n, k)   (((uint32_t)(n) << 3) | (uint32_t)(k))
 #define SH_SRC(h, off)  (0x80000000U | ((uint32_t)(h) << 24) | (uint32_t)(off))
 #define SH_IS_SRC(e)    (((e) >> 31) != 0U)
@@ -89,6 +92,7 @@ typedef struct FxShadow {
     uint32_t  src_len;
     uint32_t *touched;
     uint32_t  n_touched, cap_touched;
+    uint32_t  fixed;        /* an address: nothing may change it */
 } FxShadow;
 
 static int sh_reserve(FxShadow *s, uint32_t n) {
@@ -171,10 +175,14 @@ static void sh_free(FxShadow *s) { free(s->e); free(s->bits); free(s->touched); 
 typedef struct FxLam { uint32_t e[8]; uint64_t val; } FxLam;
 
 typedef struct FxAcct {
-    FxShadow data, lam;
+    FxShadow data, lam, key;
     uint64_t epoch;
     int32_t  hot;
+    uint32_t sym;           /* some part of it is a parameter */
 } FxAcct;
+
+/* An address as the engine sees it: bytes and where they come from. */
+typedef struct FxKey { uint32_t e[32]; uint8_t b[32]; } FxKey;
 
 typedef struct FxCandCell { uint64_t va; uint32_t width; uint32_t e[8]; uint64_t val; } FxCandCell;
 
@@ -258,10 +266,22 @@ struct FxSlicer {
     uint64_t insns, tainted, sliced_frames, native_frames, summarized;
     const TrjittSimTx *tx;
     const uint8_t *const *pmask;    /* per top-level instruction: its parameter bytes, or NULL */
+    const FxSymAcct *sym;           /* per account: which parts of it are parameters, or NULL */
+    FxPda    *pda;    uint32_t n_pda;
+    uint32_t  pda_uses[FX_MAX_PDA];
+    FxPda    *pda_cur;              /* the query of the syscall being delivered */
+    uint32_t  pda_live;
+    uint32_t  cmp_node, cmp_live;   /* the result of the `sol_memcmp_` being delivered */
+    FxIdent  *ident;  uint32_t n_ident;
+    uint8_t   touched[TRJITT_SIM_MAX_TX_ACCOUNTS], lam_ident[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    FxKey     signer[16];
     TrjittSimResult res;
 };
 
 static int fx_debug;         /* TRJITT_FISSION_DEBUG=1: say why a sliced frame halted or a path was given up */
+
+static pthread_once_t fx_debug_once = PTHREAD_ONCE_INIT;
+static void fx_debug_read(void) { const char *v = getenv("TRJITT_FISSION_DEBUG"); fx_debug = v ? atoi(v) : 0; }
 
 static inline void fx_bail(FxSlicer *S, uint32_t why) {
     if (!S->bail) {
@@ -360,7 +380,7 @@ static uint32_t fx_byte_of(const FxSlicer *S, uint32_t n, uint32_t k, uint32_t d
     switch (x->op) {
         case TRJITT_FX_LOAD:
             if (k >= x->aux) return 0U;
-            return SH_SRC(x->a, ((x->a != FX_PARAM_ACCT && x->x >= FX_LOAD_LAMPORTS) ? FX_LAM_OFF + (x->x - FX_LOAD_LAMPORTS) : x->x) + k);
+            return SH_SRC(x->a, fx_x_to_off(x->x) + k);
         case TRJITT_FX_SHR:
             if (!(x->fl & FX_B_IMM) || (x->imm & 7ULL) || x->imm > 56ULL) return FX_BYTE_UNKNOWN;
             return fx_byte_of(S, x->a, k + (uint32_t)(x->imm >> 3), depth + 1U);
@@ -423,7 +443,7 @@ static uint32_t fx_entries_node(FxSlicer *S, const uint32_t *e, uint32_t w, uint
             while (k + m < w && e[k + m] == SH_SRC(hot, off + m)) m++;
             m = (m >= 8U) ? 8U : (m >= 4U) ? 4U : (m >= 2U) ? 2U : 1U;
             const uint64_t pv = (val >> (8U * k)) & ((m == 8U) ? UINT64_MAX : ((1ULL << (8U * m)) - 1ULL));
-            piece = fx_load_node(S, hot, (hot != FX_PARAM_ACCT && off >= FX_LAM_OFF) ? FX_LOAD_LAMPORTS + (off - FX_LAM_OFF) : off, m, pv);
+            piece = fx_load_node(S, hot, fx_off_to_x(off), m, pv);
         } else {
             uint32_t n = e[k] >> 3, b0 = e[k] & 7U;
             if (n == FX_POISON) { fx_bail(S, TRJITT_FISSION_BAIL_POISON); return FX_POISON; }
@@ -666,6 +686,7 @@ static uint64_t fx_peek64(const FxFrame *F, uint64_t va) { uint8_t b[8]; fx_peek
 /* ---- where a guest address is shadowed ------------------------------------------------------------ */
 
 static FxAcct *fx_acct(FxSlicer *S, const TrjittSimFrameInfo *fi, uint32_t i);
+static void fx_conc_slices(FxSlicer *S, FxFrame *F, uint64_t arr, uint64_t cnt);
 
 /* The shadow holding guest byte `va` and its offset there; NULL when the byte has none. `*seg`
  * is how many bytes from `va` share that answer. */
@@ -682,7 +703,14 @@ static FxShadow *fx_resolve(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t *off,
             const TrjittSimFrameAcct *a = &fi->accts[lo - 1U];
             uint64_t rel = va - a->hdr_va;
             if (a->is_dup) { if (rel < 8ULL) { *seg = 8ULL - rel; return NULL; } }
-            else if (rel < 72ULL) { *seg = 72ULL - rel; return NULL; }
+            else if (rel < 72ULL) {
+                if (S->sym && S->sym[a->tx_index & (TRJITT_SIM_MAX_TX_ACCOUNTS - 1U)].key) {
+                    if (rel < 8ULL) { *seg = 8ULL - rel; return NULL; }
+                    if (rel < 40ULL) { *seg = 40ULL - rel; *off = (uint32_t)(rel - 8ULL); return &fx_acct(S, fi, lo - 1U)->key; }
+                }
+                *seg = 72ULL - rel;
+                return NULL;
+            }
             else if (rel < 80ULL) { *seg = 80ULL - rel; *off = (uint32_t)(rel - 72ULL); return &fx_acct(S, fi, lo - 1U)->lam; }
             else if (rel < 88ULL) { *seg = 88ULL - rel; return NULL; }
             else if (rel < 88ULL + a->data_cap) {
@@ -766,7 +794,9 @@ static void fx_put_entries(FxSlicer *S, FxFrame *F, uint64_t va, const uint32_t 
         uint32_t off = 0U; uint64_t seg = 1ULL;
         FxShadow *sh = fx_resolve(S, F, va + done, &off, &seg);
         if (seg > len - done) seg = len - done;
-        if (sh) {
+        if (sh && sh->fixed) {
+            for (uint64_t i = 0ULL; i < seg; i++) if ((e ? e[done + i] : 0U) != sh_get(sh, off + (uint32_t)i)) { fx_bail(S, TRJITT_FISSION_BAIL_FOREIGN_WRITE); break; }
+        } else if (sh) {
             if (e) { for (uint64_t i = 0ULL; i < seg; i++) sh_put(sh, off + (uint32_t)i, e[done + i]); }
             else if (sh_any(sh, off, (uint32_t)seg)) { for (uint64_t i = 0ULL; i < seg; i++) sh_put(sh, off + (uint32_t)i, 0U); }
         } else if (e) {
@@ -813,12 +843,30 @@ static FxAcct *fx_acct(FxSlicer *S, const TrjittSimFrameInfo *fi, uint32_t i) {
         fa->epoch = S->epoch;
         sh_reset(&fa->data);
         sh_reset(&fa->lam);
+        sh_reset(&fa->key);
+        const uint32_t ti = a->tx_index & (TRJITT_SIM_MAX_TX_ACCOUNTS - 1U);
+        const FxSymAcct *sy = S->sym ? &S->sym[ti] : NULL;
         fa->hot = fx_hot_lookup(S, a->hdr + 8U);
-        if (sh_reserve(&fa->data, want) != 0 || sh_reserve(&fa->lam, 8U) != 0) fx_bail(S, TRJITT_FISSION_BAIL_TAPE);
+        fa->sym = 0U;
+        if (sh_reserve(&fa->data, want) != 0 || sh_reserve(&fa->lam, 8U) != 0 || sh_reserve(&fa->key, 32U) != 0) {
+            fx_bail(S, TRJITT_FISSION_BAIL_TAPE);
+            return fa;
+        }
+        fa->key.fixed = 1U;
+        if (sy && sy->key) { fa->key.src = ti + 1U; fa->key.src_base = FX_KEY_OFF; fa->key.src_len = 32U; fa->sym = 1U; }
+        if (sy && fa->hot < 0) {
+            if (sy->lam) { fa->lam.src = ti + 1U; fa->lam.src_base = FX_LAM_OFF; fa->lam.src_len = 8U; fa->sym = 1U; }
+            if (sy->dmask) {
+                if (sy->dlen != a->entry_len) fx_bail(S, TRJITT_FISSION_BAIL_TAPE);
+                else for (uint32_t j = 0U; j < sy->dlen; j++) if (sy->dmask[j]) sh_put(&fa->data, j, SH_SRC(ti, j));
+                fa->sym = 1U;
+            }
+        }
         if (fa->hot >= 0) {
-            const uint32_t ti = a->tx_index & (TRJITT_SIM_MAX_TX_ACCOUNTS - 1U);
             fa->data.src = ti + 1U; fa->data.src_base = 0U; fa->data.src_len = (uint32_t)a->entry_len;
             fa->lam.src  = ti + 1U; fa->lam.src_base = FX_LAM_OFF; fa->lam.src_len = 8U;
+        }
+        if (fa->hot >= 0 || (sy && sy->lam)) {
             /* the fee was taken from the payer before the first instruction */
             if (a->tx_index == 0U && fi->fee_lamports > 0ULL && !S->fee_done) {
                 S->fee_done = 1U;
@@ -897,6 +945,158 @@ static void fx_lam_after_child(FxSlicer *S, FxFrame *F) {
             for (uint32_t k = 0U; k < 8U; k++) F->snap[i].e[k] = SH_NODE(s, k);
         }
     }
+}
+
+/* ---- addresses and program-address derivations --------------------------------------------------------- */
+
+static void fx_key_of(FxSlicer *S, const TrjittSimFrameInfo *fi, uint32_t i, FxKey *k) {
+    const TrjittSimFrameAcct *a = &fi->accts[i];
+    if (a->is_dup) a = &fi->accts[a->dup_of];
+    const FxAcct *fa = fx_acct(S, fi, i);
+    memcpy(k->b, a->hdr + 8U, 32U);
+    if (fa->key.src) for (uint32_t j = 0U; j < 32U; j++) k->e[j] = SH_SRC(fa->key.src - 1U, FX_KEY_OFF + j);
+    else memset(k->e, 0, sizeof(k->e));
+}
+
+static void fx_key_read(FxSlicer *S, FxFrame *F, uint64_t va, FxKey *k) {
+    fx_peek(F, va, k->b, 32U);
+    fx_get_entries(S, F, va, k->e, 32U);
+}
+
+static inline int fx_key_sym(const FxSlicer *S, uint32_t a) { return S->sym != NULL && S->sym[a].key; }
+
+/* The account of the transaction whose address `k` is, whatever the parameters are; or -1. */
+static int fx_key_acct(const FxSlicer *S, const FxKey *k) {
+    if (k->e[0]) {
+        if (!SH_IS_SRC(k->e[0]) || SH_SRC_OFF(k->e[0]) != FX_KEY_OFF) return -1;
+        for (uint32_t j = 1U; j < 32U; j++) if (k->e[j] != k->e[0] + j) return -1;
+        return (int)SH_SRC_HOT(k->e[0]);
+    }
+    for (uint32_t j = 1U; j < 32U; j++) if (k->e[j]) return -1;
+    for (uint32_t a = 0U; a < S->tx->static_accounts_len; a++) {
+        if (!fx_key_sym(S, a) && memcmp(S->tx->static_accounts[a], k->b, 32U) == 0) return (int)a;
+    }
+    return -1;
+}
+
+/* Whether two addresses are equal on this run, with guards that keep the answer. The addresses of
+ * a transaction's accounts differ from each other in every member of a family. */
+static int fx_key_same(FxSlicer *S, const FxKey *a, const FxKey *b) {
+    const int eq = memcmp(a->b, b->b, 32U) == 0;
+    uint32_t any = 0U, ident = 1U;
+    for (uint32_t j = 0U; j < 32U; j++) {
+        any |= a->e[j] | b->e[j];
+        ident &= (a->e[j] == b->e[j]) && (a->e[j] != 0U || a->b[j] == b->b[j]);
+    }
+    if (!any || ident) return eq;
+    const int x = fx_key_acct(S, a), y = fx_key_acct(S, b);
+    if (x >= 0 && y >= 0 && x != y) return eq;
+    uint32_t all = 0U;
+    for (uint32_t w = 0U; w < 4U; w++) {
+        uint64_t va, vb;
+        memcpy(&va, a->b + 8U * w, 8U); memcpy(&vb, b->b + 8U * w, 8U);
+        FxOpnd oa = { fx_entries_node(S, a->e + 8U * w, 8U, va), va }, ob = { fx_entries_node(S, b->e + 8U * w, 8U, vb), vb };
+        if (!oa.node && !ob.node) { if (va != vb) return 0; continue; }     /* never equal */
+        if (eq) { fx_guard_cmp(S, TRJITT_FX_EQ, oa, ob); continue; }
+        const uint32_t n = fx_bin(S, TRJITT_FX_EQ, oa, ob);
+        all = all ? fx_bin(S, TRJITT_FX_AND, fx_n(S, all), fx_n(S, n)) : n;
+    }
+    if (!eq && all) fx_guard(S, all, 0U);
+    return eq;
+}
+
+/* The frame's account with address `k`, found as the engine finds it: its unique index, or -1. */
+static int fx_key_find(FxSlicer *S, const TrjittSimFrameInfo *fi, const FxKey *k) {
+    FxKey c;
+    for (uint32_t i = 0U; i < fi->n_accts; i++) {
+        const TrjittSimFrameAcct *a = fi->accts[i].is_dup ? &fi->accts[fi->accts[i].dup_of] : &fi->accts[i];
+        if (memcmp(a->hdr + 8U, k->b, 32U) != 0) continue;
+        fx_key_of(S, fi, i, &c);
+        (void)fx_key_same(S, &c, k);        /* equal here means different from the others */
+        return (int)(fi->accts[i].is_dup ? fi->accts[i].dup_of : i);
+    }
+    for (uint32_t i = 0U; i < fi->n_accts; i++) {
+        if (fi->accts[i].is_dup) continue;
+        fx_key_of(S, fi, i, &c);
+        (void)fx_key_same(S, &c, k);
+    }
+    return -1;
+}
+
+/* A shadow entry that is a parameter as it stands: not a computed value, not a shared byte. */
+static inline int fx_is_param(const FxSlicer *S, uint32_t e) {
+    if (!SH_IS_SRC(e)) return 0;
+    const uint32_t a = SH_SRC_HOT(e), off = SH_SRC_OFF(e);
+    return a >= FX_PDA_ACCT || S->acct[a].hot < 0 || (off >= FX_KEY_OFF && off < FX_KEY_OFF + 32U);
+}
+
+/* `len` bytes at `va` as query bytes: a parameter stays one, any other shadowed byte is fixed. */
+static void fx_pda_bytes(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t len, uint32_t *e, uint8_t *lit) {
+    fx_peek(F, va, lit, len);
+    fx_get_entries(S, F, va, e, len);
+    for (uint32_t k = 0U; k < len; k++) {
+        if (e[k] == 0U || fx_is_param(S, e[k])) continue;
+        fx_conc_range(S, F, va, len);
+        memset(e, 0, (size_t)len * 4U);
+        return;
+    }
+}
+
+/* The derivation over the slices `(ptr, len)[0 .. cnt)` at `arr`. 1 when a parameter enters it, 0
+ * when it is a constant of the path. */
+static int fx_pda_gather(FxSlicer *S, FxFrame *F, uint64_t arr, uint64_t cnt, uint8_t kind, FxPda *q) {
+    if (cnt > 16ULL) return 0;
+    fx_conc_range(S, F, arr, cnt * 16ULL);
+    uint32_t n = 0U, any = 0U;
+    for (uint64_t i = 0ULL; i < cnt; i++) {
+        const uint64_t p = fx_peek64(F, arr + i * 16ULL), l = fx_peek64(F, arr + i * 16ULL + 8ULL);
+        if (l > 32ULL || n + l > FX_PDA_BYTES) { fx_conc_slices(S, F, arr, cnt); return 0; }
+        fx_pda_bytes(S, F, p, (uint32_t)l, q->e + n, q->lit + n);
+        n += (uint32_t)l;
+    }
+    q->kind = kind; q->n = n; q->expect = 0U; q->bump = 0U; q->pad = 0U;
+    for (uint32_t k = 0U; k < n; k++) { any |= q->e[k]; if (q->e[k]) q->lit[k] = 0U; }
+    return any != 0U;
+}
+
+/* Record the query `q` (its program at `e`/`lit`[n..]) with its answer on this run, address `addr`
+ * and `bump`. `out` is the address as the path knows it. Returns the query's index, or -1. */
+static int fx_pda_record(FxSlicer *S, FxPda *q, const uint8_t addr[32], uint8_t bump, FxKey *out) {
+    const uint32_t len = q->n + 32U;
+    q->bump = bump;
+    memcpy(out->b, addr, 32U);
+    memset(out->e, 0, sizeof(out->e));
+    int known = 0;
+    for (uint32_t a = 0U; a < S->tx->static_accounts_len && !known; a++) {
+        if (memcmp(S->tx->static_accounts[a], addr, 32U) != 0) continue;
+        known = 1;
+        if (fx_key_sym(S, a)) for (uint32_t k = 0U; k < 32U; k++) out->e[k] = SH_SRC(a, FX_KEY_OFF + k);
+    }
+    int at = -1;
+    if (q->kind == FX_PDA_CREATE && q->n > 0U) {
+        /* the seeds of an earlier search with the bump it found: the same address */
+        for (uint32_t j = 0U; j < S->n_pda && at < 0; j++) {
+            const FxPda *p = &S->pda[j];
+            if (p->kind == FX_PDA_FIND && p->n + 1U == q->n && q->e[p->n] == SH_SRC(FX_PDA_ACCT, j * 64U + 32U) &&
+                memcmp(p->e, q->e, (size_t)p->n * 4U) == 0 && memcmp(p->lit, q->lit, p->n) == 0 &&
+                memcmp(p->e + p->n, q->e + q->n, 128U) == 0 && memcmp(p->lit + p->n, q->lit + q->n, 32U) == 0) at = (int)j;
+        }
+    }
+    for (uint32_t j = 0U; j < S->n_pda && at < 0; j++) {
+        const FxPda *p = &S->pda[j];
+        if (p->kind == q->kind && p->n == q->n && memcmp(p->e, q->e, (size_t)len * 4U) == 0 && memcmp(p->lit, q->lit, len) == 0) at = (int)j;
+    }
+    if (at < 0) {
+        if (S->n_pda == FX_MAX_PDA) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); return -1; }
+        at = (int)S->n_pda++;
+        FxPda *p = &S->pda[at];
+        memcpy(p, q, sizeof(*p));
+        p->expect = (uint8_t)known;
+        for (uint32_t k = 0U; k < 32U; k++) { p->xe[k] = known ? out->e[k] : 0U; p->xlit[k] = (known && !out->e[k]) ? addr[k] : 0U; }
+        S->pda_uses[at] = 0U;
+    }
+    if (!known) for (uint32_t k = 0U; k < 32U; k++) out->e[k] = SH_SRC(FX_PDA_ACCT, (uint32_t)at * 64U + k);
+    return at;
 }
 
 /* ---- calls recorded as one operation ----------------------------------------------------------------- */
@@ -1100,19 +1300,75 @@ static void fx_cpi_pre(FxSlicer *S, FxFrame *F, const uint64_t *r, int is_rust, 
     const uint64_t ix_va = r[1], infos_va = r[2], infos_n = r[3], seeds_va = r[4], seeds_n = r[5];
     cpi->is_cpi = 1U; cpi->n_len_ref = 0U;
     uint64_t metas_va, metas_n, data_va, data_len;
+    /* the addresses the engine derives from the signer seeds */
+    uint32_t n_sig = 0U;
+    if (seeds_n <= 16ULL) {
+        fx_conc_range(S, F, seeds_va, seeds_n * 16ULL);
+        for (uint64_t s = 0ULL; s < seeds_n; s++) {
+            FxPda *q = S->pda_cur;
+            const int sym = fx_pda_gather(S, F, fx_peek64(F, seeds_va + s * 16ULL), fx_peek64(F, seeds_va + s * 16ULL + 8ULL), FX_PDA_CREATE, q);
+            FxKey *k = &S->signer[n_sig++];
+            memset(k, 0, sizeof(*k));
+            if (S->bail) continue;
+            uint8_t msg[FX_PDA_BYTES];
+            uint32_t n = 0U;
+            const uint64_t arr = fx_peek64(F, seeds_va + s * 16ULL), cnt = fx_peek64(F, seeds_va + s * 16ULL + 8ULL);
+            for (uint64_t i = 0ULL; i < cnt && cnt <= 16ULL; i++) {
+                const uint64_t l = fx_peek64(F, arr + i * 16ULL + 8ULL);
+                if (l > 32ULL || n + l > FX_PDA_BYTES) break;
+                fx_peek(F, fx_peek64(F, arr + i * 16ULL), msg + n, l);
+                n += (uint32_t)l;
+            }
+            const int off_curve = fx_pda_derive(msg, n, NULL, F->fi->program_id, k->b);
+            if (!sym) continue;
+            if (!off_curve) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); continue; }
+            memcpy(q->lit + q->n, F->fi->program_id, 32U);
+            memset(q->e + q->n, 0, 128U);
+            uint8_t addr[32];
+            memcpy(addr, k->b, 32U);
+            (void)fx_pda_record(S, q, addr, 1U, k);
+        }
+    }
+    FxKey pid;
     if (is_rust) {
-        fx_conc_range(S, F, ix_va, 80ULL);
+        fx_conc_range(S, F, ix_va, 48ULL);
         metas_va = fx_peek64(F, ix_va); metas_n = fx_peek64(F, ix_va + 16ULL);
         data_va = fx_peek64(F, ix_va + 24ULL); data_len = fx_peek64(F, ix_va + 40ULL);
-        if (metas_n <= TRJITT_SIM_MAX_IX_ACCOUNTS) fx_conc_range(S, F, metas_va, metas_n * 34ULL);
+        fx_key_read(S, F, ix_va + 48ULL, &pid);
     } else {
         fx_conc_range(S, F, ix_va, 40ULL);
-        fx_conc_range(S, F, fx_peek64(F, ix_va), 32ULL);
+        fx_key_read(S, F, fx_peek64(F, ix_va), &pid);
         metas_va = fx_peek64(F, ix_va + 8ULL); metas_n = fx_peek64(F, ix_va + 16ULL);
         data_va = fx_peek64(F, ix_va + 24ULL); data_len = fx_peek64(F, ix_va + 32ULL);
-        if (metas_n <= TRJITT_SIM_MAX_IX_ACCOUNTS) {
-            fx_conc_range(S, F, metas_va, metas_n * 16ULL);
-            for (uint64_t i = 0ULL; i < metas_n; i++) fx_conc_range(S, F, fx_peek64(F, metas_va + i * 16ULL), 32ULL);
+    }
+    (void)fx_key_find(S, F->fi, &pid);
+    if (metas_n <= TRJITT_SIM_MAX_IX_ACCOUNTS) {
+        const uint64_t msz = is_rust ? 34ULL : 16ULL;
+        for (uint64_t i = 0ULL; i < metas_n && !S->bail; i++) {
+            const uint64_t m = metas_va + i * msz;
+            uint8_t fl[2];                  /* signer, writable */
+            FxKey k;
+            if (is_rust) {
+                fx_conc_range(S, F, m + 32ULL, 2ULL);
+                fx_peek(F, m + 32ULL, fl, 2U);
+                fx_key_read(S, F, m, &k);
+            } else {
+                fx_conc_range(S, F, m, 16ULL);
+                fx_peek(F, m + 9ULL, fl, 1U);
+                fx_key_read(S, F, fx_peek64(F, m), &k);
+            }
+            const int at = fx_key_find(S, F->fi, &k);
+            if (at < 0 || !fl[0]) continue;
+            int signs = 0;
+            for (uint32_t j = 0U; j < F->fi->n_accts; j++) {
+                const TrjittSimFrameAcct *a = &F->fi->accts[j];
+                signs |= ((a->is_dup ? a->dup_of : j) == (uint32_t)at) && a->is_signer;
+            }
+            if (signs) continue;
+            uint32_t p = 0U;
+            for (; p < n_sig; p++) if (memcmp(S->signer[p].b, k.b, 32U) == 0) break;
+            if (p < n_sig) (void)fx_key_same(S, &S->signer[p], &k);
+            else for (p = 0U; p < n_sig; p++) (void)fx_key_same(S, &S->signer[p], &k);
         }
     }
     if (infos_n <= TRJITT_SIM_MAX_IX_ACCOUNTS) {
@@ -1130,12 +1386,6 @@ static void fx_cpi_pre(FxSlicer *S, FxFrame *F, const uint64_t *r, int is_rust, 
             }
         }
     }
-    if (seeds_n <= 16ULL) {
-        fx_conc_range(S, F, seeds_va, seeds_n * 16ULL);
-        for (uint64_t s = 0ULL; s < seeds_n; s++) {
-            fx_conc_slices(S, F, fx_peek64(F, seeds_va + s * 16ULL), fx_peek64(F, seeds_va + s * 16ULL + 8ULL));
-        }
-    }
     S->pend_ix_len = 0U; S->pend_ix_any = 0U;
     if (data_len <= 1024ULL) {
         S->pend_ix_len = (uint32_t)data_len;
@@ -1147,6 +1397,37 @@ static void fx_cpi_pre(FxSlicer *S, FxFrame *F, const uint64_t *r, int is_rust, 
     fx_lam_verify(S, F);
     for (uint32_t i = 0U; i < F->fi->n_accts; i++) if (!F->fi->accts[i].is_dup) fx_lam_now(S, F->fi, i, &F->pre[i]);
     S->ret_len = 0U; S->ret_any = 0U;
+}
+
+/* `sol_memcmp_` of `n` bytes at `p` and `q` as an expression: 0 (and `*ok`) when it is a constant. */
+static uint32_t fx_memcmp_node(FxSlicer *S, FxFrame *F, uint64_t p, uint64_t q, uint32_t n) {
+    uint32_t e1[64], e2[64];
+    uint8_t b1[64], b2[64];
+    fx_get_entries(S, F, p, e1, n); fx_get_entries(S, F, q, e2, n);
+    fx_peek(F, p, b1, n); fx_peek(F, q, b2, n);
+    FxOpnd acc = fx_c(0ULL);
+    for (uint32_t w = (n + 7U) / 8U; w-- > 0U;) {
+        const uint32_t at = 8U * w, len = (n - at < 8U) ? n - at : 8U;
+        uint64_t va = 0ULL, vb = 0ULL;
+        uint32_t same = 1U;
+        memcpy(&va, b1 + at, len); memcpy(&vb, b2 + at, len);
+        for (uint32_t k = 0U; k < len; k++) same &= (e1[at + k] == e2[at + k]) && (e1[at + k] != 0U || b1[at + k] == b2[at + k]);
+        if (same) continue;
+        FxOpnd a = { fx_entries_node(S, e1 + at, len, va), va }, b = { fx_entries_node(S, e2 + at, len, vb), vb };
+        if (!a.node && !b.node) { acc = fx_c(fx_cmp8(va, vb)); continue; }      /* they differ: what follows does not matter */
+        const FxOpnd c = fx_n(S, fx_bin(S, TRJITT_FX_CMP8, a, b));
+        if (!acc.node && acc.val == 0ULL) { acc = c; continue; }
+        const FxOpnd z = fx_n(S, fx_bin(S, TRJITT_FX_EQ, c, fx_c(0ULL)));
+        acc = fx_n(S, fx_bin(S, TRJITT_FX_ADD, c, fx_n(S, fx_bin(S, TRJITT_FX_MUL, z, acc))));
+    }
+    return acc.node;
+}
+
+static int fx_any_param(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t n) {
+    uint32_t e[64];
+    fx_get_entries(S, F, va, e, n);
+    for (uint32_t k = 0U; k < n; k++) if (e[k] && fx_is_param(S, e[k])) return 1;
+    return 0;
 }
 
 /* Shadow work before a syscall is delivered. */
@@ -1174,6 +1455,12 @@ static void fx_sys_pre(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *r, 
     for (uint32_t i = 1U; i <= nargs; i++) if (!(id == SYS_MEMSET && i == 2U)) fx_conc_reg(S, F, r, i);
     switch (id) {
         case SYS_MEMCMP:
+            S->cmp_live = 0U;
+            if (r[3] > 0ULL && r[3] <= 64ULL && (fx_any_param(S, F, r[1], (uint32_t)r[3]) || fx_any_param(S, F, r[2], (uint32_t)r[3]))) {
+                S->cmp_node = fx_memcmp_node(S, F, r[1], r[2], (uint32_t)r[3]);
+                S->cmp_live = 1U;
+                break;
+            }
             if (r[3] <= 262144ULL && (fx_any(S, F, r[1], r[3]) || fx_any(S, F, r[2], r[3]))) {
                 /* equal shadows on equal bytes compare equal whatever the shared bytes hold */
                 int same = 0;
@@ -1196,10 +1483,15 @@ static void fx_sys_pre(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *r, 
         case SYS_SHA256: case SYS_SHA512: case SYS_KECCAK256: case SYS_BLAKE3:
             fx_conc_slices(S, F, r[1], r[2]);
             break;
-        case SYS_CREATE_PDA: case SYS_TRY_FIND_PDA:
-            fx_conc_slices(S, F, r[1], r[2]);
-            fx_conc_range(S, F, r[3], 32ULL);
+        case SYS_CREATE_PDA: case SYS_TRY_FIND_PDA: {
+            FxPda *q = S->pda_cur;
+            q->n = 0U;
+            S->pda_live = (uint32_t)fx_pda_gather(S, F, r[1], r[2], (id == SYS_CREATE_PDA) ? FX_PDA_CREATE : FX_PDA_FIND, q);
+            fx_pda_bytes(S, F, r[3], 32U, q->e + q->n, q->lit + q->n);
+            for (uint32_t k = q->n; k < q->n + 32U; k++) if (q->e[k]) { q->lit[k] = 0U; S->pda_live = 1U; }
+            if (r[2] > 16ULL) S->pda_live = 0U;
             break;
+        }
         case SYS_CURVE_VALIDATE:
             fx_conc_range(S, F, r[2], 32ULL);
             break;
@@ -1234,7 +1526,13 @@ static void fx_sys_post(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *a,
                 } else fx_put_entries(S, F, a[1], NULL, a[3]);
             }
             break;
-        case SYS_MEMCMP: fx_put_entries(S, F, a[4], NULL, 4ULL); break;
+        case SYS_MEMCMP:
+            if (S->cmp_live && S->cmp_node) {
+                const uint32_t n = S->cmp_node, e[4] = { SH_NODE(n, 0U), SH_NODE(n, 1U), SH_NODE(n, 2U), SH_NODE(n, 3U) };
+                fx_put_entries(S, F, a[4], e, 4ULL);
+            } else fx_put_entries(S, F, a[4], NULL, 4ULL);
+            S->cmp_live = 0U;
+            break;
         case SYS_GET_CLOCK: case SYS_GET_EPOCH_SCHEDULE: fx_put_entries(S, F, a[1], NULL, 40ULL); break;
         case SYS_GET_RENT: fx_put_entries(S, F, a[1], NULL, 24ULL); break;
         case SYS_GET_LAST_RESTART_SLOT: fx_put_entries(S, F, a[1], NULL, 8ULL); break;
@@ -1250,10 +1548,28 @@ static void fx_sys_post(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *a,
         }
         case SYS_SHA256: case SYS_KECCAK256: case SYS_BLAKE3: fx_put_entries(S, F, a[3], NULL, 32ULL); break;
         case SYS_SHA512: fx_put_entries(S, F, a[3], NULL, 64ULL); break;
-        case SYS_CREATE_PDA: if (r0 == 0ULL) fx_put_entries(S, F, a[4], NULL, 32ULL); break;
-        case SYS_TRY_FIND_PDA:
-            if (r0 == 0ULL) { fx_put_entries(S, F, a[4], NULL, 32ULL); fx_put_entries(S, F, a[5], NULL, 1ULL); }
+        case SYS_CREATE_PDA: case SYS_TRY_FIND_PDA: {
+            const int find = (id == SYS_TRY_FIND_PDA);
+            if (S->pda_live) {
+                S->pda_live = 0U;
+                if (r0 != 0ULL) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); break; }    /* no address: not followed for other parameters */
+                uint8_t addr[32], bump = 1U;
+                FxKey k;
+                fx_peek(F, a[4], addr, 32U);
+                if (find) fx_peek(F, a[5], &bump, 1U);
+                const int at = fx_pda_record(S, S->pda_cur, addr, bump, &k);
+                if (at < 0) break;
+                fx_put_entries(S, F, a[4], k.e, 32ULL);
+                if (find) {
+                    const uint32_t be = SH_SRC(FX_PDA_ACCT, (uint32_t)at * 64U + 32U);
+                    fx_put_entries(S, F, a[5], &be, 1ULL);
+                    S->pda_uses[at]++;
+                }
+                break;
+            }
+            if (r0 == 0ULL) { fx_put_entries(S, F, a[4], NULL, 32ULL); if (find) fx_put_entries(S, F, a[5], NULL, 1ULL); }
             break;
+        }
         case SYS_CURVE_MSM: if (r0 == 0ULL) fx_put_entries(S, F, a[5], NULL, 32ULL); break;
         default: break;
     }
@@ -1896,7 +2212,7 @@ static int fx_frame_tainted(FxSlicer *S, const TrjittSimFrameInfo *fi) {
     for (uint32_t i = 0U; i < fi->n_accts; i++) {
         if (fi->accts[i].is_dup) continue;
         const FxAcct *fa = fx_acct(S, fi, i);
-        t |= (fa->hot >= 0) | (fa->data.n_touched != 0U) | (fa->lam.n_touched != 0U);
+        t |= (fa->hot >= 0) | (fa->sym != 0U) | (fa->data.n_touched != 0U) | (fa->lam.n_touched != 0U);
     }
     return t;
 }
@@ -1981,7 +2297,15 @@ static void fx_hook_builtin(void *user, const TrjittSimFrameInfo *fi, int done, 
     if (fi->ix_len < 4U || fi->n_accts < 1U) return;
     uint32_t op; memcpy(&op, fi->ix_data, 4U);
     FxLam *l0 = &F->pre[0], *l1 = &F->pre[1];
+    if (op == 3U || op == 4U || (op >= 9U && op <= 11U)) {
+        /* addresses hashed from seeds, a nonce account rewritten: not modelled */
+        for (uint32_t i = 0U; i < fi->n_accts; i++) {
+            const FxAcct *fa = fx_acct(S, fi, i);
+            if (fa->hot >= 0 || fa->sym) { fx_bail(S, TRJITT_FISSION_BAIL_BUILTIN); return; }
+        }
+    }
     uint32_t t = F->rs[0];
+    if (!t && (op == 1U || op == 8U)) return;       /* assign, allocate: lamports do not enter */
     for (uint32_t k = 0U; k < 8U; k++) t |= l0->e[k] | ((fi->n_accts > 1U) ? l1->e[k] : 0U);
     if (!t) return;
     if ((op != 0U && op != 2U) || fi->n_accts < 2U || fi->ix_len < 12U) { fx_bail(S, TRJITT_FISSION_BAIL_BUILTIN); return; }
@@ -2012,11 +2336,26 @@ static void fx_hook_builtin(void *user, const TrjittSimFrameInfo *fi, int done, 
 
 /* ---- one transaction ----------------------------------------------------------------------------------------------- */
 
-FxSlicer *fx_slicer_new(const TrjittSimSnapshot *snap, const FxHotSet *hot) {
+int fx_slicer_set_hot(FxSlicer *S, const FxHotSet *hot) {
+    uint32_t cap = 16U;
+    while (cap < hot->n * 4U) cap <<= 1;
+    free(S->hot_hash);
+    S->hot = *hot;
+    S->hot_mask = cap - 1U;
+    S->hot_hash = (uint32_t *)calloc(cap, 4U);
+    if (!S->hot_hash) return -1;
+    for (uint32_t h = 0U; h < hot->n; h++) {
+        uint32_t i = (uint32_t)fx_key_hash(hot->keys[h]) & S->hot_mask;
+        while (S->hot_hash[i]) i = (i + 1U) & S->hot_mask;
+        S->hot_hash[i] = h + 1U;
+    }
+    return 0;
+}
+
+FxSlicer *fx_slicer_new(const TrjittSimSnapshot *snap) {
     FxSlicer *S = (FxSlicer *)calloc(1U, sizeof(FxSlicer));
     if (!S) return NULL;
     S->snap = snap;
-    S->hot = *hot;
     S->w = trjitt_sim_worker_new(snap);
     S->nodes = (FxNode *)malloc((size_t)FX_MAX_NODES * sizeof(FxNode));
     S->guards = (FxGuard *)malloc((size_t)FX_MAX_GUARDS * sizeof(FxGuard));
@@ -2025,33 +2364,35 @@ FxSlicer *fx_slicer_new(const TrjittSimSnapshot *snap, const FxHotSet *hot) {
     S->sums = (FxSumEq *)malloc((size_t)FX_MAX_SUMS * sizeof(FxSumEq));
     S->sum_pool = (FxOpnd *)malloc((size_t)FX_SUM_POOL * sizeof(FxOpnd));
     S->memo = (uint32_t *)calloc(4096U, 4U);
-    uint32_t cap = 16U;
-    while (cap < hot->n * 4U) cap <<= 1;
-    S->hot_mask = cap - 1U;
-    S->hot_hash = (uint32_t *)calloc(cap, 4U);
-    if (!S->w || !S->nodes || !S->guards || !S->sinks || !S->calls || !S->sums || !S->sum_pool || !S->memo || !S->hot_hash) {
+    S->pda = (FxPda *)malloc((size_t)FX_MAX_PDA * sizeof(FxPda));
+    S->pda_cur = (FxPda *)calloc(1U, sizeof(FxPda));
+    S->ident = (FxIdent *)malloc((size_t)FX_MAX_IDENT * sizeof(FxIdent));
+    const FxHotSet none = { 0U, NULL };
+    (void)fx_slicer_set_hot(S, &none);
+    if (!S->w || !S->nodes || !S->guards || !S->sinks || !S->calls || !S->sums || !S->sum_pool || !S->memo || !S->hot_hash || !S->pda || !S->pda_cur || !S->ident) {
         fx_slicer_free(S);
         return NULL;
     }
-    for (uint32_t h = 0U; h < hot->n; h++) {
-        uint32_t i = (uint32_t)fx_key_hash(hot->keys[h]) & S->hot_mask;
-        while (S->hot_hash[i]) i = (i + 1U) & S->hot_mask;
-        S->hot_hash[i] = h + 1U;
-    }
     S->summarize_guards = 3U;
     S->epoch = 1ULL;
-    fx_debug = getenv("TRJITT_FISSION_DEBUG") ? atoi(getenv("TRJITT_FISSION_DEBUG")) : 0;
+    (void)pthread_once(&fx_debug_once, fx_debug_read);
     memset(&S->nodes[0], 0, 2U * sizeof(FxNode));
     TrjittSimExecHooks hooks = { S, fx_hook_run, fx_hook_builtin };
     trjitt_sim_worker_set_exec_hooks(S->w, &hooks);
     return S;
 }
 
+int fx_slicer_bind(FxSlicer *S, const TrjittSimSnapshot *snap) {
+    trjitt_sim_result_clear(&S->res);
+    S->snap = snap;
+    return trjitt_sim_worker_bind_snapshot(S->w, snap);
+}
+
 void fx_slicer_free(FxSlicer *S) {
     if (!S) return;
     if (S->w) trjitt_sim_worker_free(S->w);
     trjitt_sim_result_clear(&S->res);
-    for (uint32_t i = 0U; i < TRJITT_SIM_MAX_TX_ACCOUNTS; i++) { sh_free(&S->acct[i].data); sh_free(&S->acct[i].lam); }
+    for (uint32_t i = 0U; i < TRJITT_SIM_MAX_TX_ACCOUNTS; i++) { sh_free(&S->acct[i].data); sh_free(&S->acct[i].lam); sh_free(&S->acct[i].key); }
     for (uint32_t d = 0U; d <= TRJITT_SIM_MAX_CPI_DEPTH; d++) {
         if (!S->fr[d]) continue;
         sh_free(&S->fr[d]->stack); sh_free(&S->fr[d]->heap); sh_free(&S->fr[d]->ix);
@@ -2059,7 +2400,7 @@ void fx_slicer_free(FxSlicer *S) {
         free(S->fr[d]);
     }
     free(S->nodes); free(S->guards); free(S->sinks); free(S->calls); free(S->sums); free(S->sum_pool);
-    free(S->memo); free(S->hot_hash);
+    free(S->memo); free(S->hot_hash); free(S->pda); free(S->pda_cur); free(S->ident);
     free(S);
 }
 
@@ -2088,8 +2429,9 @@ static void fx_collect_acct(FxSlicer *S, uint32_t tx_idx, const TrjittSimAccount
             if (ld->op == TRJITT_FX_LOAD && ld->a == h && ld->x == FX_LOAD_LAMPORTS && (le[k] & 7U) == k) le[k] = SH_SRC(h, FX_LAM_OFF + k);
         }
         lany |= le[k];
-        lident &= (hot && le[k] == SH_SRC(h, FX_LAM_OFF + k));
+        lident &= (le[k] == SH_SRC(h, FX_LAM_OFF + k));
     }
+    S->touched[tx_idx] = 1U;
     if (!post || !post->exists) {
         if (hot) {
             /* closed (or never opened) at the end: no data, and lamports that must be plainly zero */
@@ -2104,7 +2446,8 @@ static void fx_collect_acct(FxSlicer *S, uint32_t tx_idx, const TrjittSimAccount
         }
         return;
     }
-    if (hot ? !lident : (lany != 0U)) {
+    if (!hot && lident) S->lam_ident[tx_idx] = 1U;
+    if (hot ? !lident : (lany != 0U && !lident)) {
         FxOpnd v = { fx_entries_node(S, le, 8U, post->lamports), post->lamports };
         fx_sink(S, (uint32_t)hot, tx_idx, FX_LOAD_LAMPORTS, 8U, v);
     }
@@ -2113,23 +2456,32 @@ static void fx_collect_acct(FxSlicer *S, uint32_t tx_idx, const TrjittSimAccount
     for (uint32_t t = 0U; t < fa->data.n_touched; t++) {
         const uint32_t base = fa->data.touched[t] * 64U;
         /* a byte loaded from this very place and stored back is still its old self */
-        if (hot) {
+        if (hot || fa->sym) {
             for (uint32_t j = base; j < base + 64U && j < len; j++) {
                 const uint32_t ek = fa->data.e[j];
                 if (ek == 0U || SH_IS_SRC(ek)) continue;
                 const FxNode *ld = &S->nodes[ek >> 3];
-                if (ld->op == TRJITT_FX_LOAD && ld->a == h && h != FX_PARAM_ACCT && ld->x < FX_LOAD_LAMPORTS && ld->x + (ek & 7U) == j && (ek & 7U) < ld->aux) {
+                if (ld->op == TRJITT_FX_LOAD && ld->a == h && ld->x < FX_LOAD_KEY && ld->x + (ek & 7U) == j && (ek & 7U) < ld->aux) {
                     fa->data.e[j] = SH_SRC(h, j);
                 }
             }
         }
         for (uint32_t j = base; j < base + 64U && j < len;) {
             uint32_t e0 = fa->data.e[j];
+            if (!hot && e0 == SH_SRC(h, j)) {
+                /* its own byte as it was */
+                FxIdent *id = S->n_ident ? &S->ident[S->n_ident - 1U] : NULL;
+                if (id && id->acct == tx_idx && id->off + id->len == j) id->len++;
+                else if (S->n_ident == FX_MAX_IDENT) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); return; }
+                else S->ident[S->n_ident++] = (FxIdent){ tx_idx, j, 1U };
+                j++;
+                continue;
+            }
             if (hot ? (e0 == SH_SRC(h, j)) : (e0 == 0U)) { j++; continue; }
             uint32_t e[8], m = 0U;
             while (m < 8U && j + m < base + 64U && j + m < len) {
                 uint32_t ek = fa->data.e[j + m];
-                if (hot ? (ek == SH_SRC(h, j + m)) : (ek == 0U)) break;
+                if (ek == SH_SRC(h, j + m) || (!hot && ek == 0U)) break;
                 e[m++] = ek;
             }
             m = (m >= 8U) ? 8U : (m >= 4U) ? 4U : (m >= 2U) ? 2U : 1U;
@@ -2144,9 +2496,12 @@ static void fx_collect_acct(FxSlicer *S, uint32_t tx_idx, const TrjittSimAccount
 
 int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts,
                 const TrjittSimAccountUpdate *state, size_t n_state,
-                const uint8_t (*req)[32], uint32_t n_req, const uint8_t *const *pmask, FxRawPath *out) {
+                const uint8_t (*req)[32], uint32_t n_req, const FxSym *sym, FxRawPath *out) {
     memset(out, 0, sizeof(*out));
-    S->pmask = (tx->static_accounts_len < FX_PARAM_ACCT) ? pmask : NULL;
+    S->pmask = (sym && tx->static_accounts_len <= FX_PDA_ACCT) ? sym->pmask : NULL;
+    S->sym = (sym && tx->static_accounts_len <= FX_PDA_ACCT) ? sym->acct : NULL;
+    S->n_pda = 0U; S->pda_live = 0U; S->cmp_live = 0U; S->n_ident = 0U;
+    memset(S->touched, 0, sizeof(S->touched)); memset(S->lam_ident, 0, sizeof(S->lam_ident));
     S->epoch++;
     S->n_nodes = 1U;                 /* node 1 is FX_POISON */
     S->n_guards = 0U; S->n_sinks = 0U; S->n_calls = 0U; S->n_sums = 0U; S->n_sum_pool = 0U;
@@ -2158,7 +2513,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     trjitt_sim_result_clear(&S->res);
 
     if (tx->address_table_lookups_len != 0U) S->bail = TRJITT_FISSION_BAIL_LOOKUP_TABLE;
-    if (pmask && !S->pmask) S->bail = TRJITT_FISSION_BAIL_TAPE;
+    if (sym && tx->static_accounts_len > FX_PDA_ACCT) S->bail = TRJITT_FISSION_BAIL_TAPE;
 
     TrjittSimOptions o = *opts;
     o.collect_logs = 0U; o.collect_inner_ixs = 0U; o.collect_return_data = 0U;
@@ -2170,8 +2525,9 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     /* a transaction the engine turned away before its first instruction: with a shared fee payer
      * that verdict can depend on the payer's lamports */
     const int32_t payer_hot = fx_hot_lookup(S, tx->static_accounts[0]);
+    const int payer_sym = (payer_hot >= 0) || (S->sym && S->sym[0].lam);
     const int executed = (res->err.kind == TRJITT_SIM_OK || res->err.kind >= TRJITT_SIM_IX_ERR_CUSTOM);
-    if (!executed && payer_hot >= 0 &&
+    if (!executed && payer_sym &&
         (res->err.kind == TRJITT_SIM_ERR_ACCOUNT_NOT_FOUND || res->err.kind == TRJITT_SIM_ERR_INSUFFICIENT_FUNDS_FOR_FEE)) {
         fx_bail(S, TRJITT_FISSION_BAIL_BUILTIN);
     }
@@ -2184,13 +2540,14 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
             for (uint32_t i = 0U; i < tx->static_accounts_len; i++) {
                 FxAcct *fa = &S->acct[i];
                 if (fa->epoch != S->epoch) continue;
-                if (fa->hot < 0 && !fa->data.n_touched && !fa->lam.n_touched) continue;
+                if (fa->hot < 0 && !fa->sym && !fa->data.n_touched && !fa->lam.n_touched) { S->touched[i] = 1U; continue; }
                 const TrjittSimAccountPost *post = NULL;
                 for (uint32_t q = 0U; q < res->post_account_count; q++) {
                     if (memcmp(res->post_accounts[q].pubkey, tx->static_accounts[i], 32U) == 0) { post = &res->post_accounts[q]; break; }
                 }
                 if (!post) {
                     /* not one of the accounts the transaction may write: nothing of it can have changed */
+                    if (fa->hot < 0 && fa->sym) continue;
                     if (fa->data.n_touched || fa->lam.n_touched) { fx_bail(S, TRJITT_FISSION_BAIL_HOT_META); break; }
                     continue;
                 }
@@ -2198,10 +2555,10 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
             }
         }
         /* the fee is kept whether the instructions succeed or not */
-        if (payer_hot >= 0 && res->fee_lamports > 0ULL) {
+        if (payer_sym && res->fee_lamports > 0ULL) {
             int have = 0;
             for (uint32_t s = 0U; s < S->n_sinks; s++) {
-                have |= (S->sinks[s].hot && S->sinks[s].acct == 0U && S->sinks[s].off == FX_LOAD_LAMPORTS);
+                have |= (S->sinks[s].acct == 0U && S->sinks[s].off == FX_LOAD_LAMPORTS);
             }
             if (!have) {
                 uint64_t post_lam = 0ULL;
@@ -2211,7 +2568,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
                 uint32_t l = fx_load_node(S, 0U, FX_LOAD_LAMPORTS, 8U, post_lam + res->fee_lamports);
                 if (!S->fee_done) fx_guard_cmp(S, TRJITT_FX_LEU, fx_c(res->fee_lamports), fx_n(S, l));
                 FxOpnd v = fx_n(S, fx_bin(S, TRJITT_FX_SUB, fx_n(S, l), fx_c(res->fee_lamports)));
-                fx_sink(S, 1U, 0U, FX_LOAD_LAMPORTS, 8U, v);
+                fx_sink(S, payer_hot >= 0, 0U, FX_LOAD_LAMPORTS, 8U, v);
             }
         }
     }
@@ -2228,6 +2585,9 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     out->calls = S->calls; out->n_calls = S->n_calls;
     out->sums = S->sums; out->n_sums = S->n_sums;
     out->ro = S->ro; out->n_ro = S->n_ro;
+    out->pda = S->pda; out->pda_uses = S->pda_uses; out->n_pda = S->n_pda;
+    out->ident = S->ident; out->n_ident = S->n_ident;
+    out->touched = S->touched; out->lam_ident = S->lam_ident;
     out->res = res;
     out->insns = S->insns; out->tainted_insns = S->tainted;
     out->native_frames = S->native_frames; out->sliced_frames = S->sliced_frames;

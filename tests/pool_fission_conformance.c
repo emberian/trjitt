@@ -17,15 +17,24 @@
  * and owner, lamports and every data byte of every account any transaction names.
  *
  * Environment:
- *   FISSION_THREADS (1)   FISSION_CPUS (none: e.g. 1,2,3)   FISSION_PATHS (2)   FISSION_SEED (1)
+ *   FISSION_THREADS (1)   FISSION_CPUS (none: e.g. 1,2,3)   FISSION_PATHS (32)   FISSION_SEED (1)
  *   FISSION_INTRINSICS (0; 1: evaluate callees natively that pass FISSION_VECTORS (1000000) test vectors)
  *   FISSION_BUY_PCT (50)  FISSION_SNIPE_PCT (40)  FISSION_BROKE_PCT (3)  FISSION_FEE (1: charge fees)
  *   FISSION_WALLETS (0: a user per transaction; K: K wallets send all of them)
  *   FISSION_PAYER_SOL (the fee payer's balance; the captured one pays for 50,000 transactions)
+ *   FISSION_ADVERSARIAL (0; P: P percent of the transactions, one user each, name a wrong account or
+ *                   an account with wrong contents: see `Attack`)
+ *   FISSION_OWN_PAYER (0; 1: every transaction has a fee payer of its own, one in 16 of them too poor)
+ *   FISSION_WARM (0; K: the measured batch is the one after K others on the same engine, on cold caches)
+ *   FISSION_NATIVE (0: native code; 1: interpret every tape; 2: run both and compare)
+ *   FISSION_CLAIM_ANY (0; 1: with FISSION_INTRINSICS, claim callees that fail the test too)
+ *   FISSION_MIN_MEMBERS (0: the engine's default; how many transactions a recorded path has to be good for)
+ *   FISSION_PDA_CASES (20000: derivations the address solver is tested on first)
  *   FISSION_SHAPES (0; 1: print the tapes)   FISSION_DUMP (file to write the reduce problem to)
  */
 #define _GNU_SOURCE
 #include "../sim/pool_fission.h"
+#include "../sim/pool_fission_internal.h"
 #include "lean_svm_jit.h"
 
 #pragma GCC diagnostic push
@@ -46,6 +55,12 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 static uint64_t rng_state;
+static uint64_t sm64(uint64_t *s) {
+    uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+static uint64_t attack_state = 0xA77AC4ULL;
 static uint64_t rng(void) {
     uint64_t z = (rng_state += 0x9E3779B97F4A7C15ULL);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
@@ -55,8 +70,8 @@ static uint32_t env_u(const char *name, uint32_t dflt) { const char *v = getenv(
 
 /* ---- program addresses ---------------------------------------------------------------------- */
 
-static int find_pda(const uint8_t *const *seeds, const size_t *lens, uint32_t n, const uint8_t program[32], uint8_t out[32]) {
-    for (int bump = 255; bump >= 1; bump--) {
+static int find_pda_from(int from, const uint8_t *const *seeds, const size_t *lens, uint32_t n, const uint8_t program[32], uint8_t out[32]) {
+    for (int bump = from; bump >= 1; bump--) {
         SimSha256 sha;
         uint8_t b = (uint8_t)bump;
         sim_sha256_init(&sha);
@@ -68,6 +83,43 @@ static int find_pda(const uint8_t *const *seeds, const size_t *lens, uint32_t n,
         if (sim_ed25519_is_off_curve(out)) return bump;
     }
     return -1;
+}
+
+static int find_pda(const uint8_t *const *seeds, const size_t *lens, uint32_t n, const uint8_t program[32], uint8_t out[32]) {
+    return find_pda_from(255, seeds, lens, n, program, out);
+}
+
+/* The batched solver of sim/pool_fission_pda.c against the search above, on random seeds of every
+ * length, with wanted addresses that are right, of a lower bump, or no address at all. */
+static size_t check_pda_solver(size_t n) {
+    typedef struct { uint8_t msg[FX_PDA_BYTES], prog[32], want[32], right[32]; int bump, ok; } Case;
+    Case *c = (Case *)calloc(n, sizeof(Case));
+    FxPdaJob *j = (FxPdaJob *)calloc(n, sizeof(FxPdaJob));
+    FxPdaSolver *z = fx_pda_solver_new();
+    size_t bad = 0U;
+    if (!c || !j || !z) return n;
+    for (size_t i = 0U; i < n; i++) {
+        const uint32_t len = (uint32_t)(rng() % (FX_PDA_BYTES + 1U));
+        for (uint32_t k = 0U; k < len; k++) c[i].msg[k] = (uint8_t)rng();
+        for (uint32_t k = 0U; k < 32U; k++) c[i].prog[k] = (uint8_t)rng();
+        const uint8_t *seed = c[i].msg;
+        const size_t l = len;
+        const uint32_t kind = (rng() % 4ULL == 0ULL) ? FX_PDA_CREATE : FX_PDA_FIND, how = (uint32_t)(rng() % ((i % 1000U < 900U) ? 1024ULL : 4ULL));
+        if (kind == FX_PDA_CREATE) c[i].ok = fx_pda_derive(seed, len, NULL, c[i].prog, c[i].right);
+        else { c[i].bump = find_pda(&seed, &l, 1U, c[i].prog, c[i].right); c[i].ok = c[i].bump > 0; }
+        memcpy(c[i].want, c[i].right, 32U);
+        if (how == 1U) { c[i].want[rng() % 32ULL] ^= 1U; c[i].ok = 0; }
+        if (how == 2U && kind == FX_PDA_FIND) { (void)find_pda_from(c[i].bump - 1, &seed, &l, 1U, c[i].prog, c[i].want); c[i].ok = 0; }
+        j[i] = (FxPdaJob){ .msg = seed, .program = c[i].prog, .want = (how == 3U) ? NULL : c[i].want, .n = len, .kind = (uint8_t)kind };
+    }
+    if (fx_pda_solve(z, j, n) != 0) bad = n;
+    for (size_t i = 0U; i < n; i++) {
+        const int same = j[i].ok == c[i].ok && (!c[i].ok || (memcmp(j[i].addr, c[i].right, 32U) == 0 && (j[i].kind == FX_PDA_CREATE || j[i].bump == c[i].bump)));
+        bad += !same;
+    }
+    fx_pda_solver_free(z);
+    free(c); free(j);
+    return bad;
 }
 
 /* ---- the two templates ------------------------------------------------------------------------- */
@@ -137,8 +189,32 @@ typedef struct Tx {
     TrjittSimCompiledIx *ixs;
     uint8_t              swap_data[32];
     uint8_t              wrap_data[12];
-    uint8_t              is_buy, snipe, broke;
+    uint8_t              is_buy, snipe, broke, attack;
 } Tx;
+
+/* What an adversarial transaction does differently from an honest one of the same shape. */
+typedef enum Attack {
+    ATTACK_NONE = 0,
+    ATTACK_WRONG_OWNER,         /* the user's token account belongs to someone else */
+    ATTACK_WRONG_MINT,          /* ... or holds another token */
+    ATTACK_WRONG_ADDRESS,       /* an address that is not the derived one, same contents */
+    ATTACK_LOWER_BUMP,          /* the address of the next bump that gives one: a real derivation, not the canonical */
+    ATTACK_POOL_VAULT,          /* the pool's own vault as the user's token account (a self-transfer) */
+    ATTACK_NEIGHBOUR,           /* another transaction's token account */
+    ATTACK_FROZEN,              /* the token account is frozen */
+    ATTACK_SHORT,               /* the token account is a byte short */
+    ATTACK_PROGRAM_OWNER,       /* the token account is owned by the System program */
+    ATTACK_USER_IS_BASE,        /* the user's address where the token account goes: one account twice */
+    ATTACK_ACCOUNT_BYTE,        /* a random byte of the token account is another */
+    ATTACK_POOR_USER,           /* the user holds next to nothing */
+    ATTACK_SWAP_BYTE,           /* a random byte of the swap instruction is another */
+    ATTACK_AMOUNT,              /* an amount of any magnitude */
+    ATTACK_COUNT
+} Attack;
+static const char *const ATTACK_NAME[ATTACK_COUNT] = { "honest", "token account of another owner", "token account of another mint",
+    "address not derived", "address of a lower bump", "pool vault as token account", "a neighbour's token account", "frozen token account",
+    "token account a byte short", "token account owned by System", "user as token account",
+    "random byte of token account", "user without lamports", "random byte of the swap", "amount of any size" };
 
 typedef struct World {
     TrjittSimSnapshot *snap;
@@ -160,16 +236,17 @@ static void clone_rekeyed(uint8_t *dst, const uint8_t *src, size_t len, const ui
 
 /* `wallets == 0`: every transaction has a user of its own. Otherwise that many wallets send all
  * of them, each wallet both buying and selling from the same accounts. */
-static int world_build(World *w, const Template *sell, const Template *buy, size_t n, uint32_t buy_pct, uint32_t broke_pct, size_t wallets) {
+static int world_build(World *w, const Template *sell, const Template *buy, size_t n, uint32_t buy_pct, uint32_t broke_pct, size_t wallets,
+                       uint32_t attack_pct, int own_payer) {
     static const uint8_t SYSTEM[32] = { 0 };
     memset(w, 0, sizeof(*w));
     w->n = n;
     w->txs = (Tx *)calloc(n, sizeof(Tx));
     w->sim_txs = (TrjittSimTx *)calloc(n, sizeof(TrjittSimTx));
-    const size_t per_user = 4U * 32U + buy->base_acct.data_len + sell->base_acct.data_len + buy->vol_acct.data_len + 64U;
+    const size_t per_user = 6U * 32U + buy->base_acct.data_len + sell->base_acct.data_len + buy->vol_acct.data_len + 64U;
     const size_t n_users = wallets ? wallets : n;
     w->blob = (uint8_t *)calloc(n_users, per_user);
-    TrjittSimAccountUpdate *ch = (TrjittSimAccountUpdate *)calloc(3U * n_users + 64U, sizeof(TrjittSimAccountUpdate));
+    TrjittSimAccountUpdate *ch = (TrjittSimAccountUpdate *)calloc(4U * n_users + n + 64U, sizeof(TrjittSimAccountUpdate));
     w->added_keys = (uint8_t (*)[32])calloc(4U * n + 64U, 32U);
     if (!w->txs || !w->sim_txs || !w->blob || !ch || !w->added_keys) return -1;
     size_t n_ch = 0U, n_keys = 0U;
@@ -201,7 +278,7 @@ static int world_build(World *w, const Template *sell, const Template *buy, size
     for (size_t k = 0U; k < wallets; k++) {
         uint8_t *blob = w->blob + k * per_user;
         uint8_t *user = blob, *base = blob + 32U, *quote = blob + 64U, *vol = blob + 96U;
-        uint8_t *base_data = blob + 128U, *vol_data = base_data + sell->base_acct.data_len;
+        uint8_t *base_data = blob + 192U, *vol_data = base_data + sell->base_acct.data_len;
         uint64_t r[4] = { rng(), rng(), rng(), rng() };
         memcpy(user, r, 32U);
         ata_address(sell, user, 0, base);
@@ -230,7 +307,7 @@ static int world_build(World *w, const Template *sell, const Template *buy, size
         const TrjittSimTx *src = &tp->fix.tx;
         uint8_t *blob = w->blob + (wallets ? i % wallets : i) * per_user;
         uint8_t *user = blob, *base = blob + 32U, *quote = blob + 64U, *vol = blob + 96U;
-        uint8_t *base_data = blob + 128U, *vol_data = base_data + tp->base_acct.data_len;
+        uint8_t *base_data = blob + 192U, *vol_data = base_data + tp->base_acct.data_len;
         if (!wallets) {
             uint64_t r[4] = { rng(), rng(), rng(), rng() };
             memcpy(user, r, 32U);
@@ -255,9 +332,37 @@ static int world_build(World *w, const Template *sell, const Template *buy, size
             u->lamports = 20000000ULL + (t->is_buy ? (t->broke ? wrap / 2ULL : wrap) : 0ULL);
             clone_rekeyed(base_data, tp->base_acct.data, (size_t)tp->base_acct.data_len, tp->user_key, user);
             put64(base_data + 64U, t->is_buy ? 0ULL : (t->broke ? amount / 2ULL : amount + rng() % 1000ULL));
+            /* attacks draw from a stream of their own, so that honest batches stay what they were */
+            if (attack_pct && (sm64(&attack_state) % 100ULL) < attack_pct) {
+                t->attack = (uint8_t)(1U + sm64(&attack_state) % (uint64_t)(ATTACK_COUNT - 1U));
+                if (t->attack == ATTACK_NEIGHBOUR && i == 0U) t->attack = ATTACK_WRONG_OWNER;
+            }
+            uint64_t held = tp->base_acct.data_len;
+            const uint8_t *held_by = tp->base_acct.owner;
+            switch (t->attack) {
+                case ATTACK_WRONG_OWNER: base_data[32U + sm64(&attack_state) % 32ULL] ^= 0x40U; break;
+                case ATTACK_WRONG_MINT: base_data[sm64(&attack_state) % 32ULL] ^= 0x40U; break;
+                case ATTACK_WRONG_ADDRESS: base[sm64(&attack_state) % 32ULL] ^= 0x40U; break;
+                case ATTACK_LOWER_BUMP: {
+                    const uint8_t *seeds[3] = { user, src->static_accounts[tp->base_prog], src->static_accounts[tp->base_mint] };
+                    const size_t lens[3] = { 32U, 32U, 32U };
+                    uint8_t top[32];
+                    const int bump = find_pda(seeds, lens, 3U, tp->ata_prog, top);
+                    (void)find_pda_from(bump - 1, seeds, lens, 3U, tp->ata_prog, base);
+                    break;
+                }
+                case ATTACK_FROZEN: base_data[108] = 2U; break;
+                case ATTACK_SHORT: held -= 1U; break;
+                case ATTACK_PROGRAM_OWNER: held_by = SYSTEM; break;
+                case ATTACK_ACCOUNT_BYTE: base_data[sm64(&attack_state) % held] ^= (uint8_t)(1U << (sm64(&attack_state) % 8ULL)); break;
+                case ATTACK_POOR_USER: ch[n_ch - 1U].lamports = sm64(&attack_state) % ((sm64(&attack_state) & 1ULL) ? 2000000ULL : 9000000ULL); break;
+                case ATTACK_SWAP_BYTE: t->swap_data[sm64(&attack_state) % 24ULL] ^= (uint8_t)(1U << (sm64(&attack_state) % 8ULL)); break;
+                case ATTACK_AMOUNT: put64(t->swap_data + 8U, sm64(&attack_state) >> (sm64(&attack_state) % 64ULL)); break;
+                default: break;
+            }
             u = &ch[n_ch++];
-            u->pubkey = base; u->owner = tp->base_acct.owner; u->lamports = tp->base_acct.lamports;
-            u->data = base_data; u->data_len = tp->base_acct.data_len; u->rent_epoch = tp->base_acct.rent_epoch;
+            u->pubkey = base; u->owner = held_by; u->lamports = tp->base_acct.lamports;
+            u->data = base_data; u->data_len = held; u->rent_epoch = tp->base_acct.rent_epoch;
             if (tp->user_vol != 0xFFU) {
                 clone_rekeyed(vol_data, tp->vol_acct.data, (size_t)tp->vol_acct.data_len, tp->user_key, user);
                 u = &ch[n_ch++];
@@ -275,6 +380,17 @@ static int world_build(World *w, const Template *sell, const Template *buy, size
         memcpy(t->keys[tp->user_base], base, 32U);
         memcpy(t->keys[tp->user_quote], quote, 32U);
         if (tp->user_vol != 0xFFU) memcpy(t->keys[tp->user_vol], vol, 32U);
+        if (t->attack == ATTACK_POOL_VAULT) memcpy(t->keys[tp->user_base], src->static_accounts[tp->pool_base], 32U);
+        if (t->attack == ATTACK_NEIGHBOUR) memcpy(t->keys[tp->user_base], w->blob + (i - 1U) * per_user + 32U, 32U);
+        if (t->attack == ATTACK_USER_IS_BASE) memcpy(t->keys[tp->user_base], user, 32U);
+        if (own_payer) {
+            uint8_t *key = blob + 128U;
+            for (uint32_t k = 0U; k < 4U; k++) put64(key + 8U * k, sm64(&attack_state));
+            TrjittSimAccountUpdate *u = &ch[n_ch++];
+            u->pubkey = key; u->owner = SYSTEM; u->rent_epoch = UINT64_MAX;
+            u->lamports = (sm64(&attack_state) % 16ULL == 0ULL) ? 1000ULL + sm64(&attack_state) % 3000ULL : 100000000ULL + sm64(&attack_state) % 100000000ULL;
+            memcpy(t->keys[0], key, 32U);
+        }
         memcpy(t->ixs, src->instructions, (size_t)src->instructions_len * sizeof(TrjittSimCompiledIx));
         t->ixs[tp->swap_ix].data = t->swap_data;
         if (tp->wrap_ix != UINT32_MAX) t->ixs[tp->wrap_ix].data = t->wrap_data;
@@ -457,7 +573,7 @@ static int dump_reduce(const char *path, const TrjittFissionBatch *b, size_t n_t
 }
 
 static const char *bail_name(uint32_t b) {
-    static const char *const N[] = { "none", "tape", "foreign-write", "shared-meta", "poison", "lookup-table", "builtin", "params", "outs", "engine", "claimed" };
+    static const char *const N[] = { "none", "tape", "foreign-write", "shared-meta", "poison", "lookup-table", "builtin", "params", "outs", "engine", "alias", "not-here", "too-few" };
     return b < sizeof(N) / sizeof(N[0]) ? N[b] : "?";
 }
 
@@ -493,7 +609,7 @@ static int replay_main(int argc, char **argv) {
         uint64_t seq_ns = 0ULL;
         TrjittFissionOptions fo;
         memset(&fo, 0, sizeof(fo));
-        fo.threads = 1U; fo.max_paths = env_u("FISSION_PATHS", 3U); fo.sim = opts;
+        fo.threads = 1U; fo.max_paths = env_u("FISSION_PATHS", 3U); fo.min_members = 1U; fo.native = env_u("FISSION_NATIVE", 0U); fo.sim = opts;
         TrjittFissionBatch *b = NULL;
         int rc = 1;
         if (map_init(&ref, 64U * reps + 1024U) == 0 && ro && run_sequential(&w, &opts, &ref, ro, &seq_ns) == 0 &&
@@ -529,6 +645,7 @@ static int replay_main(int argc, char **argv) {
             if (rl != gl || (rl && (r->lamports != g->lamports || r->len != g->len || memcmp(r->owner, g->owner, 32U) != 0 ||
                                     (r->len && memcmp(r->data, g->data, (size_t)r->len) != 0)))) bad++;
         }
+        bad += (st.native_mismatches != 0ULL);
         uint32_t why = 0U;
         for (uint32_t k = 1U; k < TRJITT_FISSION_BAIL_COUNT; k++) if (st.n_bail[k]) why = k;
         const uint64_t taped = st.n_path0 + st.n_alt;
@@ -570,10 +687,18 @@ int main(int argc, char **argv) {
            sell.fix.tx.static_accounts_len, sell.fix.tx.instructions_len, buy.fix.tx.static_accounts_len, buy.fix.tx.instructions_len,
            derive_ok ? "match the captured ones" : "DO NOT match the captured ones");
     if (!derive_ok) return 2;
+    {
+        const uint64_t keep = rng_state;
+        const size_t cases = env_u("FISSION_PDA_CASES", 20000U), bad = check_pda_solver(cases);
+        rng_state = keep;
+        printf("address solver: %zu of %zu derivations differ from the search\n", bad, cases);
+        if (bad) return 1;
+    }
 
     World w;
     const size_t wallets = env_u("FISSION_WALLETS", 0U);
-    if (world_build(&w, &sell, &buy, n, env_u("FISSION_BUY_PCT", 50U), env_u("FISSION_BROKE_PCT", 3U), wallets) != 0) { fprintf(stderr, "cannot build the world\n"); return 2; }
+    if (world_build(&w, &sell, &buy, n, env_u("FISSION_BUY_PCT", 50U), env_u("FISSION_BROKE_PCT", 3U), wallets,
+                    env_u("FISSION_ADVERSARIAL", 0U), (int)env_u("FISSION_OWN_PAYER", 0U)) != 0) { fprintf(stderr, "cannot build the world\n"); return 2; }
 
     TrjittSimOptions opts;
     memset(&opts, 0, sizeof(opts));
@@ -600,7 +725,7 @@ int main(int argc, char **argv) {
     printf("batch: %zu transactions on one pool: %zu buys, %zu sells; %zu with a minimum output at the initial price, %zu from users who cannot pay\n",
            n, n_buy, n - n_buy, n_snipe, n_broke);
     if (wallets) printf("       sent by %zu wallets, each buying and selling from its own accounts\n", wallets);
-    else printf("       every transaction from a user of its own\n");
+    else printf("       every transaction from a user of its own%s\n", env_u("FISSION_OWN_PAYER", 0U) ? ", who pays its fee" : "");
 
     /* reference */
     Map ref;
@@ -649,14 +774,17 @@ int main(int argc, char **argv) {
     memset(&fo, 0, sizeof(fo));
     fo.threads = env_u("FISSION_THREADS", 1U);
     fo.cpus = n_cpus ? cpus : NULL; fo.n_cpus = n_cpus;
-    fo.max_paths = env_u("FISSION_PATHS", 2U);
+    fo.max_paths = env_u("FISSION_PATHS", 32U);
+    fo.native = env_u("FISSION_NATIVE", 0U);
+    /* a reduce problem for another reducer should have a path for everything that can have one */
+    fo.min_members = env_u("FISSION_MIN_MEMBERS", getenv("FISSION_DUMP") ? 1U : 0U);
     fo.sim = opts;
     TrjittFissionIntrinsic itab[16];
     TrjittFissionIntrinsics intr = { itab, 0U };
     if (env_u("FISSION_INTRINSICS", 0U)) {
         /* which callees does the slicer record as one operation, and which of them divide? */
         TrjittFissionOptions so = fo;
-        so.threads = 1U; so.max_paths = 1U;
+        so.threads = 1U; so.max_paths = 1U; so.min_members = 1U;
         TrjittFissionBatch *sb = trjitt_fission_new(w.snap, w.sim_txs, n < 64U ? n : 64U, &so);
         TrjittFissionCallee cl[16];
         const uint64_t vectors = env_u("FISSION_VECTORS", 1000000U);
@@ -668,7 +796,7 @@ int main(int argc, char **argv) {
             printf("callee pc %" PRIu64 " of ELF %02x%02x%02x%02x..: %" PRIu64 " sites, %u inputs, %u outputs; as 128-bit division with remainder: %" PRId64 " of %" PRIu64 " vectors disagree (%.1f s)\n",
                    cl[c].entry_pc, cl[c].elf_sha256[0], cl[c].elf_sha256[1], cl[c].elf_sha256[2], cl[c].elf_sha256[3], cl[c].sites,
                    cl[c].n_in, cl[c].n_out, bad, vectors, (double)(now_ns() - c0) / 1e9);
-            if (bad == 0) {
+            if (bad == 0 || (bad > 0 && env_u("FISSION_CLAIM_ANY", 0U))) {
                 memcpy(itab[intr.count].elf_sha256, cl[c].elf_sha256, 32U);
                 itab[intr.count].entry_pc = cl[c].entry_pc; itab[intr.count].kind = TRJITT_FX_UDIVMOD128; itab[intr.count].pad = 0U;
                 intr.count++;
@@ -677,8 +805,24 @@ int main(int argc, char **argv) {
         trjitt_fission_free(sb);
         fo.intrinsics = &intr;
     }
+    TrjittFissionBatch *b = NULL;
+    if (env_u("FISSION_WARM", 0U)) {
+        /* an engine that has run batches before: this one, whose data is then driven out of the caches */
+        b = trjitt_fission_new(w.snap, w.sim_txs, n, &fo);
+        for (uint32_t k = env_u("FISSION_WARM", 0U); k > 0U; k--) {
+            int rr = -1;
+            if (!b || trjitt_fission_extract(b) != 0) { fprintf(stderr, "warming batch failed\n"); return 2; }
+            for (int r = 0; r < 8 && rr != 0; r++) { if (trjitt_fission_reduce(b) != 0) break; rr = trjitt_fission_post(b); }
+            if (rr != 0) { fprintf(stderr, "warming batch failed\n"); return 2; }
+            if (k > 1U && trjitt_fission_rebind(b, w.snap, w.sim_txs, n) != 0) { fprintf(stderr, "cannot take up the next batch\n"); return 2; }
+        }
+        const size_t big = (size_t)256U << 20;
+        uint8_t *flush = (uint8_t *)malloc(big);
+        if (flush) { memset(flush, 1, big); for (size_t k = 0U; k < big; k += 64U) rng_state += flush[k] - 1U; free(flush); }
+    }
     const uint64_t f0 = now_ns();
-    TrjittFissionBatch *b = trjitt_fission_new(w.snap, w.sim_txs, n, &fo);
+    if (!b) b = trjitt_fission_new(w.snap, w.sim_txs, n, &fo);
+    else if (trjitt_fission_rebind(b, w.snap, w.sim_txs, n) != 0) b = NULL;
     if (!b) { fprintf(stderr, "cannot create the batch\n"); return 2; }
     const uint64_t f1 = now_ns();
     if (trjitt_fission_extract(b) != 0) { fprintf(stderr, "extraction failed\n"); return 2; }
@@ -715,6 +859,16 @@ int main(int argc, char **argv) {
                    fr[i].err.kind, fr[i].err.ix_index, fr[i].err.custom_code, fr[i].units_consumed, fr[i].fee_lamports,
                    ref_out[i].err.kind, ref_out[i].err.ix_index, ref_out[i].err.custom_code, ref_out[i].units, ref_out[i].fee);
         }
+    }
+    for (uint32_t a = 1U; a < ATTACK_COUNT; a++) {
+        size_t total = 0U, ok = 0U, taped = 0U, differ = 0U;
+        for (size_t i = 0U; i < n; i++) {
+            if (w.txs[i].attack != a) continue;
+            total++; ok += (ref_out[i].err.kind == TRJITT_SIM_OK); taped += (fr[i].how == TRJITT_FISSION_HOW_PATH);
+            differ += !(fr[i].err.kind == ref_out[i].err.kind && fr[i].err.ix_index == ref_out[i].err.ix_index &&
+                        fr[i].err.custom_code == ref_out[i].err.custom_code && fr[i].units_consumed == ref_out[i].units && fr[i].fee_lamports == ref_out[i].fee);
+        }
+        if (total) printf("  attack: %-32s %6zu sent, %6zu succeed in order, %6zu on a recorded path, %zu differ\n", ATTACK_NAME[a], total, ok, taped, differ);
     }
     Map fm;
     const TrjittSimAccountUpdate *ch = NULL;
@@ -761,11 +915,13 @@ int main(int argc, char **argv) {
     }
 
     const uint64_t e2e = f3 - f1;
-    printf("fission:   %u threads, %" PRIu64 " classes, %" PRIu64 " shared accounts (%" PRIu64 " bytes, %" PRIu64 " written), %" PRIu64 " shapes, %" PRIu64 " digests\n",
-           fo.threads, st.n_classes, st.n_hot, st.hot_bytes, st.written_bytes, st.n_shapes, st.n_digests);
-    printf("  phase 1  %9.1f ms slicing + %.1f ms folding (%.1f us per transaction per thread; %" PRIu64 " instructions sliced, %.1f%% on shared values; %" PRIu64 " frames sliced, %" PRIu64 " native)\n",
-           (double)st.extract_ns / 1e6, (double)st.fold_ns / 1e6, (double)st.extract_ns * fo.threads / 1e3 / (double)n, st.insns,
-           st.insns ? 100.0 * (double)st.tainted_insns / (double)st.insns : 0.0, st.sliced_frames, st.native_frames);
+    printf("fission:   %u threads, %" PRIu64 " families of %" PRIu64 " classes, %" PRIu64 " shared accounts (%" PRIu64 " bytes, %" PRIu64 " written), %" PRIu64 " shapes, %" PRIu64 " digests\n",
+           fo.threads, st.n_families, st.n_classes, st.n_hot, st.hot_bytes, st.written_bytes, st.n_shapes, st.n_digests);
+    printf("  phase 1  %9.3f ms: %.3f grouping, %.3f slicing, %.3f folding (of it %.3f checking members, %.3f deriving addresses, %.3f generating code; %" PRIu64 " rounds, %" PRIu64 " refolds) (%.2f us per transaction per thread)\n",
+           (double)(f2 - f1) / 1e6, (double)st.group_ns / 1e6, (double)st.extract_ns / 1e6, (double)st.fold_ns / 1e6, (double)st.admit_ns / 1e6, (double)st.derive_ns / 1e6, (double)st.build_ns / 1e6, st.n_rounds, st.n_refolds,
+           (double)(f2 - f1) * fo.threads / 1e3 / (double)n);
+    printf("           %" PRIu64 " transactions sliced: %" PRIu64 " instructions, %.1f%% on symbolic values; %" PRIu64 " address derivations checked; %" PRIu64 " tapes and callees native, %" PRIu64 " bytes\n",
+           st.n_slices, st.insns, st.insns ? 100.0 * (double)st.tainted_insns / (double)st.insns : 0.0, st.n_derivations, st.n_native, st.code_bytes);
     printf("  phase 2  %9.3f ms on one thread: %" PRIu64 " on their first path, %" PRIu64 " on another recorded path, %" PRIu64 " independent of shared bytes, %" PRIu64 " executed in full (%.3f ms)\n",
            (double)reduce_total / 1e6, st.n_path0, st.n_alt, st.n_noop, st.n_fallback, (double)st.fallback_ns / 1e6);
     {
@@ -773,14 +929,15 @@ int main(int argc, char **argv) {
         const double tape_ns = (double)(st.reduce_ns - st.fallback_ns);
         printf("           %.1f ns per transaction on a recorded path (%.1f operations each, %" PRIu64 " calls re-run, %" PRIu64 " divisions native, %" PRIu64 " paths tried that did not hold)%s\n",
                taped ? tape_ns / (double)(taped + st.n_noop) : 0.0, taped ? (double)st.ops_evaluated / (double)taped : 0.0,
-               st.calls_replayed, st.calls_native, st.guard_misses, st.fold_invalidated ? "; A FULL EXECUTION WROTE A BYTE THE FOLD TOOK AS CONSTANT" : "");
+               st.calls_replayed, st.calls_native, st.guard_misses, st.fold_invalidated ? "; a full execution changed what folds relied on" : "");
     }
     printf("  phase 3  %9.3f ms (%d reduce/post round%s)\n", (double)post_total / 1e6, rounds, rounds == 1 ? "" : "s");
     for (uint32_t k = 1U; k < TRJITT_FISSION_BAIL_COUNT; k++) if (st.n_bail[k]) printf("  no recorded path: %" PRIu64 " transactions (%s)\n", st.n_bail[k], bail_name(k));
     printf("  end to end %.1f ms after setup (%.1f ms): %.0f swaps/s, %.2fx the in-order execution; the in-order critical section went from %.1f us to %.3f us per swap\n",
            (double)e2e / 1e6, (double)(f1 - f0) / 1e6, (double)n * 1e9 / (double)e2e, (double)seq_ns / (double)e2e,
            (double)seq_ns / 1e3 / (double)n, (double)reduce_total / 1e3 / (double)n);
-    (void)f2;
+    if (st.native_mismatches) printf("  NATIVE CODE AND INTERPRETATION DISAGREED %" PRIu64 " times\n", st.native_mismatches);
+    if (st.claims_refuted) printf("  %" PRIu64 " native evaluations of a callee were contradicted by its own code\n", st.claims_refuted);
     printf("compared:  %zu transactions (error, instruction, custom code, compute units, fee): %zu differ; %zu accounts, %zu data bytes: %zu differ\n",
            n, bad_tx, n_acct, n_bytes, bad_acct);
     if (env_u("FISSION_SHAPES", 0U)) for (uint32_t s = 0U; s < trjitt_fission_shape_count(b); s++) trjitt_fission_dump_shape(b, s, stdout);
@@ -790,7 +947,7 @@ int main(int argc, char **argv) {
                getenv("FISSION_DUMP"), drc == 0 ? "ok" : "FAILED", st.n_fallback);
     }
 
-    const int ok = (bad_tx == 0U && bad_acct == 0U && derived_bad == 0U);
+    const int ok = (bad_tx == 0U && bad_acct == 0U && derived_bad == 0U && st.native_mismatches == 0ULL);
     printf("%s\n", ok ? "PASS" : "FAIL");
     trjitt_fission_free(b);
     return ok ? 0 : 1;

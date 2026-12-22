@@ -115,6 +115,12 @@ static uint64_t op2(uint8_t op, uint64_t a, uint64_t b) {
         case TRJITT_FX_BSWAP16:return (uint64_t)__builtin_bswap16((uint16_t)a);
         case TRJITT_FX_BSWAP32:return (uint64_t)__builtin_bswap32((uint32_t)a);
         case TRJITT_FX_BSWAP64:return __builtin_bswap64(a);
+        case TRJITT_FX_CMP8:
+            for (int k = 0; k < 64; k += 8) {
+                const int64_t d = (int64_t)((a >> k) & 0xFFULL) - (int64_t)((b >> k) & 0xFFULL);
+                if (d) return (uint64_t)d;
+            }
+            return 0ULL;
         default:               return 0ULL;
     }
 }
@@ -147,7 +153,7 @@ static int eval(const Shape *s, const uint64_t *par, uint8_t *arena, uint64_t *o
             case TRJITT_FX_ACCB: accb += v[o->a]; break;
             case TRJITT_FX_ACCEQ: r[i] = (acca == accb); break;
             case TRJITT_FX_CALLF: case TRJITT_FX_CALLOUT: case TRJITT_FX_ROLOAD: return -1;
-            default: r[i] = op2(o->op, v[o->a], (o->op >= TRJITT_FX_NEG) ? 0ULL : v[o->b]); break;
+            default: r[i] = op2(o->op, v[o->a], (o->op >= TRJITT_FX_NEG && o->op != TRJITT_FX_CMP8) ? 0ULL : v[o->b]); break;
         }
     }
     for (uint32_t k = 0U; k < n_st; k++) memcpy(arena + st[k].at, &st[k].val, st[k].w);

@@ -1,7 +1,16 @@
 /*
  * pool_fission.c
- * The batch engine of `pool_fission.h`: which accounts are shared, the fold from recorded paths to
- * shapes and digests, the three phases, and the fallback to full execution.
+ * The batch engine of `pool_fission.h`.
+ *
+ * Transactions are grouped twice. A *family* has one structure: the same instructions over
+ * accounts that are, position by position, the same program or read-only account, a shared
+ * account of the same form, or an account only that transaction names of the same form. One
+ * member is sliced with everything else symbolic, and the recorded paths serve the family. A
+ * *class* is a part of a family that names the same shared accounts; its paths are folded against
+ * their bytes. A folded path is a shape: three tapes. The `pre` tape reads only what is the
+ * transaction's own; it decides, in parallel, whether the transaction may take the path, and
+ * computes the parameters of the `reduce` tape, which runs in order on the shared bytes. The
+ * `post` tape computes, in parallel again, the transaction's own bytes and its compute units.
  */
 #define _GNU_SOURCE
 #include "pool_fission_internal.h"
@@ -9,16 +18,21 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <time.h>
 
 #define FX_MAX_PATHS   32U
-#define FX_PICKS       4U
+#define FX_PICKS       8U               /* transactions of a family sliced side by side */
 #define FX_TAPE_OPS    16384U
 #define FX_TAPE_PARAMS 2048U
 #define FX_TAPE_CALLS  16U
-#define FX_SHAPE_NOOP  TRJITT_FISSION_NOOP
-#define FX_SHAPE_NONE  TRJITT_FISSION_FALLBACK
+#define FX_TAPE_PATCH  512U
+#define FX_MAX_STORES  64U
 #define FX_PARAM       0x8000U          /* operand of a tape under construction: a parameter */
+#define FX_SEGMENT     16384U           /* transactions a trial reduction looks ahead */
+#define FX_ASK         256U             /* of those that no path holds for: how many are asked why */
+#define FX_WARM        8U               /* interpreted runs before a tape is compiled on demand */
+#define FX_PDA_STEP    1500ULL          /* compute units per bump a search tries */
 
 static uint64_t fx_now(void) {
     struct timespec ts;
@@ -28,29 +42,49 @@ static uint64_t fx_now(void) {
 
 /* ---- memory that lives as long as the batch ------------------------------------------------ */
 
-typedef struct FxChunk { struct FxChunk *next; size_t used, cap; } FxChunk;
-typedef struct FxPool { FxChunk *head; } FxPool;
+#define FX_CHUNK (2U << 20)
+typedef struct FxChunk { struct FxChunk *next; size_t used, cap; uint64_t pad[5]; } FxChunk;    /* 64 bytes */
+typedef struct FxPool { FxChunk *head, *spare; } FxPool;     /* `spare`: chunks of earlier batches */
 
+static void *fx_pages(size_t n) {
+    void *p = NULL;
+    if (posix_memalign(&p, FX_CHUNK, n) != 0) return NULL;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    (void)madvise(p, n, MADV_HUGEPAGE);
+#endif
+    return p;
+}
 static void *fx_alloc(FxPool *p, size_t n) {
     n = (n + 15U) & ~(size_t)15U;
     if (!p->head || p->head->used + n > p->head->cap) {
-        size_t cap = (n > (1U << 20)) ? n : (1U << 20);
-        FxChunk *c = (FxChunk *)malloc(sizeof(FxChunk) + cap);
+        size_t cap = (n + sizeof(FxChunk) > FX_CHUNK) ? ((n + sizeof(FxChunk) + FX_CHUNK - 1U) & ~(size_t)(FX_CHUNK - 1U)) : FX_CHUNK;
+        FxChunk **q = &p->spare, *c;
+        while (*q && ((*q)->cap < n || (cap == FX_CHUNK && (*q)->cap >= FX_CHUNK))) q = &(*q)->next;    /* a big one is kept for a big one */
+        if ((c = *q) != NULL) { *q = c->next; cap = c->cap + sizeof(FxChunk); }
+        else c = (FxChunk *)fx_pages(cap);
         if (!c) return NULL;
-        c->next = p->head; c->used = 0U; c->cap = cap;
+        c->next = p->head; c->used = 0U; c->cap = cap - sizeof(FxChunk);
         p->head = c;
     }
     void *r = (uint8_t *)(p->head + 1) + p->head->used;
     p->head->used += n;
     return r;
 }
+static void *fx_zalloc(FxPool *p, size_t n) { void *r = fx_alloc(p, n ? n : 1U); if (r) memset(r, 0, n); return r; }
 static void *fx_dup(FxPool *p, const void *src, size_t n) {
     void *r = fx_alloc(p, n ? n : 1U);
     if (r && n) memcpy(r, src, n);
     return r;
 }
+static void fx_pool_reset(FxPool *p) {
+    FxChunk **q = &p->spare;
+    while (*q) q = &(*q)->next;
+    *q = p->head;
+    p->head = NULL;
+}
 static void fx_pool_free(FxPool *p) {
-    while (p->head) { FxChunk *n = p->head->next; free(p->head); p->head = n; }
+    fx_pool_reset(p);
+    while (p->spare) { FxChunk *n = p->spare->next; free(p->spare); p->spare = n; }
 }
 
 /* ---- batch state ---------------------------------------------------------------------------- */
@@ -67,14 +101,42 @@ typedef struct FxHot {
     uint8_t  cur_owner[32];
 } FxHot;
 
-typedef struct FxPriv {
-    uint8_t  key[32], owner[32];
-    uint64_t lamports, data_len, rent_epoch;
-    uint8_t  executable, exists;
-    uint8_t *data;
-} FxPriv;
+/* What a position of a family's transactions holds. */
+enum { FX_POS_COMMON = 0,   /* an account no transaction of the batch may write and several name */
+       FX_POS_HOT,          /* a shared account */
+       FX_POS_OWN };        /* an account no other transaction names */
+typedef struct FxForm {     /* form of a shared or own account: equal in every member */
+    uint8_t  kind, exists, executable, pad;
+    int32_t  gid;           /* shared account index, or -1 */
+    uint64_t data_len, rent_epoch;
+    uint8_t  owner[32];
+} FxForm;
 
-typedef struct FxPatch { uint32_t priv, off, width; } FxPatch;
+/* Where a transaction's record keeps what is its own: the lamports of its own accounts, their
+ * addresses, their data and its instruction data, side by side at the same offsets in every member
+ * of a family. Whatever may be a parameter is a word of it, and reading a batch's records is
+ * reading memory in order. */
+typedef struct FxLayout {
+    uint32_t  n_own, size;
+    uint32_t *data;         /* per own account */
+    uint32_t *ix;           /* per instruction; the bytes that may be parameters start at a multiple of 8 */
+} FxLayout;
+#define FX_REC_MAX 32768U   /* a transaction with more of its own is executed in full */
+static inline uint32_t fx_rec_lam(uint32_t w) { return 8U * w; }
+static inline uint32_t fx_rec_key(const FxLayout *l, uint32_t w) { return 8U * l->n_own + 32U * w; }
+
+/* How a parameter is read: `w` bytes at `off` of the record, or of the answers to a query. */
+typedef struct FxGet { uint32_t off; uint16_t query; uint8_t w, answer; } FxGet;
+
+/* The final image of an own account that the transaction may write. */
+typedef struct FxImg {
+    uint32_t acct;
+    uint8_t  exists, touched, lam_ident, executable;
+    uint8_t  owner[32];
+    uint64_t lamports, data_len, rent_epoch;
+    uint8_t *data;
+    uint32_t id_lo, id_hi;  /* its ranges of `FxRec.ident` */
+} FxImg;
 
 typedef struct FxRaw {
     uint32_t n_nodes, n_guards, n_sinks, n_calls, n_sums;
@@ -89,371 +151,243 @@ typedef struct FxRaw {
     FxSumEq *sums;
 } FxRaw;
 
-typedef struct FxPath {
+/* A recorded path of a family. */
+typedef struct FxRec {
     uint32_t     bail;
     TrjittSimErr err;
     uint64_t     units, fee, cu_room;
     FxRaw        raw;
-    uint32_t     n_priv;
-    FxPriv      *priv;
-    /* after the fold */
-    struct FxShape *sp;         /* NULL: no tape (nothing depends on shared bytes) or no usable path */
-    uint32_t     usable;
-    uint32_t     n_params, n_patch, n_rec;
-    uint64_t    *params;
-    FxPatch     *patch;
-    uint32_t    *rec;           /* compute units each of the tape's calls took when recorded */
-    uint32_t    *psrc;          /* per parameter: the instruction-data bytes it is (FX_PSRC), or UINT32_MAX */
+    FxImg       *img;           /* per own writable account of the family (`FxFam.wpos`) */
+    FxIdent     *ident;
     uint32_t     from;          /* the transaction it was sliced from */
-    uint8_t      has_psrc;
-    uint64_t     skip_rec;      /* instructions its choice-branches skipped when recorded */
-    uint8_t      has_skip;      /* the tape computes that number (output 255) */
-    uint32_t     hits;          /* members it held for in trial reductions: the order paths are tried in */
-    uint8_t      folded;
+    uint32_t     n_pda;
+    FxPda       *pda;           /* as recorded, until the family's list has them */
+    uint16_t     q[FX_MAX_PDA]; /* the family's query for each */
+    uint8_t      q_bump[FX_MAX_PDA];
+    uint32_t     q_uses[FX_MAX_PDA];
+} FxRec;
+
+/* Where a parameter's bytes are: width, account (or FX_PARAM_ACCT / FX_PDA_ACCT), offset. */
+#define FX_PSRC(w, acct, off) (((uint64_t)(w) << 56) | ((uint64_t)(acct) << 32) | (uint64_t)(off))
+#define FX_NOSRC UINT64_MAX
+#define FX_PSRC_W(s)    ((uint32_t)((s) >> 56))
+#define FX_PSRC_ACCT(s) ((uint32_t)((s) >> 32) & 0xFFU)
+#define FX_PSRC_OFF(s)  ((uint32_t)(s))
+
+typedef struct FxPatch { uint32_t img, off, width; } FxPatch;
+
+/* A recorded path folded for a class. */
+typedef struct FxPath {
+    struct FxShape *sp;         /* NULL: nothing of it depends on anything */
+    uint8_t      usable, folded, noop;  /* `noop`: Phase 2 has nothing to do */
+    uint32_t     bail;
+    uint64_t    *psrc;          /* per varying parameter of the shape */
+    FxGet       *pre, *post;    /* per parameter of those tapes */
+    FxPatch     *patch;
+    uint32_t     n_patch;
+    uint32_t    *rec;           /* instructions each of the tape's calls took when recorded */
+    uint64_t    *pp;            /* per member: the reduce tape's parameters */
+    uint64_t     hits, evals;
+    int64_t      extra, extra_pos;
+    size_t       param_base;    /* of `pp` in the published parameters */
 } FxPath;
 
-/* Transactions that name the same accounts in the same instructions and differ at most in
- * instruction-data bytes share their recorded paths: those bytes are parameters of the tapes. */
-#define FX_PSRC(w, ix, off) (((uint32_t)(w) << 28) | ((uint32_t)(ix) << 12) | (uint32_t)(off))
+/* The answers to a family's query for a class: one when no member's own bytes enter it. */
+typedef struct FxAns { uint8_t *ok, *bump, *addr; uint8_t constant, done; } FxAns;
+
+/* The pre tapes of several paths of a class as one: what they share is computed once, and instead of
+ * giving up at a guard it collects the paths the guard rules out. */
+typedef struct FxUnion {
+    uint32_t  set;              /* the paths it decides (0: none, each is checked by its own tape) */
+    FxTapeX   x;                /* leaves the paths ruled out in word 0, then the parameters */
+    FxGet    *get;              /* the words it reads */
+    uint16_t *slot[FX_MAX_PATHS];   /* per path: where each parameter of its reduce tape is left */
+} FxUnion;
+
 typedef struct FxClass {
-    uint32_t  rep, n_members;
-    uint32_t  n_paths;
-    FxPath   *path;         /* room for the batch's `max_paths` */
-    uint8_t **pmask;        /* per top-level instruction: which data bytes vary among the members (NULL: none) */
-    uint32_t  pick[FX_PICKS];   /* members to slice further paths from, this round */
-    uint32_t  n_pick;
+    uint32_t  fam, rep, n_members;
+    uint32_t *mem;
     uint64_t  hash;
-    uint32_t  chain;
+    uint32_t  tmpl;
+    __uint128_t umask;
+    FxForm   *form;         /* per account */
+    FxLayout  lay;
+    FxPath   *path;         /* per recorded path of the family */
+    FxAns    *ans;
+    uint32_t *adm;          /* per member: bit k set when it may take path k */
+    uint32_t  redo;         /* paths to check members against */
+    FxUnion   uni;
+    uint8_t   order[FX_MAX_PATHS]; uint32_t n_order;
+    uint32_t  max_loads;
+    uint8_t   blocked;      /* a full execution took from under it what its folds rely on */
+    size_t    out_base;
+    uint32_t  next;         /* in its family */
 } FxClass;
 
+typedef struct FxFam {
+    uint32_t   rep, n_members, first_cls, n_cls;
+    uint32_t   n_accts;
+    FxForm    *form;
+    FxSymAcct *sym;
+    uint8_t  **pmask;
+    int        has_sym;
+    FxLayout   lay;
+    uint8_t   *own;         /* per account: index among its own accounts, or 0xFF */
+    uint32_t   n_own, n_w;
+    uint8_t   *wpos;        /* own accounts the transaction may write, in order */
+    FxRec     *rec;
+    uint32_t   n_rec, n_good, n_old;
+    FxPda     *pda; uint32_t n_pda, cap_pda;
+    uint32_t   pick[FX_PICKS]; uint32_t n_pick;
+    uint8_t   *wit[FX_PICKS];
+    uint64_t   why[FX_PICKS];
+    uint32_t   like[FX_PICKS];      /* transactions seen that miss for the same reason */
+    uint32_t   other[FX_PICKS];     /* one of them */
+    uint32_t   vain;                /* records that did not serve the transactions they were made for */
+} FxFam;
+
+typedef struct FxFull { TrjittSimErr err; uint64_t units, fee; FxImg *img; uint32_t n_img; } FxFull;
+
 typedef struct FxTx {
-    uint32_t  cls;
-    uint32_t  n_req;
-    uint8_t (*req)[32];
-    int32_t  *gid;          /* per static account: shared account index, or -1 */
-    FxPath   *full;         /* result of a full execution in Phase 2 */
-    uint8_t  *witness;      /* its shared accounts (lamports, data; in account order) as a trial reduction
-                               showed them to it when no recorded path held */
+    uint32_t  cls, rank;
+    const uint8_t *rec;     /* what is its own (`FxLayout`); NULL when it is alone */
+    FxFull   *full;         /* result of a full execution in Phase 2 */
     uint8_t   force_full;   /* Phase 3 found its compute budget exceeded on the path taken */
+    uint8_t   alone;        /* never grouped, never sliced */
+    uint8_t   passed;       /* the walk leaves it to full execution: too few are like it */
+    uint8_t   taken;        /* path that held in Phase 2 (before it: in the walk), or FX_FULL */
 } FxTx;
+#define FX_FULL 0xFFU
 
 typedef struct FxShapeCall {
-    FxCall   c;             /* callee, frame, cell addresses */
-    uint16_t reg[5];
-    uint16_t in[FX_CALL_MAX_IN];
-    uint16_t at;            /* op index of its CALLF */
-    uint16_t rreg[5];       /* the same operands as values of the reduce tape */
-    uint16_t rin[FX_CALL_MAX_IN];
+    FxCall     c;           /* callee, frame, cell addresses */
+    uint16_t   reg[5];
+    uint16_t   in[FX_CALL_MAX_IN];
+    uint16_t   at;          /* op index of its CALLF */
+    uint8_t    claimed;     /* a native evaluation stood for it: check that against its own code */
+    FxCalleeFn native;
+    uint64_t  *refuted;
 } FxShapeCall;
 
 typedef struct FxShape {
     uint64_t           hash;
-    uint32_t           n_ops, n_params, n_calls, n_loads, n_pouts;
-    TrjittFissionOp   *ops;         /* full tape; values: [params | ops] */
+    uint32_t           n_ops, n_params, n_calls, n_loads, n_patch, has_skip;
+    TrjittFissionOp   *ops;         /* the folded path; values: [params | ops] */
     FxShapeCall       *calls;
-    uint32_t           members;
     uint32_t           n_ro;
     const TrjittSimdProgram *ro[8]; /* programs whose read-only data its ROLOADs read */
-    const uint64_t    *first;       /* parameters of one member */
-    uint8_t           *varies;
-    /* the reduce tape */
+    uint8_t           *varies;      /* per parameter: it is a transaction's own */
+    uint64_t          *cval;        /* per parameter: its value where it is not */
+    uint32_t           n_vary;
+    uint32_t           members;
+    /* the three tapes */
+    FxTapeX            pre, red, post;
+    uint32_t           has_pre, has_post;
     TrjittFissionShape pub;
-    TrjittFissionOp   *rops;
-    uint64_t          *rconsts;
-    uint16_t           rsrc[TRJITT_FISSION_MAX_PARAMS];
-    uint32_t           n_stores_all;
-    uint64_t          *v;           /* Phase 2 scratch */
-    uint32_t          *miss;        /* per operation of the reduce tape: times its guard did not hold */
-    uint32_t           reducible;
+    uint32_t           reducible, built;
     uint32_t           index;
     struct FxShape    *chain;
 } FxShape;
 
 typedef void (*FxJobFn)(TrjittFissionBatch *b, uint32_t tid);
 
+typedef struct FxTmpl { uint32_t tx; __uint128_t shared; FxForm *form; } FxTmpl;
+typedef struct FxProto { uint64_t hash; uint32_t tmpl, cls; __uint128_t umask; } FxProto;
+
+typedef struct FxThread {
+    FxPool    pool;
+    uint64_t *v;            /* tape values */
+    FxPdaSolver *pda;
+    FxTmpl   *tmpl; uint32_t n_tmpl, cap_tmpl;
+    uint32_t *became; uint32_t n_became, cap_became;
+    FxProto  *proto; uint32_t proto_cap, n_proto;
+    uint8_t **diff; uint32_t cap_diff;      /* per class: the words of the records found to differ (0xFF) */
+    uint64_t  st[8];
+    uint64_t  own_refs, mismatches;
+    uint8_t   wgrow, failed, primed;
+    uint8_t   pad[64];
+} FxThread;
+
+typedef struct FxCalleeEnt { FxCall c; uint8_t known[5]; FxCalleeFn fn; struct FxCalleeEnt *next; } FxCalleeEnt;
+
 struct TrjittFissionBatch {
+    /* of the batch at hand: all of it is in the pools */
     const TrjittSimSnapshot *snap;
     const TrjittSimTx       *txs;
     size_t                   n;
-    TrjittFissionOptions     opt;
-    TrjittSimOptions         sim;
+
+    uint64_t  *tab; size_t tab_cap;         /* addresses: see `fx_tab_put` */
+    __uint128_t *umask;                     /* per transaction: positions its template does not share */
+    uint32_t  *tmpl_of;
+    FxTmpl    *tmpl; uint32_t n_tmpl;
+    uint32_t  *cls_tab; size_t cls_cap;
 
     uint32_t   n_hot;
     FxHot     *hot;
     uint8_t  (*hot_keys)[32];
-    uint8_t   *arena0, *arena, *wmap;
+    uint8_t   *arena0, *arena, *ckpt;
+    uint8_t   *wmap;        /* per shared byte: some recorded path changes it */
+    uint8_t   *rmap;        /* per shared byte: some fold has taken it as the constant it is in `arena0` */
     size_t     arena_len;
     FxTx      *tx;
     FxClass   *cls;
     uint32_t   n_cls;
-    size_t     job_n;       /* items of the running job */
+    FxFam     *fam;
+    uint32_t   n_fam;
 
     FxShape  **shapes;
     uint32_t   n_shapes, cap_shapes;
     FxShape   *bucket[1024];
-    pthread_mutex_t shape_mu;
+    FxCalleeEnt *callees;
+    int        no_intrinsics, reshape;
+    uint64_t   refuted;
 
-    TrjittPoolDigest      *digests;
-    size_t                 n_digests, cap_digests;
-    uint32_t              *digest_tx;       /* digest -> transaction */
-    uint8_t               *digest_path;     /* digest -> path */
-    TrjittFissionOut      *outs;
-    uint64_t              *params;          /* parameter words of all digests */
-    size_t                 n_params, cap_params;
-    uint64_t              *out_words;
-    size_t                 n_out_words, cap_out_words;
+    /* items of the running jobs */
+    struct FxSliceJob { uint32_t fam, pick, rec; } *slices;
+    uint32_t  *work; size_t cap_work;
+    size_t     adm_lo, adm_hi;
+    uint32_t  *chg_off;
+    uint64_t  *out_words; size_t n_out_words;
     TrjittFissionTxResult *results;
     TrjittSimAccountUpdate *changed;
-    size_t                 n_changed;
+    size_t     n_changed, n_own_changed;
 
-    /* threads */
+    /* the same as other reducers take it (`fx_publish`) */
+    int                published, published_outs;
+    TrjittPoolDigest  *digests; size_t n_digests;
+    uint32_t          *digest_tx;
+    uint8_t           *digest_path;
+    TrjittFissionOut  *outs;
+    uint64_t          *params; size_t n_params;
+
+    int       redo, extracted, reduced, fold_invalid;
+    TrjittFissionStats st;
+
+    /* kept from batch to batch */
+    TrjittFissionOptions opt;
+    TrjittSimOptions sim;
+    int              debug;
     uint32_t         n_threads;
     pthread_t       *threads;
     FxSlicer       **slicers;
-    FxPool          *pools;         /* one per thread, and one more for the calling thread's serial work */
+    FxThread        *th;
+    FxPool           pool;          /* the calling thread's serial work */
+    FxCode          *code;
+    pthread_mutex_t  shape_mu;
     pthread_mutex_t  mu;
     pthread_cond_t   cv_go, cv_done;
     FxJobFn          job;
+    size_t           job_n;
     uint64_t         job_seq;
     uint32_t         job_left, quit;
     size_t           next;          /* atomic chunk cursor */
-    uint8_t         *wgrow;         /* per thread: set when a new path stores outside `wmap` */
-    int              round;
     TrjittSimWorker *full_worker;   /* native execution, for Phase 2 */
     TrjittSimResult *full_res;
-    int              redo;
-
-    TrjittFissionStats st;
-    uint64_t *st_thread;            /* per thread counters: insns, tainted, sliced, native, summarized, raw nodes, raw guards */
-    int       extracted, reduced, fold_invalid;
 };
-
-/* ---- shared accounts -------------------------------------------------------------------------- */
-
-typedef struct FxKeyEnt { const uint8_t *key; uint32_t refs; uint32_t writable; } FxKeyEnt;
-
-static inline uint64_t fx_khash(const uint8_t k[32]) {
-    uint64_t h; memcpy(&h, k + 8, 8);
-    h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 32;
-    return h;
-}
 
 static inline int fx_tx_writable(const TrjittSimTx *tx, uint32_t a) {
     const uint32_t ns = tx->num_required_signatures;
     return a < ns - tx->num_readonly_signed || (a >= ns && a < (uint32_t)tx->static_accounts_len - tx->num_readonly_unsigned);
-}
-
-static int fx_find_hot(TrjittFissionBatch *b) {
-    size_t total = 0U;
-    for (size_t i = 0U; i < b->n; i++) total += b->txs[i].static_accounts_len;
-    size_t cap = 64U;
-    while (cap < total * 2U) cap <<= 1;
-    FxKeyEnt *tab = (FxKeyEnt *)calloc(cap, sizeof(FxKeyEnt));
-    if (!tab) return -1;
-    uint32_t n_hot = 0U;
-    for (size_t i = 0U; i < b->n; i++) {
-        const TrjittSimTx *tx = &b->txs[i];
-        for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
-            const uint8_t *k = tx->static_accounts[a];
-            size_t s = (size_t)fx_khash(k) & (cap - 1U);
-            while (tab[s].key && memcmp(tab[s].key, k, 32U) != 0) s = (s + 1U) & (cap - 1U);
-            if (!tab[s].key) tab[s].key = k;
-            const uint32_t was = (tab[s].refs >= 2U && tab[s].writable);
-            tab[s].refs++;
-            tab[s].writable |= (uint32_t)fx_tx_writable(tx, a);
-            if (!was && tab[s].refs >= 2U && tab[s].writable) n_hot++;
-        }
-    }
-    b->n_hot = n_hot;
-    b->hot = (FxHot *)calloc(n_hot ? n_hot : 1U, sizeof(FxHot));
-    b->hot_keys = (uint8_t (*)[32])calloc(n_hot ? n_hot : 1U, 32U);
-    uint32_t *gid_of = (uint32_t *)calloc(cap, sizeof(uint32_t));   /* slot -> shared index + 1 */
-    if (!b->hot || !b->hot_keys || !gid_of) { free(tab); free(gid_of); return -1; }
-    size_t off = 0U;
-    uint32_t g = 0U;
-    /* in order of first appearance, so that the layout does not depend on the table */
-    for (size_t i = 0U; i < b->n; i++) {
-        const TrjittSimTx *tx = &b->txs[i];
-        FxTx *t = &b->tx[i];
-        t->gid = (int32_t *)fx_alloc(&b->pools[b->n_threads], (size_t)tx->static_accounts_len * sizeof(int32_t));
-        t->req = (uint8_t (*)[32])fx_alloc(&b->pools[b->n_threads], (size_t)tx->static_accounts_len * 32U);
-        if (!t->gid || !t->req) { free(tab); free(gid_of); return -1; }
-        for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
-            const uint8_t *k = tx->static_accounts[a];
-            size_t s = (size_t)fx_khash(k) & (cap - 1U);
-            while (memcmp(tab[s].key, k, 32U) != 0) s = (s + 1U) & (cap - 1U);
-            t->gid[a] = -1;
-            if (fx_tx_writable(tx, a)) memcpy(t->req[t->n_req++], k, 32U);
-            if (!(tab[s].refs >= 2U && tab[s].writable)) continue;
-            if (!gid_of[s]) {
-                FxHot *h = &b->hot[g];
-                TrjittSimAccountView v;
-                memset(&v, 0, sizeof(v));
-                memcpy(h->key, k, 32U);
-                memcpy(b->hot_keys[g], k, 32U);
-                if (trjitt_sim_snapshot_get_account(b->snap, k, &v) == 0) {
-                    memcpy(h->owner, v.owner, 32U);
-                    h->rent_epoch = v.rent_epoch; h->executable = v.executable;
-                    h->data_len = (uint32_t)v.data_len;
-                } else {
-                    h->rent_epoch = UINT64_MAX;
-                }
-                h->lam_off = (uint32_t)off; h->data_off = (uint32_t)off + 8U;
-                off += 8U + (((size_t)h->data_len + 7U) & ~(size_t)7U);
-                gid_of[s] = ++g;
-            }
-            t->gid[a] = (int32_t)gid_of[s] - 1;
-        }
-    }
-    b->arena_len = off;
-    b->arena0 = (uint8_t *)calloc(off + 64U, 1U);
-    b->arena  = (uint8_t *)calloc(off + 64U, 1U);
-    b->wmap   = (uint8_t *)calloc(off + 64U, 1U);
-    free(tab); free(gid_of);
-    if (!b->arena0 || !b->arena || !b->wmap) return -1;
-    for (uint32_t i = 0U; i < n_hot; i++) {
-        TrjittSimAccountView v;
-        if (trjitt_sim_snapshot_get_account(b->snap, b->hot[i].key, &v) != 0) continue;
-        memcpy(b->arena0 + b->hot[i].lam_off, &v.lamports, 8U);
-        if (v.data_len) memcpy(b->arena0 + b->hot[i].data_off, v.data, (size_t)v.data_len);
-    }
-    b->st.n_hot = n_hot;
-    b->st.hot_bytes = off;
-    return 0;
-}
-
-/* ---- classes ------------------------------------------------------------------------------------ */
-
-static const uint8_t FX_COMPUTE_BUDGET[32] = { 3, 6, 70, 111, 229, 33, 23, 50, 255, 236, 173, 186, 114, 195, 155, 231,
-                                               188, 140, 229, 187, 197, 247, 18, 107, 44, 67, 155, 58, 64, 0, 0, 0 };
-static const uint8_t FX_SYSTEM[32] = { 0 };
-
-/* The bytes of instruction `ix` that may be parameters: all of a program's instruction data,
- * the amount of a System transfer or account creation, nothing of a ComputeBudget request. */
-static void fx_param_range(const TrjittSimTx *tx, uint32_t ix, uint32_t *lo, uint32_t *hi) {
-    const TrjittSimCompiledIx *c = &tx->instructions[ix];
-    const uint8_t *prog = tx->static_accounts[c->program_id_index % tx->static_accounts_len];
-    *lo = 0U; *hi = 0U;
-    if (c->program_id_index >= tx->static_accounts_len || memcmp(prog, FX_COMPUTE_BUDGET, 32U) == 0) return;
-    if (memcmp(prog, FX_SYSTEM, 32U) == 0) {
-        uint32_t op = 0xFFFFFFFFU;
-        if (c->data_len >= 12U) memcpy(&op, c->data, 4U);
-        if (op == 0U || op == 2U) { *lo = 4U; *hi = 12U; }
-        return;
-    }
-    *hi = (c->data_len < 4096U) ? c->data_len : 0U;
-}
-
-static int fx_same_skeleton(const TrjittSimTx *a, const TrjittSimTx *b) {
-    if (a->num_required_signatures != b->num_required_signatures || a->num_readonly_signed != b->num_readonly_signed ||
-        a->num_readonly_unsigned != b->num_readonly_unsigned || a->static_accounts_len != b->static_accounts_len ||
-        a->instructions_len != b->instructions_len || a->address_table_lookups_len || b->address_table_lookups_len ||
-        memcmp(a->static_accounts, b->static_accounts, (size_t)a->static_accounts_len * 32U) != 0) return 0;
-    for (uint32_t i = 0U; i < a->instructions_len; i++) {
-        const TrjittSimCompiledIx *x = &a->instructions[i], *y = &b->instructions[i];
-        uint32_t lo, hi;
-        if (x->program_id_index != y->program_id_index || x->accounts_len != y->accounts_len || x->data_len != y->data_len ||
-            (x->accounts_len && memcmp(x->accounts, y->accounts, x->accounts_len) != 0)) return 0;
-        fx_param_range(a, i, &lo, &hi);
-        if (lo && memcmp(x->data, y->data, lo) != 0) return 0;
-        if (hi < x->data_len && memcmp(x->data + hi, y->data + hi, x->data_len - hi) != 0) return 0;
-    }
-    return 1;
-}
-
-static uint64_t fx_skeleton_hash(const TrjittSimTx *tx) {
-    uint64_t h = 0xCBF29CE484222325ULL ^ ((uint64_t)tx->static_accounts_len << 32) ^ tx->instructions_len;
-    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
-        uint64_t w[4];
-        memcpy(w, tx->static_accounts[a], 32U);
-        for (int k = 0; k < 4; k++) { h = (h ^ w[k]) * 0x100000001B3ULL; h ^= h >> 31; }
-    }
-    for (uint32_t i = 0U; i < tx->instructions_len; i++) {
-        const TrjittSimCompiledIx *c = &tx->instructions[i];
-        h = (h ^ (((uint64_t)c->program_id_index << 40) | ((uint64_t)c->accounts_len << 20) | c->data_len)) * 0x100000001B3ULL;
-        for (uint32_t k = 0U; k < c->accounts_len; k++) h = (h ^ c->accounts[k]) * 0x100000001B3ULL;
-    }
-    return h ^ (h >> 29);
-}
-
-static int fx_find_classes(TrjittFissionBatch *b) {
-    FxPool *pool = &b->pools[b->n_threads];
-    size_t cap = 64U;
-    while (cap < b->n * 2U) cap <<= 1;
-    uint32_t *tab = (uint32_t *)calloc(cap, sizeof(uint32_t));      /* class index + 1 */
-    b->cls = (FxClass *)calloc(b->n ? b->n : 1U, sizeof(FxClass));
-    if (!tab || !b->cls) { free(tab); return -1; }
-    for (size_t i = 0U; i < b->n; i++) {
-        const TrjittSimTx *tx = &b->txs[i];
-        const int alone = tx->address_table_lookups_len != 0U || tx->static_accounts_len >= FX_PARAM_ACCT || tx->instructions_len > 255U;
-        const uint64_t h = fx_skeleton_hash(tx);
-        size_t s = (size_t)h & (cap - 1U);
-        uint32_t ci = UINT32_MAX;
-        while (!alone && tab[s]) {
-            FxClass *c = &b->cls[tab[s] - 1U];
-            if (c->hash == h && fx_same_skeleton(&b->txs[c->rep], tx)) { ci = tab[s] - 1U; break; }
-            s = (s + 1U) & (cap - 1U);
-        }
-        if (ci == UINT32_MAX) {
-            ci = b->n_cls++;
-            FxClass *c = &b->cls[ci];
-            c->rep = (uint32_t)i; c->hash = h;
-            c->path = (FxPath *)fx_alloc(pool, (size_t)b->opt.max_paths * sizeof(FxPath));
-            if (!c->path) { free(tab); return -1; }
-            if (!alone) tab[s] = ci + 1U;
-        }
-        FxClass *c = &b->cls[ci];
-        c->n_members++;
-        b->tx[i].cls = ci;
-        if ((uint32_t)i == c->rep) continue;
-        /* bytes in which this member differs from the first are parameters */
-        const TrjittSimTx *r = &b->txs[c->rep];
-        for (uint32_t x = 0U; x < tx->instructions_len; x++) {
-            uint32_t lo, hi;
-            fx_param_range(tx, x, &lo, &hi);
-            for (uint32_t k = lo; k < hi; k++) {
-                if (tx->instructions[x].data[k] == r->instructions[x].data[k]) continue;
-                if (!c->pmask) {
-                    c->pmask = (uint8_t **)fx_alloc(pool, (size_t)tx->instructions_len * sizeof(uint8_t *));
-                    if (!c->pmask) { free(tab); return -1; }
-                    memset(c->pmask, 0, (size_t)tx->instructions_len * sizeof(uint8_t *));
-                }
-                if (!c->pmask[x]) {
-                    c->pmask[x] = (uint8_t *)fx_alloc(pool, (size_t)tx->instructions[x].data_len + 1U);
-                    if (!c->pmask[x]) { free(tab); return -1; }
-                    memset(c->pmask[x], 0, (size_t)tx->instructions[x].data_len + 1U);
-                }
-                c->pmask[x][k] = 1U;
-            }
-        }
-    }
-    free(tab);
-    return 0;
-}
-
-static inline uint64_t fx_read_p(const TrjittSimTx *tx, uint32_t src) {
-    const uint32_t w = src >> 28, ix = (src >> 12) & 0xFFFFU, off = src & 0xFFFU;
-    uint64_t v = 0ULL;
-    memcpy(&v, tx->instructions[ix].data + off, w);
-    return v;
-}
-
-/* The shared accounts of transaction `i` as the engine takes them, reading `arena`. */
-static uint32_t fx_state_of(const TrjittFissionBatch *b, size_t i, const uint8_t *arena, TrjittSimAccountUpdate *st) {
-    const TrjittSimTx *tx = &b->txs[i];
-    uint32_t n = 0U;
-    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
-        const int32_t g = b->tx[i].gid[a];
-        if (g < 0) continue;
-        const FxHot *h = &b->hot[g];
-        if (h->detached) { st[n++] = h->cur; continue; }
-        TrjittSimAccountUpdate *u = &st[n++];
-        u->pubkey = h->key; u->owner = h->owner;
-        memcpy(&u->lamports, arena + h->lam_off, 8U);
-        u->data = arena + h->data_off; u->data_len = h->data_len;
-        u->rent_epoch = h->rent_epoch; u->executable = h->executable;
-    }
-    return n;
 }
 
 /* ---- threads ------------------------------------------------------------------------------------- */
@@ -467,6 +401,12 @@ static void *fx_thread_main(void *p) {
     free(ta);
     uint64_t seen = 0ULL;
     for (;;) {
+        /* jobs of one phase follow each other within microseconds */
+        for (uint32_t spin = 0U; spin < 4000U && __atomic_load_n(&b->job_seq, __ATOMIC_ACQUIRE) == seen; spin++) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
         pthread_mutex_lock(&b->mu);
         while (!b->quit && b->job_seq == seen) pthread_cond_wait(&b->cv_go, &b->mu);
         if (b->quit) { pthread_mutex_unlock(&b->mu); return NULL; }
@@ -486,7 +426,8 @@ static void fx_run_job(TrjittFissionBatch *b, FxJobFn fn, size_t items) {
     b->job_n = items;
     if (b->n_threads > 1U) {
         pthread_mutex_lock(&b->mu);
-        b->job = fn; b->job_left = b->n_threads - 1U; b->job_seq++;
+        b->job = fn; b->job_left = b->n_threads - 1U;
+        __atomic_store_n(&b->job_seq, b->job_seq + 1U, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&b->cv_go);
         pthread_mutex_unlock(&b->mu);
     }
@@ -503,8 +444,793 @@ static inline size_t fx_take(TrjittFissionBatch *b, size_t chunk, size_t *end) {
     *end = (at + chunk < b->job_n) ? at + chunk : b->job_n;
     return at;
 }
+static int fx_failed(TrjittFissionBatch *b) {
+    int f = 0;
+    for (uint32_t t = 0U; t < b->n_threads; t++) f |= b->th[t].failed;
+    return f;
+}
+
+/* ---- which accounts are shared ------------------------------------------------------------------------
+ *
+ * Every address of the batch is counted, but most of a transaction's addresses are those of a
+ * transaction like it: only positions where it differs from its template go through the table.
+ * An entry is a place where the address stands (transaction, position) with a tag of its hash
+ * and two flags: named more than once, writable to someone. Both make an account shared; its
+ * entry then holds the index of the shared account. */
+
+#define FX_ENT_MANY  (1ULL << 63)
+#define FX_ENT_WR    (1ULL << 62)
+#define FX_ENT_HOT   (FX_ENT_MANY | FX_ENT_WR)
+#define FX_ENT_ID    ((1ULL << 40) - 1ULL)
+#define FX_ENT_TAG   (FX_ENT_WR - FX_ENT_ID - 1ULL)
+
+static inline uint64_t fx_khash(const uint8_t k[32]) {
+    uint64_t w[4];
+    memcpy(w, k, 32U);
+    uint64_t h = (w[0] ^ (w[1] * 0x9E3779B97F4A7C15ULL)) + (w[2] ^ (w[3] * 0xC2B2AE3D27D4EB4FULL)) * 0xD6E8FEB86659FD93ULL;
+    h ^= h >> 32; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 29;
+    return h;
+}
+static inline const uint8_t *fx_ent_key(const TrjittFissionBatch *b, uint64_t e) {
+    const uint64_t id = (e & FX_ENT_ID) - 1ULL;
+    return b->txs[id >> 7].static_accounts[id & 127ULL];
+}
+static void fx_became_hot(FxThread *th, uint32_t slot) {
+    if (th->n_became == th->cap_became) {
+        th->cap_became = th->cap_became ? th->cap_became * 2U : 256U;
+        uint32_t *p = (uint32_t *)realloc(th->became, (size_t)th->cap_became * 4U);
+        if (!p) { th->failed = 1U; return; }
+        th->became = p;
+    }
+    th->became[th->n_became++] = slot;
+}
+static void fx_tab_put(TrjittFissionBatch *b, FxThread *th, size_t tx, uint32_t pos, uint64_t flags) {
+    const uint8_t *k = b->txs[tx].static_accounts[pos];
+    const uint64_t h = fx_khash(k), tag = (h >> 2) & FX_ENT_TAG;
+    size_t s = (size_t)h & (b->tab_cap - 1U);
+    const uint64_t mine = (((uint64_t)tx << 7) | pos) + 1ULL;
+    for (;; s = (s + 1U) & (b->tab_cap - 1U)) {
+        uint64_t e = __atomic_load_n(&b->tab[s], __ATOMIC_ACQUIRE);
+        if (e == 0ULL) {
+            const uint64_t ne = mine | tag | flags;
+            if (__atomic_compare_exchange_n(&b->tab[s], &e, ne, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if ((ne & FX_ENT_HOT) == FX_ENT_HOT) fx_became_hot(th, (uint32_t)s);
+                return;
+            }
+        }
+        if ((e & FX_ENT_TAG) != tag || memcmp(fx_ent_key(b, e), k, 32U) != 0) continue;
+        const uint64_t want = flags | FX_ENT_MANY;
+        if ((e & want) != want) {
+            const uint64_t was = __atomic_fetch_or(&b->tab[s], want, __ATOMIC_ACQ_REL);
+            if ((was & FX_ENT_HOT) != FX_ENT_HOT && ((was | want) & FX_ENT_HOT) == FX_ENT_HOT) fx_became_hot(th, (uint32_t)s);
+        }
+        return;
+    }
+}
+static uint64_t fx_tab_get(const TrjittFissionBatch *b, const uint8_t *k, uint64_t h) {
+    const uint64_t tag = (h >> 2) & FX_ENT_TAG;
+    for (size_t s = (size_t)h & (b->tab_cap - 1U);; s = (s + 1U) & (b->tab_cap - 1U)) {
+        const uint64_t e = b->tab[s];
+        if (e == 0ULL) return 0ULL;
+        if ((e & FX_ENT_TAG) != tag) continue;
+        const uint8_t *q = ((e & FX_ENT_HOT) == FX_ENT_HOT) ? b->hot_keys[(e & FX_ENT_ID) - 1ULL] : fx_ent_key(b, e);
+        if (memcmp(q, k, 32U) == 0) return e;
+    }
+}
+
+static const uint8_t FX_COMPUTE_BUDGET[32] = { 3, 6, 70, 111, 229, 33, 23, 50, 255, 236, 173, 186, 114, 195, 155, 231,
+                                               188, 140, 229, 187, 197, 247, 18, 107, 44, 67, 155, 58, 64, 0, 0, 0 };
+static const uint8_t FX_SYSTEM[32] = { 0 };
+
+/* The bytes of instruction `ix` that may be parameters: all of a program's instruction data,
+ * the amount of a System transfer or account creation, nothing of a ComputeBudget request. */
+static void fx_param_range(const TrjittSimTx *tx, uint32_t ix, uint32_t *lo, uint32_t *hi) {
+    const TrjittSimCompiledIx *c = &tx->instructions[ix];
+    const uint8_t *prog = tx->static_accounts[c->program_id_index % tx->static_accounts_len];
+    *lo = 0U; *hi = 0U;
+    if (c->program_id_index >= tx->static_accounts_len || memcmp(prog, FX_COMPUTE_BUDGET, 32U) == 0) return;
+    if (memcmp(prog, FX_SYSTEM, 32U) == 0) {
+        uint32_t op = 0xFFFFFFFFU;
+        if (c->data_len >= 12U) memcpy(&op, c->data, 4U);
+        if (op == 0U || op == 2U) { *lo = 4U; *hi = 12U; }
+        return;
+    }
+    *hi = (c->data_len <= FX_IX_PARAM_BYTES) ? c->data_len : 0U;
+}
+
+static int fx_same_header(const TrjittSimTx *a, const TrjittSimTx *b) {
+    return a->num_required_signatures == b->num_required_signatures && a->num_readonly_signed == b->num_readonly_signed &&
+           a->num_readonly_unsigned == b->num_readonly_unsigned && a->static_accounts_len == b->static_accounts_len &&
+           a->instructions_len == b->instructions_len;
+}
+/* The same instructions over the same positions, up to bytes that may be parameters. The programs
+ * are compared by the caller: `fx_param_range` is asked about `a` only. */
+static int fx_same_ixs(const TrjittSimTx *a, const TrjittSimTx *b) {
+    for (uint32_t i = 0U; i < a->instructions_len; i++) {
+        const TrjittSimCompiledIx *x = &a->instructions[i], *y = &b->instructions[i];
+        uint32_t lo, hi;
+        if (x->program_id_index != y->program_id_index || x->accounts_len != y->accounts_len || x->data_len != y->data_len) return 0;
+        if (x->accounts != y->accounts && x->accounts_len && memcmp(x->accounts, y->accounts, x->accounts_len) != 0) return 0;
+        if (x->data == y->data) continue;
+        fx_param_range(a, i, &lo, &hi);
+        if (lo && memcmp(x->data, y->data, lo) != 0) return 0;
+        if (hi < x->data_len && memcmp(x->data + hi, y->data + hi, x->data_len - hi) != 0) return 0;
+    }
+    return 1;
+}
+static inline __uint128_t fx_bit128(uint32_t p) { return (__uint128_t)1 << p; }
+static inline __uint128_t fx_all128(uint32_t n) { return n >= 128U ? ~(__uint128_t)0 : fx_bit128(n) - 1; }
+static inline uint32_t fx_pop128(__uint128_t m) { return (uint32_t)__builtin_popcountll((uint64_t)m) + (uint32_t)__builtin_popcountll((uint64_t)(m >> 64)); }
+static inline uint32_t fx_low128(__uint128_t m) { return (uint64_t)m ? (uint32_t)__builtin_ctzll((uint64_t)m) : 64U + (uint32_t)__builtin_ctzll((uint64_t)(m >> 64)); }
+
+/* Positions a program is named at are never parameters. */
+static __uint128_t fx_programs(const TrjittSimTx *tx) {
+    __uint128_t m = 0;
+    for (uint32_t i = 0U; i < tx->instructions_len; i++) m |= fx_bit128(tx->instructions[i].program_id_index & 127U);
+    return m;
+}
+
+static void fx_job_match(TrjittFissionBatch *b, uint32_t tid) {
+    FxThread *th = &b->th[tid];
+    for (;;) {
+        size_t end, at = fx_take(b, 512U, &end);
+        if (at >= b->job_n) return;
+        for (size_t i = at; i < end; i++) {
+            const TrjittSimTx *tx = &b->txs[i];
+            const uint32_t n = tx->static_accounts_len;
+            const __uint128_t all = fx_all128(n);
+            b->umask[i] = all; b->tmpl_of[i] = UINT32_MAX;
+            int alone = tx->address_table_lookups_len != 0U || n >= FX_PDA_ACCT || tx->instructions_len > 255U || tx->instructions_len == 0U ||
+                        b->sim.sig_verify || tx->num_required_signatures > n;
+            for (uint32_t k = 0U; k < tx->instructions_len && !alone; k++) {
+                const TrjittSimCompiledIx *c = &tx->instructions[k];
+                alone = c->program_id_index >= n || (c->accounts_len && !c->accounts) || (c->data_len && !c->data);
+                for (uint32_t q = 0U; q < c->accounts_len && !alone; q++) alone = c->accounts[q] >= n;
+            }
+            __uint128_t un = all;
+            uint32_t use = UINT32_MAX;
+            for (uint32_t back = 0U; back < th->n_tmpl && back < 8U && !alone; back++) {
+                const uint32_t ti = th->n_tmpl - 1U - back;
+                const TrjittSimTx *t = &b->txs[th->tmpl[ti].tx];
+                if (!fx_same_header(t, tx)) continue;
+                __uint128_t ne = 0;
+                for (uint32_t a = 0U; a < n; a++) {
+                    uint64_t x[4], y[4];
+                    memcpy(x, t->static_accounts[a], 32U); memcpy(y, tx->static_accounts[a], 32U);
+                    ne |= (__uint128_t)(((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])) != 0ULL) << a;
+                }
+                if (fx_pop128(ne) * 2U > n || (ne & fx_programs(t)) != 0 || !fx_same_ixs(t, tx)) continue;
+                if (b->sim.check_blockhash && memcmp(t->recent_blockhash, tx->recent_blockhash, 32U) != 0) continue;
+                un = ne; use = ti;
+                break;
+            }
+            /* no address twice in one transaction */
+            for (__uint128_t m = un; m && !alone; m &= m - 1) {
+                const uint32_t p = fx_low128(m);
+                uint64_t x;
+                memcpy(&x, tx->static_accounts[p], 8U);
+                for (uint32_t a = 0U; a < n; a++) {
+                    uint64_t y;
+                    memcpy(&y, tx->static_accounts[a], 8U);
+                    if (x == y && a != p && memcmp(tx->static_accounts[a], tx->static_accounts[p], 32U) == 0) { alone = 1; break; }
+                }
+            }
+            b->tx[i].alone = (uint8_t)alone;
+            if (alone) { th->own_refs += n; continue; }
+            if (use == UINT32_MAX) {
+                if (th->n_tmpl == th->cap_tmpl) {
+                    th->cap_tmpl = th->cap_tmpl ? th->cap_tmpl * 2U : 64U;
+                    FxTmpl *p = (FxTmpl *)realloc(th->tmpl, (size_t)th->cap_tmpl * sizeof(FxTmpl));
+                    if (!p) { th->failed = 1U; return; }
+                    th->tmpl = p;
+                }
+                use = th->n_tmpl++;
+                th->tmpl[use].tx = (uint32_t)i; th->tmpl[use].shared = 0; th->tmpl[use].form = NULL;
+                th->own_refs += n;
+                un = 0;
+            } else {
+                th->tmpl[use].shared |= all & ~un;
+                th->own_refs += fx_pop128(un);
+            }
+            b->umask[i] = un;
+            b->tmpl_of[i] = (tid << 24) | use;
+        }
+    }
+}
+
+static void fx_job_count(TrjittFissionBatch *b, uint32_t tid) {
+    FxThread *th = &b->th[tid];
+    for (;;) {
+        size_t end, at = fx_take(b, 512U, &end);
+        if (at >= b->job_n) return;
+        for (size_t i = at; i < end; i++) {
+            if (i >= b->n) {        /* a template's own positions */
+                const FxTmpl *t = &b->tmpl[i - b->n];
+                const TrjittSimTx *tx = &b->txs[t->tx];
+                for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
+                    fx_tab_put(b, th, t->tx, a, (fx_tx_writable(tx, a) ? FX_ENT_WR : 0ULL) | (((t->shared >> a) & 1) ? FX_ENT_MANY : 0ULL));
+                }
+                continue;
+            }
+            const TrjittSimTx *tx = &b->txs[i];
+            for (__uint128_t m = b->umask[i]; m; m &= m - 1) {
+                const uint32_t a = fx_low128(m);
+                fx_tab_put(b, th, i, a, fx_tx_writable(tx, a) ? FX_ENT_WR : 0ULL);
+            }
+        }
+    }
+}
+
+static void fx_job_clear(TrjittFissionBatch *b, uint32_t tid) {
+    (void)tid;
+    const size_t len = b->tab_cap * 8U;
+    for (;;) {
+        size_t end, at = fx_take(b, 1U, &end);
+        if (at >= b->job_n) return;
+        memset((uint8_t *)b->tab + at * FX_CHUNK, 0, (len - at * FX_CHUNK < FX_CHUNK) ? len - at * FX_CHUNK : FX_CHUNK);
+    }
+}
+
+static int fx_cmp_key(const void *x, const void *y) { return memcmp(x, y, 32U); }
+
+static int fx_find_hot(TrjittFissionBatch *b) {
+    fx_run_job(b, fx_job_match, b->n);
+    if (fx_failed(b)) return -1;
+    size_t refs = 0U;
+    uint32_t base[256];
+    for (uint32_t t = 0U; t < b->n_threads; t++) { base[t] = b->n_tmpl; b->n_tmpl += b->th[t].n_tmpl; refs += b->th[t].own_refs; }
+    b->tmpl = (FxTmpl *)fx_alloc(&b->pool, ((size_t)b->n_tmpl + 1U) * sizeof(FxTmpl));
+    b->tab_cap = 1024U;
+    while (b->tab_cap < refs * 2U) b->tab_cap <<= 1;
+    b->tab = (uint64_t *)fx_alloc(&b->pool, b->tab_cap * 8U);
+    if (!b->tmpl || !b->tab) return -1;
+    fx_run_job(b, fx_job_clear, (b->tab_cap * 8U + FX_CHUNK - 1U) / FX_CHUNK);
+    for (uint32_t t = 0U; t < b->n_threads; t++) if (b->th[t].n_tmpl) memcpy(&b->tmpl[base[t]], b->th[t].tmpl, (size_t)b->th[t].n_tmpl * sizeof(FxTmpl));
+    for (size_t i = 0U; i < b->n; i++) if (b->tmpl_of[i] != UINT32_MAX) b->tmpl_of[i] = base[b->tmpl_of[i] >> 24] + (b->tmpl_of[i] & 0xFFFFFFU);
+    fx_run_job(b, fx_job_count, b->n + b->n_tmpl);
+    if (fx_failed(b)) return -1;
+
+    /* the shared accounts in order of address: the layout does not depend on who found them */
+    uint32_t n_hot = 0U;
+    for (uint32_t t = 0U; t < b->n_threads; t++) n_hot += b->th[t].n_became;
+    typedef struct { uint8_t key[32]; uint32_t slot; } HotKey;
+    HotKey *hk = (HotKey *)malloc(((size_t)n_hot + 1U) * sizeof(HotKey));
+    b->n_hot = n_hot;
+    b->hot = (FxHot *)fx_zalloc(&b->pool, ((size_t)n_hot + 1U) * sizeof(FxHot));
+    b->hot_keys = (uint8_t (*)[32])fx_zalloc(&b->pool, ((size_t)n_hot + 1U) * 32U);
+    if (!hk || !b->hot || !b->hot_keys) { free(hk); return -1; }
+    uint32_t q = 0U;
+    for (uint32_t t = 0U; t < b->n_threads; t++) for (uint32_t k = 0U; k < b->th[t].n_became; k++, q++) {
+        hk[q].slot = b->th[t].became[k];
+        memcpy(hk[q].key, fx_ent_key(b, b->tab[hk[q].slot]), 32U);
+    }
+    qsort(hk, n_hot, sizeof(HotKey), fx_cmp_key);
+    size_t off = 0U;
+    for (uint32_t g = 0U; g < n_hot; g++) {
+        FxHot *h = &b->hot[g];
+        TrjittSimAccountView v;
+        memset(&v, 0, sizeof(v));
+        memcpy(h->key, hk[g].key, 32U); memcpy(b->hot_keys[g], hk[g].key, 32U);
+        b->tab[hk[g].slot] = (b->tab[hk[g].slot] & ~FX_ENT_ID) | ((uint64_t)g + 1ULL);
+        if (trjitt_sim_snapshot_get_account(b->snap, h->key, &v) == 0) {
+            memcpy(h->owner, v.owner, 32U);
+            h->rent_epoch = v.rent_epoch; h->executable = v.executable;
+            h->data_len = (uint32_t)v.data_len;
+        } else h->rent_epoch = UINT64_MAX;
+        h->lam_off = (uint32_t)off; h->data_off = (uint32_t)off + 8U;
+        off += 8U + (((size_t)h->data_len + 7U) & ~(size_t)7U);
+        if (off > 0xFFFFFFF0ULL) { free(hk); return -1; }
+    }
+    free(hk);
+    b->arena_len = off;
+    b->arena0 = (uint8_t *)fx_zalloc(&b->pool, off + 64U);
+    b->arena  = (uint8_t *)fx_zalloc(&b->pool, off + 64U);
+    b->ckpt   = (uint8_t *)fx_zalloc(&b->pool, off + 64U);
+    b->wmap   = (uint8_t *)fx_zalloc(&b->pool, off + 64U);
+    b->rmap   = (uint8_t *)fx_zalloc(&b->pool, off + 64U);
+    if (!b->arena0 || !b->arena || !b->ckpt || !b->wmap || !b->rmap) return -1;
+    for (uint32_t i = 0U; i < n_hot; i++) {
+        TrjittSimAccountView v;
+        if (trjitt_sim_snapshot_get_account(b->snap, b->hot[i].key, &v) != 0) continue;
+        memcpy(b->arena0 + b->hot[i].lam_off, &v.lamports, 8U);
+        if (v.data_len) memcpy(b->arena0 + b->hot[i].data_off, v.data, (size_t)v.data_len);
+    }
+    b->st.n_hot = n_hot;
+    b->st.hot_bytes = off;
+    return 0;
+}
+
+/* ---- families and classes ------------------------------------------------------------------------- */
+
+static void fx_form_of(const TrjittFissionBatch *b, uint64_t ent, FxForm *f) {
+    memset(f, 0, sizeof(*f));
+    f->gid = -1;
+    f->kind = ((ent & FX_ENT_HOT) == FX_ENT_HOT) ? FX_POS_HOT : (ent & FX_ENT_MANY) ? FX_POS_COMMON : FX_POS_OWN;
+    if (f->kind != FX_POS_HOT) return;
+    f->gid = (int32_t)(ent & FX_ENT_ID) - 1;
+    const FxHot *h = &b->hot[f->gid];
+    uint64_t lam;
+    memcpy(&lam, b->arena0 + h->lam_off, 8U);
+    f->exists = lam != 0ULL; f->executable = h->executable;
+    f->data_len = h->data_len; f->rent_epoch = h->rent_epoch;
+    memcpy(f->owner, h->owner, 32U);
+}
+static void fx_form_own(const TrjittSimAccountRef *r, FxForm *f) {
+    if (!r->owner) { f->rent_epoch = UINT64_MAX; return; }
+    f->exists = r->lamports != 0ULL; f->executable = r->executable;
+    f->data_len = r->data_len; f->rent_epoch = r->rent_epoch;
+    memcpy(f->owner, r->owner, 32U);
+}
+static inline int fx_same_form(const FxForm *x, const FxForm *y) {
+    return x->kind == y->kind && x->exists == y->exists && x->executable == y->executable && x->data_len == y->data_len &&
+           x->rent_epoch == y->rent_epoch && memcmp(x->owner, y->owner, 32U) == 0;
+}
+static inline uint64_t fx_mix(uint64_t h, uint64_t x) { h = (h ^ x) * 0x9FB21C651E98DF25ULL; return h ^ (h >> 32); }
+static uint64_t fx_form_hash(uint64_t h, const FxForm *f) {
+    uint64_t w[4];
+    memcpy(w, f->owner, 32U);
+    h = fx_mix(h, ((uint64_t)f->kind << 8) | ((uint64_t)f->exists << 1) | f->executable);
+    h = fx_mix(h, f->data_len); h = fx_mix(h, f->rent_epoch);
+    return fx_mix(fx_mix(h, w[0] ^ w[1]), w[2] ^ w[3]);
+}
+
+/* Is transaction `i`, whose forms are `f`, of class `c`? (`form` holds only the positions in
+ * `check` that the template does not settle.) */
+static int fx_in_class(const TrjittFissionBatch *b, const FxClass *c, size_t i, const FxForm *f, __uint128_t check) {
+    for (__uint128_t m = check; m; m &= m - 1) {
+        const uint32_t a = fx_low128(m);
+        const FxForm *x = &c->form[a];
+        if (x->kind != f[a].kind) return 0;
+        if (x->kind == FX_POS_HOT) { if (x->gid != f[a].gid) return 0; }
+        else if (x->kind == FX_POS_OWN) { if (x->executable || !fx_same_form(x, &f[a])) return 0; }
+        else if (memcmp(b->txs[c->rep].static_accounts[a], b->txs[i].static_accounts[a], 32U) != 0) return 0;
+    }
+    return 1;
+}
+
+static int fx_layout(TrjittFissionBatch *b, const TrjittSimTx *tx, const FxForm *form, FxLayout *l) {
+    uint32_t w = 0U;
+    uint64_t at;
+    memset(l, 0, sizeof(*l));
+    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) l->n_own += (form[a].kind == FX_POS_OWN);
+    l->data = (uint32_t *)fx_alloc(&b->pool, ((size_t)l->n_own + 1U) * 4U);
+    l->ix = (uint32_t *)fx_alloc(&b->pool, ((size_t)tx->instructions_len + 1U) * 4U);
+    if (!l->data || !l->ix) return -1;
+    at = 40ULL * l->n_own;
+    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
+        if (form[a].kind != FX_POS_OWN) continue;
+        l->data[w++] = (uint32_t)at;
+        at += (form[a].data_len + 7ULL) & ~7ULL;
+        if (at > FX_REC_MAX) return 0;      /* `size` stays 0 */
+    }
+    for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+        uint32_t lo, hi;
+        fx_param_range(tx, k, &lo, &hi);
+        l->ix[k] = (uint32_t)at + ((8U - lo) & 7U);
+        at = (l->ix[k] + (uint64_t)tx->instructions[k].data_len + 7ULL) & ~7ULL;
+        if (at > FX_REC_MAX) return 0;
+    }
+    l->size = (uint32_t)at + 8U;
+    return 0;
+}
+
+static uint32_t fx_class_of(TrjittFissionBatch *b, size_t i, const FxForm *f) {
+    const TrjittSimTx *tx = &b->txs[i];
+    const uint32_t n = tx->static_accounts_len;
+    uint64_t h = fx_mix(0x1234567ULL, ((uint64_t)n << 32) | tx->instructions_len);
+    for (uint32_t a = 0U; a < n; a++) {
+        if (f[a].kind == FX_POS_HOT) h = fx_mix(h, (uint64_t)(uint32_t)f[a].gid | (1ULL << 40));
+        else if (f[a].kind == FX_POS_OWN) h = fx_form_hash(h, &f[a]);
+        else h = fx_mix(h, fx_khash(tx->static_accounts[a]));
+    }
+    for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+        const TrjittSimCompiledIx *c = &tx->instructions[k];
+        h = fx_mix(h, ((uint64_t)c->program_id_index << 40) | ((uint64_t)c->accounts_len << 20) | c->data_len);
+        for (uint32_t q = 0U; q < c->accounts_len; q++) h = fx_mix(h, c->accounts[q]);
+    }
+    uint32_t ci = UINT32_MAX;
+    pthread_mutex_lock(&b->shape_mu);
+    size_t s = (size_t)h & (b->cls_cap - 1U);
+    const __uint128_t all = fx_all128(n), progs = fx_programs(tx);
+    for (; b->cls_tab[s] && !b->tx[i].alone; s = (s + 1U) & (b->cls_cap - 1U)) {
+        const FxClass *c = &b->cls[b->cls_tab[s] - 1U];
+        const TrjittSimTx *r = &b->txs[c->rep];
+        if (c->hash != h || !fx_same_header(r, tx) || !fx_in_class(b, c, i, f, all) || !fx_same_ixs(r, tx)) continue;
+        if (b->sim.check_blockhash && memcmp(r->recent_blockhash, tx->recent_blockhash, 32U) != 0) continue;
+        int same = 1;
+        for (__uint128_t m = progs; m && same; m &= m - 1) same = memcmp(r->static_accounts[fx_low128(m)], tx->static_accounts[fx_low128(m)], 32U) == 0;
+        if (!same) continue;
+        ci = b->cls_tab[s] - 1U;
+        break;
+    }
+    if (ci == UINT32_MAX) {
+        FxForm *copy = (FxForm *)fx_dup(&b->pool, f, (size_t)n * sizeof(FxForm));
+        if (copy) {
+            ci = b->n_cls++;
+            FxClass *c = &b->cls[ci];
+            memset(c, 0, sizeof(*c));
+            c->rep = (uint32_t)i; c->hash = h; c->form = copy;
+            if (fx_layout(b, tx, copy, &c->lay) != 0) { b->n_cls--; pthread_mutex_unlock(&b->shape_mu); return UINT32_MAX; }
+            if (!b->tx[i].alone) b->cls_tab[s] = ci + 1U;
+        }
+    }
+    pthread_mutex_unlock(&b->shape_mu);
+    return ci;
+}
+
+/* Mark in `m` the words in which records `x` and `y` differ. */
+static inline void fx_diff_rec(uint8_t *m, const uint8_t *x, const uint8_t *y, uint32_t size) {
+    const uint64_t *a = (const uint64_t *)(const void *)x, *b = (const uint64_t *)(const void *)y;
+    uint64_t *k = (uint64_t *)(void *)m, any = 0ULL;
+    const uint32_t n = size / 8U;
+    for (uint32_t q = 0U; q < n; q++) any |= (a[q] ^ b[q]) & ~k[q];
+    if (!any) return;                       /* nothing that is not known to vary */
+    for (uint32_t q = 0U; q < n; q++) if (a[q] != b[q]) k[q] = UINT64_MAX;
+}
+static uint8_t *fx_thread_diff(FxThread *th, uint32_t cls, uint32_t size) {
+    if (cls >= th->cap_diff) {
+        uint32_t cap = th->cap_diff ? th->cap_diff : 64U;
+        while (cap <= cls) cap *= 2U;
+        uint8_t **p = (uint8_t **)realloc(th->diff, (size_t)cap * sizeof(uint8_t *));
+        if (!p) return NULL;
+        memset(p + th->cap_diff, 0, (size_t)(cap - th->cap_diff) * sizeof(uint8_t *));
+        th->diff = p; th->cap_diff = cap;
+    }
+    if (!th->diff[cls]) th->diff[cls] = (uint8_t *)fx_zalloc(&th->pool, size);
+    return th->diff[cls];
+}
+
+static FxProto *fx_proto(FxThread *th, uint64_t h, uint32_t tmpl, __uint128_t um) {
+    if (th->n_proto * 2U >= th->proto_cap) {
+        const uint32_t cap = th->proto_cap ? th->proto_cap * 2U : 256U;
+        FxProto *p = (FxProto *)calloc(cap, sizeof(FxProto));
+        if (!p) return NULL;
+        for (uint32_t k = 0U; k < th->proto_cap; k++) {
+            if (!th->proto[k].hash) continue;
+            uint32_t s = (uint32_t)th->proto[k].hash & (cap - 1U);
+            while (p[s].hash) s = (s + 1U) & (cap - 1U);
+            p[s] = th->proto[k];
+        }
+        free(th->proto);
+        th->proto = p; th->proto_cap = cap;
+    }
+    h |= 1ULL;
+    uint32_t s = (uint32_t)h & (th->proto_cap - 1U);
+    for (; th->proto[s].hash; s = (s + 1U) & (th->proto_cap - 1U)) {
+        FxProto *p = &th->proto[s];
+        if (p->hash == h && p->tmpl == tmpl && p->umask == um) return p;
+    }
+    th->proto[s] = (FxProto){ h, tmpl, UINT32_MAX, um };
+    th->n_proto++;
+    return &th->proto[s];
+}
+
+static void fx_job_forms(TrjittFissionBatch *b, uint32_t tid) {
+    (void)tid;
+    for (;;) {
+        size_t end, at = fx_take(b, 4U, &end);
+        if (at >= b->job_n) return;
+        for (size_t k = at; k < end; k++) {
+            const TrjittSimTx *tx = &b->txs[b->tmpl[k].tx];
+            for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
+                const uint8_t *key = tx->static_accounts[a];
+                fx_form_of(b, fx_tab_get(b, key, fx_khash(key)), &b->tmpl[k].form[a]);
+            }
+        }
+    }
+}
+
+static void fx_job_classes(TrjittFissionBatch *b, uint32_t tid) {
+    enum { GROUP = 32, MAXQ = GROUP * 128 };
+    FxThread *th = &b->th[tid];
+    FxForm *forms = (FxForm *)malloc((size_t)GROUP * 128U * sizeof(FxForm));
+    const uint8_t **keys = (const uint8_t **)malloc((size_t)MAXQ * sizeof(uint8_t *));
+    uint64_t *hash = (uint64_t *)malloc((size_t)MAXQ * 8U);
+    TrjittSimAccountRef *refs = (TrjittSimAccountRef *)malloc((size_t)MAXQ * sizeof(TrjittSimAccountRef));
+    if (!forms || !keys || !hash || !refs) { th->failed = 1U; goto done; }
+    for (;;) {
+        size_t end, at = fx_take(b, GROUP, &end);
+        if (at >= b->job_n) break;
+        /* positions the template does not settle: look their addresses up */
+        size_t nq = 0U;
+        for (size_t i = at; i < end; i++) {
+            const FxTmpl *t = (b->tmpl_of[i] != UINT32_MAX) ? &b->tmpl[b->tmpl_of[i]] : NULL;
+            const TrjittSimTx *tx = &b->txs[i];
+            __uint128_t um = b->umask[i];
+            if (t) um |= fx_all128(tx->static_accounts_len) & ~t->shared;
+            for (__uint128_t m = um; m; m &= m - 1) {
+                keys[nq] = tx->static_accounts[fx_low128(m)];
+                hash[nq] = fx_khash(keys[nq]);
+                __builtin_prefetch(&b->tab[hash[nq] & (b->tab_cap - 1U)]);
+                nq++;
+            }
+        }
+        size_t q = 0U, nr = 0U;
+        for (size_t i = at; i < end; i++) {
+            const FxTmpl *t = (b->tmpl_of[i] != UINT32_MAX) ? &b->tmpl[b->tmpl_of[i]] : NULL;
+            FxForm *f = &forms[(i - at) * 128U];
+            const uint32_t n = b->txs[i].static_accounts_len;
+            __uint128_t um = b->umask[i];
+            if (t) um |= fx_all128(n) & ~t->shared;
+            for (__uint128_t m = um; m; m &= m - 1, q++) {
+                const uint32_t a = fx_low128(m);
+                fx_form_of(b, fx_tab_get(b, keys[q], hash[q]), &f[a]);
+                if (f[a].kind == FX_POS_OWN) keys[nr++] = keys[q];
+            }
+        }
+        trjitt_sim_snapshot_find_accounts(b->snap, keys, nr, refs);
+        size_t r = 0U;
+        for (size_t i = at; i < end; i++) {
+            const FxTmpl *t = (b->tmpl_of[i] != UINT32_MAX) ? &b->tmpl[b->tmpl_of[i]] : NULL;
+            FxForm *f = &forms[(i - at) * 128U];
+            const TrjittSimTx *tx = &b->txs[i];
+            FxTx *x = &b->tx[i];
+            const uint32_t n = tx->static_accounts_len;
+            const __uint128_t all = fx_all128(n);
+            __uint128_t um = b->umask[i];
+            if (t) um |= all & ~t->shared;
+            const TrjittSimAccountRef *mine = &refs[r];
+            uint64_t h = fx_mix(0x51ED270BULL, b->tmpl_of[i]);
+            h = fx_mix(fx_mix(h, (uint64_t)um), (uint64_t)(um >> 64));
+            for (__uint128_t m = um; m; m &= m - 1) {
+                const uint32_t a = fx_low128(m);
+                if (f[a].kind == FX_POS_OWN) {
+                    fx_form_own(&refs[r++], &f[a]);
+                    h = fx_form_hash(h, &f[a]);
+                } else h = fx_mix(h, (f[a].kind == FX_POS_HOT) ? (uint64_t)(uint32_t)f[a].gid : fx_khash(tx->static_accounts[a]));
+            }
+            FxProto *p = t ? fx_proto(th, h, b->tmpl_of[i], um) : NULL;
+            if (p && p->cls != UINT32_MAX && fx_in_class(b, &b->cls[p->cls], i, f, um)) x->cls = p->cls;
+            else {
+                if (t) for (__uint128_t m = all & ~um; m; m &= m - 1) { const uint32_t a = fx_low128(m); f[a] = t->form[a]; }
+                x->cls = fx_class_of(b, i, f);
+                if (x->cls == UINT32_MAX) { th->failed = 1U; goto done; }
+                if (p) p->cls = x->cls;
+            }
+            const FxLayout *lay = &b->cls[x->cls].lay;
+            if (x->alone || !lay->size) { x->alone = 1U; continue; }
+            uint8_t *rec = (uint8_t *)fx_alloc(&th->pool, lay->size);
+            if (!rec) { th->failed = 1U; goto done; }
+            uint32_t w = 0U;
+            for (__uint128_t m = um; m; m &= m - 1) {
+                const uint32_t a = fx_low128(m);
+                if (f[a].kind != FX_POS_OWN) continue;
+                memcpy(rec + fx_rec_lam(w), &mine[w].lamports, 8U);
+                memcpy(rec + fx_rec_key(lay, w), tx->static_accounts[a], 32U);
+                const uint32_t len = (uint32_t)f[a].data_len, at8 = lay->data[w];
+                if (len & 7U) memset(rec + at8 + (len & ~7U), 0, 8U);
+                if (len) { memcpy(rec + at8, mine[w].data, len); }
+                w++;
+            }
+            for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+                const TrjittSimCompiledIx *c = &tx->instructions[k];
+                const uint32_t from = lay->ix[k] & ~7U, to = (k + 1U < tx->instructions_len) ? lay->ix[k + 1U] & ~7U : lay->size;
+                memset(rec + from, 0, to - from);
+                if (c->data_len) memcpy(rec + lay->ix[k], c->data, c->data_len);
+            }
+            x->rec = rec;
+        }
+    }
+done:
+    free(forms); free(keys); free(hash); free(refs);
+}
+
+/* In what the members of each class differ from its first one. */
+static void fx_job_diffs(TrjittFissionBatch *b, uint32_t tid) {
+    FxThread *th = &b->th[tid];
+    for (;;) {
+        size_t end, at = fx_take(b, 256U, &end);
+        if (at >= b->job_n) return;
+        for (size_t i = at; i < end; i++) {
+            const FxClass *c = &b->cls[b->tx[i].cls];
+            if (c->rep == (uint32_t)i || b->tx[i].alone) continue;
+            uint8_t *d = fx_thread_diff(th, b->tx[i].cls, c->lay.size);
+            if (!d) { th->failed = 1U; return; }
+            fx_diff_rec(d, b->tx[i].rec, b->tx[c->rep].rec, c->lay.size);
+        }
+    }
+}
+
+/* The family of each class, and what is symbolic in it. */
+static int fx_find_families(TrjittFissionBatch *b) {
+    size_t cap = 64U;
+    while (cap < (size_t)b->n_cls * 2U) cap <<= 1;
+    uint32_t *tab = (uint32_t *)calloc(cap, 4U);
+    uint64_t *hs = (uint64_t *)calloc((size_t)b->n_cls + 1U, 8U);
+    b->fam = (FxFam *)fx_zalloc(&b->pool, ((size_t)b->n_cls + 1U) * sizeof(FxFam));
+    uint8_t **diff = (uint8_t **)calloc((size_t)b->n_cls + 1U, sizeof(uint8_t *));
+    int rc = -1;
+    if (!tab || !hs || !b->fam || !diff) goto done;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
+        FxClass *c = &b->cls[ci];
+        const TrjittSimTx *tx = &b->txs[c->rep];
+        const uint32_t n = tx->static_accounts_len;
+        const int alone = b->tx[c->rep].alone;
+        uint64_t h = fx_mix(0xFA31ULL, ((uint64_t)n << 32) | tx->instructions_len);
+        for (uint32_t a = 0U; a < n; a++) h = (c->form[a].kind == FX_POS_COMMON) ? fx_mix(h, fx_khash(tx->static_accounts[a])) : fx_form_hash(h, &c->form[a]);
+        size_t s = (size_t)h & (cap - 1U);
+        uint32_t fi = UINT32_MAX;
+        for (; tab[s] && !alone; s = (s + 1U) & (cap - 1U)) {
+            const FxFam *f = &b->fam[tab[s] - 1U];
+            const TrjittSimTx *r = &b->txs[f->rep];
+            if (hs[tab[s] - 1U] != h || !fx_same_header(r, tx) || !fx_same_ixs(r, tx)) continue;
+            int same = !b->sim.check_blockhash || memcmp(r->recent_blockhash, tx->recent_blockhash, 32U) == 0;
+            for (uint32_t a = 0U; a < n && same; a++) {
+                same = fx_same_form(&f->form[a], &c->form[a]) &&
+                       (c->form[a].kind != FX_POS_COMMON || memcmp(r->static_accounts[a], tx->static_accounts[a], 32U) == 0) &&
+                       /* a program keeps its address */
+                       (!((c->form[a].executable) || ((fx_programs(tx) >> a) & 1)) || memcmp(r->static_accounts[a], tx->static_accounts[a], 32U) == 0);
+            }
+            if (same) { fi = tab[s] - 1U; break; }
+        }
+        if (fi == UINT32_MAX) {
+            fi = b->n_fam++;
+            FxFam *f = &b->fam[fi];
+            hs[fi] = h;
+            if (!alone) tab[s] = fi + 1U;
+            f->rep = c->rep; f->n_accts = n; f->form = c->form; f->lay = c->lay; f->first_cls = UINT32_MAX;
+            f->own = (uint8_t *)fx_alloc(&b->pool, (size_t)n + 1U);
+            f->wpos = (uint8_t *)fx_alloc(&b->pool, (size_t)n + 1U);
+            f->sym = (FxSymAcct *)fx_zalloc(&b->pool, ((size_t)n + 1U) * sizeof(FxSymAcct));
+            f->rec = (FxRec *)fx_zalloc(&b->pool, (size_t)b->opt.max_paths * sizeof(FxRec));
+            if (!f->own || !f->wpos || !f->sym || !f->rec) goto done;
+            if (!alone) { diff[fi] = (uint8_t *)fx_zalloc(&b->pool, f->lay.size); if (!diff[fi]) goto done; }
+            for (uint32_t a = 0U; a < n; a++) {
+                f->own[a] = 0xFFU;
+                if (c->form[a].kind != FX_POS_OWN) continue;
+                f->own[a] = (uint8_t)f->n_own++;
+                if (fx_tx_writable(tx, a)) f->wpos[f->n_w++] = (uint8_t)a;
+            }
+        }
+        FxFam *f = &b->fam[fi];
+        c->fam = fi; c->next = f->first_cls; f->first_cls = ci;
+        f->n_cls++; f->n_members += c->n_members;
+        for (uint32_t t = 0U; t < b->n_threads; t++) {
+            if (ci >= b->th[t].cap_diff || !b->th[t].diff[ci]) continue;
+            for (uint32_t k = 0U; k < f->lay.size; k++) diff[fi][k] |= b->th[t].diff[ci][k];
+        }
+        if (c->rep != f->rep) {
+            fx_diff_rec(diff[fi], b->tx[c->rep].rec, b->tx[f->rep].rec, f->lay.size);
+            const TrjittSimTx *r = &b->txs[f->rep];
+            for (uint32_t a = 0U; a < n; a++) if (c->form[a].kind == FX_POS_HOT && memcmp(r->static_accounts[a], tx->static_accounts[a], 32U) != 0) f->sym[a].key = 1U;
+        }
+        c->path = (FxPath *)fx_zalloc(&b->pool, (size_t)b->opt.max_paths * sizeof(FxPath));
+        if (!c->path) goto done;
+    }
+    for (uint32_t fi = 0U; fi < b->n_fam; fi++) {
+        FxFam *f = &b->fam[fi];
+        const uint8_t *d = diff[fi];
+        const TrjittSimTx *tx = &b->txs[f->rep];
+        if (!d) continue;                   /* alone */
+        for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+            uint32_t lo, hi, any = 0U;
+            fx_param_range(tx, k, &lo, &hi);
+            uint8_t *m = diff[fi] + f->lay.ix[k];
+            for (uint32_t q = 0U; q < tx->instructions[k].data_len; q++) { if (q < lo || q >= hi) m[q] = 0U; any |= m[q]; }
+            if (!any) continue;
+            if (!f->pmask) { f->pmask = (uint8_t **)fx_zalloc(&b->pool, (size_t)tx->instructions_len * sizeof(uint8_t *)); if (!f->pmask) goto done; }
+            f->pmask[k] = m;
+        }
+        for (uint32_t a = 0U; a < f->n_accts; a++) {
+            if (f->form[a].kind == FX_POS_OWN) {
+                const uint32_t w = f->own[a], len = (uint32_t)f->form[a].data_len;
+                uint32_t any = 0U;
+                for (uint32_t q = 0U; q < len; q++) any |= d[f->lay.data[w] + q];
+                f->sym[a].key = f->n_members > 1U;
+                f->sym[a].lam = d[fx_rec_lam(w)] != 0U;
+                f->sym[a].dmask = any ? d + f->lay.data[w] : NULL;
+                f->sym[a].dlen = len;
+            }
+            f->has_sym |= f->sym[a].key | f->sym[a].lam | (f->sym[a].dmask != NULL);
+        }
+    }
+    rc = 0;
+done:
+    free(tab); free(hs); free(diff);
+    return rc;
+}
+
+static int fx_group(TrjittFissionBatch *b) {
+    if (fx_find_hot(b) != 0) return -1;
+    for (uint32_t k = 0U; k < b->n_tmpl; k++) {
+        b->tmpl[k].form = (FxForm *)fx_zalloc(&b->pool, (size_t)b->txs[b->tmpl[k].tx].static_accounts_len * sizeof(FxForm));
+        if (!b->tmpl[k].form) return -1;
+    }
+    fx_run_job(b, fx_job_forms, b->n_tmpl);
+    b->cls_cap = 64U;
+    while (b->cls_cap < b->n * 2U) b->cls_cap <<= 1;
+    b->cls_tab = (uint32_t *)fx_zalloc(&b->pool, b->cls_cap * 4U);
+    /* as many classes as transactions at most; only those there are get touched */
+    b->cls = (FxClass *)fx_alloc(&b->pool, (b->n + 1U) * sizeof(FxClass));
+    if (!b->cls_tab || !b->cls) return -1;
+    fx_run_job(b, fx_job_classes, b->n);
+    if (fx_failed(b)) return -1;
+    /* number the classes by their first member, which stands for them */
+    uint32_t *map = (uint32_t *)malloc(((size_t)b->n_cls + 1U) * 4U), *fill = (uint32_t *)calloc((size_t)b->n_cls + 1U, 4U);
+    FxClass *nc = (FxClass *)fx_zalloc(&b->pool, ((size_t)b->n_cls + 1U) * sizeof(FxClass));
+    uint32_t *mem = (uint32_t *)fx_alloc(&b->pool, (b->n + 1U) * 4U);
+    if (!map || !fill || !nc || !mem) { free(map); free(fill); return -1; }
+    memset(map, 0xFF, ((size_t)b->n_cls + 1U) * 4U);
+    uint32_t next = 0U;
+    for (size_t i = 0U; i < b->n; i++) {
+        FxTx *t = &b->tx[i];
+        if (map[t->cls] == UINT32_MAX) { map[t->cls] = next; nc[next] = b->cls[t->cls]; nc[next].rep = (uint32_t)i; next++; }
+        t->cls = map[t->cls];
+        t->rank = nc[t->cls].n_members++;
+        t->taken = FX_FULL;
+    }
+    b->cls = nc;
+    uint32_t sum = 0U;
+    for (uint32_t c = 0U; c < b->n_cls; c++) { nc[c].mem = mem + sum; sum += nc[c].n_members; }
+    for (size_t i = 0U; i < b->n; i++) nc[b->tx[i].cls].mem[b->tx[i].rank] = (uint32_t)i;
+    free(map); free(fill);
+    for (uint32_t c = 0U; c < b->n_cls; c++) {
+        nc[c].adm = (uint32_t *)fx_zalloc(&b->pool, (size_t)nc[c].n_members * 4U);
+        if (!nc[c].adm) return -1;
+    }
+    fx_run_job(b, fx_job_diffs, b->n);
+    if (fx_failed(b) || fx_find_families(b) != 0) return -1;
+    b->st.n_classes = b->n_cls; b->st.n_families = b->n_fam;
+    FxHotSet hs = { b->n_hot, (const uint8_t (*)[32])b->hot_keys };
+    for (uint32_t t = 0U; t < b->n_threads; t++) if (fx_slicer_set_hot(b->slicers[t], &hs) != 0) return -1;
+    return 0;
+}
 
 /* ---- Phase 1: slicing ------------------------------------------------------------------------------ */
+
+/* The shared accounts of transaction `i` as the engine takes them, reading `arena`. */
+static uint32_t fx_state_of(const TrjittFissionBatch *b, size_t i, const uint8_t *arena, TrjittSimAccountUpdate *st) {
+    const FxForm *form = b->cls[b->tx[i].cls].form;
+    uint32_t n = 0U;
+    for (uint32_t a = 0U; a < b->txs[i].static_accounts_len; a++) {
+        if (form[a].kind != FX_POS_HOT) continue;
+        const FxHot *h = &b->hot[form[a].gid];
+        if (h->detached) { st[n++] = h->cur; continue; }
+        TrjittSimAccountUpdate *u = &st[n++];
+        u->pubkey = h->key; u->owner = h->owner;
+        memcpy(&u->lamports, arena + h->lam_off, 8U);
+        u->data = arena + h->data_off; u->data_len = h->data_len;
+        u->rent_epoch = h->rent_epoch; u->executable = h->executable;
+    }
+    return n;
+}
+static uint32_t fx_requested(const TrjittSimTx *tx, uint8_t (*req)[32]) {
+    uint32_t n = 0U;
+    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) if (fx_tx_writable(tx, a)) memcpy(req[n++], tx->static_accounts[a], 32U);
+    return n;
+}
+
+/* The shared accounts of transaction `i` as they are in `arena`, packed: lamports, data. */
+static uint8_t *fx_witness(TrjittFissionBatch *b, size_t i, const uint8_t *arena) {
+    const FxForm *form = b->cls[b->tx[i].cls].form;
+    size_t len = 8U;
+    for (uint32_t a = 0U; a < b->txs[i].static_accounts_len; a++) if (form[a].kind == FX_POS_HOT) len += 8U + b->hot[form[a].gid].data_len;
+    uint8_t *w = (uint8_t *)fx_alloc(&b->pool, len), *p = w;
+    if (!w) return NULL;
+    for (uint32_t a = 0U; a < b->txs[i].static_accounts_len; a++) {
+        if (form[a].kind != FX_POS_HOT) continue;
+        const FxHot *h = &b->hot[form[a].gid];
+        memcpy(p, arena + h->lam_off, 8U);
+        if (h->data_len) memcpy(p + 8U, arena + h->data_off, h->data_len);
+        p += 8U + h->data_len;
+    }
+    return w;
+}
+static uint32_t fx_state_of_witness(const TrjittFissionBatch *b, size_t i, const uint8_t *wit, TrjittSimAccountUpdate *st) {
+    const FxForm *form = b->cls[b->tx[i].cls].form;
+    uint32_t n = 0U;
+    for (uint32_t a = 0U; a < b->txs[i].static_accounts_len; a++) {
+        if (form[a].kind != FX_POS_HOT) continue;
+        const FxHot *h = &b->hot[form[a].gid];
+        TrjittSimAccountUpdate *u = &st[n++];
+        u->pubkey = h->key; u->owner = h->owner;
+        memcpy(&u->lamports, wit, 8U);
+        u->data = wit + 8U; u->data_len = h->data_len;
+        u->rent_epoch = h->rent_epoch; u->executable = h->executable;
+        wit += 8U + h->data_len;
+    }
+    return n;
+}
 
 /* Keep what the fold needs of a raw path: the nodes its guards and sinks reach. */
 static int fx_keep_raw(FxPool *pool, const FxRawPath *rp, FxRaw *out) {
@@ -598,126 +1324,328 @@ static int fx_keep_raw(FxPool *pool, const FxRawPath *rp, FxRaw *out) {
     return 0;
 }
 
-/* The post images of the accounts only this transaction may change. */
-static int fx_keep_priv(const TrjittFissionBatch *b, FxPool *pool, size_t i, const TrjittSimResult *res, FxPath *p) {
+/* The final images of the own accounts the transaction may write, from a result that has every
+ * writable account in order. */
+static FxImg *fx_keep_images(const TrjittFissionBatch *b, FxPool *pool, size_t i, const TrjittSimResult *res) {
+    const FxFam *f = &b->fam[b->cls[b->tx[i].cls].fam];
     const TrjittSimTx *tx = &b->txs[i];
-    p->priv = (FxPriv *)fx_alloc(pool, ((size_t)res->post_account_count + 1U) * sizeof(FxPriv));
-    if (!p->priv) return -1;
-    p->n_priv = 0U;
-    for (uint32_t q = 0U; q < res->post_account_count; q++) {
-        const TrjittSimAccountPost *pa = &res->post_accounts[q];
-        int shared = 0;
-        for (uint32_t a = 0U; a < tx->static_accounts_len && !shared; a++) {
-            shared = (b->tx[i].gid[a] >= 0 && memcmp(tx->static_accounts[a], pa->pubkey, 32U) == 0);
-        }
-        if (shared) continue;
-        FxPriv *pv = &p->priv[p->n_priv++];
-        memset(pv, 0, sizeof(*pv));
-        memcpy(pv->key, pa->pubkey, 32U);
-        pv->exists = pa->exists;
-        if (!pa->exists) continue;
-        memcpy(pv->owner, pa->owner, 32U);
-        pv->lamports = pa->lamports; pv->data_len = pa->data_len; pv->rent_epoch = pa->rent_epoch;
-        pv->executable = pa->executable;
-        pv->data = (uint8_t *)fx_dup(pool, pa->data, (size_t)pa->data_len);
-        if (!pv->data) return -1;
-    }
-    return 0;
-}
-
-/* A transaction's shared accounts from its packed witness. */
-static uint32_t fx_state_of_witness(const TrjittFissionBatch *b, size_t i, const uint8_t *wit, TrjittSimAccountUpdate *st) {
-    const TrjittSimTx *tx = &b->txs[i];
-    uint32_t n = 0U;
+    FxImg *img = (FxImg *)fx_zalloc(pool, ((size_t)f->n_w + 1U) * sizeof(FxImg));
+    if (!img) return NULL;
+    uint32_t w = 0U, q = 0U;
     for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
-        const int32_t g = b->tx[i].gid[a];
-        if (g < 0) continue;
-        const FxHot *h = &b->hot[g];
-        TrjittSimAccountUpdate *u = &st[n++];
-        u->pubkey = h->key; u->owner = h->owner;
-        memcpy(&u->lamports, wit, 8U);
-        u->data = wit + 8U; u->data_len = h->data_len;
-        u->rent_epoch = h->rent_epoch; u->executable = h->executable;
-        wit += 8U + h->data_len;
+        if (!fx_tx_writable(tx, a)) continue;
+        const uint32_t at = q++;
+        if (f->form[a].kind != FX_POS_OWN) continue;
+        FxImg *m = &img[w++];
+        m->acct = a;
+        if (at >= res->post_account_count || !res->post_accounts) return NULL;
+        const TrjittSimAccountPost *pa = &res->post_accounts[at];
+        m->exists = pa->exists;
+        if (!pa->exists) continue;
+        memcpy(m->owner, pa->owner, 32U);
+        m->lamports = pa->lamports; m->data_len = pa->data_len; m->rent_epoch = pa->rent_epoch; m->executable = pa->executable;
+        m->data = (uint8_t *)fx_dup(pool, pa->data, (size_t)pa->data_len);
+        if (!m->data) return NULL;
     }
-    return n;
+    return img;
 }
 
-static void fx_slice_one(TrjittFissionBatch *b, uint32_t tid, size_t i, const uint8_t *wit) {
-    FxTx *t = &b->tx[i];
-    FxClass *cl = &b->cls[t->cls];
-    FxPath *p = &cl->path[cl->n_paths];
+static void fx_slice_one(TrjittFissionBatch *b, uint32_t tid, uint32_t fi, size_t i, const uint8_t *wit, FxRec *p) {
+    FxFam *f = &b->fam[fi];
+    const FxForm *form = b->cls[b->tx[i].cls].form;
+    const TrjittSimTx *tx = &b->txs[i];
+    FxThread *th = &b->th[tid];
     FxRawPath rp;
     TrjittSimAccountUpdate st[TRJITT_SIM_MAX_TX_ACCOUNTS];
-    const uint32_t n_st = wit ? fx_state_of_witness(b, i, wit, st) : 0U;
+    uint8_t req[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
+    const uint32_t n_st = wit ? fx_state_of_witness(b, i, wit, st) : 0U, n_req = fx_requested(tx, req);
+    const FxSym sym = { (const uint8_t *const *)f->pmask, f->has_sym ? f->sym : NULL };
     memset(p, 0, sizeof(*p));
     p->from = (uint32_t)i;
-    if (fx_slice_tx(b->slicers[tid], &b->txs[i], &b->sim, st, n_st, (const uint8_t (*)[32])t->req, t->n_req,
-                    (const uint8_t *const *)cl->pmask, &rp) != 0) {
-        p->bail = TRJITT_FISSION_BAIL_ENGINE;
-        cl->n_paths++;
-        return;
-    }
-    uint64_t *c = &b->st_thread[(size_t)tid * 8U];
+    if (b->tx[i].alone) { p->bail = TRJITT_FISSION_BAIL_ALIAS; return; }
+    if (fx_slice_tx(b->slicers[tid], tx, &b->sim, st, n_st, (const uint8_t (*)[32])req, n_req,
+                    (f->pmask || f->has_sym) ? &sym : NULL, &rp) != 0) { p->bail = TRJITT_FISSION_BAIL_ENGINE; return; }
+    uint64_t *c = th->st;
     c[0] += rp.insns; c[1] += rp.tainted_insns; c[2] += rp.sliced_frames; c[3] += rp.native_frames;
-    c[4] += rp.n_calls; c[5] += rp.n_nodes; c[6] += rp.n_guards;
+    c[4] += rp.n_calls; c[5] += rp.n_nodes; c[6] += rp.n_guards; c[7]++;
     p->bail = rp.bail; p->err = rp.err; p->units = rp.units; p->fee = rp.fee;
     p->cu_room = (rp.cu_limit > rp.units) ? rp.cu_limit - rp.units : 0ULL;
     if (!p->bail) {
         /* a shared account must come out with the owner, length and flags it had */
         const uint8_t *w = wit;
-        for (uint32_t a = 0U; a < b->txs[i].static_accounts_len && !p->bail; a++) {
-            const int32_t g = t->gid[a];
-            if (g < 0) continue;
-            const FxHot *h = &b->hot[g];
+        uint32_t q = 0U;
+        for (uint32_t a = 0U; a < tx->static_accounts_len && !p->bail; a++) {
+            const int wr = fx_tx_writable(tx, a);
+            const uint32_t at = q;
+            q += (uint32_t)wr;
+            if (form[a].kind != FX_POS_HOT) continue;
+            const FxHot *h = &b->hot[form[a].gid];
             uint64_t lam0;
             memcpy(&lam0, wit ? w : b->arena0 + h->lam_off, 8U);
             if (wit) w += 8U + h->data_len;
-            for (uint32_t q = 0U; q < rp.res->post_account_count; q++) {
-                const TrjittSimAccountPost *pa = &rp.res->post_accounts[q];
-                if (memcmp(b->txs[i].static_accounts[a], pa->pubkey, 32U) != 0) continue;
-                const int was = (lam0 != 0ULL || h->executable);
-                if ((int)pa->exists != was ||
-                    (pa->exists && (pa->data_len != h->data_len || memcmp(pa->owner, h->owner, 32U) != 0 || pa->executable != h->executable))) {
-                    p->bail = TRJITT_FISSION_BAIL_HOT_META;
-                }
-                break;
+            if (!wr || at >= rp.res->post_account_count) continue;
+            const TrjittSimAccountPost *pa = &rp.res->post_accounts[at];
+            const int was = (lam0 != 0ULL || h->executable);
+            if ((int)pa->exists != was ||
+                (pa->exists && (pa->data_len != h->data_len || memcmp(pa->owner, h->owner, 32U) != 0 || pa->executable != h->executable))) {
+                p->bail = TRJITT_FISSION_BAIL_HOT_META;
             }
         }
     }
-    if (!p->bail && (fx_keep_raw(&b->pools[tid], &rp, &p->raw) != 0 || fx_keep_priv(b, &b->pools[tid], i, rp.res, p) != 0)) {
-        p->bail = TRJITT_FISSION_BAIL_TAPE;
+    if (p->bail) return;
+    p->img = fx_keep_images(b, &th->pool, i, rp.res);
+    p->ident = (FxIdent *)fx_dup(&th->pool, rp.ident, (size_t)rp.n_ident * sizeof(FxIdent));
+    p->pda = (FxPda *)fx_dup(&th->pool, rp.pda, (size_t)rp.n_pda * sizeof(FxPda));
+    if (!p->img || !p->ident || !p->pda || fx_keep_raw(&th->pool, &rp, &p->raw) != 0) { p->bail = TRJITT_FISSION_BAIL_TAPE; return; }
+    p->n_pda = rp.n_pda;
+    memcpy(p->q_uses, rp.pda_uses, (size_t)rp.n_pda * 4U);
+    for (uint32_t k = 0U; k < f->n_w; k++) {
+        FxImg *m = &p->img[k];
+        m->touched = rp.touched[m->acct]; m->lam_ident = rp.lam_ident[m->acct];
+        uint32_t lo = 0U;
+        while (lo < rp.n_ident && rp.ident[lo].acct != m->acct) lo++;
+        m->id_lo = lo;
+        while (lo < rp.n_ident && rp.ident[lo].acct == m->acct) lo++;
+        m->id_hi = lo;
     }
-    if (!p->bail) {
-        for (uint32_t s = 0U; s < p->raw.n_sinks; s++) {
-            const FxSink *k = &p->raw.sinks[s];
-            if (!k->hot) continue;
-            const FxHot *h = &b->hot[t->gid[k->acct]];
-            const uint32_t at = (k->off >= FX_LOAD_LAMPORTS) ? h->lam_off + (k->off - FX_LOAD_LAMPORTS) : h->data_off + k->off;
-            for (uint32_t w2 = 0U; w2 < k->width; w2++) {
-                /* a constant that is the byte's value at the start of the batch changes nothing; a
-                 * byte only ever stored to like that stays out of the written set */
-                if (!k->v.node && (uint8_t)(k->v.val >> (8U * w2)) == b->arena0[at + w2]) continue;
-                if (!__atomic_load_n(&b->wmap[at + w2], __ATOMIC_RELAXED)) {
-                    __atomic_store_n(&b->wmap[at + w2], 1U, __ATOMIC_RELAXED);
-                    b->wgrow[tid] = 1U;
-                }
-            }
-        }
-    }
-    cl->n_paths++;
 }
 
-/* One item per class: its first path from its first member, later ones from the member picked. */
 static void fx_job_slice(TrjittFissionBatch *b, uint32_t tid) {
     for (;;) {
-        size_t end, at = fx_take(b, 2U, &end);
+        size_t end, at = fx_take(b, 1U, &end);
         if (at >= b->job_n) return;
-        for (size_t ci = at; ci < end; ci++) {
-            FxClass *c = &b->cls[ci];
-            if (b->round == 0) fx_slice_one(b, tid, c->rep, NULL);
-            else for (uint32_t k = 0U; k < c->n_pick && c->n_paths < b->opt.max_paths; k++) fx_slice_one(b, tid, c->pick[k], b->tx[c->pick[k]].witness);
+        const uint32_t fi = b->slices[at].fam, k = b->slices[at].pick;
+        FxFam *f = &b->fam[fi];
+        const uint64_t t0 = fx_now();
+        fx_slice_one(b, tid, fi, f->pick[k], f->wit[k], &f->rec[b->slices[at].rec]);
+        if (b->debug) fprintf(stderr, "fission: slice on thread %u from %.3f, %.3f ms\n", tid, (double)(t0 % 1000000000ULL) / 1e6, (double)(fx_now() - t0) / 1e6);
+    }
+}
+
+/* Number a new record's address queries among the family's. */
+static int fx_enter_queries(TrjittFissionBatch *b, FxFam *f, FxRec *r) {
+    for (uint32_t k = 0U; k < r->n_pda; k++) {
+        FxPda *p = &r->pda[k];
+        r->q_bump[k] = p->bump;
+        p->bump = 0U; p->pad = 0U;
+        memset(p->e + p->n + 32U, 0, sizeof(p->e) - ((size_t)p->n + 32U) * 4U);
+        memset(p->lit + p->n + 32U, 0, sizeof(p->lit) - ((size_t)p->n + 32U));
+        for (uint32_t j = 0U; j < p->n + 32U; j++) {
+            /* seeds that are an earlier query's answer */
+            const uint32_t e = p->e[j];
+            if ((e >> 31) && ((e >> 24) & 0x7FU) == FX_PDA_ACCT) p->e[j] = (e & 0xFF000000U) | (r->q[(e & 0xFFFFFFU) >> 6] * 64U + (e & 63U));
         }
+        for (uint32_t j = 0U; j < 32U; j++) if (p->xe[j]) p->xlit[j] = 0U;
+        uint32_t at = 0U;
+        while (at < f->n_pda && memcmp(&f->pda[at], p, sizeof(*p)) != 0) at++;
+        if (at == f->n_pda) {
+            if (f->n_pda == f->cap_pda) {
+                const uint32_t cap = f->cap_pda ? f->cap_pda * 2U : 16U;
+                FxPda *np = (FxPda *)fx_alloc(&b->pool, (size_t)cap * sizeof(FxPda));
+                if (!np) return -1;
+                if (f->n_pda) memcpy(np, f->pda, (size_t)f->n_pda * sizeof(FxPda));
+                for (uint32_t ci = f->first_cls; ci != UINT32_MAX; ci = b->cls[ci].next) {
+                    FxAns *na = (FxAns *)fx_zalloc(&b->pool, (size_t)cap * sizeof(FxAns));
+                    if (!na) return -1;
+                    if (f->n_pda) memcpy(na, b->cls[ci].ans, (size_t)f->n_pda * sizeof(FxAns));
+                    b->cls[ci].ans = na;
+                }
+                f->pda = np; f->cap_pda = cap;
+            }
+            f->pda[f->n_pda++] = *p;
+        }
+        r->q[k] = (uint16_t)at;
+    }
+    for (uint32_t id = 1U; id <= r->raw.n_nodes; id++) {
+        FxNode *n = &r->raw.nodes[id];
+        if (n->op == TRJITT_FX_LOAD && n->a == FX_PDA_ACCT) n->x = (uint32_t)r->q[n->x >> 6] * 64U + (n->x & 63U);
+    }
+    return 0;
+}
+
+/* ---- parameters of a member --------------------------------------------------------------------------- */
+
+static inline uint32_t fx_member_ans(const FxAns *q, uint32_t rank) { return q->constant ? 0U : rank; }
+
+/* How the parameter `src` is read. */
+static FxGet fx_get_of(const FxFam *f, uint64_t src) {
+    const uint32_t a = FX_PSRC_ACCT(src), off = FX_PSRC_OFF(src);
+    FxGet g = { 0U, 0U, (uint8_t)FX_PSRC_W(src), 0U };
+    if (a == FX_PARAM_ACCT) g.off = f->lay.ix[off >> 12] + (off & 0xFFFU);
+    else if (a == FX_PDA_ACCT) { g.answer = 1U; g.query = (uint16_t)(off >> 6); g.off = off & 63U; }
+    else if (off >= FX_LAM_OFF) g.off = fx_rec_lam(f->own[a]) + (off - FX_LAM_OFF);
+    else if (off >= FX_KEY_OFF) g.off = fx_rec_key(&f->lay, f->own[a]) + (off - FX_KEY_OFF);
+    else g.off = f->lay.data[f->own[a]] + off;
+    return g;
+}
+static FxGet *fx_gets(FxPool *pool, const FxFam *f, const uint64_t *psrc, const uint16_t *takes, uint32_t n) {
+    FxGet *g = (FxGet *)fx_alloc(pool, ((size_t)n + 1U) * sizeof(FxGet));
+    for (uint32_t q = 0U; q < n && g; q++) g[q] = fx_get_of(f, psrc[takes ? takes[q] : q]);
+    return g;
+}
+static inline void fx_gather(const FxClass *c, const FxTx *t, const FxGet *g, uint32_t n, uint64_t *raw) {
+    const uint8_t *rec = t->rec;
+    for (uint32_t q = 0U; q < n; q++) {
+        uint64_t v;
+        if (__builtin_expect(g[q].answer, 0)) {
+            const FxAns *a = &c->ans[g[q].query];
+            const uint32_t m = fx_member_ans(a, t->rank);
+            if (g[q].off >= 32U) { raw[q] = a->bump[m]; continue; }
+            v = 0ULL;
+            memcpy(&v, a->addr + (size_t)m * 32U + g[q].off, g[q].w);
+        } else {
+            /* a record ends in eight bytes nobody asks for */
+            memcpy(&v, rec + g[q].off, 8U);
+            v &= UINT64_MAX >> (64U - 8U * g[q].w);
+        }
+        raw[q] = v;
+    }
+}
+
+/* Is byte `off` of account `a` the same for every member of the class? Then `*v` gets its `w` bytes. */
+static int fx_class_const(const TrjittFissionBatch *b, const FxClass *c, uint32_t a, uint32_t off, uint32_t w, uint64_t *v) {
+    if (a == FX_PARAM_ACCT) return 0;
+    if (a == FX_PDA_ACCT) {
+        const FxAns *q = &c->ans[off >> 6];
+        if (!q->constant) return 0;
+        *v = 0ULL;
+        if ((off & 63U) >= 32U) *v = q->bump[0]; else memcpy(v, q->addr + (off & 63U), w);
+        return 1;
+    }
+    if (c->form[a].kind == FX_POS_OWN) return 0;
+    if (off < FX_KEY_OFF || off >= FX_KEY_OFF + 32U) return 0;
+    *v = 0ULL;
+    memcpy(v, b->txs[c->rep].static_accounts[a] + (off - FX_KEY_OFF), w);
+    return 1;
+}
+
+/* ---- address queries ------------------------------------------------------------------------------------ */
+
+/* `len` bytes at `at` of a member's message: literal (`acct` 0xFF, `part` 0), of an earlier answer
+ * (`acct` 0xFF, `part` bytes per member), or at `off` of the address of account `acct` (`part` 0) or
+ * of the member's record (`part` 1). */
+typedef struct FxRun { const uint8_t *src; uint32_t at, len, off; uint8_t acct, part; } FxRun;
+
+static void fx_job_queries(TrjittFissionBatch *b, uint32_t tid) {
+    FxThread *th = &b->th[tid];
+    if (!th->pda) th->pda = fx_pda_solver_new();
+    enum { STEP = 2048 };
+    FxPdaJob *jobs = (FxPdaJob *)malloc((size_t)STEP * sizeof(FxPdaJob));
+    uint8_t *msg = (uint8_t *)malloc((size_t)STEP * (FX_PDA_BYTES + 64U));
+    if (!jobs || !msg || !th->pda) { th->failed = 1U; goto done; }
+    for (;;) {
+        size_t end, at = fx_take(b, 1U, &end);
+        if (at >= b->job_n) break;
+        FxClass *c = &b->cls[b->work[at * 3U]];
+        const FxFam *f = &b->fam[c->fam];
+        const uint32_t qi = b->work[at * 3U + 1U], from = b->work[at * 3U + 2U];
+        const FxPda *p = &f->pda[qi];
+        FxAns *q = &c->ans[qi];
+        const uint32_t n = q->constant ? 1U : c->n_members, to = (n - from < STEP) ? n : from + STEP;
+        const uint32_t len = p->n + 32U, stride = len + (p->expect ? 32U : 0U);
+        /* where each run of bytes comes from; those of the whole class are copied from its first member */
+        FxRun run[2U * (FX_PDA_BYTES + 32U)];
+        uint32_t n_run = 0U;
+        for (uint32_t part = 0U; part < (p->expect ? 2U : 1U); part++) {
+            const uint32_t *e = part ? p->xe : p->e, pn = part ? 32U : len;
+            const uint8_t *lit = part ? p->xlit : p->lit;
+            for (uint32_t k = 0U; k < pn;) {
+                FxRun *r = &run[n_run++];
+                uint32_t l = 1U;
+                r->at = (part ? len : 0U) + k; r->acct = 0xFFU; r->part = 0U; r->off = 0U; r->src = lit + k;
+                if (!e[k]) while (k + l < pn && !e[k + l]) l++;
+                else {
+                    const uint32_t a = (e[k] >> 24) & 0x7FU, off = e[k] & 0xFFFFFFU;
+                    while (k + l < pn && e[k + l] == e[k] + l && (a != FX_PDA_ACCT || (off & 63U) + l != 32U)) l++;
+                    if (a == FX_PDA_ACCT) {         /* an answer, one per member: `part` bytes apart */
+                        const FxAns *an = &c->ans[off >> 6];
+                        const int bump = (off & 63U) >= 32U;
+                        r->src = bump ? an->bump : an->addr + (off & 63U); r->part = bump ? 1U : 32U; r->off = off >> 6;
+                    }
+                    else if (a < FX_PDA_ACCT && c->form[a].kind != FX_POS_OWN) { r->acct = (uint8_t)a; r->off = off - FX_KEY_OFF; }  /* a shared account's address */
+                    else { r->acct = 0U; r->part = 1U; r->off = fx_get_of(f, FX_PSRC(1U, a, off)).off; }
+                }
+                r->len = l;
+                k += l;
+            }
+        }
+        for (uint32_t m = from; m < to; m++) {
+            const size_t i = c->mem[m];
+            uint8_t *d = msg + (size_t)(m - from) * stride;
+            for (uint32_t k = 0U; k < n_run; k++) {
+                const FxRun *r = &run[k];
+                const uint8_t *src = r->src;
+                if (r->acct != 0xFFU) switch (r->part) {
+                    case 0U: src = b->txs[i].static_accounts[r->acct] + r->off; break;
+                    default: src = b->tx[i].rec + r->off; break;
+                } else if (r->part) src += (size_t)fx_member_ans(&c->ans[r->off], m) * r->part;
+                if (r->len == 32U) memcpy(d + r->at, src, 32U); else memcpy(d + r->at, src, r->len);
+            }
+            jobs[m - from] = (FxPdaJob){ .msg = d, .program = d + p->n, .want = p->expect ? d + len : NULL, .n = p->n, .kind = p->kind };
+        }
+        if (fx_pda_solve(th->pda, jobs, to - from) != 0) { th->failed = 1U; break; }
+        for (uint32_t m = from; m < to; m++) {
+            q->ok[m] = jobs[m - from].ok; q->bump[m] = jobs[m - from].bump;
+            if (q->addr) memcpy(q->addr + (size_t)m * 32U, jobs[m - from].addr, 32U);
+        }
+    }
+done:
+    free(jobs); free(msg);
+}
+
+static int fx_need_work(TrjittFissionBatch *b, size_t words) {
+    if (words <= b->cap_work) return 0;
+    const size_t cap = (words * 2U < 4096U) ? 4096U : words * 2U;
+    uint32_t *w = (uint32_t *)fx_alloc(&b->pool, cap * 4U);
+    if (!w) return -1;
+    if (b->cap_work) memcpy(w, b->work, b->cap_work * 4U);
+    b->work = w; b->cap_work = cap;
+    return 0;
+}
+
+/* Answer the queries nobody has yet, for every member. An answer may be a later query's seed. */
+static int fx_answer_queries(TrjittFissionBatch *b) {
+    for (;;) {
+        size_t n = 0U;
+        for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
+            FxClass *c = &b->cls[ci];
+            const FxFam *f = &b->fam[c->fam];
+            uint32_t first = 0U;
+            while (first < f->n_pda && c->ans[first].done) first++;
+            for (uint32_t qi = first; qi < f->n_pda; qi++) {
+                FxAns *q = &c->ans[qi];
+                const FxPda *p = &f->pda[qi];
+                if (q->done) continue;
+                int ready = 1, constant = 1;
+                for (uint32_t part = 0U; part < 2U; part++) {
+                    const uint32_t *e = part ? p->xe : p->e;
+                    for (uint32_t k = 0U; k < (part ? 32U : p->n + 32U) && ready; k++) {
+                        if (!e[k]) continue;
+                        const uint32_t a = (e[k] >> 24) & 0x7FU, off = e[k] & 0xFFFFFFU;
+                        uint64_t v;
+                        if (a == FX_PDA_ACCT && c->ans[off >> 6].done != 2U) { ready = 0; break; }
+                        constant &= fx_class_const(b, c, a, off, 1U, &v);
+                    }
+                }
+                if (!ready) continue;
+                const uint32_t m = constant ? 1U : c->n_members;
+                q->constant = (uint8_t)constant;
+                q->ok = (uint8_t *)fx_alloc(&b->pool, m); q->bump = (uint8_t *)fx_alloc(&b->pool, m);
+                q->addr = p->expect ? NULL : (uint8_t *)fx_alloc(&b->pool, (size_t)m * 32U);
+                if (!q->ok || !q->bump || (!p->expect && !q->addr)) return -1;
+                q->done = 1U;
+                b->st.n_derivations += m;
+                for (uint32_t from = 0U; from < m; from += 2048U) {
+                    if (fx_need_work(b, n * 3U + 3U) != 0) return -1;
+                    b->work[n * 3U] = ci; b->work[n * 3U + 1U] = qi; b->work[n * 3U + 2U] = from;
+                    n++;
+                }
+            }
+        }
+        if (n == 0U) return 0;
+        fx_run_job(b, fx_job_queries, n);
+        if (fx_failed(b)) return -1;
+        for (size_t k = 0U; k < n; k++) b->cls[b->work[k * 3U]].ans[b->work[k * 3U + 1U]].done = 2U;
     }
 }
 
@@ -729,37 +1657,29 @@ typedef struct FxTape {
     TrjittFissionOp ops[FX_TAPE_OPS];
     uint32_t    n_ops;
     uint64_t    params[FX_TAPE_PARAMS];
+    uint64_t    psrc[FX_TAPE_PARAMS];
     uint32_t    n_params;
     FxShapeCall calls[FX_TAPE_CALLS];
-    uint32_t    n_calls, n_loads, n_pouts;
+    uint32_t    n_calls, n_loads, n_patch;
     uint32_t    cse[2048];
     uint32_t    rec[FX_TAPE_CALLS];
-    uint32_t    psrc[FX_TAPE_PARAMS];
-    int         has_psrc;
     uint32_t    n_ro;
     const TrjittSimdProgram *ro[8];
-    FxPatch     patch[256];
-    int         bad;
-    int         has_skip;
+    FxPatch     patch[FX_TAPE_PATCH];
+    int         bad, has_skip;
+    int64_t     extra, extra_pos;       /* instructions of calls on constants beyond what was recorded; the longer ones alone */
+    uint8_t     need[FX_TAPE_OPS];
+    uint16_t    map[FX_TAPE_OPS], pmap[FX_TAPE_PARAMS];
 } FxTape;
 
-static uint16_t fx_tp_param(FxTape *t, uint64_t v) {
-    for (uint32_t i = 0U; i < t->n_params; i++) if (t->params[i] == v && t->psrc[i] == UINT32_MAX) return (uint16_t)(FX_PARAM | i);
+static uint16_t fx_tp_param(FxTape *t, uint64_t v, uint64_t src) {
+    for (uint32_t i = 0U; i < t->n_params; i++) if (t->psrc[i] == src && (src != FX_NOSRC || t->params[i] == v)) return (uint16_t)(FX_PARAM | i);
     if (t->n_params == FX_TAPE_PARAMS) { t->bad = TRJITT_FISSION_BAIL_PARAMS; return FX_PARAM; }
-    t->params[t->n_params] = v;
-    t->psrc[t->n_params] = UINT32_MAX;
-    return (uint16_t)(FX_PARAM | t->n_params++);
-}
-/* A parameter that is bytes of the transaction's instruction data. */
-static uint16_t fx_tp_param_src(FxTape *t, uint64_t v, uint32_t src) {
-    for (uint32_t i = 0U; i < t->n_params; i++) if (t->psrc[i] == src) return (uint16_t)(FX_PARAM | i);
-    if (t->n_params == FX_TAPE_PARAMS) { t->bad = TRJITT_FISSION_BAIL_PARAMS; return FX_PARAM; }
-    t->params[t->n_params] = v;
+    t->params[t->n_params] = (src == FX_NOSRC) ? v : 0ULL;
     t->psrc[t->n_params] = src;
-    t->has_psrc = 1;
     return (uint16_t)(FX_PARAM | t->n_params++);
 }
-static inline uint16_t fx_tp_ref(FxTape *t, FxFv v) { return v.sym ? v.ref : fx_tp_param(t, v.c); }
+static inline uint16_t fx_tp_ref(FxTape *t, FxFv v) { return v.sym ? v.ref : fx_tp_param(t, v.c, FX_NOSRC); }
 
 static uint16_t fx_tp_op(FxTape *t, uint8_t op, uint8_t aux, uint16_t a, uint16_t b, uint16_t c, uint16_t d, uint32_t imm, int cse) {
     TrjittFissionOp o = { op, aux, a, b, c, d, 0U, imm };
@@ -782,90 +1702,226 @@ static uint16_t fx_tp_op(FxTape *t, uint8_t op, uint8_t aux, uint16_t a, uint16_
     return (uint16_t)t->n_ops++;
 }
 
+static inline FxFv fx_fc(uint64_t c) { return (FxFv){ 0U, 0U, c }; }
+static inline FxFv fx_fs(uint16_t r) { return (FxFv){ 1U, r, 0ULL }; }
+static inline const TrjittFissionOp *fx_def(const FxTape *t, FxFv v) { return (v.sym && !(v.ref & FX_PARAM)) ? &t->ops[v.ref] : NULL; }
+static int fx_ref_const(const FxTape *t, uint16_t r, uint64_t *c) {
+    if (!(r & FX_PARAM) || t->psrc[r & 0x7FFFU] != FX_NOSRC) return 0;
+    *c = t->params[r & 0x7FFFU];
+    return 1;
+}
+static FxFv fx_of_ref(const FxTape *t, uint16_t r) { uint64_t c; return fx_ref_const(t, r, &c) ? fx_fc(c) : fx_fs(r); }
+static int fx_is_bool(const FxTape *t, FxFv v, int depth) {
+    if (!v.sym) return v.c <= 1ULL;
+    const TrjittFissionOp *o = fx_def(t, v);
+    if (!o || depth > 3) return 0;
+    if ((o->op >= TRJITT_FX_EQ && o->op <= TRJITT_FX_SET) || o->op == TRJITT_FX_ACCEQ) return 1;
+    if (o->op == TRJITT_FX_AND) return fx_is_bool(t, fx_of_ref(t, o->a), depth + 1) || fx_is_bool(t, fx_of_ref(t, o->b), depth + 1);
+    if (o->op == TRJITT_FX_OR || o->op == TRJITT_FX_XOR || o->op == TRJITT_FX_MUL) return fx_is_bool(t, fx_of_ref(t, o->a), depth + 1) && fx_is_bool(t, fx_of_ref(t, o->b), depth + 1);
+    return 0;
+}
+
+/* `x op y` on folded values, with the identities that the byte-wise accesses, carries and
+ * comparisons of compiled code leave behind. */
+static FxFv fx_tp_bin(FxTape *t, uint8_t op, FxFv x, FxFv y, int depth) {
+    if (!x.sym && !y.sym) return fx_fc(fx_eval_op(op, x.c, y.c));
+    if (!x.sym && (op == TRJITT_FX_ADD || op == TRJITT_FX_MUL || op == TRJITT_FX_OR || op == TRJITT_FX_AND || op == TRJITT_FX_XOR ||
+                   op == TRJITT_FX_EQ || op == TRJITT_FX_NE || op == TRJITT_FX_SET)) { const FxFv z = x; x = y; y = z; }
+    const int yc = !y.sym, xc = !x.sym;
+    if (!yc && !xc && x.ref == y.ref) {
+        switch (op) {
+            case TRJITT_FX_EQ: case TRJITT_FX_LEU: case TRJITT_FX_LES: return fx_fc(1ULL);
+            case TRJITT_FX_NE: case TRJITT_FX_LTU: case TRJITT_FX_LTS: case TRJITT_FX_SUB: case TRJITT_FX_XOR: case TRJITT_FX_CMP8: return fx_fc(0ULL);
+            case TRJITT_FX_AND: case TRJITT_FX_OR: return x;
+            default: break;
+        }
+    }
+    if (yc) {
+        const uint64_t c = y.c;
+        switch (op) {
+            case TRJITT_FX_LTU: if (c == 0ULL) return fx_fc(0ULL); break;       /* nothing is below zero */
+            case TRJITT_FX_LEU: if (c == UINT64_MAX) return fx_fc(1ULL); break;
+            case TRJITT_FX_OR: case TRJITT_FX_XOR: case TRJITT_FX_ADD: case TRJITT_FX_SUB: if (c == 0ULL) return x; break;
+            case TRJITT_FX_SHL: case TRJITT_FX_SHR: case TRJITT_FX_SAR: {
+                if ((c & 63ULL) == 0ULL) return x;
+                const TrjittFissionOp *o = fx_def(t, x);
+                uint64_t k;
+                if (op == TRJITT_FX_SHR && c == 32ULL && o && o->op == TRJITT_FX_SHL && fx_ref_const(t, o->b, &k) && k == 32ULL) {
+                    return fx_fs(fx_tp_op(t, TRJITT_FX_ZEXT32, 0U, o->a, 0U, 0U, 0U, 0U, 1));
+                }
+                break;
+            }
+            case TRJITT_FX_MUL: if (c == 0ULL) return fx_fc(0ULL); if (c == 1ULL) return x; break;
+            case TRJITT_FX_AND:
+                if (c == 0ULL) return fx_fc(0ULL);
+                if (c == UINT64_MAX) return x;
+                if (fx_is_bool(t, x, 0)) return (c & 1ULL) ? x : fx_fc(0ULL);
+                break;
+            case TRJITT_FX_EQ: case TRJITT_FX_NE: {
+                const TrjittFissionOp *o = fx_def(t, x);
+                if (o && c <= 1ULL && fx_is_bool(t, x, 0)) {
+                    if ((op == TRJITT_FX_NE) == (c == 0ULL)) return x;
+                    /* the opposite comparison */
+                    if (depth < 4) switch (o->op) {
+                        case TRJITT_FX_EQ:  return fx_tp_bin(t, TRJITT_FX_NE, fx_of_ref(t, o->a), fx_of_ref(t, o->b), depth + 1);
+                        case TRJITT_FX_NE:  return fx_tp_bin(t, TRJITT_FX_EQ, fx_of_ref(t, o->a), fx_of_ref(t, o->b), depth + 1);
+                        case TRJITT_FX_LTU: return fx_tp_bin(t, TRJITT_FX_LEU, fx_of_ref(t, o->b), fx_of_ref(t, o->a), depth + 1);
+                        case TRJITT_FX_LEU: return fx_tp_bin(t, TRJITT_FX_LTU, fx_of_ref(t, o->b), fx_of_ref(t, o->a), depth + 1);
+                        case TRJITT_FX_LTS: return fx_tp_bin(t, TRJITT_FX_LES, fx_of_ref(t, o->b), fx_of_ref(t, o->a), depth + 1);
+                        case TRJITT_FX_LES: return fx_tp_bin(t, TRJITT_FX_LTS, fx_of_ref(t, o->b), fx_of_ref(t, o->a), depth + 1);
+                        default: break;
+                    }
+                } else if (o && c == 0ULL && (o->op == TRJITT_FX_SUB || o->op == TRJITT_FX_XOR) && depth < 4) {
+                    return fx_tp_bin(t, op, fx_of_ref(t, o->a), fx_of_ref(t, o->b), depth + 1);
+                }
+                break;
+            }
+            default: break;
+        }
+    }
+    if (xc) {
+        if (op == TRJITT_FX_LEU && x.c == 0ULL) return fx_fc(1ULL);
+        if (op == TRJITT_FX_LTU && x.c == UINT64_MAX) return fx_fc(0ULL);
+    }
+    const uint16_t rx = fx_tp_ref(t, x), ry = fx_tp_ref(t, y);
+    return fx_fs(fx_tp_op(t, op, 0U, rx, ry, 0U, 0U, 0U, 1));
+}
+
+static void fx_tp_guard(FxTape *t, FxFv v, uint32_t expect) {
+    /* only whether the value is zero matters */
+    for (;;) {
+        const TrjittFissionOp *o = fx_def(t, v);
+        uint64_t c;
+        if (!o || (o->op != TRJITT_FX_NE && o->op != TRJITT_FX_EQ) || !fx_ref_const(t, o->b, &c) || c != 0ULL) break;
+        if (o->op == TRJITT_FX_EQ) expect ^= 1U;
+        v = fx_of_ref(t, o->a);
+    }
+    (void)fx_tp_op(t, TRJITT_FX_GUARD, (uint8_t)expect, v.ref, 0U, 0U, 0U, 0U, 1);
+}
+
 static inline int fx_in_w(const TrjittFissionBatch *b, uint32_t at, uint32_t w) {
     for (uint32_t k = 0U; k < w; k++) if (b->wmap[at + k]) return 1;
     return 0;
 }
+static inline void fx_relied_on(const TrjittFissionBatch *b, uint32_t at, uint32_t w) {
+    for (uint32_t k = 0U; k < w; k++) if (!__atomic_load_n(&b->rmap[at + k], __ATOMIC_RELAXED)) __atomic_store_n(&b->rmap[at + k], 1U, __ATOMIC_RELAXED);
+}
+static inline uint32_t fx_arena_at(const FxHot *h, uint32_t x) { return (x >= FX_LOAD_LAMPORTS) ? h->lam_off + (x - FX_LOAD_LAMPORTS) : h->data_off + x; }
 
-/* Fold a recorded path against the bytes the batch never stores to. */
-static void fx_fold_path(TrjittFissionBatch *b, size_t i, FxPath *p, FxTape *t, FxFv *fv) {
+/* Operands of an operation of a folded path that are references: `f[0 .. n)`. */
+static int fx_op_refs(TrjittFissionOp *o, uint16_t *f[4]) {
+    if (fx_op_is_binary(o->op)) { f[0] = &o->a; f[1] = &o->b; return 2; }
+    if (fx_op_is_unary(o->op) || o->op == TRJITT_FX_ROLOAD || o->op == TRJITT_FX_ACCA || o->op == TRJITT_FX_ACCB ||
+        o->op == TRJITT_FX_GUARD || o->op == TRJITT_FX_STORE || o->op == TRJITT_FX_OUT || o->op == TRJITT_FX_CALLOUT) { f[0] = &o->a; return 1; }
+    return 0;
+}
+
+/* Drop what nothing uses and number the rest again. */
+static void fx_tp_sweep(FxTape *t) {
+    memset(t->need, 0, t->n_ops);
+    memset(t->pmap, 0, sizeof(t->pmap));
+    #define NEED(r) do { const uint16_t r_ = (r); if (r_ & FX_PARAM) t->pmap[r_ & 0x7FFFU] = 1U; else t->need[r_] = 1U; } while (0)
+    int acc = 0;
+    for (uint32_t i = t->n_ops; i-- > 0U;) {
+        TrjittFissionOp *o = &t->ops[i];
+        switch (o->op) {
+            case TRJITT_FX_GUARD: case TRJITT_FX_STORE: case TRJITT_FX_OUT: case TRJITT_FX_CALLF: t->need[i] = 1U; break;
+            case TRJITT_FX_CALLOUT: t->need[i] = 1U; break;     /* a call's operations stay together */
+            case TRJITT_FX_ACCEQ: acc = t->need[i]; break;
+            case TRJITT_FX_ACCA: case TRJITT_FX_ACCB: case TRJITT_FX_ACCZ: t->need[i] = (uint8_t)acc; break;
+            default: break;
+        }
+        if (!t->need[i]) continue;
+        uint16_t *f[4];
+        const int n = fx_op_refs(o, f);
+        for (int k = 0; k < n; k++) NEED(*f[k]);
+        if (o->op == TRJITT_FX_CALLF) {
+            const FxShapeCall *sc = &t->calls[o->imm];
+            for (uint32_t j = 0U; j < 5U; j++) NEED(sc->reg[j]);
+            for (uint32_t j = 0U; j < sc->c.n_in; j++) NEED(sc->in[j]);
+        }
+    }
+    #undef NEED
+    uint32_t np = 0U, no = 0U, nl = 0U;
+    for (uint32_t p = 0U; p < t->n_params; p++) {
+        if (!t->pmap[p]) continue;
+        t->params[np] = t->params[p]; t->psrc[np] = t->psrc[p];
+        t->pmap[p] = (uint16_t)np++;
+    }
+    #define MOVE(r) ((uint16_t)(((r) & FX_PARAM) ? (FX_PARAM | t->pmap[(r) & 0x7FFFU]) : t->map[(r)]))
+    for (uint32_t i = 0U; i < t->n_ops; i++) {
+        if (!t->need[i]) continue;
+        TrjittFissionOp o = t->ops[i];
+        uint16_t *f[4];
+        const int n = fx_op_refs(&o, f);
+        for (int k = 0; k < n; k++) *f[k] = MOVE(*f[k]);
+        if (o.op == TRJITT_FX_LOAD) o.d = (uint16_t)nl++;
+        if (o.op == TRJITT_FX_CALLF) {
+            FxShapeCall *sc = &t->calls[o.imm];
+            sc->at = (uint16_t)no;
+            for (uint32_t j = 0U; j < 5U; j++) sc->reg[j] = MOVE(sc->reg[j]);
+            for (uint32_t j = 0U; j < sc->c.n_in; j++) sc->in[j] = MOVE(sc->in[j]);
+        }
+        t->map[i] = (uint16_t)no;
+        t->ops[no++] = o;
+    }
+    #undef MOVE
+    t->n_params = np; t->n_ops = no; t->n_loads = nl;
+}
+
+/* Fold a recorded path against what is constant for the class. Sets `t->bad` when it cannot be a
+ * tape, or to -1 when no member of the class can take it. */
+static void fx_fold_path(const TrjittFissionBatch *b, const FxClass *cl, const FxRec *p, FxTape *t, FxFv *fv) {
     const FxRaw *raw = &p->raw;
-    const FxTx *tx = &b->tx[i];
+    const FxFam *f = &b->fam[cl->fam];
+    const TrjittSimTx *rtx = &b->txs[cl->rep];
     memset(t->cse, 0, sizeof(t->cse));
-    t->n_ops = 0U; t->n_params = 0U; t->n_calls = 0U; t->n_loads = 0U; t->n_pouts = 0U; t->bad = 0; t->has_skip = 0; t->has_psrc = 0; t->n_ro = 0U;
+    t->n_ops = 0U; t->n_params = 0U; t->n_calls = 0U; t->n_loads = 0U; t->n_patch = 0U; t->bad = 0; t->has_skip = 0; t->n_ro = 0U;
+    t->extra = 0; t->extra_pos = 0;
     struct { uint8_t sym; uint16_t at; uint64_t r0, steps, out[FX_CALL_MAX_OUT]; } cr[64];
     if (raw->n_calls > sizeof(cr) / sizeof(cr[0])) { t->bad = TRJITT_FISSION_BAIL_TAPE; return; }
 
-    #define OPND(o) ((o).node ? fv[(o).node] : (FxFv){ 0U, 0U, (o).val })
+    #define OPND(o) ((o).node ? fv[(o).node] : fx_fc((o).val))
     for (uint32_t id = 1U; id <= raw->n_nodes && !t->bad; id++) {
         const FxNode *n = &raw->nodes[id];
         FxFv r = { 0U, 0U, 0ULL };
-        if (n->op == TRJITT_FX_LOAD && n->a == FX_PARAM_ACCT) {
-            /* instruction-data bytes: a parameter every member of the class fills from its own */
-            const uint32_t ix = n->x >> 12, off = n->x & 0xFFFU;
-            if (ix >= b->txs[i].instructions_len || off + n->aux > b->txs[i].instructions[ix].data_len) { t->bad = TRJITT_FISSION_BAIL_TAPE; break; }
-            r.sym = 1U;
-            r.ref = fx_tp_param_src(t, n->val, FX_PSRC(n->aux, ix, off));
-        } else if (n->op == TRJITT_FX_LOAD) {
-            const int32_t g = (n->a < b->txs[i].static_accounts_len) ? tx->gid[n->a] : -1;
-            if (g < 0) { t->bad = TRJITT_FISSION_BAIL_HOT_META; break; }
-            const FxHot *h = &b->hot[g];
-            const uint32_t w = n->aux;
-            const uint32_t at = (n->x >= FX_LOAD_LAMPORTS) ? h->lam_off + (n->x - FX_LOAD_LAMPORTS) : h->data_off + n->x;
-            if (n->x < FX_LOAD_LAMPORTS && n->x + w > h->data_len) { t->bad = TRJITT_FISSION_BAIL_HOT_META; break; }
-            if (fx_in_w(b, at, w)) {
-                const uint32_t before = t->n_ops;
-                r.sym = 1U;
-                r.ref = fx_tp_op(t, TRJITT_FX_LOAD, (uint8_t)w, 0U, 0U, 0U, 0U, at, 1);
-                if (t->n_ops != before) t->ops[r.ref].d = (uint16_t)t->n_loads++;
+        if (n->op == TRJITT_FX_LOAD) {
+            const uint32_t w = n->aux, off = fx_x_to_off(n->x);
+            if (n->a >= FX_PDA_ACCT || cl->form[n->a].kind != FX_POS_HOT || (off >= FX_KEY_OFF && off < FX_KEY_OFF + 32U)) {
+                /* a parameter, or the same for the whole class */
+                if (!fx_class_const(b, cl, n->a, off, w, &r.c)) {
+                    if (n->a == FX_PARAM_ACCT && ((off >> 12) >= rtx->instructions_len || (off & 0xFFFU) + w > rtx->instructions[off >> 12].data_len)) { t->bad = TRJITT_FISSION_BAIL_TAPE; break; }
+                    r = fx_fs(fx_tp_param(t, 0ULL, FX_PSRC(w, n->a, off)));
+                }
             } else {
-                memcpy(&r.c, b->arena0 + at, w);
+                const FxHot *h = &b->hot[cl->form[n->a].gid];
+                const uint32_t at = fx_arena_at(h, n->x);
+                if (n->x < FX_LOAD_LAMPORTS && n->x + w > h->data_len) { t->bad = TRJITT_FISSION_BAIL_HOT_META; break; }
+                if (fx_in_w(b, at, w)) r = fx_fs(fx_tp_op(t, TRJITT_FX_LOAD, (uint8_t)w, 0U, 0U, 0U, 0U, at, 1));
+                else { memcpy(&r.c, b->arena0 + at, w); fx_relied_on(b, at, w); }
             }
         } else if (fx_op_is_binary(n->op)) {
-            FxFv x = (n->fl & FX_A_IMM) ? (FxFv){ 0U, 0U, n->imm } : fv[n->a];
-            FxFv y = (n->fl & FX_B_IMM) ? (FxFv){ 0U, 0U, n->imm } : fv[n->b];
-            if (!x.sym && !y.sym) r.c = fx_eval_op(n->op, x.c, y.c);
-            else if (x.sym && y.sym && x.ref == y.ref &&
-                     (n->op == TRJITT_FX_EQ || n->op == TRJITT_FX_LEU || n->op == TRJITT_FX_LES)) r.c = 1ULL;
-            else if (x.sym && y.sym && x.ref == y.ref &&
-                     (n->op == TRJITT_FX_NE || n->op == TRJITT_FX_LTU || n->op == TRJITT_FX_LTS || n->op == TRJITT_FX_SUB || n->op == TRJITT_FX_XOR)) r.c = 0ULL;
-            else if (n->op == TRJITT_FX_LTU && !y.sym && y.c == 0ULL) r.c = 0ULL;      /* nothing is below zero */
-            else if (n->op == TRJITT_FX_LEU && !x.sym && x.c == 0ULL) r.c = 1ULL;
-            else if (n->op == TRJITT_FX_LEU && !y.sym && y.c == UINT64_MAX) r.c = 1ULL;
-            else if (n->op == TRJITT_FX_LTU && !x.sym && x.c == UINT64_MAX) r.c = 0ULL;
-            else {
-                /* identities the byte-wise reads of a compiler leave behind */
-                const int yc = !y.sym, xc = !x.sym;
-                if (yc && ((n->op == TRJITT_FX_AND && y.c == UINT64_MAX) ||
-                           ((n->op == TRJITT_FX_OR || n->op == TRJITT_FX_XOR || n->op == TRJITT_FX_ADD || n->op == TRJITT_FX_SUB ||
-                             n->op == TRJITT_FX_SHL || n->op == TRJITT_FX_SHR || n->op == TRJITT_FX_SAR) && y.c == 0ULL) ||
-                           (n->op == TRJITT_FX_MUL && y.c == 1ULL))) r = x;
-                else if (xc && ((n->op == TRJITT_FX_AND && x.c == UINT64_MAX) ||
-                                ((n->op == TRJITT_FX_OR || n->op == TRJITT_FX_XOR || n->op == TRJITT_FX_ADD) && x.c == 0ULL) ||
-                                (n->op == TRJITT_FX_MUL && x.c == 1ULL))) r = y;
-                else if ((yc && y.c == 0ULL && (n->op == TRJITT_FX_AND || n->op == TRJITT_FX_MUL)) ||
-                         (xc && x.c == 0ULL && (n->op == TRJITT_FX_AND || n->op == TRJITT_FX_MUL))) r.c = 0ULL;
-                else { r.sym = 1U; r.ref = fx_tp_op(t, n->op, 0U, fx_tp_ref(t, x), fx_tp_ref(t, y), 0U, 0U, 0U, 1); }
-            }
+            r = fx_tp_bin(t, n->op, (n->fl & FX_A_IMM) ? fx_fc(n->imm) : fv[n->a], (n->fl & FX_B_IMM) ? fx_fc(n->imm) : fv[n->b], 0);
         } else if (n->op == TRJITT_FX_ROLOAD) {
-            const FxFv x = (n->fl & FX_A_IMM) ? (FxFv){ 0U, 0U, n->imm } : fv[n->a];
+            const FxFv x = (n->fl & FX_A_IMM) ? fx_fc(n->imm) : fv[n->a];
             const TrjittSimdProgram *rp = (n->x < raw->n_ro) ? raw->ro[n->x] : NULL;
             if (!rp) { t->bad = TRJITT_FISSION_BAIL_TAPE; break; }
             if (!x.sym) {
                 const uint64_t base = (rp->sbpf_ver == 3U) ? 0ULL : rp->rodata_vaddr;
-                if (x.c < base || x.c - base + n->aux > rp->rodata_len) { t->bad = TRJITT_FISSION_BAIL_TAPE; break; }
+                /* its guards, which come before it, say when this is outside the data */
+                if (x.c < base || x.c - base + n->aux > rp->rodata_len) { t->bad = -1; break; }
                 memcpy(&r.c, rp->rodata_owned + (x.c - base), n->aux);
             } else {
                 uint32_t ri = 0U;
                 for (; ri < t->n_ro; ri++) if (t->ro[ri] == rp) break;
                 if (ri == t->n_ro) t->ro[t->n_ro++] = rp;
-                r.sym = 1U;
-                r.ref = fx_tp_op(t, TRJITT_FX_ROLOAD, n->aux, x.ref, 0U, 0U, 0U, ri, 1);
+                r = fx_fs(fx_tp_op(t, TRJITT_FX_ROLOAD, n->aux, x.ref, 0U, 0U, 0U, ri, 1));
             }
         } else if (fx_op_is_unary(n->op)) {
-            FxFv x = fv[n->a];
+            const FxFv x = fv[n->a];
             if (!x.sym) r.c = fx_eval_op(n->op, x.c, 0ULL);
-            else { r.sym = 1U; r.ref = fx_tp_op(t, n->op, 0U, x.ref, 0U, 0U, 0U, 0U, 1); }
+            else if (n->op == TRJITT_FX_ZEXT32 && fx_is_bool(t, x, 0)) r = x;
+            else r = fx_fs(fx_tp_op(t, n->op, 0U, x.ref, 0U, 0U, 0U, 0U, 1));
         } else if (n->op == TRJITT_FX_CALLF) {
             const FxCall *k = &raw->calls[n->x];
             FxFv rg[5], in[FX_CALL_MAX_IN];
@@ -877,22 +1933,24 @@ static void fx_fold_path(TrjittFissionBatch *b, size_t i, FxPath *p, FxTape *t, 
                 uint64_t reg[5], inv[FX_CALL_MAX_IN];
                 for (uint32_t j = 0U; j < 5U; j++) reg[j] = rg[j].c;
                 for (uint32_t j = 0U; j < k->n_in; j++) inv[j] = in[j].c;
-                int steps = fx_call_replay(k, reg, inv, &cr[n->x].r0, cr[n->x].out);
-                if (steps < 0 || (uint32_t)steps != k->steps) { t->bad = TRJITT_FISSION_BAIL_TAPE; break; }
+                const int steps = fx_call_replay(k, reg, inv, &cr[n->x].r0, cr[n->x].out);
+                if (steps < 0) { t->bad = -1; break; }
                 cr[n->x].steps = (uint64_t)steps;
                 r.c = cr[n->x].r0;
+                /* on this class's constants it may run longer or shorter than when it was recorded */
+                t->extra += (int64_t)steps - (int64_t)k->steps;
+                if ((uint32_t)steps > k->steps) t->extra_pos += (int64_t)steps - (int64_t)k->steps;
             } else {
                 if (t->n_calls == FX_TAPE_CALLS) { t->bad = TRJITT_FISSION_BAIL_TAPE; break; }
                 FxShapeCall *sc = &t->calls[t->n_calls];
+                memset(sc, 0, sizeof(*sc));
                 sc->c = *k;
                 for (uint32_t j = 0U; j < 5U; j++) { sc->reg[j] = fx_tp_ref(t, rg[j]); sc->c.reg[j].node = 0U; sc->c.reg[j].val = 0ULL; }
                 for (uint32_t j = 0U; j < k->n_in; j++) { sc->in[j] = fx_tp_ref(t, in[j]); sc->c.in[j].v.node = 0U; sc->c.in[j].v.val = 0ULL; }
                 for (uint32_t j = 0U; j < k->n_out; j++) { sc->c.out[j].v.node = 0U; sc->c.out[j].v.val = 0ULL; }
                 sc->c.r0 = 0ULL; sc->c.steps = 0U;
-                r.sym = 1U;
-                r.ref = fx_tp_op(t, TRJITT_FX_CALLF, (uint8_t)k->n_out, 0U, 0U, 0U, 0U, t->n_calls, 0);
-                sc->at = r.ref;
-                for (uint32_t j = 0U; j <= k->n_out; j++) (void)fx_tp_op(t, TRJITT_FX_CALLOUT, (uint8_t)j, r.ref, 0U, 0U, 0U, 0U, 0);
+                r = fx_fs(fx_tp_op(t, TRJITT_FX_CALLF, (uint8_t)k->n_out, 0U, 0U, 0U, 0U, t->n_calls, 0));
+                for (uint32_t j = 0U; j <= k->n_out; j++) (void)fx_tp_op(t, TRJITT_FX_CALLOUT, (uint8_t)j, r.ref, 0U, 0U, 0U, t->n_calls, 0);
                 cr[n->x].at = r.ref;
                 t->rec[t->n_calls] = k->steps;
                 t->n_calls++;
@@ -900,21 +1958,32 @@ static void fx_fold_path(TrjittFissionBatch *b, size_t i, FxPath *p, FxTape *t, 
         } else if (n->op == TRJITT_FX_CALLOUT) {
             const uint32_t ci = n->x;
             const FxCall *k = &raw->calls[ci];
-            if (cr[ci].sym) { r.sym = 1U; r.ref = (uint16_t)(cr[ci].at + 1U + ((n->aux == 0xFFU) ? k->n_out : n->aux)); }
+            if (cr[ci].sym) r = fx_fs((uint16_t)(cr[ci].at + 1U + ((n->aux == 0xFFU) ? k->n_out : n->aux)));
             else r.c = (n->aux == 0xFFU) ? cr[ci].steps : cr[ci].out[n->aux];
         } else if (n->op == TRJITT_FX_ACCEQ) {
+            /* terms that stand on both sides cancel */
             const FxSumEq *se = &raw->sums[n->x];
-            int sym = 0;
-            __uint128_t sa = 0, sb = 0;
-            for (uint32_t j = 0U; j < se->n_a; j++) { FxFv v = OPND(se->a[j]); sym |= v.sym; if (!v.sym) sa += v.c; }
-            for (uint32_t j = 0U; j < se->n_b; j++) { FxFv v = OPND(se->b[j]); sym |= v.sym; if (!v.sym) sb += v.c; }
-            if (!sym) r.c = (sa == sb);
+            FxFv sa[TRJITT_SIM_MAX_IX_ACCOUNTS], sb[TRJITT_SIM_MAX_IX_ACCOUNTS];
+            uint32_t na = 0U, nb = 0U;
+            __uint128_t ca = 0, cb = 0;
+            for (uint32_t j = 0U; j < se->n_a; j++) { const FxFv v = OPND(se->a[j]); if (v.sym) sa[na++] = v; else ca += v.c; }
+            for (uint32_t j = 0U; j < se->n_b; j++) {
+                const FxFv v = OPND(se->b[j]);
+                if (!v.sym) { cb += v.c; continue; }
+                uint32_t q = 0U;
+                while (q < na && sa[q].ref != v.ref) q++;
+                if (q < na) sa[q] = sa[--na]; else sb[nb++] = v;
+            }
+            if (!na && !nb) r.c = (ca == cb);
             else {
+                /* the constants on one side; a difference of more than 64 bits takes several terms */
+                __uint128_t da = (ca > cb) ? ca - cb : 0, db = (cb > ca) ? cb - ca : 0;
                 (void)fx_tp_op(t, TRJITT_FX_ACCZ, 0U, 0U, 0U, 0U, 0U, 0U, 0);
-                for (uint32_t j = 0U; j < se->n_a; j++) { FxFv v = OPND(se->a[j]); (void)fx_tp_op(t, TRJITT_FX_ACCA, 0U, fx_tp_ref(t, v), 0U, 0U, 0U, 0U, 0); }
-                for (uint32_t j = 0U; j < se->n_b; j++) { FxFv v = OPND(se->b[j]); (void)fx_tp_op(t, TRJITT_FX_ACCB, 0U, fx_tp_ref(t, v), 0U, 0U, 0U, 0U, 0); }
-                r.sym = 1U;
-                r.ref = fx_tp_op(t, TRJITT_FX_ACCEQ, 0U, 0U, 0U, 0U, 0U, 0U, 0);
+                for (uint32_t j = 0U; j < na; j++) (void)fx_tp_op(t, TRJITT_FX_ACCA, 0U, sa[j].ref, 0U, 0U, 0U, 0U, 0);
+                for (; da; ) { const uint64_t c = (da > UINT64_MAX) ? UINT64_MAX : (uint64_t)da; da -= c; (void)fx_tp_op(t, TRJITT_FX_ACCA, 0U, fx_tp_param(t, c, FX_NOSRC), 0U, 0U, 0U, 0U, 0); }
+                for (uint32_t j = 0U; j < nb; j++) (void)fx_tp_op(t, TRJITT_FX_ACCB, 0U, sb[j].ref, 0U, 0U, 0U, 0U, 0);
+                for (; db; ) { const uint64_t c = (db > UINT64_MAX) ? UINT64_MAX : (uint64_t)db; db -= c; (void)fx_tp_op(t, TRJITT_FX_ACCB, 0U, fx_tp_param(t, c, FX_NOSRC), 0U, 0U, 0U, 0U, 0); }
+                r = fx_fs(fx_tp_op(t, TRJITT_FX_ACCEQ, 0U, 0U, 0U, 0U, 0U, 0U, 0));
             }
         }
         fv[id] = r;
@@ -923,97 +1992,101 @@ static void fx_fold_path(TrjittFissionBatch *b, size_t i, FxPath *p, FxTape *t, 
     if (t->bad) return;
     for (uint32_t g = 0U; g < raw->n_guards; g++) {
         const FxFv v = fv[raw->guards[g].node];
-        if (!v.sym) { if ((v.c != 0ULL) != (raw->guards[g].expect != 0U)) { t->bad = TRJITT_FISSION_BAIL_TAPE; return; } }
-        else (void)fx_tp_op(t, TRJITT_FX_GUARD, (uint8_t)(raw->guards[g].expect != 0U), v.ref, 0U, 0U, 0U, 0U, 1);
+        if (!v.sym) { if ((v.c != 0ULL) != (raw->guards[g].expect != 0U)) { t->bad = -1; return; } }
+        else fx_tp_guard(t, v, raw->guards[g].expect != 0U);
     }
     for (uint32_t s = 0U; s < raw->n_sinks; s++) {
         const FxSink *k = &raw->sinks[s];
-        const FxFv v = k->v.node ? fv[k->v.node] : (FxFv){ 0U, 0U, k->v.val };
+        const FxFv v = k->v.node ? fv[k->v.node] : fx_fc(k->v.val);
         if (k->hot) {
-            const FxHot *h = &b->hot[tx->gid[k->acct]];
-            const uint32_t at = (k->off >= FX_LOAD_LAMPORTS) ? h->lam_off + (k->off - FX_LOAD_LAMPORTS) : h->data_off + k->off;
+            const uint32_t at = fx_arena_at(&b->hot[cl->form[k->acct].gid], k->off);
             if (!v.sym && !fx_in_w(b, at, k->width)) {
                 /* no path of the batch changes these bytes, so this is their value already */
                 uint64_t cur = 0ULL;
                 memcpy(&cur, b->arena0 + at, k->width);
-                if (cur != v.c) { t->bad = TRJITT_FISSION_BAIL_TAPE; return; }
+                fx_relied_on(b, at, k->width);
+                if (((cur ^ v.c) << (64U - 8U * k->width)) != 0ULL) { t->bad = TRJITT_FISSION_BAIL_TAPE; return; }
                 continue;
             }
             (void)fx_tp_op(t, TRJITT_FX_STORE, k->width, fx_tp_ref(t, v), 0U, 0U, 0U, at, 0);
-        } else if (v.sym) {
-            uint32_t pv = 0U;
-            for (; pv < p->n_priv; pv++) if (memcmp(p->priv[pv].key, b->txs[i].static_accounts[k->acct], 32U) == 0) break;
-            if (pv == p->n_priv || !p->priv[pv].exists || t->n_pouts == 254U) { t->bad = TRJITT_FISSION_BAIL_HOT_META; return; }
-            t->patch[t->n_pouts].priv = pv; t->patch[t->n_pouts].off = k->off; t->patch[t->n_pouts].width = k->width;
-            (void)fx_tp_op(t, TRJITT_FX_OUT, (uint8_t)t->n_pouts, v.ref, 0U, 0U, 0U, 0U, 0);
-            t->n_pouts++;
+        } else {
+            uint32_t w = 0U;
+            while (w < f->n_w && f->wpos[w] != k->acct) w++;
+            if (w == f->n_w || t->n_patch == FX_TAPE_PATCH) { t->bad = TRJITT_FISSION_BAIL_HOT_META; return; }
+            t->patch[t->n_patch] = (FxPatch){ w, k->off, k->width };
+            (void)fx_tp_op(t, TRJITT_FX_OUT, 0U, fx_tp_ref(t, v), 0U, 0U, 0U, t->n_patch, 0);
+            t->n_patch++;
         }
     }
     if (raw->skip_node) {
         const FxFv v = fv[raw->skip_node];
-        if (v.sym) { (void)fx_tp_op(t, TRJITT_FX_OUT, 255U, v.ref, 0U, 0U, 0U, 0U, 0); t->has_skip = 1; }
-        else if (v.c != raw->skip_rec) t->bad = TRJITT_FISSION_BAIL_TAPE;
+        if (v.sym || v.c != raw->skip_rec) { (void)fx_tp_op(t, TRJITT_FX_OUT, 1U, fx_tp_ref(t, v), 0U, 0U, 0U, 0U, 0); t->has_skip = 1; }
     }
+    if (!t->bad) fx_tp_sweep(t);
 }
 
 static FxShape *fx_intern(TrjittFissionBatch *b, const FxTape *t) {
-    uint64_t h = 0xCBF29CE484222325ULL ^ t->n_params;
+    uint64_t h = fx_mix(0xCBF29CE484222325ULL, ((uint64_t)t->n_params << 32) | t->n_ops);
     for (uint32_t i = 0U; i < t->n_ops; i++) {
-        uint64_t w0, w1;
-        memcpy(&w0, &t->ops[i], 8U); memcpy(&w1, (const uint8_t *)&t->ops[i] + 8U, 8U);
-        h = (h ^ w0) * 0x100000001B3ULL; h = (h ^ w1) * 0x100000001B3ULL; h ^= h >> 29;
+        uint64_t w[2];
+        memcpy(w, &t->ops[i], 16U);
+        h = fx_mix(fx_mix(h, w[0]), w[1]);
     }
+    for (uint32_t i = 0U; i < t->n_params; i++) h = fx_mix(h, (t->psrc[i] != FX_NOSRC) ? 0x5A5AULL : t->params[i]);
     pthread_mutex_lock(&b->shape_mu);
     FxShape *s = b->bucket[h & 1023U];
+    #define REF(r) ((uint16_t)(((r) & FX_PARAM) ? ((r) & 0x7FFFU) : (r) + t->n_params))
     for (; s; s = s->chain) {
-        if (s->hash != h || s->n_ops != t->n_ops || s->n_params != t->n_params || s->n_calls != t->n_calls || s->n_ro != t->n_ro) continue;
+        if (s->hash != h || s->n_ops != t->n_ops || s->n_params != t->n_params || s->n_calls != t->n_calls || s->n_ro != t->n_ro ||
+            s->n_patch != t->n_patch || s->has_skip != (uint32_t)t->has_skip) continue;
         int same = memcmp(s->ro, t->ro, (size_t)t->n_ro * sizeof(t->ro[0])) == 0;
-        /* the stored tape numbers values [parameters | operations]; compare in that form */
+        for (uint32_t p = 0U; p < t->n_params && same; p++) same = s->varies[p] == (t->psrc[p] != FX_NOSRC) && (s->varies[p] || s->cval[p] == t->params[p]);
         for (uint32_t i = 0U; i < t->n_ops && same; i++) {
             TrjittFissionOp o = t->ops[i];
-            uint16_t *f[4] = { &o.a, &o.b, &o.c, &o.d };
-            const int nf = (o.op == TRJITT_FX_LOAD || o.op == TRJITT_FX_CALLF) ? 0 : (o.op == TRJITT_FX_UDIVMOD128) ? 4 : 2;
-            for (int q = 0; q < nf; q++) *f[q] = (*f[q] & FX_PARAM) ? (uint16_t)(*f[q] & 0x7FFFU) : (uint16_t)(*f[q] + t->n_params);
+            uint16_t *f[4];
+            const int nf = fx_op_refs(&o, f);
+            for (int q = 0; q < nf; q++) *f[q] = REF(*f[q]);
             same = memcmp(&o, &s->ops[i], sizeof(o)) == 0;
         }
         for (uint32_t c = 0U; c < t->n_calls && same; c++) {
-            same = s->calls[c].c.prog == t->calls[c].c.prog && s->calls[c].c.entry_pc == t->calls[c].c.entry_pc &&
-                   s->calls[c].c.r10 == t->calls[c].c.r10 && s->calls[c].c.n_in == t->calls[c].c.n_in &&
-                   s->calls[c].c.n_out == t->calls[c].c.n_out &&
-                   memcmp(s->calls[c].c.in, t->calls[c].c.in, sizeof(t->calls[c].c.in)) == 0 &&
-                   memcmp(s->calls[c].c.out, t->calls[c].c.out, sizeof(t->calls[c].c.out)) == 0;
+            const FxShapeCall *x = &s->calls[c], *y = &t->calls[c];
+            same = x->c.prog == y->c.prog && x->c.entry_pc == y->c.entry_pc && x->c.r10 == y->c.r10 && x->c.n_in == y->c.n_in &&
+                   x->c.n_out == y->c.n_out && memcmp(x->c.in, y->c.in, sizeof(y->c.in)) == 0 && memcmp(x->c.out, y->c.out, sizeof(y->c.out)) == 0;
+            for (uint32_t j = 0U; j < 5U && same; j++) same = x->reg[j] == REF(y->reg[j]);
+            for (uint32_t j = 0U; j < y->c.n_in && same; j++) same = x->in[j] == REF(y->in[j]);
         }
         if (same) break;
     }
     if (!s) {
-        FxPool *pool = &b->pools[b->n_threads];
-        s = (FxShape *)fx_alloc(pool, sizeof(FxShape));
+        FxPool *pool = &b->pool;
+        s = (FxShape *)fx_zalloc(pool, sizeof(FxShape));
         if (s) {
-            memset(s, 0, sizeof(*s));
             s->hash = h; s->n_ops = t->n_ops; s->n_params = t->n_params; s->n_calls = t->n_calls;
-            s->n_loads = t->n_loads; s->n_pouts = t->n_pouts;
+            s->n_loads = t->n_loads; s->n_patch = t->n_patch; s->has_skip = (uint32_t)t->has_skip;
             s->n_ro = t->n_ro;
             memcpy(s->ro, t->ro, (size_t)t->n_ro * sizeof(t->ro[0]));
             s->ops = (TrjittFissionOp *)fx_dup(pool, t->ops, (size_t)t->n_ops * sizeof(TrjittFissionOp));
             s->calls = (FxShapeCall *)fx_dup(pool, t->calls, (size_t)t->n_calls * sizeof(FxShapeCall));
             s->varies = (uint8_t *)fx_alloc(pool, (size_t)t->n_params + 1U);
-            if (s->ops && s->calls && s->varies) {
+            s->cval = (uint64_t *)fx_dup(pool, t->params, (size_t)t->n_params * 8U);
+            if (b->n_shapes == b->cap_shapes) {
+                b->cap_shapes = b->cap_shapes ? b->cap_shapes * 2U : 256U;
+                FxShape **np = (FxShape **)fx_alloc(pool, (size_t)b->cap_shapes * sizeof(FxShape *));
+                if (np) { if (b->n_shapes) memcpy(np, b->shapes, (size_t)b->n_shapes * sizeof(FxShape *)); b->shapes = np; } else s->ops = NULL;
+            }
+            if (s->ops && s->calls && s->varies && s->cval) {
+                for (uint32_t p = 0U; p < t->n_params; p++) { s->varies[p] = (t->psrc[p] != FX_NOSRC); s->n_vary += s->varies[p]; }
                 for (uint32_t i = 0U; i < s->n_ops; i++) {
-                    TrjittFissionOp *o = &s->ops[i];
-                    uint16_t *f[4] = { &o->a, &o->b, &o->c, &o->d };
-                    const int nf = (o->op == TRJITT_FX_LOAD || o->op == TRJITT_FX_CALLF) ? 0 : (o->op == TRJITT_FX_UDIVMOD128) ? 4 : 2;
-                    for (int q = 0; q < nf; q++) *f[q] = (*f[q] & FX_PARAM) ? (uint16_t)(*f[q] & 0x7FFFU) : (uint16_t)(*f[q] + t->n_params);
+                    uint16_t *f[4];
+                    const int nf = fx_op_refs(&s->ops[i], f);
+                    for (int q = 0; q < nf; q++) *f[q] = REF(*f[q]);
                 }
                 for (uint32_t c = 0U; c < s->n_calls; c++) {
                     FxShapeCall *sc = &s->calls[c];
-                    for (uint32_t j = 0U; j < 5U; j++) sc->reg[j] = (sc->reg[j] & FX_PARAM) ? (uint16_t)(sc->reg[j] & 0x7FFFU) : (uint16_t)(sc->reg[j] + t->n_params);
-                    for (uint32_t j = 0U; j < sc->c.n_in; j++) sc->in[j] = (sc->in[j] & FX_PARAM) ? (uint16_t)(sc->in[j] & 0x7FFFU) : (uint16_t)(sc->in[j] + t->n_params);
+                    for (uint32_t j = 0U; j < 5U; j++) sc->reg[j] = REF(sc->reg[j]);
+                    for (uint32_t j = 0U; j < sc->c.n_in; j++) sc->in[j] = REF(sc->in[j]);
+                    sc->refuted = &b->refuted;
                 }
-                if (b->n_shapes == b->cap_shapes) {
-                    b->cap_shapes = b->cap_shapes ? b->cap_shapes * 2U : 64U;
-                    b->shapes = (FxShape **)realloc(b->shapes, (size_t)b->cap_shapes * sizeof(FxShape *));
-                }
-                s->pub.hash = h;
                 s->index = b->n_shapes;
                 s->chain = b->bucket[h & 1023U];
                 b->bucket[h & 1023U] = s;
@@ -1021,735 +2094,1284 @@ static FxShape *fx_intern(TrjittFissionBatch *b, const FxTape *t) {
             } else s = NULL;
         }
     }
+    #undef REF
     pthread_mutex_unlock(&b->shape_mu);
     return s;
 }
 
-static void fx_job_fold(TrjittFissionBatch *b, uint32_t tid) {
-    FxTape *t = (FxTape *)malloc(sizeof(FxTape));
-    FxFv *fv = (FxFv *)malloc(((size_t)1U << 16) * sizeof(FxFv));
+/* Mark the shared bytes that the new records of a class change. */
+static void fx_mark_written(TrjittFissionBatch *b, uint32_t tid, const FxClass *c, const FxRec *r) {
+    for (uint32_t s = 0U; s < r->raw.n_sinks; s++) {
+        const FxSink *k = &r->raw.sinks[s];
+        if (!k->hot) continue;
+        const uint32_t at = fx_arena_at(&b->hot[c->form[k->acct].gid], k->off);
+        for (uint32_t w = 0U; w < k->width; w++) {
+            /* a constant that is the byte's value at the start of the batch changes nothing; a
+             * byte only ever stored to like that stays out of the written set */
+            if (!k->v.node && (uint8_t)(k->v.val >> (8U * w)) == b->arena0[at + w]) continue;
+            if (!__atomic_load_n(&b->wmap[at + w], __ATOMIC_RELAXED)) {
+                __atomic_store_n(&b->wmap[at + w], 1U, __ATOMIC_RELAXED);
+                b->th[tid].wgrow = 1U;
+            }
+        }
+    }
+}
+static void fx_job_mark(TrjittFissionBatch *b, uint32_t tid) {
     for (;;) {
         size_t end, at = fx_take(b, 8U, &end);
-        if (at >= b->job_n || !t || !fv) break;
+        if (at >= b->job_n) return;
         for (size_t ci = at; ci < end; ci++) {
-            FxClass *cl = &b->cls[ci];
-            for (uint32_t k = 0U; k < cl->n_paths; k++) {
-                FxPath *p = &cl->path[k];
-                if (p->bail || p->folded) continue;
-                p->folded = 1U; p->sp = NULL; p->usable = 0U;
-                fx_fold_path(b, p->from, p, t, fv);
-                /* members of a class have no account of their own, so nothing to fill in later */
-                if (!t->bad && cl->n_members > 1U && (t->n_pouts || p->n_priv)) t->bad = TRJITT_FISSION_BAIL_HOT_META;
-                if (t->bad) { p->bail = (uint32_t)t->bad; continue; }
-                p->usable = 1U;
-                p->n_params = 0U; p->n_patch = 0U; p->n_rec = 0U;
-                p->skip_rec = p->raw.skip_rec; p->has_skip = (uint8_t)t->has_skip; p->has_psrc = (uint8_t)t->has_psrc;
-                if (t->n_ops == 0U) continue;       /* nothing depends on shared bytes */
-                FxShape *s = fx_intern(b, t);
-                p->params = (uint64_t *)fx_dup(&b->pools[tid], t->params, (size_t)t->n_params * 8U);
-                p->psrc = (uint32_t *)fx_dup(&b->pools[tid], t->psrc, (size_t)t->n_params * 4U);
-                p->patch = (FxPatch *)fx_dup(&b->pools[tid], t->patch, (size_t)t->n_pouts * sizeof(FxPatch));
-                p->rec = (uint32_t *)fx_dup(&b->pools[tid], t->rec, (size_t)t->n_calls * sizeof(uint32_t));
-                if (!s || !p->params || !p->psrc || !p->patch || !p->rec) { p->bail = TRJITT_FISSION_BAIL_TAPE; p->usable = 0U; continue; }
-                p->n_params = t->n_params; p->n_patch = t->n_pouts; p->n_rec = t->n_calls;
-                p->sp = s;
-                for (uint32_t e = 0U; e < k && p->usable; e++) {
-                    const FxPath *q = &cl->path[e];
-                    if (!q->usable || q->sp != s || q->n_params != p->n_params) continue;
-                    int same = 1;
-                    for (uint32_t x = 0U; x < p->n_params && same; x++) {
-                        same = (p->psrc[x] == q->psrc[x]) && (p->psrc[x] != UINT32_MAX || p->params[x] == q->params[x]);
-                    }
-                    if (same) p->usable = 0U;       /* not a failure: `bail` stays 0 */
-                }
+            const FxFam *f = &b->fam[b->cls[ci].fam];
+            for (uint32_t k = 0U; k < f->n_rec; k++) if (!f->rec[k].bail && !b->cls[ci].path[k].folded) fx_mark_written(b, tid, &b->cls[ci], &f->rec[k]);
+        }
+    }
+}
+
+static void fx_job_fold(TrjittFissionBatch *b, uint32_t tid) {
+    FxThread *th = &b->th[tid];
+    FxTape *t = NULL;
+    FxFv *fv = NULL;
+    for (;;) {
+        size_t end, at = fx_take(b, 1U, &end);
+        if (at >= b->job_n) break;
+        FxClass *cl = &b->cls[at];
+        const FxFam *f = &b->fam[cl->fam];
+        for (uint32_t k = 0U; k < f->n_rec; k++) {
+            FxPath *p = &cl->path[k];
+            const FxRec *r = &f->rec[k];
+            if (p->folded) continue;
+            p->folded = 1U; p->sp = NULL; p->usable = 0U; p->noop = 0U; p->bail = r->bail; p->pp = NULL; p->pre = p->post = NULL; p->n_patch = 0U;
+            if (r->bail) continue;
+            for (uint32_t q = 0U; q < r->n_pda && !p->bail; q++) if (cl->ans[r->q[q]].constant && !cl->ans[r->q[q]].ok[0]) p->bail = TRJITT_FISSION_BAIL_NOT_HERE;
+            if (p->bail) continue;
+            if (!t) { t = (FxTape *)malloc(sizeof(FxTape)); fv = (FxFv *)malloc(((size_t)1U << 16) * sizeof(FxFv)); }
+            if (!t || !fv) { th->failed = 1U; break; }
+            fx_fold_path(b, cl, r, t, fv);
+            if (t->bad) { p->bail = (t->bad < 0) ? TRJITT_FISSION_BAIL_NOT_HERE : (uint32_t)t->bad; continue; }
+            p->usable = 1U;
+            p->extra = t->extra; p->extra_pos = t->extra_pos;
+            if (t->n_ops == 0U) { p->noop = 1U; continue; }
+            FxShape *s = fx_intern(b, t);
+            p->psrc = (uint64_t *)fx_alloc(&th->pool, ((size_t)t->n_params + 1U) * 8U);
+            p->patch = (FxPatch *)fx_dup(&th->pool, t->patch, (size_t)t->n_patch * sizeof(FxPatch));
+            p->rec = (uint32_t *)fx_dup(&th->pool, t->rec, (size_t)t->n_calls * 4U);
+            if (!s || !p->psrc || !p->patch || !p->rec) { th->failed = 1U; p->usable = 0U; break; }
+            uint32_t nv = 0U;
+            for (uint32_t q = 0U; q < t->n_params; q++) if (t->psrc[q] != FX_NOSRC) p->psrc[nv++] = t->psrc[q];
+            p->n_patch = t->n_patch;
+            p->sp = s;
+            for (uint32_t e = 0U; e < k && p->usable; e++) {
+                const FxPath *q = &cl->path[e];
+                const FxRec *re = &f->rec[e];
+                /* the same tape on the same parameters under the same queries is the same path */
+                if (q->usable && q->sp == s && memcmp(q->psrc, p->psrc, (size_t)nv * 8U) == 0 && re->n_pda == r->n_pda &&
+                    memcmp(re->q, r->q, (size_t)r->n_pda * 2U) == 0) { p->usable = 0U; p->bail = TRJITT_FISSION_BAIL_NOT_HERE; }
             }
         }
     }
     free(t); free(fv);
 }
 
-/* ---- shapes: the reduce tape ------------------------------------------------------------------------------ */
+/* ---- shapes: the three tapes ------------------------------------------------------------------------------ */
 
-/* The part of a shape's tape that Phase 2 needs: its guards and stores and what they depend on,
- * with the parameters that are the same in every member turned into constants. */
-static int fx_build_reduce(TrjittFissionBatch *b, FxShape *s) {
-    FxPool *pool = &b->pools[b->n_threads];
+/* Run the callee of a call site: its native code where there is some, else the interpreter. */
+static int64_t fx_call_site(void *ctx, FxCallBlk *blk) {
+    FxShapeCall *sc = (FxShapeCall *)ctx;
+    int64_t st = sc->native ? sc->native(blk) : -1;
+    if (st < 0) st = fx_call_replay(&sc->c, blk->reg, blk->in, &blk->r0, blk->out);
+    return st;
+}
+/* The same in Phase 3, where the callee's own results are there to be compared with what native
+ * arithmetic said they were in Phase 2. */
+static int64_t fx_call_site_checked(void *ctx, FxCallBlk *blk) {
+    FxShapeCall *sc = (FxShapeCall *)ctx;
+    const int64_t st = fx_call_site(ctx, blk);
+    if (!sc->claimed || st < 0) return st;
+    uint64_t want[4], lo = UINT64_MAX;
+    if ((blk->reg[3] | blk->reg[4]) == 0ULL) return -1;
+    fx_udivmod128(blk->reg[1], blk->reg[2], blk->reg[3], blk->reg[4], want);
+    for (uint32_t j = 0U; j < 4U; j++) if (sc->c.out[j].va < lo) lo = sc->c.out[j].va;
+    uint64_t bad = 0ULL;
+    for (uint32_t j = 0U; j < 4U; j++) bad |= blk->out[j] ^ want[(sc->c.out[j].va - lo) >> 3];
+    if (bad) { __atomic_fetch_add(sc->refuted, 1U, __ATOMIC_RELAXED); return -1; }
+    return st;
+}
+
+static FxCalleeFn fx_callee_code(TrjittFissionBatch *b, const FxShape *s, FxShapeCall *sc) {
+    FxCall c = sc->c;
+    uint8_t known[5];
+    for (uint32_t j = 0U; j < 5U; j++) {
+        known[j] = sc->reg[j] < s->n_params && !s->varies[sc->reg[j]];
+        c.reg[j].val = known[j] ? s->cval[sc->reg[j]] : 0ULL;
+    }
+    pthread_mutex_lock(&b->shape_mu);
+    FxCalleeEnt *e = b->callees;
+    for (; e; e = e->next) if (memcmp(&e->c, &c, sizeof(c)) == 0 && memcmp(e->known, known, 5U) == 0) break;
+    if (!e) {
+        e = (FxCalleeEnt *)fx_zalloc(&b->pool, sizeof(*e));
+        if (e) {
+            e->c = c; memcpy(e->known, known, 5U);
+            e->fn = fx_jit_callee(b->code, &c, known);
+            if (e->fn) b->st.n_native++;
+            else if (b->debug) fprintf(stderr, "fission: the callee at pc %llu stays interpreted\n", (unsigned long long)c.entry_pc);
+            e->next = b->callees; b->callees = e;
+        }
+    }
+    const FxCalleeFn fn = e ? e->fn : NULL;
+    pthread_mutex_unlock(&b->shape_mu);
+    return fn;
+}
+
+typedef struct FxLower {
+    const FxShape *s;
+    uint8_t  *keep;             /* per operation */
+    uint8_t  *in;               /* per value: it is an input of the tape */
+    uint16_t *inidx;
+} FxLower;
+
+/* Write the operations `keep` names as a tape of their own. Guards go right after the value they
+ * test, so that a path that does not hold is given up early. `outs[k]` leaves value `outv[k]` in
+ * slot `outs[k]`. */
+static int fx_lower(TrjittFissionBatch *b, const FxLower *L, uint32_t kind, uint32_t n_in, const uint16_t *outv, const uint32_t *outs,
+                    uint32_t n_out, FxTapeX *x, int intrinsics) {
+    const FxShape *s = L->s;
     const uint32_t np = s->n_params, nv = np + s->n_ops;
-    uint8_t *need = (uint8_t *)calloc((size_t)nv + 1U, 1U);
-    uint8_t *r0_used = (uint8_t *)calloc((size_t)s->n_calls + 1U, 1U);
-    uint16_t *map = (uint16_t *)calloc((size_t)nv + 1U, sizeof(uint16_t));
-    if (!need || !map || !r0_used) { free(need); free(map); free(r0_used); return -1; }
-    s->reducible = 1U;
-    memset(&s->pub, 0, sizeof(s->pub));
-    s->pub.hash = s->hash;
-    for (uint32_t i = s->n_ops; i-- > 0U;) {
-        const TrjittFissionOp *o = &s->ops[i];
-        const uint32_t self = np + i;
-        if (o->op == TRJITT_FX_GUARD || o->op == TRJITT_FX_STORE || o->op == TRJITT_FX_LOAD) need[self] = 1U;
-        if (o->op == TRJITT_FX_CALLOUT) { if (need[self]) need[o->a] = 1U; continue; }
-        if (o->op == TRJITT_FX_ACCA || o->op == TRJITT_FX_ACCB || o->op == TRJITT_FX_ACCZ) {
-            uint32_t j = i + 1U;                        /* part of the next ACCEQ */
-            while (j < s->n_ops && s->ops[j].op != TRJITT_FX_ACCEQ) j++;
-            if (j < s->n_ops && need[np + j]) need[self] = 1U;
+    FxPool *pool = &b->pool;
+    uint32_t *map = (uint32_t *)malloc(((size_t)nv + 1U) * 4U), *ghead = (uint32_t *)calloc((size_t)nv + 1U, 4U), *gnext = (uint32_t *)calloc((size_t)s->n_ops + 1U, 4U);
+    uint8_t *used = (uint8_t *)calloc((size_t)nv + 1U, 1U);
+    uint16_t *in2 = (uint16_t *)calloc((size_t)nv + 1U, 2U);
+    int rc = -1;
+    if (!map || !ghead || !gnext || !used || !in2) goto done;
+    #define USE(v) (used[(v)] = 1U)
+    uint32_t kept = 0U;
+    for (uint32_t i = 0U; i < s->n_ops; i++) {
+        if (!L->keep[i]) continue;
+        TrjittFissionOp o = s->ops[i];
+        uint16_t *f[4];
+        const int n = (o.op == TRJITT_FX_CALLOUT) ? 0 : fx_op_refs(&o, f);
+        for (int k = 0; k < n; k++) USE(*f[k]);
+        if (o.op == TRJITT_FX_CALLF) {
+            const FxShapeCall *sc = &s->calls[o.imm];
+            for (uint32_t j = 0U; j < 5U; j++) USE(sc->reg[j]);
+            for (uint32_t j = 0U; j < sc->c.n_in; j++) USE(sc->in[j]);
         }
-        if (!need[self]) continue;
-        if (o->op == TRJITT_FX_CALLF) {
-            const FxShapeCall *sc = &s->calls[o->imm];
-            for (uint32_t j = 0U; j < 5U; j++) need[sc->reg[j]] = 1U;
-            for (uint32_t j = 0U; j < sc->c.n_in; j++) need[sc->in[j]] = 1U;
-        } else if (o->op == TRJITT_FX_LOAD || o->op == TRJITT_FX_ACCZ || o->op == TRJITT_FX_ACCEQ) {
-        } else if (fx_op_is_binary(o->op)) {
-            need[o->a] = 1U; need[o->b] = 1U;
-            for (int q = 0; q < 2; q++) {
-                const uint32_t x = q ? o->b : o->a;
-                if (x >= np && s->ops[x - np].op == TRJITT_FX_CALLF) r0_used[s->ops[x - np].imm] = 1U;
-            }
-        } else {
-            need[o->a] = 1U;
-            if (o->a >= np && s->ops[o->a - np].op == TRJITT_FX_CALLF) r0_used[s->ops[o->a - np].imm] = 1U;
-        }
+        kept++;
     }
-    uint32_t nrp = 0U, nc = 0U, n_stores_all = 0U;
-    uint64_t consts[FX_TAPE_PARAMS];
-    for (uint32_t pi = 0U; pi < np && s->reducible; pi++) {
-        if (!need[pi]) continue;
-        if (s->varies[pi]) {
-            if (nrp == TRJITT_FISSION_MAX_PARAMS) { s->reducible = 0U; break; }
-            s->rsrc[nrp] = (uint16_t)pi;
-            map[pi] = (uint16_t)nrp++;
-        } else {
-            consts[nc] = s->first[pi];
-            map[pi] = (uint16_t)(0x4000U | nc++);
-        }
+    for (uint32_t k = 0U; k < n_out; k++) USE(outv[k]);
+    uint16_t *takes = NULL, *inidx = L->inidx;
+    if (kind == FX_TAPE_POST) {
+        /* only the inputs it reads */
+        takes = (uint16_t *)fx_alloc(pool, ((size_t)n_in + 1U) * 2U);
+        if (!takes) goto done;
+        n_in = 0U;
+        for (uint32_t v = 0U; v < np; v++) if (L->in[v] && used[v]) { takes[n_in] = L->inidx[v]; in2[v] = (uint16_t)n_in++; }
+        inidx = in2;
     }
-    for (uint32_t i = 0U; i < s->n_ops; i++) n_stores_all += (s->ops[i].op == TRJITT_FX_STORE);
-    if (s->n_loads > TRJITT_FISSION_MAX_LOADS || n_stores_all > 64U) s->reducible = 0U;
-    if (!s->reducible) { free(need); free(map); free(r0_used); return 0; }
-    const uint32_t base = nrp + nc;
-    for (uint32_t pi = 0U; pi < np; pi++) if (need[pi] && (map[pi] & 0x4000U)) map[pi] = (uint16_t)(nrp + (map[pi] & 0x3FFFU));
-    TrjittFissionOp *rops = (TrjittFissionOp *)fx_alloc(pool, ((size_t)s->n_ops + 8U) * sizeof(TrjittFissionOp));
-    if (!rops) { free(need); free(map); free(r0_used); return -1; }
-    uint32_t nro = 0U, n_guards = 0U, n_stores = 0U, n_calls = 0U;
-    /* A guard goes right after the value it tests, so that a path that does not hold is given up
-     * early. `gnext[v]` chains the guards on value v (as op index + 1); guards on parameters and
-     * constants come first. */
-    uint32_t *ghead = (uint32_t *)calloc((size_t)nv + 1U, sizeof(uint32_t));
-    uint32_t *gnext = (uint32_t *)calloc((size_t)s->n_ops + 1U, sizeof(uint32_t));
-    if (!ghead || !gnext) { free(ghead); free(gnext); free(need); free(map); free(r0_used); return -1; }
+    uint32_t nc = 0U;
+    for (uint32_t v = 0U; v < np; v++) if (used[v] && !L->in[v]) nc++;
+    uint64_t *consts = (uint64_t *)fx_alloc(pool, ((size_t)nc + 1U) * 8U);
+    TrjittFissionOp *ops = (TrjittFissionOp *)fx_zalloc(pool, ((size_t)kept + n_out + (size_t)s->n_calls * 8U + 8U) * sizeof(TrjittFissionOp));
+    FxTapeCall *calls = (FxTapeCall *)fx_zalloc(pool, ((size_t)s->n_calls + 1U) * sizeof(FxTapeCall));
+    if (!consts || !ops || !calls) goto done;
+    nc = 0U;
+    for (uint32_t v = 0U; v < np; v++) if (used[v] && !L->in[v]) { map[v] = n_in + nc; consts[nc++] = s->cval[v]; }
+    for (uint32_t v = 0U; v < nv; v++) if (L->in[v]) map[v] = inidx[v];
+    const uint32_t base = n_in + nc;
+    uint32_t no = 0U, ncall = 0U;
     for (uint32_t i = s->n_ops; i-- > 0U;) {
-        if (s->ops[i].op != TRJITT_FX_GUARD) continue;
+        if (s->ops[i].op != TRJITT_FX_GUARD || !L->keep[i]) continue;
         gnext[i] = ghead[s->ops[i].a];
         ghead[s->ops[i].a] = i + 1U;
     }
-    #define EMIT_GUARDS(val) do {                                                             \
-        for (uint32_t g_ = ghead[(val)]; g_; g_ = gnext[g_ - 1U]) {                           \
-            TrjittFissionOp gr_ = s->ops[g_ - 1U];                                            \
-            gr_.a = map[gr_.a];                                                               \
-            rops[nro++] = gr_;                                                                \
-            n_guards++;                                                                       \
-        }                                                                                     \
+    #define GUARDS(v) do {                                                                              \
+        for (uint32_t g_ = ghead[(v)]; g_; g_ = gnext[g_ - 1U]) {                                       \
+            ops[no] = s->ops[g_ - 1U]; ops[no].a = (uint16_t)map[(v)]; no++;                            \
+        }                                                                                               \
     } while (0)
-    for (uint32_t pi = 0U; pi < np; pi++) if (need[pi]) EMIT_GUARDS(pi);
+    for (uint32_t v = 0U; v < nv; v++) if ((v < np && used[v]) || (L->in[v] && kind == FX_TAPE_REDUCE)) GUARDS(v);
     for (uint32_t i = 0U; i < s->n_ops; i++) {
-        const TrjittFissionOp *o = &s->ops[i];
         const uint32_t self = np + i;
-        if (o->op == TRJITT_FX_CALLOUT || o->op == TRJITT_FX_GUARD || !need[self]) continue;
+        const TrjittFissionOp *o = &s->ops[i];
+        if (!L->keep[i] || o->op == TRJITT_FX_GUARD || o->op == TRJITT_FX_CALLOUT) continue;
         TrjittFissionOp r = *o;
         if (o->op == TRJITT_FX_CALLF) {
             FxShapeCall *sc = &s->calls[o->imm];
-            int needs_steps = need[self + 1U + sc->c.n_out];
-            if (b->opt.intrinsics && sc->c.intrinsic == TRJITT_FX_UDIVMOD128 && !r0_used[o->imm] && !needs_steps) {
+            const uint32_t nout = sc->c.n_out;
+            if (intrinsics && sc->c.intrinsic == TRJITT_FX_UDIVMOD128 && !used[self] && !used[self + 1U + nout]) {
                 uint64_t lo = UINT64_MAX;
-                for (uint32_t j = 0U; j < sc->c.n_out; j++) if (sc->c.out[j].va < lo) lo = sc->c.out[j].va;
-                r.op = TRJITT_FX_UDIVMOD128; r.aux = 0U; r.imm = 0U;
-                r.a = map[sc->reg[1]]; r.b = map[sc->reg[2]]; r.c = map[sc->reg[3]]; r.d = map[sc->reg[4]];
-                for (uint32_t j = 0U; j < sc->c.n_out; j++) map[self + 1U + j] = (uint16_t)(base + nro + ((sc->c.out[j].va - lo) >> 3));
-                map[self] = (uint16_t)(base + nro);
-                rops[nro++] = r;
-                for (uint32_t q = 1U; q < 4U; q++) rops[nro++] = (TrjittFissionOp){ TRJITT_FX_PART, (uint8_t)q, 0U, 0U, 0U, 0U, 0U, 0U };
-                for (uint32_t j = 0U; j <= sc->c.n_out; j++) EMIT_GUARDS(self + j);
+                for (uint32_t j = 0U; j < nout; j++) if (sc->c.out[j].va < lo) lo = sc->c.out[j].va;
+                for (uint32_t j = 0U; j < nout; j++) map[self + 1U + j] = base + no + (uint32_t)((sc->c.out[j].va - lo) >> 3);
+                ops[no++] = (TrjittFissionOp){ TRJITT_FX_UDIVMOD128, 0U, (uint16_t)map[sc->reg[1]], (uint16_t)map[sc->reg[2]],
+                                               (uint16_t)map[sc->reg[3]], (uint16_t)map[sc->reg[4]], 0U, 0U };
+                for (uint32_t q = 1U; q < 4U; q++) ops[no++] = (TrjittFissionOp){ TRJITT_FX_PART, (uint8_t)q, 0U, 0U, 0U, 0U, 0U, 0U };
+                sc->claimed = 1U;
             } else {
-                for (uint32_t j = 0U; j < 5U; j++) sc->rreg[j] = map[sc->reg[j]];
-                for (uint32_t j = 0U; j < sc->c.n_in; j++) sc->rin[j] = map[sc->in[j]];
-                map[self] = (uint16_t)(base + nro);
-                r.a = 0U; r.b = 0U; r.c = 0U; r.d = 0U;
-                rops[nro++] = r;
-                for (uint32_t j = 0U; j <= sc->c.n_out; j++) {
-                    map[self + 1U + j] = (uint16_t)(base + nro);
-                    rops[nro++] = (TrjittFissionOp){ TRJITT_FX_CALLOUT, (uint8_t)j, 0U, 0U, 0U, 0U, 0U, 0U };
+                FxTapeCall *tc = &calls[ncall];
+                tc->ctx = sc; tc->n_in = sc->c.n_in; tc->n_out = nout;
+                for (uint32_t j = 0U; j < 5U; j++) tc->reg[j] = (uint16_t)map[sc->reg[j]];
+                for (uint32_t j = 0U; j < tc->n_in; j++) tc->in[j] = (uint16_t)map[sc->in[j]];
+                map[self] = base + no;
+                ops[no++] = (TrjittFissionOp){ TRJITT_FX_CALLF, (uint8_t)nout, 0U, 0U, 0U, 0U, 0U, ncall };
+                for (uint32_t j = 0U; j <= nout; j++) {
+                    map[self + 1U + j] = base + no;
+                    ops[no++] = (TrjittFissionOp){ TRJITT_FX_CALLOUT, (uint8_t)j, 0U, 0U, 0U, 0U, 0U, ncall };
                 }
-                n_calls++;
-                for (uint32_t j = 0U; j <= sc->c.n_out + 1U; j++) EMIT_GUARDS(self + j);
+                ncall++;
+                GUARDS(self);
             }
+            for (uint32_t j = 0U; j <= nout; j++) GUARDS(self + 1U + j);
             continue;
         }
-        if (o->op == TRJITT_FX_LOAD || o->op == TRJITT_FX_ACCZ || o->op == TRJITT_FX_ACCEQ) {
-        } else if (fx_op_is_binary(o->op)) { r.a = map[o->a]; r.b = map[o->b]; }
-        else r.a = map[o->a];
-        n_stores += (o->op == TRJITT_FX_STORE);
-        n_calls += (o->op == TRJITT_FX_ROLOAD);
-        map[self] = (uint16_t)(base + nro);
-        rops[nro++] = r;
-        EMIT_GUARDS(self);
+        uint16_t *f[4];
+        const int n = fx_op_refs(&r, f);
+        for (int k = 0; k < n; k++) *f[k] = (uint16_t)map[*f[k]];
+        map[self] = base + no;
+        ops[no++] = r;
+        GUARDS(self);
     }
-    #undef EMIT_GUARDS
-    free(ghead); free(gnext);
-    s->rops = rops;
-    s->rconsts = (uint64_t *)fx_dup(pool, consts, (size_t)nc * 8U);
-    s->v = (uint64_t *)fx_alloc(pool, ((size_t)base + nro + 8U) * 8U);
-    s->miss = (uint32_t *)fx_alloc(pool, ((size_t)nro + 8U) * 4U);
-    free(need); free(map); free(r0_used);
-    if (!s->rconsts || !s->v || !s->miss) return -1;
-    memset(s->miss, 0, ((size_t)nro + 8U) * 4U);
-    memcpy(s->v + nrp, consts, (size_t)nc * 8U);
-    s->pub.n_params = nrp; s->pub.n_consts = nc; s->pub.n_ops = nro; s->pub.n_values = base + nro;
-    s->pub.n_guards = n_guards; s->pub.n_stores = n_stores; s->pub.n_outs = s->n_loads; s->pub.n_calls = n_calls;
-    s->pub.n_loads = s->n_loads; s->pub.klass = TRJITT_FISSION_CLASS_SERIAL;
-    s->pub.members = s->members; s->pub.ops = rops; s->pub.consts = s->rconsts;
-    return 0;
+    for (uint32_t k = 0U; k < n_out; k++) ops[no++] = (TrjittFissionOp){ TRJITT_FX_OUT, 0U, (uint16_t)map[outv[k]], 0U, 0U, 0U, 0U, outs[k] };
+    #undef GUARDS
+    #undef USE
+    memset(x, 0, sizeof(*x));
+    x->kind = kind; x->n_params = n_in; x->n_consts = nc; x->n_ops = no;
+    x->takes = takes;
+    x->ops = ops; x->consts = consts; x->calls = calls; x->n_calls = ncall; x->ro = s->ro;
+    x->call = (kind == FX_TAPE_POST) ? fx_call_site_checked : fx_call_site;
+    if (base + no > 0xFFFFU) goto done;
+    rc = 0;
+done:
+    free(map); free(ghead); free(gnext); free(used); free(in2);
+    return rc;
 }
 
-/* After a fold: which parameters vary within each shape, the reduce tapes, the digests. */
-static int fx_finalize(TrjittFissionBatch *b) {
-    for (uint32_t i = 0U; i < b->n_shapes; i++) {
-        FxShape *s = b->shapes[i];
-        s->members = 0U; s->first = NULL;
-        memset(s->varies, 0, (size_t)s->n_params + 1U);
-    }
-    size_t n_dig = b->n;
-    for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
-        FxClass *cl = &b->cls[ci];
-        for (uint32_t k = 0U; k < cl->n_paths; k++) {
-            FxPath *p = &cl->path[k];
-            if (!p->usable || !p->sp) continue;
-            FxShape *s = p->sp;
-            if (!s->first) s->first = p->params;
-            else for (uint32_t q = 0U; q < s->n_params; q++) s->varies[q] |= (p->params[q] != s->first[q]);
-            /* a parameter read from instruction data is each member's own */
-            for (uint32_t q = 0U; q < s->n_params; q++) s->varies[q] |= (p->psrc[q] != UINT32_MAX);
-            s->members += cl->n_members;
-        }
-        n_dig += (size_t)cl->n_members * ((cl->n_paths > 1U) ? cl->n_paths - 1U : 0U);
-    }
-    for (uint32_t i = 0U; i < b->n_shapes; i++) {
-        if (b->shapes[i]->members && fx_build_reduce(b, b->shapes[i]) != 0) return -1;
-        if (!b->shapes[i]->members) { b->shapes[i]->reducible = 0U; memset(&b->shapes[i]->pub, 0, sizeof(b->shapes[i]->pub)); }
-    }
-    if (n_dig > b->cap_digests) {
-        b->cap_digests = n_dig + b->n;
-        b->digests = (TrjittPoolDigest *)realloc(b->digests, b->cap_digests * sizeof(TrjittPoolDigest));
-        b->digest_tx = (uint32_t *)realloc(b->digest_tx, b->cap_digests * sizeof(uint32_t));
-        b->digest_path = (uint8_t *)realloc(b->digest_path, b->cap_digests);
-        if (!b->digests || !b->digest_tx || !b->digest_path) return -1;
-    }
-    size_t extra = b->n, need_params = 0U;
-    for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
-        FxClass *cl = &b->cls[ci];
-        for (uint32_t k = 0U; k < cl->n_paths; k++) {
-            FxPath *p = &cl->path[k];
-            if (p->usable && p->sp && !p->sp->reducible) {
-                p->usable = 0U;
-                p->bail = (p->sp->n_loads > TRJITT_FISSION_MAX_LOADS) ? TRJITT_FISSION_BAIL_OUTS : TRJITT_FISSION_BAIL_PARAMS;
-            }
-            if (p->usable && p->sp) need_params += (size_t)p->sp->pub.n_params * cl->n_members;
-        }
-    }
-    if (need_params + 1U > b->cap_params) {
-        b->cap_params = need_params + need_params / 2U + 64U;
-        b->params = (uint64_t *)realloc(b->params, b->cap_params * 8U);
-        if (!b->params) return -1;
-    }
-    b->n_params = 0U;
-    b->n_out_words = 0U;
-    memset(b->st.n_bail, 0, sizeof(b->st.n_bail));
-    for (size_t i = 0U; i < b->n; i++) {
-        const FxClass *cl = &b->cls[b->tx[i].cls];
-        TrjittPoolDigest *prev = NULL;
-        uint32_t why = TRJITT_FISSION_BAIL_NONE, max_loads = 0U;
-        /* the paths that held most often in the trials first */
-        uint8_t order[FX_MAX_PATHS];
-        for (uint32_t k = 0U; k < cl->n_paths; k++) {
-            uint32_t at = k;
-            while (at > 0U && cl->path[order[at - 1U]].hits < cl->path[k].hits) { order[at] = order[at - 1U]; at--; }
-            order[at] = (uint8_t)k;
-        }
-        for (uint32_t ko = 0U; ko < cl->n_paths; ko++) {
-            const uint32_t k = order[ko];
-            const FxPath *p = &cl->path[k];
-            if (!p->usable) { if (!why) why = p->bail ? p->bail : TRJITT_FISSION_BAIL_TAPE; continue; }
-            const size_t di = prev ? extra++ : i;
-            TrjittPoolDigest *d = &b->digests[di];
-            memset(d, 0, sizeof(*d));
-            d->next = TRJITT_FISSION_NONE;
-            d->shape = p->sp ? p->sp->index : TRJITT_FISSION_NOOP;
-            d->param_off = (uint32_t)b->n_params;
-            if (p->sp) {
-                d->n_params = p->sp->pub.n_params;
-                for (uint32_t q = 0U; q < p->sp->pub.n_params; q++) {
-                    const uint32_t src = p->sp->rsrc[q];
-                    b->params[b->n_params++] = (p->psrc[src] != UINT32_MAX) ? fx_read_p(&b->txs[i], p->psrc[src]) : p->params[src];
-                }
-                if (p->sp->n_loads > max_loads) max_loads = p->sp->n_loads;
-            }
-            b->digest_tx[di] = (uint32_t)i; b->digest_path[di] = (uint8_t)k;
-            if (prev) prev->next = (uint32_t)di;
-            prev = d;
-        }
-        if (!prev) {
-            TrjittPoolDigest *d = &b->digests[i];
-            memset(d, 0, sizeof(*d));
-            d->shape = TRJITT_FISSION_FALLBACK; d->next = TRJITT_FISSION_NONE;
-            b->digest_tx[i] = (uint32_t)i; b->digest_path[i] = 0U;
-            b->st.n_bail[(why < TRJITT_FISSION_BAIL_COUNT) ? why : TRJITT_FISSION_BAIL_TAPE]++;
-            b->results[i].bail = (uint8_t)why;
-        } else b->results[i].bail = 0U;
-        b->outs[i].out_off = (uint32_t)b->n_out_words;
-        b->n_out_words += max_loads;
-    }
-    if (b->n_out_words + TRJITT_FISSION_MAX_LOADS > b->cap_out_words) {
-        b->cap_out_words = b->n_out_words + TRJITT_FISSION_MAX_LOADS + 64U;
-        b->out_words = (uint64_t *)realloc(b->out_words, b->cap_out_words * 8U);
-        if (!b->out_words) return -1;
-    }
-    b->n_digests = extra;
-    return 0;
-}
-
-/* ---- evaluating tapes -------------------------------------------------------------------------------------------- */
-
-static inline int fx_roload(const TrjittSimdProgram *p, uint64_t addr, uint32_t w, uint64_t *out) {
-    const uint64_t base = (p->sbpf_ver == 3U) ? 0ULL : p->rodata_vaddr;
-    if (addr < base || addr - base + w > p->rodata_len || !p->rodata_owned) return 0;
-    *out = 0ULL;
-    memcpy(out, p->rodata_owned + (addr - base), w);
-    return 1;
-}
-
-/* The reduce tape of `s` with parameters `p` on `arena`. Returns 1 and applies its stores when
- * every guard holds, else 0. `out[k]` receives the value of the k-th LOAD. */
-static int fx_eval_reduce(TrjittFissionBatch *b, const FxShape *s, const uint64_t *p, uint8_t *arena, uint64_t *out) {
-    uint64_t *const v = s->v;
-    const uint32_t nrp = s->pub.n_params, n = s->pub.n_ops;
-    uint64_t *const r = v + nrp + s->pub.n_consts;
-    const TrjittFissionOp *const ops = s->rops;
-    struct { uint32_t at; uint32_t w; uint64_t val; } st[64];
-    uint32_t n_st = 0U;
-    __uint128_t acca = 0, accb = 0;
-    for (uint32_t k = 0U; k < nrp; k++) v[k] = p[k];
-    for (uint32_t i = 0U; i < n; i++) {
-        const TrjittFissionOp *o = &ops[i];
-        switch (o->op) {
-            case TRJITT_FX_LOAD: { uint64_t x = 0ULL; memcpy(&x, arena + o->imm, o->aux); r[i] = x; out[o->d] = x; break; }
-            case TRJITT_FX_ADD: r[i] = v[o->a] + v[o->b]; break;
-            case TRJITT_FX_SUB: r[i] = v[o->a] - v[o->b]; break;
-            case TRJITT_FX_MUL: r[i] = v[o->a] * v[o->b]; break;
-            case TRJITT_FX_OR:  r[i] = v[o->a] | v[o->b]; break;
-            case TRJITT_FX_AND: r[i] = v[o->a] & v[o->b]; break;
-            case TRJITT_FX_SHL: r[i] = v[o->a] << (v[o->b] & 63ULL); break;
-            case TRJITT_FX_SHR: r[i] = v[o->a] >> (v[o->b] & 63ULL); break;
-            case TRJITT_FX_EQ:  r[i] = v[o->a] == v[o->b]; break;
-            case TRJITT_FX_NE:  r[i] = v[o->a] != v[o->b]; break;
-            case TRJITT_FX_LTU: r[i] = v[o->a] < v[o->b]; break;
-            case TRJITT_FX_LEU: r[i] = v[o->a] <= v[o->b]; break;
-            case TRJITT_FX_UMULH: r[i] = (uint64_t)(((__uint128_t)v[o->a] * (__uint128_t)v[o->b]) >> 64); break;
-            case TRJITT_FX_GUARD: if ((v[o->a] != 0ULL) != (o->aux != 0U)) { s->miss[i]++; return 0; } break;
-            case TRJITT_FX_STORE: st[n_st].at = o->imm; st[n_st].w = o->aux; st[n_st].val = v[o->a]; n_st++; break;
-            case TRJITT_FX_UDIVMOD128:
-                if ((v[o->c] | v[o->d]) == 0ULL) return 0;
-                fx_udivmod128(v[o->a], v[o->b], v[o->c], v[o->d], &r[i]);
-                b->st.calls_native++;
-                break;
-            case TRJITT_FX_CALLF: {
-                const FxShapeCall *sc = &s->calls[o->imm];
-                uint64_t reg[5], in[FX_CALL_MAX_IN], outs[FX_CALL_MAX_OUT], r0 = 0ULL;
-                for (uint32_t j = 0U; j < 5U; j++) reg[j] = v[sc->rreg[j]];
-                for (uint32_t j = 0U; j < sc->c.n_in; j++) in[j] = v[sc->rin[j]];
-                int steps = fx_call_replay(&sc->c, reg, in, &r0, outs);
-                if (steps < 0) return 0;
-                r[i] = r0;
-                for (uint32_t j = 0U; j < sc->c.n_out; j++) r[i + 1U + j] = outs[j];
-                r[i + 1U + sc->c.n_out] = (uint64_t)steps;
-                b->st.calls_replayed++;
-                break;
-            }
-            case TRJITT_FX_CALLOUT: case TRJITT_FX_PART: case TRJITT_FX_NOP: break;
-            case TRJITT_FX_ROLOAD: { uint64_t x; if (!fx_roload(s->ro[o->imm], v[o->a], o->aux, &x)) return 0; r[i] = x; break; }
-            case TRJITT_FX_ACCZ: acca = 0; accb = 0; break;
-            case TRJITT_FX_ACCA: acca += v[o->a]; break;
-            case TRJITT_FX_ACCB: accb += v[o->a]; break;
-            case TRJITT_FX_ACCEQ: r[i] = (acca == accb); break;
-            default: r[i] = fx_eval_op(o->op, v[o->a], fx_op_is_binary(o->op) ? v[o->b] : 0ULL); break;
-        }
-    }
-    for (uint32_t k = 0U; k < n_st; k++) memcpy(arena + st[k].at, &st[k].val, st[k].w);
-    b->st.ops_evaluated += n;
-    return 1;
-}
-
-/* The whole tape of `s` for Phase 3: `loads[k]` is what its k-th LOAD read. `pout` receives the
- * values of the transaction's own bytes, `steps[c]` the compute units of call c. Returns 1, or 0
- * when a guard does not hold or a call leaves its record (which Phase 2 has then missed). */
-static int fx_eval_full(const FxShape *s, const uint64_t *params, const uint64_t *loads, uint64_t *v,
-                        uint64_t *pout, uint32_t *steps) {
+/* What `keep` (backwards from what is already marked) needs; `stop(v)` values are inputs. */
+static void fx_close(const FxShape *s, uint8_t *keep, const uint8_t *stop) {
     const uint32_t np = s->n_params;
-    uint64_t *const r = v + np;
-    __uint128_t acca = 0, accb = 0;
-    memcpy(v, params, (size_t)np * 8U);
+    #define NEED(v) do { const uint32_t v_ = (v); if (v_ >= np && !stop[v_]) keep[v_ - np] = 1U; } while (0)
+    int acc = 0;
+    for (uint32_t i = s->n_ops; i-- > 0U;) {
+        TrjittFissionOp o = s->ops[i];
+        if (o.op == TRJITT_FX_ACCEQ) acc = keep[i];
+        else if (o.op == TRJITT_FX_ACCA || o.op == TRJITT_FX_ACCB || o.op == TRJITT_FX_ACCZ) keep[i] = (uint8_t)acc;
+        if (!keep[i]) continue;
+        uint16_t *f[4];
+        const int n = fx_op_refs(&o, f);
+        for (int k = 0; k < n; k++) NEED(*f[k]);
+        if (o.op == TRJITT_FX_CALLF) {
+            const FxShapeCall *sc = &s->calls[o.imm];
+            for (uint32_t j = 0U; j < 5U; j++) NEED(sc->reg[j]);
+            for (uint32_t j = 0U; j < sc->c.n_in; j++) NEED(sc->in[j]);
+        }
+    }
+    #undef NEED
+}
+
+static int fx_build_shape(TrjittFissionBatch *b, FxShape *s) {
+    const uint32_t np = s->n_params, nv = np + s->n_ops;
+    const int intr = b->opt.intrinsics != NULL && !b->no_intrinsics;
+    s->built = 1U; s->reducible = 0U; s->has_pre = 0U; s->has_post = 0U;
+    memset(&s->pub, 0, sizeof(s->pub));
+    s->pub.hash = s->hash;
+    for (uint32_t c = 0U; c < s->n_calls; c++) {
+        s->calls[c].claimed = 0U;
+        if (b->code && !s->calls[c].native) s->calls[c].native = fx_callee_code(b, s, &s->calls[c]);
+    }
+    uint8_t *hot = (uint8_t *)calloc((size_t)nv + 1U, 1U), *stop = (uint8_t *)calloc((size_t)nv + 1U, 1U);
+    uint8_t *kr = (uint8_t *)calloc((size_t)s->n_ops + 1U, 1U), *kp = (uint8_t *)calloc((size_t)s->n_ops + 1U, 1U);
+    uint8_t *none = (uint8_t *)calloc((size_t)nv + 1U, 1U), *raw = (uint8_t *)calloc((size_t)nv + 1U, 1U);
+    uint16_t *idx = (uint16_t *)calloc((size_t)nv + 1U, 2U), *ridx = (uint16_t *)calloc((size_t)nv + 1U, 2U);
+    uint16_t *outv = (uint16_t *)malloc(((size_t)nv + 8U) * 2U);
+    uint32_t *outs = (uint32_t *)malloc(((size_t)nv + 8U) * 4U);
+    int rc = -1;
+    if (!hot || !stop || !kr || !kp || !none || !raw || !idx || !ridx || !outv || !outs) goto done;
+    uint32_t nr = 0U;
+    for (uint32_t p = 0U; p < np; p++) if (s->varies[p]) { raw[p] = 1U; ridx[p] = (uint16_t)nr++; }
+    /* what depends on shared bytes */
+    int acc = 0;
+    uint32_t n_stores = 0U, n_guards = 0U;
+    for (uint32_t i = 0U; i < s->n_ops; i++) {
+        TrjittFissionOp o = s->ops[i];
+        uint16_t *f[4];
+        const int n = fx_op_refs(&o, f);
+        int h = (o.op == TRJITT_FX_LOAD);
+        for (int k = 0; k < n; k++) h |= hot[*f[k]];
+        if (o.op == TRJITT_FX_CALLF) {
+            const FxShapeCall *sc = &s->calls[o.imm];
+            for (uint32_t j = 0U; j < 5U; j++) h |= hot[sc->reg[j]];
+            for (uint32_t j = 0U; j < sc->c.n_in; j++) h |= hot[sc->in[j]];
+        }
+        if (o.op == TRJITT_FX_ACCZ) acc = 0;
+        if (o.op == TRJITT_FX_ACCA || o.op == TRJITT_FX_ACCB) acc |= h;
+        if (o.op == TRJITT_FX_ACCEQ) h = acc;
+        hot[np + i] = (uint8_t)h;
+        if (o.op == TRJITT_FX_GUARD) { if (h) { kr[i] = 1U; n_guards++; } else kp[i] = 1U; }
+        if (o.op == TRJITT_FX_STORE) { kr[i] = 1U; n_stores++; }
+        if (o.op == TRJITT_FX_LOAD) kr[i] = 1U;
+    }
+    /* the reduce tape: from its guards, stores and loads back to values that are the transaction's own */
+    for (uint32_t v = 0U; v < nv; v++) stop[v] = !hot[v];
+    fx_close(s, kr, stop);
+    uint32_t nf = 0U;
+    memset(stop, 0, nv);
+    #define FRONT(v) do { const uint32_t v_ = (v); if (!hot[v_] && !(v_ < np && !raw[v_]) && !stop[v_]) { stop[v_] = 1U; idx[v_] = (uint16_t)nf; outv[nf] = (uint16_t)v_; outs[nf] = nf; nf++; } } while (0)
+    for (uint32_t i = 0U; i < s->n_ops; i++) {
+        if (!kr[i]) continue;
+        TrjittFissionOp o = s->ops[i];
+        uint16_t *f[4];
+        const int n = fx_op_refs(&o, f);
+        for (int k = 0; k < n; k++) FRONT(*f[k]);
+        if (o.op == TRJITT_FX_CALLF) {
+            const FxShapeCall *sc = &s->calls[o.imm];
+            for (uint32_t j = 0U; j < 5U; j++) FRONT(sc->reg[j]);
+            for (uint32_t j = 0U; j < sc->c.n_in; j++) FRONT(sc->in[j]);
+        }
+    }
+    #undef FRONT
+    if (nf > TRJITT_FISSION_MAX_PARAMS || s->n_loads > TRJITT_FISSION_MAX_LOADS || n_stores > FX_MAX_STORES) {
+        if (b->debug) fprintf(stderr, "fission: a tape has %u parameters, %u loads and %u stores: more than a shape may\n", nf, s->n_loads, n_stores);
+        rc = 0;
+        goto done;
+    }
+    uint32_t any_r = 0U, any_p = nf;
+    for (uint32_t i = 0U; i < s->n_ops; i++) any_r |= kr[i];
+    FxLower L = { s, kr, stop, idx };
+    if (any_r) {
+        if (fx_lower(b, &L, FX_TAPE_REDUCE, nf, NULL, NULL, 0U, &s->red, intr) != 0) goto done;
+        s->pub.n_params = nf; s->pub.n_consts = s->red.n_consts; s->pub.n_ops = s->red.n_ops; s->pub.n_values = nf + s->red.n_consts + s->red.n_ops;
+        s->pub.n_guards = n_guards; s->pub.n_stores = n_stores; s->pub.n_outs = s->n_loads; s->pub.n_loads = s->n_loads;
+        for (uint32_t i = 0U; i < s->red.n_ops; i++) s->pub.n_calls += (s->red.ops[i].op == TRJITT_FX_CALLF || s->red.ops[i].op == TRJITT_FX_ROLOAD);
+        s->pub.klass = TRJITT_FISSION_CLASS_SERIAL;
+        s->pub.ops = s->red.ops; s->pub.consts = s->red.consts;
+    }
+    /* the pre tape: its guards, and what the reduce tape takes as given */
+    for (uint32_t k = 0U; k < nf; k++) if (outv[k] >= np) kp[outv[k] - np] = 1U;
+    fx_close(s, kp, none);
+    for (uint32_t i = 0U; i < s->n_ops; i++) {
+        any_p |= kp[i];
+        if (s->ops[i].op == TRJITT_FX_CALLOUT) kp[i] = kp[s->ops[i].a - np];
+    }
+    if (any_p) {
+        L.keep = kp; L.in = raw; L.inidx = ridx;
+        if (fx_lower(b, &L, FX_TAPE_POST, nr, outv, outs, nf, &s->pre, intr) != 0) goto done;
+        s->pre.call = fx_call_site;
+        s->has_pre = 1U;
+    }
+    /* the post tape: the transaction's own bytes, and how long the calls took */
+    memset(kp, 0, s->n_ops);
+    uint32_t no = 0U;
     for (uint32_t i = 0U; i < s->n_ops; i++) {
         const TrjittFissionOp *o = &s->ops[i];
-        switch (o->op) {
-            case TRJITT_FX_LOAD: r[i] = loads[o->d]; break;
-            case TRJITT_FX_GUARD: if ((v[o->a] != 0ULL) != (o->aux != 0U)) return 0; break;
-            case TRJITT_FX_STORE: break;
-            case TRJITT_FX_OUT: pout[o->aux] = v[o->a]; break;
-            case TRJITT_FX_CALLF: {
-                const FxShapeCall *sc = &s->calls[o->imm];
-                uint64_t reg[5], in[FX_CALL_MAX_IN], outs[FX_CALL_MAX_OUT], r0 = 0ULL;
-                for (uint32_t j = 0U; j < 5U; j++) reg[j] = v[sc->reg[j]];
-                for (uint32_t j = 0U; j < sc->c.n_in; j++) in[j] = v[sc->in[j]];
-                int st = fx_call_replay(&sc->c, reg, in, &r0, outs);
-                if (st < 0) return 0;
-                r[i] = r0;
-                for (uint32_t j = 0U; j < sc->c.n_out; j++) r[i + 1U + j] = outs[j];
-                r[i + 1U + sc->c.n_out] = (uint64_t)st;
-                steps[o->imm] = (uint32_t)st;
-                break;
-            }
-            case TRJITT_FX_CALLOUT: case TRJITT_FX_NOP: break;
-            case TRJITT_FX_ROLOAD: { uint64_t x; if (!fx_roload(s->ro[o->imm], v[o->a], o->aux, &x)) return 0; r[i] = x; break; }
-            case TRJITT_FX_ACCZ: acca = 0; accb = 0; break;
-            case TRJITT_FX_ACCA: acca += v[o->a]; break;
-            case TRJITT_FX_ACCB: accb += v[o->a]; break;
-            case TRJITT_FX_ACCEQ: r[i] = (acca == accb); break;
-            default: r[i] = fx_eval_op(o->op, v[o->a], fx_op_is_binary(o->op) ? v[o->b] : 0ULL); break;
+        if (o->op == TRJITT_FX_OUT) {
+            outv[no] = o->a; outs[no++] = o->aux ? s->n_patch + s->n_calls : o->imm;
+            if (o->a >= np) kp[o->a - np] = 1U;
+        } else if (o->op == TRJITT_FX_CALLF) {
+            kp[i] = 1U;
+            outv[no] = (uint16_t)(np + i + 1U + s->calls[o->imm].c.n_out); outs[no++] = s->n_patch + o->imm;
+        }
+    }
+    if (no) {
+        fx_close(s, kp, none);
+        L.keep = kp; L.in = raw; L.inidx = ridx;
+        if (fx_lower(b, &L, FX_TAPE_POST, nr, outv, outs, no, &s->post, 0) != 0) goto done;
+        s->has_post = 1U;
+    }
+    s->reducible = 1U;
+    rc = 0;
+done:
+    free(hot); free(stop); free(kr); free(kp); free(none); free(raw); free(idx); free(ridx); free(outv); free(outs);
+    return rc;
+}
+
+/* Native code for a tape, when it is worth it. */
+static void fx_compile(TrjittFissionBatch *b, FxTapeX *x) {
+    const FxTapeFn fn = fx_jit_tape(b->code, x);
+    if (fn) __atomic_fetch_add(&b->st.n_native, 1U, __ATOMIC_RELAXED);
+    else if (b->debug) fprintf(stderr, "fission: a tape of %u operations stays interpreted\n", x->n_ops);
+    __atomic_store_n(&x->fn, fn, __ATOMIC_RELEASE);
+}
+#define FX_UNION_OUTS  1024U            /* words a tape may leave at most: a union tape's */
+static inline int fx_run_tape(TrjittFissionBatch *b, FxThread *th, FxTapeX *x, void *mem, const uint64_t *params, uint64_t *out) {
+    FxTapeFn fn = __atomic_load_n(&x->fn, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fn != NULL && b->opt.native != 2U, 1)) return (int)fn(mem, params, out);
+    if (!fn && b->code && __atomic_fetch_add(&x->runs, 1U, __ATOMIC_RELAXED) == FX_WARM) { fx_compile(b, x); fn = x->fn; }
+    if (!fn || b->opt.native != 2U) return (int)fx_tape_run(x, mem, params, out, th->v);
+    /* both, on copies; the first has the last word */
+    const size_t len = (x->kind == FX_TAPE_REDUCE && mem) ? b->arena_len : 0U;
+    uint64_t o1[FX_UNION_OUTS], o2[sizeof(o1) / 8U];
+    memset(o1, 0, sizeof(o1)); memset(o2, 0, sizeof(o2));
+    uint8_t *m1 = (uint8_t *)malloc(len + 8U), *m2 = (uint8_t *)malloc(len + 8U);
+    if (!m1 || !m2) { free(m1); free(m2); return (int)fx_tape_run(x, mem, params, out, th->v); }
+    if (len) { memcpy(m1, mem, len); memcpy(m2, mem, len); }
+    const int r1 = (int)fx_tape_run(x, len ? (void *)m1 : mem, params, o1, th->v), r2 = (int)fn(len ? (void *)m2 : mem, params, o2);
+    if (r1 != r2 || (len && memcmp(m1, m2, len) != 0) || (r1 && memcmp(o1, o2, sizeof(o1)) != 0)) th->mismatches++;
+    if (r1 && len) memcpy(mem, m1, len);
+    for (uint32_t i = 0U; i < x->n_ops && r1; i++) {
+        if (x->ops[i].op == TRJITT_FX_OUT) out[x->ops[i].imm] = o1[x->ops[i].imm];
+        else if (x->ops[i].op == TRJITT_FX_LOAD && len) out[x->ops[i].d] = o1[x->ops[i].d];
+    }
+    free(m1); free(m2);
+    return r1;
+}
+
+static void fx_job_compile(TrjittFissionBatch *b, uint32_t tid) {
+    (void)tid;
+    for (;;) {
+        size_t end, at = fx_take(b, 1U, &end);
+        if (at >= b->job_n) return;
+        FxShape *s = b->shapes[b->work[at]];
+        if (s->has_pre && !s->pre.fn) fx_compile(b, &s->pre);
+        if (s->red.n_ops && !s->red.fn) fx_compile(b, &s->red);
+        if (s->has_post && !s->post.fn) fx_compile(b, &s->post);
+    }
+}
+
+/* ---- from records to checked paths --------------------------------------------------------------------------- */
+
+static int fx_cmp_order(const void *x, const void *y) {
+    const uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y;
+    return (a < b) ? 1 : (a > b) ? -1 : 0;
+}
+
+/* Paths tried in the order in which they have held so far. */
+static void fx_order(const TrjittFissionBatch *b, FxClass *c) {
+    const FxFam *f = &b->fam[c->fam];
+    uint64_t key[FX_MAX_PATHS];
+    uint32_t n = 0U;
+    for (uint32_t k = 0U; k < f->n_rec; k++) if (c->path[k].usable) key[n++] = (c->path[k].hits << 8) | (255U - k);
+    qsort(key, n, 8U, fx_cmp_order);
+    c->n_order = n;
+    for (uint32_t k = 0U; k < n; k++) c->order[k] = (uint8_t)(255U - (key[k] & 255U));
+}
+
+#define FX_UNION_OPS   12000U
+#define FX_UNION_WORDS 256U
+#define FX_UNION_MIN   512U             /* members a union tape has to be good for */
+
+typedef struct FxUb {                   /* a union tape being built; operands are tagged like a folded tape's */
+    TrjittFissionOp ops[FX_UNION_OPS + 8U];
+    uint32_t n_ops, n_words, n_consts, n_outs;
+    uint64_t words[FX_UNION_WORDS], consts[FX_TAPE_PARAMS];
+    uint16_t outv[FX_UNION_OUTS];
+    uint32_t hash[8192];
+    struct { uint16_t v; uint32_t yes, no; } guard[2048]; uint32_t n_guards;
+    int      bad;
+} FxUb;
+/* tags: word 0x8000 | i, constant 0x4000 | i, else an operation */
+static uint16_t fx_ub_word(FxUb *u, uint64_t src) {
+    for (uint32_t k = 0U; k < u->n_words; k++) if (u->words[k] == src) return (uint16_t)(0x8000U | k);
+    if (u->n_words == FX_UNION_WORDS) { u->bad = 1; return 0x8000U; }
+    u->words[u->n_words] = src;
+    return (uint16_t)(0x8000U | u->n_words++);
+}
+static uint16_t fx_ub_const(FxUb *u, uint64_t c) {
+    for (uint32_t k = 0U; k < u->n_consts; k++) if (u->consts[k] == c) return (uint16_t)(0x4000U | k);
+    if (u->n_consts == FX_TAPE_PARAMS) { u->bad = 1; return 0x4000U; }
+    u->consts[u->n_consts] = c;
+    return (uint16_t)(0x4000U | u->n_consts++);
+}
+static uint16_t fx_ub_op(FxUb *u, TrjittFissionOp o, uint32_t extra) {
+    uint64_t w[2];
+    memcpy(w, &o, 16U);
+    uint32_t s = (uint32_t)fx_mix(fx_mix(7ULL, w[0]), w[1]) & 8191U;
+    for (; u->hash[s]; s = (s + 1U) & 8191U) if (memcmp(&u->ops[u->hash[s] - 1U], &o, sizeof(o)) == 0) return (uint16_t)(u->hash[s] - 1U);
+    if (u->n_ops + 1U + extra > FX_UNION_OPS || u->n_ops > 6000U) { u->bad = 1; return 0U; }
+    const uint16_t at = (uint16_t)u->n_ops;
+    u->hash[s] = u->n_ops + 1U;
+    u->ops[u->n_ops++] = o;
+    for (uint32_t q = 1U; q <= extra; q++) u->ops[u->n_ops++] = (TrjittFissionOp){ TRJITT_FX_PART, (uint8_t)q, 0U, 0U, 0U, 0U, 0U, 0U };
+    return at;
+}
+/* Can the tape be part of a union: does nothing in it but a guard give up? */
+static int fx_ub_plain(const FxTapeX *x) {
+    for (uint32_t i = 0U; i < x->n_ops; i++) {
+        const TrjittFissionOp *o = &x->ops[i];
+        if (o->op == TRJITT_FX_CALLF || o->op == TRJITT_FX_ROLOAD || (o->op >= TRJITT_FX_ACCZ && o->op <= TRJITT_FX_ACCEQ)) return 0;
+        if (o->op == TRJITT_FX_UDIVMOD128) {
+            const uint32_t lo = x->n_params, hi = lo + x->n_consts;
+            if (!((o->c >= lo && o->c < hi && x->consts[o->c - lo]) || (o->d >= lo && o->d < hi && x->consts[o->d - lo]))) return 0;
         }
     }
     return 1;
 }
 
-/* Try the recorded paths of transaction `i` on `arena`. Returns the digest that held, or
- * TRJITT_FISSION_FALLBACK. */
-static uint32_t fx_try_paths(TrjittFissionBatch *b, size_t i, uint8_t *arena, uint64_t *out) {
-    uint32_t d = (uint32_t)i;
-    while (d != TRJITT_FISSION_NONE) {
-        const TrjittPoolDigest *dg = &b->digests[d];
-        if (dg->shape == TRJITT_FISSION_FALLBACK) break;
-        if (dg->shape == TRJITT_FISSION_NOOP || fx_eval_reduce(b, b->shapes[dg->shape], b->params + dg->param_off, arena, out)) {
-            b->cls[b->tx[i].cls].path[b->digest_path[d]].hits++;
-            return d;
+static void fx_build_union(TrjittFissionBatch *b, FxClass *c, FxPool *pool, uint32_t set) {
+    FxUnion *un = &c->uni;
+    const FxFam *f = &b->fam[c->fam];
+    un->set = 0U;
+    FxUb *u = (FxUb *)malloc(sizeof(FxUb));
+    uint16_t *map = (uint16_t *)malloc(65536U * 2U);
+    if (!u || !map) goto done;
+    u->n_ops = u->n_words = u->n_consts = u->n_outs = u->n_guards = 0U; u->bad = 0;
+    memset(u->hash, 0, sizeof(u->hash));
+    u->outv[u->n_outs++] = 0U;      /* the ruled out paths, filled in at the end */
+    uint32_t got = 0U;
+    for (uint32_t k = 0U; k < f->n_rec && !u->bad; k++) {
+        const FxPath *p = &c->path[k];
+        if (!((set >> k) & 1U) || !p->sp || !p->sp->has_pre || !fx_ub_plain(&p->sp->pre)) continue;
+        const FxTapeX *x = &p->sp->pre;
+        const uint32_t base = x->n_params + x->n_consts;
+        un->slot[k] = (uint16_t *)fx_zalloc(pool, ((size_t)p->sp->pub.n_params + 1U) * 2U);
+        if (!un->slot[k]) goto done;
+        for (uint32_t q = 0U; q < x->n_params; q++) map[q] = fx_ub_word(u, p->psrc[x->takes[q]]);
+        for (uint32_t q = 0U; q < x->n_consts; q++) map[x->n_params + q] = fx_ub_const(u, x->consts[q]);
+        for (uint32_t i = 0U; i < x->n_ops && !u->bad; i++) {
+            TrjittFissionOp o = x->ops[i];
+            if (o.op == TRJITT_FX_PART) { map[base + i] = (uint16_t)(map[base + i - 1U] + 1U); continue; }
+            if (o.op == TRJITT_FX_GUARD) {
+                const uint16_t v = map[o.a];
+                uint32_t g = 0U;
+                while (g < u->n_guards && u->guard[g].v != v) g++;
+                if (g == 2048U) { u->bad = 1; break; }
+                if (g == u->n_guards) { u->guard[g].v = v; u->guard[g].yes = u->guard[g].no = 0U; u->n_guards++; }
+                if (o.aux) u->guard[g].yes |= 1U << k; else u->guard[g].no |= 1U << k;
+                continue;
+            }
+            if (o.op == TRJITT_FX_OUT) {
+                const uint16_t v = map[o.a];
+                uint32_t q = 1U;
+                while (q < u->n_outs && u->outv[q] != v) q++;
+                if (q == FX_UNION_OUTS) { u->bad = 1; break; }
+                if (q == u->n_outs) u->outv[u->n_outs++] = v;
+                un->slot[k][o.imm] = (uint16_t)q;
+                continue;
+            }
+            if (o.op == TRJITT_FX_UDIVMOD128) { o.a = map[o.a]; o.b = map[o.b]; o.c = map[o.c]; o.d = map[o.d]; map[base + i] = fx_ub_op(u, o, 3U); continue; }
+            uint16_t *r[4];
+            const int n = fx_op_refs(&o, r);
+            for (int q = 0; q < n; q++) *r[q] = map[*r[q]];
+            map[base + i] = fx_ub_op(u, o, 0U);
+        }
+        got |= 1U << k;
+    }
+    if (u->bad || __builtin_popcount(got) < 2) goto done;
+    /* a path is ruled out where a guard's value is not what it needs */
+    const uint16_t zero = fx_ub_const(u, 0ULL);
+    uint16_t dead = zero;
+    for (uint32_t g = 0U; g < u->n_guards; g++) {
+        const uint32_t yes = u->guard[g].yes, no = u->guard[g].no;
+        const uint16_t isz = fx_ub_op(u, (TrjittFissionOp){ TRJITT_FX_EQ, 0U, u->guard[g].v, zero, 0U, 0U, 0U, 0U }, 0U);
+        /* zero: `yes` goes; otherwise `no` goes */
+        uint16_t t = fx_ub_op(u, (TrjittFissionOp){ TRJITT_FX_MUL, 0U, isz, fx_ub_const(u, (uint64_t)yes - (uint64_t)no), 0U, 0U, 0U, 0U }, 0U);
+        if (no) t = fx_ub_op(u, (TrjittFissionOp){ TRJITT_FX_ADD, 0U, t, fx_ub_const(u, no), 0U, 0U, 0U, 0U }, 0U);
+        dead = (dead == zero) ? t : fx_ub_op(u, (TrjittFissionOp){ TRJITT_FX_OR, 0U, dead, t, 0U, 0U, 0U, 0U }, 0U);
+    }
+    if (u->bad) goto done;
+    u->outv[0] = dead;
+    const uint32_t base = u->n_words + u->n_consts;
+    TrjittFissionOp *ops = (TrjittFissionOp *)fx_zalloc(pool, ((size_t)u->n_ops + u->n_outs) * sizeof(TrjittFissionOp));
+    un->get = fx_gets(pool, f, u->words, NULL, u->n_words);
+    uint64_t *consts = (uint64_t *)fx_dup(pool, u->consts, (size_t)u->n_consts * 8U);
+    if (!ops || !un->get || !consts || base + u->n_ops + u->n_outs > 0xFFFFU) goto done;
+    #define AT(r) ((uint16_t)(((r) & 0x8000U) ? ((r) & 0x7FFFU) : ((r) & 0x4000U) ? u->n_words + ((r) & 0x3FFFU) : base + (r)))
+    for (uint32_t i = 0U; i < u->n_ops; i++) {
+        TrjittFissionOp o = u->ops[i];
+        if (o.op == TRJITT_FX_UDIVMOD128) { o.a = AT(o.a); o.b = AT(o.b); o.c = AT(o.c); o.d = AT(o.d); }
+        else { uint16_t *r[4]; const int n = fx_op_refs(&o, r); for (int q = 0; q < n; q++) *r[q] = AT(*r[q]); }
+        ops[i] = o;
+    }
+    for (uint32_t q = 0U; q < u->n_outs; q++) ops[u->n_ops + q] = (TrjittFissionOp){ TRJITT_FX_OUT, 0U, AT(u->outv[q]), 0U, 0U, 0U, 0U, q };
+    #undef AT
+    memset(&un->x, 0, sizeof(un->x));
+    un->x.kind = FX_TAPE_POST; un->x.n_params = u->n_words; un->x.n_consts = u->n_consts; un->x.n_ops = u->n_ops + u->n_outs;
+    un->x.ops = ops; un->x.consts = consts;
+    if (b->code) fx_compile(b, &un->x);
+    un->set = got;
+done:
+    free(u); free(map);
+}
+static void fx_job_union(TrjittFissionBatch *b, uint32_t tid) {
+    for (;;) {
+        size_t end, at = fx_take(b, 1U, &end);
+        if (at >= b->job_n) return;
+        FxClass *c = &b->cls[b->work[at]];
+        fx_build_union(b, c, &b->th[tid].pool, c->redo);
+    }
+}
+
+/* Which transactions may take which paths, and with what parameters: transactions [adm_lo, adm_hi). */
+static void fx_job_admit(TrjittFissionBatch *b, uint32_t tid) {
+    FxThread *th = &b->th[tid];
+    uint64_t raw[FX_TAPE_PARAMS], uout[FX_UNION_OUTS];
+    for (;;) {
+        size_t end, at = fx_take(b, 128U, &end);
+        if (at >= b->job_n) return;
+        for (size_t i = b->adm_lo + at; i < b->adm_lo + end; i++) {
+            const FxTx *t = &b->tx[i];
+            FxClass *c = &b->cls[t->cls];
+            const FxFam *f = &b->fam[c->fam];
+            uint32_t todo = c->redo, m = c->adm[t->rank] & ~todo;
+            if (c->uni.set && (c->uni.set & ~todo) == 0U) {
+                fx_gather(c, t, c->uni.get, c->uni.x.n_params, raw);
+                if (fx_run_tape(b, th, &c->uni.x, NULL, raw, uout)) {
+                    todo &= ~c->uni.set;
+                    for (uint32_t u = c->uni.set & ~(uint32_t)uout[0]; u; u &= u - 1U) {
+                        const uint32_t k = (uint32_t)__builtin_ctz(u);
+                        const FxPath *p = &c->path[k];
+                        const FxRec *r = &f->rec[k];
+                        int ok = 1;
+                        for (uint32_t q = 0U; q < r->n_pda && ok; q++) { const FxAns *a = &c->ans[r->q[q]]; ok = a->ok[fx_member_ans(a, t->rank)]; }
+                        if (!ok) continue;
+                        m |= 1U << k;
+                        const uint32_t np = p->sp->pub.n_params;
+                        if (np) { uint64_t *pp = p->pp + (size_t)t->rank * np; for (uint32_t q = 0U; q < np; q++) pp[q] = uout[c->uni.slot[k][q]]; }
+                    }
+                }
+            }
+            for (; todo; todo &= todo - 1U) {
+                const uint32_t k = (uint32_t)__builtin_ctz(todo);
+                FxPath *p = &c->path[k];
+                const FxRec *r = &f->rec[k];
+                int ok = 1;
+                for (uint32_t q = 0U; q < r->n_pda && ok; q++) { const FxAns *a = &c->ans[r->q[q]]; ok = a->ok[fx_member_ans(a, t->rank)]; }
+                if (ok && p->sp && p->sp->has_pre) {
+                    FxShape *s = p->sp;
+                    fx_gather(c, t, p->pre, s->pre.n_params, raw);
+                    ok = fx_run_tape(b, th, &s->pre, NULL, raw, p->pp ? p->pp + (size_t)t->rank * s->pub.n_params : raw);
+                }
+                if (ok) m |= 1U << k;
+            }
+            c->adm[t->rank] = m;
+        }
+    }
+}
+static void fx_admit(TrjittFissionBatch *b, size_t lo, size_t hi) {
+    if (lo >= hi) return;
+    const uint64_t t0 = fx_now();
+    b->adm_lo = lo; b->adm_hi = hi;
+    size_t n = 0U;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
+        FxClass *c = &b->cls[ci];
+        c->uni.set = 0U;
+        if (__builtin_popcount(c->redo) > 1 && (uint64_t)c->n_members * (hi - lo) / b->n >= FX_UNION_MIN) b->work[n++] = ci;
+    }
+    if (n) fx_run_job(b, fx_job_union, n);
+    fx_run_job(b, fx_job_admit, hi - lo);
+    const uint64_t dt = fx_now() - t0;
+    b->st.admit_ns += dt; b->st.fold_ns += dt;
+}
+
+static int fx_build_shapes(TrjittFissionBatch *b) {
+    size_t n = 0U;
+    if (fx_need_work(b, (size_t)b->n_shapes + b->n_cls + 1U) != 0) return -1;
+    for (uint32_t i = 0U; i < b->n_shapes; i++) b->shapes[i]->members = 0U;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) for (uint32_t k = 0U; k < b->fam[b->cls[ci].fam].n_rec; k++) {
+        const FxPath *p = &b->cls[ci].path[k];
+        if (p->usable && p->sp) p->sp->members += b->cls[ci].n_members;
+    }
+    for (uint32_t i = 0U; i < b->n_shapes; i++) {
+        FxShape *s = b->shapes[i];
+        if (!s->members) continue;
+        if (!s->built && fx_build_shape(b, s) != 0) return -1;
+        s->pub.members = s->members;
+        if (b->code && s->reducible && s->members >= 256U && !(s->pre.fn || s->red.fn || s->post.fn)) b->work[n++] = i;
+    }
+    if (n) fx_run_job(b, fx_job_compile, n);
+    return 0;
+}
+
+/* Fold the records that are not folded yet and give their members somewhere to put parameters. */
+static int fx_fold_all(TrjittFissionBatch *b) {
+    const uint64_t t0 = fx_now();
+    if (fx_answer_queries(b) != 0) return -1;
+    const uint64_t t1 = fx_now();
+    b->st.derive_ns += t1 - t0;
+    b->st.n_rounds++;
+    for (uint32_t t = 0U; t < b->n_threads; t++) b->th[t].wgrow = 0U;
+    fx_run_job(b, fx_job_mark, b->n_cls);
+    int grew = 0;
+    for (uint32_t t = 0U; t < b->n_threads; t++) grew |= b->th[t].wgrow;
+    if (grew) memset(b->rmap, 0, b->arena_len);
+    if (grew) for (uint32_t ci = 0U; ci < b->n_cls; ci++) for (uint32_t k = 0U; k < b->fam[b->cls[ci].fam].n_rec; k++) b->cls[ci].path[k].folded = 0U;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
+        FxClass *c = &b->cls[ci];
+        for (uint32_t k = 0U; k < b->fam[c->fam].n_rec; k++) if (!c->path[k].folded) c->redo |= 1U << k;
+    }
+    fx_run_job(b, fx_job_fold, b->n_cls);
+    const uint64_t t2 = fx_now();
+    if (fx_failed(b) || fx_build_shapes(b) != 0) return -1;
+    b->st.build_ns += fx_now() - t2;
+    if (b->debug) fprintf(stderr, "fission: queries %.3f ms, folds %.3f ms, tapes %.3f ms%s\n", (double)(t1 - t0) / 1e6, (double)(t2 - t1) / 1e6, (double)(fx_now() - t2) / 1e6, grew ? ", everything folded again" : "");
+    b->st.n_refolds += (uint64_t)grew;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
+        FxClass *c = &b->cls[ci];
+        c->max_loads = 0U;
+        for (uint32_t k = 0U; k < b->fam[c->fam].n_rec; k++) {
+            FxPath *p = &c->path[k];
+            if (p->usable && p->sp && !p->sp->reducible) { p->usable = 0U; p->bail = (p->sp->n_loads > TRJITT_FISSION_MAX_LOADS) ? TRJITT_FISSION_BAIL_OUTS : TRJITT_FISSION_BAIL_PARAMS; }
+            if (!p->usable) { if ((c->redo >> k) & 1U) { c->redo &= ~(1U << k); for (uint32_t m = 0U; m < c->n_members; m++) c->adm[m] &= ~(1U << k); } continue; }
+            if (!p->sp) continue;
+            p->noop = p->sp->red.n_ops == 0U;
+            if (!p->pre) {
+                p->pre = fx_gets(&b->pool, &b->fam[c->fam], p->psrc, p->sp->pre.takes, p->sp->pre.n_params);
+                p->post = fx_gets(&b->pool, &b->fam[c->fam], p->psrc, p->sp->post.takes, p->sp->post.n_params);
+                if (!p->pre || !p->post) return -1;
+            }
+            if (p->sp->n_loads > c->max_loads) c->max_loads = p->sp->n_loads;
+            if (!p->pp && p->sp->pub.n_params) {
+                p->pp = (uint64_t *)fx_alloc(&b->pool, (size_t)c->n_members * p->sp->pub.n_params * 8U);
+                if (!p->pp) return -1;
+            }
+        }
+        fx_order(b, c);
+    }
+    b->st.fold_ns += fx_now() - t0;
+    return 0;
+}
+
+/* ---- Phase 2's step ---------------------------------------------------------------------------------------------- */
+
+/* Try the paths transaction `i` may take on `arena`. Returns the one that held, or FX_FULL. */
+static inline uint32_t fx_try_paths(TrjittFissionBatch *b, size_t i, uint8_t *arena, uint64_t *out) {
+    const FxTx *t = &b->tx[i];
+    FxClass *c = &b->cls[t->cls];
+    const uint32_t m = c->adm[t->rank], hint = t->taken;
+    /* the path that held when the batch was walked is most likely the one that holds now */
+    for (uint32_t o = (hint != FX_FULL) ? UINT32_MAX : 0U; o == UINT32_MAX || o < c->n_order; o++) {
+        const uint32_t k = (o == UINT32_MAX) ? hint : c->order[o];
+        if (!((m >> k) & 1U) || (k == hint && o != UINT32_MAX)) continue;
+        FxPath *p = &c->path[k];
+        if (p->noop) { p->hits++; return k; }
+        if (fx_run_tape(b, &b->th[0], &p->sp->red, arena, p->pp ? p->pp + (size_t)t->rank * p->sp->pub.n_params : NULL, out)) {
+            p->hits++;
+            return k;
         }
         b->st.guard_misses++;
-        d = dg->next;
     }
-    return TRJITT_FISSION_FALLBACK;
+    return FX_FULL;
 }
 
 /* ---- Phase 1 ----------------------------------------------------------------------------------------------------- */
 
-static void fx_merge_thread_stats(TrjittFissionBatch *b) {
-    b->st.insns = b->st.tainted_insns = b->st.sliced_frames = b->st.native_frames = 0ULL;
-    b->st.summarized_calls = b->st.raw_nodes = b->st.raw_guards = 0ULL;
-    for (uint32_t t = 0U; t < b->n_threads; t++) {
-        const uint64_t *c = &b->st_thread[(size_t)t * 8U];
-        b->st.insns += c[0]; b->st.tainted_insns += c[1]; b->st.sliced_frames += c[2]; b->st.native_frames += c[3];
-        b->st.summarized_calls += c[4]; b->st.raw_nodes += c[5]; b->st.raw_guards += c[6];
+/* Slice what was picked and fold it. */
+static int fx_record(TrjittFissionBatch *b) {
+    const uint64_t t0 = fx_now();
+    size_t n = 0U;
+    for (uint32_t fi = 0U; fi < b->n_fam; fi++) n += b->fam[fi].n_pick;
+    b->slices = (struct FxSliceJob *)fx_alloc(&b->pool, (n + 1U) * sizeof(*b->slices));
+    if (!b->slices) return -1;
+    n = 0U;
+    for (uint32_t fi = 0U; fi < b->n_fam; fi++) {
+        FxFam *f = &b->fam[fi];
+        for (uint32_t k = 0U; k < f->n_pick; k++) { b->slices[n].fam = fi; b->slices[n].pick = k; b->slices[n++].rec = f->n_rec + k; }
+    }
+    fx_run_job(b, fx_job_slice, n);
+    if (fx_failed(b)) return -1;
+    if (b->debug) fprintf(stderr, "fission: %zu transactions sliced in %.3f ms\n", n, (double)(fx_now() - t0) / 1e6);
+    for (uint32_t fi = 0U; fi < b->n_fam; fi++) {
+        FxFam *f = &b->fam[fi];
+        f->n_old = f->n_rec;
+        for (uint32_t k = 0U; k < f->n_pick; k++) {
+            FxRec *r = &f->rec[f->n_rec++];
+            if (r->bail) continue;
+            f->n_good++;
+            if (fx_enter_queries(b, f, r) != 0) return -1;
+        }
+        f->n_pick = 0U;
+    }
+    b->st.extract_ns += fx_now() - t0;
+    return fx_fold_all(b);
+}
+
+/* Why no path holds for transaction `i`: the guard at which each one is given up. Transactions
+ * that fail the same guards of the same paths most likely take the same path not yet recorded. */
+static uint64_t fx_miss(TrjittFissionBatch *b, size_t i) {
+    const FxTx *t = &b->tx[i];
+    const FxClass *c = &b->cls[t->cls];
+    const FxFam *f = &b->fam[c->fam];
+    const uint32_t m = c->adm[t->rank];
+    uint64_t raw[FX_TAPE_PARAMS], out[TRJITT_FISSION_MAX_LOADS + TRJITT_FISSION_MAX_PARAMS], h = 1ULL;
+    for (uint32_t k = 0U; k < f->n_rec; k++) {
+        const FxPath *p = &c->path[k];
+        if (!p->usable) continue;
+        h = fx_mix(h, k);
+        if ((m >> k) & 1U) {
+            h = fx_mix(h, fx_tape_where(&p->sp->red, b->arena, p->pp ? p->pp + (size_t)t->rank * p->sp->pub.n_params : NULL, out, b->th[0].v));
+            continue;
+        }
+        if (m) continue;
+        /* it may take none: what keeps it from this one */
+        const FxRec *r = &f->rec[k];
+        uint32_t q = 0U;
+        while (q < r->n_pda && c->ans[r->q[q]].ok[fx_member_ans(&c->ans[r->q[q]], t->rank)]) q++;
+        if (q < r->n_pda) { h = fx_mix(h, 0x10000ULL + q); continue; }
+        if (!p->sp || !p->sp->has_pre) continue;
+        fx_gather(c, t, p->pre, p->sp->pre.n_params, raw);
+        h = fx_mix(h, 0x20000ULL + fx_tape_where(&p->sp->pre, NULL, raw, out, b->th[0].v));
+    }
+    return h;
+}
+
+/* Recording a path takes as long as executing some dozen transactions: is that many of the
+ * family still to come (as far as its share of the batch tells) at transaction `i`? */
+static int fx_worth(const TrjittFissionBatch *b, const FxFam *f, size_t i) {
+    const uint64_t left = ((uint64_t)f->n_members * (uint64_t)(b->n - i) + b->n - 1U) / b->n;
+    return left >= b->opt.min_members;
+}
+
+/* Every usable path is to be checked. */
+static void fx_redo_all(TrjittFissionBatch *b) {
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
+        FxClass *c = &b->cls[ci];
+        c->redo = 0U;
+        for (uint32_t k = 0U; k < b->fam[c->fam].n_rec; k++) if (c->path[k].usable) c->redo |= 1U << k;
     }
 }
 
 int trjitt_fission_extract(TrjittFissionBatch *b) {
     if (!b || b->extracted) return -1;
     const uint64_t t0 = fx_now();
-    b->round = 0;
-    fx_run_job(b, fx_job_slice, b->n_cls);
-    const uint64_t t1 = fx_now();
-    b->st.extract_ns = t1 - t0;
-    fx_run_job(b, fx_job_fold, b->n_cls);
-    if (fx_finalize(b) != 0) return -1;
-    b->st.fold_ns = fx_now() - t1;
+    if (fx_group(b) != 0) return -1;
+    b->st.group_ns = fx_now() - t0;
+    for (uint32_t fi = 0U; fi < b->n_fam; fi++) if (b->fam[fi].n_members >= b->opt.min_members && !b->tx[b->fam[fi].rep].alone) { b->fam[fi].pick[0] = b->fam[fi].rep; b->fam[fi].wit[0] = NULL; b->fam[fi].n_pick = 1U; }
+    if (fx_record(b) != 0) return -1;
 
-    /* Further paths: reduce on trial, and slice a transaction no path held for on the shared bytes
-     * the trial showed it (one per class). A transaction that would fail there, or take another
-     * branch, gets that path recorded; the trial itself treats it as changing nothing. */
-    for (uint32_t round = 1U; round < b->opt.max_paths; round++) {
-        const uint64_t r0 = fx_now();
-        FxPool *pool = &b->pools[b->n_threads];
-        uint64_t out[TRJITT_FISSION_MAX_LOADS];
-        size_t wanting = 0U;
-        memcpy(b->arena, b->arena0, b->arena_len);
-        for (size_t i = 0U; i < b->n; i++) {
-            FxTx *t = &b->tx[i];
-            FxClass *cl = &b->cls[t->cls];
-            if (fx_try_paths(b, i, b->arena, out) != TRJITT_FISSION_FALLBACK || cl->n_paths + cl->n_pick >= b->opt.max_paths || cl->n_pick == FX_PICKS) continue;
-            if (cl->n_paths && cl->path[0].bail && cl->path[0].bail != TRJITT_FISSION_BAIL_TAPE) continue;  /* another state will not help */
-            size_t wl = 0U;
-            for (uint32_t a = 0U; a < b->txs[i].static_accounts_len; a++) if (t->gid[a] >= 0) wl += 8U + b->hot[t->gid[a]].data_len;
-            uint8_t *w = (uint8_t *)fx_alloc(pool, wl + 8U);
-            if (!w) return -1;
-            t->witness = w;
-            for (uint32_t a = 0U; a < b->txs[i].static_accounts_len; a++) {
-                if (t->gid[a] < 0) continue;
-                const FxHot *h = &b->hot[t->gid[a]];
-                memcpy(w, b->arena + h->lam_off, 8U);
-                memcpy(w + 8U, b->arena + h->data_off, h->data_len);
-                w += 8U + h->data_len;
-            }
-            cl->pick[cl->n_pick++] = (uint32_t)i;
-            wanting++;
+    /* Walk the batch in order on a copy of the shared bytes, checking transactions against the
+     * paths a segment ahead. One that no path holds for is sliced on the bytes it saw there, and
+     * the walk goes on from it. Where a family has as many records as it may, its transaction
+     * is passed over as if it changed nothing: Phase 2 will execute it in full. */
+    uint64_t out[TRJITT_FISSION_MAX_LOADS];
+    uint32_t *again = (uint32_t *)calloc((size_t)b->n_cls + 1U, 4U);   /* per class: paths folded anew behind the walk */
+    if (!again) return -1;
+    size_t lo = 0U, hi = 0U;
+    int rc = 0, any_again = 0;
+    memcpy(b->arena, b->arena0, b->arena_len);
+    if (b->opt.max_paths == 1U) { fx_redo_all(b); fx_admit(b, 0U, b->n); lo = b->n; }
+    while (lo < b->n && !rc) {
+        const uint64_t w0 = fx_now(), s0 = b->st.fold_ns + b->st.extract_ns;
+        if (hi <= lo) { hi = (b->n - lo < FX_SEGMENT) ? b->n : lo + FX_SEGMENT; fx_redo_all(b); fx_admit(b, lo, hi); }
+        size_t first = SIZE_MAX, i = lo;
+        uint32_t asked = 0U, kept = 0U;
+        struct { uint32_t tx, fam, pick; } miss[FX_ASK];
+        for (; i < hi && asked < FX_ASK; i++) {
+            const uint32_t held = fx_try_paths(b, i, b->arena, out);
+            b->tx[i].taken = (uint8_t)held;
+            if (held != FX_FULL) continue;
+            FxFam *f = &b->fam[b->cls[b->tx[i].cls].fam];
+            if (b->tx[i].passed || b->tx[i].alone || f->n_rec + f->n_pick >= b->opt.max_paths) continue;
+            /* nothing of this family can be recorded, or only for the one transaction (its paths hash addresses, say) */
+            if ((f->n_rec >= 2U && f->n_good == 0U) || f->vain >= 3U) continue;
+            if (!fx_worth(b, f, i)) continue;
+            const uint64_t why = fx_miss(b, i);
+            uint32_t k = 0U;
+            while (k < f->n_pick && f->why[k] != why) k++;
+            if (k == FX_PICKS) continue;
+            miss[asked].tx = (uint32_t)i; miss[asked].fam = b->cls[b->tx[i].cls].fam; miss[asked++].pick = k;
+            if (k < f->n_pick) { f->like[k]++; f->other[k] = (uint32_t)i; continue; }
+            if (first == SIZE_MAX) { first = i; memcpy(b->ckpt, b->arena, b->arena_len); }
+            uint8_t *w = fx_witness(b, i, b->arena);
+            if (!w) { rc = -1; break; }
+            f->pick[k] = (uint32_t)i; f->why[k] = why; f->like[k] = 1U; f->other[k] = (uint32_t)i; f->wit[k] = w; f->n_pick++;
         }
-        b->st.guard_misses = 0ULL; b->st.ops_evaluated = 0ULL; b->st.calls_replayed = 0ULL; b->st.calls_native = 0ULL;
-        if (!wanting) break;
-        b->round = (int)round;
-        memset(b->wgrow, 0, b->n_threads);
-        fx_run_job(b, fx_job_slice, b->n_cls);
-        for (uint32_t ci = 0U; ci < b->n_cls; ci++) b->cls[ci].n_pick = 0U;
-        const uint64_t r1 = fx_now();
-        b->st.extract_ns += r1 - r0;
-        int grew = 0;
-        for (uint32_t t = 0U; t < b->n_threads; t++) grew |= b->wgrow[t];
-        if (grew) for (uint32_t ci = 0U; ci < b->n_cls; ci++) for (uint32_t k = 0U; k < b->cls[ci].n_paths; k++) b->cls[ci].path[k].folded = 0U;
-        fx_run_job(b, fx_job_fold, b->n_cls);
-        if (fx_finalize(b) != 0) return -1;
-        b->st.fold_ns += fx_now() - r1;
+        /* keep the picks whose like, at the rate seen here, are still to come often enough */
+        for (uint32_t q = 0U; q < asked; q++) {
+            const FxFam *f = &b->fam[miss[q].fam];
+            if ((uint64_t)f->like[miss[q].pick] * (b->n - first) < (uint64_t)b->opt.min_members * (i - first)) b->tx[miss[q].tx].passed = 1U;
+        }
+        for (uint32_t q = 0U; q < asked; q++) {
+            FxFam *f = &b->fam[miss[q].fam];
+            if (f->pick[miss[q].pick] == miss[q].tx && b->tx[miss[q].tx].passed) f->like[miss[q].pick] = 0U;
+        }
+        for (uint32_t q = 0U; q < asked; q++) {
+            FxFam *f = &b->fam[miss[q].fam];
+            uint32_t m = 0U;
+            for (uint32_t k = 0U; k < f->n_pick; k++) {
+                if (!f->like[k]) continue;
+                f->pick[m] = f->pick[k]; f->why[m] = f->why[k]; f->wit[m] = f->wit[k]; f->like[m] = f->like[k]; f->other[m] = f->other[k];
+                m++;
+            }
+            f->n_pick = m;
+        }
+        for (uint32_t q = 0U; q < asked; q++) kept |= b->fam[miss[q].fam].n_pick;
+        if (b->debug) fprintf(stderr, "fission: walked %zu to %zu in %.3f ms, %u asked, first %zd%s\n", lo, i, (double)(fx_now() - w0) / 1e6, asked, (ssize_t)first, kept ? "" : ", nothing worth recording");
+        if (!kept) lo = i;
+        else if (!rc) {
+            for (uint32_t ci = 0U; ci < b->n_cls; ci++) b->cls[ci].redo = 0U;
+            if (fx_record(b) != 0) { rc = -1; break; }
+            for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
+                /* what was folded again has to be checked again for the transactions behind as well */
+                again[ci] |= b->cls[ci].redo & (uint32_t)((1ULL << b->fam[b->cls[ci].fam].n_old) - 1ULL);
+                any_again |= again[ci] != 0U;
+            }
+            memcpy(b->arena, b->ckpt, b->arena_len);
+            lo = first;
+            fx_admit(b, lo, hi);
+            for (uint32_t fi = 0U; fi < b->n_fam; fi++) {
+                FxFam *f = &b->fam[fi];
+                for (uint32_t k = f->n_old; k < f->n_rec; k++) {
+                    const FxTx *o = &b->tx[f->other[k - f->n_old]];
+                    if (f->rec[k].from != f->other[k - f->n_old] && !((b->cls[o->cls].adm[o->rank] >> k) & 1U)) f->vain++;
+                }
+                f->n_old = f->n_rec;
+            }
+        }
+        b->st.extract_ns += (fx_now() - w0) - (b->st.fold_ns + b->st.extract_ns - s0);
     }
-    fx_merge_thread_stats(b);
+    if (rc == 0 && any_again) {
+        for (uint32_t ci = 0U; ci < b->n_cls; ci++) b->cls[ci].redo = again[ci];
+        fx_admit(b, 0U, b->n);
+    }
+    free(again);
+    if (rc) return -1;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) { b->cls[ci].redo = 0U; fx_order(b, &b->cls[ci]); }
+
+    if (b->debug) for (uint32_t ci = 0U; ci < b->n_cls && ci < 8U; ci++) for (uint32_t k = 0U; k < b->fam[b->cls[ci].fam].n_rec; k++) {
+        const FxPath *p = &b->cls[ci].path[k];
+        uint64_t may = 0ULL;
+        for (uint32_t m = 0U; m < b->cls[ci].n_members; m++) may += (b->cls[ci].adm[m] >> k) & 1U;
+        fprintf(stderr, "fission: class %u path %u: usable %u bail %u held %llu, %llu may take it; pre %u operations on %u words, %u parameters\n", ci, k, p->usable, p->bail,
+                (unsigned long long)p->hits, (unsigned long long)may, p->sp ? p->sp->pre.n_ops : 0U, p->sp ? p->sp->pre.n_params : 0U, p->sp ? p->sp->pub.n_params : 0U);
+    }
+    const uint64_t f0 = fx_now();
+    for (uint32_t t = 0U; t < b->n_threads; t++) {
+        const uint64_t *c = b->th[t].st;
+        b->st.insns += c[0]; b->st.tainted_insns += c[1]; b->st.sliced_frames += c[2]; b->st.native_frames += c[3];
+        b->st.summarized_calls += c[4]; b->st.raw_nodes += c[5]; b->st.raw_guards += c[6]; b->st.n_slices += c[7];
+    }
+    b->n_out_words = 0U;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) { b->cls[ci].out_base = b->n_out_words; b->n_out_words += (size_t)b->cls[ci].max_loads * b->cls[ci].n_members; }
+    b->out_words = (uint64_t *)fx_alloc(&b->pool, (b->n_out_words + TRJITT_FISSION_MAX_LOADS + 8U) * 8U);
+    if (!b->out_words) return -1;
+    uint32_t off = 0U;
+    for (size_t i = 0U; i < b->n; i++) {
+        const FxClass *c = &b->cls[b->tx[i].cls];
+        const FxFam *f = &b->fam[c->fam];
+        b->chg_off[i] = off;
+        off += f->n_w;
+        if (c->adm[b->tx[i].rank]) continue;
+        uint32_t why = TRJITT_FISSION_BAIL_NONE;
+        for (uint32_t k = 0U; k < f->n_rec && !why; k++) if (f->rec[k].bail || c->path[k].bail) why = f->rec[k].bail ? f->rec[k].bail : c->path[k].bail;
+        if (b->tx[i].alone) why = b->txs[i].address_table_lookups_len ? TRJITT_FISSION_BAIL_LOOKUP_TABLE : TRJITT_FISSION_BAIL_ALIAS;
+        else if (f->n_rec == 0U) why = TRJITT_FISSION_BAIL_FEW;
+        else if (!why) why = TRJITT_FISSION_BAIL_NOT_HERE;
+        b->results[i].bail = (uint8_t)why;
+        b->st.n_bail[why]++;
+    }
+    b->n_own_changed = off;
     uint64_t wb = 0ULL;
     for (size_t k = 0U; k < b->arena_len; k++) wb += b->wmap[k];
     b->st.written_bytes = wb;
-    b->st.n_digests = b->n_digests;
-    b->st.n_shapes = 0ULL;
-    for (uint32_t i = 0U; i < b->n_shapes; i++) b->st.n_shapes += (b->shapes[i]->members != 0U);
-    b->st.n_classes = b->n_cls;
+    b->st.n_shapes = 0ULL; b->st.n_digests = 0ULL;
+    for (uint32_t i = 0U; i < b->n_shapes; i++) b->st.n_shapes += (b->shapes[i]->members != 0U && b->shapes[i]->red.n_ops != 0U);
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) for (uint32_t m = 0U; m < b->cls[ci].n_members; m++) b->st.n_digests += b->cls[ci].adm[m] ? (uint64_t)__builtin_popcount(b->cls[ci].adm[m]) : 1ULL;
+    b->st.fold_ns += fx_now() - f0;
     b->extracted = 1;
     return 0;
 }
 
 /* ---- Phase 2 ----------------------------------------------------------------------------------------------------- */
 
+/* Shared account `g` is no longer what the classes that name it were folded against: their
+ * transactions are executed in full from here on. */
+static void fx_block(TrjittFissionBatch *b, int32_t g) {
+    b->fold_invalid = 1;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
+        FxClass *c = &b->cls[ci];
+        for (uint32_t a = 0U; a < b->txs[c->rep].static_accounts_len && !c->blocked; a++) c->blocked = (c->form[a].kind == FX_POS_HOT && c->form[a].gid == g);
+    }
+}
+
 /* Execute transaction `i` in full on the current shared bytes and take over what it did. */
 static int fx_full(TrjittFissionBatch *b, size_t i) {
     FxTx *t = &b->tx[i];
-    FxPool *pool = &b->pools[b->n_threads];
+    const TrjittSimTx *tx = &b->txs[i];
+    const FxForm *form = b->cls[t->cls].form;
+    FxPool *pool = &b->pool;
     TrjittSimAccountUpdate st[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    uint8_t req[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
     const uint32_t n_st = fx_state_of(b, i, b->arena, st);
     TrjittSimOptions o = b->sim;
-    o.requested_accounts = (const uint8_t (*)[32])t->req;
-    o.requested_accounts_len = t->n_req;
+    o.requested_accounts = (const uint8_t (*)[32])req;
+    o.requested_accounts_len = fx_requested(tx, req);
     TrjittSimResult *res = b->full_res;
     trjitt_sim_result_clear(res);
-    if (trjitt_sim_transaction_with_state(b->full_worker, &b->txs[i], &o, st, n_st, res) != 0) return -1;
-    if (!t->full) t->full = (FxPath *)fx_alloc(pool, sizeof(FxPath));
+    if (trjitt_sim_transaction_with_state(b->full_worker, tx, &o, st, n_st, res) != 0) return -1;
+    if (!t->full) t->full = (FxFull *)fx_alloc(pool, sizeof(FxFull));
     if (!t->full) return -1;
-    memset(t->full, 0, sizeof(FxPath));
+    memset(t->full, 0, sizeof(FxFull));
     t->full->err = res->err; t->full->units = res->units_consumed; t->full->fee = res->fee_lamports;
-    if (fx_keep_priv(b, pool, i, res, t->full) != 0) return -1;
-    for (uint32_t q = 0U; q < res->post_account_count; q++) {
-        const TrjittSimAccountPost *pa = &res->post_accounts[q];
-        for (uint32_t a = 0U; a < b->txs[i].static_accounts_len; a++) {
-            const int32_t g = t->gid[a];
-            if (g < 0 || memcmp(b->txs[i].static_accounts[a], pa->pubkey, 32U) != 0) continue;
-            FxHot *h = &b->hot[g];
-            const uint64_t lam = pa->exists ? pa->lamports : 0ULL;
-            uint64_t lam_before;
-            memcpy(&lam_before, b->arena + h->lam_off, 8U);
-            /* an account that was not there and is not there afterwards (opened and closed inside) is unchanged */
-            if (!h->detached && !pa->exists && lam_before == 0ULL && !h->executable) break;
-            const int same_meta = !h->detached && pa->exists && pa->data_len == h->data_len &&
-                                  memcmp(pa->owner, h->owner, 32U) == 0 && pa->executable == h->executable;
-            if (same_meta) {
-                uint8_t lb[8];
-                memcpy(lb, &lam, 8U);
-                for (uint32_t k = 0U; k < 8U; k++) {
-                    if (lb[k] == b->arena[h->lam_off + k] || b->wmap[h->lam_off + k]) continue;
-                    if (!b->fold_invalid && getenv("TRJITT_FISSION_DEBUG")) {
-                        fprintf(stderr, "fission: transaction %zu executed in full changed lamports byte %u of shared account %d (account %u of it), which no recorded path writes\n", i, k, g, a);
-                    }
-                    b->fold_invalid = 1;
+    if (!res->post_accounts) return 0;          /* turned away before anything happened to an account */
+    t->full->img = fx_keep_images(b, pool, i, res);
+    if (!t->full->img) return -1;
+    uint32_t q = 0U;
+    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
+        if (!fx_tx_writable(tx, a)) continue;
+        const TrjittSimAccountPost *pa = &res->post_accounts[q++];
+        if (form[a].kind != FX_POS_HOT) continue;
+        FxHot *h = &b->hot[form[a].gid];
+        const uint64_t lam = pa->exists ? pa->lamports : 0ULL;
+        uint64_t lam_before;
+        memcpy(&lam_before, b->arena + h->lam_off, 8U);
+        /* an account that was not there and is not there afterwards (opened and closed inside) is unchanged */
+        if (!h->detached && !pa->exists && lam_before == 0ULL && !h->executable) continue;
+        const int same_meta = !h->detached && pa->exists && pa->data_len == h->data_len &&
+                              memcmp(pa->owner, h->owner, 32U) == 0 && pa->executable == h->executable;
+        if (same_meta) {
+            uint8_t lb[8];
+            int relied = 0;
+            memcpy(lb, &lam, 8U);
+            for (uint32_t k = 0U; k < 8U + h->data_len; k++) {
+                const uint8_t now = (k < 8U) ? lb[k] : pa->data[k - 8U];
+                if (now == b->arena[h->lam_off + k] || !b->rmap[h->lam_off + k]) continue;
+                if (!relied && b->debug) {
+                    fprintf(stderr, "fission: transaction %zu executed in full changed byte %u (lamports, then data) of shared account %d (account %u of it), which folds took as constant\n", i, k, form[a].gid, a);
                 }
-                for (uint32_t k = 0U; k < h->data_len; k++) {
-                    if (pa->data[k] == b->arena[h->data_off + k] || b->wmap[h->data_off + k]) continue;
-                    if (!b->fold_invalid && getenv("TRJITT_FISSION_DEBUG")) {
-                        fprintf(stderr, "fission: transaction %zu executed in full changed data byte %u of shared account %d (account %u of it, %u bytes), which no recorded path writes\n", i, k, g, a, h->data_len);
-                    }
-                    b->fold_invalid = 1;
-                }
-                memcpy(b->arena + h->lam_off, lb, 8U);
-                if (h->data_len) memcpy(b->arena + h->data_off, pa->data, h->data_len);
-            } else {
-                /* it no longer has the form the tapes were folded for: full execution from here on */
-                free(h->cur_data);
-                h->cur_data = (uint8_t *)malloc(pa->exists && pa->data_len ? (size_t)pa->data_len : 1U);
-                if (!h->cur_data) return -1;
-                if (pa->exists && pa->data_len) memcpy(h->cur_data, pa->data, (size_t)pa->data_len);
-                if (pa->exists) memcpy(h->cur_owner, pa->owner, 32U);
-                h->cur.pubkey = h->key; h->cur.owner = h->cur_owner; h->cur.lamports = lam;
-                h->cur.data = h->cur_data; h->cur.data_len = pa->exists ? pa->data_len : 0ULL;
-                h->cur.rent_epoch = pa->exists ? pa->rent_epoch : h->rent_epoch;
-                h->cur.executable = pa->exists ? pa->executable : 0U;
-                h->detached = 1U;
-                b->fold_invalid = 1;
+                relied = 1;
             }
-            break;
+            if (relied) fx_block(b, form[a].gid);
+            memcpy(b->arena + h->lam_off, lb, 8U);
+            if (h->data_len) memcpy(b->arena + h->data_off, pa->data, h->data_len);
+        } else {
+            /* it no longer has the form the tapes were folded for: full execution from here on */
+            free(h->cur_data);
+            h->cur_data = (uint8_t *)malloc(pa->exists && pa->data_len ? (size_t)pa->data_len : 1U);
+            if (!h->cur_data) return -1;
+            if (pa->exists && pa->data_len) memcpy(h->cur_data, pa->data, (size_t)pa->data_len);
+            if (pa->exists) memcpy(h->cur_owner, pa->owner, 32U);
+            h->cur.pubkey = h->key; h->cur.owner = h->cur_owner; h->cur.lamports = lam;
+            h->cur.data = h->cur_data; h->cur.data_len = pa->exists ? pa->data_len : 0ULL;
+            h->cur.rent_epoch = pa->exists ? pa->rent_epoch : h->rent_epoch;
+            h->cur.executable = pa->exists ? pa->executable : 0U;
+            if (!h->detached) fx_block(b, form[a].gid);
+            h->detached = 1U;
         }
     }
+    return 0;
+}
+
+/* A native evaluation was contradicted by the callee's own code: evaluate every call by that code. */
+static int fx_reshape(TrjittFissionBatch *b) {
+    b->reshape = 0; b->no_intrinsics = 1;
+    for (uint32_t i = 0U; i < b->n_shapes; i++) {
+        FxShape *s = b->shapes[i];
+        if (!s->members) continue;
+        if (fx_build_shape(b, s) != 0) return -1;
+        s->pub.members = s->members;
+    }
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) for (uint32_t k = 0U; k < b->fam[b->cls[ci].fam].n_rec; k++) {
+        FxPath *p = &b->cls[ci].path[k];
+        if (!p->usable || !p->sp) continue;
+        if (!p->sp->reducible) { p->usable = 0U; continue; }
+        p->pp = (uint64_t *)fx_alloc(&b->pool, (size_t)b->cls[ci].n_members * p->sp->pub.n_params * 8U + 8U);
+        p->pre = fx_gets(&b->pool, &b->fam[b->cls[ci].fam], p->psrc, p->sp->pre.takes, p->sp->pre.n_params);
+        p->post = fx_gets(&b->pool, &b->fam[b->cls[ci].fam], p->psrc, p->sp->post.takes, p->sp->post.n_params);
+        if (!p->pp || !p->pre || !p->post) return -1;
+    }
+    fx_redo_all(b);
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) { memset(b->cls[ci].adm, 0, (size_t)b->cls[ci].n_members * 4U); fx_order(b, &b->cls[ci]); }
+    fx_admit(b, 0U, b->n);
+    b->published = 0;
     return 0;
 }
 
 int trjitt_fission_reduce(TrjittFissionBatch *b) {
     if (!b || !b->extracted) return -1;
+    if (b->reshape && fx_reshape(b) != 0) return -1;
     const uint64_t t0 = fx_now();
     memcpy(b->arena, b->arena0, b->arena_len);
     for (uint32_t g = 0U; g < b->n_hot; g++) { b->hot[g].detached = 0U; }
-    b->fold_invalid = 0;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) for (uint32_t k = 0U; k < b->fam[b->cls[ci].fam].n_rec; k++) b->cls[ci].path[k].evals = 0ULL;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) b->cls[ci].blocked = 0U;
+    b->fold_invalid = 0; b->published_outs = 0;
     b->st.n_path0 = b->st.n_alt = b->st.n_noop = b->st.n_fallback = 0ULL;
     b->st.guard_misses = b->st.ops_evaluated = b->st.calls_replayed = b->st.calls_native = 0ULL;
     b->st.fallback_ns = 0ULL;
+    uint64_t missed = 0ULL;
     for (size_t i = 0U; i < b->n; i++) {
-        TrjittFissionOut *o = &b->outs[i];
-        uint32_t d = TRJITT_FISSION_FALLBACK;
-        if (!b->fold_invalid && !b->tx[i].force_full) d = fx_try_paths(b, i, b->arena, b->out_words + o->out_off);
-        o->taken = d;
-        if (d != TRJITT_FISSION_FALLBACK) {
-            if (b->digests[d].shape == TRJITT_FISSION_NOOP) b->st.n_noop++;
-            else if (d == (uint32_t)i) b->st.n_path0++;
-            else b->st.n_alt++;
-            continue;
+        FxTx *t = &b->tx[i];
+        FxClass *c = &b->cls[t->cls];
+        uint32_t k = FX_FULL;
+        if (!c->blocked && !t->force_full) {
+            k = fx_try_paths(b, i, b->arena, b->out_words + c->out_base + (size_t)t->rank * c->max_loads);
+            t->taken = (uint8_t)k;
+            if (k != FX_FULL) {
+                c->path[k].evals++;
+                if (c->path[k].noop) b->st.n_noop++;
+                else if (b->st.guard_misses == missed) b->st.n_path0++;
+                else b->st.n_alt++;
+                missed = b->st.guard_misses;
+                continue;
+            }
+            missed = b->st.guard_misses;
+            if (b->debug) fprintf(stderr, "fission: transaction %zu has no path that holds (family of %u with %u records; it may take %#x)\n", i, b->fam[c->fam].n_members, b->fam[c->fam].n_rec, c->adm[t->rank]);
         }
+        t->taken = FX_FULL;
         const uint64_t f0 = fx_now();
-        if (!b->fold_invalid && getenv("TRJITT_FISSION_DEBUG")) {
-            const FxClass *cl = &b->cls[b->tx[i].cls];
-            fprintf(stderr, "fission: transaction %zu has no path that holds (class of %u, %u paths recorded, first bail %u)\n", i, cl->n_members, cl->n_paths, cl->n_paths ? cl->path[0].bail : 0U);
-        }
         if (fx_full(b, i) != 0) return -1;
         b->st.fallback_ns += fx_now() - f0;
         b->st.n_fallback++;
     }
-    b->st.fold_invalidated = (uint64_t)b->fold_invalid;
     b->st.reduce_ns = fx_now() - t0;
-    b->reduced = 1;
-    return 0;
-}
-
-int trjitt_fission_reduce_external(TrjittFissionBatch *b, const uint8_t *arena, size_t arena_len,
-                                   const uint32_t *taken, const uint64_t *out_words) {
-    if (!b || !b->extracted || !arena || !taken || !out_words || arena_len != b->arena_len) return -1;
-    for (size_t i = 0U; i < b->n; i++) {
-        const uint32_t d = taken[i];
-        if (d >= b->n_digests || b->digest_tx[d] != (uint32_t)i || b->digests[d].shape == TRJITT_FISSION_FALLBACK) return -1;
+    b->st.fold_invalidated = (uint64_t)b->fold_invalid;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) for (uint32_t k = 0U; k < b->fam[b->cls[ci].fam].n_rec; k++) {
+        const FxPath *p = &b->cls[ci].path[k];
+        if (!p->evals || !p->sp) continue;
+        uint64_t nd = 0ULL, nr = 0ULL;
+        for (uint32_t o = 0U; o < p->sp->red.n_ops; o++) { nd += p->sp->red.ops[o].op == TRJITT_FX_UDIVMOD128; nr += p->sp->red.ops[o].op == TRJITT_FX_CALLF; }
+        b->st.ops_evaluated += p->evals * p->sp->red.n_ops; b->st.calls_native += p->evals * nd; b->st.calls_replayed += p->evals * nr;
     }
-    memcpy(b->arena, arena, arena_len);
-    for (size_t i = 0U; i < b->n; i++) b->outs[i].taken = taken[i];
-    memcpy(b->out_words, out_words, b->n_out_words * 8U);
-    b->fold_invalid = 0;
     b->reduced = 1;
     return 0;
 }
 
 /* ---- Phase 3 ----------------------------------------------------------------------------------------------------- */
 
+/* The final state of transaction `i`'s own accounts, from an image of another member and `pout`. */
+static int fx_write_images(const TrjittFissionBatch *b, FxThread *th, size_t i, const FxFam *f, const FxRec *r, const FxPath *p,
+                           const uint64_t *pout, TrjittSimAccountUpdate *u) {
+    const FxTx *t = &b->tx[i];
+    uint8_t *at[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    size_t need = 0U;
+    for (uint32_t w = 0U; w < f->n_w; w++) if (r->img[w].touched) need += (size_t)((r->img[w].data_len + 15ULL) & ~15ULL);
+    uint8_t *room = need ? (uint8_t *)fx_alloc(&th->pool, need) : NULL;
+    if (need && !room) return -1;
+    for (uint32_t w = 0U; w < f->n_w; w++) {
+        const FxImg *m = &r->img[w];
+        const uint32_t a = m->acct;
+        const uint8_t *was = t->rec + f->lay.data[f->own[a]];
+        uint64_t lam;
+        memcpy(&lam, t->rec + fx_rec_lam(f->own[a]), 8U);
+        TrjittSimAccountUpdate *o = &u[w];
+        o->pubkey = b->txs[i].static_accounts[a];
+        at[w] = NULL;
+        if (!m->touched) {
+            /* as it was; only a fee can still be taken from it */
+            const FxForm *form = &f->form[a];
+            o->owner = form->owner; o->data = was; o->data_len = form->data_len;
+            o->lamports = lam; o->rent_epoch = form->rent_epoch; o->executable = form->executable;
+            continue;
+        }
+        o->owner = m->owner; o->rent_epoch = m->rent_epoch; o->executable = m->executable;
+        o->lamports = m->exists ? (m->lam_ident ? lam : m->lamports) : 0ULL;
+        o->data_len = m->exists ? m->data_len : 0ULL; o->data = NULL;
+        if (!m->exists) continue;
+        uint8_t *d = room;
+        room += (m->data_len + 15ULL) & ~15ULL;
+        if (m->data_len) memcpy(d, m->data, (size_t)m->data_len);
+        for (uint32_t k = m->id_lo; k < m->id_hi; k++) memcpy(d + r->ident[k].off, was + r->ident[k].off, r->ident[k].len);
+        o->data = d;
+        at[w] = d;
+    }
+    for (uint32_t j = 0U; j < p->n_patch; j++) {
+        const FxPatch *h = &p->patch[j];
+        const FxImg *m = &r->img[h->img];
+        if (h->off >= FX_LOAD_LAMPORTS) { if (m->exists || !m->touched) u[h->img].lamports = pout[j]; }
+        else if (at[h->img] && (uint64_t)h->off + h->width <= m->data_len) memcpy(at[h->img] + h->off, &pout[j], h->width);
+    }
+    for (uint32_t w = 0U; w < f->n_w; w++) if (u[w].lamports == 0ULL) u[w].data_len = 0ULL;
+    return 0;
+}
+
 static void fx_job_post(TrjittFissionBatch *b, uint32_t tid) {
-    uint64_t *v = (uint64_t *)malloc(((size_t)FX_TAPE_PARAMS + FX_TAPE_OPS + 8U) * 8U);
-    uint64_t own[FX_TAPE_PARAMS];
-    uint64_t pout[256];
-    uint32_t steps[FX_TAPE_CALLS];
-    (void)tid;
+    FxThread *th = &b->th[tid];
+    uint64_t raw[FX_TAPE_PARAMS];
+    uint64_t pout[FX_TAPE_PATCH + FX_TAPE_CALLS + 2U];
     for (;;) {
         size_t end, at = fx_take(b, 64U, &end);
-        if (at >= b->job_n || !v) break;
+        if (at >= b->job_n) return;
         for (size_t i = at; i < end; i++) {
             FxTx *t = &b->tx[i];
             TrjittFissionTxResult *r = &b->results[i];
-            const uint32_t d = b->outs[i].taken;
+            const FxClass *c = &b->cls[t->cls];
+            const FxFam *f = &b->fam[c->fam];
+            TrjittSimAccountUpdate *u = &b->changed[b->n_hot + b->chg_off[i]];
             const uint8_t bail = r->bail;
             memset(r, 0, sizeof(*r));
             r->bail = bail;
-            if (d == TRJITT_FISSION_FALLBACK) {
+            if (t->taken == FX_FULL) {
                 r->err = t->full->err; r->units_consumed = t->full->units; r->fee_lamports = t->full->fee;
                 r->how = TRJITT_FISSION_HOW_FALLBACK;
+                for (uint32_t w = 0U; w < f->n_w; w++) {
+                    const uint32_t a = f->wpos[w];
+                    u[w].pubkey = b->txs[i].static_accounts[a];
+                    if (t->full->img) {
+                        const FxImg *m = &t->full->img[w];
+                        u[w].owner = m->owner; u[w].lamports = m->exists ? m->lamports : 0ULL; u[w].data = m->data;
+                        u[w].data_len = m->exists ? m->data_len : 0ULL; u[w].rent_epoch = m->rent_epoch; u[w].executable = m->executable;
+                    } else {
+                        TrjittSimAccountRef was;
+                        const uint8_t *key = u[w].pubkey;
+                        trjitt_sim_snapshot_find_accounts(b->snap, &key, 1U, &was);
+                        u[w].owner = f->form[a].owner; u[w].lamports = was.lamports; u[w].data = was.data;
+                        u[w].data_len = was.lamports ? was.data_len : 0ULL; u[w].rent_epoch = was.rent_epoch; u[w].executable = was.executable;
+                    }
+                }
                 continue;
             }
-            FxPath *p = &b->cls[t->cls].path[b->digest_path[d]];
-            r->err = p->err; r->units_consumed = p->units; r->fee_lamports = p->fee;
-            r->how = TRJITT_FISSION_HOW_PATH; r->path = b->digest_path[d];
-            if (!p->sp) continue;
-            const uint64_t *params = p->params;
-            if (p->has_psrc) {
-                /* this member's own instruction-data bytes */
-                memcpy(own, p->params, (size_t)p->n_params * 8U);
-                for (uint32_t q = 0U; q < p->n_params; q++) if (p->psrc[q] != UINT32_MAX) own[q] = fx_read_p(&b->txs[i], p->psrc[q]);
-                params = own;
+            const uint32_t k = t->taken;
+            const FxPath *p = &c->path[k];
+            const FxRec *rec = &f->rec[k];
+            FxShape *s = p->sp;
+            r->err = rec->err; r->fee_lamports = rec->fee;
+            r->how = TRJITT_FISSION_HOW_PATH; r->path = (uint8_t)k;
+            /* what ran longer than when recorded must fit in what the transaction had left */
+            uint64_t longer = (uint64_t)p->extra_pos;
+            int64_t delta = p->extra;
+            if (s && s->has_post) {
+                fx_gather(c, t, p->post, s->post.n_params, raw);
+                if (!fx_run_tape(b, th, &s->post, b->out_words + c->out_base + (size_t)t->rank * c->max_loads, raw, pout)) {
+                    if (!__atomic_load_n(&b->refuted, __ATOMIC_RELAXED)) t->force_full = 1U;
+                    __atomic_store_n(&b->redo, 1, __ATOMIC_RELAXED);
+                    continue;
+                }
+                for (uint32_t q = 0U; q < s->n_calls; q++) {
+                    const uint64_t steps = pout[s->n_patch + q];
+                    delta += (int64_t)steps - (int64_t)p->rec[q];
+                    if (steps > p->rec[q]) longer += steps - p->rec[q];
+                }
+                if (s->has_skip) {
+                    /* every instruction a choice-branch skipped when recorded and does not skip now is one more executed */
+                    const uint64_t now = pout[s->n_patch + s->n_calls];
+                    delta += (int64_t)rec->raw.skip_rec - (int64_t)now;
+                    if (rec->raw.skip_rec > now) longer += rec->raw.skip_rec - now;
+                }
             }
-            if (!fx_eval_full(p->sp, params, b->out_words + b->outs[i].out_off, v, pout, steps)) {
+            for (uint32_t q = 0U; q < rec->n_pda; q++) {
+                if (!rec->q_uses[q]) continue;
+                /* a search that stops at a lower bump has tried more of them */
+                const FxAns *an = &c->ans[rec->q[q]];
+                const int64_t d = ((int64_t)rec->q_bump[q] - (int64_t)an->bump[fx_member_ans(an, t->rank)]) * (int64_t)FX_PDA_STEP * (int64_t)rec->q_uses[q];
+                delta += d;
+                if (d > 0) longer += (uint64_t)d;
+            }
+            if (longer > rec->cu_room) {
                 t->force_full = 1U;
                 __atomic_store_n(&b->redo, 1, __ATOMIC_RELAXED);
                 continue;
             }
-            /* calls that ran longer than when recorded must fit in what the transaction had left */
-            uint64_t longer = 0ULL;
-            int64_t delta = 0;
-            for (uint32_t c = 0U; c < p->n_rec; c++) {
-                delta += (int64_t)steps[c] - (int64_t)p->rec[c];
-                if (steps[c] > p->rec[c]) longer += steps[c] - p->rec[c];
-            }
-            if (p->has_skip) {
-                /* every instruction a choice-branch skipped when recorded and does not skip now is one more executed */
-                delta += (int64_t)p->skip_rec - (int64_t)pout[255];
-                if (p->skip_rec > pout[255]) longer += p->skip_rec - pout[255];
-            }
-            if (longer > p->cu_room) {
-                t->force_full = 1U;
-                __atomic_store_n(&b->redo, 1, __ATOMIC_RELAXED);
-                continue;
-            }
-            r->units_consumed = (uint64_t)((int64_t)p->units + delta);
-            for (uint32_t j = 0U; j < p->n_patch; j++) {
-                FxPriv *pv = &p->priv[p->patch[j].priv];
-                if (p->patch[j].off >= FX_LOAD_LAMPORTS) pv->lamports = pout[j];
-                else if ((uint64_t)p->patch[j].off + p->patch[j].width <= pv->data_len) memcpy(pv->data + p->patch[j].off, &pout[j], p->patch[j].width);
-            }
+            r->units_consumed = (uint64_t)((int64_t)rec->units + delta);
+            if (f->n_w && fx_write_images(b, th, i, f, rec, p, pout, u) != 0) { th->failed = 1U; return; }
         }
     }
-    free(v);
 }
 
 int trjitt_fission_post(TrjittFissionBatch *b) {
     if (!b || !b->reduced) return -1;
     const uint64_t t0 = fx_now();
     b->redo = 0;
-    fx_run_job(b, fx_job_post, b->n);
-    b->st.post_ns = fx_now() - t0;
-    if (b->redo) { b->reduced = 0; return 1; }
-
-    size_t cap = b->n_hot;
-    for (size_t i = 0U; i < b->n; i++) {
-        const uint32_t d = b->outs[i].taken;
-        cap += (d == TRJITT_FISSION_FALLBACK) ? b->tx[i].full->n_priv : b->cls[b->tx[i].cls].path[b->digest_path[d]].n_priv;
+    if (!b->changed) {
+        b->changed = (TrjittSimAccountUpdate *)fx_alloc(&b->pool, (b->n_hot + b->n_own_changed + 1U) * sizeof(TrjittSimAccountUpdate));
+        if (!b->changed) return -1;
     }
-    free(b->changed);
-    b->changed = (TrjittSimAccountUpdate *)calloc(cap ? cap : 1U, sizeof(TrjittSimAccountUpdate));
-    if (!b->changed) return -1;
-    size_t n = 0U;
+    const uint64_t refuted = b->refuted;
+    fx_run_job(b, fx_job_post, b->n);
+    if (fx_failed(b)) return -1;
+    b->st.claims_refuted = b->refuted;
+    b->st.native_mismatches = 0ULL;
+    for (uint32_t t = 0U; t < b->n_threads; t++) b->st.native_mismatches += b->th[t].mismatches;
+    b->st.code_bytes = fx_code_bytes(b->code);
+    if (b->refuted != refuted) { b->reshape = 1; b->redo = 1; }
+    if (b->redo) { b->reduced = 0; b->st.post_ns = fx_now() - t0; return 1; }
     for (uint32_t g = 0U; g < b->n_hot; g++) {
         const FxHot *h = &b->hot[g];
-        TrjittSimAccountUpdate *u = &b->changed[n++];
+        TrjittSimAccountUpdate *u = &b->changed[g];
         if (h->detached) { *u = h->cur; continue; }
         u->pubkey = h->key; u->owner = h->owner;
         memcpy(&u->lamports, b->arena + h->lam_off, 8U);
         u->data = b->arena + h->data_off; u->data_len = h->data_len;
         u->rent_epoch = h->rent_epoch; u->executable = h->executable;
     }
-    for (size_t i = 0U; i < b->n; i++) {
-        const uint32_t d = b->outs[i].taken;
-        const FxPath *p = (d == TRJITT_FISSION_FALLBACK) ? b->tx[i].full : &b->cls[b->tx[i].cls].path[b->digest_path[d]];
-        for (uint32_t k = 0U; k < p->n_priv; k++) {
-            const FxPriv *pv = &p->priv[k];
-            TrjittSimAccountUpdate *u = &b->changed[n++];
-            u->pubkey = pv->key; u->owner = pv->owner;
-            u->lamports = pv->exists ? pv->lamports : 0ULL;
-            u->data = pv->data; u->data_len = pv->exists ? pv->data_len : 0ULL;
-            u->rent_epoch = pv->rent_epoch; u->executable = pv->executable;
-        }
-    }
-    b->n_changed = n;
+    b->n_changed = b->n_hot + b->n_own_changed;
+    b->st.post_ns = fx_now() - t0;
     return 0;
 }
 
@@ -1766,56 +3388,109 @@ static void fx_pin(uint32_t cpu) {
 #endif
 }
 
-static void fx_job_pin(TrjittFissionBatch *b, uint32_t tid) {
-    if (b->opt.cpus && b->opt.n_cpus) fx_pin(b->opt.cpus[tid % b->opt.n_cpus]);
+/* What each thread keeps, made by the thread that uses it. */
+static void fx_job_setup(TrjittFissionBatch *b, uint32_t tid) {
+    FxThread *th = &b->th[tid];
+    if (!b->slicers[tid]) {
+        if (b->opt.cpus && b->opt.n_cpus) fx_pin(b->opt.cpus[tid % b->opt.n_cpus]);
+        th->v = (uint64_t *)malloc(((size_t)FX_TAPE_PARAMS + FX_TAPE_OPS * 2U + 64U) * 8U);
+        b->slicers[tid] = fx_slicer_new(b->snap);
+        if (!th->v || !b->slicers[tid]) { th->failed = 1U; return; }
+    } else if (fx_slicer_bind(b->slicers[tid], b->snap) != 0) { th->failed = 1U; return; }
+    fx_slicer_set_intrinsics(b->slicers[tid], b->opt.intrinsics);
+    fx_slicer_set_summarize(b->slicers[tid], b->opt.summarize_guards);
+    if (th->primed || b->n == 0U) return;
+    /* a new slicer touches some megabytes for the first time in its first run: have that happen here,
+     * on a transaction of each of the first two lengths, with every address symbolic */
+    th->primed = 1U;
+    FxSymAcct sym[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    memset(sym, 0, sizeof(sym));
+    for (uint32_t a = 0U; a < TRJITT_SIM_MAX_TX_ACCOUNTS; a++) sym[a].key = 1U;
+    const FxSym all = { NULL, sym };
+    size_t second = 0U;
+    while (second < b->n && second < 256U && b->txs[second].static_accounts_len == b->txs[0].static_accounts_len) second++;
+    for (int k = 0; k < 2; k++) {
+        const size_t i = k ? second : 0U;
+        FxRawPath rp;
+        uint8_t req[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
+        if (i < b->n && i < 256U) (void)fx_slice_tx(b->slicers[tid], &b->txs[i], &b->sim, NULL, 0U, (const uint8_t (*)[32])req, fx_requested(&b->txs[i], req), &all, &rp);
+    }
+}
+
+/* Take up a batch. */
+static int fx_bind(TrjittFissionBatch *b, const TrjittSimSnapshot *snap, const TrjittSimTx *txs, size_t n) {
+    if (!snap || (!txs && n) || n >= TRJITT_FISSION_NONE) return -1;
+    for (size_t i = 0U; i < n; i++) if (txs[i].static_accounts_len == 0U || txs[i].static_accounts_len > TRJITT_SIM_MAX_TX_ACCOUNTS || !txs[i].static_accounts) return -1;
+    b->snap = snap; b->txs = txs; b->n = n;
+    b->tx = (FxTx *)fx_zalloc(&b->pool, (n + 1U) * sizeof(FxTx));
+    b->umask = (__uint128_t *)fx_alloc(&b->pool, (n + 1U) * sizeof(__uint128_t));
+    b->tmpl_of = (uint32_t *)fx_alloc(&b->pool, (n + 1U) * 4U);
+    b->chg_off = (uint32_t *)fx_alloc(&b->pool, (n + 1U) * 4U);
+    b->results = (TrjittFissionTxResult *)fx_zalloc(&b->pool, (n + 1U) * sizeof(TrjittFissionTxResult));
+    if (!b->tx || !b->umask || !b->tmpl_of || !b->chg_off || !b->results) return -1;
+    if (!b->full_worker) b->full_worker = trjitt_sim_worker_new(snap);
+    else if (trjitt_sim_worker_bind_snapshot(b->full_worker, snap) != 0) return -1;
+    if (!b->full_worker) return -1;
+    fx_run_job(b, fx_job_setup, b->n_threads);
+    if (fx_failed(b)) return -1;
+    b->st.n_tx = n;
+    return 0;
 }
 
 TrjittFissionBatch *trjitt_fission_new(const TrjittSimSnapshot *snap, const TrjittSimTx *txs, size_t n,
                                        const TrjittFissionOptions *opts) {
-    if (!snap || (!txs && n) || n >= TRJITT_FISSION_NONE) return NULL;
-    for (size_t i = 0U; i < n; i++) if (txs[i].static_accounts_len == 0U || !txs[i].static_accounts) return NULL;
     TrjittFissionBatch *b = (TrjittFissionBatch *)calloc(1U, sizeof(*b));
     if (!b) return NULL;
-    b->snap = snap; b->txs = txs; b->n = n;
     if (opts) b->opt = *opts;
     if (b->opt.threads == 0U) b->opt.threads = 1U;
-    if (b->opt.threads > 256U) b->opt.threads = 256U;
+    if (b->opt.threads > 255U) b->opt.threads = 255U;
     if (b->opt.max_paths == 0U) b->opt.max_paths = 2U;
     if (b->opt.max_paths > FX_MAX_PATHS) b->opt.max_paths = FX_MAX_PATHS;
+    if (b->opt.min_members == 0U) b->opt.min_members = 8U;
+    b->debug = getenv("TRJITT_FISSION_DEBUG") != NULL;
     b->sim = b->opt.sim;
     b->sim.collect_logs = 0U; b->sim.collect_inner_ixs = 0U; b->sim.collect_return_data = 0U;
     b->sim.requested_accounts = NULL; b->sim.requested_accounts_len = 0U;
-    b->n_threads = b->opt.threads;
     pthread_mutex_init(&b->mu, NULL); pthread_mutex_init(&b->shape_mu, NULL);
     pthread_cond_init(&b->cv_go, NULL); pthread_cond_init(&b->cv_done, NULL);
-    b->pools = (FxPool *)calloc((size_t)b->n_threads + 1U, sizeof(FxPool));
-    b->tx = (FxTx *)calloc(n ? n : 1U, sizeof(FxTx));
-    b->outs = (TrjittFissionOut *)calloc(n ? n : 1U, sizeof(TrjittFissionOut));
-    b->results = (TrjittFissionTxResult *)calloc(n ? n : 1U, sizeof(TrjittFissionTxResult));
-    b->slicers = (FxSlicer **)calloc(b->n_threads, sizeof(FxSlicer *));
-    b->threads = (pthread_t *)calloc(b->n_threads, sizeof(pthread_t));
-    b->wgrow = (uint8_t *)calloc(b->n_threads, 1U);
-    b->st_thread = (uint64_t *)calloc((size_t)b->n_threads * 8U, 8U);
+    b->slicers = (FxSlicer **)calloc(b->opt.threads, sizeof(FxSlicer *));
+    b->threads = (pthread_t *)calloc(b->opt.threads, sizeof(pthread_t));
+    b->th = (FxThread *)calloc(b->opt.threads, sizeof(FxThread));
     b->full_res = (TrjittSimResult *)calloc(1U, sizeof(TrjittSimResult));
-    b->full_worker = trjitt_sim_worker_new(snap);
-    if (!b->pools || !b->tx || !b->outs || !b->results || !b->slicers || !b->threads || !b->wgrow || !b->st_thread ||
-        !b->full_res || !b->full_worker || fx_find_classes(b) != 0 || fx_find_hot(b) != 0) { trjitt_fission_free(b); return NULL; }
-    FxHotSet hs = { b->n_hot, (const uint8_t (*)[32])b->hot_keys };
-    for (uint32_t t = 0U; t < b->n_threads; t++) {
-        b->slicers[t] = fx_slicer_new(snap, &hs);
-        if (!b->slicers[t]) { trjitt_fission_free(b); return NULL; }
-        fx_slicer_set_intrinsics(b->slicers[t], b->opt.intrinsics);
-        fx_slicer_set_summarize(b->slicers[t], b->opt.summarize_guards);
-    }
-    for (uint32_t t = 1U; t < b->n_threads; t++) {
+    if (b->opt.native != 1U) b->code = fx_code_new();
+    if (!b->slicers || !b->threads || !b->th || !b->full_res) { trjitt_fission_free(b); return NULL; }
+    b->n_threads = 1U;
+    for (uint32_t t = 1U; t < b->opt.threads; t++) {
         FxThreadArg *ta = (FxThreadArg *)malloc(sizeof(FxThreadArg));
-        if (!ta) { b->n_threads = t; trjitt_fission_free(b); return NULL; }
+        if (!ta) { trjitt_fission_free(b); return NULL; }
         ta->b = b; ta->tid = t;
-        if (pthread_create(&b->threads[t], NULL, fx_thread_main, ta) != 0) { free(ta); b->n_threads = t; trjitt_fission_free(b); return NULL; }
+        if (pthread_create(&b->threads[t], NULL, fx_thread_main, ta) != 0) { free(ta); trjitt_fission_free(b); return NULL; }
+        b->n_threads = t + 1U;
     }
-    fx_run_job(b, fx_job_pin, b->n_threads);
-    b->st.n_tx = n;
+    if (fx_bind(b, snap, txs, n) != 0) { trjitt_fission_free(b); return NULL; }
     return b;
+}
+
+/* Forget the batch at hand; its memory stays in the pools. */
+static void fx_unbind(TrjittFissionBatch *b) {
+    for (uint32_t g = 0U; b->hot && g < b->n_hot; g++) free(b->hot[g].cur_data);
+    fx_pool_reset(&b->pool);
+    for (uint32_t t = 0U; t < b->n_threads; t++) {
+        FxThread *th = &b->th[t];
+        fx_pool_reset(&th->pool);
+        th->n_tmpl = 0U; th->n_became = 0U; th->n_proto = 0U; th->own_refs = 0ULL; th->mismatches = 0ULL; th->wgrow = 0U; th->failed = 0U;
+        if (th->proto) memset(th->proto, 0, (size_t)th->proto_cap * sizeof(FxProto));
+        if (th->diff) memset(th->diff, 0, (size_t)th->cap_diff * sizeof(uint8_t *));
+        memset(th->st, 0, sizeof(th->st));
+    }
+    fx_code_reset(b->code);
+    memset(b, 0, offsetof(TrjittFissionBatch, opt));
+}
+
+int trjitt_fission_rebind(TrjittFissionBatch *b, const TrjittSimSnapshot *snap, const TrjittSimTx *txs, size_t n) {
+    if (!b) return -1;
+    fx_unbind(b);
+    return fx_bind(b, snap, txs, n);
 }
 
 void trjitt_fission_free(TrjittFissionBatch *b) {
@@ -1823,20 +3498,26 @@ void trjitt_fission_free(TrjittFissionBatch *b) {
     if (b->threads) {
         pthread_mutex_lock(&b->mu);
         b->quit = 1U;
+        __atomic_store_n(&b->job_seq, b->job_seq + 1U, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&b->cv_go);
         pthread_mutex_unlock(&b->mu);
-        for (uint32_t t = 1U; t < b->n_threads; t++) if (b->threads[t]) pthread_join(b->threads[t], NULL);
+        for (uint32_t t = 1U; t < b->n_threads; t++) pthread_join(b->threads[t], NULL);
+    }
+    if (b->th) {
+        fx_unbind(b);
+        for (uint32_t t = 0U; t < b->opt.threads; t++) {
+            FxThread *th = &b->th[t];
+            fx_pool_free(&th->pool);
+            fx_pda_solver_free(th->pda);
+            free(th->v); free(th->tmpl); free(th->became); free(th->proto); free(th->diff);
+        }
     }
     if (b->slicers) for (uint32_t t = 0U; t < b->opt.threads; t++) fx_slicer_free(b->slicers[t]);
-    if (b->pools) for (uint32_t t = 0U; t <= b->opt.threads; t++) fx_pool_free(&b->pools[t]);
-    if (b->hot) for (uint32_t g = 0U; g < b->n_hot; g++) free(b->hot[g].cur_data);
+    fx_pool_free(&b->pool);
     if (b->full_worker) trjitt_sim_worker_free(b->full_worker);
     if (b->full_res) { trjitt_sim_result_clear(b->full_res); free(b->full_res); }
-    free(b->cls);
-    free(b->pools); free(b->tx); free(b->outs); free(b->results); free(b->slicers); free(b->threads); free(b->wgrow);
-    free(b->st_thread); free(b->hot); free(b->hot_keys); free(b->arena0); free(b->arena); free(b->wmap);
-    free(b->shapes); free(b->digests); free(b->digest_tx); free(b->digest_path); free(b->changed);
-    free(b->params); free(b->out_words);
+    fx_code_free(b->code);
+    free(b->slicers); free(b->threads); free(b->th);
     pthread_mutex_destroy(&b->mu); pthread_mutex_destroy(&b->shape_mu);
     pthread_cond_destroy(&b->cv_go); pthread_cond_destroy(&b->cv_done);
     free(b);
@@ -1849,9 +3530,72 @@ size_t trjitt_fission_changed_accounts(const TrjittFissionBatch *b, const Trjitt
     *out = b->changed;
     return b->n_changed;
 }
+
+/* ---- the reduce problem for another reducer ---------------------------------------------------------------------------- */
+
+/* The engine keeps parameters per path and says which paths a transaction may take in a bit set.
+ * Lay the same out as digests: transaction `i`'s first path is digest `i`, the others follow all
+ * of those and are chained. */
+static int fx_publish(TrjittFissionBatch *b) {
+    if (b->published) return 0;
+    if (!b->extracted) return -1;
+    size_t np = 0U, nd = b->n;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) {
+        FxClass *c = &b->cls[ci];
+        for (uint32_t o = 0U; o < c->n_order; o++) {
+            FxPath *p = &c->path[c->order[o]];
+            p->param_base = np;
+            if (!p->noop) np += (size_t)c->n_members * p->sp->pub.n_params;
+        }
+        for (uint32_t m = 0U; m < c->n_members; m++) if (c->adm[m]) nd += (size_t)__builtin_popcount(c->adm[m]) - 1U;
+    }
+    b->digests = (TrjittPoolDigest *)fx_zalloc(&b->pool, (nd + 1U) * sizeof(TrjittPoolDigest));
+    b->digest_tx = (uint32_t *)fx_zalloc(&b->pool, (nd + 1U) * 4U);
+    b->digest_path = (uint8_t *)fx_zalloc(&b->pool, nd + 1U);
+    b->outs = (TrjittFissionOut *)fx_zalloc(&b->pool, (b->n + 1U) * sizeof(TrjittFissionOut));
+    b->params = (uint64_t *)fx_zalloc(&b->pool, (np + 1U) * 8U);
+    if (!b->digests || !b->digest_tx || !b->digest_path || !b->outs || !b->params) return -1;
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) for (uint32_t o = 0U; o < b->cls[ci].n_order; o++) {
+        const FxPath *p = &b->cls[ci].path[b->cls[ci].order[o]];
+        if (!p->noop && p->pp) memcpy(b->params + p->param_base, p->pp, (size_t)b->cls[ci].n_members * p->sp->pub.n_params * 8U);
+    }
+    size_t extra = b->n;
+    for (size_t i = 0U; i < b->n; i++) {
+        const FxTx *t = &b->tx[i];
+        const FxClass *c = &b->cls[t->cls];
+        TrjittPoolDigest *prev = NULL;
+        for (uint32_t o = 0U; o < c->n_order; o++) {
+            const uint32_t k = c->order[o];
+            if (!((c->adm[t->rank] >> k) & 1U)) continue;
+            const FxPath *p = &c->path[k];
+            const size_t di = prev ? extra++ : i;
+            TrjittPoolDigest *d = &b->digests[di];
+            d->next = TRJITT_FISSION_NONE;
+            d->shape = p->noop ? TRJITT_FISSION_NOOP : p->sp->index;
+            if (!p->noop) { d->n_params = p->sp->pub.n_params; d->param_off = (uint32_t)(p->param_base + (size_t)t->rank * d->n_params); }
+            b->digest_tx[di] = (uint32_t)i; b->digest_path[di] = (uint8_t)k;
+            if (prev) prev->next = (uint32_t)di;
+            prev = d;
+        }
+        if (!prev) {
+            b->digests[i].shape = TRJITT_FISSION_FALLBACK; b->digests[i].next = TRJITT_FISSION_NONE;
+            b->digest_tx[i] = (uint32_t)i; b->digest_path[i] = FX_FULL;
+        }
+        b->outs[i].out_off = (uint32_t)(c->out_base + (size_t)t->rank * c->max_loads);
+    }
+    b->n_digests = extra; b->n_params = np;
+    b->published = 1; b->published_outs = 0;
+    return 0;
+}
+static TrjittFissionBatch *fx_published(const TrjittFissionBatch *b) {
+    TrjittFissionBatch *w = (TrjittFissionBatch *)(uintptr_t)b;
+    return (w && fx_publish(w) == 0) ? w : NULL;
+}
+
 const TrjittPoolDigest *trjitt_fission_digests(const TrjittFissionBatch *b, size_t *count) {
-    if (count) *count = b ? b->n_digests : 0U;
-    return b ? b->digests : NULL;
+    const TrjittFissionBatch *w = fx_published(b);
+    if (count) *count = w ? w->n_digests : 0U;
+    return w ? w->digests : NULL;
 }
 uint32_t trjitt_fission_shape_count(const TrjittFissionBatch *b) { return b ? b->n_shapes : 0U; }
 const TrjittFissionShape *trjitt_fission_shape(const TrjittFissionBatch *b, uint32_t i) {
@@ -1861,50 +3605,74 @@ const uint8_t *trjitt_fission_arena(const TrjittFissionBatch *b, size_t *len) {
     if (len) *len = b ? b->arena_len : 0U;
     return b ? (b->reduced ? b->arena : b->arena0) : NULL;
 }
-const TrjittFissionOut *trjitt_fission_outs(const TrjittFissionBatch *b) { return b ? b->outs : NULL; }
+const TrjittFissionOut *trjitt_fission_outs(const TrjittFissionBatch *b) {
+    TrjittFissionBatch *w = fx_published(b);
+    if (!w) return NULL;
+    if (w->reduced && !w->published_outs) {
+        for (size_t i = 0U; i < w->n; i++) {
+            uint32_t d = (uint32_t)i;
+            if (w->tx[i].taken == FX_FULL) d = TRJITT_FISSION_FALLBACK;
+            else while (d != TRJITT_FISSION_NONE && w->digest_path[d] != w->tx[i].taken) d = w->digests[d].next;
+            w->outs[i].taken = d;
+        }
+        w->published_outs = 1;
+    }
+    return w->outs;
+}
 const uint64_t *trjitt_fission_params(const TrjittFissionBatch *b, size_t *count) {
-    if (count) *count = b ? b->n_params : 0U;
-    return b ? b->params : NULL;
+    const TrjittFissionBatch *w = fx_published(b);
+    if (count) *count = w ? w->n_params : 0U;
+    return w ? w->params : NULL;
 }
 const uint64_t *trjitt_fission_out_words(const TrjittFissionBatch *b, size_t *count) {
     if (count) *count = b ? b->n_out_words : 0U;
     return b ? b->out_words : NULL;
 }
 
-int trjitt_fission_eval(const TrjittFissionBatch *b, const TrjittPoolDigest *d, uint8_t *arena, uint64_t *out) {
-    if (!b || !d || !arena || !out) return 0;
-    if (d->shape == TRJITT_FISSION_NOOP) return 1;
-    if (d->shape >= b->n_shapes || !b->shapes[d->shape]->reducible) return 0;
-    return fx_eval_reduce((TrjittFissionBatch *)(uintptr_t)b, b->shapes[d->shape], b->params + d->param_off, arena, out);
+int trjitt_fission_reduce_external(TrjittFissionBatch *b, const uint8_t *arena, size_t arena_len,
+                                   const uint32_t *taken, const uint64_t *out_words) {
+    if (!b || !b->extracted || !arena || !taken || !out_words || arena_len != b->arena_len || fx_publish(b) != 0) return -1;
+    for (size_t i = 0U; i < b->n; i++) {
+        const uint32_t d = taken[i];
+        if (d >= b->n_digests || b->digest_tx[d] != (uint32_t)i || b->digests[d].shape == TRJITT_FISSION_FALLBACK) return -1;
+    }
+    memcpy(b->arena, arena, arena_len);
+    for (size_t i = 0U; i < b->n; i++) b->tx[i].taken = b->digest_path[taken[i]];
+    if (out_words != b->out_words) memcpy(b->out_words, out_words, b->n_out_words * 8U);
+    b->fold_invalid = 0; b->published_outs = 0;
+    b->reduced = 1;
+    return 0;
 }
 
-void trjitt_fission_dump_shape(const TrjittFissionBatch *b, uint32_t i, void *file) {
+int trjitt_fission_eval(const TrjittFissionBatch *b, const TrjittPoolDigest *d, uint8_t *arena, uint64_t *out) {
+    TrjittFissionBatch *w = fx_published(b);
+    if (!w || !d || !arena || !out) return 0;
+    if (d->shape == TRJITT_FISSION_NOOP) return 1;
+    if (d->shape >= b->n_shapes || !b->shapes[d->shape]->reducible) return 0;
+    return fx_run_tape(w, &w->th[0], &w->shapes[d->shape]->red, arena, w->params + d->param_off, out);
+}
+
+static void fx_dump_tape(FILE *f, const char *name, const FxTapeX *x) {
     static const char *const N[TRJITT_FX_OP_COUNT] = {
         "nop", "const", "load", "add", "sub", "mul", "div", "mod", "sdiv", "smod", "or", "and", "xor", "shl", "shr", "sar",
         "umulh", "smulh", "shl32", "shr32", "sar32", "div32", "mod32", "sdiv32", "smod32", "eq", "ne", "ltu", "leu", "lts",
         "les", "set", "neg", "zext32", "sext32", "bswap16", "bswap32", "bswap64", "callf", "callout", "udivmod128", "part",
-        "accz", "acca", "accb", "acceq", "guard", "store", "out", "roload" };
-    FILE *f = (FILE *)file;
-    if (!b || i >= b->n_shapes || !f) return;
-    const FxShape *s = b->shapes[i];
-    if (!s->members || !s->reducible) { fprintf(f, "shape %u: %u members, not reducible\n", i, s->members); return; }
-    const uint32_t nrp = s->pub.n_params, base = nrp + s->pub.n_consts;
-    fprintf(f, "shape %u: %u members, %u parameters, %u constants, %u operations (%u loads, %u guards, %u stores, %u calls re-run); full tape %u operations\n",
-            i, s->members, nrp, s->pub.n_consts, s->pub.n_ops, s->pub.n_loads, s->pub.n_guards, s->pub.n_stores, s->pub.n_calls, s->n_ops);
-    for (uint32_t k = 0U; k < s->pub.n_consts; k++) fprintf(f, "  c%u = %#llx\n", k, (unsigned long long)s->rconsts[k]);
-    #define VN(x) ((x) < nrp ? 'p' : (x) < base ? 'c' : 'v'), ((x) < nrp ? (x) : (x) < base ? (x) - nrp : (x) - base)
-    for (uint32_t k = 0U; k < s->pub.n_ops; k++) {
-        const TrjittFissionOp *o = &s->rops[k];
+        "accz", "acca", "accb", "acceq", "guard", "store", "out", "roload", "cmp8" };
+    const uint32_t np = x->n_params, base = np + x->n_consts;
+    fprintf(f, " %s: %u parameters, %u constants, %u operations\n", name, np, x->n_consts, x->n_ops);
+    for (uint32_t k = 0U; k < x->n_consts; k++) fprintf(f, "  c%u = %#llx\n", k, (unsigned long long)x->consts[k]);
+    #define VN(x) ((x) < np ? 'p' : (x) < base ? 'c' : 'v'), ((x) < np ? (x) : (x) < base ? (x) - np : (x) - base)
+    for (uint32_t k = 0U; k < x->n_ops; k++) {
+        const TrjittFissionOp *o = &x->ops[k];
         switch (o->op) {
-            case TRJITT_FX_LOAD:  fprintf(f, "  v%u = load%u [%u]\n", k, o->aux * 8U, o->imm); break;
-            case TRJITT_FX_STORE: fprintf(f, "  store%u [%u] = %c%u\n", o->aux * 8U, o->imm, VN(o->a)); break;
-            case TRJITT_FX_GUARD:
-                fprintf(f, "  guard %c%u is %s", VN(o->a), o->aux ? "true" : "false");
-                if (s->miss[k]) fprintf(f, "      <- did not hold %u times", s->miss[k]);
-                fprintf(f, "\n");
+            case TRJITT_FX_LOAD:
+                if (x->kind == FX_TAPE_POST) fprintf(f, "  v%u = word %u\n", k, o->d); else fprintf(f, "  v%u = load%u [%u]\n", k, o->aux * 8U, o->imm);
                 break;
+            case TRJITT_FX_STORE: fprintf(f, "  store%u [%u] = %c%u\n", o->aux * 8U, o->imm, VN(o->a)); break;
+            case TRJITT_FX_OUT: fprintf(f, "  out %u = %c%u\n", o->imm, VN(o->a)); break;
+            case TRJITT_FX_GUARD: fprintf(f, "  guard %c%u is %s\n", VN(o->a), o->aux ? "true" : "false"); break;
             case TRJITT_FX_UDIVMOD128: fprintf(f, "  v%u..v%u = udivmod128 (%c%u, %c%u) by (%c%u, %c%u)\n", k, k + 3U, VN(o->a), VN(o->b), VN(o->c), VN(o->d)); break;
-            case TRJITT_FX_CALLF: fprintf(f, "  v%u.. = call pc %llu (re-run)\n", k, (unsigned long long)s->calls[o->imm].c.entry_pc); break;
+            case TRJITT_FX_CALLF: fprintf(f, "  v%u.. = call pc %llu (re-run)\n", k, (unsigned long long)((const FxShapeCall *)x->calls[o->imm].ctx)->c.entry_pc); break;
             case TRJITT_FX_CALLOUT: case TRJITT_FX_PART: break;
             case TRJITT_FX_ROLOAD: fprintf(f, "  v%u = rodata%u [%c%u]\n", k, o->aux * 8U, VN(o->a)); break;
             case TRJITT_FX_ACCZ: fprintf(f, "  accz\n"); break;
@@ -1917,6 +3685,31 @@ void trjitt_fission_dump_shape(const TrjittFissionBatch *b, uint32_t i, void *fi
         }
     }
     #undef VN
+}
+
+void trjitt_fission_dump_shape(const TrjittFissionBatch *b, uint32_t i, void *file) {
+    FILE *f = (FILE *)file;
+    if (!b || i >= b->n_shapes || !f) return;
+    const FxShape *s = b->shapes[i];
+    if (!s->members || !s->reducible) { fprintf(f, "shape %u: %u members, not reducible\n", i, s->members); return; }
+    fprintf(f, "shape %u: %u members; %u loads, %u guards, %u stores, %u calls re-run\n", i, s->members, s->pub.n_loads, s->pub.n_guards, s->pub.n_stores, s->pub.n_calls);
+    for (uint32_t ci = 0U; ci < b->n_cls; ci++) for (uint32_t k = 0U; k < b->fam[b->cls[ci].fam].n_rec; k++) {
+        const FxPath *p = &b->cls[ci].path[k];
+        if (p->sp != s || !p->usable) continue;
+        fprintf(f, " class %u, path %u, held %llu times; its members' own bytes:", ci, k, (unsigned long long)p->evals);
+        for (uint32_t q = 0U; q < s->n_vary; q++) {
+            const uint32_t a = FX_PSRC_ACCT(p->psrc[q]), off = FX_PSRC_OFF(p->psrc[q]), w = FX_PSRC_W(p->psrc[q]);
+            if (a == FX_PARAM_ACCT) fprintf(f, " p%u=ix%u[%u:%u]", q, off >> 12, off & 0xFFFU, w);
+            else if (a == FX_PDA_ACCT) fprintf(f, " p%u=address%u[%u:%u]", q, off >> 6, off & 63U, w);
+            else if (off >= FX_LAM_OFF) fprintf(f, " p%u=acct%u.lamports", q, a);
+            else if (off >= FX_KEY_OFF) fprintf(f, " p%u=acct%u.key[%u:%u]", q, a, off - FX_KEY_OFF, w);
+            else fprintf(f, " p%u=acct%u.data[%u:%u]", q, a, off, w);
+        }
+        fprintf(f, "\n");
+    }
+    if (s->has_pre) fx_dump_tape(f, "pre", &s->pre);
+    if (s->red.n_ops) fx_dump_tape(f, "reduce", &s->red);
+    if (s->has_post) fx_dump_tape(f, "post", &s->post);
 }
 
 /* ---- testing an intrinsic claim -------------------------------------------------------------------------------- */

@@ -15,7 +15,7 @@ for profile in ${4:-warm chain}; do
     output=$dir/$runtime-$workers-$mode-$profile
     backend=agave so=stock
     if [[ $mode != stock ]]; then backend=trjitt so=jit; fi
-    cmd=(env SOLCAP_DIR="$cap" TRJITT_THREADS="$workers" TRJITT_OPT_PRESET="$mode" RAYON_NUM_THREADS="$workers" TRJITT_LIB="$PWD/libleansvm_jit.so" SBPF_JIT_BACKEND="$backend" FD_LOG_BACKTRACE=0)
+    cmd=(env SOLCAP_DIR="$cap" TRJITT_THREADS="$workers" TRJITT_OPT_PRESET="$mode" RAYON_NUM_THREADS="$workers" TRJITT_LIB="$PWD/libleansvm_jit.so" SBPF_JIT_BACKEND="$backend" TRJITT_STATS=1 FD_LOG_BACKTRACE=0)
     if [[ $runtime == ag ]]; then
         cmd+=(target/release/solcap-replay "$slot" "$count" "$reps")
     else

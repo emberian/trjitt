@@ -9,3 +9,6 @@ solana-sbpf = { version = "=0.27.0", features = ["jit"] }
 
 [patch.crates-io]
 solana-sbpf = { path = "../agave-4.5-sbpf-0.27" }
+
+# Stands alone inside any directory tree, whatever workspace encloses it.
+[workspace]

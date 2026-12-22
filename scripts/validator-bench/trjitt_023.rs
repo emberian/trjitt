@@ -8,6 +8,12 @@
 //!   (`full`, `lazy`/`on_the_fly`, `quick`, `tiered`, `compact`).
 //! - `SBPF_JIT_BACKEND=trjitt-sem`: execute formal Lean `Trjitt.Sbpf.runFuel` via `TRJITT_LIB`.
 //!
+//! - `TRJITT_REGION_MEM=0`: send every memory syscall to the host's own builtin. By default the
+//!   library answers `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` once a program
+//!   has seen the host charge Agave's price for one (see [`RegionMem`]).
+//! - `TRJITT_STATS=1`: count invocations in [`runtime_stats`]. Off by default, because the shared
+//!   counters cost a locked instruction per VM call; compile, fallback and size figures are always kept.
+//!
 //! Zero-panic guarantee: missing, unreadable, or ABI-incompatible `libleansvm_jit` libraries never
 //! panic or terminate host RPC/replay worker threads; failures are recorded once in
 //! [`trjitt_runtime_status`] and `Executable::jit_compile` falls back cleanly to stock execution.
@@ -18,7 +24,7 @@ use std::convert::TryFrom;
 use std::ffi::{c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicU8, Ordering},
     Mutex, OnceLock,
 };
 use std::time::Instant;
@@ -139,8 +145,12 @@ pub struct JitRuntimeStats {
     pub trjitt_compiles: u64,
     pub agave_compiles: u64,
     pub compile_errors: u64,
+    /// `trjitt_invocations` and `agave_invocations` count only when `TRJITT_STATS=1`.
+    pub counts_invocations: bool,
     pub trjitt_invocations: u64,
     pub agave_invocations: u64,
+    /// Programs whose memory syscalls the library has started to answer.
+    pub region_mem_programs: u64,
     pub interp_fallbacks: u64,
     pub stock_jit_fallbacks: u64,
     pub promotions: u64,
@@ -158,6 +168,23 @@ static INTERP_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static STOCK_JIT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
 static AGAVE_ACTIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static REGION_MEM_PROGRAMS: AtomicU64 = AtomicU64::new(0);
+
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => match v.trim() {
+            "" => default,
+            s => !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")),
+        },
+        Err(_) => default,
+    }
+}
+
+#[inline]
+fn counts_invocations() -> bool {
+    static COUNTS: OnceLock<bool> = OnceLock::new();
+    *COUNTS.get_or_init(|| env_flag("TRJITT_STATS", false))
+}
 
 enum TrackedHandle {
     Elf {
@@ -189,7 +216,9 @@ pub(crate) fn record_agave_drop(code_bytes: usize) {
 
 #[allow(dead_code)]
 pub(crate) fn record_agave_invoke() {
-    AGAVE_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+    if counts_invocations() {
+        AGAVE_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[allow(dead_code)]
@@ -208,6 +237,7 @@ pub fn reset_runtime_stats() {
     COMPILE_ERRORS.store(0, Ordering::Relaxed);
     TRJITT_INVOCATIONS.store(0, Ordering::Relaxed);
     AGAVE_INVOCATIONS.store(0, Ordering::Relaxed);
+    REGION_MEM_PROGRAMS.store(0, Ordering::Relaxed);
     INTERP_FALLBACKS.store(0, Ordering::Relaxed);
     STOCK_JIT_FALLBACKS.store(0, Ordering::Relaxed);
     TOTAL_COMPILE_NS.store(0, Ordering::Relaxed);
@@ -288,8 +318,10 @@ pub fn runtime_stats() -> JitRuntimeStats {
         trjitt_compiles: TRJITT_COMPILES.load(Ordering::Relaxed),
         agave_compiles: AGAVE_COMPILES.load(Ordering::Relaxed),
         compile_errors: COMPILE_ERRORS.load(Ordering::Relaxed),
+        counts_invocations: counts_invocations(),
         trjitt_invocations: TRJITT_INVOCATIONS.load(Ordering::Relaxed),
         agave_invocations: AGAVE_INVOCATIONS.load(Ordering::Relaxed),
+        region_mem_programs: REGION_MEM_PROGRAMS.load(Ordering::Relaxed),
         interp_fallbacks: INTERP_FALLBACKS.load(Ordering::Relaxed),
         stock_jit_fallbacks: STOCK_JIT_FALLBACKS.load(Ordering::Relaxed),
         promotions,
@@ -309,7 +341,7 @@ struct TrjittExtRegion {
     region_index: u32,
 }
 
-const EXT_INLINE_CAP: usize = 48;
+const EXT_INLINE_CAP: usize = 64;
 
 struct ExtRegionsBuf<const N: usize> {
     inline: [std::mem::MaybeUninit<TrjittExtRegion>; N],
@@ -414,6 +446,34 @@ struct TrjittNativeCtx {
 const _: () = assert!(std::mem::size_of::<TrjittExtRegion>() == 0x20);
 const _: () = assert!(std::mem::size_of::<TrjittHostConfig>() == 0x20);
 const _: () = assert!(std::mem::size_of::<TrjittNativeCtx>() == 0x118);
+const _: () = assert!(std::mem::size_of::<TrjittHostCtx>() == 0x150);
+
+/// `TrjittHostCtx` of `include/trjitt_host.h`: the context native code sees, then this adapter's
+/// own pointer, then the state of `trjitt_host_enable_region_mem`.
+#[repr(C)]
+struct TrjittHostCtx {
+    native: TrjittNativeCtx,
+    state: *mut c_void,
+    host_callback: *const c_void,
+    mem_base_cost: u64,
+    mem_bytes_per_unit: u64,
+    mem_base_len: u64,
+    mem_hint: [u32; 3],
+    mem_max_len: u32,
+}
+
+const REG_COUNT: usize = 11;
+
+/// Copy `r0..r10` one word at a time. The source was just written by 8-byte stores, and a wider
+/// load over those cannot be forwarded from the store buffer. Volatile accesses keep the compiler
+/// from merging the loop into one.
+#[inline(always)]
+fn copy_regs(to: &mut [u64], from: &[u64]) {
+    let (to, from) = (&mut to[..REG_COUNT], &from[..REG_COUNT]);
+    for i in 0..REG_COUNT {
+        unsafe { (&raw mut to[i]).write_volatile((&raw const from[i]).read_volatile()) };
+    }
+}
 
 #[repr(C)]
 struct TrjittHostProgram {
@@ -447,6 +507,7 @@ type CtxSizeFn = unsafe extern "C" fn() -> u64;
 type FlushPromotionsFn = unsafe extern "C" fn();
 type TierStatsFn = unsafe extern "C" fn(*mut TrjittTierStats);
 type EnableInlineMemFn = unsafe extern "C" fn(*mut TrjittNativeCtx) -> libc::c_int;
+type EnableRegionMemFn = unsafe extern "C" fn(*mut TrjittHostCtx, u64, u64) -> libc::c_int;
 
 type CompileMode =
     unsafe extern "C" fn(*const u8, u64, u32, *mut *mut LeanSvmCompiledProgram) -> i64;
@@ -467,6 +528,7 @@ struct TrjittLib {
     flush_promotions: Option<FlushPromotionsFn>,
     tier_stats: Option<TierStatsFn>,
     enable_inline_mem: Option<EnableInlineMemFn>,
+    enable_region_mem: Option<EnableRegionMemFn>,
     compile_mode: Option<CompileMode>,
     exec_elf: Option<ExecElf>,
     free_elf: Option<FreeElf>,
@@ -672,6 +734,9 @@ fn try_open_library(path: &str) -> Result<TrjittLib, String> {
                     .or_else(|| opt_sym(handle, "lean_svm_jit_flush_promotions")),
                 tier_stats: opt_sym(handle, "trjitt_host_tier_stats"),
                 enable_inline_mem: opt_sym(handle, "trjitt_host_enable_inline_mem"),
+                enable_region_mem: opt_sym::<CtxSizeFn>(handle, "trjitt_host_embed_ctx_size")
+                    .filter(|size| size() == std::mem::size_of::<TrjittHostCtx>() as u64)
+                    .and_then(|_| opt_sym(handle, "trjitt_host_enable_region_mem")),
                 compile_mode: opt_sym(handle, "lean_svm_jit_compile_program_with_mode"),
                 exec_elf: opt_sym(handle, "trjitt_host_exec_program"),
                 free_elf: opt_sym(handle, "lean_svm_jit_free_program"),
@@ -786,6 +851,8 @@ pub struct TrjittJitProgram {
     mode: Option<TrjittCompileMode>,
     lower_rodata: bool,
     inline_mem: Option<EnableInlineMemFn>,
+    region_mem: Option<RegionMem>,
+    direct_stack: Option<(u64, u64)>,
 }
 
 unsafe impl Send for TrjittJitProgram {}
@@ -1070,10 +1137,92 @@ fn inline_mem_for<C: ContextObject>(exe: &Executable<C>) -> Option<EnableInlineM
     lib().ok()?.enable_inline_mem
 }
 
-#[repr(C)]
-struct Invocation {
-    ctx: TrjittNativeCtx,
-    state: *mut c_void,
+/// Agave's price for a memory syscall: `max(mem_op_base_cost, len / cpi_bytes_per_unit)`.
+const MEM_OP_BASE_COST: u64 = 10;
+const CPI_BYTES_PER_UNIT: u64 = 250;
+/// Longest call the base cost alone pays for.
+const MEM_BASE_LEN: u64 = (MEM_OP_BASE_COST + 1) * CPI_BYTES_PER_UNIT - 1;
+
+const MEMCPY: u32 = 0x717c_c4a3;
+const MEMMOVE: u32 = 0x4343_71f8;
+const MEMSET: u32 = 0x3770_fb22;
+const MEMCMP: u32 = 0x5fdc_de31;
+
+/// Whether the library may answer a program's memory syscalls itself.
+///
+/// This crate sees the host's builtins only as names and function pointers, and a host may price
+/// them as it likes (LiteSVM's `ComputeBudget` can). So the first calls go to the host, and what
+/// it charged decides: a match on a short call admits short calls, a match on a call long enough
+/// to be priced by length admits all of them, and any mismatch keeps the program on the host's
+/// builtins for good.
+struct RegionMem {
+    enable: EnableRegionMemFn,
+    proven: AtomicU8,
+}
+
+impl RegionMem {
+    const NOTHING: u8 = 0;
+    const SHORT: u8 = 1;
+    const ALL: u8 = 2;
+    const NEVER: u8 = 3;
+
+    fn new<C: ContextObject>(exe: &Executable<C>) -> Option<Self> {
+        if exe.get_config().enable_register_tracing { return None; }
+        if semantics_mode_by_env() || !env_flag("TRJITT_REGION_MEM", true) {
+            return None;
+        }
+        let registry = exe.get_loader().get_function_registry();
+        for (key, name) in [
+            (MEMCPY, &b"sol_memcpy_"[..]),
+            (MEMMOVE, b"sol_memmove_"),
+            (MEMSET, b"sol_memset_"),
+            (MEMCMP, b"sol_memcmp_"),
+        ] {
+            if registry.lookup_by_key(key)?.0 != name {
+                return None;
+            }
+        }
+        Some(Self {
+            enable: lib().ok()?.enable_region_mem?,
+            proven: AtomicU8::new(Self::NOTHING),
+        })
+    }
+
+    /// Put the library in front of the host callback, as far as the prices are known.
+    #[inline]
+    fn arm(&self, host: &mut TrjittHostCtx) {
+        let proven = self.proven.load(Ordering::Relaxed);
+        if proven != Self::SHORT && proven != Self::ALL {
+            return;
+        }
+        unsafe { (self.enable)(host, MEM_OP_BASE_COST, CPI_BYTES_PER_UNIT) };
+        if proven == Self::SHORT {
+            host.mem_max_len = MEM_BASE_LEN as u32;
+        }
+    }
+
+    /// The host has just answered a memory syscall over `len` bytes for `charged` units.
+    #[cold]
+    fn observe(&self, len: u64, charged: u64) {
+        let next = if charged != MEM_OP_BASE_COST.max(len / CPI_BYTES_PER_UNIT) {
+            Self::NEVER
+        } else if len > MEM_BASE_LEN {
+            Self::ALL
+        } else {
+            Self::SHORT
+        };
+        // The states are ordered: knowledge only grows, and `NEVER` is final.
+        if self.proven.fetch_max(next, Ordering::Relaxed) == Self::NOTHING && next != Self::NEVER {
+            REGION_MEM_PROGRAMS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn wants(&self, id: u32, len: u64) -> bool {
+        let proven = self.proven.load(Ordering::Relaxed);
+        (proven == Self::NOTHING || (proven == Self::SHORT && len > MEM_BASE_LEN))
+            && matches!(id, MEMCPY | MEMMOVE | MEMSET | MEMCMP)
+    }
 }
 
 struct TrampolineState<'a, 'b, C: ContextObject, const N: usize> {
@@ -1084,6 +1233,7 @@ struct TrampolineState<'a, 'b, C: ContextObject, const N: usize> {
     elf: bool,
     ext_regions: ExtRegionsBuf<N>,
     pending: Option<EbpfError>,
+    region_mem: Option<&'a RegionMem>,
 }
 
 impl<C: ContextObject, const N: usize> TrampolineState<'_, '_, C, N> {
@@ -1119,8 +1269,8 @@ impl<C: ContextObject, const N: usize> TrampolineState<'_, '_, C, N> {
 unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
     ctx_ptr: *mut TrjittNativeCtx,
 ) -> i64 {
-    let invocation = &mut *(ctx_ptr as *mut Invocation);
-    let ctx = &mut invocation.ctx;
+    let invocation = &mut *(ctx_ptr as *mut TrjittHostCtx);
+    let ctx = &mut invocation.native;
     let state = &mut *(invocation.state as *mut TrampolineState<'_, '_, C, N>);
     let vm = &mut *state.vm;
     if ctx.fault_kind == FAULT_STORE_AV || ctx.fault_kind == FAULT_LOAD_AV {
@@ -1170,10 +1320,15 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
     // `solana-sbpf 0.23.0` BuiltinFunctionDefinition::vm computes
     // `used_cus = vm.previous_instruction_meter - vm.due_insn_count`.
     vm.due_insn_count = ctx.cu.max(0) as u64;
-    vm.registers[0..11].copy_from_slice(&ctx.regs);
-    vm.invoke_function(function);
+    // As in the stock JIT, the builtin gets its arguments directly and `vm.registers` stays as
+    // it was on entry.
+    let [_, r1, r2, r3, r4, r5, ..] = ctx.regs;
+    let observed = state.region_mem.filter(|mem| mem.wants(ctx.syscall_id, r3));
+    let before = ctx.cu;
+    function(vm.encrypted_host_address(), r1, r2, r3, r4, r5);
     vm.due_insn_count = 0;
     ctx.cu = vm.previous_instruction_meter as i64;
+    let observed = observed.filter(|_| matches!(vm.program_result, ProgramResult::Ok(0)));
     let Some(unchanged) = state.refresh(ctx) else {
         return EXIT_ACCESS_VIOLATION as i64;
     };
@@ -1182,6 +1337,10 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
             ctx.regs[0] = *value;
             if cfg!(target_arch = "x86_64") && state.native && unchanged {
                 ctx.fault_kind = HOST_REGIONS_UNCHANGED;
+            }
+            if let Some(mem) = observed {
+                mem.observe(r3, before.wrapping_sub(ctx.cu) as u64);
+                mem.arm(invocation);
             }
             0
         }
@@ -1314,6 +1473,8 @@ impl TrjittJitProgram {
             mode: Some(mode),
             lower_rodata: executable.get_sbpf_version().enable_lower_rodata_vaddr(),
             inline_mem: inline_mem_for(executable),
+            region_mem: RegionMem::new(executable),
+            direct_stack: None,
         })
     }
 
@@ -1378,6 +1539,20 @@ impl TrjittJitProgram {
             let f = lib.live_code_len.unwrap_or(lib.code_len);
             f(prog) as usize
         };
+        // Code for these versions reaches its frames through `r10` unchecked, see "Stack and
+        // frame pointer" in `trjitt_host.h`. `trjitt_host_exec` checks that; `entry` does not.
+        let fixed_frames = !matches!(
+            executable.get_sbpf_version(),
+            SBPFVersion::V1 | SBPFVersion::V2
+        );
+        let direct_stack = fixed_frames.then(|| {
+            let frame = match host_cfg.stack_frame_size {
+                0 => 4096,
+                size => u64::from(size),
+            };
+            let calls = u64::from(host_cfg.max_call_depth.saturating_sub(1));
+            (frame, calls.saturating_mul(frame))
+        });
         let entry = if is_semantics || mode == Some(TrjittCompileMode::Tiered) {
             None
         } else {
@@ -1415,6 +1590,8 @@ impl TrjittJitProgram {
             mode,
             lower_rodata: executable.get_sbpf_version().enable_lower_rodata_vaddr(),
             inline_mem: inline_mem_for(executable),
+            region_mem: RegionMem::new(executable),
+            direct_stack,
         })
     }
 
@@ -1443,13 +1620,12 @@ impl TrjittJitProgram {
         &self,
         executable: &Executable<C>,
         vm: &mut EbpfVm<C>,
-        registers: [u64; 12],
         call_frames: &mut [CallFrame],
     ) {
         if vm.memory().get_regions().len() <= 5 {
-            self.invoke_sized::<C, 5>(executable, vm, registers, call_frames)
+            self.invoke_sized::<C, 5>(executable, vm, call_frames)
         } else {
-            self.invoke_sized::<C, EXT_INLINE_CAP>(executable, vm, registers, call_frames)
+            self.invoke_sized::<C, EXT_INLINE_CAP>(executable, vm, call_frames)
         }
     }
 
@@ -1458,40 +1634,49 @@ impl TrjittJitProgram {
         &self,
         executable: &Executable<C>,
         vm: &mut EbpfVm<C>,
-        registers: [u64; 12],
         call_frames: &mut [CallFrame],
     ) {
         let lower_rodata = self.lower_rodata;
-        let mut ctx = TrjittNativeCtx {
-            regs: [0; 11],
-            cu: vm.previous_instruction_meter as i64,
-            exit_code: 0,
-            syscall_id: 0,
-            rodata_ptr: std::ptr::null_mut(),
-            rodata_len: 0,
-            stack_ptr: std::ptr::null_mut(),
-            stack_len: 0,
-            heap_ptr: std::ptr::null_mut(),
-            heap_len: 0,
-            input_ptr: std::ptr::null_mut(),
-            input_len: 0,
-            rodata_vaddr: 0,
-            syscall_trampoline: Some(syscall_trampoline::<C, N>),
-            user_data: std::ptr::null_mut(),
-            halt_pc: UNKNOWN_PC,
-            stack_wptr: std::ptr::null_mut(),
-            stack_wlen: 0,
-            heap_wptr: std::ptr::null_mut(),
-            heap_wlen: 0,
-            input_wptr: std::ptr::null_mut(),
-            input_wlen: 0,
-            fault_vaddr: 0,
-            fault_len: 0,
-            fault_kind: FAULT_NONE,
-            ext_regions_ptr: std::ptr::null(),
-            ext_regions_count: 0,
+        // Built in place: moving it would copy freshly written words.
+        let mut invocation = TrjittHostCtx {
+            native: TrjittNativeCtx {
+                regs: [0; REG_COUNT],
+                cu: vm.previous_instruction_meter as i64,
+                exit_code: 0,
+                syscall_id: 0,
+                rodata_ptr: std::ptr::null_mut(),
+                rodata_len: 0,
+                stack_ptr: std::ptr::null_mut(),
+                stack_len: 0,
+                heap_ptr: std::ptr::null_mut(),
+                heap_len: 0,
+                input_ptr: std::ptr::null_mut(),
+                input_len: 0,
+                rodata_vaddr: 0,
+                syscall_trampoline: Some(syscall_trampoline::<C, N>),
+                user_data: std::ptr::null_mut(),
+                halt_pc: UNKNOWN_PC,
+                stack_wptr: std::ptr::null_mut(),
+                stack_wlen: 0,
+                heap_wptr: std::ptr::null_mut(),
+                heap_wlen: 0,
+                input_wptr: std::ptr::null_mut(),
+                input_wlen: 0,
+                fault_vaddr: 0,
+                fault_len: 0,
+                fault_kind: FAULT_NONE,
+                ext_regions_ptr: std::ptr::null(),
+                ext_regions_count: 0,
+            },
+            state: std::ptr::null_mut(),
+            host_callback: std::ptr::null(),
+            mem_base_cost: 0,
+            mem_bytes_per_unit: 0,
+            mem_base_len: 0,
+            mem_hint: [0; 3],
+            mem_max_len: 0,
         };
-        ctx.regs.copy_from_slice(&registers[0..11]);
+        copy_regs(&mut invocation.native.regs, &vm.registers);
         let mapping_version = vm.memory().mapping_epoch();
         let mut state = TrampolineState {
             vm,
@@ -1501,12 +1686,9 @@ impl TrjittJitProgram {
             elf: matches!(self.handle, Handle::Elf { .. }),
             ext_regions: ExtRegionsBuf::<N>::new(),
             pending: None,
+            region_mem: self.region_mem.as_ref(),
         };
-        let mut invocation = Invocation {
-            ctx,
-            state: std::ptr::null_mut(),
-        };
-        let ctx = &mut invocation.ctx;
+        let ctx = &mut invocation.native;
         if state.native
             && !below_la48(
                 std::ptr::from_ref(ctx) as *const u8,
@@ -1514,6 +1696,7 @@ impl TrjittJitProgram {
             )
         {
             INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            let registers = state.vm.registers;
             state
                 .vm
                 .run_trjitt_interpreter_fallback(executable, registers, call_frames);
@@ -1533,6 +1716,7 @@ impl TrjittJitProgram {
             .is_none()
         {
             INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            let registers = state.vm.registers;
             state
                 .vm
                 .run_trjitt_interpreter_fallback(executable, registers, call_frames);
@@ -1543,15 +1727,26 @@ impl TrjittJitProgram {
                 unsafe { enable(ctx) };
             }
         }
+        // Whoever skips `trjitt_host_exec` owes its stack check; an odd stack takes the long way.
+        let entry_ok = self.direct_stack.is_none_or(|(frame, calls)| {
+            let top = ctx.regs[10].wrapping_sub(ebpf::MM_STACK_START);
+            (ctx.stack_wptr == ctx.stack_ptr || ctx.stack_wlen == 0)
+                && top >= frame
+                && calls <= ctx.stack_len
+                && top <= ctx.stack_len - calls
+        });
         invocation.state = (&raw mut state) as *mut c_void;
+        if let Some(mem) = &self.region_mem {
+            mem.arm(&mut invocation);
+        }
         let ptr = (&raw mut invocation) as *mut TrjittNativeCtx;
         let rc = unsafe {
             match self.handle {
                 Handle::Host {
                     entry: Some(entry), ..
-                } => {
+                } if entry_ok => {
                     entry(ptr);
-                    i64::from(invocation.ctx.exit_code)
+                    i64::from(invocation.native.exit_code)
                 }
                 Handle::Host {
                     prog,
@@ -1565,16 +1760,19 @@ impl TrjittJitProgram {
                 Handle::Elf { prog, exec, .. } => exec(prog, ptr),
             }
         };
-        let ctx = invocation.ctx;
+        let ctx = &invocation.native;
         let TrampolineState { vm, pending, .. } = state;
         if rc == -10 || rc == HOST_NOT_READY {
             INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            let registers = vm.registers;
             vm.run_trjitt_interpreter_fallback(executable, registers, call_frames);
             return;
         }
-        TRJITT_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counts_invocations() {
+            TRJITT_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
 
-        vm.registers[0..11].copy_from_slice(&ctx.regs);
+        copy_regs(&mut vm.registers, &ctx.regs);
         vm.registers[11] = ctx.halt_pc;
         vm.due_insn_count = (vm.previous_instruction_meter as i64 - ctx.cu).max(0) as u64;
         vm.program_result = match ctx.exit_code {

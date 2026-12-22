@@ -102,7 +102,7 @@ impl JitProgram {
     ) {
         match &self.inner {
             crate::program::JitProgramInner::Trjitt(p) => {
-                return p.invoke(executable, vm, registers, call_frames);
+                return p.invoke(executable, vm, call_frames);
             }
             crate::program::JitProgramInner::Agave(_) => {
                 crate::trjitt_jit::record_agave_invoke();

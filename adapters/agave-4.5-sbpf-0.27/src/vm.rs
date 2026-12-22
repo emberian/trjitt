@@ -571,7 +571,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
         {
             match &compiled_program.inner {
                 crate::program::JitProgramInner::Trjitt(p) => {
-                    p.invoke(executable, self, self.registers, call_frames);
+                    p.invoke(executable, self, call_frames);
                 }
                 crate::program::JitProgramInner::Agave(_) => {
                     self.program_result = ProgramResult::Err(EbpfError::JitNotCompiled);

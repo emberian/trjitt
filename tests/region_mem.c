@@ -257,6 +257,7 @@ int main(int argc, char **argv) {
     assert(!trjitt_host_enable_region_mem(&bad, 10, 0) && !trjitt_host_enable_region_mem(&bad, UINT64_MAX, 2));
     assert(trjitt_host_enable_region_mem(&bad, 10, 250) && trjitt_host_enable_region_mem(&bad, 10, 250));
     assert(bad.host_callback == host && sizeof(TrjittNativeCtx) == 0x118);
+    assert(sizeof(TrjittHostCtx) == 0x150 && trjitt_host_embed_ctx_size() == 0x150 && bad.mem_max_len == UINT32_MAX);
 
     for (uint32_t it = 0; it < scripts; it++) {
         uint8_t code[8 * (2 + CALLS * 8)];
@@ -316,7 +317,7 @@ int main(int argc, char **argv) {
             y->h.host_data = y;
             if (e) {
                 assert(trjitt_host_enable_region_mem(&y->h, y->base, y->unit));
-                for (int i = 0; i < 4; i++) y->h.mem_hint[i] = (uint32_t)below(MAXR); /* stale from the start */
+                for (int i = 0; i < 3; i++) y->h.mem_hint[i] = (uint32_t)below(MAXR); /* stale from the start */
             }
             assert(trjitt_host_exec(p, d) >= 0);
             total[e] += y->calls;

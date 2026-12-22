@@ -7,7 +7,10 @@
 //!    `loaded_accounts_data_size`, and `0 -> 16 B` direct-mapping `realloc` post-account state)
 //!    between stock Agave JIT and `trjitt` across `quick`, `full`, `lazy`, `compact`, and `tiered`.
 //! 3. Strictly positive `runtime_stats().trjitt_invocations` counters (`0` silent fallbacks).
-//! 4. Zero-panic fallible degradation to stock Agave JIT when `TRJITT_LIB` is missing/invalid.
+//! 4. Memory syscalls answered by the library against Agave's own (`mem.rs`).
+//! 5. Zero-panic fallible degradation to stock Agave JIT when `TRJITT_LIB` is missing/invalid.
+
+mod mem;
 
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -25,6 +28,15 @@ use solana_signer::Signer;
 use solana_transaction::Transaction;
 use std::process::Command;
 
+pub(crate) fn enc(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0] = opc;
+    b[1] = (dst & 0x0f) | ((src & 0x0f) << 4);
+    b[2..4].copy_from_slice(&off.to_le_bytes());
+    b[4..8].copy_from_slice(&imm.to_le_bytes());
+    b
+}
+
 /// Assemble a strict-header sBPF v3 ELF64 `.so` (`e_flags = 3`, `PF_R` @ `0x0`,
 /// `PF_X` @ `0x1_0000_0000`) exercising `sol_log_`, `sol_log_64_`, `sol_set_return_data`,
 /// and direct-mapping `0`-byte account growth (`data_len: 0 -> 16`, writing 16 bytes at `+96`).
@@ -40,16 +52,7 @@ fn build_rpc_parity_v3_elf() -> Vec<u8> {
     let hash_log64 = ebpf::hash_symbol_name(b"sol_log_64_") as i32;
     let hash_set_ret = ebpf::hash_symbol_name(b"sol_set_return_data") as i32;
 
-    let enc = |opc: u8, dst: u8, src: u8, off: i16, imm: i32| -> [u8; 8] {
-        let mut b = [0u8; 8];
-        b[0] = opc;
-        b[1] = (dst & 0x0f) | ((src & 0x0f) << 4);
-        b[2..4].copy_from_slice(&off.to_le_bytes());
-        b[4..8].copy_from_slice(&imm.to_le_bytes());
-        b
-    };
-
-    let insns: Vec<[u8; 8]> = vec![
+    v3_elf(&rodata, &[
         enc(0xbf, 6, 1, 0, 0),            // mov64 r6, r1 (save input base 0x4_0000_0000)
         // 1. sol_log_(0, 20)
         enc(0xb7, 1, 0, 0, 0),            // mov64 r1, 0
@@ -75,8 +78,11 @@ fn build_rpc_parity_v3_elf() -> Vec<u8> {
         enc(0x7b, 6, 3, 104, 0),          // stxdw [r6 + 104], r3
         enc(0xb7, 0, 0, 0, 0),            // mov64 r0, 0
         enc(0x95, 0, 0, 0, 0),            // exit
-    ];
+    ])
+}
 
+/// Strict-header sBPF v3 ELF: `rodata` at 0, `insns` at `MM_BYTECODE_START`, entry at the first.
+pub(crate) fn v3_elf(rodata: &[u8], insns: &[[u8; 8]]) -> Vec<u8> {
     let ehdr_len = 64usize;
     let phdr_len = 56usize * 2;
     let ro_off = ehdr_len + phdr_len; // 176
@@ -129,7 +135,7 @@ fn build_rpc_parity_v3_elf() -> Vec<u8> {
         text_len as u64,
     );
 
-    elf[ro_off..text_off].copy_from_slice(&rodata);
+    elf[ro_off..text_off].copy_from_slice(rodata);
     for (i, insn) in insns.iter().enumerate() {
         let start = text_off + i * 8;
         elf[start..start + 8].copy_from_slice(insn);
@@ -298,7 +304,7 @@ fn run_single_worker_mode(mode_tag: &str) {
 
 fn spawn_mode(exe: &std::path::Path, tag: &str, backend: &str, preset: Option<&str>, bad_lib: bool) -> String {
     let mut cmd = Command::new(exe);
-    cmd.arg("--worker").arg(tag).env("SBPF_JIT_BACKEND", backend);
+    cmd.arg("--worker").arg(tag).env("SBPF_JIT_BACKEND", backend).env("TRJITT_STATS", "1");
     if let Some(p) = preset {
         cmd.env("TRJITT_OPT_PRESET", p);
     } else {
@@ -328,6 +334,10 @@ fn spawn_mode(exe: &std::path::Path, tag: &str, backend: &str, preset: Option<&s
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--mem-worker" {
+        mem::worker();
+        return;
+    }
     if args.len() == 3 && args[1] == "--worker" {
         run_single_worker_mode(&args[2]);
         return;
@@ -355,6 +365,7 @@ fn main() {
             );
             println!("[agave-4.3.2 trjitt preset={}] 100% RPC logs/return_data/CU/0-byte-realloc parity PASS", preset);
         }
+        mem::compare(&exe);
     } else if std::env::var_os("TRJITT_LIB").is_some() {
         panic!(
             "TRJITT_LIB was set but failed to load: {:?}",

@@ -160,6 +160,15 @@ With `BLOCK_MEM=library` the replay lets the library execute these calls instead
 
 **This is not a speedup over the Agave row.** In the ordinary tables every engine pays the harness for matching and applying 119,791 recorded memory calls on the Prop AMM; here trjitt's rows do the copies themselves and skip that work, and no other engine was given the same treatment. It says what the recorded-effects tables overstate for trjitt, and that the calls themselves are cheap.
 
+The Agave adapters use the same path ([adapters/README.md](../adapters/README.md)). There every engine executes its own memory calls, so the difference is only the way out of the library, through the adapter and Agave's builtin and back. On one isolated Zen 5 core at 4.000 GHz, with full images and `solana-sbpf 0.23.0`, medians of 7 interleaved runs of the [producer streams](validator-prod-bench.md#producer-execution), every run with the same final state:
+
+| Stream, one worker | Stock JIT, ms | Adapter before, ms | Adapter now, `TRJITT_REGION_MEM=0` | Adapter now | Paired change |
+|---|---:|---:|---:|---:|---:|
+| W1, payments and routed transfers | 336.90 | 298.47 | 294.36 | 291.80 | −2.5% |
+| W2, swaps | 1,265.57 | 614.80 | 609.95 | 608.64 | −1.1% |
+
+Runs of one configuration spread by 3% to 7%, so these gains are small against the noise. A 32-byte copy between two accounts in a loop falls from 22.5 to 9.6 ns against a minimal builtin (`verify-agave-4-5 --mem-bench`, `solana-sbpf 0.27.0`).
+
 ## Simulation throughput
 
 `fixtures.py` cuts one fixture per venue transaction: the accounts it read, the slot's sysvars, its instructions, and beside it the accounts as the chain left them. The capture tool executes the System and ComputeBudget instructions around the recorded VM entries itself and requires every entry to find exactly the accounts and units that predicts, so a fixture that converts is consistent from first to last instruction. `sim_venues.c` runs the fixtures on the simulation engine (`sim/`) and `litesvm_venues.rs` on stock LiteSVM 0.18.3. Each checks one simulation of each fixture against the capture before timing anything: success, compute units, and owner, lamports and data of every account. Both return logs, inner instructions, return data and every account's postimage.

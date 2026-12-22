@@ -84,6 +84,7 @@ static int64_t trjitt_region_mem_trampoline(TrjittNativeCtx *c) {
 
     uint64_t a = c->regs[1], b = c->regs[2], n = c->regs[3];
     uint64_t cost = h->mem_base_cost;
+    if (n > h->mem_max_len) goto host;
     if (n > h->mem_base_len) cost = n / h->mem_bytes_per_unit;
     if (c->cu < 0 || cost > (uint64_t)c->cu) goto host;
 
@@ -125,7 +126,10 @@ LEAN_EXPORT int trjitt_host_enable_region_mem(TrjittHostCtx *h, uint64_t base_co
     h->mem_bytes_per_unit = bytes_per_unit;
     h->mem_base_len = (base_cost + 1) * bytes_per_unit - 1;
     memset(h->mem_hint, 0, sizeof h->mem_hint);
+    h->mem_max_len = UINT32_MAX;
     h->native.syscall_trampoline = trjitt_region_mem_trampoline;
     return 1;
 }
+
+LEAN_EXPORT uint64_t trjitt_host_embed_ctx_size(void) { return sizeof(TrjittHostCtx); }
 #undef TRJITT_REGION_INLINE

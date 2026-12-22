@@ -6,6 +6,9 @@
 //! 2. `0`-byte direct-mapping growable account (`0 B -> 64 B -> 10 KiB`), `sol_log_` +
 //!    `sol_set_return_data` host syscalls, positive `runtime_stats().trjitt_invocations`,
 //!    dynamic page-rounded `Executable::mem_size()`, and zero-panic missing-library fallback.
+//! 3. Memory syscalls answered inside the library against Agave's own algorithm (`mem.rs`).
+
+mod mem;
 
 use solana_sbpf::{
     aligned_memory::AlignedMemory,
@@ -143,7 +146,7 @@ fn build_v3_test_elf() -> Vec<u8> {
         b[4..8].copy_from_slice(&imm.to_le_bytes());
         b
     };
-    let insns: Vec<[u8; 8]> = vec![
+    v3_elf(rodata, &[
         enc(0xbf, 6, 1, 0, 0),          // mov64 r6, r1
         enc(0xb7, 1, 0, 0, 0),          // mov64 r1, 0
         enc(0xb7, 2, 0, 0, 20),         // mov64 r2, 20
@@ -161,8 +164,11 @@ fn build_v3_test_elf() -> Vec<u8> {
         enc(0x7b, 6, 3, 0, 0),          // stxdw [r6 + 0], r3 (64 B -> 10 KiB!)
         enc(0x79, 0, 6, 0, 0),          // ldxdw r0, [r6 + 0]
         enc(0x95, 0, 0, 0, 0),          // exit
-    ];
+    ])
+}
 
+/// Strict-header sBPF v3 ELF: `rodata` at 0, `insns` at `MM_BYTECODE_START`, entry at the first.
+fn v3_elf(rodata: &[u8], insns: &[[u8; 8]]) -> Vec<u8> {
     let ehdr_len = 64usize;
     let phdr_len = 56usize * 2;
     let ro_off = ehdr_len + phdr_len;
@@ -337,7 +343,7 @@ fn run_worker(tag: &str) {
 
 fn spawn_worker(exe: &std::path::Path, tag: &str, backend: &str, preset: Option<&str>, bad_lib: bool) -> String {
     let mut cmd = Command::new(exe);
-    cmd.arg("--worker").arg(tag).env("SBPF_JIT_BACKEND", backend);
+    cmd.arg("--worker").arg(tag).env("SBPF_JIT_BACKEND", backend).env("TRJITT_STATS", "1");
     if let Some(p) = preset {
         cmd.env("TRJITT_OPT_PRESET", p);
     } else {
@@ -366,6 +372,14 @@ fn spawn_worker(exe: &std::path::Path, tag: &str, backend: &str, preset: Option<
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--mem-worker" {
+        mem::worker();
+        return;
+    }
+    if args.len() == 2 && args[1] == "--mem-bench" {
+        mem::bench();
+        return;
+    }
     if args.len() == 3 && args[1] == "--worker" {
         run_worker(&args[2]);
         return;
@@ -389,6 +403,7 @@ fn main() {
             );
             println!("[agave-4.5.x trjitt preset={}] 100% parity & positive native counters PASS", preset);
         }
+        mem::compare(&exe);
     } else if std::env::var_os("TRJITT_LIB").is_some() {
         panic!(
             "TRJITT_LIB was set but failed to load: {:?}",

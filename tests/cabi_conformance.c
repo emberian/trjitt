@@ -1259,7 +1259,147 @@ static void test_frame_bounds(void) {
     puts("[frame bounds] v0..v3 frame accesses match the semantics between guard pages PASS");
 }
 
+/* ---- Memory syscalls answered from the region table ----
+ * Two touching writable entries, one pending copy-on-write, one read-only. The callback stands
+ * for the host: it counts what reaches it, resolves a pending copy, and fails everything else. */
+enum { RM_CPY = 0x717cc4a3, RM_MOVE = 0x434371f8, RM_SET = 0x3770fb22, RM_CMP = 0x5fdcde31, RM_LEN = 1024 };
+#define RM_A   (LEAN_SVM_MM_INPUT_START + 0x1000)
+#define RM_B   (RM_A + RM_LEN)
+#define RM_COW (LEAN_SVM_MM_INPUT_START + 0x4000)
+#define RM_RO  (LEAN_SVM_MM_INPUT_START + 0x8000)
+#define RM_OUT (LEAN_SVM_MM_INPUT_START + 16)
+
+typedef struct {
+    TrjittHostCtx h;
+    TrjittExtRegion table[4];
+    uint32_t calls;
+    uint8_t input[64], a[RM_LEN], b[RM_LEN], cow[RM_LEN], copy[RM_LEN], ro[RM_LEN];
+} RegionMem;
+
+static int64_t region_mem_host(TrjittNativeCtx *c) {
+    RegionMem *m = trjitt_host_ctx_data(c);
+    m->calls++;
+    uint64_t dst = c->regs[1], n = c->regs[3], cost = n / 250 > 10 ? n / 250 : 10;
+    if ((c->syscall_id == RM_CPY || c->syscall_id == RM_SET) && c->cu >= (int64_t)cost &&
+        dst >= RM_COW && dst - RM_COW <= RM_LEN - n) {
+        memcpy(m->copy, m->cow, RM_LEN);
+        m->table[2].host_ptr = m->copy;
+        m->table[2].flags = TRJITT_EXT_REGION_WRITABLE;
+        if (c->syscall_id == RM_SET) memset(m->copy + (dst - RM_COW), (int)(c->regs[2] & 0xFF), n);
+        else memcpy(m->copy + (dst - RM_COW), m->a + (c->regs[2] - RM_A), n);
+        c->cu -= (int64_t)cost;
+        c->regs[0] = 0;
+        return 0;
+    }
+    c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+    return c->exit_code;
+}
+
+/* Runs one call; `want_calls` is how often the callback must be asked. */
+static int64_t region_mem_call(RegionMem *m, uint32_t mode, uint32_t id, const uint64_t arg[4],
+                               int64_t cu, uint32_t max_len, uint32_t want_calls, const char *what) {
+    SbpfWord code[] = {
+        sbpf(0x85, 0, 0, 0, (int32_t)id),
+        sbpf(0x7b, 6, 0, 24, 0),                              /* keep the call's r0 */
+        sbpf(0x61, 0, 6, 16, 0), sbpf(0x67, 0, 0, 0, 32), sbpf(0xc7, 0, 0, 0, 32), /* sign-extend *r4 */
+        sbpf(0x95, 0, 0, 0, 0)
+    };
+    TrjittHostProgram *p = NULL;
+    TrjittHostConfig cfg = {.max_call_depth = 64, .flags = mode};
+    CHECK(trjitt_host_compile_with_config((const uint8_t *)code, sizeof(code), 0, 3, &cfg, &p) == 0, what);
+    memset(m, 0, sizeof(*m));
+    for (int i = 0; i < RM_LEN; i++) {
+        m->a[i] = m->ro[i] = (uint8_t)(i / 40 + 1);
+        m->b[i] = (uint8_t)(i / 40 + 2);
+        m->cow[i] = 0x33;
+    }
+    m->table[0] = (TrjittExtRegion){RM_A, RM_LEN, m->a, TRJITT_EXT_REGION_WRITABLE, 0};
+    m->table[1] = (TrjittExtRegion){RM_B, RM_LEN, m->b, TRJITT_EXT_REGION_WRITABLE, 1};
+    m->table[2] = (TrjittExtRegion){RM_COW, RM_LEN, m->cow, TRJITT_EXT_REGION_COW, 2};
+    m->table[3] = (TrjittExtRegion){RM_RO, RM_LEN, m->ro, 0, 3};
+    m->h.host_data = m;
+    TrjittNativeCtx *c = &m->h.native;
+    c->cu = cu;
+    c->syscall_trampoline = region_mem_host;
+    c->input_ptr = c->input_wptr = m->input;
+    c->input_len = c->input_wlen = sizeof(m->input);
+    c->ext_regions_ptr = m->table;
+    c->ext_regions_count = 4;
+    for (int i = 0; i < 4; i++) c->regs[1 + i] = arg[i];
+    c->regs[0] = 99;
+    c->regs[6] = LEAN_SVM_MM_INPUT_START;
+    CHECK(trjitt_host_enable_region_mem(&m->h, 10, 250) == 1, "enable region memory");
+    CHECK(m->h.mem_max_len == UINT32_MAX, "all lengths by default");
+    if (max_len) m->h.mem_max_len = max_len;
+    int64_t rc = trjitt_host_exec(p, c);
+    CHECK(m->calls == want_calls, what);
+    trjitt_host_free(p);
+    return rc;
+}
+
+static void test_region_mem(void) {
+    static RegionMem m;
+    static const uint32_t modes[] = {0, TRJITT_HOST_FLAG_QUICK, TRJITT_HOST_FLAG_LAZY, TRJITT_HOST_FLAG_COMPACT};
+    CHECK(trjitt_host_embed_ctx_size() == sizeof(TrjittHostCtx), "embedding context size");
+#define CALL(id, a, b, n, cu, want, what) \
+    region_mem_call(&m, modes[k], id, (const uint64_t[4]){(a), (b), (n), RM_OUT}, cu, 0, want, what)
+    for (size_t k = 0; k < sizeof(modes) / sizeof(modes[0]); k++) {
+        uint8_t model[RM_LEN];
+        CHECK(CALL(RM_CPY, RM_A, RM_B, 100, 1000, 0, "disjoint copy") == 0 &&
+              !memcmp(m.a, m.b, 100) && m.input[24] == 0 && m.h.native.cu == 1000 - 10 - 6, "disjoint copy");
+        CHECK(CALL(RM_CPY, RM_A + 99, RM_A, 100, 1000, 1, "overlapping copy") == TRJITT_HOST_EXIT_SYSCALL_ABORT &&
+              m.a[99] == 3, "overlapping copy is the host's to refuse");
+        CHECK(CALL(RM_CPY, RM_A, RM_A + 99, 100, 1000, 1, "overlapping copy below") == TRJITT_HOST_EXIT_SYSCALL_ABORT,
+              "overlapping copy below is the host's to refuse");
+
+        CHECK(CALL(RM_MOVE, RM_A + 40, RM_A, 500, 1000, 0, "move up") == 0, "move up");
+        for (int i = 0; i < RM_LEN; i++) model[i] = (uint8_t)((i >= 40 && i < 540 ? i - 40 : i) / 40 + 1);
+        CHECK(!memcmp(m.a, model, RM_LEN), "overlapping move up");
+        CHECK(CALL(RM_MOVE, RM_A, RM_A + 40, 500, 1000, 0, "move down") == 0, "move down");
+        for (int i = 0; i < RM_LEN; i++) model[i] = (uint8_t)((i < 500 ? i + 40 : i) / 40 + 1);
+        CHECK(!memcmp(m.a, model, RM_LEN), "overlapping move down");
+
+        CHECK(CALL(RM_CPY, RM_COW + 8, RM_A, 64, 1000, 1, "copy onto pending COW") == 0 &&
+              !memcmp(m.copy + 8, m.a, 64) && m.copy[72] == 0x33 && m.cow[8] == 0x33, "copy resolves COW");
+        CHECK(CALL(RM_SET, RM_COW + 8, 7, 64, 1000, 1, "fill onto pending COW") == 0 &&
+              m.copy[8] == 7 && m.copy[72] == 0x33 && m.cow[8] == 0x33, "fill resolves COW");
+
+        CHECK(CALL(RM_CPY, RM_B - 8, RM_RO, 16, 1000, 1, "copy across entries") == TRJITT_HOST_EXIT_SYSCALL_ABORT &&
+              m.a[RM_LEN - 8] == 26 && m.b[0] == 2, "no byte moved across entries");
+        CHECK(CALL(RM_CPY, RM_RO, RM_B - 8, 16, 1000, 1, "copy from across entries") == TRJITT_HOST_EXIT_SYSCALL_ABORT,
+              "source across entries");
+        CHECK(CALL(RM_SET, RM_RO, 7, 1, 1000, 1, "fill read-only") == TRJITT_HOST_EXIT_SYSCALL_ABORT && m.ro[0] == 1,
+              "read-only entry unchanged");
+
+        const struct { uint32_t id; uint64_t b; } each[] = {{RM_CPY, RM_B}, {RM_MOVE, RM_B}, {RM_SET, 5}, {RM_CMP, RM_B}};
+        for (int i = 0; i < 4; i++) {
+            /* The call instruction itself costs 1; the budget then stands at `cost`, `cost - 1`. */
+            CHECK(CALL(each[i].id, RM_A, each[i].b, 64, 11, 0, "exact budget") == TRJITT_HOST_EXIT_OOC, "exact budget");
+            CHECK(each[i].id == RM_CMP ? m.input[16] == 0xFF : m.a[0] == (each[i].id == RM_SET ? 5 : 2),
+                  "the call ran on its exact budget");
+            CHECK(CALL(each[i].id, RM_A, each[i].b, 64, 10, 1, "one unit short") == TRJITT_HOST_EXIT_SYSCALL_ABORT &&
+                  m.a[0] == 1 && m.input[16] == 0 && m.h.native.cu == 9, "one unit short changes nothing");
+        }
+
+        /* r0 is the call's result, 0; the difference is the signed word behind r4. */
+        const struct { uint64_t a, b, n; int64_t want; } cmp[] = {
+            {RM_A + 1, RM_B + 1, 32, -1}, {RM_B + 1, RM_A + 1, 32, 1}, {RM_A + 3, RM_RO + 3, 32, 0},
+            {RM_A + 3, RM_RO + 3, 900, 0}, {RM_A + 5, RM_A + 325, 131, -8}, {RM_A + 325, RM_A + 5, 131, 8}};
+        for (int i = 0; i < 6; i++)
+            CHECK(CALL(RM_CMP, cmp[i].a, cmp[i].b, cmp[i].n, 1000, 0, "comparison") == 0 &&
+                  !memcmp(m.input + 24, (uint8_t[8]){0}, 8) && (int64_t)m.h.native.regs[0] == cmp[i].want, "comparison result");
+
+        const uint64_t arg[4] = {RM_A, RM_B, 101, 0};
+        CHECK(region_mem_call(&m, modes[k], RM_CPY, arg, 1000, 100, 1, "over mem_max_len") ==
+              TRJITT_HOST_EXIT_SYSCALL_ABORT, "longer than mem_max_len");
+        CHECK(region_mem_call(&m, modes[k], RM_CPY, arg, 1000, 101, 0, "at mem_max_len") == 0, "at mem_max_len");
+    }
+#undef CALL
+    printf("[region-mem] overlap, copy-on-write, entry edges, budgets and comparisons PASS\n");
+}
+
 int main(int argc, char **argv) {
+    test_region_mem();
     test_abi_version_parse_and_verify();
     test_host_entry();
     test_frame_bounds();

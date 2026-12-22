@@ -42,7 +42,8 @@ def main():
     out = args.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
     lib = args.trjitt_lib.resolve(strict=True)
-    env = dict(os.environ, TRJITT_LIB=str(lib), SBPF_JIT_BACKEND="agave", FD_LOG_PATH="")
+    env = dict(os.environ, TRJITT_LIB=str(lib), SBPF_JIT_BACKEND="agave", TRJITT_STATS="1",
+               FD_LOG_PATH="")
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(lib.parent), env.get("LD_LIBRARY_PATH"))))
     env.pop("TRJITT_THREADS", None)
     multi = ["taskset", "-c", args.cpus]

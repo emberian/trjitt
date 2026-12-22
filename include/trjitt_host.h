@@ -184,7 +184,8 @@ typedef struct TrjittHostCtx {
     /* Written by `trjitt_host_enable_region_mem`; zero until then. */
     trjitt_host_syscall_cb_t host_callback;
     uint64_t        mem_base_cost, mem_bytes_per_unit, mem_base_len;
-    uint32_t        mem_hint[4];
+    uint32_t        mem_hint[3];
+    uint32_t        mem_max_len;    /* longer memory calls go to `host_callback`; the host may lower it */
 } TrjittHostCtx;
 
 static inline void *trjitt_host_ctx_data(const TrjittNativeCtx *ctx) {
@@ -208,8 +209,15 @@ int trjitt_host_enable_inline_mem_ctx(TrjittHostCtx *h);
  * without frame gaps, `rodata_vaddr` set to where the program sees its read-only data (0 for v3),
  * and a host that needs no notice of these calls. Leave it off when tracing or replaying recorded
  * effects. The table may change between calls. Returns 1 on success, 0 on a missing callback or
- * unusable costs. To disable, move `host_callback` back. */
+ * unusable costs. To disable, move `host_callback` back.
+ *
+ * Every call sets `mem_max_len` to its maximum. A host that has confirmed only part of its own
+ * price list may lower it afterwards; the base charge covers lengths up to `mem_base_len`. */
 int trjitt_host_enable_region_mem(TrjittHostCtx *h, uint64_t base_cost, uint64_t bytes_per_unit);
+
+/* `sizeof(TrjittHostCtx)`, for hosts that declare the struct in another language and load the
+ * library at run time. */
+uint64_t trjitt_host_embed_ctx_size(void);
 
 /* Optional one-call hint for a successful, ordinary syscall. Call only if
  * all guest mappings (including backing addresses, lengths and permissions)

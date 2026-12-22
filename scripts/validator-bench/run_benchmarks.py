@@ -42,6 +42,7 @@ def wrap_cmd(cmd: list[str], cpu: str | None) -> list[str]:
 def run_process(cmd: list[str], env_overrides: dict[str, str], log_path: Path) -> list[str]:
     env = os.environ.copy()
     env.update(env_overrides)
+    env["TRJITT_STATS"] = "1"  # the benches check which engine ran, and print how often
     print(f">>> {' '.join(cmd)}  (env={env_overrides})", flush=True)
     proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
     log_path.write_text(proc.stdout + ("\n--- STDERR ---\n" + proc.stderr if proc.stderr else ""))

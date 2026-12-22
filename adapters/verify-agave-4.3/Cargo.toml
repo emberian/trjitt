@@ -18,3 +18,6 @@ solana-transaction = "4.1.5"
 
 [patch.crates-io]
 solana-sbpf = { path = "../agave-4.3-sbpf-0.23" }
+
+# Stands alone inside any directory tree, whatever workspace encloses it.
+[workspace]

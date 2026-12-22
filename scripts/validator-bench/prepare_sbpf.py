@@ -158,7 +158,7 @@ impl JitProgram {
                 crate::trjitt_jit::record_agave_invoke();
                 p.invoke(config, vm, registers);
             }
-            Self::Trjitt(p) => p.invoke(executable, vm, registers, call_frames),
+            Self::Trjitt(p) => p.invoke(executable, vm, call_frames),
         }
     }
 

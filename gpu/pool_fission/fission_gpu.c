@@ -144,7 +144,7 @@ static uint32_t check_shape(const Shape *sh, uint32_t *max_end, uint32_t *max_ou
         const TrjittFissionOp *o = &sh->ops[i];
         const uint32_t r = base + i, opnd[4] = { o->a, o->b, o->c, o->d };
         if (o->op == TRJITT_FX_CALLF || o->op == TRJITT_FX_CALLOUT) { flags = 2U; break; }
-        if (o->op >= TRJITT_FX_OP_COUNT || o->op == TRJITT_FX_CONST || o->op == TRJITT_FX_OUT) { flags = 0U; break; }
+        if (o->op >= TRJITT_FX_RANGE || o->op == TRJITT_FX_CONST || o->op == TRJITT_FX_OUT) { flags = 0U; break; }
         if ((o->op == TRJITT_FX_PART) != (parts != 0U)) { flags = 0U; break; }
         if (parts) { parts--; continue; }
         for (int k = 0; k < op_reads(o->op); k++) if (opnd[k] >= r || !defd[opnd[k]]) flags = 0U;

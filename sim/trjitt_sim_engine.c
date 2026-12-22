@@ -447,6 +447,10 @@ TRJITT_SIM_API void trjitt_sim_program_release(TrjittSimProgram *p) {
     if (p && __atomic_sub_fetch(&p->refs, 1U, __ATOMIC_ACQ_REL) == 0U) sim_program_destroy(p);
 }
 
+TRJITT_SIM_API void trjitt_sim_program_retain(TrjittSimProgram *p) {
+    if (p) __atomic_fetch_add(&p->refs, 1U, __ATOMIC_RELAXED);
+}
+
 static inline TrjittSimProgram *sim_program_retain(TrjittSimProgram *p) {
     __atomic_fetch_add(&p->refs, 1U, __ATOMIC_RELAXED);
     return p;

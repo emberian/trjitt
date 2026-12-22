@@ -25,8 +25,10 @@
 
 static inline __attribute__((always_inline)) int64_t fx_tape_step(const FxTapeX *t, void *mem, const uint64_t *params, uint64_t *out, uint64_t *v, uint32_t *where) {
     uint64_t *const r = v + t->n_params + t->n_consts;
-    struct { uint32_t at, w; uint64_t val; } st[64];
+    struct { uint8_t *at; uint32_t w; uint64_t val; } st[FX_MAX_STORES];
     uint32_t n_st = 0U;
+    uint8_t *const *const slots = (uint8_t *const *)mem;
+    #define PLACE(o_) ((t->kind == FX_TAPE_PATH) ? slots[(o_)->imm >> 24] + ((o_)->imm & 0xFFFFFFU) : (uint8_t *)mem + (o_)->imm)
     __uint128_t acca = 0, accb = 0;
     if (t->n_params) memcpy(v, params, (size_t)t->n_params * 8U);
     if (t->n_consts) memcpy(v + t->n_params, t->consts, (size_t)t->n_consts * 8U);
@@ -37,6 +39,7 @@ static inline __attribute__((always_inline)) int64_t fx_tape_step(const FxTapeX 
         switch (o->op) {
             case TRJITT_FX_LOAD:
                 if (t->kind == FX_TAPE_POST) r[i] = ((const uint64_t *)mem)[o->d];
+                else if (t->kind == FX_TAPE_PATH) { uint64_t x = 0ULL; memcpy(&x, PLACE(o), o->aux); r[i] = x; }
                 else { uint64_t x = 0ULL; memcpy(&x, (const uint8_t *)mem + o->imm, o->aux); r[i] = x; out[o->d] = x; }
                 break;
             case TRJITT_FX_ADD: r[i] = v[o->a] + v[o->b]; break;
@@ -51,7 +54,10 @@ static inline __attribute__((always_inline)) int64_t fx_tape_step(const FxTapeX 
             case TRJITT_FX_LTU: r[i] = v[o->a] < v[o->b]; break;
             case TRJITT_FX_LEU: r[i] = v[o->a] <= v[o->b]; break;
             case TRJITT_FX_GUARD: if ((v[o->a] != 0ULL) != (o->aux != 0U)) { *where = i; return 0; } break;
-            case TRJITT_FX_STORE: st[n_st].at = o->imm; st[n_st].w = o->aux; st[n_st].val = v[o->a]; n_st++; break;
+            case TRJITT_FX_RANGE: if (v[o->a] - v[o->b] > v[o->c]) { *where = i; return 0; } r[i] = v[o->a]; break;
+            case TRJITT_FX_LOADX: { uint64_t x = 0ULL; memcpy(&x, PLACE(o) + (int64_t)v[o->b], o->aux); r[i] = x; break; }
+            case TRJITT_FX_STORE: st[n_st].at = PLACE(o); st[n_st].w = o->aux; st[n_st].val = v[o->a]; n_st++; break;
+            case TRJITT_FX_STOREX: st[n_st].at = PLACE(o) + (int64_t)v[o->b]; st[n_st].w = o->aux; st[n_st].val = v[o->a]; n_st++; break;
             case TRJITT_FX_OUT: out[o->imm] = v[o->a]; break;
             case TRJITT_FX_UDIVMOD128:
                 if ((v[o->c] | v[o->d]) == 0ULL) { *where = i; return 0; }
@@ -83,7 +89,8 @@ static inline __attribute__((always_inline)) int64_t fx_tape_step(const FxTapeX 
             default: r[i] = fx_eval_op(o->op, v[o->a], fx_op_is_binary(o->op) ? v[o->b] : 0ULL); break;
         }
     }
-    for (uint32_t k = 0U; k < n_st; k++) memcpy((uint8_t *)mem + st[k].at, &st[k].val, st[k].w);
+    #undef PLACE
+    for (uint32_t k = 0U; k < n_st; k++) memcpy(st[k].at, &st[k].val, st[k].w);
     return 1;
 }
 int64_t fx_tape_run(const FxTapeX *t, void *mem, const uint64_t *params, uint64_t *out, uint64_t *v) {
@@ -402,6 +409,9 @@ static int g_operands(const FxTapeX *t, const TrjittFissionOp *o, uint32_t u[24]
         case TRJITT_FX_LOAD: case TRJITT_FX_NOP: case TRJITT_FX_PART: case TRJITT_FX_CALLOUT:
         case TRJITT_FX_ACCZ: case TRJITT_FX_ACCEQ: return 0;
         case TRJITT_FX_UDIVMOD128: u[n++] = o->a; u[n++] = o->b; u[n++] = o->c; u[n++] = o->d; return n;
+        case TRJITT_FX_RANGE: u[n++] = o->a; u[n++] = o->b; u[n++] = o->c; return n;
+        case TRJITT_FX_LOADX: u[n++] = o->b; return n;
+        case TRJITT_FX_STOREX: u[n++] = o->a; u[n++] = o->b; return n;
         case TRJITT_FX_CALLF: {
             const FxTapeCall *c = &t->calls[o->imm];
             for (uint32_t j = 0U; j < 5U; j++) u[n++] = c->reg[j];
@@ -413,6 +423,15 @@ static int g_operands(const FxTapeX *t, const TrjittFissionOp *o, uint32_t u[24]
     u[n++] = o->a;
     if (fx_op_is_binary(o->op)) u[n++] = o->b;
     return n;
+}
+
+/* Memory operand of a LOAD, STORE, LOADX or STOREX; clobbers `tmp` where the address takes work. */
+static FxX g_place(FxGen *g, const TrjittFissionOp *o, uint8_t tmp) {
+    const int moves = (o->op == TRJITT_FX_LOADX || o->op == TRJITT_FX_STOREX);
+    if (g->t->kind != FX_TAPE_PATH) return x_mem(RDI, (int32_t)o->imm);
+    a_mov(&g->a, tmp, x_mem(RDI, (int32_t)((o->imm >> 24) * 8U)));
+    if (moves) { const FxX x = g_x(g, o->b); if (x.kind == X_IMM) { g->a.bad = 1; return x; } a_op(&g->a, 0, 1, 0, 0, 0x03U, tmp, x); }
+    return x_mem(tmp, (int32_t)(o->imm & 0xFFFFFFU));
 }
 
 static void g_op(FxGen *g, uint32_t i) {
@@ -432,13 +451,35 @@ static void g_op(FxGen *g, uint32_t i) {
                 g_bind(g, self, d);
                 return;
             }
+            if (dead && t->kind == FX_TAPE_PATH) return;
             const uint8_t d = dead ? RAX : g_take(g, 0U);
-            const FxX m = x_mem(RDI, (int32_t)o->imm);
+            const FxX m = g_place(g, o, RAX);
             if (o->aux == 8U) a_mov(a, d, m);
             else if (o->aux == 4U) a_mov32(a, d, m);
             else a_op(a, 0, 0, 0, 1, o->aux == 2U ? 0xB7U : 0xB6U, d, m);
-            a_store(a, x_mem(R8, (int32_t)(o->d * 8U)), d);
+            if (t->kind != FX_TAPE_PATH) a_store(a, x_mem(R8, (int32_t)(o->d * 8U)), d);
             if (!dead) g_bind(g, self, d);
+            return;
+        }
+        case TRJITT_FX_LOADX: {
+            if (dead) { g_used(g, o->b); return; }
+            const FxX m = g_place(g, o, RAX);
+            g_used(g, o->b);
+            const uint8_t d = g_take(g, 0U);
+            if (o->aux == 8U) a_mov(a, d, m);
+            else if (o->aux == 4U) a_mov32(a, d, m);
+            else a_op(a, 0, 0, 0, 1, o->aux == 2U ? 0xB7U : 0xB6U, d, m);
+            g_bind(g, self, d);
+            return;
+        }
+        case TRJITT_FX_RANGE: {
+            a_mov(a, RAX, g_x(g, o->a));
+            if (!(g_const(g, o->b) && g_cval(g, o->b) == 0ULL)) a_alu(a, 1, X_SUB, RAX, g_x(g, o->b), RCX);
+            a_alu(a, 1, X_CMP, RAX, g_x(g, o->c), RCX);
+            g_fail(g, CC_A);
+            g_used(g, o->b); g_used(g, o->c);
+            if (dead) { g_used(g, o->a); return; }
+            (void)g_dst_from(g, self, o->a, UINT32_MAX);
             return;
         }
 
@@ -450,10 +491,11 @@ static void g_op(FxGen *g, uint32_t i) {
             g_used(g, o->a);
             return;
         }
-        case TRJITT_FX_STORE: case TRJITT_FX_OUT: {
+        case TRJITT_FX_STORE: case TRJITT_FX_STOREX: case TRJITT_FX_OUT: {
+            const int st = (o->op != TRJITT_FX_OUT);
+            const FxX m = st ? g_place(g, o, RCX) : x_mem(R8, (int32_t)(o->imm * 8U));
+            if (o->op == TRJITT_FX_STOREX) g_used(g, o->b);
             FxX x = g_x(g, o->a);
-            const int st = (o->op == TRJITT_FX_STORE);
-            const FxX m = st ? x_mem(RDI, (int32_t)o->imm) : x_mem(R8, (int32_t)(o->imm * 8U));
             const uint32_t w = st ? o->aux : 8U;
             if (x.kind == X_IMM && x_s32(x.c) && w == 8U) { a_op(a, 0, 1, 0, 0, 0xC7U, 0U, m); a_32(a, (uint32_t)x.c); return; }
             if (x.kind != X_REG) { a_mov(a, RAX, x); x = x_reg(RAX); }
@@ -791,7 +833,7 @@ FxTapeFn fx_jit_tape(FxCode *c, const FxTapeX *t) {
     int stored = 0;
     for (uint32_t i = 0U; i < t->n_ops; i++) {
         const TrjittFissionOp *o = &t->ops[i];
-        if (o->op == TRJITT_FX_STORE) stored = 1;
+        if (o->op == TRJITT_FX_STORE || o->op == TRJITT_FX_STOREX) stored = 1;
         else if (stored && o->op != TRJITT_FX_NOP) goto done;
         const int n = g_operands(t, o, u);
         for (int j = 0; j < n; j++) g.use_end[u[j]]++;
@@ -1000,6 +1042,7 @@ static void cl_goto(Cl *c, uint32_t bi, uint32_t cur, int cc) {
     c->fix[c->nfix].from = (cc >= 0) ? a_jcc(&c->a, cc) : a_jmp(&c->a);
     c->fix[c->nfix++].to = bi;
 }
+static void cl_bail(Cl *c) { if (c->nbail < CL_BLOCKS * 8U) c->bail[c->nbail++] = a_jmp(&c->a); else c->bad = 1; }
 static void cl_bail_on(Cl *c, int cc) { if (c->nbail < CL_BLOCKS * 8U) c->bail[c->nbail++] = a_jcc(&c->a, cc); else c->bad = 1; }
 
 static void cl_emit_alu(Cl *c, const ClState *s, const TrjittSimdInsn *q) {
@@ -1046,6 +1089,11 @@ static void cl_emit_alu(Cl *c, const ClState *s, const TrjittSimdInsn *q) {
         default: c->bad = 1; return;
     }
     if (!w && sext) a_op(a, 0, 1, 0, 0, 0x63U, d, x_reg(d));
+}
+
+static int cl_can_store(Cl *c, const ClState *s, const TrjittSimdInsn *q) {
+    const ClMem m = cl_mem(c, s, q->dst, q->off, q->subop, 1);
+    return m.kind == CM_CELL || m.kind == CM_OUT;
 }
 
 static void cl_run(Cl *c, uint32_t bi, int emit) {
@@ -1138,7 +1186,8 @@ static void cl_run(Cl *c, uint32_t bi, int emit) {
                 break;
             }
             if (emit) {
-                if (s->wrote != ((1U << c->k->n_out) - 1U)) { c->bad = 1; return; }
+                /* a way out that leaves an output alone is not what was recorded: the interpreter says what to make of it */
+                if (s->wrote != ((1U << c->k->n_out) - 1U)) { cl_bail(c); break; }
                 a_store(a, x_mem(RDI, (int32_t)offsetof(FxCallBlk, r0)), CL_REG[0]);
                 a_mov(a, RAX, x_reg(CL_STEPS));
                 size_t f;
@@ -1146,6 +1195,14 @@ static void cl_run(Cl *c, uint32_t bi, int emit) {
                 const uint32_t frame = ((CL_CELLS * 8U + 32U * 8U + 15U) & ~15U) + 8U;
                 if (!a->bad) memcpy(a->p + f - 4U, &frame, 4U);
             }
+            break;
+        }
+        /* What this cannot do may stand in a branch that is never taken (a panic): the run that gets here
+         * is given up, and the interpreter has it from the start. */
+        if (q->kind == SIMD_OP_CALL_SYS || q->kind == SIMD_OP_CALL_REG || q->kind == SIMD_OP_INVALID || q->kind == SIMD_OP_LDDW_HI ||
+            (q->kind == SIMD_OP_LDX && cl_mem(c, s, q->src, q->off, q->subop, 0).kind == CM_NONE) ||
+            ((q->kind == SIMD_OP_STX || q->kind == SIMD_OP_ST_IMM) && !cl_can_store(c, s, q))) {
+            if (emit) cl_bail(c);
             break;
         }
         if (emit) {
@@ -1208,7 +1265,7 @@ static void cl_run(Cl *c, uint32_t bi, int emit) {
                 }
                 default: c->bad = 1; return;
             }
-        } else if (q->kind == SIMD_OP_CALL_SYS || q->kind == SIMD_OP_CALL_REG || q->kind == SIMD_OP_INVALID || q->kind == SIMD_OP_LDDW_HI) { c->bad = 1; return; }
+        }
         cl_flow(c, s, q);
         if (s->known[10] == 0U) { c->bad = 1; return; }
         pc += (q->kind == SIMD_OP_LDDW) ? 2U : 1U;

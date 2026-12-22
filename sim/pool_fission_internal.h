@@ -43,6 +43,7 @@ typedef struct FxSink {
     uint8_t  width;             /* 1..8 */
     uint8_t  shift;             /* the bytes stored are `value >> (8 * shift)` */
     uint16_t pad;
+    uint32_t win;               /* the RANGE node of the window it lies in (0: it stays where it was recorded) */
     FxOpnd   v;
 } FxSink;
 
@@ -99,6 +100,7 @@ typedef struct FxRawPath {
     const TrjittSimResult *res; /* post images of the requested accounts */
     /* statistics */
     uint64_t        insns, tainted_insns, native_frames, sliced_frames;
+    uint32_t        n_win;
 } FxRawPath;
 
 typedef struct FxSlicer FxSlicer;
@@ -124,6 +126,17 @@ void      fx_slicer_set_intrinsics(FxSlicer *s, const struct TrjittFissionIntrin
 /* Bytes a program-address query (`FxPda`) of the path answers with: a LOAD node with
  * `a == FX_PDA_ACCT` reads at `x & 63` of answer `x >> 6` (the address, then the bump at 32). */
 #define FX_PDA_ACCT   126U
+/* The clock as system calls give it (`TrjittSimClock`), where it is not a constant of the path. */
+#define FX_CLOCK_ACCT 125U
+
+/* A path that is kept (`TrjittPathStore`) may reach a shared account at an address it computes, like
+ * the next entry of a ring. The bytes it reaches through one such address are a *window*: they lie
+ * where they were recorded plus `D`, what the address differs by. Its RANGE node computes D (`a`
+ * less the recorded value `imm`) and is a guard as well: D has to be between `lo` and `lo + span`,
+ * which keeps the window inside the account and off every byte the path reaches at a fixed place.
+ * A LOAD in a window has the RANGE node as `b`. */
+#define FX_RANGE_VAL(lo, span) ((uint64_t)(uint32_t)(lo) | ((uint64_t)(uint32_t)(span) << 32))
+#define FX_MAX_WIN 48U
 
 /* What else of a transaction is a parameter. A family is a set of transactions of one structure;
  * what differs between its members is symbolic while one of them is sliced: the address of an
@@ -194,6 +207,9 @@ int          fx_pda_solve(FxPdaSolver *z, FxPdaJob *jobs, size_t n);     /* 0, o
 void      fx_slicer_set_summarize(FxSlicer *s, uint32_t guards);
 /* Guard that accounts whose lamports a path changes end with the snapshot's rent-exempt minimum. */
 void      fx_slicer_set_rent(FxSlicer *s, int on);
+/* Record for any later state, not for one batch: the clock is a value, and so are addresses in
+ * windows. Every account that is not a program has to be in the hot set. */
+void      fx_slicer_set_keep(FxSlicer *s, int on);
 
 /* Re-run a recorded call on actual arguments. Returns the instructions it executed (what it
  * costs in compute units) with the results, or -1 when the run leaves what was recorded (another
@@ -291,6 +307,13 @@ typedef struct FxTapeCall {
 
 #define FX_TAPE_REDUCE 0U       /* LOAD reads `aux` bytes at `imm` of `mem` and leaves them at `out[d]`; STOREs go to `mem` */
 #define FX_TAPE_POST   1U       /* LOAD reads word `d` of `mem`; OUT writes word `imm` of `out` */
+#define FX_TAPE_PATH   2U       /* a whole path: `mem` is a table of addresses, LOAD and STORE name an entry in the
+                                   upper byte of `imm` and an offset from it in the rest; OUT as above */
+#define FX_AT(slot, off) (((uint32_t)(slot) << 24) | (uint32_t)(off))
+#define FX_SLOT_KEYS   126U     /* entries after the accounts': the message's addresses, the clock, */
+#define FX_SLOT_CLOCK  127U
+#define FX_SLOT_IX     128U     /* and the data of each instruction */
+#define FX_MAX_STORES  2048U    /* per tape */
 
 /* Runs a tape. Returns 1 when every guard held (its STOREs are applied), else 0 (none is). */
 typedef int64_t (*FxTapeFn)(void *mem, const uint64_t *params, uint64_t *out);

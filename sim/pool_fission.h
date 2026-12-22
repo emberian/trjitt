@@ -96,6 +96,10 @@ enum {
     /* two operands: eight bytes each compared as `memcmp` does, low byte first: 0 when equal, else
      * the difference of the first two bytes that differ (sign-extended) */
     TRJITT_FX_CMP8,
+    /* Accesses at a computed place; in kept paths only (`TrjittPathStore`), never in a batch's shapes.
+     * RANGE: a, when it lies between b and b + c (as unsigned distance), else the path does not hold.
+     * LOADX, STOREX: LOAD and STORE at `imm` plus a RANGE's value (operand b). */
+    TRJITT_FX_RANGE, TRJITT_FX_LOADX, TRJITT_FX_STOREX,
     TRJITT_FX_OP_COUNT
 };
 
@@ -362,6 +366,87 @@ typedef struct TrjittFissionCallee {
 uint32_t trjitt_fission_callees(const TrjittFissionBatch *b, TrjittFissionCallee *out, uint32_t cap);
 /* `trjitt_fission_certify_intrinsic` for callee `i` of that list, on the program the batch ran. */
 int64_t  trjitt_fission_certify_callee(const TrjittFissionBatch *b, uint32_t i, uint32_t kind, uint64_t vectors);
+
+/* ---- paths that are kept ------------------------------------------------------------------------
+ *
+ * A batch folds its paths against the bytes nothing in it writes, so what it recorded ends with it.
+ * A path store keeps paths for good. All that can differ between two transactions of one *structure*
+ * is an input of the path, read when it runs: every byte and the lamports of every account that is
+ * not a program, the addresses, the instruction data and the clock. A path whose guards hold gives
+ * the outcome of executing the transaction, in whatever block that is.
+ *
+ * Two transactions have one structure when they have the same header, the same instructions over
+ * the same positions with data of the same lengths (and the same ComputeBudget requests), the same
+ * programs, and at every other position accounts of the same owner, length and flags.
+ *
+ * An account may be reached at a place the path computes, like the next entry of a ring buffer: the
+ * bytes move with the index, under guards that keep them inside the account and apart from all else
+ * the path touches.
+ *
+ * Not recorded: transactions that resize, create or close an account or derive an address from
+ * anything that can vary, and what a batch cannot record either.
+ *
+ * Rent, the epoch schedule, the last restart slot and the options are taken to stay as they are for
+ * the life of the store. No address may be named twice by a transaction.
+ *
+ * One thread may record (`trjitt_path_record`, `_try`, `_publish`) while another runs transactions
+ * (`trjitt_path_run`); any may drop a path. What is recorded is used only once it is published, so that
+ * the caller can hold it against an execution of its own first. */
+typedef struct TrjittPathStore TrjittPathStore;
+
+typedef struct TrjittPathAccount {
+    uint8_t          *mem;          /* the lamports (8 bytes), then the data: read, and written by a path that holds */
+    const uint8_t    *owner;        /* 32 bytes; of an account that is not there: all zero */
+    uint64_t          data_len;
+    TrjittSimProgram *program;      /* of an account that is a program the engine can run, else NULL */
+    uint8_t           executable;
+    uint8_t           pad[7];
+} TrjittPathAccount;
+
+typedef struct TrjittPathOutcome {
+    TrjittSimErr err;
+    uint32_t     path;              /* its number: from 0, never used again */
+    uint32_t     tag;               /* the caller's, given when it was published */
+    uint32_t     pad;
+    uint64_t     units_consumed, fee_lamports;
+    uint64_t     wrote[2];          /* accounts it may have changed, by position */
+} TrjittPathOutcome;
+
+typedef struct TrjittPathStats {
+    uint64_t n_structures, n_paths, n_native;
+    uint64_t n_run, n_held, n_tried;            /* transactions looked up, of those on a path, tapes run for them */
+    uint64_t n_recorded, n_published, n_given_up, n_dropped, record_ns;
+    uint64_t ops;                               /* operations in the tapes of all paths */
+    uint64_t windows;
+} TrjittPathStats;
+
+#define TRJITT_PATH_BAIL_ADDRESS 100U   /* it derives an address from what can vary */
+#define TRJITT_PATH_BAIL_KNOWN   101U   /* it recorded a path the store has, and which did not hold */
+#define TRJITT_PATH_BAIL_FULL    102U   /* the store has no room: start another */
+
+/* `sim`: fee and compute-unit settings, as in `TrjittFissionOptions`. */
+TrjittPathStore *trjitt_path_store_new(const TrjittSimOptions *sim, uint32_t keep_rent_exempt, uint32_t max_paths);
+void             trjitt_path_store_free(TrjittPathStore *s);
+
+/* Run `tx` on `accts` (one per address, in order) by a recorded path. 1 when one held: the accounts
+ * are as executing it leaves them. 0 when none did: nothing was changed. */
+int  trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts,
+                     const TrjittSimClock *clock, TrjittPathOutcome *out);
+
+/* Record the path `tx` takes on `snap`, which holds `accts` as they are, their programs and the
+ * clock. Returns the path's number, or the negated reason (TRJITT_FISSION_BAIL_* or
+ * TRJITT_PATH_BAIL_*) for which there is none. Nothing is changed. */
+int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, const TrjittSimTx *tx,
+                           const TrjittPathAccount *accts);
+/* `trjitt_path_run` with that one path, published or not. `tx` is of the structure it was recorded from. */
+int  trjitt_path_try(TrjittPathStore *s, uint32_t path, const TrjittSimTx *tx, const TrjittPathAccount *accts,
+                     const TrjittSimClock *clock, TrjittPathOutcome *out);
+/* From here on `trjitt_path_run` uses it. */
+void trjitt_path_publish(TrjittPathStore *s, uint32_t path, uint32_t tag);
+void trjitt_path_drop(TrjittPathStore *s, uint32_t path);
+void trjitt_path_stats(TrjittPathStore *s, TrjittPathStats *out);
+/* Like `trjitt_fission_abi`, for what is declared here. */
+uint64_t trjitt_path_abi(void);
 
 /* Print a shape's tape. */
 void trjitt_fission_dump_shape(const TrjittFissionBatch *b, uint32_t i, void *file);

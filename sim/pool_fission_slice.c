@@ -179,7 +179,21 @@ typedef struct FxAcct {
     uint64_t epoch;
     int32_t  hot;
     uint32_t sym;           /* some part of it is a parameter */
+    /* who has touched a byte of the data (keep mode): 0 nobody, 1 an access at a fixed place, 2 + w window w */
+    uint8_t *own;
+    uint32_t own_cap, own_lo, own_hi;   /* bytes outside [own_lo, own_hi) are 0 */
+    uint32_t fix_lo, fix_hi;            /* extent of the 1s */
 } FxAcct;
+
+/* Bytes of an account's data reached through one computed address (`FX_MAX_WIN`). */
+typedef struct FxWin {
+    uint32_t acct;          /* index in the transaction */
+    uint32_t root;          /* node: the address but for a constant */
+    uint32_t range;         /* its RANGE node */
+    uint32_t lo, hi;        /* extent of what it reached, as recorded */
+    uint32_t like;          /* window + 1 that it was found to move with */
+    uint8_t  wrote, pinned; /* pinned: guards keep it where it was recorded */
+} FxWin;
 
 /* An address as the engine sees it: bytes and where they come from. */
 typedef struct FxKey { uint32_t e[32]; uint8_t b[32]; } FxKey;
@@ -276,6 +290,10 @@ struct FxSlicer {
     FxIdent  *ident;  uint32_t n_ident;
     uint8_t   touched[TRJITT_SIM_MAX_TX_ACCOUNTS], lam_ident[TRJITT_SIM_MAX_TX_ACCOUNTS];
     FxKey     signer[16];
+    int       keep;
+    FxWin     win[FX_MAX_WIN]; uint32_t n_win;
+    /* guest ranges the instruction or syscall at hand reaches through a window */
+    struct { uint64_t va, len; uint32_t w; } through[2]; uint32_t n_through;
     TrjittSimResult res;
 };
 
@@ -350,7 +368,15 @@ static void fx_guard_cmp(FxSlicer *S, uint8_t op, FxOpnd a, FxOpnd b) {
     fx_guard(S, n, (uint32_t)S->nodes[n].val);
 }
 
+/* The window byte `off` of an account belongs to, + 1; 0 when it stays where it is. */
+static inline uint32_t fx_win_of(const FxSlicer *S, uint32_t acct, uint32_t off) {
+    if (!S->n_win || acct >= FX_CLOCK_ACCT) return 0U;
+    const FxAcct *fa = &S->acct[acct];
+    return (off >= fa->own_lo && off < fa->own_hi && fa->own[off] >= 2U) ? fa->own[off] - 1U : 0U;
+}
+
 static uint32_t fx_load_node(FxSlicer *S, uint32_t hot, uint32_t off, uint32_t w, uint64_t val) {
+    const uint32_t wi = fx_win_of(S, hot, off), range = wi ? S->win[wi - 1U].range : 0U;
     uint32_t h = (hot * 0x9E3779B1U ^ off * 0x85EBCA77U ^ w) & 4095U;
     for (uint32_t probe = 0U; probe < 8U; probe++, h = (h + 1U) & 4095U) {
         uint32_t id = S->memo[h];
@@ -360,11 +386,11 @@ static uint32_t fx_load_node(FxSlicer *S, uint32_t hot, uint32_t off, uint32_t w
             continue;
         }
         uint32_t nid = fx_node(S, TRJITT_FX_LOAD, (uint8_t)w, fx_c(0), fx_c(0), off, val);
-        if (nid != FX_POISON) { S->nodes[nid].a = hot; S->memo[h] = nid; }
+        if (nid != FX_POISON) { S->nodes[nid].a = hot; S->nodes[nid].b = range; S->memo[h] = nid; }
         return nid;
     }
     uint32_t nid = fx_node(S, TRJITT_FX_LOAD, (uint8_t)w, fx_c(0), fx_c(0), off, val);
-    if (nid != FX_POISON) S->nodes[nid].a = hot;
+    if (nid != FX_POISON) { S->nodes[nid].a = hot; S->nodes[nid].b = range; }
     return nid;
 }
 
@@ -441,7 +467,7 @@ static uint32_t fx_entries_node(FxSlicer *S, const uint32_t *e, uint32_t w, uint
         uint32_t piece = 0U, m = 1U;
         if (SH_IS_SRC(e[k])) {
             uint32_t hot = SH_SRC_HOT(e[k]), off = SH_SRC_OFF(e[k]);
-            while (k + m < w && e[k + m] == SH_SRC(hot, off + m)) m++;
+            while (k + m < w && e[k + m] == SH_SRC(hot, off + m) && fx_win_of(S, hot, off + m) == fx_win_of(S, hot, off)) m++;
             m = (m >= 8U) ? 8U : (m >= 4U) ? 4U : (m >= 2U) ? 2U : 1U;
             const uint64_t pv = (val >> (8U * k)) & ((m == 8U) ? UINT64_MAX : ((1ULL << (8U * m)) - 1ULL));
             piece = fx_load_node(S, hot, fx_off_to_x(off), m, pv);
@@ -688,6 +714,7 @@ static uint64_t fx_peek64(const FxFrame *F, uint64_t va) { uint8_t b[8]; fx_peek
 
 static FxAcct *fx_acct(FxSlicer *S, const TrjittSimFrameInfo *fi, uint32_t i);
 static void fx_conc_slices(FxSlicer *S, FxFrame *F, uint64_t arr, uint64_t cnt);
+static void fx_cand_impure(FxSlicer *S);
 
 /* The shadow holding guest byte `va` and its offset there; NULL when the byte has none. `*seg`
  * is how many bytes from `va` share that answer. */
@@ -751,6 +778,173 @@ static FxShadow *fx_resolve(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t *off,
     return NULL;
 }
 
+/* ---- accesses at computed places (keep mode) ------------------------------------------------------- */
+
+/* Are two nodes the same expression? */
+static int fx_same(const FxSlicer *S, uint32_t x, uint32_t y, uint32_t depth) {
+    if (x == y) return 1;
+    if (!x || !y || depth > 24U) return 0;
+    const FxNode *a = &S->nodes[x], *b = &S->nodes[y];
+    if (a->op != b->op || a->aux != b->aux || a->x != b->x || a->fl != b->fl || a->imm != b->imm || a->val != b->val) return 0;
+    if (a->op == TRJITT_FX_LOAD) return a->a == b->a && a->b == b->b;
+    if (a->op == TRJITT_FX_CALLF || a->op == TRJITT_FX_ACCEQ || a->op == TRJITT_FX_RANGE) return 0;
+    if (a->op == TRJITT_FX_CALLOUT) return a->a == b->a;
+    return fx_same(S, a->a, b->a, depth + 1U) && fx_same(S, a->b, b->b, depth + 1U);
+}
+
+/* From here on window `w` is where it was recorded. */
+static void fx_win_pin(FxSlicer *S, uint32_t w) {
+    FxWin *q = &S->win[w];
+    if (q->pinned) return;
+    q->pinned = 1U;
+    fx_guard_cmp(S, TRJITT_FX_EQ, fx_n(S, q->root), fx_c(S->nodes[q->root].val));
+    if (fx_debug) fprintf(stderr, "fission: window %u of account %u is fixed at %u\n", w, q->acct, q->lo);
+}
+
+static uint32_t fx_win_rep(const FxSlicer *S, uint32_t w) { while (S->win[w].like) w = S->win[w].like - 1U; return w; }
+
+/* Two windows reached the same byte: they move together in every run that takes the path. */
+static void fx_win_tie(FxSlicer *S, uint32_t v, uint32_t w) {
+    v = fx_win_rep(S, v); w = fx_win_rep(S, w);
+    if (v == w || (S->win[v].pinned && S->win[w].pinned)) return;
+    const FxOpnd a = fx_n(S, S->win[v].root), b = fx_n(S, S->win[w].root);
+    fx_guard_cmp(S, TRJITT_FX_EQ, fx_n(S, fx_bin(S, TRJITT_FX_SUB, a, b)), fx_c(a.val - b.val));
+    if (v < w) S->win[w].like = v + 1U; else S->win[v].like = w + 1U;
+}
+
+/* `[off, off + len)` of account `a`'s data is accessed by `who` (1 or 2 + window). */
+static void fx_touch(FxSlicer *S, uint32_t a, uint32_t off, uint32_t len, uint32_t who) {
+    FxAcct *fa = &S->acct[a];
+    if (fa->hot < 0 || len == 0U || off >= fa->data.src_len) return;
+    if (len > fa->data.src_len - off) len = fa->data.src_len - off;
+    if (fa->own_cap < fa->data.src_len) {
+        uint8_t *p = (uint8_t *)realloc(fa->own, fa->data.src_len);
+        if (!p) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); return; }
+        memset(p + fa->own_cap, 0, fa->data.src_len - fa->own_cap);
+        fa->own = p; fa->own_cap = fa->data.src_len;
+    }
+    for (uint32_t k = off; k < off + len; k++) {
+        const uint32_t was = fa->own[k];
+        if (was == who) continue;
+        if (was == 0U) { fa->own[k] = (uint8_t)who; continue; }
+        if (was == 1U) fx_win_pin(S, who - 2U);
+        else if (who == 1U) fx_win_pin(S, was - 2U);
+        else fx_win_tie(S, was - 2U, who - 2U);
+        while (k + 1U < off + len && fa->own[k + 1U] == was) k++;
+    }
+    if (off < fa->own_lo) fa->own_lo = off;
+    if (off + len > fa->own_hi) fa->own_hi = off + len;
+    if (who == 1U) {
+        if (off < fa->fix_lo) fa->fix_lo = off;
+        if (off + len > fa->fix_hi) fa->fix_hi = off + len;
+    } else {
+        FxWin *q = &S->win[who - 2U];
+        if (off < q->lo) q->lo = off;
+        if (off + len > q->hi) q->hi = off + len;
+    }
+}
+
+/* The frame's account whose data holds guest bytes `[va, va + len)`, or NULL. */
+static const TrjittSimFrameAcct *fx_data_acct(const FxFrame *F, uint64_t va, uint64_t len) {
+    const TrjittSimFrameInfo *fi = F->fi;
+    if (va < FX_MM_INPUT) return NULL;
+    uint32_t lo = 0U, hi = fi->n_accts;
+    while (lo < hi) { const uint32_t mid = lo + ((hi - lo) >> 1); if (fi->accts[mid].hdr_va <= va) lo = mid + 1U; else hi = mid; }
+    const TrjittSimFrameAcct *a = lo ? &fi->accts[lo - 1U] : NULL;
+    return (a && !a->is_dup && va >= a->data_va && va - a->data_va <= a->entry_len && len <= a->entry_len - (va - a->data_va)) ? a : NULL;
+}
+
+/* An access at guest address `va`, which node `n` computes (but for a constant): 1 when it goes
+ * through a window, 0 when the address has to be what it was. */
+static int fx_win_use(FxSlicer *S, FxFrame *F, uint32_t n, uint64_t va, uint64_t len, int write) {
+    if (!S->keep || n == FX_POISON || len == 0ULL) return 0;
+    const TrjittSimFrameAcct *a = fx_data_acct(F, va, len);
+    if (!a) return 0;
+    const uint32_t ai = a->tx_index;
+    (void)fx_acct(S, F->fi, (uint32_t)(a - F->fi->accts));
+    if (S->acct[ai].hot < 0 || (va - a->data_va) + len > S->acct[ai].data.src_len) return 0;
+    if (write && !(a->is_writable && a->owned && !a->executable)) return 0;
+    for (;;) {      /* the address but for a constant */
+        const FxNode *x = &S->nodes[n];
+        if (x->op == TRJITT_FX_ADD && (x->fl & FX_B_IMM) && x->a) n = x->a;
+        else if (x->op == TRJITT_FX_ADD && (x->fl & FX_A_IMM) && x->b) n = x->b;
+        else if (x->op == TRJITT_FX_SUB && (x->fl & FX_B_IMM) && x->a) n = x->a;
+        else break;
+    }
+    uint32_t w = 0U;
+    while (w < S->n_win && !(S->win[w].acct == ai && fx_same(S, S->win[w].root, n, 0U))) w++;
+    if (w == S->n_win) {
+        if (w == FX_MAX_WIN) return 0;
+        const uint32_t r = fx_node(S, TRJITT_FX_RANGE, 0U, fx_n(S, n), fx_c(0ULL), w, 0ULL);
+        if (r == FX_POISON) return 0;
+        S->nodes[r].imm = S->nodes[n].val;
+        S->win[w] = (FxWin){ .acct = ai, .root = n, .range = r, .lo = UINT32_MAX };
+        S->n_win++;
+    }
+    S->win[w].wrote |= (uint8_t)write;
+    if (S->n_cand > S->cand_lo) fx_cand_impure(S);
+    fx_touch(S, ai, (uint32_t)(va - a->data_va), (uint32_t)len, 2U + w);
+    if (S->n_through < 2U) { S->through[S->n_through].va = va; S->through[S->n_through].len = len; S->through[S->n_through++].w = w; }
+    return 1;
+}
+
+/* Guest bytes accessed at an address that is a constant of the path, unless the access goes through a window. */
+static void fx_fixed_use(FxSlicer *S, FxFrame *F, uint64_t va, uint64_t len) {
+    if (!S->keep || va + len <= FX_MM_INPUT || len == 0ULL) return;
+    for (uint32_t k = 0U; k < S->n_through; k++) if (va >= S->through[k].va && va + len <= S->through[k].va + S->through[k].len) return;
+    const TrjittSimFrameInfo *fi = F->fi;
+    uint32_t lo = 0U, hi = fi->n_accts;
+    while (lo < hi) { const uint32_t mid = lo + ((hi - lo) >> 1); if (fi->accts[mid].hdr_va <= va) lo = mid + 1U; else hi = mid; }
+    for (uint32_t i = lo ? lo - 1U : 0U; i < fi->n_accts && fi->accts[i].hdr_va < va + len; i++) {
+        const TrjittSimFrameAcct *a = &fi->accts[i];
+        if (a->is_dup) continue;
+        const uint64_t from = (va > a->data_va) ? va : a->data_va, to = (va + len < a->data_va + a->entry_len) ? va + len : a->data_va + a->entry_len;
+        if (from >= to) continue;
+        (void)fx_acct(S, fi, i);
+        fx_touch(S, a->tx_index, (uint32_t)(from - a->data_va), (uint32_t)(to - from), 1U);
+    }
+}
+
+/* The run is over: say how far each window may move, and that windows stay apart from each other
+ * where one of them is written. */
+static void fx_win_finish(FxSlicer *S) {
+    for (uint32_t w = 0U; w < S->n_win && !S->bail; w++) {
+        FxWin *q = &S->win[w];
+        const FxAcct *fa = &S->acct[q->acct];
+        if (q->lo >= q->hi) { q->lo = q->hi = 0U; S->nodes[q->range].val = FX_RANGE_VAL(0U, 0U); fx_win_pin(S, w); continue; }
+        uint32_t from = 0U, to = fa->data.src_len;
+        for (uint32_t k = q->lo; k < q->hi && !q->pinned; k++) if (fa->own[k] == 1U) fx_win_pin(S, w);
+        if (fa->fix_lo < fa->fix_hi) {
+            if (fa->fix_hi <= q->lo) from = fa->fix_hi;
+            else if (fa->fix_lo >= q->hi) to = fa->fix_lo;
+            else {
+                uint32_t k = q->lo;
+                while (k > fa->own_lo && fa->own[k - 1U] != 1U) k--;
+                from = (k > fa->own_lo) ? k : 0U;
+                k = q->hi;
+                while (k < fa->own_hi && fa->own[k] != 1U) k++;
+                if (k < fa->own_hi) to = k;
+            }
+        }
+        if (q->pinned) { from = q->lo; to = q->hi; }
+        S->nodes[q->range].val = FX_RANGE_VAL(from - q->lo, (to - q->hi) - (from - q->lo));
+        if (fx_debug) fprintf(stderr, "fission: window %u: account %u, bytes %u to %u, may lie in %u to %u%s%s\n", w, q->acct, q->lo, q->hi, from, to,
+                              q->wrote ? ", written" : "", q->pinned ? ", fixed" : "");
+        for (uint32_t v = 0U; v < w && !S->bail; v++) {
+            const FxWin *p = &S->win[v];
+            if (p->acct != q->acct || !(p->wrote | q->wrote) || (p->pinned && q->pinned) || fx_win_rep(S, v) == fx_win_rep(S, w) || p->lo >= p->hi) continue;
+            /* (q + Dq) - (p + Dp) - (length of p) is not in the last `length of p + length of q` below zero */
+            const FxOpnd a = fx_n(S, q->root), b = fx_n(S, p->root);
+            const uint64_t lp = p->hi - p->lo, lq = q->hi - q->lo;
+            const uint64_t k = ((uint64_t)q->lo - a.val) - ((uint64_t)p->lo - b.val) - lp;
+            const FxOpnd d = fx_n(S, fx_bin(S, TRJITT_FX_ADD, fx_n(S, fx_bin(S, TRJITT_FX_SUB, a, b)), fx_c(k)));
+            const uint32_t apart = fx_bin(S, TRJITT_FX_LEU, d, fx_c(0ULL - lp - lq));
+            if (S->nodes[apart].val == 0ULL) { fx_win_pin(S, v); fx_win_pin(S, w); continue; }     /* their extents interlock */
+            fx_guard(S, apart, 1U);
+        }
+    }
+}
+
 static int fx_any(FxSlicer *S, FxFrame *F, uint64_t va, uint64_t len) {
     while (len > 0ULL) {
         uint32_t off = 0U; uint64_t seg = 1ULL;
@@ -764,6 +958,7 @@ static int fx_any(FxSlicer *S, FxFrame *F, uint64_t va, uint64_t len) {
 
 static void fx_get_entries(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t *e, uint64_t len) {
     uint64_t done = 0ULL;
+    fx_fixed_use(S, F, va, len);
     while (done < len) {
         uint32_t off = 0U; uint64_t seg = 1ULL;
         FxShadow *sh = fx_resolve(S, F, va + done, &off, &seg);
@@ -791,6 +986,7 @@ static void fx_note_write(FxFrame *F, uint64_t va, uint64_t len) {
 static void fx_put_entries(FxSlicer *S, FxFrame *F, uint64_t va, const uint32_t *e, uint64_t len) {
     uint64_t done = 0ULL;
     fx_note_write(F, va, len);
+    fx_fixed_use(S, F, va, len);
     while (done < len) {
         uint32_t off = 0U; uint64_t seg = 1ULL;
         FxShadow *sh = fx_resolve(S, F, va + done, &off, &seg);
@@ -842,6 +1038,8 @@ static FxAcct *fx_acct(FxSlicer *S, const TrjittSimFrameInfo *fi, uint32_t i) {
     const uint32_t want = (uint32_t)a->data_cap;
     if (fa->epoch != S->epoch) {
         fa->epoch = S->epoch;
+        if (fa->own_lo < fa->own_hi) memset(fa->own + fa->own_lo, 0, fa->own_hi - fa->own_lo);
+        fa->own_lo = fa->fix_lo = UINT32_MAX; fa->own_hi = fa->fix_hi = 0U;
         sh_reset(&fa->data);
         sh_reset(&fa->lam);
         sh_reset(&fa->key);
@@ -1028,7 +1226,7 @@ static int fx_key_find(FxSlicer *S, const TrjittSimFrameInfo *fi, const FxKey *k
 static inline int fx_is_param(const FxSlicer *S, uint32_t e) {
     if (!SH_IS_SRC(e)) return 0;
     const uint32_t a = SH_SRC_HOT(e), off = SH_SRC_OFF(e);
-    return a >= FX_PDA_ACCT || S->acct[a].hot < 0 || (off >= FX_KEY_OFF && off < FX_KEY_OFF + 32U);
+    return a >= FX_CLOCK_ACCT || S->acct[a].hot < 0 || (off >= FX_KEY_OFF && off < FX_KEY_OFF + 32U);
 }
 
 /* `len` bytes at `va` as query bytes: a parameter stays one, any other shadowed byte is fixed. */
@@ -1427,7 +1625,8 @@ static uint32_t fx_memcmp_node(FxSlicer *S, FxFrame *F, uint64_t p, uint64_t q, 
 static int fx_any_param(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t n) {
     uint32_t e[64];
     fx_get_entries(S, F, va, e, n);
-    for (uint32_t k = 0U; k < n; k++) if (e[k] && fx_is_param(S, e[k])) return 1;
+    /* a kept path does not have the shared bytes compared to be the same ones */
+    for (uint32_t k = 0U; k < n; k++) if (e[k] && (S->keep || fx_is_param(S, e[k]))) return 1;
     return 0;
 }
 
@@ -1453,7 +1652,16 @@ static void fx_sys_pre(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *r, 
     }
     /* an argument is used as an address, a length or a count; the byte `sol_memset_` fills with
      * is the one that is followed as a value */
+    S->n_through = 0U;
+    if (S->keep && (id == SYS_MEMCPY || id == SYS_MEMMOVE || id == SYS_MEMSET || id == SYS_MEMCMP)) {
+        fx_conc_reg(S, F, r, 3U);
+        if (F->rs[1] && fx_win_use(S, F, F->rs[1], r[1], r[3], id != SYS_MEMCMP)) F->rs[1] = 0U;
+        if (id != SYS_MEMSET && F->rs[2] && fx_win_use(S, F, F->rs[2], r[2], r[3], 0)) F->rs[2] = 0U;
+        if (id != SYS_MEMSET) fx_fixed_use(S, F, r[2], r[3]);
+        fx_fixed_use(S, F, r[1], r[3]);
+    }
     for (uint32_t i = 1U; i <= nargs; i++) if (!(id == SYS_MEMSET && i == 2U)) fx_conc_reg(S, F, r, i);
+    if (S->keep && id == SYS_GET_SYSVAR) fx_fixed_use(S, F, r[1], 32ULL);
     switch (id) {
         case SYS_MEMCMP:
             S->cmp_live = 0U;
@@ -1512,6 +1720,9 @@ static void fx_sys_pre(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *r, 
     }
 }
 
+static const uint8_t FX_CLOCK_KEY[32] = { 6, 167, 213, 23, 24, 199, 116, 201, 40, 86, 99, 152, 105, 29, 94, 182,
+                                          139, 94, 184, 163, 155, 75, 109, 92, 115, 85, 91, 33, 0, 0, 0, 0 };
+
 /* Shadow work after a syscall returned without stopping the program. `a` are its arguments. */
 static void fx_sys_post(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *a, uint64_t r0, const FxCpi *cpi) {
     switch (id) {
@@ -1534,10 +1745,26 @@ static void fx_sys_post(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *a,
             } else fx_put_entries(S, F, a[4], NULL, 4ULL);
             S->cmp_live = 0U;
             break;
-        case SYS_GET_CLOCK: case SYS_GET_EPOCH_SCHEDULE: fx_put_entries(S, F, a[1], NULL, 40ULL); break;
+        case SYS_GET_CLOCK: case SYS_GET_EPOCH_SCHEDULE:
+            if (S->keep && id == SYS_GET_CLOCK && r0 == 0ULL) {
+                uint32_t e[40];
+                for (uint32_t k = 0U; k < 40U; k++) e[k] = SH_SRC(FX_CLOCK_ACCT, k);
+                fx_put_entries(S, F, a[1], e, 40ULL);
+            } else fx_put_entries(S, F, a[1], NULL, 40ULL);
+            break;
         case SYS_GET_RENT: fx_put_entries(S, F, a[1], NULL, 24ULL); break;
         case SYS_GET_LAST_RESTART_SLOT: fx_put_entries(S, F, a[1], NULL, 8ULL); break;
-        case SYS_GET_SYSVAR: if (r0 == 0ULL) fx_put_entries(S, F, a[2], NULL, a[4]); break;
+        case SYS_GET_SYSVAR:
+            if (r0 == 0ULL) {
+                uint8_t name[32];
+                fx_peek(F, a[1], name, 32U);
+                if (S->keep && memcmp(name, FX_CLOCK_KEY, 32U) == 0 && a[4] <= 40ULL) {
+                    uint32_t e[40];
+                    for (uint32_t k = 0U; k < (uint32_t)a[4]; k++) e[k] = SH_SRC(FX_CLOCK_ACCT, (uint32_t)a[3] + k);
+                    fx_put_entries(S, F, a[2], e, a[4]);
+                } else fx_put_entries(S, F, a[2], NULL, a[4]);
+            }
+            break;
         case SYS_GET_RETURN_DATA: {
             uint64_t n = (a[2] < r0) ? a[2] : r0;
             if (n > S->ret_len) n = S->ret_len;
@@ -1900,9 +2127,11 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
                         }
                     }
                 }
-                if (rs[src]) fx_conc_reg(S, F, r, src);
                 const uint64_t va = r[src] + (uint64_t)(int64_t)ins->off;
-                if (!S->n_live && !(fx_debug & 4)) {
+                S->n_through = 0U;
+                const int moves = rs[src] && fx_win_use(S, F, rs[src], va, width, 0);
+                if (rs[src] && !moves) fx_conc_reg(S, F, r, src);
+                if (!S->n_live && !moves && !(fx_debug & 4)) {
                     /* the common loads: a plain value from the stack, the heap, read-only data or the
                      * part of the input the engine keeps contiguous */
                     const uint64_t so = va - FX_MM_STACK, ho = va - FX_MM_HEAP, io = va - FX_MM_INPUT;
@@ -1938,6 +2167,7 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
                     goto halted;
                 }
                 if (S->n_live) fx_cand_load(S, F, va, width, val);
+                fx_fixed_use(S, F, va, width);
                 uint32_t off = 0U; uint64_t seg = 1ULL, sh_node = 0U;
                 FxShadow *sh = fx_resolve(S, F, va, &off, &seg);
                 if (seg >= width) {
@@ -1961,8 +2191,9 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
             case SIMD_OP_ST_IMM: {
                 const uint32_t width = ins->subop;
                 const int is_imm = (ins->kind == SIMD_OP_ST_IMM);
-                if (rs[dst]) fx_conc_reg(S, F, r, dst);
                 const uint64_t va = r[dst] + (uint64_t)(int64_t)ins->off;
+                S->n_through = 0U;
+                if (rs[dst] && !fx_win_use(S, F, rs[dst], va, width, 1)) fx_conc_reg(S, F, r, dst);
                 const uint64_t vv = is_imm ? ins->imm64 : r[src];
                 const uint32_t sv = is_imm ? 0U : rs[src];
                 if (!S->n_live && !sv && !(fx_debug & 8)) {
@@ -1991,6 +2222,7 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
                     goto halted;
                 }
                 if (S->n_live) fx_cand_store(S, F, va, width);
+                fx_fixed_use(S, F, va, width);
                 uint32_t off = 0U; uint64_t seg = 1ULL;
                 FxShadow *sh = fx_resolve(S, F, va, &off, &seg);
                 if (va >= FX_MM_INPUT) {
@@ -2393,7 +2625,7 @@ void fx_slicer_free(FxSlicer *S) {
     if (!S) return;
     if (S->w) trjitt_sim_worker_free(S->w);
     trjitt_sim_result_clear(&S->res);
-    for (uint32_t i = 0U; i < TRJITT_SIM_MAX_TX_ACCOUNTS; i++) { sh_free(&S->acct[i].data); sh_free(&S->acct[i].lam); sh_free(&S->acct[i].key); }
+    for (uint32_t i = 0U; i < TRJITT_SIM_MAX_TX_ACCOUNTS; i++) { sh_free(&S->acct[i].data); sh_free(&S->acct[i].lam); sh_free(&S->acct[i].key); free(S->acct[i].own); }
     for (uint32_t d = 0U; d <= TRJITT_SIM_MAX_CPI_DEPTH; d++) {
         if (!S->fr[d]) continue;
         sh_free(&S->fr[d]->stack); sh_free(&S->fr[d]->heap); sh_free(&S->fr[d]->ix);
@@ -2409,12 +2641,15 @@ TrjittSimWorker *fx_slicer_worker(FxSlicer *S) { return S->w; }
 void fx_slicer_set_intrinsics(FxSlicer *S, const struct TrjittFissionIntrinsics *tab) { S->intr = tab; }
 void fx_slicer_set_summarize(FxSlicer *S, uint32_t guards) { S->summarize_guards = guards ? guards : 3U; }
 void fx_slicer_set_rent(FxSlicer *S, int on) { S->keep_rent = on; }
+void fx_slicer_set_keep(FxSlicer *S, int on) { S->keep = on; }
 
 static void fx_sink(FxSlicer *S, uint32_t hot, uint32_t acct, uint32_t off, uint32_t width, FxOpnd v) {
     if (v.node == FX_POISON) { fx_bail(S, TRJITT_FISSION_BAIL_POISON); return; }
     if (S->n_sinks == FX_MAX_SINKS) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); return; }
     FxSink *s = &S->sinks[S->n_sinks++];
     s->hot = hot; s->acct = acct; s->off = off; s->width = (uint8_t)width; s->shift = 0U; s->pad = 0U; s->v = v;
+    const uint32_t w = (hot && off < FX_LOAD_KEY) ? fx_win_of(S, acct, off) : 0U;
+    s->win = w ? S->win[w - 1U].range : 0U;
 }
 
 /* What the path stores: for a shared account every byte that is not still its own old self, for
@@ -2483,7 +2718,7 @@ static void fx_collect_acct(FxSlicer *S, uint32_t tx_idx, const TrjittSimAccount
             uint32_t e[8], m = 0U;
             while (m < 8U && j + m < base + 64U && j + m < len) {
                 uint32_t ek = fa->data.e[j + m];
-                if (ek == SH_SRC(h, j + m) || (!hot && ek == 0U)) break;
+                if (ek == SH_SRC(h, j + m) || (!hot && ek == 0U) || fx_win_of(S, h, j + m) != fx_win_of(S, h, j)) break;
                 e[m++] = ek;
             }
             m = (m >= 8U) ? 8U : (m >= 4U) ? 4U : (m >= 2U) ? 2U : 1U;
@@ -2529,7 +2764,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     S->n_nodes = 1U;                 /* node 1 is FX_POISON */
     S->n_guards = 0U; S->n_sinks = 0U; S->n_calls = 0U; S->n_sums = 0U; S->n_sum_pool = 0U;
     S->n_cand = 0U; S->cand_lo = 0U; S->n_live = 0U; S->bail = 0U; S->fee_done = 0U; S->cu_limit = 0ULL; S->skip_node = 0U; S->skip_rec = 0ULL; S->n_ro = 0U;
-    S->pend_ix_any = 0U; S->pend_ix_len = 0U; S->ret_len = 0U; S->ret_any = 0U;
+    S->pend_ix_any = 0U; S->pend_ix_len = 0U; S->ret_len = 0U; S->ret_any = 0U; S->n_win = 0U; S->n_through = 0U;
     S->insns = 0ULL; S->tainted = 0ULL; S->sliced_frames = 0ULL; S->native_frames = 0ULL; S->summarized = 0ULL;
     S->tx = tx;
     memset(S->memo, 0, 4096U * 4U);
@@ -2602,6 +2837,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     }
 
     if (S->keep_rent && !S->bail && executed) fx_guard_rent(S, tx, res);
+    fx_win_finish(S);
 
     out->bail = S->bail;
     out->err = res->err;
@@ -2620,6 +2856,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     out->touched = S->touched; out->lam_ident = S->lam_ident;
     out->res = res;
     out->insns = S->insns; out->tainted_insns = S->tainted;
+    out->n_win = S->n_win;
     out->native_frames = S->native_frames; out->sliced_frames = S->sliced_frames;
     return 0;
 }

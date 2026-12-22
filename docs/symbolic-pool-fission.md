@@ -77,9 +77,9 @@ Not reproduced for a transaction that takes a recorded path: its log lines, retu
 | PumpSwap AMM (18 pools, five instruction variants) | 30 | 30 | 87 of 90 | 3 | 229 |
 | Meteora DAMM v2 and DLMM | 7 | 7 | 12 of 21 | 9 | 636 |
 | Raydium CLMM and Orca Whirlpool | 5 | 5 | 15 of 15 | 0 | 422 |
-| Prop AMM (`dammHkt7jm…`) | 191 | 191 | 0 of 573 | 573 | |
+| Prop AMM (`dammHkt7jm…`) | 191 | 191 | 573 of 573 | 0 | 529 |
 
-The Prop AMM gets no paths: one transaction is eight calls that work on a 516 kB shared account through some six hundred memory syscalls, and its tape has more constants than a shape may hold. Six Meteora and Pump.fun fixtures resize or close a shared account, which a tape cannot express. This is three copies of one transaction per fixture, not a contended batch: it shows the slicer follows these programs soundly, not how fast a batch on them would be.
+One transaction of the Prop AMM is eight calls that work on a 516 kB shared account through some six hundred memory syscalls. Its tape has 573 stores; it had no paths while a tape could hold no more than 64. These are three copies of a transaction, though. In a batch of different ones nearly every one takes a path of its own, because each writes to the next slot of a ring buffer: see [Paths that are kept](#paths-that-are-kept). Six Meteora and Pump.fun fixtures resize or close a shared account, which a tape cannot express. This is three copies of one transaction per fixture, not a contended batch: it shows the slicer follows these programs soundly, not how fast a batch on them would be.
 
 ## What it costs
 
@@ -154,9 +154,37 @@ The engine is part of `libleansvm_jit`. `trjitt_fission_abi` lets a caller that 
 
 Its first such caller found four mistakes: the fee of a failed transaction was not taken when all fee payers had the same balance (`FISSION_OWN_PAYER=2`); a path that runs out of compute units was charged its recorded number corrected by the length of short branches, where the charge is the whole limit; the simulation engine did not charge the rest of the limit for a fault of the program (SIMD-0182); and the contents of a shared account that had been resized could be read after they were freed. `FISSION_OWN_PAYER=2` covers the first, the caller's own tests the others.
 
+## Paths that are kept
+
+A batch folds its paths against the bytes that nothing in it writes. That makes the tapes short, and ends their use with the batch. Where a block has few transactions of a kind but every block has them, as with a market maker's quote updates on mainnet, recording costs more than it saves. `TrjittPathStore` keeps paths instead.
+
+**Everything is an input.** A kept path takes nothing for granted that can differ between two transactions of one *structure*: account data and lamports, addresses, instruction data and the clock are read when it runs. A structure is the header, the instructions with the lengths of their data, the programs by content, and at every other position the owner, length and flags of the account. So one path, with its native code, serves every market and every wallet of that form in any later block.
+
+**Windows.** The Prop AMM writes each quote into the next slot of a ring of 1,024 entries of 504 bytes. A path recorded with fixed addresses would hold once in 1,024 times. The slicer therefore lets an address in account data stay an expression. The bytes reached through one such expression (but for a constant) are a window, which lies where it was recorded plus what the expression differs by. Three kinds of guards make that sound:
+
+- the window stays inside the account and off every byte the path reaches at a fixed address,
+- two windows of one account do not overlap if one of them is written,
+- windows that did share a byte move together.
+
+An address that is anything else is pinned to its value, as before.
+
+**Recorded beside, used after.** One thread can record while another runs transactions. A new path is not used before `trjitt_path_publish`, so that the caller can first compare it with an execution of its own.
+
+| | 191 captured Prop AMM transactions, eight times each in a row |
+|---|---:|
+| Paths recorded | 2 |
+| Runs on them | 1,526 of 1,528 |
+| Differences from execution in full | 0 |
+| One run, accounts in cache | 1.6 us, for 98,102 compute units |
+| Its tape | 3,656 operations, of 89,964 instructions executed |
+
+`tests/path_store_conformance.c` runs captured transactions again and again, each on what the last left, with bytes of accounts, instruction data, balances, the clock and addresses changed at random before some of the runs, and executes every run in full as well. Over four seeds and all five venues: no difference, also in the runs with changes that still succeed. In a validator's block executor 24,183 mainnet transactions on kept paths were executed in full as well, without a difference. Each of the following makes that test or the validator's own fail: a seventh of the guards dropped, windows allowed to overlap, to leave the account or to move apart, the clock taken as constant, compute units not corrected for short branches, programs not compared.
+
+Not recorded: a transaction that derives an address from anything that varies (which rules out most swaps on Pump.fun, PumpSwap and Meteora), that creates, resizes or closes an account, and what a batch cannot record either.
+
 ## Soundness, in one paragraph
 
-A recorded path is the execution of one family member with the shared bytes, the addresses and the varying words of own accounts left as unknowns. Every place where an unknown could have changed what happened (a branch, a faulting division, an address, a length, a comparison of addresses, what a syscall or the engine did with it) is either followed as an expression, recorded as a derivation to be repeated, or pinned by a guard, or there is no path. What is concrete is equal in every member, because the grouping compares it. So for any member and any shared bytes on which guards and derivations hold, executing the transaction takes the same instructions, makes the same syscalls and CPIs with the same engine verdicts, and leaves what the path's expressions say. The fold replaces only reads of bytes nothing writes, and a full execution that changes one stops the use of the folds that relied on it. Two steps are probabilistic: hashes are taken to be free of collisions, as everywhere on chain, and a batch of curve-point claims passes with a wrong one with probability 2^-64. In Lean, `Trjitt/Decompile/PoolFission.lean` proves the batch theorem (`split_fission_batch_sound`: pre, reduce and post with fallback equal sequential execution whenever each transaction's reduce step is right) and `Trjitt/Decompile/PoolFissionSlice.lean` proves, for the extractor defined there over `Sbpf.runFuel`, that a digest whose guards hold reproduces the run (`concolic_fission_extract_sound`). That this C slicer is that extractor is not mechanized, and neither are the code generator and what the slicer adds (CPI, choices for short branches, summarized calls, table lookups, the lamport sums, families and address queries): those rest on the argument above and on the tests.
+A recorded path is the execution of one family member with the shared bytes, the addresses and the varying words of own accounts left as unknowns. Every place where an unknown could have changed what happened (a branch, a faulting division, an address, a length, a comparison of addresses, what a syscall or the engine did with it) is either followed as an expression, recorded as a derivation to be repeated, or pinned by a guard, or there is no path. What is concrete is equal in every member, because the grouping compares it. So for any member and any shared bytes on which guards and derivations hold, executing the transaction takes the same instructions, makes the same syscalls and CPIs with the same engine verdicts, and leaves what the path's expressions say. The fold replaces only reads of bytes nothing writes, and a full execution that changes one stops the use of the folds that relied on it. Two steps are probabilistic: hashes are taken to be free of collisions, as everywhere on chain, and a batch of curve-point claims passes with a wrong one with probability 2^-64. In Lean, `Trjitt/Decompile/PoolFission.lean` proves the batch theorem (`split_fission_batch_sound`: pre, reduce and post with fallback equal sequential execution whenever each transaction's reduce step is right) and `Trjitt/Decompile/PoolFissionSlice.lean` proves, for the extractor defined there over `Sbpf.runFuel`, that a digest whose guards hold reproduces the run (`concolic_fission_extract_sound`). That this C slicer is that extractor is not mechanized, and neither are the code generator and what the slicer adds (CPI, choices for short branches, summarized calls, table lookups, the lamport sums, families, address queries and the windows of kept paths): those rest on the argument above and on the tests.
 
 ## Running it
 
@@ -168,11 +196,11 @@ cc -std=gnu17 -O3 -march=native -pthread -Iinclude -Isim \
 FISSION_INTRINSICS=1 FISSION_THREADS=8 ./pool_fission_conformance ELF_DIR SELL.bin BUY.bin 65536
 ```
 
-`ELF_DIR` holds the programs by address; `SELL.bin` and `BUY.bin` are two transaction fixtures on one pool written by `gpu/elf_megakernel/capture.py --transaction`. `./pool_fission_conformance --replay ELF_DIR 3 FIXTURE.bin...` is the check of the table above, and `tests/pool_fission_synthetic.c`, built with the same sources in its place, needs no fixtures. The environment variables are listed at the top of each test; `FISSION_ADVERSARIAL=50` makes half the users attackers, `FISSION_WARM=1` measures the second batch of an engine, `FISSION_NATIVE=2` compares native code with the interpreter, `FISSION_SHAPES=1` prints the tapes. `TRJITT_FISSION_DEBUG=64` says how the batch was walked and what was recorded.
+`ELF_DIR` holds the programs by address; `SELL.bin` and `BUY.bin` are two transaction fixtures on one pool written by `gpu/elf_megakernel/capture.py --transaction`. `./pool_fission_conformance --replay ELF_DIR 3 FIXTURE.bin...` is the check of the table above, and `tests/pool_fission_synthetic.c`, built with the same sources in its place, needs no fixtures. The environment variables are listed at the top of each test; `FISSION_ADVERSARIAL=50` makes half the users attackers, `FISSION_WARM=1` measures the second batch of an engine, `FISSION_NATIVE=2` compares native code with the interpreter, `FISSION_SHAPES=1` prints the tapes. `tests/path_store_conformance.c`, built with the same sources, takes `ELF_DIR ROUNDS FIXTURE.bin...`; `PATHS_SPIN=100000` measures the last path. `TRJITT_FISSION_DEBUG=64` says how the batch was walked and what was recorded.
 
 ## What is not done
 
-- With a user per transaction the batch as a whole stays below a million swaps per second on the machines measured; the serial recording rounds and memory-bound grouping are what is in the way. Paths recorded for one batch are not reused in the next: they depend on read-only accounts and sysvars that were concrete when they were recorded, and keeping them would mean checking those.
+- With a user per transaction the batch as a whole stays below a million swaps per second on the machines measured; the serial recording rounds and memory-bound grouping are what is in the way. Paths recorded for one batch are not reused in the next. A path store does that, but its tapes are longer (nothing in them is folded away), and it has no answer yet to program addresses derived from what varies.
 - The GPU runs Phase 2 only, and only for batches whose every transaction has a recorded path that holds. Its shaders do not know the byte-order comparison the slicer now has (`TRJITT_FX_CMP8`), which has not occurred in a reduce tape so far.
 - An own account hashed by anything but a program-address derivation (`sol_sha256` of an address, say) pins the path to one user; the engine gives such a family up after three tries and executes it in full.
 - A transaction that loads accounts through a lookup table, a fee payer that cannot pay, and builtin instructions other than System transfer and account creation on symbolic operands have no recorded path.

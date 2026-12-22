@@ -391,6 +391,8 @@ int                    trjitt_sim_program_store_get(TrjittSimProgramStore *store
                                                     const uint8_t *elf, uint64_t elf_len,
                                                     uint32_t jit_mode, TrjittSimProgram **out);
 void                   trjitt_sim_program_release(TrjittSimProgram *prog);
+/* Another handle on a program one holds: released like the first. */
+void                   trjitt_sim_program_retain(TrjittSimProgram *prog);
 
 /* Drop the programs no snapshot and no caller references; returns how many. */
 uint32_t               trjitt_sim_program_store_trim(TrjittSimProgramStore *store);

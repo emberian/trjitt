@@ -197,19 +197,16 @@ theorem ImageAt.entry {env : HostEnv} {base : BitVec 64} {img : ByteArray} (I : 
 
 /-! ## The fault stubs -/
 
-/-- **The stub of a queued fault is a `StubHere`.** -/
-theorem Fits.fault_here (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) {env : HostEnv} {base : BitVec 64}
-    (I : ImageAt env base (image ir plan)) (hwf : EnvWf env) {isl : UInt32} {x : QueuedFaultStub} (h : FaultAt ir plan isl x) (hr : x.cuRefund < 65536) :
-    StubHere base (fin ir plan).1 (fin ir plan).2 env (wordOf (fin ir plan).2 x.targetId) (fidWord ir plan 14) x.haltPc x.cuRefund x.exitCode
-      (auxOf x.faultKind x.faultLen).toBitVec := by
+/-- **A stub with an entry of the fault table is a `StubHere`.** -/
+theorem Fits.stub_here (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) {env : HostEnv} {base : BitVec 64}
+    (I : ImageAt env base (image ir plan)) (hwf : EnvWf env) {g : ColdSt → ColdSt} {tid : UInt32} {pc refund : Nat} {code : ExitCode} {kind len : UInt32}
+    (h : Thru ir plan g tid.toNat) (hb : ∀ s, (g s).buf = emitArm64CompactIdxJump s.buf s.count (fid plan 17))
+    (ht : ∀ s, (g s).table = entryOf s.table pc refund code kind len) (hr : refund < 65536) :
+    StubHere base (fin ir plan).1 (fin ir plan).2 env (wordOf (fin ir plan).2 tid) (fidWord ir plan 14) pc refund code (auxOf kind len).toBitVec := by
   obtain ⟨s, g, e, ext, pt, -⟩ := h
-  have hb : (faultStep ir plan isl s x).buf = emitArm64CompactIdxJump s.buf s.count (fid plan 17) := by
-    unfold faultStep faultNext; rw [ite_eq_left hr]
-  have ht : (faultStep ir plan isl s x).table = entryOf s.table x.haltPc x.cuRefund x.exitCode x.faultKind x.faultLen := by
-    unfold faultStep faultNext; rw [ite_eq_left hr]
   rw [hb] at ext
   rw [ht] at pt
-  have hz := entry_size s.table x.haltPc x.cuRefund x.exitCode x.faultKind x.faultLen
+  have hz := entry_size s.table pc refund code kind len
   have hp := pt.1
   have hc : (cold ir plan).count > 0 := by
     have := F.coldGood.table
@@ -222,7 +219,7 @@ theorem Fits.fault_here (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir 
   have z2 : bt.bytes.size = 4 * fidWord ir plan 18 := word_of_offset al2 o2 (Nat.le_trans (Nat.le_trans (by omega) (isPrefix_byteArray_append bt.bytes _).1) x2.bytesPrefix.1) F.code
   have S := table_slice (offs := (fin ir plan).2) w2 x2
   have hsz := S.1
-  have hq : s.buf.bytes.size = 4 * wordOf (fin ir plan).2 x.targetId :=
+  have hq : s.buf.bytes.size = 4 * wordOf (fin ir plan).2 tid :=
     word_of_offset g.al e (Nat.le_trans (idxJump_grows _ _ _).1.le ext.bytesPrefix.1) F.code
   have hm : measureMovImm64Words s.count.toUInt64 ≤ 4 := by unfold measureMovImm64Words; dsimp only; (repeat' split) <;> omega
   have hA : wordAddr base (fidWord ir plan 18) + BitVec.ofNat 64 (8 * s.count.toNat) = base + BitVec.ofNat 64 (bt.bytes.size + s.table.size) := by
@@ -236,7 +233,7 @@ theorem Fits.fault_here (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir 
   refine ⟨s.buf, bh, s.count, fid plan 17, fid plan 18, fid plan 14, fidWord ir plan 17, fidWord ir plan 18, g.wf, hq, ext, ?_, w1, z1, x1,
     ?_, ?_, ?_, ?_, ?_⟩
   · unfold emitArm64CompactIdxJump at ext
-    exact relocOk_link (op := encodeB 0#26) (kind := fixupB26) (q := wordOf (fin ir plan).2 x.targetId + measureMovImm64Words s.count.toUInt64) R ext rfl
+    exact relocOk_link (op := encodeB 0#26) (kind := fixupB26) (q := wordOf (fin ir plan).2 tid + measureMovImm64Words s.count.toUInt64) R ext rfl
       (by rw [emitMovImm64ToBuf_size, hq]; omega) (by omega) (by omega) (by unfold slack; omega)
   · have gh : Grew (emitFixupWord bh (encodeAdr Arm64IsaLemmas.xWin0 0#21) (fid plan 18) fixupAdr21) (emitArm64FaultTableHelper bh (fid plan 18) (fid plan 14)) := by
       unfold emitArm64FaultTableHelper; dsimp only; infer_instance
@@ -248,6 +245,13 @@ theorem Fits.fault_here (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir 
     exact I.entry S hr pt
   · rw [hA, hA', I.code]; dsimp only; omega
   · rw [hA, hA', I.code]; dsimp only; omega
+
+/-- **The stub of a queued fault is a `StubHere`.** -/
+theorem Fits.fault_here (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) {env : HostEnv} {base : BitVec 64}
+    (I : ImageAt env base (image ir plan)) (hwf : EnvWf env) {isl : UInt32} {x : QueuedFaultStub} (h : FaultAt ir plan isl x) (hr : x.cuRefund < 65536) :
+    StubHere base (fin ir plan).1 (fin ir plan).2 env (wordOf (fin ir plan).2 x.targetId) (fidWord ir plan 14) x.haltPc x.cuRefund x.exitCode
+      (auxOf x.faultKind x.faultLen).toBitVec :=
+  F.stub_here R I hwf h (fun s => by unfold faultStep faultNext; rw [ite_eq_left hr]) (fun s => by unfold faultStep faultNext; rw [ite_eq_left hr]) hr
 
 #trjitt_verify_axioms Fits.fault_here
 

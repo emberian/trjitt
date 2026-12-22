@@ -394,7 +394,8 @@ def finish (t : ColdSt) : Cur :=
 structure Plain : Prop where
   slice : ∀ i, i < plan.blocks.size → ∃ c, plan.blocks[i]!.slices = #[⟨plan.blocks[i]!.startPc, plan.blocks[i]!.endPc, 0, c, .plain⟩]
   edge  : ∀ i, i < plan.blocks.size → (WindowEdges.plan ir plan.blocks)[i]!.kind = .plain ∧ (WindowEdges.plan ir plan.blocks)[i]!.reuseNext = false
-  pair  : ∀ pc stop, selectPair64 ir (fixedFrame4K plan.version plan.cfg) pc stop (ir.getSlot pc) = none
+  pair  : ∀ i, i < plan.blocks.size → ∀ pc, pc < plan.blocks[i]!.endPc.toNat →
+    selectPair64 ir (fixedFrame4K plan.version plan.cfg) pc plan.blocks[i]!.endPc.toNat (ir.getSlot pc) = none
   callx : plan.hasCallReg = false
 
 end Phases
@@ -470,10 +471,12 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : Plain ir plan) :
       rfl
     · rfl
     · intro _ u _ _
-      simp only [slotView, P.pair]
+      simp only [slotView]
       unfold slotNext
       split
-      · rfl
+      · rename_i h
+        simp only [P.pair bi (by omega) _ h]
+        rfl
       · rfl
   -- islands
   have hw : ∀ isl : Arm64Island, isl.endBlk ≤ plan.blocks.size → ∀ (w : Nat) c b o, w = 0 → parallelIsland dynBase w isl c (emitHot isl) b o =

@@ -114,7 +114,7 @@ theorem holds_of_agree {vm1 vm2 : VmState} (h : CtxHolds env vm1 s) (hr : ∀ i,
 /-- **A host for every register-only handler.** -/
 def registerHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : RegisterSyscalls sys) : HostCallContract ver env sys where
   call s g t g' := AapcsReturn env s t ∧
-    (∀ L m v width cu, FaultEntry ver env L m v width cu s → FaultResult ver env L m v width cu t ∧ g' = g) ∧
+    (∀ L m v width cu, FaultEntry ver env L m v width cu s → FaultResult ver env L m v width cu s t ∧ g' = g) ∧
     (∀ L vm hash, SyscallEntry ver env L vm hash s → g = .of vm → SyscallResult ver env sys L vm hash t ∧ SideResult sys vm hash g') ∧
     (CanTake ver env s → env.exitCode t = 0)
   canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestExtStoreOk m v width → CanTake ver env s
@@ -135,7 +135,7 @@ def registerHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : Regist
       exact ⟨(served_result hw he' ht').1, rfl⟩
     rcases h with ⟨L0, m0, v0, w0, cu0, he0⟩ | ⟨L0, vm0, hash0, he0, hg⟩
     · refine ⟨refuseState env s, g, refuse_aapcs hw he0.abi, fun L m v width cu he => ?_, fun _ _ _ he' _ => split he0 he', fun h => absurd h hc⟩
-      refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, L, rfl, refuse_mapped hw he.mapped, id, fun h0 => ?_⟩, rfl⟩
+      refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw s (.inl (by omega)), L, rfl, refuse_mapped hw he.mapped, id, fun h0 => ?_⟩, rfl⟩
       rw [refuse_exit hw] at h0
       exact absurd h0 (by decide)
     · -- every guest this entry state may stand for gets the same answer

@@ -196,7 +196,7 @@ theorem restore {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} 
     (stepSpec_ldr64 _ (wordAddr base (i + 17 + 7)) xCu xCtx 11#12 (by decide) (by decide))
     ⟨p7, fetch_prog pt (hw 7 (by decide))⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
   rw [a7, hx, show (BitVec.zeroExtend 64 11#12 <<< 3 : BitVec 64) = BitVec.ofNat 64 0x58 by decide, rdt _ _ (by decide)] at e8
-  have e8 : r (.GPR xCu) u8 = r (.GPR xCu) s := e8.trans h.result.cu
+  have e8 : r (.GPR xCu) u8 = r (.GPR xCu) s := e8.trans h.result.choose_spec.cu
   obtain ⟨u9, c9, g9, _, e9⟩ := c8.step (j := i + 17 + 9)
     (stepSpec_ldr32 _ (wordAddr base (i + 17 + 8)) xTmp1 xCtx 24#12 (by decide) (by decide))
     ⟨c8.pc, c8.fetch (fetch_prog pt (hw 8 (by decide)))⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))

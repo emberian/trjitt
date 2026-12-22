@@ -130,7 +130,7 @@ theorem owned_owns {c : Nat} {sp : HostSpan} (h : (owned L c).Owns m sp) : L.Own
 /-- **Serving is sound.** The same guest memory is mapped, and entry `c` now takes the store. -/
 theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
     (he : FaultEntry ver env L m v width cu s) (ht : Takes L m v width c) :
-    FaultResult ver env L m v width cu (servedState env L.extPtr c (L.ext c).flags s) ∧
+    FaultResult ver env L m v width cu s (servedState env L.extPtr c (L.ext c).flags s) ∧
       env.exitCode (servedState env L.extPtr c (L.ext c).flags s) = 0 := by
   have hm := he.mapped
   have hcc := hwf.ctx_canon
@@ -244,7 +244,7 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
         | ext i => show HostSpan.mk _ _ = HostSpan.mk _ _; rw [(owned_ext L c i).2.1, (owned_ext L c i).2.2.1]
       intro o o' h1 h2 h3
       rw [hs, hs]; exact hm.apart o o' h1 h2 h3
-  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, owned L c, rfl, hmap, fun hf i hi => ?_, fun _ => ⟨?_, ?_, ?_, ?_⟩⟩,
+  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega), owned L c, rfl, hmap, fun hf i hi => ?_, fun _ => ⟨?_, ?_, ?_, ?_⟩⟩,
     (field 4 0x60 (by decide)).trans he.exit0⟩
   · rw [(owned_ext L c i).2.2.2]
     split

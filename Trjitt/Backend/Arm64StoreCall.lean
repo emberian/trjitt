@@ -138,7 +138,8 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   dsimp only at hcs
   -- the pushes and the wrap guard
-  obtain ⟨k0, t0, r0, p0, in0, z0, a0, b0, mem0⟩ := storeEnter base j F s hpc herr hsp we (by omega)
+  obtain ⟨k0, t0, r0, p0, in0, z0, a0, b0, mem0⟩ := storeEnter (env := env) base j F s hpc herr hsp we (by omega) (fun x h1 h2 => by
+    have := hwf.ctx_stack; unfold HostSpan.disjoint HostEnv.ctxSpan at this; dsimp only at this; unfold Below48; omega)
   have hm0 : GuestMapped ver env L m t0 := mapped_below48 hm hwf ⟨by omega, by omega⟩ (fun a h _ => mem0 a h)
   have off0 : ∀ x : BitVec 64, x.toNat < env.stack.base.toNat ∨ (r (.GPR 31#5) s).toNat ≤ x.toNat →
       t0.mem x = s.mem x := fun x hx => mem0 x (by unfold Below48; omega)
@@ -288,6 +289,8 @@ theorem storeHelperAt (H : HostCallContract ver env sys) (hserve : ServesFaults 
   have above' : ∀ {t : ArmState}, Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s t → ∀ x : BitVec 64,
       (r (.GPR 31#5) s).toNat ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → t.mem x = s.mem x :=
     fun h x h1 h2 => h x (by unfold Below; omega) (by unfold Hint; rw [hx]; omega)
+  have held' : ∀ {t : ArmState}, Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s t → RegsHeld env s t :=
+    fun h x h1 h2 => h x (by unfold Below; omega) (by unfold Hint; rw [hx]; omega)
   rcases hw.enter hpc herr hsp hm hwf hx room with ⟨k0, u, J, r0, p, wu, h⟩ | ⟨k, t, i, hk, p, hi, hin, hfl, h⟩
   · have sp : r (.GPR 31#5) u = r (.GPR 31#5) s := h.gpr _ (by decide) (by decide)
     obtain ⟨k, t, hk, out⟩ := storeHelper H hserve base J F u g p h.err (CheckSPAlignment_of_r_sp_eq sp hsp) wu hwf
@@ -296,12 +299,13 @@ theorem storeHelperAt (H : HostCallContract ver env sys) (hserve : ServesFaults 
       (by rw [sp]; exact hlo) (by rw [sp]; exact hSF) hhi v w (h.addr.trans hv) ((h.gpr _ (by decide) (by decide)).trans hn)
     exact ⟨_, t, (stepN_oracle H g r0).trans hk, ⟨⟨out.ret.pc.trans (h.gpr _ (by decide) (by decide)), out.ret.err,
       out.ret.program.trans h.program, fun rn h1 h2 h3 h4 => (out.ret.gpr rn h1 h2 h3 h4).trans (h.gpr rn h1 h3),
-      fun x h1 h2 h3 => (out.ret.above x (by rw [sp]; exact h1) h2 h3).trans (above' h.mem x h1 h2)⟩, out.ready, out.mapped⟩⟩
+      fun x h1 h2 h3 => (out.ret.above x (by rw [sp]; exact h1) h2 h3).trans (above' h.mem x h1 h2),
+      fun _ x h1 h2 => (out.ret.held ((h.gpr _ (by decide) (by decide)).trans hx) x h1 h2).trans (held' h.mem x h1 h2)⟩, out.ready, out.mapped⟩⟩
   · rw [hv, hn] at hin
     rw [hv] at h
     have hm' := mapped_quieted hm hwf room (hx ▸ h.mem)
     have to := writesTo_ext hm hi (hfl rfl) hin
-    exact ⟨k, t, stepN_oracle H g hk, ⟨p, h.err, h.program, fun rn h1 _ h3 _ => h.gpr rn h1 h3, fun x h1 h2 _ => above' h.mem x h1 h2⟩,
+    exact ⟨k, t, stepN_oracle H g hk, ⟨p, h.err, h.program, fun rn h1 _ h3 _ => h.gpr rn h1 h3, fun x h1 h2 _ => above' h.mem x h1 h2, fun _ x h1 h2 => held' h.mem x h1 h2⟩,
       ready' h.mem, L, rfl, hL, hm', tables' h.mem, .hit (by rw [h.addr]; exact writesTo_ne_zero hm to) (by rw [h.addr]; exact to)⟩
 
 #trjitt_verify_axioms writesTo_ext

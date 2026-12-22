@@ -237,6 +237,7 @@ structure InStore (env : HostEnv) (F : Nat) (s u : ArmState) : Prop where
               (r (.GPR xWin1) s ++ r (.GPR xWin0) s).cast (by decide)
   above   : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat →
               x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < F ∨ F + 160 ≤ x.toNat) → u.mem x = s.mem x
+  held    : r (.GPR xCtx) s = env.ctx → RegsHeld env s u
 
 /-- The helper returned from the call entered at `s`: to `x30`, with the stack pointer and every
     register but `x13`, `x14`, `x15` and the platform register `x18` as they were, and with the
@@ -248,6 +249,7 @@ structure StoreReturned (env : HostEnv) (F : Nat) (s t : ArmState) : Prop where
   gpr     : ∀ rn, rn ≠ xTmp1 → rn ≠ xTmp2 → rn ≠ xTmp3 → rn ≠ 18#5 → r (.GPR rn) t = r (.GPR rn) s
   above   : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat →
               x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < F ∨ F + 160 ≤ x.toNat) → t.mem x = s.mem x
+  held    : r (.GPR xCtx) s = env.ctx → RegsHeld env s t
 
 theorem InStore.run {base : BitVec 64} {mk : UInt32} {F i : Nat} {s u t : ArmState} (h : InStore env F s u)
     (c : Cur base mk u i t) (hk : ((mk &&& allMask) == mk) = true) : InStore env F s t := by
@@ -262,7 +264,7 @@ theorem InStore.run {base : BitVec 64} {mk : UInt32} {F i : Nat} {s u t : ArmSta
     (cw.frame.gpr _ (by decide)).trans h.link, (cw.frame.gpr _ (by decide)).trans h.cu,
     fun rn h1 h2 => (cw.frame.gpr rn (hh rn.toFin h1 h2)).trans (h.high rn h1 h2),
     (rd _).trans h.low, (rd _).trans h.mid, (rd _).trans h.top,
-    fun x h1 h2 h3 => (congrFun hmem x).trans (h.above x h1 h2 h3)⟩
+    fun x h1 h2 h3 => (congrFun hmem x).trans (h.above x h1 h2 h3), fun hx x h1 h2 => (congrFun hmem x).trans (h.held hx x h1 h2)⟩
 
 theorem sp_sub {s : ArmState} (n : Nat) (h : n ≤ (r (.GPR 31#5) s).toNat) :
     (r (.GPR 31#5) s - BitVec.ofNat 64 n).toNat = (r (.GPR 31#5) s).toNat - n := by
@@ -284,7 +286,8 @@ theorem InStore.cow {F S : Nat} {v : UInt64} {s u t : ArmState} (h : InStore env
     c.link.trans h.link, c.cu.trans h.cu, fun rn h1 h2 => (c.high rn h1 h2).trans (h.high rn h1 h2),
     (rd 48 (by omega) (by omega)).trans h.low, (rd 32 (by omega) (by omega)).trans h.mid,
     (rd 16 (by omega) (by omega)).trans h.top,
-    fun x h1 h2 h3 => (c.above x (by omega) h2 h3).trans (h.above x h1 h2 h3)⟩
+    fun x h1 h2 h3 => (c.above x (by omega) h2 h3).trans (h.above x h1 h2 h3),
+    fun hx x h1 h2 => (c.held x h1 h2).trans (h.held hx x h1 h2)⟩
 
 theorem sub_ofInt {x : BitVec 64} (k : Nat) (hk : k ≤ 3) :
     x - BitVec.ofNat 64 (16 * k) = x + BitVec.ofInt 64 (16 * -(k : Int)) := by
@@ -296,7 +299,7 @@ theorem sub_ofInt {x : BitVec 64} (k : Nat) (hk : k ≤ 3) :
 /-- The entry: three pushes and the cleared counter. -/
 theorem storeEnter (base : BitVec 64) (j F : Nat) (s : ArmState) (hpc : r .PC s = wordAddr base j)
     (herr : r .ERR s = .None) (hsp : CheckSPAlignment s) (hw : HasWords base j s storeEnterWords)
-    (room : 48 ≤ (r (.GPR 31#5) s).toNat) :
+    (room : 48 ≤ (r (.GPR 31#5) s).toNat) (off : ∀ x : BitVec 64, env.ctx.toNat ≤ x.toNat → x.toNat < env.ctx.toNat + 0x58 → ¬ Below48 (r (.GPR 31#5) s) x) :
     ∃ k t, StepN arm64HostMachine k s t ∧ r .PC t = wordAddr base (j + 4) ∧ InStore env F s t ∧
       r (.GPR 21#5) t = 0#64 ∧ r (.GPR xTmp1) t = r (.GPR xTmp1) s ∧ r (.GPR xTmp2) t = r (.GPR xTmp2) s ∧
       ∀ x : BitVec 64, ¬ Below48 (r (.GPR 31#5) s) x → t.mem x = s.mem x := by
@@ -340,7 +343,7 @@ theorem storeEnter (base : BitVec 64) (j F : Nat) (s : ArmState) (hpc : r .PC s 
     ⟨c4.frame.err, c4.frame.prog.trans pr3, c4.frame.sp.trans s3, fun k => old _ (gm k).1 (gm k).2,
       old _ (by decide) (by decide), old _ (by decide) (by decide), old _ (by decide) (by decide),
       fun rn h1 h2 => old rn (by rintro rfl; revert h2; decide) (by rintro rfl; revert h1; decide), ?_, ?_, ?_,
-      fun x h1 _ _ => out x (.inr h1)⟩,
+      fun x h1 _ _ => out x (.inr h1), fun _ x h1 h2 => out x (by have := off x h1 h2; unfold Below48 at this; omega)⟩,
     v4.trans (by decide), old _ (by decide) (by decide), old _ (by decide) (by decide),
     fun x hx => out x (by unfold Below48 at hx; omega)⟩
   · rw [read_congr (by decide) (fun k _ => (congrFun m4 _).trans (congrFun m3 _))]
@@ -390,7 +393,8 @@ theorem storeLeave (base : BitVec 64) (i F : Nat) {s u : ArmState} (h : InStore 
     exact (o3 rn n0 n5 n6).trans ((o2 rn n0 n3 n4).trans (o1 rn n0 n1 n2))
   have hmem : (runSteps stepi_arm64_ext 1 t3).mem = u.mem := hf.mem_eq_of_pure.trans (m3.trans (m2.trans m1))
   refine ⟨4, runSteps stepi_arm64_ext 1 t3, .succ r1 (.succ r2 (.succ r3 (.succ rfl (.zero _)))),
-    ⟨?_, hf.err, hf.prog.trans pr3, fun rn n1 n2 n3 n4 => ?_, fun x h1 h2 h3 => (congrFun hmem x).trans (h.above x h1 h2 h3)⟩,
+    ⟨?_, hf.err, hf.prog.trans pr3, fun rn n1 n2 n3 n4 => ?_, fun x h1 h2 h3 => (congrFun hmem x).trans (h.above x h1 h2 h3),
+      fun hx x h1 h2 => (congrFun hmem x).trans (h.held hx x h1 h2)⟩,
     hmem, (all _).trans (keep _ (by decide)), (all _).trans (keep _ (by decide))⟩
   · rw [pc, keep _ (by decide)]; exact h.link
   rw [all]

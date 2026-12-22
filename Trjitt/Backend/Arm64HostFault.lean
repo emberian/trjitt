@@ -63,7 +63,8 @@ structure Back (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (
   saved   : ∀ rn : BitVec 5, 22 ≤ rn.toNat → rn.toNat ≤ 29 → r (.GPR rn) t = r (.GPR rn) s
   spilled : Cells t ((savedCells s env.ctx.toNat S).take 7)
   above   : ∀ x : BitVec 64, S ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → t.mem x = s.mem x
-  result  : FaultResult ver env L m v width (r (.GPR xCu) s) t
+  held    : RegsHeld env s t
+  result  : ∃ q, FaultResult ver env L m v width (r (.GPR xCu) s) q t
   ready   : HostReady env t
 
 /-- **The store callback.** -/
@@ -157,7 +158,8 @@ theorem hostFault (H : HostCallContract ver env sys) (base : BitVec 64) (i : Nat
     ab.sp.trans spq, CheckSPAlignment_of_r_sp_eq (ab.sp.trans (qr _ (by decide))) h1.align,
     (keep _ (by decide) (by decide)).trans (h1.addr.trans hv), (keep _ (by decide) (by decide)).trans (h1.width.trans hn),
     (keep _ (by decide) (by decide)).trans h1.count, fun rn h2 h3 => (keep rn (by omega) h3).trans (h1.gpr rn ?_ ?_ ?_ ?_ ?_),
-    ?_, fun x h2 h3 => (high x (by omega) h3).trans (h1.mem x ?_), hres,
+    ?_, fun x h2 h3 => (high x (by omega) h3).trans (h1.mem x ?_),
+    fun x h2 h3 => (hres.regs x h2 h3).trans ((congrFun qm x).trans (h1.mem x ?_)), ⟨_, hres⟩,
     ab.ready trq⟩, fun hok hs => H.fault_live hc entry hok (hs q entry)⟩
   · rw [pc, h1.pc, wordAddr_succ]
   all_goals first
@@ -169,8 +171,7 @@ theorem hostFault (H : HostCallContract ver env sys) (base : BitVec 64) (i : Nat
       rw [add_toNat (by have := hin.2.1.1; omega), hin.1] <;>
       simp only [savedCells, List.take_succ_cons, List.take_zero, List.mem_cons, List.not_mem_nil, or_false] at hc' <;>
       rcases hc' with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> dsimp only at hk ⊢ <;> omega
-  · unfold SaveArea
-    omega
+  all_goals (unfold SaveArea; omega)
 
 #trjitt_verify_axioms mapped_saveArea
 #trjitt_verify_axioms hostFault

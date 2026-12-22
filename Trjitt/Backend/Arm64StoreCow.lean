@@ -88,6 +88,7 @@ structure CowKept (env : HostEnv) (s : ArmState) (S F : Nat) (v : UInt64) (t : A
   /-- The native stack above the frame, except the region tables. -/
   above : ∀ x : BitVec 64, S ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len →
             (x.toNat < F ∨ F + 160 ≤ x.toNat) → t.mem x = s.mem x
+  held  : RegsHeld env s t
 
 /-- The block's two results. -/
 inductive CowResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (base : BitVec 64) (i : Nat)
@@ -230,7 +231,9 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
     have guestMask : ∀ k : Fin 11, ((backMask &&& regBit (sbpfGpr k.val).toNat) == 0) = true := by decide
     have highMask : ∀ y : Fin 32, 22 ≤ y.val → y.val ≤ 29 → ((backMask &&& regBit y.val) == 0) = true := by decide
     refine ⟨hxe, hxp.trans (g4.prog.trans pu), ?_, fun k => ?_, ?_, ?_, ?_, fun rn h1 h2 => ?_, hxw,
-      back.ready.congr hwf (fun a ha => (hxm a (by have := hwf.ready_apart ha; omega)).trans (congrFun mu1 a)), fun a h1 h2 h3 => ?_⟩
+      back.ready.congr hwf (fun a ha => (hxm a (by have := hwf.ready_apart ha; omega)).trans (congrFun mu1 a)), fun a h1 h2 h3 => ?_,
+      fun a h1 h2 => (hxm a (by have := hwf.ctx_stack; unfold HostSpan.disjoint HostEnv.ctxSpan at this; dsimp only at this; omega)).trans
+        ((congrFun mu1 a).trans ((back.held a h1 h2).trans (congrFun m1 a)))⟩
     · rw [hxs, g4.sp, rs.sp, ← hS, BitVec.ofNat_toNat, BitVec.setWidth_eq]
     · exact (hxg _ (guestMask k)).trans ((gu1 _).trans ((rs.regs k).trans (old _ (guestMask k))))
     · exact (hxg _ (by decide)).trans ((gu1 _).trans xu)
@@ -239,7 +242,8 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
     · have hmk := highMask rn.toFin h1 h2
       exact (hxg rn hmk).trans ((gu1 rn).trans ((rs.high rn (by omega) h2).trans ((back.saved rn h1 h2).trans (old rn hmk))))
     · exact (hxm a h3).trans ((congrFun mu1 a).trans ((back.above a h1 h2).trans (congrFun m1 a)))
-  obtain ⟨L', hfp, hmap, hfix, hser⟩ := back.result.remap
+  obtain ⟨_, hres⟩ := back.result
+  obtain ⟨L', hfp, hmap, hfix, hser⟩ := hres.remap
   have hmu1 : GuestMapped ver env L' m u1 := hmap.frame (fun _ _ a _ _ => congrFun mu1 a) (fun _ _ => congrFun mu1 _)
   have w0u : r (.GPR xWin0) u1 = v.toBitVec := (gu1 _).trans rs.addr
   obtain ⟨n1, rr1⟩ := c1.run

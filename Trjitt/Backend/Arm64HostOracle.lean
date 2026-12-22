@@ -305,10 +305,15 @@ structure FaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : Guest
   cu     : env.cu s = cu
   mapped : GuestMapped ver env L m s
 
+/-- `ctx.regs[0..10]` read as they did. The cold stepper holds the guest's registers there while the host looks at a store. -/
+def RegsHeld (env : HostEnv) (s t : ArmState) : Prop :=
+  ∀ x : BitVec 64, env.ctx.toNat ≤ x.toNat → x.toNat < env.ctx.toNat + 0x58 → t.mem x = s.mem x
+
 /-- State after a `FAULT_STORE_AV` callback returned. On success the retried store hits. -/
 structure FaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
-    (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (t : ArmState) : Prop where
+    (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : ArmState) : Prop where
   cu    : env.cu t = cu
+  regs  : RegsHeld env s t
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t ∧
             (L.Fixed m → L'.Fixed m) ∧
             (env.exitCode t = 0 →
@@ -352,7 +357,7 @@ structure HostCallContract (ver : Version) (env : HostEnv) (sys : SyscallHandler
   aapcs : ∀ {s g t g'}, call s g t g' → AapcsReturn env s t
   fault_sound : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     FaultEntry ver env L m vaddr width cu s →
-    FaultResult ver env L m vaddr width cu t ∧ g' = g
+    FaultResult ver env L m vaddr width cu s t ∧ g' = g
   fault_live : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     FaultEntry ver env L m vaddr width cu s → GuestExtStoreOk m vaddr width → canServe s →
     env.exitCode t = 0
@@ -437,7 +442,7 @@ def refusingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) :
   aapcs := fun ⟨habi, ht, _⟩ => ht ▸ refuse_aapcs hw habi
   fault_sound := fun ⟨_, ht, hg⟩ he => by
     subst ht
-    refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, _, rfl, refuse_mapped hw he.mapped,
+    refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw _ (.inl (by omega)), _, rfl, refuse_mapped hw he.mapped,
       id, fun h0 => ?_⟩, hg⟩
     rw [refuse_exit hw] at h0
     exact absurd h0 (by decide)

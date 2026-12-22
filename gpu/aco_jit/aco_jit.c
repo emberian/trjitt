@@ -1532,6 +1532,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
 
   int hot_has_pda   = opts->force_pda_support ? 1 : 0;
   int hot_derives   = 0;
+  int hot_fast_mem  = 0; /* a stage's memory syscalls first try fastMem() at the one site in runHot */
   int need_div64    = 0;
   int need_eval_alu = (ver == 2u) ? 1 : 0;
   for (uint32_t i = 0; i < N; i++) {
@@ -1548,6 +1549,7 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
         hot_has_pda = 1;
       }
       if (sid == ACO_SYS_TRY_FIND_PROGRAM_ADDRESS || sid == ACO_SYS_CREATE_PROGRAM_ADDRESS) hot_derives = 1;
+      if (sid == ACO_SYS_MEMCPY || sid == ACO_SYS_MEMSET || sid == ACO_SYS_MEMCMP) hot_fast_mem = 1;
       continue;
     }
     uint32_t cls = s.op & 7u, k = s.op >> 4;
@@ -1586,6 +1588,8 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   if (opts->enable_cow_slabs) sb_printf(&out, "#define ACO_HAS_COW 1\n");
   if (opts->enable_pda_memo) sb_printf(&out, "#define ACO_SIGNER_MEMO 1\n");
   if (opts->enable_pda_memo && hot_derives && !opts->force_pda_support) sb_printf(&out, "#define ACO_PDA_MEMO 1\n");
+  hot_fast_mem = hot_fast_mem && opts->stage != 0u;
+  if (hot_fast_mem) sb_printf(&out, "#define ACO_FAST_MEM 1\n");
   sb_printf(&out, "#include \"aco_runtime.glsl\"\n\n");
 
   /* Emit 16-bucketed tryLookupHotPc (in ACO_SLIM_HOT, only entry & post-yield resume PCs are needed!) */
@@ -1951,8 +1955,11 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
                         bi, suff_rem, sid, raw_hash, next_pc);
               if (next_pc < N && sb_of_pc[next_pc] >= 0) {
                 int32_t csb = sb_of_pc[next_pc];
-                sb_printf(&out, "%sfn_id = %uu; next_lb = %uu; pendingNextMode = MODE_HOT; mode = MODE_SYSCALL;\n",
-                          bi, (uint32_t)sbs[csb].owner_fn, sbs[csb].local_lb);
+                int fast = hot_fast_mem && (sid == ACO_SYS_MEMCPY || sid == ACO_SYS_MEMSET || sid == ACO_SYS_MEMCMP);
+                /* callAct 4: the one fastMem() site after the function switch runs it and goes on at
+                   the continuation; when it declines, the syscall engine takes over as before */
+                sb_printf(&out, "%sfn_id = %uu; next_lb = %uu; pendingNextMode = MODE_HOT; %s\n",
+                          bi, (uint32_t)sbs[csb].owner_fn, sbs[csb].local_lb, fast ? "callAct = 4u;" : "mode = MODE_SYSCALL;");
               } else {
                 sb_printf(&out, "%spendingNextMode = MODE_COLD; mode = MODE_SYSCALL;\n", bi);
               }
@@ -2342,6 +2349,11 @@ int aco_jit_emit_glsl(const aco_program_view_t *prog,
   sb_printf(&out, "        }\n");
   sb_printf(&out, "        if (callAct != 0u) {\n");
   sb_printf(&out, "            uint act = callAct; callAct = 0u;\n");
+  if (hot_fast_mem) {
+    sb_printf(&out, "            if (act == 4u) {\n");
+    sb_printf(&out, "                if (!fastMem(pendingSysId)) { mode = MODE_SYSCALL; return; }\n");
+    sb_printf(&out, "            } else\n");
+  }
   sb_printf(&out, "            if (act == 3u) {\n");
   sb_printf(&out, "                if (depth == 0u) { mode = MODE_DONE; return; }\n");
   sb_printf(&out, "                uint hint = popCallFrame();\n");

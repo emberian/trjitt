@@ -1228,6 +1228,90 @@ int execSyscall(uint sysId, uint rawHash, uint nextPc) {
     return 0;
 }
 
+#ifdef ACO_FAST_MEM
+// sol_memcpy_, sol_memset_ and sol_memcmp_ for compiled code, when every operand is one span the
+// straight-line resolvers know and the destination (the result word of a compare) starts on a
+// word. Same charges, checks, stores and result as execSyscall, in a fraction of its instructions.
+// `false` leaves the lane untouched for execSyscall to decide: a fault, a budget that runs out,
+// overlapping or long ranges, data in overlay lines.
+const uint FAST_MEM_MAX = 4096u;
+
+// Lane word of byte `a` when [a, a + n) is one writable lane-backed span (stack, heap, a
+// lane-private input segment), marking the stack and heap chunks it covers; else 0xffffffff
+uint spanForWrite(uint64_t a, uint n) {
+    uint hi = uint(a >> 32), lo = uint(a);
+    uvec4 s = inputSeg(lo);
+    bool inLut = (hi == 4u), isStk = (hi == 2u), isHp = (hi == 3u);
+    uint segLo  = inLut ? s.x : 0u;
+    uint segLen = inLut ? s.y : (isStk ? cfg.stackWords * 4u : (isHp ? cfg.heapWords * 4u : 0u));
+    uint rel = lo - segLo;
+    bool ok = n <= segLen && rel <= segLen - n &&
+              (!inLut || ((lo >> 11) < 512u && s.z < 0x80000000u && (s.w & 1u) != 0u));
+    if (!ok) return 0xffffffffu;
+    if (isStk) markStack(lo >> 2, (lo + n - 1u) >> 2);
+    if (isHp)  heapTouch |= touchRange(lo >> 2, (lo + n - 1u) >> 2, HEAP_SHIFT);
+    return (inLut ? (ZONE_PRIV + s.z) : (isStk ? ZONE_STACK : ZONE_HEAP)) + ((lo - (segLo & ~3u)) >> 2);
+}
+
+// A window (WIN_SRC_* | word of byte `a`) when [a, a + n) is one readable span; else 0xffffffff
+uint spanForRead(uint64_t a, uint n) {
+    uint wb = fastResolveRoWord(a, n, 0u);
+    if (wb == 0xffffffffu) return wb;
+    uint src = wb >> 30, idx = wb & 0x3fffffffu;
+    return (src == 0u) ? idx : ((src == 1u) ? (WIN_SRC_PROG | idx) : (WIN_SRC_SHARED | idx));
+}
+
+bool fastMem(uint sysId) {
+    bool cmp = (sysId == 5u), cpy = (sysId == 2u);
+    uint64_t dstAddr = cmp ? r4 : r1;
+    if (r3 > uint64_t(FAST_MEM_MAX) || (uint(dstAddr) & 3u) != 0u) return false;
+    uint n = uint(r3);
+    int64_t cost = int64_t(max(10u, n / 250u));
+    if (cu < cost || (cpy && r1 < r2 + uint64_t(n) && r2 < r1 + uint64_t(n))) return false;
+    uint a = 0u, b = 0u, dst = 0u, outLen = cmp ? 4u : n;
+    if (n != 0u && cmp)        { a = spanForRead(r1, n); if (a == 0xffffffffu) return false; }
+    if (n != 0u && (cmp || cpy)) { b = spanForRead(r2, n); if (b == 0xffffffffu) return false; }
+    if (outLen != 0u)          { dst = spanForWrite(dstAddr, outLen); if (dst == 0xffffffffu) return false; }
+    // Nothing below can fail
+    cu -= cost;
+    r0 = 0ul;
+    uint pa = uint(r1) & 3u, pb = uint(r2) & 3u, nw = n >> 2, tail = (1u << ((n & 3u) * 8u)) - 1u;
+    if (cmp) {
+        int diff = 0;
+        bool differ = false;
+        uint words = (n + 3u) >> 2;
+        [[dont_unroll]] for (uint k = 0u; k < words && !differ; k += 8u) {
+            uint x[8], y[8];
+            winWords8(a, pa + 4u * k, (pa + n - 1u) >> 2, x);
+            winWords8(b, pb + 4u * k, (pb + n - 1u) >> 2, y);
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                // the last word may be partial; the first differing byte is the lowest one
+                uint d = (x[j] ^ y[j]) & ((k + j < nw) ? 0xffffffffu : tail);
+                if (!differ && k + j < words && d != 0u) {
+                    uint sh = uint(findLSB(d)) & ~7u;
+                    diff = int((x[j] >> sh) & 255u) - int((y[j] >> sh) & 255u);
+                    differ = true;
+                }
+            }
+        }
+        L_ST32(dst, uint(diff));
+        return true;
+    }
+    uint fill = (uint(r2) & 255u) * 0x01010101u;
+    [[dont_unroll]] for (uint k = 0u; k < nw; k += 8u) {
+        uint v[8];
+        if (cpy) winWords8(b, pb + 4u * k, (pb + n - 1u) >> 2, v);
+        [[unroll]] for (uint j = 0u; j < 8u; j++) if (k + j < nw) L_ST32(dst + k + j, cpy ? v[j] : fill);
+    }
+    if ((n & 3u) != 0u) {
+        uint v[8];
+        if (cpy) winWords8(b, pb + 4u * nw, (pb + n - 1u) >> 2, v);
+        L_ST32(dst + nw, (L_LD32(dst + nw) & ~tail) | ((cpy ? v[0] : fill) & tail));
+    }
+    return true;
+}
+#endif
+
 #if !defined(ACO_SLIM_HOT) || defined(ACO_NEED_EVAL_ALU)
 uint64_t evalAlu(uint cls, uint k, bool rr, uint64_t a, uint64_t b) {
     bool v2 = (sbpfVer == 2u);

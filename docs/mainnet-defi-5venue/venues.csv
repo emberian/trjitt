@@ -1,0 +1,6 @@
+venue,title,anchors,transactions,invocations,top_level,failed,programs,vm_cu,syscalls,mean_regions,pda_syscalls,cpi_syscalls,mem_syscalls
+pump,Pump.fun bonding curve,6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P,6,37,10,0,8,240852,1230,17.43,59,34,1075
+pumpswap,PumpSwap AMM,pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA,41,569,151,3,17,2562673,13618,10.25,468,468,11943
+propamm,Prop AMM,dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN,191,1526,1526,0,1,17160647,119791,18.0,0,0,116739
+meteora,Meteora DAMM v2 and DLMM,cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo,12,141,55,0,10,485274,1261,9.35,25,97,955
+clmm,Raydium CLMM and Orca Whirlpool,CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc,19,134,42,0,21,1011071,4083,16.13,68,93,3728

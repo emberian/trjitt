@@ -122,6 +122,9 @@ uint64_t native_size(const LeanSvmCompiledProgram *p, int baseline) {
     return (baseline ? old_size : lean_svm_jit_program_code_len)(p);
 }
 
+// Wait for the background compiler to publish every promotion queued so far.
+void native_flush(void) { lean_svm_jit_flush_promotions(); }
+
 void native_free(LeanSvmCompiledProgram *p, int baseline) {
     (baseline ? old_free : lean_svm_jit_free_program)(p);
 }

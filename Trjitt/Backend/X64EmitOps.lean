@@ -1511,6 +1511,144 @@ def emitX64DeadSiblingGuard (b : CodeBuf) (g : WindowGuardPlan) (tbl : Int32)
   let b := emitJccFixup b .a miss
   emitAdd64rm b w ptr tbl
 
+/-- Context offset of the ext-region index the last load lookup resolved. It reuses
+    `exit_code`: emitted code clears that field before every call to the host, reads it only
+    directly after such a call returns and writes it on every halt (`emitX64EpilogueCommon`),
+    so it carries nothing while guest code runs. Any value found there is only a hint. -/
+abbrev ctxOffExtLast : Int32 := ctxOffExitCode
+
+/-- Fast path in front of a load lookup helper (`emitX64TranslateHelper _ _ false` or the
+    ext-region window resolver): resolves a load that lies inside one `ext_regions` entry and
+    falls through into the helper for everything else.
+    - Entry as for the helper: `rax = vaddr`, `rcx = width`, `ctx` at `[rsp + ctxOff]`.
+    - The entry the previous lookup resolved is tried first, then the same binary search the
+      helper runs. An entry is taken only when `[vaddr, vaddr + width)` lies inside it; entries
+      are sorted, pairwise disjoint and disjoint from the flat regions, so the helper would
+      return the same pointer. A hit returns `rax = host_ptr + (vaddr - vm_addr)`.
+    - An empty table, an address below the first entry (every flat region), an address between
+      or past the entries, and a range that leaves its entry all reach the helper with `rax`,
+      `rcx` and the stack as at entry.
+    - Preserves every register except `rax` and `RFLAGS`. -/
+def emitX64ExtLoadFast (b : CodeBuf) (ctxOff : Int32) : CodeBuf :=
+  let b := emitPush64 b r11
+  let b := emitMov64rm b r11 rsp (ctxOff + 8)
+  let b := emitMov64rm b r11 r11 ctxOffExtRegionsCount
+  let b := emitTest64rr b r11 r11
+  let none1 := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitMov64rm b r11 rsp (ctxOff + 8)
+  let b := emitMov64rm b r11 r11 ctxOffExtRegionsPtr         -- `r11 := ptr`
+  let b := emitTest64rr b r11 r11
+  let none2 := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitCmp64rm b rax r11 0                           -- below `ext_regions[0]`: not ext
+  let none3 := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitPush64 b r10
+  let b := emitPush64 b r12
+  let b := emitPush64 b r13
+  let b := emitPush64 b r14
+  let b := emitMov64rm b r12 rsp (ctxOff + 40)
+  let b := emitMov32rm b r13 r12 ctxOffExtLast               -- `r13 := remembered index`
+  let b := emitMov64rm b r12 r12 ctxOffExtRegionsCount       -- `r12 := hi = count`
+  -- Remembered entry: `idx < count` and the range inside `ext_regions[idx]`.
+  let b := emitAlu64rr b .cmp r13 r12
+  let miss1 := b.bytes.size
+  let b := emitJccRel8 b .ae 0
+  let b := emitShift64imm b .shl r13 5
+  let b := emitAlu64rr b .add r13 r11                        -- `r13 := &ext_regions[idx]`
+  let b := emitMov64rr b r10 rax
+  let b := emitMov64rm b r14 r13 0                           -- `vm_addr`
+  let b := emitAlu64rr b .sub r10 r14                        -- `r10 := off = vaddr - vm_addr`
+  let miss2 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitMov64rm b r14 r13 8                           -- `len`
+  let b := emitAlu64rr b .sub r14 rcx                        -- `len - width`
+  let miss3 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitAlu64rr b .cmp r10 r14                        -- `off <= len - width`
+  let miss4 := b.bytes.size
+  let b := emitJccRel8 b .a 0
+  let hitJmp := b.bytes.size + 1
+  let b := emitJmpRel32 b 0
+  -- Binary search (`lo = r13`, `hi = r12`), as in the helper.
+  let searchOff := b.bytes.size
+  let b := emitAlu32rr b .xor r13 r13
+  let loopOff := b.bytes.size
+  let b := emitAlu64rr b .cmp r13 r12
+  let doneJcc := b.bytes.size
+  let b := emitJccRel8 b .ae 0
+  let b := emitMov64rr b r14 r12
+  let b := emitAlu64rr b .sub r14 r13
+  let b := emitShift64imm b .shr r14 1
+  let b := emitAlu64rr b .add r14 r13                        -- `r14 := mid`
+  let b := emitMov64rr b r10 r14
+  let b := emitShift64imm b .shl r10 5
+  let b := emitAlu64rr b .add r10 r11
+  let b := emitMov64rm b r10 r10 0                           -- `entry[mid].vm_addr`
+  let b := emitAlu64rr b .cmp rax r10
+  let b := emitCmovcc64rr b .b r12 r14                       -- `vaddr < vm_addr => hi := mid`
+  let b := emitLea64Disp b r14 r14 1
+  let b := emitCmovcc64rr b .ae r13 r14                      -- `vaddr >= vm_addr => lo := mid + 1`
+  let backJmp := b.bytes.size
+  let b := emitJmpRel8 b 0
+  let doneOff := b.bytes.size
+  -- Candidate `idx = lo - 1`. `lo > 0` on a sorted table, since `vaddr >= ext_regions[0].vm_addr`.
+  let b := emitTest64rr b r13 r13
+  let out0 := b.bytes.size
+  let b := emitJccRel8 b .e 0
+  let b := emitAlu64ri32 b .sub r13 1
+  let b := emitMov64rr b r12 r13                             -- `r12 := idx`
+  let b := emitShift64imm b .shl r13 5
+  let b := emitAlu64rr b .add r13 r11                        -- `r13 := &ext_regions[idx]`
+  let b := emitMov64rr b r10 rax
+  let b := emitMov64rm b r14 r13 0
+  let b := emitAlu64rr b .sub r10 r14                        -- `r10 := off`
+  let out1 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitMov64rm b r14 r13 8
+  let b := emitAlu64rr b .sub r14 rcx
+  let out2 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitAlu64rr b .cmp r10 r14
+  let out3 := b.bytes.size
+  let b := emitJccRel8 b .a 0
+  let b := emitMov64rm b r14 rsp (ctxOff + 40)
+  let b := emitMov32mr b r14 ctxOffExtLast r12               -- remember `idx`
+  -- Hit: `r13 = &ext_regions[idx]`, `r10 = off`.
+  let hitOff := b.bytes.size
+  let b := emitMov64rm b rax r13 16
+  let b := emitAlu64rr b .add rax r10
+  let b := emitPop64 b r14
+  let b := emitPop64 b r13
+  let b := emitPop64 b r12
+  let b := emitPop64 b r10
+  let b := emitPop64 b r11
+  let b := emitRet b
+  -- Not resolved here: restore and continue in the helper.
+  let out5Off := b.bytes.size
+  let b := emitPop64 b r14
+  let b := emitPop64 b r13
+  let b := emitPop64 b r12
+  let b := emitPop64 b r10
+  let out1Off := b.bytes.size
+  let b := emitPop64 b r11
+  b.withBytes fun bytes0 =>
+    let bytes := patchRel32At bytes0 none1 out1Off
+    let bytes := patchRel32At bytes none2 out1Off
+    let bytes := patchRel32At bytes none3 out1Off
+    let bytes := patchRel8At bytes miss1 searchOff
+    let bytes := patchRel8At bytes miss2 searchOff
+    let bytes := patchRel8At bytes miss3 searchOff
+    let bytes := patchRel8At bytes miss4 searchOff
+    let bytes := patchRel32At bytes hitJmp hitOff
+    let bytes := patchRel8At bytes doneJcc doneOff
+    let bytes := patchRel8At bytes backJmp loopOff
+    let bytes := patchRel8At bytes out0 out5Off
+    let bytes := patchRel8At bytes out1 out5Off
+    let bytes := patchRel8At bytes out2 out5Off
+    patchRel8At bytes out3 out5Off
+
 /-! ## 7. Shared Out-Of-Line Slow-Path Memory Translation Helpers (Zero Inline Bloat!) -/
 
 /-- Emit the shared out-of-line memory translation subroutine (called via `CALL rel32`).

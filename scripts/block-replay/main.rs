@@ -38,6 +38,7 @@ extern "C" {
     ) -> i64;
     fn native_size(p: *const c_void, baseline: i32) -> u64;
     fn native_free(p: *mut c_void, baseline: i32);
+    fn native_flush();
     fn execute(
         p: *const c_void,
         state: *mut c_void,
@@ -785,6 +786,13 @@ fn main() {
                 .map(|r| State::new(r.clone(), programs[r.program].exe(engine), engine))
                 .collect();
             replay(&mut states, &programs, engine, round);
+            // The background compiler runs at idle priority. A replay pinned to one core
+            // never lets it finish, so a tiered handle would stay in its first generation.
+            // BLOCK_TIER_FLUSH waits for queued promotions between passes, outside the
+            // measured interval. The active sizes below show when each handle changed.
+            if engine == Tiered && env::var_os("BLOCK_TIER_FLUSH").is_some() {
+                unsafe { native_flush() }
+            }
             #[cfg(feature = "llvm-profile")]
             if engine == Rust {
                 assert_eq!(rounds, 0);

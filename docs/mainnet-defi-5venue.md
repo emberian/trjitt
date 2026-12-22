@@ -1,0 +1,171 @@
+# Five DeFi venues from mainnet slot 482,653,434
+
+Across the five venues trjitt quick replays 2,407 recorded invocations in **40.59 ms**, **2.02×** the throughput of the Agave x86-64 JIT (82.09 ms) and 2.42× Firedancer's interpreter (98.21 ms). Every pass of every engine reproduced exit kind, r0, remaining compute units and all writable memory of every invocation. The baskets hold 269 transactions and **83.07%** of the slot's VM compute units.
+
+Profiling the largest venue led to one general change in the x86-64 backend: a fast path in front of the out-of-line account-region lookup. Quick and full now retire **15% fewer instructions on every venue**. Time moved far less, 2% to 6% depending on the control, because the removed instructions were cheap. The profile after the change puts emitted code at the same cycle count as the path-specialized LLVM build on the Prop AMM. [What the profile showed](#what-the-profile-showed) has the measurements and what is left.
+
+The simulation engine runs the same venues' transactions **2.5× to 6.2×** faster than stock LiteSVM on one thread, with compute units and every account's postimage equal to the chain on all 233 transactions the fixture tool can capture. A new program-address memo accounts for 6% to 15% of that on the three venues that derive addresses. Pump.fun has no fixture yet; see [Coverage](#coverage).
+
+## The venues
+
+A transaction belongs to a venue when any of its invocations, top level or through CPI, runs one of the venue's anchor programs. A basket keeps every invocation of its transactions, so the token, fee and router programs a venue calls are measured with it. Two transactions touch both Meteora and a CLMM and sit in both baskets.
+
+| Venue | Anchor programs | Transactions | Invocations | VM CU | Programs | Syscalls | Regions per call |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Pump.fun bonding curve | `6EF8rrecthR5…` | 6 | 37 | 240,852 | 8 | 1,230 | 17.4 |
+| PumpSwap AMM | `pAMMBay6oceH…` | 41 | 569 | 2,562,673 | 17 | 13,618 | 10.3 |
+| Prop AMM | `dammHkt7jmyt…` | 191 | 1,526 | 17,160,647 | 1 | 119,791 | 18.0 |
+| Meteora DAMM v2 and DLMM | `cpamdpZCGKUy…`, `LBUZKhRxPF3X…` | 12 | 141 | 485,274 | 10 | 1,261 | 9.4 |
+| Raydium CLMM and Orca Whirlpool | `CAMMCzo5YL8w…`, `whirLbMiicVd…` | 19 | 134 | 1,011,071 | 21 | 4,083 | 16.1 |
+
+The Pump.fun basket is small: the curve is reached only through routers in this slot, 12 calls in 6 transactions. In the PumpSwap basket the AMM itself is 61% of compute units, the Associated Token Account program 13%, Token-2022 8% and the fee program 5%. Three PumpSwap invocations fail on chain and are replayed as failures. Every Prop AMM transaction is eight top-level calls of the one program, each about 11,200 CU with 78 memory syscalls. [programs.csv](mainnet-defi-5venue/programs.csv) lists every program of every basket.
+
+A venue here is whatever one slot contained. The Pump.fun, Meteora and CLMM rows rest on 37, 141 and 134 invocations.
+
+## Execution on one core
+
+One isolated Zen 5 core at 4.000 GHz (AMD Ryzen AI 9 HX PRO 370, Linux 7.0). Other cores of the machine were busy throughout, with one-minute load between 23 and 37, so compare rows within a table and read differences of a few percent across tables as noise. One process per venue ran a first pass with each engine and then 24 warm passes in rotating order. Counters are user-mode medians per pass.
+
+| Engine | Five venues, ms | ns/CU | Instructions | Cycles | Branch misses | vs Agave JIT |
+|---|---:|---:|---:|---:|---:|---:|
+| trjitt full | 41.036 | 1.912 | 191,403,422 | 161,773,938 | 110,953 | 2.00× |
+| trjitt quick | 40.591 | 1.891 | 193,739,985 | 160,223,864 | 112,849 | 2.02× |
+| trjitt tiered | 40.970 | 1.909 | 191,581,638 | 162,142,974 | 110,582 | 2.00× |
+| trjitt compact | 50.123 | 2.336 | 329,557,568 | 197,543,132 | 137,742 | 1.64× |
+| trjitt on the fly | 53.582 | 2.497 | 334,913,779 | 211,967,128 | 166,890 | 1.53× |
+| Agave x86-64 JIT | 82.087 | 3.825 | 785,434,008 | 325,134,604 | 716,547 | 1.00× |
+| Firedancer C | 98.207 | 4.576 | 584,829,479 | 388,899,609 | 4,688,195 | 0.84× |
+
+Per venue, warm median in ms and throughput against the Agave JIT in the same process:
+
+| Engine | Pump.fun | PumpSwap | Prop AMM | Meteora | CLMM |
+|---|---:|---:|---:|---:|---:|
+| trjitt full | 0.502 (2.68×) | 4.011 (2.82×) | 33.498 (1.85×) | 0.953 (2.29×) | 2.072 (2.47×) |
+| trjitt quick | 0.493 (2.73×) | 3.957 (2.86×) | 33.142 (1.87×) | 0.945 (2.30×) | 2.054 (2.49×) |
+| trjitt tiered | 0.510 (2.64×) | 3.964 (2.85×) | 33.485 (1.86×) | 0.943 (2.31×) | 2.068 (2.48×) |
+| trjitt compact | 0.572 (2.35×) | 5.143 (2.20×) | 40.999 (1.52×) | 1.043 (2.09×) | 2.366 (2.16×) |
+| trjitt on the fly | 0.777 (1.73×) | 6.186 (1.83×) | 41.824 (1.49×) | 1.493 (1.46×) | 3.303 (1.55×) |
+| Agave x86-64 JIT | 1.345 | 11.309 | 62.133 | 2.177 | 5.122 |
+| Firedancer C | 1.133 (1.19×) | 11.388 (0.99×) | 78.589 (0.79×) | 2.418 (0.90×) | 4.679 (1.09×) |
+
+Mean time per invocation under quick is 13.3 µs for Pump.fun, 7.0 µs for PumpSwap, 21.7 µs for the Prop AMM, 6.7 µs for Meteora and 15.3 µs for the CLMMs. [execution.csv](mainnet-defi-5venue/execution.csv) has instructions, cycles, branches, branch misses and DRAM fills for every venue and engine.
+
+The Prop AMM is where trjitt's lead over the Agave JIT is smallest. Half of that venue's cycles are spent outside any VM, in the host applying the recorded effect of 119,791 memory syscalls, and that half is the same for every engine.
+
+Tiered starts each program on the fly and promotes it to quick and then full on a background thread that runs at idle priority. Confined to the one measured core that thread never gets to run: in a first measurement tiered stayed at its on-the-fly speed for all 24 passes. The runner now waits for queued promotions between passes, outside the timed interval (`BLOCK_TIER_FLUSH`), and the tiered row is the median of the passes after its last promotion. A host that pins a thread to a core and leaves no other core to the compiler will see the on-the-fly row.
+
+### Compilation
+
+Sum over the programs of each basket, one thread per engine as the batch compiler schedules it.
+
+| Venue | Programs | full ms / bytes | quick ms / bytes | compact ms / bytes | on the fly ms / active bytes | Agave ms / bytes | Firedancer load ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Pump.fun | 8 | 955 / 24.8 M | 514 / 16.1 M | 150 / 8.1 M | 12 / 0.55 M | 38 / 20.6 M | 4.6 |
+| PumpSwap | 17 | 1,825 / 44.5 M | 992 / 30.6 M | 292 / 15.3 M | 17 / 1.59 M | 63 / 39.1 M | 8.2 |
+| Prop AMM | 1 | 254 / 5.08 M | 123 / 4.01 M | 37 / 1.93 M | 3.1 / 0.14 M | 8.0 / 4.73 M | 1.4 |
+| Meteora | 10 | 1,364 / 32.4 M | 731 / 22.6 M | 207 / 11.3 M | 15 / 1.03 M | 46 / 29.0 M | 5.7 |
+| CLMM | 21 | 2,649 / 58.8 M | 1,413 / 43.2 M | 404 / 21.4 M | 23 / 1.97 M | 87 / 54.2 M | 11.0 |
+
+Quick emits less code than the Agave JIT on every venue and takes 13 to 16 times as long to do it. On-the-fly compiles 3% to 5% of the code and is the mode to start in; its row above is the price of staying there. Tiered ends at the full sizes after promotion. [compile.csv](mainnet-defi-5venue/compile.csv) has the exact figures.
+
+## What the profile showed
+
+The slot's [comparison with an LLVM build specialized to the paths taken](mainnet-block-bench.md#how-the-engines-ran) left quick 5.5 ms behind, 4.2 ms of it in the Prop AMM. `xray.py` samples retired instructions inside the timed passes only and attributes them to modules and to addresses of emitted code.
+
+**Entry and exit are not the gap.** The C entry (`trjitt_host_exec`) is 0.3% of the Prop AMM's instructions and 1.5% of its cycles; it walks the 18-entry region table of each call once to check its host pointers.
+
+**The gap was one helper.** Emitted code was 69% of retired instructions, and **46% of those sat in 2 KiB at the end of the image**: the out-of-line lookups that translate a guest address through the region table (`TrjittNativeCtx.ext_regions_ptr`). With account data mapped directly, each account is its own region, so almost every read of account data that the inline window check cannot serve lands there. A lookup cost about 170 instructions: tag tests for stack, input and heap, the rodata range, then a branch-free binary search, 13 instructions a step, over 18 entries.
+
+**The change.** `emitX64ExtLoadFast` (`Trjitt/Backend/X64EmitOps.lean`) is a prefix the eager emitter places in front of both load lookups. It answers a load that lies inside one region entry and falls through into the unchanged helper for anything else.
+
+* An address below the first entry belongs to a flat region and leaves after one comparison.
+* Otherwise the entry the previous lookup resolved is tried first, then the same binary search. An entry is taken only when the whole access lies inside it.
+* The remembered index lives in `exit_code`, which emitted code clears before every host call, reads only directly after one returns and writes on every halt. Whatever is found there is a hint: an index past the table or pointing at the wrong entry fails the range test and the search runs.
+* Region entries are sorted, pairwise disjoint and disjoint from the flat regions, which is the contract the backend proofs already state for the host (`GuestMapped.ext_sorted`, `ext_flat_disj`). Under it an access inside one entry is in no other region, so the helper would return the same pointer.
+
+Neither lookup helper changed by a byte, for loads or stores, and no frame or context layout moved. The store path, the compact and on-the-fly generators and ARM64 do not have the prefix.
+
+[tests/ext_load_fast.c](../tests/ext_load_fast.c) checks loads through a region table against a model: 4,000 random scripts, 109,199 loads at entry edges, across entry ends, in gaps, below and above the table and wrapping past 2⁶⁴, with 21,859 swaps of the whole table mid-run so that the remembered index goes stale. Full, quick, compact and on the fly agree with the model and with each other on exit code, r0, compute units and fault fields. It passes on the library before the change as well, as it should.
+
+### Before and after
+
+Instruction counts repeat to within a few hundred between runs. Both libraries were built from the same commit by the same toolchain.
+
+| | Instructions before | after | change | Profiled LLVM |
+|---|---:|---:|---:|---:|
+| Prop AMM, quick | 186,536,673 | 158,660,468 | −14.9% | 154,737,088 |
+| Prop AMM, full | 183,562,452 | 157,241,241 | −14.3% | |
+| Whole slot (2,960 invocations), quick | 267,352,450 | 223,970,298 | −16.2% | 208,324,372 |
+| Five venues, quick | 229,616,005 | 193,739,982 | −15.6% | |
+| Five venues, full | 224,951,201 | 191,403,418 | −14.9% | |
+
+Quick's instruction count on the Prop AMM went from 20.5% above the LLVM build to 2.5% above it. Per venue the reduction is 18.7% for Pump.fun, 19.5% for PumpSwap, 15.0% for the Prop AMM, 16.6% for Meteora and 16.5% for the CLMMs. Compact, on the fly, Agave and Firedancer moved by less than 0.05%, as they should.
+
+Time is a weaker result. The search the prefix skips was straight-line code over entries already in the first-level cache, and these workloads wait on memory: each pass takes 400,000 fills from DRAM.
+
+* Against the Agave JIT in the same process, two alternations of before and after ([ab.csv](mainnet-defi-5venue/ab.csv)): quick's five-venue time fell 0.2% while Agave's rose 2.3%, a relative gain of about 2.5%. Per venue quick moved between −3.6% and +0.4%, with the Prop AMM's own cycle count varying by 14% between the two baseline runs.
+* Against the LLVM build in the same process: quick took 1.13× its time on the Prop AMM before (two runs: 1.129, 1.139) and 1.065× after (1.063, 1.068); on the whole slot 1.116× before and 1.052× after.
+
+A cycle profile after the change gives emitted code 49.5% of the Prop AMM's cycles and the LLVM build's generated code 52.3% of its own. Taken with the run totals that is about 58 million cycles per pass for each. The remainder of the difference is at the host boundary: the C entry (1.5% of cycles), the benchmark's callback shim (1.0%) and its argument marshalling for 119,791 syscalls per pass (7.8% against the LLVM build's 5.3% for the same events). That boundary is where the next gain on this venue is, and part of it belongs to the benchmark harness and not to trjitt.
+
+## Simulation throughput
+
+`fixtures.py` cuts one fixture per venue transaction with the existing capture tool: the accounts the transaction read, the slot's sysvars, its instructions, and beside it the accounts as the chain left them. `sim_venues.c` runs them on the simulation engine (`sim/`) and `litesvm_venues.rs` on stock LiteSVM 0.18.3. Each checks one simulation of each fixture against the capture before timing anything: success, compute units, and owner, lamports and data of every account. Both return logs, inner instructions, return data and every account's postimage. One thread, same core as above, 100 simulations per fixture.
+
+| Venue | Fixtures | Equal to chain, both engines | Mean CU | trjitt sim µs | sims/s | LiteSVM µs | sims/s | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| PumpSwap | 30 of 41 | 30 | 104,504 | 63.3 | 15,799 | 391.4 | 2,555 | 6.2× |
+| Prop AMM | 191 of 191 | 191 | 98,026 | 122.2 | 8,184 | 308.9 | 3,238 | 2.5× |
+| Meteora | 7 of 12 | 7 | 48,271 | 33.9 | 29,509 | 206.6 | 4,840 | 6.1× |
+| CLMM | 5 of 19 | 5 | 40,792 | 25.5 | 39,252 | 133.0 | 7,519 | 5.2× |
+| Pump.fun | 0 of 6 | | | | | | | |
+
+All 233 captured transactions match the chain on both engines in compute units and in every account. [simulation.csv](mainnet-defi-5venue/simulation.csv) has each fixture.
+
+The Prop AMM ratio is the lowest for the reason given above: a simulated transaction there makes about 630 syscalls, nearly all of them memory copies, and both engines spend their time copying.
+
+### The program-address memo
+
+`sol_try_find_program_address` and `sol_create_program_address` compute a function of the seed count, seed lengths, seed bytes and program id and of nothing else. Each simulation worker now remembers the answers it has computed, keyed by exactly those bytes (up to 8 seeds and 128 seed bytes; anything larger runs the search as before). An answer taken from the memo performs the reads and writes of the search and charges what the search charges: 1,500 units for the call and 1,500 for each bump tried before the one that succeeds. When the remaining units do not cover that, the search itself runs and stops where it always did.
+
+The engine test compares 13 cases with an independent implementation that reproduces the address in the Solana documentation's example (seed `helloWorld` under the System program, bump 254), requires a search's units to equal one `sol_create_program_address` call plus 1,500 per skipped bump, and sweeps 230 compute limits across the search with and without a remembered answer.
+
+Measured on the first 16 fixtures of each venue, same engine with the memo disabled and enabled, two alternations:
+
+| Venue | Memo answers per simulation | Without µs | With µs | Change | Saved per answer |
+|---|---:|---:|---:|---:|---:|
+| PumpSwap | 11.5 | 74.6 | 63.1 | −15.4% | 1.0 µs |
+| Meteora | 2.3 | 37.0 | 33.8 | −8.7% | 1.4 µs |
+| CLMM | 2.6 | 27.1 | 25.5 | −5.7% | 0.6 µs |
+
+A PumpSwap transaction derives eleven addresses, mostly associated token accounts with bump 255, which is the cheapest case for the search: one SHA-256 and a curve test whose result the engine already cached. A transaction that only derives one such address goes from 2.05 µs to 0.77 µs.
+
+## Coverage
+
+* **Pump.fun has no simulation fixture.** The capture tool takes transactions that succeed, whose top-level instructions are sBPF programs, two-account System transfers or ComputeBudget, with at most 40 accounts per instruction. Of the 36 venue transactions it rejects, 12 carry another System instruction at top level, 7 failed on chain, 6 pass more than 40 accounts, 4 have a System transfer to an account no program reads and one has instruction data too long for its packet. All 6 Pump.fun transactions are among them. [fixtures.csv](mainnet-defi-5venue/fixtures.csv) lists each one. The execution tables above do cover those transactions.
+* **The GPU megakernel was not run** on these baskets.
+* **One slot.** A 27-slot capture of the same day exists in a different record format; the baskets here come from slot 482,653,434 alone.
+* **The load prefix is x86-64, eager generators only.** Compact and on the fly retire 70% more instructions than quick on these venues and would gain from it; their runtime layout is covered by proofs that this change left alone.
+* **Timing was taken on a shared machine.** Instruction counts are exact; times carry the noise described above.
+
+## Reproduce
+
+Prepare and build the block replay as in [mainnet-block-bench.md](mainnet-block-bench.md#reproduce-phase-2), with `FIREDANCER_DIR` set. `$OUT` is that prepared directory, `$OUT/records` its record dump and `$CONTEXT` the block context it was dumped from; both are only read.
+
+```bash
+python3 scripts/defi-5venue-bench/venues.py "$OUT/records" venues
+RUN_WRAPPER="taskset -c 2" bash scripts/defi-5venue-bench/run.sh "$OUT" venues results
+python3 scripts/defi-5venue-bench/report.py results
+
+# where one program's time goes inside emitted code
+taskset -c 2 python3 scripts/defi-5venue-bench/xray.py "$OUT" "$OUT/records" dammHkt7 Quick xray
+
+# simulation throughput
+python3 scripts/defi-5venue-bench/fixtures.py "$OUT/records" "$CONTEXT" venues fixtures
+cc -std=c17 -O3 -pthread -Iinclude ffi/trjitt_simd_batch.c sim/trjitt_sim_engine.c \
+   scripts/defi-5venue-bench/sim_venues.c -L.lake/build/lib -lleansvm_jit -o sim_venues
+SIM_VENUES=$PWD/sim_venues LITESVM_VENUES=/path/to/litesvm-venues RUN_WRAPPER="taskset -c 2" \
+  bash scripts/defi-5venue-bench/sim.sh fixtures "$OUT/records" sim-results
+```
+
+`litesvm_venues.rs` builds as the single binary of a crate with the dependencies of the LiteSVM bench in [provider-simulation-engine.md](provider-simulation-engine.md). `run.sh` takes `ENGINES` (add `Llvm` with `BLOCK_LLVM` set for the profiled build) and `TRJITT_LIBDIR` to compare two libraries; `report.py results baseline` prints the change between two runs.

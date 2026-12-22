@@ -2258,7 +2258,8 @@ private def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input)
     let b := emitX64InitRegionTables ir.version plan.cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi
     emitRet b
   let st := st.markTargetHere targets.translateLoad
-  let st := st.withCb fun b => emitX64TranslateHelper ir.version plan.cfg false b none
+  let st := st.withCb fun b =>
+    emitX64TranslateHelper ir.version plan.cfg false (emitX64ExtLoadFast b (frameOffCtx + 16)) none
   let st := st.markTargetHere targets.translateStore
   let st := st.withCb fun b => emitX64TranslateHelper ir.version plan.cfg true b (some targets.refreshWinTables)
   let st :=
@@ -2269,7 +2270,7 @@ private def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input)
   let st :=
     if st.hasWinExtLoad then
       let s1 := st.markTargetHere targets.winExtLoad
-      s1.withCb fun b => emitX64ResolveWindowExtHelper false b
+      s1.withCb fun b => emitX64ResolveWindowExtHelper false (emitX64ExtLoadFast b (frameOffCtx + 24))
     else st
   let st :=
     if st.hasWinExtStore then

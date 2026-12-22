@@ -1,0 +1,58 @@
+venue,program,name,calls,top_level,vm_cu,syscalls,cu_share
+pump,6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P,Pump.fun,12,0,157934,1078,65.57
+pump,6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB,,1,1,21384,38,8.88
+pump,TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb,Token-2022,8,0,18957,34,7.87
+pump,ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL,Associated Token Account,4,3,14914,34,6.19
+pump,GMgnVFR8Jb39LoXsEVzb3DvBy3ywCmdmJquHUy1Lrkqb,,1,1,14179,6,5.89
+pump,FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9,,9,5,11806,28,4.9
+pump,pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ,Pump fee program,1,0,1573,12,0.65
+pump,TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA,SPL Token,1,0,105,0,0.04
+pumpswap,pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA,PumpSwap,85,36,1563143,11671,61.0
+pumpswap,ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL,Associated Token Account,55,53,336751,526,13.14
+pumpswap,TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb,Token-2022,73,0,196036,348,7.65
+pumpswap,pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ,Pump fee program,33,0,135783,399,5.3
+pumpswap,DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH,,5,1,63651,183,2.48
+pumpswap,BiSoNHVpsVZW2F7rx2eQ59yQwKxzU5NvBcmKshCSUypi,,1,0,48729,19,1.9
+pumpswap,MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr,,1,1,48710,2,1.9
+pumpswap,SSwpkEEcbUqx4vtoEByFjSkhKdCT862DNVb52nZg1UZ,,1,0,47212,61,1.84
+pumpswap,TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA,SPL Token,301,52,28827,140,1.12
+pumpswap,6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB,,1,1,22135,29,0.86
+pumpswap,HBVw6bZtcCaezhcBrmfyXBSBRWCdv72271xQ4GPvms2z,,1,0,18261,29,0.71
+pumpswap,JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4,Jupiter v6,2,1,12540,104,0.49
+pumpswap,675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8,,1,0,10728,56,0.42
+pumpswap,MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms,,1,0,8134,21,0.32
+pumpswap,Cug1qpLfdHNv86MMuJfDV9DyZWpwuemzyBeNhAtNpsjX,,1,1,8052,5,0.31
+pumpswap,FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9,,6,4,7302,20,0.28
+pumpswap,6kT6UCwVfLCKKNg3ZkgoWeru5LXVq7W1jZrcTgR2cxLb,,1,1,6679,5,0.26
+propamm,dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN,Prop AMM,1526,1526,17160647,119791,100.0
+meteora,cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG,Meteora DAMM v2,22,10,121103,255,24.96
+meteora,ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL,Associated Token Account,17,17,93473,158,19.26
+meteora,LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo,Meteora DLMM,6,2,69119,193,14.24
+meteora,BiSoNHVpsVZW2F7rx2eQ59yQwKxzU5NvBcmKshCSUypi,,1,0,52659,24,10.85
+meteora,TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb,Token-2022,21,0,49102,87,10.12
+meteora,whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc,Orca Whirlpool,2,1,47962,377,9.88
+meteora,DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH,,4,1,44282,118,9.13
+meteora,TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA,SPL Token,65,21,6113,34,1.26
+meteora,6JM5ERw7bT2mAirTthqBxox82NVtT9KVVWt3M6qJtPEM,,2,2,1265,14,0.26
+meteora,EcKNBRqGQEtSrrbqNmcNYRkVV4b7zeQuqBK4LiPjbzBL,,1,1,196,1,0.04
+clmm,CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK,Raydium CLMM,10,3,360815,1261,35.69
+clmm,whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc,Orca Whirlpool,13,10,301091,2075,29.78
+clmm,BiSoNHVpsVZW2F7rx2eQ59yQwKxzU5NvBcmKshCSUypi,,2,0,104896,48,10.37
+clmm,DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH,,6,1,54727,153,5.41
+clmm,T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT,,1,1,49189,96,4.87
+clmm,cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG,Meteora DAMM v2,4,1,22752,39,2.25
+clmm,TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb,Token-2022,7,0,22005,35,2.18
+clmm,675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8,,2,0,21854,112,2.16
+clmm,JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4,Jupiter v6,10,5,18629,125,1.84
+clmm,DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD,,1,0,13381,46,1.32
+clmm,Archer8kgiavM61GyusMzaaS2ft5sALtNsD1HxkUPMhy,,1,0,12092,33,1.2
+clmm,TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA,SPL Token,61,5,6078,3,0.6
+clmm,HBVw6bZtcCaezhcBrmfyXBSBRWCdv72271xQ4GPvms2z,,2,2,5062,14,0.5
+clmm,CFU3XT4yiuERvM4298sGWuWFxMRmJkeyganCQ3WtuMK3,,1,1,5002,4,0.49
+clmm,GKybPT5ZzV5NgkXy1Pa8Bnu14MS7euEtK8j9zWHzYJpx,,4,4,3364,4,0.33
+clmm,L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95,,2,2,2730,2,0.27
+clmm,Arby1HsjAqVtBprbMDDbEjv2dNh9MM9JNmYyypGTh9zc,,1,1,2339,4,0.23
+clmm,BoobsBSMpFRBA91sNwKLYShRRQPH5GjoCH4NhLUt4yRo,,2,2,2187,6,0.22
+clmm,A5Rc5LPUX67hMzv1vkpcEcGVbSnu4ezo2Rv3Zsaf5zo8,,1,1,1473,8,0.15
+clmm,6JM5ERw7bT2mAirTthqBxox82NVtT9KVVWt3M6qJtPEM,,2,2,1265,14,0.13
+clmm,9VFiimgx8hReh6TqamMFXFRXrtsZUfFGuoBTcW3jb7n8,,1,1,140,1,0.01

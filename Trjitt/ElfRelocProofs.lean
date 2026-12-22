@@ -96,6 +96,9 @@ def RelocPatch.writes : RelocPatch → Nat → Prop
 
 namespace Elf64Spec
 
+/-- `e_ident[EI_OSABI]`. -/
+def eOsabi (elf : ByteArray) : UInt8 := elf.get! 7
+def eType (elf : ByteArray) : UInt16 := readU16LE elf 16
 def eMachine (elf : ByteArray) : UInt16 := readU16LE elf 18
 def eEntry (elf : ByteArray) : UInt64 := readU64LE elf 24
 def ePhoff (elf : ByteArray) : Nat := (readU64LE elf 32).toNat
@@ -127,15 +130,16 @@ def Rel.read (elf : ByteArray) (p : Nat) : Rel :=
     rSym := (readU64LE elf (p + 8) >>> 32).toNat
     rType := (readU64LE elf (p + 8) &&& 0xFFFFFFFF).toUInt32 }
 
-/-- The fields of an `Elf64_Sym` entry (24 bytes at `symPos`) relocation reads. -/
+/-- The fields of an `Elf64_Sym` entry (24 bytes at `symPos`) relocation reads. `isFunction`:
+    `STT_FUNC` with a non-zero `st_value`. -/
 structure Sym where
   stName : Nat
-  stShndx : UInt16
+  isFunction : Bool
   stValue : UInt64
 
 def Sym.read (elf : ByteArray) (symPos : Nat) : Sym :=
   { stName := (readU32LE elf symPos).toNat
-    stShndx := readU16LE elf (symPos + 6)
+    isFunction := symIsFunction elf symPos
     stValue := readU64LE elf (symPos + 8) }
 
 /-- A region-0 address is moved into the program region at `0x1_0000_0000`. -/
@@ -153,10 +157,6 @@ def addrRelativeText (immLo immHi : UInt32) : UInt64 :=
 /-- `R_BPF_64_RELATIVE` in data: the 32-bit addend in the upper word of the slot, rebased. -/
 def addrRelativeData (addend : UInt32) : UInt64 :=
   0x100000000 + addend.toUInt64
-
-/-- The 64-bit immediate of the two-slot `lddw` at byte `off`. -/
-def lddwImm (b : ByteArray) (off : Nat) : UInt64 :=
-  unpackLddw64 (readU32LE b (off + 4)) (readU32LE b (off + 12))
 
 /-- Source-register nibble of the slot at `off`: `1` marks an internal call, `0` a syscall. -/
 def srcNibble (b : ByteArray) (off : Nat) : UInt8 := b.get! (off + 1) >>> 4

@@ -16,9 +16,10 @@ real `cargo build-sbf` and `lean-svm` Solana sBPF `v0..v3` programs:
        and `insn[1].imm` (high 32), resolving `0x1_0000_0000 + offset`.
      * `R_BPF_64_RELATIVE` (`type = 8`): 64-bit relative fixup in `.text` (`lddw` in v0/v1 or
        `mov32` + `hor64` in v2) or `.rodata`/`.data.rel.ro`.
-     * `R_BPF_64_32` (`type = 10`): resolves `call` targets — defined symbols in `.text`
-       become PC-relative internal `call`s (`src = 1`, `imm = target_pc - (call_pc + 1)`),
-       while undefined external symbols receive `src = 0` and `imm = murmur3_32 symName`.
+     * `R_BPF_64_32` (`type = 10`): resolves `call` targets. An `STT_FUNC` symbol with a
+       non-zero `st_value` becomes a PC-relative internal `call` (`src = 1`,
+       `imm = target_pc - (call_pc + 1)`) and is refused when it points outside `.text`; any
+       other symbol is a syscall (`src = 0`, `imm = murmur3_32 symName`).
    - Tags legacy v0..v2 non-relocated PC-relative internal `call`s (`opc = 0x85, src = 0, imm ≠ -1`).
 3. **Mechanized Soundness Theorems (`#trjitt_verify_axioms`-gated)**:
    - `applyReloc_preserves_size` & `applyReloc_preserves_text_size` (relocation patching never
@@ -91,6 +92,10 @@ def zeroByteArray (n : @& Nat) : ByteArray :=
 /-- Reconstruct a 64-bit `LDDW` immediate from `(imm_lo, imm_hi)` (matches `Sbpf.decodeAt` & `SbpfSem.stepInsn`). -/
 @[inline] def unpackLddw64 (immLo immHi : UInt32) : UInt64 :=
   immLo.toUInt64 ||| (immHi.toUInt64 <<< 32)
+
+/-- The 64-bit immediate split across the 16-byte instruction pair at byte offset `off`. -/
+@[inline] def lddwImm (b : ByteArray) (off : Nat) : UInt64 :=
+  unpackLddw64 (readU32LE b (off + 4)) (readU32LE b (off + 12))
 
 /-- Patch a 16-byte sBPF `LDDW` (or v2 `mov32` + `hor64`) pair at byte offset `off` with 64-bit `addr`. -/
 @[inline] def writeLddw64 (b : ByteArray) (off : Nat) (addr : UInt64) : ByteArray :=
@@ -561,6 +566,9 @@ def secNameDynsym    : ByteArray := ".dynsym".toUTF8
 def secNameDynstr    : ByteArray := ".dynstr".toUTF8
 def secNameStrtab    : ByteArray := ".strtab".toUTF8
 def secNameRelDyn    : ByteArray := ".rel.dyn".toUTF8
+def secNameBss       : ByteArray := ".bss".toUTF8
+def secNameData      : ByteArray := ".data".toUTF8
+def secNameDataRel   : ByteArray := ".data.rel".toUTF8
 
 /-- Compute `(start, len)` of a NUL-terminated string inside `[base, stop)` of `buf`
     with ZERO `ByteArray.extract` allocations. -/
@@ -581,6 +589,25 @@ def secNameRelDyn    : ByteArray := ".rel.dyn".toUTF8
     if buf.get! (start + i) != pat.get! i then
       return false
   return true
+
+/-- Does the slice `[start, start + len)` of `buf` begin with `pat`? -/
+@[inline] def sliceStartsWith (buf : ByteArray) (start len : Nat) (pat : ByteArray) : Bool :=
+  decide (pat.size ≤ len) && sliceEqBytes buf start pat.size pat
+
+/-- The sections the runtime refuses to load a program with (Agave `Executable::validate`,
+    Firedancer `fd_sbpf_elf_validate`): any name beginning with `.bss`, and a `SHF_WRITE | SHF_ALLOC`
+    section whose name begins with `.data` but not `.data.rel`. -/
+@[inline] def writableSection (buf : ByteArray) (nameStart nameLen : Nat) (shFlags : UInt64) : Bool :=
+  sliceStartsWith buf nameStart nameLen secNameBss ||
+  ((shFlags &&& 0x3) == 0x3 &&
+    sliceStartsWith buf nameStart nameLen secNameData &&
+    !sliceStartsWith buf nameStart nameLen secNameDataRel)
+
+/-- `Elf64_Sym` at `symPos` has type `STT_FUNC` and a non-zero `st_value`: the runtime takes a
+    call through it for an internal one, whatever its `st_shndx`. Every other symbol names a
+    syscall. -/
+@[inline] def symIsFunction (elf : ByteArray) (symPos : Nat) : Bool :=
+  (elf.get! (symPos + 4) &&& 0x0F) == 2 && readU64LE elf (symPos + 8) != 0
 
 /-- Hash a NUL-terminated symbol name inside `[base, stop)` of `buf` directly via `murmur3_32_slice`
     with ZERO `ByteArray.extract` allocations. -/
@@ -858,6 +885,10 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
 
   -- Path 1: Section-based v0..v2 ELF64 loader with full `.rel.dyn` dynamic relocation
   if !isStrictV3 && eShnum > 0 && eShoff > 0 then
+    if elf.get! 7 != 0 then
+      throw "unsupported ELF OSABI"
+    if readU16LE elf 16 != 3 then
+      throw "unsupported ELF e_type (expected ET_DYN)"
     if eShentsize < 64 || eShoff + eShnum * eShentsize > elf.size || eShstrndx ≥ eShnum then
       throw "invalid section header table"
     let shstrHdrOff := eShoff + eShstrndx * eShentsize
@@ -896,12 +927,17 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
         let shOffset := (readU64LE elf (off + 24)).toNat
         let shSize := (readU64LE elf (off + 32)).toNat
         let shLink := (readU32LE elf (off + 40)).toNat
-        if shType != 8 && shOffset + shSize > elf.size then
+        -- `SHT_NOBITS` included: the runtime's validation makes no exception for it.
+        if shOffset + shSize > elf.size then
           throw s!"section {i} out of file bounds"
         let sh : ElfShdr := { shName, shType, shFlags, shAddr, shOffset, shSize, shLink }
         allShdrs := allShdrs.push sh
         let (nameStart, nameLen) := cstrSliceBounds elf shstrBase shstrEnd shName
+        if writableSection elf nameStart nameLen shFlags then
+          throw "writable section not supported"
         if sliceEqBytes elf nameStart nameLen secNameText then
+          if textSh?.isSome then
+            throw "expected exactly one .text section"
           textSh? := some sh
           roSections := roSections.push sh
         else if sliceEqBytes elf nameStart nameLen secNameRodata ||
@@ -956,7 +992,7 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
           else none
         | none => none
 
-    let some textSh := textSh? | throw "missing .text section"
+    let some textSh := textSh? | throw "expected exactly one .text section"
     if textSh.shType == 8 || textSh.shSize == 0 || textSh.shSize % 8 != 0 then
       throw "invalid .text section size"
 
@@ -1022,6 +1058,8 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
           else if rType == R_BPF_64_RELATIVE then
             if rOffset ≥ textRelBase && rOffset < textRelEnd then
               if !mappedRange sortedRo textRelBase textRelEnd rOffset 16 then throw "R_BPF_64_RELATIVE .text out of bounds"
+              if lddwImm rodata roOff == 0 then
+                throw "R_BPF_64_RELATIVE invalid virtual address 0"
               rodata := applyReloc rodata (.bpf64_relativeText roOff)
               appliedCount := appliedCount + 1
             else
@@ -1042,15 +1080,12 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
             if symPos + 24 > elf.size then
               throw "R_BPF_64_32 symbol out of bounds"
             let stName := (readU32LE elf symPos).toNat
-            let stShndx := readU16LE elf (symPos + 6)
             let stValue := readU64LE elf (symPos + 8)
             if !mappedRange sortedRo textRelBase textRelEnd rOffset 8 then throw "R_BPF_64_32 relocation target outside mapped sections"
             let textBaseU64 := textRelBase.toUInt64
-            let isInternal :=
-              stShndx != 0 &&
-              stValue ≥ textBaseU64 &&
-              stValue < satAddU64 textBaseU64 textSh.shSize.toUInt64
-            if isInternal then
+            if symIsFunction elf symPos then
+              if stValue < textBaseU64 || stValue ≥ satAddU64 textBaseU64 textSh.shSize.toUInt64 then
+                throw "R_BPF_64_32 function target out of .text bounds"
               if rOffset < textRelBase || rOffset ≥ textRelEnd then
                 throw "R_BPF_64_32 internal call outside .text"
               let callPc : Int := ((rOffset - textRelBase) / 8 : Nat)
@@ -1220,6 +1255,9 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
                   appliedCount := appliedCount + 1
                 | none => throw "R_BPF_64_64 without DT_SYMTAB"
               else if rType == R_BPF_64_RELATIVE then
+                if tOff + 16 > text.size then throw "R_BPF_64_RELATIVE .text out of bounds"
+                if lddwImm text tOff == 0 then
+                  throw "R_BPF_64_RELATIVE invalid virtual address 0"
                 text := applyReloc text (.bpf64_relativeText tOff)
                 appliedCount := appliedCount + 1
               else if rType == R_BPF_64_32 then
@@ -1229,14 +1267,12 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
                   if symPos + 24 > elf.size then
                     throw "R_BPF_64_32 symbol out of bounds"
                   let stName := (readU32LE elf symPos).toNat
-                  let stShndx := readU16LE elf (symPos + 6)
                   let stValue := readU64LE elf (symPos + 8)
                   let textBaseRaw := if textVaddr ≥ 0x100000000 then textVaddr - 0x100000000 else textVaddr
-                  let isInternal :=
-                    stShndx != 0 &&
-                    ((stValue ≥ textVaddr && stValue < satAddU64 textVaddr text.size.toUInt64) ||
-                     (stValue ≥ textBaseRaw && stValue < satAddU64 textBaseRaw text.size.toUInt64))
-                  if isInternal then
+                  if symIsFunction elf symPos then
+                    if !((stValue ≥ textVaddr && stValue < satAddU64 textVaddr text.size.toUInt64) ||
+                         (stValue ≥ textBaseRaw && stValue < satAddU64 textBaseRaw text.size.toUInt64)) then
+                      throw "R_BPF_64_32 function target out of .text bounds"
                     let baseV := if stValue ≥ textVaddr then textVaddr else textBaseRaw
                     let callPc : Int := (tOff / 8 : Nat)
                     let targetPc : Int := ((stValue - baseV).toNat / 8 : Nat)

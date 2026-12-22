@@ -39,6 +39,7 @@ struct Loaded {
     tx: Transaction,
     expected_cu: u64,
     accounts: Vec<(Address, bool)>,
+    nonces: Vec<Address>,
 }
 
 fn load(path: &str, elf_dir: &str) -> Option<Loaded> {
@@ -110,8 +111,18 @@ fn load(path: &str, elf_dir: &str) -> Option<Loaded> {
         }
     }
 
-    let pkts = &bank[state..];
-    let stages = pkts.len() / 288;
+    // One record per instruction: 288 bytes, or the larger multiple in its third word
+    let mut pkts = Vec::new();
+    let mut rest = &bank[state..];
+    while !rest.is_empty() {
+        let size = match u32at(rest, 8) {
+            0xffff_ffff => 288,
+            wide => wide,
+        };
+        let (record, tail) = rest.split_at_checked(size)?;
+        pkts.push(record);
+        rest = tail;
+    }
     let payer = Address::new_from_array([77; 32]);
     svm.set_account(
         payer,
@@ -144,10 +155,10 @@ fn load(path: &str, elf_dir: &str) -> Option<Loaded> {
         .ok()?;
     }
 
-    let mut ixs = Vec::with_capacity(stages + 1);
+    let mut ixs = Vec::with_capacity(pkts.len() + 1);
     let mut has_cb = false;
-    for s in 0..stages {
-        let pkt = &pkts[s * 288..(s + 1) * 288];
+    let mut nonces = Vec::new();
+    for pkt in &pkts {
         let psel = u32at(pkt, 0);
         let nm = u32at(pkt, 4);
         let dlen = u32at(pkt, 12);
@@ -170,14 +181,18 @@ fn load(path: &str, elf_dir: &str) -> Option<Loaded> {
             })
             .collect();
         let width = ((dlen + 3) & !3).max(88);
-        let data = pkt[280 - width..280 - width + dlen].to_vec();
+        let end = pkt.len() - 8;
+        let data = pkt[end - width..end - width + dlen].to_vec();
+        if pid == SYSTEM_PROGRAM_ID && data.starts_with(&[4, 0, 0, 0]) {
+            nonces.push(accts[0].pubkey); // AdvanceNonceAccount
+        }
         ixs.push(Instruction {
             program_id: pid,
             accounts: accts,
             data,
         });
     }
-    let req_heap = u32at(pkts, 284) as u32;
+    let req_heap = u32at(pkts[0], pkts[0].len() - 4) as u32;
     if !has_cb && req_heap > 32768 {
         let mut d = vec![1u8];
         d.extend_from_slice(&req_heap.to_le_bytes());
@@ -199,7 +214,18 @@ fn load(path: &str, elf_dir: &str) -> Option<Loaded> {
         tx,
         expected_cu,
         accounts,
+        nonces,
     })
+}
+
+/// The value a nonce account advances to. LiteSVM's own latest blockhash decides it, and that
+/// cannot be set to the captured one.
+fn durable_nonce(svm: &LiteSVM) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"DURABLE_NONCE");
+    h.update(svm.latest_blockhash().to_bytes());
+    h.finalize().into()
 }
 
 /// Compare the simulated accounts with the on-chain postimage. Returns the number compared.
@@ -210,8 +236,11 @@ fn check_post(l: &Loaded, post: &[u8], got: &[(Address, solana_account::AccountS
         let owner = addr(post, pos);
         let lamports = u64at(post, pos + 32);
         let len = u64at(post, pos + 40) as usize;
-        let data = &post[pos + 48..pos + 48 + len];
+        let mut data = post[pos + 48..pos + 48 + len].to_vec();
         pos += 48 + len;
+        if l.nonces.contains(key) {
+            data[40..72].copy_from_slice(&durable_nonce(&l.svm));
+        }
         if *executable {
             continue;
         }
@@ -226,7 +255,7 @@ fn check_post(l: &Loaded, post: &[u8], got: &[(Address, solana_account::AccountS
                 }
             }
             Some(a) => {
-                if a.lamports() != lamports || *a.owner() != owner || a.data() != data {
+                if a.lamports() != lamports || *a.owner() != owner || a.data() != &data[..] {
                     return Err(format!("differs {key}"));
                 }
             }
@@ -251,7 +280,12 @@ fn main() {
         };
         let post = fs::read(std::path::Path::new(path).with_extension("post")).unwrap();
         let (status, units, compared) = match l.svm.simulate_transaction(l.tx.clone()) {
-            Err(e) => (format!("failed:{:?}", e.err).replace(',', ";"), e.meta.compute_units_consumed, 0),
+            Err(e) => {
+                for line in e.meta.logs.iter().rev().take(6).rev() {
+                    eprintln!("{name}: {line}");
+                }
+                (format!("failed:{:?}", e.err).replace(',', ";"), e.meta.compute_units_consumed, 0)
+            }
             Ok(r) => {
                 let units = r.meta.compute_units_consumed;
                 match check_post(&l, &post, &r.post_accounts) {

@@ -10,6 +10,11 @@
  */
 #include "sim_test_util.h"
 
+#if defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#include "../sim/trjitt_sim_crypto.h"   /* SHA-256, for addresses with seeds */
+
 #define SOL 1000000000ULL
 
 typedef struct Scenario {
@@ -56,7 +61,7 @@ static void sc_create(Scenario *s, Key k, uint64_t lamports, uint64_t space, Key
     ix->data_len = create_account_data(ix->data, lamports, space, owner);
 }
 
-static Scenario g_sc[48];
+static Scenario g_sc[64];
 static uint32_t g_n;
 static Scenario *sc_new(const char *name) { Scenario *s = &g_sc[g_n++]; s->name = name; return s; }
 
@@ -204,7 +209,124 @@ static void sc_nested_growth(const char *name, uint64_t outer, uint64_t inner_st
     else     sc_expect(s, a, Q, 10U * SOL, outer + inner_step);
 }
 
+/* System instructions 9 (AllocateWithSeed), 10 (AssignWithSeed) and 11 (TransferWithSeed). The
+ * account's address comes from `base`, the seed and `owner`; `as_owner` goes into the instruction. */
+static Key seeded(Key base, const char *seed, Key owner) {
+    SimSha256 h;
+    Key k;
+    sim_sha256_init(&h);
+    sim_sha256_update(&h, base.b, 32U);
+    sim_sha256_update(&h, (const uint8_t *)seed, strlen(seed));
+    sim_sha256_update(&h, owner.b, 32U);
+    sim_sha256_final(&h, k.b);
+    return k;
+}
+static void sc_seeded(Scenario *s, uint32_t op, Key x, Key to, Key base, uint8_t base_flags, const char *seed,
+                      uint64_t amount, Key as_owner) {
+    TIx *ix = sc_ix(s, SYSTEM_ID);
+    uint8_t *d = ix->data;
+    const uint64_t n = strlen(seed);
+    ix_acct(ix, x, KF_W);
+    ix_acct(ix, base, base_flags);
+    if (op == 11U) ix_acct(ix, to, KF_W);
+    wr32(d, op);
+    d += 4;
+    if (op == 11U) { wr64(d, amount); d += 8; } else { memcpy(d, base.b, 32U); d += 32; }
+    wr64(d, n);
+    memcpy(d + 8, seed, n);
+    d += 8U + n;
+    if (op == 9U) { wr64(d, amount); d += 8; }
+    memcpy(d, as_owner.b, 32U);
+    ix->data_len = (uint32_t)(d + 32 - ix->data);
+}
+static void seeded_scenarios(void) {
+    const Key base = key_fill(0x81), to = key_fill(0x82), none = { { 0 } };
+    static const char LONG_SEED[] = "a seed of thirty-three characters";
+    static const struct {
+        const char *name, *seed;
+        uint32_t op;
+        int owner;                      /* of the account now: 0 System, 1 P, 2 Q */
+        uint64_t len, amount;
+        uint8_t base_flags;
+        int other_seed;                 /* the instruction names another seed than the address */
+        uint32_t err, code;
+    } K[] = {
+        { "transfer_with_seed", "vault", 11U, 0, 0U, SOL / 4U, KF_S, 0, 0U, 0U },
+        { "transfer_with_seed_unsigned", "vault", 11U, 0, 0U, SOL / 4U, 0U, 0, TRJITT_SIM_IX_ERR_MISSING_REQUIRED_SIG, 0U },
+        { "transfer_with_seed_other_seed", "vault", 11U, 0, 0U, SOL / 4U, KF_S, 1, TRJITT_SIM_IX_ERR_CUSTOM, 5U },
+        { "transfer_with_seed_too_much", "vault", 11U, 0, 0U, SOL + 1U, KF_S, 0, TRJITT_SIM_IX_ERR_CUSTOM, 1U },
+        { "transfer_with_seed_has_data", "vault", 11U, 0, 8U, SOL / 4U, KF_S, 0, TRJITT_SIM_IX_ERR_INVALID_ARGUMENT, 0U },
+        { "allocate_with_seed", "", 9U, 0, 0U, 200U, KF_S, 0, 0U, 0U },
+        { "allocate_with_seed_unsigned", "x", 9U, 0, 0U, 200U, 0U, 0, TRJITT_SIM_IX_ERR_MISSING_REQUIRED_SIG, 0U },
+        { "allocate_with_seed_other_seed", "x", 9U, 0, 0U, 200U, KF_S, 1, TRJITT_SIM_IX_ERR_CUSTOM, 5U },
+        { "allocate_with_seed_in_use", "x", 9U, 0, 8U, 200U, KF_S, 0, TRJITT_SIM_IX_ERR_CUSTOM, 0U },
+        { "allocate_with_seed_foreign", "x", 9U, 2, 0U, 200U, KF_S, 0, TRJITT_SIM_IX_ERR_CUSTOM, 0U },
+        { "allocate_with_seed_past_10MiB", "x", 9U, 0, 0U, (10U << 20) + 1U, KF_S, 0, TRJITT_SIM_IX_ERR_CUSTOM, 3U },
+        { "assign_with_seed", "thirty-two characters, the limit", 10U, 0, 0U, 0U, KF_S, 0, 0U, 0U },
+        { "assign_with_seed_unsigned", "x", 10U, 0, 0U, 0U, 0U, 0, TRJITT_SIM_IX_ERR_MISSING_REQUIRED_SIG, 0U },
+        { "assign_with_seed_already_unsigned", "x", 10U, 1, 8U, 0U, 0U, 0, 0U, 0U },
+        { "assign_with_seed_foreign", "x", 10U, 2, 0U, 0U, KF_S, 0, TRJITT_SIM_IX_ERR_MODIFIED_PROGRAM_ID, 0U },
+        { "assign_with_seed_too_long", LONG_SEED, 10U, 0, 0U, 0U, KF_S, 0, TRJITT_SIM_IX_ERR_CUSTOM, 0U },
+    };
+    for (uint32_t i = 0U; i < sizeof(K) / sizeof(K[0]); i++) {
+        Scenario *s = sc_new(K[i].name);
+        const Key x = seeded(base, K[i].seed, P), now[3] = { SYSTEM_ID, P, Q };
+        sc_acct(s, x, now[K[i].owner], SOL, K[i].len, 0U);
+        sc_acct(s, base, SYSTEM_ID, SOL, 0U, 0U);
+        if (K[i].op == 11U) sc_acct(s, to, SYSTEM_ID, SOL, 0U, 0U);
+        sc_seeded(s, K[i].op, x, K[i].op == 11U ? to : none, base, K[i].base_flags,
+                  K[i].other_seed ? "another" : K[i].seed, K[i].amount, P);
+        if (K[i].err) { sc_fail(s, K[i].err, 0U, K[i].code); continue; }
+        if (K[i].op == 11U) {
+            sc_expect(s, x, SYSTEM_ID, SOL - K[i].amount, 0U);
+            sc_expect(s, to, SYSTEM_ID, SOL + K[i].amount, 0U);
+        } else {
+            sc_expect(s, x, P, SOL, K[i].op == 9U ? K[i].amount : K[i].len);
+        }
+    }
+
+    /* AdvanceNonceAccount where it must fail; captured transactions cover where it succeeds. */
+    static const uint8_t RBH[32] = { 0x06, 0xa7, 0xd5, 0x17, 0x19, 0x2c, 0x56, 0x8e, 0xe0, 0x8a, 0x84, 0x5f, 0x73, 0xd2, 0x97, 0x88,
+                                     0xcf, 0x03, 0x5c, 0x31, 0x45, 0xb2, 0x1a, 0xb3, 0x44, 0xd8, 0x06, 0x2e, 0xa9, 0x40, 0x00, 0x00 };
+    for (int k = 0; k < 3; k++) {
+        static const char *const NAME[3] = { "nonce_wrong_sysvar", "nonce_not_a_nonce", "nonce_uninitialized" };
+        Scenario *s = sc_new(NAME[k]);
+        const Key x = key_fill(0x83);
+        Key sysvar;
+        memcpy(sysvar.b, RBH, 32U);
+        sc_acct(s, x, SYSTEM_ID, SOL, 80U, k == 1 ? 9U : 0U);
+        TIx *ix = sc_ix(s, SYSTEM_ID);
+        ix_acct(ix, x, KF_W);
+        ix_acct(ix, k == 0 ? to : sysvar, 0U);
+        ix_acct(ix, PAYER, KF_W | KF_S);
+        if (k == 0) sc_acct(s, to, SYSTEM_ID, SOL, 0U, 0U);
+        wr32(ix->data, 4U);
+        ix->data_len = 4U;
+        sc_fail(s, k == 0 ? TRJITT_SIM_IX_ERR_INVALID_ARGUMENT : TRJITT_SIM_IX_ERR_INVALID_ACCOUNT_DATA, 0U, 0U);
+    }
+
+    /* What a program's return value is called */
+    static const struct { const char *name; uint64_t r0; uint32_t kind, code; } R[] = {
+        { "returns_custom_7", 7U, TRJITT_SIM_IX_ERR_CUSTOM, 7U },
+        { "returns_custom_zero", 1ULL << 32, TRJITT_SIM_IX_ERR_CUSTOM, 0U },
+        { "returns_invalid_argument", 2ULL << 32, TRJITT_SIM_IX_ERR_INVALID_ARGUMENT, 0U },
+        { "returns_uninitialized", 10ULL << 32, TRJITT_SIM_IX_ERR_UNINITIALIZED_ACCOUNT, 0U },
+        { "returns_illegal_owner", 18ULL << 32, TRJITT_SIM_IX_ERR_ILLEGAL_OWNER, 0U },
+        { "returns_incorrect_authority", 26ULL << 32, TRJITT_SIM_IX_ERR_INCORRECT_AUTHORITY, 0U },
+        { "returns_unknown_builtin", 27ULL << 32, TRJITT_SIM_IX_ERR_INVALID_ERROR, 0U },
+        { "returns_both_halves", (2ULL << 32) + 1U, TRJITT_SIM_IX_ERR_INVALID_ERROR, 0U },
+    };
+    for (uint32_t i = 0U; i < sizeof(R) / sizeof(R[0]); i++) {
+        Scenario *s = sc_new(R[i].name);
+        Script x = { .len = 0U };
+        s_exit(&x, R[i].r0);
+        ix_script(sc_ix(s, P), &x);
+        sc_fail(s, R[i].kind, 0U, R[i].code);
+    }
+}
+
 static void build_scenarios(void) {
+    seeded_scenarios();
     sc_owner_round_trip(0);
     sc_owner_round_trip(1);
     sc_undone_after_cpi(0);

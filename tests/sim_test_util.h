@@ -59,7 +59,7 @@ static T_UNUSED const Key COMPUTE_BUDGET = { {
  *   5  sol_set_return_data(a, 8)
  *   6  copy the b bytes (a multiple of 8) that follow in the script to a
  *   7  return data = the bitwise or of the b bytes (a multiple of 8) at a
- *   0  return 0
+ *   0  return a
  * An address is a guest address, so a script can do anything a program can do to its input. */
 #define I(op, dst, src, off, imm) \
     (uint8_t)(op), (uint8_t)((src) << 4 | (dst)), (uint8_t)((off) & 0xFF), (uint8_t)(((off) >> 8) & 0xFF), \
@@ -118,7 +118,7 @@ static const uint8_t SCRIPT_CODE[] = {
     /* 49 */ I(0xb7, 2, 0, 0, 8),
     /* 50 */ I(0x85, 0, 0, 0, 0xa226d3eb),    /* sol_set_return_data   */
     /* 51 */ I(0x05, 0, 0, -51, 0),           /* ja 1                  */
-    /* 52 */ I(0xb7, 0, 0, 0, 0),
+    /* 52 */ I(0xbf, 0, 1, 0, 0),             /* mov64 r0, r1          */
     /* 53 */ I(0x95, 0, 0, 0, 0),
 };
 
@@ -168,6 +168,7 @@ static T_UNUSED void s_copy(Script *s, uint64_t va, const void *src, uint32_t n)
     s->len += padded;
 }
 static T_UNUSED void s_end(Script *s) { s_op(s, 0U, 0U, 0U); }
+static T_UNUSED void s_exit(Script *s, uint64_t r0) { s_op(s, 0U, r0, 0U); }
 
 /* Guest address of account `i`'s serialized header, given the lengths of the accounts before it
  * (all distinct). Fields: +8 key, +40 owner, +72 lamports, +80 length, +88 data. */

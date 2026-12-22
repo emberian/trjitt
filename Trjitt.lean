@@ -165,6 +165,11 @@ import Trjitt.Ir.TargetIrWfPasses
 import Trjitt.Lcnf.LowerOperandWf
 import Trjitt.Ir.OperandWfPasses
 import Trjitt.Ir.MacroTails
+import Trjitt.Ir.Lower
+import Trjitt.Ir.LowerPair
+import Trjitt.Ir.LowerIr
+import Trjitt.Ir.LowerWf
+import Trjitt.Backend.LowerSim
 import Trjitt.Backend.CfgTraceSim
 import Trjitt.Backend.LoopSuperblockInstance
 import Trjitt.Backend.LoopSuperblockProofs

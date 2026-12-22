@@ -62,7 +62,7 @@ static void test_hostile_messages(void) {
         wr32(ix[1].data + 1, 65536U);
         compile_tx(&t, PAYER, ix, 2U);
         uint8_t  heap[5] = { 1U, 0U, 0U, 1U, 0U };
-        uint8_t  long_data[4096], many[64];
+        uint8_t  long_data[4096], many[TRJITT_SIM_MAX_IX_ACCOUNTS + 1U];
         uint32_t want = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA, want_ix = 1U;
         memset(long_data, 0, sizeof(long_data));
         memcpy(long_data, sc.b, sc.len);
@@ -79,7 +79,7 @@ static void test_hostile_messages(void) {
             case LONG_DATA:     t.ixs[0].data = long_data; t.ixs[0].data_len = 1100U;
                                 want = TRJITT_SIM_OK; want_ix = 0U; break;
             case TOO_LONG_DATA: t.ixs[0].data = long_data; t.ixs[0].data_len = 4096U; want_ix = 0U; break;
-            case MANY_ACCTS:    t.ixs[0].accounts = many; t.ixs[0].accounts_len = 64U;
+            case MANY_ACCTS:    t.ixs[0].accounts = many; t.ixs[0].accounts_len = TRJITT_SIM_MAX_IX_ACCOUNTS + 1U;
                                 want = TRJITT_SIM_IX_ERR_INVALID_ARGUMENT; want_ix = 0U; break;
             case ACCT_INDEX:    many[0] = 0xF0U; t.ixs[0].accounts = many; t.ixs[0].accounts_len = 1U;
                                 want = TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS; want_ix = 0U; break;

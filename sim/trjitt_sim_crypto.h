@@ -772,6 +772,45 @@ static SimGe25519 sim_ge_scalarmult(SimGe25519 base, const uint8_t scalar_le[32]
     return acc;
 }
 
+/* s < 2^252 + 27742317777372353535851937790883648493 */
+static int sim_sc_is_canonical(const uint8_t s[32]) {
+    static const uint64_t L[4] = { 0x5812631a5cf5d3edULL, 0x14def9dea2f79cd6ULL, 0ULL, 0x1000000000000000ULL };
+    for (int i = 3; i >= 0; i--) {
+        const uint64_t w = sim_rd64_le(s + 8 * i);
+        if (w != L[i]) return w < L[i];
+    }
+    return 0;
+}
+
+/* Decompression as curve25519-dalek does it for the curve syscalls: y is reduced modulo p, and the
+ * sign bit of a point with x = 0 is ignored. */
+static int sim_ed25519_decompress_any(const uint8_t bytes[32], SimGe25519 *out) {
+    uint8_t b[32];
+    memcpy(b, bytes, 32U);
+    if (sim_ed25519_decompress(b, out)) return 1;
+    int high = (b[31] & 0x7FU) == 0x7FU && b[0] >= 0xEDU;
+    for (int i = 1; i < 31; i++) high = high && b[i] == 0xFFU;
+    if (high) {                                     /* p <= y < 2^255: y - p is 0 .. 18 */
+        const uint8_t low = (uint8_t)(b[0] - 0xEDU), sign = b[31] & 0x80U;
+        memset(b, 0, 32U);
+        b[0]  = low;
+        b[31] = sign;
+        if (sim_ed25519_decompress(b, out)) return 1;
+    }
+    if ((b[31] & 0x80U) == 0U) return 0;
+    b[31] &= 0x7FU;
+    return sim_ed25519_decompress(b, out) && sim_fe_is_zero(out->X);
+}
+
+static void sim_ge_compress(SimGe25519 p, uint8_t out[32]) {
+    /* 1/Z = Z^(q - 2) = (Z^((q - 5)/8))^8 * Z^3 */
+    SimFe25519 zi = sim_fe_mul(sim_fe_sq_n(sim_fe_pow_p58(p.Z), 3), sim_fe_mul(sim_fe_sq(p.Z), p.Z));
+    uint8_t x[32];
+    sim_fe_to_bytes(sim_fe_mul(p.X, zi), x);
+    sim_fe_to_bytes(sim_fe_mul(p.Y, zi), out);
+    out[31] |= (uint8_t)((x[0] & 1U) << 7);
+}
+
 /* Full RFC 8032 Ed25519 signature verification (`[S]B == R + [H(R || A || M)]A`). */
 static int sim_ed25519_verify(const uint8_t sig[64],
                               const uint8_t pubkey[32],

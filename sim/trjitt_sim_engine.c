@@ -45,6 +45,14 @@ static const uint8_t SIM_SYSVAR_CLOCK_ID[32] = {
     0x8b,0x5e,0xb8,0xa3,0x9b,0x4b,0x6d,0x5c,0x73,0x55,0x5b,0x21,0x00,0x00,0x00,0x00
 };
 /* SysvarRent111111111111111111111111111111111 */
+static const uint8_t SIM_SYSVAR_LAST_RESTART_SLOT_ID[32] = { /* SysvarLastRestartS1ot1111111111111111111111 */
+    0x06, 0xa7, 0xd5, 0x17, 0x19, 0x06, 0xdd, 0xe1, 0xcd, 0x3f, 0x94, 0x7d, 0xca, 0xb4, 0xc8, 0xf4,
+    0xf4, 0xf5, 0x1b, 0xad, 0x0f, 0x98, 0x13, 0xb8, 0x00, 0xd2, 0x89, 0x47, 0x1f, 0xc0, 0x00, 0x00
+};
+static const uint8_t SIM_SYSVAR_RECENT_BLOCKHASHES_ID[32] = { /* SysvarRecentB1ockHashes11111111111111111111 */
+    0x06, 0xa7, 0xd5, 0x17, 0x19, 0x2c, 0x56, 0x8e, 0xe0, 0x8a, 0x84, 0x5f, 0x73, 0xd2, 0x97, 0x88,
+    0xcf, 0x03, 0x5c, 0x31, 0x45, 0xb2, 0x1a, 0xb3, 0x44, 0xd8, 0x06, 0x2e, 0xa9, 0x40, 0x00, 0x00
+};
 static const uint8_t SIM_SYSVAR_RENT_ID[32] = {
     0x06,0xa7,0xd5,0x17,0x19,0x2c,0x5c,0x51,0x21,0x8c,0xc9,0x4c,0x3d,0x4a,0xf1,0x7f,
     0x58,0xda,0xee,0x08,0x9b,0xa1,0xfd,0x44,0xe3,0xdb,0xd9,0x8a,0x00,0x00,0x00,0x00
@@ -80,6 +88,10 @@ static const uint8_t SIM_SYSVAR_EPOCH_SCHED_ID[32] = {
 #define SIM_SYS_SET_RETURN_DATA       0xa226d3ebU
 #define SIM_SYS_GET_RETURN_DATA       0x5d2245e4U
 #define SIM_SYS_GET_STACK_HEIGHT      0x85532d94U
+#define SIM_SYS_GET_LAST_RESTART_SLOT 0x188a0031U
+#define SIM_SYS_SHA512                0x9229cdccU
+#define SIM_SYS_CURVE_MSM             0x60a40880U
+#define SIM_SYS_CURVE_VALIDATE        0xaa2607caU
 #define SIM_SYS_INVOKE_SIGNED_C       0xa22b9c85U
 #define SIM_SYS_INVOKE_SIGNED_RUST    0xd7449092U
 
@@ -601,6 +613,14 @@ static const TrjittSimd8Program *sim_prog_simd8(TrjittSimProgram *sp) {
         }
     }
     return (st > 1U) ? (const TrjittSimd8Program *)st : NULL;
+}
+
+/* The LastRestartSlot sysvar, from its account; 0 when the snapshot has none. */
+static int32_t sim_snap_lookup_acct(const TrjittSimSnapshot *s, const uint8_t pk[32]);
+static void sim_last_restart_slot(const TrjittSimSnapshot *s, uint8_t out[8]) {
+    const int32_t i = sim_snap_lookup_acct(s, SIM_SYSVAR_LAST_RESTART_SLOT_ID);
+    memset(out, 0, 8U);
+    if (i >= 0 && s->accounts[i]->data_len >= 8ULL) memcpy(out, s->accounts[i]->data, 8U);
 }
 
 /* ---- account records ---- */
@@ -1221,6 +1241,8 @@ static uint8_t *sim_read_file(const char *path, size_t *out_len) {
     return buf;
 }
 
+#define SIM_FIXTURE_MAX_IXS 64U
+
 typedef struct SimFixtureBacking {
     uint8_t            (*accts)[32];
     TrjittSimCompiledIx *ixs;
@@ -1246,17 +1268,31 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
     uint32_t expected_cu = sim_rd32_le(buf + 16);
 
     size_t bank_off = 164U + (size_t)n_progs * 32U;
-    if (n_progs == 0U || n_progs >= 253U || n_accts > 60U ||
+    if (n_progs == 0U || n_progs >= 253U || n_accts > TRJITT_SIM_MAX_TX_ACCOUNTS - 4U ||
+        state_bytes < n_accts * 96U ||
         bank_off + (size_t)state_bytes > flen) {
         free(buf);
         return -2;
     }
-    size_t rem = flen - (bank_off + (size_t)state_bytes);
-    if (rem == 0U || (rem % 288U) != 0U) {
-        free(buf);
-        return -2;
+    /* One record per instruction: 288 bytes, or the larger multiple in its third word */
+    const uint8_t *recs[SIM_FIXTURE_MAX_IXS];
+    uint32_t n_stages = 0U;
+    for (size_t at = bank_off + (size_t)state_bytes; at < flen;) {
+        const uint8_t *r = buf + at;
+        uint32_t size = (flen - at >= 288U) ? sim_rd32_le(r + 8) : 0U;
+        if (size == UINT32_MAX) size = 288U;
+        if (size == 0U || size % 288U != 0U || size > flen - at || n_stages == SIM_FIXTURE_MAX_IXS ||
+            sim_rd32_le(r + 4) > TRJITT_SIM_MAX_IX_ACCOUNTS || sim_rd32_le(r + 12) > size ||
+            40ULL + 4ULL * sim_rd32_le(r + 4) + sim_rd32_le(r + 12) > size ||
+            (sim_rd32_le(r) >= n_progs && sim_rd32_le(r) != 253U && sim_rd32_le(r) != 254U)) {
+            free(buf);
+            return -2;
+        }
+        recs[n_stages++] = r;
+        at += size;
     }
-    uint32_t n_stages = (uint32_t)(rem / 288U);
+    if (n_stages == 0U) { free(buf); return -2; }
+#define SIM_FIXTURE_END(r) (sim_rd32_le((r) + 8) == UINT32_MAX ? 288U : sim_rd32_le((r) + 8))
 
     TrjittSimClock clk;
     clk.slot                  = sim_rd64_le(buf + 20);
@@ -1328,6 +1364,10 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
         (void)trjitt_sim_snapshot_add_account(snap, h + 0, h + 32, lamports,
                                               bank + (size_t)off_w * 4U, (uint64_t)dlen,
                                               exec_fl ? 1U : 0U, UINT64_MAX);
+        /* Its first entry is the hash a nonce advances to. */
+        if (dlen >= 48U && memcmp(h, SIM_SYSVAR_RECENT_BLOCKHASHES_ID, 32U) == 0) {
+            (void)trjitt_sim_snapshot_add_blockhash(snap, bank + (size_t)off_w * 4U + 8U);
+        }
     }
 
     /* Inspect packet stages to build a canonical Solana message account order:
@@ -1336,11 +1376,10 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
      *   [readonly signers]
      *   [writable non-signers]
      *   [readonly non-signers + invoked programs + ComputeBudget if budget != 200k/heap != 32k] */
-    const uint8_t *pkts = bank + state_bytes;
-    uint32_t req_heap = sim_rd32_le(pkts + 284U);
+    uint32_t req_heap = sim_rd32_le(recs[0] + SIM_FIXTURE_END(recs[0]) - 4U);
     int has_cb_ix = 0;
     for (uint32_t s = 0U; s < n_stages; s++) {
-        if (sim_rd32_le(pkts + (size_t)s * 288U + 0U) == 253U) has_cb_ix = 1;
+        if (sim_rd32_le(recs[s]) == 253U) has_cb_ix = 1;
     }
     uint32_t extra_cb_ixs = 0U;
     if (!has_cb_ix) {
@@ -1348,8 +1387,8 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
         if (req_heap > 32768U) extra_cb_ixs++;
     }
 
-    uint8_t cand_keys[64][32];
-    uint8_t cand_sig[64], cand_wr[64];
+    uint8_t cand_keys[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
+    uint8_t cand_sig[TRJITT_SIM_MAX_TX_ACCOUNTS], cand_wr[TRJITT_SIM_MAX_TX_ACCOUNTS];
     uint32_t n_cand = 0U;
     memset(cand_sig, 0, sizeof(cand_sig));
     memset(cand_wr,  0, sizeof(cand_wr));
@@ -1362,7 +1401,7 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
 
     /* Helper macro-like loop to merge account flags */
     for (uint32_t s = 0U; s < n_stages; s++) {
-        const uint8_t *pkt = pkts + (size_t)s * 288U;
+        const uint8_t *pkt = recs[s];
         uint32_t prog_sel = sim_rd32_le(pkt + 0);
         uint32_t nm       = sim_rd32_le(pkt + 4);
         const uint8_t *pid = (prog_sel == 253U) ? SIM_COMPUTE_BUDGET_ID
@@ -1372,7 +1411,7 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
         for (uint32_t c = 0U; c < n_cand; c++) {
             if (memcmp(cand_keys[c], pid, 32U) == 0) { found_p = (int)c; break; }
         }
-        if (found_p < 0 && n_cand < 64U) {
+        if (found_p < 0 && n_cand < TRJITT_SIM_MAX_TX_ACCOUNTS) {
             memcpy(cand_keys[n_cand], pid, 32U);
             n_cand++;
         }
@@ -1390,7 +1429,7 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
             if (found >= 0) {
                 cand_wr[found]  |= is_wr;
                 cand_sig[found] |= is_sig;
-            } else if (n_cand < 64U) {
+            } else if (n_cand < TRJITT_SIM_MAX_TX_ACCOUNTS) {
                 memcpy(cand_keys[n_cand], ak, 32U);
                 cand_wr[n_cand]  = is_wr;
                 cand_sig[n_cand] = is_sig;
@@ -1403,7 +1442,7 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
         for (uint32_t c = 0U; c < n_cand; c++) {
             if (memcmp(cand_keys[c], SIM_COMPUTE_BUDGET_ID, 32U) == 0) { found_cb = (int)c; break; }
         }
-        if (found_cb < 0 && n_cand < 64U) {
+        if (found_cb < 0 && n_cand < TRJITT_SIM_MAX_TX_ACCOUNTS) {
             memcpy(cand_keys[n_cand++], SIM_COMPUTE_BUDGET_ID, 32U);
         }
     }
@@ -1413,8 +1452,8 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
     uint32_t total_ixs = n_stages + extra_cb_ixs;
     bk->accts         = (uint8_t (*)[32])calloc(n_cand, 32U);
     bk->ixs           = (TrjittSimCompiledIx *)calloc(total_ixs, sizeof(TrjittSimCompiledIx));
-    bk->acct_idx_pool = (uint8_t *)calloc((size_t)total_ixs * 48U, 1U);
-    bk->data_pool     = (uint8_t *)calloc((size_t)total_ixs * 256U, 1U);
+    bk->acct_idx_pool = (uint8_t *)calloc((size_t)total_ixs * TRJITT_SIM_MAX_IX_ACCOUNTS, 1U);
+    bk->data_pool     = (uint8_t *)calloc(flen + 16U, 1U);
 
     uint32_t out_n = 0U;
     uint8_t n_req_sig = 0U, n_ro_sig = 0U, n_ro_unsig = 0U;
@@ -1435,7 +1474,7 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
     uint32_t ix_pos = 0U;
     size_t idx_off = 0U, dat_off = 0U;
     for (uint32_t s = 0U; s < n_stages; s++) {
-        const uint8_t *pkt = pkts + (size_t)s * 288U;
+        const uint8_t *pkt = recs[s];
         uint32_t prog_sel = sim_rd32_le(pkt + 0);
         uint32_t nm       = sim_rd32_le(pkt + 4);
         uint32_t dlen     = sim_rd32_le(pkt + 12);
@@ -1457,7 +1496,7 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
         }
         uint32_t width = ((dlen + 3U) & ~3U);
         if (width < 88U) width = 88U;
-        const uint8_t *src_data = pkt + (280U - width);
+        const uint8_t *src_data = pkt + (SIM_FIXTURE_END(pkt) - 8U - width);
         uint8_t *dst_data = bk->data_pool + dat_off;
         memcpy(dst_data, src_data, dlen);
         dat_off += dlen;
@@ -2614,7 +2653,7 @@ static int sim_handle_cow_fault(TrjittSimWorker *w, SimCallFrame *f, uint64_t va
             }
             if (va + (uint64_t)width < va || va < s->vm_base) return -1;
             s->pad_open = 1U;
-            __atomic_fetch_or(&f->prog->pad_slots, 1ULL << i, __ATOMIC_RELAXED);
+            __atomic_fetch_or(&f->prog->pad_slots, 1ULL << (i & 63U), __ATOMIC_RELAXED);
             return sim_rebuild_frame_ext_regions(w, f);
         }
         if (va >= s->payload_va && va < s->payload_va + s->payload_cap) {
@@ -3033,9 +3072,139 @@ static int sim_commit_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
 #define SIM_SYSERR_NEGATIVE_LAMPORTS          1U
 #define SIM_SYSERR_INVALID_DATA_LENGTH        3U
 #define SIM_SYSERR_ADDRESS_WITH_SEED_MISMATCH 5U
+#define SIM_SYSERR_NONCE_NO_BLOCKHASHES       6U
+#define SIM_SYSERR_NONCE_NOT_EXPIRED          7U
 
-/* Native System Program (`150` CU) supporting `CreateAccount(0)`, `Assign(1)`, `Transfer(2)`,
- * `CreateAccountWithSeed(3)`, and `Allocate(8)` matching `system.glsl`. */
+static int sim_system_error(TrjittSimWorker *w, uint32_t kind, uint32_t code) {
+    w->pending_ix_err      = kind;
+    w->pending_custom_code = code;
+    return -1;
+}
+
+static inline SimIxAcctSlot *sim_first_slot(SimCallFrame *f, uint32_t i) {
+    return f->accts[i].is_dup ? &f->accts[f->accts[i].dup_of] : &f->accts[i];
+}
+
+static int sim_frame_has_signer(SimCallFrame *f, const uint8_t key[32]) {
+    for (uint32_t i = 0U; i < f->n_accts; i++) {
+        if (f->accts[i].is_signer && memcmp(sim_first_slot(f, i)->pubkey, key, 32U) == 0) return 1;
+    }
+    return 0;
+}
+
+/* `AdvanceNonceAccount(4)`: [nonce account, RecentBlockhashes sysvar, authority] */
+static int sim_system_advance_nonce(TrjittSimWorker *w, SimCallFrame *f) {
+    if (f->n_accts < 2U) return sim_system_error(w, TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS, 0U);
+    SimIxAcctSlot *s = sim_first_slot(f, 0U);
+    if (memcmp(sim_first_slot(f, 1U)->pubkey, SIM_SYSVAR_RECENT_BLOCKHASHES_ID, 32U) != 0) {
+        return sim_system_error(w, TRJITT_SIM_IX_ERR_INVALID_ARGUMENT, 0U);
+    }
+    if (w->snap->bh_count == 0U) return sim_system_error(w, TRJITT_SIM_IX_ERR_CUSTOM, SIM_SYSERR_NONCE_NO_BLOCKHASHES);
+    if (!f->accts[0].is_writable) return sim_system_error(w, TRJITT_SIM_IX_ERR_INVALID_ARGUMENT, 0U);
+
+    /* version u32, state u32, authority, durable nonce, lamports per signature u64 */
+    uint8_t d[80];
+    if (sim_rd64_le(s->abi_hdr + 80U) < sizeof(d)) return sim_system_error(w, TRJITT_SIM_IX_ERR_INVALID_ACCOUNT_DATA, 0U);
+    sim_cow_read_acct_bytes(w, s->acct_key_id, 0ULL, d, sizeof(d));
+    if (sim_rd32_le(d) > 1U || sim_rd32_le(d + 4U) != 1U) return sim_system_error(w, TRJITT_SIM_IX_ERR_INVALID_ACCOUNT_DATA, 0U);
+    if (!sim_frame_has_signer(f, d + 8U)) return sim_system_error(w, TRJITT_SIM_IX_ERR_MISSING_REQUIRED_SIG, 0U);
+
+    uint8_t   next[32];
+    SimSha256 sha;
+    sim_sha256_init(&sha);
+    sim_sha256_update(&sha, (const uint8_t *)"DURABLE_NONCE", 13U);
+    sim_sha256_update(&sha, w->snap->blockhashes[w->snap->bh_count - 1U], 32U);
+    sim_sha256_final(&sha, next);
+    if (memcmp(next, d + 40U, 32U) == 0) {
+        return sim_system_error(w, TRJITT_SIM_IX_ERR_CUSTOM, SIM_SYSERR_NONCE_NOT_EXPIRED);
+    }
+    if (memcmp(s->abi_hdr + 40U, SIM_SYSTEM_PROGRAM_ID, 32U) != 0) {
+        return sim_system_error(w, TRJITT_SIM_IX_ERR_EXTERNAL_DATA_MODIFIED, 0U);
+    }
+    sim_wr32_le(d, 1U);
+    memcpy(d + 40U, next, 32U);
+    sim_wr64_le(d + 72U, 5000ULL);
+    uint8_t *l0 = sim_cow_materialize_line(w, s->acct_key_id, 0U, 1);
+    if (l0) memcpy(l0, d, 64U);
+    uint8_t *l1 = sim_cow_materialize_line(w, s->acct_key_id, 1U, 1);
+    if (l1) memcpy(l1, d + 64U, 16U);
+    if (!l0 || !l1) return -1;          /* `overlay_full` is set */
+    s->data_changed = 1U;
+    return sim_verify_frame_changes(w, f);
+}
+
+/* `AllocateWithSeed(9)` and `AssignWithSeed(10)`: [account, base]; base, seed, (space,) owner.
+ * `TransferWithSeed(11)`: [from, base, to]; lamports, seed, owner of `from`'s address. */
+static int sim_system_with_seed(TrjittSimWorker *w, SimCallFrame *f, uint32_t op,
+                                const uint8_t *data, uint32_t len) {
+    const uint32_t seed_at = (op == 11U) ? 12U : 36U, fixed = (op == 9U) ? 40U : 32U;
+    if (len < seed_at + 8U) return sim_system_error(w, TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA, 0U);
+    const uint64_t seed_len = sim_rd64_le(data + seed_at);
+    if (seed_len > (uint64_t)len || (uint64_t)len < seed_at + 8ULL + seed_len + fixed) {
+        return sim_system_error(w, TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA, 0U);
+    }
+    if (f->n_accts < ((op == 11U) ? 3U : 1U)) return sim_system_error(w, TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS, 0U);
+    SimIxAcctSlot *s = sim_first_slot(f, 0U);
+    const uint8_t *seed  = data + seed_at + 8U;
+    const uint8_t *owner = seed + seed_len + (fixed - 32U);
+    const uint8_t *base  = (op == 11U) ? sim_first_slot(f, 1U)->pubkey : data + 4U;
+
+    if (op == 11U && !f->accts[1].is_signer) return sim_system_error(w, TRJITT_SIM_IX_ERR_MISSING_REQUIRED_SIG, 0U);
+    if (seed_len > 32ULL) return sim_system_error(w, TRJITT_SIM_IX_ERR_CUSTOM, 0U); /* PubkeyError::MaxSeedLengthExceeded */
+    uint8_t   derived[32];
+    SimSha256 sha;
+    sim_sha256_init(&sha);
+    sim_sha256_update(&sha, base, 32U);
+    sim_sha256_update(&sha, seed, (size_t)seed_len);
+    sim_sha256_update(&sha, owner, 32U);
+    sim_sha256_final(&sha, derived);
+    if (memcmp(derived, s->pubkey, 32U) != 0) {
+        return sim_system_error(w, TRJITT_SIM_IX_ERR_CUSTOM, SIM_SYSERR_ADDRESS_WITH_SEED_MISMATCH);
+    }
+
+    if (op == 11U) {
+        SimIxAcctSlot *to = sim_first_slot(f, 2U);
+        const uint64_t amount = sim_rd64_le(data + 4U);
+        const uint64_t b0 = sim_rd64_le(s->abi_hdr + 72U), b1 = sim_rd64_le(to->abi_hdr + 72U);
+        if (sim_rd64_le(s->abi_hdr + 80U) != 0ULL) return sim_system_error(w, TRJITT_SIM_IX_ERR_INVALID_ARGUMENT, 0U);
+        if (b0 < amount) return sim_system_error(w, TRJITT_SIM_IX_ERR_CUSTOM, SIM_SYSERR_NEGATIVE_LAMPORTS);
+        if (UINT64_MAX - b1 < amount) return sim_system_error(w, TRJITT_SIM_IX_ERR_INVALID_ARGUMENT, 0U);
+        if (s != to) {
+            sim_wr64_le(s->abi_hdr + 72U, b0 - amount);
+            sim_wr64_le(to->abi_hdr + 72U, b1 + amount);
+        }
+        return sim_verify_frame_changes(w, f);
+    }
+
+    const int system_owned = memcmp(s->abi_hdr + 40U, SIM_SYSTEM_PROGRAM_ID, 32U) == 0;
+    const int has_base     = sim_frame_has_signer(f, base);
+    if (op == 9U) {
+        const uint64_t space = sim_rd64_le(seed + seed_len);
+        if (!has_base) return sim_system_error(w, TRJITT_SIM_IX_ERR_MISSING_REQUIRED_SIG, 0U);
+        if (sim_rd64_le(s->abi_hdr + 80U) != 0ULL || !system_owned) {
+            return sim_system_error(w, TRJITT_SIM_IX_ERR_CUSTOM, SIM_SYSERR_ALREADY_IN_USE);
+        }
+        if (space > TRJITT_SIM_MAX_ACCOUNT_BYTES) {
+            return sim_system_error(w, TRJITT_SIM_IX_ERR_CUSTOM, SIM_SYSERR_INVALID_DATA_LENGTH);
+        }
+        sim_wr64_le(s->abi_hdr + 80U, space);
+        s->data_changed = 1U;
+    }
+    if (sim_verify_frame_changes(w, f) != 0) return -1;
+    if (memcmp(s->abi_hdr + 40U, owner, 32U) != 0) {
+        if (!has_base) return sim_system_error(w, TRJITT_SIM_IX_ERR_MISSING_REQUIRED_SIG, 0U);
+        if (!system_owned || !f->accts[0].is_writable) {
+            return sim_system_error(w, TRJITT_SIM_IX_ERR_MODIFIED_PROGRAM_ID, 0U);
+        }
+        memcpy(s->abi_hdr + 40U, owner, 32U);
+        memcpy(s->snap_owner,    owner, 32U);
+    }
+    return 0;
+}
+
+/* Native System Program (`150` CU): `CreateAccount(0)`, `Assign(1)`, `Transfer(2)`,
+ * `CreateAccountWithSeed(3)`, `AdvanceNonceAccount(4)`, `Allocate(8)` and the `WithSeed` forms
+ * 9 to 11. */
 static int sim_exec_system_program(TrjittSimWorker *w, SimCallFrame *f,
                                    const uint8_t *data, uint32_t len) {
     if (w->tx_cu_remaining < 150) {
@@ -3054,6 +3223,11 @@ static int sim_exec_system_program(TrjittSimWorker *w, SimCallFrame *f,
     int is_seeded   = (op == 3U);
     int is_allocate = (op == 8U || is_create);
     int is_assign   = (op == 1U || is_create);
+    if (op == 4U || (op >= 9U && op <= 11U)) {
+        if ((op == 4U ? sim_system_advance_nonce(w, f) : sim_system_with_seed(w, f, op, data, len)) != 0) return -1;
+        w->commit_rc = sim_commit_frame_changes(w, f);
+        return 0;
+    }
     if (!is_assign && !is_allocate && op != 2U) {
         w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA;
         return -1;
@@ -3694,6 +3868,15 @@ static inline void sim_count_small_mem(SimCallFrame *f, uint64_t n) {
 }
 
 /* Syscall and store-fault handler behind `TrjittNativeCtx.syscall_trampoline`. */
+/* Ristretto (curve 1) is not implemented: the simulation ends without an outcome rather than with
+ * a made-up one. */
+static int64_t sim_curve_unsupported(TrjittSimWorker *w, TrjittNativeCtx *c) {
+    w->engine_fail    = 1U;
+    c->exit_code      = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+    w->pending_ix_err = TRJITT_SIM_ERR_ENGINE;
+    return 1;
+}
+
 static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
     TrjittSimWorker *w = (TrjittSimWorker *)trjitt_host_ctx_data(c);
     SimCallFrame    *f = &w->frames[w->cur_depth - 1U];
@@ -3940,13 +4123,18 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
 
         case SIM_SYS_GET_CLOCK:
         case SIM_SYS_GET_RENT:
+        case SIM_SYS_GET_LAST_RESTART_SLOT:
         case SIM_SYS_GET_EPOCH_SCHEDULE: {
             const uint8_t *src = NULL;
+            uint8_t restart[8];
             size_t sz = 0U;
             if (c->syscall_id == SIM_SYS_GET_CLOCK) {
                 src = w->snap->sysvar_clock_raw; sz = 40U;
             } else if (c->syscall_id == SIM_SYS_GET_RENT) {
                 src = w->snap->sysvar_rent_padded; sz = 24U;
+            } else if (c->syscall_id == SIM_SYS_GET_LAST_RESTART_SLOT) {
+                sim_last_restart_slot(w->snap, restart);
+                src = restart; sz = 8U;
             } else {
                 src = w->snap->sysvar_epoch_padded; sz = 40U;
             }
@@ -3976,8 +4164,12 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                 return 1;
             }
             const uint8_t *raw = NULL;
+            uint8_t restart[8];
             uint64_t raw_len = 0ULL;
-            if (memcmp(sys_pk, SIM_SYSVAR_CLOCK_ID, 32U) == 0) {
+            if (memcmp(sys_pk, SIM_SYSVAR_LAST_RESTART_SLOT_ID, 32U) == 0) {
+                sim_last_restart_slot(w->snap, restart);
+                raw = restart; raw_len = 8ULL;
+            } else if (memcmp(sys_pk, SIM_SYSVAR_CLOCK_ID, 32U) == 0) {
                 raw = w->snap->sysvar_clock_raw; raw_len = 40ULL;
             } else if (memcmp(sys_pk, SIM_SYSVAR_RENT_ID, 32U) == 0) {
                 raw = w->snap->sysvar_rent_raw; raw_len = 17ULL;
@@ -4050,18 +4242,21 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
         }
 
         case SIM_SYS_SHA256:
+        case SIM_SYS_SHA512:
         case SIM_SYS_KECCAK256:
         case SIM_SYS_BLAKE3: {
             uint64_t arr_va = c->regs[1], cnt = c->regs[2], out_va = c->regs[3];
             if (c->cu < 85) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
             c->cu -= 85;
-            if (cnt > 64ULL || !sim_vm_check_readable(w, f, arr_va, (size_t)cnt * 16U)) {
+            if (cnt > 20000ULL || !sim_vm_check_readable(w, f, arr_va, (size_t)cnt * 16U)) {
                 c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                 return 1;
             }
             SimSha256    sha;
+            SimSha512    sha512;
             SimKeccak256 kec;
             if (c->syscall_id == SIM_SYS_SHA256) sim_sha256_init(&sha);
+            else if (c->syscall_id == SIM_SYS_SHA512) sim_sha512_init(&sha512);
             else if (c->syscall_id == SIM_SYS_KECCAK256) sim_keccak256_init(&kec);
 
             uint8_t *b3_cat = NULL;
@@ -4090,6 +4285,8 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                     (void)sim_vm_read(w, f, ptr + done, chunk, take);
                     if (c->syscall_id == SIM_SYS_SHA256) {
                         sim_sha256_update(&sha, chunk, take);
+                    } else if (c->syscall_id == SIM_SYS_SHA512) {
+                        sim_sha512_update(&sha512, chunk, take);
                     } else if (c->syscall_id == SIM_SYS_KECCAK256) {
                         sim_keccak256_update(&kec, chunk, take);
                     } else {
@@ -4103,12 +4300,14 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                     done += (uint64_t)take;
                 }
             }
-            uint8_t digest[32];
+            uint8_t digest[64];
+            const size_t digest_len = (c->syscall_id == SIM_SYS_SHA512) ? 64U : 32U;
             if (c->syscall_id == SIM_SYS_SHA256) sim_sha256_final(&sha, digest);
+            else if (c->syscall_id == SIM_SYS_SHA512) sim_sha512_final(&sha512, digest);
             else if (c->syscall_id == SIM_SYS_KECCAK256) sim_keccak256_final(&kec, digest);
             else { sim_blake3_hash(b3_cat, b3_len, digest); free(b3_cat); }
 
-            if (!sim_vm_write(w, f, digest, out_va, 32U, &regions_mutated)) {
+            if (!sim_vm_write(w, f, digest, out_va, digest_len, &regions_mutated)) {
                 c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                 return 1;
             }
@@ -4209,6 +4408,60 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
             }
             if (keyed && !memo) sim_pda_memo_put(w, &key, NULL, 0U);
             c->regs[0] = 1ULL;
+            if (!regions_mutated) trjitt_host_regions_unchanged(c);
+            return 0;
+        }
+
+        case SIM_SYS_CURVE_VALIDATE: {
+            uint8_t point[32];
+            if (c->regs[1] != 0ULL) return sim_curve_unsupported(w, c);
+            if (c->cu < 159) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
+            c->cu -= 159;
+            if (!sim_vm_read(w, f, c->regs[2], point, 32U)) {
+                c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
+                return 1;
+            }
+            SimGe25519 p;
+            c->regs[0] = sim_ed25519_decompress_any(point, &p) ? 0ULL : 1ULL;
+            trjitt_host_regions_unchanged(c);
+            return 0;
+        }
+
+        case SIM_SYS_CURVE_MSM: {
+            const uint64_t curve = c->regs[1], scalars_va = c->regs[2], points_va = c->regs[3], n = c->regs[4];
+            if (n > 512ULL) {
+                c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+                w->pending_ix_err = TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE;
+                return 1;
+            }
+            if (curve != 0ULL) return sim_curve_unsupported(w, c);
+            const int64_t cost = 2273 + 758 * (int64_t)(n > 0ULL ? n - 1ULL : 0ULL);
+            if (c->cu < cost) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
+            c->cu -= cost;
+            if (!sim_vm_check_readable(w, f, scalars_va, (size_t)n * 32U) ||
+                !sim_vm_check_readable(w, f, points_va, (size_t)n * 32U)) {
+                c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
+                return 1;
+            }
+            SimGe25519 sum = { sim_fe_zero(), sim_fe_one(), sim_fe_one(), sim_fe_zero() };
+            int ok = 1;
+            for (uint64_t i = 0ULL; i < n && ok; i++) {
+                uint8_t scalar[32], point[32];
+                SimGe25519 p;
+                (void)sim_vm_read(w, f, scalars_va + i * 32ULL, scalar, 32U);
+                (void)sim_vm_read(w, f, points_va + i * 32ULL, point, 32U);
+                ok = sim_sc_is_canonical(scalar) && sim_ed25519_decompress_any(point, &p);
+                if (ok) sum = sim_ge_add(sum, sim_ge_scalarmult(p, scalar, 32U));
+            }
+            if (ok) {
+                uint8_t out[32];
+                sim_ge_compress(sum, out);
+                if (!sim_vm_write(w, f, out, c->regs[5], 32U, &regions_mutated)) {
+                    c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
+                    return 1;
+                }
+            }
+            c->regs[0] = ok ? 0ULL : 1ULL;
             if (!regions_mutated) trjitt_host_regions_unchanged(c);
             return 0;
         }
@@ -4421,7 +4674,7 @@ static int sim_prepare_frame(TrjittSimWorker *w,
             uint64_t used = s->payload_cap - TRJITT_SIM_MAX_DATA_GROWTH;
             uint32_t pad  = (uint32_t)(img - f->image) + (uint32_t)used;
             s->staged   = 1U;
-            s->pad_open = (all_open || ((open_slots >> i) & 1ULL)) ? 1U : 0U;
+            s->pad_open = (all_open || ((open_slots >> (i & 63U)) & 1ULL)) ? 1U : 0U;
             s->img_data = img;
             /* Batches of quotes lay the same accounts out in the same places. */
             if (!(left_rec && left_data == img && left_rec == sim_slot_rec(w, s) &&
@@ -4612,6 +4865,47 @@ static void sim_grow_store_window(TrjittSimWorker *w, const SimCallFrame *f) {
     }
 }
 
+/* What a program's non-zero return value means: a custom code in the low half, or one of
+ * `ProgramError`'s own values in the high half with nothing below it. */
+static TrjittSimErr sim_program_error(uint64_t r0) {
+    static const uint8_t builtin[] = {
+        TRJITT_SIM_IX_ERR_INVALID_ERROR, TRJITT_SIM_IX_ERR_CUSTOM,
+        TRJITT_SIM_IX_ERR_INVALID_ARGUMENT,
+        TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA,
+        TRJITT_SIM_IX_ERR_INVALID_ACCOUNT_DATA,
+        TRJITT_SIM_IX_ERR_ACCOUNT_DATA_TOO_SMALL,
+        TRJITT_SIM_IX_ERR_INSUFFICIENT_FUNDS,
+        TRJITT_SIM_IX_ERR_INCORRECT_PROGRAM_ID,
+        TRJITT_SIM_IX_ERR_MISSING_REQUIRED_SIG,
+        TRJITT_SIM_IX_ERR_ACCOUNT_ALREADY_INIT,
+        TRJITT_SIM_IX_ERR_UNINITIALIZED_ACCOUNT,
+        TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS,
+        TRJITT_SIM_IX_ERR_ACCOUNT_BORROW_FAILED,
+        TRJITT_SIM_IX_ERR_MAX_SEED_LENGTH_EXCEEDED,
+        TRJITT_SIM_IX_ERR_INVALID_SEEDS,
+        TRJITT_SIM_IX_ERR_BORSH_IO,
+        TRJITT_SIM_IX_ERR_ACCOUNT_NOT_RENT_EXEMPT,
+        TRJITT_SIM_IX_ERR_UNSUPPORTED_SYSVAR,
+        TRJITT_SIM_IX_ERR_ILLEGAL_OWNER,
+        TRJITT_SIM_IX_ERR_MAX_DATA_INCREASE_EXCEEDED,
+        TRJITT_SIM_IX_ERR_INVALID_REALLOC,
+        TRJITT_SIM_IX_ERR_MAX_TRACE_LENGTH_EXCEEDED,
+        TRJITT_SIM_IX_ERR_BUILTINS_MUST_CONSUME_CU,
+        TRJITT_SIM_IX_ERR_INVALID_ACCOUNT_OWNER,
+        TRJITT_SIM_IX_ERR_ARITHMETIC_OVERFLOW,
+        TRJITT_SIM_IX_ERR_IMMUTABLE,
+        TRJITT_SIM_IX_ERR_INCORRECT_AUTHORITY
+    };
+    TrjittSimErr e = { TRJITT_SIM_IX_ERR_INVALID_ERROR, 0U, 0U };
+    if ((r0 >> 32) == 0ULL) {
+        e.kind        = TRJITT_SIM_IX_ERR_CUSTOM;
+        e.custom_code = (uint32_t)r0;
+    } else if ((uint32_t)r0 == 0U && (r0 >> 32) < sizeof(builtin)) {
+        e.kind = builtin[r0 >> 32];
+    }
+    return e;
+}
+
 /* The text Agave's `InstructionError` displays, as it appears after "Program <id> failed: ". */
 static const char *sim_ix_err_display(uint32_t kind) {
     switch ((TrjittSimErrKind)kind) {
@@ -4639,6 +4933,20 @@ static const char *sim_ix_err_display(uint32_t kind) {
         case TRJITT_SIM_IX_ERR_CALL_DEPTH:                 return "Cross-program invocation call depth too deep";
         case TRJITT_SIM_IX_ERR_COMPUTATIONAL_BUDGET:       return "Computational budget exceeded";
         case TRJITT_SIM_IX_ERR_UNSUPPORTED_PROGRAM:        return "Unsupported program id";
+        case TRJITT_SIM_IX_ERR_ACCOUNT_BORROW_FAILED:           return "instruction tries to borrow reference for an account which is already borrowed";
+        case TRJITT_SIM_IX_ERR_MAX_SEED_LENGTH_EXCEEDED:        return "Length of the seed is too long for address generation";
+        case TRJITT_SIM_IX_ERR_INVALID_SEEDS:                   return "Provided seeds do not result in a valid address";
+        case TRJITT_SIM_IX_ERR_BORSH_IO:                        return "Failed to serialize or deserialize account data";
+        case TRJITT_SIM_IX_ERR_ACCOUNT_NOT_RENT_EXEMPT:         return "An account does not have enough lamports to be rent-exempt";
+        case TRJITT_SIM_IX_ERR_UNSUPPORTED_SYSVAR:              return "Unsupported sysvar";
+        case TRJITT_SIM_IX_ERR_ILLEGAL_OWNER:                   return "Provided owner is not allowed";
+        case TRJITT_SIM_IX_ERR_MAX_TRACE_LENGTH_EXCEEDED:       return "Max instruction trace length exceeded";
+        case TRJITT_SIM_IX_ERR_BUILTINS_MUST_CONSUME_CU:        return "Builtin programs must consume compute units";
+        case TRJITT_SIM_IX_ERR_INVALID_ACCOUNT_OWNER:           return "Invalid account owner";
+        case TRJITT_SIM_IX_ERR_ARITHMETIC_OVERFLOW:             return "Program arithmetic overflowed";
+        case TRJITT_SIM_IX_ERR_IMMUTABLE:                       return "Account is immutable";
+        case TRJITT_SIM_IX_ERR_INCORRECT_AUTHORITY:             return "Incorrect authority provided";
+        case TRJITT_SIM_IX_ERR_INVALID_ERROR:                   return "program returned invalid error code";
         default:                                           return "Program failed to complete";
     }
 }
@@ -4685,8 +4993,9 @@ static int sim_finish_sbpf_frame(TrjittSimWorker *w, SimCallFrame *f, int64_t en
         } else if (c->exit_code == TRJITT_HOST_EXIT_CALL_DEPTH && w->pending_ix_err == TRJITT_SIM_OK) {
             w->pending_ix_err = TRJITT_SIM_IX_ERR_CALL_DEPTH;
         } else if (c->exit_code == 0U && c->regs[0] != 0ULL) {
-            w->pending_ix_err      = TRJITT_SIM_IX_ERR_CUSTOM;
-            w->pending_custom_code = (uint32_t)c->regs[0];
+            const TrjittSimErr e = sim_program_error(c->regs[0]);
+            w->pending_ix_err      = e.kind;
+            w->pending_custom_code = e.custom_code;
         } else if (w->pending_ix_err == TRJITT_SIM_OK) {
             w->pending_ix_err = TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE;
         }
@@ -4935,7 +5244,7 @@ static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, co
             continue;
         }
         const uint32_t tag = (ci->data_len > 0U) ? ci->data[0] : 0U;
-        if (tag < 1U || tag > 4U || ci->data_len != ((tag == 3U) ? 9U : 5U)) {
+        if (tag < 1U || tag > 4U || ci->data_len < ((tag == 3U) ? 9U : 5U) /* more is ignored */) {
             SIM_REJECT(TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA, ix);
         }
         if (seen_tag[tag]) SIM_REJECT(TRJITT_SIM_ERR_DUPLICATE_INSTRUCTION, ix);
@@ -5328,6 +5637,20 @@ static const char *sim_ix_err_name(uint32_t kind) {
         case TRJITT_SIM_IX_ERR_CALL_DEPTH:                 return "CallDepth";
         case TRJITT_SIM_IX_ERR_COMPUTATIONAL_BUDGET:       return "ComputationalBudgetExceeded";
         case TRJITT_SIM_IX_ERR_UNSUPPORTED_PROGRAM:        return "UnsupportedProgramId";
+        case TRJITT_SIM_IX_ERR_ACCOUNT_BORROW_FAILED:           return "AccountBorrowFailed";
+        case TRJITT_SIM_IX_ERR_MAX_SEED_LENGTH_EXCEEDED:        return "MaxSeedLengthExceeded";
+        case TRJITT_SIM_IX_ERR_INVALID_SEEDS:                   return "InvalidSeeds";
+        case TRJITT_SIM_IX_ERR_BORSH_IO:                        return "BorshIoError";
+        case TRJITT_SIM_IX_ERR_ACCOUNT_NOT_RENT_EXEMPT:         return "AccountNotRentExempt";
+        case TRJITT_SIM_IX_ERR_UNSUPPORTED_SYSVAR:              return "UnsupportedSysvar";
+        case TRJITT_SIM_IX_ERR_ILLEGAL_OWNER:                   return "IllegalOwner";
+        case TRJITT_SIM_IX_ERR_MAX_TRACE_LENGTH_EXCEEDED:       return "MaxInstructionTraceLengthExceeded";
+        case TRJITT_SIM_IX_ERR_BUILTINS_MUST_CONSUME_CU:        return "BuiltinProgramsMustConsumeComputeUnits";
+        case TRJITT_SIM_IX_ERR_INVALID_ACCOUNT_OWNER:           return "InvalidAccountOwner";
+        case TRJITT_SIM_IX_ERR_ARITHMETIC_OVERFLOW:             return "ArithmeticOverflow";
+        case TRJITT_SIM_IX_ERR_IMMUTABLE:                       return "Immutable";
+        case TRJITT_SIM_IX_ERR_INCORRECT_AUTHORITY:             return "IncorrectAuthority";
+        case TRJITT_SIM_IX_ERR_INVALID_ERROR:                   return "InvalidError";
         default:                                           return "ProgramFailedToComplete";
     }
 }
@@ -5506,9 +5829,8 @@ struct TrjittSimEngine {
     pthread_t                *threads;         /* `num_workers - 1` helper pthreads */
     uint32_t                 *thread_ids;
 
-    /* Optional Gear 3 Vulkan GPU offload hook */
-    trjitt_sim_gpu_quote_fn_t gpu_quote_fn;
-    void                     *gpu_ctx;
+    struct SimGpu            *gpu;             /* Gear 3; NULL until enabled */
+    uint64_t                  snap_seq;        /* counts the snapshots the engine was bound to */
 
     /* Persistent fork-join pool. Helpers spin briefly on `job_word` before parking on
      * `cv_start`, so back-to-back batches do not pay a futex wake per helper. */
@@ -5531,6 +5853,7 @@ struct TrjittSimEngine {
     SimParsedTx               job_parsed;       /* `job_base_tx`, validated once per batch */
     TrjittSimErr              job_parse_err;    /* why it was rejected, if it was */
     const TrjittSimQuotePatch*job_patches;
+    const size_t             *job_index;       /* Gear 2: the quotes to run, NULL for all */
     TrjittSimQuoteOut        *job_quote_outs;
 
     /* Per-thread telemetry, one cache line each */
@@ -5651,6 +5974,8 @@ static void sim_run_gear2_cow_item(TrjittSimEngine *eng, uint32_t tid, size_t id
     eng->thr[tid].cow_lines += res.cow_lines_dirtied;
     trjitt_sim_result_clear(&res);
 }
+
+#include "trjitt_sim_gpu.h"
 
 /* The lane workers of thread `tid`, allocated the first time the thread runs Gear 1. */
 static int sim_gear1_workers(TrjittSimEngine *eng, uint32_t tid, uint32_t lanes, TrjittSimWorker *out[8]) {
@@ -5824,7 +6149,7 @@ static void sim_worker_exec_job(TrjittSimEngine *eng, uint32_t tid, SimPoolJobKi
             if (base >= eng->job_count) break;
             size_t lim = (base + chunk < eng->job_count) ? (base + chunk) : eng->job_count;
             for (size_t i = base; i < lim; i++) {
-                sim_run_gear2_cow_item(eng, tid, i);
+                sim_run_gear2_cow_item(eng, tid, eng->job_index ? eng->job_index[i] : i);
             }
         }
     }
@@ -5911,6 +6236,7 @@ TRJITT_SIM_API TrjittSimEngine *trjitt_sim_engine_new(const TrjittSimSnapshot *s
     pthread_cond_init(&eng->cv_start, NULL);
     pthread_cond_init(&eng->cv_done, NULL);
     eng->snap           = snap;
+    eng->snap_seq       = 1ULL;
     eng->num_workers    = num_workers;
     eng->workers        = (TrjittSimWorker **)calloc(num_workers, sizeof(TrjittSimWorker *));
     eng->simd_subworkers= (TrjittSimWorker **)calloc((size_t)num_workers * 7U, sizeof(TrjittSimWorker *));
@@ -5982,6 +6308,7 @@ TRJITT_SIM_API void trjitt_sim_engine_free(TrjittSimEngine *eng) {
         }
         free(eng->simd_subworkers);
     }
+    sim_gpu_free(eng->gpu);
     free(eng->thr);
     free(eng);
 }
@@ -6006,6 +6333,7 @@ TRJITT_SIM_API int trjitt_sim_engine_update_snapshot(TrjittSimEngine *eng,
                                                      const TrjittSimSnapshot *snap) {
     if (!eng || !snap || !snap->sealed) return -1;
     eng->snap = snap;
+    eng->snap_seq++;
     for (uint32_t i = 0U; i < eng->num_workers; i++) {
         (void)trjitt_sim_worker_bind_snapshot(eng->workers[i], snap);
         for (uint32_t l = 0U; l < 7U; l++) {
@@ -6016,12 +6344,50 @@ TRJITT_SIM_API int trjitt_sim_engine_update_snapshot(TrjittSimEngine *eng,
     return 0;
 }
 
-TRJITT_SIM_API void trjitt_sim_engine_set_gpu_hook(TrjittSimEngine *eng,
-                                                   trjitt_sim_gpu_quote_fn_t fn,
-                                                   void *gpu_ctx) {
+TRJITT_SIM_API int trjitt_sim_engine_enable_gpu(TrjittSimEngine *eng, const TrjittSimGpuOptions *opts) {
+    if (!eng) return -1;
+    sim_gpu_free(eng->gpu);
+    eng->gpu = sim_gpu_new(opts);
+    return (eng->gpu && eng->gpu->q) ? 0 : -1;
+}
+
+TRJITT_SIM_API void trjitt_sim_engine_disable_gpu(TrjittSimEngine *eng) {
     if (!eng) return;
-    eng->gpu_quote_fn = fn;
-    eng->gpu_ctx      = gpu_ctx;
+    sim_gpu_free(eng->gpu);
+    eng->gpu = NULL;
+}
+
+TRJITT_SIM_API const char *trjitt_sim_engine_gpu_info(const TrjittSimEngine *eng) {
+    return (eng && eng->gpu) ? eng->gpu->info : "no GPU: not enabled";
+}
+
+TRJITT_SIM_API int trjitt_sim_engine_compile_gpu(TrjittSimEngine *eng, const TrjittSimTx *const *txs,
+                                                 const TrjittSimQuotePatch *samples, uint32_t count) {
+    trjitt_gpu_quote_req_t reqs[32];
+    uint32_t n = 0U;
+    if (!eng || !eng->gpu || !eng->gpu->q || !txs || !samples || count > 32U) return -1;
+    SimGpu *g = eng->gpu;
+    for (int again = 0; again < 2; again++) {
+        /* A template that needs a fresh context invalidates the ones before it: go round once more. */
+        trjitt_gpu_quote_t *q = g->q;
+        n = 0U;
+        for (uint32_t i = 0U; i < count && g->q; i++) {
+            SimParsedTx *pt = &eng->job_parsed;
+            if (!txs[i] || sim_parse_tx(eng->snap, txs[i], NULL, 0U, pt, &eng->job_parse_err) != 0) continue;
+            const TrjittSimQuotePatch *p = &samples[i];
+            const uint32_t ix = sim_gpu_varied_ix(eng, txs[i], pt, p, 1U);
+            if (ix >= txs[i]->instructions_len ||
+                (p->probe_src_acct != 0xFFU && p->probe_src_acct >= pt->n_accts) ||
+                (p->probe_dst_acct != 0xFFU && p->probe_dst_acct >= pt->n_accts)) {
+                continue;
+            }
+            SimGpuTemplate *t = sim_gpu_template(g, eng, txs[i], pt, ix, p);
+            if (t && sim_gpu_request(t, txs[i], p, &reqs[n]) == 0) n++;
+        }
+        if (g->q == q) break;
+    }
+    if (n == 0U || !g->q) return -1;
+    return g->api.compile(g->q, reqs, n, NULL) == TRJITT_GPU_OK ? 0 : -1;
 }
 
 /* Run `eng->job_count` items of `kind`. A helper is only woken when its share of the batch is
@@ -6146,7 +6512,8 @@ TRJITT_SIM_API int trjitt_sim_quote_batch(TrjittSimEngine *eng,
          * native JIT (both gears record their per-item cost whenever they run). */
         uint64_t g1_ns = eng->item_ns_kind[SIM_JOB_QUOTE_GEAR1];
         uint64_t g2_ns = eng->item_ns_kind[SIM_JOB_QUOTE_GEAR2];
-        if (count >= 2048U && eng->gpu_quote_fn != NULL) {
+        if (eng->job_parse_err.kind == TRJITT_SIM_OK &&
+            sim_gpu_wants(eng->gpu, eng, base_tx, &eng->job_parsed, patches, count)) {
             gear = TRJITT_SIM_GEAR_3_GPU;
         } else if (can_gear1 && g1_ns != 0ULL && g2_ns != 0ULL && g1_ns < g2_ns) {
             gear = TRJITT_SIM_GEAR_1_SIMD;
@@ -6167,34 +6534,33 @@ TRJITT_SIM_API int trjitt_sim_quote_batch(TrjittSimEngine *eng,
         gear = TRJITT_SIM_GEAR_1_SIMD;
     }
 
-    /* Gear 3: Vulkan Real-ELF GPU Quote Engine (with automatic CPU fallback) */
+    uint64_t t0 = sim_monotonic_ns();
+    size_t   to_run    = count;
+    uint64_t gpu_units = 0ULL;
+    eng->job_index = NULL;
     if (gear == TRJITT_SIM_GEAR_3_GPU) {
-        if (eng->gpu_quote_fn != NULL) {
-            uint64_t t0 = sim_monotonic_ns();
-            TrjittSimBatchStats gst;
-            memset(&gst, 0, sizeof(gst));
-            if (eng->gpu_quote_fn(eng->snap, base_tx, patches, count,
-                                  out_quotes, &gst, eng->gpu_ctx) == 0) {
-                if (out_stats) {
-                    *out_stats = gst;
-                    out_stats->selected_gear = TRJITT_SIM_GEAR_3_GPU;
-                    if (out_stats->elapsed_ns == 0ULL) {
-                        out_stats->elapsed_ns = sim_monotonic_ns() - t0;
-                    }
-                }
-                return 0;
-            }
+        /* What the GPU leaves, up to the whole batch, is Gear 2's. */
+        if (eng->job_parse_err.kind == TRJITT_SIM_OK) {
+            to_run = sim_gpu_quotes(eng->gpu, eng, base_tx, &eng->job_parsed, patches, count, out_quotes, &gpu_units);
         }
-        /* Transparent CPU fallback when no GPU is installed or GPU declines */
-        gear = TRJITT_SIM_GEAR_2_MULTICORE_COW;
+        if (to_run < count) eng->job_index = eng->gpu->pending;
+        else gear = TRJITT_SIM_GEAR_2_MULTICORE_COW;
+        if (to_run == 0U) {
+            if (out_stats) {
+                out_stats->selected_gear        = gear;
+                out_stats->elapsed_ns           = sim_monotonic_ns() - t0;
+                out_stats->total_units_consumed = gpu_units;
+                out_stats->gpu_quotes           = count;
+            }
+            return 0;
+        }
     }
 
-    uint64_t t0 = sim_monotonic_ns();
-    eng->job_count        = count;
+    eng->job_count        = to_run;
     eng->job_gear1_native = gear1_native;
     eng->job_base_tx      = base_tx;
-    eng->job_patches    = patches;
-    eng->job_quote_outs = out_quotes;
+    eng->job_patches      = patches;
+    eng->job_quote_outs   = out_quotes;
 
     uint32_t vec_w = (gear == TRJITT_SIM_GEAR_1_SIMD) ? trjitt_simd_best_width() : 1U;
     uint32_t use_t = sim_dispatch_pool(
@@ -6208,6 +6574,8 @@ TRJITT_SIM_API int trjitt_sim_quote_batch(TrjittSimEngine *eng,
         out_stats->simd_vector_width   = vec_w;
         out_stats->gear1_native        = gear1_native;
         out_stats->elapsed_ns          = dt;
+        out_stats->gpu_quotes          = count - to_run;
+        out_stats->total_units_consumed = gpu_units;
         for (uint32_t i = 0U; i < use_t; i++) {
             out_stats->total_units_consumed    += eng->thr[i].cu;
             out_stats->total_cow_lines_dirtied += eng->thr[i].cow_lines;

@@ -64,6 +64,8 @@ static int check_post(const uint8_t *bank, uint32_t n_accts, const uint8_t *post
                    memcmp(pa->owner, owner, 32U) != 0 ||
                    (len > 0ULL && memcmp(pa->data, data, (size_t)len) != 0)) {
             *why = "post:differs";
+            fprintf(stderr, "account %u: lamports %" PRIu64 " (chain %" PRIu64 "), %" PRIu64 " bytes (chain %" PRIu64 "), owner %s\n", a,
+                    pa->lamports, lamports, pa->data_len, len, memcmp(pa->owner, owner, 32U) ? "differs" : "equal");
             return -1;
         }
         compared++;
@@ -127,7 +129,11 @@ int main(int argc, char **argv) {
             status = "engine";
         } else {
             units = res.units_consumed;
-            if (res.err.kind != TRJITT_SIM_OK) status = "failed";
+            if (res.err.kind != TRJITT_SIM_OK) {
+                status = "failed";
+                fprintf(stderr, "%s: error %u (custom %u) at instruction %u\n", name, res.err.kind, res.err.custom_code, res.err.ix_index);
+                for (uint32_t l = res.log_count > 6U ? res.log_count - 6U : 0U; l < res.log_count; l++) fprintf(stderr, "    %s\n", res.logs[l]);
+            }
             else if ((compared = check_post(bank, n_accts, post, post_len, &res, &status)) < 0) compared = 0;
             else if (units != (uint64_t)fix.expected_cu) status = "units";
             trjitt_sim_result_clear(&res);

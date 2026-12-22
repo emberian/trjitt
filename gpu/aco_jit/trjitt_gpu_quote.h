@@ -151,6 +151,10 @@ TRJITT_GPU_API const char *trjitt_gpu_quote_device(const trjitt_gpu_quote_t *q);
 TRJITT_GPU_API int trjitt_gpu_quote_add_program(trjitt_gpu_quote_t *q, const uint8_t *elf, size_t elf_len,
                                  const uint8_t program_id[32], uint32_t *out_program);
 
+/* Start a new slot: replace the Clock and Rent sysvars (as in the options) and forget every template.
+   Programs and compiled pipelines stay. */
+TRJITT_GPU_API int trjitt_gpu_quote_new_slot(trjitt_gpu_quote_t *q, const uint8_t clock[40], const uint8_t rent[24]);
+
 /* Copies everything it needs. */
 TRJITT_GPU_API int trjitt_gpu_quote_prepare_template(trjitt_gpu_quote_t *q, const trjitt_gpu_template_t *t, uint32_t *out_template);
 

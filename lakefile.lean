@@ -112,6 +112,9 @@ target trjitt_sim_engine.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "trjitt_sim_engine.o"
   let srcJob ← inputTextFile <| pkg.dir / "sim" / "trjitt_sim_engine.c"
   let cryHdrJob ← inputTextFile <| pkg.dir / "sim" / "trjitt_sim_crypto.h"
+  let gpuHdrJob ← inputTextFile <| pkg.dir / "sim" / "trjitt_sim_gpu.h"
+  let gpuApiJob ← inputTextFile <| pkg.dir / "gpu" / "aco_jit" / "trjitt_gpu_quote.h"
+  let srcJob := (srcJob.zipWith (fun s _ => s) gpuHdrJob).zipWith (fun s _ => s) gpuApiJob
   let pubHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_sim_engine.h"
   let simdHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_simd_batch.h"
   let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"

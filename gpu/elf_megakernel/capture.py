@@ -13,6 +13,7 @@ from census import Reader, base58, fields
 
 
 SYSTEM = bytes(32)
+LAST_RESTART_SLOT = bytes.fromhex('06a7d5171906dde1cd3f947dcab4c8f4f4f51bad0f9813b800d289471fc00000')
 RECENT_BLOCKHASHES = bytes.fromhex('06a7d517192c568ee08a845f73d29788cf035c3145b21ab344d8062ea9400000')
 SIGNER, WRITABLE = 2 << 24, 1 << 24
 
@@ -237,8 +238,8 @@ def main():
         import csv
         folder = a.records / f'tx{tx}'
         with (folder / 'runs.tsv').open() as stream:
-            runs = [read_run(folder / f"run-{r['run']}.bin")
-                    for r in csv.DictReader(stream, delimiter='\t') if r['depth'] == '0']
+            table = list(csv.DictReader(stream, delimiter='\t'))
+        runs = [read_run(folder / f"run-{r['run']}.bin") for r in table if r['depth'] == '0']
         assert runs[0][1] == key and runs[0][6] == budget
     else:
         runs = [first]
@@ -328,6 +329,13 @@ def main():
                 now = (int.from_bytes(hdr[64:72], 'little'), bytes(hdr[32:64]), bytes(val))
                 assert state[k] == now, f'{base58(k)} at a VM entry'
                 state[k] = (int.from_bytes(post[32:40], 'little'), bytes(post[:32]), bytes(post[48:]))
+    # Programs read this sysvar by syscall. A fixture has no field for it, so it brings the account.
+    if a.transaction and any('sol_get_last_restart_slot' in r['syscalls'] or 'sol_get_sysvar' in r['syscalls'] for r in table):
+        if LAST_RESTART_SLOT not in start:
+            lamports, owner, exe, val = before[LAST_RESTART_SLOT]
+            order.append(LAST_RESTART_SLOT)
+            start[LAST_RESTART_SLOT] = state[LAST_RESTART_SLOT] = (lamports, owner, val)
+            meta[LAST_RESTART_SLOT] = exe
     index = {k: i for i, k in enumerate(order)}
     accounts = [(k + start[k][1] + struct.pack('<Q', start[k][0]), meta[k], start[k][2]) for k in order]
     posts = {k: v[1] + struct.pack('<QQ', v[0], len(v[2])) + v[2] for k, v in state.items()}

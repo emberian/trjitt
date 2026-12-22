@@ -888,6 +888,17 @@ int trjitt_gpu_quote_prepare_template(trjitt_gpu_quote_t *q, const trjitt_gpu_te
   return push_root(q, idx, out_template);
 }
 
+int trjitt_gpu_quote_new_slot(trjitt_gpu_quote_t *q, const uint8_t clock[40], const uint8_t rent[24]) {
+  if (!q || !clock || !rent) return TRJITT_GPU_ERR_ARGS;
+  memcpy(q->prog_buf.map, clock, 40);
+  memcpy(q->prog_buf.map + 40, rent, 24);
+  for (uint32_t i = 0; i < q->n_pats; i++) { free(q->pats[i].regions); free(q->pats[i].accts); }
+  q->n_pats = q->n_roots = q->n_ranked = q->n_dedup = 0;
+  q->tmpl_words = q->tmpl_flushed = 4u;
+  q->last_lanes = 0;
+  return TRJITT_GPU_OK;
+}
+
 /* The callee layout for signature `sig` (program, data length, metas) under pattern `parent` */
 static int build_layout(trjitt_gpu_quote_t *q, uint32_t parent, const uint32_t *sig) {
   uint32_t prog = sig[0], len = sig[1], n = sig[2];

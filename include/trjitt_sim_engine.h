@@ -26,7 +26,8 @@
  *          AVX-512 image where the program has one (compiled on first use) and otherwise on
  *          an 8-lane (AVX-512) / 4-lane (AVX2) interpreter (`TRJITT_SIM_GEAR_1_LOCKSTEP`
  *          asks for the interpreter by name);
- *        - Gear 3: an optional GPU hook for bulk sweeps.
+ *        - Gear 3: a Vulkan GPU, for bulk sweeps, when `trjitt_sim_engine_enable_gpu` finds one.
+ *          Quotes it cannot decide exactly are finished by Gear 2.
  *
  * Bounds: 64 accounts per transaction, 48 per instruction, CPI
  * depth 9, 1,536 bytes of instruction data (1,024 for a CPI), 4,096 dirty lines and 768 touched
@@ -47,8 +48,8 @@ extern "C" {
 #endif
 
 #define TRJITT_SIM_COW_LINE_BYTES       64U
-#define TRJITT_SIM_MAX_TX_ACCOUNTS      64U
-#define TRJITT_SIM_MAX_IX_ACCOUNTS      48U
+#define TRJITT_SIM_MAX_TX_ACCOUNTS      128U
+#define TRJITT_SIM_MAX_IX_ACCOUNTS      255U   /* a repeated account counts each time */
 #define TRJITT_SIM_MAX_CPI_DEPTH        9U     /* Top-level depth 1 .. max stack height 9 (SIMD-0268) */
 #define TRJITT_SIM_MAX_INNER_IXS        64U
 #define TRJITT_SIM_MAX_RETURN_DATA      1024U
@@ -110,7 +111,22 @@ typedef enum TrjittSimErrKind {
                                                          instruction, or past 10 MiB */
     /* Not a transaction outcome either: native code could not be run (the JIT had no memory for
      * it). Nothing the request did caused it and nothing was kept; it can be sent again. */
-    TRJITT_SIM_ERR_ENGINE                       = 37
+    TRJITT_SIM_ERR_ENGINE                       = 37,
+    /* Errors only a program's own return value names (`ProgramError`) */
+    TRJITT_SIM_IX_ERR_ACCOUNT_BORROW_FAILED     = 38,
+    TRJITT_SIM_IX_ERR_MAX_SEED_LENGTH_EXCEEDED  = 39,
+    TRJITT_SIM_IX_ERR_INVALID_SEEDS             = 40,
+    TRJITT_SIM_IX_ERR_BORSH_IO                  = 41,
+    TRJITT_SIM_IX_ERR_ACCOUNT_NOT_RENT_EXEMPT   = 42,
+    TRJITT_SIM_IX_ERR_UNSUPPORTED_SYSVAR        = 43,
+    TRJITT_SIM_IX_ERR_ILLEGAL_OWNER             = 44,
+    TRJITT_SIM_IX_ERR_MAX_TRACE_LENGTH_EXCEEDED = 45,
+    TRJITT_SIM_IX_ERR_BUILTINS_MUST_CONSUME_CU  = 46,
+    TRJITT_SIM_IX_ERR_INVALID_ACCOUNT_OWNER     = 47,
+    TRJITT_SIM_IX_ERR_ARITHMETIC_OVERFLOW       = 48,
+    TRJITT_SIM_IX_ERR_IMMUTABLE                 = 49,
+    TRJITT_SIM_IX_ERR_INCORRECT_AUTHORITY       = 50,
+    TRJITT_SIM_IX_ERR_INVALID_ERROR             = 51
 } TrjittSimErrKind;
 
 typedef struct TrjittSimErr {
@@ -305,7 +321,7 @@ typedef struct TrjittSimQuoteOut {
 
 typedef struct TrjittSimBatchStats {
     uint32_t selected_gear;          /* TRJITT_SIM_GEAR_* actually dispatched */
-    uint32_t worker_threads_used;    /* CPU threads used (0 if pure GPU) */
+    uint32_t worker_threads_used;    /* CPU threads used (0 when the GPU answered every quote) */
     uint32_t simd_vector_width;      /* 8 (AVX-512), 4 (AVX2/Portable), or 1 (native JIT) */
     uint32_t gear1_native;           /* 1 when Gear 1 ran the native 8-lane AVX-512 image */
     uint64_t total_units_consumed;
@@ -313,6 +329,7 @@ typedef struct TrjittSimBatchStats {
     uint64_t simd_broadcast_loads;
     uint64_t simd_lane_insns_retired;
     uint64_t elapsed_ns;
+    uint64_t gpu_quotes;             /* quotes answered by the GPU; the others ran on the CPU */
 } TrjittSimBatchStats;
 
 typedef struct TrjittSimSnapshot TrjittSimSnapshot;
@@ -339,14 +356,20 @@ typedef struct TrjittSimProgramStoreStats {
     uint64_t hits;              /* requests answered by an earlier or concurrent compile */
 } TrjittSimProgramStoreStats;
 
-/* Optional Vulkan GPU bulk-quote callback hook for Gear 3 (`>= 2,048` counterfactual sweeps) */
-typedef int (*trjitt_sim_gpu_quote_fn_t)(const TrjittSimSnapshot *snap,
-                                         const TrjittSimTx *base_tx,
-                                         const TrjittSimQuotePatch *patches,
-                                         size_t count,
-                                         TrjittSimQuoteOut *outs,
-                                         TrjittSimBatchStats *stats,
-                                         void *gpu_ctx);
+/* Zero-initialize; a zero field takes the default in brackets. */
+typedef struct TrjittSimGpuOptions {
+    const char *library;        /* [$TRJITT_GPU_QUOTE_LIB, else "libtrjitt_gpu_quote.so"] */
+    const char *shader_dir;     /* directory of aco_runtime.glsl and aco_cpi.glsl ["."] */
+    const char *glsl_compiler;  /* ["glslangValidator"] */
+    const char *pipeline_cache; /* file that keeps the driver's compiled pipelines [none] */
+    uint32_t    max_lanes;      /* quotes in flight per dispatch [16384] */
+    uint32_t    call_levels;    /* 1 + deepest CPI nesting the GPU runs [3] */
+    uint32_t    stack_bytes;    /* per call level [65536] */
+    uint32_t    heap_bytes;     /* per call level [32768] */
+    uint32_t    cow_lines;      /* 64-byte lines a quote may write in accounts above 16 KiB [32] */
+    uint64_t    lane_bytes;     /* cap on GPU memory for running quotes [3.5 GiB] */
+    uint32_t    min_auto_quotes;/* smallest batch `TRJITT_SIM_GEAR_AUTO` sends to the GPU [2048] */
+} TrjittSimGpuOptions;
 
 /* ============================================================================
  * 1. Compiled-Program Store
@@ -398,6 +421,8 @@ TrjittSimSnapshot *trjitt_sim_snapshot_derive_delta(const TrjittSimSnapshot *par
 int trjitt_sim_snapshot_set_last_valid_block_height(TrjittSimSnapshot *snap, uint64_t height);
 
 int trjitt_sim_snapshot_set_clock(TrjittSimSnapshot *snap, const TrjittSimClock *clock);
+/* Other sysvars are read from their accounts: `sol_get_last_restart_slot` returns 0 unless the snapshot
+ * holds the LastRestartSlot sysvar account. */
 int trjitt_sim_snapshot_set_rent(TrjittSimSnapshot *snap, const TrjittSimRent *rent);
 int trjitt_sim_snapshot_set_epoch_schedule(TrjittSimSnapshot *snap,
                                            const TrjittSimEpochSchedule *sched);
@@ -537,10 +562,21 @@ int              trjitt_sim_engine_update_snapshot(TrjittSimEngine *eng, const T
 int              trjitt_sim_engine_set_affinity(TrjittSimEngine *eng,
                                                 const uint32_t *cpus, uint32_t cpu_count);
 
-/* Register an optional Vulkan GPU quote offload callback for Gear 3 (`>= 2,048` quotes). */
-void trjitt_sim_engine_set_gpu_hook(TrjittSimEngine *eng,
-                                    trjitt_sim_gpu_quote_fn_t fn,
-                                    void *gpu_ctx);
+/* Open libtrjitt_gpu_quote for Gear 3. Neither the engine nor its library links Vulkan or the
+ * quote library: both are looked for here, and an engine without them works as before. `opts` may
+ * be NULL. Returns 0, or -1 when there is no usable GPU; `trjitt_sim_engine_gpu_info` names the
+ * device or says what is missing. Calling it again replaces the GPU state. */
+int              trjitt_sim_engine_enable_gpu(TrjittSimEngine *eng, const TrjittSimGpuOptions *opts);
+void             trjitt_sim_engine_disable_gpu(TrjittSimEngine *eng);
+const char      *trjitt_sim_engine_gpu_info(const TrjittSimEngine *eng);
+
+/* Compile what up to 32 representative quotes execute into GPU pipelines: `samples[i]` applied to
+ * `*txs[i]`. Optional, results do not change; without it the GPU interprets. It blocks for as long
+ * as the driver compiles (seconds to a minute the first time, much less from `pipeline_cache`)
+ * and replaces what an earlier call compiled. It stays valid across snapshots. Returns 0, or -1
+ * when the GPU takes none of the samples or the compile fails. */
+int              trjitt_sim_engine_compile_gpu(TrjittSimEngine *eng, const TrjittSimTx *const *txs,
+                                               const TrjittSimQuotePatch *samples, uint32_t count);
 
 /* Execute `count` heterogeneous RPC `simulateTransaction` requests in parallel across
  * `eng`'s multi-core Zero-Clone `64 B`-CoW worker pool (Gear 2). */
@@ -555,7 +591,8 @@ int trjitt_sim_batch_transactions(TrjittSimEngine *eng,
  * Evaluates `count` counterfactual variations (`patches[0 .. count-1]`) of `base_tx`
  * against the immutable `TrjittSimSnapshot`:
  *   - `gear_hint == TRJITT_SIM_GEAR_AUTO`:
- *       * Gear 3 for `>= 2,048` quotes when a GPU hook is registered.
+ *       * Gear 3 for `min_auto_quotes` (2,048) quotes or more when a GPU is enabled, unless more
+ *         than a quarter of this call's quotes have been coming back to the CPU.
  *       * Otherwise Gear 2 (native `trjitt` on the worker pool), unless this engine has run
  *         both CPU gears and measured Gear 1 cheaper per quote. Gear 1 is therefore only
  *         chosen automatically after an explicit Gear 1 batch on the same engine has shown

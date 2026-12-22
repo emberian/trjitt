@@ -180,10 +180,26 @@ theorem exitAt_of_alloc (h : DriverFits ir plan) (st : EmitState) (haltPc : UInt
 
 /-! ## Shared stubs -/
 
-/-- **A shared stub in the compiled image**: its id is bound to the code `sharedNext` writes for its key. -/
-theorem compiled_shared (h : DriverFits ir plan) {key : SharedStub} {tid : UInt32}
-    (hk : (sMid ir (drvInp plan)).1.sharedStubs[key]? = some tid) :
-    ∃ s, LabelAt ir plan tid.toNat s.cb (sharedNext ir (drvInp plan) key tid s).cb := by
+/-- The state `u` in which the driver emits the shared stub `key`, whose id is `tid`. -/
+structure SharedAt (ir : PackedIrProg) (plan : MachPlan) (key : SharedStub) (tid : UInt32) (u : EmitState) :
+    Prop where
+  /-- The id is bound to the code `sharedNext` writes for its key. -/
+  label   : LabelAt ir plan tid.toNat u.cb (sharedNext ir (drvInp plan) key tid u).cb
+  targets : u.targets = drvTargets ir (drvInp plan)
+  skip    : u.targets.skip = 0
+  tidLt   : tid.toNat < u.targetOffs.size
+  base    : fixedIds ir (drvInp plan) ≤ u.targetOffs.size
+  small   : (sharedNext ir (drvInp plan) key tid u).targetOffs.size < 2 ^ 32
+  size    : (sharedNext ir (drvInp plan) key tid u).targetOffs.size ≤ (sFault ir (drvInp plan)).targetOffs.size
+  grew    : Grew (sharedNext ir (drvInp plan) key tid u).cb (sFault ir (drvInp plan)).cb
+  front   : Grew (sMid ir (drvInp plan)).1.cb u.cb
+  /-- No later phase in front of the tail binds the ids the stub allocates. -/
+  keep    : ∀ i, u.targetOffs.size ≤ i → i < (sharedNext ir (drvInp plan) key tid u).targetOffs.size →
+    (sFault ir (drvInp plan)).targetOffs[i]! = (sharedNext ir (drvInp plan) key tid u).targetOffs[i]!
+
+/-- **A shared stub in the compiled image**, with the state it was emitted in. -/
+theorem compiled_sharedAt (h : DriverFits ir plan) {key : SharedStub} {tid : UInt32}
+    (hk : (sMid ir (drvInp plan)).1.sharedStubs[key]? = some tid) : ∃ u, SharedAt ir plan key tid u := by
   have S := stub_stages h
   have H := shared_step ir (drvInp plan)
   have hm := Std.HashMap.mem_toList_iff_getElem?_eq_some.mpr hk
@@ -206,11 +222,20 @@ theorem compiled_shared (h : DriverFits ir plan) {key : SharedStub} {tid : UInt3
     unfold sStubs; rw [hl]
   rw [eP] at hP
   obtain ⟨b1, g1, g2⟩ := H.stubs_bind (a := (key, tid)) _ hP S.mid.skip hid.2 hl2
+  have hP0 := hP
   rw [← eP] at b1 g2
   obtain ⟨_, zP, _, exP, faP, _⟩ := H.fold_facts (l1 ++ (key, tid) :: l2) (sMid ir (drvInp plan)).1
   rw [← eP] at zP exP faP
+  obtain ⟨_, zu, tu, _⟩ := H.fold_facts l1 (sMid ir (drvInp plan)).1
+  have hP1 := hP0
+  rw [List.foldl_append, List.foldl_cons] at hP1 eP
+  have eT : (sMid ir (drvInp plan)).1.targets = drvTargets ir (drvInp plan) := 
+    (walk_midPhase 0 ir (drvInp plan) _ : Walk 0 _ (sMid ir (drvInp plan)).1).targets.trans (sOoc_targets ir _ _)
   generalize hu : l1.foldl (fun s kt => sharedNext ir (drvInp plan) kt.1 kt.2 s) (sMid ir (drvInp plan)).1 = u
-    at b1 g1 g2
+    at b1 g1 g2 zu tu hP1 eP
+  have zv := H.size u (key, tid)
+  obtain ⟨_, zv2, tv, _⟩ := H.fold_facts l2 (sharedNext ir (drvInp plan) key tid u)
+  rw [← eP] at zv2
   -- the pad, the exit stubs and the trap stubs leave the id alone
   have hfi := fixedIds_lt h
   have wS := pad_walk ir (drvInp plan) 0
@@ -242,10 +267,45 @@ theorem compiled_shared (h : DriverFits ir plan) {key : SharedStub} {tid : UInt3
     have := wS.cb; rwa [markTargetHere_cb] at this
   have gs : Grew u.cb (sharedNext ir (drvInp plan) key tid u).cb := H.grew u (key, tid)
   have hwu := (g1.ext (Nat.lt_of_le_of_lt (gs.trans g2).le S.sStubs.2) S.mid.wf).2
-  refine ⟨u, label_front h hwu gs (((g2.trans gP).trans gE).trans wF.cb) (Nat.lt_of_lt_of_le hzE wF.size)
-    (by have := hid.1; unfold fixedIds at this; omega) (dyn_not_tail hid.1) ?_⟩
-  rw [fault_keep h hzE fun f hf y => S.mid.ids.sharedFault key tid hk f (by rw [← hfaS, ← faE]; exact hf)
-    (UInt32.toNat_inj.mp y.symm), o2, o1]
+  have gv := ((g2.trans gP).trans gE).trans wF.cb
+  have hsu : u.targets.skip = 0 := by rw [tu]; exact S.mid.skip
+  refine ⟨u, ⟨label_front h hwu gs gv (Nat.lt_of_lt_of_le hzE wF.size)
+    (by have := hid.1; unfold fixedIds at this; omega) (dyn_not_tail hid.1) ?_, tu.trans eT, hsu,
+    Nat.lt_of_lt_of_le hid.2 zu, Nat.le_trans S.mid.base zu, Nat.lt_of_le_of_lt zv2 S.sStubs.1, ?_, gv, g1, fun i h1 h2 => ?_⟩⟩
+  · rw [fault_keep h hzE fun f hf y => S.mid.ids.sharedFault key tid hk f (by rw [← hfaS, ← faE]; exact hf)
+      (UInt32.toNat_inj.mp y.symm), o2, o1]
+  · refine Nat.le_trans zv2 (Nat.le_trans ?_ (Nat.le_trans zE wF.size))
+    rw [hsh, mark_size]; exact Nat.le_refl _
+  · -- a label of the stub's own: every id bound later is older
+    have i0 : (sMid ir (drvInp plan)).1.targetOffs.size ≤ i := Nat.le_trans zu h1
+    have iP : i < (sStubs ir (drvInp plan)).targetOffs.size := Nat.lt_of_lt_of_le h2 zv2
+    have iS : i < (sShared ir (drvInp plan)).targetOffs.size := by rw [hsh, mark_size]; exact iP
+    have k1 : (sStubs ir (drvInp plan)).targetOffs[i]! =
+        (sharedNext ir (drvInp plan) key tid u).targetOffs[i]! := by
+      rw [eP]
+      refine H.fold_keep l2 _ (by rw [← eP]; exact S.sStubs.1) ?_ h2 fun b hb x => ?_
+      · rw [(H.keeps u (key, tid)).targets, markTargetHere_targets]; exact hsu
+      · have hb' : (sMid ir (drvInp plan)).1.sharedStubs[b.1]? = some b.2 :=
+          Std.HashMap.mem_toList_iff_getElem?_eq_some.mp (by
+            rw [hl]; exact List.mem_append_right _ (List.mem_cons_of_mem _ hb))
+        have := (S.mid.ids.shared b.1 b.2 hb').2
+        omega
+    have k2 : (sShared ir (drvInp plan)).targetOffs[i]! = (sStubs ir (drvInp plan)).targetOffs[i]! := by
+      rw [hsh, mark_offs _ _ S.stubs.skip, set!_get!_ne _ (by
+        rw [hdf]; have := S.mid.base; unfold fixedIds at this; omega)]
+    have k3 := X.fold_keep _ _ hEsz S.shared.skip iS fun x hx y => by
+      have := (S.mid.ids.exit x (by rw [← hexS]; exact Array.mem_toList_iff.mp hx)).2
+      omega
+    rw [← hEf] at k3
+    rw [fault_keep h (Nat.lt_of_lt_of_le iS zE) fun f hf y => by
+      have := (S.mid.ids.fault f (by rw [← hfaS, ← faE]; exact hf)).2
+      omega, k3, k2, k1]
+
+/-- **A shared stub in the compiled image**: its id is bound to the code `sharedNext` writes for its key. -/
+theorem compiled_shared (h : DriverFits ir plan) {key : SharedStub} {tid : UInt32}
+    (hk : (sMid ir (drvInp plan)).1.sharedStubs[key]? = some tid) :
+    ∃ s, LabelAt ir plan tid.toNat s.cb (sharedNext ir (drvInp plan) key tid s).cb :=
+  let ⟨u, U⟩ := compiled_sharedAt h hk; ⟨u, U.label⟩
 
 /-- **The thunk of a direct callee**, as `callImm_called` and `callImm_depth_haltRel` read it: the call,
     then the pop tail the callee returns to. -/
@@ -324,6 +384,7 @@ theorem compiled_depthPad (h : DriverFits ir plan) :
 
 #trjitt_verify_axioms compiled_exitStub_items
 #trjitt_verify_axioms exitAt_of_alloc
+#trjitt_verify_axioms compiled_sharedAt
 #trjitt_verify_axioms compiled_shared
 #trjitt_verify_axioms compiled_directThunk
 #trjitt_verify_axioms thunk_of_stubFor

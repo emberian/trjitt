@@ -428,6 +428,26 @@ typedef struct TrjittPathStats {
 TrjittPathStore *trjitt_path_store_new(const TrjittSimOptions *sim, uint32_t keep_rent_exempt, uint32_t max_paths);
 void             trjitt_path_store_free(TrjittPathStore *s);
 
+/* The same store for several processes: one records, any may run transactions, publish or drop. The
+ * store and all that a run looks at lie in `data`, the paths' code in `code_w`. Every process maps both
+ * at the same addresses, the code a second time at `code_x` where it runs; the two may be one mapping
+ * per process, writable in the one that records (`code_w == code_x`) and executable in the others.
+ * At `calls`, the same address again, each process has TRJITT_PATH_CALLS words of its own, filled in by
+ * `trjitt_path_attach`. Programs are compared by their addresses in the process that records, and only
+ * there looked into. In this store a path is native code or not kept, and a run makes no system call.
+ * Now and then a path does not hold for the very transaction it was recorded from, because a function it
+ * calls does what only the interpreter of a private store can follow: try a path before publishing it.
+ * With `code_w == code_x`, the process that records cannot try the path: another one does
+ * (`trjitt_path_try`), and publishes it. */
+#define TRJITT_PATH_CALLS 8U
+typedef struct TrjittPathRegion {
+    void        *data;   size_t data_size;
+    void        *code_w, *code_x; size_t code_size;
+    const void **calls;
+} TrjittPathRegion;
+TrjittPathStore *trjitt_path_store_new_shared(const TrjittSimOptions *sim, uint32_t keep_rent_exempt, uint32_t max_paths, const TrjittPathRegion *r);
+void             trjitt_path_attach(const void **calls);
+
 /* Run `tx` on `accts` (one per address, in order) by a recorded path. 1 when one held: the accounts
  * are as executing it leaves them. 0 when none did: nothing was changed. */
 int  trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts,

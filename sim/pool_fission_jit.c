@@ -114,6 +114,12 @@ struct FxCode {
     uint8_t   *w, *x;           /* one memory seen twice: writable here, executable there */
     size_t     used;
     FxCodeMap *maps;            /* without that: a mapping per function, made executable once written */
+    size_t     cap;
+    /* shared between processes (`fx_code_new_shared`) */
+    const void *const *calls;
+    FxArena   *data;
+    struct { const TrjittSimdProgram *p; const uint8_t *at; } ro[64];
+    uint32_t   n_ro;
 };
 
 FxCode *fx_code_new(void) {
@@ -126,7 +132,7 @@ FxCode *fx_code_new(void) {
         if (ftruncate(fd, (off_t)FX_CODE_ARENA) == 0) {
             void *w = mmap(NULL, FX_CODE_ARENA, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             void *x = mmap(NULL, FX_CODE_ARENA, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
-            if (w != MAP_FAILED && x != MAP_FAILED) { c->w = (uint8_t *)w; c->x = (uint8_t *)x; }
+            if (w != MAP_FAILED && x != MAP_FAILED) { c->w = (uint8_t *)w; c->x = (uint8_t *)x; c->cap = FX_CODE_ARENA; }
             else {
                 if (w != MAP_FAILED) munmap(w, FX_CODE_ARENA);
                 if (x != MAP_FAILED) munmap(x, FX_CODE_ARENA);
@@ -139,7 +145,7 @@ FxCode *fx_code_new(void) {
 }
 void fx_code_free(FxCode *c) {
     if (!c) return;
-    if (c->w) { munmap(c->w, FX_CODE_ARENA); munmap(c->x, FX_CODE_ARENA); }
+    if (c->w && !c->calls) { munmap(c->w, FX_CODE_ARENA); munmap(c->x, FX_CODE_ARENA); }
     while (c->maps) { FxCodeMap *n = c->maps->next; munmap(c->maps->p, c->maps->len); free(c->maps); c->maps = n; }
     pthread_mutex_destroy(&c->mu);
     free(c);
@@ -150,15 +156,37 @@ void fx_code_reset(FxCode *c) {
     c->used = 0U;
 }
 size_t fx_code_bytes(const FxCode *c) { return c ? c->used : 0U; }
+size_t fx_code_room(const FxCode *c) { return c && c->w ? c->cap - c->used : 0U; }
+
+FxCode *fx_code_new_shared(void *w, void *x, size_t size, const void *const *calls, FxArena *data) {
+    FxCode *c = (FxCode *)calloc(1U, sizeof(*c));
+    if (!c) return NULL;
+    pthread_mutex_init(&c->mu, NULL);
+    c->w = (uint8_t *)w; c->x = (uint8_t *)x; c->cap = size;
+    c->calls = calls; c->data = data;
+    return c;
+}
+
+/* The read-only data of `p` where generated code finds it, or NULL. */
+static const uint8_t *fx_code_rodata(FxCode *c, const TrjittSimdProgram *p) {
+    if (!c->calls || !p->rodata_owned) return p->rodata_owned;
+    for (uint32_t i = 0U; i < c->n_ro; i++) if (c->ro[i].p == p) return c->ro[i].at;
+    if (c->n_ro == sizeof(c->ro) / sizeof(c->ro[0])) return NULL;
+    uint8_t *at = (uint8_t *)fx_arena_take(c->data, (size_t)p->rodata_len + 8U, 64U);
+    if (!at) return NULL;
+    memcpy(at, p->rodata_owned, (size_t)p->rodata_len);
+    c->ro[c->n_ro].p = p; c->ro[c->n_ro++].at = at;
+    return at;
+}
 
 static void *fx_code_publish(FxCode *c, const uint8_t *code, size_t n) {
     void *at = NULL;
     pthread_mutex_lock(&c->mu);
-    if (c->w && c->used + n + 64U <= FX_CODE_ARENA) {
+    if (c->w && c->used + n + 64U <= c->cap) {
         memcpy(c->w + c->used, code, n);
         at = c->x + c->used;
         c->used += (n + 63U) & ~(size_t)63U;
-    } else {
+    } else if (!c->calls) {
         const size_t page = (size_t)sysconf(_SC_PAGESIZE), len = (n + page - 1U) & ~(page - 1U);
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         FxCodeMap *m = (FxCodeMap *)malloc(sizeof(*m));
@@ -261,7 +289,11 @@ static void a_link(FxAsm *a, size_t from, size_t to) {
     if (!a->bad) memcpy(a->p + from - 4U, &d, 4U);
 }
 static void a_here(FxAsm *a, size_t from) { a_link(a, from, a->n); }
-static void a_callp(FxAsm *a, const void *f) { a_movi(a, RAX, (uint64_t)(uintptr_t)f); a_b(a, 0xFFU); a_b(a, 0xD0U); }
+/* Calls entry `i` of the table, or `f` itself in code that stays in this process. */
+static void a_callp(FxAsm *a, const FxCode *c, uint32_t i, const void *f) {
+    a_movi(a, RAX, (uint64_t)(uintptr_t)(c->calls ? (const void *)&c->calls[i] : f));
+    a_b(a, 0xFFU); a_b(a, c->calls ? 0x10U : 0xD0U);        /* call [rax] : call rax */
+}
 static void a_setcc(FxAsm *a, int cc, uint8_t d) {      /* d = cc ? 1 : 0, through cl */
     a_b(a, 0x0FU); a_b(a, (uint8_t)(0x90 | cc)); a_b(a, 0xC1U);
     a_op(a, 0, 0, 0, 1, 0xB6U, d, x_reg(RCX));
@@ -292,6 +324,7 @@ static const uint8_t FX_POOL[9] = { RBX, RBP, R12, R13, R14, R15, R9, R10, R11 }
 
 typedef struct FxGen {
     FxAsm     a;
+    FxCode   *code;
     const FxTapeX *t;
     uint32_t  base, nv;
     int8_t   *reg;              /* per value: its register, or -1 */
@@ -394,6 +427,10 @@ static int g_compare(FxGen *g, uint8_t op, uint32_t x, uint32_t y) {
 
 __attribute__((noinline)) static void fx_div_slow(uint64_t t[8]) { fx_udivmod128(t[0], t[1], t[2], t[3], &t[4]); }
 __attribute__((noinline)) static uint64_t fx_op_slow(uint64_t op, uint64_t a, uint64_t b) { return fx_eval_op((uint8_t)op, a, b); }
+void fx_code_calls(const void **table) {
+    table[FX_FN_OP_SLOW]  = (const void *)(uintptr_t)fx_op_slow;
+    table[FX_FN_DIV_SLOW] = (const void *)(uintptr_t)fx_div_slow;
+}
 
 static void g_save_regs(FxGen *g, int restore) {
     static const uint8_t r[6] = { RDI, RSI, R8, R9, R10, R11 };
@@ -660,7 +697,7 @@ static void g_op(FxGen *g, uint32_t i) {
             a_mov(a, RAX, x); a_mov(a, RDX, y);
             a_mov(a, RSI, x_reg(RAX));
             a_movi(a, RDI, o->op);
-            a_callp(a, (const void *)(uintptr_t)fx_op_slow);
+            a_callp(a, g->code, FX_FN_OP_SLOW, (const void *)(uintptr_t)fx_op_slow);
             g_save_regs(g, 1);
             g_used(g, o->a); g_used(g, o->b);
             if (dead) return;
@@ -699,12 +736,13 @@ static void g_op(FxGen *g, uint32_t i) {
         case TRJITT_FX_ROLOAD: {
             const TrjittSimdProgram *p = t->ro[o->imm];
             const uint64_t base = (p->sbpf_ver == 3U) ? 0ULL : p->rodata_vaddr;
-            if (!p->rodata_owned || p->rodata_len < o->aux) { g->a.bad = 1; return; }
+            const uint8_t *data = p->rodata_len < o->aux ? NULL : fx_code_rodata(g->code, p);
+            if (!data) { g->a.bad = 1; return; }
             a_mov(a, RAX, g_x(g, o->a));
             if (base) a_alu(a, 1, X_SUB, RAX, x_imm(base), RCX);
             a_alu(a, 1, X_CMP, RAX, x_imm(p->rodata_len - o->aux), RCX);
             g_fail(g, CC_A);
-            a_alu(a, 1, X_ADD, RAX, x_imm((uint64_t)(uintptr_t)p->rodata_owned), RCX);
+            a_alu(a, 1, X_ADD, RAX, x_imm((uint64_t)(uintptr_t)data), RCX);
             g_used(g, o->a);
             if (dead) return;
             const uint8_t d = g_take(g, 0U);
@@ -731,7 +769,7 @@ static void g_op(FxGen *g, uint32_t i) {
             for (int j = 0; j < 3; j++) { static const uint8_t b[3] = { RDI, RSI, R8 }; a_store(a, x_mem(RSP, FRAME_SAVE + 8 * j), b[j]); }
             a_op(a, 0, 1, 0, 0, 0x8DU, RSI, x_mem(RSP, FRAME_BLK));
             a_movi(a, RDI, (uint64_t)(uintptr_t)c->ctx);
-            a_callp(a, (const void *)(uintptr_t)t->call);
+            a_callp(a, g->code, FX_FN_CALL, (const void *)(uintptr_t)t->call);
             for (int j = 0; j < 3; j++) { static const uint8_t b[3] = { RDI, RSI, R8 }; a_mov(a, b[j], x_mem(RSP, FRAME_SAVE + 8 * j)); }
             a_test(a, 1, RAX, RAX);
             g_fail(g, CC_S);
@@ -793,7 +831,7 @@ static void g_op(FxGen *g, uint32_t i) {
                 for (int j = 0; j < 4; j++) { a_mov(a, RAX, g_x(g, v[j])); a_store(a, x_mem(RSP, FRAME_TMP + 8 * j), RAX); }
                 g_save_regs(g, 0);
                 a_op(a, 0, 1, 0, 0, 0x8DU, RDI, x_mem(RSP, FRAME_TMP));
-                a_callp(a, (const void *)(uintptr_t)fx_div_slow);
+                a_callp(a, g->code, FX_FN_DIV_SLOW, (const void *)(uintptr_t)fx_div_slow);
                 g_save_regs(g, 1);
                 a_mov(a, RAX, x_mem(RSP, FRAME_TMP + 32));
                 a_mov(a, RDX, x_mem(RSP, FRAME_TMP + 48));
@@ -818,7 +856,7 @@ FxTapeFn fx_jit_tape(FxCode *c, const FxTapeX *t) {
     if (!c || t->n_ops == 0U || t->n_ops > 12000U) return NULL;
     FxGen g;
     memset(&g, 0, sizeof(g));
-    g.t = t; g.base = t->n_params + t->n_consts; g.nv = g.base + t->n_ops;
+    g.code = c; g.t = t; g.base = t->n_params + t->n_consts; g.nv = g.base + t->n_ops;
     FxTapeFn fn = NULL;
     const size_t nv = (size_t)g.nv + 8U;
     g.reg = (int8_t *)malloc(nv); g.slot = (int32_t *)malloc(nv * 4U);
@@ -899,6 +937,7 @@ typedef struct Cl {
     uint64_t  cell[CL_CELLS]; uint32_t ncell;
     int       bad;
     FxAsm     a;
+    FxCode   *code;
     struct { size_t from; uint32_t to; } *fix; uint32_t nfix, capfix;
     size_t    bail[CL_BLOCKS * 8U]; uint32_t nbail;
 } Cl;
@@ -1091,6 +1130,58 @@ static void cl_emit_alu(Cl *c, const ClState *s, const TrjittSimdInsn *q) {
     if (!w && sext) a_op(a, 0, 1, 0, 0, 0x63U, d, x_reg(d));
 }
 
+/* The inputs that a load of `w` bytes finds wherever in the callee it is: a mask. One the callee
+ * may have stored to is not among them. */
+static uint32_t cl_inputs(const FxCall *k, uint32_t w) {
+    uint32_t mask = 0U;
+    for (uint32_t j = 0U; j < k->n_in; j++) {
+        int plain = k->in[j].width == w && k->in[j].va < k->own_lo;
+        for (uint32_t o = 0U; o < k->n_out; o++) if (k->out[o].va < k->in[j].va + w && k->in[j].va < k->out[o].va + k->out[o].width) plain = 0;
+        for (uint32_t i = 0U; i < j; i++) if (k->in[i].va == k->in[j].va && k->in[i].width == w) plain = 0;     /* the first one counts */
+        if (plain) mask |= 1U << j;
+    }
+    return mask;
+}
+
+/* A load at an address that differs from one time to the next, as in a loop over two buffers: from
+ * the read-only data, from one of the inputs, or not ours to decide. */
+static void cl_emit_somewhere(Cl *c, const ClState *s, const TrjittSimdInsn *q) {
+    FxAsm *a = &c->a;
+    const FxCall *k = c->k;
+    const uint32_t w = q->subop, mask = cl_inputs(k, w);
+    const uint8_t d = CL_REG[q->dst];
+    size_t done[FX_CALL_MAX_IN + 1U];
+    uint32_t n = 0U;
+    if (c->p->rodata_owned && c->p->rodata_len >= w) {
+        const uint8_t *data = fx_code_rodata(c->code, c->p);
+        if (!data) { c->bad = 1; return; }
+        a_mov(a, RAX, cl_src(s, q->src));
+        a_alu(a, 1, X_SUB, RAX, x_imm(c->ro_base - (uint64_t)(int64_t)q->off), RCX);
+        a_alu(a, 1, X_CMP, RAX, x_imm(c->p->rodata_len - w), RCX);
+        const size_t no = a_jcc(a, CC_A);
+        a_alu(a, 1, X_ADD, RAX, x_imm((uint64_t)(uintptr_t)data), RCX);
+        const FxX at = x_mem(RAX, 0);
+        if (w == 8U) a_mov(a, d, at);
+        else if (w == 4U) a_mov32(a, d, at);
+        else a_op(a, 0, 0, 0, 1, w == 2U ? 0xB7U : 0xB6U, d, at);
+        done[n++] = a_jmp(a);
+        a_here(a, no);
+    }
+    const uint64_t base = k->in[__builtin_ctz(mask)].va;
+    a_mov(a, RAX, cl_src(s, q->src));
+    a_alu(a, 1, X_SUB, RAX, x_imm(base - (uint64_t)(int64_t)q->off), RCX);
+    for (uint32_t m = mask; m; m &= m - 1U) {
+        const uint32_t j = (uint32_t)__builtin_ctz(m);
+        a_alu(a, 1, X_CMP, RAX, x_imm(k->in[j].va - base), RCX);
+        const size_t next = a_jcc(a, CC_NE);
+        a_mov(a, d, x_mem(RDI, (int32_t)offsetof(FxCallBlk, in) + 8 * (int32_t)j));     /* zero-extended */
+        done[n++] = a_jmp(a);
+        a_here(a, next);
+    }
+    cl_bail(c);
+    for (uint32_t i = 0U; i < n; i++) a_here(a, done[i]);
+}
+
 static int cl_can_store(Cl *c, const ClState *s, const TrjittSimdInsn *q) {
     const ClMem m = cl_mem(c, s, q->dst, q->off, q->subop, 1);
     return m.kind == CM_CELL || m.kind == CM_OUT;
@@ -1230,13 +1321,16 @@ static void cl_run(Cl *c, uint32_t bi, int emit) {
                     else if (m.kind == CM_CELL) at = x_mem(RSP, (int32_t)(m.i * 8U + m.sh));
                     else if (m.kind == CM_IN) { a_mov(a, d, x_mem(RDI, (int32_t)offsetof(FxCallBlk, in) + 8 * (int32_t)m.i)); break; }
                     else if (m.kind == CM_OUT) { a_mov(a, d, x_mem(RDI, (int32_t)offsetof(FxCallBlk, out) + 8 * (int32_t)m.i)); break; }
+                    else if (m.kind == CM_RO && cl_inputs(c->k, q->subop)) { cl_emit_somewhere(c, s, q); break; }
                     else if (m.kind == CM_RO && c->p->rodata_owned && c->p->rodata_len >= q->subop) {
                         /* a table indexed by a value: inside the read-only data, or not ours to decide */
+                        const uint8_t *data = fx_code_rodata(c->code, c->p);
+                        if (!data) { c->bad = 1; return; }
                         a_mov(a, RAX, cl_src(s, q->src));
                         a_alu(a, 1, X_SUB, RAX, x_imm(c->ro_base - (uint64_t)(int64_t)q->off), RCX);
                         a_alu(a, 1, X_CMP, RAX, x_imm(c->p->rodata_len - q->subop), RCX);
                         cl_bail_on(c, CC_A);
-                        a_alu(a, 1, X_ADD, RAX, x_imm((uint64_t)(uintptr_t)c->p->rodata_owned), RCX);
+                        a_alu(a, 1, X_ADD, RAX, x_imm((uint64_t)(uintptr_t)data), RCX);
                         at = x_mem(RAX, 0);
                     } else { c->bad = 1; return; }
                     if (q->subop == 8U) a_mov(a, d, at);
@@ -1316,7 +1410,7 @@ FxCalleeFn fx_jit_callee(FxCode *code, const FxCall *k, const uint8_t known[5]) 
     FxCalleeFn fn = NULL;
     Cl *c = (Cl *)calloc(1U, sizeof(*c));
     if (!c) return NULL;
-    c->k = k; c->p = k->prog;
+    c->k = k; c->p = k->prog; c->code = code;
     c->ro_base = (c->p->sbpf_ver == 3U) ? 0ULL : c->p->rodata_vaddr;
     c->leader = (uint8_t *)calloc((size_t)c->p->num_slots / 8U + 8U, 1U);
     c->b = (ClBlock *)malloc((size_t)CL_BLOCKS * sizeof(ClBlock));
@@ -1369,6 +1463,9 @@ FxCode    *fx_code_new(void) { return NULL; }
 void       fx_code_free(FxCode *c) { (void)c; }
 void       fx_code_reset(FxCode *c) { (void)c; }
 size_t     fx_code_bytes(const FxCode *c) { (void)c; return 0U; }
+size_t     fx_code_room(const FxCode *c) { (void)c; return 0U; }
+FxCode    *fx_code_new_shared(void *w, void *x, size_t size, const void *const *calls, FxArena *data) { (void)w; (void)x; (void)size; (void)calls; (void)data; return NULL; }
+void       fx_code_calls(const void **table) { (void)table; }
 FxTapeFn   fx_jit_tape(FxCode *c, const FxTapeX *t) { (void)c; (void)t; return NULL; }
 FxCalleeFn fx_jit_callee(FxCode *c, const FxCall *k, const uint8_t known[5]) { (void)c; (void)k; (void)known; return NULL; }
 

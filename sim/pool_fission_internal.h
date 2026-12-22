@@ -332,8 +332,26 @@ typedef struct FxTapeX {
     const uint16_t        *takes;       /* pre and post tapes: which of the path's own words each parameter is */
 } FxTapeX;
 
+/* Memory handed out once and never taken back. */
+typedef struct FxArena { uint8_t *p; size_t used, cap; } FxArena;
+static inline void *fx_arena_take(FxArena *a, size_t n, size_t align) {
+    const size_t at = (a->used + align - 1U) & ~(align - 1U);
+    if (at > a->cap || a->cap - at < n) return NULL;
+    a->used = at + n;
+    return a->p + at;
+}
+
+/* What generated code calls. The entry of each process's own table (`trjitt_path_attach`) when the
+ * code is shared between processes, which have the library at different addresses. */
+enum { FX_FN_OP_SLOW, FX_FN_DIV_SLOW, FX_FN_CALL, FX_FN_COUNT };
+void       fx_code_calls(const void **table);       /* fills in all but FX_FN_CALL */
+
 typedef struct FxCode FxCode;
 FxCode    *fx_code_new(void);           /* NULL where there is no code generator */
+/* Code goes to `w`, which is `x` where it runs, and names nothing that only this process has: it
+ * calls through `calls`, and read-only data of programs is copied to `data` first. */
+FxCode    *fx_code_new_shared(void *w, void *x, size_t size, const void *const *calls, FxArena *data);
+size_t     fx_code_room(const FxCode *c);
 void       fx_code_free(FxCode *c);
 void       fx_code_reset(FxCode *c);    /* forget all of it; none of it may be running */
 size_t     fx_code_bytes(const FxCode *c);

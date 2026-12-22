@@ -14,6 +14,8 @@
  *   PATHS_SEED (1)   PATHS_MUTATE (60: per cent of runs with changes)
  *   PATHS_SPIN (0; run the last state this many times more on the path, and print the time)
  *   PATHS_BREAK (0; 1: change one byte of what the paths leave, which the test has to notice)
+ *   PATHS_SHARED (0; 1: the store for several processes (`trjitt_path_store_new_shared`). At the end its
+ *                 code is searched for addresses that only this process has.)
  */
 #define _GNU_SOURCE
 #include "../sim/pool_fission.h"
@@ -24,6 +26,53 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+/* The memory of a shared store, where another process could map it too. */
+#define SHARED_DATA 0x2A0000000000ULL
+#define SHARED_SIZE (256ULL << 20)
+#define SHARED_CODE (SHARED_DATA + SHARED_SIZE)
+#define SHARED_CALLS (SHARED_CODE + SHARED_SIZE)
+static TrjittPathStore *shared_store(const TrjittSimOptions *o) {
+    static int fd = -1;
+    static uint8_t *w;
+    TrjittPathRegion r = { (void *)SHARED_DATA, SHARED_SIZE, NULL, (void *)SHARED_CODE, SHARED_SIZE, (const void **)SHARED_CALLS };
+    if (fd < 0) {
+        fd = memfd_create("paths", 0);
+        if (fd < 0 || ftruncate(fd, (off_t)(2U * SHARED_SIZE)) != 0) return NULL;
+        w = (uint8_t *)mmap(NULL, SHARED_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)SHARED_SIZE);
+        if (w == MAP_FAILED ||
+            mmap(r.data, SHARED_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0) != r.data ||
+            mmap(r.code_x, SHARED_SIZE, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, (off_t)SHARED_SIZE) != r.code_x ||
+            mmap((void *)SHARED_CALLS, 4096U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void *)SHARED_CALLS) return NULL;
+    }
+    r.code_w = w;
+    return trjitt_path_store_new_shared(o, 0U, 0U, &r);
+}
+/* 64-bit constants of the code (movabs) that are addresses in this process but not in the shared memory. */
+static uint64_t shared_leaks(void) {
+    static struct { uint64_t lo, hi; } m[4096];
+    uint32_t n = 0U;
+    char line[512];
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (f && n < 4096U && fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%" SCNx64 "-%" SCNx64, &m[n].lo, &m[n].hi) == 2 && !(m[n].lo >= SHARED_DATA && m[n].lo <= SHARED_CALLS)) n++;
+    }
+    if (f) fclose(f);
+    const uint8_t *c = (const uint8_t *)SHARED_CODE;
+    uint64_t end = SHARED_SIZE, leaks = 0ULL, words = 0ULL;
+    while (end && !c[end - 1U]) end--;
+    for (uint64_t i = 2ULL; i + 8U <= end; i++) {
+        uint64_t v;
+        if ((c[i - 2U] & 0xFEU) != 0x48U || (c[i - 1U] & 0xF8U) != 0xB8U) continue;
+        words++;
+        memcpy(&v, c + i, 8U);
+        for (uint32_t k = 0U; k < n; k++) if (v >= m[k].lo && v < m[k].hi) { leaks++; if (leaks < 5U) printf("code at %" PRIu64 " names %#" PRIx64 "\n", i, v); }
+    }
+    printf("%" PRIu64 " bytes of shared code, %" PRIu64 " constants, %u mappings of this process: %" PRIu64 " addresses\n", end, words, n, leaks);
+    return leaks + (end == 0ULL);
+}
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec; }
 static uint64_t rs = 1ULL;
@@ -63,7 +112,7 @@ static int writable(const TrjittSimTx *t, uint32_t a) {
 
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: path_store_conformance ELF_DIR ROUNDS FIXTURE.bin...\n"); return 2; }
-    const uint32_t rounds = (uint32_t)strtoul(argv[2], NULL, 10), mutate = env_u("PATHS_MUTATE", 60U), brk = env_u("PATHS_BREAK", 0U), spin = env_u("PATHS_SPIN", 0U);
+    const uint32_t rounds = (uint32_t)strtoul(argv[2], NULL, 10), mutate = env_u("PATHS_MUTATE", 60U), brk = env_u("PATHS_BREAK", 0U), spin = env_u("PATHS_SPIN", 0U), shared = env_u("PATHS_SHARED", 0U);
     rs = env_u("PATHS_SEED", 1U);
     TrjittSimProgramStore *st = trjitt_sim_program_store_new();
     TrjittSimOptions o;
@@ -73,14 +122,15 @@ int main(int argc, char **argv) {
     TrjittPathStore *ps = NULL;
     uint32_t cu_limit = 0U;
     static TrjittSimResult res;
-    uint64_t runs = 0ULL, held = 0ULL, held_changed = 0ULL, bad = 0ULL, fresh = 0ULL, failed_held = 0ULL, path_ns = 0ULL, full_ns = 0ULL, bails[128] = { 0 };
+    uint64_t runs = 0ULL, held = 0ULL, held_changed = 0ULL, bad = 0ULL, fresh = 0ULL, failed_held = 0ULL, path_ns = 0ULL, full_ns = 0ULL, bails[128] = { 0 }, uncovered = 0ULL;
     for (int f = 3; f < argc; f++) {
         TrjittSimLoadedFixture fix;
         if (trjitt_sim_load_live_fixture(argv[f], argv[1], LEAN_SVM_MODE_QUICK, &fix) != 0) { printf("cannot load %s\n", argv[f]); return 2; }
         if (!ps || fix.default_cu_limit != cu_limit) {
             o.default_cu_limit = cu_limit = fix.default_cu_limit;       /* an option: fixed for the life of a store */
             if (ps) trjitt_path_store_free(ps);
-            ps = trjitt_path_store_new(&o, 0U, 0U);
+            ps = shared ? shared_store(&o) : trjitt_path_store_new(&o, 0U, 0U);
+            if (!ps) { printf("no store\n"); return 2; }
         }
         const uint32_t n = fix.tx.static_accounts_len;
         TrjittSimClock clock;
@@ -187,7 +237,8 @@ int main(int argc, char **argv) {
                     fresh++; is_new = 1;
                     trjitt_path_publish(ps, (uint32_t)id, 7U);
                     h = trjitt_path_run(ps, &tx, cp, &clock, &out);
-                    if (!h || out.path != (uint32_t)id) { bad++; printf("%s run %u: the path just recorded does not hold\n", argv[f], r); }
+                    if (!h && shared) { trjitt_path_drop(ps, (uint32_t)id); uncovered++; }     /* a callee did what its native code leaves to an interpreter */
+                    else if (!h || out.path != (uint32_t)id) { bad++; printf("%s run %u: the path just recorded does not hold\n", argv[f], r); }
                 }
             }
             if (h && brk) cp[0].mem[0] ^= 1U;
@@ -233,6 +284,11 @@ int main(int argc, char **argv) {
            runs, held, held_changed, failed_held, fresh, held ? (double)path_ns / 1e3 / (double)held : 0.0, (double)full_ns / 1e3 / (double)runs,
            s.n_recorded ? (double)s.ops / (double)s.n_recorded : 0.0, s.windows, s.n_recorded + s.n_given_up ? (double)s.record_ns / 1e6 / (double)(s.n_recorded + s.n_given_up) : 0.0);
     for (uint32_t k = 0U; k < 128U; k++) if (bails[k]) printf("; reason %u: %" PRIu64, k, bails[k]);
-    printf("\n%s\n", bad ? "FAILED" : "0 differences");
+    printf("\n");
+    if (shared) {
+        printf("%" PRIu64 " recorded paths dropped because native code does not cover them\n", uncovered);
+        bad += shared_leaks() + (uncovered > fresh / 8U);
+    }
+    printf("%s\n", bad ? "FAILED" : "0 differences");
     return bad != 0ULL;
 }

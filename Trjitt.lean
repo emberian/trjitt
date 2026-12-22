@@ -135,6 +135,14 @@ import Trjitt.Backend.Arm64SliceSim
 import Trjitt.Backend.Arm64WholeSim
 import Trjitt.Backend.Arm64Rel
 import Trjitt.Backend.Arm64RelWitness
+import Trjitt.Backend.Arm64ByteOrder
+import Trjitt.Backend.Arm64OpSimAlu
+import Trjitt.Backend.Arm64BranchHost
+import Trjitt.Backend.Arm64OpSimBranch
+import Trjitt.Backend.Arm64FrameHost
+import Trjitt.Backend.Arm64OpSimFrame
+import Trjitt.Backend.Arm64FrameWitness
+import Trjitt.Ir.R10Frozen
 import Trjitt.Backend.X64VerifiedTarget
 import Trjitt.Ir.OperandWf
 import Trjitt.Ir.OperandWfPasses

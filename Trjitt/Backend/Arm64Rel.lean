@@ -1,4 +1,4 @@
-import Trjitt.Backend.Arm64SliceSim
+import Trjitt.Backend.Arm64OpSimAlu
 import Trjitt.Backend.Arm64WholeSim
 
 /-!
@@ -9,10 +9,10 @@ block boundary must maintain: context metadata, byte-synced guest regions, call 
 pinned frame pointer against guest `r10`, the host frame base and stack pointer, and the saved
 caller frames against `vm.frames`. `Arm64Rel` is their conjunction.
 
-Every slot whose effect is `Quiet` preserves `HostInv`, so a `SlotSim Quiet` fragment, its
-slices and its blocks are simulations at `Arm64Rel` level with no further proof. `trace_run`,
+Every slot whose effect is `Quiet` preserves `HostInv`, so a `SlotSim Quiet` fragment is a
+simulation relative to it with no further proof. `trace_run`,
 `trace_exit` and `trace_block_small` turn a funded block (header, slice, terminator) into the
-`Arm64CfgTrace` that `Arm64CfgSim` consumes, for any fragment, effect and invariant.
+`Arm64CfgTrace` that `Arm64CfgSim` consumes, for any fragment and invariant.
 -/
 
 namespace Trjitt.Backend.Arm64Rel
@@ -35,6 +35,7 @@ open Trjitt.Backend.Arm64MemCallProofs
 open Trjitt.Backend.TargetCfgSim
 open Trjitt.Backend.Arm64OpSim
 open Trjitt.Backend.Arm64SliceSim
+open Trjitt.Backend.Arm64OpSimAlu
 open Trjitt.Backend.Arm64WholeSim
 
 /-! ## Host state outside the boundary -/
@@ -142,9 +143,9 @@ def Arm64Rel (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64) (ret : 
 
 /-! ## Slices and blocks at `Arm64Rel` level -/
 
-/-- **Slice induction at `Arm64Rel` level**, for any fragment with a `Quiet` slot simulation. -/
+/-- **Slice induction at `Arm64Rel` level**, for any fragment simulated relative to `Inv`. -/
 theorem rel_run {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64} {ret : Nat → BitVec 64}
-    {base : BitVec 64} {frag : Frag} (hsim : SlotSim Quiet base frag)
+    {base : BitVec 64} {frag : Frag} (hsim : InvSim (Inv arena fixed calls fb ret) base frag)
     {ir : PackedIrProg} {env : EmitEnv} {cb : CodeBuf} (offs : Array UInt32)
     (sys : SyscallHandler) {pc i pcEnd iEnd len : Nat}
     (lay : Laid frag ir env cb pc i pcEnd iEnd len)
@@ -160,14 +161,14 @@ theorem rel_run {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64} {ret
       StepN arm64HostMachine k s t ∧ Arm64Rel arena fixed calls fb ret t st' n ∧
       AtWord base (applyArm64Fixups cb offs) iEnd t := by
   obtain ⟨st', t, k, hpath, h1, h2, h3, h4, hrun, hb, hatE, hI⟩ :=
-    sim_run (inv_quiet arena fixed calls fb ret) hsim offs sys lay n st s hpc hsize hcold hfund
+    sim_run hsim offs sys lay n st s hpc hsize hcold hfund
       hrel.1 hat hrel.2
   exact ⟨st', t, k, hpath, h1, h2, h3, h4, hrun, ⟨hb, hI⟩, hatE⟩
 
 /-- **A funded block prefix at `Arm64Rel` level**, debit below 4096. -/
 theorem rel_block_small {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64}
     {ret : Nat → BitVec 64} {base : BitVec 64} {frag : Frag}
-    (hsim : SlotSim Quiet base frag) {ir : PackedIrProg} {env : EmitEnv} {b cb : CodeBuf}
+    (hsim : InvSim (Inv arena fixed calls fb ret) base frag) {ir : PackedIrProg} {env : EmitEnv} {b cb : CodeBuf}
     {offs : Array UInt32} (sys : SyscallHandler) {i j pcEnd iEnd len n : Nat} {tgt : UInt32}
     {st : PackedIrState} {s : ArmState}
     (cost : UInt32) (hcost : cost.toNat = n + len) (pos : 0 < cost.toNat)
@@ -187,7 +188,7 @@ theorem rel_block_small {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 
       StepN arm64HostMachine k s t ∧ Arm64Rel arena fixed calls fb ret t st' n ∧
       AtWord base (applyArm64Fixups cb offs) iEnd t := by
   obtain ⟨st', t, k, hpath, h1, h2, h3, h4, hrun, hb, hatE, hI⟩ :=
-    sim_block_small (inv_quiet arena fixed calls fb ret) (inv_frame arena fixed calls fb ret) hsim sys cost
+    sim_block_small (inv_frame arena fixed calls fb ret) hsim sys cost
       hcost pos small hw site ext lay hsize hcold hfund hrel.1 hat hrel.2
   exact ⟨st', t, k, hpath, h1, h2, h3, h4, hrun, ⟨hb, hI⟩, hatE⟩
 
@@ -196,9 +197,8 @@ theorem rel_block_small {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 
 /-- **Interior of a block as a trace.** A laid-out slice of slots that do not end an emission
     unit is a run of `step_cont` constructors in front of whatever trace the state after the
     slice has. -/
-theorem trace_run {E : Effect} {I : PackedIrState → ArmState → Prop}
-    (hE : ∀ st s st' t, E st s st' t → I st s → I st' t)
-    {base : BitVec 64} {frag : Frag} (hsim : SlotSim E base frag)
+theorem trace_run {I : PackedIrState → ArmState → Prop}
+    {base : BitVec 64} {frag : Frag} (hsim : InvSim I base frag)
     {ir : PackedIrProg} {plan : MachPlan} {env : EmitEnv} {cb : CodeBuf} (offs : Array UInt32)
     (sys : SyscallHandler) {entry : PackedIrState → ArmState → Prop}
     {halt : ExitCode → VmState → ArmState → Prop}
@@ -222,118 +222,72 @@ theorem trace_run {E : Effect} {I : PackedIrState → ArmState → Prop}
     subst hpc
     have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded (m := n + len) hfund
     obtain ⟨st1, t1, k1, hstep, hpc1, hcu1, hsize1, hcold1, hrun1, hrel1, hat1, heff⟩ :=
-      hsim b cb offs env i (n + len) ir sys st s hfrag hsize hcu hlt hcold hrel hw hsz ext hat
+      hsim b cb offs env i (n + len) ir sys st s hfrag hsize hcu hlt hcold hrel hw hsz ext hat hI
     have hcuInt : st1.vm.cu.toInt = st.vm.cu.toInt - 1 := by
       rw [hcu1]; exact cu_pred_toInt (by omega)
     exact .step_cont hrel (hmid _ hfrag) hstep hrun1
-      (ih n st1 t1 hpc1 (hsize1.trans hsize) hcold1 (by omega) hrel1 hat1 (hE _ _ _ _ heff hI)
+      (ih n st1 t1 hpc1 (hsize1.trans hsize) hcold1 (by omega) hrel1 hat1 heff
         (fun st' t h1 h2 h3 h4 h5 h6 h7 => kont st' t h1 h2 h3 (by omega) h5 h6 h7))
 
-/-- **A terminator as the end of a trace.** A slot that ends its emission unit and consumes
-    the last unit of the block debit hands over to the entry relation. -/
-theorem trace_exit {E : Effect} {I : PackedIrState → ArmState → Prop}
-    (hE : ∀ st s st' t, E st s st' t → I st s → I st' t)
+/-- **A terminator as the end of a trace.** A step that ends its emission unit and consumes
+    the last `c` units of the block debit hands over to the entry relation. -/
+theorem trace_exit {I : PackedIrState → ArmState → Prop}
     {base : BitVec 64} {img : ByteArray} {ir : PackedIrProg} {plan : MachPlan}
     {sys : SyscallHandler} {entry : PackedIrState → ArmState → Prop}
     {halt : ExitCode → VmState → ArmState → Prop}
-    {st : PackedIrState} {s : ArmState} {next j : Nat}
-    (hrel : Boundary s st 1) (hend : machPlanEndsUnit ir plan st.vm.pc = true) (hI : I st s)
-    (hstep : SlotStep E base img ir sys st s 0 next j)
+    {st : PackedIrState} {s : ArmState} {c next j : Nat}
+    (hrel : Boundary s st c) (hend : machPlanEndsUnit ir plan st.vm.pc = true)
+    (hstep : SpanStep (Keep I) base img ir sys st s c 0 next j)
     (hentry : ∀ (st' : PackedIrState) (t : ArmState), st'.vm.pc = next →
-      st'.vm.cu = st.vm.cu - 1 → st'.vm.regs.size = st.vm.regs.size →
-      st'.coldMidBlock = false → Boundary t st' 0 → AtWord base img j t → I st' t →
-      entry st' t) :
-    Arm64CfgTrace ir plan sys entry halt 1 st s := by
-  obtain ⟨st', t, k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := hstep
-  exact .exit_cont hrel hend h1 h6 (hentry st' t h2 h3 h4 h5 h7 h8 (hE _ _ _ _ h9 hI))
+      st'.vm.regs.size = st.vm.regs.size → st'.coldMidBlock = false → Boundary t st' 0 →
+      AtWord base img j t → I st' t → entry st' t) :
+    Arm64CfgTrace ir plan sys entry halt c st s := by
+  obtain ⟨st', t, k, h1, h2, _, h4, h5, h6, h7, h8, h9⟩ := hstep
+  have he := hentry st' t h2 h4 h5 h7 h8 h9
+  rcases h1 with ⟨h1, _⟩ | ⟨short, h1, _⟩
+  · exact .exit_cont hrel hend h1 h6 he
+  · exact .exit_span hrel h1 h6 he
 
 /-- **A funded block as a trace**, debit below 4096: header, a slice of `len` interior slots,
-    and a terminator simulated by `hterm`. This is the shape `Arm64CfgSim.enter_fast` asks
-    for. The fragment, the effect, the invariant and the entry relation are parameters. -/
-theorem trace_block_small {E : Effect} {I : PackedIrState → ArmState → Prop}
-    (hE : ∀ st s st' t, E st s st' t → I st s → I st' t)
+    and a terminator consuming the remaining `c` units, given as a trace of its own. This is the
+    shape `Arm64CfgSim.enter_fast` asks for. The fragment, the invariant and the entry relation
+    are parameters. -/
+theorem trace_block_small {I : PackedIrState → ArmState → Prop}
     (hQ : ∀ st s t, Arm64Frame defaultZoneMap scratchMask 0 s t → I st s → I st t)
-    {base : BitVec 64} {frag : Frag} (hsim : SlotSim E base frag)
+    {base : BitVec 64} {frag : Frag} (hsim : InvSim I base frag)
     {ir : PackedIrProg} {plan : MachPlan} {env : EmitEnv} {b cb : CodeBuf}
     {offs : Array UInt32} (sys : SyscallHandler) {entry : PackedIrState → ArmState → Prop}
     {halt : ExitCode → VmState → ArmState → Prop}
-    {i j pcEnd iEnd len : Nat} {tgt : UInt32} {st : PackedIrState} {s : ArmState}
-    (cost : UInt32) (hcost : cost.toNat = 1 + len) (small : cost.toNat < 4096)
+    {i j pcEnd iEnd len c : Nat} {tgt : UInt32} {st : PackedIrState} {s : ArmState}
+    (cost : UInt32) (hcost : cost.toNat = c + len) (hc : 0 < c) (small : cost.toNat < 4096)
     (hw : CodeBufFixupsWf b)
     (site : BranchSite (b.emitArm64Word (encodeSubsImm64 xCu xCu (BitVec.ofNat 12 cost.toNat)))
       cb offs tgt (i + 1) j 18)
     (ext : CodeBufExtends (emitBlockHeaderToBuf b cost tgt) cb)
     (hmid : ∀ q, frag ir env q (ir.getSlot q) → machPlanEndsUnit ir plan q = false)
     (lay : Laid frag ir env cb st.vm.pc (i + 2) pcEnd iEnd len)
-    (hend : machPlanEndsUnit ir plan pcEnd = true)
     (hsize : st.vm.regs.size = 11) (hcold : st.coldMidBlock = false)
     (hfund : (cost.toNat : Int) ≤ st.vm.cu.toInt)
     (hrel : Boundary s st 0) (hat : AtWord base (applyArm64Fixups cb offs) i s) (hI : I st s)
     (hterm : ∀ (st1 : PackedIrState) (t1 : ArmState), st1.vm.pc = pcEnd →
-      st1.vm.regs.size = 11 → st1.coldMidBlock = false → ¬ st1.vm.cu ≤ 0 →
-      Boundary t1 st1 1 → AtWord base (applyArm64Fixups cb offs) iEnd t1 → I st1 t1 →
-      ∃ next j', SlotStep E base (applyArm64Fixups cb offs) ir sys st1 t1 0 next j' ∧
-        ∀ (st' : PackedIrState) (t : ArmState), st'.vm.pc = next → st'.vm.regs.size = 11 →
-          st'.coldMidBlock = false → Boundary t st' 0 →
-          AtWord base (applyArm64Fixups cb offs) j' t → I st' t → entry st' t) :
+      st1.vm.regs.size = 11 → st1.coldMidBlock = false → (c : Int) ≤ st1.vm.cu.toInt →
+      Boundary t1 st1 c → AtWord base (applyArm64Fixups cb offs) iEnd t1 → I st1 t1 →
+      Arm64CfgTrace ir plan sys entry halt c st1 t1) :
     ∃ k t, StepN arm64HostMachine k s t ∧
       Arm64CfgTrace ir plan sys entry halt cost.toNat st t := by
   obtain ⟨t0, hrun0, hrel0, hat0, hq0⟩ :=
     sim_header_small base cost (by omega) small hw site ext hrel hat
   rw [ite_eq_right (by omega)] at hat0
   rw [hcost] at hrel0 hfund ⊢
-  refine ⟨2, t0, hrun0, trace_run hE hsim offs sys hmid lay 1 st t0 rfl hsize hcold hfund hrel0
-    hat0 (hQ _ _ _ hq0 hI) (fun st1 t1 hp hs hc hcu hb ha hi => ?_)⟩
-  obtain ⟨next, j', hss, hen⟩ :=
-    hterm st1 t1 hp hs hc (cu_pos_of_funded (m := 0) (by omega)) hb ha hi
-  exact trace_exit hE hb (by rw [hp]; exact hend) hi hss
-    (fun st' t h1 _ h3 h4 h5 h6 h7 => hen st' t h1 (h3.trans hs) h4 h5 h6 h7)
+  exact ⟨2, t0, hrun0, trace_run hsim offs sys hmid lay c st t0 rfl hsize hcold hfund hrel0
+    hat0 (hQ _ _ _ hq0 hI) (fun st1 t1 hp hs hc hcu hb ha hi =>
+      hterm st1 t1 hp hs hc (by omega) hb ha hi)⟩
 
-/-- The covered straight-line slots that do not end an emission unit of `plan`. -/
-def interior (plan : MachPlan) : Frag :=
-  fun ir env pc op => Covered ir env op ∧ machPlanEndsUnit ir plan pc = false
-
-theorem slotSim_interior (base : BitVec 64) (plan : MachPlan) :
-    SlotSim Quiet base (interior plan) :=
-  (slotSim_covered base).mono (fun _ _ _ _ h => h.1)
-
-/-- **A funded block of covered slots ending in `ja`, as a trace at `Arm64Rel` level.**
-    For every program and plan: if the block's header, its interior slots and its `ja` are laid
-    out in the relocated image, then from the full boundary relation at the header of a guest
-    that can pay the block, the host reaches a trace of the whole block whose exit hands the
-    full relation at the jump target's word to `entry`. -/
-theorem rel_block_ja {arena : NativeArena} {fixed calls : Bool} {fb : BitVec 64}
-    {ret : Nat → BitVec 64} {base : BitVec 64}
-    {ir : PackedIrProg} {plan : MachPlan} {env : EmitEnv} {b bj cb : CodeBuf}
-    {offs : Array UInt32} (sys : SyscallHandler) {entry : PackedIrState → ArmState → Prop}
-    {halt : ExitCode → VmState → ArmState → Prop}
-    {i j jT pcEnd iEnd len : Nat} {tgt : UInt32} {off : Int16}
-    {st : PackedIrState} {s : ArmState}
-    (cost : UInt32) (hcost : cost.toNat = 1 + len) (small : cost.toNat < 4096)
-    (hw : CodeBufFixupsWf b)
-    (site : BranchSite (b.emitArm64Word (encodeSubsImm64 xCu xCu (BitVec.ofNat 12 cost.toNat)))
-      cb offs tgt (i + 1) j 18)
-    (ext : CodeBufExtends (emitBlockHeaderToBuf b cost tgt) cb)
-    (lay : Laid (interior plan) ir env cb st.vm.pc (i + 2) pcEnd iEnd len)
-    (hend : machPlanEndsUnit ir plan pcEnd = true) (hpcEnd : pcEnd < ir.numSlots)
-    (hop : ir.getSlot pcEnd = .ja off)
-    (siteJ : BranchSite bj cb offs (env.pcToBlockId (jumpPcOf pcEnd off)) iEnd jT 25)
-    (extJ : CodeBufExtends (emitOpToBuf bj env pcEnd (.ja off)) cb)
-    (hsize : st.vm.regs.size = 11) (hcold : st.coldMidBlock = false)
-    (hfund : (cost.toNat : Int) ≤ st.vm.cu.toInt)
-    (hrel : Arm64Rel arena fixed calls fb ret s st 0)
-    (hat : AtWord base (applyArm64Fixups cb offs) i s)
-    (hentry : ∀ (st' : PackedIrState) (t : ArmState), st'.vm.pc = jumpPcOf pcEnd off →
-      st'.vm.regs.size = 11 → st'.coldMidBlock = false → Arm64Rel arena fixed calls fb ret t st' 0 →
-      AtWord base (applyArm64Fixups cb offs) jT t → entry st' t) :
-    ∃ k t, StepN arm64HostMachine k s t ∧
-      Arm64CfgTrace ir plan sys entry halt cost.toNat st t := by
-  refine trace_block_small (inv_quiet arena fixed calls fb ret) (inv_frame arena fixed calls fb ret)
-    (slotSim_interior base plan) sys cost hcost small hw site ext (fun _ h => h.2) lay hend hsize
-    hcold hfund hrel.1 hat hrel.2 (fun st1 t1 hp hs hc hcu hb ha hi => ?_)
-  subst hp
-  exact ⟨_, _, sim_ja base hcu hpcEnd hc hop hb siteJ extJ ha,
-    fun st' t h1 h2 h3 h4 h5 h6 => hentry st' t h1 h2 h3 ⟨h4, h6⟩ h5⟩
+/-- The ALU slots relative to the boundary invariant. -/
+theorem invSim_alu (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
+    (ret : Nat → BitVec 64) (base : BitVec 64) :
+    InvSim (Inv arena fixed calls fb ret) base aluFrag :=
+  (slotSim_alu base).toInv (inv_quiet arena fixed calls fb ret)
 
 /-! ## The relation is inhabited
 
@@ -383,8 +337,7 @@ theorem arm64Rel_inhabited (fixed calls : Bool) (ret : Nat → BitVec 64) :
 #trjitt_verify_axioms trace_run
 #trjitt_verify_axioms trace_exit
 #trjitt_verify_axioms trace_block_small
-#trjitt_verify_axioms slotSim_interior
-#trjitt_verify_axioms rel_block_ja
+#trjitt_verify_axioms invSim_alu
 #trjitt_verify_axioms arm64Rel_inhabited
 
 end Trjitt.Backend.Arm64Rel

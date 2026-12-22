@@ -157,6 +157,17 @@ import Trjitt.Backend.X64BranchSites
 import Trjitt.Backend.X64DriverWalk
 import Trjitt.Backend.X64DriverWalkEmit
 import Trjitt.Backend.X64DriverWalkLayout
+import Trjitt.Backend.X64DriverTable
+import Trjitt.Backend.X64DriverTableEmit
+import Trjitt.Backend.X64DriverPhases
+import Trjitt.Backend.X64DriverTableCold
+import Trjitt.Backend.X64DriverTail
+import Trjitt.Backend.X64DriverChain
+import Trjitt.Backend.X64DriverBind
+import Trjitt.Backend.X64DriverTotal
+import Trjitt.Backend.X64DriverHelpers
+import Trjitt.Backend.X64DriverPlan
+import Trjitt.Backend.X64DriverInstance
 import Trjitt.Backend.X64EntryExit
 import Trjitt.Backend.X64ExitPaths
 import Trjitt.Backend.X64FusedTest

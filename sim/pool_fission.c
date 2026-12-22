@@ -108,6 +108,7 @@ typedef struct FxPath {
     uint8_t      has_psrc;
     uint64_t     skip_rec;      /* instructions its choice-branches skipped when recorded */
     uint8_t      has_skip;      /* the tape computes that number (output 255) */
+    uint32_t     hits;          /* members it held for in trial reductions: the order paths are tried in */
     uint8_t      folded;
 } FxPath;
 
@@ -1265,7 +1266,15 @@ static int fx_finalize(TrjittFissionBatch *b) {
         const FxClass *cl = &b->cls[b->tx[i].cls];
         TrjittPoolDigest *prev = NULL;
         uint32_t why = TRJITT_FISSION_BAIL_NONE, max_loads = 0U;
+        /* the paths that held most often in the trials first */
+        uint8_t order[FX_MAX_PATHS];
         for (uint32_t k = 0U; k < cl->n_paths; k++) {
+            uint32_t at = k;
+            while (at > 0U && cl->path[order[at - 1U]].hits < cl->path[k].hits) { order[at] = order[at - 1U]; at--; }
+            order[at] = (uint8_t)k;
+        }
+        for (uint32_t ko = 0U; ko < cl->n_paths; ko++) {
+            const uint32_t k = order[ko];
             const FxPath *p = &cl->path[k];
             if (!p->usable) { if (!why) why = p->bail ? p->bail : TRJITT_FISSION_BAIL_TAPE; continue; }
             const size_t di = prev ? extra++ : i;
@@ -1425,8 +1434,10 @@ static uint32_t fx_try_paths(TrjittFissionBatch *b, size_t i, uint8_t *arena, ui
     while (d != TRJITT_FISSION_NONE) {
         const TrjittPoolDigest *dg = &b->digests[d];
         if (dg->shape == TRJITT_FISSION_FALLBACK) break;
-        if (dg->shape == TRJITT_FISSION_NOOP) return d;
-        if (fx_eval_reduce(b, b->shapes[dg->shape], b->params + dg->param_off, arena, out)) return d;
+        if (dg->shape == TRJITT_FISSION_NOOP || fx_eval_reduce(b, b->shapes[dg->shape], b->params + dg->param_off, arena, out)) {
+            b->cls[b->tx[i].cls].path[b->digest_path[d]].hits++;
+            return d;
+        }
         b->st.guard_misses++;
         d = dg->next;
     }

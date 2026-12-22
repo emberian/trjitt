@@ -92,6 +92,25 @@ With wallets the 65,536 transactions are 32 classes; 2,505 call frames are slice
 
 **How far this is from what was hoped.** The note this work started from estimated 15 to 25 ns per swap in order and 5 to 15 million swaps per second on one pool. Measured: 490 to 1,120 ns per swap in order, which bounds one pool at 0.9 to 2.0 million swaps per second for the in-order part alone, and 3,563 to 105,995 swaps per second end to end on three cores. The tape of a real PumpSwap sell is 285 to 495 operations, not a dozen: a 128-bit multiply through 32-bit limbs, six 128-bit divisions, 22 fee-tier comparisons, three fee computations with rounding, and the lamports of five wrapped-SOL accounts beside their token amounts. Those are what the deployed program does.
 
+## Phase 2 on a GPU
+
+`gpu/pool_fission/` runs Phase 2 as a Vulkan compute pipeline: a stage over all digests that checks and stages them, the in-order reducer with one workgroup (one 32-lane wave) per pool and the pool's bytes in on-chip shared memory, and a stage over all transactions that writes the result records. The three dispatches are one command buffer and one `vkQueueSubmit` per batch. It reduces the recorded 16,384-transaction batch of the table above and gets every path taken, every shared word read and every final shared byte the engine got. [Its README](../gpu/pool_fission/README.md) has the layout of the recorded problem, every step measured and what the driver taught.
+
+On an RX 6750 XT that other jobs were using, against `fission_ref` on one core (i9-12900) of the same machine:
+
+| Pools in one submission | Transactions | Reduce stage | Host to host | Transactions/s, reduce stage | Transactions/s, host to host |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 16,384 | 55.85 ms | 61.88 ms | 293 k | 265 k |
+| 8 | 131,072 | 51.97 ms | 62.95 ms | 2.52 M | 2.08 M |
+| 32 | 524,288 | 52.20 ms | 106.18 ms | 10.0 M | 4.94 M |
+| 64 | 1,048,576 | 53.77 ms | 149.62 ms | 19.5 M | 7.01 M |
+| 128 | 2,097,152 | 105.86 ms | 285.92 ms | 19.8 M | 7.33 M |
+| one CPU core | 16,384 | 18.4 to 27.7 ms | | 0.62 to 0.88 M | |
+
+**One pool is slower on the GPU than on one CPU core, by a factor of 2 to 3.** A pool is one sequential stream of some 290 operations per digest, and a wave is a slow sequential machine: 165 ns per operation interpreting the tape, 3.4 µs per transaction after the host generates straight-line GLSL for the 16 most used shapes and compiles it at start-up (7 s the first time). The other 31 lanes of the wave help only with the 128-bit divisions: lane j holds j times the divisor and `subgroupBallot` yields five quotient bits per round, which made generated code 1.6 to 3.1 times faster than one bit per round. The GPU pays across pools: the reduce stage takes the same 52 ms for 1 to 64 pools, so from about three pools it is ahead of a core, and at 64 it does the work of 22 to 31 of them.
+
+These are rates for Phase 2 alone, on digests the CPU has already extracted, of batches in which no transaction needs full execution (the reducer stops at one that does and says where; continuing after the host has executed it is not implemented). Phases 1 and 3 run on the CPU and cost more than Phase 2 on either device, so none of these is an end-to-end number.
+
 ## Calls evaluated natively
 
 A summarized callee is re-run in a small interpreter each time its tape is evaluated: a few hundred instructions for a division. A table can name a callee by the SHA-256 of its program's ELF and its entry point as 128-bit division with remainder (the ABI of Rust's `u128_div_rem` on sBPF), and Phase 2 then divides natively: 0.49 µs per swap, against 5 to 9 µs with every division re-run (the latter measured on busy cores). The claim is tested before use: `trjitt_fission_certify_callee` runs the function and native arithmetic on edge cases and on pseudo-random operands of every pair of bit widths.
@@ -119,6 +138,7 @@ cc -std=gnu17 -O3 -march=native -pthread -Iinclude -Isim \
 
 ## What is not done
 
+- The GPU runs Phase 2 only, and only for batches whose every transaction has a recorded path that holds.
 - A user per transaction is slower than in order on few cores. Making keys symbolic as well (so that transactions from different users are one class) is the change that would remove the per-transaction slice; program-address derivations and the engine's matching of CPI accounts by key are what it has to model.
 - Phase 3 re-runs division calls to count instructions. A callee whose instruction count is a known function of its operands would not need that.
 - A transaction that loads accounts through a lookup table, a fee payer that is shared and cannot pay, and builtin instructions other than System transfer and account creation on symbolic operands have no recorded path.

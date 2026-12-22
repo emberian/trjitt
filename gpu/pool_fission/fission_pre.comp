@@ -1,0 +1,68 @@
+#version 460
+/* Stage 1, parallel over every digest of every pool: check the digest and stage the dense record
+ * the reducer follows without bounds checks. Nothing here depends on the shared bytes.
+ *
+ * Dispatch (ceil(max_digests / 64), n_pools, 1). */
+#extension GL_GOOGLE_include_directive : require
+#include "fission_common.glsl"
+
+layout(local_size_x = 64) in;
+
+/* The digest's own fields. Returns REC_* | reason << 8. */
+uint check(PoolDesc pd, uvec4 d) {
+    if (d.x == FX_NOOP) return REC_NOOP;
+    if (d.x == FX_FALLBACK) return REC_FALLBACK;
+    if (d.x >= ctl.n_shapes) return REC_INVALID | (BAD_SHAPE_INDEX << 8);
+    const uint s = d.x * SHP_WORDS;
+    const uint flags = shp[s + SHP_FLAGS];
+    if ((flags & 2u) != 0u) return REC_INVALID | (BAD_CALL << 8);
+    if ((flags & 1u) == 0u) return REC_INVALID | (BAD_SHAPE << 8);
+    if (d.w != shp[s + SHP_N_PARAMS]) return REC_INVALID | (BAD_N_PARAMS << 8);
+    if (d.z > pd.n_params || d.w > pd.n_params - d.z) return REC_INVALID | (BAD_PARAM_RANGE << 8);
+    if (shp[s + SHP_MAX_END] > pd.arena_len) return REC_INVALID | (BAD_ARENA_RANGE << 8);
+    return REC_TAPE;
+}
+
+void main() {
+    const uint pool = gl_WorkGroupID.y;
+    const uint j = gl_GlobalInvocationID.x;
+    if (pool >= ctl.n_pools) return;
+    const PoolDesc pd = pools[pool];
+    if (j >= pd.n_digests) return;
+    const uvec4 d = digests[pd.digest_base + j];
+    uint kind = check(pd, d);
+
+    if (d.y != FX_NONE && d.y >= pd.n_digests) kind = REC_INVALID | (BAD_NEXT << 8);
+    /* The chain from here ends within FX_MAX_CHAIN digests (so it has no cycle), and, when this
+     * is a transaction's first digest, every path of it keeps its output words inside the pool's. */
+    const bool owner = j < pd.n_tx;
+    const uint oo = owner ? out_off[pd.tx_base + j] : 0u;
+    uint at = j, hops = 0u;
+    bool ended = false;
+    for (; hops < FX_MAX_CHAIN; hops++) {
+        const uvec4 c = digests[pd.digest_base + at];
+        if (owner && c.x < ctl.n_shapes) {
+            const uint span = shp[c.x * SHP_WORDS + SHP_MAX_OUT];
+            if (oo > pd.n_out_words || span > pd.n_out_words - oo) kind = REC_INVALID | (BAD_OUT_RANGE << 8);
+        }
+        if (c.y == FX_NONE) { ended = true; break; }
+        if (c.y >= pd.n_digests) break;
+        at = c.y;
+    }
+    if (!ended && (kind & 255u) != REC_INVALID) kind = REC_INVALID | (BAD_CHAIN << 8);
+
+    Rec r;
+    r.kind = kind;
+    r.next = (d.y == FX_NONE || d.y >= pd.n_digests) ? FX_NONE : pd.digest_base + d.y;
+    r.param_abs = pd.param_base + d.z;
+    r.ops_off = 0u; r.n_ops = 0u; r.np_nc = 0u; r.consts_off = 0u; r.shape = d.x;
+    if ((kind & 255u) == REC_TAPE) {
+        const uint s = d.x * SHP_WORDS;
+        r.ops_off = shp[s + SHP_OPS_OFF];
+        r.n_ops = shp[s + SHP_N_OPS];
+        r.np_nc = shp[s + SHP_N_PARAMS] | (shp[s + SHP_N_CONSTS] << 16);
+        r.consts_off = shp[s + SHP_CONSTS_OFF];
+        r.kind |= shp[s + SHP_GEN_ID] << 16;    /* which generated function, for a reducer that has them */
+    }
+    recs[pd.digest_base + j] = r;
+}

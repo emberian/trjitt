@@ -1,0 +1,53 @@
+#version 460
+/* Stage 3, parallel over every transaction of every pool: from `taken` and the output words the
+ * reducer left, the per-transaction result record and the pool's per-path counts. It reads only
+ * what the earlier stages wrote on the device.
+ *
+ * results[tx] = (how, n_words, fold_lo, fold_hi):
+ *   how     hop of the path that held (0: the transaction's first digest) | kind << 8, kind 0: a
+ *           recorded path, 1: a no-op path, 2: not reduced (the reducer stopped at or before it)
+ *   n_words shared words the path read
+ *   fold    FNV-1a over those 64-bit words, which the host recomputes from the recorded words
+ *
+ * Dispatch (ceil(max_tx / 64), n_pools, 1). */
+#extension GL_GOOGLE_include_directive : require
+#include "fission_common.glsl"
+
+layout(local_size_x = 64) in;
+
+void main() {
+    const uint pool = gl_WorkGroupID.y;
+    const uint i = gl_GlobalInvocationID.x;
+    if (pool >= ctl.n_pools) return;
+    const PoolDesc pd = pools[pool];
+    if (i >= pd.n_tx) return;
+    const uint t = taken[pd.tx_base + i];
+    const uint done = pstat[pool * PST_WORDS + PST_DONE];
+    uint kind = 2u, hop = 0u, n_words = 0u;
+    uint64_t h = 0xcbf29ce484222325ul;
+    if (i < done && t < pd.n_digests) {
+        /* which of the transaction's paths: the chain was checked by fission_pre.comp */
+        uint at = pd.digest_base + i;
+        bool found = false;
+        for (uint k = 0u; k < FX_MAX_CHAIN; k++) {
+            if (at == pd.digest_base + t) { found = true; hop = k; break; }
+            const uint nx = recs[at].next;
+            if (nx == FX_NONE) break;
+            at = nx;
+        }
+        if (found) {
+            const Rec r = recs[pd.digest_base + t];
+            if ((r.kind & 255u) == REC_NOOP) kind = 1u;
+            else if ((r.kind & 255u) == REC_TAPE) {
+                kind = 0u;
+                n_words = shp[r.shape * SHP_WORDS + SHP_N_LOADS];
+                const uint oa = pd.out_base + out_off[pd.tx_base + i];
+                for (uint k = 0u; k < n_words; k++) h = (h ^ outw[oa + k]) * 0x100000001b3ul;
+            }
+        }
+    }
+    results[pd.tx_base + i] = uvec4(hop | (kind << 8), n_words, uint(h), uint(h >> 32));
+    const uint c = pool * CNT_WORDS;
+    atomicAdd(counts[c + (kind == 0u ? hop : 3u + kind)], 1u);
+    atomicAdd(counts[c + 6u], n_words);
+}

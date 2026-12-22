@@ -1,0 +1,461 @@
+#version 460
+/* Stage 2, the in-order reducer: one workgroup is one pool, and one workgroup is one wave of 32
+ * lanes (the host asks for subgroup size 32 and full subgroups). The pool's shared bytes are in
+ * LDS (`arena`) from the first transaction to the last.
+ *
+ * Every lane runs the same control flow on the same values, so a value is uniform over the wave
+ * unless it is built from gl_SubgroupInvocationID. Lane 0 alone writes: shared memory, `taken`,
+ * the output words. Where the wave earns its keep is stated at each use:
+ *   - 128-bit division (DIV_MODE 1, 2): lane j holds j * divisor, and one ballot per round
+ *     picks a 5-bit quotient digit;
+ *   - the wave schedule (REDUCE_WAVE): lane j evaluates the j-th operation of a group of
+ *     operations that do not depend on each other;
+ *   - staging parameters, constants and the shared bytes: lane j copies every 32nd word.
+ *
+ * Dispatch (n_pools, 1, 1).
+ *
+ * Compile-time variants:
+ *   (none)        interpreter over the tape in tape order
+ *   REDUCE_WAVE   interpreter over the wave schedule the host derives from the tape
+ *   REDUCE_GEN    shapes with a generated function (fission_shapes_gen.glsl, written by the host
+ *                 from the dump) run that; the rest go to whichever interpreter is compiled in
+ */
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "fission_common.glsl"
+
+#define LANES 32u
+layout(local_size_x = 32) in;
+
+layout(constant_id = 0) const uint DIV_MODE = 0u;   /* 0: shift-subtract in one lane; 1: radix-32 by ballot; 2: 1 plus short division by a divisor below 2^16 */
+layout(constant_id = 1) const uint SYNC_MODE = 1u;  /* 1: barrier() between a shared write and the reads of it by other lanes */
+
+#define ARENA_MAX_BYTES 8192u
+#define MAX_VALUES 1024u
+shared uint arena[ARENA_MAX_BYTES / 4u + 4u];
+shared uint64_t val[MAX_VALUES];
+shared uint64_t divtab[2u * LANES];             /* lane j's j * divisor, low 128 bits */
+
+bool lane0;
+
+void sync() { if (SYNC_MODE != 0u) barrier(); }
+
+uint64_t pack64(uint lo, uint hi) { return (uint64_t(hi) << 32) | uint64_t(lo); }
+
+/* ---- the shared bytes ---------------------------------------------------------------------- */
+
+uint64_t ld(uint off, uint w) {
+    const uint i = off >> 2, sh = (off & 3u) * 8u;
+    uint64_t x = pack64(arena[i], arena[i + 1u]);
+    if (sh != 0u) x = (x >> sh) | (uint64_t(arena[i + 2u]) << (64u - sh));
+    if (w < 8u) x &= (1ul << (w * 8u)) - 1ul;
+    return x;
+}
+
+void st(uint off, uint w, uint64_t x) {       /* lane 0 only */
+    const uint i = off >> 2, sh = (off & 3u) * 8u;
+    const uint64_t m = (w < 8u) ? ((1ul << (w * 8u)) - 1ul) : ~0ul;
+    x &= m;
+    const uint64_t lo = (pack64(arena[i], arena[i + 1u]) & ~(m << sh)) | (x << sh);
+    arena[i] = uint(lo);
+    arena[i + 1u] = uint(lo >> 32);
+    if (sh != 0u) arena[i + 2u] = (arena[i + 2u] & ~uint(m >> (64u - sh))) | uint(x >> (64u - sh));
+}
+
+/* ---- 128-bit helpers ----------------------------------------------------------------------- */
+
+uint bitlen64(uint64_t x) {
+    const uint hi = uint(x >> 32);
+    return hi != 0u ? 33u + uint(findMSB(hi)) : uint(findMSB(uint(x)) + 1);
+}
+uint bitlen128(uint64_t lo, uint64_t hi) { return hi != 0ul ? 64u + bitlen64(hi) : bitlen64(lo); }
+bool ge128(uint64_t al, uint64_t ah, uint64_t bl, uint64_t bh) { return ah > bh || (ah == bh && al >= bl); }
+/* (lo, hi) >> s, low half; s in [0, 128) */
+uint64_t shr128lo(uint64_t lo, uint64_t hi, uint s) {
+    if (s >= 64u) return hi >> (s - 64u);
+    return s == 0u ? lo : (lo >> s) | (hi << (64u - s));
+}
+uint64_t shr128hi(uint64_t hi, uint s) { return s >= 64u ? 0ul : hi >> s; }
+
+/* Shift-subtract in one lane, one quotient bit per round, starting at the first bit that can be set. */
+void udivmod128_bits(uint64_t nl, uint64_t nh, uint64_t dl, uint64_t dh, out uint64_t ql, out uint64_t qh, out uint64_t rl, out uint64_t rh) {
+    ql = 0ul; qh = 0ul;
+    if (ge128(nl, nh, dl, dh)) {
+        const uint s = bitlen128(nl, nh) - bitlen128(dl, dh);
+        if (s >= 64u) { dh = dl << (s - 64u); dl = 0ul; }
+        else if (s != 0u) { dh = (dh << s) | (dl >> (64u - s)); dl <<= s; }
+        for (uint i = 0u; i <= s; i++) {
+            qh = (qh << 1) | (ql >> 63); ql <<= 1;
+            if (ge128(nl, nh, dl, dh)) {
+                const uint64_t bw = uint64_t(nl < dl);
+                nl -= dl; nh = nh - dh - bw; ql |= 1ul;
+            }
+            dl = (dl >> 1) | (dh << 63); dh >>= 1;
+        }
+    }
+    rl = nl; rh = nh;
+}
+
+/* Schoolbook short division by a divisor below 2^16: eight 16-bit digits, each a 32-bit division
+ * whose dividend rem * 2^16 + digit is below dv * 2^16 <= 2^32. */
+void udivmod128_short(uint64_t nl, uint64_t nh, uint dv, out uint64_t ql, out uint64_t qh, out uint64_t rl, out uint64_t rh) {
+    uint w[4] = uint[4](uint(nh >> 32), uint(nh), uint(nl >> 32), uint(nl));
+    uint q[4];
+    uint rem = 0u;
+    for (uint k = 0u; k < 4u; k++) {
+        uint cur = (rem << 16) | (w[k] >> 16);
+        const uint qa = cur / dv; rem = cur - qa * dv;
+        cur = (rem << 16) | (w[k] & 0xffffu);
+        const uint qb = cur / dv; rem = cur - qb * dv;
+        q[k] = (qa << 16) | qb;
+    }
+    qh = pack64(q[1], q[0]); ql = pack64(q[3], q[2]);
+    rl = uint64_t(rem); rh = 0ul;
+}
+
+/* Radix 32 over the wave. Lane j holds j * D (133 bits). The quotient has at most
+ * t = bitlen(N) - bitlen(D) + 1 bits; with rounds = ceil(t / 5), R = N >> 5 * rounds has fewer
+ * bits than D, so R < D, and the low 5 * rounds bits of N are consumed from the top, five per
+ * round. With R < D before a round and c the next five bits, R' = 32 R + c < 32 D, so the
+ * quotient digit floor(R' / D) is in [0, 31]; j * D <= R' holds exactly for j = 0 .. digit
+ * (j * D grows with j), so the digit is the number of lanes whose ballot bit is set, less one,
+ * and R' - digit * D < D restores the invariant. After the last round N = Q * D + R.
+ * The bits to consume sit left-aligned in a 128-bit register, which needs 5 * rounds <= 128;
+ * that fails only for t >= 126, where D < 8, and those take the short division. */
+void udivmod128_ballot(uint64_t nl, uint64_t nh, uint64_t dl, uint64_t dh, out uint64_t ql, out uint64_t qh, out uint64_t rl, out uint64_t rh) {
+    ql = 0ul; qh = 0ul; rl = nl; rh = nh;
+    if (dh == 0ul && dl < 8ul) udivmod128_short(nl, nh, uint(dl), ql, qh, rl, rh);
+    else if (ge128(nl, nh, dl, dh)) {
+        const uint j = gl_SubgroupInvocationID;
+        const uint d0 = uint(dl), d1 = uint(dl >> 32), d2 = uint(dh), d3 = uint(dh >> 32);
+        uint t0, t1, t2, t3, t4, lo, hi, c;
+        umulExtended(d0, j, hi, t0);
+        umulExtended(d1, j, c, lo);  t1 = lo + hi; c += uint(t1 < lo);
+        umulExtended(d2, j, hi, lo); t2 = lo + c;  hi += uint(t2 < lo);
+        umulExtended(d3, j, t4, lo); t3 = lo + hi; t4 += uint(t3 < lo);
+        const uint64_t tl = pack64(t0, t1), th = pack64(t2, t3);
+        divtab[2u * j] = tl; divtab[2u * j + 1u] = th;
+        sync();
+        const uint rounds = (bitlen128(nl, nh) - bitlen128(dl, dh)) / 5u + 1u;     /* 1 .. 25 */
+        const uint first = 5u * rounds, up = 128u - first;                          /* up: 3 .. 123 */
+        rl = shr128lo(nl, nh, first);
+        rh = shr128hi(nh, first);
+        uint64_t gl, gh;                    /* the register: N << up */
+        if (up >= 64u) { gh = nl << (up - 64u); gl = 0ul; }
+        else { gh = (nh << up) | (nl >> (64u - up)); gl = nl << up; }
+        for (uint k = 0u; k < rounds; k++) {
+            const uint rt = uint(rh >> 59);
+            rh = (rh << 5) | (rl >> 59);
+            rl = (rl << 5) | (gh >> 59);
+            gh = (gh << 5) | (gl >> 59);
+            gl <<= 5;
+            const bool le = t4 < rt || (t4 == rt && (th < rh || (th == rh && tl <= rl)));
+            const uint digit = uint(bitCount(subgroupBallot(le).x)) - 1u;
+            /* R = R' - digit * D, modulo 2^128 (the result is below D); lane `digit` left the multiple in LDS */
+            const uint64_t ml = divtab[2u * digit], mh = divtab[2u * digit + 1u];
+            rh = rh - mh - uint64_t(rl < ml);
+            rl -= ml;
+            qh = (qh << 5) | (ql >> 59);
+            ql = (ql << 5) | uint64_t(digit);
+        }
+    }
+}
+
+/* False on a zero divisor. */
+bool udivmod128(uint64_t nl, uint64_t nh, uint64_t dl, uint64_t dh, out uint64_t ql, out uint64_t qh, out uint64_t rl, out uint64_t rh) {
+    ql = 0ul; qh = 0ul; rl = 0ul; rh = 0ul;
+    const bool nz = (dl | dh) != 0ul;
+    if (nz) {
+        if (DIV_MODE == 0u) udivmod128_bits(nl, nh, dl, dh, ql, qh, rl, rh);
+        else if (DIV_MODE == 2u && dh == 0ul && dl < 65536ul) udivmod128_short(nl, nh, uint(dl), ql, qh, rl, rh);
+        else udivmod128_ballot(nl, nh, dl, dh, ql, qh, rl, rh);
+    }
+    return nz;
+}
+
+/* ---- one operation on two 64-bit values, as sim/pool_fission.h defines them ------------------ */
+
+#define OP_NOP 0u
+#define OP_LOAD 2u
+#define OP_ADD 3u
+#define OP_SUB 4u
+#define OP_MUL 5u
+#define OP_DIV 6u
+#define OP_MOD 7u
+#define OP_SDIV 8u
+#define OP_SMOD 9u
+#define OP_OR 10u
+#define OP_AND 11u
+#define OP_XOR 12u
+#define OP_SHL 13u
+#define OP_SHR 14u
+#define OP_SAR 15u
+#define OP_UMULH 16u
+#define OP_SMULH 17u
+#define OP_SHL32 18u
+#define OP_SHR32 19u
+#define OP_SAR32 20u
+#define OP_DIV32 21u
+#define OP_MOD32 22u
+#define OP_SDIV32 23u
+#define OP_SMOD32 24u
+#define OP_EQ 25u
+#define OP_NE 26u
+#define OP_LTU 27u
+#define OP_LEU 28u
+#define OP_LTS 29u
+#define OP_LES 30u
+#define OP_SET 31u
+#define OP_NEG 32u
+#define OP_ZEXT32 33u
+#define OP_SEXT32 34u
+#define OP_BSWAP16 35u
+#define OP_BSWAP32 36u
+#define OP_BSWAP64 37u
+#define OP_CALLF 38u
+#define OP_CALLOUT 39u
+#define OP_UDIVMOD128 40u
+#define OP_PART 41u
+#define OP_ACCZ 42u
+#define OP_ACCA 43u
+#define OP_ACCB 44u
+#define OP_ACCEQ 45u
+#define OP_GUARD 46u
+#define OP_STORE 47u
+
+uint64_t umulh(uint64_t a, uint64_t b) {
+    const uint a0 = uint(a), a1 = uint(a >> 32), b0 = uint(b), b1 = uint(b >> 32);
+    uint h00, l00, h01, l01, h10, l10, h11, l11;
+    umulExtended(a0, b0, h00, l00); umulExtended(a0, b1, h01, l01);
+    umulExtended(a1, b0, h10, l10); umulExtended(a1, b1, h11, l11);
+    const uint64_t mid = uint64_t(h00) + uint64_t(l01) + uint64_t(l10);
+    return pack64(l11, h11) + uint64_t(h01) + uint64_t(h10) + (mid >> 32);
+}
+uint bswap32(uint x) { return (x << 24) | ((x & 0xff00u) << 8) | ((x >> 8) & 0xff00u) | (x >> 24); }
+
+uint64_t udiv64(uint64_t a, uint64_t b, out uint64_t rem) {
+    uint64_t ql, qh, rh;
+    udivmod128(a, 0ul, b, 0ul, ql, qh, rem, rh);
+    return ql;
+}
+
+/* The rare ones. */
+uint64_t op2_rare(uint op, uint64_t a, uint64_t b) {
+    uint64_t r = 0ul, m;
+    const uint a32 = uint(a), b32 = uint(b);
+    if (op < OP_OR) {                           /* DIV MOD SDIV SMOD */
+        if (op == OP_DIV) { if (b != 0ul) r = udiv64(a, b, m); }
+        else if (op == OP_MOD) { if (b != 0ul) udiv64(a, b, r); }
+        else if (b != 0ul && !(a == 0x8000000000000000ul && b == ~0ul)) {
+            const bool na = int64_t(a) < 0l, nb = int64_t(b) < 0l;
+            const uint64_t q = udiv64(na ? 0ul - a : a, nb ? 0ul - b : b, m);
+            r = (op == OP_SDIV) ? ((na != nb) ? 0ul - q : q) : (na ? 0ul - m : m);
+        }
+    } else if (op < OP_EQ) {                    /* UMULH .. SMOD32 */
+        if (op == OP_UMULH) r = umulh(a, b);
+        else if (op == OP_SMULH) r = umulh(a, b) - (int64_t(a) < 0l ? b : 0ul) - (int64_t(b) < 0l ? a : 0ul);
+        else if (op == OP_SHL32) r = uint64_t(a32 << (b32 & 31u));
+        else if (op == OP_SHR32) r = uint64_t(a32 >> (b32 & 31u));
+        else if (op == OP_SAR32) r = uint64_t(uint(int(a32) >> (b32 & 31u)));
+        else if (op == OP_DIV32) { if (b32 != 0u) r = uint64_t(a32 / b32); }
+        else if (op == OP_MOD32) { if (b32 != 0u) r = uint64_t(a32 % b32); }
+        else if (b32 != 0u && !(a32 == 0x80000000u && b32 == 0xffffffffu)) {
+            const bool na = int(a32) < 0, nb = int(b32) < 0;
+            const uint ua = na ? 0u - a32 : a32, ub = nb ? 0u - b32 : b32;
+            const uint q = ua / ub, mm = ua - q * ub;
+            r = uint64_t((op == OP_SDIV32) ? ((na != nb) ? 0u - q : q) : (na ? 0u - mm : mm));
+        }
+    } else {                                    /* NEG .. BSWAP64 */
+        if (op == OP_NEG) r = 0ul - a;
+        else if (op == OP_ZEXT32) r = uint64_t(a32);
+        else if (op == OP_SEXT32) r = uint64_t(int64_t(int(a32)));
+        else if (op == OP_BSWAP16) r = uint64_t(((a32 & 0xffu) << 8) | ((a32 >> 8) & 0xffu));
+        else if (op == OP_BSWAP32) r = uint64_t(bswap32(a32));
+        else if (op == OP_BSWAP64) r = pack64(bswap32(uint(a >> 32)), bswap32(a32));
+    }
+    return r;
+}
+
+/* ADD .. BSWAP64. A decision tree, not a switch: the driver's compiler lays a switch out as a
+ * chain, and an operation then pays for every case before its own. */
+uint64_t op2(uint op, uint64_t a, uint64_t b) {
+    uint64_t r;
+    const uint sh = uint(b) & 63u;
+    if (op < OP_DIV) r = (op == OP_ADD) ? a + b : (op == OP_SUB) ? a - b : a * b;
+    else if (op >= OP_OR && op < OP_UMULH) {
+        if (op < OP_SHL) r = (op == OP_OR) ? (a | b) : (op == OP_AND) ? (a & b) : (a ^ b);
+        else r = (op == OP_SHL) ? (a << sh) : (op == OP_SHR) ? (a >> sh) : uint64_t(int64_t(a) >> sh);
+    } else if (op >= OP_EQ && op < OP_NEG) {
+        bool c;
+        if (op < OP_LTU) c = (a == b) == (op == OP_EQ);
+        else if (op < OP_LTS) c = (op == OP_LTU) ? (a < b) : (a <= b);
+        else c = (op == OP_LTS) ? (int64_t(a) < int64_t(b)) : (op == OP_LES) ? (int64_t(a) <= int64_t(b)) : ((a & b) != 0ul);
+        r = uint64_t(c);
+    } else r = op2_rare(op, a, b);
+    return r;
+}
+
+/* ---- a tape in tape order -------------------------------------------------------------------
+ * True with the stores applied and the output words written when every guard held; false with
+ * nothing written when one did not (or a 128-bit division had a zero divisor). */
+bool eval_interp(Rec rc, uint oa) {
+    const uint np = rc.np_nc & 0xffffu, base = np + (rc.np_nc >> 16);
+    /* parameters and constants into the value array: lane j copies every 32nd */
+    for (uint k = gl_SubgroupInvocationID; k < base; k += LANES)
+        val[k] = (k < np) ? params[rc.param_abs + k] : sconsts[rc.consts_off + (k - np)];
+    sync();
+    uint64_t aal = 0ul, aah = 0ul, abl = 0ul, abh = 0ul;
+    bool ok = true;
+    for (uint i = 0u; i < rc.n_ops && ok; i++) {
+        const uvec4 o = ops[rc.ops_off + i];
+        const uint op = o.x & 255u, aux = (o.x >> 8) & 255u, a = o.x >> 16, b = o.y & 0xffffu;
+        const uint r = base + i;
+        if (op >= OP_ADD && op <= OP_BSWAP64) {
+            const uint64_t x = op2(op, val[a], val[b & (MAX_VALUES - 1u)]);    /* b is only checked for operations that read it */
+            if (lane0) val[r] = x;
+            sync();
+        } else if (op == OP_GUARD) ok = (val[a] != 0ul) == (aux != 0u);
+        else if (op == OP_LOAD) {
+            const uint64_t x = ld(o.w, aux);
+            if (lane0) val[r] = x;
+            sync();
+        } else if (op == OP_UDIVMOD128) {
+            uint64_t ql, qh, rl, rh;
+            ok = udivmod128(val[a], val[b], val[o.y >> 16], val[o.z & 0xffffu], ql, qh, rl, rh);
+            if (lane0) { val[r] = ql; val[r + 1u] = qh; val[r + 2u] = rl; val[r + 3u] = rh; }
+            sync();
+        } else if (op >= OP_ACCZ && op <= OP_ACCEQ) {
+            if (op == OP_ACCZ) { aal = 0ul; aah = 0ul; abl = 0ul; abh = 0ul; }
+            else if (op == OP_ACCA) { const uint64_t x = val[a]; aal += x; aah += uint64_t(aal < x); }
+            else if (op == OP_ACCB) { const uint64_t x = val[a]; abl += x; abh += uint64_t(abl < x); }
+            else { if (lane0) val[r] = uint64_t(aal == abl && aah == abh); sync(); }
+        }
+        /* NOP, PART: nothing; STORE: applied below */
+    }
+    /* every guard held: the words the LOADs read, then the stores in tape order */
+    if (ok && lane0) {
+        const uint s = rc.shape * SHP_WORDS;
+        const uint n_st = shp[s + SHP_N_STORES], st_off = shp[s + SHP_STORES_OFF];
+        const uint n_ld = shp[s + SHP_N_LOADS], ld_off = shp[s + SHP_LOADS_OFF];
+        for (uint k = 0u; k < n_ld; k++) outw[oa + shp[ld_off + 2u * k]] = val[shp[ld_off + 2u * k + 1u]];
+        for (uint k = 0u; k < n_st; k++) {
+            const uint e = shp[st_off + 2u * k + 1u];
+            st(shp[st_off + 2u * k], e >> 16, val[e & 0xffffu]);
+        }
+    }
+    sync();
+    return ok;
+}
+
+#ifdef REDUCE_WAVE
+/* ---- a tape by its wave schedule --------------------------------------------------------------
+ * Step by step; in a step lane j evaluates entry j, reading values earlier steps defined and
+ * writing its own. An entry every lane holds (bit 15 of x: a division, or an operation on the
+ * 128-bit accumulators, which are registers) is evaluated by all 32 lanes on the same values, so
+ * the ballot division has the whole wave; lane 0 writes its result. Same result as eval_interp. */
+bool eval_wave(Rec rc, uint oa) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint np = rc.np_nc & 0xffffu, base = np + (rc.np_nc >> 16);
+    for (uint k = lane; k < base; k += LANES)
+        val[k] = (k < np) ? params[rc.param_abs + k] : sconsts[rc.consts_off + (k - np)];
+    const uint s = rc.shape * SHP_WORDS;
+    const uint at = shp[s + SHP_SCHED_OFF] + lane, n_steps = shp[s + SHP_N_STEPS];
+    sync();
+    uint64_t aal = 0ul, aah = 0ul, abl = 0ul, abh = 0ul;
+    bool ok = true;
+    for (uint step = 0u; step < n_steps && ok; step++) {
+        const uvec4 e = sched[at + step * LANES];
+        const uint op = e.x & 255u, aux = (e.x >> 8) & 127u, dst = e.x >> 16, a = e.y & 0xffffu, b = e.y >> 16;
+        const bool mine = (e.x & 0x8000u) == 0u || lane0;
+        uint64_t x = 0ul;
+        bool def = false, fail = false;
+        if (op >= OP_ADD && op <= OP_BSWAP64) { x = op2(op, val[a], val[b & (MAX_VALUES - 1u)]); def = true; }
+        else if (op == OP_GUARD) fail = (val[a] != 0ul) != (aux != 0u);
+        else if (op == OP_LOAD) { x = ld(e.w, aux); def = true; }
+        else if (op == OP_UDIVMOD128) {
+            uint64_t qh, rl, rh;
+            fail = !udivmod128(val[a], val[b], val[e.z & 0xffffu], val[e.z >> 16], x, qh, rl, rh);
+            if (lane0) { val[dst + 1u] = qh; val[dst + 2u] = rl; val[dst + 3u] = rh; }
+            def = true;
+        } else if (op >= OP_ACCZ && op <= OP_ACCEQ) {
+            if (op == OP_ACCZ) { aal = 0ul; aah = 0ul; abl = 0ul; abh = 0ul; }
+            else if (op == OP_ACCA) { const uint64_t y = val[a]; aal += y; aah += uint64_t(aal < y); }
+            else if (op == OP_ACCB) { const uint64_t y = val[a]; abl += y; abh += uint64_t(abl < y); }
+            else { x = uint64_t(aal == abl && aah == abh); def = true; }
+        }
+        if (def && mine) val[dst] = x;
+        ok = subgroupBallot(fail).x == 0u;
+        sync();
+    }
+    if (ok && lane0) {
+        const uint n_st = shp[s + SHP_N_STORES], st_off = shp[s + SHP_STORES_OFF];
+        const uint n_ld = shp[s + SHP_N_LOADS], ld_off = shp[s + SHP_LOADS_OFF];
+        for (uint k = 0u; k < n_ld; k++) outw[oa + shp[ld_off + 2u * k]] = val[shp[ld_off + 2u * k + 1u]];
+        for (uint k = 0u; k < n_st; k++) {
+            const uint w = shp[st_off + 2u * k + 1u];
+            st(shp[st_off + 2u * k], w >> 16, val[w & 0xffffu]);
+        }
+    }
+    sync();
+    return ok;
+}
+#endif
+
+#ifdef REDUCE_GEN
+#include "fission_shapes_gen.glsl"
+#endif
+
+void main() {
+    const uint pool = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    lane0 = (lane == 0u);
+    const PoolDesc pd = pools[pool];
+
+    const uint n_words = (pd.arena_len + 3u) >> 2;
+    for (uint w = lane; w < n_words; w += LANES) arena[w] = arena_io[pd.arena_base + w];
+    for (uint w = n_words + lane; w < n_words + 4u; w += LANES) arena[w] = 0u;
+    sync();
+
+    uint done = 0u, stop = 0u, detail = 0u, evals = 0u, misses = 0u;
+    for (uint i = 0u; i < pd.n_tx; i++) {
+        const uint oa = pd.out_base + out_off[pd.tx_base + i];
+        uint d = pd.digest_base + i, held = FX_FALLBACK;
+        for (uint hop = 0u; hop < FX_MAX_CHAIN; hop++) {
+            const Rec rc = recs[d];
+            const uint kind = rc.kind & 255u;
+            if (kind == REC_NOOP) { held = d - pd.digest_base; break; }
+            if (kind != REC_TAPE) { stop = (kind == REC_FALLBACK) ? 1u : 3u; detail = rc.kind; break; }
+            evals++;
+            bool holds;
+#ifdef REDUCE_GEN
+            const uint gen = rc.kind >> 16;
+            if (gen != 0u) holds = eval_gen(gen, rc.param_abs, oa); else
+#endif
+#ifdef REDUCE_WAVE
+            holds = eval_wave(rc, oa);
+#else
+            holds = eval_interp(rc, oa);
+#endif
+            if (holds) { held = d - pd.digest_base; break; }
+            misses++;
+            if (rc.next == FX_NONE) break;
+            d = rc.next;
+        }
+        if (lane0) taken[pd.tx_base + i] = held;
+        if (held == FX_FALLBACK) { if (stop == 0u) stop = 2u; break; }
+        done++;
+    }
+
+    for (uint w = lane; w < n_words; w += LANES) arena_io[pd.arena_base + w] = arena[w];
+    if (lane0) {
+        const uint p = pool * PST_WORDS;
+        pstat[p + PST_DONE] = done;
+        pstat[p + PST_STOP] = stop;
+        pstat[p + PST_DETAIL] = detail;
+        pstat[p + PST_EVALS] = evals;
+        pstat[p + PST_MISSES] = misses;
+        pstat[p + PST_SUBGROUP] = gl_SubgroupSize | (gl_NumSubgroups << 16);
+        pstat[p + PST_MAGIC] = 0xF155104Eu;
+    }
+}

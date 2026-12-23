@@ -32,7 +32,7 @@ fusion (`MacroRules.macroAndBranchFusionPass`):
    - Groups `.fastWinLoad` / `.fastWinStoreReg` / `.fastWinStoreImm` across maximal unmodified
      segments per base register `r0..r9` inside each basic block (freely crossing unrelated ALU,
      `.fastFrame*`, and other-base accesses) AND merges segments along RPO dominator chains
-     `d = idom[b] →* b` whenever `r ∈ domCleanMask[b]` and `maxEnd_union - minOff_union ≤ 65535`.
+     `d = idom[b] →* b` whenever `r ∈ domCleanMask[b]` and `maxEnd_union - minOff_union ≤ maxCheckSpan`.
    - Assigns conflict-free dual-window slots `ws' ∈ {0, 1}` in RPO dominator order so interleaved
      two-base regions (e.g. source/destination accounts) collapse into a single `MachSlice`
      (`.guarded1` / `.guarded2`) and dominated children inherit identical `(ws', minOff_union)`.
@@ -107,6 +107,11 @@ abbrev winRegsMask : UInt16 := 0x03FF
 
 /-- Sentinel segment / group ID (`0xFFFFFFFF`). -/
 abbrev noSegId : UInt32 := 0xFFFFFFFF
+
+/-- The longest run of guest bytes that one merged check covers. The accounts of a transaction are separate regions, so a
+    check over accesses that lie far apart usually spans two of them, fails, and sends its slice to the cold stepper every
+    time. A struct of a program rarely needs more. The bound is a choice of the planner: no theorem depends on it. -/
+abbrev maxCheckSpan : Int := 256
 
 /-- Scan one basic block `[cur, endPc)` to collect its intra-function CFG successors `(s0, s1)`,
     optional `callImm` callee block ID, modified-register `UInt16` bitmask, and `callReg` flag. -/
@@ -773,7 +778,7 @@ private def scanBlockSegsLoop (p : PackedIrProg) (inSeg : Array UInt32) (ep : Na
                   let oldMax := st.segMaxEnd[sn]!.toInt
                   let newMin := if offI < oldMin then offI else oldMin
                   let newMax := if endI > oldMax then endI else oldMax
-                  if newMax - newMin ≤ 65535 && -2147483648 ≤ newMin then
+                  if newMax - newMin ≤ maxCheckSpan && -2147483648 ≤ newMin then
                     ({ st with
                        segMinOff := st.segMinOff.set! sn (Int32.ofInt newMin)
                        segMaxEnd := st.segMaxEnd.set! sn (Int32.ofInt newMax)
@@ -835,7 +840,7 @@ private def mergeSegsBottomUpLoop (segParent : Array UInt32) :
       let pMax := sMax[pn]!.toInt
       let uMin := if cMin < pMin then cMin else pMin
       let uMax := if cMax > pMax then cMax else pMax
-      if uMax - uMin ≤ 65535 && -2147483648 ≤ uMin then
+      if uMax - uMin ≤ maxCheckSpan && -2147483648 ≤ uMin then
         mergeSegsBottomUpLoop segParent idx
           (sMin.set! pn (Int32.ofInt uMin))
           (sMax.set! pn (Int32.ofInt uMax))
@@ -861,7 +866,7 @@ private def mergeSegsBottomUpLoop (segParent : Array UInt32) :
   else noSegId
 
 /-- Compute whole-block maximal unmodified segments, bottom-up + top-down RPO dominator span
-    unification (`maxEnd_union - minOff_union ≤ 65535`), and conflict-free dual-window
+    unification (`maxEnd_union - minOff_union ≤ maxCheckSpan`), and conflict-free dual-window
     (`win0`, `win1`) coloring across the dominator tree. -/
 private def planDomWindows (p : PackedIrProg) (cfg : CfgSummary) (dom : RpoDomInfo) : DomWinPlan :=
   let nb := cfg.numBlocks

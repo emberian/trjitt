@@ -5459,7 +5459,7 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
               let r := runs[curRid.toNat]!
               let newMin := if offI < r.minOff.toInt then offI else r.minOff.toInt
               let newMax := if endI > r.maxEnd.toInt then endI else r.maxEnd.toInt
-              if newMax - newMin ≤ 65535 then
+              if newMax - newMin ≤ maxCheckSpan then
                 let runs' := runs.set! curRid.toNat
                   { r with lastPc := cur.toUInt32, minOff := Int32.ofInt newMin,
                            maxEnd := Int32.ofInt newMax, count := r.count + 1 }

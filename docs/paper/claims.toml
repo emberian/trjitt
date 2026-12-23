@@ -4,10 +4,10 @@ paper = "trjitt-emberdancer-preprint.typ"
 
 [repo.trjitt]
 path = "."
-rev = "056b5af"
+rev = "6132725"
 [repo.emberdancer]
 path = "../emberdancer"
-rev = "516b26d"
+rev = "1513406"
 
 # Numbers that are not findings.
 [allow]
@@ -29,7 +29,8 @@ rev = "516b26d"
 "128" = "word size; also a chain's length, claimed below"
 "10" = "base of a power of ten; also claimed below"
 "12" = "exponent; also claimed below"
-"056" = "part of a commit hash"
+"1513406" = "a commit hash"
+"6132725" = "a commit hash"
 
 # ---------------------------------------------------------------- declarations
 [[decl]]
@@ -258,6 +259,14 @@ contains = ["amt < deltaB true L cur t"]
 name = "kernel_sound"
 file = "Trjitt/PoolFissionClmm.lean"
 contains = ["kernel c p a ≠ .fallback_full_vm", "kernel c p a = answer (swap c p a)"]
+[[decl]]
+name = "certifyFissionTape_sound"
+file = "Trjitt/Decompile/FissionTapeSound.lean"
+contains = ["certifyFissionTape Ps c = true", "∀ P ∈ Ps, Honest P M (sys P)", "evalTape Ps c.tape M = some (M', u)", "c.start ≤ fuel", "u.toNat ≤ c.limit ∧ Promise sys Ps fuel c M M' u"]
+[[decl]]
+name = "certifyWords_sound"
+file = "Trjitt/Decompile/FissionTapeSound.lean"
+contains = ["certifyWords elfs w = 1", "u.toNat ≤ c.limit ∧ Promise sys Ps fuel c M M' u"]
 [[decl]]
 name = "clmm_split_batch_sound"
 file = "Trjitt/PoolFissionClmm.lean"
@@ -821,8 +830,8 @@ text = ["64,369 theorems in 458 modules"]
 [[count]]
 files = ["Trjitt/*.lean"]
 what = "files"
-expect = 735
-text = ["735 Lean files"]
+expect = 749
+text = ["749 Lean files"]
 [[count]]
 files = ["Trjitt/Backend/*.lean"]
 what = "files"
@@ -1359,6 +1368,58 @@ file = "docs/mainnet-defi-5venue.md"
 match = ["| trjitt quick | 0.470 (2.78×) | 3.811 (2.91×) | 32.075 (1.88×) | 0.940 (2.27×) | 2.003 (2.50×) |"]
 text = ["[`trjitt` Quick], [0.470 (2.78×)], [3.811 (2.91×)], [32.075 (1.88×)], [0.940 (2.27×)], [2.003 (2.50×)]"]
 [[source]]
+file = "docs/symbolic-pool-fission.md"
+match = ["that is all 41 of 41 recorded paths, about 80 ms each on the thread that records", "over 200 mainnet slots, it is 59 of 72", "The checker does not follow inner calls, builtin programs, address derivation or logs of bytes that vary, so swaps through a router are not proved", "The hints are not trusted"]
+text = ["41 of 41 recorded paths are proved", "over the 200 slots 59 of 72", "about 80~ms on the thread that records"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["| Agave 4.5.1 | 7,456 ms | 7,306 | 7,388–7,531 | 1.00× [1.00, 1.00] | 6,330 ms | 5,210 ms | 62.9 G | 29.9 G |"]
+text = ["[7,456], [1.00×], [6,330], [5,210], [62.9]"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["| Agave + trjitt quick | 4,751 ms | 4,628 | 4,648–4,833 | 1.57× [1.56, 1.59] | 3,644 ms | 2,633 ms | 39.4 G | 19.0 G |"]
+text = ["[4,751], [1.57×], [3,644], [2,633], [39.4]"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["| Agave + Fang's compiler, host unchanged | 4,285 ms | 4,188 | 4,237–4,360 | 1.74× [1.73, 1.76] | 3,180 ms | 2,190 ms | 38.1 G | 17.1 G |"]
+text = ["[4,285], [1.74×], [3,180], [2,190], [38.1]"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["| Agave + trjitt quick + host patch | 4,547 ms | 4,394 | 4,432–4,592 | 1.65× [1.63, 1.67] | 3,415 ms | 2,502 ms | 38.9 G | 18.2 G |"]
+text = ["host patched], [4,547], [1.65×], [3,415], [2,502], [38.9]"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["| Agave + Fang's compiler, as raced | 4,043 ms | 3,958 | 3,983–4,100 | 1.85× [1.83, 1.87] | 2,936 ms | 2,046 ms | 37.2 G | 16.2 G |"]
+text = ["host patched], [4,043], [1.85×], [2,936], [2,046], [37.2]"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["| emberdancer, no kept paths | 1,813 ms | 1,757 | 1,784–1,820 | 4.16× [4.11, 4.19] | 1,633 ms | 1,382 ms | 11.4 G | 7.2 G |"]
+text = ["[1,813], [4.16×], [1,633], [1,382], [11.4]"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["| emberdancer, kept paths | 1,815 ms | 1,729 | 1,782–1,825 | 4.15× [4.09, 4.25] | 1,631 ms | 1,377 ms | 11.4 G | 7.3 G |"]
+text = ["kept paths], [1,815], [4.15×], [1,631], [1,377], [11.4]"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["| Fang, as raced | 1,626 ms | 1,557 | 1,590–1,651 | 4.61× [4.57, 4.66] | 1,364 ms | 978 ms | 10.7 G | 6.5 G |"]
+text = ["[1,626], [4.61×], [1,364], [978], [10.7]"]
+[[source]]
+file = "EXTERNAL_COLLABORATORS.md"
+match = ["replays 128 consecutive mainnet blocks", "trjitt at 07b430f", "| trjitt full | 4,768 ms | 1.39× | 2,729 ms | 1.65× |", "| Fang | 1,512 ms | 4.38×", "| Fang, compiler only | 3,912 ms | 1.69×", "took 2,147 ms against 6,975 ms for Agave and 1,664 ms for Fang", "on one Zen 4 core"]
+text = ["replays 128 mainnet blocks on one core", "`trjitt` at the older commit `07b430f`", "1.39 times as fast as Agave and programs alone 1.65 times", "4.38 times on transactions, and 1.69 times with its compiler alone", "took 2,147~ms against 6,975 for Agave and 1,664 for Fang"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["One isolated Zen 5 core", "pinned at 4.0 GHz", "Medians of 10 rounds in turn", "The clock counts the 128 closed blocks", "All 170 timed runs of the three series were right", "runs the transactions 1.10 times as fast as emberdancer", "In the first race that was 1.29", "On the first replay Fang is 1.17 times as fast as emberdancer", "by 11% with the host changes that each brings and by 11% with none", "6 to 11 of the 28,868 transactions ran on one"]
+text = ["on an isolated Zen~5 core at 4.0~GHz", "All 170 runs were right", "it is 1.10 times as fast as `emberdancer`, where the first race had 1.29, and 1.17 times if", "by 11% with small changes to the host on both sides and by 11% without", "at most 11 of the 28,868 transactions ran on one", "128 blocks, medians of 10 rounds in ms"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["| Fang, newer, every program checked | 1,742 ms | 1,673 | 1,724–1,761 | 4.47× [4.38, 4.57] | 1,461 ms | 1,048 ms | 10.7 G | 6.7 G |", "| Fang, newer, checker off | 1,721 ms | 1,609 | 1,678–1,746 | 4.58× [4.47, 4.65] | 1,445 ms | 1,038 ms | 10.7 G | 6.6 G |", "10 rounds, a series of its own"]
+text = ["1,742 and 1,721~ms, no difference that 10 rounds can show"]
+[[source]]
+file = "EXTERNAL_COLLABORATORS.md"
+match = ["accepted all 622 programs in 208 blocks for which Fang writes code"]
+text = ["it accepted all 622 programs in 208 blocks for which Fang writes code"]
+[[source]]
 file = "docs/mainnet-defi-5venue.md"
 match = ["| trjitt full | 0.476 (2.74×) | 3.787 (2.93×) | 32.095 (1.87×) | 0.940 (2.27×) | 2.019 (2.48×) |"]
 text = ["[`trjitt` Full], [0.476 (2.74×)], [3.787 (2.93×)], [32.095 (1.87×)], [0.940 (2.27×)], [2.019 (2.48×)]"]
@@ -1386,10 +1447,6 @@ text = ["[LLVM with profile], [0.519 (2.51×)], [3.771 (2.94×)], [30.793 (1.95�
 file = "docs/mainnet-defi-5venue.md"
 match = ["| trjitt quick | 0.470 (2.78×) | 3.811 (2.91×) | 32.075 (1.88×) |"]
 text = ["ranges from 1.88 to 2.91 times for `Quick`"]
-[[source]]
-file = "EXTERNAL_COLLABORATORS.md"
-match = ["replays 128 consecutive mainnet blocks", "on one Zen 4 core inside Agave 4.5.1", "| trjitt full | 4,768 ms | 1.39× | 2,729 ms | 1.65× |", "| Fang | 1,512 ms | 4.38×", "| Fang, compiler only | 3,912 ms | 1.69×", "Its author calls it experimental and not yet proved", "took 2,147 ms against 6,975 ms for Agave and 1,664 ms for Fang"]
-text = ["128 mainnet blocks inside Agave", "1.39 times as fast as Agave and programs alone 1.65 times", "4.38 times as fast as Agave on transactions, and 1.69 times with its compiler alone", "took 2,147~ms against 6,975 for Agave and 1,664 for Fang"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"

@@ -1,6 +1,6 @@
 // Trjitt and emberdancer. Build: typst compile --ignore-system-fonts trjitt-emberdancer-preprint.typ
 // verify_paper_claims.py checks this file against claims.toml and the repositories.
-#set document(title: "Trjitt and Emberdancer: An sBPF Compiler Proved against x86-64 and ARMv8-A Machine Models, and Symbolic-Digest Fission for Solana Replay", author: "Ember Arlynx", date: datetime(year: 2026, month: 12, day: 22))
+#set document(title: "Trjitt and Emberdancer: An sBPF Compiler Proved against x86-64 and ARMv8-A Machine Models, and Symbolic-Digest Fission for Solana Replay", author: "Ember Arlynx", date: datetime(year: 2026, month: 12, day: 23))
 #set page(paper: "us-letter", margin: (x: 0.75in, y: 0.9in), columns: 2, numbering: "1")
 #set columns(gutter: 0.28in)
 #set text(font: "Libertinus Serif", size: 9.6pt, lang: "en")
@@ -74,7 +74,7 @@ Five decisions shaped the work. We state them here because most of the later sec
 
 *Leave the sandbox closed.* A validator's execution process may not open files, start threads or create executable memory. We treat this as given and move the compiler elsewhere (@validator).
 
-*Give the runtime the last word.* The fission engine is an unverified C program. Nothing it proposes takes effect until the ordinary runtime has confirmed it at least once, and a share of its work is repeated for as long as it runs (@fission).
+*Give the runtime the last word.* The fission engine is an unverified C program. Nothing it proposes takes effect until the ordinary runtime has confirmed it at least once, and a share of its work is repeated for as long as it runs (@fission). What it records for later blocks also goes through a proved check, which accepts part of it (@kept).
 
 *Measure before cutting.* The census of @census came before the optimizations, and it contradicted several of our expectations. We also report what we tried and dropped (@dropped).
 
@@ -94,9 +94,9 @@ Five decisions shaped the work. We state them here because most of the later sec
     grid.cell(colspan: 2, box3(proved)[*Loader, verifier, lifting* of sBPF versions 0 to 3]),
     grid.cell(colspan: 2, box3(proved)[*Optimizer pipelines* `Quick` and `Full`, for every program]),
     box3(proved)[*x86-64 code*, whole programs on Zellic's model], box3(proved)[*ARMv8-A code*, whole programs on LNSym],
-    box3(proved)[*Fission executor*: model of the three phases], box3(proved)[*AVX-512 selection and encoding*; *RDNA~2* for a subset],
+    box3(proved)[*Fission executor*: model of the three phases; single *kept paths* that pass a check], box3(proved)[*AVX-512 selection and encoding*; *RDNA~2* for a subset],
     box3(tested)[C runtime: pages, threads, system calls, region tables], box3(tested)[`Lazy`, `Compact`, `Tiered` as wholes],
-    box3(tested)[Fission engine in C, its code generator, kept paths], box3(tested)[Token programs in C, caches of hashes, keys and addresses],
+    box3(tested)[Fission engine in C, its code generator, the other kept paths], box3(tested)[Token programs in C, caches of hashes, keys and addresses],
     box3(trusted)[Lean kernel; Lean's compiler to C], box3(trusted)[The two machine models; the hardware],
     grid.cell(colspan: 2, box3(trusted)[Firedancer; reference semantics of sBPF, which agrees with Solana's runtime by test]))
   #v(2pt)
@@ -105,7 +105,7 @@ Five decisions shaped the work. We state them here because most of the later sec
 
 @boundary gives the picture that the rest of the paper fills in. Two points in it deserve emphasis now. The theorems speak about one program's execution: calls into other programs are not in them. And the C code around the generated code is not verified. @limits returns to both.
 
-Figures refer to `trjitt` at `056b5af` and `emberdancer` at `516b26d` unless we say otherwise. Both are research software. Neither has voted on mainnet.
+Figures refer to `trjitt` at `6132725` and `emberdancer` at `1513406` unless we say otherwise. Both are research software. Neither has voted on mainnet.
 
 = What mainnet executes <census>
 
@@ -641,7 +641,7 @@ What remains is, on x86-64, the optimized blocks that `coverB` refuses in some p
 
 == Proof engineering
 
-The development at the pinned commit has 735 Lean files and 500 of them belong to the backends. The rules below kept it manageable.
+The development at the pinned commit has 749 Lean files and 500 of them belong to the backends. The rules below kept it manageable.
 
 *No large decision procedures.* Lean can discharge bit-vector goals by a verified SAT checker, but only by trusting compiled code. We do not use it, and a script rejects its use anywhere. Instead a set of tactics turns fixed-width arithmetic into linear arithmetic over natural numbers, which Lean's `omega` decides with a proof the kernel checks. This costs time when the proof is written and none in what has to be trusted.
 
@@ -932,7 +932,7 @@ The result is the bank and the outcomes of sequential execution. The premise `hd
 
 *From bytecode to a digest.* The theorem leaves open where digests come from. #decl("extractDigest") is a symbolic executor in Lean for sBPF: it runs a program with some input bytes unknown and returns guards, writes, result and units. #decl("concolic_fission_extract_sound") proves that whenever the guards hold for some values of these bytes, the reference interpreter on those values halts successfully with the result, units and memory that the digest computes. #decl("concolic_split_execution_sound") plugs this into the batch theorem. For any deployed programs, a batch executed by extraction, ordered reduction and parallel completion equals the sequential one.
 
-This last theorem is restricted. It treats transactions of one instruction, without calls into other programs. The C engine follows the design but goes further: it records calls, summarizes functions, looks up tables, and answers address queries in bulk with a probabilistic test. That the C engine is an instance of the model is not proved.
+This last theorem is restricted. It treats transactions of one instruction, without calls into other programs. The C engine follows the design but goes further: it records calls, summarizes functions, looks up tables, and answers address queries in bulk with a probabilistic test. That the C engine is an instance of the model is not proved. For single recorded paths there is a check with a theorem (@kept).
 
 *Tests.* The engine was compared with in-order execution on batches of up to 65,536 swaps, in outcome, units, fee and every account byte. In some batches half of the users are attackers, who name wrong accounts, frozen ones, an address with a lower bump, the pool's own vault, or flip a random bit. 8,267 transactions of one batch do such things. 4,902 of them still run on a recorded path, most often that of their own failure, and no result differs. To see whether the tests can fail, ten builds with one thing broken each were tried, and all were noticed.
 
@@ -971,6 +971,21 @@ A _kept_ path is recorded for later blocks. It takes nothing for granted that ca
 On 191 captured transactions of the maker, run eight times each, two paths served 1,526 of 1,528 runs. The instructions of such a transaction number 89,964, its tape 3,656 operations, and a run takes 1.6~µs with everything in the cache.
 
 *Checks in operation.* A path is used only after it has reproduced, byte for byte, what the runtime did with the transaction it was recorded from, and one run in 1,024 is repeated by the runtime afterwards. One agreement does not prove a path right. It catches a rule of the runtime that the recorder does not know. An error that shows only on other operands would get through, and against those stand the argument above, the tests, and a mode in which the runtime executes every transaction as well. In five runs of that mode over the 200 slots, with one, four and eight tiles, it made 138,404 comparisons of bytes, units, fees and tips, without a difference.
+
+*Proved paths.* The recorder is a C program, but what it records can be checked. It hands the tape of a new path, the files of the programs and a certificate to a function of the Lean library. This function executes the programs symbolically on the values of the tape. It accepts only if the tape's guards decide every branch, address and division, and if stores, result and units come out the same. #decl("certifyFissionTape_sound") says what acceptance means:
+
+```lean
+theorem certifyFissionTape_sound …
+  (hc : certifyFissionTape Ps c = true)
+  (hS : ∀ P ∈ Ps, Honest P M (sys P))
+  (ht : evalTape Ps c.tape M = some (M', u))
+  (hfuel : c.start ≤ fuel) :
+  u.toNat ≤ c.limit ∧ Promise sys Ps fuel c M M' u
+```
+
+On every memory of the accounts for which the tape's guards hold, the reference interpreter runs the programs to their ends and leaves the memory and the units that the tape gives, or the last program returns the recorded error and nothing is stored. `Honest` asks that system calls keep their contract. #decl("certifyWords_sound") states the same for the bytes that the C code passes. The recorder's hints are part of the certificate and are not trusted.
+
+Of the maker's captured transactions, 41 of 41 recorded paths are proved, and over the 200 slots 59 of 72. A proof takes about 80~ms on the thread that records. The check does not follow calls into other programs, address derivation or logs of varying bytes, so no swap through a router is proved. It takes the entry state from the recorder, and it says nothing about what the runtime does around the programs or about the native code made from the tape. A path without a proof is still used, under the tests above, unless the operator asks for proved paths only.
 
 *What it covers.* On the 200 slots, 80 to 120 kept paths carry about 24,000 transactions, 18% of all. Nearly all of the gain comes from one program. A router's transactions hardly ever take the same way twice. A path that derives an address holds only for the seeds it was recorded with, which suits a bot that returns to the same pools and nobody else. Transactions that create, resize or close an account are not recorded.
 
@@ -1209,7 +1224,24 @@ We replay 2,407 recorded invocations of five trading venues from one slot, 83.07
 
 By venue (@venues) the advantage over Agave ranges from 1.88 to 2.91 times for `Quick`. It is smallest where most of the time is spent. Half of the proprietary AMM's cycles go into applying recorded system calls, which costs every engine the same.
 
-*An outside measurement.* In a benchmark by Bastian Millan @blockrace, 128 mainnet blocks inside Agave on one Zen~4 core, an older version of `trjitt` ran transactions 1.39 times as fast as Agave and programs alone 1.65 times. The benchmark's own engine, Fang, was faster than ours: 4.38 times as fast as Agave on transactions, and 1.69 times with its compiler alone. In a separate series `emberdancer`, without kept paths, took 2,147~ms against 6,975 for Agave and 1,664 for Fang. Its author calls Fang experimental and not yet proved. We have not reproduced these numbers.
+*A race of somebody else.* Bastian Milan replays 128 mainnet blocks on one core, with rules fixed beforehand, and compares every receipt and bank hash with the chain @blockrace. On a Zen~4 desktop, `trjitt` at the older commit `07b430f` ran transactions inside Agave 1.39 times as fast as Agave and programs alone 1.65 times. His own engine, Fang, reached 4.38 times on transactions, and 1.69 times with its compiler alone. In a separate series `emberdancer` took 2,147~ms against 6,975 for Agave and 1,664 for Fang.
+
+We repeated the race with his blocks, replay program and judge and with current versions, on an isolated Zen~5 core at 4.0~GHz (@race). All 170 runs were right. *Fang is still ahead of us.* On transactions it is 1.10 times as fast as `emberdancer`, where the first race had 1.29, and 1.17 times if `emberdancer` does not replay the window once before the clock starts. Fang's compiler alone beats `trjitt` by 11% with small changes to the host on both sides and by 11% without. Kept paths do nothing here: at most 11 of the 28,868 transactions ran on one, because no transaction names the program of the market maker they were made for. The time inside programs includes system calls and calls between programs. It therefore compares hosts as well as compilers.
+
+#figure(caption: [The block race on one Zen~5 core: 128 blocks, medians of 10 rounds in ms. Instructions are in units of 10#super[9], in user space.], placement: auto, scope: "parent", table(
+  columns: (1fr, auto, auto, auto, auto, auto), align: (left, right, right, right, right, right),
+  table.hline(), [*Engine*], [*Transactions*], [*Factor*], [*Without signatures*], [*Inside programs*], [*Instr.*], table.hline(stroke: 0.5pt),
+  [Agave 4.5.1], [7,456], [1.00×], [6,330], [5,210], [62.9],
+  [`trjitt` in Agave], [4,751], [1.57×], [3,644], [2,633], [39.4],
+  [Fang's compiler in Agave], [4,285], [1.74×], [3,180], [2,190], [38.1],
+  [`trjitt`, host patched], [4,547], [1.65×], [3,415], [2,502], [38.9],
+  [Fang's compiler, host patched], [4,043], [1.85×], [2,936], [2,046], [37.2],
+  [`emberdancer`], [1,813], [4.16×], [1,633], [1,382], [11.4],
+  [`emberdancer`, kept paths], [1,815], [4.15×], [1,631], [1,377], [11.4],
+  [Fang], [1,626], [4.61×], [1,364], [978], [10.7],
+  table.hline())) <race>
+
+Since the first race Fang also has a proof. A checker written and proved in Rattle @rattle compares the machine code of each program with its bytecode before the code may run, against a model of x86-64 at the level of bytes. Its author reports that it accepted all 622 programs in 208 blocks for which Fang writes code. In a third series we ran the newer engine with the checker and without: 1,742 and 1,721~ms, no difference that 10 rounds can show. Checking is done before the clock starts.
 
 == One contested pool
 
@@ -1263,7 +1295,7 @@ This is execution alone, in the block harness and not in the validator's tiles, 
   [Verifier, optimizers, `Quick` and `Full` emitters], [theorems of @proofs, within the coverage of @coverage], [—],
   [`Lazy`, `Compact`, `Tiered`, the eight-lane runtime], [compared with the interpreter and recordings], [wrong result or memory corruption],
   [C runtime and glue: pages, stacks, region tables, code cache], [tests, a check build, a race test; model of the region table proved], [wrong result or memory corruption],
-  [Fission engine and kept paths], [model proved; the C engine is tested; the runtime confirms each path and repeats one run in 1,024], [wrong bank hash],
+  [Fission engine and kept paths], [model proved; part of the kept paths proved one by one; the C engine is tested; the runtime confirms each path and repeats one run in 1,024], [wrong bank hash],
   [Token programs in C], [randomized runs, replay], [wrong bank hash],
   [Caches of hashes, signer tables, addresses], [tests; a wrong account hash shows at the next bank hash], [wrong bank hash, or a bad signature accepted],
   [The store of compiled code], [file permissions], [control of the validator],
@@ -1272,7 +1304,7 @@ This is execution alone, in the block harness and not in the validator's tiles, 
 
 @trust sets out the base on which the system stands. We add some remarks.
 
-*A wrong bank hash is a stop, not a theft.* If any of these components makes a validator compute another hash than the rest of the network, that validator stops following the chain. If many validators ran the same faulty component, they would fork together. The value of a proof is highest where many run the same code. In our system it covers the compiler but not the token programs in C or the fission engine.
+*A wrong bank hash is a stop, not a theft.* If any of these components makes a validator compute another hash than the rest of the network, that validator stops following the chain. If many validators ran the same faulty component, they would fork together. The value of a proof is highest where many run the same code. In our system it covers the compiler but not the token programs in C, and of the fission engine only single paths.
 
 *Attackers.* Programs and transactions are chosen by strangers. The verifier and compiler must be right for every program, which is what the unoptimized theorems say and the optimized ones say for programs that pass the check. The cost of compilation is exposed as well: `Full` takes a quarter of a second for the market maker's program. It runs in tiles of its own, so a slow compilation delays native code for others but not execution. In the block-wide engine a fraction of hostile transactions removes most of the speedup, as measured above. Kept paths limit the exposure by recording only what repeats.
 
@@ -1280,7 +1312,7 @@ This is execution alone, in the block harness and not in the validator's tiles, 
 
 *Scope of the theorems.* They cover one program's execution, without calls into other programs. They fix the runtime's configuration to frames without gaps. The optimized results hold for programs that a check accepts, and for mainnet programs that check is run natively.
 
-*Measurements.* The replay covers one span of 200 slots. All of our timings come from machines and harnesses of our own, on workloads we chose. Accounts start in memory. The captured slots are not in the repository, so others need a capture of their own to repeat the replay.
+*Measurements.* The replay covers one span of 200 slots. Apart from the block race, whose harness and blocks are its author's, all of our timings come from machines and harnesses of our own, on workloads we chose. Accounts start in memory. The captured slots are not in the repository, so others need a capture of their own to repeat the replay.
 
 *Not covered by any test.* Forks beyond one rejected block, epoch boundaries, voting and block production.
 
@@ -1296,7 +1328,7 @@ This is execution alone, in the block harness and not in the validator's tiles, 
 
 *Parallel execution of blocks.* Block-STM executes optimistically and repeats what conflicts @blockstm. On our workload that approach has little to gain (@needs). Fission does not try to avoid the conflict. It makes the conflicting part small. The idea is close to operation-level or commutative concurrency in databases, with the difference that the operations are not declared by anyone but extracted from bytecode, and need not commute.
 
-*Fast engines.* The Fang engine of the `rattlesnake` project is faster than `trjitt` on the benchmark of its author @blockrace. It shows that there is room above our compiler. How much of it can be had with proofs is an open question, and the comparison of `Full` with `Quick` in @alone suggests that the next gains do not lie in more peepholes.
+*Fast and checked engines.* The Fang engine of the `rattlesnake` project is faster than ours in the race of its author @blockrace, and also when we repeat it (@race). Much of its lead over an unchanged Agave comes from work around the programs, such as signatures, accounts and calls between programs, and its compiler alone is ahead of `trjitt` too. Its proof takes the other road. The compiler, in Rust, is not proved, and a proved checker reads what it wrote for each program, in the tradition of translation validation @pnueli98. That leaves the compiler free to change, and a refused program runs on Agave's compiler. We prove the compiler itself, use such checks where optimized code goes beyond what we have proved, and use them for kept paths. Fang's theorem covers x86-64 on Rattle's model of the processor, ours x86-64 and ARMv8-A on models from outside. Fang's lets code run on for some instructions after the units are spent, and the run then fails with the same error. In both systems the runtime around the code is tested and not proved. Fang shows that there is room above our compiler, and that a proof need not cost speed.
 
 = Conclusion
 

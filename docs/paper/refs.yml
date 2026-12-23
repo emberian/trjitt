@@ -42,9 +42,15 @@ leansvm:
 blockrace:
   type: web
   title: "Block race (rattlesnake)"
-  author: ["Millan, Bastian"]
+  author: ["Milan, Bastian"]
   date: 2026
   url: https://github.com/BastianMIllan/rattlesnake/tree/main/research/block-race
+rattle:
+  type: web
+  title: "Rattle"
+  author: ["Anthropic"]
+  date: 2026
+  url: https://github.com/anthropics/rattle
 jitterbug:
   type: article
   title: "Specification and verification in the field: Applying formal methods to BPF just-in-time compilers in the Linux kernel"

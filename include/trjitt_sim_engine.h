@@ -408,6 +408,8 @@ int                    trjitt_sim_program_store_get(TrjittSimProgramStore *store
 void                   trjitt_sim_program_release(TrjittSimProgram *prog);
 /* Another handle on a program one holds: released like the first. */
 void                   trjitt_sim_program_retain(TrjittSimProgram *prog);
+/* The ELF a program was made from (the handle's own copy), and its SHA-256. */
+const uint8_t         *trjitt_sim_program_elf(const TrjittSimProgram *prog, uint64_t *len, const uint8_t **sha256);
 
 /* Drop the programs no snapshot and no caller references; returns how many. */
 uint32_t               trjitt_sim_program_store_trim(TrjittSimProgramStore *store);

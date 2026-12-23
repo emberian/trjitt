@@ -451,6 +451,12 @@ TRJITT_SIM_API void trjitt_sim_program_retain(TrjittSimProgram *p) {
     if (p) __atomic_fetch_add(&p->refs, 1U, __ATOMIC_RELAXED);
 }
 
+TRJITT_SIM_API const uint8_t *trjitt_sim_program_elf(const TrjittSimProgram *p, uint64_t *len, const uint8_t **sha256) {
+    if (len) *len = p ? p->elf_len : 0ULL;
+    if (sha256) *sha256 = p ? p->elf_sha256 : NULL;
+    return p ? p->elf : NULL;
+}
+
 static inline TrjittSimProgram *sim_program_retain(TrjittSimProgram *p) {
     __atomic_fetch_add(&p->refs, 1U, __ATOMIC_RELAXED);
     return p;
@@ -461,16 +467,16 @@ static void sim_measure_program(TrjittSimProgram *p);
 /* Compile into the shell `p` (nobody else reads it yet). Returns 0, -1, -2 (JIT) or -3 (SIMD). */
 static int sim_program_build(TrjittSimProgram *p, const uint8_t *elf, uint64_t elf_len) {
     p->stack_win = SIM_STACK_WIN_START;
-    if (p->jit_mode == TRJITT_SIM_MODE_INTERPRET) {
-        p->simd8_state = 1U;        /* nothing will be compiled later either: no copy of the ELF */
-        if (trjitt_simd_compile_elf(elf, elf_len, NULL, &p->simd_prog) != 0 || !p->simd_prog) return -3;
-        p->sbpf_ver = trjitt_simd_program_version(p->simd_prog);
-        return 0;
-    }
     p->elf = (uint8_t *)malloc((size_t)elf_len);
     if (!p->elf) return -1;
     memcpy(p->elf, elf, (size_t)elf_len);
     p->elf_len   = elf_len;
+    if (p->jit_mode == TRJITT_SIM_MODE_INTERPRET) {
+        p->simd8_state = 1U;        /* nothing will be compiled later either */
+        if (trjitt_simd_compile_elf(p->elf, elf_len, NULL, &p->simd_prog) != 0 || !p->simd_prog) return -3;
+        p->sbpf_ver = trjitt_simd_program_version(p->simd_prog);
+        return 0;
+    }
     if (lean_svm_jit_compile_program_with_mode(p->elf, elf_len, p->jit_mode, &p->jit_prog) != 0 ||
         !p->jit_prog) {
         return -2;

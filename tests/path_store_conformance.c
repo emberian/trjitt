@@ -21,6 +21,8 @@
  *   PATHS_HOST (0; 1: limits are given and the fee is taken by the host (`TRJITT_SIM_HOST_*`). They are
  *                 the ones the transaction asks for, which has to make no difference; then the limit
  *                 and the ComputeBudget instructions change as well)
+ *   PATHS_PROVED (0; this many of 100 recorded paths, or more, must be proved by the certificate checker.
+ *                 With TRJITT_FISSION_STRICT_LEAN_CERT=1 all are: the others are given up, reason 103)
  */
 #define _GNU_SOURCE
 #include "../sim/pool_fission.h"
@@ -340,6 +342,12 @@ int main(int argc, char **argv) {
            s.n_recorded ? (double)s.ops / (double)s.n_recorded : 0.0, s.windows, s.n_recorded + s.n_given_up ? (double)s.record_ns / 1e6 / (double)(s.n_recorded + s.n_given_up) : 0.0);
     for (uint32_t k = 0U; k < 128U; k++) if (bails[k]) printf("; reason %u: %" PRIu64, k, bails[k]);
     printf("\n");
+    const uint32_t proved = env_u("PATHS_PROVED", 0U);
+    const char *strict = getenv("TRJITT_FISSION_STRICT_LEAN_CERT");
+    printf("%" PRIu64 " of %" PRIu64 " recorded paths certified by Lean, %.1f ms each\n", s.certified_by_lean, s.n_recorded,
+           s.n_recorded ? (double)s.certify_ns / 1e6 / (double)(s.n_recorded + bails[TRJITT_PATH_BAIL_UNPROVED]) : 0.0);
+    if (s.certified_by_lean > s.n_recorded || s.certified_by_lean * 100U < s.n_recorded * proved ||
+        (strict && strcmp(strict, "1") == 0 && s.certified_by_lean != s.n_recorded)) { bad++; printf("too few\n"); }
     if (shared) {
         printf("%" PRIu64 " recorded paths dropped because native code does not cover them\n", uncovered);
         bad += shared_leaks() + (uncovered > fresh / 8U);

@@ -7,6 +7,7 @@
 
 #include "pool_fission.h"
 #include "../ffi/trjitt_simd_batch.h"
+#include "../include/lean_svm_jit.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -48,6 +49,7 @@ typedef struct FxSink {
 } FxSink;
 
 /* A call the slicer recorded as one operation: the callee is re-run on the actual arguments. */
+#define FX_MAX_WIN 48U
 #define FX_CALL_MAX_IN  12U
 #define FX_CALL_MAX_OUT 4U
 typedef struct FxCallCell { uint64_t va; uint32_t width; FxOpnd v; } FxCallCell;
@@ -65,6 +67,18 @@ typedef struct FxCall {
     uint32_t   intrinsic;       /* TRJITT_FX_* a certified table names for this callee, or 0 */
     uint8_t    elf_sha256[32];  /* of the callee's program */
 } FxCall;
+
+/* What a kept path's run looked like to the programs it went through, for the certificate checker
+ * (`pool_fission_cert.c`). `bad`: it did something the checker has no notion of (an inner call). */
+#define FX_CERT_FRAMES 64U
+typedef struct FxCertWin { uint64_t root, range; uint32_t lo, hi, wrote, node; } FxCertWin;    /* `node`: the root's */
+typedef struct FxCertRun {
+    uint64_t *words; size_t n_words, cap_words;
+    uint32_t  n_frames, n_spans, bad, n_wins;
+    const TrjittSimdProgram *prog[FX_CERT_FRAMES];
+    uint8_t   elf_sha256[FX_CERT_FRAMES][32];     /* another handle of a program is the same program */
+    FxCertWin win[FX_MAX_WIN];
+} FxCertRun;
 
 typedef struct FxSumEq { uint32_t n_a, n_b; FxOpnd *a, *b; } FxSumEq;
 
@@ -101,6 +115,7 @@ typedef struct FxRawPath {
     /* statistics */
     uint64_t        insns, tainted_insns, native_frames, sliced_frames;
     uint32_t        n_win;
+    const FxCertRun *cert;
 } FxRawPath;
 
 typedef struct FxSlicer FxSlicer;
@@ -136,7 +151,6 @@ void      fx_slicer_set_intrinsics(FxSlicer *s, const struct TrjittFissionIntrin
  * which keeps the window inside the account and off every byte the path reaches at a fixed place.
  * A LOAD in a window has the RANGE node as `b`. */
 #define FX_RANGE_VAL(lo, span) ((uint64_t)(uint32_t)(lo) | ((uint64_t)(uint32_t)(span) << 32))
-#define FX_MAX_WIN 48U
 
 /* What else of a transaction is a parameter. A family is a set of transactions of one structure;
  * what differs between its members is symbolic while one of them is sliced: the address of an
@@ -210,6 +224,13 @@ void      fx_slicer_set_rent(FxSlicer *s, int on);
 /* Record for any later state, not for one batch: the clock is a value, and so are addresses in
  * windows. Every account that is not a program has to be in the hot set. */
 void      fx_slicer_set_keep(FxSlicer *s, int on);
+
+/* Have a tape checked against the programs it stands for (`pool_fission_cert.c`): 1 when the checker
+ * proved it, 0 when it did not, below 0 when it could not read the certificate or (FX_CERT_OUTSIDE) was
+ * not asked: the run went through an inner call, a builtin or native code. */
+#define FX_CERT_OUTSIDE (-100)
+typedef struct FxTapeX FxTapeX;
+int32_t   fx_cert_path(const FxCertRun *c, const FxTapeX *x, uint64_t cu_limit, const TrjittPathAccount *ac, uint32_t n_ac, uint32_t path);
 
 /* Re-run a recorded call on actual arguments. Returns the instructions it executed (what it
  * costs in compute units) with the results, or -1 when the run leaves what was recorded (another
@@ -318,7 +339,7 @@ typedef struct FxTapeCall {
 /* Runs a tape. Returns 1 when every guard held (its STOREs are applied), else 0 (none is). */
 typedef int64_t (*FxTapeFn)(void *mem, const uint64_t *params, uint64_t *out);
 
-typedef struct FxTapeX {
+struct FxTapeX {
     uint32_t               kind;
     uint32_t               n_params, n_consts, n_ops;   /* values are numbered in that order */
     const TrjittFissionOp *ops;
@@ -330,7 +351,7 @@ typedef struct FxTapeX {
     FxTapeFn               fn;          /* its native code, or NULL */
     uint32_t               runs;        /* interpreted runs so far: when to compile */
     const uint16_t        *takes;       /* pre and post tapes: which of the path's own words each parameter is */
-} FxTapeX;
+};
 
 /* Memory handed out once and never taken back. */
 typedef struct FxArena { uint8_t *p; size_t used, cap; } FxArena;

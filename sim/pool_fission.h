@@ -389,6 +389,16 @@ int64_t  trjitt_fission_certify_callee(const TrjittFissionBatch *b, uint32_t i, 
  * Rent, the epoch schedule, the last restart slot and the options are taken to stay as they are for
  * the life of the store. No address may be named twice by a transaction.
  *
+ * The recorder is not proved, what it records is checked: `trjitt_path_record` hands the tape, the programs
+ * and the state each of them was entered in to `trjitt_certify_fission_tape`, whose acceptance implies
+ * that the tape does what the programs do wherever its guards hold (`certifyFissionTape_sound`,
+ * `Trjitt/Decompile/FissionTapeSound.lean`). `certified_by_lean` counts the paths it accepted. It does
+ * not follow inner calls and a few system calls; such a path is kept all the same, unless
+ * TRJITT_FISSION_STRICT_LEAN_CERT=1 is set when the store is made. TRJITT_FISSION_LEAN_CERT=0 leaves the
+ * check out. Outside the theorem: that the state and layout handed over are those of the transaction,
+ * what the runtime checks around the programs (fee, rent, balances, write permissions), and the native
+ * code a tape is compiled to.
+ *
  * One thread may record (`trjitt_path_record`, `_try`, `_publish`) while another runs transactions
  * (`trjitt_path_run`); any may drop a path. What is recorded is used only once it is published, so that
  * the caller can hold it against an execution of its own first. */
@@ -418,10 +428,13 @@ typedef struct TrjittPathStats {
     uint64_t n_recorded, n_published, n_given_up, n_dropped, record_ns;
     uint64_t ops;                               /* operations in the tapes of all paths */
     uint64_t windows;
+    uint64_t certified_by_lean;                 /* recorded paths whose tape was proved to do what the programs do */
+    uint64_t certify_ns;                        /* part of record_ns */
 } TrjittPathStats;
 
 #define TRJITT_PATH_BAIL_KNOWN   101U   /* it recorded a path the store has, and which did not hold */
 #define TRJITT_PATH_BAIL_FULL    102U   /* the store has no room: start another */
+#define TRJITT_PATH_BAIL_UNPROVED 103U  /* TRJITT_FISSION_STRICT_LEAN_CERT: the tape was not proved */
 
 /* `sim`: fee and compute-unit settings, as in `TrjittFissionOptions`. A transaction with TRJITT_SIM_HOST_*
  * rules is of another structure than one without, and than one with other limits. With both rules a

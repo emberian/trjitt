@@ -24,6 +24,7 @@ import Trjitt.Backend.ArenaFinalize
 import Trjitt.Backend.X64Simd8Emit
 import Trjitt.Ir.SlotSpecialize
 import Trjitt.Analysis.CAbi
+import Trjitt.Decompile.FissionTapeCheck
 
 /-!
 # Verified Lean 4 C ABI Exports (`Trjitt.CAbiExports`)
@@ -1284,6 +1285,14 @@ def compileSimd8ElfCAbi (elf : ByteArray) : Array UInt64 × (ByteArray × ByteAr
     (fun ver cfg text entry _ =>
       (verifyProgramWithConfig ver text entry cfg).map Trjitt.Backend.X64Simd8Emit.compile)
     elf 2
+
+/-! ## Kept paths (`Trjitt.Decompile.FissionTapeCheck`) -/
+
+/-- `trjitt_certify_fission_tape` backing export. What a 1 means is `certifyWords_sound`
+    (`Trjitt/Decompile/FissionTapeSound.lean`). -/
+@[export trjitt_cabi_certify_fission_tape]
+def certifyFissionTapeCAbi (elfs : Array ByteArray) (words : ByteArray) : UInt32 :=
+  Trjitt.Decompile.FissionCert.certifyWords elfs words
 
 #trjitt_verify_axioms OptPreset.numSlots_eq
 #trjitt_verify_axioms quick_x64_eq_fast

@@ -3749,3 +3749,21 @@ TRJITT_CABI_API int64_t trjitt_host_compile_simd8_elf(
     lean_dec_ref(res);
     return status;
 }
+
+extern uint32_t trjitt_cabi_certify_fission_tape(lean_obj_arg elfs, lean_obj_arg words);
+
+TRJITT_CABI_API int32_t trjitt_certify_fission_tape(
+    const uint8_t *const *elfs, const uint64_t *elf_lens, uint32_t n_elfs,
+    const uint64_t *words, uint64_t n_words
+) {
+    if (words == NULL || n_words == 0ULL || n_words > (SIZE_MAX >> 4) ||
+        (n_elfs != 0U && (elfs == NULL || elf_lens == NULL))) return -1;
+    for (uint32_t i = 0U; i < n_elfs; i++) if (elfs[i] == NULL) return -1;
+    if (!cabi_ensure_lean_thread()) return -10;
+    lean_object *programs = lean_alloc_array(n_elfs, n_elfs);
+    for (uint32_t i = 0U; i < n_elfs; i++)
+        lean_array_set_core(programs, i, trjitt_mk_lean_byte_array(elfs[i], (size_t)elf_lens[i]));
+    const uint32_t rc = trjitt_cabi_certify_fission_tape(
+        programs, trjitt_mk_lean_byte_array((const uint8_t *)words, (size_t)n_words * 8U));
+    return (rc <= 1U) ? (int32_t)rc : -1;
+}

@@ -1297,6 +1297,8 @@ static int fx_keep_raw(FxPool *pool, const FxRawPath *rp, FxRaw *out) {
     for (uint32_t i = 0U; i < rp->n_guards; i++) map[rp->guards[i].node] = 1U;
     for (uint32_t i = 0U; i < rp->n_sinks; i++) { MARK(rp->sinks[i].v); if (rp->sinks[i].win) map[rp->sinks[i].win] = 1U; }
     if (rp->skip_node) map[rp->skip_node] = 1U;
+    /* an access at a computed place faults outside its account, whether or not its value is used */
+    for (uint32_t i = 2U; i <= rp->n_nodes; i++) if (rp->nodes[i].op == TRJITT_FX_RANGE) map[i] = 1U;
     for (uint32_t i = rp->n_nodes; i >= 2U; i--) {
         if (!map[i]) continue;
         const FxNode *n = &rp->nodes[i];
@@ -3947,7 +3949,7 @@ static void fx_dump_tape(FILE *f, const char *name, const FxTapeX *x) {
         "nop", "const", "load", "add", "sub", "mul", "div", "mod", "sdiv", "smod", "or", "and", "xor", "shl", "shr", "sar",
         "umulh", "smulh", "shl32", "shr32", "sar32", "div32", "mod32", "sdiv32", "smod32", "eq", "ne", "ltu", "leu", "lts",
         "les", "set", "neg", "zext32", "sext32", "bswap16", "bswap32", "bswap64", "callf", "callout", "udivmod128", "part",
-        "accz", "acca", "accb", "acceq", "guard", "store", "out", "roload", "cmp8" };
+        "accz", "acca", "accb", "acceq", "guard", "store", "out", "roload", "cmp8", "range", "loadx", "storex" };
     const uint32_t np = x->n_params, base = np + x->n_consts;
     fprintf(f, " %s: %u parameters, %u constants, %u operations\n", name, np, x->n_consts, x->n_ops);
     for (uint32_t k = 0U; k < x->n_consts; k++) fprintf(f, "  c%u = %#llx\n", k, (unsigned long long)x->consts[k]);
@@ -3968,6 +3970,9 @@ static void fx_dump_tape(FILE *f, const char *name, const FxTapeX *x) {
             case TRJITT_FX_ACCZ: fprintf(f, "  accz\n"); break;
             case TRJITT_FX_ACCA: case TRJITT_FX_ACCB: fprintf(f, "  %s %c%u\n", N[o->op], VN(o->a)); break;
             case TRJITT_FX_ACCEQ: fprintf(f, "  v%u = acceq\n", k); break;
+            case TRJITT_FX_RANGE: fprintf(f, "  v%u = range %c%u in %c%u + %c%u\n", k, VN(o->a), VN(o->b), VN(o->c)); break;
+            case TRJITT_FX_LOADX: fprintf(f, "  v%u = loadx%u [%u + %c%u]\n", k, o->aux * 8U, o->imm, VN(o->b)); break;
+            case TRJITT_FX_STOREX: fprintf(f, "  storex%u [%u + %c%u] = %c%u\n", o->aux * 8U, o->imm, VN(o->b), VN(o->a)); break;
             default:
                 if (fx_op_is_binary(o->op)) fprintf(f, "  v%u = %s %c%u, %c%u\n", k, N[o->op], VN(o->a), VN(o->b));
                 else fprintf(f, "  v%u = %s %c%u\n", k, N[o->op], VN(o->a));
@@ -4106,6 +4111,7 @@ typedef struct FxKept {
     uint64_t     fee, wrote[2];
     uint32_t     tag, kin;
     uint8_t      state;         /* 0 recorded, 1 published, 2 dropped */
+    int32_t      cert;          /* 1: `trjitt_certify_fission_tape` proved it (see `fx_cert_path`) */
 } FxKept;
 
 #define FX_KIN_PATHS 48U
@@ -4133,6 +4139,7 @@ static void fx_unlock(FxLock *l) { __atomic_store_n(l, 0U, __ATOMIC_RELEASE); }
 struct TrjittPathStore {
     TrjittFissionBatch b;               /* what the folding code works on: it has no batch */
     int                shared;          /* it lies in `arena`, with all that a run looks at */
+    uint32_t           lean_cert;       /* 0: paths are not checked; 1: they are; 2: one that is not proved is not kept */
     FxArena            arena;
     FxClass            cls;
     FxKept            *kept; uint32_t n_kept, cap_kept;
@@ -4367,6 +4374,7 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     if (s->n_kept == s->cap_kept) return -(int64_t)TRJITT_PATH_BAIL_FULL;
     if (s->shared && (s->n_kin == s->cap_kin || s->arena.cap - s->arena.used < FX_PATH_ROOM || fx_code_room(s->b.code) < FX_PATH_ROOM)) return -(int64_t)TRJITT_PATH_BAIL_FULL;
     const uint64_t t0 = fx_now(), h = fx_kin_hash(tx, ac);
+    uint64_t cert_ns = 0ULL;
     uint32_t why = TRJITT_FISSION_BAIL_ENGINE, ki, n_hot = 0U;
     int64_t rc = 0;
     const uint32_t n = tx->static_accounts_len;
@@ -4444,6 +4452,12 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
             memcmp(o->x.consts, p->x.consts, (size_t)p->x.n_consts * 8U) == 0) why = TRJITT_PATH_BAIL_KNOWN;
     }
     if (why) goto done;
+    if (s->lean_cert) {
+        const uint64_t t1 = fx_now();
+        p->cert = fx_cert_path(rp.cert, &p->x, rp.cu_limit, ac, n, s->n_kept);
+        cert_ns = fx_now() - t1;
+        if (s->lean_cert == 2U && p->cert != 1) { why = TRJITT_PATH_BAIL_UNPROVED; goto done; }
+    }
     rc = (int64_t)s->n_kept;
 done:
     free(mask);
@@ -4452,9 +4466,10 @@ done:
     else {
         const FxKept *p = &s->kept[s->n_kept];
         s->st.n_native += p->x.fn != NULL; s->st.ops += p->x.n_ops; s->st.windows += rp.n_win; s->st.n_recorded++;
+        s->st.certified_by_lean += p->cert == 1;
         s->n_kept++;
     }
-    s->st.record_ns += fx_now() - t0;
+    s->st.record_ns += fx_now() - t0; s->st.certify_ns += cert_ns;
     fx_unlock(&s->mu);
     return rc;
 }
@@ -4464,6 +4479,13 @@ static void *fx_store_zalloc(TrjittPathStore *s, size_t n) {
     void *p = fx_arena_take(&s->arena, n, 64U);
     if (p) memset(p, 0, n);
     return p;
+}
+
+/* TRJITT_FISSION_STRICT_LEAN_CERT=1 keeps proved paths only; TRJITT_FISSION_LEAN_CERT=0 asks for no proof. */
+static uint32_t fx_lean_cert_mode(void) {
+    const char *strict = getenv("TRJITT_FISSION_STRICT_LEAN_CERT"), *on = getenv("TRJITT_FISSION_LEAN_CERT");
+    if (strict && *strict && strcmp(strict, "0") != 0) return 2U;
+    return (on && strcmp(on, "0") == 0) ? 0U : 1U;
 }
 
 static TrjittPathStore *fx_store_new(const TrjittSimOptions *sim, uint32_t keep_rent_exempt, uint32_t max_paths, const TrjittPathRegion *r) {
@@ -4494,6 +4516,7 @@ static TrjittPathStore *fx_store_new(const TrjittSimOptions *sim, uint32_t keep_
         b->code = fx_code_new_shared(r->code_w, r->code_x, r->code_size, calls, &s->arena);
     } else b->code = fx_code_new();
     s->cap_kept = max_paths ? max_paths : 4096U;
+    s->lean_cert = fx_lean_cert_mode();
     s->kept = (FxKept *)fx_store_zalloc(s, (size_t)s->cap_kept * sizeof(FxKept));
     s->th.v = (uint64_t *)fx_store_zalloc(s, ((size_t)FX_TAPE_PARAMS + FX_TAPE_OPS * 2U + 64U) * 8U);
     b->fam = (FxFam *)fx_store_zalloc(s, sizeof(FxFam));

@@ -324,7 +324,7 @@ Because `scripts/check_no_sins.py` forbids `bv_decide` and `native_decide` (`Lea
 3. **ARM64, `Full`:** `170` of SPL Token's `3,644` blocks are missing. `115` hand their windows to the next block, `43` hold a paired-load macro behind a window check, and `12` replay a slice in a native copy instead of on the shared stepper. `31` blocks need a native copy when the guest cannot pay.
 4. **Some loop superblocks**, at machine level. On x86-64 plain loops are proved, loops behind window guards and two-block loops are not. On AArch64 none are.
 5. **`Lazy`, `Compact` and the 8-lane JIT, end to end.** Tested against the interpreter and mainnet recordings; no whole-program theorem.
-6. **Trusted, not proved:** the C runtime (`ffi/*.c`, W^X pages, threads, syscall trampolines), the simulation and split-execution engines in `sim/`, the Rust adapters, Mesa and the GPU drivers, and the GLSL in `gpu/`. The host contracts in Lean are shown to be satisfiable by model hosts, not by the C code.
+6. **Trusted, not proved:** the C runtime (`ffi/*.c`, W^X pages, threads, syscall trampolines), the simulation and split-execution engines in `sim/` (the tapes they record for kept paths are certified one at a time where the path has no inner calls, [`FissionTapeSound`](Trjitt/Decompile/FissionTapeSound.lean)), the Rust adapters, Mesa and the GPU drivers, and the GLSL in `gpu/`. The host contracts in Lean are shown to be satisfiable by model hosts, not by the C code.
 
 ---
 

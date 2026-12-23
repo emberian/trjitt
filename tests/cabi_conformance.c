@@ -1398,8 +1398,64 @@ static void test_region_mem(void) {
     printf("[region-mem] overlap, copy-on-write, entry edges, budgets and comparisons PASS\n");
 }
 
+/* The program and the tapes of `Trjitt/Decompile/FissionTapeWitness.lean`, as bytes: an account's word
+ * is raised by one if it is at least 5. */
+#define FX_WORDS 96U
+static uint32_t certify_words(uint64_t w[FX_WORDS], const uint64_t (*ops)[2], uint32_t n_ops, uint64_t units) {
+    uint32_t n = 0U;
+    const uint64_t head[8] = {1U, 1000U, 1U, 0U, 3U, n_ops, 0U, 0U};         /* one frame, three constants */
+    for (uint32_t i = 0U; i < 8U; i++) w[n++] = head[i];
+    w[n++] = 0U;                                                             /* its program, r0..r10 */
+    for (uint32_t r = 0U; r < 11U; r++) w[n++] = r == 1U ? 0x400000000ULL : r == 10U ? 0x200001000ULL : 0U;
+    const uint64_t rest[11] = {1000U, 0U, 0U, 8U, 1U, 0U, 8U, 8U,            /* units, sizes; input 0..7 is account 0 */
+                               994U, 0U, 0U};                                /* as it ended */
+    for (uint32_t i = 0U; i < 11U; i++) w[n++] = rest[i];
+    w[n++] = 5U; w[n++] = 1U; w[n++] = units;
+    for (uint32_t i = 0U; i < n_ops; i++) { w[n++] = ops[i][0]; w[n++] = ops[i][1]; }
+    return n;
+}
+#define FX(op, aux, a, b, c, imm) {(uint64_t)(op) | (uint64_t)(aux) << 8 | (uint64_t)(a) << 16 | (uint64_t)(b) << 32 | (uint64_t)(c) << 48, (uint64_t)(imm) << 32}
+
+static void test_certify_fission_tape(void) {
+    const SbpfWord prog[8] = {
+        sbpf(0x79, 2, 1, 0, 0), sbpf(0xA5, 2, 0, 4, 5), sbpf(0x07, 2, 0, 0, 1), sbpf(0x7B, 1, 2, 0, 0),
+        sbpf(0xB7, 0, 0, 0, 0), sbpf(0x95, 0, 0, 0, 0), sbpf(0xB7, 0, 0, 0, 1), sbpf(0x95, 0, 0, 0, 0)};
+    size_t len = 0U;
+    uint8_t *elf = build_sbpf_elf(3U, (const uint8_t *)prog, sizeof(prog), NULL, 0U, 0ULL, &len);
+    const uint8_t *elfs[1] = {elf};
+    const uint64_t lens[1] = {(uint64_t)len};
+    enum { LOAD = 2, ADD = 3, SUB = 4, LTU = 27, GUARD = 46, STORE = 47, OUT = 48, RANGE = 51, STOREX = 53 };
+    const uint64_t good[6][2]   = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, 8), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t open_[6][2]  = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(0, 0, 0, 0, 0, 0),     FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, 8), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t other[6][2]  = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 1, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, 8), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t value[6][2]  = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 0, 0, 0), FX(STORE, 8, 6, 0, 0, 8), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t place[6][2]  = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, 16), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t none[6][2]   = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(0, 0, 0, 0, 0, 0),      FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t window[8][2] = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(SUB, 0, 3, 0, 0, 0),
+                                   FX(RANGE, 0, 7, 1, 0, 0), FX(STOREX, 8, 6, 8, 0, 8), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t unknown[6][2] = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, 8), FX(200, 0, 2, 0, 0, 0)};
+    const struct { const char *what; const uint64_t (*ops)[2]; uint32_t n; uint64_t units; int32_t want; } t[] = {
+        {"the recording's own tape", good, 6U, 6U, 1}, {"a dropped guard", open_, 6U, 6U, 0}, {"a guard the other way", other, 6U, 6U, 0},
+        {"a store of another value", value, 6U, 6U, 0}, {"a store at another place", place, 6U, 6U, 0}, {"a dropped store", none, 6U, 6U, 0},
+        {"a range that is too wide", window, 8U, 6U, 0}, {"other compute units", good, 6U, 7U, 0}, {"an unknown operation", unknown, 6U, 6U, -1}};
+    uint64_t w[FX_WORDS];
+    for (size_t i = 0U; i < sizeof(t) / sizeof(t[0]); i++) {
+        const uint32_t n = certify_words(w, t[i].ops, t[i].n, t[i].units);
+        CHECK(trjitt_certify_fission_tape(elfs, lens, 1U, w, n) == t[i].want, t[i].what);
+    }
+    const uint32_t n = certify_words(w, good, 6U, 6U);
+    CHECK(trjitt_certify_fission_tape(elfs, lens, 1U, w, n - 1U) == -1, "a certificate cut short");
+    CHECK(trjitt_certify_fission_tape(elfs, lens, 0U, w, n) == 0, "a program that is not there");
+    const uint64_t cut[1] = {40U};
+    CHECK(trjitt_certify_fission_tape(elfs, cut, 1U, w, n) == -1, "half an ELF header");
+    CHECK(trjitt_certify_fission_tape(NULL, lens, 1U, w, n) == -1 && trjitt_certify_fission_tape(elfs, lens, 1U, NULL, n) == -1, "missing arguments");
+    free(elf);
+    printf("[certify] a tape is proved; without its guard, with another store, range or units it is refused PASS\n");
+}
+
 int main(int argc, char **argv) {
     test_region_mem();
+    test_certify_fission_tape();
     test_abi_version_parse_and_verify();
     test_host_entry();
     test_frame_bounds();

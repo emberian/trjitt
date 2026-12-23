@@ -7,6 +7,7 @@
     trjitt_sim_*;
     trjitt_fission_*;
     trjitt_path_*;
+    trjitt_certify_*;
   local:
     *;
 };

@@ -292,6 +292,7 @@ struct FxSlicer {
     FxKey     signer[16];
     int       keep;
     FxWin     win[FX_MAX_WIN]; uint32_t n_win;
+    FxCertRun cert;                 /* the frames of the run, for `trjitt_certify_fission_tape` (keep mode) */
     /* guest ranges the instruction or syscall at hand reaches through a window */
     struct { uint64_t va, len; uint32_t w; } through[2]; uint32_t n_through;
     TrjittSimResult res;
@@ -2453,9 +2454,85 @@ static int fx_frame_tainted(FxSlicer *S, const TrjittSimFrameInfo *fi) {
     return t;
 }
 
+/* ---- the run as the certificate checker takes it ----------------------------------------------------------------- */
+
+static void fx_cert_words(FxSlicer *S, const uint64_t *w, uint32_t n) {
+    FxCertRun *c = &S->cert;
+    if (c->bad) return;
+    if (c->n_words + n > c->cap_words) {
+        const size_t cap = (c->n_words + n) * 2U + 4096U;
+        uint64_t *p = (uint64_t *)realloc(c->words, cap * 8U);
+        if (!p) { c->bad = 1U; return; }
+        c->words = p; c->cap_words = cap;
+    }
+    memcpy(c->words + c->n_words, w, (size_t)n * 8U);
+    c->n_words += n;
+}
+static void fx_cert_word(FxSlicer *S, uint64_t w) { fx_cert_words(S, &w, 1U); }
+
+/* Input bytes from offset `off`: the shared bytes at `at` of the tape's memory, or (`at` UINT64_MAX) what they are now. */
+static void fx_cert_span(FxSlicer *S, const FxFrame *F, uint64_t off, uint64_t len, uint64_t at) {
+    if (!len) return;
+    const uint64_t head[3] = { off, len, at };
+    fx_cert_words(S, head, 3U);
+    S->cert.n_spans++;
+    if (at != UINT64_MAX) return;
+    for (uint64_t i = 0ULL; i < len; i += 8ULL) {
+        uint8_t b[8] = { 0 };
+        uint64_t w;
+        fx_peek(F, FX_MM_INPUT + off + i, b, (len - i < 8ULL) ? len - i : 8ULL);
+        memcpy(&w, b, 8U);
+        fx_cert_word(S, w);
+    }
+}
+
+/* A frame as it is entered: registers, sizes, and where every byte of its input comes from. */
+static void fx_cert_enter(FxSlicer *S, const FxFrame *F, const TrjittSimFrameInfo *fi, const uint8_t *pm) {
+    FxCertRun *c = &S->cert;
+    const TrjittNativeCtx *x = fi->ctx;
+    if (fi->depth != 1U || !fi->program || !fi->elf_sha256 || c->n_frames == FX_CERT_FRAMES) { c->bad = 1U; return; }
+    memcpy(c->elf_sha256[c->n_frames], fi->elf_sha256, 32U);
+    c->prog[c->n_frames++] = fi->program;
+    const uint64_t end = fxg_has_ext(x) ? x->ext_regions_ptr[x->ext_regions_count - 1ULL].vm_addr + x->ext_regions_ptr[x->ext_regions_count - 1ULL].len
+                                        : FX_MM_INPUT + x->input_len;
+    fx_cert_words(S, x->regs, 11U);
+    const uint64_t head[4] = { (uint64_t)x->cu, x->stack_len, x->heap_len, end - FX_MM_INPUT };
+    fx_cert_words(S, head, 4U);
+    const size_t at_count = c->n_words;
+    c->n_spans = 0U;
+    fx_cert_word(S, 0ULL);
+    uint64_t pos = 0ULL;
+    #define UPTO(o) do { const uint64_t o_ = (o); if (o_ < pos) c->bad = 1U; else fx_cert_span(S, F, pos, o_ - pos, UINT64_MAX); pos = o_; } while (0)
+    #define FROM(len, at) do { const uint64_t l_ = (len); fx_cert_span(S, F, pos, l_, (at)); pos += l_; } while (0)
+    for (uint32_t i = 0U; i < fi->n_accts; i++) {
+        const TrjittSimFrameAcct *a = &fi->accts[i];
+        const uint32_t t = a->tx_index;
+        if (a->is_dup || fx_hot_lookup(S, S->tx->static_accounts[t]) < 0) continue;
+        const uint64_t h = a->hdr_va - FX_MM_INPUT;
+        if (S->sym && S->sym[t].key) { UPTO(h + 8ULL); FROM(32ULL, FX_AT(FX_SLOT_KEYS, 32U * t)); }
+        UPTO(h + 72ULL); FROM(8ULL, FX_AT(t, 0U));
+        UPTO(a->data_va - FX_MM_INPUT); FROM(a->entry_len, FX_AT(t, 8U));
+    }
+    for (uint32_t k = 0U; pm && k < fi->ix_len;) {
+        if (!pm[k]) { k++; continue; }
+        uint32_t m = 1U;
+        while (k + m < fi->ix_len && pm[k + m]) m++;
+        UPTO(fi->ix_data_va - FX_MM_INPUT + k); FROM(m, FX_AT(FX_SLOT_IX + fi->outer_ix_index, k));
+        k += m;
+    }
+    UPTO(end - FX_MM_INPUT);
+    #undef UPTO
+    #undef FROM
+    if (!c->bad) c->words[at_count] = c->n_spans;
+}
+static void fx_cert_leave(FxSlicer *S, const TrjittSimFrameInfo *fi) {
+    const uint64_t w[3] = { (uint64_t)fi->ctx->cu, fi->ctx->exit_code, fi->ctx->regs[0] };
+    fx_cert_words(S, w, 3U);
+}
+
 static int fx_hook_run(void *user, TrjittSimFrameInfo *fi) {
     FxSlicer *S = (FxSlicer *)user;
-    if (S->bail || (!fi->no_native && ((fx_debug & 32) || !fx_frame_tainted(S, fi)))) { S->native_frames++; S->pend_ix_any = 0U; return -1; }
+    if (S->bail || (!fi->no_native && ((fx_debug & 32) || !fx_frame_tainted(S, fi)))) { S->native_frames++; S->cert.bad = 1U; S->pend_ix_any = 0U; return -1; }
     FxFrame *F = fx_frame(S, fi->depth);
     if (!F) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); return -1; }
     S->cu_limit = fi->cu_limit;
@@ -2475,6 +2552,8 @@ static int fx_hook_run(void *user, TrjittSimFrameInfo *fi) {
     for (uint32_t i = 0U; i < fi->n_accts; i++) if (!fi->accts[i].is_dup) fx_lam_now(S, fi, i, &F->snap[i]);
     S->sliced_frames++;
 
+    if (S->keep) fx_cert_enter(S, F, fi, (fi->depth == 1U) ? fx_pmask(S, fi) : NULL);
+
     /* syscalls read the program's read-only data through the context, as under native code */
     TrjittNativeCtx *c = fi->ctx;
     uint8_t *const ro_ptr = c->rodata_ptr;
@@ -2490,6 +2569,7 @@ static int fx_hook_run(void *user, TrjittSimFrameInfo *fi) {
                 (unsigned long long)c->fault_vaddr, c->fault_len, c->syscall_id, (long long)c->cu);
     }
 
+    if (S->keep) fx_cert_leave(S, fi);
     if (fi->ctx->exit_code == TRJITT_HOST_EXIT_OK && fi->ctx->regs[0] == 0ULL) fx_lam_verify(S, F);
     fi->stack_dirty = F->stack_hi;
     fi->heap_dirty  = F->heap_hi;
@@ -2501,6 +2581,7 @@ static int fx_hook_run(void *user, TrjittSimFrameInfo *fi) {
 static void fx_hook_builtin(void *user, const TrjittSimFrameInfo *fi, int done, int ok) {
     FxSlicer *S = (FxSlicer *)user;
     if (S->bail) return;
+    S->cert.bad = 1U;
     FxFrame *F = fx_frame(S, fi->depth);
     if (!F) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); return; }
     if (!done) {
@@ -2628,6 +2709,7 @@ void fx_slicer_free(FxSlicer *S) {
     if (!S) return;
     if (S->w) trjitt_sim_worker_free(S->w);
     trjitt_sim_result_clear(&S->res);
+    free(S->cert.words);
     for (uint32_t i = 0U; i < TRJITT_SIM_MAX_TX_ACCOUNTS; i++) { sh_free(&S->acct[i].data); sh_free(&S->acct[i].lam); sh_free(&S->acct[i].key); free(S->acct[i].own); }
     for (uint32_t d = 0U; d <= TRJITT_SIM_MAX_CPI_DEPTH; d++) {
         if (!S->fr[d]) continue;
@@ -2768,6 +2850,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     S->n_guards = 0U; S->n_sinks = 0U; S->n_calls = 0U; S->n_sums = 0U; S->n_sum_pool = 0U;
     S->n_cand = 0U; S->cand_lo = 0U; S->n_live = 0U; S->bail = 0U; S->fee_done = 0U; S->cu_limit = 0ULL; S->skip_node = 0U; S->skip_rec = 0ULL; S->n_ro = 0U;
     S->pend_ix_any = 0U; S->pend_ix_len = 0U; S->ret_len = 0U; S->ret_any = 0U; S->n_win = 0U; S->n_through = 0U;
+    S->cert.n_words = 0U; S->cert.n_frames = 0U; S->cert.bad = 0U; S->cert.n_wins = 0U;
     S->insns = 0ULL; S->tainted = 0ULL; S->sliced_frames = 0ULL; S->native_frames = 0ULL; S->summarized = 0ULL;
     S->tx = tx;
     memset(S->memo, 0, 4096U * 4U);
@@ -2842,6 +2925,12 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     if (S->keep_rent && !S->bail && executed) fx_guard_rent(S, tx, res);
     fx_win_finish(S);
 
+    for (uint32_t w = 0U; w < S->n_win; w++) {
+        const FxWin *q = &S->win[w];
+        S->cert.win[S->cert.n_wins++] = (FxCertWin){ q->root ? S->nodes[q->root].val : 0ULL, S->nodes[q->range].val,
+                                                     FX_AT(q->acct, 8U + q->lo), FX_AT(q->acct, 8U + q->hi), q->wrote, q->root };
+    }
+    out->cert = &S->cert;
     out->bail = S->bail;
     out->err = res->err;
     out->units = res->units_consumed;

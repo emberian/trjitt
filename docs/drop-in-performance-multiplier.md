@@ -25,7 +25,7 @@ Where it does not help, or loses:
 
 - **Cold catch-up.** Over 16 slots with an empty cache the stock engines were faster than every preset, because compiling costs more than it saves. Compile ahead, or use `lazy` or `tiered`.
 - **Light transactions.** On a stream of token payments the best gain with eight workers was 6% in Agave and 4% in Firedancer, and some presets lost.
-- **Conflicts.** Slot `482,653,434` did not get faster with eight workers instead of one, with any compiler, because its transactions wait for each other. [Fission](symbolic-pool-fission.md) and [emberdancer](https://github.com/emberian/emberdancer) are about that.
+- **Conflicts.** Slot `482,653,434` did not get faster with eight workers instead of one, with any compiler, because its transactions wait for each other. [Split execution and dynamic trace synthesis](symbolic-pool-fission.md) and [emberdancer](https://github.com/emberian/emberdancer) are about that.
 - **Small GPU batches.** Below about 2,000 variations of a call eight CPU threads are faster than the GPU. At 16,384 Whirlpool swaps the GPU was `1.89×` as fast ([report](rdna2-elf-megakernel.md)); the newer [quote library](gpu-quote-library.md) is faster than that runner.
 
 ## 2. Which preset

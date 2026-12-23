@@ -1,188 +1,50 @@
-# Proof-producing sBPF decompilation
+# From deployed bytecode to theorems
 
-## Static lifting
+`trjitt-decompile` turns a deployed ELF file into Lean definitions, together with proofs that they do what the bytecode does. On top of that, [`Trjitt/Decompile`](../Trjitt/Decompile) has theorems about programs on mainnet: every way through SPL Token's `Transfer`, Token-2022 transfers with and without fees, a small vault. Nothing here trusts a decompiler. What it writes is checked against the reference interpreter, `Sbpf.runFuel`, instruction by instruction.
 
-Build the executable once and give it an ELF. The output is a Lean module.
-No transaction buffer or branch hints are needed.
+| Program | What is proved | For which inputs | Where |
+| :--- | :--- | :--- | :--- |
+| SPL Token `Transfer` | The outcome: success with both balances, or one of eight errors | Every three-account input of the stated layout, with at least 168 instructions and 268 units | [`TransferPaths`](../Trjitt/Decompile/TransferPaths.lean) |
+| SPL Token `TransferChecked` | Both balances, every other byte unchanged, exact units | Transfers by the owner, for any length of the owner's data but 355 | [`Checked`](../Trjitt/Decompile/Checked.lean) |
+| Token-2022 `TransferChecked`, no fee | The same, with exact steps and units | Accounts of 165 or 170 bytes; a mint with a permanent delegate | [`Token2022Static`](../Trjitt/Decompile/Token2022Static.lean) |
+| Token-2022 with a transfer fee | The fee, both balances and the amount withheld | One layout of the accounts, every amount and every rate up to 10,000 basis points; the scan for the extension on any layout | [`Token2022FullSpec`](../Trjitt/Decompile/Token2022FullSpec.lean) |
+| A vault of 56 instructions (sBPF v3) | Result, cost and writes, as a decision tree over the input | Every input, with at least 47 units | [`V3`](../Trjitt/Decompile/V3.lean) |
+
+These are statements about the bytecode under the reference semantics. That compiled code does the same is the subject of other theorems: [`ExportsProved.lean`](../Trjitt/ExportsProved.lean) says what the C interface returns for `Quick` and `Full` (`registries_export`) and what running it does on models of x86-64 and ARMv8-A (`image_x64`, `image_arm64`). Both kinds speak about `Sbpf.runFuel`, so they fit together.
+
+- [Lifting a program](#lifting-a-program)
+- [How a proof is put together](#how-a-proof-is-put-together): segments, loops, callees, functions, memory
+- [Symbolic execution](#symbolic-execution)
+- [SPL Token](#spl-token), [Token-2022](#token-2022), [transfer hooks](#transfer-hooks)
+- [From one path to synthesized traces](#from-one-path-to-synthesized-traces)
+- [Reproduce](#reproduce), [Limits](#limits)
+
+## Lifting a program
+
+Build the executable once and give it an ELF file. The output is a Lean module. No input buffer and no branch hints are needed.
 
 ```sh
 lake build trjitt-decompile
 .lake/build/bin/trjitt-decompile --lift corpus/mainnet/spl_token.so \
-  --entry 225 --max-blocks 16 --ns TokenDispatch --out /tmp/TokenDispatch.lean
-lake env lean /tmp/TokenDispatch.lean
+  --entry 225 --max-blocks 16 --ns TokenDispatch --out TokenDispatch.lean
+lake env lean TokenDispatch.lean
 ```
 
-[AutoLift](../Trjitt/Decompile/AutoLift.lean) accepts sBPF v0 through v3.
-PCs count eight-byte slots. The default entry is the ELF entry. An interior
-start splits the containing block. Omit `--out` for stdout, `--ns` for
-`Lifted`, or `--max-blocks` to emit the whole static closure. The coverage
-line on stderr compares the breadth-first selection with that closure.
-Instruction counts exclude LDDW high words. Slot counts include them and
-use the full text size as denominator.
+[`AutoLift`](../Trjitt/Decompile/AutoLift.lean) accepts sBPF v0 to v3. Program counters count slots of eight bytes. The default entry is that of the ELF file; an entry in the middle of a block splits it. Without `--out` the module goes to standard output, `--ns` names its namespace (`Lifted`), and without `--max-blocks` everything reachable is lifted. A line on standard error compares what was lifted with what is reachable.
 
-Static discovery follows both branch arms, direct callees and call return
-sites. It stops acyclic segments at joins, cyclic components, calls, syscalls
-and exits. Indirect callees have no guessed target. An unresolved landing,
-a destination outside the selection or a depleted visit bound transfers the
-actual VM to the caller's boundary predicate.
+The lifter follows both sides of every branch, direct callees and the places calls return to. It cuts the code into segments without cycles, which end at joins, loops, calls, system calls and exits. It guesses no target for an indirect call. Where it stops, because a target is unknown or lies outside the selection, the machine state is handed to the caller's proof.
 
-* `TokenDispatch.checkElf elf` constructs an `ImageCert elf` by loading and
-  verifying with `AgaveConfig.forElf`, then comparing each emitted word and
-  decoded instruction with the relocated program. Only selected code is
-  pinned. Off-path bytes and data can differ.
-* `block_225` computes a predicate from the entry state, a join continuation
-  `K` and a halt postcondition `Φ`. `arms_226` exposes the two conditional
-  obligations. `block_225_wp` proves a bounded `WPK`. `block_225_wpn`
-  adds the instruction bound for the continuation.
-* `segment_225_wp` composes the acyclic region. `entry_wp` executes the
-  entry block and up to `visits` more blocks, with a proof obligation
-  `∀ t, K t → WP c.prog sys Φ t` at the boundary. The caller can use
-  `WP.cut`, `WP.call` or `WP.loop_wf` there. CFG edges schedule work.
-  Soundness follows from the checked fetches and reference steps.
+The module contains, for the example above:
 
-## Certified programs and caller proofs
+- `TokenDispatch.checkElf elf` loads and verifies the file and compares each lifted instruction with the relocated program. Its result, `ImageCert elf`, is what the theorems ask for. Only the lifted code is pinned; other bytes may differ.
+- `block_225` computes a precondition from the state at the entry, a continuation `K` at the join and a condition `Φ` on halts. `block_225_wp` proves it, `block_225_wpn` adds the number of instructions, and `arms_226` shows the two sides of the branch as separate obligations.
+- `segment_225_wp` puts a segment together. `entry_wp` runs the entry block and up to `visits` more, and leaves the obligation `∀ t, K t → WP c.prog sys Φ t` where it stops. The rules `WP.cut`, `WP.call` and `WP.loop_wf` discharge such obligations.
 
-[TransferPaths](../Trjitt/Decompile/TransferPaths.lean) proves
-`Token.TransferCertificate.scenario` for every three-account tag-3 input
-satisfying [`Token.Input`](../Trjitt/Decompile/TransferSpec.lean), with at
-least 168 instructions and 268 CU. The result covers owner, delegate,
-multisig-shaped authority, zero-amount and native-account paths. VM exit
-is `.ok` even for a rejected instruction. Register zero carries the exact
-program error. The eight errors are invalid account data, incorrect
-program ID, missing signature, uninitialized account, insufficient funds,
-mint mismatch, owner mismatch and frozen account. The zero-amount delegate
-path can update the allowance before a program-owner rejection. The theorem
-describes that write. Token conservation additionally uses `Fits`.
+## How a proof is put together
 
-[V3](../Trjitt/Decompile/V3.lean) exports a closed certificate for a
-56-instruction vault. `v3Vault_elf_runFuel_all` covers every buffer length
-with at least 47 CU, including the first inaccessible load on truncated
-input. `v3Vault_wp` gives the caller a decision tree over initial bytes at
-sizes of 10,384 or more. The tree determines the exact result code, cost
-and writes. For `lean_proof_market.so`, `certifyMarket` pins the entry and
-selected continuations. `market_short_runFuel` proves the zero-account,
-empty-instruction rejection. `market_clock_wp` follows the static Clock
-syscall at PC 30 through the load of the timestamp into r7 at PC 34.
+**Segments.** `Trjitt.Decompile.decompile elf` gives a program as a dependent value `Image elf`. [`Residual`](../Trjitt/Decompile/Residual.lean) specializes the interpreter's step to each instruction, and [`Components`](../Trjitt/Decompile/Components.lean) composes the steps and finds the loops with Tarjan's algorithm. Three measures are kept apart: instructions, visits of a loop, and compute units.
 
-[HigherOrderCF](../Trjitt/Decompile/HigherOrderCF.lean) distinguishes exact
-termination from a caller running out of instruction fuel. `run_wp` gives
-the continuation an extended symbolic world with the accumulated path
-conditions. `plan_sound_wp` handles linked symbolic segments.
-[TlvAlgebra.kyc_extensions_wp](../Trjitt/Decompile/TlvAlgebra.lean) carries
-a disjoint spatial frame through the certified permanent-delegate transfer.
-It preserves the mint's exact default-state and delegate records and allows
-the caller to fold them in either order.
-
-## Reproduce
-
-```sh
-lake build Trjitt.Decompile.Witness Trjitt.Decompile.Tlv Trjitt.Decompile.Hook
-lake exe trjitt-decompile --check
-.lake/build/bin/trjitt-decompile --emit > TransferReplay.lean
-lake env lean TransferReplay.lean
-```
-
-The first command needs no corpus. The explicit `--check` also invokes
-`--lift` and runs `lake env lean` on generated files for all four versions.
-It needs `lean_proof_market.so` alongside the token images. The default
-regression checks both `spl_token.so` and `spl_token_2022.so` in `corpus/mainnet`
-against [the manifest](../corpus/mainnet.sha256), regenerates
-[Transfer.lean](../Trjitt/Decompile/Transfer.lean) and
-[Checked.lean](../Trjitt/Decompile/Checked.lean) byte for byte, and runs
-the reference comparisons. `--emit-checked` prints the second module. ELF acceptance and file identity are executable
-checks. Lean checks the proofs given the loader and verifier equations.
-The legacy theorem applies to any verified image with the same entry and
-required relocated words. Off-path bytes may differ.
-
-## Legacy Transfer
-
-In `Trjitt.Decompile.SplToken`, `certify elf` checks `parseElf`, v0, entry
-225, `verifyProgram` and the 76 executed words. [Fetch](../Trjitt/Decompile/Fetch.lean)
-proves nonzero opcodes cannot be skipped LDDW high slots. The elaborator
-checks the decoder at each original PC. It composes exact reference edges,
-dropping the branch condition when both successors are identical.
-
-```lean
-theorem Certificate.scenario {elf b : ByteArray} (c : Certificate elf)
-    (h : transferGuard b)
-    (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 76 ≤ cu.toInt) :
-    let vm := scenarioVm c.image c.prog b cu
-    runFuel c.prog sys (fuel + 76) vm =
-      .halt .ok ((transfer b 0x200001000).vm vm (cu - 76))
-```
-
-[OwnerInput.guard](../Trjitt/Decompile/Owner.lean) suffices for the guard.
-The binary requires two 165-byte token accounts. The owner data length is
-symbolic, with 355 taking a separate dispatch. [Layout.after_eq](../Trjitt/Decompile/Layout.lean)
-connects the mask-and-add addressing to the cursor calculation shared by
-both serializer passes. The argument starts one byte after the derived tag.
-`OwnerInput.balances` gives the two generated writes at the derived offsets.
-[Witness](../Trjitt/Decompile/Witness.lean) proves closed guard instances
-for owner lengths 0 and 9 and both polarities of a zero-displacement jump.
-
-The exit is PC 3798 with r0 zero, independent of the syscall handler.
-`Certificate.effects` proves debit, credit, equal sum and the disjoint
-[view](../Trjitt/Decompile/Memory.lean) frame. Natural-number credit
-requires `Fits` because the machine adds modulo 2⁶⁴. The three accounts
-exclude the mint. `transfer_supply` only frames an eight-byte word at a
-disjoint mint + 36. The strict verifier defaults to gaps off.
-`Certificate.runWithConfig` includes gapped stacks, with stack base plus
-twice the physical size below or equal to the input base.
-
-## Legacy TransferChecked
-
-Mainnet transfers through the pinned SPL Token program use TransferChecked
-(tag 12): source, mint, destination and owner, then the amount and the
-mint's decimals. `#decompile transferChecked` lifts the owner path in 105
-instructions from four segments: 225 to 303 (account checks and
-dispatch), 5204 to 5216 (owner key, then the jump past the 355-byte
-multisig dispatch), 5443 to 5454 (signer, positive amount, both balance
-stores and the is-native check) and the exit at 3798.
-
-The path reads the mint's key, decimals (data + 44) and initialized flag
-(data + 45), and compares the key with the mint of both token accounts and
-the decimals with the last instruction byte. It never writes the mint. It
-writes the two balance words and one stack slot: at 279 it stores the
-source balance to `sp - 2080` and reloads it at 5446. Eight-byte stack
-accesses at a fixed displacement from `sp` are spills in the
-[generator](../Trjitt/Decompile/Generate.lean): `StackPath` threads the
-list of spills, a reload must read the latest spill to its slot, and the
-result is a `StackReturns` that holds for every frame whose stack holds
-the slots in its first frame and ends in that frame with the spills
-applied (`pokes`).
-
-```lean
-theorem CheckedCertificate.scenario (c : CheckedCertificate elf)
-    (h : transferCheckedGuard b)
-    (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 105 ≤ cu.toInt)
-    (r2 : UInt64 := 0) :
-    let vm := scenarioVm c.image c.prog b cu r2
-    runFuel c.prog sys (fuel + 105) vm =
-      .halt .ok ((transferChecked b 0x200001000 r2).vm
-        (pokes vm 0x200001000 (transferCheckedSpills b 0x200001000 r2)) (cu - 105))
-```
-
-[CheckedInput.guard](../Trjitt/Decompile/CheckedInput.lean) suffices for
-the guard. It requires four first references with lengths 165, 82, 165
-and any owner length but 355, tag 12, an initialized source, destination
-and mint, equal mint keys, the decimals byte equal to the mint's, the
-owner key, a signer, no delegate tag, no is-native tag, a positive amount
-and the funds. `CheckedInput.balances` gives the two writes at the derived
-offsets, `transferChecked_untouched` the byte frame and
-`transferChecked_conserves` the balance equations. `CheckedWitness.guards`
-proves closed instances for owner lengths 0 and 9. A self-transfer
-serializes the destination as a duplicate reference and leaves this path.
-
-## Branches and loops
-
-`Trjitt.Decompile.decompile elf` returns a dependent `Image elf`.
-[Residual](../Trjitt/Decompile/Residual.lean) specializes the reference
-instruction body before execution. [Components](../Trjitt/Decompile/Components.lean)
-composes block suffixes and runs Tarjan's algorithm on the verifier's
-intraprocedural CFG. Each cyclic SCC gets its own closure over
-`Segment.iterate`. Joins select shared continuations. Calls may enter
-helper blocks until the call depth returns. Instruction fuel, recursion
-visits and signed CU are distinct.
+**Loops.** Each loop is iterated as a whole, and iterating agrees with the interpreter for every number of visits, also if it leaves early:
 
 ```lean
 theorem iterate_sound (inside : VmState → Bool) (body : Segment p) (sys : SyscallHandler)
@@ -190,133 +52,21 @@ theorem iterate_sound (inside : VmState → Bool) (body : Segment p) (sys : Sysc
     (iterate inside body.run sys stop n fuel s).resume p sys = runFuel p sys fuel s
 ```
 
-Induction on visits proves this continuation equation even for early exits.
-It does not guarantee progress. A segment may return unused fuel and a VM.
-[Checkpoints](../Trjitt/Decompile/Checkpoints.lean) require actual arrival
-at each requested PC and a final halt. The pinned Token-2022 image has 296
-cyclic SCCs. The destination scan at 3681 reached 3722 in 37 steps for a
-first-record hit and 91 with a preceding ImmutableOwner record. The latter
-includes the back edge. [Found.sound](../Trjitt/Decompile/Tlv.lean) links
-the returned pointer to the inductive first-record specification and the
-remaining reference execution.
+This does not say that a loop makes progress. [`Checkpoints`](../Trjitt/Decompile/Checkpoints.lean) asks for that where it is needed: that a run arrives at each named place and halts at the end. The pinned Token-2022 file has 296 loops.
 
-## Token-2022 TransferChecked
+**Fuel.** [`HigherOrderCF`](../Trjitt/Decompile/HigherOrderCF.lean) keeps apart a program that ends and a proof that ran out of instructions. `run_wp` gives a continuation the symbolic state with the conditions collected on the way, and `plan_sound_wp` links segments.
 
-In `Trjitt.Decompile.Token2022`, `execute c b sys cu n` means
-`runFuel c.prog sys n (scenarioVm c.loaded c.prog b cu)`.
+**System calls and callees.** A system call or a called program is the `SyscallHandler` parameter of the semantics. [`Contract`](../Trjitt/Decompile/Contract.lean) states what one call may do: `Meets sys hash pre eff ok` says that from every state that satisfies `pre` the outcome differs only within `eff`, that is, in the bytes of a footprint per region, in `r0` and the return data if `eff` allows it, and in a meter that never rises. The program counter, frames, layout and the other registers stay. The built-in handler (`solanaBuiltinSyscallHandler c`, for every configuration `c`) meets exact contracts for `sol_log_`, `sol_memset_`, `sol_memcpy_`, `sol_memmove_` and `sol_memcmp_`: the bytes written, `r0 = 0` and the charge. `CpiContract sys hash W` covers any called program that writes inside `W`. The built-in handler refuses both invoke calls without effects.
 
-```lean
-theorem plain_sound (c : Image elf) (b : ByteArray) (sys : SyscallHandler)
-    (cu : Int64) (n : Nat) (h : (plain c b sys cu n).toOption.isSome = true) :
-    Effect b (credited b 0) 0 (execute c b sys cu n)
+**Functions.** A [`Summary`](../Trjitt/Decompile/Summary.lean) of an internal function is one statement about every state at its entry: if `pre` holds and the meter covers `bound` instructions, the function returns within the bound to the frame it was called from, with `r6` to `r10` restored, and `post` relates the two states. It assumes nothing else about the caller. `Summary.call` applies it at a call. An example is [`Multi3`](../Trjitt/Decompile/Multi3.lean), the 128-bit multiplication of compiler-builtins, 44 slots that Token-2022 calls from 30 places. `Multi3.summary` holds for every program with those slots and every handler, and `low_high` says that the two result words are the low 128 bits of the product. It does not replace the execution check of the wide product in the fee proof yet.
 
-theorem withFee_sound (c : Image elf) (b : ByteArray) (sys : SyscallHandler)
-    (cu : Int64) (n : Nat) (epoch : UInt64)
-    (h : (withFee c b sys cu n epoch).toOption.isSome = true) :
-    WithFeeEffect b epoch (execute c b sys cu n)
-```
-
-Both results identify the serialized mint and signing owner keys, tag 12,
-successful exit, zero r0 and the entire final input. The deserializer stamps
-four original lengths. The generated [updates](../Trjitt/Decompile/Settlement.lean)
-then debit the source by the request and credit the destination by the
-request less the fee. Their sum plus the fee equals the original sum. The
-supplied mint's supply word is unchanged.
-
-For the exact generated accounting formula, see
-[`settle_correct`](../Trjitt/Decompile/Accounting.lean). It proves the
-balance equations from bounds and matching pre-state fields for arbitrary
-buffers. `stamp_inputs` proves that stamping preserves those fields.
-
-The [fee case](../Trjitt/Decompile/Fee.lean) also increases the first
-destination TransferFeeAmount by exactly
-`min(maximum, (amount * basisPoints + 9999) / 10000)` using natural division.
-The checker validates the live epoch and selected schedule, wide product,
-rounding numerator, quotient inequalities, cap branch and TLV pointer.
-These are execution checks at the arithmetic helper boundaries. The proof
-does not establish the helpers for all possible arguments. The current
-path requires a leading TransferFeeConfig and a positive fee. The tests
-exercise both rounding and the maximum.
-
-`#derive_update` generates the functions and proof-producing transformers
-from relocated words plus live read and store annotations. The surrounding
-checks require exact input frames across setup, lookup and cleanup. The
-two success theorems do not prove that every well-formed input passes.
-
-## Callee contracts
-
-A syscall or CPI callee is the `SyscallHandler` parameter of the reference
-semantics. [Contract](../Trjitt/Decompile/Contract.lean) states what a
-callee may do in one invocation. `Meets sys hash pre eff ok` says that for
-every state satisfying `pre`, the outcome, continuing or halting, differs
-from the input only within `eff`: the physical bytes of a per-region
-footprint, `r0` when `eff.result` holds, the return data when
-`eff.returns` holds, and a CU meter that never increases. The PC, frames,
-fault fields, read-only data, layout and the other registers are fixed.
-`ok` constrains a continuing result further. `run_syscall` reduces the
-syscall instruction to one handler call. `solanaBuiltinSyscallHandler c`,
-for every syscall configuration `c` (the program's `AgaveConfig`, whether
-pointers are alignment-checked, the input buffer's host address modulo 16),
-meets exact contracts for `sol_log_`, `sol_memset_`, `sol_memcpy_`,
-`sol_memmove_` and `sol_memcmp_` with the written bytes, `r0 = 0` and the
-CU charge. `CpiContract sys hash W` covers an arbitrary CPI callee writing
-inside `W`. The built-in handler aborts both invoke entry points without
-effects, so it meets every CPI contract and never continues.
-
-## Function summaries
-
-A [Summary](../Trjitt/Decompile/Summary.lean) of an internal function is
-one statement about every state at its entry inside some call: if `pre`
-holds and the meter can pay for `bound` instructions, the callee returns
-within the bound to the frame it was entered with (frames popped, r6 to
-r10 restored from it) and `post` relates the entry and return states.
-Nothing about the caller's frames, registers or memory is assumed beyond
-`pre`. `Summary.call` is the call rule: at `callImm S.entry` with a
-decoded target and room for one more frame, the caller continues at the
-next PC with its own frames and r6 to r10 after at most `bound + 1`
-instructions. Callee proofs use step lemmas on the entry state with a
-given PC, charge, register record and memory, so they never inspect the
-caller's frames; `Runs` threads store results and loaded words through a
-straight-line proof.
-
-The memory half of the frame rule is
-[MemFrame.load_store_apart](../Trjitt/Decompile/MemFrame.lean): after a
-successful store, a load whose virtual byte range is apart from the store's
-returns what it returned before, for every `AgaveConfig`, including v0
-stacks with frame gaps (apart virtual ranges in different frames map to
-apart physical frames). Extended regions must be absent. `Writable` says a
-store lands in a writable region; stores keep it and the layout.
-
-[Multi3](../Trjitt/Decompile/Multi3.lean) summarizes compiler-builtins
-`__multi3(ret, a_lo, a_hi, b_lo, b_hi)`, the 44 slots at PC 66264 of the
-pinned Token-2022 image, called from 30 sites including the transfer fee
-multiply at 46376. `Multi3.summary` holds for every program whose text
-decodes to those slots and every syscall handler. Its precondition asks
-that the two spill slots below the callee's frame pointer and the 16
-result bytes be writable, apart from each other and free of address
-wrap-around. Its postcondition gives the low and high words at `ret`, the
-returned registers, an unchanged value for every load apart from the
-result and the spill slots, and the layout. `low_high` proves the two
-words are the low 128 bits of `(a_hi:a_lo) * (b_hi:b_lo)`.
-`Multi3.certify` checks the slots and all 30 call sites in an ELF, and
-`Certificate.call` applies the one summary at any of them; the regression
-requires the certificate on the pinned image. The summary does not yet
-replace the wide-product execution check in the fee path, which needs the
-fee path's caller state at 46376.
+**Memory.** [`MemFrame.load_store_apart`](../Trjitt/Decompile/MemFrame.lean): after a store, a load from addresses that the store did not touch returns what it did before, for every configuration, stacks with gaps between frames included. It asks that no further regions are mapped.
 
 ## Symbolic execution
 
-[SymExec](../Trjitt/Decompile/SymExec.lean) is a total function `Sym.run`
-over symbolic states: registers and memory contents are expressions over
-the serialized input bytes, while PCs, call frames and every address stay
-concrete. A branch whose condition does not fold follows a hint (or an
-oracle input) and records the condition it assumed. The run rejects unresolved addresses and indirect
-targets, syscalls outside the context's supported keys and charges past
-its compute budget. Instruction loads and stores dispatch as
-`loadWithCfg` and `storeWithCfg`, including v0 stack frame gaps.
+[`SymExec`](../Trjitt/Decompile/SymExec.lean) is an executor as a total function, `Sym.run`. Registers and memory hold expressions over the bytes of the input; program counters, frames and every address stay concrete. A branch that is not decided follows a hint and records the condition it assumed. The run refuses addresses and indirect targets it cannot resolve, system calls it does not know, and charges beyond its budget.
 
-[SymStep](../Trjitt/Decompile/SymStep.lean) proves it once for every
-program:
+[`SymStep`](../Trjitt/Decompile/SymStep.lean) proves it once, for every program:
 
 ```lean
 theorem run_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk cx.cfg sys)
@@ -330,32 +80,45 @@ theorem run_sound (ha : Agrees cx p) (hv : ρ.ver = cx.ver) (hsys : SysOk cx.cfg
           | .exit _ => .halt .ok s')
 ```
 
-`Rel` relates the PC, registers, saved frames, the compute units (initial
-budget less the charged units), every stack, heap and input byte (as the
-evaluation of its symbolic cell under `ρ`) and the read-only bytes the
-context names. `Agrees` says each instruction the context lists is the one
-the verified program fetches. `SysOk cfg sys` asks that the copy and log
-syscalls continue and meet `Contract.CopyOk` (with its frame) or
-`Contract.LogOk` whenever the reference preconditions hold, slices
-translated under `cfg`; `sys_ok_builtin c` proves this for
-`solanaBuiltinSyscallHandler c` with `cfg = c.vm`.
+`Rel` ties the symbolic state to a machine state under an assignment `ρ` of the unknown bytes: program counter, registers, frames, units, and every byte of stack, heap and input. `Agrees` says that the instructions are those of the verified program, `SysOk` that copies and logs keep their contracts, which `sys_ok_builtin` proves for the built-in handler. Nothing about the hints is trusted: conditions that do not hold are premises that fail.
 
-`trjitt-decompile --sym` measures a run on the pinned Token-2022 image
-with the example TransferChecked input, concrete and with the three amounts
-symbolic.
+## SPL Token
 
-### Universal static-precondition Token-2022 `TransferChecked`
+`TransferPaths` covers `Transfer` (tag 3) as a whole: transfers by the owner or a delegate, authorities shaped like a multisig, amounts of zero and native accounts. `Token.TransferCertificate.scenario` says which outcome each input has. The program ends with `ok` even when it rejects an instruction, and `r0` then holds the error: invalid account data, incorrect program, missing signature, uninitialized account, insufficient funds, mint mismatch, owner mismatch or frozen account. One detail the theorem shows: a delegate's transfer of zero can change the allowance before the program rejects the account's owner.
 
-[Token2022Cert](../Trjitt/Decompile/Token2022Cert.lean) discharges `Agrees`
-and initial `Rel` against `AgaveConfig.forElf` (`version = .v0`, entry
-`39404`, `enableStackFrameGaps = true`) for any ELF passing
-`Token2022Static.certify`, and links two `SymPlan` segment instances cut at
-the balance-settlement PC `31775` via `Sym.absStC_same` (`checkPlan2_sound`).
-[Token2022AtaPaths](../Trjitt/Decompile/Token2022AtaPaths.lean) and
-[Token2022KycPaths](../Trjitt/Decompile/Token2022KycPaths.lean) kernel-check
-the symbolic runs, and [Token2022Static](../Trjitt/Decompile/Token2022Static.lean)
-restates the recorded conditions over decoded `Token.Meta` and
-`Token.Account` fields:
+The transfer by the owner also has a direct statement, of 76 instructions:
+
+```lean
+theorem Certificate.scenario {elf b : ByteArray} (c : Certificate elf)
+    (h : transferGuard b)
+    (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 76 ≤ cu.toInt) :
+    let vm := scenarioVm c.image c.prog b cu
+    runFuel c.prog sys (fuel + 76) vm =
+      .halt .ok ((transfer b 0x200001000).vm vm (cu - 76))
+```
+
+[`OwnerInput.guard`](../Trjitt/Decompile/Owner.lean) gives the premise in terms of accounts. The token accounts have 165 bytes; the length of the owner's data is symbolic, except that 355 takes the way for multisigs. `Certificate.effects` has the debit, the credit, the equal sum and that no other byte of the input changes. Equal sums over natural numbers need `Fits`, because the machine adds modulo 2⁶⁴.
+
+`TransferChecked` (tag 12) is what mainnet transfers use. It names the mint too, and the program compares the mint's address and its decimals. The proof follows 105 instructions in four segments:
+
+```lean
+theorem CheckedCertificate.scenario (c : CheckedCertificate elf)
+    (h : transferCheckedGuard b)
+    (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 105 ≤ cu.toInt)
+    (r2 : UInt64 := 0) :
+    let vm := scenarioVm c.image c.prog b cu r2
+    runFuel c.prog sys (fuel + 105) vm =
+      .halt .ok ((transferChecked b 0x200001000 r2).vm
+        (pokes vm 0x200001000 (transferCheckedSpills b 0x200001000 r2)) (cu - 105))
+```
+
+It writes the two balances and one stack slot, which `pokes` accounts for, and never the mint. [`CheckedInput.guard`](../Trjitt/Decompile/CheckedInput.lean) gives the premise: four different accounts of the right lengths, initialized and of one mint, equal decimals, the owner's signature, no delegate, no native account, a positive amount and enough funds. `CheckedInput.balances`, `transferChecked_untouched` and `transferChecked_conserves` have the effects. A transfer to oneself is written differently in the input and takes another way.
+
+Closed examples ([`Witness`](../Trjitt/Decompile/Witness.lean), `CheckedWitness`) show that the premises can be met.
+
+## Token-2022
+
+**Without a fee.** [`Token2022Cert`](../Trjitt/Decompile/Token2022Cert.lean) connects two symbolic runs at the place where the balances are written, for any file that `Token2022Static.certify` accepts. The recorded conditions are restated as facts about decoded mints and accounts:
 
 ```lean
 theorem Token2022Cert.transferChecked_ata170 {elf b : ByteArray} (c : Token2022Cert elf)
@@ -371,69 +134,58 @@ theorem Token2022Cert.transferChecked_ata170 {elf b : ByteArray} (c : Token2022C
       out.mem.input.data = Token2022.credited b 0
 ```
 
-* `transferChecked_plain165` (`StaticPlain165 b := Ata170Pre false false b`,
-  `1651 + fuel` steps, `1791` CU) covers base 165-byte Token-2022 accounts
-  with an 82-byte mint.
-* `transferChecked_ata170_both` (`StaticAta170 b := Ata170Pre true true b`,
-  `1891 + fuel` steps, `2031` CU) and `transferChecked_ata170` (`1771 + fuel`
-  steps / `1911` CU when one endpoint is 170 bytes) cover mainnet 170-byte
-  `ImmutableOwner` associated token accounts (`AccountType::Account = 2` at
-  `+165` and `ExtensionType::ImmutableOwner = 7`, length `0`, at `+166..170`).
-* `transferChecked_kyc_ata170` and `transferChecked_kyc_permanent_delegate`
-  (`KycAta170Pre byPermDelegate b`, `2871 + fuel` steps / `3011` CU for
-  `byPermDelegate = true`, `2863 + fuel` steps / `3003` CU for `false`) cover
-  a 207-byte extended mint carrying `DefaultAccountState` (tag `6`, length
-  `1`) and `PermanentDelegate` (tag `12`, length `32`) paired with two
-  170-byte `ImmutableOwner` ATAs, proving on the relocated bytecode that the
-  mint's permanent delegate transfers tokens out of `src` without the account
-  owner's signature.
-* `credited_untouched` proves the full byte frame outside the four 4-byte
-  original-length header stamps and two 8-byte balance words, and
-  `Token2022Static.Witnesses` provides closed pure-kernel witnesses for every
-  precondition (checked against `corpus/mainnet/spl_token_2022.so` in
-  `trjitt-decompile --check`).
+| Theorem | Accounts | Instructions | Units |
+| :--- | :--- | ---: | ---: |
+| `transferChecked_plain165` | Two accounts of 165 bytes | 1,651 | 1,791 |
+| `transferChecked_ata170` | One of them with 170 bytes (`ImmutableOwner`) | 1,771 | 1,911 |
+| `transferChecked_ata170_both` | Both with 170 bytes, as mainnet's associated accounts are | 1,891 | 2,031 |
+| `transferChecked_kyc_ata170`, by the owner | A mint of 207 bytes with a default state and a permanent delegate | 2,863 | 3,003 |
+| `transferChecked_kyc_permanent_delegate` | The same mint, by its permanent delegate | 2,871 | 3,011 |
 
-An unbounded TLV scan over an arbitrary extension list still needs a symbolic
-cursor loop rule through `iterate_sound`.
-The syscall slice functions (`resolveReadSlice`, `blitGuestSliceFrom`,
-`Contract.locate`, the executor's `readRegion` and `writeRegion`) translate
-a stack slice by `MemRegion.sliceOffset`, the runtime's rule: on a gapped
-stack a slice starting in a gap faults and any other is the contiguous
-physical range after squeezing out the gaps below it. Instruction loads
-and stores (`offsetOfGapped`) also fault when an access runs past the end
-of its frame; the runtime (`solana-sbpf` `vm_to_host_buffer`, Firedancer
-`fd_vm_mem_haddr`) does not, so the two agree on accesses within a frame.
+The last row says of the deployed bytecode that a mint's permanent delegate can move tokens out of an account without its owner's signature. `credited_untouched` says that nothing else in the input changes, apart from four length stamps that the program's entry code writes. `Token2022Static.Witnesses` has an example for each premise. [`TlvAlgebra.kyc_extensions_wp`](../Trjitt/Decompile/TlvAlgebra.lean) carries facts about unrelated memory through the delegate's transfer.
 
-## Transfer hooks and limits
+**With a fee.** `Token2022FullSpec.withFee` proves the transfer from the entry of the program to its end on one layout of the accounts, with at least 3,500 units, and `fee_domain` constructs an input for every valid schedule and amount. The fee is `min(maximum, (amount * basisPoints + 9999) / 10000)`; the destination's withheld amount rises by it, and what the destination receives plus the fee is what the source loses. For other layouts, `findTransferFeeAmount` is about the scan over the destination's extensions, any number of them ([`TokenLoop`](../Trjitt/Decompile/TokenLoop.lean)), and `checkPayment` certifies a single payment.
 
-[Hook.pending](../Trjitt/Decompile/Hook.lean) checks a zero-fee TransferChecked
-prefix through the Rust CPI at PC 44340. `Site.invoke_eq` specifies
-continuation with remaining fuel or abort at the call PC. `Pending.protected`
-holds for every handler meeting `CpiContract sys invokeRust W`: the callee
-may change any byte of `W`, return data and its program ID, set r0 and
-spend CU. W must include all writable aliases. The two balances and the
-supply survive the call, on both outcomes, only if `W` misses all 24 bytes.
-A permitted overlap gives no such guarantee. The two outcomes
-resume at the returned VM or halt with PC reset to the call site. No CPI privilege
-check, rollback or subsequent write-back is inferred. With real PDA derivation
-in `solanaBuiltinSyscallHandler`, the built-in handler derives the extra-account
-meta list PDA and aborts directly at the CPI site (`PC 44340`); the regression
-checks both the real PDA derivation and a stubbed address lookup across
-continuing and aborting CPI outcomes. Its CPI entry is proved to meet
-the CPI contract with an empty footprint, so `Pending.protected` applies.
+The older theorems `plain_sound` and `withFee_sound` ([`Settlement`](../Trjitt/Decompile/Settlement.lean), [`Fee`](../Trjitt/Decompile/Fee.lean)) have the effects of a run as conclusion and the success of an executable check as premise. `settle_correct` ([`Accounting`](../Trjitt/Decompile/Accounting.lean)) proves the balance equations for arbitrary buffers.
 
-[StepIndexedCpi](../Trjitt/Decompile/StepIndexedCpi.lean) uses the CU
-charge before invocation to justify a strictly smaller index at reentry.
-`foreign_ownership_wall` requires a CPI footprint contract, monotone
-credits and a world invariant stable under those writes.
-`hook_pending_balances` carries the three protected words to the final
-outcome given callee and residual-program safety. The executable
-`reentrant_depth2_witness` uses a separate modeled program with a CPI at
-the same PC. Three invocations move balances from 600/400 to 570/430 and
-preserve the private sentinel. It does not assert that the deployed runtime
-permits arbitrary reentry.
+## Other programs
 
-Use `--emit ELF INPUT` for straight-line v0 paths with a serialized input.
-For new static proofs, start with `--lift` and supply the domain invariants,
-callee specifications and loop variants at the boundaries. Runtime account
-authentication, transaction rollback and ledger commit remain separate.
+[`V3`](../Trjitt/Decompile/V3.lean) has the vault of the first table: `v3Vault_elf_runFuel_all` covers every length of the input, a truncated one that faults at its first load included, and `v3Vault_wp` gives a caller the decision tree. For `lean_proof_market.so`, `market_short_runFuel` proves that an instruction without accounts and data is rejected, and `market_clock_wp` follows a static system call for the clock up to the load of the timestamp.
+
+## Transfer hooks
+
+[`Hook.pending`](../Trjitt/Decompile/Hook.lean) follows a transfer without a fee up to the call of the hook program. `Site.invoke_eq` says how it goes on: with the remaining instructions, or with an abort at the call. `Pending.protected`: for every handler that meets `CpiContract sys invokeRust W`, both balances and the supply survive the call if `W` misses their 24 bytes. If `W` contains one of them there is no such promise, and `W` has to include every address under which the callee can write.
+
+[`StepIndexedCpi`](../Trjitt/Decompile/StepIndexedCpi.lean) treats programs that are entered again from inside a call. The units charged before a call make a smaller index for what happens in it. `foreign_ownership_wall` needs a footprint for the callee, a meter that only falls, and an invariant that such writes preserve; `hook_pending_balances` carries the three words to the end. `reentrant_depth2_witness` runs a separate modelled program through three nested calls. It does not say that Solana's runtime allows arbitrary reentry.
+
+## From one path to synthesized traces
+
+The theorems above are about one program and were written by hand, with the symbolic executor's help. The same idea, a run followed symbolically and conditions that say when it holds, also works without anybody writing a statement. Then it is a way to execute transactions. Three checkers in this directory do that. For each, Lean proves once that whatever the checker accepts is right, and what it accepts is made by code that nobody trusts.
+
+| Checker | What it accepts | What acceptance means |
+| :--- | :--- | :--- |
+| `certifyFissionTape` (`FissionTape*.lean`) | A synthesized trace: one way through a whole transaction, with the calls between its programs | `certifyFissionTape_sound`: where its guards hold, the transaction ends with the accounts and units that the trace gives |
+| `keep` (`TapeKeep.lean`) | The same for a program that calls no other, and sBPF code for it | `kept_sound`: so does the code, which the proved compiler translates |
+| `certifyKind`, `codeOk` (`Kind*.lean`) | A merged trace graph, with loops and shared functions, and sBPF code for it | `certifyKind_sound`, `code_sound`; `undo_sound` takes the accounts back if the code gives up |
+
+A trace recorded from one user's transaction holds for others: addresses are derived again when it runs (`derived_spec`), and it holds for every budget that covers it (`certifyFissionTape_budget`). [Split execution and dynamic trace synthesis](symbolic-pool-fission.md) has the whole picture and the measurements.
+
+## Reproduce
+
+```sh
+lake build Trjitt.Decompile.Witness Trjitt.Decompile.Tlv Trjitt.Decompile.Hook
+lake exe trjitt-decompile --check
+.lake/build/bin/trjitt-decompile --emit > TransferReplay.lean
+lake env lean TransferReplay.lean
+```
+
+The first command needs no program files. `--check` compares `spl_token.so` and `spl_token_2022.so` in `corpus/mainnet` with [the manifest](../corpus/mainnet.sha256), generates [`Transfer.lean`](../Trjitt/Decompile/Transfer.lean) and [`Checked.lean`](../Trjitt/Decompile/Checked.lean) again and compares them byte for byte, runs the comparisons with the interpreter, and runs `--lift` with `lake env lean` for all four versions. It also needs `lean_proof_market.so`. `--emit ELF INPUT` writes a module for a straight run of a v0 program on a given input, `--emit-checked` prints the second module, and `--sym` measures the symbolic executor on Token-2022.
+
+For a proof about another program, start with `--lift`, and supply invariants, contracts of callees and loop variants where it stops.
+
+## Limits
+
+- That a file is accepted and is the pinned one is checked by running code. Lean checks the proofs, given that result.
+- The statements are about one program on one input buffer. Who may sign for what, rolling a transaction back and writing accounts to the ledger are the runtime's work. No privilege check of a call between programs is inferred.
+- A stack slice for a system call follows the runtime's rule on stacks with gaps. Loads and stores also fault when they cross the end of a frame. The runtime does not do that, so the two agree on accesses within a frame.
+- The fee theorems from entry to exit hold for one layout of the accounts.

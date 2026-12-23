@@ -1,40 +1,66 @@
-# Split execution of transactions that contend on one pool
+# Split execution and dynamic trace synthesis
 
-When every transaction of a batch swaps on the same pool, executing them is one long critical section: each reads the reserves the one before it wrote. `sim/pool_fission.h` records, for each kind of transaction, how its outcome depends on the shared accounts' bytes, checks in parallel which transactions the record fits, and replays only the dependence in order.
+A swap executes tens of thousands of instructions, and nearly all of them are the same from one swap to the next. This page describes two ways in which `trjitt` uses that. Both record how a transaction ran, as a function of what may differ next time.
 
-On 65,536 real PumpSwap buys and sells on one mainnet pool, **each from a user of its own, it executes 859,616 swaps per second on 16 virtual CPUs of a shared server, 74 times the in-order execution on one of them**, and 326,243 per second on one. Every transaction's status, failing instruction, custom error code, compute units and fee, and every byte of every account, equal the in-order execution. The part that has to run in order takes about 60 ns per swap instead of 85 µs. [What it costs](#what-it-costs) has all the numbers.
+- **Split execution** is for one batch of transactions that write the same account. What a transaction needs of the contended account is worked out in parallel, and only that is replayed in order.
+- **Dynamic trace synthesis** is for transactions that return block after block, a few at a time. The recording becomes straight code, a *synthesized trace*, which later transactions of other users run on. A trace is used only if a checker written and proved in Lean accepts it. **Merged trace graphs** extend this to programs whose traces rarely repeat.
 
-Nothing in it names a program. The swap arithmetic, the fee tiers and the token transfers in the numbers below were recovered from the deployed ELFs by running them.
+The C interface is [`sim/pool_fission.h`](../sim/pool_fission.h). Its names for the second method (`TrjittPathStore`, `trjitt_path_*`, `TRJITT_PATH_*`) say path; what they store is synthesized traces.
 
-## How it works
+On 65,536 PumpSwap buys and sells on one mainnet pool, each from a user of its own, split execution runs 859,616 swaps per second on 16 virtual CPUs of a shared server, 74 times the execution in order on one of them, and 326,243 per second on one. Every transaction's status, failing instruction, custom error code, compute units and fee, and every byte of every account, equal those of execution in order. The part that has to run in order takes about 60 ns per swap instead of 85 µs. [What it costs](#what-it-costs) has the numbers. A synthesized trace runs a market maker's quote update of 98,102 compute units in 1.6 µs.
 
-**Grouping, parallel.** An account is *shared* when some transaction may write it and at least two name it, *own* when only one transaction names it. A **family** is a set of transactions of one structure: the same instructions over positions that hold, in every member, the same program or read-only account, a shared account of the same form, or an own account of the same form (owner, data length, flags). A **class** is a part of a family that names the same shared accounts. 65,536 swaps from as many users are two families (buys and sells) of one class each; sent by 16 wallets they are two families of 16 classes.
+No program is named in either method. The swap arithmetic, the fee tiers and the token transfers in the numbers below were recovered from the deployed ELF files by running them.
 
-**Recording.** One member of a family is executed in the simulation engine with one change: call frames are run by a taint-tracking sBPF interpreter instead of native code (`trjitt_sim_worker_set_exec_hooks`; accounts, syscalls, CPI and account rules stay the engine's). Symbolic are every byte and the lamports of the shared accounts, and whatever differs between the members: addresses, and the words of own accounts' lamports, data and instruction data that are not the same in all of them. Everything else is concrete. Beside every register and every byte of stack, heap, instruction data and account data the interpreter keeps a shadow saying where the value comes from. 90% of the instructions of a PumpSwap swap have no shadow on their operands and run as they would anywhere. The rest are recorded:
+| | Proved in Lean | Tested |
+| :--- | :--- | :--- |
+| Split execution | The three-phase method as a model (`split_fission_batch_sound`), and an extractor for programs without inner calls (`concolic_fission_extract_sound`) | The C engine, against execution in order |
+| Synthesized traces | Every single trace, before it may run (`certifyFissionTape_sound`) | The recorder, the comparison of forms, the native code of whole-transaction traces |
+| Code of a trace, for a program without inner calls | The code, for every trace (`kept_sound`) and as machine code (`image_x64`, `image_arm64`) | Gathering its inputs and writing its results |
+| Merged trace graphs | An accepted graph, accepted code for it, and taking a run back (`certifyKind_sound`, `code_sound`, `undo_sound`) | Not in use yet |
 
-- An instruction on a shadowed value adds an expression node, and a branch on one adds a **guard**: the path holds only while the comparison comes out the same.
+- [Recording](#recording)
+- [Split execution of a batch](#split-execution-of-a-batch), [checks](#what-it-was-checked-against), [cost](#what-it-costs), [on a GPU](#phase-2-on-a-gpu), [in a validator](#inside-a-validator)
+- [Synthesized traces](#synthesized-traces), [other users](#a-trace-holds-for-other-users), [the certificate](#the-certificate), [their code](#from-a-trace-to-proved-code)
+- [Merged trace graphs](#merged-trace-graphs)
+- [Why it is sound](#why-it-is-sound)
+- [Concentrated liquidity](#concentrated-liquidity)
+- [Running it](#running-it), [What is not done](#what-is-not-done)
+
+## Recording
+
+An interpreter of the simulation engine runs one transaction from its first instruction to its last, with the calls between its programs. (CPI and account rules stay the engine's.) What may differ next time is symbolic: every byte and the lamports of shared accounts, and whatever differs between the transactions that are to use the recording, such as addresses, amounts and words of their own accounts. Everything else is concrete.
+
+Beside every register and every byte of stack, heap, instruction data and account data the interpreter keeps a shadow that says where the value comes from. 90% of the instructions of a PumpSwap swap have no shadow on their operands and run as they would anywhere. The rest are recorded:
+
+- An instruction on a shadowed value adds an expression node, and a branch on one adds a **guard**: the recording holds only while the comparison comes out the same.
 - A use the interpreter does not follow symbolically (an address, a length, the input of a hash) adds the guard "this value is what it was here" and continues with the constant.
-- A program-address derivation whose seeds hold a symbolic byte is recorded as a **query**: seeds and program as bytes with their sources, and the account whose address the result has to be. The bump is a value of its own.
-- Where the engine compares addresses (the accounts and the program of a CPI, a signer against derived signers) the outcome is guarded, unless it follows from the addresses of one transaction being different from each other, which the grouping checks. `sol_memcmp_` on addresses is an expression.
+- A program-address derivation whose seeds hold a symbolic byte is recorded as a derivation of its own: seeds and program as bytes with their sources, and the account whose address the result has to be. The bump is a value of its own.
+- Where the engine compares addresses (the accounts and the program of a CPI, a signer against derived signers) the outcome is guarded, unless it follows from the addresses of one transaction being different from each other. `sol_memcmp_` on addresses is an expression.
 - A forward branch that skips at most four register-only instructions is a **choice** between two values, and the instructions it skipped a compute-unit term. Rust's 128-bit multiply on sBPF branches on every carry.
 - A callee that branches on symbolic values at least three times, makes no syscall and touches only its arguments, its own frames and read-only data is **one operation**, re-run on the actual arguments. 128-bit division is such a callee.
 - A load from read-only data at a symbolic address is a **table lookup**. What the engine checks of lamports at every CPI and at exit is recorded as inequalities and exact 128-bit sums. The System program's transfer and account creation are modelled.
 
-A builtin instruction outside that model, a store whose legality would depend on a symbolic byte, and a shared account resized, reassigned or closed leave no path; such transactions are executed in full in Phase 2.
+A builtin instruction outside that model, a store whose legality would depend on a symbolic byte, and an account that is resized, reassigned or closed cannot be recorded. Such transactions are executed in full.
 
-**Folding, per class.** A shared byte that no recorded path stores a new value to has one value for the whole batch, so reads of it are constants and guards on it are decided. What is left of a path is a **shape**, cut into three tapes by what they need:
+The result is a **tape**: a list of operations on values, with guards, stores and a formula for the compute units.
+
+## Split execution of a batch
+
+**Grouping, parallel.** An account is *shared* when some transaction may write it and at least two name it, *own* when only one transaction names it. A **family** is a set of transactions of one structure: the same instructions over positions that hold, in every member, the same program or read-only account, a shared account of the same form, or an own account of the same form (owner, data length, flags). A **class** is a part of a family that names the same shared accounts. 65,536 swaps from as many users are two families (buys and sells) of one class each; sent by 16 wallets they are two families of 16 classes.
+
+**Folding, per class.** A shared byte that no recording of the batch stores a new value to has one value for the whole batch, so reads of it are constants and guards on it are decided. What is left is a **shape**, cut into three tapes by what they need:
 
 | Tape | Reads | Decides or computes | Runs |
 |---|---|---|---|
-| pre | the transaction's own words | may this transaction take the path; the reduce tape's parameters | Phase 1, parallel |
-| reduce | parameters and shared bytes | does the path hold now; the stores to shared bytes | Phase 2, in order |
+| pre | the transaction's own words | may this transaction use the recording; the reduce tape's parameters | Phase 1, parallel |
+| reduce | parameters and shared bytes | does the recording hold now; the stores to shared bytes | Phase 2, in order |
 | post | own words and the shared words Phase 2 read | the transaction's own bytes, its compute units | Phase 3, parallel |
 
-**Checking members, parallel.** A transaction may take a path only if every guard on its own bytes holds and every query of the path is answered as the path needs. The pre tapes of all paths of a class are merged into one, which computes shared expressions once and leaves the set of paths ruled out. Queries are answered in bulk: when the address is known, hashing finds the bump that gives it, and what remains are claims "this hash is a curve point" and "this one is not". Those are settled for thousands of hashes at a time by the Legendre symbols of 64 random products; a wrong claim passes with probability 2^-64, and a wrong one is identified and its search repeated exactly (`sim/pool_fission_pda.c`).
+**Checking members, parallel.** A transaction may use a recording only if every guard on its own bytes holds and every derivation is answered as the recording needs. The pre tapes of all recordings of a class are merged into one, which computes shared expressions once and leaves the set of recordings ruled out. Derivations are answered in bulk: when the address is known, hashing finds the bump that gives it, and what remains are claims "this hash is a curve point" and "this one is not". Those are settled for thousands of hashes at a time by the Legendre symbols of 64 random products; a wrong claim passes with probability 2^-64, and a wrong one is identified and its search repeated exactly (`sim/pool_fission_pda.c`).
 
-**More paths.** The batch is walked in order on a copy of the shared bytes. Transactions that no path holds for are told apart by the guards at which their paths fail, one of each kind is recorded on the bytes it saw, several side by side, and the walk goes on. A path is recorded only when, at the rate seen, about eight transactions that would take it are still to come. That is how a swap that fails its minimum output, or one in the next fee tier, is a recorded path and not a full execution.
+**More recordings.** The batch is walked in order on a copy of the shared bytes. Transactions that no recording holds for are told apart by the guards that fail, one of each kind is recorded on the bytes it saw, several side by side, and the walk goes on. A transaction is recorded only when, at the rate seen, about eight others like it are still to come. That is how a swap that fails its minimum output, or one in the next fee tier, gets a recording and not a full execution.
 
-**Phase 2, one thread.** If a path's guards hold on the current shared bytes, its stores are applied. If none of a transaction's paths holds, it is executed in full (`trjitt_sim_transaction_with_state`). When that changes a byte that folds took as constant, or the form of a shared account, transactions that name the account are executed in full from there on; the others are not affected.
+**Phase 2, one thread.** If the guards of a recording hold on the current shared bytes, its stores are applied. If none holds, the transaction is executed in full (`trjitt_sim_transaction_with_state`). When that changes a byte that folds took as constant, or the form of a shared account, transactions that name the account are executed in full from there on; the others are not affected.
 
 **Phase 3, parallel.** Own accounts take the recorded image with the member's own bytes and the computed ones filled in. Compute units are the recorded number corrected by what the callees, the choices and the bump searches cost on the actual values. A transaction that would run past its budget is sent back to Phase 2 for full execution.
 
@@ -53,25 +79,25 @@ A builtin instruction outside that model, a store whose legality would depend on
 | 64 wallets | 16,384 | 13,021 | 3,363 | 0 | 4 | 284 | 0 |
 | 16 wallets | 65,536 | 52,562 | 12,974 | 0 | 0 | 92 | 0 |
 | 16 wallets, fee payer runs dry | 65,536 | 40,103 | 16,040 | 9,393 | 15,536 | 92 | 0 |
-| A user per transaction, one path per family | 1,024 | 794 | 214 | 16 | 294 | 3,599 | 0 |
+| A user per transaction, one recording per family | 1,024 | 794 | 214 | 16 | 294 | 3,599 | 0 |
 
 "Differences" counts transactions whose error kind, instruction index, custom code, compute units or fee differ, plus accounts whose existence, owner, lamports, length or any data byte differ. Runs without the native-division table, with every tape interpreted, and with native code and interpreter side by side give the same zeros.
 
-**Attackers** name the wrong account or an account with the wrong contents: a token account of another owner or mint, an address that is not the derived one, the address of a lower bump, the pool's own vault as the user's account, a neighbour's account, a frozen one, one a byte short, one owned by the System program, the user itself as token account, a random bit flipped in the account or in the instruction, a user with next to no lamports, an amount of any magnitude. In the batch above 8,267 transactions do one of these; 4,902 of them still run on a recorded path, most often that of their own failure, and every outcome is the in-order one.
+**Attackers** name the wrong account or an account with the wrong contents: a token account of another owner or mint, an address that is not the derived one, the address of a lower bump, the pool's own vault as the user's account, a neighbour's account, a frozen one, one a byte short, one owned by the System program, the user itself as token account, a random bit flipped in the account or in the instruction, a user with next to no lamports, an amount of any magnitude. In the batch above 8,267 transactions do one of these; 4,902 of them still run on a recording, most often that of their own failure, and every outcome is the in-order one.
 
-**Synthetic programs.** `tests/pool_fission_synthetic.c` asks what real swaps rarely do: a CPI on the account whose address the user's account data names, with and without a signer privilege; which of two addresses is lower; where a derived address that is nobody's account falls against a word every transaction rewrites; a hash of an address, which no path can follow. 26,624 transactions, 0 differences.
+**Synthetic programs.** `tests/pool_fission_synthetic.c` asks what real swaps rarely do: a CPI on the account whose address the user's account data names, with and without a signer privilege; which of two addresses is lower; where a derived address that is nobody's account falls against a word every transaction rewrites; a hash of an address, which no recording can follow. 26,624 transactions, 0 differences.
 
 **The tests can fail.** Ten builds with one thing broken each (a division result, a comparison in the code generator, the address solver accepting any address or skipping its claims, a dropped guard, all guards dropped, bump costs or own bytes left out, a miscounted basic block, unguarded address comparisons) are each noticed by at least one run; the last only by the synthetic programs, which is why they exist. A table that wrongly claims a callee divides is noticed at run time: Phase 3 compares every native evaluation with the callee's own code, and the batch is reduced again without the table.
 
-`gpu/pool_fission/fission_ref.c` is a second implementation of the reduce tape's semantics with no part of the engine linked in. On a recorded batch of 16,384 transactions from 16 wallets (`FISSION_DUMP`) it agrees with the engine on every path taken, every shared word read and every final shared byte.
+`gpu/pool_fission/fission_ref.c` is a second implementation of the reduce tape's semantics with no part of the engine linked in. On a recorded batch of 16,384 transactions from 16 wallets (`FISSION_DUMP`) it agrees with the engine on every recording used, every shared word read and every final shared byte.
 
-Not reproduced for a transaction that takes a recorded path: its log lines, return data and inner-instruction records.
+Not reproduced for a transaction that runs on a recording: its log lines, return data and inner-instruction records.
 
 ### Other programs
 
 `pool_fission_conformance --replay` takes any captured transaction and executes three copies of it in a row on its own snapshot, so that the second and third see what the first left, with every account it may write shared. The 239 fixtures of the [five-venue benchmark](mainnet-defi-5venue.md), all compared like the batches above:
 
-| Venue | Fixtures | Identical to in order | Copies on a recorded path | Copies executed in full | Operations per reduce tape |
+| Venue | Fixtures | Identical to in order | Copies on a recording | Copies executed in full | Operations per reduce tape |
 |---|---:|---:|---:|---:|---:|
 | Pump.fun bonding curve | 6 | 6 | 15 of 18 | 3 | 159 |
 | PumpSwap AMM (18 pools, five instruction variants) | 30 | 30 | 87 of 90 | 3 | 229 |
@@ -79,14 +105,11 @@ Not reproduced for a transaction that takes a recorded path: its log lines, retu
 | Raydium CLMM and Orca Whirlpool | 5 | 5 | 15 of 15 | 0 | 422 |
 | Prop AMM (`dammHkt7jm…`) | 191 | 191 | 573 of 573 | 0 | 529 |
 
-One transaction of the Prop AMM is eight calls that work on a 516 kB shared account through some six hundred memory syscalls. Its tape has 573 stores; it had no paths while a tape could hold no more than 64. These are three copies of a transaction, though. In a batch of different ones nearly every one takes a path of its own, because each writes to the next slot of a ring buffer: see [Paths that are kept](#paths-that-are-kept). Six Meteora and Pump.fun fixtures resize or close a shared account, which a tape cannot express. This is three copies of one transaction per fixture, not a contended batch: it shows the slicer follows these programs soundly, not how fast a batch on them would be.
+One transaction of the Prop AMM is eight calls that work on a 516 kB shared account through some six hundred memory syscalls. Its tape has 573 stores; it had no recording while a tape could hold no more than 64. In a batch of different ones nearly every one needs a recording of its own, because each writes to the next slot of a ring buffer; [synthesized traces](#synthesized-traces) solve that. Six Meteora and Pump.fun fixtures resize or close a shared account, which a tape cannot express. This is three copies of one transaction per fixture, not a contended batch: it shows that the recorder follows these programs, not how fast a batch on them would be.
 
 ## What it costs
 
-Each row is the second batch on an engine that is kept between batches (`trjitt_fission_rebind`), with 256 MB written in between to drive the first batch's data out of the caches. "In order" is the same engine executing the batch on one core with native code. Every run printed zero differences.
-
-
-Threads on 16 virtual CPUs of a shared EPYC Genoa server, otherwise nearly idle:
+Each row is the second batch on an engine that is kept between batches (`trjitt_fission_rebind`), with 256 MB written in between to drive the first batch's data out of the caches. "In order" is the same engine executing the batch on one core with native code. Every run printed zero differences. Threads on 16 virtual CPUs of a shared EPYC Genoa server, otherwise nearly idle:
 
 | Batch | Threads | In order | Phase 1 | Phase 2 | Phase 3 | End to end | Swaps/s | vs in order |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -103,7 +126,7 @@ Threads on 16 virtual CPUs of a shared EPYC Genoa server, otherwise nearly idle:
 | | 8 | 4,342 ms | 59.6 ms | 6.44 ms | 5.7 ms | 71.8 ms | 912,981 | 60.5× |
 | | 16 | 4,135 ms | 71.4 ms | 5.60 ms | 3.5 ms | 80.6 ms | 813,381 | 51.3× |
 
-**What has to run in order** is about 50 to 60 ns per swap on a recorded path with a user each, 75 to 110 ns with 16 wallets and 160 ns with 64 (more shapes, more code): some 233 to 248 operations with four divisions. For this part alone one pool could carry 6 to 20 million swaps per second. Interpreting the same tapes takes 0.5 µs.
+**What has to run in order** is about 50 to 60 ns per swap on a recording with a user each, 75 to 110 ns with 16 wallets and 160 ns with 64 (more shapes, more code): some 233 to 248 operations with four divisions. For this part alone one pool could carry 6 to 20 million swaps per second. Interpreting the same tapes takes 0.5 µs.
 
 **Where the rest goes.** One core of the server spends per transaction 0.85 µs on grouping (reading the accounts), 0.8 µs on two address derivations, 0.6 µs on the merged pre tape and 0.3 µs on Phase 3. Those parts are parallel, though memory-bound, so they stop scaling before the threads run out. Recording is not: a batch of 65,536 needs 24 recordings of 0.8 ms in 6 rounds that wait for each other, plus the walk itself, 20 to 30 ms together. That is why 16 threads are not much faster than 8, and why a batch of 16,384 reaches lower rates than one of 65,536.
 
@@ -111,7 +134,7 @@ Threads on 16 virtual CPUs of a shared EPYC Genoa server, otherwise nearly idle:
 
 ## Phase 2 on a GPU
 
-`gpu/pool_fission/` runs Phase 2 as a Vulkan compute pipeline: a stage over all digests that checks and stages them, the in-order reducer with one workgroup (one 32-lane wave) per pool and the pool's bytes in on-chip shared memory, and a stage over all transactions that writes the result records. The three dispatches are one command buffer and one `vkQueueSubmit` per batch. It reduces the recorded 16,384-transaction batch of the table above and gets every path taken, every shared word read and every final shared byte the engine got. [Its README](../gpu/pool_fission/README.md) has the layout of the recorded problem, every step measured and what the driver taught.
+`gpu/pool_fission/` runs Phase 2 as a Vulkan compute pipeline: a stage over all digests that checks and stages them, the in-order reducer with one workgroup (one 32-lane wave) per pool and the pool's bytes in on-chip shared memory, and a stage over all transactions that writes the result records. The three dispatches are one command buffer and one `vkQueueSubmit` per batch. It reduces the recorded 16,384-transaction batch of the table above and gets every recording used, every shared word read and every final shared byte the engine got. [Its README](../gpu/pool_fission/README.md) has the layout of the recorded problem, every step measured and what the driver taught.
 
 On an RX 6750 XT that other jobs were using, against `fission_ref` on one core (i9-12900) of the same machine:
 
@@ -138,80 +161,133 @@ A table can name a callee by the SHA-256 of its program's ELF and its entry poin
 |---|---:|---|---:|---:|
 | PumpSwap AMM (`pAMMBay6oce…`, ELF SHA-256 `f805e0e4…`) | 144528 | 128-bit unsigned division with remainder | 1,000,000 | 0 |
 
-That is evidence from testing, not a proof that the function divides. It does not have to be relied on: Phase 3 runs the callee's own code, compiled to x86-64, for every call of every transaction, because compute units need its instruction count, and compares the results with what native division gives on the same operands. A disagreement withdraws the table and reduces the batch again. A zero divisor is a path that does not hold.
+That is evidence from testing, not a proof that the function divides. It does not have to be relied on: Phase 3 runs the callee's own code, compiled to x86-64, for every call of every transaction, because compute units need its instruction count, and compares the results with what native division gives on the same operands. A disagreement withdraws the table and reduces the batch again. A zero divisor is a guard that fails.
 
 ## Inside a validator
 
 A validator has a runtime of its own, and only that runtime's outcomes count. For such a caller (`TrjittFissionOptions`):
 
 - **`execute`** replaces the simulation engine wherever a transaction is executed in full. The caller gets the shared accounts as they are at that point of the batch and returns the outcome and the accounts afterwards.
-- **`certify`** also runs transactions that took a recorded path through `execute`, on the state they met, and compares outcome, compute units, fee and every byte of every account they may write. `TRJITT_FISSION_CERTIFY_PATHS` does so for the first transaction on each path, `TRJITT_FISSION_CERTIFY_ALL` for all. A path that is contradicted is dropped and the batch reduced again. One confirmed transaction does not prove a path: it catches a rule the simulation engine lacks, not a mistake that shows on other operands only.
-- **`keep_rent_exempt`** adds a guard for every balance a path computes, that it stays at or above the rent-exempt minimum. The simulation engine itself does not check rent at the end of a transaction.
+- **`certify`** also runs transactions that were on a recording through `execute`, on the state they met, and compares outcome, compute units, fee and every byte of every account they may write. `TRJITT_FISSION_CERTIFY_PATHS` does so for the first transaction on each recording, `TRJITT_FISSION_CERTIFY_ALL` for all. A recording that is contradicted is dropped and the batch reduced again. One confirmed transaction does not prove a recording: it catches a rule the simulation engine lacks, not a mistake that shows on other operands only.
+- **`keep_rent_exempt`** adds a guard for every balance a recording computes, that it stays at or above the rent-exempt minimum. The simulation engine itself does not check rent at the end of a transaction.
 - **`external_threads`** runs the engine on the caller's threads (`trjitt_fission_open`, `_serve`, `_close`), and `trjitt_fission_set_full` names transactions that are to be executed in full.
 - `trjitt_sim_snapshot_add_accounts` enters many accounts at once and can borrow their data.
 
 The engine is part of `libleansvm_jit`. `trjitt_fission_abi` lets a caller that loads the library at run time check that it means the same structures.
 
-Its first such caller found four mistakes: the fee of a failed transaction was not taken when all fee payers had the same balance (`FISSION_OWN_PAYER=2`); a path that runs out of compute units was charged its recorded number corrected by the length of short branches, where the charge is the whole limit; the simulation engine did not charge the rest of the limit for a fault of the program (SIMD-0182); and the contents of a shared account that had been resized could be read after they were freed. `FISSION_OWN_PAYER=2` covers the first, the caller's own tests the others.
+Its first such caller found four mistakes: the fee of a failed transaction was not taken when all fee payers had the same balance (`FISSION_OWN_PAYER=2`); a recording that runs out of compute units was charged its recorded number corrected by the length of short branches, where the charge is the whole limit; the simulation engine did not charge the rest of the limit for a fault of the program (SIMD-0182); and the contents of a shared account that had been resized could be read after they were freed. `FISSION_OWN_PAYER=2` covers the first, the caller's own tests the others.
 
-## Paths that are kept
+## Synthesized traces
 
-A batch folds its paths against the bytes that nothing in it writes. That makes the tapes short, and ends their use with the batch. Where a block has few transactions of a kind but every block has them, as with a market maker's quote updates on mainnet, recording costs more than it saves. `TrjittPathStore` keeps paths instead.
+A batch folds its recordings against the bytes that nothing in it writes. That makes the tapes short, and ends their use with the batch. Where a block has few transactions of a kind but every block has them, as with a market maker's quote updates on mainnet, recording costs more than it saves. A `TrjittPathStore` therefore stores traces for good.
 
-**Everything is an input.** A kept path takes nothing for granted that can differ between two transactions of one *structure*: account data and lamports, addresses, instruction data and the clock are read when it runs. A structure is the header, the instructions with the lengths of their data, the programs by content, and at every other position the owner, length and flags of the account. So one path, with its native code, serves every market and every wallet of that form in any later block.
+**Everything is an input.** A synthesized trace takes nothing for granted that can differ between two transactions of one *structure*: account data and lamports, addresses, instruction data and the clock are read when it runs. A structure is the header, the instructions with the lengths of their data, the programs by content, and at every other position the owner, length and flags of the account. So one trace, with its native code, serves every market and every wallet of that form in any later block.
 
-**One form for many messages.** Two wallets write the same swap differently: another compute unit limit, a price or none, the ComputeBudget instructions in another order, and the accounts sorted by addresses that differ from user to user. None of that changes what the programs do once the host has worked out the limits and taken the fee. So a transaction is first put into a normal form: no ComputeBudget instructions, no accounts that nothing else names, and the rest in the order in which the instructions name them. The outcome is given for the message as it came, with 150 units for each ComputeBudget instruction that ran. Accounts from lookup tables are accounts like any other once `trjitt_sim_tx_resolve` has put them in their places; a batch does that itself.
+**Windows.** The Prop AMM writes each quote into the next slot of a ring of 1,024 entries of 504 bytes. A trace recorded with fixed addresses would hold once in 1,024 times. The recorder therefore lets an address in account data stay an expression. The bytes reached through one such expression (but for a constant) are a window, which lies where it was recorded plus what the expression differs by. Three kinds of guards make that sound:
 
-**Compute units.** The limit is not part of the structure. The last guard of a tape compares the units the path takes with the limit in the tape's memory, so a path recorded once holds for every limit it fits in, and a transaction that is one unit short is executed in full and fails as it should. `certifyFissionTape_budget` (`FissionTapeSound.lean`) is the theorem: a certified tape does what the programs do with any budget that is at least the units it gives.
-
-**Windows.** The Prop AMM writes each quote into the next slot of a ring of 1,024 entries of 504 bytes. A path recorded with fixed addresses would hold once in 1,024 times. The slicer therefore lets an address in account data stay an expression. The bytes reached through one such expression (but for a constant) are a window, which lies where it was recorded plus what the expression differs by. Three kinds of guards make that sound:
-
-- the window stays inside the account and off every byte the path reaches at a fixed address,
+- the window stays inside the account and off every byte the trace reaches at a fixed address,
 - two windows of one account do not overlap if one of them is written,
 - windows that did share a byte move together.
 
 An address that is anything else is pinned to its value, as before.
 
-**Recorded beside, used after.** One thread can record while another runs transactions. A new path is not used before `trjitt_path_publish`, so that the caller can first compare it with an execution of its own.
+**Recorded beside, used after.** One thread can record while others run transactions. A new trace is not used before `trjitt_path_publish`, so that the caller can first compare it with an execution of its own. Running takes no lock, and nothing that a running thread holds is moved or freed.
 
 | | 191 captured Prop AMM transactions, eight times each in a row |
 |---|---:|
-| Paths recorded | 2 |
+| Traces recorded | 2 |
 | Runs on them | 1,526 of 1,528 |
 | Differences from execution in full | 0 |
 | One run, accounts in cache | 1.6 us, for 98,102 compute units |
 | Its tape | 3,656 operations, of 89,964 instructions executed |
 
-`tests/path_store_conformance.c` runs captured transactions again and again, each on what the last left, with bytes of accounts, instruction data, balances, the clock and addresses changed at random before some of the runs, and executes every run in full as well. Over four seeds and all five venues: no difference, also in the runs with changes that still succeed. In a validator's block executor 24,183 mainnet transactions on kept paths were executed in full as well, without a difference. Each of the following makes that test or the validator's own fail: a seventh of the guards dropped, windows allowed to overlap, to leave the account or to move apart, the clock taken as constant, compute units not corrected for short branches, programs not compared, seeds not compared, limits not compared.
+`tests/path_store_conformance.c` runs captured transactions again and again, each on what the last left, with bytes of accounts, instruction data, balances, the clock and addresses changed at random before some of the runs, and executes every run in full as well. Over four seeds and all five venues: no difference, also in the runs with changes that still succeed. In a validator's block executor 24,183 mainnet transactions on synthesized traces were executed in full as well, without a difference. Each of the following makes that test or the validator's own fail: a seventh of the guards dropped, windows allowed to overlap, to leave the account or to move apart, the clock taken as constant, compute units not corrected for short branches, programs not compared, seeds not compared, limits not compared.
 
-**Certified in Lean.** The recorder is C and not proved. What it records is checked: after it has a tape, `trjitt_path_record` hands it to `trjitt_certify_fission_tape` with the ELF files of the programs and the *shape* of the transaction: its accounts (address where it is fixed, owner, length, rights), its instructions, and which of their bytes vary. The checker runs the whole transaction symbolically on the tape's own values. It lays out each program's input itself, follows the calls programs make to each other to any depth, the System program's transfers and account creations inside them, return data, address derivation, sysvars and logs, and accepts the tape only if its guards decide every branch, address and division, and its stores, result and units are the transaction's. `certifyFissionTape_sound` (`Trjitt/Decompile/FissionTapeSound.lean`): on every state of the accounts on which the tape's guards hold, the instructions run on the reference machine (`FissionTx.lean`; each program on `Sbpf.runFuel`) to their ends, use the tape's units, and leave the tape's lamports, and the tape's data for every account that has lamports, with owner and length as they were; or one of them returns the recorded error. `certified_agree`: two certified paths of one shape that both hold on a state agree on it, so the order in which a store tries its paths does not matter. `FissionTapeWitness.lean` shows that the built-in system calls meet the theorem's hypotheses (`honest_builtin`), and has three broken tapes that are refused whatever hints come with them; `tests/FissionWitness.lean` runs the check on both kinds.
+**A store for several processes.** `trjitt_path_store_new_shared` puts a store of traces, and their code, in memory that several processes map at the same addresses: one records, the others run, without a system call. Code that has to be good in all of them may not name what lies elsewhere in each: it calls through a small table that every process fills in for itself, and read-only data of programs is copied into the shared memory first. Nor is there an interpreter to fall back on, so a trace whose callees have no native code is not stored, and one that needs the interpreter for some arguments does not hold for them. With `PATHS_SHARED=1` the same test runs on such a store and then looks through all constants in the code for addresses of its own process.
 
-Only a path that was proved is kept; `TrjittPathStats.n_unproved` counts the others. A program function that the tape re-runs is followed once for all its inputs, with the ways through it joined where they meet (`calleeOk`), and a transaction that fails inside an inner call has a certificate like any other. Outside the theorem: that a transaction which takes the path has its shape, which the store compares; what the runtime checks around programs (fee, rent, balances, who may write to an account); and the native code of a tape. `tests/fission_cert_mutations.c` changes real certificates in one place: every changed store, constant and unit count is refused; a dropped guard is refused unless the theorem holds without it. A message of bytes that vary is followed where the path's guards keep it ASCII: `sol_log_` stops a program at bytes that are not UTF-8, and the recorder guards against that.
+**Loading a program.** Recording interprets. With the mode `TRJITT_SIM_MODE_INTERPRET` a program is decoded and not compiled: 0.2 to 6 ms for the programs of the five venues, instead of 2 to 55 ms with the fastest compiler.
 
-What the theorem leaves out: that the layout and entry state handed over are the transaction's, what the runtime checks around the programs (fees, rent, balances, write permissions), and the native code a tape is compiled to.
+### A trace holds for other users
 
-**A store for several processes.** `trjitt_path_store_new_shared` puts a store of kept paths, and their code, in memory that several processes map at the same addresses: one records, the others run, without a system call. Code that has to be good in all of them may not name what lies elsewhere in each: it calls through a small table that every process fills in for itself, and read-only data of programs is copied into the shared memory first. Nor is there an interpreter to fall back on, so a path whose callees have no native code is not kept, and one that needs the interpreter for some arguments does not hold for them. With `PATHS_SHARED=1` the same test runs on such a store and then looks through all constants in the code for addresses of its own process.
+Two wallets write the same swap differently, and since commit `a3b3b99` none of the differences below matters to a trace.
 
-**Derived addresses.** Most swaps on Pump.fun, PumpSwap and Meteora derive addresses from the mints and wallets they name, and compare them with the accounts they were given. The tape derives them too: a derivation is an operation whose operands are the words of the seeds and whose results are the address, the bump and the compute units the search took, which differ from wallet to wallet. What the program makes of the address is then guards like any others. The answers are kept in a table that all threads read without a lock, since a derivation depends on nothing but its seeds. In the checker the program's derivation has to be the tape's: same seeds, as expressions, same program (`derived_spec`, `FissionTapePda.lean`), and the signers of an inner call are found the same way.
+**Derived addresses.** Most swaps on Pump.fun, PumpSwap and Meteora derive addresses from the mints and wallets they name, and compare them with the accounts they were given. The trace derives them too. A derivation is an operation (`CallSpec.derive`) whose operands are the words of the seeds and whose results are the address, the bump and the compute units the search took, which differ from wallet to wallet. What the program makes of the address is then guards like any others. The answers are remembered in a table that all threads read without a lock, since a derivation depends on nothing but its seeds. In the checker the program's derivation has to be the trace's, with the same program and the same seeds as expressions (`derived_spec`, `FissionTapePda.lean`), and the signers of an inner call are found the same way.
 
-| captured transactions, each sent by six users: new wallets, addresses derived again, other limits, shuffled messages, half of them version 0 | paths before | runs of the other users on a path before | paths now | on a path now |
+**Compute units.** The limit is not part of the structure. The last guard of a trace compares the units it takes with the limit in its memory (`limitGuarded_sound`), so a trace recorded once holds for every limit it fits in, and a transaction that is one unit short is executed in full and fails as it should. `certifyFissionTape_budget` is the theorem behind that: a certified tape does what the programs do with any budget that is at least the units it gives.
+
+**One form for many messages.** Another compute unit limit, a price or none, the ComputeBudget instructions in another order, and accounts sorted by addresses that differ from user to user: none of that changes what the programs do once the host has worked out the limits and taken the fee. So a transaction is first put into a normal form: no ComputeBudget instructions, no accounts that nothing else names, and the rest in the order in which the instructions name them. The outcome is given for the message as it came, with 150 units for each ComputeBudget instruction that ran.
+
+**Lookup tables.** The accounts that a version 0 message takes from address lookup tables are accounts like any other once `trjitt_sim_tx_resolve` has put them in their places; a batch does that itself.
+
+**Limits and fees.** A version 1 message has its compute unit limit, heap size and fee in the header, where the engine does not look. A host can give the limits with the transaction and take the fee itself (`TRJITT_SIM_HOST_LIMITS`, `TRJITT_SIM_HOST_FEE`). Then two transactions that differ only in what they pay, or in how much they allow, use the same traces. The normal form needs both rules.
+
+The test sends each captured transaction for six users, five of them new: with new wallets, addresses derived again, other limits and shuffled messages, half of them version 0 (`PATHS_USERS=6`; the Prop AMM fixtures ran in five stores).
+
+| captured transactions, each sent by six users: new wallets, addresses derived again, other limits, shuffled messages, half of them version 0 | traces before | runs of the other users on a trace before | traces now | on a trace now |
 |---|---:|---:|---:|---:|
 | Prop AMM (60) | 305 | 0 of 300 | 5 | 300 of 300 |
 | PumpSwap (30) | 180 | 0 of 150 | 37 | 143 of 150 |
 | Meteora (7) | 24 | 0 of 35 | 4 | 20 of 35 |
 | Whirlpool and Raydium CLMM (5) | 6 | 0 of 25 | 6 | 0 of 25 |
 
-(`PATHS_USERS=6`; the Prop AMM fixtures ran in five stores.) No run differs from execution in full. Of Meteora's transactions three close or create an account; the CLMM paths that are missing are ones the checker does not accept. An address of a lower bump takes a path only where the program does not mind it, or fails the way it fails; a limit one unit below what the transaction takes never does.
-
-**Limits and fees.** A version 1 message has its compute unit limit, heap size and fee in the header, where the engine does not look. A host can give the limits with the transaction and take the fee itself (`TRJITT_SIM_HOST_LIMITS`, `TRJITT_SIM_HOST_FEE`). Then two transactions that differ only in what they pay, or in how much they allow, are on the same paths.
-
-**Loading a program.** Recording interprets. With the mode `TRJITT_SIM_MODE_INTERPRET` a program is decoded and not compiled: 0.2 to 6 ms for the programs of the five venues, instead of 2 to 55 ms with the fastest compiler.
+Together 463 of 510 runs, where before it was none, and no run differs from execution in full. Of Meteora's transactions three close or create an account. The missing traces of the concentrated-liquidity venues are ones the checker does not accept. An address of a lower bump is on a trace only where the program does not mind it, or fails the way it fails; a limit one unit below what the transaction takes never is.
 
 Not recorded: a transaction that creates, resizes or closes an account, and what a batch cannot record either.
 
-## Soundness, in one paragraph
+### The certificate
 
-A recorded path is the execution of one family member with the shared bytes, the addresses and the varying words of own accounts left as unknowns. Every place where an unknown could have changed what happened (a branch, a faulting division, an address, a length, a comparison of addresses, what a syscall or the engine did with it) is either followed as an expression, recorded as a derivation to be repeated, or pinned by a guard, or there is no path. What is concrete is equal in every member, because the grouping compares it. So for any member and any shared bytes on which guards and derivations hold, executing the transaction takes the same instructions, makes the same syscalls and CPIs with the same engine verdicts, and leaves what the path's expressions say. The fold replaces only reads of bytes nothing writes, and a full execution that changes one stops the use of the folds that relied on it. Two steps are probabilistic: hashes are taken to be free of collisions, as everywhere on chain, and a batch of curve-point claims passes with a wrong one with probability 2^-64. In Lean, `Trjitt/Decompile/PoolFission.lean` proves the batch theorem (`split_fission_batch_sound`: pre, reduce and post with fallback equal sequential execution whenever each transaction's reduce step is right) and `Trjitt/Decompile/PoolFissionSlice.lean` proves, for the extractor defined there over `Sbpf.runFuel`, that a digest whose guards hold reproduces the run (`concolic_fission_extract_sound`). Tapes of kept paths without inner calls are certified one by one, as described above. That this C slicer is that extractor in general is not mechanized, and neither are the code generator and what the slicer adds (CPI, choices for short branches, summarized calls, table lookups, the lamport sums, families, address queries and the windows of kept paths): those rest on the argument above and on the tests.
+The recorder is C and not proved. What it records is checked. Once it has a tape, `trjitt_path_record` hands it to `trjitt_certify_fission_tape`, with the ELF files of the programs and the *shape* of the transaction: its accounts (address where it is fixed, owner, length, rights), its instructions, and which of their bytes vary. The checker runs the whole transaction symbolically on the tape's own values. It lays out each program's input itself, follows the calls programs make to each other to any depth, the System program's transfers and account creations inside them, return data, address derivation, sysvars and logs. It accepts only if the tape's guards decide every branch, address and division, and its stores, result and units are the transaction's. The recorder's hints are not trusted.
+
+- `certifyFissionTape_sound` ([`FissionTapeSound.lean`](../Trjitt/Decompile/FissionTapeSound.lean)): on every state of the accounts on which the tape's guards hold, the instructions run on the reference machine (`FissionTx.lean`; each program on `Sbpf.runFuel`) to their ends, use the tape's units, and leave the tape's lamports, and the tape's data for every account that has lamports, with owner and length as they were; or one of them returns the recorded error. The premises are that system calls keep their contracts and that the accounts have different addresses.
+- `certifyWords_sound` says the same of the words that the C code passes, with whatever limit lies in the tape's memory.
+- `certified_agree`: two certified traces of one shape that both hold on a state agree on it. So the order in which a store tries them does not matter.
+- [`FissionTapeWitness.lean`](../Trjitt/Decompile/FissionTapeWitness.lean) shows that the built-in system calls meet the premises (`honest_builtin`), and has three broken tapes that are refused whatever hints come with them; `tests/FissionWitness.lean` runs the check on both kinds.
+
+Only a trace that was proved is stored; `TrjittPathStats.n_unproved` counts the others. A program function that the tape re-runs is followed once for all its inputs, with the ways through it joined where they meet (`calleeOk`), and a transaction that fails inside an inner call has a certificate like any other. A message of bytes that vary is followed where the guards keep it ASCII: `sol_log_` stops a program at bytes that are not UTF-8, and the recorder guards against that.
+
+`tests/fission_cert_mutations.c` changes real certificates in one place: every changed store, constant and unit count is refused; a dropped guard is refused unless the theorem holds without it.
+
+Outside the theorem: that a transaction on a trace has its shape, which the store compares; what the runtime checks around programs (fee, rent, balances, who may write to an account); and the native code that `sim/pool_fission_jit.c` makes of a tape.
+
+### From a trace to proved code
+
+For one run of a program that calls no other, that last gap is closed. `trjitt_keep_run` records the run with a recorder written in Lean, which drives the checker's own step function and notes each decision it asks for; has the trace certified; writes it as an sBPF program on ten registers and one stack frame; and has that program checked against the tape. Nothing in the recorder or the code writer is trusted.
+
+The sBPF program goes through the library's compiler like any other. [`ExportsProved.lean`](../Trjitt/ExportsProved.lean) covers that part: `registries_export` says that the C interface returns an image of the compiler that the theorems are about, and `image_x64` and `image_arm64` that running it gives what the interpreter computes. `kept_sound` ([`TapeKept.lean`](../Trjitt/Decompile/TapeKept.lean)) says the rest: if the code ends with 1 on other accounts of the same shape, the program, started with any budget above the trace's own and at any depth of calls, runs to the accounts and the units that the code's results give, or fails with the error it names. `kept_returns` adds the return data.
+
+Traces of one program that share a beginning can be merged into a tree, which is certified leaf by leaf (`certifyFissionTree_sound`). Runs with inner calls are not covered, and no host calls `trjitt_keep_run` yet.
+
+## Merged trace graphs
+
+A single trace is good for programs that take few ways. Programs with loops take a new one nearly every time, and trees of traces do not help, because the ways part and meet again. A merged trace graph ([`Trjitt/Decompile/Kind*.lean`](../Trjitt/Decompile/KindGraph.lean)) holds all that was seen of one *kind* of call, a program with the first bytes of its instruction data, and joins where traces meet.
+
+A graph consists of nodes. Each has parameters and a tree of operations on values and on guest memory. A branch has both sides where both were seen; a side nobody saw is a miss, and then the graph says nothing. A tree ends in a jump to a node with arguments, a system call, the program's end or a miss.
+
+- **Functions are shared.** A function that several places call is nodes like any others. Where it returns to is a parameter, and the graph asks for it before it returns. A branch of the graph need not be one of the program's: it may only tell apart what follows. That also gives the target of a `callx` and the range of an address.
+- **Stores that nobody reads are left out.** Stack and heap start zero, so a load of a word that nothing has written needs no operation. A load of part of a known word is a shift and a mask. An operation that cannot fail and whose result nobody reads may be left out too.
+- **System calls** end a tree. The graph shows the handler only what it looks at (`CallSpec`). That the handler reads and writes no more than that is a promise (`Obeys`), and `builtin_obeys` proves it for the built-in handler: memory calls, logs, sysvars, SHA-256, program addresses and return data.
+
+**The check.** A certificate says for every node what is known there of the program's state. `certifyKind` follows the program from each node instruction by instruction: each one is decided by what is known, or is the graph's next operation on the same operands. `certifyKind_sound`: where an accepted graph gives an answer, the program, started as the runtime starts it, ends well with the same value, units and return data and the same bytes in every region but stack and heap.
+
+**The code.** A graph runs as an sBPF program of its own, on the memory the original would have. An allocator that nobody trusts writes it, and `codeOk` follows it along the graph with the check's own step function. It is compiled like any other program. `code_sound`: if a run of accepted code ends with 1, the original program ends well from the same start, with the value, units, return data and accounts that the code left.
+
+**Taking a run back.** The code may give up at any point, after it has changed accounts. So before it changes eight bytes of an account for the first time it writes them to a journal on its stack. `code_sound` also says that the journal is good however the run ends, by a miss, a fault or for lack of units. `undo_sound`: one fixed sBPF program of eleven instructions then puts every account back as it was. The host can run the original program from the start.
+
+[`KindWitness.lean`](../Trjitt/Decompile/KindWitness.lean) has a program with a loop whose graph is accepted by evaluation in the kernel, and graphs that are refused: one with wrong units, one with the sides of a branch exchanged, one that adds a word twice, one that leaves out an account's store, and one that does not check an address.
+
+Calls into other programs end a graph. What builds graphs and writes their code is a prototype outside this repository, and no host runs them yet. So there is no measurement to report here.
+
+## Partial evaluation for a slot
+
+A third method starts from the program instead of its runs: `SlotSpecialize` removes what the data of one slot rules out. It has its own page, [per-slot partial evaluation](per-slot-partial-evaluation.md).
+
+## Why it is sound
+
+A recording is the execution of one transaction with the shared bytes, the addresses and the varying words left as unknowns. Every place where an unknown could have changed what happened (a branch, a faulting division, an address, a length, a comparison of addresses, what a syscall or the engine did with it) is either followed as an expression, recorded as a derivation to be repeated, or pinned by a guard, or there is no recording. What is concrete is equal in every member of a family, because the grouping compares it. So for any member and any shared bytes on which guards and derivations hold, executing the transaction takes the same instructions, makes the same syscalls and CPIs with the same engine verdicts, and leaves what the expressions say. The fold replaces only reads of bytes nothing writes, and a full execution that changes one stops the use of the folds that relied on it. Two steps are probabilistic: hashes are taken to be free of collisions, as everywhere on chain, and a batch of curve-point claims passes with a wrong one with probability 2^-64.
+
+For split execution, Lean proves this argument about a model. `split_fission_batch_sound` ([`PoolFission.lean`](../Trjitt/Decompile/PoolFission.lean)): pre, reduce and post with fallback equal sequential execution whenever each transaction's reduce step is right. `concolic_fission_extract_sound` ([`PoolFissionSlice.lean`](../Trjitt/Decompile/PoolFissionSlice.lean)): for the extractor defined there over `Sbpf.runFuel`, a digest whose guards hold reproduces the run. That the C recorder is that extractor in general is not mechanized, and neither are its code generator and what it adds for a batch (families, folding, the bulk answers to derivations). Those rest on the argument above and on the tests.
+
+For synthesized traces the recorder does not matter, because each trace is certified.
 
 ## Concentrated liquidity
 
@@ -238,14 +314,15 @@ cc -std=gnu17 -O3 -march=native -pthread -Iinclude -Isim \
 FISSION_INTRINSICS=1 FISSION_THREADS=8 ./pool_fission_conformance ELF_DIR SELL.bin BUY.bin 65536
 ```
 
-`ELF_DIR` holds the programs by address; `SELL.bin` and `BUY.bin` are two transaction fixtures on one pool written by `gpu/elf_megakernel/capture.py --transaction`. `./pool_fission_conformance --replay ELF_DIR 3 FIXTURE.bin...` is the check of the table above, and `tests/pool_fission_synthetic.c`, built with the same sources in its place, needs no fixtures. The environment variables are listed at the top of each test; `FISSION_ADVERSARIAL=50` makes half the users attackers, `FISSION_WARM=1` measures the second batch of an engine, `FISSION_NATIVE=2` compares native code with the interpreter, `FISSION_SHAPES=1` prints the tapes. `tests/path_store_conformance.c`, built with the same sources, takes `ELF_DIR ROUNDS FIXTURE.bin...`; `PATHS_SPIN=100000` measures the last path. `TRJITT_FISSION_DEBUG=64` says how the batch was walked and what was recorded.
+`ELF_DIR` holds the programs by address; `SELL.bin` and `BUY.bin` are two transaction fixtures on one pool written by `gpu/elf_megakernel/capture.py --transaction`. `./pool_fission_conformance --replay ELF_DIR 3 FIXTURE.bin...` is the check of the table above, and `tests/pool_fission_synthetic.c`, built with the same sources in its place, needs no fixtures. The environment variables are listed at the top of each test; `FISSION_ADVERSARIAL=50` makes half the users attackers, `FISSION_WARM=1` measures the second batch of an engine, `FISSION_NATIVE=2` compares native code with the interpreter, `FISSION_SHAPES=1` prints the tapes. `tests/path_store_conformance.c`, built with the same sources, takes `ELF_DIR ROUNDS FIXTURE.bin...` and tests the store of synthesized traces; `PATHS_SPIN=100000` measures the last one. `TRJITT_FISSION_DEBUG=64` says how the batch was walked and what was recorded.
 
 ## What is not done
 
-- With a user per transaction the batch as a whole stays below a million swaps per second on the machines measured; the serial recording rounds and memory-bound grouping are what is in the way. Paths recorded for one batch are not reused in the next. A path store does that, but its tapes are longer: nothing in them is folded away.
-- The GPU runs Phase 2 only, and only for batches whose every transaction has a recorded path that holds. Its shaders do not know the byte-order comparison the slicer now has (`TRJITT_FX_CMP8`), which has not occurred in a reduce tape so far.
-- An own account hashed by anything but a program-address derivation (`sol_sha256` of an address, say) pins the path to one user; the engine gives such a family up after three tries and executes it in full.
-- A batch puts no message into a normal form, as a path store does: two transactions with their ComputeBudget instructions in different places are of two families.
-- A fee payer that cannot pay and builtin instructions other than System transfer and account creation on symbolic operands have no recorded path.
-- The code generator is x86-64 only.
+- With a user per transaction the batch as a whole stays below a million swaps per second on the machines measured; the serial recording rounds and memory-bound grouping are what is in the way. What was recorded for one batch is not reused in the next. A store of synthesized traces does that, but its tapes are longer: nothing in them is folded away.
+- The GPU runs Phase 2 only, and only for batches whose every transaction has a recording that holds. Its shaders do not know the byte-order comparison the recorder now has (`TRJITT_FX_CMP8`), which has not occurred in a reduce tape so far.
+- An own account hashed by anything but a program-address derivation (`sol_sha256` of an address, say) pins the recording to one user; the engine gives such a family up after three tries and executes it in full.
+- A batch puts no message into a normal form, as a store of traces does: two transactions with their ComputeBudget instructions in different places are of two families.
+- A fee payer that cannot pay and builtin instructions other than System transfer and account creation on symbolic operands have no recording.
+- The code generator for whole-transaction traces is x86-64 only, and it is C.
 - The simulation engine does not check rent exemption at the end of a transaction; neither does this unless `keep_rent_exempt` is set.
+- Merged trace graphs have no builder and no host here.

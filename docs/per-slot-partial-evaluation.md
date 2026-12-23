@@ -6,7 +6,8 @@ input byte that is not per-call data (account count, keys, owners, flags, mint a
 headers, the instruction discriminator). `Trjitt.Ir.SlotSpecialize` partially evaluates a
 program on that frozen part and returns a *residual* program that is exchangeable for the
 original on every call that matches it. The exchange is a machine-checked theorem over the
-`PackedIr` semantics.
+`PackedIr` semantics. It starts from the program; [dynamic trace synthesis](symbolic-pool-fission.md)
+starts from its runs.
 
 Status. Three things were added in the second pass and each moved a measured number:
 

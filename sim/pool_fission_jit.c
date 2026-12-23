@@ -334,6 +334,9 @@ typedef struct FxGen {
     uint32_t  n_slots;
     size_t   *fail; uint32_t n_fail;
     size_t   *slow_from; uint32_t *slow_op; uint32_t n_slow;
+    /* a FORK: where its other side is jumped to from, and what was where */
+    struct { size_t from; int8_t *reg; int32_t *slot; uint32_t *use_at; int32_t holds[16]; } fork[FX_TREE_FORKS];
+    size_t    end[FX_TREE_FORKS + 1U]; uint32_t n_end;
 } FxGen;
 
 static inline uint32_t g_left(const FxGen *g, uint32_t v) { return g->use_end[v] - g->use_at[v]; }
@@ -444,7 +447,7 @@ static int g_operands(const FxTapeX *t, const TrjittFissionOp *o, uint32_t u[5U 
     int n = 0;
     switch (o->op) {
         case TRJITT_FX_LOAD: case TRJITT_FX_NOP: case TRJITT_FX_PART: case TRJITT_FX_CALLOUT:
-        case TRJITT_FX_ACCZ: case TRJITT_FX_ACCEQ: return 0;
+        case TRJITT_FX_ACCZ: case TRJITT_FX_ACCEQ: case FX_OP_ELSE: case FX_OP_END: return 0;
         case TRJITT_FX_UDIVMOD128: u[n++] = o->a; u[n++] = o->b; u[n++] = o->c; u[n++] = o->d; return n;
         case TRJITT_FX_RANGE: u[n++] = o->a; u[n++] = o->b; u[n++] = o->c; return n;
         case TRJITT_FX_LOADX: u[n++] = o->b; return n;
@@ -471,6 +474,39 @@ static FxX g_place(FxGen *g, const TrjittFissionOp *o, uint8_t tmp) {
     return x_mem(tmp, (int32_t)(o->imm & 0xFFFFFFU));
 }
 
+/* The ways part. Both sides start with every value where it is now; what the first side moves or spills is
+ * undone for the second. The uses that the first side has are counted as still to come there: a value is
+ * then kept for longer than it is needed, never for less. */
+static void g_fork(FxGen *g, const TrjittFissionOp *o) {
+    FxAsm *a = &g->a;
+    if (o->imm >= FX_TREE_FORKS) { a->bad = 1; return; }
+    const FxX x = g_x(g, o->a);
+    if (x.kind == X_IMM) { a->bad = 1; return; }
+    if (x.kind == X_REG) a_test(a, 1, x.r, x.r); else a_alui(a, 1, X_CMP, x, 0);
+    g_used(g, o->a);
+    const size_t nv = (size_t)g->nv + 8U;
+    int8_t *reg = (int8_t *)malloc(nv); int32_t *slot = (int32_t *)malloc(nv * 4U); uint32_t *use_at = (uint32_t *)malloc(nv * 4U);
+    g->fork[o->imm].reg = reg; g->fork[o->imm].slot = slot; g->fork[o->imm].use_at = use_at;
+    if (!reg || !slot || !use_at) { a->bad = 1; return; }
+    memcpy(reg, g->reg, nv); memcpy(slot, g->slot, nv * 4U); memcpy(use_at, g->use_at, nv * 4U);
+    memcpy(g->fork[o->imm].holds, g->holds, sizeof(g->holds));
+    g->fork[o->imm].from = a_jcc(a, o->aux ? CC_E : CC_NE);
+}
+static void g_else(FxGen *g, const TrjittFissionOp *o) {
+    if (o->imm >= FX_TREE_FORKS || !g->fork[o->imm].reg) { g->a.bad = 1; return; }
+    const size_t nv = (size_t)g->nv + 8U;
+    a_here(&g->a, g->fork[o->imm].from);
+    memcpy(g->reg, g->fork[o->imm].reg, nv); memcpy(g->slot, g->fork[o->imm].slot, nv * 4U); memcpy(g->use_at, g->fork[o->imm].use_at, nv * 4U);
+    memcpy(g->holds, g->fork[o->imm].holds, sizeof(g->holds));
+}
+static void g_end(FxGen *g, const TrjittFissionOp *o) {
+    if (g->n_end > FX_TREE_FORKS) { g->a.bad = 1; return; }
+    a_movi(&g->a, RAX, o->imm);
+    a_store(&g->a, x_mem(R8, 8), RAX);
+    a_movi(&g->a, RAX, 1ULL);
+    g->end[g->n_end++] = a_jmp(&g->a);
+}
+
 static void g_op(FxGen *g, uint32_t i) {
     FxAsm *a = &g->a;
     const FxTapeX *t = g->t;
@@ -479,6 +515,9 @@ static void g_op(FxGen *g, uint32_t i) {
     const int dead = (g_left(g, self) == 0U);
     switch (o->op) {
         case TRJITT_FX_NOP: case TRJITT_FX_PART: return;
+        case FX_OP_FORK: g_fork(g, o); return;
+        case FX_OP_ELSE: g_else(g, o); return;
+        case FX_OP_END:  g_end(g, o); return;
 
         case TRJITT_FX_LOAD: {
             if (t->kind == FX_TAPE_POST) {
@@ -853,7 +892,7 @@ static void g_op(FxGen *g, uint32_t i) {
 }
 
 FxTapeFn fx_jit_tape(FxCode *c, const FxTapeX *t) {
-    if (!c || t->n_ops == 0U || t->n_ops > 12000U) return NULL;
+    if (!c || t->n_ops == 0U || t->n_ops > FX_TREE_OPS) return NULL;
     FxGen g;
     memset(&g, 0, sizeof(g));
     g.code = c; g.t = t; g.base = t->n_params + t->n_consts; g.nv = g.base + t->n_ops;
@@ -872,6 +911,7 @@ FxTapeFn fx_jit_tape(FxCode *c, const FxTapeX *t) {
     for (uint32_t i = 0U; i < t->n_ops; i++) {
         const TrjittFissionOp *o = &t->ops[i];
         if (o->op == TRJITT_FX_STORE || o->op == TRJITT_FX_STOREX) stored = 1;
+        else if (o->op == FX_OP_END) stored = 0;
         else if (stored && o->op != TRJITT_FX_NOP) goto done;
         const int n = g_operands(t, o, u);
         for (int j = 0; j < n; j++) g.use_end[u[j]]++;
@@ -897,6 +937,7 @@ FxTapeFn fx_jit_tape(FxCode *c, const FxTapeX *t) {
     a_movi(&g.a, RAX, 0ULL);
     a_link(&g.a, a_jmp(&g.a), leave);
     for (uint32_t i = 0U; i < g.n_fail; i++) a_link(&g.a, g.fail[i], fail);
+    for (uint32_t i = 0U; i < g.n_end; i++) a_link(&g.a, g.end[i], leave);
     {
         uint32_t frame = (uint32_t)FRAME_SLOT + 8U * g.n_slots;
         frame = ((frame + 15U) & ~15U) + 8U;            /* six registers and the return address are pushed: 16-byte aligned again */
@@ -905,6 +946,7 @@ FxTapeFn fx_jit_tape(FxCode *c, const FxTapeX *t) {
     }
     { void *p = fx_code_publish(c, g.a.p, g.a.n); memcpy(&fn, &p, sizeof(fn)); }
 done:
+    for (uint32_t i = 0U; i < FX_TREE_FORKS; i++) { free(g.fork[i].reg); free(g.fork[i].slot); free(g.fork[i].use_at); }
     free(g.reg); free(g.slot); free(g.use_at); free(g.use_end); free(g.use); free(g.fail); free(g.slow_from); free(g.a.p);
     return fn;
 }

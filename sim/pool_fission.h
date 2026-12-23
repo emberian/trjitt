@@ -389,6 +389,9 @@ int64_t  trjitt_fission_certify_callee(const TrjittFissionBatch *b, uint32_t i, 
  * The limit of compute units is no part of the structure. A path holds for every limit that what it takes
  * fits in, and for no lower one.
  *
+ * The published paths of a structure, up to eight, are one piece of code besides: what they have in common runs
+ * once, up to the guards on which they part.
+ *
  * An account may be reached at a place the path computes, like the next entry of a ring buffer: the
  * bytes move with the index, under guards that keep them inside the account and apart from all else
  * the path touches.

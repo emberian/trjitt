@@ -416,6 +416,82 @@ theorem storeCell_spec {E : World} {F : FEnv} {δ : Nat → Int} (hw : WinsOk E 
 
 /-! ## Words of cells -/
 
+theorem wholeByte_is {E : World} {F : FEnv} {δ : Nat → Int} (hw : WinsOk E F.X.wins δ) {t : Tab} (ok : Ok E t) : ∀ (d : Nat) (x : Atom) (i : Nat), i < 8 →
+    (wholeByte F t d x i).Is E F.X.wins (byteOf (x.val E) i) := by
+  intro d
+  induction d with
+  | zero => intro x i hi; exact (storeCell_spec hw ok x hi).1
+  | succ d ih =>
+    intro x i hi
+    have plain := (storeCell_spec hw ok x hi).1
+    have zero : ∀ a, byteFrom t 10 a i = some (.k 0) → byteOf (a.val E) i = 0 := fun a ha => by
+      have := (byteFrom_sound (ws := F.X.wins) ok _ _ _ _ ha).1
+      simpa [Cell.Is, byteAt, hi] using this
+    unfold wholeByte
+    split
+    · rename_i c hc
+      have := (byteFrom_sound (ws := F.X.wins) ok _ _ _ _ hc).1
+      simpa [byteAt, hi] using this
+    · split
+      · rename_i a s hg
+        split
+        · rename_i hs
+          obtain ⟨k, hk, e1, e2, e3⟩ := shr_amt hs.1
+          have hl := hs.2
+          rw [ok.get hg]
+          rw [e2] at hl ⊢
+          simp only [Node.val, BinOp.eval, Atom.val_k]
+          rw [e3, e1, byteOf_shr _ hk hi]
+          have := ih a (i + k) hl
+          simpa [byteAt, hl] using this
+        · exact plain
+      · rename_i a s hg
+        split
+        · rename_i hs
+          obtain ⟨k, hk, e1, e2, e3⟩ := shr_amt hs.1
+          have hl := hs.2
+          rw [ok.get hg]
+          rw [e2] at hl ⊢
+          simp only [Node.val, BinOp.eval, Atom.val_k]
+          rw [e3, e1, byteOf_shl _ hk hi, if_neg (by omega)]
+          exact ih a (i - k) (by omega)
+        · exact plain
+      · rename_i a m hg
+        split
+        · rename_i hm
+          rw [ok.get hg]
+          simp only [Node.val, BinOp.eval, Atom.val_k]
+          rw [byteOf_and _ _ hi, hm, and_ff]
+          exact ih a i hi
+        · exact plain
+      · rename_i a b hg
+        split
+        · rename_i hz
+          rw [ok.get hg]
+          simp only [Node.val, BinOp.eval]
+          rw [byteOf_or _ _ hi, zero a hz]
+          simpa using ih b i hi
+        · split
+          · rename_i hz
+            rw [ok.get hg]
+            simp only [Node.val, BinOp.eval]
+            rw [byteOf_or _ _ hi, zero b hz]
+            simpa using ih a i hi
+          · exact plain
+      · exact plain
+
+theorem wholeCell_is {E : World} {F : FEnv} {δ : Nat → Int} (hw : WinsOk E F.X.wins δ) {t : Tab} (ok : Ok E t) {c : Cell} {b : UInt8} (h : c.Is E F.X.wins b) :
+    (wholeCell F t c).Is E F.X.wins b := by
+  unfold wholeCell
+  split
+  · rename_i n i
+    split
+    · rename_i hi
+      rw [h.1]
+      exact wholeByte_is hw ok 12 (.v n) i hi
+    · exact h
+  · exact h
+
 /-- The cells `cs` say `b k, b (k + 1), …`. -/
 def CellsAre (E : World) (ws : Array Win) (b : Nat → UInt8) (k : Nat) (cs : List Cell) : Prop :=
   ∀ i, (h : i < cs.length) → cs[i].Is E ws (b (k + i)) ∧ cs[i].Ok ws

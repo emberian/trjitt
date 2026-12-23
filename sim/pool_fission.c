@@ -4183,6 +4183,7 @@ typedef struct FxKept {
     uint64_t     fee, wrote[2];
     uint32_t     tag, kin;
     uint8_t      state;         /* 0 recorded, 1 published, 2 dropped */
+    const struct FxTree *tree;  /* it and paths of its structure that were published before it, as one; or NULL */
 } FxKept;
 
 #define FX_KIN_PATHS 48U
@@ -4190,13 +4191,18 @@ typedef struct FxKept {
 #define FX_KIN_CHUNKS 1024U
 #define FX_SHARED_KIN 2048U             /* structures of a store in shared memory, */
 #define FX_PATH_ROOM  (4U << 20)        /* and what has to be left of either memory to record another path */
-/* A structure. All of it but `path`, `first` and `n_path` is as it was before anybody could see it. */
+/* Paths of one structure whose beginnings they share: code that goes through these once. */
+#define FX_TREE_PATHS 8U
+typedef struct FxTree { FxTapeFn fn; uint32_t n, path[FX_TREE_PATHS]; } FxTree;
+
+/* A structure. All of it but `path`, `tree`, `first` and `n_path` is as it was before anybody could see it. */
 typedef struct FxKin {
     uint64_t    hash;
     TrjittSimTx tx;                     /* a transaction of it */
     FxKinAcct  *acct;
     uint64_t    cu_limit;               /* the limit of its transactions, where the structure decides it */
     uint32_t    path[FX_KIN_PATHS];     /* numbers of published paths, + 1; 0 is a free place */
+    const FxTree *tree;                 /* of published paths only, or NULL */
     uint32_t    first, n_path;          /* the place of the one that held last; how many there are */
     uint32_t    evict;                  /* the place that makes room next */
     uint32_t    next;                   /* in its bucket, + 1 */
@@ -4249,7 +4255,6 @@ static inline void fx_count(uint64_t *c, uint64_t n) { __atomic_fetch_add(c, n, 
  * order of the accounts, which wallets take from their addresses. So a transaction is put into one form: no
  * such instructions, no such accounts, and the others in the order in which the instructions first name them,
  * signers before the others and writable before read-only, as a header can say it. */
-#define FX_NORM_IXS  64U
 #define FX_NORM_REFS 4096U
 typedef struct FxNorm {
     const TrjittSimTx       *tx;        /* `own`, or the transaction as it came */
@@ -4403,10 +4408,26 @@ static void fx_kept_where(const FxKept *p, uint32_t pi, uint8_t **slots) {
     free(v);
 }
 
+static uint64_t fx_limit_for(const TrjittPathStore *s, uint32_t kin, const FxNorm *z) {
+    return (z->tx->host_rules & TRJITT_SIM_HOST_LIMITS) ? fx_limit_of(z->tx) : fx_kin_at(s, kin)->cu_limit;
+}
+/* What to say of a transaction for which path `pi` held, with `units` taken by its form. */
+static void fx_kept_outcome(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, uint64_t units, TrjittPathOutcome *out) {
+    const FxKept *p = &s->kept[pi];
+    *out = (TrjittPathOutcome){ .err = p->err, .path = pi, .tag = p->tag, .units_consumed = units + fx_norm_units(z, &p->err), .fee_lamports = p->fee, .wrote = { p->wrote[0], p->wrote[1] } };
+    if (z->tx != &z->own) return;
+    if (p->err.kind != TRJITT_SIM_OK) out->err.ix_index = z->ix_from[p->err.ix_index];
+    out->wrote[0] = out->wrote[1] = 0ULL;
+    for (uint32_t w = 0U; w < 2U; w++) for (uint64_t m = p->wrote[w]; m; m &= m - 1ULL) {
+        const uint32_t a = z->from[w * 64U + (uint32_t)__builtin_ctzll(m)];
+        out->wrote[a >> 6] |= 1ULL << (a & 63U);
+    }
+}
+
 /* Run path `pi` on a transaction of its structure. */
 static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, FxEnv *env, uint8_t **slots, TrjittPathOutcome *out) {
     const FxKept *p = &s->kept[pi];
-    const uint64_t limit = (z->tx->host_rules & TRJITT_SIM_HOST_LIMITS) ? fx_limit_of(z->tx) : fx_kin_at(s, p->kin)->cu_limit, budget = fx_norm_units(z, &p->err);
+    const uint64_t limit = fx_limit_for(s, p->kin, z), budget = fx_norm_units(z, &p->err);
     if (limit < budget) return 0;
     env->cu_limit = limit - budget;
     uint64_t units = 0ULL;
@@ -4420,16 +4441,26 @@ static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, F
         if (v != few) free(v);
         if (!held) return 0;
     }
-    *out = (TrjittPathOutcome){ .err = p->err, .path = pi, .tag = p->tag, .units_consumed = units + budget, .fee_lamports = p->fee, .wrote = { p->wrote[0], p->wrote[1] } };
-    if (z->tx == &z->own) {
-        if (p->err.kind != TRJITT_SIM_OK) out->err.ix_index = z->ix_from[p->err.ix_index];
-        out->wrote[0] = out->wrote[1] = 0ULL;
-        for (uint32_t w = 0U; w < 2U; w++) for (uint64_t m = p->wrote[w]; m; m &= m - 1ULL) {
-            const uint32_t a = z->from[w * 64U + (uint32_t)__builtin_ctzll(m)];
-            out->wrote[a >> 6] |= 1ULL << (a & 63U);
-        }
-    }
+    fx_kept_outcome(s, pi, z, units, out);
     return 1;
+}
+
+/* Run the paths of a tree. */
+static int fx_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTree *t, const FxNorm *z, FxEnv *env, uint8_t **slots, TrjittPathOutcome *out) {
+    const uint64_t limit = fx_limit_for(s, kin, z);
+    uint64_t left[2] = { 0ULL, 0ULL };
+    for (uint32_t k = 0U; k <= z->tx->instructions_len; k++) {
+        const TrjittSimErr e = { k ? TRJITT_SIM_IX_ERR_CUSTOM : TRJITT_SIM_OK, k ? k - 1U : 0U, 0U };
+        const uint64_t budget = fx_norm_units(z, &e);
+        env->by[k] = limit > budget ? limit - budget : 0ULL;
+    }
+    if (!t->fn(slots, NULL, left)) return 0;
+    fx_kept_outcome(s, t->path[left[1]], z, left[0], out);
+    return 1;
+}
+static inline int fx_tree_has(const FxTree *t, uint32_t path) {
+    for (uint32_t i = 0U; t && i < t->n; i++) if (t->path[i] == path) return 1;
+    return 0;
 }
 
 int trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathOutcome *out) {
@@ -4442,17 +4473,20 @@ int trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathA
     FxKin *k = fx_kin_at(s, ki);
     if (!__atomic_load_n(&k->n_path, __ATOMIC_ACQUIRE)) return 0;
     uint8_t *slots[FX_SLOT_IX + FX_NORM_IXS];
-    FxEnv env = { *clock, 0ULL };
+    FxEnv env;
+    env.clock = *clock;
     fx_slots(&z, &env, slots);
+    const FxTree *tree = __atomic_load_n(&k->tree, __ATOMIC_ACQUIRE);
     const uint32_t first = __atomic_load_n(&k->first, __ATOMIC_RELAXED);
     uint32_t tried = 0U;
     int held = 0;
+    if (tree) { tried++; held = fx_tree_run(s, ki, tree, &z, &env, slots, out); }
     for (uint32_t i = 0U; i <= FX_KIN_PATHS && !held; i++) {
         /* the one that held last, then the others */
         const uint32_t at = i ? i - 1U : first;
         if (i && at == first) continue;
         const uint32_t pi = __atomic_load_n(&k->path[at], __ATOMIC_ACQUIRE);
-        if (!pi || __atomic_load_n(&s->kept[pi - 1U].state, __ATOMIC_ACQUIRE) != 1U) continue;
+        if (!pi || __atomic_load_n(&s->kept[pi - 1U].state, __ATOMIC_ACQUIRE) != 1U || fx_tree_has(tree, pi - 1U)) continue;
         tried++;
         held = fx_kept_run(s, pi - 1U, &z, &env, slots, out);
         if (held && at != first) __atomic_store_n(&k->first, at, __ATOMIC_RELAXED);
@@ -4467,7 +4501,8 @@ int trjitt_path_try(TrjittPathStore *s, uint32_t path, const TrjittSimTx *tx, co
     if (!s || path >= __atomic_load_n(&s->n_kept, __ATOMIC_ACQUIRE) || !tx || !ac || !clock || !out || !fx_norm(tx, ac, &z)) return 0;
     if (!fx_in_kin(fx_kin_at(s, s->kept[path].kin), z.tx, z.ac)) return 0;
     uint8_t *slots[FX_SLOT_IX + FX_NORM_IXS];
-    FxEnv env = { *clock, 0ULL };
+    FxEnv env;
+    env.clock = *clock;
     fx_slots(&z, &env, slots);
     return fx_kept_run(s, path, &z, &env, slots, out);
 }
@@ -4475,6 +4510,7 @@ int trjitt_path_try(TrjittPathStore *s, uint32_t path, const TrjittSimTx *tx, co
 /* The two below: with `mu` held. */
 static void fx_unlist(TrjittPathStore *s, uint32_t path) {
     FxKin *k = fx_kin_at(s, s->kept[path].kin);
+    if (fx_tree_has(k->tree, path)) __atomic_store_n(&k->tree, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&s->kept[path].state, 2U, __ATOMIC_RELEASE);
     for (uint32_t i = 0U; i < FX_KIN_PATHS; i++) if (k->path[i] == path + 1U) {
         __atomic_store_n(&k->path[i], 0U, __ATOMIC_RELEASE);
@@ -4503,6 +4539,10 @@ void trjitt_path_publish(TrjittPathStore *s, uint32_t path, uint32_t tag) {
         __atomic_store_n(&k->path[at], path + 1U, __ATOMIC_RELEASE);
         __atomic_store_n(&k->first, at, __ATOMIC_RELAXED);
         __atomic_store_n(&k->n_path, k->n_path + 1U, __ATOMIC_RELEASE);
+        const FxTree *t = s->kept[path].tree;
+        int whole = t != NULL;
+        for (uint32_t i = 0U; whole && i < t->n; i++) whole = s->kept[t->path[i]].state == 1U;
+        if (whole) __atomic_store_n(&k->tree, t, __ATOMIC_RELEASE);
         s->st.n_published++;
     }
     fx_unlock(&s->mu);
@@ -4585,6 +4625,337 @@ static uint32_t fx_keep_tape(TrjittPathStore *s, const FxRec *rec, FxKept *p, co
 done:
     free(t); free(fv); free(ones); free(none); free(idx);
     return why;
+}
+
+/* ---- several paths as one ----
+ *
+ * Two recordings of one structure do the same until a comparison comes out differently. A tree has their common
+ * beginning once and forks at the guard on which they part (`FissionTree.lean`; `evalTree_leaf`: what a tree
+ * gives, the tape on the way to its leaf gives). It is made of tapes that the checker has accepted, and before
+ * it is compiled it is held against them (`fx_tree_check`): on the way to every leaf stand all operations of the
+ * leaf's tape, on the same operands, and no other store. A path that cannot be joined with the others is left
+ * out, and tried after the tree. */
+
+typedef struct FxTw {
+    const FxTapeX *x;
+    uint16_t *num;              /* what each of its operations is in the tree */
+    uint16_t *cmap;             /* and each of its constants */
+    uint32_t  i, path, by;      /* the next operation; the path; which of `FxEnv.by` is its limit */
+    uint32_t *wait, n_wait;     /* guards it has passed that are not in the tree yet */
+    uint8_t  *has;              /* per operation of the tree: it is one of its own */
+} FxTw;
+typedef struct FxTb {
+    TrjittFissionOp *ops; uint32_t n;
+    uint64_t *consts; uint32_t nc;
+    FxTapeCall *calls; uint32_t n_calls;
+    const TrjittSimdProgram *ro[8]; uint32_t n_ro;
+    uint32_t *cse, *log; uint32_t n_log;    /* operations by content, and in the order they were entered */
+    uint32_t n_fork, n_leaf, path[FX_TREE_PATHS];
+    int      bad;
+} FxTb;
+#define FX_TB_CSE (4U * FX_TREE_OPS)
+
+static uint16_t fx_tw_ref(const FxTw *w, uint16_t r) { return r < w->x->n_consts ? w->cmap[r] : w->num[r - w->x->n_consts]; }
+/* Its next operation as the tree has it. */
+static TrjittFissionOp fx_tw_op(FxTb *b, const FxTw *w, uint32_t i) {
+    TrjittFissionOp o = w->x->ops[i];
+    uint16_t *f[4];
+    const int n = (o.op == TRJITT_FX_CALLOUT) ? 0 : fx_op_refs(&o, f);
+    for (int k = 0; k < n; k++) *f[k] = fx_tw_ref(w, *f[k]);
+    o.d = 0U; o.pad = 0U;
+    if (o.op == TRJITT_FX_LOAD && o.imm == FX_AT_LIMIT) o.imm = FX_AT_BY(w->by);
+    if (o.op == TRJITT_FX_ROLOAD) {
+        const TrjittSimdProgram *p = w->x->ro[o.imm];
+        uint32_t r = 0U;
+        while (r < b->n_ro && b->ro[r] != p) r++;
+        if (r == 8U) b->bad = 1; else { if (r == b->n_ro) b->ro[b->n_ro++] = p; o.imm = r; }
+    }
+    return o;
+}
+static uint16_t fx_tb_put(FxTb *b, TrjittFissionOp o) {
+    if (b->n + 2U >= FX_TREE_OPS || b->nc + b->n + 2U > 0xFFFFU) { b->bad = 1; return 0U; }
+    b->ops[b->n] = o;
+    return (uint16_t)(b->nc + b->n++);
+}
+static uint16_t fx_tb_pure(FxTb *b, TrjittFissionOp o) {
+    uint64_t w[2];
+    memcpy(w, &o, 16U);
+    uint64_t h = (w[0] ^ (w[1] * 0x9E3779B97F4A7C15ULL)) * 0xD6E8FEB86659FD93ULL;
+    uint32_t at = (uint32_t)((h ^ (h >> 32)) % FX_TB_CSE);
+    for (; b->cse[at]; at = (at + 1U) % FX_TB_CSE) if (memcmp(&b->ops[b->cse[at] - 1U], &o, 16U) == 0) return (uint16_t)(b->nc + b->cse[at] - 1U);
+    const uint16_t v = fx_tb_put(b, o);
+    if (b->bad) return v;
+    b->cse[at] = b->n; b->log[b->n_log++] = at;
+    return v;
+}
+static inline int fx_op_is_pure(uint8_t op) { return op == TRJITT_FX_NOP || op == TRJITT_FX_LOAD || op == TRJITT_FX_LOADX || fx_op_is_unary(op) || fx_op_is_binary(op); }
+/* Operations that belong together from operation `i` on. */
+static uint32_t fx_tw_unit(const FxTw *w, uint32_t i) {
+    const TrjittFissionOp *o = w->x->ops;
+    uint32_t n = 1U;
+    if (o[i].op == TRJITT_FX_CALLF) return 2U + w->x->calls[o[i].imm].n_out;
+    if (o[i].op == TRJITT_FX_ACCZ) while (i + n < w->x->n_ops && o[i + n - 1U].op != TRJITT_FX_ACCEQ) n++;
+    return n;
+}
+/* Do both do the same thing next? */
+static int fx_tw_same(FxTb *b, const FxTw *p, const FxTw *q) {
+    const uint32_t n = fx_tw_unit(p, p->i);
+    if (q->i >= q->x->n_ops || fx_tw_unit(q, q->i) != n) return 0;
+    const TrjittFissionOp *o = &p->x->ops[p->i], *r = &q->x->ops[q->i];
+    if (o->op == TRJITT_FX_CALLF && r->op == TRJITT_FX_CALLF) {
+        const FxTapeCall *c = &p->x->calls[o->imm], *d = &q->x->calls[r->imm];
+        if (c->n_in != d->n_in || c->n_out != d->n_out || memcmp(&((const FxShapeCall *)c->ctx)->c, &((const FxShapeCall *)d->ctx)->c, sizeof(FxCall)) != 0) return 0;
+        for (uint32_t j = 0U; j < 5U; j++) if (fx_tw_ref(p, c->reg[j]) != fx_tw_ref(q, d->reg[j])) return 0;
+        for (uint32_t j = 0U; j < c->n_in; j++) if (fx_tw_ref(p, c->in[j]) != fx_tw_ref(q, d->in[j])) return 0;
+        return 1;
+    }
+    for (uint32_t k = 0U; k < n; k++) {
+        const TrjittFissionOp x = fx_tw_op(b, p, p->i + k), y = fx_tw_op(b, q, q->i + k);
+        if (memcmp(&x, &y, sizeof(x)) != 0) return 0;
+    }
+    return 1;
+}
+/* `p`'s next unit into the tree. */
+static uint16_t fx_tb_unit(FxTb *b, const FxTw *p) {
+    const uint32_t n = fx_tw_unit(p, p->i);
+    uint16_t v = 0U;
+    for (uint32_t k = 0U; k < n && !b->bad; k++) {
+        TrjittFissionOp o = fx_tw_op(b, p, p->i + k);
+        if (o.op == TRJITT_FX_CALLF) {
+            const FxTapeCall *c = &p->x->calls[o.imm];
+            FxTapeCall *d = &b->calls[b->n_calls];
+            *d = *c;
+            for (uint32_t j = 0U; j < 5U; j++) d->reg[j] = fx_tw_ref(p, c->reg[j]);
+            for (uint32_t j = 0U; j < c->n_in; j++) d->in[j] = fx_tw_ref(p, c->in[j]);
+        }
+        if (o.op == TRJITT_FX_CALLF || o.op == TRJITT_FX_CALLOUT) { o.imm = b->n_calls; b->n_calls += k + 1U == n; }
+        const uint16_t at = fx_tb_put(b, o);
+        if (!k) v = at;
+    }
+    return v;
+}
+static void fx_tw_is(const FxTb *b, FxTw *p, uint32_t i, uint16_t v) { p->num[i] = v; if (v >= b->nc) p->has[v - b->nc] = 1U; }
+static void fx_tw_step(const FxTb *b, FxTw *p, uint16_t v) {
+    const uint32_t n = fx_tw_unit(p, p->i);
+    for (uint32_t k = 0U; k < n; k++) fx_tw_is(b, p, p->i + k, (uint16_t)(v + k));
+    p->i += n;
+}
+/* A guard of `q`, waiting or next, that says the same as `g` (1), the opposite (2), or that the value `g` finds to be one
+ * constant is another (3); 0: it has none. `at`: its operation. */
+static int fx_tw_guard(FxTb *b, const FxTw *q, const TrjittFissionOp *g, uint32_t *at) {
+    int excl = 0;
+    for (uint32_t k = 0U; k <= q->n_wait; k++) {
+        const uint32_t i = k < q->n_wait ? q->wait[k] : q->i;
+        if (i >= q->x->n_ops || q->x->ops[i].op != TRJITT_FX_GUARD) continue;
+        const TrjittFissionOp r = fx_tw_op(b, q, i);
+        if (r.a == g->a) { *at = i; return r.aux == g->aux ? 1 : 2; }
+        if (excl || r.a < b->nc || g->a < b->nc || !g->aux || !r.aux) continue;
+        const TrjittFissionOp *x = &b->ops[g->a - b->nc], *y = &b->ops[r.a - b->nc];
+        if (x->op == TRJITT_FX_EQ && y->op == TRJITT_FX_EQ && x->a == y->a && x->b < b->nc && y->b < b->nc && x->b != y->b) { *at = i; excl = 3; }
+    }
+    return excl;
+}
+/* Guard `i` of `p` is operation `v` of the tree. */
+static void fx_tw_passed(const FxTb *b, FxTw *p, uint32_t i, uint16_t v) {
+    fx_tw_is(b, p, i, v);
+    if (i == p->i) { p->i++; return; }
+    uint32_t m = 0U;
+    for (uint32_t k = 0U; k < p->n_wait; k++) if (p->wait[k] != i) p->wait[m++] = p->wait[k];
+    p->n_wait = m;
+}
+
+static void fx_tb_build(FxTb *b, FxTw **w, uint32_t n);
+/* The paths part at guard `i` of `p`: `side[k]` is what `fx_tw_guard` says of `w[k]` (0: it is left out), `at[k]` its guard. */
+static void fx_tb_part(FxTb *b, FxTw **w, uint32_t *n, const TrjittFissionOp *g, const int *side, const uint32_t *at) {
+    FxTw *with[FX_TREE_PATHS], *other[FX_TREE_PATHS];
+    uint32_t nw = 0U, no = 0U;
+    const uint32_t f = b->n_fork++;
+    const uint16_t v = fx_tb_put(b, (TrjittFissionOp){ .op = FX_OP_FORK, .aux = g->aux ? 1U : 0U, .a = g->a, .imm = f });
+    for (uint32_t k = 0U; k < *n; k++) if (side[k] == 1) { fx_tw_passed(b, w[k], at[k], v); with[nw++] = w[k]; }
+    const uint32_t mark = b->n_log;
+    fx_tb_build(b, with, nw);
+    if (b->bad) return;
+    /* what the first side computed is not there on the second */
+    while (b->n_log > mark) b->cse[b->log[--b->n_log]] = 0U;
+    const uint16_t e = fx_tb_put(b, (TrjittFissionOp){ .op = FX_OP_ELSE, .imm = f });
+    for (uint32_t k = 0U; k < *n; k++) if (side[k] > 1) { if (side[k] == 2) fx_tw_passed(b, w[k], at[k], e); other[no++] = w[k]; }
+    for (uint32_t k = 0U; k < no; k++) w[k] = other[k];
+    *n = no;
+}
+
+/* The tree of the paths `w[0 .. n)`, which have done the same so far. Values are computed where a path has them; a
+ * guard is free to come later than its value, but it has to come before the path ends. */
+static void fx_tb_build(FxTb *b, FxTw **w, uint32_t n) {
+    while (n && !b->bad) {
+        if (n == 1U) while (w[0]->n_wait && !b->bad) { const uint32_t i = w[0]->wait[0]; fx_tw_passed(b, w[0], i, fx_tb_pure(b, fx_tw_op(b, w[0], i))); }
+        for (uint32_t k = 0U; k < n; k++) {
+            FxTw *p = w[k];
+            while (p->i < p->x->n_ops && fx_op_is_pure(p->x->ops[p->i].op) && !b->bad) { const uint16_t v = fx_tb_pure(b, fx_tw_op(b, p, p->i)); fx_tw_is(b, p, p->i++, v); }
+        }
+        if (b->bad) return;
+        FxTw *p = w[0];
+        if (n == 1U) {
+            if (p->i == p->x->n_ops) {
+                b->path[b->n_leaf] = p->path;
+                (void)fx_tb_put(b, (TrjittFissionOp){ .op = FX_OP_END, .imm = b->n_leaf++ });
+                return;
+            }
+            fx_tw_step(b, p, p->x->ops[p->i].op == TRJITT_FX_GUARD ? fx_tb_pure(b, fx_tw_op(b, p, p->i)) : fx_tb_unit(b, p));
+            continue;
+        }
+        /* Whose guard, waiting or next, settles something for all of them? */
+        int side[FX_TREE_PATHS], done = 0;
+        uint32_t at[FX_TREE_PATHS];
+        for (uint32_t l = 0U; l < n && !done; l++) for (uint32_t q = 0U; q <= w[l]->n_wait && !done; q++) {
+            const uint32_t i = q < w[l]->n_wait ? w[l]->wait[q] : w[l]->i;
+            if (i >= w[l]->x->n_ops || w[l]->x->ops[i].op != TRJITT_FX_GUARD) continue;
+            const TrjittFissionOp g = fx_tw_op(b, w[l], i);
+            uint32_t same = 0U, part = 0U, lacks = 0U;
+            for (uint32_t k = 0U; k < n; k++) {
+                if (k == l) { side[k] = 1; at[k] = i; same++; continue; }
+                side[k] = fx_tw_guard(b, w[k], &g, &at[k]);
+                same += side[k] == 1; part += side[k] > 1;
+                lacks += side[k] == 0 && g.a >= b->nc && w[k]->has[g.a - b->nc];
+            }
+            if (same == n) {
+                const uint16_t v = fx_tb_pure(b, g);
+                for (uint32_t k = 0U; k < n; k++) fx_tw_passed(b, w[k], at[k], v);
+                done = 1;
+            } else if (same + part == n && g.a >= b->nc && b->n_fork < FX_TREE_FORKS) { fx_tb_part(b, w, &n, &g, side, at); done = 1; }
+            else if (q == w[l]->n_wait && same + part + lacks == n && !part) {
+                /* the others have the value and ask nothing of it: this one asks later */
+                for (uint32_t k = 0U; k < n; k++) if (side[k] == 1 && at[k] == w[k]->i) w[k]->wait[w[k]->n_wait++] = w[k]->i++;
+                done = 1;
+            }
+        }
+        if (done) continue;
+        /* or is the next thing the same for all? Then it is no guard. */
+        uint32_t best = 0U, most = 0U;
+        for (uint32_t l = 0U; l < n; l++) {
+            if (w[l]->i >= w[l]->x->n_ops) continue;
+            uint32_t same = 0U;
+            for (uint32_t k = 0U; k < n; k++) same += k == l || fx_tw_same(b, w[l], w[k]);
+            if (same > most) { most = same; best = l; }
+        }
+        /* what else there is to do is done without those that do not do it */
+        p = w[best];
+        const uint8_t op = p->x->ops[p->i].op;
+        const int ends = op == TRJITT_FX_OUT || op == TRJITT_FX_STORE || op == TRJITT_FX_STOREX;
+        FxTw *with[FX_TREE_PATHS];
+        uint32_t nw = 0U;
+        for (uint32_t k = 0U; k < n; k++) if (k == best || (!ends && fx_tw_same(b, p, w[k]))) with[nw++] = w[k];
+        if (nw == n) { const uint16_t v = fx_tb_unit(b, p); for (uint32_t k = 0U; k < n; k++) fx_tw_step(b, w[k], v); }
+        for (uint32_t k = 0U; k < nw; k++) w[k] = with[k];
+        n = nw;
+        if (op == TRJITT_FX_GUARD && nw > 1U) n = 1U;       /* nothing settles it for more */
+    }
+}
+
+/* Is what stands on the way to leaf `leaf` the tape `w->x`? `on`: scratch, a byte per operation of the tree. */
+static int fx_tree_check(FxTb *b, const FxTw *w, uint32_t leaf, uint8_t *on) {
+    /* the way: from the leaf's END back, over the sides of forks that were left */
+    memset(on, 0, b->n);
+    uint32_t end = 0U, effects = 0U, mine = 0U;
+    while (end < b->n && !(b->ops[end].op == FX_OP_END && b->ops[end].imm == leaf)) end++;
+    if (end == b->n) return 0;
+    for (uint32_t i = end + 1U; i-- > 0U;) {
+        on[i] = 1U;
+        if (b->ops[i].op != FX_OP_ELSE) continue;
+        const uint32_t f = b->ops[i].imm;
+        while (i > 0U && !(b->ops[i].op == FX_OP_FORK && b->ops[i].imm == f)) i--;      /* the other side is not on it */
+        on[i] = 2U;                                                                    /* and the fork went the other way */
+    }
+    for (uint32_t i = 0U; i <= end; i++) effects += on[i] && (b->ops[i].op == TRJITT_FX_STORE || b->ops[i].op == TRJITT_FX_STOREX || b->ops[i].op == TRJITT_FX_OUT);
+    uint32_t last = 0U;
+    for (uint32_t i = 0U; i < w->x->n_ops; i++) {
+        const uint32_t at = (uint32_t)w->num[i] - b->nc;
+        TrjittFissionOp o = fx_tw_op(b, w, i);
+        if (at > end || !on[at]) return 0;
+        const TrjittFissionOp *t = &b->ops[at];
+        if (o.op == TRJITT_FX_GUARD) {
+            if (effects && mine) return 0;
+            if (t->op == FX_OP_ELSE) {      /* it failed the fork that this belongs to */
+                uint32_t k = at;
+                while (k > 0U && !(b->ops[k].op == FX_OP_FORK && b->ops[k].imm == t->imm)) k--;
+                if (b->ops[k].a != o.a || (b->ops[k].aux != 0U) == (o.aux != 0U)) return 0;
+            } else if (t->a != o.a || (t->aux != 0U) != (o.aux != 0U) || !(t->op == TRJITT_FX_GUARD || (t->op == FX_OP_FORK && on[at] == 1U))) return 0;
+            continue;
+        }
+        if (o.op == TRJITT_FX_CALLF) {
+            const FxTapeCall *c = &w->x->calls[w->x->ops[i].imm], *d = &b->calls[t->imm];
+            if (t->op != o.op || c->n_in != d->n_in || c->n_out != d->n_out || memcmp(&((const FxShapeCall *)c->ctx)->c, &((const FxShapeCall *)d->ctx)->c, sizeof(FxCall)) != 0) return 0;
+            for (uint32_t j = 0U; j < 5U; j++) if (fx_tw_ref(w, c->reg[j]) != d->reg[j]) return 0;
+            for (uint32_t j = 0U; j < c->n_in; j++) if (fx_tw_ref(w, c->in[j]) != d->in[j]) return 0;
+            continue;
+        }
+        if (o.op == TRJITT_FX_CALLOUT) { if (t->op != o.op || t->aux != o.aux || i == 0U || w->num[i] != w->num[i - 1U] + 1U) return 0; continue; }
+        if (memcmp(t, &o, sizeof(o)) != 0) return 0;
+        if (o.op >= TRJITT_FX_ACCZ && o.op <= TRJITT_FX_ACCEQ && o.op != TRJITT_FX_ACCZ && w->num[i] != w->num[i - 1U] + 1U) return 0;
+        if (o.op == TRJITT_FX_STORE || o.op == TRJITT_FX_STOREX || o.op == TRJITT_FX_OUT) { if (mine && at <= last) return 0; last = at; mine++; }
+    }
+    return mine == effects;
+}
+
+/* The tree of path `pi`, which was just recorded, and the published ones of its structure; NULL when there is
+ * nothing to join or no code generator. */
+static const FxTree *fx_tree_of(TrjittPathStore *s, uint32_t pi) {
+    TrjittFissionBatch *b = &s->b;
+    const FxKin *k = fx_kin_at(s, s->kept[pi].kin);
+    if (!b->code || !s->kept[pi].x.fn || (s->shared && fx_code_room(b->code) < 8U * FX_PATH_ROOM)) return NULL;
+    FxTw w[FX_TREE_PATHS];
+    uint32_t n = 0U, total = 0U, consts = 0U, calls = 0U;
+    memset(w, 0, sizeof(w));
+    for (uint32_t i = 0U; i <= FX_KIN_PATHS && n < FX_TREE_PATHS; i++) {
+        const uint32_t at = i ? __atomic_load_n(&k->path[i - 1U], __ATOMIC_ACQUIRE) : pi + 1U;
+        if (!at || (i && s->kept[at - 1U].state != 1U) || !s->kept[at - 1U].x.fn) continue;
+        const FxKept *p = &s->kept[at - 1U];
+        if (total + p->x.n_ops > FX_TREE_OPS / 2U) continue;
+        w[n++] = (FxTw){ .x = &p->x, .path = at - 1U, .by = (p->err.kind == TRJITT_SIM_OK) ? 0U : 1U + p->err.ix_index };
+        total += p->x.n_ops; consts += p->x.n_consts; calls += p->x.n_calls;
+    }
+    if (n < 2U) return NULL;
+    const FxTree *tree = NULL;
+    FxTb t;
+    memset(&t, 0, sizeof(t));
+    t.ops = (TrjittFissionOp *)calloc(FX_TREE_OPS, sizeof(TrjittFissionOp)); t.consts = (uint64_t *)malloc(((size_t)consts + 1U) * 8U);
+    t.calls = (FxTapeCall *)calloc((size_t)calls + 1U, sizeof(FxTapeCall));
+    t.cse = (uint32_t *)calloc(FX_TB_CSE, 4U); t.log = (uint32_t *)malloc(FX_TREE_OPS * 4U);
+    uint16_t *maps = (uint16_t *)calloc((size_t)total + consts + 1U, 2U), *at = maps;
+    uint8_t *on = (uint8_t *)malloc(FX_TREE_OPS), *has = (uint8_t *)calloc(n, FX_TREE_OPS);
+    uint32_t *waits = (uint32_t *)malloc((size_t)total * 4U + 4U), *wat = waits;
+    if (!has || !waits || !t.ops || !t.consts || !t.calls || !t.cse || !t.log || !maps || !on) goto done;
+    /* one table of constants; it is small, and this is done once a path */
+    for (uint32_t i = 0U; i < n; i++) {
+        w[i].has = has + (size_t)i * FX_TREE_OPS; w[i].wait = wat; wat += w[i].x->n_ops;
+        w[i].num = at; at += w[i].x->n_ops; w[i].cmap = at; at += w[i].x->n_consts;
+        for (uint32_t c = 0U; c < w[i].x->n_consts; c++) {
+            uint32_t q = 0U;
+            while (q < t.nc && t.consts[q] != w[i].x->consts[c]) q++;
+            if (q == t.nc) t.consts[t.nc++] = w[i].x->consts[c];
+            w[i].cmap[c] = (uint16_t)q;
+        }
+    }
+    if (t.nc > 0x7FFFU) goto done;
+    FxTw *order[FX_TREE_PATHS];
+    for (uint32_t i = 0U; i < n; i++) order[i] = &w[i];
+    fx_tb_build(&t, order, n);
+    if (t.bad || t.n_leaf < 2U) goto done;
+    for (uint32_t l = 0U; l < t.n_leaf; l++) {
+        uint32_t i = 0U;
+        while (w[i].path != t.path[l]) i++;
+        if (!fx_tree_check(&t, &w[i], l, on)) { if (b->debug) fprintf(stderr, "fission: a tree is not made of its paths\n"); goto done; }
+    }
+    FxTapeX x;
+    memset(&x, 0, sizeof(x));
+    x.kind = FX_TAPE_PATH; x.n_consts = t.nc; x.n_ops = t.n; x.ops = t.ops; x.consts = t.consts; x.calls = t.calls; x.n_calls = t.n_calls; x.ro = t.ro;
+    x.call = s->kept[pi].x.call;
+    const FxTapeFn fn = fx_jit_tape(b->code, &x);
+    FxTree *r = fn ? (FxTree *)fx_zalloc(&b->pool, sizeof(FxTree)) : NULL;
+    if (r) { r->fn = fn; r->n = t.n_leaf; memcpy(r->path, t.path, sizeof(r->path)); tree = r; }
+    if (b->debug) fprintf(stderr, "fission: a tree of %u of %u paths: %u operations of %u, %u forks%s\n", t.n_leaf, n, t.n, total, t.n_fork, fn ? "" : ", no code");
+done:
+    free(t.ops); free(t.consts); free(t.calls); free(t.cse); free(t.log); free(maps); free(on); free(has); free(waits);
+    return tree;
 }
 
 int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, const TrjittSimTx *whole, const TrjittPathAccount *accts) {
@@ -4685,6 +5056,7 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     cert_ns = fx_now() - t1;
     if (why) goto done;
     rc = (int64_t)s->n_kept;
+    p->tree = fx_tree_of(s, s->n_kept);
 done:
     free(mask);
     fx_lock(&s->mu);

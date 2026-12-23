@@ -292,7 +292,7 @@ def storesOf (X : XEnv) (vals : Array Atom) : List FissionOp → Except String (
   | .storex w a b at' :: l => do
     let d := opnd vals b
     match (List.range X.wins.size).find? fun w' =>
-        X.wins[w']!.d = d ∧ X.wins[w']!.lo ≤ at' ∧ at' + w.bytes.toNat ≤ X.wins[w']!.hi with
+        X.wins[w']!.d = d ∧ X.wins[w']!.lo ≤ at' ∧ at' + w.bytes.toNat ≤ X.wins[w']!.hi ∧ (X.wins[w']!.wrote = true ∨ X.wins[w']!.fixedAt = true) with
     | some w' => return ⟨if X.wins[w']!.fixedAt then none else some w', at', w, opnd vals a⟩ :: (← storesOf X vals l)
     | none => .error "a store through no window"
   | _ :: l => storesOf X vals l
@@ -309,6 +309,10 @@ def cellOf (X : XEnv) (τ : XSt) (s : StoreAt) (i : Nat) : Cell :=
 def storeOk (X : XEnv) (τ : XSt) (s : StoreAt) : TM Bool := do
   let cs := (List.range s.w.bytes.toNat).map (cellOf X τ s)
   if .unk ∈ cs ∨ (s.win = none ∧ ¬ (List.range s.w.bytes.toNat).all (fun i => clearOf X false (s.a + i)) = true) then return false
+  -- the same bytes, though the words may be put together differently
+  let t ← table
+  let ds := (List.range s.w.bytes.toNat).map (wholeByte (noFrame X) t 12 s.x)
+  if cs.map (wholeCell (noFrame X) t) = ds ∧ .unk ∉ ds then return true
   let x ← word (noFrame X) cs
   return x = s.x
 
@@ -324,17 +328,18 @@ def deadOf (X : XEnv) (τ : XSt) : List Nat → TM (List Nat)
       return if X.facts.value tb x = some 0 then t :: l else l
     else return l
 
-/-- What the programs left at a fixed place is as it was, or a store leaves it, or it is of no account. -/
-def leftOk (X : XEnv) (dead : List Nat) (cov : Std.HashMap (Nat × Bool) Unit) (a : Nat) (c : Cell) : Bool :=
+/-- What the programs left at a fixed place is as it was (`t`: however it got there), or a store leaves it, or it is of no
+account. -/
+def leftOk (X : XEnv) (t : Tab) (dead : List Nat) (cov : Std.HashMap (Nat × Bool) Unit) (a : Nat) (c : Cell) : Bool :=
   let s := a / 2 ^ 24
-  c = X.org a || (if s = 192 then dead.contains (a % 2 ^ 24 / 40) else cov.contains (a, false) || dead.contains s)
+  wholeCell (noFrame X) t c = X.org a || (if s = 192 then dead.contains (a % 2 ^ 24 / 40) else cov.contains (a, false) || dead.contains s)
 
 /-- Every byte the programs wrote is one a store leaves, or is as it was. -/
-def allStored (X : XEnv) (dead : List Nat) (ss : List StoreAt) (τ : XSt) : Bool :=
+def allStored (X : XEnv) (t : Tab) (dead : List Nat) (ss : List StoreAt) (τ : XSt) : Bool :=
   let cov : Std.HashMap (Nat × Bool) Unit := ss.foldl (init := {}) fun m s =>
     (List.range s.w.bytes.toNat).foldl (fun m i => m.insert (s.a + i, s.win.isSome) ()) m
-  τ.fixed.all (leftOk X dead cov) &&
-    τ.moved.all (fun a vc => vc.2 = .srcx a vc.1 ∨ cov.contains (a, true)) &&
+  τ.fixed.all (leftOk X t dead cov) &&
+    τ.moved.all (fun a vc => wholeCell (noFrame X) t vc.2 = .srcx a vc.1 ∨ cov.contains (a, true)) &&
     ss.all fun s => match s.win with
       | some w => X.wins[w]!.wrote
       | none => true
@@ -380,7 +385,8 @@ def finish (X : XEnv) (τ : XSt) (ok : Bool) (ss : List StoreAt) : TM Unit :=
   if ok then do
     storesMatch X τ ss
     let dead ← deadOf X τ (List.range X.T.accts.size)
-    ensure (allStored X dead ss τ = true) "a write without a store"
+    let t ← table
+    ensure (allStored X t dead ss τ = true) "a write without a store"
   else ensure (ss.isEmpty = true) "stores of a transaction that failed"
 
 /-- The windows lie in the accounts' data. -/

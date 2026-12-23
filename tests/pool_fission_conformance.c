@@ -41,7 +41,8 @@
  *   FISSION_KEPT (0; K: the first K transactions go through kept paths (`TrjittPathStore`) as well, one after the other,
  *                 with the fee taken by the host, and lamports, data, outcome and units are compared with execution in full;
  *                 the accounts and the ComputeBudget instructions of each are in an order of its own)
- *   FISSION_KEPT_THREADS (4: threads that then run all of them at once on the same store)
+ *   FISSION_KEPT_THREADS (4: threads that then run all of them at once on the same store, and before that the first half
+ *                 of them while the second half is still being recorded, published and dropped)
  *   FISSION_SHAPES (0; 1: print the tapes)   FISSION_DUMP (file to write the reduce problem to)
  */
 #define _GNU_SOURCE
@@ -638,7 +639,7 @@ typedef struct Laid {
     uint8_t          **was, **now;          /* the accounts before the run, and after one that held */
     int                held;
 } Laid;
-typedef struct Runner { pthread_t th; TrjittPathStore *ps; const Laid *l; size_t n, first; const TrjittSimClock *clock; uint64_t held, bad; } Runner;
+typedef struct Runner { pthread_t th; TrjittPathStore *ps; const Laid *l; size_t n, first; const TrjittSimClock *clock; uint64_t held, bad, ns; } Runner;
 static void *runner_main(void *p) {
     Runner *r = (Runner *)p;
     for (int round = 0; round < 8; round++) for (size_t k = 0U; k < r->n; k++) {
@@ -651,7 +652,9 @@ static void *runner_main(void *p) {
             ac[a].mem = (uint8_t *)malloc((size_t)ac[a].data_len + 16U);
             memcpy(ac[a].mem, l->was[a], (size_t)ac[a].data_len + 8U);
         }
+        const uint64_t t0 = now_ns();
         const int h = trjitt_path_run(r->ps, &l->tx, ac, r->clock, &o);
+        r->ns += now_ns() - t0;
         r->held += (uint64_t)h;
         int same = h && o.err.kind == l->out.err.kind && o.err.ix_index == l->out.err.ix_index && o.err.custom_code == l->out.err.custom_code && o.units_consumed == l->out.units_consumed;
         for (uint32_t a = 0U; a < l->tx.static_accounts_len; a++) { same = same && memcmp(ac[a].mem, l->now[a], (size_t)ac[a].data_len + 8U) == 0; free(ac[a].mem); }
@@ -678,7 +681,10 @@ static size_t run_kept(const World *w, const char *elf_dir, const TrjittSimOptio
     static TrjittSimResult res;
     size_t bad = 0U, held = 0U, held_ok = 0U, recorded = 0U, exhausted = 0U, bails[128] = { 0 }, by_attack[ATTACK_COUNT] = { 0 }, taken_by_attack[ATTACK_COUNT] = { 0 };
     if (!ps || !st || !l || map_init(&state, 8U * n + 1024U) != 0) return 1U;
+    Runner live[64];
+    const uint32_t nt = env_u("FISSION_KEPT_THREADS", 4U) > 64U ? 64U : env_u("FISSION_KEPT_THREADS", 4U);
     for (size_t i = 0U; i < n; i++) {
+        if (i == n / 2U) for (uint32_t t = 0U; t < nt; t++) { live[t] = (Runner){ .ps = ps, .l = l, .n = i, .first = i * t / nt, .clock = &clock }; if (pthread_create(&live[t].th, NULL, runner_main, &live[t]) != 0) return 1U; }
         if (message_shuffled(&w->sim_txs[i], &l[i].tx) != 0) return 1U;
         const TrjittSimTx *tx = &l[i].tx;
         const uint32_t cnt = tx->static_accounts_len;
@@ -749,6 +755,7 @@ static size_t run_kept(const World *w, const char *elf_dir, const TrjittSimOptio
                 l[i].held = trjitt_path_try(ps, (uint32_t)id, tx, l[i].ac, &clock, &l[i].out);
                 if (!l[i].held) { bad++; printf("  kept path of transaction %zu does not hold for it\n", i); }
                 trjitt_path_publish(ps, (uint32_t)id, 0U);
+                if (recorded % 5U == 4U) trjitt_path_drop(ps, (uint32_t)id);       /* it is recorded again when the next one asks for it */
             }
         }
         const TrjittPathOutcome *po = &l[i].out;
@@ -770,15 +777,18 @@ static size_t run_kept(const World *w, const char *elf_dir, const TrjittSimOptio
     for (uint32_t k = 0U; k < 128U; k++) if (bails[k]) printf("; reason %u: %zu", k, bails[k]);
     printf("\n");
     for (uint32_t a = 1U; a < ATTACK_COUNT; a++) if (by_attack[a]) printf("  attack on kept paths: %-32s %5zu sent, %5zu on a path of another\n", ATTACK_NAME[a], by_attack[a], taken_by_attack[a]);
+    uint64_t beside = 0ULL, beside_bad = 0ULL;
+    for (uint32_t t = 0U; t < nt; t++) { pthread_join(live[t].th, NULL); beside += live[t].held; beside_bad += live[t].bad; }
+    printf("           %u threads while the second half was recorded: %" PRIu64 " runs held, %" PRIu64 " differ\n", nt, beside, beside_bad);
+    bad += (size_t)beside_bad;
     Runner r[64];
-    const uint32_t nt = env_u("FISSION_KEPT_THREADS", 4U) > 64U ? 64U : env_u("FISSION_KEPT_THREADS", 4U);
-    uint64_t together = 0ULL, wrong = 0ULL;
+    uint64_t together = 0ULL, wrong = 0ULL, ns = 0ULL;
     const uint64_t t0 = now_ns();
     for (uint32_t t = 0U; t < nt; t++) { r[t] = (Runner){ .ps = ps, .l = l, .n = n, .first = n * t / nt, .clock = &clock }; if (pthread_create(&r[t].th, NULL, runner_main, &r[t]) != 0) return bad + 1U; }
-    for (uint32_t t = 0U; t < nt; t++) { pthread_join(r[t].th, NULL); together += r[t].held; wrong += r[t].bad; }
+    for (uint32_t t = 0U; t < nt; t++) { pthread_join(r[t].th, NULL); together += r[t].held; wrong += r[t].bad; ns += r[t].ns; }
     TrjittPathStats ks;
     trjitt_path_stats(ps, &ks);
-    printf("           %u threads on the same store: %" PRIu64 " runs held in %.1f ms, %" PRIu64 " differ; %.2f tapes tried a run\n", nt, together, (double)(now_ns() - t0) / 1e6, wrong, ks.n_held ? (double)ks.n_tried / (double)ks.n_held : 0.0);
+    printf("           %u threads on the same store: %" PRIu64 " runs held in %.1f ms, %.2f us each, %" PRIu64 " differ; %.2f tapes tried a run\n", nt, together, (double)(now_ns() - t0) / 1e6, together ? (double)ns / 1e3 / (double)together : 0.0, wrong, ks.n_held ? (double)ks.n_tried / (double)ks.n_held : 0.0);
     trjitt_path_store_free(ps);
     return bad + (size_t)wrong;
 }

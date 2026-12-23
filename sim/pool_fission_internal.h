@@ -364,10 +364,21 @@ typedef struct FxTapeCall {
 #define FX_SLOT_KEYS   126U     /* entries after the accounts': the message's addresses, the clock, */
 #define FX_SLOT_CLOCK  127U
 #define FX_SLOT_IX     128U     /* and the data of each instruction */
-/* After the clock: the compute units the transaction may take. A path holds only within them. */
-typedef struct FxEnv { TrjittSimClock clock; uint64_t cu_limit; } FxEnv;
+/* After the clock: the compute units the transaction may take. A path holds only within them. They depend on
+ * the outcome (`fx_norm_units`), so a tree of several paths finds them by it: `by[0]` for success, `by[1 + i]`
+ * for an error of instruction i. */
+#define FX_NORM_IXS    64U      /* instructions of a transaction on a kept path */
+typedef struct FxEnv { TrjittSimClock clock; uint64_t cu_limit, by[1U + FX_NORM_IXS]; } FxEnv;
 #define FX_AT_LIMIT    FX_AT(FX_SLOT_CLOCK, offsetof(FxEnv, cu_limit))
+#define FX_AT_BY(k)    FX_AT(FX_SLOT_CLOCK, offsetof(FxEnv, by) + 8U * (k))
 #define FX_MAX_STORES  2048U    /* per tape */
+
+/* Operations of a tree of paths, for the code generator only. FORK: go on when (a != 0) == aux, else at the ELSE
+ * with the same `imm`. END: a path ends, `imm` is its number in the tree, left in word 1 of `out`. After an END
+ * comes the ELSE of the last FORK whose other side is still to come. */
+enum { FX_OP_FORK = TRJITT_FX_OP_COUNT, FX_OP_ELSE, FX_OP_END };
+#define FX_TREE_FORKS 64U
+#define FX_TREE_OPS   40000U
 
 /* Runs a tape. Returns 1 when every guard held (its STOREs are applied), else 0 (none is). */
 typedef int64_t (*FxTapeFn)(void *mem, const uint64_t *params, uint64_t *out);

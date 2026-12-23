@@ -528,6 +528,25 @@ def storeCell (F : FEnv) (t : Tab) (x : Atom) (i : Nat) : Cell :=
       | some (.src a) => .src a
       | _ => .nd n i
 
+/-- Where byte `i` (of eight) of a value comes from: a constant, a byte of the accounts, or a byte of a value that is not
+made by moving bytes about. Unlike `storeCell` it looks through a value that is only partly known. -/
+def wholeByte (F : FEnv) (t : Tab) : Nat → Atom → Nat → Cell
+  | 0, x, i => storeCell F t x i
+  | d + 1, x, i =>
+    match byteFrom t 10 x i with
+    | some c => c
+    | none => match t.get x with
+      | some (.bin .shr a (.k s)) => if (s &&& 7 = 0 ∧ s ≤ 56) ∧ i + s.toNat / 8 < 8 then wholeByte F t d a (i + s.toNat / 8) else storeCell F t x i
+      | some (.bin .shl a (.k s)) => if (s &&& 7 = 0 ∧ s ≤ 56) ∧ s.toNat / 8 ≤ i then wholeByte F t d a (i - s.toNat / 8) else storeCell F t x i
+      | some (.bin .and a (.k m)) => if byteOf m i = 0xFF then wholeByte F t d a i else storeCell F t x i
+      | some (.bin .or a b) => if byteFrom t 10 a i = some (.k 0) then wholeByte F t d b i else if byteFrom t 10 b i = some (.k 0) then wholeByte F t d a i else storeCell F t x i
+      | _ => storeCell F t x i
+
+/-- The same for a cell. -/
+def wholeCell (F : FEnv) (t : Tab) : Cell → Cell
+  | .nd n i => if i < 8 then wholeByte F t 12 (.v n) i else .nd n i
+  | c => c
+
 /-- `cs` is `e, e + 1, …` for as long as it is: the number of cells after the first that follow it. -/
 def runLen : Cell → List Cell → Nat
   | .src a, .src b :: l => if b = a + 1 then runLen (.src b) l + 1 else 0
@@ -1108,7 +1127,8 @@ def avOf (args : List Atom) (i : Nat) : AV :=
 def calleeOk (C : CalleeEnv) (args : List Atom) : Bool :=
   let A : Abs := { r := [.undef, avOf args 0, avOf args 1, avOf args 2, avOf args 3, avOf args 4, .undef, .undef, .undef, .undef, .const C.spec.r10] }
   let k := standKey C (0, C.spec.entry, A)
-  let m := explore C 40000 [k] (({} : Stands).insert k A)
+  -- a tick array's search has more than 100,000 ways through it; told apart more finely (`fine`) they are too many
+  let m := explore C (if C.fine then 40000 else 200000) [k] (({} : Stands).insert k A)
   m[k]?.any (fun B => A.le B) && closed C m && cellsOk C && args.length = 5
 
 def applyCall (F : FEnv) (τ : XSt) (j : Nat) : TM XSt := do

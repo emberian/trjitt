@@ -178,7 +178,7 @@ static void fx_solve_plain(FxPdaJob *j, FxPdaHash *h);
  * An answer depends on nothing but the question, so a question is answered once and looked up from then on.
  * An entry is good when its number is even and the same before and after it was read; whoever finds it odd, or
  * another question in it, derives the address himself. */
-#define FX_MEMO 4096U
+#define FX_MEMO 32768U          /* a swap derives some 14; with 400 users 4,096 entries doubled the time of a run */
 typedef struct FxMemo { uint64_t seq, what, in[FX_CALL_MAX_IN], out[4], bump, units; } FxMemo;
 static FxMemo fx_memo[FX_MEMO] __attribute__((aligned(64)));
 

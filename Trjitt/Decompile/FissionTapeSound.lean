@@ -158,7 +158,7 @@ theorem stores_spec {fin : TSt} (hW : WinsOk E X.wins δ) {vals : Array Atom} (h
               · cases hw
               · rename_i hfx
                 cases hw
-                exact ⟨hf1, hf2.2.1, hf2.2.2, by simpa using hfx⟩
+                exact ⟨hf1, hf2.2.1, hf2.2.2.1, by simpa using hfx⟩
             · exact g2 q hq
       · cases hs
     all_goals
@@ -214,6 +214,13 @@ def Matches (E : World) (X : XEnv) (Mf : Mem) (τ : XSt) (s : StoreAt) : Prop :=
     ∀ w, s.win = some w → InWin X.wins w (s.a + i) ∧ atx (s.a + i) (X.wins[w]!.d.val E) = s.addr E X + i ∧
       ∀ v c, τ.moved[s.a + i]? = some (v, c) → v = X.wins[w]!.rep
 
+/-- A cell says one byte. -/
+theorem is_unique {ws : Array Win} {c : Cell} {a b : UInt8} (hc : c ≠ .unk) (ha : c.Is E ws a) (hb : c.Is E ws b) : a = b := by
+  cases c with
+  | unk => exact absurd rfl hc
+  | nd n i => exact ha.1.trans hb.1.symm
+  | _ => exact Eq.trans ha hb.symm
+
 theorem storeOk_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X τ.fixed τ.moved Mf) {s : StoreAt} (hs : s.Ok X) :
     Spec E (storeOk X τ s) fun b => b = true → Matches E X Mf τ s := by
   unfold storeOk
@@ -235,8 +242,8 @@ theorem storeOk_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X �
       rw [hw]
       dsimp only
       omega
-    refine Spec.bind (word_spec (F := noFrame X) hX.wins (b := fun i => Mf (s.addr E X + i)) (by simpa using h8) ?_) fun x hx => Spec.pure fun hxe => ?_
-    · intro i hi
+    have good : CellsAre E X.wins (fun i => Mf (s.addr E X + i)) 0 ((List.range s.w.bytes.toNat).map (cellOf X τ s)) := by
+      intro i hi
       have hi' : i < s.w.bytes.toNat := by simpa using hi
       simp only [List.getElem_map, List.getElem_range, Nat.zero_add]
       unfold cellOf
@@ -268,11 +275,9 @@ theorem storeOk_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X �
           simp only [Cell.Is, noFrame]
           rw [p1.rep_at hX, p2]
           exact g2 hm
-    · have hxe : x = s.x := of_decide_eq_true hxe
-      subst hxe
-      intro i hi
-      have := hx i (by omega)
-      rw [if_pos (by simpa using hi)] at this
+    have fin : (∀ i, i < s.w.bytes.toNat → byteOf (s.x.val E) i = Mf (s.addr E X + i)) → Matches E X Mf τ s := by
+      intro hb i hi
+      have := hb i hi
       refine ⟨this, fun w hw => ⟨(place i hi w hw).1, (place i hi w hw).2, fun v c hm => ?_⟩⟩
       by_cases e : v = X.wins[w]!.rep
       · exact e
@@ -283,6 +288,22 @@ theorem storeOk_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X �
         dsimp only
         rw [hm]
         simp only [e, if_false]
+    refine Spec.bind Spec.table fun t ok => Spec.ite (fun hcs => Spec.pure fun _ => fin fun i hi => ?_) fun _ => ?_
+    · have g1 := (good i (by simpa using hi)).1
+      have g2 := wholeByte_is (F := noFrame X) hX.wins ok 12 s.x i (by omega)
+      have g3 := wholeCell_is (F := noFrame X) hX.wins ok g1
+      have e : wholeCell (noFrame X) t (((List.range s.w.bytes.toNat).map (cellOf X τ s))[i]'(by simpa using hi)) = wholeByte (noFrame X) t 12 s.x i := by
+        have := congrArg (fun l => l[i]?) hcs.1
+        simpa [hi] using this
+      have hne : wholeByte (noFrame X) t 12 s.x i ≠ .unk := fun h => hcs.2 (by rw [← h]; exact List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩)
+      rw [Nat.zero_add] at g3
+      rw [e] at g3
+      exact is_unique hne g2 g3
+    · refine Spec.bind (word_spec (F := noFrame X) hX.wins (b := fun i => Mf (s.addr E X + i)) (by simpa using h8) good) fun x hx => Spec.pure fun hxe => fin fun i hi => ?_
+      have hxe : x = s.x := of_decide_eq_true hxe
+      subst hxe
+      have := hx i (by omega)
+      rwa [if_pos (by simpa using hi)] at this
 
 theorem storesMatch_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X τ.fixed τ.moved Mf) : ∀ ss : List StoreAt, (∀ s ∈ ss, s.Ok X) →
     Spec E (storesMatch X τ ss) fun _ => ∀ s ∈ ss, Matches E X Mf τ s := by
@@ -380,16 +401,16 @@ theorem deadOf_spec (hX : XOk E X δ) {τ : XSt} : ∀ ts : List Nat, Spec E (de
 theorem readM_ext {A B : Mem} {a : Nat} (h : ∀ i, i < 8 → A (a + i) = B (a + i)) : readM A a .b8 = readM B a .b8 :=
   wordIs_eq (readM_is A a .b8) fun i hi => (h i hi).symm
 
-theorem leftOk_data {dead : List Nat} {cov : Std.HashMap (Nat × Bool) Unit} {a u : Nat} {c : Cell} (hk : X.T.known a = none) (hs : a / 2 ^ 24 = u) (hu : u ≠ 192)
-    (h : leftOk X dead cov a c = true) : c = .src a ∨ cov.contains (a, false) = true ∨ u ∈ dead := by
+theorem leftOk_data {t : Tab} {dead : List Nat} {cov : Std.HashMap (Nat × Bool) Unit} {a u : Nat} {c : Cell} (hk : X.T.known a = none) (hs : a / 2 ^ 24 = u) (hu : u ≠ 192)
+    (h : leftOk X t dead cov a c = true) : wholeCell (noFrame X) t c = .src a ∨ cov.contains (a, false) = true ∨ u ∈ dead := by
   unfold leftOk XEnv.org at h
   rw [hk] at h
   dsimp only at h
   rw [hs, if_neg hu] at h
   simpa only [Bool.or_eq_true, List.contains_eq_mem, decide_eq_true_eq] using h
 
-theorem leftOk_meta {dead : List Nat} {cov : Std.HashMap (Nat × Bool) Unit} {a u : Nat} {b : UInt8} {c : Cell} (hk : X.T.known a = some b) (hs : a / 2 ^ 24 = 192) (hu : a % 2 ^ 24 / 40 = u)
-    (h : leftOk X dead cov a c = true) : c = .k b ∨ u ∈ dead := by
+theorem leftOk_meta {t : Tab} {dead : List Nat} {cov : Std.HashMap (Nat × Bool) Unit} {a u : Nat} {b : UInt8} {c : Cell} (hk : X.T.known a = some b) (hs : a / 2 ^ 24 = 192) (hu : a % 2 ^ 24 / 40 = u)
+    (h : leftOk X t dead cov a c = true) : wholeCell (noFrame X) t c = .k b ∨ u ∈ dead := by
   unfold leftOk XEnv.org at h
   rw [hk] at h
   dsimp only at h
@@ -411,20 +432,20 @@ def SameAccts (T : FissionCert.Shape) (M A B : Mem) : Prop :=
   ∀ u, u < T.accts.size → lamOf A u = lamOf B u ∧ (lamOf B u ≠ 0 →
     (∀ j, j < 40 → B (metaAt u + j) = T.start M (metaAt u + j)) ∧ ∀ o, o < (T.acct u).dlen → A (u * 2 ^ 24 + 8 + o) = B (u * 2 ^ 24 + 8 + o))
 
-theorem stores_same (hX : XOk E X δ) (hM : E.M = M) (hT : shapeOk X.T = true) {τ : XSt} {Mf : Mem} (hA : AcctRel E X τ.fixed τ.moved Mf) {ss : List StoreAt} {dead : List Nat}
+theorem stores_same (hX : XOk E X δ) (hM : E.M = M) (hT : shapeOk X.T = true) {τ : XSt} {Mf : Mem} (hA : AcctRel E X τ.fixed τ.moved Mf) {ss : List StoreAt} {dead : List Nat} {t : Tab} (ok : Ok E t)
     (hdead : ∀ u ∈ dead, (∀ i, i < 8 → τ.fixed[u * 2 ^ 24 + i]? = some (.k 0)) ∧ readM E.M (u * 2 ^ 24) .b8 = 0)
-    (hm : ∀ s ∈ ss, Matches E X Mf τ s) (hall : allStored X dead ss τ = true) :
+    (hm : ∀ s ∈ ss, Matches E X Mf τ s) (hall : allStored X t dead ss τ = true) :
     SameAccts X.T M (applyStores M (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse) Mf := by
   unfold allStored at hall
   rw [Bool.and_eq_true, Bool.and_eq_true, Std.HashMap.all_eq_true_iff_forall_mem_getElem, Std.HashMap.all_eq_true_iff_forall_mem_getElem] at hall
   obtain ⟨⟨c1, c2⟩, -⟩ := hall
-  change ∀ a (h : a ∈ τ.fixed), leftOk X dead (coverOf ss) a τ.fixed[a] = true at c1
-  change ∀ a (h : a ∈ τ.moved), decide (τ.moved[a].2 = .srcx a τ.moved[a].1 ∨ (coverOf ss).contains (a, true) = true) = true at c2
-  have left : ∀ a c, τ.fixed[a]? = some c → leftOk X dead (coverOf ss) a c = true := fun a c h => by
+  change ∀ a (h : a ∈ τ.fixed), leftOk X t dead (coverOf ss) a τ.fixed[a] = true at c1
+  change ∀ a (h : a ∈ τ.moved), decide (wholeCell (noFrame X) t τ.moved[a].2 = .srcx a τ.moved[a].1 ∨ (coverOf ss).contains (a, true) = true) = true at c2
+  have left : ∀ a c, τ.fixed[a]? = some c → leftOk X t dead (coverOf ss) a c = true := fun a c h => by
     obtain ⟨hin, e⟩ := Std.HashMap.getElem?_eq_some_iff.mp h
     rw [← e]; exact c1 a hin
   -- a byte that the shape says nothing of, and that is no byte of a dead account
-  have at_a : ∀ a, X.T.known a = none → (∀ c, τ.fixed[a]? = some c → c = .src a ∨ (coverOf ss).contains (a, false) = true) →
+  have at_a : ∀ a, X.T.known a = none → (∀ c, τ.fixed[a]? = some c → wholeCell (noFrame X) t c = .src a ∨ (coverOf ss).contains (a, false) = true) →
       applyStores M (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse a = Mf a := fun a hk hf => by
     have h1 := applyStores_spec (M := M) (Mf := Mf) (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse (fun q hq i hi => by
       simp only [List.mem_reverse, List.mem_map] at hq
@@ -440,7 +461,7 @@ theorem stores_same (hX : XOk E X δ) (hM : E.M = M) (hT : shapeOk X.T = true) {
       rcases hA.rest a with g | ⟨c, g⟩ | ⟨b, v, c, g, ga⟩
       · rw [g, FissionCert.Shape.start, hk, hM]; rfl
       · rcases hf c g with q | q
-        · have := (hA.fix a c g).1
+        · have := wholeCell_is (F := noFrame X) hX.wins ok (hA.fix a c g).1
           rw [q] at this
           simp only [Cell.Is] at this
           rw [this, hM]
@@ -452,11 +473,11 @@ theorem stores_same (hX : XOk E X δ) (hM : E.M = M) (hT : shapeOk X.T = true) {
           exact this
       · obtain ⟨hin, e⟩ := Std.HashMap.getElem?_eq_some_iff.mp g
         rcases of_decide_eq_true (c2 b hin) with q | q
-        · have := (hA.mov b v c g).1
+        · have := wholeCell_is (F := noFrame X) hX.wins ok (hA.mov b v c g).1
           rw [e] at q
           dsimp only at q
           rw [q] at this
-          simp only [Cell.Is] at this
+          simp only [Cell.Is, noFrame] at this
           rw [ga, this, hM]
         · obtain ⟨s, hs, i, hi, e2⟩ := coverOf_mem q
           have hb : s.a + i = b := congrArg Prod.fst e2
@@ -515,7 +536,7 @@ theorem stores_same (hX : XOk E X δ) (hM : E.M = M) (hT : shapeOk X.T = true) {
       rcases hA.rest (metaAt u + j) with g | ⟨c, g⟩ | ⟨b', v, c, g, ga⟩
       · rw [g, FissionCert.Shape.start, hb]; rfl
       · rcases leftOk_meta hb e1 e2 (left _ _ g) with q | q
-        · have h1 := (hA.fix _ _ g).1
+        · have h1 := wholeCell_is (F := noFrame X) hX.wins ok (hA.fix _ _ g).1
           rw [q] at h1
           exact h1
         · exact absurd q hdu
@@ -697,9 +718,9 @@ theorem certifyFissionTape_both {Ps : Array Prog} {c : Cert} (hc : certifyFissio
         rcases hends with ⟨d1, Mf, d2, d3⟩ | ⟨d1, d4, k, d2⟩
         · replace d1 : okb = true := d1
           rw [if_pos d1]
-          refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (deadOf_spec hX _) fun dead hdead => Spec.ensure fun hall => ⟨⟨by omega, b2⟩, fun _ => .inl ⟨Mf, d2, ?_⟩⟩
+          refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (deadOf_spec hX _) fun dead hdead => Spec.bind Spec.table fun t2 ok2 => Spec.ensure fun hall => ⟨⟨by omega, b2⟩, fun _ => .inl ⟨Mf, d2, ?_⟩⟩
           rw [st1, ← hXT]
-          exact stores_same hX eM (by rw [hXT]; exact hshape) d3 hdead hm hall
+          exact stores_same hX eM (by rw [hXT]; exact hshape) d3 ok2 hdead hm hall
         · replace d1 : okb = false := d1
           rw [if_neg (by rw [d1]; decide)]
           refine Spec.ensure fun hemp => ⟨⟨by omega, b2⟩, fun _ => .inr ⟨⟨k, d2⟩, ?_, d4⟩⟩

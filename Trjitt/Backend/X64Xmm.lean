@@ -228,16 +228,29 @@ def Live.head (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (L : Live) 
     (r.1, some r.2)
   | .guarded2 a b => let r := L.head2 a b s; (r.1, some r.2)
 
+/-- Whether an operation that writes the registers `d` leaves every pointer good. -/
+def winsKept (d : UInt16) : List Window → Bool
+  | [] => true
+  | w :: ws => d &&& IrOpView.regBit w.g.baseReg == 0 && winsKept d ws
+
+/-- Whether `op` leaves every copy of a frame slot good. -/
+def copiesKept (op : IrOpView) : List Copy → Bool
+  | [] => true
+  | c :: cs => keptOp c.off op && copiesKept op cs
+
+/-- What is left of the copies behind `op`. Mostly all of them. -/
+@[inline] def Live.drop (op : IrOpView) (L : Live) : Live :=
+  if winsKept op.defRegMask L.wins && copiesKept op L.copies then L else
+    { L with wins := L.wins.filter (·.cert.keptBy op), copies := L.copies.filter (·.cert.keptBy op) }
+
 /-- Over operation `op` at slot `pc`. -/
-def Live.slot (pc : Nat) (op : IrOpView) (L : Live) : Live × Option Mark :=
+@[inline] def Live.slot (pc : Nat) (op : IrOpView) (L : Live) : Live × Option Mark :=
   if L.wins.isEmpty && L.copies.isEmpty then match op with
     | .fastFrameStoreReg .b8 src off =>
       if src < 10 then ({ L with copies := [⟨L.fx, off, L.slice⟩], fx := if L.fx == 15 then 13 else L.fx + 1 }, some (.store pc L.fx)) else (L, none)
     | _ => (L, none)
   else if !carries op then ({ L with wins := [], copies := [] }, none) else
-    let L := { L with
-      wins := if L.wins.all (·.cert.keptBy op) then L.wins else L.wins.filter (·.cert.keptBy op)
-      copies := if L.copies.all (·.cert.keptBy op) then L.copies else L.copies.filter (·.cert.keptBy op) }
+    let L := L.drop op
     match op with
     | .fastFrameStoreReg .b8 src off =>
       if src < 10 then
@@ -256,15 +269,20 @@ def Live.slot (pc : Nat) (op : IrOpView) (L : Live) : Live × Option Mark :=
   | (L, some m) => (L, m :: ms)
   | (L, none) => (L, ms)
 
-def walkSlots (ir : PackedIrProg) (stop : Nat) : Nat → Nat → Live × List Mark → Live × List Mark
-  | 0, _, r => r
-  | k + 1, pc, r => if stop ≤ pc then r else
+/-- Over the slots from `pc` to `stop`. The parts are arguments of their own, so a slot where nothing happens allocates nothing. -/
+def walkSlots (ir : PackedIrProg) (stop : Nat) : Nat → Nat → Live → List Mark → Live × List Mark
+  | 0, _, L, ms => (L, ms)
+  | k + 1, pc, L, ms => if stop ≤ pc then (L, ms) else
     let op := ir.getSlot pc
-    walkSlots ir stop k (pc + op.slotStride) (emit (r.1.slot pc op) r.2)
+    let r := L.slot pc op
+    match r.2 with
+    | some m => walkSlots ir stop k (pc + op.slotStride) r.1 (m :: ms)
+    | none => walkSlots ir stop k (pc + op.slotStride) r.1 ms
 
 /-- Over slice `sl`. -/
 def walkSlice (ir : PackedIrProg) (blk : MachBlock) (r : Live × List Mark) (sl : MachSlice) : Live × List Mark :=
-  let r := walkSlots ir sl.endPc.toNat (sl.endPc.toNat - sl.startPc.toNat) sl.startPc.toNat (emit (r.1.head ir blk sl) r.2)
+  let r := emit (r.1.head ir blk sl) r.2
+  let r := walkSlots ir sl.endPc.toNat (sl.endPc.toNat - sl.startPc.toNat) sl.startPc.toNat r.1 r.2
   ({ r.1 with slice := r.1.slice + 1 }, if sl.kind == .plain then r.2 else .done sl.startPc.toNat :: r.2)
 
 /-- The slices of a block. None at all stands for a plain one. -/

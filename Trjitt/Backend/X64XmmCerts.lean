@@ -283,13 +283,18 @@ def itemsFrom (ir : PackedIrProg) (getBlock : Nat → MachBlock) (edges : Array 
   | 0, _ => []
   | k + 1, i => blockItems ir edges i (getBlock i) (endBefore getBlock i) ++ itemsFrom ir getBlock edges k (i + 1)
 
-theorem walkSlots_eq (stop : Nat) : ∀ (k pc : Nat) (r : Live × List Mark), walkSlots ir stop k pc r = runs ir r (slotItems ir stop k pc)
-  | 0, _, _ => rfl
-  | k + 1, pc, r => by
+theorem walkSlots_eq (stop : Nat) : ∀ (k pc : Nat) (L : Live) (ms : List Mark), walkSlots ir stop k pc L ms = runs ir (L, ms) (slotItems ir stop k pc)
+  | 0, _, _, _ => rfl
+  | k + 1, pc, L, ms => by
     unfold walkSlots slotItems
     split
     · rfl
-    · exact walkSlots_eq stop k _ _
+    · show _ = runs ir (emit (L.slot pc (ir.getSlot pc)) ms) _
+      dsimp only
+      generalize L.slot pc (ir.getSlot pc) = r
+      obtain ⟨M, _ | m⟩ := r
+      · exact walkSlots_eq stop k _ M ms
+      · exact walkSlots_eq stop k _ M (m :: ms)
 
 theorem walkSlice_eq (blk : MachBlock) (r : Live × List Mark) (sl : MachSlice) : walkSlice ir blk r sl = runs ir r (sliceItems ir blk sl) := by
   unfold walkSlice
@@ -436,6 +441,26 @@ inductive Over (pc : Nat) (op : IrOpView) (L : Live) : Live × Option Mark → P
       Over pc op L (L.over op, some (.load pc c.cert))
   | none : Over pc op L (L.over op, Option.none)
 
+theorem winsKept_all (op : IrOpView) : ∀ ws : List Window, winsKept op.defRegMask ws = ws.all (·.cert.keptBy op)
+  | [] => rfl
+  | w :: ws => by rw [winsKept, winsKept_all op ws]; rfl
+
+theorem copiesKept_all (op : IrOpView) : ∀ cs : List Copy, copiesKept op cs = cs.all (·.cert.keptBy op)
+  | [] => rfl
+  | c :: cs => by rw [copiesKept, copiesKept_all op cs]; rfl
+
+theorem drop_over {op : IrOpView} (h : carries op = true) (L : Live) : L.drop op = L.over op := by
+  unfold Live.drop Live.over
+  rw [ite_eq_left h, winsKept_all, copiesKept_all]
+  split
+  · rename_i ha
+    rw [Bool.and_eq_true] at ha
+    have hw := all_filter (p := fun w : Window => w.cert.keptBy op) (l := L.wins)
+    have hc := all_filter (p := fun c : Copy => c.cert.keptBy op) (l := L.copies)
+    rw [ite_eq_left ha.1] at hw; rw [ite_eq_left ha.2] at hc
+    rw [← hw, ← hc]
+  · rfl
+
 theorem slot_over (pc : Nat) (op : IrOpView) (L : Live) : Over pc op L (L.slot pc op) := by
   unfold Live.slot
   split
@@ -461,11 +486,7 @@ theorem slot_over (pc : Nat) (op : IrOpView) (L : Live) : Over pc op L (L.slot p
     have : L.over op = { L with wins := [], copies := [] } := by unfold Live.over; rw [ite_eq_right (by simpa using h)]
     rw [← this]; exact .none
   · rename_i h
-    have e : L.over op = { L with
-        wins := if L.wins.all (·.cert.keptBy op) then L.wins else L.wins.filter (·.cert.keptBy op)
-        copies := if L.copies.all (·.cert.keptBy op) then L.copies else L.copies.filter (·.cert.keptBy op) } := by
-      unfold Live.over; rw [ite_eq_left (by simpa using h), all_filter, all_filter]
-    rw [← e]
+    rw [drop_over (by simpa using h)]
     dsimp only
     split
     · split

@@ -1,88 +1,229 @@
-import Trjitt.CAbiExports
+import Trjitt.Backend.HostSim
 
-/-! Run with lake env lean --run tests/LoopSuperblock.lean.
-    Inspect the same optimized plans and pass-one bytes used by the native
-    tests, so an always-scalar emitter cannot satisfy the boundary tests. -/
+/-! Private loop entries and bounded CU batching. A public PC never denotes
+    the checked entry. A guard failure executes the scalar cold path and
+    branches through the public entry again. -/
 
-open Trjitt.Ir Trjitt.Sbpf Trjitt.Backend
+namespace Trjitt.Backend.LoopSuperblock
 
-private def checkLoop (text : ByteArray) (expected : Option (Bool × Bool)) : IO Unit := do
-  let .ok p := FastFrontend.verifyAndLiftPacked .v3 {} text
-    | throw <| IO.userError "loop input rejected"
-  for preset in [Trjitt.Ir.OptPreset.quick, .full] do
-    let ir := preset.pass.run p
-    let plan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
-    let blk := plan.blocks[0]!
-    let kind := WindowEdges.firstKind blk
-    let loop := LoopSuperblock.select? ir blk kind plan.blocks[1]?
-    unless loop.map (fun l => (l.unroll, l.second.isSome)) == expected do
-      throw <| IO.userError s!"unexpected loop shape {repr blk}"
-    let some (true, _) := expected | continue
-    let ((cb, offset), _) := X64Emit.compileX64Layout ir plan
-    let start := offset[blk.startPc.toNat]!.toNat
-    let stop := offset[blk.endPc.toNat]!.toNat
-    let needle := X64CodeBuf.emitAlu64ri32 {} .cmp X64IsaLemmas.x64Cu
-      (Int32.ofUInt32 (LoopSuperblock.threshold blk.blockMaxCu))
-    let mut found := false
-    for i in [start:stop] do
-      if cb.bytes.extract i (i+needle.bytes.size) == needle.bytes then
-        unless (i > start) == LoopSuperblock.guarded kind do
-          throw <| IO.userError "canonical entry bypasses the probe"
-        found := true
-    unless found do throw <| IO.userError "missing four-trip comparison"
+open Trjitt.Ir Trjitt.Sbpf
 
-private def shapes : IO Unit := do
-  checkLoop (ByteArray.mk #[
-    0x07,0,0,0,1,0,0,0, 0xad,0x20,254,255,0,0,0,0, 0x95,0,0,0,0,0,0,0])
-    (some (true,false))
-  -- A loop behind a window check, and one of two blocks, keep the code of their blocks.
-  checkLoop (ByteArray.mk #[
-    0x79,0x10,0,0,0,0,0,0, 0x07,0,0,0,1,0,0,0, 0x7b,1,0,0,0,0,0,0,
-    0x07,2,0,0,255,255,255,255, 0x55,2,251,255,0,0,0,0, 0x95,0,0,0,0,0,0,0])
-    none
-  checkLoop (ByteArray.mk #[
-    0x79,0x10,0,0,0,0,0,0, 0x15,2,2,0,3,0,0,0, 0x07,2,0,0,255,255,255,255,
-    0x55,2,252,255,0,0,0,0, 0x95,0,0,0,0,0,0,0]) none
-  checkLoop (ByteArray.mk #[
-    0x79,0x10,0,0,0,0,0,0, 0x07,1,0,0,8,0,0,0, 0x07,2,0,0,255,255,255,255,
-    0x55,2,252,255,0,0,0,0, 0x95,0,0,0,0,0,0,0]) none
-  IO.println "Loop shapes and CU comparisons passed for both presets"
+/-- First three copies test for exit. The final copy tests for another batch. -/
+def copies : List Bool := [true, true, true, false]
 
-private def measureElf (path : String) : IO Unit := do
-  let .ok rel := Trjitt.ElfReloc.loadRelocatedElf (← IO.FS.readBinFile path)
-    | throw <| IO.userError s!"invalid ELF {path}"
-  let some ver := Version.ofFlags rel.eFlags | throw <| IO.userError "unsupported version"
-  let .ok p := FastFrontend.verifyAndLiftPacked ver { textVaddr := rel.textVaddr } rel.text rel.entryPc
-    | throw <| IO.userError s!"verification failed for {path}"
-  for preset in [Trjitt.Ir.OptPreset.quick, .full] do
-    let ir := preset.pass.run p
-    let plan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
-    let edges := WindowEdges.plan ir plan.blocks
-    let mut groups := 0
-    let mut checked := 0
-    let mut multi := 0
-    let mut probes := 0
-    for i in [:plan.blocks.size] do
-      let b := plan.blocks[i]!
-      for sl in b.slices do
-        probes := probes + (match sl.kind with | .plain => 0 | .guarded1 _ => 1 | _ => 2)
-      if edges[i]!.reuseNext || (i > 0 && edges[i-1]!.reuseNext) then continue
-      let some l := LoopSuperblock.select? ir b edges[i]!.kind plan.blocks[i+1]? | continue
-      if l.unroll then groups := groups + 1
-      if LoopSuperblock.guarded edges[i]!.kind then checked := checked + 1
-      if l.second.isSome then multi := multi + 1
-    let ((cb, offs), hot) := X64Emit.compileX64Layout ir plan
-    let tid := (X64Emit.mkFixedTargets ir.numSlots).pcTable
-    let (total, hotBytes) := match preset with
-      | .quick => (cb.bytes.size, hot)
-      | .full =>
-        let (code, bounds) := FastFinalize.finalizeX64CodeBufFast { cb with pcOffs := #[hot] } offs tid
-        (code.size, bounds[0]!)
-    let tag := match preset with | .quick => "quick" | .full => "full"
-    IO.println s!"{path},{tag},{probes},{groups},{checked},{multi},{hotBytes},{total}"
+def threshold (cost : UInt32) : UInt32 := 4 * cost
 
-def main (paths : List String) : IO Unit := do
-  shapes
-  if !paths.isEmpty then
-    IO.println "elf,preset,guards,batches,checked,two_block,hot_bytes,total_bytes"
-    for path in paths do measureElf path
+def guarded : SliceKind → Bool
+  | .plain => false
+  | _ => true
+
+def safeAlu (a : AluOp) : Bool :=
+  a != .div && a != .mod && a != .sdiv && a != .smod && a != .uhmul && a != .shmul
+
+/-- Guest registers an operation writes. A fused latch writes its ALU destination unless it is
+    the test `and`; `IrOpView.defRegMask` records exactly that. -/
+def written (op : IrOpView) : UInt16 := op.defRegMask
+
+def keeps (op : IrOpView) (g : WindowGuardPlan) : Bool :=
+  g.baseReg.toNat < 10 && g.winSlot.toNat < 2 && !g.clobbersHostReg &&
+    (written op &&& IrOpView.regBit g.baseReg) == 0 &&
+    !(if g.winSlot == 0 then op.clobbersX64Rdx else op.clobbersX64Rcx)
+
+def preserves (k : SliceKind) (op : IrOpView) : Bool :=
+  match k with
+  | .plain => true
+  | .guarded1 a => keeps op a
+  | .guarded2 a b => a.winSlot != b.winSlot && keeps op a && keeps op b
+
+def supported (allowMemory : Bool) : IrOpView → Bool
+  | .fastWinLoad .. | .fastWinStoreReg .. | .fastWinStoreImm .. => allowMemory
+  | .nop .. | .endian .. | .lddw .. | .fastFrameLoad .. | .fastFrameStoreReg ..
+  | .fastFrameStoreImm .. => true
+  -- A loop that moves the frame pointer keeps the scalar code.
+  | .alu64Imm a dst _ => safeAlu a && dst != 10
+  | .alu32Imm a .. | .alu64Reg a .. | .alu32Reg a .. => safeAlu a
+  | _ => false
+
+def dest? (pc : Nat) : IrOpView → Option Nat
+  | .jcc64Imm _ _ off _ | .jcc32Imm _ _ off _
+  | .jcc64Reg _ _ _ off | .jcc32Reg _ _ _ off => some (jumpTargetPc pc off)
+  | .fusedCmpBranch _ _ a _ _ _ off .. =>
+    if safeAlu a then some (jumpTargetPc (pc+1) off) else none
+  | _ => none
+
+structure Tail where
+  pc : Nat
+  target : Nat
+  deriving Inhabited
+
+/-- Walk actual operation boundaries, including LDDW and fused latches.
+    Reject any interior transfer, helper, incompatible probe or variable CU. -/
+def scan (ir : PackedIrProg) (kind : SliceKind) (allowMemory : Bool)
+    (stop : Nat) : Nat → Nat → Nat → Option Tail
+  | 0, _, _ => none
+  | n+1, pc, cu =>
+    let op := ir.getSlot pc
+    let next := pc + op.slotStride
+    if pc < stop ∧ preserves kind op = true ∧ op.maxCu ≤ cu then
+      if next = stop then
+        if op.maxCu == cu then (dest? pc op).map (⟨pc, ·⟩) else none
+      else if supported allowMemory op then
+        scan ir kind allowMemory stop n next (cu-op.maxCu)
+      else none
+    else none
+
+/-- A conditional second block can be reached independently. The fast path
+    receives a private copy, leaving all canonical ingress checks intact. -/
+structure Plan where
+  first : Tail
+  second : Option Tail
+  unroll : Bool
+  deriving Inhabited
+
+def select? (ir : PackedIrProg) (b : MachBlock) (kind : SliceKind)
+    (_child : Option MachBlock) : Option Plan := do
+  let start := b.startPc.toNat
+  let stop := b.endPc.toNat
+  let len := stop - start
+  guard (!guarded kind)
+  guard (0 < len && stop ≤ ir.numSlots && 0 < b.blockMaxCu && b.blockMaxCu ≤ 0x1fffffff)
+  -- Drop non-latches before traversing a body. The final slot of a
+  -- fused branch can be empty, so inspect its head too.
+  let candidate := fun pc => match dest? pc (ir.getSlot pc) with
+    | some d => d == start
+    | none => false
+  guard (candidate (stop-1) || (len ≥ 2 && candidate (stop-2)))
+  guard (len ≤ 12 && b.slices.all (·.kind == .plain))
+  let t ← scan ir kind false stop len start b.blockMaxCu.toNat
+  guard (t.target == start)
+  return ⟨t, none, true⟩
+
+/-- The exact slots traversed by a successful scan. -/
+inductive Visited (ir : PackedIrProg) (stop : Nat) : Nat → Nat → Prop
+  | head (pc) : Visited ir stop pc pc
+  | next {pc q} : pc + (ir.getSlot pc).slotStride < stop →
+      Visited ir stop (pc + (ir.getSlot pc).slotStride) q → Visited ir stop pc q
+
+theorem scan_preserves {ir : PackedIrProg} {k : SliceKind} {mem : Bool}
+    {stop pc q cu n : Nat} {t : Tail}
+    (ok : scan ir k mem stop n pc cu = some t) (visit : Visited ir stop pc q) :
+    preserves k (ir.getSlot q) = true := by
+  induction n generalizing pc cu with
+  | zero => cases ok
+  | succ n ih =>
+    rw [scan] at ok
+    dsimp only at ok
+    split at ok <;> try contradiction
+    rename_i h
+    have keep := h.2.1
+    cases visit with
+    | head => exact keep
+    | next lt v =>
+      split at ok
+      · omega
+      split at ok <;> try contradiction
+      exact ih ok v
+
+#trjitt_verify_axioms scan_preserves
+
+theorem threshold_exact (cost : UInt32) (small : cost ≤ 0x1fffffff) :
+    (threshold cost).toNat = copies.length * cost.toNat ∧
+    (threshold cost).toNat < 2^31 := by
+  have bound : cost.toNat ≤ 536870911 := small
+  rw [threshold, UInt32.toNat_mul]
+  change 4 * cost.toNat % 4294967296 = 4 * cost.toNat ∧
+    4 * cost.toNat % 4294967296 < 2147483648
+  omega
+
+/-- The packed part of one successful iteration. Consumption is separate
+    from fuel because a fused operation can represent multiple guest steps. -/
+structure Trip (S : PackedSemantics) (ir : PackedIrProg) (sys : SyscallHandler)
+    (cost fuel : Nat) (a b : PackedIrState) : Prop where
+  debit : b.vm.cu.toInt = a.vm.cu.toInt - cost
+  run : ∀ rest, S.runState ir sys (fuel + rest) a = S.runState ir sys rest b
+
+/-- Successive copies related by `T`, with their summed fuel. -/
+inductive Trips (T : Nat → PackedIrState → PackedIrState → Prop) :
+    Nat → Nat → PackedIrState → PackedIrState → Prop
+  | nil (a : PackedIrState) : Trips T 0 0 a a
+  | cons {j f g : Nat} {a b e : PackedIrState} : T f a b → Trips T j g b e →
+      Trips T (j+1) (f+g) a e
+
+/-- Consecutive trips are one trip that debits their sum. -/
+theorem Trips.trip {S : PackedSemantics} {ir : PackedIrProg} {sys : SyscallHandler}
+    {cost : Nat} {T : Nat → PackedIrState → PackedIrState → Prop} {j f : Nat}
+    {a e : PackedIrState} (run : Trips T j f a e)
+    (trip : ∀ f x y, T f x y → Trip S ir sys cost f x y) : Trip S ir sys (j * cost) f a e := by
+  induction run with
+  | nil a =>
+    exact ⟨by rw [Nat.zero_mul]; exact (Int.sub_zero _).symm, fun rest => by rw [Nat.zero_add]⟩
+  | cons t _ ih =>
+    have one := trip _ _ _ t
+    refine ⟨?_, fun rest => ?_⟩
+    · rw [ih.debit, one.debit, Nat.succ_mul]
+      omega
+    · rw [Nat.add_assoc, one.run, ih.run]
+
+/-- Compose simulations of the copies that re-enter, starting at label `i`.
+    The entry relation may include a live pointer and may differ at every
+    label. Units for the remaining copies fund each of them. -/
+theorem Trips.sim {σ : Type} {M : HostMachine σ} {S : PackedSemantics}
+    {ir : PackedIrProg} {sys : SyscallHandler} {cost n : Nat}
+    {T : Nat → PackedIrState → PackedIrState → Prop} {j f : Nat} {a e : PackedIrState}
+    (run : Trips T j f a e) (trip : ∀ f x y, T f x y → Trip S ir sys cost f x y)
+    (R : Nat → PackedIrState → σ → Prop)
+    (one : ∀ i x y f s, i < n → T f x y → (cost : Int) ≤ x.vm.cu.toInt → R i x s →
+      ∃ k t, StepN M k s t ∧ R (i+1) y t)
+    {i : Nat} {s : σ} (few : i + j ≤ n) (budget : ((j * cost : Nat) : Int) ≤ a.vm.cu.toInt)
+    (start : R i a s) :
+    (∃ k t, StepN M k s t ∧ R (i+j) e t) ∧
+    e.vm.cu.toInt = a.vm.cu.toInt - (j * cost : Nat) ∧
+    ∀ rest, S.runState ir sys (f + rest) a = S.runState ir sys rest e := by
+  induction run generalizing i s with
+  | nil a =>
+    refine ⟨⟨0, s, .zero s, start⟩, ?_, fun rest => ?_⟩
+    · rw [Nat.zero_mul]
+      exact (Int.sub_zero _).symm
+    · rw [Nat.zero_add]
+  | @cons j f g a b e t _ ih =>
+    rw [Nat.succ_mul] at budget ⊢
+    have debit := (trip _ _ _ t).debit
+    obtain ⟨_, _, p, r⟩ := one i _ _ _ _ (by omega) t (by omega) start
+    obtain ⟨⟨_, _, q, fin⟩, cu, go⟩ := ih (i := i+1) (by omega) (by omega) r
+    refine ⟨⟨_, _, p.trans q, ?_⟩, by omega, fun rest => ?_⟩
+    · rw [show i + (j+1) = i + 1 + j by omega]
+      exact fin
+    · rw [Nat.add_assoc, (trip _ _ _ t).run, go]
+
+/-- The threshold funds every prefix of the batch, so no copy after the
+    guard needs its own check, and a shorter prefix still funds the next. -/
+theorem trips_sim {σ : Type} {M : HostMachine σ} {S : PackedSemantics}
+    {ir : PackedIrProg} {sys : SyscallHandler} {cost : UInt32}
+    {T : Nat → PackedIrState → PackedIrState → Prop} {j f : Nat} {a e : PackedIrState}
+    (small : cost ≤ 0x1fffffff) (budget : (threshold cost).toNat ≤ a.vm.cu.toInt)
+    (run : Trips T j f a e) (few : j ≤ copies.length)
+    (trip : ∀ f x y, T f x y → Trip S ir sys cost.toNat f x y)
+    (R : Nat → PackedIrState → σ → Prop)
+    (one : ∀ i x y f s, i < copies.length → T f x y →
+      (cost.toNat : Int) ≤ x.vm.cu.toInt → R i x s →
+      ∃ k t, StepN M k s t ∧ R (i+1) y t)
+    {s : σ} (start : R 0 a s) :
+    (∃ k t, StepN M k s t ∧ R j e t) ∧
+    e.vm.cu.toInt = a.vm.cu.toInt - (j * cost.toNat : Nat) ∧
+    (j < copies.length → (cost.toNat : Int) ≤ e.vm.cu.toInt) ∧
+    ∀ rest, S.runState ir sys (f + rest) a = S.runState ir sys rest e := by
+  rw [(threshold_exact cost small).1] at budget
+  have fits := Nat.mul_le_mul_right cost.toNat few
+  obtain ⟨host, cu, go⟩ := run.sim trip R one (i := 0) (by omega) (by omega) start
+  rw [Nat.zero_add] at host
+  refine ⟨host, cu, fun more => ?_, go⟩
+  have next := Nat.mul_le_mul_right cost.toNat (Nat.succ_le_of_lt more)
+  rw [Nat.succ_mul] at next
+  omega
+
+#trjitt_verify_axioms threshold_exact
+#trjitt_verify_axioms Trips.trip
+#trjitt_verify_axioms Trips.sim
+#trjitt_verify_axioms trips_sim
+
+end Trjitt.Backend.LoopSuperblock

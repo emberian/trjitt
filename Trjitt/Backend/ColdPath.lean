@@ -1,4 +1,5 @@
 import Trjitt.Backend.ColdStepperProofs
+import Trjitt.Backend.X64Replay
 import Trjitt.Ir.OperandWf
 
 /-!
@@ -14,11 +15,6 @@ namespace Trjitt.Backend.ColdOp
 open Trjitt.Sbpf Trjitt.Ir
 
 set_option maxHeartbeats 1000000
-
-/-- A slot that is one instruction to the guest: not a fused compare-and-branch, not a macro. -/
-def unitSlot : IrOpView → Bool
-  | .fusedCmpBranch .. | .macroOp .. => false
-  | _ => true
 
 /-- A slot that reads the window cache. -/
 def readsWin : IrOpView → Bool

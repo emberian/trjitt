@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64DriverTail
 import Trjitt.Backend.MachPlanSliceProofs
 
@@ -97,9 +98,6 @@ section Chain
 variable (ir : PackedIrProg) (inp : X64Stream.Input)
 
 /-! ## Hot blocks -/
-
-/-- The vector state block `i` clears on entry. -/
-def clearAt (i : Nat) : UInt16 := (X64Xmm.hint (drvXmm ir inp) (inp.block i).startPc.toNat).incoming
 
 /-- The state `emitX64Block` is entered with for block `i`. -/
 def est (i : Nat) : EmitState := blockIn ir inp i (hot ir inp i).1

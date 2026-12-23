@@ -132,7 +132,7 @@ def ir2 : PackedIrProg :=
   FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw ((verifyProgramWithConfig .v0 text2 0 (.forVersion .v0)).toOption.get accepted2) text2)
 
 /-- Neither the slice `[0, 4)` nor its block has words, and the check accepts the program. -/
-theorem unguarded : ir2.getSlot 0 = .macroOp .winStorePair64 2 2 2 0 2 3 0 0 0 ∧ coldTakes ir2 0 4 0 = false ∧ coldTakes ir2 0 4 4 = false ∧
+theorem unguarded : ir2.getSlot 0 = .macroOp .winStorePair64 2 2 2 0 2 3 0 0 0 ∧ runTakes ir2 0 4 0 = false ∧ runTakes ir2 0 4 4 = false ∧
     coverB ir2 (buildMachPlan ir2 (FastFrontend.buildBlockBoundsCfg ir2)) true = true := by decide +kernel
 
 #trjitt_verify_axioms unguarded

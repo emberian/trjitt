@@ -131,7 +131,7 @@ theorem body_of_go (hn : E ≤ ir.numSlots) : ∀ (fuel pc cu : Nat) (s : EmitSt
 theorem guarded_made {pc : Nat} {op : IrOpView} (h : GuardedOp ir fast F xmm gs pc op) : madeAt xmm pc op = none := by
   cases h with
   | alu h _ => cases h <;> rfl
-  | fusedOp h | fork h => cases h <;> rfl
+  | fusedOp h | fork h | quot h => cases h <;> rfl
   | frameStoreReg w r off _ _ _ hx => cases w <;> first | rfl | (unfold madeAt; dsimp only; rw [show (X64Xmm.hint xmm pc).frame = 0 from hx]; rfl)
   | _ => rfl
 

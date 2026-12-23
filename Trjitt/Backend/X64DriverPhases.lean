@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64DriverTableEmit
 
 /-!
@@ -41,18 +42,6 @@ variable (ir : PackedIrProg) (inp : X64Stream.Input)
 /-- The number of ids the driver reserves: guest pcs, shared helpers, cold descriptors. -/
 def fixedIds : Nat := ir.numSlots + 20 + inp.info.coldOocDescs.size
 
-def drvTargets : FixedTargets :=
-  { mkFixedTargets ir.numSlots with frameBias := x64FrameBias ir inp.info.cfg }
-
-/-- The out-of-compute target of each block id, `0xFFFFFFFF` when it has no descriptor. -/
-def oocMap : Array UInt32 := Id.run do
-  let mut arr := Array.replicate inp.headers.size (0xFFFFFFFF : UInt32)
-  for i in [:inp.info.coldOocDescs.size] do
-    let d := inp.info.coldOocDescs[i]!
-    if d.blockId.toNat < arr.size then
-      arr := arr.set! d.blockId.toNat ((drvTargets ir inp).coldOocBase + i.toUInt32)
-  return arr
-
 /-- The state behind the prologue, in front of block 0. -/
 def hotStart : EmitState :=
   let tableBytes := if inp.info.hasCallReg then ir.numSlots * 4 else 0
@@ -76,14 +65,6 @@ def hotStart : EmitState :=
 def hotPlan : MachPlan :=
   { inp.info with coldOocDescs := #[], faultDescs := #[], callxTable := #[] }
 
-abbrev drvEdges := streamEdges ir inp.headers inp.block
-
-abbrev drvXmm : X64Xmm.Plan := X64Xmm.plan ir inp.headers.size inp.block (drvEdges ir inp)
-
-/-- The planned successor block handed to loop selection. -/
-def childAt (i : Nat) : Option MachBlock :=
-  if i + 1 < inp.headers.size then some (inp.block (i + 1)) else none
-
 def nextPcAt (i : Nat) : Option Nat :=
   if i + 1 < inp.headers.size then some inp.headers[i + 1]!.startPc.toNat else none
 
@@ -94,18 +75,6 @@ def oocRawAt (i : Nat) : UInt32 :=
 /-- The out-of-compute target of block `i`. -/
 def oocTgtAt (i : Nat) : Option UInt32 :=
   if oocRawAt ir inp i == 0xFFFFFFFF then none else some (oocRawAt ir inp i)
-
-/-- Block `i` hands a private body label to block `i + 1`. -/
-def routedAt (i : Nat) : Bool :=
-  (drvEdges ir inp)[i]!.reuseNext && i + 1 < inp.headers.size &&
-    (oocMap ir inp)[i + 1]! != 0xFFFFFFFF
-
-def childOocAt (i : Nat) : UInt32 :=
-  if i + 1 < (oocMap ir inp).size then (oocMap ir inp)[i + 1]! else 0xffffffff
-
-def kindAt (i : Nat) : SliceKind :=
-  if (drvEdges ir inp)[i]!.reuseNext then (drvEdges ir inp)[i]!.kind
-  else WindowEdges.firstKind (inp.block i)
 
 /-- The state `emitX64Block` is entered with, from the state the previous block left. -/
 def blockIn (i : Nat) (s : EmitState) : EmitState :=
@@ -148,8 +117,7 @@ def deoptNext (t : ColdDeoptTask) (s0 : EmitState) : EmitState := Id.run do
   if let some ooc := t.loopOoc then s := debit s t.blockMaxCu ooc
   let sp := t.startPc.toNat
   let ep := t.endPc.toNat
-  let stop := linearDeoptEnd ir sp ep
-  let (s0, poolOff, compact) := s.appendColdRun ir sp stop 0
+  let (s0, poolOff, compact) := if linearDeoptEnd ir sp ep == ep then s.appendColdRun ir sp ep 0 else (s, 0, false)
   s := s0
   if compact then
     let cuRefBase : UInt32 :=
@@ -159,9 +127,6 @@ def deoptNext (t : ColdDeoptTask) (s0 : EmitState) : EmitState := Id.run do
     s := s.withCb fun b =>
       emitColdTransfer (emitMov32ri b rax poolOff) t.startPc cuRefBase
         (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore true
-    if stop < ep then
-      s := emitX64Op ir plan s stop (ir.getSlot stop) t.blockMaxCu.toNat
-        (t.cuConsumedBefore.toNat + (stop - sp)) false false true
   else
     s := emitX64SliceBody ir plan s sp ep t.blockMaxCu.toNat t.cuConsumedBefore.toNat false false true
   s := repairReplay s (X64Xmm.hint (drvXmm ir inp) sp)

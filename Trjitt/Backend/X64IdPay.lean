@@ -100,6 +100,9 @@ instance owes_push {k : Nat} {s : EmitState} (t : EmitState) (d : ColdDeoptTask)
 
 instance owes_run {k : Nat} {s : EmitState} (t : EmitState) (ir : PackedIrProg) (sp ep c : Nat) [h : Owes k s t] :
     Owes k s (t.appendColdRun ir sp ep c).1 := by
+  unfold EmitState.appendColdRun
+  split
+  case isFalse => exact h
   rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact h.quiet (n := 0) (Nat.le_refl _) rfl rfl rfl
 
 instance owes_ite {k : Nat} {s x y : EmitState} {c : Prop} [Decidable c] [h1 : Owes k s x] [h2 : Owes k s y] :

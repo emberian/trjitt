@@ -115,6 +115,63 @@ theorem roundSt_eq (tl : UInt32) (bA bB : Sbpf.Reg) (offA offB : Int16) (s : Emi
   simp only [pkStub, stub_swap, withCb_withCb]
   rfl
 
+/-- The state in which the label of the path of different keys is bound. -/
+def pkHeadSt (s : EmitState) (bA bB : Sbpf.Reg) (offA offB : Int16) (pc bmax cuB : Nat) (isNe : Bool) (alt taken : Nat)
+    (cont tgt target : UInt32) : EmitState :=
+  (pkTasks s.allocTarget.1 pc bmax cuB 8).withCb fun b => slowPubkeyHead b bA bB (pkOffA offA) (pkOffB offB) s.targets.translateLoad
+    (pkAv s.allocTarget.1 pc bmax cuB) s.allocTarget.2 isNe alt taken cont tgt target
+
+theorem pkTasks_cb (s : EmitState) (pc bmax cuB : Nat) : ∀ j, (pkTasks s pc bmax cuB j).cb = s.cb
+  | 0 => rfl
+  | j + 1 => by unfold pkTasks pkStub; rw [allocFaultStub_cb]; exact pkTasks_cb s pc bmax cuB j
+
+/-- **What the emitter does for a comparison with checked loads**: eight stubs, the loads, and a label of its own for different keys. -/
+theorem emit_slowPubkey_state {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UInt32}
+    {offA offB : Int16} {dA dB : UInt16} {bA bB : Sbpf.Reg}
+    (hsp : (span == 0) = false)
+    (hinA : ir.getSlot (pc + 3) = .fastWinLoad wa .b8 ta bA offA dA)
+    (hinB : ir.getSlot (pc + 1) = .fastWinLoad wb .b8 tb bB offB dB) :
+    let s : EmitState := ⟨tk, b⟩
+    let mx := max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)
+    let tgt := resolveJumpTarget tk.targets (pkTarget pc span a1)
+    let taken := bmax - min bmax (cuB + mx) + (mx - Ir.decodeMacroCu cuT)
+    emitX64Op ir plan s pc (.macroOp .pubkeyEqBranch span cuT cuA wsA wsB r2 r3 a0 a1) bmax cuB w0 w1 true redirect =
+      ((pkHeadSt s bA bB offA offB pc bmax cuB (r2 != 0) (mx - Ir.decodeMacroCu cuA) taken
+        (resolveJumpTarget tk.targets (pc + span.toNat)) tgt (boundOffset s tgt)).markTargetHere s.allocTarget.2).withCb fun b =>
+          pkDiffArm b (r2 != 0) (mx - Ir.decodeMacroCu cuA) taken tgt (boundOffset s tgt) := by
+  have ht : pkTarget pc span a1 =
+      ((pc : Int) + span.toNat + (Int16.ofUInt16 a1.toUInt16).toInt).toNat := by
+    unfold pkTarget; rw [hsp]; rfl
+  dsimp only
+  rw [ht]
+  have hq : ∀ s : EmitState, pkRoundSt tk.targets.translateLoad bA bB offA offB pc bmax cuB
+      (pkRoundSt tk.targets.translateLoad bA bB offA offB pc bmax cuB
+        (pkRoundSt tk.targets.translateLoad bA bB offA offB pc bmax cuB
+          (pkRoundSt tk.targets.translateLoad bA bB offA offB pc bmax cuB (s.withCb pkInit) 0) 1) 2) 3 =
+      (pkTasks s pc bmax cuB 8).withCb fun b =>
+        pkRounds b bA bB (pkOffA offA) (pkOffB offB) tk.targets.translateLoad (pkAv s pc bmax cuB) 4 := by
+    intro s
+    have r0 := roundSt_eq (pc := pc) (bmax := bmax) (cuB := cuB) tk.targets.translateLoad bA bB offA offB s 0
+    have r1 := roundSt_eq (pc := pc) (bmax := bmax) (cuB := cuB) tk.targets.translateLoad bA bB offA offB s 1
+    have r2 := roundSt_eq (pc := pc) (bmax := bmax) (cuB := cuB) tk.targets.translateLoad bA bB offA offB s 2
+    have r3 := roundSt_eq (pc := pc) (bmax := bmax) (cuB := cuB) tk.targets.translateLoad bA bB offA offB s 3
+    have e0 : s.withCb pkInit = (pkTasks s pc bmax cuB (2 * 0)).withCb fun b =>
+        pkRounds b bA bB (pkOffA offA) (pkOffB offB) tk.targets.translateLoad (pkAv s pc bmax cuB) 0 := rfl
+    rw [e0, r0, r1, r2, r3]
+  unfold pkHeadSt slowPubkeyHead
+  unfold emitX64Op
+  simp only [hinA, hinB]
+  rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide), ite_eq_left trivial]
+  generalize hL : (Id.run _ : EmitState) = X
+  have e := hL.symm.trans (loop4 _
+    (pkRoundSt tk.targets.translateLoad bA bB offA offB pc bmax cuB) _ (fun k s hk => by
+      have hc : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 := by omega
+      rcases hc with rfl | rfl | rfl | rfl <;> rfl))
+  rw [show (EmitState.mk tk b).allocTarget.1.withCb (fun b => emitMovqXmmFromGpr (emitAlu32rr b .xor rax rax) 5 rax) =
+    (EmitState.mk tk b).allocTarget.1.withCb pkInit from rfl, hq] at e
+  rw [e, withCb_withCb, withCb_withCb]
+  rfl
+
 theorem emit_slowPubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UInt32}
     {offA offB : Int16} {dA dB : UInt16} {bA bB : Sbpf.Reg}
     (hsp : (span == 0) = false)
@@ -129,50 +186,15 @@ theorem emit_slowPubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 
         (pkAv s1.1 pc bmax cuB) s1.2 (r2 != 0) (mx - Ir.decodeMacroCu cuA)
         (bmax - min bmax (cuB + mx) + (mx - Ir.decodeMacroCu cuT))
         (resolveJumpTarget tk.targets (pc + span.toNat)) tgt (boundOffset ⟨tk, b⟩ tgt) := by
-  have ht : pkTarget pc span a1 =
-      ((pc : Int) + span.toNat + (Int16.ofUInt16 a1.toUInt16).toInt).toNat := by
-    unfold pkTarget; rw [hsp]; rfl
   dsimp only
-  rw [ht]
-  have hq : ∀ s : EmitState, s.cb = b → ((pkRoundSt tk.targets.translateLoad bA bB offA offB pc bmax cuB
-      (pkRoundSt tk.targets.translateLoad bA bB offA offB pc bmax cuB
-        (pkRoundSt tk.targets.translateLoad bA bB offA offB pc bmax cuB
-          (pkRoundSt tk.targets.translateLoad bA bB offA offB pc bmax cuB (s.withCb pkInit) 0) 1) 2) 3).cb) =
-      pkRounds b bA bB (pkOffA offA) (pkOffB offB) tk.targets.translateLoad (pkAv s pc bmax cuB) 4 := by
-    intro s hs
-    have r0 := roundSt_eq (pc := pc) (bmax := bmax) (cuB := cuB) tk.targets.translateLoad bA bB offA offB s 0
-    have r1 := roundSt_eq (pc := pc) (bmax := bmax) (cuB := cuB) tk.targets.translateLoad bA bB offA offB s 1
-    have r2 := roundSt_eq (pc := pc) (bmax := bmax) (cuB := cuB) tk.targets.translateLoad bA bB offA offB s 2
-    have r3 := roundSt_eq (pc := pc) (bmax := bmax) (cuB := cuB) tk.targets.translateLoad bA bB offA offB s 3
-    have e0 : s.withCb pkInit = (pkTasks s pc bmax cuB (2 * 0)).withCb fun b =>
-        pkRounds b bA bB (pkOffA offA) (pkOffB offB) tk.targets.translateLoad (pkAv s pc bmax cuB) 0 := rfl
-    rw [e0, r0, r1, r2, r3, withCb_cb]
-    have : ∀ j, (pkTasks s pc bmax cuB j).cb = b := by
-      intro j
-      induction j with
-      | zero => exact hs
-      | succ j ih => unfold pkTasks pkStub; rw [allocFaultStub_cb]; exact ih
-    rw [this]
-  have h1 := hq (EmitState.mk tk b).allocTarget.1 (by rcases tk with ⟨_, _, _, _, _, _, _, _, _, _⟩; rfl)
-  unfold slowPubkeyBuf slowPubkeyHead
-  rw [← h1]
-  unfold emitX64Op
-  simp only [hinA, hinB]
-  rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide), ite_eq_left trivial]
-  rw [withCb_cb, X64LayoutProofs.markTargetHere_cb, withCb_cb, withCb_cb]
-  unfold pkDiffArm pkEqArm addMeter
-  generalize (EmitState.mk tk b).allocTarget.2 = D
-  generalize hL : EmitState.cb (Id.run _) = X
-  have e := hL.symm.trans (congrArg EmitState.cb (loop4 _
-    (pkRoundSt tk.targets.translateLoad bA bB offA offB pc bmax cuB) _ (fun k s hk => by
-      have hc : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 := by omega
-      rcases hc with rfl | rfl | rfl | rfl <;> rfl)))
-  rw [show (EmitState.mk tk b).allocTarget.1.withCb pkInit = (EmitState.mk tk b).allocTarget.1.withCb
-    (fun b => emitMovqXmmFromGpr (emitAlu32rr b .xor rax rax) 5 rax) from rfl, ← e]
-  rfl
+  rw [emit_slowPubkey_state hsp hinA hinB]
+  unfold pkHeadSt slowPubkeyBuf
+  rw [withCb_cb, X64LayoutProofs.markTargetHere_cb, withCb_cb, pkTasks_cb, show (EmitState.mk tk b).allocTarget.1.cb = b by
+    rcases tk with ⟨_, _, _, _, _, _, _, _, _, _⟩; rfl]
 
 end Emit
 
+#trjitt_verify_axioms emit_slowPubkey_state
 #trjitt_verify_axioms emit_slowPubkey
 
 end Trjitt.Backend.X64OpSimWinMacro

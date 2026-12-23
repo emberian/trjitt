@@ -18,7 +18,7 @@ open Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit Trjitt.Backend.X64ColdStep
 open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64LayoutProofs
 open Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64DriverTotal Trjitt.Backend.ColdOp
 open Trjitt.Backend.X64ColdOoc (PureDesc) 
-open Trjitt.Backend.X64ColdBroke (coldTakes takes_any)
+open Trjitt.Backend.X64ColdBroke (runTakes runTakes_yes takes_any)
 open Trjitt.Backend.X64ColdCompiled (bytes_size)
 
 set_option maxHeartbeats 2000000

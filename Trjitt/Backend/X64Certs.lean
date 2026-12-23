@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64GuardedSlots
 import Trjitt.Backend.X64ColdRepair
 import Trjitt.Backend.X64XmmPlanProofs
@@ -35,23 +36,7 @@ open Trjitt.Backend.X64StoreFault (Is Keep)
 
 /-! ## Certificates -/
 
-/-- What the vector plan keeps in register `x`: the pointer of the window of `span` bytes at `r[base] + minOff`, or the eight bytes
-    of the frame slot `r10 + off`. -/
-inductive Cert
-  | win (x : UInt8) (base : Sbpf.Reg) (minOff : Int32) (span : UInt32) (wr : Bool)
-  | slot (x : UInt8) (off : Int16)
-  deriving DecidableEq, Inhabited, Repr
-
 namespace Cert
-
-/-- The vector register. -/
-def reg : Cert → UInt8
-  | .win x .. | .slot x _ => x
-
-/-- An operation that leaves the certificate good. -/
-def keptBy (op : IrOpView) : Cert → Bool
-  | .win _ base .. => op.defRegMask &&& IrOpView.regBit base == 0
-  | .slot _ off => keptOp off op
 
 /-- **The meaning of a certificate**, under the layout `HL` of guest memory. -/
 def Holds (cfg : AgaveConfig) (HL : HostLayout) (st : PackedIrState) (s : State) : Cert → Prop
@@ -102,11 +87,6 @@ theorem frame_kept {ir : PackedIrProg} {sys : SyscallHandler} {st st' : PackedIr
   rcases h with ⟨h, -⟩ | ⟨_, h, -⟩ <;> rw [h] at k <;> exact k.1
 
 /-! ## From one slot to the next -/
-
-/-- The copy a frame store makes. -/
-def madeAt (xmm : X64Xmm.Plan) (pc : Nat) : IrOpView → Option Cert
-  | .fastFrameStoreReg .b8 _ off => if (X64Xmm.hint xmm pc).frame == 0 then none else some (.slot (X64Xmm.hint xmm pc).frame off)
-  | _ => none
 
 /-- **How certificates `cs` in front of slot `pc` become `cs'` behind it**: kept by the operation, or made by it. -/
 def Passes (xmm : X64Xmm.Plan) (pc : Nat) (op : IrOpView) (cs cs' : List Cert) : Prop :=

@@ -313,7 +313,7 @@ structure FrameSafe (p : PackedIrProg) : Prop where
     (IrOpView.ofInsn insn).operandOk p.version p.numSlots q = true
 
 /-- The program has an indirect call. Only then does a state run raw text. -/
-private abbrev MayRunRaw (p : PackedIrProg) (st : PackedIrState) : Prop :=
+abbrev MayRunRaw (p : PackedIrProg) (st : PackedIrState) : Prop :=
   st.coldMidBlock = true → ∃ pc r, pc < p.numSlots ∧ p.getSlot pc = .callReg r
 
 /-- The outcome does not run raw text. -/
@@ -401,7 +401,7 @@ inductive PackedReach (p : PackedIrProg) (sys : SyscallHandler) (st0 : PackedIrS
   | contSpan {st st' n sv} : PackedReach p sys st0 st → stepPackedIr p sys st = .contSpan n st' sv →
       PackedReach p sys st0 st'
 
-private theorem stepPackedIr_raw {p : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} (hc : MayRunRaw p st) :
+theorem stepPackedIr_raw {p : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} (hc : MayRunRaw p st) :
     (∀ st', stepPackedIr p sys st = .cont st' → MayRunRaw p st') ∧ ∀ n st' sv, stepPackedIr p sys st = .contSpan n st' sv → MayRunRaw p st' := by
   by_cases hx : ∃ pc r, pc < p.numSlots ∧ p.getSlot pc = .callReg r
   · exact ⟨fun _ _ _ => hx, fun _ _ _ _ _ => hx⟩

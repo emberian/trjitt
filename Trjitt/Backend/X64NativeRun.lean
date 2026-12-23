@@ -1,4 +1,5 @@
 import Trjitt.Backend.X64NativeSlots
+import Trjitt.Ir.OpClass
 
 /-!
 # A block copied slot by slot, on a guest that cannot pay for all of it
@@ -50,6 +51,17 @@ inductive NativeSlot : IrOpView → Prop
       (hok : fusedOpOk w32 isImm op = true) (hs : isImm = false → src.toNat < 11) :
       NativeSlot (.fusedCmpBranch w32 isImm op cond d.val.toUInt8 src off a c)
   | regs {op : IrOpView} (h : RegMacro.Ok op) (hs : opCuMax op ≤ op.slotSpan) : NativeSlot op
+
+/-- A slot that ends the copy: the guest traps, or it calls and comes back behind the block. -/
+inductive Closes : IrOpView → Prop
+  | empty : Closes .empty
+  | call (t : UInt32) : Closes (.callImm t)
+  | syscall (hash : UInt32) : Closes (.callSyscall hash)
+  | callReg (r : Sbpf.Reg) : Closes (.callReg r)
+
+/-- What the copy covers at slot `q`. -/
+def CopySlot (ir : PackedIrProg) (q : Nat) : Prop :=
+  NativeSlot (ir.getSlot q) ∨ Closes (ir.getSlot q) ∨ (∃ i t, X64ColdMacro.PairAt ir q i t) ∨ (ir.getSlot q).isKey = true
 
 theorem copyOp_unit {op : IrOpView} (h : CopyOp op) : opCuMax op = 1 ∧ op ≠ .empty ∧ op.slotStride = op.slotSpan := by
   cases h with

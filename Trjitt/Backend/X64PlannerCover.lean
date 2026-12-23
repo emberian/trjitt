@@ -412,6 +412,12 @@ theorem coldTakes_of_targetIrWf {ir : PackedIrProg} (wf : OperandWf ir) (F : Rea
     revert ht u1
     cases ir.getSlot q <;> intro u1 ht <;> first | (cases u1; done) | (cases ht; done) | exact ⟨_, rfl⟩
 
+/-- Of a block of single instructions the emitter offers the pool the run. -/
+theorem replays_of_units {ir : PackedIrProg} : ∀ (n s : Nat), (∀ q, s ≤ q → q < s + n → unitSlot (ir.getSlot q) = true) → X64ColdMacro.unitSlots ir n s = true
+  | 0, _, _ => rfl
+  | n + 1, s, h => by
+    rw [X64ColdMacro.unitSlots, h s (Nat.le_refl _) (by omega), replays_of_units n (s + 1) fun q h1 h2 => h q (by omega) (by omega)]; rfl
+
 /-! ## 5. The slices of a block -/
 
 theorem curun_sum {ir : PackedIrProg} {ep a b n : Nat} (h : CuRun ir ep a b n) : n = blockCuSum ir a b := by

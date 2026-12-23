@@ -78,7 +78,7 @@ theorem over_of_run {ir : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf 
       rcases hu pc (Nat.le_refl _) hlt with hun | ⟨E, hM, hin⟩
       · have hsame := slot_same sys hop hgap lt hun dec hsm hpc fun _ => hv
         have hm := slot_moved sys hop lt hun dec (by rw [hsm.1]; exact hpc) hsm.2.1
-        have hg := (known_tok hw hop lt (Whole.known (.inl hun : Whole ir last pc)) dec).step sys s
+        have hg := (known_tok hop lt (Whole.known (.inl hun : Whole ir last pc)) dec).step sys s
         rw [runToks]
         revert hsame hm hg
         cases stepToken ir sys tok s false with
@@ -168,25 +168,23 @@ def SliceEnd (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan)
 /-- **The cold replay of a slice, in the program's own steps.** -/
 theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false)
     (hir : PackedIrWf ir) (hop : OperandWf ir) (hsw : StartsWf ir (drvInp plan)) (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
-    (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) {F : Nat} (R : Replays ir plan F d) (he : stopOf ir d = d.endPc.toNat)
+    (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) {F : Nat} (R : Replays ir plan F d)
     (hu : ∀ q, d.startPc.toNat ≤ q → q < d.endPc.toNat → Whole ir d.endPc.toNat q) {t : PackedIrState} {s : State}
     (hpc : t.vm.pc = d.startPc.toNat) (hcold : t.coldMidBlock = false) (hv : PackedIrStateValid t) (hca : Cacheless ir t)
     (hfund : ((d.blockMaxCu.toNat - d.cuConsumedBefore.toNat : Nat) : Int) ≤ t.vm.cu.toInt)
     (hF : (hintOf ir plan d).repair ≠ [] → ∀ t1, Within ir sys d.endPc.toNat t t1 → FramePos F t1)
     (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan d.targetId.toNat) t (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat) s) :
     X64Arch.OReach arch H s (SliceEnd arch a ir plan sys vmE ret thunk d t) := by
-  have hov := fun toks (hr : RunOver ir (stopOf ir d) d.startPc.toNat toks) =>
-    over_of_run sys hir hop hgap _ (Nat.le_refl _) hr (by rw [he]; exact hu) (s := t) ⟨rfl, hcold, hcold⟩ hpc hL.1.1.2.1 hv hca
+  have hov := fun toks (hr : RunOver ir d.endPc.toNat d.startPc.toNat toks) =>
+    over_of_run sys hir hop hgap _ (Nat.le_refl _) hr hu (s := t) ⟨rfl, hcold, hcold⟩ hpc hL.1.1.2.1 hv hca
   obtain ⟨toks, hrun, htoks, hr⟩ := slice_replay h hS hcfg hgap hir hop hsw hwf himg hl R hpc hcold hfund (fun hf toks st1 h1 h2 => by
     have o := hov toks h1
     rw [h2] at o
     obtain ⟨t1, g1, g2, -⟩ := o
-    rw [he] at g1
     have P := hF hf t1 g1
     exact ⟨by rw [g2]; exact P.writable, by rw [g2]; exact P.lo, by rw [g2]; exact P.hi⟩) hL
   have o := hov toks hrun
-  have hlen := run_sum _ (Nat.le_refl _) hrun (by rw [he]; exact hu)
-  rw [he] at hlen
+  have hlen := run_sum _ (Nat.le_refl _) hrun hu
   refine hr.mono fun s1 h1 => ?_
   revert h1 o
   cases hrt : runToks ir sys toks t with
@@ -194,12 +192,8 @@ theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.
     rintro ⟨t1, g1, g2, g3⟩ h1
     have hcu := (runToks_ran sys htoks hrt).cu
     have hpaid := R.paid toks hrun
-    replace h1 : Rejoined arch a ir plan vmE ret thunk d st1 (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - toks.length) s1 := by
-      have hb : Back arch a ir plan sys vmE ret thunk d st1 (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - toks.length) s1 := h1
-      unfold Back at hb
-      rwa [ite_eq_right (by rw [he]; exact Nat.lt_irrefl _)] at hb
+    dsimp only at h1
     rw [hlen] at h1 hcu hpaid
-    rw [he] at g1
     exact .inl ⟨t1, g1, g3, by rw [← g2]; omega, rejoined_congr g2 h1⟩
   | halt code vm => exact fun ⟨vm', o, al⟩ h1 => .inr ⟨code, vm, vm', o, al, X64ColdSim.runToks_not_ok sys htoks hrt, h1⟩
   | contSpan => exact fun _ h1 => h1.elim

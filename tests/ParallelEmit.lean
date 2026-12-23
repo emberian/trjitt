@@ -21,7 +21,7 @@ def main (paths : List String) : IO Unit := do
     let some ver := Version.ofFlags rel.eFlags | throw <| IO.userError "unsupported version"
     let .ok p := FastFrontend.verifyAndLiftPacked ver { textVaddr := rel.textVaddr } rel.text rel.entryPc
       | throw <| IO.userError s!"{path} verification failed"
-    for preset in [CAbiExports.OptPreset.quick, .full] do
+    for preset in [OptPreset.quick, .full] do
       let ir := preset.pass.run p
       let cfg := FastFrontend.buildBlockBoundsCfg ir
       let plan := buildMachPlan ir cfg
@@ -43,9 +43,11 @@ def main (paths : List String) : IO Unit := do
         compareLayout s!"{label} x64" x.1 y.1
         compareLayout s!"{label} arm64" a (Arm64Emit.compileArm64BodyWithWorkers workers ir plan)
       for arch in [1,2] do
-        let code := CAbiExports.compilePackedForArchWithPreset preset arch ir plan
-        unless !code.isEmpty && code == CAbiExports.compileParallel 8 preset arch ir plan do
-          throw <| IO.userError s!"{path} target {arch} fixed-up bytes"
+        let some want := (imageOf (compileFor arch) preset ver { textVaddr := rel.textVaddr } rel.text rel.entryPc).toOption
+          | throw <| IO.userError s!"{path} target {arch} does not verify"
+        let some code := (imageFor 8 arch preset ver { textVaddr := rel.textVaddr } rel.text rel.entryPc).toOption
+          | throw <| IO.userError s!"{path} target {arch} does not verify"
+        unless !code.isEmpty && code == want do throw <| IO.userError s!"{path} target {arch} fixed-up bytes"
       IO.println s!"{path} {repr preset} {plan.blocks.size} blocks, both layouts and images identical"
     let .ok irLazy := X64Lazy.verify ver { textVaddr := rel.textVaddr } rel.text rel.entryPc
       | throw <| IO.userError s!"{path} X64Lazy.verify failed"

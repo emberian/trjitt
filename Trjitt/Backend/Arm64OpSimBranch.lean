@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.Arm64BranchHost
 
 /-!
@@ -305,13 +306,6 @@ theorem span_of_halves {aop : AluOp} {dst : Reg} {v : UInt64} {next q : Nat} {t 
 end Slots
 
 /-! ## The branch fragment -/
-
-/-- Direct branch slots. The ALU half of a fused branch must be trap free, which every op the
-    fusion pass emits is. -/
-def branchSlot : IrOpView → Bool
-  | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ => true
-  | .fusedCmpBranch _ _ aop _ _ _ _ _ _ => trapFree aop
-  | _ => false
 
 /-- Guest pc of the taken edge. -/
 def takenPc (pc : Nat) : IrOpView → Nat

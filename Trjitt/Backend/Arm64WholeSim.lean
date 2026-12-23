@@ -54,7 +54,7 @@ open Trjitt.Backend.Arm64MacroProofs
 open Trjitt.Backend.Arm64MemCallProofs
 open Trjitt.Backend.TargetCfgSim
 open Trjitt.EndToEnd
-open Trjitt.CAbiExports
+open Trjitt.Ir
 
 /-! ## 1. Explicit Syntactic Decidable Supported ARMv8-A `LNSym` IR Fragment -/
 

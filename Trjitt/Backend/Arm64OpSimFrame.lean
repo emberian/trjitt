@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.Arm64FrameHost
 import Trjitt.Backend.FrameGuest
 import Trjitt.Backend.Arm64OpSimBranch
@@ -242,12 +243,6 @@ theorem slot_of_store {im : ByteArray} {n j o : Nat} {mw : MemWidth} {x : UInt64
         change _ ≤ _ + (writeBytesLE st.vm.mem.stack.data o mw x).size
         rw [writeBytesLE_size]; exact hIt.hi⟩
 
-/-- Fast-frame accesses inside the frame of size `F`. -/
-def frameSlot (F : Nat) : IrOpView → Bool
-  | .fastFrameLoad mw _ off | .fastFrameStoreReg mw _ off | .fastFrameStoreImm mw off _ =>
-    frameFits F mw off
-  | _ => false
-
 /-- The frame fragment. The emitter's frame ABI must be the one the invariant describes, and
     the guest stack is contiguous. -/
 def frameFrag (fixed : Bool) (F : Nat) : Frag := fun ir env _ op =>
@@ -388,12 +383,6 @@ theorem invSim_frame (arena : NativeArena) (fixed calls : Bool) (fb : BitVec 64)
 
 /-- Registers a frame bump may write. -/
 def bumpMask : UInt32 := regBit (gprOf 10).toNat ||| (regBit xFrameTop.toNat ||| regBit xTmp1.toNat)
-
-/-- The two forms of a manual frame bump: `add64 r10, imm`, and `frameBump`. -/
-def bumpOf : IrOpView → Option Int32
-  | .frameBump delta => some delta
-  | .alu64Imm aop dst imm => if dst == 10 && aop == .add then some imm else none
-  | _ => none
 
 theorem bumpOf_emit {op : IrOpView} {delta : Int32} (h : bumpOf op = some delta) (b : CodeBuf) (env : EmitEnv) (pc : Nat) :
     emitOpToBuf b env pc op = emitFrameBumpToBuf b delta ∧ measureOpWords env pc op = measureFrameBumpWords delta := by

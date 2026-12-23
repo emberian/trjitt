@@ -199,19 +199,31 @@ theorem xmm_plain (ir : PackedIrProg) (n : Nat) (get : Nat → MachBlock) (edges
       · exact hd⟩
   exact key.1 pc
 
+/-- An idle program keeps nothing in vector registers. -/
+theorem planFor_idle {ir : PackedIrProg} {n : Nat} {get : Nat → MachBlock} {edges : Array WindowEdges.Entry} (h : X64Xmm.idle ir n get = true) (pc : Nat) :
+    X64Xmm.hint (X64Xmm.planFor ir n get edges) pc = {} := by
+  unfold X64Xmm.planFor
+  rw [ite_eq_left h]; exact hint_replicate _ _
+
 theorem Plain.hint {ir : PackedIrProg} (P : Plain ir) (wf : PackedIrWf ir) (cfg : CfgSummary) (pc : Nat) :
     X64Xmm.hint (drvXmm ir (drvInp (buildMachPlan ir cfg))) pc = {} :=
-  xmm_plain ir _ _ _ (P.localKind wf cfg) (fun q w d off h => by
-    rcases P.slot wf q with e | ⟨i, e⟩ <;> rw [e] at h
-    · cases h
-    · cases i <;> cases h) pc
+  by
+    cases h : X64Xmm.idle ir (drvInp (buildMachPlan ir cfg)).headers.size (drvInp (buildMachPlan ir cfg)).block with
+    | true => exact planFor_idle h pc
+    | false =>
+      show X64Xmm.hint (X64Xmm.planFor _ _ _ _) pc = _
+      unfold X64Xmm.planFor
+      rw [ite_eq_right (by rw [h]; decide)]
+      exact xmm_plain ir _ _ _ (P.localKind wf cfg) (fun q w d off h => by
+        rcases P.slot wf q with e | ⟨i, e⟩ <;> rw [e] at h
+        · cases h
+        · cases i <;> cases h) pc
 
-/-- Nothing is claimed of the vector registers anywhere. -/
-theorem Plain.certs {ir : PackedIrProg} (P : Plain ir) (wf : PackedIrWf ir) (cfg : CfgSummary) (pc : Nat) :
-    certsAt ir (buildMachPlan ir cfg) pc = [] := by
-  have h : ((drvXmm ir (drvInp (buildMachPlan ir cfg))).all fun h => h.save0 == 0 && h.save1 == 0 && h.frame == 0) = true := by
+/-- Nothing is claimed of the vector registers anywhere, if nothing is kept in them. -/
+theorem certs_of_hint {ir : PackedIrProg} {plan : MachPlan} (hint : ∀ pc, X64Xmm.hint (drvXmm ir (drvInp plan)) pc = {}) (pc : Nat) : certsAt ir plan pc = [] := by
+  have h : ((drvXmm ir (drvInp plan)).all fun h => h.save0 == 0 && h.save1 == 0 && h.frame == 0) = true := by
     refine Array.all_eq_true.mpr fun k hk => ?_
-    have := P.hint wf cfg k
+    have := hint k
     unfold X64Xmm.hint at this
     rw [dif_pos hk] at this
     rw [this]; rfl
@@ -219,6 +231,9 @@ theorem Plain.certs {ir : PackedIrProg} (P : Plain ir) (wf : PackedIrWf ir) (cfg
   dsimp only
   rw [ite_eq_left h]
   rfl
+
+theorem Plain.certs {ir : PackedIrProg} (P : Plain ir) (wf : PackedIrWf ir) (cfg : CfgSummary) (pc : Nat) :
+    certsAt ir (buildMachPlan ir cfg) pc = [] := certs_of_hint (P.hint wf cfg) pc
 
 theorem ofInsn_meta (i : Insn) : (IrOpView.ofInsn i).slotStride = (IrOpView.ofInsn i).slotSpan ∧ (IrOpView.ofInsn i).maxCu = 1 ∧
     unitSlot (.ofInsn i) = true ∧ IrOpView.ofInsn i ≠ .empty ∧ ∀ w d off, IrOpView.ofInsn i ≠ .fastFrameLoad w d off := by
@@ -272,7 +287,7 @@ theorem covered_of_plain {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf
         unfold routedAt; rw [P.edges wf0 cfg k]; rfl
       exact .inr ⟨hkind i, hot_none (by unfold takesB; rw [hr]; exact Bool.and_false _), hr i, fun q h1 h2 => (ok q h1 h2).1, P.certs wf0 cfg _, P.certs wf0 cfg _⟩
     · cases hne : ((drvInp (buildMachPlan ir cfg)).block i).slices.isEmpty with
-      | true => exact .inl ⟨rfl, ok⟩
+      | true => exact .inl ⟨rfl, fun q h1 h2 => .inl (ok q h1 h2)⟩
       | false =>
         refine .inr ⟨rfl, slices_partition_of_plan ir cfg wf F hi hne fun sl hsl => .plain ?_ fun q h1 h2 => ?_⟩
         · have hp := (localSlice_kind_plain sl).mpr (P.kinds wf0 cfg hm sl hsl)
@@ -293,8 +308,11 @@ theorem covered_of_plain {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf
       · refine .inl ?_; rw [e]; rfl
       · refine .inl ?_; rw [e]; exact (ofInsn_meta x).2.2.1
     · rw [hcost]
-      exact coldTakes_of_targetIrWf wf.operands F B fun q h1 h2 => by
-        obtain ⟨x, e⟩ := insn q h1 h2
+      refine Bool.and_eq_true_iff.mpr ⟨Bool.or_eq_true_iff.mpr (.inl (replays_of_units _ _ fun q h1 h2 => ?_)), coldTakes_of_targetIrWf wf.operands F B fun q h1 h2 => ?_⟩
+      · rcases P.slots q (by omega) with e | ⟨x, e⟩ <;> rw [e]
+        · rfl
+        · exact (ofInsn_meta x).2.2.1
+      · obtain ⟨x, e⟩ := insn q h1 h2
         obtain ⟨-, m2, m3, m4, -⟩ := ofInsn_meta x
         rw [e]; exact ⟨m3, m4, m2⟩
   exact ⟨⟨wf, canon, entry, fits, by unfold clearAt; rw [P.hint wf0 cfg], safe, fun i hi => (key i hi).1, mid⟩, fun i hi => (key i hi).2⟩

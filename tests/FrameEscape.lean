@@ -12,7 +12,7 @@ the host memory on both sides of the stack alone.
 -/
 
 open Trjitt.Emit.Arm64Stepper Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Backend.Arm64Emit
-open Trjitt.Backend.Arm64WholeSim.LoopFrameCfg Trjitt.EndToEnd Trjitt.CAbiExports
+open Trjitt.Backend.Arm64WholeSim.LoopFrameCfg Trjitt.EndToEnd Trjitt.Ir
 open Trjitt.Backend.Arm64ExtStepper Trjitt.Tactics Trjitt.Tactics.LnsymSim
 
 def slot (opc dst src : UInt8) (off : Int16) (imm : Int32) : List UInt8 :=

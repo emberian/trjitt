@@ -13,7 +13,8 @@ import Trjitt.Ir.FastLiveness
 import Trjitt.Ir.FastFrontend
 import Trjitt.Ir.DomWindowHoist
 import Trjitt.Ir.DeadStoreAndCopyDce
-import Trjitt.Ir.FusedPipeline
+import Trjitt.Ir.OptPreset
+import Trjitt.Backend.TargetBytes
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.HostSim
 import Trjitt.Backend.Arm64Emit
@@ -38,7 +39,8 @@ entrypoint behind `libleansvm_jit.{dylib,so}`:
   validation backed by `Trjitt.Sbpf.parseElf` (`Trjitt.ElfReloc.loadRelocatedElf`).
 - `trjitt_cabi_verify_sbpf`: static sBPF `v0..v3` verifier backed by `Trjitt.Sbpf.verifyProgram`.
 - `trjitt_cabi_compile_code`: single-source `verifyProgramWithConfig` → `liftVerifiedProgramWithRaw` →
-  verified `PackedIr` optimizer → `buildMachPlan` → `Arm64Emit.compileArm64` / `X64Emit.compileX64`.
+  verified `PackedIr` optimizer → `buildMachPlan` → `compileFor`: `Arm64TargetCompile.compileArm64Target` / `X64Safe.compileSafe`,
+  the compilers of the target theorems.
 - `trjitt_cabi_compile_code_with_config`: explicit `AgaveConfig` (`textVaddr`, `maxCallDepth`,
   `stackFrameSize`, `enableStackFrameGaps`) compilation matching `include/trjitt_host.h`.
 - `trjitt_cabi_compile_code_with_registries`: raw un-mutated `.text` + verified `v0..v2`
@@ -114,152 +116,13 @@ def elfErrorMsgToCode (msg : String) : Int64 :=
 
 /-! ## 2. Single-Source `verifyProgramWithConfig` → `PackedIr` → `MachPlan` → Native Target Dispatch -/
 
-/-- The host can choose either compilation policy on any invocation. Heat counts
-    and other profile data never enter verification, optimization or execution. -/
-inductive OptPreset where
-  | full
-  | quick
-  deriving DecidableEq, Repr
-
-def OptPreset.pass : OptPreset → VerifiedPackedPass packedSemantics.runFuel
-  | .full => FusedPipeline.optimizePackedFusedFull
-  | .quick => FusedPipeline.optimizePackedQuick
-
-theorem OptPreset.numSlots_eq (preset : OptPreset) (p : PackedIrProg) :
-    (preset.pass.run p).numSlots = p.numSlots := by
-  cases preset
-  · exact FusedPipeline.optimizePackedFusedFull_numSlots_eq p
-  · exact FusedPipeline.optimizePackedQuick_numSlots_eq p
-
-/-- The original C ABI defaults to full optimization. -/
-abbrev cabiOptPass : VerifiedPackedPass packedSemantics.runFuel :=
-  Trjitt.Ir.FusedPipeline.optimizePackedFusedFull
-
-theorem cabiOptPass_numSlots_eq (p : PackedIrProg) :
-    (cabiOptPass.run p).numSlots = p.numSlots :=
-  Trjitt.Ir.FusedPipeline.optimizePackedFusedFull_numSlots_eq p
-
-/-- Compile an optimized `PackedIrProg` + `MachPlan` to host native machine code
-    (`1` = ARMv8-A via `Arm64Emit.compileArm64`, `2` = x86-64 via `X64Emit.compileX64`). -/
-def compilePackedForArch (arch : UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
-  if arch == 1 then (Arm64Emit.compileArm64 ir plan).code
-  else if arch == 2 then (X64Emit.compileX64 ir plan).code
-  else ByteArray.empty
-
-/-- Native hosts consume only code. Do not allocate an artifact's PC offset map. -/
-def compileBytesForArch (arch : UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
-  if arch == 1 then FastFinalize.compileArm64BytesFast ir plan
-  else if arch == 2 then FastFinalize.compileX64BytesFast ir plan
-  else ByteArray.empty
-
-@[csimp] theorem compilePackedForArch_eq_bytes :
-    @compilePackedForArch = @compileBytesForArch := by
-  funext arch ir plan
-  unfold compilePackedForArch compileBytesForArch
-  rw [FastFinalize.compileArm64Bytes_eq_fast, ← FastFinalize.compileX64Bytes_eq_fast]
-  rfl
-
-#trjitt_verify_axioms compilePackedForArch_eq_bytes
-
-/-- Both policies share the ABI, emitter and PC-relative table convention.
-    Quick x64 keeps long branches. The rel32 resolver has a proved fast implementation. -/
-def compilePackedForArchWithPreset (preset : OptPreset) (arch : UInt32)
-    (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
-  match preset with
-  | .full => compilePackedForArch arch ir plan
-  | .quick =>
-    if arch == 2 then
-      let (cb, offs) := X64Emit.compileX64Body ir plan
-      X64Emit.applyX64Rel32Fixups cb offs (X64Emit.mkFixedTargets ir.numSlots).pcTable
-    else compilePackedForArch arch ir plan
-
-theorem quick_x64_eq_fast (ir : PackedIrProg) (plan : MachPlan) :
-    compilePackedForArchWithPreset .quick 2 ir plan =
-      let (cb, offs) := X64Emit.compileX64Body ir plan
-      FastFinalize.applyX64Rel32FixupsFast cb offs (X64Emit.mkFixedTargets ir.numSlots).pcTable := by
-  rw [← FastFinalize.applyX64Rel32Fixups_eq_fast]
-  rfl
-
-private def verifyAndCompileUsing
-    (emit : OptPreset → UInt32 → PackedIrProg → MachPlan → ByteArray) (preset : OptPreset)
-    (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
-    (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray := do
-  let ir0 ← FastFrontend.verifyAndLiftPacked ver cfg code entryPc
-  let irOpt := preset.pass.run ir0
-  let plan := buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt)
-  return emit preset arch irOpt plan
-
-/-- The hot partition is rebuilt from direct leaders. Keep just the
-    three flags from the frontend partition and avoid its two arrays. -/
-private def flagsLoop (ir : PackedIrProg) : Nat → Nat → Bool → Bool → Bool → Bool × Bool × Bool
-  | 0, _, internal, sys, indirect => (internal, sys, indirect)
-  | n+1, pc, internal, sys, indirect =>
-    let tag := machSlotTag ir pc
-    flagsLoop ir n (pc+1) (internal || tag == 15 || tag == 17)
-      (sys || tag == 16) (indirect || tag == 17)
-
-private theorem flagsLoop_eq (ir : PackedIrProg) :
-    ∀ n pc starts ends a b c, flagsLoop ir n pc a b c =
-      (FastFrontend.partitionBlocksAndFlagsLoop ir n pc starts ends a b c).2.2
-  | 0, _, _, _, _, _, _ => rfl
-  | n+1, pc, starts, ends, a, b, c => by
-    rw [flagsLoop, FastFrontend.partitionBlocksAndFlagsLoop]
-    dsimp only
-    split
-    all_goals exact flagsLoop_eq ir n (pc+1) _ _ _ _ _
-
-private def x64Flags (ir : PackedIrProg) : CfgSummary :=
-  let (internal, sys, indirect) := flagsLoop ir ir.numSlots 0 false false false
-  { (default : CfgSummary) with
-    hasInternalCalls := internal, hasSyscalls := sys, hasCallReg := indirect }
-
-private theorem x64Flags_eq (ir : PackedIrProg) :
-    buildMachPlan ir (x64Flags ir) = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir) := by
-  unfold x64Flags
-  rw [flagsLoop_eq ir _ _ #[] #[]]
-  rfl
-
-private def emitFusedX64 (workers : Nat) (preset : OptPreset) (ir : PackedIrProg)
-    (cfg : CfgSummary) : ByteArray :=
-  let ((cb, offs), _) := X64Emit.compileX64FusedWithWorkers workers ir cfg
-  let tid := (X64Emit.mkFixedTargets ir.numSlots).pcTable
-  match preset with
-  | .quick => X64Emit.applyX64Rel32Fixups cb offs tid
-  | .full => FastFinalize.finalizeX64BytesFast cb offs tid
-
-private def emitOptimized (preset : OptPreset) (arch : UInt32) (ir : PackedIrProg) : ByteArray :=
-  compilePackedForArchWithPreset preset arch ir
-    (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir))
-
-private def emitOptimizedFast (preset : OptPreset) (arch : UInt32) (ir : PackedIrProg) : ByteArray :=
-  if arch == 2 then emitFusedX64 1 preset ir (x64Flags ir)
-  else compilePackedForArchWithPreset preset arch ir (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir))
-
-@[csimp] private theorem emitOptimized_eq : @emitOptimized = @emitOptimizedFast := by
-  funext preset arch ir
-  unfold emitOptimized emitOptimizedFast
-  split
-  · rename_i h
-    have ha : arch = 2 := beq_iff_eq.mp h
-    subst arch
-    unfold emitFusedX64
-    rw [X64Emit.compileX64FusedWithWorkers_eq, x64Flags_eq]
-    cases preset with
-    | quick => rfl
-    | full =>
-      change X64Emit.compileX64Bytes ir (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)) = _
-      rw [FastFinalize.compileX64Bytes_eq_fast]
-      rfl
-  · rfl
-
-#trjitt_verify_axioms emitOptimized_eq
-
+/-- Verify, run a pipeline, plan, and compile with the proved compiler of the host architecture (`compileFor`). -/
 def verifyAndCompilePackedWithPreset (preset : OptPreset)
     (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
     (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray := do
   let ir0 ← FastFrontend.verifyAndLiftPacked ver cfg code entryPc
   let irOpt := preset.pass.run ir0
-  return emitOptimized preset arch irOpt
+  return codeFor arch irOpt (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
 
 def verifyAndCompilePacked := verifyAndCompilePackedWithPreset .full
 def verifyAndCompilePackedQuick := verifyAndCompilePackedWithPreset .quick
@@ -310,7 +173,7 @@ def verifySbpfCAbi (code : ByteArray) (sbpfVer : UInt32) : UInt64 :=
     | .error e => (verifyErrorToCode e).toUInt64
 
 /-- `lean_svm_jit_compile_code()` backing export.
-    `arch = 1` → ARMv8-A (`Arm64Emit.compileArm64`), `arch = 2` → SysV x86-64 (`X64Emit.compileX64`).
+    `arch = 1` → ARMv8-A, `arch = 2` → SysV x86-64 (`compileFor`).
     Returns `(status_u64, machine_code_bytes)`. -/
 @[export trjitt_cabi_compile_code_preset]
 def compileCodeCAbiPreset (preset : OptPreset) (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32) :
@@ -445,48 +308,19 @@ def compileElfCAbiPreset (preset : OptPreset) (elf : ByteArray) (arch : UInt32) 
     Array UInt64 × (ByteArray × ByteArray) :=
   compileElfUsing (verifyAndCompilePackedWithPreset preset) elf arch
 
-/-- Keep the normal single-image compiler as the serial reference.
-Only the hot layout changes. Both finalizers use the existing fixups. -/
-def compileParallel (workers : Nat) (preset : OptPreset) (arch : UInt32)
-    (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
-  if arch == 1 then
-    let (cb, offs) := Arm64Emit.compileArm64BodyWithWorkers workers ir plan
-    Arm64Emit.applyArm64Fixups cb offs
-  else if arch == 2 then
-    let ((cb, offs), _) := X64Emit.compileX64LayoutWithWorkers workers ir plan
-    let tid := (X64Emit.mkFixedTargets ir.numSlots).pcTable
-    match preset with
-    | .quick => X64Emit.applyX64Rel32Fixups cb offs tid
-    | .full => FastFinalize.finalizeX64BytesFast cb offs tid
-  else ByteArray.empty
-
-theorem emitFusedX64_eq_parallel (workers : Nat) (preset : OptPreset) (ir : PackedIrProg) :
-    emitFusedX64 workers preset ir (x64Flags ir) =
-      compileParallel workers preset 2 ir
-        (buildMachPlanWithWorkers workers ir (FastFrontend.buildBlockBoundsCfg ir)) := by
-  unfold emitFusedX64
-  rw [X64Emit.compileX64FusedWithWorkers_eq, x64Flags_eq, buildMachPlanWithWorkers_eq]
-  rfl
-
-#trjitt_verify_axioms emitFusedX64_eq_parallel
-
-/-- Small inputs use the serial entry point. Larger x86 contracts stream
-    slices in the emission workers. ARM retains its shared machine plan. -/
+/-- The same with the plan made by `workers` threads. -/
 def verifyAndCompilePackedWithWorkers (workers : Nat) (preset : OptPreset)
     (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
-    (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray := do
-  if workers ≤ 1 || code.size < 2048 * 8 then
-    verifyAndCompilePackedWithPreset preset ver cfg code entryPc arch
-  else
-    let ir0 ← FastFrontend.verifyAndLiftPacked ver cfg code entryPc
-    let irOpt := preset.pass.run ir0
-    if irOpt.numSlots < 2048 then
-      return emitOptimized preset arch irOpt
-    else if arch == 2 then
-      return emitFusedX64 workers preset irOpt (x64Flags irOpt)
-    else
-      let plan := buildMachPlanWithWorkers workers irOpt (FastFrontend.buildBlockBoundsCfg irOpt)
-      return compileParallel workers preset arch irOpt plan
+    (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray :=
+  imageFor (if code.size < 2048 * 8 then 1 else workers) arch preset ver cfg code entryPc
+
+theorem verifyAndCompilePackedWithPreset_eq (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (arch : UInt32) :
+    verifyAndCompilePackedWithPreset preset ver cfg code entryPc arch = imageOf (compileFor arch) preset ver cfg code entryPc := rfl
+
+/-- The number of threads does not show in the image. -/
+theorem verifyAndCompilePackedWithWorkers_eq (workers : Nat) : verifyAndCompilePackedWithWorkers workers = verifyAndCompilePackedWithPreset := by
+  funext preset ver cfg code entryPc arch
+  exact imageFor_eq _ _ _ _ _ _ _
 
 @[export trjitt_cabi_compile_code_preset_workers]
 def compileCodeCAbiPresetWorkers (workers : UInt32) (preset : OptPreset)
@@ -553,6 +387,27 @@ def prepareLazyHost
           (Trjitt.FrameUse.frameUse ver resolved).toUInt64],
         ir, ByteArray.empty)
 
+/-- **The exports the C interface calls are the ones the theorems below speak of**, for every number of threads. -/
+theorem compileCodeCAbiPresetWorkers_eq (workers : UInt32) : compileCodeCAbiPresetWorkers workers = compileCodeCAbiPreset := by
+  funext preset code startPc sbpfVer arch
+  unfold compileCodeCAbiPresetWorkers compileCodeCAbiPreset
+  rw [verifyAndCompilePackedWithWorkers_eq]
+
+theorem compileCodeWithConfigCAbiPresetWorkers_eq (workers : UInt32) : compileCodeWithConfigCAbiPresetWorkers workers = compileCodeWithConfigCAbiPreset := by
+  funext preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+  unfold compileCodeWithConfigCAbiPresetWorkers compileCodeWithConfigCAbiPreset
+  rw [verifyAndCompilePackedWithWorkers_eq]
+
+theorem compileCodeWithRegistriesCAbiPresetWorkers_eq (workers : UInt32) :
+    compileCodeWithRegistriesCAbiPresetWorkers workers = compileCodeWithRegistriesCAbiPreset := by
+  funext preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs
+  unfold compileCodeWithRegistriesCAbiPresetWorkers compileCodeWithRegistriesCAbiPreset
+  rw [compileCodeWithConfigCAbiPresetWorkers_eq]
+
+#trjitt_verify_axioms compileCodeCAbiPresetWorkers_eq
+#trjitt_verify_axioms compileCodeWithConfigCAbiPresetWorkers_eq
+#trjitt_verify_axioms compileCodeWithRegistriesCAbiPresetWorkers_eq
+
 abbrev ElfResult := Array UInt64 × ByteArray × ByteArray
 abbrev CompileItem := ByteArray × OptPreset
 
@@ -588,8 +443,12 @@ def compileBatch (items : Array CompileItem) (arch : UInt32) (totalWorkers : Nat
     (ParallelEmit.orderedMap (fun (elf, preset) => compileElfParallel perItem preset elf arch)
       items.toList).toArray
 
-private theorem compileElfParallel_one (preset : OptPreset) (elf : ByteArray) (arch : UInt32) :
-    compileElfParallel 1 preset elf arch = compileElfCAbiPreset preset elf arch := rfl
+theorem compileElfParallel_eq (workers : Nat) : compileElfParallel workers = compileElfCAbiPreset := by
+  funext preset elf arch
+  unfold compileElfParallel
+  split
+  · rfl
+  · rw [verifyAndCompilePackedWithWorkers_eq]; rfl
 
 theorem compileBatch_eq (items : Array CompileItem) (arch : UInt32) (totalWorkers : Nat) :
     compileBatch items arch totalWorkers =
@@ -620,26 +479,11 @@ theorem compileBatch_eq (items : Array CompileItem) (arch : UInt32) (totalWorker
     · simp only [h1, ↓reduceDIte, ParallelEmit.orderedMap_eq]
       rw [← Array.toList_map, Array.toArray_toList]
 
-theorem compileBatch_ordered (items : Array CompileItem) (arch : UInt32) (totalWorkers : Nat)
-    (h : items.size ≠ 1) (hle : totalWorkers < items.size ∨ items.size = 0 ∨ totalWorkers ≤ 1) :
-    compileBatch items arch totalWorkers =
-      items.map (fun (elf, preset) => compileElfCAbiPreset preset elf arch) := by
+/-- A batch is the images one by one. -/
+theorem compileBatch_ordered (items : Array CompileItem) (arch : UInt32) (totalWorkers : Nat) :
+    compileBatch items arch totalWorkers = items.map (fun (elf, preset) => compileElfCAbiPreset preset elf arch) := by
   rw [compileBatch_eq]
-  have hbp : batchPerItemWorkers items.size totalWorkers = 1 := by
-    unfold batchPerItemWorkers
-    rcases hle with hlt | h0 | hw1
-    · by_cases hw : totalWorkers ≤ 1
-      · simp [hw]
-      · have hb : (decide (totalWorkers ≤ 1) || items.size == 0) = false := by
-          have hz : items.size ≠ 0 := by omega
-          simp [hw, beq_false_of_ne hz]
-        rw [hb]
-        simp only [Bool.false_eq_true, ↓reduceIte, Nat.div_eq_of_lt hlt]
-        rfl
-    · simp [h0]
-    · simp [hw1]
-  rw [hbp]
-  rfl
+  simp only [compileElfParallel_eq]
 
 #trjitt_verify_axioms compileBatch_eq
 #trjitt_verify_axioms compileBatch_ordered
@@ -673,48 +517,6 @@ theorem verifyErrorToCode_ne_zero (e : VerifyError) :
 theorem verifyErrorToCode_lt_zero (e : VerifyError) :
     verifyErrorToCode e < 0 := by
   cases e <;> simp only [verifyErrorToCode] <;> decide
-
-/-- Exact `numSlots` equality for `verifyProgramWithConfig`. -/
-theorem verifyProgramWithConfig_numSlots_eq (ver : Version) (text : ByteArray) (entryPc : Nat)
-    (cfg : AgaveConfig) (prog : VerifiedProgram)
-    (h : verifyProgramWithConfig ver text entryPc cfg = .ok prog) :
-    prog.numSlots = text.size / 8 := by
-  dsimp only [verifyProgramWithConfig, bind, Except.bind, pure, Except.pure,
-    throw, throwThe, MonadExceptOf.throw] at h
-  split at h; · cases h
-  split at h; · cases h
-  split at h; · cases h
-  cases hdec : verifyDecodeLoopWithMode ver text (text.size / 8) 0
-      (Array.replicate (text.size / 8) none) ver.staticSyscalls with
-  | error e => rw [hdec] at h; cases h
-  | ok insns =>
-    rw [hdec] at h; dsimp only at h
-    cases hmk : verifyMarkLeadersLoopWithMode (text.size / 8) insns ver.staticSyscalls (text.size / 8) 0
-        (((Array.replicate (text.size / 8) false).set! 0 true).set! entryPc true) with
-    | error e => rw [hmk] at h; cases h
-    | ok leaders =>
-      rw [hmk] at h; injection h with hp; subst hp; rfl
-
-/-- Exact `entryPc` equality for `verifyProgramWithConfig`. -/
-theorem verifyProgramWithConfig_entryPc_eq (ver : Version) (text : ByteArray) (entryPc : Nat)
-    (cfg : AgaveConfig) (prog : VerifiedProgram)
-    (h : verifyProgramWithConfig ver text entryPc cfg = .ok prog) :
-    prog.entryPc = entryPc := by
-  dsimp only [verifyProgramWithConfig, bind, Except.bind, pure, Except.pure,
-    throw, throwThe, MonadExceptOf.throw] at h
-  split at h; · cases h
-  split at h; · cases h
-  split at h; · cases h
-  cases hdec : verifyDecodeLoopWithMode ver text (text.size / 8) 0
-      (Array.replicate (text.size / 8) none) ver.staticSyscalls with
-  | error e => rw [hdec] at h; cases h
-  | ok insns =>
-    rw [hdec] at h; dsimp only at h
-    cases hmk : verifyMarkLeadersLoopWithMode (text.size / 8) insns ver.staticSyscalls (text.size / 8) 0
-        (((Array.replicate (text.size / 8) false).set! 0 true).set! entryPc true) with
-    | error e => rw [hmk] at h; cases h
-    | ok leaders =>
-      rw [hmk] at h; injection h with hp; subst hp; rfl
 
 /-- `verifySbpfCAbi` returns `0` iff `sbpfVer` is a valid sBPF version (`0..3`) and
     `Trjitt.Sbpf.verifyProgram` accepts `code` at entry PC `0`. -/
@@ -777,7 +579,7 @@ theorem verifyAndCompilePackedWithPreset_ok_preserves_sbpf (preset : OptPreset)
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
-      bytes = compilePackedForArchWithPreset preset arch irOpt plan ∧
+      bytes = codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -821,7 +623,7 @@ theorem verifyAndCompilePacked_ok_preserves_sbpf
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
-      bytes = compilePackedForArch arch irOpt plan ∧
+      bytes = codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -840,7 +642,7 @@ theorem verifyAndCompilePackedQuick_ok_preserves_sbpf
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
-      bytes = compilePackedForArchWithPreset .quick arch irOpt plan ∧
+      bytes = codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -861,7 +663,7 @@ theorem compileCodeCAbiPreset_ok_preserves_semantics (preset : OptPreset)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
       (compileCodeCAbiPreset preset code startPc sbpfVer arch).2 =
-        compilePackedForArchWithPreset preset arch irOpt plan ∧
+        codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -905,7 +707,7 @@ theorem compileCodeCAbi_ok_preserves_semantics
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
       (compileCodeCAbi code startPc sbpfVer arch).2 =
-        compilePackedForArch arch irOpt plan ∧
+        codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -930,7 +732,7 @@ theorem compileCodeWithConfigCAbiPreset_ok_preserves_semantics (preset : OptPres
       MachPlanWf irOpt plan ∧
       (compileCodeWithConfigCAbiPreset preset code startPc sbpfVer arch
         textVaddr maxCallDepth stackFrameSize enableStackFrameGaps).2 =
-        compilePackedForArchWithPreset preset arch irOpt plan ∧
+        codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -980,7 +782,7 @@ theorem compileCodeWithConfigCAbi_ok_preserves_semantics
       MachPlanWf irOpt plan ∧
       (compileCodeWithConfigCAbi code startPc sbpfVer arch
         textVaddr maxCallDepth stackFrameSize enableStackFrameGaps).2 =
-        compilePackedForArch arch irOpt plan ∧
+        codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -1008,7 +810,7 @@ theorem compileCodeWithRegistriesCAbiPreset_ok_preserves_semantics (preset : Opt
       MachPlanWf irOpt plan ∧
       (compileCodeWithRegistriesCAbiPreset preset code startPc sbpfVer arch
         textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs).2 =
-        compilePackedForArchWithPreset preset arch irOpt plan ∧
+        codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -1052,7 +854,7 @@ theorem compileCodeWithRegistriesCAbi_ok_preserves_semantics
       MachPlanWf irOpt plan ∧
       (compileCodeWithRegistriesCAbi code startPc sbpfVer arch
         textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs).2 =
-        compilePackedForArch arch irOpt plan ∧
+        codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -1076,7 +878,7 @@ theorem compileElfCAbiPreset_ok_preserves_semantics (preset : OptPreset)
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
-      (compileElfCAbiPreset preset elf arch).2.1 = compilePackedForArchWithPreset preset arch irOpt plan ∧
+      (compileElfCAbiPreset preset elf arch).2.1 = codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -1133,7 +935,7 @@ theorem compileElfCAbi_ok_preserves_semantics
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       PackedIrWf irOpt ∧
       MachPlanWf irOpt plan ∧
-      (compileElfCAbi elf arch).2.1 = compilePackedForArch arch irOpt plan ∧
+      (compileElfCAbi elf arch).2.1 = codeFor arch irOpt plan ∧
       (∀ (sys : SyscallHandler), SyscallPcWf sys →
         ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
           OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
@@ -1193,7 +995,7 @@ def specializeForSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt3
         -- indirect call, otherwise compile the unspecialized program.
         let res := if res.callxFree then res else { res with prog := ir1, certified := false }
         let irOpt := OptPreset.full.pass.run res.prog
-        let bytes := compilePackedForArchWithPreset .full arch irOpt
+        let bytes := codeFor arch irOpt
           (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
         let info : Array UInt64 := #[
           (if res.certified then 1 else 0), res.steps.toUInt64,
@@ -1242,7 +1044,7 @@ def specializeResumeCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32
         let snap := if rs.ok then rs.state else template
         let facts := Trjitt.Ir.SlotSpecialize.residualFacts rs.spec rs.steps
         let irOpt := OptPreset.full.pass.run prog
-        let bytes := compilePackedForArchWithPreset .full arch irOpt
+        let bytes := codeFor arch irOpt
           (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
         let b (x : Bool) : UInt64 := if x then 1 else 0
         let info : Array UInt64 := #[
@@ -1294,8 +1096,8 @@ def compileSimd8ElfCAbi (elf : ByteArray) : Array UInt64 × (ByteArray × ByteAr
 def certifyFissionTapeCAbi (elfs : Array ByteArray) (words : ByteArray) : UInt32 :=
   Trjitt.Decompile.FissionCert.certifyWords elfs words
 
-#trjitt_verify_axioms OptPreset.numSlots_eq
-#trjitt_verify_axioms quick_x64_eq_fast
+#trjitt_verify_axioms verifyAndCompilePackedWithPreset_eq
+#trjitt_verify_axioms verifyAndCompilePackedWithWorkers_eq
 #trjitt_verify_axioms verifyAndCompilePackedWithPreset_ok_preserves_sbpf
 #trjitt_verify_axioms verifyAndCompilePackedQuick_ok_preserves_sbpf
 #trjitt_verify_axioms compileCodeCAbiPreset_ok_preserves_semantics
@@ -1305,8 +1107,6 @@ def certifyFissionTapeCAbi (elfs : Array ByteArray) (words : ByteArray) : UInt32
 #trjitt_verify_axioms abiVersion_exact
 #trjitt_verify_axioms verifyErrorToCode_ne_zero
 #trjitt_verify_axioms verifyErrorToCode_lt_zero
-#trjitt_verify_axioms verifyProgramWithConfig_numSlots_eq
-#trjitt_verify_axioms verifyProgramWithConfig_entryPc_eq
 #trjitt_verify_axioms verifySbpfCAbi_zero_iff
 #trjitt_verify_axioms compileCodeWithRegistriesCAbi_v3_eq
 #trjitt_verify_axioms verifyAndCompilePacked_ok_preserves_sbpf

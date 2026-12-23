@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Ir.OkHalt
 import Trjitt.Backend.X64CertFlow
 import Trjitt.Backend.X64ColdMidTable
@@ -39,20 +40,6 @@ open Trjitt.Backend.X64ColdSim (MidImage MidDisp MidTable AtSlot Left Interior P
 attribute [local irreducible] X64ColdSim.LAt
 
 /-! ## 1. What the program has to satisfy -/
-
-/-- The slot `q` behind a call: no register is counted on when the callee returns there. `K` is the table of certificates. -/
-def backB (ir : PackedIrProg) (K : Array (List Cert)) (q : Nat) : Bool := afterB ir q && (K.getD q []).isEmpty
-
-/-- An instruction of the program's text the stepper simulation covers, at slot `pc`. -/
-def wordB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (pc : Nat) (i : Insn) : Bool :=
-  (IrOpView.ofInsn i).operandOk ir.version ir.numSlots pc &&
-  match i with
-  | .ja d | .jcc64Imm _ _ d _ | .jcc64Reg _ _ _ d | .jcc32Imm _ _ d _ | .jcc32Reg _ _ _ d => decide (0 ≤ (pc : Int) + 1 + d.toInt)
-  | .exit => true
-  | .callImm t => decide (t < 2 ^ 32) && backB ir K (pc + 1)
-  | .callReg _ => backB ir K (pc + 1)
-  | .callSyscall _ => plan.hasSyscalls && afterB ir (pc + 1)
-  | i => (encodeColdInsn ir.version i).isSome
 
 /-- **What indirect calls ask of a program and its plan.** -/
 structure MidOk (ir : PackedIrProg) (plan : MachPlan) : Prop where
@@ -419,7 +406,7 @@ theorem easy_of {i : Insn} {pc : Nat} (hw : wordB ir plan (certTable ir plan) pc
     caller in compiled code. -/
 def Lands (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (t : State) : Prop :=
   AtMid arch a ir plan vmE st t ∨ LeftMid arch a ir plan vmE st t ∨
-  ∃ i e, Behind ir plan i e ∧ st.vm.pc = ((drvInp plan).block i).endPc.toNat ∧ (st.vm.pc < ir.numSlots → ir.isLeader st.vm.pc = true) ∧
+  ∃ e, ReturnsTo ir plan st.vm.pc e ∧ (st.vm.pc < ir.numSlots → ir.isLeader st.vm.pc = true) ∧
     certsAt ir plan st.vm.pc = [] ∧ LiveIn arch a ir plan vmE (offAt ir plan e) st 0 t
 
 theorem Called.lands {vm : VmState} {tgt : Nat} {t : State} (hhi : tgt < ir.numSlots) (hpc : vm.pc = tgt) (h : Called arch a ir plan vmE vm tgt t) :
@@ -538,8 +525,8 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
       have hbk := hback _ (back_mem h0)
       have hts : TextStep ir plan st (PackedIrState.clearWins (returnedVm st st.vm.frames.back!) (!ir.isLeader st.vm.frames.back!.returnPc)) :=
         ⟨rfl, hbk.1, fun hb f hf => hb f (pop_mem (show f ∈ st.vm.frames.pop from hf))⟩
-      rcases cameBack_of (st := { vm := returnedVm st st.vm.frames.back! }) hB hL with ⟨i, e, B, r1, r2⟩ | ⟨-, r1, r2⟩
-      · exact X64Arch.OReachSide.refl ⟨rfl, hts, .inl (.inr (.inr ⟨i, e, B, r1, hbk.2.1, hbk.2.2, X64ColdSim.Live.congr (st := { vm := returnedVm st st.vm.frames.back! }) rfl r2⟩))⟩
+      rcases cameBack_of (st := { vm := returnedVm st st.vm.frames.back! }) hB hL with ⟨e, R, r2⟩ | ⟨-, r1, r2⟩
+      · exact X64Arch.OReachSide.refl ⟨rfl, hts, .inl (.inr (.inr ⟨e, R, hbk.2.1, hbk.2.2, X64ColdSim.Live.congr (st := { vm := returnedVm st st.vm.frames.back! }) rfl r2⟩))⟩
       · refine (oreach_of_execReach H (mid_return (st := PackedIrState.clearWins (returnedVm st st.vm.frames.back!) (!ir.isLeader st.vm.frames.back!.returnPc))
           h X hwf hroom himg hcr.1 (X64ColdSim.Live.congr (st := { vm := returnedVm st st.vm.frames.back! }) rfl r1) r2 hbk.1 hbk.2.1) _).mono fun u g ⟨hu, hg⟩ => ?_
         exact ⟨hg, hts, .inl (.inr (.inl hu))⟩

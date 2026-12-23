@@ -1,6 +1,7 @@
 import Trjitt.Backend.CallxLive
 import Trjitt.Backend.X64SingletonExit
 import Trjitt.Backend.X64BlockEntry
+import Trjitt.Backend.X64OocPlace
 import Trjitt.Backend.X64EntryLive
 import Trjitt.Backend.X64OpEmitArms
 import Trjitt.Backend.X64ColdMidCalls
@@ -174,9 +175,18 @@ structure Behind (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (e : EmitState)
 abbrev offAt (ir : PackedIrProg) (plan : MachPlan) (e : EmitState) : Nat :=
   x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 e.cb.bytes.size
 
-/-- **Where a callee with return pc `pc` may return to**: behind a block that ends there. -/
+/-- **The code behind `e` goes on at the door of slot `pc`**, where some block ends: `e` is behind a block, or behind the last slot of the copy
+    an underfunded guest runs. -/
+inductive ReturnsTo (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) (e : EmitState) : Prop
+  | hot (i : Nat) (B : Behind ir plan i e) (hpc : pc = ((drvInp plan).block i).endPc.toNat)
+  | copy (i j : Nat) (hi : i < plan.blocks.size) (hj : j < plan.coldOocDescs.size)
+      (walk : Walk (fixedIds ir (drvInp plan)) (X64Native.copyS0 ir plan j) e)
+      (tail : X64Native.copyS1 ir plan j = e.withCb fun b => emitJmpFixup b (resolveJumpTarget e.targets pc))
+      (hpc : pc = plan.blocks[i]!.endPc.toNat)
+
+/-- **Where a callee with return pc `pc` may return to.** -/
 def RetAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (pc : Nat) (x : Addr) : Prop :=
-  ∃ i e, Behind ir plan i e ∧ pc = ((drvInp plan).block i).endPc.toNat ∧ x = base.add (offAt ir plan e)
+  ∃ e, ReturnsTo ir plan pc e ∧ x = base.add (offAt ir plan e)
 
 /-- The stepper's own pop tail, behind the call it makes for a word in the middle of a block. -/
 def midPop (ir : PackedIrProg) (plan : MachPlan) : Nat :=
@@ -197,10 +207,16 @@ theorem Behind.inside (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) 
     rw [B.tail]; unfold blockTail; infer_instance
   (placed_block h hs B.lt).inside _ B.walk wt
 
+theorem ReturnsTo.inside (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {pc : Nat} {e : EmitState}
+    (R : ReturnsTo ir plan pc e) : offAt ir plan e < (compileX64 ir plan).code.size := by
+  cases R with
+  | hot i B => exact B.inside h hs
+  | copy i j hi hj w t => exact (X64Native.placed_ooc h hs hj).inside _ w (by rw [t]; infer_instance)
+
 theorem retSites (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (a : X64Abi) :
     RetSites a (compileX64 ir plan).code (land ir plan) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) where
   tail := fun _ _ ⟨kT, h1, h2, h3, _⟩ => ⟨kT, h1, h2, h3⟩
-  site := fun _ _ ⟨_, e, B, _, hx⟩ => ⟨offAt ir plan e, hx, B.inside h hs⟩
+  site := fun _ _ ⟨e, R, hx⟩ => ⟨offAt ir plan e, hx, R.inside h hs⟩
 
 theorem popItems_inside {img : ByteArray} {off : UInt32 → Nat} {kd : CallKind} {k : Nat}
     (h : ItemsAt img off k (popItems kd)) : k < img.size := by
@@ -238,10 +254,10 @@ abbrev LiveIn (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan
   Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE
     (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) off st n s
 
-/-- **Behind a return**: behind the caller's block, or, for a call out of the middle of a block, behind the stepper's pop tail with
+/-- **Behind a return**: behind the caller's block or its copy, or, for a call out of the middle of a block, behind the stepper's pop tail with
     the return slot in the frame. -/
 def CameBack (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (t : State) : Prop :=
-  (∃ i e, Behind ir plan i e ∧ st.vm.pc = ((drvInp plan).block i).endPc.toNat ∧ LiveIn arch a ir plan vmE (offAt ir plan e) st 0 t) ∨
+  (∃ e, ReturnsTo ir plan st.vm.pc e ∧ LiveIn arch a ir plan vmE (offAt ir plan e) st 0 t) ∨
   (CallxLive ir plan ∧ LiveIn arch a ir plan vmE (midPop ir plan + (popTail .mid).flatten.length) st 0 t ∧
     load64 t.proc.mm.mem (Addr.add (t.cpu.gpr.get rsp) 16) = BitVec.ofNat 64 st.vm.pc)
 
@@ -249,8 +265,8 @@ theorem cameBack_of {kR : Nat} {t : State} (h : Back a (RetAt ir plan a.codeBase
     (hL : LiveIn arch a ir plan vmE kR st 0 t) : CameBack arch a ir plan vmE st t := by
   obtain ⟨l1, ⟨g1, g2⟩, l3⟩ := hL
   rcases h with h | ⟨kT, h4, h5, h6⟩
-  · obtain ⟨i, e, B, r1, r2⟩ := h
-    exact .inl ⟨i, e, B, r1, l1, ⟨by rw [g1]; exact r2, g2⟩, l3⟩
+  · obtain ⟨e, R, r2⟩ := h
+    exact .inl ⟨e, R, l1, ⟨by rw [g1]; exact r2, g2⟩, l3⟩
   · obtain ⟨kT', h1, h4⟩ := h4
     obtain ⟨hcr, hk⟩ := h4.2.2 rfl
     refine .inr ⟨hcr, ⟨l1, ⟨?_, g2⟩, l3⟩, h6⟩

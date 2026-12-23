@@ -152,6 +152,9 @@ instance tidy_stubFor {s : EmitState} (t : EmitState) (key : SharedStub) [h : Ti
 
 instance tidy_run {s : EmitState} (t : EmitState) (ir : PackedIrProg) (sp ep c : Nat) [h : Tidy s t] :
     Tidy s (t.appendColdRun ir sp ep c).1 := by
+  unfold EmitState.appendColdRun
+  split
+  case isFalse => exact h
   rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact h.quiet (Nat.le_refl _) rfl rfl rfl rfl rfl
 
 /-- `i` is not waiting to be bound in `t`, and was allocated since `s`. -/

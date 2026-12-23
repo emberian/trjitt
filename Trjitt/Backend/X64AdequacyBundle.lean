@@ -175,6 +175,9 @@ end
 structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) : Type where
   sim : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys), TargetSyscallWf sys →
     PackedSegmentSimSpec host.machine packedSemantics ir sys
+  /-- It speaks of every state the guest passes through. -/
+  units : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys) (pc : Nat),
+    (sim s host hsys).endsUnit pc = true
   /-- For every register-only handler there is a host, and the caller can enter it. -/
   nonvacuous : ∀ (s : Site) {sys : SyscallHandler} {vm : VmState}, SiteWf s → RegisterSyscalls sys →
     vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize) →
@@ -245,6 +248,7 @@ def adequateFor {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
       Setting s.arch s.abi ir plan fast host.call := fun s sys host hsys =>
     ⟨C.1, host.serves, hsys, host.wf, host.room, host.fits⟩
   { sim := fun s _ host hsys => linkedSim (set s host hsys) (brokes (set s host hsys) C.2) (ridesAll (set s host hsys) (brokes (set s host hsys) C.2))
+    units := fun _ _ _ _ _ => rfl
     nonvacuous := fun _ _ _ hs hsys hm hr hS hsz =>
       host_entered hs hsz hsys hm hr C.1.wf.noGaps C.1.wf.callDepth_pos C.1.wf.callDepth_lt C.1.wf.frameSize_lt hS
     accepts := fun _ _ _ _ _ _ he e => ⟨.start _ rfl he (fun _ => e.stack) e.side e.call, e.loaded⟩

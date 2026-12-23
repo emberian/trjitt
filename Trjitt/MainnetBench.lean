@@ -452,7 +452,7 @@ private structure Sections where
   total : Nat
   callx : Bool
 
-private def measurePreset (preset : CAbiExports.OptPreset) (l : LoadedElf) :
+private def measurePreset (preset : OptPreset) (l : LoadedElf) :
     Except VerifyError Sections := do
   let p ← FastFrontend.verifyAndLiftPacked l.version { textVaddr := l.textVaddr } l.text l.entryPc
   let ir := preset.pass.run p
@@ -461,9 +461,7 @@ private def measurePreset (preset : CAbiExports.OptPreset) (l : LoadedElf) :
   let ((cb, offs), hotEnd) := X64Emit.compileX64Layout ir plan
   let ids := X64Emit.mkFixedTargets ir.numSlots
   let marks := #[hotEnd, offs[ids.faultTable.toNat]!, offs[ids.pcTable.toNat]!]
-  let (code, ends) := match preset with
-    | .quick => (FastFinalize.applyX64Rel32FixupsFast cb offs ids.pcTable, marks)
-    | .full => FastFinalize.finalizeX64CodeBufFast { cb with pcOffs := marks } offs ids.pcTable
+  let (code, ends) := FastFinalize.finalizeX64CodeBufFast { cb with pcOffs := marks } offs ids.pcTable
   let hot := ends[0]!.toNat
   let dataStart := ends[1]!.toNat
   let tableStart := ends[2]!.toNat
@@ -494,7 +492,7 @@ private def benchBreakdown (name : String) (elf : ByteArray) : IO Unit := do
 
 /-- Compare the complete result, including status, entry, relocated data
 and every fixed-up byte. Load input files before either clock starts. -/
-def benchParallel (files : Array IO.FS.DirEntry) (preset : CAbiExports.OptPreset)
+def benchParallel (files : Array IO.FS.DirEntry) (preset : OptPreset)
     (arch : UInt32) : IO Unit := do
   let items : Array CAbiExports.CompileItem ← files.mapM fun f => do
     return (← IO.FS.readBinFile f.path, preset)
@@ -555,7 +553,7 @@ def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.
         | .error _ => pure ()
         | .ok prog =>
           let ir0 := liftVerifiedProgramWithRaw prog loaded.text
-          let optIr := if opts.quick then CAbiExports.OptPreset.quick.pass.run ir0
+          let optIr := if opts.quick then OptPreset.quick.pass.run ir0
             else if opts.full then fullPass.run ir0 else corePass.run ir0
           if opts.full then
             let st := collectPackedIrStats optIr
@@ -565,9 +563,7 @@ def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.
           let plan0 := buildMachPlan ir0 (buildCfgSummary ir0)
           let planOpt := buildMachPlan optIr (buildCfgSummary optIr)
           let native? := (hostCompiler arch).map fun (n, c) =>
-            let opt := if opts.quick then
-                CAbiExports.compilePackedForArchWithPreset .quick (if arch == .arm64 then 1 else 2) optIr planOpt
-              else c optIr planOpt
+            let opt := codeFor (if arch == .arm64 then 1 else 2) optIr planOpt
             (n, c ir0 plan0, opt)
           let (handled, unhandled) := syscallCoverage prog
           let covLine := s!"{e.fileName}: syscalls referenced {handled.length + unhandled.length}, " ++

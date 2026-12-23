@@ -12,7 +12,7 @@ The kernel reads the 175 fixups back from their packed bytes, which takes it mor
 
 namespace Trjitt.Backend.Arm64ProgramWitness
 
-open Trjitt.Sbpf Trjitt.Ir Trjitt.CAbiExports
+open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation Trjitt.Backend.TargetCfgSim
 open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64CoverCheck
 open Trjitt.Backend.Arm64Cold (stepperB coldB)

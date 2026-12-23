@@ -15,33 +15,34 @@ open Trjitt.Backend Trjitt.Backend.ColdOp Trjitt.Backend.X64ColdSim Trjitt.Backe
 
 set_option maxHeartbeats 1000000
 
-/-- The halves of a fused compare-and-branch at slot `pc`: its own word is the arithmetic, and no word is made of the branch behind it. -/
-structure FusedAt (p : PackedIrProg) (pc : Nat) (tok : Token) : Prop where
-  dec   : decodeColdIrSlot p pc false = .ok (1, some tok)
-  valid : ∃ i, RegsIn i ∧ encodeColdInsn p.version i = some tok ∧ i.slots = 1 ∨ tok = nopTok
-  last  : ∀ st tok', decodeColdIrSlot p (pc + 1) false ≠ .ok (st, some tok')
-  sem   : ∀ (sys : SyscallHandler) {s t : PackedIrState} {code : ExitCode} {vm : VmState}, SameVm s t → t.vm.pc = pc → 11 ≤ t.vm.regs.size →
-    t.vm.cu.toInt ≤ 1 → replay p sys [tok] s = .halt code vm → ∃ vm', HaltsAt p sys code vm' t ∧ Alike code vm vm'
+/-- **A macro at slot `pc` that ends in a branch.** Its words are the slots in front of the branch, and no word is made of the branch: a guest
+    that runs over the words cannot pay for the macro, and halts where they do. -/
+structure BranchAt (p : PackedIrProg) (pc : Nat) (toks : List Token) : Prop where
+  pos   : 0 < toks.length
+  words : WordsAt p pc toks
+  valid : ∀ t ∈ toks, ColdTok p.version t
+  last  : ∀ st tok', decodeColdIrSlot p (pc + toks.length) false ≠ .ok (st, some tok')
+  sem   : ∀ (sys : SyscallHandler) {E r : List Token} {s t : PackedIrState} {code : ExitCode} {vm : VmState}, toks = E ++ r → SameVm s t → t.vm.pc = pc →
+    11 ≤ t.vm.regs.size → Cacheless p t → t.vm.cu.toInt ≤ E.length → replay p sys E s = .halt code vm → ∃ vm', HaltsAt p sys code vm' t ∧ Alike code vm vm'
 
 /-- A slot the cold path goes over. -/
 def ColdSlot (p : PackedIrProg) (q : Nat) : Prop :=
-  unitSlot (p.getSlot q) = true ∨ (∃ toks, MacroAt p q toks) ∨ ∃ tok, FusedAt p q tok
+  unitSlot (p.getSlot q) = true ∨ (∃ toks, MacroAt p q toks) ∨ ∃ toks, BranchAt p q toks
 
-/-- The arithmetic half of a fused slot, or none for the test `and`. -/
-def fusedInsn (w32 isImm : Bool) (op : AluOp) (d s : Reg) (imm : Int32) : Insn :=
-  if w32 then (if isImm then .alu32Imm op d imm else .alu32Reg op d s) else (if isImm then .alu64Imm op d imm else .alu64Reg op d s)
-
-/-- The word of a fused slot in front of its branch. -/
-def fusedTok (p : PackedIrProg) (pc : Nat) : Option Token :=
-  match p.getSlot pc with
-  | .fusedCmpBranch w32 isImm op _ d s _ imm _ =>
-    match p.getSlot (pc + 1) with
-    | .jcc64Imm .. | .jcc32Imm .. => if fusedWritesDst op then encodeColdInsn p.version (fusedInsn w32 isImm op d s imm) else some nopTok
-    | _ => none
-  | _ => none
+/-- Without units both halt at once. -/
+theorem broke_words {p : PackedIrProg} (sys : SyscallHandler) {E : List Token} {s t : PackedIrState} {code : ExitCode} {vm : VmState} (hz : t.vm.cu ≤ 0)
+    (h1 : s.vm = t.vm) (hr : replay p sys E s = .halt code vm) : ∃ vm', HaltsAt p sys code vm' t ∧ Alike code vm vm' := by
+  cases E with
+  | nil => cases hr; exact ⟨t.vm, .now (stepPackedIr_cu_le_zero p sys t hz), by rw [h1]; exact .refl _ _⟩
+  | cons e E =>
+    rw [replay] at hr
+    unfold stepToken at hr
+    rw [h1, ite_eq_left hz] at hr
+    cases hr
+    exact ⟨t.vm, .now (stepPackedIr_cu_le_zero p sys t hz), .refl _ _⟩
 
 theorem fused_sound {p : PackedIrProg} (hop : OperandWf p) {pc : Nat} (lt : pc < p.numSlots) {tok : Token} (h : fusedTok p pc = some tok) :
-    FusedAt p pc tok := by
+    BranchAt p pc [tok] := by
   have ho := hop pc lt
   unfold fusedTok at h
   split at h
@@ -82,20 +83,24 @@ theorem fused_sound {p : PackedIrProg} (hop : OperandWf p) {pc : Nat} (lt : pc <
     | false =>
       rw [hw, ite_eq_right (by decide)] at h
       rw [ite_eq_right (by decide)]; exact congrArg (fun x => Except.ok (1, x)) h
-  refine ⟨dec, ?_, hlast, fun sys {s0 t code vm} hsm hpc hsz hcu hr0 => ?_⟩
-  · cases hw : fusedWritesDst op with
+  refine ⟨by simp, ⟨lt, dec, trivial⟩, fun t ht => ?_, hlast, fun sys {E r s0 t code vm} hE hsm hpc hsz _ hcu hr0 => ?_⟩
+  · rw [List.mem_singleton] at ht
+    subst ht
+    cases hw : fusedWritesDst op with
     | true =>
       rw [hw, ite_eq_left rfl] at h
-      exact ⟨_, .inl ⟨hr, h, by unfold fusedInsn; cases w32 <;> cases isImm <;> rfl⟩⟩
-    | false => rw [hw, ite_eq_right (by decide)] at h; exact ⟨fusedInsn w32 isImm op d s imm, .inr (Option.some.inj h).symm⟩
+      exact .insn hr h
+    | false => rw [hw, ite_eq_right (by decide)] at h; rw [← Option.some.inj h]; exact .nop
   · obtain ⟨h1, h2, h3⟩ := hsm
     subst hpc
     by_cases hz : t.vm.cu ≤ 0
-    · rw [replay] at hr0
-      unfold stepToken at hr0
-      rw [h1, ite_eq_left hz] at hr0
-      cases hr0
-      exact ⟨t.vm, .now (stepPackedIr_cu_le_zero p sys t hz), .refl _ _⟩
+    · exact broke_words sys hz h1 hr0
+    obtain rfl : E = [tok] := by
+      rcases E with _ | ⟨e, E⟩
+      · exact absurd (by rw [Int64.le_iff_toInt_le]; simpa using hcu) hz
+      · obtain ⟨rfl, h⟩ := List.cons.inj hE
+        rw [(List.append_eq_nil_iff.mp h.symm).1]
+    rw [List.length_singleton] at hcu
     have hz' : ¬ s0.vm.cu ≤ 0 := by rw [h1]; exact hz
     have c0 : t.vm.cu - 1 ≤ 0 := by rw [Int64.le_iff_toInt_le, (cu_step hz).1]; show t.vm.cu.toInt - 1 ≤ 0; omega
     have et : ({ t with coldMidBlock := false } : PackedIrState) = t := by rw [← h3]
@@ -128,10 +133,8 @@ theorem fused_sound {p : PackedIrProg} (hop : OperandWf p) {pc : Nat} (lt : pc <
       cases w32 <;> cases isImm <;> simp only [Bool.false_eq_true, ↓reduceIte, stepOpView, evalAlu64, evalAlu32, hw, c0] <;>
         exact fun e => ⟨_, .now e, by rw [h1]; exact ⟨rfl, rfl, fun h => by cases h⟩⟩
 
-theorem macro_head {p : PackedIrProg} {pc stride : Nat} {tok : Token} {toks : List Token} (h : MacroAt p pc toks)
+theorem words_head {p : PackedIrProg} {pc stride : Nat} {tok : Token} {toks : List Token} (hp : 0 < toks.length) (hw : WordsAt p pc toks)
     (dec : decodeColdIrSlot p pc false = .ok (stride, some tok)) : stride = 1 ∧ ∃ rest, toks = tok :: rest := by
-  have hp := h.pos
-  have hw := h.words
   cases toks with
   | nil => cases hp
   | cons a rest =>
@@ -142,19 +145,15 @@ theorem macro_head {p : PackedIrProg} {pc stride : Nat} {tok : Token} {toks : Li
 
 theorem cold_tok {p : PackedIrProg} (hop : OperandWf p) {pc stride : Nat} {tok : Token} (lt : pc < p.numSlots) (h : ColdSlot p pc)
     (dec : decodeColdIrSlot p pc false = .ok (stride, some tok)) : ColdTok p.version tok := by
-  rcases h with hu | ⟨toks, h⟩ | ⟨t, h⟩
+  rcases h with hu | ⟨toks, h⟩ | ⟨toks, h⟩
   · obtain ⟨-, ⟨i, hi, he⟩ | ⟨rfl, -⟩⟩ := slot_word hu dec
     · have hr := slot_regs (hop _ lt) hi
       exact .insn (by cases i <;> exact hr) he
     · exact .nop
-  · obtain ⟨-, rest, rfl⟩ := macro_head h dec
+  · obtain ⟨-, rest, rfl⟩ := words_head h.pos h.words dec
     exact h.valid _ List.mem_cons_self
-  · rw [h.dec] at dec
-    simp only [Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at dec
-    obtain ⟨-, rfl⟩ := dec
-    obtain ⟨i, ⟨h1, h2, -⟩ | rfl⟩ := h.valid
-    · exact .insn h1 h2
-    · exact .nop
+  · obtain ⟨-, rest, rfl⟩ := words_head h.pos h.words dec
+    exact h.valid _ List.mem_cons_self
 
 /-- **The words of a macro along a path**: all of them, or as many as the path has left. -/
 theorem path_split {p : PackedIrProg} {last : Nat} : ∀ (E : List Token) {pc : Nat} {toks : List Token}, WordsAt p pc E → ColdPath p last pc toks →
@@ -170,6 +169,15 @@ theorem path_split {p : PackedIrProg} {last : Nat} : ∀ (E : List Token) {pc : 
       rcases path_split E w tail with ⟨r, h1, h2⟩ | ⟨r, h1, h2⟩
       · exact .inl ⟨r, by rw [h1]; rfl, by rw [List.length_cons, show pc + (E.length + 1) = pc + 1 + E.length by omega]; exact h2⟩
       · exact .inr ⟨r, h1, by rw [h2]; rfl⟩
+
+/-- **The words of a macro that ends in a branch, along a path**: the path has no more. -/
+theorem branch_path {p : PackedIrProg} {last pc : Nat} {E toks : List Token} (h : BranchAt p pc E) (hp : ColdPath p last pc toks) :
+    ∃ r, E = toks ++ r := by
+  rcases path_split E h.words hp with ⟨rest, e, tl⟩ | ⟨r, -, e⟩
+  · cases tl with
+    | stop => exact ⟨[], by rw [e]; simp⟩
+    | next _ _ d => exact absurd d (h.last _ _)
+  · exact ⟨r, e⟩
 
 theorem replay_append {p : PackedIrProg} (sys : SyscallHandler) : ∀ (E rest : List Token) (s : PackedIrState), (∀ t ∈ E, ColdTok p.version t) →
     replay p sys (E ++ rest) s = match runToks p sys E s with

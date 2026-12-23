@@ -12,6 +12,7 @@ import Trjitt.Backend.X64IsaLemmas
 import Trjitt.Backend.X64CodeBuf
 import Trjitt.Backend.X64EmitOps
 import Trjitt.Backend.ColdOp
+import Trjitt.Backend.X64Replay
 import Trjitt.Backend.X64ColdStepper
 
 /-!
@@ -293,12 +294,17 @@ def stubFor (st : EmitState) (key : SharedStub) : EmitState × UInt32 :=
      coldDeopts.push task, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, cb⟩
 
 /-- Consume the pool linearly, including on the native fallback branch. -/
-@[inline] def appendColdRun (st : EmitState) (ir : PackedIrProg) (sp ep cost : Nat) :
+@[inline] def offerColdRun (st : EmitState) (ir : PackedIrProg) (sp ep cost : Nat) :
     EmitState × UInt32 × Bool :=
   match st with
   | ⟨⟨tgts, toffs, fds, fss, ess, cds, wms, pool, hwl, hws⟩, cb⟩ =>
     let (pool', off, ok) := pool.appendAt ir sp ep cost
     (⟨⟨tgts, toffs, fds, fss, ess, cds, wms, pool', hwl, hws⟩, cb⟩, off, ok)
+
+/-- The pool is offered only a run the shared stepper replays as the guest runs it. -/
+@[inline] def appendColdRun (st : EmitState) (ir : PackedIrProg) (sp ep cost : Nat) :
+    EmitState × UInt32 × Bool :=
+  if X64ColdMacro.replays ir sp ep then st.offerColdRun ir sp ep cost else (st, 0, false)
 
 end EmitState
 
@@ -1320,7 +1326,7 @@ private def plainSuffix (ir : PackedIrProg) : Nat → Nat → Bool
       plainSuffix ir (pc+1) n
     | _ => false
 
-private def singletonHead (ir : PackedIrProg) (start stop : Nat) : Bool :=
+def singletonHead (ir : PackedIrProg) (start stop : Nat) : Bool :=
   start+1 < stop && match ir.getSlot start with
     | .fastWinLoad .. | .fastWinStoreReg .. | .fastWinStoreImm .. =>
       plainSuffix ir (start+1) (stop-start-1)
@@ -1776,7 +1782,8 @@ def emitX64ColdOocDesc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
                       let b := emitTest64rr b x64Cu x64Cu
                       let b := emitJccFixup b .le oocSlot
                       emitAlu64ri32 b .sub x64Cu 1
-                  -- Step all 4 8B word comparisons with exact per-slot OOC + AV checks (`0` erased interior leaders!)
+                  -- The four rounds of the replay, with a look at the meter in front of each slot. The arithmetic
+                  -- writes no guest register, so behind a round its slots only take their units.
                   let slotPairs : Array (Nat × Nat × Nat × Option Nat × Nat) :=
                     #[(0, 1, 2, none, 0), (3, 4, 5, some 6, 8),
                       (7, 8, 9, some 10, 16), (11, 12, 13, some 14, 24)]
@@ -1790,35 +1797,26 @@ def emitX64ColdOocDesc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
                       let (iA, iB, iXor, iOr?, disp) := slotPairs[k]!
                       let oA := Int32.ofInt (offA1.toInt - 8 + (disp : Int))
                       let oB := Int32.ofInt (offB0.toInt + (disp : Int))
-                      -- Load A
                       s := emitTick s iA
                       let (s1, avA) := s.allocFaultStub (pc + iA).toUInt32 0 .accessViolation 8 faultKindLoadAv
                       s := s1.withCb fun b =>
                         let b := emitCheckedLoadPtr b .b8 baseA oA targets.translateLoad avA
-                        let b := emitMov64rm b rax rax 0
-                        emitMovqXmmFromGpr b 6 rax
-                      -- Load B
+                        let b := emitMov64rm b rdx rax 0
+                        emitMovqXmmFromGpr b 6 rdx
                       s := emitTick s iB
                       let (s2, avB) := s.allocFaultStub (pc + iB).toUInt32 0 .accessViolation 8 faultKindLoadAv
                       s := s2.withCb fun b =>
                         let b := emitCheckedLoadPtr b .b8 baseB oB targets.translateLoad avB
-                        emitMov64rm b rdx rax 0
-                      -- XOR (and optional OR)
+                        let b := emitMovqGprFromXmm b rcx 6
+                        let b := emitMov64rm b rax rax 0
+                        let b := emitAlu64rr b .xor rcx rax
+                        let b := emitMovqGprFromXmm b rdx 5
+                        let b := emitAlu64rr b .or rcx rdx
+                        emitMovqXmmFromGpr b 5 rcx
                       s := emitTick s iXor
                       s := match iOr? with
-                        | none =>
-                          s.withCb fun b =>
-                            let b := emitMovqGprFromXmm b rax 6
-                            let b := emitAlu64rr b .xor rax rdx
-                            emitMovqXmmFromGpr b 5 rax
-                        | some iOr =>
-                          let sOr := emitTick s iOr
-                          sOr.withCb fun b =>
-                            let b := emitMovqGprFromXmm b rax 6
-                            let b := emitAlu64rr b .xor rax rdx
-                            let b := emitMovqGprFromXmm b rcx 5
-                            let b := emitAlu64rr b .or rcx rax
-                            emitMovqXmmFromGpr b 5 rcx
+                        | none => s
+                        | some iOr => emitTick s iOr
                     return s
                   -- Slot 15: final `jcc`!
                   let (st, ooc15) := st.allocFaultStub (pc + 15).toUInt32 0 .outOfCompute
@@ -2155,7 +2153,7 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     if n > 0 then headers[0]!.startPc == plan.entryPc else false
   let st := initState.withCb (emitX64Entry ir targets entryTgt fallthroughEntry)
   let edges := streamEdges ir headers getBlock
-  let xmm := X64Xmm.plan ir n getBlock edges
+  let xmm := X64Xmm.planFor ir n getBlock edges
   -- 2. Emit all hot `MachBlock`s in layout order.
   -- Do not hand the indirect-call table or cold descriptors to the task
   -- manager. Neither is read in hot emission.
@@ -2210,8 +2208,9 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
       if let some ooc := t.loopOoc then s := debit s t.blockMaxCu ooc
       let sp := t.startPc.toNat
       let ep := t.endPc.toNat
-      let stop := linearDeoptEnd ir sp ep
-      let (s0, poolOff, compact) := s.appendColdRun ir sp stop 0
+      -- The stepper would leave the loads of a pubkey comparison in the guest's registers, which the comparison does not write.
+      let (s0, poolOff, compact) :=
+        if linearDeoptEnd ir sp ep == ep then s.appendColdRun ir sp ep 0 else (s, 0, false)
       s := s0
       if compact then
         let cuRefBase : UInt32 :=
@@ -2221,10 +2220,6 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
         s := s.withCb fun b =>
           emitColdTransfer (emitMov32ri b rax poolOff) t.startPc cuRefBase
             targets.coldDeoptStepShared targets.coldStepCore true
-        if stop < ep then
-          -- The stepper ran all eight loads in program order. Test the resulting accumulator.
-          s := emitX64Op ir plan s stop (ir.getSlot stop) t.blockMaxCu.toNat
-            (t.cuConsumedBefore.toNat + (stop - sp)) false false true
       else
         -- Replay optimized `ir.getSlot pc` slice ops via slow-path memory helpers (never touches uninitialized `x64Win0/1`!)
         s := emitX64SliceBody ir plan s sp ep t.blockMaxCu.toNat t.cuConsumedBefore.toNat false false true

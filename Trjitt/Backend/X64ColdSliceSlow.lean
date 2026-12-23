@@ -46,6 +46,7 @@ theorem slow_kind {op : IrOpView} (h : GuardedOp ir fast F xmm gs pc op) (hb : �
   | window ws wr base mo span hws => exact .inr ⟨.window ws wr base mo span hws, fun _ _ _ _ => rfl⟩
   | fusedOp h => exact .inr ⟨.fusedOp h, fun _ _ _ _ => by cases h <;> rfl⟩
   | fork h => exact .inr ⟨.fork h, fun _ _ _ _ => by cases h <;> rfl⟩
+  | quot h => exact .inr ⟨.quot h, fun _ _ _ _ => by cases h <;> rfl⟩
   | frameLoad w d off => exact .inl ⟨.far rfl (.ldx w d 10 off (by decide)), rfl⟩
   | frameStoreReg w r off hr => exact .inl ⟨.far rfl (.stx w 10 r off (by decide) hr), rfl⟩
   | frameStoreImm w off imm => exact .inl ⟨.far rfl (.stImm w 10 off imm (by decide)), rfl⟩
@@ -65,7 +66,7 @@ theorem sliceOp_slow {env : SliceEnv} {cu : Nat} (s : EmitState) (hlt : pc < env
     rw [X64OpSimMacro.sliceOp_macro hlt e, h0, h1, hslow]
   cases h with
   | fusedOp h => cases h <;> exact mac hop
-  | fork h => cases h <;> exact mac hop
+  | fork h | quot h => cases h <;> exact mac hop
   | pair | storePair => exact mac hop
   | alu h _ =>
     clear mac
@@ -77,6 +78,7 @@ theorem sliceOp_slow {env : SliceEnv} {cu : Nat} (s : EmitState) (hlt : pc < env
     | reg32 op d src hp => cases op <;> first | exact hp.elim | rfl
     | imm64 op d imm hp => cases op <;> first | exact hp.elim | rfl
     | imm32 op d imm hp => cases op <;> first | exact hp.elim | rfl
+    | udiv64 q | udiv32 q => cases q <;> rfl
     | _ => rfl
   | frameLoad w | frameStoreReg w =>
     clear mac
@@ -197,10 +199,37 @@ theorem slow_body (X : Setting arch a ir plan fast H) {S0 S1 : EmitState}
     · exact .inl ⟨st', mu, _, .step hlt t1 u1, t2.trans u2, u3⟩
     · exact .inr ⟨code, vm, vm', mu, _, .later t1 u1, u0, t2.trans u2, u3⟩
 
+/-- **The code of a replay the stepper does not take**: the slice again without its guards, the repair and the jump back. -/
+theorem copy_split {l1 : List ColdDeoptTask} {d : ColdDeoptTask} (ho : d.loopOoc = none)
+    (hno : linearDeoptEnd ir d.startPc.toNat d.endPc.toNat = d.endPc.toNat → runTakes ir d.startPc.toNat d.endPc.toNat 0 = false) :
+    ∃ x : EmitState, x.cb = (entrySt ir plan l1 d).cb ∧ Walk (fixedIds ir (drvInp plan)) (entrySt ir plan l1 d) x ∧
+      deoptNext ir (drvInp plan) d (deoptAt ir plan l1) = (repairReplay (goE ir (slowEnv ir plan d.endPc.toNat d.blockMaxCu.toNat) d.startPc.toNat
+        d.cuConsumedBefore.toNat (d.endPc.toNat - d.startPc.toNat + 1) x.toEmitTasks x.cb) (hintOf ir plan d)).withCb fun b => emitJmpRelaxFixup b d.rejoinTgt := by
+  rw [deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1) ho]
+  show ∃ x : EmitState, _ ∧ _ ∧ deoptTail ir (drvInp plan) d (entrySt ir plan l1 d) = _
+  by_cases he : linearDeoptEnd ir d.startPc.toNat d.endPc.toNat = d.endPc.toNat
+  · have hc : ((entrySt ir plan l1 d).appendColdRun ir d.startPc.toNat d.endPc.toNat 0).2.2 = false := by
+      rcases entrySt ir plan l1 d with ⟨⟨_, _, _, _, _, _, _, crp, _, _⟩, _⟩
+      unfold EmitState.appendColdRun
+      split
+      case isFalse => rfl
+      rename_i hr
+      simp only [EmitState.offerColdRun, ColdOp.appendAt_eq]
+      exact (go_takes ir _ _ _ crp (ColdOp.ColdPool.init 0) _ 0).trans (runTakes_no hr (hno he))
+    refine ⟨((entrySt ir plan l1 d).appendColdRun ir d.startPc.toNat d.endPc.toNat 0).1, ?_, inferInstance, ?_⟩
+    · exact X64DriverWalk.appendColdRun_cb _ _ _ _ _
+    · unfold deoptTail
+      dsimp only
+      rw [ite_eq_left (beq_iff_eq.mpr he), ite_eq_right (by rw [hc]; decide), emitX64SliceBody_eq]
+  · refine ⟨entrySt ir plan l1 d, rfl, .refl _ _, ?_⟩
+    unfold deoptTail
+    dsimp only
+    simp only [beq_eq_false_iff_ne.mpr he, Bool.false_eq_true, ↓reduceIte, emitX64SliceBody_eq]
+
 /-- **The unguarded copy of a slice**, from the label its guards branch to. -/
 theorem slice_slow (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
-    (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) (ho : d.loopOoc = none) (he : stopOf ir d = d.endPc.toNat)
-    (hno : coldTakes ir d.startPc.toNat d.endPc.toNat 0 = false)
+    (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) (ho : d.loopOoc = none)
+    (hno : runTakes ir d.startPc.toNat d.endPc.toNat 0 = false)
     (hc : d.cuConsumedBefore.toNat + blockCuSum ir d.startPc.toNat d.endPc.toNat ≤ d.blockMaxCu.toNat) (hb : d.blockMaxCu.toNat < 2 ^ 31) {F : Nat}
     (hfit : ∀ f ∈ (hintOf ir plan d).repair, f.xmm.toNat < 16 ∧ frameFits F .b8 f.off = true) {gs : List WindowGuardPlan}
     (base : ∀ g ∈ gs, g.baseReg.toNat < 11) (hend : d.endPc.toNat ≤ ir.numSlots) (lands : Strides ir d.startPc.toNat d.endPc.toNat)
@@ -214,22 +243,10 @@ theorem slice_slow (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeoptTa
   obtain ⟨P, lab, hT⟩ := task_placed h X.starts hl ho
   have rej := task_rejoin h (d := d) (Array.mem_toList_iff.mp (by rw [hl]; exact List.mem_append_right _ List.mem_cons_self))
   -- the emission
-  obtain ⟨x, hx⟩ : ∃ x, x = ((entrySt ir plan l1 d).appendColdRun ir d.startPc.toNat (stopOf ir d) 0).1 := ⟨_, rfl⟩
+  obtain ⟨x, ecb, wx, eN⟩ := copy_split (ir := ir) (plan := plan) (l1 := l1) (d := d) ho fun _ => hno
   obtain ⟨y, hy⟩ : ∃ y, y = goE ir (slowEnv ir plan d.endPc.toNat d.blockMaxCu.toNat) d.startPc.toNat d.cuConsumedBefore.toNat
     (d.endPc.toNat - d.startPc.toNat + 1) x.toEmitTasks x.cb := ⟨_, rfl⟩
-  have eN : deoptNext ir (drvInp plan) d (deoptAt ir plan l1) = (repairReplay y (hintOf ir plan d)).withCb fun b => emitJmpRelaxFixup b d.rejoinTgt := by
-    have hc : ((entrySt ir plan l1 d).appendColdRun ir d.startPc.toNat (stopOf ir d) 0).2.2 = false := by
-      rcases entrySt ir plan l1 d with ⟨⟨_, _, _, _, _, _, _, crp, _, _⟩, _⟩
-      simp only [EmitState.appendColdRun, ColdOp.appendAt_eq]
-      exact (go_takes ir _ _ _ crp (ColdOp.ColdPool.init 0) _ 0).trans (by rw [he]; exact hno)
-    rw [deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1) ho]
-    show deoptTail ir (drvInp plan) d (entrySt ir plan l1 d) = _
-    unfold deoptTail
-    dsimp only
-    rw [ite_eq_right (by rw [hc]; decide), hy, hx, emitX64SliceBody_eq]
-  have ecb : x.cb = (entrySt ir plan l1 d).cb := by
-    rw [hx]; rcases entrySt ir plan l1 d with ⟨⟨_, _, _, _, _, _, _, crp, _, _⟩, _⟩; rfl
-  have wx : Walk (fixedIds ir (drvInp plan)) (entrySt ir plan l1 d) x := by rw [hx]; infer_instance
+  rw [← hy] at eN
   have wy : Walk (fixedIds ir (drvInp plan)) x y := by rw [hy]; exact walk_goE ir _ _ _ _ _ _ (.refl _ _)
   have wr : Walk (fixedIds ir (drvInp plan)) y (repairReplay y (hintOf ir plan d)) := inferInstance
   have wj : Walk (fixedIds ir (drvInp plan)) (repairReplay y (hintOf ir plan d)) (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) := by
@@ -253,6 +270,7 @@ theorem slice_slow (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeoptTa
 end Sim
 
 #trjitt_verify_axioms slow_body
+#trjitt_verify_axioms copy_split
 #trjitt_verify_axioms slice_slow
 
 end Trjitt.Backend.X64ColdSlice

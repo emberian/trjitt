@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.Arm64OpSimAlu
 import Trjitt.Backend.Arm64MacroProofs
 import Trjitt.Backend.X64OpSimMacro
@@ -140,22 +141,6 @@ theorem Appends.rebase {f : CodeBuf → CodeBuf} (hf : Appends f) {b cb : CodeBu
     exact q3.trans (q2.trans q1.symm)
 
 /-! ## 2. The operations -/
-
-/-- The divisor of a `constUdiv64`: its immediate, extended with zeros or with the sign. -/
-abbrev divisor64 (a0 a1 : UInt32) : UInt64 := if ((a0 >>> 1) &&& 1) == 1 then a1.toUInt64 else sext32To64 (Int32.ofUInt32 a1)
-
-/-- The macros of this file, with the operands their words compute correctly. -/
-def macroSlot : IrOpView → Bool
-  | .nop _ => true
-  | .macroOp .rot64Imm _ _ _ _ _ _ _ a0 _ => decide (1 ≤ a0.toNat) && decide (a0.toNat < 64)
-  | .macroOp .rot32Imm _ _ _ _ _ _ _ a0 _ => decide (1 ≤ a0.toNat) && decide (a0.toNat < 32)
-  | .macroOp .zextShift64 _ _ _ _ _ _ _ a0 _ | .macroOp .sextShift64 _ _ _ _ _ _ _ a0 _ => a0 == 8 || a0 == 16 || a0 == 32
-  | .macroOp .ubfx64 _ _ _ _ _ _ _ a0 a1 => decide (1 ≤ a1.toNat) && decide (a1.toNat < 64) && decide (a0.toNat + a1.toNat ≤ 64)
-  | .macroOp .shiftAdd64 _ _ _ _ _ _ _ a0 _ => decide (a0.toNat < 64)
-  | .macroOp .leaImm64 _ _ _ _ _ _ _ _ _ => true
-  | .macroOp .constUdiv64 _ _ _ _ _ _ _ a0 a1 => (Trjitt.Emit.ConstDiv.chooseUdiv64Magic (divisor64 a0 a1)).isSome
-  | .macroOp .constUdiv32 _ _ _ _ _ _ _ _ a1 => (Trjitt.Emit.ConstDiv.chooseUdiv32Magic a1).isSome
-  | _ => false
 
 /-- The driver and the planner agree on the width of such an operation, and it is not free. -/
 theorem macroSlot_meta {op : IrOpView} (h : macroSlot op = true) : opSlotStride op = op.slotSpan ∧ op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu := by

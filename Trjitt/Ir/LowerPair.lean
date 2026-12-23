@@ -1,4 +1,5 @@
 import Trjitt.Ir.Lower
+import Trjitt.Ir.OnPath
 
 /-!
 # Paired accesses, written out (`Trjitt.Ir.LowerPair`)
@@ -193,12 +194,21 @@ theorem step_stores (h : Lowered q p) (hg : p.cfg.enableStackFrameGaps = false) 
         exact .inl ⟨_, _, Q2, P⟩
 
 /-- **A lowered program steps as the original, or takes two steps for a pair.** -/
-theorem step_lowered (h : Lowered q p) (hg : p.cfg.enableStackFrameGaps = false) (sys : SyscallHandler) {st : PackedIrState} (hw : NoWin st) :
-    stepPackedIr q sys st = stepPackedIr p sys st ∨ Twice q p sys st := by
-  rcases h.slots st.vm.pc with hs | hs | hs
-  · exact .inl (step_same h hg sys hw hs)
-  · exact step_loads h hg sys hw hs
-  · exact step_stores h hg sys hw hs
+theorem step_lowered (h : Lowered q p) (hg : p.cfg.enableStackFrameGaps = false) (F : Backend.Reach.HeadsWf p) (sys : SyscallHandler) {st : PackedIrState}
+    (hw : NoWin st) (O : OnPath p st) : stepPackedIr q sys st = stepPackedIr p sys st ∨ Twice q p sys st := by
+  by_cases h1 : p.numSlots ≤ st.vm.pc
+  · exact .inl (step_cold h sys (.inr (.inl h1)))
+  cases h2 : (st.coldMidBlock && !p.isLeader st.vm.pc) with
+  | true => exact .inl (step_cold h sys (.inr (.inr h2)))
+  | false =>
+    have hs : Backend.Reach.Strides p 0 st.vm.pc := by
+      cases hc : st.coldMidBlock with
+      | false => exact O.hot hc (by omega)
+      | true => rw [hc] at h2; exact F.leader (by omega) (by simpa using h2)
+    rcases h.slots st.vm.pc (by omega) hs with hs | hs | hs
+    · exact .inl (step_same h hg sys hw hs)
+    · exact step_loads h hg sys hw hs
+    · exact step_stores h hg sys hw hs
 
 #trjitt_verify_axioms step_lowered
 

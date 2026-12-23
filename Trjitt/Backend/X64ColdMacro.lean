@@ -1,6 +1,8 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64ColdSim
 import Trjitt.Backend.X64WindowCache
 import Trjitt.Backend.ColdPath
+import Trjitt.Backend.X64Replay
 import Trjitt.Ir.FrameBounds
 
 /-!
@@ -220,15 +222,6 @@ theorem matches_fixed {p : PackedIrProg} (sys : SyscallHandler) {d : Reg} {l : L
 
 /-! ## The check -/
 
-/-- The instruction whose immediate is a shift by `64 - a`. -/
-abbrev up (a : UInt32) : Int32 := Int32.ofUInt32 (64 - a)
-
-/-- Slot `q` is this instruction. -/
-def isImm (p : PackedIrProg) (q : Nat) (op : AluOp) (d : Reg) (imm : Int32) : Bool :=
-  match p.getSlot q with
-  | .alu64Imm op' d' imm' => decide (op' = op) && (decide (d' = d) && decide (imm' = imm))
-  | _ => false
-
 theorem isImm_sound {p : PackedIrProg} {q : Nat} {op : AluOp} {d : Reg} {imm : Int32} (h : isImm p q op d imm = true) :
     p.getSlot q = .alu64Imm op d imm := by
   unfold isImm at h
@@ -237,33 +230,6 @@ theorem isImm_sound {p : PackedIrProg} {q : Nat} {op : AluOp} {d : Reg} {imm : I
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h
     obtain ⟨rfl, rfl, rfl⟩ := h; exact e
   · cases h
-
-/-- The fixed-price macros of one register whose tail slots are intact, with the instructions they are. -/
-def macroInsns (p : PackedIrProg) (pc : Nat) : List Insn :=
-  match p.getSlot pc with
-  | .macroOp .leaImm64 2 2 2 d s _ _ a _ => if isImm p (pc + 1) .add d (Int32.ofUInt32 a) then [.alu64Reg .mov d s, .alu64Imm .add d (Int32.ofUInt32 a)] else []
-  | .macroOp .zextShift64 2 2 2 d s _ _ a _ =>
-    if d == s && isImm p (pc + 1) .rsh d (up a) then [.alu64Imm .lsh d (up a), .alu64Imm .rsh d (up a)] else []
-  | .macroOp .zextShift64 3 3 3 d s _ _ a _ =>
-    if isImm p (pc + 1) .lsh d (up a) && isImm p (pc + 2) .rsh d (up a) then
-      [.alu64Reg .mov d s, .alu64Imm .lsh d (up a), .alu64Imm .rsh d (up a)] else []
-  | .macroOp .sextShift64 2 2 2 d s _ _ a _ =>
-    if (a == 8 || a == 16 || a == 32) && (d == s && isImm p (pc + 1) .arsh d (up a)) then
-      [.alu64Imm .lsh d (up a), .alu64Imm .arsh d (up a)] else []
-  | .macroOp .sextShift64 3 3 3 d s _ _ a _ =>
-    if (a == 8 || a == 16 || a == 32) && (isImm p (pc + 1) .lsh d (up a) && isImm p (pc + 2) .arsh d (up a)) then
-      [.alu64Reg .mov d s, .alu64Imm .lsh d (up a), .alu64Imm .arsh d (up a)] else []
-  | .macroOp .ubfx64 3 3 3 d s _ _ a w =>
-    if decide (a.toNat < 64) && (decide (w.toNat < 32) && (isImm p (pc + 1) .rsh d (Int32.ofUInt32 a) &&
-        isImm p (pc + 2) .and d (Int32.ofUInt32 ((1 <<< w) - 1)))) then
-      [.alu64Reg .mov d s, .alu64Imm .rsh d (Int32.ofUInt32 a), .alu64Imm .and d (Int32.ofUInt32 ((1 <<< w) - 1))] else []
-  | .macroOp .ubfx64 2 2 2 d s _ _ a w =>
-    if d == s && (decide (a.toNat < 64) && (decide (w.toNat < 32) && isImm p (pc + 1) .and d (Int32.ofUInt32 ((1 <<< w) - 1)))) then
-      [.alu64Imm .rsh d (Int32.ofUInt32 a), .alu64Imm .and d (Int32.ofUInt32 ((1 <<< w) - 1))] else []
-  | .macroOp .constUdiv64 1 1 1 d _ _ _ a b =>
-    if (a &&& 2 != 0) == p.version.enablePqr && b != 0 then [.alu64Imm (if a &&& 1 == 1 then .mod else .div) d (Int32.ofUInt32 b)] else []
-  | .macroOp .constUdiv32 1 1 1 d _ _ _ a b => if b != 0 then [.alu32Imm (if a &&& 1 == 1 then .mod else .div) d (Int32.ofUInt32 b)] else []
-  | _ => []
 
 theorem step_macro {p : PackedIrProg} (sys : SyscallHandler) {t : PackedIrState} {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32}
     (hs : p.getSlot t.vm.pc = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1) (lt : t.vm.pc < p.numSlots) (hc : t.coldMidBlock = false) (hz : ¬ t.vm.cu ≤ 0) :
@@ -344,10 +310,6 @@ theorem zext_imm_ne {b : UInt32} (h : b ≠ 0) : b.toUInt64 ≠ 0 ∧ sext32To64
   · exact h (by have := congrArg UInt64.toUInt32 e; simpa using this)
   · have := zext_imm b; rw [e, show zext32 0 = 0 by decide] at this
     exact h (by have := congrArg UInt64.toUInt32 this; simpa using this.symm)
-
-/-- The words of such a macro, when its instructions have words. -/
-def fixedToks (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
-  if (macroInsns p pc).isEmpty then none else (macroInsns p pc).mapM (encodeColdInsn p.version)
 
 section Kinds
 variable {p : PackedIrProg} {pc : Nat} {d s r2 r3 : UInt8} {a a1 : UInt32}
@@ -761,22 +723,6 @@ theorem fixed_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlot
 
 /-! ## The paired load -/
 
-/-- The two loads of a `winLoadPair64` in a program that caches no window. The first must not write the base of the second. -/
-def pairInsns (p : PackedIrProg) (pc : Nat) : Option (Insn × Insn) :=
-  match p.getSlot pc with
-  | .macroOp .winLoadPair64 2 2 2 _ r1 r2 _ _ _ => match p.getSlot (pc + 1) with
-    | .fastWinLoad _ .b8 t base off _ =>
-      if t == r2 && (r1 != base && (decide ((Int16.ofInt (off.toInt - 8)).toInt = off.toInt - 8) && windowlessB p)) then
-        some (.ldx .b8 r1 base (Int16.ofInt (off.toInt - 8)), .ldx .b8 r2 base off) else none
-    | _ => none
-  | _ => none
-
-/-- Their words. -/
-def pairToks (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
-  match pairInsns p pc with
-  | some (i, j) => [i, j].mapM (encodeColdInsn p.version)
-  | none => none
-
 theorem slot_ne_lt (hw : PackedIrWf p) {k : Nat} (h : p.getSlot k ≠ .empty) : k < p.numSlots :=
   Classical.byContradiction fun hn => h (slot_beyond hw (Nat.le_of_not_lt hn))
 
@@ -910,22 +856,6 @@ theorem pair_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlots
 
 /-! ## The paired store -/
 
-/-- The two stores of a `winStorePair64` in a program that caches no window. -/
-def storePairInsns (p : PackedIrProg) (pc : Nat) : Option (Insn × Insn) :=
-  match p.getSlot pc with
-  | .macroOp .winStorePair64 2 2 2 _ r1 r2 _ _ _ => match p.getSlot (pc + 1) with
-    | .fastWinStoreReg _ .b8 base t off _ =>
-      if t == r2 && (decide ((Int16.ofInt (off.toInt - 8)).toInt = off.toInt - 8) && windowlessB p) then
-        some (.stx .b8 base r1 (Int16.ofInt (off.toInt - 8)), .stx .b8 base r2 off) else none
-    | _ => none
-  | _ => none
-
-/-- Their words. -/
-def storePairToks (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
-  match storePairInsns p pc with
-  | some (i, j) => [i, j].mapM (encodeColdInsn p.version)
-  | none => none
-
 /-- A store word, on a state with units. -/
 theorem stx_word (sys : SyscallHandler) {w : MemWidth} {b r : Reg} {off : Int16} {tok : Token} (hb : b.toNat < 11) (hr : r.toNat < 11)
     (he : encodeColdInsn p.version (.stx w b r off) = some tok) {s : PackedIrState} (hc : s.coldMidBlock = false) (hz : ¬ s.vm.cu ≤ 0) :
@@ -1053,9 +983,6 @@ def PairAt (p : PackedIrProg) (pc : Nat) (i : Insn) (toks : Token × Token) : Pr
   ∃ j, (pairInsns p pc = some (i, j) ∨ storePairInsns p pc = some (i, j)) ∧ encodeColdInsn p.version i = some toks.1 ∧
     encodeColdInsn p.version j = some toks.2
 
-/-- Whether slot `pc` is such a pair. -/
-def pairAtB (p : PackedIrProg) (pc : Nat) : Bool := (pairInsns p pc).isSome || (storePairInsns p pc).isSome
-
 theorem pairAtB_sound {pc : Nat} (h : pairAtB p pc = true) : ∃ i t, PairAt p pc i t := by
   unfold pairAtB at h
   cases h1 : pairInsns p pc with
@@ -1074,9 +1001,6 @@ theorem pairAtB_sound {pc : Nat} (h : pairAtB p pc = true) : ∃ i t, PairAt p p
       unfold storePairInsns at hx
       (repeat' split at hx) <;> cases hx
       exact ⟨_, (_, _), _, .inr h2, rfl, rfl⟩
-
-/-- The words of a macro. -/
-def macroToks (p : PackedIrProg) (pc : Nat) : Option (List Token) := (fixedToks p pc).or ((pairToks p pc).or (storePairToks p pc))
 
 /-- **The check is sound.** -/
 theorem macro_sound (hw : PackedIrWf p) (hop : OperandWf p) (lt : pc < p.numSlots) {toks : List Token} (h : macroToks p pc = some toks) :

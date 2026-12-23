@@ -105,6 +105,9 @@ theorem pushColdDeopt_cb (st : EmitState) (t : ColdDeoptTask) : (st.pushColdDeop
 
 theorem appendColdRun_cb (st : EmitState) (ir : PackedIrProg) (sp ep cost : Nat) :
     (st.appendColdRun ir sp ep cost).1.cb = st.cb := by
+  unfold EmitState.appendColdRun
+  split
+  case isFalse => rfl
   rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
 
 theorem stubFor_cb (st : EmitState) (key : SharedStub) : (st.stubFor key).1.cb = st.cb := by

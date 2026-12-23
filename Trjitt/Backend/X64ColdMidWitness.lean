@@ -11,7 +11,7 @@ program with indirect calls.
 
 namespace Trjitt.Backend.X64ColdMidWitness
 
-open Trjitt.Sbpf Trjitt.Ir Trjitt.CAbiExports
+open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.X64SliceSim Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ColdCompiled Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64CoverCheck
 open Trjitt.Backend.X64BlockRun (certTable)
 

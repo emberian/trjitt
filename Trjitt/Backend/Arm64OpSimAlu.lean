@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.Arm64SliceSim
 import Trjitt.Backend.Arm64ByteOrder
 import Trjitt.Ir.OperandWf
@@ -393,11 +394,6 @@ theorem AluHost.word (hd : dst.toNat < 10) {b₁ : CodeBuf} {j : Nat} {v₁ v : 
   exact ⟨_, t', hr.trans hr', hk.or (keeps_dst (by omega) (by omega)), ht'.trans (hv t ht)⟩
 
 /-! ### 64-bit ops -/
-
-/-- ALU ops that cannot trap. -/
-def trapFree : AluOp → Bool
-  | .div | .mod | .sdiv | .smod => false
-  | _ => true
 
 theorem mod64_eq (b : UInt64) : (b.toBitVec.setWidth 8).toNat % 64 = b.toBitVec.toNat % 64 := by
   rw [BitVec.toNat_setWidth]; omega
@@ -847,14 +843,6 @@ theorem endian_host (k : EndianKind) {a : UInt64} (hd : dst.toNat < 10)
 end Alu
 
 /-! ## Slots -/
-
-/-- An ALU, `lddw` or byte-order slot that cannot trap. `add64 r10, imm` is the manual stack bump
-    and belongs to the frame family. -/
-def aluSlot : IrOpView → Bool
-  | .alu64Imm aop dst _ => trapFree aop && !(dst == 10 && aop == .add)
-  | .alu64Reg aop _ _ | .alu32Imm aop _ _ | .alu32Reg aop _ _ => trapFree aop
-  | .endian _ _ | .lddw _ _ => true
-  | _ => false
 
 /-- The ALU fragment of an operand-well-formed program. -/
 def aluFrag : Frag := fun ir env _ op => OperandWf ir ∧ env.ver = ir.version ∧ aluSlot op = true

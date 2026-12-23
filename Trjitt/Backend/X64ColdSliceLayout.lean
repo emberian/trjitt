@@ -7,9 +7,8 @@ import Trjitt.Backend.X64ColdSliceWords
 # The code of a slice's cold replay in the image
 
 `task_placed`: the code of a task, whichever way it replays the slice, lies in the image from the label the guards branch to up to its
-end. `task_laid`: for every task of an ordinary slice whose words the pool takes, the call of the shared stepper, the terminal branch
-of a pubkey comparison, the repair of the vector registers and the jump to the rejoin label follow one another behind the label
-the guards branch to, all of them inside the image.
+end. `task_laid`: for every task of an ordinary slice whose words the pool takes, the call of the shared stepper, the repair of the vector
+registers and the jump to the rejoin label follow one another behind the label the guards branch to, all of them inside the image.
 -/
 
 namespace Trjitt.Backend.X64ColdSlice
@@ -62,39 +61,36 @@ theorem owed_toNat {t : ColdDeoptTask} (h : t.cuConsumedBefore.toNat ≤ t.block
   rw [ite_eq_left h]
   exact Nat.mod_eq_of_lt (by have := t.blockMaxCu.toNat_lt; omega)
 
-abbrev stopOf (ir : PackedIrProg) (t : ColdDeoptTask) : Nat := linearDeoptEnd ir t.startPc.toNat t.endPc.toNat
-
 /-- The state behind the call. -/
 def afterCall (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) : EmitState :=
-  (s.appendColdRun ir t.startPc.toNat (stopOf ir t) 0).1.withCb fun b =>
+  (s.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).1.withCb fun b =>
     emitItems b (deoptSite s.coldRawPool.refs.size.toUInt32 t.startPc (owed t) (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore)
 
-/-- The state behind the terminal branch of a pubkey comparison. -/
-def afterStop (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) : EmitState :=
-  if stopOf ir t < t.endPc.toNat then emitX64Op ir inp.info s (stopOf ir t) (ir.getSlot (stopOf ir t)) t.blockMaxCu.toNat
-    (t.cuConsumedBefore.toNat + (stopOf ir t - t.startPc.toNat)) false false true else s
-
 theorem tail_split (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState)
-    (hok : (s.coldRawPool.appendRun ir t.startPc.toNat (stopOf ir t) 0).2 = true) :
-    deoptTail ir inp t s = (repairReplay (afterStop ir inp t (afterCall ir inp t s)) (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat)).withCb
+    (hr : X64ColdMacro.replays ir t.startPc.toNat t.endPc.toNat = true)
+    (hlin : linearDeoptEnd ir t.startPc.toNat t.endPc.toNat = t.endPc.toNat)
+    (hok : (s.coldRawPool.appendRun ir t.startPc.toNat t.endPc.toNat 0).2 = true) :
+    deoptTail ir inp t s = (repairReplay (afterCall ir inp t s) (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat)).withCb
       fun b => emitJmpRelaxFixup b t.rejoinTgt := by
-  have e : s.appendColdRun ir t.startPc.toNat (stopOf ir t) 0 =
-      ((s.appendColdRun ir t.startPc.toNat (stopOf ir t) 0).1, s.coldRawPool.refs.size.toUInt32, true) := by
+  have e : s.appendColdRun ir t.startPc.toNat t.endPc.toNat 0 =
+      ((s.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).1, s.coldRawPool.refs.size.toUInt32, true) := by
     rcases s with ⟨⟨_, _, _, _, _, _, _, crp, _, _⟩, cb⟩
-    have hok : (crp.appendRun ir t.startPc.toNat (stopOf ir t) 0).2 = true := hok
-    simp only [EmitState.appendColdRun, appendAt_eq, hok]
+    have hok : (crp.appendRun ir t.startPc.toNat t.endPc.toNat 0).2 = true := hok
+    simp only [EmitState.appendColdRun, hr, ↓reduceIte, EmitState.offerColdRun, appendAt_eq, hok]
   unfold deoptTail
   dsimp only
-  rw [e]
+  rw [ite_eq_left (beq_iff_eq.mpr hlin), e]
   simp only [↓reduceIte, call_items]
   rfl
 
-theorem afterCall_facts (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) :
+theorem afterCall_facts (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) (hr : X64ColdMacro.replays ir t.startPc.toNat t.endPc.toNat = true) :
     (afterCall ir inp t s).cb = emitItems s.cb (deoptSite s.coldRawPool.refs.size.toUInt32 t.startPc (owed t)
       (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore) ∧
-    (afterCall ir inp t s).coldRawPool = (s.coldRawPool.appendRun ir t.startPc.toNat (stopOf ir t) 0).1 := by
+    (afterCall ir inp t s).coldRawPool = (s.coldRawPool.appendRun ir t.startPc.toNat t.endPc.toNat 0).1 := by
   rcases s with ⟨⟨_, _, _, _, _, _, _, crp, _, _⟩, cb⟩
-  exact ⟨rfl, by show (crp.appendAt ir _ _ 0).1 = _; rw [appendAt_eq]⟩
+  unfold afterCall
+  simp only [EmitState.appendColdRun, hr, ↓reduceIte, EmitState.offerColdRun, appendAt_eq]
+  exact ⟨rfl, rfl⟩
 
 /-! ## Where the code of a task lies -/
 
@@ -108,14 +104,11 @@ abbrev entrySt (ir : PackedIrProg) (plan : MachPlan) (l1 : List ColdDeoptTask) (
 abbrev callSt (ir : PackedIrProg) (plan : MachPlan) (l1 : List ColdDeoptTask) (d : ColdDeoptTask) : EmitState :=
   afterCall ir (drvInp plan) d (entrySt ir plan l1 d)
 
-abbrev stopSt (ir : PackedIrProg) (plan : MachPlan) (l1 : List ColdDeoptTask) (d : ColdDeoptTask) : EmitState :=
-  afterStop ir (drvInp plan) d (callSt ir plan l1 d)
-
 abbrev hintOf (ir : PackedIrProg) (plan : MachPlan) (d : ColdDeoptTask) : X64Xmm.Hint :=
   X64Xmm.hint (drvXmm ir (drvInp plan)) d.startPc.toNat
 
 abbrev repairSt (ir : PackedIrProg) (plan : MachPlan) (l1 : List ColdDeoptTask) (d : ColdDeoptTask) : EmitState :=
-  repairReplay (stopSt ir plan l1 d) (hintOf ir plan d)
+  repairReplay (callSt ir plan l1 d) (hintOf ir plan d)
 
 /-- A cursor of the final buffer. -/
 structure Cur (ir : PackedIrProg) (plan : MachPlan) (b : CodeBuf) : Prop where
@@ -127,7 +120,6 @@ structure Cur (ir : PackedIrProg) (plan : MachPlan) (b : CodeBuf) : Prop where
 structure Laid (ir : PackedIrProg) (plan : MachPlan) (l1 : List ColdDeoptTask) (d : ColdDeoptTask) : Prop where
   entry  : Cur ir plan (entrySt ir plan l1 d).cb
   call   : Cur ir plan (callSt ir plan l1 d).cb
-  stop   : Cur ir plan (stopSt ir plan l1 d).cb
   repair : Cur ir plan (repairSt ir plan l1 d).cb
   jump   : X64Ext (emitJmpRelaxFixup (repairSt ir plan l1 d).cb d.rejoinTgt) (compileX64CodeBuf ir plan).1
   label  : finalAt ir plan d.targetId.toNat = x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
@@ -279,23 +271,21 @@ theorem _root_.Trjitt.Backend.X64BlockRun.Placed.cur {S0 S1 s : EmitState} (P : 
   ⟨(P.good_at a b).wf, P.ext_at a b, by have := P.inside _ a b; rwa [← compileX64_code ir plan] at this⟩
 
 theorem task_laid (hs : StartsWf ir (drvInp plan)) (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2)
-    (ho : d.loopOoc = none) (hok : coldTakes ir d.startPc.toNat (stopOf ir d) 0 = true) : Laid ir plan l1 d := by
+    (ho : d.loopOoc = none) (hlin : linearDeoptEnd ir d.startPc.toNat d.endPc.toNat = d.endPc.toNat)
+    (hok : runTakes ir d.startPc.toNat d.endPc.toNat 0 = true) : Laid ir plan l1 d := by
   obtain ⟨P, lab, -⟩ := task_placed h hs hl ho
   have hd : d ∈ (sHot ir (drvInp plan)).coldDeopts := Array.mem_toList_iff.mp (by rw [hl]; exact List.mem_append_right _ List.mem_cons_self)
   obtain ⟨-, -, p1, wD, -, -, -, hSd⟩ := compiled_deopt h hl ho
   have eN := deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1) ho
-  rw [tail_split ir (drvInp plan) d (entrySt ir plan l1 d) (takes_any _ hok)] at eN
+  rw [tail_split ir (drvInp plan) d (entrySt ir plan l1 d) (runTakes_yes hok).1 hlin (takes_any _ (runTakes_yes hok).2)] at eN
   have eN : deoptNext ir (drvInp plan) d (deoptAt ir plan l1) = (repairSt ir plan l1 d).withCb
       fun b => emitJmpRelaxFixup b d.rejoinTgt := eN
-  -- the four pieces
+  -- the three pieces
   have w01 : ∀ B, Walk B (entrySt ir plan l1 d) (callSt ir plan l1 d) := fun B => by
     haveI : ∀ (b0 b : CodeBuf) (l : List Item) [Grew b0 b], Grew b0 (emitItems b l) := fun _ _ _ _ => Grew.trans ‹_› (grew_emitItems _ _)
     show Walk B _ (afterCall _ _ _ _)
     unfold afterCall; infer_instance
-  have w12 : ∀ B, Walk B (callSt ir plan l1 d) (stopSt ir plan l1 d) := fun B => by
-    show Walk B _ (afterStop _ _ _ _)
-    unfold afterStop; infer_instance
-  have w23 : ∀ B, Walk B (stopSt ir plan l1 d) (repairSt ir plan l1 d) := fun _ => inferInstance
+  have w23 : ∀ B, Walk B (callSt ir plan l1 d) (repairSt ir plan l1 d) := fun _ => inferInstance
   have w34 : ∀ B, Walk B (repairSt ir plan l1 d) (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) := fun B => by rw [eN]; infer_instance
   have cur : ∀ {s : EmitState}, Walk (fixedIds ir (drvInp plan)) (entrySt ir plan l1 d) s →
       Walk (fixedIds ir (drvInp plan)) s (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) → Cur ir plan s.cb := fun a b =>
@@ -304,11 +294,11 @@ theorem task_laid (hs : StartsWf ir (drvInp plan)) (hl : (sHot ir (drvInp plan))
     have := P.ext; rwa [eN, withCb_cb] at this
   have hcall : (callSt ir plan l1 d).targetOffs = (entrySt ir plan l1 d).targetOffs := by
     show (afterCall _ _ _ _).targetOffs = _
-    unfold afterCall
+    unfold afterCall EmitState.appendColdRun
     generalize entrySt ir plan l1 d = s
-    rcases s with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
-  refine ⟨cur (.refl _ _) ((((w01 _).trans (w12 _)).trans (w23 _)).trans (w34 _)), cur (w01 _) (((w12 _).trans (w23 _)).trans (w34 _)),
-    cur ((w01 _).trans (w12 _)) ((w23 _).trans (w34 _)), cur (((w01 _).trans (w12 _)).trans (w23 _)) (w34 _), hx, lab, task_rejoin h hd,
+    rcases s with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; split <;> rfl
+  refine ⟨cur (.refl _ _) (((w01 _).trans (w23 _)).trans (w34 _)), cur (w01 _) ((w23 _).trans (w34 _)),
+    cur ((w01 _).trans (w23 _)) (w34 _), hx, lab, task_rejoin h hd,
     (w01 0).targets.trans P.targets, fun tgt hne => ?_, ?_, ?_⟩
   · have e := jumpId_eq h (T := drvTargets ir (drvInp plan)) rfl tgt
     rw [hcall] at hne ⊢
@@ -319,7 +309,7 @@ theorem task_laid (hs : StartsWf ir (drvInp plan)) (hl : (sHot ir (drvInp plan))
     have h1 := (hotW ir (drvInp plan) 0 (drvInp plan).headers.size).tasks.pool
     rw [Nat.zero_add] at h1
     exact h1.trans p1
-  · exact ((((w12 0).trans (w23 0)).trans (w34 0)).tasks.pool.trans wD.tasks.pool).trans (pool_ooc (ir := ir) (plan := plan) (j := 0) (Nat.zero_le _))
+  · exact (((w23 0).trans (w34 0)).tasks.pool.trans wD.tasks.pool).trans (pool_ooc (ir := ir) (plan := plan) (j := 0) (Nat.zero_le _))
 
 #trjitt_verify_axioms task_placed
 #trjitt_verify_axioms task_laid

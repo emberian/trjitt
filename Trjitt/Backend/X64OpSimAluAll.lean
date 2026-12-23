@@ -504,6 +504,9 @@ inductive AluSlot : IrOpView → Prop
       AluSlot (.alu32Imm op d.val.toUInt8 imm)
   | lddw (d : Fin 10) (imm : UInt64) : AluSlot (.lddw d.val.toUInt8 imm)
   | endian (k : EndianKind) (d : Fin 10) : AluSlot (.endian k d.val.toUInt8)
+  /-- Unsigned division by a constant other than zero, `q` for the quotient. -/
+  | udiv64 (q : Bool) (d : Fin 10) (imm : Int32) : imm ≠ 0 → AluSlot (.alu64Imm (divOp false q) d.val.toUInt8 imm)
+  | udiv32 (q : Bool) (d : Fin 10) (imm : Int32) : imm ≠ 0 → AluSlot (.alu32Imm (divOp false q) d.val.toUInt8 imm)
 
 theorem emits_alu32RegG (prof : Profile) (ver : Version) (b : CodeBuf) {op : AluOp}
     (hok : Alu32Pure op) (d : Fin 10) (src : Sbpf.Reg) (z o : UInt32) :
@@ -795,6 +798,14 @@ theorem alu_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array
       ⟨hq, rfl, rfl, ?_⟩, fun _ => h0, fun _ => h1, fun _ h => by rw [h0, h, hv],
       fun _ h => by rw [h1, h, hv]⟩
     exact vmState_getReg_setReg_ne _ d.val.toUInt8 10 _ (fun h => fin10_ne10 d (by rw [← h]; rfl))
+  | udiv64 q d imm h0 =>
+    have hc : opClobbersWinRegs (.alu64Imm (divOp false q) d.val.toUInt8 imm) = (true, true) := by cases q <;> rfl
+    rw [hc, emitX64Op_alu64Imm_trap (divOp_trap false q)] at *
+    exact udivImm_slot a base false q w0 w1 hcu hpc hcold hop h0 hrel hw wf rfl ext hat
+  | udiv32 q d imm h0 =>
+    have hc : opClobbersWinRegs (.alu32Imm (divOp false q) d.val.toUInt8 imm) = (true, true) := by cases q <;> rfl
+    rw [hc, emitX64Op_alu32Imm_trap (divOp_trap false q)] at *
+    exact udivImm_slot a base true q w0 w1 hcu hpc hcold hop h0 hrel hw wf rfl ext hat
 
 #trjitt_verify_axioms alu64Reg_val
 #trjitt_verify_axioms alu64ImmAll_val

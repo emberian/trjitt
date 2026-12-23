@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64DriverPlan
-import Trjitt.CAbiExports
+import Trjitt.Backend.TextImage
 
 /-!
 # The driver theorem on a compiled program
@@ -497,7 +497,7 @@ theorem fits_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
 
 namespace Covered
 
-open Trjitt.CAbiExports
+open Trjitt.Ir
 open Trjitt.Backend.X64SliceSim
 open Trjitt.Backend.X64Rel
 

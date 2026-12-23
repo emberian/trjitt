@@ -174,6 +174,8 @@ def simOf {ir : PackedIrProg} {sys : SyscallHandler} {M : HostMachine ArmHostedS
 structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) : Type where
   sim : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys), TargetSyscallWf sys →
     PackedSegmentSimSpec host.machine packedSemantics ir sys
+  units : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys) (pc : Nat),
+    (sim s host hsys).endsUnit pc = true
   accepts : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys) {vm : VmState}
     {m : ArmHostedState}, EntryState ir vm → Entered host vm m → (sim s host hsys).entryRel { vm := vm } m
   loads : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
@@ -223,6 +225,7 @@ def adequateFor {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (hB
     { cov := hC, serves := host.serves, img := hi ▸ host.img, wf := host.wf, room := host.room, deep := fun _ => host.deep, place := fun _ => host.place, sysWf := hsys }
   { sim := fun s _ host hsys => simOf (Linked ir plan host.call s.base (s.fb + 192#64) s.ra s.fb) (fun code vm m => Observed host.env.ctx (s.fb + 192#64) s.ra code vm m.1)
       (linked_match (set s host hsys) (cold_of_check (set s host hsys) .refl hB))
+    units := fun _ _ _ _ _ => rfl
     accepts := fun _ _ _ _ _ _ he e =>
       ⟨.start _ rfl he he.regsWf e.side (fun _ => ⟨e.stack.writable, e.stack.covers⟩) e.call.sp (hi ▸ e.at') e.call, hi ▸ e.at'.1⟩
     loads := fun _ _ _ _ _ _ h => by unfold codeLoaded; rw [hi]; exact h.2
@@ -236,6 +239,7 @@ def emptyAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (pl
     unfold compileArm64Full
     rw [body_phases N]; rfl
   { sim := fun s _ host _ => emptySim (H := host.call) (base := s.base) (sp := s.fb + 192#64) (ra := s.ra) (fb := s.fb) F R wf planWf host.wf he
+    units := fun _ _ _ _ _ => rfl
     accepts := fun _ _ _ _ _ _ hs e => ⟨_, rfl, hs, e.call.sp, hi ▸ e.at', e.call⟩
     loads := fun _ _ _ _ _ _ ⟨_, _, _, _, hat, _⟩ => by unfold codeLoaded; rw [hi]; exact hat.1
     observes := fun _ _ host _ _ _ _ h => observed_reads host.ctx h }

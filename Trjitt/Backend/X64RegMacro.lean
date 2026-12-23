@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64SymSelect
 import Trjitt.Backend.X64SymWide
 import Trjitt.Ir.OperandWf
@@ -20,17 +21,6 @@ open Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit Trjitt.Backend.X64Proofs
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep Trjitt.Backend.X64Rel Trjitt.Backend.X64SliceSim
 open Trjitt.Backend.X64OpSim Trjitt.Backend.X64OpSimMacro Trjitt.Backend.X64RunKit Trjitt.Backend.X64SymRun
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
-
-/-- What the code of a macro asks of its constants. -/
-def constOk (k : MacroKind) (a0 a1 : UInt32) : Bool := match k with
-  | .rot64Imm => decide (1 ≤ a0.toNat) && decide (a0.toNat < 64)
-  | .rot32Imm => decide (1 ≤ a0.toNat) && decide (a0.toNat < 32)
-  | .sextShift64 => a0 == 8 || a0 == 16 || a0 == 32
-  | .ubfx64 => decide (a0.toNat < 64) && (decide (0 < a1.toNat) && decide (a1.toNat < 64))
-  | .shiftAdd64 => decide (a0.toNat < 64)
-  | .constUdiv64 | .constUdiv32 => a1 != 0
-  | .pubkeyEqBranch | .winLoadPair64 | .winStorePair64 => false
-  | _ => true
 
 /-- A macro that computes in registers. -/
 inductive Ok : IrOpView → Prop
@@ -93,6 +83,9 @@ theorem holds_set {vm : VmState} {G0 G : Gprs} {d : Fin 10} {v : UInt64} (hsz : 
     have := fin10_lt10 j; omega
   · rw [hk j e, H j, vmState_getReg_setReg_ne _ _ _ _ (fun h => e ((by decide : ∀ i j : Fin 10, (i.val.toUInt8 : UInt8) = j.val.toUInt8 → i = j) _ _ h))]
 
+theorem scr_a {q : X64Reg} : ScrA q → Scratch q := .inl
+theorem scr_p {c : Bool} {q : X64Reg} : ScrP c q → Scratch q := fun h => h.imp id fun h => .inr h.1
+
 /-- The run of a macro's code: the registers of `vmR`, and the change of the outcome on the meter. -/
 def Runs (prof : Profile) (vm vmR : VmState) (k : MacroKind) (ct ca r0 r1 r2 r3 : UInt8) (a0 a1 : UInt32) (t : Bool) : Prop :=
   ∀ (b : CodeBuf) (G0 : Gprs), Holds vm G0 → ∃ G Φ, Sym prof (vm.getReg 10) G0 b (emitX64MacroStraightLine b k ct ca r0 r1 r2 r3 a0 a1).1 G Φ ∧ Holds vmR G ∧
@@ -106,12 +99,12 @@ theorem Runs.of_pays {t : Bool} (hsz : 11 ≤ vm.regs.size) (h : Pays prof vm (f
   obtain ⟨G, Φ, S, h1, h2, h3⟩ := h b G0 H
   exact ⟨G, Φ, S, holds_set hsz H h1 fun j hj => h2 _ (host_inj hj) (X64Proofs.hostReg_ne_x64Cu j) (host_scratch j), h3⟩
 
-theorem Runs.of_writes (hc : decodeMacroCu ca ≤ decodeMacroCu ct) (hsz : 11 ≤ vm.regs.size)
-    (h : Writes prof vm (fun b => (emitX64MacroStraightLine b k ct ca d.val.toUInt8 r1 r2 r3 a0 a1).1) d v) :
+theorem Runs.of_writes {T : X64Reg → Prop} (hT : ∀ q, T q → Scratch q) (hc : decodeMacroCu ca ≤ decodeMacroCu ct) (hsz : 11 ≤ vm.regs.size)
+    (h : Writes T prof vm (fun b => (emitX64MacroStraightLine b k ct ca d.val.toUInt8 r1 r2 r3 a0 a1).1) d v) :
     Runs prof vm (vm.setReg d.val.toUInt8 v) k ct ca d.val.toUInt8 r1 r2 r3 a0 a1 true := fun b G0 H => by
   obtain ⟨G, Φ, S, h1, h2⟩ := h b G0 H
-  refine ⟨G, Φ, S, holds_set hsz H h1 fun j hj => h2 _ (host_inj hj) (host_scratch j), ?_⟩
-  rw [h2 _ (Ne.symm (X64Proofs.hostReg_ne_x64Cu d)) cu_scratch, show change ct ca true = 0 by unfold change; simp only [↓reduceIte]; omega]
+  refine ⟨G, Φ, S, holds_set hsz H h1 fun j hj => h2 _ (host_inj hj) (fun h => host_scratch j (hT _ h)), ?_⟩
+  rw [h2 _ (Ne.symm (X64Proofs.hostReg_ne_x64Cu d)) (fun h => cu_scratch (hT _ h)), show change ct ca true = 0 by unfold change; simp only [↓reduceIte]; omega]
   exact (BitVec.add_zero _).symm
 
 theorem Runs.of_two {hi : Fin 10} {w : UInt64} {t : Bool} (hne : d ≠ hi) (hsz : 11 ≤ vm.regs.size)
@@ -154,30 +147,30 @@ theorem macro_guest (prof : Profile) {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UIn
   cases k <;> simp only [macroOperandOk, constOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, bne_iff_ne, ne_eq, Bool.false_eq_true] at h1 h2
   case rot64Imm =>
     obtain ⟨d, rfl⟩ := fin_of h1.1.1
-    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes h1.2 hsz (writes_rot64 prof st.vm ct ca d (lt_of h1.1.2) r2 r3 a0 a1 h2.1 h2.2))
+    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes (fun _ => scr_a) h1.2 hsz (writes_rot64 prof st.vm ct ca d (lt_of h1.1.2) r2 r3 a0 a1 h2.1 h2.2))
   case rot32Imm =>
     obtain ⟨d, rfl⟩ := fin_of h1.1.1
-    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes h1.2 hsz (writes_rot32 prof st.vm ct ca d (lt_of h1.1.2) r2 r3 a0 a1 h2.1 h2.2))
+    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes (fun _ => scr_a) h1.2 hsz (writes_rot32 prof st.vm ct ca d (lt_of h1.1.2) r2 r3 a0 a1 h2.1 h2.2))
   case sextShift64 =>
     obtain ⟨d, rfl⟩ := fin_of h1.1.1
-    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes h1.2 hsz (writes_sext prof st.vm ct ca d (lt_of h1.1.2) r2 r3 a0 a1 (or_assoc.mp h2)))
+    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes (fun _ => scr_a) h1.2 hsz (writes_sext prof st.vm ct ca d (lt_of h1.1.2) r2 r3 a0 a1 (or_assoc.mp h2)))
   case ubfx64 =>
     obtain ⟨d, rfl⟩ := fin_of h1.1.1
-    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes h1.2 hsz (writes_ubfx prof st.vm ct ca d (lt_of h1.1.2) r2 r3 a0 a1 h2.1 h2.2.1 h2.2.2))
+    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes (fun _ => scr_a) h1.2 hsz (writes_ubfx prof st.vm ct ca d (lt_of h1.1.2) r2 r3 a0 a1 h2.1 h2.2.1 h2.2.2))
   case leaImm64 =>
     obtain ⟨d, rfl⟩ := fin_of h1.1.1
-    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes h1.2 hsz (writes_lea prof st.vm ct ca d (lt_of h1.1.2) r2 r3 a0 a1))
+    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes (fun _ => scr_a) h1.2 hsz (writes_lea prof st.vm ct ca d (lt_of h1.1.2) r2 r3 a0 a1))
   case zextShift64 =>
     obtain ⟨d, rfl⟩ := fin_of h1.1.1.1
     have W := writes_zext prof st.vm ct ca d (lt_of h1.1.1.2) r2 r3 a0 a1 (or_assoc.mp h1.2)
-    rcases h1.2 with (h | h) | h <;> subst h <;> exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes h1.1.2 hsz W)
+    rcases h1.2 with (h | h) | h <;> subst h <;> exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes (fun _ => scr_a) h1.1.2 hsz W)
   case shiftAdd64 =>
     obtain ⟨d, rfl⟩ := fin_of h1.1.1.1
-    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes h1.2 hsz (writes_shiftAdd prof st.vm ct ca d (lt_of h1.1.1.2) r3 a0 a1 (lt_of h1.1.2) h2))
+    exact one rfl (hstep.trans rfl) (fun _ => rfl) (.of_writes (fun _ => scr_a) h1.2 hsz (writes_shiftAdd prof st.vm ct ca d (lt_of h1.1.1.2) r3 a0 a1 (lt_of h1.1.2) h2))
   case constUdiv64 =>
     obtain ⟨d, rfl⟩ := fin_of h1.1
     have W := writes_udiv64 prof st.vm ct ca d r2 r3 a0 a1 r1 h2
-    refine one (f := fun i => st.vm.pc + i) rfl ?_ (fun _ => rfl) (.of_writes h1.2 hsz W)
+    refine one (f := fun i => st.vm.pc + i) rfl ?_ (fun _ => rfl) (.of_writes (fun _ => scr_p) h1.2 hsz W)
     have hz : (divisor64 a0 a1 == 0) = false := beq_eq_false_iff_ne.mpr (divisor64_ne h2)
     rw [hstep]
     unfold divisor64 at hz ⊢
@@ -186,7 +179,7 @@ theorem macro_guest (prof : Profile) {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UIn
   case constUdiv32 =>
     obtain ⟨d, rfl⟩ := fin_of h1.1
     have W := writes_udiv32 prof st.vm ct ca d r2 r3 a0 a1 r1 h2
-    refine one (f := fun i => st.vm.pc + i) rfl ?_ (fun _ => rfl) (.of_writes h1.2 hsz W)
+    refine one (f := fun i => st.vm.pc + i) rfl ?_ (fun _ => rfl) (.of_writes (fun _ => scr_p) h1.2 hsz W)
     have hz : (a1 == 0) = false := beq_eq_false_iff_ne.mpr h2
     rw [hstep]
     simp only [stepOpView, stepMacroOp, hz, Bool.false_eq_true, ↓reduceIte]

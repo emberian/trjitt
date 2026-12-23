@@ -7,7 +7,7 @@ The whole-run theorem of `Arm64WholeSim`, applied to programs compiled by the pr
 
 - `compileArm64_multiblock_loop_frame_e2e_sound`: multi-block backward-branching `sBPF v3` loop
      accumulating `5 + 4 + 3 + 2 + 1 = 15` through live `xFrameTop` host stack loads/stores,
-     compiled via production `CAbiExports.verifyAndCompilePacked` (`compileArm64`) and simulated
+     compiled via `imageOf compileArm64` and simulated
      for five iterations by kernel reduction of the machine trace.
 - `compileArm64_internal_call_calleeSave_e2e_sound`: multi-block `callImm` + 64B callee-pop
      stack frame push + `BL` + callee clobber of `r6 := 999` + `helperCalleeRet` restoration of
@@ -40,7 +40,7 @@ open Trjitt.Backend.Arm64MacroProofs
 open Trjitt.Backend.Arm64MemCallProofs
 open Trjitt.Backend.TargetCfgSim
 open Trjitt.EndToEnd
-open Trjitt.CAbiExports
+open Trjitt.Ir
 
 /-! ## 1. End-to-End Multi-Block Backward Loop + Stack Frame Load/Store (`Arm64CfgSim`) -/
 
@@ -114,11 +114,8 @@ theorem entryWithStack_context (buf : ByteArray) :
 theorem loop_supported_and_multiblock :
     SupportedArm64Ir loopIr = true ∧
     1 < loopPlan.blocks.size ∧
-    verifyAndCompilePacked .v3 (.forVersion .v3) loopText 0 1 = .ok loopBytes := by
-  refine ⟨by decide +kernel, by decide +kernel, ?_⟩
-  unfold verifyAndCompilePacked verifyAndCompilePackedWithPreset FastFrontend.verifyAndLiftPacked
-  rw [loop_accepted]
-  rfl
+    imageOf compileArm64 .full .v3 (.forVersion .v3) loopText 0 = .ok loopBytes := by
+  exact ⟨by decide +kernel, by decide +kernel, imageOf_of_verified loop_accepted⟩
 
 /-- Compute total native steps to reach `r .PC s = 0x80000#64` (caller return address). -/
 def stepsToReturn (fuel : Nat) (s : ArmState) : Nat :=
@@ -166,14 +163,14 @@ theorem loop_sbpf_and_arm64_exec :
 /-- **Multi-Block Backward-Loop + Live `xFrameTop` Memory Whole-Program `compileArm64` E2E Soundness:**
     Certifies end-to-end that `loopText` (multiple basic blocks, 5 loop iterations,
     and live `[r10 - 8]` stack frame stores/loads at host `0x60ff8#64`) compiles via
-    `CAbiExports.verifyAndCompilePacked` (`compileArm64`), satisfies `SupportedArm64Ir` and
+    `imageOf compileArm64`, satisfies `SupportedArm64Ir` and
     `CanonicalPlanWf`, and executes on `arm64HostMachine` (`stepi_arm64_ext`) to `haltRel .ok`
     returning `r0 = 15`, remaining `cu = 64`, and persisted stack word `[0x60ff8] = 15`. -/
 theorem compileArm64_multiblock_loop_frame_e2e_sound :
     let irOpt := loopIr
     let plan := loopPlan
     verifyProgramWithConfig .v3 loopText 0 (.forVersion .v3) = .ok loopProg ∧
-    verifyAndCompilePacked .v3 (.forVersion .v3) loopText 0 1 = .ok (compileArm64 irOpt plan).code ∧
+    imageOf compileArm64 .full .v3 (.forVersion .v3) loopText 0 = .ok (compileArm64 irOpt plan).code ∧
     SupportedArm64Ir irOpt = true ∧
     1 < plan.blocks.size ∧
     CanonicalPlanWf packedSemantics irOpt plan ∧
@@ -298,14 +295,14 @@ theorem call_sbpf_and_arm64_exec :
   decide +kernel
 
 /-- **Multi-Block Internal-Call (`callImm` + `BL` + `helperCalleeRet`) End-to-End `compileArm64` Theorem:**
-    Certifies that production `CAbiExports.verifyAndCompilePacked` (`compileArm64`) compiles the
+    Certifies that `imageOf compileArm64` compiles the
     multi-block internal-call program (`hasInternalCalls = true`), pushes the 64B callee-pop stack
     frame, executes the callee (which overwrites `r6 := 999`), pops and restores `r6 = 77` via
     `helperCalleeRet`, and returns cleanly to `0x80000#64` with `SP = 0x40000#64`, `r0 = 102`,
     `r6 = 77`, and `cu = 90`. -/
 theorem compileArm64_internal_call_calleeSave_e2e_sound :
     verifyProgramWithConfig .v3 callText 0 (.forVersion .v3) = .ok callProg ∧
-    verifyAndCompilePacked .v3 (.forVersion .v3) callText 0 1 = .ok callBytes ∧
+    imageOf compileArm64 .full .v3 (.forVersion .v3) callText 0 = .ok callBytes ∧
     SupportedArm64Ir callIr = true ∧
     callPlan.hasInternalCalls = true ∧
     CanonicalPlanWf packedSemantics callIr callPlan ∧
@@ -323,9 +320,7 @@ theorem compileArm64_internal_call_calleeSave_e2e_sound :
   obtain ⟨hsz, hpos, hhasCalls, hsup, hr0, hr6, hcu, hhalt⟩ := call_sbpf_and_arm64_exec
   have hsbpf := call_sbpf_run
   have hopt := call_packed_run
-  have hcomp : verifyAndCompilePacked .v3 (.forVersion .v3) callText 0 1 = .ok callBytes := by
-    unfold verifyAndCompilePacked verifyAndCompilePackedWithPreset FastFrontend.verifyAndLiftPacked
-    rw [call_accepted]; rfl
+  have hcomp : imageOf compileArm64 .full .v3 (.forVersion .v3) callText 0 = .ok callBytes := imageOf_of_verified call_accepted
   have hwf0 := verifyProgramWithConfig_liftWithRaw_wf .v3 callText 0 (.forVersion .v3) callProg call_accepted
   have hwfOpt : PackedIrWf callIr := cabiOptPass.wf _ hwf0
   have hcanon : CanonicalPlanWf packedSemantics callIr callPlan := by

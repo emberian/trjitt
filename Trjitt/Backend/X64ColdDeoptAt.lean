@@ -37,6 +37,65 @@ include h
 abbrev deoptAt (ir : PackedIrProg) (plan : MachPlan) (l : List ColdDeoptTask) : EmitState :=
   l.foldl (fun s t => deoptNext ir (drvInp plan) t s) (sHot ir (drvInp plan))
 
+/-- **A label bound in front of the state `S` of the cold phase is final**, unless a task behind `S` binds it or a stub waits for it. -/
+theorem late_label {l : List ColdDeoptTask} {S : EmitState}
+    (eD : sDeopt ir (drvInp plan) = l.foldl (fun s t => deoptNext ir (drvInp plan) t s) S) (hsk : S.targets.skip = 0) {i : Nat}
+    (hB : fixedIds ir (drvInp plan) ≤ i) (hi : i < S.targetOffs.size) (hl : ∀ b ∈ l, i ∉ taskIds b) (hp : ¬ StubId S i) :
+    i < (sFault ir (drvInp plan)).targetOffs.size ∧ (sFault ir (drvInp plan)).targetOffs[i]! = S.targetOffs[i]! := by
+  have hSm : Small (sDeopt ir (drvInp plan)) := small_ooc h (Nat.zero_le _)
+  have w2 : Tidy S (sDeopt ir (drvInp plan)) := by rw [eD]; exact tidy_foldl _ (fun t a => tidy_tail ir _ a t) _ _
+  -- the tasks behind it
+  have k1 : ∀ (l : List ColdDeoptTask) (s : EmitState), (∀ b ∈ l, i ∉ taskIds b) →
+      (l.foldl (fun s t => deoptNext ir (drvInp plan) t s) s).targetOffs.size < 2 ^ 32 → s.targets.skip = 0 →
+      i < s.targetOffs.size → (l.foldl (fun s t => deoptNext ir (drvInp plan) t s) s).targetOffs[i]! = s.targetOffs[i]! := by
+    intro l; induction l with
+    | nil => exact fun s _ _ _ _ => rfl
+    | cons b l ih =>
+      intro s hb hS hs his
+      have L := leaves_deoptNext ir (drvInp plan) b s
+      have z : (deoptNext ir (drvInp plan) b s).targetOffs.size ≤
+          (l.foldl (fun s t => deoptNext ir (drvInp plan) t s) (deoptNext ir (drvInp plan) b s)).targetOffs.size :=
+        (tidy_foldl _ (fun t a => tidy_tail ir _ a t) l _).size
+      rw [List.foldl_cons] at hS ⊢
+      rw [ih _ (fun c hc => hb c (List.mem_cons_of_mem _ hc)) hS (by rw [L.targets]; exact hs) (Nat.lt_of_lt_of_le his L.size)]
+      exact L.keep (Nat.lt_of_le_of_lt z hS) hs i his (hb b List.mem_cons_self)
+  have e1 : (sDeopt ir (drvInp plan)).targetOffs[i]! = S.targetOffs[i]! := by
+    rw [eD, k1 l _ hl (by rw [← eD]; exact hSm.1) hsk hi]
+  have hskS : (sDeopt ir (drvInp plan)).targets.skip = 0 := by rw [w2.targets]; exact hsk
+  have iS : i < (sDeopt ir (drvInp plan)).targetOffs.size := Nat.lt_of_lt_of_le hi w2.size
+  -- the descriptors
+  have k2 : ∀ j, j ≤ plan.coldOocDescs.size → (sOoc ir (drvInp plan) j).targetOffs[i]! = S.targetOffs[i]! ∧
+      i < (sOoc ir (drvInp plan) j).targetOffs.size ∧ (sOoc ir (drvInp plan) j).targets.skip = 0 := by
+    intro j; induction j with
+    | zero => exact fun _ => ⟨e1, iS, hskS⟩
+    | succ j ih =>
+      intro hj
+      obtain ⟨x1, x2, x3⟩ := ih (by omega)
+      have L := leaves_desc ir (drvInp plan).info (sOoc ir (drvInp plan) j) (drvInp plan).info.coldOocDescs[j]! (oocId ir (drvInp plan) j)
+      have hSj := small_ooc h (i := j + 1) hj
+      refine ⟨?_, Nat.lt_of_lt_of_le x2 L.size, by have := L.targets; exact (congrArg (·.skip) this).trans x3⟩
+      rw [← x1]
+      refine L.keep hSj.1 x3 i x2 fun hx => ?_
+      rw [List.mem_singleton, oocId_toNat ir _ (fixedIds_lt h) hj] at hx
+      have hj' : j < plan.coldOocDescs.size := hj
+      have eB : fixedIds ir (drvInp plan) = ir.numSlots + 20 + plan.coldOocDescs.size := rfl
+      omega
+  obtain ⟨x1, x2, x3⟩ := k2 _ (Nat.le_refl _)
+  obtain ⟨m1, m2⟩ := mid_tasks ir (drvInp plan) (sOoc ir (drvInp plan) plan.coldOocDescs.size)
+  have m1' : (sMid ir (drvInp plan)).1.targetOffs = (sOoc ir (drvInp plan) plan.coldOocDescs.size).targetOffs := m1
+  have iM : i < (sMid ir (drvInp plan)).1.targetOffs.size := by rw [m1']; exact x2
+  -- no stub waits for it
+  have hno : ¬ StubId (sMid ir (drvInp plan)).1 i := fun hx => by
+    have hx := (m2 i).mp hx
+    have t2 := w2.trans (tidy_ooc ir (drvInp plan) (sDeopt ir (drvInp plan)) plan.coldOocDescs.size)
+    rcases t2.stubs (small_ooc h (Nat.le_refl _)).1 hsk i hx with hy | hy
+    · exact hp hy
+    · omega
+  have hF : (sMid ir (drvInp plan)).1.targetOffs.size ≤ (sFault ir (drvInp plan)).targetOffs.size := by
+    have w := restW ir (drvInp plan)
+    rw [m1']; exact w.size
+  exact ⟨Nat.lt_of_lt_of_le iM hF, by rw [stubs_keep h hB iM hno, m1', x1]⟩
+
 /-- **The code of a deopt slice in the image.** `d` is any task of an ordinary slice; `l1` are the tasks in front of it. -/
 theorem compiled_deopt {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
     (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) (ho : d.loopOoc = none) :
@@ -112,61 +171,14 @@ theorem compiled_deopt {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
     have pr := T.pair
     rw [hl] at pr
     have pr2 := (List.pairwise_cons.mp (List.pairwise_append.mp pr).2.1).1
-    -- the tasks behind it
-    have k1 : ∀ (l : List ColdDeoptTask) (s : EmitState), (∀ b ∈ l, i ∉ taskIds b) →
-        (l.foldl (fun s t => deoptNext ir (drvInp plan) t s) s).targetOffs.size < 2 ^ 32 → s.targets.skip = 0 →
-        i < s.targetOffs.size → (l.foldl (fun s t => deoptNext ir (drvInp plan) t s) s).targetOffs[i]! = s.targetOffs[i]! := by
-      intro l; induction l with
-      | nil => exact fun s _ _ _ _ => rfl
-      | cons b l ih =>
-        intro s hb hS hs his
-        have L := leaves_deoptNext ir (drvInp plan) b s
-        have z : (deoptNext ir (drvInp plan) b s).targetOffs.size ≤
-            (l.foldl (fun s t => deoptNext ir (drvInp plan) t s) (deoptNext ir (drvInp plan) b s)).targetOffs.size :=
-          (tidy_foldl _ (fun t a => tidy_tail ir _ a t) l _).size
-        rw [List.foldl_cons] at hS ⊢
-        rw [ih _ (fun c hc => hb c (List.mem_cons_of_mem _ hc)) hS (by rw [L.targets]; exact hs) (Nat.lt_of_lt_of_le his L.size)]
-        exact L.keep (Nat.lt_of_le_of_lt z hS) hs i his (hb b List.mem_cons_self)
-    have e1 : (sDeopt ir (drvInp plan)).targetOffs[i]! = v := by
-      rw [eD, k1 l2 _ (fun b hb hx => pr2 b hb i hi hx) (by rw [← eD]; exact hSm.1) hskD iD, hv]
-    have hskS : (sDeopt ir (drvInp plan)).targets.skip = 0 := by rw [w2.targets]; exact hskD
-    have iS : i < (sDeopt ir (drvInp plan)).targetOffs.size := Nat.lt_of_lt_of_le iD w2.size
-    -- the descriptors
-    have k2 : ∀ j, j ≤ plan.coldOocDescs.size → (sOoc ir (drvInp plan) j).targetOffs[i]! = v ∧ i < (sOoc ir (drvInp plan) j).targetOffs.size ∧
-        (sOoc ir (drvInp plan) j).targets.skip = 0 := by
-      intro j; induction j with
-      | zero => exact fun _ => ⟨e1, iS, hskS⟩
-      | succ j ih =>
-        intro hj
-        obtain ⟨x1, x2, x3⟩ := ih (by omega)
-        have L := leaves_desc ir (drvInp plan).info (sOoc ir (drvInp plan) j) (drvInp plan).info.coldOocDescs[j]! (oocId ir (drvInp plan) j)
-        have hSj := small_ooc h (i := j + 1) hj
-        refine ⟨?_, Nat.lt_of_lt_of_le x2 L.size, by have := L.targets; exact (congrArg (·.skip) this).trans x3⟩
-        rw [← x1]
-        refine L.keep hSj.1 x3 i x2 fun hx => ?_
-        rw [List.mem_singleton, oocId_toNat ir _ (fixedIds_lt h) hj] at hx
-        have hj' : j < plan.coldOocDescs.size := hj
-        have eB : fixedIds ir (drvInp plan) = ir.numSlots + 20 + plan.coldOocDescs.size := rfl
-        omega
-    obtain ⟨x1, x2, x3⟩ := k2 _ (Nat.le_refl _)
-    obtain ⟨m1, m2⟩ := mid_tasks ir (drvInp plan) (sOoc ir (drvInp plan) plan.coldOocDescs.size)
-    have m1' : (sMid ir (drvInp plan)).1.targetOffs = (sOoc ir (drvInp plan) plan.coldOocDescs.size).targetOffs := m1
-    have iM : i < (sMid ir (drvInp plan)).1.targetOffs.size := by rw [m1']; exact x2
-    -- no stub waits for it
-    have hno : ¬ StubId (sMid ir (drvInp plan)).1 i := fun hx => by
-      have hx := (m2 i).mp hx
-      have t1 : Tidy (sHot ir (drvInp plan)) (sDeopt ir (drvInp plan)) := by
-        unfold sDeopt deoptPhase
-        rw [← Array.foldl_toList]
-        exact tidy_foldl _ (fun t a => tidy_tail ir _ a t) _ _
-      have t2 := t1.trans (tidy_ooc ir (drvInp plan) (sDeopt ir (drvInp plan)) plan.coldOocDescs.size)
-      rcases t2.stubs (small_ooc h (Nat.le_refl _)).1 hskH i hx with hy | hy
+    obtain ⟨x1, x2⟩ := late_label h eD hskD hB iD (fun b hb hx => pr2 b hb i hi hx) (fun hx => by
+      have t1 : Tidy (sHot ir (drvInp plan)) (deoptNext ir (drvInp plan) d u) := by
+        rw [← hU]
+        exact (tidy_foldl _ (fun t a => tidy_tail ir _ a t) _ _).trans (tidy_tail ir _ d _)
+      rcases t1.stubs hSd.1 hskH i hx with hy | hy
       · exact T.stub d hd i hi hy
-      · omega
-    have hF : (sMid ir (drvInp plan)).1.targetOffs.size ≤ (sFault ir (drvInp plan)).targetOffs.size := by
-      have w := restW ir (drvInp plan)
-      rw [m1']; exact w.size
-    exact ⟨hB, Nat.lt_of_lt_of_le iM hF, by rw [stubs_keep h hB iM hno, m1', x1]⟩
+      · omega)
+    exact ⟨hB, x1, x2.trans hv⟩
   -- what the task binds
   have L0 := leaves_tail [] ir (drvInp plan) d ((deoptHead d u).markTargetHere d.targetId)
   have eN := deoptNext_split ir (drvInp plan) d u ho
@@ -237,6 +249,34 @@ theorem deopt_walk_small {l1 l2 : List ColdDeoptTask} (hl : (sHot ir (drvInp pla
       exact (grew_deoptNext ir _ b s).trans (ih _)
   exact Nat.lt_of_le_of_lt (g l2 _).le hSm.2
 
+/-- **A label a task allocates for itself** lands where the task binds it: `x` is the state it is bound in. -/
+theorem task_label {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask} (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2)
+    (ho : d.loopOoc = none) {x : EmitState} {id : UInt32} (L : Leaves [] (x.markTargetHere id) (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)))
+    (W : Grew x.cb (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)).cb) (hnew : (deoptAt ir plan l1).targetOffs.size ≤ id.toNat)
+    (hid : id.toNat < x.targetOffs.size) (hsk : x.targets.skip = 0) (hw : CodeBufFixupsWf x.cb)
+    (hp : ¬ StubId (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) id.toNat) :
+    LabelAt ir plan id.toNat x.cb (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)).cb := by
+  obtain ⟨-, -, -, w2, -, -, -, hSd⟩ := compiled_deopt h hl ho
+  have gH : Good (fixedIds ir (drvInp plan)) (sHot ir (drvInp plan)) := good_hot h (Nat.le_refl _)
+  have T : Tame (sHot ir (drvInp plan)) := tame_hot ir (drvInp plan) _ (small_hot h (Nat.le_refl _)).1
+  have hu : (sHot ir (drvInp plan)).targetOffs.size ≤ (deoptAt ir plan l1).targetOffs.size :=
+    (tidy_foldl _ (fun t a => tidy_tail ir _ a t) l1 _).size
+  have hB : fixedIds ir (drvInp plan) ≤ id.toNat := Nat.le_trans gH.base (Nat.le_trans hu hnew)
+  have eD : sDeopt ir (drvInp plan) = l2.foldl (fun s t => deoptNext ir (drvInp plan) t s)
+      (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) := by
+    unfold sDeopt deoptPhase; rw [← Array.foldl_toList, hl, List.foldl_append, List.foldl_cons]
+  have hskm : (x.markTargetHere id).targets.skip = 0 := by rw [markTargetHere_targets]; exact hsk
+  obtain ⟨x1, x2⟩ := late_label h eD (by rw [L.targets]; exact hskm) hB (by have := L.size; rw [mark_size] at this; omega) (fun b hb hx => by
+    have := T.lt _ (.inr ⟨b, Array.mem_toList_iff.mp (by rw [hl]; exact List.mem_append_right _ (List.mem_cons_of_mem _ hb)), hx⟩)
+    omega) hp
+  have gF : Grew (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)).cb (sFault ir (drvInp plan)).cb :=
+    w2.cb.trans ((oocW ir (drvInp plan) 0 plan.coldOocDescs.size).cb |> fun g => by
+      rw [Nat.zero_add] at g; exact g.trans (restW ir (drvInp plan)).cb)
+  exact label_front h hw W gF x1 (by unfold fixedIds at hB; omega) (dyn_not_tail hB)
+    (by rw [x2, L.keep hSd.1 hskm _ (by rw [mark_size]; exact hid) List.not_mem_nil, mark_get hsk hid])
+
+#trjitt_verify_axioms late_label
+#trjitt_verify_axioms task_label
 #trjitt_verify_axioms compiled_deopt
 
 end Compiled

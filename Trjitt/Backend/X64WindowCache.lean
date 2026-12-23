@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.ColdPath
 import Trjitt.Ir.FrameBounds
@@ -36,12 +37,6 @@ theorem slot_beyond {p : PackedIrProg} (hw : PackedIrWf p) {k : Nat} (h : p.numS
     dsimp only
     rw [ite_eq_right (by have := hw.slotsSize; omega)]
   unfold PackedIrProg.getSlot; rw [hr]; decide +kernel
-
-/-- `Windowless`. -/
-def windowlessB (p : PackedIrProg) : Bool :=
-  (List.range p.numSlots).all fun q => match p.getSlot q with
-    | .checkedWindow .. => false
-    | _ => true
 
 theorem windowlessB_sound {p : PackedIrProg} (hw : PackedIrWf p) (h : windowlessB p = true) : Windowless p := fun q ws wr b o n e => by
   by_cases hq : q < p.numSlots

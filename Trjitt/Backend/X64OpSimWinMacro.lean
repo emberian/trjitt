@@ -710,7 +710,8 @@ theorem sim_pubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UIn
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hfund : (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) : Nat) ≤ st.vm.cu.toInt)
-    (hbmax : bmax < 2 ^ 30)
+    (hbmax : bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)) +
+      max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) < 2 ^ 31)
     (hrel : X64Boundary ms.1 st (bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT)
       (Ir.decodeMacroCu cuA)) + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
@@ -739,7 +740,6 @@ theorem sim_pubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UIn
   have hmA := Nat.le_max_right (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)
   generalize hmx : max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) = mx at *
   generalize hex : bmax - min bmax (cuB + mx) = ex at *
-  have hexlt : ex < 2 ^ 30 := by omega
   -- the guest
   obtain ⟨x, lx, gx, mx'⟩ := win_words32 (cfg := ir.cfg) hA hV hI.mapped hg sA
     (off := offA.toInt - 8) (by omega)

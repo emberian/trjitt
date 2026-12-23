@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64LiftedText
 import Trjitt.Backend.X64EmptyEntry
 
@@ -18,9 +19,6 @@ open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.TargetCfgSim Trjitt.Ba
 open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ProgramWitness Trjitt.Backend.X64ColdBroke
 open Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64AdequacyBundle Trjitt.Backend.X64EmptyEntry
 open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64OpSimCall Trjitt.Backend.X64EntryLive
-
-/-- The plan of the production compiler. -/
-abbrev planOf (ir : PackedIrProg) : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 
 /-! ## Entry at an empty slot, on the hosts that exist -/
 

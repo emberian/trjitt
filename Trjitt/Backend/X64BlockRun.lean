@@ -135,6 +135,8 @@ theorem sliceOp_block {fast : Bool} {F : Nat} {ir : PackedIrProg} {env : SliceEn
       | imm32 op d imm hp => cases op <;> first | exact hp.elim | rfl
       | lddw => rfl
       | endian => rfl
+      | udiv64 q d imm _ => cases q <;> rfl
+      | udiv32 q d imm _ => cases q <;> rfl
     | div h _ =>
       cases h with
       | reg64 sg q d src => cases sg <;> cases q <;> rfl

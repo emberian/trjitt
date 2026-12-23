@@ -10,7 +10,7 @@ by a hash map the kernel cannot evaluate. The kernel's check of `reloc` takes ab
 
 namespace Trjitt.Backend.Arm64ProgramWitness
 
-open Trjitt.Sbpf Trjitt.Ir Trjitt.CAbiExports
+open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation
 
 namespace Calls

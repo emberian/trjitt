@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.Arm64DivHost
 
 /-!
@@ -394,11 +395,6 @@ theorem guest_imm64 {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrSta
     cases sg
     · cases q <;> rfl
     · rfl
-
-/-- A slot that divides. -/
-def divSlot : IrOpView → Bool
-  | .alu64Imm aop _ _ | .alu64Reg aop _ _ | .alu32Imm aop _ _ | .alu32Reg aop _ _ => !trapFree aop
-  | _ => false
 
 /-- The slot divides signed, so it has an overflow stub as well. -/
 def signedSlot : IrOpView → Bool

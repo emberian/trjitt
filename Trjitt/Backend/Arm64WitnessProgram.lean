@@ -1,5 +1,5 @@
 import Trjitt.Backend.Arm64DriverTables
-import Trjitt.CAbiExports
+import Trjitt.Backend.TextImage
 import Trjitt.Ir.TargetIrWfPasses
 
 /-!
@@ -12,7 +12,7 @@ branch of it was truncated. `Arm64WitnessCalls` has a program with calls.
 
 namespace Trjitt.Backend.Arm64ProgramWitness
 
-open Trjitt.Sbpf Trjitt.Ir Trjitt.CAbiExports
+open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation
 
 /-- What the verifier returns for an accepted text. -/

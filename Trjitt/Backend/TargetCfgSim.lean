@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.IndexedWinGuard
 import Trjitt.Backend.WindowEdges
 import Trjitt.Backend.LoopSuperblock
@@ -62,9 +63,6 @@ open Trjitt.Emit.X64Encoder
 /-! ## Part 1: Linear Disjoint Fixup-Array Patching Algebra -/
 
 section DisjointFixups
-
-/-- Canonical 4-byte fixup record stored in `CodeBuf.fixups`: `(patchByteOff, targetId, kind)`. -/
-abbrev Fixup := UInt32 × UInt32 × UInt8
 
 /-- Byte interval `[off, off + len)` is disjoint from the 4-byte fixup slot `[patchPos, patchPos + 4)`. -/
 def FixupSlotDisjoint (off len patchPos : Nat) : Prop :=

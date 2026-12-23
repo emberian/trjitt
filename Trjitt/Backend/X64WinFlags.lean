@@ -101,6 +101,9 @@ instance flags_stubFor {s : EmitState} (t : EmitState) (key : SharedStub) [h : F
 
 instance flags_run {s : EmitState} (t : EmitState) (ir : PackedIrProg) (sp ep c : Nat) [h : Flags s t] :
     Flags s (t.appendColdRun ir sp ep c).1 := by
+  unfold EmitState.appendColdRun
+  split
+  case isFalse => exact h
   rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact h.same rfl rfl
 
 instance flags_push {s : EmitState} (t : EmitState) (d : ColdDeoptTask) [h : Flags s t] : Flags s (t.pushColdDeopt d) := by

@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.Arm64OpSimMacro
 
 /-!
@@ -36,13 +37,6 @@ open Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.Arm64IsaLemmas (sbpfGpr xCu xTmp1 xTmp2 sbpfGpr_ne_31 sbpfGpr_ne_xTmp1 sbpfGpr_ne_xTmp2 sbpfGpr_ne_xCu sbpfGpr_inj)
 
 /-! ## 1. The operations -/
-
-/-- The selecting macros. A price of 16 is encoded as 0, which the words that settle the price do not read. -/
-def condSlot : IrOpView → Bool
-  | .macroOp .csel64 _ cT cA _ _ _ _ a0 _ => cT != 0 && cA != 0 && decide (((a0 >>> 16) &&& 0xFF).toUInt8.toNat < 11)
-  | .macroOp .boolCset64 _ cT cA _ _ r2 _ _ _ => cT != 0 && cA != 0 && decide (r2.toNat < 11)
-  | .macroOp .satSub64 _ cT cA _ _ _ _ _ _ | .macroOp .uMin64 _ cT cA _ _ _ _ _ _ | .macroOp .uMax64 _ cT cA _ _ _ _ _ _ => cT != 0 && cA != 0
-  | _ => false
 
 theorem condSlot_meta {op : IrOpView} (h : condSlot op = true) : opSlotStride op = op.slotSpan ∧ op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu := by
   cases op <;> simp only [condSlot, Bool.false_eq_true] at h

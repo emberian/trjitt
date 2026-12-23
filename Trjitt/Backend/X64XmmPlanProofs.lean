@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64XmmProofs
 import Trjitt.Backend.LoopSuperblockProofs
 import Trjitt.Backend.MachPlanSliceProofs
@@ -79,7 +80,6 @@ theorem forward_eq (p : Plan) (blk : MachBlock) (si pc : Nat) (f : Frame) :
     split
     · split <;> rfl
     · rfl
-
 
 def markStep (events : Array Event) (mask : UInt16) (p : Plan) (i : Nat) : Plan :=
   p.set! events[i]!.pc
@@ -448,16 +448,6 @@ theorem request_frame (s : State) (pc : Nat) (g : WindowGuardPlan) (second : Boo
     · rfl
 
 /-! ## 4. Frame mirrors: what the planner scans between a store and a forwarded load -/
-
-/-- The operations a mirror of the 8-byte slot `r10 + off` survives in `X64Xmm.block`. -/
-def keptOp (off : Int16) (op : IrOpView) : Bool :=
-  LoopSuperblock.written op &&& IrOpView.regBit 10 == 0 &&
-  match op with
-  | .stx .. | .stImm .. | .callImm .. | .callReg .. | .callSyscall .. | .exit | .ja .. => false
-  | .fastWinStoreReg .. | .fastWinStoreImm .. | .macroOp .winStorePair64 .. => false
-  | .fastFrameStoreImm w off' _ => disjoint off' w ⟨off, 0, 0, 0⟩
-  | .fastFrameStoreReg w _ off' => disjoint off' w ⟨off, 0, 0, 0⟩
-  | _ => true
 
 /-- Whole operations from slot `a` to slot `b`, each one kept by a mirror of `r10 + off`. -/
 inductive KeptPath (ir : PackedIrProg) (off : Int16) : Nat → Nat → Prop

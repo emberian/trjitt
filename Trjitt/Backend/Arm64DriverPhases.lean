@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.Arm64Emit
 import Trjitt.Tactics.OpenPrivate
 
@@ -254,12 +255,6 @@ def guardAt (tbl : Nat) (deopt : UInt32) (t : SlotSt) (g : WindowGuardPlan) : Sl
     misses := t.misses.push { targetId := t.offs.size.toUInt32, deoptTarget := deopt, resumeAfterGuard := (t.offs.push 0).size.toUInt32, guard := g } }
 
 def guardNext (deopt : UInt32) (t : SlotSt) (g : WindowGuardPlan) : SlotSt := guardAt (if g.writable then arm64WrWinTblOff else arm64RoWinTblOff) deopt t g
-
-/-- The window checks in front of a slice. -/
-def guardsOf : SliceKind → List WindowGuardPlan
-  | .plain => []
-  | .guarded1 g => [g]
-  | .guarded2 g h => [g, h]
 
 /-- Slice `k` of block `bi` as the driver emits it: the first takes its checks from the edge plan. -/
 def sliceAt (bi k : Nat) : MachSlice :=

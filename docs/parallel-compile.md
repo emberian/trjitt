@@ -32,9 +32,16 @@ The single-program API remains the serial reference.
 
 For multiple images, `Trjitt.CAbiExports.compileBatch` runs the original ELF
 compiler in each task. The kernel theorem `compileBatch_ordered` identifies
-the entire result array with a serial map for every non-singleton batch.
+the entire result array with a serial map, for every batch and every number of
+threads.
 
-For a singleton, the compiler builds one plan and assigns contiguous hot
+For a singleton, the threads build the plan (`buildMachPlanWithWorkers_eq`) and
+one thread emits the hot code. The rest of this section describes the split
+emission that `Quick` and `Full` used until 23 December 2026 and `Compact`
+still uses. It was about as fast as the serial order, and it is not proved
+equal to it.
+
+The compiler builds one plan and assigns contiguous hot
 block ranges to tasks. The default is eight requested ranges with at least
 256 blocks per nominal range. Plans below 512 blocks use serial emission.
 A cut advances past a chain of shared guards. ARM64 retains island boundaries

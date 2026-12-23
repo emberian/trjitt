@@ -99,6 +99,9 @@ instance leaves_stubFor (t : EmitState) (key : SharedStub) [h : Leaves L s t] : 
   · rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact h.grow (.inr rfl) rfl
 
 instance leaves_run (t : EmitState) (ir : PackedIrProg) (sp ep c : Nat) [h : Leaves L s t] : Leaves L s (t.appendColdRun ir sp ep c).1 := by
+  unfold EmitState.appendColdRun
+  split
+  case isFalse => exact h
   rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact h.grow (.inl rfl) rfl
 
 instance leaves_ite {x y : EmitState} {c : Prop} [Decidable c] [h1 : Leaves L s x] [h2 : Leaves L s y] : Leaves L s (if c then x else y) := by
@@ -224,15 +227,12 @@ def deoptHead (t : ColdDeoptTask) (s : EmitState) : EmitState :=
 def deoptTail (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) : EmitState :=
   let sp := t.startPc.toNat
   let ep := t.endPc.toNat
-  let stop := linearDeoptEnd ir sp ep
-  let r := s.appendColdRun ir sp stop 0
+  let r := if linearDeoptEnd ir sp ep == ep then s.appendColdRun ir sp ep 0 else (s, 0, false)
   let s := if r.2.2 then
       let cost : UInt32 := if t.blockMaxCu.toNat ≥ t.cuConsumedBefore.toNat then
         UInt32.ofNat (t.blockMaxCu.toNat - t.cuConsumedBefore.toNat) else 0
-      let s := r.1.withCb fun b => emitColdTransfer (emitMov32ri b rax r.2.1) t.startPc cost
+      r.1.withCb fun b => emitColdTransfer (emitMov32ri b rax r.2.1) t.startPc cost
         (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore true
-      if stop < ep then emitX64Op ir inp.info s stop (ir.getSlot stop) t.blockMaxCu.toNat
-        (t.cuConsumedBefore.toNat + (stop - sp)) false false true else s
     else emitX64SliceBody ir inp.info r.1 sp ep t.blockMaxCu.toNat t.cuConsumedBefore.toNat false false true
   (repairReplay s (X64Xmm.hint (drvXmm ir inp) sp)).withCb fun b => emitJmpRelaxFixup b t.rejoinTgt
 

@@ -74,6 +74,12 @@ theorem steps_forked (cmp : CodeBuf → CodeBuf) (hg : ∀ b, Grew b (cmp b)) (c
 
 end Instances
 
+/-- The meter balance at a rung. -/
+theorem rung_zero {x : Int64} {i : Nat} (h : x.toInt = i) (hi : i < 2 ^ 31) : x.toBitVec - BitVec.ofNat 64 i = (0 : Int64).toBitVec := by
+  have e : x.toBitVec = BitVec.ofNat 64 i := BitVec.eq_of_toInt_eq (by
+    rw [BitVec.toInt_ofNat']; exact Eq.trans h (Int.bmod_eq_of_le (by omega) (by omega)).symm)
+  rw [e, BitVec.sub_self]; rfl
+
 section Sim
 variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {sys : SyscallHandler}
   {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} {vm0 vmE : VmState} {j : Nat} {L : List Nat}
@@ -163,10 +169,10 @@ theorem id_at (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.si
 /-! ## The runs -/
 
 /-- **The door of a macro.** -/
-theorem enter_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q : Nat}
+theorem enter_run_vec (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q : Nat}
     (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (enter s q))
     (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧
       ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE j q 0 st mt.1) ∨
         (¬ st.vm.cu ≤ 0 ∧ Host arch a ir plan fast vmE (offAt ir plan (enter s q)) 0 st mt.1)) := by
   obtain ⟨s1, s2, s3⟩ := steps_enter (L := L) (B := fixedIds ir (drvInp plan)) s q
@@ -181,9 +187,9 @@ theorem enter_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDesc
   have hid := id_at X hj (id := (s.allocFaultStub q.toUInt32 0 .outOfCompute).2) (by rw [i1]; exact G.good.base) (by rw [i1]; omega)
   have ext := G'.ext
   rw [ecb] at ext
-  obtain ⟨k, mt, r1, r2⟩ := door_host (a := arch) (offs := (compileX64CodeBuf ir plan).2) (tid := (mkFixedTargets ir.numSlots).pcTable)
+  obtain ⟨k, mt, r1, rv, r2⟩ := door_host_vec (a := arch) (offs := (compileX64CodeBuf ir plan).2) (tid := (mkFixedTargets ir.numSlots).pcTable)
     (wf_compiled X.cov.fits) X.cov.fits.bytes G.good.wf hid ext C
-  refine ⟨k, mt, r1, ?_⟩
+  refine ⟨k, mt, r1, rv, ?_⟩
   by_cases h0 : st.vm.cu ≤ 0
   · rw [ite_eq_left h0] at r2
     refine .inl ⟨h0, s, ?_, r2⟩
@@ -192,11 +198,20 @@ theorem enter_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDesc
   · rw [ite_eq_right h0] at r2
     exact .inr ⟨h0, by unfold offAt; rw [ecb]; exact r2⟩
 
-/-- **One unit**: the guest is out of compute at `q`, or the host stands behind the debit. -/
-theorem tick_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q : Nat}
-    (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (tick s q))
+theorem enter_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q : Nat}
+    (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (enter s q))
     (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧
+      ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE j q 0 st mt.1) ∨
+        (¬ st.vm.cu ≤ 0 ∧ Host arch a ir plan fast vmE (offAt ir plan (enter s q)) 0 st mt.1)) :=
+  have ⟨k, mt, hs, _, C⟩ := enter_run_vec X hj w U C
+  ⟨k, mt, hs, C⟩
+
+/-- **One unit**: the guest is out of compute at `q`, or the host stands behind the debit. -/
+theorem tick_run_vec (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q : Nat}
+    (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (tick s q))
+    (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧
       ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE j q 0 st mt.1) ∨
         (¬ st.vm.cu ≤ 0 ∧ Host arch a ir plan fast vmE (offAt ir plan (tick s q)) 1 st mt.1)) := by
   have et : tick s q = (enter s q).withCb fun b => pay b 1 := by
@@ -204,16 +219,25 @@ theorem tick_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs
   rw [et] at U ⊢
   have s3 : ∀ B, Walk B (enter s q) ((enter s q).withCb fun b => pay b 1) := fun B => inferInstance
   have U1 := U.back (s := enter s q) inferInstance inferInstance (s3 _)
-  obtain ⟨k, mt, r1, r2⟩ := enter_run X hj w U1 C
+  obtain ⟨k, mt, r1, rv, r2⟩ := enter_run_vec X hj w U1 C
   rcases r2 with r2 | ⟨h0, r2⟩
-  · exact ⟨k, mt, r1, .inl r2⟩
+  · exact ⟨k, mt, r1, rv, .inl r2⟩
   have w1 := w.trans (steps_enter (L := L) s q).2.2
   have G := site_of X hj w1 U1
   have ext := (site_of X hj (w1.trans (s3 _)) U).ext
   rw [X64LayoutProofs.withCb_cb] at ext
-  obtain ⟨k2, m2, t1, t2⟩ := pay_host (a := arch) (n := 1) (offs := (compileX64CodeBuf ir plan).2) (tid := (mkFixedTargets ir.numSlots).pcTable)
+  obtain ⟨k2, m2, t1, tv, t2⟩ := pay_host_vec (a := arch) (n := 1) (offs := (compileX64CodeBuf ir plan).2) (tid := (mkFixedTargets ir.numSlots).pcTable)
     (wf_compiled X.cov.fits) G.good.wf (by decide) ext r2
-  exact ⟨_, m2, r1.trans t1, .inr ⟨h0, by unfold offAt; rw [X64LayoutProofs.withCb_cb]; exact t2⟩⟩
+  exact ⟨_, m2, r1.trans t1, tv.trans rv, .inr ⟨h0, by unfold offAt; rw [X64LayoutProofs.withCb_cb]; exact t2⟩⟩
+
+theorem tick_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q : Nat}
+    (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (tick s q))
+    (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧
+      ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE j q 0 st mt.1) ∨
+        (¬ st.vm.cu ≤ 0 ∧ Host arch a ir plan fast vmE (offAt ir plan (tick s q)) 1 st mt.1)) :=
+  have ⟨k, mt, hs, _, C⟩ := tick_run_vec X hj w U C
+  ⟨k, mt, hs, C⟩
 
 /-- **One rung**, with `k` units or more left. -/
 theorem rung_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q k : Nat} (hk : k < 2 ^ 31)

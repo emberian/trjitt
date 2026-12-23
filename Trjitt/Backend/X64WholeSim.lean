@@ -20,7 +20,7 @@ open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.SlotSimSpec
 open Trjitt.Backend.X64Emit Trjitt.Backend.X64Adequacy
-open Trjitt.EndToEnd Trjitt.CAbiExports
+open Trjitt.EndToEnd
 
 /-- What the C caller reads after the native code returns, against a guest result. -/
 structure Observed (abi : X64Abi) (code : ExitCode) (vm : VmState) (s : ZellicX86.State) : Prop where

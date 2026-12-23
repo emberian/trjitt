@@ -1382,6 +1382,75 @@ theorem emitX64Op_alu32Reg_trap {ir : PackedIrProg} {plan : MachPlan} {tk : Emit
       emitX64Alu32RegToBuf ir.version b aop dst src (stubZero tk) (stubOvf tk) w0 w1 := by
   cases aop <;> first | exact absurd trivial ht | rfl
 
+/-- **Unsigned division by an immediate other than zero**: a multiply plan, which cannot trap. -/
+theorem udivImm_slot (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
+    {ptid zero ovf : UInt32} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {imm : Int32}
+    (w32 q w0 w1 : Bool)
+    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hop : ir.getSlot st.vm.pc = if w32 then .alu32Imm (divOp false q) d.val.toUInt8 imm
+      else .alu64Imm (divOp false q) d.val.toUInt8 imm) (h0 : imm ≠ 0)
+    (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
+    {out : CodeBuf}
+    (hout : out = if w32 then
+        emitX64Alu32ImmToBuf ir.version b (divOp false q) d.val.toUInt8 imm zero ovf w0 w1
+      else emitX64Alu64ImmToBuf ir.version b (divOp false q) d.val.toUInt8 imm zero ovf w0 w1)
+    (ext : X64Ext out cb)
+    (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
+      (x64RemapOff cb offs b.bytes.size) ms.1) :
+    SlotStep a (WinsKept a.profile.feat true true w0 w1) base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms n (st.vm.pc + 1)
+      (x64RemapOff cb offs out.bytes.size) := by
+  obtain ⟨-, -, -, f3, f4⟩ := aluImmToBuf_div ir.version b w32 false q d imm zero ovf w0 w1
+  rw [← hout] at f3 f4
+  obtain ⟨n1, n2, n3, n4⟩ := imm_neg1 imm
+  have weak : ∀ c0 c1 : Bool, ∀ st s st' t, QuietWins a.profile.feat c0 c1 w0 w1 st s st' t →
+      WinsKept a.profile.feat true true w0 w1 st s st' t :=
+    fun _ _ _ _ _ _ h => h.kept.mono (fun _ => rfl) (fun _ => rfl)
+  have hz64 : (sext32To64 imm == 0) = false := by rw [n3]; exact beq_eq_false_iff_ne.mpr h0
+  have hz32 : (imm.toUInt32 == 0) = false := by rw [n4]; exact beq_eq_false_iff_ne.mpr h0
+  cases w32
+  · have hd0 : (if ir.version.enablePqr then zext32 (sext32To64 imm) else sext32To64 imm) ≠
+        0 := by
+      split
+      · intro h
+        have h1 := congrArg UInt64.toUInt32 h
+        have h2 : (zext32 (sext32To64 imm)).toUInt32 = imm.toUInt32 := by
+          rw [← sext32_toUInt32]
+          apply UInt32.eq_of_toBitVec_eq
+          rw [UInt64.toBitVec_toUInt32, zext32_toBitVec, bv32_rt, UInt64.toBitVec_toUInt32]
+        rw [h2] at h1
+        exact beq_eq_false_iff_ne.mp hz32 h1
+      · exact beq_eq_false_iff_ne.mp hz64
+    obtain ⟨pl, hpl⟩ := chooseUdiv64Magic_isSome _ hd0
+    have hf := f3 rfl h0 rfl pl hpl
+    rw [hf] at ext ⊢
+    refine SlotStep.weaken (weak _ _) (constDiv_slot a base (plan64Clob pl) w0 w1 _
+      (Or.inl ⟨q, _, pl, chooseUdiv64Magic_valid _ pl hpl, rfl, rfl, rfl, rfl⟩)
+      (guest_alu64Imm hcu hpc hcold hop ?_) hrel hw wf ext hat)
+    have hb := beq_eq_false_iff_ne.mpr hd0
+    cases q
+    · show (if (if (true && ir.version.enablePqr) = true then zext32 (sext32To64 imm)
+        else sext32To64 imm) == 0 then none else some (_ % (if (true && ir.version.enablePqr) =
+          true then zext32 (sext32To64 imm) else sext32To64 imm))) = _
+      simp only [Bool.true_and, hb, Bool.false_eq_true, ↓reduceIte]
+    · show (if (if (true && ir.version.enablePqr) = true then zext32 (sext32To64 imm)
+        else sext32To64 imm) == 0 then none else some (_ / (if (true && ir.version.enablePqr) =
+          true then zext32 (sext32To64 imm) else sext32To64 imm))) = _
+      simp only [Bool.true_and, hb, Bool.false_eq_true, ↓reduceIte]
+  · obtain ⟨pl, hpl⟩ := chooseUdiv32Magic_isSome _ (beq_eq_false_iff_ne.mp hz32)
+    have hf := f4 rfl h0 rfl pl hpl
+    rw [hf] at ext ⊢
+    refine SlotStep.weaken (weak _ _) (constDiv_slot a base (plan32Clob pl) w0 w1 _
+      (Or.inr ⟨q, _, pl, chooseUdiv32Magic_valid _ pl hpl, rfl, rfl, rfl, rfl⟩)
+      (guest_alu32Imm hcu hpc hcold hop ?_) hrel hw wf ext hat)
+    cases q
+    · show evalAlu32 ir.version .mod true _ _ = _
+      rw [eval32_mod, sext32_toUInt32, hz32]
+      rfl
+    · show evalAlu32 ir.version .div true _ _ = _
+      rw [eval32_div, sext32_toUInt32, hz32]
+      rfl
+
 /-- **Signed and 32-bit division by an immediate, and 64-bit unsigned**: every value of the
     immediate, at the emitter's own buffer. -/
 theorem divImm_outcome (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
@@ -1438,50 +1507,7 @@ theorem divImm_outcome (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Arra
   · have hz64 : (sext32To64 imm == 0) = false := by rw [n3]; exact beq_eq_false_iff_ne.mpr h0
     have hz32 : (imm.toUInt32 == 0) = false := by rw [n4]; exact beq_eq_false_iff_ne.mpr h0
     cases sg
-    · -- a multiply plan
-      left
-      cases w32
-      · have hd0 : (if ir.version.enablePqr then zext32 (sext32To64 imm) else sext32To64 imm) ≠
-            0 := by
-          split
-          · intro h
-            have h1 := congrArg UInt64.toUInt32 h
-            have h2 : (zext32 (sext32To64 imm)).toUInt32 = imm.toUInt32 := by
-              rw [← sext32_toUInt32]
-              apply UInt32.eq_of_toBitVec_eq
-              rw [UInt64.toBitVec_toUInt32, zext32_toBitVec, bv32_rt, UInt64.toBitVec_toUInt32]
-            rw [h2] at h1
-            exact beq_eq_false_iff_ne.mp hz32 h1
-          · exact beq_eq_false_iff_ne.mp hz64
-        obtain ⟨pl, hpl⟩ := chooseUdiv64Magic_isSome _ hd0
-        have hf := f3 rfl h0 rfl pl hpl
-        rw [hf] at ext ⊢
-        refine SlotStep.weaken (weak _ _) (constDiv_slot a base (plan64Clob pl) w0 w1 _
-          (Or.inl ⟨q, _, pl, chooseUdiv64Magic_valid _ pl hpl, rfl, rfl, rfl, rfl⟩)
-          (guest_alu64Imm hcu hpc hcold hop ?_) hrel hw wf ext hat)
-        have hb := beq_eq_false_iff_ne.mpr hd0
-        cases q
-        · show (if (if (true && ir.version.enablePqr) = true then zext32 (sext32To64 imm)
-            else sext32To64 imm) == 0 then none else some (_ % (if (true && ir.version.enablePqr) =
-              true then zext32 (sext32To64 imm) else sext32To64 imm))) = _
-          simp only [Bool.true_and, hb, Bool.false_eq_true, ↓reduceIte]
-        · show (if (if (true && ir.version.enablePqr) = true then zext32 (sext32To64 imm)
-            else sext32To64 imm) == 0 then none else some (_ / (if (true && ir.version.enablePqr) =
-              true then zext32 (sext32To64 imm) else sext32To64 imm))) = _
-          simp only [Bool.true_and, hb, Bool.false_eq_true, ↓reduceIte]
-      · obtain ⟨pl, hpl⟩ := chooseUdiv32Magic_isSome _ (beq_eq_false_iff_ne.mp hz32)
-        have hf := f4 rfl h0 rfl pl hpl
-        rw [hf] at ext ⊢
-        refine SlotStep.weaken (weak _ _) (constDiv_slot a base (plan32Clob pl) w0 w1 _
-          (Or.inr ⟨q, _, pl, chooseUdiv32Magic_valid _ pl hpl, rfl, rfl, rfl, rfl⟩)
-          (guest_alu32Imm hcu hpc hcold hop ?_) hrel hw wf ext hat)
-        cases q
-        · show evalAlu32 ir.version .mod true _ _ = _
-          rw [eval32_mod, sext32_toUInt32, hz32]
-          rfl
-        · show evalAlu32 ir.version .div true _ _ = _
-          rw [eval32_div, sext32_toUInt32, hz32]
-          rfl
+    · exact .inl (udivImm_slot a base w32 q w0 w1 hcu hpc hcold hop h0 hrel hw wf hout ext hat)
     · have hg := DivGuest.imm (sys := sys) (sg := true) (by simp) hcu hpc hcold hop
       by_cases h1 : imm = -1
       · -- the overflow guard
@@ -1570,6 +1596,7 @@ theorem div_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array
 #trjitt_verify_axioms divImm_slot
 #trjitt_verify_axioms constDiv_slot
 #trjitt_verify_axioms aluImmToBuf_div
+#trjitt_verify_axioms udivImm_slot
 #trjitt_verify_axioms divImm_outcome
 #trjitt_verify_axioms div_emitX64Op
 

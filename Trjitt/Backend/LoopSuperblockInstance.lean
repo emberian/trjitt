@@ -1,4 +1,4 @@
-import Trjitt.CAbiExports
+import Trjitt.Backend.TextImage
 import Trjitt.Backend.WindowEdges
 import Trjitt.Backend.LoopSuperblockProofs
 
@@ -8,7 +8,7 @@ import Trjitt.Backend.LoopSuperblockProofs
 
 namespace Trjitt.Backend.LoopSuperblock.Instance
 
-open Trjitt.Ir Trjitt.Sbpf Trjitt.CAbiExports
+open Trjitt.Ir Trjitt.Sbpf
 
 /-- `r1 := 10; do { r0 += r1; r1 += -1 } while (r1 != 0); exit`.
     The loop is the block `[1, 4)`. -/

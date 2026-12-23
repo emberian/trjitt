@@ -1,5 +1,7 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64CertFlow
 import Trjitt.Backend.X64ColdMacro
+import Trjitt.Backend.X64ColdTakes
 
 /-!
 # A block with window slices, as a chain
@@ -61,10 +63,6 @@ theorem body_at {s : EmitState} (w : Walk (fixedIds ir (drvInp plan)) (blockS0 i
     exact ((hot_ok ir (drvInp plan) i).body id hid (w1.small (small_mark (w.small hS)))).mono (Nat.le_trans w1.size hz)
   · cases hid
 
-/-- The kind slice `sl` of block `i` is emitted with. -/
-def slKind (sl : MachSlice) : SliceKind :=
-  if sl.startPc == ((drvInp plan).block i).startPc then kindAt ir (drvInp plan) i else sl.kind
-
 /-- Slice `sl` of block `i`, emitted from `s`. -/
 def emitSl (s : EmitState) (sl : MachSlice) : EmitState :=
   if sl.startPc == ((drvInp plan).block i).startPc then
@@ -108,17 +106,6 @@ structure LoneOk (sl : MachSlice) (g : WindowGuardPlan) : Prop where
   certs : ∀ c ∈ certsAt ir plan (sl.startPc.toNat + 1), g.writable = false ∧ c.keptBy (ir.getSlot sl.startPc.toNat) = true ∧
     c ∈ behindGuards (hintAt ir plan sl.startPc.toNat) [g] (certsAt ir plan sl.startPc.toNat) ∧ 7 ≤ c.reg.toNat
 
-/-- The guards of a slice kind. -/
-def guardsOf : SliceKind → List WindowGuardPlan
-  | .plain => []
-  | .guarded1 g => [g]
-  | .guarded2 g h => [g, h]
-
-/-- Whether the emitter keeps the window of guard `g` in a vector register over the slice `sl`. -/
-def spills (sl : MachSlice) (g : WindowGuardPlan) : Bool :=
-  g.clobbersHostReg || (if g.winSlot == 0 then (sliceClobbersWinRegs ir sl.startPc.toNat sl.endPc.toNat).1
-    else (sliceClobbersWinRegs ir sl.startPc.toNat sl.endPc.toNat).2)
-
 /-- **A slice that hands its checks to the next block.** It ends in front of the conditional branch that ends its block. The guards `gs`
     outlive it, and cover those of the first slice of the next block, which keeps no window in a vector register. -/
 structure EdgeOk (sl : MachSlice) (gs : List WindowGuardPlan) : Prop where
@@ -146,9 +133,6 @@ def guardStop (g1 : Option WindowGuardPlan) (sl : MachSlice) : Nat :=
 def bodyMark (s : EmitState) : Option UInt32 → EmitState
   | none => s
   | some id => s.markTargetHere id
-
-/-- The guards of a slice. -/
-abbrev guardPair (g0 : WindowGuardPlan) (g1 : Option WindowGuardPlan) : List WindowGuardPlan := g0 :: g1.toList
 
 /-- The state the guards are emitted from: the replay label and the rejoin label are allocated. -/
 abbrev armed (s : EmitState) : EmitState := s.allocTarget.1.allocTarget.1
@@ -223,12 +207,8 @@ end Parts
 def innerCerts (sl : MachSlice) (gs : List WindowGuardPlan) (q : Nat) : List Cert :=
   if q = sl.startPc.toNat then behindGuards (hintAt ir plan sl.startPc.toNat) gs (certsAt ir plan q) else certsAt ir plan q
 
-/-- **A guarded slice.** Its guards `g0` and `g1` serve the slots up to `guardStop`. -/
-structure GuardOk (fast : Bool) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Option WindowGuardPlan) : Prop where
-  /-- What it needs to hand its checks to the next block. -/
-  edge   : slRoute ir plan i sl ≠ none → EdgeOk ir plan i sl (guardPair g0 g1)
-  /-- A slice another block jumps into behind its guards counts on no vector register there. -/
-  bare   : slBody ir plan i sl ≠ none → innerCerts ir plan sl (guardPair g0 g1) sl.startPc.toNat = []
+/-- **The guards of a slice**: each probes its window or takes the pointer from a vector register a certificate speaks for. -/
+structure HeadOk (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Option WindowGuardPlan) : Prop where
   kind   : slKind ir plan i sl = match g1 with
     | none => .guarded1 g0
     | some g => .guarded2 g0 g
@@ -243,17 +223,24 @@ structure GuardOk (fast : Bool) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Op
     (hintAt ir plan sl.startPc.toNat).save0.toNat < 16) ∧ ∃ g ∈ guardPair g0 g1, g.winSlot = 0
   save1  : (hintAt ir plan sl.startPc.toNat).save1 = 0 ∨ (7 ≤ (hintAt ir plan sl.startPc.toNat).save1.toNat ∧
     (hintAt ir plan sl.startPc.toNat).save1.toNat < 16) ∧ ∃ g ∈ guardPair g0 g1, g.winSlot = 1
-  /-- A slice of one access and a plain rest pays one unit for the access. -/
-  head   : g1 = none → headOnly ir plan i sl = true →
-    (ir.getSlot sl.startPc.toNat).maxCu = 1
   apart  : (hintAt ir plan sl.startPc.toNat).save0 = 0 ∨
     (hintAt ir plan sl.startPc.toNat).save0 ≠ (hintAt ir plan sl.startPc.toNat).save1
-  /-- It is not emitted as a lone access. -/
-  notFit : g1 = none → slBody ir plan i sl = none → slRoute ir plan i sl = none → (hintAt ir plan sl.startPc.toNat).first.xmm = 0 → guardStop ir plan i g1 sl = sl.startPc.toNat + 1 →
-    X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g0 = false
   slot   : ∀ g ∈ guardPair g0 g1, g.winSlot = 0 ∨ g.winSlot = 1
   base   : ∀ g ∈ guardPair g0 g1, g.baseReg.toNat < 11
   span   : ∀ g ∈ guardPair g0 g1, 0 < g.span.toNat ∧ g.span.toNat < 2 ^ 31
+
+/-- **A guarded slice.** Its guards `g0` and `g1` serve the slots up to `guardStop`. -/
+structure GuardOk (fast : Bool) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Option WindowGuardPlan) : Prop extends HeadOk ir plan i sl g0 g1 where
+  /-- What it needs to hand its checks to the next block. -/
+  edge   : slRoute ir plan i sl ≠ none → EdgeOk ir plan i sl (guardPair g0 g1)
+  /-- A slice another block jumps into behind its guards counts on no vector register there. -/
+  bare   : slBody ir plan i sl ≠ none → innerCerts ir plan sl (guardPair g0 g1) sl.startPc.toNat = []
+  /-- A slice of one access and a plain rest pays one unit for the access. -/
+  head   : g1 = none → headOnly ir plan i sl = true →
+    (ir.getSlot sl.startPc.toNat).maxCu = 1
+  /-- It is not emitted as a lone access. -/
+  notFit : g1 = none → slBody ir plan i sl = none → slRoute ir plan i sl = none → (hintAt ir plan sl.startPc.toNat).first.xmm = 0 → guardStop ir plan i g1 sl = sl.startPc.toNat + 1 →
+    X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g0 = false
   lt     : sl.startPc.toNat < guardStop ir plan i g1 sl
   le     : guardStop ir plan i g1 sl ≤ sl.endPc.toNat
   lands  : Strides ir sl.startPc.toNat (guardStop ir plan i g1 sl)
@@ -277,10 +264,30 @@ structure GuardOk (fast : Bool) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Op
     FrameGuest.frameFits ir.cfg.stackFrameSize .b8 f.off = true
   /-- Its replay, when a check fails: the shared stepper takes the slice, or the emitter wrote an unguarded copy of it. -/
   linear : linearDeoptEnd ir sl.startPc.toNat (guardStop ir plan i g1 sl) = guardStop ir plan i g1 sl
-  replay : (((ColdOp.ColdPool.init 0).appendRun ir sl.startPc.toNat (guardStop ir plan i g1 sl) 0).2 = true ∧
+  replay : (X64ColdBroke.runTakes ir sl.startPc.toNat (guardStop ir plan i g1 sl) 0 = true ∧
       ∀ q, sl.startPc.toNat ≤ q → q < guardStop ir plan i g1 sl → X64ColdMacro.MacroIn ir (guardStop ir plan i g1 sl) q) ∨
-    (((ColdOp.ColdPool.init 0).appendRun ir sl.startPc.toNat (guardStop ir plan i g1 sl) 0).2 = false ∧
+    (X64ColdBroke.runTakes ir sl.startPc.toNat (guardStop ir plan i g1 sl) 0 = false ∧
       ∀ q, Strides ir sl.startPc.toNat q → q < guardStop ir plan i g1 sl → Pairless (ir.getSlot q) ∨ ∃ i t, X64ColdMacro.PairAt ir q i t)
+
+/-- **A pubkey comparison behind the checks of its two keys.** It is all of its slice, and nothing jumps in behind the checks or hands them on.
+    When a check fails its replay is the comparison again, with a check of its own at each load. -/
+structure PubkeyOk (fast : Bool) (sl : MachSlice) (g0 g1 : WindowGuardPlan) : Prop extends HeadOk ir plan i sl g0 (some g1) where
+  body   : slBody ir plan i sl = none
+  route  : slRoute ir plan i sl = none
+  op     : ∃ r2 r3 a0 a1, ir.getSlot sl.startPc.toNat = .macroOp .pubkeyEqBranch 16 0 0 g0.winSlot g1.winSlot r2 r3 a0 a1 ∧
+    (∃ ws t off d, ir.getSlot (sl.startPc.toNat + 3) = .fastWinLoad ws .b8 t g0.baseReg off d ∧
+      g0.minOff.toInt + ((a0 &&& 0xFFFF).toNat : Int) + 8 = off.toInt) ∧
+    (∃ ws t off d, ir.getSlot (sl.startPc.toNat + 1) = .fastWinLoad ws .b8 t g1.baseReg off d ∧
+      g1.minOff.toInt + ((a0 >>> 16).toNat : Int) = off.toInt) ∧
+    (a0 &&& 0xFFFF).toNat + 32 ≤ g0.span.toNat ∧ (a0 >>> 16).toNat + 32 ≤ g1.span.toNat
+  stop   : sl.endPc.toNat = sl.startPc.toNat + 16
+  last   : sl.endPc.toNat = ((drvInp plan).block i).endPc.toNat
+  /-- The semantics looks at no cached window. -/
+  bare   : Trjitt.Backend.X64ColdMacro.Windowless ir
+  /-- No certificate crosses it. -/
+  certs  : certsAt ir plan sl.endPc.toNat = []
+  repair : ∀ f ∈ (hintAt ir plan sl.startPc.toNat).repair, fast = true ∧ f.xmm.toNat < 16 ∧
+    FrameGuest.frameFits ir.cfg.stackFrameSize .b8 f.off = true
 
 /-- **A window item of block `i`**: what is emitted from `s` in front of slot `pc` with `cu` units of the block's debit used,
     up to the state, slot and use behind it. -/
@@ -293,6 +300,9 @@ inductive WinItem (fast : Bool) : EmitState → Nat → Nat → EmitState → Na
   | guarded (s : EmitState) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Option WindowGuardPlan) (h : GuardOk ir plan i fast sl g0 g1) :
       WinItem fast s sl.startPc.toNat sl.cuConsumedBefore.toNat (guardOut ir plan i s sl g0 g1) (guardStop ir plan i g1 sl)
         (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl))
+  | pubkey (s : EmitState) (sl : MachSlice) (g0 g1 : WindowGuardPlan) (h : PubkeyOk ir plan i fast sl g0 g1) :
+      WinItem fast s sl.startPc.toNat sl.cuConsumedBefore.toNat (guardOut ir plan i s sl g0 (some g1)) sl.endPc.toNat
+        (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat)
   | mirror (s : EmitState) (pc cu : Nat)
       (h : MirrorOp fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (certsAt ir plan pc) pc (ir.getSlot pc))
       (hp : Passes (drvXmm ir (drvInp plan)) pc (ir.getSlot pc) (certsAt ir plan pc) (certsAt ir plan (pc + 1))) :
@@ -359,6 +369,7 @@ theorem WinItem.from (h : WinItem ir plan i fast s pc cu s' pc' cu')
     (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) : Walk (fixedIds ir (drvInp plan)) s s' := by
   cases h with
   | guarded sl g0 g1 h => exact walk_guardOut w sl g0 g1
+  | pubkey sl g0 g1 h => exact walk_guardOut w sl g0 (some g1)
   | _ => infer_instance
 
 /-- Both kinds of slot of a guarded slice are ordinary to the guest. -/
@@ -394,6 +405,14 @@ theorem WinItem.span (h : WinItem ir plan i fast s pc cu s' pc' cu') :
     obtain ⟨q, h1, h2, h3⟩ := last_of h.lands h.lt
     exact ⟨h.lt, by omega, h.lands, ⟨q, h1, h2, h3, (slice_plain (h.ops q h1 h2)).elim fun _ h => h.meta.2.2⟩,
       fun q hq hlt => (slice_plain (h.ops q hq hlt)).elim fun _ h => h.meta.1⟩
+  | pubkey sl g0 g1 h =>
+    obtain ⟨_, _, _, _, e, -⟩ := h.op
+    have hst := h.stop
+    have e1 : (ir.getSlot sl.startPc.toNat).slotStride = 16 := by rw [e]; rfl
+    refine ⟨by omega, by omega, .step (by rw [e1, hst]; exact .refl _), ⟨_, .refl _, by omega, by rw [e1]; exact hst, by rw [e]; trivial⟩, fun q hq hlt => ?_⟩
+    cases hq with
+    | refl => rw [e]; rfl
+    | step hq => have := hq.le; rw [e1] at this; omega
   | mirror =>
     rename_i h hp
     obtain ⟨m1, m2, -, m4⟩ := h.meta
@@ -480,6 +499,7 @@ inductive SliceOk (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (fast : Bool) 
       (hq : ∀ q, Strides ir (sl.startPc.toNat + 1) q → q < sl.endPc.toNat → Simple ir plan fast Q q)
   | guarded (g0 : WindowGuardPlan) (g1 : Option WindowGuardPlan) (h : GuardOk ir plan i fast sl g0 g1)
       (hq : ∀ q, Strides ir (guardStop ir plan i g1 sl) q → q < sl.endPc.toNat → Simple ir plan fast Q q)
+  | pubkey (g0 g1 : WindowGuardPlan) (h : PubkeyOk ir plan i fast sl g0 g1)
 
 /-- The slices `l` follow one another from slot `pc` with `cu` units used to the end of the block. -/
 inductive SlicesOk (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (fast : Bool) (Q : Nat → IrOpView → Prop) :
@@ -534,6 +554,33 @@ theorem body_chain {e : Nat} (hn : e ≤ ir.numSlots) (hE : e ≤ ((drvInp plan)
       rw [go_done ir _ _ _ _ _ _ (Nat.le_refl _), blockCuSum_of_ge ir (Nat.le_refl _)]
       exact .nil _ _ _
 
+/-- A slice with two guards is its guards and what they serve. -/
+theorem emitSl_two {sl : MachSlice} {g0 g : WindowGuardPlan} (h : HeadOk ir plan i sl g0 (some g)) (s : EmitState) :
+    emitSl ir plan i s sl = guardOut ir plan i s sl g0 (some g) := by
+  have hsl := h.slot g0 List.mem_cons_self
+  rw [emitSl_eq ir plan i, h.kind]
+  have hd := h.differ g rfl
+  have hsl' := h.slot g (List.mem_cons_of_mem _ List.mem_cons_self)
+  have est : guardStop ir plan i (some g) sl = sl.endPc.toNat := rfl
+  have e1 : spillsOf ir plan i sl g0 (some g) = ((g0.winSlot == 0 && spills ir sl g0) || (g.winSlot == 0 && spills ir sl g),
+      (g0.winSlot == 1 && spills ir sl g0) || (g.winSlot == 1 && spills ir sl g)) := rfl
+  have es : spillOf (spillsOf ir plan i sl g0 (some g)).1 (spillsOf ir plan i sl g0 (some g)).2 g0 = spills ir sl g0 ∧
+      spillOf (spillsOf ir plan i sl g0 (some g)).1 (spillsOf ir plan i sl g0 (some g)).2 g = spills ir sl g := by
+    rw [e1]
+    generalize spills ir sl g0 = n0
+    generalize spills ir sl g = n1
+    rcases hsl with e | e <;> rcases hsl' with e' | e' <;> (try exact absurd (e.trans e'.symm) hd) <;> simp only [spillOf, e, e'] <;>
+      cases n0 <;> cases n1 <;> exact ⟨rfl, rfl⟩
+  unfold guardOut edgePart bodyPart guardsPart replayOf firstPart firstOut secondOut
+  dsimp only
+  rw [es.1, es.2, est, e1]
+  generalize slBody ir plan i sl = B
+  generalize slRoute ir plan i sl = R
+  unfold emitX64Slice
+  dsimp only
+  rw [show sl.endPc.toNat.toUInt32 = sl.endPc from UInt32.ofNat_toNat]
+  cases B <;> rfl
+
 /-- **The parts of a guarded slice**: its guards and what they serve, and a plain rest. -/
 theorem emitSl_guarded {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} (h : GuardOk ir plan i fast sl g0 g1)
     (s : EmitState) : emitSl ir plan i s sl = goE ir (loneEnv ir plan i sl.endPc.toNat) (guardStop ir plan i g1 sl)
@@ -547,28 +594,8 @@ theorem emitSl_guarded {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option Wind
   rw [emitSl_eq ir plan i, h.kind]
   cases g1 with
   | some g =>
-    have hd := h.differ g rfl
-    have hsl' := h.slot g (List.mem_cons_of_mem _ List.mem_cons_self)
-    have est : guardStop ir plan i (some g) sl = sl.endPc.toNat := rfl
-    rw [est, go_done ir _ _ _ _ _ _ (Nat.le_refl _)]
-    have e1 : spillsOf ir plan i sl g0 (some g) = ((g0.winSlot == 0 && spills ir sl g0) || (g.winSlot == 0 && spills ir sl g),
-        (g0.winSlot == 1 && spills ir sl g0) || (g.winSlot == 1 && spills ir sl g)) := rfl
-    have es : spillOf (spillsOf ir plan i sl g0 (some g)).1 (spillsOf ir plan i sl g0 (some g)).2 g0 = spills ir sl g0 ∧
-        spillOf (spillsOf ir plan i sl g0 (some g)).1 (spillsOf ir plan i sl g0 (some g)).2 g = spills ir sl g := by
-      rw [e1]
-      generalize spills ir sl g0 = n0
-      generalize spills ir sl g = n1
-      rcases hsl with e | e <;> rcases hsl' with e' | e' <;> (try exact absurd (e.trans e'.symm) hd) <;> simp only [spillOf, e, e'] <;>
-        cases n0 <;> cases n1 <;> exact ⟨rfl, rfl⟩
-    unfold guardOut edgePart bodyPart guardsPart replayOf firstPart firstOut secondOut
-    dsimp only
-    rw [es.1, es.2, est, e1]
-    generalize slBody ir plan i sl = B
-    generalize slRoute ir plan i sl = R
-    unfold emitX64Slice
-    dsimp only
-    rw [show sl.endPc.toNat.toUInt32 = sl.endPc from UInt32.ofNat_toNat]
-    cases B <;> rfl
+    rw [← h.kind, ← emitSl_eq ir plan i, show guardStop ir plan i (some g) sl = sl.endPc.toNat from rfl, go_done ir _ _ _ _ _ _ (Nat.le_refl _)]
+    exact emitSl_two h.toHeadOk s
   | none =>
     have hsgl : headOnly ir plan i sl = ((slRoute ir plan i sl).isNone && (slBody ir plan i sl).isNone &&
       (hintAt ir plan sl.startPc.toNat).repair.isEmpty && loneHead ir sl.startPc.toNat sl.endPc.toNat) := rfl
@@ -676,6 +703,9 @@ theorem slice_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     rw [emitSl_guarded h, blockCuSum_split hs h.lands h.le, ← Nat.add_assoc]
     exact .item (Nat.le_trans h.le hE) (.guarded s sl g0 g1 h) (body_chain (Nat.le_trans hE hn) hE (hG _) hmeta _ _ _ (Nat.lt_succ_self _)
       (h.lands.tail hs h.le) hq _)
+  | pubkey g0 g1 h =>
+    rw [emitSl_two h.toHeadOk]
+    exact .item hE (.pubkey s sl g0 g1 h) (.nil _ _ _)
   | lone g h hq =>
     obtain ⟨out, ho⟩ := h.op
     obtain ⟨m1, m2, m3, -⟩ := lone_meta ho
@@ -715,6 +745,26 @@ theorem slices_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
   | nil => exact fun s => .nil _ _ _
   | cons sl l h hlt hE hs _ ih => exact fun s => (slice_chain hn hG hmeta h hlt hE hs s).append (ih _)
 
+/-- **A block without slices is a chain of ordinary slots behind its debit**, and `blockTail` closes the block. -/
+theorem plain_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
+    (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
+    (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
+    (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
+    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
+      (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none)
+    (hs : ((drvInp plan).block i).slices.isEmpty = true) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
+    (hS : Strides ir ((drvInp plan).block i).startPc.toNat ((drvInp plan).block i).endPc.toNat)
+    (hC : blockCuSum ir ((drvInp plan).block i).startPc.toNat ((drvInp plan).block i).endPc.toNat = ((drvInp plan).block i).blockMaxCu.toNat)
+    (h : ∀ q, Strides ir ((drvInp plan).block i).startPc.toNat q → q < ((drvInp plan).block i).endPc.toNat → Simple ir plan fast Q q) :
+    ∃ e, Chain ir plan i fast Q (blockDebit ir plan i ooc) ((drvInp plan).block i).startPc.toNat 0 e
+        ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat ∧
+      (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e := by
+  have c := body_chain hn (Nat.le_refl _) (hG _) hmeta _ _ 0 (Nat.lt_succ_self _) hS h (blockDebit ir plan i ooc)
+  rw [Nat.zero_add, hC] at c
+  refine ⟨_, c, ?_⟩
+  rw [hot_door hord, hooc, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs hcost]
+  rfl
+
 /-- **The slices of a block are a chain behind its debit**, and `blockTail` closes the block. -/
 theorem block_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
@@ -748,6 +798,7 @@ end Layout
 #trjitt_verify_axioms Chain.walk
 #trjitt_verify_axioms Chain.done
 #trjitt_verify_axioms slice_chain
+#trjitt_verify_axioms plain_chain
 #trjitt_verify_axioms block_chain
 
 end Trjitt.Backend.X64BlockRun

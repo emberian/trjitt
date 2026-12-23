@@ -16,7 +16,7 @@ kernel cannot compute. `hot_eq` looks the one stub up with the map's laws, and l
 
 namespace Trjitt.Backend.X64WindowWitness
 
-open Trjitt.Sbpf Trjitt.Ir Trjitt.CAbiExports
+open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics.FrameSpec Trjitt.Emit.X64Encoder Trjitt.Backend.X64EmitOps Trjitt.Backend.X64CodeBuf
 open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.X64SliceSim Trjitt.Backend.TargetCfgSim
 open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64HostOracle Trjitt.Backend.X64OpSimCall
@@ -264,7 +264,7 @@ theorem tasks_eq (w1 w2 : Bool) (m : Std.HashMap SharedStub UInt32) :
 
 /-- `taskOk`, of what `taskKey` keeps. -/
 def keyOk (k : Nat × Nat × Bool) : Bool :=
-  k.2.2 && (linearDeoptEnd ir k.1 k.2.1 == k.2.1 && (coldTakes ir k.1 k.2.1 0 &&
+  k.2.2 && (linearDeoptEnd ir k.1 k.2.1 == k.2.1 && (runTakes ir k.1 k.2.1 0 &&
     ((X64Xmm.hint (drvXmm ir inp) k.1).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) k.1).repair.isEmpty)))
 
 theorem keys_ok : [(0, 2, true), (3, 5, true)].all keyOk = true := by decide +kernel

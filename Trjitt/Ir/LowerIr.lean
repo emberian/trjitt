@@ -1,11 +1,15 @@
+import Trjitt.Ir.LowerMem
 import Trjitt.Ir.LowerPair
+import Trjitt.Ir.OpClass
 import Trjitt.Ir.MacroTails
+import Trjitt.Ir.OpHeadsFusion
 
 /-!
 # Writing memory operations out (`Trjitt.Ir.LowerIr`)
 
 `lowerIr p deep pick` replaces the window and paired accesses in the slots `pick` names by plain loads and stores, with `deep` also those through the
-frame pointer. The accesses behind a pubkey comparison stay, because the macro reads them. `lowered`: the result is `Lowered`.
+frame pointer. The accesses behind a pubkey comparison stay, because the macro reads them. A comparison in a slot inside another operation, which
+control does not reach, becomes a `nop`, so that it holds nothing back. `lowerIr_lowered`: the result is `Lowered`.
 -/
 
 namespace Trjitt.Ir
@@ -14,53 +18,20 @@ open Trjitt.Sbpf
 
 /-! ## 1. The transformation -/
 
-def IrOpView.isPair : IrOpView → Bool
-  | .macroOp .winLoadPair64 .. | .macroOp .winStorePair64 .. => true
-  | _ => false
 
-def IrOpView.isKey : IrOpView → Bool
-  | .macroOp .pubkeyEqBranch .. => true
-  | _ => false
-
-def IrOpView.isFrame : IrOpView → Bool
-  | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastFrameStoreImm .. => true
-  | _ => false
-
-section
-variable (p : PackedIrProg) (deep : Bool) (pick : Nat → Bool)
-
-/-- Slot `pc` is read by a macro in front of it that stays. -/
-def heldBack (pc : Nat) : Bool :=
-  (decide (1 ≤ pc) && ((p.getSlot (pc - 1)).isKey || ((p.getSlot (pc - 1)).isPair && !(pick (pc - 1) && pick pc)))) ||
-    (decide (3 ≤ pc) && (p.getSlot (pc - 3)).isKey)
-
-/-- The new operation in slot `pc`. -/
-def lowerAt (pc : Nat) : IrOpView :=
-  if (p.getSlot pc).isPair then
-    if pick pc && pick (pc + 1) then
-      match p.getSlot pc, p.getSlot (pc + 1) with
-      | .macroOp .winLoadPair64 _ _ _ _ d1 _ _ _ _, .fastWinLoad _ .b8 _ b off _ => .ldx .b8 d1 b (Int16.ofInt (off.toInt - 8))
-      | .macroOp .winStorePair64 _ _ _ _ s1 _ _ _ _, .fastWinStoreReg _ .b8 b _ off _ => .stx .b8 b s1 (Int16.ofInt (off.toInt - 8))
-      | op, _ => op
-    else p.getSlot pc
-  else if !pick pc || (heldBack p pick pc || (!deep && (p.getSlot pc).isFrame)) then p.getSlot pc
-  else lowerOp (p.getSlot pc)
-
-/-- **`p` with the picked memory operations written out.** -/
-def lowerIr : PackedIrProg :=
-  (List.range p.numSlots).foldl (fun q pc => if lowerAt p deep pick pc = p.getSlot pc then q else q.setSlot pc (lowerAt p deep pick pc)) p
-
-end
-
-variable {p : PackedIrProg} {deep : Bool} {pick : Nat → Bool}
+variable {p : PackedIrProg} {hd : BitSet} {deep : Bool} {pick : Nat → Bool}
 
 /-! ## 2. What it leaves in the slots -/
 
 theorem lowerOp_wf {op : IrOpView} (h : lowerOp op ≠ op) : (lowerOp op).WellFormed := by
   cases op <;> first | exact absurd rfl h | trivial
 
-theorem lowerAt_wf {pc : Nat} (h : lowerAt p deep pick pc ≠ p.getSlot pc) : (lowerAt p deep pick pc).WellFormed := by
+theorem lowerAt_wf {pc : Nat} (h : lowerAt p hd deep pick pc ≠ p.getSlot pc) : (lowerAt p hd deep pick pc).WellFormed := by
   unfold lowerAt at h ⊢
+  split
+  · trivial
+  rename_i h0
+  rw [ite_eq_right h0] at h
   split at h
   · rename_i hp
     rw [ite_eq_left hp]
@@ -90,8 +61,8 @@ structure SameHdr (q p : PackedIrProg) : Prop where
   size    : q.slots.size = p.slots.size
 
 theorem fold_spec (hsz : p.slots.size = 16 * p.numSlots) : ∀ n, n ≤ p.numSlots →
-    let q := (List.range n).foldl (fun q pc => if lowerAt p deep pick pc = p.getSlot pc then q else q.setSlot pc (lowerAt p deep pick pc)) p
-    SameHdr q p ∧ ∀ i, q.getSlot i = if i < n then lowerAt p deep pick i else p.getSlot i
+    let q := (List.range n).foldl (fun q pc => if lowerAt p hd deep pick pc = p.getSlot pc then q else q.setSlot pc (lowerAt p hd deep pick pc)) p
+    SameHdr q p ∧ ∀ i, q.getSlot i = if i < n then lowerAt p hd deep pick i else p.getSlot i
   | 0, _ => ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, fun i => (ite_eq_right (Nat.not_lt_zero i)).symm⟩
   | n + 1, hn => by
     obtain ⟨H, S⟩ := fold_spec hsz n (by omega)
@@ -119,42 +90,77 @@ theorem fold_spec (hsz : p.slots.size = 16 * p.numSlots) : ∀ n, n ≤ p.numSlo
         · rw [ite_eq_left h2, ite_eq_left (by omega)]
         · rw [ite_eq_right h2, ite_eq_right (by omega)]
 
-theorem lowerIr_hdr (hsz : p.slots.size = 16 * p.numSlots) : SameHdr (lowerIr p deep pick) p := (fold_spec hsz _ (Nat.le_refl _)).1
+theorem lowerIr_hdr (hsz : p.slots.size = 16 * p.numSlots) : SameHdr (lowerIr p deep pick) p := (fold_spec (hd := headSet p) hsz _ (Nat.le_refl _)).1
 
-theorem lowerIr_slot (hsz : p.slots.size = 16 * p.numSlots) (i : Nat) : (lowerIr p deep pick).getSlot i = lowerAt p deep pick i := by
-  have := (fold_spec (deep := deep) (pick := pick) hsz _ (Nat.le_refl _)).2 i
+theorem lowerIr_slot (hsz : p.slots.size = 16 * p.numSlots) (i : Nat) : (lowerIr p deep pick).getSlot i = lowerAt p (headSet p) deep pick i := by
+  have := (fold_spec (hd := headSet p) (deep := deep) (pick := pick) hsz _ (Nat.le_refl _)).2 i
   by_cases h : i < p.numSlots
   · rw [ite_eq_left h] at this; exact this
   · rw [ite_eq_right h] at this
     refine this.trans ?_
     unfold lowerAt
     rw [getSlot_out hsz (by omega)]
-    simp only [IrOpView.isPair, lowerOp, ite_self, Bool.false_eq_true, ↓reduceIte]
+    simp only [IrOpView.isKey, IrOpView.isPair, lowerOp, ite_self, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
 
 /-! ## 3. It is lowered -/
 
-theorem lowerAt_jcc {pc : Nat} (a : JmpCond) (b c : Reg) (d : Int16) : lowerAt p deep pick pc = .jcc64Reg a b c d ↔ p.getSlot pc = .jcc64Reg a b c d := by
+theorem lowerAt_jcc {pc : Nat} (a : JmpCond) (b c : Reg) (d : Int16) : lowerAt p hd deep pick pc = .jcc64Reg a b c d ↔ p.getSlot pc = .jcc64Reg a b c d := by
   unfold lowerAt
   generalize p.getSlot pc = op
   cases op with
-  | macroOp k => cases k <;> simp only [IrOpView.isPair, lowerOp, ite_self, Bool.false_eq_true, ↓reduceIte] <;> repeat' split
+  | macroOp k => cases k <;> simp only [IrOpView.isKey, IrOpView.isPair, lowerOp, ite_self, Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte] <;> repeat' split
                  all_goals simp
-  | _ => simp only [IrOpView.isPair, lowerOp, ite_self, Bool.false_eq_true, ↓reduceIte] <;> (try split) <;> simp
+  | _ => simp only [IrOpView.isKey, IrOpView.isPair, lowerOp, ite_self, Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte] <;> (try split) <;> simp
 
-theorem lowerAt_empty {pc : Nat} : (lowerAt p deep pick pc == .empty) = (p.getSlot pc == .empty) := by
+theorem lowerAt_empty {pc : Nat} : (lowerAt p hd deep pick pc == .empty) = (p.getSlot pc == .empty) := by
   unfold lowerAt
   generalize p.getSlot pc = op
   cases op with
-  | macroOp k => cases k <;> simp only [IrOpView.isPair, lowerOp, ite_self, Bool.false_eq_true, ↓reduceIte] <;> repeat' split
+  | macroOp k => cases k <;> simp only [IrOpView.isKey, IrOpView.isPair, lowerOp, ite_self, Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte] <;> repeat' split
                  all_goals rfl
-  | _ => simp only [IrOpView.isPair, lowerOp, ite_self, Bool.false_eq_true, ↓reduceIte] <;> (try split) <;> rfl
+  | _ => simp only [IrOpView.isKey, IrOpView.isPair, lowerOp, ite_self, Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte] <;> (try split) <;> rfl
 
-theorem lowerAt_held {pc : Nat} (h : (p.getSlot pc).isPair = false) (hh : heldBack p pick pc = true) : lowerAt p deep pick pc = p.getSlot pc := by
+theorem lowerAt_held {pc : Nat} (hk : (p.getSlot pc).isKey = false) (h : (p.getSlot pc).isPair = false) (hh : heldBack p hd pick pc = true) : lowerAt p hd deep pick pc = p.getSlot pc := by
   unfold lowerAt
-  rw [h, hh]
+  rw [hk, h, hh]
   simp
+
+/-! ## 4. Where operations start -/
+
+open Backend.Reach in
+theorem headsFrom_spec : ∀ (n pc : Nat) (bs : BitSet), p.numSlots ≤ pc + n → (∀ i, i < p.numSlots → i / 8 < bs.bytes.size) → ∀ i, i < p.numSlots →
+    ((headsFrom p n pc bs).test i = true ↔ bs.test i = true ∨ Strides p pc i)
+  | 0, pc, bs, hn, _, i, hi => by
+    unfold headsFrom
+    exact ⟨.inl, fun h => h.elim id fun h => by have := h.le; omega⟩
+  | n + 1, pc, bs, hn, hb, i, hi => by
+    unfold headsFrom
+    have hp := (p.getSlot pc).slotStride_pos
+    split
+    · exact ⟨.inl, fun h => h.elim id fun h => by have := h.le; omega⟩
+    · rename_i hlt
+      rw [headsFrom_spec n _ _ (by omega) (fun j hj => by rw [BitSet.size_set]; exact hb j hj) i hi]
+      constructor
+      · rintro (h | h)
+        · rcases test_set_cases h with rfl | h
+          · exact .inr (.refl _)
+          · exact .inl h
+        · exact .inr (.step h)
+      · rintro (h | h)
+        · exact .inl (BitSet.test_set_mono _ _ _ h)
+        · cases h with
+          | refl => exact .inl (BitSet.test_set_self _ _ (hb _ hi))
+          | step h => exact .inr h
+
+theorem headSet_iff {i : Nat} (hi : i < p.numSlots) : (headSet p).test i = true ↔ Backend.Reach.Strides p 0 i := by
+  unfold headSet
+  rw [headsFrom_spec _ _ _ (by omega) (fun j hj => by
+    show j / 8 < (zeroByteArray ((p.numSlots + 7) / 8)).size
+    rw [zeroByteArray_size]; omega) i hi]
+  exact ⟨fun h => h.elim (fun h => by rw [FastFrontend.bitSet_test_empty] at h; cases h) id, .inr⟩
 
 #trjitt_verify_axioms lowerIr_slot
 #trjitt_verify_axioms lowerAt_jcc
+#trjitt_verify_axioms headSet_iff
 
 end Trjitt.Ir

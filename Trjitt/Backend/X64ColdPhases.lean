@@ -19,7 +19,7 @@ open Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit Trjitt.Backend.X64ColdStep
 open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64LayoutProofs
 open Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64DriverTotal Trjitt.Backend.ColdOp
 open Trjitt.Backend.X64ColdOoc (PureDesc) 
-open Trjitt.Backend.X64ColdBroke (coldTakes takes_any)
+open Trjitt.Backend.X64ColdBroke (runTakes runTakes_yes takes_any)
 open Trjitt.Backend.X64ColdCompiled (bytes_size)
 
 set_option maxHeartbeats 2000000
@@ -138,7 +138,7 @@ theorem grown_foldl {α : Type} (f : EmitState → α → EmitState) {c : Nat} (
 /-- A descriptor the emitter writes as one transfer: a pure block, or one whose words the pool takes. -/
 def descOk (ir : PackedIrProg) (d : ColdOocBlockDesc) : Bool :=
   decide (d.blockMaxCu.toNat ≤ 1) || isPureFixedSlotOocBlock ir d.startPc.toNat d.endPc.toNat ||
-    coldTakes ir d.startPc.toNat d.endPc.toNat d.blockMaxCu.toNat
+    runTakes ir d.startPc.toNat d.endPc.toNat d.blockMaxCu.toNat
 
 /-- The slots the descriptors run over, two more for each. -/
 def descSpan (ds : Array ColdOocBlockDesc) : Nat → Nat
@@ -158,7 +158,7 @@ theorem desc_grown (ir : PackedIrProg) (info : MachPlan) (s : EmitState) (d : Co
       (costs_transfer _ _ _ _ _)
     refine ⟨g1.mono (by decide), ?_, ?_⟩ <;> rw [g2] <;> omega
   · rename_i hc
-    have hok : coldTakes ir d.startPc.toNat d.endPc.toNat d.blockMaxCu.toNat = true := by
+    have hok : runTakes ir d.startPc.toNat d.endPc.toNat d.blockMaxCu.toNat = true := by
       unfold descOk at h
       rcases Bool.or_eq_true _ _ ▸ h with h | h
       · exact absurd h hc
@@ -166,8 +166,8 @@ theorem desc_grown (ir : PackedIrProg) (info : MachPlan) (s : EmitState) (d : Co
     rw [← pm]
     generalize s.markTargetHere tgt = m at gm
     rcases m with ⟨⟨T, o, fd, f, x, cd, ss, crp, wl, ws⟩, cb⟩
-    have hok' := takes_any crp hok
-    simp only [EmitState.appendColdRun, appendAt_eq, hok', ↓reduceIte]
+    have hok' := takes_any crp (runTakes_yes hok).2
+    simp only [EmitState.appendColdRun, (runTakes_yes hok).1, EmitState.offerColdRun, appendAt_eq, hok', ↓reduceIte]
     obtain ⟨r1, r2⟩ := run_sizes ir d.endPc.toNat d.blockMaxCu.toNat (d.endPc.toNat - d.startPc.toNat + 1) crp d.startPc.toNat 0
     refine ⟨?_, ?_, ?_⟩
     · refine Grown.mono (c := 0 + 96) (k := 96) (gm.trans ⟨?_, rfl, rfl, rfl, rfl, rfl, rfl⟩) (by decide)
@@ -346,7 +346,7 @@ theorem grown_extStore : Grown 24576 st (extStorePhase ir inp st) := by
 
 /-- A replay the driver writes as one transfer: an ordinary slice the pool takes to its end, with no vector register to restore. -/
 def taskOk (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) : Bool :=
-  t.loopOoc.isNone && (linearDeoptEnd ir t.startPc.toNat t.endPc.toNat == t.endPc.toNat && (coldTakes ir t.startPc.toNat t.endPc.toNat 0 &&
+  t.loopOoc.isNone && (linearDeoptEnd ir t.startPc.toNat t.endPc.toNat == t.endPc.toNat && (runTakes ir t.startPc.toNat t.endPc.toNat 0 &&
     ((X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).repair.isEmpty)))
 
 theorem deopt_grown (t : ColdDeoptTask) (h : taskOk ir inp t = true) :
@@ -377,20 +377,23 @@ theorem deopt_grown (t : ColdDeoptTask) (h : taskOk ir inp t = true) :
         (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore true).withCb fun b => emitJmpRelaxFixup b t.rejoinTgt := by
     have hc : (m.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).2.2 = true := by
       rcases m with ⟨⟨T, o, fd, f, x, cd, ss, crp, wl, ws⟩, cb⟩
-      exact takes_any crp h3
+      simp only [EmitState.appendColdRun, (runTakes_yes h3).1, ↓reduceIte]
+      exact takes_any crp (runTakes_yes h3).2
     unfold deoptNext
     cases hx : t.external with
     | none =>
       rw [hx] at em
-      simp only [h1, h2, hrep, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Nat.lt_irrefl, Id.run, em, hc]
+      simp only [h1, h2, hrep, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, Id.run, em, hc]
       rfl
     | some e =>
       rw [hx] at em
-      simp only [h1, h2, hrep, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Nat.lt_irrefl, Id.run, em, hc]
+      simp only [h1, h2, hrep, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, Id.run, em, hc]
       rfl
   rw [eN]
   clear eN em
   rw [← g2]
+  unfold EmitState.appendColdRun
+  rw [ite_eq_left (runTakes_yes h3).1]
   rcases m with ⟨⟨T, o, fd, f, x, cd, ss, crp, wl, ws⟩, cb⟩
   obtain ⟨r1, r2⟩ := run_sizes ir t.endPc.toNat 0 (t.endPc.toNat - t.startPc.toNat + 1) crp t.startPc.toNat 0
   refine ⟨?_, r1, r2⟩

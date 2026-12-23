@@ -3,7 +3,7 @@ import Trjitt.Backend.X64SymRun
 /-!
 # The code of the macros that compute one register for a fixed price
 
-`Writes prof vm emit d v`: what `emit` appends leaves `v` in the host register of `d` and touches scratch registers besides. One theorem for
+`Writes ScrA prof vm emit d v`: what `emit` appends leaves `v` in the host register of `d` and touches the scratch registers `T` besides. One theorem for
 each macro, with every source in `r0..r10`.
 -/
 
@@ -24,10 +24,16 @@ def Scratch (q : X64Reg) : Prop := q = rax ∨ q = rcx ∨ q = rdx
 theorem host_scratch : ∀ i : Fin 10, ¬ Scratch (hostReg i) := by unfold Scratch; decide
 theorem cu_scratch : ¬ Scratch x64Cu := by unfold Scratch; decide
 
-/-- `emit` computes `v` in the host register of `d`. -/
-def Writes (prof : Profile) (vm : VmState) (emit : CodeBuf → CodeBuf) (d : Fin 10) (v : UInt64) : Prop :=
+/-- `emit` computes `v` in the host register of `d`, and changes no other but those in `T`. -/
+def Writes (T : X64Reg → Prop) (prof : Profile) (vm : VmState) (emit : CodeBuf → CodeBuf) (d : Fin 10) (v : UInt64) : Prop :=
   ∀ (b : CodeBuf) (G0 : Gprs), Holds vm G0 → ∃ G Φ, Sym prof (vm.getReg 10) G0 b (emit b) G Φ ∧ G.get (hostReg d) = v.toBitVec ∧
-    ∀ q, q ≠ hostReg d → ¬ Scratch q → G.get q = G0.get q
+    ∀ q, q ≠ hostReg d → ¬ T q → G.get q = G0.get q
+
+/-- `rax`, and for a division `rdx`. -/
+abbrev ScrA (q : X64Reg) : Prop := q = rax
+abbrev ScrD (q : X64Reg) : Prop := q = rax ∨ q = rdx
+/-- `rdx` only if the plan of the division multiplies. -/
+abbrev ScrP (clob : Bool) (q : X64Reg) : Prop := q = rax ∨ (q = rdx ∧ clob = true)
 
 theorem start_load {prof : Profile} {vm : VmState} {G0 : Gprs} (b : CodeBuf) (H : Holds vm G0) {r : Sbpf.Reg} (hr : r.toNat < 11) {D : X64Reg} (hD : Hot D) :
     ∃ G', Sym prof (vm.getReg 10) G0 b (emitLoadGuestReg b D r) G' (fun _ => True) ∧ ∀ q, G'.get q = if D = q then (vm.getReg r).toBitVec else G0.get q :=
@@ -41,7 +47,7 @@ variable (prof : Profile) (vm : VmState) (ct ca : UInt8) (d : Fin 10) {s : Sbpf.
 include hs
 
 theorem writes_rot64 (h1 : 1 ≤ a0.toNat) (h2 : a0.toNat < 64) :
-    Writes prof vm (fun b => (emitX64MacroStraightLine b .rot64Imm ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d (evalRotl64 (vm.getReg s) a0.toNat) := fun b G0 H => by
+    Writes ScrA prof vm (fun b => (emitX64MacroStraightLine b .rot64Imm ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d (evalRotl64 (vm.getReg s) a0.toNat) := fun b G0 H => by
   obtain ⟨G1, S1, k1⟩ := start_load (prof := prof) b H hs (hot_host d)
   have ha : ((64 - a0.toNat % 64) % 64).toUInt8.toNat = 64 - a0.toNat := by
     simp only [Nat.toUInt8, UInt8.toNat_ofNat']; omega
@@ -55,7 +61,7 @@ theorem writes_rot64 (h1 : 1 ≤ a0.toNat) (h2 : a0.toNat < 64) :
   · rw [gprs_get_set_ne _ (Ne.symm hq), k1, ite_eq_right (Ne.symm hq)]
 
 theorem writes_rot32 (h1 : 1 ≤ a0.toNat) (h2 : a0.toNat < 32) :
-    Writes prof vm (fun b => (emitX64MacroStraightLine b .rot32Imm ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d (evalRotl32 (vm.getReg s) a0.toNat) := fun b G0 H => by
+    Writes ScrA prof vm (fun b => (emitX64MacroStraightLine b .rot32Imm ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d (evalRotl32 (vm.getReg s) a0.toNat) := fun b G0 H => by
   obtain ⟨G1, S1, k1, k2, -⟩ := Sym.src (prof := prof) (b := b) .start true_stable (fun h => H.at h) hs hot_rax
   have ha : ((32 - a0.toNat % 32) % 32).toUInt8.toNat = 32 - a0.toNat := by
     simp only [Nat.toUInt8, UInt8.toNat_ofNat']; omega
@@ -75,16 +81,16 @@ theorem writes_rot32 (h1 : 1 ≤ a0.toNat) (h2 : a0.toNat < 32) :
     simp only [fin10_not_ge10 d, ↓reduceIte, hostRegOf_fin10, hz, Bool.false_eq_true]
   · rw [gprs_get_set_self, k3, ha, Nat.mod_eq_of_lt (by omega)]
     exact (rotl32_eq_rotateRight _ _ h1 h2).symm
-  · rw [gprs_get_set_ne _ (Ne.symm hq), k4 q hq, k2 q (fun h => hn (.inl h))]
+  · rw [gprs_get_set_ne _ (Ne.symm hq), k4 q hq, k2 q (fun h => hn h)]
 
-theorem writes_lea : Writes prof vm (fun b => (emitX64MacroStraightLine b .leaImm64 ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d
+theorem writes_lea : Writes ScrA prof vm (fun b => (emitX64MacroStraightLine b .leaImm64 ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d
     (vm.getReg s + sext32To64 (Int32.ofUInt32 a0)) := fun b G0 H => by
   obtain ⟨G1, S1, k1, k2, -⟩ := Sym.src (prof := prof) (b := b) .start true_stable (fun h => H.at h) hs hot_rax
   refine of_sym (S1.lea (S := (resolveGuestSrc b s rax).2) true_stable (hot_host d) (Int32.ofUInt32 a0)) ?_ ⟨?_, fun q hq hn => ?_⟩
   · dsimp only [emitX64MacroStraightLine]
     simp only [fin10_not_ge10 d, ↓reduceIte, hostRegOf_fin10]
   · rw [gprs_get_set_self, k1, ← sext32To64_toBitVec]; rfl
-  · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn (.inl h))]
+  · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn h)]
 
 omit hs in
 theorem and_ff (x : UInt64) : (x.toBitVec.setWidth 8).setWidth 64 = (x &&& 0xFF).toBitVec := by trjitt_bv_arith
@@ -92,7 +98,7 @@ omit hs in
 theorem and_ffff (x : UInt64) : (x.toBitVec.setWidth 16).setWidth 64 = (x &&& 0xFFFF).toBitVec := by trjitt_bv_arith
 
 theorem writes_zext (h : a0 = 8 ∨ a0 = 16 ∨ a0 = 32) :
-    Writes prof vm (fun b => (emitX64MacroStraightLine b .zextShift64 ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d
+    Writes ScrA prof vm (fun b => (emitX64MacroStraightLine b .zextShift64 ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d
       (match (generalizing := false) a0 with | 8 => vm.getReg s &&& 0xFF | 16 => vm.getReg s &&& 0xFFFF | _ => zext32 (vm.getReg s)) := fun b G0 H => by
   obtain ⟨G1, S1, k1, k2, -⟩ := Sym.src (prof := prof) (b := b) .start true_stable (fun h => H.at h) hs hot_rax
   rcases h with rfl | rfl | rfl
@@ -101,19 +107,19 @@ theorem writes_zext (h : a0 = 8 ∨ a0 = 16 ∨ a0 = 32) :
       simp only [fin10_not_ge10 d, ↓reduceIte, hostRegOf_fin10]
       rfl
     · rw [gprs_get_set_self, k1]; exact and_ff _
-    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn (.inl h))]
+    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn h)]
   · refine of_sym (S1.movzx16 (S := (resolveGuestSrc b s rax).2) true_stable (hot_host d)) ?_ ⟨?_, fun q hq hn => ?_⟩
     · dsimp only [emitX64MacroStraightLine]
       simp only [fin10_not_ge10 d, ↓reduceIte, hostRegOf_fin10]
       rfl
     · rw [gprs_get_set_self, k1]; exact and_ffff _
-    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn (.inl h))]
+    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn h)]
   · refine of_sym (S1.mov32 (S := (resolveGuestSrc b s rax).2) (hot_host d)) ?_ ⟨?_, fun q hq hn => ?_⟩
     · dsimp only [emitX64MacroStraightLine]
       simp only [fin10_not_ge10 d, ↓reduceIte, hostRegOf_fin10]
       rfl
     · rw [gprs_get_set_self, k1]; exact (zext32_toBitVec _).symm
-    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn (.inl h))]
+    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn h)]
 
 omit hs in
 theorem shl_nat (x : UInt64) {n : Nat} (hn : n < 64) : (x <<< UInt64.ofNat n).toBitVec = x.toBitVec <<< n := by
@@ -135,7 +141,7 @@ theorem sext_arsh (x : UInt64) (w : Nat) (h1 : 0 < w) (h2 : w < 64) :
   rw [arsh64_toBitVec_eq_sshiftRight _ _ (by omega) (by omega), shl_nat x (by omega), bv64_shl_ashr_eq_sext _ w h1 h2, bv_extractLsb'_zero_eq_setWidth]
 
 theorem writes_sext (h : a0 = 8 ∨ a0 = 16 ∨ a0 = 32) :
-    Writes prof vm (fun b => (emitX64MacroStraightLine b .sextShift64 ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d
+    Writes ScrA prof vm (fun b => (emitX64MacroStraightLine b .sextShift64 ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d
       (arsh64 (vm.getReg s <<< UInt64.ofNat (64 - a0.toNat)) (UInt64.ofNat (64 - a0.toNat))) := fun b G0 H => by
   obtain ⟨G1, S1, k1, k2, -⟩ := Sym.src (prof := prof) (b := b) .start true_stable (fun h => H.at h) hs hot_rax
   rcases h with rfl | rfl | rfl
@@ -144,19 +150,19 @@ theorem writes_sext (h : a0 = 8 ∨ a0 = 16 ∨ a0 = 32) :
       simp only [fin10_not_ge10 d, ↓reduceIte, hostRegOf_fin10]
       rfl
     · rw [gprs_get_set_self, k1]; exact sext_arsh _ 8 (by decide) (by decide)
-    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn (.inl h))]
+    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn h)]
   · refine of_sym (S1.movsx16 (S := (resolveGuestSrc b s rax).2) (hot_host d)) ?_ ⟨?_, fun q hq hn => ?_⟩
     · dsimp only [emitX64MacroStraightLine]
       simp only [fin10_not_ge10 d, ↓reduceIte, hostRegOf_fin10]
       rfl
     · rw [gprs_get_set_self, k1]; exact sext_arsh _ 16 (by decide) (by decide)
-    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn (.inl h))]
+    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn h)]
   · refine of_sym (S1.movsxd (S := (resolveGuestSrc b s rax).2) (hot_host d)) ?_ ⟨?_, fun q hq hn => ?_⟩
     · dsimp only [emitX64MacroStraightLine]
       simp only [fin10_not_ge10 d, ↓reduceIte, hostRegOf_fin10]
       rfl
     · rw [gprs_get_set_self, k1]; exact sext_arsh _ 32 (by decide) (by decide)
-    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn (.inl h))]
+    · rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn h)]
 
 omit hs in
 theorem mask_small {w : Nat} (hw : w < 31) :
@@ -165,7 +171,7 @@ theorem mask_small {w : Nat} (hw : w < 31) :
       (((1 : UInt64) <<< UInt64.ofNat n.val) - 1).toBitVec by decide) ⟨w, hw⟩
 
 theorem writes_ubfx (h0 : a0.toNat < 64) (h1 : 0 < a1.toNat) (h2 : a1.toNat < 64) :
-    Writes prof vm (fun b => (emitX64MacroStraightLine b .ubfx64 ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d (evalUbfx64 (vm.getReg s) a0.toNat a1.toNat) := fun b G0 H => by
+    Writes ScrA prof vm (fun b => (emitX64MacroStraightLine b .ubfx64 ct ca d.val.toUInt8 s r2 r3 a0 a1).1) d (evalUbfx64 (vm.getReg s) a0.toNat a1.toNat) := fun b G0 H => by
   obtain ⟨G1, S1, k1⟩ := start_load (prof := prof) b H hs (hot_host d)
   have ev : evalUbfx64 (vm.getReg s) a0.toNat a1.toNat = (vm.getReg s >>> UInt64.ofNat a0.toNat) &&& ((1 <<< UInt64.ofNat a1.toNat) - 1) := rfl
   -- the field, shifted down
@@ -189,7 +195,7 @@ theorem writes_ubfx (h0 : a0.toNat < 64) (h1 : 0 < a1.toNat) (h2 : a1.toNat < 64
   generalize vm.getReg s >>> UInt64.ofNat a0.toNat = x at k2
   have one : ∀ {b' : CodeBuf} {v : BitVec 64} {Ψ : Rflags → Prop}, Sym prof (vm.getReg 10) G0 b b' (G2.set (hostReg d) v) Ψ → v = (x &&& ((1 <<< UInt64.ofNat a1.toNat) - 1)).toBitVec →
       ∃ G Φ, Sym prof (vm.getReg 10) G0 b b' G Φ ∧ G.get (hostReg d) = (x &&& ((1 <<< UInt64.ofNat a1.toNat) - 1)).toBitVec ∧
-        ∀ q, q ≠ hostReg d → ¬ Scratch q → G.get q = G0.get q := fun h hv =>
+        ∀ q, q ≠ hostReg d → ¬ ScrA q → G.get q = G0.get q := fun h hv =>
     ⟨_, _, h, by rw [gprs_get_set_self]; exact hv, fun q hq _ => by rw [gprs_get_set_ne _ (Ne.symm hq), k3 q hq]⟩
   split
   · rename_i h; rw [beq_iff_eq] at h
@@ -216,11 +222,11 @@ theorem writes_ubfx (h0 : a0.toNat < 64) (h1 : 0 < a1.toNat) (h2 : a1.toNat < 64
         ((by decide : ∀ d : Fin 10, (((FrameSpec.regBit rax.val ||| flagsBit) &&& FrameSpec.regBit (hostReg d).val) == 0) = true) d)
       rw [gprs_get_set_self, e1, imm64_run, gprs_get_set_self, k2, UInt64.toBitVec_and]; rfl
     · have e1 := RegInsn.run_frame _ (imm64_within prof (m := FrameSpec.regBit rax.val ||| flagsBit) rax (((1 : UInt64) <<< a1.toNat.toUInt64) - 1) (by decide)) G2 q
-        ((by decide : ∀ q : X64Reg, q ≠ rax → (((FrameSpec.regBit rax.val ||| flagsBit) &&& FrameSpec.regBit q.val) == 0) = true) q (fun h => hn (.inl h)))
+        ((by decide : ∀ q : X64Reg, q ≠ rax → (((FrameSpec.regBit rax.val ||| flagsBit) &&& FrameSpec.regBit q.val) == 0) = true) q (fun h => hn h))
       rw [gprs_get_set_ne _ (Ne.symm hq), e1, k3 q hq]
 
 theorem writes_shiftAdd {i : Sbpf.Reg} (hi : i.toNat < 11) (h : a0.toNat < 64) :
-    Writes prof vm (fun b => (emitX64MacroStraightLine b .shiftAdd64 ct ca d.val.toUInt8 s i r3 a0 a1).1) d (evalShiftAdd64 (vm.getReg s) (vm.getReg i) a0.toNat) := fun b G0 H => by
+    Writes ScrA prof vm (fun b => (emitX64MacroStraightLine b .shiftAdd64 ct ca d.val.toUInt8 s i r3 a0 a1).1) d (evalShiftAdd64 (vm.getReg s) (vm.getReg i) a0.toNat) := fun b G0 H => by
   have small : ∀ {x : BitVec 64} {n : Nat}, n < 4 → x * BitVec.ofNat 64 (2 ^ n) = x <<< n := fun {x n} hn => by
     apply BitVec.eq_of_toNat_eq
     rw [BitVec.toNat_mul, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show 2 ^ n < 2 ^ 64 from Nat.pow_lt_pow_right (by decide) (by omega))]
@@ -235,9 +241,9 @@ theorem writes_shiftAdd {i : Sbpf.Reg} (hi : i.toNat < 11) (h : a0.toNat < 64) :
     have fin : ∀ {b1 : CodeBuf} {G1 : Gprs} {A B : X64Reg}, Sym prof (vm.getReg 10) G0 b b1 G1 (fun _ => True) → B ≠ rsp → G1.get A = (vm.getReg s).toBitVec →
         G1.get B = (vm.getReg i).toBitVec → (∀ q, q ≠ rax → G1.get q = G0.get q) →
         ∃ G Φ, Sym prof (vm.getReg 10) G0 b (emitLea64Sib b1 (hostReg d) A B ⟨a0.toNat, h4⟩ 0) G Φ ∧ G.get (hostReg d) = (evalShiftAdd64 (vm.getReg s) (vm.getReg i) a0.toNat).toBitVec ∧
-          ∀ q, q ≠ hostReg d → ¬ Scratch q → G.get q = G0.get q := fun S1 hB eA eB k =>
+          ∀ q, q ≠ hostReg d → ¬ ScrA q → G.get q = G0.get q := fun S1 hB eA eB k =>
       ⟨_, _, S1.leaSib true_stable (hot_host d) _ hB, by rw [gprs_get_set_self, eA, eB, small h4, ev], fun q hq hn => by
-        rw [gprs_get_set_ne _ (Ne.symm hq), k q (fun h => hn (.inl h))]⟩
+        rw [gprs_get_set_ne _ (Ne.symm hq), k q (fun h => hn h)]⟩
     have reg : ∀ {r : Sbpf.Reg} (h : r.toNat < 10), G0.get (hostRegOf r) = (vm.getReg r).toBitVec := fun {r} h => by
       rw [hostRegOf_lt h, H ⟨r.toNat, h⟩, reg_fin h]
     have ne : ∀ {r : Sbpf.Reg} (h : r.toNat < 10), hostRegOf r ≠ rax ∧ hostRegOf r ≠ rsp := fun h => by
@@ -266,13 +272,13 @@ theorem writes_shiftAdd {i : Sbpf.Reg} (hi : i.toNat < 11) (h : a0.toNat < 64) :
     by_cases a : s.toNat < 10
     · simp only [a, ↓reduceIte]
       refine ⟨_, _, S2.leaSib true_stable (hot_host d) _ (by decide), ?_, fun q hq hn => by
-        rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn (.inl h))]⟩
+        rw [gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn h)]⟩
       rw [gprs_get_set_self, hostRegOf_lt a, k2 _ (hostReg_ne_rax _), H ⟨s.toNat, a⟩, reg_fin a, gprs_get_set_self, ev, small (by decide)]
       exact congrArg _ (BitVec.shiftLeft_zero _)
     · obtain rfl := r10 hs a
       simp only [show ¬ (10 : Sbpf.Reg).toNat < 10 by decide, ↓reduceIte]
       refine ⟨_, _, (S2.r10 true_stable (hot_host d)).alu (hot_host d) .add (by decide), ?_, fun q hq hn => by
-        rw [gprs_get_set_ne _ (Ne.symm hq), gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn (.inl h))]⟩
+        rw [gprs_get_set_ne _ (Ne.symm hq), gprs_get_set_ne _ (Ne.symm hq), k2 q (fun h => hn h)]⟩
       rw [gprs_get_set_self, gprs_get_set_self, gprs_get_set_ne _ (hostReg_ne_rax d), gprs_get_set_self, ev]; rfl
 
 omit hs in
@@ -292,7 +298,13 @@ theorem divisor64_ne {a0 a1 : UInt32} (h : a1 ≠ 0) : divisor64 a0 a1 ≠ 0 := 
 variable (r1 : UInt8)
 
 omit hs in
-theorem writes_udiv64 (h : a1 ≠ 0) : Writes prof vm (fun b => (emitX64MacroStraightLine b .constUdiv64 ct ca d.val.toUInt8 r1 r2 r3 a0 a1).1) d
+/-- Whether the division multiplies, and so uses `rdx`. -/
+def clob64 (a0 a1 : UInt32) : Bool := match chooseUdiv64Magic (divisor64 a0 a1) with
+  | some pl => plan64Clob pl
+  | none => true
+
+omit hs in
+theorem writes_udiv64 (h : a1 ≠ 0) : Writes (ScrP (clob64 a0 a1)) prof vm (fun b => (emitX64MacroStraightLine b .constUdiv64 ct ca d.val.toUInt8 r1 r2 r3 a0 a1).1) d
     (if (a0 &&& 1) == 1 then vm.getReg d.val.toUInt8 % divisor64 a0 a1 else vm.getReg d.val.toUInt8 / divisor64 a0 a1) := fun b G0 H => by
   obtain ⟨pl, hp⟩ := chooseUdiv64Magic_isSome _ (divisor64_ne (a0 := a0) h)
   have hv := chooseUdiv64Magic_valid _ pl hp
@@ -305,11 +317,32 @@ theorem writes_udiv64 (h : a1 ≠ 0) : Writes prof vm (fun b => (emitX64MacroStr
     rfl
   · rw [constDiv64_val prof _ (hostReg_ne_rax d) (hostReg_ne_rdx d) hv G0 (H d)]
     cases (a0 &&& 1) == 1 <;> rfl
-  · refine RegInsn.run_frame _ (constDiv64_within prof _ _ _ (std_dst d) (std_rax d) fun _ => ⟨std_rdx d, std_rax_rdx d⟩) _ q ?_
-    exact (by decide : ∀ (d : Fin 10) (q : X64Reg), q ≠ hostReg d → ¬ (q = rax ∨ q = rcx ∨ q = rdx) → ((stdMask d &&& FrameSpec.regBit q.val) == 0) = true) d q hq hn
+  · have hcl : clob64 a0 a1 = plan64Clob pl := by unfold clob64; rw [hp]
+    rw [hcl] at hn
+    cases hc : plan64Clob pl with
+    | true =>
+      rw [hc] at hn
+      refine RegInsn.run_frame _ (constDiv64_within prof _ _ _ (m := (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit)))
+        ((by decide : ∀ d : Fin 10, ((FrameSpec.regBit (hostReg d).val &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit))) == FrameSpec.regBit (hostReg d).val) = true) d)
+        ((by decide : ∀ d : Fin 10, ((FrameSpec.regBit rax.val &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit))) == FrameSpec.regBit rax.val) = true) d)
+        fun _ => (by decide : ∀ d : Fin 10, ((FrameSpec.regBit rdx.val &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit))) == FrameSpec.regBit rdx.val) = true ∧
+          (((FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val) &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit))) == (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val)) = true) d) _ q ?_
+      exact (by decide : ∀ (d : Fin 10) (q : X64Reg), q ≠ hostReg d → ¬ (q = rax ∨ (q = rdx ∧ true = true)) → (((FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit)) &&& FrameSpec.regBit q.val) == 0) = true) d q hq hn
+    | false =>
+      refine RegInsn.run_frame _ (constDiv64_within prof _ _ _ (m := FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| flagsBit))
+        ((by decide : ∀ d : Fin 10, ((FrameSpec.regBit (hostReg d).val &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| flagsBit))) == FrameSpec.regBit (hostReg d).val) = true) d)
+        ((by decide : ∀ d : Fin 10, ((FrameSpec.regBit rax.val &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| flagsBit))) == FrameSpec.regBit rax.val) = true) d)
+        fun h => by rw [hc] at h; cases h) _ q ?_
+      exact (by decide : ∀ (d : Fin 10) (q : X64Reg), q ≠ hostReg d → q ≠ rax → (((FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| flagsBit)) &&& FrameSpec.regBit q.val) == 0) = true) d q hq fun h => hn (.inl h)
 
 omit hs in
-theorem writes_udiv32 (h : a1 ≠ 0) : Writes prof vm (fun b => (emitX64MacroStraightLine b .constUdiv32 ct ca d.val.toUInt8 r1 r2 r3 a0 a1).1) d
+/-- Whether the division multiplies, and so uses `rdx`. -/
+def clob32 (a1 : UInt32) : Bool := match chooseUdiv32Magic a1 with
+  | some pl => plan32Clob pl
+  | none => true
+
+omit hs in
+theorem writes_udiv32 (h : a1 ≠ 0) : Writes (ScrP (clob32 a1)) prof vm (fun b => (emitX64MacroStraightLine b .constUdiv32 ct ca d.val.toUInt8 r1 r2 r3 a0 a1).1) d
     (if (a0 &&& 1) == 1 then (vm.getReg d.val.toUInt8).toUInt32 % a1 else (vm.getReg d.val.toUInt8).toUInt32 / a1).toUInt64 := fun b G0 H => by
   obtain ⟨pl, hp⟩ := chooseUdiv32Magic_isSome _ h
   have hv := chooseUdiv32Magic_valid _ pl hp
@@ -320,8 +353,23 @@ theorem writes_udiv32 (h : a1 ≠ 0) : Writes prof vm (fun b => (emitX64MacroStr
     simp only [fin10_not_ge10 d, ↓reduceIte, hostRegOf_fin10, hp]
   · rw [constDiv32_val prof _ (hostReg_ne_rax d) (hostReg_ne_rdx d) hv G0 (H d)]
     cases (a0 &&& 1) == 1 <;> rfl
-  · refine RegInsn.run_frame _ (constDiv32_within prof _ _ _ (std_dst d) (std_rax d) fun _ => ⟨std_rdx d, std_rax_rdx d⟩) _ q ?_
-    exact (by decide : ∀ (d : Fin 10) (q : X64Reg), q ≠ hostReg d → ¬ (q = rax ∨ q = rcx ∨ q = rdx) → ((stdMask d &&& FrameSpec.regBit q.val) == 0) = true) d q hq hn
+  · have hcl : clob32 a1 = plan32Clob pl := by unfold clob32; rw [hp]
+    rw [hcl] at hn
+    cases hc : plan32Clob pl with
+    | true =>
+      rw [hc] at hn
+      refine RegInsn.run_frame _ (constDiv32_within prof _ _ _ (m := (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit)))
+        ((by decide : ∀ d : Fin 10, ((FrameSpec.regBit (hostReg d).val &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit))) == FrameSpec.regBit (hostReg d).val) = true) d)
+        ((by decide : ∀ d : Fin 10, ((FrameSpec.regBit rax.val &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit))) == FrameSpec.regBit rax.val) = true) d)
+        fun _ => (by decide : ∀ d : Fin 10, ((FrameSpec.regBit rdx.val &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit))) == FrameSpec.regBit rdx.val) = true ∧
+          (((FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val) &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit))) == (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val)) = true) d) _ q ?_
+      exact (by decide : ∀ (d : Fin 10) (q : X64Reg), q ≠ hostReg d → ¬ (q = rax ∨ (q = rdx ∧ true = true)) → (((FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| FrameSpec.regBit rdx.val ||| flagsBit)) &&& FrameSpec.regBit q.val) == 0) = true) d q hq hn
+    | false =>
+      refine RegInsn.run_frame _ (constDiv32_within prof _ _ _ (m := FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| flagsBit))
+        ((by decide : ∀ d : Fin 10, ((FrameSpec.regBit (hostReg d).val &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| flagsBit))) == FrameSpec.regBit (hostReg d).val) = true) d)
+        ((by decide : ∀ d : Fin 10, ((FrameSpec.regBit rax.val &&& (FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| flagsBit))) == FrameSpec.regBit rax.val) = true) d)
+        fun h => by rw [hc] at h; cases h) _ q ?_
+      exact (by decide : ∀ (d : Fin 10) (q : X64Reg), q ≠ hostReg d → q ≠ rax → (((FrameSpec.regBit (hostReg d).val ||| (FrameSpec.regBit rax.val ||| flagsBit)) &&& FrameSpec.regBit q.val) == 0) = true) d q hq fun h => hn (.inl h)
 
 end
 

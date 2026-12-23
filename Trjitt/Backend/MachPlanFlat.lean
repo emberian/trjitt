@@ -45,15 +45,57 @@ theorem noAccess_of {ir : PackedIrProg} {pc : Nat} (h : (ir.getSlot pc).isAccess
       | (cases h; done)
       | exact ⟨by decide, rfl⟩
 
-/-- The slice is plain, or the one made for a comparison at its first slot. -/
+/-- Slot `pc` is no comparison of two keys, as the planner reads it. -/
+def NoKey (ir : PackedIrProg) (pc : Nat) : Prop :=
+  (decide (IrOpView.byte0 (rawLoAt ir pc) ≥ 29) && MacroKind.ofU8 (IrOpView.byte1 (rawLoAt ir pc)) == .pubkeyEqBranch) = false
+
+theorem NoKey.slot {ir : PackedIrProg} {pc : Nat} (h : NoKey ir pc) {sp ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32} :
+    ir.getSlot pc ≠ .macroOp .pubkeyEqBranch sp ct ca r0 r1 r2 r3 a0 a1 := fun e => by
+  obtain ⟨h1, h2, -⟩ := macro_raw e
+  unfold NoKey at h
+  rw [h2, decide_eq_true h1] at h; cases h
+
+/-- The slice is plain, with no comparison behind its first slot and none the planner could take at it, or the one made for a comparison at its
+    first slot. -/
 def KeyOrPlain (ir : PackedIrProg) (sl : MachSlice) : Prop :=
-  sl.kind = .plain ∨ ∃ id, pubkeySliceRaw? ir sl.startPc.toNat id (rawLoAt ir sl.startPc.toNat) = some sl.kind
+  (sl.kind = .plain ∧ (∀ id, pubkeySliceRaw? ir sl.startPc.toNat id (rawLoAt ir sl.startPc.toNat) = none) ∧
+    ∀ pc, Strides ir sl.startPc.toNat pc → sl.startPc.toNat < pc → pc < sl.endPc.toNat → NoKey ir pc) ∨ ∃ id, pubkeySliceRaw? ir sl.startPc.toNat id (rawLoAt ir sl.startPc.toNat) = some sl.kind
 
 theorem mem_push {α : Type} {P : α → Prop} {a : Array α} {x : α} (h : ∀ y ∈ a.toList, P y) (hx : P x) : ∀ y ∈ (a.push x).toList, P y := fun y hy => by
   rw [Array.toList_push] at hy
   rcases List.mem_append.mp hy with hy | hy
   · exact h y hy
   · rw [List.mem_singleton.mp hy]; exact hx
+
+/-- A plain slice ends in front of a comparison. -/
+theorem plainLoop_keys (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) : ∀ (fuel jCur : Nat) (slCu : UInt32), ∃ j n,
+    buildPlainSliceLoop ir ep endPc fuel jCur slCu = ((sliceEnd ep endPc j).toUInt64 <<< 32) ||| (slCu + n.toUInt32).toUInt64 ∧
+    CuRun ir ep jCur j n ∧ ∀ pc, Strides ir jCur pc → pc < j → NoKey ir pc
+  | 0, jCur, slCu => ⟨jCur, 0, by rw [u32_add_zero]; rfl, .refl _, fun pc h hlt => by have := h.le; omega⟩
+  | fuel + 1, jCur, slCu => by
+    have here : ∀ pc, Strides ir jCur pc → pc < jCur → NoKey ir pc := fun pc h hlt => by have := h.le; omega
+    unfold buildPlainSliceLoop
+    split
+    · rename_i hj
+      dsimp only
+      split
+      · refine ⟨jCur, 0, ?_, .refl _, here⟩
+        simp only [u32_add_zero, sliceEnd, hj, ↓reduceIte]
+      · rename_i hstop
+        obtain ⟨j, n, heq, hrun, hk⟩ := plainLoop_keys ir ep endPc fuel (jCur + rawStrideOf (rawLoAt ir jCur))
+          (slCu + (rawMaxCuOf (rawLoAt ir jCur)).toUInt32)
+        refine ⟨j, (ir.getSlot jCur).maxCu + n, ?_, .step hj ?_, fun pc h hlt => ?_⟩
+        · rw [heq, toUInt32_add, ← u32_add_assoc, rawMaxCuOf_eq]
+        · rw [← rawStrideOf_eq]; exact hrun
+        · cases h with
+          | refl =>
+            simp only [Bool.or_eq_true, not_or] at hstop
+            unfold NoKey
+            exact Bool.eq_false_iff.mpr hstop.1.2
+          | step h => rw [← rawStrideOf_eq] at h; exact hk pc h hlt
+    · rename_i hj
+      refine ⟨jCur, 0, ?_, .refl _, here⟩
+      simp only [u32_add_zero, sliceEnd, hj, ↓reduceIte]
 
 theorem outer_flat (ir : PackedIrProg) (endPc : UInt32) {sp : Nat} (hn : ∀ pc, Strides ir sp pc → pc < endPc.toNat → NoAccess ir pc) :
     ∀ (rem cur : Nat) (cu : UInt32) (sls : Array MachSlice) (d : UInt32), (cur < endPc.toNat → Strides ir sp cur) →
@@ -72,20 +114,34 @@ theorem outer_flat (ir : PackedIrProg) (endPc : UInt32) {sp : Nat} (hn : ∀ pc,
       refine outer_flat ir endPc hn rem _ _ _ _ (fun _ => ?_) (mem_push h (.inr ⟨d, ?_⟩))
       · rw [rawStrideOf_eq]; exact (hc hcur).snoc
       · rw [show (_ : MachSlice).startPc.toNat = cur from toNat_toUInt32_of_lt hcur]; exact hpk
-    · rw [n1]
+    · rename_i hpk0
+      rw [n1]
       simp only [Bool.false_eq_true, ↓reduceIte]
       rw [cps_eq, n2]
       dsimp only
-      obtain ⟨j, n, hpk, hrun⟩ := buildPlainSliceLoop_spec ir endPc.toNat endPc (endPc.toNat - (cur + rawStrideOf (rawLoAt ir cur)))
+      obtain ⟨j, n, hpk, hrun, hkey⟩ := plainLoop_keys ir endPc.toNat endPc (endPc.toNat - (cur + rawStrideOf (rawLoAt ir cur)))
         (cur + rawStrideOf (rawLoAt ir cur)) (rawMaxCuOf (rawLoAt ir cur)).toUInt32
       rw [hpk, unpack_hi, unpack_lo]
-      refine outer_flat ir endPc hn rem _ _ _ _ (fun hlt => ?_) (mem_push h (.inl rfl))
+      refine outer_flat ir endPc hn rem _ _ _ _ (fun hlt => ?_) (mem_push h (.inl ⟨rfl, ?_, ?_⟩))
       by_cases hj : j < endPc.toNat
       · rw [sliceEnd_toNat_lt hj]
         have := hrun.strides
         rw [rawStrideOf_eq] at this
         exact (hc hcur).trans (.step this)
       · rw [sliceEnd_ge (by omega)] at hlt; exact absurd hlt (Nat.lt_irrefl _)
+      · intro id'
+        rw [show (cur.toUInt32).toNat = cur from toNat_toUInt32_of_lt hcur]
+        exact pubkeyRaw_none hpk0 id'
+      · intro pc h1 h2 h3
+        dsimp only at h1 h2 h3
+        rw [show (cur.toUInt32).toNat = cur from toNat_toUInt32_of_lt hcur] at h1 h2
+        cases h1 with
+        | refl => omega
+        | step h1 =>
+          refine hkey pc (by rw [rawStrideOf_eq]; exact h1) ?_
+          by_cases hj : j < endPc.toNat
+          · rwa [sliceEnd_toNat_lt hj] at h3
+          · rw [sliceEnd_ge (by omega)] at h3; omega
 
 /-- **The slices of a program whose operations are no window accesses.** `hs`: blocks start at operations. -/
 theorem flat_kinds (ir : PackedIrProg) (cfg : CfgSummary)
@@ -99,7 +155,10 @@ theorem flat_kinds (ir : PackedIrProg) (cfg : CfgSummary)
       ∀ s ∈ b.slices.toList, KeyOrPlain _ s) ?_ _ _ _ _ _ _ (fun b hb => by simp at hb) b hb
     intro i bid s e oocs faults d _ hn
     exact outer_flat _ e hn _ _ _ _ _ (fun _ => .refl _) (fun s hs => by simp at hs)
-  exact key fun pc hs hlt => hn b hb pc (MachPlanSliceProofs.Strides.congr (ir := ir) (ir' := Reach.directView ir) (fun _ => rfl) hs) hlt
+  intro s hs
+  rcases key (fun pc hs hlt => hn b hb pc (MachPlanSliceProofs.Strides.congr (ir := ir) (ir' := Reach.directView ir) (fun _ => rfl) hs) hlt) s hs with ⟨h1, h2, h3⟩ | h
+  · exact .inl ⟨h1, h2, fun pc h => h3 pc (MachPlanSliceProofs.Strides.congr (ir := Reach.directView ir) (ir' := ir) (fun _ => rfl) h)⟩
+  · exact .inr h
 
 #trjitt_verify_axioms noAccess_of
 #trjitt_verify_axioms flat_kinds

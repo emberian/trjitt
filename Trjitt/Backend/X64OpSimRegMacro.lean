@@ -33,6 +33,10 @@ inductive MacroSlot : IrOpView → Prop
       MacroSlot (.macroOp .sextShift64 sp ct ca d.val.toUInt8 s.val.toUInt8 r2 r3 a0 a1)
   | ubfx (sp ct ca : UInt8) (d s : Fin 10) (r2 r3 : UInt8) (a0 a1 : UInt32) (hc : decodeMacroCu ca ≤ decodeMacroCu ct) (h0 : a0.toNat < 64) (h1 : 0 < a1.toNat) (h2 : a1.toNat < 64) :
       MacroSlot (.macroOp .ubfx64 sp ct ca d.val.toUInt8 s.val.toUInt8 r2 r3 a0 a1)
+  | rot (sp ct ca : UInt8) (d s : Fin 10) (r2 r3 : UInt8) (a0 a1 : UInt32) (hc : decodeMacroCu ca ≤ decodeMacroCu ct) :
+      MacroSlot (.macroOp .rot64Imm sp ct ca d.val.toUInt8 s.val.toUInt8 r2 r3 a0 a1)
+  | shiftAdd (sp ct ca : UInt8) (d s i : Fin 10) (r3 : UInt8) (a0 a1 : UInt32) (hc : decodeMacroCu ca ≤ decodeMacroCu ct) (h : a0.toNat < 64) :
+      MacroSlot (.macroOp .shiftAdd64 sp ct ca d.val.toUInt8 s.val.toUInt8 i.val.toUInt8 r3 a0 a1)
 
 /-- **The guest's side**: a fixed price for one register. -/
 theorem macro_guest {op : IrOpView} (h : MacroSlot op) (p : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) :
@@ -43,7 +47,7 @@ theorem macro_guest {op : IrOpView} (h : MacroSlot op) (p : PackedIrProg) (sys :
     cases h <;> exact Nat.max_eq_left (by assumption)
   rw [e]
   cases h with
-  | lea _ _ _ d | lea10 _ _ _ d | zext _ _ _ d | sext _ _ _ d | ubfx _ _ _ d => exact ⟨d, _, rfl, rfl⟩
+  | lea _ _ _ d | lea10 _ _ _ d | zext _ _ _ d | sext _ _ _ d | ubfx _ _ _ d | rot _ _ _ d | shiftAdd _ _ _ d => exact ⟨d, _, rfl, rfl⟩
 
 theorem macro_cost {op : IrOpView} (h : MacroSlot op) : 1 ≤ opCuMax op := by
   cases h <;> exact Nat.le_trans (decodeMacroCu_pos _) (Nat.le_max_left _ _)
@@ -170,6 +174,8 @@ theorem macro_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf}
   | zext _ _ _ _ _ _ _ _ _ _ h => exact done hc rfl fun hf hr hx => sim_emitX64Op_zextShift64 a base hcu hpc hcold hs h hf hr hw wf hx hat
   | sext _ _ _ _ _ _ _ _ _ _ h => exact done hc rfl fun hf hr hx => sim_emitX64Op_sextShift64 a base hcu hpc hcold hs h hf hr hw wf hx hat
   | ubfx _ _ _ _ _ _ _ _ _ _ h0 h1 h2 => exact done hc rfl fun hf hr hx => sim_emitX64Op_ubfx64 a base hcu hpc hcold hs h0 h1 h2 hf hr hw wf hx hat
+  | rot => exact done hc rfl fun hf hr hx => sim_emitX64Op_rot64Imm a base hcu hpc hcold hs hf hr hw wf hx hat
+  | shiftAdd _ _ _ _ _ _ _ _ _ _ h => exact done hc rfl fun hf hr hx => sim_emitX64Op_shiftAdd64 a base hcu hpc hcold hs h hf hr hw wf hx hat
 
 #trjitt_verify_axioms sim_lea10
 #trjitt_verify_axioms macro_emitX64Op

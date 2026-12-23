@@ -12,7 +12,7 @@ every register value. `funded`, `underfunded` and `underfunded_trap` are three r
 
 namespace Trjitt.Backend.X64ColdFitsWitness
 
-open Trjitt.Sbpf Trjitt.Ir Trjitt.CAbiExports
+open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics.FrameSpec
 open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.X64SliceSim Trjitt.Backend.TargetCfgSim
 open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64HostOracle Trjitt.Backend.X64OpSimCall
@@ -56,7 +56,7 @@ theorem front4 : (sDeopt ir (drvInp plan)).exitStubs.size ≤ 2 ^ 16 ∧ (sDeopt
     (sDeopt ir (drvInp plan)).faultDescs.size ≤ 2 ^ 16 := by decide +kernel
 theorem front5 : (sDeopt ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 20 ∧ (sDeopt ir (drvInp plan)).coldRawPool.refs.size ≤ 2 ^ 20 := by decide +kernel
 theorem front6 : descOk ir plan.coldOocDescs[0]! = true ∧ descSpan plan.coldOocDescs plan.coldOocDescs.size ≤ 2 ^ 20 := by decide +kernel
-theorem takes : coldTakes ir 0 4 4 = true ∧ isPureFixedSlotOocBlock ir 0 4 = false := by decide +kernel
+theorem takes : runTakes ir 0 4 4 = true ∧ isPureFixedSlotOocBlock ir 0 4 = false := by decide +kernel
 
 theorem front : ColdFront ir plan := by
   obtain ⟨n, -, -, -, s, a, b, -, -, -, -, -, -, d⟩ := shape

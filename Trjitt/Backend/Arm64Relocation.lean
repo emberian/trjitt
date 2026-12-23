@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.Arm64OpSimDiv
 import Trjitt.Backend.Arm64StxSlot
 
@@ -27,39 +28,6 @@ open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.X64HostOracle (HostLayout HostSide)
 open Trjitt.Backend.X64OpSimDivMacro (divOp)
 open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx)
-
-/-- Signed word reach of a branch kind; `none` for `ADR`, whose field counts bytes. -/
-def kindBits (kind : UInt8) : Option Nat :=
-  if kind ≤ 1 then some 25 else if kind = 5 then none
-  else if kind ≤ 7 then some 18 else if kind ≤ 9 then some 13 else none
-
-/-- Words to spare on both sides, so that a target in reach of one word of a slot is in reach of
-    every word of it. -/
-abbrev slack : Nat := 32
-
-/-- The slack of a reach. A `TBZ` reaches 32 KiB, and the driver chooses its sites by an estimate with little to spare:
-    a block of 8165 words may end in a `TBZ` back to its start. Its slot has at most 3 words. -/
-def slackOf (bits : Nat) : Nat := if bits = 13 then 3 else slack
-
-/-- One recorded word: its target is resolved, both are word aligned, and the distance fits. -/
-def reaches (offs : Array UInt32) (f : Fixup) : Bool :=
-  let i := f.1.toNat / 4
-  let j := offs[f.2.1.toNat]!.toNat / 4
-  f.1.toNat % 4 == 0 && decide (f.2.1.toNat < offs.size) && offs[f.2.1.toNat]!.toNat % 4 == 0 &&
-  match kindBits f.2.2 with
-  | some bits => decide (i + slackOf bits ≤ j + 2 ^ bits) && decide (j + slackOf bits ≤ i + 2 ^ bits)
-  | none => decide (4 * i ≤ 4 * j + 2 ^ 20) && decide (4 * j < 4 * i + 2 ^ 20)
-
-/-- The recorded words follow one another without overlap and end inside the buffer. -/
-def chained (size : Nat) : List Fixup → Bool
-  | [] => true
-  | [f] => decide (f.1.toNat + 4 ≤ size)
-  | f :: g :: rest => decide (f.1.toNat + 4 ≤ g.1.toNat) && chained size (g :: rest)
-
-/-- **No branch of the final code was truncated.** -/
-def relocOk (cb : CodeBuf) (offs : Array UInt32) : Bool :=
-  decide (cb.bytes.size < 2 ^ 32) && chained cb.bytes.size cb.fixups.toList &&
-    cb.fixups.toList.all (reaches offs)
 
 /-- The longest `TBZ` the driver emits: a block of 8165 words at offset 128 that ends in a bit test back to its start counts 8191 in
     `partitionIslands` (24 for the reserve, one for the jump at the end of an island, one for the far form of the test). It is in reach with the

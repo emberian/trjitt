@@ -38,7 +38,7 @@ theorem guarded_local {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} 
     (h : GuardedOp ir fast F xmm gs pc op) : Local op := by
   cases h with
   | alu h _ => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
-  | fusedOp h | fork h => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
+  | fusedOp h | fork h | quot h => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
   | _ => exact ⟨by simp, by simp, by simp, by simp⟩
 
 /-- **Over the operations of a slice** the guest keeps what the relation knows of it. -/
@@ -290,6 +290,33 @@ theorem spill_shared {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option Window
     · obtain rfl : g = g' := by simpa using hg
       rcases hs0 with e | e <;> rcases hs1 with e' | e' <;> (try exact absurd (e.trans e'.symm) hd) <;> simp [spillOf, e, e']
 
+/-- **What a guarded slice emits in front of its rejoin label lies in the final buffer**, from the start of the block on. -/
+theorem placed_edge (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) {s : EmitState} {sl : MachSlice} {g0 : WindowGuardPlan}
+    {g1 : Option WindowGuardPlan} (hw0 : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) (A : After ir plan i (guardOut ir plan i s sl g0 g1)) :
+    Placed (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
+      (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) (blockS0 ir plan i) (edgePart ir plan i s sl g0 g1) := by
+  have hF := X.cov.fits
+  have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
+  have wsT := walk_guardOut hw0 sl g0 g1
+  have P := placed_block hF X.starts hi'
+  have GS := P.good_at hw0 (wsT.trans A.walk)
+  have gT := A.walk.cb
+  have zT := A.tidy.size
+  unfold guardOut at gT zT
+  rw [pushColdDeopt_cb, markTargetHere_cb] at gT
+  have wsO : Walk (fixedIds ir (drvInp plan)) s (edgePart ir plan i s sl g0 g1) :=
+    ((inferInstance : Walk _ s (guardsPart ir plan i s sl g0 g1)).trans (walk_bodyPart hw0 sl g0 g1)).trans (walk_edgePart s sl g0 g1)
+  have hSh : Small (hot ir (drvInp plan) (i + 1)).1 := small_hot hF hi'
+  have zO : (edgePart ir plan i s sl g0 g1).targetOffs.size ≤ (hot ir (drvInp plan) (i + 1)).1.targetOffs.size := by
+    have := mark_size (edgePart ir plan i s sl g0 g1) s.allocTarget.1.allocTarget.2
+    rcases hq : (edgePart ir plan i s sl g0 g1).markTargetHere s.allocTarget.1.allocTarget.2 with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
+    rw [hq] at this zT
+    rw [← this]; exact zT
+  have hSO : Small (edgePart ir plan i s sl g0 g1) := ⟨Nat.lt_of_le_of_lt zO hSh.1, Nat.lt_of_le_of_lt gT.le hSh.2⟩
+  exact ⟨P.good, P.targets, hSO, ext_compiled hF (wsO.good hSO GS).wf (gT.trans (grew_hot hF hi')), Nat.le_trans zO P.ids, P.buf, P.jump,
+    fun x x0 x1 => inside_before hF (x0.good (x1.small hSO) P.good).wf
+      (((x1.cb.trans gT).trans (hot_to_fault ir plan (i := i + 1) hi').1).trans (fault_to_ooc hF))⟩
+
 /-- **A guarded slice whose windows are held.** The host is behind the checks and the copies of their pointers. It ends behind the slots
     the guards serve with the guest behind their operations, or it is over the edge to the next block. -/
 theorem guarded_tail (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan.blocks.size → Broke arch a ir plan fast H i) {i : Nat}
@@ -319,12 +346,6 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
   have hcle := hr.cu_le
   have wsT := walk_guardOut hw0 sl g0 g1
   have A := after_of_rest hr (hw0.trans wsT) ht
-  have P := placed_block hF X.starts hi'
-  have GS := P.good_at hw0 (wsT.trans A.walk)
-  have gT := A.walk.cb
-  have zT := A.tidy.size
-  unfold guardOut at gT zT
-  rw [pushColdDeopt_cb, markTargetHere_cb] at gT
   have I := X.image
   have eimg := image_eq ir plan
   -- the emission from the checks on
@@ -334,20 +355,7 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
   have wB : Walk (fixedIds ir (drvInp plan)) r (bodyPart ir plan i s sl g0 g1) := by unfold bodyPart; infer_instance
   have wO : Walk (fixedIds ir (drvInp plan)) (bodyPart ir plan i s sl g0 g1) (edgePart ir plan i s sl g0 g1) := walk_edgePart s sl g0 g1
   have w0r := (hw0.trans wq).trans wr
-  have wsO := ((wq.trans wr).trans wB).trans wO
-  have hSh : Small (hot ir (drvInp plan) (i + 1)).1 := small_hot hF hi'
-  have zO : (edgePart ir plan i s sl g0 g1).targetOffs.size ≤ (hot ir (drvInp plan) (i + 1)).1.targetOffs.size := by
-    have := mark_size (edgePart ir plan i s sl g0 g1) s.allocTarget.1.allocTarget.2
-    rcases hq : (edgePart ir plan i s sl g0 g1).markTargetHere s.allocTarget.1.allocTarget.2 with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
-    rw [hq] at this zT
-    rw [← this]; exact zT
-  have hSO : Small (edgePart ir plan i s sl g0 g1) := ⟨Nat.lt_of_le_of_lt zO hSh.1, Nat.lt_of_le_of_lt gT.le hSh.2⟩
-  have P' : Placed (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
-      (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) (blockS0 ir plan i)
-      (edgePart ir plan i s sl g0 g1) :=
-    ⟨P.good, P.targets, hSO, ext_compiled hF (wsO.good hSO GS).wf (gT.trans (grew_hot hF hi')), Nat.le_trans zO P.ids, P.buf, P.jump,
-      fun x x0 x1 => inside_before hF (x0.good (x1.small hSO) P.good).wf
-        (((x1.cb.trans gT).trans (hot_to_fault ir plan (i := i + 1) hi').1).trans (fault_to_ooc hF))⟩
+  have P' := placed_edge X hi hw0 A
   -- the operations
   have hbd := body_of_go (plan := hotPlan (drvInp plan)) (bmax := ((drvInp plan).block i).blockMaxCu.toNat) (w0 := (spillsOf ir plan i sl g0 g1).1)
     (w1 := (spillsOf ir plan i sl g0 g1).2) (K := innerCerts ir plan sl (guardPair g0 g1)) (show guardStop ir plan i g1 sl ≤ ir.numSlots by omega)
@@ -514,6 +522,7 @@ theorem held_step (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan.
     cases hs with
     | plain hk' => exact absurd (hk.symm.trans hk') hkind
     | lone g h => rw [h.body] at hb; cases hb
+    | pubkey g0 g1 h => rw [h.body] at hb; cases hb
     | guarded g0 g1 h hq =>
       have hsh : slRoute ir plan i sl ≠ none ∨ slBody ir plan i sl ≠ none := .inr (by rw [hb]; simp)
       obtain ⟨-, est⟩ := stop_shared (g1 := g1) hsh

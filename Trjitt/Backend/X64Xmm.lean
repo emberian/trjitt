@@ -373,4 +373,24 @@ def plan (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)
     prevEnd := b.endPc
   return s.hints
 
+/-- `p` holds below `n`. -/
+def allBelow (p : Nat → Bool) : Nat → Bool
+  | 0 => true
+  | n + 1 => p n && allBelow p n
+
+/-- Nothing would be read from a vector register twice: the only slices with window checks are comparisons of two keys, and no slot loads from the
+    frame. The slots are looked at only if the slices pass. -/
+def idle (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) : Bool :=
+  allBelow (fun i => (getBlock i).slices.all fun sl => match sl.kind, ir.getSlot sl.startPc.toNat with
+    | .plain, _ => true
+    | _, .macroOp .pubkeyEqBranch .. => true
+    | _, _ => false) n &&
+  allBelow (fun pc => match ir.getSlot pc with
+    | .fastFrameLoad .. => false
+    | _ => true) ir.numSlots
+
+/-- The plan the emitter follows. A comparison checks its windows anew: no certificate of the simulation goes past one. -/
+def planFor (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) : Plan :=
+  if idle ir n getBlock then Array.replicate ir.numSlots {} else plan ir n getBlock edges
+
 end Trjitt.Backend.X64Xmm

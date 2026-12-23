@@ -216,7 +216,7 @@ theorem saves_live (X : Setting arch a ir plan fast H) {x : EmitState} {h : X64X
   exact ⟨_, m2, r1.trans r2, L2, e2.trans e1, fun y => by rw [x2, x1, e1]⟩
 
 /-- **The certificates behind the copies.** -/
-theorem behind_hold {i : Nat} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} (G : GuardOk ir plan i fast sl g0 g1)
+theorem behind_hold {i : Nat} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} (G : HeadOk ir plan i sl g0 g1)
     {s t : State} {w0 w1 : Bool} (hC : AllHold ir.cfg HL cs st s) (hW : ∀ g ∈ guardPair g0 g1, Holds HL w0 w1 g st s)
     (hx : ∀ y, xmmLo t y = if (hintAt ir plan sl.startPc.toNat).save1 ≠ 0 ∧ y = xreg (hintAt ir plan sl.startPc.toNat).save1 then s.cpu.gpr.get rcx else
         if (hintAt ir plan sl.startPc.toNat).save0 ≠ 0 ∧ y = xreg (hintAt ir plan sl.startPc.toNat).save0 then s.cpu.gpr.get rdx else xmmLo s y) :

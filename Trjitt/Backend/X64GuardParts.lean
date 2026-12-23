@@ -109,6 +109,7 @@ theorem Chain.lift {R : EmitState → EmitState → Prop} (refl : ∀ s, R s s) 
       · exact trans (stub _ _) (code _ _)
       · exact trans (trans (stub _ _) (code _ _)) (code _ _)
     | guarded sl g0 g1 h => exact guards _ _ _ _
+    | pubkey sl g0 g1 h => exact guards _ _ _ _
     | mirror => exact code _ _
 
 theorem tidy_next (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) : Tidy (hot ir inp i).1 (hot ir inp (i + 1)).1 := by
@@ -146,7 +147,7 @@ theorem leaves_behind {s e : EmitState} {Q : Nat → IrOpView → Prop} {pc cu p
       | lone sl g h =>
         haveI : ∀ t, Leaves [] t (loneIn ir plan i t sl g) := fun t => by unfold loneIn; infer_instance
         infer_instance
-      | guarded sl g0 g1 h =>
+      | guarded sl g0 g1 h | pubkey sl g0 g1 h =>
         exact leaves_guardOut _ _ _ _ fun id hb => by
           unfold slBody at hb
           rw [ite_eq_right (by rw [beq_iff_eq]; intro e; rw [e] at hpc; exact absurd hpc (Nat.lt_irrefl _))] at hb

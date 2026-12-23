@@ -67,7 +67,7 @@ end X64Arch
 
 namespace X64Target
 
-open Trjitt.Sbpf Trjitt.EndToEnd Trjitt.CAbiExports
+open Trjitt.Sbpf Trjitt.EndToEnd
 open X64Machine X64Emit Arm64MemCallProofs.MovExit
 
 def arch : X64Arch := ⟨zellicBaseProfile,mkQuietOracle false,fun _ _ => rfl⟩
@@ -106,7 +106,7 @@ end Trjitt.Backend
 
 namespace Trjitt.Backend.X64Target
 
-open ZellicX86 Trjitt.Sbpf Trjitt.Ir Trjitt.EndToEnd Trjitt.CAbiExports
+open ZellicX86 Trjitt.Sbpf Trjitt.Ir Trjitt.EndToEnd
 open X64Machine X64Emit Arm64MemCallProofs.MovExit
 
 /-- Test the block in isolation. The epilogue label is bound at the
@@ -156,21 +156,10 @@ theorem block_steps :
     simpa only [atEpilogue, Bool.and_eq_true, beq_iff_eq, and_assoc] using h
   · contradiction
 
-private theorem compiled_of_accepted (prog : VerifiedProgram)
-    (h : verifyProgramWithConfig .v3 nonVacSbpfV3Text 0 (.forVersion .v3) = .ok prog) :
-    let p := cabiOptPass.run (liftVerifiedProgramWithRaw prog nonVacSbpfV3Text)
-    verifyAndCompilePacked .v3 (.forVersion .v3) nonVacSbpfV3Text 0 2 =
-      .ok (compileX64 p (buildMachPlan p (FastFrontend.buildBlockBoundsCfg p))).code := by
-  unfold verifyAndCompilePacked verifyAndCompilePackedWithPreset FastFrontend.verifyAndLiftPacked
-  rw [h]
-  rfl
-
-theorem compiled : verifyAndCompilePacked .v3 (.forVersion .v3) nonVacSbpfV3Text 0 2 =
-    .ok image.code := compiled_of_accepted program accepted
+theorem compiled : imageOf compileX64 .full .v3 (.forVersion .v3) nonVacSbpfV3Text 0 = .ok image.code := imageOf_of_verified accepted
 
 #trjitt_verify_axioms block_trace
 #trjitt_verify_axioms block_steps
-#trjitt_verify_axioms compiled_of_accepted
 #trjitt_verify_axioms compiled
 
 end Trjitt.Backend.X64Target

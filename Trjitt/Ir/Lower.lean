@@ -1,4 +1,5 @@
 import Trjitt.Ir.PackedSem
+import Trjitt.Backend.OpHeads
 
 /-!
 # Undoing the memory operations of the optimizer (`Trjitt.Ir.Lower`)
@@ -62,7 +63,8 @@ structure Lowered (q p : PackedIrProg) : Prop where
   leaders : q.leaders = p.leaders
   raw     : q.rawText = p.rawText
   empty   : ∀ i, (q.getSlot i == .empty) = (p.getSlot i == .empty)
-  slots   : ∀ pc, SameAt q p pc ∨ LoadsAt q p pc ∨ StoresAt q p pc
+  /-- Control reaches no other slots. -/
+  slots   : ∀ pc, pc < p.numSlots → Backend.Reach.Strides p 0 pc → SameAt q p pc ∨ LoadsAt q p pc ∨ StoresAt q p pc
 
 /-! ## 2. One step for one -/
 

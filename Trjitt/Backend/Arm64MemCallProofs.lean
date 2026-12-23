@@ -2,7 +2,7 @@ import Trjitt.Backend.Arm64MacroProofs
 import Trjitt.Backend.TargetCfgSim
 import Trjitt.Backend.IndexedWinGuard
 import Trjitt.EndToEndWitness
-import Trjitt.CAbiExports
+import Trjitt.Backend.TextImage
 
 /-!
 # ARM64 memory, linked control flow and execution of a compiled block
@@ -24,7 +24,7 @@ open Trjitt.Backend.BitVecBridges Trjitt.Backend.Arm64IsaLemmas
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.Arm64CoreSpecs
 open Trjitt.Backend.TargetCfgSim
-open Trjitt.EndToEnd Trjitt.CAbiExports
+open Trjitt.EndToEnd
 
 /-! ## Stores and instruction fetch
 
@@ -1601,18 +1601,8 @@ set_option maxRecDepth 8192
 theorem accepted : verifyProgramWithConfig .v3 nonVacSbpfV3Text 0 (.forVersion .v3) = .ok program := by
   rfl'
 
-private theorem compile_of_accepted (v : Version) (cfg : AgaveConfig)
-    (text : ByteArray) (prog : VerifiedProgram)
-    (h : verifyProgramWithConfig v text 0 cfg = .ok prog) :
-    let p := cabiOptPass.run (liftVerifiedProgramWithRaw prog text)
-    verifyAndCompilePacked v cfg text 0 1 =
-      .ok (compileArm64 p (buildMachPlan p (FastFrontend.buildBlockBoundsCfg p))).code := by
-  unfold verifyAndCompilePacked verifyAndCompilePackedWithPreset FastFrontend.verifyAndLiftPacked
-  rw [h]
-  rfl
-
-theorem compiled : verifyAndCompilePacked .v3 (.forVersion .v3) nonVacSbpfV3Text 0 1 = .ok bytes :=
-  compile_of_accepted _ _ _ _ accepted
+theorem compiled : imageOf compileArm64 .full .v3 (.forVersion .v3) nonVacSbpfV3Text 0 = .ok bytes :=
+  imageOf_of_verified accepted
 
 theorem guest : Trjitt.Sbpf.runFuel program defaultSyscallHandler 8 nonVacSbpfVm0 = .halt .ok result := by
   rfl'
@@ -1709,7 +1699,7 @@ actual C ABI result. Check all context registers and both meter values,
 and require a clean return to the saved address with the original SP. -/
 theorem compileArm64_e2e :
     verifyProgramWithConfig .v3 nonVacSbpfV3Text 0 (.forVersion .v3) = .ok program ∧
-    verifyAndCompilePacked .v3 (.forVersion .v3) nonVacSbpfV3Text 0 1 =
+    imageOf compileArm64 .full .v3 (.forVersion .v3) nonVacSbpfV3Text 0 =
       .ok (compileArm64 ir plan).code ∧
     Trjitt.Sbpf.runFuel program defaultSyscallHandler 8 nonVacSbpfVm0 = .halt .ok result ∧
     result.getReg 0 = 42 ∧ result.cu = 98 ∧ result.pc = 1 ∧

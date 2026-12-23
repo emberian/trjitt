@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.Arm64SliceSim
 
 /-!
@@ -33,11 +34,6 @@ theorem offsetOf_some {rg : MemRegion} {a len : UInt64} {o : Nat} (h : rg.offset
       exact Nat.mod_eq_of_lt (a - rg.vaddr).toBitVec.isLt
     · cases h
   · cases h
-
-/-- The access at displacement `off` of width `mw` lies in the frame below `r10`. This is the
-    condition under which the optimizer selects a fast-frame op on versions with fixed frames. -/
-def frameFits (F : Nat) (mw : MemWidth) (off : Int16) : Bool :=
-  decide (-(F : Int) ≤ off.toInt) && decide (off.toInt + mw.bytes.toNat ≤ 0)
 
 /-- Inside the frame, the guest access hits the stack region. -/
 theorem offsetOf_frame {F : Nat} {mw : MemWidth} {off : Int16} {rg : MemRegion} {r10 : UInt64}

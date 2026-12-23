@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64Cover
 import Trjitt.Backend.Arm64Live
 import Trjitt.Backend.Arm64BranchLinks
 import Trjitt.Backend.Arm64HelperWords
@@ -41,11 +42,6 @@ open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx xCu xWin0 xWin1 xCall
 
 /-! ## Covered programs -/
 
-/-- A memory access through the lookup helpers. -/
-def memSlot : IrOpView → Bool
-  | .ldx .. | .stx .. | .stImm .. => true
-  | _ => false
-
 /-- **The slots this file simulates.** `F` is the size of a stack frame. -/
 def SlotOk (F : Nat) (op : IrOpView) : Prop :=
   aluSlot op = true ∨ divSlot op = true ∨ branchSlot op = true ∨ memSlot op = true ∨ op = .exit ∨ op = .empty ∨ (∃ t, op = .callImm t) ∨
@@ -65,17 +61,6 @@ theorem SlotOk.meta {F : Nat} {op : IrOpView} (h : SlotOk F op) : opSlotStride o
     | exact condSlot_meta h
     | exact wideSlot_meta h
     | (obtain ⟨a, b, c, d⟩ := bumpOf_meta h; rw [a, b, c, d]; exact ⟨rfl, rfl, Nat.le_refl 1⟩)
-
-/-- An access through the window of guard `g`, inside the window. -/
-def winB (g : WindowGuardPlan) : IrOpView → Bool
-  | .fastWinLoad ws w _ base off d => ws == g.winSlot && base == g.baseReg && decide (g.minOff.toInt + (d.toNat : Int) = off.toInt) && decide (d.toNat + w.bytes.toNat ≤ g.span.toNat)
-  | .fastWinStoreReg ws w base _ off d | .fastWinStoreImm ws w base off d _ =>
-    ws == g.winSlot && base == g.baseReg && decide (g.minOff.toInt + (d.toNat : Int) = off.toInt) && decide (d.toNat + w.bytes.toNat ≤ g.span.toNat) && g.writable
-  | _ => false
-
-/-- What stands behind the window checks `gs` of a slice: operations that neither trap nor transfer control nor move a region. -/
-def heldSlot (F : Nat) (gs : List WindowGuardPlan) (op : IrOpView) : Bool :=
-  aluSlot op || macroSlot op || frameSlot F op || gs.any fun g => winB g op
 
 /-- The slot at `q` of a slice with checks `gs` that ends at `stop`. All but the last leave the windows' base registers alone. -/
 structure HeldOk (F : Nat) (gs : List WindowGuardPlan) (q stop : Nat) (op : IrOpView) : Prop where

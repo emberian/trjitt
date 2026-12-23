@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64VerifiedTarget
 import Trjitt.Backend.TargetAdequacy
 import Trjitt.Ir.OperandWf
@@ -23,6 +24,7 @@ namespace Trjitt.Backend.X64IrWf
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.X64EmitOps
 open Trjitt.Backend.X64Machine Trjitt.EndToEnd Trjitt.Emit.X64Encoder
+open Trjitt.Backend.X64PlannerCover (planOf)
 open Trjitt.Tactics.FrameSpec
 
 /-! ## 1. Slots for which the emitter appends nothing -/
@@ -124,10 +126,6 @@ def cexIr (ver : Version) (ops : List IrOpView) : PackedIrProg :=
       slots := Trjitt.ElfReloc.zeroByteArray (16 * ops.length)
       leaders := (BitSet.empty ops.length).set 0
       rawText := Trjitt.ElfReloc.zeroByteArray (8 * ops.length) }
-
-/-- The production plan of the C ABI. -/
-def planOf (ir : PackedIrProg) : MachPlan :=
-  buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 
 /-- The hot blocks of `planOf ir` in plan order, each emitted by `emitX64Block`, with the shared
     epilogue label bound at the end and all fixups resolved by `finalizeX64CodeBuf`. -/

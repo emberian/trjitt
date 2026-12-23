@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64Cover
 import Trjitt.Backend.Arm64ColdMid
 
 /-!
@@ -31,17 +32,6 @@ set_option autoImplicit false
 
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {H : HostCallContract ir.version env sys}
   {O : ExitCode → VmState → ArmState → Prop}
-
-/-- An instruction of the program's text the stepper runs, at slot `pc`. A callee has to return to a block or the end of the program. -/
-def textB (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) (i : Insn) : Bool :=
-  (IrOpView.ofInsn i).operandOk ir.version ir.numSlots pc &&
-  match i with
-  | .ja d | .jcc64Imm _ _ d _ | .jcc64Reg _ _ _ d | .jcc32Imm _ _ d _ | .jcc32Reg _ _ _ d => decide (0 ≤ (pc : Int) + 1 + d.toInt)
-  | .exit => true
-  | .callImm t => decide (t < 2 ^ 32) && afterB ir (pc + 1)
-  | .callReg _ => afterB ir (pc + 1)
-  | .callSyscall _ => plan.hasSyscalls && afterB ir (pc + 1)
-  | i => (encodeColdInsn ir.version i).isSome
 
 theorem easy_text {i : Insn} {pc : Nat} (hw : textB ir plan pc i = true) (hs : Stays ir i) : Easy ir pc i := by
   cases i with

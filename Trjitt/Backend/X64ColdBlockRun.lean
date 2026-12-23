@@ -177,7 +177,7 @@ abbrev descRun (ir : PackedIrProg) (plan : MachPlan) (j : Nat) : ColdPool × Boo
 
 omit h in
 /-- **What the emitter writes for a block whose words the pool took.** -/
-theorem cold_desc {j : Nat} (hnp : ¬ PureDesc ir plan.coldOocDescs[j]!) (hok : (descRun ir plan j).2 = true) :
+theorem cold_desc {j : Nat} (hnp : ¬ PureDesc ir plan.coldOocDescs[j]!) (hr : X64ColdMacro.replays ir plan.coldOocDescs[j]!.startPc.toNat plan.coldOocDescs[j]!.endPc.toNat = true) (hok : (descRun ir plan j).2 = true) :
     (sOoc ir (drvInp plan) (j + 1)).cb = emitItems (sOoc ir (drvInp plan) j).cb
       (oocSite (descPool ir plan j).refs.size.toUInt32 plan.coldOocDescs[j]!.startPc plan.coldOocDescs[j]!.blockMaxCu
         (ir.numSlots + 12).toUInt32 (ir.numSlots + 13).toUInt32) ∧
@@ -209,7 +209,7 @@ theorem cold_desc {j : Nat} (hnp : ¬ PureDesc ir plan.coldOocDescs[j]!) (hok : 
   rcases m with ⟨⟨_, _, _, _, _, _, _, crp, _, _⟩, cb⟩
   dsimp only at hm1 hm2
   subst hm1 hm2
-  simp only [EmitState.appendColdRun, appendAt_eq, hok, ↓reduceIte]
+  simp only [EmitState.appendColdRun, hr, EmitState.offerColdRun, appendAt_eq, hok, ↓reduceIte]
   exact ⟨transfer_items _ _ _ _ _ _, rfl⟩
 
 omit h in
@@ -246,7 +246,7 @@ theorem compiled_ooc_run {arch : X64Arch} {a : X64Abi} {sys : SyscallHandler}
     {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg)
     (hgap : ir.cfg.enableStackFrameGaps = false) (hir : PackedIrWf ir) (hop : OperandWf ir) (hwf : AbiWf a)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) {vmE : VmState} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop}
-    {j : Nat} (hj : j < plan.coldOocDescs.size) (hnp : ¬ PureDesc ir plan.coldOocDescs[j]!) (hok : (descRun ir plan j).2 = true)
+    {j : Nat} (hj : j < plan.coldOocDescs.size) (hnp : ¬ PureDesc ir plan.coldOocDescs[j]!) (hr : X64ColdMacro.replays ir plan.coldOocDescs[j]!.startPc.toNat plan.coldOocDescs[j]!.endPc.toNat = true) (hok : (descRun ir plan j).2 = true)
     (hunit : ∀ pc, plan.coldOocDescs[j]!.startPc.toNat ≤ pc → pc < plan.coldOocDescs[j]!.endPc.toNat → X64ColdMacro.ColdSlot ir pc)
     {st : PackedIrState} {s : State} (hpc : st.vm.pc = plan.coldOocDescs[j]!.startPc.toNat) 
     (hL : Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE (x64FrameBias ir plan.cfg) ret thunk
@@ -257,7 +257,7 @@ theorem compiled_ooc_run {arch : X64Arch} {a : X64Abi} {sys : SyscallHandler}
     rcases Nat.eq_zero_or_pos plan.coldOocDescs[j]!.blockMaxCu.toNat with h0 | h0
     · exact absurd (Or.inl (by omega)) hnp
     · exact h0
-  obtain ⟨c1, c2⟩ := cold_desc hnp hok
+  obtain ⟨c1, c2⟩ := cold_desc hnp hr hok
   obtain ⟨toks, hlin, hlen, hiss⟩ := path_of_success hpos (plan.coldOocDescs[j]!.endPc.toNat - plan.coldOocDescs[j]!.startPc.toNat + 1)
     (descPool ir plan j) plan.coldOocDescs[j]!.startPc.toNat 0 hok
   have hiss' : Issued (descPool ir plan j) toks (descPool ir plan (j + 1)) := by rw [c2]; exact hiss

@@ -20,7 +20,7 @@ structure Arm64Arch where
 
 namespace Arm64Target
 
-open Trjitt.Sbpf Trjitt.Ir Trjitt.EndToEnd Trjitt.CAbiExports
+open Trjitt.Sbpf Trjitt.Ir Trjitt.EndToEnd
 open Arm64MemCallProofs Arm64MemCallProofs.MovExit Arm64ProofBase Arm64ExtStepper Arm64Emit
 open Trjitt.Emit.Arm64Stepper Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
 

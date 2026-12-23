@@ -351,9 +351,12 @@ end
 
 /-! ## From a run to a step -/
 
+/-- What a macro leaves: a quiet step, with the registers of its run but for a reloaded window. -/
+def RanTo (feat : Features) (r0 r1 : Bool) (G : Gprs) : Effect := fun st s st' t => Quiet feat st s st' t ∧ t.cpu.gpr = reloadGprs s r0 r1 G
+
 /-- **The step of a macro of cost `c`** out of a debit of `mx`, from a run that leaves the successor's registers and the difference on the
     meter. A window reload may follow the run. -/
-theorem span_of_sym (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {n c mx : Nat} {ir : PackedIrProg}
+theorem span_of_sym_to (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {n c mx : Nat} {ir : PackedIrProg}
     {sys : SyscallHandler} {st st' : PackedIrState} {ms : X64Arch.MachineState} {vmR : VmState} {G : Gprs} {Φ : Rflags → Prop} (c0 c1 w0 w1 : Bool)
     (hrel : X64Boundary ms.1 st (n + mx)) (hc : c ≤ mx)
     (guest : (stepPackedIr ir sys st = .cont st' ∧ c = 1) ∨ ∃ short, stepPackedIr ir sys st = .contSpan (c - 1) st' short ∧ 1 < c)
@@ -362,7 +365,7 @@ theorem span_of_sym (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Arra
     (hcu : G.get x64Cu = ms.1.cpu.gpr.get x64Cu + BitVec.ofNat 64 (mx - c))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (ext : X64Ext (reloadWindows b1 c0 c1 w0 w1) cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c n st'.vm.pc
+    SpanStep a (RanTo a.profile.feat (c0 && w0) (c1 && w1) G) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c n st'.vm.pc
       (x64RemapOff cb offs (reloadWindows b1 c0 c1 w0 w1).bytes.size) := by
   obtain ⟨bs, k, h1, h2, h3, h4⟩ := S
   obtain ⟨e2b, e2f⟩ := reloadWindows_emits b1 c0 c1 w0 w1
@@ -386,11 +389,27 @@ theorem span_of_sym (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Arra
     rw [keep r (Ne.symm (hot_ne_win (.inl rfl) r hr)) (Ne.symm (hot_ne_win (.inr rfl) r hr))]; exact h3 r hr) (by decide)
   have hsz : 11 ≤ vmR.regs.size := by rw [← succ.regs, succ.size]; exact hrel.1.2.1
   refine ⟨st', mt, k', guest, rfl, succ.cu, succ.size, succ.cold, hstep, ⟨x64SimRel_of_regs (vm := vmR) ⟨hst.tf_false, hsz, fun i => ?_⟩ succ.regs, ?_⟩,
-    ⟨hst.rip_eq, loadedX64_of_same_mem_pkru hat.2 (by rw [hst.proc_eq]) hst.pkru_eq⟩, ⟨hf, succ.mem, succ.frames, succ.r10⟩⟩
+    ⟨hst.rip_eq, loadedX64_of_same_mem_pkru hat.2 (by rw [hst.proc_eq]) hst.pkru_eq⟩, ⟨⟨hf, succ.mem, succ.frames, succ.r10⟩, hst.gprs_eq⟩⟩
   · rw [hst.gprs_eq, keep _ (Ne.symm (win_ne_hostReg (.inl rfl) i)) (Ne.symm (win_ne_hostReg (.inr rfl) i))]; exact hr i
   · rw [hst.gprs_eq, keep _ (Ne.symm (win_ne_cu (.inl rfl))) (Ne.symm (win_ne_cu (.inr rfl))), hcu, hrel.2, succ.cu]
     exact cu_refund_span st.vm.cu n c mx hc
 
+/-- The same, without the registers. -/
+theorem span_of_sym (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {n c mx : Nat} {ir : PackedIrProg}
+    {sys : SyscallHandler} {st st' : PackedIrState} {ms : X64Arch.MachineState} {vmR : VmState} {G : Gprs} {Φ : Rflags → Prop} (c0 c1 w0 w1 : Bool)
+    (hrel : X64Boundary ms.1 st (n + mx)) (hc : c ≤ mx)
+    (guest : (stepPackedIr ir sys st = .cont st' ∧ c = 1) ∨ ∃ short, stepPackedIr ir sys st = .contSpan (c - 1) st' short ∧ 1 < c)
+    (succ : SpanSucc st st' c vmR) (h10 : SrcOk a.profile.feat ms.1 st.vm 10)
+    (S : Sym a.profile (st.vm.getReg 10) ms.1.cpu.gpr b b1 G Φ) (hr : Holds vmR G)
+    (hcu : G.get x64Cu = ms.1.cpu.gpr.get x64Cu + BitVec.ofNat 64 (mx - c))
+    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (ext : X64Ext (reloadWindows b1 c0 c1 w0 w1) cb)
+    (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) ms.1) :
+    SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c n st'.vm.pc
+      (x64RemapOff cb offs (reloadWindows b1 c0 c1 w0 w1).bytes.size) := by
+  obtain ⟨st1, mt, k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := span_of_sym_to a base c0 c1 w0 w1 hrel hc guest succ h10 S hr hcu hw wf ext hat
+  exact ⟨st1, mt, k, h1, h2, h3, h4, h5, h6, h7, h8, h9.1⟩
+
+#trjitt_verify_axioms span_of_sym_to
 #trjitt_verify_axioms span_of_sym
 
 end Trjitt.Backend.X64SymRun

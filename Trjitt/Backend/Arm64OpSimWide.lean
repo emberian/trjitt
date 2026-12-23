@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.Arm64OpSimCondMacro
 
 /-!
@@ -35,11 +36,6 @@ open Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.Arm64IsaLemmas (sbpfGpr xCu xTmp1 xTmp2 sbpfGpr_ne_31 sbpfGpr_ne_xTmp1 sbpfGpr_ne_xTmp2 sbpfGpr_ne_xCu sbpfGpr_inj)
 
 set_option autoImplicit false
-
-/-- The 128-bit macros. -/
-def wideSlot : IrOpView → Bool
-  | .macroOp .u128Add _ cT cA _ _ _ _ _ _ | .macroOp .u128Sub _ cT cA _ _ _ _ _ _ => cT != 0 && cA != 0
-  | _ => false
 
 theorem wideSlot_meta {op : IrOpView} (h : wideSlot op = true) : opSlotStride op = op.slotSpan ∧ op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu := by
   cases op <;> simp only [wideSlot, Bool.false_eq_true] at h

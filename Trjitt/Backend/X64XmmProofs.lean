@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64MemCallProofs
 import Trjitt.Ir.PassBase
 
@@ -198,9 +199,6 @@ theorem x64Frame_afterMovqGprFromXmm (feat : Features) (zones : ZoneMap) (s : St
 #trjitt_verify_axioms x64Frame_afterMovqGprFromXmm
 
 /-! ## 5. Reading back what was saved -/
-
-/-- The XMM register a planner slot byte names. -/
-def xreg (x : UInt8) : Fin 16 := ⟨x.toNat % 16, Nat.mod_lt _ (by decide)⟩
 
 theorem xreg_of_lt {x : UInt8} (hx : x.toNat < 16) : (⟨x.toNat, hx⟩ : Fin 16) = xreg x :=
   Fin.ext (Nat.mod_eq_of_lt hx).symm
@@ -507,9 +505,6 @@ theorem afterSaveWindows_spec (h : X64Xmm.Hint) (s : State)
 #trjitt_verify_axioms afterSaveWindows_spec
 
 /-! ## 8. `clearWindows` -/
-
-/-- Whether `clearWindows mask` zeroes XMM slot `i`. -/
-def clearSlot (mask : UInt16) (i : Nat) : Bool := mask &&& (1 <<< i.toUInt16) != 0
 
 def clearOneBytes (mask : UInt16) (i : Nat) : List Byte :=
   if clearSlot mask i then movqXmmFromGprBytes (xreg i.toUInt8) rax else []

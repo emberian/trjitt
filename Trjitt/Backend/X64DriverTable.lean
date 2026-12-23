@@ -522,9 +522,9 @@ instance walk_stubFor {B : Nat} {s : EmitState} (st : EmitState) (key : SharedSt
 instance len_stubFor {s : EmitState} (st : EmitState) (key : SharedStub) [h : Len s st] :
     Len s (st.stubFor key).1 := h.walk (walk_stubFor_self 0 st key)
 
-theorem walk_appendColdRun_self (B : Nat) (st : EmitState) (ir : PackedIrProg)
-    (sp ep cost : Nat) : Walk B st (st.appendColdRun ir sp ep cost).1 where
-  cb := by rw [appendColdRun_cb]; infer_instance
+theorem walk_offerColdRun_self (B : Nat) (st : EmitState) (ir : PackedIrProg)
+    (sp ep cost : Nat) : Walk B st (st.offerColdRun ir sp ep cost).1 where
+  cb := by rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact .refl _
   size := by rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact Nat.le_refl _
   targets := by rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
   good := fun _ hs => by
@@ -535,6 +535,13 @@ theorem walk_appendColdRun_self (B : Nat) (st : EmitState) (ir : PackedIrProg)
   tasks := by
     rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
     exact ⟨List.prefix_refl _, List.prefix_refl _, List.prefix_refl _, fun _ _ h => h, ColdOp.poolLe_appendRun _ ir sp ep cost⟩
+
+theorem walk_appendColdRun_self (B : Nat) (st : EmitState) (ir : PackedIrProg)
+    (sp ep cost : Nat) : Walk B st (st.appendColdRun ir sp ep cost).1 := by
+  unfold EmitState.appendColdRun
+  split
+  · exact walk_offerColdRun_self B st ir sp ep cost
+  · exact .refl _ _
 
 instance walk_appendColdRun {B : Nat} {s : EmitState} (st : EmitState) (ir : PackedIrProg)
     (sp ep cost : Nat) [h : Walk B s st] : Walk B s (st.appendColdRun ir sp ep cost).1 :=

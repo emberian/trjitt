@@ -46,6 +46,25 @@ theorem matchWinStorePair64_tail (h : matchWinStorePair64 p1 fl m live pc win hw
     have hs := ‹p1.getSlot (pc + 1) = _›
     subst_vars
     exact ⟨⟨⟨rfl, rfl, rfl⟩, _, _, _, hs, off_lo (by assumption), by rw [UInt16.toNat_toUInt32]; assumption⟩, Nat.le_refl _, rfl⟩
+
+theorem dst_ne {a b d s x : Reg} (h : BothOrders a b d s) (h1 : a ≠ x) (h2 : b ≠ x) : d ≠ x := by
+  rcases h with ⟨rfl, _⟩ | ⟨rfl, _⟩ <;> assumption
+
+/-- A register written by arithmetic on temporaries is one of them. -/
+syntax "temp_ne" : tactic
+macro_rules | `(tactic| temp_ne) => `(tactic| first | assumption | (refine dst_ne (by assumption) ?_ ?_ <;> temp_ne))
+
+theorem pk_load {a b t base : Reg} {oa ob : Int} {k : Nat} {ws : UInt8} {off : Int16} {d : UInt16} {r : Bool} {i : Nat} (hk : pkWord k = some (r, i))
+    (h1 : t ≠ a) (h2 : t ≠ b) (h3 : base = if r then b else a) (h4 : off.toInt = (if r then ob else oa) + (8 * i : Nat)) :
+    pkSlotOk a b oa ob k (.fastWinLoad ws .b8 t base off d) = true := by
+  unfold pkSlotOk
+  simp only [hk, Bool.and_eq_true, bne_iff_ne, ne_eq, beq_iff_eq]
+  exact ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩
+
+theorem pk_alu {a b x y : Reg} {oa ob : Int} {k : Nat} {op : AluOp} (hk : pkWord k = none ∧ k < 15) (ho : op = .xor ∨ op = .or)
+    (h1 : x ≠ a) (h2 : x ≠ b) : pkSlotOk a b oa ob k (.alu64Reg op x y) = true := by
+  rcases ho with rfl | rfl <;> simp [pkSlotOk, hk.1, hk.2, h1, h2]
+
 set_option maxHeartbeats 1000000 in
 theorem matchPubkeyEqBranch_tail (h : matchPubkeyEqBranch p1 fl m live pc win hw = some r) : RuleTail r := by
   unfold matchPubkeyEqBranch at h
@@ -54,10 +73,39 @@ theorem matchPubkeyEqBranch_tail (h : matchPubkeyEqBranch p1 fl m live pc win hw
     have h1 := ‹p1.getSlot (pc + 1) = _›
     have h2 := ‹p1.getSlot (pc + 2) = _›
     have h3 := ‹p1.getSlot (pc + 3) = _›
+    have h4 := ‹p1.getSlot (pc + 4) = _›
+    have h5 := ‹p1.getSlot (pc + 5) = _›
+    have h6 := ‹p1.getSlot (pc + 6) = _›
+    have h7 := ‹p1.getSlot (pc + 7) = _›
+    have h8 := ‹p1.getSlot (pc + 8) = _›
+    have h9 := ‹p1.getSlot (pc + 9) = _›
+    have h10 := ‹p1.getSlot (pc + 10) = _›
+    have h11 := ‹p1.getSlot (pc + 11) = _›
+    have h12 := ‹p1.getSlot (pc + 12) = _›
+    have h13 := ‹p1.getSlot (pc + 13) = _›
+    have h14 := ‹p1.getSlot (pc + 14) = _›
+    have h15 := ‹p1.getSlot (pc + 15) = _›
     split_ands
     subst_vars
-    exact ⟨⟨⟨rfl, rfl, rfl, by assumption⟩, _, _, _, _, _, _, _, _, _, _, _, h1, h2, h3, by assumption, by assumption,
-      ⟨by assumption, by assumption, by assumption, by assumption⟩, off_lo (by assumption)⟩, Nat.le_refl _, rfl⟩
+    refine ⟨⟨⟨rfl, rfl, rfl, by assumption⟩, _, _, _, _, _, _, _, _, _, _, _, h1, h2, h3, by assumption, by assumption,
+      ⟨by assumption, by assumption, by assumption, by assumption⟩, off_lo (by assumption), fun k k1 k2 => ?_⟩, Nat.le_refl _, rfl⟩
+    obtain rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl :
+      k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 ∨ k = 8 ∨ k = 9 ∨ k = 10 ∨ k = 11 ∨ k = 12 ∨ k = 13 ∨ k = 14 ∨ k = 15 := by omega
+    · rw [h1]; exact pk_load (r := true) (i := 0) rfl (by assumption) (by assumption) rfl (by simp)
+    · rw [h2]; exact pk_alu ⟨rfl, by decide⟩ (by simp) (by temp_ne) (by temp_ne)
+    · rw [h3]; exact pk_load (r := false) (i := 1) rfl (by assumption) (by assumption) rfl (by simp only [Bool.false_eq_true, ↓reduceIte]; omega)
+    · rw [h4]; exact pk_load (r := true) (i := 1) rfl (by assumption) (by assumption) rfl (by simp only [↓reduceIte]; omega)
+    · rw [h5]; exact pk_alu ⟨rfl, by decide⟩ (by simp) (by temp_ne) (by temp_ne)
+    · rw [h6]; exact pk_alu ⟨rfl, by decide⟩ (by simp) (by temp_ne) (by temp_ne)
+    · rw [h7]; exact pk_load (r := false) (i := 2) rfl (by assumption) (by assumption) rfl (by simp only [Bool.false_eq_true, ↓reduceIte]; omega)
+    · rw [h8]; exact pk_load (r := true) (i := 2) rfl (by assumption) (by assumption) rfl (by simp only [↓reduceIte]; omega)
+    · rw [h9]; exact pk_alu ⟨rfl, by decide⟩ (by simp) (by temp_ne) (by temp_ne)
+    · rw [h10]; exact pk_alu ⟨rfl, by decide⟩ (by simp) (by temp_ne) (by temp_ne)
+    · rw [h11]; exact pk_load (r := false) (i := 3) rfl (by assumption) (by assumption) rfl (by simp only [Bool.false_eq_true, ↓reduceIte]; omega)
+    · rw [h12]; exact pk_load (r := true) (i := 3) rfl (by assumption) (by assumption) rfl (by simp only [↓reduceIte]; omega)
+    · rw [h13]; exact pk_alu ⟨rfl, by decide⟩ (by simp) (by temp_ne) (by temp_ne)
+    · rw [h14]; exact pk_alu ⟨rfl, by decide⟩ (by simp) (by temp_ne) (by temp_ne)
+    · rw [h15]; rfl
 
 theorem matchRot64Imm_tail (h : matchRot64Imm p1 fl m live pc = some r) : RuleTail r := by
   unfold matchRot64Imm at h

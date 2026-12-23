@@ -77,29 +77,36 @@ section Runs
 variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Arch} {L : X64Site} {top F n n' k off off' : Nat} {fast : Bool}
   {b cb : CodeBuf} {offs : Array UInt32} {tid id next : UInt32} {st : PackedIrState} {ms : X64Arch.MachineState}
 
-/-- What a run that writes only the meter register, `rax`, `rcx` and the flags leaves. -/
-theorem host_of_run {img : ByteArray} {G : Gprs} (C : HostAt ver cfg a.profile.feat env L top fast F img off n st ms.1)
+/-- What a run that writes only the meter register, `rax`, `rcx` and the flags leaves. It keeps the vector registers. -/
+theorem host_of_run_vec {img : ByteArray} {G : Gprs} (C : HostAt ver cfg a.profile.feat env L top fast F img off n st ms.1)
     (r : Run a.profile env.code.base ms.1 k off' G) (hG : ∀ r, r ≠ x64Cu → r ≠ rax → r ≠ rcx → G.get r = ms.1.cpu.gpr.get r)
     (hcu : G.get x64Cu = st.vm.cu.toBitVec - BitVec.ofNat 64 n') :
-    ∃ mt, StepN a.machine k ms mt ∧ HostAt ver cfg a.profile.feat env L top fast F img off' n' st mt.1 := by
+    ∃ mt, StepN a.machine k ms mt ∧ HostAt ver cfg a.profile.feat env L top fast F img off' n' st mt.1 ∧ mt.1.cpu.vec = ms.1.cpu.vec := by
   obtain ⟨mt, hs, h⟩ := a.of_execSteps r ms.2
   obtain ⟨HL, hM⟩ := C.inv.mem
   have key : ∀ r : X64Reg, (((regBit x64Cu.val ||| regBit rax.val ||| regBit rcx.val ||| flagsBit) &&& regBit r.val) == 0) = true → r ≠ x64Cu ∧ r ≠ rax ∧ r ≠ rcx := by decide
   have hf : X64Frame a.profile.feat defaultZoneMap (regBit x64Cu.val ||| regBit rax.val ||| regBit rcx.val ||| flagsBit) 0 ms.1 mt.1 :=
     x64Frame_of_stateAt_mask h (fun r hr => hG r (key r hr).1 (key r hr).2.1 (key r hr).2.2) (by decide)
-  refine ⟨mt, hs, ⟨⟨h.tf_false, C.rel.1.2.1, fun i => ?_⟩, by rw [h.gprs_eq]; exact hcu⟩,
+  refine ⟨mt, hs, ⟨⟨⟨h.tf_false, C.rel.1.2.1, fun i => ?_⟩, by rw [h.gprs_eq]; exact hcu⟩,
     ⟨h.rip_eq, loadedX64_of_same_mem_pkru C.at_.2 (by rw [h.proc_eq]) h.pkru_eq⟩,
-    ⟨HL, memInv_quiet (st' := st) ⟨quietFrame hf (by decide), rfl, rfl, rfl⟩ hM⟩, C.inv.frame⟩
+    ⟨HL, memInv_quiet (st' := st) ⟨quietFrame hf (by decide), rfl, rfl, rfl⟩ hM⟩, C.inv.frame⟩, h.vec_eq⟩
   rw [h.gprs_eq, hG _ (hostReg_ne_x64Cu i) (hostReg_ne_rax i) (hostReg_ne_rcx i)]
   exact C.rel.1.2.2 i
+
+theorem host_of_run {img : ByteArray} {G : Gprs} (C : HostAt ver cfg a.profile.feat env L top fast F img off n st ms.1)
+    (r : Run a.profile env.code.base ms.1 k off' G) (hG : ∀ r, r ≠ x64Cu → r ≠ rax → r ≠ rcx → G.get r = ms.1.cpu.gpr.get r)
+    (hcu : G.get x64Cu = st.vm.cu.toBitVec - BitVec.ofNat 64 n') :
+    ∃ mt, StepN a.machine k ms mt ∧ HostAt ver cfg a.profile.feat env L top fast F img off' n' st mt.1 :=
+  have ⟨mt, hs, C, _⟩ := host_of_run_vec C r hG hcu
+  ⟨mt, hs, C⟩
 
 theorem small (o : Nat) : x64RemapOff cb offs o ≤ o := x64RemapOff_le_self _ _ _
 
 /-- **The door.** -/
-theorem door_host (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (hw : CodeBufFixupsWf b) (hid : IdAt cb offs tid id)
+theorem door_host_vec (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (hw : CodeBufFixupsWf b) (hid : IdAt cb offs tid id)
     (ext : X64Ext (door b id) cb)
     (C : HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) 0 st ms.1) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧
       HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
         (if st.vm.cu ≤ 0 then x64RemapOff cb offs offs[id.toNat]!.toNat else x64RemapOff cb offs (door b id).bytes.size) 0 st mt.1 := by
   have hcu : ms.1.cpu.gpr.get x64Cu = st.vm.cu.toBitVec := by rw [C.rel.2]; exact BitVec.sub_zero _
@@ -113,16 +120,25 @@ theorem door_host (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (h
     (by have := small (cb := cb) (offs := offs) (emitJccFixup (emitTest64rr b x64Cu x64Cu) .le id).bytes.size; rw [e2] at this; unfold door at hle; omega)
     (by have := small (cb := cb) (offs := offs) offs[id.toNat]!.toNat; have := hid.le; omega)
   rw [← e2] at r
-  obtain ⟨mt, hs, h⟩ := host_of_run (n' := 0) C r (fun _ _ _ _ => rfl) (by rw [hcu]; exact (BitVec.sub_zero _).symm)
-  refine ⟨_, mt, hs, ?_⟩
+  obtain ⟨mt, hs, h, hv⟩ := host_of_run_vec (n' := 0) C r (fun _ _ _ _ => rfl) (by rw [hcu]; exact (BitVec.sub_zero _).symm)
+  refine ⟨_, mt, hs, hv, ?_⟩
   by_cases h0 : st.vm.cu ≤ 0
   · rw [ite_eq_left h0]; rwa [ite_eq_left (by exact decide_eq_true h0)] at h
   · rw [ite_eq_right h0]; rwa [ite_eq_right (by simpa using h0)] at h
 
-/-- **The debit.** -/
-theorem pay_host (wf : X64RelaxFixupsWf cb) (hw : CodeBufFixupsWf b) (hn : n < 2 ^ 31) (ext : X64Ext (pay b n) cb)
+theorem door_host (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (hw : CodeBufFixupsWf b) (hid : IdAt cb offs tid id)
+    (ext : X64Ext (door b id) cb)
     (C : HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) 0 st ms.1) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
+      HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
+        (if st.vm.cu ≤ 0 then x64RemapOff cb offs offs[id.toNat]!.toNat else x64RemapOff cb offs (door b id).bytes.size) 0 st mt.1 :=
+  have ⟨k, mt, hs, _, C⟩ := door_host_vec wf hsize hw hid ext C
+  ⟨k, mt, hs, C⟩
+
+/-- **The debit.** -/
+theorem pay_host_vec (wf : X64RelaxFixupsWf cb) (hw : CodeBufFixupsWf b) (hn : n < 2 ^ 31) (ext : X64Ext (pay b n) cb)
+    (C : HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) 0 st ms.1) :
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧
       HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs (pay b n).bytes.size) n st mt.1 := by
   have hcu : ms.1.cpu.gpr.get x64Cu = st.vm.cu.toBitVec := by rw [C.rel.2]; exact BitVec.sub_zero _
   obtain ⟨hb, e1⟩ := lay_bytes offs tid hw wf (emitAlu64ri32_bytes b .sub x64Cu (Int32.ofInt n)) rfl ext
@@ -132,11 +148,18 @@ theorem pay_host (wf : X64RelaxFixupsWf cb) (hw : CodeBufFixupsWf b) (hn : n < 2
       x64RemapOff cb offs (pay b n).bytes.size := by
     unfold pay; rw [e1]; simp [RegInsn.bytes, iAlu64ri, RegInsn.set1]
   rw [e2] at r
-  obtain ⟨mt, hs, h⟩ := host_of_run (n' := n) C r (fun r hr _ _ => by
+  obtain ⟨mt, hs, h, hv⟩ := host_of_run_vec (n' := n) C r (fun r hr _ _ => by
       simp only [RegInsn.run, iAlu64ri, RegInsn.set1]; exact gprs_get_set_ne _ (Ne.symm hr) _) (by
       simp only [RegInsn.run, iAlu64ri, RegInsn.set1]
       rw [gprs_get_set_self, hcu, int32_ofNat_lt31_sext64 n hn]; rfl)
-  exact ⟨_, mt, hs, h⟩
+  exact ⟨_, mt, hs, hv, h⟩
+
+theorem pay_host (wf : X64RelaxFixupsWf cb) (hw : CodeBufFixupsWf b) (hn : n < 2 ^ 31) (ext : X64Ext (pay b n) cb)
+    (C : HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) 0 st ms.1) :
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
+      HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs (pay b n).bytes.size) n st mt.1 :=
+  have ⟨k, mt, hs, _, C⟩ := pay_host_vec wf hw hn ext C
+  ⟨k, mt, hs, C⟩
 
 /-- **A rung**: with `k` units or more left. -/
 theorem rung_host (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (hw : CodeBufFixupsWf b) (hk : k < 2 ^ 31)

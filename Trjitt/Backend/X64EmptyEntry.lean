@@ -236,6 +236,7 @@ def emptyEntry_adequate (hir : TargetIrWf ir) (hcanon : CanonicalPlanWf packedSe
   { sim := fun _ _ host _ => emptySim W host
     nonvacuous := fun _ _ _ hs hsys hm hr hS hsz =>
       host_entered hs hsz hsys hm hr hir.noGaps hir.callDepth_pos hir.callDepth_lt hir.frameSize_lt hS
+    units := fun _ _ _ _ _ => rfl
     accepts := fun _ _ _ _ _ _ he e => ⟨he.pc, he.regsWf, he.frames, rfl, e.call⟩
     loads := fun _ _ _ _ _ _ h => h.call.pre.env.loaded
     observes := fun _ _ _ _ _ _ _ h => ⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩ }

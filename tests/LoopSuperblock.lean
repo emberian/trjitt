@@ -9,7 +9,7 @@ open Trjitt.Ir Trjitt.Sbpf Trjitt.Backend
 private def checkLoop (text : ByteArray) (expected : Option (Bool × Bool)) : IO Unit := do
   let .ok p := FastFrontend.verifyAndLiftPacked .v3 {} text
     | throw <| IO.userError "loop input rejected"
-  for preset in [Trjitt.CAbiExports.OptPreset.quick, .full] do
+  for preset in [Trjitt.Ir.OptPreset.quick, .full] do
     let ir := preset.pass.run p
     let plan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
     let blk := plan.blocks[0]!
@@ -53,7 +53,7 @@ private def measureElf (path : String) : IO Unit := do
   let some ver := Version.ofFlags rel.eFlags | throw <| IO.userError "unsupported version"
   let .ok p := FastFrontend.verifyAndLiftPacked ver { textVaddr := rel.textVaddr } rel.text rel.entryPc
     | throw <| IO.userError s!"verification failed for {path}"
-  for preset in [Trjitt.CAbiExports.OptPreset.quick, .full] do
+  for preset in [Trjitt.Ir.OptPreset.quick, .full] do
     let ir := preset.pass.run p
     let plan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
     let edges := WindowEdges.plan ir plan.blocks

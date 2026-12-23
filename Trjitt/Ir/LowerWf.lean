@@ -18,19 +18,21 @@ variable {p : PackedIrProg} {deep : Bool} {pick : Nat → Bool}
 /-- What `lowerIr` leaves in a slot, against what was there. -/
 inductive SlotCase (p : PackedIrProg) (deep : Bool) (pick : Nat → Bool) (pc : Nat) : Prop
   /-- The same operation. -/
-  | same (h : lowerAt p deep pick pc = p.getSlot pc)
-      (h1 : (p.getSlot pc).readsTail = true → lowerAt p deep pick (pc + 1) = p.getSlot (pc + 1))
-      (h3 : (p.getSlot pc).isKey = true → lowerAt p deep pick (pc + 3) = p.getSlot (pc + 3))
+  | same (h : lowerAt p (headSet p) deep pick pc = p.getSlot pc)
+      (h1 : (p.getSlot pc).readsTail = true → lowerAt p (headSet p) deep pick (pc + 1) = p.getSlot (pc + 1))
+      (h3 : (p.getSlot pc).isKey = true → lowerAt p (headSet p) deep pick (pc + 3) = p.getSlot (pc + 3))
   /-- One access, written out. -/
-  | single (h : lowerAt p deep pick pc = lowerOp (p.getSlot pc)) (hn : (p.getSlot pc).isPair = false) (hk : (p.getSlot pc).isKey = false)
+  | single (h : lowerAt p (headSet p) deep pick pc = lowerOp (p.getSlot pc)) (hn : (p.getSlot pc).isPair = false) (hk : (p.getSlot pc).isKey = false)
+  /-- A comparison control does not reach. -/
+  | dead (h : lowerAt p (headSet p) deep pick pc = .nop 1) (hk : (p.getSlot pc).isKey = true) (hn : ¬ Strides p 0 pc)
   | loads (sp ct ca ws d1 d2 r3 : UInt8) (a0 a1 : UInt32) (ws' : UInt8) (b : Reg) (off : Int16) (d : UInt16)
       (e0 : p.getSlot pc = .macroOp .winLoadPair64 sp ct ca ws d1 d2 r3 a0 a1) (hsp : sp = 2)
       (e1 : p.getSlot (pc + 1) = .fastWinLoad ws' .b8 d2 b off d) (hb : d1 ≠ b) (ho : -32760 ≤ off.toInt)
-      (f0 : lowerAt p deep pick pc = .ldx .b8 d1 b (Int16.ofInt (off.toInt - 8))) (f1 : lowerAt p deep pick (pc + 1) = .ldx .b8 d2 b off)
+      (f0 : lowerAt p (headSet p) deep pick pc = .ldx .b8 d1 b (Int16.ofInt (off.toInt - 8))) (f1 : lowerAt p (headSet p) deep pick (pc + 1) = .ldx .b8 d2 b off)
   | stores (sp ct ca ws s1 s2 r3 : UInt8) (a0 a1 : UInt32) (ws' : UInt8) (b : Reg) (off : Int16) (d : UInt16)
       (e0 : p.getSlot pc = .macroOp .winStorePair64 sp ct ca ws s1 s2 r3 a0 a1) (hsp : sp = 2)
       (e1 : p.getSlot (pc + 1) = .fastWinStoreReg ws' .b8 b s2 off d) (ho : -32760 ≤ off.toInt)
-      (f0 : lowerAt p deep pick pc = .stx .b8 b s1 (Int16.ofInt (off.toInt - 8))) (f1 : lowerAt p deep pick (pc + 1) = .stx .b8 b s2 off)
+      (f0 : lowerAt p (headSet p) deep pick pc = .stx .b8 b s1 (Int16.ofInt (off.toInt - 8))) (f1 : lowerAt p (headSet p) deep pick (pc + 1) = .stx .b8 b s2 off)
 
 theorem isKey_tail {op : IrOpView} (h : op.isKey = true) : op.readsTail = true := by
   cases op with
@@ -63,25 +65,52 @@ theorem tail_plain (ht : TailsWf p) {pc : Nat} (hpc : pc < p.numSlots) (h : (p.g
       rw [e1]; exact ⟨rfl, fun h => by cases h⟩
   | _ => cases h
 
+/-- Nor does it read what stands behind it. -/
+theorem tail_quiet (ht : TailsWf p) {pc : Nat} (hpc : pc < p.numSlots) (h : (p.getSlot pc).readsTail = true) :
+    (p.getSlot (pc + 1)).readsTail = false ∧ ((p.getSlot pc).isKey = true → (p.getSlot (pc + 3)).readsTail = false) := by
+  have T := ht pc hpc
+  generalize hop : p.getSlot pc = op at T h
+  cases op with
+  | macroOp k =>
+    cases k <;> first | (cases h; done) | skip
+    · obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, e1, e2, e3, _⟩ := T
+      rw [e1, e3]; exact ⟨rfl, fun _ => rfl⟩
+    · obtain ⟨_, _, _, _, e1, _⟩ := T
+      rw [e1]; exact ⟨rfl, fun h => by cases h⟩
+    · obtain ⟨_, _, _, _, e1, _⟩ := T
+      rw [e1]; exact ⟨rfl, fun h => by cases h⟩
+  | _ => cases h
+
 theorem slot_case (hsz : p.slots.size = 16 * p.numSlots) (ht : TailsWf p) (pc : Nat) : SlotCase p deep pick pc := by
   by_cases out : p.numSlots ≤ pc
   · have e := getSlot_out hsz out
-    exact .same (by unfold lowerAt; rw [e]; simp [IrOpView.isPair, lowerOp]) (by rw [e]; exact fun h => by cases h) (by rw [e]; exact fun h => by cases h)
+    exact .same (by unfold lowerAt; rw [e]; simp [IrOpView.isKey, IrOpView.isPair, lowerOp]) (by rw [e]; exact fun h => by cases h) (by rw [e]; exact fun h => by cases h)
   have hpc : pc < p.numSlots := Nat.lt_of_not_le out
+  by_cases hdead : (p.getSlot pc).isKey = true ∧ (headSet p).test pc = false
+  · exact .dead (by unfold lowerAt; rw [hdead.1, hdead.2]; rfl) hdead.1 fun h => by
+      rw [(headSet_iff hpc).mpr h] at hdead; exact absurd hdead.2 (by decide)
+  have hlive : (p.getSlot pc).isKey = true → (headSet p).test pc = true := fun h => by
+    cases e : (headSet p).test pc with
+    | true => rfl
+    | false => exact absurd ⟨h, e⟩ hdead
+  have keyless : ∀ {x}, (p.getSlot x).readsTail = false → (p.getSlot x).isKey = false := fun {x} h => by
+    cases e : (p.getSlot x).isKey with
+    | false => rfl
+    | true => rw [isKey_tail e] at h; cases h
   -- the slot behind a macro that stays
   have held1 : (p.getSlot pc).isKey = true ∨ ((p.getSlot pc).isPair = true ∧ (pick pc && pick (pc + 1)) = false) →
-      lowerAt p deep pick (pc + 1) = p.getSlot (pc + 1) := fun h => by
+      lowerAt p (headSet p) deep pick (pc + 1) = p.getSlot (pc + 1) := fun h => by
     have hr : (p.getSlot pc).readsTail = true := h.elim isKey_tail fun h => isPair_tail h.1
-    refine lowerAt_held (tail_plain ht hpc hr).1 ?_
+    refine lowerAt_held (keyless (tail_quiet ht hpc hr).1) (tail_plain ht hpc hr).1 ?_
     unfold heldBack
     rw [Nat.add_sub_cancel]
     rcases h with h | ⟨h1, h2⟩
-    · rw [h]; simp
+    · rw [h, hlive h]; simp
     · rw [h1, h2]; simp
-  have held3 : (p.getSlot pc).isKey = true → lowerAt p deep pick (pc + 3) = p.getSlot (pc + 3) := fun h => by
-    refine lowerAt_held ((tail_plain ht hpc (isKey_tail h)).2 h).2 ?_
+  have held3 : (p.getSlot pc).isKey = true → lowerAt p (headSet p) deep pick (pc + 3) = p.getSlot (pc + 3) := fun h => by
+    refine lowerAt_held (keyless ((tail_quiet ht hpc (isKey_tail h)).2 h)) ((tail_plain ht hpc (isKey_tail h)).2 h).2 ?_
     unfold heldBack
-    rw [Nat.add_sub_cancel, h]; simp
+    rw [Nat.add_sub_cancel, h, hlive h]; simp
   cases hp : (p.getSlot pc).isPair with
   | false =>
     cases hk : (p.getSlot pc).isKey with
@@ -89,14 +118,14 @@ theorem slot_case (hsz : p.slots.size = 16 * p.numSlots) (ht : TailsWf p) (pc : 
       refine .same ?_ (fun _ => held1 (.inl hk)) held3
       have : lowerOp (p.getSlot pc) = p.getSlot pc := by
         revert hk; cases p.getSlot pc <;> first | exact fun _ => rfl | exact fun h => by cases h
-      unfold lowerAt; rw [hp, this]; simp
+      unfold lowerAt; rw [hp, this, hk, hlive hk]; simp
     | false =>
-      by_cases h : lowerAt p deep pick pc = lowerOp (p.getSlot pc)
+      by_cases h : lowerAt p (headSet p) deep pick pc = lowerOp (p.getSlot pc)
       · exact .single h hp hk
       · refine .same ?_ (fun h => ?_) (fun h => by rw [hk] at h; cases h)
         · unfold lowerAt at h ⊢
-          rw [hp] at h ⊢
-          simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
+          rw [hp, hk] at h ⊢
+          simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte] at h ⊢
           split at h
           · rename_i hc; rw [ite_eq_left hc]
           · exact absurd rfl h
@@ -111,29 +140,29 @@ theorem slot_case (hsz : p.slots.size = 16 * p.numSlots) (ht : TailsWf p) (pc : 
     cases hb : (pick pc && pick (pc + 1)) with
     | false =>
       refine .same ?_ (fun _ => held1 (.inr ⟨hp, hb⟩)) (fun h => by rw [hk] at h; cases h)
-      unfold lowerAt; rw [hp, hb]; simp
+      unfold lowerAt; rw [hp, hb, hk]; simp
     | true =>
-      have free : heldBack p pick (pc + 1) = false := by
+      have free : heldBack p (headSet p) pick (pc + 1) = false := by
         unfold heldBack
         rw [Nat.add_sub_cancel, hk, hb, hp]
-        cases h2 : (decide (3 ≤ pc + 1) && (p.getSlot (pc + 1 - 3)).isKey) with
+        cases h2 : (decide (3 ≤ pc + 1) && ((headSet p).test (pc + 1 - 3) && (p.getSlot (pc + 1 - 3)).isKey)) with
         | false => simp
         | true =>
           simp only [Bool.and_eq_true, decide_eq_true_eq] at h2
-          have := ((tail_plain ht (by omega) (isKey_tail h2.2)).2 h2.2).1
+          have := ((tail_plain ht (by omega) (isKey_tail h2.2.2)).2 h2.2.2).1
           rw [show pc + 1 - 3 + 2 = pc by omega, hp] at this; cases this
       have pk : pick (pc + 1) = true := by simp only [Bool.and_eq_true] at hb; exact hb.2
       have T := ht pc hpc
-      have next : ∀ {op}, p.getSlot (pc + 1) = op → op.isPair = false → op.isFrame = false → lowerAt p deep pick (pc + 1) = lowerOp op := fun e h1 h2 => by
-        unfold lowerAt; rw [e, h1, h2, pk, free]; simp
+      have next : ∀ {op}, p.getSlot (pc + 1) = op → op.isKey = false → op.isPair = false → op.isFrame = false → lowerAt p (headSet p) deep pick (pc + 1) = lowerOp op := fun e h0 h1 h2 => by
+        unfold lowerAt; rw [e, h0, h1, h2, pk, free]; simp
       generalize hop : p.getSlot pc = op at T hp
       cases op with
       | macroOp k sp ct ca r0 r1 r2 r3 a0 a1 =>
         cases k <;> first | (cases hp; done) | skip
         · obtain ⟨⟨h2, -⟩, b, off, d, e1, ⟨h3, -⟩, h4, -⟩ := T
-          exact .loads _ _ _ _ _ _ _ _ _ _ _ _ _ hop h2 e1 h3 h4 (by unfold lowerAt; rw [hop, e1, hb]; rfl) (next e1 rfl rfl)
+          exact .loads _ _ _ _ _ _ _ _ _ _ _ _ _ hop h2 e1 h3 h4 (by unfold lowerAt; rw [hop, e1, hb]; rfl) (next e1 rfl rfl rfl)
         · obtain ⟨⟨h2, -⟩, b, off, d, e1, h4, -⟩ := T
-          exact .stores _ _ _ _ _ _ _ _ _ _ _ _ _ hop h2 e1 h4 (by unfold lowerAt; rw [hop, e1, hb]; rfl) (next e1 rfl rfl)
+          exact .stores _ _ _ _ _ _ _ _ _ _ _ _ _ hop h2 e1 h4 (by unfold lowerAt; rw [hop, e1, hb]; rfl) (next e1 rfl rfl rfl)
       | _ => cases hp
 
 /-! ## 2. The steps -/
@@ -142,7 +171,7 @@ theorem slot_case (hsz : p.slots.size = 16 * p.numSlots) (ht : TailsWf p) (pc : 
 theorem lowerIr_lowered (hw : PackedIrWf p) (wf : OperandWf p) (ht : TailsWf p) : Lowered (lowerIr p deep pick) p := by
   have H := lowerIr_hdr (deep := deep) (pick := pick) hw.slotsSize
   have S := lowerIr_slot (deep := deep) (pick := pick) hw.slotsSize
-  refine ⟨H.version, H.cfg, H.entry, H.num, H.leaders, H.raw, fun i => by rw [S]; exact lowerAt_empty, fun pc => ?_⟩
+  refine ⟨H.version, H.cfg, H.entry, H.num, H.leaders, H.raw, fun i => by rw [S]; exact lowerAt_empty, fun pc _ hs => ?_⟩
   have span2 : ∀ {k ct ca r0 r1 r2 r3 a0 a1}, p.getSlot pc = .macroOp k 2 ct ca r0 r1 r2 r3 a0 a1 → pc + 1 < p.numSlots := fun {k ct ca r0 r1 r2 r3 a0 a1} e => by
     have hlt : pc < p.numSlots := Nat.lt_of_not_le fun h => by rw [getSlot_out hw.slotsSize h] at e; cases e
     have := wf pc hlt
@@ -162,6 +191,7 @@ theorem lowerIr_lowered (hw : PackedIrWf p) (wf : OperandWf p) (ht : TailsWf p) 
     refine .inl ⟨.inr (by rw [S]; exact h), fun k sp ct ca r0 r1 r2 r3 a0 a1 e => ⟨jcc, fun hk' => ?_, fun hk' => ?_⟩⟩
     · rw [e] at hn hk; rcases hk' with rfl | rfl | rfl <;> first | (cases hn; done) | cases hk
     · rw [e] at hk; subst hk'; cases hk
+  | dead _ _ hn => exact absurd hs hn
   | loads _ _ _ _ _ _ _ _ _ _ _ _ _ e0 hsp e1 hb ho f0 f1 =>
     subst hsp
     exact .inr (.inl ⟨span2 e0, _, _, _, _, _, _, _, _, _, _, _, _, _, _, e0, rfl, e1, hb, ho, by rw [S]; exact f0, by rw [S]; exact f1⟩)
@@ -175,14 +205,17 @@ theorem lowerOp_flow (op : IrOpView) : (lowerOp op).slotStride = op.slotStride �
   cases op <;> first | exact ⟨rfl, fun _ => rfl⟩ | exact ⟨rfl, fun h => by cases h⟩
 
 /-- Whole operations of `p` are whole operations of the lowered program. -/
-theorem strides_up (hw : PackedIrWf p) (ht : TailsWf p) {a i : Nat} (h : Strides p a i) : Strides (lowerIr p deep pick) a i := by
+theorem strides_up (hw : PackedIrWf p) (ht : TailsWf p) {a i : Nat} (h : Strides p a i) : Strides p 0 a → Strides (lowerIr p deep pick) a i := by
   have S := lowerIr_slot (deep := deep) (pick := pick) hw.slotsSize
   induction h with
-  | refl => exact .refl _
+  | refl => exact fun _ => .refl _
   | @step a b _ ih =>
+    intro h0
+    have ih := ih h0.snoc
     cases slot_case (deep := deep) (pick := pick) hw.slotsSize ht a with
     | same h => exact .step (by rw [S, h]; exact ih)
     | single h => exact .step (by rw [S, h, (lowerOp_flow _).1]; exact ih)
+    | dead _ _ hn => exact absurd h0 hn
     | loads _ _ _ _ _ _ _ _ _ _ _ _ _ e0 hsp e1 hb ho f0 f1 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ e0 hsp e1 ho f0 f1 =>
       subst hsp
       rw [e0] at ih
@@ -190,24 +223,24 @@ theorem strides_up (hw : PackedIrWf p) (ht : TailsWf p) {a i : Nat} (h : Strides
 
 /-- An operation of the lowered program is one of `p`, or the second access of a pair. -/
 theorem strides_down (hw : PackedIrWf p) (ht : TailsWf p) {a i : Nat} (h : Strides (lowerIr p deep pick) a i) :
-    ∀ b, Strides p b a → Strides p b i ∨
-      ∃ j, i = j + 1 ∧ Strides p b j ∧ (p.getSlot j).isPair = true ∧ ((lowerIr p deep pick).getSlot (j + 1)).slotStride = 1 ∧
+    Strides p 0 a → Strides p 0 i ∨
+      ∃ j, i = j + 1 ∧ Strides p 0 j ∧ (p.getSlot j).isPair = true ∧ ((lowerIr p deep pick).getSlot (j + 1)).slotStride = 1 ∧
         ((lowerIr p deep pick).getSlot (j + 1)).isBlockTerminator = false ∧ (p.getSlot j).slotStride = 2 ∧
         ((lowerIr p deep pick).getSlot (j + 1) == .empty) = false := by
   have S := lowerIr_slot (deep := deep) (pick := pick) hw.slotsSize
-  have key : ∀ n a, i - a ≤ n → Strides (lowerIr p deep pick) a i → ∀ b, Strides p b a → Strides p b i ∨
-      ∃ j, i = j + 1 ∧ Strides p b j ∧ (p.getSlot j).isPair = true ∧ ((lowerIr p deep pick).getSlot (j + 1)).slotStride = 1 ∧
+  have key : ∀ n a, i - a ≤ n → Strides (lowerIr p deep pick) a i → Strides p 0 a → Strides p 0 i ∨
+      ∃ j, i = j + 1 ∧ Strides p 0 j ∧ (p.getSlot j).isPair = true ∧ ((lowerIr p deep pick).getSlot (j + 1)).slotStride = 1 ∧
         ((lowerIr p deep pick).getSlot (j + 1)).isBlockTerminator = false ∧ (p.getSlot j).slotStride = 2 ∧
         ((lowerIr p deep pick).getSlot (j + 1) == .empty) = false := by
     intro n
     induction n with
     | zero =>
-      intro a hn h b hb
+      intro a hn h hb
       have := h.le
       obtain rfl : a = i := by omega
       exact .inl hb
     | succ n ih =>
-      intro a hn h b hb
+      intro a hn h hb
       cases h with
       | refl => exact .inl hb
       | step h =>
@@ -216,11 +249,12 @@ theorem strides_down (hw : PackedIrWf p) (ht : TailsWf p) {a i : Nat} (h : Strid
         | same e =>
           rw [S, e] at h hle
           have := (p.getSlot a).slotStride_pos
-          exact ih _ (by omega) h b hb.snoc
+          exact ih _ (by omega) h hb.snoc
         | single e =>
           rw [S, e, (lowerOp_flow _).1] at h hle
           have := (p.getSlot a).slotStride_pos
-          exact ih _ (by omega) h b hb.snoc
+          exact ih _ (by omega) h hb.snoc
+        | dead _ _ hn => exact absurd hb hn
         | loads _ _ _ _ _ _ _ _ _ _ _ _ _ e0 hsp e1 _ ho f0 f1 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ e0 hsp e1 ho f0 f1 =>
           subst hsp
           rw [S, f0] at h hle
@@ -233,27 +267,28 @@ theorem strides_down (hw : PackedIrWf p) (ht : TailsWf p) {a i : Nat} (h : Strid
             have h : Strides (lowerIr p deep pick) (a + 1 + 1) i := h
             have e2 := hb.snoc
             rw [e0] at e2
-            exact ih (a + 2) (by have : a + 1 + 1 ≤ i := hle; omega) h b e2
-  exact fun b hb => key _ a (Nat.le_refl _) h b hb
+            exact ih (a + 2) (by have : a + 1 + 1 ≤ i := hle; omega) h e2
+  exact key _ a (Nat.le_refl _) h
 
 /-- **Blocks of the lowered program start at operations.** -/
 theorem lowerIr_heads (hw : PackedIrWf p) (ht : TailsWf p) (F : HeadsWf p) : HeadsWf (lowerIr p deep pick) := by
   have H := lowerIr_hdr (deep := deep) (pick := pick) hw.slotsSize
   have S := lowerIr_slot (deep := deep) (pick := pick) hw.slotsSize
   refine .of_edges (by rw [H.num, H.leaders]; exact F.bits) (fun h => ?_) (fun i hi h => ?_) fun q i hq hlt ht' hm hi => ?_
-  · rw [H.entry]; exact strides_up hw ht (F.entry hw.entryLt)
-  · refine strides_up hw ht (F.leader (H.num ▸ hi) ?_)
+  · rw [H.entry]; exact strides_up hw ht (F.entry hw.entryLt) (.refl _)
+  · refine strides_up hw ht (F.leader (H.num ▸ hi) ?_) (.refl _)
     unfold PackedIrProg.isLeader at h ⊢; rwa [H.leaders] at h
   · rw [H.num] at hlt hi
-    rcases strides_down hw ht hq 0 (.refl _) with hq | ⟨j, rfl, -, -, -, h, -⟩
-    · have e : lowerAt p deep pick q = p.getSlot q := by
+    rcases strides_down hw ht hq (.refl _) with hq | ⟨j, rfl, -, -, -, h, -⟩
+    · have e : lowerAt p (headSet p) deep pick q = p.getSlot q := by
         rw [S] at ht'
         cases slot_case (deep := deep) (pick := pick) hw.slotsSize ht q with
         | same h => exact h
         | single h => rw [h] at ht' ⊢; exact (lowerOp_flow _).2 ht'
+        | dead _ _ hn => exact absurd hq hn
         | loads _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 => rw [f0] at ht'; cases ht'
       rw [S, e] at hm ht'
-      exact strides_up hw ht (F.lands hq hlt ht' (mem_starts_congr (fun j _ => by rw [S]; exact lowerAt_empty) hi hm) hi)
+      exact strides_up hw ht (F.lands hq hlt ht' (mem_starts_congr (fun j _ => by rw [S]; exact lowerAt_empty) hi hm) hi) (.refl _)
     · rw [h] at ht'; cases ht'
 
 /-! ## 4. The contract -/
@@ -274,10 +309,14 @@ theorem lowerOp_call (op : IrOpView) : (lowerOp op).isCall = op.isCall ∧ (op.i
 
 /-- Calls stay where they are. -/
 theorem lowerAt_call (hw : PackedIrWf p) (ht : TailsWf p) (pc : Nat) :
-    (lowerAt p deep pick pc).isCall = (p.getSlot pc).isCall ∧ ((p.getSlot pc).isCall = true → lowerAt p deep pick pc = p.getSlot pc) := by
+    (lowerAt p (headSet p) deep pick pc).isCall = (p.getSlot pc).isCall ∧ ((p.getSlot pc).isCall = true → lowerAt p (headSet p) deep pick pc = p.getSlot pc) := by
   cases slot_case (deep := deep) (pick := pick) hw.slotsSize ht pc with
   | same h => rw [h]; exact ⟨rfl, fun _ => rfl⟩
   | single h => rw [h]; exact lowerOp_call _
+  | dead h hk =>
+    have e : (p.getSlot pc).isCall = false := by
+      revert hk; cases p.getSlot pc <;> first | exact fun _ => rfl | exact fun h => by cases h
+    rw [h, e]; exact ⟨rfl, fun h => by cases h⟩
   | loads _ _ _ _ _ _ _ _ _ _ _ _ _ e0 _ _ _ _ f0 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ e0 _ _ _ f0 => rw [e0, f0]; exact ⟨rfl, fun h => by cases h⟩
 
 theorem lowerIr_operands (hw : PackedIrWf p) (wf : OperandWf p) (ht : TailsWf p) : OperandWf (lowerIr p deep pick) := fun pc hpc => by
@@ -288,6 +327,7 @@ theorem lowerIr_operands (hw : PackedIrWf p) (wf : OperandWf p) (ht : TailsWf p)
   cases slot_case (deep := deep) (pick := pick) hw.slotsSize ht pc with
   | same e => rw [e]; exact h
   | single e => rw [e]; exact lowerOp_ok h
+  | dead e => rw [e]; rfl
   | loads _ _ _ _ _ _ _ _ _ _ _ _ _ e0 hsp e1 _ _ f0 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ e0 hsp e1 _ f0 =>
     subst hsp
     rw [e0] at h
@@ -303,14 +343,36 @@ theorem lowerIr_operands (hw : PackedIrWf p) (wf : OperandWf p) (ht : TailsWf p)
       | exact ⟨h1.1.2, h.1.1.1.1.2⟩
 
 theorem lowerIr_frames (hw : PackedIrWf p) (ht : TailsWf p) (h : ∀ pc, pc < p.numSlots → FrameOpOk p.version p.cfg (p.getSlot pc)) {pc : Nat} (hpc : pc < p.numSlots) :
-    FrameOpOk p.version p.cfg (lowerAt p deep pick pc) := by
+    FrameOpOk p.version p.cfg (lowerAt p (headSet p) deep pick pc) := by
   have h := h pc hpc
   cases slot_case (deep := deep) (pick := pick) hw.slotsSize ht pc with
   | same e => rw [e]; exact h
   | single e =>
     rw [e]; revert h
     cases p.getSlot pc <;> first | exact fun h => h | exact fun _ => trivial
+  | dead e => rw [e]; trivial
   | loads _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 => rw [f0]; trivial
+
+/-- A slot of a pubkey comparison stays one: its load may lose the window. -/
+theorem lowerAt_pk {a b : Reg} {oa ob : Int} {k pc : Nat} (h : pkSlotOk a b oa ob k (p.getSlot pc) = true) :
+    pkSlotOk a b oa ob k (lowerAt p (headSet p) deep pick pc) = true := by
+  have hp : (p.getSlot pc).isPair = false := by
+    revert h; cases p.getSlot pc with
+    | macroOp => intro h; cases h
+    | _ => intro _; rfl
+  have hk : (p.getSlot pc).isKey = false := by
+    revert h; cases p.getSlot pc with
+    | macroOp => intro h; cases h
+    | _ => intro _; rfl
+  unfold lowerAt
+  rw [hp, hk]
+  simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+  split
+  · exact h
+  · revert h
+    cases p.getSlot pc with
+    | fastWinLoad ws w => cases w <;> exact id
+    | _ => first | exact id | (intro h; cases h)
 
 /-- The macros that stay still have their slots. -/
 theorem lowerIr_tails (hw : PackedIrWf p) (ht : TailsWf p) : TailsWf (lowerIr p deep pick) := fun pc hpc => by
@@ -324,20 +386,22 @@ theorem lowerIr_tails (hw : PackedIrWf p) (ht : TailsWf p) : TailsWf (lowerIr p 
     rw [e]
     by_cases hr : (p.getSlot pc).readsTail = true
     · have k1 := h1 hr
-      have k2 : (p.getSlot pc).isKey = true → lowerAt p deep pick (pc + 2) = p.getSlot (pc + 2) := fun hk => by
+      have k2 : (p.getSlot pc).isKey = true → lowerAt p (headSet p) deep pick (pc + 2) = p.getSlot (pc + 2) := fun hk => by
         have T := T
         generalize p.getSlot pc = op at T hk
         cases op with
         | macroOp k =>
           cases k <;> first | (cases hk; done) | skip
           obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, e2, _⟩ := T
-          unfold lowerAt; rw [e2]; simp [IrOpView.isPair, lowerOp]
+          unfold lowerAt; rw [e2]; simp [IrOpView.isKey, IrOpView.isPair, lowerOp]
         | _ => cases hk
       generalize p.getSlot pc = op at T hr h3 k2 ⊢
       cases op with
       | macroOp k =>
         cases k <;> first | (cases hr; done) | skip
-        · unfold TailOk at T ⊢; rw [S, S, S, k1, k2 rfl, h3 rfl]; exact T
+        · obtain ⟨h0, a, b, tA, tB, x, y, tA', oa, ob, da, db, e1, e2, e3, r1, r2, r3, r4, r5⟩ := T
+          exact ⟨h0, a, b, tA, tB, x, y, tA', oa, ob, da, db, by rw [S, k1]; exact e1, by rw [S, k2 rfl]; exact e2, by rw [S, h3 rfl]; exact e3,
+            r1, r2, r3, r4, fun k l1 l2 => by rw [S]; exact lowerAt_pk (r5 k l1 l2)⟩
         · unfold TailOk at T ⊢; rw [S, k1]; exact T
         · unfold TailOk at T ⊢; rw [S, k1]; exact T
       | _ => cases hr
@@ -353,6 +417,7 @@ theorem lowerIr_tails (hw : PackedIrWf p) (ht : TailsWf p) : TailsWf (lowerIr p 
       | pubkeyEqBranch => intro _ h; cases h
       | _ => exact fun _ _ => rfl
     | _ => exact fun _ _ => rfl
+  | dead e => rw [e]; trivial
   | loads _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 => rw [f0]; trivial
 
 theorem lowerIr_text (hw : PackedIrWf p) (ht : TailsWf p) (T : TextWf p) : TextWf (lowerIr p deep pick) := by
@@ -361,8 +426,8 @@ theorem lowerIr_text (hw : PackedIrWf p) (ht : TailsWf p) (T : TextWf p) : TextW
   have A : ∀ x, afterB (lowerIr p deep pick) x = afterB p x := fun x => by unfold afterB PackedIrProg.isLeader; rw [H.num, H.leaders]
   refine ⟨fun pc hpc hs he => ?_, fun pc hpc hc => ?_, fun pc hpc he i hd => ?_, fun pc hpc he x hd => ?_⟩
   · rw [H.num] at hpc
-    rcases strides_down hw ht hs 0 (.refl _) with h | ⟨j, rfl, -, -, -, -, -, h⟩
-    · have := lowerAt_empty (p := p) (deep := deep) (pick := pick) (pc := pc)
+    rcases strides_down hw ht hs (.refl _) with h | ⟨j, rfl, -, -, -, -, -, h⟩
+    · have := lowerAt_empty (p := p) (hd := headSet p) (deep := deep) (pick := pick) (pc := pc)
       rw [← S, he] at this
       exact T.walk pc hpc h (Classical.byContradiction fun hne => by rw [ne_empty.mpr hne] at this; cases this)
     · rw [he] at h; cases h
@@ -383,11 +448,12 @@ theorem lowerIr_text (hw : PackedIrWf p) (ht : TailsWf p) (T : TextWf p) : TextW
 
 /-- Every operation of the lowered program fits its slots. -/
 theorem lowerIr_fits (hw : PackedIrWf p) (ht : TailsWf p) (h : ∀ pc, pc < p.numSlots → (p.getSlot pc).fits = true) {pc : Nat} (hpc : pc < p.numSlots) :
-    (lowerAt p deep pick pc).fits = true := by
+    (lowerAt p (headSet p) deep pick pc).fits = true := by
   have h := h pc hpc
   cases slot_case (deep := deep) (pick := pick) hw.slotsSize ht pc with
   | same e => rw [e]; exact h
   | single e => rw [e]; revert h; cases p.getSlot pc <;> first | exact fun h => h | exact fun _ => rfl
+  | dead e => rw [e]; rfl
   | loads _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 | stores _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f0 => rw [f0]; rfl
 
 /-- **A backend compiles the lowered program.** -/

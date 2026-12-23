@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64DriverBind
 
 /-!
@@ -114,8 +115,6 @@ variable (ir : PackedIrProg) (plan : MachPlan)
 structure DriverFits : Prop where
   bytes : (compileX64CodeBuf ir plan).1.bytes.size < 2 ^ 31
   ids   : (compileX64CodeBuf ir plan).2.size < 2 ^ 32
-
-abbrev drvInp : X64Stream.Input := X64Stream.ofPlan plan
 
 theorem compiled_cb : (compileX64CodeBuf ir plan).1.bytes = (sEnd ir (drvInp plan)).cb.bytes ∧
     (compileX64CodeBuf ir plan).1.fixups = (sEnd ir (drvInp plan)).cb.fixups := by

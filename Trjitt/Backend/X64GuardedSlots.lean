@@ -1,5 +1,6 @@
 import Trjitt.Backend.X64OpSimRegMacro
 import Trjitt.Backend.X64ForkSlots
+import Trjitt.Backend.X64QuotSlot
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64OpSimWinGuard
 import Trjitt.Backend.X64OpSimWinMacro
@@ -18,6 +19,7 @@ set_option linter.unusedSimpArgs false
 namespace Trjitt.Backend.X64BlockRun
 
 open Trjitt.Backend.X64OpSimRegMacro
+open Trjitt.Backend.X64QuotSlot (QuotSlot quot_took quot_host)
 open Trjitt.Backend.X64OpSimMacro (sliceOp_macro ForkSlot fork_took fork_emitX64Op)
 open Trjitt.Backend.X64OpSimWinMacro (sim_winLoadPair sim_winStorePair)
 open Trjitt.Backend.X64ColdMacro (Windowless Cacheless pair_took storePair_took)
@@ -44,6 +46,7 @@ inductive GuardedOp (ir : PackedIrProg) (fast : Bool) (F : Nat) (xmm : X64Xmm.Pl
   | nop (c : UInt8) : GuardedOp ir fast F xmm gs pc (.nop c)
   | fusedOp {op : IrOpView} (h : MacroSlot op) : GuardedOp ir fast F xmm gs pc op
   | fork {op : IrOpView} (h : ForkSlot op) : GuardedOp ir fast F xmm gs pc op
+  | quot {op : IrOpView} (h : QuotSlot op) : GuardedOp ir fast F xmm gs pc op
   | window (ws : UInt8) (wr : Bool) (base : Sbpf.Reg) (mo : Int32) (span : UInt32) (hws : ws = 0 ∨ ws = 1) :
       GuardedOp ir fast F xmm gs pc (.checkedWindow ws wr base mo span)
   | frameLoad (w : MemWidth) (d : Fin 10) (off : Int16) (hf : fast = true) (hfit : frameFits F w off = true)
@@ -88,7 +91,7 @@ theorem GuardedOp.meta (h : GuardedOp ir fast F xmm gs pc op) : op.slotStride = 
   cases h with
   | alu h _ => cases h <;> exact ⟨rfl, Nat.le_of_ble_eq_true rfl, trivial⟩
   | fusedOp h => exact ⟨by cases h <;> rfl, macro_cost h, by cases h <;> trivial⟩
-  | fork h => exact ⟨h.meta.1, h.meta.2, by cases h <;> trivial⟩
+  | fork h | quot h => exact ⟨h.meta.1, h.meta.2, by cases h <;> trivial⟩
   | nop c =>
     refine ⟨rfl, ?_, trivial⟩
     show 1 ≤ if c == 0 then 1 else c.toNat
@@ -114,7 +117,7 @@ theorem sliceOp_guarded {env : SliceEnv} {pc cu : Nat} (s : EmitState) (hlt : pc
   | frameLoad w d off hf hfit hx => exact block (.run (.frameLoad w d off hf hfit) hx)
   | frameStoreReg w r off hr hf hfit hx => exact block (.run (.frameStoreReg w r off hr hf hfit) hx)
   | frameStoreImm w off imm hf hfit => exact block (.run (.frameStoreImm w off imm hf hfit) trivial)
-  | fusedOp h | fork h =>
+  | fusedOp h | fork h | quot h =>
     clear block
     rcases s with ⟨tk, b⟩
     cases h <;> rw [sliceOp_macro hlt hop, hslow]
@@ -194,6 +197,9 @@ theorem guarded_spares {sys : SyscallHandler} {st st' : PackedIrState}
   | fork hm =>
     obtain ⟨cu, d, v, h1, rfl⟩ := fork_took hm h
     exact spares_wrote h1
+  | quot hm =>
+    obtain ⟨cu, d, v, h1, rfl⟩ := quot_took hm h
+    exact spares_wrote h1
   | pair hn g hg' d1 d2 r3 ws t a0 a1 off delta hin =>
     obtain ⟨v1, v2, rfl, -⟩ := pair_took h
     refine ⟨extMemLayoutEq_refl _, fun r hr => ?_⟩
@@ -266,6 +272,9 @@ theorem guarded_next {sys : SyscallHandler} {st st' : PackedIrState} {c : Nat}
     exact ⟨rfl, hcold⟩
   | fork hm =>
     obtain ⟨cu, d, v, -, rfl⟩ := fork_took hm (h.imp (fun h => h.1) fun ⟨sh, h, _⟩ => ⟨_, sh, h⟩)
+    exact ⟨rfl, rfl⟩
+  | quot hm =>
+    obtain ⟨cu, d, v, -, rfl⟩ := quot_took hm (h.imp (fun h => h.1) fun ⟨sh, h, _⟩ => ⟨_, sh, h⟩)
     exact ⟨rfl, rfl⟩
   | pair hn g hg' d1 d2 r3 ws t a0 a1 off delta hin =>
     obtain ⟨v1, v2, rfl, -⟩ := pair_took (h.imp (fun h => h.1) fun ⟨sh, h, _⟩ => ⟨_, sh, h⟩)
@@ -352,7 +361,7 @@ variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler} {c
 theorem guarded_r10 {pc : Nat} {op : IrOpView} (h : GuardedOp ir fast F xmm gs pc op) : movesR10 op = false := by
   cases h with
   | alu h hs => exact (RunOp.alu (fast := fast) (F := F) h hs).r10
-  | fusedOp h | fork h => cases h <;> rfl
+  | fusedOp h | fork h | quot h => cases h <;> rfl
   | _ => rfl
 
 /-- **One operation on the host.** It needs no host call and cannot fail: the windows were checked. The guest pays `opCuMax` units
@@ -421,6 +430,19 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
     · rw [g3, int64_sub_nat_toInt_exact _ _ (by omega)]; omega
     · rw [g10, h]; unfold xmmLo; rw [g9.vec]
     · rw [g11, h]; unfold xmmLo; rw [g9.vec]
+  | quot h =>
+    rw [← hopv] at h ext hfund hrel
+    obtain ⟨st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9, g10, g11⟩ := quot_host a env.code.base (sys := sys) (b := b) (tk := tk) h hcu hpc hcold
+      (srcOk_of hM (by decide)) (by omega) hrel hw wf ext hat
+    rw [hopv] at g1 g2 g3 g8 hfund h
+    refine ⟨_, st', mt, k, g1, g6, g2, g5, ?_, g7, g8, memInv_quiet g9 hM, g9.vec, fun hc => ?_, fun _ => g10, fun hw0 h => ?_, fun _ h => ?_⟩
+    · rw [g3]; exact Int.le_of_eq (int64_sub_nat_toInt_exact _ _ (by omega)).symm
+    · cases h <;> cases hc
+    · have e : xmmLo mt.1 5 = xmmLo ms.1 5 := by unfold xmmLo; rw [g9.vec]
+      rcases g11 hw0 with e1 | e1
+      · rw [e1, h, e]
+      · rw [e1, e]
+    · rw [g10, h]; unfold xmmLo; rw [g9.vec]
   | pair hn g hg' d1 d2 r3 ws t a0 a1 off delta hin ho hs hd =>
     have hc : opCuMax (.macroOp .winLoadPair64 2 2 2 g.winSlot d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1) = 2 := rfl
     rw [hc] at hfund hrel ⊢

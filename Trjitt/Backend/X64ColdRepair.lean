@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64WinRestore
 import Trjitt.Backend.X64JumpRun
 import Trjitt.Backend.X64ScratchRun
@@ -32,9 +33,6 @@ open Trjitt.Backend.FrameGuest (frameFits load_stack)
 /-- The guest's 8 bytes at `r10 + off`. -/
 def slotVal (cfg : AgaveConfig) (st : PackedIrState) (off : Int16) : BitVec 64 :=
   ((st.vm.mem.loadWithCfg cfg .b8 (st.vm.getReg 10 + sextInt64 off.toInt)).getD 0).toBitVec
-
-/-- A vector register the invalidation mask names. -/
-def cleared (mask : UInt16) (l : List Nat) (y : Fin 16) : Bool := l.any fun i => clearSlot mask i && xreg i.toUInt8 == y
 
 /-- What the vector registers hold behind the repair. -/
 def repaired (cfg : AgaveConfig) (st : PackedIrState) (h : X64Xmm.Hint) (v : Fin 16 → BitVec 64) : Fin 16 → BitVec 64 :=

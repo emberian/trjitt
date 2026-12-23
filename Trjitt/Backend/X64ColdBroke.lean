@@ -6,7 +6,7 @@ import Trjitt.Backend.X64NativeBlock
 # Blocks the cold stepper finishes
 
 `broke_cold` is the `Broke` clause of the whole-program simulation for blocks of instructions and fixed-price macros: when the guest cannot pay for the block, the host runs it word by word up to the guest's halt.
-`coldTakes` is the check that the pool takes the block; it is a computation on the program.
+`runTakes` is the check that the pool is offered the block and takes it; it is a computation on the program.
 -/
 
 namespace Trjitt.Backend.X64ColdBroke
@@ -111,16 +111,10 @@ theorem fated_of_replay (hop : OperandWf ir) (hgap : ir.cfg.enableStackFrameGaps
           rw [hr'] at sem
           obtain ⟨vm', h1, h2⟩ := sem
           exact ⟨vm', .now h1, h2⟩
-      · -- the first half of a fused branch ends the path
-        have dec' := dec
-        rw [hF.dec] at dec'
-        simp only [Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at dec'
-        obtain ⟨rfl, rfl⟩ := dec'
-        cases tail with
-        | next _ _ d => exact absurd d (hF.last _ _)
-        | stop =>
-          obtain ⟨vm', h1, h2⟩ := hF.sem sys hsm hpc hsz (by simpa using hcu) hr
-          exact ⟨vm', .now h1, h2⟩
+      · -- the words of a macro that ends in a branch end the path
+        obtain ⟨r, e⟩ := branch_path hF (.next lt hlt dec tail)
+        obtain ⟨vm', h1, h2⟩ := hF.sem sys e hsm hpc hsz hca hcu hr
+        exact ⟨vm', .now h1, h2⟩
 
 /-- **An underfunded entry into a block of instructions and macros.** The host stands at the block's cold descriptor `j` with the debit taken.
     The guest halts where the run over the block's words does, and the host reports that halt to the C caller. The program need not be
@@ -130,7 +124,7 @@ theorem cold_block_ooc (h : DriverFits ir plan) (hserv : X64StoreFault.ServesFau
     (hj : j < plan.coldOocDescs.size) (eD : plan.coldOocDescs[j]! = X64Stream.header plan.blocks[i]!)
     (hnp : ¬ PureDesc ir (X64Stream.header plan.blocks[i]!))
     (hunit : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → ColdSlot ir pc)
-    (htake : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true)
+    (htake : runTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true)
     {vmE : VmState} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop} {st : PackedIrState} (m : X64Arch.MachineState × HostSide)
     (hpc : st.vm.pc = plan.blocks[i]!.startPc.toNat) (hcold : st.coldMidBlock = false)
     (hv : PackedIrStateValid st) (hca : Cacheless ir st)
@@ -143,7 +137,7 @@ theorem cold_block_ooc (h : DriverFits ir plan) (hserv : X64StoreFault.ServesFau
     · exact absurd (Or.inl (by show plan.blocks[i]!.blockMaxCu.toNat ≤ 1; omega)) hnp
     · exact h0
   obtain ⟨toks, hlin, hlen, hrun⟩ := compiled_ooc_run (j := j) h hserv hcfg hgap hir hop hwf himg hj (by rw [eD]; exact hnp)
-    (takes_any _ (by rw [eD]; exact htake)) (by rw [eD]; exact hunit) (by rw [eD]; exact hpc) (by rw [eD]; exact hL)
+    (by rw [eD]; exact (runTakes_yes htake).1) (takes_any _ (by rw [eD]; exact (runTakes_yes htake).2)) (by rw [eD]; exact hunit) (by rw [eD]; exact hpc) (by rw [eD]; exact hL)
   rw [eD] at hlin hlen
   have hlen' : toks.length + 1 = plan.blocks[i]!.blockMaxCu.toNat := hlen
   obtain ⟨k, t, hk, ⟨code, vm, hr, hh⟩, -⟩ := hrun m.2 m.1.2
@@ -157,7 +151,7 @@ theorem cold_block_ooc (h : DriverFits ir plan) (hserv : X64StoreFault.ServesFau
 theorem broke_cold (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size)
     (hnp : ¬ PureDesc ir (X64Stream.header plan.blocks[i]!))
     (hunit : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → ColdSlot ir pc)
-    (htake : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) :
+    (htake : runTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) :
     Broke arch a ir plan fast H i := by
   refine .of_halts fun vmE st m A hu => ?_
   obtain ⟨j, hj, eD, hL⟩ := A.live
@@ -169,10 +163,10 @@ theorem broke_cold (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.
 def ColdOk (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Prop :=
   PureDesc ir (X64Stream.header plan.blocks[i]!) ∨
   ((∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → ColdSlot ir pc) ∧
-    coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) ∨
-  (coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = false ∧
+    runTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) ∨
+  (runTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = false ∧
     Strides ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat ∧
-    ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → X64Native.NativeSlot (ir.getSlot q) ∨ ∃ i t, X64ColdMacro.PairAt ir q i t)
+    ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat → X64Native.CopySlot ir q)
 
 /-- A pure block is a walk of single slots. -/
 theorem pure_strides {ir : PackedIrProg} {s e : Nat} (h : isPureFixedSlotOocBlock ir s e = true) :

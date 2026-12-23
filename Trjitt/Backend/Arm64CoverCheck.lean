@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64Cover
 import Trjitt.Backend.Arm64PureOoc
 import Trjitt.Backend.X64CoverCheck
 import Trjitt.Backend.X64ColdSliceGuest
@@ -26,12 +27,6 @@ open Trjitt.Backend.Arm64OpSimMacro (macroSlot condSlot wideSlot)
 
 /-! ## Slots -/
 
-def slotB (F : Nat) (op : IrOpView) : Bool :=
-  aluSlot op || divSlot op || branchSlot op || memSlot op || frameSlot F op || macroSlot op || condSlot op || wideSlot op || (bumpOf op).isSome ||
-    match op with
-    | .exit | .empty | .callImm _ | .callSyscall _ | .callReg _ => true
-    | _ => false
-
 theorem slotB_sound {F : Nat} {op : IrOpView} (h : slotB F op = true) : SlotOk F op := by
   simp only [slotB, Bool.or_eq_true] at h
   rcases h with ((((((((h | h) | h) | h) | h) | h) | h) | h) | h) | h
@@ -53,37 +48,9 @@ theorem slotB_sound {F : Nat} {op : IrOpView} (h : slotB F op = true) : SlotOk F
 
 /-! ## Blocks -/
 
-/-- Slice `k` of block `i`, with its checks from the edge plan `edges`. -/
-def edgeSlice (plan : MachPlan) (edges : Array WindowEdges.Entry) (i k : Nat) : MachSlice :=
-  if k == 0 then { plan.blocks[i]!.slices[k]! with kind := edges[i]!.kind } else plan.blocks[i]!.slices[k]!
-
-/-- A slot behind the checks `gs` of a slice that ends at `z`. -/
-def heldB (F : Nat) (gs : List WindowGuardPlan) (z q : Nat) (op : IrOpView) : Bool :=
-  heldSlot F gs op && (decide (z ≤ q + op.slotStride) || gs.all fun g => op.defRegMask &&& IrOpView.regBit g.baseReg == 0)
-
 theorem heldB_sound {F : Nat} {gs : List WindowGuardPlan} {z q : Nat} {op : IrOpView} (h : heldB F gs z q op = true) : HeldOk F gs q z op := by
   simp only [heldB, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, List.all_eq_true, beq_iff_eq] at h
   exact ⟨h.1, fun hlt g hg => h.2.resolve_left (by omega) g hg⟩
-
-/-- A slice holds slots the simulation has. One with checks holds what may stand behind them, and the cold stepper can replay all of it. -/
-def sliceB (ir : PackedIrProg) (sl : MachSlice) : Bool :=
-  let gs := guardsOf sl.kind
-  let a := sl.startPc.toNat
-  let z := sl.endPc.toNat
-  if gs.isEmpty then walkAll ir (fun _ => slotB ir.cfg.stackFrameSize) z (z - a + 1) a
-  else walkAll ir (heldB ir.cfg.stackFrameSize gs z) z (z - a + 1) a && (gs.all (fun g => decide (g.baseReg.toNat < 11) && decide (0 < g.span.toNat)) &&
-    ((match gs with | [g, h] => winRegOf g.winSlot != winRegOf h.winSlot | _ => true) && (coldTakes ir a z 0 && (linearDeoptEnd ir a z == z && wholeAll ir z (z - a) a))))
-
-/-- No window crosses the end of block `i`, and each of its slices passes. -/
-def blockB (ir : PackedIrProg) (plan : MachPlan) (edges : Array WindowEdges.Entry) (i : Nat) : Bool :=
-  !edges[i]!.reuseNext && (List.range plan.blocks[i]!.slices.size).all fun k => sliceB ir (edgeSlice plan edges i k)
-
-/-- The planner's table has the block of every leader. -/
-def tableB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
-  (List.range ir.numSlots).all fun pc => !ir.isLeader pc || (decide (pc < plan.callxTable.size) &&
-    match plan.callxTable[pc]! with
-    | .directLeader bid => decide (bid.toNat < plan.blocks.size) && plan.blocks[bid.toNat]!.startPc.toNat == pc
-    | _ => false)
 
 theorem tableB_sound {ir : PackedIrProg} {plan : MachPlan} (h : tableB ir plan = true) (hs : (fin ir plan).1.bytes.size < 2 ^ 31) : TableOk ir plan := by
   refine ⟨fun pc hpc hl => ?_, hs⟩
@@ -95,23 +62,6 @@ theorem tableB_sound {ir : PackedIrProg} {plan : MachPlan} (h : tableB ir plan =
   cases plan.callxTable[pc]! with
   | directLeader bid => exact fun h => by simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h; exact ⟨bid, rfl, h.2⟩
   | _ => exact fun h => absurd h.2 Bool.false_ne_true
-
-/-- The check of the program and its plan. -/
-def planB (ir : PackedIrProg) (plan : MachPlan) : Bool :=
-  !(ir.getSlot ir.entryPc == .empty) && (!decide (CallxLive ir plan) || tableB ir plan) &&
-  (let edges := WindowEdges.plan ir plan.blocks
-   (List.range plan.blocks.size).all (blockB ir plan edges))
-
-/-- The check of the compiler's output, over the buffer and target table `out`. -/
-def outputOk (ir : PackedIrProg) (plan : MachPlan) (out : CodeBuf × Array UInt32) : Bool :=
-  let e := plan.entryBlockId.toNat
-  decide (out.1.bytes.size < 2 ^ 31) && decide (out.2.size < 2 ^ 32) && relocOk out.1 out.2 &&
-  decide (e < plan.blocks.size) && plan.blocks[e]!.startPc.toNat == ir.entryPc
-
-def outputB (ir : PackedIrProg) (plan : MachPlan) : Bool := outputOk ir plan (compileArm64Body ir plan)
-
-/-- **The check.** -/
-def arm64CoverB (ir : PackedIrProg) (plan : MachPlan) : Bool := planB ir plan && outputB ir plan
 
 /-- **A slice that passes** has all the simulation asks of it. -/
 theorem sliceB_sound {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) {i k : Nat} (hz : stopAt ir plan i k ≤ ir.numSlots) (h : sliceB ir (sliceAt ir plan i k) = true) : SliceFit ir plan i k := by
@@ -193,15 +143,6 @@ theorem framelessB_sound {ir : PackedIrProg} (h : framelessB ir = true) : ¬ Has
 
 /-! ## Underfunded entries -/
 
-/-- The slots in front of a pure block's last fall through and touch no memory but the frame. -/
-def innerB (F : Nat) : IrOpView → Bool
-  | .nop c => decide (c ≤ 1)
-  | .fastFrameLoad w _ off => FrameGuest.frameFits F w off
-  | .alu64Imm op _ _ | .alu64Reg op _ _ => !(op == .div || op == .mod || op == .sdiv || op == .smod)
-  | .alu32Imm op _ _ | .alu32Reg op _ _ => !(op == .div || op == .mod || op == .sdiv || op == .smod || op == .uhmul || op == .shmul || op == .hor64)
-  | .endian .. => true
-  | _ => false
-
 theorem innerB_sound {F : Nat} {op : IrOpView} (h : innerB F op = true) : Inner op ∧ ∀ w dst off, op = .fastFrameLoad w dst off → frameSlot F op = true := by
   cases op <;> simp only [innerB, Bool.false_eq_true] at h
   case fastFrameLoad => exact ⟨trivial, fun _ _ _ _ => h⟩
@@ -210,14 +151,6 @@ theorem innerB_sound {F : Nat} {op : IrOpView} (h : innerB F op = true) : Inner 
   all_goals first
     | exact trivial
     | (rename_i aop _ _; revert h; cases aop <;> first | exact fun h => absurd h (by decide) | exact fun _ => by simp [Inner])
-
-/-- The guest's halt in block `i`, if it cannot pay, is one `Arm64PureOoc` serves: the block costs one unit, or
-    it touches no memory. -/
-def brokeB (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Bool :=
-  let s := plan.blocks[i]!.startPc.toNat
-  let e := plan.blocks[i]!.endPc.toNat
-  let c := plan.blocks[i]!.blockMaxCu.toNat
-  c == 1 || (isPureSingleSlotBlock ir s e && c == e - s && rangeAll ir (innerB ir.cfg.stackFrameSize) (e - s - 1) s && decide (1 < c))
 
 section
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {H : HostCallContract ir.version env sys}

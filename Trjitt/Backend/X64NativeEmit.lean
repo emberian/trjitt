@@ -97,6 +97,15 @@ theorem go_unit (h : pc < e) (hne : ir.getSlot pc ≠ .empty) (h1 : opCuMax (ir.
   rw [opSlotAdvance_eq_slotSpan]
   rfl
 
+/-- An empty slot traps, and nothing follows. -/
+theorem go_empty (h : pc < e) (hs : ir.getSlot pc = .empty) :
+    emitX64ColdOocDesc.go ir p e T pc (fuel + 1) s = slowOp ir p (tick s pc) pc := by
+  have h2 : (ir.getSlot pc == .empty) = true := by rw [hs]; rfl
+  rw [emitX64ColdOocDesc.go, ite_eq_right (Nat.not_le.mpr h)]
+  simp only [h2, ↓reduceIte]
+  unfold slowOp
+  rw [hs]; rfl
+
 theorem go_test (h : pc < e) {w32 isImm : Bool} {op : AluOp} {cond : JmpCond} {d src : Sbpf.Reg} {off : Int16} {a c : Int32}
     (hs : ir.getSlot pc = .fusedCmpBranch w32 isImm op cond d src off a c) (hw : fusedWritesDst op = false) :
     emitX64ColdOocDesc.go ir p e T pc (fuel + 1) s =

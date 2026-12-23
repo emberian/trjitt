@@ -158,9 +158,9 @@ A block count is a native evaluation of a check that is proved sound. A program 
 
 ## 4. Open Proof & Systems Roadmap
 
-1. **`VerifiedTarget` instances.** There is none on either target, and `Trjitt/EndToEnd.lean` takes one as a parameter. The contract now says what the x86-64 simulation needs of programs, handlers and the host's configuration, and `Trjitt/Backend/X64ContractGaps.lean` shows why each clause is there. Next on x86-64: the optimized blocks `coverB` rejects.
+1. **`VerifiedTarget` instances.** x86-64 has one, `X64Safe.target`, without premises, and the C library calls its compiler. ARM64 has the same statement for every output of the two pipelines (`pipeline_adequate`), and no instance for arbitrary programs of the intermediate form. `Trjitt/Backend/X64ContractGaps.lean` shows why each clause of the contract is there.
 2. **x86-64.**
-   - A theorem that `coverB` accepts what the optimizers write. Today it is evaluated for each program; SPL Token passes under `Quick` and `Full`.
+   - A theorem that `coverB` accepts what the optimizers write. Today the compiler evaluates it for each program and writes out the memory operations of the blocks it rejects.
    - Machine-level loop superblocks on AArch64, and on x86-64 those behind window guards or of two blocks. Programs with manual frame bumps (v1, v2).
 3. **ARM64.**
    - Window guards and the resolver loop over the account table. All missing `Full` blocks have them.

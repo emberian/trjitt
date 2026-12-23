@@ -153,7 +153,8 @@ theorem sim_slowPubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 :
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hfund : (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) : Nat) ≤ st.vm.cu.toInt)
     (h13 : 13 ≤ max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA))
-    (hbmax : bmax < 2 ^ 30)
+    (hbmax : bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)) +
+      max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) < 2 ^ 31)
     (hdebit : cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) ≤ bmax)
     (hrel : X64Boundary ms.1 st (bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT)
       (Ir.decodeMacroCu cuA)) + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)))
@@ -200,7 +201,6 @@ theorem sim_slowPubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 :
   have hpos := fun t => macroCost_pos cuT cuA t
   generalize hmx : max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) = mx at *
   generalize hex : bmax - min bmax (cuB + mx) = ex at *
-  have hexlt : ex < 2 ^ 30 := by omega
   -- the layout
   have hszb := ext.bytes.1
   have hcb := wf.sizeLt

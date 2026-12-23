@@ -267,7 +267,7 @@ theorem sim_slowLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 :
       exact h
   | some v1 =>
     have ok1 := guest_ldx (sys := sys) hcu (Nat.lt_succ_self _) hcold hs1 h1
-    rcases first with ⟨st', m1, k1, e, -, -, -, -, run1, bd1, at1, ⟨⟨HL1, hI1⟩, hk1, x51, x61⟩, -⟩ |
+    rcases first with ⟨st', m1, k1, e, -, -, -, -, run1, bd1, at1, ⟨hI1, hk1, x1⟩, -⟩ |
       ⟨_, _, e, _⟩
     rotate_left
     · rw [ok1] at e
@@ -324,7 +324,7 @@ theorem sim_slowLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 :
         (fun lw hlw => Option.some.inj ((hit_loads hE hV hg hoff (by omega) lw hlw).symm.trans h1))
         (fun lw hlw => Option.some.inj ((hit_loads hE hV hg (k := a0.toNat + 8) (off := off2.toInt)
           (by omega) (by omega) lw hlw).symm.trans h2))
-      rcases second with ⟨st', m2, k2, e, -, -, -, -, run2, bd2, at2, ⟨inv2, hk2, x52, x62⟩, -⟩ |
+      rcases second with ⟨st', m2, k2, e, -, -, -, -, run2, bd2, at2, ⟨hI2, hk2, x2⟩, -⟩ |
         ⟨_, _, e, _⟩
       rotate_left
       · rw [ok2] at e
@@ -334,7 +334,7 @@ theorem sim_slowLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 :
       have w2 := wrote_two st d1.val.toUInt8 d2.val.toUInt8 v1 v2
       rw [← w2] at guest
       refine ⟨_, m2, k1 + k2, short, guest, by decide, rfl, cu_two _, ?_, rfl, run1.trans run2, bd2,
-        at2, inv2, (hk1.mono ?_).trans (hk2.mono ?_), x52.trans x51, x62.trans x61⟩
+        at2, ⟨_, hI2⟩, (hk1.mono ?_).trans (hk2.mono ?_), xmmLo_of_vec (x2.trans x1) 5, xmmLo_of_vec (x2.trans x1) 6⟩
       · simp [wrote, PackedIrState.setReg, VmState.setReg]
       · intro r hr; simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
         rcases hr with h | h | h <;> simp [h]

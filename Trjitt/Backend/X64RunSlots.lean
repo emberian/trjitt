@@ -308,7 +308,7 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hwf : Oper
           refine TasksLe.trans ?_ hE; exact .of_eq rfl rfl rfl rfl⟩
     rw [emitX64Op_ldx] at ext ⊢
     rcases sim_ldx (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hs hcu hpc hcold hM hrel hw wf ext (T rfl P.loadId) hat P.loads with h | h
-    · exact .inl (keeps_of hwf hcold hm' hI (fun _ _ e => e.1.1) h)
+    · exact .inl (keeps_of hwf hcold hm' hI (fun _ _ e => ⟨HL, e.1.1⟩) h)
     · exact .inr (halt_of_mem (hn ▸ tr) hn31 h hpc ⟨rfl, rfl, rfl⟩)
   | stx w dst src off hd hs =>
     subst hn

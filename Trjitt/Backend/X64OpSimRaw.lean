@@ -175,6 +175,12 @@ def RawEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv)
   SlowEff ver cfg feat env L top rs st s st' t ∧
   (w1 = true → t.cpu.gpr.get x64Win1 = xmmLo t 6)
 
+/-- The effect of a raw load: `LoadEff`, and a spilled second window is back in its register. -/
+def RawLoadEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL : HostLayout) (L : X64Site)
+    (top : Nat) (w1 : Bool) (rs : List X64Reg) : Effect := fun st s st' t =>
+  LoadEff ver cfg feat env HL L top rs st s st' t ∧
+  (w1 = true → t.cpu.gpr.get x64Win1 = xmmLo t 6)
+
 /-- The translation helper and the fault stub a raw slot refers to: both target ids are bound inside
     the final buffer, and the image is within the code span and `rel32` reach. -/
 structure Targets (env : HostEnv) (cb : CodeBuf) (offs : Array UInt32) (tid tl av : UInt32) :
@@ -230,6 +236,24 @@ theorem then_reload {rs : List X64Reg} {next : Nat} (hrs : rcx ∈ rs)
     fun h => (hwin h).trans (xmmLo_of_vec hv2 6).symm⟩
   rw [hk2 x64Cu (by decide)]; exact hrel.2
 
+/-- A load followed by the reload of the second window. -/
+theorem load_then_reload {rs : List X64Reg} {next : Nat} (hrs : rcx ∈ rs)
+    (h : OSlotStep a H (LoadEff ver ir.cfg a.profile.feat env HL L top rs)
+      (finalizeX64CodeBuf cb offs tid).1 ir st ms g n next (x64RemapOff cb offs b.bytes.size))
+    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
+    (ext : X64Ext (reloadWindows b false true w0 w1) cb) :
+    OSlotStep a H (RawLoadEff ver ir.cfg a.profile.feat env HL L top w1 rs)
+      (finalizeX64CodeBuf cb offs tid).1 ir st ms g n next
+      (x64RemapOff cb offs (reloadWindows b false true w0 w1).bytes.size) := by
+  obtain ⟨st', mt, k, e1, e2, e3, e4, e5, run, hrel, hat, hI, hk, hv⟩ := h
+  obtain ⟨k2, m2, run2, hI2, hsim2, hat2, hwin, hk2, hv2⟩ :=
+    reload_run (w0 := w0) hI hrel.1 hw wf ext hat
+  refine ⟨st', m2, k + k2, e1, e2, e3, e4, e5,
+    run.trans (X64Arch.stepN_oracle_of_machine a H g run2), ⟨hsim2, ?_⟩, hat2,
+    ⟨hI2, hk.trans (hk2.mono (fun r hr => by rw [List.mem_singleton.mp hr]; exact hrs)), hv2.trans hv⟩,
+    fun h => (hwin h).trans (xmmLo_of_vec hv2 6).symm⟩
+  rw [hk2 x64Cu (by decide)]; exact hrel.2
+
 /-- **A raw load**, for any slot whose guest step is the load of `w` bytes at `r[src] + off`. Either
     the host stands past the slot with the value in `dst`, or it stands at the fault stub. -/
 theorem sim_load {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {off : Int16} (hsrc : src.toNat < 11)
@@ -246,7 +270,7 @@ theorem sim_load {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {off : Int16} (hsr
     {vmF : VmState} (hregs : vmF.regs = st.vm.regs) (hcuF : vmF.cu = st.vm.cu - 1)
     (bad : st.vm.mem.loadWithCfg ir.cfg w (st.vm.getReg src + sextInt64 off.toInt) = none →
       stepPackedIr ir sys st = .halt .accessViolation vmF) :
-    OSlotStep a H (RawEff ver ir.cfg a.profile.feat env L top w1 [rax, rcx, hostReg d])
+    OSlotStep a H (RawLoadEff ver ir.cfg a.profile.feat env HL L top w1 [rax, rcx, hostReg d])
         (finalizeX64CodeBuf cb offs tid).1 ir st ms g n (st.vm.pc + 1)
         (x64RemapOff cb offs (reloadWindows (emitX64SlowLoad b w d.val.toUInt8 src off tl av)
           false true w0 w1).bytes.size) ∨
@@ -261,7 +285,7 @@ theorem sim_load {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {off : Int16} (hsr
   have h := sim_slowLoad (H := H) (sys := sys) (g := g) (ir := ir) hsrc hI hrel hat P hT ok hregs
     hcuF bad
   rw [he] at h
-  exact h.imp (fun h => then_reload (by simp) h hw2 wf ext) id
+  exact h.imp (fun h => load_then_reload (by simp) h hw2 wf ext) id
 
 /-- **`ldx`** at the bytes the emitter writes. -/
 theorem sim_ldx {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {off : Int16}
@@ -275,7 +299,7 @@ theorem sim_ldx {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {off : Int16}
       (x64RemapOff cb offs b.bytes.size) ms.1)
     (hT : LoadsAt a.profile ver ir.cfg env (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat)) :
-    OSlotStep a H (RawEff ver ir.cfg a.profile.feat env L top w1 [rax, rcx, hostReg d])
+    OSlotStep a H (RawLoadEff ver ir.cfg a.profile.feat env HL L top w1 [rax, rcx, hostReg d])
         (finalizeX64CodeBuf cb offs tid).1 ir st ms g n (st.vm.pc + 1)
         (x64RemapOff cb offs (reloadWindows (emitX64SlowLoad b w d.val.toUInt8 src off tl av)
           false true w0 w1).bytes.size) ∨

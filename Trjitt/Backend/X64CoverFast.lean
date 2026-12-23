@@ -111,7 +111,7 @@ def guardOpBW (w : Bool) (ir : PackedIrProg) (fast : Bool) (F : Nat) (xmm : X64X
 
 def slotCertBW (w : Bool) (ir : PackedIrProg) (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (K : Array (List Cert)) (pc : Nat) (op : IrOpView) : Bool :=
   (K.getD (pc + op.slotStride) []).isEmpty ||
-    ((guardOpBW w ir fast F xmm [] pc op || branchyB op) && passesB xmm pc op (K.getD pc []) (K.getD (pc + op.slotStride) []))
+    ((guardOpBW w ir fast F xmm [] pc op || (branchyB op || trapB op)) && passesB xmm pc op (K.getD pc []) (K.getD (pc + op.slotStride) []))
 
 def guardSlotBW (w : Bool) (ir : PackedIrProg) (fast : Bool) (xmm : X64Xmm.Plan) (K : Array (List Cert)) (h : X64Xmm.Hint) (gs : List WindowGuardPlan)
     (s e pc : Nat) (op : IrOpView) : Bool :=
@@ -205,8 +205,8 @@ def sliceT (t : Tables) (ir : PackedIrProg) (K : Array (List Cert)) (fast : Bool
   | .guarded1 g => (!(opensT t i sl && (takesT t ir i || routedT t i)) && (h.first.xmm == 0 && (decide (h.save0.toNat < 16) && (h.save1 == 0 &&
       (((h.repair.isEmpty && loneHead ir s e) || s + 1 == e) &&
         (X64Xmm.singletonHeadFits ir (t.inp.block i) sl g && (loneOpB g (ir.getSlot s) &&
-          ((K.getD (s + 1) []).all (fun c => !g.writable && (c.keptBy (ir.getSlot s) && ((behindGuards h [g] (K.getD s [])).contains c &&
-            decide (7 ≤ c.reg.toNat)))) && walkAll ir P e (e - s + 1) (s + 1))))))))) ||
+          ((K.getD (s + 1) []).all (fun c => c.keptBy (ir.getSlot s) && (decide (7 ≤ c.reg.toNat) &&
+            (behindGuards h [g] (if g.writable then [] else K.getD s [])).contains c)) && walkAll ir P e (e - s + 1) (s + 1))))))))) ||
       (guardT t ir K fast i sl g none && walkAll ir P e (e - stopT t ir i none sl + 1) (stopT t ir i none sl))
   | .guarded2 g g' => guardT t ir K fast i sl g (some g') || pubkeyT t ir K fast i sl g g'
 

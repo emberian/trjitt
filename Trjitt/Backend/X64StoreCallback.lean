@@ -1846,7 +1846,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
         exact (hf5.read b (by unfold StackBelow; omega)).trans
           ((callee_frames hE hA hV).2 b (by omega) h2.2)
       exact ⟨L', 0, hret, ⟨hflat, fun _ => hservt.frame hpk5 hf5.check (fun _ => rfl) rfl, ⟨hret.env_ok, hm5, fun _ => rfl,
-        fun m' h => by rw [hguest] at h; cases h⟩⟩,
+        fun m' h => (by rw [hguest] at h; cases h), fun h => absurd rfl h⟩⟩,
         fun hT => ⟨hT.of_bytes henv hroom hm hm5 hflat hbytes, hbytes⟩⟩
   · refine X64Arch.OReach.mono (lift (store_translate_loaded a.profile ver cfg env L m s buf off hi
       disp w addr v hcfg hload hlen hat hE hrip hrax hm hneed)) ?_

@@ -1998,6 +1998,19 @@ theorem storeCode_of_helperAt {feat : Features} {s : State} {env : HostEnv} {buf
 
 /-! ## 9. The guest store -/
 
+/-- The host pointer `p` stands for the `span` guest bytes at `va`: they lie in one flat region,
+    or in the host bytes of one ext-region entry, and `p` is where the first of them is. With
+    `wr`, the region is writable and, for an entry, no copy-on-write is pending. -/
+inductive _root_.Trjitt.Backend.X64OpSimMem.WinPtr (HL : HostLayout) (m : GuestMem) (va span : Nat) (wr : Bool) (p : Addr) : Prop
+  | flat (rid : MemRegionId) (lo : (getRegion m rid).vaddr.toNat ≤ va)
+      (hi : va - (getRegion m rid).vaddr.toNat + span ≤ (getRegion m rid).data.size)
+      (hwr : wr = true → (getRegion m rid).writable = true)
+      (hp : p = Addr.add (HL.flatPtr rid) (va - (getRegion m rid).vaddr.toNat))
+  | ext (i : Nat) (hi : i < m.extRegions.size) (lo : (HL.ext i).vmAddr.toNat ≤ va)
+      (hb : va - (HL.ext i).vmAddr.toNat + span ≤ (HL.ext i).len.toNat)
+      (hwr : wr = true → (HL.ext i).flags &&& 3 = 1)
+      (hp : p = Addr.add (HL.ext i).hostPtr (va - (HL.ext i).vmAddr.toNat))
+
 /-- What the helper's result `res` means for the guest store of the `w` low bytes of `v` at
     `addr`, in the state `s'` the helper returns in. The same guest memory is still mapped. If
     the guest store faults, `res = 0`. If it yields `m'`, `res` is a non-null host address the
@@ -2017,6 +2030,8 @@ structure Translated (ver : Version) (feat : Features) (cfg : AgaveConfig) (env 
                  writeBytes s'.proc.mm.mem res (toBytesLE v.toBitVec w.bytes.toNat) →
                s''.cpu.pkru = s'.cpu.pkru →
                GuestMapped ver feat env L m' s'' ∧ EnvOk feat env s''
+  /-- The result is the place of these bytes, in a region stores go straight to. -/
+  place  : res ≠ 0 → X64OpSimMem.WinPtr L m addr.toNat w.bytes.toNat true res
 
 /-- The store takes the helper's host-callback path: no flat region accepts it, and the table
     entry the search stops at either holds the bytes and is copy-on-write, or does not hold them
@@ -2113,7 +2128,7 @@ theorem translated_none (hE : Entry prof.feat env s hi width)
     (hguest : m.storeWithCfg cfg w addr v = none) :
     Translated ver prof.feat cfg env L m w addr v 0 s' :=
   ⟨exit_envOk hE hx, exit_mapped hE hm hx, fun _ => rfl,
-    fun m' h => by rw [hguest] at h; cases h⟩
+    fun m' h => (by rw [hguest] at h; cases h), fun h => absurd rfl h⟩
 
 theorem translated_flat {rid : MemRegionId} (hE : Entry prof.feat env s hi width)
     (hm : GuestMapped ver prof.feat env L m s) (hcfg : cfg.enableStackFrameGaps = false)
@@ -2132,7 +2147,7 @@ theorem translated_flat {rid : MemRegionId} (hE : Entry prof.feat env s hi width
   have hcan := hm.owned_canon _ (.flat rid)
   have hnn := hm.owned_nonnull _ (.flat rid)
     (by show (getRegion m rid).data.size ≠ 0; omega)
-  refine ⟨henv', hm', fun h => ?_, fun m' h => ?_⟩
+  refine ⟨henv', hm', fun h => ?_, fun m' h => ?_, fun _ => .flat rid hin.1 hin.2 (fun _ => hw) rfl⟩
   · rw [hguest] at h; cases h
   · rw [hguest] at h
     obtain rfl := Option.some.inj h
@@ -2156,7 +2171,7 @@ theorem translated_ext {c : Nat} (hE : Entry prof.feat env s hi width)
   have hcan := hm.owned_canon _ (.ext c hc.lt)
   have hnn := hm.owned_nonnull _ (.ext c hc.lt) (by show (L.ext c).len.toNat ≠ 0; omega)
   rw [toBitVec_sub_eq hc.le]
-  refine ⟨henv', hm', fun h => ?_, fun m' h => ?_⟩
+  refine ⟨henv', hm', fun h => ?_, fun m' h => ?_, fun _ => .ext c hc.lt hc.le hbd (fun _ => hfl) rfl⟩
   · rw [hguest] at h; cases h
   · rw [hguest] at h
     obtain rfl := Option.some.inj h

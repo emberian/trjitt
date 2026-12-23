@@ -248,12 +248,10 @@ def udivOk (a : AluOp) (imm : Int32) : Bool := (a == .div || a == .mod) && imm !
 /-- The certificates behind slot `pc`. A slot that can go elsewhere or call out ends them all. -/
 def flowOp (xmm : X64Xmm.Plan) (pc : Nat) (op : IrOpView) (cs : List Cert) : List Cert :=
   match op with
-  | .alu64Imm a _ imm | .alu32Imm a _ imm => if trapsOnDiv a && !udivOk a imm then [] else cs.filter (·.keptBy op)
-  | .alu64Reg a .. | .alu32Reg a .. => if trapsOnDiv a then [] else cs.filter (·.keptBy op)
   | .fastFrameStoreReg .. => match madeAt xmm pc op with
     | some d => cs.filter (fun c => c.keptBy op && c.reg != d.reg) ++ [d]
     | none => cs.filter (·.keptBy op)
-  | .endian .. | .lddw .. | .nop _ | .checkedWindow .. | .fastFrameLoad .. | .fastFrameStoreImm .. | .fastWinLoad .. | .fastWinStoreReg ..
+  | .alu64Imm .. | .alu32Imm .. | .alu64Reg .. | .alu32Reg .. | .ldx .. | .endian .. | .lddw .. | .nop _ | .checkedWindow .. | .fastFrameLoad .. | .fastFrameStoreImm .. | .fastWinLoad .. | .fastWinStoreReg ..
   | .macroOp .leaImm64 .. | .macroOp .zextShift64 .. | .macroOp .sextShift64 .. | .macroOp .ubfx64 .. | .macroOp .winLoadPair64 .. | .macroOp .winStorePair64 ..
   | .macroOp .rot64Imm .. | .macroOp .shiftAdd64 .. | .macroOp .constUdiv64 .. | .macroOp .constUdiv32 ..
   | .macroOp .csel64 .. | .macroOp .boolCset64 .. | .macroOp .uMin64 .. | .macroOp .uMax64 ..
@@ -281,7 +279,7 @@ def flowSlice (ir : PackedIrProg) (xmm : X64Xmm.Plan) (blk : MachBlock) (sl : Ma
   | .guarded1 g =>
     let single := h.repair.isEmpty && loneHead ir s e
     if h.first.xmm == 0 && ((single || s + 1 == e) && X64Xmm.singletonHeadFits ir blk sl g) then
-      flowTo ir xmm e (e - s) (s + 1) (if g.writable then [] else (behindGuards h [g] r.1).filter (·.keptBy op), r.2.set! s r.1)
+      flowTo ir xmm e (e - s) (s + 1) ((behindGuards h [g] (if g.writable then [] else r.1)).filter (·.keptBy op), r.2.set! s r.1)
     else guarded [g] (if single then s + 1 else e)
   | .guarded2 g g' => guarded [g, g'] e
 

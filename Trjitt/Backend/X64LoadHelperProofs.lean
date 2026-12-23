@@ -866,7 +866,7 @@ theorem store_prefix (prof : Profile) (ver : Version) (cfg : AgaveConfig)
     refine Or.inl ⟨_, hx.returned hE, hx.vec, rfl,
       fun h => h.frame hpk hf.check (fun _ => rfl) rfl, ?_⟩
     rw [toBitVec_sub_eq hle]
-    refine ⟨henv', hm', fun h => ?_, fun m' h => ?_⟩
+    refine ⟨henv', hm', fun h => ?_, fun m' h => ?_, fun _ => .ext i hi' hle hb hfl rfl⟩
     · rw [hguest] at h; cases h
     · rw [hguest] at h
       obtain rfl := Option.some.inj h

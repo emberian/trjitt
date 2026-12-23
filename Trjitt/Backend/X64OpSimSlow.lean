@@ -99,6 +99,11 @@ def SlowEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv
   (∃ HL', MemInv ver cfg feat env HL' L top st' t) ∧ Keep rs s.cpu.gpr t.cpu.gpr ∧
   xmmLo t 5 = xmmLo s 5 ∧ xmmLo t 6 = xmmLo s 6
 
+/-- The effect of a slow load, which calls no host: the layout and every vector register stay. -/
+def LoadEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL : HostLayout) (L : X64Site)
+    (top : Nat) (rs : List X64Reg) : Effect := fun _ s st' t =>
+  MemInv ver cfg feat env HL L top st' t ∧ Keep rs s.cpu.gpr t.cpu.gpr ∧ t.cpu.vec = s.cpu.vec
+
 /-- **A faulting access.** The guest halts with an access violation and the host reaches the
     slot's fault stub at image offset `F` in at least one step, with the invariant intact, `refund`
     units of the block debit outstanding and the faulting address in `ctx.fault_vaddr`. -/
@@ -328,7 +333,7 @@ theorem sim_slowLoad {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {disp : Int32}
     {vmF : VmState} (hregs : vmF.regs = st.vm.regs) (hcuF : vmF.cu = st.vm.cu - 1)
     (bad : st.vm.mem.loadWithCfg cfg w (guestAddr st src disp) = none →
       stepPackedIr ir sys st = .halt .accessViolation vmF) :
-    OSlotStep a H (SlowEff ver cfg a.profile.feat env L top [rax, rcx, hostReg d]) img ir st ms g n
+    OSlotStep a H (LoadEff ver cfg a.profile.feat env HL L top [rax, rcx, hostReg d]) img ir st ms g n
         (st.vm.pc + 1) (off + Hd + 28 + (alu64ri32 .add rsp 8).length +
           (memLoadWidth w (hostReg d) rax 0).length) ∨
     MemTrap a H cfg L top img ir st ms g vmF (guestAddr st src disp) n F := by
@@ -348,10 +353,8 @@ theorem sim_slowLoad {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {disp : Int32}
       (by rw [addr_add_zero, hmem]; exact hval) (ok v hl)
     obtain ⟨st', mt, k3, g1, g2, g3, g4, g5, run3, g7, g8, e1, e2, e3⟩ := h
     refine ⟨st', mt, k1 + (k2 + k3), g1, g2, g3, g4, g5,
-      X64Arch.stepN_oracle_of_machine a H g (run1.trans (run2.trans run3)), g7, g8, ⟨HL, e1⟩, ?_, ?_, ?_⟩
-    · exact (keep_mem hk2 (by simp)).trans (keep_mem e2 (by simp))
-    · exact xmmLo_of_vec (e3.trans (hv2.trans hvec)) 5
-    · exact xmmLo_of_vec (e3.trans (hv2.trans hvec)) 6
+      X64Arch.stepN_oracle_of_machine a H g (run1.trans (run2.trans run3)), g7, g8, e1,
+      (keep_mem hk2 (by simp)).trans (keep_mem e2 (by simp)), e3.trans (hv2.trans hvec)⟩
   | none =>
     right
     have h0 := LT.fault hl

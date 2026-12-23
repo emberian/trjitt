@@ -248,8 +248,8 @@ theorem LoneOp.grew {gd : WindowGuardPlan} {op : IrOpView} {out : CodeBuf → Co
 
 /-- **A singleton slice's first operation in a compiled program, from joint state to joint state.** The guest
     takes one step and the host is `Live` behind the access; or the guest halts with an access violation and
-    the host is back in the C caller. `x` is the vector register `saveWindows` copies the pointer to, or 0. A load moves nothing in
-    guest memory's layout `HL`, keeps the other vector registers, and the copy is the pointer of the guard's window. -/
+    the host is back in the C caller. `x` is the vector register `saveWindows` copies the pointer to, or 0. The copy is
+    the pointer of the guard's window. A load moves nothing in guest memory's layout `HL` and keeps the other vector registers. -/
 theorem compiled_lone_live {arch : X64Arch} {a : X64Abi} {vmE : VmState} {bias : Nat}
     {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop} {sys : SyscallHandler} {HL : HostLayout}
     {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} {st : PackedIrState} {ms : X64Arch.MachineState}
@@ -274,8 +274,8 @@ theorem compiled_lone_live {arch : X64Arch} {a : X64Abi} {vmE : VmState} {bias :
         (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
           (out (saveBuf (loneSite b gd pc refund tid) x)).bytes.size) mt.1 ∧
       ∃ HL', MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL' (a.site vmE bias ret thunk) (entryTop a) st' mt.1 ∧
-        (gd.writable = false → HL' = HL ∧ VecKept x ms.1 mt.1 ∧ (x ≠ 0 → WinPtr HL st.vm.mem
-          (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat false (xmmLo mt.1 (xreg x))))) ∨
+        (x ≠ 0 → WinPtr HL' st.vm.mem (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat gd.writable
+          (xmmLo mt.1 (xreg x))) ∧ (gd.writable = false → HL' = HL ∧ VecKept x ms.1 mt.1)) ∨
     ∃ (vm' : VmState) (mt : X64Arch.MachineState) (k : Nat), stepPackedIr ir sys st = .halt .accessViolation vm' ∧
       StepN (arch.oracleMachine H) k (ms, g) (mt, g) ∧ HaltRel a .accessViolation vm' mt.1 := by
   obtain ⟨bs, miss, fault, hbs, hB⟩ := compiled_lone h hk
@@ -301,8 +301,8 @@ theorem compiled_lone_live {arch : X64Arch} {a : X64Abi} {vmE : VmState} {bias :
       (by show land ir plan _ < _; rw [land_fixed h (by decide)]; exact (compiled_epilogue h).inside) (epilogueAt_compiled h)
     exact ⟨_, mt, k, h1, h2, h3⟩
   have done : ∀ {rs : List X64Reg} {vk : Prop} {W : HostLayout → BitVec 64 → Prop} {off' : Nat},
-      (gd.writable = false → vk ∧ ∀ p, W HL p → WinPtr HL st.vm.mem
-        (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat false p) →
+      (gd.writable = false → vk) → (∀ HL' p, W HL' p → WinPtr HL' st.vm.mem
+        (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat gd.writable p) →
       OSlotStep arch H (LoneEff ir.version ir.cfg arch.profile.feat (oracleEnv a) HL (a.site vmE bias ret thunk) (entryTop a)
         rs x vk W) (compileX64 ir plan).code ir st ms g refund.toNat (st.vm.pc + 1) off' →
       ∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), stepPackedIr ir sys st = .cont st' ∧
@@ -310,39 +310,36 @@ theorem compiled_lone_live {arch : X64Arch} {a : X64Abi} {vmE : VmState} {bias :
         StepN (arch.oracleMachine H) k (ms, g) (mt, g) ∧ X64Boundary mt.1 st' refund.toNat ∧
         X64At arch.profile.feat a.codeBase (compileX64 ir plan).code off' mt.1 ∧
         ∃ HL', MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL' (a.site vmE bias ret thunk) (entryTop a) st' mt.1 ∧
-        (gd.writable = false → HL' = HL ∧ VecKept x ms.1 mt.1 ∧ (x ≠ 0 → WinPtr HL st.vm.mem
-          (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat false (xmmLo mt.1 (xreg x)))) := by
-    rintro rs vk W off' hW ⟨st', mt, k, h1, h2, h3, -, h5, h6, h7, h8, ⟨HL', e1, e2, e3⟩, -, e4, -⟩
-    refine ⟨st', mt, k, h1, h2, h3, h5, h6, h7, h8, HL', e1, fun hr => ?_⟩
-    obtain ⟨hv, hp⟩ := hW hr
-    obtain rfl := e2 hv
-    exact ⟨rfl, e4 hv, fun hx => hp _ (e3 hx)⟩
+        (x ≠ 0 → WinPtr HL' st.vm.mem (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat gd.writable
+          (xmmLo mt.1 (xreg x))) ∧ (gd.writable = false → HL' = HL ∧ VecKept x ms.1 mt.1) := by
+    rintro rs vk W off' hV hW ⟨st', mt, k, h1, h2, h3, -, h5, h6, h7, h8, ⟨HL', e1, e2, e3⟩, -, e4, -⟩
+    refine ⟨st', mt, k, h1, h2, h3, h5, h6, h7, h8, HL', e1, fun hx => hW _ _ (e3 hx), fun hr => ⟨e2 (hV hr), e4 (hV hr)⟩⟩
   have h1 := fixedId_lt h (show 1 ≤ 18 by decide)
   have h2 := fixedId_lt h (show 2 ≤ 18 by decide)
   cases hO with
   | load w d base off hbase G =>
     have hT := I.loads
-    have WW : gd.writable = false → True ∧ ∀ p, WinPtr HL st.vm.mem (st.vm.getReg base + sextInt64 off.toInt).toNat w.bytes.toNat false p →
-        WinPtr HL st.vm.mem (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat false p := fun _ =>
-      ⟨trivial, fun p h => by rw [G.base, G.min, G.span, minOff_eq, width32]; exact h⟩
+    have WW : ∀ HL' p, WinPtr HL' st.vm.mem (st.vm.getReg base + sextInt64 off.toInt).toNat w.bytes.toNat false p →
+        WinPtr HL' st.vm.mem (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat gd.writable p := fun _ p h => by
+      rw [G.base, G.min, G.span, G.wr, minOff_eq, width32]; exact h
     rcases sim_loneLoad (g := g) hbase G P (by have := G.wr; rw [this]; exact hT) hop hv hcu hin hcold hI hb ext hat with r | r
-    · exact .inl (done WW r)
+    · exact .inl (done (fun _ => trivial) WW r)
     · exact .inr (halt r ⟨rfl, rfl, rfl⟩)
   | storeReg w base src off hbase hsrc G =>
     have hT := I.stores
-    have WW : gd.writable = false → False ∧ ∀ p, True → WinPtr HL st.vm.mem
-        (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat false p := fun h => by
-      rw [G.wr] at h; cases h
+    have WW : ∀ HL' p, WinPtr HL' st.vm.mem (st.vm.getReg base + sextInt64 off.toInt).toNat w.bytes.toNat true p →
+        WinPtr HL' st.vm.mem (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat gd.writable p := fun _ p h => by
+      rw [G.base, G.min, G.span, G.wr, minOff_eq, width32]; exact h
     rcases sim_loneStoreReg (g := g) hsrc hbase G P (by have := G.wr; rw [this]; exact hT) hop hv hcu hin hcold hI hb ext hat with r | r
-    · exact .inl (done WW r)
+    · exact .inl (done (fun h => by rw [G.wr] at h; cases h) WW r)
     · exact .inr (halt r ⟨rfl, rfl, rfl⟩)
   | storeImm w base off imm hbase G =>
     have hT := I.stores
-    have WW : gd.writable = false → False ∧ ∀ p, True → WinPtr HL st.vm.mem
-        (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat false p := fun h => by
-      rw [G.wr] at h; cases h
+    have WW : ∀ HL' p, WinPtr HL' st.vm.mem (st.vm.getReg base + sextInt64 off.toInt).toNat w.bytes.toNat true p →
+        WinPtr HL' st.vm.mem (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat gd.writable p := fun _ p h => by
+      rw [G.base, G.min, G.span, G.wr, minOff_eq, width32]; exact h
     rcases sim_loneStoreImm (g := g) hbase G P (by have := G.wr; rw [this]; exact hT) hop hv hcu hin hcold hI hb ext hat with r | r
-    · exact .inl (done WW r)
+    · exact .inl (done (fun h => by rw [G.wr] at h; cases h) WW r)
     · exact .inr (halt r ⟨rfl, rfl, rfl⟩)
 
 end Compiled

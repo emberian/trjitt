@@ -48,19 +48,6 @@ structure Returned (feat : Features) (env : HostEnv) (hi top : Nat) (s : State) 
              a.toNat < env.stack.base.toNat + env.stack.len → ¬ TableBytes env top a →
              s'.proc.mm.mem.readByte a = s.proc.mm.mem.readByte a
 
-/-- The host pointer `p` stands for the `span` guest bytes at `va`: they lie in one flat region,
-    or in the host bytes of one ext-region entry, and `p` is where the first of them is. With
-    `wr`, the region is writable and, for an entry, no copy-on-write is pending. -/
-inductive _root_.Trjitt.Backend.X64OpSimMem.WinPtr (HL : HostLayout) (m : GuestMem) (va span : Nat) (wr : Bool) (p : Addr) : Prop
-  | flat (rid : MemRegionId) (lo : (getRegion m rid).vaddr.toNat ≤ va)
-      (hi : va - (getRegion m rid).vaddr.toNat + span ≤ (getRegion m rid).data.size)
-      (hwr : wr = true → (getRegion m rid).writable = true)
-      (hp : p = Addr.add (HL.flatPtr rid) (va - (getRegion m rid).vaddr.toNat))
-  | ext (i : Nat) (hi : i < m.extRegions.size) (lo : (HL.ext i).vmAddr.toNat ≤ va)
-      (hb : va - (HL.ext i).vmAddr.toNat + span ≤ (HL.ext i).len.toNat)
-      (hwr : wr = true → (HL.ext i).flags &&& 3 = 1)
-      (hp : p = Addr.add (HL.ext i).hostPtr (va - (HL.ext i).vmAddr.toNat))
-
 /-- What a load helper's result means for the guest load of `w` bytes at `addr`: `0` when the
     guest load faults, otherwise a non-null pointer to readable bytes that hold the guest's
     value. The table must have no growable entry (`HostLayout.Fixed`). -/

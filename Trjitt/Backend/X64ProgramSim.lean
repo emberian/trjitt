@@ -1189,7 +1189,7 @@ theorem local_step (X : Setting arch a ir plan fast H) {vmE : VmState} {i : Nat}
   have hfund := C.fund
   have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
   have S := slot_plain X hi' w0 h1 hok.1 hloc hne hlt hb hcost C
-  rcases hok.2 with h0 | ⟨hg | hbr, hp⟩
+  rcases hok.2 with h0 | ⟨hg | hbr | ht, hp⟩
   · refine S.imp (fun ⟨c, st', mt, k, t1, t2, t3, C', _⟩ => ⟨c, st', mt, k, t1, t2, t3, C', ?_⟩) id
     exact .none ⟨C'.rel, C'.at_, C'.inv.mem⟩ (by rw [C'.pc, ← hm1]; exact h0)
   · -- an operation of the kind that also stands behind window guards
@@ -1222,14 +1222,30 @@ theorem local_step (X : Setting arch a ir plan fast H) {vmE : VmState} {i : Nat}
     rw [C'.pc, ← hm1]
     subst hpc
     exact hp.over (branchy_made hbr) hA (fun c _ => by unfold xmmLo; rw [q2]) (branchy_leaves hbr hcu hlt C.cold t1 q1)
+  · -- an operation that can halt
+    obtain ⟨HL, hI, hA⟩ := hK
+    obtain ⟨m1, m2, m3, m4⟩ := ht.meta
+    subst hpc
+    have m3' : opCuMax (ir.getSlot st.vm.pc) = 1 := m3
+    rw [m3'] at hcost
+    rw [m2, m3']
+    rcases trap_step (H := H) (g := m.2) (ms := m.1) (sys := sys) (X.ctx vmE hb) X.image (placed_block X.cov.fits X.starts hi') w0 h1 ht hlt hcost
+      C.cold hfund C.rel hI C.at_ with ⟨st', mt, k, t1, t2, t3, t4, t5, t6, t7, t8, t9⟩ | h
+    · have hl := trap_leaves (sys := sys) ht hcu hlt C.cold t1
+      refine .inl ⟨1, st', mt, k, t1, t2, m4, ⟨t3, t4, by omega, t6, t7, ⟨HL, t8⟩,
+        fun hq => framePos_of hI t8 (stepPackedIr_r10 X.cov.wf.operands C.cold (ht.run (fast := fast) (F := 0)).r10 (cont_of_took t1)) (C.inv.frame hq)⟩, HL, t8, ?_⟩
+      rw [t3, ← m1]
+      exact hp.over (trap_made ht) hA (fun c _ => by unfold xmmLo; rw [t9.1]) hl
+    · exact .inr (.inr h)
 
 /-- Nothing is claimed behind a slot that is no operation of a slice and no conditional branch. -/
 theorem SlotCert.last {pc : Nat} {op : IrOpView} (h : SlotCert ir plan fast pc op) (h1 : op.slotStride = 1)
-    (hn : ∀ gs xm, ¬ GuardedOp ir fast ir.cfg.stackFrameSize xm gs pc op) (hb : ¬ Branchy op) : certsAt ir plan (pc + 1) = [] := by
-  rcases h with h | ⟨h | h, -⟩
+    (hn : ∀ gs xm, ¬ GuardedOp ir fast ir.cfg.stackFrameSize xm gs pc op) (hb : ¬ Branchy op) (ht : ¬ TrapOp op) : certsAt ir plan (pc + 1) = [] := by
+  rcases h with h | ⟨h | h | h, -⟩
   · rw [h1] at h; exact h
   · exact absurd h (hn _ _)
   · exact absurd h hb
+  · exact absurd h ht
 
 /-- An operation that ends its block and hands on to its end, there or out of a callee. -/
 def Transfers (ir : PackedIrProg) : IrOpView → Prop
@@ -1249,10 +1265,16 @@ theorem Transfers.not_guarded {op : IrOpView} (h : Transfers ir op) {gs : List W
   | fork h' | quot h' => cases h' <;> exact h
   | _ => exact h
 
+theorem Transfers.not_trap {op : IrOpView} (h : Transfers ir op) : ¬ TrapOp op := by
+  intro g
+  cases g with
+  | div h' _ => cases h' <;> exact h
+  | load => exact h
+
 /-- **No certificate waits behind a call or a syscall** of a covered block. -/
 theorem simple_bare {q : Nat} (ht : Transfers ir (ir.getSlot q)) (hs : Simple ir plan fast (SlotQ ir plan fast) q) : certsAt ir plan (q + 1) = [] := by
   rcases hs with ⟨-, h⟩ | ⟨h, -⟩
-  · exact SlotCert.last h ht.stride.1 (fun _ _ => ht.not_guarded) fun hb => by revert ht hb; cases ir.getSlot q <;> first | exact fun h => h.elim | (intro _ hb; cases hb with | jcc h => cases h)
+  · exact SlotCert.last h ht.stride.1 (fun _ _ => ht.not_guarded) (fun hb => by revert ht hb; cases ir.getSlot q <;> first | exact fun h => h.elim | (intro _ hb; cases hb with | jcc h => cases h)) ht.not_trap
   · generalize ir.getSlot q = op at h ht
     cases h <;> exact ht.elim
 

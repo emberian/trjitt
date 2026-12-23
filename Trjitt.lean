@@ -468,6 +468,7 @@ import Trjitt.Backend.X64AdequacyBundle
 import Trjitt.Backend.X64EmptyEntry
 import Trjitt.Backend.X64MacroTotal
 import Trjitt.Backend.X64GuardHead
+import Trjitt.Backend.X64TrapSlots
 import Trjitt.Backend.X64PubkeySlice
 import Trjitt.Backend.X64PubkeyCold
 import Trjitt.Backend.X64PubkeyCover

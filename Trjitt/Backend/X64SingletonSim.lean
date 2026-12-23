@@ -326,7 +326,7 @@ def LoadAcc (cfg : AgaveConfig) (feat : Features) (m : GuestMem) (w : MemWidth) 
 /-- The pointer in `rdx` serves the guest store of the low `w` bytes of `v` at `va`. -/
 def StoreAcc (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (m : GuestMem) (w : MemWidth)
     (va v : UInt64) : Access :=
-  fun HL' t => ∃ m' sp o, m.storeWithCfg cfg w va v = some m' ∧ t.cpu.gpr.get rdx = Addr.add sp.base o ∧
+  fun HL' t => X64OpSimMem.WinPtr HL' m va.toNat w.bytes.toNat true (t.cpu.gpr.get rdx) ∧ ∃ m' sp o, m.storeWithCfg cfg w va v = some m' ∧ t.cpu.gpr.get rdx = Addr.add sp.base o ∧
     StoreSite ver feat env HL' m m' sp o w v t
 
 theorem loadAcc_of_win {w : MemWidth} {va : UInt64} {span : Nat} {wr : Bool} {t : State}
@@ -346,7 +346,7 @@ theorem storeAcc_of_win {w : MemWidth} {va v : UInt64} {span : Nat} {t : State}
   obtain ⟨m', sp, o, h1, h2, h3⟩ := h.store (cfg := cfg) (δ := 0) (addr := va) (w := w) hI.mapped hI.env_ok hg
     (by omega) rfl v
   rw [addr_add_zero] at h2
-  exact ⟨m', sp, o, h1, h2, h3⟩
+  exact ⟨h.sub (δ := 0) (by omega) (fun h => h) (addr_add_zero _), m', sp, o, h1, h2, h3⟩
 
 theorem loadAcc_of_helper {w : MemWidth} {va : UInt64} {HL' : HostLayout} {m : GuestMem} {feat : Features} {u t : State}
     (h : LoadTranslated ver feat cfg env HL' m w va (t.cpu.gpr.get rdx) u) (hne : t.cpu.gpr.get rdx ≠ 0)
@@ -365,7 +365,7 @@ theorem storeAcc_of_helper {w : MemWidth} {va v : UInt64} {HL' : HostLayout} {m 
   | none => exact absurd (h.fault hl) hne
   | some m' =>
     obtain ⟨sp, o, h1, S⟩ := StoreSite.of_translated h hl
-    exact ⟨m', sp, o, hl, h1, { S with
+    exact ⟨h.place hne, m', sp, o, hl, h1, { S with
       perm := spanPerm_frame hpk (fun _ _ _ _ => by rw [hm]) S.perm
       done := fun s'' k1 k2 => S.done s'' (by rw [← hm]; exact k1) (k2.trans hpk) }⟩
 
@@ -709,7 +709,8 @@ theorem sim_loneStore {v : UInt64} {out : CodeBuf → CodeBuf} (hbase : base.toN
     (bad : st.vm.mem.storeWithCfg ir.cfg w (st.vm.getReg base + sextInt64 off.toInt) v = none →
       stepPackedIr ir sys st = .halt .accessViolation (storeFaultVm ir.cfg { st.vm with cu := st.vm.cu - 1 } w
         (st.vm.getReg base + sextInt64 off.toInt))) :
-    OSlotStep a H (LoneEff ver ir.cfg a.profile.feat env HL L top [rax] x False fun _ _ => True)
+    OSlotStep a H (LoneEff ver ir.cfg a.profile.feat env HL L top [rax] x False
+          fun HL' p => WinPtr HL' st.vm.mem (st.vm.getReg base + sextInt64 off.toInt).toNat w.bytes.toNat true p)
         (finalizeX64CodeBuf cb offs ptid).1 ir st ms g refund.toNat (st.vm.pc + 1)
         (x64RemapOff cb offs (out (saveBuf (loneSite b gd pc refund tid) x)).bytes.size) ∨
     LoneTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs ptid).1 ir st ms g
@@ -732,12 +733,12 @@ theorem sim_loneStore {v : UInt64} {out : CodeBuf → CodeBuf} (hbase : base.toN
     P.stub (by omega) (by rw [hs]; exact helper_store hT w v) hat
     (fun t hM h => by rw [G.wr] at h; exact storeAcc_of_win P.gaps (Nat.le_of_eq hs.symm) hM h)
     (fun HL' u t q ne hm hp => storeAcc_of_helper q ne hm hp)
-    (fun HL' u q => store_refused q) (fun _ _ _ => trivial) ?_ ?_ bad
-  · rintro HL' t u ⟨m', sp, o, h1, h2, S⟩ hg hm hp
-    exact ⟨m', sp, o, h1, by rw [hg]; exact h2, { S with
+    (fun HL' u q => store_refused q) (fun _ _ h => h.1) ?_ ?_ bad
+  · rintro HL' t u ⟨h0, m', sp, o, h1, h2, S⟩ hg hm hp
+    exact ⟨by rw [hg]; exact h0, m', sp, o, h1, by rw [hg]; exact h2, { S with
       perm := spanPerm_frame hp (fun _ _ _ _ => by rw [hm]) S.perm
       done := fun s'' k1 k2 => S.done s'' (by rw [← hm]; exact k1) (k2.trans hp) }⟩
-  · rintro HL' m2 hM hR hA ⟨m', sp, o, h1, h2, S⟩
+  · rintro HL' m2 hM hR hA ⟨-, m', sp, o, h1, h2, S⟩
     exact access HL' m2 m' sp o hM hR wS hA h1 (by rw [disp_zero, h2]; exact BitVec.add_zero _) S
 
 /-- **A lone store of a register.** -/
@@ -751,7 +752,8 @@ theorem sim_loneStoreReg {r : Sbpf.Reg} (hreg : r.toNat < 11) (hbase : base.toNa
     (ext : X64Ext (emitX64FastWinStoreReg (saveBuf (loneSite b gd pc refund tid) x) 0 w r 0) cb)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    OSlotStep a H (LoneEff ver ir.cfg a.profile.feat env HL L top [rax] x False fun _ _ => True)
+    OSlotStep a H (LoneEff ver ir.cfg a.profile.feat env HL L top [rax] x False
+          fun HL' p => WinPtr HL' st.vm.mem (st.vm.getReg base + sextInt64 off.toInt).toNat w.bytes.toNat true p)
         (finalizeX64CodeBuf cb offs ptid).1 ir st ms g refund.toNat (st.vm.pc + 1)
         (x64RemapOff cb offs (emitX64FastWinStoreReg (saveBuf (loneSite b gd pc refund tid) x) 0 w r 0).bytes.size) ∨
     LoneTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs ptid).1 ir st ms g
@@ -772,7 +774,8 @@ theorem sim_loneStoreImm {imm : Int32} (hbase : base.toNat < 11) (G : LoneGuard 
     (ext : X64Ext (emitX64FastWinStoreImm (saveBuf (loneSite b gd pc refund tid) x) 0 w 0 imm) cb)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    OSlotStep a H (LoneEff ver ir.cfg a.profile.feat env HL L top [rax] x False fun _ _ => True)
+    OSlotStep a H (LoneEff ver ir.cfg a.profile.feat env HL L top [rax] x False
+          fun HL' p => WinPtr HL' st.vm.mem (st.vm.getReg base + sextInt64 off.toInt).toNat w.bytes.toNat true p)
         (finalizeX64CodeBuf cb offs ptid).1 ir st ms g refund.toNat (st.vm.pc + 1)
         (x64RemapOff cb offs (emitX64FastWinStoreImm (saveBuf (loneSite b gd pc refund tid) x) 0 w 0 imm).bytes.size) ∨
     LoneTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs ptid).1 ir st ms g

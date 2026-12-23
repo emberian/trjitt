@@ -172,10 +172,17 @@ def branchyB : IrOpView → Bool
   | .jcc64Imm .. | .jcc64Reg .. | .jcc32Imm .. | .jcc32Reg .. | .fusedCmpBranch .. => true
   | _ => false
 
+/-- An operation that can halt and never calls the host (`TrapOp`), given that its operands are admissible. -/
+def trapB : IrOpView → Bool
+  | .ldx _ d .. => wregOk d
+  | .alu64Imm op d _ => wregOk d && trapsOnDiv op
+  | .alu32Imm op .. | .alu64Reg op .. | .alu32Reg op .. => trapsOnDiv op
+  | _ => false
+
 /-- `SlotCert`, over the table `K`. -/
 def slotCertB (ir : PackedIrProg) (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (K : Array (List Cert)) (pc : Nat) (op : IrOpView) : Bool :=
   (K.getD (pc + op.slotStride) []).isEmpty ||
-    ((guardOpB ir fast F xmm [] pc op || branchyB op) && passesB xmm pc op (K.getD pc []) (K.getD (pc + op.slotStride) []))
+    ((guardOpB ir fast F xmm [] pc op || (branchyB op || trapB op)) && passesB xmm pc op (K.getD pc []) (K.getD (pc + op.slotStride) []))
 
 /-- `MirrorOp`. -/
 def mirrorB (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (cs : List Cert) (pc : Nat) : IrOpView → Bool
@@ -306,8 +313,8 @@ def sliceB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (fast :
   | .guarded1 g => (!(opensB plan i sl && (takesB ir plan i || routedAt ir (drvInp plan) i)) && (h.first.xmm == 0 && (decide (h.save0.toNat < 16) && (h.save1 == 0 &&
       (((h.repair.isEmpty && loneHead ir s e) || s + 1 == e) &&
         (X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g && (loneOpB g (ir.getSlot s) &&
-          ((K.getD (s + 1) []).all (fun c => !g.writable && (c.keptBy (ir.getSlot s) && ((behindGuards h [g] (K.getD s [])).contains c &&
-            decide (7 ≤ c.reg.toNat)))) && walkAll ir P e (e - s + 1) (s + 1))))))))) ||
+          ((K.getD (s + 1) []).all (fun c => c.keptBy (ir.getSlot s) && (decide (7 ≤ c.reg.toNat) &&
+            (behindGuards h [g] (if g.writable then [] else K.getD s [])).contains c)) && walkAll ir P e (e - s + 1) (s + 1))))))))) ||
       (guardB ir plan K fast i sl g none && walkAll ir P e (e - stopB ir plan i none sl + 1) (stopB ir plan i none sl))
   | .guarded2 g g' => guardB ir plan K fast i sl g (some g') || pubkeyB ir plan K fast i sl g g'
 

@@ -102,9 +102,9 @@ structure LoneOk (sl : MachSlice) (g : WindowGuardPlan) : Prop where
             loneHead ir sl.startPc.toNat sl.endPc.toNat) || sl.startPc.toNat + 1 == sl.endPc.toNat) = true
   fits  : X64Xmm.singletonHeadFits ir ((drvInp plan).block i) sl g = true
   op    : ∃ out, LoneOp g (ir.getSlot sl.startPc.toNat) out
-  /-- A store ends every certificate. Behind a load the saved pointer is one more. -/
-  certs : ∀ c ∈ certsAt ir plan (sl.startPc.toNat + 1), g.writable = false ∧ c.keptBy (ir.getSlot sl.startPc.toNat) = true ∧
-    c ∈ behindGuards (hintAt ir plan sl.startPc.toNat) [g] (certsAt ir plan sl.startPc.toNat) ∧ 7 ≤ c.reg.toNat
+  /-- The saved pointer is a certificate. A store ends all others: the host may move a region to serve it. -/
+  certs : ∀ c ∈ certsAt ir plan (sl.startPc.toNat + 1), c.keptBy (ir.getSlot sl.startPc.toNat) = true ∧ 7 ≤ c.reg.toNat ∧
+    c ∈ behindGuards (hintAt ir plan sl.startPc.toNat) [g] (if g.writable then [] else certsAt ir plan sl.startPc.toNat)
 
 /-- **A slice that hands its checks to the next block.** It ends in front of the conditional branch that ends its block. The guards `gs`
     outlive it, and cover those of the first slice of the next block, which keeps no window in a vector register. -/

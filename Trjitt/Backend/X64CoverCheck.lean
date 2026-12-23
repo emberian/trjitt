@@ -524,6 +524,40 @@ theorem branchyB_sound {ver : Version} {n pc : Nat} {op : IrOpView} (hw : op.ope
     exact .fused w32 isImm op cond f src off a c
   | _ => cases h
 
+theorem trapB_sound {ver : Version} {n pc : Nat} {op : IrOpView} (hw : op.operandOk ver n pc = true) (h : trapB op = true) : TrapOp op := by
+  have lt11 : ∀ {r : Sbpf.Reg}, rregOk r = true → r.toNat < 11 := fun h => by simpa [rregOk] using h
+  have nt : ∀ {a : AluOp}, trapsOnDiv a = true → ¬ NoTrap a := fun {a} h => by cases a <;> first | exact fun h => h | cases h
+  cases op with
+  | ldx w d src off =>
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
+    obtain ⟨f, rfl⟩ := fin_reg h
+    exact .load w f src off (lt11 hw.2)
+  | alu64Imm op d imm =>
+    simp only [trapB, Bool.and_eq_true] at h
+    obtain ⟨f, rfl⟩ := fin_reg h.1
+    rcases aluView_cases (w32 := false) (isImm := true) (op := op) rfl f 0 imm with ⟨hn, _⟩ | ⟨_, r⟩
+    · exact absurd hn (nt h.2)
+    · exact .div r (fun _ h => by cases h)
+  | alu32Imm op d imm =>
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
+    obtain ⟨f, rfl⟩ := fin_reg hw.1
+    rcases aluView_cases (w32 := true) (isImm := true) (op := op) hw.2 f 0 imm with ⟨hn, _⟩ | ⟨_, r⟩
+    · exact absurd hn (nt h)
+    · exact .div r (fun _ h => by cases h)
+  | alu64Reg op d src =>
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
+    obtain ⟨f, rfl⟩ := fin_reg hw.1.1
+    rcases aluView_cases (w32 := false) (isImm := false) (op := op) hw.2 f src 0 with ⟨hn, _⟩ | ⟨_, r⟩
+    · exact absurd hn (nt h)
+    · exact .div r (fun _ h => by cases h; exact lt11 hw.1.2)
+  | alu32Reg op d src =>
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
+    obtain ⟨f, rfl⟩ := fin_reg hw.1.1
+    rcases aluView_cases (w32 := true) (isImm := false) (op := op) hw.2 f src 0 with ⟨hn, _⟩ | ⟨_, r⟩
+    · exact absurd hn (nt h)
+    · exact .div r (fun _ h => by cases h; exact lt11 hw.1.2)
+  | _ => cases h
+
 theorem mirrorB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {cs : List Cert} {pc : Nat} {op : IrOpView}
     (h : mirrorB fast F xmm cs pc op = true) : MirrorOp fast F xmm cs pc op := by
   unfold mirrorB at h
@@ -547,7 +581,7 @@ theorem slotQ_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {q : Nat
   have h2 := h.2
   unfold slotCertB at h2
   simp only [Bool.or_eq_true, List.isEmpty_iff, Bool.and_eq_true] at h2
-  exact h2.imp id fun ⟨h3, h4⟩ => ⟨h3.imp (guardOpB_sound hp (wf q hq)) (branchyB_sound (wf q hq)), passesB_sound h4⟩
+  exact h2.imp id fun ⟨h3, h4⟩ => ⟨h3.imp (guardOpB_sound hp (wf q hq)) (Or.imp (branchyB_sound (wf q hq)) (trapB_sound (wf q hq))), passesB_sound h4⟩
 
 theorem simpleB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {q : Nat} (hp : PackedIrWf ir) (wf : OperandWf ir) (hq : q < ir.numSlots)
     (h : simpleB ir fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (certTable ir plan) q (ir.getSlot q) = true) :

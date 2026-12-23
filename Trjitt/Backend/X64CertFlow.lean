@@ -1,6 +1,7 @@
 import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64ReturnSites
 import Trjitt.Backend.X64CertRun
+import Trjitt.Backend.X64TrapSlots
 
 /-!
 # The certificates of a program
@@ -41,7 +42,7 @@ def certsAt (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : List Cert := (cer
 /-- **At an ordinary slot**: nothing is claimed behind it, or it is one the certificates pass. -/
 def SlotCert (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (pc : Nat) (op : IrOpView) : Prop :=
   certsAt ir plan (pc + op.slotStride) = [] ∨
-    ((GuardedOp ir fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) [] pc op ∨ Branchy op) ∧
+    ((GuardedOp ir fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) [] pc op ∨ Branchy op ∨ TrapOp op) ∧
       Passes (drvXmm ir (drvInp plan)) pc op (certsAt ir plan pc) (certsAt ir plan (pc + op.slotStride)))
 
 /-- **At the door of a block**: every certificate is about a window register the block clears behind its label. -/

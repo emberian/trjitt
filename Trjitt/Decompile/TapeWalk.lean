@@ -29,6 +29,7 @@ def aluOf : BinOp → Option (Bool × AluOp)
   | .and => some (false, .and) | .xor => some (false, .xor) | .shl => some (false, .lsh) | .shr => some (false, .rsh)
   | .sar => some (false, .arsh) | .div => some (false, .div) | .mod => some (false, .mod)
   | .div32 => some (true, .div) | .mod32 => some (true, .mod)
+  | .shl32 => some (true, .lsh) | .shr32 => some (true, .rsh)
   | _ => none
 
 def commutes : BinOp → Bool
@@ -38,8 +39,41 @@ def commutes : BinOp → Bool
 def endianOf : UnOp → Option EndianKind
   | .bswap16 => some .be16 | .bswap32 => some .be32 | .bswap64 => some .be64 | _ => none
 
+/-- Whether an operand was in the instruction makes no difference to its value. -/
+def Sx.strip : Sx → Sx
+  | .alu w imm op a b => .alu w (imm && op == .uhmul) op a.strip b.strip
+  | .endian e a => .endian e a.strip
+  | .cond c a b => .cond c a.strip b.strip
+  | x => x
+
+/-- 1 if `x` is not zero, else 0. -/
+def neZero (x : Sx) : Sx := .alu false false .rsh (.alu false false .or x (.alu false false .neg x (.lit 0))) (.lit 63)
+
+/-- The top bit of `a - b` with the borrow of the unsigned (`z = b`) or signed (`z = a`) comparison. -/
+def below (a b z : Sx) : Sx :=
+  let d := .alu false false .sub a b
+  .alu false false .rsh (.alu false false .xor d (.alu false false .and (.alu false false .xor a b) (.alu false false .xor d z))) (.lit 63)
+
+def flip (x : Sx) : Sx := .alu false false .xor x (.lit 1)
+
+/-- Comparisons as values, without a jump. -/
+def boolOf (op : BinOp) (a b : Sx) : Option Sx :=
+  let d := if b = .lit 0 then a else .alu false false .xor a b
+  match op with
+  | .ne => some (neZero d)
+  | .eq => some (flip (neZero d))
+  | .set => some (neZero (.alu false false .and a b))
+  | .ltu => some (below a b b)
+  | .leu => some (flip (below b a a))
+  | .lts => some (below a b a)
+  | .les => some (flip (below b a b))
+  | _ => none
+
+/-- How the code may hold an operand. -/
+def refsTo (t : FissionTape) (a : Nat) : List Sx := .v a :: if a < t.consts.size then [.lit (t.consts.getD a 0)] else []
+
 /-- `x` is the value of the operation. -/
-def isOp (t : FissionTape) : FissionOp → Sx → Bool
+def isOp1 (t : FissionTape) : FissionOp → Sx → Bool
   | .load w a, .mem w' a' => decide (w = w') && decide (a = a')
   | .bin op a b, .alu w32 _ o x y => decide (aluOf op = some (w32, o)) && ((isRef t a x && isRef t b y) || (commutes op && isRef t a y && isRef t b x))
   | .un op a, .endian e x => decide (endianOf op = some e) && isRef t a x
@@ -47,6 +81,15 @@ def isOp (t : FissionTape) : FissionOp → Sx → Bool
   | .un .neg a, .alu false _ .neg x _ => isRef t a x
   | .range a _ _, x => isRef t a x
   | _, _ => false
+
+def isBoolOp (t : FissionTape) (op : BinOp) (a b : Nat) (x : Sx) : Bool :=
+  (refsTo t a).any fun p => (refsTo t b).any fun q => boolOf op p q == some x.strip
+
+/-- `x` is the value of the operation, computed by one instruction or, a comparison, by some. -/
+def isOp (t : FissionTape) (o : FissionOp) (x : Sx) : Bool :=
+  isOp1 t o x || match o with
+    | .bin op a b => isBoolOp t op a b x
+    | _ => false
 
 /-- The jumps that leave when a comparison does not come out as `pol`: condition, and whether the operands are swapped. -/
 def leaves : BinOp → Bool → List (JmpCond × Bool)
@@ -72,8 +115,106 @@ def tests (t : FissionTape) (i : Nat) (c : JmpCond) (x y : Sx) : Bool :=
       | _ => isRef t a x && isRef t b (.lit 0)
   | _ => false
 
+/-! ### The formulas -/
+
+theorem bit_word (b : Bool) : bit b = if b then 1 else 0 := by cases b <;> rfl
+
+/-- The top bit of a word. -/
+def top (x : UInt64) : Bool := decide (2 ^ 63 ≤ x.toNat)
+
+theorem top_shift (x : UInt64) : (x >>> (63 &&& 63) : UInt64) = bit (top x) := by
+  apply UInt64.toNat.inj
+  have h := x.toNat_lt
+  rw [UInt64.toNat_shiftRight, show ((63 &&& 63 : UInt64).toNat % 64) = 63 from rfl, Nat.shiftRight_eq_div_pow, bit_word]
+  unfold top
+  by_cases g : 2 ^ 63 ≤ x.toNat
+  · rw [decide_eq_true g]; show _ = 1; omega
+  · rw [decide_eq_false g]; show _ = 0; omega
+
+theorem top_msb (x : UInt64) : top x = x.toBitVec.msb := by
+  rw [BitVec.msb_eq_decide]; rfl
+
+theorem top_xor (x y : UInt64) : top (x ^^^ y) = (top x ^^ top y) := by simp only [top_msb, UInt64.toBitVec_xor, BitVec.msb_xor]
+theorem top_and (x y : UInt64) : top (x &&& y) = (top x && top y) := by simp only [top_msb, UInt64.toBitVec_and, BitVec.msb_and]
+theorem top_or (x y : UInt64) : top (x ||| y) = (top x || top y) := by simp only [top_msb, UInt64.toBitVec_or, BitVec.msb_or]
+
+theorem sub_nat (a b : UInt64) : (a - b).toNat = (a.toNat + (2 ^ 64 - b.toNat)) % 2 ^ 64 := by
+  rw [UInt64.toNat_sub]; congr 1; omega
+
+theorem bne_dec (x y : UInt64) : (x != y) = decide (x.toNat ≠ y.toNat) := by
+  by_cases h : x = y
+  · subst h; simp
+  · have g : x.toNat ≠ y.toNat := fun e => h (UInt64.toNat.inj e)
+    rw [bne_iff_ne.mpr h, decide_eq_true g]
+
+theorem neZero_val (x : UInt64) : ((x ||| (0 - x)) >>> (63 &&& 63) : UInt64) = bit (x != 0) := by
+  rw [top_shift, top_or]
+  congr 1
+  have h := x.toNat_lt
+  have h0 : (0 - x).toNat = (2 ^ 64 - x.toNat) % 2 ^ 64 := by rw [sub_nat]; simp
+  rw [bne_dec]
+  unfold top
+  rw [← Bool.decide_or, decide_eq_decide, h0]
+  show _ ↔ x.toNat ≠ 0
+  omega
+
+theorem lt_top (a b : UInt64) : decide (a < b) = ((top (a - b)) ^^ ((top a ^^ top b) && (top (a - b) ^^ top b))) := by
+  have ha := a.toNat_lt
+  have hb := b.toNat_lt
+  have hs := sub_nat a b
+  rw [show decide (a < b) = decide (a.toNat < b.toNat) from decide_eq_decide.mpr UInt64.lt_iff_toNat_lt]
+  unfold top
+  by_cases h1 : 2 ^ 63 ≤ a.toNat <;> by_cases h2 : 2 ^ 63 ≤ b.toNat <;> by_cases h3 : a.toNat < b.toNat <;> by_cases h4 : 2 ^ 63 ≤ (a - b).toNat <;>
+    simp only [h1, h2, h3, h4, decide_true, decide_false, Bool.xor_self, Bool.xor_true, Bool.xor_false, Bool.true_xor, Bool.false_xor, Bool.not_true, Bool.not_false, Bool.and_true, Bool.and_false, Bool.and_self, Bool.true_and, Bool.false_and] <;> omega
+
+theorem ltu_val (a b : UInt64) : (((a - b) ^^^ ((a ^^^ b) &&& ((a - b) ^^^ b))) >>> (63 &&& 63) : UInt64) = bit (a < b) := by
+  rw [top_shift, top_xor, top_and, top_xor, top_xor, ← lt_top]
+
+theorem lts_val (a b : UInt64) : (((a - b) ^^^ ((a ^^^ b) &&& ((a - b) ^^^ a))) >>> (63 &&& 63) : UInt64) = bit (evalJcc64 .slt a b) := by
+  rw [top_shift, top_xor, top_and, top_xor, top_xor]
+  congr 1
+  have h : evalJcc64 .slt a b = a.toBitVec.slt b.toBitVec := rfl
+  rw [h, BitVec.slt_eq_ult, ← top_msb, ← top_msb, show a.toBitVec.ult b.toBitVec = decide (a < b) from rfl, lt_top]
+  cases top a <;> cases top b <;> cases top (a - b) <;> rfl
+
+theorem flip_val (b : Bool) : (bit b ^^^ 1 : UInt64) = bit (!b) := by cases b <;> rfl
+
+theorem xor_ne (p q : UInt64) : ((p ^^^ q : UInt64) != 0) = (p != q) := by
+  by_cases h : p = q
+  · subst h; simp
+  · rw [bne_iff_ne.mpr h, bne_iff_ne]
+    exact fun e => h (UInt64.xor_eq_zero_iff.mp e)
+
 section
 variable {t : FissionTape} {M : Mem} {T : Nat → UInt64}
+
+theorem neZero_eval (x : Sx) : (neZero x).eval M T = bit (x.eval M T != 0) := neZero_val _
+
+theorem flip_eval {x : Sx} {b : Bool} (h : x.eval M T = bit b) : (flip x).eval M T = bit (!b) := by
+  show (x.eval M T ^^^ 1 : UInt64) = _
+  rw [h, flip_val]
+
+theorem boolOf_sound {op : BinOp} {a b x : Sx} (h : boolOf op a b = some x) : x.eval M T = op.eval (a.eval M T) (b.eval M T) := by
+  have hd : ((if b = .lit 0 then a else .alu false false .xor a b : Sx).eval M T != 0) = (a.eval M T != b.eval M T) := by
+    split
+    · rename_i e; subst e; rfl
+    · show ((a.eval M T ^^^ b.eval M T : UInt64) != 0) = _
+      exact xor_ne _ _
+  cases op <;> simp only [boolOf, reduceCtorEq, Option.some.injEq] at h <;> subst h
+  · rw [flip_eval (neZero_eval _), hd]; simp only [BinOp.eval, bne, Bool.not_not]
+  · rw [neZero_eval, hd]; rfl
+  · exact ltu_val _ _
+  · rw [flip_eval (b := decide (b.eval M T < a.eval M T)) (ltu_val _ _)]
+    simp only [BinOp.eval]
+    congr 1
+    generalize a.eval M T = p; generalize b.eval M T = q
+    simp only [← decide_not, UInt64.not_lt]
+  · exact lts_val _ _
+  · rw [flip_eval (b := evalJcc64 .slt (b.eval M T) (a.eval M T)) (lts_val _ _)]
+    simp only [BinOp.eval, evalJcc64]
+    congr 1
+    simp only [← decide_not, Int64.not_lt]
+  · rw [neZero_eval]; rfl
 
 theorem isRef_sound (hV : Values t M T) {a : Nat} {x : Sx} (h : isRef t a x = true) : x.eval M T = T a := by
   simp only [isRef, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
@@ -81,8 +222,8 @@ theorem isRef_sound (hV : Values t M T) {a : Nat} {x : Sx} (h : isRef t a x = tr
   · rfl
   · exact (hV.const a h1).symm
 
-theorem isOp_sound (hV : Values t M T) {o : FissionOp} {x : Sx} (h : isOp t o x = true) : x.eval M T = opVal M T o := by
-  unfold isOp at h
+theorem isOp1_sound (hV : Values t M T) {o : FissionOp} {x : Sx} (h : isOp1 t o x = true) : x.eval M T = opVal M T o := by
+  unfold isOp1 at h
   split at h
   · simp only [Bool.and_eq_true, decide_eq_true_eq] at h
     obtain ⟨rfl, rfl⟩ := h; rfl
@@ -110,6 +251,42 @@ theorem isOp_sound (hV : Values t M T) {o : FissionOp} {x : Sx} (h : isOp t o x 
   · simp only [Sx.eval, opVal, isRef_sound hV h]; rfl
   · exact isRef_sound hV h
   · cases h
+
+theorem strip_eval (x : Sx) : x.strip.eval M T = x.eval M T := by
+  induction x with
+  | alu w imm op a b ha hb => simp only [Sx.strip, Sx.eval, ha, hb]; cases imm <;> cases w <;> cases op <;> rfl
+  | endian e a ha => simp only [Sx.strip, Sx.eval, ha]
+  | cond c a b ha hb => simp only [Sx.strip, Sx.eval, ha, hb]
+  | _ => rfl
+
+theorem refsTo_sound (hV : Values t M T) {a : Nat} {x : Sx} (h : x ∈ refsTo t a) : x.eval M T = T a := by
+  refine isRef_sound hV ?_
+  unfold refsTo at h
+  rcases List.mem_cons.mp h with rfl | h
+  · simp [isRef]
+  · split at h
+    · rename_i hc
+      rcases List.mem_cons.mp h with rfl | h
+      · simp [isRef, hc]
+      · cases h
+    · cases h
+
+theorem isOp_sound (hV : Values t M T) {o : FissionOp} {x : Sx} (h : isOp t o x = true) : x.eval M T = opVal M T o := by
+  unfold isOp at h
+  rw [Bool.or_eq_true] at h
+  rcases h with h | h
+  · exact isOp1_sound hV h
+  · split at h
+    · rename_i op a b
+      unfold isBoolOp at h
+      rw [List.any_eq_true] at h
+      obtain ⟨p, hp, h⟩ := h
+      rw [List.any_eq_true] at h
+      obtain ⟨q, hq, h⟩ := h
+      have h := eq_of_beq h
+      rw [← strip_eval, boolOf_sound h, refsTo_sound hV hp, refsTo_sound hV hq]
+      rfl
+    · cases h
 
 theorem leaves_sound {op : BinOp} {pol : Bool} {c : JmpCond} {sw : Bool} (h : (c, sw) ∈ leaves op pol) (a b : UInt64)
     (hn : evalJcc64 c (if sw then b else a) (if sw then a else b) = false) : (op.eval a b != 0) = pol := by

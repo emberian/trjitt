@@ -143,7 +143,8 @@ theorem copied_sys (hc : c.vm = cfg) (hg : cfg.enableStackFrameGaps = false) {ha
     (hcu : 0 ≤ vm.cu.toInt) (h15 : s0.cpu.gpr.get r15 = vm.cu.toBitVec) (hn : (vm.getReg 3).toNat = n)
     (h : Copied prof ver env HL vm.mem s0 hp (vm.getReg 1) (vm.getReg 2) n s') :
     ∃ m', solanaBuiltinSyscallHandler c hash vm = .cont (answer vm m') ∧ GuestMapped ver prof.feat env HL m' s' ∧
-      ∃ sC D, EnvOk prof.feat env sC ∧ Answered env s0 hp sC D n (fun i => s'.proc.mm.mem.readByte (D.add i)) s' ∧ GuestMapped ver prof.feat env HL vm.mem sC := by
+      ∃ sC D, EnvOk prof.feat env sC ∧ Answered env s0 hp sC D n (fun i => s'.proc.mm.mem.readByte (D.add i)) s' ∧ GuestMapped ver prof.feat env HL vm.mem sC ∧
+        ∃ va, WinPtr HL vm.mem va n true D := by
   subst hc
   obtain ⟨sC, D, S, hm, henv, wD, wS, h0, hlt, h10, hap, hA⟩ := h
   obtain ⟨buf, so, R, hso, hrd⟩ := read_slice hm hg wS h0 hn
@@ -171,7 +172,7 @@ theorem copied_sys (hc : c.vm = cfg) (hg : cfg.enableStackFrameGaps = false) {ha
       rw [UInt64.toNat_sub_of_le _ _ hle]
       rw [UInt64.le_iff_toNat_le] at hle
       omega
-  refine ⟨vm.mem.setSlice d (blitBytesSlice (d.region vm.mem).data off buf so n), ?_, ?_, sC, D, henv, ?_, hm⟩
+  refine ⟨vm.mem.setSlice d (blitBytesSlice (d.region vm.mem).data off buf so n), ?_, ?_, sC, D, henv, ?_, hm, _, wD⟩
   · rcases hh with rfl | rfl
     · simp only [solanaBuiltinSyscallHandler, show (SYS_SOL_MEMCPY == SYS_ABORT) = false by decide, show (SYS_SOL_MEMCPY == SYS_SOL_PANIC) = false by decide,
         show (SYS_SOL_MEMCPY == SYS_SOL_LOG) = false by decide, show (SYS_SOL_MEMCPY == SYS_SOL_LOG_64) = false by decide,
@@ -192,7 +193,8 @@ theorem set_sys (hc : c.vm = cfg) (hg : cfg.enableStackFrameGaps = false)
     (hcu : 0 ≤ vm.cu.toInt) (h15 : s0.cpu.gpr.get r15 = vm.cu.toBitVec) (hn : (vm.getReg 3).toNat = n)
     (h : Set prof ver env HL vm.mem s0 hp (vm.getReg 1) (vm.getReg 2) n s') :
     ∃ m', solanaBuiltinSyscallHandler c SYS_SOL_MEMSET vm = .cont (answer vm m') ∧ GuestMapped ver prof.feat env HL m' s' ∧
-      ∃ sC D, EnvOk prof.feat env sC ∧ Answered env s0 hp sC D n (fun i => s'.proc.mm.mem.readByte (D.add i)) s' ∧ GuestMapped ver prof.feat env HL vm.mem sC := by
+      ∃ sC D, EnvOk prof.feat env sC ∧ Answered env s0 hp sC D n (fun i => s'.proc.mm.mem.readByte (D.add i)) s' ∧ GuestMapped ver prof.feat env HL vm.mem sC ∧
+        ∃ va, WinPtr HL vm.mem va n true D := by
   subst hc
   obtain ⟨sC, D, hm, henv, wD, h0, hlt, h10, hA⟩ := h
   obtain ⟨d, off, L, hwr, hoff, hv, hD, hfit⟩ := write_slice hm hg wD h0 hn
@@ -205,7 +207,7 @@ theorem set_sys (hc : c.vm = cfg) (hg : cfg.enableStackFrameGaps = false)
     rw [hne, L]
     simp only [Bool.false_eq_true, ↓reduceIte, hwr, hn]
   have hu := units_ok (vm := vm) hcu (by have : vm.cu.toUInt64.toNat = vm.cu.toBitVec.toNat := rfl; rw [this, ← h15]; exact h10) (by rw [hn]; exact hlt)
-  refine ⟨vm.mem.setSlice d (fillBytes (d.region vm.mem).data off n (vm.getReg 2).toUInt8), ?_, ?_, sC, D, henv, ?_, hm⟩
+  refine ⟨vm.mem.setSlice d (fillBytes (d.region vm.mem).data off n (vm.getReg 2).toUInt8), ?_, ?_, sC, D, henv, ?_, hm, _, wD⟩
   rotate_left
   · subst hD
     refine mapped_setSlice (V := fun _ => (vm.getReg 2).toBitVec.setWidth 8) hm henv hv hfit (fillBytes_size _ off n (vm.getReg 2).toUInt8) (fun i hi => ?_)
@@ -228,7 +230,8 @@ theorem differed_sys (hc : c.vm = cfg) (hg : cfg.enableStackFrameGaps = false)
     (hcu : 0 ≤ vm.cu.toInt) (h15 : s0.cpu.gpr.get r15 = vm.cu.toBitVec) (hn : (vm.getReg 3).toNat = n)
     (h : Differed prof ver env HL vm.mem s0 hp (vm.getReg 1) (vm.getReg 2) (vm.getReg 4) n s') :
     ∃ m', solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP vm = .cont (answer vm m') ∧ GuestMapped ver prof.feat env HL m' s' ∧
-      ∃ sC D, EnvOk prof.feat env sC ∧ Answered env s0 hp sC D 4 (fun i => s'.proc.mm.mem.readByte (D.add i)) s' ∧ GuestMapped ver prof.feat env HL vm.mem sC := by
+      ∃ sC D, EnvOk prof.feat env sC ∧ Answered env s0 hp sC D 4 (fun i => s'.proc.mm.mem.readByte (D.add i)) s' ∧ GuestMapped ver prof.feat env HL vm.mem sC ∧
+        ∃ va, WinPtr HL vm.mem va 4 true D := by
   subst hc
   obtain ⟨sC, A, B, D, r, hm, henv, wA, wB, wD, t2, tl, t4, h0, hlt, h10, hdf, hA⟩ := h
   obtain ⟨b1, o1, R1, -, q1⟩ := read_slice hm hg wA h0 hn
@@ -253,7 +256,7 @@ theorem differed_sys (hc : c.vm = cfg) (hg : cfg.enableStackFrameGaps = false)
     rw [slice_flat hg, offset_hit (r := vm.mem.stack) (len := 4) (by omega) (by show _ + 4 ≤ _; omega)]
     simp only [Bool.or_eq_true, beq_iff_eq]
     exact .inr (by omega)
-  refine ⟨vm.mem.setSlice d (blitBytesSlice (d.region vm.mem).data off (le32Bytes (compareBytesDiffAt b1 o1 b2 o2 n).toUInt32) 0 4), ?_, ?_, sC, D, henv, ?_, hm⟩
+  refine ⟨vm.mem.setSlice d (blitBytesSlice (d.region vm.mem).data off (le32Bytes (compareBytesDiffAt b1 o1 b2 o2 n).toUInt32) 0 4), ?_, ?_, sC, D, henv, ?_, hm, _, wD⟩
   rotate_left
   · subst hD
     refine mapped_setSlice (V := fun i => (r >>> (8 * i)).setWidth 8) hm henv hv hfit blit_size (fun i hi => ?_)

@@ -39,6 +39,7 @@ structure Placed (prof : Profile) (ver : Version) (env : HostEnv) (img : ByteArr
   loaded : CodeBuf.LoadedX64 prof.feat s0 env.code.base img
   code   : ∀ {o bs}, Ins o bs → CodeBuf.SliceAt img (J + o) (bs.map byteToU8)
   inside : ∀ w, res w < img.size
+  after  : J + 1225 < img.size
   answers : ∀ w, ResolvesAt prof ver env img (res w) w
   /-- The five calls of a resolver. -/
   calls  : ∀ {o w}, (o, w) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true)] →

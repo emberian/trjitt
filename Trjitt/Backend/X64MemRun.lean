@@ -134,22 +134,32 @@ theorem disp_exact {k kt : Nat} (d : Int32) (h : BitVec.ofNat 64 k + d.toBitVec.
     e.add k + d.toBitVec.signExtend 64 = e.add kt := tgt_abs e k kt _ h
 
 /-- An instruction that sets the flags to `x`, `y`, and a conditional branch to `kt`. -/
-theorem At.br (C : Code prof s0 e M) (h : At s0 e M k g s) (cc : X64Cond) (kt : Nat) {k1 : Nat} {g' : Gprs} {x y : Bool}
+theorem At.brTo (C : Code prof s0 e M) (h : At s0 e M k g s) (cc : X64Cond) (kt : Nat) {k1 : Nat} {g' : Gprs} {x y : Bool}
     (hst : ∀ mem vec cf zf, Is s0.cpu.pkru s0.cpu.rflags.df s ⟨e.add k, g, mem, vec, cf, zf⟩ → M mem vec →
       ExecSteps prof 1 s (fun s' => Is s0.cpu.pkru s0.cpu.rflags.df s' ⟨e.add k1, g', mem, vec, x, y⟩))
     (cj : Ins k1 (jccRel32 cc (toward (k1 + 6) kt)))
     (hd : BitVec.ofNat 64 (k1 + 6) + (toward (k1 + 6) kt).toBitVec.signExtend 64 = BitVec.ofNat 64 kt)
-    (ct : Tgt kt) (hcc : ccTracked cc = true) :
+    (hcan : Addr.canonical prof.feat.la57 (e.add kt) = true) (hcc : ccTracked cc = true) :
     ExecSteps prof 2 s (At s0 e M (if ccVal cc x y then kt else k1 + 6) g') := by
   obtain ⟨mem, vec, cf, zf, is, hM⟩ := h
   refine ExecSteps.step (hst mem vec cf zf is hM) fun s1 is1 => ?_
   have h1 : At s0 e M k1 g' s1 := ⟨mem, vec, x, y, is1, hM⟩
   by_cases hv : ccVal cc x y = true
   · rw [ite_eq_left hv]
-    exact (K.jcc32_taken is1 cc _ _ kt (C h1 cj) hcc hv (disp_exact _ hd) (canon_of_code C h1 ct) rfl).mono
+    exact (K.jcc32_taken is1 cc _ _ kt (C h1 cj) hcc hv (disp_exact _ hd) hcan rfl).mono
       fun _ h' => ⟨_, _, _, _, h', hM⟩
   · rw [ite_eq_right hv]
     exact (K.jcc32_fall is1 cc _ _ (C h1 cj) hcc (by simpa using hv) rfl).mono fun _ h' => ⟨_, _, _, _, h', hM⟩
+
+/-- `At.brTo` for a target inside the routine. -/
+theorem At.br (C : Code prof s0 e M) (h : At s0 e M k g s) (cc : X64Cond) (kt : Nat) {k1 : Nat} {g' : Gprs} {x y : Bool}
+    (hst : ∀ mem vec cf zf, Is s0.cpu.pkru s0.cpu.rflags.df s ⟨e.add k, g, mem, vec, cf, zf⟩ → M mem vec →
+      ExecSteps prof 1 s (fun s' => Is s0.cpu.pkru s0.cpu.rflags.df s' ⟨e.add k1, g', mem, vec, x, y⟩))
+    (cj : Ins k1 (jccRel32 cc (toward (k1 + 6) kt)))
+    (hd : BitVec.ofNat 64 (k1 + 6) + (toward (k1 + 6) kt).toBitVec.signExtend 64 = BitVec.ofNat 64 kt)
+    (ct : Tgt kt) (hcc : ccTracked cc = true) :
+    ExecSteps prof 2 s (At s0 e M (if ccVal cc x y then kt else k1 + 6) g') :=
+  h.brTo C cc kt hst cj hd (canon_of_code C h ct) hcc
 
 theorem At.jmp (C : Code prof s0 e M) (h : At s0 e M k g s) (kt : Nat)
     (cj : Ins k (jmpRel32 (toward (k + 5) kt)))

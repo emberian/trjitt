@@ -440,6 +440,7 @@ import Trjitt.Backend.X64CallImage
 import Trjitt.Backend.X64DriverStubs
 import Trjitt.Backend.X64RunSlots
 import Trjitt.Backend.X64CompiledHelpers
+import Trjitt.Backend.X64WinTableWords
 import Trjitt.Backend.X64MemBetween
 import Trjitt.Backend.X64SingletonExit
 import Trjitt.Backend.X64EntryLive
@@ -471,6 +472,8 @@ import Trjitt.Backend.X64MemWhole
 import Trjitt.Backend.X64MemWholeCmp
 import Trjitt.Backend.X64MemGuest
 import Trjitt.Backend.X64MemHandler
+import Trjitt.Backend.X64MemFront
+import Trjitt.Backend.X64MemCycle
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64WindowCache
 import Trjitt.Backend.X64BlockCompiled

@@ -693,7 +693,12 @@ theorem cmpWords_spec (hX : XOk E F.X δ) {A B : Nat → UInt8} : ∀ (n k : Nat
       have unfoldc : cmpWords F (n + 1) a b = (do
           let acc ← cmpWords F n (a.drop 8) (b.drop 8)
           if a.take 8 = b.take 8 ∧ .unk ∉ a.take 8 then return acc
-          let c ← bin .cmp8 (← word F (a.take 8)) (← word F (b.take 8))
+          let x ← word F (a.take 8)
+          let y ← word F (b.take 8)
+          let e ← bin .eq x y
+          let t ← table
+          if F.X.facts.decide t e = some true then return acc
+          let c ← bin .cmp8 x y
           match c, acc with
           | .k v, _ => return (if v = 0 then acc else c)
           | _, .k 0 => return c
@@ -730,9 +735,17 @@ theorem cmpWords_spec (hX : XOk E F.X δ) {A B : Nat → UInt8} : ∀ (n k : Nat
         have := g1.unique g2 (fun q => he.2 (q ▸ List.getElem_mem hj))
         rwa [show k + (j - k) = j by omega] at this
       · refine Spec.bind ((ha.take 8).word hX (by omega)) fun x hx => Spec.bind ((hb.take 8).word hX (by omega)) fun y hy =>
-          Spec.bind (bin_spec _ _ _) fun c hc => ?_
+          Spec.bind (bin_spec _ _ _) fun e he => Spec.bind Spec.table fun t ok => ?_
         rw [hla] at hx
         rw [hlb] at hy
+        split
+        · rename_i hd
+          have h1 := Facts.decide_sound hX.facts ok hd
+          rw [he, BinOp.eval, bit_ne, beq_iff_eq] at h1
+          have h0 : cmpFrom A B k (min 8 a.length) = 0 := by rw [← cmp8_words hx hy (by omega), h1]; exact cmp8_self _ _ _
+          refine Spec.pure ?_
+          rw [total, if_pos h0]
+        refine Spec.bind (bin_spec _ _ _) fun c hc => ?_
         have hcv : c.val E = cmpFrom A B k (min 8 a.length) := by rw [hc]; exact cmp8_words hx hy (by omega)
         rw [← hcv] at total
         split

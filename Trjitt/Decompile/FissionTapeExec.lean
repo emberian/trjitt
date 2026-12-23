@@ -1140,7 +1140,7 @@ def concCells (F : FEnv) : Nat → List Cell → TM (List Cell)
     | none => fail "bytes not known"
 
 /-- The comparison of two runs of cells as a value whose low four bytes are the result
-(`fx_memcmp_node`). -/
+(`fx_memcmp_node`). Words that the facts say are equal add nothing to it. -/
 def cmpWords (F : FEnv) : Nat → List Cell → List Cell → TM Atom
   | 0, _, _ => fail "cmpWords"
   | _ + 1, [], _ => pure (.k 0)
@@ -1149,7 +1149,12 @@ def cmpWords (F : FEnv) : Nat → List Cell → List Cell → TM Atom
     let a := a.take 8
     let b := b.take 8
     if a = b ∧ .unk ∉ a then return acc
-    let c ← bin .cmp8 (← word F a) (← word F b)
+    let x ← word F a
+    let y ← word F b
+    let e ← bin .eq x y
+    let t ← table
+    if F.X.facts.decide t e = some true then return acc
+    let c ← bin .cmp8 x y
     match c, acc with
     | .k v, _ => return (if v = 0 then acc else c)
     | _, .k 0 => return c

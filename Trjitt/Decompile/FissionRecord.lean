@@ -165,6 +165,15 @@ def reg (r : Nat) : RecM Atom :=
   | some x => pure x
   | none => throw s!"register {r} not known at {τ.pc}"
 
+/-- Word by word, whether the cells `a` and `b` are the same, up to the first that are not. -/
+def sameCells : Nat → List Cell → List Cell → RecM Unit
+  | 0, _, _ | _, [], _ => pure ()
+  | n + 1, a, b => do
+    let same ← if a.take 8 = b.take 8 ∧ .unk ∉ a.take 8 then pure true else do
+      let x ← lift (word F (a.take 8))
+      settle Ps M (← lift (bin .eq x (← lift (word F (b.take 8)))))
+    if same then sameCells n (a.drop 8) (b.drop 8)
+
 /-- What a system call asks to know. -/
 def wantsSys (h : UInt32) : RecM Unit := do
   if h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMMOVE then pinRegs Ps M τ [3, 2, 1]
@@ -172,10 +181,10 @@ def wantsSys (h : UInt32) : RecM Unit := do
   else if h = SYS_SOL_MEMCMP then
     pinRegs Ps M τ [3, 1, 2, 4]
     let n ← pinReg Ps M τ 3
-    if n > 64 then
-      let a ← cellsAt F τ (← pinReg Ps M τ 1) n
-      let b ← cellsAt F τ (← pinReg Ps M τ 2) n
-      if a ≠ b then
+    let a ← cellsAt F τ (← pinReg Ps M τ 1) n
+    let b ← cellsAt F τ (← pinReg Ps M τ 2) n
+    if n ≤ 64 then sameCells Ps M F 9 a b
+    else if a ≠ b then
         pinCells Ps M F (a.length + 1) a
         pinCells Ps M F (b.length + 1) b
   else if h = SYS_SOL_LOG then
@@ -193,21 +202,12 @@ def wantsSys (h : UInt32) : RecM Unit := do
   else if h = SYS_SOL_GET_RETURN_DATA then pinRegs Ps M τ [1, 2, 3]
   else pure ()
 
-/-- An address register: known, unless it points into a table of read-only data, where it has to stay. -/
-def wantsAddr (r : Reg) (off : Int16) (w : MemWidth) (load : Bool) : RecM Unit := do
+/-- An address register: known. (The checker would let one point into a table of read-only data; the code of a tape
+has no such data, so a path is for one entry of the table.) -/
+def wantsAddr (r : Reg) : RecM Unit := do
   let x ← reg τ r.toNat
   if x.isConst then return
-  let v := (← worth Ps M x) + offU off
-  let size := F.P.ro.size
-  let base := F.cx.rodata.vaddr
-  let n := w.bytes.toNat
-  let s ← get
-  if load ∧ (s.facts.value s.tab x).isNone ∧ n ≤ size ∧ base ≤ v ∧ v ≤ base + (size - n).toUInt64 ∧ base.toNat + size ≤ 0x200000000 then
-    let a ← lift (bin .add x (.k (offU off)))
-    let _ ← settle Ps M (← lift (bin .leu (.k base) a))
-    let _ ← settle Ps M (← lift (bin .leu a (.k (base + (size - n).toUInt64))))
-  else
-    let _ ← pinned Ps M x
+  let _ ← pinned Ps M x
 
 def wantsDiv (w32 imm : Bool) (op : AluOp) (d : Reg) (b : Atom) : RecM Unit := do
   if !isDiv op then return
@@ -235,8 +235,7 @@ def wants (i : Insn) : RecM Unit := do
   | .alu64Reg op d s => if isDiv op then wantsDiv Ps M F τ false false op d (← reg τ s.toNat)
   | .alu32Imm op d v => if isDiv op then wantsDiv Ps M F τ true true op d (imm v)
   | .alu32Reg op d s => if isDiv op then wantsDiv Ps M F τ true false op d (← reg τ s.toNat)
-  | .ldx w _ s off => wantsAddr Ps M F τ s off w true
-  | .stx w d _ off | .stImm w d off _ => wantsAddr Ps M F τ d off w false
+  | .ldx _ _ r _ | .stx _ r _ _ | .stImm _ r _ _ => wantsAddr Ps M τ r
   | .jcc64Imm c d off v => wantsBranch Ps M F τ false c (← reg τ d.toNat) (imm v) off
   | .jcc64Reg c d s off => wantsBranch Ps M F τ false c (← reg τ d.toNat) (← reg τ s.toNat) off
   | .jcc32Imm c d off v => wantsBranch Ps M F τ true c (← reg τ d.toNat) (imm v) off

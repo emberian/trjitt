@@ -24,7 +24,7 @@ variable {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {H
     multiple of 4. -/
 def Differed (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (m : GuestMem) (s0 : State) (hp : Nat) (a b c : UInt64) (n : Nat) (s' : State) : Prop :=
   ∃ sC A B D r, GuestMapped ver prof.feat env HL m sC ∧ EnvOk prof.feat env sC ∧ WinPtr HL m a.toNat n false A ∧ WinPtr HL m b.toNat n false B ∧
-    WinPtr HL m c.toNat 4 true D ∧ c.toNat / 2 ^ 32 = 2 ∧ c.toNat % 4 = 0 ∧
+    WinPtr HL m c.toNat 4 true D ∧ c.toNat / 2 ^ 32 = 2 ∧ c.toNat % 2 ^ 32 + 4 ≤ m.stack.data.size ∧ c.toNat % 4 = 0 ∧
     0 < n ∧ n < 2750 ∧ 10 ≤ (s0.cpu.gpr.get r15).toNat ∧
     Diff (fun i => sC.proc.mm.mem.readByte (Addr.add A i)) (fun i => sC.proc.mm.mem.readByte (Addr.add B i)) n r ∧
     Answered env s0 hp sC D 4 (fun i => (r >>> (8 * i)).setWidth 8) s'
@@ -57,6 +57,24 @@ theorem stack_row {v : UInt64} (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp
   have e : 2 * 2 ^ 32 + v.toNat % 2 ^ 32 = v.toNat := by omega
   rw [e, ofNat_toNat, BitVec.add_comm] at hW
   exact hW
+
+/-- The length in the stack's row of the write table is at most the stack's. -/
+theorem stack_len (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top) :
+    (rd64 s0.proc.mm.mem (Addr.add env.stack.base (top + 176))).toNat ≤ m.stack.data.size := by
+  have t1 := hE.tables 15 (by decide)
+  have hw := hE.mapped.flat_wlen .stack (by decide)
+  rw [show top + 176 = top + (56 + 8 * 15) by omega, t1]
+  have e : X64Adequacy.tblWords ver cfg (fun k => env.field64 s0.proc.mm.mem (8 * k)) 15 =
+      if cfg.enableStackFrameGaps then 0 else X64Adequacy.effLenWord (env.field64 s0.proc.mm.mem 0xD0) := by
+    cases hg : cfg.enableStackFrameGaps <;> cases hl : ver.lowerRodataVaddr <;>
+      simp [X64Adequacy.tblWords, X64Adequacy.upd, rodataTagOf, hg, hl]
+  rw [e]
+  split
+  · exact Nat.zero_le _
+  · rw [show env.field64 s0.proc.mm.mem 0xD0 = _ from hw]
+    refine Nat.le_trans (X64OpSimWinGuard.effLen_le _) ?_
+    show (if m.stack.writable then m.stack.data.size else 0) ≤ _
+    split <;> omega
 
 theorem cmp_whole (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top) {a b c : UInt64}
     (ha : s0.cpu.gpr.get rdi = a.toBitVec) (hb : s0.cpu.gpr.get rsi = b.toBitVec) (hc : s0.cpu.gpr.get r9 = c.toBitVec)
@@ -209,7 +227,7 @@ theorem cmp_whole (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cf
   have hdiff' : Diff (fun i => s15.proc.mm.mem.readByte (Addr.add (g10.get rdx) i)) (fun i => s15.proc.mm.mem.readByte (Addr.add (g11.get rbx) i)) n (g12.rax.setWidth 32) :=
     hdiff.congr (same_bytes l1) (same_bytes l2)
   exact (leave_run hE S5.frame S5.pkru S5.df z S5.mapped ld hF e15).mono fun s' h' =>
-    .inr ⟨s15, _, _, _, _, S5.mapped, S5.env_ok, w10, w11, wD, q2, q4, by omega, hlt, hu, hdiff', h'⟩
+    .inr ⟨s15, _, _, _, _, S5.mapped, S5.env_ok, w10, w11, wD, q2, Nat.le_trans (Nat.not_lt.mp q3) (stack_len hE), q4, by omega, hlt, hu, hdiff', h'⟩
 
 end
 

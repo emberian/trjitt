@@ -737,7 +737,7 @@ theorem guardB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Na
         simp only [Option.isNone_none, Bool.true_and, hx, beq_self_eq_true, hs] at h8
         exact h8
       lt := h10, le := h11, lands := w1
-      ops := fun q hq hlt => (at_ q hq hlt).1.imp (guardOpB_sound hw (wf q (by omega))) mirrorB_sound
+      ops := fun q hq hlt => (at_ q hq hlt).1.imp (Or.imp (guardOpB_sound hw (wf q (by omega))) (trapB_sound (wf q (by omega)))) mirrorB_sound
       bases := fun g hg q hq hlt => ((at_ q hq (by omega)).2.1.resolve_left (by omega)) g hg
       scan := fun q hq hlt => ⟨fun hc => (at_ q hq hlt).2.2.1.1.resolve_left (by rw [hc]; decide),
         fun hc => (at_ q hq hlt).2.2.1.2.resolve_left (by rw [hc]; decide)⟩

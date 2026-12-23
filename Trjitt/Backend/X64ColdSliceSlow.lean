@@ -37,9 +37,11 @@ section Slots
 variable {ir : PackedIrProg} {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} {pc : Nat}
 
 /-- An operation of a guarded slice, in the copy without the guards: an access that goes to the helper, or the operation as it was. -/
-theorem slow_kind {op : IrOpView} (h : GuardedOp ir fast F xmm gs pc op) (hb : ∀ g ∈ gs, g.baseReg.toNat < 11) (hp : Pairless op) :
-    CopyOp op ∧ farOp op = true ∨ GuardedOp ir fast F xmm [] pc op ∧
+theorem slow_kind {op : IrOpView} (h : Behind ir fast F xmm gs pc op) (hb : ∀ g ∈ gs, g.baseReg.toNat < 11) (hp : Pairless op) :
+    CopyOp op ∧ (∀ pc tgt, ¬ BranchTo pc tgt op) ∨ GuardedOp ir fast F xmm [] pc op ∧
       ∀ (p : MachPlan) (s : EmitState) (bmax cu : Nat), emitX64Op ir p s pc op bmax cu false false true = emitX64Op ir p s pc op bmax cu false false false none := by
+  rcases h with h | h
+  case inr => exact .inl ⟨.run (h.run (fast := false) (F := 0)), fun _ _ => by cases h with | div h _ => cases h <;> exact id | load => exact id⟩
   cases h with
   | alu h hs => exact .inr ⟨.alu h hs, fun p s b c => X64Native.run_emit s pc b c (.inl (.alu h hs))⟩
   | nop c => exact .inr ⟨.nop c, fun _ _ _ _ => rfl⟩
@@ -47,18 +49,20 @@ theorem slow_kind {op : IrOpView} (h : GuardedOp ir fast F xmm gs pc op) (hb : �
   | fusedOp h => exact .inr ⟨.fusedOp h, fun _ _ _ _ => by cases h <;> rfl⟩
   | fork h => exact .inr ⟨.fork h, fun _ _ _ _ => by cases h <;> rfl⟩
   | quot h => exact .inr ⟨.quot h, fun _ _ _ _ => by cases h <;> rfl⟩
-  | frameLoad w d off => exact .inl ⟨.far rfl (.ldx w d 10 off (by decide)), rfl⟩
-  | frameStoreReg w r off hr => exact .inl ⟨.far rfl (.stx w 10 r off (by decide) hr), rfl⟩
-  | frameStoreImm w off imm => exact .inl ⟨.far rfl (.stImm w 10 off imm (by decide)), rfl⟩
-  | load g hg w d off delta => exact .inl ⟨.far rfl (.ldx w d g.baseReg off (hb g hg)), rfl⟩
-  | storeReg g hg w r hr off delta => exact .inl ⟨.far rfl (.stx w g.baseReg r off (hb g hg) hr), rfl⟩
-  | storeImm g hg w off delta imm => exact .inl ⟨.far rfl (.stImm w g.baseReg off imm (hb g hg)), rfl⟩
+  | frameLoad w d off => exact .inl ⟨.far rfl (.ldx w d 10 off (by decide)), fun _ _ => id⟩
+  | frameStoreReg w r off hr => exact .inl ⟨.far rfl (.stx w 10 r off (by decide) hr), fun _ _ => id⟩
+  | frameStoreImm w off imm => exact .inl ⟨.far rfl (.stImm w 10 off imm (by decide)), fun _ _ => id⟩
+  | load g hg w d off delta => exact .inl ⟨.far rfl (.ldx w d g.baseReg off (hb g hg)), fun _ _ => id⟩
+  | storeReg g hg w r hr off delta => exact .inl ⟨.far rfl (.stx w g.baseReg r off (hb g hg) hr), fun _ _ => id⟩
+  | storeImm g hg w off delta imm => exact .inl ⟨.far rfl (.stImm w g.baseReg off imm (hb g hg)), fun _ _ => id⟩
   | pair | storePair => exact hp.elim
 
 /-- The loop writes such an operation with `emitX64Op`. -/
 theorem sliceOp_slow {env : SliceEnv} {cu : Nat} (s : EmitState) (hlt : pc < env.endPc) (h0 : env.win0Spilled = false) (h1 : env.win1Spilled = false)
-    (hslow : env.forceSlowWin = true) (h : GuardedOp ir fast F xmm gs pc (ir.getSlot pc)) :
+    (hslow : env.forceSlowWin = true) (h : Behind ir fast F xmm gs pc (ir.getSlot pc)) :
     sliceOp ir env pc cu s.toEmitTasks s.cb = emitX64Op ir env.plan s pc (ir.getSlot pc) env.blockMaxCu cu false false true := by
+  rcases h with h | h
+  case inr => rw [sliceOp_trap s hlt h, h0, h1, hslow]
   rcases s with ⟨tk, b⟩
   generalize hop : ir.getSlot pc = op at h
   have mac : ∀ {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32}, ir.getSlot pc = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1 →
@@ -111,7 +115,7 @@ theorem slow_body (X : Setting arch a ir plan fast H) {S0 S1 : EmitState}
       (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) S0 S1)
     (hT : TasksLe S1 (sExit ir (drvInp plan))) {bmax e s0 : Nat} (hb : bmax < 2 ^ 31) (he : e ≤ ir.numSlots) {gs : List WindowGuardPlan}
     (base : ∀ g ∈ gs, g.baseReg.toNat < 11)
-    (ops : ∀ q, Strides ir s0 q → q < e → (∃ xm, GuardedOp ir fast ir.cfg.stackFrameSize xm gs q (ir.getSlot q)) ∧ (Pairless (ir.getSlot q) ∨ ∃ i t, PairAt ir q i t)) :
+    (ops : ∀ q, Strides ir s0 q → q < e → (∃ xm, Behind ir fast ir.cfg.stackFrameSize xm gs q (ir.getSlot q)) ∧ (Pairless (ir.getSlot q) ∨ ∃ i t, PairAt ir q i t)) :
     ∀ (f : Nat) (s : EmitState) (st : PackedIrState) (m : X64Arch.MachineState × HostSide) (cu : Nat),
     Walk (fixedIds ir (drvInp plan)) S0 s →
     Walk (fixedIds ir (drvInp plan)) (goE ir (slowEnv ir plan e bmax) st.vm.pc cu f s.toEmitTasks s.cb) S1 →
@@ -135,8 +139,8 @@ theorem slow_body (X : Setting arch a ir plan fast H) {S0 S1 : EmitState}
       rw [go_done ir _ _ _ _ _ _ (Nat.le_of_not_lt hlt), blockCuSum_of_ge ir (Nat.le_of_not_lt hlt)]
       exact .inl ⟨st, m.1, 0, .stop hpc, .zero _, ⟨hpc, hcold, hfund, C.rel, C.at_, C.inv⟩⟩
     obtain ⟨⟨xm, hg⟩, hp⟩ := ops _ hd hlt
-    have hst := hg.meta.1
-    have hc1 : 1 ≤ opCuMax (ir.getSlot st.vm.pc) := hg.meta.2.1
+    have hst := (behind_meta hg).1
+    have hc1 : 1 ≤ opCuMax (ir.getSlot st.vm.pc) := (behind_meta hg).2.1
     have hn : st.vm.pc < ir.numSlots := by omega
     have hcu0 : ¬ st.vm.cu ≤ 0 := by
       rw [blockCuSum_of_lt ir hlt] at hc
@@ -169,8 +173,7 @@ theorem slow_body (X : Setting arch a ir plan fast H) {S0 S1 : EmitState}
         rcases op_end_at (m := m) (op := ir.getSlot st.vm.pc) X hv P w hb (by omega) rfl hy wY hq hn hcold hfund C with
           ⟨c, st1, mt, k, t1, t2, -, C1, -⟩ | ⟨_, tgt, _, _, _, _, _, t3, _⟩ | hh
         · exact .inl ⟨c, st1, mt, k, t1, t2, by rw [h1]; exact C1⟩
-        · revert hfar t3
-          cases ir.getSlot st.vm.pc <;> intro hfar t3 <;> first | exact t3.elim | cases hfar
+        · exact absurd t3 (hfar _ _)
         · obtain ⟨code, vm', mt, k, r1, r2, r3⟩ := runHalt_haltRel hF X.abi X.room X.img hT hh
           exact .inr ⟨code, vm', vm', mt, k, .now (.now r1), .refl _ _, r2, stepPackedIr_slot_not_ok hcold (X64Native.copyOp_local hq).2.2.2 (X64Native.copyOp_local hq).2.1 r1, r3⟩
       · have he' := hy.trans (hem (drvInp plan).info s bmax cu)
@@ -233,7 +236,7 @@ theorem slice_slow (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeoptTa
     (hc : d.cuConsumedBefore.toNat + blockCuSum ir d.startPc.toNat d.endPc.toNat ≤ d.blockMaxCu.toNat) (hb : d.blockMaxCu.toNat < 2 ^ 31) {F : Nat}
     (hfit : ∀ f ∈ (hintOf ir plan d).repair, f.xmm.toNat < 16 ∧ frameFits F .b8 f.off = true) {gs : List WindowGuardPlan}
     (base : ∀ g ∈ gs, g.baseReg.toNat < 11) (hend : d.endPc.toNat ≤ ir.numSlots) (lands : Strides ir d.startPc.toNat d.endPc.toNat)
-    (ops : ∀ q, Strides ir d.startPc.toNat q → q < d.endPc.toNat → (∃ xm, GuardedOp ir fast ir.cfg.stackFrameSize xm gs q (ir.getSlot q)) ∧ (Pairless (ir.getSlot q) ∨ ∃ i t, PairAt ir q i t))
+    (ops : ∀ q, Strides ir d.startPc.toNat q → q < d.endPc.toNat → (∃ xm, Behind ir fast ir.cfg.stackFrameSize xm gs q (ir.getSlot q)) ∧ (Pairless (ir.getSlot q) ∨ ∃ i t, PairAt ir q i t))
     {t : PackedIrState} {s : State} (hpc : t.vm.pc = d.startPc.toNat) (hcold : t.coldMidBlock = false) (hv : PackedIrStateValid t) (hca : Cacheless ir t)
     (hfund : ((d.blockMaxCu.toNat - d.cuConsumedBefore.toNat : Nat) : Int) ≤ t.vm.cu.toInt)
     (hfr : fast = true → FramePos ir.cfg.stackFrameSize t) (hF : (hintOf ir plan d).repair ≠ [] → ∀ t1, Within ir sys d.endPc.toNat t t1 → FramePos F t1)

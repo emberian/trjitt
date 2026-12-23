@@ -216,7 +216,7 @@ def innerB (K : Array (List Cert)) (h : X64Xmm.Hint) (s : Nat) (gs : List Window
     that the emitter's scan saw its scratch registers, and what it does to the certificates. -/
 def guardSlotB (ir : PackedIrProg) (fast : Bool) (xmm : X64Xmm.Plan) (K : Array (List Cert)) (h : X64Xmm.Hint) (gs : List WindowGuardPlan)
     (s e pc : Nat) (op : IrOpView) : Bool :=
-  (guardOpB ir fast ir.cfg.stackFrameSize xmm gs pc op || mirrorB fast ir.cfg.stackFrameSize xmm (innerB K h s gs pc) pc op) &&
+  ((guardOpB ir fast ir.cfg.stackFrameSize xmm gs pc op || trapB op) || mirrorB fast ir.cfg.stackFrameSize xmm (innerB K h s gs pc) pc op) &&
     ((decide (e ≤ pc + op.slotStride) || gs.all fun g => op.defRegMask &&& IrOpView.regBit g.baseReg == 0) &&
     (((!(opClobbersWinRegs op).1 || (sliceClobbersWinRegs ir s e).1) && (!(opClobbersWinRegs op).2 || (sliceClobbersWinRegs ir s e).2)) &&
       passesB xmm pc op (innerB K h s gs pc) (innerB K h s gs (pc + op.slotStride))))

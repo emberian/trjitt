@@ -245,7 +245,7 @@ structure GuardOk (fast : Bool) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Op
   le     : guardStop ir plan i g1 sl ≤ sl.endPc.toNat
   lands  : Strides ir sl.startPc.toNat (guardStop ir plan i g1 sl)
   ops    : ∀ q, Strides ir sl.startPc.toNat q → q < guardStop ir plan i g1 sl →
-    GuardedOp ir fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (guardPair g0 g1) q (ir.getSlot q) ∨
+    Behind ir fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (guardPair g0 g1) q (ir.getSlot q) ∨
     MirrorOp fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (innerCerts ir plan sl (guardPair g0 g1) q) q (ir.getSlot q)
   /-- Only the last operation may write a window's base register. -/
   bases  : ∀ g ∈ guardPair g0 g1, ∀ q, Strides ir sl.startPc.toNat q → q + (ir.getSlot q).slotStride < guardStop ir plan i g1 sl →
@@ -374,8 +374,8 @@ theorem WinItem.from (h : WinItem ir plan i fast s pc cu s' pc' cu')
 
 /-- Both kinds of slot of a guarded slice are ordinary to the guest. -/
 theorem slice_plain {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} {cs : List Cert} {pc : Nat} {op : IrOpView}
-    (h : GuardedOp ir fast F xmm gs pc op ∨ MirrorOp fast F xmm cs pc op) : ∃ xm, GuardedOp ir fast F xm gs pc op :=
-  h.elim (fun h => ⟨_, h⟩) fun h => ⟨_, h.plain (ir := ir) gs⟩
+    (h : Behind ir fast F xmm gs pc op ∨ MirrorOp fast F xmm cs pc op) : ∃ xm, Behind ir fast F xm gs pc op :=
+  h.elim (fun h => ⟨_, h⟩) fun h => ⟨_, .inl (h.plain (ir := ir) gs)⟩
 
 /-- The last operation of a walk. -/
 theorem last_of {a b : Nat} (h : Strides ir a b) (hlt : a < b) : ∃ q, Strides ir a q ∧ q < b ∧ b = q + (ir.getSlot q).slotStride := by
@@ -403,8 +403,8 @@ theorem WinItem.span (h : WinItem ir plan i fast s pc cu s' pc' cu') :
     | step hq => have := hq.le; rw [m1] at this; omega
   | guarded sl g0 g1 h =>
     obtain ⟨q, h1, h2, h3⟩ := last_of h.lands h.lt
-    exact ⟨h.lt, by omega, h.lands, ⟨q, h1, h2, h3, (slice_plain (h.ops q h1 h2)).elim fun _ h => h.meta.2.2⟩,
-      fun q hq hlt => (slice_plain (h.ops q hq hlt)).elim fun _ h => h.meta.1⟩
+    exact ⟨h.lt, by omega, h.lands, ⟨q, h1, h2, h3, (slice_plain (h.ops q h1 h2)).elim fun _ h => (behind_meta h).2.2⟩,
+      fun q hq hlt => (slice_plain (h.ops q hq hlt)).elim fun _ h => (behind_meta h).1⟩
   | pubkey sl g0 g1 h =>
     obtain ⟨_, _, _, _, e, -⟩ := h.op
     have hst := h.stop

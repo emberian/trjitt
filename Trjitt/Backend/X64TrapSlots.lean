@@ -50,6 +50,24 @@ theorem trap_made {xmm : X64Xmm.Plan} {pc : Nat} {op : IrOpView} (h : TrapOp op)
   | div h _ => cases h <;> rfl
   | load => rfl
 
+/-- The slice loop writes it with `emitX64Op`, in either mode. -/
+theorem sliceOp_trap {ir : PackedIrProg} {env : SliceEnv} {pc cu : Nat} (s : EmitState) (hlt : pc < env.endPc) (h : TrapOp (ir.getSlot pc)) :
+    sliceOp ir env pc cu s.toEmitTasks s.cb =
+      emitX64Op ir env.plan s pc (ir.getSlot pc) env.blockMaxCu cu env.win0Spilled env.win1Spilled env.forceSlowWin none := by
+  rcases s with ⟨tk, b⟩
+  unfold sliceOp
+  rw [emitX64SliceBody.go]
+  simp only [ge_iff_le, Nat.not_le.mpr hlt, ↓reduceIte]
+  generalize ir.getSlot pc = op at h
+  cases h with
+  | div h _ =>
+    cases h with
+    | reg64 sg q d src => cases sg <;> cases q <;> rfl
+    | reg32 sg q d src => cases sg <;> cases q <;> rfl
+    | imm64 sg q d imm => cases sg <;> cases q <;> rfl
+    | imm32 sg q d imm => cases sg <;> cases q <;> rfl
+  | load => rfl
+
 /-- **On the guest**: such a step writes one register. -/
 theorem trap_spares {ir : PackedIrProg} {sys : SyscallHandler} {st st' : PackedIrState} {c : Nat} (hop : TrapOp (ir.getSlot st.vm.pc))
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (h : Took ir sys c st st') :
@@ -73,6 +91,50 @@ theorem trap_leaves {ir : PackedIrProg} {sys : SyscallHandler} {st st' : PackedI
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (h : Took ir sys c st st') :
     Leaves1 ir.cfg (ir.getSlot st.vm.pc) st st' :=
   ⟨trap_spares hop hcu hpc hcold h, fun _ hk => frame_kept hcu hpc hcold h hk⟩
+
+theorem trap_next {ir : PackedIrProg} {sys : SyscallHandler} {st st' : PackedIrState} {c : Nat} (hop : TrapOp (ir.getSlot st.vm.pc))
+    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (h : Took ir sys c st st') :
+    st'.vm.pc = st.vm.pc + (ir.getSlot st.vm.pc).slotSpan ∧ st'.coldMidBlock = false := by
+  unfold Took at h
+  rw [stepPackedIr_hot hcu hpc hcold rfl] at h
+  generalize ir.getSlot st.vm.pc = op at hop h ⊢
+  cases hop with
+  | div h' _ =>
+    cases h' <;> rcases h with ⟨h, -⟩ | ⟨_, h, -⟩ <;> simp only [stepOpView] at h <;> (repeat' split at h) <;>
+      first
+        | (cases h; exact ⟨rfl, rfl⟩)
+        | cases h
+  | load =>
+    rcases h with ⟨h, -⟩ | ⟨_, h, -⟩ <;> simp only [stepOpView] at h <;> (repeat' split at h) <;>
+      first
+        | (cases h; exact ⟨rfl, rfl⟩)
+        | cases h
+
+/-- **An operation behind the guards `gs`**: one of `GuardedOp`, or one that can halt. -/
+abbrev Behind (ir : PackedIrProg) (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (gs : List WindowGuardPlan) (pc : Nat) (op : IrOpView) : Prop :=
+  GuardedOp ir fast F xmm gs pc op ∨ TrapOp op
+
+section Behind
+variable {ir : PackedIrProg} {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} {sys : SyscallHandler}
+  {st st' : PackedIrState} {c : Nat}
+
+theorem behind_meta {pc : Nat} {op : IrOpView} (h : Behind ir fast F xmm gs pc op) : op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu ∧ Falls op :=
+  h.elim GuardedOp.meta fun h => ⟨h.meta.1.trans h.meta.2.1.symm, Nat.le_of_eq h.meta.2.2.1.symm, h.meta.2.2.2⟩
+
+theorem behind_r10 {pc : Nat} {op : IrOpView} (h : Behind ir fast F xmm gs pc op) : movesR10 op = false :=
+  h.elim guarded_r10 fun h => (h.run (fast := fast) (F := F)).r10
+
+theorem behind_spares (h : Behind ir fast F xmm gs st.vm.pc (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false) (hv : PackedIrStateValid st)
+    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (t : Took ir sys c st st') :
+    Spares (ir.getSlot st.vm.pc) st st' :=
+  h.elim (fun h => guarded_spares (sys := sys) h hg hv hcu hpc hcold (t.imp (fun h => h.1) fun ⟨sh, h, _⟩ => ⟨_, sh, h⟩)) fun h => trap_spares h hcu hpc hcold t
+
+theorem behind_next (h : Behind ir fast F xmm gs st.vm.pc (ir.getSlot st.vm.pc)) (hg : ir.cfg.enableStackFrameGaps = false)
+    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (t : Took ir sys c st st') :
+    st'.vm.pc = st.vm.pc + (ir.getSlot st.vm.pc).slotSpan ∧ st'.coldMidBlock = false :=
+  h.elim (fun h => guarded_next h hg hcu hpc hcold t) fun h => trap_next h hcu hpc hcold t
+
+end Behind
 
 section Step
 variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler} {H : HostCallContract ver a.profile env sys}
@@ -179,6 +241,9 @@ theorem trap_step {T : FixedTargets} {S0 S1 s : EmitState} {cu : Nat} (X : Block
 end Step
 
 #trjitt_verify_axioms trap_spares
+#trjitt_verify_axioms trap_next
+#trjitt_verify_axioms behind_spares
+#trjitt_verify_axioms sliceOp_trap
 #trjitt_verify_axioms trap_host
 #trjitt_verify_axioms trap_step
 

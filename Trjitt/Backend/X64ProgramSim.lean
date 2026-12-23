@@ -1304,8 +1304,9 @@ theorem slices_bare {l : List MachSlice} {i pc cu : Nat} (h : SlicesOk ir plan i
         exact simple ht (hall q hq hin)
     | guarded g0 g1 hg hall =>
       by_cases hst : q < guardStop ir plan i g1 sl
-      · rcases hg.ops q hq hst with h | h
+      · rcases hg.ops q hq hst with (h | h) | h
         · exact absurd h ht.not_guarded
+        · exact absurd h ht.not_trap
         · generalize ir.getSlot q = op at h ht
           cases h <;> exact ht.elim
       · exact simple ht (hall q (hg.lands.tail hq (by omega)) hin)

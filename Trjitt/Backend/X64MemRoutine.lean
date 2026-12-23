@@ -7,7 +7,7 @@ import Trjitt.SvmSyscalls
 `memItems` is the code in front of the syscall trampoline that answers `sol_memcpy_`,
 `sol_memmove_`, `sol_memset_` and `sol_memcmp_` itself. It runs where the trampoline is called:
 the syscall's hash in `eax`, its pc in `ecx`, the guest's registers in theirs. It answers a call
-when every slice lies inside one region with the access the call needs, the charge is the base
+when no slice is empty, every slice lies inside one region with the access the call needs, the charge is the base
 charge of 10 units and the meter covers it. For every other call it puts back what it used and
 falls into the trampoline, which asks the host: so errors, copy-on-write, longer charges and
 overlapping operands stay with the host.
@@ -114,7 +114,7 @@ def dispatch : List Asm := [
 
 /-- `rdx`, `rbx` := the host addresses of destination and source, which must not overlap. -/
 def copyFind : List Asm :=
-  .lbl 1 :: enter ++ [
+  .lbl 1 :: enter ++ [.ins (test64rr r8 r8), .jcc .e lMiss,
   .ins (mov64rr rax rdi), .ins (alu64rr .sub rax rsi), .ins (alu64rr .cmp rax r8), .jcc .b lMiss,
   .ins (mov64rr rax rsi), .ins (alu64rr .sub rax rdi), .ins (alu64rr .cmp rax r8), .jcc .b lMiss] ++
   look rdi rdx 136 20 21 ++ look rsi rbx 56 22 23

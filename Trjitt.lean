@@ -462,6 +462,7 @@ import Trjitt.Backend.X64MemFill
 import Trjitt.Backend.X64MemRoutine
 import Trjitt.Backend.X64MemRun
 import Trjitt.Backend.X64MemCopy
+import Trjitt.Backend.X64MemLook
 import Trjitt.Backend.X64MemSet
 import Trjitt.Backend.X64MemCmp
 import Trjitt.Backend.X64BlockRun

@@ -62,29 +62,29 @@ variable {b : Byte}
 
 /-- Blocks of 8 bytes, then the last 8. -/
 theorem set_loop8 (z : FillOk prof s0 e Ins D n) (hv : ∀ i, i < n → val i = b) (h8 : 8 ≤ n) (hn : n < 2750) :
-    ∀ m i s g, i + m = n → Fill s0 e D n val 996 g (fun j => j < i) s → g.rdx = D.add i → g.rcx = BitVec.ofNat 64 m →
+    ∀ m i s g, i + m = n → Fill s0 e D n val 1005 g (fun j => j < i) s → g.rdx = D.add i → g.rcx = BitVec.ofNat 64 m →
       Splat b g.rax → ExecReach prof s (Filled s0 e D n val g) := by
   intro m
   induction m using Nat.strongRecOn with
   | ind m ih =>
   intro i s g hi h0 hd hc hb
-  have t := At.cmpri (fill_code z) h0 rcx 8 .b 1022 (by mc) (by mc) (by mc) (by mc) rfl
+  have t := At.cmpri (fill_code z) h0 rcx 8 .b 1031 (by mc) (by mc) (by mc) (by mc) rfl
   rw [show g.get rcx = BitVec.ofNat 64 m from hc, below (c := 8) 8 (by decide +kernel) (by omega)] at t
   by_cases hm : m < 8
   · simp only [ccVal, hm, decide_true, ↓reduceIte] at t
-    frun t at 1022 => s1 h1
-    frun (At.addrr (fill_code z) h1 rdx rcx (by mc)) at 1025 => s2 h2
+    frun t at 1031 => s1 h1
+    frun (At.addrr (fill_code z) h1 rdx rcx (by mc)) at 1034 => s2 h2
     have ed : g.rdx + g.rcx = D.add n := by rw [hd, hc]; exact addr_plus hi
     frun (h2.set8 z rdx (-8) (n - 8) (b := b) hb hv (by omega)
-      (by kit_norm_goal; rw [ed]; exact addr_down (c := 8) (by decide +kernel) (by omega)) (by mc)) at 1029 => s3 h3
+      (by kit_norm_goal; rw [ed]; exact addr_down (c := 8) (by decide +kernel) (by omega)) (by mc)) at 1038 => s3 h3
     exact ExecReach.refl ⟨_, h3.mono rfl rfl fun j hj _ => by omega, keep4 rfl⟩
   · simp only [ccVal, hm, decide_false, Bool.false_eq_true, ↓reduceIte] at t
-    frun t at 1006 => s1 h1
+    frun t at 1015 => s1 h1
     frun (h1.set8 z rdx 0 i (b := b) hb hv (by omega)
-      (by kit_norm_goal; rw [hd]; exact addr_up (c := 0) (by decide +kernel) rfl) (by mc)) at 1009 => s2 h2
-    frun (At.addri (fill_code z) h2 rdx 8 (by mc)) at 1013 => s3 h3
-    frun (At.subri (fill_code z) h3 rcx 8 (by mc)) at 1017 => s4 h4
-    frun (At.jmp (fill_code z) h4 996 (by mc) (by mc) (by mc)) at 996 => s5 h5
+      (by kit_norm_goal; rw [hd]; exact addr_up (c := 0) (by decide +kernel) rfl) (by mc)) at 1018 => s2 h2
+    frun (At.addri (fill_code z) h2 rdx 8 (by mc)) at 1022 => s3 h3
+    frun (At.subri (fill_code z) h3 rcx 8 (by mc)) at 1026 => s4 h4
+    frun (At.jmp (fill_code z) h4 1005 (by mc) (by mc) (by mc)) at 1005 => s5 h5
     refine (ih (m - 8) (by omega) (i + 8) s5 _ (by omega) (h5.mono rfl rfl fun j _ hj => by omega)
       (by show g.rdx + _ = _; rw [hd]; exact addr_up (c := 8) (by decide +kernel) rfl)
       (by show g.rcx - _ = _; rw [hc]; exact ofNat_minus (c := 8) (by decide +kernel) (by omega)) hb).mono ?_
@@ -93,31 +93,31 @@ theorem set_loop8 (z : FillOk prof s0 e Ins D n) (hv : ∀ i, i < n → val i = 
 
 /-- Blocks of 32 bytes. -/
 theorem set_loop32 (z : FillOk prof s0 e Ins D n) (hv : ∀ i, i < n → val i = b) (h8 : 8 ≤ n) (hn : n < 2750) :
-    ∀ m i s g, i + m = n → Fill s0 e D n val 958 g (fun j => j < i) s → g.rdx = D.add i → g.rcx = BitVec.ofNat 64 m →
+    ∀ m i s g, i + m = n → Fill s0 e D n val 967 g (fun j => j < i) s → g.rdx = D.add i → g.rcx = BitVec.ofNat 64 m →
       Splat b g.rax → ExecReach prof s (Filled s0 e D n val g) := by
   intro m
   induction m using Nat.strongRecOn with
   | ind m ih =>
   intro i s g hi h0 hd hc hb
-  have t := At.cmpri (fill_code z) h0 rcx 32 .b 996 (by mc) (by mc) (by mc) (by mc) rfl
+  have t := At.cmpri (fill_code z) h0 rcx 32 .b 1005 (by mc) (by mc) (by mc) (by mc) rfl
   rw [show g.get rcx = BitVec.ofNat 64 m from hc, below (c := 32) 32 (by decide +kernel) (by omega)] at t
   by_cases hm : m < 32
   · simp only [ccVal, hm, decide_true, ↓reduceIte] at t
-    frun t at 996 => s1 h1
+    frun t at 1005 => s1 h1
     exact set_loop8 z hv h8 hn m i s1 g hi h1 hd hc hb
   · simp only [ccVal, hm, decide_false, Bool.false_eq_true, ↓reduceIte] at t
-    frun t at 968 => s1 h1
+    frun t at 977 => s1 h1
     frun (h1.set8 z rdx 0 i (b := b) hb hv (by omega)
-      (by kit_norm_goal; rw [hd]; exact addr_up (c := 0) (by decide +kernel) rfl) (by mc)) at 971 => s2 h2
+      (by kit_norm_goal; rw [hd]; exact addr_up (c := 0) (by decide +kernel) rfl) (by mc)) at 980 => s2 h2
     frun (h2.set8 z rdx 8 (i + 8) (b := b) hb hv (by omega)
-      (by kit_norm_goal; rw [hd]; exact addr_up (c := 8) (by decide +kernel) rfl) (by mc)) at 975 => s3 h3
+      (by kit_norm_goal; rw [hd]; exact addr_up (c := 8) (by decide +kernel) rfl) (by mc)) at 984 => s3 h3
     frun (h3.set8 z rdx 16 (i + 16) (b := b) hb hv (by omega)
-      (by kit_norm_goal; rw [hd]; exact addr_up (c := 16) (by decide +kernel) rfl) (by mc)) at 979 => s4 h4
+      (by kit_norm_goal; rw [hd]; exact addr_up (c := 16) (by decide +kernel) rfl) (by mc)) at 988 => s4 h4
     frun (h4.set8 z rdx 24 (i + 24) (b := b) hb hv (by omega)
-      (by kit_norm_goal; rw [hd]; exact addr_up (c := 24) (by decide +kernel) rfl) (by mc)) at 983 => s5 h5
-    frun (At.addri (fill_code z) h5 rdx 32 (by mc)) at 987 => s6 h6
-    frun (At.subri (fill_code z) h6 rcx 32 (by mc)) at 991 => s7 h7
-    frun (At.jmp (fill_code z) h7 958 (by mc) (by mc) (by mc)) at 958 => s8 h9
+      (by kit_norm_goal; rw [hd]; exact addr_up (c := 24) (by decide +kernel) rfl) (by mc)) at 992 => s5 h5
+    frun (At.addri (fill_code z) h5 rdx 32 (by mc)) at 996 => s6 h6
+    frun (At.subri (fill_code z) h6 rcx 32 (by mc)) at 1000 => s7 h7
+    frun (At.jmp (fill_code z) h7 967 (by mc) (by mc) (by mc)) at 967 => s8 h9
     refine (ih (m - 32) (by omega) (i + 32) s8 _ (by omega) (h9.mono rfl rfl fun j _ hj => by omega)
       (by show g.rdx + _ = _; rw [hd]; exact addr_up (c := 32) (by decide +kernel) rfl)
       (by show g.rcx - _ = _; rw [hc]; exact ofNat_minus (c := 32) (by decide +kernel) (by omega)) hb).mono ?_
@@ -126,13 +126,13 @@ theorem set_loop32 (z : FillOk prof s0 e Ins D n) (hv : ∀ i, i < n → val i =
 
 /-- **The fill.** Every byte of the buffer becomes the low byte of `rsi`. -/
 theorem setFill_run (z : FillOk prof s0 e Ins D n) (hv : ∀ i, i < n → val i = g.rsi.setWidth 8) (h8 : 8 ≤ n) (hn : n < 2750)
-    (h0 : Fill s0 e D n val 932 g (fun _ => False) s) (hd : g.rdx = D.add 0) (hc : g.r8 = BitVec.ofNat 64 n) :
+    (h0 : Fill s0 e D n val 941 g (fun _ => False) s) (hd : g.rdx = D.add 0) (hc : g.r8 = BitVec.ofNat 64 n) :
     ExecReach prof s (Filled s0 e D n val g) := by
-  frun (At.movrr (fill_code z) h0 rax rsi (by mc)) at 935 => s1 h1
-  frun (At.and32 (fill_code z) h1 rax 255 (by mc)) at 941 => s2 h2
-  frun (At.movabs (fill_code z) h2 rcx 0x0101010101010101 (by mc)) at 951 => s3 h3
-  frun (At.imul (fill_code z) h3 rax rcx (by mc)) at 955 => s4 h4
-  frun (At.movrr (fill_code z) h4 rcx r8 (by mc)) at 958 => s5 h5
+  frun (At.movrr (fill_code z) h0 rax rsi (by mc)) at 944 => s1 h1
+  frun (At.and32 (fill_code z) h1 rax 255 (by mc)) at 950 => s2 h2
+  frun (At.movabs (fill_code z) h2 rcx 0x0101010101010101 (by mc)) at 960 => s3 h3
+  frun (At.imul (fill_code z) h3 rax rcx (by mc)) at 964 => s4 h4
+  frun (At.movrr (fill_code z) h4 rcx r8 (by mc)) at 967 => s5 h5
   refine (set_loop32 z hv h8 hn n 0 s5 _ (by omega) (h5.mono rfl rfl fun j _ hj => by omega) hd hc (splat_mul _)).mono ?_
   rintro s' ⟨g', h', k'⟩
   exact ⟨g', h', (keep4 rfl).trans k'⟩

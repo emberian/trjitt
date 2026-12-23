@@ -428,4 +428,10 @@ namespace Trjitt.Backend.X64PlannerCover
 /-- The plan of the production compiler. -/
 abbrev planOf (ir : PackedIrProg) : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 
+/-- The same plan with the blocks that start at the slots `order` first. `order` is a hint from a profile of what ran, or empty. -/
+abbrev planIn (order : Array UInt32) (ir : PackedIrProg) : MachPlan :=
+  buildMachPlan ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order }
+
+theorem planIn_empty (ir : PackedIrProg) : planIn #[] ir = planOf ir := rfl
+
 end Trjitt.Backend.X64PlannerCover

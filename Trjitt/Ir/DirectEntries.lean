@@ -148,16 +148,15 @@ theorem markCandidate_size (p : PackedIrProg) (bs : BitSet) (t : Nat) : (markCan
   · rfl
 
 /-- Check the packed source before changing any landing policy. Keep native
-    rejoin points at calls, continuations, loop headers and long jumps.
-    Retaining call sites also keeps the block-local call flag scan complete. -/
+    rejoin points at continuations, loop headers and long jumps. A call ends its
+    block like a jump does, so that one charge pays for the call and what leads to it. -/
 def scan (p : PackedIrProg) : Nat → Nat → BitSet → Option BitSet
   | 0, _, bs => some bs
   | n+1, pc, bs =>
     if agrees p pc then
       let next := match p.getSlot pc with
-        | .callImm dst => (markCandidate p (bs.set pc) dst.toNat).set (pc+1)
-        | .callReg _ | .callSyscall _ => (bs.set pc).set (pc+1)
-        | .exit => bs.set (pc+1)
+        | .callImm dst => (markCandidate p bs dst.toNat).set (pc+1)
+        | .callReg _ | .callSyscall _ | .exit => bs.set (pc+1)
         | .lddw _ imm =>
           let tv := p.cfg.textVaddr
           if imm ≥ tv && ((imm - tv) &&& 7) == 0 then
@@ -751,9 +750,9 @@ private def scanFast (p : PackedIrProg) : Nat → Nat → BitSet → Option BitS
             match tag with
             | 15 =>
               let dst := IrOpView.word0 slotHi
-              (markCandidate p (bs.set pc) dst.toNat).set (pc + 1)
+              (markCandidate p bs dst.toNat).set (pc + 1)
             | 16 | 17 =>
-              (bs.set pc).set (pc + 1)
+              bs.set (pc + 1)
             | 18 =>
               bs.set (pc + 1)
             | 6 =>

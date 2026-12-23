@@ -390,6 +390,8 @@ end Trjitt.Backend.X64CoverCheck
 
 namespace Trjitt.Backend.X64Safe
 
+open Trjitt.Backend.X64PlannerCover (planIn)
+
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmPlanProofs Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke Trjitt.Backend.RegMacro Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64CoverCheck Trjitt.Backend.X64PlannerCover
 
 /-- Unchecked frame accesses are for programs with fixed frames. -/
@@ -406,15 +408,26 @@ def rejected (ir : PackedIrProg) (plan : MachPlan) : Nat → Bool :=
 
 /-- `ir` with the memory operations of rejected blocks written out until all blocks are covered, at most `n` times, else with all.
     On mainnet's programs the first round is enough, but for one that takes two. -/
-def writeOut : Nat → PackedIrProg → PackedIrProg
+def writeOut (order : Array UInt32) : Nat → PackedIrProg → PackedIrProg
   | 0, ir => lowerIr ir true fun _ => true
-  | n + 1, ir => if accepts ir (planOf ir) then ir else writeOut n (lowerIr ir true (rejected ir (planOf ir)))
+  | n + 1, ir => if accepts ir (planIn order ir) then ir else writeOut order n (lowerIr ir true (rejected ir (planIn order ir)))
 
 /-- The program the emitter gets when `ir` is not covered. -/
-def safeIr (ir : PackedIrProg) (plan : MachPlan) : PackedIrProg := writeOut 4 (lowerIr ir true (rejected ir plan))
+def safeIr (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : PackedIrProg := writeOut order 4 (lowerIr ir true (rejected ir plan))
 
-/-- **The compiler**: a covered program as it is, any other with some of its memory operations written out. -/
-def compileSafe (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
-  if accepts ir plan then compileX64 ir plan else compileX64 (safeIr ir plan) (planOf (safeIr ir plan))
+/-- `plan`, or the plan in the order of the hint if there is one. -/
+def laid (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : MachPlan := if order.isEmpty then plan else planIn order ir
+
+theorem laid_eq (order : Array UInt32) (ir : PackedIrProg) : laid order ir (X64PlannerCover.planOf ir) = planIn order ir := by
+  unfold laid
+  split
+  · rename_i h; rw [Array.isEmpty_iff.mp h]; rfl
+  · rfl
+
+/-- **The compiler**: a covered program as it is, any other with some of its memory operations written out. `order` says which blocks to place first.
+    Nothing is asked of it. -/
+def compileSafe (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
+  let plan := laid order ir plan
+  if accepts ir plan then compileX64 ir plan else compileX64 (safeIr order ir plan) (planIn order (safeIr order ir plan))
 
 end Trjitt.Backend.X64Safe

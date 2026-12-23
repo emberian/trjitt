@@ -103,7 +103,7 @@ macro "walk_tail" : tactic => `(tactic| (
     refine @grew_emitMov32ri _ _ _ _ ?_
     refine @grew_emitAlu64ri32 _ _ _ _ _ ?_
     peel_mark
-    refine forIn_hashMap_inv (fun s : EmitState => Grew E₀ s.cb) _ _ _ ?_ ?_
+    refine forIn_list_inv (fun s : EmitState => Grew E₀ s.cb) _ _ _ ?_ ?_
     rotate_left
     · intro a s hs
       haveI := hs

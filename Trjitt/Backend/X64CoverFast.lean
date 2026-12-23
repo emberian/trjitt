@@ -332,7 +332,7 @@ end Trjitt.Backend.X64CoverCheck
 namespace Trjitt.Backend.X64Safe
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend.X64Emit Trjitt.Backend.X64CoverCheck
-open Trjitt.Backend.X64PlannerCover (planOf)
+open Trjitt.Backend.X64PlannerCover (planIn)
 
 /-- The blocks the check rejects. -/
 def rejectedBlocks (t : Tables) (ir : PackedIrProg) : List Nat :=
@@ -347,14 +347,14 @@ def roundFast (ir : PackedIrProg) (plan : MachPlan) : Option PackedIrProg :=
   let bad := rejectedBlocks t ir
   some (lowerIr ir true fun pc => bad.any fun i => decide (plan.blocks[i]!.startPc.toNat ≤ pc) && decide (pc < plan.blocks[i]!.endPc.toNat))
 
-def writeOutFast : Nat → PackedIrProg → PackedIrProg
+def writeOutFast (order : Array UInt32) : Nat → PackedIrProg → PackedIrProg
   | 0, ir => lowerIr ir true fun _ => true
-  | n + 1, ir => match roundFast ir (planOf ir) with
+  | n + 1, ir => match roundFast ir (planIn order ir) with
     | none => ir
-    | some ir' => writeOutFast n ir'
+    | some ir' => writeOutFast order n ir'
 
 /-- `safeIr` if the program is not accepted, else nothing. -/
-def rewriteFast (ir : PackedIrProg) (plan : MachPlan) : Option PackedIrProg := (roundFast ir plan).map (writeOutFast 4)
+def rewriteFast (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : Option PackedIrProg := (roundFast ir plan).map (writeOutFast order 4)
 
 theorem roundFast_eq (ir : PackedIrProg) (plan : MachPlan) :
     roundFast ir plan = if accepts ir plan then none else some (lowerIr ir true (rejected ir plan)) := by
@@ -376,22 +376,22 @@ theorem roundFast_eq (ir : PackedIrProg) (plan : MachPlan) :
         rfl
       simp only [hc, Bool.false_eq_true, ↓reduceIte, hr]
 
-theorem writeOutFast_eq : ∀ n ir, writeOutFast n ir = writeOut n ir
+theorem writeOutFast_eq (order : Array UInt32) : ∀ n ir, writeOutFast order n ir = writeOut order n ir
   | 0, _ => rfl
   | n + 1, ir => by
     unfold writeOutFast writeOut
     rw [roundFast_eq]
-    cases accepts ir (planOf ir) with
+    cases accepts ir (planIn order ir) with
     | true => rfl
-    | false => exact writeOutFast_eq n _
+    | false => exact writeOutFast_eq order n _
 
-theorem rewriteFast_eq (ir : PackedIrProg) (plan : MachPlan) :
-    rewriteFast ir plan = if accepts ir plan then none else some (safeIr ir plan) := by
+theorem rewriteFast_eq (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) :
+    rewriteFast order ir plan = if accepts ir plan then none else some (safeIr order ir plan) := by
   unfold rewriteFast safeIr
   rw [roundFast_eq]
   cases accepts ir plan with
   | true => rfl
-  | false => exact congrArg some (writeOutFast_eq 4 _)
+  | false => exact congrArg some (writeOutFast_eq order 4 _)
 
 #trjitt_verify_axioms rewriteFast_eq
 

@@ -154,7 +154,7 @@ structure BlockOk (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) 
 /-- **A covered program**, compiled for its canonical plan. -/
 structure Covered (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) : Prop where
   wf     : TargetIrWf ir
-  canon  : CanonicalPlanWf packedSemantics ir plan
+  canon  : LaidPlanWf packedSemantics ir plan
   /-- The program is entered at an instruction. Otherwise it traps at once. -/
   entry  : (ir.getSlot ir.entryPc == .empty) = false
   fits   : DriverFits ir plan
@@ -448,7 +448,7 @@ theorem Setting.moved (X : Setting arch a ir plan fast H) (L : HostLayout) (h : 
 theorem Setting.heads (X : Setting arch a ir plan fast H) : HeadsWf ir := X.cov.wf.heads X.cov.entry
 
 theorem Setting.plan_eq (X : Setting arch a ir plan fast H) :
-    ∃ cfgS, CallFlagsWf ir cfgS ∧ plan = buildMachPlan ir cfgS := X.cov.canon.canonical_eq
+    ∃ cfgS, CallFlagsWf ir { cfgS with rpoOrder := #[] } ∧ plan = buildMachPlan ir cfgS := X.cov.canon.laid_eq
 
 theorem Setting.starts (X : Setting arch a ir plan fast H) : StartsWf ir (drvInp plan) := by
   obtain ⟨cfgS, -, rfl⟩ := X.plan_eq
@@ -578,7 +578,7 @@ theorem Setting.oocRaw (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < p
   rw [← getElem!_pos _ i hi] at hw
   have hn := X.cov.wf.numSlots_lt
   obtain ⟨cfgS, -, rfl⟩ := X.plan_eq
-  have hle := planned_index_le ir cfgS hn i hi
+  have hle := planned_index_le ir cfgS X.cov.wf.toPackedIrWf hn
   unfold oocRawAt
   rw [ofPlan_block _ i hi, show (X64Stream.localBlock (buildMachPlan ir cfgS).blocks[i]!).blockId.toNat = i by
       show (buildMachPlan ir cfgS).blocks[i]!.blockId.toNat = i

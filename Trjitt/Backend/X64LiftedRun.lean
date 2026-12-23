@@ -68,7 +68,7 @@ theorem lifted_covered (verified : verifyProgramWithConfig ver text entry (.forV
     lifted_frameSafe verified wf (by simpa using hv)
   generalize liftVerifiedProgramWithRaw prog text = ir at *
   have hn := wf.slots_lt
-  refine covered_of_plain wf (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt) P hentry
+  refine covered_of_plain wf (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt).laid P hentry
     (.of_planned_code _ _ wf.toPackedIrWf (by omega) hcode) safe fun hc => ?_
   exact midOk_of_plan wf (buildBlockBoundsCfg_callFlagsWf _) hentry hc fun pc _ _ => P.certs wf.toPackedIrWf _ _
 
@@ -80,7 +80,7 @@ theorem lifted_empty (verified : verifyProgramWithConfig ver text entry (.forVer
   have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   generalize liftVerifiedProgramWithRaw prog text = ir at *
   have hn := wf.slots_lt
-  exact ⟨wf, buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt, .of_planned_code _ _ wf.toPackedIrWf (by omega) hcode, hentry⟩
+  exact ⟨wf, (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt).laid, .of_planned_code _ _ wf.toPackedIrWf (by omega) hcode, hentry⟩
 
 theorem lifted_stack (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) :
     StackFacts (liftVerifiedProgramWithRaw prog text) := by

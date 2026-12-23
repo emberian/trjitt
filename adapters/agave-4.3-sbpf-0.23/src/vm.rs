@@ -623,6 +623,45 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
             run_interpreter(interpreter);
         }
     }
+
+    /// Runs the program in the interpreter and lists the blocks it enters, each once, in the order
+    /// of first entry.
+    #[cfg(all(feature = "jit", not(target_os = "windows")))]
+    pub(crate) fn run_interpreter_blocks(
+        &mut self,
+        executable: &Executable<C>,
+        call_frames: &mut [CallFrame],
+    ) -> Vec<u32> {
+        let text = executable.get_text_bytes().1;
+        let mut seen = std::collections::HashSet::new();
+        let mut starts = Vec::new();
+        let mut enter = |pc: u64| {
+            if seen.insert(pc) {
+                starts.push(pc as u32);
+            }
+        };
+        enter(self.registers[11]);
+        let mut owned_frames = Vec::new();
+        let frames = if call_frames.len() >= executable.get_config().max_call_depth {
+            call_frames
+        } else {
+            owned_frames.resize(executable.get_config().max_call_depth, CallFrame::default());
+            &mut owned_frames[..]
+        };
+        let mut interpreter = Interpreter::new(self, executable, self.registers, frames);
+        loop {
+            let opcode = text.get(interpreter.reg[11] as usize * ebpf::INSN_SIZE).copied();
+            if !interpreter.step() {
+                break;
+            }
+            // behind every jump, call and return, taken or not
+            if matches!(opcode.unwrap_or(0) & 7, ebpf::BPF_JMP64 | ebpf::BPF_JMP32) {
+                enter(interpreter.reg[11]);
+            }
+        }
+        interpreter.vm.registers[11] = interpreter.reg[11];
+        starts
+    }
 }
 
 /// Encrypted address to the [`EbpfVm`] object.

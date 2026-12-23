@@ -43,23 +43,32 @@ theorem bounds_mem (hot : PackedIrProg) {q : Nat} (hq : hot.isLeader q = true) :
 theorem leader_block (ir : PackedIrProg) (cfg : CfgSummary) (hn : ir.numSlots < 2 ^ 32) {pc : Nat} (hpc : pc < ir.numSlots)
     (hl : Reach.hotLeader ir pc) (hk : Reach.keep (Reach.mask ir cfg) pc = true) :
     ∃ i, i < (buildMachPlan ir cfg).blocks.size ∧ (buildMachPlan ir cfg).blocks[i]!.startPc.toNat = pc := by
-  have S : Scan (Reach.directView ir) ir.numSlots (directBounds (Reach.directView ir) cfg).blockStart
-      (directBounds (Reach.directView ir) cfg).blockEnd :=
+  have S : Scan (Reach.directView ir) ir.numSlots (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1
+      (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).2 :=
     scan_loop (Reach.directView ir) hn ir.numSlots 0 #[] #[] (Nat.zero_add _)
       ⟨rfl, fun _ h => absurd h (Nat.not_lt_zero _), fun _ h => absurd h (Nat.not_lt_zero _), fun _ h => absurd h (Nat.succ_ne_zero _)⟩
-  have hm : pc.toUInt32 ∈ (directBounds (Reach.directView ir) cfg).blockStart :=
+  have hm : pc.toUInt32 ∈ (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1 :=
     bounds_mem (Reach.directView ir) hl ir.numSlots 0 #[] #[] (by omega) (.inl (Nat.zero_le _))
   obtain ⟨k, hk1, he⟩ := Array.mem_iff_getElem.mp hm
-  have hs : (directBounds (Reach.directView ir) cfg).blockStart[k]!.toNat = pc := by
+  have hs : (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1[k]!.toNat = pc := by
     rw [getElem!_pos _ k hk1, he]; exact toUInt32_small (by omega)
-  have hb : pc < (directBounds (Reach.directView ir) cfg).blockEnd[k]!.toNat ∧
-      (directBounds (Reach.directView ir) cfg).blockEnd[k]!.toNat ≤ ir.numSlots := by
-    by_cases h1 : k + 1 < (directBounds (Reach.directView ir) cfg).blockStart.size
+  have hb : pc < (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).2[k]!.toNat ∧
+      (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).2[k]!.toNat ≤ ir.numSlots := by
+    by_cases h1 : k + 1 < (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1.size
     · obtain ⟨m1, m2, -⟩ := S.mid k h1
       have := (S.below (k + 1) h1).1
       rw [m1, ← hs]; exact ⟨m2, Nat.le_of_lt this⟩
     · rw [(S.last k (by omega)).1]; exact ⟨hpc, Nat.le_refl _⟩
-  obtain ⟨b, hb1, hb2⟩ := buildMachPlan_keeps ir cfg pc hk hl k (by have := S.size; omega) hs hb.1 hb.2
+  -- the layout has this block at some position `j`
+  obtain ⟨n1, n2, at_, get, _, all⟩ := BlockOrder.arrange_spec cfg.rpoOrder _ _ S.size
+  obtain ⟨j, hj, rfl⟩ := all k hk1
+  obtain ⟨_, g1, g2⟩ := get j hj
+  have e := directBounds_eq ir cfg
+  rw [← g1, ← e.1] at hs
+  rw [← g2, ← e.2] at hb
+  rw [← e.1] at n1
+  rw [← e.2] at n2
+  obtain ⟨b, hb1, hb2⟩ := buildMachPlan_keeps ir cfg pc hk hl j (by omega) hs hb.1 hb.2
   obtain ⟨i, hi, e⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hb1)
   exact ⟨i, hi, by rw [getElem!_pos _ i hi, e]; exact hb2⟩
 
@@ -255,8 +264,8 @@ def CallAt (ir : PackedIrProg) (pc : Nat) : Prop :=
     ∃ i, decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls = .ok i ∧ ((∃ t, i = .callImm t) ∨ ∃ r, i = .callReg r)
 
 /-- **`MidOk` for every planned program** whose indirect calls are not all dead code. `clean`: the vector plan keeps nothing over a call. -/
-theorem midOk_of_plan {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir) (flags : CallFlagsWf ir cfg)
-    (entry : (ir.getSlot ir.entryPc == .empty) = false) (hx : CallxLive ir (buildMachPlan ir cfg))
+theorem midOk_of_plan {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir)
+    (flags : CallFlagsWf ir { cfg with rpoOrder := #[] }) (entry : (ir.getSlot ir.entryPc == .empty) = false) (hx : CallxLive ir (buildMachPlan ir cfg))
     (clean : ∀ pc, pc < ir.numSlots → CallAt ir pc → certsAt ir (buildMachPlan ir cfg) (pc + 1) = []) : MidOk ir (buildMachPlan ir cfg) := by
   have hcr : cfg.hasCallReg = true := hx.1
   have live : Reach.mask ir cfg = none := hx.2

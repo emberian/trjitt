@@ -1,0 +1,242 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Which blocks of a program run, per kind of instruction, and the order to lay them out in.
+ *
+ * Nothing here has to be right for the compiled code to be right: the compiler takes the order as a
+ * hint and places every block exactly once whatever it holds (`BlockOrder.arrange_spec`).
+ *
+ * A run is the list of block starts it entered, each once, in the order of first entry. A block is
+ * usual for a kind if at least a third of the runs of that kind entered it. The layout is:
+ *   1. blocks usual for several kinds that make up half of all runs,
+ *   2. the usual blocks of each kind, the most frequent kind first,
+ *   3. everything else that ran.
+ * Within a part, a block is followed by the block that most often came next. */
+#include "../include/trjitt_host.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define KINDS_MAX   64U
+#define KIND_OTHER  (KINDS_MAX - 1U)       /* kinds past the first 63 share a column */
+#define PROFILE_MAGIC 0x3150424aU          /* "JBP1" */
+
+typedef struct { uint32_t pc, runs; } Block;
+typedef struct { uint64_t key; uint32_t cnt; } Edge;        /* from<<32 | to, as block indices; cnt==0: empty */
+
+struct TrjittBlockProfile {
+    uint32_t kinds, blocks, edges;
+    uint32_t block_cap, edge_cap, slot_cap;                 /* edge_cap and slot_cap are powers of two */
+    uint32_t kind[KINDS_MAX], kind_runs[KINDS_MAX];
+    Block    *block;
+    uint32_t *cnt;                                          /* block_cap rows of KINDS_MAX */
+    uint32_t *slot;                                         /* hash of pc -> block index + 1 */
+    Edge     *edge;
+};
+
+static uint32_t mix32(uint32_t x) { x *= 0x9e3779b1U; return x ^ (x >> 15); }
+static uint64_t mix64(uint64_t x) { x *= 0x9e3779b97f4a7c15ULL; return x ^ (x >> 29); }
+
+TrjittBlockProfile *trjitt_profile_new(void) { return calloc(1, sizeof(TrjittBlockProfile)); }
+
+void trjitt_profile_free(TrjittBlockProfile *p) {
+    if (!p) return;
+    free(p->block); free(p->cnt); free(p->slot); free(p->edge); free(p);
+}
+
+static int slots_grow(TrjittBlockProfile *p) {
+    uint32_t cap = p->slot_cap ? 2U * p->slot_cap : 1024U;
+    uint32_t *s = calloc(cap, sizeof *s);
+    if (!s) return 0;
+    for (uint32_t i = 0; i < p->blocks; i++) {
+        uint32_t h = mix32(p->block[i].pc) & (cap - 1U);
+        while (s[h]) h = (h + 1U) & (cap - 1U);
+        s[h] = i + 1U;
+    }
+    free(p->slot); p->slot = s; p->slot_cap = cap;
+    return 1;
+}
+
+/* Index of the block that starts at pc, UINT32_MAX if there is no memory for it. */
+static uint32_t block_at(TrjittBlockProfile *p, uint32_t pc) {
+    if (2U * (p->blocks + 1U) > p->slot_cap && !slots_grow(p)) return UINT32_MAX;
+    uint32_t h = mix32(pc) & (p->slot_cap - 1U);
+    while (p->slot[h]) {
+        uint32_t i = p->slot[h] - 1U;
+        if (p->block[i].pc == pc) return i;
+        h = (h + 1U) & (p->slot_cap - 1U);
+    }
+    if (p->blocks == p->block_cap) {
+        uint32_t cap = p->block_cap ? 2U * p->block_cap : 512U;
+        Block *b = realloc(p->block, cap * sizeof *b);
+        if (!b) return UINT32_MAX;
+        p->block = b;
+        uint32_t *c = realloc(p->cnt, (size_t)cap * KINDS_MAX * sizeof *c);
+        if (!c) return UINT32_MAX;
+        p->cnt = c; p->block_cap = cap;
+    }
+    uint32_t i = p->blocks++;
+    p->block[i] = (Block){ .pc = pc };
+    memset(p->cnt + (size_t)i * KINDS_MAX, 0, KINDS_MAX * sizeof *p->cnt);
+    p->slot[h] = i + 1U;
+    return i;
+}
+
+static Edge *edge_slot(Edge *e, uint32_t cap, uint64_t key) {
+    uint32_t h = (uint32_t)mix64(key) & (cap - 1U);
+    while (e[h].cnt && e[h].key != key) h = (h + 1U) & (cap - 1U);
+    return &e[h];
+}
+
+static int edge_add(TrjittBlockProfile *p, uint32_t from, uint32_t to, uint32_t cnt) {
+    if (2U * (p->edges + 1U) > p->edge_cap) {
+        uint32_t cap = p->edge_cap ? 2U * p->edge_cap : 1024U;
+        Edge *e = calloc(cap, sizeof *e);
+        if (!e) return 0;
+        for (uint32_t i = 0; i < p->edge_cap; i++) if (p->edge[i].cnt) *edge_slot(e, cap, p->edge[i].key) = p->edge[i];
+        free(p->edge); p->edge = e; p->edge_cap = cap;
+    }
+    uint64_t key = (uint64_t)from << 32 | to;
+    Edge *e = edge_slot(p->edge, p->edge_cap, key);
+    if (!e->cnt) { e->key = key; p->edges++; }
+    e->cnt += cnt;
+    return 1;
+}
+
+static uint32_t kind_column(TrjittBlockProfile *p, uint32_t kind) {
+    for (uint32_t j = 0; j < p->kinds; j++) if (p->kind[j] == kind) return j;
+    if (p->kinds < KIND_OTHER) { p->kind[p->kinds] = kind; return p->kinds++; }
+    p->kinds = KINDS_MAX; p->kind[KIND_OTHER] = UINT32_MAX;
+    return KIND_OTHER;
+}
+
+int trjitt_profile_add_run(TrjittBlockProfile *p, uint32_t kind, const uint32_t *starts, uint32_t cnt) {
+    if (!p || (!starts && cnt)) return -1;
+    uint32_t col = kind_column(p, kind), prev = UINT32_MAX;
+    p->kind_runs[col]++;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t b = block_at(p, starts[i]);
+        if (b == UINT32_MAX) return -1;
+        p->block[b].runs++;
+        p->cnt[(size_t)b * KINDS_MAX + col]++;
+        if (prev != UINT32_MAX && !edge_add(p, prev, b, 1U)) return -1;
+        prev = b;
+    }
+    return 0;
+}
+
+uint32_t trjitt_profile_runs(const TrjittBlockProfile *p) {
+    uint32_t n = 0;
+    for (uint32_t j = 0; p && j < p->kinds; j++) n += p->kind_runs[j];
+    return n;
+}
+
+typedef struct { uint64_t rank; uint32_t i; } Ranked;
+static int ranked_up(const void *a, const void *b) {
+    const Ranked *x = a, *y = b;
+    return x->rank != y->rank ? (x->rank < y->rank ? -1 : 1) : (x->i > y->i) - (x->i < y->i);
+}
+static int edge_order(const void *a, const void *b) {       /* by source, the heaviest first, then by target */
+    const Edge *x = a, *y = b; uint32_t fx = (uint32_t)(x->key >> 32), fy = (uint32_t)(y->key >> 32);
+    if (fx != fy) return fx < fy ? -1 : 1;
+    if (x->cnt != y->cnt) return x->cnt > y->cnt ? -1 : 1;
+    return (x->key > y->key) - (x->key < y->key);
+}
+
+int64_t trjitt_profile_order(const TrjittBlockProfile *p, uint32_t *out, uint64_t cap) {
+    if (!p) return -1;
+    uint32_t n = p->blocks;
+    if (!out || cap < n) return n;
+    if (!n) return 0;
+    uint64_t total = trjitt_profile_runs(p);
+    Ranked   kr[KINDS_MAX]; uint32_t place[KINDS_MAX];      /* place: position of a kind by its runs */
+    for (uint32_t j = 0; j < p->kinds; j++) kr[j] = (Ranked){ .rank = UINT32_MAX - p->kind_runs[j], .i = j };
+    qsort(kr, p->kinds, sizeof *kr, ranked_up);
+    for (uint32_t j = 0; j < p->kinds; j++) place[kr[j].i] = j;
+
+    uint32_t *part = malloc(n * sizeof *part), *first = malloc((n + 1U) * sizeof *first);
+    uint8_t  *done = calloc(n, 1);
+    Ranked   *seed = malloc(n * sizeof *seed);
+    Edge     *es   = malloc((p->edges + 1U) * sizeof *es);
+    int64_t   rc   = -1;
+    if (!part || !first || !done || !seed || !es) goto end;
+
+    for (uint32_t b = 0; b < n; b++) {
+        const uint32_t *c = p->cnt + (size_t)b * KINDS_MAX;
+        uint32_t usual = 0, best = UINT32_MAX; uint64_t weight = 0;
+        for (uint32_t j = 0; j < p->kinds; j++) if (c[j] && 3ULL * c[j] >= p->kind_runs[j]) {
+            usual++; weight += p->kind_runs[j];
+            if (place[j] < best) best = place[j];
+        }
+        part[b] = usual > 1U && 2U * weight >= total ? 0U : usual ? 1U + best : 1U + KINDS_MAX;
+        /* blocks are numbered in the order in which they were first seen, which is about the order in which they run */
+        seed[b] = (Ranked){ .rank = part[b], .i = b };
+    }
+    qsort(seed, n, sizeof *seed, ranked_up);
+
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < p->edge_cap; i++) if (p->edge[i].cnt) es[m++] = p->edge[i];
+    qsort(es, m, sizeof *es, edge_order);
+    for (uint32_t b = 0, i = 0; b <= n; b++) { while (i < m && (uint32_t)(es[i].key >> 32) < b) i++; first[b] = i; }
+
+    uint32_t k = 0;
+    for (uint32_t s = 0; s < n; s++) {
+        uint32_t b = seed[s].i;
+        while (b != UINT32_MAX && !done[b]) {
+            done[b] = 1; out[k++] = p->block[b].pc;
+            uint32_t next = UINT32_MAX;
+            for (uint32_t i = first[b]; i < first[b + 1U]; i++) {
+                uint32_t t = (uint32_t)es[i].key;
+                if (!done[t] && part[t] == part[b]) { next = t; break; }
+            }
+            b = next;
+        }
+    }
+    rc = k;
+end:
+    free(part); free(first); free(done); free(seed); free(es);
+    return rc;
+}
+
+/* magic, kinds, blocks, edges; kinds x (kind, runs); blocks x (pc, runs, pairs, pairs x (column, count)); edges x (from, to, count) */
+uint64_t trjitt_profile_write(const TrjittBlockProfile *p, uint32_t *out, uint64_t cap_words) {
+    uint64_t w = 0;
+#define PUT(x) do { if (w < cap_words && out) out[w] = (x); w++; } while (0)
+    if (!p) return 0;
+    PUT(PROFILE_MAGIC); PUT(p->kinds); PUT(p->blocks); PUT(p->edges);
+    for (uint32_t j = 0; j < p->kinds; j++) { PUT(p->kind[j]); PUT(p->kind_runs[j]); }
+    for (uint32_t b = 0; b < p->blocks; b++) {
+        const uint32_t *c = p->cnt + (size_t)b * KINDS_MAX; uint32_t pairs = 0;
+        for (uint32_t j = 0; j < p->kinds; j++) pairs += c[j] != 0U;
+        PUT(p->block[b].pc); PUT(p->block[b].runs); PUT(pairs);
+        for (uint32_t j = 0; j < p->kinds; j++) if (c[j]) { PUT(j); PUT(c[j]); }
+    }
+    for (uint32_t i = 0; i < p->edge_cap; i++) if (p->edge[i].cnt) {
+        PUT((uint32_t)(p->edge[i].key >> 32)); PUT((uint32_t)p->edge[i].key); PUT(p->edge[i].cnt);
+    }
+#undef PUT
+    return w;
+}
+
+TrjittBlockProfile *trjitt_profile_read(const uint32_t *in, uint64_t words) {
+    uint64_t r = 4;
+    if (!in || words < 4 || in[0] != PROFILE_MAGIC || in[1] > KINDS_MAX) return NULL;
+    uint32_t kinds = in[1], blocks = in[2], edges = in[3];
+    TrjittBlockProfile *p = trjitt_profile_new();
+    if (!p || words - r < 2ULL * kinds) goto bad;
+    for (uint32_t j = 0; j < kinds; j++, r += 2) { p->kind[j] = in[r]; p->kind_runs[j] = in[r + 1]; }
+    p->kinds = kinds;
+    for (uint32_t b = 0; b < blocks; b++) {
+        if (words - r < 3) goto bad;
+        uint32_t pairs = in[r + 2], i = block_at(p, in[r]);
+        if (i != b || pairs > kinds) goto bad;              /* a start named twice, or no memory */
+        p->block[b].runs = in[r + 1]; r += 3;
+        if (words - r < 2ULL * pairs) goto bad;
+        for (; pairs; pairs--, r += 2) { if (in[r] >= kinds) goto bad; p->cnt[(size_t)b * KINDS_MAX + in[r]] = in[r + 1]; }
+    }
+    if (words - r != 3ULL * edges) goto bad;
+    for (uint32_t i = 0; i < edges; i++, r += 3)
+        if (in[r] >= blocks || in[r + 1] >= blocks || !in[r + 2] || !edge_add(p, in[r], in[r + 1], in[r + 2])) goto bad;
+    return p;
+bad:
+    trjitt_profile_free(p);
+    return NULL;
+}

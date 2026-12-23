@@ -113,7 +113,6 @@ static void *churn_worker(void *raw) {
         .stack_frame_size = 4096U,
         .enable_stack_frame_gaps = 0U,
         .flags = flags,
-        .reserved = 0ULL,
     };
 
     TrjittHostProgram *prog = NULL;

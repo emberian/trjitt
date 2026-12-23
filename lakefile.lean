@@ -102,6 +102,11 @@ target lean_svm_jit_cabi.o pkg : FilePath := do
   ]
   buildO oFile depJob weakArgs #["-fPIC"] "cc" getLeanTrace
 
+/-- Which blocks of a program run, and the order to lay them out in. -/
+target block_profile.o pkg : FilePath := do
+  let depJob := (← inputTextFile <| pkg.dir / "ffi" / "block_profile.c").zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "include" / "trjitt_host.h")
+  buildO (pkg.buildDir / "c" / "block_profile.o") depJob #["-O3", "-DNDEBUG", "-fomit-frame-pointer", "-Wall", "-Wextra"] #["-fPIC"] "cc" getLeanTrace
+
 target trjitt_simd_batch.o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "trjitt_simd_batch.o"
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_simd_batch.c"
@@ -177,6 +182,7 @@ target libleansvm_jit pkg : Dynlib := do
     | error "missing module Trjitt.CAbiExports"
   let ffiO ← trjitt_ffi.o.fetch
   let cabiO ← lean_svm_jit_cabi.o.fetch
+  let profileO ← block_profile.o.fetch
   let simdOs ←
     if ← (pkg.dir / "ffi" / "trjitt_simd_batch.c").pathExists then
       pure #[← trjitt_simd_batch.o.fetch, ← trjitt_simd8.o.fetch]
@@ -225,4 +231,4 @@ target libleansvm_jit pkg : Dynlib := do
       let localMods := trans.filter (fun m => m.pkg.keyName == pkg.keyName) |>.push mod
       let oJobs ← localMods.mapM (fun m => m.oExport.fetch)
       buildLeanSharedLib "leansvm_jit" (pkg.sharedLibDir / libName)
-        ((oJobs.push ffiO |>.push cabiO) ++ simdOs ++ simEngineOs) #[] rpathArgs runtimeArgs (linkDeps := true)
+        ((oJobs.push ffiO |>.push cabiO |>.push profileO) ++ simdOs ++ simEngineOs) #[] rpathArgs runtimeArgs (linkDeps := true)

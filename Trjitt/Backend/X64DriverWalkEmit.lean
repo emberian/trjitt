@@ -195,13 +195,6 @@ theorem forIn_array_inv {α β : Type} (P : β → Prop) (xs : Array α) (init :
   rw [← Array.forIn_toList]
   exact forIn_list_inv P _ init f h0 hf
 
-/-- A loop over a hash map keeps an invariant its body keeps. -/
-theorem forIn_hashMap_inv {α β γ : Type} [BEq α] [Hashable α] (P : γ → Prop)
-    (m : Std.HashMap α β) (init : γ) (f : α × β → γ → Id (ForInStep γ)) (h0 : P init)
-    (hf : ∀ a s, P s → P (stepVal (f a s).run)) : P (forIn m init f : Id γ).run := by
-  rw [Std.HashMap.forIn_eq_forIn_toList]
-  exact forIn_list_inv P _ init f h0 hf
-
 /-- Close a goal about the cursor after a loop over emitter states: the start state and one
     iteration are walked by instance resolution. -/
 macro "grew_loop" : tactic => `(tactic| (
@@ -451,7 +444,6 @@ theorem grows_emitX64Block (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (blk 
 #trjitt_verify_axioms Grows.foldl
 #trjitt_verify_axioms forIn_range_inv
 #trjitt_verify_axioms forIn_array_inv
-#trjitt_verify_axioms forIn_hashMap_inv
 #trjitt_verify_axioms grew_emitAluAt
 #trjitt_verify_axioms grows_emitX64Op
 #trjitt_verify_axioms grew_sliceOp

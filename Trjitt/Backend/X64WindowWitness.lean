@@ -298,7 +298,7 @@ theorem fits : DriverFits ir plan := fits_of_cold front
 
 /-- **The program is covered**, shared check included. -/
 theorem covered : X64ProgramSim.Covered ir plan false ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
-  covered_of_check wf (buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt) fits (fun h => nomatch h) checked
+  covered_of_check wf (buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt).laid fits (fun h => nomatch h) checked
 
 theorem image_small : (compileX64 ir plan).code.size < 2 ^ 31 - 4096 := by
   have h := size_of_cold front

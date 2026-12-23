@@ -79,7 +79,7 @@ theorem checked : coverB ir plan false = true := by decide +kernel
 
 /-- **Covered**, with the underfunded entry of a block that divides. -/
 theorem covered : X64ProgramSim.Covered ir plan false ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
-  covered_of_check targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) fits (fun h => nomatch h) checked
+  covered_of_check targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid fits (fun h => nomatch h) checked
 
 /-! ## The image runs it -/
 

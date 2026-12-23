@@ -365,7 +365,7 @@ theorem flat_slot (wf : TargetIrWf ir) (F : Reach.HeadsWf ir) (P : Flat ir) {fas
 /-! ## 3. Every block -/
 
 /-- **A flat program is covered**, blocks the guest cannot pay for included. -/
-theorem covered_of_flat (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir (buildMachPlan ir cfg))
+theorem covered_of_flat (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir (buildMachPlan ir cfg))
     (P : Flat ir) (entry : (ir.getSlot ir.entryPc == .empty) = false) (fits : DriverFits ir (buildMachPlan ir cfg)) {fast : Bool}
     (safe : fast = true → Trjitt.Ir.FrameSafe ir) (mid : CallxLive ir (buildMachPlan ir cfg) → MidOk ir (buildMachPlan ir cfg)) :
     Covered ir (buildMachPlan ir cfg) fast ∧ ∀ i, i < (buildMachPlan ir cfg).blocks.size → ColdOk ir (buildMachPlan ir cfg) i := by

@@ -174,7 +174,7 @@ variable {ir : PackedIrProg} {plan : MachPlan} {sys : SyscallHandler}
 /-- What the run needs of the program. -/
 structure EmptyWf (ir : PackedIrProg) (plan : MachPlan) : Prop where
   wf    : TargetIrWf ir
-  canon : CanonicalPlanWf packedSemantics ir plan
+  canon : LaidPlanWf packedSemantics ir plan
   fits  : DriverFits ir plan
   empty : (ir.getSlot ir.entryPc == .empty) = true
 
@@ -230,7 +230,7 @@ def emptySim (W : EmptyWf ir plan) {s : Site} (host : Host s (compileX64 ir plan
     rw [hs] at hh; cases hh
 
 /-- **Every program entered at an empty slot is adequate.** -/
-def emptyEntry_adequate (hir : TargetIrWf ir) (hcanon : CanonicalPlanWf packedSemantics ir plan)
+def emptyEntry_adequate (hir : TargetIrWf ir) (hcanon : LaidPlanWf packedSemantics ir plan)
     (hfits : DriverFits ir plan) (hempty : (ir.getSlot ir.entryPc == .empty) = true) : AdequateFor ir plan :=
   have W : EmptyWf ir plan := ⟨hir, hcanon, hfits, hempty⟩
   { sim := fun _ _ host _ => emptySim W host

@@ -105,13 +105,7 @@ theorem planned_sizes (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf i
       (buildMachPlan ir cfg).coldOocDescs.size ≤ (buildMachPlan ir cfg).blocks.size := by
   refine ⟨?_, planned_descs_le (Reach.directView ir) (directBounds (Reach.directView ir) cfg) _ _ 0 #[] #[] #[] 0
     (Nat.le_refl _)⟩
-  by_cases h0 : (buildMachPlan ir cfg).blocks.size = 0
-  · omega
-  have hi : (buildMachPlan ir cfg).blocks.size - 1 < (buildMachPlan ir cfg).blocks.size := by omega
-  have h1 := planned_index_le ir cfg hn _ hi
-  have h2 := (buildMachPlan_wf ir cfg hir hn).blocks_cov _ (Array.getElem_mem_toList hi)
-  rw [← getElem!_pos (buildMachPlan ir cfg).blocks _ hi] at h2
-  omega
+  exact planned_index_le ir cfg hir hn
 
 /-- **`DriverFits` for a planned program**, from its slot count and the size of its final code. -/
 theorem DriverFits.of_planned_code (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf ir)

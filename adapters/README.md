@@ -46,6 +46,8 @@ export TRJITT_BG_THREADS=1
 # Optional: `TRJITT_REGION_MEM=0` sends every memory syscall to the host, `TRJITT_TRACK_MEMORY=0`
 # reports all of stack and heap as written (both default 1, see below);
 # `TRJITT_STATS=1` counts invocations in `runtime_stats()` (default 0).
+# Optional: `TRJITT_PROFILE_DIR=DIR` lays programs out by the block profiles in DIR, and
+# `TRJITT_PROFILE_RUNS=n` makes them from the first n runs of each program, interpreted (see docs/block-order.md).
 ```
 
 ### Memory syscalls on direct-mapped accounts

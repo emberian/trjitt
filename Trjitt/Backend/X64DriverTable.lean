@@ -464,6 +464,17 @@ instance len_allocExitStub {s : EmitState} (st : EmitState) (pc : UInt32) (r : N
 
 deriving instance ReflBEq, LawfulBEq for SharedStub
 
+theorem mem_stubList {st : EmitState} {kt : SharedStub × UInt32} : kt ∈ stubList st ↔ st.sharedStubs[kt.1]? = some kt.2 := by
+  rw [stubList, (List.mergeSort_perm _ _).mem_iff]
+  exact Std.HashMap.mem_toList_iff_getElem?_eq_some
+
+theorem stubList_distinct (st : EmitState) : (stubList st).Pairwise fun a b => (a.1 == b.1) = false :=
+  (List.mergeSort_perm _ _).symm.pairwise (Std.HashMap.distinct_keys_toList (m := st.sharedStubs))
+    fun h => by rw [BEq.comm]; exact h
+
+theorem stubList_length (st : EmitState) : (stubList st).length = st.sharedStubs.size := by
+  rw [stubList, List.length_mergeSort, Std.HashMap.length_toList]
+
 theorem walk_stubFor_self (B : Nat) (st : EmitState) (key : SharedStub) :
     Walk B st (st.stubFor key).1 := by
   unfold EmitState.stubFor

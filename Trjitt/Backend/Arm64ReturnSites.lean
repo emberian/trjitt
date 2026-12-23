@@ -57,16 +57,13 @@ structure RetSite (ir : PackedIrProg) (plan : MachPlan) (pc i : Nat) : Prop wher
 theorem ends_inj {cfgS : CfgSummary} (hp : plan = buildMachPlan ir cfgS) (hn : ir.numSlots < 2 ^ 32) {i j : Nat} (hi : i < plan.blocks.size)
     (hj : j < plan.blocks.size) (h : plan.blocks[i]!.endPc.toNat = plan.blocks[j]!.endPc.toNat) : i = j := by
   subst hp
-  have key : ∀ {i j : Nat}, i < j → j < (buildMachPlan ir cfgS).blocks.size →
-      (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat < (buildMachPlan ir cfgS).blocks[j]!.endPc.toNat := fun h hj => by
-    have h1 := buildMachPlan_blocks_disjoint ir cfgS hn h hj
-    have h2 := buildMachPlan_block_lt ir cfgS _ (Array.getElem_mem_toList hj)
-    rw [← getElem!_pos (buildMachPlan ir cfgS).blocks _ hj] at h2
-    omega
-  rcases Nat.lt_trichotomy i j with h' | h' | h'
-  · have := key h' hj; omega
-  · exact h'
-  · have := key h' hi; omega
+  apply Classical.byContradiction
+  intro hne
+  have h1 := buildMachPlan_block_lt ir cfgS _ (Array.getElem_mem_toList hi)
+  have h2 := buildMachPlan_block_lt ir cfgS _ (Array.getElem_mem_toList hj)
+  rw [← getElem!_pos (buildMachPlan ir cfgS).blocks _ hi] at h1
+  rw [← getElem!_pos (buildMachPlan ir cfgS).blocks _ hj] at h2
+  rcases buildMachPlan_blocks_disjoint ir cfgS hn hne hi hj with h | h <;> omega
 
 /-- The return address behind a call is the call's last word. -/
 theorem RetSite.addr {cfgS : CfgSummary} (hp : plan = buildMachPlan ir cfgS) (hn : ir.numSlots < 2 ^ 32) {pc i : Nat} (R : RetSite ir plan pc i)

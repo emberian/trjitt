@@ -433,7 +433,7 @@ theorem flags_tail (ir : PackedIrProg) (inp : X64Stream.Input) {i : Nat} (hi : i
   have h5 : Flags (sMid ir inp).1 (sShared ir inp) := by
     unfold sShared sharedPhase
     haveI := flags_foldl (fun s (kt : SharedStub × UInt32) => sharedNext ir inp kt.1 kt.2 s) (fun t a => flags_shared ir inp a.1 a.2 t)
-      (sMid ir inp).1.sharedStubs.toList (sMid ir inp).1
+      (stubList (sMid ir inp).1) (sMid ir inp).1
     infer_instance
   have h6 : Flags (sShared ir inp) (sExit ir inp) := by
     unfold sExit exitPhase; exact flags_array _ (fun s t => by unfold exitNext; infer_instance) _ _

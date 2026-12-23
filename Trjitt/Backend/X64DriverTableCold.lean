@@ -159,11 +159,11 @@ theorem walk_sharedNext {B : Nat} {s : EmitState} (ir : PackedIrProg) (inp : X64
 
 /-- The shared stubs, up to the depth-fault label. -/
 theorem walk_sharedStubs (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
-    Walk B st (st.sharedStubs.toList.foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) st) := by
+    Walk B st ((stubList st).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) st) := by
   refine walk_list_foldl_mem _ _ (fun u kt hkt hu => ?_) _ (Walk.refl B st)
   haveI := hu
   exact walk_sharedNext ir inp kt.1 kt.2 u ⟨fun _ hg =>
-    hg.ids.shared kt.1 kt.2 (Std.HashMap.mem_toList_iff_getElem?_eq_some.mp hkt)⟩
+    hg.ids.shared kt.1 kt.2 (mem_stubList.mp hkt)⟩
 
 theorem walk_exitPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
     Walk B st (exitPhase ir inp st) := by

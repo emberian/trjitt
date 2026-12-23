@@ -563,7 +563,7 @@ def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.
           let plan0 := buildMachPlan ir0 (buildCfgSummary ir0)
           let planOpt := buildMachPlan optIr (buildCfgSummary optIr)
           let native? := (hostCompiler arch).map fun (n, c) =>
-            let opt := codeFor (if arch == .arm64 then 1 else 2) optIr planOpt
+            let opt := codeFor (if arch == .arm64 then 1 else 2) #[] optIr planOpt
             (n, c ir0 plan0, opt)
           let (handled, unhandled) := syscallCoverage prog
           let covLine := s!"{e.fileName}: syscalls referenced {handled.length + unhandled.length}, " ++

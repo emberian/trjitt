@@ -916,7 +916,7 @@ theorem cabi_preset_covers_execution (preset : OptPreset)
     ∃ prog, verifyProgramWithConfig ver code entryPc cfg = .ok prog ∧
       let ir := preset.pass.run (liftVerifiedProgramWithRaw prog code)
       let plan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
-      bytes = codeFor archId ir plan ∧
+      bytes = codeFor archId #[] ir plan ∧
       ∀ sys, SyscallPcWf sys → ∀ st, Reach.Runs ir sys st → st.vm.pc < ir.numSlots →
         ir.isLeader st.vm.pc = true →
         ∃ b ∈ plan.blocks.toList, b.startPc.toNat = st.vm.pc := by
@@ -947,7 +947,7 @@ theorem cabi_verifyAndCompilePackedWithPreset_verifiedTarget_e2e_sound
       let ir0 := liftVerifiedProgramWithRaw prog code
       let irOpt := preset.pass.run ir0
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      bytes = codeFor archId irOpt plan ∧
+      bytes = codeFor archId #[] irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
           (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
@@ -987,7 +987,7 @@ theorem cabi_verifyAndCompilePacked_verifiedTarget_e2e_sound
       let ir0 := liftVerifiedProgramWithRaw prog code
       let irOpt := cabiOptPass.run ir0
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      bytes = codeFor archId irOpt plan ∧
+      bytes = codeFor archId #[] irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
           (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
@@ -1020,7 +1020,7 @@ theorem cabi_compileCodeCAbi_verifiedTarget_e2e_sound
       let irOpt := cabiOptPass.run ir0
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       (CAbiExports.compileCodeCAbi code startPc sbpfVer archId).2 =
-        codeFor archId irOpt plan ∧
+        codeFor archId #[] irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
           (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
@@ -1068,7 +1068,7 @@ theorem cabi_compileCodeWithConfigCAbi_verifiedTarget_e2e_sound
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       (CAbiExports.compileCodeWithConfigCAbi code startPc sbpfVer archId
         textVaddr maxCallDepth stackFrameSize enableStackFrameGaps).2 =
-        codeFor archId irOpt plan ∧
+        codeFor archId #[] irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
           (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
@@ -1125,7 +1125,7 @@ theorem cabi_compileCodeWithRegistriesCAbi_verifiedTarget_e2e_sound
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       (CAbiExports.compileCodeWithRegistriesCAbi code startPc sbpfVer archId
         textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs).2 =
-        codeFor archId irOpt plan ∧
+        codeFor archId #[] irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
           (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)
@@ -1179,7 +1179,7 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
       let irOpt := cabiOptPass.run ir0
       let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
       (CAbiExports.compileElfCAbi elf archId).2.1 =
-        codeFor archId irOpt plan ∧
+        codeFor archId #[] irOpt plan ∧
       ∃ (hirOpt : TargetIrWf irOpt) (hplanWf : CanonicalPlanWf packedSemantics irOpt plan),
         ∀ (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
           (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg sys)

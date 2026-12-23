@@ -257,7 +257,7 @@ theorem exitW : WalkM (fixedIds ir inp) (· = (drvTargets ir inp).directDepthFau
   have h1 := (walk_midPhase (fixedIds ir inp) ir inp (sOoc ir inp inp.info.coldOocDescs.size)).trans
     (walk_sharedStubs _ ir inp (sMid ir inp).1)
   have h2 : Walk (fixedIds ir inp)
-      (((sMid ir inp).1.sharedStubs.toList.foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s)
+      (((stubList (sMid ir inp).1).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s)
         (sMid ir inp).1).markTargetHere (drvTargets ir inp).directDepthFault) (sShared ir inp) := by
     unfold sShared sharedPhase; dsimp only; infer_instance
   exact ((h1.toM.trans (walkM_label _ _ _)).trans h2.toM).trans (walk_exitPhase _ ir inp _).toM

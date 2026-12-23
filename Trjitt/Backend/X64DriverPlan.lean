@@ -183,17 +183,11 @@ theorem planned_starts (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf 
     rw [ofPlan_block _ i hi, ofPlan_block _ j hj, localBlock_startPc, localBlock_startPc] at e
     exact buildMachPlan_startPc_inj ir cfg hn hi hj e
 
-/-- Blocks are disjoint and nonempty, so block `i` starts at slot `i` or later. -/
-theorem planned_index_le (ir : PackedIrProg) (cfg : CfgSummary) (hn : ir.numSlots < 2 ^ 32) :
-    ∀ i, i < (buildMachPlan ir cfg).blocks.size →
-      i ≤ (buildMachPlan ir cfg).blocks[i]!.startPc.toNat
-  | 0, _ => Nat.zero_le _
-  | i + 1, hi => by
-    have h1 := planned_index_le ir cfg hn i (by omega)
-    have h2 := buildMachPlan_blocks_disjoint ir cfg hn (show i < i + 1 by omega) hi
-    have h3 := buildMachPlan_block_lt ir cfg _
-      (Array.getElem_mem_toList (show i < (buildMachPlan ir cfg).blocks.size by omega))
-    rw [← getElem!_pos _ i (by omega)] at h3
+/-- Blocks start at different slots, so there are no more of them than slots. -/
+theorem planned_index_le (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf ir) (hn : ir.numSlots < 2 ^ 32) :
+    (buildMachPlan ir cfg).blocks.size ≤ ir.numSlots :=
+  buildMachPlan_blocks_le ir cfg hn fun b hb => by
+    have h := (buildMachPlan_wf ir cfg hir hn).blocks_cov b hb
     omega
 
 /-- **The debit of a charging block branches to its own descriptor.** -/
@@ -211,7 +205,7 @@ theorem planned_ooc (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf ir)
   have D := planned_descs ir cfg
   have hw := (buildMachPlan_wf ir cfg hir hn).blocks_cov _ (Array.getElem_mem_toList hi)
   rw [← getElem!_pos _ i hi] at hw
-  have hle := planned_index_le ir cfg hn i hi
+  have hle := planned_index_le ir cfg hir hn
   have hbid : (buildMachPlan ir cfg).blocks[i]!.blockId.toNat = i := by
     rw [D.id i hi]; exact toUInt32_toNat_of_lt (by omega)
   have hblk : ((X64Stream.ofPlan (buildMachPlan ir cfg)).block i).blockId.toNat = i := by
@@ -243,7 +237,6 @@ theorem planned_ooc (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf ir)
       rw [e] at hkb
       have hk2 : (buildMachPlan ir cfg).blocks[k]!.blockId.toNat = i := hkb
       rw [D.id k hk] at hk2
-      have hkl := planned_index_le ir cfg hn k hk
       have hkw := (buildMachPlan_wf ir cfg hir hn).blocks_cov _ (Array.getElem_mem_toList hk)
       rw [← getElem!_pos _ k hk] at hkw
       rw [toUInt32_toNat_of_lt (by omega)] at hk2

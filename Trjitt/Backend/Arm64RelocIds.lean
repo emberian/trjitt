@@ -318,7 +318,7 @@ theorem islands_ids (hB : plan.blocks.size < 2 ^ 32) : ∀ {l : List Arm64Island
     omega
 
 /-- The blocks do not overlap. -/
-theorem lens_le (hn : ir.numSlots < 2 ^ 32) (hir : PackedIrWf ir) : ∀ n, n < plan.blocks.size → lens plan 0 (n + 1) ≤ plan.blocks[n]!.endPc.toNat := by
+theorem lens_le (hnat : cfg.rpoOrder = #[]) (hn : ir.numSlots < 2 ^ 32) (hir : PackedIrWf ir) : ∀ n, n < plan.blocks.size → lens plan 0 (n + 1) ≤ plan.blocks[n]!.endPc.toNat := by
   intro n
   induction n with
   | zero =>
@@ -328,7 +328,7 @@ theorem lens_le (hn : ir.numSlots < 2 ^ 32) (hir : PackedIrWf ir) : ∀ n, n < p
   | succ n ih =>
     intro h
     have h1 := ih (by omega)
-    have h2 := buildMachPlan_blocks_disjoint ir cfg hn (show n < n + 1 by omega) (by rw [← hp]; exact h)
+    have h2 := buildMachPlan_blocks_ordered ir cfg hnat hn (show n < n + 1 by omega) (by rw [← hp]; exact h)
     rw [← hp] at h2
     have h3 := len_pos hp h
     rw [lens_add 0 (n + 1) 1, show lens plan (0 + (n + 1)) 1 = len plan (n + 1) by simp [lens]]
@@ -438,7 +438,7 @@ theorem finish_ids (t : ColdSt) : (finish ir plan t).2.size ≤ t.offs.size + 20
   exact Nat.le_refl _
 
 /-- **The size of the code decides `Fits`.** -/
-theorem fits_of_code {cfg : CfgSummary} (hwf : TargetIrWf ir) (hp : plan = buildMachPlan ir cfg) (h : (fin ir plan).1.bytes.size < 2 ^ 32) : Fits ir plan := by
+theorem fits_of_code {cfg : CfgSummary} (hnat : cfg.rpoOrder = #[]) (hwf : TargetIrWf ir) (hp : plan = buildMachPlan ir cfg) (h : (fin ir plan).1.bytes.size < 2 ^ 32) : Fits ir plan := by
   refine ⟨h, ?_⟩
   have hn := hwf.slots_lt
   have hn' : ir.numSlots < 2 ^ 32 := hwf.numSlots_lt
@@ -446,8 +446,8 @@ theorem fits_of_code {cfg : CfgSummary} (hwf : TargetIrWf ir) (hp : plan = build
     by_cases h0 : plan.blocks.size = 0
     · rw [h0]; exact ⟨Nat.zero_le _, Nat.zero_le _⟩
     · have w := (buildMachPlan_wf ir cfg hwf.toPackedIrWf hn').blocks_cov _ (block_mem hp (show plan.blocks.size - 1 < plan.blocks.size by omega))
-      have a := lens_le hp hn' hwf.toPackedIrWf (plan.blocks.size - 1) (by omega)
-      have b := X64DriverTotal.planned_index_le ir cfg hn' (plan.blocks.size - 1) (by rw [← hp]; omega)
+      have a := lens_le hp hnat hn' hwf.toPackedIrWf (plan.blocks.size - 1) (by omega)
+      have b := X64DriverTotal.planned_index_le ir cfg hwf.toPackedIrWf hn'
       rw [← hp] at b
       rw [show plan.blocks.size - 1 + 1 = plan.blocks.size by omega] at a
       omega
@@ -459,9 +459,9 @@ theorem fits_of_code {cfg : CfgSummary} (hwf : TargetIrWf ir) (hp : plan = build
   omega
 
 /-- **No branch of a planned program is truncated**, when its code is smaller than 1 MiB. -/
-theorem relocOk_of_planned {cfg : CfgSummary} (hwf : TargetIrWf ir) (hp : plan = buildMachPlan ir cfg) (h : (fin ir plan).1.bytes.size < 2 ^ 20) :
+theorem relocOk_of_planned {cfg : CfgSummary} (hnat : cfg.rpoOrder = #[]) (hwf : TargetIrWf ir) (hp : plan = buildMachPlan ir cfg) (h : (fin ir plan).1.bytes.size < 2 ^ 20) :
     relocOk (fin ir plan).1 (fin ir plan).2 = true :=
-  relocOk_of_code_small (fits_of_code hwf hp (Nat.lt_trans h (by decide))) h
+  relocOk_of_code_small (fits_of_code hnat hwf hp (Nat.lt_trans h (by decide))) h
 
 end Phases
 

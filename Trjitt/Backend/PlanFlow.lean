@@ -124,8 +124,8 @@ theorem blocks_from_bounds (ir : PackedIrProg) (cfg : CfgSummary) (live : Option
 /-- **The bounds of every planned block.** -/
 theorem planned_bounds (ir : PackedIrProg) (cfg : CfgSummary) (hsize : ir.numSlots < 2 ^ 32) :
     ∀ b ∈ (buildMachPlan ir cfg).blocks.toList, Bounds ir b.startPc.toNat b.endPc.toNat := by
-  have S : Scan (Reach.directView ir) ir.numSlots (directBounds (Reach.directView ir) cfg).blockStart
-      (directBounds (Reach.directView ir) cfg).blockEnd :=
+  have S : Scan (Reach.directView ir) ir.numSlots (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1
+      (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).2 :=
     scan_loop (Reach.directView ir) hsize ir.numSlots 0 #[] #[] (Nat.zero_add _)
       ⟨rfl, fun _ h => absurd h (Nat.not_lt_zero _), fun _ h => absurd h (Nat.not_lt_zero _), fun _ h => absurd h (Nat.succ_ne_zero _)⟩
   rw [buildMachPlan_blocks]
@@ -133,8 +133,18 @@ theorem planned_bounds (ir : PackedIrProg) (cfg : CfgSummary) (hsize : ir.numSlo
     (fun _ h => by cases h)
   show Bounds ir (directBounds (Reach.directView ir) cfg).blockStart[i]!.toNat
     (directBounds (Reach.directView ir) cfg).blockEnd[i]!.toNat
+  -- position `i` of the layout holds some block of the scan
+  rw [(directBounds_eq ir cfg).1] at hi ⊢
+  rw [(directBounds_eq ir cfg).2]
+  obtain ⟨n1, _, at_, get, _, _⟩ := BlockOrder.arrange_spec cfg.rpoOrder _ _ S.size
+  obtain ⟨hk, g1, g2⟩ := get i (by rw [← n1]; exact hi)
+  rw [g1, g2]
+  clear g1 g2 get hi n1
+  revert hk
+  generalize at_ i = i
+  intro hi
   obtain ⟨b1, b2⟩ := S.below i hi
-  by_cases h1 : i + 1 < (directBounds (Reach.directView ir) cfg).blockStart.size
+  by_cases h1 : i + 1 < (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1.size
   · obtain ⟨m1, m2, m3⟩ := S.mid i h1
     obtain ⟨c1, c2⟩ := S.below (i + 1) h1
     rw [m1]
@@ -222,12 +232,12 @@ theorem Bounds.lands (B : Bounds ir s e) (F : HeadsWf ir) {q i : Nat} (hq : Stri
 end Flow
 
 /-- **A leader the guest reaches has a block.** -/
-theorem reached_block {ir : PackedIrProg} {plan : MachPlan} (hC : CanonicalPlanWf packedSemantics ir plan)
+theorem reached_block {ir : PackedIrProg} {plan : MachPlan} (hC : LaidPlanWf packedSemantics ir plan)
     {sys : SyscallHandler} (hsys : SyscallPcWf sys) {st : PackedIrState} (hr : Reach.Runs ir sys st)
     (hlt : st.vm.pc < ir.numSlots) (hl : hotLeader ir st.vm.pc) :
     ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = st.vm.pc := by
-  have e := hC.eq_buildBlockBounds
-  obtain ⟨b, hb, h1⟩ := Reach.runs_direct_emitted hC.numSlots_lt hsys hr hlt hl
+  obtain ⟨cfg, _, e⟩ := hC.laid_eq
+  obtain ⟨b, hb, h1⟩ := Reach.runs_direct_emitted hC.numSlots_lt hsys hr hlt hl cfg
   rw [← e] at hb
   obtain ⟨i, hi, h2⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hb)
   exact ⟨i, hi, by rw [getElem!_pos _ i hi, h2]; exact h1⟩

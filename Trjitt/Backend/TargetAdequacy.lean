@@ -91,6 +91,19 @@ theorem buildMachPlan_canonicalWf (p : PackedIrProg) (hp : PackedIrWf p)
     (buildMachPlan_leadersWf p hp small).emitted hsys (reachRuns_iff_packedRuns.mpr run) lt lead
   canonical_eq := ⟨FastFrontend.buildBlockBoundsCfg p, buildBlockBoundsCfg_callFlagsWf p, rfl⟩
 
+/-- The planner's summary of `p` with a layout hint: the start slots of the blocks that shall come first. -/
+def laidCfg (p : PackedIrProg) (order : Array UInt32) : CfgSummary :=
+  { FastFrontend.buildBlockBoundsCfg p with rpoOrder := order }
+
+/-- **The plan in the order of any hint is well-formed.** -/
+theorem buildMachPlan_laidWf (p : PackedIrProg) (hp : PackedIrWf p) (small : p.numSlots < 2 ^ 32) (order : Array UInt32) :
+    LaidPlanWf packedSemantics p (buildMachPlan p (laidCfg p order)) where
+  toMachPlanWf := buildMachPlan_wf p _ hp small
+  numSlots_lt := small
+  laid_eq := ⟨laidCfg p order, buildBlockBoundsCfg_callFlagsWf p, rfl⟩
+
+#trjitt_verify_axioms buildMachPlan_laidWf
+
 namespace TargetAdequacy
 
 /-- A change in block cost leaves both directions of leader coverage

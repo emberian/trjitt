@@ -9,6 +9,7 @@
     trjitt_path_*;
     trjitt_certify_*;
     trjitt_keep_run;
+    trjitt_profile_*;
   local:
     *;
 };

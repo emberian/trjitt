@@ -115,7 +115,7 @@ extern lean_obj_res trjitt_cabi_compile_code_with_config_preset_workers(
     uint32_t workers, uint8_t quick,
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch,
     uint64_t text_vaddr, uint32_t max_call_depth, uint32_t stack_frame_size,
-    uint8_t enable_stack_frame_gaps
+    uint8_t enable_stack_frame_gaps, lean_obj_arg order
 );
 extern lean_obj_res trjitt_cabi_specialize_for_slot(
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch,
@@ -138,7 +138,7 @@ extern lean_obj_res trjitt_cabi_compile_code_with_registries_preset_workers(
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch,
     uint64_t text_vaddr, uint32_t max_call_depth, uint32_t stack_frame_size,
     uint8_t enable_stack_frame_gaps,
-    lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs
+    lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs, lean_obj_arg order
 );
 extern lean_obj_res trjitt_cabi_compile_batch_workers(
     lean_obj_arg jobs, uint32_t arch, uint32_t total_workers
@@ -389,6 +389,7 @@ static void cabi_hash128(const uint8_t *data, size_t len, uint64_t *out_h1, uint
  * executable objects until the last reference to the initial object goes away. */
 typedef struct {
     lean_object *bytes, *syscalls, *functions;
+    lean_object *order;                     /* block starts to place first, 4 bytes each, or NULL */
     uint64_t entry_pc;
     uint32_t sbpf_ver, arch;
     int elf, configured;
@@ -404,6 +405,8 @@ typedef struct CabiRawAsync {
     uint64_t         syscalls_count;
     uint32_t        *functions;
     uint64_t         func_u32_count;
+    uint32_t        *order;
+    uint64_t         order_count;
     uint64_t         entry_pc;
     uint32_t         sbpf_ver;
     uint32_t         arch;
@@ -1018,6 +1021,7 @@ static void cabi_drop_input_ptr(CabiInput *in) {
     if (in->bytes) { lean_dec_ref(in->bytes); in->bytes = NULL; }
     if (in->syscalls) { lean_dec_ref(in->syscalls); in->syscalls = NULL; }
     if (in->functions) { lean_dec_ref(in->functions); in->functions = NULL; }
+    if (in->order) { lean_dec_ref(in->order); in->order = NULL; }
 }
 
 static CabiInput cabi_retain_input(const CabiInput *src) {
@@ -1025,6 +1029,7 @@ static CabiInput cabi_retain_input(const CabiInput *src) {
     if (copy.bytes) { lean_mark_mt(copy.bytes); lean_inc_ref(copy.bytes); }
     if (copy.syscalls) { lean_mark_mt(copy.syscalls); lean_inc_ref(copy.syscalls); }
     if (copy.functions) { lean_mark_mt(copy.functions); lean_inc_ref(copy.functions); }
+    if (copy.order) { lean_mark_mt(copy.order); lean_inc_ref(copy.order); }
     return copy;
 }
 
@@ -1033,6 +1038,7 @@ static void cabi_free_raw_async(CabiRawAsync *raw) {
     free(raw->code);
     free(raw->syscalls);
     free(raw->functions);
+    free(raw->order);
     free(raw);
 }
 
@@ -1472,11 +1478,12 @@ static int64_t cabi_compile_to_gen(
         res = trjitt_cabi_compile_code_with_registries_preset_workers(
             w, quick, in.bytes, in.entry_pc, in.sbpf_ver, in.arch, in.cfg.text_vaddr,
             in.cfg.max_call_depth, in.cfg.stack_frame_size, !!in.cfg.enable_stack_frame_gaps,
-            in.syscalls, in.functions);
+            in.syscalls, in.functions, in.order ? in.order : lean_alloc_sarray(1, 0, 0));
     } else if (in.configured) {
         res = trjitt_cabi_compile_code_with_config_preset_workers(
             w, quick, in.bytes, in.entry_pc, in.sbpf_ver, in.arch, in.cfg.text_vaddr,
-            in.cfg.max_call_depth, in.cfg.stack_frame_size, !!in.cfg.enable_stack_frame_gaps);
+            in.cfg.max_call_depth, in.cfg.stack_frame_size, !!in.cfg.enable_stack_frame_gaps,
+            in.order ? in.order : lean_alloc_sarray(1, 0, 0));
     } else {
         res = trjitt_cabi_compile_code_preset_workers(
             w, quick, in.bytes, in.entry_pc, in.sbpf_ver, in.arch);
@@ -1500,10 +1507,16 @@ static void cabi_bg_materialize_raw_async(CabiTier *tier) {
         lean_mark_mt(sys_ba);
         lean_mark_mt(fn_ba);
     }
+    lean_object *order_ba = NULL;
+    if (raw->order != NULL) {
+        order_ba = cabi_mk_u32_le_byte_array(raw->order, raw->order_count);
+        lean_mark_mt(order_ba);
+    }
     tier->input = (CabiInput){
         .bytes      = code_ba,
         .syscalls   = sys_ba,
         .functions  = fn_ba,
+        .order      = order_ba,
         .entry_pc   = raw->entry_pc,
         .sbpf_ver   = raw->sbpf_ver,
         .arch       = raw->arch,
@@ -1801,6 +1814,7 @@ static CabiTier *cabi_tier_create(CabiInput owned_in, uint32_t initial_state, ui
     if (owned_in.bytes) lean_mark_mt(owned_in.bytes);
     if (owned_in.syscalls) lean_mark_mt(owned_in.syscalls);
     if (owned_in.functions) lean_mark_mt(owned_in.functions);
+    if (owned_in.order) lean_mark_mt(owned_in.order);
     tier->input       = owned_in;
     tier->promo_state = initial_state;
     tier->quick_only  = quick_only;
@@ -1866,6 +1880,7 @@ static int64_t lazy_prepare(
     CabiInput in, uint8_t compact, uint8_t is_final, CabiCodeObj **out, CabiElfMeta *meta
 ) {
     lean_object *r;
+    if (in.order) lean_dec_ref(in.order); /* fragments are compiled as they run: nothing to order */
     if (!in.elf && (in.syscalls != NULL || in.functions != NULL || in.configured)) {
         lean_object *sys_ba = in.syscalls ? in.syscalls : lean_alloc_sarray(1, 0, 0);
         lean_object *fn_ba  = in.functions ? in.functions : lean_alloc_sarray(1, 0, 0);
@@ -2917,6 +2932,17 @@ static int64_t cabi_finish_sem_prepare(lean_object *pair, TrjittHostProgram **ou
     return 0;
 }
 
+/* The hint of `cfg`, or NULL if it has none. Only a hint, so an unusable one is no error. */
+static const TrjittBlockOrder *cabi_order_of(const TrjittHostConfig *cfg) {
+    const TrjittBlockOrder *o = cfg ? cfg->order : NULL;
+    return o && o->starts && o->count && o->count <= UINT32_MAX / 4U ? o : NULL;
+}
+
+static lean_object *cabi_order_bytes(const TrjittHostConfig *cfg) {
+    const TrjittBlockOrder *o = cabi_order_of(cfg);
+    return o ? cabi_mk_u32_le_byte_array(o->starts, o->count) : NULL;
+}
+
 static int64_t cabi_finish_host_compile(CabiInput in, const TrjittHostConfig *cfg,
                                         TrjittHostProgram **out) {
     uint32_t mode = cabi_host_mode(cfg);
@@ -3004,6 +3030,16 @@ static int64_t cabi_compile_host_async_impl(
         if (fn_bytes > 0U) memcpy(raw->functions, func_keys_and_pcs, fn_bytes);
         raw->syscalls_count = syscall_keys_count;
         raw->func_u32_count = func_pairs_count * 2ULL;
+    }
+    const TrjittBlockOrder *order = cabi_order_of(cfg);
+    if (order != NULL) {
+        raw->order = (uint32_t *)malloc((size_t)order->count * 4U);
+        if (!raw->order) {
+            cabi_free_raw_async(raw);
+            return -10;
+        }
+        memcpy(raw->order, order->starts, (size_t)order->count * 4U);
+        raw->order_count = order->count;
     }
 
     raw->entry_pc   = entry_pc;
@@ -3110,8 +3146,9 @@ TRJITT_CABI_API int64_t trjitt_host_compile_with_config(
 
     CabiInput in = { .bytes = trjitt_mk_lean_byte_array(code, (size_t)code_len),
                      .entry_pc = entry_pc, .sbpf_ver = sbpf_ver, .arch = arch,
-                     .configured = cfg != NULL };
+                     .configured = cfg != NULL, .order = cabi_order_bytes(cfg) };
     if (cfg) in.cfg = *cfg;
+    in.cfg.order = NULL; /* the caller's memory; the input has its own copy */
     return cabi_finish_host_compile(in, cfg, out);
 }
 
@@ -3173,7 +3210,7 @@ TRJITT_CABI_API int64_t trjitt_host_compile_with_registries(
         return cabi_finish_sem_prepare(pair, out);
     }
     CabiInput in = {
-        .bytes = code_ba, .syscalls = sys_ba, .functions = func_ba,
+        .bytes = code_ba, .syscalls = sys_ba, .functions = func_ba, .order = cabi_order_bytes(cfg),
         .entry_pc = entry_pc, .sbpf_ver = sbpf_ver, .arch = arch,
         .cfg = { .text_vaddr = text_vaddr, .max_call_depth = max_call_depth,
                  .stack_frame_size = stack_frame_size, .enable_stack_frame_gaps = enable_gaps }

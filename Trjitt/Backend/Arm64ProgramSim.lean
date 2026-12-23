@@ -349,7 +349,7 @@ theorem arrive (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base
     cases hk with
     | zero => exact absurd (.of_haltRel hh) (live_not_halted L)
     | succ _ _ => omega
-  · obtain ⟨j, hj, e1, e2⟩ := pcToBlk_spec (ir := ir) (by have := X.cov.fits.blocks; omega) hlt (reached_block X.cov.canon X.sysWf.pcWf (reach hlt) hlt hl)
+  · obtain ⟨j, hj, e1, e2⟩ := pcToBlk_spec (ir := ir) (by have := X.cov.fits.blocks; omega) hlt (reached_block X.cov.canon.laid X.sysWf.pcWf (reach hlt) hlt hl)
     rw [e2] at L
     exact .inr (.inl ⟨j, hj, e1.symm, L⟩)
 
@@ -415,14 +415,14 @@ theorem last_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       word_of_offset al (by rw [small_id (by omega)]; exact e) (by have := ext.bytesPrefix.1; rwa [hbuf'] at this) X.cov.fits.code
     -- the next planned block starts where this one ends
     have hs : plan.blocks[i + 1]!.startPc.toNat = plan.blocks[i]!.endPc.toNat := by
-      obtain ⟨cfgS, -, hp⟩ := X.cov.plan_eq
+      obtain ⟨cfgS, F, hp⟩ := X.cov.plan_eq
       have dis : ∀ {a b : Nat}, a < b → b < plan.blocks.size → plan.blocks[a]!.endPc.toNat ≤ plan.blocks[b]!.startPc.toNat := fun h1 h2 => by
-        subst hp; exact buildMachPlan_blocks_disjoint ir cfgS X.cov.wf.numSlots_lt h1 h2
+        subst hp; exact buildMachPlan_blocks_ordered ir cfgS F.rpoOrder_empty X.cov.wf.numSlots_lt h1 h2
       have h1 := dis (show i < i + 1 by omega) hj1
       have h2 := X.cov.bounds hj1
       rcases hl with h | ⟨hlt, hl⟩
       · omega
-      · obtain ⟨j, hj, ej⟩ := reached_block X.cov.canon X.sysWf.pcWf (reach hlt) hlt hl
+      · obtain ⟨j, hj, ej⟩ := reached_block X.cov.canon.laid X.sysWf.pcWf (reach hlt) hlt hl
         rcases Nat.lt_trichotomy j (i + 1) with h | h | h
         · have h3 := X.cov.bounds hi
           have h4 := X.cov.bounds hj

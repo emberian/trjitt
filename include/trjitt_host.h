@@ -80,6 +80,15 @@ typedef struct TrjittExtRegion {
 #define TRJITT_DEFAULT_TIER1_CALLS       2U
 #define TRJITT_DEFAULT_TIER2_CALLS       64U
 
+/* Order of the blocks in the machine code: `starts[0 .. count)` are instruction numbers at which
+ * blocks start. Those blocks come first, in this order, the others behind them in program order.
+ * It is a hint: numbers that start no block or come twice are skipped, and the code does the same
+ * whatever it holds. The library reads it during the compile call only. */
+typedef struct TrjittBlockOrder {
+    const uint32_t *starts;
+    uint64_t        count;
+} TrjittBlockOrder;
+
 /* Compilation / runtime configuration mirroring `Trjitt.Sbpf.AgaveConfig` (`0x20` = 32 bytes).
  * When passed as `cfg != NULL` to `trjitt_host_compile_with_config`, `text_vaddr`,
  * `max_call_depth` (including 0!), and `enable_stack_frame_gaps` are honored verbatim, while
@@ -101,7 +110,7 @@ typedef struct TrjittHostConfig {
     uint32_t stack_frame_size;         /* 0x0C: 0 => 4096 */
     uint32_t enable_stack_frame_gaps;  /* 0x10: non-zero => v0 4 KiB frame guard gaps */
     uint32_t flags;                    /* 0x14: TRJITT_HOST_FLAG_* bitmask (0 for native JIT) */
-    uint64_t reserved;                 /* 0x18: reserved (must be 0) */
+    const TrjittBlockOrder *order;     /* 0x18: blocks to place first, or NULL; not read by LAZY */
 } TrjittHostConfig;
 
 /* Stack and frame pointer. Native code for v0 and v3 reaches `[r10 + off]` without a bounds
@@ -521,6 +530,24 @@ int64_t trjitt_host_specialize_resume(const uint8_t *code, uint64_t code_len,
 
 /* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);
+
+/* Block profiles. A host that interprets a program now and then reports which blocks a run entered,
+ * and gets back an order for `TrjittHostConfig.order`: blocks that most runs use, then the usual
+ * blocks of each kind of instruction, then what ran at all. `kind` is up to the host; the first
+ * byte of the instruction data is a good one. A profile is not thread-safe. */
+typedef struct TrjittBlockProfile TrjittBlockProfile;
+TrjittBlockProfile *trjitt_profile_new(void);
+void     trjitt_profile_free(TrjittBlockProfile *p);
+/* Adds one run: the starts of the blocks it entered, each once, in the order of first entry.
+ * Returns 0, or -1 without memory (the profile stays usable). */
+int      trjitt_profile_add_run(TrjittBlockProfile *p, uint32_t kind, const uint32_t *starts, uint32_t cnt);
+uint32_t trjitt_profile_runs(const TrjittBlockProfile *p);
+/* Writes the order if `cap` is large enough. Returns the number of starts, or -1 without memory. */
+int64_t  trjitt_profile_order(const TrjittBlockProfile *p, uint32_t *out, uint64_t cap);
+/* A profile as 32-bit words, to keep across restarts. `write` returns the words needed and writes
+ * at most `cap_words`; `read` returns NULL for anything `write` did not produce whole. */
+uint64_t trjitt_profile_write(const TrjittBlockProfile *p, uint32_t *out, uint64_t cap_words);
+TrjittBlockProfile *trjitt_profile_read(const uint32_t *in, uint64_t words);
 
 /* ============================================================================
  * Static contract analysis (`Trjitt.Analysis`)

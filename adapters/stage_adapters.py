@@ -34,11 +34,8 @@ def find_registry_sbpf(version: str) -> Path | None:
     return Path(matches[-1]) if matches else None
 
 
-def extract_clean_base(version: str, dest: Path, sbpf_git: Path | None) -> None:
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-
+def clean_base(version: str, sbpf_git: Path | None) -> bytes | Path:
+    """The released sources: a tar archive from the git checkout, or the directory in the registry."""
     tag = f"v{version}"
     if sbpf_git is not None and (sbpf_git / ".git").exists():
         res = subprocess.run(
@@ -48,30 +45,32 @@ def extract_clean_base(version: str, dest: Path, sbpf_git: Path | None) -> None:
             text=True,
         )
         if res.returncode == 0:
-            files = ["Cargo.toml", "src"]
             tree_names = subprocess.check_output(
                 ["git", "-C", str(sbpf_git), "ls-tree", "--name-only", tag], text=True
             ).splitlines()
-            for name in tree_names:
-                if name.startswith("LICENSE"):
-                    files.append(name)
-            archive = subprocess.check_output(
-                ["git", "-C", str(sbpf_git), "archive", tag, *files]
-            )
-            subprocess.run(["tar", "-C", str(dest), "-xf", "-"], input=archive, check=True)
-            return
+            files = ["Cargo.toml", "src", *(name for name in tree_names if name.startswith("LICENSE"))]
+            return subprocess.check_output(["git", "-C", str(sbpf_git), "archive", tag, *files])
 
     reg = find_registry_sbpf(version)
     if reg is not None and (reg / "Cargo.toml").is_file():
-        shutil.copy2(reg / "Cargo.toml", dest / "Cargo.toml")
-        for lic in reg.glob("LICENSE*"):
-            shutil.copy2(lic, dest / lic.name)
-        shutil.copytree(reg / "src", dest / "src")
-        return
+        return reg
 
     raise SystemExit(
         f"solana-sbpf {version} not found in local git repo ({sbpf_git}) or $CARGO_HOME/registry/src/."
     )
+
+
+def extract_clean_base(base: bytes | Path, dest: Path) -> None:
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    if isinstance(base, bytes):
+        subprocess.run(["tar", "-C", str(dest), "-xf", "-"], input=base, check=True)
+        return
+    shutil.copy2(base / "Cargo.toml", dest / "Cargo.toml")
+    for lic in base.glob("LICENSE*"):
+        shutil.copy2(lic, dest / lic.name)
+    shutil.copytree(base / "src", dest / "src")
 
 
 def replace_once(path: Path, old: str, new: str) -> None:
@@ -97,6 +96,9 @@ COMMON_TRJITT_TEMPLATE = r'''//! Release-pinned `trjitt` JIT backend for `solana
 //!   has seen the host charge Agave's price for one (see [`RegionMem`]).
 //! - `TRJITT_TRACK_MEMORY=0`: report all of stack and heap as written after every run, whatever the
 //!   host asked for with `EbpfVm::track_touched_memory`.
+//! - `TRJITT_PROFILE_DIR=DIR`: lay the code of a program out by the block profile DIR has of it.
+//!   `TRJITT_PROFILE_RUNS=n` makes these profiles: the first `n` runs of each program are
+//!   interpreted and recorded. Profiles never change a result.
 //! - `TRJITT_STATS=1`: count invocations in [`runtime_stats`]. Off by default, because the shared
 //!   counters cost a locked instruction per VM call; compile, fallback and size figures are always kept.
 //!
@@ -110,7 +112,7 @@ use std::convert::TryFrom;
 use std::ffi::{c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicU64, AtomicU8, Ordering},
+    atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering},
     Mutex, OnceLock,
 };
 use std::time::Instant;
@@ -119,7 +121,7 @@ use crate::{
     ebpf,
     elf::Executable,
     error::{EbpfError, ProgramResult, StableResult},
-    memory_region::{AccessType, MemoryMapping, MemoryRegion},
+    memory_region::{AccessType, HostBuffer, MemoryMapping, MemoryRegion},
     program::{BuiltinFunction, SBPFVersion},
     vm::{CallFrame, ContextObject, EbpfVm},
 };
@@ -435,7 +437,156 @@ struct TrjittHostConfig {
     stack_frame_size: u32,
     enable_stack_frame_gaps: u32,
     flags: u32,
-    reserved: u64,
+    order: *const TrjittBlockOrder,
+}
+
+/// Block starts to place first in the machine code. A hint: the code does the same without it.
+#[repr(C)]
+struct TrjittBlockOrder {
+    starts: *const u32,
+    count: u64,
+}
+
+/// `trjitt_profile_*` of `include/trjitt_host.h`.
+#[derive(Clone, Copy)]
+struct ProfileFns {
+    new: unsafe extern "C" fn() -> *mut c_void,
+    free: unsafe extern "C" fn(*mut c_void),
+    add_run: unsafe extern "C" fn(*mut c_void, u32, *const u32, u32) -> libc::c_int,
+    runs: unsafe extern "C" fn(*const c_void) -> u32,
+    order: unsafe extern "C" fn(*const c_void, *mut u32, u64) -> i64,
+    write: unsafe extern "C" fn(*const c_void, *mut u32, u64) -> u64,
+    read: unsafe extern "C" fn(*const u32, u64) -> *mut c_void,
+}
+
+/// Which blocks of one program run, in a file of `TRJITT_PROFILE_DIR` that later processes compile
+/// the program with. With `TRJITT_PROFILE_RUNS=n` the first `n` runs of every program go through
+/// the interpreter and are added to it.
+struct BlockProfile {
+    fns: ProfileFns,
+    path: PathBuf,
+    profile: Mutex<ProfileHandle>,
+    runs_left: AtomicU32,
+}
+
+struct ProfileHandle {
+    raw: *mut c_void,
+    changed: bool,
+}
+unsafe impl Send for ProfileHandle {}
+
+impl BlockProfile {
+    fn open(lib: &TrjittLib, ver: u32, entry_pc: u64, text: &[u8]) -> Option<Self> {
+        static SETTINGS: OnceLock<Option<(PathBuf, u32)>> = OnceLock::new();
+        let (dir, wanted) = SETTINGS
+            .get_or_init(|| {
+                let dir = std::env::var_os("TRJITT_PROFILE_DIR").filter(|dir| !dir.is_empty())?;
+                let runs = std::env::var("TRJITT_PROFILE_RUNS").ok();
+                Some((dir.into(), runs.and_then(|n| n.parse().ok()).unwrap_or(0)))
+            })
+            .as_ref()?;
+        let fns = lib.profile?;
+        // Only names the file: a profile of another program is a poor hint and nothing worse.
+        let mut key = 0xcbf2_9ce4_8422_2325_u64 ^ entry_pc ^ (u64::from(ver) << 32);
+        for word in text.chunks(8) {
+            let mut bytes = [0u8; 8];
+            bytes[..word.len()].copy_from_slice(word);
+            key = (key ^ u64::from_le_bytes(bytes))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(29);
+        }
+        let path = dir.join(format!("{key:016x}-{}.blocks", text.len() / 8));
+        let words: Vec<u32> = std::fs::read(&path)
+            .unwrap_or_default()
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let raw = unsafe {
+            let read = (fns.read)(words.as_ptr(), words.len() as u64);
+            if read.is_null() { (fns.new)() } else { read }
+        };
+        if raw.is_null() {
+            return None;
+        }
+        let had = unsafe { (fns.runs)(raw) };
+        Some(Self {
+            fns,
+            path,
+            profile: Mutex::new(ProfileHandle { raw, changed: false }),
+            runs_left: AtomicU32::new(wanted.saturating_sub(had)),
+        })
+    }
+
+    fn order(&self) -> Vec<u32> {
+        let handle = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+        let len = unsafe { (self.fns.order)(handle.raw, std::ptr::null_mut(), 0) };
+        let mut order = vec![0u32; usize::try_from(len).unwrap_or(0)];
+        let len = unsafe { (self.fns.order)(handle.raw, order.as_mut_ptr(), order.len() as u64) };
+        order.truncate(usize::try_from(len).unwrap_or(0));
+        order
+    }
+
+    /// Whether the next run is one to record.
+    #[inline]
+    fn wants_run(&self) -> bool {
+        self.runs_left.load(Ordering::Relaxed) != 0
+            && self
+                .runs_left
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+    }
+
+    fn add(&self, kind: u32, starts: &[u32]) {
+        let mut handle = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+        handle.changed = true;
+        unsafe { (self.fns.add_run)(handle.raw, kind, starts.as_ptr(), starts.len() as u32) };
+        if self.runs_left.load(Ordering::Relaxed) == 0 {
+            self.save(&mut handle);
+        }
+    }
+
+    fn save(&self, handle: &mut ProfileHandle) {
+        if !std::mem::take(&mut handle.changed) {
+            return;
+        }
+        let len = unsafe { (self.fns.write)(handle.raw, std::ptr::null_mut(), 0) };
+        let mut words = vec![0u32; len as usize];
+        unsafe { (self.fns.write)(handle.raw, words.as_mut_ptr(), len) };
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // Other processes may read or write the same file: replace it whole.
+        let temporary = self.path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&temporary, bytes).is_ok() {
+            let _ = std::fs::rename(&temporary, &self.path);
+        }
+    }
+}
+
+impl Drop for BlockProfile {
+    fn drop(&mut self) {
+        let mut handle = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+        self.save(&mut handle);
+        unsafe { (self.fns.free)(handle.raw) }
+    }
+}
+
+/// The first byte of the instruction data, which most programs number their instructions with;
+/// 256 where the runtime does not pass its address in `r2` or there is no data.
+fn instruction_kind<C: ContextObject>(vm: &mut EbpfVm<C>) -> u32 {
+    let at = vm.registers[2];
+    if at < ebpf::MM_INPUT_START + 8 {
+        return 256;
+    }
+    let load = |vm: &mut EbpfVm<C>, at: u64, len: u64| match vm.memory().map(AccessType::Load, at, len) {
+        StableResult::Ok(host) => Some(match host {
+            HostBuffer::Immutable(bytes) => bytes.cast::<u8>(),
+            HostBuffer::Mutable(bytes) => bytes.cast::<u8>().cast_const(),
+        }),
+        StableResult::Err(_) => None,
+    };
+    match load(vm, at - 8, 8).map(|host| unsafe { host.cast::<u64>().read_unaligned() }) {
+        Some(len) if len != 0 => load(vm, at, 1).map_or(256, |host| u32::from(unsafe { *host })),
+        _ => 256,
+    }
 }
 
 #[repr(C)]
@@ -568,6 +719,7 @@ struct TrjittLib {
     enable_inline_mem: Option<EnableInlineMemFn>,
     enable_region_mem: Option<EnableRegionMemFn>,
     exec_tracked: Option<ExecTrackedFn>,
+    profile: Option<ProfileFns>,
 }
 
 impl TrjittLib {
@@ -780,6 +932,17 @@ fn try_open_library(path: &str) -> Result<TrjittLib, String> {
                     .and_then(|_| opt_sym(handle, "trjitt_host_enable_region_mem")),
                 exec_tracked: opt_sym(handle, "trjitt_host_exec_tracked")
                     .filter(|_| cfg!(all(target_arch = "x86_64", target_os = "linux"))),
+                profile: (|| {
+                    Some(ProfileFns {
+                        new: opt_sym(handle, "trjitt_profile_new")?,
+                        free: opt_sym(handle, "trjitt_profile_free")?,
+                        add_run: opt_sym(handle, "trjitt_profile_add_run")?,
+                        runs: opt_sym(handle, "trjitt_profile_runs")?,
+                        order: opt_sym(handle, "trjitt_profile_order")?,
+                        write: opt_sym(handle, "trjitt_profile_write")?,
+                        read: opt_sym(handle, "trjitt_profile_read")?,
+                    })
+                })(),
             })
         })()
     };
@@ -880,6 +1043,8 @@ pub struct TrjittJitProgram {
     region_mem: Option<RegionMem>,
     direct_stack: Option<(u64, u64)>,
     tracking: Option<Tracking>,
+    /// Set while there are runs to record.
+    profile: Option<BlockProfile>,
 }
 
 unsafe impl Send for TrjittJitProgram {}
@@ -1535,6 +1700,9 @@ impl TrjittJitProgram {
         let (text_vaddr, text) = executable.get_text_bytes();
         let (syscall_keys, func_keys_and_pcs) = collect_legacy_registries(executable);
         let entry_pc = executable.get_entrypoint_instruction_offset() as u64;
+        let profile = (!is_semantics).then(|| BlockProfile::open(lib, ver, entry_pc, text)).flatten();
+        let order = profile.as_ref().map_or_else(Vec::new, BlockProfile::order);
+        let block_order = TrjittBlockOrder { starts: order.as_ptr(), count: order.len() as u64 };
         let host_cfg = TrjittHostConfig {
             text_vaddr,
             max_call_depth: u32::try_from(config.max_call_depth)
@@ -1543,7 +1711,7 @@ impl TrjittJitProgram {
                 .map_err(|_| EbpfError::JitNotCompiled)?,
             enable_stack_frame_gaps: 0,
             flags,
-            reserved: 0,
+            order: if order.is_empty() { std::ptr::null() } else { &block_order },
         };
         let sys_ptr = if syscall_keys.is_empty() {
             std::ptr::null()
@@ -1615,6 +1783,7 @@ impl TrjittJitProgram {
             region_mem: RegionMem::new(executable),
             direct_stack,
             tracking: entry.and(Tracking::new(lib)),
+            profile: profile.filter(|p| p.runs_left.load(Ordering::Relaxed) != 0),
         })
     }
 
@@ -1632,6 +1801,14 @@ impl TrjittJitProgram {
         vm: &mut EbpfVm<C>,
         call_frames: &mut [CallFrame],
     ) {
+        if let Some(profile) = &self.profile {
+            if profile.wants_run() {
+                let kind = instruction_kind(vm);
+                let starts = vm.run_interpreter_blocks(executable, call_frames);
+                profile.add(kind, &starts);
+                return;
+            }
+        }
         if vm. memory().get_regions().len() <= 5 {
             self.invoke_sized::<C, 5>(executable, vm, call_frames)
         } else {
@@ -2339,6 +2516,45 @@ impl PartialEq for AgaveJitProgram {""",
             run_interpreter(interpreter);
         }
     }
+
+    /// Runs the program in the interpreter and lists the blocks it enters, each once, in the order
+    /// of first entry.
+    #[cfg(all(feature = "jit", not(target_os = "windows")))]
+    pub(crate) fn run_interpreter_blocks(
+        &mut self,
+        executable: &Executable<C>,
+        call_frames: &mut [CallFrame],
+    ) -> Vec<u32> {
+        let text = executable.get_text_bytes().1;
+        let mut seen = std::collections::HashSet::new();
+        let mut starts = Vec::new();
+        let mut enter = |pc: u64| {
+            if seen.insert(pc) {
+                starts.push(pc as u32);
+            }
+        };
+        enter(self.registers[11]);
+        let mut owned_frames = Vec::new();
+        let frames = if call_frames.len() >= executable.get_config().max_call_depth {
+            call_frames
+        } else {
+            owned_frames.resize(executable.get_config().max_call_depth, CallFrame::default());
+            &mut owned_frames[..]
+        };
+        let mut interpreter = Interpreter::new(self, executable, self.registers, frames);
+        loop {
+            let opcode = text.get(interpreter.reg[11] as usize * ebpf::INSN_SIZE).copied();
+            if !interpreter.step() {
+                break;
+            }
+            // behind every jump, call and return, taken or not
+            if matches!(opcode.unwrap_or(0) & 7, ebpf::BPF_JMP64 | ebpf::BPF_JMP32) {
+                enter(interpreter.reg[11]);
+            }
+        }
+        interpreter.vm.registers[11] = interpreter.reg[11];
+        starts
+    }
 }""",
     )
 
@@ -2751,19 +2967,64 @@ impl JitProgram {
             run_interpreter(interpreter);
         }
     }
+
+    /// Runs the program in the interpreter and lists the blocks it enters, each once, in the order
+    /// of first entry.
+    #[cfg(all(feature = "jit", not(target_os = "windows")))]
+    pub(crate) fn run_interpreter_blocks(
+        &mut self,
+        executable: &Executable<C>,
+        call_frames: &mut [CallFrame],
+    ) -> Vec<u32> {
+        let text = executable.get_text_bytes().1;
+        let mut seen = std::collections::HashSet::new();
+        let mut starts = Vec::new();
+        let mut enter = |pc: u64| {
+            if seen.insert(pc) {
+                starts.push(pc as u32);
+            }
+        };
+        enter(self.registers[11]);
+        let mut owned_frames = Vec::new();
+        let frames = if call_frames.len() >= executable.get_config().max_call_depth {
+            call_frames
+        } else {
+            owned_frames.resize(executable.get_config().max_call_depth, CallFrame::default());
+            &mut owned_frames[..]
+        };
+        let mut interpreter = Interpreter::new(self, executable, self.registers, frames);
+        loop {
+            let opcode = text.get(interpreter.reg[11] as usize * ebpf::INSN_SIZE).copied();
+            if !interpreter.step() {
+                break;
+            }
+            // behind every jump, call and return, taken or not
+            if matches!(opcode.unwrap_or(0) & 7, ebpf::BPF_JMP64 | ebpf::BPF_JMP32) {
+                enter(interpreter.reg[11]);
+            }
+        }
+        interpreter.vm.registers[11] = interpreter.reg[11];
+        starts
+    }
 }""",
     )
 
 
 def main() -> int:
+    if len(sys.argv) > 2 or any(arg.startswith("-") for arg in sys.argv[1:]):
+        raise SystemExit(__doc__)
     sbpf_arg = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (REPO_ROOT.parent / "sbpf")
     sbpf_git = sbpf_arg if sbpf_arg.exists() else None
 
-    extract_clean_base("0.23.0", DEST_023, sbpf_git)
+    # Both releases must be at hand before either adapter is replaced.
+    base_023 = clean_base("0.23.0", sbpf_git)
+    base_027 = clean_base("0.27.0", sbpf_git)
+
+    extract_clean_base(base_023, DEST_023)
     patch_023(DEST_023)
     print(f"Staged release-pinned solana-sbpf 0.23.0 adapter at {DEST_023}")
 
-    extract_clean_base("0.27.0", DEST_027, sbpf_git)
+    extract_clean_base(base_027, DEST_027)
     patch_027(DEST_027)
     print(f"Staged release-pinned solana-sbpf 0.27.0 adapter at {DEST_027}")
 

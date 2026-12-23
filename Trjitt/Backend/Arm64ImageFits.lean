@@ -38,7 +38,7 @@ theorem planned_entry (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemant
     plan.entryBlockId.toNat < plan.blocks.size ∧ plan.blocks[plan.entryBlockId.toNat]!.startPc.toNat = ir.entryPc := by
   let vm : VmState := { (default : VmState) with regs := Array.replicate 11 0, pc := ir.entryPc, frames := #[] }
   have S : EntryState ir vm := ⟨by show 11 ≤ (Array.replicate 11 (0 : UInt64)).size; simp, rfl, rfl⟩
-  obtain ⟨i, hi, hs⟩ := reached_block canon defaultSyscallHandler_pcWf (.entry S) wf.toPackedIrWf.entryLt (Reach.directView_keeps ir _ wf.toPackedIrWf.entryLead)
+  obtain ⟨i, hi, hs⟩ := reached_block canon.laid defaultSyscallHandler_pcWf (.entry S) wf.toPackedIrWf.entryLt (Reach.directView_keeps ir _ wf.toPackedIrWf.entryLead)
   obtain ⟨cfgS, -, rfl⟩ := canon.canonical_eq
   obtain ⟨j, j1, j2, j3⟩ := find_entry (buildMachPlan ir cfgS).blocks ir.entryPc (buildMachPlan ir cfgS).blocks.size 0 ⟨i, Nat.zero_le _, by omega, hs⟩
   have e : (buildMachPlan ir cfgS).entryBlockId = j.toUInt32 := j3
@@ -55,13 +55,13 @@ theorem code_size (N : NoShare ir plan) : (compileArm64 ir plan).code.size = (fi
 theorem outputB_of_small (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan) (N : NoShare ir plan) (h : (compileArm64 ir plan).code.size < 2 ^ 20) :
     outputB ir plan = true := by
   rw [code_size N] at h
-  obtain ⟨cfgS, -, hp⟩ := canon.canonical_eq
-  have F := fits_of_code wf hp (Nat.lt_trans h (by decide))
+  obtain ⟨cfgS, C, hp⟩ := canon.canonical_eq
+  have F := fits_of_code C.rpoOrder_empty wf hp (Nat.lt_trans h (by decide))
   obtain ⟨e1, e2⟩ := planned_entry wf canon (by have := F.blocks; omega)
   unfold outputB
   rw [body_phases N]
   simp only [outputOk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
-  exact ⟨⟨⟨⟨Nat.lt_trans h (by decide), F.ids⟩, relocOk_of_planned wf hp h⟩, e1⟩, e2⟩
+  exact ⟨⟨⟨⟨Nat.lt_trans h (by decide), F.ids⟩, relocOk_of_planned C.rpoOrder_empty wf hp h⟩, e1⟩, e2⟩
 
 #trjitt_verify_axioms planned_entry
 #trjitt_verify_axioms outputB_of_small

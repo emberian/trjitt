@@ -2,6 +2,7 @@ import Trjitt.AxiomGate
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.OpMeta
 import Trjitt.Backend.Reach
+import Trjitt.Backend.BlockOrder
 import Trjitt.Backend.ParallelEmit
 
 /-!
@@ -972,9 +973,12 @@ def directBoundsLoop (hot : PackedIrProg) :
     else directBoundsLoop hot n (pc+1) starts ends
 
 /-- Repartition the hot stream separately from raw indirect rejoin points.
-    Do not index incoming liveness by block ID after the partition changes. -/
+    Do not index incoming liveness by block ID after the partition changes.
+    `cfg.rpoOrder` holds the start slots of the blocks that shall come first, for a planner's summary: a hint, from a profile or empty.
+    Whatever it holds, the blocks are the same (`BlockOrder.arrange_spec`). -/
 def directBounds (hot : PackedIrProg) (cfg : CfgSummary) : CfgSummary :=
   let (starts, ends) := directBoundsLoop hot hot.numSlots 0 #[] #[]
+  let (starts, ends) := BlockOrder.arrange cfg.rpoOrder starts ends
   { cfg with blockStart := starts, blockEnd := ends, numBlocks := starts.size,
              liveIn := ByteArray.empty, liveOut := ByteArray.empty }
 

@@ -577,18 +577,8 @@ theorem scan_strides {p : PackedIrProg} (F : HeadsWf p) (hag : ∀ i, i < p.numS
       | callImm t =>
         rcases test_set_cases hm with rfl | hm
         · exact next rfl
-        · rcases cand hm with hm | hm
-          · rcases test_set_cases hm with rfl | hm
-            · exact on rfl
-            · exact hb i hi hm
-          · exact hm
-      | callReg | callSyscall =>
-        rcases test_set_cases hm with rfl | hm
-        · exact next rfl
-        · rcases test_set_cases hm with rfl | hm
-          · exact on rfl
-          · exact hb i hi hm
-      | exit =>
+        · exact (cand hm).elim (hb i hi) id
+      | callReg | callSyscall | exit =>
         rcases test_set_cases hm with rfl | hm
         · exact next rfl
         · exact hb i hi hm

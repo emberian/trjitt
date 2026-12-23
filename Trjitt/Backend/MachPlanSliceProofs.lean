@@ -766,18 +766,15 @@ theorem buildMachPlan_slicesChained (ir : PackedIrProg) (cfg : CfgSummary) (b : 
     (hal : Strides ir b.startPc.toNat b.endPc.toNat) : SlicesChained ir b :=
   (buildMachPlan_blockSlices ir cfg b hb).slicesChained hal
 
-/-- Candidate block bounds in ascending order: a block ends at or before every later start. -/
-def BoundsOrdered (starts ends : Array UInt32) : Prop :=
-  ∀ i j, i < j → j < starts.size → ends[i]!.toNat ≤ starts[j]!.toNat
-
-theorem buildMachBlocksLoop_ordered (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet)
-    (hord : BoundsOrdered cfg.blockStart cfg.blockEnd) :
+/-- What holds of the bounds of any two candidate blocks, in this order, holds of the blocks. -/
+theorem buildMachBlocksLoop_pairwise (R : UInt32 → UInt32 → UInt32 → UInt32 → Prop) (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet)
+    (hord : ∀ i j, i < j → j < cfg.blockStart.size → R cfg.blockStart[i]! cfg.blockEnd[i]! cfg.blockStart[j]! cfg.blockEnd[j]!) :
     ∀ rem i blks oocs faults d,
-      blks.toList.Pairwise (fun a b => a.endPc.toNat ≤ b.startPc.toNat) →
+      blks.toList.Pairwise (fun a b => R a.startPc a.endPc b.startPc b.endPc) →
       (∀ b ∈ blks.toList, ∀ k, i ≤ k → k < cfg.blockStart.size →
-        b.endPc.toNat ≤ cfg.blockStart[k]!.toNat) →
+        R b.startPc b.endPc cfg.blockStart[k]! cfg.blockEnd[k]!) →
       (buildMachBlocksLoop ir cfg live rem i blks oocs faults d).1.toList.Pairwise
-        (fun a b => a.endPc.toNat ≤ b.startPc.toNat)
+        (fun a b => R a.startPc a.endPc b.startPc b.endPc)
   | 0, _, _, _, _, _, hpw, _ => hpw
   | rem + 1, i, blks, oocs, faults, d, hpw, hinv => by
     unfold buildMachBlocksLoop
@@ -786,7 +783,7 @@ theorem buildMachBlocksLoop_ordered (ir : PackedIrProg) (cfg : CfgSummary) (live
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hin
       dsimp only
       split
-      · apply buildMachBlocksLoop_ordered ir cfg live hord rem (i + 1)
+      · apply buildMachBlocksLoop_pairwise R ir cfg live hord rem (i + 1)
         · rw [Array.toList_push, List.pairwise_append]
           refine ⟨hpw, List.pairwise_singleton _ _, ?_⟩
           intro a ha b hb
@@ -798,7 +795,7 @@ theorem buildMachBlocksLoop_ordered (ir : PackedIrProg) (cfg : CfgSummary) (live
           rcases hb with hmem | rfl
           · exact hinv b hmem k (by omega) hks
           · exact hord i k (by omega) hks
-      · exact buildMachBlocksLoop_ordered ir cfg live hord rem (i + 1) blks oocs faults d hpw
+      · exact buildMachBlocksLoop_pairwise R ir cfg live hord rem (i + 1) blks oocs faults d hpw
           (fun b hb k hk hks => hinv b hb k (by omega) hks)
     · exact hpw
 
@@ -871,18 +868,17 @@ theorem directBoundsLoop_adjacent (hot : PackedIrProg) (hsize : hot.numSlots < 2
     · exact directBoundsLoop_adjacent hot hsize n (pc + 1) starts ends (by omega) hsz
         (fun k hk => Nat.lt_succ_of_lt (hlt k hk)) hadj hinc
 
-theorem directBounds_ordered (ir : PackedIrProg) (cfg : CfgSummary) (hsize : ir.numSlots < 2 ^ 32) :
-    BoundsOrdered (directBounds (Reach.directView ir) cfg).blockStart
-      (directBounds (Reach.directView ir) cfg).blockEnd := by
-  obtain ⟨_, hadj, hinc⟩ := directBoundsLoop_adjacent (Reach.directView ir) hsize
-    (Reach.directView ir).numSlots 0 #[] #[] (by omega) rfl (fun k hk => by cases hk)
+/-- The scan's bounds: every block ends at or before every later start. -/
+theorem scan_ordered (ir : PackedIrProg) (hsize : ir.numSlots < 2 ^ 32) :
+    (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1.size = (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).2.size ∧
+    ∀ i j, i < j → j < (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1.size →
+      (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).2[i]!.toNat ≤ (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1[j]!.toNat := by
+  obtain ⟨hs, hadj, hinc⟩ := directBoundsLoop_adjacent (Reach.directView ir) hsize
+    ir.numSlots 0 #[] #[] (by show 0 + ir.numSlots ≤ ir.numSlots; omega) rfl (fun k hk => by cases hk)
     (fun k hk => by cases hk) (fun k hk => by cases hk)
-  show BoundsOrdered (directBoundsLoop (Reach.directView ir) (Reach.directView ir).numSlots 0 #[] #[]).1
-    (directBoundsLoop (Reach.directView ir) (Reach.directView ir).numSlots 0 #[] #[]).2
-  generalize (directBoundsLoop (Reach.directView ir) (Reach.directView ir).numSlots 0 #[] #[]).1 = starts
-    at hadj hinc
-  generalize (directBoundsLoop (Reach.directView ir) (Reach.directView ir).numSlots 0 #[] #[]).2 = ends
-    at hadj
+  refine ⟨hs, ?_⟩
+  generalize (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1 = starts at hadj hinc
+  generalize (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).2 = ends at hadj
   have mono : ∀ d i, i + d < starts.size → starts[i]!.toNat ≤ starts[i + d]!.toNat := by
     intro d
     induction d with
@@ -899,23 +895,60 @@ theorem directBounds_ordered (ir : PackedIrProg) (cfg : CfgSummary) (hsize : ir.
   rw [show i + 1 + (j - (i + 1)) = j by omega] at this
   exact this
 
-/-- **Blocks are ordered and disjoint.** In `buildMachPlan`'s block list every block ends at or
-    before the start of every later block. -/
-theorem buildMachPlan_blocks_ordered (ir : PackedIrProg) (cfg : CfgSummary)
-    (hsize : ir.numSlots < 2 ^ 32) :
-    (buildMachPlan ir cfg).blocks.toList.Pairwise (fun a b => a.endPc.toNat ≤ b.startPc.toNat) := by
-  rw [buildMachPlan_blocks]
-  exact buildMachBlocksLoop_ordered _ _ _ (directBounds_ordered ir cfg hsize) _ _ _ _ _ _
-    List.Pairwise.nil (fun _ h => by cases h)
+theorem directBounds_eq (ir : PackedIrProg) (cfg : CfgSummary) :
+    (directBounds (Reach.directView ir) cfg).blockStart =
+      (BlockOrder.arrange cfg.rpoOrder (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1 (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).2).1 ∧
+    (directBounds (Reach.directView ir) cfg).blockEnd =
+      (BlockOrder.arrange cfg.rpoOrder (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).1 (directBoundsLoop (Reach.directView ir) ir.numSlots 0 #[] #[]).2).2 := ⟨rfl, rfl⟩
 
-theorem buildMachPlan_blocks_disjoint (ir : PackedIrProg) (cfg : CfgSummary)
+/-- **In program order every block ends at or before the start of every later block.** -/
+theorem buildMachPlan_blocks_ordered (ir : PackedIrProg) (cfg : CfgSummary) (hnat : cfg.rpoOrder = #[])
     (hsize : ir.numSlots < 2 ^ 32) {i j : Nat} (hij : i < j)
     (hj : j < (buildMachPlan ir cfg).blocks.size) :
     (buildMachPlan ir cfg).blocks[i]!.endPc.toNat ≤ (buildMachPlan ir cfg).blocks[j]!.startPc.toNat := by
-  have h := List.pairwise_iff_getElem.mp (buildMachPlan_blocks_ordered ir cfg hsize) i j
+  have H : (buildMachPlan ir cfg).blocks.toList.Pairwise (fun a b => a.endPc.toNat ≤ b.startPc.toNat) := by
+    rw [buildMachPlan_blocks]
+    refine buildMachBlocksLoop_pairwise (fun _ e s _ => e.toNat ≤ s.toNat) _ _ _ ?_ _ _ _ _ _ _ List.Pairwise.nil (fun _ h => by cases h)
+    rw [(directBounds_eq ir cfg).1, (directBounds_eq ir cfg).2, hnat, BlockOrder.arrange_empty]
+    exact (scan_ordered ir hsize).2
+  have h := List.pairwise_iff_getElem.mp H i j
     (by simpa using (show i < (buildMachPlan ir cfg).blocks.size by omega)) (by simpa using hj) hij
   rw [getElem!_pos _ i (by omega), getElem!_pos _ j hj]
   simpa using h
+
+/-- **Blocks do not overlap**, in whatever order they are laid out. -/
+theorem buildMachPlan_blocks_disjoint (ir : PackedIrProg) (cfg : CfgSummary)
+    (hsize : ir.numSlots < 2 ^ 32) {i j : Nat} (hij : i ≠ j)
+    (hi : i < (buildMachPlan ir cfg).blocks.size) (hj : j < (buildMachPlan ir cfg).blocks.size) :
+    (buildMachPlan ir cfg).blocks[i]!.endPc.toNat ≤ (buildMachPlan ir cfg).blocks[j]!.startPc.toNat ∨
+    (buildMachPlan ir cfg).blocks[j]!.endPc.toNat ≤ (buildMachPlan ir cfg).blocks[i]!.startPc.toNat := by
+  have H : (buildMachPlan ir cfg).blocks.toList.Pairwise
+      (fun a b => a.endPc.toNat ≤ b.startPc.toNat ∨ b.endPc.toNat ≤ a.startPc.toNat) := by
+    rw [buildMachPlan_blocks]
+    refine buildMachBlocksLoop_pairwise (fun s e s' e' => e.toNat ≤ s'.toNat ∨ e'.toNat ≤ s.toNat) _ _ _ ?_ _ _ _ _ _ _ List.Pairwise.nil
+      (fun _ h => by cases h)
+    obtain ⟨hs, ho⟩ := scan_ordered ir hsize
+    rw [(directBounds_eq ir cfg).1, (directBounds_eq ir cfg).2]
+    obtain ⟨n1, n2, at_, get, inj, _⟩ := BlockOrder.arrange_spec cfg.rpoOrder _ _ hs
+    intro i j hij hj
+    rw [n1] at hj
+    obtain ⟨bi, si, ei⟩ := get i (by omega)
+    obtain ⟨bj, sj, ej⟩ := get j hj
+    rw [si, ei, sj, ej]
+    rcases Nat.lt_trichotomy (at_ i) (at_ j) with h | h | h
+    · exact .inl (ho _ _ h bj)
+    · exact absurd (inj i j (by omega) hj h) (by omega)
+    · exact .inr (ho _ _ h bi)
+  have key : ∀ {i j : Nat}, i < j → j < (buildMachPlan ir cfg).blocks.size →
+      (buildMachPlan ir cfg).blocks[i]!.endPc.toNat ≤ (buildMachPlan ir cfg).blocks[j]!.startPc.toNat ∨
+      (buildMachPlan ir cfg).blocks[j]!.endPc.toNat ≤ (buildMachPlan ir cfg).blocks[i]!.startPc.toNat := fun {i j} hij hj => by
+    have h := List.pairwise_iff_getElem.mp H i j
+      (by simpa using (show i < (buildMachPlan ir cfg).blocks.size by omega)) (by simpa using hj) hij
+    rw [getElem!_pos _ i (by omega), getElem!_pos _ j hj]
+    simpa using h
+  rcases Nat.lt_or_gt_of_ne hij with h | h
+  · exact key h hj
+  · exact (key h hi).symm
 
 /-- **Block starts are pairwise distinct**: a pc label is the start of at most one block. -/
 theorem buildMachPlan_startPc_inj (ir : PackedIrProg) (cfg : CfgSummary)
@@ -930,15 +963,26 @@ theorem buildMachPlan_startPc_inj (ir : PackedIrProg) (cfg : CfgSummary)
     exact buildMachPlan_block_lt ir cfg _ (Array.getElem_mem_toList hk)
   apply Classical.byContradiction
   intro hne
-  rcases Nat.lt_or_gt_of_ne hne with h | h
-  · have h1 := buildMachPlan_blocks_disjoint ir cfg hsize h hj
-    have h2 := hlt i hi
-    rw [heq] at h2
-    omega
-  · have h1 := buildMachPlan_blocks_disjoint ir cfg hsize h hi
-    have h2 := hlt j hj
-    rw [← heq] at h2
-    omega
+  have h1 := hlt i hi
+  have h2 := hlt j hj
+  rcases buildMachPlan_blocks_disjoint ir cfg hsize hne hi hj with h | h
+  · rw [heq] at h1; omega
+  · rw [← heq] at h2; omega
+
+/-- There are no more blocks than slots. -/
+theorem buildMachPlan_blocks_le (ir : PackedIrProg) (cfg : CfgSummary) (hsize : ir.numSlots < 2 ^ 32)
+    (hlt : ∀ b ∈ (buildMachPlan ir cfg).blocks.toList, b.startPc.toNat < ir.numSlots) :
+    (buildMachPlan ir cfg).blocks.size ≤ ir.numSlots := by
+  have h := BlockOrder.length_le_of_lt ir.numSlots ((buildMachPlan ir cfg).blocks.toList.map fun b => b.startPc.toNat) ?_ fun x hx => by
+    obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hx; exact hlt b hb
+  · simpa using h
+  rw [List.nodup_iff_pairwise_ne, List.pairwise_iff_getElem]
+  intro i j hi hj hij he
+  simp only [List.length_map, Array.length_toList] at hi hj
+  simp only [List.getElem_map, Array.getElem_toList] at he
+  refine absurd (buildMachPlan_startPc_inj ir cfg hsize hi hj ?_) (by omega)
+  rw [getElem!_pos _ i hi, getElem!_pos _ j hj]
+  exact UInt32.toNat_inj.mp he
 
 /-! ## 7. The blocks the x86-64 layout iterates -/
 
@@ -1098,14 +1142,24 @@ theorem ofPlan_slicesChained (ir : PackedIrProg) (cfg : CfgSummary) (i : Nat)
   have hbs := buildMachPlan_blockSlices ir cfg _ hmem
   exact slicesChained_localBlock hbs.size_pos (hbs.slicesChained hal)
 
-/-- **The blocks the layout iterates are ordered and disjoint.** -/
-theorem ofPlan_blocks_disjoint (ir : PackedIrProg) (cfg : CfgSummary) (hsize : ir.numSlots < 2 ^ 32)
+/-- In program order, the blocks the layout iterates are ordered. -/
+theorem ofPlan_blocks_ordered (ir : PackedIrProg) (cfg : CfgSummary) (hnat : cfg.rpoOrder = #[]) (hsize : ir.numSlots < 2 ^ 32)
     {i j : Nat} (hij : i < j) (hj : j < (X64Stream.ofPlan (buildMachPlan ir cfg)).headers.size) :
     ((X64Stream.ofPlan (buildMachPlan ir cfg)).block i).endPc.toNat ≤
       ((X64Stream.ofPlan (buildMachPlan ir cfg)).block j).startPc.toNat := by
   rw [ofPlan_headers_size] at hj
   rw [ofPlan_block _ i (by omega), ofPlan_block _ j hj, localBlock_startPc, localBlock_endPc]
-  exact buildMachPlan_blocks_disjoint ir cfg hsize hij hj
+  exact buildMachPlan_blocks_ordered ir cfg hnat hsize hij hj
+
+/-- **The blocks the layout iterates do not overlap.** -/
+theorem ofPlan_blocks_disjoint (ir : PackedIrProg) (cfg : CfgSummary) (hsize : ir.numSlots < 2 ^ 32)
+    {i j : Nat} (hij : i ≠ j) (hi : i < (X64Stream.ofPlan (buildMachPlan ir cfg)).headers.size)
+    (hj : j < (X64Stream.ofPlan (buildMachPlan ir cfg)).headers.size) :
+    ((X64Stream.ofPlan (buildMachPlan ir cfg)).block i).endPc.toNat ≤ ((X64Stream.ofPlan (buildMachPlan ir cfg)).block j).startPc.toNat ∨
+    ((X64Stream.ofPlan (buildMachPlan ir cfg)).block j).endPc.toNat ≤ ((X64Stream.ofPlan (buildMachPlan ir cfg)).block i).startPc.toNat := by
+  rw [ofPlan_headers_size] at hi hj
+  rw [ofPlan_block _ i hi, ofPlan_block _ j hj, localBlock_startPc, localBlock_endPc, localBlock_startPc, localBlock_endPc]
+  exact buildMachPlan_blocks_disjoint ir cfg hsize hij hi hj
 
 theorem ofPlan_block_lt (ir : PackedIrProg) (cfg : CfgSummary) (i : Nat)
     (hi : i < (X64Stream.ofPlan (buildMachPlan ir cfg)).headers.size) :

@@ -2070,6 +2070,11 @@ def parallelBlocks (numBlocks : Nat) (startPcOf : Nat → Nat) (workers fixed : 
     (buf, ⟨tasks, ⟨ByteArray.empty, pcs, fs⟩⟩)
   ⟨s.toEmitTasks, ⟨out, s.cb.pcOffs, s.cb.fixupData⟩⟩
 
+/-- The shared bodies in the order in which the code first asked for them: blocks that run together were laid out together, and so are
+    the bodies they call. -/
+def stubList (st : EmitState) : List (SharedStub × UInt32) :=
+  st.sharedStubs.toList.mergeSort fun a b => a.2 ≤ b.2
+
 /-- As in WindowEdges.plan, widen from the right. Keep only the adjacent
     child while crossing a block boundary. -/
 def streamEdges (ir : PackedIrProg) (hs : Array X64Stream.Header) (get : Nat → MachBlock) :
@@ -2233,7 +2238,7 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     let depthFault := targets.directDepthFault
     let mut s := st
     let maxD := plan.cfg.maxCallDepth - 1
-    let stubs := s.sharedStubs
+    let stubs := stubList s
     for (key, tid) in stubs do
       s := s.markTargetHere tid
       match key with

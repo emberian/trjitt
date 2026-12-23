@@ -1436,10 +1436,10 @@ theorem UseCert.replayed {ir : PackedIrProg} {s : State} {pc : Nat} {g : WindowG
 
 /-! ## 8. The production block list, and the emitted save -/
 
-/-- **The blocks `layout` hands to `X64Xmm.plan` satisfy `PlanOk`**, given that every planned
+/-- **The blocks `layout` hands to `X64Xmm.plan` satisfy `PlanOk`** in program order, given that every planned
     block ends on an operation boundary and that the two guards of every two-guard slice use
     different window registers. -/
-theorem ofPlan_planOk (ir : PackedIrProg) (cfg : CfgSummary) (hwf : PackedIrWf ir)
+theorem ofPlan_planOk (ir : PackedIrProg) (cfg : CfgSummary) (hnat : cfg.rpoOrder = #[]) (hwf : PackedIrWf ir)
     (hsize : ir.numSlots < 2 ^ 32)
     (hal : ∀ b ∈ (buildMachPlan ir cfg).blocks.toList, Strides ir b.startPc.toNat b.endPc.toNat)
     (hg : ∀ b ∈ (buildMachPlan ir cfg).blocks.toList, ∀ sl ∈ b.slices.toList,
@@ -1447,7 +1447,7 @@ theorem ofPlan_planOk (ir : PackedIrProg) (cfg : CfgSummary) (hwf : PackedIrWf i
     PlanOk ir (X64Stream.ofPlan (buildMachPlan ir cfg)).headers.size
       (X64Stream.ofPlan (buildMachPlan ir cfg)).block := by
   have hsz := ofPlan_headers_size (buildMachPlan ir cfg)
-  refine ⟨fun i hi => ?_, fun i j hij hj => ofPlan_blocks_disjoint ir cfg hsize hij hj⟩
+  refine ⟨fun i hi => ?_, fun i j hij hj => ofPlan_blocks_ordered ir cfg hnat hsize hij hj⟩
   rw [hsz] at hi
   have hmem : (buildMachPlan ir cfg).blocks[i]! ∈ (buildMachPlan ir cfg).blocks.toList := by
     rw [getElem!_pos _ i hi]

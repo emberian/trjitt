@@ -210,7 +210,7 @@ theorem owes_shared (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState)
   unfold sharedPhase
   dsimp only
   haveI := owes_foldl (fun s (kt : SharedStub × UInt32) => sharedNext ir inp kt.1 kt.2 s)
-    (fun t kt => owes_sharedNext ir inp kt.1 kt.2 t) st.sharedStubs.toList st
+    (fun t kt => owes_sharedNext ir inp kt.1 kt.2 t) (stubList st) st
   exact owes_code _ _
 
 #trjitt_verify_axioms owes_hot

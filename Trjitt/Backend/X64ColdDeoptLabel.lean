@@ -407,9 +407,9 @@ theorem stubs_keep {i : Nat} (hB : fixedIds ir (drvInp plan) ≤ i) (hi : i < (s
   have S := stub_stages h
   have H := shared_step ir (drvInp plan)
   have X := exit_step ir (drvInp plan)
-  obtain ⟨_, zP, _, exP, faP, _⟩ := H.fold_facts (sMid ir (drvInp plan)).1.sharedStubs.toList (sMid ir (drvInp plan)).1
-  have k0 := H.fold_keep (i := i) (sMid ir (drvInp plan)).1.sharedStubs.toList (sMid ir (drvInp plan)).1 S.sStubs.1 S.mid.skip hi
-    fun b hb e => hn (.inr (.inr ⟨b.1, b.2, Std.HashMap.mem_toList_iff_getElem?_eq_some.mp hb, e⟩))
+  obtain ⟨_, zP, _, exP, faP, _⟩ := H.fold_facts (stubList (sMid ir (drvInp plan)).1) (sMid ir (drvInp plan)).1
+  have k0 := H.fold_keep (i := i) (stubList (sMid ir (drvInp plan)).1) (sMid ir (drvInp plan)).1 S.sStubs.1 S.mid.skip hi
+    fun b hb e => hn (.inr (.inr ⟨b.1, b.2, mem_stubList.mp hb, e⟩))
   have hsh : (sShared ir (drvInp plan)).targetOffs = ((sStubs ir (drvInp plan)).markTargetHere
       (drvTargets ir (drvInp plan)).directDepthFault).targetOffs := by rw [shared_eq, withCb_tasks]
   obtain ⟨_, m2, m3, _⟩ := mark_tasks (sStubs ir (drvInp plan)) (drvTargets ir (drvInp plan)).directDepthFault

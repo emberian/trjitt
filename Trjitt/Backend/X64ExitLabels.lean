@@ -27,7 +27,7 @@ variable {ir : PackedIrProg} {plan : MachPlan}
 
 /-- The state behind the shared stubs, in front of the depth pad. -/
 def sStubs (ir : PackedIrProg) (inp : X64Stream.Input) : EmitState :=
-  (sMid ir inp).1.sharedStubs.toList.foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) (sMid ir inp).1
+  (stubList (sMid ir inp).1).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) (sMid ir inp).1
 
 theorem shared_eq (ir : PackedIrProg) (inp : X64Stream.Input) : sShared ir inp =
     ((sStubs ir inp).markTargetHere (drvTargets ir inp).directDepthFault).withCb fun b =>
@@ -202,14 +202,14 @@ theorem compiled_sharedAt (h : DriverFits ir plan) {key : SharedStub} {tid : UIn
     (hk : (sMid ir (drvInp plan)).1.sharedStubs[key]? = some tid) : ∃ u, SharedAt ir plan key tid u := by
   have S := stub_stages h
   have H := shared_step ir (drvInp plan)
-  have hm := Std.HashMap.mem_toList_iff_getElem?_eq_some.mpr hk
+  have hm : (key, tid) ∈ stubList (sMid ir (drvInp plan)).1 := mem_stubList.mpr hk
   obtain ⟨l1, l2, hl⟩ := List.append_of_mem hm
-  have hd := Std.HashMap.distinct_keys_toList (m := (sMid ir (drvInp plan)).1.sharedStubs)
+  have hd := stubList_distinct (sMid ir (drvInp plan)).1
   rw [hl] at hd
   obtain ⟨_, hd2, _⟩ := List.pairwise_append.mp hd
   have hl2 : ∀ b ∈ l2, b.2.toNat ≠ tid.toNat := fun b hb x => by
     have hb' : (sMid ir (drvInp plan)).1.sharedStubs[b.1]? = some b.2 :=
-      Std.HashMap.mem_toList_iff_getElem?_eq_some.mp (by
+      mem_stubList.mp (by
         rw [hl]; exact List.mem_append_right _ (List.mem_cons_of_mem _ hb))
     rw [UInt32.toNat_inj.mp x] at hb'
     have := (List.pairwise_cons.mp hd2).1 b hb
@@ -286,7 +286,7 @@ theorem compiled_sharedAt (h : DriverFits ir plan) {key : SharedStub} {tid : UIn
       refine H.fold_keep l2 _ (by rw [← eP]; exact S.sStubs.1) ?_ h2 fun b hb x => ?_
       · rw [(H.keeps u (key, tid)).targets, markTargetHere_targets]; exact hsu
       · have hb' : (sMid ir (drvInp plan)).1.sharedStubs[b.1]? = some b.2 :=
-          Std.HashMap.mem_toList_iff_getElem?_eq_some.mp (by
+          mem_stubList.mp (by
             rw [hl]; exact List.mem_append_right _ (List.mem_cons_of_mem _ hb))
         have := (S.mid.ids.shared b.1 b.2 hb').2
         omega

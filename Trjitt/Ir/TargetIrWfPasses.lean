@@ -174,13 +174,14 @@ theorem scan_marks (p : PackedIrProg) : ∀ (n pc : Nat) (bs : BitSet) {out : Bi
             | exact BitSet.test_set_mono _ _ _ hi
             | exact cand _ _ hi
             | exact BitSet.test_set_mono _ _ _ (BitSet.test_set_mono _ _ _ hi)
-            | exact BitSet.test_set_mono _ _ _ (cand _ _ (BitSet.test_set_mono _ _ _ hi))
+            | exact BitSet.test_set_mono _ _ _ (cand _ _ hi)
         · revert hc
           generalize p.getSlot pc = op
           intro hc
           cases op <;> first
             | (cases hc; done)
-            | (dsimp only; exact BitSet.test_set_self _ _ (by simp only [BitSet.size_set, DirectEntries.markCandidate_size]; exact hsz))
+            | (dsimp only; exact BitSet.test_set_self _ _ hsz)
+            | (dsimp only; exact BitSet.test_set_self _ _ (by rw [DirectEntries.markCandidate_size]; exact hsz))
       · cases h
     obtain ⟨bs', s1, s2, s3, s4⟩ := step
     obtain ⟨r1, r2⟩ := scan_marks p n (pc + 1) bs' s1

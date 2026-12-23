@@ -295,8 +295,8 @@ private theorem directBounds_eq (p : PackedIrProg) :
 theorem runs_direct_emitted {p : PackedIrProg} {sys : SyscallHandler}
     (small : p.numSlots < 2 ^ 32) (hsys : SyscallPcWf sys)
     {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots)
-    (lead : (directView p).isLeader s.vm.pc = true) :
-    ∃ b ∈ (buildMachPlan p (buildBlockBoundsCfg p)).blocks.toList,
+    (lead : (directView p).isLeader s.vm.pc = true) (layout : CfgSummary) :
+    ∃ b ∈ (buildMachPlan p layout).blocks.toList,
       b.startPc.toNat = s.vm.pc := by
   let cfg := buildBlockBoundsCfg (directView p)
   have hm : s.vm.pc.toUInt32 ∈ cfg.blockStart :=
@@ -310,15 +310,21 @@ theorem runs_direct_emitted {p : PackedIrProg} {sys : SyscallHandler}
   obtain ⟨hl, hu, _⟩ := wf k hk'
   have hk'' : k < min cfg.blockStart.size cfg.blockEnd.size := by rw [ha, hb, Nat.min_self]; exact hk'
   have he : s.vm.pc < cfg.blockEnd[k]!.toNat := hs ▸ hl
-  have hsEq : cfg.blockStart = (directBounds (directView p) (buildBlockBoundsCfg p)).blockStart :=
+  have hsEq : cfg.blockStart = (directBoundsLoop (directView p) p.numSlots 0 #[] #[]).1 :=
     congrArg Prod.fst (directBounds_eq (directView p) p.numSlots 0 #[] #[] false false false)
-  have heEq : cfg.blockEnd = (directBounds (directView p) (buildBlockBoundsCfg p)).blockEnd :=
+  have heEq : cfg.blockEnd = (directBoundsLoop (directView p) p.numSlots 0 #[] #[]).2 :=
     congrArg Prod.snd (directBounds_eq (directView p) p.numSlots 0 #[] #[] false false false)
   change cfg.blockEnd[k]!.toNat ≤ p.numSlots at hu
-  rw [hsEq, heEq] at hk''
-  rw [hsEq] at hs
-  rw [heEq] at he hu
-  exact buildMachPlan_keeps p _ _ (runs_keep hsys run lt) lead k hk'' hs he hu
+  -- the block at position `k` of the program is somewhere in the layout
+  obtain ⟨n1, n2, at_, get, _, all⟩ := BlockOrder.arrange_spec layout.rpoOrder cfg.blockStart cfg.blockEnd (ha.trans hb.symm)
+  obtain ⟨j, hj, rfl⟩ := all k hk
+  obtain ⟨_, g1, g2⟩ := get j hj
+  rw [← g1, hsEq, heEq] at hs
+  rw [← g2, hsEq, heEq] at he hu
+  rw [hsEq, heEq] at n1 n2
+  rw [hsEq] at hj
+  exact buildMachPlan_keeps p layout _ (runs_keep hsys run lt) lead j
+    (Nat.lt_min.mpr ⟨Nat.lt_of_lt_of_eq hj n1.symm, Nat.lt_of_lt_of_eq hj n2.symm⟩) hs he hu
 
 theorem runs_emitted {p : PackedIrProg} {sys : SyscallHandler}
     (small : p.numSlots < 2 ^ 32) (hsys : SyscallPcWf sys)
@@ -326,7 +332,7 @@ theorem runs_emitted {p : PackedIrProg} {sys : SyscallHandler}
     (lead : p.isLeader s.vm.pc = true) :
     ∃ b ∈ (buildMachPlan p (buildBlockBoundsCfg p)).blocks.toList,
       b.startPc.toNat = s.vm.pc :=
-  runs_direct_emitted small hsys run lt (directView_keeps p _ lead)
+  runs_direct_emitted small hsys run lt (directView_keeps p _ lead) _
 
 #trjitt_verify_axioms runs_direct_emitted
 

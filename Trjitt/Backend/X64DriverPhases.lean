@@ -171,7 +171,7 @@ def sharedNext (key : SharedStub) (tid : UInt32) (s : EmitState) : EmitState :=
       emitRet (emitX64RsbCallSeq ir.version inp.info.cfg b callee)
 
 def sharedPhase (st : EmitState) : EmitState :=
-  let s := st.sharedStubs.toList.foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) st
+  let s := (stubList st).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) st
   (s.markTargetHere (drvTargets ir inp).directDepthFault).withCb fun b =>
     let b := emitAlu64ri32 b .add rsp 8
     let b := emitMov32ri b rax ExitCode.callDepthExceeded.toUInt32
@@ -499,8 +499,8 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
     subst hinp
     change Id.run _ = _
     simp only [Id.run_bind, Id.run_pure]
-    rw [forIn_hashMap_foldl
-      (fun s kt => sharedNext ir ⟨plan, headers, callx, getBlock⟩ kt.1 kt.2 s) stubs _ ?_ s1]
+    rw [forIn_list_foldl
+      (fun s kt => sharedNext ir ⟨plan, headers, callx, getBlock⟩ kt.1 kt.2 s) _ ?_ stubs s1]
     · rfl
     rintro ⟨key, tid⟩ s
     cases key <;> rfl

@@ -308,6 +308,24 @@ structure CanonicalPlanWf (S : PackedSemantics) (ir : PackedIrProg) (plan : Mach
                    ∃ b ∈ plan.blocks.toList, b.startPc.toNat = s.vm.pc
   canonical_eq : ∃ cfg : CfgSummary, CallFlagsWf ir cfg ∧ plan = buildMachPlan ir cfg
 
+/-- **A plan in some order of the blocks**: `buildMachPlan` for the program's own call flags, with any layout hint in `rpoOrder`. The blocks,
+    their charges and their checks are those of the canonical plan. -/
+structure LaidPlanWf (S : PackedSemantics) (ir : PackedIrProg) (plan : MachPlan) : Prop
+    extends MachPlanWf ir plan where
+  numSlots_lt : ir.numSlots < 2 ^ 32
+  laid_eq     : ∃ cfg : CfgSummary, CallFlagsWf ir { cfg with rpoOrder := #[] } ∧ plan = buildMachPlan ir cfg
+
+/-- The canonical plan is the one without a hint. -/
+theorem CanonicalPlanWf.laid {S : PackedSemantics} {ir : PackedIrProg} {plan : MachPlan} (h : CanonicalPlanWf S ir plan) :
+    LaidPlanWf S ir plan where
+  toMachPlanWf := h.toMachPlanWf
+  numSlots_lt := h.numSlots_lt
+  laid_eq := by
+    obtain ⟨cfg, F, e⟩ := h.canonical_eq
+    exact ⟨cfg, by have := F.rpoOrder_empty; cases cfg; cases this; exact F, e⟩
+
+instance {S : PackedSemantics} {ir : PackedIrProg} {plan : MachPlan} : Coe (CanonicalPlanWf S ir plan) (LaidPlanWf S ir plan) := ⟨CanonicalPlanWf.laid⟩
+
 /-- Canonical empty-slab guest memory layout (`stack` at `0x2_0000_0000`, `heap` at `0x3_0000_0000`,
     `input` at `0x4_0000_0000`, `rodata` at `0` / `0x1_0000_0000`). -/
 def canonicalEmptyGuestMem (ver : Version) : GuestMem where

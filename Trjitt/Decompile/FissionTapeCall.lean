@@ -289,11 +289,15 @@ structure CallOk (C : CalleeEnv) (S : Std.HashSet Stand) (iv : Array UInt64) (sm
     (C.spec.ins[i]!.1, C.spec.ins[i]!.2.1) = C.spec.outs[j]! ∨ cellsApart C (C.spec.ins[i]!.1, C.spec.ins[i]!.2.1) C.spec.outs[j]! = true
   known : ∀ i v, C.ins.getD i (.v 0) = .k v → iv.getD i 0 = v
 
-/-- Frame `k` of the re-run and its counterpart in the program. -/
-structure FrameOk (S : Std.HashSet Stand) (k : Nat) (f g : CallFrame) : Prop where
+/-- A frame of the re-run, its counterpart in the program, and what is known of both. -/
+structure FrameOk (q : Ret) (f g : CallFrame) : Prop where
   ret : g.returnPc = f.returnPc
-  known : ∃ a b c d e, S.contains (k, f.returnPc, Abs.back a b c d e) = true ∧ AVIs a f.savedR6 g.savedR6 ∧ AVIs b f.savedR7 g.savedR7 ∧
-    AVIs c f.savedR8 g.savedR8 ∧ AVIs d f.savedR9 g.savedR9 ∧ AVIs e f.savedR10 g.savedR10
+  pc : f.returnPc = q.pc
+  r6 : AVIs q.r6 f.savedR6 g.savedR6
+  r7 : AVIs q.r7 f.savedR7 g.savedR7
+  r8 : AVIs q.r8 f.savedR8 g.savedR8
+  r9 : AVIs q.r9 f.savedR9 g.savedR9
+  r10 : AVIs q.r10 f.savedR10 g.savedR10
 
 structure CRel (C : CalleeEnv) (S : Std.HashSet Stand) (iv : Array UInt64) (sm : VmState) (f0 : CallFrame) (A : Abs) (r : RSt) (s : VmState) : Prop where
   pc : s.pc = r.pc
@@ -305,10 +309,11 @@ structure CRel (C : CalleeEnv) (S : Std.HashSet Stand) (iv : Array UInt64) (sm :
   nframes : s.frames.size = C.depth + 1 + r.frames.size
   outer : ∀ i, i < C.depth → s.frames[i]! = sm.frames[i]!
   mine : s.frames[C.depth]! = f0
-  frames : ∀ k, k < r.frames.size → FrameOk S k r.frames[k]! s.frames[C.depth + 1 + k]!
+  calls : A.k.length = r.frames.size
+  frames : ∀ k, k < r.frames.size → FrameOk (A.k.getD (r.frames.size - 1 - k) default) r.frames[k]! s.frames[C.depth + 1 + k]!
   shape : Shaped C.F s.mem
   consts : ∀ q ∈ A.c, q.1.toNat + 8 ≤ 0x300000000 ∧ ∃ l, ownRead r.own q.1.toNat 8 = some l ∧ leWord l = q.2
-  own : ∀ n b, r.own[n]? = some b → ∃ o, n = stackVa C.F.P.p.cfg o ∧ C.own ≤ o ∧ bytesOf s.mem .stack o = b
+  own : ∀ n b, r.own[n]? = some b → ∃ o, n = stackVa C.F.P.p.cfg o ∧ C.own ≤ o ∧ bytesOf s.mem .stack o = b ∧ o < C.F.f.stack
   outn : r.out.size = C.spec.outs.size
   outs : ∀ i v, i < C.spec.outs.size → r.out[i]! = some v → ∀ g o, cellAt C C.spec.outs[i]! = some (g, o) →
     WordIs v (fun j => bytesOf s.mem g (o + j)) C.spec.outs[i]!.2.bytes.toNat
@@ -349,6 +354,7 @@ theorem CRel.set (h : CRel C S iv sm f0 A r s) (x : Reg) {a : AV} {v u : UInt64}
   outer := h.outer
   mine := h.mine
   frames := h.frames
+  calls := h.calls
   shape := h.shape
   consts := h.consts
   own := h.own
@@ -401,6 +407,112 @@ theorem ownAt_spec {va : UInt64} {w : MemWidth} {o : Nat} (h : ownAt C va w = so
     · cases h
   · cases h
 
+/-- Bytes that lie one after the other for the guest, each at a place of the stack that a store found, are one piece
+of the stack, which a load finds. -/
+theorem ownAt_of (hF : FOk C.F) {va : UInt64} {w : MemWidth} (h : ∀ i, i < w.bytes.toNat → ∃ o, va.toNat + i = stackVa C.F.P.p.cfg o ∧ C.own ≤ o ∧ o < C.F.f.stack) :
+    (ownAt C va w).isSome = true := by
+  have hw := (width_pos w).1
+  have hcfg := cfg_eq hF
+  have hst : C.F.cx.stack = ⟨0x200000000, C.F.f.stack⟩ := by rw [hF.cx]; rfl
+  obtain ⟨o0, e0, l0, s0⟩ := h 0 hw
+  rw [Nat.add_zero] at e0
+  -- where byte `i` is
+  have each : ∀ i, i < w.bytes.toNat → va.toNat + i = stackVa C.F.P.p.cfg (o0 + i) ∧ o0 + i < C.F.f.stack ∧
+      (C.F.P.p.cfg.enableStackFrameGaps = true → 0 < C.F.P.p.cfg.stackFrameSize → o0 % C.F.P.p.cfg.stackFrameSize + i < C.F.P.p.cfg.stackFrameSize) := by
+    intro i
+    induction i with
+    | zero =>
+      intro _
+      exact ⟨by rw [Nat.add_zero, Nat.add_zero]; exact e0, s0, fun _ hf => by rw [Nat.add_zero]; exact Nat.mod_lt _ hf⟩
+    | succ i ih =>
+      intro hi
+      obtain ⟨a1, a2, a3⟩ := ih (by omega)
+      obtain ⟨o, b1, -, b3⟩ := h (i + 1) hi
+      by_cases hg : C.F.P.p.cfg.enableStackFrameGaps = true ∧ 0 < C.F.P.p.cfg.stackFrameSize
+      · have a3 := a3 hg.1 hg.2
+        obtain ⟨hg1, hf⟩ := hg
+        unfold stackVa at a1 b1 e0 ⊢
+        simp only [hg1, if_true] at a1 b1 e0 ⊢
+        generalize C.F.P.p.cfg.stackFrameSize = f at *
+        have q0 := Nat.div_add_mod o0 f
+        have m1 := Nat.mod_lt o hf
+        have q1 := Nat.div_add_mod o f
+        have hin : o0 % f + (i + 1) < f := by
+          rcases Nat.lt_or_ge (o0 % f + (i + 1)) f with g | g
+          · exact g
+          · exfalso
+            have e : o / f * 2 * f + o % f = (o0 / f * 2 + 1) * f := by rw [Nat.add_mul, Nat.one_mul]; omega
+            have d := congrArg (· / f) e
+            simp only [Nat.mul_div_cancel _ hf] at d
+            rw [Nat.mul_comm, Nat.mul_add_div hf, Nat.div_eq_of_lt m1] at d
+            omega
+        have dv : (o0 + (i + 1)) / f = o0 / f := by
+          rw [← q0, Nat.add_assoc, Nat.mul_add_div hf, Nat.div_eq_of_lt hin, Nat.mul_add_div hf, Nat.div_eq_of_lt (Nat.mod_lt o0 hf)]
+        have md : (o0 + (i + 1)) % f = o0 % f + (i + 1) := by
+          have := Nat.div_add_mod (o0 + (i + 1)) f
+          rw [dv] at this
+          omega
+        have eo : va.toNat + (i + 1) = 0x200000000 + ((o0 + (i + 1)) / f * 2 * f + (o0 + (i + 1)) % f) := by rw [dv, md]; omega
+        refine ⟨eo, ?_, fun _ _ => hin⟩
+        have : o = o0 + (i + 1) := stackVa_inj (cfg := { textVaddr := 0, maxCallDepth := 0, stackFrameSize := f, enableStackFrameGaps := true }) (by
+          unfold stackVa; simp only [if_true]; omega)
+        omega
+      · have lin : ∀ x, stackVa C.F.P.p.cfg x = 0x200000000 + x := fun x => by
+          unfold stackVa
+          split
+          · rename_i g1
+            have : C.F.P.p.cfg.stackFrameSize = 0 := Nat.eq_zero_of_not_pos fun q => hg ⟨g1, q⟩
+            rw [this]; simp
+          · rfl
+        rw [lin] at a1 b1 ⊢
+        exact ⟨by omega, by omega, fun g1 g2 => absurd ⟨g1, g2⟩ hg⟩
+  obtain ⟨z1, z2, z3⟩ := each (w.bytes.toNat - 1) (by omega)
+  have hva : (0x200000000 : UInt64).toNat ≤ va.toNat := by
+    rw [e0]; unfold stackVa; show 0x200000000 ≤ _; exact Nat.le_add_right _ _
+  have hge : va ≥ 0x200000000 := UInt64.le_iff_toNat_le.mpr hva
+  have hsub : (va - 0x200000000).toNat = va.toNat - 0x200000000 := UInt64.toNat_sub_of_le _ _ hge
+  have hfit : o0 + w.bytes.toNat ≤ C.F.f.stack := by omega
+  have both : Sym.loadRegion C.F.cx va w.bytes = some (.stack, o0) ∧ Sym.storeRegion C.F.cx va w.bytes = some (.stack, o0) := by
+    unfold Sym.loadRegion Sym.storeRegion Sym.readRegion Sym.writeRegion
+    rw [hcfg, hst]
+    by_cases hg : C.F.P.p.cfg.enableStackFrameGaps = true
+    · have hoff : Shape.offsetOfGapped ⟨0x200000000, C.F.f.stack⟩ C.F.P.p.cfg.stackFrameSize va w.bytes = some o0 := by
+        unfold Shape.offsetOfGapped
+        by_cases hf : C.F.P.p.cfg.stackFrameSize = 0
+        · rw [if_pos (by simp [hf])]
+          unfold Shape.offsetOf
+          dsimp only
+          rw [if_pos hge, hsub]
+          have : va.toNat - 0x200000000 = o0 := by rw [e0]; unfold stackVa; rw [hf]; simp
+          rw [this, if_pos hfit]
+        · have hf' : 0 < C.F.P.p.cfg.stackFrameSize := Nat.pos_of_ne_zero hf
+          have z3 := z3 hg hf'
+          rw [if_neg (by simp [hf])]
+          dsimp only
+          rw [if_pos hge, hsub]
+          have e1 : va.toNat - 0x200000000 = C.F.P.p.cfg.stackFrameSize * (o0 / C.F.P.p.cfg.stackFrameSize * 2) + o0 % C.F.P.p.cfg.stackFrameSize := by
+            rw [e0]; unfold stackVa; rw [if_pos hg, Nat.mul_comm (o0 / _ * 2)]; omega
+          have m0 := Nat.mod_lt o0 hf'
+          rw [e1, Nat.mul_add_div hf', Nat.div_eq_of_lt m0, Nat.add_zero, Nat.mul_add_mod, Nat.mod_mod]
+          rw [if_neg (by simp; omega), Nat.mul_div_cancel _ (by decide : 0 < 2), Nat.mul_comm, Nat.div_add_mod, if_pos hfit]
+      simp only [hg, Bool.not_true, Bool.false_eq_true, if_false, hoff, and_self]
+    · have hg' : C.F.P.p.cfg.enableStackFrameGaps = false := by simpa using hg
+      have hoff : Shape.sliceOffset ⟨0x200000000, C.F.f.stack⟩ C.F.P.p.cfg va w.bytes = some o0 := by
+        unfold Shape.sliceOffset
+        rw [hg']
+        simp only [Bool.false_and, Bool.false_eq_true, if_false]
+        unfold Shape.offsetOf
+        dsimp only
+        rw [if_pos hge, hsub]
+        have : va.toNat - 0x200000000 = o0 := by rw [e0]; unfold stackVa; rw [hg']; simp
+        rw [this, if_pos hfit]
+      simp only [hg', Bool.not_false, if_true, hoff, and_self]
+  unfold ownAt
+  rw [both.1, both.2]
+  dsimp only
+  rw [if_pos ⟨rfl, l0, List.all_eq_true.mpr fun i hi => by simpa using (each i (List.mem_range.mp hi)).1⟩]
+  rfl
+
 theorem lookup_mem' {l : List (UInt64 × UInt64)} {a v : UInt64} (h : l.lookup a = some v) : (a, v) ∈ l := by
   induction l with
   | nil => cases h
@@ -443,7 +555,7 @@ theorem CRel.load (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va :
           rw [leWord_is hw8 g1 i hi]
           split
           · rename_i hiw
-            obtain ⟨o', e1, -, e3⟩ := h.own _ _ (g2 i hiw)
+            obtain ⟨o', e1, -, e3, -⟩ := h.own _ _ (g2 i hiw)
             rw [h4 i hiw] at e1
             rw [← stackVa_inj e1] at e3
             exact e3.symm
@@ -551,6 +663,58 @@ theorem CRel.load (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va :
           rfl
         · cases hv
 
+/-- A load the re-run answers at an address that is not known, the program answers the same. -/
+theorem CRel.loadAny (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va : UInt64} {w : MemWidth} {v : UInt64}
+    (hv : rload C.F.P C.spec iv r va w = some v) : s.mem.loadWithCfg C.F.P.p.cfg w va = some v := by
+  have h' : CRel C S iv sm f0 A r s := h
+  have hs : ∃ a, absLoad C A va w = some (some a) := by
+    unfold absLoad
+    have hv0 := hv
+    unfold rload at hv0
+    cases hp : ownPlace C.F.P C.spec va w with
+    | none => rw [hp] at hv0; cases hv0
+    | some b =>
+      rw [hp] at hv0
+      cases b with
+      | true =>
+        dsimp only at hv0 ⊢
+        rw [Option.map_eq_some_iff] at hv0
+        obtain ⟨l, hl, -⟩ := hv0
+        obtain ⟨-, g2⟩ := ownRead_spec _ _ _ hl
+        rw [if_pos (ownAt_of hC.fok fun i hi => by obtain ⟨o, e1, e2, -, e4⟩ := h.own _ _ (g2 i hi); exact ⟨o, e1, e2, e4⟩)]
+        exact ⟨_, rfl⟩
+      | false =>
+        dsimp only at hv0 ⊢
+        split
+        · rename_i hc
+          rw [if_pos hc.1, hc.2] at hv0
+          dsimp only at hv0
+          rw [Option.map_eq_some_iff] at hv0
+          obtain ⟨j, hj, -⟩ := hv0
+          rw [hj]
+          exact ⟨_, rfl⟩
+        · exact ⟨_, rfl⟩
+  obtain ⟨a, ha⟩ := hs
+  obtain ⟨u, k1, k2⟩ := h.load hC ha hv
+  rw [k1]
+  cases a with
+  | undef => exact absurd ha (by
+      unfold absLoad
+      split
+      · simp
+      · split
+        · split
+          · split <;> simp
+          · simp
+        · simp
+      · split
+        · split
+          · simp
+          · split <;> simp
+        · simp)
+  | defd => rw [show u = v from k2]
+  | const x => rw [k2.1, k2.2]
+
 theorem overlaps_false {va vb : UInt64} {n : Nat} (h : overlaps va n vb = false) : vb.toNat + 8 ≤ va.toNat ∨ va.toNat + n ≤ vb.toNat := by
   unfold overlaps at h
   simp only [decide_eq_false_iff_not] at h
@@ -573,11 +737,11 @@ theorem CRel.storeOut (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {
     rwa [q2] at this
   exact {
     pc := rfl, rn := h.rn, sn := h.sn, an := h.an, regs := h.regs, stand := hs, nframes := h.nframes, outer := h.outer
-    mine := h.mine, frames := h.frames, shape := e2, consts := h.consts
+    mine := h.mine, frames := h.frames, calls := h.calls, shape := e2, consts := h.consts
     outn := by simp [RSt.go, h.outn]
     own := fun n b hb => by
-      obtain ⟨o', k1, k2, k3⟩ := h.own n b hb
-      refine ⟨o', k1, k2, ?_⟩
+      obtain ⟨o', k1, k2, k3, k4⟩ := h.own n b hb
+      refine ⟨o', k1, k2, ?_, k4⟩
       show bytesOf m' _ _ = _
       rw [e3, if_neg]
       · exact k3
@@ -646,7 +810,8 @@ theorem CRel.store (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va 
   have hw := width_pos w
   have stored : ∀ {g o}, Sym.storeRegion C.F.cx va w.bytes = some (g, o) →
       ∃ m', s.mem.storeWithCfg C.F.P.p.cfg w va u = some m' ∧ Shaped C.F m' ∧
-        ∀ g' j, bytesOf m' g' j = if g' = g ∧ o ≤ j ∧ j < o + w.bytes.toNat then byteOf u (j - o) else bytesOf s.mem g' j := fun {g o} hl => by
+        (∀ g' j, bytesOf m' g' j = if g' = g ∧ o ≤ j ∧ j < o + w.bytes.toNat then byteOf u (j - o) else bytesOf s.mem g' j) ∧
+        o + w.bytes.toNat ≤ Rgn.size C.F g := fun {g o} hl => by
     obtain ⟨hro, hst, hfit⟩ := Sym.store_dispatch hG (v := u) hl
     rw [cfg_eq hC.fok] at hst
     rw [shape_size hC.fok] at hfit
@@ -658,7 +823,7 @@ theorem CRel.store (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va 
       | input => exact h.shape.inputN
       | rodata => exact absurd rfl hro
       | ext i => exact absurd rfl (hne i)
-    refine ⟨_, hst, h.shape.set hne hro (by simp [writeBytesLE_size]), fun g' j => ?_⟩
+    refine ⟨_, hst, h.shape.set hne hro (by simp [writeBytesLE_size]), fun g' j => ?_, hfit⟩
     rw [bytesOf_set hne hro]
     by_cases e : g' = g
     · subst e
@@ -683,12 +848,12 @@ theorem CRel.store (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va 
         obtain ⟨ho, hva⟩ := hc
         obtain ⟨o, ho⟩ := Option.isSome_iff_exists.mp ho
         obtain ⟨-, h2, h3, h4⟩ := ownAt_spec ho
-        obtain ⟨m', e1, e2, e3⟩ := stored h2
+        obtain ⟨m', e1, e2, e3, e4⟩ := stored h2
         cases ha
         refine ⟨m', e1, ?_⟩
         exact {
           pc := rfl, rn := h.rn, sn := h.sn, an := h.an, regs := h.regs, stand := hs, nframes := h.nframes, outer := h.outer
-          mine := h.mine, frames := h.frames, shape := e2, outn := h.outn
+          mine := h.mine, frames := h.frames, calls := h.calls, shape := e2, outn := h.outn
           consts := by
             have old : ∀ q ∈ A.c.filter (fun q => !overlaps va w.bytes.toNat q.1), q.1.toNat + 8 ≤ 0x300000000 ∧
                 ∃ l, ownRead (ownWrite r.own va.toNat u w.bytes.toNat) q.1.toNat 8 = some l ∧ leWord l = q.2 := fun q hq => by
@@ -705,13 +870,15 @@ theorem CRel.store (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va 
             simp only at hq
             split at hq
             · rename_i x _
-              rcases List.mem_cons.mp hq with rfl | hq
-              · obtain ⟨l', k1, k2, k3⟩ := ownRead_of (own := ownWrite r.own va.toNat u 8) 8 va.toNat (byteOf u) fun i hi => by
-                  rw [ownWrite_get, if_pos (by omega)]; congr 2; omega
-                refine ⟨hva, l', k1, ?_⟩
-                have hx : u = x := hvu.2
-                rw [← hx]
-                exact word_ext fun i hi => by rw [leWord_is (Nat.le_refl 8) k2 i hi, if_pos hi]; exact k3 i hi
+              split at hq
+              · rcases List.mem_cons.mp hq with rfl | hq
+                · obtain ⟨l', k1, k2, k3⟩ := ownRead_of (own := ownWrite r.own va.toNat u 8) 8 va.toNat (byteOf u) fun i hi => by
+                    rw [ownWrite_get, if_pos (by omega)]; congr 2; omega
+                  refine ⟨hva, l', k1, ?_⟩
+                  have hx : u = x := hvu.2
+                  rw [← hx]
+                  exact word_ext fun i hi => by rw [leWord_is (Nat.le_refl 8) k2 i hi, if_pos hi]; exact k3 i hi
+                · exact old q hq
               · exact old q hq
             · exact old q hq
           own := fun n b hb => by
@@ -721,14 +888,15 @@ theorem CRel.store (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va 
             · rename_i hn
               cases hb
               have := h4 (n - va.toNat) (by omega)
-              refine ⟨o + (n - va.toNat), by omega, by omega, ?_⟩
+              have e4 : o + w.bytes.toNat ≤ C.F.f.stack := e4
+              refine ⟨o + (n - va.toNat), by omega, by omega, ?_, by omega⟩
               show bytesOf m' _ _ = _
               rw [e3, if_pos ⟨rfl, by omega, by omega⟩]
               congr 1
               omega
             · rename_i hn
-              obtain ⟨o', k1, k2, k3⟩ := h.own n b hb
-              refine ⟨o', k1, k2, ?_⟩
+              obtain ⟨o', k1, k2, k3, k4⟩ := h.own n b hb
+              refine ⟨o', k1, k2, ?_, k4⟩
               show bytesOf m' _ _ = _
               rw [e3, if_neg]
               · exact k3
@@ -767,7 +935,7 @@ theorem CRel.store (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va 
         obtain ⟨q1, q2⟩ := cellIdx_spec hi
         obtain ⟨g, o, g1, -, g3, g4⟩ := hC.outs i q1
         rw [q2] at g3 g4
-        obtain ⟨m', e1, e2, e3⟩ := stored g3
+        obtain ⟨m', e1, e2, e3, e4⟩ := stored g3
         refine ⟨m', e1, h.storeOut hC q1 (by rw [q2]) g1 g4 e2 e3 (fun j hj => ?_) hs⟩
         rw [readM_is _ _ _ j hj]
         simp only [Nat.zero_add]
@@ -886,10 +1054,9 @@ theorem CRel.call (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys 
       · rename_i hd
         cases hl
         have s1 := hS _ List.mem_cons_self
-        have s2 := hS _ (List.mem_cons_of_mem _ List.mem_cons_self)
         have R : ∀ x : Reg, x.toNat < 11 → AVIs (A.reg x) (r.reg x) (s.getReg x) := fun x _ => h.reg x
         let bump := callFrameBump C.F.P.p.version C.F.P.p.cfg
-        refine ⟨A.enter (f + bump), { s with
+        refine ⟨A.enter (f + bump) (r.pc + 1), { s with
           cu := s.cu - 1, regs := s.regs.set! 10 (s.getReg 10 + bump), pc := tgt
           frames := s.frames.push ⟨s.getReg 6, s.getReg 7, s.getReg 8, s.getReg 9, s.getReg 10, s.pc + 1⟩ }, ?_, ?_, rfl⟩
         · rw [stepInsn, if_neg hpos, if_neg (Nat.not_le.mpr hlt), hi]
@@ -904,7 +1071,7 @@ theorem CRel.call (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys 
             sn := by simp [h.sn]
             an := rfl
             regs := fun i hi' => by
-              show AVIs ((Abs.enter A (f + bump)).r.getD i .undef) (r.regs.set! 10 (r.reg 10 + bump))[i]! (s.regs.set! 10 (s.getReg 10 + bump))[i]!
+              show AVIs ((Abs.enter A (f + bump) (r.pc + 1)).r.getD i .undef) (r.regs.set! 10 (r.reg 10 + bump))[i]! (s.regs.set! 10 (s.getReg 10 + bump))[i]!
               rw [set!_get! _ _ _ _ (by rw [h.rn]; exact hi'), set!_get! _ _ _ _ (by rw [h.sn]; exact hi')]
               rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10) with
                 rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
@@ -932,15 +1099,16 @@ theorem CRel.call (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys 
               show (s.frames.push _)[C.depth]! = _
               rw [Sym.push_get!, if_pos (by rw [h.nframes]; omega)]
               exact h.mine
+            calls := by show (_ :: A.k).length = (r.frames.push _).size; simp [h.calls]
             frames := fun k hk => by
-              show FrameOk S k (r.frames.push _)[k]! (s.frames.push _)[C.depth + 1 + k]!
               have hk : k < r.frames.size + 1 := by simpa using hk
-              rw [Sym.push_get!, Sym.push_get!, h.nframes]
+              show FrameOk ((_ :: A.k).getD ((r.frames.push _).size - 1 - k) default) (r.frames.push _)[k]! (s.frames.push _)[C.depth + 1 + k]!
+              rw [Sym.push_get!, Sym.push_get!, h.nframes, Array.size_push]
               by_cases e : k < r.frames.size
-              · rw [if_pos e, if_pos (by omega)]; exact h.frames k e
+              · rw [if_pos e, if_pos (by omega), show r.frames.size + 1 - 1 - k = (r.frames.size - 1 - k) + 1 by omega, List.getD_cons_succ]; exact h.frames k e
               · obtain rfl : k = r.frames.size := by omega
-                rw [if_neg (by omega), if_pos rfl, if_neg (by omega), if_pos (by omega)]
-                exact ⟨by rw [h.pc], _, _, _, _, _, s2, h.reg 6, h.reg 7, h.reg 8, h.reg 9, h.reg 10⟩
+                rw [if_neg (by omega), if_pos rfl, if_neg (by omega), if_pos (by omega), show r.frames.size + 1 - 1 - r.frames.size = 0 by omega, List.getD_cons_zero]
+                exact ⟨by rw [h.pc], rfl, h.reg 6, h.reg 7, h.reg 8, h.reg 9, h.reg 10⟩
             shape := h.shape, consts := h.consts, own := h.own, outn := h.outn, outs := h.outs, same := h.same }
       · cases hl
     · cases hl
@@ -959,21 +1127,33 @@ theorem retRegs_vals {α : Type} [Inhabited α] (rs : Array α) (a b c d e : α)
 
 theorem CRel.ret (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys : SyscallHandler} (hpos : ¬ s.cu ≤ 0) {r' : RSt}
     (hlt : s.pc < C.F.P.p.numSlots) (hi : C.F.P.p.insns[s.pc]! = some .exit) (hx : rexec C.F.P C.spec iv r .exit = some (.inl r')) 
-    (h0 : A.reg 0 ≠ .undef) :
+    {l : List Stand} (hl : succsOf C r.frames.size r.pc A .exit = some l) (hS : ∀ q ∈ l, S.contains q = true) :
     ∃ A' s', stepInsn C.F.P.p sys s = .cont s' ∧ CRel C S iv sm f0 A' r' s' ∧ s'.cu = s.cu - 1 := by
   simp only [rexec] at hx
   split at hx
   · rename_i hf
     cases hx
     have hfr := h.frames (r.frames.size - 1) (by omega)
+    rw [show r.frames.size - 1 - (r.frames.size - 1) = 0 by omega] at hfr
+    have hcalls := h.calls
+    have hfs := h.frames
+    simp only [succsOf] at hl
+    generalize hak : A.k = ak at hfr hcalls hfs hl
+    cases ak with
+    | nil => simp only [List.length_nil] at hcalls; omega
+    | cons q ks =>
+    rw [List.getD_cons_zero] at hfr
+    simp only [Option.some.injEq] at hl
+    subst hl
+    have hst := hS _ List.mem_cons_self
     have b1 : r.frames.back! = r.frames[r.frames.size - 1]! := by simp [Array.back!]
     have b2 : s.frames.back! = s.frames[C.depth + 1 + (r.frames.size - 1)]! := by
       simp only [Array.back!, h.nframes]; congr 1; omega
     rw [← b1, ← b2] at hfr
     generalize hf1 : r.frames.back! = f at hfr
     generalize hg1 : s.frames.back! = g at hfr
-    obtain ⟨k1, a, b, c, d, e, k2, k3, k4, k5, k6, k7⟩ := hfr
-    refine ⟨Abs.back a b c d e, _, exit_step ⟨hlt, hi⟩ (by rw [h.nframes]; omega) hpos g hg1, ?_, rfl⟩
+    obtain ⟨k1, k2, k3, k4, k5, k6, k7⟩ := hfr
+    refine ⟨A.back q ks, _, exit_step ⟨hlt, hi⟩ (by rw [h.nframes]; omega) hpos g hg1, ?_, rfl⟩
     exact {
       pc := k1
       rn := by simp [retRegs, h.rn]
@@ -984,12 +1164,12 @@ theorem CRel.ret (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys :
         rw [retRegs_get _ _ _ _ _ _ h.rn hi', retRegs_get _ _ _ _ _ _ h.sn hi']
         rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10) with
           rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-        · exact (h.reg 0).eq h0
-        · trivial
-        · trivial
-        · trivial
-        · trivial
-        · trivial
+        · exact h.reg 0
+        · exact h.reg 1
+        · exact h.reg 2
+        · exact h.reg 3
+        · exact h.reg 4
+        · exact h.reg 5
         · exact k3
         · exact k4
         · exact k5
@@ -997,8 +1177,8 @@ theorem CRel.ret (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys :
         · exact k7
       stand := by
         show S.contains ((r.frames.pop).size, f.returnPc, _) = true
-        rw [Array.size_pop]
-        exact k2
+        rw [Array.size_pop, k2]
+        exact hst
       nframes := by simp [h.nframes]; omega
       outer := fun i hi' => by
         show (s.frames.pop)[i]! = _
@@ -1008,13 +1188,16 @@ theorem CRel.ret (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys :
         show (s.frames.pop)[C.depth]! = _
         rw [Sym.pop_get! _ _ (by rw [h.nframes]; omega)]
         exact h.mine
+      calls := by show ks.length = (r.frames.pop).size; rw [Array.size_pop]; simp only [List.length_cons] at hcalls; omega
       frames := fun k hk => by
-        show FrameOk S k (r.frames.pop)[k]! (s.frames.pop)[C.depth + 1 + k]!
         have hk : k < r.frames.size - 1 := by simpa using hk
+        show FrameOk (ks.getD ((r.frames.pop).size - 1 - k) default) (r.frames.pop)[k]! (s.frames.pop)[C.depth + 1 + k]!
         rw [Sym.pop_get! _ _ hk, Sym.pop_get! _ _ (by rw [h.nframes]; omega)]
-        exact h.frames k (by omega)
+        have := hfs k (by omega)
+        rw [Array.size_pop]
+        rwa [show r.frames.size - 1 - k = (r.frames.size - 1 - 1 - k) + 1 by omega, List.getD_cons_succ] at this
       shape := h.shape
-      consts := fun q hq => by cases hq
+      consts := fun e he => h.consts e (List.mem_filter.mp he).1
       own := h.own, outn := h.outn, outs := h.outs, same := h.same }
   · split at hx <;> cases hx
 
@@ -1183,6 +1366,18 @@ theorem CRel.step (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys 
         rw [k1]
         rw [← h.pc]
         rfl
+    · rename_i hb
+      rw [hb] at hd
+      have e2 : s.getReg x = r.reg x := hd
+      simp only [Option.some.injEq] at hl
+      subst hl
+      refine ⟨_, _, ?_, h.set d (show AVIs .defd v v from rfl) (hS _ (by simp)), rfl⟩
+      rw [stepInsn, if_neg hpos, if_neg (Nat.not_le.mpr hlt'), hi']
+      simp only [gr, e2]
+      change (match s.mem.loadWithCfg C.F.P.p.cfg w (r.reg x + offU off) with | none => _ | some v => _) = _
+      rw [h.loadAny hC hv]
+      rw [← h.pc]
+      rfl
     · cases hl
   | stx w d x off =>
     refine stCase w d off (A.reg x) _ _ (h.reg x) hl hx fun m' hm => ?_
@@ -1232,9 +1427,7 @@ theorem CRel.step (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys 
     rfl
   | callImm tgt => exact h.call hC hpos hlt' hi' hx hl hS hn hn'
   | exit =>
-    refine h.ret hC hpos hlt' hi' hx fun e => ?_
-    simp only [succsOf, e, if_true] at hl
-    cases hl
+    exact h.ret hC hpos hlt' hi' hx hl hS
   | callSyscall _ => cases hx
   | callReg _ => cases hx
 
@@ -1318,7 +1511,7 @@ theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs}
     {k : Nat} {t : RSt} (hr : rrun C.F.P C.spec iv replayLimit 0 r = some (k, t)) (hcu : (k : Int) ≤ s.cu.toInt) :
     ∃ s', (∀ n, runFuel C.F.P.p sys (k + n) s = runFuel C.F.P.p sys n s') ∧ s'.cu.toInt = s.cu.toInt - k ∧
       s'.pc = f0.returnPc ∧ s'.frames.size = C.depth ∧ (∀ i, i < C.depth → s'.frames[i]! = sm.frames[i]!) ∧
-      s'.regs.size = 11 ∧ s'.regs[0]! = t.regs[0]! ∧ s'.regs[6]! = f0.savedR6 ∧ s'.regs[7]! = f0.savedR7 ∧ s'.regs[8]! = f0.savedR8 ∧
+      s'.regs.size = 11 ∧ (C.quiet = false → s'.regs[0]! = t.regs[0]!) ∧ s'.regs[6]! = f0.savedR6 ∧ s'.regs[7]! = f0.savedR7 ∧ s'.regs[8]! = f0.savedR8 ∧
       s'.regs[9]! = f0.savedR9 ∧ s'.regs[10]! = f0.savedR10 ∧ Shaped C.F s'.mem ∧ t.out.size = C.spec.outs.size ∧
       (∀ i, i < C.spec.outs.size → ∃ v, t.out[i]! = some v ∧ ∀ g o, cellAt C C.spec.outs[i]! = some (g, o) →
         WordIs v (fun j => bytesOf s'.mem g (o + j)) C.spec.outs[i]!.2.bytes.toNat) ∧
@@ -1336,23 +1529,23 @@ theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs}
       split at hx
       · rename_i hall
         have hf0 : t.frames.size = 0 := by omega
-        have h0 : A'.reg 0 ≠ .undef := fun e => by
+        have h0 : C.quiet = false → A'.reg 0 ≠ .undef := fun hq e => by
           obtain ⟨l, hl, -⟩ := hC.closed _ _ _ g2.stand
           unfold succs at hl
           rw [if_neg (by omega)] at hl
-          simp only [hi, succsOf, e, if_true] at hl
+          have hk : A'.k = [] := List.eq_nil_of_length_eq_zero (by rw [g2.calls, hf0])
+          simp only [hi, succsOf, hk, e, hq, if_true, and_self] at hl
           cases hl
         have hsz : s1.frames.size = C.depth + 1 := by rw [g2.nframes, hf0]
         have hback : s1.frames.back! = f0 := by
           have : s1.frames.back! = s1.frames[C.depth]! := by simp [Array.back!, hsz]
           rw [this]; exact g2.mine
         have hstep := exit_step (F := C.F) (sys := sys) ⟨by rw [g2.pc]; exact hlt, by rw [g2.pc]; exact hi⟩ (by omega) hpos f0 hback
-        have h0' : A'.r.getD 0 .undef ≠ .undef := h0
-        have e0 := (g2.regs 0 (by omega)).eq h0'
+        have e0 := fun hq => (g2.regs 0 (by omega)).eq (h0 hq)
         obtain ⟨v0, v6, v7, v8, v9, v10⟩ := retRegs_vals s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10 g2.sn
         have vs : (retRegs s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10).size = 11 := by simp [retRegs, g2.sn]
         generalize retRegs s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10 = R at hstep v0 v6 v7 v8 v9 v10 vs
-        refine ⟨{ s1 with cu := s1.cu - 1, frames := s1.frames.pop, pc := f0.returnPc, regs := R }, fun n => ?_, ?_, rfl, by show (s1.frames.pop).size = _; rw [Array.size_pop, hsz]; rfl, fun i hi' => ?_, vs, v0.trans e0, v6, v7, v8, v9, v10, g2.shape, g2.outn, fun i hi' => ?_, fun g j => ?_⟩
+        refine ⟨{ s1 with cu := s1.cu - 1, frames := s1.frames.pop, pc := f0.returnPc, regs := R }, fun n => ?_, ?_, rfl, by show (s1.frames.pop).size = _; rw [Array.size_pop, hsz]; rfl, fun i hi' => ?_, vs, fun hq => v0.trans (e0 hq), v6, v7, v8, v9, v10, g2.shape, g2.outn, fun i hi' => ?_, fun g j => ?_⟩
         · rw [g1 n, Nat.add_comm, runFuel, hstep]
         · show (s1.cu - 1).toInt = _
           rw [Sym.cu_pred hpos, g3]; omega

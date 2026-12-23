@@ -254,7 +254,9 @@ theorem step_grows (hg : Grows F E) : Spec E (step F τ) fun n => charge E τ �
         unfold applyCall
         dsimp only
         split
-        · refine Spec.guard fun _ => Spec.bind (putOuts_keeps _ _ _ _) fun τ1 h1 => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.pure ?_
+        · split
+          case h_2 => exact Spec.fail
+          refine Spec.bind (putOuts_keeps _ _ _ _) fun τ1 h1 => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.pure ?_
           have h2 := h1.charge (E := E)
           simp only [charge, List.map_cons, List.sum_cons] at h2 ⊢
           omega
@@ -518,13 +520,13 @@ theorem clear6 (a : Array (Option Atom)) (h : a.size = 11) (x : Option Atom) (i 
 
 set_option maxHeartbeats 800000 in
 /-- What the call leaves, on the machine. -/
-structure Called (F : FEnv) (E : World) (c : CanonCall) (own : Nat) (s s2 : VmState) (k' : Nat) : Prop where
+structure Called (F : FEnv) (E : World) (c : CanonCall) (own : Nat) (quiet : Bool) (s s2 : VmState) (k' : Nat) : Prop where
   cu : s2.cu.toInt = s.cu.toInt - 1 - k'
   pc : s2.pc = s.pc + 1
   nframes : s2.frames.size = s.frames.size
   frames : ∀ i, i < s.frames.size → s2.frames[i]! = s.frames[i]!
   nregs : s2.regs.size = 11
-  r0 : s2.regs[0]! = E.T.getD c.at' 0
+  r0 : quiet = false → s2.regs[0]! = E.T.getD c.at' 0
   r6 : s2.regs[6]! = s.regs[6]!
   r7 : s2.regs[7]! = s.regs[7]!
   r8 : s2.regs[8]! = s.regs[8]!
@@ -537,19 +539,19 @@ structure Called (F : FEnv) (E : World) (c : CanonCall) (own : Nat) (s s2 : VmSt
       Sym.storeRegion F.cx c.spec.outs[i]!.1 c.spec.outs[i]!.2.bytes = some (g, o) ∧ o ≤ q ∧ q < o + c.spec.outs[i]!.2.bytes.toNat) ∨
     bytesOf s2.mem g q = bytesOf s.mem g q
 
-theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : Nat} (hi : At F s (.callImm tgt))
+theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : Nat} {quiet all : Bool} (hi : At F s (.callImm tgt))
     (ht : tgt < F.P.p.numSlots ∧ F.P.p.insns[tgt]!.isNone = false) (hd : τ.frames.size + 1 < F.P.p.cfg.maxCallDepth) {r10 : UInt64}
     (hr : r10 = s.regs[10]! + callFrameBump F.P.p.version F.P.p.cfg) (jentry : c.spec.entry = tgt) (jr10 : c.spec.r10 = r10)
     (jregs : c.regs.toList.map some = (τ.regs.toList.drop 1 |>.take 5)) (jins : c.ins.size = c.spec.ins.size)
     (jvals : ∀ i, i < c.spec.ins.size → ∃ r o, Sym.loadRegion F.cx c.spec.ins[i]!.1 c.spec.ins[i]!.2.1.bytes = some (r, o) ∧
       (c.ins[i]!).val E = readInput (rgnData s.mem r) c.spec.ins[i]!.2.1 o)
-    (hok : calleeOk { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own } c.regs.toList = true)
+    (hok : calleeOk { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := quiet, all := all } c.regs.toList = true)
     {k' : Nat} {r0 : UInt64} {outs : Array UInt64}
     (hrep : replay F.P c.spec (c.regs.map (Atom.val E)) (c.ins.map (Atom.val E)) = some (k', r0, outs))
     (hT0 : E.T.getD c.at' 0 = r0) (hTo : ∀ i, i < c.spec.outs.size → E.T.getD (c.at' + 1 + i) 0 = outs.getD i 0)
     (hroom : ((charge E τ + 1 + k' : Nat) : Int) ≤ c0) :
-    ∃ s2, (∀ fuel, runFuel F.P.p sys (k' + 1 + fuel) s = runFuel F.P.p sys fuel s2) ∧ Called F E c own s s2 k' := by
-  let C : CalleeEnv := { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own }
+    ∃ s2, (∀ fuel, runFuel F.P.p sys (k' + 1 + fuel) s = runFuel F.P.p sys fuel s2) ∧ Called F E c own quiet s s2 k' := by
+  let C : CalleeEnv := { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := quiet, all := all }
   obtain ⟨h5, S, hclosed, hstand, hcells⟩ := calleeOk_spec (C := C) hok
   unfold replay at hrep
   rw [Option.map_eq_some_iff] at hrep
@@ -646,6 +648,7 @@ theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : N
       · trivial
       · exact ⟨rfl, jr10.symm⟩
     stand := hstand
+    calls := rfl
     nframes := by simp [s1, h.nframes, C]
     outer := fun i hi' => by
       have hi' : i < τ.frames.size := hi'
@@ -676,7 +679,7 @@ theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : N
     nframes := by rw [q4]; exact h.nframes.symm
     frames := fun i hi' => q5 i (by show i < τ.frames.size; rw [← h.nframes]; exact hi')
     nregs := q6
-    r0 := by rw [q7, hT0, hr0]
+    r0 := fun hq => by rw [q7 hq, hT0, hr0]
     r6 := q8, r7 := q9, r8 := q10, r9 := q11, r10 := q12, shape := q13
     outs := fun i hi' g o hg => by
       obtain ⟨v, e1, e2⟩ := q15 i hi'
@@ -701,10 +704,10 @@ theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : N
       · exact .inr (.inr e) }
 
 /-- The checker's state after the call says what the machine's says. -/
-theorem called_sim (h : Sim F E c0 τ s) {c : CanonCall} {own k' : Nat} {s2 : VmState} (hq : Called F E c own s s2 k') {τ1 : XSt} {Mc : Mem}
+theorem called_sim (h : Sim F E c0 τ s) {c : CanonCall} {own k' : Nat} {quiet : Bool} {s2 : VmState} (hq : Called F E c own quiet s s2 k') {τ1 : XSt} {Mc : Mem}
     (s' : SameRest { τ with stack := τ.stack.filter fun o _ => o < own, stk0 := min τ.stk0 own } τ1) (m' : MemRel F E τ1 (bytesOf s2.mem) Mc)
     {a0 ak : Atom} (ha0 : a0.val E = E.T.getD c.at' 0) (hak : (ak.val E).toNat = k') {rs : Array (Option Atom)} (hrs : rs.size = 11)
-    (hget : ∀ i, i < 11 → rs.getD i none = if i = 0 then some a0 else if i < 6 then none else τ.regs.getD i none) :
+    (hget : ∀ i, i < 11 → rs.getD i none = if i = 0 then (if quiet then none else some a0) else if i < 6 then none else τ.regs.getD i none) :
     charge E { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls, ret := none } = charge E τ + 1 + k' ∧
     Sim F E c0 { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls, ret := none } s2 := by
   have hcharge := applyCall_charge (E := E) (c := c) (r0 := a0) (k := ak) (rs := rs) (pc := τ1.pc + 1) (.of_same s') s'.used
@@ -722,8 +725,9 @@ theorem called_sim (h : Sim F E c0 τ s) {c : CanonCall} {own k' : Nat} {s2 : Vm
       by_cases i0 : i = 0
       · subst i0
         intro x hx
-        cases hx
-        rw [hq.r0, ha0]
+        cases hqu : quiet with
+        | true => rw [hqu] at hx; cases hx
+        | false => rw [hqu] at hx; cases hx; rw [hq.r0 hqu, ha0]
       · rw [if_neg i0]
         by_cases i6 : i < 6
         · rw [if_pos i6]; intro x hx; cases hx
@@ -759,7 +763,10 @@ theorem applyCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hC : CallsOk E F.X) (hP
   generalize hc : F.X.calls[j]! = c at *
   split
   · rename_i own hown
-    refine Spec.guard fun hok => ?_
+    split
+    case h_2 => exact Spec.fail
+    rename_i quiet all hfind
+    have hok := List.find?_some hfind
     obtain ⟨k', r0, outs, hrep, hT0, hTo, hTk⟩ := hCj
     have hkl : k' ≤ replayLimit := by
       unfold replay at hrep
@@ -806,7 +813,7 @@ theorem applyCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hC : CallsOk E F.X) (hP
       have sregs : τ1.regs = τ.regs := s'.regs
       have hr6 : List.range 6 = [0, 1, 2, 3, 4, 5] := by decide
       obtain ⟨g1, g2⟩ := called_sim h hq s' m' ha0 (by rw [hak]; exact hknat)
-        (rs := ((List.range 6).foldl (fun a i => a.set! i none) τ1.regs).set! 0 (some a0)) (by simp [hr6, sregs, h.nsym])
+        (rs := ((List.range 6).foldl (fun a i => a.set! i none) τ1.regs).set! 0 (if quiet then none else some a0)) (by simp [hr6, sregs, h.nsym])
         (fun i hi' => by rw [sregs]; exact clear6 _ h.nsym _ i hi')
       exact ⟨s2, k' + 1, run2, g2, by omega⟩
     · -- it costs more than there is

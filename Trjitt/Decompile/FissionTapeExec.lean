@@ -807,11 +807,22 @@ inductive AV where
   | const (v : UInt64)
   deriving DecidableEq, Hashable, Repr, Inhabited
 
-/-- What is known where the callee stands: of the registers, and constants it has stored in its own
-frames, by address. -/
+/-- A call the callee made and has not come back from: where it returns to, and the registers it gets back. -/
+structure Ret where
+  pc : Nat
+  r6 : AV
+  r7 : AV
+  r8 : AV
+  r9 : AV
+  r10 : AV
+  deriving DecidableEq, Hashable, Repr, Inhabited
+
+/-- What is known where the callee stands: of the registers, constants it has stored in its own
+frames, by where they are, and its calls, the innermost first. -/
 structure Abs where
   r : List AV
   c : List (UInt64 × UInt64) := []
+  k : List Ret := []
   deriving DecidableEq, Hashable, Repr, Inhabited
 
 def Abs.reg (A : Abs) (r : Reg) : AV := A.r.getD r.toNat .undef
@@ -826,6 +837,10 @@ structure CalleeEnv where
   ins : Array Atom
   depth : Nat
   own : Nat
+  /-- The callee returns nothing: what it leaves in `r0` means nothing. -/
+  quiet : Bool
+  /-- All constants that it stores in its frames are remembered, not only addresses. -/
+  all : Bool
 
 /-- The guest address of stack byte `o`. -/
 def stackVa (cfg : AgaveConfig) (o : Nat) : Nat :=
@@ -865,7 +880,7 @@ def absStore (C : CalleeEnv) (A : Abs) (va : UInt64) (w : MemWidth) (v : AV) : O
   | some true =>
     if (ownAt C va w).isSome ∧ va.toNat + 8 ≤ 0x300000000 then
       let c := A.c.filter fun q => !overlaps va w.bytes.toNat q.1
-      some (some { A with c := match w, v with | .b8, .const x => (va, x) :: c | _, _ => c })
+      some (some { A with c := match w, v with | .b8, .const x => if C.all ∨ 0x100000000 ≤ x then (va, x) :: c else c | _, _ => c })
     else none
   | some false => some (some A)
 
@@ -933,12 +948,16 @@ def absSt (C : CalleeEnv) (d pc : Nat) (A : Abs) (w : MemWidth) (r : Reg) (off :
     | some (some A') => some [(d, pc + 1, A')]
   | _ => none
 
-/-- What is known where a call in the callee starts. -/
-def Abs.enter (A : Abs) (f : UInt64) : Abs :=
-  { r := [.undef, A.reg 1, A.reg 2, A.reg 3, A.reg 4, A.reg 5, .undef, .undef, .undef, .undef, .const f], c := A.c }
+/-- What is known where a call in the callee starts, which returns to `pc`. -/
+def Abs.enter (A : Abs) (f : UInt64) (pc : Nat) : Abs :=
+  { r := [.undef, A.reg 1, A.reg 2, A.reg 3, A.reg 4, A.reg 5, .undef, .undef, .undef, .undef, .const f], c := A.c
+    k := ⟨pc, A.reg 6, A.reg 7, A.reg 8, A.reg 9, A.reg 10⟩ :: A.k }
 
-/-- ... and where it returns to. -/
-def Abs.back (a b c d e : AV) : Abs := { r := [.defd, .undef, .undef, .undef, .undef, .undef, a, b, c, d, e], c := [] }
+/-- ... and where the call `q` returns to, before which there were the calls `k`. What the callee had in its own
+frame is forgotten. -/
+def Abs.back (A : Abs) (q : Ret) (k : List Ret) : Abs :=
+  { r := [A.reg 0, A.reg 1, A.reg 2, A.reg 3, A.reg 4, A.reg 5, q.r6, q.r7, q.r8, q.r9, q.r10], k := k
+    c := A.c.filter fun e => match q.r10 with | .const f => e.1 < f | _ => true }
 
 /-- Where the callee goes from the instruction `i` at `(d, pc)`, and with what. `none`: it is not
 followed further. -/
@@ -956,7 +975,9 @@ def succsOf (C : CalleeEnv) (d pc : Nat) (A : Abs) : Insn → Option (List Stand
   | .ldx w r s off =>
     match A.reg s with
     | .const b => goOn d (pc + 1) A r (absLoad C A (b + offU off) w)
-    | _ => none
+    -- what a re-run reads at an address it computes, the program reads there
+    | .defd => some [(d, pc + 1, A.set r .defd)]
+    | .undef => none
   | .stx w r s off => absSt C d pc A w r off (A.reg s)
   | .stImm w r off imm => absSt C d pc A w r off (.const (sext32To64 imm))
   | .ja off => some [(d, jumpTargetPc pc off, A)]
@@ -969,11 +990,13 @@ def succsOf (C : CalleeEnv) (d pc : Nat) (A : Abs) : Insn → Option (List Stand
     match A.reg 10 with
     | .const f =>
       if C.depth + d + 3 ≤ C.F.P.p.cfg.maxCallDepth then
-        some [(d + 1, tgt, A.enter (f + callFrameBump C.F.P.p.version C.F.P.p.cfg)),
-          (d, pc + 1, Abs.back (A.reg 6) (A.reg 7) (A.reg 8) (A.reg 9) (A.reg 10))]
+        some [(d + 1, tgt, A.enter (f + callFrameBump C.F.P.p.version C.F.P.p.cfg) (pc + 1))]
       else none
     | _ => none
-  | .exit => if A.reg 0 = .undef then none else some []
+  | .exit =>
+    match A.k with
+    | [] => if A.reg 0 = .undef ∧ C.quiet = false then none else some []
+    | q :: k => some [(d - 1, q.pc, A.back q k)]
   | .callSyscall _ | .callReg _ => some []
 
 def succs (C : CalleeEnv) (d pc : Nat) (A : Abs) : Option (List Stand) :=
@@ -1025,13 +1048,15 @@ def avOf (args : List Atom) (i : Nat) : AV :=
 /-- The callee does in the program what its re-run does. -/
 def calleeOk (C : CalleeEnv) (args : List Atom) : Bool :=
   let A : Abs := { r := [.undef, avOf args 0, avOf args 1, avOf args 2, avOf args 3, avOf args 4, .undef, .undef, .undef, .undef, .const C.spec.r10] }
-  let m := explore C 40000 [(0, C.spec.entry, A)] (({} : Std.HashSet Stand).insert (0, C.spec.entry, A))
+  let m := explore C (if C.all then 10000 else 40000) [(0, C.spec.entry, A)] (({} : Std.HashSet Stand).insert (0, C.spec.entry, A))
   m.contains (0, C.spec.entry, A) && closed C m && cellsOk C && args.length = 5
 
 def applyCall (F : FEnv) (τ : XSt) (j : Nat) : TM XSt := do
   let c := F.X.calls[j]!
   let some (.stack, own) := Sym.loadRegion F.cx c.spec.ownLo 1 | fail "callee frame"
-  ensure (calleeOk { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own } c.regs.toList = true) (s!"a callee that is not followed: {c.spec.entry}")
+  let some (quiet, _) := [(false, true), (true, true), (false, false), (true, false)].find? fun q =>
+      calleeOk { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := q.1, all := q.2 } c.regs.toList
+    | fail s!"a callee that is not followed: {c.spec.entry}"
   let τ := { τ with
     stack := τ.stack.filter fun o _ => o < own
     stk0 := min τ.stk0 own }
@@ -1039,7 +1064,7 @@ def applyCall (F : FEnv) (τ : XSt) (j : Nat) : TM XSt := do
   let r0 ← node (.raw c.at')
   let k ← node (.raw (c.at' + 1 + c.spec.outs.size))
   let rs := (List.range 6).foldl (fun a i => a.set! i none) τ.regs
-  return { τ with regs := rs.set! 0 (some r0), pc := τ.pc + 1, used := τ.used + 1, calls := k :: τ.calls, ret := none }
+  return { τ with regs := rs.set! 0 (if quiet then none else some r0), pc := τ.pc + 1, used := τ.used + 1, calls := k :: τ.calls, ret := none }
 where
   /-- The callee's results, in its caller's cells. -/
   putOuts (F : FEnv) (at' : Nat) : List Nat → XSt → TM XSt

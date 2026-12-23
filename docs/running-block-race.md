@@ -212,7 +212,7 @@ All 170 timed runs of the three series were right: 192 bank hashes in each. In a
 - **Fang is the fastest.** It runs the transactions 1.10 times as fast as emberdancer [1.10, 1.14]. In the first race that was 1.29 [1.21, 1.42], on another processor. Without signature checks it is 1.19, inside programs 1.41. emberdancer is ahead in 6 of the 128 blocks.
 - **Fang's compiler alone is faster than `trjitt`** by 11% with the host changes that each brings and by 11% with none.
 - **`trjitt quick` and `full` are level** here, and the host patch is worth 5%.
-- **Kept paths do nothing on these blocks.** 6 to 11 of the 28,868 transactions ran on one. 10 to 16 paths were recorded per run and 1 to 3 of them proved. Nearly all of their gain elsewhere comes from one market maker, and no transaction of these blocks names its program. With `TRJITT_FISSION_STRICT_LEAN_CERT=1`, which keeps proved paths only, 0 to 5 transactions did.
+- **Kept paths do nothing on these blocks.** 6 to 11 of the 28,868 transactions ran on one. 10 to 16 paths were recorded per run and 1 to 3 of them proved. Nearly all of their gain elsewhere comes from one market maker, and no transaction of these blocks names its program. In the row with only proved paths, 0 to 5 transactions did. Since commit `f5e8d1e` the library keeps no others, so that row is what it does today, and the setting that chose it (`TRJITT_FISSION_STRICT_LEAN_CERT`) is gone.
 
 **With Fang's proof.** Since 22 December Fang has a [checker](https://github.com/BastianMIllan/rattlesnake/tree/main/fang), proved in [Rattle](https://github.com/anthropics/rattle), that reads the machine code of each program before it may run. It belongs to a newer engine than the raced one. 10 rounds, a series of its own:
 

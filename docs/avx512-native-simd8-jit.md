@@ -60,7 +60,7 @@ Compilation works on any host; execution needs x86-64 with AVX-512. Lanes may ha
 inputs, compute budgets, region sizes and external-region tables. Syscalls and copy-on-write
 callbacks arrive on each lane's own `syscall_trampoline`, with that lane's memory up to date.
 `sim/trjitt_sim_engine.c` uses the native backend for quote sweeps whenever
-`trjitt_host_simd8_available()`; `TRJITT_SIM_NATIVE_SIMD8=0` keeps it on the interpreter.
+`trjitt_host_simd8_available()`; the gear `TRJITT_SIM_GEAR_1_LOCKSTEP` keeps it on the interpreter.
 
 ## How it works
 

@@ -1,0 +1,109 @@
+-- SPDX-License-Identifier: Apache-2.0
+import Trjitt.Decompile.KindHost
+
+/-!
+# What some runs of a program did
+
+The builder of a merged graph (`KindBuild.lean`) wants to know which way branches went and where addresses pointed. `trace` runs the program on the
+reference machine and notes it. These are hints: a graph is checked without them.
+-/
+
+namespace Trjitt.Decompile.Kind
+open Sbpf SvmSyscalls
+
+/-- Regions as bits. -/
+def regionBit (a : UInt64) : UInt8 := match (a >>> 32) with | 0 => 16 | 1 => 4 | 2 => 1 | 3 => 2 | 4 => 8 | _ => 32
+
+/-- What was seen, by instruction. -/
+structure Seen where
+  /-- 1: reached; 2: a branch taken; 4: not taken; 8: reached from more than one place. -/
+  flags : ByteArray
+  /-- Where it was reached from first, plus one. -/
+  pred : Array Nat
+  /-- The regions an access was to (`regionBit`). -/
+  area : ByteArray
+  /-- The targets of a `callx`, and where an `exit` went back to. -/
+  goes : Std.HashMap Nat (Array UInt64)
+  count : Array Nat
+  /-- What a system call was given: for a register, or (from 8 on) an entry of a table, the regions it pointed to and its greatest length. -/
+  given : Std.HashMap (Nat × Nat) (UInt8 × UInt64) := {}
+  /-- The end of the stack that was used. -/
+  deep : UInt64 := 0x200001000
+  runs : Nat := 0
+  steps : Nat := 0
+  deriving Inhabited
+
+def Seen.new (P : VerifiedProgram) : Seen :=
+  let z : ByteArray := ⟨Array.replicate (P.numSlots + 1) 0⟩
+  { flags := z, pred := Array.replicate (P.numSlots + 1) 0, area := z, goes := {}, count := Array.replicate (P.numSlots + 1) 0 }
+
+def Seen.has (s : Seen) (pc : Nat) (b : UInt8) : Bool := s.flags.get! pc &&& b != 0
+
+def Seen.arrive (s : Seen) (src dst : Nat) : Seen :=
+  if dst ≥ s.pred.size then s else
+  let p := s.pred[dst]!
+  let f := s.flags.get! dst ||| 1 ||| (if p != 0 && p != src + 1 then 8 else 0)
+  { s with flags := s.flags.set! dst f, pred := if p = 0 then s.pred.set! dst (src + 1) else s.pred, count := s.count.modify dst (· + 1) }
+
+def Seen.goto (s : Seen) (pc : Nat) (a : UInt64) : Seen :=
+  let l := s.goes.getD pc #[]
+  if l.contains a then s else { s with goes := s.goes.insert pc (l.push a) }
+
+def Seen.give (s : Seen) (pc i : Nat) (a n : UInt64) : Seen :=
+  let (r, m) := s.given.getD (pc, i) (0, 0)
+  { s with given := s.given.insert (pc, i) (r ||| regionBit a, max m n), deep := if a >>> 32 = 2 then max s.deep (a + 1024) else s.deep }
+
+/-- The memory that a system call is given. -/
+def Seen.call (s : Seen) (st : VmState) (h : UInt32) : Seen :=
+  ((builtinSpec.reads h).getD [] ++ (builtinSpec.writes h).getD []).foldl (init := s) fun s q => match q with
+    | .fixed r _ => s.give st.pc r.toNat (st.getReg r) 0
+    | .upTo r l | .table r l => (s.give st.pc r.toNat (st.getReg r) 0).give st.pc l.toNat 0 (st.getReg l)
+    | .slices r l => (List.range (min 64 (st.getReg l).toNat)).foldl (init := s) fun s i =>
+        match st.mem.load .b8 (st.getReg r + (16 * i).toUInt64), st.mem.load .b8 (st.getReg r + (16 * i + 8).toUInt64) with
+        | some a, some n => s.give st.pc (8 + i) a n
+        | _, _ => s
+
+/-- What the instruction at `st.pc` is about to do. -/
+def Seen.watch (s : Seen) (P : VerifiedProgram) (st : VmState) : Seen :=
+  let pc := st.pc
+  let mark (s : Seen) (b : UInt8) : Seen := { s with flags := s.flags.set! pc (s.flags.get! pc ||| b) }
+  let area (s : Seen) (r : Reg) (off : Int16) : Seen :=
+    let a := st.getReg r + offV off
+    { s with area := s.area.set! pc (s.area.get! pc ||| regionBit a), deep := if a >>> 32 = 2 then max s.deep (a + 8) else s.deep }
+  match P.insns[pc]! with
+  | some (.ldx _ _ r off) | some (.stx _ r _ off) | some (.stImm _ r off _) => area s r off
+  | some (.jcc64Imm c d _ imm) => mark s (if evalJcc64 c (st.getReg d) (sext32To64 imm) then 2 else 4)
+  | some (.jcc64Reg c d r _) => mark s (if evalJcc64 c (st.getReg d) (st.getReg r) then 2 else 4)
+  | some (.jcc32Imm c d _ imm) => mark s (if evalJcc32 c (st.getReg d) (sext32To64 imm) then 2 else 4)
+  | some (.jcc32Reg c d r _) => mark s (if evalJcc32 c (st.getReg d) (st.getReg r) then 2 else 4)
+  | some (.callReg r) => s.goto pc (st.getReg r)
+  | some (.callSyscall h) => s.call st h
+  | some .exit => if st.frames.size > 0 then s.goto pc st.frames.back!.returnPc.toUInt64 else s
+  | _ => s
+
+/-- Follow one run to its end. -/
+def trace (P : VerifiedProgram) (sys : SyscallHandler) : Nat → VmState → Seen → Seen × StepOutcome
+  | 0, st, s => (s, .halt .outOfCompute st)
+  | n + 1, st, s =>
+    if st.pc ≥ P.numSlots then (s, .halt .executionOverrun st) else
+    let s := s.watch P st
+    let pc := st.pc
+    match stepInsn P sys st with
+    | .cont st' => trace P sys n st' { s.arrive pc st'.pc with steps := s.steps + 1 }
+    | .halt c z => ({ s with steps := s.steps + 1, runs := s.runs + 1 }, .halt c z)
+
+/-- How the runtime starts a program: `input` at `0x400000000`, `r2`, the units, and further regions. -/
+structure Launch where
+  input : ByteArray
+  r2 : UInt64
+  units : UInt64
+  exts : Array MemRegion := #[]
+  deriving Inhabited
+
+def zeros (n : Nat) : ByteArray := ⟨Array.replicate n 0⟩
+
+def Launch.state (l : Launch) (P : VerifiedProgram) (L : Lims) (ro : ByteArray) (roAt : UInt64) : VmState :=
+  { regs := #[0, 0x400000000, l.r2, 0, 0, 0, 0, 0, 0, 0, 0x200001000], pc := P.entryPc, cu := l.units.toInt64, frames := #[],
+    mem := { rodata := ⟨roAt, ro, false⟩, stack := ⟨0x200000000, zeros L.stack, true⟩, heap := ⟨0x300000000, zeros L.heap, true⟩, input := ⟨0x400000000, l.input, true⟩, extRegions := l.exts } }
+
+end Trjitt.Decompile.Kind

@@ -6,7 +6,7 @@ import Trjitt.Decompile.KindGraph
 
 For every node the certificate says what the program's state is, in the node's parameters (`KSt`). `chk` starts there and follows
 the program instruction by instruction: each one is settled by what is known, or is the node's next operation, on the same operands. A branch that
-is not the program's only tells its two sides apart.
+is not the program's only tells its two sides apart, and a load that is not the program's only tells what is there.
 At a jump the state must be what the certificate says of the target. Nothing here trusts who made the graph; `KindSound.lean`
 proves what an accepted one is worth.
 -/
@@ -145,10 +145,10 @@ def commutes : AluOp → Bool
   | .add | .mul | .or | .and | .xor => true
   | _ => false
 
-/-- The same operation on the same operands: whether the second was in the instruction matters only in later versions, and some
+/-- The same operation on the same operands: whether the second was in the instruction matters only in version 2, and some
 operations take their operands in either order. -/
 def sameAlu (ver : Version) (op : AluOp) (imm : Bool) (a b : Vl) (imm' : Bool) (a' b' : Vl) : Bool :=
-  (imm == imm' && a == a' && b == b') || (ver == .v0 && op != .uhmul && ((a == a' && b == b') || (commutes op && a == b' && b == a')))
+  (imm == imm' && a == a' && b == b') || (!ver.enablePqr && op != .uhmul && ((a == a' && b == b') || (commutes op && a == b' && b == a')))
 
 /-- An operation that can not fail. -/
 def calm : AluOp → Bool
@@ -217,7 +217,9 @@ def stepLoad (L : Lims) (σ : KSt) (w : MemWidth) (d : Reg) (a : Option Vl) (t :
         | some (x, n, i) => match stepPart σ w d x n i t with
           | some q => some q
           | none => some (σ.set d none, t)
-        | none => none
+        | none => match σ.span a with
+          | some (l, h) => if L.own l (h + w.bytes.toNat - l) then some (σ.set d none, t) else none
+          | none => none
       match t with
       | .op (.load w' a') t =>
         if w = w' ∧ a = a' ∧ σ.fresh a w.bytes.toNat = true then
@@ -475,6 +477,9 @@ def callOk (P : VerifiedProgram) (C : CallSpec) (A : Array KSt) (σ : KSt) (t : 
       | none => false
   | _ => false
 
+/-- The graph loads a word that the program does not. -/
+def KSt.peek (σ : KSt) (w : MemWidth) (a : Vl) : KSt := { σ with n := σ.n + 1, cells := ⟨a, w, .v σ.n 0⟩ :: σ.cells }
+
 /-- Follow the program from `σ` along the tree. The fuel counts instructions and checks. -/
 def chk (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt) : Nat → KSt → GTree → Bool
   | 0, _, _ => false
@@ -493,6 +498,7 @@ def chk (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt) : Nat �
         | some .halt => true
         | none => match t with
           | .br w32 c a b yes no => a.ok σ.n && b.ok σ.n && chk P L C A n (σ.side w32 c a b true) yes && chk P L C A n (σ.side w32 c a b false) no
+          | .op (.load w a) t => a.ok σ.n && σ.fresh a w.bytes.toNat && chk P L C A n (σ.peek w a) t
           | _ => false
 
 /-- A value that is known is made of the parameters. -/

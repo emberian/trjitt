@@ -195,17 +195,16 @@ theorem qentails_sound {s r : QSt} {args : Array Vl} {ρ : Vals} {m : GuestMem} 
 
 /-! ## The call -/
 
-/-- What came of a call: the machine stops and the accounts can be taken back, or the program's call goes on and the notes hold at the node behind it. -/
-theorem qcall_sound (hC : Obeys sys C) (hY : Y.wf L = true) {A : Array QSt} (hA : ∀ (j : Nat) (r : QSt), A[j]? = some r → r.wf L = true) {s : QSt} {ρ : Vals} {m : GuestMem} {q : VmState}
-    {h : UInt32} {regs : Array Vl} {u : Vl} {j : Nat} {args : Array Vl} (hk : qcall Q L C Y A s (.call h regs u j args) = true) (hr : QRel L Y m₀ s ρ m q) (hc : 0 < q.cu) :
+/-- What came of a call: the machine stops and the accounts can be taken back, or the program's call goes on and the notes hold behind it. -/
+theorem qcall_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Vals} {m : GuestMem} {q : VmState}
+    {h : UInt32} {regs : Array Vl} {u : Vl} (hk : qcall.atCall Q L C Y s h regs u = true) (hr : QRel L Y m₀ s ρ m q) (hc : 0 < q.cu) :
     (∃ c z, stepInsn Q (metered sys Y.units) q = .halt c z ∧ c ≠ .ok ∧ Undoable L Y m₀ z.mem) ∨
-    ∃ q' g r, stepInsn Q (metered sys Y.units) q = .cont q' ∧ (u.ev ρ).toNat < 2 ^ 63 ∧ sys h (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId) = .cont g ∧
-      A[j]? = some r ∧ q'.returnData = g.returnData ∧ q'.returnProgramId = g.returnProgramId ∧
-      QRel L Y m₀ r (args.map (·.ev ((ρ.push g.regs[0]!).push g.cu.toUInt64))) g.mem q' := by
+    ∃ q' g, stepInsn Q (metered sys Y.units) q = .cont q' ∧ (u.ev ρ).toNat < 2 ^ 63 ∧ sys h (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId) = .cont g ∧
+      q'.returnData = g.returnData ∧ q'.returnProgramId = g.returnProgramId ∧ QRel L Y m₀ (s.after Y C h) ((ρ.push g.regs[0]!).push g.cu.toUInt64) g.mem q' := by
   have K := hr.rel
-  unfold qcall at hk
+  unfold qcall.atCall at hk
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hk
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩ := hk
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩ := hk
   have lu := (find_sound K.cells h5).2
   have eY : (Vl.k Y.units).ev ρ = Y.units := rfl
   rw [eY] at lu
@@ -297,9 +296,7 @@ theorem qcall_sound (hC : Obeys sys C) (hY : Y.wf L = true) {A : Array QSt} (hA 
       omega
     rw [hmm]
     dsimp only
-    split at h11
-    · rename_i r hr'
-      refine .inr ⟨{ g with mem := mm, cu := q.cu - 1 }, gg, r, rfl, by omega, n1, hr', n8.symm, n9.symm, ?_⟩
+    · refine .inr ⟨{ g with mem := mm, cu := q.cu - 1 }, gg, rfl, by omega, n1, n8.symm, n9.symm, ?_⟩
       have ucell : mm.load .b8 Y.units = some g.cu.toUInt64 := by
         have := load_after_self hmm
         rwa [and_top_of_le (by rw [UInt64.le_iff_toNat_le]; exact Nat.le_of_lt_succ (UInt64.toNat_lt _))] at this
@@ -313,10 +310,9 @@ theorem qcall_sound (hC : Obeys sys C) (hY : Y.wf L = true) {A : Array QSt} (hA 
           exact a1.store_left hmm fun i hi => .inr ⟨by omega, by omega⟩)
         (by rw [n5]; exact ucell)
       have hg2 : Grows ρ ((ρ.push gg.regs[0]!).push gg.cu.toUInt64) := grows_push2
-      refine qentails_sound hY (hA j r hr') h11 ⟨R, (hg2 _ hr.top).1, es, hJ2, by rw [show (s.after Y C h).top = s.top from rfl, (hg2 _ hr.top).2]; exact ht, fun b hb => ?_⟩
+      refine ⟨R, (hg2 _ hr.top).1, es, hJ2, by rw [show (s.after Y C h).top = s.top from rfl, (hg2 _ hr.top).2]; exact ht, fun b hb => ?_⟩
       obtain ⟨b1, b2⟩ := hl b hb
       exact ⟨(hg2 _ b1).1, by rw [(hg2 _ b1).2]; exact b2⟩
-    · cases h11
 
 end
 end Trjitt.Decompile.Kind

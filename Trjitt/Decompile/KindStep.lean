@@ -43,11 +43,11 @@ theorem sameAlu_sound {ver : Version} {w32 imm imm' : Bool} {op : AluOp} {a b a'
     aluV ver w32 imm op (a.ev ρ) (b.ev ρ) = aluV ver w32 imm' op (a'.ev ρ) (b'.ev ρ) := by
   unfold sameAlu at h
   simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
-  have flag : ∀ x y, (ver == .v0) = true → (op != .uhmul) = true → aluV ver w32 imm op x y = aluV ver w32 imm' op x y := by
+  have flag : ∀ x y, (!ver.enablePqr) = true → (op != .uhmul) = true → aluV ver w32 imm op x y = aluV ver w32 imm' op x y := by
     intro x y hv ho
-    have hv : ver = .v0 := by revert hv; cases ver <;> first | exact fun _ => rfl | exact fun h => absurd h (by decide)
-    subst hv
-    cases imm <;> cases imm' <;> cases w32 <;> cases op <;> first | rfl | exact absurd ho (by decide)
+    cases ver <;> first
+      | exact absurd hv (by decide)
+      | (cases imm <;> cases imm' <;> cases w32 <;> cases op <;> first | rfl | exact absurd ho (by decide))
   rcases h with ⟨⟨rfl, rfl⟩, rfl⟩ | ⟨⟨hv, ho⟩, ⟨rfl, rfl⟩ | ⟨⟨hc, rfl⟩, rfl⟩⟩
   · rfl
   · exact flag _ _ hv ho
@@ -367,6 +367,11 @@ theorem blank_sound {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmStat
     exact load_blank hr.world ho fun i hi => hr.zero _ ⟨s, hs, by omega, by omega⟩
   · cases h
 
+theorem Lims.own_sub {L : Lims} {l n c k : Nat} (h : L.own l n = true) (h1 : l ≤ c) (h2 : c + k ≤ l + n) : L.own c k = true := by
+  unfold Lims.own at h ⊢
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h ⊢
+  omega
+
 /-! ## Loads -/
 
 theorem find_sound {σ : KSt} {ρ : Vals} {m : GuestMem} (hc : ∀ c ∈ σ.cells, CellIs ρ m c) {a x : Vl} {w : MemWidth} (h : σ.find a w = some x) :
@@ -542,7 +547,9 @@ theorem stepLoad_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} 
     dsimp only at hs
     have part : (match σ.around a w with
         | some (x, n, i) => match stepPart σ w d x n i t with | some q => some q | none => some (σ.set d none, t)
-        | none => none) = some (σ', t') →
+        | none => match σ.span a with
+          | some (l, h) => if L.own l (h + w.bytes.toNat - l) then some (σ.set d none, t) else none
+          | none => none) = some (σ', t') →
         ∃ ρ', gtree ver t ρ m = gtree ver t' ρ' m ∧ ρ'.size = σ'.n ∧ σ'.units = σ.units ∧ Grows ρ ρ' ∧
           ∀ p x, Is ρ (some a) x → KRel L σ ρ m p → ∃ y, p.mem.load w x = some y ∧ KRel L σ' ρ' m (p.setReg d y) := by
       intro hs
@@ -559,7 +566,20 @@ theorem stepLoad_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} 
           refine ⟨ρ, rfl, hn, rfl, .refl ρ, fun p y ha hr => ?_⟩
           obtain ⟨k1, k2, k3, k4, k5⟩ := around_sound hr.cells hr.world.apart hr.world.fits har
           exact ⟨_, by rw [(ha a rfl).2]; exact k2, hr.setReg (by omega) (fun _ h => nomatch h)⟩
-      · cases hs
+      · -- a word of the program's own that nobody knows
+        split at hs
+        · rename_i l h hsp
+          split at hs
+          · rename_i ho
+            cases hs
+            refine ⟨ρ, rfl, hn, rfl, .refl ρ, fun p y ha hr => ?_⟩
+            obtain ⟨g1, g2⟩ := span_sound hr.bnds hsp
+            have hw := width_pos w
+            obtain ⟨m', hm⟩ := writable_own (v := 0) (w := w) hr.world (Lims.own_sub ho g1 (by omega))
+            obtain ⟨ix, o, hp, -⟩ := store_place hm
+            exact ⟨_, by rw [(ha a rfl).2, load_place, hp]; rfl, hr.setReg (by omega) (fun _ h => nomatch h)⟩
+          · cases hs
+        · cases hs
     split at hs
     · rename_i w' a' t''
       split at hs
@@ -629,11 +649,6 @@ def StoreStep (L : Lims) (ver : Version) (σ σ' : KSt) (w : MemWidth) (a : Vl) 
   (gtree ver t ρ m = none ∧ ∀ p y z, Is ρ (some a) y → Is ρ x z → KRel L σ ρ m p → p.mem.store w y z = none) ∨
   ∃ m', gtree ver t ρ m = gtree ver t' ρ m' ∧ σ'.n = σ.n ∧ σ'.units = σ.units ∧
     ∀ p y z, Is ρ (some a) y → Is ρ x z → KRel L σ ρ m p → ∃ q, p.mem.store w y z = some q ∧ KRel L σ' ρ m' { p with mem := q }
-
-theorem Lims.own_sub {L : Lims} {l n c k : Nat} (h : L.own l n = true) (h1 : l ≤ c) (h2 : c + k ≤ l + n) : L.own c k = true := by
-  unfold Lims.own at h ⊢
-  simp only [Bool.or_eq_true, decide_eq_true_eq] at h ⊢
-  omega
 
 theorem Lims.own_addr {L : Lims} {l n x : Nat} (h : L.own l n = true) (h1 : l ≤ x) (h2 : x < l + n) : OwnAddr L x := by
   unfold Lims.own at h

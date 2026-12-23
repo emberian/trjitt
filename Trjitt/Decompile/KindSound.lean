@@ -209,6 +209,23 @@ theorem chk_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A : 
             split at ht
             · rename_i hj; exact half true yes hj ht hy
             · rename_i hj; exact half false no (by simpa using hj) ht hz
+          · -- a word the program does not load
+            rename_i w a t'' _ _
+            simp only [Bool.and_eq_true] at h
+            obtain ⟨⟨ha, hf⟩, h⟩ := h
+            simp only [gtree, gop, Option.bind_eq_some_iff, Option.map_eq_some_iff] at ht
+            obtain ⟨_, ⟨x, hx, rfl⟩, ht⟩ := ht
+            have ha : a.ok ρ.size = true := by rw [hn]; exact ha
+            obtain ⟨u1, u2⟩ := Grows.push ρ x v hu
+            obtain ⟨k, h1, h2, h3⟩ := chk_sound hg hA n _ t'' (ρ.push x) m res v h ht (by simp [KSt.peek, hn]) hv u1
+            refine ⟨k, by omega, by rw [← u2]; exact h2, fun p hr hcu => h3 p ?_ hcu⟩
+            have K := hr.push x
+            refine { K with cells := fun c hc => ?_ }
+            rcases List.mem_cons.mp hc with rfl | hc
+            · refine ⟨(Grows.push ρ x a ha).1, by simp [Vl.ok, hn], ?_⟩
+              show p.mem.load w (a.ev (ρ.push x)) = some ((Vl.v σ.n 0).ev (ρ.push x))
+              rw [Vl.ev_push ha, hr.mem.load w _ (fresh_sound hr.bnds hf), hx, ← hn, Vl.ev_new]
+            · exact (hr.cells c hc).push x
           · cases h
 
 /-! ## The graph -/

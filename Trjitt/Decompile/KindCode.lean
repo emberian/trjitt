@@ -201,10 +201,14 @@ def KSt.short (σ : KSt) : Part → Bool
     | none => false
   | _ => true
 
-/-- The code is at the call that ends the tree, with the units in their word. It may change what the call writes, and nothing that is read differs. -/
-def qcall (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (A : Array QSt) (s : QSt) (t : GTree) : Bool :=
+/-- The code is at the call that ends the tree, with the units in their word. It may change what the call writes, and nothing that is read differs.
+Behind it the way to the next node is still to go. -/
+def qcall (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (t : GTree) : Option (QSt × GTree) :=
   match t with
-  | .call h regs u j args =>
+  | .call h regs u j args => if atCall Q L C Y s h regs u then some (s.after Y C h, .jump j args) else none
+  | _ => none
+where
+  atCall (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (h : UInt32) (regs : Array Vl) (u : Vl) : Bool :=
     let σ := s.st
     decide (σ.pc < Q.numSlots) && decide (Q.insns[σ.pc]! = some (.callSyscall h)) && regs.size == 5 &&
       (List.range 5).all (fun i => decide (C.args h ≤ i) || σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && σ.find (.k Y.units) .b8 == some u &&
@@ -214,11 +218,7 @@ def qcall (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (A : Array Q
         | some ps => ps.all fun q => match σ.part q with
           | some l => l.all fun r => s.may L Y r.1 r.2
           | none => false
-        | none => false) &&
-      match A[j]? with
-      | some r => qentails Y (s.after Y C h) r args
-      | none => false
-  | _ => false
+        | none => false)
 
 /-- The code ends with `r0 = 1`, the program's value and units in their words, and the units not below zero. -/
 def qdone (Q : VerifiedProgram) (Y : Lay) (s : QSt) (t : GTree) : Bool :=
@@ -238,14 +238,16 @@ def qchk (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (A : Array QS
         | some r => qentails Y s r args
         | none => false
       | _ => false
-    (missAt Q s.st.pc && s.st.frames.isEmpty) || arrived || qcall Q L C Y A s t || qdone Q Y s t || match qstep Q L Y s t with
-      | some (.one s t) => qchk Q L C Y A n true s t
-      | some (.two s t r u) => qchk Q L C Y A n true s t && qchk Q L C Y A n true r u
-      | none => match qlog Q L Y s with
-        | some s => qchk Q L C Y A n true s t
-        | none => match t with
-          | .op o t => idle L o && qchk Q L C Y A n moved { s with st := { s.st with n := s.st.n + 1 } } t
-          | _ => false
+    (missAt Q s.st.pc && s.st.frames.isEmpty) || arrived || qdone Q Y s t || match qcall Q L C Y s t with
+      | some (s, t) => qchk Q L C Y A n true s t
+      | none => match qstep Q L Y s t with
+        | some (.one s t) => qchk Q L C Y A n true s t
+        | some (.two s t r u) => qchk Q L C Y A n true s t && qchk Q L C Y A n true r u
+        | none => match qlog Q L Y s with
+          | some s => qchk Q L C Y A n true s t
+          | none => match t with
+            | .op o t => idle L o && qchk Q L C Y A n moved { s with st := { s.st with n := s.st.n + 1 } } t
+            | _ => false
 
 /-- The notes that come with the code: its state at every node, where it keeps things, and enough instructions for every node. -/
 structure Notes where

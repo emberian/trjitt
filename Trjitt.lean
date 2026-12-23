@@ -561,6 +561,8 @@ import Trjitt.Decompile.KindWitness
 import Trjitt.Decompile.KindObeys
 import Trjitt.Decompile.KindCodeSound
 import Trjitt.Decompile.KindUndo
+import Trjitt.Decompile.KindBuild
+import Trjitt.Decompile.KindLower
 import Trjitt.Decompile.FissionMerge
 import Trjitt.Decompile.FissionBudget
 import Trjitt.Decompile.TapeMachine

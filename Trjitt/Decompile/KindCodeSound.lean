@@ -95,7 +95,7 @@ theorem qchk_sound (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) 
     unfold qchk at h
     dsimp only at h
     simp only [Bool.or_eq_true] at h
-    rcases h with (((h | h) | h) | h) | h
+    rcases h with ((h | h) | h) | h
     · -- the code gives up
       rw [Bool.and_eq_true] at h
       obtain ⟨k1, k2⟩ := miss_run (by rw [K.pc]; exact h.1) (no_frames K h.2) K.psz hrun
@@ -109,20 +109,33 @@ theorem qchk_sound (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) 
           exact .jump rfl hr' (qentails_sound hY (hA j r hr') h hr) ⟨rfl, rfl⟩ (by simp [hm]) hrun
         · cases h
       · cases h
-    · -- a system call
-      cases t with
-      | call x regs u j args =>
-        rcases run_step hrun with ⟨k1, k2⟩ | ⟨N', rfl, hc, k⟩
-        · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
-        rcases qcall_sound hC hY hA h hr hc with ⟨c', z', h1, h2, h3⟩ | ⟨q', g, r, h1, h2, h3, h4, h5, h6, h7⟩
-        · rw [h1] at k
-          rcases k with k | ⟨_, k, _⟩ <;> cases k
-          exact .lost h3 fun e => h2 e.1
-        · rw [h1] at k
-          rcases k with k | ⟨_, k, hrun⟩ <;> cases k
-          exact .call rfl h2 h3 h4 h7 h5 h6 (by omega) hrun
-      | _ => simp [qcall] at h
     · exact qdone_sound h hr hrun
+    split at h
+    · -- a system call, and the way behind it
+      rename_i s' t' hk
+      unfold qcall at hk
+      split at hk
+      · rename_i x regs u j args
+        split at hk
+        · rename_i hat
+          cases hk
+          rcases run_step hrun with ⟨k1, k2⟩ | ⟨N', rfl, hc, k⟩
+          · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
+          rcases qcall_sound hC hY hat hr hc with ⟨c', z', h1, h2, h3⟩ | ⟨q', g, h1, h2, h3, h5, h6, h7⟩
+          · rw [h1] at k
+            rcases k with k | ⟨_, k, _⟩ <;> cases k
+            exact .lost h3 fun e => h2 e.1
+          · rw [h1] at k
+            rcases k with k | ⟨_, k, hrun⟩ <;> cases k
+            cases qchk_sound hg hC hY hA n true _ _ _ g.mem q' N' h h7 hrun with
+            | ends w1 w2 => exact .lost w1 fun e => by obtain ⟨_, _, _, w, _⟩ := w2 e.1 e.2; simp [gtree] at w
+            | jump w1 w2 w3 w4 w5 w6 =>
+              simp only [gtree, Option.some.injEq, Res.jump.injEq] at w1
+              obtain ⟨rfl, rfl, rfl⟩ := w1
+              exact .call rfl h2 h3 w2 w3 (w4.1.trans h5) (w4.2.trans h6) (by simp at w5; omega) w6
+            | call w1 => simp [gtree] at w1
+        · cases hk
+      · cases hk
     · -- the next node of the tree
       have next : ∀ {s' : QSt} {t' : GTree}, 0 < q.cu → ∀ N', N = N' + 1 → (stepInsn Q (metered sys Y.units) q = .halt c z ∨ ∃ q', stepInsn Q (metered sys Y.units) q = .cont q' ∧
           runFuel Q (metered sys Y.units) N' q' = .halt c z) → Goes Q (metered sys Y.units) L Y m₀ t ρ m q s' t' → qchk Q L C Y A n true s' t' = true → Walk Q sys L Y m₀ A t ρ m q N c z moved := by
@@ -156,7 +169,7 @@ theorem qchk_sound (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) 
           · exact .lost k2 fun e => k1 e.1
           · exact (qchk_sound hg hC hY hA n true s' t ρ m q' N' h g2 hrun).back rfl g1 (by omega)
         · split at h
-          · rename_i o t' _
+          · rename_i o t' _ _
             rw [Bool.and_eq_true] at h
             obtain ⟨v, hv⟩ := idle_sound (ρ := ρ) h.1 (K.world.same K.mem.lay.symm) Q.version
             have e : gtree Q.version (.op o t') ρ m = gtree Q.version t' (ρ.push v) m := by simp only [gtree, hv, Option.bind_some]

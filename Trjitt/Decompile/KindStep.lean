@@ -6,7 +6,8 @@ import Trjitt.Decompile.Memory
 # One instruction, and the graph's operation for it
 
 `StepAlu`, `StepLoad`, `StepStore`: what `kstep` accepts as settled, or as the node's next operation, is what the instruction
-does. The program's state goes on as the certificate's does, and the graph's values and memory with it.
+does. The program's state goes on as the certificate's does, and the graph's values and memory with it; or both fail. So the lemmas serve
+both ways: what the graph says of the program, and what code that was written for a graph says of it.
 -/
 
 namespace Trjitt.Decompile.Kind
@@ -38,9 +39,31 @@ def Grows (ρ ρ' : Vals) : Prop := ∀ x : Vl, x.ok ρ.size = true → x.ok ρ'
 theorem Grows.refl (ρ : Vals) : Grows ρ ρ := fun _ h => ⟨h, rfl⟩
 theorem Grows.push (ρ : Vals) (z : UInt64) : Grows ρ (ρ.push z) := fun _ h => ⟨Vl.ok_mono h (by simp), Vl.ev_push h z⟩
 
-theorem stepAlu_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w32 imm : Bool} {op : AluOp} {d : Reg} {a b : Option Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem} {res : Res}
-    (hd : d.toNat < 10) (hs : stepAlu ver σ w32 imm op d a b t = some (σ', t')) (ht : gtree ver t ρ m = some res) (hn : ρ.size = σ.n) :
-    ∃ ρ', gtree ver t' ρ' m = some res ∧ ρ'.size = σ'.n ∧ σ'.units = σ.units ∧ Grows ρ ρ' ∧
+theorem sameAlu_sound {ver : Version} {w32 imm imm' : Bool} {op : AluOp} {a b a' b' : Vl} (h : sameAlu ver op imm a b imm' a' b' = true) (ρ : Vals) :
+    aluV ver w32 imm op (a.ev ρ) (b.ev ρ) = aluV ver w32 imm' op (a'.ev ρ) (b'.ev ρ) := by
+  unfold sameAlu at h
+  simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
+  have flag : ∀ x y, (ver == .v0) = true → (op != .uhmul) = true → aluV ver w32 imm op x y = aluV ver w32 imm' op x y := by
+    intro x y hv ho
+    have hv : ver = .v0 := by revert hv; cases ver <;> first | exact fun _ => rfl | exact fun h => absurd h (by decide)
+    subst hv
+    cases imm <;> cases imm' <;> cases w32 <;> cases op <;> first | rfl | exact absurd ho (by decide)
+  rcases h with ⟨⟨rfl, rfl⟩, rfl⟩ | ⟨⟨hv, ho⟩, ⟨rfl, rfl⟩ | ⟨⟨hc, rfl⟩, rfl⟩⟩
+  · rfl
+  · exact flag _ _ hv ho
+  · rw [flag _ _ hv ho]
+    generalize a.ev ρ = x
+    generalize b.ev ρ = y
+    cases w32 <;> cases op <;> first
+      | exact absurd hc (by decide)
+      | simp only [aluV, evalAlu64, evalAlu32, Bool.false_eq_true, ↓reduceIte, UInt64.add_comm x, UInt64.mul_comm x, UInt64.or_comm x, UInt64.and_comm x, UInt64.xor_comm x,
+          UInt32.add_comm x.toUInt32, UInt32.mul_comm x.toUInt32, UInt32.or_comm x.toUInt32, UInt32.and_comm x.toUInt32, UInt32.xor_comm x.toUInt32]
+
+/-- An operation of two operands: the graph goes on with the same result, or both fail. -/
+theorem stepAlu_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w32 imm : Bool} {op : AluOp} {d : Reg} {a b : Option Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem}
+    (hd : d.toNat < 10) (hs : stepAlu ver σ w32 imm op d a b t = some (σ', t')) (hn : ρ.size = σ.n) :
+    (gtree ver t ρ m = none ∧ ∀ x y, Is ρ a x → Is ρ b y → aluV ver w32 imm op x y = none) ∨
+    ∃ ρ', gtree ver t ρ m = gtree ver t' ρ' m ∧ ρ'.size = σ'.n ∧ σ'.units = σ.units ∧ Grows ρ ρ' ∧
       ∀ p x y, Is ρ a x → Is ρ b y → KRel L σ ρ m p → ∃ v, aluV ver w32 imm op x y = some v ∧ KRel L σ' ρ' m (p.setReg d v) := by
   unfold stepAlu at hs
   split at hs
@@ -48,7 +71,7 @@ theorem stepAlu_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w32 imm : Bool}
     split at hs
     · rename_i v hf
       cases hs
-      refine ⟨ρ, ht, hn, rfl, .refl ρ, fun p x y ha hb hr => ?_⟩
+      refine .inr ⟨ρ, rfl, hn, rfl, .refl ρ, fun p x y ha hb hr => ?_⟩
       obtain ⟨ha1, ha2⟩ := ha a rfl
       obtain ⟨hb1, hb2⟩ := hb b rfl
       obtain ⟨h1, h2⟩ := fold_sound ρ hf ha1 hb1
@@ -57,14 +80,16 @@ theorem stepAlu_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w32 imm : Bool}
       · rename_i w32' imm' op' a' b' t''
         split at hs
         · rename_i hc
-          obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := hc
+          obtain ⟨rfl, rfl, hc⟩ := hc
           cases hs
-          simp only [gtree, gop, Option.bind_eq_some_iff, Option.map_eq_some_iff] at ht
-          obtain ⟨q, ⟨z, hz, rfl⟩, ht⟩ := ht
-          refine ⟨ρ.push z, ht, by simp [KSt.def, hn], rfl, .push ρ z, fun p x y ha hb hr => ?_⟩
-          obtain ⟨ha1, ha2⟩ := ha a rfl
-          obtain ⟨hb1, hb2⟩ := hb b rfl
-          exact ⟨z, by rw [ha2, hb2, hz], hr.defReg (by omega) z⟩
+          have he := sameAlu_sound (w32 := w32) hc ρ
+          simp only [gtree, gop]
+          rw [← he]
+          cases hz : aluV ver w32 imm op (a.ev ρ) (b.ev ρ) with
+          | none => exact .inl ⟨rfl, fun x y ha hb => by rw [(ha a rfl).2, (hb b rfl).2, hz]⟩
+          | some z =>
+            refine .inr ⟨ρ.push z, rfl, by simp [KSt.def, hn], rfl, .push ρ z, fun p x y ha hb hr => ?_⟩
+            exact ⟨z, by rw [(ha a rfl).2, (hb b rfl).2, hz], hr.defReg (by omega) z⟩
         · cases hs
       · cases hs
   · cases hs
@@ -112,6 +137,39 @@ theorem span_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {
       simp only [Vl.ev]; rw [UInt64.add_assoc, UInt64.add_comm c', UInt64.sub_add_cancel]
     rw [e] at this
     exact ⟨this.1, this.2.1⟩
+
+/-- A range that a value is in. -/
+theorem KRel.bound {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (h : KRel L σ ρ m p) {a : Vl} {lo hi : UInt64} (ha : a.ok ρ.size = true) (h1 : lo ≤ a.ev ρ)
+    (h2 : a.ev ρ ≤ hi) : KRel L (σ.bound a lo hi) ρ m p := by
+  unfold KSt.bound
+  split
+  · exact h
+  · split
+    · rename_i l u hs
+      obtain ⟨g1, g2⟩ := span_sound h.bnds hs
+      refine { h with bnds := fun b hb => ?_ }
+      rcases List.mem_cons.mp hb with rfl | hb
+      · refine ⟨ha, ?_, ?_⟩
+        · dsimp only
+          split
+          · exact h1
+          · rw [UInt64.le_iff_toNat_le, UInt64.toNat_ofNat_of_lt' (Nat.lt_of_le_of_lt g1 (UInt64.toNat_lt _))]; exact g1
+        · dsimp only
+          split
+          · exact h2
+          · rename_i hu
+            rw [UInt64.le_iff_toNat_le, UInt64.toNat_ofNat_of_lt' (Nat.lt_trans (Nat.lt_of_not_le hu) (UInt64.toNat_lt _))]; exact g2
+      · exact h.bnds b hb
+    · refine { h with bnds := fun b hb => ?_ }
+      rcases List.mem_cons.mp hb with rfl | hb
+      · exact ⟨ha, h1, h2⟩
+      · exact h.bnds b hb
+
+theorem bound_same (σ : KSt) (a : Vl) (lo hi : UInt64) : (σ.bound a lo hi).n = σ.n ∧ (σ.bound a lo hi).units = σ.units := by
+  unfold KSt.bound
+  split
+  · exact ⟨rfl, rfl⟩
+  · split <;> exact ⟨rfl, rfl⟩
 
 /-- The same variable twice: the distance of the values is that of their spans. -/
 theorem span_dist {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {i : Nat} {c d : UInt64} {l h l' h' : Nat} (hs : σ.span (.v i c) = some (l, h))
@@ -262,18 +320,6 @@ theorem writable_own {L : Lims} {m : GuestMem} (hW : World L m) {c v : UInt64} {
         rw [ite_eq_left hW.heap.2.2]
         rfl
 
-theorem readInput_write_b8 (b : ByteArray) (o : Nat) (v : UInt64) (h : o + 8 ≤ b.size) : readRegionBytes ⟨0, writeBytesLE b o .b8 v, false⟩ .b8 o = v :=
-  read64_write64 b o v h
-
-theorem load_after_self {m m' : GuestMem} {a v : UInt64} (hs : m.store .b8 a v = some m') : m'.load .b8 a = some v := by
-  have hl := store_lay hs
-  obtain ⟨ix, o, hp, rfl⟩ := store_place hs
-  obtain ⟨-, h2, h3⟩ := place_spec hp
-  rw [load_place, place_same hl, hp]
-  simp only [Option.map_some, Option.some.injEq]
-  rw [regionAt_setAt_self h3, readRegion_data]
-  exact readInput_write_b8 _ _ _ h2
-
 /-- A word of zero bytes in the stack or the heap. -/
 theorem load_blank {L : Lims} {m : GuestMem} (hW : World L m) {c : UInt64} {w : MemWidth} (ho : L.own c.toNat w.bytes.toNat = true)
     (hz : ∀ i, i < w.bytes.toNat → ZeroAt m (c.toNat + i)) : m.load w c = some 0 := by
@@ -318,9 +364,148 @@ theorem find_sound {σ : KSt} {ρ : Vals} {m : GuestMem} (hc : ∀ c ∈ σ.cell
   have := hc c (List.mem_of_find?_eq_some hf)
   exact ⟨this.x, by rw [← h1.1, ← h1.2]; exact this.eq⟩
 
-theorem stepLoad_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} {d : Reg} {a : Option Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem} {res : Res}
-    (hd : d.toNat < 10) (hs : stepLoad L σ w d a t = some (σ', t')) (ht : gtree ver t ρ m = some res) (hn : ρ.size = σ.n) :
-    ∃ ρ', gtree ver t' ρ' m = some res ∧ ρ'.size = σ'.n ∧ σ'.units = σ.units ∧ Grows ρ ρ' ∧
+theorem Vl.behind_ev {a b : Vl} {d : UInt64} (h : a.behind b = some d) (ρ : Vals) : a.ev ρ = b.ev ρ + d := by
+  unfold Vl.behind at h
+  split at h
+  · cases h
+    simp only [Vl.ev]
+    rw [UInt64.add_comm, UInt64.sub_add_cancel]
+  · split at h
+    · rename_i e; subst e; cases h
+      simp only [Vl.ev]
+      rw [UInt64.add_assoc]
+      congr 1
+      rw [UInt64.add_comm, UInt64.sub_add_cancel]
+    · cases h
+  · cases h
+
+theorem around_sound {σ : KSt} {ρ : Vals} {m : GuestMem} (hc : ∀ c ∈ σ.cells, CellIs ρ m c) (hA : Apart m) (hF : Fits m) {a x : Vl} {w : MemWidth} {n i : Nat}
+    (h : σ.around a w = some (x, n, i)) :
+    x.ok ρ.size = true ∧ m.load w (a.ev ρ) = some ((x.ev ρ >>> (8 * i).toUInt64) &&& top w) ∧ i + w.bytes.toNat ≤ n ∧ n ≤ 8 ∧ (x.ev ρ).toNat < 2 ^ (8 * n) := by
+  unfold KSt.around at h
+  obtain ⟨c, hm, h⟩ := List.exists_of_findSome?_eq_some h
+  split at h
+  · rename_i d hd
+    split at h
+    · rename_i hle
+      cases h
+      have C := hc c hm
+      refine ⟨C.x, ?_, hle, width_le _, ?_⟩
+      · rw [Vl.behind_ev hd]; exact load_part hA hF C.eq hle
+      · have := load_le C.eq
+        rw [UInt64.le_iff_toNat_le, top_toNat] at this
+        have : 0 < 2 ^ (8 * c.w.bytes.toNat) := Nat.two_pow_pos _
+        omega
+    · cases h
+  · cases h
+
+theorem eat_sound {ver : Version} {σ τ : KSt} {o : GOp} {t t' : GTree} {y : Vl} {ρ : Vals} {m : GuestMem} {z : UInt64} (h : σ.eat o t = some (y, τ, t')) (hn : ρ.size = σ.n)
+    (ho : gop ver ρ m o = some (ρ.push z, m)) :
+    gtree ver t ρ m = gtree ver t' (ρ.push z) m ∧ τ = { σ with n := σ.n + 1 } ∧ y.ok (ρ.push z).size = true ∧ y.ev (ρ.push z) = z := by
+  unfold KSt.eat at h
+  split at h
+  · split at h
+    · rename_i e; subst e
+      cases h
+      refine ⟨by simp only [gtree, ho, Option.bind_some], rfl, by simp [Vl.ok, hn], ?_⟩
+      rw [← hn]; exact Vl.ev_new ρ z
+    · cases h
+  · cases h
+
+theorem maskOp_sound (ver : Version) (ρ : Vals) (m : GuestMem) (x : Vl) (w : MemWidth) :
+    gop ver ρ m (maskOp x w) = some (ρ.push (x.ev ρ &&& top w), m) := by
+  unfold maskOp
+  split
+  · rename_i e; subst e
+    simp only [gop, aluV, ↓reduceIte, evalAlu32, Bool.not_true, Bool.false_and, Bool.false_eq_true, Option.map_some]
+    congr 3
+    apply Sym.u64_ext
+    intro k hk
+    rw [and_top_bit _ _ _, Sym.u32_to64_bit]
+    show (decide (k < 32) && ((x.ev ρ).toBitVec.setWidth 32).getLsbD k) = _
+    rw [BitVec.getLsbD_setWidth]
+    have : (MemWidth.b4.bytes).toNat = 4 := rfl
+    by_cases h : k < 32 <;> simp [h, this]
+  · simp [gop, aluV, evalAlu64, Vl.ev]
+
+theorem shr_small {x : UInt64} {i n : Nat} {w : MemWidth} (hn : n ≤ 8) (h : i + w.bytes.toNat = n) (hx : x.toNat < 2 ^ (8 * n)) : (x >>> (8 * i).toUInt64) &&& top w = x >>> (8 * i).toUInt64 := by
+  have hw := width_pos w
+  apply and_top_of_le
+  rw [UInt64.le_iff_toNat_le, top_toNat, UInt64.toNat_shiftRight]
+  have hs : ((8 * i).toUInt64).toNat = 8 * i := by
+    show (UInt64.ofNat _).toNat = _
+    exact UInt64.toNat_ofNat_of_lt' (by show _ < 2 ^ 64; omega)
+  rw [hs, Nat.mod_eq_of_lt (by omega), Nat.shiftRight_eq_div_pow]
+  have : x.toNat / 2 ^ (8 * i) < 2 ^ (8 * w.bytes.toNat) := by
+    rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← Nat.pow_add]
+    rwa [show 8 * w.bytes.toNat + 8 * i = 8 * n by omega]
+  omega
+
+theorem grows_push2 {ρ : Vals} {y z : UInt64} : Grows ρ ((ρ.push y).push z) := fun x h => by
+  obtain ⟨h1, h2⟩ := Grows.push ρ y x h
+  obtain ⟨h3, h4⟩ := Grows.push (ρ.push y) z x h1
+  exact ⟨h3, h4.trans h2⟩
+
+theorem Grows.trans {ρ ρ' ρ'' : Vals} (h : Grows ρ ρ') (g : Grows ρ' ρ'') : Grows ρ ρ'' := fun x hx => by
+  obtain ⟨h1, h2⟩ := h x hx
+  obtain ⟨h3, h4⟩ := g x h1
+  exact ⟨h3, h4.trans h2⟩
+
+/-- Part of a known word: what the graph's shift and mask give is what the program loads. -/
+theorem stepPart_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} {d : Reg} {x : Vl} {n i : Nat} {t t' : GTree} {ρ : Vals} {m : GuestMem}
+    (hd : d.toNat < 10) (hs : stepPart σ w d x n i t = some (σ', t')) (hn : ρ.size = σ.n) :
+    ∃ ρ', gtree ver t ρ m = gtree ver t' ρ' m ∧ ρ'.size = σ'.n ∧ σ'.units = σ.units ∧ Grows ρ ρ' ∧
+      ∀ p, x.ok ρ.size = true → i + w.bytes.toNat ≤ n → n ≤ 8 → (x.ev ρ).toNat < 2 ^ (8 * n) → KRel L σ ρ m p →
+        KRel L σ' ρ' m (p.setReg d ((x.ev ρ >>> (8 * i).toUInt64) &&& top w)) := by
+  unfold stepPart at hs
+  split at hs
+  · rename_i c
+    cases hs
+    exact ⟨ρ, rfl, hn, rfl, .refl ρ, fun p _ _ _ _ hr => hr.setReg (by omega) (fun w hw => by cases hw; exact ⟨rfl, rfl⟩)⟩
+  · rename_i j c
+    rw [Option.bind_eq_some_iff] at hs
+    obtain ⟨⟨y, τ, t₁⟩, h1, hs⟩ := hs
+    rw [Option.map_eq_some_iff] at hs
+    obtain ⟨⟨z, τ', t₂⟩, h2, hs⟩ := hs
+    cases hs
+    -- the shift
+    have A : ∃ ρ₁, gtree ver t ρ m = gtree ver t₁ ρ₁ m ∧ ρ₁.size = τ.n ∧ τ.units = σ.units ∧ Grows ρ ρ₁ ∧
+        ((Vl.v j c).ok ρ.size = true → i < 8 → y.ok ρ₁.size = true ∧ y.ev ρ₁ = (Vl.v j c).ev ρ >>> (8 * i).toUInt64) ∧ ∀ p, KRel L σ ρ m p → KRel L τ ρ₁ m p := by
+      split at h1
+      · rename_i hi; subst hi; cases h1
+        exact ⟨ρ, rfl, hn, rfl, .refl ρ, fun h _ => ⟨h, by simp⟩, fun p h => h⟩
+      · obtain ⟨e1, rfl, e3, e4⟩ := eat_sound (ver := ver) (m := m) (z := (Vl.v j c).ev ρ >>> ((8 * i).toUInt64 &&& 63)) h1 hn (by simp [gop, aluV, evalAlu64, Vl.ev])
+        refine ⟨_, e1, by simp [hn], rfl, .push ρ _, fun _ hi => ⟨e3, e4.trans ?_⟩, fun p h => h.push _⟩
+        congr 1
+        apply UInt64.toNat_inj.mp
+        have hs : ((8 * i).toUInt64).toNat = 8 * i := by
+          show (UInt64.ofNat _).toNat = _
+          exact UInt64.toNat_ofNat_of_lt' (by show _ < 2 ^ 64; omega)
+        rw [UInt64.toNat_and, hs, show (63 : UInt64).toNat = 2 ^ 6 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+        omega
+    obtain ⟨ρ₁, a1, a2, a3, a4, a5, a6⟩ := A
+    dsimp only at h2 ⊢
+    split at h2
+    · rename_i hw; cases h2
+      refine ⟨ρ₁, a1, by rw [(bound_same _ _ _ _).1]; exact a2, by rw [(bound_same _ _ _ _).2]; exact a3, a4, fun p hx _ h8 hlt hr => ?_⟩
+      have hp := width_pos w
+      obtain ⟨b1, b2⟩ := a5 hx (by omega)
+      rw [shr_small h8 hw hlt, ← b2]
+      exact ((a6 p hr).setReg (by omega) (fun w hw => by cases hw; exact ⟨b1, rfl⟩)).bound b1 (by rw [UInt64.le_iff_toNat_le]; exact Nat.zero_le _)
+        (by rw [b2, ← shr_small h8 hw hlt]; exact and_top_le _ _)
+    · obtain ⟨e1, rfl, e3, e4⟩ := eat_sound (ver := ver) (m := m) h2 a2 (maskOp_sound ver ρ₁ m y w)
+      refine ⟨_, a1.trans e1, by rw [(bound_same _ _ _ _).1]; simp [KSt.set, a2], by rw [(bound_same _ _ _ _).2]; exact a3, a4.trans (.push _ _), fun p hx hle h8 hlt hr => ?_⟩
+      have hp := width_pos w
+      obtain ⟨b1, b2⟩ := a5 hx (by omega)
+      rw [← b2]
+      exact (((a6 p hr).push _).setReg (by omega) (fun w hw => by cases hw; exact ⟨e3, e4.symm⟩)).bound e3 (by rw [UInt64.le_iff_toNat_le]; exact Nat.zero_le _)
+        (by rw [e4]; exact and_top_le _ _)
+
+/-- A load: the graph goes on with the same word, or both fail. -/
+theorem stepLoad_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} {d : Reg} {a : Option Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem}
+    (hd : d.toNat < 10) (hs : stepLoad L σ w d a t = some (σ', t')) (hn : ρ.size = σ.n) :
+    (gtree ver t ρ m = none ∧ ∀ p x, Is ρ a x → KRel L σ ρ m p → p.mem.load w x = none) ∨
+    ∃ ρ', gtree ver t ρ m = gtree ver t' ρ' m ∧ ρ'.size = σ'.n ∧ σ'.units = σ.units ∧ Grows ρ ρ' ∧
       ∀ p x, Is ρ a x → KRel L σ ρ m p → ∃ y, p.mem.load w x = some y ∧ KRel L σ' ρ' m (p.setReg d y) := by
   unfold stepLoad at hs
   split at hs
@@ -329,36 +514,54 @@ theorem stepLoad_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} 
   split at hs
   · rename_i v hf
     cases hs
-    refine ⟨ρ, ht, hn, rfl, .refl ρ, fun p x ha hr => ?_⟩
+    refine .inr ⟨ρ, rfl, hn, rfl, .refl ρ, fun p x ha hr => ?_⟩
     obtain ⟨h1, h2⟩ := find_sound hr.cells hf
     rw [(ha a rfl).2]
     exact ⟨_, h2, hr.setReg (by omega) (fun w hw => by cases hw; exact ⟨h1, rfl⟩)⟩
   · split at hs
     · rename_i hbl
       cases hs
-      refine ⟨ρ, ht, hn, rfl, .refl ρ, fun p x ha hr => ?_⟩
+      refine .inr ⟨ρ, rfl, hn, rfl, .refl ρ, fun p x ha hr => ?_⟩
       rw [(ha a rfl).2]
       exact ⟨0, blank_sound hr hbl, hr.setReg (by omega) (fun w hw => by cases hw; exact ⟨rfl, rfl⟩)⟩
+    dsimp only at hs
+    have part : (match σ.around a w with | some (x, n, i) => stepPart σ w d x n i t | none => none) = some (σ', t') →
+        ∃ ρ', gtree ver t ρ m = gtree ver t' ρ' m ∧ ρ'.size = σ'.n ∧ σ'.units = σ.units ∧ Grows ρ ρ' ∧
+          ∀ p x, Is ρ (some a) x → KRel L σ ρ m p → ∃ y, p.mem.load w x = some y ∧ KRel L σ' ρ' m (p.setReg d y) := by
+      intro hs
+      split at hs
+      · rename_i x n i har
+        obtain ⟨ρ', g1, g2, g3, g4, g5⟩ := stepPart_sound (L := L) (ver := ver) (m := m) hd hs hn
+        refine ⟨ρ', g1, g2, g3, g4, fun p y ha hr => ?_⟩
+        obtain ⟨k1, k2, k3, k4, k5⟩ := around_sound hr.cells hr.world.apart hr.world.fits har
+        exact ⟨_, by rw [(ha a rfl).2]; exact k2, g5 p k1 k3 k4 k5 hr⟩
+      · cases hs
     split at hs
     · rename_i w' a' t''
       split at hs
       · rename_i hc
         obtain ⟨rfl, rfl, hfr⟩ := hc
         cases hs
-        simp only [gtree, gop, Option.bind_eq_some_iff, Option.map_eq_some_iff] at ht
-        obtain ⟨q, ⟨z, hz, rfl⟩, ht⟩ := ht
-        refine ⟨ρ.push z, ht, by simp [KSt.def, hn], rfl, .push ρ z, fun p x ha hr => ?_⟩
+        simp only [gtree, gop]
+        cases hz : m.load w (a.ev ρ) with
+        | none => exact .inl ⟨rfl, fun p x ha hr => by rw [(ha a rfl).2, hr.mem.load w _ (fresh_sound hr.bnds hfr), hz]⟩
+        | some z =>
+        refine .inr ⟨ρ.push z, rfl, by rw [(bound_same _ _ _ _).1]; simp [KSt.def, hn], by rw [(bound_same _ _ _ _).2]; rfl, .push ρ z, fun p x ha hr => ?_⟩
         obtain ⟨h1, h2⟩ := ha a rfl
         have hl : p.mem.load w x = some z := by rw [h2, hr.mem.load w _ (fresh_sound hr.bnds hfr)]; exact hz
         have hk := hr.defReg (d := d) (by omega) z
-        refine ⟨z, hl, { hk with cells := fun c hc => ?_ }⟩
+        have hnew : (Vl.v σ.n 0).ev (ρ.push z) = z := by rw [← hn]; exact Vl.ev_new ρ z
+        have hk : KRel L { σ.def d with cells := ⟨a, w, .v σ.n 0⟩ :: σ.cells } (ρ.push z) m (p.setReg d z) := { hk with cells := fun c hc => ?_ }
+        · exact ⟨z, hl, hk.bound (by simp [Vl.ok, hn]) (by rw [UInt64.le_iff_toNat_le]; exact Nat.zero_le _) (by rw [hnew]; exact load_le hz)⟩
         rcases List.mem_cons.mp hc with rfl | hc
         · refine ⟨Vl.ok_mono h1 (by simp), by simp [Vl.ok, hn], ?_⟩
           show p.mem.load w (a.ev (ρ.push z)) = some ((Vl.v σ.n 0).ev (ρ.push z))
-          rw [Vl.ev_push h1, ← h2, hl, ← hn, Vl.ev_new]
+          rw [Vl.ev_push h1, ← h2, hl, hnew]
         · exact (hr.cells c hc).push z
-      · cases hs
-    · cases hs
+      · exact .inr (part hs)
+    · exact .inr (part hs)
+
+/-! ## Stores into both -/
 
 theorem put_cells {L : Lims} {σ : KSt} {w : MemWidth} {a x : Vl} {ρ : Vals} {m : GuestMem} {p : VmState} {q : GuestMem} {y z : UInt64}
     (ha : Is ρ (some a) y) (hx : Is ρ (some x) z) (hr : KRel L σ ρ m p) (hq : p.mem.store w y z = some q) : ∀ c ∈ (σ.put w a x).cells, CellIs ρ q c := by
@@ -367,11 +570,23 @@ theorem put_cells {L : Lims} {σ : KSt} {w : MemWidth} {a x : Vl} {ρ : Vals} {m
   obtain ⟨x1, x2⟩ := hx x rfl
   simp only [KSt.put, List.mem_append] at hc
   rcases hc with hc | hc
-  · unfold stored at hc
+  · unfold KSt.stored at hc
     split at hc
     · simp only [List.mem_singleton] at hc; subst hc
-      exact ⟨a1, x1, by show q.load .b8 (a.ev ρ) = _; rw [← a2, load_after_self hq, x2]⟩
-    · cases hc
+      refine ⟨a1, x1, ?_⟩
+      show q.load .b8 (a.ev ρ) = _
+      rw [← a2, load_after_self hq, x2, and_top_of_le (by rw [UInt64.le_iff_toNat_le]; exact Nat.le_of_lt_succ (UInt64.toNat_lt _))]
+    · simp only [List.mem_singleton] at hc; subst hc
+      exact ⟨a1, rfl, by show q.load w (a.ev ρ) = _; rw [← a2, load_after_self hq, x2]; rfl⟩
+    · split at hc
+      · rename_i l h hs
+        split at hc
+        · rename_i hle
+          simp only [List.mem_singleton] at hc; subst hc
+          have := (span_sound hr.bnds hs).2
+          exact ⟨a1, x1, by show q.load w (a.ev ρ) = _; rw [← a2, load_after_self hq, x2, and_top_of_le (by rw [UInt64.le_iff_toNat_le]; omega)]⟩
+        · cases hc
+      · cases hc
   · simp only [KSt.kill, List.mem_filter] at hc
     obtain ⟨hm, hap⟩ := hc
     have hC := hr.cells c hm
@@ -381,20 +596,21 @@ theorem put_cells {L : Lims} {σ : KSt} {w : MemWidth} {a x : Vl} {ρ : Vals} {m
     rw [← a2] at this
     exact this
 
-/-- A store of the program: the graph stores the same, or leaves it out. -/
-def StoreStep (L : Lims) (ver : Version) (σ σ' : KSt) (w : MemWidth) (a x : Vl) (t' : GTree) (ρ : Vals) (m : GuestMem) (res : Res) : Prop :=
-  ∃ m', gtree ver t' ρ m' = some res ∧ σ'.n = σ.n ∧ σ'.units = σ.units ∧
+/-- A store of the program: the graph stores the same, or leaves it out, or both fail. -/
+def StoreStep (L : Lims) (ver : Version) (σ σ' : KSt) (w : MemWidth) (a x : Vl) (t t' : GTree) (ρ : Vals) (m : GuestMem) : Prop :=
+  (gtree ver t ρ m = none ∧ ∀ p y z, Is ρ (some a) y → Is ρ (some x) z → KRel L σ ρ m p → p.mem.store w y z = none) ∨
+  ∃ m', gtree ver t ρ m = gtree ver t' ρ m' ∧ σ'.n = σ.n ∧ σ'.units = σ.units ∧
     ∀ p y z, Is ρ (some a) y → Is ρ (some x) z → KRel L σ ρ m p → ∃ q, p.mem.store w y z = some q ∧ KRel L σ' ρ m' { p with mem := q }
 
-theorem dropStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} {a x : Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem} {res : Res}
-    (hs : dropStore L (σ.put w a x) w a t = some (σ', t')) (ht : gtree ver t ρ m = some res) : StoreStep L ver σ σ' w a x t' ρ m res := by
+theorem dropStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} {a x : Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem}
+    (hs : dropStore L (σ.put w a x) w a t = some (σ', t')) : StoreStep L ver σ σ' w a x t t' ρ m := by
   unfold dropStore at hs
   split at hs
   · rename_i c
     split at hs
     · rename_i ho
       cases hs
-      refine ⟨m, ht, rfl, rfl, fun p y z ha hx hr => ?_⟩
+      refine .inr ⟨m, rfl, rfl, rfl, fun p y z ha hx hr => ?_⟩
       have a2 := (ha _ rfl).2
       simp only [Vl.ev] at a2
       obtain ⟨q, hq⟩ := writable_own (v := z) hr.world ho
@@ -416,9 +632,8 @@ theorem dropStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth}
     · cases hs
   · cases hs
 
-theorem stepStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} {a x : Option Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem} {res : Res}
-    (hs : stepStore L σ w a x t = some (σ', t')) (ht : gtree ver t ρ m = some res) :
-    ∃ a' x', a = some a' ∧ x = some x' ∧ StoreStep L ver σ σ' w a' x' t' ρ m res := by
+theorem stepStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} {a x : Option Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem}
+    (hs : stepStore L σ w a x t = some (σ', t')) : ∃ a' x', a = some a' ∧ x = some x' ∧ StoreStep L ver σ σ' w a' x' t t' ρ m := by
   unfold stepStore at hs
   split at hs
   · rename_i a x
@@ -429,16 +644,24 @@ theorem stepStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth}
       · rename_i hc
         obtain ⟨rfl, rfl, rfl⟩ := hc
         cases hs
-        simp only [gtree, gop, Option.bind_eq_some_iff, Option.map_eq_some_iff] at ht
-        obtain ⟨r, ⟨m', hm, rfl⟩, ht⟩ := ht
-        refine ⟨m', ht, rfl, rfl, fun p y z ha hx hr => ?_⟩
+        unfold StoreStep
+        simp only [gtree, gop]
+        cases hm : m.store w (a.ev ρ) (x.ev ρ) with
+        | none =>
+          refine .inl ⟨rfl, fun p y z ha hx hr => ?_⟩
+          rw [(ha a rfl).2, (hx x rfl).2]
+          have := store_isSome hr.mem.lay w (a.ev ρ) (x.ev ρ) (x.ev ρ)
+          rw [hm] at this
+          simpa using this
+        | some m' =>
+        refine .inr ⟨m', rfl, rfl, rfl, fun p y z ha hx hr => ?_⟩
         have a2 := (ha a rfl).2; have x2 := (hx x rfl).2
         rw [← a2, ← x2] at hm
         obtain ⟨q, hq, hM⟩ := hr.mem.store_both hr.world.apart hm
         have hz : ∀ b, InStale (σ.cutZero w a) b → ZeroAt q b := cutZero_sound hr.bnds hr.zero (v := z) (by rw [← a2]; exact hq)
         exact ⟨q, hq, { hr with cells := put_cells ha hx hr hq, mem := hM.mono fun _ h => h.1, world := hr.world.same (store_lay hq), zero := hz }⟩
-      · exact dropStore_sound hs ht
-    · exact dropStore_sound hs ht
+      · exact dropStore_sound hs
+    · exact dropStore_sound hs
   · cases hs
 
 end Trjitt.Decompile.Kind

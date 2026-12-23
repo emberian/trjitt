@@ -8,7 +8,9 @@ What a kept kind of runs is made of: nodes where paths meet, and between them tr
 branch keeps both sides where both were seen; a side nobody saw, and a check that fails, is a `miss`.
 
 * `Vl`: a constant, or a variable plus a constant. Variables belong to one node: its parameters, then what its operations give.
-* `GTree`: operations, branches, and an end: a jump to a node with its arguments, the program's end, or a miss.
+* `GTree`: operations, branches, and an end: a jump to a node with its arguments, the program's end, or a miss. A branch need not be the
+  program's: it may ask for a return address, the target of a `callx` or a range, so that what follows knows it. So a function that several
+  places call is nodes like any other, with the place to return to as a parameter.
 * `call`: a system call ends a tree. Its handler sees `r1` to `r5`, the units, the graph's memory and the return data; what it answers and
   the units it leaves are two more parameters of the node that goes on.
 * `grun`: the graph on a memory. `none` is a miss (or the end of the fuel): then the graph says nothing.
@@ -44,8 +46,6 @@ inductive GOp where
   | endian (e : EndianKind) (a : Vl)
   | load (w : MemWidth) (a : Vl)
   | store (w : MemWidth) (a x : Vl)
-  /-- A miss unless `lo ≤ a ≤ hi`. -/
-  | within (a : Vl) (lo hi : UInt64)
   deriving DecidableEq, Repr, Inhabited
 
 inductive GTree where
@@ -76,7 +76,6 @@ def gop (ver : Version) (ρ : Vals) (m : GuestMem) : GOp → Option (Vals × Gue
   | .endian e a => some (ρ.push (evalEndian e (a.ev ρ)), m)
   | .load w a => (m.load w (a.ev ρ)).map fun x => (ρ.push x, m)
   | .store w a x => (m.store w (a.ev ρ) (x.ev ρ)).map fun m' => (ρ, m')
-  | .within a lo hi => if lo ≤ a.ev ρ ∧ a.ev ρ ≤ hi then some (ρ, m) else none
 
 inductive Res where
   | jump (j : Nat) (ρ : Vals) (m : GuestMem)

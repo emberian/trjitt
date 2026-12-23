@@ -35,12 +35,12 @@ def input : UInt64 := 0x400000000
 /-- Where the loop meets itself: the words left, the sum, the last address and the units are the parameters. -/
 def meet : KSt :=
   { pc := 3, regs := #[some (.v 1 0), some (.k input), some (.v 0 0), some (.v 2 0), none, none, none, none, none, none, some (.k 0x200001000)],
-    frames := [], units := .v 3 0, cells := [], stale := [(0x200000ff8, 0x200001000)], bnds := [], zero := [], n := 4 }
+    frames := [], units := some (.v 3 0), cells := [], stale := [(0x200000ff8, 0x200001000)], bnds := [], zero := [], n := 4 }
 
 def entry : GTree := .op (.load .b8 (.k input)) (.jump 1 #[.v 2 0, .k 0, .k input, .v 1 (0 - 3)])
 def finish (units : UInt64) : GTree := .op (.store .b8 (.k input) (.v 1 0)) (.done (.v 1 0) (.v 3 units))
 def again (addend : Vl) : GTree :=
-  .op (.within (.v 2 8) input 0x4fffffff0) (.op (.load .b8 (.v 2 8)) (.op (.alu false false .add (.v 1 0) addend) (.jump 1 #[.v 0 (0 - 1), .v 5 0, .v 2 8, .v 3 (0 - 7)])))
+  .br false .gt (.v 2 (8 - input)) (.k 0x7fffffff) .miss (.op (.load .b8 (.v 2 8)) (.op (.alu false false .add (.v 1 0) addend) (.jump 1 #[.v 0 (0 - 1), .v 5 0, .v 2 8, .v 3 (0 - 7)])))
 def loop (yes no : GTree) : Graph := ⟨#[entry, .br false .eq (.v 0 0) (.k 0) yes no]⟩
 
 def cert (G : Graph) : KCert := { graph := G, states := #[startSt prog lims, meet], fuel := 16 }
@@ -144,8 +144,14 @@ theorem starts : Starts prog lims vm where
     | n + 10, _, h => omega, rfl⟩
   frames := rfl
   world := by
-    refine ⟨?_, ⟨rfl, by simp [lims, vm, mem, bytes, ByteArray.size], rfl⟩, ⟨rfl, Nat.zero_le _, rfl⟩⟩
-    obtain ⟨s1, s2, s3, s4, a1, a2, -, a4⟩ := sizes
+    refine ⟨?_, ?_, ⟨rfl, by simp [lims, vm, mem, bytes, ByteArray.size], rfl⟩, ⟨rfl, Nat.zero_le _, rfl⟩⟩
+    all_goals obtain ⟨s1, s2, s3, s4, a1, a2, a3, a4⟩ := sizes
+    rotate_left
+    · intro ix
+      cases ix with
+      | ext n => rw [show (regionAt vm.mem (.ext n)).data.size = 0 from none_ext n]; exact Nat.le_of_lt (UInt64.toNat_lt _)
+      | flat r => cases r <;> simp only [regionAt, getRegion, vm, mem, s1, s2, s3, s4, a1, a2, a3, a4] <;> omega
+    clear a3
     intro ix jx i j e hi hj
     change i < (regionAt mem ix).data.size at hi
     change j < (regionAt mem jx).data.size at hj
@@ -203,7 +209,7 @@ def callProg : VerifiedProgram := (verifyProgramWithConfig .v0 callText 0 (.forV
 /-- After the call: the 5 beside the word that it wrote is still known, though the graph never stored it. -/
 def back : KSt :=
   { pc := 5, regs := #[some (.v 0 0), some (.k 0x200000ff8), none, none, none, none, some (.k 5), none, none, none, some (.k 0x200001000)],
-    frames := [], units := .v 1 0, cells := [⟨.k 0x200000ff0, .b8, .k 5⟩], stale := [(0x200000ff0, 0x200000ff8)], bnds := [], zero := [], n := 2 }
+    frames := [], units := some (.v 1 0), cells := [⟨.k 0x200000ff0, .b8, .k 5⟩], stale := [(0x200000ff0, 0x200000ff8)], bnds := [], zero := [], n := 2 }
 
 def callGraph (kept : UInt64) : Graph :=
   ⟨#[.call 7 #[.k 0x200000ff8, .v 0 0, .k 0, .k 0, .k 0] (.v 1 (0 - 5)) 1 #[.v 2 0, .v 3 0], .op (.load .b8 (.k 0x200000ff8)) (.done (.v 2 kept) (.v 1 (0 - 4)))]⟩
@@ -217,7 +223,41 @@ theorem reads_refused : certifyKind callProg lims { spec with reads := fun _ => 
 theorem writes_refused : certifyKind callProg lims { spec with writes := fun _ => none } (callCert 5) = false := by decide +kernel
 theorem call_runs : (grun .v0 host (callGraph 5) 5 2 0 #[0, 1000] mem .empty .empty).map (fun r => (r.r0, r.units)) = some (104, 981) := by decide +kernel
 
+/-! ## One body for two callers -/
+
+/-- ```
+0  mov64 r1, r2     3  callx r6 (5)     5  add64 r1, r1     8  exit
+1  call 5           4  exit             6  stxdw [r10-8], r1
+2  mov64 r1, r0                         7  ldxw r0, [r10-8]
+```
+after `lddw r6` for the target. -/
+def twiceText : ByteArray := ⟨#[
+  0x18, 0x06, 0, 0, 0x38, 0, 0, 0,  0, 0, 0, 0, 1, 0, 0, 0,  0xbf, 0x21, 0, 0, 0, 0, 0, 0,  0x85, 0x10, 0, 0, 3, 0, 0, 0,  0xbf, 0x01, 0, 0, 0, 0, 0, 0,
+  0x8d, 0, 0, 0, 6, 0, 0, 0,  0x95, 0, 0, 0, 0, 0, 0, 0,  0x0f, 0x11, 0, 0, 0, 0, 0, 0,  0x7b, 0x1a, 0xf8, 0xff, 0, 0, 0, 0,  0x61, 0xa0, 0xf8, 0xff, 0, 0, 0, 0,
+  0x95, 0, 0, 0, 0, 0, 0, 0]⟩
+theorem twiceAccepted : (verifyProgramWithConfig .v0 twiceText 0 (.forVersion .v0)).toOption.isSome = true := by decide +kernel
+def twiceProg : VerifiedProgram := (verifyProgramWithConfig .v0 twiceText 0 (.forVersion .v0)).toOption.get twiceAccepted
+
+def deep : Lims := { stack := 8192, heap := 0 }
+
+/-- The function: its argument, the units and where it returns to are the parameters. -/
+def body : KSt :=
+  { pc := 7, regs := #[none, some (.v 0 0), none, none, none, none, some (.k 0x100000038), none, none, none, some (.k 0x200002000)],
+    frames := [⟨.v 2 0, some (.k 0x100000038), none, none, none, 0x200001000⟩], units := some (.v 1 0), cells := [], stale := [(0x200001ff8, 0x200002000)], bnds := [], zero := [], n := 3 }
+
+/-- Doubled, and the low half of it; then the question who called. -/
+def bodyTree (second : UInt64) : GTree :=
+  .op (.alu false false .add (.v 0 0) (.v 0 0)) (.op (.alu true true .mov (.k 0) (.v 3 0))
+    (.br false .eq (.v 2 0) (.k 4) (.jump 1 #[.v 4 0, .v 1 (0 - 6), .k 6]) (.br false .eq (.v 2 0) (.k second) (.done (.v 4 0) (.v 1 (0 - 5))) .miss)))
+def twiceCert (second : UInt64) : KCert := { graph := ⟨#[.jump 1 #[.v 0 0, .v 1 (0 - 3), .k 4], bodyTree second]⟩, states := #[startSt twiceProg deep, body], fuel := 16 }
+
+/-- A call and a `callx` of one function: one node for both. -/
+theorem twice_accepted : certifyKind twiceProg deep spec (twiceCert 6) = true := by decide +kernel
+theorem return_refused : certifyKind twiceProg deep spec (twiceCert 5) = false := by decide +kernel
+theorem twice_runs : (grun .v0 host (twiceCert 6).graph 5 1 0 #[0x80000005, 1000] mem .empty .empty).map (fun r => (r.r0, r.units)) = some (20, 986) := by decide +kernel
+
 end Trjitt.Decompile.Kind.Witness
 
 #trjitt_verify_axioms Trjitt.Decompile.Kind.Witness.sum_run
 #trjitt_verify_axioms Trjitt.Decompile.Kind.Witness.call_accepted
+#trjitt_verify_axioms Trjitt.Decompile.Kind.Witness.twice_accepted

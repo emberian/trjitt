@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
+import Trjitt.Decompile.KindCheck
 import Trjitt.Decompile.SymStep
+import Trjitt.Decompile.SymSound
 
 /-!
 # Two memories that differ in known places
@@ -438,5 +440,155 @@ theorem load_after_apart {m m' : GuestMem} {w w' : MemWidth} {a v b : UInt64} (h
   have hl := store_lay hs
   have h0 : MemRel (fun x => a.toNat ≤ x ∧ x < a.toNat + w'.bytes.toNat) m' m := (MemRel.refl _ m).store_left hs (fun i hi => ⟨by omega, by omega⟩)
   exact h0.load w b (fun i hi hc => by omega)
+
+/-! ## Parts of words -/
+
+theorem width_pos (w : MemWidth) : 0 < w.bytes.toNat := by cases w <;> decide
+theorem width_le (w : MemWidth) : w.bytes.toNat ≤ 8 := by cases w <;> decide
+
+theorem top_toNat (w : MemWidth) : (top w).toNat = 2 ^ (8 * w.bytes.toNat) - 1 := by cases w <;> rfl
+
+theorem top_bit (w : MemWidth) (k : Nat) : (top w).toBitVec.getLsbD k = decide (k < 8 * w.bytes.toNat) := by
+  have h : (top w).toBitVec.toNat = 2 ^ (8 * w.bytes.toNat) - 1 := top_toNat w
+  rw [← BitVec.testBit_toNat, h, Nat.testBit_two_pow_sub_one]
+
+theorem and_top_bit (x : UInt64) (w : MemWidth) (k : Nat) : (x &&& top w).toBitVec.getLsbD k = (decide (k < 8 * w.bytes.toNat) && x.toBitVec.getLsbD k) := by
+  rw [UInt64.toBitVec_and, BitVec.getLsbD_and, top_bit w k, Bool.and_comm]
+
+theorem and_top_le (x : UInt64) (w : MemWidth) : x &&& top w ≤ top w := by
+  rw [UInt64.le_iff_toNat_le, UInt64.toNat_and]; exact Nat.and_le_right
+
+theorem and_top_of_le {x : UInt64} {w : MemWidth} (h : x ≤ top w) : x &&& top w = x := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.le_iff_toNat_le, top_toNat] at h
+  rw [UInt64.toNat_and, top_toNat, Nat.and_two_pow_sub_one_eq_mod]
+  have : 0 < 2 ^ (8 * w.bytes.toNat) := Nat.two_pow_pos _
+  exact Nat.mod_eq_of_lt (by omega)
+
+theorem read_bit (d : ByteArray) (w : MemWidth) (o k : Nat) : (readRegionBytes ⟨0, d, false⟩ w o).toBitVec.getLsbD k = Sym.byteBit d o w.bytes.toNat k := by
+  have key : readRegionBytes ⟨0, d, false⟩ w o = readInput d w o := by cases w <;> rfl
+  rw [key, Sym.readInput_bit]
+
+theorem read_le (d : ByteArray) (w : MemWidth) (o : Nat) : readRegionBytes ⟨0, d, false⟩ w o ≤ top w := by
+  have : readRegionBytes ⟨0, d, false⟩ w o = readRegionBytes ⟨0, d, false⟩ w o &&& top w := by
+    apply Sym.u64_ext
+    intro k hk
+    rw [and_top_bit _ _ _, read_bit]
+    unfold Sym.byteBit
+    by_cases h : k < 8 * w.bytes.toNat <;> simp [h]
+  rw [this]; exact and_top_le _ _
+
+theorem load_le {m : GuestMem} {w : MemWidth} {a v : UInt64} (h : m.load w a = some v) : v ≤ top w := by
+  rw [load_place, Option.map_eq_some_iff] at h
+  obtain ⟨p, -, rfl⟩ := h
+  rw [readRegion_data]; exact read_le _ _ _
+
+theorem findExt_some (exts : Array MemRegion) (a len : UInt64) (q o : Nat) (hq : q < exts.size) (ho : (exts[q]!).offsetOf a len = some o) :
+    ∀ k i, q - i = k → i ≤ q → findExtRegionIdxGo exts a len i ≠ none
+  | 0, i, _, hi => by
+    rw [findExtRegionIdxGo, dite_eq_left (by omega)]
+    have : i = q := by omega
+    subst this
+    rw [getElem!_pos exts i hq] at ho
+    rw [ho]; simp
+  | k + 1, i, hk, hi => by
+    rw [findExtRegionIdxGo, dite_eq_left (by omega)]
+    split
+    · simp
+    · exact findExt_some exts a len q o hq ho k (i + 1) (by omega) (by omega)
+
+theorem offsetOf_some {r : MemRegion} {a len : UInt64} (h1 : r.vaddr.toNat ≤ a.toNat) (h2 : a.toNat + len.toNat ≤ r.vaddr.toNat + r.data.size) :
+    r.offsetOf a len = some (a.toNat - r.vaddr.toNat) := by
+  unfold MemRegion.offsetOf
+  have hge : a ≥ r.vaddr := by rw [ge_iff_le, UInt64.le_iff_toNat_le]; exact h1
+  rw [ite_eq_left hge]
+  dsimp only
+  rw [UInt64.toNat_sub_of_le _ _ hge, ite_eq_left (by omega)]
+
+/-- A range inside a region is found there. -/
+theorem place_in {m : GuestMem} (hA : Apart m) {a len : UInt64} {ix : RIx} {o : Nat} (hl : 0 < len.toNat) (hi : ∀ i, ix = .ext i → i < m.extRegions.size)
+    (h1 : a.toNat = (regionAt m ix).vaddr.toNat + o) (h2 : o + len.toNat ≤ (regionAt m ix).data.size) : place m a len = some (ix, o) := by
+  have ho : (regionAt m ix).offsetOf a len = some o := by rw [offsetOf_some (by omega) (by omega)]; congr 1; omega
+  have hsome : place m a len ≠ none := by
+    unfold place
+    split
+    · simp
+    split
+    · simp
+    split
+    · simp
+    split
+    · simp
+    rename_i e1 e2 e3 e4
+    cases ix with
+    | flat r => cases r <;> simp only [regionAt, getRegion] at ho <;> simp_all
+    | ext q =>
+      have := findExt_some m.extRegions a len q o (hi q rfl) ho _ 0 rfl (Nat.zero_le _)
+      simp only [ne_eq, Option.map_eq_none_iff]
+      exact this
+  obtain ⟨⟨jx, o'⟩, hp⟩ := Option.ne_none_iff_exists'.mp hsome
+  obtain ⟨g1, g2, -⟩ := place_spec hp
+  by_cases e : ix = jx
+  · subst e
+    rw [hp]; congr 2; omega
+  · exact (hA ix jx o o' e (by omega) (by omega) (by omega)).elim
+
+/-- No region goes past the last address. -/
+def Fits (m : GuestMem) : Prop := ∀ ix, (regionAt m ix).vaddr.toNat + (regionAt m ix).data.size ≤ 2 ^ 64
+
+theorem Fits.same {p g : GuestMem} (h : SameLay p g) (hp : Fits p) : Fits g := fun ix => by rw [← (h.reg ix).1, ← (h.reg ix).2.1]; exact hp ix
+
+/-- **Part of a loaded word** is part of its value. -/
+theorem load_part {m : GuestMem} (hA : Apart m) (hF : Fits m) {W w : MemWidth} {a d v : UInt64} (h : m.load W a = some v) (hd : d.toNat + w.bytes.toNat ≤ W.bytes.toNat) :
+    m.load w (a + d) = some ((v >>> (8 * d.toNat).toUInt64) &&& top w) := by
+  rw [load_place, Option.map_eq_some_iff] at h
+  obtain ⟨⟨ix, o⟩, hp, rfl⟩ := h
+  obtain ⟨g1, g2, g3⟩ := place_spec hp
+  have hW := width_le W
+  have hw := width_pos w
+  have hov := hF ix
+  have e : (a + d).toNat = a.toNat + d.toNat := by rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt (by omega)
+  rw [load_place, place_in hA (o := o + d.toNat) hw g3 (by omega) (by omega)]
+  simp only [Option.map_some, Option.some.injEq]
+  rw [readRegion_data, readRegion_data (regionAt m ix) W]
+  apply Sym.u64_ext
+  intro k hk
+  have hs : ((8 * d.toNat).toUInt64).toNat = 8 * d.toNat := by
+    show (UInt64.ofNat _).toNat = _
+    exact UInt64.toNat_ofNat_of_lt' (by show _ < 2 ^ 64; omega)
+  rw [and_top_bit _ _ _, Sym.u64_shr_bit _ _ (by rw [hs]; omega), hs, read_bit, read_bit]
+  unfold Sym.byteBit
+  by_cases hb : k < 8 * w.bytes.toNat
+  · rw [show (8 * d.toNat + k) / 8 = d.toNat + k / 8 by omega, show (8 * d.toNat + k) % 8 = k % 8 by omega]
+    simp only [hb, show 8 * d.toNat + k < 8 * W.bytes.toNat by omega, decide_true, Bool.true_and]
+    rw [Nat.add_assoc]
+  · simp [hb]
+
+/-- What a store leaves where it stored. -/
+theorem load_after_self {m m' : GuestMem} {w : MemWidth} {a v : UInt64} (hs : m.store w a v = some m') : m'.load w a = some (v &&& top w) := by
+  have hl := store_lay hs
+  obtain ⟨ix, o, hp, rfl⟩ := store_place hs
+  obtain ⟨-, h2, h3⟩ := place_spec hp
+  rw [load_place, place_same hl, hp]
+  simp only [Option.map_some, Option.some.injEq]
+  rw [regionAt_setAt_self h3, readRegion_data]
+  have hw := width_le w
+  apply Sym.u64_ext
+  intro k hk
+  rw [and_top_bit _ _ _, read_bit]
+  unfold Sym.byteBit
+  by_cases hb : k < 8 * w.bytes.toNat
+  · rw [Sym.writeBytesLE_get! _ _ _ _ _ h2, ite_eq_left (by omega)]
+    simp only [hb, decide_true, Bool.true_and]
+    rw [show o + k / 8 - o = k / 8 by omega]
+    have := Sym.bsel_bit v (k / 8) (k % 8) (by omega)
+    simp only [show k % 8 < 8 by omega, decide_true, Bool.true_and, show 8 * (k / 8) + k % 8 = k by omega] at this
+    rw [← this]
+    unfold Sym.selByte
+    generalize (v >>> (8 * (k / 8)).toUInt64) = z
+    show (BitVec.setWidth 8 (z &&& 255).toBitVec).getLsbD (k % 8) = _
+    rw [BitVec.getLsbD_setWidth]
+    simp [show k % 8 < 8 by omega]
+  · simp [hb]
 
 end Trjitt.Decompile.Kind

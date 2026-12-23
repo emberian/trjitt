@@ -40,7 +40,7 @@ theorem Is.push {ρ : Vals} {x : Option Vl} {y : UInt64} (h : Is ρ x y) (z : UI
   exact ⟨Vl.ok_mono h1 (by simp), by rw [Vl.ev_push h1]; exact h2⟩
 
 structure FrameIs (ρ : Vals) (f : KFrame) (c : CallFrame) : Prop where
-  ret : c.returnPc = f.ret
+  ret : f.ret.ok ρ.size = true ∧ c.returnPc = (f.ret.ev ρ).toNat
   r6 : Is ρ f.r6 c.savedR6
   r7 : Is ρ f.r7 c.savedR7
   r8 : Is ρ f.r8 c.savedR8
@@ -48,7 +48,7 @@ structure FrameIs (ρ : Vals) (f : KFrame) (c : CallFrame) : Prop where
   r10 : c.savedR10 = f.r10
 
 theorem FrameIs.push {ρ : Vals} {f : KFrame} {c : CallFrame} (h : FrameIs ρ f c) (z : UInt64) : FrameIs (ρ.push z) f c :=
-  ⟨h.ret, h.r6.push z, h.r7.push z, h.r8.push z, h.r9.push z, h.r10⟩
+  ⟨⟨Vl.ok_mono h.ret.1 (by simp), by rw [Vl.ev_push h.ret.1]; exact h.ret.2⟩, h.r6.push z, h.r7.push z, h.r8.push z, h.r9.push z, h.r10⟩
 
 /-- The callers, innermost first. -/
 inductive FramesAre (ρ : Vals) : List KFrame → List CallFrame → Prop
@@ -68,16 +68,17 @@ theorem FramesAre.length {ρ : Vals} {l : List KFrame} {k : List CallFrame} (h :
 /-- An address in one of the ranges. -/
 def InStale (l : List (Nat × Nat)) (x : Nat) : Prop := ∃ s ∈ l, s.1 ≤ x ∧ x < s.2
 
-/-- The stack and the heap are where they are, may be written, and no two regions share an address. -/
+/-- The stack and the heap are where they are, may be written, no two regions share an address, and none goes past the last. -/
 structure World (L : Lims) (m : GuestMem) : Prop where
   apart : Apart m
+  fits  : Fits m
   stack : m.stack.vaddr = 0x200000000 ∧ L.stack ≤ m.stack.data.size ∧ m.stack.writable = true
   heap  : m.heap.vaddr = 0x300000000 ∧ L.heap ≤ m.heap.data.size ∧ m.heap.writable = true
 
 theorem World.same {L : Lims} {m m' : GuestMem} (h : World L m) (hl : SameLay m' m) : World L m' := by
   have e1 := hl.reg (.flat .stack); have e2 := hl.reg (.flat .heap)
   simp only [regionAt, getRegion] at e1 e2
-  exact ⟨h.apart.same hl.symm, ⟨e1.1.trans h.stack.1, by rw [e1.2.1]; exact h.stack.2.1, e1.2.2.trans h.stack.2.2⟩,
+  exact ⟨h.apart.same hl.symm, h.fits.same hl.symm, ⟨e1.1.trans h.stack.1, by rw [e1.2.1]; exact h.stack.2.1, e1.2.2.trans h.stack.2.2⟩,
     ⟨e2.1.trans h.heap.1, by rw [e2.2.1]; exact h.heap.2.1, e2.2.2.trans h.heap.2.2⟩⟩
 
 structure CellIs (ρ : Vals) (m : GuestMem) (c : Cell) : Prop where
@@ -110,7 +111,7 @@ structure KRel (L : Lims) (σ : KSt) (ρ : Vals) (m : GuestMem) (p : VmState) : 
   ssz : σ.regs.size = 11
   regs : ∀ r, r < 11 → Is ρ (σ.regs.getD r none) p.regs[r]!
   frames : FramesAre ρ σ.frames p.frames.toList.reverse
-  units : σ.units.ok ρ.size = true ∧ p.cu.toUInt64 = σ.units.ev ρ
+  units : Is ρ σ.units p.cu.toUInt64
   cells : ∀ c ∈ σ.cells, CellIs ρ p.mem c
   mem : MemRel (InStale σ.stale) p.mem m
   bnds : ∀ b ∈ σ.bnds, BndIs ρ b
@@ -166,7 +167,7 @@ theorem KRel.push (h : KRel L σ ρ m p) (z : UInt64) : KRel L { σ with n := σ
   ssz := h.ssz
   regs := fun r hr => (h.regs r hr).push z
   frames := h.frames.push z
-  units := ⟨Vl.ok_mono h.units.1 (by simp), by rw [Vl.ev_push h.units.1]; exact h.units.2⟩
+  units := h.units.push z
   cells := fun c hc => (h.cells c hc).push z
   mem := h.mem
   bnds := fun b hb => (h.bnds b hb).push z

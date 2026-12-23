@@ -5,8 +5,8 @@ import Trjitt.Decompile.Residual
 /-!
 # Every instruction the check knows
 
-`kstep_sound`: where `kstep` goes on, the machine makes one step, and what the certificate says of it stays true; where `kstep`
-halts, the program ends with the value and the units of the graph's end.
+`kstep_sound`: where `kstep` goes on, the machine makes one step, and what the certificate says of it stays true, or the machine stops with an
+error and the graph gives nothing; where `kstep` halts, the program ends with the value and the units of the graph's end.
 -/
 
 namespace Trjitt.Decompile.Kind
@@ -29,7 +29,11 @@ theorem KRel.next {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (h : KRel 
   ssz := h.ssz
   regs := h.regs
   frames := h.frames
-  units := ⟨Vl.ok_plus _ h.units.1, by rw [show (σ.next nx).units = σ.units.plus (0 - 1) from rfl, Vl.ev_plus]; exact cu_step h.units.2⟩
+  units := fun v hv => by
+    simp only [KSt.next, Option.map_eq_some_iff] at hv
+    obtain ⟨u, hu, rfl⟩ := hv
+    obtain ⟨h1, h2⟩ := h.units u hu
+    exact ⟨Vl.ok_plus _ h1, by rw [Vl.ev_plus]; exact cu_step h2⟩
   cells := h.cells
   mem := h.mem
   bnds := h.bnds
@@ -37,29 +41,34 @@ theorem KRel.next {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (h : KRel 
   own := h.own
   zero := h.zero
 
-/-- The rest of the tree gives the same, the units are one less, and the machine follows. -/
-def Follow (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ σ' : KSt) (t' : GTree) (ρ : Vals) (m : GuestMem) (res : Res) : Prop :=
-  ∃ ρ' m', gtree P.version t' ρ' m' = some res ∧ ρ'.size = σ'.n ∧
-    (σ.units.ok ρ.size = true → σ'.units.ok ρ'.size = true ∧ σ'.units.ev ρ' = σ.units.ev ρ + (0 - 1)) ∧
+/-- One unit less, where units are known. -/
+def Paid (σ σ' : KSt) (ρ ρ' : Vals) : Prop := ∀ v, σ.units = some v → v.ok ρ.size = true → ∃ v', σ'.units = some v' ∧ v'.ok ρ'.size = true ∧ v'.ev ρ' = v.ev ρ + (0 - 1)
+
+/-- The rest of the tree gives what the tree gives, one unit is paid, and the machine follows. -/
+def Follow (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ σ' : KSt) (t t' : GTree) (ρ : Vals) (m : GuestMem) : Prop :=
+  ∃ ρ' m', gtree P.version t ρ m = gtree P.version t' ρ' m' ∧ ρ'.size = σ'.n ∧ Paid σ σ' ρ ρ' ∧
     ∀ p, 0 < p.cu → KRel L σ ρ m p → ∃ p', stepInsn P sys p = .cont p' ∧ p'.cu = p.cu - 1 ∧ KRel L σ' ρ' m' p'
 
-def Ends (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ : KSt) (ρ : Vals) (m : GuestMem) (res : Res) : Prop :=
-  ∃ r u, res = .done r u m ∧ u = σ.units.ev ρ + (0 - 1) ∧
+/-- The tree gives nothing, and the machine stops with an error. -/
+def Fails (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ : KSt) (t : GTree) (ρ : Vals) (m : GuestMem) : Prop :=
+  gtree P.version t ρ m = none ∧ ∀ p, 0 < p.cu → KRel L σ ρ m p → ∃ c q, stepInsn P sys p = .halt c q ∧ c ≠ .ok
+
+def Ends (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ : KSt) (t : GTree) (ρ : Vals) (m : GuestMem) : Prop :=
+  ∃ r u, gtree P.version t ρ m = some (.done r u m) ∧ (∀ v, σ.units = some v → u = v.ev ρ + (0 - 1)) ∧
     ∀ p, 0 < p.cu → KRel L σ ρ m p → ∃ q, stepInsn P sys p = .halt .ok q ∧ q.getReg 0 = r ∧ q.cu = p.cu - 1 ∧ (q.returnData = p.returnData ∧ q.returnProgramId = p.returnProgramId) ∧ World L q.mem ∧ MemRel (OwnAddr L) q.mem m
 
-def Good (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ : KSt) (ρ : Vals) (m : GuestMem) (res : Res) : Next → Prop
-  | .one σ' t' => Follow P sys L σ σ' t' ρ m res
-  | .two σ₁ t₁ σ₂ t₂ => Follow P sys L σ σ₁ t₁ ρ m res ∨ Follow P sys L σ σ₂ t₂ ρ m res
-  | .halt => Ends P sys L σ ρ m res
+/-- What `kstep` says of one instruction. -/
+def Good (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ : KSt) (t : GTree) (ρ : Vals) (m : GuestMem) : Next → Prop
+  | .one σ' t' => Fails P sys L σ t ρ m ∨ Follow P sys L σ σ' t t' ρ m
+  | .two σ₁ t₁ σ₂ t₂ => Follow P sys L σ σ₁ t t₁ ρ m ∨ Follow P sys L σ σ₂ t t₂ ρ m
+  | .halt => Ends P sys L σ t ρ m
 
-theorem units_next {σ σ' : KSt} {ρ ρ' : Vals} (nx : Nat) (hu : σ'.units = σ.units) (hg : Grows ρ ρ') :
-    σ.units.ok ρ.size = true → (σ'.next nx).units.ok ρ'.size = true ∧ (σ'.next nx).units.ev ρ' = σ.units.ev ρ + (0 - 1) := by
-  intro hk
+theorem units_next {σ σ' : KSt} {ρ ρ' : Vals} (nx : Nat) (hu : σ'.units = σ.units) (hg : Grows ρ ρ') : Paid σ (σ'.next nx) ρ ρ' := by
+  intro v hv hk
   obtain ⟨h1, h2⟩ := hg _ hk
-  rw [show (σ'.next nx).units = σ.units.plus (0 - 1) from by rw [← hu]; rfl]
-  exact ⟨Vl.ok_plus _ h1, by rw [Vl.ev_plus, h2]⟩
+  exact ⟨v.plus (0 - 1), by rw [show (σ'.next nx).units = σ'.units.map (·.plus (0 - 1)) from rfl, hu, hv]; rfl, Vl.ok_plus _ h1, by rw [Vl.ev_plus, h2]⟩
 
-variable {σ : KSt} {ρ : Vals} {m : GuestMem} {res : Res}
+variable {σ : KSt} {ρ : Vals} {m : GuestMem}
 
 theorem Is.const (ρ : Vals) (c : UInt64) : Is ρ (some (.k c)) c := fun v hv => by cases hv; exact ⟨rfl, rfl⟩
 
@@ -72,42 +81,53 @@ theorem Is.plus {x : Option Vl} {y : UInt64} (h : Is ρ x y) (c : UInt64) : Is �
 
 /-- An operation of two operands. -/
 theorem alu_follow (hn : ρ.size = σ.n) {nx : Nat} {w32 imm : Bool} {op : AluOp} {d : Reg} {a b : Option Vl} {t t' : GTree} {σ' : KSt}
-    (hd : d.toNat < 10) (hs : stepAlu P.version σ w32 imm op d a b t = some (σ', t')) (ht : gtree P.version t ρ m = some res) (x y : VmState → UInt64)
+    (hd : d.toNat < 10) (hs : stepAlu P.version σ w32 imm op d a b t = some (σ', t')) (x y : VmState → UInt64)
     (hxy : ∀ p, KRel L σ ρ m p → Is ρ a (x p) ∧ Is ρ b (y p))
-    (hi : ∀ p v, 0 < p.cu → p.pc = σ.pc → aluV P.version w32 imm op (x p) (y p) = some v →
-      stepInsn P sys p = .cont { p.setReg d v with cu := p.cu - 1, pc := nx }) : Follow P sys L σ (σ'.next nx) t' ρ m res := by
-  obtain ⟨ρ', h1, h2, h3, h4, h5⟩ := stepAlu_sound (L := L) hd hs ht hn
-  refine ⟨ρ', m, h1, h2, units_next nx h3 h4, fun p hc hr => ?_⟩
-  obtain ⟨ha, hb⟩ := hxy p hr
-  obtain ⟨v, hv, hk⟩ := h5 p _ _ ha hb hr
-  exact ⟨_, hi p v hc hr.pc hv, rfl, hk.next nx⟩
+    (hi : ∀ p, 0 < p.cu → p.pc = σ.pc → (∀ v, aluV P.version w32 imm op (x p) (y p) = some v → stepInsn P sys p = .cont { p.setReg d v with cu := p.cu - 1, pc := nx }) ∧
+      (aluV P.version w32 imm op (x p) (y p) = none → ∃ c q, stepInsn P sys p = .halt c q ∧ c ≠ .ok)) :
+    Good P sys L σ t ρ m (.one (σ'.next nx) t') := by
+  rcases stepAlu_sound (L := L) (m := m) hd hs hn with ⟨h1, h2⟩ | ⟨ρ', h1, h2, h3, h4, h5⟩
+  · refine .inl ⟨h1, fun p hc hr => ?_⟩
+    obtain ⟨ha, hb⟩ := hxy p hr
+    exact (hi p hc hr.pc).2 (h2 _ _ ha hb)
+  · refine .inr ⟨ρ', m, h1, h2, units_next nx h3 h4, fun p hc hr => ?_⟩
+    obtain ⟨ha, hb⟩ := hxy p hr
+    obtain ⟨v, hv, hk⟩ := h5 p _ _ ha hb hr
+    exact ⟨_, (hi p hc hr.pc).1 v hv, rfl, hk.next nx⟩
 
 theorem load_follow (hn : ρ.size = σ.n) {nx : Nat} {w : MemWidth} {d : Reg} {a : Option Vl} {t t' : GTree} {σ' : KSt}
-    (hd : d.toNat < 10) (hs : stepLoad L σ w d a t = some (σ', t')) (ht : gtree P.version t ρ m = some res) (x : VmState → UInt64)
+    (hd : d.toNat < 10) (hs : stepLoad L σ w d a t = some (σ', t')) (x : VmState → UInt64)
     (hx : ∀ p, KRel L σ ρ m p → Is ρ a (x p))
-    (hi : ∀ p v, 0 < p.cu → p.pc = σ.pc → p.mem.load w (x p) = some v → stepInsn P sys p = .cont { p.setReg d v with cu := p.cu - 1, pc := nx }) :
-    Follow P sys L σ (σ'.next nx) t' ρ m res := by
-  obtain ⟨ρ', h1, h2, h3, h4, h5⟩ := stepLoad_sound (L := L) hd hs ht hn
-  refine ⟨ρ', m, h1, h2, units_next nx h3 h4, fun p hc hr => ?_⟩
-  obtain ⟨v, hv, hk⟩ := h5 p _ (hx p hr) hr
-  exact ⟨_, hi p v hc hr.pc hv, rfl, hk.next nx⟩
+    (hi : ∀ p, 0 < p.cu → p.pc = σ.pc → (∀ v, p.mem.load w (x p) = some v → stepInsn P sys p = .cont { p.setReg d v with cu := p.cu - 1, pc := nx }) ∧
+      (p.mem.load w (x p) = none → ∃ c q, stepInsn P sys p = .halt c q ∧ c ≠ .ok)) :
+    Good P sys L σ t ρ m (.one (σ'.next nx) t') := by
+  rcases stepLoad_sound (L := L) (ver := P.version) (m := m) hd hs hn with ⟨h1, h2⟩ | ⟨ρ', h1, h2, h3, h4, h5⟩
+  · exact .inl ⟨h1, fun p hc hr => (hi p hc hr.pc).2 (h2 p _ (hx p hr) hr)⟩
+  · refine .inr ⟨ρ', m, h1, h2, units_next nx h3 h4, fun p hc hr => ?_⟩
+    obtain ⟨v, hv, hk⟩ := h5 p _ (hx p hr) hr
+    exact ⟨_, (hi p hc hr.pc).1 v hv, rfl, hk.next nx⟩
 
 theorem store_follow (hn : ρ.size = σ.n) {nx : Nat} {w : MemWidth} {a b : Option Vl} {t t' : GTree} {σ' : KSt}
-    (hs : stepStore L σ w a b t = some (σ', t')) (ht : gtree P.version t ρ m = some res) (x y : VmState → UInt64)
+    (hs : stepStore L σ w a b t = some (σ', t')) (x y : VmState → UInt64)
     (hxy : ∀ p, KRel L σ ρ m p → Is ρ a (x p) ∧ Is ρ b (y p))
-    (hi : ∀ p q, 0 < p.cu → p.pc = σ.pc → p.mem.store w (x p) (y p) = some q → stepInsn P sys p = .cont { p with mem := q, cu := p.cu - 1, pc := nx }) :
-    Follow P sys L σ (σ'.next nx) t' ρ m res := by
-  obtain ⟨a', b', rfl, rfl, m', h1, h2, h3, h5⟩ := stepStore_sound hs ht
-  refine ⟨ρ, m', h1, by rw [hn]; exact h2.symm, units_next nx h3 (.refl ρ), fun p hc hr => ?_⟩
-  obtain ⟨ha, hb⟩ := hxy p hr
-  obtain ⟨q, hq, hk⟩ := h5 p _ _ ha hb hr
-  exact ⟨_, hi p q hc hr.pc hq, rfl, hk.next nx⟩
+    (hi : ∀ p, 0 < p.cu → p.pc = σ.pc → (∀ q, p.mem.store w (x p) (y p) = some q → stepInsn P sys p = .cont { p with mem := q, cu := p.cu - 1, pc := nx }) ∧
+      (p.mem.store w (x p) (y p) = none → ∃ c q, stepInsn P sys p = .halt c q ∧ c ≠ .ok)) :
+    Good P sys L σ t ρ m (.one (σ'.next nx) t') := by
+  obtain ⟨a', b', rfl, rfl, h⟩ := stepStore_sound (ver := P.version) (ρ := ρ) (m := m) hs
+  rcases h with ⟨h1, h2⟩ | ⟨m', h1, h2, h3, h5⟩
+  · refine .inl ⟨h1, fun p hc hr => ?_⟩
+    obtain ⟨ha, hb⟩ := hxy p hr
+    exact (hi p hc hr.pc).2 (h2 p _ _ ha hb hr)
+  · refine .inr ⟨ρ, m', h1, by rw [hn]; exact h2.symm, units_next nx h3 (.refl ρ), fun p hc hr => ?_⟩
+    obtain ⟨ha, hb⟩ := hxy p hr
+    obtain ⟨q, hq, hk⟩ := h5 p _ _ ha hb hr
+    exact ⟨_, (hi p hc hr.pc).1 q hq, rfl, hk.next nx⟩
 
 /-- An instruction that the graph has nothing for. -/
-theorem plain_follow {σ' : KSt} {nx : Nat} {t : GTree} (ht : gtree P.version t ρ m = some res) (hn : ρ.size = σ'.n) (hu : σ'.units = σ.units)
+theorem plain_follow {σ' : KSt} {nx : Nat} {t : GTree} (hn : ρ.size = σ'.n) (hu : σ'.units = σ.units)
     (hi : ∀ p, 0 < p.cu → KRel L σ ρ m p → ∃ q, q.cu = p.cu ∧ stepInsn P sys p = .cont { q with cu := q.cu - 1, pc := nx } ∧ KRel L σ' ρ m q) :
-    Follow P sys L σ (σ'.next nx) t ρ m res := by
-  refine ⟨ρ, m, ht, hn, units_next nx hu (.refl ρ), fun p hc hr => ?_⟩
+    Good P sys L σ t ρ m (.one (σ'.next nx) t) := by
+  refine .inr ⟨ρ, m, rfl, hn, units_next nx hu (.refl ρ), fun p hc hr => ?_⟩
   obtain ⟨q, h0, h1, h2⟩ := hi p hc hr
   exact ⟨_, h1, by rw [← h0], h2.next nx⟩
 
@@ -136,7 +156,7 @@ theorem FramesAre.put {i : Nat} {z : UInt64} (h : ρ.getD i 0 = z) {l : List KFr
     FramesAre ρ (l.map (.put i z)) k := by
   induction hF with
   | nil => exact .nil
-  | cons hf _ ih => exact .cons ⟨hf.ret, hf.r6.put h, hf.r7.put h, hf.r8.put h, hf.r9.put h, hf.r10⟩ ih
+  | cons hf _ ih => exact .cons ⟨⟨Vl.ok_put hf.ret.1, by rw [show (KFrame.put i z _).ret = Vl.put i z _ from rfl, Vl.ev_put h]; exact hf.ret.2⟩, hf.r6.put h, hf.r7.put h, hf.r8.put h, hf.r9.put h, hf.r10⟩ ih
 
 /-- What a variable is worth may be written in its place. -/
 theorem KRel.learn {i : Nat} {z : UInt64} {p : VmState} (h : ρ.getD i 0 = z) (hr : KRel L σ ρ m p) : KRel L (σ.learn i z) ρ m p where
@@ -151,7 +171,7 @@ theorem KRel.learn {i : Nat} {z : UInt64} {p : VmState} (h : ρ.getD i 0 = z) (h
       cases σ.regs[r]? <;> rfl
     rw [e]; exact this
   frames := hr.frames.put h
-  units := ⟨Vl.ok_put hr.units.1, by rw [show (σ.learn i z).units = σ.units.put i z from rfl, Vl.ev_put h]; exact hr.units.2⟩
+  units := hr.units.put h
   cells := fun c hc => by
     simp only [KSt.learn, List.mem_map] at hc
     obtain ⟨d, hd, rfl⟩ := hc
@@ -176,45 +196,119 @@ theorem KRel.equal {a b : Vl} {p : VmState} (h : a.ev ρ = b.ev ρ) (hr : KRel L
     rw [← h, UInt64.add_sub_cancel]
   · exact hr
 
-theorem equal_same (a b : Vl) : (σ.equal a b).n = σ.n ∧ ((σ.equal a b).units.ok ρ.size = true ∧ (σ.equal a b).units.ev ρ = σ.units.ev ρ ∨ a.ev ρ ≠ b.ev ρ ∨ σ.units.ok ρ.size = false) := by
-  unfold KSt.equal
+/-- What a side of a branch says holds there. -/
+theorem KRel.side {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} {p : VmState} (ha : a.ok ρ.size = true) (h : jccV w32 c (a.ev ρ) (b.ev ρ) = yes) (hr : KRel L σ ρ m p) :
+    KRel L (σ.side w32 c a b yes) ρ m p := by
+  unfold KSt.side
   split
-  · rename_i i c y
-    refine ⟨rfl, ?_⟩
-    by_cases h : (Vl.v i c).ev ρ = (Vl.k y).ev ρ
-    · cases hu : σ.units.ok ρ.size with
-      | false => exact .inr (.inr rfl)
-      | true =>
-        refine .inl ⟨Vl.ok_put hu, Vl.ev_put ?_ _⟩
-        simp only [Vl.ev] at h
-        rw [← h, UInt64.add_sub_cancel]
-    · exact .inr (.inl h)
-  · refine ⟨rfl, ?_⟩
-    cases hu : σ.units.ok ρ.size with
-    | false => exact .inr (.inr rfl)
-    | true => exact .inl ⟨rfl, rfl⟩
+  · exact hr
+  rename_i h32
+  have h32 : w32 = false := by simpa using h32
+  subst h32
+  have ev_k : ∀ y, (Vl.k y).ev ρ = y := fun _ => rfl
+  have lo : ∀ x : UInt64, 0 ≤ x := fun x => by rw [UInt64.le_iff_toNat_le]; exact Nat.zero_le _
+  have hi : ∀ x : UInt64, x ≤ 0xffffffffffffffff := fun x => by rw [UInt64.le_iff_toNat_le]; exact Nat.le_of_lt_succ (UInt64.toNat_lt _)
+  split <;> simp only [jccV, Bool.false_eq_true, ↓reduceIte, evalJcc64, decide_eq_true_eq, decide_eq_false_iff_not, ev_k, beq_iff_eq, bne_eq_false_iff_eq] at h
+  · exact hr.equal h
+  · exact hr.equal h
+  · exact hr.bound ha (lo _) h
+  · exact hr.bound ha (lo _) (UInt64.not_lt.mp h)
+  · exact hr.bound ha h (hi _)
+  · exact hr.bound ha (UInt64.not_lt.mp h) (hi _)
+  · rename_i y
+    split
+    · exact hr
+    · rename_i hy
+      refine hr.bound ha (lo _) ?_
+      have hy' : y.toNat ≠ 0 := fun e => hy (UInt64.toNat_inj.mp e)
+      rw [UInt64.lt_iff_toNat_lt] at h
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le]; show 1 ≤ _; omega)]
+      show _ ≤ y.toNat - 1
+      omega
+  · rename_i y
+    split
+    · exact hr
+    · rename_i hy
+      refine hr.bound ha (lo _) ?_
+      have hy' : y.toNat ≠ 0 := fun e => hy (UInt64.toNat_inj.mp e)
+      rw [ge_iff_le, UInt64.le_iff_toNat_le] at h
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le]; show 1 ≤ _; omega)]
+      show _ ≤ y.toNat - 1
+      omega
+  · rename_i y
+    split
+    · exact hr
+    · rename_i hy
+      refine hr.bound ha ?_ (hi _)
+      have hy' : y.toNat ≠ 2 ^ 64 - 1 := fun e => hy (UInt64.toNat_inj.mp e)
+      have := y.toNat_lt
+      rw [gt_iff_lt, UInt64.lt_iff_toNat_lt] at h
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_add]
+      show (y.toNat + 1) % 2 ^ 64 ≤ _
+      omega
+  · rename_i y
+    split
+    · exact hr
+    · rename_i hy
+      refine hr.bound ha ?_ (hi _)
+      have hy' : y.toNat ≠ 2 ^ 64 - 1 := fun e => hy (UInt64.toNat_inj.mp e)
+      have := y.toNat_lt
+      rw [UInt64.le_iff_toNat_le] at h
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_add]
+      show (y.toNat + 1) % 2 ^ 64 ≤ _
+      omega
+  · exact hr
+
+theorem side_n (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : (σ.side w32 c a b yes).n = σ.n := by
+  have e : ∀ a b, (σ.equal a b).n = σ.n := by intro a b; unfold KSt.equal; split <;> rfl
+  unfold KSt.side
+  split
+  · rfl
+  · split <;> first | exact e _ _ | exact (bound_same _ _ _ _).1 | (split <;> first | rfl | exact (bound_same _ _ _ _).1) | rfl
+
+/-- The units of a side are worth the same. -/
+theorem side_units {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} (h : jccV w32 c (a.ev ρ) (b.ev ρ) = yes) {v : Vl} (hv : σ.units = some v) (hk : v.ok ρ.size = true) :
+    ∃ v', (σ.side w32 c a b yes).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := by
+  have e : ∀ a b : Vl, a.ev ρ = b.ev ρ → ∃ v', (σ.equal a b).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := by
+    intro a b h
+    unfold KSt.equal
+    split
+    · rename_i i c y
+      refine ⟨v.put i (y - c), by simp [KSt.learn, hv], Vl.ok_put hk, Vl.ev_put ?_ _⟩
+      simp only [Vl.ev] at h
+      rw [← h, UInt64.add_sub_cancel]
+    · exact ⟨v, hv, hk, rfl⟩
+  have b : ∀ a lo hi, ∃ v', (σ.bound a lo hi).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := fun a lo hi => ⟨v, by rw [(bound_same _ _ _ _).2]; exact hv, hk, rfl⟩
+  unfold KSt.side
+  split
+  · exact ⟨v, hv, hk, rfl⟩
+  rename_i h32
+  have h32 : w32 = false := by simpa using h32
+  subst h32
+  split <;> first
+    | exact b _ _ _
+    | (split <;> first | exact ⟨v, hv, hk, rfl⟩ | exact b _ _ _)
+    | exact ⟨v, hv, hk, rfl⟩
+    | (refine e _ _ ?_; simpa [jccV, evalJcc64] using h)
 
 /-- A branch, with what it says of its operands. -/
-theorem side_follow {τ : KSt} {nx : Nat} {t : GTree} (ht : gtree P.version t ρ m = some res) (hn : ρ.size = σ.n) (hτ : τ = σ ∨ ∃ a b, τ = σ.equal a b ∧ a.ev ρ = b.ev ρ)
-    (hi : ∀ p, 0 < p.cu → KRel L σ ρ m p → stepInsn P sys p = .cont { p with cu := p.cu - 1, pc := nx }) : Follow P sys L σ (τ.next nx) t ρ m res := by
-  rcases hτ with rfl | ⟨a, b, rfl, he⟩
-  · exact plain_follow ht hn rfl fun p hc hr => ⟨p, rfl, hi p hc hr, hr⟩
-  · refine ⟨ρ, m, ht, by rw [hn]; exact (equal_same (ρ := ρ) a b).1.symm, fun hu => ?_, fun p hc hr => ⟨_, hi p hc hr, rfl, (hr.equal he).next nx⟩⟩
-    rcases (equal_same (σ := σ) (ρ := ρ) a b).2 with ⟨h1, h2⟩ | h | h
-    · exact ⟨Vl.ok_plus _ h1, by rw [show ((σ.equal a b).next nx).units = (σ.equal a b).units.plus (0 - 1) from rfl, Vl.ev_plus, h2]⟩
-    · exact absurd he h
-    · rw [hu] at h; cases h
+theorem side_follow {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} {nx : Nat} {t t' : GTree} (hj : jccV w32 c (a.ev ρ) (b.ev ρ) = yes) (ht : gtree P.version t ρ m = gtree P.version t' ρ m)
+    (hn : ρ.size = σ.n) (hi : ∀ p, 0 < p.cu → KRel L σ ρ m p → a.ok ρ.size = true ∧ stepInsn P sys p = .cont { p with cu := p.cu - 1, pc := nx }) :
+    Follow P sys L σ ((σ.side w32 c a b yes).next nx) t t' ρ m := by
+  refine ⟨ρ, m, ht, by rw [hn]; exact (side_n σ w32 c a b yes).symm, fun v hv hk => ?_, fun p hc hr => ⟨_, (hi p hc hr).2, rfl, (hr.side (hi p hc hr).1 hj).next nx⟩⟩
+  obtain ⟨v', h1, h2, h3⟩ := side_units hj hv hk
+  exact ⟨v'.plus (0 - 1), by simp [KSt.next, h1], Vl.ok_plus _ h2, by rw [Vl.ev_plus, h3]⟩
 
 theorem jcc_ev {w32 : Bool} {c : JmpCond} {a b : Option Vl} {taken nx : Nat} {t : GTree} {nxt : Next} (hn : ρ.size = σ.n)
-    (hs : kstep.branch σ w32 c a b taken nx t = some nxt) (ht : gtree P.version t ρ m = some res) (x y : VmState → UInt64)
+    (hs : kstep.branch σ w32 c a b taken nx t = some nxt) (x y : VmState → UInt64)
     (hxy : ∀ p, KRel L σ ρ m p → Is ρ a (x p) ∧ Is ρ b (y p))
     (hi : ∀ p, 0 < p.cu → p.pc = σ.pc → stepInsn P sys p = .cont { p with cu := p.cu - 1, pc := if jccV w32 c (x p) (y p) then taken else nx }) :
-    Good P sys L σ ρ m res nxt := by
+    Good P sys L σ t ρ m nxt := by
   unfold kstep.branch at hs
   split at hs
   · rename_i u v
     cases hs
-    refine plain_follow ht hn rfl fun p hc hr => ⟨p, rfl, ?_, hr⟩
+    refine plain_follow hn rfl fun p hc hr => ⟨p, rfl, ?_, hr⟩
     obtain ⟨ha, hb⟩ := hxy p hr
     rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2]
     rfl
@@ -225,24 +319,15 @@ theorem jcc_ev {w32 : Bool} {c : JmpCond} {a b : Option Vl} {taken nx : Nat} {t 
       · rename_i hc
         obtain ⟨rfl, rfl, rfl, rfl⟩ := hc
         cases hs
-        simp only [gtree] at ht
-        by_cases hj : jccV w32 c (a.ev ρ) (b.ev ρ) = true
-        · rw [ite_eq_left hj] at ht
-          refine .inl (side_follow ht hn ?_ fun p hc hr => ?_)
-          · split
-            · rename_i he; obtain ⟨rfl, rfl⟩ := he
-              exact .inr ⟨_, _, rfl, by simpa [jccV, evalJcc64] using hj⟩
-            · exact .inl rfl
+        cases hj : jccV w32 c (a.ev ρ) (b.ev ρ) with
+        | true =>
+          refine .inl (side_follow hj (by simp [gtree, hj]) hn fun p hc hr => ?_)
           obtain ⟨ha, hb⟩ := hxy p hr
-          rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2, ite_eq_left hj]
-        · rw [ite_eq_right hj] at ht
-          refine .inr (side_follow ht hn ?_ fun p hc hr => ?_)
-          · split
-            · rename_i he; obtain ⟨rfl, rfl⟩ := he
-              exact .inr ⟨_, _, rfl, by simpa [jccV, evalJcc64] using hj⟩
-            · exact .inl rfl
+          exact ⟨(ha _ rfl).1, by rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2, ite_eq_left hj]⟩
+        | false =>
+          refine .inr (side_follow hj (by simp [gtree, hj]) hn fun p hc hr => ?_)
           obtain ⟨ha, hb⟩ := hxy p hr
-          rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2, ite_eq_right hj]
+          exact ⟨(ha _ rfl).1, by rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2, hj]; rfl⟩
       · cases hs
     · cases hs
   · cases hs
@@ -265,8 +350,8 @@ theorem first_is (op : AluOp) (d : Reg) (p : VmState) (h : KRel L σ ρ m p) :
   · exact .const ρ 0
   · exact h.reg' d
 
-theorem first_eval {ver : Version} {w32 imm : Bool} {op : AluOp} {a y v : UInt64} (h : aluV ver w32 imm op (if op = .mov then 0 else a) y = some v) :
-    aluV ver w32 imm op a y = some v := by
+theorem first_eval {ver : Version} {w32 imm : Bool} {op : AluOp} {a y : UInt64} {v : Option UInt64} (h : aluV ver w32 imm op (if op = .mov then 0 else a) y = v) :
+    aluV ver w32 imm op a y = v := by
   split at h
   · rename_i e; subst e; rw [mov_any (x' := 0)]; exact h
   · exact h
@@ -297,10 +382,39 @@ theorem set5 {p : VmState} (h : KRel L σ ρ m p) {f : KFrame} {c : CallFrame} (
   ((((h.setReg (by decide) hf.r6).setReg (by decide) hf.r7).setReg (by decide) hf.r8).setReg (by decide) hf.r9).setReg (by decide)
     (by rw [hf.r10]; exact .const ρ _)
 
+/-- A call of a function: the caller waits. -/
+theorem call_follow {i : Insn} {tgt : Nat} {t : GTree} {nxt : Next} (hn : ρ.size = σ.n)
+    (hs : (pushFrame σ (σ.pc + i.slots) (callFrameBump P.version P.cfg)).map (fun σ => Next.one (σ.next tgt) t) = some nxt) (hret : σ.pc + i.slots < 2 ^ 64)
+    (hi : ∀ p, 0 < p.cu → KRel L σ ρ m p → p.frames.size = σ.frames.length →
+      stepInsn P sys p = .cont { p.setReg 10 (p.getReg 10 + callFrameBump P.version P.cfg) with
+        frames := p.frames.push ⟨p.getReg 6, p.getReg 7, p.getReg 8, p.getReg 9, p.getReg 10, σ.pc + i.slots⟩, cu := p.cu - 1, pc := tgt }) :
+    Good P sys L σ t ρ m nxt := by
+  rw [Option.map_eq_some_iff] at hs
+  obtain ⟨τ, hp, rfl⟩ := hs
+  unfold pushFrame at hp
+  split at hp
+  · rename_i c hreg
+    cases hp
+    refine plain_follow (σ' := { σ.set 10 (some (.k (c + callFrameBump P.version P.cfg))) with frames := _ }) hn rfl fun p hc hr => ?_
+    have h10 := (hr.reg' 10 _ hreg).2
+    simp only [Vl.ev] at h10
+    have hlen := hr.frames.length
+    simp only [List.length_reverse, Array.length_toList] at hlen
+    refine ⟨{ p.setReg 10 (p.getReg 10 + callFrameBump P.version P.cfg) with
+        frames := p.frames.push ⟨p.getReg 6, p.getReg 7, p.getReg 8, p.getReg 9, p.getReg 10, σ.pc + i.slots⟩ }, rfl, hi p hc hr hlen.symm, ?_⟩
+    have hk := hr.setReg (d := 10) (x := some (.k (c + callFrameBump P.version P.cfg))) (y := p.getReg 10 + callFrameBump P.version P.cfg) (by decide)
+      (by rw [h10]; exact .const ρ _)
+    exact { hk with
+      frames := by
+        show FramesAre ρ _ (p.frames.push _).toList.reverse
+        simp only [Array.toList_push, List.reverse_append, List.reverse_cons, List.reverse_nil, List.nil_append, List.singleton_append]
+        exact .cons ⟨⟨rfl, (UInt64.toNat_ofNat_of_lt' hret).symm⟩, hr.reg' 6, hr.reg' 7, hr.reg' 8, hr.reg' 9, h10⟩ hr.frames }
+  · cases hp
+
 set_option maxHeartbeats 800000 in
 /-- **One instruction.** -/
 theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt : Next} (hs : kstep P L σ t = some nxt)
-    (ht : gtree P.version t ρ m = some res) (hn : ρ.size = σ.n) : Good P sys L σ ρ m res nxt := by
+    (hn : ρ.size = σ.n) : Good P sys L σ t ρ m nxt := by
   unfold kstep at hs
   split at hs
   · cases hs
@@ -317,13 +431,16 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
     · rename_i hd
       rw [Option.map_eq_some_iff] at hs
       obtain ⟨⟨σ', t'⟩, hs, rfl⟩ := hs
-      refine alu_follow hn hd hs ht (fun p => if op = .mov then 0 else p.getReg d) (fun _ => sext32To64 imm) (fun p h => ⟨first_is op d p h, .const ρ _⟩) fun p v hc hpc hv => ?_
-      have hv := first_eval hv
-      simp only [aluV, Bool.false_eq_true, ↓reduceIte] at hv
-      unfold stepInsn
-      rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
-      simp only [VmState.getReg] at hv ⊢
-      rw [hv]; rfl
+      refine alu_follow hn hd hs (fun p => if op = .mov then 0 else p.getReg d) (fun _ => sext32To64 imm) (fun p h => ⟨first_is op d p h, .const ρ _⟩) fun p hc hpc => ⟨fun v hv => ?_, fun hv => ?_⟩
+      all_goals
+        have hv := first_eval hv
+        simp only [aluV, Bool.false_eq_true, ↓reduceIte] at hv
+        unfold stepInsn
+        rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
+        simp only [VmState.getReg] at hv ⊢
+        rw [hv]
+      · rfl
+      · exact ⟨_, _, rfl, by decide⟩
     · cases hs
   | alu64Reg op d s =>
     dsimp only at hs
@@ -331,13 +448,16 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
     · rename_i hd
       rw [Option.map_eq_some_iff] at hs
       obtain ⟨⟨σ', t'⟩, hs, rfl⟩ := hs
-      refine alu_follow hn hd hs ht (fun p => if op = .mov then 0 else p.getReg d) (fun p => p.getReg s) (fun p h => ⟨first_is op d p h, h.reg' s⟩) fun p v hc hpc hv => ?_
-      have hv := first_eval hv
-      simp only [aluV, Bool.false_eq_true, ↓reduceIte] at hv
-      unfold stepInsn
-      rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
-      simp only [VmState.getReg] at hv ⊢
-      rw [hv]; rfl
+      refine alu_follow hn hd hs (fun p => if op = .mov then 0 else p.getReg d) (fun p => p.getReg s) (fun p h => ⟨first_is op d p h, h.reg' s⟩) fun p hc hpc => ⟨fun v hv => ?_, fun hv => ?_⟩
+      all_goals
+        have hv := first_eval hv
+        simp only [aluV, Bool.false_eq_true, ↓reduceIte] at hv
+        unfold stepInsn
+        rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
+        simp only [VmState.getReg] at hv ⊢
+        rw [hv]
+      · rfl
+      · exact ⟨_, _, rfl, by decide⟩
     · cases hs
   | alu32Imm op d imm =>
     dsimp only at hs
@@ -345,13 +465,16 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
     · rename_i hd
       rw [Option.map_eq_some_iff] at hs
       obtain ⟨⟨σ', t'⟩, hs, rfl⟩ := hs
-      refine alu_follow hn hd hs ht (fun p => if op = .mov then 0 else p.getReg d) (fun _ => sext32To64 imm) (fun p h => ⟨first_is op d p h, .const ρ _⟩) fun p v hc hpc hv => ?_
-      have hv := first_eval hv
-      simp only [aluV, ↓reduceIte] at hv
-      unfold stepInsn
-      rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
-      simp only [VmState.getReg] at hv ⊢
-      rw [hv]; rfl
+      refine alu_follow hn hd hs (fun p => if op = .mov then 0 else p.getReg d) (fun _ => sext32To64 imm) (fun p h => ⟨first_is op d p h, .const ρ _⟩) fun p hc hpc => ⟨fun v hv => ?_, fun hv => ?_⟩
+      all_goals
+        have hv := first_eval hv
+        simp only [aluV, ↓reduceIte] at hv
+        unfold stepInsn
+        rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
+        simp only [VmState.getReg] at hv ⊢
+        rw [hv]
+      · rfl
+      · exact ⟨_, _, rfl, by decide⟩
     · cases hs
   | alu32Reg op d s =>
     dsimp only at hs
@@ -359,13 +482,16 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
     · rename_i hd
       rw [Option.map_eq_some_iff] at hs
       obtain ⟨⟨σ', t'⟩, hs, rfl⟩ := hs
-      refine alu_follow hn hd hs ht (fun p => if op = .mov then 0 else p.getReg d) (fun p => p.getReg s) (fun p h => ⟨first_is op d p h, h.reg' s⟩) fun p v hc hpc hv => ?_
-      have hv := first_eval hv
-      simp only [aluV, ↓reduceIte] at hv
-      unfold stepInsn
-      rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
-      simp only [VmState.getReg] at hv ⊢
-      rw [hv]; rfl
+      refine alu_follow hn hd hs (fun p => if op = .mov then 0 else p.getReg d) (fun p => p.getReg s) (fun p h => ⟨first_is op d p h, h.reg' s⟩) fun p hc hpc => ⟨fun v hv => ?_, fun hv => ?_⟩
+      all_goals
+        have hv := first_eval hv
+        simp only [aluV, ↓reduceIte] at hv
+        unfold stepInsn
+        rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
+        simp only [VmState.getReg] at hv ⊢
+        rw [hv]
+      · rfl
+      · exact ⟨_, _, rfl, by decide⟩
     · cases hs
   | endian e d =>
     dsimp only at hs
@@ -374,7 +500,7 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
       split at hs
       · rename_i c hreg
         cases hs
-        refine plain_follow (σ' := σ.set d (some (.k (evalEndian e c)))) ht hn rfl fun p hc hr => ⟨p.setReg d (evalEndian e c), rfl, ?_, hr.setReg (by omega) (.const ρ _)⟩
+        refine plain_follow (σ' := σ.set d (some (.k (evalEndian e c)))) hn rfl fun p hc hr => ⟨p.setReg d (evalEndian e c), rfl, ?_, hr.setReg (by omega) (.const ρ _)⟩
         have := (hr.reg' d _ hreg).2
         simp only [Vl.ev] at this
         unfold stepInsn
@@ -385,8 +511,7 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
         · rename_i hce
           obtain ⟨rfl, rfl⟩ := hce
           cases hs
-          simp only [gtree, gop, Option.bind_some] at ht
-          refine ⟨_, m, ht, by simp [KSt.next, KSt.def, hn], units_next _ rfl (.push ρ _), fun p hc hr => ?_⟩
+          refine .inr ⟨_, m, rfl, by simp [KSt.next, KSt.def, hn], units_next _ rfl (.push ρ _), fun p hc hr => ?_⟩
           have h2 := (hr.reg' d _ hreg).2
           refine ⟨_, ?_, rfl, (hr.defReg (d := d) (by omega) _).next _⟩
           unfold stepInsn
@@ -400,7 +525,7 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
     split at hs
     · rename_i hd
       cases hs
-      refine plain_follow (σ' := σ.set d (some (.k c))) ht hn rfl fun p hc hr => ⟨p.setReg d c, rfl, ?_, hr.setReg (by omega) (.const ρ _)⟩
+      refine plain_follow (σ' := σ.set d (some (.k c))) hn rfl fun p hc hr => ⟨p.setReg d c, rfl, ?_, hr.setReg (by omega) (.const ρ _)⟩
       unfold stepInsn
       rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]; rfl
     · cases hs
@@ -410,54 +535,61 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
     · rename_i hd
       rw [Option.map_eq_some_iff] at hs
       obtain ⟨⟨σ', t'⟩, hs, rfl⟩ := hs
-      refine load_follow hn hd hs ht (fun p => p.getReg s + offV off) (fun p h => (h.reg' s).plus _) fun p v hc hpc hv => ?_
-      unfold stepInsn
-      rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
-      simp only [VmState.getReg, offV] at hv ⊢
-      rw [load_cfg hg, hv]; rfl
+      refine load_follow hn hd hs (fun p => p.getReg s + offV off) (fun p h => (h.reg' s).plus _) fun p hc hpc => ⟨fun v hv => ?_, fun hv => ?_⟩
+      all_goals
+        unfold stepInsn
+        rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
+        simp only [VmState.getReg, offV] at hv ⊢
+        rw [load_cfg hg, hv]
+      · rfl
+      · exact ⟨_, _, rfl, by decide⟩
     · cases hs
   | stx w d s off =>
     dsimp only at hs
     rw [Option.map_eq_some_iff] at hs
     obtain ⟨⟨σ', t'⟩, hs, rfl⟩ := hs
-    refine store_follow hn hs ht (fun p => p.getReg d + offV off) (fun p => p.getReg s) (fun p h => ⟨(h.reg' d).plus _, h.reg' s⟩) fun p q hc hpc hv => ?_
-    unfold stepInsn
-    rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
-    simp only [VmState.getReg, offV] at hv ⊢
-    rw [store_cfg hg, hv]
+    refine store_follow hn hs (fun p => p.getReg d + offV off) (fun p => p.getReg s) (fun p h => ⟨(h.reg' d).plus _, h.reg' s⟩) fun p hc hpc => ⟨fun q hv => ?_, fun hv => ?_⟩
+    all_goals
+      unfold stepInsn
+      rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
+      simp only [VmState.getReg, offV] at hv ⊢
+      rw [store_cfg hg, hv]
+    exact ⟨_, _, rfl, by decide⟩
   | stImm w d off imm =>
     dsimp only at hs
     rw [Option.map_eq_some_iff] at hs
     obtain ⟨⟨σ', t'⟩, hs, rfl⟩ := hs
-    refine store_follow hn hs ht (fun p => p.getReg d + offV off) (fun _ => sext32To64 imm) (fun p h => ⟨(h.reg' d).plus _, .const ρ _⟩) fun p q hc hpc hv => ?_
-    unfold stepInsn
-    rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
-    simp only [VmState.getReg, offV] at hv ⊢
-    rw [store_cfg hg, hv]
+    refine store_follow hn hs (fun p => p.getReg d + offV off) (fun _ => sext32To64 imm) (fun p h => ⟨(h.reg' d).plus _, .const ρ _⟩) fun p hc hpc => ⟨fun q hv => ?_, fun hv => ?_⟩
+    all_goals
+      unfold stepInsn
+      rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]
+      simp only [VmState.getReg, offV] at hv ⊢
+      rw [store_cfg hg, hv]
+    exact ⟨_, _, rfl, by decide⟩
   | ja off =>
     dsimp only at hs
     cases hs
-    refine plain_follow (σ' := σ) ht hn rfl fun p hc hr => ⟨p, rfl, ?_, hr⟩
+    refine plain_follow (σ' := σ) hn rfl fun p hc hr => ⟨p, rfl, ?_, hr⟩
     unfold stepInsn
     rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
   | jcc64Imm c d off imm =>
     dsimp only at hs
-    refine jcc_ev hn hs ht (fun p => p.getReg d) (fun _ => sext32To64 imm) (fun p h => ⟨h.reg' d, .const ρ _⟩) fun p hc hpc => ?_
+    refine jcc_ev hn hs (fun p => p.getReg d) (fun _ => sext32To64 imm) (fun p h => ⟨h.reg' d, .const ρ _⟩) fun p hc hpc => ?_
     unfold stepInsn
     rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]; rfl
   | jcc64Reg c d s off =>
     dsimp only at hs
-    refine jcc_ev hn hs ht (fun p => p.getReg d) (fun p => p.getReg s) (fun p h => ⟨h.reg' d, h.reg' s⟩) fun p hc hpc => ?_
+    refine jcc_ev hn hs (fun p => p.getReg d) (fun p => p.getReg s) (fun p h => ⟨h.reg' d, h.reg' s⟩) fun p hc hpc => ?_
     unfold stepInsn
     rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]; rfl
   | jcc32Imm c d off imm =>
     dsimp only at hs
-    refine jcc_ev hn hs ht (fun p => p.getReg d) (fun _ => sext32To64 imm) (fun p h => ⟨h.reg' d, .const ρ _⟩) fun p hc hpc => ?_
+    refine jcc_ev hn hs (fun p => p.getReg d) (fun _ => sext32To64 imm) (fun p h => ⟨h.reg' d, .const ρ _⟩) fun p hc hpc => ?_
     unfold stepInsn
     rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]; rfl
   | jcc32Reg c d s off =>
     dsimp only at hs
-    refine jcc_ev hn hs ht (fun p => p.getReg d) (fun p => p.getReg s) (fun p h => ⟨h.reg' d, h.reg' s⟩) fun p hc hpc => ?_
+    refine jcc_ev hn hs (fun p => p.getReg d) (fun p => p.getReg s) (fun p h => ⟨h.reg' d, h.reg' s⟩) fun p hc hpc => ?_
     unfold stepInsn
     rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hpc]; exact hlt), hpc, hi]; rfl
   | callImm tgt =>
@@ -466,35 +598,33 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
     · cases hs
     rename_i hcall
     simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Bool.not_eq_true] at hcall
-    rw [Option.map_eq_some_iff] at hs
-    obtain ⟨τ, hp, rfl⟩ := hs
-    unfold pushFrame at hp
-    split at hp
-    · rename_i c hreg
-      cases hp
-      refine plain_follow ht (σ' := { σ.set 10 (some (.k (c + callFrameBump P.version P.cfg))) with frames := _ }) hn rfl fun p hc hr => ?_
-      have h10 := (hr.reg' 10 _ hreg).2
-      simp only [Vl.ev] at h10
-      have hlen := hr.frames.length
-      simp only [List.length_reverse, Array.length_toList] at hlen
-      refine ⟨{ p.setReg 10 (p.getReg 10 + callFrameBump P.version P.cfg) with
-          frames := p.frames.push ⟨p.getReg 6, p.getReg 7, p.getReg 8, p.getReg 9, p.getReg 10, σ.pc + (Insn.callImm tgt).slots⟩ }, rfl, ?_, ?_⟩
-      · unfold stepInsn
-        rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
-        dsimp only
-        rw [ite_eq_right (by simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Bool.not_eq_true]; exact hcall.1),
-          ite_eq_right (by rw [← hlen]; exact hcall.2)]
-        rfl
-      · have hk := hr.setReg (d := 10) (x := some (.k (c + callFrameBump P.version P.cfg))) (y := p.getReg 10 + callFrameBump P.version P.cfg) (by decide)
-          (by rw [h10]; exact .const ρ _)
-        exact { hk with
-          frames := by
-            show FramesAre ρ _ (p.frames.push _).toList.reverse
-            simp only [Array.toList_push, List.reverse_append, List.reverse_cons, List.reverse_nil, List.nil_append, List.singleton_append]
-            exact .cons ⟨rfl, hr.reg' 6, hr.reg' 7, hr.reg' 8, hr.reg' 9, h10⟩ hr.frames }
-    · cases hp
+    refine call_follow hn hs (by omega) fun p hc hr hlen => ?_
+    unfold stepInsn
+    rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
+    dsimp only
+    rw [ite_eq_right (by simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Bool.not_eq_true]; exact hcall.1.1),
+      ite_eq_right (by rw [hlen]; exact hcall.1.2)]
+    rfl
   | callSyscall h => cases hs
-  | callReg r => cases hs
+  | callReg r =>
+    dsimp only at hs
+    split at hs
+    · rename_i a hreg
+      split at hs
+      · cases hs
+      rename_i hcall
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hcall
+      refine call_follow hn hs (by omega) fun p hc hr hlen => ?_
+      have ha := (hr.reg' r _ hreg).2
+      simp only [Vl.ev, VmState.getReg] at ha
+      unfold stepInsn
+      rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
+      dsimp only
+      rw [ite_eq_right (by rw [hlen]; exact hcall.1.2)]
+      simp only [VmState.getReg, ha]
+      rw [ite_eq_right hcall.1.1.1, ite_eq_right hcall.1.1.2]
+      rfl
+    · cases hs
   | exit =>
     dsimp only at hs
     split at hs
@@ -504,8 +634,12 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
       split at hp
       · cases hp
       rename_i f l hf
+      cases hret : f.ret with
+      | v i c => rw [hret] at hp; cases hp
+      | k c =>
+      rw [hret] at hp
       cases hp
-      refine plain_follow ht (σ' := { ((((σ.set 6 f.r6).set 7 f.r7).set 8 f.r8).set 9 f.r9).set 10 (some (.k f.r10)) with frames := l }) hn rfl fun p hc hr => ?_
+      refine plain_follow (σ' := { ((((σ.set 6 f.r6).set 7 f.r7).set 8 f.r8).set 9 f.r9).set 10 (some (.k f.r10)) with frames := l }) hn rfl fun p hc hr => ?_
       have hfr := hr.frames
       rw [hf] at hfr
       obtain ⟨h1, h2, h3⟩ := hfr.back
@@ -514,7 +648,10 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
       unfold stepInsn
       rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
       dsimp only
-      rw [ite_eq_left h1, h2.ret]
+      have hrt := h2.ret.2
+      rw [hret] at hrt
+      simp only [Vl.ev] at hrt
+      rw [ite_eq_left h1, hrt]
       rfl
     · split at hs
       · rename_i r u
@@ -522,9 +659,10 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
         · rename_i hcd
           obtain ⟨hf, hr0, hu⟩ := hcd
           cases hs
-          simp only [gtree, Option.some.injEq] at ht
-          subst ht
-          refine ⟨_, _, rfl, by rw [← hu, Vl.ev_plus], fun p hc hr => ?_⟩
+          refine ⟨_, _, rfl, fun v hv => ?_, fun p hc hr => ?_⟩
+          · rw [hv] at hu
+            simp only [Option.map_some, Option.some.injEq] at hu
+            rw [← hu, Vl.ev_plus]
           have hfr := hr.frames
           rw [hf] at hfr
           have hl := hfr.length

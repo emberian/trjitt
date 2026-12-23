@@ -5,7 +5,8 @@ import Trjitt.Decompile.KindGraph
 # The check of a merged graph
 
 For every node the certificate says what the program's state is, in the node's parameters (`KSt`). `chk` starts there and follows
-the program instruction by instruction: each one is settled by what is known, or is the node's next operation, on the same operands.
+the program instruction by instruction: each one is settled by what is known, or is the node's next operation, on the same operands. A branch that
+is not the program's only tells its two sides apart.
 At a jump the state must be what the certificate says of the target. Nothing here trusts who made the graph; `KindSound.lean`
 proves what an accepted one is worth.
 -/
@@ -27,9 +28,9 @@ structure Bnd where
   hi : UInt64
   deriving DecidableEq, Repr, Inhabited
 
-/-- A suspended caller. -/
+/-- A suspended caller. Where it goes on may be a variable: then one body serves several callers, and asks before it returns. -/
 structure KFrame where
-  ret : Nat
+  ret : Vl
   r6 : Option Vl
   r7 : Option Vl
   r8 : Option Vl
@@ -43,7 +44,8 @@ structure KSt where
   regs : Array (Option Vl)
   /-- Innermost first. -/
   frames : List KFrame
-  units : Vl
+  /-- `none`: nobody asks. -/
+  units : Option Vl
   cells : List Cell
   /-- Address ranges where the program has stored and the graph has not. -/
   stale : List (Nat × Nat)
@@ -100,6 +102,14 @@ def KSt.find (σ : KSt) (a : Vl) (w : MemWidth) : Option Vl :=
 def KSt.kill (σ : KSt) (a : Vl) (w : MemWidth) : KSt :=
   { σ with cells := σ.cells.filter fun c => σ.apart c.a c.w.bytes.toNat a w.bytes.toNat }
 
+/-- `lo ≤ a ≤ hi` is known, beside what was. -/
+def KSt.bound (σ : KSt) (a : Vl) (lo hi : UInt64) : KSt :=
+  match a with
+  | .k _ => σ
+  | .v .. => match σ.span a with
+    | some (l, h) => { σ with bnds := ⟨a, if l ≤ lo.toNat then lo else .ofNat l, if hi.toNat ≤ h then hi else .ofNat h⟩ :: σ.bnds }
+    | none => { σ with bnds := ⟨a, lo, hi⟩ :: σ.bnds }
+
 /-! ## Arithmetic that needs no operation -/
 
 /-- What the result is, if it is a constant or a variable and a constant. `none`: the graph must have the operation. -/
@@ -111,6 +121,9 @@ def fold (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : Vl) : Option Vl :=
   | false, .add, .k a, .v i b => some (.v i (b + a))
   | w32, op, .k a, .k b => (aluV ver w32 imm op a b).map .k
   | _, _, _, _ => none
+
+/-- The greatest value of `w` bytes. -/
+def top (w : MemWidth) : UInt64 := match w with | .b1 => 0xff | .b2 => 0xffff | .b4 => 0xffffffff | .b8 => 0xffffffffffffffff
 
 /-! ## One instruction -/
 
@@ -125,8 +138,17 @@ def Lims.own (L : Lims) (c w : Nat) : Bool :=
 
 def offV (off : Int16) : UInt64 := Int64.toUInt64 (Int64.ofInt off.toInt)
 
-def KSt.next (σ : KSt) (pc : Nat) : KSt := { σ with pc := pc, units := σ.units.plus (0 - 1) }
+def KSt.next (σ : KSt) (pc : Nat) : KSt := { σ with pc := pc, units := σ.units.map (·.plus (0 - 1)) }
 def KSt.def (σ : KSt) (r : Reg) : KSt := { σ.set r (some (.v σ.n 0)) with n := σ.n + 1 }
+
+def commutes : AluOp → Bool
+  | .add | .mul | .or | .and | .xor => true
+  | _ => false
+
+/-- The same operation on the same operands: whether the second was in the instruction matters only in later versions, and some
+operations take their operands in either order. -/
+def sameAlu (ver : Version) (op : AluOp) (imm : Bool) (a b : Vl) (imm' : Bool) (a' b' : Vl) : Bool :=
+  (imm == imm' && a == a' && b == b') || (ver == .v0 && op != .uhmul && ((a == a' && b == b') || (commutes op && a == b' && b == a')))
 
 /-- An operation of two operands, and the rest of the tree. -/
 def stepAlu (ver : Version) (σ : KSt) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b : Option Vl) (t : GTree) : Option (KSt × GTree) :=
@@ -136,7 +158,7 @@ def stepAlu (ver : Version) (σ : KSt) (w32 imm : Bool) (op : AluOp) (d : Reg) (
     | some x => some (σ.set d (some x), t)
     | none =>
       match t with
-      | .op (.alu w32' imm' op' a' b') t => if w32 = w32' ∧ imm = imm' ∧ op = op' ∧ a = a' ∧ b = b' then some (σ.def d, t) else none
+      | .op (.alu w32' imm' op' a' b') t => if w32 = w32' ∧ op = op' ∧ sameAlu ver op imm a b imm' a' b' = true then some (σ.def d, t) else none
       | _ => none
   | _, _ => none
 
@@ -146,6 +168,35 @@ def KSt.blank (L : Lims) (σ : KSt) (a : Vl) (w : MemWidth) : Bool :=
   | .k c => L.own c.toNat w.bytes.toNat && σ.zero.any fun s => decide (s.1 ≤ c.toNat ∧ c.toNat + w.bytes.toNat ≤ s.2)
   | .v _ _ => false
 
+/-- How far `a` is behind `b`, when both have the same variable. -/
+def Vl.behind : Vl → Vl → Option UInt64
+  | .k a, .k b => some (a - b)
+  | .v i a, .v j b => if i = j then some (a - b) else none
+  | _, _ => none
+
+/-- A known word that the `w` bytes at `a` are part of: its value, how long it is, and at which byte. -/
+def KSt.around (σ : KSt) (a : Vl) (w : MemWidth) : Option (Vl × Nat × Nat) :=
+  σ.cells.findSome? fun c => match a.behind c.a with
+    | some d => if d.toNat + w.bytes.toNat ≤ c.w.bytes.toNat then some (c.x, c.w.bytes.toNat, d.toNat) else none
+    | none => none
+
+/-- The graph has the operation `o`, which the program has not: a new variable. -/
+def KSt.eat (σ : KSt) (o : GOp) (t : GTree) : Option (Vl × KSt × GTree) :=
+  match t with
+  | .op o' t => if o = o' then some (.v σ.n 0, { σ with n := σ.n + 1 }, t) else none
+  | _ => none
+
+/-- `x` without what is behind its first `w` bytes. -/
+def maskOp (x : Vl) (w : MemWidth) : GOp := if w = .b4 then .alu true true .mov (.k 0) x else .alu false true .and x (.k (top w))
+
+/-- `w` bytes from byte `i` of a known word of `n`: the graph shifts and masks it, where that is needed. -/
+def stepPart (σ : KSt) (w : MemWidth) (d : Reg) (x : Vl) (n i : Nat) (t : GTree) : Option (KSt × GTree) :=
+  match x with
+  | .k c => some (σ.set d (some (.k ((c >>> (8 * i).toUInt64) &&& top w))), t)
+  | .v .. =>
+    (if i = 0 then some (x, σ, t) else σ.eat (.alu false true .rsh x (.k (8 * i).toUInt64)) t).bind fun q =>
+      (if i + w.bytes.toNat = n then some q else q.2.1.eat (maskOp q.1 w) q.2.2).map fun q => ((q.2.1.set d (some q.1)).bound q.1 0 (top w), q.2.2)
+
 def stepLoad (L : Lims) (σ : KSt) (w : MemWidth) (d : Reg) (a : Option Vl) (t : GTree) : Option (KSt × GTree) :=
   match a with
   | none => none
@@ -154,18 +205,24 @@ def stepLoad (L : Lims) (σ : KSt) (w : MemWidth) (d : Reg) (a : Option Vl) (t :
     | some x => some (σ.set d (some x), t)
     | none =>
       if σ.blank L a w then some (σ.set d (some (.k 0)), t) else
+      let part := match σ.around a w with
+        | some (x, n, i) => stepPart σ w d x n i t
+        | none => none
       match t with
       | .op (.load w' a') t =>
         if w = w' ∧ a = a' ∧ σ.fresh a w.bytes.toNat = true then
-          some ({ σ.def d with cells := ⟨a, w, .v σ.n 0⟩ :: σ.cells }, t)
-        else none
-      | _ => none
+          some (({ σ.def d with cells := ⟨a, w, .v σ.n 0⟩ :: σ.cells }).bound (.v σ.n 0) 0 (top w), t)
+        else part
+      | _ => part
 
-/-- A cell for what was stored: the whole word, or a constant. -/
-def stored (a : Vl) (w : MemWidth) (x : Vl) : List Cell :=
+/-- A cell for what was stored: the whole word, or a value that fits. -/
+def KSt.stored (σ : KSt) (a : Vl) (w : MemWidth) (x : Vl) : List Cell :=
   match w, x with
   | .b8, x => [⟨a, .b8, x⟩]
-  | _, _ => []
+  | w, .k c => [⟨a, w, .k (c &&& top w)⟩]
+  | w, x => match σ.span x with
+    | some (_, h) => if h ≤ (top w).toNat then [⟨a, w, x⟩] else []
+    | none => []
 
 /-- A store to the stack or heap that the graph leaves out. `τ`: the state after it, but for that. -/
 def dropStore (L : Lims) (τ : KSt) (w : MemWidth) (a : Vl) (t : GTree) : Option (KSt × GTree) :=
@@ -183,7 +240,7 @@ def KSt.cutZero (σ : KSt) (w : MemWidth) (a : Vl) : List (Nat × Nat) :=
   | none => []
 
 /-- What is known after a store. -/
-def KSt.put (σ : KSt) (w : MemWidth) (a x : Vl) : KSt := { σ with cells := stored a w x ++ (σ.kill a w).cells, zero := σ.cutZero w a }
+def KSt.put (σ : KSt) (w : MemWidth) (a x : Vl) : KSt := { σ with cells := σ.stored a w x ++ (σ.kill a w).cells, zero := σ.cutZero w a }
 
 def stepStore (L : Lims) (σ : KSt) (w : MemWidth) (a x : Option Vl) (t : GTree) : Option (KSt × GTree) :=
   match a, x with
@@ -195,13 +252,15 @@ def stepStore (L : Lims) (σ : KSt) (w : MemWidth) (a x : Option Vl) (t : GTree)
 
 def pushFrame (σ : KSt) (ret : Nat) (bump : UInt64) : Option KSt :=
   match σ.reg 10 with
-  | some (.k c) => some { σ.set 10 (some (.k (c + bump))) with frames := ⟨ret, σ.reg 6, σ.reg 7, σ.reg 8, σ.reg 9, c⟩ :: σ.frames }
+  | some (.k c) => some { σ.set 10 (some (.k (c + bump))) with frames := ⟨.k ret.toUInt64, σ.reg 6, σ.reg 7, σ.reg 8, σ.reg 9, c⟩ :: σ.frames }
   | _ => none
 
 def popFrame (σ : KSt) : Option (KSt × Nat) :=
   match σ.frames with
   | [] => none
-  | f :: l => some ({ ((((σ.set 6 f.r6).set 7 f.r7).set 8 f.r8).set 9 f.r9).set 10 (some (.k f.r10)) with frames := l }, f.ret)
+  | f :: l => match f.ret with
+    | .k ret => some ({ ((((σ.set 6 f.r6).set 7 f.r7).set 8 f.r8).set 9 f.r9).set 10 (some (.k f.r10)) with frames := l }, ret.toNat)
+    | .v .. => none
 
 /-- Variable `i` is worth `z`. -/
 def Vl.put (i : Nat) (z : UInt64) : Vl → Vl
@@ -209,10 +268,10 @@ def Vl.put (i : Nat) (z : UInt64) : Vl → Vl
   | .v j c => if j = i then .k (z + c) else .v j c
 
 def KFrame.put (i : Nat) (z : UInt64) (f : KFrame) : KFrame :=
-  { f with r6 := f.r6.map (.put i z), r7 := f.r7.map (.put i z), r8 := f.r8.map (.put i z), r9 := f.r9.map (.put i z) }
+  { f with ret := f.ret.put i z, r6 := f.r6.map (.put i z), r7 := f.r7.map (.put i z), r8 := f.r8.map (.put i z), r9 := f.r9.map (.put i z) }
 
 def KSt.learn (σ : KSt) (i : Nat) (z : UInt64) : KSt :=
-  { σ with regs := σ.regs.map (·.map (.put i z)), frames := σ.frames.map (.put i z), units := σ.units.put i z,
+  { σ with regs := σ.regs.map (·.map (.put i z)), frames := σ.frames.map (.put i z), units := σ.units.map (.put i z),
            cells := σ.cells.map fun c => ⟨c.a.put i z, c.w, c.x.put i z⟩, bnds := σ.bnds.map fun b => ⟨b.a.put i z, b.lo, b.hi⟩ }
 
 /-- What a branch says on the side where `a` equals the constant `b`. -/
@@ -220,6 +279,17 @@ def KSt.equal (σ : KSt) (a b : Vl) : KSt :=
   match a, b with
   | .v i c, .k y => σ.learn i (y - c)
   | _, _ => σ
+
+/-- What a branch says on one side (`yes`: it was taken). -/
+def KSt.side (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : KSt :=
+  if w32 then σ else
+  match c, yes, b with
+  | .eq, true, _ | .ne, false, _ => σ.equal a b
+  | .le, true, .k y | .gt, false, .k y => σ.bound a 0 y
+  | .ge, true, .k y | .lt, false, .k y => σ.bound a y 0xffffffffffffffff
+  | .lt, true, .k y | .ge, false, .k y => if y = 0 then σ else σ.bound a 0 (y - 1)
+  | .gt, true, .k y | .le, false, .k y => if y = 0xffffffffffffffff then σ else σ.bound a (y + 1) 0xffffffffffffffff
+  | _, _, _ => σ
 
 inductive Next where
   | one (σ : KSt) (t : GTree)
@@ -256,16 +326,23 @@ def kstep (P : VerifiedProgram) (L : Lims) (σ : KSt) (t : GTree) : Option Next 
     | .jcc32Imm c d off imm => branch σ true c (σ.reg d) (some (.k (sext32To64 imm))) (jumpTargetPc σ.pc off) nx t
     | .jcc32Reg c d s off => branch σ true c (σ.reg d) (σ.reg s) (jumpTargetPc σ.pc off) nx t
     | .callImm tgt =>
-      if tgt ≥ P.numSlots || P.insns[tgt]!.isNone || σ.frames.length + 1 ≥ P.cfg.maxCallDepth then none
+      if tgt ≥ P.numSlots || P.insns[tgt]!.isNone || σ.frames.length + 1 ≥ P.cfg.maxCallDepth || nx ≥ 2 ^ 64 then none
       else (pushFrame σ nx (callFrameBump P.version P.cfg)).map fun σ => .one (σ.next tgt) t
+    | .callReg r =>
+      match σ.reg r with
+      | some (.k a) =>
+        let tgt := (a - P.cfg.textVaddr).toNat / 8
+        if a < P.cfg.textVaddr || tgt ≥ P.numSlots || σ.frames.length + 1 ≥ P.cfg.maxCallDepth || nx ≥ 2 ^ 64 then none
+        else (pushFrame σ nx (callFrameBump P.version P.cfg)).map fun σ => .one (σ.next tgt) t
+      | _ => none
     | .exit =>
       match popFrame σ with
       | some (τ, ret) => some (.one (τ.next ret) t)
       | none =>
         match t with
-        | .done r u => if σ.frames = [] ∧ σ.reg 0 = some r ∧ σ.units.plus (0 - 1) = u then some .halt else none
+        | .done r u => if σ.frames = [] ∧ σ.reg 0 = some r ∧ σ.units.map (·.plus (0 - 1)) = some u then some .halt else none
         | _ => none
-    | .callSyscall _ | .callReg _ => none
+    | .callSyscall _ => none
 where
   branch (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Option Vl) (taken nx : Nat) (t : GTree) : Option Next :=
     match a, b with
@@ -273,7 +350,7 @@ where
     | some a, some b =>
       match t with
       | .br w32' c' a' b' yes no => if w32 = w32' ∧ c = c' ∧ a = a' ∧ b = b' then
-          some (.two ((if w32 = false ∧ c = .eq then σ.equal a b else σ).next taken) yes ((if w32 = false ∧ c = .ne then σ.equal a b else σ).next nx) no) else none
+          some (.two ((σ.side w32 c a b true).next taken) yes ((σ.side w32 c a b false).next nx) no) else none
       | _ => none
     | _, _ => none
 
@@ -290,14 +367,14 @@ def entReg (args : Array Vl) (want have_ : Option Vl) : Bool :=
   | some x => have_ == some (x.sub args)
 
 def entFrame (args : Array Vl) (f g : KFrame) : Bool :=
-  f.ret == g.ret && f.r10 == g.r10 && entReg args f.r6 g.r6 && entReg args f.r7 g.r7 && entReg args f.r8 g.r8 && entReg args f.r9 g.r9
+  f.ret.sub args == g.ret && f.r10 == g.r10 && entReg args f.r6 g.r6 && entReg args f.r7 g.r7 && entReg args f.r8 g.r8 && entReg args f.r9 g.r9
 
 /-- What the certificate says of the target (`τ`) holds in the state `σ`, when the parameters are `args`. -/
 def entails (σ τ : KSt) (args : Array Vl) : Bool :=
   σ.pc == τ.pc && args.size == τ.n && args.all (·.ok σ.n) && τ.regs.size == 11 &&
   (List.range 11).all (fun r => entReg args (τ.regs.getD r none) (σ.regs.getD r none)) &&
   σ.frames.length == τ.frames.length && (τ.frames.zip σ.frames).all (fun q => entFrame args q.1 q.2) &&
-  σ.units == τ.units.sub args &&
+  entReg args τ.units σ.units &&
   τ.cells.all (fun c => σ.find (c.a.sub args) c.w == some (c.x.sub args)) &&
   σ.stale.all (fun s => τ.stale.any fun t => decide (t.1 ≤ s.1 ∧ s.2 ≤ t.2)) &&
   τ.zero.all (fun s => σ.zero.any fun t => decide (t.1 ≤ s.1 ∧ s.2 ≤ t.2)) &&
@@ -305,10 +382,16 @@ def entails (σ τ : KSt) (args : Array Vl) : Bool :=
 
 /-! ## System calls -/
 
-/-- Memory a call reads or writes: from the address in a register, a number of bytes that is fixed or in a register. -/
+/-- Memory a call reads or writes. -/
 inductive Part where
+  /-- `n` bytes at the address in `r`. -/
   | fixed (r : Reg) (n : Nat)
+  /-- As many bytes as `len` says. -/
   | upTo (r len : Reg)
+  /-- A table of `cnt` addresses, each with a length. -/
+  | table (r cnt : Reg)
+  /-- The bytes that such a table names. -/
+  | slices (r cnt : Reg)
   deriving DecidableEq, Repr
 
 /-- What each system call reads and writes at most. `none`: anything. -/
@@ -316,11 +399,20 @@ structure CallSpec where
   reads : UInt32 → Option (List Part)
   writes : UInt32 → Option (List Part)
 
-/-- A part as an address and a number of bytes, where they are known. -/
-def KSt.part (σ : KSt) : Part → Option (Vl × Nat)
-  | .fixed r n => (σ.reg r).map (·, n)
-  | .upTo r l => match σ.reg r, σ.reg l with
-    | some a, some (.k n) => some (a, n.toNat)
+/-- An address and at most how many bytes, where they are known. -/
+def KSt.range (σ : KSt) (a n : Option Vl) : Option (Vl × Nat) :=
+  match a, n with
+  | some a, some n => (σ.span n).map fun s => (a, s.2)
+  | _, _ => none
+
+/-- A part as addresses and numbers of bytes, where they are known. -/
+def KSt.part (σ : KSt) : Part → Option (List (Vl × Nat))
+  | .fixed r n => (σ.reg r).map fun a => [(a, n)]
+  | .upTo r l => (σ.range (σ.reg r) (σ.reg l)).map ([·])
+  | .table r l => (σ.range (σ.reg r) (σ.reg l)).map fun s => [(s.1, 16 * s.2)]
+  | .slices r l => match σ.reg r, σ.reg l with
+    | some a, some (.k n) => if n ≤ 64 then (List.range n.toNat).mapM fun i =>
+        σ.range (σ.find (a.plus (16 * i).toUInt64) .b8) (σ.find (a.plus (16 * i + 8).toUInt64) .b8) else none
     | _, _ => none
 
 /-- Nothing the call reads is stale. -/
@@ -328,13 +420,17 @@ def KSt.readable (σ : KSt) (ps : Option (List Part)) : Bool :=
   σ.stale.isEmpty || match ps with
     | none => false
     | some ps => ps.all fun q => match σ.part q with
-      | some (a, n) => σ.fresh a n
+      | some l => l.all fun s => σ.fresh s.1 s.2
       | none => false
 
-/-- Forget one part that the call may write. `σ`: the state at the call. -/
+/-- Forget `n` bytes at `a`. `σ`: the state at the call. -/
+def KSt.spoil0 (σ τ : KSt) (s : Vl × Nat) : KSt :=
+  { τ with cells := τ.cells.filter (fun c => σ.apart c.a c.w.bytes.toNat s.1 s.2), zero := match σ.span s.1 with | some (l, h) => cutRange l (h + s.2) τ.zero | none => [] }
+
+/-- Forget one part that the call may write. -/
 def KSt.spoil1 (σ τ : KSt) (q : Part) : KSt :=
   match σ.part q with
-  | some (a, n) => { τ with cells := τ.cells.filter (fun c => σ.apart c.a c.w.bytes.toNat a n), zero := match σ.span a with | some (l, h) => cutRange l (h + n) τ.zero | none => [] }
+  | some l => l.foldl σ.spoil0 τ
   | none => { τ with cells := [], zero := [] }
 
 /-- Forget what the call may write. -/
@@ -345,14 +441,14 @@ def KSt.spoil (σ : KSt) : Option (List Part) → KSt
 /-- The state after a call: its answer and the units are new variables. -/
 def KSt.after (σ : KSt) (C : CallSpec) (h : UInt32) : KSt :=
   let τ := σ.spoil (C.writes h)
-  { τ.set 0 (some (.v σ.n 0)) with pc := σ.pc + 1, units := .v (σ.n + 1) 0, n := σ.n + 2 }
+  { τ.set 0 (some (.v σ.n 0)) with pc := σ.pc + 1, units := some (.v (σ.n + 1) 0), n := σ.n + 2 }
 
 /-- The program is at the call that ends the tree, with the same operands, and goes on as the target says. -/
 def callOk (P : VerifiedProgram) (C : CallSpec) (A : Array KSt) (σ : KSt) (t : GTree) : Bool :=
   match t with
   | .call h regs u j args =>
     decide (σ.pc < P.numSlots) && decide (P.insns[σ.pc]! = some (.callSyscall h)) && regs.size == 5 &&
-      (List.range 5).all (fun i => σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && u == σ.units.plus (0 - 1) && σ.readable (C.reads h) &&
+      (List.range 5).all (fun i => σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && some u == σ.units.map (·.plus (0 - 1)) && σ.readable (C.reads h) &&
       match A[j]? with
       | some τ => entails (σ.after C h) τ args
       | none => false
@@ -364,7 +460,6 @@ def chk (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt) : Nat �
   | n + 1, σ, t =>
     match t with
     | .miss => true
-    | .op (.within a lo hi) t => a.ok σ.n && chk P L C A n { σ with bnds := ⟨a, lo, hi⟩ :: σ.bnds } t
     | t =>
       let arrived := match t with
         | .jump j args => match A[j]? with
@@ -375,14 +470,16 @@ def chk (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt) : Nat �
         | some (.one σ t) => chk P L C A n σ t
         | some (.two σ t τ u) => chk P L C A n σ t && chk P L C A n τ u
         | some .halt => true
-        | none => false
+        | none => match t with
+          | .br w32 c a b yes no => a.ok σ.n && b.ok σ.n && chk P L C A n (σ.side w32 c a b true) yes && chk P L C A n (σ.side w32 c a b false) no
+          | _ => false
 
-/-- Every value in a certificate's state is made of its parameters. -/
+/-- A value that is known is made of the parameters. -/
 def optOk (n : Nat) (x : Option Vl) : Bool := match x with | none => true | some v => v.ok n
 
 def KSt.wf (L : Lims) (τ : KSt) : Bool :=
   τ.stale.all (fun s => decide (s.2 ≤ s.1) || L.own s.1 (s.2 - s.1)) &&
-  τ.regs.all (optOk τ.n) && τ.frames.all (fun f => optOk τ.n f.r6 && optOk τ.n f.r7 && optOk τ.n f.r8 && optOk τ.n f.r9) && τ.units.ok τ.n &&
+  τ.regs.all (optOk τ.n) && τ.frames.all (fun f => f.ret.ok τ.n && optOk τ.n f.r6 && optOk τ.n f.r7 && optOk τ.n f.r8 && optOk τ.n f.r9) && optOk τ.n τ.units &&
     τ.cells.all (fun c => c.a.ok τ.n && c.x.ok τ.n) && τ.bnds.all (fun b => b.a.ok τ.n)
 
 structure KCert where
@@ -396,12 +493,12 @@ def startRegs : Array (Option Vl) :=
   #[some (.k 0), some (.k 0x400000000), some (.v 0 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0x200001000)]
 
 def startSt (P : VerifiedProgram) (L : Lims) : KSt :=
-  { pc := P.entryPc, regs := startRegs, frames := [], units := .v 1 0, cells := [], stale := [], bnds := [], n := 2,
+  { pc := P.entryPc, regs := startRegs, frames := [], units := some (.v 1 0), cells := [], stale := [], bnds := [], n := 2,
     zero := [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)] }
 
 /-- **The check.** Node 0 is where the program starts. -/
 def certifyKind (P : VerifiedProgram) (L : Lims) (S : CallSpec) (C : KCert) : Bool :=
-  !P.cfg.enableStackFrameGaps && C.states.all (KSt.wf L) && (match C.states[0]? with | some σ => entails (startSt P L) σ #[.v 0 0, .v 1 0] | none => false) &&
+  !P.cfg.enableStackFrameGaps && C.states.all (fun τ => τ.wf L && τ.units.isSome) && (match C.states[0]? with | some σ => entails (startSt P L) σ #[.v 0 0, .v 1 0] | none => false) &&
   (List.range C.states.size).all fun j => match C.states[j]? with | some σ => chk P L S C.states C.fuel σ (C.graph.nodes.getD j .miss) | none => true
 
 end Trjitt.Decompile.Kind

@@ -14,20 +14,6 @@ namespace Trjitt.Decompile.TapeCode
 open Sbpf FissionCert
 open Trjitt.Backend.FrameGuest (stackBase frameFits offsetOf_frame load_stack store_stack)
 
-/-- What a place holds. -/
-inductive Sx where
-  | v (k : Nat)
-  | lit (c : UInt64)
-  /-- `w` bytes of the accounts' memory. -/
-  | mem (w : MemWidth) (a : Nat)
-  | alu (w32 imm : Bool) (op : AluOp) (a b : Sx)
-  | endian (e : EndianKind) (a : Sx)
-  | cond (c : JmpCond) (a b : Sx)
-  deriving DecidableEq, Repr, Inhabited
-
-def aluVal (w32 imm : Bool) (op : AluOp) (a b : UInt64) : UInt64 :=
-  ((if w32 then evalAlu32 .v0 op imm a b else evalAlu64 .v0 op imm a b)).getD 0
-
 def Sx.eval (M : Mem) (T : Nat → UInt64) : Sx → UInt64
   | .v k => T k
   | .lit c => c
@@ -35,16 +21,6 @@ def Sx.eval (M : Mem) (T : Nat → UInt64) : Sx → UInt64
   | .alu w32 imm op a b => aluVal w32 imm op (a.eval M T) (b.eval M T)
   | .endian e a => evalEndian e (a.eval M T)
   | .cond c a b => bit (evalJcc64 c (a.eval M T) (b.eval M T))
-
-/-- Registers `r0 .. r9` and the frame's words, word `j` at offset `8 j` from its lowest byte. `none`: not known. -/
-structure SSt where
-  regs  : Array (Option Sx)
-  frame : Array (Option Sx)
-  deriving Inhabited
-
-def SSt.reg (σ : SSt) (r : Reg) : Option Sx := if r.toNat < 10 then σ.regs.getD r.toNat none else none
-def SSt.set (σ : SSt) (r : Reg) (x : Option Sx) : SSt := { σ with regs := σ.regs.setIfInBounds r.toNat x }
-def SSt.word (σ : SSt) (j : Nat) : Option Sx := σ.frame.getD j none
 
 /-- The frame as bytes. -/
 def FrameIs (M : Mem) (T : Nat → UInt64) (σ : SSt) (d : ByteArray) : Prop :=
@@ -60,49 +36,6 @@ structure Holds (M : Mem) (T : Nat → UInt64) (σ : SSt) (s : VmState) : Prop w
   size   : 4096 ≤ s.mem.stack.data.size
   wr     : s.mem.stack.writable = true
   frame  : FrameIs M T σ s.mem.stack.data
-
-/-- The place `[r10 + off, + w)` as a word of the frame and an offset in it. -/
-def placeOf (w : MemWidth) (off : Int16) : Option (Nat × Nat) :=
-  let o := off.toInt + 4096
-  if frameFits 4096 w off ∧ o.toNat % 8 + w.bytes.toNat ≤ 8 then some (o.toNat / 8, o.toNat % 8) else none
-
-/-- A read of `w` bytes, `i` bytes into a word that holds `x`. -/
-def readOf (x : Sx) (w : MemWidth) (i : Nat) : Option Sx :=
-  match w, i, x with
-  | .b8, 0, x => some x
-  | w, i, .mem .b8 a => some (.mem w (a + i))
-  | _, _, _ => none
-
-/-- One instruction, unless it is a jump or something the code of a tape does not have. -/
-def sstep (σ : SSt) : Insn → Option SSt
-  | .alu64Imm op d imm => if d.toNat < 10 then
-      if op = .mov then some (σ.set d (some (.lit (sext32To64 imm))))
-      else (σ.reg d).map fun a => σ.set d (some (.alu false true op a (.lit (sext32To64 imm))))
-    else none
-  | .alu64Reg op d r => if d.toNat < 10 then
-      if op = .mov then (σ.reg r).map fun b => σ.set d (some b)
-      else match σ.reg d, σ.reg r with
-        | some a, some b => some (σ.set d (some (.alu false false op a b)))
-        | _, _ => none
-    else none
-  | .alu32Reg op d r => if d.toNat < 10 then
-      if op = .mov then (σ.reg r).map fun b => σ.set d (some (.alu true false .mov (.lit 0) b))
-      else match σ.reg d, σ.reg r with
-        | some a, some b => some (σ.set d (some (.alu true false op a b)))
-        | _, _ => none
-    else none
-  | .endian e d => if d.toNat < 10 then (σ.reg d).map fun a => σ.set d (some (.endian e a)) else none
-  | .lddw d c => if d.toNat < 10 then some (σ.set d (some (.lit c))) else none
-  | .ldx w d r off => if d.toNat < 10 ∧ r = 10 then
-      (placeOf w off).bind fun p => (σ.word p.1).bind fun x => (readOf x w p.2).map fun y => σ.set d (some y)
-    else none
-  | .stx .b8 d r off => if d = 10 then
-      (placeOf .b8 off).bind fun p => (σ.reg r).map fun x => { σ with frame := σ.frame.setIfInBounds p.1 (some x) }
-    else none
-  | .stImm .b8 d off imm => if d = 10 then
-      (placeOf .b8 off).map fun p => { σ with frame := σ.frame.setIfInBounds p.1 (some (.lit (sext32To64 imm))) }
-    else none
-  | _ => none
 
 section
 variable {M : Mem} {T : Nat → UInt64} {σ σ' : SSt} {s : VmState}

@@ -3767,3 +3767,32 @@ TRJITT_CABI_API int32_t trjitt_certify_fission_tape(
         programs, trjitt_mk_lean_byte_array((const uint8_t *)words, (size_t)n_words * 8U));
     return (rc <= 1U) ? (int32_t)rc : -1;
 }
+
+extern lean_object *trjitt_cabi_keep_run(lean_obj_arg elf, lean_obj_arg job);
+
+TRJITT_CABI_API int64_t trjitt_keep_run(
+    const uint8_t *elf, uint64_t elf_len, const uint64_t *job, uint64_t n_job, uint64_t *out, uint64_t n_out
+) {
+    if (elf == NULL || job == NULL || out == NULL || n_out < 2ULL || n_job > (SIZE_MAX >> 4) || n_out > (uint64_t)(INT64_MAX >> 4)) return -1;
+    if (!cabi_ensure_lean_thread()) return -10;
+    lean_object *r = trjitt_cabi_keep_run(trjitt_mk_lean_byte_array(elf, (size_t)elf_len),
+                                          trjitt_mk_lean_byte_array((const uint8_t *)job, (size_t)n_job * 8U));
+    const uint64_t bytes = (uint64_t)lean_sarray_size(r);
+    const uint8_t *p = lean_sarray_cptr(r);
+    uint64_t tag = 0ULL;
+    if (bytes >= 8ULL) memcpy(&tag, p, 8U);
+    int64_t rc;
+    if (tag == 1ULL) {
+        rc = (int64_t)(bytes / 8ULL);
+        if ((uint64_t)rc <= n_out) memcpy(out, p, (size_t)bytes);
+    } else {
+        /* why not, as text */
+        const uint64_t room = n_out * 8ULL - 1ULL;
+        const uint64_t len = (bytes > 8ULL) ? ((bytes - 8ULL < room) ? bytes - 8ULL : room) : 0ULL;
+        memcpy(out, p + ((bytes > 8ULL) ? 8U : 0U), (size_t)len);
+        ((char *)out)[len] = '\0';
+        rc = 0;
+    }
+    lean_dec_ref(r);
+    return rc;
+}

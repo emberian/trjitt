@@ -1,4 +1,5 @@
 import Trjitt.Decompile.FissionTapeCert
+import Trjitt.Decompile.TapeCode
 
 /-!
 # The values of a tape, guards aside
@@ -13,13 +14,6 @@ Tapes that call a program function or read a program's data are not covered here
 
 namespace Trjitt.Decompile.TapeCode
 open Sbpf FissionCert
-
-/-- An operation whose value depends on the accounts' memory and earlier values only. -/
-def plainOp : FissionOp → Bool
-  | .nop | .load .. | .bin .. | .un .. | .guard .. | .store .. | .out .. | .range .. | .loadx .. | .storex .. => true
-  | _ => false
-
-def plain (t : FissionTape) : Bool := t.ops.all plainOp
 
 /-- The value of an operation. -/
 def opVal (M : Mem) (T : Nat → UInt64) : FissionOp → UInt64

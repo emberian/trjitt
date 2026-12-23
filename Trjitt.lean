@@ -555,7 +555,7 @@ import Trjitt.Decompile.FissionTreeWitness
 import Trjitt.Decompile.FissionMerge
 import Trjitt.Decompile.FissionBudget
 import Trjitt.Decompile.TapeMachine
-import Trjitt.Decompile.TapeLower
+import Trjitt.Decompile.TapeKept
 import Trjitt.PoolFissionClmm
 import Trjitt.Gpu.SimtMasked
 import Trjitt.Gpu.BlockMegakernel

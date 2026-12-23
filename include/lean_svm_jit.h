@@ -167,6 +167,21 @@ int64_t            litesvm_execute_elf(LiteSvmInstance *vm,
 int32_t trjitt_certify_fission_tape(const uint8_t *const *elfs, const uint64_t *elf_lens, uint32_t n_elfs,
                                     const uint64_t *words, uint64_t n_words);
 
+/* Keeps the path of one run of a program that calls no other: records it, has it certified, and writes code for it
+ * that is checked (`Trjitt/Decompile/TapeKeep.lean`). What the code is good for is `kept_sound`
+ * (`TapeKept.lean`). `job` is the run as `Record.rdJob` reads it (`FissionRecord.lean`): the units it may take, the
+ * shape of its accounts, its instruction, and the accounts' bytes. `out` receives (`Kept.words`):
+ *   1, the units the path needs at most, the result it returns, the number of inputs and of results,
+ *   where the units used are (as with the results), the size of the code in bytes;
+ *   the inputs: a word of the frame, and the address of the eight account bytes it holds before the run;
+ *   the results: width, address, then 0 and the word of the frame that has the value, or 1 and the value;
+ *   the code: an sBPF version 0 text for the compiler without its optimizer, entered at its start with a frame of
+ *   4,096 bytes. It returns 1 when the path holds. Otherwise nothing it left means anything.
+ * Returns the number of words, which can be more than `n_out`: then nothing was written. 0: there is no such path,
+ * and `out` has the reason as a string. -1: an argument is missing. -10: the Lean runtime did not start. */
+int64_t trjitt_keep_run(const uint8_t *elf, uint64_t elf_len, const uint64_t *job, uint64_t n_job,
+                        uint64_t *out, uint64_t n_out);
+
 #ifdef __cplusplus
 }
 #endif

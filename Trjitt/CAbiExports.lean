@@ -26,6 +26,7 @@ import Trjitt.Backend.X64Simd8Emit
 import Trjitt.Ir.SlotSpecialize
 import Trjitt.Analysis.CAbi
 import Trjitt.Decompile.FissionTapeCheck
+import Trjitt.Decompile.TapeKeep
 
 /-!
 # Verified Lean 4 C ABI Exports (`Trjitt.CAbiExports`)

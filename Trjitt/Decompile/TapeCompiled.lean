@@ -11,74 +11,11 @@ is one on which the tape evaluates, and writing the results where `writes` says 
 namespace Trjitt.Decompile.TapeCode
 open Sbpf FissionCert
 
-/-- Where a result is: a word of the frame, or known beforehand. -/
-inductive Src where
-  | word (j : Nat)
-  | lit (c : UInt64)
-  deriving Repr, Inhabited, DecidableEq
-
-/-- A result to write: `w` bytes of `x` at address `a`, moved by `d` when the place is computed. -/
-structure Put where
-  w : MemWidth
-  a : Nat
-  x : Src
-  d : Option Src
-  deriving Repr, Inhabited
-
-structure TapeCode where
-  /-- Word `j` of the frame starts as the eight bytes at `a`. -/
-  inputs : Array (Nat × Nat)
-  acts   : List Act
-  fail   : Nat
-  puts   : List Put
-  units  : Src
-  deriving Inhabited
-
-def Src.read (d : ByteArray) : Src → UInt64
-  | .word j => readU64LE d (8 * j)
-  | .lit c => c
-
-def Put.write (d : ByteArray) (p : Put) : Nat × MemWidth × UInt64 :=
-  (match p.d with | none => p.a | some y => atx p.a (y.read d), p.w, p.x.read d)
-
 /-- The results as stores, the newest first. -/
 def TapeCode.writes (C : TapeCode) (d : ByteArray) : List (Nat × MemWidth × UInt64) := (C.puts.map (Put.write d)).reverse
 
 /-- The caller's part before the run: the inputs lie in the frame. -/
 def TapeCode.Loaded (C : TapeCode) (M : Mem) (d : ByteArray) : Prop := ∀ p ∈ C.inputs, readU64LE d (8 * p.1) = readM M p.2 .b8
-
-/-- The symbolic state the code starts in. -/
-def TapeCode.start (C : TapeCode) : SSt :=
-  { regs := Array.replicate 10 none, frame := C.inputs.foldl (fun f p => f.setIfInBounds p.1 (some (.mem .b8 p.2))) (Array.replicate 512 none) }
-
-/-- The place holds the value `a`. -/
-def srcOk (t : FissionTape) (σ : SSt) (a : Nat) : Src → Bool
-  | .lit c => isRef t a (.lit c)
-  | .word j => match σ.word j with
-    | some x => isRef t a x || (decide (t.consts.size ≤ a ∧ a - t.consts.size < t.ops.size) && isOp t t.ops[a - t.consts.size]! x)
-    | none => false
-
-def putsOk (t : FissionTape) (σ : SSt) : List FissionOp → List Put → Bool
-  | [], [] => true
-  | .store w a at' :: l, p :: ps => decide (p.w = w ∧ p.a = at' ∧ p.d = none) && srcOk t σ a p.x && putsOk t σ l ps
-  | .storex w a b at' :: l, p :: ps => decide (p.w = w ∧ p.a = at') && srcOk t σ a p.x && (match p.d with | some y => srcOk t σ b y | none => false) && putsOk t σ l ps
-  | .store .. :: _, [] | .storex .. :: _, [] | [], _ :: _ => false
-  | _ :: l, ps => putsOk t σ l ps
-
-def tested (t : FissionTape) (l : List Nat) (i : Nat) : Bool :=
-  match t.ops[i]! with
-  | .guard .. | .range .. => l.contains i
-  | _ => true
-
-/-- **The check.** -/
-def codeOk (prog : VerifiedProgram) (t : FissionTape) (C : TapeCode) : Bool :=
-  tapeOk t && plain t && decide (prog.version = .v0) && !prog.cfg.enableStackFrameGaps && endsWith prog C.fail 0 &&
-    match walk prog t C.fail C.acts prog.entryPc C.start [] with
-    | none => false
-    | some (σ, l) => (List.range t.ops.size).all (tested t l) && putsOk t σ t.ops.toList C.puts &&
-        match unitsAt t.ops.toList none with
-        | some u => srcOk t σ u C.units
-        | none => false
 
 section
 variable {t : FissionTape} {M : Mem} {T : Nat → UInt64} {σ : SSt} {d : ByteArray}

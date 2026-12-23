@@ -1,7 +1,7 @@
 import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64GuardedSlots
 import Trjitt.Backend.X64ColdRepair
-import Trjitt.Backend.X64XmmPlanProofs
+import Trjitt.Backend.X64FrameKept
 
 /-!
 # What the vector registers hold between slots
@@ -29,7 +29,8 @@ open Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk Trjitt.Backend.
 open Trjitt.Backend.X64OpSimAluAll Trjitt.Backend.X64OpSimDivMacro Trjitt.Backend.X64RunKit
 open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64SlowSite Trjitt.Backend.X64OpSimMem
 open Trjitt.Backend.X64OpSimSlow Trjitt.Backend.X64RunSlots Trjitt.Backend.X64OpSimWinGuard
-open Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.Reach Trjitt.Backend.X64XmmPlanProofs
+open Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.Reach Trjitt.Backend.X64FrameKept
+open Trjitt.Backend.X64Xmm (keptOp)
 open Trjitt.Backend.FrameGuest (stackBase frameFits load_stack store_stack)
 open Trjitt.Backend.Arm64SliceSim (cu_pos_of_funded cu_pred_toInt stepPackedIr_hot wrote)
 open Trjitt.Backend.X64StoreFault (Is Keep)

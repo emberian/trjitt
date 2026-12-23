@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64PlannedCover
 import Trjitt.Backend.Arm64Cover
 import Trjitt.Backend.Arm64AdequacyBundle
 import Trjitt.Backend.RunTransfer
@@ -26,7 +27,7 @@ open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.Arm64Emit Trjitt.
 open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64CoverCheck Trjitt.Backend.Arm64AdequacyBundle
 open Trjitt.Backend.Arm64Cold (stepperB)
 open Trjitt.Backend.Arm64PlainCover (planB_of_plain stepperB_of_plain one_slice edges_plain)
-open Trjitt.Backend.X64PlannerCover (planOf Plain lifted_plain midOk_of_plan)
+open Trjitt.Backend.X64PlannerCover (planOf Plain lifted_plain)
 open Trjitt.Backend.RunTransfer
 
 set_option autoImplicit false
@@ -57,7 +58,7 @@ def plainAdequate {ir : PackedIrProg} (wf : TargetIrWf ir) (P : Plain ir) {s : A
   else
     have entry := Bool.eq_false_iff.mpr he
     have mid : CallxLive ir (planOf ir) → X64ReturnSites.MidOk ir (planOf ir) := fun hc =>
-      midOk_of_plan wf (buildBlockBoundsCfg_callFlagsWf _) entry hc fun pc _ _ => P.certs wf.toPackedIrWf _ _
+      X64PlannedCover.mid_of_planned wf (buildBlockBoundsCfg_callFlagsWf _) entry hc
     adequateFor (covered_of_check wf canon (fun h => absurd h (plain_frameless P))
       (by unfold arm64CoverB; rw [planB_of_plain wf P entry (fun hc => (mid hc).targets), fits]; rfl)) (stepperB_of_plain wf P entry mid)
 

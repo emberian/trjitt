@@ -1,18 +1,16 @@
 import Trjitt.Backend.X64EmptyEntry
-import Trjitt.Backend.LowerSim
-import Trjitt.Ir.LowerWf
 
 /-!
-# Every program compiles to an image that simulates it
+# An image that simulates its program
 
-`SafeImage ir art`: the image `art` is adequate for `ir`. `ofLowered`: an image for a program with its memory operations written out is one for the program.
+`SafeImage ir art`: the image `art` is adequate for `ir`.
 -/
 
 namespace Trjitt.Backend.X64Safe
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64SliceSim
-open Trjitt.Backend.X64AdequacyBundle Trjitt.Backend.X64Adequacy Trjitt.Backend.LowerSim
+open Trjitt.Backend.X64AdequacyBundle Trjitt.Backend.X64Adequacy
 
 /-- **An adequate image of a program**: the fields of `TargetAdequacyBundle` that speak of a program, at `ir` and the image `art`. -/
 structure SafeImage (ir : PackedIrProg) (art : CompiledArtifact) : Type where
@@ -36,26 +34,5 @@ structure SafeImage (ir : PackedIrProg) (art : CompiledArtifact) : Type where
 
 def SafeImage.ofAdequate {ir : PackedIrProg} {plan : MachPlan} (A : AdequateFor ir plan) : SafeImage ir (compileX64 ir plan) :=
   ⟨A.sim, A.units, A.nonvacuous, A.accepts, A.loads, A.observes⟩
-
-/-- The states in which the caller enters are the same. -/
-theorem entry_lowered {q p : PackedIrProg} (h : Lowered q p) {vm : VmState} (e : EntryState p vm) : EntryState q vm := by
-  obtain ⟨a, b, c⟩ := e
-  exact ⟨a, by rw [h.entry]; exact b, c⟩
-
-/-- **An image for the lowered program is one for the program.** -/
-def SafeImage.ofLowered {q p : PackedIrProg} {art : CompiledArtifact} (h : Lowered q p) (wf : TargetIrWf p) (F : Reach.HeadsWf p)
-    (hp : X64ColdMacro.Windowless p) (A : SafeImage q art) : SafeImage p art := by
-  obtain ⟨qv, qc, qe, qn, qs, ql, qr⟩ := q
-  obtain rfl : qv = p.version := h.version
-  obtain rfl : qc = p.cfg := h.cfg
-  exact {
-    sim := fun s _ host hsys => lowerSpec h wf F hp hsys.pcWf (A.sim s host hsys) (A.units s host hsys)
-    units := fun _ _ _ _ _ => rfl
-    nonvacuous := A.nonvacuous
-    accepts := fun s _ host hsys _ _ he e => ⟨A.accepts s host hsys (entry_lowered h he) e, good_entry F he⟩
-    loads := fun s _ host hsys _ _ hr => A.loads s host hsys hr.1
-    observes := fun s _ host hsys _ _ _ hr => A.observes s host hsys hr }
-
-#trjitt_verify_axioms SafeImage.ofLowered
 
 end Trjitt.Backend.X64Safe

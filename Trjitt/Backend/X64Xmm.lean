@@ -1,33 +1,65 @@
 import Trjitt.Backend.WindowEdges
 import Trjitt.Backend.LoopSuperblock
 
-/-! Plan XMM live ranges on the actual slice boundaries. Only a consumer
-    commits its producer's MOVQ. No state is assumed at a public PC. -/
-namespace Trjitt.Backend.X64Xmm
+/-! # What the x86-64 emitter keeps in vector registers
+
+A window check leaves a host pointer, and a store to the frame leaves the bytes it wrote. `plan` finds the later checks and loads that can take
+theirs from an XMM register instead. It works in two passes over the slices in layout order.
+
+* Forward (`Live`): which registers would hold what, if every check and every store kept a copy. An operation the simulation does not carry a copy
+  across ends all copies (`carries`), and one that writes what a copy depends on ends that copy.
+* Backward (`need`): which of the copies are read further on. Only their producers keep one, and every place where the host can arrive without
+  them, a block label or the end of a replayed slice, clears or restores exactly these.
+
+The list the backward pass carries is what the simulation needs to know in front of each slot (`certs`). No state is assumed at a public pc.
+-/
+
+namespace Trjitt.Backend.X64BlockRun
 
 open Trjitt.Ir Trjitt.Sbpf
+
+/-- What the vector plan keeps in register `x`: the pointer of the window of `span` bytes at `r[base] + minOff`, or the eight bytes
+    of the frame slot `r10 + off`. -/
+inductive Cert
+  | win (x : UInt8) (base : Sbpf.Reg) (minOff : Int32) (span : UInt32) (wr : Bool)
+  | slot (x : UInt8) (off : Int16)
+  deriving DecidableEq, Inhabited, Repr
+
+/-- The vector register. -/
+def Cert.reg : Cert → UInt8
+  | .win x .. | .slot x _ => x
+
+end Trjitt.Backend.X64BlockRun
+
+namespace Trjitt.Backend.X64Xmm
+
+open Trjitt.Ir Trjitt.Sbpf Trjitt.Backend.X64BlockRun
 
 structure Use where
   xmm : UInt8 := 0
   delta : Int32 := 0
   deriving Inhabited
 
+/-- A frame slot `r10 + off` and the register that holds its bytes. -/
 structure Frame where
   off : Int16
   xmm : UInt8
-  pc : Nat
-  slice : Nat
   deriving Inhabited
 
 structure Hint where
+  /-- Where the first and the second check of the slice take their pointer from, if not from a probe. -/
   first : Use := {}
   second : Use := {}
+  /-- Where the pointers of window 0 and window 1 are copied to. -/
   save0 : UInt8 := 0
   save1 : UInt8 := 0
+  /-- The registers a block clears behind its label. -/
   incoming : UInt16 := 0
+  /-- The registers a replay of the slice clears, and those it loads again. -/
   invalidate : UInt16 := 0
-  frame : UInt8 := 0
   repair : List Frame := []
+  /-- The register of a frame access. -/
+  frame : UInt8 := 0
   deriving Inhabited
 
 abbrev Plan := Array Hint
@@ -35,23 +67,7 @@ abbrev Plan := Array Hint
 @[inline] def hint (p : Plan) (pc : Nat) : Hint :=
   if h : pc < p.size then p[pc] else {}
 
-structure Window where
-  g : WindowGuardPlan
-  pc : Nat
-  xmm : UInt8
-  event : Nat
-  deriving Inhabited
-
-structure Event where
-  pc : Nat
-  publicEntry : Bool
-  deriving Inhabited
-
-structure State where
-  hints : Plan
-  wins : List Window := []
-  events : Array Event := #[]
-  cursor : UInt8 := 7
+/-! ## What ends a copy -/
 
 /-- Read and write tables may have different host bases. A subrange with
     a different minimum needs an adjustment *after* checking for a miss. -/
@@ -60,54 +76,38 @@ def covers (a b : WindowGuardPlan) : Bool :=
   b.span ≤ a.span && a.span < 0x80000000 && a.minOff ≤ b.minOff &&
   (b.minOff.toUInt32 - a.minOff.toUInt32) ≤ a.span - b.span
 
-/-- Each event can enter with no certificate (public label or cold replay).
-    Mark precisely the slots to clear there. A bounded horizon keeps this
-    walk linear even for very large generated straight-line programs. -/
-def request (s : State) (pc : Nat) (g : WindowGuardPlan) (second : Bool) : State := Id.run do
-  if g.winSlot > 1 || g.baseReg > 10 then return s
-  let count := s.events.size
-  if let some w := s.wins.find? (fun w =>
-      w.pc != pc && count - w.event ≤ 32 && covers w.g g) then
-    -- Consume the state before updating the PC array. Returning from a
-    -- for-in over wins would keep another reference to the whole slab.
-    let ⟨hints, wins, events, cursor⟩ := s
-    let mut p := hints
-    let src := p[w.pc]!
-    p := p.set! w.pc (if w.g.winSlot == 0 then { src with save0 := w.xmm }
-                      else { src with save1 := w.xmm })
-    let mask := (1 : UInt16) <<< w.xmm.toUInt16
-    for i in [w.event:events.size] do
-      let e := events[i]!
-      let h := p[e.pc]!
-      p := p.set! e.pc (if e.publicEntry then { h with incoming := h.incoming ||| mask }
-                         else { h with invalidate := h.invalidate ||| mask })
-    let use : Use := ⟨w.xmm, g.minOff - w.g.minOff⟩
-    let h := p[pc]!
-    p := p.set! pc (if second then { h with second := use } else { h with first := use })
-    return ⟨p, wins, events, cursor⟩
-  let x := s.cursor
-  let w : Window := ⟨g, pc, x, s.events.size⟩
-  return { s with wins := w :: s.wins.filter (·.xmm != x), cursor := if x == 12 then 7 else x+1 }
-
-def disjoint (off : Int16) (width : MemWidth) (f : Frame) : Bool :=
+/-- The frame access of `width` bytes at `r10 + off` misses the eight bytes at `r10 + off'`. -/
+def disjoint (off : Int16) (width : MemWidth) (off' : Int16) : Bool :=
   let a := Int32.ofInt off.toInt
-  let b := Int32.ofInt f.off.toInt
+  let b := Int32.ofInt off'.toInt
   a + Int32.ofUInt32 width.bytes.toUInt32 ≤ b || b + 8 ≤ a
 
-/-- On a slow rejoin, the stepper has already performed any frame store.
-    Recreate live mirrors from the write-through frame there. -/
-def forward (p : Plan) (blk : MachBlock) (si pc : Nat) (f : Frame) : Plan := Id.run do
-  let mut p := p
-  p := p.set! f.pc { p[f.pc]! with frame := f.xmm }
-  p := p.set! pc { p[pc]! with frame := f.xmm }
-  for j in [f.slice:si] do
-    let sl := blk.slices[j]!
-    if sl.kind != .plain then
-      let k := sl.startPc.toNat
-      let h := p[k]!
-      if !h.repair.any (·.xmm == f.xmm) then
-        p := p.set! k { h with repair := f :: h.repair }
-  return p
+/-- The operations a copy of the 8-byte slot `r10 + off` survives. -/
+def keptOp (off : Int16) (op : IrOpView) : Bool :=
+  LoopSuperblock.written op &&& IrOpView.regBit 10 == 0 &&
+  match op with
+  | .stx .. | .stImm .. | .callImm .. | .callReg .. | .callSyscall .. | .exit | .ja .. => false
+  | .fastWinStoreReg .. | .fastWinStoreImm .. | .macroOp .winStorePair64 .. => false
+  | .fastFrameStoreImm w off' _ => disjoint off' w off
+  | .fastFrameStoreReg w _ off' => disjoint off' w off
+  | _ => true
+
+end Trjitt.Backend.X64Xmm
+
+namespace Trjitt.Backend.X64BlockRun
+
+open Trjitt.Ir Trjitt.Sbpf
+
+/-- An operation that leaves the certificate good. -/
+def Cert.keptBy (op : IrOpView) : Cert → Bool
+  | .win _ base .. => op.defRegMask &&& IrOpView.regBit base == 0
+  | .slot _ off => X64Xmm.keptOp off op
+
+end Trjitt.Backend.X64BlockRun
+
+namespace Trjitt.Backend.X64Xmm
+
+open Trjitt.Ir Trjitt.Sbpf Trjitt.Backend.X64BlockRun
 
 /-- This exact single access either faults or returns a translated pointer,
     even on the slow path. Other guards may rejoin without a pointer. -/
@@ -124,7 +124,7 @@ def singletonHeadFits (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (g 
 /-- A single window operation at the head needs no spill or replay
     of independent trailing instructions. Fail closed for macros, whose
     operands can describe more than one access. -/
-private def plainSuffix (ir : PackedIrProg) : Nat → Nat → Bool
+def plainSuffix (ir : PackedIrProg) : Nat → Nat → Bool
   | _, 0 => true
   | pc, n+1 =>
     match ir.getSlot pc with
@@ -139,281 +139,225 @@ def singletonHead (ir : PackedIrProg) (start stop : Nat) : Bool :=
       plainSuffix ir (start+1) (stop-start-1)
     | _ => false
 
-/-- A check that serves one access in front of a plain rest replays that access alone. The replay is not known to keep a copy of a frame
-    slot, so the rest may not count on one from in front of the check. -/
-def dropsFrames (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (s : State) : Bool :=
+/-! ## Forward -/
+
+/-- A window pointer in register `x`, copied when `made` replays had been passed. -/
+structure Window where
+  x    : UInt8
+  g    : WindowGuardPlan
+  made : Nat
+  deriving Inhabited
+
+/-- The eight bytes of a frame slot in register `x`, copied in slice `slice` of the block. -/
+structure Copy where
+  x     : UInt8
+  off   : Int16
+  slice : Nat
+  deriving Inhabited
+
+def Window.cert (w : Window) : Cert := .win w.x w.g.baseReg w.g.minOff w.g.span w.g.writable
+def Copy.cert (c : Copy) : Cert := .slot c.x c.off
+
+/-- The copies there would be at some point if every producer kept one. -/
+structure Live where
+  wins   : List Window := []
+  copies : List Copy := []
+  /-- The next register for a window (7 to 12) and for a frame slot (13 to 15). -/
+  cursor : UInt8 := 7
+  fx     : UInt8 := 13
+  /-- Replays and block labels passed, and slices of this block. A copy older than 32 of either is not used. -/
+  count  : Nat := 0
+  slice  : Nat := 0
+  deriving Inhabited
+
+/-- What the emitter would have to be told. A producer names the register it would copy to. -/
+inductive Mark
+  | door (pc : Nat)
+  | head (pc : Nat) (first second : Option (Use × Cert)) (save0 save1 : UInt8)
+  | done (pc : Nat)
+  | store (pc : Nat) (x : UInt8)
+  | load (pc : Nat) (c : Cert)
+  deriving Inhabited
+
+/-- A copy that covers guard `g`, out of `ws`. -/
+def Live.find (L : Live) (ws : List Window) (g : WindowGuardPlan) : Option Window :=
+  ws.find? fun w => L.count - w.made ≤ 32 && covers w.g g
+
+def Window.use (w : Window) (g : WindowGuardPlan) : Use × Cert := (⟨w.x, g.minOff - w.g.minOff⟩, w.cert)
+
+/-- The pointer of guard `g` goes to the next register. -/
+def Live.keep (L : Live) (g : WindowGuardPlan) : Live :=
+  { L with wins := ⟨L.cursor, g, L.count⟩ :: L.wins.filter (·.x != L.cursor), cursor := if L.cursor == 12 then 7 else L.cursor + 1 }
+
+/-- The register a check that probes copies its pointer to, if that is window `ws`. -/
+def Live.saves (L : Live) (g : WindowGuardPlan) (ws : UInt8) : UInt8 := if g.winSlot == ws then L.cursor else 0
+
+/-- One guard. `lone`: the check is the slice's only access, one that always leaves a pointer. A store that probes can call the host, which may
+    move a region, so no older pointer outlives it. The slices it is told apart from are replayed when a check fails. A check that serves
+    one access in front of a plain rest replays that access alone, and no copy of a frame slot is carried past that. -/
+def Live.head1 (L : Live) (g : WindowGuardPlan) (pc : Nat) (single one fits : Bool) : Live × Mark :=
+  match L.find L.wins g with
+  | some w =>
+    ({ L with copies := if single then [] else L.copies, count := L.count + 1 }, .head pc (some (w.use g)) none 0 0)
+  | none =>
+    let L' := L.keep g
+    ({ L' with
+        wins := if g.writable then L'.wins.take 1 else L'.wins
+        copies := if single && !fits then [] else L.copies
+        count := if one && fits then L.count else L.count + 1 }, .head pc none none (L.saves g 0) (L.saves g 1))
+
+/-- Two guards. -/
+def Live.head2 (L : Live) (a b : WindowGuardPlan) (pc : Nat) : Live × Mark :=
+  match L.find L.wins a with
+  | some w => match L.find L.wins b with
+    | some v => ({ L with count := L.count + 1 }, .head pc (some (w.use a)) (some (v.use b)) 0 0)
+    | none => ({ L.keep b with count := L.count + 1 }, .head pc (some (w.use a)) none (L.saves b 0) (L.saves b 1))
+  | none =>
+    let M := L.keep a
+    match L.find (L.wins.filter (·.x != L.cursor)) b with
+    | some v => ({ M with count := L.count + 1 }, .head pc none (some (v.use b)) (L.saves a 0) (L.saves a 1))
+    | none => ({ M.keep b with count := L.count + 1 }, .head pc none none (L.saves a 0 ||| M.saves b 0) (L.saves a 1 ||| M.saves b 1))
+
+/-- Over the guards of slice `sl`. -/
+def Live.head (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (L : Live) : Live × Option Mark :=
+  let s := sl.startPc.toNat
   match sl.kind with
-  | .guarded1 g => singletonHead ir sl.startPc.toNat sl.endPc.toNat &&
-      !(s.hints[sl.startPc.toNat]!.first.xmm == 0 && singletonHeadFits ir blk sl g)
-  | _ => false
+  | .plain => (L, none)
+  | .guarded1 g =>
+    let r := L.head1 g s (singletonHead ir s sl.endPc.toNat) (s + 1 == sl.endPc.toNat) (singletonHeadFits ir blk sl g)
+    (r.1, some r.2)
+  | .guarded2 a b => let r := L.head2 a b s; (r.1, some r.2)
 
-def block (ir : PackedIrProg) (blk : MachBlock) (s : State) : State := Id.run do
-  let mut s := s
-  let mut frames : List Frame := []
-  let mut fx : UInt8 := 13
-  -- An implicit plain slice still scans definitions, calls and frame
-  -- traffic, just like an explicit singleton. No guard repair can be
-  -- needed inside it, so forward's cross-slice range is always empty.
-  for si in [:max 1 blk.slices.size] do
-    let sl : MachSlice := if blk.slices.isEmpty then
-        ⟨blk.startPc, blk.endPc, 0, blk.blockMaxCu, .plain⟩
-      else blk.slices[si]!
-    let start := sl.startPc.toNat
-    let mut replay := false
-    match sl.kind with
-    | .plain => pure ()
-    | .guarded1 g =>
-      -- A singleton store can call out for COW. Do not carry older
-      -- certificates through it (even when it has a plain suffix).
-      s := request s start g false
-      if g.writable && s.hints[start]!.first.xmm == 0 then
-        s := { s with wins := s.wins.filter (·.pc == start) }
-      replay := s.hints[start]!.first.xmm != 0 || (sl.endPc != sl.startPc + 1 || !singletonHeadFits ir blk sl g)
-    | .guarded2 a b =>
-      s := request (request s start a false) start b true
-      replay := true
-    if replay then s := { s with events := s.events.push ⟨start, false⟩ }
-    if dropsFrames ir blk sl s then frames := []
-    let mut defs : UInt16 := 0
-    let mut pc := start
-    for _ in [start:sl.endPc.toNat] do
-      if pc ≥ sl.endPc.toNat then break
-      let op := ir.getSlot pc
-      defs := defs ||| LoopSuperblock.written op
-      -- A frame mirror names the slot `r10 + off`. Any write to `r10` ends it.
-      if LoopSuperblock.written op &&& IrOpView.regBit 10 != 0 then frames := []
-      match op with
-      | .stx .. | .stImm .. | .callImm .. | .callReg .. | .callSyscall .. | .exit | .ja .. =>
-        defs := 0xffff
-        frames := []
-      | .fastWinStoreReg .. | .fastWinStoreImm .. | .macroOp .winStorePair64 .. =>
-        frames := []
-      | .fastFrameStoreImm w off _ => frames := frames.filter (disjoint off w)
-      | .fastFrameStoreReg w src off =>
-        frames := frames.filter (disjoint off w)
-        if w == .b8 && src < 10 then
-          frames := ⟨off, fx, pc, si⟩ :: frames.filter (·.xmm != fx)
-          fx := if fx == 15 then 13 else fx+1
-      | .fastFrameLoad .b8 dst off =>
-        if dst < 10 then
-          for f in frames do
-            if f.off == off && si - f.slice ≤ 32 then
-              s := { s with hints := forward s.hints blk si pc f }
-      | _ => pure ()
-      pc := pc + op.slotStride
-    if defs != 0 then
-      s := { s with wins := s.wins.filter fun w => defs &&& IrOpView.regBit w.g.baseReg == 0 }
-  return s
+/-- Over operation `op` at slot `pc`. -/
+def Live.slot (pc : Nat) (op : IrOpView) (L : Live) : Live × Option Mark :=
+  if L.wins.isEmpty && L.copies.isEmpty then match op with
+    | .fastFrameStoreReg .b8 src off =>
+      if src < 10 then ({ L with copies := [⟨L.fx, off, L.slice⟩], fx := if L.fx == 15 then 13 else L.fx + 1 }, some (.store pc L.fx)) else (L, none)
+    | _ => (L, none)
+  else if !carries op then ({ L with wins := [], copies := [] }, none) else
+    let L := { L with
+      wins := if L.wins.all (·.cert.keptBy op) then L.wins else L.wins.filter (·.cert.keptBy op)
+      copies := if L.copies.all (·.cert.keptBy op) then L.copies else L.copies.filter (·.cert.keptBy op) }
+    match op with
+    | .fastFrameStoreReg .b8 src off =>
+      if src < 10 then
+        ({ L with copies := ⟨L.fx, off, L.slice⟩ :: L.copies.filter (·.x != L.fx), fx := if L.fx == 15 then 13 else L.fx + 1 }, some (.store pc L.fx))
+      else (L, none)
+    | .fastFrameLoad .b8 dst off =>
+      if dst < 10 then match L.copies.find? fun c => c.off == off && L.slice - c.slice ≤ 32 with
+        | some c => (L, some (.load pc c.cert))
+        | none => (L, none)
+      else (L, none)
+    | _ => (L, none)
 
-/-! ### The planner as compiled
+/-- One step of the forward pass, which collects the marks in reverse. -/
+@[inline] def emit (r : Live × Option Mark) (ms : List Mark) : Live × List Mark :=
+  match r with
+  | (L, some m) => (L, m :: ms)
+  | (L, none) => (L, ms)
 
-`block` rebuilds a five-part tuple at every slot. The compiled walk keeps the parts in
-arguments, which leaves one allocation per slice. -/
-
-private abbrev Scan := State × List Frame × UInt8 × UInt16 × Nat
-
-/-- The effect of one slot on everything but the position. -/
-@[inline] private def scanSlot {α : Sort _} (blk : MachBlock) (si pc : Nat) (op : IrOpView)
-    (defs : UInt16) (frames : List Frame) (fx : UInt8) (s : State)
-    (next : State → List Frame → UInt8 → UInt16 → α) : α :=
-  let written := LoopSuperblock.written op
-  let defs := defs ||| written
-  let frames := if written &&& IrOpView.regBit 10 != 0 then [] else frames
-  match op with
-  | .stx .. | .stImm .. | .callImm .. | .callReg .. | .callSyscall .. | .exit | .ja .. =>
-    next s [] fx 0xffff
-  | .fastWinStoreReg .. | .fastWinStoreImm .. | .macroOp .winStorePair64 .. => next s [] fx defs
-  | .fastFrameStoreImm w off _ => next s (frames.filter (disjoint off w)) fx defs
-  | .fastFrameStoreReg w src off =>
-    let frames := frames.filter (disjoint off w)
-    if w == .b8 && src < 10 then
-      next s (⟨off, fx, pc, si⟩ :: frames.filter (·.xmm != fx)) (if fx == 15 then 13 else fx+1) defs
-    else next s frames fx defs
-  | .fastFrameLoad .b8 dst off =>
-    if dst < 10 then
-      next (frames.foldl (fun s f =>
-        if f.off == off && si - f.slice ≤ 32 then
-          { s with hints := forward s.hints blk si pc f } else s) s) frames fx defs
-    else next s frames fx defs
-  | _ => next s frames fx defs
-
-private def scanSlots (ir : PackedIrProg) (blk : MachBlock) (si stop : Nat) :
-    Nat → Nat → UInt16 → List Frame → UInt8 → State → State × List Frame × UInt8 × UInt16
-  | 0, _, defs, frames, fx, s => (s, frames, fx, defs)
-  | k + 1, pc, defs, frames, fx, s =>
-    if pc ≥ stop then (s, frames, fx, defs) else
+def walkSlots (ir : PackedIrProg) (stop : Nat) : Nat → Nat → Live × List Mark → Live × List Mark
+  | 0, _, r => r
+  | k + 1, pc, r => if stop ≤ pc then r else
     let op := ir.getSlot pc
-    scanSlot blk si pc op defs frames fx s fun s frames fx defs =>
-      scanSlots ir blk si stop k (pc + op.slotStride) defs frames fx s
+    walkSlots ir stop k (pc + op.slotStride) (emit (r.1.slot pc op) r.2)
 
-private def blockFast (ir : PackedIrProg) (blk : MachBlock) (s : State) : State := Id.run do
-  let mut s := s
-  let mut frames : List Frame := []
-  let mut fx : UInt8 := 13
-  for si in [:max 1 blk.slices.size] do
-    let sl : MachSlice := if blk.slices.isEmpty then
-        ⟨blk.startPc, blk.endPc, 0, blk.blockMaxCu, .plain⟩
-      else blk.slices[si]!
-    let start := sl.startPc.toNat
-    let mut replay := false
-    match sl.kind with
-    | .plain => pure ()
-    | .guarded1 g =>
-      s := request s start g false
-      if g.writable && s.hints[start]!.first.xmm == 0 then
-        s := { s with wins := s.wins.filter (·.pc == start) }
-      replay := s.hints[start]!.first.xmm != 0 || (sl.endPc != sl.startPc + 1 || !singletonHeadFits ir blk sl g)
-    | .guarded2 a b =>
-      s := request (request s start a false) start b true
-      replay := true
-    if replay then s := { s with events := s.events.push ⟨start, false⟩ }
-    if dropsFrames ir blk sl s then frames := []
-    let (s', frames', fx', defs) :=
-      scanSlots ir blk si sl.endPc.toNat (sl.endPc.toNat - start) start 0 frames fx s
-    s := s'
-    frames := frames'
-    fx := fx'
-    if defs != 0 then
-      s := { s with wins := s.wins.filter fun w => defs &&& IrOpView.regBit w.g.baseReg == 0 }
-  return s
+/-- Over slice `sl`. -/
+def walkSlice (ir : PackedIrProg) (blk : MachBlock) (r : Live × List Mark) (sl : MachSlice) : Live × List Mark :=
+  let r := walkSlots ir sl.endPc.toNat (sl.endPc.toNat - sl.startPc.toNat) sl.startPc.toNat (emit (r.1.head ir blk sl) r.2)
+  ({ r.1 with slice := r.1.slice + 1 }, if sl.kind == .plain then r.2 else .done sl.startPc.toNat :: r.2)
 
-private theorem scanSlots_eq (ir : PackedIrProg) (blk : MachBlock) (si stop : Nat)
-    (f : Nat → Scan → Id (ForInStep Scan))
-    (h : ∀ i s frames fx defs pc, f i (s, frames, fx, defs, pc) =
-      if pc ≥ stop then pure (.done (s, frames, fx, defs, pc))
-      else scanSlot blk si pc (ir.getSlot pc) defs frames fx s fun s frames fx defs =>
-        pure (.yield (s, frames, fx, defs, pc + (ir.getSlot pc).slotStride))) :
-    ∀ (l : List Nat) (s : State) (frames : List Frame) (fx : UInt8) (defs : UInt16) (pc : Nat),
-      ∃ pc', (forIn l (s, frames, fx, defs, pc) f : Id Scan) =
-        (let r := scanSlots ir blk si stop l.length pc defs frames fx s
-         pure (r.1, r.2.1, r.2.2.1, r.2.2.2, pc'))
-  | [], s, frames, fx, defs, pc => ⟨pc, rfl⟩
-  | i :: l, s, frames, fx, defs, pc => by
-    rw [List.forIn_cons, h, List.length_cons, scanSlots]
-    by_cases hp : pc ≥ stop
-    · simp only [hp, ↓reduceIte]
-      exact ⟨pc, rfl⟩
-    · simp only [hp, ↓reduceIte]
-      have ih := scanSlots_eq ir blk si stop f h l
-      unfold scanSlot
-      dsimp only
-      split
-      all_goals first
-        | exact ih _ _ _ _ _
-        | (split <;> exact ih _ _ _ _ _)
+/-- The slices of a block. None at all stands for a plain one. -/
+def slicesOf (blk : MachBlock) : List MachSlice :=
+  if blk.slices.isEmpty then [⟨blk.startPc, blk.endPc, 0, blk.blockMaxCu, .plain⟩] else blk.slices.toList
 
-private theorem forIn_foldl (blk : MachBlock) (si pc : Nat) (off : Int16) (frames : List Frame)
-    (s : State) (k : State → Id (ForInStep Scan)) :
-    (do let s ← forIn frames s fun f s =>
-          if (f.off == off && decide (si - f.slice ≤ 32)) = true then
-            pure (.yield { hints := forward s.hints blk si pc f, wins := s.wins,
-                           events := s.events, cursor := s.cursor })
-          else pure (.yield s)
-        k s) =
-      k (frames.foldl (fun s f => if f.off == off && si - f.slice ≤ 32 then
-        { s with hints := forward s.hints blk si pc f } else s) s) := by
-  induction frames generalizing s with
-  | nil => rfl
-  | cons f frames ih =>
-    rw [List.forIn_cons, List.foldl_cons]
-    split <;> exact ih _
+/-- At the label of a block. `falls`: the block in front of it in the image is the one that runs into it. -/
+def Live.door (L : Live) (falls : Bool) : Live :=
+  let wins := if falls then L.wins else []
+  { L with wins, copies := [], fx := 13, slice := 0, count := if wins.isEmpty then L.count else L.count + 1 }
 
-@[csimp] private theorem block_eq_fast : block = blockFast := by
-  funext ir blk s
-  unfold block blockFast
-  dsimp only
-  refine congrArg (fun r : Id (State × List Frame × UInt8) => r.1) ?_
-  refine congrArg (forIn (m := Id) [:max 1 blk.slices.size] (s, ([] : List Frame), (13 : UInt8))) ?_
-  funext si st
-  obtain ⟨s, frames, fx⟩ := st
-  dsimp only
-  generalize (if blk.slices.isEmpty = true then
-      ({ startPc := blk.startPc, endPc := blk.endPc, cuConsumedBefore := 0,
-         sliceCu := blk.blockMaxCu, kind := SliceKind.plain } : MachSlice)
-    else blk.slices[si]!) = sl
-  generalize hB : (fun (x : Nat) (st : Scan) => (_ : Id (ForInStep Scan))) = B
-  have step : ∀ i s frames fx defs pc, B i (s, frames, fx, defs, pc) =
-      if pc ≥ sl.endPc.toNat then pure (.done (s, frames, fx, defs, pc))
-      else scanSlot blk si pc (ir.getSlot pc) defs frames fx s fun s frames fx defs =>
-        pure (.yield (s, frames, fx, defs, pc + (ir.getSlot pc).slotStride)) := by
-    intro i s frames fx defs pc
-    rw [← hB]
-    dsimp only
-    by_cases hp : pc ≥ sl.endPc.toNat
-    · simp only [hp, ↓reduceIte]
-    · simp only [hp, ↓reduceIte, scanSlot]
-      generalize ir.getSlot pc = op
-      generalize (LoopSuperblock.written op &&& IrOpView.regBit 10 != 0) = hw
-      cases hw <;> simp only [↓reduceIte, Bool.false_eq_true] <;> cases op <;> try rfl
-      all_goals
-        rename_i w a b
-        first
-          | (cases w <;> rfl)
-          | (dsimp only; split <;> rfl)
-          | (cases w <;> first | rfl | (dsimp only; split <;> first | rfl | exact forIn_foldl ..))
-          | (rename_i k _ _ _ _ _ _; cases k <;> rfl)
-  have walk : ∀ s frames fx, ∃ pc', (forIn [sl.startPc.toNat:sl.endPc.toNat]
-      (s, frames, fx, (0 : UInt16), sl.startPc.toNat) B : Id Scan) =
-        (let r := scanSlots ir blk si sl.endPc.toNat (sl.endPc.toNat - sl.startPc.toNat)
-          sl.startPc.toNat 0 frames fx s
-         pure (r.1, r.2.1, r.2.2.1, r.2.2.2, pc')) := by
-    intro s frames fx
-    rw [Std.Legacy.Range.forIn_eq_forIn_range']
-    simpa [Std.Legacy.Range.size] using scanSlots_eq ir blk si sl.endPc.toNat B step
-      (List.range' sl.startPc.toNat (sl.endPc.toNat - sl.startPc.toNat) 1) s frames fx 0 sl.startPc.toNat
-  obtain ⟨g, walk⟩ : ∃ g : State → List Frame → UInt8 → Nat, ∀ s frames fx,
-      (forIn [sl.startPc.toNat:sl.endPc.toNat]
-        (s, frames, fx, (0 : UInt16), sl.startPc.toNat) B : Id Scan) =
-      (let r := scanSlots ir blk si sl.endPc.toNat (sl.endPc.toNat - sl.startPc.toNat)
-        sl.startPc.toNat 0 frames fx s
-       pure (r.1, r.2.1, r.2.2.1, r.2.2.2, g s frames fx)) :=
-    ⟨fun s frames fx => (walk s frames fx).choose, fun s frames fx => (walk s frames fx).choose_spec⟩
-  simp only [walk, pure_bind]
-  repeat' split
-  all_goals first | rfl | simp_all
+/-- A callee may return to slot `pc`: a call stands in front of it, among the slots or in the program's text, which is what runs behind an indirect call into the
+    middle of a block. -/
+def returnsTo (ir : PackedIrProg) (pc : Nat) : Bool :=
+  (match ir.getSlot (pc - 1) with
+    | .callImm _ | .callReg _ => true
+    | _ => false) ||
+  match decodeAtWithMode ir.version ir.rawText (pc - 1) ir.version.staticSyscalls with
+    | .ok (.callImm _) | .ok (.callReg _) => true
+    | _ => false
 
-#trjitt_verify_axioms block_eq_fast
+/-- Whether the pointers of `L` live on in the block at `pc`. `e` is where the block in front of it ends. -/
+def Live.falls (ir : PackedIrProg) (L : Live) (e pc : UInt32) : Bool := !L.wins.isEmpty && (e == pc && !returnsTo ir pc.toNat)
 
-/-- Adjacent fallthrough only. The existing private loop and widened-edge
-    bodies have separate entry contracts and never participate. -/
-def plan (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)
-    (edges : Array WindowEdges.Entry) : Plan := Id.run do
-  let mut s : State := { hints := Array.replicate ir.numSlots {} }
-  let mut prevEnd : UInt32 := 0xffffffff
-  let mut current := if n > 0 then some (getBlock 0) else none
-  for i in [:n] do
-    let b := current.getD default
-    let child := if i+1 < n then some (getBlock (i+1)) else none
-    current := child
-    if b.startPc >= b.endPc || edges[i]!.reuseNext || (i > 0 && edges[i-1]!.reuseNext) ||
-        (LoopSuperblock.select? ir b edges[i]!.kind child).isSome then
-      s := { s with wins := [] }
-    else
-      if prevEnd != b.startPc then s := { s with wins := [] }
-      if !s.wins.isEmpty then
-        s := { s with events := s.events.push ⟨b.startPc.toNat, true⟩ }
-      s := block ir b s
-    prevEnd := b.endPc
-  return s.hints
+/-- A block that shares a window check with a neighbour, or that is emitted unrolled. It has an entry contract of its own and takes no part. -/
+def apart (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) : Bool :=
+  edges[i]!.reuseNext || (0 < i && edges[i - 1]!.reuseNext) || (LoopSuperblock.select? ir blk edges[i]!.kind none).isSome
 
-/-- `p` holds below `n`. -/
-def allBelow (p : Nat → Bool) : Nat → Bool
-  | 0 => true
-  | n + 1 => p n && allBelow p n
+/-- Over block `i`. `e` is where the block in front of it ends. -/
+def walkBlock (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) (r : Live × List Mark) :
+    Live × List Mark :=
+  if apart ir edges i blk then ({ r.1 with wins := [], copies := [] }, r.2) else
+    (slicesOf blk).foldl (walkSlice ir blk) (r.1.door (r.1.falls ir e blk.startPc), .door blk.startPc.toNat :: r.2)
 
-/-- Nothing would be read from a vector register twice: the only slices with window checks are comparisons of two keys, and no slot loads from the
-    frame. The slots are looked at only if the slices pass. -/
-def idle (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) : Bool :=
-  allBelow (fun i => (getBlock i).slices.all fun sl => match sl.kind, ir.getSlot sl.startPc.toNat with
-    | .plain, _ => true
-    | _, .macroOp .pubkeyEqBranch .. => true
-    | _, _ => false) n &&
-  allBelow (fun pc => match ir.getSlot pc with
-    | .fastFrameLoad .. => false
-    | _ => true) ir.numSlots
+def walk (ir : PackedIrProg) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) : Nat → Nat → UInt32 → Live × List Mark → Live × List Mark
+  | 0, _, _, r => r
+  | k + 1, i, e, r =>
+    let blk := getBlock i
+    walk ir getBlock edges k (i + 1) blk.endPc (walkBlock ir edges i blk e r)
 
-/-- The plan the emitter follows. A comparison checks its windows anew: no certificate of the simulation goes past one. -/
-def planFor (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) : Plan :=
-  if idle ir n getBlock then Array.replicate ir.numSlots {} else plan ir n getBlock edges
+/-! ## Backward -/
+
+/-- The registers of the pointers in `cs`, as a mask. -/
+def maskOf : List Cert → UInt16
+  | [] => 0
+  | .win x .. :: cs => (1 <<< x.toUInt16) ||| maskOf cs
+  | .slot .. :: cs => maskOf cs
+
+/-- The frame slots in `cs`. -/
+def framesOf (cs : List Cert) : List Frame := cs.filterMap fun
+  | .slot x off => some ⟨off, x⟩
+  | .win .. => none
+
+/-- `x`, if something behind the producer reads it. -/
+def wanted (x : UInt8) (cs : List Cert) : UInt8 := if cs.any (·.reg == x) then x else 0
+
+def useOf : Option (Use × Cert) → Use
+  | some u => u.1
+  | none => {}
+
+def reads (cs : List Cert) : Option (Use × Cert) → List Cert
+  | some u => if cs.contains u.2 then cs else u.2 :: cs
+  | none => cs
+
+/-- What is needed in front of a mark, if `cs` is needed behind it. -/
+def Mark.need (cs : List Cert) : Mark → List Cert
+  | .door _ | .done _ => cs
+  | .head _ first second save0 save1 => reads (reads (cs.filter fun c => c.reg != save0 && c.reg != save1) first) second
+  | .store _ x => cs.filter (·.reg != x)
+  | .load _ c => if cs.contains c then cs else c :: cs
+
+/-- What the mark tells the emitter. -/
+def Mark.tell (cs : List Cert) (h : Hint) : Mark → Hint
+  | .door _ => { h with incoming := maskOf cs }
+  | .head _ first second save0 save1 => { h with first := useOf first, second := useOf second, save0 := wanted save0 cs, save1 := wanted save1 cs }
+  | .done _ => { h with invalidate := maskOf cs, repair := framesOf cs }
+  | .store _ x => { h with frame := wanted x cs }
+  | .load _ c => { h with frame := c.reg }
+
+def Mark.pc : Mark → Nat
+  | .door pc | .head pc .. | .done pc | .store pc _ | .load pc _ => pc
+
+/-- Whether the mark says nothing where nothing is needed behind it. -/
+def Mark.idle : Mark → Bool
+  | .door _ | .done _ | .store .. => true
+  | .head _ first second .. => first.isNone && second.isNone
+  | .load .. => false
+
+def back (r : List Cert × Plan) (m : Mark) : List Cert × Plan :=
+  if r.1.isEmpty && m.idle then r else (m.need r.1, r.2.modify m.pc fun h => m.tell r.1 h)
+
+/-- **The vector plan.** -/
+def plan (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) : Plan :=
+  ((walk ir getBlock edges n 0 0xffffffff ({}, [])).2.foldl back ([], Array.replicate ir.numSlots {})).2
 
 end Trjitt.Backend.X64Xmm

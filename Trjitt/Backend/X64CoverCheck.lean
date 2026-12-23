@@ -4,10 +4,9 @@ import Trjitt.Backend.X64WindowGuard
 import Trjitt.Backend.X64PubkeyCold
 
 /-!
-# Which programs the simulation covers, as a computation
+# The simulation knows an operation the tests of `X64Cover` accept
 
-`coverB` decides, from the program and its plan, everything `compiledSim` asks of the blocks: their slots, and
-how their underfunded entries run. `covered_of_check` is its soundness.
+`slotB_sound`, `guardOpB_sound` and `nativeB_sound`: such an operation has the shape the simulation of ordinary slots, of slots behind window checks, and of unguarded copies takes.
 -/
 
 namespace Trjitt.Backend.X64CoverCheck
@@ -242,35 +241,6 @@ theorem coldAll_sound {ir : PackedIrProg} (hw : PackedIrWf ir) (wf : OperandWf i
           exact .inr (.inr ⟨[tok], X64ColdMacro.fused_sound wf (by omega) ht⟩)
     · exact coldAll_sound hw wf hn n _ h.2 q (by omega) (by omega)
 
-theorem coldKeyAll_sound {ir : PackedIrProg} (hw : PackedIrWf ir) (wf : OperandWf ir) (hg : ir.cfg.enableStackFrameGaps = false) {e : Nat} (hn : e ≤ ir.numSlots) :
-    ∀ (n pc : Nat), coldKeyAll ir n pc = true → ∀ q, pc ≤ q → q < pc + n ∧ q < e → X64ColdMacro.ColdSlot ir q
-  | 0, _, _ => fun q h1 h2 => by omega
-  | n + 1, pc, h => fun q h1 h2 => by
-    simp only [coldKeyAll, Bool.and_eq_true] at h
-    by_cases hq : q = pc
-    · subst hq
-      rcases Bool.or_eq_true _ _ |>.mp h.1 with h | h
-      · exact coldAll_sound hw wf hn 1 q (by simp only [coldAll, h, Bool.and_self]) q (Nat.le_refl _) ⟨by omega, h2.2⟩
-      · obtain ⟨toks, ht⟩ := Option.isSome_iff_exists.mp h
-        exact .inr (.inr ⟨toks, X64ColdMacro.pubkey_sound hw wf hg (by omega) ht⟩)
-    · exact coldKeyAll_sound hw wf hg hn n _ h.2 q (by omega) (by omega)
-
-theorem walkTo_sound {ir : PackedIrProg} {P : Nat → IrOpView → Bool} {e : Nat} : ∀ (n pc : Nat), walkTo ir P e n pc = true →
-    Strides ir pc e ∧ ∀ q, Strides ir pc q → q < e → P q (ir.getSlot q) = true
-  | 0, _, h => by cases h
-  | n + 1, pc, h => by
-    unfold walkTo at h
-    by_cases he : pc = e
-    · subst he
-      exact ⟨.refl _, fun q hq hlt => by have := hq.le; omega⟩
-    · rw [ite_eq_right he] at h
-      simp only [Bool.and_eq_true] at h
-      obtain ⟨h1, h2⟩ := walkTo_sound n _ h.2.2
-      refine ⟨.step h1, fun q hq hlt => ?_⟩
-      cases hq with
-      | refl => exact h.2.1
-      | step hq => exact h2 q hq hlt
-
 theorem closesB_sound {op : IrOpView} (h : closesB op = true) : X64Native.Closes op := by
   cases op <;> first | (cases h; done) | constructor
 
@@ -362,15 +332,6 @@ theorem nativeB_sound {ver : Version} {n pc : Nat} {op : IrOpView} (hw : op.oper
     rw [decide_eq_true_eq] at h
     exact .regs (macroB_sound h.1) h.2
   | _ => cases h
-
-theorem costTo_eq {ir : PackedIrProg} {e : Nat} : ∀ (n pc : Nat), e - pc < n → costTo ir e n pc = blockCuSum ir pc e
-  | 0, _, h => by omega
-  | n + 1, pc, h => by
-    unfold costTo
-    by_cases hlt : pc < e
-    · have hp := (ir.getSlot pc).slotStride_pos
-      rw [ite_eq_left hlt, blockCuSum_of_lt ir hlt, costTo_eq n _ (by omega)]
-    · rw [ite_eq_right hlt, blockCuSum_of_ge ir (Nat.le_of_not_lt hlt)]
 
 theorem loneOpB_sound {g : WindowGuardPlan} {op : IrOpView} (h : loneOpB g op = true) : ∃ out, LoneOp g op out := by
   have lt11 : ∀ {r : Sbpf.Reg}, rregOk r = true → r.toNat < 11 := fun h => by simpa [rregOk] using h
@@ -503,13 +464,6 @@ theorem guardOpB_sound {ir : PackedIrProg} (wf : PackedIrWf ir) {fast : Bool} {F
         (Bool.or_eq_true _ _ |>.mp h).elim (fun h => .quot (quotB_sound h)) (pairB_sound wf hw)
   | _ => cases h
 
-/-! ## Certificates -/
-
-theorem passesB_sound {xmm : X64Xmm.Plan} {pc : Nat} {op : IrOpView} {cs cs' : List Cert} (h : passesB xmm pc op cs cs' = true) :
-    Passes xmm pc op cs cs' := fun c hc => by
-  have := List.all_eq_true.mp h c hc
-  simp only [Bool.or_eq_true, Bool.and_eq_true, List.contains_iff_mem, beq_iff_eq, Option.all_eq_true, bne_iff_ne, ne_eq] at this
-  exact this.imp (fun ⟨h1, h2, h3⟩ => ⟨h1, h2, h3⟩) id
 
 theorem branchyB_sound {ver : Version} {n pc : Nat} {op : IrOpView} (hw : op.operandOk ver n pc = true) (h : branchyB op = true) : Branchy op := by
   have lt11 : ∀ {r : Sbpf.Reg}, rregOk r = true → r.toNat < 11 := fun h => by simpa [rregOk] using h
@@ -558,82 +512,6 @@ theorem trapB_sound {ver : Version} {n pc : Nat} {op : IrOpView} (hw : op.operan
     · exact .div r (fun _ h => by cases h; exact lt11 hw.1.2)
   | _ => cases h
 
-theorem mirrorB_sound {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {cs : List Cert} {pc : Nat} {op : IrOpView}
-    (h : mirrorB fast F xmm cs pc op = true) : MirrorOp fast F xmm cs pc op := by
-  unfold mirrorB at h
-  split at h
-  · simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    obtain ⟨h1, h2, h3, h4⟩ := h
-    obtain ⟨f, rfl⟩ := fin_reg h3
-    exact .store f _ h1 h2 h4
-  · simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, List.contains_iff_mem] at h
-    obtain ⟨h1, h2, h3, h4, h5⟩ := h
-    obtain ⟨f, rfl⟩ := fin_reg h3
-    exact .load f _ h1 h2 h4 h5
-  · cases h
-
-theorem slotQ_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {q : Nat} (hp : PackedIrWf ir) (wf : OperandWf ir) (hq : q < ir.numSlots)
-    (h : (slotB fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) q (ir.getSlot q) &&
-      slotCertB ir fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (certTable ir plan) q (ir.getSlot q)) = true) :
-    SlotQ ir plan fast q (ir.getSlot q) := by
-  rw [Bool.and_eq_true] at h
-  refine ⟨slotB_sound (wf q hq) h.1, ?_⟩
-  have h2 := h.2
-  unfold slotCertB at h2
-  simp only [Bool.or_eq_true, List.isEmpty_iff, Bool.and_eq_true] at h2
-  exact h2.imp id fun ⟨h3, h4⟩ => ⟨h3.imp (guardOpB_sound hp (wf q hq)) (Or.imp (branchyB_sound (wf q hq)) (trapB_sound (wf q hq))), passesB_sound h4⟩
-
-theorem simpleB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {q : Nat} (hp : PackedIrWf ir) (wf : OperandWf ir) (hq : q < ir.numSlots)
-    (h : simpleB ir fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (certTable ir plan) q (ir.getSlot q) = true) :
-    Simple ir plan fast (SlotQ ir plan fast) q := by
-  rcases Bool.or_eq_true _ _ |>.mp h with h | h
-  · exact .inl (slotQ_sound hp wf hq h)
-  · rw [Bool.and_eq_true] at h
-    exact .inr ⟨mirrorB_sound h.1, passesB_sound h.2⟩
-
-/-! ## Guarded slices -/
-
-theorem servesB_sound {cs : List Cert} {u : X64Xmm.Use} {g : WindowGuardPlan} (h : servesB cs u g = true) : Serves cs u g := by
-  unfold servesB at h
-  rw [List.any_eq_true] at h
-  obtain ⟨c, hc, h2⟩ := h
-  cases c with
-  | slot => cases h2
-  | win x base mo span wr =>
-    simp only [Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h2
-    obtain ⟨rfl, rfl, h3, h4, h5, h6⟩ := h2
-    exact ⟨mo, span, wr, hc, fun hw => h3.resolve_left (by rw [hw]; decide), (g.minOff.toInt - mo.toInt).toNat, by omega, by omega, h6⟩
-
-theorem saveB_sound {x ws : UInt8} {gs : List WindowGuardPlan} (h : saveB x ws gs = true) :
-    x = 0 ∨ (7 ≤ x.toNat ∧ x.toNat < 16) ∧ ∃ g ∈ gs, g.winSlot = ws := by
-  unfold saveB at h
-  simp only [Bool.or_eq_true, beq_iff_eq, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at h
-  exact h.imp id fun ⟨h1, h2, h3⟩ => ⟨⟨h1, h2⟩, h3⟩
-
-theorem replayB_sound {ir : PackedIrProg} (hw : PackedIrWf ir) (wf : OperandWf ir) {s e : Nat} (hn : e ≤ ir.numSlots) (h : replayB ir s e = true) :
-    (runTakes ir s e 0 = true ∧ ∀ q, s ≤ q → q < e → X64ColdMacro.MacroIn ir e q) ∨
-      (runTakes ir s e 0 = false ∧ ∀ q, Strides ir s q → q < e → Pairless (ir.getSlot q) ∨ ∃ i t, X64ColdMacro.PairAt ir q i t) := by
-  unfold replayB at h
-  split at h
-  · rename_i ht
-    exact .inl ⟨ht, fun q h1 h2 => wholeAll_sound hw wf hn _ _ h q h1 (by omega) h2⟩
-  · rename_i ht
-    refine .inr ⟨by simpa using ht, fun q hq hlt => ?_⟩
-    have := walkAll_sound _ _ h q hq hlt
-    revert this
-    generalize ir.getSlot q = op
-    intro this
-    split at this
-    · exact .inr (X64ColdMacro.pairAtB_sound this)
-    · exact .inr (X64ColdMacro.pairAtB_sound this)
-    · rename_i h1 h2
-      left
-      unfold Pairless
-      split
-      · exact h1 _ _ _ _ _ _ _ _ _ rfl
-      · exact h2 _ _ _ _ _ _ _ _ _ rfl
-      · trivial
-
 theorem body_none {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {sl : MachSlice} :
     slBody ir plan i sl = none ↔ (opensB plan i sl && takesB ir plan i) = false := by
   unfold slBody opensB takesB
@@ -653,161 +531,6 @@ theorem route_none {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {sl : MachSli
   unfold slRoute opensB routeAt
   cases sl.startPc == ((drvInp plan).block i).startPc <;> cases routedAt ir (drvInp plan) i <;> simp
 
-theorem edgeB_sound {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {sl : MachSlice} {gs : List WindowGuardPlan} (wf : OperandWf ir)
-    (hn : sl.endPc.toNat < ir.numSlots) (h : edgeB ir plan i sl gs = true) : EdgeOk ir plan i sl gs := by
-  simp only [edgeB, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', List.all_eq_true] at h
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := h
-  rw [costTo_eq _ _ (Nat.lt_succ_self _)] at h3
-  refine ⟨?_, h2, h3, fun g hg q hq hlt => ?_, h5, h6, fun hk => (by rw [hk] at h7; cases h7), fun g hg => ?_, fun g hg => (h8 g hg).2⟩
-  · have hw := wf _ hn
-    have lt11 : ∀ {r : Sbpf.Reg}, rregOk r = true → r.toNat < 11 := fun h => by simpa [rregOk] using h
-    revert h1 hw
-    cases ir.getSlot sl.endPc.toNat <;> intro h1 hw <;> first
-      | (cases h1; done)
-      | (simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
-         first
-           | exact ⟨_, .imm64 _ _ _ _ (lt11 hw.1)⟩
-           | exact ⟨_, .imm32 _ _ _ _ (lt11 hw.1)⟩
-           | exact ⟨_, .reg64 _ _ _ _ (lt11 hw.1.1) (lt11 hw.1.2)⟩
-           | exact ⟨_, .reg32 _ _ _ _ (lt11 hw.1.1) (lt11 hw.1.2)⟩)
-  · have := walkAll_sound _ _ h4 q hq hlt
-    simp only [List.all_eq_true, beq_iff_eq] at this
-    exact this g hg
-  · obtain ⟨f, hf, h⟩ := List.any_eq_true.mp (h8 g hg).1
-    simp only [coversB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-    exact ⟨f, hf, h⟩
-
-theorem headB_eq (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (sl : MachSlice) : headB ir plan i sl = headOnly ir plan i sl := by
-  have h1 : (slRoute ir plan i sl).isNone = !(opensB plan i sl && routedAt ir (drvInp plan) i) := by
-    rw [Bool.eq_iff_iff, Option.isNone_iff_eq_none, route_none, Bool.not_eq_true']
-  have h2 : (slBody ir plan i sl).isNone = !(opensB plan i sl && takesB ir plan i) := by
-    rw [Bool.eq_iff_iff, Option.isNone_iff_eq_none, body_none, Bool.not_eq_true']
-  unfold headB headOnly
-  rw [h1, h2, Bool.and_assoc, Bool.and_assoc]
-
-theorem stopB_eq (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (g1 : Option WindowGuardPlan) (sl : MachSlice) :
-    stopB ir plan i g1 sl = guardStop ir plan i g1 sl := by
-  unfold stopB guardStop; rw [headB_eq]
-
-theorem checksB_sound {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan}
-    (hk : slKind ir plan i sl = match g1 with
-      | none => .guarded1 g0
-      | some g => .guarded2 g0 g) (h : checksB ir plan (certTable ir plan) sl g0 g1 = true) : HeadOk ir plan i sl g0 g1 := by
-  simp only [checksB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true, Bool.or_eq_true, Option.all_eq_true, bne_iff_ne, ne_eq] at h
-  obtain ⟨h1, h2, h3, h4, h5, h6, h9⟩ := h
-  exact
-    { kind := by cases g1 <;> exact hk
-      differ := h1, first := h2.imp id servesB_sound
-      second := fun g hg => (h3 g hg).imp id servesB_sound, save0 := saveB_sound h4, save1 := saveB_sound h5, apart := h6
-      slot := fun g hg => (h9 g hg).1.1.1
-      base := fun g hg => by have := (h9 g hg).1.1.2; simpa [rregOk] using this
-      span := fun g hg => ⟨(h9 g hg).1.2, (h9 g hg).2⟩ }
-
-theorem guardB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} {sl : MachSlice} {g0 : WindowGuardPlan}
-    {g1 : Option WindowGuardPlan} (hw : PackedIrWf ir) (wf : OperandWf ir) (hn : sl.endPc.toNat ≤ ir.numSlots)
-    (hk : slKind ir plan i sl = match g1 with
-      | none => .guarded1 g0
-      | some g => .guarded2 g0 g) (h : guardB ir plan (certTable ir plan) fast i sl g0 g1 = true) : GuardOk ir plan i fast sl g0 g1 := by
-  unfold guardB at h
-  dsimp only at h
-  rw [stopB_eq, headB_eq] at h
-  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true', List.all_eq_true, Bool.or_eq_true, Option.all_eq_true,
-    bne_iff_ne, ne_eq] at h
-  obtain ⟨hc, h7, h8, h10, h11, h12, h13, h14, h15, h16, h18, h19⟩ := h
-  obtain ⟨w1, w2⟩ := walkTo_sound _ _ h12
-  have at_ : ∀ q, Strides ir sl.startPc.toNat q → q < guardStop ir plan i g1 sl → _ := fun q hq hlt => by
-    have := w2 q hq hlt
-    simp only [guardSlotB, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, List.all_eq_true, beq_iff_eq, Bool.not_eq_true'] at this
-    exact this
-  exact
-    { toHeadOk := checksB_sound hk hc
-      edge := fun hr => by
-        rcases h18 with h18 | h18
-        · exact absurd (route_none.mpr h18) hr
-        · exact edgeB_sound wf h18.1 h18.2
-      bare := fun hb => by
-        rcases h19 with h19 | h19
-        · exact absurd (body_none.mpr h19) hb
-        · exact List.isEmpty_iff.mp h19
-      head := fun hg hs => h7.resolve_left (by rw [hg]; simp only [Option.isNone_none, Bool.true_and]; rw [hs]; decide)
-      notFit := fun hg hb hr hx hs => by
-        have h8 := (h8.resolve_left (by rw [← Bool.and_eq_true, route_none.mp hr]; decide)).resolve_left
-          (by rw [← Bool.and_eq_true, body_none.mp hb]; decide)
-        subst hg
-        simp only [Option.isNone_none, Bool.true_and, hx, beq_self_eq_true, hs] at h8
-        exact h8
-      lt := h10, le := h11, lands := w1
-      ops := fun q hq hlt => (at_ q hq hlt).1.imp (Or.imp (guardOpB_sound hw (wf q (by omega))) (trapB_sound (wf q (by omega)))) mirrorB_sound
-      bases := fun g hg q hq hlt => ((at_ q hq (by omega)).2.1.resolve_left (by omega)) g hg
-      scan := fun q hq hlt => ⟨fun hc => (at_ q hq hlt).2.2.1.1.resolve_left (by rw [hc]; decide),
-        fun hc => (at_ q hq hlt).2.2.1.2.resolve_left (by rw [hc]; decide)⟩
-      passes := fun q hq hlt => passesB_sound (at_ q hq hlt).2.2.2
-      mend := fun c hc => h13 c hc
-      repair := fun f hf => h14 f hf
-      linear := h15, replay := replayB_sound hw wf (by omega) h16 }
-
-theorem pubkeyB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} {sl : MachSlice} {g0 g1 : WindowGuardPlan} (hw : PackedIrWf ir)
-    (hk : slKind ir plan i sl = .guarded2 g0 g1) (h : pubkeyB ir plan (certTable ir plan) fast i sl g0 g1 = true) : PubkeyOk ir plan i fast sl g0 g1 := by
-  simp only [pubkeyB, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq, List.isEmpty_iff, List.all_eq_true, decide_eq_true_eq] at h
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := h
-  exact
-    { toHeadOk := checksB_sound (g1 := some g1) hk h2
-      body := body_none.mpr (by cases ho : opensB plan i sl <;> simp_all)
-      route := route_none.mpr (by cases ho : opensB plan i sl <;> simp_all)
-      op := by
-        split at h1
-        · rename_i e1 e2 e3
-          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h1
-          obtain ⟨⟨rfl, rfl⟩, ⟨rfl, k1⟩, ⟨rfl, k2⟩, k3, k4⟩ := h1
-          exact ⟨_, _, _, _, e1, ⟨_, _, _, _, e2, k1⟩, ⟨_, _, _, _, e3, k2⟩, k3, k4⟩
-        · cases h1
-      stop := h4, last := h5, bare := X64ColdMacro.windowlessB_sound hw h6, certs := h7, repair := h8 }
-
-theorem sliceB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} (hw : PackedIrWf ir) (wf : OperandWf ir) {sl : MachSlice}
-    (hn : sl.endPc.toNat ≤ ir.numSlots) (h6 : sliceB ir plan (certTable ir plan) fast i sl = true) : SliceOk ir plan i fast (SlotQ ir plan fast) sl := by
-  have slots : ∀ {n q0 : Nat}, walkAll ir (simpleB ir fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) (certTable ir plan)) sl.endPc.toNat n q0 = true →
-      ∀ q, Strides ir q0 q → q < sl.endPc.toNat → Simple ir plan fast (SlotQ ir plan fast) q :=
-    fun h q hq hlt => simpleB_sound hw wf (by omega) (walkAll_sound _ _ h q hq hlt)
-  unfold sliceB at h6
-  dsimp only at h6
-  cases hk : slKind ir plan i sl with
-  | plain => rw [hk] at h6; exact .plain hk (slots h6)
-  | guarded1 g =>
-    rw [hk] at h6
-    rcases Bool.or_eq_true _ _ |>.mp h6 with h6 | h6
-    · simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true'] at h6
-      obtain ⟨g0, g1, g2, g3, g4, g5, g6, gc, g7⟩ := h6
-      refine .lone g ⟨body_none.mpr (by cases ho : opensB plan i sl <;> simp_all), route_none.mpr (by cases ho : opensB plan i sl <;> simp_all),
-        hk, g1, g2, g3, g4, g5, loneOpB_sound g6, fun c hc => ?_⟩ (slots g7)
-      have := List.all_eq_true.mp gc c hc
-      simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_iff_mem, decide_eq_true_eq] at this
-      exact this
-    · rw [Bool.and_eq_true, stopB_eq] at h6
-      exact .guarded g none (guardB_sound hw wf (by omega) hk h6.1) (slots h6.2)
-  | guarded2 g g' =>
-    rw [hk] at h6
-    rcases Bool.or_eq_true _ _ |>.mp h6 with h6 | h6
-    case inr => exact .pubkey g g' (pubkeyB_sound hw hk h6)
-    have G := guardB_sound (g1 := some g') hw wf (by omega) hk h6
-    exact .guarded g (some g') G fun q hq hlt => by
-      have := hq.le
-      have e : guardStop ir plan i (some g') sl = sl.endPc.toNat := rfl
-      omega
-
-theorem slicesB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} (hw : PackedIrWf ir) (wf : OperandWf ir)
-    (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots) :
-    ∀ (l : List MachSlice) (pc cu : Nat), slicesB ir plan (certTable ir plan) fast i l pc cu = true →
-      SlicesOk ir plan i fast (SlotQ ir plan fast) l pc cu
-  | [], pc, cu, h => by
-    simp only [slicesB, Bool.and_eq_true, beq_iff_eq] at h
-    rw [h.1, h.2]; exact .nil
-  | sl :: l, pc, cu, h => by
-    simp only [slicesB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-    obtain ⟨rfl, rfl, h3, h4, h5, h6, h7⟩ := h
-    rw [costTo_eq _ _ (Nat.lt_succ_self _)] at h7
-    have ih := slicesB_sound hw wf hn l _ _ h7
-    exact .cons sl l (sliceB_sound hw wf (by omega) h6) h3 h4 (walkTo_sound _ _ h5).1 ih
-
 theorem hot_none {ir : PackedIrProg} {plan : MachPlan} {i : Nat} (h : takesB ir plan i = false) : (hot ir (drvInp plan) i).2 = none := by
   unfold takesB at h
   cases i with
@@ -817,88 +540,8 @@ theorem hot_none {ir : PackedIrProg} {plan : MachPlan} {i : Nat} (h : takesB ir 
     have h : routedAt ir (drvInp plan) k = false := by simpa using h
     unfold routeAt; rw [h]; rfl
 
-theorem spinB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {i : Nat} (wf : OperandWf ir) (hn : plan.blocks[i]!.endPc.toNat ≤ ir.numSlots)
-    (h : spinB ir plan (certTable ir plan) fast i = true) : SpinOk ir plan fast i := by
-  simp only [spinB, Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_iff] at h
-  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := h
-  refine ⟨?_, hot_none h2, h3, fun q hq hlt => slotB_sound (wf q (by omega)) (walkAll_sound _ _ h6 q hq hlt), h4, h5⟩
-  revert h1
-  cases kindAt ir (drvInp plan) i <;> first | exact fun _ => rfl | exact fun h => nomatch h
-
-/-! ## Indirect calls -/
-
-theorem midB_sound {ir : PackedIrProg} {plan : MachPlan} (h : midB ir plan (certTable ir plan) = true) (hcr : CallxLive ir plan) : MidOk ir plan := by
-  simp only [midB, hcr.1, hcr.2, Option.isNone_none, Bool.and_self, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true, List.mem_range] at h
-  obtain ⟨h1, h2, h3⟩ := h
-  have key : ∀ pc, pc < ir.numSlots → _ := fun pc hpc => Bool.and_eq_true_iff.mp (h3 pc hpc)
-  refine ⟨⟨h2, fun pc hpc hl he => ?_, fun pc hpc hl he => ?_, fun pc hpc hl => ?_⟩, h1, fun pc hpc hc => ?_, fun pc hpc hl he i hi => ?_⟩
-  · have k := (key pc hpc).2
-    simp only [hl, he, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at k
-    exact k.1
-  · have k := (key pc hpc).2
-    simp only [hl, he, Bool.false_eq_true, ↓reduceIte, beq_iff_eq] at k
-    exact k
-  · have k := (key pc hpc).2
-    simp only [hl, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at k
-    obtain ⟨k1, k2, k3, k4, k5⟩ := k
-    exact ⟨_, k2, by omega, by omega, k4, k5⟩
-  · have k := (key pc hpc).1
-    rcases hc with ⟨t, hc⟩ | ⟨r, hc⟩ <;> (rw [hc] at k; exact k)
-  · have k := (key pc hpc).2
-    simp only [hl, he, hi, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at k
-    exact k.2
-
-/-- **A program that passes the check is covered**, underfunded entries included. -/
-theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} (wf : TargetIrWf ir)
-    (canon : LaidPlanWf packedSemantics ir plan) (fits : DriverFits ir plan)
-    (fixed : fast = true → Trjitt.Ir.FrameSafe ir) (h : coverB ir plan fast = true) :
-    Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i := by
-  simp only [coverB, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, List.mem_range, beq_iff_eq] at h
-  have key : ∀ i, i < plan.blocks.size → BlockOk ir plan fast i ∧ ColdOk ir plan i := by
-    intro i hi
-    have hb := h.2.2.1 i hi
-    simp only [blockB, Bool.and_eq_true] at hb
-    obtain ⟨⟨⟨⟨h2, h3⟩, hc⟩, h4⟩, h5⟩ := hb
-    have hv := canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
-    rw [← getElem!_pos _ i hi] at hv
-    have eE : plan.blocks[i]!.endPc = ((drvInp plan).block i).endPc := by rw [ofPlan_block plan i hi]; rfl
-    refine ⟨⟨(Bool.or_eq_true _ _ |>.mp h2).imp Option.isNone_iff_eq_none.mp (spinB_sound wf.operands hv.2.1), ?_, fun c hx => ?_, fun q hq hlt => ?_⟩, ?_⟩
-    · split at h3
-      · rename_i hs
-        exact .inl ⟨hs, fun q hq hlt => simpleB_sound wf.toPackedIrWf wf.operands (by omega) (walkAll_sound _ _ h3 q hq hlt)⟩
-      · rename_i hs
-        exact .inr ⟨Bool.eq_false_iff.mpr hs, slicesB_sound wf.toPackedIrWf wf.operands (by rw [← eE]; exact hv.2.1) _ _ _ h3⟩
-    · have eS : plan.blocks[i]!.startPc = ((drvInp plan).block i).startPc := by rw [ofPlan_block plan i hi]; rfl
-      rw [← eS] at hx
-      have := List.all_eq_true.mp hc c hx
-      cases c with
-      | slot => cases this
-      | win x base mo span wr =>
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at this
-        exact ⟨x, base, mo, span, wr, rfl, ⟨this.1, this.2.1⟩, this.2.2⟩
-    · have ho := walkAll_sound _ _ h4 q hq hlt
-      simp only [opB, Bool.and_eq_true, beq_iff_eq] at ho
-      refine ⟨ho.1, fun hf w dst off he => ?_⟩
-      rw [hf, he] at ho; simp at ho
-    · simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h5
-      rcases h5 with ((h5 | h5) | ⟨h5, h6⟩) | ⟨h5, h6⟩
-      · exact .inl (.inl h5)
-      · exact .inl (.inr h5)
-      · exact .inr (.inl ⟨fun pc a b => coldKeyAll_sound wf.toPackedIrWf wf.operands wf.noGaps hv.2.1 _ _ h5 pc a ⟨by omega, b⟩, h6⟩)
-      · obtain ⟨w1, w2⟩ := walkTo_sound _ _ h6
-        exact .inr (.inr ⟨by simpa using h5, w1, fun q hq hlt =>
-          (Bool.or_eq_true _ _ ▸ w2 q hq hlt : _ ∨ _).imp (nativeB_sound (wf.operands q (by omega))) fun h => (Bool.or_eq_true _ _ ▸ h : _ ∨ _).imp closesB_sound fun h =>
-            (Bool.or_eq_true _ _ ▸ h : _ ∨ _).imp X64ColdMacro.pairAtB_sound id⟩)
-  exact ⟨⟨wf, canon, h.1, fits, h.2.1, fixed, fun i hi => (key i hi).1, midB_sound h.2.2.2⟩, fun i hi => (key i hi).2⟩
-
-#trjitt_verify_axioms midB_sound
-#trjitt_verify_axioms edgeB_sound
-#trjitt_verify_axioms guardB_sound
-#trjitt_verify_axioms pubkeyB_sound
-#trjitt_verify_axioms slicesB_sound
+#trjitt_verify_axioms guardOpB_sound
 #trjitt_verify_axioms slotB_sound
-#trjitt_verify_axioms spinB_sound
 #trjitt_verify_axioms nativeB_sound
-#trjitt_verify_axioms covered_of_check
 
 end Trjitt.Backend.X64CoverCheck

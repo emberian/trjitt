@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64CoverFast
+import Trjitt.Backend.X64Cover
 import Trjitt.Backend.Arm64CoverFast
 import Trjitt.Backend.FastFinalize
 
@@ -21,35 +21,23 @@ open Trjitt.Backend.X64PlannerCover (planIn)
     program's own order. -/
 def compileFor (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
   if arch == 1 then Arm64TargetCompile.compileArm64Target ir plan
-  else if arch == 2 then X64Safe.compileSafe order ir plan
+  else if arch == 2 then X64Safe.compileIn order ir plan
   else { code := ByteArray.empty, entryOffset := 0, pcOffsets := #[] }
-
-/-- The x86-64 code for a plan that has its blocks in the order of the hint, with one set of tables for the check. -/
-def laidBytes (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
-  match X64Safe.rewriteFast order ir plan with
-  | none => FastFinalize.compileX64BytesFast ir plan
-  | some ir => FastFinalize.compileX64BytesFast ir (planIn order ir)
-
-/-- `X64Safe.compileSafe`, the code alone. -/
-def safeBytes (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray := laidBytes order ir (X64Safe.laid order ir plan)
 
 theorem compileX64_code (ir : PackedIrProg) (plan : MachPlan) : (X64Emit.compileX64 ir plan).code = FastFinalize.compileX64BytesFast ir plan := by
   rw [← FastFinalize.compileX64Bytes_eq_fast]; rfl
 
-theorem safeBytes_eq (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : safeBytes order ir plan = (X64Safe.compileSafe order ir plan).code := by
-  unfold safeBytes laidBytes X64Safe.compileSafe
-  dsimp only
-  generalize X64Safe.laid order ir plan = plan
-  rw [X64Safe.rewriteFast_eq]
-  by_cases h : X64Safe.accepts ir plan = true
-  · rw [ite_eq_left h, ite_eq_left h]; exact (compileX64_code ir plan).symm
-  · rw [ite_eq_right h, ite_eq_right h]; exact (compileX64_code (X64Safe.safeIr order ir plan) (planIn order (X64Safe.safeIr order ir plan))).symm
+/-- The x86-64 code for the planner's plan is the one for the plan laid out as the hint says. -/
+theorem code_x64 (order : Array UInt32) (ir : PackedIrProg) :
+    (compileFor 2 order ir (X64PlannerCover.planOf ir)).code = FastFinalize.compileX64BytesFast ir (planIn order ir) := by
+  show (X64Safe.compileIn order ir _).code = _
+  rw [X64Safe.compileIn_eq]; exact compileX64_code ir _
 
 /-- The machine code alone. -/
 def codeFor (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray := (compileFor arch order ir plan).code
 
 def codeForFast (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
-  if arch == 1 then Arm64TargetCompile.targetBytes ir plan else if arch == 2 then safeBytes order ir plan else ByteArray.empty
+  if arch == 1 then Arm64TargetCompile.targetBytes ir plan else if arch == 2 then FastFinalize.compileX64BytesFast ir (X64Safe.laid order ir plan) else ByteArray.empty
 
 @[csimp] theorem codeFor_eq_fast : @codeFor = @codeForFast := by
   funext arch order ir plan
@@ -57,7 +45,7 @@ def codeForFast (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan
   split
   · exact (Arm64TargetCompile.targetBytes_eq _ _).symm
   · split
-    · exact (safeBytes_eq _ _ _).symm
+    · unfold X64Safe.compileIn; exact compileX64_code _ _
     · rfl
 
 /-- `imageOf`, with the plan made by `workers` threads. -/
@@ -65,7 +53,7 @@ def imageFor (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : Op
     Except VerifyError ByteArray := do
   let ir := preset.pass.run (← FastFrontend.verifyAndLiftPacked ver cfg code entryPc)
   let bounds := FastFrontend.buildBlockBoundsCfg ir
-  if arch == 2 then return laidBytes order ir (buildMachPlanWithWorkers workers ir { bounds with rpoOrder := order })
+  if arch == 2 then return FastFinalize.compileX64BytesFast ir (buildMachPlanWithWorkers workers ir { bounds with rpoOrder := order })
   return codeFor arch order ir (buildMachPlanWithWorkers workers ir bounds)
 
 /-- **What a host gets is the image the target theorems speak of**, for every number of threads. -/
@@ -80,12 +68,9 @@ theorem imageFor_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) (pres
     split
     · rename_i h
       obtain rfl : arch = 2 := by simpa using h
-      show Except.ok (laidBytes order _ (planIn order _)) = _
-      rw [← X64Safe.laid_eq]
-      exact congrArg Except.ok (safeBytes_eq order _ _)
+      exact congrArg Except.ok (code_x64 order (preset.pass.run p)).symm
     · rfl
 
-#trjitt_verify_axioms safeBytes_eq
 #trjitt_verify_axioms codeFor_eq_fast
 #trjitt_verify_axioms imageFor_eq
 

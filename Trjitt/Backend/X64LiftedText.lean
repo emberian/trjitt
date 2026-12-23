@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64PlainCover
+import Trjitt.Backend.PlainProg
 import Trjitt.VerifierPasses
 
 /-!
@@ -10,7 +10,7 @@ Every slot of a lifted verified program holds the instruction its text decodes t
 namespace Trjitt.Backend.X64PlannerCover
 
 open Trjitt.Sbpf Trjitt.Ir
-open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64ReturnSites
+open Trjitt.Backend
 
 section
 variable {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {prog : VerifiedProgram}

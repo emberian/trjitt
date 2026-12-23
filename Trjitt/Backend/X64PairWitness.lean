@@ -49,7 +49,7 @@ def plan : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 /-- The two stores are one macro. -/
 theorem paired : ir.getSlot 3 = .macroOp .winStorePair64 2 2 2 0 2 3 0 0 0 := by decide +kernel
 
-theorem checked : coverB ir plan true = true := by decide +kernel
+theorem entered : (ir.getSlot ir.entryPc == .empty) = false := by decide +kernel
 
 /-- An account of sixteen zero bytes at `0x400002000`, a stack, an empty input and an empty heap. -/
 def mem : GuestMem :=
@@ -108,7 +108,7 @@ theorem pair_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (
     cases code <;> first
       | cases g
       | (simp only [Stored, Bool.and_eq_true, beq_iff_eq] at g
-         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, full_solana_run_mem verified (by decide +kernel) rfl rfl rfl checked hcode hids arch _ _ 10 (begins 1000) pos h⟩)
+         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, full_solana_run_mem verified (by decide +kernel) rfl rfl rfl entered hcode hids arch _ _ 10 (begins 1000) pos h⟩)
 
 /-! ## A pair the shared stepper does not serve
 
@@ -131,13 +131,12 @@ theorem accepted2 : (verifyProgramWithConfig .v0 text2 0 (.forVersion .v0)).toOp
 def ir2 : PackedIrProg :=
   FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw ((verifyProgramWithConfig .v0 text2 0 (.forVersion .v0)).toOption.get accepted2) text2)
 
-/-- Neither the slice `[0, 4)` nor its block has words, and the check accepts the program. -/
-theorem unguarded : ir2.getSlot 0 = .macroOp .winStorePair64 2 2 2 0 2 3 0 0 0 ∧ runTakes ir2 0 4 0 = false ∧ runTakes ir2 0 4 4 = false ∧
-    coverB ir2 (buildMachPlan ir2 (FastFrontend.buildBlockBoundsCfg ir2)) true = true := by decide +kernel
+/-- Neither the slice `[0, 4)` nor its block has words, so the emitter writes both out. -/
+theorem unguarded : ir2.getSlot 0 = .macroOp .winStorePair64 2 2 2 0 2 3 0 0 0 ∧ runTakes ir2 0 4 0 = false ∧ runTakes ir2 0 4 4 = false := by decide +kernel
 
 #trjitt_verify_axioms unguarded
 #trjitt_verify_axioms paired
-#trjitt_verify_axioms checked
+#trjitt_verify_axioms entered
 #trjitt_verify_axioms guest_run
 #trjitt_verify_axioms pair_run
 

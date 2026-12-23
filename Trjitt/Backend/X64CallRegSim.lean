@@ -46,9 +46,9 @@ structure MidOk (ir : PackedIrProg) (plan : MachPlan) : Prop where
   targets : TargetsOk ir plan
   small   : ir.numSlots < 2 ^ 30
   /-- A callee returns to a slot that starts a block. -/
-  calls   : ∀ pc, pc < ir.numSlots → ((∃ t, ir.getSlot pc = .callImm t) ∨ ∃ r, ir.getSlot pc = .callReg r) → backB ir (certTable ir plan) (pc + 1) = true
+  calls   : ∀ pc, pc < ir.numSlots → ((∃ t, ir.getSlot pc = .callImm t) ∨ ∃ r, ir.getSlot pc = .callReg r) → backB ir (certsAt ir plan) (pc + 1) = true
   words   : ∀ pc, pc < ir.numSlots → ir.isLeader pc = false → (ir.getSlot pc == .empty) = false → ∀ i,
-    decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls = .ok i → wordB ir plan (certTable ir plan) pc i = true
+    decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls = .ok i → wordB ir plan (certsAt ir plan) pc i = true
 
 theorem after_le {ir : PackedIrProg} {q : Nat} (h : afterB ir (q + 1) = true) (hq : q < ir.numSlots) :
     q + 1 ≤ ir.numSlots ∧ (q + 1 < ir.numSlots → ir.isLeader (q + 1) = true) := by
@@ -56,9 +56,9 @@ theorem after_le {ir : PackedIrProg} {q : Nat} (h : afterB ir (q + 1) = true) (h
   simp only [afterB, Bool.or_eq_true, decide_eq_true_eq] at h
   exact h.resolve_left (by omega)
 
-theorem back_split {ir : PackedIrProg} {plan : MachPlan} {q : Nat} (h : backB ir (certTable ir plan) q = true) :
+theorem back_split {ir : PackedIrProg} {plan : MachPlan} {q : Nat} (h : backB ir (certsAt ir plan) q = true) :
     afterB ir q = true ∧ certsAt ir plan q = [] := by
-  simpa [backB, certsAt] using h
+  simpa [backB] using h
 
 /-! ## 2. The stepper in the image -/
 
@@ -364,7 +364,7 @@ theorem stays_step {i : Insn} (hs : Stays ir i) (hw : (IrOpView.ofInsn i).operan
           | (rintro ⟨⟩; exact keep rfl hpc rfl))
 
 /-- `wordB` for an instruction that stays: `mid_step` covers it. -/
-theorem easy_of {i : Insn} {pc : Nat} (hw : wordB ir plan (certTable ir plan) pc i = true) (hs : Stays ir i) : Easy ir pc i := by
+theorem easy_of {i : Insn} {pc : Nat} (hw : wordB ir plan (certsAt ir plan) pc i = true) (hs : Stays ir i) : Easy ir pc i := by
   have lt11 : ∀ {r : Sbpf.Reg}, rregOk r = true → r.toNat < 11 := fun h => by simpa [rregOk] using h
   have lt10 : ∀ {r : Sbpf.Reg}, wregOk r = true → r.toNat < 11 := fun {r} h => by
     exact Nat.lt_succ_of_lt (by simpa [wregOk] using h)
@@ -497,7 +497,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
   have hbig := hir.callDepth_lt
   have lift : ∀ {P : State → Prop}, ExecReach arch.profile s P → arch.OReachSide H s (.of st.vm) (fun t g => P t ∧ g = .of st.vm) :=
     fun hx => oreach_of_execReach H hx _
-  have pushed : ∀ {tgt : Nat}, tgt < ir.numSlots → backB ir (certTable ir plan) (st.vm.pc + 1) = true →
+  have pushed : ∀ {tgt : Nat}, tgt < ir.numSlots → backB ir (certsAt ir plan) (st.vm.pc + 1) = true →
       TextStep ir plan st (PackedIrState.clearWins (calledVm ir st tgt) (!ir.isLeader tgt)) := fun {tgt} h1 h2 => by
     refine ⟨rfl, Nat.le_of_lt h1, fun hb f hf => ?_⟩
     rcases Array.mem_push.mp (show f ∈ st.vm.frames.push (guestFrame st) from hf) with hf | rfl

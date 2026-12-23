@@ -769,17 +769,17 @@ theorem mem2xmm_forward (prog : PackedIrProg) (sys : SyscallHandler)
 #trjitt_verify_axioms mem2xmm_forward
 
 /-- The planner's `disjoint` test is the non-overlap condition of the frame-store law. -/
-theorem disjoint_spec {off : Int16} {w : MemWidth} {f : X64Xmm.Frame}
+theorem disjoint_spec {off : Int16} {w : MemWidth} {f : Int16}
     (h : X64Xmm.disjoint off w f = true) :
-    f.off.toInt + 8 ≤ off.toInt ∨ off.toInt + (w.bytes.toNat : Int) ≤ f.off.toInt := by
+    f.toInt + 8 ≤ off.toInt ∨ off.toInt + (w.bytes.toNat : Int) ≤ f.toInt := by
   have ho := (bitvec_toInt_bounds (w := 16) (by decide) off.toBitVec)
-  have hf := (bitvec_toInt_bounds (w := 16) (by decide) f.off.toBitVec)
+  have hf := (bitvec_toInt_bounds (w := 16) (by decide) f.toBitVec)
   have ho' : -(2 ^ 15 : Int) ≤ off.toInt ∧ off.toInt < 2 ^ 15 := ho
-  have hf' : -(2 ^ 15 : Int) ≤ f.off.toInt ∧ f.off.toInt < 2 ^ 15 := hf
+  have hf' : -(2 ^ 15 : Int) ≤ f.toInt ∧ f.toInt < 2 ^ 15 := hf
   have hsz : (Int32.size : Int) = 4294967296 := rfl
   have ha : (Int32.ofInt off.toInt).toInt = off.toInt := by
     rw [Int32.toInt_ofInt]; exact Int.bmod_eq_of_le (by omega) (by omega)
-  have hb : (Int32.ofInt f.off.toInt).toInt = f.off.toInt := by
+  have hb : (Int32.ofInt f.toInt).toInt = f.toInt := by
     rw [Int32.toInt_ofInt]; exact Int.bmod_eq_of_le (by omega) (by omega)
   have hw : (Int32.ofUInt32 w.bytes.toUInt32).toInt = (w.bytes.toNat : Int) ∧ w.bytes.toNat ≤ 8 := by
     cases w <;> decide
@@ -798,9 +798,9 @@ theorem disjoint_spec {off : Int16} {w : MemWidth} {f : X64Xmm.Frame}
 /-- A frame store the planner's `disjoint` filter lets a mirror survive keeps the slot. -/
 theorem frameSlotKept_fastFrameStoreReg (prog : PackedIrProg) (sys : SyscallHandler)
     (st st' : PackedIrState) (w : MemWidth) (src : Sbpf.Reg) (off' : Int16) (c : Bool)
-    (f : X64Xmm.Frame) (hd : X64Xmm.disjoint off' w f = true)
+    (f : Int16) (hd : X64Xmm.disjoint off' w f = true)
     (h : stepOpView prog sys (.fastFrameStoreReg w src off') st c = .cont st') :
-    FrameSlotKept prog.cfg f.off st.vm st'.vm := by
+    FrameSlotKept prog.cfg f st.vm st'.vm := by
   simp only [stepOpView] at h
   split at h
   · cases h
@@ -808,14 +808,14 @@ theorem frameSlotKept_fastFrameStoreReg (prog : PackedIrProg) (sys : SyscallHand
     injection h with h
     subst h
     refine ⟨rfl, fun v hv => ?_⟩
-    exact guestMem_loadWithCfg_storeWithCfg_b8_disjoint_r10 prog.cfg _ mem' _ f.off off' w _ v hv hmem
+    exact guestMem_loadWithCfg_storeWithCfg_b8_disjoint_r10 prog.cfg _ mem' _ f off' w _ v hv hmem
       (disjoint_spec hd)
 
 theorem frameSlotKept_fastFrameStoreImm (prog : PackedIrProg) (sys : SyscallHandler)
     (st st' : PackedIrState) (w : MemWidth) (off' : Int16) (imm : Int32) (c : Bool)
-    (f : X64Xmm.Frame) (hd : X64Xmm.disjoint off' w f = true)
+    (f : Int16) (hd : X64Xmm.disjoint off' w f = true)
     (h : stepOpView prog sys (.fastFrameStoreImm w off' imm) st c = .cont st') :
-    FrameSlotKept prog.cfg f.off st.vm st'.vm := by
+    FrameSlotKept prog.cfg f st.vm st'.vm := by
   simp only [stepOpView] at h
   split at h
   · cases h
@@ -823,7 +823,7 @@ theorem frameSlotKept_fastFrameStoreImm (prog : PackedIrProg) (sys : SyscallHand
     injection h with h
     subst h
     refine ⟨rfl, fun v hv => ?_⟩
-    exact guestMem_loadWithCfg_storeWithCfg_b8_disjoint_r10 prog.cfg _ mem' _ f.off off' w _ v hv hmem
+    exact guestMem_loadWithCfg_storeWithCfg_b8_disjoint_r10 prog.cfg _ mem' _ f off' w _ v hv hmem
       (disjoint_spec hd)
 
 /-- A step that only writes a register other than `r10` keeps every frame slot. -/

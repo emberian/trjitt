@@ -2139,7 +2139,7 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     if n > 0 then headers[0]!.startPc == plan.entryPc else false
   let st := initState.withCb (emitX64Entry ir targets entryTgt fallthroughEntry)
   let edges := streamEdges ir headers getBlock
-  let xmm := X64Xmm.planFor ir n getBlock edges
+  let xmm := X64Xmm.plan ir n getBlock edges
   -- 2. Emit all hot `MachBlock`s in layout order.
   -- Do not hand the indirect-call table or cold descriptors to the task
   -- manager. Neither is read in hot emission.

@@ -211,7 +211,23 @@ theorem clobbersX64Rcx_eq_machOpClobbersWin1 (op : IrOpView) :
 
 @[inline] private def rawClosesBeforeSlice (lo : UInt64) : Bool :=
   let tag := IrOpView.byte0 lo
-  (10 ≤ tag && tag ≤ 18) || tag == 28
+  tag == 0 || (10 ≤ tag && tag ≤ 18) || tag == 28
+
+/-- **The operations the simulation carries checked windows and copies of frame slots across.** The others end a guarded slice and every such
+    copy: transfers that do not fall through, calls, raw stores (the host may move a region to serve one), moves of the frame pointer, and the
+    macros the backends compute without regard to the window registers, or not from the frame pointer. -/
+def carries : IrOpView → Bool
+  | .alu64Imm _ d _ => d != 10
+  | .alu64Reg .. | .alu32Imm .. | .alu32Reg .. | .endian .. | .lddw .. | .ldx .. | .nop _
+  | .jcc64Imm .. | .jcc64Reg .. | .jcc32Imm .. | .jcc32Reg .. | .fusedCmpBranch ..
+  | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastFrameStoreImm .. | .fastWinLoad .. | .fastWinStoreReg .. | .fastWinStoreImm .. => true
+  | .macroOp k _ _ _ _ r1 r2 r3 a0 _ => match k with
+    | .leaImm64 | .constUdiv64 | .constUdiv32 | .winLoadPair64 | .winStorePair64 => true
+    | .rot64Imm | .zextShift64 | .sextShift64 | .ubfx64 => r1 != 10
+    | .shiftAdd64 | .boolCset64 | .uMin64 | .uMax64 => r1 != 10 && r2 != 10
+    | .csel64 => r1 != 10 && r2 != 10 && r3 != 10 && (((a0 >>> 8) &&& 1) == 1 || (a0 >>> 16).toUInt8 != 10)
+    | _ => false
+  | _ => false
 
 @[inline] private def rawDefMaskOf (lo : UInt64) : UInt16 :=
   let tag := IrOpView.byte0 lo
@@ -591,7 +607,7 @@ def buildGuardedSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
           else
             finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
               g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
-        else if tag ≥ 29 && MacroKind.ofU8 (IrOpView.byte1 lo) == .pubkeyEqBranch then
+        else if tag ≥ 29 && !carries (ir.getSlot jCur) then
           finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
             g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
         else
@@ -666,7 +682,8 @@ def buildGuardedSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
               let defJ := rawDefMaskOf lo
               -- A raw store (`.stx`, `.stImm`) may ask the host to privatize an account, which
               -- moves its buffer. A window resolved before it can point into the old buffer.
-              if tag == 8 || tag == 9 ||
+              -- `r10` is the frame of the unchecked frame accesses.
+              if tag == 8 || tag == 9 || machMaskHasReg defJ 10 ||
                   machMaskHasReg defJ g0Base || (hasG1 && machMaskHasReg defJ g1Base) then
                 finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
                   g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1

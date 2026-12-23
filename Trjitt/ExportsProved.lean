@@ -84,7 +84,7 @@ theorem Text.runs {sys : SyscallHandler} (hsys : TargetSyscallWf sys) {fuel : Na
 
 end
 
-theorem compileFor_x64 (order : Array UInt32) : compileFor 2 order = X64Safe.compileSafe order := rfl
+theorem compileFor_x64 (order : Array UInt32) : compileFor 2 order = X64Safe.compileIn order := rfl
 theorem compileFor_arm64 (order : Array UInt32) : compileFor 1 order = Arm64TargetCompile.compileArm64Target := rfl
 
 /-- The plan of a program, as both backends are given it. -/
@@ -100,8 +100,12 @@ theorem image_x64 (T : Text) (o : OptPreset) {order : Array UInt32} (hcode : 3 *
     (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ X64Adequacy.atCleanReturn s.abi m'.1.1 ∧
       Reads (X64Adequacy.readExitCode s.abi m'.1.1) (X64Adequacy.readRemCu s.abi m'.1.1) (X64Adequacy.readHaltPc s.abi m'.1.1)
         (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
-  rw [compileFor_x64] at hcode
-  have A := X64Safe.safeImage order (T.wf o) (T.canon o) hcode
+  have A : X64Safe.SafeImage (T.ir o) (compileFor 2 order (T.ir o) (planFor (T.ir o))) := by
+    rw [compileFor_x64] at hcode ⊢
+    exact X64Safe.safeImage order (T.wf o) (T.canon o) hcode
+  clear hcode
+  -- which image it is does not matter from here on
+  generalize compileFor 2 order (T.ir o) (planFor (T.ir o)) = art at A host hm
   obtain ⟨v, hv, obs⟩ := T.runs o hsys hvm hrun
   obtain ⟨h1, h2, -⟩ := T.header o
   revert hm; revert host

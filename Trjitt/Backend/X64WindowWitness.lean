@@ -61,8 +61,6 @@ theorem shape : ir.numSlots = 7 ∧ plan.blocks.size = 3 ∧ plan.hasCallReg = f
 /-- **The first block hands its check to the second**, whose first slice has the private label. -/
 theorem shares : routedAt ir inp 0 = true ∧ routedAt ir inp 1 = false ∧ guardsOf (kindAt ir inp 0) = [guard] := by decide +kernel
 
-theorem checked : coverB ir plan false = true := by decide +kernel
-
 /-! ## The emission, with the stub looked up -/
 
 /-- The first slice of a block and the other one. -/
@@ -141,20 +139,47 @@ theorem stub_old {t : EmitState} {id : UInt32} (h : t.sharedStubs = ({} : Std.Ha
   unfold EmitState.stubFor
   rw [h, Std.HashMap.getElem?_insert_self]
 
-/-- What block `i` asks of the vector registers, and what the check says of its first slice. -/
+/-- What block `i` asks of the vector registers. -/
 def sliceFacts (i : Nat) : Bool :=
-  guardB ir plan (certTable ir plan) false i (sl0 i) (g i) none && (decide ((sl0 i).endPc.toNat ≤ ir.numSlots) &&
-    (!spills ir (sl0 i) (g i) && ((hintAt ir plan (sl0 i).startPc.toNat).first.xmm == 0 &&
-      ((hintAt ir plan (sl0 i).startPc.toNat).save0 == 0 && (hintAt ir plan (sl0 i).startPc.toNat).save1 == 0))))
+  !spills ir (sl0 i) (g i) && ((hintAt ir plan (sl0 i).startPc.toNat).first.xmm == 0 &&
+    ((hintAt ir plan (sl0 i).startPc.toNat).save0 == 0 && (hintAt ir plan (sl0 i).startPc.toNat).save1 == 0))
+
+/-- The slices of a covered block are covered. -/
+theorem slices_mem {i : Nat} {Q : Nat → IrOpView → Prop} {fast : Bool} {l : List MachSlice} {pc cu : Nat} (h : SlicesOk ir plan i fast Q l pc cu) : ∀ sl ∈ l, SliceOk ir plan i fast Q sl := by
+  induction h with
+  | nil => exact fun _ h => by cases h
+  | cons sl l h _ _ _ _ ih => exact fun x hx => (List.mem_cons.mp hx).elim (fun e => by rw [e]; exact h) (ih x)
+
+/-- What the planner guarantees of the slices of block `i`. -/
+theorem slices_ok {i : Nat} (hi : i < plan.blocks.size) (hne : (inp.block i).slices.isEmpty = false) :
+    SlicesOk ir plan i (X64Safe.fastOf ir) (SlotQ ir plan (X64Safe.fastOf ir)) (inp.block i).slices.toList (inp.block i).startPc.toNat 0 :=
+  ((X64PlannedCover.block_ok (cfg := FastFrontend.buildBlockBoundsCfg ir) wf (wf.heads (by decide +kernel)) hi).1.body.resolve_left fun h => by
+    have h1 : (inp.block i).slices.isEmpty = true := h.1
+    rw [hne] at h1; cases h1).2
+
+/-- A guarded slice that shares its check. -/
+theorem guard_ok {i : Nat} (hi : i < plan.blocks.size) (hne : (inp.block i).slices.isEmpty = false) (hm : sl0 i ∈ (inp.block i).slices.toList) (hk : slKind ir plan i (sl0 i) = .guarded1 (g i))
+    (hsh : slRoute ir plan i (sl0 i) ≠ none ∨ slBody ir plan i (sl0 i) ≠ none) : GuardOk ir plan i (X64Safe.fastOf ir) (sl0 i) (g i) none := by
+  have key := slices_mem (slices_ok hi hne) _ hm
+  cases key with
+  | plain h => rw [hk] at h; cases h
+  | lone _ h => exact (hsh.elim (fun x => x h.route) fun x => x h.body).elim
+  | pubkey _ _ h => have := h.kind; rw [hk] at this; cases this
+  | guarded g0 g1 h =>
+    have := h.kind
+    rw [hk] at this
+    cases g1 with
+    | none => cases this; exact h
+    | some => cases this
 
 /-- A guarded slice that shares its check, with its stub singled out. -/
-theorem slice_eq {i : Nat} (h : sliceFacts i = true) (hk : slKind ir plan i (sl0 i) = .guarded1 (g i)) (h0 : (g i).winSlot = 0)
+theorem slice_eq {i : Nat} (hi : i < plan.blocks.size) (hne : (inp.block i).slices.isEmpty = false) (hm : sl0 i ∈ (inp.block i).slices.toList) (h : sliceFacts i = true) (hk : slKind ir plan i (sl0 i) = .guarded1 (g i)) (h0 : (g i).winSlot = 0)
     (h1 : (g i).writable = false) (hsh : slRoute ir plan i (sl0 i) ≠ none ∨ slBody ir plan i (sl0 i) ≠ none) :
     ∃ w1, ∀ D, emitSl ir plan i D (sl0 i) = sliceWith i w1 (slBody ir plan i (sl0 i)) (slRoute ir plan i (sl0 i)) D
       ((asking D).stubFor (.external (g i).winSlot (g i).writable (g i).span)) := by
-  simp only [sliceFacts, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true', beq_iff_eq] at h
-  obtain ⟨h, hn, hs, x1, x2, x3⟩ := h
-  have G := guardB_sound wf.toPackedIrWf wf.operands hn hk h
+  simp only [sliceFacts, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h
+  obtain ⟨hs, x1, x2, x3⟩ := h
+  have G := guard_ok hi hne hm hk hsh
   obtain ⟨-, est⟩ := stop_shared (g1 := none) hsh
   obtain ⟨sp0, sp1⟩ := G.span (g i) List.mem_cons_self
   have hsp := (spill_shared G hsh (g i) List.mem_cons_self).trans hs
@@ -185,8 +210,7 @@ theorem list2 : (inp.block 2).slices.isEmpty = true := by kernel_rfl
 def blockFacts (i : Nat) : Bool :=
   decide ((inp.block i).endPc.toNat ≤ ir.numSlots) && (oocTgtAt ir inp i == some (ooc i) &&
     ((LoopSuperblock.select? ir (inp.block i) (kindAt ir inp i) (if childOocAt ir inp i == 0xffffffff then none else childAt inp i)).isNone &&
-    (!(inp.block i).slices.isEmpty && (decide (0 < (inp.block i).blockMaxCu.toNat) &&
-    slicesB ir plan (certTable ir plan) false i (inp.block i).slices.toList (inp.block i).startPc.toNat 0))))
+    (!(inp.block i).slices.isEmpty && decide (0 < (inp.block i).blockMaxCu.toNat))))
 
 theorem facts : blockFacts 0 = true ∧ blockFacts 1 = true := by decide +kernel
 
@@ -194,14 +218,14 @@ theorem facts2 : 0 < (inp.block 2).blockMaxCu.toNat ∧ oocTgtAt ir inp 2 = some
     (LoopSuperblock.select? ir (inp.block 2) (kindAt ir inp 2) (if childOocAt ir inp 2 == 0xffffffff then none else childAt inp 2)).isNone = true := by
   decide +kernel
 
-theorem block_eq {i : Nat} (h : blockFacts i = true) : (hot ir inp (i + 1)).1 =
+theorem block_eq {i : Nat} (hi : i < plan.blocks.size) (h : blockFacts i = true) : (hot ir inp (i + 1)).1 =
     blockTail ir plan i ((inp.block i).slices.toList.foldl (emitSl ir plan i) (debitOf i (hot ir inp i).1)) := by
   simp only [blockFacts, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.isNone_iff_eq_none, Bool.not_eq_true'] at h
-  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := h
+  obtain ⟨h1, h2, h3, h4, h5⟩ := h
   have h3' : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
       (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none := by simpa using h3
   exact (block_chain h1 (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) h2 h3' h4 h5
-    (slicesB_sound wf.toPackedIrWf wf.operands h1 _ _ _ h6)).2
+    (slices_ok hi h4)).2
 
 /-- A plain slice binds no label and goes nowhere of its own. -/
 theorem plain_eq {i : Nat} {sl : MachSlice} (h : slKind ir plan i sl = .plain) (x : EmitState) : emitSl ir plan i x sl =
@@ -226,6 +250,8 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
   obtain ⟨f0, f1⟩ := facts
   obtain ⟨c2, o2, d2⟩ := facts2
   obtain ⟨r0, r1, -⟩ := shares
+  have n0 : 0 < plan.blocks.size := by rw [shape.2.1]; decide
+  have n1 : 1 < plan.blocks.size := by rw [shape.2.1]; decide
   have key0 : SharedStub.external (g 0).winSlot (g 0).writable (g 0).span = key := by rw [p3]; rfl
   have key1 : SharedStub.external (g 1).winSlot (g 1).writable (g 1).span = key := by rw [q3]; rfl
   have b0 : slBody ir plan 0 (sl0 0) = none ∧ slRoute ir plan 0 (sl0 0) = routeAt ir inp 0 (hot ir inp 0).1 := by
@@ -233,15 +259,15 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
   have b1 : slBody ir plan 1 (sl0 1) = (routeAt ir inp 0 (hot ir inp 0).1).map Prod.fst ∧ slRoute ir plan 1 (sl0 1) = none := by
     unfold slBody slRoute; rw [q5, beq_self_eq_true, ite_eq_left rfl, ite_eq_left rfl]
     exact ⟨rfl, by unfold routeAt; rw [r1]; rfl⟩
-  obtain ⟨w1, e0⟩ := slice_eq p1 kind0 (by rw [p3]; rfl) (by rw [p3]; rfl) (.inl (by rw [b0.2]; unfold routeAt; rw [r0]; simp))
-  obtain ⟨w2, e1⟩ := slice_eq q1 kind1 (by rw [q3]; rfl) (by rw [q3]; rfl) (.inr (by rw [b1.1]; unfold routeAt; rw [r0]; simp))
+  obtain ⟨w1, e0⟩ := slice_eq n0 (by rw [← Array.isEmpty_toList, list0]; rfl) (by rw [list0]; exact List.mem_cons_self) p1 kind0 (by rw [p3]; rfl) (by rw [p3]; rfl) (.inl (by rw [b0.2]; unfold routeAt; rw [r0]; simp))
+  obtain ⟨w2, e1⟩ := slice_eq n1 (by rw [← Array.isEmpty_toList, list1]; rfl) (by rw [list1]; exact List.mem_cons_self) q1 kind1 (by rw [q3]; rfl) (by rw [q3]; rfl) (.inr (by rw [b1.1]; unfold routeAt; rw [r0]; simp))
   have h1 : (hot ir inp 1).1 = X1 w1 table := by
-    rw [block_eq f0, list0]
+    rw [block_eq n0 f0, list0]
     simp only [List.foldl_cons, List.foldl_nil]
     rw [show debitOf 0 (hot ir inp 0).1 = D0 from rfl, e0, plain_eq (later_kind p6 rest0), b0.1, b0.2, key0, stub_new asks0]
     rfl
   have h2 : (hot ir inp 2).1 = X2 w1 w2 table := by
-    rw [block_eq f1, list1]
+    rw [block_eq n1 f1, list1]
     simp only [List.foldl_cons, List.foldl_nil]
     rw [h1, show debitOf 1 (X1 w1 table) = D1 w1 table from rfl, e1, plain_eq (later_kind q6 rest1), b1.1, b1.2, key1, stub_old (asks1 w1 table)]
     rfl
@@ -297,8 +323,8 @@ theorem front : ColdFront ir plan := by
 theorem fits : DriverFits ir plan := fits_of_cold front
 
 /-- **The program is covered**, shared check included. -/
-theorem covered : X64ProgramSim.Covered ir plan false ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
-  covered_of_check wf (buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt).laid fits (fun h => nomatch h) checked
+theorem covered : X64ProgramSim.Covered ir plan (X64Safe.fastOf ir) ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
+  X64PlannedCover.covered_of_planned wf (buildBlockBoundsCfg_callFlagsWf ir) (buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt).laid (by decide +kernel) fits
 
 theorem image_small : (compileX64 ir plan).code.size < 2 ^ 31 - 4096 := by
   have h := size_of_cold front

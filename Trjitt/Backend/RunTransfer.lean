@@ -1,5 +1,5 @@
 import Trjitt.Backend.TargetCfgSim
-import Trjitt.Backend.X64PlainCover
+import Trjitt.Backend.PlainProg
 import Trjitt.Ir.PassBase
 
 /-!

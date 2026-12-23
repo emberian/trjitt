@@ -23,7 +23,7 @@ open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backen
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation
 open Trjitt.Backend.Arm64Cold (stepperB)
 open Trjitt.Backend.Arm64PlainCover (planB_of_plain stepperB_of_plain one_slice edges_plain)
-open Trjitt.Backend.X64PlannerCover (planOf lifted_plain midOk_of_plan)
+open Trjitt.Backend.X64PlannerCover (planOf lifted_plain)
 open Trjitt.Backend.X64ProgramWitness (lifted_frameSafe)
 
 /-- What is left to evaluate of an unoptimized program. -/
@@ -68,7 +68,7 @@ theorem lifted_checks {ver : Version} {text : ByteArray} {entry : Nat} {prog : V
   simp only [arm64FitsB, Bool.and_eq_true, Bool.not_eq_true'] at hfits
   obtain ⟨f1, f4⟩ := hfits
   have mid : CallxLive ir (planOf ir) → X64ReturnSites.MidOk ir (planOf ir) := fun hc =>
-    midOk_of_plan wf (buildBlockBoundsCfg_callFlagsWf _) f1 hc fun pc _ _ => P.certs wf.toPackedIrWf _ _
+    X64PlannedCover.mid_of_planned wf (buildBlockBoundsCfg_callFlagsWf _) f1 hc
   refine ⟨?_, stepperB_of_plain wf P f1 mid⟩
   unfold arm64CoverB
   rw [planB_of_plain wf P f1 (fun hc => (mid hc).targets), f4]; rfl

@@ -82,7 +82,6 @@ import Trjitt.Backend.TextImage
 import Trjitt.Ir.LowerMem
 import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64Cover
-import Trjitt.Backend.X64CoverFast
 import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.Arm64Cover
 import Trjitt.Backend.Arm64CoverFast
@@ -193,7 +192,7 @@ import Trjitt.Ir.OpClass
 import Trjitt.Ir.LowerIr
 import Trjitt.Ir.LowerWf
 import Trjitt.Backend.LowerSim
-import Trjitt.Backend.MachPlanFlat
+import Trjitt.Backend.MachPlanKinds
 import Trjitt.Backend.CfgTraceSim
 import Trjitt.Backend.LoopSuperblockInstance
 import Trjitt.Backend.LoopSuperblockProofs
@@ -306,8 +305,8 @@ import Trjitt.Backend.X64StoreFaultKit
 import Trjitt.Backend.X64StoreFaultLayout
 import Trjitt.Backend.X64StoreFaultProofs
 import Trjitt.Backend.X64WholeSim
-import Trjitt.Backend.X64XmmLiveProofs
-import Trjitt.Backend.X64XmmPlanProofs
+import Trjitt.Backend.X64XmmCerts
+import Trjitt.Backend.X64FrameKept
 import Trjitt.Backend.X64XmmProofs
 import Trjitt.Backend.FrameGuest
 import Trjitt.Backend.X64LoadGuest
@@ -459,8 +458,11 @@ import Trjitt.Backend.X64TxRun
 import Trjitt.Backend.X64TxWitness
 import Trjitt.Backend.X64PairWitness
 import Trjitt.Backend.X64PlannerCover
+import Trjitt.Backend.PlainProg
+import Trjitt.Backend.X64PlannedSlices
+import Trjitt.Backend.X64PlannedSlots
+import Trjitt.Backend.X64PlannedCover
 import Trjitt.VerifierPasses
-import Trjitt.Backend.X64PlainCover
 import Trjitt.Backend.X64LiftedText
 import Trjitt.Backend.X64LiftedRun
 import Trjitt.Backend.X64LoopSuperblockWitness
@@ -471,8 +473,6 @@ import Trjitt.Backend.X64GuardHead
 import Trjitt.Backend.X64TrapSlots
 import Trjitt.Backend.X64PubkeySlice
 import Trjitt.Backend.X64PubkeyCold
-import Trjitt.Backend.X64PubkeyCover
-import Trjitt.Backend.X64FlatCover
 import Trjitt.Backend.X64Safe
 import Trjitt.Backend.X64Inst
 import Trjitt.Backend.X64Replay

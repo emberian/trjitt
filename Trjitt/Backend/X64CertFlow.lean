@@ -6,9 +6,8 @@ import Trjitt.Backend.X64TrapSlots
 /-!
 # The certificates of a program
 
-`certTable` walks the blocks of a plan in layout order and notes for every slot which vector registers hold what in front of it
-(`certsAt`). Nothing is proved about the walk. The rules a covered program has to satisfy (`SlotCert`, `LoneOk.certs`,
-`GuardOk.passes`, `EntryCert`) are checked against the table, and the simulation carries its entries along.
+`certsAt` is what the vector plan needs in front of each slot. The rules a covered program has to satisfy (`SlotCert`, `LoneOk.certs`,
+`GuardOk.passes`, `EntryCert`) speak of it, and the simulation carries its entries along. `X64PlannedCover` proves the rules of every plan.
 -/
 
 namespace Trjitt.Backend.X64BlockRun
@@ -31,11 +30,6 @@ open Trjitt.Backend.X64ColdStepper Trjitt.Backend.X64OpSimDivMacro Trjitt.Backen
 
 /-- The vector plan's hint at slot `pc`. -/
 abbrev hintAt (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : X64Xmm.Hint := X64Xmm.hint (drvXmm ir (drvInp plan)) pc
-
-/-! ## The walk -/
-
-/-- The certificates in front of slot `pc`. -/
-def certsAt (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : List Cert := (certTable ir plan).getD pc []
 
 /-! ## The rules -/
 

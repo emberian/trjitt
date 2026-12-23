@@ -1,5 +1,4 @@
 import Trjitt.Backend.Arm64Cover
-import Trjitt.Backend.X64CoverFast
 import Trjitt.Backend.FastFinalize
 
 /-!
@@ -12,14 +11,67 @@ first answer as an argument, and `tryCode` checks the buffer it then returns. `t
 set_option autoImplicit false
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Backend.Arm64Emit Trjitt.Backend.ColdOp
-open Trjitt.Backend.X64CoverCheck (walkAll wholeAllW coldBW wholeAllW_eq)
+open Trjitt.Backend.X64CoverCheck (walkAll wholeAll)
 open Trjitt.Backend.X64ColdBroke (coldTakes)
-open Trjitt.Backend.X64ColdMacro (windowlessB)
+open Trjitt.Backend.X64ColdMacro
 open Trjitt.Backend.X64PlannerCover (planOf)
 
 namespace Trjitt.Backend.Arm64TargetCompile
 
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64Cold Trjitt.Backend.Arm64CoverCheck
+
+def pairInsnsW (w : Bool) (p : PackedIrProg) (pc : Nat) : Option (Insn × Insn) :=
+  match p.getSlot pc with
+  | .macroOp .winLoadPair64 2 2 2 _ r1 r2 _ _ _ => match p.getSlot (pc + 1) with
+    | .fastWinLoad _ .b8 t base off _ =>
+      if t == r2 && (r1 != base && (decide ((Int16.ofInt (off.toInt - 8)).toInt = off.toInt - 8) && w)) then
+        some (.ldx .b8 r1 base (Int16.ofInt (off.toInt - 8)), .ldx .b8 r2 base off) else none
+    | _ => none
+  | _ => none
+
+def pairToksW (w : Bool) (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
+  match pairInsnsW w p pc with
+  | some (i, j) => [i, j].mapM (encodeColdInsn p.version)
+  | none => none
+
+def storePairInsnsW (w : Bool) (p : PackedIrProg) (pc : Nat) : Option (Insn × Insn) :=
+  match p.getSlot pc with
+  | .macroOp .winStorePair64 2 2 2 _ r1 r2 _ _ _ => match p.getSlot (pc + 1) with
+    | .fastWinStoreReg _ .b8 base t off _ =>
+      if t == r2 && (decide ((Int16.ofInt (off.toInt - 8)).toInt = off.toInt - 8) && w) then
+        some (.stx .b8 base r1 (Int16.ofInt (off.toInt - 8)), .stx .b8 base r2 off) else none
+    | _ => none
+  | _ => none
+
+def storePairToksW (w : Bool) (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
+  match storePairInsnsW w p pc with
+  | some (i, j) => [i, j].mapM (encodeColdInsn p.version)
+  | none => none
+
+def pairAtBW (w : Bool) (p : PackedIrProg) (pc : Nat) : Bool := (pairInsnsW w p pc).isSome || (storePairInsnsW w p pc).isSome
+
+def macroToksW (w : Bool) (p : PackedIrProg) (pc : Nat) : Option (List Token) := (fixedToks p pc).or ((pairToksW w p pc).or (storePairToksW w p pc))
+
+def wholeBW (w : Bool) (ir : PackedIrProg) (e q : Nat) : Bool :=
+  unitSlot (ir.getSlot q) || match macroToksW w ir q with
+    | some toks => decide (q + toks.length ≤ e)
+    | none => false
+
+def wholeAllW (w : Bool) (ir : PackedIrProg) (e : Nat) : Nat → Nat → Bool
+  | 0, _ => true
+  | n + 1, pc => wholeBW w ir e pc && wholeAllW w ir e n (pc + 1)
+
+def coldBW (w : Bool) (ir : PackedIrProg) (q : Nat) : Bool :=
+  unitSlot (ir.getSlot q) || ((macroToksW w ir q).isSome || (fusedTok ir q).isSome)
+
+section
+variable {ir : PackedIrProg}
+
+theorem wholeAllW_eq (e : Nat) : ∀ n pc, wholeAllW (windowlessB ir) ir e n pc = wholeAll ir e n pc
+  | 0, _ => rfl
+  | n + 1, pc => by unfold wholeAllW wholeAll; rw [wholeAllW_eq e n]; rfl
+
+end
 
 def coldAllW (w : Bool) (ir : PackedIrProg) : Nat → Nat → Bool
   | 0, _ => true

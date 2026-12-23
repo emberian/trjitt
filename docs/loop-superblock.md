@@ -80,12 +80,13 @@ cost and takes the ordinary out-of-CU path on underflow. After successful
 cold replay the original latch targets the canonical PC. Only the checked
 path can return directly to the private label.
 
-A guarded header may return directly or through a short plain successor.
-The latter has a private metered copy so another incoming edge cannot
-supply an unchecked pointer. The scanner walks the actual operand strides,
-includes the destination of a fused branch, and rejects calls, raw memory
-helpers, variable-cost macros, changes to a live base and physical window
-clobbers. A cursor update such as `r1 += 8` therefore keeps its checks.
+Until 23 December 2026 a loop behind window checks, and one that returns
+through a short second block, had private entries of their own. The planner
+chose one of them once in 776 compiles of 388 mainnet programs, and no
+theorem covered them, so they are gone. Such a loop keeps the code of its
+blocks. What is unrolled is one plain block without window checks. The
+scanner walks the actual operand strides, includes the destination of a
+fused branch, and rejects calls, memory helpers and variable-cost macros.
 
 Single-block loops up to 12 slots compare signed remaining CU with four
 times the exact block cost. The first three latches branch out on the

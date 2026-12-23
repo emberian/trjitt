@@ -634,22 +634,7 @@ theorem SlotOk.loop {xmm : X64Xmm.Plan} {F q : Nat} {op : IrOpView} (h : SlotOk 
 theorem select_plain_spec {b : MachBlock} {c : Option MachBlock} {p : LoopSuperblock.Plan} (h : LoopSuperblock.select? ir b .plain c = some p) :
     p = ⟨p.first, none, true⟩ ∧ LoopSuperblock.Selected ir b .plain p ∧ p.first.target = b.startPc.toNat := by
   obtain ⟨h1, h2, h3, -⟩ := LoopSuperblock.select_spec h
-  have e2 : p.second = none := by
-    cases hs : p.second with
-    | none => rfl
-    | some u => obtain ⟨_, hp⟩ := h3 u hs; exact absurd hp.guarded (by decide)
-  have e3 : p.unroll = true := by
-    simp [LoopSuperblock.select?, LoopSuperblock.guarded] at h
-    obtain ⟨-, h⟩ := LoopSuperblock.guard_bind h
-    obtain ⟨-, h⟩ := LoopSuperblock.guard_bind h
-    obtain ⟨hl, h⟩ := LoopSuperblock.guard_bind h
-    obtain ⟨t, -, h⟩ := Option.bind_eq_some_iff.mp h
-    split at h
-    · cases h; exact decide_eq_true (by omega)
-    · obtain ⟨f, -⟩ := LoopSuperblock.guard_bind h; exact f.elim
-  refine ⟨?_, h1, h2 e2⟩
-  obtain ⟨t, u, v⟩ := p
-  cases e2; cases e3; rfl
+  exact ⟨h2, h1, h3⟩
 
 /-- **A selected loop**, with its cold descriptor. -/
 theorem Setting.spin (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) (hloop : loopOf ir plan i ≠ none) :

@@ -35,13 +35,14 @@ private def shapes : IO Unit := do
   checkLoop (ByteArray.mk #[
     0x07,0,0,0,1,0,0,0, 0xad,0x20,254,255,0,0,0,0, 0x95,0,0,0,0,0,0,0])
     (some (true,false))
+  -- A loop behind a window check, and one of two blocks, keep the code of their blocks.
   checkLoop (ByteArray.mk #[
     0x79,0x10,0,0,0,0,0,0, 0x07,0,0,0,1,0,0,0, 0x7b,1,0,0,0,0,0,0,
     0x07,2,0,0,255,255,255,255, 0x55,2,251,255,0,0,0,0, 0x95,0,0,0,0,0,0,0])
-    (some (true,false))
+    none
   checkLoop (ByteArray.mk #[
     0x79,0x10,0,0,0,0,0,0, 0x15,2,2,0,3,0,0,0, 0x07,2,0,0,255,255,255,255,
-    0x55,2,252,255,0,0,0,0, 0x95,0,0,0,0,0,0,0]) (some (false,true))
+    0x55,2,252,255,0,0,0,0, 0x95,0,0,0,0,0,0,0]) none
   checkLoop (ByteArray.mk #[
     0x79,0x10,0,0,0,0,0,0, 0x07,1,0,0,8,0,0,0, 0x07,2,0,0,255,255,255,255,
     0x55,2,252,255,0,0,0,0, 0x95,0,0,0,0,0,0,0]) none

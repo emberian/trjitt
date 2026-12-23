@@ -995,66 +995,23 @@ structure Selected (ir : PackedIrProg) (b : MachBlock) (kind : SliceKind) (plan 
   chain : Chain ir kind (guarded kind) b.endPc.toNat plan.first b.startPc.toNat
     b.blockMaxCu.toNat
 
-/-- The second block of a two-block loop. It has no window operations,
-    keeps the header's guards, and its latch returns to the header. -/
-structure Paired (ir : PackedIrProg) (b : MachBlock) (kind : SliceKind)
-    (child : Option MachBlock) (plan : Plan) (u : Tail) (c : MachBlock) : Prop where
-  child : child = some c
-  adjacent : c.startPc = b.endPc
-  inside : c.endPc.toNat ≤ ir.numSlots
-  costly : 0 < c.blockMaxCu
-  chain : Chain ir kind false c.endPc.toNat u b.endPc.toNat c.blockMaxCu.toNat
-  back : u.target = b.startPc.toNat
-  checked : plan.unroll = false
-  guarded : guarded kind = true
-
+/-- **What a selection says**: a plain block of at most 12 slots that branches to its own start, unrolled. -/
 theorem select_spec {ir : PackedIrProg} {b : MachBlock} {kind : SliceKind}
     {child : Option MachBlock} {plan : Plan} (sel : select? ir b kind child = some plan) :
-    Selected ir b kind plan ∧
-    (plan.second = none → plan.first.target = b.startPc.toNat) ∧
-    (∀ u, plan.second = some u → ∃ c, Paired ir b kind child plan u c) ∧
-    (plan.unroll = true → plan.second = none) := by
+    Selected ir b kind plan ∧ plan = ⟨plan.first, none, true⟩ ∧ plan.first.target = b.startPc.toNat ∧
+    guarded kind = false := by
   cases hg : guarded kind
   · simp [select?, hg] at sel
+    obtain ⟨-, sel⟩ := guard_bind sel
     obtain ⟨⟨⟨⟨len, inside⟩, costly⟩, small⟩, sel⟩ := guard_bind sel
     obtain ⟨-, sel⟩ := guard_bind sel
     obtain ⟨-, sel⟩ := guard_bind sel
     obtain ⟨t, sc, sel⟩ := Option.bind_eq_some_iff.mp sel
-    have chain := scan_chain sc
-    split at sel
-    · rename_i back
-      cases sel
-      exact ⟨⟨by omega, inside, costly, small, by rw [hg]; exact chain⟩, fun _ => back,
-        (fun u h => by cases h), fun _ => rfl⟩
-    · obtain ⟨f, -⟩ := guard_bind sel
-      exact f.elim
+    obtain ⟨back, sel⟩ := guard_bind sel
+    cases sel
+    exact ⟨⟨by omega, inside, costly, small, by rw [hg]; exact scan_chain sc⟩, rfl, back, rfl⟩
   · simp [select?, hg] at sel
-    obtain ⟨⟨⟨⟨len, inside⟩, costly⟩, small⟩, sel⟩ := guard_bind sel
-    obtain ⟨-, sel⟩ := guard_bind sel
-    obtain ⟨-, sel⟩ := guard_bind sel
-    obtain ⟨t, sc, sel⟩ := Option.bind_eq_some_iff.mp sel
-    obtain ⟨-, sel⟩ := guard_bind sel
-    have chain := scan_chain sc
-    have header : Selected ir b kind ⟨t, plan.second, plan.unroll⟩ :=
-      ⟨by omega, inside, costly, small, by rw [hg]; exact chain⟩
-    split at sel
-    · rename_i back
-      cases sel
-      exact ⟨header, fun _ => back, (fun u h => by cases h), fun _ => rfl⟩
-    · obtain ⟨-, sel⟩ := guard_bind sel
-      obtain ⟨c, hc, sel⟩ := Option.bind_eq_some_iff.mp sel
-      obtain ⟨⟨⟨⟨⟨adj, cin⟩, ccost⟩, -⟩, -⟩, sel⟩ := guard_bind sel
-      obtain ⟨u, sc2, sel⟩ := Option.bind_eq_some_iff.mp sel
-      obtain ⟨back, sel⟩ := guard_bind sel
-      cases sel
-      refine ⟨header, ?_, ?_, ?_⟩
-      · intro h
-        cases h
-      · intro u' h
-        cases h
-        exact ⟨c, hc, adj, cin, ccost, scan_chain sc2, back, rfl, hg⟩
-      · intro h
-        cases h
+    exact (guard_bind sel).1.elim
 
 #trjitt_verify_axioms select_spec
 
@@ -1141,38 +1098,20 @@ theorem Chain.windows {ir : PackedIrProg} {sys : SyscallHandler} {k : SliceKind}
     obtain ⟨base', valid', probe'⟩ := ih
     exact ⟨base'.trans base, fun lw eq v => valid' lw eq (valid lw eq v), probe'.trans probe⟩
 
-/-- The outcomes of one checked iteration: funded, it passes or faults;
-    underfunded, it starves or faults. -/
-structure Checked (ir : PackedIrProg) (sys : SyscallHandler) (P : IrOpView → Prop) (t : Tail)
-    (stop cost : Nat) (a : PackedIrState) : Prop where
-  funded : (cost : Int) ≤ a.vm.cu.toInt →
-    (∃ e, Pass ir sys P t cost a e ∧ (e.vm.pc = t.target ∨ e.vm.pc = stop)) ∨
-    (∃ n code vm, n < cost ∧ Stops ir sys P n a code vm)
-  starved : 0 ≤ a.vm.cu.toInt → a.vm.cu.toInt < cost →
-    Starves ir sys P t a ∨
-    (∃ (n : Nat) (code : ExitCode) (vm : VmState), (n : Int) < a.vm.cu.toInt ∧
-      Stops ir sys P n a code vm)
-
-theorem Chain.checked {ir : PackedIrProg} {k : SliceKind} {mem : Bool} {stop pc cost : Nat}
-    {t : Tail} (c : Chain ir k mem stop t pc cost) (inside : stop ≤ ir.numSlots)
-    (sys : SyscallHandler) {a : PackedIrState} (here : a.vm.pc = pc)
-    (hot : a.coldMidBlock = false) : Checked ir sys (Interior k mem) t stop cost a :=
-  ⟨c.run inside sys here hot, c.starve inside sys here hot⟩
-
-/-! ## The three emitted shapes -/
+/-! ## The emitted loop -/
 
 /-- **Unrolled superblock, guest side.** Past the four-trip threshold the
     run from the loop head is a batch of four copies. -/
 theorem unrollLoopSuperblock_guest {ir : PackedIrProg} {b : MachBlock} {kind : SliceKind}
     {child : Option MachBlock} {plan : Plan} (sel : select? ir b kind child = some plan)
-    (un : plan.unroll = true) (sys : SyscallHandler) {a : PackedIrState}
+    (sys : SyscallHandler) {a : PackedIrState}
     (here : a.vm.pc = b.startPc.toNat) (hot : a.coldMidBlock = false)
     (budget : (threshold b.blockMaxCu).toNat ≤ a.vm.cu.toInt) :
     Batch ir sys (Interior kind (guarded kind)) plan.first b.startPc.toNat b.endPc.toNat
       b.blockMaxCu.toNat copies.length a := by
-  obtain ⟨found, self, _, single⟩ := select_spec sel
+  obtain ⟨found, -, self, -⟩ := select_spec sel
   rw [(threshold_exact _ found.small).1] at budget
-  exact found.chain.batch found.inside sys (self (single un)) _ here hot budget
+  exact found.chain.batch found.inside sys self _ here hot budget
 
 /-- **Unrolled superblock.** `R i` relates the guest at the loop head to the
     host at the entry of copy `i`, after the threshold guard and before that
@@ -1184,7 +1123,7 @@ theorem unrollLoopSuperblock_guest {ir : PackedIrProg} {b : MachBlock} {kind : S
 theorem unrollLoopSuperblock_sound {σ : Type} {M : HostMachine σ} {ir : PackedIrProg}
     {b : MachBlock} {kind : SliceKind} {child : Option MachBlock} {plan : Plan}
     {sys : SyscallHandler} {a : PackedIrState}
-    (sel : select? ir b kind child = some plan) (un : plan.unroll = true)
+    (sel : select? ir b kind child = some plan)
     (here : a.vm.pc = b.startPc.toNat) (hot : a.coldMidBlock = false)
     (budget : (threshold b.blockMaxCu).toNat ≤ a.vm.cu.toInt)
     (R : Nat → PackedIrState → σ → Prop) (Q : PackedIrState → σ → Prop)
@@ -1223,7 +1162,7 @@ theorem unrollLoopSuperblock_sound {σ : Type} {M : HostMachine σ} {ir : Packed
       ∃ k t, StepN M k s t ∧ R (i+1) y t :=
     fun i x y _ s lt link fund r =>
       again i x y s lt link.2.1 link.2.2.1 fund link.2.2.2.1 link.2.2.2.2 r
-  cases unrollLoopSuperblock_guest sel un sys here hot budget with
+  cases unrollLoopSuperblock_guest sel sys here hot budget with
   | again e run =>
     obtain ⟨⟨k, t, steps, r⟩, _, _, _⟩ :=
       trips_sim small budget run (Nat.le_refl _) Taken.trip R one start
@@ -1256,45 +1195,10 @@ theorem unrollLoopSuperblock_sound {σ : Type} {M : HostMachine σ} {ir : Packed
       omega
     · rw [whole.run, stop.run]
 
-/-- **Checked iteration.** A selected self-loop entered through its debit:
-    the scalar remainder of an unrolled loop, and every iteration of a loop
-    that is not unrolled. -/
-theorem checkedLoopSuperblock_guest {ir : PackedIrProg} {b : MachBlock} {kind : SliceKind}
-    {child : Option MachBlock} {plan : Plan} (sel : select? ir b kind child = some plan)
-    (single : plan.second = none) (sys : SyscallHandler) {a : PackedIrState}
-    (here : a.vm.pc = b.startPc.toNat) (hot : a.coldMidBlock = false) :
-    plan.first.target = b.startPc.toNat ∧
-    Checked ir sys (Interior kind (guarded kind)) plan.first b.endPc.toNat b.blockMaxCu.toNat
-      a := by
-  obtain ⟨found, self, _, _⟩ := select_spec sel
-  exact ⟨self single, found.chain.checked found.inside sys here hot⟩
-
-/-- **Two-block loop.** The header is a checked iteration whose latch may
-    leave. Its fallthrough enters the private copy of the child, a second
-    checked iteration with the child's own charge whose latch returns to the
-    header. -/
-theorem pairLoopSuperblock_guest {ir : PackedIrProg} {b : MachBlock} {kind : SliceKind}
-    {child : Option MachBlock} {plan : Plan} {u : Tail}
-    (sel : select? ir b kind child = some plan) (pair : plan.second = some u)
-    (sys : SyscallHandler) {a : PackedIrState} (here : a.vm.pc = b.startPc.toNat)
-    (hot : a.coldMidBlock = false) :
-    ∃ c, Paired ir b kind child plan u c ∧
-      Checked ir sys (Interior kind (guarded kind)) plan.first b.endPc.toNat
-        b.blockMaxCu.toNat a ∧
-      ∀ m, Pass ir sys (Interior kind (guarded kind)) plan.first b.blockMaxCu.toNat a m →
-        m.vm.pc = b.endPc.toNat →
-        Checked ir sys (Interior kind false) u c.endPc.toNat c.blockMaxCu.toNat m := by
-  obtain ⟨found, _, second, _⟩ := select_spec sel
-  obtain ⟨c, paired⟩ := second u pair
-  exact ⟨c, paired, found.chain.checked found.inside sys here hot,
-    fun m pass at' => paired.chain.checked paired.inside sys at' pass.hot⟩
-
 #trjitt_verify_axioms Chain.batch
 #trjitt_verify_axioms Chain.windows
 #trjitt_verify_axioms unrollLoopSuperblock_guest
 #trjitt_verify_axioms unrollLoopSuperblock_sound
-#trjitt_verify_axioms checkedLoopSuperblock_guest
-#trjitt_verify_axioms pairLoopSuperblock_guest
 
 /-! ## The simulation hypotheses are satisfiable -/
 
@@ -1328,7 +1232,7 @@ theorem Pass.guest {ir : PackedIrProg} {sys : SyscallHandler} {P : IrOpView → 
     simulation hypothesis is discharged, so they are jointly satisfiable. -/
 theorem unrollLoopSuperblock_self {ir : PackedIrProg} {b : MachBlock} {kind : SliceKind}
     {child : Option MachBlock} {plan : Plan} {sys : SyscallHandler} {a : PackedIrState}
-    (sel : select? ir b kind child = some plan) (un : plan.unroll = true)
+    (sel : select? ir b kind child = some plan)
     (here : a.vm.pc = b.startPc.toNat) (hot : a.coldMidBlock = false)
     (budget : (threshold b.blockMaxCu).toNat ≤ a.vm.cu.toInt) :
     (∃ e k, StepN (guestMachine ir sys) k a e ∧ e.vm.pc = b.startPc.toNat ∧
@@ -1345,7 +1249,7 @@ theorem unrollLoopSuperblock_self {ir : PackedIrProg} {b : MachBlock} {kind : Sl
       vm.cu.toInt = a.vm.cu.toInt - ((j * b.blockMaxCu.toNat + m + 1 : Nat) : Int) ∧
       ∀ rest, packedSemantics.runState ir sys (j * b.blockMaxCu.toNat + (m + (rest + 1))) a =
         .halt code vm) := by
-  rcases unrollLoopSuperblock_sound (M := guestMachine ir sys) sel un here hot budget
+  rcases unrollLoopSuperblock_sound (M := guestMachine ir sys) sel here hot budget
       (fun _ x s => s = x) (fun e s => s = e)
       (fun code vm s => stepPackedIr ir sys s = .halt code vm ∧
         (code = .accessViolation ∨ code = .divByZeroOrOverflow))

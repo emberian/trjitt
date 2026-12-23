@@ -38,7 +38,16 @@ def builtinWrites (h : UInt32) : Option (List Part) :=
   else if h == SYS_SOL_TRY_FIND_PROGRAM_ADDRESS then some [.fixed 4 32, .fixed 5 1]
   else none
 
+/-- A call that prints its arguments looks at them. -/
+def builtinArgs (h : UInt32) : Nat :=
+  if h == SYS_ABORT || h == SYS_SOL_LOG_COMPUTE_UNITS || h == SYS_SOL_GET_STACK_HEIGHT then 0
+  else if h == SYS_SOL_LOG_PUBKEY || h == SYS_SOL_GET_RENT_SYSVAR || h == SYS_SOL_GET_CLOCK_SYSVAR then 1
+  else if h == SYS_SOL_LOG || h == SYS_SOL_LOG_DATA || h == SYS_SOL_SET_RETURN_DATA then 2
+  else if h == SYS_SOL_MEMCPY || h == SYS_SOL_MEMMOVE || h == SYS_SOL_MEMSET || h == SYS_SOL_SHA256 || h == SYS_SOL_GET_RETURN_DATA then 3
+  else if h == SYS_SOL_MEMCMP || h == SYS_SOL_GET_SYSVAR || h == SYS_SOL_CREATE_PROGRAM_ADDRESS then 4
+  else 5
+
 /-- What the runtime's built-in system calls read and write at most. -/
-def builtinSpec : CallSpec := ⟨builtinReads, builtinWrites⟩
+def builtinSpec : CallSpec := ⟨builtinReads, builtinWrites, builtinArgs⟩
 
 end Trjitt.Decompile.Kind

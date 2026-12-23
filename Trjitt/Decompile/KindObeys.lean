@@ -113,7 +113,10 @@ theorem none_within {v : UInt64} {x : Nat} (h : Within v ByteArray.empty.size x)
 /-! ## The calls -/
 
 variable {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false) (hA : (∀ x, ¬ S x) ∨ Apart a.mem ∧ Fits a.mem)
-  (h : Two S W o a b) (hr : ∀ r : Reg, 1 ≤ r.toNat → r.toNat ≤ 5 → b.getReg r = a.getReg r)
+  (h : Two S W o a b)
+
+/-- The argument registers that the call `x` looks at are the same. -/
+def ArgsAre (x : UInt32) (a b : VmState) : Prop := ∀ r : Reg, 1 ≤ r.toNat → r.toNat ≤ builtinArgs x → b.getReg r = a.getReg r
 
 /-- What a call of a table with `r2` entries at `r1` reads avoids `S`. -/
 def TableOut (S : Nat → Prop) (a : VmState) : Prop :=
@@ -148,8 +151,8 @@ theorem Two.typedSysvar (hr1 : b.getReg 1 = a.getReg 1) (hg : c.vm.enableStackFr
       omega
     rwa [this] at hx
 
-include hg h hr in
-theorem Two.getSysvar (hS : ∀ x, Within (a.getReg 1) 32 x → ¬ S x) (hW : ∀ x, Within (a.getReg 2) (a.getReg 4).toNat x → W x) :
+include hg h in
+theorem Two.getSysvar (hr : ArgsAre SYS_SOL_GET_SYSVAR a b) (hS : ∀ x, Within (a.getReg 1) 32 x → ¬ S x) (hW : ∀ x, Within (a.getReg 2) (a.getReg 4).toNat x → W x) :
     Step2 S W o (getSysvar c a) (getSysvar c b) := by
   unfold SvmSyscalls.getSysvar
   simp only [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide), hr 3 (by decide) (by decide), hr 4 (by decide) (by decide)]
@@ -175,10 +178,11 @@ theorem Two.getSysvar (hS : ∀ x, Within (a.getReg 1) 32 x → ¬ S x) (hW : �
     rw [ByteArray.size_extract] at hx
     omega
 
-include hg hA h hr in
-theorem Two.pdaInputs {k : UInt64} (hk : k.toNat * 16 < 2 ^ 64) (hT : TableOut S a) (hS : ∀ x, Within (a.getReg 3) 32 x → ¬ S x) : pdaInputs c b k = pdaInputs c a k := by
+include hg hA h in
+theorem Two.pdaInputs (h1 : b.getReg 1 = a.getReg 1) (h2 : b.getReg 2 = a.getReg 2) (h3 : b.getReg 3 = a.getReg 3) {k : UInt64} (hk : k.toNat * 16 < 2 ^ 64) (hT : TableOut S a)
+    (hS : ∀ x, Within (a.getReg 3) 32 x → ¬ S x) : pdaInputs c b k = pdaInputs c a k := by
   unfold SvmSyscalls.pdaInputs pdaRead
-  simp only [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide), hr 3 (by decide) (by decide), ← aligned_same h.rel.lay, ← read_two hg h.rel (a.getReg 3) 32 hS]
+  simp only [h1, h2, h3, ← aligned_same h.rel.lay, ← read_two hg h.rel (a.getReg 3) 32 hS]
   split
   · rfl
   split
@@ -189,11 +193,12 @@ theorem Two.pdaInputs {k : UInt64} (hk : k.toNat * 16 < 2 ^ 64) (hT : TableOut S
   · have ht := table_two hg hA (small hn hk) e1 hs hT.1 hT.2
     simp only [e1, e2, seeds_two hg h.rel ht _ 0 _ (Nat.le_of_eq (Nat.zero_add _))]
 
-include hg hA h hr in
-theorem Two.create (hT : TableOut S a) (hS : ∀ x, Within (a.getReg 3) 32 x → ¬ S x) (hW : ∀ m x, Within (a.getReg 4) (c.crypto.sha256 m).size x → W x) :
+include hg hA h in
+theorem Two.create (hr : ArgsAre SYS_SOL_CREATE_PROGRAM_ADDRESS a b)
+    (hT : TableOut S a) (hS : ∀ x, Within (a.getReg 3) 32 x → ¬ S x) (hW : ∀ m x, Within (a.getReg 4) (c.crypto.sha256 m).size x → W x) :
     Step2 S W o (handlePdaSyscall c SYS_SOL_CREATE_PROGRAM_ADDRESS a) (handlePdaSyscall c SYS_SOL_CREATE_PROGRAM_ADDRESS b) := by
   unfold handlePdaSyscall
-  rw [h.pdaInputs hg hA hr (by decide) hT hS, hr 4 (by decide) (by decide)]
+  rw [h.pdaInputs hg hA (hr 1 (by decide) (by decide)) (hr 2 (by decide) (by decide)) (hr 3 (by decide) (by decide)) (by decide) hT hS, hr 4 (by decide) (by decide)]
   refine .take (by decide) ?_
   split
   · exact h.stop (by decide)
@@ -212,12 +217,13 @@ theorem found_digest {cr : Crypto} {s p : ByteArray} : ∀ (n i k : Nat) (d : By
     · exact found_digest n _ _ _ h
     · cases h; exact ⟨_, rfl⟩
 
-include hg hA h hr in
-theorem Two.tryFind (hT : TableOut S a) (hS : ∀ x, Within (a.getReg 3) 32 x → ¬ S x) (hW : ∀ m x, Within (a.getReg 4) (c.crypto.sha256 m).size x → W x)
+include hg hA h in
+theorem Two.tryFind (hr : ArgsAre SYS_SOL_TRY_FIND_PROGRAM_ADDRESS a b)
+    (hT : TableOut S a) (hS : ∀ x, Within (a.getReg 3) 32 x → ¬ S x) (hW : ∀ m x, Within (a.getReg 4) (c.crypto.sha256 m).size x → W x)
     (hB : ∀ x, Within (a.getReg 5) 1 x → W x) :
     Step2 S W o (handlePdaSyscall c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS a) (handlePdaSyscall c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS b) := by
   unfold handlePdaSyscall
-  rw [h.pdaInputs hg hA hr (k := 15) (by decide) hT hS, hr 4 (by decide) (by decide), hr 5 (by decide) (by decide)]
+  rw [h.pdaInputs hg hA (hr 1 (by decide) (by decide)) (hr 2 (by decide) (by decide)) (hr 3 (by decide) (by decide)) (k := 15) (by decide) hT hS, hr 4 (by decide) (by decide), hr 5 (by decide) (by decide)]
   refine .skip (by decide) <| .take (by decide) ?_
   split
   · exact h.stop (by decide)
@@ -231,8 +237,8 @@ theorem Two.tryFind (hT : TableOut S a) (hS : ∀ x, Within (a.getReg 3) 32 x �
     · exact h'.stop (by decide)
     · exact h'.store (write_two hg h'.rel _ _) fun m n hs hw => (h'.setMem hs hw (hW _)).sysvarWrite hg _ _ _ hB
 
-include hg hA h hr in
-theorem Two.logData (hT : TableOut S a) : Step2 S W o (handleMainnetSyscall c SYS_SOL_LOG_DATA a) (handleMainnetSyscall c SYS_SOL_LOG_DATA b) := by
+include hg hA h in
+theorem Two.logData (hr : ArgsAre SYS_SOL_LOG_DATA a b) (hT : TableOut S a) : Step2 S W o (handleMainnetSyscall c SYS_SOL_LOG_DATA a) (handleMainnetSyscall c SYS_SOL_LOG_DATA b) := by
   unfold handleMainnetSyscall
   dsimp only
   rw [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide)]
@@ -271,8 +277,8 @@ theorem Two.feed (hg : c.vm.enableStackFrameGaps = false) {d e : ByteArray} {i n
         · simp only [g1, g2, update_two (hs.same (ht.out j (by omega)))]
           exact Two.feed hg ht k (j + 1) (h.units u) (by omega) _
 
-include hg hA h hr in
-theorem Two.sha (hT : TableOut S a) (hW : ∀ x, Within (a.getReg 3) 32 x → W x) :
+include hg hA h in
+theorem Two.sha (hr : ArgsAre SYS_SOL_SHA256 a b) (hT : TableOut S a) (hW : ∀ x, Within (a.getReg 3) 32 x → W x) :
     Step2 S W o (handleMainnetSyscall c SYS_SOL_SHA256 a) (handleMainnetSyscall c SYS_SOL_SHA256 b) := by
   unfold handleMainnetSyscall
   dsimp only
@@ -292,8 +298,8 @@ theorem Two.sha (hT : TableOut S a) (hW : ∀ x, Within (a.getReg 3) 32 x → W 
     generalize sha256Final s = d at hz ⊢
     exact (h.units v).finish (write_two hg h.rel (a.getReg 3) d) (fun x hx => hW x (by rwa [hz] at hx)) 0
 
-include hg h hr in
-theorem Two.getReturn (hW : ∀ x, Within (a.getReg 1) (a.getReg 2).toNat x ∨ Within (a.getReg 3) 32 x → W x) :
+include hg h in
+theorem Two.getReturn (hr : ArgsAre SYS_SOL_GET_RETURN_DATA a b) (hW : ∀ x, Within (a.getReg 1) (a.getReg 2).toNat x ∨ Within (a.getReg 3) 32 x → W x) :
     Step2 S W o (handleMainnetSyscall c SYS_SOL_GET_RETURN_DATA a) (handleMainnetSyscall c SYS_SOL_GET_RETURN_DATA b) := by
   unfold handleMainnetSyscall
   dsimp only
@@ -326,8 +332,9 @@ theorem Two.getReturn (hW : ∀ x, Within (a.getReg 1) (a.getReg 2).toNat x ∨ 
       rwa [show a.returnProgramId.size = 32 by simpa using hz] at hx
     · exact hx
 
-include hg hA h hr in
-theorem Two.mainnet (hash : UInt32) (hS : ∀ x, S x → ¬ InParts a.regs a.mem (builtinReads hash) x) (hW : ∀ x, InParts a.regs a.mem (builtinWrites hash) x → W x)
+include hg hA h in
+theorem Two.mainnet (hash : UInt32) (hr : ArgsAre hash a b) (hS : ∀ x, S x → ¬ InParts a.regs a.mem (builtinReads hash) x)
+    (hW : ∀ x, InParts a.regs a.mem (builtinWrites hash) x → W x)
     (hD : hash = SYS_SOL_CREATE_PROGRAM_ADDRESS ∨ hash = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS → ∀ m x, Within (a.getReg 4) (c.crypto.sha256 m).size x → W x) :
     Step2 S W o (handleMainnetSyscall c hash a) (handleMainnetSyscall c hash b) := by
   by_cases e : hash = SYS_SOL_LOG_DATA
@@ -342,15 +349,19 @@ theorem Two.mainnet (hash : UInt32) (hS : ∀ x, S x → ¬ InParts a.regs a.mem
     exact h.getReturn hg hr fun x hx => hx.elim (fun hx => hW x ⟨.upTo 1 2, by decide, hx⟩) fun hx => hW x ⟨.fixed 3 32, by decide, hx⟩
   unfold handleMainnetSyscall
   dsimp only
-  rw [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide), hr 3 (by decide) (by decide)]
-  refine Step2.ite (fun _ => h.charge _ fun u h' => ?_) fun _ => ?_
-  · slice hg h h' (a.getReg 1) 32 with d e i hd hs
+  refine Step2.ite (fun g => ?_) fun _ => ?_
+  · have g : hash = SYS_SOL_LOG_PUBKEY := by simpa using g
+    subst g
+    rw [hr 1 (by decide) (by decide)]
+    refine h.charge _ fun u h' => ?_
+    slice hg h h' (a.getReg 1) 32 with d e i hd hs
     exact h'.ret 0
   refine Step2.ite (fun g => absurd (by simpa using g) ‹¬ hash = SYS_SOL_LOG_DATA›) fun _ => ?_
   refine Step2.ite (fun _ => h.charge _ fun u h' => h'.ret _) fun _ => ?_
   refine Step2.ite (fun g => ?_) fun _ => ?_
   · have g : hash = SYS_SOL_SET_RETURN_DATA := by simpa using g
     subst g
+    rw [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide)]
     refine h.charge _ fun u h' => Step2.ite (fun _ => h'.stop (by decide)) fun _ => ?_
     simp only [← read_two hg h.rel (a.getReg 1) (a.getReg 2) fun x hx hs => hS x hs ⟨.upTo 1 2, by decide, hx⟩]
     cases readGuestSlice c.vm a.mem (a.getReg 1) (a.getReg 2) with
@@ -383,21 +394,26 @@ theorem Two.mainnet (hash : UInt32) (hS : ∀ x, S x → ¬ InParts a.regs a.mem
     simp only [beq_iff_eq, *, ite_false]
     exact h.stop (by decide)
 
-include hg hA h hr in
+include hg hA h in
 /-- **Every built-in system call keeps two such states in step.** -/
-theorem Two.builtin (hash : UInt32) (hS : ∀ x, S x → ¬ InParts a.regs a.mem (builtinReads hash) x) (hW : ∀ x, InParts a.regs a.mem (builtinWrites hash) x → W x)
+theorem Two.builtin (hash : UInt32) (hr : ArgsAre hash a b) (hS : ∀ x, S x → ¬ InParts a.regs a.mem (builtinReads hash) x)
+    (hW : ∀ x, InParts a.regs a.mem (builtinWrites hash) x → W x)
     (hD : hash = SYS_SOL_CREATE_PROGRAM_ADDRESS ∨ hash = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS → ∀ m x, Within (a.getReg 4) (c.crypto.sha256 m).size x → W x) :
     Step2 S W o (solanaBuiltinSyscallHandler c hash a) (solanaBuiltinSyscallHandler c hash b) := by
   unfold solanaBuiltinSyscallHandler
   dsimp only
-  rw [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide), hr 3 (by decide) (by decide), hr 4 (by decide) (by decide)]
   refine Step2.ite (fun _ => h.stop (by decide)) fun _ => ?_
-  refine Step2.ite (fun _ => h.charge _ fun u h' => ?_) fun _ => ?_
-  · slice hg h h' (a.getReg 1) (a.getReg 2) with d e i hd hs
+  refine Step2.ite (fun g => ?_) fun _ => ?_
+  · have g : hash = SYS_SOL_PANIC := by simpa using g
+    subst g
+    rw [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide)]
+    refine h.charge _ fun u h' => ?_
+    slice hg h h' (a.getReg 1) (a.getReg 2) with d e i hd hs
     exact h'.stop (by decide)
   refine Step2.ite (fun g => ?_) fun _ => ?_
   · have g : hash = SYS_SOL_LOG := by simpa using g
     subst g
+    rw [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide)]
     refine h.charge _ fun u h' => ?_
     slice hg h h' (a.getReg 1) (a.getReg 2) with d e i hd hs
     rw [Sym.utf8_congr (hs.same fun x hx hs => hS x hs ⟨.upTo 1 2, by decide, hx⟩)]
@@ -406,6 +422,7 @@ theorem Two.builtin (hash : UInt32) (hS : ∀ x, S x → ¬ InParts a.regs a.mem
   refine Step2.ite (fun g => ?_) fun _ => ?_
   · have g : hash = SYS_SOL_MEMCPY := by simpa using g
     subst g
+    rw [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide), hr 3 (by decide) (by decide)]
     refine h.charge _ fun u h' => Step2.ite (fun _ => h'.stop (by decide)) fun _ => ?_
     slice hg h h' (a.getReg 2) (a.getReg 3) with d e i hd hs
     exact h'.finish (blit_two hg h.rel _ _ hs.fitB hs.fitC (hs.same fun x hx hs => hS x hs ⟨.upTo 2 3, by decide, hx⟩))
@@ -413,6 +430,7 @@ theorem Two.builtin (hash : UInt32) (hS : ∀ x, S x → ¬ InParts a.regs a.mem
   refine Step2.ite (fun g => ?_) fun _ => ?_
   · have g : hash = SYS_SOL_MEMMOVE := by simpa using g
     subst g
+    rw [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide), hr 3 (by decide) (by decide)]
     refine h.charge _ fun u h' => ?_
     slice hg h h' (a.getReg 2) (a.getReg 3) with d e i hd hs
     exact h'.finish (blit_two hg h.rel _ _ hs.fitB hs.fitC (hs.same fun x hx hs => hS x hs ⟨.upTo 2 3, by decide, hx⟩))
@@ -420,10 +438,12 @@ theorem Two.builtin (hash : UInt32) (hS : ∀ x, S x → ¬ InParts a.regs a.mem
   refine Step2.ite (fun g => ?_) fun _ => ?_
   · have g : hash = SYS_SOL_MEMSET := by simpa using g
     subst g
+    rw [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide), hr 3 (by decide) (by decide)]
     exact h.charge _ fun u h' => h'.finish (fill_two hg h.rel _ _ _) (fun x hx => hW x ⟨.upTo 1 3, by decide, hx⟩) 0
-  refine Step2.ite (fun g => ?_) fun _ => h.mainnet hg hA hr hash hS hW hD
+  refine Step2.ite (fun g => ?_) fun _ => h.mainnet hg hA hash hr hS hW hD
   have g : hash = SYS_SOL_MEMCMP := by simpa using g
   subst g
+  rw [hr 1 (by decide) (by decide), hr 2 (by decide) (by decide), hr 3 (by decide) (by decide), hr 4 (by decide) (by decide)]
   refine h.charge _ fun u h' => ?_
   slice hg h h' (a.getReg 1) (a.getReg 3) with d e i hd hs
   slice hg h h' (a.getReg 2) (a.getReg 3) with d' e' i' hd' hs'
@@ -437,7 +457,11 @@ end
 
 /-! ## The promise -/
 
-theorem obeys_of {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false) {C : CallSpec} (hR : C.reads = builtinReads)
+theorem le5 (h : UInt32) : builtinArgs h ≤ 5 := by
+  unfold builtinArgs; repeat' split
+  all_goals decide
+
+theorem obeys_of {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false) {C : CallSpec} (hR : C.reads = builtinReads) (hN : C.args = builtinArgs)
     (hW : ∀ h regs m x, InParts regs m (builtinWrites h) x → InParts regs m (C.writes h) x)
     (hD : ∀ h, h = SYS_SOL_CREATE_PROGRAM_ADDRESS ∨ h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS →
       ∀ regs m d x, Within regs[4]! (c.crypto.sha256 d).size x → InParts regs m (C.writes h) x) :
@@ -445,14 +469,15 @@ theorem obeys_of {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false) {C : 
   have alone : ∀ h (p : VmState), p.regs.size = 11 → Step2 (fun _ => False) (InParts p.regs p.mem (C.writes h)) p (solanaBuiltinSyscallHandler c h p)
     (solanaBuiltinSyscallHandler c h p) :=
     fun h p hp => Two.builtin hg (.inl fun _ => id) ⟨.refl _ _, .refl _ _, rfl, rfl, rfl, hp, hp,
-      fun _ _ _ => rfl, rfl, rfl⟩ (fun _ _ _ => rfl) h (fun _ => False.elim) (hW h _ _)
+      fun _ _ _ => rfl, rfl, rfl⟩ h (fun _ _ _ => rfl) (fun _ => False.elim) (hW h _ _)
       fun g => hD h g _ _
   constructor
   case same =>
     intro h p q q' S hp hq hr hc _ hd hi hA hF hM hS e
     rw [hR] at hS
+    rw [hN] at hr
     have k := Two.builtin (S := S) (W := InParts p.regs p.mem (C.writes h)) (o := p) (a := p) (b := q) hg (.inr ⟨hA, hF⟩)
-      ⟨hM, .refl _ _, hc, hd, hi, hp, hq, fun _ _ _ => rfl, rfl, rfl⟩ (fun r h1 h2 => (hr _ h1 h2).symm) h hS (hW h _ _) fun g => hD h g _ _
+      ⟨hM, .refl _ _, hc, hd, hi, hp, hq, fun _ _ _ => rfl, rfl, rfl⟩ h (fun r h1 h2 => (hr _ h1 (Nat.le_trans h2 (le5 h)) h2).symm) hS (hW h _ _) fun g => hD h g _ _
     rw [e] at k
     cases e' : solanaBuiltinSyscallHandler c h p with
     | halt _ _ => rw [e'] at k; exact k.elim
@@ -476,7 +501,7 @@ theorem obeys_of {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false) {C : 
 /-- **The runtime's system calls read and write no more than `builtinSpec` says**, where digests have at most 32 bytes. -/
 theorem builtin_obeys (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false) (hd : ∀ m, (c.crypto.sha256 m).size ≤ 32) :
     Obeys (solanaBuiltinSyscallHandler c) builtinSpec := by
-  refine obeys_of hg rfl (fun _ _ _ _ => id) fun h g regs m d x hx => ?_
+  refine obeys_of hg rfl rfl (fun _ _ _ _ => id) fun h g regs m d x hx => ?_
   have hx : (Part.fixed 4 32).has regs m x := ⟨hx.1, Nat.lt_of_lt_of_le hx.2 (Nat.add_le_add_left (hd d) _)⟩
   rcases g with rfl | rfl <;> exact ⟨.fixed 4 32, by decide, hx⟩
 

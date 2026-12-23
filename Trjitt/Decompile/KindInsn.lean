@@ -113,7 +113,7 @@ theorem store_follow (hn : ρ.size = σ.n) {nx : Nat} {w : MemWidth} {a b : Opti
     (hi : ∀ p, 0 < p.cu → p.pc = σ.pc → (∀ q, p.mem.store w (x p) (y p) = some q → stepInsn P sys p = .cont { p with mem := q, cu := p.cu - 1, pc := nx }) ∧
       (p.mem.store w (x p) (y p) = none → ∃ c q, stepInsn P sys p = .halt c q ∧ c ≠ .ok ∧ q.mem = p.mem)) :
     Good P sys L σ t ρ m (.one (σ'.next nx) t') := by
-  obtain ⟨a', b', rfl, rfl, h⟩ := stepStore_sound (ver := P.version) (ρ := ρ) (m := m) hs
+  obtain ⟨a', rfl, h⟩ := stepStore_sound (ver := P.version) (ρ := ρ) (m := m) hs
   rcases h with ⟨h1, h2⟩ | ⟨m', h1, h2, h3, h5⟩
   · refine .inl ⟨h1, fun p hc hr => ?_⟩
     obtain ⟨ha, hb⟩ := hxy p hr
@@ -497,6 +497,10 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
     dsimp only at hs
     split at hs
     · rename_i hd
+      have lost : ∀ t, Good P sys L σ t ρ m (.one ((σ.set d none).next (σ.pc + (Insn.endian e d).slots)) t) := fun t => by
+        refine plain_follow (σ' := σ.set d none) hn rfl fun p hc hr => ⟨p.setReg d (evalEndian e (p.getReg d)), rfl, ?_, hr.setReg (by omega) (fun _ h => nomatch h)⟩
+        unfold stepInsn
+        rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]; rfl
       split at hs
       · rename_i c hreg
         cases hs
@@ -517,8 +521,8 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
           unfold stepInsn
           rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
           rw [← h2]; rfl
-        · cases hs
-      · cases hs
+        · cases hs; exact lost _
+      · cases hs; exact lost _
     · cases hs
   | lddw d c =>
     dsimp only at hs

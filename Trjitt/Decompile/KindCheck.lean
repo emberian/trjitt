@@ -150,6 +150,14 @@ operations take their operands in either order. -/
 def sameAlu (ver : Version) (op : AluOp) (imm : Bool) (a b : Vl) (imm' : Bool) (a' b' : Vl) : Bool :=
   (imm == imm' && a == a' && b == b') || (ver == .v0 && op != .uhmul && ((a == a' && b == b') || (commutes op && a == b' && b == a')))
 
+/-- An operation that can not fail. -/
+def calm : AluOp → Bool
+  | .add | .sub | .mul | .or | .and | .lsh | .rsh | .neg | .xor | .mov | .arsh => true
+  | _ => false
+
+/-- The graph has no operation for this one: its result is not known. -/
+def KSt.lose (σ : KSt) (op : AluOp) (d : Reg) (t : GTree) : Option (KSt × GTree) := if calm op then some (σ.set d none, t) else none
+
 /-- An operation of two operands, and the rest of the tree. -/
 def stepAlu (ver : Version) (σ : KSt) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b : Option Vl) (t : GTree) : Option (KSt × GTree) :=
   match a, b with
@@ -158,9 +166,9 @@ def stepAlu (ver : Version) (σ : KSt) (w32 imm : Bool) (op : AluOp) (d : Reg) (
     | some x => some (σ.set d (some x), t)
     | none =>
       match t with
-      | .op (.alu w32' imm' op' a' b') t => if w32 = w32' ∧ op = op' ∧ sameAlu ver op imm a b imm' a' b' = true then some (σ.def d, t) else none
-      | _ => none
-  | _, _ => none
+      | .op (.alu w32' imm' op' a' b') t' => if w32 = w32' ∧ op = op' ∧ sameAlu ver op imm a b imm' a' b' = true then some (σ.def d, t') else σ.lose op d t
+      | _ => σ.lose op d t
+  | _, _ => σ.lose op d t
 
 /-- A word that nothing has written yet. -/
 def KSt.blank (L : Lims) (σ : KSt) (a : Vl) (w : MemWidth) : Bool :=
@@ -206,7 +214,9 @@ def stepLoad (L : Lims) (σ : KSt) (w : MemWidth) (d : Reg) (a : Option Vl) (t :
     | none =>
       if σ.blank L a w then some (σ.set d (some (.k 0)), t) else
       let part := match σ.around a w with
-        | some (x, n, i) => stepPart σ w d x n i t
+        | some (x, n, i) => match stepPart σ w d x n i t with
+          | some q => some q
+          | none => some (σ.set d none, t)
         | none => none
       match t with
       | .op (.load w' a') t =>
@@ -244,15 +254,16 @@ def KSt.cutZero (σ : KSt) (w : MemWidth) (a : Vl) : List (Nat × Nat) :=
   | none => []
 
 /-- What is known after a store. -/
-def KSt.put (σ : KSt) (w : MemWidth) (a x : Vl) : KSt := { σ with cells := σ.stored a w x ++ (σ.kill a w).cells, zero := σ.cutZero w a }
+def KSt.put (σ : KSt) (w : MemWidth) (a : Vl) (x : Option Vl) : KSt :=
+  { σ with cells := (match x with | some x => σ.stored a w x | none => []) ++ (σ.kill a w).cells, zero := σ.cutZero w a }
 
 def stepStore (L : Lims) (σ : KSt) (w : MemWidth) (a x : Option Vl) (t : GTree) : Option (KSt × GTree) :=
-  match a, x with
-  | some a, some x =>
+  match a with
+  | some a =>
     match t with
-    | .op (.store w' a' x') t' => if w = w' ∧ a = a' ∧ x = x' then some (σ.put w a x, t') else dropStore L (σ.put w a x) w a t
+    | .op (.store w' a' x') t' => if w = w' ∧ a = a' ∧ x = some x' then some (σ.put w a x, t') else dropStore L (σ.put w a x) w a t
     | _ => dropStore L (σ.put w a x) w a t
-  | _, _ => none
+  | none => none
 
 def pushFrame (σ : KSt) (ret : Nat) (bump : UInt64) : Option KSt :=
   match σ.reg 10 with
@@ -317,8 +328,8 @@ def kstep (P : VerifiedProgram) (L : Lims) (σ : KSt) (t : GTree) : Option Next 
       if d.toNat < 10 then
         match σ.reg d, t with
         | some (.k c), t => go (some (σ.set d (some (.k (evalEndian e c))), t))
-        | some a, .op (.endian e' a') t => if e = e' ∧ a = a' then go (some (σ.def d, t)) else none
-        | _, _ => none
+        | some a, .op (.endian e' a') t' => if e = e' ∧ a = a' then go (some (σ.def d, t')) else go (some (σ.set d none, t))
+        | _, t => go (some (σ.set d none, t))
       else none
     | .lddw d c => if d.toNat < 10 then go (some (σ.set d (some (.k c)), t)) else none
     | .ldx w d s off => if d.toNat < 10 then go (stepLoad L σ w d ((σ.reg s).map (·.plus (offV off))) t) else none
@@ -398,10 +409,11 @@ inductive Part where
   | slices (r cnt : Reg)
   deriving DecidableEq, Repr
 
-/-- What each system call reads and writes at most. `none`: anything. -/
+/-- What each system call reads and writes at most (`none`: anything), and how many of `r1` to `r5` it looks at. -/
 structure CallSpec where
   reads : UInt32 → Option (List Part)
   writes : UInt32 → Option (List Part)
+  args : UInt32 → Nat
 
 /-- An address and at most how many bytes, where they are known. -/
 def KSt.range (σ : KSt) (a n : Option Vl) : Option (Vl × Nat) :=
@@ -457,7 +469,7 @@ def callOk (P : VerifiedProgram) (C : CallSpec) (A : Array KSt) (σ : KSt) (t : 
   match t with
   | .call h regs u j args =>
     decide (σ.pc < P.numSlots) && decide (P.insns[σ.pc]! = some (.callSyscall h)) && regs.size == 5 &&
-      (List.range 5).all (fun i => σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && some u == σ.units.map (·.plus (0 - 1)) && σ.readable (C.reads h) &&
+      (List.range 5).all (fun i => decide (C.args h ≤ i) || σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && some u == σ.units.map (·.plus (0 - 1)) && σ.readable (C.reads h) &&
       match A[j]? with
       | some τ => entails (σ.after C h) τ args
       | none => false

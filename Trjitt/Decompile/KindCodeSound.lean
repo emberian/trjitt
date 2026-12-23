@@ -47,9 +47,8 @@ theorem Walk.lost {t : GTree} {ρ : Vals} {m : GuestMem} {q : VmState} {N : Nat}
 theorem idle_sound {o : GOp} (h : idle L o = true) {ρ : Vals} {m : GuestMem} (hW : World L m) (ver : Version) : ∃ v, gop ver ρ m o = some (ρ.push v, m) := by
   cases o with
   | alu w32 imm op a b =>
-    simp only [gop]
-    cases op <;> simp only [idle, Bool.false_eq_true] at h <;> cases w32 <;> simp only [aluV, evalAlu64, evalAlu32, Bool.false_eq_true, ↓reduceIte, Option.map_some] <;>
-      first | exact ⟨_, rfl⟩ | (split <;> exact ⟨_, rfl⟩)
+    obtain ⟨v, hv⟩ := calm_sound h ver w32 imm (a.ev ρ) (b.ev ρ)
+    exact ⟨v, by simp only [gop, hv, Option.map_some]⟩
   | endian e a => exact ⟨_, rfl⟩
   | load w a =>
     cases a with

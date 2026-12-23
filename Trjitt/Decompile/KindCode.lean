@@ -68,9 +68,7 @@ def missAt (Q : VerifiedProgram) (pc : Nat) : Bool :=
 
 /-- An operation whose value nobody needs need not be done, if it cannot fail. -/
 def idle (L : Lims) : GOp → Bool
-  | .alu _ _ op _ _ => match op with
-    | .add | .sub | .mul | .or | .and | .lsh | .rsh | .neg | .xor | .mov | .arsh => true
-    | _ => false
+  | .alu _ _ op _ _ => calm op
   | .endian .. => true
   | .load w (.k c) => L.own c.toNat w.bytes.toNat
   | _ => false
@@ -189,10 +187,10 @@ def QSt.after (Y : Lay) (s : QSt) (C : CallSpec) (h : UInt32) : QSt :=
   let τ := s.st.spoil0 τ (.k Y.units, 8)
   { s with st := { τ.set 0 (some (.v s.st.n 0)) with pc := s.st.pc + 1, units := none, n := s.st.n + 2, cells := ⟨.k Y.units, .b8, .v (s.st.n + 1) 0⟩ :: τ.cells } }
 
-/-- The part is given by the arguments of the call. -/
-def Part.args : Part → Bool
-  | .fixed r _ => 1 ≤ r.toNat && r.toNat ≤ 5
-  | .upTo r l | .table r l | .slices r l => 1 ≤ r.toNat && r.toNat ≤ 5 && 1 ≤ l.toNat && l.toNat ≤ 5
+/-- The part is given by the first `n` arguments of the call. -/
+def Part.args (n : Nat) : Part → Bool
+  | .fixed r _ => 1 ≤ r.toNat && r.toNat ≤ 5 && r.toNat ≤ n
+  | .upTo r l | .table r l | .slices r l => 1 ≤ r.toNat && r.toNat ≤ 5 && r.toNat ≤ n && 1 ≤ l.toNat && l.toNat ≤ 5 && l.toNat ≤ n
 
 /-- A table does not go past the last address. -/
 def KSt.short (σ : KSt) : Part → Bool
@@ -209,9 +207,9 @@ def qcall (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (A : Array Q
   | .call h regs u j args =>
     let σ := s.st
     decide (σ.pc < Q.numSlots) && decide (Q.insns[σ.pc]! = some (.callSyscall h)) && regs.size == 5 &&
-      (List.range 5).all (fun i => σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && σ.find (.k Y.units) .b8 == some u &&
+      (List.range 5).all (fun i => decide (C.args h ≤ i) || σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && σ.find (.k Y.units) .b8 == some u &&
       σ.stale.any (fun r => decide (r.1 ≤ Y.units.toNat ∧ Y.units.toNat + 8 ≤ r.2)) && s.clear Y (.k Y.units) 8 && σ.readable (C.reads h) &&
-      (match C.reads h with | some ps => ps.all fun q => q.args && σ.short q | none => false) &&
+      (match C.reads h with | some ps => ps.all fun q => q.args (C.args h) && σ.short q | none => false) &&
       (match C.writes h with
         | some ps => ps.all fun q => match σ.part q with
           | some l => l.all fun r => s.may L Y r.1 r.2

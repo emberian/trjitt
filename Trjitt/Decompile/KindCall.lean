@@ -6,7 +6,7 @@ import Trjitt.Decompile.KindInsn
 # Arriving at a node, and system calls
 
 `entails_sound`: where the state is what the certificate says of a node, in the arguments, it is so in the node's parameters.
-`Obeys`: what a host promises of its system calls: an answer depends on `r1` to `r5`, the units, the return data and the memory the
+`Obeys`: what a host promises of its system calls: an answer depends on the arguments, the units, the return data and the memory the
 call reads, and only `r0`, the units, the return data and the memory it writes change. `call_step`: then a call of the program and the
 call that ends a tree give the same.
 -/
@@ -170,7 +170,7 @@ def InParts (regs : Array UInt64) (m : GuestMem) : Option (List Part) → Nat �
 
 /-- **The host's promise.** `p` is the program at the call, `q` what the graph shows the handler, on a memory that differs in `S`. -/
 structure Obeys (sys : SyscallHandler) (C : CallSpec) : Prop where
-  same : ∀ h (p q q' : VmState) (S : Nat → Prop), p.regs.size = 11 → q.regs.size = 11 → (∀ i, 1 ≤ i → i ≤ 5 → p.regs[i]! = q.regs[i]!) → p.cu = q.cu → 0 ≤ p.cu.toInt →
+  same : ∀ h (p q q' : VmState) (S : Nat → Prop), p.regs.size = 11 → q.regs.size = 11 → (∀ i, 1 ≤ i → i ≤ 5 → i ≤ C.args h → p.regs[i]! = q.regs[i]!) → p.cu = q.cu → 0 ≤ p.cu.toInt →
     p.returnData = q.returnData → p.returnProgramId = q.returnProgramId → Apart p.mem → Fits p.mem → MemRel S p.mem q.mem → (∀ a, S a → ¬ InParts p.regs p.mem (C.reads h) a) →
     sys h q = .cont q' → ∃ p', sys h p = .cont p' ∧ p'.regs.size = 11 ∧ p'.regs[0]! = q'.regs[0]! ∧ (∀ i, 0 < i → i < 11 → p'.regs[i]! = p.regs[i]!) ∧
       p'.cu = q'.cu ∧ p'.pc = p.pc ∧ p'.frames = p.frames ∧ p'.returnData = q'.returnData ∧ p'.returnProgramId = q'.returnProgramId ∧
@@ -450,23 +450,24 @@ theorem call_step {C : CallSpec} (hC : Obeys sys C) {A : Array KSt} (hA : ∀ (j
       rw [eq_comm, Option.map_eq_some_iff] at h5
       obtain ⟨v, hv, rfl⟩ := h5
       rw [Vl.ev_plus, ← cu_step (hr.units v hv).2]; simp
-    have hregs : ∀ i, 1 ≤ i → i ≤ 5 → p.regs[i]! = (seen (regs.map (·.ev ρ)) (u.ev ρ) m p.returnData p.returnProgramId).regs[i]! := by
-      have key : ∀ i, i < 5 → p.regs[i + 1]! = (regs.map (·.ev ρ)).getD i 0 := by
-        intro i hi
+    have hregs : ∀ i, 1 ≤ i → i ≤ 5 → i ≤ C.args h → p.regs[i]! = (seen (regs.map (·.ev ρ)) (u.ev ρ) m p.returnData p.returnProgramId).regs[i]! := by
+      have key : ∀ i, i < 5 → i + 1 ≤ C.args h → p.regs[i + 1]! = (regs.map (·.ev ρ)).getD i 0 := by
+        intro i hi ha
         rw [List.all_eq_true] at h4
         have g := h4 i (List.mem_range.mpr hi)
-        rw [beq_iff_eq] at g
+        rw [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at g
+        have g := g.resolve_left (by omega)
         have := (hr.regs (i + 1) (by omega) _ g).2
         rw [this]
         simp [Array.getD_eq_getD_getElem?, h3, hi]
-      intro i g1 g2
-      match i, g1, g2 with
-      | 1, _, _ => exact key 0 (by omega)
-      | 2, _, _ => exact key 1 (by omega)
-      | 3, _, _ => exact key 2 (by omega)
-      | 4, _, _ => exact key 3 (by omega)
-      | 5, _, _ => exact key 4 (by omega)
-      | n + 6, _, g => omega
+      intro i g1 g2 g3
+      match i, g1, g2, g3 with
+      | 1, _, _, g => exact key 0 (by omega) g
+      | 2, _, _, g => exact key 1 (by omega) g
+      | 3, _, _, g => exact key 2 (by omega) g
+      | 4, _, _, g => exact key 3 (by omega) g
+      | 5, _, _, g => exact key 4 (by omega) g
+      | n + 6, _, g, _ => omega
     obtain ⟨p', a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11⟩ := hC.same h { p with cu := p.cu - 1, pc := σ.pc + 1 } _ z (InStale σ.stale) hr.psz rfl hregs hu.symm hcu0 rfl rfl hr.world.apart hr.world.fits hr.mem
       (readable_sound hr h6) hz
     have hk := after_rel (h := h) (C := C) hr a2 a4 a6 a7 a10 a11

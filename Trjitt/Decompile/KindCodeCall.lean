@@ -21,7 +21,7 @@ theorem MemRel.symm {S : Nat → Prop} {p g : GuestMem} (h : MemRel S p g) : Mem
     exact (h.byte ix i hi hn).symm⟩
 
 /-- What a call reads is the same in two memories that differ elsewhere. -/
-theorem parts_back {S : Nat → Prop} {a b : GuestMem} {r r' : Array UInt64} (hm : MemRel S a b) (hr : ∀ i, 1 ≤ i → i ≤ 5 → r[i]! = r'[i]!) {ps : List Part} (hp : ps.all Part.args = true)
+theorem parts_back {S : Nat → Prop} {a b : GuestMem} {r r' : Array UInt64} {n : Nat} (hm : MemRel S a b) (hr : ∀ i, 1 ≤ i → i ≤ 5 → i ≤ n → r[i]! = r'[i]!) {ps : List Part} (hp : ps.all (Part.args n) = true)
     (hN : ∀ i l, Part.slices i l ∈ ps → r[i.toNat]!.toNat + 16 * r[l.toNat]!.toNat ≤ 2 ^ 64)
     (hS : ∀ x, S x → ¬ InParts r a (WithTables (some ps)) x) : ∀ x, S x → ¬ InParts r' b (some ps) x := by
   intro x hx ⟨q, hq, hh⟩
@@ -32,22 +32,22 @@ theorem parts_back {S : Nat → Prop} {a b : GuestMem} {r r' : Array UInt64} (hm
   | fixed i n =>
     simp only [Part.args, Bool.and_eq_true, decide_eq_true_eq] at ha
     simp only [Part.has] at hh ⊢
-    rw [hr _ ha.1 ha.2]; exact hh
+    rw [hr _ ha.1.1 ha.1.2 ha.2]; exact hh
   | upTo i l =>
     simp only [Part.args, Bool.and_eq_true, decide_eq_true_eq] at ha
     simp only [Part.has] at hh ⊢
-    rw [hr _ ha.1.1.1 ha.1.1.2, hr _ ha.1.2 ha.2]; exact hh
+    rw [hr _ ha.1.1.1.1.1 ha.1.1.1.1.2 ha.1.1.1.2, hr _ ha.1.1.2 ha.1.2 ha.2]; exact hh
   | table i l =>
     simp only [Part.args, Bool.and_eq_true, decide_eq_true_eq] at ha
     simp only [Part.has] at hh ⊢
-    rw [hr _ ha.1.1.1 ha.1.1.2, hr _ ha.1.2 ha.2]; exact hh
+    rw [hr _ ha.1.1.1.1.1 ha.1.1.1.1.2 ha.1.1.1.2, hr _ ha.1.1.2 ha.1.2 ha.2]; exact hh
   | slices i l =>
     simp only [Part.args, Bool.and_eq_true, decide_eq_true_eq] at ha
     simp only [Part.has] at hh ⊢
-    rw [hr _ ha.1.1.1 ha.1.1.2, hr _ ha.1.2 ha.2]
+    rw [hr _ ha.1.1.1.1.1 ha.1.1.1.1.2 ha.1.1.1.2, hr _ ha.1.1.2 ha.1.2 ha.2]
     obtain ⟨j, p, n, hj, e1, e2, e3⟩ := hh
     have hn := hN i l hq
-    rw [hr _ ha.1.1.1 ha.1.1.2, hr _ ha.1.2 ha.2] at hn
+    rw [hr _ ha.1.1.1.1.1 ha.1.1.1.1.2 ha.1.1.1.2, hr _ ha.1.1.2 ha.1.2 ha.2] at hn
     have e8 : (MemWidth.b8.bytes).toNat = 8 := rfl
     -- the table is read, so it is the same
     have look : ∀ d, d + 8 ≤ 16 * (r'[l.toNat]!).toNat → ∀ v, b.load .b8 (r'[i.toNat]! + d.toUInt64) = some v → a.load .b8 (r'[i.toNat]! + d.toUInt64) = some v := by
@@ -56,7 +56,7 @@ theorem parts_back {S : Nat → Prop} {a b : GuestMem} {r r' : Array UInt64} (hm
       refine hm.load .b8 _ fun k hk hs => ?_
       refine hS _ hs ⟨.table i l, List.mem_flatMap.mpr ⟨_, hq, by simp [Part.all]⟩, ?_⟩
       simp only [Part.has]
-      rw [hr _ ha.1.1.1 ha.1.1.2, hr _ ha.1.2 ha.2]
+      rw [hr _ ha.1.1.1.1.1 ha.1.1.1.1.2 ha.1.1.1.2, hr _ ha.1.1.2 ha.1.2 ha.2]
       have hdd : (d.toUInt64).toNat = d := by
         show (UInt64.ofNat _).toNat = _
         exact UInt64.toNat_ofNat_of_lt' (by show _ < 2 ^ 64; omega)
@@ -249,32 +249,33 @@ theorem qcall_sound (hC : Obeys sys C) (hY : Y.wf L = true) {A : Array QSt} (hA 
     dsimp only
     have hcu : 0 ≤ (u.ev ρ).toInt64.toInt := toInt64_nonneg (by omega)
     -- what the handler did to the code's memory
-    obtain ⟨g', k1, k2, -, k4, -, k6, k7, -, -, -, k11⟩ := hC.same h { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } g (fun _ => False) K.psz K.psz (fun _ _ _ => rfl) rfl hcu rfl rfl K.world.apart K.world.fits (.refl _ _) (fun _ h => h.elim) hs
+    obtain ⟨g', k1, k2, -, k4, -, k6, k7, -, -, -, k11⟩ := hC.same h { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } g (fun _ => False) K.psz K.psz (fun _ _ _ _ => rfl) rfl hcu rfl rfl K.world.apart K.world.fits (.refl _ _) (fun _ h => h.elim) hs
     rw [hs] at k1; cases k1
     -- what it does on the graph's
-    have hreg : ∀ i, 1 ≤ i → i ≤ 5 → (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId).regs[i]! = q.regs[i]! := by
-      have key : ∀ i, i < 5 → q.regs[i + 1]! = (regs.map (·.ev ρ)).getD i 0 := by
-        intro i hi
+    have hreg : ∀ i, 1 ≤ i → i ≤ 5 → i ≤ C.args h → (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId).regs[i]! = q.regs[i]! := by
+      have key : ∀ i, i < 5 → i + 1 ≤ C.args h → q.regs[i + 1]! = (regs.map (·.ev ρ)).getD i 0 := by
+        intro i hi ha
         rw [List.all_eq_true] at h4
         have g := h4 i (List.mem_range.mpr hi)
-        rw [beq_iff_eq] at g
+        rw [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at g
+        have g := g.resolve_left (by omega)
         rw [(K.regs (i + 1) (by omega) _ g).2]
         simp [Array.getD_eq_getD_getElem?, h3, hi]
-      intro i g1 g2
-      match i, g1, g2 with
-      | 1, _, _ => exact (key 0 (by omega)).symm
-      | 2, _, _ => exact (key 1 (by omega)).symm
-      | 3, _, _ => exact (key 2 (by omega)).symm
-      | 4, _, _ => exact (key 3 (by omega)).symm
-      | 5, _, _ => exact (key 4 (by omega)).symm
-      | n + 6, _, g => omega
+      intro i g1 g2 g3
+      match i, g1, g2, g3 with
+      | 1, _, _, g => exact (key 0 (by omega) g).symm
+      | 2, _, _, g => exact (key 1 (by omega) g).symm
+      | 3, _, _, g => exact (key 2 (by omega) g).symm
+      | 4, _, _, g => exact (key 3 (by omega) g).symm
+      | 5, _, _, g => exact (key 4 (by omega) g).symm
+      | n + 6, _, g, _ => omega
     have hread : ∀ a, InStale s.st.stale a → ¬ InParts (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId).regs m (C.reads h) a := by
       cases hp : C.reads h with
       | none => rw [hp] at h9; cases h9
       | some ps =>
         rw [hp] at h9 h8
         rw [List.all_eq_true] at h9
-        refine parts_back K.mem (fun i a b => (hreg i a b).symm) (List.all_eq_true.mpr fun x hx => (Bool.and_eq_true _ _ ▸ h9 x hx).1) (fun i l hx => ?_) (readable_tables K h8)
+        refine parts_back K.mem (fun i a b c => (hreg i a b c).symm) (List.all_eq_true.mpr fun x hx => (Bool.and_eq_true _ _ ▸ h9 x hx).1) (fun i l hx => ?_) (readable_tables K h8)
         exact short_sound K (Bool.and_eq_true _ _ ▸ h9 _ hx).2
     have facts : (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId).regs.size = 11 ∧ (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId).cu = (u.ev ρ).toInt64 ∧
         (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId).mem = m ∧ (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId).returnData = q.returnData ∧

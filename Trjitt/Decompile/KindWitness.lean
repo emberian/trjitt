@@ -29,7 +29,7 @@ def prog : VerifiedProgram := (verifyProgramWithConfig .v0 text 0 (.forVersion .
 
 def lims : Lims := { stack := 4096, heap := 0 }
 /-- One call, 7: it writes a word at `r1`, for ten units, and reads nothing. -/
-def spec : CallSpec := { reads := fun _ => some [], writes := fun _ => some [.fixed 1 8] }
+def spec : CallSpec := { reads := fun _ => some [], writes := fun _ => some [.fixed 1 8], args := fun _ => 1 }
 def input : UInt64 := 0x400000000
 
 /-- Where the loop meets itself: the words left, the sum, the last address and the units are the parameters. -/
@@ -95,7 +95,7 @@ theorem host_obeys : Obeys host spec where
       split at hq
       · rename_i m hm
         cases hq
-        rw [← hr 1 (by omega) (by omega)] at hm
+        rw [← hr 1 (by omega) (by omega) (Nat.le_refl 1)] at hm
         obtain ⟨m', h1, h2⟩ := hM.store_keep hm
         rw [h1]
         have g0 : ∀ (x : VmState), (x.regs.set! 0 0)[0]! = 0 := by

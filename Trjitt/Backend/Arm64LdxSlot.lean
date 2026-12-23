@@ -81,7 +81,7 @@ theorem fetch_fixup {tgt : UInt32} {j bits : Nat} {op : BitVec 32} {kind : UInt8
 
 /-- One zone for the bytes the slow path writes. -/
 def slowZone (ctx sp : BitVec 64) : ZoneMap := fun a =>
-  if (sp.toNat - 48 ≤ a.toNat ∧ a.toNat < sp.toNat) ∨ (ctx.toNat + 0x60 ≤ a.toNat ∧ a.toNat < ctx.toNat + 0x64) then 1 else 0
+  if (sp.toNat - 48 ≤ a.toNat ∧ a.toNat < sp.toNat) ∨ (ctx.toNat + 0x118 ≤ a.toNat ∧ a.toNat < ctx.toNat + 0x918) then 1 else 0
 
 /-- Registers a slow access to `dst` may change. -/
 def slowRegs (dst : BitVec 5) : UInt32 := probeMask ||| regBit dst.toNat
@@ -123,7 +123,7 @@ theorem Kept.frame {t : ArmState} {dst : BitVec 5} (hd : dst ≠ 31#5) (h : Kept
       exact absurd ha (by decide)
 
 /-- What a slow load to `dst` leaves alone: guest memory, frames and `r10`, and on the host all but
-    the scratch registers, `dst`, 48 bytes below the stack pointer and the remembered ext-region index. -/
+    the scratch registers, `dst`, 48 bytes below the stack pointer and the guess table. -/
 def SlowLoaded (dst : BitVec 5) : Effect := fun st s st' t =>
   Kept s t (some dst) ∧ st'.vm.mem = st.vm.mem ∧ st'.vm.frames = st.vm.frames ∧
     st'.vm.getReg 10 = st.vm.getReg 10

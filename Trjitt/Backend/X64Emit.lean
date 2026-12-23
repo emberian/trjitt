@@ -1317,6 +1317,8 @@ def emitCoveredEdge (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 /-- A singleton owns both scratch registers. EDX carries the address
     (full RDX), ECX the packed fault PC and CU refund. On a miss the
     return address itself occupies the saved qword expected by translate.
+    An address outside the flat regions is first tried against the guessed
+    region entry (`emitGuessTry`), which returns by itself.
     Refund before COW and re-debit only on successful continuation. -/
 def emitSingleton (st : EmitState) (write : Bool) (span : UInt32) : EmitState :=
   let (st, miss) := st.allocTarget
@@ -1339,6 +1341,7 @@ def emitSingleton (st : EmitState) (write : Bool) (span : UInt32) : EmitState :=
     let b := emitAdd64rm b rdx rcx tbl
     emitRet (emitPop64 b rcx)
   let st := (st.markTargetHere miss).withCb fun b =>
+    let b := emitGuessTry b write span
     let b := emitPop64 b rcx
     let b := emitMovqXmmFromGpr b 6 rcx
     let b := emitShift32imm b .shr rcx 22

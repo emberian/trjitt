@@ -95,18 +95,18 @@ theorem spillA_run {q : Nat} (z : RunIn prof a img (q + 56) s0) {k : Nat} (hc : 
       a.ctx + i.toBitVec.signExtend 64 = (Loc.ctx d).addr a := fun d i hd => by rw [hd]; rfl
   krun h.push z rax q h1 (Nat.zero_le _) (by omega) (by kclear) c1 => s1 h1
   krun h1.load z rax rsp (frameOffCtx + 16) (.stk (q + 24)) _ (by kmem) (eas 24) c2 => s2 h2
-  krun h2.store z rax 0 rbx (.ctx 0) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 0 _ (by decide)) c3 => s3 h3
-  krun h3.store z rax 8 rdi (.ctx 8) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 8 _ (by decide)) c4 => s4 h4
-  krun h4.store z rax 16 rsi (.ctx 16) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 16 _ (by decide)) c5 => s5 h5
-  krun h5.store z rax 24 r8 (.ctx 24) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 24 _ (by decide)) c6 => s6 h6
-  krun h6.store z rax 32 r9 (.ctx 32) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 32 _ (by decide)) c7 => s7 h7
-  krun h7.store z rax 40 r10 (.ctx 40) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 40 _ (by decide)) c8 => s8 h8
-  krun h8.store z rax 48 r11 (.ctx 48) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 48 _ (by decide)) c9 => s9 h9
-  krun h9.store z rax 56 r12 (.ctx 56) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 56 _ (by decide)) c10 => s10 h10
-  krun h10.store z rax 64 r13 (.ctx 64) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 64 _ (by decide)) c11 => s11 h11
-  krun h11.store z rax 72 r14 (.ctx 72) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 72 _ (by decide)) c12 => s12 h12
+  krun h2.store z rax 0 rbx (.ctx 0) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 0 _ (by decide)) c3 => s3 h3
+  krun h3.store z rax 8 rdi (.ctx 8) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 8 _ (by decide)) c4 => s4 h4
+  krun h4.store z rax 16 rsi (.ctx 16) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 16 _ (by decide)) c5 => s5 h5
+  krun h5.store z rax 24 r8 (.ctx 24) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 24 _ (by decide)) c6 => s6 h6
+  krun h6.store z rax 32 r9 (.ctx 32) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 32 _ (by decide)) c7 => s7 h7
+  krun h7.store z rax 40 r10 (.ctx 40) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 40 _ (by decide)) c8 => s8 h8
+  krun h8.store z rax 48 r11 (.ctx 48) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 48 _ (by decide)) c9 => s9 h9
+  krun h9.store z rax 56 r12 (.ctx 56) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 56 _ (by decide)) c10 => s10 h10
+  krun h10.store z rax 64 r13 (.ctx 64) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 64 _ (by decide)) c11 => s11 h11
+  krun h11.store z rax 72 r14 (.ctx 72) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 72 _ (by decide)) c12 => s12 h12
   krun h12.load z r8 rsp (frameOffGuestR10 + 16) (.stk (q + 48)) _ (by kmem) (eas 48) c13 => s13 h13
-  krun h13.store z rax 80 r8 (.ctx 80) (by show _ ≤ 280; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 80 _ (by decide)) c14 => s14 h14
+  krun h13.store z rax 80 r8 (.ctx 80) (by show _ ≤ 2328; omega) ⟨rfl, Or.inl (by omega)⟩ (by kclear) (ek 80 _ (by decide)) c14 => s14 h14
   rw [r0, r1, r2, r3, r4, r5, r6, r7, r8', r9'] at h14
   refine ExecReach.refl (h14.cast (by unfold spillA; klen) (by rw [← r0, ← r1, ← r2, ← r4, ← r5, ← r6, ← r7, ← r8', ← r9']) fun f hf => ?_)
   unfold spillF frameG ctxRegs at hf

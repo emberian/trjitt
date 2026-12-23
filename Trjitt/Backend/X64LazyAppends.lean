@@ -618,10 +618,23 @@ instance appends_emitAdd64rm {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf
   h.trans (Appends.of_prefix (by rcases b with ⟨_, _, _⟩; rfl)
     (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitAdd64rm; x64_prefix))
 
+instance appends_emitSub64rm {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (dst base : X64Reg)
+    (disp : Int32) [h : Appends P b₀ b] : Appends P b₀ (emitSub64rm b dst base disp) :=
+  h.trans (Appends.of_prefix (by rcases b with ⟨_, _, _⟩; rfl)
+    (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitSub64rm; x64_prefix))
+
+instance appends_emitGuessSlot {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (dst src ctx : X64Reg)
+    [h : Appends P b₀ b] : Appends P b₀ (emitGuessSlot b dst src ctx) := by
+  unfold emitGuessSlot; infer_instance
+
 instance appends_emitCmp64rm {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (dst base : X64Reg)
     (disp : Int32) [h : Appends P b₀ b] : Appends P b₀ (emitCmp64rm b dst base disp) :=
   h.trans (Appends.of_prefix (by rcases b with ⟨_, _, _⟩; rfl)
     (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitCmp64rm; x64_prefix))
+
+instance appends_emitGuessTry {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (wr : Bool) (span : UInt32)
+    [h : Appends P b₀ b] : Appends P b₀ (emitGuessTry b wr span) := by
+  unfold emitGuessTry; cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
 
 instance appends_emitImm64Compact {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg)
     (v : UInt64) [Appends P b₀ b] : Appends P b₀ (emitImm64Compact b dst v) := by

@@ -29,6 +29,14 @@ instance em_emitAdd64rm {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (d s 
     Em b (emitAdd64rm b1 d s o) (xs ++ [.ins (add64rm d s o)]) :=
   ⟨h.out.ins (Trjitt.Backend.IndexedWinGuard.emitAdd64rm_bytes b1 d s o) rfl⟩
 
+instance em_emitSub64rm {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (d s : X64Reg) (o : Int32) :
+    Em b (emitSub64rm b1 d s o) (xs ++ [.ins (sub64rm d s o)]) :=
+  ⟨h.out.ins (Trjitt.Backend.X64StoreFault.emitSub64rm_bytes b1 d s o) (by rcases b1 with ⟨_, _, _⟩; rfl)⟩
+
+instance em_emitCmp64rm {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (d s : X64Reg) (o : Int32) :
+    Em b (emitCmp64rm b1 d s o) (xs ++ [.ins (cmp64rm d s o)]) :=
+  ⟨h.out.ins (Trjitt.Backend.IndexedWinGuard.emitCmp64rm_bytes b1 d s o) (by rcases b1 with ⟨_, _, _⟩; rfl)⟩
+
 /-! ## The stub in pieces -/
 
 section Pieces

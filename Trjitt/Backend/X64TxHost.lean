@@ -326,7 +326,7 @@ theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMap
     have := putAll_hit henv.noalias l fit apart _ (List.mem_map_of_mem ho) k hk
       (by rw [h3]; exact x86_mapped_of_check_none (hm.owned_read _ (own h2) k (by omega)).2)
     rw [h3] at this; exact this
-  have ctx : ∀ a : Addr, env.ctx.toNat ≤ a.toNat → a.toNat < env.ctx.toNat + 0x118 → (putAll s.proc.mm.mem l).readByte a = s.proc.mm.mem.readByte a := by
+  have ctx : ∀ a : Addr, env.ctx.toNat ≤ a.toNat → a.toNat < env.ctx.toNat + 0x918 → (putAll s.proc.mm.mem l).readByte a = s.proc.mm.mem.readByte a := by
     intro a h1 h2
     refine off a fun o ho => ?_
     have := (hm.owned_sep _ (own (newBytes_span hf hw hm ho).1)).1
@@ -343,7 +343,7 @@ theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMap
       omega
   refine ⟨_, quiet, ?_⟩
   have ctop := ctx_top henv
-  have fld : ∀ o, o + 8 ≤ 0x118 → env.field64 (putAll s.proc.mm.mem l) o = env.field64 s.proc.mm.mem o := by
+  have fld : ∀ o, o + 8 ≤ 0x918 → env.field64 (putAll s.proc.mm.mem l) o = env.field64 s.proc.mm.mem o := by
     intro o ho
     refine rd64_congr fun k hk => ?_
     rw [addr_add_add]

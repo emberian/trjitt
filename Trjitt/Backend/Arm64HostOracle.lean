@@ -74,8 +74,8 @@ structure HostEnv where
   stack : HostSpan
   image : Memory
 
-/-- `TrjittNativeCtx` is `0x118` bytes. -/
-def HostEnv.ctxSpan (env : HostEnv) : HostSpan := ⟨env.ctx, 0x118⟩
+/-- `TrjittNativeCtx` is `0x918` bytes. -/
+def HostEnv.ctxSpan (env : HostEnv) : HostSpan := ⟨env.ctx, 0x918⟩
 
 /-- The context and the native stack are canonical, disjoint, and apart from the image. -/
 structure EnvWf (env : HostEnv) : Prop where
@@ -100,7 +100,7 @@ abbrev HostEnv.faultVaddr (env : HostEnv) (s : ArmState) : BitVec 64 := env.fiel
 abbrev HostEnv.faultLen (env : HostEnv) (s : ArmState) : BitVec 32 := env.field32 s 0x100
 abbrev HostEnv.faultKind (env : HostEnv) (s : ArmState) : BitVec 32 := env.field32 s 0x104
 
-theorem EnvWf.ctx_add {env : HostEnv} (h : EnvWf env) {i : Nat} (hi : i ≤ 0x118) :
+theorem EnvWf.ctx_add {env : HostEnv} (h : EnvWf env) {i : Nat} (hi : i ≤ 0x918) :
     (env.ctx + BitVec.ofNat 64 i).toNat = env.ctx.toNat + i := by
   have := h.ctx_canon
   unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at this
@@ -250,7 +250,7 @@ def ReadyByte (env : HostEnv) (x : BitVec 64) : Prop :=
 theorem EnvWf.ready_apart {env : HostEnv} (h : EnvWf env) {x : BitVec 64} (hx : ReadyByte env x) :
     (x.toNat < env.stack.base.toNat ∨ env.stack.base.toNat + env.stack.len ≤ x.toNat) ∧
     (x.toNat < env.ctx.toNat ∨ (env.ctx.toNat + 0xB0 ≤ x.toNat ∧ x.toNat < env.ctx.toNat + 0xB8) ∨
-      env.ctx.toNat + 0x118 ≤ x.toNat) := by
+      env.ctx.toNat + 0x918 ≤ x.toNat) := by
   have h1 := h.ctx_stack
   have h2 := h.ctx_code
   have h3 := h.stack_code

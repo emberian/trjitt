@@ -230,12 +230,12 @@ theorem div_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts
   obtain ⟨v, first⟩ := first
   refine ExecReach.trans first fun s1 h1 => ?_
   obtain ⟨c1, c2, c3⟩ := q
-  krun h1.storeW z rbx ctxOffFaultKind rax (.ctx 0x104) (by show _ ≤ 280; omega) ⟨rfl, Or.inr (by omega)⟩
+  krun h1.storeW z rbx ctxOffFaultKind rax (.ctx 0x104) (by show _ ≤ 2328; omega) ⟨rfl, Or.inr (by omega)⟩
     (coldF_clear hG (by decide)) (by
       show s.cpu.gpr.rbx + _ = _
       rw [L.rbx, show ctxOffFaultKind.toBitVec.signExtend 64 = BitVec.ofNat 64 0x104 by decide]; rfl) c1 => s2 h2
   have h2' := h2.cast (F' := coldF HL G R) rfl rfl fun f hf => List.mem_cons_of_mem _ hf
-  krun h2'.storeI z rbx ctxOffFaultLen 0 (.ctx 0x100) (by show _ ≤ 280; omega) ⟨rfl, Or.inr (by omega)⟩
+  krun h2'.storeI z rbx ctxOffFaultLen 0 (.ctx 0x100) (by show _ ≤ 2328; omega) ⟨rfl, Or.inr (by omega)⟩
     (coldF_clear hG (by decide)) (by
       show s.cpu.gpr.rbx + _ = _
       rw [L.rbx, show ctxOffFaultLen.toBitVec.signExtend 64 = BitVec.ofNat 64 0x100 by decide]; rfl) c2 => s3 h3
@@ -267,13 +267,13 @@ theorem av_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts 
   obtain ⟨c0, c1, c2, c3⟩ := q
   have ea : ∀ (d : Nat) (i : Int32), i.toBitVec.signExtend 64 = BitVec.ofNat 64 d →
       s.cpu.gpr.rbx + i.toBitVec.signExtend 64 = (Loc.ctx d).addr a := fun d i hd => by rw [L.rbx, hd]; rfl
-  krun h1.store z rbx ctxOffFaultVaddr rdx (.ctx 0xF8) (by show _ ≤ 280; omega) ⟨rfl, Or.inr (by omega)⟩
+  krun h1.store z rbx ctxOffFaultVaddr rdx (.ctx 0xF8) (by show _ ≤ 2328; omega) ⟨rfl, Or.inr (by omega)⟩
     (coldF_clear hG (by decide)) (ea 0xF8 _ (by decide)) c0 => s2 h2
   have h2' := h2.cast (F' := coldF HL G R) rfl rfl fun f hf => List.mem_cons_of_mem _ hf
-  krun h2'.storeW z rbx ctxOffFaultLen r14 (.ctx 0x100) (by show _ ≤ 280; omega) ⟨rfl, Or.inr (by omega)⟩
+  krun h2'.storeW z rbx ctxOffFaultLen r14 (.ctx 0x100) (by show _ ≤ 2328; omega) ⟨rfl, Or.inr (by omega)⟩
     (coldF_clear hG (by decide)) (ea 0x100 _ (by decide)) c1 => s3 h3
   have h3' := h3.cast (F' := coldF HL G R) rfl rfl fun f hf => List.mem_cons_of_mem _ hf
-  krun h3'.storeW z rbx ctxOffFaultKind rax (.ctx 0x104) (by show _ ≤ 280; omega) ⟨rfl, Or.inr (by omega)⟩
+  krun h3'.storeW z rbx ctxOffFaultKind rax (.ctx 0x104) (by show _ ≤ 2328; omega) ⟨rfl, Or.inr (by omega)⟩
     (coldF_clear hG (by decide)) (ea 0x104 _ (by decide)) c2 => s4 h4
   have h4' := h4.cast (F' := coldF HL G R) rfl rfl fun f hf => List.mem_cons_of_mem _ hf
   refine ExecReach.trans (refund_run (kr := (alu64ri32 .cmp r8 1).length + 6 + (alu64rr .add r15 r9).length) z h4' L.r8 L.r9

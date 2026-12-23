@@ -146,7 +146,7 @@ theorem CS.probeJne (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (
   have hc1' := h.code z hc1
   obtain ⟨mem, vec, cf, zf, is, fr, hF⟩ := h
   have e : rd64 mem (Addr.add a.ctxSpan.base 0x108) = v := by rw [is.mem] at hr; exact hr
-  refine ExecSteps.step (KY.probe is a.ctxSpan 0x108 hc1' he.ctxR (show 0x108 + 8 ≤ 280 by decide) (by rw [hb]; rfl))
+  refine ExecSteps.step (KY.probe is a.ctxSpan 0x108 hc1' he.ctxR (show 0x108 + 8 ≤ 2328 by decide) (by rw [hb]; rfl))
     fun s1 ⟨x, is1⟩ => ?_
   have h1 : CS a lo hi c s0 (k + 8) g F s1 := ⟨mem, vec, x, _, is1, fr, hF⟩
   exact (K.jcc8_taken is1 .ne _ _ _ (h1.code z hc2) rfl (cc_ne_t (by rw [e]; simpa using hv))

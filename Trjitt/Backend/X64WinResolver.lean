@@ -86,7 +86,7 @@ variable {prof : Profile} {X : Act} {s : State} {e : Addr} {ctx : Addr} {lo n : 
 
 theorem FastFrame.pick {q : Bool} (F : FastFrame prof.feat X ctx lo n tab ext q)
     (h : n ≠ 0 → tab ≠ 0) : PickFrame prof.feat X ctx n tab ext :=
-  ⟨F.ctxR, F.ctxK 0x110 8 (by decide) (by decide), F.ctxK 0x108 8 (by decide) (by decide), F.count,
+  ⟨F.ctxR, F.ctxK 0x110 8 (by decide), F.ctxK 0x108 8 (by decide), F.count,
     F.ptr, F.table, h⟩
 
 theorem resolve_fail (F : FastFrame prof.feat X ctx lo n tab ext true)

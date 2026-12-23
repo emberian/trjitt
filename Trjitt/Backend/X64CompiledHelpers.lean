@@ -125,7 +125,7 @@ theorem returned_of_fall {feat : Features} {env : HostEnv} {hi top off' : Nat} {
   have htr : env.tramp s1.proc.mm.mem = env.tramp s.proc.mm.mem := by
     refine h.frame.rd64 fun i hi' => ?_
     have e : (Addr.add env.ctx (0xB0 + i)).toNat = env.ctx.toNat + (0xB0 + i) :=
-      span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (by show 0xB0 + i ≤ 0x118; omega)
+      span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (by show 0xB0 + i ≤ 0x918; omega)
     rw [addr_add_add]
     unfold FastW StackBelow
     omega
@@ -167,7 +167,7 @@ theorem callbackReady_of_fall {feat : Features} {env : HostEnv} {hi top off' wid
   · rw [← hR.entryRsp]
     exact h.frame.rd64 (fastW_above henv (by omega) (by have := hE.top; omega))
   · have e : (Addr.add env.ctx (0xB0 + i)).toNat = env.ctx.toNat + (0xB0 + i) :=
-      span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (by show 0xB0 + i ≤ 0x118; omega)
+      span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (by show 0xB0 + i ≤ 0x918; omega)
     rw [addr_add_add]
     unfold FastW StackBelow
     omega

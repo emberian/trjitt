@@ -144,7 +144,7 @@ theorem lone_call {c1 c2 : CodeBuf} {tid miss fault helper epi : UInt32} {wr : B
   have htr2 : TrampOk a.profile.feat env m2.1.proc.mm.mem := by
     refine X64StoreFault.TrampOk.of_eq (hf2.rd64 fun i hi' => ?_) hI.tramp
     have e : (Addr.add env.ctx (0xB0 + i)).toNat = env.ctx.toNat + (0xB0 + i) :=
-      span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (i := 0xB0 + i) (by show 0xB0 + i ≤ 0x118; omega)
+      span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (i := 0xB0 + i) (by show 0xB0 + i ≤ 0x918; omega)
     show ¬ FastW env hi (Addr.add (Addr.add env.ctx 0xB0) i)
     rw [addr_add_add]
     unfold FastW StackBelow

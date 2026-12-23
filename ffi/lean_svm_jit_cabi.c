@@ -61,7 +61,7 @@ _Static_assert(sizeof(LeanSvmElfInfo) == 0x40, "sizeof(LeanSvmElfInfo) == 0x40")
  * byte-for-byte. */
 typedef trjitt_host_syscall_cb_t trjitt_syscall_cb_t;
 
-_Static_assert(sizeof(TrjittNativeCtx) == 0x118, "sizeof(TrjittNativeCtx) == 0x118");
+_Static_assert(sizeof(TrjittNativeCtx) == 0x918, "sizeof(TrjittNativeCtx) == 0x918");
 _Static_assert(offsetof(TrjittNativeCtx, rodata_vaddr) == 0xA8, "TrjittNativeCtx.rodata_vaddr");
 _Static_assert(offsetof(TrjittNativeCtx, syscall_trampoline) == 0xB0, "TrjittNativeCtx.syscall_trampoline");
 _Static_assert(offsetof(TrjittNativeCtx, halt_pc) == 0xC0, "TrjittNativeCtx.halt_pc");
@@ -3568,6 +3568,7 @@ TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNa
                 return -10;
             }
         }
+        trjitt_host_guess_regions(ctx);
     }
     ctx->exit_code   = 0U;
     ctx->fault_vaddr = 0ULL;

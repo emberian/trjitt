@@ -153,11 +153,11 @@ theorem AbiWf.refresh {a : X64Abi} (h : AbiWf a) : RefreshWf a :=
 
 instance {a : X64Abi} : Coe (AbiWf a) (RefreshWf a) := ⟨AbiWf.refresh⟩
 
-theorem RefreshWf.ctx_lt {a : X64Abi} (h : RefreshWf a) : a.ctx.toNat + 280 < 2 ^ 47 := h.ctxCanon
+theorem RefreshWf.ctx_lt {a : X64Abi} (h : RefreshWf a) : a.ctx.toNat + 2328 < 2 ^ 47 := h.ctxCanon
 theorem RefreshWf.stack_lt {a : X64Abi} (h : RefreshWf a) :
     a.stackBase.toNat + (a.stackDepth + 8) < 2 ^ 47 := h.stackCanon
 theorem RefreshWf.ctx_stack_nat {a : X64Abi} (h : RefreshWf a) :
-    a.ctx.toNat + 280 ≤ a.stackBase.toNat ∨ a.stackBase.toNat + (a.stackDepth + 8) ≤ a.ctx.toNat :=
+    a.ctx.toNat + 2328 ≤ a.stackBase.toNat ∨ a.stackBase.toNat + (a.stackDepth + 8) ≤ a.ctx.toNat :=
   h.ctx_stack
 
 theorem RefreshWf.frameBase_toNat {a : X64Abi} (hwf : RefreshWf a) :
@@ -533,12 +533,12 @@ theorem six_run (hwf : RefreshWf a) (hX : ActIn prof a img X) (hctx : CtxWords a
   have hl : rd64 mem (Addr.add a.ctxSpan.base (8 * kl)) = cw kl :=
     h.ctxAt hwf hX hctx kl hkl
   have st1 := K.mov64rm h.is rax rdi ptrOff _ a.ctxSpan (8 * kp) (h.code (hX.code hwf c1))
-    (h.perm hX.env.ctxR) (by show 8 * kp + 8 ≤ 280; omega) (ea_ctx hrdi hpo) rfl
+    (h.perm hX.env.ctxR) (by show 8 * kp + 8 ≤ 2328; omega) (ea_ctx hrdi hpo) rfl
   rw [hp] at st1
   refine ExecReach.step (h.reg st1) fun s1 h1 => ?_
   kit_norm at h1
   have st2 := K.mov64rm h1.is rdx rdi lenOff _ a.ctxSpan (8 * kl) (h1.code (hX.code hwf c2))
-    (h1.perm hX.env.ctxR) (by show 8 * kl + 8 ≤ 280; omega) (ea_ctx hrdi hlo) rfl
+    (h1.perm hX.env.ctxR) (by show 8 * kl + 8 ≤ 2328; omega) (ea_ctx hrdi hlo) rfl
   rw [hl] at st2
   refine ExecReach.step (h1.reg st2) fun s2 h2 => ?_
   kit_norm at h2
@@ -581,7 +581,7 @@ theorem chk_run (hwf : RefreshWf a) (hX : ActIn prof a img X) (hctx : CtxWords a
     (h.code (hX.code hwf c1)) rfl)) fun s1 h1 => ?_
   kit_norm at h1
   have st2 := KX.xor64rm h1.is rcx rdi ctxOffRodataVaddr _ a.ctxSpan (8 * 21)
-    (h1.code (hX.code hwf c2)) (h1.perm hX.env.ctxR) (by show 8 * 21 + 8 ≤ 280; decide)
+    (h1.code (hX.code hwf c2)) (h1.perm hX.env.ctxR) (by show 8 * 21 + 8 ≤ 2328; decide)
     (ea_ctx hrdi (by decide)) rfl
   rw [hv] at st2
   refine ExecReach.step (h1.reg st2) fun s2 h2 => ?_
@@ -1465,7 +1465,7 @@ theorem Trk.loadCtxWord (hwf : AbiWf a) (hX : ActIn prof a img X)
   have hp : rd64 mem (Addr.add a.ctxSpan.base (8 * kk)) = X64Adequacy.ctxWord a vm kk :=
     h.ctxAt hwf hX hctx kk hkk
   have st := K.mov64rm h.is dst base disp _ a.ctxSpan (8 * kk) (h.code (hX.code hwf hc))
-    (h.perm hX.env.ctxR) (by show 8 * kk + 8 ≤ 280; omega) (ea_ctx hb hd) rfl
+    (h.perm hX.env.ctxR) (by show 8 * kk + 8 ≤ 2328; omega) (ea_ctx hb hd) rfl
   rw [hp] at st
   exact h.reg st
 

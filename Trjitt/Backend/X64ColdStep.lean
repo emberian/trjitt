@@ -660,7 +660,7 @@ theorem store_run (z : RunIn prof a img hi s0) (hc : c = true) {n : Nat} {mid : 
     ctx_reg d
   rw [hrbx, h11, e3] at h1
   have h2 := h1.cast (F' := Off d F) rfl rfl fun f hf => (List.mem_filter.mp hf).1
-  krun h2.store z rdx 0 r12 (.ctx (8 * d)) (by show _ ≤ 280; omega) ⟨hc, Or.inl (by omega)⟩ (clear_off d F)
+  krun h2.store z rdx 0 r12 (.ctx (8 * d)) (by show _ ≤ 2328; omega) ⟨hc, Or.inl (by omega)⟩ (clear_off d F)
     (add0 _) c2 => s3 h3
   exact ExecReach.refl (h3.cast N.l8.symm (by rw [hrbx, h11]) fun _ hf => hf)
 

@@ -15,7 +15,7 @@ Single-source ARMv8-A instruction emitters writing directly to `FrameSpec.CodeBu
 exact arithmetic-only closed-form word-count measures (`0` dummy-emit `List` passes, `0` mirror
 functions, `0` `String` labels):
 
-1. **Locked `TrjittNativeCtx` ABI (`0x118` = 280 B) & Extra Encoders:**
+1. **Locked `TrjittNativeCtx` ABI (`0x918` = 2328 B) & Extra Encoders:**
    - `ADC`/`SBC` (`u128Add`/`u128Sub`), `CSINC`/`CSET` (`boolCset64` + branchless CU adjustment),
      `UXTB`/`SXTB`/`SXTH`, GPR `LDUR*`/`STUR*` (`b1/b2/b4/b8`), and `ADR`.
 2. **Optimal Immediate Materialization (`emitMovImm64ToBuf`):**
@@ -42,7 +42,7 @@ open Trjitt.Emit.Arm64Encoder
 open Trjitt.Emit.ConstDiv
 open Trjitt.Tactics.FrameSpec
 
-/-! ## 1. Locked `TrjittNativeCtx` ABI Constants (`sizeof = 0x118 = 280 B`) & Fault Kinds -/
+/-! ## 1. Locked `TrjittNativeCtx` ABI Constants (`sizeof = 0x918 = 2328 B`) & Fault Kinds -/
 
 abbrev ctxOffRegs            : Nat := 0x00
 abbrev ctxOffCu              : Nat := 0x58
@@ -71,7 +71,7 @@ abbrev ctxOffFaultLen        : Nat := 0x100
 abbrev ctxOffFaultKind       : Nat := 0x104
 abbrev ctxOffExtRegionsPtr   : Nat := 0x108
 abbrev ctxOffExtRegionsCount : Nat := 0x110
-abbrev ctxTotalSize          : Nat := 0x118
+abbrev ctxTotalSize          : Nat := 0x918
 
 abbrev faultKindNone         : UInt32 := 0
 abbrev faultKindLoadAv       : UInt32 := 1

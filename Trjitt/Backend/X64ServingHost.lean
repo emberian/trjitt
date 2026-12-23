@@ -278,7 +278,7 @@ theorem moved_mapped (hm : GuestMapped ver feat env L m s) (henv : EnvOk feat en
     unfold HostSpan.disjoint at hd hd'
     dsimp only at hd
     exact hot _ (by omega) (by omega)
-  have hf : ∀ o, o + 8 ≤ 0x118 → env.ctx.toNat + 0x118 ≤ 2 ^ 47 →
+  have hf : ∀ o, o + 8 ≤ 0x918 → env.ctx.toNat + 0x918 ≤ 2 ^ 47 →
       env.field64 mem' o = env.field64 s.proc.mm.mem o := by
     intro o ho hc
     apply rd64_congr
@@ -286,12 +286,12 @@ theorem moved_mapped (hm : GuestMapped ver feat env L m s) (henv : EnvOk feat en
     have hn : ((env.ctx.add o).add k).toNat = env.ctx.toNat + (o + k) := by
       rw [addr_add_add]; exact add_toNat (by omega)
     exact hot _ (by omega) (by omega)
-  have henvc : env.ctx.toNat + 0x118 ≤ 2 ^ 47 := by
+  have henvc : env.ctx.toNat + 0x918 ≤ 2 ^ 47 := by
     have h := henv.ctx_canon
     unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at h
     dsimp only at h
     omega
-  have hcx : ∀ {o}, o + 8 ≤ 0x118 → env.field64 mem' o = env.field64 s.proc.mm.mem o :=
+  have hcx : ∀ {o}, o + 8 ≤ 0x918 → env.field64 mem' o = env.field64 s.proc.mm.mem o :=
     fun h => hf _ h henvc
   have hpk : (s.withMem mem').cpu.pkru = s.cpu.pkru := rfl
   have hchk := hmv.same.check
@@ -496,7 +496,7 @@ variable {feat : Features} {env : HostEnv} {s : State} {mem : ZellicX86.Memory}
 theorem done_same (h : SameMap s.proc.mm.mem mem) :
     SameMap s.proc.mm.mem (doneState env s mem).proc.mm.mem := h.write _ _
 
-theorem ctx_top (henv : EnvOk feat env s) : env.ctx.toNat + 0x118 ≤ 2 ^ 47 := by
+theorem ctx_top (henv : EnvOk feat env s) : env.ctx.toNat + 0x918 ≤ 2 ^ 47 := by
   have h := henv.ctx_canon
   unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at h
   dsimp only at h
@@ -521,7 +521,7 @@ theorem done_zero (henv : EnvOk feat env s) (h : SameMap s.proc.mm.mem mem) (k :
     ?_).trans (List.getElem_replicate _)
   rw [h.map, addr_add_add]
   exact x86_mapped_of_check_none
-    (henv.ctx_write (0xF8 + k) (by show 0xF8 + k < 0x118; omega)).2
+    (henv.ctx_write (0xF8 + k) (by show 0xF8 + k < 0x918; omega)).2
 
 theorem done_fields (henv : EnvOk feat env s) (h : SameMap s.proc.mm.mem mem) :
     env.faultVaddr (doneState env s mem).proc.mm.mem = 0 ∧
@@ -547,7 +547,7 @@ theorem done_fields (henv : EnvOk feat env s) (h : SameMap s.proc.mm.mem mem) :
 /-- The host changed nothing of the context, the native stack or the code image. -/
 structure Quiet (env : HostEnv) (s : State) (mem : ZellicX86.Memory) : Prop where
   same  : SameMap s.proc.mm.mem mem
-  ctx   : ∀ a : Addr, env.ctx.toNat ≤ a.toNat → a.toNat < env.ctx.toNat + 0x118 →
+  ctx   : ∀ a : Addr, env.ctx.toNat ≤ a.toNat → a.toNat < env.ctx.toNat + 0x918 →
             mem.readByte a = s.proc.mm.mem.readByte a
   stack : ∀ a : Addr, env.stack.base.toNat ≤ a.toNat →
             a.toNat < env.stack.base.toNat + env.stack.len →

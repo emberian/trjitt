@@ -288,7 +288,7 @@ attribute [local instance] costs_chunks
 
 /-- One shared stub, whatever it is for. -/
 theorem grown_stub (key : SharedStub) (tid : UInt32) :
-    Grown 1024 st (sharedNext ir inp key tid st) ∧ (sharedNext ir inp key tid st).coldRawPool = st.coldRawPool := by
+    Grown 1536 st (sharedNext ir inp key tid st) ∧ (sharedNext ir inp key tid st).coldRawPool = st.coldRawPool := by
   unfold sharedNext
   have hm : Grown 0 st (st.markTargetHere tid) ∧ (st.markTargetHere tid).coldRawPool = st.coldRawPool :=
     ⟨grown_mark st tid, (mark_tasks st tid).2.2.2.2.2⟩
@@ -299,7 +299,7 @@ theorem grown_stub (key : SharedStub) (tid : UInt32) :
     unfold emitSingleton
     dsimp only
     exact (pooled (pooled (pooled hm (grown_alloc s)) (grown_alloc s.allocTarget.1)) (pooled (grown_codeP _ _ (Costs.mono (m := 384) inferInstance (by decide)))
-      (pooled (grown_label _ _ _ (Costs.mono (m := 320) inferInstance (by decide)))
+      (pooled (grown_label _ _ _ (Costs.mono (m := 736) inferInstance (by decide)))
         (grown_label _ _ _ (Costs.mono (m := 256) inferInstance (by decide)))))).imp (fun h => h.mono (by decide)) id
   | window slot wr span =>
     unfold emitProbe resolveExternal

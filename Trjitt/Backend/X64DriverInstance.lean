@@ -257,6 +257,30 @@ instance costs_emitCmp64rm {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (dst base : 
     [h : Costs b₀ b n] : Costs b₀ (emitCmp64rm b dst base disp) (n + 16) :=
   h.step (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitCmp64rm; byte_cost)
 
+instance costs_emitAdd64rm {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (dst base : X64Reg) (disp : Int32)
+    [h : Costs b₀ b n] : Costs b₀ (emitAdd64rm b dst base disp) (n + 16) :=
+  h.step (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitAdd64rm; byte_cost)
+
+instance costs_emitSub64rm {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (dst base : X64Reg) (disp : Int32)
+    [h : Costs b₀ b n] : Costs b₀ (emitSub64rm b dst base disp) (n + 16) :=
+  h.step (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitSub64rm; byte_cost)
+
+instance costs_emitGuessSlot {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (dst src ctx : X64Reg)
+    [h : Costs b₀ b n] : Costs b₀ (emitGuessSlot b dst src ctx) (n + 64) := by
+  unfold emitGuessSlot
+  exact costs_emitAlu64rr _ _ _ _ (h := costs_emitAlu32ri32 _ _ _ _ (h := costs_emitShift64imm _ _ _ _
+    (h := costs_emitMov64rr _ _ _)))
+
+instance costs_emitGuessTry {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (wr : Bool) (span : UInt32)
+    [h : Costs b₀ b n] : Costs b₀ (emitGuessTry b wr span) (n + 512) := by
+  refine h.step ?_
+  have hc : Costs b (emitGuessTry b wr span) 512 := by
+    haveI : Costs b b 0 := ⟨Nat.le_refl _⟩
+    unfold emitGuessTry
+    cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+      exact ⟨Nat.le_trans (inferInstance : Costs b _ _).le (by omega)⟩
+  exact hc.le
+
 
 instance costs_movqTo {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (xmm : UInt8) (gpr : X64Reg)
     [h : Costs b₀ b n] : Costs b₀ (emitMovqXmmFromGpr b xmm gpr) (n + 16) :=

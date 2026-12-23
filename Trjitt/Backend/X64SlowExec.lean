@@ -352,7 +352,7 @@ theorem back_of_returned {HL' : HostLayout} {T ret : Nat} {w : MemWidth} {va : U
     have e : env.tramp s1.proc.mm.mem = env.tramp s.proc.mm.mem := by
       refine A.frame.rd64 fun i hi' => ?_
       have := stackBelow_other henv (sp := env.ctxSpan) henv.ctx_canon henv.ctx_stack
-        (hi := hi) (o := 0xB0) (n := 8) (by omega) (by show 0xB0 + 8 ≤ 0x118; omega) i hi'
+        (hi := hi) (o := 0xB0) (n := 8) (by omega) (by show 0xB0 + 8 ≤ 0x918; omega) i hi'
       exact this
     exact ⟨by rw [e]; exact ht.ne, by rw [e]; exact ht.canon, by rw [e]; exact ht.out⟩
   · obtain ⟨g1, g2⟩ := spanPerm_frame A.pkru A.frame.check hI.codeR i hi
@@ -465,7 +465,7 @@ theorem site_miss {HL' : HostLayout} {off H T F n : Nat} {hd tail : List Byte} {
   have htop := hI.topIn
   unfold helperRoom at hroom
   have henv := B.env_ok
-  have hcl : env.ctxSpan.len = 0x118 := rfl
+  have hcl : env.ctxSpan.len = 0x918 := rfl
   have code : ∀ {k : Nat} {bs : List Byte} {t : State}, X64BytesAt img k (bs.map byteToU8) →
       t.proc.mm.mem = s'.proc.mm.mem → t.cpu.pkru = s.cpu.pkru →
       BytesAt prof.feat t (Addr.add env.code.base k) bs := fun h h1 h2 =>
@@ -563,7 +563,7 @@ theorem site_miss {HL' : HostLayout} {off H T F n : Nat} {hd tail : List Byte} {
     rw [hw'.mem]
     refine x86_readByte_writeBytes_other _ _ _ _ henv.noalias (fun i hi' heq => ha ?_)
     rw [zellicX86_toBytesLE_length] at hi'
-    have := span_add_toNat henv.ctx_canon (i := 0xF8 + i) (by show 0xF8 + i ≤ 0x118; omega)
+    have := span_add_toNat henv.ctx_canon (i := 0xF8 + i) (by show 0xF8 + i ≤ 0x918; omega)
     rw [heq, addr_add_add]
     change (Addr.add env.ctx (0xF8 + i)).toNat = env.ctx.toNat + (0xF8 + i) at this
     have g1 : env.ctx.toNat + 0xF8 ≤ (Addr.add env.ctx (0xF8 + i)).toNat := by rw [this]; omega
@@ -573,7 +573,7 @@ theorem site_miss {HL' : HostLayout} {off H T F n : Nat} {hd tail : List Byte} {
     intro o ho
     refine rd64_congr fun i hi' => hbyte _ ?_
     rw [addr_add_add]
-    have := span_add_toNat henv.ctx_canon (i := o + i) (by show o + i ≤ 0x118; omega)
+    have := span_add_toNat henv.ctx_canon (i := o + i) (by show o + i ≤ 0x918; omega)
     change (Addr.add env.ctx (o + i)).toNat = env.ctx.toNat + (o + i) at this
     omega
   have htab : TablesHold ver cfg env top t.proc.mm.mem := by

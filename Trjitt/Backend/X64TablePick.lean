@@ -54,7 +54,7 @@ theorem PickCode.imp {P Q : Nat → List Byte → Prop} {k hit bad : Nat}
 /-- The context words and the table the lookup reads. -/
 structure PickFrame (feat : Features) (X : Act) (ctx : Addr) (n : Nat) (tab : Addr)
     (ext : Nat → ExtEntry) : Prop where
-  ctxR   : X86SpanPerm feat X.s0 ⟨ctx, 0x118⟩ .read
+  ctxR   : X86SpanPerm feat X.s0 ⟨ctx, 0x918⟩ .read
   countK : ∀ i, i < 8 → ¬ X.W (Addr.add (Addr.add ctx 0x110) i)
   ptrK   : ∀ i, i < 8 → ¬ X.W (Addr.add (Addr.add ctx 0x108) i)
   count  : rd64 X.s0.proc.mm.mem (Addr.add ctx 0x110) = BitVec.ofNat 64 n
@@ -90,8 +90,8 @@ theorem pick_run (F : PickFrame prof.feat X ctx n tab ext)
       searchRegs g sp r10v ctx (BitVec.ofNat 64 n) r13v r14v, mem, vec, false,
       BitVec.ofNat 64 n &&& BitVec.ofNat 64 n == 0⟩ o vs) := by
     dsimp only [searchRegs] at h
-    kstep (Run.load64 h r12 r11 0x110 (k0 + 7) ⟨ctx, 0x118⟩ 0x110 (BitVec.ofNat 64 n) C.count
-      F.ctxR (show 0x110 + 8 ≤ 0x118 by decide) (ea_base rfl sext_i32_0x110)
+    kstep (Run.load64 h r12 r11 0x110 (k0 + 7) ⟨ctx, 0x918⟩ 0x110 (BitVec.ofNat 64 n) C.count
+      F.ctxR (show 0x110 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0x110)
       ((h.kept64 F.countK).trans F.count)) => s1 h1
     refine (Run.reg h1 (K.test64rr h1.is r12 r12 (k0 + 10) (h1.code C.test_cnt)) rfl).mono ?_
     intro s2 h2
@@ -112,8 +112,8 @@ theorem pick_run (F : PickFrame prof.feat X ctx n tab ext)
       o vs) := by
     dsimp only [searchRegs] at h7
     kstep (Run.jcc_fall h7 C.je_cnt rfl (cc_e_f hz0)) => s8 h8
-    kstep (Run.load64 h8 r11 r11 0x108 (k0 + 23) ⟨ctx, 0x118⟩ 0x108 tab C.ptr F.ctxR
-      (show 0x108 + 8 ≤ 0x118 by decide) (ea_base rfl sext_i32_0x108)
+    kstep (Run.load64 h8 r11 r11 0x108 (k0 + 23) ⟨ctx, 0x918⟩ 0x108 tab C.ptr F.ctxR
+      (show 0x108 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0x108)
       ((h8.kept64 F.ptrK).trans F.ptr)) => s9 h9
     kreg h9 (K.test64rr h9.is r11 r11 (k0 + 26) (h9.code C.test_ptr)) => s10 h10
     kstep (Run.jcc_fall h10 C.je_ptr rfl (cc_e_f htz)) => s11 h11

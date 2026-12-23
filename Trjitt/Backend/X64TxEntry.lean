@@ -211,7 +211,7 @@ theorem tx_low (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) {sp : HostSpan} (h : sp
   have hc : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 := by omega
   rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · show 2 ^ 32 + (2 ^ 31 - 4096) ≤ 2 ^ 43; omega
-  · show 2 ^ 33 + 280 ≤ 2 ^ 43; omega
+  · show 2 ^ 33 + 2328 ≤ 2 ^ 43; omega
   · show 2 ^ 34 + (112 * D + 4088 + 8) ≤ 2 ^ 43; omega
   · show 2 ^ 39 + vm.mem.rodata.data.size ≤ 2 ^ 43; omega
   · show 2 ^ 40 + vm.mem.stack.data.size ≤ 2 ^ 43; omega
@@ -259,7 +259,7 @@ theorem tx_pre (prof : Profile) (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) (hs : 
   · refine Eq.trans (load64_congr fun j hj => ?_) (h.ctx.word k hk)
     show (txMem A img vm cow).readByte (((A).ctx.add (8 * k)).add j) = (entryMem A img vm).readByte (((A).ctx.add (8 * k)).add j)
     rw [addr_add_add]
-    exact tx_same hm hD m1 (show 8 * k + j < 280 by omega)
+    exact tx_same hm hD m1 (show 8 * k + j < 2328 by omega)
 
 theorem two_pow_toNat {x : Nat} (h : x < 2 ^ 47) : (BitVec.ofNat 64 x).toNat = x := by
   rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
@@ -291,7 +291,7 @@ theorem env_low {n : Nat} (hD : D < 2 ^ 31) :
       (oracleEnv (txAbi D n)).stack.base.toNat + (oracleEnv (txAbi D n)).stack.len ≤ 2 ^ 39 ∧
       (oracleEnv (txAbi D n)).code.base.toNat + (oracleEnv (txAbi D n)).code.len ≤ 2 ^ 39 := by
   refine ⟨?_, ?_, ?_⟩
-  · show 2 ^ 33 + 280 ≤ 2 ^ 39; omega
+  · show 2 ^ 33 + 2328 ≤ 2 ^ 39; omega
   · show 2 ^ 34 + (112 * D + 4088 + 8) ≤ 2 ^ 39; omega
   · show 2 ^ 32 + (2 ^ 31 - 4096) ≤ 2 ^ 39; omega
 
@@ -323,7 +323,7 @@ theorem tx_mapped (prof : Profile) (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) :
     refine Eq.trans (load64_congr fun j hj => ?_) (hctx.word k hk)
     show (txMem A img vm cow).readByte (((A).ctx.add (8 * k)).add j) = (entryMem A img vm).readByte (((A).ctx.add (8 * k)).add j)
     rw [addr_add_add]
-    exact tx_same hm hD m1 (show 8 * k + j < 280 by omega)
+    exact tx_same hm hD m1 (show 8 * k + j < 2328 by omega)
   have hflat : ∀ rid, (⟨(txLayout D vm.mem cow).flatPtr rid, (getRegion vm.mem rid).data.size⟩ : HostSpan) = ((A).arena vm.mem).regionSpan rid := by
     intro rid; cases rid <;> rfl
   have mflat := region_mem A vm.mem

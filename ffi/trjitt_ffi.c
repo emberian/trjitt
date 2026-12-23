@@ -65,7 +65,7 @@ void *trjitt_wx_take_pages(size_t len, size_t page) {
 /*
  * Single-source native ABI structs (`TrjittNativeCtx`, `TrjittExtRegion`, `TrjittHostConfig`,
  * `LeanSvmJitContext`) are included directly from `include/trjitt_host.h` and
- * `include/lean_svm_jit.h` above. `TrjittNativeCtx` (`0x118` = 280 B) is distinct from
+ * `include/lean_svm_jit.h` above. `TrjittNativeCtx` (`0x918` = 2328 B) is distinct from
  * `LeanSvmJitContext` (`0xCC0` = 3264 B); they share only the 0x68-byte prefix (`regs[11]`,
  * `cu`, `exit_code`, `syscall_id`) and diverge at +0x68.
  */
@@ -89,7 +89,8 @@ _Static_assert(offsetof(TrjittNativeCtx, fault_len) == 0x100, "TrjittNativeCtx.f
 _Static_assert(offsetof(TrjittNativeCtx, fault_kind) == 0x104, "TrjittNativeCtx.fault_kind offset");
 _Static_assert(offsetof(TrjittNativeCtx, ext_regions_ptr) == 0x108, "TrjittNativeCtx.ext_regions_ptr offset");
 _Static_assert(offsetof(TrjittNativeCtx, ext_regions_count) == 0x110, "TrjittNativeCtx.ext_regions_count offset");
-_Static_assert(sizeof(TrjittNativeCtx) == 0x118, "TrjittNativeCtx size == 280");
+_Static_assert(offsetof(TrjittNativeCtx, region_guess) == 0x118, "TrjittNativeCtx.region_guess offset");
+_Static_assert(sizeof(TrjittNativeCtx) == 0x918, "TrjittNativeCtx size == 2328");
 _Static_assert(sizeof(TrjittExtRegion) == 0x20, "TrjittExtRegion size == 32");
 _Static_assert(sizeof(TrjittHostConfig) == 0x20, "TrjittHostConfig size == 32");
 

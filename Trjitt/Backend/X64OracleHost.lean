@@ -62,7 +62,7 @@ theorem answerState_check (henv : EnvOk feat env s) (feat' : Features) (pkru : B
   rw [answerState_mem]
   exact x86_writeBytes_preserves_check _ _ _ _ _ _ _ henv.noalias
 
-theorem ctx_add_toNat (henv : EnvOk feat env s) {i : Nat} (hi : i ≤ 0x118) :
+theorem ctx_add_toNat (henv : EnvOk feat env s) {i : Nat} (hi : i ≤ 0x918) :
     (env.ctx.add i).toNat = env.ctx.toNat + i :=
   span_add_toNat (sp := env.ctxSpan) henv.ctx_canon hi
 
@@ -82,7 +82,7 @@ theorem answerState_hit (henv : EnvOk feat env s) {j : Nat} (hj : j < 100) :
   unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at hcan
   dsimp only at hcan
   have hmap : (s.proc.mm.mem.map (pageOf (env.ctx.add j))).isSome = true :=
-    x86_mapped_of_check_none (henv.ctx_write j (by show j < 0x118; omega)).2
+    x86_mapped_of_check_none (henv.ctx_write j (by show j < 0x918; omega)).2
   rw [answerState_mem, x86_readByte_writeBytes_hit _ _ _ j (by rw [answerBytes_length]; exact hj)
     henv.noalias (by rw [answerBytes_length]; omega) hmap, answerBytes_getElem]
 
@@ -124,7 +124,7 @@ theorem answerState_holds (henv : EnvOk feat env s) :
   ⟨fun _ hi => answerState_reg henv hi, answerState_cu henv⟩
 
 theorem answerState_field64 (henv : EnvOk feat env s) {off : Nat} (h1 : 0x64 ≤ off)
-    (h2 : off + 8 ≤ 0x118) :
+    (h2 : off + 8 ≤ 0x918) :
     env.field64 (answerState env vm code s).proc.mm.mem off = env.field64 s.proc.mm.mem off := by
   unfold HostEnv.field64
   apply rd64_congr

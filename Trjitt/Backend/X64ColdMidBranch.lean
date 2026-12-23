@@ -200,12 +200,12 @@ theorem trap_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
   have L := L.1
   obtain ⟨cc, c3⟩ := itemsAt_append.mp hc
   obtain ⟨c1, c2, -⟩ := cc
-  krun h.storeI z rbx ctxOffFaultKind kind (.ctx 0x104) (by show _ ≤ 280; omega) ⟨rfl, Or.inr (by omega)⟩
+  krun h.storeI z rbx ctxOffFaultKind kind (.ctx 0x104) (by show _ ≤ 2328; omega) ⟨rfl, Or.inr (by omega)⟩
     (coldF_clear Rd.stk (by decide)) (by
       show g.rbx + _ = _
       rw [L.rbx, show ctxOffFaultKind.toBitVec.signExtend 64 = BitVec.ofNat 64 0x104 by decide]; rfl) c1 => s1 h1
   have h1' := h1.cast (F' := coldF HL' (frameG a q 1#64 (wordAt a E q)) (regOf st.vm)) rfl rfl fun f hf => List.mem_cons_of_mem _ hf
-  krun h1'.storeI z rbx ctxOffFaultLen 0 (.ctx 0x100) (by show _ ≤ 280; omega) ⟨rfl, Or.inr (by omega)⟩
+  krun h1'.storeI z rbx ctxOffFaultLen 0 (.ctx 0x100) (by show _ ≤ 2328; omega) ⟨rfl, Or.inr (by omega)⟩
     (coldF_clear Rd.stk (by decide)) (by
       show g.rbx + _ = _
       rw [L.rbx, show ctxOffFaultLen.toBitVec.signExtend 64 = BitVec.ofNat 64 0x100 by decide]; rfl) c2 => s2 h2

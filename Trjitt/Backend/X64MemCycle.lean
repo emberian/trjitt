@@ -125,8 +125,10 @@ theorem probeEntry_of_arrival (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : 
 theorem kept_reg : ∀ i : Fin 10, i.val ≠ 0 → hostReg i ∉ [rax, rcx, rdx, rbx, rsp, r15] := by decide
 theorem kept_no : ∀ i : Fin 10, i.val ≠ 0 → i.val.toUInt8 ≠ (0 : Sbpf.Reg) := by decide
 
-/-- Everything an answered call wrote, from the call site on. -/
-def CallW (a : X64Abi) (q : Nat) (D : Addr) (n : Nat) (x : Addr) : Prop := Zone a 0 (q + 24) true x ∨ InBuf D n x
+/-- Everything an answered call wrote, from the call site on: the call's own places, the buffer, and the guess
+    table that a region lookup learns into. -/
+def CallW (a : X64Abi) (q : Nat) (D : Addr) (n : Nat) (x : Addr) : Prop :=
+  Zone a 0 (q + 24) true x ∨ InBuf D n x ∨ (a.ctx.toNat + 0x118 ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x918)
 
 theorem served_done {c : SyscallCfg} {refund : Nat} (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hkeeps : SyscallKeeps sys)
@@ -162,30 +164,39 @@ theorem served_done {c : SyscallCfg} {refund : Nat} (hwf : AbiWf a) (hroom : Sta
   -- the frame of the whole call
   have F : MemFrame (CallW a q D nD) s0.proc.mm.mem s.proc.mm.mem := by
     rw [is.mem]
-    refine (hw1.frame.mono fun x hx => ?_).trans ((frC.mono fun x hx => ?_).trans (fr.mono fun x hx => .inr hx))
+    refine (hw1.frame.mono fun x hx => ?_).trans ((frC.mono fun x hx => ?_).trans (fr.mono fun x hx => .inr (.inl hx)))
     · left; exact hx.imp (fun h => ⟨by omega, h.2⟩) id
-    · left
-      unfold FastW StackBelow at hx
-      have hx' : (a.stackBase.toNat ≤ x.toNat ∧ x.toNat < a.stackBase.toNat + (q + 16)) ∨ (a.ctx.toNat + 0x60 ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x64) := hx
-      exact hx'.imp (fun h => ⟨by omega, by omega⟩) fun h => ⟨rfl, .inl ⟨by omega, by omega⟩⟩
+    · unfold FastW StackBelow at hx
+      have hx' : (a.stackBase.toNat ≤ x.toNat ∧ x.toNat < a.stackBase.toNat + (q + 16)) ∨ (a.ctx.toNat + 0x118 ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x918) := hx
+      exact hx'.imp (fun h => .inl ⟨by omega, by omega⟩) .inr
   have hpk' : s.cpu.pkru = s0.cpu.pkru := is.pkru.trans hw1.pkru
   have wr : Wrote (CallW a q D nD) s0 s := ⟨hpk', F⟩
   have above : ∀ x : Addr, a.stackBase.toNat + (q + 24) ≤ x.toNat → x.toNat < a.stackBase.toNat + (a.stackDepth + 8) →
       s.proc.mm.mem.readByte x = s0.proc.mm.mem.readByte x := fun x h1 h2 => F.read x (by
-    rintro (hz | hz)
+    have hcs := hwf.ctx_stack_nat
+    rintro (hz | hz | hz)
     · unfold Zone at hz; omega
-    · exact offStk x (by omega) h2 hz)
+    · exact offStk x (by omega) h2 hz
+    · omega)
   have codeOff : ∀ i, i < img.size → ¬ CallW a q D nD (a.codeBase.add i) := fun i hi => by
-    rintro (hz | hz)
+    rintro (hz | hz | hz)
     · exact zone_outside_code z hi hz
     · exact lD.off hmC (sp := a.codeSpan) hEC.code_canon hsep.2.2 (by show i < a.codeLen; omega) hz
+    · have hn : (a.codeBase.add i).toNat = a.codeBase.toNat + i :=
+        span_add_toNat (sp := a.codeSpan) hwf.codeCanon (show i ≤ a.codeLen by omega)
+      have hd := hwf.ctx_code
+      unfold HostSpan.disjoint at hd
+      dsimp only [X64Abi.codeSpan, X64Abi.ctxSpan] at hd
+      rw [hn] at hz
+      omega
   have hCtx : ∀ d, 0x68 ≤ d → d + 8 ≤ 0xF8 ∨ (0x108 ≤ d ∧ d + 8 ≤ 0x118) → load64 s.proc.mm.mem (a.ctx.add d) = load64 s0.proc.mm.mem (a.ctx.add d) := fun d h1 h2 => by
     refine wr.load64 fun i hi hx => ?_
     have e : ((a.ctx.add d).add i).toNat = a.ctx.toNat + (d + i) := by rw [addr_add_add, addr_add_toNat _ _ (by omega)]
-    rcases hx with hx | hx
+    rcases hx with hx | hx | hx
     · unfold Zone at hx; rw [e] at hx; omega
-    · refine lD.off hmC (sp := a.ctxSpan) hEC.ctx_canon hsep.1 (q := d + i) (by show _ < 0x118; omega) ?_
+    · refine lD.off hmC (sp := a.ctxSpan) hEC.ctx_canon hsep.1 (q := d + i) (by show _ < 0x918; omega) ?_
       rw [show Addr.add a.ctxSpan.base (d + i) = (a.ctx.add d).add i from (addr_add_add _ _ _).symm]; exact hx
+    · rw [e] at hx; omega
   have hT : (oracleEnv a).tramp s.proc.mm.mem = (oracleEnv a).tramp s0.proc.mm.mem := hCtx 0xB0 (by omega) (by omega)
   have hE : HostEnv arch.profile a img s :=
     { imgFits := himg

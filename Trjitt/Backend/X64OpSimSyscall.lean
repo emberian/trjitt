@@ -144,8 +144,8 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     · exact hH f hf
     · simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
       rcases hf with rfl | rfl
-      · exact ⟨show 0xB0 + 8 ≤ 280 by decide, rfl⟩
-      · exact ⟨show 0x108 + 8 ≤ 280 by decide, rfl⟩
+      · exact ⟨show 0xB0 + 8 ≤ 2328 by decide, rfl⟩
+      · exact ⟨show 0x108 + 8 ≤ 2328 by decide, rfl⟩
   obtain ⟨gC, gC1, gC2, hrun⟩ := hin z hsp hH' hne hcan hX
   refine X64Arch.OReachSide.trans ((oreach_of_execReach H hrun) _) ?_
   rintro s1 _ ⟨h1, rfl⟩
@@ -200,25 +200,25 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
     rcases hf with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
       rfl | rfl | rfl | rfl | rfl
-    · exact ⟨show 0x104 + 4 ≤ 280 by decide, rfl⟩
+    · exact ⟨show 0x104 + 4 ≤ 2328 by decide, rfl⟩
     · exact sw _ _ (by omega) (by omega) (fact1 (.w64 (.stk (q + 24 + 8)) _) (by kmem))
     · exact sw _ _ (by omega) (by omega) (fact1 (.w64 (.stk (q + 24 + 48)) _) (by kmem))
     · exact sw _ _ (by omega) (by omega) (fact1 (.w64 (.stk (q + 8)) _) (by kmem))
     · exact sw _ _ (by omega) (by omega) (fact1 (.w64 (.stk (q + 16)) _) (by kmem))
     · exact sw _ _ (by omega) (by omega) (fact1 (.w64 (.stk (q + 24 + 32)) _) (by kmem))
-    · exact ⟨show 0 + 8 ≤ 280 by decide, cw 0 (by decide)⟩
-    · exact ⟨show 8 + 8 ≤ 280 by decide, cw 1 (by decide)⟩
-    · exact ⟨show 16 + 8 ≤ 280 by decide, cw 2 (by decide)⟩
-    · exact ⟨show 24 + 8 ≤ 280 by decide, cw 3 (by decide)⟩
-    · exact ⟨show 32 + 8 ≤ 280 by decide, cw 4 (by decide)⟩
-    · exact ⟨show 40 + 8 ≤ 280 by decide, cw 5 (by decide)⟩
-    · exact ⟨show 48 + 8 ≤ 280 by decide, cw 6 (by decide)⟩
-    · exact ⟨show 56 + 8 ≤ 280 by decide, cw 7 (by decide)⟩
-    · exact ⟨show 64 + 8 ≤ 280 by decide, cw 8 (by decide)⟩
-    · exact ⟨show 72 + 8 ≤ 280 by decide, cw 9 (by decide)⟩
-    · exact ⟨show 0x58 + 8 ≤ 280 by decide, hhold.2⟩
-    · exact ⟨show 0x78 + 8 ≤ 280 by decide, hgmN.flat_ptr .stack⟩
-    · exact ⟨show 0x60 + 4 ≤ 280 by decide, rfl⟩
+    · exact ⟨show 0 + 8 ≤ 2328 by decide, cw 0 (by decide)⟩
+    · exact ⟨show 8 + 8 ≤ 2328 by decide, cw 1 (by decide)⟩
+    · exact ⟨show 16 + 8 ≤ 2328 by decide, cw 2 (by decide)⟩
+    · exact ⟨show 24 + 8 ≤ 2328 by decide, cw 3 (by decide)⟩
+    · exact ⟨show 32 + 8 ≤ 2328 by decide, cw 4 (by decide)⟩
+    · exact ⟨show 40 + 8 ≤ 2328 by decide, cw 5 (by decide)⟩
+    · exact ⟨show 48 + 8 ≤ 2328 by decide, cw 6 (by decide)⟩
+    · exact ⟨show 56 + 8 ≤ 2328 by decide, cw 7 (by decide)⟩
+    · exact ⟨show 64 + 8 ≤ 2328 by decide, cw 8 (by decide)⟩
+    · exact ⟨show 72 + 8 ≤ 2328 by decide, cw 9 (by decide)⟩
+    · exact ⟨show 0x58 + 8 ≤ 2328 by decide, hhold.2⟩
+    · exact ⟨show 0x78 + 8 ≤ 2328 by decide, hgmN.flat_ptr .stack⟩
+    · exact ⟨show 0x60 + 4 ≤ 2328 by decide, rfl⟩
   refine X64Arch.OReachSide.trans ((oreach_of_execReach H (sysBack_run (a := movedAbi a HL')
     (ver := ver) (cfg := cfg) (kR := kR)
     (v := fun i => (vmN.getReg i.toUInt8).toBitVec) (pcv := pc32.toBitVec.setWidth 64)

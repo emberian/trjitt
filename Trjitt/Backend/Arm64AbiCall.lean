@@ -216,7 +216,7 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
     · exact ⟨.inl (Nat.zero_le _), .inl (Nat.zero_le _)⟩
     · have := flat rid
       refine ⟨.inr ?_, .inr ?_⟩
-      · show ctxAt.toNat + 0x118 ≤ (callLayout.flatPtr rid).toNat; omega
+      · show ctxAt.toNat + 0x918 ≤ (callLayout.flatPtr rid).toNat; omega
       · show nativeAt.toNat + (80 * D + 4096) ≤ (callLayout.flatPtr rid).toNat; omega
   · rcases own sp h with rfl | ⟨rid, rfl⟩
     · exact .inl (Nat.zero_le _)

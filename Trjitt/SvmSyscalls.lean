@@ -34,7 +34,7 @@ Provides:
    - `sha256_fips180_4_vectors` & `mainnet_syscalls_and_serializer_witness`: kernel-verified
      FIPS 180-4 SHA-256 vectors, UTF-8 / panic / return-data / stack-height / `sol_sha256` syscall
      semantics, and duplicate-account input ABI serialization.
-3. **ABI-Locked `LeanSvmJitContext` (`0xCC0` = 3264B), `TrjittNativeCtx` (`0x118` = 280B),
+3. **ABI-Locked `LeanSvmJitContext` (`0xCC0` = 3264B), `TrjittNativeCtx` (`0x918` = 2328B),
    `TrjittExtRegion` (`0x20` = 32B), & `TrjittHostConfig` (`0x20` = 32B) Layout Proofs**:
    - Machine-checked offset tables proving exact field alignment with `include/lean_svm_jit.h`
      and `include/trjitt_host.h`, plus the shared `[0x00, 0x68)` prefix (`regs[11]`, `cu`,
@@ -2015,7 +2015,7 @@ theorem solanaBuiltin_memcpy_overlap_aborts (c : SyscallCfg) (st st1 : VmState)
   dsimp only
   simp only [h1, h2, h3, h4, h5, Bool.false_eq_true, ↓reduceIte, hcu, hlen, hov, decide_true, Bool.and_self]
 
-/-! ## 5. ABI-Locked `LeanSvmJitContext` (`0xCC0`), `TrjittNativeCtx` (`0x118`), `TrjittExtRegion` (`0x20`), & `TrjittHostConfig` (`0x20`) Layout Proofs -/
+/-! ## 5. ABI-Locked `LeanSvmJitContext` (`0xCC0`), `TrjittNativeCtx` (`0x918`), `TrjittExtRegion` (`0x20`), & `TrjittHostConfig` (`0x20`) Layout Proofs -/
 
 structure AbiField where
   name   : String
@@ -2044,7 +2044,7 @@ def leanSvmJitContextFields : List AbiField := [
   { name := "call_frames",        offset := 0xC0, size := 3072, align := 8 }
 ]
 
-/-- Exact field table for `TrjittNativeCtx` (`include/trjitt_host.h`, `sizeof == 0x118 == 280`). -/
+/-- Exact field table for `TrjittNativeCtx` (`include/trjitt_host.h`, `sizeof == 0x918 == 2328`). -/
 def trjittNativeCtxFields : List AbiField := [
   { name := "regs",               offset := 0x00,  size := 88, align := 8 },
   { name := "cu",                 offset := 0x58,  size := 8,  align := 8 },
@@ -2072,7 +2072,8 @@ def trjittNativeCtxFields : List AbiField := [
   { name := "fault_len",          offset := 0x100, size := 4,  align := 4 },
   { name := "fault_kind",         offset := 0x104, size := 4,  align := 4 },
   { name := "ext_regions_ptr",    offset := 0x108, size := 8,  align := 8 },
-  { name := "ext_regions_count",  offset := 0x110, size := 8,  align := 8 }
+  { name := "ext_regions_count",  offset := 0x110, size := 8,  align := 8 },
+  { name := "region_guess",       offset := 0x118, size := 2048, align := 4 }
 ]
 
 /-- Exact field table for `TrjittExtRegion` (`include/trjitt_host.h`, `sizeof == 0x20 == 32`). -/
@@ -2104,12 +2105,12 @@ def checkPackedAlignedLayout (fields : List AbiField) (expectedSize : Nat) : Boo
   go 0 fields
 
 /-- **Kernel-Verified C-ABI Struct Layout Theorem:**
-Certifies that `LeanSvmJitContext` (`0xCC0`), `TrjittNativeCtx` (`0x118`), `TrjittExtRegion`
+Certifies that `LeanSvmJitContext` (`0xCC0`), `TrjittNativeCtx` (`0x918`), `TrjittExtRegion`
 (`0x20`), and `TrjittHostConfig` (`0x20`) are naturally aligned, zero-padding, exact-size C structs
 sharing the identical `[0x00, 0x68)` prefix (`regs[11]`, `cu`, `exit_code`, `syscall_id`)! -/
 theorem svm_ctx_abi_layout_verified :
     checkPackedAlignedLayout leanSvmJitContextFields 0xCC0 = true ∧
-    checkPackedAlignedLayout trjittNativeCtxFields 0x118 = true ∧
+    checkPackedAlignedLayout trjittNativeCtxFields 0x918 = true ∧
     checkPackedAlignedLayout trjittExtRegionFields 0x20 = true ∧
     checkPackedAlignedLayout trjittHostConfigFields 0x20 = true ∧
     (leanSvmJitContextFields.take 4).map (fun f => (f.offset, f.size)) =

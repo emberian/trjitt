@@ -712,10 +712,23 @@ instance grew_emitAdd64rm {b₀ : CodeBuf} (b : CodeBuf) (dst base : X64Reg)
   h.pure (by rcases b with ⟨_, _, _⟩; rfl)
     (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitAdd64rm; x64_prefix)
 
+instance grew_emitSub64rm {b₀ : CodeBuf} (b : CodeBuf) (dst base : X64Reg)
+    (disp : Int32) [h : Grew b₀ b] : Grew b₀ (emitSub64rm b dst base disp) :=
+  h.pure (by rcases b with ⟨_, _, _⟩; rfl)
+    (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitSub64rm; x64_prefix)
+
+instance grew_emitGuessSlot {b₀ : CodeBuf} (b : CodeBuf) (dst src ctx : X64Reg) [h : Grew b₀ b] :
+    Grew b₀ (emitGuessSlot b dst src ctx) := by
+  unfold emitGuessSlot; infer_instance
+
 instance grew_emitCmp64rm {b₀ : CodeBuf} (b : CodeBuf) (dst base : X64Reg)
     (disp : Int32) [h : Grew b₀ b] : Grew b₀ (emitCmp64rm b dst base disp) :=
   h.pure (by rcases b with ⟨_, _, _⟩; rfl)
     (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitCmp64rm; x64_prefix)
+
+instance grew_emitGuessTry {b₀ : CodeBuf} (b : CodeBuf) (wr : Bool) (span : UInt32) [h : Grew b₀ b] :
+    Grew b₀ (emitGuessTry b wr span) := by
+  unfold emitGuessTry; cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
 
 instance grew_emitImm64Compact {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg)
     (v : UInt64) [Grew b₀ b] : Grew b₀ (emitImm64Compact b dst v) := by

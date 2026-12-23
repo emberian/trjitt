@@ -383,12 +383,32 @@ struct TrjittNativeCtx {
     fault_kind: u32,
     ext_regions_ptr: *const TrjittExtRegion,
     ext_regions_count: u64,
+    region_guess: [u32; REGION_GUESS_COUNT],
+}
+
+/// `region_guess` of `include/trjitt_host.h`: which table entry to try first for a guest page.
+/// Native code checks a guess before it uses it.
+const REGION_GUESS_SHIFT: u32 = 13;
+const REGION_GUESS_COUNT: usize = 512;
+
+/// As `trjitt_host_guess_regions`: where entries share a page, the one that starts there first is kept.
+fn guess_regions(guess: &mut [u32; REGION_GUESS_COUNT], table: &[TrjittExtRegion]) {
+    for (i, r) in table.iter().enumerate().rev() {
+        if r.len == 0 {
+            continue;
+        }
+        let first = r.vm_addr >> REGION_GUESS_SHIFT;
+        let last = (r.vm_addr + r.len - 1) >> REGION_GUESS_SHIFT;
+        for page in first..=last.min(first + REGION_GUESS_COUNT as u64 - 1) {
+            guess[page as usize % REGION_GUESS_COUNT] = i as u32;
+        }
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<TrjittExtRegion>() == 0x20);
 const _: () = assert!(std::mem::size_of::<TrjittHostConfig>() == 0x20);
-const _: () = assert!(std::mem::size_of::<TrjittNativeCtx>() == 0x118);
-const _: () = assert!(std::mem::size_of::<TrjittHostCtx>() == 0x150);
+const _: () = assert!(std::mem::size_of::<TrjittNativeCtx>() == 0x918);
+const _: () = assert!(std::mem::size_of::<TrjittHostCtx>() == 0x950);
 
 /// `TrjittHostCtx` of `include/trjitt_host.h`: the context native code sees, then this adapter's
 /// own pointer, then the state of `trjitt_host_enable_region_mem`.
@@ -1045,6 +1065,10 @@ fn fill_regions<const N: usize>(
         table.as_ptr().cast()
     };
     ctx.ext_regions_count = count as u64;
+    // SAFETY: the loop above wrote the first `count` entries.
+    guess_regions(&mut ctx.region_guess, unsafe {
+        std::slice::from_raw_parts(table.as_ptr().cast(), count)
+    });
     !native
         || (addressable
             && below_la48(
@@ -1576,6 +1600,7 @@ impl TrjittJitProgram {
                 fault_kind: FAULT_NONE,
                 ext_regions_ptr: std::ptr::null(),
                 ext_regions_count: 0,
+                region_guess: [0; REGION_GUESS_COUNT],
             },
             state: std::ptr::null_mut(),
             host_callback: std::ptr::null(),

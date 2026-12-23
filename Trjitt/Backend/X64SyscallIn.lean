@@ -221,36 +221,36 @@ theorem sysCall_run {q k3 bias : Nat} {c' : Bool} {s0 s3 : State} {g : Gprs} {ha
     => s7 h7
   replace h7 := h7.cast es rfl (fun _ hf => hf)
   have h10 := h7
-  krun h10.storeW z rdx 0x64 rax (.ctx 0x64) (show 0x64 + 4 ≤ 280 by decide)
+  krun h10.storeW z rdx 0x64 rax (.ctx 0x64) (show 0x64 + 4 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b1 => s11 h11
-  krun h11.storeI z rdx 0x60 0 (.ctx 0x60) (show 0x60 + 4 ≤ 280 by decide)
+  krun h11.storeI z rdx 0x60 0 (.ctx 0x60) (show 0x60 + 4 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b2 => s12 h12
-  krun h12.storeI z rdx 0x104 0 (.ctx 0x104) (show 0x104 + 4 ≤ 280 by decide)
+  krun h12.storeI z rdx 0x104 0 (.ctx 0x104) (show 0x104 + 4 ≤ 2328 by decide)
     ⟨rfl, Or.inr (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b3 => s13 h13
-  krun h13.store z rdx 0 rbx (.ctx 0) (show 0 + 8 ≤ 280 by decide)
+  krun h13.store z rdx 0 rbx (.ctx 0) (show 0 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b4 => s14 h14
-  krun h14.store z rdx 8 rdi (.ctx 8) (show 8 + 8 ≤ 280 by decide)
+  krun h14.store z rdx 8 rdi (.ctx 8) (show 8 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b5 => s15 h15
-  krun h15.store z rdx 16 rsi (.ctx 16) (show 16 + 8 ≤ 280 by decide)
+  krun h15.store z rdx 16 rsi (.ctx 16) (show 16 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b6 => s16 h16
-  krun h16.store z rdx 24 r8 (.ctx 24) (show 24 + 8 ≤ 280 by decide)
+  krun h16.store z rdx 24 r8 (.ctx 24) (show 24 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b7 => s17 h17
-  krun h17.store z rdx 32 r9 (.ctx 32) (show 32 + 8 ≤ 280 by decide)
+  krun h17.store z rdx 32 r9 (.ctx 32) (show 32 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b8 => s18 h18
-  krun h18.store z rdx 40 r10 (.ctx 40) (show 40 + 8 ≤ 280 by decide)
+  krun h18.store z rdx 40 r10 (.ctx 40) (show 40 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b9 => s19 h19
-  krun h19.store z rdx 48 r11 (.ctx 48) (show 48 + 8 ≤ 280 by decide)
+  krun h19.store z rdx 48 r11 (.ctx 48) (show 48 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b10 => s20 h20
-  krun h20.store z rdx 56 r12 (.ctx 56) (show 56 + 8 ≤ 280 by decide)
+  krun h20.store z rdx 56 r12 (.ctx 56) (show 56 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b11 => s21 h21
-  krun h21.store z rdx 64 r13 (.ctx 64) (show 64 + 8 ≤ 280 by decide)
+  krun h21.store z rdx 64 r13 (.ctx 64) (show 64 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b12 => s22 h22
-  krun h22.store z rdx 72 r14 (.ctx 72) (show 72 + 8 ≤ 280 by decide)
+  krun h22.store z rdx 72 r14 (.ctx 72) (show 72 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b13 => s23 h23
   krun h23.load z rax rsp 48 (.stk (q + 24 + 32)) r10v (by kmem) (eas 48) b14 => s24 h24
-  krun h24.store z rdx 80 rax (.ctx 80) (show 80 + 8 ≤ 280 by decide)
+  krun h24.store z rdx 80 rax (.ctx 80) (show 80 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b15 => s25 h25
-  krun h25.store z rdx 0x58 r15 (.ctx 0x58) (show 0x58 + 8 ≤ 280 by decide)
+  krun h25.store z rdx 0x58 r15 (.ctx 0x58) (show 0x58 + 8 ≤ 2328 by decide)
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b16 => s26 h26
   krun h26.load z rax rdx 0xB0 (.ctx 0xB0) T (by kmem) (ea_ctxt rfl (by decide +kernel)) b17 => s27 h27
 

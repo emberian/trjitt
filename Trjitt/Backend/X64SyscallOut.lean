@@ -69,7 +69,7 @@ theorem held_of_tables (hwf : AbiWf a) {s s' : State} {F : List Fact} (hw : Wrot
     omega
   | ctx o =>
     rw [hloc] at h1 hx
-    have h1' : o + f.len ≤ 280 := h1
+    have h1' : o + f.len ≤ 2328 := h1
     have e : ((Loc.ctx o).addr a).add i = a.ctx.add (o + i) := addr_add_add _ _ _
     rw [e, addr_add_toNat _ _ (by omega)] at hx
     omega
@@ -355,7 +355,7 @@ theorem sysBack_run {q K bias kR : Nat} {s0 : State} {refresh epi : UInt32} {v :
       (fun f hf => List.mem_cons_of_mem _ hf)
     have hco := htr.consume
     simp only [trConsume, ItemsAt] at hco
-    krun h3.storeI z rdi 0x104 0 (.ctx 0x104) (show 0x104 + 4 ≤ 280 by decide)
+    krun h3.storeI z rdi 0x104 0 (.ctx 0x104) (show 0x104 + 4 ≤ 2328 by decide)
       ⟨rfl, Or.inr (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) hco.1 => s4 h4
     replace h4 := h4.cast (k' := oResume K) (by unfold oResume trConsume; klen) rfl (fun _ hf => hf)
     obtain ⟨x1, x2, x3, x4, x5, x6, x7⟩ := fin h4 rfl rfl (fun f hf => by

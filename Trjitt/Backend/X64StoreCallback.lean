@@ -330,8 +330,8 @@ theorem cow_head {X : Act} {ctx : Addr} {n : Nat} {tab : Addr} {ext : Nat → Ex
   dsimp only [searchRegs] at h
   kstep (Run.load64 h r13 rsp 64 450 X.stack (lo + 64) ctx C.ctx hX.read (by omega)
     (ea_off rfl sext_i32_64) ((h.kept64 F.slotK).trans F.slot)) => s1 h1
-  kstep (Run.load64 h1 r14 r13 0xB0 457 ⟨ctx, 0x118⟩ 0xB0 tr C.tramp F.ctxR
-    (show 0xB0 + 8 ≤ 0x118 by decide) (ea_base rfl sext_i32_0xB0)
+  kstep (Run.load64 h1 r14 r13 0xB0 457 ⟨ctx, 0x918⟩ 0xB0 tr C.tramp F.ctxR
+    (show 0xB0 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0xB0)
     ((h1.kept64 (F.ctxK 0xB0 8 (by decide))).trans htr)) => s2 h2
   have h3 := K.test64rr h2.is r14 r14 460 (h2.code C.test)
   refine (Run.reg h2 h3 rfl).mono ?_
@@ -392,9 +392,9 @@ structure CtxArgs (ctx : Addr) (mem : ZellicX86.Memory) (cu va : BitVec 64) (len
 /-- What the context stores need of the activation: a canonical writable context apart from the
     native stack, whose scratch fields may be written. -/
 structure CtxFrame (feat : Features) (X : Act) (ctx : Addr) : Prop where
-  canon : (⟨ctx, 0x118⟩ : HostSpan).canonicalLa48
-  write : X86SpanPerm feat X.s0 ⟨ctx, 0x118⟩ .write
-  apart : (⟨ctx, 0x118⟩ : HostSpan).disjoint X.stack
+  canon : (⟨ctx, 0x918⟩ : HostSpan).canonicalLa48
+  write : X86SpanPerm feat X.s0 ⟨ctx, 0x918⟩ .write
+  apart : (⟨ctx, 0x918⟩ : HostSpan).disjoint X.stack
   lowW  : ∀ i, 0x58 ≤ i → i < 0x64 → X.W (Addr.add ctx i)
   highW : ∀ i, 0xF8 ≤ i → i < 0x108 → X.W (Addr.add ctx i)
 
@@ -404,10 +404,10 @@ variable {prof : Profile} {X : Act} {st : State} {e ctx : Addr} {q : Nat}
   {g : Gprs} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool} {vs : List (BitVec 64)}
 
 theorem CtxFrame.sep (F : CtxFrame prof.feat X ctx) (hX : ActOk prof.feat X) {o n : Nat}
-    (h : o + n ≤ 0x118) : ∀ i, i < n → ∀ j, j < X.stack.len →
+    (h : o + n ≤ 0x918) : ∀ i, i < n → ∀ j, j < X.stack.len →
       Addr.add (Addr.add ctx o) i ≠ Addr.add X.stack.base j := by
   intro i hi j hj heq
-  have h1 := span_add_toNat F.canon (i := o + i) (by show o + i ≤ 0x118; omega)
+  have h1 := span_add_toNat F.canon (i := o + i) (by show o + i ≤ 0x918; omega)
   have h2 := span_add_toNat hX.canon (i := j) (by omega)
   have hd := F.apart
   unfold HostSpan.disjoint at hd
@@ -442,30 +442,30 @@ theorem cow_saves (hX : ActOk prof.feat X)
 
 /-- The five stores leave the fault arguments, whatever the memory before them. -/
 theorem ctxArgs_stored {W : Addr → Prop} {s0 : State} {feat : Features}
-    (hcan : (⟨ctx, 0x118⟩ : HostSpan).canonicalLa48)
-    (hwr : X86SpanPerm feat s0 ⟨ctx, 0x118⟩ .write)
+    (hcan : (⟨ctx, 0x918⟩ : HostSpan).canonicalLa48)
+    (hwr : X86SpanPerm feat s0 ⟨ctx, 0x918⟩ .write)
     (h : MemFrame W s0.proc.mm.mem mem) (cu va : BitVec 64) (len : BitVec 32) :
     CtxArgs ctx (wr32 (wr32 (wr32 (wr64 (wr64 mem (Addr.add ctx 0x58) cu) (Addr.add ctx 0xF8) va)
       (Addr.add ctx 0x100) len) (Addr.add ctx 0x104) 2) (Addr.add ctx 0x60) 0) cu va len := by
-  have hb : ctx.toNat + 0x118 < 2 ^ 47 := hcan
+  have hb : ctx.toNat + 0x918 < 2 ^ 47 := hcan
   have f0 : MemFrame (fun _ => True) s0.proc.mm.mem mem := h.mono fun _ _ => trivial
   have f1 := f0.wr64 (Addr.add ctx 0x58) cu fun _ _ => trivial
   have f2 := f1.wr64 (Addr.add ctx 0xF8) va fun _ _ => trivial
   have f3 := f2.wr32 (Addr.add ctx 0x100) len fun _ _ => trivial
   have f4 := f3.wr32 (Addr.add ctx 0x104) 2 fun _ _ => trivial
-  have nw : ∀ o' n, o' + n ≤ 0x118 → (Addr.add ctx o').toNat + n ≤ 2 ^ 64 := fun o' n h1 => by
-    have := span_add_toNat hcan (i := o') (by show o' ≤ 0x118; omega)
+  have nw : ∀ o' n, o' + n ≤ 0x918 → (Addr.add ctx o').toNat + n ≤ 2 ^ 64 := fun o' n h1 => by
+    have := span_add_toNat hcan (i := o') (by show o' ≤ 0x918; omega)
     dsimp only at this
     omega
-  have sp : ∀ (o1 n1 o2 n2 : Nat), o1 + n1 ≤ o2 ∨ o2 + n2 ≤ o1 → o1 + n1 ≤ 0x118 →
-      o2 + n2 ≤ 0x118 → Sep (Addr.add ctx o1) n1 (Addr.add ctx o2) n2 :=
-    fun o1 n1 o2 n2 h1 h2 h3 => sep_span (sp := ⟨ctx, 0x118⟩) hcan h1 h2 h3
+  have sp : ∀ (o1 n1 o2 n2 : Nat), o1 + n1 ≤ o2 ∨ o2 + n2 ≤ o1 → o1 + n1 ≤ 0x918 →
+      o2 + n2 ≤ 0x918 → Sep (Addr.add ctx o1) n1 (Addr.add ctx o2) n2 :=
+    fun o1 n1 o2 n2 h1 h2 h3 => sep_span (sp := ⟨ctx, 0x918⟩) hcan h1 h2 h3
   have mp : ∀ {m' : ZellicX86.Memory}, MemFrame (fun _ => True) s0.proc.mm.mem m' →
-      ∀ o' n, o' + n ≤ 0x118 → ∀ k, k < n →
+      ∀ o' n, o' + n ≤ 0x918 → ∀ k, k < n →
         (m'.map (pageOf (Addr.add (Addr.add ctx o') k))).isSome = true :=
     fun hr o' n h1 k hk => by
       rw [addr_add_add]
-      exact hr.mapped (sp := ⟨ctx, 0x118⟩) hwr (show o' + k < 0x118 by omega)
+      exact hr.mapped (sp := ⟨ctx, 0x918⟩) hwr (show o' + k < 0x918 by omega)
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · rw [rd64_wr32_other f4.noalias (sp 0x58 8 0x60 4 (by decide) (by decide) (by decide)),
       rd64_wr32_other f3.noalias (sp 0x58 8 0x104 4 (by decide) (by decide) (by decide)),
@@ -485,7 +485,7 @@ theorem ctxArgs_stored {W : Addr → Prop} {s0 : State} {feat : Features}
 
 /-- A step that stores a 64-bit word in the context. -/
 theorem Run.ctx64 (F : CtxFrame prof.feat X ctx) (hX : ActOk prof.feat X) {rip rip' : Addr}
-    {o d : Nat} {v : BitVec 64} (hd : d + 8 ≤ 0x118)
+    {o d : Nat} {v : BitVec 64} (hd : d + 8 ≤ 0x918)
     (hW : ∀ i, i < 8 → X.W (Addr.add (Addr.add ctx d) i))
     (h : Run X st ⟨rip, g, mem, vec, cf, zf⟩ o vs)
     (t : ExecSteps prof 1 st (fun s' => Is X.s0.cpu.pkru X.s0.cpu.rflags.df s'
@@ -497,7 +497,7 @@ theorem Run.ctx64 (F : CtxFrame prof.feat X ctx) (hX : ActOk prof.feat X) {rip r
 
 /-- A step that stores a 32-bit word in the context. -/
 theorem Run.ctx32 (F : CtxFrame prof.feat X ctx) (hX : ActOk prof.feat X) {rip rip' : Addr}
-    {o d : Nat} {v : BitVec 32} (hd : d + 4 ≤ 0x118)
+    {o d : Nat} {v : BitVec 32} (hd : d + 4 ≤ 0x918)
     (hW : ∀ i, i < 4 → X.W (Addr.add (Addr.add ctx d) i))
     (h : Run X st ⟨rip, g, mem, vec, cf, zf⟩ o vs)
     (t : ExecSteps prof 1 st (fun s' => Is X.s0.cpu.pkru X.s0.cpu.rflags.df s'
@@ -521,28 +521,28 @@ theorem cow_args (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
   have high : ∀ o' n, 0xF8 ≤ o' → o' + n ≤ 0x108 → ∀ i, i < n →
       X.W (Addr.add (Addr.add ctx o') i) := fun o' n h1 h2 i hi => by
     rw [addr_add_add]; exact F.highW _ (by omega) (by omega)
-  have t1 := K.mov64mr h.is rdi 0x58 r15 482 ⟨ctx, 0x118⟩ 0x58 (h.code C.stCu) (h.perm F.write)
-    (by show 0x58 + 8 ≤ 0x118; decide) (ea_base hdi sext_i32_0x58)
+  have t1 := K.mov64mr h.is rdi 0x58 r15 482 ⟨ctx, 0x918⟩ 0x58 (h.code C.stCu) (h.perm F.write)
+    (by show 0x58 + 8 ≤ 0x918; decide) (ea_base hdi sext_i32_0x58)
   refine ExecSteps.step (Run.ctx64 F hX (d := 0x58) (by decide)
     (low 0x58 8 (by decide) (by decide)) h t1) ?_
   intro s1 h1
-  have t2 := K.mov64mr h1.is rdi 0xF8 rax 489 ⟨ctx, 0x118⟩ 0xF8 (h1.code C.stVaddr)
-    (h1.perm F.write) (by show 0xF8 + 8 ≤ 0x118; decide) (ea_base hdi sext_i32_0xF8)
+  have t2 := K.mov64mr h1.is rdi 0xF8 rax 489 ⟨ctx, 0x918⟩ 0xF8 (h1.code C.stVaddr)
+    (h1.perm F.write) (by show 0xF8 + 8 ≤ 0x918; decide) (ea_base hdi sext_i32_0xF8)
   refine ExecSteps.step (Run.ctx64 F hX (d := 0xF8) (by decide)
     (high 0xF8 8 (by decide) (by decide)) h1 t2) ?_
   intro s2 h2
-  have t3 := K.mov32mr h2.is rdi 0x100 rcx 495 ⟨ctx, 0x118⟩ 0x100 (h2.code C.stLen)
-    (h2.perm F.write) (by show 0x100 + 4 ≤ 0x118; decide) (ea_base hdi sext_i32_0x100)
+  have t3 := K.mov32mr h2.is rdi 0x100 rcx 495 ⟨ctx, 0x918⟩ 0x100 (h2.code C.stLen)
+    (h2.perm F.write) (by show 0x100 + 4 ≤ 0x918; decide) (ea_base hdi sext_i32_0x100)
   refine ExecSteps.step (Run.ctx32 F hX (d := 0x100) (by decide)
     (high 0x100 4 (by decide) (by decide)) h2 t3) ?_
   intro s3 h3
-  have t4 := K.mov32mi h3.is rdi 0x104 2 505 ⟨ctx, 0x118⟩ 0x104 (h3.code C.stKind)
-    (h3.perm F.write) (by show 0x104 + 4 ≤ 0x118; decide) (ea_base hdi sext_i32_0x104)
+  have t4 := K.mov32mi h3.is rdi 0x104 2 505 ⟨ctx, 0x918⟩ 0x104 (h3.code C.stKind)
+    (h3.perm F.write) (by show 0x104 + 4 ≤ 0x918; decide) (ea_base hdi sext_i32_0x104)
   refine ExecSteps.step (Run.ctx32 F hX (d := 0x104) (by decide)
     (high 0x104 4 (by decide) (by decide)) h3 t4) ?_
   intro s4 h4
-  have t5 := K.mov32mi h4.is rdi 0x60 0 512 ⟨ctx, 0x118⟩ 0x60 (h4.code C.stExit)
-    (h4.perm F.write) (by show 0x60 + 4 ≤ 0x118; decide) (ea_base hdi sext_i32_0x60)
+  have t5 := K.mov32mi h4.is rdi 0x60 0 512 ⟨ctx, 0x918⟩ 0x60 (h4.code C.stExit)
+    (h4.perm F.write) (by show 0x60 + 4 ≤ 0x918; decide) (ea_base hdi sext_i32_0x60)
   refine (Run.ctx32 F hX (d := 0x60) (by decide)
     (low 0x60 4 (by decide) (by decide)) h4 t5).mono ?_
   intro s5 h5
@@ -552,7 +552,7 @@ theorem CtxArgs.push (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
     {cu va v : BitVec 64} {len : BitVec 32} {o : Nat} (h : CtxArgs ctx mem cu va len)
     (hna : X86PrivNoAlias mem) (ho : o + 8 ≤ X.stack.len) :
     CtxArgs ctx (wr64 mem (Addr.add X.stack.base o) v) cu va len := by
-  have sp : ∀ o' n, o' + n ≤ 0x118 → Sep (Addr.add ctx o') n (Addr.add X.stack.base o) 8 :=
+  have sp : ∀ o' n, o' + n ≤ 0x918 → Sep (Addr.add ctx o') n (Addr.add X.stack.base o) 8 :=
     fun o' n h1 i hi j hj => by
       rw [addr_add_add X.stack.base]; exact F.sep hX h1 i hi _ (by omega)
   exact ⟨(rd64_wr64_other hna (sp _ _ (by decide))).trans h.cu,
@@ -655,7 +655,7 @@ theorem TrampOk.of_stackFrame {feat : Features} {env : HostEnv} {s : State}
   refine TrampOk.of_eq (rd64_congr fun i hi => hrd _ ?_) ht
   rw [addr_add_add]
   have hn := span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (i := 0xB0 + i)
-    (by show 0xB0 + i ≤ 0x118; omega)
+    (by show 0xB0 + i ≤ 0x918; omega)
   have hd := henv.ctx_stack
   unfold HostSpan.disjoint at hd
   dsimp only [HostEnv.ctxSpan] at hn hd
@@ -774,7 +774,7 @@ theorem cow_enter
       (Addr.add (Addr.add env.code.base off) k) bs) := hK.imp (fun k bs h => ⟨h.1, fun i hi => by
     rw [addr_add_add, addr_add_add]
     exact callbackW_code henv (by omega) (by have := h.2; omega)⟩)
-  have hctxN : ∀ i, i ≤ 0x118 → (Addr.add env.ctx i).toNat = env.ctx.toNat + i := fun i hi =>
+  have hctxN : ∀ i, i ≤ 0x918 → (Addr.add env.ctx i).toNat = env.ctx.toNat + i := fun i hi =>
     span_add_toNat (sp := env.ctxSpan) henv.ctx_canon hi
   have F : CtxFrame prof.feat ⟨s, CallbackW env (q + 120), env.stack⟩ env.ctx :=
     { canon := henv.ctx_canon
@@ -983,8 +983,8 @@ structure KeptRegs (s : State) (g : Gprs) : Prop where
 
 /-- Restoring `xmm6` and `xmm5`, reloading the meter and testing the exit code. -/
 theorem cow_reload (hX : ActOk prof.feat X)
-    (hR : X86SpanPerm prof.feat X.s0 ⟨ctx, 0x118⟩ .read)
-    (hKeep : ∀ off n, off + n ≤ 0x118 → ∀ i, i < n → ¬ X.W (Addr.add (Addr.add ctx off) i))
+    (hR : X86SpanPerm prof.feat X.s0 ⟨ctx, 0x918⟩ .read)
+    (hKeep : ∀ off n, off + n ≤ 0x918 → ∀ i, i < n → ¬ X.W (Addr.add (Addr.add ctx off) i))
     (C : CowCodeP (fun k bs => CodeK prof.feat X (Addr.add e k) bs))
     {cu x5 x6 : BitVec 64} {ec : BitVec 32}
     (hcu : rd64 X.s0.proc.mm.mem (Addr.add ctx 0x58) = cu)
@@ -999,11 +999,11 @@ theorem cow_reload (hX : ActOk prof.feat X)
   kreg h1 (K.movqXmmFromGpr h1.is 6 rax 533 (h1.code C.setX6)) => s2 h2
   kstep (Run.pop hX h2 rax 534 C.popX5) => s3 h3
   kreg h3 (K.movqXmmFromGpr h3.is 5 rax 539 (h3.code C.setX5)) => s4 h4
-  kstep (Run.load64 h4 r15 r13 0x58 543 ⟨ctx, 0x118⟩ 0x58 cu C.ldCu hR
-    (show 0x58 + 8 ≤ 0x118 by decide) (ea_base h13 sext_i32_0x58)
+  kstep (Run.load64 h4 r15 r13 0x58 543 ⟨ctx, 0x918⟩ 0x58 cu C.ldCu hR
+    (show 0x58 + 8 ≤ 0x918 by decide) (ea_base h13 sext_i32_0x58)
     ((h4.kept64 (hKeep 0x58 8 (by decide))).trans hcu)) => s5 h5
-  kstep (Run.load32 h5 rax r13 0x60 547 ⟨ctx, 0x118⟩ 0x60 ec C.ldExit hR
-    (show 0x60 + 4 ≤ 0x118 by decide) (ea_base h13 sext_i32_0x60)
+  kstep (Run.load32 h5 rax r13 0x60 547 ⟨ctx, 0x918⟩ 0x60 ec C.ldExit hR
+    (show 0x60 + 4 ≤ 0x918 by decide) (ea_base h13 sext_i32_0x60)
     ((h5.kept32 (hKeep 0x60 4 (by decide))).trans hec)) => s6 h6
   have h7 := K.test32rr h6.is rax rax 549 (h6.code C.tstExit)
   refine (Run.reg h6 h7 rfl).mono ?_
@@ -1507,7 +1507,7 @@ theorem cow_served
         refine rd64_congr fun i hi => (hf12.read _ ?_).symm
         rw [addr_add_add]
         have hn := span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (i := 8 * k + i)
-          (by show 8 * k + i ≤ 0x118; omega)
+          (by show 8 * k + i ≤ 0x918; omega)
         have hd := henv.ctx_stack
         unfold HostSpan.disjoint HostEnv.ctxSpan at hd
         dsimp only [HostEnv.ctxSpan] at hn hd

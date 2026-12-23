@@ -11,12 +11,15 @@
  * wrong pointer shows in r0 or in memory. Entries are read-only, writable, pending copy-on-write
  * or growable; on a store fault the host copies or extends the entry and lets the store retry.
  *
- * The scripts aim at what a lookup that remembers its last answer can get wrong: the first and
+ * The scripts aim at what a lookup that tries a guessed entry first can get wrong: the first and
  * last byte of an entry, a range that starts inside an entry and ends past it, the gap between
  * two entries, entries of length zero, adjacent entries, addresses below the first and above
  * the last entry, ranges that wrap past 2^64, a store right after a load that remembered a
  * read-only or copy-on-write entry, an entry whose backing just moved, and a table swapped for a
- * shorter or shifted one while an index into the old table is still remembered.
+ * shorter or shifted one while an index into the old table is still remembered. Entries share a
+ * page of the guess table, lie on different pages, or lie on pages that share a word (4 MiB
+ * apart), and whenever the host is called it leaves the guesses, fills them for the table or
+ * writes garbage over them.
  *
  * Every script runs under the full, quick, compact and on-the-fly generators. Each must agree
  * with the interpreter on exit code, r0, fault fields, all memory, the final tables and the
@@ -110,12 +113,13 @@ static void make_table(World *w, int t, uint64_t base) {
     static const uint32_t kinds[] = { 0, 0, 1, 1, 1, 1, 2, 2, 5, 6, 3 };
     Table *tb = &w->tables[t];
     tb->n = 1 + below(MAX_REGIONS);
-    uint64_t at = base + below(64);
+    uint64_t at = base + below(64), spread = below(3);
     for (uint64_t i = 0; i < tb->n; i++) {
         uint64_t len = below(8) == 0 ? 0 : 1 + below(300);
         tb->r[i] = (TrjittExtRegion){ .vm_addr = at, .len = len, .flags = kinds[below(11)],
                                       .region_index = (uint32_t)(MAX_REGIONS * t + i) };
         at += len + (below(3) == 0 ? 0 : below(64));
+        if (spread && below(3) == 0) at += spread == 1 ? 8192 * below(3) : (8192ULL * TRJITT_REGION_GUESS_COUNT) - below(2) * len;
     }
 }
 /* Point every entry of `w` at `w`'s own memory. */
@@ -218,6 +222,16 @@ static uint64_t pick_address(const World *w, const Table *tb, uint64_t width, in
     (void)w;
 }
 
+static uint64_t mess_state = 0xD1B54A32D192ED03ULL; /* apart from `rnd`, which draws the scripts */
+static void mess(TrjittNativeCtx *ctx) {
+    mess_state = mess_state * 6364136223846793005ULL + 1442695040888963407ULL;
+    uint64_t v = mess_state >> 33;
+    if (v % 4 == 0) return;
+    if (v % 4 == 1) { trjitt_host_guess_regions(ctx); return; }
+    for (unsigned i = 0; i < TRJITT_REGION_GUESS_COUNT; i++, v = v * 2654435761U + 7U)
+        ctx->region_guess[i] = v & 0x8000U ? (uint32_t)(v % (MAX_REGIONS + 2)) : (uint32_t)(v * 0x9E3779B9U);
+}
+
 static int64_t host(TrjittNativeCtx *ctx) {
     World *w = ctx->user_data;
     if (ctx->fault_kind == TRJITT_FAULT_STORE_AV) {
@@ -228,6 +242,7 @@ static int64_t host(TrjittNativeCtx *ctx) {
     }
     ctx->ext_regions_ptr = w->tables[w->active].r;
     ctx->ext_regions_count = w->tables[w->active].n;
+    mess(ctx);
     return 0;
 }
 

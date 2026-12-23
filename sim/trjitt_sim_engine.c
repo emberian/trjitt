@@ -2546,6 +2546,7 @@ static inline void sim_expose_regions(SimCallFrame *f) {
     c->input_wlen = f->ext_regs[0].len;
     c->ext_regions_ptr   = (f->ext_reg_count > 1U) ? f->ext_regs : NULL;
     c->ext_regions_count = (f->ext_reg_count > 1U) ? f->ext_reg_count : 0U;
+    trjitt_host_guess_regions(c);
     if (f->ext_reg_count == 1U) (void)trjitt_host_enable_inline_mem_ctx(&f->host);
 }
 
@@ -4975,8 +4976,8 @@ static int sim_prepare_frame(TrjittSimWorker *w,
  * over it since, and the furthest one bounds the call depth. Only words out of reach of a run
  * that stays inside its store window are looked at and filled again: two cache lines for most. */
 #if defined(__linux__) && defined(__x86_64__)
-#define SIM_HOST_SP_OFF 336
-#define SIM_HOST_CB_OFF 344
+#define SIM_HOST_SP_OFF 2384
+#define SIM_HOST_CB_OFF 2392
 _Static_assert(offsetof(SimCallFrame, host_sp) - offsetof(SimCallFrame, host) == SIM_HOST_SP_OFF, "host_sp");
 _Static_assert(offsetof(SimCallFrame, host_cb) - offsetof(SimCallFrame, host) == SIM_HOST_CB_OFF, "host_cb");
 #define SIM_STR_(x) #x

@@ -194,7 +194,7 @@ def addr (a : X64Abi) : Loc → Addr
 /-- The `n` bytes at the place lie in its span. -/
 def Fits (a : X64Abi) (n : Nat) : Loc → Prop
   | stk o => o + n ≤ a.stackDepth + 8
-  | ctx o => o + n ≤ 280
+  | ctx o => o + n ≤ 2328
 
 /-- `n` bytes at one place and `n'` at the other do not overlap. -/
 def Apart (n n' : Nat) : Loc → Loc → Prop
@@ -259,7 +259,7 @@ theorem loc_toNat {a : X64Abi} (hwf : AbiWf a) {l : Loc} {n i : Nat} (h : l.Fits
     rw [addr_add_add, addr_add_toNat _ _ (by omega), addr_add_toNat _ _ (by omega)]
     omega
   | ctx o =>
-    have h' : o + n ≤ 280 := h
+    have h' : o + n ≤ 2328 := h
     show ((a.ctx.add o).add i).toNat = (a.ctx.add o).toNat + i ∧ _
     show _ ∧ (a.ctx.add o).toNat + n < 2 ^ 47
     rw [addr_add_add, addr_add_toNat _ _ (by omega), addr_add_toNat _ _ (by omega)]

@@ -796,13 +796,13 @@ theorem WroteIn.envOk (h : WroteIn s s' sp off bs) (henv : EnvOk feat env s) :
     noalias := by rw [h.mem]; exact x86_writeBytes_preserves_noAlias _ _ _ henv.noalias }
 
 theorem WroteIn.field64 (h : WroteIn s s' sp off bs) (henv : EnvOk feat env s)
-    (hcan : sp.canonicalLa48) (hd : sp.disjoint env.ctxSpan) (o : Nat) (ho : o + 8 ≤ 0x118) :
+    (hcan : sp.canonicalLa48) (hd : sp.disjoint env.ctxSpan) (o : Nat) (ho : o + 8 ≤ 0x918) :
     env.field64 s'.proc.mm.mem o = env.field64 s.proc.mm.mem o := by
   unfold HostEnv.field64
   apply rd64_congr
   intro k hk
   rw [addr_add_add]
-  exact h.other henv.noalias hcan henv.ctx_canon hd (o + k) (by show o + k < 0x118; omega)
+  exact h.other henv.noalias hcan henv.ctx_canon hd (o + k) (by show o + k < 0x918; omega)
 
 theorem WroteIn.extAt (h : WroteIn s s' sp off bs) (hna : X86PrivNoAlias s.proc.mm.mem)
     (hcan : sp.canonicalLa48) {tab : HostSpan} (hcanT : tab.canonicalLa48)
@@ -857,7 +857,7 @@ theorem guestMapped_of_write {o₀ : Owner} {off : Nat} {bs : List Byte}
   have hna := henv.noalias
   have hcan₀ := hm.owned_canon _ (owns_span hv)
   have hsep₀ := hm.owned_sep _ (owns_span hv)
-  have hf : ∀ o, o + 8 ≤ 0x118 → env.field64 s'.proc.mm.mem o = env.field64 s.proc.mm.mem o :=
+  have hf : ∀ o, o + 8 ≤ 0x918 → env.field64 s'.proc.mm.mem o = env.field64 s.proc.mm.mem o :=
     fun o ho => hw.field64 henv hcan₀ hsep₀.1 o ho
   have hchk := hw.check hna
   have hspan : ∀ o, span L m' o = span L m o := by

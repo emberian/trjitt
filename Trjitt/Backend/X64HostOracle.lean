@@ -81,8 +81,8 @@ structure HostEnv where
   code  : HostSpan
   stack : HostSpan
 
-/-- `TrjittNativeCtx` is `0x118` bytes. -/
-def HostEnv.ctxSpan (env : HostEnv) : HostSpan := ⟨env.ctx, 0x118⟩
+/-- `TrjittNativeCtx` is `0x918` bytes. -/
+def HostEnv.ctxSpan (env : HostEnv) : HostSpan := ⟨env.ctx, 0x918⟩
 
 def HostEnv.field64 (env : HostEnv) (mem : ZellicX86.Memory) (off : Nat) : BitVec 64 :=
   rd64 mem (env.ctx.add off)
@@ -288,7 +288,7 @@ theorem field64_frame {feat : Features} {env : HostEnv} {L : HostLayout} {m : Gu
   apply hrd
   have hnat : (env.ctx.add (off + k)).toNat = env.ctx.toNat + (off + k) :=
     span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (by
-      show off + k ≤ 0x118
+      show off + k ≤ 0x918
       rcases hoff with h | h <;> omega)
   rcases hoff with h | h
   · exact Or.inr (Or.inl (by rw [hnat]; omega))
@@ -502,7 +502,7 @@ theorem regsKept_of_read {feat : Features} {env : HostEnv} {s : State} (henv : E
   refine rd64_congr fun k hk => ?_
   rw [addr_add_add]
   have hn := span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (i := 8 * i + k)
-    (by show 8 * i + k ≤ 0x118; omega)
+    (by show 8 * i + k ≤ 0x918; omega)
   dsimp only [HostEnv.ctxSpan] at hn
   exact h _ (by omega) (by omega)
 
@@ -696,7 +696,7 @@ theorem refuseState_readByte {feat : Features} {env : HostEnv} {s : State}
   rw [zellicX86_toBytesLE_length] at hi
   rw [addr_add_add] at heq
   have hnat : (env.ctx.add (0x60 + i)).toNat = env.ctx.toNat + (0x60 + i) :=
-    span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (by show 0x60 + i ≤ 0x118; omega)
+    span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (by show 0x60 + i ≤ 0x918; omega)
   rw [heq, hnat] at ha
   omega
 
@@ -706,18 +706,18 @@ theorem refuseState_exitCode {feat : Features} {env : HostEnv} {s : State}
   unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at hcan
   dsimp only at hcan
   have hnat : (env.ctx.add 0x60).toNat = env.ctx.toNat + 0x60 :=
-    span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (by show 0x60 ≤ 0x118; omega)
+    span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (by show 0x60 ≤ 0x918; omega)
   show ofBytesLE 32 (readBytes (refuseState env s).proc.mm.mem (env.ctx.add 0x60) 4) = 7
   rw [refuseState_mem,
     readBytes_writeBytes_self _ _ _ (zellicX86_toBytesLE_length _ _) henv.noalias
       (by rw [hnat]; omega)
       (fun k hk => by
         rw [addr_add_add]
-        exact x86_mapped_of_check_none (henv.ctx_write (0x60 + k) (by show 0x60 + k < 0x118; omega)).2)]
+        exact x86_mapped_of_check_none (henv.ctx_write (0x60 + k) (by show 0x60 + k < 0x918; omega)).2)]
   decide
 
 theorem refuseState_field64 {feat : Features} {env : HostEnv} {s : State}
-    (henv : EnvOk feat env s) (off : Nat) (hoff : off + 8 ≤ 0x60 ∨ (0x64 ≤ off ∧ off + 8 ≤ 0x118)) :
+    (henv : EnvOk feat env s) (off : Nat) (hoff : off + 8 ≤ 0x60 ∨ (0x64 ≤ off ∧ off + 8 ≤ 0x918)) :
     env.field64 (refuseState env s).proc.mm.mem off = env.field64 s.proc.mm.mem off := by
   unfold HostEnv.field64
   apply rd64_congr
@@ -726,7 +726,7 @@ theorem refuseState_field64 {feat : Features} {env : HostEnv} {s : State}
   apply refuseState_readByte henv
   have hnat : (env.ctx.add (off + k)).toNat = env.ctx.toNat + (off + k) :=
     span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (by
-      show off + k ≤ 0x118
+      show off + k ≤ 0x918
       rcases hoff with h | h <;> omega)
   rw [hnat]
   rcases hoff with h | h <;> omega

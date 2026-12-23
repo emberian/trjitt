@@ -27,7 +27,7 @@ proved directly by `X64Proofs` (`0` mirror functions, `0` `String` labels, `0` i
   * `[rsp + 32]` = current frame's guest `r10` virtual address
   * `[rsp + 40]` = current `call_depth` (`0` at entry)
   * `[rsp + 48]` = `entry_rsp` (depth-`0` `rsp` for 1-instruction `MOV rsp, [rsp + 48]` fault unwind)
-- **Complete `TrjittNativeCtx` (`sizeof = 0x118 = 280` bytes):**
+- **Complete `TrjittNativeCtx` (`sizeof = 0x918 = 2328` bytes):**
   * `+0x00..+0x50` `regs[0..10]`, `+0x58` `cu`, `+0x60` `exit_code`, `+0x64` `syscall_id`,
   * `+0x68..+0xA0` `rodata/stack/heap/input` `(ptr, len)`, `+0xA8` `rodata_vaddr`,
   * `+0xB0` `syscall_trampoline`, `+0xB8` `user_data`, `+0xC0` `halt_pc`,
@@ -1542,20 +1542,38 @@ def emitX64DeadSiblingGuard (b : CodeBuf) (g : WindowGuardPlan) (tbl : Int32)
   let b := emitJccFixup b .a miss
   emitAdd64rm b w ptr tbl
 
-/-- Context offset of the ext-region index the last lookup resolved. It reuses
-    `exit_code`: emitted code clears that field before every call to the host, reads it only
-    directly after such a call returns and writes it on every halt (`emitX64EpilogueCommon`),
-    so it carries nothing while guest code runs. Any value found there is only a hint. -/
-abbrev ctxOffExtLast : Int32 := ctxOffExitCode
+/-- `SUB r64, [base + disp]` -/
+def sub64rm (dst base : X64Reg) (disp : Int32) : List ZellicX86.Byte :=
+  [rexByte true (dst.val ≥ 8) false (base.val ≥ 8), 0x2B#8] ++ encodeMemRM dst.val base disp
+
+@[inline] def emitSub64rm (b : CodeBuf) (dst base : X64Reg) (disp : Int32) : CodeBuf :=
+  b.withBytes fun bytes =>
+    let b0 := (bytes.push (rexU8 true (dst.val ≥ 8) false (base.val ≥ 8))).push 0x2B
+    pushMemRM b0 dst.val base disp
+
+/-- The guess table: behind the context, one `ext_regions` index (`u32`) for each of `512` pages of
+    `2 ^ 13` guest bytes; pages that many apart share a word. The host fills it with the entries it
+    lays out, and a lookup that had to search writes what it found. Any value is only a guess. -/
+abbrev ctxOffRegionGuess : Int32 := 0x118
+/-- `(vaddr >> guessShift) & guessMask` is the byte offset of the word of `vaddr`. -/
+abbrev guessShift : UInt8 := 11
+abbrev guessMask : Int32 := 0x7FC
+
+/-- `dst := &guess[page of src] - 0x118`, with the context in `ctx`. -/
+def emitGuessSlot (b : CodeBuf) (dst src ctx : X64Reg) : CodeBuf :=
+  let b := emitMov64rr b dst src
+  let b := emitShift64imm b .shr dst guessShift
+  let b := emitAlu32ri32 b .and dst guessMask
+  emitAlu64rr b .add dst ctx
 
 /-- Fast path in front of a lookup helper (`emitX64TranslateHelper _ _ writable` or
     `emitX64ResolveWindowExtHelper writable`): resolves an access that lies inside one
     `ext_regions` entry and falls through into the helper for everything else.
     - Entry as for the helper: `rax = vaddr`, `rcx = width`, `ctx` at `[rsp + ctxOff]`.
-    - The entry the previous lookup resolved is tried first, then the same binary search the
-      helper runs. An entry is taken only when `[vaddr, vaddr + width)` lies inside it; entries
-      are sorted, pairwise disjoint and disjoint from the flat regions, so the helper would
-      return the same pointer. A hit returns `rax = host_ptr + (vaddr - vm_addr)`.
+    - The entry the guess table names for the page is tried first, then the same binary search the
+      helper runs. An entry is taken only when `[vaddr, vaddr + width)` lies inside it, and any
+      entry that holds the access gives the same pointer. A hit returns
+      `rax = host_ptr + (vaddr - vm_addr)`.
     - A store additionally needs `(flags & 3) == 1`, the helper's own test for a direct store.
       Read-only and pending copy-on-write entries reach the helper, which faults or calls the host.
     - An empty table, an address below the first entry (every flat region), an address between
@@ -1564,12 +1582,46 @@ abbrev ctxOffExtLast : Int32 := ctxOffExitCode
     - Preserves every register except `rax` and `RFLAGS`. -/
 def emitX64ExtFast (writable : Bool) (b : CodeBuf) (ctxOff : Int32) : CodeBuf :=
   let b := emitPush64 b r11
-  let b := emitMov64rm b r11 rsp (ctxOff + 8)
+  let b := emitPush64 b r10
+  let b := emitMov64rm b r11 rsp (ctxOff + 16)
+  let b := emitGuessSlot b r10 rax r11
+  let b := emitMov32rm b r10 r10 ctxOffRegionGuess           -- `r10 := guessed index`
+  let b := emitCmp64rm b r10 r11 ctxOffExtRegionsCount
+  let miss1 := b.bytes.size
+  let b := emitJccRel8 b .ae 0
+  let b := emitShift64imm b .shl r10 5
+  let b := emitAdd64rm b r10 r11 ctxOffExtRegionsPtr         -- `r10 := &ext_regions[idx]`
+  let b := emitMov64rr b r11 rax
+  let b := emitSub64rm b r11 r10 0                           -- `r11 := vaddr - vm_addr`
+  let miss2 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitAlu64rr b .add r11 rcx                        -- one past the access
+  let miss3 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitCmp64rm b r11 r10 8                           -- `len`
+  let miss4 := b.bytes.size
+  let b := emitJccRel8 b .a 0
+  let (b, miss5?) :=
+    if writable then
+      let b := emitMov32rm b r11 r10 24                      -- `flags`
+      let b := emitAlu32ri32 b .and r11 3
+      let b := emitAlu32ri32 b .cmp r11 1
+      let miss5 := b.bytes.size
+      (emitJccRel8 b .ne 0, some miss5)
+    else (b, none)
+  let b := emitSub64rm b rax r10 0
+  let b := emitAdd64rm b rax r10 16
+  let b := emitPop64 b r10
+  let b := emitPop64 b r11
+  let b := emitRet b
+  -- The guess does not serve the access.
+  let slowOff := b.bytes.size
+  let b := emitMov64rm b r11 rsp (ctxOff + 16)
   let b := emitMov64rm b r11 r11 ctxOffExtRegionsCount
   let b := emitTest64rr b r11 r11
   let none1 := b.bytes.size + 2
   let b := emitJccRel32 b .e 0
-  let b := emitMov64rm b r11 rsp (ctxOff + 8)
+  let b := emitMov64rm b r11 rsp (ctxOff + 16)
   let b := emitMov64rm b r11 r11 ctxOffExtRegionsPtr         -- `r11 := ptr`
   let b := emitTest64rr b r11 r11
   let none2 := b.bytes.size + 2
@@ -1577,35 +1629,12 @@ def emitX64ExtFast (writable : Bool) (b : CodeBuf) (ctxOff : Int32) : CodeBuf :=
   let b := emitCmp64rm b rax r11 0                           -- below `ext_regions[0]`: not ext
   let none3 := b.bytes.size + 2
   let b := emitJccRel32 b .b 0
-  let b := emitPush64 b r10
   let b := emitPush64 b r12
   let b := emitPush64 b r13
   let b := emitPush64 b r14
   let b := emitMov64rm b r12 rsp (ctxOff + 40)
-  let b := emitMov32rm b r13 r12 ctxOffExtLast               -- `r13 := remembered index`
   let b := emitMov64rm b r12 r12 ctxOffExtRegionsCount       -- `r12 := hi = count`
-  -- Remembered entry: `idx < count` and the range inside `ext_regions[idx]`.
-  let b := emitAlu64rr b .cmp r13 r12
-  let miss1 := b.bytes.size
-  let b := emitJccRel8 b .ae 0
-  let b := emitShift64imm b .shl r13 5
-  let b := emitAlu64rr b .add r13 r11                        -- `r13 := &ext_regions[idx]`
-  let b := emitMov64rr b r10 rax
-  let b := emitMov64rm b r14 r13 0                           -- `vm_addr`
-  let b := emitAlu64rr b .sub r10 r14                        -- `r10 := off = vaddr - vm_addr`
-  let miss2 := b.bytes.size
-  let b := emitJccRel8 b .b 0
-  let b := emitMov64rm b r14 r13 8                           -- `len`
-  let b := emitAlu64rr b .sub r14 rcx                        -- `len - width`
-  let miss3 := b.bytes.size
-  let b := emitJccRel8 b .b 0
-  let b := emitAlu64rr b .cmp r10 r14                        -- `off <= len - width`
-  let miss4 := b.bytes.size
-  let b := emitJccRel8 b .a 0
-  let hitJmp := b.bytes.size + 1
-  let b := emitJmpRel32 b 0
   -- Binary search (`lo = r13`, `hi = r12`), as in the helper.
-  let searchOff := b.bytes.size
   let b := emitAlu32rr b .xor r13 r13
   let loopOff := b.bytes.size
   let b := emitAlu64rr b .cmp r13 r12
@@ -1646,10 +1675,10 @@ def emitX64ExtFast (writable : Bool) (b : CodeBuf) (ctxOff : Int32) : CodeBuf :=
   let b := emitAlu64rr b .cmp r10 r14
   let out3 := b.bytes.size
   let b := emitJccRel8 b .a 0
-  let b := emitMov64rm b r14 rsp (ctxOff + 40)
-  let b := emitMov32mr b r14 ctxOffExtLast r12               -- remember `idx`
+  let b := emitMov64rm b r11 rsp (ctxOff + 40)
+  let b := emitGuessSlot b r14 rax r11
+  let b := emitMov32mr b r14 ctxOffRegionGuess r12           -- remember `idx` for the page
   -- Hit: `r13 = &ext_regions[idx]`, `r10 = off`.
-  let hitOff := b.bytes.size
   let (b, deny?) :=
     if writable then
       let b := emitMov32rm b r14 r13 24                      -- `flags`
@@ -1671,18 +1700,20 @@ def emitX64ExtFast (writable : Bool) (b : CodeBuf) (ctxOff : Int32) : CodeBuf :=
   let b := emitPop64 b r14
   let b := emitPop64 b r13
   let b := emitPop64 b r12
+  let out2Off := b.bytes.size
   let b := emitPop64 b r10
-  let out1Off := b.bytes.size
   let b := emitPop64 b r11
   b.withBytes fun bytes0 =>
-    let bytes := patchRel32At bytes0 none1 out1Off
-    let bytes := patchRel32At bytes none2 out1Off
-    let bytes := patchRel32At bytes none3 out1Off
-    let bytes := patchRel8At bytes miss1 searchOff
-    let bytes := patchRel8At bytes miss2 searchOff
-    let bytes := patchRel8At bytes miss3 searchOff
-    let bytes := patchRel8At bytes miss4 searchOff
-    let bytes := patchRel32At bytes hitJmp hitOff
+    let bytes := patchRel8At bytes0 miss1 slowOff
+    let bytes := patchRel8At bytes miss2 slowOff
+    let bytes := patchRel8At bytes miss3 slowOff
+    let bytes := patchRel8At bytes miss4 slowOff
+    let bytes := match miss5? with
+      | some miss5 => patchRel8At bytes miss5 slowOff
+      | none => bytes
+    let bytes := patchRel32At bytes none1 out2Off
+    let bytes := patchRel32At bytes none2 out2Off
+    let bytes := patchRel32At bytes none3 out2Off
     let bytes := patchRel8At bytes doneJcc doneOff
     let bytes := patchRel8At bytes backJmp loopOff
     let bytes := patchRel8At bytes out0 out5Off
@@ -1692,6 +1723,37 @@ def emitX64ExtFast (writable : Bool) (b : CodeBuf) (ctxOff : Int32) : CodeBuf :=
     match deny? with
     | some deny => patchRel8At bytes deny out5Off
     | none => bytes
+
+/-- What a shared check does with an address outside the flat regions, before it asks a helper: try the
+    `ext_regions` entry the guess table names. The address is in `rdx`, the caller's `rcx` on top of the
+    stack, a return address under it. If the entry holds `span` bytes there (and may be stored to when
+    `write`), this returns the host address in `rdx`. Else it falls through with `rdx` and the stack as at
+    entry. Clobbers `rax` and, on the fall-through, `rcx`. All jumps go to its end. -/
+def emitGuessTry (b : CodeBuf) (write : Bool) (span : UInt32) : CodeBuf :=
+  let b := emitMov64rm b rcx rsp (frameOffCtx + 16)
+  let b := emitGuessSlot b rax rdx rcx
+  let b := emitMov32rm b rax rax ctxOffRegionGuess
+  let b := emitCmp64rm b rax rcx ctxOffExtRegionsCount
+  let b := emitJccRel8 b .ae (if write then 55 else 44)
+  let b := emitShift64imm b .shl rax 5
+  let b := emitAdd64rm b rax rcx ctxOffExtRegionsPtr         -- `rax := &ext_regions[idx]`
+  let b := emitCmp64rm b rdx rax 0
+  let b := emitJccRel8 b .b (if write then 39 else 28)
+  let b := emitMov32ri b rcx span
+  let b := emitAlu64rr b .add rcx rdx                        -- one past the access
+  let b := emitJccRel8 b .b (if write then 29 else 18)
+  let b := emitSub64rm b rcx rax 0
+  let b := emitCmp64rm b rcx rax 8
+  let b := emitJccRel8 b .a (if write then 20 else 9)
+  let b :=
+    if write then
+      let b := emitMov32rm b rcx rax 24
+      let b := emitAlu32ri32 b .and rcx 3
+      emitJccRel8 (emitAlu32ri32 b .cmp rcx 1) .ne 9
+    else b
+  let b := emitSub64rm b rdx rax 0
+  let b := emitAdd64rm b rdx rax 16
+  emitRet (emitPop64 b rcx)
 
 /-! ## 7. Shared Out-Of-Line Slow-Path Memory Translation Helpers (Zero Inline Bloat!) -/
 

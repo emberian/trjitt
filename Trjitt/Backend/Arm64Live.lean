@@ -124,7 +124,7 @@ theorem Live.above {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir 
   · unfold Below48; omega
   · unfold Hint; rw [hx]; omega
 
-/-- Host code between two slots that writes only scratch and window registers, and memory only below `sp` and in the remembered ext-region index. -/
+/-- Host code between two slots that writes only scratch and window registers, and memory only below `sp` and in the guess table. -/
 theorem Live.low {st : PackedIrState} {n i j : Nat} {s t : ArmState} (h : Live ir plan env base sp ra fb st n i s) (he : r .ERR t = .None)
     (ha : AtWord base (image ir plan) j t)
     (hg : ∀ rn, rn ∉ ([xTmp1, xTmp2, xTmp3, xWin0, xWin1] : List (BitVec 5)) → r (.GPR rn) t = r (.GPR rn) s)

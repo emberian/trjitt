@@ -256,8 +256,8 @@ int main(int argc, char **argv) {
     bad.native.syscall_trampoline = host;
     assert(!trjitt_host_enable_region_mem(&bad, 10, 0) && !trjitt_host_enable_region_mem(&bad, UINT64_MAX, 2));
     assert(trjitt_host_enable_region_mem(&bad, 10, 250) && trjitt_host_enable_region_mem(&bad, 10, 250));
-    assert(bad.host_callback == host && sizeof(TrjittNativeCtx) == 0x118);
-    assert(sizeof(TrjittHostCtx) == 0x150 && trjitt_host_embed_ctx_size() == 0x150 && bad.mem_max_len == UINT32_MAX);
+    assert(bad.host_callback == host && sizeof(TrjittNativeCtx) == 0x918);
+    assert(sizeof(TrjittHostCtx) == 0x950 && trjitt_host_embed_ctx_size() == 0x950 && bad.mem_max_len == UINT32_MAX);
 
     for (uint32_t it = 0; it < scripts; it++) {
         uint8_t code[8 * (2 + CALLS * 8)];

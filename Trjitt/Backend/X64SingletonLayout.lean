@@ -19,7 +19,7 @@ open Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit Trjitt.Backend.X64Proofs
 open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.CodeSep Trjitt.Backend.X64LayoutProofs
 open Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64OpSimCall Trjitt.Backend.X64CallKit
 open Trjitt.Backend.X64WinProbeLayout
-open Trjitt.Backend.X64StoreFault (LoneCode askItems doneItems askItems_end)
+open Trjitt.Backend.X64StoreFault (LoneCode askItems doneItems askItems_end tryItems tryEnd tryItems_len)
 
 instance em_movqXmm {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r : X64Reg) :
     Em b (emitMovqXmmFromGpr b1 6 r) (xs ++ [.ins (movqXmmFromGprBytes 6 r)]) :=
@@ -58,6 +58,10 @@ def faultPart (wr : Bool) : CodeBuf :=
 theorem askPart_emits : Emits b (askPart b span id) (askItems span id) := by
   unfold askPart askItems; exact Emits.via rfl
 
+theorem tryPart_emits (wr : Bool) : Emits b (emitGuessTry b wr span) (tryItems wr span) := by
+  cases wr <;> unfold emitGuessTry emitGuessSlot tryItems <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+    exact Emits.via rfl
+
 theorem donePart_emits : Emits b (donePart b) doneItems := by unfold donePart doneItems; exact Emits.via rfl
 
 theorem faultPart_emits (wr : Bool) : Emits b (faultPart b span id wr) (faultItems wr span id) := by
@@ -71,7 +75,7 @@ def loneHit (b : CodeBuf) (wr : Bool) (span miss : UInt32) : CodeBuf :=
 
 /-- The stub up to the return with a translated pointer. -/
 def loneBack (b : CodeBuf) (wr : Bool) (span miss fault helper : UInt32) : CodeBuf :=
-  donePart (emitJccRelaxFixup (askPart (loneHit b wr span miss) span helper) .e fault)
+  donePart (emitJccRelaxFixup (askPart (emitGuessTry (loneHit b wr span miss) wr span) span helper) .e fault)
 
 /-- The whole stub: `miss` is bound at the end of `loneHit`, `fault` at the end of `loneBack`. -/
 def loneStub (b : CodeBuf) (wr : Bool) (span miss fault helper epi : UInt32) : CodeBuf :=
@@ -123,7 +127,7 @@ theorem loneCode_final {b cb : CodeBuf} {offs : Array UInt32} {ptid : UInt32} {w
     (hh : helper.toNat < offs.size) (hhB : offs[helper.toNat]!.toNat ≤ cb.bytes.size)
     (he : epi.toNat < offs.size) (heB : offs[epi.toNat]!.toNat ≤ cb.bytes.size) :
     (∃ B D F J, LoneCode (finalizeX64CodeBuf cb offs ptid).1
-      (fun t => x64RemapOff cb offs offs[t.toNat]!.toNat) (tblOf wr) span helper
+      (fun t => x64RemapOff cb offs offs[t.toNat]!.toNat) (tblOf wr) wr span helper
       (x64RemapOff cb offs b.bytes.size) B D F (x64RemapOff cb offs offs[miss.toNat]!.toNat) J
       (x64RemapOff cb offs offs[fault.toNat]!.toNat)) ∧
     ItemsAt (finalizeX64CodeBuf cb offs ptid).1 (fun t => x64RemapOff cb offs offs[t.toNat]!.toNat)
@@ -133,26 +137,30 @@ theorem loneCode_final {b cb : CodeBuf} {offs : Array UInt32} {ptid : UInt32} {w
   unfold loneStub loneBack loneHit at *
   generalize hb1 : lookStub b rdx rcx (tblOf wr) span miss = b1 at *
   generalize hb2 : emitRet b1 = b2 at *
-  generalize hb3 : askPart b2 span helper = b3 at *
+  generalize hbt : emitGuessTry b2 wr span = bt at *
+  generalize hb3 : askPart bt span helper = b3 at *
   generalize hb4 : emitJccRelaxFixup b3 .e fault = b4 at *
   generalize hb5 : donePart b4 = b5 at *
   have g1 : X64DriverWalk.Grew b b1 := by rw [← hb1]; unfold lookStub foundPart rowPart tagPart; infer_instance
   have g2 : X64DriverWalk.Grew b1 b2 := by rw [← hb2]; infer_instance
-  have g3 : X64DriverWalk.Grew b2 b3 := by rw [← hb3]; infer_instance
+  have gt : X64DriverWalk.Grew b2 bt := by rw [← hbt]; infer_instance
+  have g3 : X64DriverWalk.Grew bt b3 := by rw [← hb3]; infer_instance
   have g4 : X64DriverWalk.Grew b3 b4 := by rw [← hb4]; infer_instance
   have g5 : X64DriverWalk.Grew b4 b5 := by rw [← hb5]; infer_instance
   have g6 : X64DriverWalk.Grew b5 (faultPart b5 span epi wr) := inferInstance
-  have l1 := g1.le; have l2 := g2.le; have l3 := g3.le; have l4 := g4.le; have l5 := g5.le; have l6 := g6.le
+  have l1 := g1.le; have l2 := g2.le; have lt := gt.le; have l3 := g3.le; have l4 := g4.le; have l5 := g5.le; have l6 := g6.le
   obtain ⟨x1, w1⟩ := g1.ext (by omega) hw
   obtain ⟨x2, w2⟩ := g2.ext (by omega) w1
-  obtain ⟨x3, w3⟩ := g3.ext (by omega) w2
+  obtain ⟨xt, wt⟩ := gt.ext (by omega) w2
+  obtain ⟨x3, w3⟩ := g3.ext (by omega) wt
   obtain ⟨x4, w4⟩ := g4.ext (by omega) w3
   obtain ⟨x5, w5⟩ := g5.ext (by omega) w4
   obtain ⟨x6, -⟩ := g6.ext (by omega) w5
   have y5 := x6.trans ext
   have y4 := x5.trans y5
   have y3 := x4.trans y4
-  have y2 := x3.trans y3
+  have yt := x3.trans y3
+  have y2 := xt.trans yt
   have y1 := x2.trans y2
   have hv : ValidX64TargetOff cb offs[miss.toNat]!.toNat := by rw [hmiss]; exact valid_of_cursor w2 y2
   have hvf : ValidX64TargetOff cb offs[fault.toNat]!.toNat := by rw [hfault]; exact valid_of_cursor w5 y5
@@ -160,9 +168,14 @@ theorem loneCode_final {b cb : CodeBuf} {offs : Array UInt32} {ptid : UInt32} {w
   rw [hb1] at hF
   have e2 : Emits b1 b2 [.ins Trjitt.Emit.X64Encoder.ret] := by rw [← hb2]; exact Emits.via rfl
   obtain ⟨i2, -⟩ := seg (offs := offs) (ptid := ptid) e2 w1 wf y2 (fun opc t h => by simp at h)
-  have e3 := askPart_emits b2 span helper
+  have et := tryPart_emits b2 span wr
+  rw [hbt] at et
+  obtain ⟨it, ot⟩ := seg (offs := offs) (ptid := ptid) et w2 wf yt (fun opc t h => by
+    cases wr <;> simp [tryItems] at h)
+  rw [tryItems_len] at ot
+  have e3 := askPart_emits bt span helper
   rw [hb3] at e3
-  obtain ⟨i3, o3⟩ := seg (offs := offs) (ptid := ptid) e3 w2 wf y3 (fun opc t h => by
+  obtain ⟨i3, o3⟩ := seg (offs := offs) (ptid := ptid) e3 wt wf y3 (fun opc t h => by
     simp only [askItems, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq, false_or, Item.rel.injEq] at h
     obtain ⟨-, rfl⟩ := h
     exact ⟨hh, hhB⟩)
@@ -176,13 +189,14 @@ theorem loneCode_final {b cb : CodeBuf} {offs : Array UInt32} {ptid : UInt32} {w
     obtain ⟨-, rfl⟩ := h
     exact ⟨he, heB⟩)
   rw [hF] at i2
-  rw [← hmiss] at i3 j4
+  rw [ot] at i3 j4
+  rw [← hmiss] at it i3 j4
   rw [← hfault] at i6
   have s4 := small b4.bytes.size
   have sf := small offs[fault.toNat]!.toNat
   have z4 := y4.bytes.1
   have zf := hvf.1
-  exact ⟨⟨B, D, F, _, L, i2.1, i3, jccP_of_relaxed j4 (by omega) (by omega), i5, i6.1⟩, i6⟩
+  exact ⟨⟨B, D, F, _, L, i2.1, it, i3, jccP_of_relaxed j4 (by omega) (by omega), i5, i6.1⟩, i6⟩
 
 #trjitt_verify_axioms emitSingleton_cb
 #trjitt_verify_axioms loneCode_final

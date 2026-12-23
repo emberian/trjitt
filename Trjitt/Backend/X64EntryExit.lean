@@ -331,11 +331,11 @@ theorem AbiWf.stack_code {a : X64Abi} (h : AbiWf a) : a.stackSpan.disjoint a.cod
 theorem AbiWf.ctx_stack {a : X64Abi} (h : AbiWf a) : a.ctxSpan.disjoint a.stackSpan :=
   h.placed.disj 1 2 (by decide)
 
-theorem AbiWf.ctx_lt {a : X64Abi} (h : AbiWf a) : a.ctx.toNat + 280 < 2 ^ 47 := h.ctxCanon
+theorem AbiWf.ctx_lt {a : X64Abi} (h : AbiWf a) : a.ctx.toNat + 2328 < 2 ^ 47 := h.ctxCanon
 theorem AbiWf.stack_lt {a : X64Abi} (h : AbiWf a) :
     a.stackBase.toNat + (a.stackDepth + 8) < 2 ^ 47 := h.stackCanon
 theorem AbiWf.ctx_stack_nat {a : X64Abi} (h : AbiWf a) :
-    a.ctx.toNat + 280 ≤ a.stackBase.toNat ∨ a.stackBase.toNat + (a.stackDepth + 8) ≤ a.ctx.toNat :=
+    a.ctx.toNat + 2328 ≤ a.stackBase.toNat ∨ a.stackBase.toNat + (a.stackDepth + 8) ≤ a.ctx.toNat :=
   h.ctx_stack
 
 theorem canonical_of_lt (la57 : Bool) (x : Addr) (h : x.toNat < 2 ^ 47) :
@@ -408,7 +408,7 @@ theorem HostEnv.next_write {prof : Profile} {a : X64Abi} {img : ByteArray} {s s'
   shstk := by rw [hn.thread]; exact h.shstk
 
 theorem HostEnv.ctxMapped {prof : Profile} {a : X64Abi} {img : ByteArray} {s : State}
-    (h : HostEnv prof a img s) (i : Nat) (hi : i < 280) :
+    (h : HostEnv prof a img s) (i : Nat) (hi : i < 2328) :
     (s.proc.mm.mem.map (pageOf (a.ctx.add i))).isSome = true :=
   x86_mapped_of_check_none (h.ctxW i hi).2
 
@@ -522,7 +522,7 @@ theorem Inv.loadCtx (h : Inv prof a img M G off s) (dst base : X64Reg) (disp : I
     (v : BitVec 64) (hv : ∀ m, M m → load64 m (a.ctx.add o) = v)
     (hs : CodeBuf.SliceAt img off ((mov64rm dst base disp).map byteToU8))
     (hea : G.get base + disp.toBitVec.signExtend 64 = a.ctx.add o)
-    (ho : o + 8 ≤ 280) :
+    (ho : o + 8 ≤ 2328) :
     ExecSteps prof 1 s (Inv prof a img M (G.set dst v) (off + (mov64rm dst base disp).length)) := by
   have hc := h.code hs
   obtain ⟨henv, hrip, rfl, hmem⟩ := h
@@ -536,11 +536,11 @@ theorem Inv.loadCtx (h : Inv prof a img M G off s) (dst base : X64Reg) (disp : I
 theorem Inv.storeCtx (hwf : AbiWf a) (h : Inv prof a img M G off s) (base : X64Reg) (disp : Int32)
     (src : X64Reg) (o : Nat) (M' : ZellicX86.Memory → Prop)
     (hM : ∀ m, M m → X86PrivNoAlias m →
-      (∀ i, i < 280 → (m.map (pageOf (a.ctx.add i))).isSome = true) →
+      (∀ i, i < 2328 → (m.map (pageOf (a.ctx.add i))).isSome = true) →
       M' (writeBytes m (a.ctx.add o) (toBytesLE (G.get src) 8)))
     (hs : CodeBuf.SliceAt img off ((mov64mr base disp src).map byteToU8))
     (hea : G.get base + disp.toBitVec.signExtend 64 = a.ctx.add o)
-    (ho : o + 8 ≤ 280) :
+    (ho : o + 8 ≤ 2328) :
     ExecSteps prof 1 s (Inv prof a img M' G (off + (mov64mr base disp src).length)) := by
   have hc := h.code hs
   obtain ⟨henv, hrip, rfl, hmem⟩ := h
@@ -687,7 +687,7 @@ theorem CtxOnly.write {a : X64Abi} {m0 m : ZellicX86.Memory} (hwf : AbiWf a)
 
 theorem CtxWords.store {a : X64Abi} {m : ZellicX86.Memory} {n : Nat} {W : Nat → BitVec 64}
     (hwf : AbiWf a) (h : CtxWords a m n W) (hna : X86PrivNoAlias m)
-    (hmap : ∀ i, i < 280 → (m.map (pageOf (a.ctx.add i))).isSome = true)
+    (hmap : ∀ i, i < 2328 → (m.map (pageOf (a.ctx.add i))).isSome = true)
     (hn : n < 35) (v : BitVec 64) (hv : v = W n) :
     CtxWords a (writeBytes m (a.ctx.add (8 * n)) (toBytesLE v 8)) (n + 1) W := by
   have hb := hwf.ctx_lt
@@ -705,7 +705,7 @@ theorem CtxWords.store {a : X64Abi} {m : ZellicX86.Memory} {n : Nat} {W : Nat �
 
 theorem CtxWords.write_above {a : X64Abi} {m : ZellicX86.Memory} {n : Nat} {W : Nat → BitVec 64}
     (hwf : AbiWf a) (h : CtxWords a m n W) (hna : X86PrivNoAlias m) (d : Nat) (bs : List Byte)
-    (hlo : 8 * n ≤ d) (hhi : d + bs.length ≤ 280) :
+    (hlo : 8 * n ≤ d) (hhi : d + bs.length ≤ 2328) :
     CtxWords a (writeBytes m (a.ctx.add d) bs) n W := by
   have hb := hwf.ctx_lt
   intro i hi
@@ -722,7 +722,7 @@ def EpiMem (a : X64Abi) (m0 : ZellicX86.Memory) (W : Nat → BitVec 64) (n : Nat
 theorem EpiMem.storeWord {a : X64Abi} {m0 : ZellicX86.Memory} {W : Nat → BitVec 64} {n : Nat}
     (hwf : AbiWf a) (hn : n < 13) (v : BitVec 64) (hv : v = W n) (m : ZellicX86.Memory)
     (h : EpiMem a m0 W n m) (hna : X86PrivNoAlias m)
-    (hmap : ∀ i, i < 280 → (m.map (pageOf (a.ctx.add i))).isSome = true) :
+    (hmap : ∀ i, i < 2328 → (m.map (pageOf (a.ctx.add i))).isSome = true) :
     EpiMem a m0 W (n + 1) (writeBytes m (a.ctx.add (8 * n)) (toBytesLE v 8)) :=
   ⟨h.1.store hwf hna hmap (by omega) v hv,
    h.2.write hwf hna (8 * n) _ (by rw [zellicX86_toBytesLE_length]; omega)⟩
@@ -760,11 +760,11 @@ theorem Inv.storeCtx32 {prof : Profile} {a : X64Abi} {img : ByteArray}
     (hwf : AbiWf a) (h : Inv prof a img M G off s) (base : X64Reg) (disp : Int32)
     (src : X64Reg) (o : Nat) (M' : ZellicX86.Memory → Prop)
     (hM : ∀ m, M m → X86PrivNoAlias m →
-      (∀ i, i < 280 → (m.map (pageOf (a.ctx.add i))).isSome = true) →
+      (∀ i, i < 2328 → (m.map (pageOf (a.ctx.add i))).isSome = true) →
       M' (writeBytes m (a.ctx.add o) (toBytesLE ((G.get src).setWidth 32) 4)))
     (hs : CodeBuf.SliceAt img off ((mov32mr base disp src).map byteToU8))
     (hea : G.get base + disp.toBitVec.signExtend 64 = a.ctx.add o)
-    (ho : o + 4 ≤ 280) :
+    (ho : o + 4 ≤ 2328) :
     ExecSteps prof 1 s (Inv prof a img M' G (off + (mov32mr base disp src).length)) := by
   have hc := h.code hs
   obtain ⟨henv, hrip, rfl, hmem⟩ := h
@@ -789,7 +789,7 @@ def EpiDone (a : X64Abi) (m0 : ZellicX86.Memory) (W : Nat → BitVec 64) (e : Bi
 theorem EpiMem.storeExit {a : X64Abi} {m0 : ZellicX86.Memory} {W : Nat → BitVec 64}
     (hwf : AbiWf a) (e : BitVec 32) (m : ZellicX86.Memory)
     (h : EpiMem a m0 W 12 m) (hna : X86PrivNoAlias m)
-    (hmap : ∀ i, i < 280 → (m.map (pageOf (a.ctx.add i))).isSome = true) :
+    (hmap : ∀ i, i < 2328 → (m.map (pageOf (a.ctx.add i))).isSome = true) :
     EpiExit a m0 W e (writeBytes m (a.ctx.add 96) (toBytesLE e 4)) := by
   have hb := hwf.ctx_lt
   refine ⟨h.1.write_above hwf hna 96 _ (by decide) (by rw [zellicX86_toBytesLE_length]; decide),
@@ -800,7 +800,7 @@ theorem EpiMem.storeExit {a : X64Abi} {m0 : ZellicX86.Memory} {W : Nat → BitVe
 theorem EpiExit.storeHaltPc {a : X64Abi} {m0 : ZellicX86.Memory} {W : Nat → BitVec 64}
     {e : BitVec 32} (hwf : AbiWf a) (v : BitVec 64) (m : ZellicX86.Memory)
     (h : EpiExit a m0 W e m) (hna : X86PrivNoAlias m)
-    (hmap : ∀ i, i < 280 → (m.map (pageOf (a.ctx.add i))).isSome = true) :
+    (hmap : ∀ i, i < 2328 → (m.map (pageOf (a.ctx.add i))).isSome = true) :
     EpiDone a m0 W e v (writeBytes m (a.ctx.add 192) (toBytesLE v 8)) := by
   have hb := hwf.ctx_lt
   refine ⟨h.1.write_above hwf hna 192 _ (by decide) (by rw [zellicX86_toBytesLE_length]; decide),

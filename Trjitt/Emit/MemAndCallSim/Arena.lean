@@ -521,7 +521,7 @@ theorem HostSpan.canonicalLa48_implies_x86_canonical {sp : HostSpan}
 
 /-- Complete 7-span native JIT arena layout:
 1. W^X executable JIT code buffer `[codeBase, codeBase + codeBytes)`
-2. `TrjittNativeCtx` ABI struct `[ctxBase, ctxBase + 280)` (`0x118` bytes)
+2. `TrjittNativeCtx` ABI struct `[ctxBase, ctxBase + 2328)` (`0x918` bytes)
 3. Host call-frame stack `[spBase, spBase + spSize)` (with `spTop = spBase + spSize`)
 4. Guest `rodata` `[rodataPtr, rodataPtr + rodataLen)` (read-only)
 5. Guest `stack` `[stackPtr, stackPtr + stackLen)` (writable iff `stackWritable`)
@@ -547,7 +547,7 @@ structure NativeArena where
   deriving DecidableEq, Repr, Inhabited
 
 def NativeArena.codeSpan (a : NativeArena) : HostSpan := ⟨a.codeBase, a.codeBytes⟩
-def NativeArena.ctxSpan (a : NativeArena) : HostSpan := ⟨a.ctxBase, 280⟩
+def NativeArena.ctxSpan (a : NativeArena) : HostSpan := ⟨a.ctxBase, 2328⟩
 def NativeArena.hostSpSpan (a : NativeArena) : HostSpan := ⟨a.spBase, a.spSize⟩
 def NativeArena.rodataSpan (a : NativeArena) : HostSpan := ⟨a.rodataPtr, a.rodataLen⟩
 def NativeArena.stackSpan (a : NativeArena) : HostSpan := ⟨a.stackPtr, a.stackLen⟩
@@ -586,10 +586,10 @@ def NativeArena.allSpans (a : NativeArena) : List HostSpan :=
   [a.codeSpan, a.ctxSpan, a.hostSpSpan, a.rodataSpan, a.stackSpan, a.heapSpan, a.inputSpan]
 
 @[simp] theorem NativeArena.allSpans_length (a : NativeArena) : a.allSpans.length = 7 := rfl
-@[simp] theorem NativeArena.ctxSpan_len (a : NativeArena) : a.ctxSpan.len = 280 := rfl
+@[simp] theorem NativeArena.ctxSpan_len (a : NativeArena) : a.ctxSpan.len = 2328 := rfl
 
 /-- **Canonical LA48 Disjoint Arena Invariant (`NativeArenaDisjoint`):**
-Every one of the 7 spans (`code`, `ctx[280]`, `hostStack`, `rodata`, `stack`, `heap`, `input`)
+Every one of the 7 spans (`code`, `ctx[2328]`, `hostStack`, `rodata`, `stack`, `heap`, `input`)
 lies strictly below `2^47` (LA48 canonical user space) AND every pair of distinct spans is
 strictly disjoint! -/
 def NativeArenaDisjoint (a : NativeArena) : Prop :=

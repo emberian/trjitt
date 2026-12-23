@@ -1040,7 +1040,7 @@ theorem arenaZoneMap_codeSpan {a : NativeArena} (hd : NativeArenaDisjoint a) {i 
     spanContains_add hd.code_canonical hi
   simp [hc]
 
-theorem arenaZoneMap_ctxSpan {a : NativeArena} (hd : NativeArenaDisjoint a) {i : Nat} (hi : i < 280) :
+theorem arenaZoneMap_ctxSpan {a : NativeArena} (hd : NativeArenaDisjoint a) {i : Nat} (hi : i < 2328) :
     arenaZoneMap a (a.ctxBase + BitVec.ofNat 64 i) = zoneCtx := by
   unfold arenaZoneMap
   have hdisj0 : a.ctxSpan.disjoint a.codeSpan :=

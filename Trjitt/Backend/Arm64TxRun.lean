@@ -243,7 +243,7 @@ theorem tx_mapped (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) (hs : img.size < 2 ^
     unfold HostSpan.canonicalLa48 la48UserLimit; omega
   · have := own sp h
     refine ⟨.inr ?_, .inr ?_⟩
-    · show ctxAt.toNat + 0x118 ≤ sp.base.toNat; omega
+    · show ctxAt.toNat + 0x918 ≤ sp.base.toNat; omega
     · show nativeAt.toNat + (80 * D + 4096) ≤ sp.base.toNat; omega
   · have := own sp h
     refine .inr ?_

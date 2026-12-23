@@ -116,11 +116,14 @@ typedef struct TrjittHostConfig {
  * `max_call_depth`. A host that calls `trjitt_host_fn_ptr` directly must check this itself.
  * v1 and v2 programs move `r10` themselves; all their stack accesses are checked. */
 
+#define TRJITT_REGION_GUESS_SHIFT 13
+#define TRJITT_REGION_GUESS_COUNT 512ULL
+
 typedef struct TrjittNativeCtx TrjittNativeCtx;
 typedef void (*trjitt_fn_t)(TrjittNativeCtx *);
 typedef int64_t (*trjitt_host_syscall_cb_t)(TrjittNativeCtx *);
 
-/* `0x118` = 280 bytes; canonical single-source layout shared by `ffi/trjitt_ffi.c`,
+/* `0x918` = 2328 bytes; canonical single-source layout shared by `ffi/trjitt_ffi.c`,
  * `ffi/lean_svm_jit_cabi.c`, `Trjitt/SvmSyscalls.lean`, and host embeddings.
  * Offsets `0x00..0xF0` are ABI-frozen across revisions.
  * A syscall callback reads `syscall_id`, `regs`, `cu`; it may rewrite `regs` and `cu`;
@@ -158,7 +161,25 @@ struct TrjittNativeCtx {
     /* Optional multi-region `direct_mapping` / COW table (NULL / 0 when unused): */
     const TrjittExtRegion *ext_regions_ptr;     /* 0x108 */
     uint64_t ext_regions_count;                 /* 0x110 */
+    /* Which entry of `ext_regions_ptr` to try first for an address: word
+     * `(vaddr >> TRJITT_REGION_GUESS_SHIFT) % TRJITT_REGION_GUESS_COUNT`. A guess is checked before
+     * use, so any content is safe, garbage included; a lookup that had to search writes the entry
+     * it found. `trjitt_host_guess_regions` fills it for a new table. */
+    uint32_t region_guess[TRJITT_REGION_GUESS_COUNT]; /* 0x118 */
 };
+
+/* Call after `ext_regions_ptr` or `ext_regions_count` changed. An entry's first pages are enough:
+ * the first access to a later one finds it. Where entries share a page the first is kept. */
+static inline void trjitt_host_guess_regions(TrjittNativeCtx *ctx) {
+    const TrjittExtRegion *r = ctx->ext_regions_ptr;
+    for (uint64_t i = ctx->ext_regions_count; i-- > 0ULL;) {
+        if (r[i].len == 0ULL) continue;
+        uint64_t at = r[i].vm_addr >> TRJITT_REGION_GUESS_SHIFT;
+        uint64_t end = (r[i].vm_addr + r[i].len - 1ULL) >> TRJITT_REGION_GUESS_SHIFT;
+        if (end - at >= TRJITT_REGION_GUESS_COUNT) end = at + TRJITT_REGION_GUESS_COUNT - 1ULL;
+        for (; at <= end; at++) ctx->region_guess[at % TRJITT_REGION_GUESS_COUNT] = (uint32_t)i;
+    }
+}
 
 /* Explicitly opt a flat native context into the standard memory builtins
  * (10 CU through 128 bytes). Returns 1 on success. Requires a fallback
@@ -243,7 +264,7 @@ static inline void trjitt_host_regions_unchanged(TrjittNativeCtx *ctx) {
 /* Opaque compiled program. */
 typedef struct TrjittHostProgram TrjittHostProgram;
 
-/* Returns `sizeof(TrjittNativeCtx)` (`0x118`) for host-side layout checks. */
+/* Returns `sizeof(TrjittNativeCtx)` (`0x918`) for host-side layout checks. */
 uint64_t trjitt_host_ctx_size(void);
 
 /* Verify + optimize + compile `code` (`code_len` bytes, multiple of 8) entered at `entry_pc`

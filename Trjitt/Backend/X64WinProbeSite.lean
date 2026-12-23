@@ -118,7 +118,7 @@ theorem memInv_of_fastFrame (hI : MemInv ver cfg feat env HL L top st s)
   · exact tables_of_fastFrame henv hle htop hI.mapped hpk hf hI.tables
   · refine TrampOk.of_eq (hf.rd64 fun i hi' => ?_) hI.tramp
     have hc := span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (i := 0xB0 + i)
-      (by show 0xB0 + i ≤ 0x118; omega)
+      (by show 0xB0 + i ≤ 0x918; omega)
     have e : (Addr.add env.ctx (0xB0 + i)).toNat = env.ctx.toNat + (0xB0 + i) := hc
     show ¬ FastW env hi (Addr.add (Addr.add env.ctx 0xB0) i)
     rw [addr_add_add]

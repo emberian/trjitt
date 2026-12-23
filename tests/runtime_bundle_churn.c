@@ -5,7 +5,7 @@
  *   1. Loads `<bundle>/lib/libleansvm_jit.{so,dylib}` via `dlopen(..., RTLD_NOW | RTLD_LOCAL)`
  *      with `LEAN_PATH`, `LD_LIBRARY_PATH`, and `DYLD_LIBRARY_PATH` unset.
  *   2. Verifies `lean_svm_jit_abi_version() == 0x000100000000000F` and
- *      `trjitt_host_ctx_size() == 0x118` (`280` bytes).
+ *      `trjitt_host_ctx_size() == 0x918` (`2328` bytes).
  *   3. Spawns 256 churning foreign pthreads (in 4 rounds of 64 concurrent pthreads) where
  *      every ephemeral thread compiles sBPF programs across `Quick`, `Full`, `Lazy`,
  *      `Compact`, and `Tiered`, exercises `0`-byte `TRJITT_EXT_REGION_GROWABLE` account
@@ -216,7 +216,7 @@ int main(int argc, char **argv) {
     }
     uint64_t ver = abi_fn();
     uint64_t csz = ctx_fn();
-    if (ver != 0x000100000000000FULL || csz != 0x118ULL) {
+    if (ver != 0x000100000000000FULL || csz != 0x918ULL) {
         fprintf(stderr, "ABI mismatch: ver=0x%016" PRIx64 " ctx_size=%" PRIu64 "\n", ver, csz);
         return 1;
     }

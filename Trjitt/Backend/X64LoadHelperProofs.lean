@@ -43,8 +43,8 @@ structure TailParams (a u v : Nat) (ptrOff lenOff : Int32) (dp dl : Nat) : Prop 
   ptr_k   : u + 15 + (Trjitt.Emit.X64Encoder.mov64rm r11 r11 ptrOff).length = v
   len_val : lenOff.toBitVec.signExtend 64 = BitVec.ofNat 64 dl
   ptr_val : ptrOff.toBitVec.signExtend 64 = BitVec.ofNat 64 dp
-  len_fit : dl + 8 ≤ 0x118
-  ptr_fit : dp + 8 ≤ 0x118
+  len_fit : dl + 8 ≤ 0x918
+  ptr_fit : dp + 8 ≤ 0x918
 
 /-- A region attempt returned `res`: `rsp` was `stack.base + (o + 8)` with the saved `r11` on
     top. -/
@@ -120,7 +120,7 @@ theorem tail_run (P : TailParams a u v ptrOff lenOff dp dl) (F : RegionFrame pro
     kit_norm at h
     kstep (Run.load64 h r11 rsp 40 (a + 5) X.stack (o + 40) ctx C.ctx1 hX.read (by omega)
       (ea_off rfl sext_i32_40) ((h.kept64 F.slotK).trans F.slot)) => s1 h1
-    kstep (Run.load64 h1 r11 r11 lenOff u ⟨ctx, 0x118⟩ dl wl C.len F.ctxR P.len_fit
+    kstep (Run.load64 h1 r11 r11 lenOff u ⟨ctx, 0x918⟩ dl wl C.len F.ctxR P.len_fit
       (ea_base rfl P.len_val) ((h1.kept64 (F.ctxK dl 8 P.len_fit)).trans hwl) P.len_k) => s2 h2
     refine (Run.reg h2 (K.sub64rr h2.is r11 rcx (u + 3) (h2.code C.sub)) (by kit_rsp)).mono ?_
     intro s3 h3
@@ -166,7 +166,7 @@ theorem tail_run (P : TailParams a u v ptrOff lenOff dp dl) (F : RegionFrame pro
   kstep (Run.jcc_fall h5 C.ja rfl (cc_a_f hbe)) => s6 h6
   kstep (Run.load64 h6 r11 rsp 40 (u + 15) X.stack (o + 40) ctx C.ctx2 hX.read (by omega)
     (ea_off rfl sext_i32_40) ((h6.kept64 F.slotK).trans F.slot)) => s7 h7
-  kstep (Run.load64 h7 r11 r11 ptrOff v ⟨ctx, 0x118⟩ dp wp C.ptr F.ctxR P.ptr_fit
+  kstep (Run.load64 h7 r11 r11 ptrOff v ⟨ctx, 0x918⟩ dp wp C.ptr F.ctxR P.ptr_fit
     (ea_base rfl P.ptr_val) ((h7.kept64 (F.ctxK dp 8 P.ptr_fit)).trans hwp) P.ptr_k) => s8 h8
   kreg h8 (K.add64rr h8.is rax r11 (v + 3) (h8.code C.add)) => s9 h9
   kstepx (Run.drop h9 (v + 7) C.drop) => s10 h10
@@ -276,8 +276,8 @@ theorem rodata_run {k0 : Nat} (P : TailParams (k0 + 18) u v 0x68 0x70 0x68 0x70)
     kstep (Run.push hX h rax (k0 + 1) C.push F.pushW) => s1 h1
     kstep (Run.load64 h1 r11 rsp 40 (k0 + 6) X.stack (o + 40) ctx C.ctx0 hX.read (by omega)
       (ea_off rfl sext_i32_40) ((h1.kept64 F.slotK).trans F.slot)) => s2 h2
-    kstep (Run.load64 h2 r11 r11 0xA8 (k0 + 13) ⟨ctx, 0x118⟩ 0xA8 rv C.base F.ctxR
-      (show 0xA8 + 8 ≤ 0x118 by decide) (ea_base rfl sext_i32_0xA8)
+    kstep (Run.load64 h2 r11 r11 0xA8 (k0 + 13) ⟨ctx, 0x918⟩ 0xA8 rv C.base F.ctxR
+      (show 0xA8 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0xA8)
       ((h2.kept64 (F.ctxK 0xA8 8 (by decide))).trans hrv)) => s3 h3
     refine (Run.reg h3 (K.sub64rr h3.is rax r11 (k0 + 16) (h3.code C.sub0)) (by kit_rsp)).mono ?_
     intro s4 h4

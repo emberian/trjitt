@@ -189,8 +189,8 @@ def frameBase (a : X64Abi) : Addr := a.stackBase.add (a.stackDepth - 264)
 /-- The address space given to the image. -/
 def codeSpan (a : X64Abi) : HostSpan := ⟨a.codeBase, a.codeLen⟩
 
-/-- The whole `TrjittNativeCtx` (`0x118` bytes). -/
-def ctxSpan (a : X64Abi) : HostSpan := ⟨a.ctx, 280⟩
+/-- The whole `TrjittNativeCtx` (`0x918` bytes). -/
+def ctxSpan (a : X64Abi) : HostSpan := ⟨a.ctx, 2328⟩
 
 /-- The host stack through the return address slot. -/
 def stackSpan (a : X64Abi) : HostSpan := ⟨a.stackBase, a.stackDepth + 8⟩
@@ -697,7 +697,7 @@ theorem abiEntry_ctx (a : X64Abi) (img : ByteArray) (entryOff : Nat) (vm : VmSta
   intro j hj
   rw [addr_add_add]
   have h := entry_data_read a img vm hwf hpl 1 (by decide) (by decide) (8 * k + j)
-    (show 8 * k + j < 280 by omega)
+    (show 8 * k + j < 2328 by omega)
   have hd : (8 * k + j) / 8 = k := by omega
   have hm : (8 * k + j) % 8 = j := by omega
   refine h.trans ?_

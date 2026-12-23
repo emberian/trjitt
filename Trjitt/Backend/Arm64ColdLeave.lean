@@ -77,14 +77,14 @@ structure Side (ctx : BitVec 64) (pc : Nat) (M M' : Memory) : Prop where
   out  : ∀ x : BitVec 64, (x.toNat < ctx.toNat + 192 ∨ ctx.toNat + 0x118 ≤ x.toNat) → M' x = M x
   halt : Memory.read_bytes 8 (ctx + BitVec.ofNat 64 192) M' = BitVec.ofNat 64 pc
 
-theorem Side.first {ctx : BitVec 64} {M : Memory} (hc : ctx.toNat + 0x118 ≤ 2 ^ 64) : Side ctx pc M (Memory.write_bytes 8 (ctx + BitVec.ofNat 64 192) (BitVec.ofNat 64 pc) M) := by
+theorem Side.first {ctx : BitVec 64} {M : Memory} (hc : ctx.toNat + 0x918 ≤ 2 ^ 64) : Side ctx pc M (Memory.write_bytes 8 (ctx + BitVec.ofNat 64 192) (BitVec.ofNat 64 pc) M) := by
   have ha : (ctx + BitVec.ofNat 64 192).toNat = ctx.toNat + 192 := add_toNat (by omega)
   refine ⟨fun x hx => ?_, read_same (by omega) (by decide)⟩
   rcases hx with h | h
   · exact Memory.write_bytes_eq_of_le (by omega) (by omega)
   · exact Memory.write_bytes_eq_of_ge (by omega) (by omega)
 
-theorem Side.more {ctx : BitVec 64} {M M' : Memory} (h : Side ctx pc M M') (hc : ctx.toNat + 0x118 ≤ 2 ^ 64) {d j : Nat} (hd : 200 ≤ d) (hj : 1 ≤ j ∧ d + j ≤ 0x118) (v : BitVec (j * 8)) :
+theorem Side.more {ctx : BitVec 64} {M M' : Memory} (h : Side ctx pc M M') (hc : ctx.toNat + 0x918 ≤ 2 ^ 64) {d j : Nat} (hd : 200 ≤ d) (hj : 1 ≤ j ∧ d + j ≤ 0x118) (v : BitVec (j * 8)) :
     Side ctx pc M (Memory.write_bytes j (ctx + BitVec.ofNat 64 d) v M') := by
   have ha : (ctx + BitVec.ofNat 64 192).toNat = ctx.toNat + 192 := add_toNat (by omega)
   have hb : (ctx + BitVec.ofNat 64 d).toNat = ctx.toNat + d := add_toNat (by omega)

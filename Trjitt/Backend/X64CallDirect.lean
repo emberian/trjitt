@@ -323,7 +323,7 @@ theorem zone_load {lo hi o : Nat} {s' : State} (hwf : AbiWf a) (hw : Wrote (Zone
   · exact absurd hx.1 (by decide)
 
 theorem ctx_load {lo hi o : Nat} {s' : State} (hwf : AbiWf a) (hhi : hi ≤ a.stackDepth + 8)
-    (hw : Wrote (Zone a lo hi false) s s') (h2 : o + 8 ≤ 280) :
+    (hw : Wrote (Zone a lo hi false) s s') (h2 : o + 8 ≤ 2328) :
     load64 s'.proc.mm.mem (a.ctx.add o) = load64 s.proc.mm.mem (a.ctx.add o) := by
   have h3 := hwf.ctx_lt
   have h4 := hwf.stack_lt
@@ -350,7 +350,7 @@ theorem hostParts_of_wrote {lo hi : Nat} {s' : State} {frames : Array CallFrame}
       fun i hi' => (r .heap i (Nat.lt_of_lt_of_eq hi' g7)).trans (g9 i hi'), g10, g11,
       fun i hi' => (r .input i (Nat.lt_of_lt_of_eq hi' g10)).trans (g12 i hi')⟩
   · have c := h.ctx
-    have w : ∀ o, o + 8 ≤ 280 → _ := fun o ho => ctx_load (o := o) hwf hhi hw ho
+    have w : ∀ o, o + 8 ≤ 2328 → _ := fun o ho => ctx_load (o := o) hwf hhi hw ho
     exact ⟨(w _ (by decide)).trans c.rodataPtr, (w _ (by decide)).trans c.rodataLen,
       (w _ (by decide)).trans c.stackPtr, (w _ (by decide)).trans c.stackLen,
       (w _ (by decide)).trans c.heapPtr, (w _ (by decide)).trans c.heapLen,

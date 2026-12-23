@@ -87,11 +87,11 @@ theorem loneTrap_haltRel {off : UInt32 → Nat} {kF : Nat} {vm' : VmState} {pc r
   have hs := CS.start (lo := q) (c := true) z hA.1 (_root_.Trjitt.Backend.X64OpSimCall.ExitSite.ctxFact x)
   have run : ExecReach arch.profile m1.1 (HaltRel a .accessViolation vm') := by
     krun hs.load z rax rsp frameOffCtx (.stk (q + 16 + 8)) a.ctx (by kmem) (ea_stk (d := 8) hsp' (by decide +kernel) (by omega)) c2 => s2 h2
-    krun h2.store z rax ctxOffFaultVaddr rdx (.ctx 0xF8) (show 0xF8 + 8 ≤ 280 by decide)
+    krun h2.store z rax ctxOffFaultVaddr rdx (.ctx 0xF8) (show 0xF8 + 8 ≤ 2328 by decide)
       ⟨rfl, by decide⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) c3 => s3 h3
-    krun CS.storeImm z h3 rax ctxOffFaultLen span (.ctx 0x100) (show 0x100 + 4 ≤ 280 by decide)
+    krun CS.storeImm z h3 rax ctxOffFaultLen span (.ctx 0x100) (show 0x100 + 4 ≤ 2328 by decide)
       ⟨rfl, by decide⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) c4 => s4 h4
-    krun CS.storeImm z h4 rax ctxOffFaultKind (if wr then 2 else 1) (.ctx 0x104) (show 0x104 + 4 ≤ 280 by decide)
+    krun CS.storeImm z h4 rax ctxOffFaultKind (if wr then 2 else 1) (.ctx 0x104) (show 0x104 + 4 ≤ 2328 by decide)
       ⟨rfl, by decide⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) c5 => s5 h5
     krun h5.and32 z rcx 0x3fffff c6 => s6 h6
     krun h6.mov32ri z rax ExitCode.accessViolation.toUInt32 c7 => s7 h7

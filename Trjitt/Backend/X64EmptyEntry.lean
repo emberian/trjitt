@@ -149,9 +149,9 @@ theorem empty_run (h : DriverFits ir plan) (hir : TargetIrWf ir) (hwf : AbiWf a)
     refine ExecReach.step (h2.subri z r15 1 i6) fun s3 h3 => ?_
     refine ExecReach.step (h3.load z rdx Trjitt.Emit.X64Encoder.rsp frameOffCtx (.stk (p + 8)) a.ctx (by kmem)
       (ea_stk hsp (by decide +kernel) rfl) i7) fun s4 h4 => ?_
-    refine ExecReach.step (h4.storeI z rdx ctxOffFaultLen 0 (.ctx 0x100) (show 0x100 + 4 ≤ 280 by decide)
+    refine ExecReach.step (h4.storeI z rdx ctxOffFaultLen 0 (.ctx 0x100) (show 0x100 + 4 ≤ 2328 by decide)
       ⟨rfl, by decide⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) i8) fun s5 h5 => ?_
-    refine ExecReach.step (h5.storeI z rdx ctxOffFaultKind _ (.ctx 0x104) (show 0x104 + 4 ≤ 280 by decide)
+    refine ExecReach.step (h5.storeI z rdx ctxOffFaultKind _ (.ctx 0x104) (show 0x104 + 4 ≤ 2328 by decide)
       ⟨rfl, by decide⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) i9) fun s6 h6 => ?_
     refine ExecReach.step (h6.mov32ri z rax _ i10) fun s7 h7 => ?_
     refine ExecReach.step (h7.jmp z _ hinE i11) fun s8 h8 => ?_

@@ -331,7 +331,8 @@ def singletonHit (write : Bool) (span : UInt32) (miss : UInt32) (b : CodeBuf) : 
   let b := emitAdd64rm b rdx rcx tbl
   emitRet (emitPop64 b rcx)
 
-def singletonMiss (helper : UInt32) (span : UInt32) (fault : UInt32) (b : CodeBuf) : CodeBuf :=
+def singletonMiss (write : Bool) (helper : UInt32) (span : UInt32) (fault : UInt32) (b : CodeBuf) : CodeBuf :=
+  let b := emitGuessTry b write span
   let b := emitPop64 b rcx
   let b := emitMovqXmmFromGpr b 6 rcx
   let b := emitShift32imm b .shr rcx 22
@@ -357,7 +358,7 @@ def singletonFault (epilogue : UInt32) (write : Bool) (span : UInt32) (b : CodeB
 theorem emitSingleton_eq (write : Bool) (span : UInt32) (st : EmitState) (h : st.targets = rtT) :
     emitSingleton st write span =
       twoLabels (fun miss _ => singletonHit write span miss)
-        (fun _ fault => singletonMiss (if write then rtT.translateStore else rtT.translateLoad)
+        (fun _ fault => singletonMiss write (if write then rtT.translateStore else rtT.translateLoad)
           span fault)
         (fun _ _ => singletonFault rtT.epilogueCommon write span) st := by
   unfold emitSingleton twoLabels

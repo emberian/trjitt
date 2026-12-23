@@ -290,7 +290,7 @@ theorem callbackReady_of {hi T ret : Nat} {w : MemWidth} {va : UInt64} {s1 : Sta
       entryRsp := e
       tramp := TrampOk.of_eq (A.frame.rd64 fun i hi' => by
         exact stackBelow_other henv (sp := env.ctxSpan) henv.ctx_canon henv.ctx_stack
-          (hi := hi) (o := 0xB0) (n := 8) (by omega) (by show 0xB0 + 8 ≤ 0x118; omega) i hi') hI.tramp }
+          (hi := hi) (o := 0xB0) (n := 8) (by omega) (by show 0xB0 + 8 ≤ 0x918; omega) i hi') hI.tramp }
 
 /-- **Store, to the return of the helper**, whether or not the host was called. -/
 theorem store_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List Byte}

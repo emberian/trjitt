@@ -31,9 +31,9 @@ structure Ground (env : HostEnv) (sp fb : BitVec 64) : Prop where
 
 /-- The numbers behind a `Ground`. -/
 structure Lines (env : HostEnv) (sp fb : BitVec 64) : Prop where
-  ctx   : env.ctx.toNat + 0x118 ≤ 2 ^ 64
+  ctx   : env.ctx.toNat + 0x918 ≤ 2 ^ 64
   stack : env.stack.base.toNat + env.stack.len ≤ 2 ^ 64
-  apart : env.ctx.toNat + 0x118 ≤ env.stack.base.toNat ∨ env.stack.base.toNat + env.stack.len ≤ env.ctx.toNat
+  apart : env.ctx.toNat + 0x918 ≤ env.stack.base.toNat ∨ env.stack.base.toNat + env.stack.len ≤ env.ctx.toNat
   sp16  : (sp - 16#64).toNat = sp.toNat - 16
 
 variable {ver : Version} {env : HostEnv} {sp fb lr : BitVec 64} {HL : HostLayout} {m : GuestMem} {R : Nat → UInt64} {E : Memory} {s t : ArmState}
@@ -97,13 +97,13 @@ theorem Held.back (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb) 
       omega
     · rw [add_toNat (by omega)]; omega
 
-/-- **The load helper** writes below the stack pointer and the remembered index. -/
+/-- **The load helper** writes below the stack pointer and in the guess table. -/
 theorem Held.quiet (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb) (hq : Quieted env.ctx (sp - 16#64) s t) : Held ver env sp fb lr HL m R E t := by
   obtain ⟨l1, l2, l3, l4⟩ := g.lines
   have g1 := g.lo
   have g2 := g.le
   have g3 := g.hi
-  have out : ∀ x : BitVec 64, (x.toNat < sp.toNat - 48 ∨ sp.toNat - 16 ≤ x.toNat) → (x.toNat < env.ctx.toNat + 0x60 ∨ env.ctx.toNat + 0x64 ≤ x.toNat) → t.mem x = s.mem x :=
+  have out : ∀ x : BitVec 64, (x.toNat < sp.toNat - 48 ∨ sp.toNat - 16 ≤ x.toNat) → (x.toNat < env.ctx.toNat + 0x118 ∨ env.ctx.toNat + 0x918 ≤ x.toNat) → t.mem x = s.mem x :=
     fun x a b => hq x (by unfold Below; rw [l4]; omega) (by unfold Hint; omega)
   refine ⟨?_, fun i hi => ?_, ⟨h.host.fixed, mapped_quieted h.host.mapped g.wf ⟨by rw [l4]; omega, by rw [l4]; omega⟩ hq, h.host.tables.congr (fun x a b => out x (by omega) (by omega)),
     h.host.ready.congr g.wf (fun x hx => out x (by have := (g.wf.ready_apart hx).1; omega) (by have := (g.wf.ready_apart hx).2; omega))⟩,

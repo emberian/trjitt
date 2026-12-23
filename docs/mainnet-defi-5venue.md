@@ -100,7 +100,7 @@ The slot's [comparison with an LLVM build specialized to the paths taken](mainne
 
 * An address below the first entry belongs to a flat region and leaves after one comparison.
 * Otherwise the entry the previous lookup resolved is tried first, then the same binary search. An entry is taken only when the whole access lies inside it.
-* The remembered index lives in `exit_code`, which emitted code clears before every host call, reads only directly after one returns and writes on every halt. Whatever is found there is a hint: an index past the table or pointing at the wrong entry fails the range test and the search runs.
+* (Since then the one remembered index has become a table of 512, behind the context, one per 8 KiB page: `region_guess` in `include/trjitt_host.h`.) The remembered index lived in `exit_code`, which emitted code clears before every host call, reads only directly after one returns and writes on every halt. Whatever is found there is a hint: an index past the table or pointing at the wrong entry fails the range test and the search runs.
 * Region entries are sorted, pairwise disjoint and disjoint from the flat regions, which is the contract the backend proofs already state for the host (`GuestMapped.ext_sorted`, `ext_flat_disj`). Under it an access inside one entry is in no other region, so the helper would return the same pointer.
 
 Neither lookup helper changed by a byte, for loads or stores, and no frame or context layout moved. The next section extends the prefix to stores, compact, on the fly and ARM64.

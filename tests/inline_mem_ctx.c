@@ -80,8 +80,8 @@ int main(void) {
         assert(trjitt_host_compile(code, sizeof code, 0, 3, &prog[k]) == 0);
     }
     /* Nothing about the native layout moved. */
-    assert(sizeof(TrjittNativeCtx) == 0x118 && trjitt_host_ctx_size() == 0x118);
-    assert(offsetof(TrjittHostCtx, host_data) == 0x118);
+    assert(sizeof(TrjittNativeCtx) == 0x918 && trjitt_host_ctx_size() == 0x918);
+    assert(offsetof(TrjittHostCtx, host_data) == 0x918);
 
     uint64_t rs = 0x1234567890ABCDEFULL;
     uint32_t served = 0U, runs = 200000U;

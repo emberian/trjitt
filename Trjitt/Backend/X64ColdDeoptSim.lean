@@ -172,7 +172,7 @@ theorem start_of_live {prof : Profile} (hwf : AbiWf a) (himg : img.size ≤ a.co
     rcases hf with rfl | rfl | rfl | rfl
     · refine ⟨show q + 48 + 8 ≤ a.stackDepth + 8 by omega, ?_⟩
       have := hh.r10; rw [w] at this; exact this
-    · exact ⟨show 0x78 + 8 ≤ 280 by decide, hI.mapped.flat_ptr .stack⟩
+    · exact ⟨show 0x78 + 8 ≤ 2328 by decide, hI.mapped.flat_ptr .stack⟩
     · exact ⟨show q + 16 + 8 ≤ a.stackDepth + 8 by omega, rfl⟩
     · refine ⟨show q + 24 + 8 ≤ a.stackDepth + 8 by omega, ?_⟩
       have := hh.ctx; rw [w] at this; exact this

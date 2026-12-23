@@ -228,8 +228,8 @@ structure RegionParams (tag ptrOff lenOff : Int32) (t dp dl : Nat) : Prop where
   tag_val : tag.toBitVec.signExtend 64 = BitVec.ofNat 64 t
   len_val : lenOff.toBitVec.signExtend 64 = BitVec.ofNat 64 dl
   ptr_val : ptrOff.toBitVec.signExtend 64 = BitVec.ofNat 64 dp
-  len_fit : dl + 8 ≤ 0x118
-  ptr_fit : dp + 8 ≤ 0x118
+  len_fit : dl + 8 ≤ 0x918
+  ptr_fit : dp + 8 ≤ 0x918
 
 theorem regionParams_stack : RegionParams 2 0xC8 0xD0 2 0xC8 0xD0 := by
   constructor <;> decide +kernel
@@ -246,8 +246,8 @@ theorem regionParams_heap : RegionParams 3 0xD8 0xE0 3 0xD8 0xE0 := by
     pushes into may be written. -/
 structure RegionFrame (feat : Features) (X : Act) (ctx : Addr) (o : Nat) : Prop where
   act    : ActOk feat X
-  ctxR   : X86SpanPerm feat X.s0 ⟨ctx, 0x118⟩ .read
-  ctxK   : ∀ off n, off + n ≤ 0x118 → ∀ i, i < n → ¬ X.W (Addr.add (Addr.add ctx off) i)
+  ctxR   : X86SpanPerm feat X.s0 ⟨ctx, 0x918⟩ .read
+  ctxK   : ∀ off n, off + n ≤ 0x918 → ∀ i, i < n → ¬ X.W (Addr.add (Addr.add ctx off) i)
   slot   : rd64 X.s0.proc.mm.mem (Addr.add X.stack.base (o + 40)) = ctx
   slotK  : ∀ i, i < 8 → ¬ X.W (Addr.add (Addr.add X.stack.base (o + 40)) i)
   slotIn : o + 48 ≤ X.stack.len
@@ -316,7 +316,7 @@ theorem region_prefix {vs : List (BitVec 64)}
   kreg h6 (K.mov32rr h6.is rax rax (k0 + 15) (h6.code C.zext)) => s7 h7
   kstep (Run.load64 h7 r11 rsp 40 (k0 + 20) X.stack (o + 40) ctx C.ctx1 hX.read (by omega)
     (ea_off rfl sext_i32_40) ((h7.kept64 F.slotK).trans F.slot)) => s8 h8
-  kstep (Run.load64 h8 r11 r11 lenOff (k0 + 27) ⟨ctx, 0x118⟩ dl wl C.len F.ctxR P.len_fit
+  kstep (Run.load64 h8 r11 r11 lenOff (k0 + 27) ⟨ctx, 0x918⟩ dl wl C.len F.ctxR P.len_fit
     (ea_base rfl P.len_val) ((h8.kept64 (F.ctxK dl 8 P.len_fit)).trans hwl)
     (kadd P.len_len)) => s9 h9
   have h10 := K.sub64rr h9.is r11 rcx (k0 + 30) (h9.code C.sub)
@@ -435,7 +435,7 @@ theorem region_hit {v11 : BitVec 64}
   kreg h12 (K.jcc8_fall h12.is .a 22 (k0 + 37) (h12.code C.ja) rfl (cc_a_f hbe)) => s13 h13
   kstep (Run.load64 h13 r11 rsp 40 (k0 + 42) X.stack (o + 40) ctx C.ctx2 hX.read (by omega)
     (ea_off rfl sext_i32_40) ((h13.kept64 F.slotK).trans F.slot)) => s14 h14
-  kstep (Run.load64 h14 r11 r11 ptrOff (k0 + 49) ⟨ctx, 0x118⟩ dp wp C.ptr F.ctxR P.ptr_fit
+  kstep (Run.load64 h14 r11 r11 ptrOff (k0 + 49) ⟨ctx, 0x918⟩ dp wp C.ptr F.ctxR P.ptr_fit
     (ea_base rfl P.ptr_val) ((h14.kept64 (F.ctxK dp 8 P.ptr_fit)).trans hwp)
     (kadd P.ptr_len)) => s15 h15
   kreg h15 (K.add64rr h15.is rax r11 (k0 + 52) (h15.code C.add)) => s16 h16
@@ -777,8 +777,8 @@ theorem ExtCode.imp {P Q : Nat → List Byte → Prop} (h : ∀ k bs, P k bs →
 structure ExtFrame (feat : Features) (X : Act) (ctx : Addr) (lo n : Nat) (tab : Addr)
     (ext : Nat → ExtEntry) : Prop where
   act      : ActOk feat X
-  ctxR     : X86SpanPerm feat X.s0 ⟨ctx, 0x118⟩ .read
-  ctxK     : ∀ off k, off + k ≤ 0x118 → ∀ i, i < k → ¬ X.W (Addr.add (Addr.add ctx off) i)
+  ctxR     : X86SpanPerm feat X.s0 ⟨ctx, 0x918⟩ .read
+  ctxK     : ∀ off k, off + k ≤ 0x918 → ∀ i, i < k → ¬ X.W (Addr.add (Addr.add ctx off) i)
   slot     : rd64 X.s0.proc.mm.mem (Addr.add X.stack.base (lo + 64)) = ctx
   slotK    : ∀ i, i < 8 → ¬ X.W (Addr.add (Addr.add X.stack.base (lo + 64)) i)
   slotIn   : lo + 72 ≤ X.stack.len
@@ -955,8 +955,8 @@ theorem ext_enter (F : ExtFrame prof.feat X ctx lo n tab ext)
     kstep (Run.push hX h3 r14 229 C.push_r14 (F.pushW lo (by omega) (by omega))) => s4 h4
     kstep (Run.load64 h4 r11 rsp 64 234 X.stack (lo + 64) ctx C.ctx hX.read (by omega)
       (ea_off rfl sext_i32_64) ((h4.kept64 F.slotK).trans F.slot)) => s5 h5
-    kstep (Run.load64 h5 r12 r11 0x110 241 ⟨ctx, 0x118⟩ 0x110 (BitVec.ofNat 64 n) C.count F.ctxR
-      (show 0x110 + 8 ≤ 0x118 by decide) (ea_base rfl sext_i32_0x110)
+    kstep (Run.load64 h5 r12 r11 0x110 241 ⟨ctx, 0x918⟩ 0x110 (BitVec.ofNat 64 n) C.count F.ctxR
+      (show 0x110 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0x110)
       ((h5.kept64 (F.ctxK 0x110 8 (by decide))).trans F.count)) => s6 h6
     have h7 := K.test64rr h6.is r12 r12 244 (h6.code C.test_cnt)
     refine (Run.reg h6 h7 rfl).mono ?_
@@ -980,8 +980,8 @@ theorem ext_enter (F : ExtFrame prof.feat X ctx lo n tab ext)
       have htz := and_self_ne (F.tab_ne hn0)
       refine ExecReach.of_steps (n := 5) ?_
       kreg h7 (K.jcc32_fall h7.is .e 182 250 (h7.code C.je_cnt) rfl (cc_e_f hz)) => s8 h8
-      kstep (Run.load64 h8 r11 r11 0x108 257 ⟨ctx, 0x118⟩ 0x108 tab C.ptr F.ctxR
-        (show 0x108 + 8 ≤ 0x118 by decide) (ea_base rfl sext_i32_0x108) ((h8.kept64 (F.ctxK 0x108 8 (by decide))).trans F.ptr)) => s9 h9
+      kstep (Run.load64 h8 r11 r11 0x108 257 ⟨ctx, 0x918⟩ 0x108 tab C.ptr F.ctxR
+        (show 0x108 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0x108) ((h8.kept64 (F.ctxK 0x108 8 (by decide))).trans F.ptr)) => s9 h9
       kreg h9 (K.test64rr h9.is r11 r11 260 (h9.code C.test_ptr)) => s10 h10
       kreg h10 (K.jcc32_fall h10.is .e 166 266 (h10.code C.je_ptr) rfl (cc_e_f htz)) => s11 h11
       have h12 := K.xor32rr h11.is r13 r13 269 (h11.code C.zero_lo)

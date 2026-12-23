@@ -32,9 +32,9 @@ open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx xCu xWin0 xWin1)
 structure Caller (ctx sp ret fb : BitVec 64) (M : Memory) : Prop where
   top   : fb + 192#64 = sp
   align : Aligned fb 4
-  ctxHi : ctx.toNat + 0x118 ≤ 2 ^ 64
+  ctxHi : ctx.toNat + 0x918 ≤ 2 ^ 64
   fbHi  : fb.toNat + 192 ≤ 2 ^ 64
-  apart : fb.toNat + 192 ≤ ctx.toNat ∨ ctx.toNat + 0x118 ≤ fb.toNat + 176
+  apart : fb.toNat + 192 ≤ ctx.toNat ∨ ctx.toNat + 0x918 ≤ fb.toNat + 176
   link  : extractLsb' 64 64 (Memory.read_bytes 16 (fb + 176#64) M) = ret
 
 theorem Caller.write {ctx sp ret fb : BitVec 64} {M : Memory} (C : Caller ctx sp ret fb M) {d n : Nat}
@@ -297,9 +297,9 @@ theorem dispatch_head {ft : UInt32} {jt idx : Nat} {haltPc : BitVec 32} {refund 
     (site : BranchSite b cb offs ft i jt 18) (hc : r (.GPR xCtx) s = ctx)
     (hidx : r (.GPR xTmp1) s = BitVec.ofNat 64 idx)
     (E : EntryAt s.mem (wordAddr base jt + BitVec.ofNat 64 (8 * idx)) haltPc refund code aux)
-    (hi : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ 2 ^ 64) (ctxHi : ctx.toNat + 0x118 ≤ 2 ^ 64)
+    (hi : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ 2 ^ 64) (ctxHi : ctx.toNat + 0x918 ≤ 2 ^ 64)
     (apart : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ ctx.toNat ∨
-      ctx.toNat + 0x118 ≤ (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat) :
+      ctx.toNat + 0x918 ≤ (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat) :
     ∃ t, Walk base img s headMask (Memory.write_bytes 8 (ctx + 192#64) (haltPc.setWidth 64) s.mem)
         (dispatchHead b ft) (i + 8) t ∧
       r (.GPR xCu) t = r (.GPR xCu) s + refund.setWidth 64 ∧ r (.GPR xTmp1) t = code.setWidth 64 ∧
@@ -405,7 +405,7 @@ theorem fault_halt {ft ep : UInt32} {jt idx : Nat} {refund : BitVec 16} {aux : B
       (BitVec.ofNat 8 code.toUInt32.toNat) aux)
     (hi : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ 2 ^ 64)
     (apart : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ ctx.toNat ∨
-      ctx.toNat + 0x118 ≤ (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat) :
+      ctx.toNat + 0x918 ≤ (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat) :
     ∃ k t, StepN arm64HostMachine k s t ∧ haltRel ctx sp ret code vm t ∧
       FaultFields ctx (BitVec.ofNat 8 code.toUInt32.toNat) aux s t := by
   have h1 := C.ctxHi
@@ -598,7 +598,7 @@ theorem abort_halt {ft ep : UInt32} {jt idx : Nat} {refund : BitVec 16} {ec : Bi
     (E : EntryAt s.mem (wordAddr base jt + BitVec.ofNat 64 (8 * idx)) (BitVec.ofNat 32 vm.pc) refund 7#8 0#8)
     (hi : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ 2 ^ 64)
     (apart : (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat + 8 ≤ ctx.toNat ∨
-      ctx.toNat + 0x118 ≤ (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat) :
+      ctx.toNat + 0x918 ≤ (wordAddr base jt + BitVec.ofNat 64 (8 * idx)).toNat) :
     ∃ k t, StepN arm64HostMachine k s t ∧ HaltWord ctx sp ret ec vm t := by
   have h1 := C.ctxHi
   rw [helper_eq] at ext
@@ -719,7 +719,7 @@ structure StubAt (base : BitVec 64) (cb : CodeBuf) (offs : Array UInt32) (ctx : 
       (BitVec.ofNat 16 refund) (BitVec.ofNat 8 code.toUInt32.toNat) aux ∧
     (wordAddr base jt + BitVec.ofNat 64 (8 * idx.toNat)).toNat + 8 ≤ 2 ^ 64 ∧
     ((wordAddr base jt + BitVec.ofNat 64 (8 * idx.toNat)).toNat + 8 ≤ ctx.toNat ∨
-      ctx.toNat + 0x118 ≤ (wordAddr base jt + BitVec.ofNat 64 (8 * idx.toNat)).toNat)
+      ctx.toNat + 0x918 ≤ (wordAddr base jt + BitVec.ofNat 64 (8 * idx.toNat)).toNat)
 
 /-- **A slot that traps ends at the C caller.** The guest halts with `vm'`; the host returns from the
     compiled function with that exit code, `r0..r10`, meter and `halt_pc` in the context, and with

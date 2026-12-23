@@ -229,11 +229,11 @@ theorem faultStub_haltRel {vm : VmState} {ec : ExitCode} {refund p kF : Nat} {s0
   krun h10.load z rdx rsp 16 (.stk (q + 24)) a.ctx (by kmem) (eas 16) c8 => s11 h11
   krun h11.push z rax q rfl (by omega) (by omega) (by kclear) c9 => s12 h12
   krun h12.and32 z rax 0x0F c10 => s13 h13
-  krun h13.storeW z rdx 0x100 rax (.ctx 0x100) (show 0x100 + 4 ≤ 280 by decide)
+  krun h13.storeW z rdx 0x100 rax (.ctx 0x100) (show 0x100 + 4 ≤ 2328 by decide)
     ⟨rfl, by decide⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) c11 => s14 h14
   krun h14.pop z rax q _ (by kmem) rfl c12 => s15 h15
   krun h15.shr32 z rax 4 (by decide) (by decide) c13 => s16 h16
-  krun h16.storeW z rdx 0x104 rax (.ctx 0x104) (show 0x104 + 4 ≤ 280 by decide)
+  krun h16.storeW z rdx 0x104 rax (.ctx 0x104) (show 0x104 + 4 ≤ 2328 by decide)
     ⟨rfl, by decide⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) c14 => s17 h17
   krun h17.pop z rdx (q + 8) _ (by kmem) rfl c15 => s18 h18
   krun h18.loadImg8 z hR rax rdx 6 (off table + 8 * idx.toNat + 6) ec.toUInt32.toUInt8.toBitVec

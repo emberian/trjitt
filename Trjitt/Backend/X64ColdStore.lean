@@ -97,7 +97,7 @@ theorem Cold.wroteGuest (P : ColdPlace a p) (hG : StackFacts p G) {m' : GuestMem
     fun i hi => hw.other hna hcan ho.stack_canon ds i hi
   have cod : ∀ i, i < a.codeLen → t.proc.mm.mem.readByte (a.codeBase.add i) = s.proc.mm.mem.readByte (a.codeBase.add i) :=
     fun i hi => hw.other hna hcan ho.code_canon dk i hi
-  have ctx : ∀ o, o + 8 ≤ 0x118 → load64 t.proc.mm.mem (a.ctx.add o) = load64 s.proc.mm.mem (a.ctx.add o) :=
+  have ctx : ∀ o, o + 8 ≤ 0x918 → load64 t.proc.mm.mem (a.ctx.add o) = load64 s.proc.mm.mem (a.ctx.add o) :=
     fun o hi => hw.field64 ho hcan dc o hi
   have hck := hw.check hna
   obtain ⟨t1, t2⟩ := X64OpSimMem.slow_of_wrote (top := topOff a) ho hw hcan dc (fun i _ h2 => stk i (by

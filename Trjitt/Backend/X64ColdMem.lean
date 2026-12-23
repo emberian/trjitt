@@ -108,7 +108,7 @@ theorem Cold.back (P : ColdPlace a p) (hG : StackFacts p G)
   · intro f hf
     have hheld := hc.held
     rcases List.mem_cons.mp hf with rfl | hf
-    · exact ⟨by show 0x78 + 8 ≤ 280; omega, hm.mapped.flat_ptr .stack⟩
+    · exact ⟨by show 0x78 + 8 ≤ 2328; omega, hm.mapped.flat_ptr .stack⟩
     rcases List.mem_append.mp hf with hf | hf
     · obtain ⟨o, v, rfl, o1, o2⟩ := hG f hf
       obtain ⟨f1, f2⟩ := hheld _ (hF _ (List.mem_cons_of_mem _ (List.mem_append_left _ hf)) fun o ho => by cases ho)

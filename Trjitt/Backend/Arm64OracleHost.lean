@@ -37,7 +37,7 @@ section
 variable {vm : VmState} {code : BitVec 32} (hw : EnvWf env)
 include hw
 
-theorem ctx_fits : env.ctx.toNat + 0x118 < 2 ^ 47 := by
+theorem ctx_fits : env.ctx.toNat + 0x918 < 2 ^ 47 := by
   have := hw.ctx_canon
   unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at this
   exact this

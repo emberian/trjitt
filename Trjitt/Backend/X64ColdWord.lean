@@ -255,7 +255,7 @@ theorem lddw_run (z : RunIn prof a img hi s0) (hR : X86SpanPerm prof.feat s0 a.c
     ctx_reg d
   rw [L.rbx, h11, e3] at h2
   have h2' := h2.cast (F' := Off d F) rfl rfl fun f hf => (List.mem_filter.mp hf).1
-  krun h2'.store z rdx 0 r12 (.ctx (8 * d)) (by show _ ≤ 280; omega) ⟨hc, Or.inl (by omega)⟩ (clear_off d F)
+  krun h2'.store z rdx 0 r12 (.ctx (8 * d)) (by show _ ≤ 2328; omega) ⟨hc, Or.inl (by omega)⟩ (clear_off d F)
     (add0 _) c3 => s3 h3
   krun h3.addri z rsi 2 c4 => s4 h4
   rw [two64, L.rsi] at h4

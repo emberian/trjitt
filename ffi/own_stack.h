@@ -6,7 +6,8 @@
  * to clear only what a program used has to know how deep its calls went. Emitted code does not
  * count that, but every guest call leaves a return address on the native stack. The run gets a
  * stack whose top OWN_STACK_WINDOW bytes are zero; afterwards the lowest word that is not zero
- * tells how much of it was used.
+ * tells how much of it was used. It is looked for from the top down, as far as the first
+ * OWN_STACK_GAP bytes that are zero, so a run that made no calls costs a few loads.
  *
  * `trjitt_on_host_stack` stands in `syscall_trampoline` meanwhile and goes back to the caller's
  * stack for every callback, so that only emitted code and its stubs write the owned one.
@@ -17,7 +18,9 @@
  *     word of either is a return address, which is not zero;
  *   - code that ran later at a smaller depth can have pushed registers that were zero over the
  *     return address of a deeper call, but then its own return address stands right above them.
- *     OWN_STACK_SAVES is more than any stub pushes under one.
+ *     OWN_STACK_SAVES is more than any stub pushes under one;
+ *   - so the zeros between two words that are not stay well below OWN_STACK_GAP. One zero word where
+ *     a return address could be shows nothing: the call may have been made and written over.
  * `tests/own_stack.c` compares the bound with the depth that programs really reached.
  */
 #if defined(__x86_64__) && defined(__linux__)
@@ -30,6 +33,8 @@ enum {
     OWN_STACK_CALL   = 96,
     OWN_STACK_CALL_MAX = 112,
     OWN_STACK_SAVES  = 192,
+    OWN_STACK_CHUNK  = 256,
+    OWN_STACK_GAP    = 2 * OWN_STACK_CHUNK,
     OWN_STACK_NEST   = 32, /* runs inside callbacks of runs, each on a stack of its own */
 };
 
@@ -127,15 +132,20 @@ static trjitt_host_syscall_cb_t *trjitt_callback_slot(TrjittNativeCtx *ctx) {
 /* Bytes used below `top`, whose window becomes zero again. UINT64_MAX when they may reach past it. */
 static inline uint64_t own_stack_used(uint8_t *top) {
     typedef uint64_t pair __attribute__((vector_size(16), may_alias));
-    uint8_t *lo = top - OWN_STACK_WINDOW;
-    for (; lo < top; lo += 64) {
-        const pair *w = (const pair *)(const void *)lo;
-        pair any = w[0] | w[1] | w[2] | w[3];
-        if (any[0] | any[1]) break;
+    uint64_t used = 0;
+    for (uint64_t at = OWN_STACK_CHUNK; at <= OWN_STACK_WINDOW && at - used <= OWN_STACK_GAP;
+         at += OWN_STACK_CHUNK) {
+        const pair *w = (const pair *)(const void *)(top - at);
+        pair any = w[0];
+        for (int i = 1; i < OWN_STACK_CHUNK / 16; i++) any |= w[i];
+        if (any[0] | any[1]) used = at;
     }
-    uint64_t used = (uint64_t)(top - lo);
-    memset(lo, 0, used);
-    return used == OWN_STACK_WINDOW ? UINT64_MAX : used;
+    if (!used) return 0;
+    const uint64_t *low = (const uint64_t *)(const void *)(top - used);
+    while (!*low) low++;
+    uint64_t line = (uint64_t)(top - (const uint8_t *)low + 63) & ~63ULL;
+    memset(top - used, 0, used);
+    return used == OWN_STACK_WINDOW ? UINT64_MAX : line;
 }
 
 TRJITT_CABI_API int trjitt_host_exec_tracked(const TrjittHostProgram *prog, TrjittNativeCtx *ctx,

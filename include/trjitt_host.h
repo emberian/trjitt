@@ -177,6 +177,10 @@ struct TrjittNativeCtx {
     uint32_t region_guess[TRJITT_REGION_GUESS_COUNT]; /* 0x118 */
 };
 
+/* Pages of each entry that `trjitt_host_guess_regions` fills in. More would cost a large account
+ * hundreds of stores per run, most of them never read, and take words from other entries. */
+#define TRJITT_REGION_GUESS_SEED 2ULL
+
 /* Call after `ext_regions_ptr` or `ext_regions_count` changed. An entry's first pages are enough:
  * the first access to a later one finds it. Where entries share a page the first is kept. */
 static inline void trjitt_host_guess_regions(TrjittNativeCtx *ctx) {
@@ -185,7 +189,7 @@ static inline void trjitt_host_guess_regions(TrjittNativeCtx *ctx) {
         if (r[i].len == 0ULL) continue;
         uint64_t at = r[i].vm_addr >> TRJITT_REGION_GUESS_SHIFT;
         uint64_t end = (r[i].vm_addr + r[i].len - 1ULL) >> TRJITT_REGION_GUESS_SHIFT;
-        if (end - at >= TRJITT_REGION_GUESS_COUNT) end = at + TRJITT_REGION_GUESS_COUNT - 1ULL;
+        if (end - at >= TRJITT_REGION_GUESS_SEED) end = at + TRJITT_REGION_GUESS_SEED - 1ULL;
         for (; at <= end; at++) ctx->region_guess[at % TRJITT_REGION_GUESS_COUNT] = (uint32_t)i;
     }
 }

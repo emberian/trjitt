@@ -88,6 +88,10 @@ static uint8_t *slice(World *x, uint64_t va, uint64_t n, int store, int *direct)
 static int64_t stop(TrjittNativeCtx *c, uint32_t code) { c->exit_code = code; return code; }
 
 static int64_t host(TrjittNativeCtx *c) {
+    /* Guesses may hold anything: near misses, indices past the table, noise. */
+    static uint32_t noise = 1;
+    for (unsigned i = 0; i < TRJITT_REGION_GUESS_COUNT; i++, noise = noise * 2654435761U + 7U)
+        c->region_guess[i] = noise & 0x8000U ? (noise >> 16) % (MAXR + 2) : noise;
     World *x = trjitt_host_ctx_data(c);
     x->calls++;
     if (c->fault_kind == TRJITT_FAULT_STORE_AV) {

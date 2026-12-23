@@ -19,9 +19,10 @@
 #define TRJITT_REGION_INLINE static inline __attribute__((always_inline))
 
 /* Host address of the nonempty slice `[va, va + n)`, or NULL when it is not inside one region
- * with the access asked for. `hint` holds the entry the slot's previous lookup resolved; it is
- * checked like any other candidate, so a stale value only costs the search. */
-TRJITT_REGION_INLINE uint8_t *trjitt_region_at(const TrjittNativeCtx *c, uint32_t *hint,
+ * with the access asked for. `hint` holds the entry the slot's previous lookup resolved, and
+ * `region_guess` what emitted code or a search here last found for the page; both are checked like
+ * any other candidate, so a stale value only costs the search. */
+TRJITT_REGION_INLINE uint8_t *trjitt_region_at(TrjittNativeCtx *c, uint32_t *hint,
                                                uint64_t va, uint64_t n, int store) {
     uint64_t len = 0, off = va & 0xFFFFFFFFULL;
     uint8_t *base = NULL;
@@ -40,12 +41,17 @@ TRJITT_REGION_INLINE uint8_t *trjitt_region_at(const TrjittNativeCtx *c, uint32_
     if (!count || !table || va < table[0].vm_addr) return NULL;
     uint64_t at = *hint;
     if (at >= count || va < table[at].vm_addr || va - table[at].vm_addr >= table[at].len) {
-        /* Last entry that starts at or below `va`. */
-        at = 0;
-        for (uint64_t size = count; size > 1;) {
-            uint64_t half = size / 2;
-            at = table[at + half].vm_addr <= va ? at + half : at;
-            size -= half;
+        uint32_t *guess = &c->region_guess[(va >> TRJITT_REGION_GUESS_SHIFT) % TRJITT_REGION_GUESS_COUNT];
+        at = *guess;
+        if (at >= count || va - table[at].vm_addr >= table[at].len) {
+            /* Last entry that starts at or below `va`. */
+            at = 0;
+            for (uint64_t size = count; size > 1;) {
+                uint64_t half = size / 2;
+                at = table[at + half].vm_addr <= va ? at + half : at;
+                size -= half;
+            }
+            *guess = (uint32_t)at;
         }
         *hint = (uint32_t)at;
     }

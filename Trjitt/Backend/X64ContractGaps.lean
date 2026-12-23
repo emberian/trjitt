@@ -17,7 +17,7 @@ namespace Trjitt.Backend.X64ContractGaps
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64SliceSim Trjitt.Backend.X64DriverTotal
-open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64CoverCheck Trjitt.Backend.X64PlannerCover
+open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64PlannerCover
 
 /-! ## 1. Handlers -/
 
@@ -49,9 +49,9 @@ def gapped : PackedIrProg :=
 
 theorem gapped_facts : gapped.isLeader 1 = false ∧ gapped.getSlot 0 = .callReg 1 := by decide +kernel
 
-/-- **A program whose indirect call returns to no block start** is no `TargetIrWf`, and the check of indirect calls fails on it. -/
-theorem gapped_excluded : ¬ TargetIrWf gapped ∧ midB gapped (planOf gapped) (certTable gapped (planOf gapped)) = false := by
-  refine ⟨fun wf => ?_, by decide +kernel⟩
+/-- **A program whose indirect call returns to no block start** is no `TargetIrWf`. -/
+theorem gapped_excluded : ¬ TargetIrWf gapped := by
+  intro wf
   have h := (wf.text ⟨0, 1, by decide, gapped_facts.2⟩).calls 0 (by decide) (by rw [gapped_facts.2]; rfl)
   unfold afterB at h
   rw [show gapped.isLeader (0 + 1) = false from gapped_facts.1, show decide (0 + 1 = gapped.numSlots) = false by decide] at h

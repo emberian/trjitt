@@ -4,8 +4,7 @@ import Trjitt.Backend.X64IdCount
 /-!
 # What the planner guarantees of every program
 
-`X64CoverCheck.coverB` evaluates, program by program, what the simulation asks of a plan. This file proves the parts that hold of
-every plan `buildMachPlan` makes.
+Call targets, the cold stepper, and the slices as a partition of their block, for every plan `buildMachPlan` makes.
 -/
 
 namespace Trjitt.Backend.X64PlannerCover
@@ -266,7 +265,8 @@ def CallAt (ir : PackedIrProg) (pc : Nat) : Prop :=
 /-- **`MidOk` for every planned program** whose indirect calls are not all dead code. `clean`: the vector plan keeps nothing over a call. -/
 theorem midOk_of_plan {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir)
     (flags : CallFlagsWf ir { cfg with rpoOrder := #[] }) (entry : (ir.getSlot ir.entryPc == .empty) = false) (hx : CallxLive ir (buildMachPlan ir cfg))
-    (clean : ∀ pc, pc < ir.numSlots → CallAt ir pc → certsAt ir (buildMachPlan ir cfg) (pc + 1) = []) : MidOk ir (buildMachPlan ir cfg) := by
+    (clean : ∀ pc, pc < ir.numSlots → CallAt ir pc → pc + 1 = ir.numSlots ∨ (∃ id, id < (drvInp (buildMachPlan ir cfg)).headers.size ∧
+      ((drvInp (buildMachPlan ir cfg)).block id).startPc.toNat = pc + 1) → certsAt ir (buildMachPlan ir cfg) (pc + 1) = []) : MidOk ir (buildMachPlan ir cfg) := by
   have hcr : cfg.hasCallReg = true := hx.1
   have live : Reach.mask ir cfg = none := hx.2
   have T : TextWf ir := wf.text (by obtain ⟨q, hq, r, hr⟩ := flags.callReg_iff.mp hcr; exact ⟨q, r, hq, hr⟩)
@@ -274,12 +274,19 @@ theorem midOk_of_plan {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir
     have h := T.walk pc h1 ((wf.heads entry).leader h1 h2)
     cases ho : ir.getSlot pc <;> first | rfl | exact absurd ho h
   have hn := wf.slots_lt
-  have back : ∀ pc, pc < ir.numSlots → CallAt ir pc → afterB ir (pc + 1) = true → backB ir (certTable ir (buildMachPlan ir cfg)) (pc + 1) = true :=
+  have TT := targetsOk_of_plan ir cfg wf.toPackedIrWf (by omega) hcr leads live
+  have back : ∀ pc, pc < ir.numSlots → CallAt ir pc → afterB ir (pc + 1) = true → backB ir (certsAt ir (buildMachPlan ir cfg)) (pc + 1) = true :=
     fun pc h1 h2 h3 => by
-      have h4 : ((certTable ir (buildMachPlan ir cfg)).getD (pc + 1) []).isEmpty = true := List.isEmpty_iff.mpr (clean pc h1 h2)
+      have h4 : (certsAt ir (buildMachPlan ir cfg) (pc + 1)).isEmpty = true := List.isEmpty_iff.mpr (clean pc h1 h2 (by
+        simp only [afterB, Bool.or_eq_true, decide_eq_true_eq] at h3
+        by_cases e : pc + 1 = ir.numSlots
+        · exact .inl e
+        · obtain ⟨t1, t2, t3, t4⟩ := TT
+          obtain ⟨id, a, -, -, d, -⟩ := t4 (pc + 1) (by omega) (h3.resolve_left e)
+          exact .inr ⟨id, a, d⟩))
       unfold backB
       simp only [h3, h4, Bool.and_true, Bool.or_true]
-  refine ⟨targetsOk_of_plan ir cfg wf.toPackedIrWf (by omega) hcr leads live, by omega,
+  refine ⟨TT, by omega,
     fun pc hpc hc => back pc hpc (hc.imp id .inl) (T.calls pc hpc (by rcases hc with ⟨_, h⟩ | ⟨_, h⟩ <;> rw [h] <;> rfl)), fun pc hpc hl he i hi => ?_⟩
   obtain ⟨q, hq, r, hr⟩ := flags.callReg_iff.mp hcr
   have ho := wf.rawOps ⟨q, r, hq, hr⟩ pc i hpc hi
@@ -294,43 +301,12 @@ theorem midOk_of_plan {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir
   | callImm t =>
     have hf : (decide (t < 2 ^ 32) && afterB ir (pc + 1)) = true := hf
     rw [Bool.and_eq_true] at hf
-    show (decide (t < 2 ^ 32) && backB ir (certTable ir (buildMachPlan ir cfg)) (pc + 1)) = true
+    show (decide (t < 2 ^ 32) && backB ir (certsAt ir (buildMachPlan ir cfg)) (pc + 1)) = true
     rw [hf.1, Bool.true_and]; exact back pc hpc (.inr (.inr ⟨_, hi, .inl ⟨t, rfl⟩⟩)) hf.2
   | callReg r => exact back pc hpc (.inr (.inr ⟨_, hi, .inr ⟨r, rfl⟩⟩)) hf
   | ja | jcc64Imm | jcc64Reg | jcc32Imm | jcc32Reg => exact hf
   | exit => rfl
   | _ => obtain ⟨w, e⟩ := encodes ho rfl; dsimp only; rw [e]; rfl
-
-/-- The check of indirect calls passes whenever its meaning holds. -/
-theorem midB_complete {ir : PackedIrProg} {plan : MachPlan} (h : CallxLive ir plan → MidOk ir plan) : midB ir plan (certTable ir plan) = true := by
-  unfold midB
-  cases hc : plan.hasCallReg && (Reach.mask ir (FastFrontend.buildBlockBoundsCfg ir)).isNone with
-  | false => rfl
-  | true =>
-    obtain ⟨c1, c2⟩ := Bool.and_eq_true_iff.mp hc
-    obtain ⟨⟨t1, t2, t3, t4⟩, h2, h3, h4⟩ := h ⟨c1, Option.isNone_iff_eq_none.mp c2⟩
-    simp only [Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true, List.mem_range]
-    refine ⟨h2, t1, fun pc hpc => ?_⟩
-    unfold midSlotB
-    simp only [Bool.and_eq_true]
-    refine ⟨?_, ?_⟩
-    · split
-      · rename_i e; exact h3 pc hpc (.inl ⟨_, e⟩)
-      · rename_i e; exact h3 pc hpc (.inr ⟨_, e⟩)
-      · rfl
-    · cases hl : ir.isLeader pc with
-      | true =>
-        obtain ⟨id, a, b, c, d, e⟩ := t4 pc hpc hl
-        simp only [↓reduceIte, b, Nat.add_sub_cancel, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
-        exact ⟨by omega, a, c, d, e⟩
-      | false =>
-        cases he : ir.getSlot pc == .empty with
-        | true => simp [t3 pc hpc hl he]
-        | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte, t2 pc hpc hl he, beq_self_eq_true, Bool.true_and]
-          split
-          · rename_i i hi; exact h4 pc hpc hl he i hi
-          · rfl
 
 /-! ## 4. The cold stepper takes every ordinary block -/
 
@@ -512,7 +488,6 @@ theorem slices_partition_of_plan (ir : PackedIrProg) (cfg : CfgSummary) (wf : Ta
 
 #trjitt_verify_axioms targetsOk_of_plan
 #trjitt_verify_axioms midOk_of_plan
-#trjitt_verify_axioms midB_complete
 #trjitt_verify_axioms coldTakes_of_targetIrWf
 #trjitt_verify_axioms slices_partition_of_plan
 

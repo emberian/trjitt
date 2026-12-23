@@ -46,7 +46,7 @@ theorem verified : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) = .ok pr
 def ir : PackedIrProg := liftVerifiedProgramWithRaw prog text
 def plan : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 
-theorem checked : coverB ir plan true = true := by decide +kernel
+theorem entered : (ir.getSlot ir.entryPc == .empty) = false := by decide +kernel
 
 /-- Eight bytes of input, an account of eight zero bytes at `0x400002000`, a stack and an empty heap. -/
 def mem : GuestMem :=
@@ -106,7 +106,7 @@ theorem copy_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (
     cases code <;> first
       | cases g
       | (simp only [Copied, Bool.and_eq_true, beq_iff_eq] at g
-         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, solana_tx_run_mem verified (by decide +kernel) rfl rfl checked hcode hids arch _ _ 10 (begins 1000) pos h⟩)
+         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, solana_tx_run_mem verified (by decide +kernel) rfl rfl entered hcode hids arch _ _ 10 (begins 1000) pos h⟩)
 
 #trjitt_verify_axioms guest_run
 #trjitt_verify_axioms copy_run

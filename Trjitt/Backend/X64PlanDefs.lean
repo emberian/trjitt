@@ -3,6 +3,7 @@ import Trjitt.Ir.TargetIrWf
 import Trjitt.Ir.FastFrontend
 import Trjitt.Backend.ColdStepperProofs
 import Trjitt.Backend.X64Emit
+import Trjitt.Backend.X64XmmCerts
 
 /-!
 # What the x86-64 check computes with
@@ -54,7 +55,7 @@ def oocMap : Array UInt32 := Id.run do
 
 abbrev drvEdges := streamEdges ir inp.headers inp.block
 
-abbrev drvXmm : X64Xmm.Plan := X64Xmm.planFor ir inp.headers.size inp.block (drvEdges ir inp)
+abbrev drvXmm : X64Xmm.Plan := X64Xmm.plan ir inp.headers.size inp.block (drvEdges ir inp)
 
 /-- The planned successor block handed to loop selection. -/
 def childAt (i : Nat) : Option MachBlock :=
@@ -169,53 +170,9 @@ def cleared (mask : UInt16) (l : List Nat) (y : Fin 16) : Bool := l.any fun i =>
 
 end Trjitt.Backend.X64ColdRepair
 
-namespace Trjitt.Backend.X64XmmPlanProofs
-
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair
-
-/-- The operations a mirror of the 8-byte slot `r10 + off` survives in `X64Xmm.block`. -/
-def keptOp (off : Int16) (op : IrOpView) : Bool :=
-  LoopSuperblock.written op &&& IrOpView.regBit 10 == 0 &&
-  match op with
-  | .stx .. | .stImm .. | .callImm .. | .callReg .. | .callSyscall .. | .exit | .ja .. => false
-  | .fastWinStoreReg .. | .fastWinStoreImm .. | .macroOp .winStorePair64 .. => false
-  | .fastFrameStoreImm w off' _ => X64Xmm.disjoint off' w ⟨off, 0, 0, 0⟩
-  | .fastFrameStoreReg w _ off' => X64Xmm.disjoint off' w ⟨off, 0, 0, 0⟩
-  | _ => true
-
-end Trjitt.Backend.X64XmmPlanProofs
-
 namespace Trjitt.Backend.X64BlockRun
 
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmPlanProofs
-
-/-- What the vector plan keeps in register `x`: the pointer of the window of `span` bytes at `r[base] + minOff`, or the eight bytes
-    of the frame slot `r10 + off`. -/
-inductive Cert
-  | win (x : UInt8) (base : Sbpf.Reg) (minOff : Int32) (span : UInt32) (wr : Bool)
-  | slot (x : UInt8) (off : Int16)
-  deriving DecidableEq, Inhabited, Repr
-
-end Trjitt.Backend.X64BlockRun
-
-namespace Trjitt.Backend.X64BlockRun.Cert
-
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmPlanProofs
-
-/-- The vector register. -/
-def reg : Cert → UInt8
-  | .win x .. | .slot x _ => x
-
-/-- An operation that leaves the certificate good. -/
-def keptBy (op : IrOpView) : Cert → Bool
-  | .win _ base .. => op.defRegMask &&& IrOpView.regBit base == 0
-  | .slot _ off => keptOp off op
-
-end Trjitt.Backend.X64BlockRun.Cert
-
-namespace Trjitt.Backend.X64BlockRun
-
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmPlanProofs Trjitt.Backend.X64BlockRun.Cert
+open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun.Cert
 
 /-- The copy a frame store makes. -/
 def madeAt (xmm : X64Xmm.Plan) (pc : Nat) : IrOpView → Option Cert
@@ -245,77 +202,21 @@ def mended (h : X64Xmm.Hint) : Cert → Bool
 /-- An unsigned division by a constant other than zero, which cannot trap. -/
 def udivOk (a : AluOp) (imm : Int32) : Bool := (a == .div || a == .mod) && imm != 0
 
-/-- The certificates behind slot `pc`. A slot that can go elsewhere or call out ends them all. -/
-def flowOp (xmm : X64Xmm.Plan) (pc : Nat) (op : IrOpView) (cs : List Cert) : List Cert :=
-  match op with
-  | .fastFrameStoreReg .. => match madeAt xmm pc op with
-    | some d => cs.filter (fun c => c.keptBy op && c.reg != d.reg) ++ [d]
-    | none => cs.filter (·.keptBy op)
-  | .alu64Imm .. | .alu32Imm .. | .alu64Reg .. | .alu32Reg .. | .ldx .. | .endian .. | .lddw .. | .nop _ | .checkedWindow .. | .fastFrameLoad .. | .fastFrameStoreImm .. | .fastWinLoad .. | .fastWinStoreReg ..
-  | .macroOp .leaImm64 .. | .macroOp .zextShift64 .. | .macroOp .sextShift64 .. | .macroOp .ubfx64 .. | .macroOp .winLoadPair64 .. | .macroOp .winStorePair64 ..
-  | .macroOp .rot64Imm .. | .macroOp .shiftAdd64 .. | .macroOp .constUdiv64 .. | .macroOp .constUdiv32 ..
-  | .macroOp .csel64 .. | .macroOp .boolCset64 .. | .macroOp .uMin64 .. | .macroOp .uMax64 ..
-  | .fastWinStoreImm .. | .jcc64Imm .. | .jcc64Reg .. | .jcc32Imm .. | .jcc32Reg .. | .fusedCmpBranch .. => cs.filter (·.keptBy op)
-  | _ => []
-
-/-- Over the slots `[pc, e)`. -/
-def flowTo (ir : PackedIrProg) (xmm : X64Xmm.Plan) (e : Nat) : Nat → Nat → List Cert × Array (List Cert) → List Cert × Array (List Cert)
-  | 0, _, t => t
-  | n + 1, pc, (cs, t) => if e ≤ pc then (cs, t) else
-      flowTo ir xmm e n (pc + (ir.getSlot pc).slotStride) (flowOp xmm pc (ir.getSlot pc) cs, t.set! pc cs)
-
-/-- Over one slice of a block. -/
-def flowSlice (ir : PackedIrProg) (xmm : X64Xmm.Plan) (blk : MachBlock) (sl : MachSlice) (r : List Cert × Array (List Cert)) :
-    List Cert × Array (List Cert) :=
-  let s := sl.startPc.toNat
-  let e := sl.endPc.toNat
-  let h := X64Xmm.hint xmm s
-  let op := ir.getSlot s
-  let guarded := fun (gs : List WindowGuardPlan) (stop : Nat) =>
-    let (cs, t) := flowTo ir xmm stop (stop - s) (s + op.slotStride) (flowOp xmm s op (behindGuards h gs r.1), r.2.set! s r.1)
-    flowTo ir xmm e (e - stop + 1) stop (cs.filter (mended h), t)
-  match sl.kind with
-  | .plain => flowTo ir xmm e (e - s + 1) s r
-  | .guarded1 g =>
-    let single := h.repair.isEmpty && loneHead ir s e
-    if h.first.xmm == 0 && ((single || s + 1 == e) && X64Xmm.singletonHeadFits ir blk sl g) then
-      flowTo ir xmm e (e - s) (s + 1) ((behindGuards h [g] (if g.writable then [] else r.1)).filter (·.keptBy op), r.2.set! s r.1)
-    else guarded [g] (if single then s + 1 else e)
-  | .guarded2 g g' => guarded [g, g'] e
-
-/-- Over block `i`, entered at its door. `r.2.1` is where the walk stands. -/
-def flowBlock (ir : PackedIrProg) (inp : X64Stream.Input) (xmm : X64Xmm.Plan) (edges : Array WindowEdges.Entry)
-    (r : List Cert × Nat × Array (List Cert)) (i : Nat) : List Cert × Nat × Array (List Cert) :=
-  let blk := inp.block i
-  let s := blk.startPc.toNat
-  let e := blk.endPc.toNat
-  let m := (X64Xmm.hint xmm s).incoming
-  let cs := if r.2.1 == s then r.1.filter (fun c => match c with
-    | .win x .. => cleared m [7, 8, 9, 10, 11, 12] (xreg x)
-    | .slot .. => false) else []
-  let kind := if edges[i]!.reuseNext then edges[i]!.kind else WindowEdges.firstKind blk
-  let (cs, t) := if blk.slices.isEmpty then flowTo ir xmm e (e - s + 1) s (cs, r.2.2)
-    else blk.slices.foldl (fun r sl => flowSlice ir xmm blk (if sl.startPc == blk.startPc then { sl with kind } else sl) r) (cs, r.2.2)
-  (cs, e, t)
-
-/-- **The certificates in front of every slot.** Empty when the vector plan keeps nothing. -/
-def certTable (ir : PackedIrProg) (plan : MachPlan) : Array (List Cert) :=
-  let xmm := drvXmm ir (drvInp plan)
-  if xmm.all fun h => h.save0 == 0 && h.save1 == 0 && h.frame == 0 then #[] else
-  ((List.range (drvInp plan).headers.size).foldl (flowBlock ir (drvInp plan) xmm (drvEdges ir (drvInp plan)))
-    ([], ir.numSlots, Array.replicate ir.numSlots [])).2.2
+/-- The certificates in front of slot `pc`: what of the vector registers is read further on. -/
+def certsAt (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : List Cert :=
+  X64Xmm.certs ir (drvInp plan).headers.size (drvInp plan).block (drvEdges ir (drvInp plan)) pc
 
 end Trjitt.Backend.X64BlockRun
 
 namespace Trjitt.Backend.X64ReturnSites
 
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmPlanProofs Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert
+open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert
 
-/-- The slot `q` behind a call: no register is counted on when the callee returns there. `K` is the table of certificates. -/
-def backB (ir : PackedIrProg) (K : Array (List Cert)) (q : Nat) : Bool := afterB ir q && (K.getD q []).isEmpty
+/-- The slot `q` behind a call: no register is counted on when the callee returns there. `K` are the certificates. -/
+def backB (ir : PackedIrProg) (K : Nat → List Cert) (q : Nat) : Bool := afterB ir q && (K q).isEmpty
 
 /-- An instruction of the program's text the stepper simulation covers, at slot `pc`. -/
-def wordB (ir : PackedIrProg) (plan : MachPlan) (K : Array (List Cert)) (pc : Nat) (i : Insn) : Bool :=
+def wordB (ir : PackedIrProg) (plan : MachPlan) (K : Nat → List Cert) (pc : Nat) (i : Insn) : Bool :=
   (IrOpView.ofInsn i).operandOk ir.version ir.numSlots pc &&
   match i with
   | .ja d | .jcc64Imm _ _ d _ | .jcc64Reg _ _ _ d | .jcc32Imm _ _ d _ | .jcc32Reg _ _ _ d => decide (0 ≤ (pc : Int) + 1 + d.toInt)
@@ -329,7 +230,7 @@ end Trjitt.Backend.X64ReturnSites
 
 namespace Trjitt.Backend.X64ColdBroke
 
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmPlanProofs Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites
+open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites
 
 /-- The pool takes the instructions of `[s, e)` as the run of a block that charges `cost`. -/
 def coldTakes (ir : PackedIrProg) (s e cost : Nat) : Bool := ((ColdPool.init 0).appendRun ir s e cost).2
@@ -341,7 +242,7 @@ end Trjitt.Backend.X64ColdBroke
 
 namespace Trjitt.Backend.X64BlockRun
 
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmPlanProofs Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke
+open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke
 
 variable (ir : PackedIrProg) (plan : MachPlan) (i : Nat)
 
@@ -367,7 +268,7 @@ end Trjitt.Backend.X64BlockRun
 
 namespace Trjitt.Backend.RegMacro
 
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmPlanProofs Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke
+open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke
 
 /-- What the code of a macro asks of its constants. -/
 def constOk (k : MacroKind) (a0 a1 : UInt32) : Bool := match k with
@@ -384,7 +285,7 @@ end Trjitt.Backend.RegMacro
 
 namespace Trjitt.Backend.X64ProgramSim
 
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmPlanProofs Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke Trjitt.Backend.RegMacro
+open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke Trjitt.Backend.RegMacro
 
 /-- The block's loop, if the emitter selects one. -/
 abbrev loopOf (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Option LoopSuperblock.Plan :=
@@ -395,7 +296,7 @@ end Trjitt.Backend.X64ProgramSim
 
 namespace Trjitt.Backend.X64ColdMacro
 
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmPlanProofs Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke Trjitt.Backend.RegMacro Trjitt.Backend.X64ProgramSim
+open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke Trjitt.Backend.RegMacro Trjitt.Backend.X64ProgramSim
 
 /-- The register slot 0 of a comparison loads: of the two that slot 2 names, the one slot 1 does not load. -/
 abbrev firstTemp (x y tB : Reg) : Reg := if x == tB then y else x

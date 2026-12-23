@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64PlanDefs
-import Trjitt.Backend.X64LiftedText
+import Trjitt.Backend.X64ProgramWitness
 import Trjitt.Backend.X64EmptyEntry
 
 /-!
@@ -63,14 +63,10 @@ theorem lifted_covered (verified : verifyProgramWithConfig ver text entry (.forV
     X64ProgramSim.Covered (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) (!ver.manualStackFrameBump) ∧
       ∀ i, i < (planOf (liftVerifiedProgramWithRaw prog text)).blocks.size → ColdOk (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) i := by
   have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
-  have P := lifted_plain verified
-  have safe : (!ver.manualStackFrameBump) = true → Trjitt.Ir.FrameSafe (liftVerifiedProgramWithRaw prog text) := fun hv =>
-    lifted_frameSafe verified wf (by simpa using hv)
-  generalize liftVerifiedProgramWithRaw prog text = ir at *
-  have hn := wf.slots_lt
-  refine covered_of_plain wf (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt).laid P hentry
-    (.of_planned_code _ _ wf.toPackedIrWf (by omega) hcode) safe fun hc => ?_
-  exact midOk_of_plan wf (buildBlockBoundsCfg_callFlagsWf _) hentry hc fun pc _ _ => P.certs wf.toPackedIrWf _ _
+  have e : (liftVerifiedProgramWithRaw prog text).version = ver := (verifyProgramWithConfig_raw_operandOk verified).1
+  have := X64PlannedCover.covered_of_planned wf (buildBlockBoundsCfg_callFlagsWf _) (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt).laid hentry
+    (.of_planned_code _ _ wf.toPackedIrWf (by have := wf.slots_lt; omega) hcode)
+  rwa [show X64Safe.fastOf (liftVerifiedProgramWithRaw prog text) = !ver.manualStackFrameBump by show (!(liftVerifiedProgramWithRaw prog text).version.manualStackFrameBump) = _; rw [e]] at this
 
 /-- What the others bring to `X64EmptyEntry`. -/
 theorem lifted_empty (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)

@@ -16,18 +16,18 @@ def coversSlice : SliceKind → SliceKind → Bool
   | .guarded2 a c, .guarded2 b d => covers a b && covers c d
   | _, _ => false
 
-private def widen (a b : WindowGuardPlan) : WindowGuardPlan :=
+def widen (a b : WindowGuardPlan) : WindowGuardPlan :=
   { a with span := max a.span b.span }
 
-private def candidate : SliceKind → SliceKind → SliceKind
+def candidate : SliceKind → SliceKind → SliceKind
   | .guarded1 a, .guarded1 b => .guarded1 (widen a b)
   | .guarded2 a c, .guarded2 b d => .guarded2 (widen a b) (widen c d)
   | _, _ => .plain
 
-private def small (a : WindowGuardPlan) : Bool :=
+def small (a : WindowGuardPlan) : Bool :=
   !a.clobbersHostReg && !a.writable && a.baseReg.toNat < 11 && a.span > 0 && a.span ≤ 128
 
-private def eligible : SliceKind → Bool
+def eligible : SliceKind → Bool
   | .guarded1 a => small a
   | .guarded2 a b => small a && small b && a.winSlot != b.winSlot
   | _ => false
@@ -144,5 +144,46 @@ theorem edge_coverage {ir : PackedIrProg} {p c : MachBlock} {req k : SliceKind}
   grind
 
 #trjitt_verify_axioms edge_coverage
+
+theorem kind_plain {k : SliceKind} (h : (k == SliceKind.plain) = true) : k = .plain := by
+  cases k <;> first | rfl | (exact absurd h (by simp [BEq.beq, instBEqSliceKind.beq]))
+
+/-- **What an edge says of the two blocks.** The parent is its checked loads and a conditional branch, the child starts with checked loads, and the checks `k` of the parent
+    cover those the child asks for, `req`. -/
+structure Edge (ir : PackedIrProg) (p c : MachBlock) (req k : SliceKind) : Prop where
+  next   : p.endPc = c.startPc
+  two    : p.slices.size = 2
+  some   : c.slices.isEmpty = false
+  opens  : p.slices[0]!.startPc = p.startPc
+  meets  : p.slices[0]!.endPc = p.slices[1]!.startPc
+  plain  : p.slices[1]!.kind = .plain
+  ends   : p.slices[1]!.endPc = p.endPc
+  one    : p.slices[1]!.startPc.toNat + 1 = p.slices[1]!.endPc.toNat
+  branch : isConditional (ir.getSlot p.slices[1]!.startPc.toNat) = true
+  starts : c.slices[0]!.startPc = c.startPc
+  ok     : eligible k = true
+  okReq  : eligible req = true
+  covers : coversSlice k p.slices[0]!.kind = true
+  asks   : coversSlice k req = true
+  loads  : cleanLoads ir k p.slices[0]!.startPc.toNat (p.slices[0]!.endPc.toNat - p.slices[0]!.startPc.toNat) = true
+  loads' : cleanLoads ir req c.slices[0]!.startPc.toNat (c.slices[0]!.endPc.toNat - c.slices[0]!.startPc.toNat) = true
+
+theorem of_guard {c : Prop} [Decidable c] {α : Type} {f : Unit → Option α} {a : α} (h : (guard c >>= f) = some a) : c ∧ f () = some a := by
+  by_cases hc : c
+  · exact ⟨hc, by simpa [guard, hc] using h⟩
+  · simp only [guard, hc, ↓reduceIte] at h
+    exact nomatch (show (none : Option α) = some a from h)
+
+theorem edge_spec {ir : PackedIrProg} {p c : MachBlock} {req k : SliceKind} (h : edge? ir p c req = some k) : Edge ir p c req k := by
+  unfold edge? at h
+  obtain ⟨a1, h⟩ := of_guard h
+  obtain ⟨a2, h⟩ := of_guard h
+  obtain ⟨a3, h⟩ := of_guard h
+  cases h
+  simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at a1 a2 a3
+  exact ⟨a1.1.1, a1.1.2, a1.2, a2.1.1.1.1.1.1.1.1.1, a2.1.1.1.1.1.1.1.1.2, kind_plain a2.1.1.1.1.1.1.1.2, a2.1.1.1.1.1.1.2, a2.1.1.1.1.1.2, a2.1.1.1.1.2,
+    a2.1.1.1.2, a3.1.1.1.1, a2.2, a3.1.1.1.2, a3.1.1.2, a3.1.2, a3.2⟩
+
+#trjitt_verify_axioms edge_spec
 
 end Trjitt.Backend.WindowEdges

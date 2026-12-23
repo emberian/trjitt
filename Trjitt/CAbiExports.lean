@@ -40,7 +40,7 @@ entrypoint behind `libleansvm_jit.{dylib,so}`:
   validation backed by `Trjitt.Sbpf.parseElf` (`Trjitt.ElfReloc.loadRelocatedElf`).
 - `trjitt_cabi_verify_sbpf`: static sBPF `v0..v3` verifier backed by `Trjitt.Sbpf.verifyProgram`.
 - `trjitt_cabi_compile_code`: single-source `verifyProgramWithConfig` → `liftVerifiedProgramWithRaw` →
-  verified `PackedIr` optimizer → `buildMachPlan` → `compileFor`: `Arm64TargetCompile.compileArm64Target` / `X64Safe.compileSafe`,
+  verified `PackedIr` optimizer → `buildMachPlan` → `compileFor`: `Arm64TargetCompile.compileArm64Target` / `X64Safe.compileIn`,
   the compilers of the target theorems.
 - `trjitt_cabi_compile_code_with_config`: explicit `AgaveConfig` (`textVaddr`, `maxCallDepth`,
   `stackFrameSize`, `enableStackFrameGaps`) compilation matching `include/trjitt_host.h`.

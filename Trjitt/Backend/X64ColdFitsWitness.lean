@@ -75,11 +75,9 @@ theorem targetWf : TargetIrWf ir :=
   optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _
     (targetConfigWf_forVersion .v3) _ verified (by decide +kernel)) (fresh_lifted _ _)
 
-theorem checked : coverB ir plan false = true := by decide +kernel
-
 /-- **Covered**, with the underfunded entry of a block that divides. -/
-theorem covered : X64ProgramSim.Covered ir plan false ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
-  covered_of_check targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid fits (fun h => nomatch h) checked
+theorem covered : X64ProgramSim.Covered ir plan (X64Safe.fastOf ir) ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
+  X64PlannedCover.covered_of_planned targetWf (buildBlockBoundsCfg_callFlagsWf ir) (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (by decide +kernel) fits
 
 /-! ## The image runs it -/
 

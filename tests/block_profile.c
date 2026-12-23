@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Orders of small profiles worked out by hand, the byte form, and damaged byte forms.
  *   cc -Iinclude tests/block_profile.c ffi/block_profile.c -o /tmp/block_profile && /tmp/block_profile */
 #include "trjitt_host.h"

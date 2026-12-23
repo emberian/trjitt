@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* SPDX-License-Identifier: Apache-2.0 */
 /* A layout hint moves code and changes nothing else: the same results, units and exit codes for every budget, whatever the hint holds.
  *   cc -Iinclude tests/block_order.c -L.lake/build/lib -lleansvm_jit -Wl,-rpath,.lake/build/lib -o /tmp/block_order && /tmp/block_order */
 #include "trjitt_host.h"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 /* keep_run_replay: paths of real program runs, kept by trjitt_keep_run, against what the programs did.
  *   keep_run_replay ELF_DIR RUN_FILE...
  * A run file: the program's address (32 bytes), the job for trjitt_keep_run, then what came of it: error, result, units used,

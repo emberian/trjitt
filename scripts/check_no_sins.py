@@ -42,6 +42,10 @@ LEAK_PATTERNS = [
     re.compile(r"/Users/ember\b"),
 ]
 
+SPDX_PATTERN = re.compile(r"SPDX-License-Identifier:\s*([A-Za-z0-9_.+\-]+(?:\s+OR\s+[A-Za-z0-9_.+\-]+)*)")
+ALLOWED_SPDX = {"Apache-2.0", "MIT OR Apache-2.0", "Apache-2.0 OR MIT"}
+VENDORED_PREFIXES = ("ZellicX86/", "Arm/", "Specs/", "Tactics/")
+
 
 def strip_lean_comments_and_strings(src: str) -> str:
     """Strip Lean line/block comments and string literals so docstrings saying 'Zero sorry' don't false-positive."""
@@ -126,6 +130,14 @@ def main() -> int:
             for m in rx.finditer(raw):
                 line_no = raw.count("\n", 0, m.start()) + 1
                 errors.append(f"{rel_s}:{line_no}: public-hygiene leak `{m.group(0)}`")
+        if not rel_s.startswith(VENDORED_PREFIXES):
+            for m in SPDX_PATTERN.finditer(raw):
+                spdx_id = m.group(1).strip()
+                if spdx_id not in ALLOWED_SPDX:
+                    line_no = raw.count("\n", 0, m.start()) + 1
+                    errors.append(
+                        f"{rel_s}:{line_no}: forbidden SPDX-License-Identifier `{spdx_id}` (trjitt is Apache-2.0)"
+                    )
 
     if errors:
         print(f"check_no_sins FAILED ({len(errors)} violations):", file=sys.stderr)

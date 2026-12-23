@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Which blocks of a program run, per kind of instruction, and the order to lay them out in.
  *
  * Nothing here has to be right for the compiled code to be right: the compiler takes the order as a

@@ -201,6 +201,16 @@ theorem WinPath.le {ir : PackedIrProg} {g : WindowGuardPlan} {a b : Nat} (h : Wi
   | refl => exact Nat.le_refl _
   | snoc _ _ ih => omega
 
+/-- Event `e` is in front of the checks at slot `pc`: a replay of an earlier slice, or the public door of a block that starts there or earlier. -/
+def Before (e : Event) (pc : Nat) : Prop := e.pc < pc ∨ (e.pc = pc ∧ e.publicEntry = true)
+
+theorem Before.mono {e : Event} {a b : Nat} (h : Before e a) (hl : a ≤ b) : Before e b := by
+  rcases h with h | ⟨h, hp⟩
+  · exact .inl (Nat.lt_of_lt_of_le h hl)
+  · rcases Nat.lt_or_eq_of_le hl with h' | h'
+    · exact .inl (h ▸ h')
+    · exact .inr ⟨h.trans h', hp⟩
+
 /-- The hint at slot `k` copies a pointer to register `x`. -/
 def Saves (p : Plan) (k : Nat) (x : UInt8) : Prop := x ≠ 0 ∧ ((hint p k).save0 = x ∨ (hint p k).save1 = x)
 
@@ -211,7 +221,8 @@ def Saves (p : Plan) (k : Nat) (x : UInt8) : Prop := x ≠ 0 ∧ ((hint p k).sav
     * `guard`: its guard names a real window register and a real base register;
     * `path`: every operation scanned since its producer keeps its certificate;
     * `uniq`, `sv0`, `sv1`, `fresh`, `ne`: a save slot of a hint is written for one window only;
-    * `top`: no slot behind a live window's producer saves into its register. -/
+    * `top`: no slot behind a live window's producer saves into its register;
+    * `evs`, `early`: the events so far are in front of the scan, those from before a window in front of its producer. -/
 structure Live (ir : PackedIrProg) (Fw Fs B : Nat) (s : State) : Prop where
   size : s.hints.size = ir.numSlots
   cursor : 7 ≤ s.cursor ∧ s.cursor ≤ 12
@@ -231,11 +242,14 @@ structure Live (ir : PackedIrProg) (Fw Fs B : Nat) (s : State) : Prop where
     (hint s.hints k).save0 ≠ (hint s.hints k).save1
   path : ∀ w ∈ s.wins, WinPath ir w.g w.pc B
   top : ∀ w ∈ s.wins, ∀ k, Saves s.hints k w.xmm → k ≤ w.pc
+  evs : ∀ i, i < s.events.size → Before s.events[i]! Fs
+  early : ∀ w ∈ s.wins, ∀ i, i < w.event → Before s.events[i]! w.pc
 
 theorem Live.mono {ir : PackedIrProg} {Fw Fs B Fw' Fs' : Nat} {s : State} (h : Live ir Fw Fs B s)
     (hw : Fw ≤ Fw') (hs : Fs ≤ Fs') : Live ir Fw' Fs' B s :=
   { h with pc_lt := fun w hm => Nat.lt_of_lt_of_le (h.pc_lt w hm) hw
-           fresh := fun k hk => h.fresh k (Nat.le_trans hs hk) }
+           fresh := fun k hk => h.fresh k (Nat.le_trans hs hk)
+           evs := fun i hi => (h.evs i hi).mono hs }
 
 theorem slot_one {a b : UInt8} (ha : a ≤ 1) (hb : b ≤ 1) (ha0 : (a == 0) = false)
     (hb0 : (b == 0) = false) : a = b := by
@@ -276,7 +290,7 @@ theorem requestHit_live {ir : PackedIrProg} {Fw Fs B : Nat} {s : State} (h : Liv
   have s1a := fun k => (requestHit_save1 s pc g second w k).1
   have s1b := fun k => (requestHit_save1 s pc g second w k).2
   refine ⟨(requestHit_size s pc g second w).trans h.size, h.cursor, h.xmm, h.inj, h.event, h.guard,
-    h.pc_lt, h.pc_in, h.uniq, ?_, ?_, ?_, ?_, h.path, ?_⟩
+    h.pc_lt, h.pc_in, h.uniq, ?_, ?_, ?_, ?_, h.path, ?_, h.evs, h.early⟩
   · intro k hk
     have hne : w.pc ≠ k := by omega
     rw [s0b k (fun hx => hne hx.1), s1b k (fun hx => hne hx.1)]
@@ -335,7 +349,7 @@ theorem requestMiss_live {ir : PackedIrProg} {Fw Fs : Nat} {s : State} (pc : Nat
     · exact .inl rfl
     · have := List.mem_filter.mp hw
       exact .inr ⟨this.1, by simpa using this.2⟩
-  refine ⟨h.size, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.fresh, ?_, ?_, h.ne, ?_, ?_⟩
+  refine ⟨h.size, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.fresh, ?_, ?_, h.ne, ?_, ?_, h.evs, ?_⟩
   · show 7 ≤ (if s.cursor == 12 then 7 else s.cursor + 1) ∧
       (if s.cursor == 12 then 7 else s.cursor + 1) ≤ 12
     rcases u8_cases_7_12 h.cursor.1 h.cursor.2 with hc | hc | hc | hc | hc | hc <;> rw [hc] <;> decide
@@ -391,6 +405,10 @@ theorem requestMiss_live {ir : PackedIrProg} {Fw Fs : Nat} {s : State} (pc : Nat
       · exact h0 (hk.symm.trans h1)
       · exact h0 (hk.symm.trans h2)
     · exact h.top w hm k hk
+  · intro w hw i hi
+    rcases hmem w hw with rfl | ⟨hm, _⟩
+    · exact (h.evs i hi).mono hFs
+    · exact h.early w hm i hi
 
 /-! ## 3. What later planner steps keep of a hint -/
 
@@ -435,26 +453,31 @@ theorem New.trans {lo lo' : Nat} {s s' s'' : State} (h1 : New lo s s') (h2 : New
 
 theorem New.mono {lo lo' : Nat} {s s' : State} (h : New lo s s') (hl : lo' ≤ lo) : New lo' s s' := (New.refl lo' s).trans h hl
 
-/-- `Grow`, and the consumer fields of every hint outside the slots `[lo, hi)` are unchanged. What is new is at slots from `lo` on. -/
+/-- `Grow`, and the consumer fields of every hint outside the slots `[lo, hi)` are unchanged. What is new is at slots from `lo` on, and a new
+    event is not in front of the checks at `lo`. -/
 structure Stable (lo hi : Nat) (s s' : State) : Prop where
   grow : Grow s s'
   uses : ∀ k, k < lo ∨ hi ≤ k → (hint s'.hints k).first = (hint s.hints k).first ∧
     (hint s'.hints k).second = (hint s.hints k).second
   new : New lo s s'
+  events : ∀ i, s.events.size ≤ i → i < s'.events.size → ¬ Before s'.events[i]! lo
 
 theorem Stable.refl (lo hi : Nat) (s : State) : Stable lo hi s s :=
-  ⟨Grow.refl s, fun _ _ => ⟨rfl, rfl⟩, New.refl lo s⟩
+  ⟨Grow.refl s, fun _ _ => ⟨rfl, rfl⟩, New.refl lo s, fun i h1 h2 => absurd h2 (Nat.not_lt_of_le h1)⟩
 
 theorem Stable.trans {lo hi lo' hi' : Nat} {s s' s'' : State} (h1 : Stable lo hi s s')
     (h2 : Stable lo' hi' s' s'') (hl : lo ≤ lo') (hh : hi ≤ hi') : Stable lo hi' s s'' :=
   ⟨h1.grow.trans h2.grow, fun k hk => by
     have a := h2.uses k (by omega)
     have b := h1.uses k (by omega)
-    exact ⟨a.1.trans b.1, a.2.trans b.2⟩, h1.new.trans h2.new hl⟩
+    exact ⟨a.1.trans b.1, a.2.trans b.2⟩, h1.new.trans h2.new hl, fun i a b => by
+    by_cases hi : i < s'.events.size
+    · rw [h2.grow.ev_get i hi]; exact h1.events i a hi
+    · exact fun h => h2.events i (Nat.le_of_not_lt hi) b (h.mono hl)⟩
 
 theorem Stable.mono {lo hi lo' hi' : Nat} {s s' : State} (h : Stable lo hi s s') (hl : lo' ≤ lo)
     (hh : hi ≤ hi') : Stable lo' hi' s s' :=
-  ⟨h.grow, fun k hk => h.uses k (by omega), h.new.mono hl⟩
+  ⟨h.grow, fun k hk => h.uses k (by omega), h.new.mono hl, fun i a b hb => h.events i a b (hb.mono hl)⟩
 
 /-- The consumer field of the hint at `pc`: `second` for the second guard of a slice. -/
 def useAt (p : Plan) (pc : Nat) (second : Bool) : Use :=
@@ -468,7 +491,8 @@ def useAt (p : Plan) (pc : Nat) (second : Bool) : Use :=
     * only operations that keep a certificate for `g0` lie between `pc0` and `pc`;
     * the events `e0 .. e1` were recorded between the two, and every one of them is marked with the
       register's bit;
-    * no slot between the two saves into the register, and no window that still may is between them. -/
+    * no slot between the two saves into the register, and no window that still may is between them;
+    * the other events are in front of the producer's checks, or not in front of the consumer's. -/
 def UseCert (ir : PackedIrProg) (s : State) (pc : Nat) (g : WindowGuardPlan) (u : Use) : Prop :=
   ∃ pc0 g0 e0 e1, covers g0 g = true ∧ u.delta = g.minOff - g0.minOff ∧
     (7 ≤ u.xmm ∧ u.xmm ≤ 12) ∧ (g0.winSlot ≤ 1 ∧ g0.baseReg ≤ 10) ∧
@@ -476,17 +500,19 @@ def UseCert (ir : PackedIrProg) (s : State) (pc : Nat) (g : WindowGuardPlan) (u 
     pc0 < pc ∧ WinPath ir g0 pc0 pc ∧ e0 ≤ e1 ∧ e1 ≤ s.events.size ∧ e1 - e0 ≤ 32 ∧
     (∀ i, e0 ≤ i → i < e1 → s.events[i]!.pc < s.hints.size →
       Marked s.hints s.events[i]! (1 <<< u.xmm.toUInt16)) ∧
-    (∀ k, Saves s.hints k u.xmm → k ≤ pc0 ∨ pc ≤ k) ∧ ∀ w ∈ s.wins, w.xmm = u.xmm → w.pc = pc0 ∨ pc ≤ w.pc
+    (∀ k, Saves s.hints k u.xmm → k ≤ pc0 ∨ pc ≤ k) ∧ (∀ w ∈ s.wins, w.xmm = u.xmm → w.pc = pc0 ∨ pc ≤ w.pc) ∧
+    (∀ i, i < e0 → Before s.events[i]! pc0) ∧ ∀ i, e1 ≤ i → i < s.events.size → ¬ Before s.events[i]! pc
 
 theorem UseCert.grow {ir : PackedIrProg} {s s' : State} {pc : Nat} {g : WindowGuardPlan} {u : Use}
-    {lo : Nat} (h : UseCert ir s pc g u) (hg : Grow s s') (hn : New lo s s') (hl : pc ≤ lo) : UseCert ir s' pc g u := by
-  obtain ⟨pc0, g0, e0, e1, hcov, hd, hx, hg0, hsave, hlt, hpath, he, he1, h32, hm, hk, hw⟩ := h
+    {lo : Nat} (h : UseCert ir s pc g u) (hg : Grow s s') (hn : New lo s s')
+    (hv : ∀ i, s.events.size ≤ i → i < s'.events.size → ¬ Before s'.events[i]! lo) (hl : pc ≤ lo) : UseCert ir s' pc g u := by
+  obtain ⟨pc0, g0, e0, e1, hcov, hd, hx, hg0, hsave, hlt, hpath, he, he1, h32, hm, hk, hw, hb, ha⟩ := h
   have hne : u.xmm ≠ 0 := by
     intro h0
     rw [h0] at hx
     exact absurd hx.1 (by decide)
   refine ⟨pc0, g0, e0, e1, hcov, hd, hx, hg0, ?_, hlt, hpath, he,
-    Nat.le_trans he1 hg.ev_size, h32, ?_, fun k h => ?_, fun w h hx => ?_⟩
+    Nat.le_trans he1 hg.ev_size, h32, ?_, fun k h => ?_, fun w h hx => ?_, fun i hi => ?_, fun i h1 h2 => ?_⟩
   · by_cases hc : (g0.winSlot == 0) = true
     · rw [ite_pos' hc] at hsave
       rw [ite_pos' hc, hg.save0 pc0 (by rw [hsave]; exact hne)]
@@ -506,6 +532,10 @@ theorem UseCert.grow {ir : PackedIrProg} {s s' : State} {pc : Nat} {g : WindowGu
   · rcases hn.wins w h with h | h
     · exact hw w h hx
     · exact .inr (Nat.le_trans hl h)
+  · rw [hg.ev_get i (by omega)]; exact hb i hi
+  · by_cases hi : i < s.events.size
+    · rw [hg.ev_get i hi]; exact ha i h1 hi
+    · exact fun h => hv i (Nat.le_of_not_lt hi) h2 (h.mono hl)
 
 /-- The consumer hint of the guard `g` at the slice head `pc`, when set, is a certificate. -/
 def HeadCert (ir : PackedIrProg) (s : State) (pc : Nat) (g : WindowGuardPlan) (second : Bool) :
@@ -523,7 +553,7 @@ theorem HeadCert.stable {ir : PackedIrProg} {lo hi : Nat} {s s' : State} {pc : N
     (h : Stable lo hi s s') (hpc : pc < lo ∨ hi ≤ pc) (hl : pc ≤ lo) : HeadCert ir s' pc g second := by
   unfold HeadCert at *
   rw [useAt_stable h hpc]
-  exact fun hne => (hc hne).grow h.grow h.new hl
+  exact fun hne => (hc hne).grow h.grow h.new h.events hl
 
 /-- **One `request`.** At a slice head `pc` whose hint carries no save slot yet, `request` keeps
     the live-window invariant, changes consumer fields at `pc` only, leaves the other guard's
@@ -560,7 +590,8 @@ theorem request_live {ir : PackedIrProg} {s : State} (pc : Nat) (h : Live ir (pc
       refine ⟨⟨requestHit_size .., fun k hk => ?_, fun k hk => ?_,
         fun e bit hm => requestHit_marked s pc g second w hm, Nat.le_refl _, fun _ _ => rfl⟩,
         fun k hk => (requestHit_uses s pc g second w k).1 (by omega),
-        ⟨fun _ h => .inl h, fun k x hk => (requestHit_saves s pc g second w hsz hk).imp id fun ⟨h1, h2⟩ => .inr ⟨w, hwm, h1, h2.symm⟩⟩⟩
+        ⟨fun _ h => .inl h, fun k x hk => (requestHit_saves s pc g second w hsz hk).imp id fun ⟨h1, h2⟩ => .inr ⟨w, hwm, h1, h2.symm⟩⟩,
+        fun i h1 h2 => absurd h2 (Nat.not_lt_of_le h1)⟩
       · by_cases hc : w.pc = k ∧ (w.g.winSlot == 0) = true
         · obtain ⟨rfl, hc2⟩ := hc
           rw [(requestHit_save0 s pc g second w w.pc).1 rfl hsz hc2]
@@ -595,11 +626,13 @@ theorem request_live {ir : PackedIrProg} {s : State} (pc : Nat) (h : Live ir (pc
           · exact .inl (Nat.le_of_eq h1.symm),
         fun w' hw' hx => by
           rw [he] at hw'
-          exact .inl (by rw [h.inj w' hw' w hwm hx])⟩
+          exact .inl (by rw [h.inj w' hw' w hwm hx]),
+        fun i hi => by rw [hev']; exact h.early w hwm i hi,
+        fun i h1 h2 => absurd (hev' ▸ h2) (Nat.not_lt_of_le h1)⟩
   · rw [he]
     refine ⟨requestMiss_live pc h g hg (Nat.lt_succ_self pc) hN (Nat.le_refl _) hnew,
       ⟨⟨rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ _ hm => hm, Nat.le_refl _, fun _ _ => rfl⟩,
-        fun _ _ => ⟨rfl, rfl⟩, ⟨fun w hw => ?_, fun _ _ h => .inl h⟩⟩, rfl, .inl rfl, fun w hw => ?_⟩
+        fun _ _ => ⟨rfl, rfl⟩, ⟨fun w hw => ?_, fun _ _ h => .inl h⟩, fun i h1 h2 => absurd h2 (Nat.not_lt_of_le h1)⟩, rfl, .inl rfl, fun w hw => ?_⟩
     · rcases List.mem_cons.mp hw with rfl | hw
       · exact .inr (Nat.le_refl _)
       · exact .inl (List.mem_filter.mp hw).1
@@ -749,15 +782,17 @@ theorem scan_live (ir : PackedIrProg) (blk : MachBlock) (si E n : Nat) (x0 : Sca
 
 theorem Stable.of_sameWin {s s' : State} (hh : SameWin s.hints s'.hints)
     (he : s.events.size ≤ s'.events.size)
-    (hg : ∀ i, i < s.events.size → s'.events[i]! = s.events[i]!) (hw : ∀ w ∈ s'.wins, w ∈ s.wins) (lo hi : Nat) :
+    (hg : ∀ i, i < s.events.size → s'.events[i]! = s.events[i]!) (hw : ∀ w ∈ s'.wins, w ∈ s.wins) (lo hi : Nat)
+    (hv : ∀ i, s.events.size ≤ i → i < s'.events.size → ¬ Before s'.events[i]! lo) :
     Stable lo hi s s' :=
   ⟨⟨hh.1, fun k _ => (hh.2 k).2.2.1, fun k _ => (hh.2 k).2.2.2.1, fun _ _ hm => hh.marked hm,
-    he, hg⟩, fun k _ => ⟨(hh.2 k).1, (hh.2 k).2.1⟩, ⟨fun w h => .inl (hw w h), fun _ _ h => .inl (hh.saves h)⟩⟩
+    he, hg⟩, fun k _ => ⟨(hh.2 k).1, (hh.2 k).2.1⟩, ⟨fun w h => .inl (hw w h), fun _ _ h => .inl (hh.saves h)⟩, hv⟩
 
 /-- The same hints up to frame mirrors, a sublist of the windows, an extended event log. -/
 theorem Live.transport {ir : PackedIrProg} {Fw Fs B B' : Nat} {s s' : State}
     (h : Live ir Fw Fs B s) (hh : SameWin s.hints s'.hints) (hw : ∀ w ∈ s'.wins, w ∈ s.wins)
     (he : s.events.size ≤ s'.events.size) (hc : s'.cursor = s.cursor)
+    (hg : ∀ i, i < s.events.size → s'.events[i]! = s.events[i]!) (hv : ∀ i, i < s'.events.size → Before s'.events[i]! Fs)
     (hp : ∀ w ∈ s'.wins, WinPath ir w.g w.pc B') : Live ir Fw Fs B' s' := by
   have f := hh.2
   refine ⟨hh.1.trans h.size, by rw [hc]; exact h.cursor, fun w m => h.xmm w (hw w m),
@@ -765,7 +800,8 @@ theorem Live.transport {ir : PackedIrProg} {Fw Fs B B' : Nat} {s s' : State}
     fun w m => Nat.le_trans (h.event w (hw w m)) he, fun w m => h.guard w (hw w m),
     fun w m => h.pc_lt w (hw w m), fun w m => h.pc_in w (hw w m),
     fun w m w' m' => h.uniq w (hw w m) w' (hw w' m'), ?_, ?_, ?_, ?_, hp,
-    fun w m k hk => h.top w (hw w m) k (hh.saves hk)⟩
+    fun w m k hk => h.top w (hw w m) k (hh.saves hk), hv,
+    fun w m i hi => by rw [hg i (Nat.lt_of_lt_of_le hi (h.event w (hw w m)))]; exact h.early w (hw w m) i hi⟩
   · intro k hk
     rw [(f k).2.2.1, (f k).2.2.2.1]
     exact h.fresh k hk
@@ -779,38 +815,53 @@ theorem Live.transport {ir : PackedIrProg} {Fw Fs B B' : Nat} {s s' : State}
     rw [(f k).2.2.1, (f k).2.2.2.1]
     exact h.ne k
 
-/-- `t` is `r` with some windows dropped and at most one event pushed. -/
-def After (r t : State) : Prop :=
+/-- `t` is `r` with some windows dropped and at most the event `e` pushed. -/
+def After (e : Event) (r t : State) : Prop :=
   t.hints = r.hints ∧ (∀ w ∈ t.wins, w ∈ r.wins) ∧ t.cursor = r.cursor ∧
-    (t.events = r.events ∨ ∃ e, t.events = r.events.push e)
+    (t.events = r.events ∨ t.events = r.events.push e)
 
-theorem After.refl (r : State) : After r r := ⟨rfl, fun _ h => h, rfl, .inl rfl⟩
+theorem After.refl (e : Event) (r : State) : After e r r := ⟨rfl, fun _ h => h, rfl, .inl rfl⟩
 
-theorem After.ev_size {r t : State} (h : After r t) : r.events.size ≤ t.events.size := by
-  rcases h.2.2.2 with he | ⟨e, he⟩
+section After
+variable {e : Event} {r t : State}
+
+theorem After.ev_size (h : After e r t) : r.events.size ≤ t.events.size := by
+  rcases h.2.2.2 with he | he
   · rw [he]; exact Nat.le_refl _
   · rw [he, Array.size_push]; exact Nat.le_succ _
 
-theorem After.ev_get {r t : State} (h : After r t) (i : Nat) (hi : i < r.events.size) :
+theorem After.ev_get (h : After e r t) (i : Nat) (hi : i < r.events.size) :
     t.events[i]! = r.events[i]! := by
-  rcases h.2.2.2 with he | ⟨e, he⟩
+  rcases h.2.2.2 with he | he
   · rw [he]
   · rw [he, push_getElem!_lt _ _ hi]
 
-theorem After.sameWin {r t : State} (h : After r t) : SameWin r.hints t.hints := by
+theorem After.ev_new (h : After e r t) (i : Nat) (h1 : r.events.size ≤ i) (h2 : i < t.events.size) : t.events[i]! = e := by
+  rcases h.2.2.2 with he | he
+  · rw [he] at h2; omega
+  · rw [he, Array.size_push] at h2
+    obtain rfl : i = r.events.size := by omega
+    rw [he, push_getElem!_eq]
+
+theorem After.sameWin (h : After e r t) : SameWin r.hints t.hints := by
   rw [h.1]; exact SameWin.refl _
 
-theorem After.stable {r t : State} (h : After r t) (lo hi : Nat) : Stable lo hi r t :=
-  Stable.of_sameWin h.sameWin h.ev_size h.ev_get h.2.1 lo hi
+theorem After.stable (h : After e r t) (lo hi : Nat) (he : ¬ Before e lo) : Stable lo hi r t :=
+  Stable.of_sameWin h.sameWin h.ev_size h.ev_get h.2.1 lo hi fun i h1 h2 => by rw [h.ev_new i h1 h2]; exact he
 
 /-- A step of that kind keeps every certificate. -/
-theorem HeadCert.after {ir : PackedIrProg} {r t : State} {pc : Nat} {g : WindowGuardPlan} {second : Bool} (hc : HeadCert ir r pc g second)
-    (h : After r t) : HeadCert ir t pc g second :=
-  hc.stable (h.stable pc pc) (.inr (Nat.le_refl _)) (Nat.le_refl _)
+theorem HeadCert.after {ir : PackedIrProg} {pc : Nat} {g : WindowGuardPlan} {second : Bool} (hc : HeadCert ir r pc g second)
+    (h : After e r t) (he : ¬ Before e pc) : HeadCert ir t pc g second :=
+  hc.stable (h.stable pc pc he) (.inr (Nat.le_refl _)) (Nat.le_refl _)
 
-theorem After.live {ir : PackedIrProg} {Fw Fs B B' : Nat} {r t : State} (h : After r t)
-    (hL : Live ir Fw Fs B r) (hp : ∀ w ∈ t.wins, WinPath ir w.g w.pc B') : Live ir Fw Fs B' t :=
-  hL.transport h.sameWin h.2.1 h.ev_size h.2.2.1 hp
+theorem After.live {ir : PackedIrProg} {Fw Fs B B' : Nat} (h : After e r t)
+    (hL : Live ir Fw Fs B r) (he : Before e Fs) (hp : ∀ w ∈ t.wins, WinPath ir w.g w.pc B') : Live ir Fw Fs B' t :=
+  hL.transport h.sameWin h.2.1 h.ev_size h.2.2.1 h.ev_get (fun i hi => by
+    by_cases h1 : i < r.events.size
+    · rw [h.ev_get i h1]; exact hL.evs i h1
+    · rw [h.ev_new i (Nat.le_of_not_lt h1) hi]; exact he) hp
+
+end After
 
 theorem sliceHead_plain (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (s : State)
     (hk : sl.kind = .plain) : sliceHead ir blk sl s = s := by
@@ -819,24 +870,24 @@ theorem sliceHead_plain (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (
 
 theorem sliceHead_g1 (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (s : State)
     (g : WindowGuardPlan) (hk : sl.kind = .guarded1 g) :
-    After (request s sl.startPc.toNat g false) (sliceHead ir blk sl s) := by
+    After ⟨sl.startPc.toNat, false⟩ (request s sl.startPc.toNat g false) (sliceHead ir blk sl s) := by
   unfold sliceHead pushReplay
   rw [hk]
   dsimp only
   repeat' split
   all_goals first
-    | exact After.refl _
-    | exact ⟨rfl, fun _ h => h, rfl, .inr ⟨_, rfl⟩⟩
+    | exact After.refl _ _
+    | exact ⟨rfl, fun _ h => h, rfl, .inr rfl⟩
     | exact ⟨rfl, fun _ h => (List.mem_filter.mp h).1, rfl, .inl rfl⟩
-    | exact ⟨rfl, fun _ h => (List.mem_filter.mp h).1, rfl, .inr ⟨_, rfl⟩⟩
+    | exact ⟨rfl, fun _ h => (List.mem_filter.mp h).1, rfl, .inr rfl⟩
 
 theorem sliceHead_g2 (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (s : State)
     (a b : WindowGuardPlan) (hk : sl.kind = .guarded2 a b) :
-    After (request (request s sl.startPc.toNat a false) sl.startPc.toNat b true)
+    After ⟨sl.startPc.toNat, false⟩ (request (request s sl.startPc.toNat a false) sl.startPc.toNat b true)
       (sliceHead ir blk sl s) := by
   unfold sliceHead pushReplay
   rw [hk]
-  exact ⟨rfl, fun _ h => h, rfl, .inr ⟨_, rfl⟩⟩
+  exact ⟨rfl, fun _ h => h, rfl, .inr rfl⟩
 
 /-- The guard `g` is the first (`second = false`) or second guard of a slice of this kind. -/
 def SliceGuard : SliceKind → WindowGuardPlan → Bool → Prop
@@ -860,6 +911,11 @@ theorem sliceHead_live {ir : PackedIrProg} (blk : MachBlock) (sl : MachSlice) {s
   have hnew0 : ∀ (g : WindowGuardPlan), ∀ w ∈ s.wins, w.pc = sl.startPc.toNat →
       w.g.winSlot ≠ g.winSlot :=
     fun _ w hw hp => absurd hp (Nat.ne_of_lt (h.pc_lt w hw))
+  have own : ¬ Before ⟨sl.startPc.toNat, false⟩ sl.startPc.toNat := fun h => by
+    rcases h with h | ⟨-, h⟩
+    · exact Nat.lt_irrefl _ h
+    · cases h
+  have own' : Before ⟨sl.startPc.toNat, false⟩ (sl.startPc.toNat + 1) := .inl (Nat.lt_succ_self _)
   rcases hk : sl.kind with _ | g | ⟨a, b⟩
   · rw [sliceHead_plain ir blk sl s hk]
     exact ⟨h'.mono (Nat.le_refl _) (Nat.le_succ _), Stable.refl _ _ s, fun _ _ hsg => hsg.elim⟩
@@ -871,10 +927,10 @@ theorem sliceHead_live {ir : PackedIrProg} (blk : MachBlock) (sl : MachSlice) {s
       · rw [he] at hne
         exact absurd hu.1 hne
       · exact hc
-    refine ⟨(hA.live hL (fun w m => hL.path w (hA.2.1 w m))).mono (Nat.le_refl _) (Nat.le_succ _),
-      hS.trans (hA.stable _ _) (Nat.le_refl _) (Nat.le_refl _), fun g' second hsg => ?_⟩
+    refine ⟨hA.live (hL.mono (Nat.le_refl _) (Nat.le_succ _)) own' (fun w m => hL.path w (hA.2.1 w m)),
+      hS.trans (hA.stable _ _ own) (Nat.le_refl _) (Nat.le_refl _), fun g' second hsg => ?_⟩
     obtain ⟨rfl, rfl⟩ := hsg
-    exact hcert.after hA
+    exact hcert.after hA own
   · obtain ⟨hL1, hS1, ho1, hc1, hw1⟩ := request_live sl.startPc.toNat h' a false hN (hnew0 a)
     have hnew1 : ∀ w ∈ (request s sl.startPc.toNat a false).wins, w.pc = sl.startPc.toNat →
         w.g.winSlot ≠ b.winSlot := by
@@ -897,7 +953,7 @@ theorem sliceHead_live {ir : PackedIrProg} (blk : MachBlock) (sl : MachSlice) {s
       rcases hc1 with he | hc
       · rw [he] at hne
         exact absurd hu.1 hne
-      · exact hc.grow hS2.grow hS2.new (Nat.le_refl _)
+      · exact hc.grow hS2.grow hS2.new hS2.events (Nat.le_refl _)
     have hcertB : HeadCert ir (request (request s sl.startPc.toNat a false) sl.startPc.toNat b true)
         sl.startPc.toNat b true := by
       intro hne
@@ -905,12 +961,12 @@ theorem sliceHead_live {ir : PackedIrProg} (blk : MachBlock) (sl : MachSlice) {s
       · rw [he, ho1'] at hne
         exact absurd hu.2 hne
       · exact hc
-    refine ⟨(hA.live hL2 (fun w m => hL2.path w (hA.2.1 w m))).mono (Nat.le_refl _) (Nat.le_succ _),
-      ((hS1.trans hS2 (Nat.le_refl _) (Nat.le_refl _)).trans (hA.stable _ _) (Nat.le_refl _)
+    refine ⟨hA.live (hL2.mono (Nat.le_refl _) (Nat.le_succ _)) own' (fun w m => hL2.path w (hA.2.1 w m)),
+      ((hS1.trans hS2 (Nat.le_refl _) (Nat.le_refl _)).trans (hA.stable _ _ own) (Nat.le_refl _)
         (Nat.le_refl _)), fun g' second hsg => ?_⟩
     rcases hsg with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
-    · exact hcertA.after hA
-    · exact hcertB.after hA
+    · exact hcertA.after hA own
+    · exact hcertB.after hA own
 
 /-- **One slice.** After the head and the scan of a slice, the invariant holds at the slice
     end, consumer fields changed at the slice head only, and the head's certificates stand. -/
@@ -966,8 +1022,10 @@ theorem sliceStep_live {ir : PackedIrProg} (blk : MachBlock) (si : Nat)
         t.events[i]! = (sliceHead ir blk (sliceOf blk si) x.1).events[i]! :=
       fun i _ => by rw [het, he]
     have hst' : ∀ lo hi, Stable lo hi (sliceHead ir blk (sliceOf blk si) x.1) t :=
-      fun lo hi => Stable.of_sameWin hsw' hes heg hmem lo hi
-    refine ⟨(hL.transport hsw' hmem hes (by rw [hct, hc]) (fun w m => ?_)).mono (by omega) (by omega),
+      fun lo hi => Stable.of_sameWin hsw' hes heg hmem lo hi fun i h1 h2 => by rw [het, he] at h2; omega
+    have hev : ∀ i, i < t.events.size → Before t.events[i]! ((sliceOf blk si).startPc.toNat + 1) := fun i hi => by
+      rw [het, he] at hi ⊢; exact hL.evs i hi
+    refine ⟨(hL.transport hsw' hmem hes (by rw [hct, hc]) heg hev (fun w m => ?_)).mono (by omega) (by omega),
       hS.trans (hst' _ _) (Nat.le_refl _) (Nat.le_refl _),
       fun g second hsg => (hC g second hsg).stable (hst' _ _) (.inr (Nat.le_refl _)) (Nat.le_refl _)⟩
     have := hp w (hmem w m) (hL.guard w (hmem w m)).2 (hwt w m).2
@@ -1030,6 +1088,11 @@ theorem UsesFresh.stable {F F' lo hi : Nat} {s s' : State} (h : UsesFresh F s)
   intro k hk
   rw [(hs.uses k (.inr (by omega))).1, (hs.uses k (.inr (by omega))).2]
   exact h k (by omega)
+
+theorem UsesFresh.after {F F' : Nat} {e : Event} {s s' : State} (h : UsesFresh F s) (hA : After e s s') (hF : F ≤ F') : UsesFresh F' s' := by
+  intro k hk
+  rw [hA.1]
+  exact h k (Nat.le_trans hF hk)
 
 /-- Every consumer hint of the block's slice heads, when set, is a certificate. -/
 def BlockCerts (ir : PackedIrProg) (blk : MachBlock) (s : State) : Prop :=
@@ -1130,7 +1193,7 @@ def enterState (s : State) (prevEnd : UInt32) (b : MachBlock) : State :=
   enterBlock (if prevEnd != b.startPc then { s with wins := [] } else s) b
 
 theorem enterState_after (s : State) (prevEnd : UInt32) (b : MachBlock) :
-    After s (enterState s prevEnd b) ∧
+    After ⟨b.startPc.toNat, true⟩ s (enterState s prevEnd b) ∧
     ((prevEnd != b.startPc) = true → (enterState s prevEnd b).wins = []) ∧
     (¬(prevEnd != b.startPc) = true → (enterState s prevEnd b).wins = s.wins) := by
   unfold enterState enterBlock
@@ -1138,21 +1201,21 @@ theorem enterState_after (s : State) (prevEnd : UInt32) (b : MachBlock) :
   · rw [ite_pos' hne]
     refine ⟨?_, fun _ => ?_, fun h => absurd hne h⟩
     · split
-      · exact ⟨rfl, fun _ m => absurd m List.not_mem_nil, rfl, .inr ⟨_, rfl⟩⟩
+      · exact ⟨rfl, fun _ m => absurd m List.not_mem_nil, rfl, .inr rfl⟩
       · exact ⟨rfl, fun _ m => absurd m List.not_mem_nil, rfl, .inl rfl⟩
     · split <;> rfl
   · rw [ite_neg' hne]
     refine ⟨?_, fun h => absurd h hne, fun _ => ?_⟩
     · split
-      · exact ⟨rfl, fun _ h => h, rfl, .inr ⟨_, rfl⟩⟩
-      · exact After.refl s
+      · exact ⟨rfl, fun _ h => h, rfl, .inr rfl⟩
+      · exact After.refl _ s
     · split <;> rfl
 
 theorem enterState_live {ir : PackedIrProg} {F : Nat} {s : State} {prevEnd : UInt32}
     (b : MachBlock) (h : Live ir F F prevEnd.toNat s) (hF : F ≤ b.startPc.toNat) :
     Live ir b.startPc.toNat b.startPc.toNat b.startPc.toNat (enterState s prevEnd b) := by
   obtain ⟨hA, hclr, hkeep⟩ := enterState_after s prevEnd b
-  refine (hA.live h (fun w m => ?_)).mono hF hF
+  refine hA.live (h.mono hF hF) (.inr ⟨rfl, rfl⟩) (fun w m => ?_)
   by_cases hne : (prevEnd != b.startPc) = true
   · rw [hclr hne] at m
     exact absurd m List.not_mem_nil
@@ -1194,7 +1257,8 @@ theorem plan_live (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)
       fun _ m => absurd m List.not_mem_nil, fun _ m => absurd m List.not_mem_nil,
       fun _ m => absurd m List.not_mem_nil, fun _ m => absurd m List.not_mem_nil, ?_,
       fun _ m => absurd m List.not_mem_nil, fun _ m => absurd m List.not_mem_nil, ?_,
-      fun _ m => absurd m List.not_mem_nil, fun _ m => absurd m List.not_mem_nil⟩, ?_, ?_, fun j hj => absurd hj (Nat.not_lt_zero _)⟩
+      fun _ m => absurd m List.not_mem_nil, fun _ m => absurd m List.not_mem_nil,
+      fun _ m => absurd m (Nat.not_lt_zero _), fun _ m => absurd m List.not_mem_nil⟩, ?_, ?_, fun j hj => absurd hj (Nat.not_lt_zero _)⟩
     · intro k _
       show (hint (Array.replicate ir.numSlots {}) k).save0 = 0 ∧
         (hint (Array.replicate ir.numSlots {}) k).save1 = 0
@@ -1227,20 +1291,25 @@ theorem plan_live (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)
     dsimp only [Option.getD]
     split
     · rename_i hskip
-      have hA : After x.1 { x.1 with wins := [] } :=
+      have hA : After ⟨frontier getBlock i, false⟩ x.1 { x.1 with wins := [] } :=
         ⟨rfl, fun _ m => absurd m List.not_mem_nil, rfl, .inl rfl⟩
-      refine ⟨(hA.live hL (fun _ m => absurd m List.not_mem_nil)).mono (by omega) (by omega),
-        hU.stable (hA.stable 0 0) (by omega) (by omega), hthird, fun j hj hns => ?_⟩
+      have hL0 : Live ir (frontier getBlock i) (frontier getBlock i) (getBlock i).endPc.toNat { x.1 with wins := [] } :=
+        hL.transport (SameWin.refl _) (fun _ m => absurd m List.not_mem_nil) (Nat.le_refl _) rfl (fun _ _ => rfl) hL.evs
+          (fun _ m => absurd m List.not_mem_nil)
+      refine ⟨hL0.mono (by omega) (by omega),
+        hU.after hA (by omega), hthird, fun j hj hns => ?_⟩
       by_cases hji : j = i
       · subst hji
         rw [hns] at hskip
         exact Bool.noConfusion hskip
       · exact fun si hsi g second hsg =>
-          (hC j (by omega) hns si hsi g second hsg).after hA
+          fun hne => (hC j (by omega) hns si hsi g second hsg hne).grow
+            ⟨rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ _ h => h, Nat.le_refl _, fun _ _ => rfl⟩
+            ⟨fun _ m => absurd m List.not_mem_nil, fun _ _ h => .inl h⟩ (fun i h1 h2 => absurd h2 (Nat.not_lt_of_le h1)) (Nat.le_refl _)
     · have hE := enterState_live (getBlock i) hL hfr
       obtain ⟨hA, _, _⟩ := enterState_after x.1 x.2.1 (getBlock i)
       have hU' : UsesFresh (getBlock i).startPc.toNat (enterState x.1 x.2.1 (getBlock i)) :=
-        hU.stable (hA.stable 0 0) hfr (Nat.zero_le _)
+        hU.after hA hfr
       obtain ⟨b1, b2, b3, b4⟩ := block_live (getBlock i) ok hE hU'
       refine ⟨b1, b3, hthird, fun j hj hns => ?_⟩
       by_cases hji : j = i
@@ -1252,7 +1321,10 @@ theorem plan_live (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)
         have h1 := okj.nonempty si hsi
         have h2 := okj.slice_le si hsi
         have h3 := hok.end_le_frontier hjlt (by omega : i ≤ n)
-        exact ((hC j hjlt hns si hsi g second hsg).after hA).stable b2 (.inl (by omega)) (by omega)
+        exact ((hC j hjlt hns si hsi g second hsg).after hA (fun h => by
+          rcases h with h | ⟨h, -⟩
+          · exact absurd h (Nat.not_lt_of_le (by show _ ≤ (getBlock i).startPc.toNat; omega))
+          · exact absurd h (Nat.ne_of_gt (by show _ < (getBlock i).startPc.toNat; omega)))).stable b2 (.inl (by omega)) (by omega)
 
 /-- **The two committed save slots of a hint of `plan` are different registers.** -/
 theorem plan_save_ne (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)

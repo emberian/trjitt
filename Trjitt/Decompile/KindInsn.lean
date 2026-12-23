@@ -35,6 +35,7 @@ theorem KRel.next {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (h : KRel 
   bnds := h.bnds
   world := h.world
   own := h.own
+  zero := h.zero
 
 /-- The rest of the tree gives the same, the units are one less, and the machine follows. -/
 def Follow (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ σ' : KSt) (t' : GTree) (ρ : Vals) (m : GuestMem) (res : Res) : Prop :=
@@ -82,7 +83,7 @@ theorem alu_follow (hn : ρ.size = σ.n) {nx : Nat} {w32 imm : Bool} {op : AluOp
   exact ⟨_, hi p v hc hr.pc hv, rfl, hk.next nx⟩
 
 theorem load_follow (hn : ρ.size = σ.n) {nx : Nat} {w : MemWidth} {d : Reg} {a : Option Vl} {t t' : GTree} {σ' : KSt}
-    (hd : d.toNat < 10) (hs : stepLoad σ w d a t = some (σ', t')) (ht : gtree P.version t ρ m = some res) (x : VmState → UInt64)
+    (hd : d.toNat < 10) (hs : stepLoad L σ w d a t = some (σ', t')) (ht : gtree P.version t ρ m = some res) (x : VmState → UInt64)
     (hx : ∀ p, KRel L σ ρ m p → Is ρ a (x p))
     (hi : ∀ p v, 0 < p.cu → p.pc = σ.pc → p.mem.load w (x p) = some v → stepInsn P sys p = .cont { p.setReg d v with cu := p.cu - 1, pc := nx }) :
     Follow P sys L σ (σ'.next nx) t' ρ m res := by
@@ -110,6 +111,100 @@ theorem plain_follow {σ' : KSt} {nx : Nat} {t : GTree} (ht : gtree P.version t 
   obtain ⟨q, h0, h1, h2⟩ := hi p hc hr
   exact ⟨_, h1, by rw [← h0], h2.next nx⟩
 
+theorem Vl.ev_put {i : Nat} {z : UInt64} (h : ρ.getD i 0 = z) (x : Vl) : (x.put i z).ev ρ = x.ev ρ := by
+  cases x with
+  | k c => rfl
+  | v j c =>
+    simp only [Vl.put]
+    split
+    · rename_i e; subst e; simp only [Vl.ev, h]
+    · rfl
+
+theorem Vl.ok_put {n i : Nat} {z : UInt64} {x : Vl} (h : x.ok n = true) : (x.put i z).ok n = true := by
+  cases x with
+  | k c => rfl
+  | v j c => simp only [Vl.put]; split <;> first | rfl | exact h
+
+theorem Is.put {i : Nat} {z : UInt64} (h : ρ.getD i 0 = z) {x : Option Vl} {y : UInt64} (hx : Is ρ x y) : Is ρ (x.map (.put i z)) y := by
+  intro v hv
+  rw [Option.map_eq_some_iff] at hv
+  obtain ⟨u, hu, rfl⟩ := hv
+  obtain ⟨h1, h2⟩ := hx u hu
+  exact ⟨Vl.ok_put h1, by rw [Vl.ev_put h, h2]⟩
+
+theorem FramesAre.put {i : Nat} {z : UInt64} (h : ρ.getD i 0 = z) {l : List KFrame} {k : List CallFrame} (hF : FramesAre ρ l k) :
+    FramesAre ρ (l.map (.put i z)) k := by
+  induction hF with
+  | nil => exact .nil
+  | cons hf _ ih => exact .cons ⟨hf.ret, hf.r6.put h, hf.r7.put h, hf.r8.put h, hf.r9.put h, hf.r10⟩ ih
+
+/-- What a variable is worth may be written in its place. -/
+theorem KRel.learn {i : Nat} {z : UInt64} {p : VmState} (h : ρ.getD i 0 = z) (hr : KRel L σ ρ m p) : KRel L (σ.learn i z) ρ m p where
+  pc := hr.pc
+  vars := hr.vars
+  psz := hr.psz
+  ssz := by simp [KSt.learn, hr.ssz]
+  regs := fun r hr' => by
+    have := (hr.regs r hr').put h
+    have e : (σ.learn i z).regs.getD r none = (σ.regs.getD r none).map (.put i z) := by
+      simp only [KSt.learn, Array.getD_eq_getD_getElem?, Array.getElem?_map]
+      cases σ.regs[r]? <;> rfl
+    rw [e]; exact this
+  frames := hr.frames.put h
+  units := ⟨Vl.ok_put hr.units.1, by rw [show (σ.learn i z).units = σ.units.put i z from rfl, Vl.ev_put h]; exact hr.units.2⟩
+  cells := fun c hc => by
+    simp only [KSt.learn, List.mem_map] at hc
+    obtain ⟨d, hd, rfl⟩ := hc
+    have := hr.cells d hd
+    exact ⟨Vl.ok_put this.a, Vl.ok_put this.x, by rw [Vl.ev_put h, Vl.ev_put h]; exact this.eq⟩
+  mem := hr.mem
+  bnds := fun b hb => by
+    simp only [KSt.learn, List.mem_map] at hb
+    obtain ⟨d, hd, rfl⟩ := hb
+    have := hr.bnds d hd
+    exact ⟨Vl.ok_put this.a, by rw [Vl.ev_put h]; exact this.lo, by rw [Vl.ev_put h]; exact this.hi⟩
+  world := hr.world
+  own := hr.own
+  zero := hr.zero
+
+theorem KRel.equal {a b : Vl} {p : VmState} (h : a.ev ρ = b.ev ρ) (hr : KRel L σ ρ m p) : KRel L (σ.equal a b) ρ m p := by
+  unfold KSt.equal
+  split
+  · rename_i i c y
+    refine hr.learn ?_
+    simp only [Vl.ev] at h
+    rw [← h, UInt64.add_sub_cancel]
+  · exact hr
+
+theorem equal_same (a b : Vl) : (σ.equal a b).n = σ.n ∧ ((σ.equal a b).units.ok ρ.size = true ∧ (σ.equal a b).units.ev ρ = σ.units.ev ρ ∨ a.ev ρ ≠ b.ev ρ ∨ σ.units.ok ρ.size = false) := by
+  unfold KSt.equal
+  split
+  · rename_i i c y
+    refine ⟨rfl, ?_⟩
+    by_cases h : (Vl.v i c).ev ρ = (Vl.k y).ev ρ
+    · cases hu : σ.units.ok ρ.size with
+      | false => exact .inr (.inr rfl)
+      | true =>
+        refine .inl ⟨Vl.ok_put hu, Vl.ev_put ?_ _⟩
+        simp only [Vl.ev] at h
+        rw [← h, UInt64.add_sub_cancel]
+    · exact .inr (.inl h)
+  · refine ⟨rfl, ?_⟩
+    cases hu : σ.units.ok ρ.size with
+    | false => exact .inr (.inr rfl)
+    | true => exact .inl ⟨rfl, rfl⟩
+
+/-- A branch, with what it says of its operands. -/
+theorem side_follow {τ : KSt} {nx : Nat} {t : GTree} (ht : gtree P.version t ρ m = some res) (hn : ρ.size = σ.n) (hτ : τ = σ ∨ ∃ a b, τ = σ.equal a b ∧ a.ev ρ = b.ev ρ)
+    (hi : ∀ p, 0 < p.cu → KRel L σ ρ m p → stepInsn P sys p = .cont { p with cu := p.cu - 1, pc := nx }) : Follow P sys L σ (τ.next nx) t ρ m res := by
+  rcases hτ with rfl | ⟨a, b, rfl, he⟩
+  · exact plain_follow ht hn rfl fun p hc hr => ⟨p, rfl, hi p hc hr, hr⟩
+  · refine ⟨ρ, m, ht, by rw [hn]; exact (equal_same (ρ := ρ) a b).1.symm, fun hu => ?_, fun p hc hr => ⟨_, hi p hc hr, rfl, (hr.equal he).next nx⟩⟩
+    rcases (equal_same (σ := σ) (ρ := ρ) a b).2 with ⟨h1, h2⟩ | h | h
+    · exact ⟨Vl.ok_plus _ h1, by rw [show ((σ.equal a b).next nx).units = (σ.equal a b).units.plus (0 - 1) from rfl, Vl.ev_plus, h2]⟩
+    · exact absurd he h
+    · rw [hu] at h; cases h
+
 theorem jcc_ev {w32 : Bool} {c : JmpCond} {a b : Option Vl} {taken nx : Nat} {t : GTree} {nxt : Next} (hn : ρ.size = σ.n)
     (hs : kstep.branch σ w32 c a b taken nx t = some nxt) (ht : gtree P.version t ρ m = some res) (x y : VmState → UInt64)
     (hxy : ∀ p, KRel L σ ρ m p → Is ρ a (x p) ∧ Is ρ b (y p))
@@ -133,11 +228,19 @@ theorem jcc_ev {w32 : Bool} {c : JmpCond} {a b : Option Vl} {taken nx : Nat} {t 
         simp only [gtree] at ht
         by_cases hj : jccV w32 c (a.ev ρ) (b.ev ρ) = true
         · rw [ite_eq_left hj] at ht
-          refine .inl (plain_follow ht hn rfl fun p hc hr => ⟨p, rfl, ?_, hr⟩)
+          refine .inl (side_follow ht hn ?_ fun p hc hr => ?_)
+          · split
+            · rename_i he; obtain ⟨rfl, rfl⟩ := he
+              exact .inr ⟨_, _, rfl, by simpa [jccV, evalJcc64] using hj⟩
+            · exact .inl rfl
           obtain ⟨ha, hb⟩ := hxy p hr
           rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2, ite_eq_left hj]
         · rw [ite_eq_right hj] at ht
-          refine .inr (plain_follow ht hn rfl fun p hc hr => ⟨p, rfl, ?_, hr⟩)
+          refine .inr (side_follow ht hn ?_ fun p hc hr => ?_)
+          · split
+            · rename_i he; obtain ⟨rfl, rfl⟩ := he
+              exact .inr ⟨_, _, rfl, by simpa [jccV, evalJcc64] using hj⟩
+            · exact .inl rfl
           obtain ⟨ha, hb⟩ := hxy p hr
           rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2, ite_eq_right hj]
       · cases hs

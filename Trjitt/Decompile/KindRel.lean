@@ -99,6 +99,9 @@ theorem BndIs.push {ρ : Vals} {b : Bnd} (h : BndIs ρ b) (z : UInt64) : BndIs (
 /-- An address of the stack or the heap. -/
 def OwnAddr (L : Lims) (a : Nat) : Prop := (0x200000000 ≤ a ∧ a < 0x200000000 + L.stack) ∨ (0x300000000 ≤ a ∧ a < 0x300000000 + L.heap)
 
+/-- The byte at the guest address `a` is zero, in whatever region it is. -/
+def ZeroAt (m : GuestMem) (a : Nat) : Prop := ∀ ix i, i < (regionAt m ix).data.size → (regionAt m ix).vaddr.toNat + i = a → (regionAt m ix).data.get! i = 0
+
 /-- **What a certificate's state says.** -/
 structure KRel (L : Lims) (σ : KSt) (ρ : Vals) (m : GuestMem) (p : VmState) : Prop where
   pc : p.pc = σ.pc
@@ -114,6 +117,7 @@ structure KRel (L : Lims) (σ : KSt) (ρ : Vals) (m : GuestMem) (p : VmState) : 
   world : World L p.mem
   /-- What the graph left out is the stack's and the heap's. -/
   own : ∀ a, InStale σ.stale a → OwnAddr L a
+  zero : ∀ a, InStale σ.zero a → ZeroAt p.mem a
 
 section
 variable {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState}
@@ -168,6 +172,7 @@ theorem KRel.push (h : KRel L σ ρ m p) (z : UInt64) : KRel L { σ with n := σ
   bnds := fun b hb => (h.bnds b hb).push z
   world := h.world
   own := h.own
+  zero := h.zero
 
 theorem KRel.setReg (h : KRel L σ ρ m p) {d : Reg} (hd : d.toNat < 11) {x : Option Vl} {y : UInt64} (hx : Is ρ x y) : KRel L (σ.set d x) ρ m (p.setReg d y) where
   pc := h.pc
@@ -182,6 +187,7 @@ theorem KRel.setReg (h : KRel L σ ρ m p) {d : Reg} (hd : d.toNat < 11) {x : Op
   bnds := h.bnds
   world := h.world
   own := h.own
+  zero := h.zero
 
 theorem Is.new (z : UInt64) (h : ρ.size = σ.n) : Is (ρ.push z) (some (.v σ.n 0)) z := by
   intro v hv; cases hv

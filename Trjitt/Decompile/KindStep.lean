@@ -181,55 +181,38 @@ theorem fresh_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) 
       omega
     · cases h
 
-/-! ## Loads -/
-
-theorem find_sound {σ : KSt} {ρ : Vals} {m : GuestMem} (hc : ∀ c ∈ σ.cells, CellIs ρ m c) {a x : Vl} {w : MemWidth} (h : σ.find a w = some x) :
-    x.ok ρ.size = true ∧ m.load w (a.ev ρ) = some (x.ev ρ) := by
-  unfold KSt.find at h
-  rw [Option.map_eq_some_iff] at h
-  obtain ⟨c, hf, rfl⟩ := h
-  have h1 := List.find?_some hf
-  rw [decide_eq_true_eq] at h1
-  have := hc c (List.mem_of_find?_eq_some hf)
-  exact ⟨this.x, by rw [← h1.1, ← h1.2]; exact this.eq⟩
-
-theorem stepLoad_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} {d : Reg} {a : Option Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem} {res : Res}
-    (hd : d.toNat < 10) (hs : stepLoad σ w d a t = some (σ', t')) (ht : gtree ver t ρ m = some res) (hn : ρ.size = σ.n) :
-    ∃ ρ', gtree ver t' ρ' m = some res ∧ ρ'.size = σ'.n ∧ σ'.units = σ.units ∧ Grows ρ ρ' ∧
-      ∀ p x, Is ρ a x → KRel L σ ρ m p → ∃ y, p.mem.load w x = some y ∧ KRel L σ' ρ' m (p.setReg d y) := by
-  unfold stepLoad at hs
-  split at hs
-  · cases hs
-  rename_i a
-  split at hs
-  · rename_i v hf
-    cases hs
-    refine ⟨ρ, ht, hn, rfl, .refl ρ, fun p x ha hr => ?_⟩
-    obtain ⟨h1, h2⟩ := find_sound hr.cells hf
-    rw [(ha a rfl).2]
-    exact ⟨_, h2, hr.setReg (by omega) (fun w hw => by cases hw; exact ⟨h1, rfl⟩)⟩
-  · split at hs
-    · rename_i w' a' t''
-      split at hs
-      · rename_i hc
-        obtain ⟨rfl, rfl, hfr⟩ := hc
-        cases hs
-        simp only [gtree, gop, Option.bind_eq_some_iff, Option.map_eq_some_iff] at ht
-        obtain ⟨q, ⟨z, hz, rfl⟩, ht⟩ := ht
-        refine ⟨ρ.push z, ht, by simp [KSt.def, hn], rfl, .push ρ z, fun p x ha hr => ?_⟩
-        obtain ⟨h1, h2⟩ := ha a rfl
-        have hl : p.mem.load w x = some z := by rw [h2, hr.mem.load w _ (fresh_sound hr.bnds hfr)]; exact hz
-        have hk := hr.defReg (d := d) (by omega) z
-        refine ⟨z, hl, { hk with cells := fun c hc => ?_ }⟩
-        rcases List.mem_cons.mp hc with rfl | hc
-        · refine ⟨Vl.ok_mono h1 (by simp), by simp [Vl.ok, hn], ?_⟩
-          show p.mem.load w (a.ev (ρ.push z)) = some ((Vl.v σ.n 0).ev (ρ.push z))
-          rw [Vl.ev_push h1, ← h2, hl, ← hn, Vl.ev_new]
-        · exact (hr.cells c hc).push z
-      · cases hs
-    · cases hs
-
 /-! ## Stores -/
+
+theorem in_cut {l h : Nat} {z : List (Nat × Nat)} {a : Nat} (H : InStale (cutRange l h z) a) : InStale z a ∧ (a < l ∨ h ≤ a) := by
+  obtain ⟨s, hs, h1, h2⟩ := H
+  unfold cutRange at hs
+  rw [List.mem_flatMap] at hs
+  obtain ⟨t, ht, hs⟩ := hs
+  have hs := (List.mem_filter.mp hs).1
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
+  rcases hs with rfl | rfl
+  · dsimp only at h1 h2; exact ⟨⟨t, ht, by omega, by omega⟩, .inl (by omega)⟩
+  · dsimp only at h1 h2; exact ⟨⟨t, ht, by omega, by omega⟩, .inr (by omega)⟩
+
+/-- A store leaves what is zero elsewhere. -/
+theorem zero_after {m m' : GuestMem} {w : MemWidth} {b v : UInt64} (hs : m.store w b v = some m') {a : Nat} (hz : ZeroAt m a) (ha : a < b.toNat ∨ b.toNat + w.bytes.toNat ≤ a) :
+    ZeroAt m' a := by
+  have h0 : MemRel (fun x => b.toNat ≤ x ∧ x < b.toNat + w.bytes.toNat) m' m := (MemRel.refl _ m).store_left hs (fun i hi => ⟨by omega, by omega⟩)
+  intro ix i hi he
+  rw [h0.byte ix i hi (by rw [he]; omega)]
+  have e := h0.lay.reg ix
+  exact hz ix i (by rw [← e.2.1]; exact hi) (by rw [← e.1]; exact he)
+
+theorem cutZero_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {m m' : GuestMem} {w : MemWidth} {a : Vl} {v : UInt64} (hz : ∀ x, InStale σ.zero x → ZeroAt m x)
+    (hs : m.store w (a.ev ρ) v = some m') : ∀ x, InStale (σ.cutZero w a) x → ZeroAt m' x := by
+  intro x hx
+  unfold KSt.cutZero at hx
+  split at hx
+  · rename_i l h hsp
+    obtain ⟨h1, h2⟩ := in_cut hx
+    have := span_sound hb hsp
+    exact zero_after hs (hz x h1) (by omega)
+  · obtain ⟨s, hs, _⟩ := hx; cases hs
 
 theorem writable_own {L : Lims} {m : GuestMem} (hW : World L m) {c v : UInt64} {w : MemWidth} (h : L.own c.toNat w.bytes.toNat = true) :
     ∃ m', m.store w c v = some m' := by
@@ -291,6 +274,92 @@ theorem load_after_self {m m' : GuestMem} {a v : UInt64} (hs : m.store .b8 a v =
   rw [regionAt_setAt_self h3, readRegion_data]
   exact readInput_write_b8 _ _ _ h2
 
+/-- A word of zero bytes in the stack or the heap. -/
+theorem load_blank {L : Lims} {m : GuestMem} (hW : World L m) {c : UInt64} {w : MemWidth} (ho : L.own c.toNat w.bytes.toNat = true)
+    (hz : ∀ i, i < w.bytes.toNat → ZeroAt m (c.toNat + i)) : m.load w c = some 0 := by
+  obtain ⟨m', hs⟩ := writable_own (v := 0) hW ho
+  obtain ⟨ix, o, hp, -⟩ := store_place hs
+  obtain ⟨h1, h2, -⟩ := place_spec hp
+  rw [load_place, hp]
+  simp only [Option.map_some, Option.some.injEq]
+  rw [readRegion_data]
+  have key : readRegionBytes ⟨0, (regionAt m ix).data, false⟩ w o = readInput (regionAt m ix).data w o := by cases w <;> rfl
+  rw [key]
+  apply Sym.u64_ext
+  intro k hk
+  rw [Sym.readInput_bit]
+  unfold Sym.byteBit
+  by_cases hb : k < 8 * w.bytes.toNat
+  · rw [hz (k / 8) (by omega) ix (o + k / 8) (by omega) (by omega)]
+    simp
+  · simp [hb]
+
+theorem blank_sound {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRel L σ ρ m p) {a : Vl} {w : MemWidth} (h : σ.blank L a w = true) :
+    p.mem.load w (a.ev ρ) = some 0 := by
+  unfold KSt.blank at h
+  split at h
+  · rename_i c
+    rw [Bool.and_eq_true, List.any_eq_true] at h
+    obtain ⟨ho, s, hs, hc⟩ := h
+    rw [decide_eq_true_eq] at hc
+    show p.mem.load w c = some 0
+    exact load_blank hr.world ho fun i hi => hr.zero _ ⟨s, hs, by omega, by omega⟩
+  · cases h
+
+/-! ## Loads -/
+
+theorem find_sound {σ : KSt} {ρ : Vals} {m : GuestMem} (hc : ∀ c ∈ σ.cells, CellIs ρ m c) {a x : Vl} {w : MemWidth} (h : σ.find a w = some x) :
+    x.ok ρ.size = true ∧ m.load w (a.ev ρ) = some (x.ev ρ) := by
+  unfold KSt.find at h
+  rw [Option.map_eq_some_iff] at h
+  obtain ⟨c, hf, rfl⟩ := h
+  have h1 := List.find?_some hf
+  rw [decide_eq_true_eq] at h1
+  have := hc c (List.mem_of_find?_eq_some hf)
+  exact ⟨this.x, by rw [← h1.1, ← h1.2]; exact this.eq⟩
+
+theorem stepLoad_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} {d : Reg} {a : Option Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem} {res : Res}
+    (hd : d.toNat < 10) (hs : stepLoad L σ w d a t = some (σ', t')) (ht : gtree ver t ρ m = some res) (hn : ρ.size = σ.n) :
+    ∃ ρ', gtree ver t' ρ' m = some res ∧ ρ'.size = σ'.n ∧ σ'.units = σ.units ∧ Grows ρ ρ' ∧
+      ∀ p x, Is ρ a x → KRel L σ ρ m p → ∃ y, p.mem.load w x = some y ∧ KRel L σ' ρ' m (p.setReg d y) := by
+  unfold stepLoad at hs
+  split at hs
+  · cases hs
+  rename_i a
+  split at hs
+  · rename_i v hf
+    cases hs
+    refine ⟨ρ, ht, hn, rfl, .refl ρ, fun p x ha hr => ?_⟩
+    obtain ⟨h1, h2⟩ := find_sound hr.cells hf
+    rw [(ha a rfl).2]
+    exact ⟨_, h2, hr.setReg (by omega) (fun w hw => by cases hw; exact ⟨h1, rfl⟩)⟩
+  · split at hs
+    · rename_i hbl
+      cases hs
+      refine ⟨ρ, ht, hn, rfl, .refl ρ, fun p x ha hr => ?_⟩
+      rw [(ha a rfl).2]
+      exact ⟨0, blank_sound hr hbl, hr.setReg (by omega) (fun w hw => by cases hw; exact ⟨rfl, rfl⟩)⟩
+    split at hs
+    · rename_i w' a' t''
+      split at hs
+      · rename_i hc
+        obtain ⟨rfl, rfl, hfr⟩ := hc
+        cases hs
+        simp only [gtree, gop, Option.bind_eq_some_iff, Option.map_eq_some_iff] at ht
+        obtain ⟨q, ⟨z, hz, rfl⟩, ht⟩ := ht
+        refine ⟨ρ.push z, ht, by simp [KSt.def, hn], rfl, .push ρ z, fun p x ha hr => ?_⟩
+        obtain ⟨h1, h2⟩ := ha a rfl
+        have hl : p.mem.load w x = some z := by rw [h2, hr.mem.load w _ (fresh_sound hr.bnds hfr)]; exact hz
+        have hk := hr.defReg (d := d) (by omega) z
+        refine ⟨z, hl, { hk with cells := fun c hc => ?_ }⟩
+        rcases List.mem_cons.mp hc with rfl | hc
+        · refine ⟨Vl.ok_mono h1 (by simp), by simp [Vl.ok, hn], ?_⟩
+          show p.mem.load w (a.ev (ρ.push z)) = some ((Vl.v σ.n 0).ev (ρ.push z))
+          rw [Vl.ev_push h1, ← h2, hl, ← hn, Vl.ev_new]
+        · exact (hr.cells c hc).push z
+      · cases hs
+    · cases hs
+
 theorem put_cells {L : Lims} {σ : KSt} {w : MemWidth} {a x : Vl} {ρ : Vals} {m : GuestMem} {p : VmState} {q : GuestMem} {y z : UInt64}
     (ha : Is ρ (some a) y) (hx : Is ρ (some x) z) (hr : KRel L σ ρ m p) (hq : p.mem.store w y z = some q) : ∀ c ∈ (σ.put w a x).cells, CellIs ρ q c := by
   intro c hc
@@ -330,7 +399,8 @@ theorem dropStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth}
       simp only [Vl.ev] at a2
       obtain ⟨q, hq⟩ := writable_own (v := z) hr.world ho
       rw [← a2] at hq
-      refine ⟨q, hq, { hr with cells := put_cells ha hx hr hq, mem := ?_, world := hr.world.same (store_lay hq), own := ?own }⟩
+      have hz : ∀ b, InStale (σ.cutZero w (.k c)) b → ZeroAt q b := cutZero_sound hr.bnds hr.zero (v := z) (by show p.mem.store w c z = _; rw [← a2]; exact hq)
+      refine ⟨q, hq, { hr with cells := put_cells ha hx hr hq, mem := ?_, world := hr.world.same (store_lay hq), own := ?own, zero := hz }⟩
       case own =>
         rintro b ⟨s, h1, h2⟩
         rcases List.mem_cons.mp h1 with rfl | h1
@@ -365,7 +435,8 @@ theorem stepStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth}
         have a2 := (ha a rfl).2; have x2 := (hx x rfl).2
         rw [← a2, ← x2] at hm
         obtain ⟨q, hq, hM⟩ := hr.mem.store_both hr.world.apart hm
-        exact ⟨q, hq, { hr with cells := put_cells ha hx hr hq, mem := hM.mono fun _ h => h.1, world := hr.world.same (store_lay hq) }⟩
+        have hz : ∀ b, InStale (σ.cutZero w a) b → ZeroAt q b := cutZero_sound hr.bnds hr.zero (v := z) (by rw [← a2]; exact hq)
+        exact ⟨q, hq, { hr with cells := put_cells ha hx hr hq, mem := hM.mono fun _ h => h.1, world := hr.world.same (store_lay hq), zero := hz }⟩
       · exact dropStore_sound hs ht
     · exact dropStore_sound hs ht
   · cases hs

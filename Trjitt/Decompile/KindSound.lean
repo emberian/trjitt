@@ -66,12 +66,12 @@ theorem entails_sound {σ τ : KSt} {args : Array Vl} {ρ : Vals} {m : GuestMem}
     (hr : KRel L σ ρ m p) : KRel L τ (args.map (·.ev ρ)) m p := by
   unfold entails at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h12⟩, h11⟩ := h
   unfold KSt.wf at hw
   simp only [Bool.and_eq_true] at hw
   obtain ⟨⟨⟨⟨⟨w0, w1⟩, w2⟩, w3⟩, w4⟩, w5⟩ := hw
   have hsz : (args.map (·.ev ρ)).size = τ.n := by simp [h2]
-  refine ⟨hr.pc.trans h1, hsz, hr.psz, h4, ?_, ?_, ?_, ?_, ?_, ?_, hr.world, ?_⟩
+  refine ⟨hr.pc.trans h1, hsz, hr.psz, h4, ?_, ?_, ?_, ?_, ?_, ?_, hr.world, ?_, ?_⟩
   · intro r hr'
     rw [List.all_eq_true] at h5
     refine ent_is (h5 r (List.mem_range.mpr hr')) (fun x hx => ?_) (hr.regs r hr')
@@ -118,6 +118,13 @@ theorem entails_sound {σ τ : KSt} {args : Array Vl} {ρ : Vals} {m : GuestMem}
     simp only [Bool.or_eq_true, decide_eq_true_eq] at this
     unfold OwnAddr
     omega
+  · rintro a ⟨s, hs, h1, h2⟩
+    rw [List.all_eq_true] at h12
+    have := h12 s hs
+    rw [List.any_eq_true] at this
+    obtain ⟨t, ht, hc⟩ := this
+    rw [decide_eq_true_eq] at hc
+    exact hr.zero a ⟨t, ht, by omega, by omega⟩
 
 /-! ## A tree -/
 
@@ -198,7 +205,7 @@ theorem entails_units {L : Lims} {σ τ : KSt} {args : Array Vl} {ρ : Vals} (hw
     (args.map (·.ev ρ)).size = τ.n ∧ τ.units.ok (args.map (·.ev ρ)).size = true ∧ τ.units.ev (args.map (·.ev ρ)) = σ.units.ev ρ := by
   unfold entails at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨-, h2⟩, -⟩, -⟩, -⟩, -⟩, -⟩, h8⟩, -⟩, -⟩, -⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨-, h2⟩, -⟩, -⟩, -⟩, -⟩, -⟩, h8⟩, -⟩, -⟩, -⟩, -⟩ := h
   unfold KSt.wf at hw
   simp only [Bool.and_eq_true] at hw
   obtain ⟨⟨⟨-, w3⟩, -⟩, -⟩ := hw
@@ -311,8 +318,10 @@ structure Starts (P : VerifiedProgram) (L : Lims) (p : VmState) : Prop where
   regs : p.regs[0]! = 0 ∧ p.regs[1]! = 0x400000000 ∧ (∀ r, 3 ≤ r → r < 10 → p.regs[r]! = 0) ∧ p.regs[10]! = 0x200001000
   frames : p.frames = #[]
   world : World L p.mem
+  /-- The stack and the heap are zero. -/
+  zero : ∀ a, OwnAddr L a → ZeroAt p.mem a
 
-theorem starts_rel {p : VmState} (h : Starts P L p) : KRel L (startSt P) #[p.regs[2]!, p.cu.toUInt64] p.mem p where
+theorem starts_rel {p : VmState} (h : Starts P L p) : KRel L (startSt P L) #[p.regs[2]!, p.cu.toUInt64] p.mem p where
   pc := h.pc
   vars := rfl
   psz := h.size
@@ -342,6 +351,12 @@ theorem starts_rel {p : VmState} (h : Starts P L p) : KRel L (startSt P) #[p.reg
   bnds := fun b hb => by cases hb
   world := h.world
   own := fun a ⟨s, hs, _⟩ => by cases hs
+  zero := fun a ⟨s, hs, h1, h2⟩ => by
+    refine h.zero a ?_
+    simp only [startSt, List.mem_cons, List.not_mem_nil, or_false] at hs
+    rcases hs with rfl | rfl
+    · exact .inl ⟨h1, h2⟩
+    · exact .inr ⟨h1, h2⟩
 
 /-- The accounts as the program leaves them: every region but the stack and the heap has the same bytes. -/
 def SameAccounts (p g : GuestMem) : Prop :=

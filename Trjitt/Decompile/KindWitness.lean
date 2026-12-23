@@ -33,7 +33,7 @@ def input : UInt64 := 0x400000000
 /-- Where the loop meets itself: the words left, the sum, the last address and the units are the parameters. -/
 def meet : KSt :=
   { pc := 3, regs := #[some (.v 1 0), some (.k input), some (.v 0 0), some (.v 2 0), none, none, none, none, none, none, some (.k 0x200001000)],
-    frames := [], units := .v 3 0, cells := [], stale := [(0x200000ff8, 0x200001000)], bnds := [], n := 4 }
+    frames := [], units := .v 3 0, cells := [], stale := [(0x200000ff8, 0x200001000)], bnds := [], zero := [], n := 4 }
 
 def entry : GTree := .op (.load .b8 (.k input)) (.jump 1 #[.v 2 0, .k 0, .k input, .v 1 (0 - 3)])
 def finish (units : UInt64) : GTree := .op (.store .b8 (.k input) (.v 1 0)) (.done (.v 1 0) (.v 3 units))
@@ -41,7 +41,7 @@ def again (addend : Vl) : GTree :=
   .op (.within (.v 2 8) input 0x4fffffff0) (.op (.load .b8 (.v 2 8)) (.op (.alu false false .add (.v 1 0) addend) (.jump 1 #[.v 0 (0 - 1), .v 5 0, .v 2 8, .v 3 (0 - 7)])))
 def loop (yes no : GTree) : Graph := ⟨#[entry, .br false .eq (.v 0 0) (.k 0) yes no]⟩
 
-def cert (G : Graph) : KCert := { graph := G, states := #[startSt prog, meet], fuel := 16 }
+def cert (G : Graph) : KCert := { graph := G, states := #[startSt prog lims, meet], fuel := 16 }
 def good : Graph := loop (finish (0 - 3)) (again (.v 4 0))
 
 theorem loop_accepted : certifyKind prog lims (cert good) = true := by decide +kernel
@@ -54,6 +54,13 @@ theorem store_refused : certifyKind prog lims (cert (loop (.done (.v 1 0) (.v 3 
 theorem unchecked_refused :
     certifyKind prog lims (cert (loop (finish (0 - 3)) (.op (.load .b8 (.v 2 8)) (.op (.alu false false .add (.v 1 0) (.v 4 0)) (.jump 1 #[.v 0 (0 - 1), .v 5 0, .v 2 8, .v 3 (0 - 7)]))))) = false := by
   decide +kernel
+
+/-- What a word of the stack nobody wrote is worth: `ldxdw r0, [r10-8]; exit` needs no load. -/
+def blankText : ByteArray := ⟨#[0x79, 0xa0, 0xf8, 0xff, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0]⟩
+theorem blankOk : (verifyProgramWithConfig .v0 blankText 0 (.forVersion .v0)).toOption.isSome = true := by decide +kernel
+def blankProg : VerifiedProgram := (verifyProgramWithConfig .v0 blankText 0 (.forVersion .v0)).toOption.get blankOk
+def blankCert (r : UInt64) : KCert := { graph := ⟨#[.done (.k r) (.v 1 (0 - 2))]⟩, states := #[startSt blankProg lims], fuel := 4 }
+theorem blank_accepted : certifyKind blankProg lims (blankCert 0) = true ∧ certifyKind blankProg lims (blankCert 1) = false := by decide +kernel
 
 /-! ## A run -/
 
@@ -69,6 +76,12 @@ def vm : VmState := { regs := #[0, input, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000], 
 
 theorem graph_sums : (grun .v0 good 5 0 #[0, 1000] mem).map (fun r => (r.1, r.2.1, r.2.2.load .b8 input)) = some (42, 973, some 42) := by decide +kernel
 
+theorem sizes : text.size = 96 ∧ (bytes 4096).size = 4096 ∧ (bytes 0).size = 0 ∧ account.size = 32 ∧
+    (0x100000000 : UInt64).toNat = 0x100000000 ∧ (0x200000000 : UInt64).toNat = 0x200000000 ∧ (0x300000000 : UInt64).toNat = 0x300000000 ∧ input.toNat = 0x400000000 :=
+  ⟨rfl, by simp [bytes, ByteArray.size], rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem none_ext (i : Nat) : (regionAt mem (.ext i)).data.size = 0 := by simp [regionAt, mem]; rfl
+
 theorem starts : Starts prog lims vm where
   pc := by decide +kernel
   size := rfl
@@ -79,14 +92,7 @@ theorem starts : Starts prog lims vm where
   frames := rfl
   world := by
     refine ⟨?_, ⟨rfl, by simp [lims, vm, mem, bytes, ByteArray.size], rfl⟩, ⟨rfl, Nat.zero_le _, rfl⟩⟩
-    have s1 : text.size = 96 := rfl
-    have s2 : (bytes 4096).size = 4096 := by simp [bytes, ByteArray.size]
-    have s3 : (bytes 0).size = 0 := rfl
-    have s4 : account.size = 32 := rfl
-    have a1 : (0x100000000 : UInt64).toNat = 0x100000000 := rfl
-    have a2 : (0x200000000 : UInt64).toNat = 0x200000000 := rfl
-    have a4 : input.toNat = 0x400000000 := rfl
-    have none_ext : ∀ i, (regionAt mem (.ext i)).data.size = 0 := by intro i; simp [regionAt, mem]; rfl
+    obtain ⟨s1, s2, s3, s4, a1, a2, -, a4⟩ := sizes
     intro ix jx i j e hi hj
     change i < (regionAt mem ix).data.size at hi
     change j < (regionAt mem jx).data.size at hj
@@ -96,6 +102,26 @@ theorem starts : Starts prog lims vm where
     | flat r => cases jx with
       | ext n => rw [none_ext] at hj; omega
       | flat s => cases r <;> cases s <;> first | exact absurd rfl e | (simp only [regionAt, getRegion, mem, s1, s2, s3, s4, a1, a2, a4] at *; omega)
+  zero := by
+    obtain ⟨s1, s2, s3, s4, a1, a2, a3, a4⟩ := sizes
+    intro a ha ix i hi he
+    change i < (regionAt mem ix).data.size at hi
+    change (regionAt mem ix).vaddr.toNat + i = a at he
+    change (regionAt mem ix).data.get! i = 0
+    simp only [OwnAddr, lims] at ha
+    cases ix with
+    | ext n => rw [none_ext] at hi; omega
+    | flat r =>
+      cases r with
+      | stack =>
+        simp only [regionAt, getRegion, mem] at hi ⊢
+        rw [s2] at hi
+        show (bytes 4096).data[i]! = 0
+        rw [getElem!_pos _ i (by simpa [bytes] using hi)]
+        simp [bytes]
+      | rodata => simp only [regionAt, getRegion, mem, s1, a1] at *; omega
+      | heap => simp only [regionAt, getRegion, mem, s3] at *; omega
+      | input => simp only [regionAt, getRegion, mem, s4, a4] at *; omega
 
 /-- **The program does it too**: with 1,000 units it ends with 42 and 973 units left, whatever its calls would do. -/
 theorem sum_run (sys : SyscallHandler) : ∃ k z, (∀ f, runFuel prog sys (k + f) vm = .halt .ok z) ∧ z.getReg 0 = 42 ∧ z.cu.toUInt64 = 973 := by

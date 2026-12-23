@@ -48,6 +48,8 @@ structure KSt where
   /-- Address ranges where the program has stored and the graph has not. -/
   stale : List (Nat × Nat)
   bnds : List Bnd
+  /-- Address ranges of the stack and the heap that are still zero. -/
+  zero : List (Nat × Nat)
   /-- Variables so far. -/
   n : Nat
   deriving Repr, Inhabited
@@ -138,13 +140,20 @@ def stepAlu (ver : Version) (σ : KSt) (w32 imm : Bool) (op : AluOp) (d : Reg) (
       | _ => none
   | _, _ => none
 
-def stepLoad (σ : KSt) (w : MemWidth) (d : Reg) (a : Option Vl) (t : GTree) : Option (KSt × GTree) :=
+/-- A word that nothing has written yet. -/
+def KSt.blank (L : Lims) (σ : KSt) (a : Vl) (w : MemWidth) : Bool :=
+  match a with
+  | .k c => L.own c.toNat w.bytes.toNat && σ.zero.any fun s => decide (s.1 ≤ c.toNat ∧ c.toNat + w.bytes.toNat ≤ s.2)
+  | .v _ _ => false
+
+def stepLoad (L : Lims) (σ : KSt) (w : MemWidth) (d : Reg) (a : Option Vl) (t : GTree) : Option (KSt × GTree) :=
   match a with
   | none => none
   | some a =>
     match σ.find a w with
     | some x => some (σ.set d (some x), t)
     | none =>
+      if σ.blank L a w then some (σ.set d (some (.k 0)), t) else
       match t with
       | .op (.load w' a') t =>
         if w = w' ∧ a = a' ∧ σ.fresh a w.bytes.toNat = true then
@@ -164,8 +173,17 @@ def dropStore (L : Lims) (τ : KSt) (w : MemWidth) (a : Vl) (t : GTree) : Option
   | .k c => if L.own c.toNat w.bytes.toNat then some ({ τ with stale := (c.toNat, c.toNat + w.bytes.toNat) :: τ.stale }, t) else none
   | .v _ _ => none
 
+/-- What of the ranges is left without `[l, h)`. -/
+def cutRange (l h : Nat) (z : List (Nat × Nat)) : List (Nat × Nat) := z.flatMap fun s => [(s.1, min s.2 l), (max s.1 h, s.2)].filter fun s => decide (s.1 < s.2)
+
+/-- What is still zero after a store. -/
+def KSt.cutZero (σ : KSt) (w : MemWidth) (a : Vl) : List (Nat × Nat) :=
+  match σ.span a with
+  | some (l, h) => cutRange l (h + w.bytes.toNat) σ.zero
+  | none => []
+
 /-- What is known after a store. -/
-def KSt.put (σ : KSt) (w : MemWidth) (a x : Vl) : KSt := { σ with cells := stored a w x ++ (σ.kill a w).cells }
+def KSt.put (σ : KSt) (w : MemWidth) (a x : Vl) : KSt := { σ with cells := stored a w x ++ (σ.kill a w).cells, zero := σ.cutZero w a }
 
 def stepStore (L : Lims) (σ : KSt) (w : MemWidth) (a x : Option Vl) (t : GTree) : Option (KSt × GTree) :=
   match a, x with
@@ -184,6 +202,24 @@ def popFrame (σ : KSt) : Option (KSt × Nat) :=
   match σ.frames with
   | [] => none
   | f :: l => some ({ ((((σ.set 6 f.r6).set 7 f.r7).set 8 f.r8).set 9 f.r9).set 10 (some (.k f.r10)) with frames := l }, f.ret)
+
+/-- Variable `i` is worth `z`. -/
+def Vl.put (i : Nat) (z : UInt64) : Vl → Vl
+  | .k c => .k c
+  | .v j c => if j = i then .k (z + c) else .v j c
+
+def KFrame.put (i : Nat) (z : UInt64) (f : KFrame) : KFrame :=
+  { f with r6 := f.r6.map (.put i z), r7 := f.r7.map (.put i z), r8 := f.r8.map (.put i z), r9 := f.r9.map (.put i z) }
+
+def KSt.learn (σ : KSt) (i : Nat) (z : UInt64) : KSt :=
+  { σ with regs := σ.regs.map (·.map (.put i z)), frames := σ.frames.map (.put i z), units := σ.units.put i z,
+           cells := σ.cells.map fun c => ⟨c.a.put i z, c.w, c.x.put i z⟩, bnds := σ.bnds.map fun b => ⟨b.a.put i z, b.lo, b.hi⟩ }
+
+/-- What a branch says on the side where `a` equals the constant `b`. -/
+def KSt.equal (σ : KSt) (a b : Vl) : KSt :=
+  match a, b with
+  | .v i c, .k y => σ.learn i (y - c)
+  | _, _ => σ
 
 inductive Next where
   | one (σ : KSt) (t : GTree)
@@ -211,7 +247,7 @@ def kstep (P : VerifiedProgram) (L : Lims) (σ : KSt) (t : GTree) : Option Next 
         | _, _ => none
       else none
     | .lddw d c => if d.toNat < 10 then go (some (σ.set d (some (.k c)), t)) else none
-    | .ldx w d s off => if d.toNat < 10 then go (stepLoad σ w d ((σ.reg s).map (·.plus (offV off))) t) else none
+    | .ldx w d s off => if d.toNat < 10 then go (stepLoad L σ w d ((σ.reg s).map (·.plus (offV off))) t) else none
     | .stx w d s off => go (stepStore L σ w ((σ.reg d).map (·.plus (offV off))) (σ.reg s) t)
     | .stImm w d off imm => go (stepStore L σ w ((σ.reg d).map (·.plus (offV off))) (some (.k (sext32To64 imm))) t)
     | .ja off => some (.one (σ.next (jumpTargetPc σ.pc off)) t)
@@ -236,7 +272,8 @@ where
     | some (.k x), some (.k y) => some (.one (σ.next (if jccV w32 c x y then taken else nx)) t)
     | some a, some b =>
       match t with
-      | .br w32' c' a' b' yes no => if w32 = w32' ∧ c = c' ∧ a = a' ∧ b = b' then some (.two (σ.next taken) yes (σ.next nx) no) else none
+      | .br w32' c' a' b' yes no => if w32 = w32' ∧ c = c' ∧ a = a' ∧ b = b' then
+          some (.two ((if w32 = false ∧ c = .eq then σ.equal a b else σ).next taken) yes ((if w32 = false ∧ c = .ne then σ.equal a b else σ).next nx) no) else none
       | _ => none
     | _, _ => none
 
@@ -263,6 +300,7 @@ def entails (σ τ : KSt) (args : Array Vl) : Bool :=
   σ.units == τ.units.sub args &&
   τ.cells.all (fun c => σ.find (c.a.sub args) c.w == some (c.x.sub args)) &&
   σ.stale.all (fun s => τ.stale.any fun t => decide (t.1 ≤ s.1 ∧ s.2 ≤ t.2)) &&
+  τ.zero.all (fun s => σ.zero.any fun t => decide (t.1 ≤ s.1 ∧ s.2 ≤ t.2)) &&
   τ.bnds.all (fun b => match σ.span (b.a.sub args) with | some (l, h) => decide (b.lo.toNat ≤ l ∧ h ≤ b.hi.toNat) | none => false)
 
 /-- Follow the program from `σ` along the tree. The fuel counts instructions and checks. -/
@@ -302,12 +340,13 @@ structure KCert where
 def startRegs : Array (Option Vl) :=
   #[some (.k 0), some (.k 0x400000000), some (.v 0 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0x200001000)]
 
-def startSt (P : VerifiedProgram) : KSt :=
-  { pc := P.entryPc, regs := startRegs, frames := [], units := .v 1 0, cells := [], stale := [], bnds := [], n := 2 }
+def startSt (P : VerifiedProgram) (L : Lims) : KSt :=
+  { pc := P.entryPc, regs := startRegs, frames := [], units := .v 1 0, cells := [], stale := [], bnds := [], n := 2,
+    zero := [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)] }
 
 /-- **The check.** Node 0 is where the program starts. -/
 def certifyKind (P : VerifiedProgram) (L : Lims) (C : KCert) : Bool :=
-  !P.cfg.enableStackFrameGaps && C.states.all (KSt.wf L) && (match C.states[0]? with | some σ => entails (startSt P) σ #[.v 0 0, .v 1 0] | none => false) &&
+  !P.cfg.enableStackFrameGaps && C.states.all (KSt.wf L) && (match C.states[0]? with | some σ => entails (startSt P L) σ #[.v 0 0, .v 1 0] | none => false) &&
   (List.range C.states.size).all fun j => match C.states[j]? with | some σ => chk P L C.states C.fuel σ (C.graph.nodes.getD j .miss) | none => true
 
 end Trjitt.Decompile.Kind

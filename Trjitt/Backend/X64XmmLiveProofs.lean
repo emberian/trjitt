@@ -895,6 +895,50 @@ def SliceGuard : SliceKind → WindowGuardPlan → Bool → Prop
   | .guarded1 a, g, second => g = a ∧ second = false
   | .guarded2 a b, g, second => (g = a ∧ second = false) ∨ (g = b ∧ second = true)
 
+/-- Event `e` was recorded. -/
+def Logged (s : State) (e : Event) : Prop := ∃ i, i < s.events.size ∧ s.events[i]! = e
+
+theorem Logged.grow {s s' : State} {e : Event} (h : Logged s e) (hg : Grow s s') : Logged s' e := by
+  obtain ⟨i, h1, h2⟩ := h
+  exact ⟨i, Nat.lt_of_lt_of_le h1 hg.ev_size, by rw [hg.ev_get i h1]; exact h2⟩
+
+/-- **A slice whose checks may fail onto a replay is in the event log**: every slice with two checks, and one with a single check unless it probes for
+    one access that ends the slice and faults by itself. -/
+def HeadLogged (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (s : State) : Prop :=
+  match sl.kind with
+  | .plain => True
+  | .guarded1 g => ((hint s.hints sl.startPc.toNat).first.xmm != 0 || (sl.endPc != sl.startPc + 1 || !singletonHeadFits ir blk sl g)) = true →
+      Logged s ⟨sl.startPc.toNat, false⟩
+  | .guarded2 _ _ => Logged s ⟨sl.startPc.toNat, false⟩
+
+theorem HeadLogged.stable {ir : PackedIrProg} {blk : MachBlock} {sl : MachSlice} {lo hi : Nat} {s s' : State} (h : HeadLogged ir blk sl s)
+    (hs : Stable lo hi s s') (hpc : sl.startPc.toNat < lo ∨ hi ≤ sl.startPc.toNat) : HeadLogged ir blk sl s' := by
+  unfold HeadLogged at *
+  split at h
+  · trivial
+  · rw [(hs.uses _ hpc).1]; exact fun hr => (h hr).grow hs.grow
+  · exact h.grow hs.grow
+
+theorem logged_push (s : State) (k : Nat) : Logged (pushReplay s k) ⟨k, false⟩ :=
+  ⟨s.events.size, by unfold pushReplay; rw [Array.size_push]; exact Nat.lt_succ_self _, push_getElem!_eq _ _⟩
+
+theorem sliceHead_logged (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (s : State) : HeadLogged ir blk sl (sliceHead ir blk sl s) := by
+  unfold HeadLogged sliceHead
+  cases hk : sl.kind with
+  | plain => trivial
+  | guarded2 a b => exact logged_push _ _
+  | guarded1 g =>
+    dsimp only
+    generalize (if (g.writable && (request s sl.startPc.toNat g false).hints[sl.startPc.toNat]!.first.xmm == 0) = true then
+      { request s sl.startPc.toNat g false with
+        wins := (request s sl.startPc.toNat g false).wins.filter (·.pc == sl.startPc.toNat) } else request s sl.startPc.toNat g false) = s2
+    by_cases hc : (s2.hints[sl.startPc.toNat]!.first.xmm != 0 || (sl.endPc != sl.startPc + 1 || !singletonHeadFits ir blk sl g)) = true
+    · rw [ite_pos' hc]; exact fun _ => logged_push _ _
+    · rw [ite_neg' hc]
+      intro hr
+      rw [← getElem!_eq_hint] at hr
+      exact absurd hr hc
+
 /-- **One slice head.** -/
 theorem sliceHead_live {ir : PackedIrProg} (blk : MachBlock) (sl : MachSlice) {s : State}
     (h : Live ir sl.startPc.toNat sl.startPc.toNat sl.startPc.toNat s)
@@ -984,8 +1028,9 @@ theorem sliceStep_live {ir : PackedIrProg} (blk : MachBlock) (si : Nat)
       (sliceStep ir blk x si).1 ∧
     Stable (sliceOf blk si).startPc.toNat ((sliceOf blk si).startPc.toNat + 1) x.1
       (sliceStep ir blk x si).1 ∧
-    ∀ g second, SliceGuard (sliceOf blk si).kind g second →
-      HeadCert ir (sliceStep ir blk x si).1 (sliceOf blk si).startPc.toNat g second := by
+    (∀ g second, SliceGuard (sliceOf blk si).kind g second →
+      HeadCert ir (sliceStep ir blk x si).1 (sliceOf blk si).startPc.toNat g second) ∧
+    HeadLogged ir blk (sliceOf blk si) (sliceStep ir blk x si).1 := by
   obtain ⟨hL, hS, hC⟩ := sliceHead_live blk (sliceOf blk si) h hu hN hg2
   unfold sliceStep
   dsimp only
@@ -1009,8 +1054,8 @@ theorem sliceStep_live {ir : PackedIrProg} (blk : MachBlock) (si : Nat)
       Live ir (sliceOf blk si).endPc.toNat (sliceOf blk si).endPc.toNat
         (sliceOf blk si).endPc.toNat t ∧
       Stable (sliceOf blk si).startPc.toNat ((sliceOf blk si).startPc.toNat + 1) x.1 t ∧
-      ∀ g second, SliceGuard (sliceOf blk si).kind g second →
-        HeadCert ir t (sliceOf blk si).startPc.toNat g second := by
+      (∀ g second, SliceGuard (sliceOf blk si).kind g second →
+        HeadCert ir t (sliceOf blk si).startPc.toNat g second) ∧ HeadLogged ir blk (sliceOf blk si) t := by
     intro t ht hwt het hct
     have hsw' : SameWin (sliceHead ir blk (sliceOf blk si) x.1).hints t.hints := by
       rw [ht]; exact hsw
@@ -1027,7 +1072,8 @@ theorem sliceStep_live {ir : PackedIrProg} (blk : MachBlock) (si : Nat)
       rw [het, he] at hi ⊢; exact hL.evs i hi
     refine ⟨(hL.transport hsw' hmem hes (by rw [hct, hc]) heg hev (fun w m => ?_)).mono (by omega) (by omega),
       hS.trans (hst' _ _) (Nat.le_refl _) (Nat.le_refl _),
-      fun g second hsg => (hC g second hsg).stable (hst' _ _) (.inr (Nat.le_refl _)) (Nat.le_refl _)⟩
+      fun g second hsg => (hC g second hsg).stable (hst' _ _) (.inr (Nat.le_refl _)) (Nat.le_refl _),
+      (sliceHead_logged ir blk (sliceOf blk si) x.1).stable (hst' (sliceOf blk si).startPc.toNat (sliceOf blk si).startPc.toNat) (.inr (Nat.le_refl _))⟩
     have := hp w (hmem w m) (hL.guard w (hmem w m)).2 (hwt w m).2
     rw [hpc] at this
     exact this
@@ -1096,8 +1142,9 @@ theorem UsesFresh.after {F F' : Nat} {e : Event} {s s' : State} (h : UsesFresh F
 
 /-- Every consumer hint of the block's slice heads, when set, is a certificate. -/
 def BlockCerts (ir : PackedIrProg) (blk : MachBlock) (s : State) : Prop :=
-  ∀ si, si < max 1 blk.slices.size → ∀ g second, SliceGuard (sliceOf blk si).kind g second →
-    HeadCert ir s (sliceOf blk si).startPc.toNat g second
+  ∀ si, si < max 1 blk.slices.size →
+    (∀ g second, SliceGuard (sliceOf blk si).kind g second →
+      HeadCert ir s (sliceOf blk si).startPc.toNat g second) ∧ HeadLogged ir blk (sliceOf blk si) s
 
 /-- **One block.** -/
 theorem block_live {ir : PackedIrProg} (blk : MachBlock) (hok : BlockOk ir blk) {s : State}
@@ -1119,12 +1166,12 @@ theorem block_live {ir : PackedIrProg} (blk : MachBlock) (hok : BlockOk ir blk) 
       Stable blk.startPc.toNat (boundary blk i) s x.1 ∧
       UsesFresh (boundary blk i) x.1 ∧ blk.startPc.toNat ≤ boundary blk i ∧
       ∀ sj, sj < i → (sliceOf blk sj).startPc.toNat < boundary blk i ∧
-        ∀ g second, SliceGuard (sliceOf blk sj).kind g second →
-          HeadCert ir x.1 (sliceOf blk sj).startPc.toNat g second)
+        (∀ g second, SliceGuard (sliceOf blk sj).kind g second →
+          HeadCert ir x.1 (sliceOf blk sj).startPc.toNat g second) ∧ HeadLogged ir blk (sliceOf blk sj) x.1)
     (max 1 blk.slices.size) 0 (s, [], 13) ?_ ?_
   · simp only [Nat.zero_add, hbN] at key
     obtain ⟨k1, k2, k3, _, k5⟩ := key
-    exact ⟨k1, k2, k3, fun si hsi g second hsg => (k5 si hsi).2 g second hsg⟩
+    exact ⟨k1, k2, k3, fun si hsi => (k5 si hsi).2⟩
   · dsimp only
     rw [hb0]
     exact ⟨h, Stable.refl _ _ s, hu, Nat.le_refl _, fun sj hsj => absurd hsj (Nat.not_lt_zero _)⟩
@@ -1149,7 +1196,7 @@ theorem block_live {ir : PackedIrProg} (blk : MachBlock) (hok : BlockOk ir blk) 
     · subst hlast
       exact ⟨hlt, hC'⟩
     · obtain ⟨c1, c2⟩ := hC sj (by omega)
-      exact ⟨by omega, fun g second hsg => (c2 g second hsg).stable hS' (.inl c1) (Nat.le_of_lt c1)⟩
+      exact ⟨by omega, fun g second hsg => (c2.1 g second hsg).stable hS' (.inl c1) (Nat.le_of_lt c1), c2.2.stable hS' (.inl c1)⟩
 
 /-! ## 7. The whole plan -/
 
@@ -1302,9 +1349,9 @@ theorem plan_live (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)
       · subst hji
         rw [hns] at hskip
         exact Bool.noConfusion hskip
-      · exact fun si hsi g second hsg =>
-          fun hne => (hC j (by omega) hns si hsi g second hsg hne).grow
-            ⟨rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ _ h => h, Nat.le_refl _, fun _ _ => rfl⟩
+      · have hg : Grow x.1 { x.1 with wins := [] } := ⟨rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ _ h => h, Nat.le_refl _, fun _ _ => rfl⟩
+        refine fun si hsi => ⟨fun g second hsg => ?_, (hC j (by omega) hns si hsi).2⟩
+        exact fun hne => ((hC j (by omega) hns si hsi).1 g second hsg hne).grow hg
             ⟨fun _ m => absurd m List.not_mem_nil, fun _ _ h => .inl h⟩ (fun i h1 h2 => absurd h2 (Nat.not_lt_of_le h1)) (Nat.le_refl _)
     · have hE := enterState_live (getBlock i) hL hfr
       obtain ⟨hA, _, _⟩ := enterState_after x.1 x.2.1 (getBlock i)
@@ -1315,16 +1362,19 @@ theorem plan_live (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)
       by_cases hji : j = i
       · subst hji
         exact b4
-      · intro si hsi g second hsg
+      · intro si hsi
         have hjlt : j < i := by omega
         have okj := hok.block j (by omega)
         have h1 := okj.nonempty si hsi
         have h2 := okj.slice_le si hsi
         have h3 := hok.end_le_frontier hjlt (by omega : i ≤ n)
-        exact ((hC j hjlt hns si hsi g second hsg).after hA (fun h => by
+        have door : ¬ Before ⟨(getBlock i).startPc.toNat, true⟩ (sliceOf (getBlock j) si).startPc.toNat := fun h => by
           rcases h with h | ⟨h, -⟩
           · exact absurd h (Nat.not_lt_of_le (by show _ ≤ (getBlock i).startPc.toNat; omega))
-          · exact absurd h (Nat.ne_of_gt (by show _ < (getBlock i).startPc.toNat; omega)))).stable b2 (.inl (by omega)) (by omega)
+          · exact absurd h (Nat.ne_of_gt (by show _ < (getBlock i).startPc.toNat; omega))
+        obtain ⟨c1, c2⟩ := hC j hjlt hns si hsi
+        exact ⟨fun g second hsg => ((c1 g second hsg).after hA door).stable b2 (.inl (by omega)) (by omega),
+          (c2.stable (hA.stable _ _ door) (.inr (Nat.le_refl _))).stable b2 (.inl (by omega))⟩
 
 /-- **The two committed save slots of a hint of `plan` are different registers.** -/
 theorem plan_save_ne (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)
@@ -1345,8 +1395,40 @@ theorem plan_use_certificate (ir : PackedIrProg) (n : Nat) (getBlock : Nat → M
     (hsi : si < max 1 (getBlock i).slices.size) (g : WindowGuardPlan) (second : Bool)
     (hsg : SliceGuard (sliceOf (getBlock i) si).kind g second) :
     HeadCert ir (planState ir n getBlock edges) (sliceOf (getBlock i) si).startPc.toNat g second :=
-  (plan_live ir n getBlock edges hok).2 i hi hscan si hsi g second hsg
+  ((plan_live ir n getBlock edges hok).2 i hi hscan si hsi).1 g second hsg
 
+/-- **Every slice that may replay is in the log of the final plan.** -/
+theorem plan_logged (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock)
+    (edges : Array WindowEdges.Entry) (hok : PlanOk ir n getBlock) (i : Nat) (hi : i < n)
+    (hscan : planSkips ir n getBlock edges i (getBlock i) = false) (si : Nat)
+    (hsi : si < max 1 (getBlock i).slices.size) :
+    HeadLogged ir (getBlock i) (sliceOf (getBlock i) si) (planState ir n getBlock edges) :=
+  ((plan_live ir n getBlock edges hok).2 i hi hscan si hsi).2
+
+/-- **A replay between a pointer's save and its use clears the register.** -/
+theorem UseCert.replayed {ir : PackedIrProg} {s : State} {pc : Nat} {g : WindowGuardPlan} {u : Use} (h : UseCert ir s pc g u) :
+    ∃ pc0 g0, covers g0 g = true ∧ u.delta = g.minOff - g0.minOff ∧ pc0 < pc ∧ WinPath ir g0 pc0 pc ∧
+      (∀ k, k < s.hints.size → Logged s ⟨k, false⟩ → pc0 ≤ k → k < pc → HasBits (hint s.hints k).invalidate (1 <<< u.xmm.toUInt16)) ∧
+      ∀ k, k < s.hints.size → Logged s ⟨k, true⟩ → pc0 < k → k ≤ pc → HasBits (hint s.hints k).incoming (1 <<< u.xmm.toUInt16) := by
+  obtain ⟨pc0, g0, e0, e1, hcov, hd, -, -, -, hlt, hpath, -, -, -, hm, -, -, hb, ha⟩ := h
+  have at_ : ∀ e, e.pc < s.hints.size → Logged s e → ¬ Before e pc0 → Before e pc → Marked s.hints e (1 <<< u.xmm.toUInt16) := by
+    rintro e hk ⟨i, h1, rfl⟩ h2 h3
+    exact hm i (Nat.le_of_not_lt fun h => h2 (hb i h)) (Nat.lt_of_not_le fun h => ha i h h1 h3) hk
+  refine ⟨pc0, g0, hcov, hd, hlt, hpath, fun k hk hl h1 h2 => ?_, fun k hk hl h1 h2 => ?_⟩
+  · refine at_ _ hk hl (fun h => ?_) (.inl h2)
+    rcases h with h | ⟨-, h⟩
+    · exact absurd h (Nat.not_lt_of_le h1)
+    · cases h
+  · refine at_ _ hk hl (fun h => ?_) ?_
+    · rcases h with h | ⟨h, -⟩
+      · exact absurd h (Nat.not_lt_of_le (Nat.le_of_lt h1))
+      · exact absurd h (Nat.ne_of_gt h1)
+    · rcases Nat.lt_or_eq_of_le h2 with h | h
+      · exact .inl h
+      · exact .inr ⟨h, rfl⟩
+
+#trjitt_verify_axioms plan_logged
+#trjitt_verify_axioms UseCert.replayed
 #trjitt_verify_axioms block_live
 #trjitt_verify_axioms plan_live
 #trjitt_verify_axioms plan_save_ne

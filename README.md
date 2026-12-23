@@ -82,6 +82,7 @@ Every ratio names its baseline. Where another engine is faster, it is in the tab
 - **One warm block** (slot `482,653,434`, 557 transactions, one Zen 5 core at `4.000 GHz`). In Agave execution goes from `124.66 ms` to `67.91 ms` with `full` (`1.84×`), or to `82.09 ms` with `lazy`, which holds `9.38 MB` of code where Agave holds `236.49 MB`. In Firedancer `quick` takes the time in the VM from `100.00 ms` to `38.36 ms` (`2.61×`) and the block from `155.85 ms` to `93.79 ms` (`1.66×`).
 - **Block production** (20 synthetic blocks of 48 M compute units, 1,000 transactions each that do not conflict). On 8 workers Firedancer goes from `69,279` to `177,493` transactions per second with `quick` (`2.56×`), Agave from `79,148` to `153,937` with `full` (`1.94×`). [Report](docs/validator-prod-bench.md).
 - **27 mainnet slots in a row, compiling on arrival**, one core. With `lazy` no slot takes 400 ms, and the process holds `617.7 MiB` against Agave's `1,323.0 MiB`. The lowest total in that run belongs to `lean-svm-jit`'s lazy mode (`1,339 ms`, against `2,219 ms` for `trjitt lazy` and `2,664 ms` for Agave). The eager presets compile too slowly to be used cold on one core.
+- **Cold catch-up.** Over 16 slots with an empty cache the stock engines were faster than every preset: compiling cost more than it saved. [Report](docs/mainnet-full-validator-bench.md).
 - **Deploying a program and running it once** (`jupiter_v6.so`, 2.89 MB, LiteSVM `0.18.3`): `6.50 ms` with `lazy`, `9.99 ms` in stock Agave.
 
 ### The virtual machine alone

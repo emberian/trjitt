@@ -97,6 +97,34 @@ def canon (t : FissionTape) : List FissionOp → Array Atom → TM (Array Atom)
   | [], vals => pure vals
   | o :: l, vals => do canon t l (vals.push (← canonOp t vals vals.size o))
 
+/-- `canon` as a loop (`runLoop`). -/
+def canonLoop (t : FissionTape) : List FissionOp → Array Atom → Tab → Except String (Array Atom × Tab)
+  | [], vals, tab => .ok (vals, tab)
+  | o :: l, vals, tab =>
+    match (canonOp t vals vals.size o).run tab with
+    | .error e => .error e
+    | .ok (x, tab) => canonLoop t l (vals.push x) tab
+
+theorem canonLoop_eq (t : FissionTape) : ∀ (l : List FissionOp) (vals : Array Atom) (tab : Tab), canonLoop t l vals tab = (canon t l vals).run tab
+  | [], _, _ => rfl
+  | o :: l, vals, tab => by
+    unfold canonLoop canon
+    rw [TM.run_bind]
+    cases (canonOp t vals vals.size o).run tab with
+    | error e => rfl
+    | ok r => exact canonLoop_eq t l _ _
+
+def canonTM (t : FissionTape) (l : List FissionOp) (vals : Array Atom) : TM (Array Atom) :=
+  ⟨canonLoop t l vals, fun h => (canon t l vals).mono (by rw [← canonLoop_eq]; exact h)⟩
+
+@[csimp] theorem canon_eq_loop : @canon = @canonTM := by
+  funext t l vals
+  cases h : canon t l vals with
+  | mk r m =>
+    have : r = canonLoop t l vals := by funext tab; rw [canonLoop_eq, h]
+    subst this
+    rfl
+
 /-- What the guards say. -/
 def factsOf (t : Tab) (vals : Array Atom) : List FissionOp → Facts → Facts
   | [], f => f

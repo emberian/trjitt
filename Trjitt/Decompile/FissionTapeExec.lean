@@ -1352,18 +1352,25 @@ def sysFind (F : FEnv) (τ : XSt) : TM XSt := do
   let e ← pin F d.2 5
   findAt F e.2 a.1 b.1 c.1 d.1 e.1
 
-def createAt (F : FEnv) (τ : XSt) (sp n pp out : UInt64) : TM XSt := do
-  ensure (n ≤ 16) "too many seeds"
-  let D ← knownDescs F τ sp n
-  let sd ← knownSeeds F τ ⟨D.toArray⟩ n.toNat 0 ByteArray.empty
-  let pid ← knownSlice F τ pp 32
-  let h := addressHash sd ⟨pid.toArray⟩
+/-- A hash that is a point of the curve, and so no address. -/
+def onCurve32 (h : ByteArray) : Bool := h.size = 32 && ed25519OnCurve h
+
+/-- The derived address `h` goes to `out`, if it is one. -/
+def createTo (F : FEnv) (τ : XSt) (h : ByteArray) (out : UInt64) : TM XSt :=
+  if onCurve32 h = true then pure ((τ.charged pdaUnits.toNat).put 0 (.k 1)) else do
   let some (r, o) := Sym.writeRegion F.cx out 32 | fail "address destination"
   ensure (h.size = 32 ∧ ed25519OnCurve h = false) "no address"
   let τ ← ofExcept (writeCells F (.flat r o) 0 ((List.range 32).map fun j => .k (h.get! j)) (τ.charged pdaUnits.toNat))
   return τ.put 0 (.k 0)
 
-/-- `sol_create_program_address` that gives one. -/
+def createAt (F : FEnv) (τ : XSt) (sp n pp out : UInt64) : TM XSt := do
+  ensure (n ≤ 16) "too many seeds"
+  let D ← knownDescs F τ sp n
+  let sd ← knownSeeds F τ ⟨D.toArray⟩ n.toNat 0 ByteArray.empty
+  let pid ← knownSlice F τ pp 32
+  createTo F τ (addressHash sd ⟨pid.toArray⟩) out
+
+/-- `sol_create_program_address`: the address, or 1 where the hash is a point of the curve. -/
 def sysCreate (F : FEnv) (τ : XSt) : TM XSt := do
   let a ← pin F τ 1
   let b ← pin F a.2 2
@@ -1546,6 +1553,41 @@ def run (F : FEnv) : Nat → XSt → TM XSt
     match ← step F τ with
     | .done τ => return τ
     | .go τ => run F n τ
+
+theorem TM.run_bind {α β : Type} (x : TM α) (f : α → TM β) (t : Tab) :
+    (x >>= f).run t = match x.run t with | .ok (a, t') => (f a).run t' | .error e => .error e := rfl
+
+/-- `run` as a loop: a path has up to a million instructions, and a tile of a validator 8 MB of stack. -/
+def runLoop (F : FEnv) : Nat → XSt → Tab → Except String (XSt × Tab)
+  | 0, _, _ => .error "step limit"
+  | n + 1, τ, t =>
+    match (step F τ).run t with
+    | .error e => .error e
+    | .ok (.done τ, t) => .ok (τ, t)
+    | .ok (.go τ, t) => runLoop F n τ t
+
+theorem runLoop_eq (F : FEnv) : ∀ (n : Nat) (τ : XSt) (t : Tab), runLoop F n τ t = (run F n τ).run t
+  | 0, _, _ => rfl
+  | n + 1, τ, t => by
+    unfold runLoop run
+    rw [TM.run_bind]
+    cases (step F τ).run t with
+    | error e => rfl
+    | ok r =>
+      obtain ⟨a, t'⟩ := r
+      cases a with
+      | done τ => rfl
+      | go τ => exact runLoop_eq F n τ t'
+
+def runTM (F : FEnv) (n : Nat) (τ : XSt) : TM XSt := ⟨runLoop F n τ, fun h => (run F n τ).mono (by rw [← runLoop_eq]; exact h)⟩
+
+@[csimp] theorem run_eq_loop : @run = @runTM := by
+  funext F n τ
+  cases h : run F n τ with
+  | mk r m =>
+    have : r = runLoop F n τ := by funext t; rw [runLoop_eq, h]
+    subst this
+    rfl
 
 /-! ## The instruction it runs in -/
 

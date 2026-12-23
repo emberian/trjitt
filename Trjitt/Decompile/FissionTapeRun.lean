@@ -68,6 +68,13 @@ theorem written_keeps {τ1 : XSt} (h : Keeps τ τ1) {p : Place} {i : Nat} {cs :
 
 theorem ret_keeps {τ1 : XSt} (h : Keeps τ τ1) (r : Option (List Cell)) (p : ByteArray) : Keeps τ { τ1 with ret := r, retPid := p } := ⟨h.used, h.hops, h.calls⟩
 
+theorem createTo_keeps (τ : XSt) (h : ByteArray) (out : UInt64) : Spec E (createTo F τ h out) fun τ' => Keeps τ τ' := by
+  unfold createTo
+  refine Spec.ite (fun _ => Spec.pure ((charged_keeps _).trans (put_keeps _ _))) fun _ => ?_
+  split
+  · exact Spec.guard fun _ => written_keeps (charged_keeps _)
+  · exact Spec.fail
+
 theorem sysCall_keeps (k : UInt32) : Spec E (sysCall F τ k) fun τ' => Keeps τ τ' := by
   have copy : ∀ far, Spec E (sysCopy F far τ) fun τ' => Keeps τ τ' := fun far => by
     unfold sysCopy
@@ -141,10 +148,8 @@ theorem sysCall_keeps (k : UInt32) : Spec E (sysCall F τ k) fun τ' => Keeps τ
       Spec.bind (pin_keeps 4) fun q4 h4 => ?_
     have hk := ((h1.trans h2).trans h3).trans h4
     unfold createAt
-    refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => ?_
-    split
-    · exact Spec.guard fun _ => written_keeps (hk.trans (charged_keeps _))
-    · exact Spec.fail
+    exact Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ =>
+      (createTo_keeps _ _ _).mono fun _ h => hk.trans h
   · unfold sysRent
     refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.guard fun _ => ?_
     split

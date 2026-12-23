@@ -220,6 +220,21 @@ theorem create_ok {sv : SysvarTable} {cfg : AgaveConfig} (hok : Sym.SysOkOn sysK
   rw [h4] at this
   exact (this h5).2 h6 h7
 
+/-- ... where it is a point of the curve, and no address. -/
+theorem create_no {sv : SysvarTable} {cfg : AgaveConfig} (hok : Sym.SysOkOn sysKeys cfg sv 1 {} sys) {t : VmState} (h1 : Contract.Clean t)
+    {u : Nat} (hu : pdaUnits.toNat = u) (h0 : (u : Int) ≤ t.cu.toInt) (h2 : Sym.DescsOk cfg t) {sd pid : ByteArray} (h3 : pdaRead cfg t 16 = some (sd, pid)) {h : ByteArray}
+    (h4 : addressHash sd pid = h) (h5 : h.size = 32) (h6 : ed25519OnCurve h = true) :
+    ∃ t', sys SYS_SOL_CREATE_PROGRAM_ADDRESS t = .cont t' ∧ Sym.SvRes cfg t t' u (t.getReg 4) ByteArray.empty 1 ∧
+      Contract.Within (Contract.writes cfg t (t.getReg 4) 0) t t' := by
+  subst hu
+  have e1 : ∀ x, ({} : Crypto).sha256 x = sha256 x := fun _ => by with_reducible rfl
+  have e2 : ∀ x, ({} : Crypto).onCurve x = ed25519OnCurve x := fun _ => by with_reducible rfl
+  have := hok.create (by decide) t h1 h0 h2 sd pid h3
+  simp only [e1, e2] at this
+  unfold addressHash at h4
+  rw [h4] at this
+  exact (this h5).1 h6
+
 theorem findAt_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {τ5 : XSt} (h : Sim F E c0 τ5 s) (hch : charge E τ5 = charge E τ) {sp : UInt64} {n : UInt64} {pp : UInt64} {out : UInt64} {bp : UInt64}
     (hr1 : s.getReg 1 = sp) (hr2 : s.getReg 2 = n) (hr3 : s.getReg 3 = pp) (hr4 : s.getReg 4 = out) (hr5 : s.getReg 5 = bp) (hi : At F s (.callSyscall SYS_SOL_TRY_FIND_PROGRAM_ADDRESS)) :
     Spec E (findAt F τ5 sp n pp out bp) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
@@ -306,20 +321,45 @@ theorem sysFind_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h
     Spec.bind (pin_spec hX hc.2.1 4) fun d hd => Spec.bind (pin_spec hX hd.2.1 5) fun e he => ?_
   exact findAt_spec hX hF hS he.2.1 (by rw [he.2.2.1, hd.2.2.1, hc.2.2.1, hb.2.2.1, ha.2.2.1]) ha.1 hb.1 hc.1 hd.1 he.1 hi
 
-theorem createAt_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {τ4 : XSt} (h : Sim F E c0 τ4 s) (hch : charge E τ4 = charge E τ) {sp : UInt64} {n : UInt64} {pp : UInt64} {out : UInt64}
-    (hr1 : s.getReg 1 = sp) (hr2 : s.getReg 2 = n) (hr3 : s.getReg 3 = pp) (hr4 : s.getReg 4 = out) (hi : At F s (.callSyscall SYS_SOL_CREATE_PROGRAM_ADDRESS)) :
-    Spec E (createAt F τ4 sp n pp out) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
+theorem onCurve32_spec {h : ByteArray} (hc : onCurve32 h = true) : h.size = 32 ∧ ed25519OnCurve h = true := by
+  unfold onCurve32 at hc
+  rw [Bool.and_eq_true, decide_eq_true_eq] at hc
+  exact hc
+
+theorem createTo_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {τ4 : XSt} (h : Sim F E c0 τ4 s) (hch : charge E τ4 = charge E τ) {sp n pp out : UInt64}
+    (hr1 : s.getReg 1 = sp) (hr2 : s.getReg 2 = n) (hr3 : s.getReg 3 = pp) (hr4 : s.getReg 4 = out) (hi : At F s (.callSyscall SYS_SOL_CREATE_PROGRAM_ADDRESS))
+    (hn : n ≤ 16) (hal : n * 16 ≠ 0 → ∃ off, fixedHostOffset F.P.p.cfg s.mem sp (n * 16) = some off ∧ off % 8 = 0) {buf : ByteArray} {o0 : Nat}
+    (hres : resolveReadSlice F.P.p.cfg s.mem sp (n * 16) = some (buf, o0)) {sd : ByteArray} (hsd : pdaSeedBytes F.P.p.cfg s.mem buf o0 n.toNat 0 ByteArray.empty = some sd)
+    {pid : List UInt8} (hpid : readGuestSlice F.P.p.cfg s.mem pp 32 = some ⟨pid.toArray⟩) {hh : ByteArray} (hhh : addressHash sd ⟨pid.toArray⟩ = hh) :
+    Spec E (createTo F τ4 hh out) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
   obtain ⟨sv, hok, -⟩ := hS.ok
   have h4 := h
-  unfold createAt
+  unfold createTo
   generalize hu : pdaUnits.toNat = u
-  refine Spec.guard fun hn => ?_
-  refine Spec.bind (knownDescs_spec hX hF h4 sp n) fun D hD => ?_
-  obtain ⟨hal, buf, o0, hres, hDb⟩ := hD
-  rw [desc_len (UInt64.le_trans hn (by decide))] at hDb
-  refine Spec.bind (knownSeeds_spec hX hF h4 hDb n.toNat 0 _ (by omega)) fun sd hsd => ?_
-  refine Spec.bind (knownSlice_spec hX hF h4 pp 32) fun pid hpid => ?_
-  generalize hhh : addressHash sd ⟨pid.toArray⟩ = hh
+  cases hcv : onCurve32 hh with
+  | true =>
+    rw [if_pos rfl]
+    have hno := onCurve32_spec hcv
+    refine Spec.pure fun hch => ?_
+    have hch : ((charge E τ4 + 1 + u : Nat) : Int) ≤ c0 := by rw [← charge_sys (cost := u) (same_refl _)]; exact hch
+    obtain ⟨hpos, hroom, hclean⟩ := room h4 hch
+    have e1 : (Contract.args s).getReg 1 = sp := hr1
+    have e2 : (Contract.args s).getReg 2 = n := hr2
+    have e3 : (Contract.args s).getReg 3 = pp := hr3
+    obtain ⟨t', hcall, ⟨heq, hcu, -⟩, hw⟩ := create_no hok (t := Contract.args s) hclean hu hroom
+      (fun g => by rw [e1, e2]; rw [e2] at g; exact hal (desc_ne (UInt64.le_trans hn (by decide)) g))
+      (pdaRead_of e2 hn (by rw [e1]; exact hres) hsd (by rw [e3]; exact hpid)) hhh hno.1 hno.2
+    have hb : bytesOf t'.mem = bytesOf s.mem := by
+      funext r j
+      by_cases hr : r = .rodata
+      · subst hr; simp only [bytesOf, rgnData, hw.rodata]; rfl
+      · exact Sym.within_frame (dr := .stack) (dO := 0) hw (fun hn => absurd rfl hn) (by decide) hr j (.inl rfl)
+    have hce : charge E ((τ4.charged u).put 0 (.k 1)) = charge E τ4 + 1 + u := charge_sys (same_refl _)
+    refine Goes.call hi hpos hcall ?_ (by rw [hce]; omega)
+    exact sys_simR h4 (by omega) (by rw [heq]) hcu (Shaped.within (t := Contract.args s) h.shape hw) (same_refl _) (by rw [hb]; exact memRel_charged h4)
+      (rt := τ4.ret) (rp := τ4.retPid) (by rw [heq]; exact fun cs hc => (RetIs.same (τ := τ4.charged u) h4.ret (same_refl _)) cs hc)
+  | false =>
+  rw [if_neg Bool.false_ne_true]
   split
   · rename_i r o hreg
     refine Spec.guard fun hov => ?_
@@ -339,7 +379,7 @@ theorem createAt_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {
     have e4 : (Contract.args s).getReg 4 = out := hr4
     obtain ⟨t', hcall, ⟨heq, hcu, hset⟩, hw⟩ := create_ok hok (t := Contract.args s) hclean hu hroom
       (fun g => by rw [e1, e2]; rw [e2] at g; exact hal (desc_ne (UInt64.le_trans hn (by decide)) g))
-      (pdaRead_of e2 hn (by rw [e1]; exact hres) hsd (by rw [e3]; exact hpid.2)) hhh hsz hcv
+      (pdaRead_of e2 hn (by rw [e1]; exact hres) hsd (by rw [e3]; exact hpid)) hhh hsz hcv
       (by rw [e4]; exact ⟨_, _, hloc, hwr⟩)
     obtain ⟨rid, off, hloc', hbytes⟩ := hset (by rw [hsz]; decide)
     rw [hsz] at hloc' hbytes
@@ -352,6 +392,18 @@ theorem createAt_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {
       exact this)
     exact Goes.call hi hpos hcall (sys_sim h4 (by omega) heq hcu (Shaped.within (t := Contract.args s) h.shape hw) sr m1) (by rw [charge_sys sr]; omega)
   · exact Spec.fail
+
+theorem createAt_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {τ4 : XSt} (h : Sim F E c0 τ4 s) (hch : charge E τ4 = charge E τ) {sp : UInt64} {n : UInt64} {pp : UInt64} {out : UInt64}
+    (hr1 : s.getReg 1 = sp) (hr2 : s.getReg 2 = n) (hr3 : s.getReg 3 = pp) (hr4 : s.getReg 4 = out) (hi : At F s (.callSyscall SYS_SOL_CREATE_PROGRAM_ADDRESS)) :
+    Spec E (createAt F τ4 sp n pp out) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
+  have h4 := h
+  unfold createAt
+  refine Spec.guard fun hn => ?_
+  refine Spec.bind (knownDescs_spec hX hF h4 sp n) fun D hD => ?_
+  obtain ⟨hal, buf, o0, hres, hDb⟩ := hD
+  rw [desc_len (UInt64.le_trans hn (by decide))] at hDb
+  refine Spec.bind (knownSeeds_spec hX hF h4 hDb n.toNat 0 _ (by omega)) fun sd hsd => ?_
+  exact Spec.bind (knownSlice_spec hX hF h4 pp 32) fun pid hpid => createTo_spec hX hF hS h hch hr1 hr2 hr3 hr4 hi hn hal hres hsd hpid.2 rfl
 
 theorem sysCreate_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s)
     (hi : At F s (.callSyscall SYS_SOL_CREATE_PROGRAM_ADDRESS)) :

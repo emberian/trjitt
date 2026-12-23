@@ -279,7 +279,9 @@ A graph consists of nodes. Each has parameters and a tree of operations on value
 
 [`KindWitness.lean`](../Trjitt/Decompile/KindWitness.lean) has a program with a loop whose graph is accepted by evaluation in the kernel, and graphs that are refused: one with wrong units, one with the sides of a branch exchanged, one that adds a word twice, one that leaves out an account's store, and one that does not check an address.
 
-Calls into other programs end a graph. What builds graphs and writes their code is a prototype outside this repository, and no host runs them yet. So there is no measurement to report here.
+**Making them.** [`KindTrace`](../Trjitt/Decompile/KindTrace.lean) runs a program on the reference machine and notes which ways it took, [`KindBuild`](../Trjitt/Decompile/KindBuild.lean) makes the graph and its certificate from that, and [`KindLower`](../Trjitt/Decompile/KindLower.lean) writes the graph as sBPF, with registers, spill words, journal and system calls. Nothing in the three is trusted.
+
+Calls into other programs end a graph, and no host runs graphs yet. So there is no measurement to report here.
 
 ## Partial evaluation for a slot
 
@@ -329,4 +331,4 @@ FISSION_INTRINSICS=1 FISSION_THREADS=8 ./pool_fission_conformance ELF_DIR SELL.b
 - A fee payer that cannot pay and builtin instructions other than System transfer and account creation on symbolic operands have no recording.
 - The code generator for whole-transaction traces is x86-64 only, and it is C.
 - The simulation engine does not check rent exemption at the end of a transaction; neither does this unless `keep_rent_exempt` is set.
-- Merged trace graphs have no builder and no host here.
+- No host runs merged trace graphs, and they do not cross calls between programs.

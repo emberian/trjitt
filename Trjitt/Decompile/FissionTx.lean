@@ -362,6 +362,13 @@ def system (uses : List Use) (d : Nat → UInt8) (n : Nat) (M : Mem) : Option Me
   | 8 => do guard (12 ≤ n ∧ u.signer ∧ u.writable); allocate M u.t (w 4)
   | _ => none
 
+/-- A transfer of more than there is, which the System program refuses with the error 1 (`ResultWithNegativeLamports`). -/
+def overdrawn (uses : List Use) (d : Nat → UInt8) (n : Nat) (M : Mem) : Bool :=
+  match uses[0]?, uses[1]? with
+  | some u, some v => 12 ≤ n ∧ (readM d 0 .b4).toNat = 2 ∧ u.signer ∧ u.writable ∧ v.writable ∧ lenOf M u.t = 0 ∧ systemOwned M u.t ∧
+      lamOf M u.t < readM d 4 .b8
+  | _, _ => false
+
 /-! ## Running -/
 
 /-- The first of the accounts with the address `b`. The addresses of a transaction differ. -/
@@ -436,7 +443,10 @@ def runProgram (T : Shape) (K : Mem) (Ps : Array Prog) (base : Handlers) (fuel :
   | none =>
     if cu < 150 then none
     else if (T.acct pid).key = some BUDGET then some (.ok M (cu - 150) (.empty, .empty))
-    else if (T.acct pid).key = some SYSTEM then (system uses d n M).map fun M => .ok M (cu - 150) (.empty, .empty)
+    else if (T.acct pid).key = some SYSTEM then
+      match system uses d n M with
+      | some M => some (.ok M (cu - 150) (.empty, .empty))
+      | none => if overdrawn uses d n M then some (.err 1 (cu - 150)) else none
     else none
   | some i =>
     match Ps[i]?, left with

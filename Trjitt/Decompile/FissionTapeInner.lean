@@ -135,6 +135,24 @@ def newData (X : XEnv) (lim : Nat → Nat) (τ : XSt) (t : Nat) (n : UInt64) : T
   let τ ← setAcct X τ (t * 2 ^ 24 + 8) (List.replicate n.toNat (.k 0))
   setAcct X τ (metaAt t + 32) ((List.range 8).map fun i => .k (byteOf n i))
 
+/-- `overdrawn`, where the facts say so. -/
+def overdrawnX (X : XEnv) (τ : XSt) (uses : List Use) (ds : List Cell) : TM Bool :=
+  match uses[0]?, uses[1]? with
+  | some u, some v =>
+    if 12 ≤ ds.length ∧ u.signer ∧ u.writable ∧ v.writable then do
+      let op ← knownAt X ds 0 4
+      if op = 2 then
+        let la ← lamAtom X τ u.t
+        let c ← bin .leu (← wordAt X ds 4 8) la
+        let t ← table
+        if X.facts.decide t c = some false then do
+          isPlain X τ u.t
+          return true
+        else return false
+      else return false
+    else pure false
+  | _, _ => pure false
+
 /-- `system` on symbolic data `ds`. -/
 def systemX (X : XEnv) (lim : Nat → Nat) (τ : XSt) (uses : List Use) (ds : List Cell) : TM XSt := do
   let some u := uses[0]? | fail "accounts"
@@ -251,7 +269,9 @@ def program (X : XEnv) (fuel : Nat) : Nat → Option (Lay → Frame) → Runner
     match (X.T.acct pid).prog with
     | none =>
       if (X.T.acct pid).key = some BUDGET then pure (0, budgetX τ)
-      else if (X.T.acct pid).key = some SYSTEM then do return (0, ← systemX X lim (budgetX τ) uses ds)
+      else if (X.T.acct pid).key = some SYSTEM then do
+        if ← overdrawnX X (budgetX τ) uses ds then return (1, budgetX τ)
+        return (0, ← systemX X lim (budgetX τ) uses ds)
       else fail "a builtin that is not modelled"
     | some i =>
       match X.Ps[i]?, left with

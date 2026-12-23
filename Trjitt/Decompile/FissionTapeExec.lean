@@ -947,6 +947,11 @@ def absBr (d pc : Nat) (A : Abs) (w32 : Bool) (c : JmpCond) (a b : AV) (off : In
     some [(d, if (if w32 then evalJcc32 c x y else evalJcc64 c x y) then jumpTargetPc pc off else pc + 1, A)]
   | _, _ => some [(d, jumpTargetPc pc off, A), (d, pc + 1, A)]
 
+/-- The callee's 65,536 own bytes are all on the stack: what is one of its places is one of the machine's. -/
+def roomOk (C : CalleeEnv) : Bool :=
+  C.F.f.stack ≤ 2 ^ 30 && C.own + 65536 ≤ C.F.f.stack && C.spec.ownLo.toNat = stackVa C.F.P.p.cfg C.own &&
+    (C.F.P.p.cfg.enableStackFrameGaps = false || (0 < C.F.P.p.cfg.stackFrameSize && C.own % C.F.P.p.cfg.stackFrameSize = 0))
+
 def absSt (C : CalleeEnv) (d pc : Nat) (A : Abs) (w : MemWidth) (r : Reg) (off : Int16) (v : AV) : Option (List Stand) :=
   match A.reg r with
   | .const b =>
@@ -955,7 +960,9 @@ def absSt (C : CalleeEnv) (d pc : Nat) (A : Abs) (w : MemWidth) (r : Reg) (off :
     | none => none
     | some none => some []
     | some (some A') => some [(d, pc + 1, A')]
-  | _ => none
+  -- anywhere among its places: nothing is known of what it has stored any more
+  | .defd => if v = .undef ∨ roomOk C = false then none else some [(d, pc + 1, { A with c := [] })]
+  | .undef => none
 
 /-- What is known where a call in the callee starts, which returns to `pc`. -/
 def Abs.enter (A : Abs) (f : UInt64) (pc : Nat) : Abs :=

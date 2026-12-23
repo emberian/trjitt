@@ -2577,6 +2577,7 @@ static void fx_hook_builtin(void *user, const TrjittSimFrameInfo *fi, int done, 
     if (fi->ix_len < 4U || fi->n_accts < 1U) return;
     uint32_t op; memcpy(&op, fi->ix_data, 4U);
     FxLam *l0 = &F->pre[0], *l1 = &F->pre[1];
+    if (!ok && op == 2U) S->cert.r0 = 1ULL;         /* what a transfer of more than there is gives; the checker sees to it that it is one */
     if (op == 3U || op == 4U || (op >= 9U && op <= 11U)) {
         /* addresses hashed from seeds, a nonce account rewritten: not modelled */
         for (uint32_t i = 0U; i < fi->n_accts; i++) {
@@ -2935,6 +2936,12 @@ typedef struct FxReplay {
 
 static __thread FxReplay *fx_replay_tls;
 
+/* `[va, va + w)` starts in the gap between two frames, or leaves its frame: the machine faults there. */
+static inline int fx_leaves_frame(const TrjittSimdProgram *p, uint64_t va, uint32_t w) {
+    const uint64_t o = va - FX_MM_STACK;
+    return ((o / p->stack_frame_size) & 1ULL) || o % p->stack_frame_size + w > p->stack_frame_size;
+}
+
 int fx_call_replay(const FxCall *k, const uint64_t reg[5], const uint64_t *in, uint64_t *r0, uint64_t *out) {
     FxReplay *R = fx_replay_tls;
     if (!R) {
@@ -3035,7 +3042,7 @@ int fx_call_replay(const FxCall *k, const uint64_t reg[5], const uint64_t *in, u
                 if (va >= k->own_lo && va < FX_MM_HEAP) {
                     const uint64_t o = va - k->own_lo;
                     if (o + w > FX_REPLAY_BYTES) return -1;
-                    if (prog->enable_stack_frame_gaps && (((va - FX_MM_STACK) / prog->stack_frame_size) & 1ULL)) return -1;
+                    if (prog->enable_stack_frame_gaps && fx_leaves_frame(prog, va, w)) return -1;
                     for (uint32_t b = 0U; b < w; b++) if (R->gen[o + b] != gen) return -1;
                     memcpy(&v, R->mem + o, w);
                 } else if (va >= FX_MM_STACK) {
@@ -3064,7 +3071,7 @@ int fx_call_replay(const FxCall *k, const uint64_t reg[5], const uint64_t *in, u
                 if (va >= k->own_lo && va < FX_MM_HEAP) {
                     const uint64_t o = va - k->own_lo;
                     if (o + w > FX_REPLAY_BYTES) return -1;
-                    if (prog->enable_stack_frame_gaps && (((va - FX_MM_STACK) / prog->stack_frame_size) & 1ULL)) return -1;
+                    if (prog->enable_stack_frame_gaps && fx_leaves_frame(prog, va, w)) return -1;
                     memcpy(R->mem + o, &v, w);
                     for (uint32_t b = 0U; b < w; b++) R->gen[o + b] = gen;
                 } else {

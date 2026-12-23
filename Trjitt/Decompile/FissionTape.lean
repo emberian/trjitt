@@ -216,12 +216,13 @@ def RSt.set (s : RSt) (r : Reg) (v : UInt64) : RSt := { s with regs := s.regs.se
 
 def offU (off : Int16) : UInt64 := Int64.toUInt64 (Int64.ofInt off.toInt)
 
-/-- `[va, va + w)` lies in one of the callee's own frames. -/
+/-- `[va, va + w)` lies in one of the callee's own frames. One that starts in a frame and leaves it is no place. -/
 def ownPlace (P : Prog) (c : CallSpec) (va : UInt64) (w : MemWidth) : Option Bool :=
   if c.ownLo ≤ va ∧ va < 0x300000000 then
     if (va - c.ownLo).toNat + w.bytes.toNat ≤ 65536 ∧
         (P.p.cfg.enableStackFrameGaps = false ∨
-          ((va.toNat - 0x200000000) / P.p.cfg.stackFrameSize % 2 = 0)) then some true
+          ((va.toNat - 0x200000000) / P.p.cfg.stackFrameSize % 2 = 0 ∧
+            (va.toNat - 0x200000000) % P.p.cfg.stackFrameSize + w.bytes.toNat ≤ P.p.cfg.stackFrameSize)) then some true
     else none
   else some false
 

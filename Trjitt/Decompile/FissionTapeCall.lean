@@ -719,6 +719,59 @@ theorem CRel.load (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va :
           rfl
         · cases hv
 
+theorem roomOk_spec (h : roomOk C = true) : C.F.f.stack ≤ 2 ^ 30 ∧ C.own + 65536 ≤ C.F.f.stack ∧ C.spec.ownLo.toNat = stackVa C.F.P.p.cfg C.own ∧
+    (C.F.P.p.cfg.enableStackFrameGaps = false ∨ (0 < C.F.P.p.cfg.stackFrameSize ∧ C.own % C.F.P.p.cfg.stackFrameSize = 0)) := by
+  unfold roomOk at h
+  simpa [and_assoc] using h
+
+/-- With room for them on the stack, all the callee's own places are found by the machine. -/
+theorem ownAt_any (hF : FOk C.F) (hr : roomOk C = true) {va : UInt64} {w : MemWidth} (hp : ownPlace C.F.P C.spec va w = some true) :
+    (ownAt C va w).isSome = true ∧ va.toNat + 8 ≤ 0x300000000 := by
+  obtain ⟨r1, r2, r3, r4⟩ := roomOk_spec hr
+  have hw := width_pos w
+  unfold ownPlace at hp
+  split at hp
+  · rename_i hc
+    obtain ⟨c1, -⟩ := hc
+    split at hp
+    · rename_i hc
+      obtain ⟨c2, c3⟩ := hc
+      rw [UInt64.toNat_sub_of_le _ _ c1] at c2
+      have c1 := UInt64.le_iff_toNat_le.mp c1
+      unfold stackVa at r3
+      by_cases hg : C.F.P.p.cfg.enableStackFrameGaps = true
+      · rw [if_pos hg] at r3
+        obtain ⟨f0, f1⟩ := r4.resolve_left (by rw [hg]; decide)
+        obtain ⟨d1, d2⟩ := c3.resolve_left (by rw [hg]; decide)
+        have at' : ∀ o, stackVa C.F.P.p.cfg o = 0x200000000 + (o / C.F.P.p.cfg.stackFrameSize * 2 * C.F.P.p.cfg.stackFrameSize + o % C.F.P.p.cfg.stackFrameSize) :=
+          fun o => by unfold stackVa; rw [if_pos hg]
+        generalize C.F.P.p.cfg.stackFrameSize = f at *
+        have m0 : C.own = C.own / f * f := by have := Nat.div_add_mod C.own f; rw [f1, Nat.mul_comm] at this; omega
+        rw [f1, Nat.mul_assoc, Nat.mul_comm 2 f, ← Nat.mul_assoc] at r3
+        generalize C.own / f = m at *
+        have hx := Nat.div_add_mod (va.toNat - 0x200000000) f
+        have hxl := Nat.mod_lt (va.toNat - 0x200000000) f0
+        generalize (va.toNat - 0x200000000) % f = x at *
+        obtain ⟨k, hk⟩ : ∃ k, (va.toNat - 0x200000000) / f = 2 * k := ⟨(va.toNat - 0x200000000) / f / 2, by omega⟩
+        rw [hk, Nat.mul_comm f, Nat.mul_assoc] at hx
+        have mk : m * f ≤ k * f := by
+          rcases Nat.lt_or_ge k m with g | g
+          · have := Nat.mul_le_mul_right f (show k + 1 ≤ m from g)
+            rw [Nat.add_mul, Nat.one_mul] at this
+            omega
+          · exact Nat.mul_le_mul_right f g
+        refine ⟨ownAt_of hF fun i hi => ⟨k * f + (x + i), ?_, by omega, by omega⟩, by omega⟩
+        rw [at', Nat.mul_comm k f, Nat.mul_add_div f0, Nat.div_eq_of_lt (by omega : x + i < f), Nat.mul_add_mod, Nat.mod_eq_of_lt (by omega : x + i < f),
+          Nat.add_zero, Nat.mul_assoc, Nat.mul_comm k, Nat.mul_assoc, Nat.mul_comm f k]
+        omega
+      · rw [if_neg hg] at r3
+        refine ⟨ownAt_of hF fun i hi => ⟨va.toNat - 0x200000000 + i, ?_, by omega, by omega⟩, by omega⟩
+        unfold stackVa
+        rw [if_neg hg]
+        omega
+    · cases hp
+  · cases hp
+
 /-- A load the re-run answers at an address that is not known, the program answers the same. -/
 theorem CRel.loadAny (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va : UInt64} {w : MemWidth} {v : UInt64}
     (hv : rload C.F.P C.spec iv r va w = some v) : s.mem.loadWithCfg C.F.P.p.cfg w va = some v := by
@@ -998,6 +1051,35 @@ theorem CRel.store (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va 
       · cases hv
 
 /-! ## One instruction of the callee -/
+
+theorem Within.recall {q : Nat × Nat} {A : Abs} (h : Within S (q.1, q.2, { A with c := [] })) (c : List (UInt64 × UInt64)) : Within S (q.1, q.2, { A with c := c }) := by
+  obtain ⟨B, hB, hle⟩ := h
+  refine ⟨B, hB, ?_⟩
+  unfold Abs.le at hle ⊢
+  simp only [Bool.and_eq_true] at hle ⊢
+  refine ⟨hle.1, List.all_eq_true.mpr fun e he => ?_⟩
+  have := List.all_eq_true.mp hle.2 e he
+  simp at this
+
+/-- A store at an address that is not known, where every place of the callee is one of the machine's. -/
+theorem CRel.storeAny (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) (hr : roomOk C = true) {va : UInt64} {w : MemWidth} {v : UInt64}
+    {r' : RSt} (hv : rstore C.F.P C.spec r va w v = some r') {pc : Nat} (hs : Within S (r.frames.size, pc, { A with c := [] })) :
+    ∃ m' A', s.mem.storeWithCfg C.F.P.p.cfg w va v = some m' ∧ CRel C S iv sm f0 A' (r'.go pc) { s with cu := s.cu - 1, mem := m', pc := pc } := by
+  have : ∃ c, absStore C A va w .defd = some (some { A with c := c }) := by
+    unfold absStore
+    unfold rstore at hv
+    cases hp : ownPlace C.F.P C.spec va w with
+    | none => rw [hp] at hv; cases hv
+    | some b =>
+      cases b with
+      | true =>
+        dsimp only
+        rw [if_pos (ownAt_any hC.fok hr hp)]
+        exact ⟨_, rfl⟩
+      | false => exact ⟨A.c, rfl⟩
+  obtain ⟨c, ha⟩ := this
+  obtain ⟨m', k1, k2⟩ := h.store hC ha hv (show AVIs .defd v v from rfl) (by simp) (Within.recall (q := (r.frames.size, pc)) hs c)
+  exact ⟨m', _, k1, k2⟩
 
 theorem neverFaults_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {x y : UInt64} (h : neverFaults w32 op = true) :
     ∃ u, (if w32 then evalAlu32 ver op imm x y else evalAlu64 ver op imm x y) = some u := by
@@ -1338,6 +1420,18 @@ theorem CRel.step (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys 
           cases hg
           obtain ⟨m', k1, k2⟩ := h.store hC hab ht hav hau (pc := r.pc + 1) (hS _ (by simp))
           exact ⟨_, _, hstep m' k1, k2, rfl⟩
+    · rename_i hb
+      rw [hb] at hd
+      have e2 : s.getReg d = r.reg d := hd
+      split at hg
+      · cases hg
+      · rename_i hau
+        rw [not_or] at hau
+        cases hg
+        obtain rfl := hav.eq hau.1
+        rw [e2] at hstep
+        obtain ⟨m', A', k1, k2⟩ := h.storeAny hC (by simpa using hau.2) ht (pc := r.pc + 1) (hS _ (List.mem_singleton.mpr rfl))
+        exact ⟨A', _, hstep m' k1, k2, rfl⟩
     · cases hg
   cases i with
   | alu64Imm op d imm =>

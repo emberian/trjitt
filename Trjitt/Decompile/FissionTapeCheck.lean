@@ -75,6 +75,12 @@ def Tab.wf (t : Tab) : Bool :=
 /-- `x` for the operand `a`. -/
 def opnd (vals : Array Atom) (a : Nat) : Atom := vals.getD a (.k 0)
 
+/-- Value `b` is what a RANGE lets be nothing but 0: a window that stays where it was recorded. -/
+def pinnedAt (t : FissionTape) (b : Nat) : Bool :=
+  t.consts.size ≤ b && match t.ops[b - t.consts.size]! with
+    | .range _ lo span => lo < t.consts.size && span < t.consts.size && t.consts.getD lo 1 == 0 && t.consts.getD span 1 == 0
+    | _ => false
+
 /-- The table's value for operation `i`. What the checker has no use for stays what the tape says
 it is (`Node.raw`). -/
 def canonOp (t : FissionTape) (vals : Array Atom) (i : Nat) : FissionOp → TM Atom
@@ -83,7 +89,7 @@ def canonOp (t : FissionTape) (vals : Array Atom) (i : Nat) : FissionOp → TM A
   | .un op a => mkUn op (opnd vals a)
   | .roload w a p => node (.ro (t.ros.getD p 0) w (opnd vals a))
   | .range a _ _ => pure (opnd vals a)
-  | .loadx w a b => node (.loadx w a (opnd vals b))
+  | .loadx w a b => if pinnedAt t b then node (.load w a) else node (.loadx w a (opnd vals b))
   | .call _ | .callout .. | .acceq => node (.raw i)
   | .nop | .accz | .acca _ | .accb _ | .guard .. | .store .. | .out .. | .storex .. => pure (.k 0)
 

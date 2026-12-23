@@ -281,7 +281,10 @@ theorem runProgram_builtin {T : FissionCert.Shape} {K : Mem} {Ps : Array Prog} {
     runProgram T K Ps base fuel left lim pid uses mk d n M cu =
       if cu < 150 then none
       else if (T.acct pid).key = some BUDGET then some (.ok M (cu - 150) (.empty, .empty))
-      else if (T.acct pid).key = some SYSTEM then (system uses d n M).map fun M => .ok M (cu - 150) (.empty, .empty)
+      else if (T.acct pid).key = some SYSTEM then
+        match system uses d n M with
+        | some M => some (.ok M (cu - 150) (.empty, .empty))
+        | none => if overdrawn uses d n M then some (.err 1 (cu - 150)) else none
       else none := by
   rewrite [runProgram]
   rewrite [h1]
@@ -349,7 +352,8 @@ theorem program_grows {X : XEnv} {fuel : Nat} : ∀ (left : Nat) (top : Option (
     unfold program
     rw [h]
     dsimp only
-    refine Spec.ite (fun _ => Spec.pure (by rw [bud]; omega)) fun _ => Spec.ite (fun _ => Spec.bind (systemX_only _ _ _ _) fun τ1 h1 => Spec.pure ?_) fun _ => Spec.fail
+    refine Spec.ite (fun _ => Spec.pure (by rw [bud]; omega)) fun _ => Spec.ite (fun _ => Spec.bind Spec.trivial fun _ _ =>
+      Spec.ite (fun _ => Spec.pure (by rw [bud]; omega)) fun _ => Spec.bind (systemX_only _ _ _ _) fun τ1 h1 => Spec.pure ?_) fun _ => Spec.fail
     show _ ≤ charge E τ1
     rw [h1.charge, bud]; omega
   intro left
@@ -433,11 +437,23 @@ theorem program_spec {X : XEnv} (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps 
     have retb : ∀ τ1 : XSt, OnlyFixed (budgetX τ) τ1 → RetVal E X.wins τ1 (.empty, .empty) := fun τ1 h1 cs hc => by
       unfold OnlyFixed at h1; rw [h1] at hc ⊢; cases hc; exact ⟨Eq.refl _, fun i hi => absurd hi (by simp), Eq.refl _⟩
     refine Spec.ite (fun hb => Spec.pure fun hc => ⟨fun _ => ⟨Mc, (.empty, .empty), ?_, hA, retb _ .rfl, fun _ => .refl _⟩, fun hne => absurd (Eq.refl _) hne⟩) fun hb =>
-      Spec.ite (fun hs => Spec.bind (systemX_spec hX (τ := budgetX τ) hA lim uses ds hd) fun τ1 h1 => Spec.pure fun hc => ?_) fun _ => Spec.fail
+      Spec.ite (fun hs => Spec.bind (overdrawnX_spec hX (τ := budgetX τ) hA uses ds hd) fun o ho => Spec.ite (fun hot => Spec.pure fun hc => ?_) fun _ =>
+        Spec.bind (systemX_spec hX (τ := budgetX τ) hA lim uses ds hd) fun τ1 h1 => Spec.pure fun hc => ?_) fun _ => Spec.fail
     · have hc : (charge E (budgetX τ) : Int) ≤ c0 := hc
       rw [bud] at hc
       rw [if_neg (by omega), if_pos hb]
       show _ = some (Ended.ok Mc (c0 - charge E (budgetX τ)) _)
+      rw [bud]
+      congr 2
+      omega
+    · have hc : (charge E (budgetX τ) : Int) ≤ c0 := hc
+      rw [bud] at hc
+      have hov := ho hot
+      refine ⟨fun hz => absurd hz (show (1 : UInt64) ≠ 0 by decide), fun _ => ?_⟩
+      rw [if_neg (by omega), if_neg hb, if_pos hs, overdrawn_none hov]
+      dsimp only
+      rw [if_pos hov]
+      show _ = some (Ended.err 1 (c0 - charge E (budgetX τ)))
       rw [bud]
       congr 2
       omega
@@ -446,8 +462,8 @@ theorem program_spec {X : XEnv} (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps 
       rw [o1.charge, bud] at hc
       refine ⟨fun _ => ⟨M', (.empty, .empty), ?_, r1, retb _ o1, fun _ => t1⟩, fun hne => absurd (Eq.refl _) hne⟩
       rw [if_neg (by omega), if_neg hb, if_pos hs, e1]
-      show _ = some (Ended.ok M' (c0 - charge E τ1) _)
-      rw [o1.charge, bud, Option.map_some]
+      show some (Ended.ok M' _ _) = some (Ended.ok M' (c0 - charge E τ1) _)
+      rw [o1.charge, bud]
       congr 2
       omega
   intro left

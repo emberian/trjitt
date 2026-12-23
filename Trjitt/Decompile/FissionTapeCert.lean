@@ -153,13 +153,54 @@ theorem opnd_push {vals : Array Atom} {x : Atom} {k : Nat} : opnd (vals.push x) 
   simp only [Array.getD_eq_getD_getElem?, Array.getElem?_push]
   split <;> rfl
 
+theorem atx_zero (a : Nat) : atx a 0 = a := by
+  unfold atx
+  rw [UInt64.add_zero]
+  have : (a % 2 ^ 24).toUInt64.toNat = a % 2 ^ 24 := by
+    show (UInt64.ofNat _).toNat = _
+    rw [UInt64.toNat_ofNat']
+    omega
+  omega
+
+theorem pinned_zero {E : World} (hok : tapeOk t = true) {fin : TSt} (hrun : trun Ps t M t.ops.toList { vals := t.consts } = some fin) (hT : E.T = fin.vals)
+    {b : Nat} (hb : b < t.consts.size + t.ops.size) (hp : pinnedAt t b = true) : E.T.getD b 0 = 0 := by
+  unfold pinnedAt at hp
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
+  obtain ⟨h0, hp⟩ := hp
+  obtain ⟨s, s', h1, h2, h3⟩ := before hrun (i := b - t.consts.size) (by omega)
+  rw [← hT] at h1 h2
+  split at hp
+  · rename_i a lo span ho
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hp
+    obtain ⟨⟨⟨l1, l2⟩, l3⟩, l4⟩ := hp
+    rw [ho] at h3
+    simp only [tstep] at h3
+    split at h3
+    · rename_i hle
+      cases h3
+      have := defined h2 h1 rfl
+      rw [show t.consts.size + (b - t.consts.size) = b by omega] at this
+      rw [this]
+      have c0 : ∀ k, k < t.consts.size → t.consts.getD k 1 = 0 → s.v k = 0 := fun k hk hz => by
+        rw [h1.v (by omega), hT, (trun_vals _ _ _ hrun).2 k hk]
+        simpa [Array.getD_eq_getD_getElem?, hk] using hz
+      rw [c0 lo l1 l3, c0 span l2 l4, UInt64.sub_zero] at hle
+      exact UInt64.toNat.inj (by have := UInt64.le_iff_toNat_le.mp hle; simpa using this)
+    · cases h3
+  · cases hp
+
 theorem canonOp_spec {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = true) {i : Nat} (hi : i < t.ops.size) {s s' : TSt}
     (hs : Before Ps t M E.T i s) (hs' : Before Ps t M E.T (i + 1) s') (hstep : tstep Ps t M s t.ops[i]! = some s') {vals : Array Atom}
-    (hn : vals.size = t.consts.size + i) (hv : Canon E vals) : Spec E (canonOp t vals vals.size t.ops[i]!) fun a => a.val E = E.T.getD vals.size 0 := by
+    (hn : vals.size = t.consts.size + i) (hv : Canon E vals)
+    (hz : ∀ b, b < t.consts.size + i → pinnedAt t b = true → E.T.getD b 0 = 0) : Spec E (canonOp t vals vals.size t.ops[i]!) fun a => a.val E = E.T.getD vals.size 0 := by
   have rd : ∀ a ∈ t.ops[i]!.refs, (opnd vals a).val E = s.v a := fun a ha => by
     have := refs_of hok hi ha
     rw [hv a (by omega), hs.v this]
   have def' : ∀ x, s'.vals = s.vals.push x → E.T.getD vals.size 0 = x := fun x hx => by rw [hn]; exact defined hs' hs hx
+  have zero : ∀ b ∈ t.ops[i]!.refs, pinnedAt t b = true → s.v b = 0 := fun b hb hp => by
+    have := refs_of hok hi hb
+    rw [hs.v this]
+    exact hz b this hp
   subst hP; subst hM
   generalize t.ops[i]! = o at *
   cases o <;> simp only [tstep, Option.some.injEq] at hstep <;> simp only [canonOp]
@@ -193,7 +234,12 @@ theorem canonOp_spec {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t
   case range a b c => split at hstep <;> cases hstep; exact Spec.pure (by rw [def' _ rfl]; exact rd a (by simp [FissionOp.refs]))
   case loadx w at' b =>
     subst hstep
-    exact (node_spec _).mono fun r hr => by rw [hr, def' _ rfl]; simp only [Node.val, rd b (by simp [FissionOp.refs])]
+    split
+    · rename_i hp
+      refine (node_spec _).mono fun r hr => ?_
+      rw [hr, def' _ rfl, zero b (by simp [FissionOp.refs]) hp, atx_zero]
+      rfl
+    · exact (node_spec _).mono fun r hr => by rw [hr, def' _ rfl]; simp only [Node.val, rd b (by simp [FissionOp.refs])]
   case storex w a b at' => subst hstep; exact Spec.pure (def' _ rfl).symm
 
 theorem canon_spec {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = true) {fin : TSt}
@@ -222,7 +268,7 @@ theorem canon_spec {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t =
     obtain ⟨s, s', h1, h2, h3⟩ := before hrun hlt
     rw [← hT] at h1 h2
     unfold canon
-    have := canonOp_spec hP hM hok hlt h1 h2 h3 hn hv
+    have := canonOp_spec hP hM hok hlt h1 h2 h3 hn hv fun b hb hp => pinned_zero hok hrun hT (by omega) hp
     rw [ho] at this
     refine Spec.bind this fun a ha => ih (i + 1) _ hd' hlt (by simp [hn]; omega) fun k hk => ?_
     rw [opnd_push]

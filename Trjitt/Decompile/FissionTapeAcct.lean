@@ -219,6 +219,40 @@ theorem knownAt_spec (hX : XOk E X δ) {ds : List Cell} {d : Nat → UInt8} (hd 
 theorem mem_pieces {T : FissionCert.Shape} {lim : Nat → Nat} {uses : List Use} {u : Use} (hu : u ∈ uses) {a : Nat} (p : Nat × Nat) (hp : p ∈ piecesOf T lim u.t)
     (h : p.1 ≤ a ∧ a < p.1 + p.2) : Seen T lim uses a := ⟨u, hu, p, hp, h⟩
 
+theorem overdrawnX_spec (hX : XOk E X δ) (h : AcctRel E X τ.fixed τ.moved Mc) (uses : List Use) (ds : List Cell) {d : Nat → UInt8} (hd : DataIs E X ds d) :
+    Spec E (overdrawnX X τ uses ds) fun b => b = true → overdrawn uses d ds.length Mc = true := by
+  unfold overdrawnX overdrawn
+  split
+  · rename_i u v hu hv
+    refine Spec.ite (fun hc => Spec.bind (knownAt_spec hX hd (by decide) (by omega)) fun op hop => Spec.ite (fun e2 => ?_) fun _ => Spec.pure fun h => by cases h)
+      fun _ => Spec.pure fun h => by cases h
+    refine Spec.bind (lamAtom_spec hX h _) fun la hla => Spec.bind (wordAt_spec hX hd (by decide) (by omega)) fun w hw => Spec.bind (bin_spec _ _ _) fun c hc1 =>
+      Spec.bind Spec.table fun t ok => Spec.ite (fun hf => Spec.bind (isPlain_spec hX h _) fun _ hp => Spec.pure fun _ => ?_) fun _ => Spec.pure fun h => by cases h
+    have hop' : op = readM d 0 .b4 := WordIs.eq hop (readM_is d 0 .b4)
+    have ew : w.val E = readM d 4 .b8 := WordIs.eq hw (readM_is d 4 .b8)
+    have hlt := Facts.decide_sound hX.facts ok hf
+    rw [hc1, hla, ew] at hlt
+    simp only [BinOp.eval, bit] at hlt
+    replace hlt := show lamOf Mc _ < readM d 4 .b8 by simpa using hlt
+    have hop2 : (readM d 0 .b4).toNat = 2 := by rw [← hop', e2]; rfl
+    simp only [hu, hv, hop2, hc, hp, hlt, true_and, and_self, decide_true]
+  · exact Spec.pure fun h => by cases h
+
+theorem overdrawn_none {uses : List Use} {d : Nat → UInt8} {n : Nat} {M : Mem} (h : overdrawn uses d n M = true) : system uses d n M = none := by
+  unfold overdrawn at h
+  split at h
+  · rename_i u v hu hv
+    simp only [decide_eq_true_eq] at h
+    obtain ⟨h1, h2, -, -, -, -, -, h3⟩ := h
+    have : transfer M u.t v.t (readM d 4 .b8) = none := by
+      unfold transfer
+      rw [if_neg fun g => absurd g.2.2.1 (UInt64.not_le.mpr h3)]
+    unfold system
+    simp only [hu, hv, Option.bind_eq_bind, Option.bind_some, guard, h2, this]
+    repeat' split
+    all_goals rfl
+  · cases h
+
 theorem systemX_spec (hX : XOk E X δ) (h : AcctRel E X τ.fixed τ.moved Mc) (lim : Nat → Nat) (uses : List Use) (ds : List Cell) {d : Nat → UInt8} (hd : DataIs E X ds d) :
     Spec E (systemX X lim τ uses ds) fun τ' => OnlyFixed τ τ' ∧ ∃ M', system uses d ds.length Mc = some M' ∧ AcctRel E X τ'.fixed τ'.moved M' ∧
       Touches (Seen X.T lim uses) Mc M' := by

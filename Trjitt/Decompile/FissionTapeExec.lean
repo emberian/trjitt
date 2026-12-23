@@ -1181,6 +1181,85 @@ def sysClock (F : FEnv) (τ : XSt) : TM XSt := do
   ensure ((r = .stack ∨ r = .heap) ∧ o % 8 = 0) "clock destination"
   return (← ofExcept (writeCells F (.flat r o) 0 ((List.range 40).map fun j => .src (clockAt + j)) (τ.charged 140))).put 0 (.k 0)
 
+/-! Address derivation. The seeds are bytes the facts fix, so the address is a constant. -/
+
+/-- `len` bytes from `p` on that the facts fix. -/
+def knownBytes (F : FEnv) (τ : XSt) (p : Place) (len : Nat) : TM (List UInt8) := do
+  let cs ← ofExcept (readCells F τ p 0 len)
+  let ks ← concCells F (len + 1) cs
+  match constBytes ks with
+  | some bs => pure bs
+  | none => fail "bytes not known"
+
+/-- A slice a system call reads. -/
+def knownSlice (F : FEnv) (τ : XSt) (ptr len : UInt64) : TM (List UInt8) :=
+  if len = 0 then pure [] else
+    match Sym.readRegion F.cx ptr len with
+    | some (r, o) => knownBytes F τ (.flat r o) len.toNat
+    | none => fail s!"fault at {τ.pc}: slice {ptr}"
+
+/-- The `n` descriptors at `sp`. -/
+def knownDescs (F : FEnv) (τ : XSt) (sp n : UInt64) : TM (List UInt8) :=
+  if n * 16 = 0 then pure [] else do
+    let (r, o) ← ofExcept (Sym.descArray F.cx sp n)
+    knownBytes F τ (.flat r o) (n * 16).toNat
+
+/-- The seeds `D` describes from the `idx`-th on, after `acc` (`pdaSeedBytes`). -/
+def knownSeeds (F : FEnv) (τ : XSt) (D : ByteArray) : Nat → Nat → ByteArray → TM ByteArray
+  | 0, _, acc => pure acc
+  | k + 1, idx, acc => do
+    let len := Sbpf.readU64LE D (idx * 16 + 8)
+    ensure (len ≤ 32) "long seed"
+    let b ← knownSlice F τ (Sbpf.readU64LE D (idx * 16)) len
+    knownSeeds F τ D k (idx + 1) (acc ++ ⟨b.toArray⟩)
+
+/-- The first bump, as its distance from 255, that gives an address, and the address. -/
+def findAddress (seeds pid : ByteArray) : Option (Nat × ByteArray) := pdaFind {} seeds pid 0 255
+
+/-- The hash that is the address when it is no point of the curve. -/
+def addressHash (seeds pid : ByteArray) : ByteArray := sha256 (seeds ++ pid ++ pdaMarker)
+
+def findAt (F : FEnv) (τ : XSt) (sp n pp out bp : UInt64) : TM XSt := do
+  ensure (n ≤ 15) "too many seeds"
+  let D ← knownDescs F τ sp n
+  let sd ← knownSeeds F τ ⟨D.toArray⟩ n.toNat 0 ByteArray.empty
+  let pid ← knownSlice F τ pp 32
+  let some (k, h) := findAddress sd ⟨pid.toArray⟩ | fail "no address"
+  let some (r, o) := Sym.writeRegion F.cx out 32 | fail "address destination"
+  let some (r', o') := Sym.writeRegion F.cx bp 1 | fail "bump destination"
+  ensure (h.size = 32 ∧ (o' + 1 ≤ o ∨ o + 32 ≤ o')) "address and bump overlap"
+  let τ ← ofExcept (writeCells F (.flat r o) 0 ((List.range 32).map fun j => .k (h.get! j)) (τ.charged (pdaUnits.toNat * (k + 1))))
+  let τ ← ofExcept (writeCells F (.flat r' o') 0 [.k (255 - k).toUInt8] τ)
+  return τ.put 0 (.k 0)
+
+/-- `sol_try_find_program_address` that finds one. -/
+def sysFind (F : FEnv) (τ : XSt) : TM XSt := do
+  let a ← pin F τ 1
+  let b ← pin F a.2 2
+  let c ← pin F b.2 3
+  let d ← pin F c.2 4
+  let e ← pin F d.2 5
+  findAt F e.2 a.1 b.1 c.1 d.1 e.1
+
+def createAt (F : FEnv) (τ : XSt) (sp n pp out : UInt64) : TM XSt := do
+  ensure (n ≤ 16) "too many seeds"
+  let D ← knownDescs F τ sp n
+  let sd ← knownSeeds F τ ⟨D.toArray⟩ n.toNat 0 ByteArray.empty
+  let pid ← knownSlice F τ pp 32
+  let h := addressHash sd ⟨pid.toArray⟩
+  let some (r, o) := Sym.writeRegion F.cx out 32 | fail "address destination"
+  ensure (h.size = 32 ∧ ed25519OnCurve h = false) "no address"
+  let τ ← ofExcept (writeCells F (.flat r o) 0 ((List.range 32).map fun j => .k (h.get! j)) (τ.charged pdaUnits.toNat))
+  return τ.put 0 (.k 0)
+
+/-- `sol_create_program_address` that gives one. -/
+def sysCreate (F : FEnv) (τ : XSt) : TM XSt := do
+  let a ← pin F τ 1
+  let b ← pin F a.2 2
+  let c ← pin F b.2 3
+  let d ← pin F c.2 4
+  createAt F d.2 a.1 b.1 c.1 d.1
+
 /-- The address `x + off` in a table of read-only data, when `x` is not a constant and the facts keep
 it inside. -/
 def tableAt (F : FEnv) (x : Atom) (off : UInt64) (len : Nat) : TM (Option Atom) := do
@@ -1227,6 +1306,8 @@ def sysCall (F : FEnv) (τ : XSt) (h : UInt32) : TM XSt :=
   else if h = SYS_SOL_LOG then sysLog F τ
   else if h = SYS_SOL_LOG_PUBKEY then sysLogPubkey F τ
   else if h = SYS_SOL_GET_CLOCK_SYSVAR then sysClock F τ
+  else if h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS then sysFind F τ
+  else if h = SYS_SOL_CREATE_PROGRAM_ADDRESS then sysCreate F τ
   else fail s!"system call {h} at {τ.pc}"
 
 def callee (F : FEnv) (τ : XSt) (r10 : Atom) (tgt : Nat) : TM (Option Nat) :=

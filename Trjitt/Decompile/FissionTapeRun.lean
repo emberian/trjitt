@@ -33,37 +33,6 @@ theorem Keeps.charge {E : World} {τ τ' : XSt} (h : Keeps τ τ') : charge E τ
 section
 variable {E : World} {F : FEnv} {τ τ' : XSt}
 
-theorem writeCell_same {p : Place} {i : Nat} {c : Cell} (h : writeCell F τ p i c = .ok τ') : SameRest τ τ' := by
-  cases p with
-  | flat r o =>
-    cases r <;> simp only [writeCell, Except.ok.injEq, reduceCtorEq] at h
-    · subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-    · split at h
-      · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-      · split at h <;> cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-    · subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  | win w a =>
-    simp only [writeCell] at h
-    split at h
-    · split at h <;> cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-    · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-
-theorem writeCells_same {p : Place} : ∀ (cs : List Cell) (i : Nat) (τ : XSt), writeCells F p i cs τ = .ok τ' → SameRest τ τ' := by
-  intro cs
-  induction cs with
-  | nil => intro i τ h; cases h; exact same_refl _
-  | cons c cs ih =>
-    intro i τ h
-    simp only [writeCells, bind, Except.bind] at h
-    cases h1 : writeCell F τ p i c with
-    | error e => rw [h1] at h; cases h
-    | ok τ1 =>
-      rw [h1] at h
-      have a := writeCell_same h1
-      have b := ih _ _ h
-      exact ⟨b.pc.trans a.pc, b.regs.trans a.regs, b.frames.trans a.frames, b.stk0.trans a.stk0, b.used.trans a.used, b.hops.trans a.hops,
-        b.calls.trans a.calls⟩
-
 theorem pin_keeps (r : Reg) : Spec E (pin F τ r) fun q => Keeps τ q.2 := by
   unfold pin
   refine Spec.bind Spec.trivial fun x _ => Spec.bind Spec.trivial fun t _ => ?_
@@ -157,7 +126,31 @@ theorem sysCall_keeps (k : UInt32) : Spec E (sysCall F τ k) fun τ' => Keeps τ
                 split
                 · exact Spec.guard fun _ => written_keeps (h.trans (charged_keeps _))
                 · exact Spec.fail
-              · exact Spec.fail
+              · split
+                · unfold sysFind
+                  refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.bind (pin_keeps 3) fun q3 h3 =>
+                    Spec.bind (pin_keeps 4) fun q4 h4 => Spec.bind (pin_keeps 5) fun q5 h5 => ?_
+                  have hk := (((h1.trans h2).trans h3).trans h4).trans h5
+                  unfold findAt
+                  refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => ?_
+                  split
+                  · split
+                    · split
+                      · exact Spec.guard fun _ => Spec.bind (Spec.except fun _ hc => (hk.trans (charged_keeps _)).trans (.of_same (writeCells_same _ _ _ hc))) fun _ g => written_keeps g
+                      · exact Spec.fail
+                    · exact Spec.fail
+                  · exact Spec.fail
+                · split
+                  · unfold sysCreate
+                    refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.bind (pin_keeps 3) fun q3 h3 =>
+                      Spec.bind (pin_keeps 4) fun q4 h4 => ?_
+                    have hk := ((h1.trans h2).trans h3).trans h4
+                    unfold createAt
+                    refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => ?_
+                    split
+                    · exact Spec.guard fun _ => written_keeps (hk.trans (charged_keeps _))
+                    · exact Spec.fail
+                  · exact Spec.fail
 
 theorem putOuts_keeps (j at' : Nat) : ∀ (l : List Nat) (τ : XSt), Spec E (applyCall.putOuts j F at' l τ) fun τ' => Keeps τ τ' := by
   intro l

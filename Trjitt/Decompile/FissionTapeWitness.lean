@@ -22,7 +22,7 @@ open Sbpf SvmSyscalls Trjitt.Decompile.FissionCert
 /-- The built-in handler is honest on every accounts' memory whose clock its table serves. -/
 theorem honest_builtin (P : Prog) (M : Mem) (b : ByteArray) (hb : b.size = 40) (hM : ∀ j, j < 40 → b.get! j = M (clockAt + j)) :
     Honest P M (solanaBuiltinSyscallHandler { vm := P.p.cfg, sysvars := [(SYSVAR_CLOCK_ID, b)] }) :=
-  ⟨_, _, Sym.sys_ok_builtin_on sysKeys { vm := P.p.cfg, sysvars := [(SYSVAR_CLOCK_ID, b)] } rfl, b, by
+  ⟨_, Sym.sys_ok_builtin_on sysKeys { vm := P.p.cfg, sysvars := [(SYSVAR_CLOCK_ID, b)] } rfl, b, by
     simp [SysvarTable.find], hb, hM⟩
 
 def insns : Array (Option Insn) := #[

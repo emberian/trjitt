@@ -15,11 +15,13 @@ set_option linter.deprecated false
 
 /-- The system calls the checker follows. -/
 def sysKeys : List UInt32 :=
-  [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG, SYS_SOL_LOG_PUBKEY, SYS_SOL_GET_CLOCK_SYSVAR]
+  [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG, SYS_SOL_LOG_PUBKEY, SYS_SOL_GET_CLOCK_SYSVAR,
+    SYS_SOL_TRY_FIND_PROGRAM_ADDRESS, SYS_SOL_CREATE_PROGRAM_ADDRESS]
 
-/-- The handler `sys` keeps the contract, and its clock is the one the tape reads. -/
+/-- The handler `sys` keeps the contract, its clock is the one the tape reads, and it derives addresses
+with SHA-256 and the curve. -/
 structure SysFor (F : FEnv) (M : Mem) (sys : SyscallHandler) : Prop where
-  ok : ∃ sv cr, Sym.SysOkOn sysKeys F.P.p.cfg sv 1 cr sys ∧
+  ok : ∃ sv, Sym.SysOkOn sysKeys F.P.p.cfg sv 1 {} sys ∧
     ∃ b, sv.find SYSVAR_CLOCK_ID = some b ∧ b.size = 40 ∧ ∀ j, j < 40 → b.get! j = M (clockAt + j)
 
 section
@@ -129,7 +131,7 @@ theorem sysLogPubkey_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sy
     obtain ⟨hpos, hroom, hclean⟩ := room h1 hc
     obtain ⟨hres, -⟩ := Sym.resolve_dispatch hG hreg (by decide)
     rw [cfg_eq hF] at hres
-    obtain ⟨sv, cr, hok, -⟩ := hS.ok
+    obtain ⟨sv, hok, -⟩ := hS.ok
     obtain ⟨t', hcall, heq, hcu⟩ := hok.logPubkey (by decide) (Contract.args s) hclean hroom ⟨_, _, by
       rw [getReg_args, hr1]; exact hres⟩
     refine Goes.call hi hpos hcall ?_ (by rw [charge_sys (same_refl _)]; omega)
@@ -262,7 +264,7 @@ theorem sysLog_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h 
       Spec.pure fun hch => by
         rw [charge_sys (same_refl _)] at hch
         obtain ⟨hpos, hroom, hclean⟩ := room h2 hch
-        obtain ⟨sv, cr, hok, -⟩ := hS.ok
+        obtain ⟨sv, hok, -⟩ := hS.ok
         have e1 : (Contract.args s).getReg 1 = ptr := hr1
         have e2 : (Contract.args s).getReg 2 = len := hr2
         have hcost : (Contract.logCost (Contract.args s)).toNat = (Sym.logCost len).toNat := by
@@ -354,7 +356,7 @@ theorem farApart_sound {len x y : UInt64} {kx ky : Option UInt64} {n : Nat} (hn 
 theorem sysCopy_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s) (far : Bool)
     (hi : At F s (.callSyscall (if far then SYS_SOL_MEMCPY else SYS_SOL_MEMMOVE))) :
     Spec E (sysCopy F far τ) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
-  obtain ⟨sv, cr, hok, -⟩ := hS.ok
+  obtain ⟨sv, hok, -⟩ := hS.ok
   have hcallk : ∀ t : VmState, Contract.Clean t → ((Contract.memCost t).toNat : Int) ≤ t.cu.toInt →
       (t.getReg 3 ≠ 0 → (far = true → t.getReg 3 ≤ absDiffU64 (t.getReg 1) (t.getReg 2)) ∧
         (∃ buf o, resolveReadSlice F.P.p.cfg t.mem (t.getReg 2) (t.getReg 3) = some (buf, o)) ∧
@@ -438,7 +440,7 @@ theorem sysCopy_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h
 theorem sysSet_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s)
     (hi : At F s (.callSyscall SYS_SOL_MEMSET)) :
     Spec E (sysSet F τ) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
-  obtain ⟨sv, cr, hok, -⟩ := hS.ok
+  obtain ⟨sv, hok, -⟩ := hS.ok
   unfold sysSet
   refine Spec.bind (pin_spec hX h 3) fun q hq => ?_
   obtain ⟨len, τ1⟩ := q
@@ -507,7 +509,7 @@ theorem sysSet_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h 
 theorem sysClock_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s)
     (hi : At F s (.callSyscall SYS_SOL_GET_CLOCK_SYSVAR)) :
     Spec E (sysClock F τ) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
-  obtain ⟨sv, cr, hok, b, hb1, hb2, hb3⟩ := hS.ok
+  obtain ⟨sv, hok, b, hb1, hb2, hb3⟩ := hS.ok
   unfold sysClock
   refine Spec.bind (pin_spec hX h 1) fun q hq => ?_
   obtain ⟨out, τ1⟩ := q
@@ -784,7 +786,7 @@ theorem cmpValue_spec (hX : XOk E F.X δ) {A B : Nat → UInt8} {a b : List Cell
 theorem sysCmp_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s)
     (hi : At F s (.callSyscall SYS_SOL_MEMCMP)) :
     Spec E (sysCmp F τ) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
-  obtain ⟨sv, cr, hok, -⟩ := hS.ok
+  obtain ⟨sv, hok, -⟩ := hS.ok
   unfold sysCmp
   refine Spec.bind (pin_spec hX h 3) fun q hq => ?_
   obtain ⟨len, τ1⟩ := q
@@ -861,25 +863,6 @@ theorem sysCmp_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h 
     exact Goes.call hi hpos hcall (sys_sim h1 (by omega) heq hcu (Shaped.within (t := Contract.args s) h.shape hw) sr m1)
       (by rw [charge_sys sr]; omega)
   · exact Spec.fail
-
-theorem sysCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s) {k : UInt32}
-    (hi : At F s (.callSyscall k)) : Spec E (sysCall F τ k) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
-  unfold sysCall
-  split
-  · rename_i e; subst e; exact sysCopy_spec hX hF hS h true hi
-  · split
-    · rename_i e; subst e; exact sysCopy_spec hX hF hS h false hi
-    · split
-      · rename_i e; subst e; exact sysSet_spec hX hF hS h hi
-      · split
-        · rename_i e; subst e; exact sysCmp_spec hX hF hS h hi
-        · split
-          · rename_i e; subst e; exact sysLog_spec hX hF hS h hi
-          · split
-            · rename_i e; subst e; exact sysLogPubkey_spec hX hF hS h hi
-            · split
-              · rename_i e; subst e; exact sysClock_spec hX hF hS h hi
-              · exact Spec.fail
 
 end
 

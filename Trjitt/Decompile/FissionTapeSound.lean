@@ -158,10 +158,10 @@ theorem back_eq (hF : FOk F) {s : VmState} {M1 Mc' : Mem} (h : MemRel F (E.at M1
   · rename_i hp
     exact (h.out a (pos_none hp)).symm
 
-/-- The handler `sys` keeps the contract of the system calls the checker follows, and its clock is
-the one the tape reads. -/
+/-- The handler `sys` keeps the contract of the system calls the checker follows, its clock is the one
+the tape reads, and it derives addresses with SHA-256 and the curve. -/
 def Honest (P : Prog) (M : Mem) (sys : SyscallHandler) : Prop :=
-  ∃ sv cr, Sym.SysOkOn sysKeys P.p.cfg sv 1 cr sys ∧
+  ∃ sv, Sym.SysOkOn sysKeys P.p.cfg sv 1 {} sys ∧
     ∃ b, sv.find SYSVAR_CLOCK_ID = some b ∧ b.size = 40 ∧ ∀ j, j < 40 → b.get! j = M (clockAt + j)
 
 /-- What running the instructions `fs` comes to, when the checker's run of them came to `r`. -/

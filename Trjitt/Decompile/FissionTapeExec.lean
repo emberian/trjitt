@@ -1,4 +1,4 @@
-import Trjitt.Decompile.FissionTape
+import Trjitt.Decompile.FissionTx
 
 /-!
 # Running a program on a tape's own values
@@ -320,14 +320,12 @@ structure XEnv where
   facts : Facts
   wins : Array Win
   calls : Array CanonCall
+  T : FissionCert.Shape
 
-/-- What holds for one instruction. -/
-structure FEnv where
-  X : XEnv
-  P : Prog
-  pi : Nat
-  f : Frame
-  cx : Sym.Ctx
+/-- An accounts' byte that was not written: known from the shape, or what it was. -/
+def XEnv.org (X : XEnv) (a : Nat) : Cell := match X.T.known a with
+  | some b => .k b
+  | none => .src a
 
 structure FrameA where
   r6 : Option Atom
@@ -358,6 +356,21 @@ structure XSt where
   used : Nat := 0
   hops : List (Atom × Nat) := []
   calls : List Atom := []
+  /-- The return data, when it is known, and the program that set it. -/
+  ret : Option (List Cell) := some []
+  retPid : ByteArray := .empty
+
+/-- What holds for one instruction. -/
+structure FEnv where
+  X : XEnv
+  P : Prog
+  pi : Nat
+  f : Frame
+  cx : Sym.Ctx
+  /-- What an inner call (`sol_invoke_signed_rust`, or not) does. -/
+  cpi : XSt → Bool → TM XSt
+  /-- The program's address. -/
+  self : ByteArray
 
 def XSt.reg (τ : XSt) (r : Reg) : TM Atom :=
   match τ.regs.getD r.toNat none with
@@ -430,7 +443,7 @@ def readCell (F : FEnv) (τ : XSt) : Place → Nat → Except String Cell
     match F.f.lay (o + i) with
     | none => .ok ((τ.pad[o + i]?).getD (.k (F.f.base.get! (o + i))))
     | some a =>
-      if clearOf F.X false a then .ok ((τ.fixed[a]?).getD (.src a))
+      if clearOf F.X false a then .ok ((τ.fixed[a]?).getD (F.X.org a))
       else .error s!"byte {a} is in reach of a window at {τ.pc}"
   | .win w a, i =>
     match τ.moved[a + i]? with
@@ -1026,7 +1039,7 @@ def applyCall (F : FEnv) (τ : XSt) (j : Nat) : TM XSt := do
   let r0 ← node (.raw c.at')
   let k ← node (.raw (c.at' + 1 + c.spec.outs.size))
   let rs := (List.range 6).foldl (fun a i => a.set! i none) τ.regs
-  return { τ with regs := rs.set! 0 (some r0), pc := τ.pc + 1, used := τ.used + 1, calls := k :: τ.calls }
+  return { τ with regs := rs.set! 0 (some r0), pc := τ.pc + 1, used := τ.used + 1, calls := k :: τ.calls, ret := none }
 where
   /-- The callee's results, in its caller's cells. -/
   putOuts (F : FEnv) (at' : Nat) : List Nat → XSt → TM XSt
@@ -1260,6 +1273,59 @@ def sysCreate (F : FEnv) (τ : XSt) : TM XSt := do
   let d ← pin F c.2 4
   createAt F d.2 a.1 b.1 c.1 d.1
 
+/-! Sysvars and return data. -/
+
+/-- Bytes of a sysvar: the clock is the tape's, the rent the shape's. -/
+def sysvarCells (F : FEnv) (id : ByteArray) : Option (List Cell) :=
+  if id = SYSVAR_CLOCK_ID then some ((List.range 40).map fun j => .src (clockAt + j))
+  else if id = SYSVAR_RENT_ID then some ((List.range F.X.T.rentVar.size).map fun j => .k (F.X.T.rentVar.get! j))
+  else none
+
+/-- `sol_get_rent_sysvar` to the stack or the heap. -/
+def sysRent (F : FEnv) (τ : XSt) : TM XSt := do
+  let a ← pin F τ 1
+  ensure (a.1 < 0x400000000 ∧ F.X.T.rentVar.size = 17) "rent destination"
+  let some (r, o) := Sym.writeRegion F.cx a.1 24 | fail "rent destination"
+  ensure ((r = .stack ∨ r = .heap) ∧ o % 8 = 0) "rent destination"
+  return (← ofExcept (writeCells F (.flat r o) 0 ((List.range 24).map fun j => .k ((F.X.T.rentVar ++ zeroBytes 7).get! j)) (a.2.charged 124))).put 0 (.k 0)
+
+/-- `sol_get_sysvar` of a part that the sysvar has. -/
+def sysGetSysvar (F : FEnv) (τ : XSt) : TM XSt := do
+  let a ← pin F τ 1
+  let b ← pin F a.2 2
+  let c ← pin F b.2 3
+  let d ← pin F c.2 4
+  let id ← knownSlice F d.2 a.1 32
+  let some cs := sysvarCells F ⟨id.toArray⟩ | fail "sysvar"
+  ensure (b.1 < 0x400000000 ∧ d.1 ≠ 0 ∧ c.1.toNat + d.1.toNat ≤ cs.length ∧ cs.length ≤ 64) "sysvar"
+  let some (r, o) := Sym.writeRegion F.cx b.1 d.1 | fail "sysvar destination"
+  return (← ofExcept (writeCells F (.flat r o) 0 ((cs.drop c.1.toNat).take d.1.toNat) (d.2.charged (100 + memOpCuCost d.1).toNat))).put 0 (.k 0)
+
+/-- `sol_set_return_data`. -/
+def sysSetRet (F : FEnv) (τ : XSt) : TM XSt := do
+  let a ← pin F τ 1
+  let b ← pin F a.2 2
+  ensure (b.1 ≠ 0 ∧ b.1 ≤ MAX_RETURN_DATA) "return data"
+  let some (r, o) := Sym.readRegion F.cx a.1 b.1 | fail "return data fault"
+  let cs ← ofExcept (readCells F b.2 (.flat r o) 0 b.1.toNat)
+  return { (b.2.charged (b.1 / 250 + 100).toNat).put 0 (.k 0) with ret := some cs, retPid := F.self }
+
+/-- `sol_get_return_data`. -/
+def sysGetRet (F : FEnv) (τ : XSt) : TM XSt := do
+  let a ← pin F τ 1
+  let b ← pin F a.2 2
+  let c ← pin F b.2 3
+  let some cs := c.2.ret | fail "return data not known"
+  ensure (cs.length ≤ 1024) "return data"
+  let n := min cs.length b.1.toNat
+  if n = 0 then return (c.2.charged 100).put 0 (.k cs.length.toUInt64)
+  ensure (c.2.retPid.size = 32) "return data"
+  let some (r, o) := Sym.writeRegion F.cx a.1 n.toUInt64 | fail "return data fault"
+  let some (r', o') := Sym.writeRegion F.cx c.1 32 | fail "return data fault"
+  let τ ← ofExcept (writeCells F (.flat r o) 0 (cs.take n) (c.2.charged (100 + (n + 32) / 250)))
+  let τ ← ofExcept (writeCells F (.flat r' o') 0 ((List.range 32).map fun j => .k (c.2.retPid.get! j)) τ)
+  return τ.put 0 (.k cs.length.toUInt64)
+
 /-- The address `x + off` in a table of read-only data, when `x` is not a constant and the facts keep
 it inside. -/
 def tableAt (F : FEnv) (x : Atom) (off : UInt64) (len : Nat) : TM (Option Atom) := do
@@ -1308,6 +1374,10 @@ def sysCall (F : FEnv) (τ : XSt) (h : UInt32) : TM XSt :=
   else if h = SYS_SOL_GET_CLOCK_SYSVAR then sysClock F τ
   else if h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS then sysFind F τ
   else if h = SYS_SOL_CREATE_PROGRAM_ADDRESS then sysCreate F τ
+  else if h = SYS_SOL_GET_RENT_SYSVAR then sysRent F τ
+  else if h = SYS_SOL_GET_SYSVAR then sysGetSysvar F τ
+  else if h = SYS_SOL_SET_RETURN_DATA then sysSetRet F τ
+  else if h = SYS_SOL_GET_RETURN_DATA then sysGetRet F τ
   else fail s!"system call {h} at {τ.pc}"
 
 def callee (F : FEnv) (τ : XSt) (r10 : Atom) (tgt : Nat) : TM (Option Nat) :=
@@ -1343,7 +1413,8 @@ def step (F : FEnv) (τ : XSt) : TM Next := do
     ensure (F.P.p.cfg.textVaddr ≤ v ∧ (v - F.P.p.cfg.textVaddr).toNat / 8 < F.P.p.numSlots) "call target"
     let r10 ← bin .add (← τ.reg 10) (.k (callFrameBump F.P.p.version F.P.p.cfg))
     return .go (enter τ r10 ((v - F.P.p.cfg.textVaddr).toNat / 8))
-  | .callSyscall h => return .go (← sysCall F τ h)
+  | .callSyscall h =>
+    if h = INVOKE_RUST ∨ h = INVOKE_C then return .go (← F.cpi τ (h = INVOKE_RUST)) else return .go (← sysCall F τ h)
   | .exit =>
     if τ.frames.size > 0 then
       let f := τ.frames.back!

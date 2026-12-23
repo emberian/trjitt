@@ -4454,7 +4454,7 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     if (why) goto done;
     if (s->lean_cert) {
         const uint64_t t1 = fx_now();
-        p->cert = fx_cert_path(rp.cert, &p->x, rp.cu_limit, ac, n, s->n_kept);
+        p->cert = fx_cert_path(&rp, &p->x, tx, ac, &all, s->n_kept);
         cert_ns = fx_now() - t1;
         if (s->lean_cert == 2U && p->cert != 1) { why = TRJITT_PATH_BAIL_UNPROVED; goto done; }
     }

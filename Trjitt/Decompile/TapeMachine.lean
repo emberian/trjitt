@@ -60,13 +60,13 @@ theorem arm64_tape_run (Ps : Array Prog) (H : Compiled t text prog C) (hfits : A
       Follows Ps t C M code vmF :=
   ⟨Arm64ProgramWitness.lifted_universal_tx_run_mem H.verified H.small hfits c ra cow fuel ⟨S.entry, S.mem⟩ hF hrun, compiled_follows Ps H S hl hrun⟩
 
-/-- **The certificate in front**: on the accounts' memory `M`, the programs of the transaction run to the memory and the units
-the results of the run give, or the last of them fails as recorded. -/
-theorem tape_does_what_programs_do {Ps : Array Prog} {c : Cert} {txsys : SysOf} (hc : certifyFissionTape Ps c = true) (hS : ∀ P ∈ Ps, Honest P M (txsys P))
-    (hf : Follows Ps c.tape C M .ok vmF) (h0 : vmF.getReg 0 = 1) {n : Nat} (hn : c.start ≤ n) :
+/-- **The certificate in front**: on the accounts' memory `M`, the transaction runs on the reference machine, with its inner
+calls, to the accounts and the units the results of the run give, or fails as recorded. -/
+theorem tape_does_what_programs_do {Ps : Array Prog} {c : Cert} {base : Handlers} (hc : certifyFissionTape Ps c = true) (hS : ∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n))
+    (hD : Distinct c.shape M) (hf : Follows Ps c.tape C M .ok vmF) (h0 : vmF.getReg 0 = 1) {n : Nat} (hn : c.limit ≤ n) :
     (C.units.read vmF.mem.stack.data).toNat ≤ c.limit ∧
-      Promise txsys Ps n c M (applyStores M (C.writes vmF.mem.stack.data)) (C.units.read vmF.mem.stack.data) :=
-  certifyFissionTape_sound hc hS (hf rfl h0) hn
+      Promise base Ps n c M (applyStores M (C.writes vmF.mem.stack.data)) (C.units.read vmF.mem.stack.data) :=
+  certifyFissionTape_sound hc hS hD (hf rfl h0) hn
 
 end
 

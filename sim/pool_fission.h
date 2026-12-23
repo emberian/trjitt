@@ -390,14 +390,15 @@ int64_t  trjitt_fission_certify_callee(const TrjittFissionBatch *b, uint32_t i, 
  * the life of the store. No address may be named twice by a transaction.
  *
  * The recorder is not proved, what it records is checked: `trjitt_path_record` hands the tape, the programs
- * and the state each of them was entered in to `trjitt_certify_fission_tape`, whose acceptance implies
- * that the tape does what the programs do wherever its guards hold (`certifyFissionTape_sound`,
- * `Trjitt/Decompile/FissionTapeSound.lean`). `certified_by_lean` counts the paths it accepted. It does
- * not follow inner calls and a few system calls; such a path is kept all the same, unless
- * TRJITT_FISSION_STRICT_LEAN_CERT=1 is set when the store is made. TRJITT_FISSION_LEAN_CERT=0 leaves the
- * check out. Outside the theorem: that the state and layout handed over are those of the transaction,
- * what the runtime checks around the programs (fee, rent, balances, write permissions), and the native
- * code a tape is compiled to.
+ * and the transaction's shape (its accounts and instructions) to `trjitt_certify_fission_tape`, whose
+ * acceptance implies that the tape does what the transaction does wherever its guards hold, with the calls
+ * its programs make to each other and to the System program (`certifyFissionTape_sound`,
+ * `Trjitt/Decompile/FissionTapeSound.lean`; the transaction on the reference machine is
+ * `Trjitt/Decompile/FissionTx.lean`). `certified_by_lean` counts the paths it accepted. A path it does not
+ * follow is kept all the same, unless TRJITT_FISSION_STRICT_LEAN_CERT=1 is set when the store is made.
+ * TRJITT_FISSION_LEAN_CERT=0 leaves the check out. Outside the theorem: that a transaction which takes the
+ * path has the shape (`fx_in_kin` compares them), what the runtime checks around the programs (fee, rent,
+ * balances, who may write to an account), and the native code a tape is compiled to.
  *
  * One thread may record (`trjitt_path_record`, `_try`, `_publish`) while another runs transactions
  * (`trjitt_path_run`); any may drop a path. What is recorded is used only once it is published, so that

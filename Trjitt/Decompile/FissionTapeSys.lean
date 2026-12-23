@@ -16,13 +16,44 @@ set_option linter.deprecated false
 /-- The system calls the checker follows. -/
 def sysKeys : List UInt32 :=
   [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG, SYS_SOL_LOG_PUBKEY, SYS_SOL_GET_CLOCK_SYSVAR,
-    SYS_SOL_TRY_FIND_PROGRAM_ADDRESS, SYS_SOL_CREATE_PROGRAM_ADDRESS]
+    SYS_SOL_TRY_FIND_PROGRAM_ADDRESS, SYS_SOL_CREATE_PROGRAM_ADDRESS, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR]
 
-/-- The handler `sys` keeps the contract, its clock is the one the tape reads, and it derives addresses
-with SHA-256 and the curve. -/
+/-- What `sol_set_return_data` does, but for the program it notes. -/
+def SetOk (cfg : AgaveConfig) (sys : SyscallHandler) : Prop :=
+  ∀ t : VmState, Contract.Clean t → (((t.getReg 2 / 250 + 100).toNat : Nat) : Int) ≤ t.cu.toInt → t.getReg 2 ≤ MAX_RETURN_DATA →
+    ∀ b, readGuestSlice cfg t.mem (t.getReg 1) (t.getReg 2) = some b →
+    ∃ t', sys SYS_SOL_SET_RETURN_DATA t = .cont t' ∧
+      t' = { t with regs := t.regs.set! 0 0, cu := t'.cu, returnData := b, returnProgramId := t'.returnProgramId } ∧
+      t'.cu.toInt = t.cu.toInt - (t.getReg 2 / 250 + 100).toNat
+
+/-- What `sol_get_return_data` does. -/
+def GetOk (cfg : AgaveConfig) (sys : SyscallHandler) : Prop :=
+  ∀ t : VmState, Contract.Clean t → t.returnData.size ≤ 1024 →
+    let n := min t.returnData.size (t.getReg 2).toNat
+    (n = 0 → (100 : Int) ≤ t.cu.toInt → ∃ t', sys SYS_SOL_GET_RETURN_DATA t = .cont t' ∧
+      t' = { t with regs := t.regs.set! 0 t.returnData.size.toUInt64, cu := t'.cu } ∧ t'.cu.toInt = t.cu.toInt - 100) ∧
+    (n ≠ 0 → ((100 + (n + 32) / 250 : Nat) : Int) ≤ t.cu.toInt → t.returnProgramId.size = 32 →
+      (∃ d o, locateWrite cfg t.mem (t.getReg 1) n.toUInt64 = some (d, o) ∧ (d.region t.mem).writable = true) →
+      (∃ d o, locateWrite cfg t.mem (t.getReg 3) 32 = some (d, o) ∧ (d.region t.mem).writable = true) →
+      ∃ t', sys SYS_SOL_GET_RETURN_DATA t = .cont t' ∧
+        t' = { t with regs := t.regs.set! 0 t.returnData.size.toUInt64, cu := t'.cu, mem := t'.mem } ∧
+        t'.cu.toInt = t.cu.toInt - (100 + (n + 32) / 250 : Nat) ∧
+        ∃ tm : VmState, tm = { t with cu := t'.cu, mem := tm.mem } ∧
+          Contract.Within (Contract.writes cfg t (t.getReg 1) n.toUInt64) t tm ∧
+          (∃ d o, locateWrite cfg t.mem (t.getReg 1) n.toUInt64 = some (d, o) ∧ ∀ j < n, (d.region tm.mem).data.get! (o + j) = t.returnData.get! j) ∧
+          Contract.Within (Contract.writes cfg tm (t.getReg 3) 32) tm t' ∧
+          (∃ d o, locateWrite cfg tm.mem (t.getReg 3) 32 = some (d, o) ∧ ∀ j < 32, (d.region t'.mem).data.get! (o + j) = t.returnProgramId.get! j))
+
+/-- The handler `sys` keeps the contract, its sysvars are the ones the tape reads and the shape names,
+it derives addresses with SHA-256 and the curve, and return data is noted as the program's. -/
 structure SysFor (F : FEnv) (M : Mem) (sys : SyscallHandler) : Prop where
   ok : ∃ sv, Sym.SysOkOn sysKeys F.P.p.cfg sv 1 {} sys ∧
     ∃ b, sv.find SYSVAR_CLOCK_ID = some b ∧ b.size = 40 ∧ ∀ j, j < 40 → b.get! j = M (clockAt + j)
+  rent : ∃ sv, Sym.SysOkOn sysKeys F.P.p.cfg sv 1 {} sys ∧ sv.find SYSVAR_RENT_ID = some F.X.T.rentVar ∧
+    ∃ b, sv.find SYSVAR_CLOCK_ID = some b ∧ b.size = 40 ∧ ∀ j, j < 40 → b.get! j = M (clockAt + j)
+  set : SetOk F.P.p.cfg sys
+  self : ∀ t t', sys SYS_SOL_SET_RETURN_DATA t = .cont t' → t'.returnProgramId = F.self
+  get : GetOk F.P.p.cfg sys
 
 section
 variable {E : World} {F : FEnv} {δ : Nat → Int} {c0 : Int} {τ τ' : XSt} {s s' : VmState} {sys : SyscallHandler}
@@ -58,14 +89,16 @@ theorem Shaped.within {e : Contract.Effects} {t t' : VmState} (h : Shaped F t.me
       rw [h.ext] at this
       exact Array.eq_empty_of_size_eq_zero this }
 
-/-- The state after a call that set `r0` to 0. -/
-theorem sys_sim (h : Sim F E c0 τ s) (hc : (charge E τ : Int) + 1 ≤ c0) {cost : Nat} {t' : VmState}
-    (heq : t' = { Contract.args s with regs := (Contract.args s).regs.set! 0 0, cu := t'.cu, mem := t'.mem })
+/-- The state after a call that set `r0` to `v`, and left the return data `rt`. -/
+theorem sys_simR (h : Sim F E c0 τ s) (hc : (charge E τ : Int) + 1 ≤ c0) {cost : Nat} {t' : VmState}
+    {v : UInt64}
+    (heq : t' = { Contract.args s with regs := (Contract.args s).regs.set! 0 v, cu := t'.cu, mem := t'.mem, returnData := t'.returnData, returnProgramId := t'.returnProgramId })
     (hcu : t'.cu.toInt = (Contract.args s).cu.toInt - cost) (hshape : Shaped F t'.mem) {τ1 : XSt} (sr : SameRest (τ.charged cost) τ1)
-    (hm : ∃ Mc, MemRel F E τ1 (bytesOf t'.mem) Mc) : Sim F E c0 (τ1.put 0 (.k 0)) t' := by
-  have hregs := h.rr.set 0 (x := some (.k 0)) (v := 0) fun a ha => by cases ha; rfl
+    (hm : ∃ Mc, MemRel F E τ1 (bytesOf t'.mem) Mc) {rt : Option (List Cell)} {rp : ByteArray}
+    (hret : RetIs E F.X.wins { τ1 with ret := rt, retPid := rp } t') : Sim F E c0 { τ1.put 0 (.k v) with ret := rt, retPid := rp } t' := by
+  have hregs := h.rr.set 0 (x := some (.k v)) (v := v) fun a ha => by cases ha; rfl
   have e1 : t'.pc = s.pc + 1 := by rw [heq]; rfl
-  have e2 : t'.regs = s.regs.set! 0 0 := by rw [heq]; rfl
+  have e2 : t'.regs = s.regs.set! 0 v := by rw [heq]; rfl
   have e3 : t'.frames = s.frames := by rw [heq]; rfl
   exact {
     pc := by rw [e1, h.pc]; exact sr.pc.symm
@@ -84,7 +117,16 @@ theorem sys_sim (h : Sim F E c0 τ s) (hc : (charge E τ : Int) + 1 ≤ c0) {cos
       simp only [charge, XSt.put, sr.used, sr.hops, sr.calls, XSt.charged] at h2 ⊢
       omega
     shape := hshape
-    mem := by obtain ⟨Mc, m⟩ := hm; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩ }
+    mem := by obtain ⟨Mc, m⟩ := hm; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
+    ret := hret }
+
+/-- The state after a call that set `r0` to 0. -/
+theorem sys_sim (h : Sim F E c0 τ s) (hc : (charge E τ : Int) + 1 ≤ c0) {cost : Nat} {t' : VmState}
+    (heq : t' = { Contract.args s with regs := (Contract.args s).regs.set! 0 0, cu := t'.cu, mem := t'.mem })
+    (hcu : t'.cu.toInt = (Contract.args s).cu.toInt - cost) (hshape : Shaped F t'.mem) {τ1 : XSt} (sr : SameRest (τ.charged cost) τ1)
+    (hm : ∃ Mc, MemRel F E τ1 (bytesOf t'.mem) Mc) : Sim F E c0 (τ1.put 0 (.k 0)) t' :=
+  sys_simR h hc (by rw [heq]) hcu hshape sr hm (rt := τ1.ret) (rp := τ1.retPid)
+    (by rw [heq]; exact fun cs hc => (RetIs.same (τ := τ.charged cost) h.ret sr) cs hc)
 
 theorem charge_sys {cost : Nat} {τ1 : XSt} (sr : SameRest (τ.charged cost) τ1) : charge E (τ1.put 0 (.k 0)) = charge E τ + 1 + cost := by
   simp only [charge, XSt.put, sr.used, sr.hops, sr.calls, XSt.charged]
@@ -110,7 +152,7 @@ theorem memRel_charged {cost : Nat} (h : Sim F E c0 τ s) : ∃ Mc, MemRel F E (
   obtain ⟨Mc, m⟩ := h.mem
   exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
 
-theorem same_refl (τ : XSt) : SameRest τ τ := ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+theorem same_refl (τ : XSt) : SameRest τ τ := ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-! ## Logs -/
 

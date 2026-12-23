@@ -76,6 +76,8 @@ theorem lay_inj {f : Frame} (hf : f.Ok) {i j a : Nat} (h : f.lay i = some a) (g 
 structure XOk (E : World) (X : XEnv) (δ : Nat → Int) : Prop where
   facts : FactsOk E X.facts
   wins : WinsOk E X.wins δ
+  /-- The shape says nothing of bytes that a window can reach. -/
+  org : ∀ w a, w < X.wins.size → X.wins[w]!.fixedAt = false → X.wins[w]!.zlo ≤ a → a < X.wins[w]!.zhi → X.T.known a = none
 
 /-- The accounts' bytes `Mc` are what the written cells say, and as they were elsewhere. -/
 structure AcctRel (E : World) (X : XEnv) (fixed : Std.HashMap Nat Cell) (moved : Std.HashMap Nat (Nat × Cell)) (Mc : Mem) : Prop where
@@ -83,7 +85,7 @@ structure AcctRel (E : World) (X : XEnv) (fixed : Std.HashMap Nat Cell) (moved :
   mov : ∀ (a v : Nat) (c : Cell), moved[a]? = some (v, c) →
     c.Is E X.wins (Mc (atx a (X.wins[v]!.d.val E))) ∧ c.Ok X.wins ∧
       ∃ w, InWin X.wins w a ∧ X.wins[w]!.rep = v ∧ X.wins[w]!.wrote = true ∧ X.wins[w]!.fixedAt = false
-  rest : ∀ a : Nat, Mc a = E.M a ∨ (∃ c, fixed[a]? = some c) ∨
+  rest : ∀ a : Nat, Mc a = X.T.start E.M a ∨ (∃ c, fixed[a]? = some c) ∨
     ∃ b v c, moved[b]? = some (v, c) ∧ a = atx b (X.wins[v]!.d.val E)
 
 theorem clearOf_out {X : XEnv} {all : Bool} {a w : Nat} (h : clearOf X all a = true) (hw : w < X.wins.size)
@@ -143,13 +145,16 @@ variable {fixed : Std.HashMap Nat Cell} {moved : Std.HashMap Nat (Nat × Cell)} 
 
 /-- A byte at a fixed place that no written window reaches. -/
 theorem AcctRel.read_fixed (hX : XOk E X δ) (h : AcctRel E X fixed moved Mc) {a : Nat} (hc : clearOf X false a = true) :
-    ((fixed[a]?).getD (.src a)).Is E X.wins (Mc a) ∧ ((fixed[a]?).getD (.src a)).Ok X.wins := by
+    ((fixed[a]?).getD (X.org a)).Is E X.wins (Mc a) ∧ ((fixed[a]?).getD (X.org a)).Ok X.wins := by
   cases hf : fixed[a]? with
   | some c => exact ⟨(h.fix a c hf).1, (h.fix a c hf).2.1⟩
   | none =>
-    refine ⟨?_, trivial⟩
     rcases h.rest a with e | ⟨c, e⟩ | ⟨b, v, c, e, he⟩
-    · exact e
+    · simp only [Option.getD_none, XEnv.org]
+      unfold FissionCert.Shape.start at e
+      cases hk : X.T.known a with
+      | none => rw [hk] at e; exact ⟨e, trivial⟩
+      | some b => rw [hk] at e; exact ⟨e, trivial⟩
     · rw [hf] at e; cases e
     · obtain ⟨-, -, w, hw, rfl, hwr, hfx⟩ := h.mov b v c e
       have hz := (hw.at hX)
@@ -168,7 +173,10 @@ theorem AcctRel.read_win (hX : XOk E X δ) (h : AcctRel E X fixed moved Mc) {w a
     exact ⟨this.1, this.2.1⟩
   · intro hn
     rcases h.rest (atx a (X.wins[w]!.d.val E)) with e | ⟨c, e⟩ | ⟨b, v, c, e, he⟩
-    · exact e
+    · have hz := hw.at hX
+      unfold FissionCert.Shape.start at e
+      rw [hX.org w _ hw.1 hfx (by omega) (by omega)] at e
+      exact e
     · have hz := hw.at hX
       rcases clearOf_out (h.fix _ c e).2.2 hw.1 (.inl rfl) hfx with g | g <;> omega
     · obtain ⟨-, -, u, hu, rfl, hwr, -⟩ := h.mov b v c e
@@ -289,6 +297,7 @@ structure SameRest (τ τ' : XSt) : Prop where
   used : τ'.used = τ.used
   hops : τ'.hops = τ.hops
   calls : τ'.calls = τ.calls
+  ret : τ'.ret = τ.ret ∧ τ'.retPid = τ.retPid
 
 /-- Offset `o` of region `r` is where `p` is, for an access of `len` bytes. -/
 def PlaceAt (F : FEnv) (E : World) (len : Nat) (wr : Bool) (r : Rgn) (o : Nat) : Place → Prop
@@ -385,7 +394,7 @@ theorem writeCell_sound (hX : XOk E F.X δ) (hf : F.f.Ok) (h : MemRel F E τ B M
       subst hc
       refine ⟨⟨Mc, ⟨fun j hj => ?_, fun j hj => by simpa [updB] using h.heap j hj,
         fun j hj hl => by simpa [updB] using h.pad j hj hl, fun j a hl => by simpa [updB] using h.input j a hl, h.acct, h.out⟩⟩,
-        ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+        ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
       have := h.stack j hj
       unfold stackCell at this ⊢
       simp only [Std.HashMap.getElem?_insert, updB, true_and]
@@ -398,7 +407,7 @@ theorem writeCell_sound (hX : XOk E F.X δ) (hf : F.f.Ok) (h : MemRel F E τ B M
       subst hc
       refine ⟨⟨Mc, ⟨fun j hj => by simpa [updB, stackCell] using h.stack j hj, fun j hj => ?_,
         fun j hj hl => by simpa [updB] using h.pad j hj hl, fun j a hl => by simpa [updB] using h.input j a hl, h.acct, h.out⟩⟩,
-        ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+        ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
       have := h.heap j hj
       simp only [ins, updB, true_and]
       split
@@ -412,7 +421,7 @@ theorem writeCell_sound (hX : XOk E F.X δ) (hf : F.f.Ok) (h : MemRel F E τ B M
       · rename_i hl
         cases hc
         refine ⟨⟨Mc, ⟨fun j hj => by simpa [updB, stackCell] using h.stack j hj, fun j hj => by simpa [updB] using h.heap j hj,
-          fun j hj hl => ?_, fun j a hl' => ?_, h.acct, h.out⟩⟩, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+          fun j hj hl => ?_, fun j a hl' => ?_, h.acct, h.out⟩⟩, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
         · have := h.pad j hj hl
           simp only [ins, updB, true_and]
           split
@@ -428,7 +437,7 @@ theorem writeCell_sound (hX : XOk E F.X δ) (hf : F.f.Ok) (h : MemRel F E τ B M
             fun j hj hl' => ?_, fun j a' hl' => ?_, h.acct.write_fixed hX hcl hg.1 hg.2,
             fun x hx => by
               have ne : x ≠ a := fun e => hx _ (e ▸ hl)
-              simpa [upd, ne] using h.out x hx⟩⟩, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+              simpa [upd, ne] using h.out x hx⟩⟩, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
           · have ne : j ≠ o + i := fun e => by rw [e, hl] at hl'; cases hl'
             simpa [updB, ne] using h.pad j hj hl'
           · by_cases e : j = o + i
@@ -450,7 +459,7 @@ theorem writeCell_sound (hX : XOk E F.X δ) (hf : F.f.Ok) (h : MemRel F E τ B M
         fun j hj hl' => ?_, fun j a' hl' => ?_, h.acct.write_win hX hin (hwr rfl) hfx hs hg.1 hg.2,
         fun x hx => by
           have ne : x ≠ atx (a + i) (F.X.wins[w]!.d.val E) := fun e => hx _ (e ▸ hl)
-          simpa [upd, ne] using h.out x hx⟩⟩, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+          simpa [upd, ne] using h.out x hx⟩⟩, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
       · have ne : j ≠ o + i := fun e => by rw [e, hl] at hl'; cases hl'
         simpa [updB, ne] using h.pad j hj hl'
       · by_cases e : j = o + i
@@ -511,7 +520,7 @@ theorem writeCells_sound (hX : XOk E F.X δ) (hf : F.f.Ok) {len : Nat} {r : Rgn}
   | nil =>
     intro k τ B Mc h _ _ hc
     cases hc
-    refine ⟨B, Mc, h, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, fun r' j => ?_⟩
+    refine ⟨B, Mc, h, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, fun r' j => ?_⟩
     rw [if_neg]
     simp only [List.length_nil]
     omega
@@ -528,7 +537,7 @@ theorem writeCells_sound (hX : XOk E F.X δ) (hf : F.f.Ok) {len : Nat} {r : Rgn}
         have := hg (i + 1) (by simpa using hi)
         simpa [show k + 1 + i = k + (i + 1) by omega] using this) hc
       refine ⟨B', Mc', m2, ⟨s2.pc.trans s1.pc, s2.regs.trans s1.regs, s2.frames.trans s1.frames, s2.stk0.trans s1.stk0,
-        s2.used.trans s1.used, s2.hops.trans s1.hops, s2.calls.trans s1.calls⟩, fun r' j => ?_⟩
+        s2.used.trans s1.used, s2.hops.trans s1.hops, s2.calls.trans s1.calls, s2.ret.1.trans s1.ret.1, s2.ret.2.trans s1.ret.2⟩, fun r' j => ?_⟩
       rw [e2]
       simp only [List.length_cons, updB]
       by_cases hr : r' = r
@@ -578,6 +587,16 @@ structure FrameIs (E : World) (f : FrameA) (g : CallFrame) : Prop where
   r10 : RegIs E f.r10 g.savedR10
   ret : g.returnPc = f.ret
 
+/-- The return data is what `τ` says, if it says anything. -/
+def RetIs (E : World) (ws : Array Win) (τ : XSt) (s : VmState) : Prop :=
+  ∀ cs, τ.ret = some cs → s.returnData.size = cs.length ∧ (∀ i, (h : i < cs.length) → cs[i].Good E ws (s.returnData.get! i)) ∧ s.returnProgramId = τ.retPid
+
+theorem RetIs.same {E : World} {ws : Array Win} {τ τ' : XSt} {s : VmState} (h : RetIs E ws τ s) (r : SameRest τ τ') : RetIs E ws τ' s := by
+  intro cs hc
+  rw [r.ret.1] at hc
+  rw [r.ret.2]
+  exact h cs hc
+
 structure Sim (F : FEnv) (E : World) (c0 : Int) (τ : XSt) (s : VmState) : Prop where
   pc : s.pc = τ.pc
   nregs : s.regs.size = 11
@@ -588,6 +607,7 @@ structure Sim (F : FEnv) (E : World) (c0 : Int) (τ : XSt) (s : VmState) : Prop 
   cu : s.cu.toInt = c0 - charge E τ
   shape : Shaped F s.mem
   mem : ∃ Mc, MemRel F E τ (bytesOf s.mem) Mc
+  ret : RetIs E F.X.wins τ s
 
 /-- What the checker's context is, and what holds of the instruction it is in. -/
 structure FOk (F : FEnv) : Prop where

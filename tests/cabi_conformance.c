@@ -1398,18 +1398,23 @@ static void test_region_mem(void) {
     printf("[region-mem] overlap, copy-on-write, entry edges, budgets and comparisons PASS\n");
 }
 
-/* The program and the tapes of `Trjitt/Decompile/FissionTapeWitness.lean`, as bytes: an account's word
- * is raised by one if it is at least 5. */
-#define FX_WORDS 96U
+/* The program, the transaction and the tapes of `Trjitt/Decompile/FissionTapeWitness.lean`, as bytes: an account's
+ * word is raised by one if it is at least 5. */
+#define FX_WORDS 128U
+#define FX_WORD_AT ((1U << 24) + 8U)     /* account 1's data in the tape's memory, */
+#define FX_WORD_VA 10432                 /* and in the program's input */
 static uint32_t certify_words(uint64_t w[FX_WORDS], const uint64_t (*ops)[2], uint32_t n_ops, uint64_t units) {
     uint32_t n = 0U;
-    const uint64_t head[8] = {1U, 1000U, 1U, 0U, 3U, n_ops, 0U, 0U};         /* one frame, three constants */
-    for (uint32_t i = 0U; i < 8U; i++) w[n++] = head[i];
-    w[n++] = 0U;                                                             /* its program, r0..r10 */
-    for (uint32_t r = 0U; r < 11U; r++) w[n++] = r == 1U ? 0x400000000ULL : r == 10U ? 0x200001000ULL : 0U;
-    const uint64_t rest[11] = {1000U, 0U, 0U, 8U, 1U, 0U, 8U, 8U,            /* units, sizes; input 0..7 is account 0 */
-                               994U, 0U, 0U};                                /* as it ended */
-    for (uint32_t i = 0U; i < 11U; i++) w[n++] = rest[i];
+    const uint64_t head[14] = {2U, 1000U, 0U, 0U, 0U, 0U, 0U, 2U, 1U, 0U, 3U, n_ops, 0U, 0U};  /* two accounts, one instruction, three constants */
+    for (uint32_t i = 0U; i < 14U; i++) w[n++] = head[i];
+    const uint64_t accts[2][4] = {{1U | 2U | 16U, 0U, 0U, 0U}, {1U | 4U | 8U, UINT64_MAX, 8U, 0U}};    /* the program; a signer's, writable */
+    for (uint32_t a = 0U; a < 2U; a++) {
+        for (uint32_t i = 0U; i < 4U; i++) w[n++] = accts[a][i];
+        for (uint32_t i = 0U; i < 4U; i++) w[n++] = a * 0x0101010101010101ULL;                 /* address */
+        for (uint32_t i = 0U; i < 4U; i++) w[n++] = 0U;                                        /* owner */
+    }
+    const uint64_t ix[5] = {0U, 2U, 0U, 0U, 0x0100U};                                          /* program 0 on accounts 0 and 1, no data */
+    for (uint32_t i = 0U; i < 5U; i++) w[n++] = ix[i];
     w[n++] = 5U; w[n++] = 1U; w[n++] = units;
     for (uint32_t i = 0U; i < n_ops; i++) { w[n++] = ops[i][0]; w[n++] = ops[i][1]; }
     return n;
@@ -1418,22 +1423,22 @@ static uint32_t certify_words(uint64_t w[FX_WORDS], const uint64_t (*ops)[2], ui
 
 static void test_certify_fission_tape(void) {
     const SbpfWord prog[8] = {
-        sbpf(0x79, 2, 1, 0, 0), sbpf(0xA5, 2, 0, 4, 5), sbpf(0x07, 2, 0, 0, 1), sbpf(0x7B, 1, 2, 0, 0),
+        sbpf(0x79, 2, 1, FX_WORD_VA, 0), sbpf(0xA5, 2, 0, 4, 5), sbpf(0x07, 2, 0, 0, 1), sbpf(0x7B, 1, 2, FX_WORD_VA, 0),
         sbpf(0xB7, 0, 0, 0, 0), sbpf(0x95, 0, 0, 0, 0), sbpf(0xB7, 0, 0, 0, 1), sbpf(0x95, 0, 0, 0, 0)};
     size_t len = 0U;
     uint8_t *elf = build_sbpf_elf(3U, (const uint8_t *)prog, sizeof(prog), NULL, 0U, 0ULL, &len);
     const uint8_t *elfs[1] = {elf};
     const uint64_t lens[1] = {(uint64_t)len};
     enum { LOAD = 2, ADD = 3, SUB = 4, LTU = 27, GUARD = 46, STORE = 47, OUT = 48, RANGE = 51, STOREX = 53 };
-    const uint64_t good[6][2]   = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, 8), FX(OUT, 0, 2, 0, 0, 0)};
-    const uint64_t open_[6][2]  = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(0, 0, 0, 0, 0, 0),     FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, 8), FX(OUT, 0, 2, 0, 0, 0)};
-    const uint64_t other[6][2]  = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 1, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, 8), FX(OUT, 0, 2, 0, 0, 0)};
-    const uint64_t value[6][2]  = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 0, 0, 0), FX(STORE, 8, 6, 0, 0, 8), FX(OUT, 0, 2, 0, 0, 0)};
-    const uint64_t place[6][2]  = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, 16), FX(OUT, 0, 2, 0, 0, 0)};
-    const uint64_t none[6][2]   = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(0, 0, 0, 0, 0, 0),      FX(OUT, 0, 2, 0, 0, 0)};
-    const uint64_t window[8][2] = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(SUB, 0, 3, 0, 0, 0),
-                                   FX(RANGE, 0, 7, 1, 0, 0), FX(STOREX, 8, 6, 8, 0, 8), FX(OUT, 0, 2, 0, 0, 0)};
-    const uint64_t unknown[6][2] = {FX(LOAD, 8, 0, 0, 0, 8), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, 8), FX(200, 0, 2, 0, 0, 0)};
+    const uint64_t good[6][2]   = {FX(LOAD, 8, 0, 0, 0, FX_WORD_AT), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, FX_WORD_AT), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t open_[6][2]  = {FX(LOAD, 8, 0, 0, 0, FX_WORD_AT), FX(LTU, 0, 3, 0, 0, 0), FX(0, 0, 0, 0, 0, 0),     FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, FX_WORD_AT), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t other[6][2]  = {FX(LOAD, 8, 0, 0, 0, FX_WORD_AT), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 1, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, FX_WORD_AT), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t value[6][2]  = {FX(LOAD, 8, 0, 0, 0, FX_WORD_AT), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 0, 0, 0), FX(STORE, 8, 6, 0, 0, FX_WORD_AT), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t place[6][2]  = {FX(LOAD, 8, 0, 0, 0, FX_WORD_AT), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, FX_WORD_AT + 8U), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t none[6][2]   = {FX(LOAD, 8, 0, 0, 0, FX_WORD_AT), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(0, 0, 0, 0, 0, 0),      FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t window[8][2] = {FX(LOAD, 8, 0, 0, 0, FX_WORD_AT), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(SUB, 0, 3, 0, 0, 0),
+                                   FX(RANGE, 0, 7, 1, 0, 0), FX(STOREX, 8, 6, 8, 0, FX_WORD_AT), FX(OUT, 0, 2, 0, 0, 0)};
+    const uint64_t unknown[6][2] = {FX(LOAD, 8, 0, 0, 0, FX_WORD_AT), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, FX_WORD_AT), FX(200, 0, 2, 0, 0, 0)};
     const struct { const char *what; const uint64_t (*ops)[2]; uint32_t n; uint64_t units; int32_t want; } t[] = {
         {"the recording's own tape", good, 6U, 6U, 1}, {"a dropped guard", open_, 6U, 6U, 0}, {"a guard the other way", other, 6U, 6U, 0},
         {"a store of another value", value, 6U, 6U, 0}, {"a store at another place", place, 6U, 6U, 0}, {"a dropped store", none, 6U, 6U, 0},

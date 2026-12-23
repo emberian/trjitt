@@ -1,4 +1,5 @@
 import Trjitt.Decompile.FissionTapeCert
+import Trjitt.Decompile.FissionTapeProgram
 import Trjitt.ArenaSlabs
 
 /-!
@@ -17,244 +18,56 @@ set_option linter.deprecated false
 
 /-! ## The world at another instruction -/
 
-/-- `E` for an instruction that found the accounts' memory `m`. -/
-def World.at (E : World) (m : Mem) : World := { E with M1 := m }
+/-! ## The instructions of a transaction -/
 
 section
-variable {E : World} {m : Mem}
+variable {E : World} {X : XEnv} {δ : Nat → Int} {c0 : Int}
 
-theorem at_val (x : Atom) : x.val (E.at m) = x.val E := by cases x <;> rfl
-
-theorem at_node (n : Node) : n.val (E.at m) = n.val E := by
-  cases n <;> simp only [Node.val, at_val] <;> rfl
-
-theorem at_ok {t : Tab} (h : Ok E t) : Ok (E.at m) t := fun i n hn => by rw [at_node]; exact h i n hn
-
-theorem at_is (ws : Array Win) (b : UInt8) (c : Cell) : c.Is (E.at m) ws b = c.Is E ws b := by
-  cases c <;> simp only [Cell.Is, at_val] <;> rfl
-
-theorem at_xok {X : XEnv} {δ : Nat → Int} (h : XOk E X δ) : XOk (E.at m) X δ where
-  facts := ⟨h.facts.truth, h.facts.eqc⟩
-  wins := {
-    ok := fun w hw => by
-      have := h.wins.ok w hw
-      exact ⟨by simpa only [at_val] using this.d, by simpa only [at_val] using this.disp, this.lt, this.low, this.high, this.zlo, this.zhi,
-        this.slo, this.shi⟩
-    rep := fun w hw => by simpa only [at_val] using h.wins.rep w hw
-    apart := h.wins.apart }
-
-theorem at_calls {X : XEnv} (h : CallsOk E X) : CallsOk (E.at m) X := by
-  have e : Atom.val (E.at m) = Atom.val E := funext at_val
-  unfold CallsOk
-  rw [e]
-  exact h
-
-theorem at_acct {X : XEnv} {fixed : Std.HashMap Nat Cell} {moved : Std.HashMap Nat (Nat × Cell)} {Mc : Mem} :
-    AcctRel (E.at m) X fixed moved Mc ↔ AcctRel E X fixed moved Mc := by
-  constructor
-  · intro h
-    exact ⟨by simpa only [at_is] using h.fix, by simpa only [at_is, at_val] using h.mov, fun a => by have := h.rest a; simp only [at_val] at this ⊢; exact this⟩
-  · intro h
-    exact ⟨by simpa only [at_is] using h.fix, by simpa only [at_is, at_val] using h.mov, fun a => by have := h.rest a; simp only [at_val] at this ⊢; exact this⟩
-
-theorem at_charge (τ : XSt) : charge (E.at m) τ = charge E τ := by simp only [charge, at_val]
-
-end
-
-/-! ## Into an instruction, and out of it -/
-
-theorem pos_lay {f : Frame} (hf : f.Ok) {a j : Nat} (h : f.pos a = some j) : f.lay j = some a := by
-  unfold Frame.pos at h
-  rw [Option.map_eq_some_iff] at h
-  obtain ⟨s, hs, rfl⟩ := h
-  rw [← Array.find?_toList] at hs
-  have h1 := List.find?_some hs
-  simp only [decide_eq_true_eq] at h1
-  rw [lay_of hf (List.mem_of_find?_eq_some hs) (by omega)]
-  congr 1
-  omega
-
-theorem pos_none {f : Frame} {a : Nat} (h : f.pos a = none) (j : Nat) : f.lay j ≠ some a := by
-  intro g
-  obtain ⟨s, hs, h1, h2, h3⟩ := lay_span g
-  unfold Frame.pos at h
-  rw [Option.map_eq_none_iff, ← Array.find?_toList, List.find?_eq_none] at h
-  have := h s hs
-  simp only [decide_eq_true_eq] at this
-  omega
-
-theorem image_get {f : Frame} {M : Mem} {j : Nat} (hj : j < f.base.size) :
-    (f.image M).get! j = match f.lay j with
-      | some a => M a
-      | none => f.base.get! j := by
-  show (Array.ofFn (n := f.base.size) fun j => match f.lay j.val with
-      | some a => M a
-      | none => f.base.get! j.val)[j]! = _
-  rw [getElem!_pos _ j (by simpa using hj)]
-  simp
-
-section
-variable {E : World} {F : FEnv} {Mc : Mem} {c0 : Int} {τ : XSt}
-
-/-- The checker's state as an instruction starts. -/
-def startOf (f : Frame) (P : Prog) (τ : XSt) : XSt :=
-  { τ with
-    pc := P.p.entryPc, regs := f.regs.map (some ∘ .k), frames := #[], stack := {}, stk0 := f.stack, heap := {}, pad := {},
-    used := τ.used + f.gap }
-
-theorem start_charge : charge E (startOf F.f F.P τ) = charge E τ + F.f.gap := by
-  simp only [charge, startOf]; omega
-
-theorem entry_sim (hF : FOk F) (hA : AcctRel E F.X τ.fixed τ.moved Mc) {cu : Int64} (hcu : cu.toInt = c0 - charge E τ)
-    (h0 : c0 < 2 ^ 40) (hc : (charge E (startOf F.f F.P τ) : Int) ≤ c0) :
-    Sim F (E.at Mc) c0 (startOf F.f F.P τ) (F.f.entry F.P Mc (Int64.ofInt (cu.toInt - F.f.gap))) := by
-  have hr : F.f.regs.size = 11 := hF.frame.2.2.1
-  exact {
-    pc := rfl
-    nregs := hr
-    nsym := by simp [startOf, hr]
-    regs := fun i hi a ha => by
-      simp only [startOf, Array.getD_eq_getD_getElem?, Array.getElem?_map] at ha
-      rw [Array.getElem?_eq_getElem (by omega)] at ha
-      simp only [Option.map_some, Function.comp, Option.getD_some, Option.some.injEq] at ha
-      subst ha
-      show F.f.regs[i]! = F.f.regs[i]
-      rw [getElem!_pos F.f.regs i (by omega)]
-    nframes := rfl
-    frames := fun i hi => by simp [startOf] at hi
-    cu := by
-      rw [at_charge]
-      rw [start_charge] at hc ⊢
-      show (Int64.ofInt (cu.toInt - F.f.gap)).toInt = _
-      rw [Int64.toInt_ofInt, hcu, Int.bmod_def, show ((Int64.size : Nat) : Int) = 2 ^ 64 from rfl]
-      split <;> omega
-    shape := ⟨rfl, zeroByteArray_size _, rfl, rfl, zeroByteArray_size _, rfl, rfl, Array.size_ofFn, rfl, rfl, rfl, rfl⟩
-    mem := ⟨Mc, {
-      stack := fun j hj => by
-        refine ⟨?_, ?_⟩ <;> simp only [stackCell, startOf, Std.HashMap.getElem?_empty, hj, if_true]
-        · exact ArenaSlabs.zeroByteArray_get! _ _
-        · trivial
-      heap := fun j hj => by
-        refine ⟨?_, ?_⟩ <;> simp only [startOf, Std.HashMap.getElem?_empty, Option.getD_none]
-        · exact ArenaSlabs.zeroByteArray_get! _ _
-        · trivial
-      pad := fun j hj hl => by
-        refine ⟨?_, ?_⟩ <;> simp only [startOf, Std.HashMap.getElem?_empty, Option.getD_none]
-        · show (F.f.image Mc).get! j = _
-          rw [image_get hj, hl]
-        · trivial
-      input := fun j a hl => by
-        show (F.f.image Mc).get! j = _
-        rw [image_get (lay_lt hF.frame hl), hl]
-      acct := at_acct.mpr hA
-      out := fun a _ => rfl }⟩ }
-
-theorem back_eq (hF : FOk F) {s : VmState} {M1 Mc' : Mem} (h : MemRel F (E.at M1) τ (bytesOf s.mem) Mc') : F.f.back M1 s.mem.input.data = Mc' := by
-  funext a
-  unfold Frame.back
+theorem ixCells_ok {T : FissionCert.Shape} {i : Nat} {x : Ix} (hx : T.ixs[i]? = some x) : DataIs E X (ixCells i x) (T.ixByte E.M i) := fun j hj => by
+  have hd : T.ixs.getD i default = x := by rw [Array.getD_eq_getD_getElem?, hx]; rfl
+  have hc : (ixCells i x)[j] = if x.vary.any fun v => v.1 ≤ j ∧ j < v.1 + v.2 then .src (ixAt i + j) else .k (x.data.get! j) := by simp [ixCells]
+  rw [hc]
+  unfold FissionCert.Shape.ixByte
+  simp only [hd]
   split
-  · rename_i j hp
-    exact h.input j a (pos_lay hF.frame hp)
-  · rename_i hp
-    exact (h.out a (pos_none hp)).symm
+  · exact ⟨rfl, trivial⟩
+  · exact ⟨rfl, trivial⟩
 
-/-- The handler `sys` keeps the contract of the system calls the checker follows, its clock is the one
-the tape reads, and it derives addresses with SHA-256 and the curve. -/
-def Honest (P : Prog) (M : Mem) (sys : SyscallHandler) : Prop :=
-  ∃ sv, Sym.SysOkOn sysKeys P.p.cfg sv 1 {} sys ∧
-    ∃ b, sv.find SYSVAR_CLOCK_ID = some b ∧ b.size = 40 ∧ ∀ j, j < 40 → b.get! j = M (clockAt + j)
-
-/-- What running the instructions `fs` comes to, when the checker's run of them came to `r`. -/
-def Ends (E : World) (X : XEnv) (sys : SysOf) (n : Nat) (code : UInt64) (c0 : Int) (i : Nat) (fs : List Frame) (Mc : Mem) (cu : Int64) (r : Bool × XSt) : Prop :=
-  (r.1 = true ∧ ∃ Mf, runFrames sys X.Ps n i fs Mc cu = some (.done Mf (c0 - charge E r.2)) ∧ AcctRel E X r.2.fixed r.2.moved Mf) ∨
-    (r.1 = false ∧ runFrames sys X.Ps n i fs Mc cu = some (.failed (i + fs.length - 1) code (c0 - charge E r.2)) ∧ fs ≠ [] ∧ code ≠ 0)
-
-theorem runAll_spec {X : XEnv} {δ : Nat → Int} {sys : SysOf} (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps = X.Ps)
-    (hS : ∀ P ∈ X.Ps, Honest P E.M (sys P)) {code : UInt64} (h0 : c0 < 2 ^ 40) {fuel n : Nat} (hn : c0 ≤ n) :
-    ∀ (fs : List Frame) (τ : XSt), Spec E (runAll X code fuel fs τ) fun r => charge E τ ≤ charge E r.2 ∧ ((charge E r.2 : Int) ≤ c0 →
-      ∀ (i : Nat) (Mc : Mem) (cu : Int64), AcctRel E X τ.fixed τ.moved Mc → cu.toInt = c0 - charge E τ → Ends E X sys n code c0 i fs Mc cu r) := by
-  intro fs
-  induction fs with
-  | nil =>
-    intro τ
-    exact Spec.pure ⟨Nat.le_refl _, fun _ i Mc cu hA hcu => .inl ⟨rfl, Mc, by rw [runFrames, hcu], hA⟩⟩
-  | cons f fs ih =>
-    intro τ
+/-- **The instructions, one after the other.** -/
+theorem runAll_spec (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps = X.Ps) (hD : Distinct X.T E.M) (h0 : c0 < 2 ^ 40) {base : Handlers}
+    (hB : ∀ P ∈ X.Ps, ∀ n, BaseOk X.T E.M P (base P n)) {n : Nat} (hn : c0 ≤ n) (code : UInt64) :
+    ∀ (xs : List Ix) (i : Nat) (τ : XSt), (∀ j, xs[j]? = X.T.ixs[i + j]?) → Spec E (runAll X code i xs τ) fun r => charge E τ ≤ charge E r.2 ∧ ((charge E r.2 : Int) ≤ c0 →
+      ∀ Mc, AcctRel E X τ.fixed τ.moved Mc →
+        (r.1 = true ∧ ∃ Mf, runIxs X.T E.M X.Ps base n i xs Mc (c0 - charge E τ) = some (.done Mf (c0 - charge E r.2)) ∧ AcctRel E X r.2.fixed r.2.moved Mf) ∨
+          (r.1 = false ∧ code ≠ 0 ∧ ∃ k, runIxs X.T E.M X.Ps base n i xs Mc (c0 - charge E τ) = some (.failed k code (c0 - charge E r.2)))) := by
+  intro xs
+  induction xs with
+  | nil => intro i τ _; exact Spec.pure ⟨Nat.le_refl _, fun _ Mc hA => .inl ⟨rfl, Mc, by rw [runIxs], hA⟩⟩
+  | cons x xs ih =>
+    intro i τ hx
     unfold runAll
-    split
-    · rename_i P hPs
-      refine Spec.guard fun hl => ?_
-      have hF : FOk { X := X, P := P, pi := f.prog, f := f, cx := ctxOf P f } := ⟨rfl, hl.1, hl.2⟩
-      have hrun : Spec E (run { X := X, P := P, pi := f.prog, f := f, cx := ctxOf P f } fuel (startOf f P τ)) fun τ' =>
-          charge E τ + f.gap ≤ charge E τ' ∧ ((charge E τ' : Int) ≤ c0 → ∀ (Mc : Mem) (cu : Int64), AcctRel E X τ.fixed τ.moved Mc →
-            cu.toInt = c0 - charge E τ → ∃ s' Mc', runFuel P.p (sys P) n (f.entry P Mc (Int64.ofInt (cu.toInt - f.gap))) = .halt .ok s' ∧
-              s'.cu.toInt = c0 - charge E τ' ∧ f.back Mc s'.mem.input.data = Mc' ∧ AcctRel E X τ'.fixed τ'.moved Mc' ∧
-              ∀ x, τ'.regs.getD 0 none = some x → s'.getReg 0 = x.val E) := by
-        intro t τ' t' e ok
-        have hg := run_grows _ _ t τ' t' e ok
-        have hsc := start_charge (E := E) (F := { X := X, P := P, pi := f.prog, f := f, cx := ctxOf P f }) (τ := τ)
-        dsimp only at hsc
-        refine ⟨by rw [← hsc]; exact hg, fun hc Mc cu hA hcu => ?_⟩
-        have H : Hyp { X := X, P := P, pi := f.prog, f := f, cx := ctxOf P f } (E.at Mc) δ (sys P) := {
-          xok := at_xok hX
-          fok := hF
-          calls := at_calls hC
-          prog := hPs
-          progs := hP
-          sys := ⟨hS P (Array.mem_of_getElem? hPs)⟩ }
-        obtain ⟨s', k, e1, e2, e3⟩ := run_spec H fuel _ _ (entry_sim hF hA hcu h0 (by dsimp only; omega)) t τ' t' e (at_ok ok) (by rw [at_charge]; exact hc)
-        rw [at_charge, at_charge] at e3
-        obtain ⟨Mc', hm⟩ := e2.mem
-        refine ⟨s', Mc', ?_, by rw [← at_charge (m := Mc)]; exact e2.cu, back_eq hF hm, at_acct.mp hm.acct, fun x hx => ?_⟩
-        · have := e1 (n - k)
-          rwa [show k + (n - k) = n by omega] at this
-        · have := e2.regs 0 (by decide) x hx
-          rw [at_val] at this
-          exact this
-      refine Spec.bind hrun fun τ' hτ => Spec.bind (P := fun x => τ'.regs.getD 0 none = some x) ?_ fun x hx => Spec.bind Spec.table fun t ok => ?_
-      · unfold XSt.reg
-        split
-        · rename_i x hx; exact Spec.pure hx
-        · exact Spec.fail
-      · split
-        · rename_i v hv
-          have hxv := Facts.value_sound hX.facts ok hv
-          split
-          · rename_i hv0
-            refine (ih τ').mono fun r hr => ⟨by omega, fun hc i Mc cu hA hcu => ?_⟩
-            obtain ⟨s', Mc', g1, g2, g3, g4, g5⟩ := hτ.2 (by omega) Mc cu hA hcu
-            have g0 : s'.getReg 0 = 0 := by rw [g5 x hx, hxv, hv0]
-            have hstep : runFrames sys X.Ps n i (f :: fs) Mc cu = runFrames sys X.Ps n (i + 1) fs Mc' s'.cu := by
-              rw [runFrames, hPs]
-              dsimp only
-              rw [g1]
-              dsimp only
-              rw [if_pos g0, g3]
-            rcases hr.2 hc (i + 1) Mc' s'.cu g4 g2 with ⟨b1, Mf, b2, b3⟩ | ⟨b1, b2, b3, b4⟩
-            · exact .inl ⟨b1, Mf, by rw [hstep]; exact b2, b3⟩
-            · refine .inr ⟨b1, ?_, by simp, b4⟩
-              rw [hstep, b2]
-              congr 2
-              simp only [List.length_cons]
-              omega
-          · rename_i hv0
-            refine Spec.guard fun hcode => Spec.pure ⟨by dsimp only; omega, fun hc i Mc cu hA hcu => .inr ⟨rfl, ?_, by simp, by rw [← hcode.1]; exact hv0⟩⟩
-            obtain ⟨s', Mc', g1, g2, g3, g4, g5⟩ := hτ.2 hc Mc cu hA hcu
-            have g0 : s'.getReg 0 = code := by rw [g5 x hx, hxv, hcode.1]
-            have hfs : fs = [] := List.isEmpty_iff.mp hcode.2
-            subst hfs
-            rw [runFrames, hPs]
-            dsimp only
-            rw [g1]
-            dsimp only
-            rw [if_neg (by rw [g0, ← hcode.1]; exact hv0), g0, g2]
-            rfl
-        · exact Spec.fail
-    · exact Spec.fail
+    have hxi : X.T.ixs[i]? = some x := by have := hx 0; simpa using this.symm
+    have hrun : Spec E (program X stepLimit 9 (some (X.T.top i)) (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map X.T.useOf) (ixCells i x) τ) fun r =>
+        charge E τ ≤ charge E r.2 ∧ ((charge E r.2 : Int) ≤ c0 → ∀ Mc, AcctRel E X τ.fixed τ.moved Mc →
+          Ends E X c0 false (fun _ => 2 ^ 24 - 8) (x.accts.toList.map X.T.useOf) Mc
+            (runProgram X.T E.M X.Ps base n 9 (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map X.T.useOf) (X.T.top i) (X.T.ixByte E.M i) (ixCells i x).length Mc (c0 - charge E τ)) r) :=
+      fun t a t' e ok => ⟨program_grows _ _ _ _ _ _ _ t a t' e ok, fun hc Mc hA =>
+        program_spec hX hC hP hD h0 hB hn 9 (some (X.T.top i)) _ _ _ _ τ Mc (X.T.top i) (X.T.ixByte E.M i) (.inl rfl) (ixCells_ok hxi) hA t a t' e ok hc⟩
+    refine Spec.bind hrun fun r hr => Spec.ite (fun hz => ?_) fun hz => Spec.guard fun hcode => Spec.pure ⟨hr.1, fun hc Mc hA => .inr ⟨rfl, by rw [← hcode]; exact hz, i, ?_⟩⟩
+    · refine (ih (i + 1) r.2 fun j => by have := hx (j + 1); rw [List.getElem?_cons_succ] at this; rw [this]; congr 1; omega).mono fun q hq => ⟨by omega, fun hc Mc hA => ?_⟩
+      obtain ⟨M', rt, e1, e2, -, -⟩ := (hr.2 (by omega) Mc hA).1 hz
+      have hstep : runIxs X.T E.M X.Ps base n i (x :: xs) Mc (c0 - charge E τ) = runIxs X.T E.M X.Ps base n (i + 1) xs M' (c0 - charge E r.2) := by
+        rw [runIxs]
+        rw [show (ixCells i x).length = x.data.size by simp [ixCells]] at e1
+        rw [e1]
+      rw [hstep]
+      exact hq.2 hc M' e2
+    · have e1 := (hr.2 hc Mc hA).2 hz
+      rw [runIxs]
+      rw [show (ixCells i x).length = x.data.size by simp [ixCells]] at e1
+      rw [e1, hcode]
 
 end
-
-/-! ## The stores -/
 
 /-- Where a store goes. -/
 def StoreAt.addr (E : World) (X : XEnv) (s : StoreAt) : Nat :=
@@ -545,76 +358,212 @@ theorem applyStores_spec {Mf : Mem} : ∀ l : List (Nat × MemWidth × UInt64), 
         · exact hc
         · exact g2 q hq
 
-/-- The stores leave the memory the programs leave. -/
-theorem stores_eq (hX : XOk E X δ) (hM : E.M = M) {τ : XSt} {Mf : Mem} (hA : AcctRel E X τ.fixed τ.moved Mf) {ss : List StoreAt}
-    (hm : ∀ s ∈ ss, Matches E X Mf τ s) (hall : allStored X ss τ = true) :
-    applyStores M (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse = Mf := by
-  funext a
-  have h1 := applyStores_spec (M := M) (Mf := Mf) (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse (fun q hq i hi => by
-    simp only [List.mem_reverse, List.mem_map] at hq
-    obtain ⟨s, hs, rfl⟩ := hq
-    exact (hm s hs i hi).1) a
-  rcases h1 with g | ⟨g1, g2⟩
-  · exact g
-  · rw [g1]
-    have none_at : ∀ s ∈ ss, ∀ i, i < s.w.bytes.toNat → a ≠ s.addr E X + i := fun s hs i hi e => by
-      refine g2 (s.addr E X, s.w, s.x.val E) (by simp only [List.mem_reverse, List.mem_map]; exact ⟨s, hs, rfl⟩) ?_
-      dsimp only
-      omega
-    unfold allStored at hall
-    rw [Bool.and_eq_true, Bool.and_eq_true, Std.HashMap.all_eq_true_iff_forall_mem_getElem, Std.HashMap.all_eq_true_iff_forall_mem_getElem] at hall
-    obtain ⟨⟨c1, c2⟩, -⟩ := hall
-    change ∀ a (h : a ∈ τ.fixed), decide (τ.fixed[a] = .src a ∨ (coverOf ss).contains (a, false) = true) = true at c1
-    change ∀ a (h : a ∈ τ.moved), decide (τ.moved[a].2 = .srcx a τ.moved[a].1 ∨ (coverOf ss).contains (a, true) = true) = true at c2
-    rcases hA.rest a with g | ⟨c, g⟩ | ⟨b, v, c, g, ga⟩
-    · rw [g, hM]
-    · obtain ⟨hin, e⟩ := Std.HashMap.getElem?_eq_some_iff.mp g
-      rcases of_decide_eq_true (c1 a hin) with q | q
-      · have := (hA.fix a c g).1
-        rw [← e, q] at this
-        simp only [Cell.Is] at this
-        rw [this, hM]
-      · obtain ⟨s, hs, i, hi, e2⟩ := coverOf_mem q
-        have hn : s.win = none := by simpa using congrArg Prod.snd e2
-        refine absurd ?_ (none_at s hs i hi)
-        have : a = s.a + i := (congrArg Prod.fst e2).symm
-        simp only [StoreAt.addr, hn]
+/-- What `deadOf` lists has no lamports, before and after. -/
+theorem deadOf_spec (hX : XOk E X δ) {τ : XSt} : ∀ ts : List Nat, Spec E (deadOf X τ ts) fun l => ∀ u ∈ l, (∀ i, i < 8 → τ.fixed[u * 2 ^ 24 + i]? = some (.k 0)) ∧ readM E.M (u * 2 ^ 24) .b8 = 0 := by
+  intro ts
+  induction ts with
+  | nil => exact Spec.pure fun u hu => by cases hu
+  | cons u0 ts ih =>
+    unfold deadOf
+    refine Spec.bind ih fun l hl => Spec.ite (fun hz => Spec.bind (node_spec _) fun x hx => Spec.bind Spec.table fun tb ok => ?_) fun _ => Spec.pure hl
+    by_cases hv : X.facts.value tb x = some 0
+    · rw [if_pos hv]
+      refine Spec.pure fun u hu => ?_
+      rcases List.mem_cons.mp hu with rfl | hu
+      · refine ⟨fun i hi => by simpa using all_range hz i hi, ?_⟩
+        have := Facts.value_sound hX.facts ok hv
+        rw [hx] at this
         exact this
-    · obtain ⟨hin, e⟩ := Std.HashMap.getElem?_eq_some_iff.mp g
-      rcases of_decide_eq_true (c2 b hin) with q | q
-      · have := (hA.mov b v c g).1
-        rw [e] at q
-        dsimp only at q
-        rw [q] at this
-        simp only [Cell.Is] at this
-        rw [ga, this, hM]
-      · obtain ⟨s, hs, i, hi, e2⟩ := coverOf_mem q
-        have hb : s.a + i = b := congrArg Prod.fst e2
-        cases hw : s.win with
-        | none => rw [hw] at e2; simp at e2
-        | some w =>
-          obtain ⟨p1, p2, p3⟩ := (hm s hs i hi).2 w hw
-          rw [hb] at p1 p2 p3
+      · exact hl u hu
+    · rw [if_neg hv]; exact Spec.pure hl
+
+theorem readM_ext {A B : Mem} {a : Nat} (h : ∀ i, i < 8 → A (a + i) = B (a + i)) : readM A a .b8 = readM B a .b8 :=
+  wordIs_eq (readM_is A a .b8) fun i hi => (h i hi).symm
+
+theorem leftOk_data {dead : List Nat} {cov : Std.HashMap (Nat × Bool) Unit} {a u : Nat} {c : Cell} (hk : X.T.known a = none) (hs : a / 2 ^ 24 = u) (hu : u ≠ 192)
+    (h : leftOk X dead cov a c = true) : c = .src a ∨ cov.contains (a, false) = true ∨ u ∈ dead := by
+  unfold leftOk XEnv.org at h
+  rw [hk] at h
+  dsimp only at h
+  rw [hs, if_neg hu] at h
+  simpa only [Bool.or_eq_true, List.contains_eq_mem, decide_eq_true_eq] using h
+
+theorem leftOk_meta {dead : List Nat} {cov : Std.HashMap (Nat × Bool) Unit} {a u : Nat} {b : UInt8} {c : Cell} (hk : X.T.known a = some b) (hs : a / 2 ^ 24 = 192) (hu : a % 2 ^ 24 / 40 = u)
+    (h : leftOk X dead cov a c = true) : c = .k b ∨ u ∈ dead := by
+  unfold leftOk XEnv.org at h
+  rw [hk] at h
+  dsimp only at h
+  rw [hs, if_pos rfl, hu] at h
+  simpa only [Bool.or_eq_true, List.contains_eq_mem, decide_eq_true_eq] using h
+
+theorem meta_slot {u j : Nat} (hu : u ≤ 125) (hj : j < 40) : (metaAt u + j) / 2 ^ 24 = 192 ∧ (metaAt u + j) % 2 ^ 24 / 40 = u := by
+  have e : metaAt u + j = (40 * u + j) + 2 ^ 24 * 192 := by unfold metaAt; omega
+  have h : 40 * u + j < 2 ^ 24 := by omega
+  rw [e, Nat.add_mul_div_left _ _ (by decide), Nat.add_mul_mod_self_left, Nat.div_eq_of_lt h, Nat.mod_eq_of_lt h]
+  exact ⟨by omega, by omega⟩
+
+theorem readM_zero {A : Mem} {a : Nat} (h : ∀ i, i < 8 → A (a + i) = 0) : readM A a .b8 = 0 :=
+  (wordIs_eq (v := 0) (b := fun _ => 0) (fun i _ => by rw [byteOf_zero]; split <;> rfl) fun i hi => h i hi).symm
+
+/-- The accounts `A` are the accounts `B`, in the shape `T`: the same lamports, and of every account that has
+some, the same data; and `B` has its owner and length as they were on `M`. -/
+def SameAccts (T : FissionCert.Shape) (M A B : Mem) : Prop :=
+  ∀ u, u < T.accts.size → lamOf A u = lamOf B u ∧ (lamOf B u ≠ 0 →
+    (∀ j, j < 40 → B (metaAt u + j) = T.start M (metaAt u + j)) ∧ ∀ o, o < (T.acct u).dlen → A (u * 2 ^ 24 + 8 + o) = B (u * 2 ^ 24 + 8 + o))
+
+theorem stores_same (hX : XOk E X δ) (hM : E.M = M) (hT : shapeOk X.T = true) {τ : XSt} {Mf : Mem} (hA : AcctRel E X τ.fixed τ.moved Mf) {ss : List StoreAt} {dead : List Nat}
+    (hdead : ∀ u ∈ dead, (∀ i, i < 8 → τ.fixed[u * 2 ^ 24 + i]? = some (.k 0)) ∧ readM E.M (u * 2 ^ 24) .b8 = 0)
+    (hm : ∀ s ∈ ss, Matches E X Mf τ s) (hall : allStored X dead ss τ = true) :
+    SameAccts X.T M (applyStores M (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse) Mf := by
+  unfold allStored at hall
+  rw [Bool.and_eq_true, Bool.and_eq_true, Std.HashMap.all_eq_true_iff_forall_mem_getElem, Std.HashMap.all_eq_true_iff_forall_mem_getElem] at hall
+  obtain ⟨⟨c1, c2⟩, -⟩ := hall
+  change ∀ a (h : a ∈ τ.fixed), leftOk X dead (coverOf ss) a τ.fixed[a] = true at c1
+  change ∀ a (h : a ∈ τ.moved), decide (τ.moved[a].2 = .srcx a τ.moved[a].1 ∨ (coverOf ss).contains (a, true) = true) = true at c2
+  have left : ∀ a c, τ.fixed[a]? = some c → leftOk X dead (coverOf ss) a c = true := fun a c h => by
+    obtain ⟨hin, e⟩ := Std.HashMap.getElem?_eq_some_iff.mp h
+    rw [← e]; exact c1 a hin
+  -- a byte that the shape says nothing of, and that is no byte of a dead account
+  have at_a : ∀ a, X.T.known a = none → (∀ c, τ.fixed[a]? = some c → c = .src a ∨ (coverOf ss).contains (a, false) = true) →
+      applyStores M (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse a = Mf a := fun a hk hf => by
+    have h1 := applyStores_spec (M := M) (Mf := Mf) (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse (fun q hq i hi => by
+      simp only [List.mem_reverse, List.mem_map] at hq
+      obtain ⟨s, hs, rfl⟩ := hq
+      exact (hm s hs i hi).1) a
+    rcases h1 with g | ⟨g1, g2⟩
+    · exact g
+    · rw [g1]
+      have none_at : ∀ s ∈ ss, ∀ i, i < s.w.bytes.toNat → a ≠ s.addr E X + i := fun s hs i hi e => by
+        refine g2 (s.addr E X, s.w, s.x.val E) (by simp only [List.mem_reverse, List.mem_map]; exact ⟨s, hs, rfl⟩) ?_
+        dsimp only
+        omega
+      rcases hA.rest a with g | ⟨c, g⟩ | ⟨b, v, c, g, ga⟩
+      · rw [g, FissionCert.Shape.start, hk, hM]; rfl
+      · rcases hf c g with q | q
+        · have := (hA.fix a c g).1
+          rw [q] at this
+          simp only [Cell.Is] at this
+          rw [this, hM]
+        · obtain ⟨s, hs, i, hi, e2⟩ := coverOf_mem q
+          have hn : s.win = none := by simpa using congrArg Prod.snd e2
           refine absurd ?_ (none_at s hs i hi)
-          rw [ga, p3 v c g, p1.rep_at hX, p2]
+          have : a = s.a + i := (congrArg Prod.fst e2).symm
+          simp only [StoreAt.addr, hn]
+          exact this
+      · obtain ⟨hin, e⟩ := Std.HashMap.getElem?_eq_some_iff.mp g
+        rcases of_decide_eq_true (c2 b hin) with q | q
+        · have := (hA.mov b v c g).1
+          rw [e] at q
+          dsimp only at q
+          rw [q] at this
+          simp only [Cell.Is] at this
+          rw [ga, this, hM]
+        · obtain ⟨s, hs, i, hi, e2⟩ := coverOf_mem q
+          have hb : s.a + i = b := congrArg Prod.fst e2
+          cases hw : s.win with
+          | none => rw [hw] at e2; simp at e2
+          | some w =>
+            obtain ⟨p1, p2, p3⟩ := (hm s hs i hi).2 w hw
+            rw [hb] at p1 p2 p3
+            refine absurd ?_ (none_at s hs i hi)
+            rw [ga, p3 v c g, p1.rep_at hX, p2]
+  unfold shapeOk at hT
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hT
+  obtain ⟨hn, hd⟩ := hT
+  intro u hu
+  have hdl : (X.T.acct u).dlen + 8 ≤ 2 ^ 24 := by
+    have := Array.all_eq_true.mp hd u hu
+    have e : X.T.acct u = X.T.accts[u] := by unfold FissionCert.Shape.acct; rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hu]; rfl
+    rw [e]; simpa using this
+  have known : ∀ o, o < 8 + (X.T.acct u).dlen → X.T.known (u * 2 ^ 24 + o) = none ∧ (u * 2 ^ 24 + o) / 2 ^ 24 = u := fun o ho => by
+    have e1 : (u * 2 ^ 24 + o) / 2 ^ 24 = u := by omega
+    have e2 : (u * 2 ^ 24 + o) % 2 ^ 24 = o := by omega
+    refine ⟨?_, e1⟩
+    unfold FissionCert.Shape.known
+    simp only [e1, e2]
+    rw [if_neg (by omega), if_neg (by omega)]
+  by_cases hdu : u ∈ dead
+  · obtain ⟨h1, h2⟩ := hdead u hdu
+    have zf : ∀ i, i < 8 → Mf (u * 2 ^ 24 + i) = 0 := fun i hi => (hA.fix _ _ (h1 i hi)).1
+    have zm : ∀ i, i < 8 → M (u * 2 ^ 24 + i) = 0 := fun i hi => by
+      have := readM_is E.M (u * 2 ^ 24) .b8 i hi
+      rw [h2, byteOf_zero] at this
+      rw [← hM]
+      exact (this.trans (if_pos (show i < 8 from hi))).symm
+    have hlf : lamOf Mf u = 0 := readM_zero zf
+    refine ⟨readM_ext fun i hi => ?_, fun hne => absurd hlf hne⟩
+    have h1 := applyStores_spec (M := M) (Mf := Mf) (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse (fun q hq i hi => by
+      simp only [List.mem_reverse, List.mem_map] at hq
+      obtain ⟨s, hs, rfl⟩ := hq
+      exact (hm s hs i hi).1) (u * 2 ^ 24 + i)
+    rcases h1 with g | ⟨g, -⟩
+    · exact g
+    · rw [g, zm i hi, zf i hi]
+  · have fine : ∀ o, o < 8 + (X.T.acct u).dlen → applyStores M (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse (u * 2 ^ 24 + o) = Mf (u * 2 ^ 24 + o) := fun o ho => by
+      obtain ⟨k1, k2⟩ := known o ho
+      refine at_a _ k1 fun c hc => ?_
+      rcases leftOk_data k1 k2 (by omega) (left _ _ hc) with q | q | q
+      · exact .inl q
+      · exact .inr q
+      · exact absurd q hdu
+    refine ⟨readM_ext fun i hi => fine i (by omega), fun _ => ⟨fun j hj => ?_, fun o ho => ?_⟩⟩
+    · obtain ⟨e1, e2⟩ := meta_slot (u := u) (j := j) (by omega) hj
+      have hks : ∃ b, X.T.known (metaAt u + j) = some b := by unfold FissionCert.Shape.known; simp only [e1, if_true]; exact ⟨_, rfl⟩
+      obtain ⟨b, hb⟩ := hks
+      have hst : X.T.start M (metaAt u + j) = b := by rw [FissionCert.Shape.start, hb]; rfl
+      rw [hst]
+      rcases hA.rest (metaAt u + j) with g | ⟨c, g⟩ | ⟨b', v, c, g, ga⟩
+      · rw [g, FissionCert.Shape.start, hb]; rfl
+      · rcases leftOk_meta hb e1 e2 (left _ _ g) with q | q
+        · have h1 := (hA.fix _ _ g).1
+          rw [q] at h1
+          exact h1
+        · exact absurd q hdu
+      · obtain ⟨-, -, w, hw, rfl, -, hfx⟩ := hA.mov b' v c g
+        have hz := hw.at hX
+        rw [hw.rep_at hX] at ga
+        have := hX.org w (metaAt u + j) hw.1 hfx (by omega) (by omega)
+        rw [hb] at this
+        cases this
+    · have := fine (8 + o) (by omega)
+      rwa [← Nat.add_assoc] at this
 
 end
 
 /-! ## The theorem -/
 
-/-- What a kept path promises of the instructions `fs`, started on the accounts' memory `M` with
-`start` units left of `limit`: they run to their ends and leave `M'`, or the last of them returns
-the error `code` and nothing changes; `u` is what the transaction has then used of `limit`. -/
-def Promise (sys : SysOf) (Ps : Array Prog) (fuel : Nat) (c : Cert) (M M' : Mem) (u : UInt64) : Prop :=
-  runFrames sys Ps fuel 0 c.frames.toList M (Int64.ofInt c.start) = some (.done M' (c.limit - u.toNat)) ∨
-    (runFrames sys Ps fuel 0 c.frames.toList M (Int64.ofInt c.start) = some (.failed (c.frames.size - 1) c.code (c.limit - u.toNat)) ∧ M' = M ∧ c.code ≠ 0)
+/-- What a kept path promises: on the reference machine the transaction's instructions run to their ends and
+leave the accounts of `M'`; or one of them returns the error `code`, and nothing changes. `u` is what the
+transaction has then used of its limit. -/
+def Promise (base : Handlers) (Ps : Array Prog) (fuel : Nat) (c : Cert) (M M' : Mem) (u : UInt64) : Prop :=
+  (∃ Mf, runIxs c.shape M Ps base fuel 0 c.shape.ixs.toList (c.shape.start M) c.limit = some (.done Mf (c.limit - u.toNat)) ∧ SameAccts c.shape M M' Mf) ∨
+    ((∃ k, runIxs c.shape M Ps base fuel 0 c.shape.ixs.toList (c.shape.start M) c.limit = some (.failed k c.code (c.limit - u.toNat))) ∧ M' = M ∧ c.code ≠ 0)
 
-/-- **A certified tape does what the programs do.** On every state of the accounts where its guards
-hold, with every handler that keeps the system calls' contract, the instructions the certificate
-lists run on the reference machine to the memory and the units the tape gives, or fail as recorded. -/
-theorem certifyFissionTape_sound {Ps : Array Prog} {c : Cert} (hc : certifyFissionTape Ps c = true) {sys : SysOf} {M M' : Mem} {u : UInt64}
-    (hS : ∀ P ∈ Ps, Honest P M (sys P)) (ht : evalTape Ps c.tape M = some (M', u)) {fuel : Nat} (hfuel : c.start ≤ fuel) :
-    u.toNat ≤ c.limit ∧ Promise sys Ps fuel c M M' u := by
+/-- The windows see nothing that the shape knows. -/
+theorem winsKnown_ok {T : FissionCert.Shape} {ws : Array Win} (h : winsKnown T ws = true) {w a : Nat} (hw : w < ws.size) (hf : ws[w]!.fixedAt = false) (h1 : ws[w]!.zlo ≤ a) (h2 : a < ws[w]!.zhi) :
+    T.known a = none := by
+  have := Array.all_eq_true.mp h w hw
+  rw [← getElem!_pos ws w hw, hf, Bool.false_or] at this
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, slotOf, ne_eq, decide_not, Bool.not_eq_true', decide_eq_false_iff_not] at this
+  obtain ⟨⟨e1, e2⟩, e3⟩ := this
+  have e1 := of_decide_eq_true e1
+  have e2 := of_decide_eq_true e2
+  have e3 := e3.imp of_decide_eq_true of_decide_eq_true
+  unfold FissionCert.Shape.known
+  dsimp only
+  rw [if_neg (by omega), if_neg]
+  intro g
+  have e : a / 2 ^ 24 = ws[w]!.zlo / 2 ^ 24 := by omega
+  rw [e] at g
+  omega
+
+/-- **A certified tape does what the transaction does.** On every state of the accounts where its guards hold,
+with system calls that keep their contracts (`BaseOk`) and accounts of different addresses, the transaction of
+the certificate's shape runs on the reference machine, with every program its programs call, to the accounts and
+the units the tape gives, or fails as recorded. -/
+theorem certifyFissionTape_sound {Ps : Array Prog} {c : Cert} (hc : certifyFissionTape Ps c = true) {base : Handlers} {M M' : Mem} {u : UInt64}
+    (hS : ∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) (hD : Distinct c.shape M) (ht : evalTape Ps c.tape M = some (M', u)) {fuel : Nat} (hfuel : c.limit ≤ fuel) :
+    u.toNat ≤ c.limit ∧ Promise base Ps fuel c M M' u := by
   unfold evalTape at ht
   rw [Option.map_eq_some_iff] at ht
   obtain ⟨fin, hrun, he⟩ := ht
@@ -638,7 +587,7 @@ theorem certifyFissionTape_sound {Ps : Array Prog} {c : Cert} (hc : certifyFissi
     refine (?_ : Spec E (certifyTM Ps c) fun _ => _) {} un T hr okT
     clear hr hwf okT hc hE un T
     unfold certifyTM
-    refine Spec.guard fun hform => ?_
+    refine Spec.guard fun hform => Spec.guard fun hshape => ?_
     have hsz : fin.vals.size = c.tape.consts.size + c.tape.ops.size := by simpa using (trun_vals _ _ _ hrun).1
     have hlen : c.tape.ops.toList.length = c.tape.ops.size := by simp
     have hrefs : ∀ i, (hi : i < c.tape.ops.toList.length) → ∀ a ∈ c.tape.ops.toList[i].refs, a < c.tape.consts.size + i := fun i hi a ha => by
@@ -687,16 +636,18 @@ theorem certifyFissionTape_sound {Ps : Array Prog} {c : Cert} (hc : certifyFissi
         dsimp only
         omega
       have hW := winsOk hw hreps hap
-      generalize hXd : ({ Ps := Ps, facts := factsOf tab vals c.tape.ops.toList {}, wins := withReps ws.toArray reps, calls := (callsOf c.tape vals).toArray } : XEnv) = X
-      have hX : XOk E X fun i => deltaOf E ws.toArray[i]! := by rw [← hXd]; exact ⟨facts, hW⟩
+      refine Spec.guard fun hknown => ?_
+      generalize hXd : ({ Ps := Ps, facts := factsOf tab vals c.tape.ops.toList {}, wins := withReps ws.toArray reps, calls := (callsOf c.tape vals).toArray, T := c.shape } : XEnv) = X
+      have hX : XOk E X fun i => deltaOf E ws.toArray[i]! := by rw [← hXd]; exact ⟨facts, hW, fun w a h1 h2 h3 h4 => winsKnown_ok hknown h1 h2 h3 h4⟩
       have hC : CallsOk E X := callsOk eP eM hform hrun eT vn vc (by rw [← hXd]) (by rw [← hXd])
       have hXP : X.Ps = Ps := by rw [← hXd]
+      have hXT : X.T = c.shape := by rw [← hXd]
       intro t a t' hcrun ok'
       revert hcrun ok'
       revert t a t'
       change Spec E _ _
-      by_cases hsl : c.start < 2 ^ 40
-      · refine Spec.bind (runAll_spec (c0 := c.start) (n := fuel) hX hC (by rw [eP, hXP]) (sys := sys) (by rw [hXP, eM]; exact hS) (by omega) (by omega) _ _) fun r hr => ?_
+      by_cases hsl : c.limit < 2 ^ 40
+      · refine Spec.bind (runAll_spec (c0 := c.limit) (n := fuel) hX hC (by rw [eP, hXP]) (by rw [hXT, eM]; exact hD) (by omega) (base := base) (by rw [hXP, hXT, eM]; exact hS) (by omega) c.code _ 0 _ (fun j => by rw [hXT]; simp)) fun r hr => ?_
         obtain ⟨okb, τ⟩ := r
         obtain ⟨-, hr⟩ := hr
         dsimp only at hr ⊢
@@ -709,29 +660,24 @@ theorem certifyFissionTape_sound {Ps : Array Prog} {c : Cert} (hc : certifyFissi
           · obtain ⟨b1, b2, b3, b4⟩ := hu
             have uval : (opnd vals un).val E = fin.units := by rw [vc un (by omega), eT, u1]
             rw [uval] at b4
-            have hstart : (Int64.ofInt c.start).toInt = c.start := by
-              rw [Int64.toInt_ofInt, Int.bmod_def, show ((Int64.size : Nat) : Int) = 2 ^ 64 from rfl]
-              split <;> omega
-            have hends := hr (by omega) 0 M (Int64.ofInt c.start) ⟨fun a c h => by simp at h, fun a v c h => by simp at h, fun a => .inl (by rw [eM])⟩ (by
-              rw [hstart]; simp [charge])
-            have hcu : (c.start : Int) - charge E τ = c.limit - fin.units.toNat := by omega
+            have hends := hr (by omega) (X.T.start E.M) ⟨fun a c h => by simp at h, fun a v c h => by simp at h, fun a => .inl rfl⟩
+            have hcu : (c.limit : Int) - charge E τ = c.limit - fin.units.toNat := by omega
+            rw [show ((c.limit : Int) - (charge E { pc := 0, regs := #[], stk0 := 0 } : Nat)) = c.limit by simp [charge], hcu, hXT, hXP, eM] at hends
             refine Spec.bind (Spec.except fun ss hss => hss) fun ss hss => ?_
             obtain ⟨st1, st2⟩ := stores_spec hX.wins (fun k hk => by rw [vc k hk, eT]) _ _ _ hrun (by simp; omega) hrefs hss
             simp only [List.append_nil] at st1
             unfold finish Promise
-            rcases hends with ⟨d1, Mf, d2, d3⟩ | ⟨d1, d2, d3, d4⟩
-            · dsimp only at d1 d2 d3
+            rcases hends with ⟨d1, Mf, d2, d3⟩ | ⟨d1, d4, k, d2⟩
+            · replace d1 : okb = true := d1
               rw [if_pos d1]
-              refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.ensure fun hall => ⟨by omega, .inl ?_⟩
-              rw [st1, stores_eq hX eM d3 hm hall, ← hcu, ← hXP]
-              exact d2
-            · dsimp only at d1 d2 d4
+              refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (deadOf_spec hX _) fun dead hdead => Spec.ensure fun hall => ⟨by omega, .inl ⟨Mf, d2, ?_⟩⟩
+              rw [st1, ← hXT]
+              exact stores_same hX eM (by rw [hXT]; exact hshape) d3 hdead hm hall
+            · replace d1 : okb = false := d1
               rw [if_neg (by rw [d1]; decide)]
-              refine Spec.ensure fun hemp => ⟨by omega, .inr ⟨?_, ?_, d4⟩⟩
-              · rw [← hcu, ← hXP, d2]
-                simp
-              · rw [st1, List.isEmpty_iff.mp hemp]
-                rfl
+              refine Spec.ensure fun hemp => ⟨by omega, .inr ⟨⟨k, d2⟩, ?_, d4⟩⟩
+              rw [st1, List.isEmpty_iff.mp hemp]
+              rfl
           · unfold trueGuards at hg
             rw [List.mem_filterMap] at hg
             obtain ⟨o, ho, hg⟩ := hg
@@ -759,18 +705,39 @@ theorem certifyFissionTape_sound {Ps : Array Prog} {c : Cert} (hc : certifyFissi
         · exact Spec.fail
     · exact Spec.fail
 
+/-- **Two paths that hold on one state agree.** Certified paths of one shape and limit take the same units; both end,
+with the same accounts, or both fail. So it does not matter which of a structure's paths is tried first. -/
+theorem certified_agree {Ps : Array Prog} {a b : Cert} (ha : certifyFissionTape Ps a = true) (hb : certifyFissionTape Ps b = true) (hs : a.shape = b.shape) (hl : a.limit = b.limit)
+    {base : Handlers} {M A B : Mem} {u v : UInt64} (hS : ∀ P ∈ Ps, ∀ n, BaseOk a.shape M P (base P n)) (hD : Distinct a.shape M)
+    (ea : evalTape Ps a.tape M = some (A, u)) (eb : evalTape Ps b.tape M = some (B, v)) :
+    u = v ∧ ((A = M ∧ B = M ∧ a.code = b.code) ∨ ∃ Mf, SameAccts a.shape M A Mf ∧ SameAccts a.shape M B Mf) := by
+  obtain ⟨a1, a2⟩ := certifyFissionTape_sound ha hS hD ea (Nat.le_refl _)
+  obtain ⟨b1, b2⟩ := certifyFissionTape_sound hb (by rw [← hs]; exact hS) (by rw [← hs]; exact hD) eb (Nat.le_refl _)
+  unfold Promise at a2 b2
+  rw [← hs, ← hl] at b2
+  rw [← hl] at b1
+  have units : ∀ {x y : UInt64}, ((a.limit : Int) - x.toNat = a.limit - y.toNat) → x = y := fun h => UInt64.toNat.inj (by omega)
+  rcases a2 with ⟨Ma, r1, s1⟩ | ⟨⟨k, r1⟩, c1, -⟩ <;> rcases b2 with ⟨Mb, r2, s2⟩ | ⟨⟨k', r2⟩, c2, -⟩ <;> rw [r1] at r2 <;> injection r2 with r2
+  · injection r2 with e1 e2
+    subst e1
+    exact ⟨units e2, .inr ⟨Ma, s1, s2⟩⟩
+  · cases r2
+  · cases r2
+  · injection r2 with e0 e1 e2
+    exact ⟨units e2, .inl ⟨c1, c2, e1⟩⟩
+
 /-- **What a 1 of `trjitt_certify_fission_tape` means**: the words are a certificate whose tape does
-what the programs in the ELF files do. -/
+what the transaction does with the programs in the ELF files. -/
 theorem certifyWords_sound {elfs : Array ByteArray} {w : ByteArray} (h : certifyWords elfs w = 1) :
     ∃ Ps c, elfs.mapM progOf = .ok Ps ∧ parse w = .ok c ∧
-      ∀ (sys : SysOf) (M M' : Mem) (u : UInt64), (∀ P ∈ Ps, Honest P M (sys P)) → evalTape Ps c.tape M = some (M', u) →
-        ∀ fuel, c.start ≤ fuel → u.toNat ≤ c.limit ∧ Promise sys Ps fuel c M M' u := by
+      ∀ (base : Handlers) (M M' : Mem) (u : UInt64), (∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) → Distinct c.shape M → evalTape Ps c.tape M = some (M', u) →
+        ∀ fuel, c.limit ≤ fuel → u.toNat ≤ c.limit ∧ Promise base Ps fuel c M M' u := by
   unfold certifyWords at h
   split at h
   · rename_i Ps c h1 h2
     split at h
     · rename_i hc
-      exact ⟨Ps, c, h1, h2, fun sys M M' u hS ht fuel hf => certifyFissionTape_sound hc hS ht hf⟩
+      exact ⟨Ps, c, h1, h2, fun base M M' u hS hD ht fuel hf => certifyFissionTape_sound hc hS hD ht hf⟩
     · cases h
   · cases h
 

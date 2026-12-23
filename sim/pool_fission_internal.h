@@ -68,15 +68,17 @@ typedef struct FxCall {
     uint8_t    elf_sha256[32];  /* of the callee's program */
 } FxCall;
 
-/* What a kept path's run looked like to the programs it went through, for the certificate checker
- * (`pool_fission_cert.c`). `bad`: it did something the checker has no notion of (an inner call). */
-#define FX_CERT_FRAMES 64U
+/* What a kept path's run was, for the certificate checker (`pool_fission_cert.c`), beside the transaction's
+ * shape. `bad`: a program ran as native code, so nothing is known of it. */
+#define FX_CERT_PROGS 64U
 typedef struct FxCertWin { uint64_t root, range; uint32_t lo, hi, wrote, node; } FxCertWin;    /* `node`: the root's */
 typedef struct FxCertRun {
-    uint64_t *words; size_t n_words, cap_words;
-    uint32_t  n_frames, n_spans, bad, n_wins;
-    const TrjittSimdProgram *prog[FX_CERT_FRAMES];
-    uint8_t   elf_sha256[FX_CERT_FRAMES][32];     /* another handle of a program is the same program */
+    uint32_t  n_progs, bad, n_wins;
+    uint64_t  heap, r0;                           /* `r0`: what the last instruction returned */
+    uint64_t  rent[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    uint8_t   rent_sysvar[17];
+    const TrjittSimdProgram *prog[FX_CERT_PROGS];
+    uint8_t   elf_sha256[FX_CERT_PROGS][32];      /* another handle of a program is the same program */
     FxCertWin win[FX_MAX_WIN];
 } FxCertRun;
 
@@ -227,10 +229,11 @@ void      fx_slicer_set_keep(FxSlicer *s, int on);
 
 /* Have a tape checked against the programs it stands for (`pool_fission_cert.c`): 1 when the checker
  * proved it, 0 when it did not, below 0 when it could not read the certificate or (FX_CERT_OUTSIDE) was
- * not asked: the run went through an inner call, a builtin or native code. */
+ * not asked: a program ran as native code, or the engine took a fee. `sym` names the instruction data that
+ * varies and the accounts whose address does. */
 #define FX_CERT_OUTSIDE (-100)
 typedef struct FxTapeX FxTapeX;
-int32_t   fx_cert_path(const FxCertRun *c, const FxTapeX *x, uint64_t cu_limit, const TrjittPathAccount *ac, uint32_t n_ac, uint32_t path);
+int32_t   fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym, uint32_t path);
 
 /* Re-run a recorded call on actual arguments. Returns the instructions it executed (what it
  * costs in compute units) with the results, or -1 when the run leaves what was recorded (another

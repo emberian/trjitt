@@ -1,10 +1,10 @@
-import Trjitt.Decompile.FissionTapeExec
+import Trjitt.Decompile.FissionTapeInner
 
 /-!
 # The check of a kept path
 
 `certifyFissionTape` checks a tape of the recorder (`sim/pool_fission.c`) against the programs it
-was recorded from, given how they were entered (`Cert`). What it accepts is proved of the programs
+was recorded from, on a transaction of a given shape (`Cert`). What it accepts is proved of the programs
 in `FissionTapeSound.lean`. The certificate comes from the recorder and is not trusted: windows,
 their extents and the compute-unit limit are hints that the check bears out or refuses.
 -/
@@ -29,11 +29,10 @@ structure WinHint where
 
 structure Cert where
   tape : FissionTape
-  frames : Array Frame
+  shape : Shape
   wins : Array WinHint
-  /-- The transaction's compute-unit limit, and what it has left at its first instruction. -/
+  /-- The transaction's compute-unit limit. -/
   limit : Nat
-  start : Nat
   /-- The last instruction's result. -/
   code : UInt64
   deriving Inhabited
@@ -261,13 +260,10 @@ def storesOf (X : XEnv) (vals : Array Atom) : List FissionOp → Except String (
     | none => .error "a store through no window"
   | _ :: l => storesOf X vals l
 
-/-- What `word` needs to know of an instruction, where there is none. -/
-def noFrame (X : XEnv) : FEnv := { X := X, P := ⟨default, .empty, 0⟩, pi := 0, f := default, cx := ctxOf ⟨default, .empty, 0⟩ default }
-
 /-- Byte `i` of where a store goes, as the programs left it. -/
 def cellOf (X : XEnv) (τ : XSt) (s : StoreAt) (i : Nat) : Cell :=
   match s.win with
-  | none => (τ.fixed[s.a + i]?).getD (.src (s.a + i))
+  | none => (τ.fixed[s.a + i]?).getD (X.org (s.a + i))
   | some w => match τ.moved[s.a + i]? with
     | some (v, c) => if v = X.wins[w]!.rep then c else .unk
     | none => .srcx (s.a + i) X.wins[w]!.rep
@@ -279,11 +275,28 @@ def storeOk (X : XEnv) (τ : XSt) (s : StoreAt) : TM Bool := do
   let x ← word (noFrame X) cs
   return x = s.x
 
+/-- Accounts that have no lamports, neither before the transaction nor after it: there is no such
+account, and nothing is said of its data. -/
+def deadOf (X : XEnv) (τ : XSt) : List Nat → TM (List Nat)
+  | [] => pure []
+  | t :: ts => do
+    let l ← deadOf X τ ts
+    if (List.range 8).all fun i => τ.fixed[t * 2 ^ 24 + i]? = some (.k 0) then
+      let x ← node (.load .b8 (t * 2 ^ 24))
+      let tb ← table
+      return if X.facts.value tb x = some 0 then t :: l else l
+    else return l
+
+/-- What the programs left at a fixed place is as it was, or a store leaves it, or it is of no account. -/
+def leftOk (X : XEnv) (dead : List Nat) (cov : Std.HashMap (Nat × Bool) Unit) (a : Nat) (c : Cell) : Bool :=
+  let s := a / 2 ^ 24
+  c = X.org a || (if s = 192 then dead.contains (a % 2 ^ 24 / 40) else cov.contains (a, false) || dead.contains s)
+
 /-- Every byte the programs wrote is one a store leaves, or is as it was. -/
-def allStored (X : XEnv) (ss : List StoreAt) (τ : XSt) : Bool :=
+def allStored (X : XEnv) (dead : List Nat) (ss : List StoreAt) (τ : XSt) : Bool :=
   let cov : Std.HashMap (Nat × Bool) Unit := ss.foldl (init := {}) fun m s =>
     (List.range s.w.bytes.toNat).foldl (fun m i => m.insert (s.a + i, s.win.isSome) ()) m
-  τ.fixed.all (fun a c => c = .src a ∨ cov.contains (a, false)) &&
+  τ.fixed.all (leftOk X dead cov) &&
     τ.moved.all (fun a vc => vc.2 = .srcx a vc.1 ∨ cov.contains (a, true)) &&
     ss.all fun s => match s.win with
       | some w => X.wins[w]!.wrote
@@ -291,29 +304,23 @@ def allStored (X : XEnv) (ss : List StoreAt) (τ : XSt) : Bool :=
 
 /-! ## The check -/
 
-/-- The instructions in order, from where the last one left the accounts. `false`: the last one
-returned the error `code`. -/
-def runAll (X : XEnv) (code : UInt64) (fuel : Nat) : List Frame → XSt → TM (Bool × XSt)
-  | [], τ => pure (true, τ)
-  | f :: fs, τ => do
-    let some P := X.Ps[f.prog]? | fail "program"
-    ensure (f.Ok ∧ ∀ W ∈ X.wins.toList, f.WinOk W) "frame layout"
-    let F : FEnv := { X := X, P := P, pi := f.prog, f := f, cx := ctxOf P f }
-    let τ ← run F fuel { τ with
-      pc := P.p.entryPc, regs := f.regs.map (some ∘ .k), frames := #[], stack := {}, stk0 := f.stack, heap := {}, pad := {},
-      used := τ.used + f.gap }
-    let r ← τ.reg 0
-    let t ← table
-    match X.facts.value t r with
-    | some v =>
-      if v = 0 then runAll X code fuel fs τ
-      else do
-        ensure (v = code ∧ fs.isEmpty = true) "result"
-        return (false, τ)
-    | none => fail "result not known"
-
 /-- Instructions one program of a transaction may take. -/
 def stepLimit : Nat := 1400000
+
+/-- The data of instruction `i`: what differs between runs is in the tape's memory. -/
+def ixCells (i : Nat) (x : Ix) : List Cell :=
+  (List.range x.data.size).map fun j => if x.vary.any fun v => v.1 ≤ j ∧ j < v.1 + v.2 then .src (ixAt i + j) else .k (x.data.get! j)
+
+/-- The instructions from the `i`-th on, from where the last one left the accounts. `false`: the last one
+returned the error `code`. -/
+def runAll (X : XEnv) (code : UInt64) : Nat → List Ix → XSt → TM (Bool × XSt)
+  | _, [], τ => pure (true, τ)
+  | i, x :: xs, τ => do
+    let r ← program X stepLimit 9 (some (X.T.top i)) (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map X.T.useOf) (ixCells i x) τ
+    if r.1 = 0 then runAll X code (i + 1) xs r.2
+    else do
+      ensure (r.1 = code) s!"result {r.1} of instruction {i}, recorded {code}"
+      return (false, r.2)
 
 /-- The value the tape gives as the transaction's compute units. -/
 def unitsAt : List FissionOp → Option Nat → Option Nat
@@ -335,11 +342,20 @@ def storesMatch (X : XEnv) (τ : XSt) : List StoreAt → TM Unit
 def finish (X : XEnv) (τ : XSt) (ok : Bool) (ss : List StoreAt) : TM Unit :=
   if ok then do
     storesMatch X τ ss
-    ensure (allStored X ss τ = true) "a write without a store"
+    let dead ← deadOf X τ (List.range X.T.accts.size)
+    ensure (allStored X dead ss τ = true) "a write without a store"
   else ensure (ss.isEmpty = true) "stores of a transaction that failed"
+
+/-- The windows lie in the accounts' data. -/
+def winsKnown (T : Shape) (ws : Array Win) : Bool := ws.all fun W =>
+  W.fixedAt || (slotOf W.zlo = slotOf W.zhi && slotOf W.zlo ≠ 192 && (T.accts.size ≤ slotOf W.zlo || W.zhi % 2 ^ 24 ≤ 8 + (T.acct (slotOf W.zlo)).dlen))
+
+/-- The accounts fit the memory's slots. -/
+def shapeOk (T : Shape) : Bool := T.accts.size ≤ 125 && T.accts.all fun x => x.dlen + 8 ≤ 2 ^ 24
 
 def certifyTM (Ps : Array Prog) (c : Cert) : TM Unit := do
   ensure (tapeOk c.tape = true) "form"
+  ensure (shapeOk c.shape = true) "accounts"
   let ops := c.tape.ops.toList
   let vals ← canon c.tape ops (c.tape.consts.map .k)
   let tab ← table
@@ -348,11 +364,12 @@ def certifyTM (Ps : Array Prog) (c : Cert) : TM Unit := do
   let reps ← repsOf facts ws.toArray (pairs ws.length) (List.range ws.length)
   let wins := withReps ws.toArray reps
   allApart facts wins (pairs wins.size)
-  let X : XEnv := { Ps := Ps, facts := facts, wins := wins, calls := (callsOf c.tape vals).toArray }
-  let (ok, τ) ← runAll X c.code stepLimit c.frames.toList { pc := 0, regs := #[], stk0 := 0 }
+  ensure (winsKnown c.shape wins = true) "a window past the end of its account"
+  let X : XEnv := { Ps := Ps, facts := facts, wins := wins, calls := (callsOf c.tape vals).toArray, T := c.shape }
+  let (ok, τ) ← runAll X c.code 0 c.shape.ixs.toList { pc := 0, regs := #[], stk0 := 0 }
   let t ← table
   let some u := unitsAt ops none | fail "compute units"
-  ensure (unitsOk c.tape t (trueGuards vals ops) τ (opnd vals u) c.limit c.start = true) "compute units"
+  ensure (unitsOk c.tape t (trueGuards vals ops) τ (opnd vals u) c.limit c.limit = true) "compute units"
   let ss ← ofExcept (storesOf X vals ops)
   finish X τ ok ss
 
@@ -391,60 +408,49 @@ def many (n : Nat) (x : RM α) : RM (Array α) := do
   for _ in List.range n do a := a.push (← x)
   return a
 
-def rdSpan (base : ByteArray) : RM (ByteArray × Option Span) := do
-  let off ← rdN
-  let len ← rdN
-  let a ← rd
-  if a = 0xFFFFFFFFFFFFFFFF then
-    let r ← get
-    if off + len > base.size ∨ 8 * r.i + len > r.w.size then throw "span"
-    set { r with i := r.i + (len + 7) / 8 }
-    return (r.w.copySlice (8 * r.i) base off len, none)
-  else return (base, some ⟨off, len, a.toNat⟩)
+/-- `n` bytes, padded to words. -/
+def rdBytes (n : Nat) : RM ByteArray := do
+  let r ← get
+  if 8 * r.i + n > r.w.size then throw "bytes"
+  set { r with i := r.i + (n + 7) / 8 }
+  return r.w.extract (8 * r.i) (8 * r.i + n)
 
-def rdFrame (left : Nat) : RM (Frame × Nat × UInt64) := do
+def rdAcct : RM Acct := do
+  let fl ← rd
   let prog ← rdN
-  let regs ← many 11 rd
-  let cu ← rdN
-  let stack ← rdN
-  let heap ← rdN
-  let size ← rdN
-  if size > 2 ^ 28 ∨ stack > 2 ^ 24 ∨ heap > 2 ^ 24 then throw "sizes"
-  let n ← rdN
-  let mut base := zeroByteArray size
-  let mut spans := #[]
-  for _ in List.range n do
-    let (b, s) ← rdSpan base
-    base := b
-    if let some s := s then spans := spans.push s
-  let after ← rdN
-  let _ ← rd
-  let r0 ← rd
-  return ({ prog, regs, stack, heap, base, spans, gap := left - cu }, after, r0)
+  let dlen ← rdN
+  let rent ← rd
+  let key ← rdBytes 32
+  let owner ← rdBytes 32
+  return { key := if fl &&& 1 ≠ 0 then some key else none, owner, dlen, rent
+           exec := fl &&& 2 ≠ 0, signer := fl &&& 4 ≠ 0, writable := fl &&& 8 ≠ 0, prog := if fl &&& 16 ≠ 0 then some prog else none }
+
+def rdIx : RM Ix := do
+  let pid ← rdN
+  let na ← rdN
+  let nd ← rdN
+  let nv ← rdN
+  let a ← rdBytes na
+  let data ← rdBytes nd
+  let vary ← many nv do return (← rdN, ← rdN)
+  return { pid, accts := a.data.map (·.toNat), data, vary }
 
 def parse (w : ByteArray) : Except String Cert := (·.1) <$> (go.run { w })
 where go : RM Cert := do
-  unless (← rd) = 1 do throw "version"
+  unless (← rd) = 2 do throw "version"
   let limit ← rdN
-  let nf ← rdN
+  let heap ← rdN
+  let code ← rd
+  let rentVar ← rdBytes 17
+  let na ← rdN
+  let ni ← rdN
   let nw ← rdN
   let nc ← rdN
   let no ← rdN
   let ncall ← rdN
   let nro ← rdN
-  let mut frames := #[]
-  let mut left := 0
-  let mut start := 0
-  let mut code := 0
-  for i in List.range nf do
-    if i = 0 then
-      let r ← get
-      left := (Sbpf.readU64LE r.w (8 * (r.i + 12))).toNat
-      start := left
-    let (f, after, r0) ← rdFrame left
-    frames := frames.push f
-    left := after
-    code := r0
+  let accts ← many na rdAcct
+  let ixs ← many ni rdIx
   let wins ← many nw do
     let root ← rd
     let v ← rd
@@ -472,7 +478,7 @@ where go : RM Cert := do
     let outs ← many nout do return (← rd, ← rdW)
     return { prog, entry, r10, ownLo, regs, ins, outs }
   let ros ← many nro rdN
-  return { tape := { consts, ops, calls, ros }, frames, wins, limit, start, code }
+  return { tape := { consts, ops, calls, ros }, shape := { accts, ixs, heap, rentVar }, wins, limit, code }
 
 /-- A program from its ELF file, as the compiler's C interface loads it. -/
 def progOf (elf : ByteArray) : Except String Prog :=

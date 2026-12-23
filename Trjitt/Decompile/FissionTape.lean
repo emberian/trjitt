@@ -15,9 +15,8 @@ file is the tape's reference semantics, and the semantics of what it stands for:
 * `evalTape`: a tape on the accounts' memory, as `fx_tape_run` runs it. `none` is a path that
   does not hold;
 * `replay`: a callee the tape re-runs on its arguments, as `fx_call_replay` does;
-* `runFrames`: the transaction's program instructions, one after the other, each on
-  `Sbpf.runFuel` from its entry state, on an input image made from the accounts' memory, and
-  written back to it.
+* `Frame`: the input image of a program, made from the accounts' memory. What a tape stands for, a
+  transaction on the reference machine, is in `FissionTx.lean`.
 
 The accounts' memory is one flat space: address `slot * 2^24 + offset`, the `imm` of a LOAD.
 `FissionTapeCheck.lean` has the checker, `FissionTapeSound.lean` the theorem that relates the two.
@@ -416,8 +415,7 @@ structure Span where
   deriving Repr, Inhabited, DecidableEq
 
 /-- One program instruction: which program, how it is entered, and its input image: account bytes
-where a span says so, and `base` everywhere else. `gap`: units charged before it that no program
-instruction of the list took (builtin instructions). -/
+where a span says so, and `base` everywhere else. -/
 structure Frame where
   prog : Nat
   regs : Array UInt64
@@ -425,7 +423,6 @@ structure Frame where
   heap : Nat
   base : ByteArray
   spans : Array Span
-  gap : Nat
   deriving Inhabited
 
 /-- The account byte input offset `j` holds. -/
@@ -459,22 +456,5 @@ accounts are as they were before the first. -/
 inductive Result where
   | done (M : Mem) (cu : Int)
   | failed (i : Nat) (r0 : UInt64) (cu : Int)
-
-/-- The syscall handler a program runs with. -/
-abbrev SysOf := Prog → SyscallHandler
-
-/-- **The instructions on the reference machine.** `none` when one of them faults, runs out of
-units or takes more than `fuel` steps. -/
-def runFrames (sys : SysOf) (Ps : Array Prog) (fuel : Nat) : Nat → List Frame → Mem → Int64 → Option Result
-  | _, [], M, cu => some (.done M cu.toInt)
-  | i, f :: fs, M, cu =>
-    match Ps[f.prog]? with
-    | none => none
-    | some P =>
-      match runFuel P.p (sys P) fuel (f.entry P M (Int64.ofInt (cu.toInt - f.gap))) with
-      | .halt .ok s =>
-        if s.getReg 0 = 0 then runFrames sys Ps fuel (i + 1) fs (f.back M s.mem.input.data) s.cu
-        else some (.failed i (s.getReg 0) s.cu.toInt)
-      | _ => none
 
 end Trjitt.Decompile.FissionCert

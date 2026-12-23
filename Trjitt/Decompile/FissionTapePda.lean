@@ -1,7 +1,7 @@
 import Trjitt.Decompile.FissionTapeSys
 
 /-!
-# Address derivation, and all system calls
+# Address derivation
 
 The seeds, the program and the places of the results are constants under the tape's guards. So is
 the address, which the checker derives as the handler does.
@@ -38,16 +38,16 @@ theorem writeCell_same {p : Place} {i : Nat} {c : Cell} (h : writeCell F τ p i 
   cases p with
   | flat r o =>
     cases r <;> simp only [writeCell, Except.ok.injEq, reduceCtorEq] at h
-    · subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    · subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     · split at h
-      · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-      · split at h <;> cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-    · subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      · split at h <;> cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    · subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | win w a =>
     simp only [writeCell] at h
     split at h
-    · split at h <;> cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-    · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    · split at h <;> cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem writeCells_same {p : Place} : ∀ (cs : List Cell) (i : Nat) (τ : XSt), writeCells F p i cs τ = .ok τ' → SameRest τ τ' := by
   intro cs
@@ -63,7 +63,7 @@ theorem writeCells_same {p : Place} : ∀ (cs : List Cell) (i : Nat) (τ : XSt),
       have a := writeCell_same h1
       have b := ih _ _ h
       exact ⟨b.pc.trans a.pc, b.regs.trans a.regs, b.frames.trans a.frames, b.stk0.trans a.stk0, b.used.trans a.used, b.hops.trans a.hops,
-        b.calls.trans a.calls⟩
+        b.calls.trans a.calls, b.ret.1.trans a.ret.1, b.ret.2.trans a.ret.2⟩
 
 theorem knownBytes_spec (hX : XOk E F.X δ) (h : Sim F E c0 τ s) {r : Rgn} {o len : Nat} (hfit : o + len ≤ Rgn.size F r) :
     Spec E (knownBytes F τ (.flat r o) len) fun bs => bs.length = len ∧ ∀ i, i < len → (rgnData s.mem r).get! (o + i) = bs.getD i 0 := by
@@ -83,6 +83,15 @@ theorem knownBytes_spec (hX : XOk E F.X δ) (h : Sim F E c0 τ s) {r : Rgn} {o l
       rw [b2 i hi'] at this
       simpa [Cell.Is] using this
     · exact Spec.fail
+
+/-- A slice in a region is in the region's data. -/
+theorem rgn_fit {m : GuestMem} (h : Shaped F m) {r : Rgn} {o n : Nat} (hp : 0 < n) (hf : o + n ≤ Rgn.size F r) : o + n ≤ (rgnData m r).size := by
+  cases r with
+  | stack => have := h.stackN; show _ ≤ m.stack.data.size; rw [this]; exact hf
+  | heap => have := h.heapN; show _ ≤ m.heap.data.size; rw [this]; exact hf
+  | input => have := h.inputN; show _ ≤ m.input.data.size; rw [this]; exact hf
+  | rodata => show _ ≤ m.rodata.data.size; rw [h.ro]; exact hf
+  | ext i => have : o + n ≤ 0 := hf; omega
 
 theorem knownSlice_spec (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s) (ptr len : UInt64) :
     Spec E (knownSlice F τ ptr len) fun bs => bs.length = len.toNat ∧ readGuestSlice F.P.p.cfg s.mem ptr len = some ⟨bs.toArray⟩ := by
@@ -249,7 +258,7 @@ theorem findAt_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {τ
         have sr1 := writeCells_same _ _ _ hτ6
         have sr2 := writeCells_same _ _ _ hτ7
         have sr : SameRest (τ5.charged (u * (k + 1))) τ7 := ⟨sr2.pc.trans sr1.pc, sr2.regs.trans sr1.regs, sr2.frames.trans sr1.frames, sr2.stk0.trans sr1.stk0,
-          sr2.used.trans sr1.used, sr2.hops.trans sr1.hops, sr2.calls.trans sr1.calls⟩
+          sr2.used.trans sr1.used, sr2.hops.trans sr1.hops, sr2.calls.trans sr1.calls, sr2.ret.1.trans sr1.ret.1, sr2.ret.2.trans sr1.ret.2⟩
         rw [charge_sys sr] at hch
         obtain ⟨hpos, hroom, hclean⟩ := room h5 hch
         have e1 : (Contract.args s).getReg 1 = sp := hr1
@@ -351,31 +360,6 @@ theorem sysCreate_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) 
   refine Spec.bind (pin_spec hX h 1) fun a ha => Spec.bind (pin_spec hX ha.2.1 2) fun b hb => Spec.bind (pin_spec hX hb.2.1 3) fun c hc =>
     Spec.bind (pin_spec hX hc.2.1 4) fun d hd => ?_
   exact createAt_spec hX hF hS hd.2.1 (by rw [hd.2.2.1, hc.2.2.1, hb.2.2.1, ha.2.2.1]) ha.1 hb.1 hc.1 hd.1 hi
-
-/-! ## All of them -/
-
-theorem sysCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s) {k : UInt32}
-    (hi : At F s (.callSyscall k)) : Spec E (sysCall F τ k) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
-  unfold sysCall
-  split
-  · rename_i e; subst e; exact sysCopy_spec hX hF hS h true hi
-  · split
-    · rename_i e; subst e; exact sysCopy_spec hX hF hS h false hi
-    · split
-      · rename_i e; subst e; exact sysSet_spec hX hF hS h hi
-      · split
-        · rename_i e; subst e; exact sysCmp_spec hX hF hS h hi
-        · split
-          · rename_i e; subst e; exact sysLog_spec hX hF hS h hi
-          · split
-            · rename_i e; subst e; exact sysLogPubkey_spec hX hF hS h hi
-            · split
-              · rename_i e; subst e; exact sysClock_spec hX hF hS h hi
-              · split
-                · rename_i e; subst e; exact sysFind_spec hX hF hS h hi
-                · split
-                  · rename_i e; subst e; exact sysCreate_spec hX hF hS h hi
-                  · exact Spec.fail
 
 end
 

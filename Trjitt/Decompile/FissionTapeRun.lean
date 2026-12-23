@@ -66,6 +66,8 @@ theorem written_keeps {τ1 : XSt} (h : Keeps τ τ1) {p : Place} {i : Nat} {cs :
     Spec E (ofExcept (writeCells F p i cs τ1) >>= fun t => (pure (t.put r x) : TM XSt)) fun τ' => Keeps τ τ' :=
   Spec.bind (Spec.except fun _ hc => h.trans (.of_same (writeCells_same _ _ _ hc))) fun _ h' => Spec.pure (h'.trans (put_keeps _ _))
 
+theorem ret_keeps {τ1 : XSt} (h : Keeps τ τ1) (r : Option (List Cell)) (p : ByteArray) : Keeps τ { τ1 with ret := r, retPid := p } := ⟨h.used, h.hops, h.calls⟩
+
 theorem sysCall_keeps (k : UInt32) : Spec E (sysCall F τ k) fun τ' => Keeps τ τ' := by
   have copy : ∀ far, Spec E (sysCopy F far τ) fun τ' => Keeps τ τ' := fun far => by
     unfold sysCopy
@@ -75,82 +77,106 @@ theorem sysCall_keeps (k : UInt32) : Spec E (sysCall F τ k) fun τ' => Keeps τ
     · exact Spec.pure ((h.trans (charged_keeps _)).trans (put_keeps _ _))
     · exact Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ =>
         Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => written_keeps (h.trans (charged_keeps _))
-  unfold sysCall
-  split
-  · exact copy true
-  · split
-    · exact copy false
+  delta sysCall
+  refine Spec.ite (fun _ => copy true) fun _ => Spec.ite (fun _ => copy false) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ =>
+    Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ =>
+    Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.fail
+  · unfold sysSet
+    refine Spec.bind (pin_keeps 3) fun q h => ?_
+    dsimp only
+    split
+    · exact Spec.pure ((h.trans (charged_keeps _)).trans (put_keeps _ _))
+    · exact Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ =>
+        Spec.bind Spec.trivial fun _ _ => written_keeps (h.trans (charged_keeps _))
+  · unfold sysCmp
+    refine Spec.bind (pin_keeps 3) fun q h => ?_
+    dsimp only
+    refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ =>
+      Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => ?_
+    split
+    · exact Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ =>
+        Spec.bind Spec.trivial fun _ _ => written_keeps (h.trans (charged_keeps _))
+    · exact Spec.fail
+  · unfold sysLog
+    refine Spec.bind (pin_keeps 1) fun q h => ?_
+    obtain ⟨ptr, τ1⟩ := q
+    dsimp only
+    refine Spec.bind (pin_keeps 2) fun q' h' => ?_
+    obtain ⟨len, τ2⟩ := q'
+    dsimp only
+    split
+    · refine Spec.bind Spec.trivial fun _ _ => Spec.guard fun _ => ?_
+      split
+      · exact Spec.guard fun _ => Spec.pure (((h.trans h').trans (charged_keeps _)).trans (put_keeps _ _))
+      · exact Spec.bind Spec.trivial fun _ _ => Spec.guard fun _ => Spec.pure (((h.trans h').trans (charged_keeps _)).trans (put_keeps _ _))
+    · exact Spec.fail
+  · unfold sysLogPubkey
+    refine Spec.bind (pin_keeps 1) fun q h => ?_
+    dsimp only
+    split
+    · exact Spec.pure ((h.trans (charged_keeps _)).trans (put_keeps _ _))
+    · exact Spec.fail
+  · unfold sysClock
+    refine Spec.bind (pin_keeps 1) fun q h => ?_
+    dsimp only
+    refine Spec.guard fun _ => ?_
+    split
+    · exact Spec.guard fun _ => written_keeps (h.trans (charged_keeps _))
+    · exact Spec.fail
+  · unfold sysFind
+    refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.bind (pin_keeps 3) fun q3 h3 =>
+      Spec.bind (pin_keeps 4) fun q4 h4 => Spec.bind (pin_keeps 5) fun q5 h5 => ?_
+    have hk := (((h1.trans h2).trans h3).trans h4).trans h5
+    unfold findAt
+    refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => ?_
+    split
     · split
-      · unfold sysSet
-        refine Spec.bind (pin_keeps 3) fun q h => ?_
-        dsimp only
-        split
-        · exact Spec.pure ((h.trans (charged_keeps _)).trans (put_keeps _ _))
-        · exact Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ =>
-            Spec.bind Spec.trivial fun _ _ => written_keeps (h.trans (charged_keeps _))
       · split
-        · unfold sysCmp
-          refine Spec.bind (pin_keeps 3) fun q h => ?_
-          dsimp only
-          refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ =>
-            Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => ?_
-          split
-          · exact Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ =>
-              Spec.bind Spec.trivial fun _ _ => written_keeps (h.trans (charged_keeps _))
-          · exact Spec.fail
-        · split
-          · unfold sysLog
-            refine Spec.bind (pin_keeps 1) fun q h => ?_
-            dsimp only
-            refine Spec.bind (pin_keeps 2) fun q' h' => ?_
-            obtain ⟨len, τ2⟩ := q'
-            dsimp only
-            split
-            · refine Spec.bind Spec.trivial fun _ _ => Spec.guard fun _ => ?_
-              split
-              · exact Spec.guard fun _ => Spec.pure (((h.trans h').trans (charged_keeps _)).trans (put_keeps _ _))
-              · exact Spec.bind Spec.trivial fun _ _ => Spec.guard fun _ => Spec.pure (((h.trans h').trans (charged_keeps _)).trans (put_keeps _ _))
-            · exact Spec.fail
-          · split
-            · unfold sysLogPubkey
-              refine Spec.bind (pin_keeps 1) fun q h => ?_
-              dsimp only
-              split
-              · exact Spec.pure ((h.trans (charged_keeps _)).trans (put_keeps _ _))
-              · exact Spec.fail
-            · split
-              · unfold sysClock
-                refine Spec.bind (pin_keeps 1) fun q h => ?_
-                dsimp only
-                refine Spec.guard fun _ => ?_
-                split
-                · exact Spec.guard fun _ => written_keeps (h.trans (charged_keeps _))
-                · exact Spec.fail
-              · split
-                · unfold sysFind
-                  refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.bind (pin_keeps 3) fun q3 h3 =>
-                    Spec.bind (pin_keeps 4) fun q4 h4 => Spec.bind (pin_keeps 5) fun q5 h5 => ?_
-                  have hk := (((h1.trans h2).trans h3).trans h4).trans h5
-                  unfold findAt
-                  refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => ?_
-                  split
-                  · split
-                    · split
-                      · exact Spec.guard fun _ => Spec.bind (Spec.except fun _ hc => (hk.trans (charged_keeps _)).trans (.of_same (writeCells_same _ _ _ hc))) fun _ g => written_keeps g
-                      · exact Spec.fail
-                    · exact Spec.fail
-                  · exact Spec.fail
-                · split
-                  · unfold sysCreate
-                    refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.bind (pin_keeps 3) fun q3 h3 =>
-                      Spec.bind (pin_keeps 4) fun q4 h4 => ?_
-                    have hk := ((h1.trans h2).trans h3).trans h4
-                    unfold createAt
-                    refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => ?_
-                    split
-                    · exact Spec.guard fun _ => written_keeps (hk.trans (charged_keeps _))
-                    · exact Spec.fail
-                  · exact Spec.fail
+        · exact Spec.guard fun _ => Spec.bind (Spec.except fun _ hc => (hk.trans (charged_keeps _)).trans (.of_same (writeCells_same _ _ _ hc))) fun _ g => written_keeps g
+        · exact Spec.fail
+      · exact Spec.fail
+    · exact Spec.fail
+  · unfold sysCreate
+    refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.bind (pin_keeps 3) fun q3 h3 =>
+      Spec.bind (pin_keeps 4) fun q4 h4 => ?_
+    have hk := ((h1.trans h2).trans h3).trans h4
+    unfold createAt
+    refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => ?_
+    split
+    · exact Spec.guard fun _ => written_keeps (hk.trans (charged_keeps _))
+    · exact Spec.fail
+  · unfold sysRent
+    refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.guard fun _ => ?_
+    split
+    · exact Spec.guard fun _ => written_keeps (h1.trans (charged_keeps _))
+    · exact Spec.fail
+  · unfold sysGetSysvar
+    refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.bind (pin_keeps 3) fun q3 h3 =>
+      Spec.bind (pin_keeps 4) fun q4 h4 => Spec.bind Spec.trivial fun _ _ => ?_
+    split
+    · refine Spec.guard fun _ => ?_
+      split
+      · exact written_keeps (((((h1.trans h2).trans h3).trans h4)).trans (charged_keeps _))
+      · exact Spec.fail
+    · exact Spec.fail
+  · unfold sysSetRet
+    refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.guard fun _ => ?_
+    split
+    · exact Spec.bind Spec.trivial fun _ _ => Spec.pure (ret_keeps (((h1.trans h2).trans (charged_keeps _)).trans (put_keeps _ _)) _ _)
+    · exact Spec.fail
+  · unfold sysGetRet
+    refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.bind (pin_keeps 3) fun q3 h3 => ?_
+    have hk := (h1.trans h2).trans h3
+    split
+    · refine Spec.guard fun _ => ?_
+      dsimp only
+      refine Spec.ite (fun _ => Spec.pure ((hk.trans (charged_keeps _)).trans (put_keeps _ _))) fun _ => Spec.guard fun _ => ?_
+      split
+      · split
+        · exact Spec.bind (Spec.except fun _ hc => (hk.trans (charged_keeps _)).trans (.of_same (writeCells_same _ _ _ hc))) fun _ g => written_keeps g
+        · exact Spec.fail
+      · exact Spec.fail
+    · exact Spec.fail
 
 theorem putOuts_keeps (j at' : Nat) : ∀ (l : List Nat) (τ : XSt), Spec E (applyCall.putOuts j F at' l τ) fun τ' => Keeps τ τ' := by
   intro l
@@ -168,7 +194,10 @@ theorem putOuts_keeps (j at' : Nat) : ∀ (l : List Nat) (τ : XSt), Spec E (app
 def Next.st : Next → XSt
   | .go τ | .done τ => τ
 
-theorem step_grows : Spec E (step F τ) fun n => charge E τ ≤ charge E n.st := by
+/-- An inner call never gives units back. -/
+def Grows (F : FEnv) (E : World) : Prop := ∀ (τ : XSt) (r : Bool), Spec E (F.cpi τ r) fun τ' => charge E τ ≤ charge E τ'
+
+theorem step_grows (hg : Grows F E) : Spec E (step F τ) fun n => charge E τ ≤ charge E n.st := by
   have nx : ∀ i : Insn, Keeps τ (τ.next i) := fun i => ⟨by simp only [XSt.next]; omega, rfl, rfl⟩
   have st : ∀ (w : MemWidth) (d : Reg) (off : Int16) (v : Atom), Spec E (store F τ w d off v) fun τ' => Keeps τ τ' := fun w d off v => by
     unfold store
@@ -235,20 +264,22 @@ theorem step_grows : Spec E (step F τ) fun n => charge E τ ≤ charge E n.st :
       dsimp only
       refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.pure ?_
       exact (h.trans (show Keeps q.2 (enter q.2 _ _) from ⟨by simp only [enter]; omega, rfl, rfl⟩)).charge
-    · exact Spec.bind (sysCall_keeps _) fun _ h => Spec.pure h.charge
+    · split
+      · exact Spec.bind (hg _ _) fun _ h => Spec.pure h
+      · exact Spec.bind (sysCall_keeps _) fun _ h => Spec.pure h.charge
     · split
       · exact Spec.pure (Keeps.charge ⟨by simp only [Next.st]; omega, rfl, rfl⟩)
       · exact Spec.pure (Keeps.charge ⟨by simp only [Next.st]; omega, rfl, rfl⟩)
   · exact Spec.fail
 
-theorem run_grows : ∀ (n : Nat) (τ : XSt), Spec E (run F n τ) fun τ' => charge E τ ≤ charge E τ' := by
+theorem run_grows (hg : Grows F E) : ∀ (n : Nat) (τ : XSt), Spec E (run F n τ) fun τ' => charge E τ ≤ charge E τ' := by
   intro n
   induction n with
   | zero => intro τ; exact Spec.fail
   | succ n ih =>
     intro τ
     unfold run
-    refine Spec.bind step_grows fun x hx => ?_
+    refine Spec.bind (step_grows hg) fun x hx => ?_
     split
     · exact Spec.pure hx
     · exact (ih _).mono fun _ h => Nat.le_trans hx h
@@ -446,7 +477,7 @@ theorem putOuts_spec (hX : XOk E F.X δ) (hF : FOk F) {j at' : Nat} {t : VmState
       refine (ih τ1 B1 Mc1 (fun k hk => hl k (List.mem_cons_of_mem _ hk)) m1).mono fun τ' h' => ?_
       obtain ⟨B', Mc', m', s', e'⟩ := h'
       refine ⟨B', Mc', m', ⟨s'.pc.trans s1.pc, s'.regs.trans s1.regs, s'.frames.trans s1.frames, s'.stk0.trans s1.stk0,
-        s'.used.trans s1.used, s'.hops.trans s1.hops, s'.calls.trans s1.calls⟩, fun g q => ?_⟩
+        s'.used.trans s1.used, s'.hops.trans s1.hops, s'.calls.trans s1.calls, s'.ret.1.trans s1.ret.1, s'.ret.2.trans s1.ret.2⟩, fun g q => ?_⟩
       rcases e' g q with ⟨a, b⟩ | a
       · rw [e1] at a
         simp only [Nat.add_zero, List.length_map, List.length_range] at a
@@ -469,7 +500,7 @@ theorem Goes.trans {τ1 τ2 : XSt} {s1 : VmState} {k : Nat} (h : ∀ fuel, runFu
 
 theorem applyCall_charge {c : CanonCall} {τ1 : XSt} {own : Nat} {r0 k : Atom} {rs : Array (Option Atom)} {pc : Nat}
     (h : Keeps { τ with stack := τ.stack.filter fun o _ => o < own, stk0 := min τ.stk0 own } τ1) (hu : τ1.used = τ.used) :
-    charge E { τ1 with regs := rs, pc := pc, used := τ1.used + 1, calls := k :: τ1.calls } = charge E τ + 1 + (k.val E).toNat := by
+    charge E { τ1 with regs := rs, pc := pc, used := τ1.used + 1, calls := k :: τ1.calls, ret := none } = charge E τ + 1 + (k.val E).toNat := by
   have h1 := h.hops
   have h2 := h.calls
   simp only at h1 h2
@@ -674,8 +705,8 @@ theorem called_sim (h : Sim F E c0 τ s) {c : CanonCall} {own k' : Nat} {s2 : Vm
     (s' : SameRest { τ with stack := τ.stack.filter fun o _ => o < own, stk0 := min τ.stk0 own } τ1) (m' : MemRel F E τ1 (bytesOf s2.mem) Mc)
     {a0 ak : Atom} (ha0 : a0.val E = E.T.getD c.at' 0) (hak : (ak.val E).toNat = k') {rs : Array (Option Atom)} (hrs : rs.size = 11)
     (hget : ∀ i, i < 11 → rs.getD i none = if i = 0 then some a0 else if i < 6 then none else τ.regs.getD i none) :
-    charge E { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls } = charge E τ + 1 + k' ∧
-    Sim F E c0 { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls } s2 := by
+    charge E { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls, ret := none } = charge E τ + 1 + k' ∧
+    Sim F E c0 { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls, ret := none } s2 := by
   have hcharge := applyCall_charge (E := E) (c := c) (r0 := a0) (k := ak) (rs := rs) (pc := τ1.pc + 1) (.of_same s') s'.used
   rw [hak] at hcharge
   have sframes : τ1.frames = τ.frames := s'.frames
@@ -711,7 +742,8 @@ theorem called_sim (h : Sim F E c0 τ s) {c : CanonCall} {own k' : Nat} {s2 : Vm
       exact h.frames i hi'
     cu := by rw [hq.cu, hcharge]; omega
     shape := hq.shape
-    mem := ⟨Mc, m'.stack, m'.heap, m'.pad, m'.input, m'.acct, m'.out⟩ }
+    mem := ⟨Mc, m'.stack, m'.heap, m'.pad, m'.input, m'.acct, m'.out⟩
+    ret := fun cs hc => by cases hc }
 
 theorem applyCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hC : CallsOk E F.X) (hPs : F.X.Ps[F.pi]? = some F.P) (h : Sim F E c0 τ s)
     {tgt j : Nat} (hi : At F s (.callImm tgt)) (ht : tgt < F.P.p.numSlots ∧ F.P.p.insns[tgt]!.isNone = false)
@@ -794,12 +826,15 @@ theorem applyCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hC : CallsOk E F.X) (hP
 /-! ## One instruction, and all of them -/
 
 /-- All that is assumed of a program's run. -/
-structure Hyp (F : FEnv) (E : World) (δ : Nat → Int) (sys : SyscallHandler) : Prop where
+structure Hyp (F : FEnv) (E : World) (δ : Nat → Int) (sys : SyscallHandler) (c0 : Int) : Prop where
   xok : XOk E F.X δ
   fok : FOk F
   calls : CallsOk E F.X
   prog : F.X.Ps[F.pi]? = some F.P
   progs : E.Ps = F.X.Ps
+  grows : Grows F E
+  cpi : ∀ (τ : XSt) (s : VmState) (k : UInt32), Sim F E c0 τ s → At F s (.callSyscall k) → k = INVOKE_RUST ∨ k = INVOKE_C →
+    Spec E (F.cpi τ (k = INVOKE_RUST)) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s
   sys : SysFor F E.M sys
 
 /-- Where an instruction takes the machine. -/
@@ -807,7 +842,7 @@ def Lands (F : FEnv) (E : World) (sys : SyscallHandler) (c0 : Int) (τ : XSt) (s
   | .go τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s
   | .done τ' => (charge E τ' : Int) ≤ c0 → ∃ s', stepInsn F.P.p sys s = .halt .ok s' ∧ Sim F E c0 τ' s' ∧ charge E τ + 1 = charge E τ'
 
-theorem step_spec (H : Hyp F E δ sys) (h : Sim F E c0 τ s) : Spec E (step F τ) (Lands F E sys c0 τ s) := by
+theorem step_spec (H : Hyp F E δ sys c0) (h : Sim F E c0 τ s) : Spec E (step F τ) (Lands F E sys c0 τ s) := by
   have hX := H.xok
   have hF := H.fok
   have alu : ∀ i, At F s i → Spec E (aluStep F i (τ.next i)) fun τ' => i.slots = 1 → (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := fun i hi => by
@@ -952,7 +987,10 @@ theorem step_spec (H : Hyp F E δ sys) (h : Sim F E c0 τ s) : Spec E (step F τ
       have g4 : ¬ (v - F.P.p.cfg.textVaddr).toNat / 8 ≥ F.P.p.numSlots := Nat.not_le.mpr ht.2
       simp only [g2, if_false, gr, hv, g3, g4]
       rfl
-    · exact Spec.bind (sysCall_spec hX hF H.sys h hi) fun τ' g => Spec.pure g
+    · split
+      · rename_i hk
+        exact Spec.bind (H.cpi _ _ _ h hi hk) fun τ' g => Spec.pure g
+      · exact Spec.bind (sysCall_spec hX hF H.sys h hi) fun τ' g => Spec.pure g
     · split
       · rename_i hf
         exact Spec.pure fun hc => exit_go h hi hf _ rfl hc
@@ -963,7 +1001,7 @@ theorem step_spec (H : Hyp F E δ sys) (h : Sim F E c0 τ s) : Spec E (step F τ
         exact ⟨_, e1, e2, hch.symm⟩
   · exact Spec.fail
 
-theorem run_spec (H : Hyp F E δ sys) : ∀ (n : Nat) (τ : XSt) (s : VmState), Sim F E c0 τ s → Spec E (run F n τ) fun τ' => (charge E τ' : Int) ≤ c0 →
+theorem run_spec (H : Hyp F E δ sys c0) : ∀ (n : Nat) (τ : XSt) (s : VmState), Sim F E c0 τ s → Spec E (run F n τ) fun τ' => (charge E τ' : Int) ≤ c0 →
     ∃ s' k, (∀ fuel, runFuel F.P.p sys (k + fuel) s = .halt .ok s') ∧ Sim F E c0 τ' s' ∧ charge E τ + k ≤ charge E τ' := by
   intro n
   induction n with
@@ -978,7 +1016,7 @@ theorem run_spec (H : Hyp F E δ sys) : ∀ (n : Nat) (τ : XSt) (s : VmState), 
       exact ⟨s', 1, fun fuel => by rw [Nat.add_comm, runFuel, e1], e2, by omega⟩
     · rename_i τ1
       intro t τ' t' hrun ok hc
-      have hg := run_grows n τ1 t τ' t' hrun ok
+      have hg := run_grows H.grows n τ1 t τ' t' hrun ok
       obtain ⟨s1, k1, e1, e2, e3⟩ := hx (by omega)
       obtain ⟨s', k, g1, g2, g3⟩ := ih τ1 s1 e2 t τ' t' hrun ok hc
       exact ⟨s', k1 + k, fun fuel => by rw [Nat.add_assoc, e1, g1], g2, by omega⟩

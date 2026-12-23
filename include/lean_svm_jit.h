@@ -158,10 +158,10 @@ int64_t            litesvm_execute_elf(LiteSvmInstance *vm,
                                        const uint8_t *elf, uint64_t elf_len,
                                        uint64_t cu_limit, uint64_t *out_r0);
 
-/* Checks that a fission tape does what the programs it was recorded from do
+/* Checks that a fission tape does what the transaction it was recorded from does
  * (`Trjitt/Decompile/FissionTapeSound.lean`, `certifyWords_sound`): from every state of the accounts on
- * which the tape's guards hold, the programs return, in order, with the tape's compute units and the
- * tape's stores, or with the recorded error. `words` is the certificate `sim/pool_fission_cert.c`
+ * which the tape's guards hold, its instructions run, with the calls between programs, to the tape's compute
+ * units and the accounts the tape's stores leave, or one of them returns the recorded error. `words` is the certificate `sim/pool_fission_cert.c`
  * describes, `elfs` the programs it numbers. 1: proved. 0: refused. -1: an argument is missing or the
  * certificate or a program cannot be read. -10: the Lean runtime did not start. */
 int32_t trjitt_certify_fission_tape(const uint8_t *const *elfs, const uint64_t *elf_lens, uint32_t n_elfs,

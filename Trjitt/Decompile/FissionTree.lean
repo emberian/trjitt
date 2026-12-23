@@ -117,26 +117,26 @@ the error the programs end in (0: none). -/
 structure TreeCert where
   tape : FissionTape
   tree : Tree
-  frames : Array Frame
+  shape : FissionCert.Shape
   limit : Nat
-  start : Nat
   ends : Array (Array WinHint × UInt64)
 
 /-- The certificate of one leaf's tape. -/
 def TreeCert.at' (c : TreeCert) (i : Nat) (q : FissionTape) : Cert :=
-  { tape := q, frames := c.frames, wins := (c.ends.getD i default).1, limit := c.limit, start := c.start, code := (c.ends.getD i default).2 }
+  { tape := q, shape := c.shape, wins := (c.ends.getD i default).1, limit := c.limit, code := (c.ends.getD i default).2 }
 
 def certifyFissionTree (Ps : Array Prog) (c : TreeCert) : Bool :=
   (c.tree.leaves c.tape).all fun (i, q) => certifyFissionTape Ps (c.at' i q)
 
 /-- **A certified tree does what the programs do.** On every state of the accounts for which the tree
-does not miss, with every handler that keeps the system calls' contract, the instructions run on the
-reference machine to the memory and the units the tree gives, or fail with the error its leaf names. -/
-theorem certifyFissionTree_sound {Ps : Array Prog} {c : TreeCert} (hc : certifyFissionTree Ps c = true) {sys : SysOf} {M M' : Mem}
-    {i : Nat} {u : UInt64} (hS : ∀ P ∈ Ps, Honest P M (sys P)) (ht : evalTree Ps c.tape c.tree M = some (i, M', u)) {fuel : Nat}
-    (hfuel : c.start ≤ fuel) : ∃ q, (i, q) ∈ c.tree.leaves c.tape ∧ u.toNat ≤ c.limit ∧ Promise sys Ps fuel (c.at' i q) M M' u := by
+does not miss, with system calls that keep their contracts and accounts of different addresses, the transaction
+runs on the reference machine, with its inner calls, to the accounts and the units the tree gives, or fails with
+the error its leaf names. -/
+theorem certifyFissionTree_sound {Ps : Array Prog} {c : TreeCert} (hc : certifyFissionTree Ps c = true) {base : Handlers} {M M' : Mem}
+    {i : Nat} {u : UInt64} (hS : ∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) (hD : Distinct c.shape M) (ht : evalTree Ps c.tape c.tree M = some (i, M', u)) {fuel : Nat}
+    (hfuel : c.limit ≤ fuel) : ∃ q, (i, q) ∈ c.tree.leaves c.tape ∧ u.toNat ≤ c.limit ∧ Promise base Ps fuel (c.at' i q) M M' u := by
   obtain ⟨q, hq, he⟩ := evalTree_leaf ht
   have hq' := List.all_eq_true.mp hc (i, q) hq
-  exact ⟨q, hq, certifyFissionTape_sound (c := c.at' i q) hq' hS he hfuel⟩
+  exact ⟨q, hq, certifyFissionTape_sound (c := c.at' i q) hq' hS hD he hfuel⟩
 
 end Trjitt.Decompile.FissionCert

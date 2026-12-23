@@ -3,14 +3,17 @@
  * A kept path as `trjitt_certify_fission_tape` takes it (`Trjitt/Decompile/FissionTapeCheck.lean`).
  *
  * The slicer that records a path is C and nothing about it is proved. The checker is: given the
- * programs, the state each of them was entered in and the tape, it runs the programs symbolically
+ * programs, the shape of the transaction and the tape, it runs the programs symbolically
  * and accepts only a tape that does what they do, on every state the tape's guards let through.
  *
- * The certificate is a sequence of 64-bit words:
- *   version, compute-unit limit, frames, windows, constants, operations, calls, programs with data
- *   per frame    program, r0..r10, units left, stack, heap and input sizes, spans, per span: offset,
- *                length, address in the tape's memory or -1 and the bytes (padded to words);
- *                then units left, exit code and r0 as the frame ended
+ * The certificate is a sequence of 64-bit words, bytes padded to words:
+ *   version, compute-unit limit, heap size, result of the last instruction, the rent sysvar's
+ *   17 bytes, accounts, instructions,
+ *   windows, constants, operations, calls, programs with data
+ *   per account      flags (1 the address is fixed, 2 executable, 4 signer, 8 writable, 16 a program
+ *                    that is run), number of the program, data length, rent epoch, address, owner
+ *   per instruction  account of the program, accounts, data length, varying parts; the accounts and the
+ *                    data as bytes; offset and length per varying part
  *   per window   root as recorded, range (`FX_RANGE_VAL`), first and last address, written, and which
  *                it is of the RANGEs with these bounds and that recorded root, in the tape's order
  *   the constants; the operations, two words each
@@ -35,12 +38,16 @@ static void put(FxWords *w, uint64_t v) {
     w->p[w->n++] = v;
 }
 
-typedef struct FxElves { const uint8_t *elf[FX_CERT_FRAMES], *sha[FX_CERT_FRAMES]; uint64_t len[FX_CERT_FRAMES]; uint32_t n; } FxElves;
+static void put_bytes(FxWords *w, const uint8_t *b, size_t n) {
+    for (size_t i = 0U; i < n; i += 8U) { uint64_t v = 0ULL; memcpy(&v, b + i, (n - i < 8U) ? n - i : 8U); put(w, v); }
+}
+
+typedef struct FxElves { const uint8_t *elf[FX_CERT_PROGS], *sha[FX_CERT_PROGS]; uint64_t len[FX_CERT_PROGS]; uint32_t n; } FxElves;
 /* The number of the program with this hash, or UINT64_MAX when the transaction names none. */
 static uint64_t number(FxElves *e, const uint8_t want[32], const TrjittPathAccount *ac, uint32_t n_ac) {
     if (!want) return UINT64_MAX;
     for (uint32_t i = 0U; i < e->n; i++) if (memcmp(e->sha[i], want, 32U) == 0) return i;
-    for (uint32_t a = 0U; a < n_ac && e->n < FX_CERT_FRAMES; a++) {
+    for (uint32_t a = 0U; a < n_ac && e->n < FX_CERT_PROGS; a++) {
         const uint8_t *sha = NULL;
         uint64_t len = 0ULL;
         const uint8_t *elf = ac[a].program ? trjitt_sim_program_elf(ac[a].program, &len, &sha) : NULL;
@@ -50,9 +57,9 @@ static uint64_t number(FxElves *e, const uint8_t want[32], const TrjittPathAccou
     }
     return UINT64_MAX;
 }
-/* The hash of a program one of the frames ran. */
+/* The hash of a program that ran. */
 static const uint8_t *sha_of(const FxCertRun *c, const TrjittSimdProgram *p) {
-    for (uint32_t f = 0U; f < c->n_frames; f++) if (c->prog[f] == p) return c->elf_sha256[f];
+    for (uint32_t f = 0U; f < c->n_progs; f++) if (c->prog[f] == p) return c->elf_sha256[f];
     return NULL;
 }
 
@@ -71,22 +78,44 @@ static void dump(const char *dir, uint32_t path, const FxElves *e, const FxWords
     fclose(f);
 }
 
-int32_t fx_cert_path(const FxCertRun *c, const FxTapeX *x, uint64_t cu_limit, const TrjittPathAccount *ac, uint32_t n_ac, uint32_t path) {
-    if (!c || c->bad || !c->n_frames || x->n_params) return FX_CERT_OUTSIDE;
+int32_t fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym, uint32_t path) {
+    const FxCertRun *c = rp->cert;
+    const uint32_t n_ac = tx->static_accounts_len, n_sig = tx->num_required_signatures;
+    if (!c || c->bad || !c->n_progs || x->n_params || rp->fee) return FX_CERT_OUTSIDE;
     FxWords w = { NULL, 0U, 0U, 0 };
     FxElves e = { .n = 0U };
     uint32_t n_ro = 0U;
     for (uint32_t i = 0U; i < x->n_ops; i++) if (x->ops[i].op == TRJITT_FX_ROLOAD && x->ops[i].imm >= n_ro) n_ro = x->ops[i].imm + 1U;
-    const uint64_t head[8] = { 1ULL, cu_limit, c->n_frames, c->n_wins, x->n_consts, x->n_ops, x->n_calls, n_ro };
-    for (uint32_t i = 0U; i < 8U; i++) put(&w, head[i]);
-    size_t at = 0U;
-    for (uint32_t f = 0U; f < c->n_frames; f++) {
-        put(&w, number(&e, c->elf_sha256[f], ac, n_ac));
-        uint64_t spans = c->words[at + 15U];
-        size_t end = at + 16U;
-        for (; spans; spans--) end += 3U + ((c->words[end + 2U] == UINT64_MAX) ? (size_t)((c->words[end + 1U] + 7ULL) >> 3) : 0U);
-        end += 3U;
-        for (; at < end; at++) put(&w, c->words[at]);
+    const uint64_t first[4] = { 2ULL, rp->cu_limit, c->heap, c->r0 };
+    const uint64_t head[7] = { n_ac, tx->instructions_len, c->n_wins, x->n_consts, x->n_ops, x->n_calls, n_ro };
+    for (uint32_t i = 0U; i < 4U; i++) put(&w, first[i]);
+    put_bytes(&w, c->rent_sysvar, 17U);
+    for (uint32_t i = 0U; i < 7U; i++) put(&w, head[i]);
+    for (uint32_t a = 0U; a < n_ac; a++) {
+        const uint8_t *sha = NULL;
+        uint64_t len = 0ULL;
+        if (ac[a].program) (void)trjitt_sim_program_elf(ac[a].program, &len, &sha);
+        const uint64_t prog = number(&e, sha, ac, n_ac);
+        const int wr = a < n_sig - tx->num_readonly_signed || (a >= n_sig && a < n_ac - tx->num_readonly_unsigned);
+        put(&w, (sym->acct[a].key ? 0ULL : 1ULL) | (ac[a].executable ? 2ULL : 0ULL) | (a < n_sig ? 4ULL : 0ULL) | (wr ? 8ULL : 0ULL) | (prog != UINT64_MAX ? 16ULL : 0ULL));
+        put(&w, prog); put(&w, ac[a].data_len); put(&w, c->rent[a]);
+        put_bytes(&w, tx->static_accounts[a], 32U); put_bytes(&w, ac[a].owner, 32U);
+    }
+    for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+        const TrjittSimCompiledIx *ix = &tx->instructions[k];
+        const uint8_t *pm = sym->pmask[k];
+        put(&w, ix->program_id_index); put(&w, ix->accounts_len); put(&w, ix->data_len);
+        const size_t at = w.n;
+        uint64_t parts = 0ULL;
+        put(&w, 0ULL);
+        put_bytes(&w, ix->accounts, ix->accounts_len); put_bytes(&w, ix->data, ix->data_len);
+        for (uint32_t q = 0U; pm && q < ix->data_len;) {
+            uint32_t m = 0U;
+            while (q + m < ix->data_len && pm[q + m]) m++;
+            if (m) { put(&w, q); put(&w, m); parts++; }
+            q += m ? m : 1U;
+        }
+        if (!w.bad) w.p[at] = parts;
     }
     for (uint32_t i = 0U; i < c->n_wins; i++) {
         const FxCertWin *q = &c->win[i];

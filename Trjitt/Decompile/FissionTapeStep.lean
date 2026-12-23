@@ -378,6 +378,7 @@ theorem Sim.regsOnly (h : Sim F E c0 τ s) (hc : (charge E τ : Int) + 1 ≤ c0)
   mem := by
     obtain ⟨Mc, m⟩ := h.mem
     exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
+  ret := h.ret
 
 /-! ## Arithmetic instructions -/
 
@@ -726,7 +727,8 @@ theorem store_spec (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s)
     frames := by rw [sr.frames]; exact h.frames
     cu := by have := h.cu; show (s.cu - 1).toInt = _; omega
     shape := h.shape.set hne hro (by simp [writeBytesLE_size])
-    mem := m1 }
+    mem := m1
+    ret := fun cs hc => by rw [sr.ret.1] at hc; rw [sr.ret.2]; exact h.ret cs hc }
 
 /-! ## Branches -/
 
@@ -919,7 +921,8 @@ theorem branch_spec (hX : XOk E F.X δ) (h : Sim F E c0 τ s) {w32 : Bool} {c : 
         frames := h.frames
         cu := by rw [hch]; show cu.toInt = _; omega
         shape := h.shape
-        mem := by obtain ⟨Mc, m⟩ := h.mem; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩ }
+        mem := by obtain ⟨Mc, m⟩ := h.mem; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
+        ret := h.ret }
       have hstart : ∀ k, (hk : k < L.length) → s.pc + 1 + k < F.P.p.numSlots ∧ F.P.p.insns[s.pc + 1 + k]! = some L[k] := fun k hk =>
         ⟨by rw [h.pc]; omega, by rw [h.pc]; exact hins k hk⟩
       cases v with
@@ -971,7 +974,8 @@ theorem enter_sim (h : Sim F E c0 τ s) (hc : (charge E τ : Int) + 1 ≤ c0) {r
       simp only [charge, enter, XSt.put] at h2 ⊢
       omega
     shape := h.shape
-    mem := by obtain ⟨Mc, m⟩ := h.mem; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩ }
+    mem := by obtain ⟨Mc, m⟩ := h.mem; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
+    ret := h.ret }
 
 theorem ret_sim (h : Sim F E c0 τ s) (hc : (charge E τ : Int) + 1 ≤ c0) {rs : Array (Option Atom)} {ms : Array UInt64}
     (hr : RegsRel E rs ms) {pc pc' : Nat} (hpc : pc' = pc) :
@@ -994,6 +998,7 @@ theorem ret_sim (h : Sim F E c0 τ s) (hc : (charge E τ : Int) + 1 ≤ c0) {rs 
     omega
   shape := h.shape
   mem := by obtain ⟨Mc, m⟩ := h.mem; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
+  ret := h.ret
 
 theorem exit_step (hi : At F s .exit) (hf : 0 < s.frames.size) (hpos : ¬ s.cu ≤ 0) (g : CallFrame) (hg : s.frames.back! = g) :
     stepInsn F.P.p sys s = .cont { s with
@@ -1036,7 +1041,8 @@ theorem exit_done (h : Sim F E c0 τ s) (hi : At F s .exit) (hf : ¬ 0 < τ.fram
         show (s.cu - 1).toInt = _
         simp only [charge] at h2 ⊢
         omega
-      mem := by obtain ⟨Mc, m⟩ := h.mem; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩ }
+      mem := by obtain ⟨Mc, m⟩ := h.mem; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
+      ret := h.ret }
 
 theorem pin_spec (hX : XOk E F.X δ) (h : Sim F E c0 τ s) (r : Reg) :
     Spec E (pin F τ r) fun q => s.getReg r = q.1 ∧ Sim F E c0 q.2 s ∧ charge E q.2 = charge E τ ∧ q.2.frames = τ.frames ∧ q.2.pc = τ.pc := by
@@ -1056,7 +1062,8 @@ theorem pin_spec (hX : XOk E F.X δ) (h : Sim F E c0 τ s) (r : Reg) :
         split at g
         · rename_i e; subst e; exact g
         · exact g
-      mem := by obtain ⟨Mc, m⟩ := h.mem; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩ }
+      mem := by obtain ⟨Mc, m⟩ := h.mem; exact ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
+      ret := h.ret }
   · exact Spec.fail
 
 end

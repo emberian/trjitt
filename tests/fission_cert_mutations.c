@@ -31,15 +31,10 @@ typedef struct { uint64_t *w; uint64_t n, consts, n_consts, ops, n_ops; } Cert;
 
 /* Where the constants and operations are. */
 static void find(Cert *c) {
-    uint64_t at = 8U;
-    for (uint64_t f = 0U; f < c->w[2]; f++) {
-        uint64_t spans = c->w[at + 16U];
-        at += 17U;
-        for (; spans; spans--) at += 3U + (c->w[at + 2U] == UINT64_MAX ? (c->w[at + 1U] + 7U) / 8U : 0U);
-        at += 3U;
-    }
-    at += c->w[3] * 6U;
-    c->consts = at; c->n_consts = c->w[4]; c->ops = at + c->n_consts; c->n_ops = c->w[5];
+    uint64_t at = 14U + 12U * c->w[7];
+    for (uint64_t k = 0U; k < c->w[8]; k++) at += 4U + (c->w[at + 1U] + 7U) / 8U + (c->w[at + 2U] + 7U) / 8U + 2U * c->w[at + 3U];
+    at += c->w[9] * 6U;
+    c->consts = at; c->n_consts = c->w[10]; c->ops = at + c->n_consts; c->n_ops = c->w[11];
 }
 
 /* An operation of one of two kinds, or -1. */

@@ -44,6 +44,20 @@ def GetOk (cfg : AgaveConfig) (sys : SyscallHandler) : Prop :=
           Contract.Within (Contract.writes cfg tm (t.getReg 3) 32) tm t' ∧
           (∃ d o, locateWrite cfg tm.mem (t.getReg 3) 32 = some (d, o) ∧ ∀ j < 32, (d.region t'.mem).data.get! (o + j) = t.returnProgramId.get! j))
 
+/-- The slices that `D` describes from the `idx`-th on are `bs`. -/
+def PartsAre (cfg : AgaveConfig) (m : GuestMem) (D : ByteArray) (dOff : Nat) : Nat → List ByteArray → Prop
+  | _, [] => True
+  | idx, b :: bs => readGuestSlice cfg m (Sbpf.readU64LE D (dOff + idx * 16)) (Sbpf.readU64LE D (dOff + idx * 16 + 8)) = some b ∧
+      (Sbpf.readU64LE D (dOff + idx * 16 + 8)).toNat = b.size ∧ PartsAre cfg m D dOff (idx + 1) bs
+
+/-- What `sol_sha256` does. -/
+def ShaOk (cfg : AgaveConfig) (sys : SyscallHandler) : Prop :=
+  ∀ t : VmState, Contract.Clean t → t.getReg 2 ≤ 64 → Sym.DescsOk cfg t → ∀ D dOff, resolveReadSlice cfg t.mem (t.getReg 1) (t.getReg 2 * 16) = some (D, dOff) →
+    ∀ bs, bs.length = (t.getReg 2).toNat → PartsAre cfg t.mem D dOff 0 bs → ((85 + shaUnits bs : Nat) : Int) ≤ t.cu.toInt → (shaDigest bs).size = 32 →
+    (∃ d off, locateWrite cfg t.mem (t.getReg 3) 32 = some (d, off) ∧ (d.region t.mem).writable = true) →
+    ∃ t', sys SYS_SOL_SHA256 t = .cont t' ∧ Sym.SvRes cfg t t' (85 + shaUnits bs) (t.getReg 3) (shaDigest bs) 0 ∧
+      Contract.Within (Contract.writes cfg t (t.getReg 3) 32) t t'
+
 /-- The handler `sys` keeps the contract, its sysvars are the ones the tape reads and the shape names,
 it derives addresses with SHA-256 and the curve, and return data is noted as the program's. -/
 structure SysFor (F : FEnv) (M : Mem) (sys : SyscallHandler) : Prop where
@@ -54,6 +68,7 @@ structure SysFor (F : FEnv) (M : Mem) (sys : SyscallHandler) : Prop where
   set : SetOk F.P.p.cfg sys
   self : ∀ t t', sys SYS_SOL_SET_RETURN_DATA t = .cont t' → t'.returnProgramId = F.self
   get : GetOk F.P.p.cfg sys
+  sha : ShaOk F.P.p.cfg sys
 
 section
 variable {E : World} {F : FEnv} {δ : Nat → Int} {c0 : Int} {τ τ' : XSt} {s s' : VmState} {sys : SyscallHandler}

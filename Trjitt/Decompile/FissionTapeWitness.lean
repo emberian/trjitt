@@ -1,3 +1,4 @@
+import Trjitt.Decompile.FissionSha
 import Trjitt.Decompile.FissionTapeSound
 
 /-!
@@ -153,6 +154,7 @@ theorem honest_builtin (T : FissionCert.Shape) (P : Prog) (M : Mem) (n : Nat) (b
     · simp [SysvarTable.find]
   set := set_builtin { vm := P.p.cfg, sysvars := [(SYSVAR_CLOCK_ID, b), (SYSVAR_RENT_ID, T.rentVar)], stackHeight := n }
   get := get_builtin { vm := P.p.cfg, sysvars := [(SYSVAR_CLOCK_ID, b), (SYSVAR_RENT_ID, T.rentVar)], stackHeight := n }
+  sha := sha_builtin { vm := P.p.cfg, sysvars := [(SYSVAR_CLOCK_ID, b), (SYSVAR_RENT_ID, T.rentVar)], stackHeight := n }
 
 def insns : Array (Option Insn) := #[
   some (.ldx .b8 2 1 10432),     -- 0: r2 = the word: account 1's data

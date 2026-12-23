@@ -239,6 +239,73 @@ theorem sysGetRet_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) 
       · exact Spec.fail
   · exact Spec.fail
 
+/-! ## Hashes -/
+
+theorem knownParts_spec (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s) {buf D : ByteArray} {o n : Nat} (hD : ∀ i, i < n * 16 → buf.get! (o + i) = D.get! i) :
+    ∀ (k idx : Nat), idx + k ≤ n → Spec E (knownParts F τ D k idx) fun bs => bs.length = k ∧ PartsAre F.P.p.cfg s.mem buf o idx bs := by
+  intro k
+  induction k with
+  | zero => intro idx _; exact Spec.pure ⟨rfl, trivial⟩
+  | succ k ih =>
+    intro idx hk
+    have e1 : Sbpf.readU64LE buf (o + idx * 16) = Sbpf.readU64LE D (idx * 16) :=
+      readU64LE_congr fun j hj => by rw [Nat.add_assoc]; exact hD _ (by omega)
+    have e2 : Sbpf.readU64LE buf (o + idx * 16 + 8) = Sbpf.readU64LE D (idx * 16 + 8) :=
+      readU64LE_congr fun j hj => by rw [show o + idx * 16 + 8 + j = o + (idx * 16 + 8 + j) by omega]; exact hD _ (by omega)
+    unfold knownParts
+    refine Spec.guard fun _ => Spec.bind (knownSlice_spec hX hF h _ _) fun b hb => Spec.bind (ih (idx + 1) (by omega)) fun bs hbs => Spec.pure ⟨by simp [hbs.1], ?_, ?_, hbs.2⟩
+    · rw [e1, e2]; exact hb.2
+    · rw [e2]; exact hb.1.symm
+
+theorem hashTo_spec (hX : XOk E F.X δ) (hF : FOk F) {τ1 : XSt} (h : Sim F E c0 τ1 s) (hch : charge E τ1 = charge E τ) {cost : Nat} {hh : ByteArray} {out : UInt64}
+    (hr3 : s.getReg 3 = out) (hi : At F s (.callSyscall SYS_SOL_SHA256))
+    (hcall : (cost : Int) ≤ (Contract.args s).cu.toInt → Contract.Clean (Contract.args s) → hh.size = 32 →
+      (∃ d off, locateWrite F.P.p.cfg s.mem out 32 = some (d, off) ∧ (d.region s.mem).writable = true) →
+      ∃ t', sys SYS_SOL_SHA256 (Contract.args s) = .cont t' ∧ Sym.SvRes F.P.p.cfg (Contract.args s) t' cost out hh 0 ∧
+        Contract.Within (Contract.writes F.P.p.cfg (Contract.args s) out 32) (Contract.args s) t') :
+    Spec E (hashTo F τ1 cost hh out) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
+  unfold hashTo
+  split
+  · rename_i r o hreg
+    refine Spec.guard fun hsz => ?_
+    refine Spec.bind (Spec.except (P := fun τ6 => writeCells F (.flat r o) 0 ((List.range 32).map fun j => .k (hh.get! j)) (τ1.charged cost) = .ok τ6)
+      fun _ hcs => hcs) fun τ6 hτ6 => Spec.pure fun hc => ?_
+    obtain ⟨hdr, hloc, hwr, hfitD⟩ := dst_facts hF h.shape h.nregs hreg
+    obtain ⟨Mc, m⟩ := h.mem
+    have m0 : MemRel F E (τ1.charged cost) (bytesOf s.mem) Mc := ⟨m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
+    have sr := writeCells_same _ _ _ hτ6
+    rw [charge_sys sr] at hc
+    obtain ⟨hpos, hroom, hclean⟩ := room h hc
+    obtain ⟨t', hcall, ⟨heq, hcu, hset⟩, hw⟩ := hcall hroom hclean hsz ⟨_, _, hloc, hwr⟩
+    obtain ⟨rid, off, hloc', hbytes⟩ := hset (by rw [hsz]; decide)
+    rw [hsz] at hloc' hbytes
+    rw [show (Contract.args s).mem = s.mem from rfl, show ((32 : Nat).toUInt64) = 32 from rfl, hloc] at hloc'
+    cases hloc'
+    obtain ⟨m1, -⟩ := write_mem hX hF (show PlaceAt F E 32 true r o (.flat r o) from ⟨rfl, rfl⟩) (by simp) (known_cells hh) m0 hτ6 (B' := bytesOf t'.mem) (fun r2 j => by
+      have := written (t := Contract.args s) (b := fun i => hh.get! i) hw hdr hloc (fun j hj => hbytes j hj) r2 j
+      rw [show (32 : UInt64).toNat = 32 from rfl] at this
+      exact this)
+    exact Goes.call hi hpos hcall (sys_sim h (by omega) heq hcu (Shaped.within (t := Contract.args s) h.shape hw) sr m1) (by rw [charge_sys sr]; omega)
+  · exact Spec.fail
+
+theorem sysSha_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s) (hi : At F s (.callSyscall SYS_SOL_SHA256)) :
+    Spec E (sysSha F τ) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
+  unfold sysSha
+  refine Spec.bind (pin_spec hX h 1) fun a ha => Spec.bind (pin_spec hX ha.2.1 2) fun b hb => Spec.bind (pin_spec hX hb.2.1 3) fun c hc => Spec.guard fun hn => ?_
+  have h3 := hc.2.1
+  have hr1 : (Contract.args s).getReg 1 = a.1 := ha.1
+  have hr2 : (Contract.args s).getReg 2 = b.1 := hb.1
+  have hr3 : (Contract.args s).getReg 3 = c.1 := hc.1
+  refine Spec.bind (knownDescs_spec hX hF h3 a.1 b.1) fun D hD => ?_
+  obtain ⟨hal, buf, o, hres, hDb⟩ := hD
+  rw [desc_len hn] at hDb
+  refine Spec.bind (knownParts_spec hX hF h3 hDb b.1.toNat 0 (by omega)) fun bs hbs => ?_
+  refine hashTo_spec hX hF h3 (by rw [hc.2.2.1, hb.2.2.1, ha.2.2.1]) hc.1 hi fun hroom hclean hsz hdst => ?_
+  have := hS.sha (Contract.args s) hclean (by rw [hr2]; exact hn) (fun g => by rw [hr1, hr2]; rw [hr2] at g; exact hal (desc_ne hn g)) buf o (by rw [hr1, hr2]; exact hres)
+    bs (by rw [hr2]; exact hbs.1) hbs.2 hroom hsz (by rw [hr3]; exact hdst)
+  rw [hr3] at this
+  exact this
+
 /-! ## Logs of data -/
 
 theorem logLens_spec (hF : FOk F) (h : Sim F E c0 τ s) {buf D : ByteArray} {o n : Nat} (hD : ∀ i, i < n * 16 → buf.get! (o + i) = D.get! i) :
@@ -310,7 +377,8 @@ theorem sysCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h
     Spec.ite (fun e => by subst e; exact sysGetSysvar_spec hX hF hS h hi) fun _ =>
     Spec.ite (fun e => by subst e; exact sysSetRet_spec hX hF hS h hi) fun _ =>
     Spec.ite (fun e => by subst e; exact sysGetRet_spec hX hF hS h hi) fun _ =>
-    Spec.ite (fun e => by subst e; exact sysLogData_spec hX hF hS h hi) fun _ => Spec.fail
+    Spec.ite (fun e => by subst e; exact sysLogData_spec hX hF hS h hi) fun _ =>
+    Spec.ite (fun e => by subst e; exact sysSha_spec hX hF hS h hi) fun _ => Spec.fail
 
 end
 

@@ -1396,6 +1396,45 @@ def sysLogData (F : FEnv) (τ : XSt) : TM XSt := do
   ensure (n < 2 ^ 40) "log slices"
   return (b.2.charged (100 + (100 * b.1.toNat + n))).put 0 (.k 0)
 
+/-- The slices fed to the hash one after the other, as the runtime does it. -/
+def shaFeed : List ByteArray → Sha256State → Sha256State
+  | [], sha => sha
+  | b :: bs, sha => shaFeed bs (if b.size = 0 then sha else sha256UpdateSlice sha b 0 b.size)
+
+def shaDigest (bs : List ByteArray) : ByteArray := sha256Final (shaFeed bs sha256Init)
+
+/-- What hashing the slices costs, beside the call. -/
+def shaUnits : List ByteArray → Nat
+  | [] => 0
+  | b :: bs => max 10 (b.size / 2) + shaUnits bs
+
+/-- The slices that `D` describes from the `idx`-th on: bytes that the facts fix. -/
+def knownParts (F : FEnv) (τ : XSt) (D : ByteArray) : Nat → Nat → TM (List ByteArray)
+  | 0, _ => pure []
+  | k + 1, idx => do
+    let len := Sbpf.readU64LE D (idx * 16 + 8)
+    ensure (len ≤ 10240) "a long slice"
+    let b ← knownSlice F τ (Sbpf.readU64LE D (idx * 16)) len
+    let bs ← knownParts F τ D k (idx + 1)
+    return ⟨b.toArray⟩ :: bs
+
+/-- A hash of 32 bytes goes to `out`. -/
+def hashTo (F : FEnv) (τ : XSt) (cost : Nat) (h : ByteArray) (out : UInt64) : TM XSt := do
+  let some (r, o) := Sym.writeRegion F.cx out 32 | fail "hash destination"
+  ensure (h.size = 32) "hash"
+  let τ ← ofExcept (writeCells F (.flat r o) 0 ((List.range 32).map fun j => .k (h.get! j)) (τ.charged cost))
+  return τ.put 0 (.k 0)
+
+/-- `sol_sha256` of bytes that the facts fix. -/
+def sysSha (F : FEnv) (τ : XSt) : TM XSt := do
+  let a ← pin F τ 1
+  let b ← pin F a.2 2
+  let c ← pin F b.2 3
+  ensure (b.1 ≤ 64) "too many slices"
+  let D ← knownDescs F c.2 a.1 b.1
+  let bs ← knownParts F c.2 ⟨D.toArray⟩ b.1.toNat 0
+  hashTo F c.2 (85 + shaUnits bs) (shaDigest bs) c.1
+
 /-! Sysvars and return data. -/
 
 /-- Bytes of a sysvar: the clock is the tape's, the rent the shape's. -/
@@ -1503,6 +1542,7 @@ def sysCall (F : FEnv) (τ : XSt) (h : UInt32) : TM XSt :=
   else if h = SYS_SOL_SET_RETURN_DATA then sysSetRet F τ
   else if h = SYS_SOL_GET_RETURN_DATA then sysGetRet F τ
   else if h = SYS_SOL_LOG_DATA then sysLogData F τ
+  else if h = SYS_SOL_SHA256 then sysSha F τ
   else fail s!"system call {h} at {τ.pc}"
 
 def callee (F : FEnv) (τ : XSt) (r10 : Atom) (tgt : Nat) : TM (Option Nat) :=

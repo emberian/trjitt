@@ -273,6 +273,7 @@ structure BaseOk (T : FissionCert.Shape) (M : Mem) (P : Prog) (sys : SyscallHand
     ∃ b, sv.find SYSVAR_CLOCK_ID = some b ∧ b.size = 40 ∧ ∀ j, j < 40 → b.get! j = M (clockAt + j)
   set : SetOk P.p.cfg sys
   get : GetOk P.p.cfg sys
+  sha : ShaOk P.p.cfg sys
 
 theorem sysOkOn_congr {keys : List UInt32} {cfg : AgaveConfig} {sv : SysvarTable} {n : Nat} {cr : Crypto} {a b : SyscallHandler}
     (h : Sym.SysOkOn keys cfg sv n cr a) (e : ∀ k ∈ keys, b k = a k) : Sym.SysOkOn keys cfg sv n cr b where
@@ -304,7 +305,7 @@ theorem withCalls_set (T : FissionCert.Shape) (K : Mem) (L : Lay) (g : Frame) (c
 
 theorem sysFor_of {base w : SyscallHandler} (hB : BaseOk F.X.T E.M F.P base) (keys : ∀ k ∈ sysKeys, w k = base k)
     (setEq : ∀ s, w SYS_SOL_SET_RETURN_DATA s = match base SYS_SOL_SET_RETURN_DATA s with | .cont s' => .cont { s' with returnProgramId := F.self } | o => o)
-    (getEq : w SYS_SOL_GET_RETURN_DATA = base SYS_SOL_GET_RETURN_DATA) : SysFor F E.M w := by
+    (getEq : w SYS_SOL_GET_RETURN_DATA = base SYS_SOL_GET_RETURN_DATA) (shaEq : w SYS_SOL_SHA256 = base SYS_SOL_SHA256) : SysFor F E.M w := by
   obtain ⟨sv, hok, hr, hc⟩ := hB.ok
   exact {
     ok := ⟨sv, sysOkOn_congr hok keys, hc⟩
@@ -321,7 +322,11 @@ theorem sysFor_of {base w : SyscallHandler} (hB : BaseOk F.X.T E.M F.P base) (ke
     get := by
       unfold GetOk
       rw [getEq]
-      exact hB.get }
+      exact hB.get
+    sha := by
+      unfold ShaOk
+      rw [shaEq]
+      exact hB.sha }
 
 theorem sysKeys_plain : ∀ k ∈ sysKeys, k ≠ INVOKE_RUST ∧ k ≠ INVOKE_C ∧ k ≠ SYS_SOL_SET_RETURN_DATA := fun k hk => by
   have : (sysKeys.all fun k => k != INVOKE_RUST && k != INVOKE_C && k != SYS_SOL_SET_RETURN_DATA) = true := by decide +kernel
@@ -333,10 +338,12 @@ theorem sysFor_withCalls {T : FissionCert.Shape} {K : Mem} {L : Lay} {g : Frame}
   have h2 := withCalls_set T K L g F.P.p.cfg M0 base run
   generalize withCalls T K L g F.P.p.cfg M0 base run = w at h1 h2 ⊢
   rewrite [← hself] at h2
-  refine sysFor_of hB (fun k hk => ?_) h2 ?_
+  refine sysFor_of hB (fun k hk => ?_) h2 ?_ ?_
   · funext s
     have := sysKeys_plain k hk
     exact h1 k s (fun e => e.elim this.1 this.2.1) this.2.2
+  · funext s
+    exact h1 _ s (by decide) (by decide)
   · funext s
     exact h1 _ s (by decide) (by decide)
 

@@ -254,7 +254,10 @@ pub fn compare(exe: &std::path::Path) {
         assert_eq!(lines.len(), expected.len());
         let native = cfg!(all(target_arch = "x86_64", target_os = "linux"));
         let tells = native && track == "1" && (preset == "quick" || preset == "full");
-        assert_eq!(bounded, if tells { expected.len() } else { 0 }, "trjitt {preset}: bounded runs");
+        // the interpreter does not say what it wrote, so a recorded run is not bounded
+        let recorded = PROGRAMS as usize * RUNS.min(crate::recorded_runs() as usize);
+        let bounds = if tells { expected.len() - recorded..=expected.len() } else { 0..=0 };
+        assert!(bounds.contains(&bounded), "trjitt {preset}: {bounded} bounded runs");
         println!(
             "[agave-4.5.x touched memory, trjitt {preset}, TRJITT_TRACK_MEMORY={track}] {} runs equal, {bounded} bounded, {}% of the buffers cleared",
             lines.len(),

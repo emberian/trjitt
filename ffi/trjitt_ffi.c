@@ -17,9 +17,14 @@ static pthread_mutex_t wx_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *wx_next;
 static size_t wx_left;
 
+/* The order of destructors is not ours to choose: a background compiler may still run until
+ * `cabi_caches_teardown` joins it. Leave the pool empty, so that it maps pages of its own. */
 __attribute__((destructor))
 static void trjitt_wx_pool_teardown(void) {
+    pthread_mutex_lock(&wx_pool_lock);
     if (wx_left) munmap(wx_next, wx_left);
+    wx_left = 0;
+    pthread_mutex_unlock(&wx_pool_lock);
 }
 
 static void *trjitt_map_rw(size_t len) {

@@ -40,6 +40,14 @@ pub(crate) fn enc(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
 /// Assemble a strict-header sBPF v3 ELF64 `.so` (`e_flags = 3`, `PF_R` @ `0x0`,
 /// `PF_X` @ `0x1_0000_0000`) exercising `sol_log_`, `sol_log_64_`, `sol_set_return_data`,
 /// and direct-mapping `0`-byte account growth (`data_len: 0 -> 16`, writing 16 bytes at `+96`).
+/// Runs that `TRJITT_PROFILE_RUNS` sends through the interpreter to record a block profile.
+fn recorded_runs() -> u64 {
+    if std::env::var_os("TRJITT_PROFILE_DIR").is_none() {
+        return 0;
+    }
+    std::env::var("TRJITT_PROFILE_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
 fn build_rpc_parity_v3_elf() -> Vec<u8> {
     let log_msg = b"trjitt-rpc-parity-ok"; // 20 bytes @ vaddr 0
     let ret_bytes = b"helius-rd-42"; // 12 bytes @ vaddr 20 -> total rodata = 32 bytes
@@ -270,7 +278,7 @@ fn run_single_worker_mode(mode_tag: &str) {
         );
         if cfg!(target_arch = "x86_64") {
             assert!(
-                stats.trjitt_invocations >= 2,
+                stats.trjitt_invocations + recorded_runs() >= 2,
                 "expected positive trjitt native invocations in {}, got {:?}",
                 mode_tag,
                 stats

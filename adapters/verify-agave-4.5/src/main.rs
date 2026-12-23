@@ -33,6 +33,14 @@ use std::{
     sync::Arc,
 };
 
+/// Runs that `TRJITT_PROFILE_RUNS` sends through the interpreter to record a block profile.
+fn recorded_runs() -> u64 {
+    if std::env::var_os("TRJITT_PROFILE_DIR").is_none() {
+        return 0;
+    }
+    std::env::var("TRJITT_PROFILE_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
 struct HostSimContext {
     remaining: u64,
     mapping: MemoryMapping,
@@ -320,7 +328,7 @@ fn run_worker(tag: &str) {
     if tag != "interpreter" && tag != "missing_lib" {
         assert!(status.loaded, "trjitt failed to load: {:?}", status.load_error);
         assert!(
-            stats.trjitt_invocations >= 1,
+            stats.trjitt_invocations + recorded_runs() >= 1,
             "expected trjitt_invocations >= 1 in {}, got {:?}",
             tag,
             stats

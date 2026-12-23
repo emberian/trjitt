@@ -20,7 +20,7 @@
  *   per call     program, entry, r10, lowest own address, five registers, inputs, outputs,
  *                (address, width, value) per input, (address, width) per output
  *   the programs whose data ROLOAD reads
- * Programs are numbered as in the list of ELF files that goes with it.
+ * Programs are numbered as in the list of programs that goes with it.
  */
 #include "pool_fission_internal.h"
 
@@ -81,7 +81,44 @@ static void dump(char name[512], const char *dir, const FxElves *e, const FxWord
     fclose(f);
 }
 
-int32_t fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym) {
+/* ---- the programs as the checker has them ---- */
+
+#define FX_PROVER_BYTES (64ULL << 20)       /* of ELF files: a loaded program takes about 2.6 times as much */
+struct FxProver {
+    struct { uint8_t sha[32]; uint64_t len, used; TrjittCertProgram *p; } e[FX_CERT_PROGS];
+    uint32_t n;
+    uint64_t clock, bytes;
+};
+
+FxProver *fx_prover_new(void) { return (FxProver *)calloc(1U, sizeof(FxProver)); }
+void fx_prover_free(FxProver *v) {
+    if (!v) return;
+    for (uint32_t i = 0U; i < v->n; i++) trjitt_certify_program_free(v->e[i].p);
+    free(v);
+}
+
+/* The program with this hash, loaded now or kept from an earlier path. Those used least lately make room, but none
+ * that has been asked for since `since`: the path at hand needs it. NULL when it cannot be read. */
+static TrjittCertProgram *loaded(FxProver *v, const uint8_t *elf, uint64_t len, const uint8_t sha[32], uint64_t since) {
+    for (uint32_t i = 0U; i < v->n; i++) if (memcmp(v->e[i].sha, sha, 32U) == 0) { v->e[i].used = ++v->clock; return v->e[i].p; }
+    while (v->n && (v->n == FX_CERT_PROGS || v->bytes + len > FX_PROVER_BYTES)) {
+        uint32_t old = 0U;
+        for (uint32_t i = 1U; i < v->n; i++) if (v->e[i].used < v->e[old].used) old = i;
+        if (v->e[old].used > since) break;
+        trjitt_certify_program_free(v->e[old].p);
+        v->bytes -= v->e[old].len;
+        v->e[old] = v->e[--v->n];
+    }
+    if (v->n == FX_CERT_PROGS) return NULL;
+    TrjittCertProgram *p = trjitt_certify_program(elf, len);
+    if (!p) return NULL;
+    memcpy(v->e[v->n].sha, sha, 32U);
+    v->e[v->n].len = len; v->e[v->n].used = ++v->clock; v->e[v->n].p = p;
+    v->n++; v->bytes += len;
+    return p;
+}
+
+int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym) {
     const FxCertRun *c = rp->cert;
     const uint32_t n_ac = tx->static_accounts_len, n_sig = tx->num_required_signatures;
     if (!c || c->bad || !c->n_progs || x->n_params || rp->fee) return FX_CERT_OUTSIDE;
@@ -150,7 +187,11 @@ int32_t fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *t
         const char *dir = getenv("TRJITT_FISSION_CERT_DUMP");
         char name[512], to[512];
         if (dir) dump(name, dir, &e, &w);
-        rc = trjitt_certify_fission_tape(e.elf, e.len, e.n, w.p, w.n);
+        TrjittCertProgram *ps[FX_CERT_PROGS];
+        const uint64_t since = v->clock;
+        uint32_t n = 0U;
+        while (n < e.n && (ps[n] = loaded(v, e.elf[n], e.len[n], e.sha[n], since)) != NULL) n++;
+        if (n == e.n) rc = trjitt_certify_fission_tape(ps, n, w.p, w.n);
         if (dir) {
             const int stem = (int)(strrchr(name, '.') - name);
             snprintf(to, sizeof(to), "%.*s%s", stem, name, (rc == 1) ? ".cert" : ".refused.cert");

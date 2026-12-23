@@ -754,17 +754,17 @@ theorem certified_agree {Ps : Array Prog} {a b : Cert} (ha : certifyFissionTape 
     exact ⟨units e2, .inl ⟨c1, c2, e1⟩⟩
 
 /-- **What a 1 of `trjitt_certify_fission_tape` means**: the words are a certificate whose tape does
-what the transaction does with the programs in the ELF files. -/
-theorem certifyWords_sound {elfs : Array ByteArray} {w : ByteArray} (h : certifyWords elfs w = 1) :
-    ∃ Ps c, elfs.mapM progOf = .ok Ps ∧ parse w = .ok c ∧
+what the transaction does with the programs `Ps`, each of them loaded from its ELF file (`progOf`). -/
+theorem certifyWords_sound {Ps : Array Prog} {w : ByteArray} (h : certifyWords Ps w = 1) :
+    ∃ c, parse w = .ok c ∧
       ∀ (base : Handlers) (M M' : Mem) (u : UInt64), (∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) → Distinct c.shape M → evalTape Ps c.tape M = some (M', u) →
         ∀ fuel, c.limit ≤ fuel → u.toNat ≤ c.limit ∧ Promise base Ps fuel c M M' u := by
   unfold certifyWords at h
   split at h
-  · rename_i Ps c h1 h2
+  · rename_i c h2
     split at h
     · rename_i hc
-      exact ⟨Ps, c, h1, h2, fun base M M' u hS hD ht fuel hf => certifyFissionTape_sound hc hS hD ht hf⟩
+      exact ⟨c, h2, fun base M M' u hS hD ht fuel hf => certifyFissionTape_sound hc hS hD ht hf⟩
     · cases h
   · cases h
 

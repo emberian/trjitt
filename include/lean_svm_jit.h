@@ -162,10 +162,16 @@ int64_t            litesvm_execute_elf(LiteSvmInstance *vm,
  * (`Trjitt/Decompile/FissionTapeSound.lean`, `certifyWords_sound`): from every state of the accounts on
  * which the tape's guards hold, its instructions run, with the calls between programs, to the tape's compute
  * units and the accounts the tape's stores leave, or one of them returns the recorded error. `words` is the certificate `sim/pool_fission_cert.c`
- * describes, `elfs` the programs it numbers. 1: proved. 0: refused. -1: an argument is missing or the
- * certificate or a program cannot be read. -10: the Lean runtime did not start. */
-int32_t trjitt_certify_fission_tape(const uint8_t *const *elfs, const uint64_t *elf_lens, uint32_t n_elfs,
+ * describes, `programs` the ones it numbers. 1: proved. 0: refused. -1: an argument is missing or the
+ * certificate cannot be read. -10: the Lean runtime did not start. */
+typedef struct TrjittCertProgram TrjittCertProgram;
+int32_t trjitt_certify_fission_tape(TrjittCertProgram *const *programs, uint32_t n_programs,
                                     const uint64_t *words, uint64_t n_words);
+/* A program for the checker, from its ELF file, which is not needed afterwards. To load one takes several times as
+ * long as to check a tape with it, so it is worth keeping. NULL when it cannot be read. One thread at a time may use a
+ * program: to check, or to free it. */
+TrjittCertProgram *trjitt_certify_program(const uint8_t *elf, uint64_t elf_len);
+void               trjitt_certify_program_free(TrjittCertProgram *program);
 
 /* Keeps the path of one run of a program that calls no other: records it, has it certified, and writes code for it
  * that is checked (`Trjitt/Decompile/TapeKeep.lean`). What the code is good for is `kept_sound`

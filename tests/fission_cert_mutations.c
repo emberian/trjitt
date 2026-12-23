@@ -61,16 +61,17 @@ int main(int argc, char **argv) {
         rewind(f);
         if (!b || fread(b, 1U, size, f) != size) { printf("cannot read %s\n", argv[a]); return 2; }
         fclose(f);
-        const uint8_t *elf[64];
-        uint64_t len[64], at = 1U;
+        TrjittCertProgram *ps[64];
+        uint64_t at = 1U;
         const uint32_t n_elf = (uint32_t)b[0];
         if (n_elf > 64U) return 2;
-        for (uint32_t i = 0U; i < n_elf; i++) { len[i] = b[at]; elf[i] = (const uint8_t *)&b[at + 1U]; at += 1U + (len[i] + 7U) / 8U; }
+        for (uint32_t i = 0U; i < n_elf; i++) { ps[i] = trjitt_certify_program((const uint8_t *)&b[at + 1U], b[at]); at += 1U + (b[at] + 7U) / 8U; }
         Cert c = {.w = b + at, .n = size / 8U - at};
         find(&c);
-        if (trjitt_certify_fission_tape(elf, len, n_elf, c.w, c.n) != 1) { printf("%s: not certified\n", argv[a]); free(b); continue; }
-        accepted++;
-        for (uint32_t m = 0U; m < changes; m++) {
+        uint32_t changes_of;
+        if (trjitt_certify_fission_tape(ps, n_elf, c.w, c.n) != 1) { printf("%s: not certified\n", argv[a]); changes_of = 0U; }
+        else { accepted++; changes_of = changes; }
+        for (uint32_t m = 0U; m < changes_of; m++) {
             const uint32_t k = m % 5U;
             const int64_t i = k == 0U ? pick(&c, STORE, STOREX) : k == 1U ? pick(&c, OUT, OUT) : k == 2U ? (int64_t)(rnd() % c.n_consts) : k == 3U ? pick(&c, GUARD, GUARD) : pick(&c, RANGE, RANGE);
             if (i < 0) continue;
@@ -90,12 +91,13 @@ int main(int argc, char **argv) {
                 default: at_[0] = OR | (at_[0] & 0xFFFF0000ULL) | (at_[0] & 0xFFFF0000ULL) << 16; break;     /* a | a */
             }
             if (at_[0] != was[0] || at_[1] != was[1]) {
-                const int32_t rc = trjitt_certify_fission_tape(elf, len, n_elf, c.w, c.n);
+                const int32_t rc = trjitt_certify_fission_tape(ps, n_elf, c.w, c.n);
                 made[k]++; taken[k] += rc == 1;
                 if (rc == 1 && k < 2U) { bad++; printf("%s: accepted with operation %" PRId64 " changed: %s%s\n", argv[a], i, KIND[k], how); }
             }
             at_[0] = was[0]; at_[1] = was[1];
         }
+        for (uint32_t i = 0U; i < n_elf; i++) trjitt_certify_program_free(ps[i]);
         free(b);
     }
     printf("%" PRIu64 " certificates accepted;", accepted);

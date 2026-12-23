@@ -1091,11 +1091,16 @@ def compileSimd8ElfCAbi (elf : ByteArray) : Array UInt64 × (ByteArray × ByteAr
 
 /-! ## Kept paths (`Trjitt.Decompile.FissionTapeCheck`) -/
 
+/-- `trjitt_certify_program` backing export: a program as the certificate checker has it. -/
+@[export trjitt_cabi_certify_program]
+def certifyProgramCAbi (elf : ByteArray) : Option Trjitt.Decompile.FissionCert.Prog :=
+  (Trjitt.Decompile.FissionCert.progOf elf).toOption
+
 /-- `trjitt_certify_fission_tape` backing export. What a 1 means is `certifyWords_sound`
     (`Trjitt/Decompile/FissionTapeSound.lean`). -/
 @[export trjitt_cabi_certify_fission_tape]
-def certifyFissionTapeCAbi (elfs : Array ByteArray) (words : ByteArray) : UInt32 :=
-  Trjitt.Decompile.FissionCert.certifyWords elfs words
+def certifyFissionTapeCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words : ByteArray) : UInt32 :=
+  Trjitt.Decompile.FissionCert.certifyWords programs words
 
 #trjitt_verify_axioms verifyAndCompilePackedWithPreset_eq
 #trjitt_verify_axioms verifyAndCompilePackedWithWorkers_eq

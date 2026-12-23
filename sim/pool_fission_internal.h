@@ -246,7 +246,10 @@ void      fx_slicer_set_keep(FxSlicer *s, int on);
  * varies and the accounts whose address does. */
 #define FX_CERT_OUTSIDE (-100)
 typedef struct FxTapeX FxTapeX;
-int32_t   fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym);
+typedef struct FxProver FxProver;      /* the programs that the checker has loaded; for one thread */
+FxProver *fx_prover_new(void);
+void      fx_prover_free(FxProver *v);
+int32_t   fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym);
 
 /* Re-run a recorded call on actual arguments. Returns the instructions it executed (what it
  * costs in compute units) with the results, or -1 when the run leaves what was recorded (another

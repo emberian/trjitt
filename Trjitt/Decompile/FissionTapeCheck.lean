@@ -531,11 +531,11 @@ def progOf (elf : ByteArray) : Except String Prog :=
       | .error _ => .error "verifier"
       | .ok p => .ok { p := p, ro := rel.rodata, roVaddr := rel.rodataVaddr }
 
-/-- The check as the C interface asks for it (`trjitt_certify_fission_tape`): the programs as ELF
-files, the certificate as words. 1: accepted. 0: refused. 2: not to be read. -/
-def certifyWords (elfs : Array ByteArray) (w : ByteArray) : UInt32 :=
-  match elfs.mapM progOf, parse w with
-  | .ok Ps, .ok c => if certifyFissionTape Ps c then 1 else 0
-  | _, _ => 2
+/-- The check as the C interface asks for it (`trjitt_certify_fission_tape`): programs as `progOf` gives them, the
+certificate as words. 1: accepted. 0: refused. 2: not to be read. -/
+def certifyWords (Ps : Array Prog) (w : ByteArray) : UInt32 :=
+  match parse w with
+  | .ok c => if certifyFissionTape Ps c then 1 else 0
+  | .error _ => 2
 
 end Trjitt.Decompile.FissionCert

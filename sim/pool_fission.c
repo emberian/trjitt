@@ -4166,6 +4166,7 @@ struct TrjittPathStore {
     uint32_t           bucket[4096];
     FxThread           th;
     FxSlicer          *slicer;
+    FxProver          *prover;          /* of the thread that records, as the slicer */
     FxLock             mu;              /* structures, their lists of paths, the states of paths and `st` */
     TrjittPathStats    st;
 };
@@ -4429,7 +4430,8 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     }
     if (!s->slicer) {
         s->slicer = fx_slicer_new(snap);
-        if (!s->slicer) goto done;
+        if (!s->prover) s->prover = fx_prover_new();
+        if (!s->slicer || !s->prover) goto done;
         fx_slicer_set_keep(s->slicer, 1);
         fx_slicer_set_rent(s->slicer, s->b.opt.keep_rent_exempt != 0U);
     } else if (fx_slicer_bind(s->slicer, snap) != 0) goto done;
@@ -4473,7 +4475,7 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     if (why) goto done;
     /* only a path that is proved to do what the programs do is kept */
     const uint64_t t1 = fx_now();
-    if (fx_cert_path(&rp, &p->x, tx, ac, &all) != 1) why = TRJITT_PATH_BAIL_UNPROVED;
+    if (fx_cert_path(s->prover, &rp, &p->x, tx, ac, &all) != 1) why = TRJITT_PATH_BAIL_UNPROVED;
     cert_ns = fx_now() - t1;
     if (why) goto done;
     rc = (int64_t)s->n_kept;
@@ -4549,6 +4551,7 @@ void trjitt_path_store_free(TrjittPathStore *s) {
     if (!s) return;
     for (uint32_t i = 0U; i < s->n_kin; i++) for (uint32_t a = 0U; a < s->kin[i].tx.static_accounts_len; a++) trjitt_sim_program_release(s->kin[i].acct[a].program);
     fx_slicer_free(s->slicer);
+    fx_prover_free(s->prover);
     fx_code_free(s->b.code);
     fx_pool_free(&s->b.pool);
     pthread_mutex_destroy(&s->b.shape_mu);

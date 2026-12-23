@@ -3750,21 +3750,37 @@ TRJITT_CABI_API int64_t trjitt_host_compile_simd8_elf(
     return status;
 }
 
-extern uint32_t trjitt_cabi_certify_fission_tape(lean_obj_arg elfs, lean_obj_arg words);
+extern lean_object *trjitt_cabi_certify_program(lean_obj_arg elf);
+extern uint32_t trjitt_cabi_certify_fission_tape(lean_obj_arg programs, lean_obj_arg words);
+
+/* The Lean object itself, with one reference that is the caller's. */
+TRJITT_CABI_API TrjittCertProgram *trjitt_certify_program(const uint8_t *elf, uint64_t elf_len) {
+    if (elf == NULL || !cabi_ensure_lean_thread()) return NULL;
+    lean_object *r = trjitt_cabi_certify_program(trjitt_mk_lean_byte_array(elf, (size_t)elf_len));
+    if (lean_is_scalar(r)) return NULL;
+    lean_object *p = lean_ctor_get(r, 0);
+    lean_inc(p);
+    lean_dec_ref(r);
+    return (TrjittCertProgram *)p;
+}
+
+TRJITT_CABI_API void trjitt_certify_program_free(TrjittCertProgram *program) {
+    if (program != NULL && cabi_ensure_lean_thread()) lean_dec((lean_object *)program);
+}
 
 TRJITT_CABI_API int32_t trjitt_certify_fission_tape(
-    const uint8_t *const *elfs, const uint64_t *elf_lens, uint32_t n_elfs,
-    const uint64_t *words, uint64_t n_words
+    TrjittCertProgram *const *programs, uint32_t n_programs, const uint64_t *words, uint64_t n_words
 ) {
-    if (words == NULL || n_words == 0ULL || n_words > (SIZE_MAX >> 4) ||
-        (n_elfs != 0U && (elfs == NULL || elf_lens == NULL))) return -1;
-    for (uint32_t i = 0U; i < n_elfs; i++) if (elfs[i] == NULL) return -1;
+    if (words == NULL || n_words == 0ULL || n_words > (SIZE_MAX >> 4) || (n_programs != 0U && programs == NULL)) return -1;
+    for (uint32_t i = 0U; i < n_programs; i++) if (programs[i] == NULL) return -1;
     if (!cabi_ensure_lean_thread()) return -10;
-    lean_object *programs = lean_alloc_array(n_elfs, n_elfs);
-    for (uint32_t i = 0U; i < n_elfs; i++)
-        lean_array_set_core(programs, i, trjitt_mk_lean_byte_array(elfs[i], (size_t)elf_lens[i]));
+    lean_object *ps = lean_alloc_array(n_programs, n_programs);
+    for (uint32_t i = 0U; i < n_programs; i++) {
+        lean_inc((lean_object *)programs[i]);
+        lean_array_set_core(ps, i, (lean_object *)programs[i]);
+    }
     const uint32_t rc = trjitt_cabi_certify_fission_tape(
-        programs, trjitt_mk_lean_byte_array((const uint8_t *)words, (size_t)n_words * 8U));
+        ps, trjitt_mk_lean_byte_array((const uint8_t *)words, (size_t)n_words * 8U));
     return (rc <= 1U) ? (int32_t)rc : -1;
 }
 

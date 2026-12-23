@@ -1427,8 +1427,10 @@ static void test_certify_fission_tape(void) {
         sbpf(0xB7, 0, 0, 0, 0), sbpf(0x95, 0, 0, 0, 0), sbpf(0xB7, 0, 0, 0, 1), sbpf(0x95, 0, 0, 0, 0)};
     size_t len = 0U;
     uint8_t *elf = build_sbpf_elf(3U, (const uint8_t *)prog, sizeof(prog), NULL, 0U, 0ULL, &len);
-    const uint8_t *elfs[1] = {elf};
-    const uint64_t lens[1] = {(uint64_t)len};
+    TrjittCertProgram *ps[1] = {trjitt_certify_program(elf, (uint64_t)len)};
+    CHECK(ps[0] != NULL, "the program");
+    CHECK(trjitt_certify_program(elf, 40U) == NULL && trjitt_certify_program(NULL, 0U) == NULL, "half an ELF header");
+    free(elf);      /* the program has what it needs */
     enum { LOAD = 2, ADD = 3, SUB = 4, LTU = 27, GUARD = 46, STORE = 47, OUT = 48, RANGE = 51, STOREX = 53 };
     const uint64_t good[6][2]   = {FX(LOAD, 8, 0, 0, 0, FX_WORD_AT), FX(LTU, 0, 3, 0, 0, 0), FX(GUARD, 0, 4, 0, 0, 0), FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, FX_WORD_AT), FX(OUT, 0, 2, 0, 0, 0)};
     const uint64_t open_[6][2]  = {FX(LOAD, 8, 0, 0, 0, FX_WORD_AT), FX(LTU, 0, 3, 0, 0, 0), FX(0, 0, 0, 0, 0, 0),     FX(ADD, 0, 3, 1, 0, 0), FX(STORE, 8, 6, 0, 0, FX_WORD_AT), FX(OUT, 0, 2, 0, 0, 0)};
@@ -1446,15 +1448,13 @@ static void test_certify_fission_tape(void) {
     uint64_t w[FX_WORDS];
     for (size_t i = 0U; i < sizeof(t) / sizeof(t[0]); i++) {
         const uint32_t n = certify_words(w, t[i].ops, t[i].n, t[i].units);
-        CHECK(trjitt_certify_fission_tape(elfs, lens, 1U, w, n) == t[i].want, t[i].what);
+        CHECK(trjitt_certify_fission_tape(ps, 1U, w, n) == t[i].want, t[i].what);
     }
     const uint32_t n = certify_words(w, good, 6U, 6U);
-    CHECK(trjitt_certify_fission_tape(elfs, lens, 1U, w, n - 1U) == -1, "a certificate cut short");
-    CHECK(trjitt_certify_fission_tape(elfs, lens, 0U, w, n) == 0, "a program that is not there");
-    const uint64_t cut[1] = {40U};
-    CHECK(trjitt_certify_fission_tape(elfs, cut, 1U, w, n) == -1, "half an ELF header");
-    CHECK(trjitt_certify_fission_tape(NULL, lens, 1U, w, n) == -1 && trjitt_certify_fission_tape(elfs, lens, 1U, NULL, n) == -1, "missing arguments");
-    free(elf);
+    CHECK(trjitt_certify_fission_tape(ps, 1U, w, n - 1U) == -1, "a certificate cut short");
+    CHECK(trjitt_certify_fission_tape(ps, 0U, w, n) == 0, "a program that is not there");
+    CHECK(trjitt_certify_fission_tape(NULL, 1U, w, n) == -1 && trjitt_certify_fission_tape(ps, 1U, NULL, n) == -1, "missing arguments");
+    trjitt_certify_program_free(ps[0]);
     printf("[certify] a tape is proved; without its guard, with another store, range or units it is refused PASS\n");
 }
 

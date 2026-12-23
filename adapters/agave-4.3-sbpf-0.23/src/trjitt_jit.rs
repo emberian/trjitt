@@ -11,6 +11,8 @@
 //! - `TRJITT_REGION_MEM=0`: send every memory syscall to the host's own builtin. By default the
 //!   library answers `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` once a program
 //!   has seen the host charge Agave's price for one (see [`RegionMem`]).
+//! - `TRJITT_TRACK_MEMORY=0`: report all of stack and heap as written after every run, whatever the
+//!   host asked for with `EbpfVm::track_touched_memory`.
 //! - `TRJITT_STATS=1`: count invocations in [`runtime_stats`]. Off by default, because the shared
 //!   counters cost a locked instruction per VM call; compile, fallback and size figures are always kept.
 //!
@@ -186,20 +188,8 @@ fn counts_invocations() -> bool {
     *COUNTS.get_or_init(|| env_flag("TRJITT_STATS", false))
 }
 
-enum TrackedHandle {
-    Elf {
-        prog: usize,
-        elf_code_len: Option<ElfCodeLen>,
-        initial_len: usize,
-    },
-    Host {
-        prog: usize,
-        code_len: CodeLenFn,
-        live_code_len: Option<CodeLenFn>,
-    },
-}
-
-static LIVE_TRJITT_HANDLES: Mutex<Vec<(usize, TrackedHandle)>> = Mutex::new(Vec::new());
+/// Live compiled programs, for the sizes in [`runtime_stats`].
+static LIVE_TRJITT_HANDLES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[allow(dead_code)]
@@ -270,29 +260,13 @@ pub fn runtime_stats() -> JitRuntimeStats {
         let guard = LIVE_TRJITT_HANDLES
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut sum = 0u64;
-        for &(_, ref h) in guard.iter() {
-            let n = match *h {
-                TrackedHandle::Elf {
-                    prog,
-                    elf_code_len,
-                    initial_len,
-                } => unsafe {
-                    elf_code_len.map_or(initial_len as u64, |f| {
-                        f(prog as *const LeanSvmCompiledProgram)
-                    })
-                },
-                TrackedHandle::Host {
-                    prog,
-                    code_len,
-                    live_code_len,
-                } => unsafe {
-                    let f = live_code_len.unwrap_or(code_len);
-                    f(prog as *const TrjittHostProgram)
-                },
-            };
-            sum = sum.saturating_add(n);
-        }
+        let sum = match LIB.get() {
+            Some(Ok(lib)) => guard
+                .iter()
+                .map(|&(_, prog)| unsafe { lib.code_bytes(prog as *const TrjittHostProgram) })
+                .fold(0u64, u64::saturating_add),
+            _ => 0,
+        };
         (guard.len() as u64, sum)
     };
     let active_code_bytes = if selected_by_env() && !semantics_mode_by_env() && trjitt_bytes > 0 {
@@ -343,10 +317,10 @@ struct TrjittExtRegion {
 
 const EXT_INLINE_CAP: usize = 64;
 
+/// The region table of one run: in place for up to `N` entries, otherwise on the heap.
 struct ExtRegionsBuf<const N: usize> {
     inline: [std::mem::MaybeUninit<TrjittExtRegion>; N],
-    len: usize,
-    spill: Vec<TrjittExtRegion>,
+    spill: Vec<std::mem::MaybeUninit<TrjittExtRegion>>,
 }
 
 impl<const N: usize> ExtRegionsBuf<N> {
@@ -354,50 +328,18 @@ impl<const N: usize> ExtRegionsBuf<N> {
     fn new() -> Self {
         Self {
             inline: [const { std::mem::MaybeUninit::uninit() }; N],
-            len: 0,
             spill: Vec::new(),
         }
     }
 
+    /// Room for a table of up to `len` entries.
     #[inline]
-    fn clear(&mut self) {
-        self.len = 0;
-        self.spill.clear();
-    }
-
-    #[inline]
-    fn inline_slice(&self) -> &[TrjittExtRegion] {
-        unsafe {
-            std::slice::from_raw_parts(self.inline.as_ptr() as *const TrjittExtRegion, self.len)
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, region: TrjittExtRegion) {
-        if self.spill.is_empty() && self.len < N {
-            self.inline[self.len].write(region);
-            self.len += 1;
+    fn room(&mut self, len: usize) -> &mut [std::mem::MaybeUninit<TrjittExtRegion>] {
+        if len <= N {
+            &mut self.inline
         } else {
-            if self.spill.is_empty() {
-                self.spill.reserve(N * 2);
-                let init = unsafe {
-                    std::slice::from_raw_parts(
-                        self.inline.as_ptr() as *const TrjittExtRegion,
-                        self.len,
-                    )
-                };
-                self.spill.extend_from_slice(init);
-            }
-            self.spill.push(region);
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[TrjittExtRegion] {
-        if self.spill.is_empty() {
-            self.inline_slice()
-        } else {
-            &self.spill
+            self.spill.resize_with(len, std::mem::MaybeUninit::uninit);
+            &mut self.spill
         }
     }
 }
@@ -480,11 +422,6 @@ struct TrjittHostProgram {
     _opaque: [u8; 0],
 }
 
-#[repr(C)]
-struct LeanSvmCompiledProgram {
-    _opaque: [u8; 0],
-}
-
 type AbiVersionFn = unsafe extern "C" fn() -> u64;
 type CompileWithRegistriesFn = unsafe extern "C" fn(
     *const u8,
@@ -509,11 +446,8 @@ type TierStatsFn = unsafe extern "C" fn(*mut TrjittTierStats);
 type EnableInlineMemFn = unsafe extern "C" fn(*mut TrjittNativeCtx) -> libc::c_int;
 type EnableRegionMemFn = unsafe extern "C" fn(*mut TrjittHostCtx, u64, u64) -> libc::c_int;
 
-type CompileMode =
-    unsafe extern "C" fn(*const u8, u64, u32, *mut *mut LeanSvmCompiledProgram) -> i64;
-type ExecElf = unsafe extern "C" fn(*const LeanSvmCompiledProgram, *mut TrjittNativeCtx) -> i64;
-type FreeElf = unsafe extern "C" fn(*mut LeanSvmCompiledProgram);
-type ElfCodeLen = unsafe extern "C" fn(*const LeanSvmCompiledProgram) -> u64;
+type ExecTrackedFn =
+    unsafe extern "C" fn(*const TrjittHostProgram, *mut TrjittNativeCtx, *mut u64) -> libc::c_int;
 
 struct TrjittLib {
     library_path: String,
@@ -529,10 +463,13 @@ struct TrjittLib {
     tier_stats: Option<TierStatsFn>,
     enable_inline_mem: Option<EnableInlineMemFn>,
     enable_region_mem: Option<EnableRegionMemFn>,
-    compile_mode: Option<CompileMode>,
-    exec_elf: Option<ExecElf>,
-    free_elf: Option<FreeElf>,
-    elf_code_len: Option<ElfCodeLen>,
+    exec_tracked: Option<ExecTrackedFn>,
+}
+
+impl TrjittLib {
+    unsafe fn code_bytes(&self, prog: *const TrjittHostProgram) -> u64 {
+        self.live_code_len.unwrap_or(self.code_len)(prog)
+    }
 }
 
 struct LoadFailure {
@@ -737,10 +674,8 @@ fn try_open_library(path: &str) -> Result<TrjittLib, String> {
                 enable_region_mem: opt_sym::<CtxSizeFn>(handle, "trjitt_host_embed_ctx_size")
                     .filter(|size| size() == std::mem::size_of::<TrjittHostCtx>() as u64)
                     .and_then(|_| opt_sym(handle, "trjitt_host_enable_region_mem")),
-                compile_mode: opt_sym(handle, "lean_svm_jit_compile_program_with_mode"),
-                exec_elf: opt_sym(handle, "trjitt_host_exec_program"),
-                free_elf: opt_sym(handle, "lean_svm_jit_free_program"),
-                elf_code_len: opt_sym(handle, "lean_svm_jit_program_code_len"),
+                exec_tracked: opt_sym(handle, "trjitt_host_exec_tracked")
+                    .filter(|_| cfg!(all(target_arch = "x86_64", target_os = "linux"))),
             })
         })()
     };
@@ -772,6 +707,10 @@ fn init_lib() -> Result<TrjittLib, LoadFailure> {
         "no libleansvm_jit candidate found via TRJITT_LIB, TRJITT_RUNTIME_DIR, or $ORIGIN".to_owned()
     });
     log::error!("trjitt runtime unavailable: {}", message);
+    if selected_by_env() {
+        // Not every host has a logger, and a benchmark must not take Agave's JIT for this one.
+        eprintln!("SBPF_JIT_BACKEND=trjitt, but programs run on the stock engine: {}", message);
+    }
     Err(LoadFailure {
         attempted_path: last_path,
         message,
@@ -826,33 +765,17 @@ fn map_version(ver: SBPFVersion) -> Option<u32> {
     }
 }
 
-enum Handle {
-    Host {
-        prog: *mut TrjittHostProgram,
-        entry: Option<Entry>,
-        exec: ExecFn,
-        exec_semantics: Option<ExecFn>,
-        free: FreeFn,
-        code_len: CodeLenFn,
-        live_code_len: Option<CodeLenFn>,
-    },
-    Elf {
-        prog: *mut LeanSvmCompiledProgram,
-        exec: ExecElf,
-        free: FreeElf,
-        elf_code_len: Option<ElfCodeLen>,
-    },
-}
-
 pub struct TrjittJitProgram {
     id: usize,
-    handle: Handle,
-    code_len: usize,
+    lib: &'static TrjittLib,
+    prog: *mut TrjittHostProgram,
+    /// The native entry, for programs that have a final one.
+    entry: Option<Entry>,
     mode: Option<TrjittCompileMode>,
     lower_rodata: bool,
-    inline_mem: Option<EnableInlineMemFn>,
     region_mem: Option<RegionMem>,
     direct_stack: Option<(u64, u64)>,
+    tracking: Option<Tracking>,
 }
 
 unsafe impl Send for TrjittJitProgram {}
@@ -868,12 +791,7 @@ impl Drop for TrjittJitProgram {
                 guard.swap_remove(pos);
             }
         }
-        unsafe {
-            match self.handle {
-                Handle::Host { prog, free, .. } => free(prog),
-                Handle::Elf { prog, free, .. } => free(prog),
-            }
-        }
+        unsafe { (self.lib.free)(self.prog) }
     }
 }
 
@@ -881,7 +799,7 @@ impl std::fmt::Debug for TrjittJitProgram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrjittJitProgram")
             .field("mode", &self.mode)
-            .field("code_len", &self.code_len)
+            .field("code_len", &self.machine_code_length())
             .finish()
     }
 }
@@ -981,14 +899,21 @@ fn fill_canonical(
     true
 }
 
+/// Table entry that makes a store past the open part of a tracked region call back.
+fn closed_region(vm_addr: u64, len: u64, host_ptr: *mut u8, region_index: u32) -> TrjittExtRegion {
+    TrjittExtRegion { vm_addr, len, host_ptr, flags: EXT_REGION_COW, region_index }
+}
+
+/// Describes the guest's memory. With `tracked`, stack and heap must be flat, and get an entry
+/// each. False if native code cannot run on this mapping.
 fn fill_regions<const N: usize>(
     ctx: &mut TrjittNativeCtx,
     ext_regions: &mut ExtRegionsBuf<N>,
     mapping: &MemoryMapping,
     lower_rodata: bool,
     native: bool,
-) -> Option<bool> {
-    ext_regions.clear();
+    tracked: bool,
+) -> bool {
     ctx.rodata_ptr = std::ptr::null_mut();
     ctx.rodata_len = 0;
     ctx.stack_ptr = std::ptr::null_mut();
@@ -1009,39 +934,40 @@ fn fill_regions<const N: usize>(
         ebpf::MM_BYTECODE_START
     };
 
-    // Retain 0-byte regions carrying an access-violation payload (initially empty writable
-    // or pending-COW direct-mapping accounts eligible for `AccountInfo::realloc` growth).
-    let mut regions = mapping
-        .get_regions()
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| !r.is_empty() || r.access_violation_handler_payload.is_some())
-        .peekable();
+    // Zero-byte regions with an access-violation payload stay: accounts that are empty now and may
+    // grow, or wait for their private copy.
+    let kept = |r: &MemoryRegion| !r.is_empty() || r.access_violation_handler_payload.is_some();
+    let regions = mapping.get_regions();
+    let table = ext_regions.room(regions.len());
+    let mut count = 0;
+    let mut addressable = true;
     let mut previous = u64::MAX;
     let ro_slot = u64::from(!lower_rodata);
-    let mut has_cow = false;
-    while let Some((i, r)) = regions.next() {
+    for (i, r) in regions.iter().enumerate() {
+        if !kept(r) {
+            continue;
+        }
         if r.gap_size() != 0 {
-            return None;
+            return false;
         }
         let start = r.vm_addr_range().start;
         let slot = start >> ebpf::VIRTUAL_ADDRESS_BITS;
-        let unique = previous != slot
-            && !regions.peek().is_some_and(|(_, next)| {
-                next.vm_addr_range().start >> ebpf::VIRTUAL_ADDRESS_BITS == slot
-            });
-        previous = slot;
         let hb = r.host_buffer();
         let ptr = hb.ptr() as *const u8 as *mut u8;
         let len = hb.len() as u64;
-        if native && !below_la48(ptr, len) {
-            return None;
-        }
+        addressable &= below_la48(ptr, len);
         let writable = hb.is_mutable();
         let has_payload = r.access_violation_handler_payload.is_some();
         let cow = !writable && has_payload;
-        has_cow |= cow;
-        if unique || (start == ebpf::MM_INPUT_START && !cow) {
+        let first = previous != slot;
+        previous = slot;
+        // Most regions are account data behind the first input region, and only go in the table.
+        if first
+            && ((start == ebpf::MM_INPUT_START && !cow)
+                || !regions[i + 1..].iter().find(|r| kept(r)).is_some_and(|next| {
+                    next.vm_addr_range().start >> ebpf::VIRTUAL_ADDRESS_BITS == slot
+                }))
+        {
             if slot == ro_slot
                 && !writable
                 && !cow
@@ -1079,6 +1005,14 @@ fn fill_regions<const N: usize>(
                     *l = len;
                     *wp = ptr;
                     *wl = if writable { len } else { 0 };
+                    if tracked && start != ebpf::MM_INPUT_START {
+                        if !writable || has_payload {
+                            return false;
+                        }
+                        table[count].write(closed_region(start, len, ptr, i as u32));
+                        count += 1;
+                        continue;
+                    }
                     if !has_payload {
                         continue;
                     }
@@ -1086,7 +1020,10 @@ fn fill_regions<const N: usize>(
             }
         }
 
-        ext_regions.push(TrjittExtRegion {
+        if tracked && writable && start < ebpf::MM_INPUT_START {
+            return false; // stack or heap in pieces, whose stores would go unnoticed
+        }
+        table[count].write(TrjittExtRegion {
             vm_addr: start,
             len,
             host_ptr: ptr,
@@ -1099,42 +1036,101 @@ fn fill_regions<const N: usize>(
             },
             region_index: i as u32,
         });
+        count += 1;
     }
 
-    let slice = ext_regions.as_slice();
-    ctx.ext_regions_ptr = if slice.is_empty() {
+    ctx.ext_regions_ptr = if count == 0 {
         std::ptr::null()
     } else {
-        slice.as_ptr()
+        table.as_ptr().cast()
     };
-    ctx.ext_regions_count = slice.len() as u64;
-    if native
-        && !below_la48(
-            ctx.ext_regions_ptr as *const u8,
-            std::mem::size_of_val(slice) as u64,
-        )
-    {
-        return None;
-    }
-    Some(has_cow)
+    ctx.ext_regions_count = count as u64;
+    !native
+        || (addressable
+            && below_la48(
+                ctx.ext_regions_ptr.cast(),
+                (count * std::mem::size_of::<TrjittExtRegion>()) as u64,
+            ))
 }
 
-fn inline_mem_for<C: ContextObject>(exe: &Executable<C>) -> Option<EnableInlineMemFn> {
-    if exe.get_config().enable_register_tracing { return None; }
-    let env_opt_in = std::env::var("TRJITT_INLINE_MEM")
-        .map(|v| {
-            let s = v.trim();
-            s == "1" || s.eq_ignore_ascii_case("true")
+/// Bounds what a run writes to stack and heap, for hosts that ask with
+/// `EbpfVm::track_touched_memory` and then clear only that much.
+///
+/// Stack and heap start closed to stores beyond what the program needed before. A native store
+/// past the open part calls back, because the region table lists both regions as copy-on-write,
+/// and opens more; builtins go through [`MemoryMapping::map`], which keeps the highest address
+/// stored to. Stores to the program's own frames are not checked against the open part, so
+/// `trjitt_host_exec_tracked` reports how far up the stack those can have gone.
+struct Tracking {
+    exec: ExecTrackedFn,
+    open_stack: AtomicU64,
+    open_heap: AtomicU64,
+}
+
+const OPEN_STEP: u64 = 4096;
+
+impl Tracking {
+    fn new(lib: &TrjittLib) -> Option<Self> {
+        if !env_flag("TRJITT_TRACK_MEMORY", true) {
+            return None;
+        }
+        Some(Self {
+            exec: lib.exec_tracked?,
+            open_stack: AtomicU64::new(OPEN_STEP),
+            open_heap: AtomicU64::new(OPEN_STEP),
         })
-        .unwrap_or(false);
-    if !env_opt_in {
-        return None;
     }
-    let registry = exe.get_loader().get_function_registry();
-    for name in [b"sol_memcpy_", b"sol_memset_", b"sol_memcmp_"] {
-        registry.lookup_by_key(ebpf::hash_symbol_name(name))?;
+
+    /// Keeps what this run had to open, so that the next one starts with it.
+    fn learn(&self, ctx: &TrjittNativeCtx) {
+        for (open, now) in [
+            (&self.open_stack, ctx.stack_wlen),
+            (&self.open_heap, ctx.heap_wlen),
+        ] {
+            if now > open.load(Ordering::Relaxed) {
+                open.store(now, Ordering::Relaxed);
+            }
+        }
     }
-    lib().ok()?.enable_inline_mem
+}
+
+/// The part of stack and heap that is open to checked stores, during a tracked run.
+#[derive(Clone, Copy)]
+struct Open {
+    stack: u64,
+    heap: u64,
+}
+
+impl Open {
+    /// Opens the slice a store asked for. False if it is not inside stack or heap.
+    fn admit(&mut self, ctx: &TrjittNativeCtx, vaddr: u64, len: u64) -> bool {
+        let (open, cap) = match vaddr & !(ebpf::MM_REGION_SIZE - 1) {
+            ebpf::MM_STACK_START => (&mut self.stack, ctx.stack_len),
+            ebpf::MM_HEAP_START => (&mut self.heap, ctx.heap_len),
+            _ => return false,
+        };
+        let end = (vaddr & (ebpf::MM_REGION_SIZE - 1)).saturating_add(len);
+        if end > cap {
+            return false;
+        }
+        *open = (*open).max(end.next_multiple_of(OPEN_STEP).min(cap));
+        true
+    }
+
+    /// Opens what the host's builtins stored to. True if that was more than was open.
+    fn follow(&mut self, ctx: &TrjittNativeCtx, stored: (u64, u64)) -> bool {
+        let more = stored.0 > self.stack || stored.1 > self.heap;
+        if more {
+            self.stack = self.stack.max(stored.0.next_multiple_of(OPEN_STEP).min(ctx.stack_len));
+            self.heap = self.heap.max(stored.1.next_multiple_of(OPEN_STEP).min(ctx.heap_len));
+        }
+        more
+    }
+
+    fn apply(&self, ctx: &mut TrjittNativeCtx) {
+        ctx.stack_wlen = self.stack.min(ctx.stack_len);
+        ctx.heap_wlen = self.heap.min(ctx.heap_len);
+    }
 }
 
 /// Agave's price for a memory syscall: `max(mem_op_base_cost, len / cpi_bytes_per_unit)`.
@@ -1157,6 +1153,8 @@ const MEMCMP: u32 = 0x5fdc_de31;
 /// builtins for good.
 struct RegionMem {
     enable: EnableRegionMemFn,
+    /// Answers short calls without leaving native code, while no region table is in use.
+    enable_leaf: Option<EnableInlineMemFn>,
     proven: AtomicU8,
 }
 
@@ -1184,6 +1182,7 @@ impl RegionMem {
         }
         Some(Self {
             enable: lib().ok()?.enable_region_mem?,
+            enable_leaf: lib().ok()?.enable_inline_mem,
             proven: AtomicU8::new(Self::NOTHING),
         })
     }
@@ -1198,6 +1197,9 @@ impl RegionMem {
         unsafe { (self.enable)(host, MEM_OP_BASE_COST, CPI_BYTES_PER_UNIT) };
         if proven == Self::SHORT {
             host.mem_max_len = MEM_BASE_LEN as u32;
+        }
+        if let Some(enable) = self.enable_leaf {
+            unsafe { enable(&mut host.native) };
         }
     }
 
@@ -1230,10 +1232,10 @@ struct TrampolineState<'a, 'b, C: ContextObject, const N: usize> {
     lower_rodata: bool,
     native: bool,
     mapping_version: (u64, u64),
-    elf: bool,
     ext_regions: ExtRegionsBuf<N>,
     pending: Option<EbpfError>,
     region_mem: Option<&'a RegionMem>,
+    open: Option<Open>,
 }
 
 impl<C: ContextObject, const N: usize> TrampolineState<'_, '_, C, N> {
@@ -1241,25 +1243,31 @@ impl<C: ContextObject, const N: usize> TrampolineState<'_, '_, C, N> {
         let mapping = self.vm.memory();
         let version = mapping.mapping_epoch();
         if version == self.mapping_version {
-            return Some(true);
+            let Some(open) = &mut self.open else {
+                return Some(true);
+            };
+            let more = open.follow(ctx, mapping.stored_to());
+            if more {
+                open.apply(ctx);
+            }
+            return Some(!more);
         }
         ctx.user_data = std::ptr::null_mut();
-        let ro = (ctx.rodata_ptr, ctx.rodata_len, ctx.rodata_vaddr);
-        if fill_regions(
+        if !fill_regions(
             ctx,
             &mut self.ext_regions,
             mapping,
             self.lower_rodata,
             self.native,
-        )
-        .is_none()
-        {
+            self.open.is_some(),
+        ) {
             self.pending = Some(EbpfError::JitNotCompiled);
             ctx.exit_code = EXIT_ACCESS_VIOLATION;
             return None;
         }
-        if self.elf {
-            (ctx.rodata_ptr, ctx.rodata_len, ctx.rodata_vaddr) = ro;
+        if let Some(open) = &mut self.open {
+            open.follow(ctx, mapping.stored_to());
+            open.apply(ctx);
         }
         self.mapping_version = version;
         Some(false)
@@ -1274,6 +1282,18 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
     let state = &mut *(invocation.state as *mut TrampolineState<'_, '_, C, N>);
     let vm = &mut *state.vm;
     if ctx.fault_kind == FAULT_STORE_AV || ctx.fault_kind == FAULT_LOAD_AV {
+        if let Some(open) = &mut state.open {
+            if ctx.fault_kind == FAULT_STORE_AV
+                && open.admit(ctx, ctx.fault_vaddr, u64::from(ctx.fault_len))
+            {
+                open.apply(ctx);
+                ctx.fault_vaddr = 0;
+                ctx.fault_len = 0;
+                ctx.fault_kind = FAULT_NONE;
+                ctx.exit_code = EXIT_OK;
+                return 0;
+            }
+        }
         let access_type = if ctx.fault_kind == FAULT_STORE_AV {
             AccessType::Store
         } else {
@@ -1341,6 +1361,10 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
             if let Some(mem) = observed {
                 mem.observe(r3, before.wrapping_sub(ctx.cu) as u64);
                 mem.arm(invocation);
+            } else if !unchanged {
+                if let Some(mem) = state.region_mem {
+                    mem.arm(invocation);
+                }
             }
             0
         }
@@ -1349,11 +1373,6 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
             EXIT_SYSCALL_ABORT as i64
         }
     }
-}
-
-fn elf_e_flags(elf: &[u8]) -> Option<u32> {
-    let bytes = elf.get(48..52)?;
-    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 fn check_host_config_admissible<C: ContextObject>(executable: &Executable<C>) -> bool {
@@ -1371,34 +1390,9 @@ fn check_host_config_admissible<C: ContextObject>(executable: &Executable<C>) ->
     true
 }
 
-fn use_elf_abi<C: ContextObject>(executable: &Executable<C>, elf: &[u8]) -> bool {
-    let Ok(loaded) = lib() else {
-        return false;
-    };
-    let Some(ef) = elf_e_flags(elf) else {
-        return false;
-    };
-    if !check_host_config_admissible(executable) {
-        return false;
-    }
-    let config = executable.get_config();
-    ef <= 3
-        && !(ef < 3 && config.optimize_rodata)
-        && config.max_call_depth == 64
-        && config.stack_frame_size == 4096
-        && loaded.compile_mode.is_some()
-        && loaded.exec_elf.is_some()
-        && loaded.free_elf.is_some()
-}
-
 impl TrjittJitProgram {
     pub fn compile<C: ContextObject>(executable: &Executable<C>) -> Result<Self, EbpfError> {
         let t0 = Instant::now();
-        let raw_elf = executable
-            .raw_elf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
         if !check_host_config_admissible(executable) {
             COMPILE_ERRORS.fetch_add(1, Ordering::Relaxed);
             return Err(EbpfError::JitNotCompiled);
@@ -1407,15 +1401,7 @@ impl TrjittJitProgram {
             Self::compile_host(executable, None)
         } else {
             match TrjittCompileMode::from_env() {
-                Ok(mode) => {
-                    if let Some(elf_bytes) =
-                        raw_elf.as_deref().filter(|elf| use_elf_abi(executable, elf))
-                    {
-                        Self::compile_elf_bytes(executable, elf_bytes, mode)
-                    } else {
-                        Self::compile_host(executable, Some(mode))
-                    }
-                }
+                Ok(mode) => Self::compile_host(executable, Some(mode)),
                 Err(err) => Err(err),
             }
         };
@@ -1430,52 +1416,6 @@ impl TrjittJitProgram {
             }
         }
         res
-    }
-
-    fn compile_elf_bytes<C: ContextObject>(
-        executable: &Executable<C>,
-        elf: &[u8],
-        mode: TrjittCompileMode,
-    ) -> Result<Self, EbpfError> {
-        let lib = lib()?;
-        let compile = lib.compile_mode.ok_or(EbpfError::JitNotCompiled)?;
-        let exec = lib.exec_elf.ok_or(EbpfError::JitNotCompiled)?;
-        let free = lib.free_elf.ok_or(EbpfError::JitNotCompiled)?;
-        let mut prog: *mut LeanSvmCompiledProgram = std::ptr::null_mut();
-        let status = unsafe { compile(elf.as_ptr(), elf.len() as u64, mode as u32, &mut prog) };
-        if status != 0 || prog.is_null() {
-            return Err(EbpfError::JitNotCompiled);
-        }
-        let code_len = unsafe { lib.elf_code_len.map_or(0, |f| f(prog) as usize) };
-        let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed) as usize;
-        {
-            let mut guard = LIVE_TRJITT_HANDLES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.push((
-                id,
-                TrackedHandle::Elf {
-                    prog: prog as usize,
-                    elf_code_len: lib.elf_code_len,
-                    initial_len: code_len,
-                },
-            ));
-        }
-        Ok(Self {
-            id,
-            handle: Handle::Elf {
-                prog,
-                exec,
-                free,
-                elf_code_len: lib.elf_code_len,
-            },
-            code_len,
-            mode: Some(mode),
-            lower_rodata: executable.get_sbpf_version().enable_lower_rodata_vaddr(),
-            inline_mem: inline_mem_for(executable),
-            region_mem: RegionMem::new(executable),
-            direct_stack: None,
-        })
     }
 
     fn compile_host<C: ContextObject>(
@@ -1535,10 +1475,6 @@ impl TrjittJitProgram {
                 _ => EbpfError::JitNotCompiled,
             });
         }
-        let code_len = unsafe {
-            let f = lib.live_code_len.unwrap_or(lib.code_len);
-            f(prog) as usize
-        };
         // Code for these versions reaches its frames through `r10` unchecked, see "Stack and
         // frame pointer" in `trjitt_host.h`. `trjitt_host_exec` checks that; `entry` does not.
         let fixed_frames = !matches!(
@@ -1565,51 +1501,24 @@ impl TrjittJitProgram {
             let mut guard = LIVE_TRJITT_HANDLES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.push((
-                id,
-                TrackedHandle::Host {
-                    prog: prog as usize,
-                    code_len: lib.code_len,
-                    live_code_len: lib.live_code_len,
-                },
-            ));
+            guard.push((id, prog as usize));
             id
         };
         Ok(Self {
             id,
-            handle: Handle::Host {
-                prog,
-                entry,
-                exec: lib.exec,
-                exec_semantics: lib.exec_semantics,
-                free: lib.free,
-                code_len: lib.code_len,
-                live_code_len: lib.live_code_len,
-            },
-            code_len,
+            lib,
+            prog,
+            entry,
             mode,
             lower_rodata: executable.get_sbpf_version().enable_lower_rodata_vaddr(),
-            inline_mem: inline_mem_for(executable),
             region_mem: RegionMem::new(executable),
             direct_stack,
+            tracking: entry.and(Tracking::new(lib)),
         })
     }
 
     pub fn machine_code_length(&self) -> usize {
-        match self.handle {
-            Handle::Elf {
-                prog, elf_code_len, ..
-            } => unsafe { elf_code_len.map_or(self.code_len, |f| f(prog) as usize) },
-            Handle::Host {
-                prog,
-                code_len,
-                live_code_len,
-                ..
-            } => unsafe {
-                let f = live_code_len.unwrap_or(code_len);
-                f(prog) as usize
-            },
-        }
+        unsafe { self.lib.code_bytes(self.prog) as usize }
     }
 
     pub fn mem_size(&self) -> usize {
@@ -1677,16 +1586,17 @@ impl TrjittJitProgram {
             mem_max_len: 0,
         };
         copy_regs(&mut invocation.native.regs, &vm.registers);
+        let tracks = vm.tracks_touched_memory;
         let mapping_version = vm.memory().mapping_epoch();
         let mut state = TrampolineState {
             vm,
             lower_rodata,
             native: self.mode.is_some(),
             mapping_version,
-            elf: matches!(self.handle, Handle::Elf { .. }),
             ext_regions: ExtRegionsBuf::<N>::new(),
             pending: None,
             region_mem: self.region_mem.as_ref(),
+            open: None,
         };
         let ctx = &mut invocation.native;
         if state.native
@@ -1703,18 +1613,39 @@ impl TrjittJitProgram {
             return;
         }
         let mapping = state.vm.memory();
-        let canonical =
-            N == 5 && fill_canonical(ctx, mapping.get_regions(), lower_rodata, state.native);
-        if !canonical
-            && fill_regions(
+        let tracking = self.tracking.as_ref().filter(|_| tracks);
+        let described = if N == 5
+            && fill_canonical(ctx, mapping.get_regions(), lower_rodata, state.native)
+        {
+            if tracking.is_some() {
+                let table = state.ext_regions.room(2);
+                table[0].write(closed_region(
+                    ebpf::MM_STACK_START,
+                    ctx.stack_len,
+                    ctx.stack_ptr,
+                    u32::MAX,
+                ));
+                table[1].write(closed_region(
+                    ebpf::MM_HEAP_START,
+                    ctx.heap_len,
+                    ctx.heap_ptr,
+                    u32::MAX,
+                ));
+                ctx.ext_regions_ptr = table.as_ptr().cast();
+                ctx.ext_regions_count = 2;
+            }
+            true
+        } else {
+            fill_regions(
                 ctx,
                 &mut state.ext_regions,
                 mapping,
                 lower_rodata,
                 state.native,
+                tracking.is_some(),
             )
-            .is_none()
-        {
+        };
+        if !described {
             INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             let registers = state.vm.registers;
             state
@@ -1722,10 +1653,14 @@ impl TrjittJitProgram {
                 .run_trjitt_interpreter_fallback(executable, registers, call_frames);
             return;
         }
-        if canonical && state.native {
-            if let Some(enable) = self.inline_mem {
-                unsafe { enable(ctx) };
-            }
+        if let Some(tracking) = tracking {
+            let open = Open {
+                stack: tracking.open_stack.load(Ordering::Relaxed),
+                heap: tracking.open_heap.load(Ordering::Relaxed),
+            };
+            open.apply(ctx);
+            state.vm.memory().reset_stored_to();
+            state.open = Some(open);
         }
         // Whoever skips `trjitt_host_exec` owes its stack check; an odd stack takes the long way.
         let entry_ok = self.direct_stack.is_none_or(|(frame, calls)| {
@@ -1740,24 +1675,22 @@ impl TrjittJitProgram {
             mem.arm(&mut invocation);
         }
         let ptr = (&raw mut invocation) as *mut TrjittNativeCtx;
+        let mut frames_end = u64::MAX;
+        let tracked = tracking.is_some_and(|tracking| {
+            entry_ok && unsafe { (tracking.exec)(self.prog, ptr, &mut frames_end) } == 1
+        });
         let rc = unsafe {
-            match self.handle {
-                Handle::Host {
-                    entry: Some(entry), ..
-                } if entry_ok => {
+            match self.entry {
+                _ if tracked => i64::from(invocation.native.exit_code),
+                Some(entry) if entry_ok => {
                     entry(ptr);
                     i64::from(invocation.native.exit_code)
                 }
-                Handle::Host {
-                    prog,
-                    exec_semantics,
-                    ..
-                } if self.mode.is_none() => match exec_semantics {
-                    Some(sem_fn) => sem_fn(prog, ptr),
+                _ if self.mode.is_none() => match self.lib.exec_semantics {
+                    Some(exec) => exec(self.prog, ptr),
                     None => -1,
                 },
-                Handle::Host { prog, exec, .. } => exec(prog, ptr),
-                Handle::Elf { prog, exec, .. } => exec(prog, ptr),
+                _ => (self.lib.exec)(self.prog, ptr),
             }
         };
         let ctx = &invocation.native;
@@ -1770,6 +1703,14 @@ impl TrjittJitProgram {
         }
         if counts_invocations() {
             TRJITT_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        vm.touched_memory.call_frames = false;
+        if let Some(tracking) = tracking.filter(|_| tracked) {
+            let stored = vm.memory().stored_to();
+            vm.touched_memory.stack = frames_end.max(ctx.stack_wlen).max(stored.0) as usize;
+            vm.touched_memory.heap = ctx.heap_wlen.max(stored.1) as usize;
+            tracking.learn(ctx);
         }
 
         copy_regs(&mut vm.registers, &ctx.regs);

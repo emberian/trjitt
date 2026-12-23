@@ -304,8 +304,6 @@ pub struct Executable<C: ContextObject> {
     loader: Arc<BuiltinProgram<C>>,
     /// Compiled program and argument
     pub(crate) compiled_program: std::sync::Mutex<Option<Arc<JitProgram>>>,
-    #[cfg(not(target_os = "windows"))]
-    pub(crate) raw_elf: std::sync::Mutex<Option<Box<[u8]>>>,
 }
 
 impl<C: PartialEq + ContextObject> PartialEq for Executable<C> {
@@ -492,8 +490,6 @@ impl<C: ContextObject> Executable<C> {
             function_registry,
             loader,
             compiled_program: None.into(),
-            #[cfg(not(target_os = "windows"))]
-            raw_elf: std::sync::Mutex::new(None),
         })
     }
 
@@ -511,10 +507,6 @@ impl<C: ContextObject> Executable<C> {
             Self::load_with_lenient_parser(bytes, loader)?
         };
         executable.sbpf_version = sbpf_version;
-        #[cfg(not(target_os = "windows"))]
-        if crate::trjitt_jit::selected_by_env() && !crate::trjitt_jit::semantics_mode_by_env() {
-            *executable.raw_elf.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.into());
-        }
         Ok(executable)
     }
 
@@ -653,8 +645,6 @@ impl<C: ContextObject> Executable<C> {
             function_registry,
             loader,
             compiled_program: None.into(),
-            #[cfg(not(target_os = "windows"))]
-            raw_elf: std::sync::Mutex::new(None),
         })
     }
 
@@ -828,8 +818,6 @@ impl<C: ContextObject> Executable<C> {
             function_registry,
             loader,
             compiled_program: None.into(),
-            #[cfg(not(target_os = "windows"))]
-            raw_elf: std::sync::Mutex::new(None),
         })
     }
 

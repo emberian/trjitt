@@ -21,16 +21,16 @@ use solana_sbpf::{
 };
 use std::{cell::RefCell, process::Command, ptr::NonNull, rc::Rc, sync::Arc};
 
-const MEMCPY: &[u8] = b"sol_memcpy_";
+pub const MEMCPY: &[u8] = b"sol_memcpy_";
 const MEMMOVE: &[u8] = b"sol_memmove_";
-const MEMSET: &[u8] = b"sol_memset_";
+pub const MEMSET: &[u8] = b"sol_memset_";
 const MEMCMP: &[u8] = b"sol_memcmp_";
 
-struct Host {
-    remaining: u64,
-    mapping: MemoryMapping,
-    price: (u64, u64),
-    calls: u32,
+pub struct Host {
+    pub remaining: u64,
+    pub mapping: MemoryMapping,
+    pub price: (u64, u64),
+    pub calls: u32,
 }
 
 impl ContextObject for Host {
@@ -118,7 +118,7 @@ macro_rules! builtins {
 }
 builtins!(memcpy cg_memcpy MEMCPY, memmove cg_memmove MEMMOVE, memset cg_memset MEMSET, memcmp cg_memcmp MEMCMP);
 
-fn loader(config: &Config) -> Arc<BuiltinProgram<Host>> {
+pub fn loader(config: &Config) -> Arc<BuiltinProgram<Host>> {
     let mut l = BuiltinProgram::<Host>::new_loader(config.clone());
     l.register_function("sol_memcpy_", (memcpy, cg_memcpy)).unwrap();
     l.register_function("sol_memmove_", (memmove, cg_memmove)).unwrap();
@@ -140,8 +140,8 @@ const ACCOUNT: u64 = 0x1000;
 const BIG_LEN: u64 = 0x4000;
 const RESULT: u64 = INPUT + 256;
 
-type Insn = [u8; 8];
-fn enc(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> Insn {
+pub type Insn = [u8; 8];
+pub fn enc(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> Insn {
     let mut b = [0u8; 8];
     b[0] = opc;
     b[1] = dst | src << 4;
@@ -149,7 +149,7 @@ fn enc(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> Insn {
     b[4..8].copy_from_slice(&imm.to_le_bytes());
     b
 }
-fn call(out: &mut Vec<Insn>, name: &[u8], args: [u64; 4]) {
+pub fn call(out: &mut Vec<Insn>, name: &[u8], args: [u64; 4]) {
     for (r, v) in args.into_iter().enumerate() {
         out.push(enc(0x18, r as u8 + 1, 0, 0, v as u32 as i32));
         out.push(enc(0, 0, 0, 0, (v >> 32) as i32));
@@ -242,11 +242,17 @@ fn run(exe: &Executable<Host>, budget: u64, price: (u64, u64), stack_bytes: usiz
     let stack_len = cfg.stack_size();
     let mut vm = EbpfVm::new(exe.get_loader().clone(), exe.get_sbpf_version(), &mut host, stack_len);
     vm.registers[1] = INPUT;
+    // Copy-on-write swaps the region table in the middle of a tracked run.
+    vm.track_touched_memory();
     let mut frames = vec![CallFrame::default(); cfg.max_call_depth];
     let (cu, result) = vm.execute_program(exe, &mut ExecutionMode::PreferJit, &mut frames);
+    let touched = vm.touched_memory();
     drop(vm);
     let calls = host.calls;
     drop(host);
+    for (bytes, end) in [(stack.as_slice(), touched.stack), (heap.as_slice(), touched.heap)] {
+        assert!(bytes.iter().skip(end).all(|b| *b == 0), "written past {end}");
+    }
     assert!(shared == fill(ACCOUNT, 14), "the shared original was written");
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let empty = Vec::new();
@@ -453,11 +459,13 @@ pub fn bench() {
 
 pub fn compare(exe: &std::path::Path) {
     let spawn = |backend: &'static str, preset: &'static str, region_mem: &'static str| {
+        let (region_mem, track) = if region_mem == "untracked" { ("1", "0") } else { (region_mem, "1") };
         let child = Command::new(exe)
             .arg("--mem-worker")
             .env("SBPF_JIT_BACKEND", backend)
             .env("TRJITT_OPT_PRESET", preset)
             .env("TRJITT_REGION_MEM", region_mem)
+            .env("TRJITT_TRACK_MEMORY", track)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -497,6 +505,7 @@ pub fn compare(exe: &std::path::Path) {
     let stock = cfg!(target_arch = "x86_64").then(|| spawn("agave", "full", "1"));
     let presets = ["quick", "full", "lazy", "compact", "tiered"].map(|p| (p, spawn("trjitt", p, "1")));
     let off = spawn("trjitt", "full", "0");
+    let untracked = spawn("trjitt", "full", "untracked");
     if let Some(finish) = stock {
         check("stock jit", finish(), false);
     }
@@ -504,4 +513,5 @@ pub fn compare(exe: &std::path::Path) {
         check(&format!("trjitt {preset}"), finish(), true);
     }
     check("trjitt full, TRJITT_REGION_MEM=0", off(), false);
+    check("trjitt full, TRJITT_TRACK_MEMORY=0", untracked(), true);
 }

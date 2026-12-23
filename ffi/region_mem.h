@@ -116,18 +116,25 @@ host:
     return h->host_callback(c);
 }
 
+#ifdef REGION_MEM_LOCAL
+static trjitt_host_syscall_cb_t *trjitt_callback_slot(TrjittNativeCtx *c) { return &c->syscall_trampoline; }
+#else
+/* The place of the callback, which is not in `c` during `trjitt_host_exec_tracked` (own_stack.h). */
+extern trjitt_host_syscall_cb_t *trjitt_callback_slot(TrjittNativeCtx *c);
+#endif
+
 LEAN_EXPORT int trjitt_host_enable_region_mem(TrjittHostCtx *h, uint64_t base_cost,
                                               uint64_t bytes_per_unit) {
     if (!h || !h->native.syscall_trampoline || !bytes_per_unit ||
         base_cost > (uint64_t)INT64_MAX / bytes_per_unit - 1) return 0;
-    if (h->native.syscall_trampoline != trjitt_region_mem_trampoline)
-        h->host_callback = h->native.syscall_trampoline;
+    trjitt_host_syscall_cb_t *callback = trjitt_callback_slot(&h->native);
+    if (*callback != trjitt_region_mem_trampoline) h->host_callback = *callback;
     h->mem_base_cost = base_cost;
     h->mem_bytes_per_unit = bytes_per_unit;
     h->mem_base_len = (base_cost + 1) * bytes_per_unit - 1;
     memset(h->mem_hint, 0, sizeof h->mem_hint);
     h->mem_max_len = UINT32_MAX;
-    h->native.syscall_trampoline = trjitt_region_mem_trampoline;
+    *callback = trjitt_region_mem_trampoline;
     return 1;
 }
 

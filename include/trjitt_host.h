@@ -308,6 +308,30 @@ const uint8_t *trjitt_host_code_ptr(const TrjittHostProgram *prog);
  * fault_len and fault_kind before entry. Read the result from ctx->exit_code. */
 trjitt_fn_t trjitt_host_fn_ptr(const TrjittHostProgram *prog);
 
+/* Call the native entry of `prog` and bound the guest stack it can have written, for a host that
+ * clears only what a program used. The caller owes what a caller of `trjitt_host_fn_ptr` owes,
+ * except for the stack check, which is done here.
+ *
+ * On 1 the program ran: read the result from the context. Stores through r10, which are not bounds
+ * checked, stayed below guest stack offset `*stack_end`; 0 means there are none. Every other store
+ * is checked against `stack_wlen` and `heap_wlen`, also in v1 and v2 programs. So a host may lower
+ * those two and list the whole stack and heap in `ext_regions` as TRJITT_EXT_REGION_COW entries:
+ * the first store past a limit calls back as a store fault, and the host raises the limit, clears
+ * the fault and returns 0. What was written is then below the limits, `*stack_end`, and whatever
+ * the host's own syscalls stored.
+ *
+ * On 0 nothing ran and the context is as it was: no native entry (lazy, compact, tiered), a stack
+ * that does not cover the frames, a call depth above 291, more than 32 nested runs, no memory, or
+ * a host other than x86-64 Linux. Use `trjitt_host_exec`, and take all of the stack as written.
+ *
+ * While it runs, `ctx->syscall_trampoline` is the library's. The callback must not replace it, but
+ * may call `trjitt_host_enable_region_mem`, which then takes its place behind it.
+ *
+ * The code runs on a native stack the library keeps per thread and nesting level (64 KiB each);
+ * callbacks run on the caller's. */
+int trjitt_host_exec_tracked(const TrjittHostProgram *prog, TrjittNativeCtx *ctx,
+                             uint64_t *stack_end);
+
 /* Query the active native preset: 0 (full), TRJITT_HOST_FLAG_QUICK, TRJITT_HOST_FLAG_LAZY,
  * TRJITT_HOST_FLAG_COMPACT, or TRJITT_HOST_FLAG_ASYNC (while initial async compile is pending).
  * Returns TRJITT_HOST_FLAG_EXEC_SEMANTICS for a semantics handle and -1 for NULL. */

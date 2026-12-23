@@ -7,7 +7,7 @@ if [[ -n "${BUILD_WRAPPER:-}" ]]; then wrap=("$BUILD_WRAPPER"); fi
 test ! -e fd && test ! -e compiler || exit 1
 cp -R "$TRJITT_ROOT/scripts/solcap-block-bench/." .
 mkdir validator-bench compiler
-cp "$TRJITT_ROOT"/scripts/validator-bench/{prepare_sbpf.py,trjitt_023.rs} validator-bench/
+cp -R "$TRJITT_ROOT/adapters/agave-4.3-sbpf-0.23" validator-bench/.sbpf-0.23.0
 cp -R "$TRJITT_ROOT/include" .
 git -C "$TRJITT_ROOT" archive HEAD | tar xf - -C compiler
 if [[ -d "$TRJITT_ROOT/.lake" ]];then

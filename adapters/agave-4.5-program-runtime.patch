@@ -1,0 +1,86 @@
+--- a/src/mem_pool.rs
++++ b/src/mem_pool.rs
+@@ -64,6 +64,10 @@
+     }
+ }
+ 
++fn is_zeroed_from(memory: &AlignedMemory<{ HOST_ALIGN }>, len: usize) -> bool {
++    memory.as_slice().iter().skip(len).all(|byte| *byte == 0)
++}
++
+ pub struct CallFrameBuffer(Box<[CallFrame; MAX_CALL_DEPTH]>);
+ 
+ impl Default for CallFrameBuffer {
+@@ -78,8 +82,10 @@
+ }
+ 
+ impl Reset for CallFrameBuffer {
+-    fn reset(&mut self, _len: usize) {
+-        self.fill(CallFrame::default())
++    fn reset(&mut self, len: usize) {
++        if len != 0 {
++            self.fill(CallFrame::default())
++        }
+     }
+ }
+ 
+@@ -133,9 +139,14 @@
+             .unwrap_or_else(|| AlignedMemory::zero_filled(size))
+     }
+ 
+-    pub fn put_stack(&mut self, stack: AlignedMemory<{ HOST_ALIGN }>) -> bool {
+-        let len = stack.len();
+-        self.stack.put(stack, len)
++    /// `touched_len`: the program wrote no further than this.
++    pub fn put_stack(
++        &mut self,
++        stack: AlignedMemory<{ HOST_ALIGN }>,
++        touched_len: usize,
++    ) -> bool {
++        debug_assert!(is_zeroed_from(&stack, touched_len));
++        self.stack.put(stack, touched_len)
+     }
+ 
+     pub fn get_heap(&mut self, heap_size: u32) -> AlignedMemory<{ HOST_ALIGN }> {
+@@ -152,6 +163,7 @@
+                 && heap_size <= MAX_HEAP_FRAME_BYTES as usize
+         );
+         debug_assert!(mapped_len <= heap_size);
++        debug_assert!(is_zeroed_from(&heap, mapped_len));
+         self.heap.put(heap, mapped_len.min(heap_size))
+     }
+ 
+@@ -159,8 +171,8 @@
+         self.call_frame.get().unwrap_or_default()
+     }
+ 
+-    pub fn put_call_frames(&mut self, call_frame: CallFrameBuffer) -> bool {
+-        self.call_frame.put(call_frame, 0)
++    pub fn put_call_frames(&mut self, call_frame: CallFrameBuffer, used: bool) -> bool {
++        self.call_frame.put(call_frame, usize::from(used))
+     }
+ }
+ 
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -342,15 +342,17 @@
+             vm.registers[5] = number_of_instruction_accounts as u64;
+         }
+ 
++        vm.track_touched_memory();
+         let mut call_frames =
+             MEMORY_POOL.with_borrow_mut(|memory_pool| memory_pool.get_call_frames());
+         let (compute_units_consumed, result) =
+             vm.execute_program(executable, &mut execution_mode, &mut call_frames);
+         let register_trace = std::mem::take(&mut vm.register_trace);
++        let touched = vm.touched_memory();
+         MEMORY_POOL.with_borrow_mut(|memory_pool| {
+-            memory_pool.put_stack(stack);
+-            memory_pool.put_heap(heap, mapped_heap_len);
+-            memory_pool.put_call_frames(call_frames);
++            memory_pool.put_stack(stack, touched.stack);
++            memory_pool.put_heap(heap, mapped_heap_len.min(touched.heap));
++            memory_pool.put_call_frames(call_frames, touched.call_frames);
+             debug_assert!(memory_pool.stack_len() <= MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268);
+             debug_assert!(memory_pool.heap_len() <= MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268);
+         });

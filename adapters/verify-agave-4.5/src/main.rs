@@ -7,8 +7,10 @@
 //!    `sol_set_return_data` host syscalls, positive `runtime_stats().trjitt_invocations`,
 //!    dynamic page-rounded `Executable::mem_size()`, and zero-panic missing-library fallback.
 //! 3. Memory syscalls answered inside the library against Agave's own algorithm (`mem.rs`).
+//! 4. What the VM says a program wrote, over buffers cleared no further than that (`touch.rs`).
 
 mod mem;
+mod touch;
 
 use solana_sbpf::{
     aligned_memory::AlignedMemory,
@@ -376,6 +378,10 @@ fn main() {
         mem::worker();
         return;
     }
+    if args.len() == 2 && args[1] == "--touch-worker" {
+        touch::worker();
+        return;
+    }
     if args.len() == 2 && args[1] == "--mem-bench" {
         mem::bench();
         return;
@@ -404,6 +410,7 @@ fn main() {
             println!("[agave-4.5.x trjitt preset={}] 100% parity & positive native counters PASS", preset);
         }
         mem::compare(&exe);
+        touch::compare(&exe);
     } else if std::env::var_os("TRJITT_LIB").is_some() {
         panic!(
             "TRJITT_LIB was set but failed to load: {:?}",

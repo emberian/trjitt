@@ -9,7 +9,13 @@ use crate::{
 };
 use std::fmt::Formatter;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{array, cell::UnsafeCell, fmt, mem, ops::Range, ptr};
+use std::{
+    array,
+    cell::{Cell, UnsafeCell},
+    fmt, mem,
+    ops::Range,
+    ptr,
+};
 
 static NEXT_MAPPING_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -701,6 +707,8 @@ pub struct MemoryMapping {
     sbpf_version: SBPFVersion,
     initialized: bool,
     mapping_epoch: (u64, u64),
+    /// End of the highest store to the stack and to the heap that went through this mapping.
+    stored_to: [Cell<u64>; 2],
     ty: MemoryMappingType,
 }
 
@@ -783,6 +791,7 @@ impl MemoryMapping {
             sbpf_version,
             initialized: false,
             mapping_epoch: (NEXT_MAPPING_ID.fetch_add(1, Ordering::Relaxed), 0),
+            stored_to: Default::default(),
             ty,
         }
     }
@@ -828,6 +837,7 @@ impl MemoryMapping {
         if let Some((_index, region)) = self.find_region(vm_addr) {
             if region.host_buffer().is_mutable() || access_type != AccessType::Store {
                 if let Some(host_buffer) = region.vm_to_host_buffer(vm_addr, len) {
+                    self.note_store(access_type, vm_addr, len);
                     return StableResult::Ok(host_buffer);
                 }
             }
@@ -861,6 +871,7 @@ impl MemoryMapping {
         if let Some((index, region)) = self.find_region(vm_addr) {
             if region.host_buffer().is_mutable() || access_type != AccessType::Store {
                 if let Some(host_buffer) = region.vm_to_host_buffer(vm_addr, len) {
+                    self.note_store(access_type, vm_addr, len);
                     return StableResult::Ok(host_buffer);
                 }
             }
@@ -876,6 +887,7 @@ impl MemoryMapping {
                     if let Err(err) = unsafe { self.replace_region(index, region) } {
                         return StableResult::Err(err);
                     }
+                    self.note_store(access_type, vm_addr, len);
                     return StableResult::Ok(host_buffer);
                 }
             }
@@ -1001,6 +1013,29 @@ impl MemoryMapping {
         self.initialized = result.is_ok();
         self.mapping_epoch.1 = self.mapping_epoch.1.wrapping_add(1);
         result
+    }
+
+    /// Every host address of a guest store comes from one of the `map` functions.
+    #[inline(always)]
+    fn note_store(&self, access_type: AccessType, vm_addr: u64, len: u64) {
+        if access_type == AccessType::Store {
+            let region = (vm_addr / ebpf::MM_REGION_SIZE).wrapping_sub(2) as usize;
+            if let Some(end) = self.stored_to.get(region) {
+                end.set(end.get().max((vm_addr % ebpf::MM_REGION_SIZE).saturating_add(len)));
+            }
+        }
+    }
+
+    /// Ends of the highest stores to stack and heap since [`Self::reset_stored_to`].
+    #[allow(dead_code)]
+    pub(crate) fn stored_to(&self) -> (u64, u64) {
+        (self.stored_to[0].get(), self.stored_to[1].get())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reset_stored_to(&self) {
+        self.stored_to[0].set(0);
+        self.stored_to[1].set(0);
     }
 
     #[allow(missing_docs)]

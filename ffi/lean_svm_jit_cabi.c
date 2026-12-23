@@ -957,6 +957,8 @@ typedef struct CabiCodeObj {
     uint8_t     *cache_key;  /* the bytes this object was compiled from, when it is in a cache */
     uint64_t     frame_size; /* see `cabi_stack_covers`; 0 when the stack is never reached unchecked */
     uint64_t     frame_span; /* distance from the entry frame to the deepest one */
+    uint64_t     frame_step; /* and from one frame to the next */
+    uint64_t     max_calls;  /* the configured call depth + 1; 0 until known */
     uint32_t     refcnt;     /* manipulated exclusively via __atomic_* */
     uint8_t      abandoned;  /* set to 1 on handle free / cache eviction to skip queued bg work */
 } CabiCodeObj;
@@ -982,11 +984,13 @@ static uint32_t cabi_frame_use(uint32_t ver, lean_object *text, int any_call) {
  * call depth, and their native code relies on that. `use` comes from `Trjitt.FrameUse.frameUse`,
  * which is 0 for v1 and v2. Called while the object is private to its compiling thread. */
 static void cabi_set_frame_need(CabiCodeObj *obj, uint32_t use, const TrjittHostConfig *cfg) {
+    uint64_t depth = (cfg != NULL) ? cfg->max_call_depth : 64ULL;
+    obj->max_calls = depth + 1ULL;
     if ((use & 1U) == 0U) return;
     uint64_t size  = (cfg != NULL && cfg->stack_frame_size != 0U) ? cfg->stack_frame_size : 4096ULL;
-    uint64_t depth = (cfg != NULL) ? cfg->max_call_depth : 64ULL;
     uint64_t step  = (cfg != NULL && cfg->enable_stack_frame_gaps != 0U) ? 2ULL * size : size;
     obj->frame_size = size;
+    obj->frame_step = step;
     obj->frame_span = ((use & 2U) != 0U && depth > 1ULL) ? (depth - 1ULL) * step : 0ULL;
 }
 
@@ -3571,6 +3575,8 @@ TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNa
     ctx->fault_kind  = TRJITT_FAULT_NONE;
     return cabi_invoke(prog->obj, ctx);
 }
+
+#include "own_stack.h"
 
 TRJITT_CABI_API int64_t trjitt_host_exec_program(
     const LeanSvmCompiledProgram *prog, TrjittNativeCtx *ctx

@@ -1,0 +1,154 @@
+--- a/src/mem_pool.rs
++++ b/src/mem_pool.rs
+@@ -11,7 +11,7 @@
+ };
+ 
+ trait Reset {
+-    fn reset(&mut self);
++    fn reset(&mut self, len: usize);
+ }
+ 
+ struct Pool<T: Reset, const SIZE: usize> {
+@@ -41,11 +41,11 @@
+             .and_then(|item| item.take())
+     }
+ 
+-    fn put(&mut self, mut value: T) -> bool {
++    fn put(&mut self, mut value: T, len: usize) -> bool {
+         self.items
+             .get_mut(self.next_empty)
+             .map(|item| {
+-                value.reset();
++                value.reset(len);
+                 item.replace(value);
+                 self.next_empty = self.next_empty.saturating_add(1);
+                 true
+@@ -55,11 +55,16 @@
+ }
+ 
+ impl Reset for AlignedMemory<{ HOST_ALIGN }> {
+-    fn reset(&mut self) {
+-        self.as_slice_mut().fill(0)
++    fn reset(&mut self, len: usize) {
++        let len = len.min(self.len());
++        self.as_slice_mut()[..len].fill(0)
+     }
+ }
+ 
++fn is_zeroed_from(memory: &AlignedMemory<{ HOST_ALIGN }>, len: usize) -> bool {
++    memory.as_slice().iter().skip(len).all(|byte| *byte == 0)
++}
++
+ pub struct CallFrameBuffer(Box<[CallFrame; MAX_CALL_DEPTH]>);
+ 
+ impl Default for CallFrameBuffer {
+@@ -74,8 +79,10 @@
+ }
+ 
+ impl Reset for CallFrameBuffer {
+-    fn reset(&mut self) {
+-        self.fill(CallFrame::default())
++    fn reset(&mut self, len: usize) {
++        if len != 0 {
++            self.fill(CallFrame::default())
++        }
+     }
+ }
+ 
+@@ -129,8 +136,14 @@
+             .unwrap_or_else(|| AlignedMemory::zero_filled(size))
+     }
+ 
+-    pub fn put_stack(&mut self, stack: AlignedMemory<{ HOST_ALIGN }>) -> bool {
+-        self.stack.put(stack)
++    /// `touched_len`: the program wrote no further than this.
++    pub fn put_stack(
++        &mut self,
++        stack: AlignedMemory<{ HOST_ALIGN }>,
++        touched_len: usize,
++    ) -> bool {
++        debug_assert!(is_zeroed_from(&stack, touched_len));
++        self.stack.put(stack, touched_len)
+     }
+ 
+     pub fn get_heap(&mut self, heap_size: u32) -> AlignedMemory<{ HOST_ALIGN }> {
+@@ -140,21 +153,27 @@
+             .unwrap_or_else(|| AlignedMemory::zero_filled(MAX_HEAP_FRAME_BYTES as usize))
+     }
+ 
+-    pub fn put_heap(&mut self, heap: AlignedMemory<{ HOST_ALIGN }>) -> bool {
++    /// `touched_len`: the program wrote no further than this.
++    pub fn put_heap(
++        &mut self,
++        heap: AlignedMemory<{ HOST_ALIGN }>,
++        touched_len: usize,
++    ) -> bool {
++        debug_assert!(is_zeroed_from(&heap, touched_len));
+         let heap_size = heap.len();
+         debug_assert!(
+             heap_size >= MIN_HEAP_FRAME_BYTES as usize
+                 && heap_size <= MAX_HEAP_FRAME_BYTES as usize
+         );
+-        self.heap.put(heap)
++        self.heap.put(heap, touched_len)
+     }
+ 
+     pub fn get_call_frames(&mut self) -> CallFrameBuffer {
+         self.call_frame.get().unwrap_or_default()
+     }
+ 
+-    pub fn put_call_frames(&mut self, call_frame: CallFrameBuffer) -> bool {
+-        self.call_frame.put(call_frame)
++    pub fn put_call_frames(&mut self, call_frame: CallFrameBuffer, used: bool) -> bool {
++        self.call_frame.put(call_frame, usize::from(used))
+     }
+ }
+ 
+@@ -165,7 +184,7 @@
+     #[derive(Debug, Eq, PartialEq)]
+     struct Item(u8, u8);
+     impl Reset for Item {
+-        fn reset(&mut self) {
++        fn reset(&mut self, _len: usize) {
+             self.1 = 0;
+         }
+     }
+@@ -176,11 +195,11 @@
+         assert_eq!(pool.get(), Some(Item(1, 1)));
+         assert_eq!(pool.get(), Some(Item(0, 1)));
+         assert_eq!(pool.get(), None);
+-        pool.put(Item(1, 1));
++        pool.put(Item(1, 1), 0);
+         assert_eq!(pool.get(), Some(Item(1, 0)));
+-        pool.put(Item(2, 2));
+-        pool.put(Item(3, 3));
+-        assert!(!pool.put(Item(4, 4)));
++        pool.put(Item(2, 2), 0);
++        pool.put(Item(3, 3), 0);
++        assert!(!pool.put(Item(4, 4), 0));
+         assert_eq!(pool.get(), Some(Item(3, 0)));
+         assert_eq!(pool.get(), Some(Item(2, 0)));
+         assert_eq!(pool.get(), None);
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -311,15 +311,17 @@
+ 
+         vm.registers[1] = ebpf::MM_INPUT_START;
+         vm.registers[2] = instruction_data_offset as u64;
++        vm.track_touched_memory();
+         let mut call_frames =
+             MEMORY_POOL.with_borrow_mut(|memory_pool| memory_pool.get_call_frames());
+         let (compute_units_consumed, result) =
+             vm.execute_program(executable, &mut execution_mode, &mut call_frames);
+         let register_trace = std::mem::take(&mut vm.register_trace);
++        let touched = vm.touched_memory();
+         MEMORY_POOL.with_borrow_mut(|memory_pool| {
+-            memory_pool.put_stack(stack);
+-            memory_pool.put_heap(heap);
+-            memory_pool.put_call_frames(call_frames);
++            memory_pool.put_stack(stack, touched.stack);
++            memory_pool.put_heap(heap, touched.heap);
++            memory_pool.put_call_frames(call_frames, touched.call_frames);
+             debug_assert!(memory_pool.stack_len() <= MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268);
+             debug_assert!(memory_pool.heap_len() <= MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268);
+         });

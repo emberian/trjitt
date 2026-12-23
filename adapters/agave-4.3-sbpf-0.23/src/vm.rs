@@ -237,6 +237,25 @@ impl DynamicAnalysis {
     }
 }
 
+/// What a run may have written of the buffers its host lent it. The rest is as it was before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchedMemory {
+    /// Leading bytes of the stack; `usize::MAX` for all of it.
+    pub stack: usize,
+    /// Leading bytes of the heap; `usize::MAX` for all of it.
+    pub heap: usize,
+    /// Whether the interpreter's call frames were used.
+    pub call_frames: bool,
+}
+
+impl TouchedMemory {
+    const ALL: Self = Self {
+        stack: usize::MAX,
+        heap: usize::MAX,
+        call_frames: true,
+    };
+}
+
 /// A call frame used for function calls inside the Interpreter
 #[derive(Clone, Default)]
 pub struct CallFrame {
@@ -361,6 +380,8 @@ pub struct EbpfVm<'a, C: ContextObject> {
     pub loader: Arc<BuiltinProgram<C>>,
     /// Collector for the instruction trace
     pub register_trace: Vec<RegisterTraceEntry>,
+    pub(crate) tracks_touched_memory: bool,
+    pub(crate) touched_memory: TouchedMemory,
     /// TCP port for the debugger interface
     #[cfg(feature = "debugger")]
     pub debug_port: Option<u16>,
@@ -407,7 +428,21 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
             #[cfg(feature = "debugger")]
             debug_metadata: None,
             register_trace: Vec::default(),
+            tracks_touched_memory: false,
+            touched_memory: TouchedMemory::ALL,
         }
+    }
+
+    /// Asks later runs to find out how much of stack and heap they write, see
+    /// [`Self::touched_memory`]. For hosts that lend zeroed buffers and clear them again.
+    pub fn track_touched_memory(&mut self) {
+        self.tracks_touched_memory = true;
+    }
+
+    /// What the last run may have written. All of it, unless [`Self::track_touched_memory`] was
+    /// called and the compiled program can tell.
+    pub fn touched_memory(&self) -> TouchedMemory {
+        self.touched_memory
     }
 
     /// Execute the program
@@ -433,6 +468,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
         self.previous_instruction_meter = initial_insn_count;
         self.due_insn_count = 0;
         self.program_result = ProgramResult::Ok(0);
+        self.touched_memory = TouchedMemory::ALL;
 
         'execute: {
             match *mode {

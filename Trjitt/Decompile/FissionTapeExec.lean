@@ -839,8 +839,9 @@ structure CalleeEnv where
   own : Nat
   /-- The callee returns nothing: what it leaves in `r0` means nothing. -/
   quiet : Bool
-  /-- All constants that it stores in its frames are remembered, not only addresses. -/
-  all : Bool
+  /-- Ways through the callee that meet with other values in its registers are not joined. Of the constants
+  that it stores in its frames only addresses are remembered then. -/
+  fine : Bool
 
 /-- The guest address of stack byte `o`. -/
 def stackVa (cfg : AgaveConfig) (o : Nat) : Nat :=
@@ -880,7 +881,7 @@ def absStore (C : CalleeEnv) (A : Abs) (va : UInt64) (w : MemWidth) (v : AV) : O
   | some true =>
     if (ownAt C va w).isSome ∧ va.toNat + 8 ≤ 0x300000000 then
       let c := A.c.filter fun q => !overlaps va w.bytes.toNat q.1
-      some (some { A with c := match w, v with | .b8, .const x => if C.all ∨ 0x100000000 ≤ x then (va, x) :: c else c | _, _ => c })
+      some (some { A with c := match w, v with | .b8, .const x => if C.fine = false ∨ 0x100000000 ≤ x then (va, x) :: c else c | _, _ => c })
     else none
   | some false => some (some A)
 
@@ -1005,21 +1006,59 @@ def succs (C : CalleeEnv) (d pc : Nat) (A : Abs) : Option (List Stand) :=
   | none => some []
   | some i => succsOf C d pc A i
 
-/-- Where the callee may stand, from the places in the list on. -/
-def explore (C : CalleeEnv) : Nat → List Stand → Std.HashSet Stand → Std.HashSet Stand
+/-- `b` says no more than `a`. -/
+def AV.le (a b : AV) : Bool := b = .undef || a = b || (b = .defd && a ≠ .undef)
+
+def AV.join (a b : AV) : AV := if a = b then a else if a = .undef ∨ b = .undef then .undef else .defd
+
+def Ret.le (p q : Ret) : Bool := p.pc = q.pc && p.r6.le q.r6 && p.r7.le q.r7 && p.r8.le q.r8 && p.r9.le q.r9 && p.r10.le q.r10
+
+def Ret.join (p q : Ret) : Ret := ⟨p.pc, p.r6.join q.r6, p.r7.join q.r7, p.r8.join q.r8, p.r9.join q.r9, p.r10.join q.r10⟩
+
+def leAll {α : Type} (le : α → α → Bool) : List α → List α → Bool
+  | [], [] => true
+  | a :: l, b :: m => le a b && leAll le l m
+  | _, _ => false
+
+/-- What holds under `A` holds under `B`. -/
+def Abs.le (A B : Abs) : Bool := leAll AV.le A.r B.r && leAll Ret.le A.k B.k && B.c.all fun q => A.c.contains q
+
+/-- What is known either way. -/
+def Abs.join (A B : Abs) : Abs := { r := A.r.zipWith AV.join B.r, k := A.k.zipWith Ret.join B.k, c := B.c.filter fun q => A.c.contains q }
+
+/-- Places the callee may stand at, with what is known there, by a number that tells apart what is not joined. -/
+abbrev Stands := Std.HashMap (Nat × Nat × UInt64) Abs
+
+def tagOf (fine : Bool) (A : Abs) : UInt64 :=
+  let k := hash (A.k.map (·.pc))
+  if fine then hash (k, A.r) else k
+
+def standKey (C : CalleeEnv) (q : Stand) : Nat × Nat × UInt64 := (q.1, q.2.1, tagOf C.fine q.2.2)
+
+/-- Where the callee may stand, from the places in the list on. Nothing, when there is a place it is not followed from:
+to know less there would not help. -/
+def explore (C : CalleeEnv) : Nat → List (Nat × Nat × UInt64) → Stands → Stands
   | 0, _, m => m
   | _ + 1, [], m => m
   | n + 1, k :: l, m =>
-    let (l, m) := ((succs C k.1 k.2.1 k.2.2).getD []).foldl (init := (l, m)) fun (l, m) q =>
-      if m.contains q then (l, m) else (q :: l, m.insert q)
+    match succs C k.1 k.2.1 (m.getD k default) with
+    | none => {}
+    | some qs =>
+    let (l, m) := qs.foldl (init := (l, m)) fun (l, m) q =>
+      let kq := standKey C q
+      match m[kq]? with
+      | none => (kq :: l, m.insert kq q.2.2)
+      | some B => if q.2.2.le B then (l, m) else (kq :: l, m.insert kq (q.2.2.join B))
     explore C n l m
 
-/-- The callee never leaves the set. -/
-def closed (C : CalleeEnv) (m : Std.HashSet Stand) : Bool :=
-  m.toList.all fun k =>
-    match succs C k.1 k.2.1 k.2.2 with
+/-- The callee is never where the map does not have it. -/
+def closed (C : CalleeEnv) (m : Stands) : Bool :=
+  m.toList.all fun e =>
+    match succs C e.1.1 e.1.2.1 e.2 with
     | none => false
-    | some l => l.all (m.contains ·)
+    | some l => l.all fun q => match m[standKey C q]? with
+      | none => false
+      | some B => q.2.2.le B
 
 /-- The cell `[va, va + w)` of the caller: a place outside the callee's frames. -/
 def cellAt (C : CalleeEnv) (q : UInt64 × MemWidth) : Option (Rgn × Nat) :=
@@ -1048,14 +1087,15 @@ def avOf (args : List Atom) (i : Nat) : AV :=
 /-- The callee does in the program what its re-run does. -/
 def calleeOk (C : CalleeEnv) (args : List Atom) : Bool :=
   let A : Abs := { r := [.undef, avOf args 0, avOf args 1, avOf args 2, avOf args 3, avOf args 4, .undef, .undef, .undef, .undef, .const C.spec.r10] }
-  let m := explore C (if C.all then 10000 else 40000) [(0, C.spec.entry, A)] (({} : Std.HashSet Stand).insert (0, C.spec.entry, A))
-  m.contains (0, C.spec.entry, A) && closed C m && cellsOk C && args.length = 5
+  let k := standKey C (0, C.spec.entry, A)
+  let m := explore C 40000 [k] (({} : Stands).insert k A)
+  m[k]?.any (fun B => A.le B) && closed C m && cellsOk C && args.length = 5
 
 def applyCall (F : FEnv) (τ : XSt) (j : Nat) : TM XSt := do
   let c := F.X.calls[j]!
   let some (.stack, own) := Sym.loadRegion F.cx c.spec.ownLo 1 | fail "callee frame"
-  let some (quiet, _) := [(false, true), (true, true), (false, false), (true, false)].find? fun q =>
-      calleeOk { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := q.1, all := q.2 } c.regs.toList
+  let some (quiet, _) := [(false, false), (true, false), (false, true), (true, true)].find? fun q =>
+      calleeOk { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := q.1, fine := q.2 } c.regs.toList
     | fail s!"a callee that is not followed: {c.spec.entry}"
   let τ := { τ with
     stack := τ.stack.filter fun o _ => o < own

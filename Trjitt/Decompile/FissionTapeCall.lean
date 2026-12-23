@@ -269,15 +269,39 @@ theorem AVIs.eq {a : AV} {x y : UInt64} (h : AVIs a x y) (hu : a ≠ .undef) : y
   | defd => exact h
   | const v => exact h.2.trans h.1.symm
 
+/-- The place `q` is among `S`, where no more is known of it than `q` says. -/
+def Within (S : Stand → Prop) (q : Stand) : Prop := ∃ B, S (q.1, q.2.1, B) ∧ q.2.2.le B = true
+
+theorem AVIs.weaken {a b : AV} {x y : UInt64} (h : AVIs a x y) (hle : a.le b = true) : AVIs b x y := by
+  unfold AV.le at hle
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hle
+  rcases hle with (rfl | rfl) | ⟨rfl, hu⟩
+  · trivial
+  · exact h
+  · exact h.eq hu
+
+theorem leAll_spec {α : Type} {le : α → α → Bool} : ∀ {l m : List α}, leAll le l m = true → l.length = m.length ∧
+    ∀ i d, i < l.length → le (l.getD i d) (m.getD i d) = true
+  | [], [], _ => ⟨rfl, fun _ _ h => by simp at h⟩
+  | a :: l, b :: m, h => by
+    simp only [leAll, Bool.and_eq_true] at h
+    obtain ⟨e, g⟩ := leAll_spec h.2
+    refine ⟨by simp [e], fun i d hi => ?_⟩
+    cases i with
+    | zero => exact h.1
+    | succ i => simpa using g i d (by simpa using hi)
+  | [], _ :: _, h => by simp [leAll] at h
+  | _ :: _, [], h => by simp [leAll] at h
+
 /-- Where a cell of the caller is. -/
 def CellIn (C : CalleeEnv) (q : UInt64 × MemWidth) (r : Rgn) (o : Nat) : Prop := cellAt C q = some (r, o)
 
 /-- What the call was made from: the machine `sm`, just before, with all that was checked. -/
-structure CallOk (C : CalleeEnv) (S : Std.HashSet Stand) (iv : Array UInt64) (sm : VmState) (f0 : CallFrame) : Prop where
+structure CallOk (C : CalleeEnv) (S : Stand → Prop) (iv : Array UInt64) (sm : VmState) (f0 : CallFrame) : Prop where
   fok : FOk C.F
   shape : Shaped C.F sm.mem
   depth : sm.frames.size = C.depth
-  closed : ∀ d pc A, S.contains (d, pc, A) = true → ∃ l, succs C d pc A = some l ∧ ∀ q ∈ l, S.contains q = true
+  closed : ∀ d pc A, S (d, pc, A) → ∃ l, succs C d pc A = some l ∧ ∀ q ∈ l, Within S q
   outs : ∀ i, i < C.spec.outs.size → ∃ r o, cellAt C C.spec.outs[i]! = some (r, o) ∧
     Sym.loadRegion C.F.cx C.spec.outs[i]!.1 C.spec.outs[i]!.2.bytes = some (r, o) ∧
     Sym.storeRegion C.F.cx C.spec.outs[i]!.1 C.spec.outs[i]!.2.bytes = some (r, o) ∧ (r = .stack → o + C.spec.outs[i]!.2.bytes.toNat ≤ C.own)
@@ -299,13 +323,19 @@ structure FrameOk (q : Ret) (f g : CallFrame) : Prop where
   r9 : AVIs q.r9 f.savedR9 g.savedR9
   r10 : AVIs q.r10 f.savedR10 g.savedR10
 
-structure CRel (C : CalleeEnv) (S : Std.HashSet Stand) (iv : Array UInt64) (sm : VmState) (f0 : CallFrame) (A : Abs) (r : RSt) (s : VmState) : Prop where
+theorem FrameOk.weaken {p q : Ret} {f g : CallFrame} (h : FrameOk p f g) (hle : p.le q = true) : FrameOk q f g := by
+  unfold Ret.le at hle
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hle
+  obtain ⟨⟨⟨⟨⟨e, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩ := hle
+  exact ⟨h.ret, h.pc.trans e, h.r6.weaken h6, h.r7.weaken h7, h.r8.weaken h8, h.r9.weaken h9, h.r10.weaken h10⟩
+
+structure CRel (C : CalleeEnv) (S : Stand → Prop) (iv : Array UInt64) (sm : VmState) (f0 : CallFrame) (A : Abs) (r : RSt) (s : VmState) : Prop where
   pc : s.pc = r.pc
   rn : r.regs.size = 11
   sn : s.regs.size = 11
   an : A.r.length = 11
   regs : ∀ i, i < 11 → AVIs (A.r.getD i .undef) r.regs[i]! s.regs[i]!
-  stand : S.contains (r.frames.size, r.pc, A) = true
+  stand : Within S (r.frames.size, r.pc, A)
   nframes : s.frames.size = C.depth + 1 + r.frames.size
   outer : ∀ i, i < C.depth → s.frames[i]! = sm.frames[i]!
   mine : s.frames[C.depth]! = f0
@@ -321,7 +351,32 @@ structure CRel (C : CalleeEnv) (S : Std.HashSet Stand) (iv : Array UInt64) (sm :
       j < o + C.spec.outs[i]!.2.bytes.toNat) ∨ bytesOf s.mem g j = bytesOf sm.mem g j
 
 section
-variable {C : CalleeEnv} {S : Std.HashSet Stand} {iv : Array UInt64} {sm : VmState} {f0 : CallFrame} {A : Abs} {r : RSt} {s : VmState}
+variable {C : CalleeEnv} {S : Stand → Prop} {iv : Array UInt64} {sm : VmState} {f0 : CallFrame} {A : Abs} {r : RSt} {s : VmState}
+
+/-- The two runs, with what `S` says of where they are. -/
+theorem CRel.within (h : CRel C S iv sm f0 A r s) : ∃ B, S (r.frames.size, r.pc, B) ∧ CRel C S iv sm f0 B r s := by
+  obtain ⟨B, hB, hle⟩ := h.stand
+  have hle' : A.le B = true := hle
+  unfold Abs.le at hle'
+  simp only [Bool.and_eq_true, List.all_eq_true] at hle'
+  obtain ⟨⟨hr, hk⟩, hc⟩ := hle'
+  obtain ⟨r1, r2⟩ := leAll_spec hr
+  obtain ⟨k1, k2⟩ := leAll_spec hk
+  have refl : B.le B = true := by
+    have av : ∀ a : AV, a.le a = true := fun a => by simp [AV.le]
+    have rt : ∀ q : Ret, q.le q = true := fun q => by simp [Ret.le, av]
+    have ls : ∀ {α : Type} {le : α → α → Bool}, (∀ a, le a a = true) → ∀ l, leAll le l l = true := fun {α le} g l => by
+      induction l with
+      | nil => rfl
+      | cons a l ih => simp [leAll, g, ih]
+    simp [Abs.le, ls av, ls rt]
+  exact ⟨B, hB, { h with
+    an := r1 ▸ h.an
+    regs := fun i hi => (h.regs i hi).weaken (r2 i _ (by rw [h.an]; exact hi))
+    stand := ⟨B, hB, refl⟩
+    calls := k1 ▸ h.calls
+    frames := fun k hk => (h.frames k hk).weaken (k2 _ _ (by rw [h.calls]; omega))
+    consts := fun q hq => h.consts q (by simpa using hc q hq) }⟩
 
 theorem CRel.reg (h : CRel C S iv sm f0 A r s) (x : Reg) : AVIs (A.reg x) (r.reg x) (s.getReg x) := by
   unfold Abs.reg RSt.reg VmState.getReg
@@ -337,7 +392,7 @@ theorem list_set_getD (l : List AV) (i j : Nat) (x : AV) (h : j < l.length) : (l
 
 /-- A step that sets one register. -/
 theorem CRel.set (h : CRel C S iv sm f0 A r s) (x : Reg) {a : AV} {v u : UInt64} (hv : AVIs a v u) {pc : Nat}
-    (hs : S.contains (r.frames.size, pc, A.set x a) = true) :
+    (hs : Within S (r.frames.size, pc, A.set x a)) :
     CRel C S iv sm f0 (A.set x a) ((r.set x v).go pc) { s with cu := s.cu - 1, regs := s.regs.set! x.toNat u, pc := pc } where
   pc := rfl
   rn := by simp [RSt.go, RSt.set, h.rn]
@@ -362,7 +417,7 @@ theorem CRel.set (h : CRel C S iv sm f0 A r s) (x : Reg) {a : AV} {v u : UInt64}
   outs := h.outs
   same := h.same
 
-theorem CRel.jump (h : CRel C S iv sm f0 A r s) {pc : Nat} (hs : S.contains (r.frames.size, pc, A) = true) :
+theorem CRel.jump (h : CRel C S iv sm f0 A r s) {pc : Nat} (hs : Within S (r.frames.size, pc, A)) :
     CRel C S iv sm f0 A (r.go pc) { s with cu := s.cu - 1, pc := pc } :=
   { h with pc := rfl, stand := hs }
 
@@ -724,7 +779,7 @@ theorem CRel.storeOut (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {
     (q2 : C.spec.outs[i]!.2 = w) {g : Rgn} {o : Nat} (g1 : cellAt C C.spec.outs[i]! = some (g, o))
     (g4 : g = .stack → o + w.bytes.toNat ≤ C.own) {m' : GuestMem} (e2 : Shaped C.F m') {u x : UInt64}
     (e3 : ∀ g' j, bytesOf m' g' j = if g' = g ∧ o ≤ j ∧ j < o + w.bytes.toNat then byteOf u (j - o) else bytesOf s.mem g' j)
-    (hx : WordIs x (byteOf u) w.bytes.toNat) {pc : Nat} (hs : S.contains (r.frames.size, pc, A) = true) :
+    (hx : WordIs x (byteOf u) w.bytes.toNat) {pc : Nat} (hs : Within S (r.frames.size, pc, A)) :
     CRel C S iv sm f0 A (({ r with out := r.out.set! i (some x) } : RSt).go pc) { s with cu := s.cu - 1, mem := m', pc := pc } := by
   have outget : ∀ k, k < C.spec.outs.size → (r.out.set! i (some x))[k]! = if i = k then some x else r.out[k]! := fun k hk => by
     simp only [getElem!_def, Array.set!, Array.getElem?_setIfInBounds]
@@ -802,7 +857,7 @@ theorem CRel.storeOut (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {
 
 theorem CRel.store (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va : UInt64} {w : MemWidth} {a : AV} {v u : UInt64} {A' : Abs}
     {r' : RSt} (ha : absStore C A va w a = some (some A')) (hv : rstore C.F.P C.spec r va w v = some r') (hvu : AVIs a v u) (hu : a ≠ .undef)
-    {pc : Nat} (hs : S.contains (r.frames.size, pc, A') = true) :
+    {pc : Nat} (hs : Within S (r.frames.size, pc, A')) :
     ∃ m', s.mem.storeWithCfg C.F.P.p.cfg w va u = some m' ∧
       CRel C S iv sm f0 A' (r'.go pc) { s with cu := s.cu - 1, mem := m', pc := pc } := by
   obtain rfl : u = v := hvu.eq hu
@@ -1033,7 +1088,7 @@ theorem absBr_sound {d pc : Nat} {w32 : Bool} {c : JmpCond} {a b : AV} {off : In
 
 theorem CRel.call (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys : SyscallHandler} (hpos : ¬ s.cu ≤ 0) {r' : RSt} {tgt : Nat}
     (hlt : s.pc < C.F.P.p.numSlots) (hi : C.F.P.p.insns[s.pc]! = some (.callImm tgt)) (hx : rexec C.F.P C.spec iv r (.callImm tgt) = some (.inl r'))
-    {l : List Stand} (hl : succsOf C r.frames.size r.pc A (.callImm tgt) = some l) (hS : ∀ q ∈ l, S.contains q = true)
+    {l : List Stand} (hl : succsOf C r.frames.size r.pc A (.callImm tgt) = some l) (hS : ∀ q ∈ l, Within S q)
     (hn : noReturn C.F.P.p r.pc = false) (hn' : noReturn C.F.P.p r'.pc = false) :
     ∃ A' s', stepInsn C.F.P.p sys s = .cont s' ∧ CRel C S iv sm f0 A' r' s' ∧ s'.cu = s.cu - 1 := by
   simp only [rexec] at hx
@@ -1087,7 +1142,7 @@ theorem CRel.call (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys 
               · trivial
               · exact ⟨by simp [e1], by simp [e2]⟩
             stand := by
-              show S.contains ((r.frames.push _).size, tgt, _) = true
+              show Within S ((r.frames.push _).size, tgt, _)
               rw [Array.size_push]
               exact s1
             nframes := by simp [h.nframes]; omega
@@ -1127,7 +1182,7 @@ theorem retRegs_vals {α : Type} [Inhabited α] (rs : Array α) (a b c d e : α)
 
 theorem CRel.ret (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys : SyscallHandler} (hpos : ¬ s.cu ≤ 0) {r' : RSt}
     (hlt : s.pc < C.F.P.p.numSlots) (hi : C.F.P.p.insns[s.pc]! = some .exit) (hx : rexec C.F.P C.spec iv r .exit = some (.inl r')) 
-    {l : List Stand} (hl : succsOf C r.frames.size r.pc A .exit = some l) (hS : ∀ q ∈ l, S.contains q = true) :
+    {l : List Stand} (hl : succsOf C r.frames.size r.pc A .exit = some l) (hS : ∀ q ∈ l, Within S q) :
     ∃ A' s', stepInsn C.F.P.p sys s = .cont s' ∧ CRel C S iv sm f0 A' r' s' ∧ s'.cu = s.cu - 1 := by
   simp only [rexec] at hx
   split at hx
@@ -1176,7 +1231,7 @@ theorem CRel.ret (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys :
         · exact k6
         · exact k7
       stand := by
-        show S.contains ((r.frames.pop).size, f.returnPc, _) = true
+        show Within S ((r.frames.pop).size, f.returnPc, _)
         rw [Array.size_pop, k2]
         exact hst
       nframes := by simp [h.nframes]; omega
@@ -1206,7 +1261,8 @@ theorem CRel.step (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys 
     (hn' : noReturn C.F.P.p r'.pc = false) :
     ∃ A' s', stepInsn C.F.P.p sys s = .cont s' ∧ CRel C S iv sm f0 A' r' s' ∧ s'.cu = s.cu - 1 := by
   obtain ⟨hlt, i, hi, hx⟩ := rstep_inv hr
-  obtain ⟨l, hl, hS⟩ := hC.closed _ _ _ h.stand
+  obtain ⟨A, hA, h⟩ := h.within
+  obtain ⟨l, hl, hS⟩ := hC.closed _ _ _ hA
   have hl : succsOf C r.frames.size r.pc A i = some l := by
     unfold succs at hl
     rw [if_neg (by omega)] at hl
@@ -1518,6 +1574,7 @@ theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs}
       ∀ g j, (g = .stack ∧ C.own ≤ j) ∨ (∃ i o, i < C.spec.outs.size ∧ cellAt C C.spec.outs[i]! = some (g, o) ∧ o ≤ j ∧
         j < o + C.spec.outs[i]!.2.bytes.toNat) ∨ bytesOf s'.mem g j = bytesOf sm.mem g j := by
   obtain ⟨hk, A', s1, g1, g2, g3, g4⟩ := CRel.run (sys := sys) hC _ _ _ _ _ _ _ h hr (by simpa using hcu)
+  obtain ⟨A', hA', g2⟩ := g2.within
   simp only [Nat.sub_zero, Int.sub_zero, Int.natCast_zero] at g1 g3
   obtain ⟨hlt, i, hi, hx⟩ := rstep_inv g4
   have hpos : ¬ s1.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; change ¬ s1.cu.toInt ≤ 0; omega
@@ -1530,7 +1587,7 @@ theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs}
       · rename_i hall
         have hf0 : t.frames.size = 0 := by omega
         have h0 : C.quiet = false → A'.reg 0 ≠ .undef := fun hq e => by
-          obtain ⟨l, hl, -⟩ := hC.closed _ _ _ g2.stand
+          obtain ⟨l, hl, -⟩ := hC.closed _ _ _ hA'
           unfold succs at hl
           rw [if_neg (by omega)] at hl
           have hk : A'.k = [] := List.eq_nil_of_length_eq_zero (by rw [g2.calls, hf0])

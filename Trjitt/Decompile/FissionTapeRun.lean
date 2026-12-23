@@ -372,22 +372,32 @@ theorem rrun_le {P : Prog} {c : CallSpec} {iv : Array UInt64} : ∀ (fuel k : Na
 
 /-- What `calleeOk` found, as the simulation needs it. -/
 theorem calleeOk_spec {C : CalleeEnv} {args : List Atom} (h : calleeOk C args = true) : args.length = 5 ∧
-    ∃ S : Std.HashSet Stand, (∀ d pc A, S.contains (d, pc, A) = true → ∃ l, succs C d pc A = some l ∧ ∀ q ∈ l, S.contains q = true) ∧
-      S.contains (0, C.spec.entry, { r := [.undef, avOf args 0, avOf args 1, avOf args 2, avOf args 3, avOf args 4, .undef, .undef, .undef, .undef, .const C.spec.r10] }) = true ∧
+    ∃ S : Stand → Prop, (∀ d pc A, S (d, pc, A) → ∃ l, succs C d pc A = some l ∧ ∀ q ∈ l, Within S q) ∧
+      Within S (0, C.spec.entry, { r := [.undef, avOf args 0, avOf args 1, avOf args 2, avOf args 3, avOf args 4, .undef, .undef, .undef, .undef, .const C.spec.r10] }) ∧
       cellsOk C = true := by
   unfold calleeOk at h
   dsimp only at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
-  refine ⟨h4, _, fun d pc A hA => ?_, h1, h3⟩
-  unfold closed at h2
-  rw [List.all_eq_true] at h2
-  have := h2 (d, pc, A) (by simpa using hA)
-  dsimp only at this
-  split at this
-  · cases this
-  · rename_i l hl
-    exact ⟨l, hl, fun q hq => by simpa using (List.all_eq_true.mp this) q hq⟩
+  generalize explore C _ _ _ = m at h1 h2
+  refine ⟨h4, fun q => ∃ t : UInt64, m[(q.1, q.2.1, t)]? = some q.2.2, fun d pc A hA => ?_, ?_, h3⟩
+  · obtain ⟨t, hA⟩ := hA
+    unfold closed at h2
+    rw [List.all_eq_true] at h2
+    have := h2 ((d, pc, t), A) (Std.HashMap.mem_toList_iff_getElem?_eq_some.mpr hA)
+    dsimp only at this
+    split at this
+    · cases this
+    · rename_i l hl
+      refine ⟨l, hl, fun q hq => ?_⟩
+      have := List.all_eq_true.mp this q hq
+      split at this
+      · cases this
+      · rename_i B hB
+        exact ⟨B, ⟨_, hB⟩, this⟩
+  · cases hB : m[standKey C (0, C.spec.entry, _)]? with
+    | none => rw [hB] at h1; cases h1
+    | some B => rw [hB] at h1; exact ⟨B, ⟨_, hB⟩, h1⟩
 
 theorem getElem!_mem' {α : Type} [Inhabited α] {a : Array α} {i : Nat} (h : i < a.size) : a[i]! ∈ a.toList := by
   rw [getElem!_pos a i h]; exact Array.mem_toList_iff.mpr (Array.getElem_mem h)
@@ -539,19 +549,19 @@ structure Called (F : FEnv) (E : World) (c : CanonCall) (own : Nat) (quiet : Boo
       Sym.storeRegion F.cx c.spec.outs[i]!.1 c.spec.outs[i]!.2.bytes = some (g, o) ∧ o ≤ q ∧ q < o + c.spec.outs[i]!.2.bytes.toNat) ∨
     bytesOf s2.mem g q = bytesOf s.mem g q
 
-theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : Nat} {quiet all : Bool} (hi : At F s (.callImm tgt))
+theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : Nat} {quiet fine : Bool} (hi : At F s (.callImm tgt))
     (ht : tgt < F.P.p.numSlots ∧ F.P.p.insns[tgt]!.isNone = false) (hd : τ.frames.size + 1 < F.P.p.cfg.maxCallDepth) {r10 : UInt64}
     (hr : r10 = s.regs[10]! + callFrameBump F.P.p.version F.P.p.cfg) (jentry : c.spec.entry = tgt) (jr10 : c.spec.r10 = r10)
     (jregs : c.regs.toList.map some = (τ.regs.toList.drop 1 |>.take 5)) (jins : c.ins.size = c.spec.ins.size)
     (jvals : ∀ i, i < c.spec.ins.size → ∃ r o, Sym.loadRegion F.cx c.spec.ins[i]!.1 c.spec.ins[i]!.2.1.bytes = some (r, o) ∧
       (c.ins[i]!).val E = readInput (rgnData s.mem r) c.spec.ins[i]!.2.1 o)
-    (hok : calleeOk { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := quiet, all := all } c.regs.toList = true)
+    (hok : calleeOk { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := quiet, fine := fine } c.regs.toList = true)
     {k' : Nat} {r0 : UInt64} {outs : Array UInt64}
     (hrep : replay F.P c.spec (c.regs.map (Atom.val E)) (c.ins.map (Atom.val E)) = some (k', r0, outs))
     (hT0 : E.T.getD c.at' 0 = r0) (hTo : ∀ i, i < c.spec.outs.size → E.T.getD (c.at' + 1 + i) 0 = outs.getD i 0)
     (hroom : ((charge E τ + 1 + k' : Nat) : Int) ≤ c0) :
     ∃ s2, (∀ fuel, runFuel F.P.p sys (k' + 1 + fuel) s = runFuel F.P.p sys fuel s2) ∧ Called F E c own quiet s s2 k' := by
-  let C : CalleeEnv := { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := quiet, all := all }
+  let C : CalleeEnv := { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := quiet, fine := fine }
   obtain ⟨h5, S, hclosed, hstand, hcells⟩ := calleeOk_spec (C := C) hok
   unfold replay at hrep
   rw [Option.map_eq_some_iff] at hrep
@@ -765,7 +775,7 @@ theorem applyCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hC : CallsOk E F.X) (hP
   · rename_i own hown
     split
     case h_2 => exact Spec.fail
-    rename_i quiet all hfind
+    rename_i quiet fine hfind
     have hok := List.find?_some hfind
     obtain ⟨k', r0, outs, hrep, hT0, hTo, hTk⟩ := hCj
     have hkl : k' ≤ replayLimit := by

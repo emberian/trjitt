@@ -24,6 +24,7 @@
 #define FX_MAX_PATHS   32U
 #define FX_PICKS       8U               /* transactions of a family sliced side by side */
 #define FX_TAPE_OPS    16384U
+#define FX_TAPE_CSE    (2U * FX_TAPE_OPS)      /* never more than half full: every value is found again */
 #define FX_TAPE_PARAMS 2048U
 #define FX_TAPE_CALLS  16U
 #define FX_TAPE_PATCH  512U
@@ -1723,7 +1724,7 @@ typedef struct FxTape {
     uint32_t    n_params;
     FxShapeCall calls[FX_TAPE_CALLS];
     uint32_t    n_calls, n_loads, n_patch;
-    uint32_t    cse[2048];
+    uint16_t    cse[FX_TAPE_CSE];
     uint32_t    rec[FX_TAPE_CALLS];
     uint32_t    times[FX_TAPE_CALLS];       /* how often the program makes the call */
     uint32_t    n_ro;
@@ -1746,22 +1747,18 @@ static inline uint16_t fx_tp_ref(FxTape *t, FxFv v) { return v.sym ? v.ref : fx_
 
 static uint16_t fx_tp_op(FxTape *t, uint8_t op, uint8_t aux, uint16_t a, uint16_t b, uint16_t c, uint16_t d, uint32_t imm, int cse) {
     TrjittFissionOp o = { op, aux, a, b, c, d, 0U, imm };
-    uint64_t h = 0ULL;
+    uint16_t *slot = NULL;
     if (cse) {
-        h = ((uint64_t)op << 56) ^ ((uint64_t)aux << 48) ^ ((uint64_t)a << 32) ^ ((uint64_t)b << 16) ^ imm ^ ((uint64_t)c << 8) ^ ((uint64_t)d << 40);
+        uint64_t h = ((uint64_t)op << 56) ^ ((uint64_t)aux << 48) ^ ((uint64_t)a << 32) ^ ((uint64_t)b << 16) ^ imm ^ ((uint64_t)c << 8) ^ ((uint64_t)d << 40);
         h ^= h >> 31; h *= 0x9E3779B97F4A7C15ULL; h ^= h >> 29;
-        for (uint32_t probe = 0U, s = (uint32_t)h & 2047U; probe < 16U; probe++, s = (s + 1U) & 2047U) {
-            if (!t->cse[s]) break;
-            if (memcmp(&t->ops[t->cse[s] - 1U], &o, sizeof(o)) == 0) return (uint16_t)(t->cse[s] - 1U);
-        }
+        uint32_t at = (uint32_t)h & (FX_TAPE_CSE - 1U);
+        for (; t->cse[at]; at = (at + 1U) & (FX_TAPE_CSE - 1U))
+            if (memcmp(&t->ops[t->cse[at] - 1U], &o, sizeof(o)) == 0) return (uint16_t)(t->cse[at] - 1U);
+        slot = &t->cse[at];
     }
     if (t->n_ops >= FX_TAPE_OPS - 8U) { t->bad = TRJITT_FISSION_BAIL_TAPE; return 0U; }
     t->ops[t->n_ops] = o;
-    if (cse) {
-        for (uint32_t probe = 0U, s = (uint32_t)h & 2047U; probe < 16U; probe++, s = (s + 1U) & 2047U) {
-            if (!t->cse[s]) { t->cse[s] = t->n_ops + 1U; break; }
-        }
-    }
+    if (slot) *slot = (uint16_t)(t->n_ops + 1U);
     return (uint16_t)t->n_ops++;
 }
 

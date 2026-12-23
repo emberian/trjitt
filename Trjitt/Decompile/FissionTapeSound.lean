@@ -158,7 +158,7 @@ theorem stores_spec {fin : TSt} (hW : WinsOk E X.wins δ) {vals : Array Atom} (h
               · cases hw
               · rename_i hfx
                 cases hw
-                exact ⟨hf1, hf2.2.1, hf2.2.2, by simpa using hfx⟩
+                exact ⟨hf1, hf2.2.1, hf2.2.2.1, by simpa using hfx⟩
             · exact g2 q hq
       · cases hs
     all_goals
@@ -235,8 +235,8 @@ theorem storeOk_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X �
       rw [hw]
       dsimp only
       omega
-    refine Spec.bind (word_spec (F := noFrame X) hX.wins (b := fun i => Mf (s.addr E X + i)) (by simpa using h8) ?_) fun x hx => Spec.pure fun hxe => ?_
-    · intro i hi
+    have cells : CellsAre E X.wins (fun i => Mf (s.addr E X + i)) 0 ((List.range s.w.bytes.toNat).map (cellOf X τ s)) := by
+      intro i hi
       have hi' : i < s.w.bytes.toNat := by simpa using hi
       simp only [List.getElem_map, List.getElem_range, Nat.zero_add]
       unfold cellOf
@@ -268,12 +268,9 @@ theorem storeOk_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X �
           simp only [Cell.Is, noFrame]
           rw [p1.rep_at hX, p2]
           exact g2 hm
-    · have hxe : x = s.x := of_decide_eq_true hxe
-      subst hxe
+    have done' : (∀ i, i < s.w.bytes.toNat → byteOf (s.x.val E) i = Mf (s.addr E X + i)) → Matches E X Mf τ s := fun hb => by
       intro i hi
-      have := hx i (by omega)
-      rw [if_pos (by simpa using hi)] at this
-      refine ⟨this, fun w hw => ⟨(place i hi w hw).1, (place i hi w hw).2, fun v c hm => ?_⟩⟩
+      refine ⟨hb i hi, fun w hw => ⟨(place i hi w hw).1, (place i hi w hw).2, fun v c hm => ?_⟩⟩
       by_cases e : v = X.wins[w]!.rep
       · exact e
       · refine absurd ?_ hunk
@@ -283,6 +280,24 @@ theorem storeOk_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X �
         dsimp only
         rw [hm]
         simp only [e, if_false]
+    refine Spec.bind Spec.table fun t ok => Spec.ite (fun hall => Spec.pure fun _ => done' fun i hi => ?_) fun _ =>
+      Spec.bind (word_spec (F := noFrame X) hX.wins (by simpa using h8) cells) fun x hx => Spec.pure fun hxe => done' fun i hi => ?_
+    · have hc := (cells i (by simpa using hi)).1
+      simp only [List.getElem_map, List.getElem_range, Nat.zero_add] at hc
+      have hne : cellOf X τ s i ≠ .unk := fun e => hunk (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, e⟩)
+      refine Cell.Is.unique ?_ hc hne
+      have h := List.all_eq_true.mp hall i (List.mem_range.mpr hi)
+      unfold sameByte at h
+      simp only [Bool.or_eq_true, decide_eq_true_eq] at h
+      rcases h with h | h
+      · rw [h]
+        exact (storeCell_spec (F := noFrame X) hX.wins ok s.x (by omega)).1
+      · have := (byteFrom_sound (ws := X.wins) ok _ _ _ _ h).1
+        rwa [byteAt, if_pos (by omega)] at this
+    · have hxe : x = s.x := of_decide_eq_true hxe
+      subst hxe
+      have := hx i (by omega)
+      rwa [if_pos (by simpa using hi)] at this
 
 theorem storesMatch_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X τ.fixed τ.moved Mf) : ∀ ss : List StoreAt, (∀ s ∈ ss, s.Ok X) →
     Spec E (storesMatch X τ ss) fun _ => ∀ s ∈ ss, Matches E X Mf τ s := by

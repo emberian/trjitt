@@ -118,10 +118,7 @@ host:
 
 #ifdef REGION_MEM_LOCAL
 static trjitt_host_syscall_cb_t *trjitt_callback_slot(TrjittNativeCtx *c) { return &c->syscall_trampoline; }
-#else
-/* The place of the callback, which is not in `c` during `trjitt_host_exec_tracked` (own_stack.h). */
-extern trjitt_host_syscall_cb_t *trjitt_callback_slot(TrjittNativeCtx *c);
-#endif
+#endif /* else own_stack.h has it: the callback is not in `c` during `trjitt_host_exec_tracked` */
 
 LEAN_EXPORT int trjitt_host_enable_region_mem(TrjittHostCtx *h, uint64_t base_cost,
                                               uint64_t bytes_per_unit) {

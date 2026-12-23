@@ -3615,6 +3615,7 @@ TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNa
 }
 
 #include "own_stack.h"
+#include "region_mem.h"
 
 TRJITT_CABI_API int64_t trjitt_host_exec_program(
     const LeanSvmCompiledProgram *prog, TrjittNativeCtx *ctx

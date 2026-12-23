@@ -885,8 +885,6 @@ LEAN_EXPORT int trjitt_host_enable_inline_mem_ctx(TrjittHostCtx *h) {
 #endif
 }
 
-#include "region_mem.h"
-
 /* Builtins only change guest data, registers, metering and fault details. */
 static int64_t trjitt_solana_builtin_trampoline(TrjittNativeCtx *ctx) {
     int64_t rc = trjitt_solana_builtin(ctx);

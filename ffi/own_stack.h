@@ -114,7 +114,7 @@ static inline OwnStackControl *own_stack_control(uint8_t *stack) {
 }
 
 /* Where the callback of `ctx` is kept: behind the switch while this thread runs `ctx` tracked. */
-trjitt_host_syscall_cb_t *trjitt_callback_slot(TrjittNativeCtx *ctx) {
+static trjitt_host_syscall_cb_t *trjitt_callback_slot(TrjittNativeCtx *ctx) {
     if (ctx->syscall_trampoline == trjitt_on_host_stack && g_own_stacks) {
         for (uint32_t i = g_own_stacks->depth; i-- > 0;) {
             OwnStackControl *control = own_stack_control(g_own_stacks->stack[i]);
@@ -177,7 +177,7 @@ TRJITT_CABI_API int trjitt_host_exec_tracked(const TrjittHostProgram *prog, Trji
     return 1;
 }
 #else
-trjitt_host_syscall_cb_t *trjitt_callback_slot(TrjittNativeCtx *ctx) { return &ctx->syscall_trampoline; }
+static trjitt_host_syscall_cb_t *trjitt_callback_slot(TrjittNativeCtx *ctx) { return &ctx->syscall_trampoline; }
 TRJITT_CABI_API int trjitt_host_exec_tracked(const TrjittHostProgram *prog, TrjittNativeCtx *ctx,
                                              uint64_t *stack_end) {
     (void)prog; (void)ctx; (void)stack_end;

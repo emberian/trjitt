@@ -59,7 +59,6 @@ target trjitt_ffi.o pkg : FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "ffi" / "trjitt_ffi.c"
   let leafJob ← inputTextFile <| pkg.dir / "ffi" / "fast_mem.h"
   let srcJob := srcJob.zipWith (fun s _ => s) leafJob
-  let srcJob := srcJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "ffi" / "region_mem.h")
   let hdrJob ← inputTextFile <| pkg.dir / "include" / "lean_svm_jit.h"
   let hostHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_host.h"
   let wxHdrJob ← inputTextFile <| pkg.dir / "include" / "trjitt_wx_internal.h"
@@ -95,6 +94,7 @@ target lean_svm_jit_cabi.o pkg : FilePath := do
   let depJob := depJob.zipWith (fun s _ => s) cacheHdrJob
   let stackHdrJob ← inputTextFile <| pkg.dir / "ffi" / "own_stack.h"
   let depJob := depJob.zipWith (fun s _ => s) stackHdrJob
+  let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "ffi" / "region_mem.h")
   let weakArgs := #[
     "-I", (pkg.dir / "include").toString,
     "-I", (← getLeanIncludeDir).toString,

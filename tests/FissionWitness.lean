@@ -1,11 +1,17 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Trjitt.Decompile.FissionTreeWitness
+import Trjitt.Decompile.FissionMerge
 
 /-! The recordings that `FissionTapeWitness.lean` and `FissionTreeWitness.lean` start from are certified, and broken
     ones are not. Run with
     lake env lean --load-dynlib=.lake/build/lib/libleansvm_jit.so --run tests/FissionWitness.lean -/
 
-open Trjitt.Decompile.FissionCert Trjitt.Decompile.FissionCert.Witness
+open Trjitt.Decompile.FissionCert Trjitt.Decompile.FissionCert.Witness Trjitt.Decompile.FissionCert.Record
+
+/-- The witness program's accounts, with the word `v`. -/
+def accountsAt (v : UInt8) : Store :=
+  let word (b : UInt8) : ByteArray := ⟨#[b, 0, 0, 0, 0, 0, 0, 0]⟩
+  { slots := #[word 0, word 1 ++ word v] }
 
 def main : IO UInt32 := do
   let mut bad : UInt32 := 0
@@ -21,4 +27,16 @@ def main : IO UInt32 := do
     let ok := certifyFissionTree #[prog] (treeCert t ends) == want
     IO.println s!"{if ok then "ok  " else "FAIL"} {name}"
     if !ok then bad := 1
+  -- recorded in Lean at both endings, and put into one tree
+  let rec' := #[10, 3].mapM fun v => record #[prog] shape (accountsAt v) 1000
+  match rec' with
+  | .error e => IO.println s!"FAIL recorder: {e}"; bad := 1
+  | .ok cs =>
+    let C := mergeCerts cs
+    let gives (v : UInt8) := (evalTree #[prog] C.tape C.tree (shape.start (accountsAt v).get)).map fun r => (r.1, r.2.1 at', r.2.2)
+    for (name, ok) in [("recorded paths are certified", cs.all fun c => certifyFissionTape #[prog] c), ("their tree is certified", certifyFissionTree #[prog] C),
+        ("it follows words that were not recorded", gives 200 == some (0, 201, 6) && gives 4 == some (1, 4, 4) && gives 5 == some (0, 6, 6)),
+        ("a recording without its guards is refused", cs.all fun c => !certifyFissionTape #[prog] { c with tape := { c.tape with ops := c.tape.ops.map fun o => match o with | .guard .. => .nop | o => o } })] do
+      IO.println s!"{if ok then "ok  " else "FAIL"} {name}"
+      if !ok then bad := 1
   return bad

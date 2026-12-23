@@ -48,6 +48,19 @@ typedef struct FxSink {
     FxOpnd   v;
 } FxSink;
 
+/* Taken, the branch `x == 0` at `pc` leaves out a division by `x`. A compiler takes such a divisor for impossible, and what
+ * the division would have set may be used all the same: a re-run stops there (`skipsDivision` in
+ * `Trjitt/Decompile/FissionTape.lean`), and a run that goes that way is not recorded as a call. */
+static inline int fx_skips_division(const TrjittSimdProgram *p, uint64_t pc) {
+    const TrjittSimdInsn *q = &p->insns[pc];
+    if (q->kind != SIMD_OP_JCC64_IMM || q->subop != SIMD_COND_EQ || q->imm64 != 0ULL || q->off < 1 || q->off > 32) return 0;
+    for (uint64_t i = pc + 1ULL; i <= pc + (uint64_t)q->off && i < p->num_slots; i++) {
+        const TrjittSimdInsn *d = &p->insns[i];
+        if (d->kind == SIMD_OP_ALU64_REG && (d->subop == SIMD_ALU_DIV || d->subop == SIMD_ALU_MOD) && d->src == q->dst) return 1;
+    }
+    return 0;
+}
+
 /* A call the slicer recorded as one operation: the callee is re-run on the actual arguments. */
 #define FX_MAX_WIN 48U
 #define FX_CALL_MAX_IN  12U
@@ -233,7 +246,7 @@ void      fx_slicer_set_keep(FxSlicer *s, int on);
  * varies and the accounts whose address does. */
 #define FX_CERT_OUTSIDE (-100)
 typedef struct FxTapeX FxTapeX;
-int32_t   fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym, uint32_t path);
+int32_t   fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym);
 
 /* Re-run a recorded call on actual arguments. Returns the instructions it executed (what it
  * costs in compute units) with the results, or -1 when the run leaves what was recorded (another

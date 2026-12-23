@@ -321,6 +321,8 @@ structure XEnv where
   wins : Array Win
   calls : Array CanonCall
   T : FissionCert.Shape
+  /-- The first so many nodes are the tape's. -/
+  tapeNodes : Nat := 0
 
 /-- An accounts' byte that was not written: known from the shape, or what it was. -/
 def XEnv.org (X : XEnv) (a : Nat) : Cell := match X.T.known a with
@@ -886,10 +888,15 @@ def absStore (C : CalleeEnv) (A : Abs) (va : UInt64) (w : MemWidth) (v : AV) : O
     else none
   | some false => some (some A)
 
+/-- It gives a value whatever its operands are. -/
+def neverFaults (w32 : Bool) (op : AluOp) : Bool :=
+  !(isDiv op || (w32 && (op == .uhmul || op == .shmul || op == .hor64)))
+
 def absAlu (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : AV) : Option (Option AV) :=
-  if b = .undef then none
+  if b = .undef ∨ (op ≠ .mov ∧ a = .undef) then
+    -- of what is not known comes what is not known
+    if neverFaults w32 op then some (some .undef) else none
   else if op = .mov ∧ w32 = false then some (some b)
-  else if op ≠ .mov ∧ a = .undef then none
   else match a, b with
     | .const x, .const y =>
       match (if w32 then evalAlu32 ver op imm x y else evalAlu64 ver op imm x y) with
@@ -983,7 +990,12 @@ def succsOf (C : CalleeEnv) (d pc : Nat) (A : Abs) : Insn → Option (List Stand
   | .stx w r s off => absSt C d pc A w r off (A.reg s)
   | .stImm w r off imm => absSt C d pc A w r off (.const (sext32To64 imm))
   | .ja off => some [(d, jumpTargetPc pc off, A)]
-  | .jcc64Imm c r off imm => absBr d pc A false c (A.reg r) (.const (sext32To64 imm)) off
+  | .jcc64Imm c r off imm =>
+    if skipsDivision C.F.P.p pc c r off imm then
+      match A.reg r with
+      | .undef => none
+      | _ => some [(d, pc + 1, A)]
+    else absBr d pc A false c (A.reg r) (.const (sext32To64 imm)) off
   | .jcc64Reg c r s off => absBr d pc A false c (A.reg r) (A.reg s) off
   | .jcc32Imm c r off imm => absBr d pc A true c (A.reg r) (.const (sext32To64 imm)) off
   | .jcc32Reg c r s off => absBr d pc A true c (A.reg r) (A.reg s) off
@@ -1141,12 +1153,12 @@ def concCells (F : FEnv) : Nat → List Cell → TM (List Cell)
     | none => fail "bytes not known"
 
 /-- The comparison of two runs of cells as a value whose low four bytes are the result
-(`fx_memcmp_node`). Words that the facts say are equal add nothing to it. -/
-def cmpWords (F : FEnv) : Nat → List Cell → List Cell → TM Atom
+(`fx_memcmp_node`). With `short`, words that the facts say are equal add nothing to it. -/
+def cmpWords (F : FEnv) (short : Bool) : Nat → List Cell → List Cell → TM Atom
   | 0, _, _ => fail "cmpWords"
   | _ + 1, [], _ => pure (.k 0)
   | n + 1, a, b => do
-    let acc ← cmpWords F n (a.drop 8) (b.drop 8)
+    let acc ← cmpWords F short n (a.drop 8) (b.drop 8)
     let a := a.take 8
     let b := b.take 8
     if a = b ∧ .unk ∉ a then return acc
@@ -1154,7 +1166,7 @@ def cmpWords (F : FEnv) : Nat → List Cell → List Cell → TM Atom
     let y ← word F b
     let e ← bin .eq x y
     let t ← table
-    if F.X.facts.decide t e = some true then return acc
+    if short = true ∧ F.X.facts.decide t e = some true then return acc
     let c ← bin .cmp8 x y
     match c, acc with
     | .k v, _ => return (if v = 0 then acc else c)
@@ -1195,11 +1207,19 @@ def sysSet (F : FEnv) (τ : XSt) : TM XSt := do
   let t ← table
   return (← ofExcept (writeCells F d 0 (List.replicate len.toNat (storeCell F t b 0)) τ')).put 0 (.k 0)
 
+/-- A constant, or one of the first `n` nodes. -/
+def Atom.isTape (n : Nat) : Atom → Bool
+  | .k _ => true
+  | .v i => i < n
+
 /-- What a comparison of the cells `a` and `b` leaves in the low four bytes of a value. -/
 def cmpValue (F : FEnv) (a b : List Cell) : TM Atom :=
-  if a.length ≤ 64 then cmpWords F 9 a b
+  if a.length ≤ 64 then do
+    -- a tape may have guarded the comparison as one value, or its words
+    let c ← cmpWords F false 9 a b
+    if c.isTape F.X.tapeNodes then return c else cmpWords F true 9 a b
   else if a = b ∧ .unk ∉ a then pure (.k 0)
-  else do cmpWords F (a.length / 8 + 2) (← concCells F (a.length / 8 + 2) a) (← concCells F (a.length / 8 + 2) b)
+  else do cmpWords F true (a.length / 8 + 2) (← concCells F (a.length / 8 + 2) a) (← concCells F (a.length / 8 + 2) b)
 
 /-- `sol_memcmp_`. -/
 def sysCmp (F : FEnv) (τ : XSt) : TM XSt := do

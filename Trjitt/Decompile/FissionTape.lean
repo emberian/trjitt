@@ -276,6 +276,14 @@ def retRegs {α : Type} (rs : Array α) (a b c d e : α) : Array α := ((((rs.se
 
 def RSt.go (s : RSt) (pc : Nat) : RSt := { s with pc := pc }
 
+/-- Taken, the branch `x == 0` at `pc` leaves out a division by `x`. A compiler takes such a divisor for impossible, and
+what the division would have set may be used all the same: a re-run stops there (`fx_skips_division`). -/
+def skipsDivision (p : VerifiedProgram) (pc : Nat) (k : JmpCond) (x : Reg) (off : Int16) (imm : Int32) : Bool :=
+  k == .eq && imm == 0 && 0 < off.toInt && off.toInt ≤ 32 && (List.range off.toInt.toNat).any fun q =>
+    match p.insns[pc + 1 + q]! with
+    | some (.alu64Reg op _ y) => (op == .div || op == .mod) && y == x
+    | _ => false
+
 /-- One instruction of a re-run callee: `none` when it leaves what was recorded, `inr` its return. -/
 def rexec (P : Prog) (c : CallSpec) (iv : Array UInt64) (s : RSt) : Insn → Option (RSt ⊕ RSt)
   | .alu64Imm op d imm =>
@@ -290,7 +298,9 @@ def rexec (P : Prog) (c : CallSpec) (iv : Array UInt64) (s : RSt) : Insn → Opt
   | .stx w d r off => (rstore P c s (s.reg d + offU off) w (s.reg r)).map fun t => .inl (t.go (s.pc + 1))
   | .stImm w d off imm => (rstore P c s (s.reg d + offU off) w (sext32To64 imm)).map fun t => .inl (t.go (s.pc + 1))
   | .ja off => some (.inl (s.go (jumpTargetPc s.pc off)))
-  | .jcc64Imm k d off imm => some (.inl (s.go (if evalJcc64 k (s.reg d) (sext32To64 imm) then jumpTargetPc s.pc off else s.pc + 1)))
+  | .jcc64Imm k d off imm =>
+    if evalJcc64 k (s.reg d) (sext32To64 imm) = true ∧ skipsDivision P.p s.pc k d off imm = true then none
+    else some (.inl (s.go (if evalJcc64 k (s.reg d) (sext32To64 imm) then jumpTargetPc s.pc off else s.pc + 1)))
   | .jcc64Reg k d r off => some (.inl (s.go (if evalJcc64 k (s.reg d) (s.reg r) then jumpTargetPc s.pc off else s.pc + 1)))
   | .jcc32Imm k d off imm => some (.inl (s.go (if evalJcc32 k (s.reg d) (sext32To64 imm) then jumpTargetPc s.pc off else s.pc + 1)))
   | .jcc32Reg k d r off => some (.inl (s.go (if evalJcc32 k (s.reg d) (s.reg r) then jumpTargetPc s.pc off else s.pc + 1)))

@@ -394,9 +394,8 @@ int64_t  trjitt_fission_certify_callee(const TrjittFissionBatch *b, uint32_t i, 
  * acceptance implies that the tape does what the transaction does wherever its guards hold, with the calls
  * its programs make to each other and to the System program (`certifyFissionTape_sound`,
  * `Trjitt/Decompile/FissionTapeSound.lean`; the transaction on the reference machine is
- * `Trjitt/Decompile/FissionTx.lean`). `certified_by_lean` counts the paths it accepted. A path it does not
- * follow is kept all the same, unless TRJITT_FISSION_STRICT_LEAN_CERT=1 is set when the store is made.
- * TRJITT_FISSION_LEAN_CERT=0 leaves the check out. Outside the theorem: that a transaction which takes the
+ * `Trjitt/Decompile/FissionTx.lean`). A path it does not accept is not kept: `n_unproved`
+ * counts them, and `trjitt_path_record` gives the reason TRJITT_PATH_BAIL_UNPROVED. Outside the theorem: that a transaction which takes the
  * path has the shape (`fx_in_kin` compares them), what the runtime checks around the programs (fee, rent,
  * balances, who may write to an account), and the native code a tape is compiled to.
  *
@@ -429,13 +428,13 @@ typedef struct TrjittPathStats {
     uint64_t n_recorded, n_published, n_given_up, n_dropped, record_ns;
     uint64_t ops;                               /* operations in the tapes of all paths */
     uint64_t windows;
-    uint64_t certified_by_lean;                 /* recorded paths whose tape was proved to do what the programs do */
+    uint64_t n_unproved;                        /* of those given up, the ones whose tape was not proved to do what the programs do */
     uint64_t certify_ns;                        /* part of record_ns */
 } TrjittPathStats;
 
 #define TRJITT_PATH_BAIL_KNOWN   101U   /* it recorded a path the store has, and which did not hold */
 #define TRJITT_PATH_BAIL_FULL    102U   /* the store has no room: start another */
-#define TRJITT_PATH_BAIL_UNPROVED 103U  /* TRJITT_FISSION_STRICT_LEAN_CERT: the tape was not proved */
+#define TRJITT_PATH_BAIL_UNPROVED 103U  /* the tape was not proved to do what the programs do */
 
 /* `sim`: fee and compute-unit settings, as in `TrjittFissionOptions`. A transaction with TRJITT_SIM_HOST_*
  * rules is of another structure than one without, and than one with other limits. With both rules a

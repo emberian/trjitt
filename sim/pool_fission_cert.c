@@ -63,9 +63,12 @@ static const uint8_t *sha_of(const FxCertRun *c, const TrjittSimdProgram *p) {
     return NULL;
 }
 
-static void dump(const char *dir, uint32_t path, const FxElves *e, const FxWords *w) {
+/* Under a name of its content, since stores number their paths alike, and of what the checker says. */
+static void dump(const char *dir, const FxElves *e, const FxWords *w, int32_t rc) {
     char name[512];
-    snprintf(name, sizeof(name), "%s/%u.cert", dir, path);
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (size_t i = 0U; i < w->n; i++) { h ^= w->p[i]; h *= 0x9E3779B97F4A7C15ULL; h ^= h >> 32; }
+    snprintf(name, sizeof(name), "%s/%016llx%s.cert", dir, (unsigned long long)h, (rc == 1) ? "" : ".refused");
     FILE *f = fopen(name, "wb");
     if (!f) return;
     const uint64_t n = e->n, zero = 0ULL;
@@ -78,7 +81,7 @@ static void dump(const char *dir, uint32_t path, const FxElves *e, const FxWords
     fclose(f);
 }
 
-int32_t fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym, uint32_t path) {
+int32_t fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym) {
     const FxCertRun *c = rp->cert;
     const uint32_t n_ac = tx->static_accounts_len, n_sig = tx->num_required_signatures;
     if (!c || c->bad || !c->n_progs || x->n_params || rp->fee) return FX_CERT_OUTSIDE;
@@ -144,9 +147,9 @@ int32_t fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *t
     for (uint32_t i = 0U; i < n_ro; i++) put(&w, number(&e, sha_of(c, x->ro[i]), ac, n_ac));
     int32_t rc = FX_CERT_OUTSIDE;
     if (!w.bad) {
-        const char *dir = getenv("TRJITT_FISSION_CERT_DUMP");
-        if (dir) dump(dir, path, &e, &w);
         rc = trjitt_certify_fission_tape(e.elf, e.len, e.n, w.p, w.n);
+        const char *dir = getenv("TRJITT_FISSION_CERT_DUMP");
+        if (dir) dump(dir, &e, &w, rc);
     }
     free(w.p);
     return rc;

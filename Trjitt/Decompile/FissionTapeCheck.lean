@@ -366,7 +366,7 @@ def envTM (Ps : Array Prog) (c : Cert) : TM (Array Atom × XEnv) := do
   let wins := withReps ws.toArray reps
   allApart facts wins (pairs wins.size)
   ensure (winsKnown c.shape wins = true) "a window past the end of its account"
-  return (vals, { Ps := Ps, facts := facts, wins := wins, calls := (callsOf c.tape vals).toArray, T := c.shape })
+  return (vals, { Ps := Ps, facts := facts, wins := wins, calls := (callsOf c.tape vals).toArray, T := c.shape, tapeNodes := tab.nodes.size })
 
 def certifyTM (Ps : Array Prog) (c : Cert) : TM Unit := do
   let (vals, X) ← envTM Ps c

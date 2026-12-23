@@ -628,7 +628,7 @@ theorem envTM_spec {E : World} {Ps : Array Prog} {c : Cert} {M : Mem} {fin : TSt
       omega
     have hW := winsOk hw hreps hap
     refine Spec.guard fun hknown => ?_
-    generalize hXd : ({ Ps := Ps, facts := factsOf tab vals c.tape.ops.toList {}, wins := withReps ws.toArray reps, calls := (callsOf c.tape vals).toArray, T := c.shape } : XEnv) = X
+    generalize hXd : ({ Ps := Ps, facts := factsOf tab vals c.tape.ops.toList {}, wins := withReps ws.toArray reps, calls := (callsOf c.tape vals).toArray, T := c.shape, tapeNodes := tab.nodes.size } : XEnv) = X
     have hX : XOk E X fun i => deltaOf E ws.toArray[i]! := by rw [← hXd]; exact ⟨facts, hW, fun w a h1 h2 h3 h4 => winsKnown_ok hknown h1 h2 h3 h4⟩
     have hC : CallsOk E X := callsOk eP eM hform hrun eT vn vc (by rw [← hXd]) (by rw [← hXd])
     have hXP : X.Ps = Ps := by rw [← hXd]

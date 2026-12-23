@@ -679,8 +679,8 @@ theorem Cell.Is.unique {ws : Array Win} {c : Cell} {a b : UInt8} (h : c.Is E ws 
   | nd _ _ => exact h.1.trans g.1.symm
   | unk => exact absurd rfl hu
 
-theorem cmpWords_spec (hX : XOk E F.X δ) {A B : Nat → UInt8} : ∀ (n k : Nat) (a b : List Cell), a.length = b.length →
-    Says E F A k a → Says E F B k b → Spec E (cmpWords F n a b) fun r => r.val E = cmpFrom A B k a.length := by
+theorem cmpWords_spec (hX : XOk E F.X δ) {short : Bool} {A B : Nat → UInt8} : ∀ (n k : Nat) (a b : List Cell), a.length = b.length →
+    Says E F A k a → Says E F B k b → Spec E (cmpWords F short n a b) fun r => r.val E = cmpFrom A B k a.length := by
   intro n
   induction n with
   | zero => intro k a b _ _ _; exact Spec.fail
@@ -690,14 +690,14 @@ theorem cmpWords_spec (hX : XOk E F.X δ) {A B : Nat → UInt8} : ∀ (n k : Nat
     | nil => exact Spec.pure rfl
     | cons c0 a0 =>
       generalize hA : c0 :: a0 = a at *
-      have unfoldc : cmpWords F (n + 1) a b = (do
-          let acc ← cmpWords F n (a.drop 8) (b.drop 8)
+      have unfoldc : cmpWords F short (n + 1) a b = (do
+          let acc ← cmpWords F short n (a.drop 8) (b.drop 8)
           if a.take 8 = b.take 8 ∧ .unk ∉ a.take 8 then return acc
           let x ← word F (a.take 8)
           let y ← word F (b.take 8)
           let e ← bin .eq x y
           let t ← table
-          if F.X.facts.decide t e = some true then return acc
+          if short = true ∧ F.X.facts.decide t e = some true then return acc
           let c ← bin .cmp8 x y
           match c, acc with
           | .k v, _ => return (if v = 0 then acc else c)
@@ -740,7 +740,7 @@ theorem cmpWords_spec (hX : XOk E F.X δ) {A B : Nat → UInt8} : ∀ (n k : Nat
         rw [hlb] at hy
         split
         · rename_i hd
-          have h1 := Facts.decide_sound hX.facts ok hd
+          have h1 := Facts.decide_sound hX.facts ok hd.2
           rw [he, BinOp.eval, bit_ne, beq_iff_eq] at h1
           have h0 : cmpFrom A B k (min 8 a.length) = 0 := by rw [← cmp8_words hx hy (by omega), h1]; exact cmp8_self _ _ _
           refine Spec.pure ?_
@@ -820,7 +820,10 @@ theorem cmpValue_spec (hX : XOk E F.X δ) {A B : Nat → UInt8} {a b : List Cell
     (hb : Says E F B 0 b) : Spec E (cmpValue F a b) fun r => r.val E = cmpFrom A B 0 a.length := by
   unfold cmpValue
   split
-  · exact cmpWords_spec hX 9 0 a b hl ha hb
+  · refine Spec.bind (cmpWords_spec hX 9 0 a b hl ha hb) fun c hc => ?_
+    split
+    · exact Spec.pure hc
+    · exact cmpWords_spec hX 9 0 a b hl ha hb
   · split
     · rename_i he
       refine Spec.pure ?_
@@ -835,7 +838,7 @@ theorem cmpValue_spec (hX : XOk E F.X δ) {A B : Nat → UInt8} {a b : List Cell
         have := g1.unique g2 fun q => he.2 (q ▸ List.getElem_mem h2)
         simpa using this
     · refine Spec.bind (concCells_spec hX _ 0 a ha) fun a' h1 => Spec.bind (concCells_spec hX _ 0 b hb) fun b' h2 => ?_
-      have := cmpWords_spec hX (a.length / 8 + 2) 0 a' b' (by rw [h1.1, h2.1, hl]) h1.2 h2.2
+      have := cmpWords_spec (short := true) hX (a.length / 8 + 2) 0 a' b' (by rw [h1.1, h2.1, hl]) h1.2 h2.2
       rwa [h1.1] at this
 
 theorem sysCmp_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s)

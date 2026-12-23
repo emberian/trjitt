@@ -2310,6 +2310,7 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
                         case SIMD_COND_SLE: tk = (int32_t)x <= (int32_t)y; break; default: tk = 0; break;
                     }
                 }
+                if (tk && S->n_cand > S->cand_lo && fx_skips_division(F->prog, pc)) fx_cand_impure(S);
                 if (sa | sb) {
                     FxOpnd oa = { sa, a }, ob = { sb, b };
                     const int sgn = (ins->subop == SIMD_COND_SGT || ins->subop == SIMD_COND_SGE ||
@@ -3102,6 +3103,7 @@ int fx_call_replay(const FxCall *k, const uint64_t reg[5], const uint64_t *in, u
                         case SIMD_COND_SLE: tk = (int32_t)x <= (int32_t)y; break; default: tk = 0; break;
                     }
                 }
+                if (tk && fx_skips_division(prog, pc)) return -1;
                 pc = tk ? (uint64_t)((int64_t)pc + 1LL + (int64_t)ins->off) : pc + 1ULL;
                 break;
             }

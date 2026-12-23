@@ -21,8 +21,7 @@
  *   PATHS_HOST (0; 1: limits are given and the fee is taken by the host (`TRJITT_SIM_HOST_*`). They are
  *                 the ones the transaction asks for, which has to make no difference; then the limit
  *                 and the ComputeBudget instructions change as well)
- *   PATHS_PROVED (0; this many of 100 recorded paths, or more, must be proved by the certificate checker.
- *                 With TRJITT_FISSION_STRICT_LEAN_CERT=1 all are: the others are given up, reason 103)
+ *   PATHS_UNPROVED (0; paths that may be given up because the certificate checker does not accept them, reason 103)
  */
 #define _GNU_SOURCE
 #include "../sim/pool_fission.h"
@@ -118,6 +117,13 @@ static int writable(const TrjittSimTx *t, uint32_t a) {
     return a < ns - t->num_readonly_signed || (a >= ns && a < (uint32_t)t->static_accounts_len - t->num_readonly_unsigned);
 }
 
+static void add_stats(TrjittPathStats *sum, TrjittPathStore *ps) {
+    TrjittPathStats s;
+    trjitt_path_stats(ps, &s);
+    sum->n_recorded += s.n_recorded; sum->n_given_up += s.n_given_up; sum->n_unproved += s.n_unproved;
+    sum->record_ns += s.record_ns; sum->certify_ns += s.certify_ns; sum->ops += s.ops; sum->windows += s.windows;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: path_store_conformance ELF_DIR ROUNDS FIXTURE.bin...\n"); return 2; }
     const uint32_t rounds = (uint32_t)strtoul(argv[2], NULL, 10), mutate = env_u("PATHS_MUTATE", 60U), brk = env_u("PATHS_BREAK", 0U), spin = env_u("PATHS_SPIN", 0U), shared = env_u("PATHS_SHARED", 0U);
@@ -132,6 +138,7 @@ int main(int argc, char **argv) {
     TrjittPathStore *ps = NULL;
     uint32_t cu_limit = 0U;
     static TrjittSimResult res;
+    TrjittPathStats s = { 0 };      /* of all stores */
     uint64_t runs = 0ULL, held = 0ULL, held_changed = 0ULL, bad = 0ULL, fresh = 0ULL, failed_held = 0ULL, path_ns = 0ULL, full_ns = 0ULL, bails[128] = { 0 }, uncovered = 0ULL;
     int refused = 0;
     for (int f = 3; f < argc; f++) {
@@ -139,7 +146,7 @@ int main(int argc, char **argv) {
         if (trjitt_sim_load_live_fixture(argv[f], argv[1], LEAN_SVM_MODE_QUICK, &fix) != 0) { printf("cannot load %s\n", argv[f]); return 2; }
         if (!ps || fix.default_cu_limit != cu_limit) {
             o.default_cu_limit = cu_limit = fix.default_cu_limit;       /* an option: fixed for the life of a store */
-            if (ps) trjitt_path_store_free(ps);
+            if (ps) { add_stats(&s, ps); trjitt_path_store_free(ps); }
             ps = shared ? shared_store(&o) : trjitt_path_store_new(&o, 0U, 0U);
             if (!ps) { printf("no store\n"); return 2; }
         }
@@ -335,19 +342,15 @@ int main(int argc, char **argv) {
         }
         /* the store's paths name this fixture's programs: it stays */
     }
-    TrjittPathStats s;
-    trjitt_path_stats(ps, &s);
+    add_stats(&s, ps);
     printf("%" PRIu64 " runs, %" PRIu64 " on a kept path (%" PRIu64 " after changes, %" PRIu64 " that fail), %" PRIu64 " paths recorded; %.2f us on a path, %.1f us in full; %.0f operations a tape, %" PRIu64 " windows, %.2f ms to record",
            runs, held, held_changed, failed_held, fresh, held ? (double)path_ns / 1e3 / (double)held : 0.0, (double)full_ns / 1e3 / (double)runs,
            s.n_recorded ? (double)s.ops / (double)s.n_recorded : 0.0, s.windows, s.n_recorded + s.n_given_up ? (double)s.record_ns / 1e6 / (double)(s.n_recorded + s.n_given_up) : 0.0);
     for (uint32_t k = 0U; k < 128U; k++) if (bails[k]) printf("; reason %u: %" PRIu64, k, bails[k]);
     printf("\n");
-    const uint32_t proved = env_u("PATHS_PROVED", 0U);
-    const char *strict = getenv("TRJITT_FISSION_STRICT_LEAN_CERT");
-    printf("%" PRIu64 " of %" PRIu64 " recorded paths certified by Lean, %.1f ms each\n", s.certified_by_lean, s.n_recorded,
-           s.n_recorded ? (double)s.certify_ns / 1e6 / (double)(s.n_recorded + bails[TRJITT_PATH_BAIL_UNPROVED]) : 0.0);
-    if (s.certified_by_lean > s.n_recorded || s.certified_by_lean * 100U < s.n_recorded * proved ||
-        (strict && strcmp(strict, "1") == 0 && s.certified_by_lean != s.n_recorded)) { bad++; printf("too few\n"); }
+    printf("%" PRIu64 " paths certified by Lean, %" PRIu64 " refused, %.1f ms each\n", s.n_recorded, s.n_unproved,
+           s.n_recorded + s.n_unproved ? (double)s.certify_ns / 1e6 / (double)(s.n_recorded + s.n_unproved) : 0.0);
+    if (s.n_unproved > env_u("PATHS_UNPROVED", 0U)) { bad++; printf("too many refused\n"); }
     if (shared) {
         printf("%" PRIu64 " recorded paths dropped because native code does not cover them\n", uncovered);
         bad += shared_leaks() + (uncovered > fresh / 8U);

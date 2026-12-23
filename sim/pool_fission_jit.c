@@ -1222,7 +1222,8 @@ static void cl_run(Cl *c, uint32_t bi, int emit) {
         if (cl_is_jcc(q->kind)) {
             const uint32_t f = cl_block(c, pc + 1U, x), t = cl_block(c, (uint32_t)((int64_t)pc + 1 + q->off), x);
             if (c->bad) return;
-            if (!emit) { cl_join(c, t, s); cl_join(c, f, s); break; }
+            const int stop = fx_skips_division(c->p, pc);
+            if (!emit) { if (!stop) cl_join(c, t, s); cl_join(c, f, s); break; }
             const int w = (q->kind == SIMD_OP_JCC64_IMM || q->kind == SIMD_OP_JCC64_REG);
             const int imm = (q->kind == SIMD_OP_JCC64_IMM || q->kind == SIMD_OP_JCC32_IMM);
             FxX l = cl_src(s, q->dst), r = imm ? x_imm(q->imm64) : cl_src(s, q->src);
@@ -1233,7 +1234,7 @@ static void cl_run(Cl *c, uint32_t bi, int emit) {
                 a_alu(a, w, X_AND, RCX, r, RAX);
             } else a_alu(a, w, X_CMP, l.r, r, RAX);
             static const uint8_t cc[11] = { CC_E, CC_A, CC_AE, CC_NE, CC_NE, CC_G, CC_GE, CC_B, CC_BE, CC_L, CC_LE };
-            cl_goto(c, t, bi, cc[q->subop]);
+            if (stop) cl_bail_on(c, cc[q->subop]); else cl_goto(c, t, bi, cc[q->subop]);
             if (bi + 1U != f || c->b[f].at != SIZE_MAX) cl_goto(c, f, bi, -1);
             break;
         }

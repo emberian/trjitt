@@ -4132,7 +4132,6 @@ typedef struct FxKept {
     uint64_t     fee, wrote[2];
     uint32_t     tag, kin;
     uint8_t      state;         /* 0 recorded, 1 published, 2 dropped */
-    int32_t      cert;          /* 1: `trjitt_certify_fission_tape` proved it (see `fx_cert_path`) */
 } FxKept;
 
 #define FX_KIN_PATHS 48U
@@ -4160,7 +4159,6 @@ static void fx_unlock(FxLock *l) { __atomic_store_n(l, 0U, __ATOMIC_RELEASE); }
 struct TrjittPathStore {
     TrjittFissionBatch b;               /* what the folding code works on: it has no batch */
     int                shared;          /* it lies in `arena`, with all that a run looks at */
-    uint32_t           lean_cert;       /* 0: paths are not checked; 1: they are; 2: one that is not proved is not kept */
     FxArena            arena;
     FxClass            cls;
     FxKept            *kept; uint32_t n_kept, cap_kept;
@@ -4473,21 +4471,19 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
             memcmp(o->x.consts, p->x.consts, (size_t)p->x.n_consts * 8U) == 0) why = TRJITT_PATH_BAIL_KNOWN;
     }
     if (why) goto done;
-    if (s->lean_cert) {
-        const uint64_t t1 = fx_now();
-        p->cert = fx_cert_path(&rp, &p->x, tx, ac, &all, s->n_kept);
-        cert_ns = fx_now() - t1;
-        if (s->lean_cert == 2U && p->cert != 1) { why = TRJITT_PATH_BAIL_UNPROVED; goto done; }
-    }
+    /* only a path that is proved to do what the programs do is kept */
+    const uint64_t t1 = fx_now();
+    if (fx_cert_path(&rp, &p->x, tx, ac, &all) != 1) why = TRJITT_PATH_BAIL_UNPROVED;
+    cert_ns = fx_now() - t1;
+    if (why) goto done;
     rc = (int64_t)s->n_kept;
 done:
     free(mask);
     fx_lock(&s->mu);
-    if (why) { s->st.n_given_up++; rc = -(int64_t)why; }
+    if (why) { s->st.n_given_up++; s->st.n_unproved += why == TRJITT_PATH_BAIL_UNPROVED; rc = -(int64_t)why; }
     else {
         const FxKept *p = &s->kept[s->n_kept];
         s->st.n_native += p->x.fn != NULL; s->st.ops += p->x.n_ops; s->st.windows += rp.n_win; s->st.n_recorded++;
-        s->st.certified_by_lean += p->cert == 1;
         s->n_kept++;
     }
     s->st.record_ns += fx_now() - t0; s->st.certify_ns += cert_ns;
@@ -4500,13 +4496,6 @@ static void *fx_store_zalloc(TrjittPathStore *s, size_t n) {
     void *p = fx_arena_take(&s->arena, n, 64U);
     if (p) memset(p, 0, n);
     return p;
-}
-
-/* TRJITT_FISSION_STRICT_LEAN_CERT=1 keeps proved paths only; TRJITT_FISSION_LEAN_CERT=0 asks for no proof. */
-static uint32_t fx_lean_cert_mode(void) {
-    const char *strict = getenv("TRJITT_FISSION_STRICT_LEAN_CERT"), *on = getenv("TRJITT_FISSION_LEAN_CERT");
-    if (strict && *strict && strcmp(strict, "0") != 0) return 2U;
-    return (on && strcmp(on, "0") == 0) ? 0U : 1U;
 }
 
 static TrjittPathStore *fx_store_new(const TrjittSimOptions *sim, uint32_t keep_rent_exempt, uint32_t max_paths, const TrjittPathRegion *r) {
@@ -4537,7 +4526,6 @@ static TrjittPathStore *fx_store_new(const TrjittSimOptions *sim, uint32_t keep_
         b->code = fx_code_new_shared(r->code_w, r->code_x, r->code_size, calls, &s->arena);
     } else b->code = fx_code_new();
     s->cap_kept = max_paths ? max_paths : 4096U;
-    s->lean_cert = fx_lean_cert_mode();
     s->kept = (FxKept *)fx_store_zalloc(s, (size_t)s->cap_kept * sizeof(FxKept));
     s->th.v = (uint64_t *)fx_store_zalloc(s, ((size_t)FX_TAPE_PARAMS + FX_TAPE_OPS * 2U + 64U) * 8U);
     b->fam = (FxFam *)fx_store_zalloc(s, sizeof(FxFam));
@@ -4578,7 +4566,7 @@ void trjitt_path_stats(TrjittPathStore *s, TrjittPathStats *out) {
 }
 
 uint64_t trjitt_path_abi(void) {
-    uint64_t h = 2ULL;      /* version */
+    uint64_t h = 3ULL;      /* version */
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathAccount));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathOutcome));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathStats));

@@ -70,7 +70,7 @@ theorem rexec_flow {P : Prog} {c : CallSpec} {iv : Array UInt64} {r r' : RSt} {i
   | endian _ _ => cases h; exact .inl ⟨rfl, _, rfl, by simp [RSt.go]⟩
   | lddw _ _ => cases h; exact .inl ⟨rfl, _, rfl, by simp [RSt.go]⟩
   | ja _ => cases h; exact .inl ⟨rfl, _, rfl, by simp [RSt.go]⟩
-  | jcc64Imm _ _ _ _ => cases h; exact .inl ⟨rfl, _, rfl, by simp only [RSt.go]; split <;> simp⟩
+  | jcc64Imm _ _ _ _ => simp only [rexec] at h; split at h <;> cases h; exact .inl ⟨rfl, _, rfl, by simp only [RSt.go]; split <;> simp⟩
   | jcc64Reg _ _ _ _ => cases h; exact .inl ⟨rfl, _, rfl, by simp only [RSt.go]; split <;> simp⟩
   | jcc32Imm _ _ _ _ => cases h; exact .inl ⟨rfl, _, rfl, by simp only [RSt.go]; split <;> simp⟩
   | jcc32Reg _ _ _ _ => cases h; exact .inl ⟨rfl, _, rfl, by simp only [RSt.go]; split <;> simp⟩
@@ -98,6 +98,7 @@ theorem inside_step {P : Prog} {c : CallSpec} {iv : Array UInt64} {m : Std.HashS
   · intro t ht
     obtain ⟨hlt, i, hi, hx⟩ := rstep_inv ht
     cases i <;> simp only [rexec, Option.map_eq_some_iff, reduceCtorEq, and_false, exists_false, Option.some.injEq] at hx
+    · split at hx <;> cases hx
     · split at hx <;> cases hx
     · split at hx
       · cases hx
@@ -998,14 +999,25 @@ theorem CRel.store (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va 
 
 /-! ## One instruction of the callee -/
 
+theorem neverFaults_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {x y : UInt64} (h : neverFaults w32 op = true) :
+    ∃ u, (if w32 then evalAlu32 ver op imm x y else evalAlu64 ver op imm x y) = some u := by
+  cases w32 <;> cases op <;> first | (exact absurd h (by decide)) | (simp only [evalAlu32, evalAlu64, Bool.false_eq_true, if_false, if_true]; split <;> exact ⟨_, rfl⟩) | exact ⟨_, rfl⟩
+
 theorem absAlu_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {a b c : AV} {x x' y y' v : UInt64}
     (h : absAlu ver w32 imm op a b = some (some c)) (ha : AVIs a x x') (hb : AVIs b y y')
     (hv : (if w32 then evalAlu32 ver op imm x y else evalAlu64 ver op imm x y) = some v) :
     ∃ u, (if w32 then evalAlu32 ver op imm x' y' else evalAlu64 ver op imm x' y') = some u ∧ AVIs c v u := by
   unfold absAlu at h
   split at h
-  · cases h
+  · split at h
+    · rename_i hf
+      cases h
+      obtain ⟨u, hu⟩ := neverFaults_sound (ver := ver) (imm := imm) (x := x') (y := y') hf
+      exact ⟨u, hu, trivial⟩
+    · cases h
   · rename_i hbu
+    rw [not_or] at hbu
+    obtain ⟨hbu, hau⟩ := hbu
     obtain rfl := hb.eq hbu
     split at h
     · rename_i hm
@@ -1014,30 +1026,28 @@ theorem absAlu_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {a b c : AV} 
       simp only [Bool.false_eq_true, if_false, evalAlu64, Option.some.injEq] at hv ⊢
       subst hv
       exact ⟨_, rfl, hb⟩
-    · split at h
-      · cases h
-      · rename_i hm hau
-        have same : (if w32 then evalAlu32 ver op imm x' y' else evalAlu64 ver op imm x' y') = some v := by
-          by_cases hmov : op = .mov
-          · subst hmov
-            have hw : w32 = true := by
-              cases w32
-              · exact absurd ⟨rfl, rfl⟩ hm
-              · rfl
-            subst hw
-            exact hv
-          · have : a ≠ .undef := fun e => hau ⟨hmov, e⟩
-            rw [ha.eq this]
-            exact hv
-        refine ⟨v, same, ?_⟩
-        split at h
-        · rename_i p q
-          obtain ⟨rfl, rfl⟩ := ha
-          obtain ⟨rfl, -⟩ := hb
-          rw [hv] at h
-          cases h
-          exact ⟨rfl, rfl⟩
-        · cases h; rfl
+    · rename_i hm
+      have same : (if w32 then evalAlu32 ver op imm x' y' else evalAlu64 ver op imm x' y') = some v := by
+        by_cases hmov : op = .mov
+        · subst hmov
+          have hw : w32 = true := by
+            cases w32
+            · exact absurd ⟨rfl, rfl⟩ hm
+            · rfl
+          subst hw
+          exact hv
+        · have : a ≠ .undef := fun e => hau ⟨hmov, e⟩
+          rw [ha.eq this]
+          exact hv
+      refine ⟨v, same, ?_⟩
+      split at h
+      · rename_i p q
+        obtain ⟨rfl, rfl⟩ := ha
+        obtain ⟨rfl, -⟩ := hb
+        rw [hv] at h
+        cases h
+        exact ⟨rfl, rfl⟩
+      · cases h; rfl
 
 theorem goOn_some {d pc : Nat} {x : Reg} {a : Option (Option AV)} {l : List Stand} (h : goOn d pc A x a = some l) :
     a = some none ∨ ∃ v, a = some (some v) ∧ l = [(d, pc, A.set x v)] := by
@@ -1053,17 +1063,15 @@ theorem absAlu_none {ver : Version} {w32 imm : Bool} {op : AluOp} {a b : AV} {x 
   intro hv
   unfold absAlu at h
   split at h
-  · cases h
+  · split at h <;> cases h
   · split at h
     · cases h
     · split at h
+      · obtain ⟨rfl, rfl⟩ := ha
+        obtain ⟨rfl, -⟩ := hb
+        rw [hv] at h
+        cases h
       · cases h
-      · split at h
-        · obtain ⟨rfl, rfl⟩ := ha
-          obtain ⟨rfl, -⟩ := hb
-          rw [hv] at h
-          cases h
-        · cases h
 
 theorem absBr_sound {d pc : Nat} {w32 : Bool} {c : JmpCond} {a b : AV} {off : Int16} {l : List Stand} {x x' y y' : UInt64}
     (h : absBr d pc A w32 c a b off = some l) (ha : AVIs a x x') (hb : AVIs b y y') :
@@ -1458,6 +1466,27 @@ theorem CRel.step (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys 
     rw [stepInsn, if_neg hpos, if_neg (Nat.not_le.mpr hlt'), hi']
     rw [← h.pc]
   | jcc64Imm c d off imm =>
+    have hx : (if evalJcc64 c (r.reg d) (sext32To64 imm) = true ∧ skipsDivision C.F.P.p r.pc c d off imm = true then none
+      else some (Sum.inl (r.go (if evalJcc64 c (r.reg d) (sext32To64 imm) then jumpTargetPc r.pc off else r.pc + 1))) : Option (RSt ⊕ RSt)) = some (.inl r') := hx
+    have hl : (if skipsDivision C.F.P.p r.pc c d off imm then (match A.reg d with | .undef => none | _ => some [(r.frames.size, r.pc + 1, A)])
+      else absBr r.frames.size r.pc A false c (A.reg d) (.const (sext32To64 imm)) off) = some l := hl
+    split at hx
+    · cases hx
+    rename_i htk
+    by_cases hsk : skipsDivision C.F.P.p r.pc c d off imm = true
+    · -- the re-run did not take it, so the program does not
+      rw [if_pos hsk] at hl
+      have hu : A.reg d ≠ .undef := fun e => by rw [e] at hl; cases hl
+      obtain rfl : [(r.frames.size, r.pc + 1, A)] = l := by split at hl <;> cases hl; rfl
+      have hf : evalJcc64 c (r.reg d) (sext32To64 imm) = false := by simpa [hsk] using htk
+      rw [hf] at hx
+      cases hx
+      refine ⟨_, { s with cu := s.cu - 1, pc := r.pc + 1 }, ?_, h.jump (hS _ (by simp)), rfl⟩
+      rw [stepInsn, if_neg hpos, if_neg (Nat.not_le.mpr hlt'), hi']
+      simp only [gr, (h.reg d).eq hu, hf]
+      rw [← h.pc]
+      rfl
+    rw [if_neg hsk] at hl
     refine brCase false c _ _ _ _ _ _ off (h.reg d) (show AVIs (.const (sext32To64 imm)) _ _ from ⟨rfl, rfl⟩) hl (by cases hx; rfl) ?_
     rw [stepInsn, if_neg hpos, if_neg (Nat.not_le.mpr hlt'), hi']
     simp only [gr]
@@ -1513,6 +1542,7 @@ theorem CRel.run (hC : CallOk C S iv sm f0) {sys : SyscallHandler} : ∀ (fuel k
       have : t = r := by
         obtain ⟨-, i, -, hx⟩ := rstep_inv ht
         cases i <;> simp only [rexec, Option.map_eq_some_iff, reduceCtorEq, and_false, exists_false, Option.some.injEq] at hx
+        · split at hx <;> cases hx
         · split at hx <;> cases hx
         · split at hx
           · cases hx
@@ -1579,6 +1609,7 @@ theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs}
   obtain ⟨hlt, i, hi, hx⟩ := rstep_inv g4
   have hpos : ¬ s1.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; change ¬ s1.cu.toInt ≤ 0; omega
   cases i <;> simp only [rexec, Option.map_eq_some_iff, reduceCtorEq, and_false, exists_false, Option.some.injEq] at hx
+  · split at hx <;> cases hx
   · split at hx <;> cases hx
   · split at hx
     · cases hx

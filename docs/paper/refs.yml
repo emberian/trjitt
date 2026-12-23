@@ -98,3 +98,25 @@ blockstm:
   page-range: 232-244
   serial-number: { doi: "10.1145/3572848.3577524" }
   parent: { type: proceedings, title: "Proceedings of the 28th ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel Programming" }
+kops26:
+  type: article
+  title: "Kops: Safely Extending the eBPF Compilation Pipeline with Native Operations"
+  author: ["Zheng, Yusheng", "Ji, Zhengjie", "Tao, Weichen", "Sun, Hao", "Zhang, Wei", "Williams, Dan", "Quinn, Andi"]
+  date: 2026
+  url: https://arxiv.org/abs/2606.24213
+  parent: { type: periodical, title: "arXiv:2606.24213" }
+granlund:
+  type: article
+  title: "Division by Invariant Integers using Multiplication"
+  author: ["Granlund, Torbjörn", "Montgomery, Peter L."]
+  date: 1994
+  page-range: 61-72
+  serial-number: { doi: "10.1145/178243.178249" }
+  parent: { type: proceedings, title: "Proceedings of the ACM SIGPLAN 1994 Conference on Programming Language Design and Implementation" }
+rcu:
+  type: article
+  title: "Read-Copy Update: Using Execution History to Solve Concurrency Problems"
+  author: ["McKenney, Paul E.", "Slingwine, John D."]
+  date: 1998
+  page-range: 509-518
+  parent: { type: proceedings, title: "Parallel and Distributed Computing and Systems" }

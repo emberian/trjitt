@@ -1,0 +1,11 @@
+Generated code alone, in one Agave 4.5.1, on the 128 clocked blocks of the block race. Sampled on 23 December 2026, one run each,
+on one isolated Zen 5 core at 4.0 GHz, every bank hash right. trjitt full, before the table of region guesses and the learned
+order of blocks, and Fang's compiler as raced.
+
+                                                trjitt      Fang
+  cycles                                       4,066 M   1,927 M
+  instructions                                 5,387 M   2,213 M
+  issue slots lost to instruction fetch            88%  about 90%
+  lines of code fetched into the first cache     266 M     118 M
+
+trjitt by address, cycles: blocks 1,742 M; region lookup 660 M; checks of single accesses 521 M; calls 349 M; the rest smaller.

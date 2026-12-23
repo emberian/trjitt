@@ -1,0 +1,10 @@
+How often runs of programs repeat, on the raced blocks. Counted on 23 December 2026.
+
+Blocks: the 192 of the block race. The clock of the race covers the last 128; the 64 before it are "seen before the clock".
+Method: emberdancer's interpreter with a hash over every branch outcome of a run. All 192 bank hashes and the 47,120 receipts
+were right. Shares are of the sBPF instructions executed in the 128 blocks, 0.955 billion, with the token programs in the VM.
+
+  What was seen before                                             seen 2 or more times    seen in the 64 blocks before the clock
+  the kind of call (program, place, first 8 bytes of its data)     85 to 88%               85%
+  one way through a run, cut at its inner calls, any addresses     32%                     27%
+  the same with the programs it calls                              14%                     10%

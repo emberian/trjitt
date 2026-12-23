@@ -1,0 +1,157 @@
+\begin{thebibliography}{20}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[{Anthropic}(2026)]{rattle}
+{Anthropic}.
+\newblock Rattle.
+\newblock \url{https://github.com/anthropics/rattle}, 2026.
+
+\bibitem[Bala et~al.(2000)Bala, Duesterwald, and Banerjia]{dynamo}
+Vasanth Bala, Evelyn Duesterwald, and Sanjeev Banerjia.
+\newblock Dynamo: A transparent dynamic optimization system.
+\newblock In \emph{Proceedings of the ACM SIGPLAN 2000 Conference on
+  Programming Language Design and Implementation}, pages 1--12, 2000.
+\newblock \doi{10.1145/349299.349303}.
+
+\bibitem[Barri\`ere et~al.(2023)Barri\`ere, Blazy, and Pichardie]{barriere}
+Aur\`ele Barri\`ere, Sandrine Blazy, and David Pichardie.
+\newblock Formally verified native code generation in an effectful {JIT}:
+  Turning the {CompCert} backend into a formally verified {JIT} compiler.
+\newblock \emph{Proceedings of the ACM on Programming Languages}, 7\penalty0
+  (POPL):\penalty0 249--277, 2023.
+\newblock \doi{10.1145/3571202}.
+
+\bibitem[Ebner(2026)]{safejit}
+Gabriel Ebner.
+\newblock {SafeJIT}: A speculating {JIT} engine verified down to the machine
+  code.
+\newblock arXiv:2611.28436, 2026.
+\newblock URL \url{https://arxiv.org/abs/2611.28436}.
+
+\bibitem[Gal et~al.(2009)Gal, Eich, Shaver, Anderson, Mandelin, Haghighat,
+  Kaplan, Hoare, Zbarsky, Orendorff, Ruderman, Smith, Reitmaier, Bebenita,
+  Chang, and Franz]{tracemonkey}
+Andreas Gal, Brendan Eich, Mike Shaver, David Anderson, David Mandelin,
+  Mohammad~R. Haghighat, Blake Kaplan, Graydon Hoare, Boris Zbarsky, Jason
+  Orendorff, Jesse Ruderman, Edwin~W. Smith, Rick Reitmaier, Michael Bebenita,
+  Mason Chang, and Michael Franz.
+\newblock Trace-based just-in-time type specialization for dynamic languages.
+\newblock In \emph{Proceedings of the 30th ACM SIGPLAN Conference on
+  Programming Language Design and Implementation}, pages 465--478, 2009.
+\newblock \doi{10.1145/1542476.1542528}.
+
+\bibitem[Gelashvili et~al.(2023)Gelashvili, Spiegelman, Xiang, Danezis, Li,
+  Malkhi, Xia, and Zhou]{blockstm}
+Rati Gelashvili, Alexander Spiegelman, Zhuolun Xiang, George Danezis, Zekun Li,
+  Dahlia Malkhi, Yu~Xia, and Runtian Zhou.
+\newblock {Block-STM}: Scaling blockchain execution by turning ordering curse
+  to a performance blessing.
+\newblock In \emph{Proceedings of the 28th ACM SIGPLAN Annual Symposium on
+  Principles and Practice of Parallel Programming}, pages 232--244, 2023.
+\newblock \doi{10.1145/3572848.3577524}.
+
+\bibitem[Goel and Bhat(2024)]{lnsym}
+Shilpi Goel and Siddharth Bhat.
+\newblock {LNSym}: Native code symbolic simulator in {Lean}.
+\newblock \url{https://github.com/leanprover/LNSym}, 2024.
+
+\bibitem[Granlund and Montgomery(1994)]{granlund}
+Torbj\"orn Granlund and Peter~L. Montgomery.
+\newblock Division by invariant integers using multiplication.
+\newblock In \emph{Proceedings of the ACM SIGPLAN 1994 Conference on
+  Programming Language Design and Implementation}, pages 61--72, 1994.
+\newblock \doi{10.1145/178243.178249}.
+
+\bibitem[Leroy(2009)]{compcert}
+Xavier Leroy.
+\newblock Formal verification of a realistic compiler.
+\newblock \emph{Communications of the ACM}, 52\penalty0 (7):\penalty0 107--115,
+  2009.
+\newblock \doi{10.1145/1538788.1538814}.
+
+\bibitem[Lu et~al.(2024)Lu, Yuan, Sanan, and Zhao]{lux86}
+Jiayi Lu, Shenghao Yuan, David Sanan, and Yongwang Zhao.
+\newblock Formalizing x86-64 {ISA} in {Isabelle/HOL}: A binary semantics for
+  {eBPF} {JIT} correctness.
+\newblock In \emph{Dependable Software Engineering. Theories, Tools, and
+  Applications}, pages 197--216, 2024.
+\newblock \doi{10.1007/978-981-96-0602-3_11}.
+
+\bibitem[McKenney and Slingwine(1998)]{rcu}
+Paul~E. McKenney and John~D. Slingwine.
+\newblock Read-copy update: Using execution history to solve concurrency
+  problems.
+\newblock In \emph{Parallel and Distributed Computing and Systems}, pages
+  509--518, 1998.
+
+\bibitem[Milan(2026)]{blockrace}
+Bastian Milan.
+\newblock Block race (rattlesnake).
+\newblock
+  \url{https://github.com/BastianMIllan/rattlesnake/tree/main/research/block-race},
+  2026.
+
+\bibitem[Nelson et~al.(2020)Nelson, Geffen, Torlak, and Wang]{jitterbug}
+Luke Nelson, Jacob~Van Geffen, Emina Torlak, and Xi~Wang.
+\newblock Specification and verification in the field: Applying formal methods
+  to {BPF} just-in-time compilers in the {Linux} kernel.
+\newblock In \emph{14th USENIX Symposium on Operating Systems Design and
+  Implementation (OSDI)}, 2020.
+\newblock URL
+  \url{https://www.usenix.org/conference/osdi20/presentation/nelson}.
+
+\bibitem[Pnueli et~al.(1998)Pnueli, Siegel, and Singerman]{pnueli98}
+Amir Pnueli, Michael Siegel, and Eli Singerman.
+\newblock Translation validation.
+\newblock In \emph{Tools and Algorithms for the Construction and Analysis of
+  Systems (TACAS)}, pages 151--166, 1998.
+\newblock \doi{10.1007/BFb0054170}.
+
+\bibitem[Tan et~al.(2019)Tan, Myreen, Kumar, Fox, Owens, and Norrish]{cakeml}
+Yong~Kiam Tan, Magnus~O. Myreen, Ramana Kumar, Anthony Fox, Scott Owens, and
+  Michael Norrish.
+\newblock The verified {CakeML} compiler backend.
+\newblock \emph{Journal of Functional Programming}, 29, 2019.
+\newblock \doi{10.1017/S0956796818000229}.
+
+\bibitem[Yakovenko(2026)]{leansvm}
+Anatoly Yakovenko.
+\newblock lean-svm-jit.
+\newblock \url{https://github.com/aeyakovenko/lean-svm-jit}, 2026.
+
+\bibitem[Yuan et~al.(2024)Yuan, Besson, and Talpin]{yuancav}
+Shenghao Yuan, Fr\'ed\'eric Besson, and Jean-Pierre Talpin.
+\newblock End-to-end mechanized proof of a {JIT}-accelerated {eBPF} virtual
+  machine for {IoT}.
+\newblock In \emph{Computer Aided Verification (CAV)}, pages 325--347, 2024.
+\newblock \doi{10.1007/978-3-031-65627-9_16}.
+
+\bibitem[Yuan et~al.(2025)Yuan, Zhang, Lu, Sanan, Chang, and Zhao]{yuansolana}
+Shenghao Yuan, Zhuoruo Zhang, Jiayi Lu, David Sanan, Rui Chang, and Yongwang
+  Zhao.
+\newblock A complete formal semantics of {eBPF} instruction set architecture
+  for {Solana}.
+\newblock \emph{Proceedings of the ACM on Programming Languages}, 9\penalty0
+  (OOPSLA1), 2025.
+\newblock \doi{10.1145/3720414}.
+
+\bibitem[{Zellic Inc.}(2026)]{zellic}
+{Zellic Inc.}
+\newblock x86 formal verification research.
+\newblock \url{https://github.com/Zellic/x86-formal-verification-research},
+  2026.
+
+\bibitem[Zheng et~al.(2026)Zheng, Ji, Tao, Sun, Zhang, Williams, and
+  Quinn]{kops26}
+Yusheng Zheng, Zhengjie Ji, Weichen Tao, Hao Sun, Wei Zhang, Dan Williams, and
+  Andi Quinn.
+\newblock Kops: Safely extending the {eBPF} compilation pipeline with native
+  operations.
+\newblock arXiv:2606.24213, 2026.
+\newblock URL \url{https://arxiv.org/abs/2606.24213}.
+
+\end{thebibliography}

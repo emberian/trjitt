@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Check a paper against the repositories it describes.
+"""Check the papers against the repositories they describe.
 
-    python3 docs/paper/verify_paper_claims.py [--repo NAME=PATH ...] [--deny FILE] [--no-pdf]
+    python3 docs/paper/verify_paper_claims.py [CLAIMS ...] [--repo NAME=PATH ...] [--deny FILE] [--no-pdf]
 
-`claims.toml`, beside this script, pins one commit per repository and lists what the paper relies on. Everything is
-read from the pinned commits with git, so uncommitted or later work cannot change the outcome. The script checks that
+`claims.toml` belongs to main.tex, and `trjitt-emberdancer-preprint.claims.toml` to the earlier Typst preprint; without
+arguments both are checked. Such a file pins one commit per repository and lists what the paper relies on. Everything is
+read from the pinned commits with git, so uncommitted or later work cannot change the outcome. The words of a LaTeX paper
+are compared as plain text: without commands and mathematics signs, and with ` | ` between the cells of a table. The
+script checks that
 
-* decl      every declaration the paper names (`#decl("...")`) is declared in the stated file, and that its source
+* decl      every declaration the paper names (`\\decl{...}`, `#decl("...")`) is declared in the stated file, and that its source
             contains the hypotheses and conclusions the paper mentions;
 * source    every quoted figure or fact occurs in the stated file, in the stated words;
 * count     every count is what counting gives;
@@ -14,6 +17,7 @@ read from the pinned commits with git, so uncommitted or later work cannot chang
 * numbers   every number in the paper, except single digits, belongs to one of the claims above or to the short list of
             exceptions with a reason, and no claim is left that the paper does not make;
 * paths     every file the paper names exists;
+* extracted the statements in generated_theorems.tex were taken from the sources of the pinned commit, and all are used;
 * pdf       the PDF is what the source compiles to, and neither it nor any file here contains a home directory or
             a word of the --deny list.
 
@@ -73,6 +77,24 @@ class Repo:
             pos = end + 2 + size
 
 
+TEX = [(r"\$\\times\$", "×"), (r"\$\\to\$", "→"), (r"\$\\le\$", "≤"), (r"\$\\bullet\$", "•"), (r"\\textmu\{\}", "µ"), (r"\\textquotesingle\{\}", "'"),
+       (r"\\textasciicircum\{\}", "^"), (r"---", "—"), (r"--", "–"), (r"``|\'\'", '"')]
+
+
+def plain(s):
+    """LaTeX as plain text. Arguments that are not words (labels, references, coordinates, column types) are dropped."""
+    s = re.sub(r"(?<!\\)%.*", "", s)
+    s = re.sub(r"\\(?:label|ref|cite|vspace|definecolor|begin|end|swatch|bibliography\w*)(?:\{[^{}]*\}(?:\{[A-Z]+\}\{[\d,]*\})?|\[[^\]]*\])", " ", s)
+    s = re.sub(r"\\(?:draw|fill)\b[^;]*;|\\node\s*\[[^\]]*\]\s*(?:at \([^)]*\))?|\\multicolumn\{\d+\}\{[^{}]*(?:\{\})?[^{}]*\}", " ", s)
+    for a, b in TEX:
+        s = re.sub(a, b, s)
+    s = re.sub(r"\\\\", " ", s)
+    s = re.sub(r"\\([_%&#${} ])", lambda m: {"&": "\1"}.get(m[1], m[1]), s)
+    s = re.sub(r"\\[A-Za-z]+\*?", " ", s).replace("&", " | ").replace("\1", "&")
+    s = re.sub(r"\$|[{}]", "", s).replace("\\,", "")
+    return re.sub(r" ([.,;:)])", r"\1", re.sub(r"\( ", "(", flat(s)))
+
+
 def declaration(text, name):
     """The source of a declaration, up to the next blank line."""
     m = re.search(rf"^[^\n]*\b{KIND}\s+(?:[\w.]+\.)?{re.escape(name)}(?![\w'])", text, re.M)
@@ -84,21 +106,50 @@ def declaration(text, name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("claims", nargs="*", type=pathlib.Path)
     ap.add_argument("--repo", action="append", default=[], metavar="NAME=PATH")
     ap.add_argument("--deny", type=pathlib.Path, help="file with words that must not appear, one per line")
-    ap.add_argument("--no-pdf", action="store_true", help="skip the checks that need typst and pdftotext")
+    ap.add_argument("--no-pdf", action="store_true", help="skip the checks that need typst, pdflatex and pdftotext")
     a = ap.parse_args()
+    bad = 0
+    for f in a.claims or sorted(HERE.glob("*claims.toml")):
+        failures.clear(), passed.clear()
+        check_paper(a, f)
+        bad += len(failures)
+    sys.exit(bool(bad))
 
-    claims = tomllib.loads((HERE / "claims.toml").read_text())
+
+def compile_paper(src, tmp):
+    """The PDF of the paper, and what the compiler complained about."""
+    if src.suffix == ".typ":
+        r = subprocess.run(["typst", "compile", "--ignore-system-fonts", str(src), f"{tmp}/{src.stem}.pdf"], capture_output=True, text=True)
+        return r.stderr.strip()
+    for f in src.parent.glob("*"):
+        if f.suffix in {".tex", ".bib"}:
+            shutil.copy(f, tmp)
+    for tool in ("pdflatex", "bibtex", "pdflatex", "pdflatex"):
+        arg = [src.stem] if tool == "bibtex" else ["-interaction=nonstopmode", "-halt-on-error", src.name]
+        r = subprocess.run([tool, *arg], cwd=tmp, capture_output=True, text=True, errors="replace")
+        if r.returncode:
+            return tool + ": " + r.stdout[-400:]
+    log = pathlib.Path(tmp, src.stem + ".log").read_text(errors="replace")
+    return "\n".join(l for l in log.splitlines() if "undefined" in l or "multiply defined" in l)
+
+
+def check_paper(a, claims_file):
+    claims = tomllib.loads(claims_file.read_text())
     typ = HERE / claims["paper"]
+    tex = typ.suffix == ".tex"
     root = HERE.parent.parent
     paths = dict(r.split("=", 1) for r in a.repo)
     repos = {n: Repo(n, pathlib.Path(paths.get(n, root / r["path"])), r["rev"]) for n, r in claims["repo"].items()}
     home = next(iter(repos))
 
-    # Everything before the line "// BODY" is layout.
-    body = re.sub(r"^\s*//.*$", "", typ.read_text().split("// BODY\n", 1)[1], flags=re.M)
-    prose = flat(body)
+    # Everything before the line "// BODY" or "% BODY" is layout.
+    body = typ.read_text().split("% BODY\n" if tex else "// BODY\n", 1)[1]
+    body = re.sub(r"(?<!\\)%.*" if tex else r"^\s*//.*$", "", body, flags=re.M)
+    body = body.replace("\\brk ", "")
+    prose = plain(body) if tex else flat(body)
 
     def in_paper(texts, what):
         for t in texts:
@@ -121,7 +172,7 @@ def main():
         check("decl", d is not None, f"{c['name']} is not declared in {c['file']}")
         for part in c.get("contains", []):
             check("decl", d is not None and flat(part) in d, f"{c['name']} does not contain {part!r}")
-    used = set(re.findall(r'#decl\("([^"]+)"\)', body))
+    used = {n.replace("\\_", "_") for n in re.findall(r"\\decl\{([^}]+)\}" if tex else r'#decl\("([^"]+)"\)', body)}
     for n in sorted(used - declared.keys()):
         check("decl", False, f"{n} is named in the paper but not listed")
     for n in sorted(declared.keys() - used):
@@ -171,7 +222,7 @@ def main():
 
     # Every number belongs to something.
     allowed = claims.get("allow", {})
-    bare = re.sub(r'#decl\("[^"]+"\)|@[\w-]+|<[\w-]+>', " ", body)
+    bare = plain(re.sub(r"\\(?:decl|url)\{[^}]*\}", " ", body)) if tex else re.sub(r'#decl\("[^"]+"\)|@[\w-]+|<[\w-]+>', " ", body)
     bare = re.sub(r"#(?:figure|table|align|text|v|h|set|show|place|block|grid)\([^\"\[\n]*", " ", bare)
     bare = re.sub(r"\b(?:columns|inset|stroke|gutter|size|width|align)\s*:[^\n]*", " ", bare)
     present = numbers(re.sub(r"`[^`\n]*[/.](?:lean|py|md|c|h)`", " ", bare))
@@ -182,26 +233,38 @@ def main():
         check("used", False, f"exception {n} is not needed")
 
     # Files.
-    for name in sorted(set(re.findall(r"`([\w/.-]+/[\w.-]+\.(?:lean|py|md|c|h|comp|spv|json|als|toml|log))`", body))):
+    named = body.replace("\\_", "_").replace("\\code{", "`").replace("}", "`") if tex else body
+    for name in sorted(set(re.findall(r"`([\w/.-]+/[\w.-]+\.(?:lean|py|md|c|h|comp|spv|json|als|toml|log))`", named))):
         check("paths", any(name in r.files for r in repos.values()) or (HERE / name).exists() or (root / name).exists(),
               f"no file {name}")
 
+    # Statements printed from the compiled library.
+    if tex:
+        made = (HERE / "generated_theorems.tex").read_text()
+        for file, blob in re.findall(r"^% source (\S+) (\w+)$", made, re.M):
+            at = repos[home].git("rev-parse", f"{repos[home].rev}:{file}").stdout.decode().strip()
+            check("extracted", at == blob, f"generated_theorems.tex was printed from another version of {file}")
+        for m in re.findall(r"\\newcommand\{\\(Lean\w+)\}\{\\begin", made):
+            check("extracted", re.search(rf"\\{m}\b", body) is not None, f"the paper does not use \\{m}")
+
     # The PDF, and what must not be published.
     texts = {p.relative_to(HERE).as_posix(): p.read_text(errors="replace")
-             for p in HERE.rglob("*") if p.is_file() and p.suffix not in {".pdf", ".pyc"}}
+             for p in HERE.rglob("*") if p.is_file() and p.suffix not in {".pdf", ".pyc", ".olean"}}
     if not a.no_pdf:
         pdf = typ.with_suffix(".pdf")
-        for tool in ("typst", "pdftotext"):
+        for tool in ("pdflatex" if tex else "typst", "pdftotext"):
             if not shutil.which(tool):
                 sys.exit(f"{tool} not found; use --no-pdf to skip the checks that need it")
         with tempfile.TemporaryDirectory() as tmp:
-            fresh = pathlib.Path(tmp) / "fresh.pdf"
-            r = subprocess.run(["typst", "compile", "--ignore-system-fonts", str(typ), str(fresh)], capture_output=True, text=True)
-            check("pdf", r.returncode == 0 and not r.stderr.strip(), f"typst: {r.stderr.strip()[:400]}")
+            said = compile_paper(typ, tmp)
+            check("pdf", not said, f"{typ.name}: {said[:400]}")
             read = lambda p: subprocess.run(["pdftotext", "-layout", str(p), "-"], capture_output=True, text=True).stdout
             texts[pdf.name] = read(pdf)
-            check("pdf", len(texts[pdf.name]) > 1000 and r.returncode == 0 and texts[pdf.name] == read(fresh),
+            check("pdf", len(texts[pdf.name]) > 1000 and texts[pdf.name] == read(pathlib.Path(tmp, pdf.name)),
                   f"{pdf.name} is not what {typ.name} compiles to")
+            if tex:
+                bbl = typ.with_suffix(".bbl")
+                check("pdf", bbl.read_text() == pathlib.Path(tmp, bbl.name).read_text(), f"{bbl.name} is not what bibtex makes of refs.bib")
         info = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True).stdout if shutil.which("pdfinfo") else ""
         texts[pdf.name] += info
         texts[pdf.name + " (raw)"] = pdf.read_bytes().decode("latin-1")
@@ -217,7 +280,6 @@ def main():
     print(", ".join(f"{k} {n}" for k, n in passed.items()))
     print(f"{typ.name}: " + (f"{len(failures)} failures" if failures else "all claims check out") +
           "; " + ", ".join(f"{r.name}@{r.rev[:7]}" for r in repos.values()))
-    sys.exit(bool(failures))
 
 
 if __name__ == "__main__":

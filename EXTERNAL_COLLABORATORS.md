@@ -1,95 +1,132 @@
-# External Collaborators & Integration Guide (`trjitt`)
+# Integrating trjitt, and what is proved about it
 
-This guide documents the stable C-ABI, Rust host-VM, Firedancer `flamenco`, CLI, and Vulkan / RDNA 2 GPU integration surfaces of **`trjitt`** (*trustless jit for toly*), its build and `.olean` environment verification gates, what is **kernel-proved in Lean `4.37.0-rc2` (`64,369` theorems across `458` modules at commit `f8577ce`, the last complete audit; rerun `trjitt-check-env` for the current count)**, the **open proof & systems roadmap**, and [who and what this builds on](#5-contributors-external-benchmarks--acknowledgments).
+For people who put `trjitt` into a validator, a simulator or a benchmark, and for people who want to check or extend its proofs. The [README](README.md) says what `trjitt` is and how fast it is. This guide has the interfaces, the build and its checks, a map of the proofs, the open work, and [who and what this builds on](#5-contributors-external-benchmarks--acknowledgments).
 
-For measured Agave & Firedancer full-block, `48M`-CU producer, and 27-slot streaming mainnet multipliers and preset selection recipes, see **[docs/drop-in-performance-multiplier.md](docs/drop-in-performance-multiplier.md)**.
+Which preset suits which host: [docs/drop-in-performance-multiplier.md](docs/drop-in-performance-multiplier.md). How to measure it: [docs/running-block-race.md](docs/running-block-race.md).
+
+- [1. Build and check](#1-build-and-check)
+- [2. Interfaces](#2-interfaces)
+- [3. Map of the proofs](#3-map-of-the-proofs)
+- [4. Open work](#4-open-work)
+- [5. Contributors, External Benchmarks & Acknowledgments](#5-contributors-external-benchmarks--acknowledgments)
 
 ---
 
-## 1. Build Targets & Mechanical Verification Gates
+## 1. Build and check
 
-Requires Lean **`v4.37.0-rc2`** (`elan` selects `leanprover/lean4:v4.37.0-rc2` automatically from `lean-toolchain`):
+Lean `v4.37.0-rc2` is needed to build; `elan` picks it from `lean-toolchain`. Hosts that only load the library need no Lean (step 5).
 
 ```bash
-# 1. Build the verified Lean library, drop-in C-ABI shared library, CLI, .olean auditor, and direct RDNA2 emitter:
+# 1. The Lean library with its proofs, the C library, the command line tool, the audit, the RDNA 2 compiler:
 lake build Trjitt libleansvm_jit trjitt trjitt-check-env trjitt-emit-direct-rdna2
 
-# Produced artifacts:
-#   .lake/build/lib/libleansvm_jit.so            (Linux ELF64, dlopen-ready with embedded rpath)
-#   .lake/build/lib/libleansvm_jit.dylib         (macOS arm64)
-#   .lake/build/bin/trjitt                       (CLI runner, 5,012-program fuzzer & ISA co-simulator)
-#   .lake/build/bin/trjitt-check-env             (Whole-.olean kernel axiom, loop-barrier & vacuity auditor)
-#   .lake/build/bin/trjitt-emit-direct-rdna2     (Direct verified sBPF -> AMD gfx1031 machine-code compiler)
+#   .lake/build/lib/libleansvm_jit.so  (.dylib on macOS)   the library, for dlopen or linking
+#   .lake/build/bin/trjitt                                 run, fuzz, benchmark
+#   .lake/build/bin/trjitt-check-env                       the audit of every compiled declaration
 
-# 2. Run mechanical proof-purity, representation, FBIP C-IR, and .olean environment audits:
+# 2. Forbidden shortcuts, allocations in the generated C, and the audit:
 python3 scripts/check_no_sins.py
 python3 scripts/check_lean_perf.py
-lake env .lake/build/bin/trjitt-check-env Trjitt.Backend.Arm64WholeSim Trjitt.Gpu.Rdna2Emit Trjitt.CAbiExports
+lake env .lake/build/bin/trjitt-check-env
 
-# 3. Run 10/10 C-ABI conformance tests (direct link + dlopen + multi-thread preset promotion):
+# 3. The C interface, linked and through dlopen:
+mkdir -p build
 cc tests/cabi_conformance.c -Iinclude -L.lake/build/lib -lleansvm_jit -ldl -lpthread \
-   -Wl,-rpath,"$PWD/.lake/build/lib" -O3 -Wall -Wextra -Werror -o /tmp/cabi_conformance
-/tmp/cabi_conformance --dlopen "$PWD/.lake/build/lib/libleansvm_jit.so"
+   -Wl,-rpath,"$PWD/.lake/build/lib" -O3 -Wall -Wextra -Werror -o build/cabi_conformance
+build/cabi_conformance --dlopen "$PWD/.lake/build/lib/libleansvm_jit.so"
 
-# 4. Co-simulate formal LNSym (ARMv8-A) & ZellicX86 (x86-64) ISA specs against live silicon + 5,012 DiffFuzz runs:
+# 4. The machine models against this processor, and random programs against the interpreter:
 .lake/build/bin/trjitt test-semantics
 .lake/build/bin/trjitt fuzz 5000
 
-# 5. Package a portable, zero-Lean-install-required `trjitt-runtime/` bundle & run 256-thread clean-env churn test:
+# 5. A bundle that needs no Lean on the target machine, and a test of it with 256 threads:
 ./scripts/package_runtime.sh ./trjitt-runtime
-cc tests/runtime_bundle_churn.c -Itrjitt-runtime/include -ldl -lpthread -O2 -Wall -Wextra -Werror -o /tmp/runtime_bundle_churn
-env -u LEAN_PATH -u LD_LIBRARY_PATH /tmp/runtime_bundle_churn "$PWD/trjitt-runtime/lib/libleansvm_jit.so"
+cc tests/runtime_bundle_churn.c -Itrjitt-runtime/include -ldl -lpthread -O2 -Wall -Wextra -Werror -o build/runtime_bundle_churn
+env -u LEAN_PATH -u LD_LIBRARY_PATH build/runtime_bundle_churn "$PWD/trjitt-runtime/lib/libleansvm_jit.so"
 
-# 6. Verify release-pinned Agave/Jito `solana-sbpf` `[patch.crates-io]` adapters (`0.23.0` & `0.27.0`):
+# 6. The adapters for solana-sbpf 0.23.0 and 0.27.0:
 ./adapters/verify_adapters.sh
 ```
 
-> **Portable Runtime Closure, Symbol Isolation & Thread Lifecycle Note:**
-> - **Symbol Allowlist (`jemalloc` Isolation):** `lakefile.lean` links `libleansvm_jit.{so,dylib}` with `ffi/libleansvm_jit.{version,exports}`, restricting dynamic exports strictly to `lean_svm_jit_*`, `litesvm_*`, `trjitt_host_*`, and `trjitt_simd_*` (count them with `nm -D --defined-only`; without the allowlist it was `18,714`), while `libleanshared.so` prefixes mimalloc (`mi_*`) under `RTLD_LOCAL`. `package_runtime.sh` writes the count for the library it packaged to `manifest.json` as `exported_symbol_count`.
-> - **Portable `trjitt-runtime/` Closure:** `scripts/package_runtime.sh` bundles `include/{lean_svm_jit.h,trjitt_host.h,trjitt_simd_batch.h}`, `lib/libleansvm_jit.{so,dylib}`, the transitive `lib/runtime/libleanshared.{so,dylib}` closure patched to `$ORIGIN:$ORIGIN/runtime` `DT_RUNPATH` (zero producer paths), and `manifest.json` (`abi_version`, target triple, `glibc` baseline, SHA-256).
-> - **Worker Sizing & Foreign-Thread TLS:** `cabi_init_lean_runtime_once` (`ffi/lean_svm_jit_cabi.c`) sizes `cabi_effective_workers()` from `TRJITT_THREADS` or Linux `sched_getaffinity`, while Lean's global task pool initializes to `max(effective, sysconf_cpus)` capped at `32` unless `TRJITT_THREADS` (`1..64`) is set. Background promotion uses `TRJITT_BG_THREADS` (`1..4`; default `2` with 8 or more workers, else `1`) and `TRJITT_BG_PROMO_WORKERS` (`1..16`) emission workers per job. Arbitrary foreign threads entering compilation, verification, or cold `Lazy` linking attach once via a `pthread_key_create` TLS slot (`lean_initialize_thread`) and detach cleanly on thread exit (`lean_finalize_thread`); warm native execution calls zero Lean functions.
+About the library in a process that is not ours:
+
+- **Symbols.** The library exports only the names in `ffi/libleansvm_jit.{version,exports}`, all of them beginning with `lean_svm_jit_`, `litesvm_` or `trjitt_`. The Lean runtime (`libleanshared`) is a second library beside it. If you use `dlopen`, open `libleansvm_jit` with `RTLD_LOCAL`; it finds the runtime itself.
+- **The bundle.** `trjitt-runtime/` holds the headers, the library, the Lean runtime and `manifest.json` with the ABI version, `ctx_size_bytes`, target, `glibc` baseline, number of exported symbols and SHA-256 of each file. Its libraries find each other relative to themselves.
+- **Threads.** Compilation uses as many workers as `TRJITT_THREADS` says, else as many CPUs as the process may use. Background compilation has threads of its own (`TRJITT_BG_THREADS`, 1 to 4, by default 2 with 8 or more workers and else 1; `TRJITT_BG_PROMO_WORKERS`, 1 to 16). A thread of the host that compiles, verifies, or links a cold `Lazy` region is registered with the Lean runtime the first time and released when it exits. Running warm native code calls no Lean function.
 
 ---
 
-## 2. Integration Surfaces
+## 2. Interfaces
 
-All integration entrypoints compile through the same single-source Lean 4 exports in [`Trjitt/CAbiExports.lean`](Trjitt/CAbiExports.lean).
+Every entry point compiles through the same Lean exports, [`Trjitt/CAbiExports.lean`](Trjitt/CAbiExports.lean).
 
-### Surface A: `solana-sbpf` / Agave / Firedancer Host VM Embedding (`include/trjitt_host.h`)
+### Surface A: a host with its own memory map (`include/trjitt_host.h`)
 
-Designed for production validator runtimes (`solana-sbpf`, Agave `TransactionBatchProcessor`, Firedancer `flamenco` `fd_vm_exec_notrace`) managing their own account memory mappings, copy-on-write / `AccountInfo::realloc` direct-mapping slices, and host syscall tables:
+For Agave, Firedancer, and any host that maps accounts itself and answers system calls.
 
-1. **Five Native Compilation Policies (`TrjittHostConfig.flags` / `TRJITT_OPT_PRESET` — Requested vs. Effective by ISA):**
-   - **`0` (`full`, default — x86-64 & AArch64):** Full optimizing pipeline (`copyProp ⊗ affineOrigins ⊗ spillForward ⊗ redFrameStoreElim` 4-table RPO walker, `r10` frame & dual-window RCE, `DomWindowHoist`, `chainWindowPass`, 2-sweep CSR sparse-worklist DCE, 19 certified `MacroKind`s + `.fusedCmpBranch`, `XMM5..XMM15` window/spill cache on x86-64 / 64-bit `pubkeyEq` on AArch64, `4×` metered loop superblocks, and 2-pass `rel8` relaxation).
-   - **`TRJITT_HOST_FLAG_QUICK` (`1 << 1`, `quick` — x86-64 & AArch64):** Single RPO forward pass + frame/window lowering + streamed `Plan ∘ Emit` transducer + 1-pass fixups (`-39.5%` compiler cache misses, fastest warm replay on general DeFi mixes).
-   - **`TRJITT_HOST_FLAG_TIERED` (`1 << 2`, `tiered`):** On x86-64, admits in zero-lift `Lazy` (`< 2 ms`, `0` upfront code bytes), promotes asynchronously in the background to `Quick` at `TRJITT_TIER1_CALLS` (default `2`) and `Full` at `TRJITT_TIER2_CALLS` (default `64`); on AArch64, admits in `Quick` and promotes asynchronously to `Full` at `TRJITT_TIER2_CALLS`. Superseded `PROT_EXEC` pages drain and unmap lock-free once active readers complete.
-   - **`TRJITT_HOST_FLAG_LAZY` (`1 << 3`, `lazy` / `on_the_fly` — native on x86-64; falls back to eager `Full` on AArch64):** On x86-64, runs a 1-pass zero-allocation `v0..v3` operand & leader scan (`0` `PackedIr` slot bytes, `0` upfront native bytes; `1.9 ms` on `jupiter_v6.so`), compiling 24-block loop-prioritized regions on demand (`8.30–9.38 MB` active code across all 106 programs of mainnet slot `482,653,434`). Query `trjitt_host_active_preset` and `trjitt_host_live_code_len` for effective policy and dynamic byte accounting.
-   - **`TRJITT_HOST_FLAG_COMPACT` (`1 << 4`, `compact` — native on x86-64; falls back to eager `Full` on AArch64):** Multi-threaded linear x86-64 block emission with `r10`-alias fast-frame + window coalescing and a 64-PC bitmap + byte-delta `callx` directory (`92.99 MB` upfront across 106 mainnet ELFs; `274.6 ms` 16-thread batch compile).
-   - **`TRJITT_HOST_FLAG_ASYNC` (`1 << 5`, x86-64 & AArch64) — a modifier, not a sixth policy:** Alone or with `QUICK` or `TIERED` (it is rejected with `LAZY` or `COMPACT`). `trjitt_host_compile_async` and `trjitt_host_compile_with_registries_async` copy the bytecode, queue the compilation and return without entering Lean. Until the first native generation is published, `trjitt_host_exec` and `trjitt_host_async_status` return `TRJITT_HOST_NOT_READY` (`-11`) and the host runs its own interpreter. `trjitt_host_is_ready` is the cheap probe, and `trjitt_host_tier_stats` fills `TrjittTierStats`. See [docs/zero-stall-tiering.md](docs/zero-stall-tiering.md).
-   - **Bare `.text`:** pass `TrjittHostConfig.text_vaddr` explicitly, with the text section address your loader reports; `callx` targets count from it. The `cfg == NULL` defaults are for programs that need no particular address.
-2. **Per-Slot Specialization (`trjitt_host_specialize_for_slot`):** Partially evaluates a program on a representative `TrjittNativeCtx` plus an `unknown_input_mask` (one byte per input byte, non-zero where the byte varies per call), and fills `TrjittSlotSpecInfo` (`certified`, `prefix_steps`, `kept_slots`, `path_slots`, `total_slots`). `certified == 0` means `*out` is the unspecialized program. The result may run only on contexts that match the template outside the mask, with the same region lengths and permissions and `ext_regions_count == 0`; the host must check this. Contract, theorem and measured limits: [docs/per-slot-partial-evaluation.md](docs/per-slot-partial-evaluation.md). `trjitt_host_specialize_resume` enters from a snapshot after the shared prefix. `trjitt_host_analyze_elf` returns a static summary for a whole class of calls: a compute bound, and the input bytes any path can read or write ([docs/static-contract-analysis.md](docs/static-contract-analysis.md)).
-3. **Execute Many (`trjitt_host_exec` over `TrjittNativeCtx`, `0x118` = 280 bytes; Release-Pinned Rust Adapters in [`adapters/`](adapters/)):**
-   - **Release-Pinned Agave & Jito Adapters:** Use [`adapters/agave-4.3-sbpf-0.23/`](adapters/agave-4.3-sbpf-0.23/) (`solana-sbpf = 0.23.0` for Agave/Jito `v4.3.2` & `LiteSVM 0.18.3`) or [`adapters/agave-4.5-sbpf-0.27/`](adapters/agave-4.5-sbpf-0.27/) (`solana-sbpf = 0.27.0` for Agave/Jito `v4.5.0`–`v4.5.1`) via Cargo `[patch.crates-io]` — zero panics on missing/incompatible libraries, automatic `$TRJITT_LIB` / `$TRJITT_RUNTIME_DIR` / `$ORIGIN` discovery, dynamic page-rounded `mem_size()`, and clean fallback for legacy gapped `SBPFv0` and debugger/traced VMs.
-   - **5 Flat 4 GiB Regions** (`rodata` at `0x1_0000_0000` or `0x0` in `v3`, `stack` at `0x2_0000_0000`, `heap` at `0x3_0000_0000`, `input` at `0x4_0000_0000`) with split read/write `(ptr, len)` views indexed in $O(1)$ via stack-resident `[roTbl, wrTbl]` tables, plus the `trjitt_host_regions_unchanged(ctx)` hint (`TRJITT_HOST_REGIONS_UNCHANGED`, `1 << 31`; a no-op on AArch64) for a fast return from non-resizing syscalls.
-   - **Multi-Region `direct_mapping`, Copy-on-Write & `0`-Byte Account Realloc Growth (`TrjittExtRegion`, 32 bytes/entry, x86-64 & AArch64):**
-     - Pass sorted subregions in `ext_regions_ptr[0..ext_regions_count)` (including initially `0`-byte writable or pending-COW accounts carrying an `AccessViolationHandler` payload).
-     - **`TRJITT_EXT_REGION_WRITABLE` (`1 << 0`):** Direct in-bounds native stores (`1` instruction after window validation).
-     - **`TRJITT_EXT_REGION_COW` (`1 << 1`):** Read-only pending-COW account (or untouched Firedancer account); first store invokes `ctx->syscall_trampoline(ctx)` with `fault_kind = TRJITT_FAULT_STORE_AV (2)`, refreshes `[roTbl, wrTbl]`, and retries seamlessly on both x86-64 and AArch64.
-     - **`TRJITT_EXT_REGION_GROWABLE` (`1 << 2`):** Combinable with `TRJITT_EXT_REGION_WRITABLE` for Solana `SIMD-0033` direct-mapping accounts (including `0`-byte accounts grown via `AccountInfo::realloc` up to `10 KiB` `MAX_PERMITTED_DATA_INCREASE`) — in-bounds stores take the 1-instruction writable fast path, while stores past current `len` invoke `FAULT_STORE_AV` (`AccessViolationHandler`) to grow the account or fault cleanly with `AccessViolation` on both x86-64 and AArch64.
-   - **Strictly Opt-In Native Leaf Memory Syscalls (`trjitt_host_enable_inline_mem` / `ffi/fast_mem.h`):** Executes `≤ 128 B` non-overlapping flat `sol_memcpy_`, `sol_memset_`, and `sol_memcmp_` (`10` CU) in `5.31 ns/call` inline assembly (x86-64 & AArch64); disabled by default so custom, instrumented, or traced host handlers are never bypassed without explicit certification. The Rust adapters switch it on for a program once the host has charged it the standard price for a memory call.
-   - **Opt-In Memory Syscalls on Direct-Mapped Accounts (`trjitt_host_enable_region_mem(h, base_cost, bytes_per_unit)`, `ffi/region_mem.h`):** For hosts that pass a region table. The library answers `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` when every slice lies in one region it may use and the budget covers the charge (`10` and `250` for mainnet). Faults, slices across regions, pending copy-on-write and all other syscalls reach the host's callback unchanged. Leave it off when tracing. It needs a `TrjittHostCtx`, standard syscall hashes and a stack without frame gaps; the header has the full contract, and [docs/mainnet-defi-5venue.md](docs/mainnet-defi-5venue.md#memory-syscalls-on-direct-mapped-accounts) the measurements.
-4. **Eight Calls at Once (`trjitt_host_*_simd8`, x86-64 with AVX-512):** `trjitt_host_simd8_available`, `trjitt_host_compile_simd8` or `trjitt_host_compile_simd8_elf`, then `trjitt_host_exec_simd8` over up to eight `TrjittNativeCtx`, each left as `trjitt_host_exec` would leave it alone. It pays off on compute-dense programs (`4.7×` scalar `quick` on a mixing loop) and loses on token transfers (`1.9×–3.5×` slower), so measure first: [docs/avx512-native-simd8-jit.md](docs/avx512-native-simd8-jit.md).
-5. **"Verify Your Code, Test Your Semantics" Dual Mode (`TRJITT_HOST_FLAG_EXEC_SEMANTICS`):**
-   - `SBPF_JIT_BACKEND=trjitt-sem` runs unmodified `Trjitt.Sbpf.runFuel` (`Trjitt/ExecSemHost.lean`) directly behind `TrjittNativeCtx` and live host syscalls (`149/149` `solana-sbpf` `execution.rs` PASS).
+#### The context, and its size
 
-### Surface B: `LiteSVM` / Batch ELF C ABI (`include/lean_svm_jit.h`)
+`trjitt_host_exec` takes a `TrjittNativeCtx` that the host allocates. **It is `0x918` = 2,328 bytes. Until commit `573e1ac` (23 December 2026) it was 280 bytes.** A host built against an older header that loads a newer library hands over too small a structure, and compiled code or the library can read and write behind its end.
 
-Exports 15 `lean_svm_jit_*` and 4 `litesvm_*` entrypoints, including multi-mode and parallel batch extensions:
-- `lean_svm_jit_compile_program_with_mode(elf, elf_len, mode, &out_prog)` (`LEAN_SVM_MODE_{FULL,ON_THE_FLY,QUICK,TIERED,COMPACT}`).
-- `lean_svm_jit_compile_batch_with_mode(items, count, results)`: Saturates available cores across mixed-mode ELF batches (`ParallelEmit.orderedMap` for `Full`/`Quick`/`Tiered` + Longest-Processing-Time-first `pthread` work-stealing for `Compact`/`Lazy`), preserving deterministic input-order results.
-- `lean_svm_jit_program_code_len(prog)` & `lean_svm_jit_program_code(prog, &len)`.
+- `lean_svm_jit_abi_version()` did not change with the size, so it does not detect this. Compare `trjitt_host_ctx_size()` with your own `sizeof` when you load the library, and refuse to go on if they differ. Both adapters do that. For a host that embeds the context in a `TrjittHostCtx`, compare `trjitt_host_embed_ctx_size()` too.
+- Take the header and the library from the same commit.
+- Offsets `0x00` to `0xF0` are frozen. The fault details lie at `0xF8` to `0x104`, the region table's address and length at `0x108` and `0x110`, and from `0x118` on there is `uint32_t region_guess[512]`.
 
-### Surface C: Transaction Simulation Engine (`include/trjitt_sim_engine.h`)
+`region_guess` makes the lookup of accounts faster. For an address, word `(vaddr >> 13) % 512` says which entry of the region table to try first, one word per 8 KiB page.
+
+- A guess is checked before it is used. Any content is safe, garbage and stale entries included, and the proofs assume nothing about it.
+- The library writes to it: a lookup that had to search stores what it found. The array has to be writable memory of its own for each context that runs.
+- After you change `ext_regions_ptr` or `ext_regions_count`, call `trjitt_host_guess_regions(ctx)`. This is optional and saves the first searches.
+- There is no need to clear it, before the first run or between runs.
+
+#### Presets
+
+`TrjittHostConfig.flags`, or `TRJITT_OPT_PRESET` for the process:
+
+| Flag | x86-64 | ARM64 |
+| :--- | :--- | :--- |
+| `0`, `full` (default) | All optimizer passes, all 19 fused idioms, short plain loops unrolled 4×, short branches | The same passes, without the vector-register cache |
+| `TRJITT_HOST_FLAG_QUICK` (`1 << 1`) | One optimizer pass; about as fast as `full` on mixed mainnet blocks | The same |
+| `TRJITT_HOST_FLAG_TIERED` (`1 << 2`) | Starts as `lazy`; in the background `quick` after `TRJITT_TIER1_CALLS` calls (2) and `full` after `TRJITT_TIER2_CALLS` (64) | Starts as `quick`, then `full` |
+| `TRJITT_HOST_FLAG_LAZY` (`1 << 3`) | Scans the text once (`1.9 ms` for `jupiter_v6.so`) and compiles regions of up to 24 blocks when they first run | Compiles with `full` |
+| `TRJITT_HOST_FLAG_COMPACT` (`1 << 4`) | Linear emission with shared helpers; about half the code of `quick` | Compiles with `full` |
+
+`trjitt_host_active_preset` tells which one a program really has, and `trjitt_host_live_code_len` how much code it holds now. Code that a better version replaced is unmapped when its last reader has left.
+
+- `TRJITT_HOST_FLAG_ASYNC` (`1 << 5`) is a modifier, for `full`, `quick` and `tiered`. `trjitt_host_compile_async` and `trjitt_host_compile_with_registries_async` copy the bytecode, queue the work and return. Until native code is there, `trjitt_host_exec` returns `TRJITT_HOST_NOT_READY` (`-11`) and the host runs its own interpreter. `trjitt_host_is_ready` is the cheap question, `trjitt_host_tier_stats` the detailed one. See [docs/zero-stall-tiering.md](docs/zero-stall-tiering.md).
+- If you compile a bare text section, set `TrjittHostConfig.text_vaddr` to the address your loader reports. Targets of `callx` count from it.
+- `TrjittHostConfig.order` names blocks to place first, for code that runs together to lie together. It cannot make a program wrong. Not read by `lazy`; ignored on ARM64. How to learn an order: [docs/block-order.md](docs/block-order.md).
+
+#### Memory and accounts
+
+- **Flat regions.** Read-only data (at `0x1_0000_0000`, or `0x0` in v3), stack, heap and input, each with separate lengths and pointers for reading and writing.
+- **Accounts in place.** `ext_regions_ptr` points to a table of `TrjittExtRegion`, 32 bytes each, sorted by address. Flags of an entry:
+  - `TRJITT_EXT_REGION_WRITABLE` (`1 << 0`): stores inside its length go straight to memory.
+  - `TRJITT_EXT_REGION_COW` (`1 << 1`): the first store calls `ctx->syscall_trampoline(ctx)` with `fault_kind = TRJITT_FAULT_STORE_AV` (2). The host makes the account private and updates the entry, and the store is tried again.
+  - `TRJITT_EXT_REGION_GROWABLE` (`1 << 2`), together with `WRITABLE`: a store past the current length makes the same call, so the host can grow the account (`AccountInfo::realloc`, at most 10 KiB) or let it fail. Accounts of length 0 work.
+- `trjitt_host_regions_unchanged(ctx)` in a system-call handler says that no mapping changed, and saves the refresh. Never call it when answering a fault. On ARM64 it does nothing.
+- **Memory system calls without the host.** Both are off unless you ask, because they bypass your handler. Leave them off when you trace.
+  - `trjitt_host_enable_inline_mem`: `sol_memcpy_`, `sol_memset_` and `sol_memcmp_` up to 128 bytes, for hosts without a region table.
+  - `trjitt_host_enable_region_mem(h, base_cost, bytes_per_unit)`: all four memory calls, with a region table, when every slice lies in one region it may use and the budget covers the charge (`10` and `250` on mainnet). Everything else reaches your handler unchanged. It needs a `TrjittHostCtx`, standard system-call hashes and a stack without frame gaps. Contract in the header, measurements in [docs/mainnet-defi-5venue.md](docs/mainnet-defi-5venue.md#memory-syscalls-on-direct-mapped-accounts).
+
+#### Adapters for Agave and Jito
+
+[`adapters/agave-4.3-sbpf-0.23/`](adapters/agave-4.3-sbpf-0.23/) replaces `solana-sbpf 0.23.0` (Agave and Jito `v4.3.2`, LiteSVM `0.18.3`), [`adapters/agave-4.5-sbpf-0.27/`](adapters/agave-4.5-sbpf-0.27/) replaces `0.27.0` (`v4.5.0` and `v4.5.1`), through `[patch.crates-io]`. If the library is missing or does not fit, they log it once and use Agave's own compiler. Programs of v0 with stack gaps and traced runs take that way too. See [adapters/README.md](adapters/README.md).
+
+#### More entry points
+
+- **Specialization for a slot** (`trjitt_host_specialize_for_slot`, `trjitt_host_specialize_resume`): give a representative context and a mask with one byte per input byte, non-zero where calls differ. `certified == 0` means you got the unspecialized program. The result may run only on contexts that match the template outside the mask, with the same region lengths and permissions and `ext_regions_count == 0`. The library does not check that; the host must. [docs/per-slot-partial-evaluation.md](docs/per-slot-partial-evaluation.md).
+- **Static summary** (`trjitt_host_analyze_elf`): for a whole class of calls, a bound on compute units and the input bytes any path can read or write. [docs/static-contract-analysis.md](docs/static-contract-analysis.md).
+- **Eight calls at once** (`trjitt_host_*_simd8`, AVX-512): each lane ends as `trjitt_host_exec` would leave it. It is `4.7×` as fast as scalar `quick` on a compute loop and `1.9×–3.5×` slower on token transfers, so measure first. [docs/avx512-native-simd8-jit.md](docs/avx512-native-simd8-jit.md).
+- **The Lean interpreter as an engine** (`TRJITT_HOST_FLAG_EXEC_SEMANTICS`, or `SBPF_JIT_BACKEND=trjitt-sem` in `solana-sbpf`): runs `Trjitt.Sbpf.runFuel`, the specification itself, behind the same context and your system calls. It passes `149/149` of `solana-sbpf`'s execution tests.
+
+### Surface B: whole ELF files (`include/lean_svm_jit.h`)
+
+15 `lean_svm_jit_*` and 4 `litesvm_*` functions. `lean_svm_jit_compile_program_with_mode` takes a mode (`LEAN_SVM_MODE_{FULL,ON_THE_FLY,QUICK,TIERED,COMPACT}`), `lean_svm_jit_compile_batch_with_mode` compiles many programs on all cores and returns results in the order of the input, and `lean_svm_jit_program_code` gives the machine code.
+
+The same header has the checker for recorded transaction paths. `trjitt_certify_fission_tape` returns 1 when a path is proved, 0 when it is refused. `trjitt_keep_run` records one run of a program that calls no other, proves the path, and returns code for it that is checked too.
+
+### Surface C: transaction simulation (`include/trjitt_sim_engine.h`)
 
 `trjitt_sim_*` runs `simulateTransaction`, ordered bundles and batched quotes against one immutable slot snapshot. It is C17 source on top of the library, so compile it into the host:
 
@@ -105,72 +142,68 @@ cc -std=c17 -O3 -pthread -Iinclude ffi/trjitt_simd_batch.c sim/trjitt_sim_engine
 - **Engine (worker pool):** `trjitt_sim_engine_new`, `trjitt_sim_batch_transactions`, `trjitt_sim_quote_batch` (`TRJITT_SIM_GEAR_*`). `trjitt_sim_engine_enable_gpu` opens `libtrjitt_gpu_quote` at run time for the GPU gear; quotes the GPU cannot decide are finished on the CPU, and without a GPU nothing changes.
 - **Bounds:** 128 accounts per transaction, 255 per instruction, 4,096 dirty 64-byte lines and 768 touched accounts per simulation. Running out returns `TRJITT_SIM_ERR_OVERLAY_CAPACITY`, which is not a transaction outcome: route that request to a simulator without these bounds.
 
-- **Contended batches (`sim/pool_fission.h`):** `trjitt_fission_new` groups transactions that write one pool, `trjitt_fission_extract`, `_reduce` and `_post` run the three phases, and `trjitt_fission_results` and `trjitt_fission_changed_accounts` return what in-order execution would. Only `_reduce` is serial. `trjitt_path_store_*`, `trjitt_path_record` and `trjitt_path_run` keep recorded paths across batches, and across processes in a shared region, for use inside a validator. Transactions on a recorded path report no logs, return data or inner instructions. Design, checks and limits: [docs/symbolic-pool-fission.md](docs/symbolic-pool-fission.md).
+- **Contended batches (`sim/pool_fission.h`):** `trjitt_fission_new` groups transactions that write one pool, `trjitt_fission_extract`, `_reduce` and `_post` run the three phases, and `trjitt_fission_results` and `trjitt_fission_changed_accounts` return what in-order execution would. Only `_reduce` is serial. `trjitt_path_store_*`, `trjitt_path_record` and `trjitt_path_run` keep recorded paths across batches, and across processes in a shared region, for use inside a validator. `trjitt_path_record` keeps a path only if the checker written in Lean proves it. Transactions on a recorded path report no logs, return data or inner instructions. Design, checks and limits: [docs/symbolic-pool-fission.md](docs/symbolic-pool-fission.md).
 
 What was checked, and what is not covered: [docs/provider-simulation-engine.md](docs/provider-simulation-engine.md). On mainnet transactions of five DeFi venues it reproduces `262 / 262` that succeeded on chain ([docs/mainnet-defi-5venue.md](docs/mainnet-defi-5venue.md)).
 
-### Surface D: CLI Differential Replay & Whole-ELF Decompilation (`lake exe trjitt`)
+### Surface D: the command line
 
 ```bash
-# Differential native JIT vs. formal Sbpf.runFuel execution on serialized account blobs:
+# One program on serialized accounts, native code against the Lean interpreter:
 .lake/build/bin/trjitt run-elf <program.so> \
   --input-file <pre_accounts.bin> --output-file <post_accounts.bin> --cu 200000 --iters 1
 
-# Benchmark Quick & Full compilation + execution across the pinned mainnet ELF corpus:
+# Mainnet programs: fetch, compile, run:
 python3 scripts/fetch_mainnet_corpus.py
 .lake/build/bin/trjitt bench-mainnet corpus/mainnet --exec --quick
 .lake/build/bin/trjitt bench-mainnet corpus/mainnet --breakdown
 ```
 
-### Surface E: Vulkan GPU Execution & All-On-GPU Block Megakernel (`gpu/`)
+### Surface E: Vulkan GPUs (`gpu/`)
 
 The Vulkan runners pick a device by capability, not by name: `shaderInt64`, the subgroup operations they use, and the requested subgroup width, reached either through `subgroupSizeControl` (RDNA `Wave32` / `Wave64`) or because it is the device's native width (NVIDIA `Warp32`). `gpu/build_and_bench.sh` takes the width from `SUBGROUP` (default `32`); the block megakernels and `gpu/aco_jit` need `32`. `TRJITT_GPU_DEVICE=<substring>` selects among several devices in the runners built on `gpu/trjitt_gpu_runner.c`. `gpu/megakernel/build_and_bench.sh` defaults `VK_DRIVER_FILES` to the RADV driver, so set it for other vendors. The figures below were measured on an AMD Radeon RX 6750 XT (RDNA 2, Mesa RADV). The quote library (`gpu/aco_jit`, [docs/gpu-quote-library.md](docs/gpu-quote-library.md)) was also checked and measured on an NVIDIA GeForce RTX 3080 (Ampere, `Warp32`, driver 610.88, Windows 11): all its suites pass, and the receipts of every quote Gear 3 submits for the 262 mainnet DeFi fixtures are bit for bit those of the AMD GPU. The other runners have no NVIDIA measurement. Item 2 emits `gfx1031` machine code and runs on RDNA 2 only.
 
-1. **Wave32/Wave64 Minimum-PC Batch SIMT & AOT Runner (`gpu/build_and_bench.sh`):** Executes `65,536–262,144` parallel invocations via `subgroupMin(pc)` scalar-uniform instruction fetch (`2.87B–12.05B` calls/s, `160–290 GCU/s` on RX 6750 XT), audited by `obend-rdna2` `Decode` & `Waitcnt` (`9,977` `gfx1031` instructions).
-2. **Direct Verified Lean `sBPF → gfx1031` Compiler (`python3 gpu/run_direct_rdna2.py`):** Invokes `trjitt-emit-direct-rdna2` (`Trjitt/Gpu/Rdna2Emit.lean`), byte-checks every emitted dword against `llvm-mc-19`, and executes Wave64 kernels directly on hardware (`2,621,440` lane checks, `0` mismatches).
-3. **Persistent Resizable-BAR Block Megakernel (`gpu/megakernel/build_and_bench.sh --prod-suite`):** Executes dependent multi-account blocks (`68–80 B/tx` BAR records) with per-account RAW/WAR/WAW Ticket-DAG scheduling, 4-deep `sol_invoke_signed_c` CPI continuation queues, atomic error rollback, and Wave32 32-bump SHA-256 / Edwards-25519 PDA search (`419,859 TPS` on `W1` Token+Fee+CPI; `111,299 TPS` / `5.34 GCU/s` on `48M`-CU `W2` AMM+PDA+CPI blocks with exact 576-account SHA-256 parity against Agave & Firedancer).
-4. **Bulk Quote Library (`gpu/aco_jit`, `libtrjitt_gpu_quote.{so,a}`):** Thousands of variations of one call per batch, CPIs and later instructions of the transaction included, as a C17 library that opens Vulkan at run time. The simulation engine uses it as Gear 3 (Surface C). `TRJITT_GPU_NEEDS_CPU` in a receipt means the device makes no claim about that call. On the RX 6750 XT it quotes a 7-CPI PumpSwap swap at `1.78 M/s` and a 2-CPI Whirlpool swap at `2.29 M/s`, host to host. What it covers, checks and rates on both GPUs: [docs/gpu-quote-library.md](docs/gpu-quote-library.md); on mainnet DeFi transactions: [docs/mainnet-defi-5venue.md](docs/mainnet-defi-5venue.md).
+1. **Batches of one program** (`gpu/build_and_bench.sh`): 65,536 to 262,144 executions at a time. The shader compiler's output was decoded and its wait counters checked (`9,977` instructions).
+2. **sBPF to `gfx1031` machine code** (`python3 gpu/run_direct_rdna2.py`): runs `trjitt-emit-direct-rdna2` (`Trjitt/Gpu/Rdna2Emit.lean`), compares every emitted word with `llvm-mc-19`, and executes the result (`2,621,440` lanes, no mismatch). Programs of v3 without loops.
+3. **Whole blocks** (`gpu/megakernel/build_and_bench.sh --prod-suite`): dependent transactions in one submission, with ordering by account, inner calls, rollback and the search for derived addresses. `419,859` transactions per second on token payments and `111,299` on swap blocks of 48 M compute units, with the same final accounts as Agave and Firedancer. It runs kernels written for these workloads, not arbitrary programs.
+4. **Bulk quotes** (`gpu/aco_jit`, `libtrjitt_gpu_quote.{so,a}`): Thousands of variations of one call per batch, CPIs and later instructions of the transaction included, as a C17 library that opens Vulkan at run time. The simulation engine uses it as Gear 3 (Surface C). `TRJITT_GPU_NEEDS_CPU` in a receipt means the device makes no claim about that call. On the RX 6750 XT it quotes a 7-CPI PumpSwap swap at `1.78 M/s` and a 2-CPI Whirlpool swap at `2.29 M/s`, host to host. What it covers, checks and rates on both GPUs: [docs/gpu-quote-library.md](docs/gpu-quote-library.md); on mainnet DeFi transactions: [docs/mainnet-defi-5venue.md](docs/mainnet-defi-5venue.md).
 
 ---
 
-## 3. Mechanized Proof Map (last complete audit, `f8577ce`: `458` Modules · `94,678` Decls · `64,369` Theorems)
+## 3. Map of the proofs
 
-`lake env .lake/build/bin/trjitt-check-env` (`Trjitt/EnvAudit.lean`) inspects every compiled `.olean` constant (including private helpers and generated match/equation lemmas) to enforce `Lean.collectAxioms ⊆ [propext, Classical.choice, Quot.sound]`, zero `sorryAx`, zero `Lean.ofReduceBool` (`bv_decide` / `native_decide`), zero `partial`/`forIn` barriers in public `*_sound`/`*_spec`/`*_e2e` statements, and zero unused propositional premises (`0` warnings). It also lists typeclasses nobody has instantiated: `26` markers at `f8577ce`, `21` of them for `VerifiedTarget` (see the [roadmap](#4-open-proof--systems-roadmap)). `scripts/check_no_sins.py` covers the newer files too: no `sorry`, `bv_decide`, `native_decide` or `ofReduceBool` in the `657` Lean files under `Trjitt/`.
+The last complete audit, at `f8577ce`, covered `458` modules, `94,678` declarations and `64,369` theorems. It found no axiom beyond Lean's three standard ones. What the audit checks is in the [README](README.md#the-audit).
 
-| Layer | Status | Key Modules & Mechanized Guarantees |
-| :--- | :---: | :--- |
-| **1. sBPF `v0..v3` Verifier, Loader, Semantics & `@[csimp]` Fast Decoders** | **100% Proved** | `Trjitt/ElfReloc.lean` with `ElfReloc{,Loader,Sbpf}Proofs.lean` (a theorem for each file the loader refuses; agreement with `solana-sbpf` itself is tested), `Trjitt/Sbpf.lean`, `Trjitt/SbpfSem.lean`, `Trjitt/LegacyRegistry.lean`, `Trjitt/DiscreteExtRegions.lean` — Agave-conformant `v0..v3` static verifier, single-load `@[csimp]` `readRawWord_eq_fast`, multi-region `extRegions` disjointness & subsumption, and `Sbpf.runFuel`. |
-| **2. 16-Byte `PackedIr`, `FastFrontend` & Zero-Malloc Passes** | **100% Proved** | `Trjitt/Ir/{PackedIr,PackedSem,FastFrontend,FusedPipeline,DomWindowHoist,DeadStoreAndCopyDce,SymbolicMacroRule,DirectEntries}.lean` — Universal `∀ prog` `OutcomeObsEq` soundness for `optimizePackedQuick` and `optimizePackedFusedFull` (4-table RPO walker, frame/window RCE, dominator hoisting, `chainWindowPass`, 2-sweep CSR sparse-worklist DCE, all 19 `MacroKind`s + `.fusedCmpBranch`, and `O(1)` bitset `noInteriorLeaders_eq_fast`). |
-| **3. `MachPlan`, Streamed `Plan ∘ Emit`, `ParallelEmit` & `SimdBatch`** | **100% Proved** | `Trjitt/Backend/{Reach,ReachProofs,MachPlan,TargetAdequacy,ParallelEmit,CodeSep,TargetCfgSim}.lean`, `Trjitt/SimdBatch.lean` — `@[csimp]` zero-malloc `Reach.mask_eq_fast`, `buildMachPlan_leadersWf`, `buildMachPlanWithWorkers_eq`, streamed `compileX64FusedWithWorkers` byte equivalence, `ParallelEmit.parallel_blocks`, and 4-lane SoA `SimdBatch` projection soundness. |
-| **4. ARMv8-A Images over `LNSym`** | **Whole programs, unoptimized; part of optimized** | `Trjitt/Backend/{Arm64WholeSim,Arm64ProgramSim,Arm64TxRun,Arm64Cold*}.lean` — `solana_tx_run_mem`: a covered program without `callx`, on a transaction with up to 2,048 accounts and the built-in syscalls, returns the interpreter's exit code, units, halt pc and result, and leaves its final bytes in the caller's memory. The check accepts `3,546 / 3,546` blocks of unoptimized SPL Token, `1,810 / 3,546` of `Quick` and `1,909 / 3,644` of `Full`. |
-| **5. x86-64 Images over `ZellicX86`** | **Whole programs, unoptimized and optimized** | `Trjitt/Backend/{X64WholeSim,X64ProgramSim,X64TxRun,X64LiftedRun,X64WindowWitness}.lean` — `lifted_universal_tx_run_mem`: every verified program of every sBPF version without the optimizer (image under 2 GiB / 3). `quick_solana_run_mem`, `full_solana_run_mem`: every optimized program `coverB` accepts; SPL Token passes for `Quick` (`3,546 / 3,546`) and for `Full` (`3,644 / 3,644`). Same conclusion as on ARM64, final bytes of every region and account included. Also 2-pass `rel8` relaxation. |
-| **6. Whole-ELF Bytecode Decompiler & Universal Token-2022 Specs** | **100% Proved** | `Trjitt/Decompile/{SymStep,SymPlan,AutoLift,HigherOrderCF,TlvAlgebra,StepIndexedCpi,TransferPaths,Token2022FullSpec,V3}.lean` — Tarjan SCC `AutoLift`, all-paths mainnet `spl_token.so` `Transfer` & `TransferChecked`, and universal `spl_token_2022.so` `TransferFeeConfig` (`∀ amt, rate ≤ 10,000 bps, cap`) & `54n + 37` inductive TLV loop theorems. |
-| **7. RDNA 2 GPU Reconvergence, Megakernel & Async ISA Proofs** | **Proved (Model + Direct DAGs)** | `Trjitt/Gpu/{SimtMasked,BlockMegakernel,Rdna2AsyncModel,Rdna2Certify,Rdna2Emit}.lean` & `Trjitt/Gpu/Rdna2/*` — `subgroupMin(pc)` SIMT reconvergence, Ticket-DAG `megakernel_eq_seq_consensus` & `drain`, async `vmcnt`/`lgkmcnt`/`vscnt` FIFO `waitcnt_clean_async_refines_sync`, and `compileSbpfToRdna2_sound`. |
-| **8. Pure-Kernel BitVec & Frame Tactic Suite** | **100% Proved** | `Trjitt/Tactics/{BvArith,BvFlags,FrameSpec,LnsymSim,ZellicX86Sim,StepWp}.lean` — `trjitt_bv_norm`, `trjitt_bv_arith`, `trjitt_bv_flags`, disjoint bit-field normalization, `ZoneMap` framing, and the `Arm64Wp` / `X64Wp` combinators. |
-| **9. `Lazy` Runtime** | **Components** | `Trjitt/Backend/X64Lazy*.lean` — `verify_sound`, block lowering and metering, `rel32` linking, `runtime_stage_offsets`, `scanRun_covers_all`, `runtime_run_contract`. No whole-program theorem. |
-| **10. 8-Lane AVX-512 Selection** | **Proved for the selected operations** | `Trjitt/Backend/{Simd8Select,Simd8SelectSound,Simd8MemCtrlProofs}.lean` — `native_run_sound`: every lane follows its own `Sbpf.runFuel` trace. Not the encoded bytes, and not `ffi/trjitt_simd8.c`. |
-| **11. Partial Evaluation & Static Analysis** | **100% Proved** | `Trjitt/Ir/{SlotSpec*,JoinExplore}.lean`, `Trjitt/Analysis/*` — residual programs, snapshot resume and contract summaries, with paths merged at join points (`run_good`, `joinState_sound`). The host must check that a call matches the template. |
-| **12. Split Execution on One Pool** | **Proved (Model)** | `Trjitt/Decompile/PoolFission{,Slice,Gpu,Witness}.lean` — `split_fission_batch_sound`, `concolic_split_execution_sound`: the three-phase executor equals sequential `execTx`. The C engine in `sim/` is tested against in-order execution, not proved. |
+| Part | State | Where, and what it says |
+| :--- | :--- | :--- |
+| 1. Loader, verifier, semantics | Proved; agreement with `solana-sbpf` tested | `Trjitt/Sbpf.lean`, `SbpfSem.lean`, `ElfReloc*.lean`, `LegacyRegistry.lean`, `DiscreteExtRegions.lean`. A theorem for each kind of file the loader refuses. |
+| 2. Optimizers | Proved for every program | `Trjitt/Ir/`. `optimizePackedQuick` and `optimizePackedFusedFull` keep the observable outcome; the in-place versions of all passes equal the plain ones. |
+| 3. Plan, block order, threads | Proved | `Trjitt/Backend/{MachPlan,BlockOrder,ParallelEmit,TargetCfgSim}.lean`. Any layout hint places every block once; parallel planning and batches give sequential bytes. |
+| 4. x86-64 images | Proved for whole programs, unoptimized, `Quick` and `Full` | `Trjitt/ExportsProved.lean` (`registries_export`, `image_x64`), `Trjitt/Backend/X64Inst.lean` (`X64Safe.target`), `X64TxRun.lean`. The compiler checks each optimized program and writes out what the proof does not cover. Of 388 mainnet programs it accepts all; no block is written out. |
+| 5. ARM64 images | Proved for whole programs, unoptimized, `Quick` and `Full` | `Trjitt/ExportsProved.lean` (`image_arm64`), `Trjitt/Backend/Arm64TargetCompile.lean` (`pipeline_adequate`), `Arm64TxRun.lean`. As on x86-64, `callx` included. SPL Token passes whole unoptimized and with `Quick` (`3,546 / 3,546`); with `Full` `3,474 / 3,644` blocks pass and the others are written out. |
+| 6. Decompiler, token programs | Proved | `Trjitt/Decompile/{AutoLift,HigherOrderCF,TlvAlgebra,TransferPaths,Token2022FullSpec}.lean`. All paths of SPL Token's `Transfer` and `TransferChecked`; Token-2022 transfers with fees on one account layout, and the extension scan on others. |
+| 7. RDNA 2 | Proved on models | `Trjitt/Gpu/`. Lanes that follow the smallest program counter; the block executor equals sequential execution; `compileSbpfToRdna2_sound` with asynchronous memory counters, for programs without loops. |
+| 8. `Lazy` | Parts proved | `Trjitt/Backend/X64Lazy*.lean`. Scan, lowering, linking, helper offsets, contract of the linked image. No theorem about whole programs. |
+| 9. 8-lane AVX-512 | Selection and encoding proved | `Trjitt/Backend/Simd8*.lean`, `Trjitt/Avx512{CodecSound,EmitSound}.lean`. No machine model of AVX-512, and nothing about `ffi/trjitt_simd8.c`. |
+| 10. Partial evaluation, static analysis | Proved | `Trjitt/Ir/SlotSpec*.lean`, `JoinExplore.lean`, `Trjitt/Analysis/`. The host has to check that a call matches the template. |
+| 11. Split execution | Proved as a model | `Trjitt/Decompile/PoolFission*.lean`, `Trjitt/PoolFissionClmm.lean`. The C engine in `sim/` is tested. |
+| 12. Kept paths | Every kept path is proved | `Trjitt/Decompile/FissionTape*.lean` (`certifyFissionTape_sound`), `TapeKept.lean` (`kept_sound`). Through calls between programs, derived addresses, hashes, return data. Not covered: the comparison of forms, the runtime's checks around programs, the native code a store makes of a path. |
+| 13. Merged graphs | Check proved; not in use | `Trjitt/Decompile/Kind*.lean` (`certifyKind_sound`). Loops, joins and system calls. No calls between programs, and no lowering yet. |
+| 14. Tactics | | `Trjitt/Tactics/`. Fixed-width arithmetic, flags, memory framing and symbolic steps, without `bv_decide`. |
 
-A block count is a native evaluation of a check that is proved sound. A program is covered only when all its blocks are.
+A count of blocks is a native evaluation of a check that is proved sound, not a kernel theorem.
 
 ---
 
-## 4. Open Proof & Systems Roadmap
+## 4. Open work
 
-1. **`VerifiedTarget` instances.** x86-64 has one, `X64Safe.target`, without premises, and the C library calls its compiler. ARM64 has the same statement for every output of the two pipelines (`pipeline_adequate`), and no instance for arbitrary programs of the intermediate form. `Trjitt/Backend/X64ContractGaps.lean` shows why each clause of the contract is there.
-2. **x86-64.**
-   - A theorem that `coverB` accepts what the optimizers write. Today the compiler evaluates it for each program and writes out the memory operations of the blocks it rejects.
-   - Machine-level loop superblocks on AArch64, and on x86-64 those behind window guards or of two blocks. Programs with manual frame bumps (v1, v2).
-3. **ARM64.**
-   - Window guards and the resolver loop over the account table. All missing `Full` blocks have them.
-   - Transaction theorems for programs with `callx`.
-4. **`Lazy`, `Compact` and 8-lane code, end to end**, against `ZellicX86` and a machine model of AVX-512 (none exists here). ARM64 has no `Lazy` or `Compact` code generator.
-5. **The C, Rust and GLSL around the generated code** is trusted and tested: W^X pages, threads, syscall trampolines, `sim/`, the adapters, the GPU shaders and drivers.
-6. **Speed inside Agave.** An outside comparison found the space between `trjitt` and a faster engine ([below](#5-contributors-external-benchmarks--acknowledgments)). The adapters now answer memory syscalls in the library, enter native code directly, and tell a host how much of stack and heap to clear. [docs/running-block-race.md](docs/running-block-race.md) has the measurements and how to repeat them.
-7. **Full-Validator Integration ([`emberian/emberdancer`](https://github.com/emberian/emberdancer)):**
-   - Done: 200 consecutive mainnet slots with `200 / 200` signed bank hashes in `2.75 s` on 8 tiles, `4.0×` upstream Firedancer on the same tiles, kept paths included. It has not voted on mainnet.
-   - Non-blocking background promotion is in the library (`TRJITT_HOST_FLAG_TIERED`, `TRJITT_HOST_FLAG_ASYNC`). Open: zero-copy cross-CPI account descriptors, and hybrid CPU + GPU (`BLAKE3 → LtHash`, batch `Ed25519`, and pre-decoded multi-ELF GPU sBPF Megakernel) block execution.
+1. **x86-64: delete the check.** A theorem that `coverB` accepts whatever the planner produces would make it, and the writing out of blocks, unnecessary. It takes about as long as planning and emission do.
+2. **ARM64: the rest of `Full`.** 170 of SPL Token's 3,644 blocks: 115 hand a checked window to the next block, 43 hold a paired load behind a window check, 12 replay a slice in a native copy. Unrolled loops are not covered either. And there is no `VerifiedTarget` instance for arbitrary programs of the intermediate form, only the statement for every output of the pipelines.
+3. **`Lazy`, `Compact` and 8-lane code, end to end.** The last needs a machine model of AVX-512. ARM64 has no generator for `Lazy` or `Compact`.
+4. **Specialization on real DeFi traffic.** Kept paths that hold for any wallet, by recomputing derived addresses instead of fixing them, and for messages with address lookup tables. Merged graphs across calls between programs, and lowered to code. Slot sysvars and derived addresses in partial evaluation. How the methods relate: [README](README.md#specializing-defi-four-methods-and-how-they-fit-together).
+5. **Speed.** Fang is still faster inside programs ([below](#5-contributors-external-benchmarks--acknowledgments)). Inside Agave, much of the clock is the host's work around inner calls.
+6. **C, Rust and GLSL** around the generated code are trusted and tested, not proved.
+7. **[emberdancer](https://github.com/emberian/emberdancer).** It replays 200 consecutive mainnet slots in `2.35 s` on 8 tiles with `200 / 200` signed bank hashes, `4.7×` as fast as upstream on the same tiles. It has not voted on mainnet. Open there: passing account descriptors through inner calls without copying, and GPU help for hashing and signatures.
 
 ---
 
@@ -199,7 +232,7 @@ Pinned revisions and licenses are in [`NOTICE`](NOTICE).
   | Agave `4.5.1` (`solana-sbpf 0.27.0`) | `6,655 ms` | `1.00×` | `4,470 ms` | `1.00×` |
   | Agave with `solana-sbpf 0.32.0` | `5,586 ms` | `1.20×` | `3,469 ms` | `1.30×` |
   | `lean-svm-jit` | `5,369 ms` | `1.24×` | `3,321 ms` | `1.34×` |
-  | **`trjitt full`** | **`4,768 ms`** | **`1.39×`** | **`2,729 ms`** | **`1.65×`** |
+  | `trjitt full` | `4,768 ms` | `1.39×` | `2,729 ms` | `1.65×` |
   | Fang, compiler only | `3,912 ms` | `1.69×` | `1,962 ms` | `2.26×` |
   | Fang | `1,512 ms` | `4.38×` | `868 ms` | `5.20×` |
 
@@ -217,7 +250,17 @@ Pinned revisions and licenses are in [`NOTICE`](NOTICE).
   | emberdancer | `1,813 ms` | `4.16×` | `1,382 ms` | `3.79×` |
   | Fang | `1,626 ms` | `4.61×` | `978 ms` | `5.36×` |
 
-  Fang is still the fastest, by `1.10×` over emberdancer where the first race had `1.29×`. Kept paths change nothing on these blocks. [All rows, intervals, limits and how to repeat it](docs/running-block-race.md#results-on-the-blocks-of-the-race).
+  In that series Fang was `1.10×` as fast as emberdancer, where the first race had `1.29×`. Kept paths change nothing on these blocks.
+
+  **Later the same day, with a [learned block order](docs/block-order.md)** (`trjitt` `9978fbf`, emberdancer `96eff5e`), a series of its own, 10 rounds. The race lets emberdancer replay the window once before the clock starts; Agave and Fang do not get that, so both cases are here:
+
+  | Engine | Transactions | vs. Fang | Inside programs |
+  | :--- | ---: | :---: | ---: |
+  | Fang, as raced | `1,706 ms` | `1.00×` | `1,030 ms` |
+  | emberdancer, window replayed once before | `1,651 ms` | `1.02×` | `1,223 ms` |
+  | emberdancer, first replay of the window | `1,760 ms` | `0.96×` | `1,290 ms` |
+
+  With the warm-up the two are level. Without it Fang is `1.04×` as fast and won every round. Inside programs Fang is `1.19×` as fast as emberdancer with its warm-up; emberdancer makes that up at the signatures and in the work around programs. [All rows, intervals, limits and how to repeat it](docs/running-block-race.md#results-on-the-blocks-of-the-race).
 
   **Fang's machine code has a proof since 22 December 2026**, of another kind than `trjitt`'s. A [checker](https://github.com/BastianMIllan/rattlesnake/tree/main/fang) written and proved in [Rattle](https://github.com/anthropics/rattle) reads the x86-64 code of each program next to its bytecode before it may run. By its author's count it accepted all 622 programs in 208 blocks for which Fang writes code. The raced engine is older than the checker. We ran the newer one with the checker and without, and found no difference in speed. What each proof covers:
 

@@ -2,59 +2,61 @@
 
 merry christmas to toly! `٩(◕‿◕)۶`
 
-> *Three tragedies plague "verified" VM & JIT projects:*
-> 1. **Per-program translation-validation crutches & disconnected proof islands** (`validateProg prog = true → ...` or shadow specifications detached from the deployed runtime) that pay a runtime checker tax on every compile, break on real mainnet CFG/realloc shapes, or leave vacuous hypotheses uninstantiated;
-> 2. **Self-authored toy target ISAs & inverted callee mocks** where the same author writes `encode` and `step` — grading their own encoder homework while eliding W^X page permissions, ARMv8 non-coherent instruction caches, canonical LA48 virtual-address limits, Intel SDM undefined-flag nondeterminism, RDNA 2 asynchronous `vmcnt`/`lgkmcnt` queues, and real `spl_token_2022.so` bytecode semantics; and
-> 3. **Naive functional compiler representations** (`Array (Option Insn)`, boxed `MProd` loop accumulators, materialized per-block heap arrays spilling out of L3 cache, and single-threaded emission) that make verified compilers orders of magnitude slower and heavier than systems compilers.
+`trjitt` is an optimizing compiler and runtime for sBPF, the bytecode of Solana programs, versions 0 to 3. It is written in Lean 4 and generates code for x86-64 and ARMv8-A. Theorems about the bytes it writes, run on published machine models that we did not write, say that a compiled program returns what the reference interpreter returns: exit code, compute units, halt position, result and final memory.
 
-**`trjitt`** is a Lean `4.37.0-rc2` verified Solana sBPF (`v0..v3`) optimizing compiler, multi-mode native JIT runtime, proof-producing bytecode decompiler, and **RDNA 2 (`gfx1031`) GPU execution stack** targeting **`x86-64`** (AMD Zen 5 / Linux), **`ARMv8-A`** (Apple Silicon / Linux), and **AMD RDNA 2 GPUs** (Vulkan Wave32/Wave64 + direct `sBPF → gfx1031` machine code). The bulk quote library also runs on NVIDIA.
+It ships as one shared library (`libleansvm_jit.{so,dylib}`) with a C interface, for Agave (`solana-sbpf`, `LiteSVM`), Firedancer (`flamenco`) and other C or Rust hosts. Around the compiler there are a transaction simulator, an engine for transactions that contend on one account, a proof-producing decompiler, and code for AMD and NVIDIA GPUs.
 
-Across **`458` compiled `Trjitt` modules (`94,678` declarations, `64,369` theorems, `25,658` safe definitions, at `f8577ce`)** audited end-to-end by `lake exe trjitt-check-env`, every theorem depends strictly on Lean's three standard axioms (`[propext, Classical.choice, Quot.sound]`) — with **`0 sorry`**, **`0` custom axioms**, **`0` `bv_decide` / `native_decide` / `Lean.ofReduceBool`**, **`0` unused-premise warnings**, and **`0` runtime translation validators** on the CPU compiler path — anchored against unmodified external ISA specifications (**`leanprover/LNSym`** for ARMv8-A, **`ZellicX86.Spec`** for x86-64, and XML-derived **`Obend.Hardware.Gpu.Rdna2`** for AMD `gfx1031`).
+What stands behind each part:
 
-It ships as a single drop-in shared library (`libleansvm_jit.{so,dylib}`) and CLI (`trjitt`) that plugs directly into **Agave** (`solana-sbpf` / `solana-program-runtime` / `LiteSVM`), **Firedancer** (`flamenco` `fd_vm_exec_notrace` / `libfd_exec_sol_compat.so`), and standalone C/Rust hosts (`include/lean_svm_jit.h`, `include/trjitt_host.h`).
+| Proved in Lean, about the functions that ship | Compared with a reference by testing | Trusted |
+| :--- | :--- | :--- |
+| Loader, verifier and lifting of sBPF v0 to v3 | The C runtime: pages, threads, system calls, region tables | Lean's kernel, and its compiler to C |
+| Both optimizer pipelines, `Quick` and `Full`, for every program | `Lazy`, `Compact` and `Tiered` as wholes | The two machine models, and the hardware |
+| x86-64 and ARMv8-A code of whole programs | The simulation engine and the fission engine in C | The host around the library |
+| The checker that every kept transaction path has to pass | GPU quotes, the Rust adapters | GPU drivers and shader compilers |
 
-- **Drop-in validator & block-producer integration brief:** [docs/drop-in-performance-multiplier.md](docs/drop-in-performance-multiplier.md)
-- **Integration guide, C-ABI reference, and open proof roadmap:** [EXTERNAL_COLLABORATORS.md](EXTERNAL_COLLABORATORS.md)
-- **Mainnet DeFi, simulation and analysis:**
-  - [Five DeFi Venues of Slot `482,653,434`: Execution, Simulation and GPU Quotes](docs/mainnet-defi-5venue.md)
-  - [Provider Simulation Engine: `simulateTransaction`, Bundles, Batched Quotes](docs/provider-simulation-engine.md)
-  - [`libtrjitt_gpu_quote`: Bulk Quotes on a Vulkan GPU (AMD & NVIDIA)](docs/gpu-quote-library.md)
-  - [Split Execution of Transactions That Contend on One Pool](docs/symbolic-pool-fission.md)
-  - [Per-Slot Partial Evaluation](docs/per-slot-partial-evaluation.md) and [Static Contract Analysis](docs/static-contract-analysis.md)
-  - [Zero-Stall Background Tiering](docs/zero-stall-tiering.md) and the [Native 8-Lane AVX-512 JIT](docs/avx512-native-simd8-jit.md)
-- **Detailed benchmark & design reports:**
-  - [Full-Validator Mainnet Block Replay (Agave, Firedancer Alpenglow Bank-Hash & RDNA 2)](docs/mainnet-full-validator-bench.md)
-  - [Block-Producer Execution (`1T`/`8T` Agave & Firedancer) & 27-Slot Streaming Mainnet Chain](docs/validator-prod-bench.md)
-  - [Single-Core Mainnet Slot `482,653,434` VM Isolation & Hardware PMU Counters](docs/mainnet-block-bench.md)
-  - [x86-64 Compact Eager & On-the-Fly Lazy Native Code Memory](docs/native-memory.md)
-  - [RDNA 2 All-On-GPU Persistent Ticket-DAG / CPI / Wave32-PDA Block Megakernel](docs/rdna2-block-megakernel.md)
-  - [RDNA 2 Minimum-PC SIMT Reconvergence & Direct `sBPF → gfx1031` Compilation](docs/rdna2-gpu-bench.md)
+The proofs use Lean's three standard axioms and nothing else. There is no `sorry`, no axiom of ours, and no `native_decide` or `bv_decide`. [Proofs and their limits](#proofs-and-their-limits) has the audit and the list of what is open.
+
+`trjitt` is research software. It has replayed mainnet blocks to their signed bank hashes, and it has not voted on mainnet.
+
+**Where to go from here**
+
+- To integrate it: [EXTERNAL_COLLABORATORS.md](EXTERNAL_COLLABORATORS.md) (C interface, adapters, proof map) and [docs/drop-in-performance-multiplier.md](docs/drop-in-performance-multiplier.md) (which preset for which host).
+- To measure it: [docs/running-block-race.md](docs/running-block-race.md).
+- The paper: [`docs/paper/`](docs/paper/).
+- DeFi, simulation and analysis: [five venues of slot 482,653,434](docs/mainnet-defi-5venue.md), [simulation engine](docs/provider-simulation-engine.md), [contention on one pool and kept paths](docs/symbolic-pool-fission.md), [per-slot partial evaluation](docs/per-slot-partial-evaluation.md), [static analysis](docs/static-contract-analysis.md), [decompiler](docs/decompile.md), [GPU quotes](docs/gpu-quote-library.md).
+- The compiler: [speed of the compiler](docs/compiler-performance.md), [order of the blocks](docs/block-order.md), [code size](docs/native-memory.md), [tiering](docs/zero-stall-tiering.md), [8-lane AVX-512](docs/avx512-native-simd8-jit.md).
+- Benchmark reports: [whole blocks in Agave and Firedancer](docs/mainnet-full-validator-bench.md), [block production and 27 slots in a row](docs/validator-prod-bench.md), [one slot, VM only](docs/mainnet-block-bench.md), [GPU block megakernel](docs/rdna2-block-megakernel.md), [GPU batches and direct `gfx1031` code](docs/rdna2-gpu-bench.md).
 
 ---
 
-## Headline Results at a Glance
+## Whole programs, proved on models of x86-64 and ARMv8-A
 
-### 1. Whole Compiled Programs, Proved on the x86-64 and ARMv8-A Models
+These theorems are about the bytes the production emitters write, run from the C call to the return on Zellic's x86-64 model and on LNSym's ARMv8-A model. If the reference interpreter halts, the native image returns with the same exit code, remaining compute units, halt position and result. The one exception is a guest that ran out of the model's step bound first.
 
-These theorems are about the bytes the production emitters write, run from the C call to the return under `ZellicX86` and `LNSym`. If the reference interpreter halts, the native image returns with the same exit code, remaining compute units, halt pc and result; the one exception is a guest that ran out of the model's step bound first.
+- **Every image the C interface returns for `Quick` and `Full`.** [`registries_export`](Trjitt/ExportsProved.lean) says that a compile call answers with an image of `compileFor`, the compiler of each target theorem, for any number of threads and any [layout hint](docs/block-order.md). `image_x64` and `image_arm64` say what running such an image does. They hold for every text the verifier accepts, of every sBPF version, and no coverage check is among their premises. What is left to assume: a text of fewer than 2^23 slots (64 MiB), an image under 2 GiB / 3 (on ARM64: one whose branches reach, which any image under 1 MiB does), a call depth of at least one, no stack frame gaps, and a host that keeps the contract.
+- **Transactions, with Solana's system calls.** `solana_tx_run_mem` ([x86-64](Trjitt/Backend/X64TxRun.lean), [ARM64](Trjitt/Backend/Arm64TxRun.lean)) starts from read-only data, stack, heap and an input buffer with contents, plus up to 2,048 mapped accounts, each read-only, writable or copy-on-write. It covers the built-in memory, log, SHA-256, return-data, sysvar and derived-address calls. Calls into other programs are not among them.
+- **Final memory.** After `ok`, the `_mem` theorems also say what the C caller finds in memory: the guest's final bytes in every region and every mapped account. An account that a store made private is read through the pointer the table holds after the run.
+- **Every unoptimized program.** [`lifted_universal_tx_run_mem`](Trjitt/Backend/X64LiftedRun.lean) evaluates no check at all, for every version and every entry the verifier accepts. v1 and v2 programs may move `r10` out of the stack and make system calls there. Short loops that the x86-64 emitter unrolls are included ([`spin_loop_run`](Trjitt/Backend/X64LoopSuperblockWitness.lean)).
+- **Nothing left to assume, for a small program.** [`windowed_run`](Trjitt/Backend/X64WindowWitness.lean) takes a seven-slot program and proves its image right for every meter and every register value; the kernel evaluates the compiler. [`pair_run`](Trjitt/Backend/X64PairWitness.lean) follows an optimized program that stores two words into a copy-on-write account, up to the caller who finds them there.
 
-- **Transactions, with Solana's syscalls.** `solana_tx_run_mem` ([x86-64](Trjitt/Backend/X64TxRun.lean), [ARM64](Trjitt/Backend/Arm64TxRun.lean)) starts from read-only data, stack, heap and an input buffer with contents, plus up to 2,048 mapped accounts, each read-only, writable or copy-on-write. It covers the built-in memory, log, SHA-256, return-data, sysvar and derived-address syscalls. CPI is not among them.
-- **Every verified program, unoptimized, on x86-64.** [`lifted_universal_run` and `lifted_universal_tx_run_mem`](Trjitt/Backend/X64LiftedRun.lean) need no block-by-block check. They hold for every sBPF version and every entry the verifier accepts, and ask only for an image under 2 GiB / 3. v1 and v2 programs may move `r10` out of the stack and make syscalls there. A program entered at the second slot of an `lddw` halts right behind the prologue ([`X64EmptyEntry`](Trjitt/Backend/X64EmptyEntry.lean)). Short loops that the emitter unrolls are included: [`spin_loop_run`](Trjitt/Backend/X64LoopSuperblockWitness.lean) runs one for every nonzero counter and every meter from 0 up.
-- **Every image the C interface returns.** [`registries_export`](Trjitt/ExportsProved.lean) says that a compile call answers with an image of `compileFor`, the compiler of each target theorem, for both pipelines and any number of threads. `image_x64` and `image_arm64` say what running such an image does: back behind the call after some number of steps, with the interpreter's exit code, compute units, halt pc and result. They hold for every text the verifier accepts, of every sBPF version, `Quick` or `Full`, without a coverage check among the premises. What is left to assume is an image under 2 GiB / 3 (on ARM64: one whose branches reach, which any image under 1 MiB does), a call depth of at least one, no stack frame gaps, and a host that keeps the contract.
-- **How that is reached.** The simulation covers most of what the optimizers write and not all. The compiler checks each block (`coverB` on x86-64, `fastB` on ARM64). A program that passes is compiled as it is. In any other, the memory operations of the rejected blocks are written out as plain checked accesses, which leaves the rest of the program optimized, and the check runs again. A proof carries the simulation back to the optimized program ([`X64Inst`](Trjitt/Backend/X64Inst.lean), [`Arm64TargetCompile`](Trjitt/Backend/Arm64TargetCompile.lean)). Of `388` distinct mainnet programs, the x86-64 check accepts all, under `Quick` and `Full`. The check takes about as long as planning and emission do.
-- **Transactions through the check.** `quick_solana_run_mem` and `full_solana_run_mem` add the final memory, for programs the check accepts as they are. On ARM64 the theorems of the same names ([`Arm64TxRun`](Trjitt/Backend/Arm64TxRun.lean)) take `arm64CoverB` and `stepperB`; programs with `callx` are included. Blocks of mainnet's SPL Token accepted today:
+### There is still a check at compile time
+
+The simulation proof covers most of what the optimizers write and not all of it. So the compiler evaluates a proved check on each block of an optimized program (`coverB` on x86-64, `fastB` on ARM64). A program that passes is compiled as it is. In any other, the memory operations of the rejected blocks are written out as plain checked accesses, the rest stays optimized, and the check runs again. A proof carries the simulation back to the optimized program ([`X64Inst`](Trjitt/Backend/X64Inst.lean), [`Arm64TargetCompile`](Trjitt/Backend/Arm64TargetCompile.lean)). That is why the theorems above need no premise about coverage, and it has a price: the check takes about as long as planning and emission do.
+
+On x86-64 the check accepts all of `388` distinct mainnet programs, under `Quick` and `Full`, and no block is written out. The next step there is a theorem that it always accepts, and then to delete it. Blocks of mainnet's SPL Token accepted today:
 
 | Compiled as | x86-64 | ARM64 |
 | :--- | :---: | :---: |
-| Unoptimized | **`3,546 / 3,546`** | **`3,546 / 3,546`** |
-| `Quick` (`optimizePackedQuick`) | **`3,546 / 3,546`** | **`3,546 / 3,546`** |
-| `Full` (`optimizePackedFusedFull`) | **`3,644 / 3,644`** | `3,474 / 3,644` |
+| Unoptimized | `3,546 / 3,546` | `3,546 / 3,546` |
+| `Quick` (`optimizePackedQuick`) | `3,546 / 3,546` | `3,546 / 3,546` |
+| `Full` (`optimizePackedFusedFull`) | `3,644 / 3,644` | `3,474 / 3,644` |
 
-  The check is all or nothing for a program. On x86-64 SPL Token passes it in all three rows, so `quick_solana_run_mem` and `full_solana_run_mem` apply to its optimized images. On ARM64 it passes unoptimized and through `Quick`, not yet through `Full`. The counts are native evaluations of a check that is proved sound. They are not themselves kernel theorems.
-- **Nothing left to assume, for a small program.** [`windowed_run`](Trjitt/Backend/X64WindowWitness.lean) takes a seven-slot program whose blocks share a window check, and proves the image right for every meter and every register value. The kernel evaluates the compiler and the check.
-- **Final memory.** After `ok`, the `_mem` theorems also say what the C caller finds in memory: the guest's final bytes in every region and every mapped account. An account that a store made private is read through the pointer the table holds after the run. On x86-64 every transaction theorem says this. [`pair_run`](Trjitt/Backend/X64PairWitness.lean) is a concrete run: a fully optimized program stores two words into a copy-on-write account, and the caller finds them there.
+These counts are native evaluations of a check that is proved sound. They are not themselves kernel theorems. For a program that passes whole, `quick_solana_run_mem` and `full_solana_run_mem` add the transaction and its final memory to the statement; programs with `callx` are included on both targets.
 
-**What the proofs caught.** Each of these was a real defect in shipped code generation, found while working on these proofs, and fixed with a regression test or theorem:
+### What the proofs caught
+
+Each of these was a real defect in shipped code generation. It was found while working on these proofs, and fixed with a regression test or theorem.
 
 | Defect | Target | Fix |
 | :--- | :--- | :---: |
@@ -68,219 +70,204 @@ These theorems are about the bytes the production emitters write, run from the C
 | A call into the second slot of an `lddw` cut its block in half: `executionOverrun` for a program that returns `ok` | both | `9600b15`, `9222cee` |
 | Unchecked `r10` accesses could leave the guest stack in v1/v2 programs that move `r10` themselves | both | `e2fef64` |
 
-### 2. Plugged Into Real Block Producers (Agave `solana-program-runtime 4.3.2` & Firedancer `flamenco` `c1c84d9`)
+---
 
-- **17 / 17 Real Mainnet Blocks Replay to Exact Consensus Bank Hashes ([docs/mainnet-full-validator-bench.md](docs/mainnet-full-validator-bench.md)):**
-  - Replaying captured Solana mainnet slot `482,653,434` (`557` signed txs, `30.75M` charged CU, `2,960` VM calls, `872` inner CPIs) and 16 consecutive mainnet slots `482,658,242..482,658,257` (`9,234` signed txs, `250.14M` charged CU, `29,988` VM calls) with real Alpenglow certificate verification:
-    - All four `trjitt` modes (`Quick`, `Compact`, `Lazy`, `Full`) match **all 17 mainnet footer bank hashes** and produce **byte-identical serialized `BlockEffects`** to Firedancer's C interpreter, match Stock Agave JIT on every slot's transaction & account state digest (`1T` and `8T`), and agree **9,791 / 9,791** across Agave and Firedancer on transaction status and exact CU charge.
-    - On warm full-block execution of mainnet slot `482,653,434` (`4.000 GHz` Zen 5): **`trjitt full` cuts Agave block execution from `124.66 ms → 67.91 ms` (`1.84×`)**, **`trjitt lazy` runs in `82.09 ms` (`1.52×`) using `9.38 MB` of active code vs. Agave's `236.49 MB` (`25.2×` smaller)**, and **`trjitt quick` cuts Firedancer's in-block VM time from `100.00 ms → 38.36 ms` (`2.61×`, cutting full `fd_solfuzz_block_ctx_exec` runtime `155.85 ms → 93.79 ms`, `1.66×`)**.
-- **Up to `3.36×` (`1T`) / `2.56×` (`8T`) Higher Block-Producer TPS on Full `48M`-CU Blocks ([docs/validator-prod-bench.md](docs/validator-prod-bench.md)):**
-  - Across `20 × 1,000` mainnet-density `48,000` CU/tx DeFi swap + PDA + Token-2022 `TransferFeeConfig` CPI blocks (`959.2M` CU, 100% identical 576-account state SHA-256 and per-tx CU sequence SHA-256 across all 216 CPU streams and the RX 6750 XT GPU):
-    - **`8` Workers:** **Firedancer + `trjitt quick` reaches `177,493 TPS` (`6.07 ms` block `p50` — `2.56×` Stock Firedancer's `69,279 TPS`)**; **Agave `TransactionBatchProcessor` + `trjitt full` reaches `153,937 TPS` (`6.29 ms` block `p50` — `1.94×` Stock Agave's `79,148 TPS`)**.
-    - **`1` Worker (`4.000 GHz` Zen 5):** **Firedancer + `trjitt quick` reaches `48,950 TPS` (`3.36×` Stock Firedancer's `14,558 TPS`)**; **Agave + `trjitt full` reaches `32,675 TPS` (`2.06×` Stock Agave's `15,872 TPS`)**.
-- **Zero Missed `400 ms` Slots & `2.14×` Lower Retained Memory Across 27 Consecutive Mainnet Slots (`369` Contracts):**
-  - On `slots 482,658,242..482,658,268` (`16,539` txs, `55,841` VM runs, `474.93M` VM CU, `105` cold contracts in Slot 1 + `264` arriving live across Slots 2..27):
-    - **`TrjittLazy` (`1T` Zen 5):** **`0 / 27` slots `≥ 400 ms`** (Cold Slot 1 = **`348.7 ms`** vs. Stock Agave's `434.6 ms`; warm median **`62.5 ms`** vs. Agave's `77.3 ms`), **`40.51 MB`** active code (vs. Agave `750.0 MB`, `LeanJit` `356.1 MB`, `LeanLazy` `46.7 MB`), and **`617.7 MiB` retained process RSS** (`2.14×` lower than Stock Agave's `1,323.0 MiB` and `103 MiB` below `LeanLazy`'s `720.4 MiB`).
-    - **`TrjittCompact` (`16T` auto-threaded):** **`0 / 27` slots `≥ 400 ms`** (`332.7 ms` Cold Slot 1, `297.2 MB` code).
-    - **Cold `BPFLoaderUpgradeable::Upgrade` Deploy + First Signed Tx (`LiteSVM 0.18.3`):** On `jupiter_v6.so` (`2.89 MB` v3), **`trjitt-lazy` finishes deploy + verify + JIT + first signed tx commit in `6.50 ms` (`1.63%` of `400 ms` slot — `1.54×` faster than Stock Agave's `9.99 ms`, emitting `8,341 B` vs. `6.66 MB` = `799×` less code)**.
+## How fast it is
 
-### 3. Pure VM Isolation on Mainnet Slot `482,653,434` (`106` ELFs, `2,960` Calls, `30.66M` CU)
+Every ratio names its baseline. Where another engine is faster, it is in the table.
 
-- **Fastest Warm Execution, Fewest Instructions, Fewest Branch Misses, and Smallest Eager & Lazy Code ([docs/mainnet-block-bench.md](docs/mainnet-block-bench.md), [docs/native-memory.md](docs/native-memory.md)):**
-  - **`trjitt quick`:** **`282.8M` retired instructions** (`9.22 insn/CU`, `285.6k` branch misses) — **`3.16×` fewer instructions than Stock Agave JIT (`894.3M`)**, **`2.41×` fewer than Firedancer C (`682.6M`)**, and **`14%` fewer than `lean-svm-jit` (`329.1M`)**, delivering **`2.04×` Agave JIT**, **`2.37×` Firedancer C**, and **`1.17×–1.20×` `lean-svm-jit`** throughput on isolated `4.000 GHz` Zen 5 (and dropping to **`28.90 ms`** warm on i9-12900 after XMM window/spill caching).
-  - **Smallest Native Code Memory (Both Eager & Lazy):**
-    - **`trjitt lazy` (`LEAN_SVM_MODE_ON_THE_FLY`):** **`0 B` upfront · `8.30–9.36 MB` active code** (`38.59 ms` warm, **`28.5 ms`** 16-thread preparation) — beating **`lean-svm-jit lazy` (`10.77 MB`)** and **`Agave JIT` (`235.81 MB`, `25×` larger)**.
-    - **`trjitt compact` (`LEAN_SVM_MODE_COMPACT`):** **`92.99 MB` upfront across all 106 ELFs** (`jupiter_v6.so` = **`2.68 MB`**; **`274.6–336.1 ms`** 16-thread batch compile) — beating **`lean-svm-jit eager` (`110.99 MB`)** and **`Agave JIT` (`235.81 MB`)**.
+### Inside Agave and Firedancer
 
-### 4. RDNA 2 GPU Execution (`AMD Radeon RX 6750 XT`, `gfx1031`, 40 CUs / 2,560 Stream Processors)
+- **Consensus.** 17 mainnet blocks (slot `482,653,434` and slots `482,658,242..482,658,257`) replay to their bank hashes in Firedancer with all four x86-64 presets. The serialized block effects equal those of Firedancer's interpreter byte for byte, and `9,791 / 9,791` transactions agree with Agave on status and compute units. [Report](docs/mainnet-full-validator-bench.md).
+- **One warm block** (slot `482,653,434`, 557 transactions, one Zen 5 core at `4.000 GHz`). In Agave execution goes from `124.66 ms` to `67.91 ms` with `full` (`1.84×`), or to `82.09 ms` with `lazy`, which holds `9.38 MB` of code where Agave holds `236.49 MB`. In Firedancer `quick` takes the time in the VM from `100.00 ms` to `38.36 ms` (`2.61×`) and the block from `155.85 ms` to `93.79 ms` (`1.66×`).
+- **Block production** (20 synthetic blocks of 48 M compute units, 1,000 transactions each that do not conflict). On 8 workers Firedancer goes from `69,279` to `177,493` transactions per second with `quick` (`2.56×`), Agave from `79,148` to `153,937` with `full` (`1.94×`). [Report](docs/validator-prod-bench.md).
+- **27 mainnet slots in a row, compiling on arrival**, one core. With `lazy` no slot takes 400 ms, and the process holds `617.7 MiB` against Agave's `1,323.0 MiB`. The lowest total in that run belongs to `lean-svm-jit`'s lazy mode (`1,339 ms`, against `2,219 ms` for `trjitt lazy` and `2,664 ms` for Agave). The eager presets compile too slowly to be used cold on one core.
+- **Deploying a program and running it once** (`jupiter_v6.so`, 2.89 MB, LiteSVM `0.18.3`): `6.50 ms` with `lazy`, `9.99 ms` in stock Agave.
 
-- **All-On-GPU Persistent Resizable-BAR Block Megakernel ([docs/rdna2-block-megakernel.md](docs/rdna2-block-megakernel.md)):**
-  - **`1,024`-tx single block (Ticket-DAG contention + 4-deep `Router → spl_token.so` CPI + Wave32 32-bump Edwards-25519 PDA):** **`2.61 ms` (`391,741 tx/s`)**; **`4,096`-tx dense block:** **`8.86 ms` (`462,540 tx/s`)**; **`32 × 1,024`-tx multi-block catch-up:** **`90.19 ms` (`354.81 blocks/s` — `> 140×` Solana's 2.5 blocks/s live rate)**.
-  - **Validator-Aligned 20-Block Producer Streams (`0 / 20,000` mismatches, exact 576-account SHA-256 parity with Agave & Firedancer):**
-    - **`W1` (`20 × 1,000` Token + `100 bps` Fee + 2-Hop CPI):** **`2.34 ms` median block = `419,859 TPS`** (full PCIe DMA) / **`409,776 TPS`** (BAR), `1.26 MiB` VRAM.
-    - **`W2` (`20 × 1,000` full `48M`-CU AMM + Wave32 Edwards-25519 PDA + Fee CPI = `959.2M` CU):** **`8.05 ms` standalone `48M`-CU block** (`8.41 ms` stream median = **`111,299 TPS` · `5.34 GCU/s` · `111.3 blocks/s`**), `1.36 MiB` VRAM.
-    - **Cold `2.89 MB` BAR Program Install + First 1,000-Tx Block:** **`1.20 ms` install + `4.65 ms` block = `5.85 ms` (`1.46%` of `400 ms` slot)**.
-- **262,144-Lane Batch SIMT & Direct Lean `sBPF → gfx1031` Machine Code ([docs/rdna2-gpu-bench.md](docs/rdna2-gpu-bench.md)):**
-  - `lean_proof_market.so` AOT @ `262,144` lanes: **`91.48 µs` (`2.87B` calls/s, `160 GCU/s`, `481×` CPU)**; `Fee`: **`93.68 µs` (`290.2 GCU/s`, `698×` CPU)**; `Helper`: **`5.44 µs` @ 65k (`12.05B` calls/s)**.
-  - Direct Lean `trjitt-emit-direct-rdna2` (`0` Mesa shader compiler in TCB): **`985 / 985` `gfx1031` instructions byte-verified against `llvm-mc-19`**, **`2,621,440` hardware lanes executed with `0` mismatches** (`16.23 GCU/s` AMM quote).
+### The virtual machine alone
 
-### 5. Five Mainnet DeFi Venues, Simulation, and GPU Quotes
+All 2,960 calls of slot `482,653,434`, 106 programs, warm, one Zen 5 core. `quick` retires `282.8 M` instructions, against `894.3 M` for Agave's compiler, `682.6 M` for Firedancer's interpreter and `329.1 M` for `lean-svm-jit`. In time it is `2.04×` as fast as Agave's compiler, `2.37×` as fast as Firedancer's interpreter and `1.17×` as fast as `lean-svm-jit`. [Report](docs/mainnet-block-bench.md), [table](#4-one-slot-vm-only-with-hardware-counters).
 
-- **Execution ([docs/mainnet-defi-5venue.md](docs/mainnet-defi-5venue.md)):** Pump.fun, PumpSwap, a proprietary AMM, Meteora, and Raydium CLMM with Orca Whirlpool make `2,407` VM calls, `83.1%` of the slot's compute units. `trjitt quick` replays them in **`39.30 ms`** on one `4.000 GHz` Zen 5 core: **`2.03×`** the Agave JIT (`79.70 ms`) and **`2.47×`** Firedancer's interpreter (`97.11 ms`), every call checked against the recording.
-  - A fast path in front of the account-region lookup (`emitX64ExtFast`) removed `16.2%` of `quick`'s instructions on the whole slot, and `22%` of `compact`'s and `lazy`'s on the five venues. Time fell less: `2–6%` for `quick`, `6–10%` for `compact` and `lazy`.
-  - `trjitt_host_enable_region_mem` lets the library run the four memory syscalls itself. `full` then takes `25.53 ms` and `35.3%` fewer cycles than when the harness applies recorded effects. That is a saving at the host boundary, not a speedup over the Agave row, which did not get the same treatment.
-- **Simulation engine ([docs/provider-simulation-engine.md](docs/provider-simulation-engine.md)):** reproduces **`262 / 262`** venue transactions that succeeded on chain, compute units and every account. On one thread it is **`2.7×–6.9×`** faster than stock LiteSVM `0.18.3`, which reproduces `258`. A new slot is derived from the last one: with 100 programs and 100,000 accounts the first quote is ready after `0.56 ms` (`p50`), with 1,000,000 accounts after `2.3 ms`.
-- **GPU quotes ([docs/gpu-quote-library.md](docs/gpu-quote-library.md)):** `libtrjitt_gpu_quote` runs 16,384 variations of a call per batch, CPIs included. Host to host on the RX 6750 XT, every receipt checked:
+### In emberdancer
+
+[emberdancer](https://github.com/emberian/emberdancer) is a fork of Firedancer's validator with `trjitt` inside its sandbox. It replays 200 consecutive mainnet slots in `2.35 s` on 8 execution tiles, against `10.94 s` for upstream Firedancer on as many (`4.7×`) and `28.41 s` for upstream on one tile (`12.1×`). Every run reproduces all 200 signed bank hashes. On one contested PumpSwap pool it executes `282,000` swaps per second on 8 cores and `23,400` on one core in order; upstream executes `4,870` and does not gain from more cores.
+
+### In the block race
+
+Bastian Milan's [block race](https://github.com/BastianMIllan/rattlesnake/tree/main/research/block-race) replays 128 consecutive mainnet blocks on one core and checks every bank hash. His own engine, Fang, won it. We repeated it on a Zen 5 core with current versions. Milliseconds compare within a series only.
+
+| Series of 23 December 2026 | Transactions | Inside programs |
+| :--- | ---: | ---: |
+| *Compilers inside Agave* | | |
+| Agave `4.5.1` | `7,456 ms` | `5,210 ms` |
+| Agave with `trjitt quick` | `4,751 ms` | `2,633 ms` |
+| Agave with `trjitt quick` and our host patch | `4,547 ms` | `2,502 ms` |
+| Agave with Fang's compiler, as raced | `4,043 ms` | `2,046 ms` |
+| *Whole engines, with the learned block order* | | |
+| Fang, as raced | `1,706 ms` | `1,030 ms` |
+| emberdancer, window replayed once before the clock | `1,651 ms` | `1,223 ms` |
+| emberdancer, first replay of the window | `1,760 ms` | `1,290 ms` |
+
+The race lets emberdancer replay the window once before the clock starts. Agave and Fang do not get that. With this warm-up emberdancer and Fang are level: emberdancer is 2% faster. Without it Fang is `1.04×` as fast and won every round. Inside programs Fang is ahead either way, `1.19×` as fast as emberdancer with its warm-up. As a compiler inside Agave, Fang's is 11% faster than `trjitt`'s. [All rows, intervals and limits](docs/running-block-race.md#results-on-the-blocks-of-the-race), and [the first race](EXTERNAL_COLLABORATORS.md#5-contributors-external-benchmarks--acknowledgments).
+
+### Five DeFi venues, simulation and GPU quotes
+
+- **Execution.** Pump.fun, PumpSwap, a proprietary AMM, Meteora, and Raydium CLMM with Orca Whirlpool make up `83.1%` of the compute units of slot `482,653,434`. `quick` runs their `2,407` calls in `39.30 ms` on one core, `2.03×` as fast as Agave's compiler (`79.70 ms`) and `2.47×` as fast as Firedancer's interpreter (`97.11 ms`). [Report](docs/mainnet-defi-5venue.md).
+- **Simulation.** The [engine](docs/provider-simulation-engine.md) reproduces `262 / 262` venue transactions that succeeded on chain, compute units and every account included. On one thread it is `2.7×` to `6.9×` as fast as stock LiteSVM `0.18.3`, which reproduces `258`. With 100 programs and 100,000 accounts the first quote on a new slot is ready after `0.56 ms`.
+- **GPU quotes.** [`libtrjitt_gpu_quote`](docs/gpu-quote-library.md) runs 16,384 variations of a call per batch, calls between programs included. Host to host on a Radeon RX 6750 XT, every receipt checked:
 
   | Call | Quotes per second |
   | :--- | ---: |
-  | PumpSwap swap, 7 CPIs | **`1.78 M`** |
-  | Whirlpool swap with a Token-2022 fee, 3 CPIs | **`2.01 M`** |
-  | Whirlpool swap, 2 CPIs | **`2.29 M`** |
-  | Pump.fun buy, 2 CPIs | **`3.26 M`** |
-  | Raydium CPMM, PDA search | **`3.84 M`** |
+  | PumpSwap swap, 7 inner calls | `1.78 M` |
+  | Whirlpool swap with a Token-2022 fee, 3 inner calls | `2.01 M` |
+  | Whirlpool swap, 2 inner calls | `2.29 M` |
+  | Pump.fun buy, 2 inner calls | `3.26 M` |
+  | Raydium CPMM, search for a derived address | `3.84 M` |
 
   An NVIDIA GeForce RTX 3080 returned bit-identical receipts for all `108,224` calls replayed on it.
-- **Contention on one pool ([docs/symbolic-pool-fission.md](docs/symbolic-pool-fission.md)):** split execution records how a swap depends on the pool's bytes and keeps only that dependence in order. `65,536` real PumpSwap swaps on one pool, each from its own user, run at **`859,616` per second** on 16 virtual CPUs, `74×` in-order execution on one, with the same outcomes and the same account bytes.
-- **In a validator ([emberian/emberdancer](https://github.com/emberian/emberdancer), Firedancer with `trjitt` inside):** 200 consecutive mainnet slots replay in **`2.75 s`**, `4.0×` upstream Firedancer on the same 8 tiles and `10.3×` upstream on one tile, with **`200 / 200`** signed bank hashes. One contested pool reaches `282,000` swaps per second on 8 cores against `4,870` for upstream, which cannot leave one core. Research software; it has not voted on mainnet.
-- **Measured by someone else, and repeated:** in Bastian Milan's block race, 128 mainnet blocks on one core, his engine Fang is the fastest. We repeated it on a Zen 5 core with current versions: Fang took `1,626 ms` for the transactions, emberdancer `1,813 ms`, Agave `4.5.1` with `trjitt quick` `4,751 ms` (`4,547 ms` with a small host patch) and Agave alone `7,456 ms`. [Tables and limits](docs/running-block-race.md#results-on-the-blocks-of-the-race), [the first race](EXTERNAL_COLLABORATORS.md#5-contributors-external-benchmarks--acknowledgments).
 
 ---
 
-## Architecture Overview
+## Specializing DeFi: four methods, and how they fit together
+
+Compiling a program well still executes all of it. Most of what a swap executes is the same from one transaction to the next: parsing accounts, checking owners, deriving addresses. Four parts of this repository exploit that. They differ in what they specialize to, how long the result stays good, and how much of them is proved.
+
+| Method | What it makes | How long it is good | What Lean proves | What is not proved |
+| :--- | :--- | :--- | :--- | :--- |
+| Split execution (`sim/pool_fission*`) | One batch of transactions on a contended account, in three phases | That batch | The three-phase method, as a model: same outcomes as in order (`split_fission_batch_sound`) | The C engine, which is tested against execution in order |
+| Kept paths (`TrjittPathStore`) | The operations of one path through a whole transaction | Any later block, any accounts of the same form, while its guards hold | Every single path before it is kept (`certifyFissionTape_sound`) | The store's comparison of forms, the runtime's checks around programs, the native code of the path |
+| Merged graphs (`Trjitt/Decompile/Kind*`) | One graph for all seen paths of a kind of call, with loops and joins | As above; what the graph has not seen is a miss | An accepted graph gives the program's answer (`certifyKind_sound`) | Not in use yet: the graph builder is a prototype outside this repository |
+| Partial evaluation (`SlotSpecialize`) | A program without the parts that this slot's data rule out | One slot, one form of call | The residual program can replace the original (`specializeProg_sound`) | That a call matches the template, which the host has to check |
+
+**Split execution** is for many transactions that write one account in one batch. Phase 1 runs in parallel and works out, for each kind of transaction, how its outcome depends on the contended bytes. Phase 2 replays only that dependence, in order. Phase 3 writes the results, in parallel. On `65,536` real PumpSwap swaps on one pool, each from a user of its own, the serial part takes about 60 ns per swap instead of 85 µs, and the batch runs at `859,616` swaps per second on 16 virtual CPUs, `74×` execution in order on one of them. Nothing in the engine names a program.
+
+**Kept paths** are for transactions that come back block after block, a few at a time. The recorder is C and is not trusted. What it records goes to a checker written and proved in Lean, which follows the whole transaction on the path's own values, through calls between programs, return data, derived addresses, `sol_sha256`, sysvars and logs. A path that is not proved is not kept. A market maker's quote update of `98,102` compute units then takes `1.6 µs`. There are limits. A path holds for the derived-address seeds it was recorded with, so it misses when another user's swap derives an address from that user's wallet. Messages with address lookup tables are not recorded, nor are transactions that create, resize or close accounts. In the block race, 6 to 11 of `28,868` transactions ran on a kept path, so there they gain nothing.
+
+**Merged graphs** answer the weakness of single paths: programs with loops scatter over too many of them. A graph follows values through registers, stack, heap and accounts, and joins where paths meet. It includes system calls, under a stated promise of the host. The check and its theorem are here. Running graphs in a validator is not: calls between programs are not covered, and there is no lowering for graphs yet. For single paths there is one. `trjitt_keep_run` writes a proved path of a program that calls no other as sBPF for the proved compiler, and `kept_sound` covers that code too.
+
+**Partial evaluation** works on the program instead of its runs. Given a slot's data and a mark on every byte that varies per call, it removes what cannot be reached: `98.8%` of SPL Token's reachable slots for a transfer, `96.8%` of Token-2022's for a transfer with a fee. Fewer reachable instructions are not less time: the pruned program runs as fast as the original, and what helps is starting behind the common prefix (`1.24×` to `1.27×` on SPL Token). Through the C interface it does not see the slot's sysvars yet, and derived addresses stop it, so real Anchor programs gain little today.
+
+Details: [split execution and kept paths](docs/symbolic-pool-fission.md), [partial evaluation](docs/per-slot-partial-evaluation.md).
+
+---
+
+## How the compiler works
 
 ```text
-  Raw sBPF v0..v3 ELF64 / .text (+ v0..v2 Registries)            Proof-Producing Bytecode Decompiler (`Trjitt/Decompile/*`)
-        │  ElfReloc.loadRelocatedElf + LegacyRegistry                 • Whole-ELF Tarjan SCC `AutoLift` (16,338 blks on Token-2022)
-        │  Sbpf.verifyProgramWithConfig (SIMD-0166..0377)             • Higher-order CPS CFs, spatial TLV algebra & CPI contracts
-        │  + Zero-lift 1-pass `X64Lazy.scan` (0/106 fallbacks)        • All-paths SPL Token + universal Token-2022 Fee & TLV proofs
+  sBPF v0..v3 (ELF or text)
+        │  load and relocate (ElfReloc, LegacyRegistry), verify (Sbpf.verifyProgramWithConfig)
         ▼
-  ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-  │ 16-Byte Unboxed `PackedIr` (`Trjitt/Ir/*`, `FastByteSlab` @[csimp] unaligned LE loads/stores, 0 boxed `Insn` arrays)   │
-  │ • `optimizePackedQuick`: Unboxed 4-table RPO Mealy walker (`copyProp ⊗ affineOrigins ⊗ spillForward ⊗ redFrameElim`)  │
-  │   + early flow-slab release (`RC=1` in-place `slots`) + block-local `r10` frame & dual-window RCE                      │
-  │ • `optimizePackedFusedFull`: + `DomWindowHoist` + `chainWindowPass` + 2-sweep CSR sparse-worklist DCE + 19 certified   │
-  │   `MacroKind`s (`O(1)` bitset `noInteriorLeadersFast`) + `.fusedCmpBranch`                                             │
-  └─────────────────────┬──────────────────────────────────────────────┬───────────────────────────────────────────────────┘
-                        │ CPU Streamed `Plan ∘ Emit` Transducer        │ GPU Backends (`Trjitt/Gpu/*` + `gpu/*`)
-                        │ (`-39.5%` compiler cache misses, auto-MT     │
-                        │  `sched_getaffinity` via `ParallelEmit`)     ├──► 1. `SimtMasked`: `subgroupMin(pc)` Wave32/64 SIMT
-                        ▼                                              │       + `obend-rdna2` `Decode` & `Waitcnt` audit
-  ┌──────────────────────────────────────────────────────────┐         ├──► 2. `Rdna2Emit`: Direct Lean `sBPF → gfx1031` ISA
-  │ • x86-64 Zen 5 (`X64Emit*`, `X64Xmm`, `LoopSuperblock`): │         │       compiler + `Rdna2AsyncModel` (`vmcnt`/`lgkmcnt`
-  │   - `XMM5/6` clobber spills, `XMM7..12` 6-window victim  │         │       FIFOs & disjoint-lane weak-memory soundness)
-  │     cache, `XMM13..15` write-through `Mem2Xmm` mirrors   │         └──► 3. `BlockMegakernel`: Resizable-BAR Ticket-DAG
-  │   - `4×` metered loop superblocks + SSE2 `pubkeyEq`      │                 all-on-GPU block executor with 4-deep CPI
-  │   - `X64Lazy` (24-blk loop regions, `r10`-alias + window │                 continuation queues, atomic rollback & Wave32
-  │     coalescing) & `Compact` (bitmap-delta PC stream)     │                 32-bump SHA-256 / Edwards-25519 PDA search
-  │   - `TRJITT_EXT_REGION_GROWABLE` direct-mapping realloc  │
-  │ • ARMv8-A (`Arm64Emit*`, `Arm64WholeSim`):               │
-  │   - Closed-form word sizing, `LDP`/`STP` pairs, `CBZ`,   │
-  │     64-bit `pubkeyEq`, `W^X` + `dc cvau`/`ic ivau` cache │
-  │ • 4-Lane Register-Major SIMD VM (`SimdBatch`: 2.29 Ginsn/s) & `5.31 ns` AVX2/NEON `fast_mem.h` leaf syscalls           │
-  └──────────────────────────────────────────────────────────┘
+  PackedIr: 16 bytes per instruction, no boxed objects
+        │  Quick: one forward pass (copies, address origins, spills, frame and window checks)
+        │  Full:  + window checks moved to dominators, dead code, 19 fused idioms
+        ▼
+  MachPlan: which registers and window checks each block uses, and the order of the blocks
+        │
+        ├──► x86-64   windows and spills kept in vector registers, short loops unrolled 4×
+        ├──► ARMv8-A  paired loads and stores, compare-and-branch, W^X pages with cache maintenance
+        └──► other generators: Lazy and Compact (x86-64), 8-lane AVX-512, RDNA 2
 ```
 
----
+**Written in Lean, run as C.** Lean compiles the compiler to C, and the theorems are about that same Lean program. Lean code can be fast if it updates flat arrays in place, and slow when it allocates. Every hot pass works on unboxed 64-bit words, and [scripts/check_lean_perf.py](scripts/check_lean_perf.py) looks through the generated C for allocations that crept back.
 
-## Deep Dive: Compiler, Runtime, GPU & Proof Engineering
+**Memory checks.** Most of the cost of sBPF is checking addresses. The planner checks a range once at the start of a slice of accesses and keeps the translated pointer. On x86-64 up to six more pointers wait in `xmm7` to `xmm12`, and `xmm13` to `xmm15` mirror stack slots that are read again soon. An access to an account outside the current window tries the entry last seen for its 8 KiB page before it searches the region table.
 
-### 1. Zero-Malloc Transducer Fusion, `XMM` Register Expansion & Default Multi-Threading
-Lean 4 compiles pure functions with reference-counted in-place mutation (**FBIP**), but idiomatic functional loops silently allocate millions of short-lived heap closures and `MProd` tuples. Every hot pass in `trjitt` is engineered down to flat scalar C loops and audited mechanically across the compiled C IR by [scripts/check_lean_perf.py](scripts/check_lean_perf.py):
+**Compute units** are charged once per block. A block that may not be affordable, or that faults, is replayed one instruction at a time, so the remaining units are exact.
 
-- **Scalar Frontend, Zero-Malloc `MachPlan`, and Streamed `Plan ∘ Emit` Transducer (`Trjitt/Sbpf.lean`, `Trjitt/Ir/FusedPipeline.lean`, `Trjitt/Backend/MachPlan.lean`, `Trjitt/Backend/X64Emit.lean`):**
-  - Single-load bitpacked sBPF verification and scalar ELF64 relocation cut frontend latency by `55.5%`; unboxed 4-table RPO state packing and structurally recursive scalar `Reach` / `MachPlan` / `DirectEntries` loops eliminate `>1.5M` small-object allocations per compile.
-  - Instead of materializing `~110,000` boxed `MachBlockPlan` and `Array MachSlice` objects across an ELF and spilling out of L3 cache, `compileX64FusedWithWorkers` streams x86-64 slices directly from compact 64-bit block headers into emission workers — cutting **106-ELF hardware cache misses by `39.5%` (`66.65M → 40.31M`)** in a benchmark of its own. The shipped compiler plans the whole program first, because the coverage check reads the plan.
-- **Zen 5 GPR-to-`XMM` Register File Expansion (`Trjitt/Backend/X64Xmm.lean`, `X64EmitOps.lean`):**
-  - With all 16 x86-64 GPRs pinned (`r0..r9`, `rbp = frameTop`, `r15 = cu`, `rdx = win0`, `rcx = win1`, `rsp`, `rax`), `trjitt` recruits otherwise-idle vector registers `xmm5..xmm15` across internal sBPF execution:
-    - **`xmm5` / `xmm6`** hold clobbered `win0`/`win1` pointers across `MUL`/`DIV`/variable-shift instructions (`2`-cycle `MOVQ`, `0` Load/Store Queue ports, preserved across `EXT_REGION_COW` callbacks);
-    - **`xmm7..xmm12`** form a 6-entry validated account-window victim cache across slices and blocks (replacing 7–12 instruction `roTbl`/`wrTbl` bounds checks with one 5-byte `MOVQ`);
-    - **`xmm13..xmm15`** cache write-through 8-byte guest stack spills (`Mem2Xmm`), eliminating store-to-load forwarding stalls on reloaded guest frame slots.
-- **`4×` Metered Loop Superblocks, 4-Lane SoA `SimdBatch`, and `5.31 ns` Native Memory Leaf:**
-  - `Trjitt/Backend/LoopSuperblock.lean` unrolls hot single-block sBPF loops `4×` behind a private pre-debited loop entry with exact cold OOC deopt parity; `Trjitt/SimdBatch.lean` proves a 4-lane register-major SoA batch sBPF VM (`2.292 Ginsn/s`, `404/404` scalar `Sbpf.runFuel` projections); and `ffi/fast_mem.h` executes `≤ 128 B` `sol_memcpy_` / `sol_memset_` / `sol_memcmp_` in inline assembly (`5.31 ns/call`) without crossing Rust FFI.
-- **Zero-Config Automatic Multi-Threading (`ffi/lean_svm_jit_cabi.c`, `Trjitt/Backend/ParallelEmit.lean`, `CAbiExports.lean`):**
-  - `cabi_init_lean_runtime_once` auto-initializes Lean's task manager and queries `sched_getaffinity` (`TRJITT_THREADS` optional override): 1-CPU pinned benchmarks automatically take the zero-task serial path, while multi-core hosts automatically parallelize both **intra-contract** block planning (texts of `2,048` slots and more; `Compact` also emits in parallel) and **multi-ELF batch** compilation (`lean_svm_jit_compile_batch_with_mode`, Longest-Processing-Time-first `pthread` work-stealing for `Compact`/`Lazy` and adaptive `batchPerItemWorkers` avoiding nested `P × P` oversubscription), for `Quick` and `Full` proved byte-identical to single-thread compilation (`imageFor_eq`, `compileBatch_ordered`). Hot code is emitted by one thread: splitting it was about as fast, and is tested and not proved to write the same bytes.
+**Threads.** The library sizes itself by the CPUs it may use (`TRJITT_THREADS` overrides). Large programs are planned in parallel, and batches of programs are compiled in parallel. For `Quick` and `Full` the bytes are proved to be those of one thread (`imageFor_eq`, `compileBatch_ordered`).
 
-### 2. Five x86-64 Compilation Policies (`Full`, `Quick`, `Tiered`, `Compact`, `Lazy`)
-Select per handle via `lean_svm_jit_compile_program_with_mode` / `lean_svm_jit_compile_batch_with_mode` or globally via `TRJITT_OPT_PRESET=full|quick|tiered|compact|lazy` in `solana-sbpf`:
+### Five presets on x86-64
 
-| Mode | Upfront Work | Native Code (`106` Slot ELFs) | Best Use Case |
+Choose per program (`lean_svm_jit_compile_program_with_mode`, `TrjittHostConfig.flags`) or for the process (`TRJITT_OPT_PRESET`). Code sizes are for the 106 programs of slot `482,653,434`.
+
+| Preset | What it does up front | Native code | When to use it |
 | :--- | :--- | :---: | :--- |
-| **`lazy`** (`on_the_fly`) | Raw 1-pass `v0..v3` operand & leader scan (`0` IR slot bytes, `0` native bytes) | **`0 B` → `8.30–9.36 MB`** active | Live online validators & cold deploys (`0/27` slots `≥ 400 ms` even on 1 core; `6.50 ms` cold `jupiter_v6.so` deploy + 1st tx) |
-| **`compact`** | Multi-threaded linear block emission + 64-PC bitmap/byte-delta `callx` stream | **`92.99 MB`** | Dense eager caching under `100 MB` (`0/27` slots `≥ 400 ms` at `16T`, `2.55×` Stock Firedancer on `48M`-CU blocks) |
-| **`quick`** | Single RPO Mealy pass + frame/window lowering + XMM cache + 1-pass `rel32` | **`187.02 MB`** | Maximum warm throughput with fast multi-core precompile (`177,493 TPS` in `8T` Firedancer, `2.61×` VM speedup on slot `482,653,434`) |
-| **`full`** | + `DomWindowHoist` + 2-sweep CSR DCE + 19 `MacroKind`s + `4×` loops + `rel8` relaxation | **`248.34 MB`** | Pinned hot core contracts (`67.91 ms` = `1.84×` Stock Agave on full mainnet block `482,653,434`; `153,937 TPS` in `8T` Agave) |
-| **`tiered`** | Starts `lazy`; promotes in the background to `quick` at `TRJITT_TIER1_CALLS` (default `2`) and `full` at `TRJITT_TIER2_CALLS` (default `64`), then drains/unmaps superseded RX pages | `0 B` → up to `248.34 MB` | Long-lived RPC / simulation workers with stable hot sets |
+| `full` (default) | All passes | `248.34 MB` | Few hot programs, compiled long before use |
+| `quick` | One optimizer pass | `187.02 MB` | Warm caches; about as fast as `full` on mixed mainnet blocks |
+| `compact` | Linear emission with shared helpers | `92.99 MB` | Eager compilation with less memory |
+| `lazy` | One scan of the text; compiles regions of up to 24 blocks when they first run | `0 B`, then `8.30–9.36 MB` | Programs that arrive during a slot |
+| `tiered` | Starts as `lazy`; `quick` after `TRJITT_TIER1_CALLS` (2) calls and `full` after `TRJITT_TIER2_CALLS` (64), in the background | grows with use | Long-lived hosts |
 
-In `Trjitt/Backend/X64Lazy.lean`, **`lazy`** compiles 24-block loop-prioritized intraprocedural regions on demand under thread-safe W^X page publication (`0` locks held during guest execution or host callbacks), linking direct `rel32` branches to already-published fragments, tracking intra-block `r10` frame aliases into 1-instruction `[rbp + disp]` accesses, and coalescing consecutive same-base account accesses with exact single-step OOC/COW fault fallback.
+The theorems above are about `quick` and `full`. ARM64 has these two; `lazy` and `compact` fall back to `full` there.
 
-### 3. RDNA 2 (`gfx1031`) GPU Architecture & All-On-GPU Block Megakernel
+### GPU code
 
-`trjitt` implements three complementary GPU execution layers on AMD RDNA 2 (`RX 6750 XT`, 40 CUs, Wave32/Wave64):
+Three generators for RDNA 2 (`gfx1031`), measured on a Radeon RX 6750 XT:
 
-1. **Scalar-Uniform Minimum-PC SIMT Reconvergence (`Trjitt/Gpu/SimtMasked.lean`, [docs/rdna2-gpu-bench.md](docs/rdna2-gpu-bench.md)):**
-   - Naive GPU bytecode interpreters diverge catastrophically at branches. `SimtMasked` elects `pc_cur = subgroupMin(pc)` into scalar unit registers (`SGPR`s), fetches the instruction word once via scalar memory (`SMEM` `s_buffer_load_dwordx2`), masks `EXEC` to lanes at `pc_cur`, and proves termination & lockstep refinement to `N` independent `Sbpf.runFuel` executions across acyclic and monotone loop schedules.
-   - `obend-rdna2` disassembles the actual emitted `RADV` `gfx1031` ISA dumps (`9,977` instructions matched against `llvm-mc-19`) and runs static `Waitcnt` abstract interpretation (`22 / 22` planted `--nop` wait-counter removals rejected).
-2. **Direct Verified Lean `sBPF → gfx1031` Machine-Code Compiler (`Trjitt/Gpu/Rdna2Emit.lean`, `Rdna2AsyncModel.lean`, `Rdna2Certify.lean`):**
-   - To evict `glslc`, SPIR-V, Mesa NIR, and Mesa ACO from the compiler TCB on supported acyclic sBPF v3 programs, `trjitt-emit-direct-rdna2` lowers sBPF directly to raw `gfx1031` dwords in Lean (`2×32-bit` VGPR limbs with `v_add_co_u32` / `v_add_co_ci_u32` carry chains, Wave64 `EXEC` save-and-mask diamonds, OOB-guarded `buffer_load`/`buffer_store` descriptors, and explicit `s_waitcnt vmcnt(0) lgkmcnt(0)` barriers).
-   - `Rdna2AsyncModel.lean` (`3,658` LoC) lifts `Obend`'s synchronous dword semantics to **asynchronous per-counter `vmcnt`/`lgkmcnt`/`vscnt` in-flight FIFOs** and **multi-wave weak memory**, proving `waitcnt_clean_async_refines_sync` and `compileSbpfToRdna2_sound`.
-3. **All-On-GPU Persistent Resizable-BAR Block Megakernel (`Trjitt/Gpu/BlockMegakernel.lean`, `gpu/megakernel/`, [docs/rdna2-block-megakernel.md](docs/rdna2-block-megakernel.md)):**
-   - Processes entire Dependent-Transaction Solana blocks in **one `vkQueueSubmit`** without bouncing to the host CPU on CPIs or account locks:
-     - **Compact RAW/WAR/WAW Ticket-DAG Scheduler:** Host or producer streams `68–80 B/tx` wire records into `12 GiB` `DEVICE_LOCAL | HOST_VISIBLE` Resizable-BAR VRAM; transactions acquire per-account read/write tickets enforcing exact sequential consensus serializability (`megakernel_eq_seq_consensus` & `drain` mechanized in `BlockMegakernel.lean`).
-     - **In-Shader Multi-Depth CPI & Atomic Rollback:** `sol_invoke_signed_c` (`Router → spl_token.so` / Token-2022 fee settlement) pushes a continuation frame onto per-wave state and stages writes in private transactional scratch, discarding hop-1 mutations automatically if hop-2 fails while retaining the fee-payer lamport debit.
-     - **Wave32 Parallel Edwards-25519 PDA Derivation (`gpu/megakernel/pda.glsl`):** When a transaction invokes `sol_try_find_program_address`, all 32 lanes of a Wave32 evaluate bumps `255, 254, …, 224` **simultaneously** (in-register SHA-256 + `GF(2^{255}-19)` `y^2 → x^2` Legendre/Euler `p ≡ 5 mod 8` curve decompression check) and pick the highest off-curve bump via `subgroupBallot` + `subgroupBallotFindLSB` in one pass.
+1. **Batches of one program** ([docs/rdna2-gpu-bench.md](docs/rdna2-gpu-bench.md)). All lanes of a wave run the smallest program counter among them, and a proof shows that each lane follows its own execution (`Trjitt/Gpu/SimtMasked.lean`).
+2. **sBPF straight to machine code** ([`Rdna2Emit.lean`](Trjitt/Gpu/Rdna2Emit.lean)), for programs of sBPF v3 without loops. No shader compiler is involved. `compileSbpfToRdna2_sound` is about a model of the chip with its asynchronous memory counters. All `985` instructions it emits for the test programs decode in `llvm-mc-19` as intended, and `2,621,440` lanes ran without a mismatch.
+3. **Whole blocks** ([docs/rdna2-block-megakernel.md](docs/rdna2-block-megakernel.md)). One submission runs a block of dependent transactions, with ordering by account, inner calls, rollback and the search for derived addresses in the shader. It runs GLSL kernels and an interpreter specialized to the benchmark's programs, not arbitrary ELF files. A block of 1,000 swaps with 48 M compute units takes `8.05 ms`.
 
-### 4. Whole-ELF Proof-Producing Bytecode Decompiler & Real Token-2022 Semantics (`Trjitt/Decompile/*`)
-Rather than trusting hand-written token/CPI mocks that diverge from deployed Solana bytecode:
-- **`AutoLift.lean` + `HigherOrderCF.lean` + `TlvAlgebra.lean` + `StepIndexedCpi.lean`:** Partition whole sBPF v0..v3 ELFs into Tarjan SCCs (`16,338` blocks, `284` cyclic SCCs, and `476` procedure summaries on deployed `spl_token_2022.so`) and lift machine code into higher-order CPS characteristic formulas.
-- **`TransferPaths.lean` & `Token2022FullSpec.lean`:** Prove **every execution path** (success and every exact error code) of mainnet `spl_token.so` `Transfer` (`tag 3`) and `TransferChecked` (`tag 12`), plus **universally quantified `Sbpf.runFuel` theorems** over deployed mainnet `spl_token_2022.so` covering `≥ 170 B` `ImmutableOwner` ATAs, inductive `54n + 37`-step benign-prefix TLV extension scans, and exact 128-bit `__multi3` ceiling-division `TransferFeeConfig` (`∀ amt, rate ≤ 10,000 bps, cap`).
+### Decompiler and program proofs
+
+[`Trjitt/Decompile`](docs/decompile.md) lifts whole ELF files (`16,338` blocks of the deployed Token-2022) and proves statements about deployed bytecode. For mainnet's SPL Token there is a theorem for every path of `Transfer` and `TransferChecked`, success and each error. For Token-2022, `Token2022FullSpec.lean` proves a transfer with a fee from the entry of the program on, for every amount and every rate up to 10,000 basis points, on one layout of the accounts. For other layouts there is a theorem about the scan over account extensions, for any number of them.
 
 ---
 
-## Comprehensive Benchmarks
+## Benchmark tables
 
-### 1. Real Mainnet Block Execution Inside Agave & Firedancer (`slot 482,653,434` & `slots 482,658,242..482,658,257`)
+### 1. One warm mainnet block in Agave and Firedancer
 
-Full methodology and reproduction scripts: [docs/mainnet-full-validator-bench.md](docs/mainnet-full-validator-bench.md) (`scripts/solcap-block-bench/`). Every row executes the complete mainnet block (`557` signed txs, `456` ok / `101` failed, `30,752,086` charged CU, `2,960` VM calls) on an isolated `4.000 GHz` Zen 5 core (`Ryzen AI 9 HX PRO 370`, Linux `7.0.0-48`), matching all 17 Alpenglow consensus bank hashes and all 9,791 cross-engine transaction outcomes:
+Slot `482,653,434`: `557` signed transactions (`456` succeed, `101` fail), `30,752,086` charged compute units, `2,960` VM calls, on an isolated Zen 5 core at `4.000 GHz` (`Ryzen AI 9 HX PRO 370`, Linux `7.0.0-48`). Method and scripts: [docs/mainnet-full-validator-bench.md](docs/mainnet-full-validator-bench.md) (`scripts/solcap-block-bench/`).
 
 | Validator Runtime | Engine | Full-Block Warm Median (ms) | In-Block Runtime / VM Time (ms) | Speedup vs. Stock | Active Native Code (MB) | Parity Check |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Agave `4.3.2` (`LiteSVM 0.18.3`)** | Stock Agave JIT | `124.66` | `124.66` (block exec) | `1.00×` | `236.49` | Baseline |
-| **Agave `4.3.2` (`LiteSVM 0.18.3`)** | **`trjitt full`** | **`67.91`** | **`67.91`** | **`1.84×`** | `248.35` | Exact tx + account digest |
-| **Agave `4.3.2` (`LiteSVM 0.18.3`)** | **`trjitt quick`** | **`69.50`** | **`69.50`** | **`1.79×`** | `187.03` | Exact tx + account digest |
-| **Agave `4.3.2` (`LiteSVM 0.18.3`)** | **`trjitt compact`** | **`76.73`** | **`76.73`** | **`1.62×`** | **`93.01`** | Exact tx + account digest |
-| **Agave `4.3.2` (`LiteSVM 0.18.3`)** | **`trjitt lazy`** | **`82.09`** | **`82.09`** | **`1.52×`** | **`9.38` (`25.2×` smaller)** | Exact tx + account digest |
-| **Firedancer `c1c84d9` (`sol_compat`)** | Stock `fd_vm` C | `226.25` (API) | `155.85` (block) / `100.00` (VM) | `1.00×` | `0.00` (interp) | 17/17 Alpenglow bank hashes |
-| **Firedancer `c1c84d9` (`sol_compat`)** | **`trjitt quick`** | **`164.34`** (API) | **`93.79` (`1.66×`) / `38.36` (`2.61×` VM)** | **`1.38×` API / `2.61×` VM** | `187.02` | Byte-identical `BlockEffects` |
-| **Firedancer `c1c84d9` (`sol_compat`)** | **`trjitt full`** | **`166.31`** (API) | **`95.91` (`1.62×`) / `39.94` (`2.50×` VM)** | **`1.36×` API / `2.50×` VM** | `248.34` | Byte-identical `BlockEffects` |
-| **Firedancer `c1c84d9` (`sol_compat`)** | **`trjitt compact`** | **`174.24`** (API) | **`104.26` (`1.49×`) / `48.70` (`2.05×` VM)** | **`1.30×` API / `2.05×` VM** | **`93.00`** | Byte-identical `BlockEffects` |
-| **Firedancer `c1c84d9` (`sol_compat`)** | **`trjitt lazy`** | **`177.21`** (API) | **`106.89` (`1.46×`) / `51.29` (`1.95×` VM)** | **`1.28×` API / `1.95×` VM** | **`9.37`** | Byte-identical `BlockEffects` |
+| Agave `4.3.2` (`LiteSVM 0.18.3`) | Stock Agave JIT | `124.66` | `124.66` (block exec) | `1.00×` | `236.49` | Baseline |
+| Agave `4.3.2` (`LiteSVM 0.18.3`) | `trjitt full` | `67.91` | `67.91` | `1.84×` | `248.35` | Exact tx + account digest |
+| Agave `4.3.2` (`LiteSVM 0.18.3`) | `trjitt quick` | `69.50` | `69.50` | `1.79×` | `187.03` | Exact tx + account digest |
+| Agave `4.3.2` (`LiteSVM 0.18.3`) | `trjitt compact` | `76.73` | `76.73` | `1.62×` | `93.01` | Exact tx + account digest |
+| Agave `4.3.2` (`LiteSVM 0.18.3`) | `trjitt lazy` | `82.09` | `82.09` | `1.52×` | `9.38` (`25.2×` smaller) | Exact tx + account digest |
+| Firedancer `c1c84d9` (`sol_compat`) | Stock `fd_vm` C | `226.25` (API) | `155.85` (block) / `100.00` (VM) | `1.00×` | `0.00` (interp) | 17/17 Alpenglow bank hashes |
+| Firedancer `c1c84d9` (`sol_compat`) | `trjitt quick` | `164.34` (API) | `93.79` (`1.66×`) / `38.36` (`2.61×` VM) | `1.38×` API / `2.61×` VM | `187.02` | Byte-identical `BlockEffects` |
+| Firedancer `c1c84d9` (`sol_compat`) | `trjitt full` | `166.31` (API) | `95.91` (`1.62×`) / `39.94` (`2.50×` VM) | `1.36×` API / `2.50×` VM | `248.34` | Byte-identical `BlockEffects` |
+| Firedancer `c1c84d9` (`sol_compat`) | `trjitt compact` | `174.24` (API) | `104.26` (`1.49×`) / `48.70` (`2.05×` VM) | `1.30×` API / `2.05×` VM | `93.00` | Byte-identical `BlockEffects` |
+| Firedancer `c1c84d9` (`sol_compat`) | `trjitt lazy` | `177.21` (API) | `106.89` (`1.46×`) / `51.29` (`1.95×` VM) | `1.28×` API / `1.95×` VM | `9.37` | Byte-identical `BlockEffects` |
 
-### 2. Block-Producer Throughput (`W2` Full `48M`-CU Blocks, `20 × 1,000` Txs = `959.2M` CU) — CPU & RX 6750 XT GPU
+### 2. Block production: 20 blocks of 48 M compute units
 
-Full methodology and `W1` payment tables: [docs/validator-prod-bench.md](docs/validator-prod-bench.md) and [docs/rdna2-block-megakernel.md](docs/rdna2-block-megakernel.md). All rows produce the exact 576-account post-state digest `c0744ae486257ec06f0cbe6e3abf42091d43d9b971564a01420052ba2a2f2097` (`2,707,031` withheld Token-2022 fee units):
+`20 × 1,000` transactions, `959.2 M` compute units, each a swap with a derived address and a Token-2022 fee transfer; no two transactions of a block conflict. All rows end in the same state of 576 accounts (SHA-256 `c0744ae486257ec06f0cbe6e3abf42091d43d9b971564a01420052ba2a2f2097`). Method, and a payment workload: [docs/validator-prod-bench.md](docs/validator-prod-bench.md), [docs/rdna2-block-megakernel.md](docs/rdna2-block-megakernel.md).
 
 | Execution Engine & Hardware | Workers | 20-Block Wall (ms) | Block `p50` (ms) | Block `p95` (ms) | Sustained TPS | vs. Stock Runtime |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Agave `TransactionBatchProcessor` (Stock JIT)** | `1T` (`4.0 GHz` Zen 5) | `1,260.06` | `62.98` | `63.19` | `15,872` | `1.00×` |
-| **Agave `TransactionBatchProcessor` + `trjitt full` (`quick`)** | `1T` (`4.0 GHz` Zen 5) | **`612.09`** (`617.25`) | **`30.58`** | **`30.77`** | **`32,675`** (`32,402`) | **`2.06×`** |
-| **Firedancer `fd_runtime` (Stock `fd_vm` C)** | `1T` (`4.0 GHz` Zen 5) | `1,373.86` | `68.84` | `69.36` | `14,558` | `1.00×` |
-| **Firedancer `fd_runtime` + `trjitt quick` (`compact`)** | `1T` (`4.0 GHz` Zen 5) | **`408.58`** (`539.51`) | **`20.38`** | **`21.57`** | **`48,950`** (`37,071`) | **`3.36×`** (`2.55×`) |
-| **Agave `TransactionBatchProcessor` (Stock JIT)** | `8T` (`CPUs 4–11`) | `252.69` | `11.32` | `18.55` | `79,148` | `1.00×` |
-| **Agave `TransactionBatchProcessor` + `trjitt full` (`quick`)** | `8T` (`CPUs 4–11`) | **`129.92`** (`134.26`) | **`6.29`** | **`7.70`** | **`153,937`** (`148,964`) | **`1.94×`** (`1.88×`) |
-| **Firedancer `fd_runtime` (Stock `fd_vm` C)** | `8T` (`CPUs 4–11`) | `288.69` | `14.53` | `17.61` | `69,279` | `1.00×` |
-| **Firedancer `fd_runtime` + `trjitt quick` (`compact`)** | `8T` (`CPUs 4–11`) | **`112.68`** (`133.01`) | **`6.07`** | **`6.54`** | **`177,493`** (`150,360`) | **`2.56×`** (`2.17×`) |
-| **RDNA 2 RX 6750 XT GPU Megakernel (DMA / BAR)¹** | `40 CUs` (`120 × Wave32`) | **`179.70` / `182.86`** | **`8.60` / `8.41`** | **`11.08` / `11.48`** | **`111,299` / `109,376`** (`5.34 GCU/s`) | `1.61×` vs. C ref (`8.05 ms` 1-blk) |
+| Agave `TransactionBatchProcessor` (Stock JIT) | `1T` (`4.0 GHz` Zen 5) | `1,260.06` | `62.98` | `63.19` | `15,872` | `1.00×` |
+| Agave `TransactionBatchProcessor` + `trjitt full` (`quick`) | `1T` (`4.0 GHz` Zen 5) | `612.09` (`617.25`) | `30.58` | `30.77` | `32,675` (`32,402`) | `2.06×` |
+| Firedancer `fd_runtime` (Stock `fd_vm` C) | `1T` (`4.0 GHz` Zen 5) | `1,373.86` | `68.84` | `69.36` | `14,558` | `1.00×` |
+| Firedancer `fd_runtime` + `trjitt quick` (`compact`) | `1T` (`4.0 GHz` Zen 5) | `408.58` (`539.51`) | `20.38` | `21.57` | `48,950` (`37,071`) | `3.36×` (`2.55×`) |
+| Agave `TransactionBatchProcessor` (Stock JIT) | `8T` (`CPUs 4–11`) | `252.69` | `11.32` | `18.55` | `79,148` | `1.00×` |
+| Agave `TransactionBatchProcessor` + `trjitt full` (`quick`) | `8T` (`CPUs 4–11`) | `129.92` (`134.26`) | `6.29` | `7.70` | `153,937` (`148,964`) | `1.94×` (`1.88×`) |
+| Firedancer `fd_runtime` (Stock `fd_vm` C) | `8T` (`CPUs 4–11`) | `288.69` | `14.53` | `17.61` | `69,279` | `1.00×` |
+| Firedancer `fd_runtime` + `trjitt quick` (`compact`) | `8T` (`CPUs 4–11`) | `112.68` (`133.01`) | `6.07` | `6.54` | `177,493` (`150,360`) | `2.56×` (`2.17×`) |
+| RDNA 2 RX 6750 XT GPU Megakernel (DMA / BAR)¹ | `40 CUs` (`120 × Wave32`) | `179.70` / `182.86` | `8.60` / `8.41` | `11.08` / `11.48` | `111,299` / `109,376` (`5.34 GCU/s`) | `1.61×` vs. C ref (`8.05 ms` 1-blk) |
 
-¹ *The GPU Megakernel executes decoded wire records in VRAM (`1.36 MiB` VRAM, `78.8 MiB` host `VmHWM`) with specialized GLSL AMM/Token-2022/Wave32-PDA kernels + interpreted SPL Router CPI, whereas the CPU Agave & Firedancer rows execute full unmodified sBPF ELFs and bank transaction wrappers.*
+¹ The GPU row is not the same work. It runs GLSL kernels written for this workload, and an interpreter for the router, on decoded records (`1.36 MiB` of video memory). The CPU rows run the unmodified ELF files inside the runtimes' own transaction processing.
 
-### 3. Streaming 27-Slot Consecutive Mainnet Chain (`slots 482,658,242..482,658,268`, `369` Unique Contracts)
+### 3. 27 mainnet slots in a row, compiling on arrival
 
-`16,539` mainnet txs, `55,841` VM calls, `474.93M` VM CU, persistent `ProgramCache` compiling newly arriving contracts live per slot ([docs/validator-prod-bench.md](docs/validator-prod-bench.md)):
+Slots `482,658,242..482,658,268`: `16,539` transactions, `55,841` VM calls, `474.93 M` compute units, `369` programs. A persistent cache compiles each program when it first appears. Times add compiling and executing. [Report](docs/validator-prod-bench.md).
 
 | Engine | Config | Cold Slot 1 (ms) | Slots 2..27 `p50` (ms) | Slots `≥ 400 ms` | Σ Compile (ms) | Σ Pure Exec (ms) | Σ Total (ms) | Active Code (MB) | Retained RSS (MiB) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`TrjittLazy`** | `1T` (`4.0 GHz`) | **`348.68`** | `62.55` | **`0 / 27`** | `377.35` | `1,841.79` | **`2,219.14`** | **`40.51`** | **`617.68`** |
-| **Stock Agave JIT** | `1T` (`4.0 GHz`) | `434.58` | `77.31` | `1 / 27` | `1,187.38` | `1,476.30` | `2,663.68` | `749.95` | `1,323.00` |
-| **`LeanJit` (eager)** | `1T` (`4.0 GHz`) | `437.08` | `49.71` | `1 / 27` | `1,248.66` | `740.02` | `1,988.68` | `356.13` | `1,043.68` |
-| **`LeanLazy` (lazy)** | `1T` (`4.0 GHz`) | `190.74` | `40.05` | `0 / 27` | `369.56` | `969.66` | `1,339.21` | `46.71` | `720.36` |
-| **Firedancer `fd_vm` C** | `1T` (`4.0 GHz`) | `88.92` | `49.96` | `0 / 27` | `172.93` | `1,454.57` | `1,627.50` | `0.00` | `301.28` |
-| **`TrjittQuick` (pure exec #1)** | `1T` (`4.0 GHz`) | `6,473.94` | `360.09` | `12 / 27` | `19,382.39` | **`604.48` (`2.44×` Agave)** | `19,986.87` | `601.12` | `843.91` |
-| **`TrjittFull`** | `1T` (`4.0 GHz`) | `12,168.71` | `693.53` | `19 / 27` | `36,275.40` | **`617.58` (`2.39×` Agave)** | `36,892.98` | `796.58` | `1,049.23` |
-| **`TrjittLazy` (auto-MT)** | `16T` (`CPUs 4–11,16–23`) | **`335.71`** | `78.63` | **`0 / 27`** | **`189.33`** | `2,484.14` | **`2,673.47`** | **`40.51`** | **`684.11`** |
-| **`TrjittCompact` (auto-MT)** | `16T` (`CPUs 4–11,16–23`) | **`332.68`** | `100.77` | **`0 / 27`** | `2,078.72` | `1,032.08` | **`3,110.80`** | **`297.19`** | `1,105.34` |
-| **Stock Agave JIT** | `16T` (`CPUs 4–11,16–23`) | `530.00` | `103.96` | `1 / 27` | `1,449.01` | `1,996.14` | `3,445.15` | `748.12` | `1,321.16` |
+| `TrjittLazy` | `1T` (`4.0 GHz`) | `348.68` | `62.55` | `0 / 27` | `377.35` | `1,841.79` | `2,219.14` | `40.51` | `617.68` |
+| Stock Agave JIT | `1T` (`4.0 GHz`) | `434.58` | `77.31` | `1 / 27` | `1,187.38` | `1,476.30` | `2,663.68` | `749.95` | `1,323.00` |
+| `LeanJit` (eager) | `1T` (`4.0 GHz`) | `437.08` | `49.71` | `1 / 27` | `1,248.66` | `740.02` | `1,988.68` | `356.13` | `1,043.68` |
+| `LeanLazy` (lazy) | `1T` (`4.0 GHz`) | `190.74` | `40.05` | `0 / 27` | `369.56` | `969.66` | `1,339.21` | `46.71` | `720.36` |
+| Firedancer `fd_vm` C | `1T` (`4.0 GHz`) | `88.92` | `49.96` | `0 / 27` | `172.93` | `1,454.57` | `1,627.50` | `0.00` | `301.28` |
+| `TrjittQuick` | `1T` (`4.0 GHz`) | `6,473.94` | `360.09` | `12 / 27` | `19,382.39` | `604.48` (`2.44×` Agave) | `19,986.87` | `601.12` | `843.91` |
+| `TrjittFull` | `1T` (`4.0 GHz`) | `12,168.71` | `693.53` | `19 / 27` | `36,275.40` | `617.58` (`2.39×` Agave) | `36,892.98` | `796.58` | `1,049.23` |
+| `TrjittLazy` (auto-MT) | `16T` (`CPUs 4–11,16–23`) | `335.71` | `78.63` | `0 / 27` | `189.33` | `2,484.14` | `2,673.47` | `40.51` | `684.11` |
+| `TrjittCompact` (auto-MT) | `16T` (`CPUs 4–11,16–23`) | `332.68` | `100.77` | `0 / 27` | `2,078.72` | `1,032.08` | `3,110.80` | `297.19` | `1,105.34` |
+| Stock Agave JIT | `16T` (`CPUs 4–11,16–23`) | `530.00` | `103.96` | `1 / 27` | `1,449.01` | `1,996.14` | `3,445.15` | `748.12` | `1,321.16` |
 
-### 4. Single-Slot VM Isolation, PMU Counters & Multi-Core Batch Compilation (`slot 482,653,434`, `106` ELFs)
+### 4. One slot, VM only, with hardware counters
 
-Isolated single-core `4.000 GHz` Zen 5 warm replay ([docs/mainnet-block-bench.md](docs/mainnet-block-bench.md)) plus post-`6ae5f6a` memory/multi-core compilation ([docs/native-memory.md](docs/native-memory.md)):
+Slot `482,653,434`, 106 programs, warm, one Zen 5 core at `4.000 GHz` ([docs/mainnet-block-bench.md](docs/mainnet-block-bench.md)). Code size and compile time are from a later version, on 16 cores unless a cell says `1T` ([docs/native-memory.md](docs/native-memory.md)).
 
 | Engine | Zen 5 `4.0 GHz` Warm Median | Retired Instructions / Block | Cycles / CU | Branch Misses | Active Native Code | 16-Core Batch Compile (`106` ELFs) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`trjitt quick`** | **`49.22 ms`** (`28.90 ms` i9-12900) | **`282,765,230`** (`9.22 / CU`) | **`6.44`** | **`285,584`** | `187.02 MB` | **`1,259.6 ms`** (`5.19×` vs. `1T`) |
-| **`trjitt full`** | **`51.61 ms`** (`29.40 ms` i9-12900) | **`297,363,663`** (`9.70 / CU`) | **`6.76`** | `321,939` | `248.34 MB` | **`1,961.8 ms`** (`5.57×` vs. `1T`) |
-| **`trjitt compact`** | — (`39.08 ms` i9-12900) | — | — | — | **`92.99 MB` (#1 Eager)** | **`274.6–336.1 ms`** (`6.18×` vs. `1T`) |
-| **`trjitt lazy`** | — (`38.59 ms` i9-12900) | — | — | — | **`9.36 MB` (#1 Overall)** | **`28.5–65.7 ms`** (`0 B` upfront) |
+| `trjitt quick` | `49.22 ms` (`28.90 ms` i9-12900) | `282,765,230` (`9.22 / CU`) | `6.44` | `285,584` | `187.02 MB` | `1,259.6 ms` (`5.19×` vs. `1T`) |
+| `trjitt full` | `51.61 ms` (`29.40 ms` i9-12900) | `297,363,663` (`9.70 / CU`) | `6.76` | `321,939` | `248.34 MB` | `1,961.8 ms` (`5.57×` vs. `1T`) |
+| `trjitt compact` | — (`39.08 ms` i9-12900) | — | — | — | `92.99 MB` | `274.6–336.1 ms` (`6.18×` vs. `1T`) |
+| `trjitt lazy` | — (`38.59 ms` i9-12900) | — | — | — | `9.36 MB` | `28.5–65.7 ms` (`0 B` upfront) |
 | `lean-svm-jit` (lazy / eager) | `57.52 ms` / `59.01 ms` | `329.09M` / `330.12M` | `7.53` / `7.73` | `777.9k` / `799.2k` | `10.77 MB` / `110.99 MB` | `114.6 ms` / `388.7 ms` (`1T`) |
 | Stock Agave x86-64 JIT | `100.60 ms` | `894,281,854` (`29.16 / CU`) | `13.18` | `1,675,819` | `235.81 MB` | `373.6 ms` (`1T`) |
 | Firedancer `fd_vm` C | `116.53 ms` | `682,596,187` (`22.26 / CU`) | `15.27` | `5,942,101` | `0 MB` (interp) | `51.4 ms` (`1T` verify) |
@@ -289,75 +276,77 @@ Isolated single-core `4.000 GHz` Zen 5 warm replay ([docs/mainnet-block-bench.md
 
 ---
 
-## Proof Architecture, Automated `.olean` Audit & Honest Proof Boundary
+## Proofs and their limits
 
-### 1. Whole-Environment Kernel Audit (`lake exe trjitt-check-env`)
-Rather than relying solely on per-theorem tags that an edit could forget, [`Trjitt/EnvAudit.lean`](Trjitt/EnvAudit.lean) loads the compiled `.olean` environment and checks every declaration. The last audit of a complete build, at `f8577ce`, covered **`458` `Trjitt` modules, `94,678` declarations, `64,369` theorems and `25,658` safe definitions**. The tree has since grown to `657` Lean files under `Trjitt/`; the newer files have not been through a complete audit yet. `scripts/check_no_sins.py` reports `0` over all of them (no `sorry`, `bv_decide`, `native_decide` or `ofReduceBool`). The audit checks:
-1. **Strict 3-Axiom Cone (`axiom.illegal`):** Every declaration's transitive `Lean.collectAxioms` cone lies inside `[propext, Classical.choice, Quot.sound]` (`0 sorryAx`, `0 Lean.ofReduceBool`, `0` custom axioms).
-2. **Opaque Loop & Partial Barriers (`proof.opaque_loop_in_spec`):** Rejects public `*_sound`, `*_spec`, and `*_e2e` theorem statements referencing `partial` functions or `Lean.Loop.forIn` barriers.
-3. **Vacuity & Unused-Premise Gates (`spec.vacuous_trivial`, `spec.unused`, `spec.uninhabited_class`):** Flags `False` or conclusion-repeating premises, unused propositional hypotheses (`0` warnings), and typeclass binders lacking global instances (`26` open markers at `f8577ce`, `21` of them for `VerifiedTarget`; see below).
+### The audit
 
-### 2. Custom Pure-Kernel Tactic Stack (`Trjitt/Tactics/*`)
-Because `scripts/check_no_sins.py` forbids `bv_decide` and `native_decide` (`Lean.ofReduceBool`), fixed-width machine proofs use kernel-checked symbolic tactics:
-- **`BvArith.lean`, `BvFlags.lean` (`trjitt_bv_norm`, `trjitt_bv_arith`, `trjitt_bv_progress`, `trjitt_bv_flags`):** Normalizes `8/16/32/64/128`-bit `BitVec`/`UInt*`/`Int*` arithmetic to `toNat` atoms, turns disjoint bit fields (`|||`, `^^^`, shifted masks) into sums and quotients, splits wraparound, and reduces ARMv8 `NZCV` `ConditionHolds` and x86-64 `ZellicX86` `Rflags` to linear `omega` obligations (`0` `ofReduceBool`). `trjitt_bv_norm` stops at the normal form; the closers report the normalized residue when `omega` cannot finish.
-- **`FrameSpec.lean`, `LnsymSim.lean`, `ZellicX86Sim.lean`:** `ZoneMap` / `CodeSliceAt` separation framing and symbolic multi-step decode/execution over unmodified `LNSym` and `ZellicX86` across all undefined-flag `QuietOracle` streams.
-- **`StepWp.lean`:** `Fin 11` register reflection, bitmask-disjointness algebra, and the `Arm64Wp` / `X64Wp` weakest-precondition combinators.
+[`Trjitt/EnvAudit.lean`](Trjitt/EnvAudit.lean) loads the compiled library and looks at every declaration in it, private helpers and generated lemmas included, so nothing depends on somebody remembering a tag. The last audit of a complete build, at `f8577ce`, covered `458` modules, `94,678` declarations and `64,369` theorems. It checks that
 
-### 3. What Is Mechanized Today vs. Open Proof Targets
+1. every declaration depends on `propext`, `Classical.choice` and `Quot.sound` at most (`axiom.illegal`);
+2. no public `*_sound`, `*_spec` or `*_e2e` theorem speaks of a `partial` function or an opaque loop, about which nothing could be proved (`proof.opaque_loop_in_spec`);
+3. no such theorem has a premise that is false, repeats the conclusion, or is not used (`spec.vacuous_trivial`, `spec.unused`), and it lists type classes that nobody has instantiated (`spec.uninhabited_class`).
 
-**Mechanized**
+`scripts/check_no_sins.py` checks the source text for the forbidden shortcuts, and runs in seconds.
 
-1. **Loader and verifier.** `Sbpf.verifyProgramWithConfig` (`v0..v3`, `LegacyRegistry`) and the relocating ELF loader. `ElfReloc` applies three rules of Agave's and Firedancer's loaders it used to miss (function symbols outside `.text`, `R_BPF_64_RELATIVE` over a zero immediate, header and section checks), with a theorem for each refusal ([`ElfRelocLoaderProofs`](Trjitt/ElfRelocLoaderProofs.lean)). Parity with the runtime itself is tested: of `18,000` mutated files, `solana-sbpf` refused `4,086` under these rules and the loader accepted none of them.
-2. **Optimizers.** `FastFrontend` → `PackedIr` equivalence, `optimizePackedQuick` and `optimizePackedFusedFull` with all 19 `MacroKind`s, for every program; the zero-malloc `@[csimp]` loops; and [`FrameBounds`](Trjitt/Ir/FrameBounds.lean), by which every unchecked frame access of a fixed-frame program stays in its stack.
-3. **Parallel planning and batches.** `buildMachPlanWithWorkers_eq`, `imageFor_eq` and `compileBatch_ordered` give the bytes of sequential compilation. Hot code emitted by several threads (`Compact` only) is tested against the serial order; `ParallelEmit.parallel_blocks` proves the assembly of the ranges, not the branch widths and labels chosen in them.
-4. **x86-64 images over `ZellicX86`.** Whole programs with internal calls, `callx`, syscalls, faults, underfunded blocks and failed window checks on the cold stepper or in a native copy, guarded and shared window checks, and windows and spills kept in vector registers, for the programs described in [the first section](#1-whole-compiled-programs-proved-on-the-x86-64-and-armv8-a-models). [`X64Safe.target`](Trjitt/Backend/X64Inst.lean) is the `VerifiedTarget` instance: for every program in the contract, `compileSafe` gives an image that simulates it, underfunded blocks included. It is what the C library calls.
-5. **ARM64 images over `LNSym`.** Whole programs with calls, `callx`, syscalls, faults, arithmetic macros and constant division, underfunded blocks and failed window checks on the shared cold stepper, window checks with the resolver for mapped accounts, and adjacent accesses in one `ldp` or `stp`, with final memory.
-6. **`Lazy` runtime parts.** Scan soundness, block lowering, `rel32` linking, helper offsets (`runtime_stage_offsets`), coalesced probes (`scanRun_covers_all`) and the probe contract of the linked image (`runtime_run_contract`).
-7. **8-lane AVX-512 selection.** `native_run_sound`: any sequence of native blocks takes each lane along its own `Sbpf.runFuel` trace, memory, opmasks and metering included. It is about the selected operations. [`Avx512CodecSound`](Trjitt/Avx512CodecSound.lean) decodes the `EVEX` and opmask bytes: `decode_encode` and `decodeStream_encodeStream` recover every encodable instruction, and every sequence of them, from the encoder's bytes, and [`Avx512EmitSound`](Trjitt/Avx512EmitSound.lean) shows that what the emitter appends for ALU and arena operations (byte swaps excepted) decodes to the selected ones. What the processor does with those instructions, the scalar code between them and the runtime are not covered.
+### Proof tools
+
+`bv_decide` and `native_decide` are not allowed, because they would add Lean's compiler to what has to be trusted. So the machine proofs have tactics of their own in `Trjitt/Tactics/`: `BvArith` and `BvFlags` turn fixed-width arithmetic and processor flags into linear arithmetic for `omega`; `FrameSpec`, `LnsymSim` and `ZellicX86Sim` step through instructions of the two models and keep track of what memory they leave alone; `StepWp` has the weakest-precondition rules.
+
+### What is proved
+
+1. **Loader and verifier.** `Sbpf.verifyProgramWithConfig` (`v0..v3`, `LegacyRegistry`) and the relocating ELF loader, with a theorem for each kind of file it refuses ([`ElfRelocLoaderProofs`](Trjitt/ElfRelocLoaderProofs.lean)). Agreement with the runtime itself is tested: of `18,000` mutated files, `solana-sbpf` refused `4,086` under the rules in question, and the loader accepted none of them.
+2. **Optimizers.** Lifting, `optimizePackedQuick` and `optimizePackedFusedFull` with all 19 idioms, for every program; the in-place loops that replace the plain definitions; and [`FrameBounds`](Trjitt/Ir/FrameBounds.lean), by which every unchecked frame access of a fixed-frame program stays in its stack.
+3. **Order and threads.** `BlockOrder.arrange_spec`: whatever layout hint a host gives, every block is in the image exactly once. `buildMachPlanWithWorkers_eq`, `imageFor_eq` and `compileBatch_ordered` give the bytes of sequential compilation. Hot code emitted by several threads (`Compact` only) is tested against the serial order.
+4. **x86-64 images.** Whole programs with internal calls, `callx`, system calls, faults, blocks that cannot be paid for, failed window checks, shared window checks, and windows and spills kept in vector registers. [`X64Safe.target`](Trjitt/Backend/X64Inst.lean) is an instance of `VerifiedTarget`: for every program in the contract, `compileSafe` gives an image that simulates it. The C library calls that function.
+5. **ARM64 images.** The same kinds of programs, with constant division, paired loads and stores, and the search through the account table. [`pipeline_adequate`](Trjitt/Backend/Arm64TargetCompile.lean) has the statement for every output of the two pipelines, and the C library calls its compiler.
+6. **Parts of `Lazy`.** The scan, the lowering of blocks, the linking of branches, the offsets of the helpers, and the contract of the linked image (`runtime_run_contract`).
+7. **8-lane AVX-512.** `native_run_sound`: any sequence of native blocks takes each lane along its own `Sbpf.runFuel` trace. It is about the selected operations. [`Avx512CodecSound`](Trjitt/Avx512CodecSound.lean) and [`Avx512EmitSound`](Trjitt/Avx512EmitSound.lean) show that the emitted bytes for arithmetic and arena operations (byte swaps excepted) decode to them. What the processor does with those instructions is not covered; there is no machine model of AVX-512 here.
 8. **Partial evaluation and static analysis.** Residual programs and contract summaries, with paths merged where they meet (`joinState_sound`).
-9. **Split execution.** `50` axiom-gated theorems in `Trjitt/Decompile/PoolFission*.lean`: the three-phase executor returns the bank and outcomes of sequential execution, for any batch, plus two counterexamples that show which checks it needs. They are about the model; the C engine in `sim/` is tested against in-order execution. [`PoolFissionClmm`](Trjitt/PoolFissionClmm.lean) adds concentrated-liquidity pools (`clmm_split_batch_sound`): a reducer that moves the Q64.64 price once per swap and hands over at an initialized tick gives every account byte and outcome of the full tick walk. Its arithmetic is transcribed from the venue's source, not lifted from an image.
-10. **GPU and decompiler.** `SimtMasked`, `BlockMegakernel`, `Rdna2AsyncModel` with `compileSbpfToRdna2_sound`, all paths of SPL Token `Transfer` and `TransferChecked`, and the universal Token-2022 fee and TLV theorems.
+9. **Split execution, as a model.** The three-phase executor returns the accounts and outcomes of sequential execution for any batch, and two counterexamples show which checks it needs. [`PoolFissionClmm`](Trjitt/PoolFissionClmm.lean) extends it to concentrated-liquidity pools; its arithmetic is transcribed from the venue's source, not lifted from an image.
+10. **Kept paths and merged graphs.** `certifyFissionTape_sound`, `certified_agree`, `kept_sound` and `certifyKind_sound`, described [above](#specializing-defi-four-methods-and-how-they-fit-together).
+11. **GPU and decompiler.** `SimtMasked`, `BlockMegakernel`, `Rdna2AsyncModel` with `compileSbpfToRdna2_sound`, and the SPL Token and Token-2022 theorems.
 
-**Open**
+### What is open
 
-1. **No global `VerifiedTarget` instance on ARM64**, and `EndToEnd.lean` takes the instance as a parameter. The contract states what compiled code relies on, and [`X64ContractGaps`](Trjitt/Backend/X64ContractGaps.lean) has a witness for each clause: handlers that change `r10` while halting, programs whose `callx` returns to no block start, and a call depth of zero are outside it. The verifier and both optimizer pipelines establish the clauses on programs.
-2. **A theorem that the checks accept what the optimizers write.** Then no block would have to be written out and nothing checked at run time. Still rejected on x86-64: a program with window checks of its own that compares one key in two adjacent blocks.
-3. **ARM64, `Full`:** `170` of SPL Token's `3,644` blocks are compiled with their memory operations written out. `115` hand their windows to the next block, `43` hold a paired-load macro behind a window check, and `12` replay a slice in a native copy instead of on the shared stepper.
-4. **Some loop superblocks**, at machine level. On x86-64 every loop the emitter unrolls is a plain one, and proved. On AArch64 none are.
-5. **`Lazy`, `Compact` and the 8-lane JIT, end to end.** Tested against the interpreter and mainnet recordings; no whole-program theorem.
-6. **Trusted, not proved:** the C runtime (`ffi/*.c`, W^X pages, threads, syscall trampolines), the simulation and split-execution engines in `sim/` (the tapes they record for kept paths are certified one at a time where the path has no inner calls, [`FissionTapeSound`](Trjitt/Decompile/FissionTapeSound.lean)), the Rust adapters, Mesa and the GPU drivers, and the GLSL in `gpu/`. The host contracts in Lean are shown to be satisfiable by model hosts, not by the C code.
+1. **A theorem that the check always accepts what the optimizers write.** Then nothing would be checked at compile time and no block written out. On x86-64 this is the next step. All of mainnet that we tried passes, but not every program does: one with window checks of its own that compares a key in two adjacent blocks is rejected.
+2. **ARM64, `Full`.** `170` of SPL Token's `3,644` blocks are compiled with their memory operations written out: `115` hand their windows to the next block, `43` hold a paired load behind a window check, and `12` replay a slice in a native copy. Unrolled loops are not covered on ARM64.
+3. **An instance of `VerifiedTarget` on ARM64** for arbitrary programs of the intermediate form. The pipelines' outputs have the statement. `EndToEnd.lean` takes the instance as a parameter.
+4. **The edges of the contract.** [`X64ContractGaps`](Trjitt/Backend/X64ContractGaps.lean) has a witness for each clause: handlers that change `r10` while halting, programs whose `callx` returns to no block start, and a call depth of zero are outside. The verifier and both pipelines establish the clauses on programs.
+5. **`Lazy`, `Compact` and the 8-lane compiler, end to end.** They are tested against the interpreter and mainnet recordings.
+6. **Calls into other programs**, in the theorems about native code. The path checker does follow them, on the reference semantics.
+7. **Everything around the generated code** is trusted and tested, not proved: the C runtime (`ffi/*.c`: pages, threads, system-call trampolines), the engines in `sim/`, the Rust adapters, the GLSL in `gpu/`, Mesa and the GPU drivers. The host contracts in Lean are shown to be satisfiable by model hosts, not by the C code.
 
 ---
 
-## Build, Audit & Quickstart
+## Build and check
 
 Requires Lean **`v4.37.0-rc2`** (`elan` selects `leanprover/lean4:v4.37.0-rc2` automatically via `lean-toolchain`):
 
 ```bash
-# 1. Build the verified Lean library, drop-in C-ABI shared library, CLI, audit & direct RDNA2 emitter:
+# 1. The Lean library with its proofs, the C library, the command line tool, the audit, the RDNA 2 compiler:
 lake build Trjitt libleansvm_jit trjitt trjitt-check-env trjitt-emit-direct-rdna2
 
-# 2. Run purity, C-IR FBIP performance, and compiled .olean environment audits:
+# 2. Forbidden shortcuts, allocations in the generated C, and the audit of every compiled declaration:
 python3 scripts/check_no_sins.py
 python3 scripts/check_lean_perf.py
-.lake/build/bin/trjitt-check-env Trjitt.Backend.Arm64WholeSim Trjitt.Gpu.Rdna2Emit Trjitt.CAbiExports
+lake env .lake/build/bin/trjitt-check-env
 
-# 3. Co-simulate formal LNSym (ARMv8-A) & ZellicX86 (x86-64) specs against live silicon + 5,012 DiffFuzz runs:
+# 3. The machine models against this processor, and random programs against the interpreter:
 .lake/build/bin/trjitt test-semantics
 .lake/build/bin/trjitt fuzz 5000
 
-# 4. Fetch the pinned mainnet ELF corpus and benchmark Quick / Full compilation & differential execution:
+# 4. Mainnet programs: fetch, compile, run against the interpreter:
 python3 scripts/fetch_mainnet_corpus.py
 .lake/build/bin/trjitt bench-mainnet corpus/mainnet --exec --quick
 .lake/build/bin/trjitt bench-mainnet corpus/mainnet --exec --full
 
-# 5. Run inside solana-sbpf (select preset via TRJITT_OPT_PRESET=full|quick|tiered|compact|lazy):
+# 5. The tests of solana-sbpf with trjitt as its compiler, then with the Lean interpreter:
 SBPF_JIT_BACKEND=trjitt TRJITT_OPT_PRESET=lazy TRJITT_LIB="$PWD/.lake/build/lib/libleansvm_jit.so" \
   cargo test --release --features "jit trjitt-jit" --lib --test execution
 SBPF_JIT_BACKEND=trjitt-sem TRJITT_LIB="$PWD/.lake/build/lib/libleansvm_jit.so" \
   cargo test --release --features "jit trjitt-jit" --test execution
 
-# 6. Run RDNA 2 GPU suites (Linux Vulkan 1.3 / Mesa RADV gfx1031):
+# 6. RDNA 2 (Linux, Mesa RADV, gfx1031):
 REPS=11 gpu/build_and_bench.sh
 python3 gpu/run_direct_rdna2.py
 gpu/megakernel/build_and_bench.sh --prod-suite

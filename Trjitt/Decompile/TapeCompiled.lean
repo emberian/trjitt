@@ -172,13 +172,14 @@ theorem unitsOn_at : ∀ (l : List FissionOp) (u0 : Option Nat) (u : Nat) (x : U
       · rename_i e; rw [ite_eq_right e]; exact h0 b hb
     all_goals exact ih u0 u x (by simpa [unitsAt] using h) h0
 
-/-- **A run of checked code that ends well with `r0 = 1` is the tape's**: the tape evaluates on the memory the inputs came from,
-and gives the results of the run. -/
-theorem code_sound {Ps : Array Prog} {prog : VerifiedProgram} {C : TapeCode} (hc : codeOk prog t C = true) {sys : SyscallHandler} {n : Nat} {s sF : VmState}
+/-- What a run of checked code that ends well with `r0 = 1` shows: the tape runs, to values that lie where the notes say. -/
+theorem code_run {Ps : Array Prog} {prog : VerifiedProgram} {C : TapeCode} (hc : codeOk prog t C = true) {sys : SyscallHandler} {n : Nat} {s sF : VmState}
     (hpc : s.pc = prog.entryPc) (h1 : RegsWf s) (h2 : s.getReg 10 = 0x200001000) (h3 : s.frames = #[]) (h4 : s.mem.stack.vaddr = Trjitt.Backend.FrameGuest.stackBase)
     (h5 : 4096 ≤ s.mem.stack.data.size) (h6 : s.mem.stack.writable = true) (h7 : C.Loaded M s.mem.stack.data)
     (hrun : runFuel prog sys n s = .halt .ok sF) (h0 : sF.getReg 0 = 1) :
-    evalTape Ps t M = some (applyStores M (C.writes sF.mem.stack.data), C.units.read sF.mem.stack.data) := by
+    ∃ fin σ T, trun Ps t M t.ops.toList { vals := t.consts } = some fin ∧ Values t M T ∧ FrameIs M T σ sF.mem.stack.data ∧ (∀ k, k < t.consts.size + t.ops.size → fin.vals.getD k 0 = T k) ∧
+      evalTape Ps t M = some (applyStores M (storesOn T t.ops.toList), unitsOn T t.ops.toList 0) ∧ putsOk t σ t.ops.toList C.puts = true ∧
+      (∃ u, unitsAt t.ops.toList none = some u ∧ srcOk t σ u C.units = true) ∧ ∀ p ∈ C.rets, p.1 < t.consts.size + t.ops.size ∧ srcOk t σ p.1 p.2 = true := by
   simp only [codeOk, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at hc
   obtain ⟨⟨⟨⟨⟨c1, c2⟩, c3⟩, c4⟩, c5⟩, c6⟩ := hc
   obtain ⟨T, hV⟩ := exists_values c1 M
@@ -188,20 +189,40 @@ theorem code_sound {Ps : Array Prog} {prog : VerifiedProgram} {C : TapeCode} (hc
     simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range] at c6
     obtain ⟨⟨c6, c7⟩, c8⟩ := c6
     obtain ⟨g1, g2⟩ := walk_sound c3 c4 hV c5 _ _ _ _ _ _ hw n s sF hpc (start_holds h1 h2 h3 h4 h5 h6 h7) (fun i hi => by cases hi) ⟨hrun, h0⟩
-    have hF : FrameIs M T σ sF.mem.stack.data := g2.frame
-    rw [evalTape_of_passed hV c1 c2 fun i hi => ?_]
-    · split at c8
-      · rename_i u hu
-        rw [← putsOk_sound hV hF _ _ c7, unitsOn_at _ _ u 0 hu (fun a ha => by cases ha), ← srcOk_sound hV hF c8]
-        rfl
-      · cases c8
-    · have := c6 i hi
+    have hg : ∀ i, i < t.ops.size → Passed T t.ops[i]! := fun i hi => by
+      have := c6 i hi
       unfold tested at this
       split at this
       · exact g1 i (by simpa using this)
       · exact g1 i (by simpa using this)
       · rename_i n1 n2
         cases ho : t.ops[i]! <;> first | trivial | exact absurd ho (n1 _ _) | exact absurd ho (n2 _ _ _)
+    obtain ⟨fin, f1, f2⟩ := trun_of_passed (Ps := Ps) hV c1 c2 hg
+    split at c8
+    · rename_i u hu
+      simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at c8
+      exact ⟨fin, σ, T, f1, hV, g2.frame, fun k hk => f2.vals k (by rw [f2.size]; exact hk), evalTape_of_passed hV c1 c2 hg, c7, ⟨u, hu, c8.1⟩, c8.2⟩
+    · cases c8
+
+/-- **A run of checked code that ends well with `r0 = 1` is the tape's**: the tape evaluates on the memory the inputs came from,
+and gives the results of the run. -/
+theorem code_sound {Ps : Array Prog} {prog : VerifiedProgram} {C : TapeCode} (hc : codeOk prog t C = true) {sys : SyscallHandler} {n : Nat} {s sF : VmState}
+    (hpc : s.pc = prog.entryPc) (h1 : RegsWf s) (h2 : s.getReg 10 = 0x200001000) (h3 : s.frames = #[]) (h4 : s.mem.stack.vaddr = Trjitt.Backend.FrameGuest.stackBase)
+    (h5 : 4096 ≤ s.mem.stack.data.size) (h6 : s.mem.stack.writable = true) (h7 : C.Loaded M s.mem.stack.data)
+    (hrun : runFuel prog sys n s = .halt .ok sF) (h0 : sF.getReg 0 = 1) :
+    evalTape Ps t M = some (applyStores M (C.writes sF.mem.stack.data), C.units.read sF.mem.stack.data) := by
+  obtain ⟨fin, σ, T, -, hV, hF, -, he, c7, ⟨u, hu, c8⟩, -⟩ := code_run (Ps := Ps) hc hpc h1 h2 h3 h4 h5 h6 h7 hrun h0
+  rw [he, ← putsOk_sound hV hF _ _ c7, unitsOn_at _ _ u 0 hu (fun a ha => by cases ha), ← srcOk_sound hV hF c8]
+  rfl
+
+/-- ... and the other values that were wanted are the tape's. -/
+theorem code_rets {Ps : Array Prog} {prog : VerifiedProgram} {C : TapeCode} (hc : codeOk prog t C = true) {sys : SyscallHandler} {n : Nat} {s sF : VmState}
+    (hpc : s.pc = prog.entryPc) (h1 : RegsWf s) (h2 : s.getReg 10 = 0x200001000) (h3 : s.frames = #[]) (h4 : s.mem.stack.vaddr = Trjitt.Backend.FrameGuest.stackBase)
+    (h5 : 4096 ≤ s.mem.stack.data.size) (h6 : s.mem.stack.writable = true) (h7 : C.Loaded M s.mem.stack.data)
+    (hrun : runFuel prog sys n s = .halt .ok sF) (h0 : sF.getReg 0 = 1) :
+    ∃ fin, trun Ps t M t.ops.toList { vals := t.consts } = some fin ∧ ∀ p ∈ C.rets, p.2.read sF.mem.stack.data = fin.vals.getD p.1 0 := by
+  obtain ⟨fin, σ, T, hf, hV, hF, hT, -, -, -, hr⟩ := code_run (Ps := Ps) hc hpc h1 h2 h3 h4 h5 h6 h7 hrun h0
+  exact ⟨fin, hf, fun p hp => by rw [hT p.1 (hr p hp).1]; exact srcOk_sound hV hF (hr p hp).2⟩
 
 end
 

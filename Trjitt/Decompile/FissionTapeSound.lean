@@ -158,7 +158,7 @@ theorem stores_spec {fin : TSt} (hW : WinsOk E X.wins δ) {vals : Array Atom} (h
               · cases hw
               · rename_i hfx
                 cases hw
-                exact ⟨hf1, hf2.2.1, hf2.2.2.1, by simpa using hfx⟩
+                exact ⟨hf1, hf2.2.1, hf2.2.2, by simpa using hfx⟩
             · exact g2 q hq
       · cases hs
     all_goals
@@ -235,8 +235,8 @@ theorem storeOk_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X �
       rw [hw]
       dsimp only
       omega
-    have cells : CellsAre E X.wins (fun i => Mf (s.addr E X + i)) 0 ((List.range s.w.bytes.toNat).map (cellOf X τ s)) := by
-      intro i hi
+    refine Spec.bind (word_spec (F := noFrame X) hX.wins (b := fun i => Mf (s.addr E X + i)) (by simpa using h8) ?_) fun x hx => Spec.pure fun hxe => ?_
+    · intro i hi
       have hi' : i < s.w.bytes.toNat := by simpa using hi
       simp only [List.getElem_map, List.getElem_range, Nat.zero_add]
       unfold cellOf
@@ -268,9 +268,12 @@ theorem storeOk_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X �
           simp only [Cell.Is, noFrame]
           rw [p1.rep_at hX, p2]
           exact g2 hm
-    have done' : (∀ i, i < s.w.bytes.toNat → byteOf (s.x.val E) i = Mf (s.addr E X + i)) → Matches E X Mf τ s := fun hb => by
+    · have hxe : x = s.x := of_decide_eq_true hxe
+      subst hxe
       intro i hi
-      refine ⟨hb i hi, fun w hw => ⟨(place i hi w hw).1, (place i hi w hw).2, fun v c hm => ?_⟩⟩
+      have := hx i (by omega)
+      rw [if_pos (by simpa using hi)] at this
+      refine ⟨this, fun w hw => ⟨(place i hi w hw).1, (place i hi w hw).2, fun v c hm => ?_⟩⟩
       by_cases e : v = X.wins[w]!.rep
       · exact e
       · refine absurd ?_ hunk
@@ -280,24 +283,6 @@ theorem storeOk_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X �
         dsimp only
         rw [hm]
         simp only [e, if_false]
-    refine Spec.bind Spec.table fun t ok => Spec.ite (fun hall => Spec.pure fun _ => done' fun i hi => ?_) fun _ =>
-      Spec.bind (word_spec (F := noFrame X) hX.wins (by simpa using h8) cells) fun x hx => Spec.pure fun hxe => done' fun i hi => ?_
-    · have hc := (cells i (by simpa using hi)).1
-      simp only [List.getElem_map, List.getElem_range, Nat.zero_add] at hc
-      have hne : cellOf X τ s i ≠ .unk := fun e => hunk (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, e⟩)
-      refine Cell.Is.unique ?_ hc hne
-      have h := List.all_eq_true.mp hall i (List.mem_range.mpr hi)
-      unfold sameByte at h
-      simp only [Bool.or_eq_true, decide_eq_true_eq] at h
-      rcases h with h | h
-      · rw [h]
-        exact (storeCell_spec (F := noFrame X) hX.wins ok s.x (by omega)).1
-      · have := (byteFrom_sound (ws := X.wins) ok _ _ _ _ h).1
-        rwa [byteAt, if_pos (by omega)] at this
-    · have hxe : x = s.x := of_decide_eq_true hxe
-      subst hxe
-      have := hx i (by omega)
-      rwa [if_pos (by simpa using hi)] at this
 
 theorem storesMatch_spec (hX : XOk E X δ) {τ : XSt} {Mf : Mem} (hA : AcctRel E X τ.fixed τ.moved Mf) : ∀ ss : List StoreAt, (∀ s ∈ ss, s.Ok X) →
     Spec E (storesMatch X τ ss) fun _ => ∀ s ∈ ss, Matches E X Mf τ s := by
@@ -572,6 +557,85 @@ theorem winsKnown_ok {T : FissionCert.Shape} {ws : Array Win} (h : winsKnown T w
   rw [e] at g
   omega
 
+/-- What the check of a tape goes by: the tape's values in the table, and an environment that holds. -/
+structure EnvOk (E : World) (Ps : Array Prog) (c : Cert) (r : Array Atom × XEnv) : Prop where
+  form : tapeOk c.tape = true
+  shape : shapeOk c.shape = true
+  size : r.1.size = c.tape.consts.size + c.tape.ops.size
+  vals : Canon E r.1
+  env : ∃ δ, XOk E r.2 δ
+  calls : CallsOk E r.2
+  progs : r.2.Ps = Ps
+  accts : r.2.T = c.shape
+
+theorem refs_lt {t : FissionTape} (hform : tapeOk t = true) : ∀ i, (hi : i < t.ops.toList.length) → ∀ a ∈ t.ops.toList[i].refs, a < t.consts.size + i := fun i hi a ha => by
+  have hi' : i < t.ops.size := by simpa using hi
+  refine refs_of hform hi' ?_
+  rw [getElem!_pos t.ops i hi']
+  simpa using ha
+
+/-- The world in which a tape's run `fin` on `M` is judged. -/
+theorem envTM_spec {E : World} {Ps : Array Prog} {c : Cert} {M : Mem} {fin : TSt} (eP : E.Ps = Ps) (eT : E.T = fin.vals) (eM : E.M = M)
+    (hrun : trun Ps c.tape M c.tape.ops.toList { vals := c.tape.consts } = some fin) : Spec E (envTM Ps c) (EnvOk E Ps c) := by
+  unfold envTM
+  refine Spec.guard fun hform => Spec.guard fun hshape => ?_
+  have hsz : fin.vals.size = c.tape.consts.size + c.tape.ops.size := by simpa using (trun_vals _ _ _ hrun).1
+  have hlen : c.tape.ops.toList.length = c.tape.ops.size := by simp
+  have hrefs : ∀ i, (hi : i < c.tape.ops.toList.length) → ∀ a ∈ c.tape.ops.toList[i].refs, a < c.tape.consts.size + i := fun i hi a ha => by
+    have hi' : i < c.tape.ops.size := by simpa using hi
+    refine refs_of hform hi' ?_
+    rw [getElem!_pos c.tape.ops i hi']
+    simpa using ha
+  refine Spec.bind (canon_spec eP eM hform hrun eT c.tape.ops.toList 0 _ rfl (Nat.zero_le _) (by simp) fun k hk => ?_) fun vals hvals => ?_
+  · have hk' : k < c.tape.consts.size := by simpa using hk
+    rw [eT, (trun_vals _ _ _ hrun).2 k hk']
+    simp [opnd, Array.getD_eq_getD_getElem?, hk', Atom.val]
+  obtain ⟨vn, vc⟩ := hvals
+  refine Spec.bind Spec.table fun tab ok => ?_
+  obtain ⟨gheld, rheld⟩ := held hrun hform
+  have facts : FactsOk E (factsOf tab vals c.tape.ops.toList {}) := factsOf_ok ok _ _ ⟨fun n b h => by simp at h, fun n b h => by simp at h⟩ fun a pol ha => by
+    obtain ⟨g1, g2⟩ := gheld a pol ha
+    rw [vc a (by omega), eT]
+    exact g1
+  dsimp only
+  split
+  · rename_i ws hws
+    have hw : ∀ i, i < ws.toArray.size → WinOk E ws.toArray[i]! (deltaOf E ws.toArray[i]!) := fun i hi => by
+      obtain ⟨h, -, hh⟩ := mapM_mem hws ws.toArray[i]! (by simpa using getElem!_mem' hi)
+      refine winOf_ok ok (fun a b c hm => ?_) hh
+      obtain ⟨g1, g2, g3, g4⟩ := rheld a b c hm
+      rw [vc a (by omega), vc b (by omega), vc c (by omega), eT]
+      exact g1
+    refine Spec.bind (repsOf_spec facts (fun i hi => (hw i hi).d) _ _ (fun q hq => ?_) ⟨by simp, fun i hi => ?_⟩) fun reps hreps => ?_
+    · obtain ⟨i, j⟩ := q
+      have := mem_pairs.mp hq
+      simp only [List.size_toArray]
+      omega
+    · have : (List.range ws.length).getD i 0 = i := by
+        have : i < ws.length := by simpa using hi
+        simp [List.getD_eq_getElem?_getD, this]
+      rw [this]
+      exact ⟨hi, rfl⟩
+    have hw' : ∀ i, i < (withReps ws.toArray reps).size → WinOk E (withReps ws.toArray reps)[i]! (deltaOf E ws.toArray[i]!) := fun i hi => by
+      rw [withReps_size] at hi
+      rw [withReps_get hi]
+      have := hw i hi
+      exact ⟨this.d, this.disp, this.lt, this.low, this.high, this.zlo, this.zhi, this.slo, this.shi⟩
+    refine Spec.bind (allApart_spec facts (δ := fun i => deltaOf E ws.toArray[i]!) hw' _ fun q hq => ?_) fun _ hap => ?_
+    · obtain ⟨i, j⟩ := q
+      have := mem_pairs.mp hq
+      dsimp only
+      omega
+    have hW := winsOk hw hreps hap
+    refine Spec.guard fun hknown => ?_
+    generalize hXd : ({ Ps := Ps, facts := factsOf tab vals c.tape.ops.toList {}, wins := withReps ws.toArray reps, calls := (callsOf c.tape vals).toArray, T := c.shape } : XEnv) = X
+    have hX : XOk E X fun i => deltaOf E ws.toArray[i]! := by rw [← hXd]; exact ⟨facts, hW, fun w a h1 h2 h3 h4 => winsKnown_ok hknown h1 h2 h3 h4⟩
+    have hC : CallsOk E X := callsOk eP eM hform hrun eT vn vc (by rw [← hXd]) (by rw [← hXd])
+    have hXP : X.Ps = Ps := by rw [← hXd]
+    have hXT : X.T = c.shape := by rw [← hXd]
+    exact Spec.pure ⟨hform, hshape, vn, vc, ⟨_, hX⟩, hC, hXP, hXT⟩
+  · exact Spec.fail
+
 /-- **A certified tape does what the transaction does.** On every state of the accounts where its guards hold,
 with system calls that keep their contracts (`BaseOk`) and accounts of different addresses, the transaction of
 the certificate's shape runs on the reference machine, with every program its programs call, to the accounts and
@@ -602,123 +666,71 @@ theorem certifyFissionTape_sound {Ps : Array Prog} {c : Cert} (hc : certifyFissi
     refine (?_ : Spec E (certifyTM Ps c) fun _ => _) {} un T hr okT
     clear hr hwf okT hc hE un T
     unfold certifyTM
-    refine Spec.guard fun hform => Spec.guard fun hshape => ?_
+    refine Spec.bind (envTM_spec eP eT eM hrun) fun q hq => ?_
+    obtain ⟨vals, X⟩ := q
+    obtain ⟨hform, hshape, vn, vc, ⟨δ, hX⟩, hC, hXP, hXT⟩ := hq
+    dsimp only at vn vc hX hC hXP hXT ⊢
     have hsz : fin.vals.size = c.tape.consts.size + c.tape.ops.size := by simpa using (trun_vals _ _ _ hrun).1
     have hlen : c.tape.ops.toList.length = c.tape.ops.size := by simp
-    have hrefs : ∀ i, (hi : i < c.tape.ops.toList.length) → ∀ a ∈ c.tape.ops.toList[i].refs, a < c.tape.consts.size + i := fun i hi a ha => by
-      have hi' : i < c.tape.ops.size := by simpa using hi
-      refine refs_of hform hi' ?_
-      rw [getElem!_pos c.tape.ops i hi']
-      simpa using ha
-    refine Spec.bind (canon_spec eP eM hform hrun eT c.tape.ops.toList 0 _ rfl (Nat.zero_le _) (by simp) fun k hk => ?_) fun vals hvals => ?_
-    · have hk' : k < c.tape.consts.size := by simpa using hk
-      rw [eT, (trun_vals _ _ _ hrun).2 k hk']
-      simp [opnd, Array.getD_eq_getD_getElem?, hk', Atom.val]
-    obtain ⟨vn, vc⟩ := hvals
-    refine Spec.bind Spec.table fun tab ok => ?_
-    obtain ⟨gheld, rheld⟩ := held hrun hform
-    have facts : FactsOk E (factsOf tab vals c.tape.ops.toList {}) := factsOf_ok ok _ _ ⟨fun n b h => by simp at h, fun n b h => by simp at h⟩ fun a pol ha => by
-      obtain ⟨g1, g2⟩ := gheld a pol ha
-      rw [vc a (by omega), eT]
-      exact g1
-    dsimp only
-    split
-    · rename_i ws hws
-      have hw : ∀ i, i < ws.toArray.size → WinOk E ws.toArray[i]! (deltaOf E ws.toArray[i]!) := fun i hi => by
-        obtain ⟨h, -, hh⟩ := mapM_mem hws ws.toArray[i]! (by simpa using getElem!_mem' hi)
-        refine winOf_ok ok (fun a b c hm => ?_) hh
-        obtain ⟨g1, g2, g3, g4⟩ := rheld a b c hm
-        rw [vc a (by omega), vc b (by omega), vc c (by omega), eT]
-        exact g1
-      refine Spec.bind (repsOf_spec facts (fun i hi => (hw i hi).d) _ _ (fun q hq => ?_) ⟨by simp, fun i hi => ?_⟩) fun reps hreps => ?_
-      · obtain ⟨i, j⟩ := q
-        have := mem_pairs.mp hq
-        simp only [List.size_toArray]
-        omega
-      · have : (List.range ws.length).getD i 0 = i := by
-          have : i < ws.length := by simpa using hi
-          simp [List.getD_eq_getElem?_getD, this]
-        rw [this]
-        exact ⟨hi, rfl⟩
-      have hw' : ∀ i, i < (withReps ws.toArray reps).size → WinOk E (withReps ws.toArray reps)[i]! (deltaOf E ws.toArray[i]!) := fun i hi => by
-        rw [withReps_size] at hi
-        rw [withReps_get hi]
-        have := hw i hi
-        exact ⟨this.d, this.disp, this.lt, this.low, this.high, this.zlo, this.zhi, this.slo, this.shi⟩
-      refine Spec.bind (allApart_spec facts (δ := fun i => deltaOf E ws.toArray[i]!) hw' _ fun q hq => ?_) fun _ hap => ?_
-      · obtain ⟨i, j⟩ := q
-        have := mem_pairs.mp hq
-        dsimp only
-        omega
-      have hW := winsOk hw hreps hap
-      refine Spec.guard fun hknown => ?_
-      generalize hXd : ({ Ps := Ps, facts := factsOf tab vals c.tape.ops.toList {}, wins := withReps ws.toArray reps, calls := (callsOf c.tape vals).toArray, T := c.shape } : XEnv) = X
-      have hX : XOk E X fun i => deltaOf E ws.toArray[i]! := by rw [← hXd]; exact ⟨facts, hW, fun w a h1 h2 h3 h4 => winsKnown_ok hknown h1 h2 h3 h4⟩
-      have hC : CallsOk E X := callsOk eP eM hform hrun eT vn vc (by rw [← hXd]) (by rw [← hXd])
-      have hXP : X.Ps = Ps := by rw [← hXd]
-      have hXT : X.T = c.shape := by rw [← hXd]
-      intro t a t' hcrun ok'
-      revert hcrun ok'
-      revert t a t'
-      change Spec E _ _
-      by_cases hsl : c.limit < 2 ^ 40
-      · refine Spec.bind (runAll_spec (c0 := c.limit) (n := fuel) hX hC (by rw [eP, hXP]) (by rw [hXT, eM]; exact hD) (by omega) (base := base) (by rw [hXP, hXT, eM]; exact hS) (by omega) c.code _ 0 _ (fun j => by rw [hXT]; simp)) fun r hr => ?_
-        obtain ⟨okb, τ⟩ := r
-        obtain ⟨-, hr⟩ := hr
-        dsimp only at hr ⊢
-        refine Spec.bind Spec.table fun t1 ok1 => ?_
-        split
-        · rename_i un hun
-          obtain ⟨u1, u2⟩ := units_spec _ _ _ _ hrun hrefs (fun a ha => by cases ha) hun
-          refine Spec.guard fun hu => ?_
-          have hu := unitsOk_sound ok1 hrun eT (fun g hg => ?_) hu
-          · obtain ⟨b1, b2, b3, b4⟩ := hu
-            have uval : (opnd vals un).val E = fin.units := by rw [vc un (by omega), eT, u1]
-            rw [uval] at b4
-            have hends := hr (by omega) (X.T.start E.M) ⟨fun a c h => by simp at h, fun a v c h => by simp at h, fun a => .inl rfl⟩
-            have hcu : (c.limit : Int) - charge E τ = c.limit - fin.units.toNat := by omega
-            rw [show ((c.limit : Int) - (charge E { pc := 0, regs := #[], stk0 := 0 } : Nat)) = c.limit by simp [charge], hcu, hXT, hXP, eM] at hends
-            refine Spec.bind (Spec.except fun ss hss => hss) fun ss hss => ?_
-            obtain ⟨st1, st2⟩ := stores_spec hX.wins (fun k hk => by rw [vc k hk, eT]) _ _ _ hrun (by simp; omega) hrefs hss
-            simp only [List.append_nil] at st1
-            unfold finish Promise
-            rcases hends with ⟨d1, Mf, d2, d3⟩ | ⟨d1, d4, k, d2⟩
-            · replace d1 : okb = true := d1
-              rw [if_pos d1]
-              refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (deadOf_spec hX _) fun dead hdead => Spec.ensure fun hall => ⟨by omega, .inl ⟨Mf, d2, ?_⟩⟩
-              rw [st1, ← hXT]
-              exact stores_same hX eM (by rw [hXT]; exact hshape) d3 hdead hm hall
-            · replace d1 : okb = false := d1
-              rw [if_neg (by rw [d1]; decide)]
-              refine Spec.ensure fun hemp => ⟨by omega, .inr ⟨⟨k, d2⟩, ?_, d4⟩⟩
-              rw [st1, List.isEmpty_iff.mp hemp]
-              rfl
-          · unfold trueGuards at hg
-            rw [List.mem_filterMap] at hg
-            obtain ⟨o, ho, hg⟩ := hg
-            split at hg
-            · rename_i a
-              cases hg
-              obtain ⟨g1, g2⟩ := gheld a true ho
-              rw [vc a (by omega), eT]
-              simpa using g1
-            · cases hg
-        · exact Spec.fail
-      · -- a limit this large is refused
-        refine Spec.bind Spec.trivial fun r _ => ?_
-        obtain ⟨okb, τ⟩ := r
-        refine Spec.bind Spec.table fun t1 ok1 => ?_
-        dsimp only
-        split
-        · refine Spec.guard fun hu => ?_
-          exfalso
-          unfold unitsOk at hu
-          split at hu
-          · cases hu
-          · simp only [Bool.and_eq_true, decide_eq_true_eq] at hu
-            omega
-        · exact Spec.fail
-    · exact Spec.fail
+    have hrefs := refs_lt hform
+    obtain ⟨gheld, -⟩ := held hrun hform
+    by_cases hsl : c.limit < 2 ^ 40
+    · refine Spec.bind (runAll_spec (c0 := c.limit) (n := fuel) hX hC (by rw [eP, hXP]) (by rw [hXT, eM]; exact hD) (by omega) (base := base) (by rw [hXP, hXT, eM]; exact hS) (by omega) c.code _ 0 _ (fun j => by rw [hXT]; simp)) fun r hr => ?_
+      obtain ⟨okb, τ⟩ := r
+      obtain ⟨-, hr⟩ := hr
+      dsimp only at hr ⊢
+      refine Spec.bind Spec.table fun t1 ok1 => ?_
+      split
+      · rename_i un hun
+        obtain ⟨u1, u2⟩ := units_spec _ _ _ _ hrun hrefs (fun a ha => by cases ha) hun
+        refine Spec.guard fun hu => ?_
+        have hu := unitsOk_sound ok1 hrun eT (fun g hg => ?_) hu
+        · obtain ⟨b1, b2, b3, b4⟩ := hu
+          have uval : (opnd vals un).val E = fin.units := by rw [vc un (by omega), eT, u1]
+          rw [uval] at b4
+          have hends := hr (by omega) (X.T.start E.M) ⟨fun a c h => by simp at h, fun a v c h => by simp at h, fun a => .inl rfl⟩
+          have hcu : (c.limit : Int) - charge E τ = c.limit - fin.units.toNat := by omega
+          rw [show ((c.limit : Int) - (charge E { pc := 0, regs := #[], stk0 := 0 } : Nat)) = c.limit by simp [charge], hcu, hXT, hXP, eM] at hends
+          refine Spec.bind (Spec.except fun ss hss => hss) fun ss hss => ?_
+          obtain ⟨st1, st2⟩ := stores_spec hX.wins (fun k hk => by rw [vc k hk, eT]) _ _ _ hrun (by simp; omega) hrefs hss
+          simp only [List.append_nil] at st1
+          unfold finish Promise
+          rcases hends with ⟨d1, Mf, d2, d3⟩ | ⟨d1, d4, k, d2⟩
+          · replace d1 : okb = true := d1
+            rw [if_pos d1]
+            refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (deadOf_spec hX _) fun dead hdead => Spec.ensure fun hall => ⟨by omega, .inl ⟨Mf, d2, ?_⟩⟩
+            rw [st1, ← hXT]
+            exact stores_same hX eM (by rw [hXT]; exact hshape) d3 hdead hm hall
+          · replace d1 : okb = false := d1
+            rw [if_neg (by rw [d1]; decide)]
+            refine Spec.ensure fun hemp => ⟨by omega, .inr ⟨⟨k, d2⟩, ?_, d4⟩⟩
+            rw [st1, List.isEmpty_iff.mp hemp]
+            rfl
+        · unfold trueGuards at hg
+          rw [List.mem_filterMap] at hg
+          obtain ⟨o, ho, hg⟩ := hg
+          split at hg
+          · rename_i a
+            cases hg
+            obtain ⟨g1, g2⟩ := gheld a true ho
+            rw [vc a (by omega), eT]
+            simpa using g1
+          · cases hg
+      · exact Spec.fail
+    · -- a limit this large is refused
+      refine Spec.bind Spec.trivial fun r _ => ?_
+      obtain ⟨okb, τ⟩ := r
+      refine Spec.bind Spec.table fun t1 ok1 => ?_
+      dsimp only
+      split
+      · refine Spec.guard fun hu => ?_
+        exfalso
+        unfold unitsOk at hu
+        split at hu
+        · cases hu
+        · simp only [Bool.and_eq_true, decide_eq_true_eq] at hu
+          omega
+      · exact Spec.fail
 
 /-- **Two paths that hold on one state agree.** Certified paths of one shape and limit take the same units; both end,
 with the same accounts, or both fail. So it does not matter which of a structure's paths is tried first. -/

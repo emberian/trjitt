@@ -74,6 +74,7 @@ structure LowSt where
   words : Nat := 0
   puts : Array Put := #[]
   units : Src := .lit 0
+  rets : Array (Nat × Src) := #[]
 
 abbrev LowM := StateT LowSt (Except String)
 
@@ -341,7 +342,7 @@ def lowOp (i : Nat) : FissionOp → LowM Unit
     modify fun s => { s with puts := s.puts.push { w, a := at', x, d := none } }
   | .out a slot => do
     let x ← result E i a
-    if slot = 0 then modify fun s => { s with units := x }
+    modify fun s => if slot = 0 then { s with units := x } else { s with rets := s.rets.push (a, x) }
   | o => throw s!"operation {repr o}"
 
 end
@@ -390,7 +391,7 @@ def lower (t : FissionTape) : Except String (ByteArray × TapeCode) := do
       | i => pure i
     return (pushInsn b i, pc + i.slots)
   let text := pushInsn (pushInsn text (.alu64Imm .mov 0 0)) .exit
-  return (text, { inputs := s.inputs, acts := s.acts.toList, fail, puts := s.puts.toList, units := s.units })
+  return (text, { inputs := s.inputs, acts := s.acts.toList, fail, puts := s.puts.toList, units := s.units, rets := s.rets.toList })
 
 /-- The program the verifier makes of the code, when the code is right. -/
 def lowerChecked (t : FissionTape) : Except String (ByteArray × VerifiedProgram × TapeCode) := do

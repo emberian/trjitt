@@ -172,9 +172,11 @@ int32_t trjitt_certify_fission_tape(const uint8_t *const *elfs, const uint64_t *
  * (`TapeKept.lean`). `job` is the run as `Record.rdJob` reads it (`FissionRecord.lean`): the units it may take, the
  * shape of its accounts, its instruction, and the accounts' bytes. `out` receives (`Kept.words`):
  *   1, the units the path needs at most, the result it returns, the number of inputs and of results,
- *   where the units used are (as with the results), the size of the code in bytes;
+ *   where the units used are (as with the results), the size of the code in bytes, the number of bytes the program
+ *   returns and of the words they are in;
  *   the inputs: a word of the frame, and the address of the eight account bytes it holds before the run;
  *   the results: width, address, then 0 and the word of the frame that has the value, or 1 and the value;
+ *   the words of the return data: 0 and the word of the frame, or 1 and the value;
  *   the code: an sBPF version 0 text for the compiler without its optimizer, entered at its start with a frame of
  *   4,096 bytes. It returns 1 when the path holds. Otherwise nothing it left means anything.
  * Returns the number of words, which can be more than `n_out`: then nothing was written. 0: there is no such path,

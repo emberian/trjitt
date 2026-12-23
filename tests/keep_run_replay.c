@@ -60,7 +60,7 @@ static const char *run(const Path *p, const Run *r, uint8_t *const *out, uint64_
 }
 int main(int argc, char **argv) {
     enum { MAXP = 4096 }; Run *R = calloc((size_t)argc, sizeof(Run)); Path *P = calloc(MAXP, sizeof(Path)); int np = 0;
-    long kept = 0, refused = 0, held = 0, other = 0, miss = 0, wrong = 0; double keep_ns = 0, comp_ns = 0, run_ns = 0; long timed = 0;
+    long rets = 0, kept = 0, refused = 0, held = 0, other = 0, miss = 0, wrong = 0; double keep_ns = 0, comp_ns = 0, run_ns = 0; long timed = 0;
     for (int f = 2; f < argc; f++) {
         Run *r = &R[f]; if (load(r, argv[f])) { fprintf(stderr, "%s\n", argv[f]); continue; }
         const uint64_t *x = r->w + r->after; if (x[0] != 0ULL) continue;    /* the machine stopped it */
@@ -83,15 +83,15 @@ int main(int argc, char **argv) {
         uint64_t cap = 1U << 20; uint64_t *k = malloc(cap * 8U); double t0 = now();
         const int64_t n = trjitt_keep_run((const uint8_t *)elf, ez, r->w, r->n, k, cap); keep_ns += now() - t0; free(elf);
         if (n <= 0) { if (n == 0 && strstr((char *)k, "inner call")) other++; else { refused++; if (getenv("WHY")) printf("%s: %s\n", argv[f], n ? "?" : (char *)k); } free(k); continue; }
-        Path *p = &P[np]; p->r = malloc(sizeof(Run)); if (load(p->r, argv[f])) continue; p->k = k; p->n_in = k[3]; p->n_put = k[4]; p->in = k + 8; p->put = p->in + 2U * p->n_in; TrjittHostProgram *h = NULL;
+        Path *p = &P[np]; p->r = malloc(sizeof(Run)); if (load(p->r, argv[f])) continue; p->k = k; p->n_in = k[3]; p->n_put = k[4]; p->in = k + 10; p->put = p->in + 2U * p->n_in; TrjittHostProgram *h = NULL;
         const TrjittHostConfig cfg = { .text_vaddr = 0x100000000ULL, .max_call_depth = 64U }; t0 = now();
-        const int64_t rc = trjitt_host_compile_with_config((const uint8_t *)(p->put + 4U * p->n_put), k[7], 0U, 0U, &cfg, &h); comp_ns += now() - t0;
+        const int64_t rc = trjitt_host_compile_with_config((const uint8_t *)(p->put + 4U * p->n_put + 2U * k[9]), k[7], 0U, 0U, &cfg, &h); comp_ns += now() - t0;
         if (rc != 0 || !(p->fn = trjitt_host_fn_ptr(h))) { printf("%s does not compile: %lld\n", argv[f], (long long)rc); wrong++; continue; }
-        kept++; np++; f--; /* the run itself goes over its own path next */
+        kept++; rets += k[8] != 0U; np++; f--; /* the run itself goes over its own path next */
         free(R[f + 1].w - 4);
     }
     (void)miss;
-    printf("paths %ld, runs on them %ld, WRONG %ld; with inner calls %ld, not kept %ld; keep %.2f ms, compile %.2f ms a path; %.0f ns a run with gathering and writing\n",
-           kept, held, wrong, other, refused, keep_ns / 1e6 / (double)(kept ? kept : 1), comp_ns / 1e6 / (double)(kept ? kept : 1), run_ns / (double)(timed ? timed : 1));
+    printf("paths %ld (%ld with return data), runs on them %ld, WRONG %ld; with inner calls %ld, not kept %ld; keep %.2f ms, compile %.2f ms a path; %.0f ns a run with gathering and writing\n",
+           kept, rets, held, wrong, other, refused, keep_ns / 1e6 / (double)(kept ? kept : 1), comp_ns / 1e6 / (double)(kept ? kept : 1), run_ns / (double)(timed ? timed : 1));
     return wrong != 0 || kept == 0;
 }

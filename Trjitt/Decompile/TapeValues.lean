@@ -123,13 +123,13 @@ theorem unitsOn_cons (o : FissionOp) (l : List FissionOp) (u : UInt64) : unitsOn
 theorem run_passed (hV : Values t M T) (hok : tapeOk t = true) (hp : plain t = true) (hg : ∀ i, i < t.ops.size → Passed T t.ops[i]!) :
     ∀ (n i : Nat) (s : TSt), i + n = t.ops.size → At t T i s →
       ∃ s', trun Ps t M (t.ops.toList.drop i) s = some s' ∧ s'.stores = storesOn T (t.ops.toList.drop i) ++ s.stores ∧
-        s'.units = unitsOn T (t.ops.toList.drop i) s.units := by
+        s'.units = unitsOn T (t.ops.toList.drop i) s.units ∧ At t T t.ops.size s' := by
   intro n
   induction n with
   | zero =>
-    intro i s hi _
+    intro i s hi h
     rw [List.drop_eq_nil_of_le (by simp; omega)]
-    exact ⟨s, rfl, rfl, rfl⟩
+    exact ⟨s, rfl, rfl, rfl, by rw [← hi]; exact h⟩
   | succ n ih =>
     intro i s hi h
     have hi' : i < t.ops.size := by omega
@@ -139,20 +139,26 @@ theorem run_passed (hV : Values t M T) (hok : tapeOk t = true) (hp : plain t = t
       rw [getElem!_pos t.ops i hi']
       exact hp i hi'
     obtain ⟨s1, h1, h2, h3, h4⟩ := step_passed (Ps := Ps) hV hok hi' h hp' (hg i hi')
-    obtain ⟨s2, g1, g2, g3⟩ := ih (i + 1) s1 (by omega) h2
+    obtain ⟨s2, g1, g2, g3, g4⟩ := ih (i + 1) s1 (by omega) h2
     have e : t.ops.toList.drop i = t.ops[i]! :: t.ops.toList.drop (i + 1) := by
       rw [getElem!_pos t.ops i hi', List.drop_eq_getElem_cons (by simpa using hi')]
       simp
-    refine ⟨s2, ?_, ?_, ?_⟩
+    refine ⟨s2, ?_, ?_, ?_, g4⟩
     · rw [e, trun, h1]; exact g1
     · rw [e, storesOn_cons, g2, h3, List.append_assoc]
     · rw [e, unitsOn_cons, g3, h4]
+
+/-- ... and its values are the table's. -/
+theorem trun_of_passed (hV : Values t M T) (hok : tapeOk t = true) (hp : plain t = true) (hg : ∀ i, i < t.ops.size → Passed T t.ops[i]!) :
+    ∃ fin, trun Ps t M t.ops.toList { vals := t.consts } = some fin ∧ At t T t.ops.size fin := by
+  obtain ⟨s, h1, -, -, h4⟩ := run_passed (Ps := Ps) hV hok hp hg t.ops.size 0 { vals := t.consts } (by omega) ⟨rfl, fun k hk => (hV.const k hk).symm⟩
+  exact ⟨s, h1, h4⟩
 
 /-- **A tape all of whose guards pass evaluates**, to the stores and the units of the table. -/
 theorem evalTape_of_passed (hV : Values t M T) (hok : tapeOk t = true) (hp : plain t = true) (hg : ∀ i, i < t.ops.size → Passed T t.ops[i]!) :
     evalTape Ps t M = some (applyStores M (storesOn T t.ops.toList), unitsOn T t.ops.toList 0) := by
   have h0 : At t T 0 { vals := t.consts } := ⟨rfl, fun k hk => (hV.const k hk).symm⟩
-  obtain ⟨s, h1, h2, h3⟩ := run_passed (Ps := Ps) hV hok hp hg t.ops.size 0 _ (by omega) h0
+  obtain ⟨s, h1, h2, h3, -⟩ := run_passed (Ps := Ps) hV hok hp hg t.ops.size 0 _ (by omega) h0
   simp only [List.drop_zero, List.append_nil] at h1 h2 h3
   unfold evalTape
   rw [h1, Option.map_some, h2, h3]

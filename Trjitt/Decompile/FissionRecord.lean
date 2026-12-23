@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Trjitt.Decompile.FissionTapeCheck
+import Trjitt.Decompile.FissionRetCheck
 
 /-!
 # Recording a path with the checker's own machine
@@ -356,11 +356,12 @@ def unitsAtom (τ : XSt) : TM Atom :=
 def mostUnits (τ : XSt) : Nat := τ.used + (τ.hops.map (·.2)).sum
 
 /-- **Record the path** that the transaction `T` of one instruction takes on the accounts `S`, with `limit` units. The certificate names
-the most the path can take, which is all it needs (`certifyFissionTree_from`). -/
-def record (Ps : Array Prog) (T : Shape) (S : Store) (limit : Nat) : Except String Cert := do
+the most the path can take, which is all it needs (`certifyFissionTree_from`). Beside it, where the tape has what the program returns:
+the values that its `out` operations with a slot other than 0 name. -/
+def recordRet (Ps : Array Prog) (T : Shape) (S : Store) (limit : Nat) : Except String (Cert × RetHint) := do
   let M := T.start S.get
   let X : XEnv := { Ps, facts := {}, wins := #[], calls := #[], T }
-  let go : RecM (UInt64 × Array (MemWidth × Nat × Atom) × Atom × Nat) := do
+  let go : RecM (UInt64 × Array (MemWidth × Nat × Atom) × Atom × Nat × Nat × Array Atom) := do
     let (r, τ) ← recProgram Ps T M stepLimit
     let u ← lift (unitsAtom τ)
     if (← worth Ps M u).toNat > limit then throw "out of units"
@@ -371,10 +372,13 @@ def record (Ps : Array Prog) (T : Shape) (S : Store) (limit : Nat) : Except Stri
       let _ ← settle Ps M g
     let ws := if r = 0 then storeWords (changed X τ) (τ.fixed.size + 1) 0 #[] else #[]
     let ss ← ws.mapM fun (w, a, cs) => do return (w, a, ← lift (word (noFrame X) cs))
-    return (r, ss, u, most)
-  let ((r, ss, u, most), s) ← go.run {}
+    if r ≠ 0 then return (r, ss, u, most, 0, #[])
+    let some rs := τ.ret | throw "return data not known"
+    let ret ← (Array.range ((rs.length + 7) / 8)).mapM fun j => lift (word (noFrame X) ((rs.drop (8 * j)).take 8))
+    return (r, ss, u, most, rs.length, ret)
+  let ((r, ss, u, most, len, ret), s) ← go.run {}
   let depth := s.tab.nodes.size + 1
-  let emit : OutM Unit := do
+  let emit : OutM (Array Nat) := do
     for (x, p) in s.guards do
       let i ← number s.tab depth x
       let _ ← put (.guard i p)
@@ -383,8 +387,15 @@ def record (Ps : Array Prog) (T : Shape) (S : Store) (limit : Nat) : Except Stri
       let _ ← put (.store w i a)
     let i ← number s.tab depth u
     let _ ← put (.out i 0)
-  let ((), o) ← emit.run {}
-  return { tape := { consts := o.consts, ops := o.ops.map (fixNums o.consts.size), calls := #[], ros := Array.range Ps.size }, shape := T, wins := #[], limit := most, code := r }
+    ret.mapIdxM fun j x => do
+      let i ← number s.tab depth x
+      let _ ← put (.out i (j + 1))
+      return i
+  let (rets, o) ← emit.run {}
+  return ({ tape := { consts := o.consts, ops := o.ops.map (fixNums o.consts.size), calls := #[], ros := Array.range Ps.size }, shape := T, wins := #[], limit := most, code := r },
+    { len, words := rets.map (fixNum o.consts.size) })
+
+def record (Ps : Array Prog) (T : Shape) (S : Store) (limit : Nat) : Except String Cert := (·.1) <$> recordRet Ps T S limit
 
 /-! ## Reading what is to be recorded -/
 

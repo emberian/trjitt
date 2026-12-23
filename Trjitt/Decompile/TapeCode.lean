@@ -248,6 +248,8 @@ structure TapeCode where
   fail   : Nat
   puts   : List Put
   units  : Src
+  /-- Values of the tape that are wanted beside the results, by number, and where they lie. -/
+  rets   : List (Nat × Src) := []
   deriving Inhabited
 
 def Src.read (d : ByteArray) : Src → UInt64
@@ -287,7 +289,7 @@ def codeOk (prog : VerifiedProgram) (t : FissionTape) (C : TapeCode) : Bool :=
     | none => false
     | some (σ, l) => (List.range t.ops.size).all (tested t l) && putsOk t σ t.ops.toList C.puts &&
         match unitsAt t.ops.toList none with
-        | some u => srcOk t σ u C.units
+        | some u => srcOk t σ u C.units && C.rets.all fun p => decide (p.1 < t.consts.size + t.ops.size) && srcOk t σ p.1 p.2
         | none => false
 
 end Trjitt.Decompile.TapeCode

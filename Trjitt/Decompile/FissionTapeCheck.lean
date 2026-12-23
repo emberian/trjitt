@@ -255,7 +255,7 @@ def storesOf (X : XEnv) (vals : Array Atom) : List FissionOp → Except String (
   | .storex w a b at' :: l => do
     let d := opnd vals b
     match (List.range X.wins.size).find? fun w' =>
-        X.wins[w']!.d = d ∧ X.wins[w']!.lo ≤ at' ∧ at' + w.bytes.toNat ≤ X.wins[w']!.hi ∧ (X.wins[w']!.wrote ∨ X.wins[w']!.fixedAt) with
+        X.wins[w']!.d = d ∧ X.wins[w']!.lo ≤ at' ∧ at' + w.bytes.toNat ≤ X.wins[w']!.hi with
     | some w' => return ⟨if X.wins[w']!.fixedAt then none else some w', at', w, opnd vals a⟩ :: (← storesOf X vals l)
     | none => .error "a store through no window"
   | _ :: l => storesOf X vals l
@@ -268,15 +268,10 @@ def cellOf (X : XEnv) (τ : XSt) (s : StoreAt) (i : Nat) : Cell :=
     | some (v, c) => if v = X.wins[w]!.rep then c else .unk
     | none => .srcx (s.a + i) X.wins[w]!.rep
 
-/-- Byte `i` of the value `x` is what the cell `c` holds. -/
-def sameByte (X : XEnv) (t : Tab) (x : Atom) (i : Nat) (c : Cell) : Bool := c = storeCell (noFrame X) t x i || byteFrom t 10 x i = some c
-
 /-- A store leaves what the programs left there. -/
 def storeOk (X : XEnv) (τ : XSt) (s : StoreAt) : TM Bool := do
   let cs := (List.range s.w.bytes.toNat).map (cellOf X τ s)
   if .unk ∈ cs ∨ (s.win = none ∧ ¬ (List.range s.w.bytes.toNat).all (fun i => clearOf X false (s.a + i)) = true) then return false
-  let t ← table
-  if ((List.range s.w.bytes.toNat).all fun i => sameByte X t s.x i (cellOf X τ s i)) = true then return true
   let x ← word (noFrame X) cs
   return x = s.x
 
@@ -358,7 +353,8 @@ def winsKnown (T : Shape) (ws : Array Win) : Bool := ws.all fun W =>
 /-- The accounts fit the memory's slots. -/
 def shapeOk (T : Shape) : Bool := T.accts.size ≤ 125 && T.accts.all fun x => x.dlen + 8 ≤ 2 ^ 24
 
-def certifyTM (Ps : Array Prog) (c : Cert) : TM Unit := do
+/-- The tape's values, and what holds for the whole check: what its guards say, its windows and its calls. -/
+def envTM (Ps : Array Prog) (c : Cert) : TM (Array Atom × XEnv) := do
   ensure (tapeOk c.tape = true) "form"
   ensure (shapeOk c.shape = true) "accounts"
   let ops := c.tape.ops.toList
@@ -370,7 +366,11 @@ def certifyTM (Ps : Array Prog) (c : Cert) : TM Unit := do
   let wins := withReps ws.toArray reps
   allApart facts wins (pairs wins.size)
   ensure (winsKnown c.shape wins = true) "a window past the end of its account"
-  let X : XEnv := { Ps := Ps, facts := facts, wins := wins, calls := (callsOf c.tape vals).toArray, T := c.shape }
+  return (vals, { Ps := Ps, facts := facts, wins := wins, calls := (callsOf c.tape vals).toArray, T := c.shape })
+
+def certifyTM (Ps : Array Prog) (c : Cert) : TM Unit := do
+  let (vals, X) ← envTM Ps c
+  let ops := c.tape.ops.toList
   let (ok, τ) ← runAll X c.code 0 c.shape.ixs.toList { pc := 0, regs := #[], stk0 := 0 }
   let t ← table
   let some u := unitsAt ops none | fail "compute units"

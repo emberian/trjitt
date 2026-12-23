@@ -64,13 +64,10 @@ theorem unitsOk_mono {tp : FissionTape} {tab : Tab} {guards : List Atom} {τ : X
 
 theorem certifyTM_limit {Ps : Array Prog} {c : Cert} {L : Nat} (h : c.limit ≤ L) (hL : L < 2 ^ 40) : (certifyTM Ps c).Le (certifyTM Ps { c with limit := L }) := by
   unfold certifyTM
-  refine .bind .rfl fun _ => .bind .rfl fun _ => .bind .rfl fun vals => .bind .rfl fun tab => ?_
+  refine .bind .rfl fun q => .bind .rfl fun r => .bind .rfl fun t => ?_
   dsimp only
   split
-  · refine .bind .rfl fun reps => .bind .rfl fun _ => .bind .rfl fun _ => .bind .rfl fun r => .bind .rfl fun t => ?_
-    split
-    · exact .bind (.ensure (unitsOk_mono h hL)) fun _ => .rfl
-    · exact .rfl
+  · exact .bind (.ensure (unitsOk_mono h hL)) fun _ => .rfl
   · exact .rfl
 
 /-- **What is certified with a limit is certified with every larger one.** -/

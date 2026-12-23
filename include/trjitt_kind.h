@@ -3,8 +3,8 @@
  * trjitt_kind.h
  * Code for one kind of runs of a program (the program, and what it is asked to do), made from some of them.
  *
- * `trjitt_kind_build` runs the program on the given runs, merges the ways they took into one graph, writes the graph as code and has both checked. The
- * code does less than the program: values that are known need no instructions, stores that nobody reads are left out. What the runs did not show
+ * `trjitt_kind_build` runs the program on the given runs, merges the ways they took into one graph and writes the graph as code. Both are right by their
+ * making (`Trjitt/Decompile/KindSynth.lean`); nothing is checked afterwards and no graph is refused. The code does less than the program: values that are known need no instructions, stores that nobody reads are left out. What the runs did not show
  * makes it give up. The theorem is `kept_kind_sound` (`Trjitt/Decompile/KindKept.lean`): if the code ends with a hit, the program ends well on the same
  * memory with the same result, units, return data and accounts; if not, the undo program puts every account back.
  */
@@ -26,7 +26,7 @@ typedef struct TrjittKind TrjittKind;
  *   length, whether it may be written, and its bytes.
  * Bytes are filled up to words. A run starts as the runtime starts the program, with the input at 0x400000000.
  * 0: `*out` has the kind. 1: there is none, and `why` says why, if it is not NULL. -1: an argument is missing. -10: the runtime did not start, or the
- * code could not be mapped. It takes from milliseconds to seconds; call it on a thread of its own. */
+ * code could not be mapped. It takes milliseconds, and some seconds where the runs are long; call it on a thread of its own. */
 int64_t trjitt_kind_build(const uint8_t *elf, uint64_t elf_len, const uint64_t *job, uint64_t n_job, TrjittKind **out, char *why, uint64_t n_why);
 
 /* Runs the kind in place of the program. `ctx` is set up as for the program's own image: registers, units, regions, callback, a zeroed stack of 262144

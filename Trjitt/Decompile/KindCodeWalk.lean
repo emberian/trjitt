@@ -293,7 +293,6 @@ theorem qlog_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true
     (hr : QRel L Y m₀ s ρ m q) (hrun : runFuel Q sys N q = .halt c z) :
     (c ≠ .ok ∧ Undoable L Y m₀ z.mem) ∨ ∃ q' n, N = n + 3 ∧ runFuel Q sys n q' = .halt c z ∧ SameData q q' ∧ QRel L Y m₀ s' ρ m q' ∧ s'.st.n = s.st.n := by
   unfold qlog at h
-  dsimp only at h
   split at h
   rotate_left
   · cases h
@@ -301,7 +300,12 @@ theorem qlog_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true
   split at h
   rotate_left
   · cases h
-  rename_i d r off r₁ d' off₁ r₂ b off₂ i0 i1 i2
+  rename_i i0 i1 i2
+  unfold qpair at h
+  split at h
+  rotate_left
+  · cases h
+  rename_i d r off r₁ d' off₁ r₂ b off₂
   split at h
   rotate_left
   · cases h

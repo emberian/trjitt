@@ -25,17 +25,19 @@ structure Seen where
   /-- The targets of a `callx`, and where an `exit` went back to. -/
   goes : Std.HashMap Nat (Array UInt64)
   count : Array Nat
+  /-- The step at which it was reached last. -/
+  last : Array Nat
   /-- What a system call was given: for a register, or (from 8 on) an entry of a table, the regions it pointed to and its greatest length. -/
   given : Std.HashMap (Nat × Nat) (UInt8 × UInt64) := {}
-  /-- The end of the stack that was used. -/
-  deep : UInt64 := 0x200001000
+  /-- The least and the greatest address on the stack, for the same, and for an access itself (`accessKey`). -/
+  onStack : Std.HashMap (Nat × Nat) (UInt64 × UInt64) := {}
   runs : Nat := 0
   steps : Nat := 0
   deriving Inhabited
 
 def Seen.new (P : VerifiedProgram) : Seen :=
   let z : ByteArray := ⟨Array.replicate (P.numSlots + 1) 0⟩
-  { flags := z, pred := Array.replicate (P.numSlots + 1) 0, area := z, goes := {}, count := Array.replicate (P.numSlots + 1) 0 }
+  { flags := z, pred := Array.replicate (P.numSlots + 1) 0, area := z, goes := {}, count := Array.replicate (P.numSlots + 1) 0, last := Array.replicate (P.numSlots + 1) 0 }
 
 def Seen.has (s : Seen) (pc : Nat) (b : UInt8) : Bool := s.flags.get! pc &&& b != 0
 
@@ -43,15 +45,24 @@ def Seen.arrive (s : Seen) (src dst : Nat) : Seen :=
   if dst ≥ s.pred.size then s else
   let p := s.pred[dst]!
   let f := s.flags.get! dst ||| 1 ||| (if p != 0 && p != src + 1 then 8 else 0)
-  { s with flags := s.flags.set! dst f, pred := if p = 0 then s.pred.set! dst (src + 1) else s.pred, count := s.count.modify dst (· + 1) }
+  { s with flags := s.flags.set! dst f, pred := if p = 0 then s.pred.set! dst (src + 1) else s.pred, count := s.count.modify dst (· + 1), last := s.last.set! dst (s.steps + 1) }
 
 def Seen.goto (s : Seen) (pc : Nat) (a : UInt64) : Seen :=
   let l := s.goes.getD pc #[]
   if l.contains a then s else { s with goes := s.goes.insert pc (l.push a) }
 
+/-- A place on the stack was used. -/
+def Seen.touch (s : Seen) (k : Nat × Nat) (a : UInt64) : Seen :=
+  if a >>> 32 != 2 then s else
+  match s.onStack[k]? with
+  | some (l, h) => if l ≤ a && a ≤ h then s else { s with onStack := s.onStack.insert k (min l a, max h a) }
+  | none => { s with onStack := s.onStack.insert k (a, a) }
+
+def accessKey : Nat := 1000
+
 def Seen.give (s : Seen) (pc i : Nat) (a n : UInt64) : Seen :=
   let (r, m) := s.given.getD (pc, i) (0, 0)
-  { s with given := s.given.insert (pc, i) (r ||| regionBit a, max m n), deep := if a >>> 32 = 2 then max s.deep (a + 1024) else s.deep }
+  { s.touch (pc, i) a with given := s.given.insert (pc, i) (r ||| regionBit a, max m n) }
 
 /-- The memory that a system call is given. -/
 def Seen.call (s : Seen) (st : VmState) (h : UInt32) : Seen :=
@@ -69,16 +80,16 @@ def Seen.watch (s : Seen) (P : VerifiedProgram) (st : VmState) : Seen :=
   let mark (s : Seen) (b : UInt8) : Seen := { s with flags := s.flags.set! pc (s.flags.get! pc ||| b) }
   let area (s : Seen) (r : Reg) (off : Int16) : Seen :=
     let a := st.getReg r + offV off
-    { s with area := s.area.set! pc (s.area.get! pc ||| regionBit a), deep := if a >>> 32 = 2 then max s.deep (a + 8) else s.deep }
+    { s.touch (pc, accessKey) a with area := s.area.set! pc (s.area.get! pc ||| regionBit a) }
   match P.insns[pc]! with
   | some (.ldx _ _ r off) | some (.stx _ r _ off) | some (.stImm _ r off _) => area s r off
   | some (.jcc64Imm c d _ imm) => mark s (if evalJcc64 c (st.getReg d) (sext32To64 imm) then 2 else 4)
   | some (.jcc64Reg c d r _) => mark s (if evalJcc64 c (st.getReg d) (st.getReg r) then 2 else 4)
   | some (.jcc32Imm c d _ imm) => mark s (if evalJcc32 c (st.getReg d) (sext32To64 imm) then 2 else 4)
   | some (.jcc32Reg c d r _) => mark s (if evalJcc32 c (st.getReg d) (st.getReg r) then 2 else 4)
+  | some (.callReg r) => s.goto pc (st.getReg r)
   -- the smaller operand of an addition: is it an index?
   | some (.alu64Reg .add d r) => s.give pc 0 0 (min (st.getReg d) (st.getReg r))
-  | some (.callReg r) => s.goto pc (st.getReg r)
   | some (.callSyscall h) => s.call st h
   | some .exit => if st.frames.size > 0 then s.goto pc st.frames.back!.returnPc.toUInt64 else s
   | _ => s

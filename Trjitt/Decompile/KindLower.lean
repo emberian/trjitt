@@ -1,14 +1,14 @@
 -- SPDX-License-Identifier: Apache-2.0
-import Trjitt.Decompile.KindCode
+import Trjitt.Decompile.KindWritten
 
 /-!
-# Writing the code of a merged graph
+# The allocator that writes a merged graph's code
 
-`lowerKind` writes a graph as one sBPF program for version 0, and the notes that `codeOk` wants. Nothing here is trusted.
+`lowerKind` writes a graph as one sBPF program. All here is advice: which registers and words of the stack hold what, and which instruction comes next (`Pen`).
+`scribe` writes them down and keeps the notes, so what comes out is right by its making (`KindWritten.lean`), whatever is decided here.
 
 The registers `r0 .. r9` hold values of the graph; what does not fit goes to words of the stack that the graph does not touch. The first jump that
-is written to a node decides where the node finds its parameters: where they are just then. The others move them there. Of two sides of a branch the
-one behind it is written first, the other later.
+is written to a node decides where the node finds its parameters: where they are just then. The others move them there.
 
 What has to hold at a node is only known when all jumps to it are written: how far the journal is, what is in it, bounds, known words of memory. The
 first jump proposes, and where another one can not keep to it the claim is weakened and all is written again (`Claim`).
@@ -66,12 +66,6 @@ def near (a b : UInt64) : Option Int16 :=
 
 /-! ## The graph in one line -/
 
-/-- Reads of a tree by position: operations are counted in the order a tree is written out. -/
-def GTree.size : GTree → Nat
-  | .op _ k => 1 + k.size
-  | .br _ _ _ _ y n => 1 + n.size + y.size
-  | _ => 1
-
 def Vl.vars : Vl → List Nat | .k _ => [] | .v i _ => [i]
 
 def GTree.uses : GTree → Nat → Array (Array Nat) → Array (Array Nat)
@@ -94,13 +88,22 @@ where
 /-- What the first jump to a node claimed, or what is left of that. -/
 structure Claim where
   top : UInt64 := 0
-  noLog : List Vl := []
-  noBnd : List Nat := []
-  noCell : List UInt64 := []
   raised : Nat := 0
-  /-- How far the journal is differs from time to time: it is the last parameter. -/
+  /-- How far the journal is differs from way to way: it is the parameter that no operation reads. -/
   moving : Bool := false
   deriving Inhabited
+
+/-- What the writer learned in the rounds before. Places are pairs of a node and a position in its tree. -/
+structure Plan where
+  claims : Array Claim
+  /-- What a jump passes to a node where the journal moves, by its place in the graph as it was built. -/
+  tops : Std.HashMap (Nat × Nat) Vl := {}
+  /-- That place for the place where the writer sees the jump. -/
+  ids : Std.HashMap (Nat × Nat) Nat := {}
+  deriving Inhabited
+
+def Plan.extra (p : Plan) : Array Bool := p.claims.map (·.moving)
+def Plan.ghost (p : Plan) (j q : Nat) : Vl := p.tops.getD (j, q) (.k q.toUInt64)
 
 /-- Where a node finds things. -/
 structure Entry where
@@ -108,14 +111,6 @@ structure Entry where
   /-- Words of the stack, by number in the pool, and what they hold. -/
   words : List (Nat × Vl)
   st : QSt
-  label : Nat
-  deriving Inhabited
-
-inductive Item where
-  | insn (i : Insn)
-  | jcc (i : Insn) (label : Nat)
-  | goto (label : Nat)
-  | label (l : Nat)
   deriving Inhabited
 
 /-- The state in a tree. -/
@@ -126,17 +121,25 @@ structure Lo where
   deriving Inhabited
 
 structure LW where
-  items : Array Item := #[]
-  labels : Nat := 1
+  /-- What to write next. -/
+  pens : Array Pen := #[]
   entries : Array (Option Entry)
-  /-- Nodes to write, and sides of branches. -/
-  todo : List (Nat × Nat × Lo × GTree × Nat × Nat) := []
-  written : Array Bool
-  claims : Array Claim
+  plan : Plan
+  /-- Nodes whose notes had to be weakened: their code is written again. -/
+  dirty : List Nat := []
+  /-- The graph has to have another shape: all is written again. -/
   again : Bool := false
   lo : Lo
-  /-- How far the journal is at the end of a tree, by node and position. -/
-  tops : Std.HashMap (Nat × Nat) Vl := {}
+  /-- Why some code is missing. -/
+  why : Array String := #[]
+  deriving Inhabited
+
+/-- What to remember along a way: the words of the pool, where we are in the tree, and where this side of it ends. -/
+structure Spot where
+  node : Nat
+  words : Array (Option Vl)
+  pos : Nat
+  stop : Nat
   deriving Inhabited
 
 structure LEnv where
@@ -158,12 +161,13 @@ def r10 : UInt64 := 0x200001000
 section
 variable (E : LEnv)
 
-def emitI (i : Insn) : LM Unit := modify fun w => { w with items := w.items.push (.insn i) }
-def item (i : Item) : LM Unit := modify fun w => { w with items := w.items.push i }
-def newLabel : LM Nat := do let w ← get; set { w with labels := w.labels + 1 }; return w.labels
+def pen (p : Pen) : LM Unit := modify fun w => { w with pens := w.pens.push p }
+def emitI (i : Insn) : LM Unit := pen (.put i)
 def modLo (f : Lo → Lo) : LM Unit := modify fun w => { w with lo := f w.lo }
 def setR (r : Nat) (x : Option Vl) : LM Unit := modLo fun l => { l with regs := l.regs.setIfInBounds r x }
-def setW (j : Nat) (x : Option Vl) : LM Unit := modLo fun l => { l with words := l.words.setIfInBounds j x }
+/-- A word gets a value. The words behind the last one that was ever used are not there yet. -/
+def putWord (a : Array (Option Vl)) (j : Nat) (x : Option Vl) : Array (Option Vl) := (if j < a.size then a else a ++ Array.replicate (j + 1 - a.size) none).setIfInBounds j x
+def setW (j : Nat) (x : Option Vl) : LM Unit := modLo fun l => { l with words := putWord l.words j x }
 
 /-- What is needed from here on: the uses in this tree, where we are, and where it ends. -/
 structure Near where
@@ -185,16 +189,25 @@ def sameBase : Vl → Vl → Bool
 /-- The place holds the variable of `x`, moved by some constant. -/
 def holds (y : Option Vl) (x : Vl) : Bool := match y with | some y => sameBase y x | none => false
 
-def Lo.inReg (l : Lo) (x : Vl) (skip : Nat → Bool := fun _ => false) : Option Nat := (List.range 10).find? fun r => !skip r && holds l.regs[r]! x
-def Lo.inWord (l : Lo) (x : Vl) (skip : Nat → Bool := fun _ => false) : Option Nat := (List.range l.words.size).find? fun k => !skip k && holds l.words[k]! x
+/-- The first place from `i` on that holds the variable of `x`. -/
+@[specialize] def scan (a : Array (Option Vl)) (x : Vl) (skip : Nat → Bool) (i : Nat) : Option Nat :=
+  if h : i < a.size then if holds a[i] x && !skip i then some i else scan a x skip (i + 1) else none
+termination_by a.size - i
+
+@[inline] def Lo.inReg (l : Lo) (x : Vl) (skip : Nat → Bool := fun _ => false) : Option Nat := scan l.regs x skip 0
+@[inline] def Lo.inWord (l : Lo) (x : Vl) (skip : Nat → Bool := fun _ => false) : Option Nat := scan l.words x skip 0
 
 def Near.idle (N : Near) (y : Option Vl) : Bool := match y with | some (.v i _) => (N.next i).isNone | _ => true
 
-/-- A word that nobody needs. -/
+/-- A word that nobody needs: one that was used before, or the next. The first two have their own use. -/
+def Near.free (N : Near) (ws : Array (Option Vl)) (pool : Nat) (taken : Nat → Bool := fun _ => false) : Option Nat :=
+  match (Array.range ws.size).findSome? fun k => if 2 ≤ k && !taken k && N.idle ws[k]! then some k else none with
+  | some k => some k
+  | none => (List.range 64).findSome? fun i => let k := max 2 ws.size + i; if k < pool && !taken k then some k else none
+
 def freeWord (N : Near) : LM Nat := do
-  let ws := (← get).lo.words
-  match (List.range (ws.size - 2)).find? fun j => match ws[j + 2]! with | none => true | some (.k _) => true | some (.v i _) => (N.next i).isNone with
-  | some j => return j + 2
+  match N.free (← get).lo.words E.pool.size with
+  | some j => return j
   | none => throw "no word is free"
 
 /-- The address of a word of the pool is near `r10`, or it is not used. -/
@@ -207,7 +220,7 @@ def vacate (N : Near) (r : Nat) : LM Unit := do
     if (N.next i).isSome then
       let elsewhere := (l.inReg (.v i c) (· == r)).isSome || (l.inWord (.v i c)).isSome
       if !elsewhere then
-        let j ← freeWord N
+        let j ← freeWord E N
         emitI (.stx .b8 10 r.toUInt8 (← wordOffset E j))
         setW j (some (.v i c))
   setR r none
@@ -238,7 +251,7 @@ def loadConst (r : Nat) (c : UInt64) : LM Unit := do
 
 def findR (p : Vl → Bool) : LM (Option Nat) := do
   let l := (← get).lo
-  return (List.range 10).find? fun r => match l.regs[r]! with | some x => p x | none => false
+  return l.regs.findIdx? fun y => match y with | some x => p x | none => false
 
 /-- Put `x`, which is not a constant, into register `r`, whose content nobody needs any more but for `x` itself. -/
 def place_ (N : Near) (keep : List Nat) (r : Nat) (x : Vl) : LM Unit := do
@@ -333,17 +346,15 @@ def address (N : Near) (keep : List Nat) (a : Vl) : LM (Nat × Int16) := do
 
 /-! ## Operations -/
 
-def missLabel : Nat := 0
-
-/-- `if c a b goto label`, with a constant on the right. -/
-def jumpIf (N : Near) (c : JmpCond) (a b : Vl) (label : Nat) : LM Unit := do
+/-- `if c a b` somewhere else, with a constant on the right. -/
+def jumpIf (N : Near) (c : JmpCond) (a b : Vl) : LM Unit := do
   let (c, a, b) := match a, b with | .k _, .v .. => (swapped c, b, a) | _, _ => (c, a, b)
   let r ← regOf E N [] a
   match b with
   | .k x => match immOf x with
-    | some i => item (.jcc (.jcc64Imm c r.toUInt8 0 i) label)
-    | none => let s ← regOf E N [r] b; item (.jcc (.jcc64Reg c r.toUInt8 s.toUInt8 0) label)
-  | _ => let s ← regOf E N [r] b; item (.jcc (.jcc64Reg c r.toUInt8 s.toUInt8 0) label)
+    | some i => pen (.jump (.jcc64Imm c r.toUInt8 0 i))
+    | none => let s ← regOf E N [r] b; pen (.jump (.jcc64Reg c r.toUInt8 s.toUInt8 0))
+  | _ => let s ← regOf E N [r] b; pen (.jump (.jcc64Reg c r.toUInt8 s.toUInt8 0))
 
 def modSt (f : KSt → KSt) : LM Unit := modLo fun l => { l with st := { l.st with st := f l.st.st } }
 
@@ -359,6 +370,16 @@ def put_ (N : Near) (keep : List Nat) (w : MemWidth) (a x : Vl) : LM Unit := do
   let (r, o) ← address E N (s :: keep) a
   emitI (.stx w r.toUInt8 s.toUInt8 o)
 
+/-- A heap address that is only known to be in its region: ask, then the `n` bytes need no journal. -/
+def heapOnly (N : Near) (a : Vl) (n : Nat) : LM Unit := do
+  let s := (← get).lo.st
+  if let some (l, h) := s.st.span a then
+    if 0x300000000 ≤ l && h < 0x400000000 && !s.mine E.L a n && n ≤ E.L.heap then
+      let x := a.plus (0 - 0x300000000)
+      let m := (E.L.heap - n).toUInt64
+      jumpIf E N .gt x (.k m)
+      modSt fun σ => σ.side false .gt x (.k m) false
+
 /-- The eight bytes of an account that `a` is in, before they change. -/
 def logWord (N : Near) (a : Vl) : LM Unit := do
   let s := (← get).lo.st
@@ -370,26 +391,14 @@ def logWord (N : Near) (a : Vl) : LM Unit := do
       -- some room for what follows
       let x := s.top.plus (0 - E.Y.jnl)
       let n := (16 * (E.Y.pairs - 16) - 1).toUInt64
-      jumpIf E N .gt x (.k n) missLabel
+      jumpIf E N .gt x (.k n)
       modSt fun σ => σ.side false .gt x (.k n) false
   let b ← regOf E N [] a0
   let (t, o) ← address E N [b] s.top
   let (t', o') ← address E N [b, t] (s.top.plus 8)
   let d ← grab E N [b, t, t']
-  emitI (.ldx .b8 d.toUInt8 b.toUInt8 0)
-  emitI (.stx .b8 t'.toUInt8 d.toUInt8 o')
-  emitI (.stx .b8 t.toUInt8 b.toUInt8 o)
+  pen (.log (.ldx .b8 d.toUInt8 b.toUInt8 0) (.stx .b8 t'.toUInt8 d.toUInt8 o') (.stx .b8 t.toUInt8 b.toUInt8 o))
   modLo fun l => { l with st := { l.st with top := l.st.top.plus 16, logged := a0 :: l.st.logged } }
-
-/-- A heap address that is only known to be in its region: ask, then the `n` bytes need no journal. -/
-def heapOnly (N : Near) (a : Vl) (n : Nat) : LM Unit := do
-  let s := (← get).lo.st
-  if let some (l, h) := s.st.span a then
-    if 0x300000000 ≤ l && h < 0x400000000 && !s.mine E.L a n && n ≤ E.L.heap then
-      let x := a.plus (0 - 0x300000000)
-      let m := (E.L.heap - n).toUInt64
-      jumpIf E N .gt x (.k m) missLabel
-      modSt fun σ => σ.side false .gt x (.k m) false
 
 def lowOp (N : Near) (o : GOp) : LM Unit := do
   let n := (← get).lo.st.st.n
@@ -397,15 +406,14 @@ def lowOp (N : Near) (o : GOp) : LM Unit := do
   let after : Near := { N with pos := N.pos + 1 }
   match o with
   | .alu w32 _ op a b =>
-    let grown (σ : KSt) : KSt := σ.gain w32 op a b
-    if dead && calm op then modSt grown; return
+    if dead && calm op then pen .skip; return
     if op = .mov then
       let r ← regOf E N [] b
       let d ← match b with
         | .v i _ => if (after.next i).isNone then pure r else grab E N [r]
         | _ => grab E N [r]
       emitI (if w32 then .alu32Reg .mov d.toUInt8 r.toUInt8 else .alu64Reg .mov d.toUInt8 r.toUInt8)
-      modSt grown
+      modSt fun σ => { σ with n := σ.n + 1 }
       setR d (some (.v n 0))
       return
     -- the operand that dies, or the constant, on the side where it helps
@@ -415,7 +423,7 @@ def lowOp (N : Near) (o : GOp) : LM Unit := do
     | .k c => if let some i := immOf c then
         let d ← regOf E N [] a true
         emitI (if w32 then .alu32Imm op d.toUInt8 i else .alu64Imm op d.toUInt8 i)
-        modSt grown
+        modSt fun σ => { σ with n := σ.n + 1 }
         setR d (some (.v n 0))
         return
     | _ => pure ()
@@ -423,10 +431,10 @@ def lowOp (N : Near) (o : GOp) : LM Unit := do
     let d ← regOf E N [s] a true
     if d = s then throw "one register for both"
     emitI (if w32 then .alu32Reg op d.toUInt8 s.toUInt8 else .alu64Reg op d.toUInt8 s.toUInt8)
-    modSt grown
+    modSt fun σ => { σ with n := σ.n + 1 }
     setR d (some (.v n 0))
   | .endian e a =>
-    if dead then modSt fun σ => { σ with n := σ.n + 1 }; return
+    if dead then pen .skip; return
     let d ← regOf E N [] a true
     emitI (.endian e d.toUInt8)
     modSt fun σ => { σ with n := σ.n + 1 }
@@ -460,9 +468,9 @@ def unsub (args : Array Vl) (x : Vl) : Option Vl := match x with
 /-- The first jump to node `j`: its parameters stay where they are. -/
 def propose (N : Near) (j : Nat) (args : Array Vl) : LM Entry := do
   let w ← get
-  let cl := w.claims[j]!
+  let cl := w.plan.claims[j]!
   let l := w.lo
-  let live := (List.range args.size).filter fun p => p + 1 < args.size || cl.moving
+  let live := List.range args.size
   let mut regs : Array (Option Vl) := Array.replicate 10 none
   let mut words : List (Nat × Vl) := []
   let mut taken : List Nat := []
@@ -487,22 +495,21 @@ def propose (N : Near) (j : Nat) (args : Array Vl) : LM Entry := do
       match r? with
       | some r => regs := regs.set! r (some (.v p 0)); taken := r :: taken
       | none =>
-        let some k := (List.range (l.words.size - 2)).find? fun k => !(words.any (·.1 == k + 2)) && N.idle l.words[k + 2]! | throw "no word for a parameter"
-        words := (k + 2, .v p 0) :: words
+        let had := words
+        let some k := N.free l.words E.pool.size (fun k => had.any (·.1 == k)) | throw "no word for a parameter"
+        words := (k, .v p 0) :: words
   let τ := E.states[j]!
   let s := l.st
   let bnds := τ.bnds.filter fun b => match b.a with
-    | .v p _ => p < args.size && !cl.noBnd.contains p && match s.st.span ((Vl.sub args b.a)) with | some (lo, hi) => decide (b.lo.toNat ≤ lo ∧ hi ≤ b.hi.toNat) | none => false
+    | .v p _ => p < args.size && match s.st.span ((Vl.sub args b.a)) with | some (lo, hi) => decide (b.lo.toNat ≤ lo ∧ hi ≤ b.hi.toNat) | none => false
     | _ => false
   let cells := if E.tables then τ.cells.filter fun c => match c.a with
-      | .k a => !cl.noCell.contains a && s.st.find (.k a) c.w == some (c.x.sub args)
+      | .k a => s.st.find (.k a) c.w == some (c.x.sub args)
       | _ => false else []
-  let logged := s.logged.filterMap fun b => (unsub args b).bind fun x => if cl.noLog.contains x then none else some x
+  let logged := s.logged.filterMap fun b => unsub args b
   let top := match s.top with | .k a => max a cl.top | _ => cl.top
-  if !cl.moving then if let .v .. := s.top then modify fun w => { w with again := true, claims := w.claims.modify j fun c => { c with moving := true } }
-  let label ← newLabel
   let st : KSt := { pc := 0, regs := (regs.push (some (.k r10))), frames := [], units := none, cells := cells ++ words.map (fun x => ⟨.k E.pool[x.1]!, .b8, x.2⟩), stale := E.mine, bnds, zero := [], n := args.size }
-  let e : Entry := { regs, words, label, st := { st, top := if cl.moving then .v (args.size - 1) 0 else .k top, logged := logged.eraseDups } }
+  let e : Entry := { regs, words, st := { st, top := if cl.moving then .v (args.size - 1) 0 else .k top, logged := logged.eraseDups } }
   modify fun w => { w with entries := w.entries.set! j (some e) }
   return e
 
@@ -514,11 +521,11 @@ def moveTo (N : Near) (e : Entry) (args : Array Vl) : LM Unit := do
   let rec words : List (Nat × Vl) → LM Unit
     | [] => return
     | (k, x) :: rest => do
-      if (← get).lo.words[k]! != some x then
+      if ((← get).lo.words.getD k none) != some x then
         -- what is there now may be needed
         let left := (rest.map (·.2) ++ wantR.map (·.2)).flatMap Vl.vars
         let l := (← get).lo
-        if let some (.v i c) := l.words[k]! then
+        if let some (.v i c) := l.words.getD k none then
           if left.contains i && (l.inReg (.v i c)).isNone then
             let r ← grab E { N with pinned := vars } []
             emitI (.ldx .b8 r.toUInt8 10 (← wordOffset E k)); setR r (some (.v i c))
@@ -552,7 +559,7 @@ def moveTo (N : Near) (e : Entry) (args : Array Vl) : LM Unit := do
       | none =>
         -- a ring: put one aside
         let (r, _) := todo.head!
-        let k ← freeWord { N with pinned := vars }
+        let k ← freeWord E { N with pinned := vars }
         emitI (.stx .b8 10 r.toUInt8 (← wordOffset E k)); setW k l.regs[r]!
         regs f todo
   regs 64 wantR
@@ -560,99 +567,65 @@ def moveTo (N : Near) (e : Entry) (args : Array Vl) : LM Unit := do
 /-- Does what is known here satisfy what node `j` claims? If not, the claim is weakened for the next time. -/
 def conform (j : Nat) (e : Entry) (args : Array Vl) : LM Unit := do
   let s := (← get).lo.st
-  let weaken (f : Claim → Claim) : LM Unit := modify fun w => { w with again := true, claims := w.claims.modify j f }
-  for b in e.st.logged do if !s.logged.contains (b.sub args) then weaken fun c => { c with noLog := b :: c.noLog }
-  for b in e.st.st.bnds do
-    let ok := match s.st.span (b.a.sub args) with | some (lo, hi) => decide (b.lo.toNat ≤ lo ∧ hi ≤ b.hi.toNat) | none => false
-    if !ok then weaken fun c => { c with noBnd := b.a.vars ++ c.noBnd }
-  for c in e.st.st.cells do
-    if let .k a := c.a then if !E.pool.contains a && s.st.find c.a c.w != some (c.x.sub args) then weaken fun cl => { cl with noCell := a :: cl.noCell }
+  -- the claim is weakened at once, and what was written from it is written again
+  let weaken (f : QSt → QSt) : LM Unit := modify fun w => { w with dirty := j :: w.dirty, entries := w.entries.modify j (·.map fun e => { e with st := f e.st }) }
+  let logged := e.st.logged.filter fun b => s.logged.contains (b.sub args)
+  if logged.length < e.st.logged.length then weaken fun r => { r with logged }
+  let bnds := e.st.st.bnds.filter fun b => match s.st.span (b.a.sub args) with | some (lo, hi) => decide (b.lo.toNat ≤ lo ∧ hi ≤ b.hi.toNat) | none => false
+  if bnds.length < e.st.st.bnds.length then weaken fun r => { r with st := { r.st with bnds } }
+  let cells := e.st.st.cells.filter fun c => match c.a with | .k a => E.pool.contains a || s.st.find c.a c.w == some (c.x.sub args) | _ => true
+  if cells.length < e.st.st.cells.length then weaken fun r => { r with st := { r.st with cells } }
+  let move : LM Unit := modify fun w => { w with again := true, plan := { w.plan with claims := w.plan.claims.modify j fun c => { c with moving := true } } }
   match s.top, e.st.top with
-  | .k a, .k b => if a > b then weaken fun c => { c with top := a, raised := c.raised + 1, moving := c.raised ≥ 3 }
-  | _, .k _ => weaken fun c => { c with moving := true }
+  | .k a, .k b => if a > b then
+      if (← get).plan.claims[j]!.raised ≥ 3 then move else
+      weaken fun r => { r with top := .k a }
+      modify fun w => { w with plan := { w.plan with claims := w.plan.claims.modify j fun c => { c with top := a, raised := c.raised + 1 } } }
+  | _, .k _ => move
   | _, _ => pure ()
 
-/-- The end of a tree: `node`, and the position in it. -/
-def lowJump (N : Near) (node pos j : Nat) (args : Array Vl) : LM Unit := do
+/-- The end of a tree. -/
+def lowJump (N : Near) (node j : Nat) (args : Array Vl) : LM Unit := do
   let w ← get
-  let moving := w.claims[j]!.moving
-  let top := w.lo.st.top
-  let args := if moving then args.set! (args.size - 1) top else args
-  if moving then set { w with tops := w.tops.insert (node, pos) top }
-  -- at least one instruction for every node
-  if let some (.label l) := w.items.back? then if (w.entries[node]!).any (·.label == l) then emitI (.ja 0)
+  if w.plan.claims[j]!.moving then
+    -- the last argument is for the place in the journal
+    let p := w.plan
+    let (q, p) := match p.ids[(node, N.pos)]? with
+      | some q => (q, p)
+      | none => let q := (match args.back? with | some (.k c) => c.toNat | _ => 0); (q, { p with ids := p.ids.insert (node, N.pos) q })
+    set { w with plan := { p with tops := p.tops.insert (node, q) w.lo.st.top }, again := w.again || args.back? != some w.lo.st.top }
+  else if let .v .. := w.lo.st.top then
+    set { w with plan := { w.plan with claims := w.plan.claims.modify j fun c => { c with moving := true } }, again := true }
   match (← get).entries[j]! with
-  | some e =>
-    conform E j e args
-    moveTo E N e args
-    item (.goto e.label)
-  | none =>
-    let e ← propose E N j args
-    moveTo E N e args
-    item (.goto e.label)
+  | some e => conform E j e args; moveTo E N e args
+  | none => let e ← propose E N j args; moveTo E N e args
+  pen .goto
 
 def nearOf (uses : Array (Array Nat)) (pos stop : Nat) : Near := { uses, pos, stop }
 
-/-- Write a tree from position `pos` on; sides of branches go to `todo`. -/
-def lowTree (node : Nat) (uses : Array (Array Nat)) : GTree → Nat → Nat → LM Unit
-  | .op o k, p, q => do lowOp E (nearOf uses p q) o; lowTree node uses k (p + 1) q
-  | .miss, _, _ => item (.goto missLabel)
-  | .br w32 c a b y n, p, q => do
-    let N := nearOf uses p q
-    let size := n.size
-    if w32 then
-      -- as the graph has it
-      let r ← regOf E N [] a
-      let jump ← match b with
-        | .k x => match immOf x with
-          | some i => pure (Insn.jcc32Imm c r.toUInt8 0 i)
-          | none => do let s ← regOf E N [r] b; pure (.jcc32Reg c r.toUInt8 s.toUInt8 0)
-        | _ => do let s ← regOf E N [r] b; pure (.jcc32Reg c r.toUInt8 s.toUInt8 0)
-      match y with
-      | .miss => item (.jcc jump missLabel)
-      | y =>
-        let l ← newLabel
-        item (.jcc jump l)
-        let here := (← get).lo
-        modify fun w => { w with todo := w.todo ++ [(node, l, here, y, p + 1 + size, q)] }
-      lowTree node uses n (p + 1) (p + 1 + size)
-    else
-    let side (yes : Bool) : LM Unit := modSt fun σ => σ.side false c a b yes
-    match y, n with
-    | .miss, n => do jumpIf E N c a b missLabel; side false; lowTree node uses n (p + 1) (p + 1 + size)
-    | y, .miss => match negate c with
-      | some d => do jumpIf E N d a b missLabel; side true; lowTree node uses y (p + 1 + size) q
-      | none => do
-        let l ← newLabel
-        jumpIf E N c a b l
-        item (.goto missLabel); item (.label l); side true
-        lowTree node uses y (p + 1 + size) q
-    | y, n => do
-      let l ← newLabel
-      jumpIf E N c a b l
-      let here := (← get).lo
-      side true
-      let there := (← get).lo
-      modify fun w => { w with todo := w.todo ++ [(node, l, there, y, p + 1 + size, q)], lo := here }
-      side false
-      lowTree node uses n (p + 1) (p + 1 + size)
-  | .jump j args, p, q => lowJump E (nearOf uses p q) node p j args
-  | .done r u, p, q => do
-    let N := nearOf uses p q
+/-- The code for the head of the tree. -/
+def lowHead (N : Near) (node : Nat) : GTree → LM Unit
+  | .op o _ => lowOp E N o
+  | .miss => return
+  | .br w32 c a b _ m => do
+    if w32 then throw "a 32-bit branch"
+    match m, negate c with
+    | .miss, some d => jumpIf E N d a b
+    | _, _ => jumpIf E N c a b
+  | .jump j args => do lowJump E { N with pinned := (← get).lo.st.top.vars ++ args.toList.flatMap Vl.vars } node j args
+  | .done r u => do
     if !(match (← get).lo.st.st.span u with | some (_, h) => decide (h < 2 ^ 63) | none => false) then
-      jumpIf E N .gt u (.k 0x7fffffff) missLabel
+      jumpIf E N .gt u (.k 0x7fffffff)
       modSt fun σ => σ.side false .gt u (.k 0x7fffffff) false
     put_ E N [] .b8 (.k E.Y.ret) r
     put_ E N [] .b8 (.k E.Y.units) u
     emitI (.alu64Imm .mov 0 1)
-    emitI .exit
-  | .call h regs u j args, p, q => do
+    pen .exit
+  | .call h regs u _ args => do
     -- behind the call only the arguments of the jump are needed
     let n := (← get).lo.st.st.n
     let later := ((← get).lo.st.top.vars ++ args.toList.flatMap Vl.vars).filter (· < n)
-    let N : Near := { uses, pos := p, stop := q }
     -- what the call writes to accounts goes to the journal first
-    let q' := q
     for q in (E.S.writes h).getD [] do
       let arg (r : Reg) : Vl := regs[r.toNat - 1]?.getD (.k 0)
       let range : Option (Vl × Nat) := match q with
@@ -661,7 +634,7 @@ def lowTree (node : Nat) (uses : Array (Array Nat)) : GTree → Nat → Nat → 
         | _ => none
       match range with
       | some (a, n) =>
-        heapOnly E { uses, pos := p, stop := q' } a n
+        heapOnly E N a n
         let s := (← get).lo.st
         if !s.mine E.L a n && !s.saved a n then
           if n > 512 then throw "a call writes too much"
@@ -676,7 +649,7 @@ def lowTree (node : Nat) (uses : Array (Array Nat)) : GTree → Nat → Nat → 
         if !mineAny then throw "a call writes to an account, nobody knows how much"
     let l := (← get).lo
     -- the word of the units is overwritten
-    match l.words[0]! with
+    match l.words.getD 0 none with
     | some (.v i c) =>
       if (later.contains i || regs.any (·.vars.contains i) || u.vars.contains i) && (l.inReg (.v i c)).isNone then let _ ← someReg E N [] (.v i c)
     | _ => pure ()
@@ -714,45 +687,26 @@ def lowTree (node : Nat) (uses : Array (Array Nat)) : GTree → Nat → Nat → 
         if (l.inReg (.v i c)).isNone && (l.inWord (.v i c) (· == 0)).isNone then
           let r ← someReg E N2 ((List.range k).map (· + 1)) (.v i c)
           let _ := r
-    emitI (.callSyscall h)
-    modLo fun l => { l with st := let σ := (l.st.st.spoil (E.S.writes h)); { l.st with st := { σ with n := σ.n + 2, zero := [] } } }
-    setR 0 (some (.v n 0))
+    pen .call
     setW 0 (some (.v (n + 1) 0))
-    lowJump E { uses := #[], pos := 0, stop := 0, pinned := (l.st.top.vars ++ args.toList.flatMap Vl.vars) } node p j args
-
-/-- Where the values of node `j` are read. The place in the journal is needed everywhere. -/
-def usesOf (E : LEnv) (w : LW) (j : Nat) : Array (Array Nat) :=
-  let t := E.G.nodes[j]!
-  let u := t.uses 0 #[]
-  if w.claims[j]!.moving then
-    let i := E.states[j]!.n - 1
-    let u := if u.size ≤ i then u ++ Array.replicate (i + 1 - u.size) #[] else u
-    u.set! i (Array.range t.size)
-  else u
-
-/-- Write all nodes. -/
-def lowAll : Nat → LM Unit
-  | 0 => throw "too much"
-  | f + 1 => do
-    let w ← get
-    match w.todo with
-    | (node, l, lo, t, p, q) :: rest =>
-      set { w with todo := rest, lo }
-      item (.label l)
-      lowTree E node (usesOf E w node) t p q
-      lowAll f
-    | [] =>
-      -- a node that something jumps to
-      match (List.range w.entries.size).find? fun j => (w.entries[j]!).isSome && !w.written[j]! with
-      | none => return
-      | some j =>
-        let e := (w.entries[j]!).get!
-        let ws := e.words.foldl (fun (a : Array (Option Vl)) x => a.set! x.1 (some x.2)) (Array.replicate E.pool.size none)
-        let t := E.G.nodes[j]!
-        set { w with written := w.written.set! j true, lo := { regs := e.regs, words := ws, st := e.st } }
-        item (.label e.label)
-        lowTree E j (usesOf E w j) t 0 t.size
-        lowAll f
+/-- **What to write next**, from the notes `s` and the rest `t` of the tree. -/
+def penFor (uses : Array (Array (Array Nat))) (s : QSt) (t : GTree) (b : Spot) (w : LW) : List Pen × (Spot × Spot) × LW :=
+  let N := nearOf (uses[b.node]!) b.pos b.stop
+  let w := { w with pens := #[], lo := { regs := s.st.regs.extract 0 10, words := b.words, st := s } }
+  match (lowHead E N b.node t).run w with
+  | .error e => ([], (b, b), { w with why := w.why.push s!"node {b.node}: {e}" })
+  | .ok ((), w) =>
+    let words := w.lo.words
+    let sides := match t with
+      | .br _ _ _ _ y m =>
+        let size := m.size
+        let no : Spot := { b with words, pos := b.pos + 1, stop := b.pos + 1 + size }
+        let yes : Spot := { b with words, pos := b.pos + 1 + size }
+        -- the condition was turned round
+        match m, y with | .miss, _ => (yes, yes) | _, _ => (no, yes)
+      | .op .. => let o := { b with words, pos := b.pos + 1 }; (o, o)
+      | _ => let o := { b with words }; (o, o)
+    (w.pens.toList, sides, w)
 
 end
 
@@ -771,105 +725,253 @@ def GTree.touch (S : CallSpec) : GTree → List (Nat × Nat)
       | _ => []
   | _ => []
 
-/-- The graph, with the place in the journal as the last argument where the code wants it. -/
-def GTree.withTops (tops : Std.HashMap (Nat × Nat) Vl) (j : Nat) : GTree → Nat → GTree
-  | .op o k, p => .op o (k.withTops tops j (p + 1))
-  | .br w c a b y n, p => .br w c a b (y.withTops tops j (p + 1 + n.size)) (n.withTops tops j (p + 1))
-  | .jump i args, p => .jump i (match tops[(j, p)]? with | some x => args.set! (args.size - 1) x | none => args)
-  | .call h r u i args, p => .call h r u i (match tops[(j, p)]? with | some x => args.set! (args.size - 1) x | none => args)
-  | t, _ => t
-
 def GTree.hasCalls (p : UInt32 → Bool) : GTree → Bool
   | .op _ k => k.hasCalls p
   | .br _ _ _ _ y n => y.hasCalls p || n.hasCalls p
   | .call h .. => p h
   | _ => false
 
-def GTree.stores : GTree → Nat
-  | .op (.store ..) k => 1 + k.stores
-  | .op _ k => k.stores
-  | .br _ _ _ _ y n => max y.stores n.stores
+/-! ### A place for every instruction -/
+
+structure Asm where
+  /-- By slot; the second slot of an `lddw` is empty. -/
+  out : Array (Option Insn) := #[]
+  /-- Where the nodes are. -/
+  at_ : Array (Option Nat)
+  /-- Slots whose jump goes to a node that had no place yet. -/
+  open_ : List (Nat × Nat) := []
+  /-- The other sides of branches: the jump's slot, and the code. -/
+  todo : List (Nat × CTree) := []
+  /-- Where the code gives up. -/
+  lost : Option Nat := none
+  far : Bool := false
+  deriving Inhabited
+
+def Insn.toward (i : Insn) (o : Int16) : Insn := match i with
+  | .jcc64Imm c d _ v => .jcc64Imm c d o v
+  | .jcc64Reg c d s _ => .jcc64Reg c d s o
+  | .ja _ => .ja o
+  | i => i
+
+/-- The jump at slot `p` goes to `q`. -/
+def Asm.aim (a : Asm) (p q : Nat) : Asm :=
+  let d : Int := (q : Int) - p - 1
+  if d < -32768 || d > 32767 then { a with far := true } else { a with out := a.out.modify p (·.map (Insn.toward · (Int16.ofInt d))) }
+
+def Asm.push (a : Asm) (i : Insn) : Asm := { a with out := let o := a.out.push (some i); if i.slots = 2 then o.push none else o }
+
+/-- Put code behind what there is; a node that has no place yet follows its first jump. `mv`: there is an instruction since the node. -/
+def Asm.tree (codes : Array CTree) : Nat → Asm → Bool → CTree → Asm
+  | 0, a, _, _ => { a with far := true }
+  | f + 1, a, mv, c =>
+    match c with
+    | .ins i k => tree codes f (a.push i) true k
+    | .log x y z k => tree codes f (((a.push x).push y).push z) true k
+    | .call h k => tree codes f (a.push (.callSyscall h)) true k
+    | .exit => a.push .exit
+    | .miss => let a := { a with lost := some a.out.size }; (a.push (.alu64Imm .mov 0 0)).push .exit
+    | .fork i y n =>
+      let p := a.out.size
+      let a := a.push i
+      let a := match y, a.lost with
+        | .miss, some q => if p - q < 32000 then a.aim p q else { a with todo := (p, y) :: a.todo }
+        | _, _ => { a with todo := (p, y) :: a.todo }
+      tree codes f a true n
+    | .goto j _ _ =>
+      let p := a.out.size
+      match a.at_.getD j none with
+      | some q => (a.push (.ja 0)).aim p q
+      | none =>
+        let a := if mv then a else a.push (.ja 0)
+        tree codes f { a with at_ := a.at_.setIfInBounds j (some a.out.size) } false (codes.getD j .miss)
+
+def Asm.rest (codes : Array CTree) : Nat → Asm → Asm
+  | 0, a => { a with far := true }
+  | f + 1, a => match a.todo with
+    | [] => a
+    | (p, c) :: l =>
+      let a := { a with todo := l }
+      match c, a.lost with
+      | .miss, some q => if p - q < 32000 then rest codes f (a.aim p q) else rest codes f (Asm.tree codes 1000000 (a.aim p a.out.size) true c)
+      | _, _ => rest codes f (Asm.tree codes 1000000 (a.aim p a.out.size) true c)
+
+/-- Nodes that nothing leads to any more have a place too: those that give up lie where the code gives up. -/
+def Asm.others (codes : Array CTree) : List Nat → Asm → Asm
+  | [], a => a
+  | j :: l, a =>
+    if (a.at_.getD j none).isSome then others codes l a else
+    match codes.getD j .miss, a.lost with
+    | .miss, some q => others codes l { a with at_ := a.at_.setIfInBounds j (some q) }
+    | c, _ => others codes l (Asm.rest codes 1000000 (Asm.tree codes 1000000 { a with at_ := a.at_.setIfInBounds j (some a.out.size) } false c))
+
+/-- The code of a graph: instructions by slot, and where the nodes are. -/
+def assemble (codes : Array CTree) : Except String (Array (Option Insn) × Array Nat) :=
+  let a := Asm.rest codes 1000000 (Asm.tree codes 1000000 { at_ := (Array.replicate codes.size none).setIfInBounds 0 (some 0) } false (codes.getD 0 .miss))
+  let a := Asm.others codes (List.range codes.size) a
+  if a.far then .error "a long jump" else .ok (a.out, a.at_.map (·.getD a.out.size))
+
+/-! ### Rounds -/
+
+/-- **A graph's code**, written with its notes. -/
+structure Lowered (ver : Version) (L : Lims) (S : CallSpec) (G : Graph) where
+  lay : Lay
+  script : Script ver L S lay
+  why : Array String
+  rounds : Nat
+  graph : script.graph = G
+  first : 0 < G.nodes.size → (script[0]?).map (·.2.notes) = some (startNotes L lay)
+
+/-- Instructions of a node at most. -/
+def codeFuel : Nat := 1000000
+
+/-- The code of one node of a graph. -/
+structure NodeCode (ver : Version) (L : Lims) (S : CallSpec) (Y : Lay) (G : Graph) where
+  j : Nat
+  code : Written ver L S Y (G.nodes.getD j .miss)
+
+abbrev Codes (ver : Version) (E : LEnv) := Array (Option (NodeCode ver E.L E.S E.Y E.G))
+
+/-- The code of node `j`, or code that gives up. -/
+def codeOf {ver : Version} {L : Lims} {S : CallSpec} {Y : Lay} {G : Graph} (c₀ : Written ver L S Y (G.nodes.getD 0 .miss)) (W : Array (Option (NodeCode ver L S Y G))) :
+    (j : Nat) → Written ver L S Y (G.nodes.getD j .miss)
+  | 0 => c₀
+  | j + 1 => match W.getD (j + 1) none with
+    | some c => if h : c.j = j + 1 then h ▸ c.code else .none _
+    | none => .none _
+
+def scriptOf {ver : Version} {L : Lims} {S : CallSpec} {Y : Lay} {G : Graph} (c₀ : Written ver L S Y (G.nodes.getD 0 .miss)) (W : Array (Option (NodeCode ver L S Y G))) : Script ver L S Y :=
+  Array.ofFn (n := G.nodes.size) fun j => ⟨G.nodes.getD j.1 .miss, codeOf c₀ W j.1⟩
+
+theorem scriptOf_graph {ver : Version} {L : Lims} {S : CallSpec} {Y : Lay} {G : Graph} (c₀ : Written ver L S Y (G.nodes.getD 0 .miss)) (W : Array (Option (NodeCode ver L S Y G))) :
+    (scriptOf c₀ W).graph = G := by
+  unfold Script.graph scriptOf
+  cases G with
+  | mk nodes =>
+    congr 1
+    apply Array.ext
+    · simp
+    · intro i h1 h2; simp [Array.getD_eq_getD_getElem?, h2]
+
+theorem make_notes {ver : Version} {L : Lims} {C : CallSpec} {Y : Lay} {α β : Type} {adv : QSt → GTree → β → α → List Pen × (β × β) × α} {n : Nat} {t : GTree} {b : β} {g : α} :
+    (Written.make (ver := ver) (L := L) (C := C) (Y := Y) adv n (startNotes L Y) t b g).1.notes = startNotes L Y := by
+  unfold Written.make; rw [dite_eq_left (startNotes_fit L Y)]
+
+/-- Write all nodes that something jumps to, each when it is known where it finds its parameters. -/
+def lowAll (ver : Version) (E : LEnv) (uses : Array (Array (Array Nat))) : Nat → Codes ver E → LW → Codes ver E × LW
+  | 0, W, w => (W, w)
+  | f + 1, W, w =>
+    let W := w.dirty.foldl (fun W j => W.setIfInBounds j none) W
+    let w := { w with dirty := [] }
+    match (List.range w.entries.size).find? fun j => j != 0 && (w.entries[j]!).isSome && (W[j]!).isNone with
+    | none => (W, w)
+    | some j =>
+      let e := (w.entries[j]!).get!
+      let t := E.G.nodes.getD j .miss
+      let ws := e.words.foldl (fun a x => putWord a x.1 (some x.2)) #[]
+      let (c, w) := Written.make (ver := ver) (L := E.L) (C := E.S) (Y := E.Y) (penFor E uses) codeFuel e.st t { node := j, words := ws, pos := 0, stop := t.size } w
+      lowAll ver E uses f (W.set! j (some ⟨j, c⟩)) w
+
+/-- One round. -/
+def lowRound (ver : Version) (E : LEnv) (uses : Array (Array (Array Nat))) (plan : Plan) (rounds : Nat) : Lowered ver E.L E.S E.G × Option Plan :=
+  let first : Entry := { regs := (startNotes E.L E.Y).st.regs.extract 0 10, words := [], st := startNotes E.L E.Y }
+  let w : LW := { entries := (Array.replicate E.G.nodes.size none).set! 0 (some first), plan, lo := { words := #[], st := default } }
+  let t := E.G.nodes.getD 0 .miss
+  let r := Written.make (ver := ver) (L := E.L) (C := E.S) (Y := E.Y) (penFor E uses) codeFuel (startNotes E.L E.Y) t { node := 0, words := #[], pos := 0, stop := t.size } w
+  let q := lowAll ver E uses (40 * E.G.nodes.size + 1) (Array.replicate E.G.nodes.size none) r.2
+  ({ lay := E.Y, script := scriptOf r.1 q.1, why := q.2.why, rounds, graph := scriptOf_graph .., first := fun h => by
+      simp only [scriptOf, Array.getElem?_ofFn, h, ↓reduceDIte, Option.map_some, codeOf]
+      exact congrArg some make_notes }, if q.2.again then some q.2.plan else none)
+
+/-- Where the values of the nodes are read. The place in the journal is needed everywhere. -/
+def usesOf (G : Graph) (hints : Array KSt) (extra : Array Bool) : Array (Array (Array Nat)) :=
+  G.nodes.mapIdx fun j t =>
+    let u := t.uses 0 #[]
+    if extra.getD j false then
+      let i := (hints[j]!).n
+      (if u.size ≤ i then u ++ Array.replicate (i + 1 - u.size) #[] else u).set! i (Array.range t.size)
+    else u
+
+/-- How often a tree may write to the journal, on its longest way. -/
+def GTree.logs (S : CallSpec) (L : Lims) : GTree → Nat
+  | .op o k => k.logs S L + match o with | .store _ (.v ..) _ => 1 | .store w (.k c) _ => if L.own c.toNat w.bytes.toNat then 0 else 1 | _ => 0
+  | .br _ _ _ _ y n => max (y.logs S L) (n.logs S L)
+  | .call h _ _ _ _ => if ((S.writes h).getD []).isEmpty then 0 else 1
   | _ => 0
 
-/-- Resolve labels. -/
-def assemble (items : Array Item) (missL : Nat) : Except String (ByteArray × Std.HashMap Nat Nat) := do
-  let mut at_ : Std.HashMap Nat Nat := {}
-  let mut pc := 0
-  -- a jump to what follows is nothing
-  let mut code : Array Item := #[]
-  for k in List.range items.size do
-    match items[k]!, items[k + 1]? with
-    | .goto l, some (.label l') => if l != l' then code := code.push items[k]!
-    | i, _ => code := code.push i
-  for i in code do
-    match i with
-    | .label l => at_ := at_.insert l pc
-    | .insn i | .jcc i _ => pc := pc + i.slots
-    | .goto _ => pc := pc + 1
-  let _ := missL
-  let mut b := ByteArray.empty
-  let mut here := 0
-  for i in code do
-    let off (l : Nat) : Except String Int16 := do
-      let some t := at_[l]? | throw s!"label {l}"
-      let d : Int := (t : Int) - here - 1
-      if d < -32768 || d > 32767 then throw "a long jump"
-      return Int16.ofInt d
-    match i with
-    | .label _ => pure ()
-    | .insn i => b := pushCode b i; here := here + i.slots
-    | .goto l => b := pushCode b (.ja (← off l)); here := here + 1
-    | .jcc i l =>
-      let o ← off l
-      b := pushCode b (match i with
-        | .jcc64Imm c d _ v => .jcc64Imm c d o v | .jcc64Reg c d s _ => .jcc64Reg c d s o
-        | .jcc32Imm c d _ v => .jcc32Imm c d o v | .jcc32Reg c d s _ => .jcc32Reg c d s o | i => i)
-      here := here + 1
-  return (b, at_)
+def GTree.nexts : GTree → List Nat
+  | .op _ k => k.nexts
+  | .br _ _ _ _ y n => y.nexts ++ n.nexts
+  | .jump j _ | .call _ _ _ j _ => [j]
+  | _ => []
 
-/-- A graph's code: the text, the notes for `codeOk`, and the graph as it is now. `roams`: how much of the stack the graph may touch at addresses
-that it only has a bound for. -/
-def lowerKind (L : Lims) (S : CallSpec) (C : KCert) (roams : Nat) : Except String (ByteArray × Notes × Graph) := do
-  let G := C.graph
-  let touched := G.nodes.toList.flatMap (·.touch S)
+/-- Nodes where the journal is not always equally far: how far it is there keeps growing. -/
+def Graph.moving (G : Graph) (S : CallSpec) (L : Lims) : Array Bool := Id.run do
+  let logs := G.nodes.map (·.logs S L)
+  let nexts := G.nodes.map (·.nexts)
+  let mut far := Array.replicate G.nodes.size 0
+  let mut grown := Array.replicate G.nodes.size 0
+  let mut go := true
+  for _ in List.range 12 do
+    if !go then break
+    go := false
+    for j in List.range G.nodes.size do
+      let d := far[j]! + logs[j]!
+      for i in nexts[j]! do if d > far[i]! then far := far.set! i d; grown := grown.set! i (grown[i]! + 1); go := true
+  -- whoever still grows, and all behind
+  let mut out := Array.replicate G.nodes.size false
+  if go then
+    let mut todo := (List.range G.nodes.size).filter fun j => grown[j]! > 6
+    for _ in List.range (8 * G.nodes.size + 8) do
+      match todo with
+      | [] => break
+      | j :: l =>
+        todo := l
+        if !out[j]! then
+          out := out.set! j true
+          todo := nexts[j]! ++ todo
+  return out
+
+/-- What the caller has: a graph for every plan. -/
+abbrev Shapes := Array Bool → (Nat → Nat → Vl) → Graph
+
+/-- The code of one of the graphs. -/
+structure Coded (ver : Version) (L : Lims) (S : CallSpec) (G : Shapes) where
+  extra : Array Bool
+  ghost : Nat → Nat → Vl
+  code : Lowered ver L S (G extra ghost)
+
+def lowRounds (ver : Version) (L : Lims) (S : CallSpec) (G : Shapes) (env : (H : Graph) → LEnv) (henv : ∀ H, (env H).L = L ∧ (env H).S = S ∧ (env H).G = H) (hints : Array KSt) :
+    Nat → Plan → Nat → Coded ver L S G
+  | f, plan, r =>
+    let H := G plan.extra plan.ghost
+    let q := lowRound ver (env H) (usesOf H hints plan.extra) plan r
+    let done : Coded ver L S G := ⟨plan.extra, plan.ghost, by have h := henv H; rw [← h.1, ← h.2.1, show G plan.extra plan.ghost = (env H).G from h.2.2.symm]; exact q.1⟩
+    match f, q.2 with
+    | f + 1, some plan => lowRounds ver L S G env henv hints f plan (r + 1)
+    | _, _ => done
+
+/-- **A graph's code.** `roams`: where on the stack addresses may be that the graph only has a bound for; `hints`: bounds and known words at the nodes. -/
+def lowerKind (ver : Version) (L : Lims) (S : CallSpec) (Gs : Shapes) (hints : Array KSt) (roams : List (Nat × Nat)) : Except String (Coded ver L S Gs) := do
+  let G := Gs #[] fun _ _ => .k 0
+  -- what the graph touches; behind an address with a bound a little more
+  let touched := (roams.map fun s => (s.1, s.2 + 1024)) ++ G.nodes.toList.flatMap (·.touch S)
   let used := touched.foldl (fun m s => if s.2 ≤ 0x200000000 + L.stack && s.1 ≥ 0x200000000 then max m s.2 else m) 0x200001000
-  let deep := max (if roams > 0 then 0x200000000 + roams + 4096 else 0) ((used + 4095) / 4096 * 4096)
-  let hit (a : Nat) : Bool := touched.any fun s => decide (s.1 < a + 8 ∧ a < s.2)
-  -- words of the first frame, from the top; then above what is used
-  let inFrame := if roams > 0 then [] else ((List.range 512).reverse.map fun j => 0x200000000 + 8 * j).filter fun a => !hit a
+  -- words that `r10` reaches: of the first frame, from the top, then of the next ones
+  let pool := Id.run do
+    let mut pool : Array UInt64 := #[]
+    for i in List.range 4608 do
+      if pool.size ≥ 200 then break
+      let a := if i < 512 then 0x200001000 - 8 - 8 * i else 0x200001000 + 8 * (i - 512)
+      if !touched.any fun s => decide (s.1 < a + 8 ∧ a < s.2) then pool := pool.push a.toUInt64
+    return pool
   let pairs := 128
-  let jnl := deep
-  let above := (List.range 512).map fun j => jnl + 16 * pairs + 8 * j
-  let pool := ((inFrame ++ above).filter fun a => (near a.toUInt64 r10).isSome).toArray.map (·.toUInt64)
-  let pool := pool.extract 0 200
+  let jnl := (pool.foldl (fun m a => max m (a.toNat + 8)) used + 4095) / 4096 * 4096
   if pool.size < 32 || jnl + 16 * pairs > 0x200000000 + L.stack then throw "no room on the stack"
   let Y : Lay := { units := pool[0]!, ret := pool[1]!, jnl := jnl.toUInt64, pairs }
   let mine := (pool.toList.map fun a => (a.toNat, a.toNat + 8)) ++ [(jnl, jnl + 16 * pairs)]
   let mine := (mine.toArray.qsort fun a b => a.1 < b.1).toList
   let mine := (mine.foldl (init := []) fun (l : List (Nat × Nat)) s => match l with | t :: r => if s.1 ≤ t.2 then (t.1, max t.2 s.2) :: r else s :: l | [] => [s])
   let tables := G.nodes.any (·.hasCalls fun h => ((S.reads h).getD []).any fun q => match q with | .slices .. => true | _ => false)
-  let E : LEnv := { L, S, G, states := C.states, Y, pool, mine, tables }
-  let start : Lo :=
-    { regs := #[none, some (.k 0x400000000), some (.v 0 0), some (.v 1 0), none, none, none, none, none, none], words := Array.replicate pool.size none,
-      st := { st := { pc := 0, regs := #[], frames := [], units := none, cells := [], stale := [], bnds := [], zero := [], n := 2 }, top := .k Y.jnl, logged := [] } }
-  let mut claims : Array Claim := Array.replicate G.nodes.size {}
-  for _ in List.range 60 do
-    let w0 : LW := { entries := Array.replicate G.nodes.size none, written := Array.replicate G.nodes.size false, claims, lo := start }
-    let first : LM Unit := do
-      modify fun w => { w with written := w.written.set! 0 true }
-      -- the units in their word: the first instruction
-      emitI (.stx .b8 10 3 (← wordOffset E 0)); setW 0 (some (.v 1 0))
-      let t := G.nodes[0]!
-      lowTree E 0 (t.uses 0 #[]) t 0 t.size
-      lowAll E 1000000
-      item (.label missLabel); emitI (.alu64Imm .mov 0 0); emitI .exit
-    let ((), w) ← first.run w0
-    if w.again then claims := w.claims else
-      let (text, at_) ← assemble w.items missLabel
-      let states := (Array.range G.nodes.size).map fun j => match w.entries[j]! with
-        | some e => { e.st with st := { e.st.st with pc := at_.getD e.label 0 } }
-        | none => { start.st with st := { start.st.st with regs := (start.regs.push (some (.k r10))) } }
-      return (text, { states, lay := Y, fuel := 100000 }, ⟨(Array.range G.nodes.size).map fun j => (G.nodes[j]!).withTops w.tops j 0⟩)
-  throw "claims do not settle"
+  return lowRounds ver L S Gs (fun G => { L, S, G, states := hints, Y, pool, mine, tables }) (fun _ => ⟨rfl, rfl, rfl⟩) hints 40 { claims := (G.moving S L).map fun m => { moving := m } } 1
 
 end Trjitt.Decompile.Kind

@@ -196,15 +196,15 @@ theorem qentails_sound {s r : QSt} {args : Array Vl} {ρ : Vals} {m : GuestMem} 
 /-! ## The call -/
 
 /-- What came of a call: the machine stops and the accounts can be taken back, or the program's call goes on and the notes hold behind it. -/
-theorem qcall_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Vals} {m : GuestMem} {q : VmState}
-    {h : UInt32} {regs : Array Vl} {u : Vl} (hk : qcall.atCall Q L C Y s h regs u = true) (hr : QRel L Y m₀ s ρ m q) (hc : 0 < q.cu) :
+theorem qready_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Vals} {m : GuestMem} {q : VmState}
+    {h : UInt32} {regs : Array Vl} {u : Vl} (hk : qready Q L C Y s h regs u = true) (hr : QRel L Y m₀ s ρ m q) (hc : 0 < q.cu) :
     (∃ c z, stepInsn Q (metered sys Y.units) q = .halt c z ∧ c ≠ .ok ∧ Undoable L Y m₀ z.mem) ∨
     ∃ q' g, stepInsn Q (metered sys Y.units) q = .cont q' ∧ (u.ev ρ).toNat < 2 ^ 63 ∧ sys h (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId) = .cont g ∧
       q'.returnData = g.returnData ∧ q'.returnProgramId = g.returnProgramId ∧ QRel L Y m₀ (s.after Y C h) ((ρ.push g.regs[0]!).push g.cu.toUInt64) g.mem q' := by
   have K := hr.rel
-  unfold qcall.atCall at hk
+  unfold qready qfits at hk
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hk
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩ := hk
+  obtain ⟨⟨h1, h2⟩, ⟨⟨⟨⟨⟨⟨h3, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩ := hk
   have lu := (find_sound K.cells h5).2
   have eY : (Vl.k Y.units).ev ρ = Y.units := rfl
   rw [eY] at lu
@@ -296,23 +296,23 @@ theorem qcall_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Vals
       omega
     rw [hmm]
     dsimp only
-    · refine .inr ⟨{ g with mem := mm, cu := q.cu - 1 }, gg, rfl, by omega, n1, n8.symm, n9.symm, ?_⟩
-      have ucell : mm.load .b8 Y.units = some g.cu.toUInt64 := by
-        have := load_after_self hmm
-        rwa [and_top_of_le (by rw [UInt64.le_iff_toNat_le]; exact Nat.le_of_lt_succ (UInt64.toNat_lt _))] at this
-      rw [List.any_eq_true] at h6
-      obtain ⟨t, ht', hin⟩ := h6
-      rw [decide_eq_true_eq] at hin
-      have R := qafter_rel (Y := Y) (C := C) (h := h) (v := gg.regs[0]!) (u := gg.cu.toUInt64) (gm := gg.mem) (q' := { g with mem := mm, cu := q.cu - 1 }) K k2 n3.symm k4 k6 k7
-        (n10.symm.store_left hmm fun i hi => ⟨t, ht', by omega, by omega⟩)
-        (by
-          have a1 : MemRel (fun x => InParts q.regs q.mem (C.writes h) x ∨ (Y.units.toNat ≤ x ∧ x < Y.units.toNat + 8)) g.mem q.mem := k11.mono fun x hx => .inl hx
-          exact a1.store_left hmm fun i hi => .inr ⟨by omega, by omega⟩)
-        (by rw [n5]; exact ucell)
-      have hg2 : Grows ρ ((ρ.push gg.regs[0]!).push gg.cu.toUInt64) := grows_push2
-      refine ⟨R, (hg2 _ hr.top).1, es, hJ2, by rw [show (s.after Y C h).top = s.top from rfl, (hg2 _ hr.top).2]; exact ht, fun b hb => ?_⟩
-      obtain ⟨b1, b2⟩ := hl b hb
-      exact ⟨(hg2 _ b1).1, by rw [(hg2 _ b1).2]; exact b2⟩
+    refine .inr ⟨{ g with mem := mm, cu := q.cu - 1 }, gg, rfl, by omega, n1, n8.symm, n9.symm, ?_⟩
+    have ucell : mm.load .b8 Y.units = some g.cu.toUInt64 := by
+      have := load_after_self hmm
+      rwa [and_top_of_le (by rw [UInt64.le_iff_toNat_le]; exact Nat.le_of_lt_succ (UInt64.toNat_lt _))] at this
+    rw [List.any_eq_true] at h6
+    obtain ⟨t, ht', hin⟩ := h6
+    rw [decide_eq_true_eq] at hin
+    have R := qafter_rel (Y := Y) (C := C) (h := h) (v := gg.regs[0]!) (u := gg.cu.toUInt64) (gm := gg.mem) (q' := { g with mem := mm, cu := q.cu - 1 }) K k2 n3.symm k4 k6 k7
+      (n10.symm.store_left hmm fun i hi => ⟨t, ht', by omega, by omega⟩)
+      (by
+        have a1 : MemRel (fun x => InParts q.regs q.mem (C.writes h) x ∨ (Y.units.toNat ≤ x ∧ x < Y.units.toNat + 8)) g.mem q.mem := k11.mono fun x hx => .inl hx
+        exact a1.store_left hmm fun i hi => .inr ⟨by omega, by omega⟩)
+      (by rw [n5]; exact ucell)
+    have hg2 : Grows ρ ((ρ.push gg.regs[0]!).push gg.cu.toUInt64) := grows_push2
+    refine ⟨R, (hg2 _ hr.top).1, es, hJ2, by rw [show (s.after Y C h).top = s.top from rfl, (hg2 _ hr.top).2]; exact ht, fun b hb => ?_⟩
+    obtain ⟨b1, b2⟩ := hl b hb
+    exact ⟨(hg2 _ b1).1, by rw [(hg2 _ b1).2]; exact b2⟩
 
 end
 end Trjitt.Decompile.Kind

@@ -166,7 +166,7 @@ The theorems above are about one program and were written by hand, with the symb
 | :--- | :--- | :--- |
 | `certifyFissionTape` (`FissionTape*.lean`) | A synthesized trace: one way through a whole transaction, with the calls between its programs | `certifyFissionTape_sound`: where its guards hold, the transaction ends with the accounts and units that the trace gives |
 | `keep` (`TapeKeep.lean`) | The same for a program that calls no other, and sBPF code for it | `kept_sound`: so does the code, which the proved compiler translates |
-| `certifyKind`, `codeOk` (`Kind*.lean`) | A merged trace graph, with loops and shared functions, and sBPF code for it | `certifyKind_sound`, `code_sound`; `undo_sound` takes the accounts back if the code gives up |
+| none: `synthesize` (`KindSynth.lean`) | Every merged trace graph that it makes, with loops and shared functions, and the sBPF code for it. `certifyKind` decides the same for a graph from elsewhere | `synthesized_sound`, `kept_kind_sound`; `undo_sound` takes the accounts back if the code gives up |
 
 A trace recorded from one user's transaction holds for others: addresses are derived again when it runs (`derived_spec`), and it holds for every budget that covers it (`certifyFissionTape_budget`). [Split execution and dynamic trace synthesis](symbolic-pool-fission.md) has the whole picture and the measurements.
 

@@ -155,20 +155,24 @@ def qstep (Q : VerifiedProgram) (L : Lims) (Y : Lay) (s : QSt) (t : GTree) : Opt
   | none => qjump Q s t
 
 /-- Three instructions that fill a pair: `ldxdw d, [a]; stxdw [top + 8], d; stxdw [top], b`, where `b` holds `a`. What `d` holds then nobody knows. -/
-def qlog (Q : VerifiedProgram) (L : Lims) (Y : Lay) (s : QSt) : Option QSt :=
-  let pc := s.st.pc
-  if pc + 2 < Q.numSlots then
-    match Q.insns[pc]!, Q.insns[pc + 1]!, Q.insns[pc + 2]! with
-    | some (.ldx .b8 d r off), some (.stx .b8 r₁ d' off₁), some (.stx .b8 r₂ b off₂) =>
+def qpair (L : Lims) (Y : Lay) (s : QSt) (i₀ i₁ i₂ : Insn) : Option QSt :=
+    match i₀, i₁, i₂ with
+    | .ldx .b8 d r off, .stx .b8 r₁ d' off₁, .stx .b8 r₂ b off₂ =>
       match s.st.reg b, s.st.span s.top with
       | some a, some (l, h) =>
         if d.toNat < 10 ∧ d' = d ∧ r₁ ≠ d ∧ r₂ ≠ d ∧ b ≠ d ∧ (s.st.reg r).map (·.plus (offV off)) = some a ∧ (s.st.reg r₁).map (·.plus (offV off₁)) = some (s.top.plus 8) ∧
             (s.st.reg r₂).map (·.plus (offV off₂)) = some s.top ∧ L.own l (h + 16 - l) = true then
           (s.pair Y a).map fun s' =>
             let gone := s.st.spoil0 s.st (s.top, 16)
-            { s' with st := ({ gone.set d none with pc := pc + 3, units := none }).spill l (h + 16) }
+            { s' with st := ({ gone.set d none with pc := s.st.pc + 3, units := none }).spill l (h + 16) }
         else none
       | _, _ => none
+    | _, _, _ => none
+
+def qlog (Q : VerifiedProgram) (L : Lims) (Y : Lay) (s : QSt) : Option QSt :=
+  if s.st.pc + 2 < Q.numSlots then
+    match Q.insns[s.st.pc]!, Q.insns[s.st.pc + 1]!, Q.insns[s.st.pc + 2]! with
+    | some i₀, some i₁, some i₂ => qpair L Y s i₀ i₁ i₂
     | _, _, _ => none
   else none
 
@@ -201,16 +205,10 @@ def KSt.short (σ : KSt) : Part → Bool
     | none => false
   | _ => true
 
-/-- The code is at the call that ends the tree, with the units in their word. It may change what the call writes, and nothing that is read differs.
-Behind it the way to the next node is still to go. -/
-def qcall (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (t : GTree) : Option (QSt × GTree) :=
-  match t with
-  | .call h regs u j args => if atCall Q L C Y s h regs u then some (s.after Y C h, .jump j args) else none
-  | _ => none
-where
-  atCall (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (h : UInt32) (regs : Array Vl) (u : Vl) : Bool :=
+/-- All is ready for a call that the graph has: the units are in their word, the code may change what the call writes, and nothing that is read differs. -/
+def qfits (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (h : UInt32) (regs : Array Vl) (u : Vl) : Bool :=
     let σ := s.st
-    decide (σ.pc < Q.numSlots) && decide (Q.insns[σ.pc]! = some (.callSyscall h)) && regs.size == 5 &&
+    regs.size == 5 &&
       (List.range 5).all (fun i => decide (C.args h ≤ i) || σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && σ.find (.k Y.units) .b8 == some u &&
       σ.stale.any (fun r => decide (r.1 ≤ Y.units.toNat ∧ Y.units.toNat + 8 ≤ r.2)) && s.clear Y (.k Y.units) 8 && σ.readable (C.reads h) &&
       (match C.reads h with | some ps => ps.all fun q => q.args (C.args h) && σ.short q | none => false) &&
@@ -220,14 +218,28 @@ where
           | none => false
         | none => false)
 
-/-- The code ends with `r0 = 1`, the program's value and units in their words, and the units not below zero. -/
-def qdone (Q : VerifiedProgram) (Y : Lay) (s : QSt) (t : GTree) : Bool :=
+/-- The code is at such a call. -/
+def qready (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (h : UInt32) (regs : Array Vl) (u : Vl) : Bool :=
+  (decide (s.st.pc < Q.numSlots) && decide (Q.insns[s.st.pc]! = some (.callSyscall h))) && qfits L C Y s h regs u
+
+/-- The code is at the call that ends the tree. Behind it the way to the next node is still to go. -/
+def qcall (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (t : GTree) : Option (QSt × GTree) :=
+  match t with
+  | .call h regs u j args => if qready Q L C Y s h regs u then some (s.after Y C h, .jump j args) else none
+  | _ => none
+
+/-- All is ready for the end: `r0 = 1`, the program's value and units in their words, and the units not below zero. -/
+def qends (Y : Lay) (s : QSt) (t : GTree) : Bool :=
   match t with
   | .done r u =>
     let σ := s.st
-    decide (σ.pc < Q.numSlots) && decide (Q.insns[σ.pc]! = some .exit) && σ.frames.isEmpty && σ.reg 0 == some (.k 1) && σ.find (.k Y.ret) .b8 == some r &&
+    σ.frames.isEmpty && σ.reg 0 == some (.k 1) && σ.find (.k Y.ret) .b8 == some r &&
       σ.find (.k Y.units) .b8 == some u && match σ.span u with | some (_, h) => decide (h < 2 ^ 63) | none => false
   | _ => false
+
+/-- The code ends here. -/
+def qdone (Q : VerifiedProgram) (Y : Lay) (s : QSt) (t : GTree) : Bool :=
+  (decide (s.st.pc < Q.numSlots) && decide (Q.insns[s.st.pc]! = some .exit)) && qends Y s t
 
 /-- Follow the code from `s` along the tree. `moved`: at least one instruction since the node. -/
 def qchk (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (A : Array QSt) : Nat → Bool → QSt → GTree → Bool

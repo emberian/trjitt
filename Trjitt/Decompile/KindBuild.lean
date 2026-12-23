@@ -1,33 +1,23 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindTrace
+import Trjitt.Decompile.KindTrim
+import Trjitt.Decompile.KindWeave
 
 /-!
 # Building a merged graph
 
-From what some runs did (`Seen`) to a graph and the notes that `certifyKind` wants. Nothing here is trusted.
+From what some runs did (`Seen`) to a graph. All here is advice, and nothing is trusted: `weave` writes the trees and `knit` joins them, so every graph that
+comes out follows the program (`build_answers`).
 
-A node is an instruction that runs reached from more than one place, or the one behind a system call, at a depth of calls. `emit` follows the program
-from what is known at a node, with the check's own `kstep`: for each instruction it offers the operation that the graph should have. What is known
-at a node is what all ways to it agree on (`join`), so nodes are emitted again until nothing changes. A store to the stack or the heap is left out,
-unless a load or a system call turns out to need it (`keep`): then all starts again.
+A node is an instruction that runs reached from more than one place, or the one behind a system call, at a depth of calls. `advise` says for each
+instruction which operation the graph should have. What is known at a node is what all ways to it agree on (`join`), so nodes are written again until nothing
+changes. A store to the stack or the heap is left out, unless a load or a system call turns out to need it (`keep`): then all starts again.
 
 At last, values that nobody reads go (`trim`).
 -/
 
 namespace Trjitt.Decompile.Kind
 open Sbpf
-
-/-- A tree whose jumps still have the state they arrive with. -/
-inductive BTree where
-  | op (o : GOp) (k : BTree)
-  /-- What is known depends on these values, though no operation reads them. -/
-  | use (xs : List Vl) (k : BTree)
-  | br (w32 : Bool) (c : JmpCond) (a b : Vl) (yes no : BTree)
-  | edge (σ : KSt)
-  | done (r0 units : Vl)
-  | call (h : UInt32) (regs : Array Vl) (units : Vl) (σ : KSt)
-  | miss (why : String)
-  deriving Inhabited
 
 structure BEnv where
   P : VerifiedProgram
@@ -43,10 +33,22 @@ structure BLog where
   need : List (Nat × Nat) := []
   steps : Nat := 0
   why : Array String := #[]
-  /-- An address was only bound to be on the stack. -/
-  roams : Bool := false
+  /-- Where on the stack addresses may be that only have a bound. -/
+  roams : List (Nat × Nat) := []
+
+/-- What the adviser remembers along a way. -/
+structure Way where
+  /-- No instruction since the node or the last question: here is no other node. -/
+  here : Bool := true
+  /-- The regions still to ask for: an address below the start, and a length less one. -/
+  areas : List (Vl × UInt64) := []
+  /-- What a target was not. -/
+  past : List UInt64 := []
+  deriving Inhabited
 
 abbrev BM := StateM BLog
+/-- Advice, and what to remember where the condition holds and where not. -/
+abbrev Say := Advice × (Way × Way)
 
 section
 variable (E : BEnv)
@@ -55,7 +57,8 @@ def overlaps (z : List (Nat × Nat)) (l h : Nat) : Bool := z.any fun s => decide
 
 def ownRange (l : Nat) : Bool := l / 2 ^ 32 == 2 || l / 2 ^ 32 == 3
 
-def giveUp (s : String) : BM BTree := do modify fun g => { g with why := g.why.push s }; return .miss s
+def say (a : Advice) (y m : Way) : BM Say := return (a, (y, m))
+def giveUp (s : String) : BM Say := do modify fun g => { g with why := g.why.push s }; return (.stop, ({}, {}))
 def want (l h : Nat) : BM Unit := modify fun g => { g with need := (l, h) :: g.need }
 
 /-- The ranges of stale bytes that an access in `[l, h)` might read have to be stored. The state as if they had been: all starts again anyway. -/
@@ -63,12 +66,15 @@ def wantIn (σ : KSt) (l h : Nat) : BM KSt := do
   for s in σ.stale do if s.1 < h && l < s.2 then want (max s.1 l) (min s.2 h)
   return { σ with stale := cutRange l h σ.stale }
 
-/-- The part of the stack that an address may be in. -/
-def stackRoom (E : BEnv) : Nat := min (E.L.stack - 32768) (((E.seen.deep - 0x200000000).toNat + 4095) / 4096 * 4096)
+/-- The frames of the stack that an address was in, as a start and a length. -/
+def stackRoom (E : BEnv) (k : Nat × Nat) : UInt64 × UInt64 :=
+  let (l, h) := E.seen.onStack.getD k (0x200000000, 0x200000fff)
+  let l := l / 4096 * 4096
+  (l, min (h / 4096 * 4096 + 4096 - l) (E.L.stack.toUInt64 - (l - 0x200000000)))
 
-/-- Where addresses pointed before, as a start and a length less one. -/
-def areas (E : BEnv) (a : UInt8) : List (UInt64 × UInt64) :=
-  (if a &&& 8 != 0 then [(0x400000000, 0x7fffffff)] else []) ++ (if a &&& 1 != 0 then [(0x200000000, (stackRoom E).toUInt64 - 1)] else []) ++
+/-- Where addresses pointed before, as a start and a length less one. `k`: which address it is. -/
+def areas (E : BEnv) (k : Nat × Nat) (a : UInt8) : List (UInt64 × UInt64) :=
+  (if a &&& 8 != 0 then [(0x400000000, 0x7fffffff)] else []) ++ (if a &&& 1 != 0 then let (l, n) := stackRoom E k; [(l, n - 1)] else []) ++
   (if a &&& 2 != 0 then [(0x300000000, E.L.heap.toUInt64 - 1)] else []) ++ (if a &&& 4 != 0 then [(0x100000000, 0x7fffffff)] else []) ++
   (if a &&& 16 != 0 then [(0, 0x7fffffff)] else [])
 
@@ -78,7 +84,6 @@ def lengthBound (n : UInt64) : UInt64 := if n ≤ 64 then 64 else if n ≤ 1024 
 /-- Where an address may be, if that is known well enough to tell regions apart. -/
 def KSt.close (σ : KSt) (a : Vl) : Option (Nat × Nat) := (σ.span a).bind fun s => if s.2 - s.1 < 2 ^ 32 then some s else none
 
-def wrap (os : List GOp) (t : BTree) : BTree := os.foldr .op t
 
 /-- What the graph does for a part of a known word (`stepPart`). -/
 def partOps (σ : KSt) (x : Vl) (w : MemWidth) (n i : Nat) : List GOp :=
@@ -91,34 +96,26 @@ def partOps (σ : KSt) (x : Vl) (w : MemWidth) (n i : Nat) : List GOp :=
 
 def unitsAt (σ : KSt) : Vl := (σ.units.getD (.k 0)).plus (0 - 1)
 
-/-- Follow the program from `σ`. `first`: this is the node itself. -/
-def emit : Nat → Bool → KSt → BM BTree
-  | 0, _, _ => giveUp "too long"
-  | f + 1, first, σ => do
+/-- Is the address in one of these regions? The way that runs took most is asked for first. -/
+def askArea : List (Vl × UInt64) → BM Say
+  | [] => return (.stop, ({}, {}))
+  | (a, n) :: rest => say (.ask false .gt a (.k n) (!rest.isEmpty) true) { areas := rest } {}
+
+/-- What to do at the instruction that `σ` is at. -/
+def advise (σ : KSt) (b : Way) : BM Say := do
+    if !b.areas.isEmpty then return ← askArea b.areas
     let pc := σ.pc
-    if !first && E.seen.has pc 8 then return .edge σ
+    if !b.here && E.seen.has pc 8 then return ← say .edge {} {}
     modify fun g => { g with steps := g.steps + 1 }
     let some i := E.P.insns[pc]! | giveUp s!"{pc}: no instruction"
     let nx := pc + i.slots
-    -- go on with these operations
-    let go (os : List GOp) : BM BTree := match kstep E.P E.L σ (os.foldr .op .miss) with
-      | some (.one τ .miss) => do return wrap os (← emit f false τ)
-      | _ => giveUp s!"{pc}: refused {(repr i).pretty 200}"
-
-    -- the region an address is in; the way that runs took most is asked for first
-    let within (a : Vl) (rs : List (UInt64 × UInt64)) : BM BTree := do
-      if rs.any (·.1 == 0x200000000) then modify fun g => { g with roams := true }
-      rs.foldr (fun (lo, n) (rest : KSt → BM BTree) s => do
-        let a' := a.plus (0 - lo)
-        return .br false .gt a' (.k n) (← rest s) (← emit f true (s.side false .gt a' (.k n) false))) (fun _ => return .miss "another region") σ
-    let guard (a : Vl) : BM BTree := within a (areas E (E.seen.area.get! pc))
-    -- a range that starts in the heap and reaches past its end
-    let edge (l h : Nat) (w : MemWidth) : Bool := l < h && 0x300000000 ≤ l && l + w.bytes.toNat ≤ 0x300000000 + E.L.heap && h + w.bytes.toNat > 0x300000000 + E.L.heap
-    let tighten (a : Vl) (l : Nat) (w : MemWidth) : BM BTree := do
-      let a' := a.plus (0 - l.toUInt64)
-      let n := (0x300000000 + E.L.heap - w.bytes.toNat - l).toUInt64
-      return .br false .gt a' (.k n) (.miss "past the heap") (← emit f true (σ.side false .gt a' (.k n) false))
-    let alu (w32 imm : Bool) (op : AluOp) (d : Reg) (b : Option Vl) : BM BTree :=
+    let on : Way := { here := false }
+    let go (os : List GOp) : BM Say := say (.ops os) on on
+    let within (a : Vl) (rs : List (UInt64 × UInt64)) : BM Say := do
+      for (l, n) in rs do if l >>> 32 == 2 then modify fun g => { g with roams := spillIn g.roams l.toNat (l.toNat + n.toNat + 1) }
+      askArea (rs.map fun (lo, n) => (a.plus (0 - lo), n))
+    let guard (a : Vl) : BM Say := within a (areas E (pc, accessKey) (E.seen.area.get! pc))
+    let alu (w32 imm : Bool) (op : AluOp) (d : Reg) (b : Option Vl) : BM Say :=
       match (if op = .mov then some (Vl.k 0) else σ.reg d), b with
       | some a, some b =>
         if (fold E.P.version w32 imm op a b).isSome then go [] else
@@ -130,13 +127,14 @@ def emit : Nat → Bool → KSt → BM BTree
             | _, _ => none
           | _, _ => none
         match index with
-        | some x =>
-          let n := (E.seen.given.getD (pc, 0) (0, 0xffffffffffffffff)).2
-          if n < 0x100000 then do return .br false .gt x (.k 0xffffff) (.miss "a large index") (← emit f true (σ.side false .gt x (.k 0xffffff) false))
-          else go [.alu w32 imm op a b]
+        | some x => if (E.seen.given.getD (pc, 0) (0, 0xffffffffffffffff)).2 < 0x100000 then say (.ask false .gt x (.k 0xffffff) false true) {} {} else go [.alu w32 imm op a b]
         | none => go [.alu w32 imm op a b]
       | _, _ => go []
-    let store (w : MemWidth) (a x : Option Vl) : BM BTree := match a with
+    -- a range that starts in the heap and reaches past its end
+    let edge (l h : Nat) (w : MemWidth) : Bool := l < h && 0x300000000 ≤ l && l + w.bytes.toNat ≤ 0x300000000 + E.L.heap && h + w.bytes.toNat > 0x300000000 + E.L.heap
+    let tighten (a : Vl) (l : Nat) (w : MemWidth) : BM Say :=
+      say (.ask false .gt (a.plus (0 - l.toUInt64)) (.k (0x300000000 + E.L.heap - w.bytes.toNat - l).toUInt64) false true) {} {}
+    let store (w : MemWidth) (a x : Option Vl) : BM Say := match a with
       | none => giveUp s!"{pc}: store to nowhere known"
       | some a => match σ.close a with
         | none => guard a
@@ -146,18 +144,14 @@ def emit : Nat → Bool → KSt → BM BTree
           else match x with
             | some x => go [.store w a x]
             | none => giveUp s!"{pc}: store of an unknown value"
-    let branch (w32 : Bool) (c : JmpCond) (a b : Option Vl) : BM BTree := match a, b with
+    let branch (w32 : Bool) (c : JmpCond) (a b : Option Vl) : BM Say := match a, b with
       | some (.k _), some (.k _) => go []
-      | some a, some b => match kstep E.P E.L σ (.br w32 c a b .miss .miss) with
-        | some (.two σ₁ _ σ₂ _) => do
-          let y ← if E.seen.has pc 2 then emit f false σ₁ else pure (.miss "not seen")
-          let n ← if E.seen.has pc 4 then emit f false σ₂ else pure (.miss "not seen")
-          return .br w32 c a b y n
-        | _ => giveUp s!"{pc}: branch"
+      | some a, some b => say (.branch w32 c a b (E.seen.has pc 2) (E.seen.has pc 4)) on on
       | _, _ => giveUp s!"{pc}: branch on an unknown value"
     -- one of the values that were seen
-    let oneOf (x : Vl) (l : List UInt64) : BM BTree := l.foldr (fun c (rest : KSt → BM BTree) s => do
-        return .br false .eq x (.k c) (← emit f true (s.side false .eq x (.k c) true)) (← rest (s.side false .eq x (.k c) false))) (fun _ => return .miss "not seen") σ
+    let oneOf (x : Vl) : BM Say := match (E.seen.goes.getD pc #[]).find? fun c => !b.past.contains c with
+      | some c => say (.ask false .eq x (.k c) true true) {} { b with past := c :: b.past }
+      | none => say .stop {} {}
     match i with
     | .alu64Imm op d imm => alu false true op d (some (.k (sext32To64 imm)))
     | .alu64Reg op d s => alu false false op d (σ.reg s)
@@ -170,17 +164,12 @@ def emit : Nat → Bool → KSt → BM BTree
     | .ldx w _ s off => match (σ.reg s).map (·.plus (offV off)) with
       | none => giveUp s!"{pc}: load from nowhere known"
       | some a =>
-        -- a word of the stack at a known place may be forgotten, others not
-        let known (x : Vl) (t : BTree) : BTree := match a with | .k _ => t | _ => .use [a, x] t
-        if let some x := σ.find a w then return known x (← go []) else
-        if σ.blank E.L a w then go [] else
+        if (σ.find a w).isSome || σ.blank E.L a w then go [] else
         match σ.around a w with
-        | some (x, n, i) => return known x (← go (partOps σ x w n i))
+        | some (x, n, i) => go (partOps σ x w n i)
         | none => match σ.close a with
           | none => guard a
-          | some (l, h) =>
-            if edge l h w then tighten a l w else
-            if σ.fresh a w.bytes.toNat then go [.load w a] else do emit f true (← wantIn σ l (h + w.bytes.toNat))
+          | some (l, h) => if edge l h w then tighten a l w else if σ.fresh a w.bytes.toNat then go [.load w a] else say (.pretend (← wantIn σ l (h + w.bytes.toNat))) {} {}
     | .stx w d s off => store w ((σ.reg d).map (·.plus (offV off))) (σ.reg s)
     | .stImm w d off imm => store w ((σ.reg d).map (·.plus (offV off))) (some (.k (sext32To64 imm)))
     | .jcc64Imm c d _ imm => branch false c (σ.reg d) (some (.k (sext32To64 imm)))
@@ -189,68 +178,54 @@ def emit : Nat → Bool → KSt → BM BTree
     | .jcc32Reg c d s _ => branch true c (σ.reg d) (σ.reg s)
     | .callReg r => match σ.reg r with
       | some (.k _) => go []
-      | some x => oneOf x (E.seen.goes.getD pc #[]).toList
+      | some x => oneOf x
       | none => giveUp s!"{pc}: callx to nowhere known"
     | .exit => match σ.frames with
       | [] => match σ.reg 0 with
-        | some r => return .done r (unitsAt σ)
+        | some r => say (.done r (unitsAt σ)) {} {}
         | none => giveUp s!"{pc}: result not known"
       | fr :: _ => match fr.ret with
         | .k _ => go []
-        | x => oneOf x (E.seen.goes.getD pc #[]).toList
+        | x => oneOf x
     | .callSyscall h =>
-      if !E.seen.has nx 1 then return .miss "a call that does not return" else
-      if (List.range (E.S.args h)).any fun i => (σ.regs.getD (i + 1) none).isNone then giveUp s!"{pc}: an argument is not known" else
-      match E.S.reads h with
-      | none => giveUp s!"{pc}: system call {h}"
-      | some ps =>
-        -- an argument of which too little is known: a pointer (`false`) or a length
-        let open_ (i : Nat) (len : Bool) (x : Option Vl) : List (Nat × Bool × Vl) := match x with
-          | some x => if (σ.close x).isNone then [(i, len, x)] else []
-          | none => []
-        -- the entries of a table that nobody knows are loaded
-        let blind := ps.flatMap fun q => match q with
-          | .slices r l => match σ.reg r, σ.reg l with
-            | some a, some (.k n) => (List.range (2 * min 64 n.toNat)).filterMap fun i =>
-                let b := a.plus (8 * i).toUInt64
-                if (σ.find b .b8).isNone && (σ.span b).isSome then some b else none
-            | _, _ => []
-          | _ => []
-        let entries := ps.flatMap fun q => match q with
-          | .slices r l => match σ.reg r, σ.reg l with
-            | some a, some (.k n) => (List.range (2 * min 64 n.toNat)).filterMap fun i => σ.find (a.plus (8 * i).toUInt64) .b8
-            | _, _ => []
-          | _ => []
-        match blind with
-        | b :: _ =>
-          let σ ← if σ.fresh b 8 then pure σ else match σ.span b with | some (lo, hi) => wantIn σ lo (hi + 8) | none => pure σ
-          return .op (.load .b8 b) (← emit f true (σ.peek .b8 b))
-        | [] =>
-        let vague := ((ps ++ (E.S.writes h).getD []).flatMap Part.all).flatMap fun q => match q with
-          | .fixed r _ => open_ r.toNat false (σ.reg r)
-          | .upTo r l | .table r l => open_ r.toNat false (σ.reg r) ++ open_ l.toNat true (σ.reg l)
-          | .slices r l => match σ.reg r, σ.reg l with
-            | some a, some (.k n) => (List.range (min 64 n.toNat)).flatMap fun i =>
-                open_ (8 + i) false (σ.find (a.plus (16 * i).toUInt64) .b8) ++ open_ (8 + i) true (σ.find (a.plus (16 * i + 8).toUInt64) .b8)
-            | _, _ => []
-        match vague with
-        | (i, len, x) :: _ =>
-          let (r, n) := E.seen.given.getD (pc, i) (0, 0)
-          if len then
-            let n := lengthBound n
-            return .br false .gt x (.k n) (.miss "longer") (← emit f true (σ.side false .gt x (.k n) false))
-          else within x (areas E r)
-        | [] =>
-        let mut σ' := σ
-        let mut known := true
-        for q in ps.flatMap Part.all do
-          match σ.part q with
-          | none => known := false
-          | some l => for r in l do
-              if let some (lo, hi) := σ.span r.1 then if !σ.fresh r.1 r.2 then σ' ← wantIn σ' lo (hi + r.2)
-        if !known then giveUp s!"{pc}: what call {h} reads is not known"
-        else if σ'.stale != σ.stale then emit f true σ'
-        else return .use entries <| .call h ((List.range 5).map fun i => (σ.regs.getD (i + 1) none).getD (.k 0)).toArray (unitsAt σ) (σ.after E.S h)
+      if !E.seen.has nx 1 then return ← say .stop {} {}
+      if (List.range (E.S.args h)).any fun i => (σ.regs.getD (i + 1) none).isNone then return ← giveUp s!"{pc}: an argument is not known"
+      let some ps := E.S.reads h | giveUp s!"{pc}: system call {h}"
+      -- the entries of a table that nobody knows are loaded
+      let blind := ps.flatMap fun q => match q with
+        | .slices r l => match σ.reg r, σ.reg l with
+          | some a, some (.k n) => (List.range (2 * min 64 n.toNat)).filterMap fun i =>
+              let b := a.plus (8 * i).toUInt64
+              if (σ.find b .b8).isNone && (σ.span b).isSome then some b else none
+          | _, _ => []
+        | _ => []
+      if let b :: _ := blind then
+        if σ.fresh b 8 then return ← say (.peek .b8 b) {} {}
+        else return ← say (.pretend ((← match σ.span b with | some (lo, hi) => wantIn σ lo (hi + 8) | none => pure σ).peek .b8 b)) {} {}
+      -- an argument of which too little is known: a pointer (`false`) or a length
+      let open_ (i : Nat) (len : Bool) (x : Option Vl) : List (Nat × Bool × Vl) := match x with
+        | some x => if (σ.close x).isNone then [(i, len, x)] else []
+        | none => []
+      let vague := ((ps ++ (E.S.writes h).getD []).flatMap Part.all).flatMap fun q => match q with
+        | .fixed r _ => open_ r.toNat false (σ.reg r)
+        | .upTo r l | .table r l => open_ r.toNat false (σ.reg r) ++ open_ l.toNat true (σ.reg l)
+        | .slices r l => match σ.reg r, σ.reg l with
+          | some a, some (.k n) => (List.range (min 64 n.toNat)).flatMap fun i =>
+              open_ (8 + i) false (σ.find (a.plus (16 * i).toUInt64) .b8) ++ open_ (8 + i) true (σ.find (a.plus (16 * i + 8).toUInt64) .b8)
+          | _, _ => []
+      if let (i, len, x) :: _ := vague then
+        let (r, n) := E.seen.given.getD (pc, i) (0, 0)
+        if len then return ← say (.ask false .gt x (.k (lengthBound n)) false true) {} {} else return ← within x (areas E (pc, i) r)
+      let mut σ' := σ
+      let mut known := true
+      for q in ps.flatMap Part.all do
+        match σ.part q with
+        | none => known := false
+        | some l => for r in l do
+            if let some (lo, hi) := σ.span r.1 then if !σ.fresh r.1 r.2 then σ' ← wantIn σ' lo (hi + r.2)
+      if !known then giveUp s!"{pc}: what call {h} reads is not known"
+      else if σ'.stale != σ.stale then say (.pretend σ') {} {}
+      else say (.call h ((List.range 5).map fun i => (σ.regs.getD (i + 1) none).getD (.k 0)).toArray (unitsAt σ)) {} {}
 
 end
 
@@ -277,17 +252,24 @@ structure Tmpl where
   grown : Nat := 0
   deriving Inhabited
 
+/-- The known words of a state by their address, to look many of them up. Two addresses with one key are not worth a thought: all here is advice. -/
+abbrev Index := Std.HashMap UInt64 Vl
+
+def cellKey (a : Vl) (w : MemWidth) : UInt64 := (match a with | .k c => c | .v i c => c + (i.toUInt64 + 1) * 0x9e3779b97f4a7c15) * 8 + (match w with | .b1 => 0 | .b2 => 1 | .b4 => 2 | .b8 => 3)
+def KSt.index (σ : KSt) : Index := σ.cells.foldl (fun m c => m.insertIfNew (cellKey c.a c.w) c.x) (.emptyWithCapacity 256)
+def Index.find (m : Index) (a : Vl) (w : MemWidth) : Option Vl := m[cellKey a w]?
+
 /-- The value at a place, in a state; `args`: the parameters there. -/
-def KSt.at_ (L : Lims) (σ : KSt) (args : Array Vl) : Loc → Option Vl
+def KSt.at_ (L : Lims) (σ : KSt) (ix : Index) (args : Array Vl) : Loc → Option Vl
   | .reg r => σ.regs.getD r none
   | .saved k r => (σ.frames[k]?).bind (·.get r)
   | .units => σ.units
-  | .cell a w => match σ.find (.k a) w with
+  | .cell a w => match ix.find (.k a) w with
     | some x => some x
     | none => if σ.blank L (.k a) w then some (.k 0) else none
-  | .at_ p c w => (args[p]?).bind fun a => σ.find (a.plus c) w
+  | .at_ p c w => (args[p]?).bind fun a => ix.find (a.plus c) w
 
-def argsOf (L : Lims) (t : Tmpl) (σ : KSt) : Array Vl := t.params.foldl (fun as l => as.push ((σ.at_ L as l).getD (.k 0))) #[]
+def argsOf (L : Lims) (t : Tmpl) (σ : KSt) (ix : Index) : Array Vl := t.params.foldl (fun as l => as.push ((σ.at_ L ix as l).getD (.k 0))) #[]
 
 /-- Which parameter a pair of values gets. -/
 structure Pairs where
@@ -327,9 +309,10 @@ def widen (l h : Nat) : Option (Nat × Nat) := if l / 2 ^ 32 = h / 2 ^ 32 then s
 /-- What both the node (`t`) and a state that arrives (`σ`) know. The first time `t` is that state. -/
 def join (L : Lims) (t : Tmpl) (σ : KSt) : Tmpl := Id.run do
   let τ := t.σ
-  let args := argsOf L t σ
+  let ix := σ.index
+  let args := argsOf L t σ ix
   let mut g : Pairs := {}
-  let both (g : Pairs) (l : Loc) (x : Option Vl) : Option Vl × Pairs := match x, σ.at_ L args l with
+  let both (g : Pairs) (l : Loc) (x : Option Vl) : Option Vl × Pairs := match x, σ.at_ L ix args l with
     | some x, some y => let (v, g) := g.of l x y; (some v, g)
     | _, _ => (none, g)
   let mut regs := #[]
@@ -358,16 +341,19 @@ def join (L : Lims) (t : Tmpl) (σ : KSt) : Tmpl := Id.run do
     if let .v p d := c.a then
       if let some y := args[p]? then
         if let some a := g.look c.a (y.plus d) then
-          if let some y := σ.find (y.plus d) c.w then
+          if let some y := ix.find (y.plus d) c.w then
             if let .v q e := a then
               let (v, g') := g.of (.at_ q e c.w) c.x y
               g := g'; cells := cells.push { a, w := c.w, x := v }
   -- bounds
   let mut bnds := []
-  let args' := g.params.foldl (fun (as : Array (Option Vl × Vl)) l => as.push (τ.at_ L (as.map (·.1.getD (.k 0))) l, (σ.at_ L (as.map (·.2)) l).getD (.k 0))) #[]
+  let ix' := τ.index
+  let olds := g.params.foldl (fun (as : Array Vl × Array (Option Vl)) l => let x := τ.at_ L ix' as.1 l; (as.1.push (x.getD (.k 0)), as.2.push x)) (#[], #[])
+  let news := g.params.foldl (fun (as : Array Vl) l => as.push ((σ.at_ L ix as l).getD (.k 0))) #[]
   let mut grew := false
   for p in List.range g.params.size do
-    let (x, y) := args'[p]!
+    let x := olds.2[p]!
+    let y := news[p]!
     if let (some (l, h), some (l', h')) := (x.bind τ.span, σ.span y) then
       let (a, b) := (min l l', max h h')
       let r := if a = l && b = h then some (a, b) else if t.grown < 3 then some (a, b) else widen a b
@@ -411,7 +397,8 @@ def Tmpl.first (L : Lims) (σ : KSt) : Tmpl :=
           let (v, g') := g.of (.at_ q e c.w) c.x c.x
           g := g'; cells := cells.push { a := .v q e, w := c.w, x := v }
     let mut bnds := []
-    let vals := g.params.foldl (fun (as : Array Vl) l => as.push ((σ.at_ L as l).getD (.k 0))) #[]
+    let ix := σ.index
+    let vals := g.params.foldl (fun (as : Array Vl) l => as.push ((σ.at_ L ix as l).getD (.k 0))) #[]
     for p in List.range g.params.size do
       if let some (a, b) := σ.span vals[p]! then if a > 0 || b < 2 ^ 64 - 1 then bnds := ⟨.v p 0, a.toUInt64, b.toUInt64⟩ :: bnds
     return { t with σ := { pc := σ.pc, regs, frames := frames.toList, units, cells := cells.toList, stale := tidy σ.stale, bnds, zero := tidy σ.zero, n := g.params.size }, params := g.params }
@@ -426,33 +413,42 @@ def keyOf (E : BEnv) (σ : KSt) : NKey :=
   (σ.pc, if E.apart then σ.frames.map fun f => match f.ret with | .k c => c | .v .. => 0 else [σ.frames.length.toUInt64])
 
 def BTree.edges : BTree → List KSt
-  | .op _ k | .use _ k => k.edges
+  | .op _ k => k.edges
   | .br _ _ _ _ y n => y.edges ++ n.edges
   | .edge σ | .call _ _ _ σ => [σ]
   | _ => []
 
-structure Work where
+/-- Instructions and questions that a node has at most. -/
+def nodeFuel : Nat := 100000
+
+abbrev Tree (E : BEnv) := Woven E.P E.L E.S nodeFuel
+
+structure Work (E : BEnv) where
   ids : Std.HashMap NKey Nat := {}
   tmpls : Array Tmpl := #[]
-  trees : Array BTree := #[]
+  trees : Array (Tree E) := #[]
   need : List (Nat × Nat) := []
   why : Array String := #[]
   steps : Nat := 0
-  roams : Bool := false
+  roams : List (Nat × Nat) := []
 
 /-- Emit nodes until what is known at them does not change. -/
-def settle (E : BEnv) : Nat → List Nat → Work → Work
+def settle (E : BEnv) : Nat → List Nat → Work E → Work E
   | 0, _, w => { w with why := w.why.push "no end" }
   | _, [], w => w
-  | f + 1, j :: todo, w => Id.run do
-    let (tree, g) := (emit E 100000 true w.tmpls[j]!.σ).run {}
-    let mut w := { w with trees := w.trees.set! j tree, need := g.need ++ w.need, why := w.why ++ g.why, steps := w.steps + g.steps, roams := w.roams || g.roams }
+  | f + 1, j₀ :: todo₀, w => Id.run do
+    -- the one that runs came to first: what is behind it is then written once
+    let when_ (j : Nat) : Nat := E.seen.last[(w.tmpls[j]!).σ.pc]!
+    let j := todo₀.foldl (fun j i => if when_ i < when_ j then i else j) j₀
+    let todo := (j₀ :: todo₀).filter (· != j)
+    let (tree, g) := Woven.make E.P E.L E.S (fun σ b g => let r := (advise E σ b).run g; (r.1.1, r.1.2, r.2)) nodeFuel w.tmpls[j]!.σ {} {}
+    let mut w := { w with trees := w.trees.set! j tree, need := g.need ++ w.need, why := w.why ++ g.why, steps := w.steps + g.steps, roams := g.roams.foldl (fun z s => spillIn z s.1 s.2) w.roams }
     let mut todo := todo
-    for σ in tree.edges do
+    for σ in tree.tree.edges do
       match w.ids[keyOf E σ]? with
       | none =>
         let i := w.tmpls.size
-        w := { w with ids := w.ids.insert (keyOf E σ) i, tmpls := w.tmpls.push (Tmpl.first E.L σ), trees := w.trees.push (.miss "") }
+        w := { w with ids := w.ids.insert (keyOf E σ) i, tmpls := w.tmpls.push (Tmpl.first E.L σ), trees := w.trees.push default }
         todo := i :: todo
       | some i =>
         let t := w.tmpls[i]!
@@ -464,64 +460,44 @@ def settle (E : BEnv) : Nat → List Nat → Work → Work
 
 /-! ## Only what is read -/
 
-def mayFail : GOp → Bool
-  | .alu (op := f) .. => !calm f
-  | .load .. => true
-  | _ => false
-
 /-- Which variables of a tree are read, from its end. `live j p`: parameter `p` of node `j` is. Gives the set, as an array by variable. -/
-def BTree.reads (live : Nat → Nat → Bool) (tgt : KSt → Nat × Array Vl) : BTree → Nat → Array Bool → Array Bool
+def GTree.reads (live : Nat → Nat → Bool) : GTree → Nat → Array Bool → Array Bool
   | .op o k, n, s =>
-    let val := match o with | .store .. => 0 | _ => 1
-    let s := k.reads live tgt (n + val) (if val = 1 then (if s.size ≤ n then s ++ Array.replicate (n + 1 - s.size) false else s) else s)
-    let used := val = 0 || s.getD n false || mayFail o
-    if !used then s else match o with
+    let s := k.reads live (n + o.val) s
+    if o.mild && !s.getD n false then s else match o with
       | .alu _ _ _ a b => mark (mark s a) b
       | .endian _ a | .load _ a => mark s a
       | .store _ a x => mark (mark s a) x
-  | .use xs k, n, s => xs.foldl mark (k.reads live tgt n s)
-  | .br _ _ a b y m, n, s => mark (mark (m.reads live tgt n (y.reads live tgt n s)) a) b
-  | .edge σ, _, s => into s σ
+  | .br _ _ a b y m, n, s => mark (mark (m.reads live n (y.reads live n s)) a) b
+  | .jump j args, _, s => into s j args
   | .done r u, _, s => mark (mark s r) u
-  | .call _ regs u σ, _, s => regs.foldl mark (mark (into s σ) u)
-  | .miss _, _, s => s
+  | .call _ regs u j args, _, s => regs.foldl mark (mark (into s j args) u)
+  | .miss, _, s => s
 where
   mark (s : Array Bool) : Vl → Array Bool
     | .k _ => s
-    | .v i _ => if i < s.size then s.set! i true else (s ++ Array.replicate (i - s.size) false).push true
-  into (s : Array Bool) (σ : KSt) : Array Bool :=
-    let (j, args) := tgt σ
+    | .v i _ => if i < s.size then s.setIfInBounds i true else (s ++ Array.replicate (i - s.size) false).push true
+  into (s : Array Bool) (j : Nat) (args : Array Vl) : Array Bool :=
     (List.range args.size).foldl (fun s p => if live j p then mark s args[p]! else s) s
 
-/-- The tree without operations that nobody reads, in the parameters and variables that are left. `new`: the new number of a variable. -/
-def BTree.final (used : Array Bool) (jump : (Vl → Vl) → KSt → Nat × Array Vl) : BTree → Nat → Nat → Array Nat → GTree
-  | .op o k, n, n', new =>
-    let m := ren new
-    match o with
-    | .store w a x => .op (.store w (m a) (m x)) (k.final used jump n n' new)
-    | o =>
-      let fails := mayFail o
-      if used.getD n false || fails then
-        let o := match o with | .alu w i f a b => .alu w i f (m a) (m b) | .endian e a => .endian e (m a) | .load w a => .load w (m a) | o => o
-        .op o (k.final used jump (n + 1) (n' + 1) (new.push n'))
-      else k.final used jump (n + 1) n' (new.push 0)
-  | .use _ k, n, n', new => k.final used jump n n' new
-  | .br w c a b y m, n, n', new => .br w c (ren new a) (ren new b) (y.final used jump n n' new) (m.final used jump n n' new)
-  | .edge σ, _, _, new => let (j, args) := jump (ren new) σ; .jump j args
-  | .done r u, _, _, new => .done (ren new r) (ren new u)
-  | .call h regs u σ, n, n', new =>
-    -- the answer and the units
-    let new' := (new.push n').push (n' + 1)
-    let _ := n
-    let (j, args) := jump (ren new') σ
-    .call h (regs.map (ren new)) (ren new u) j args
-  | .miss _, _, _, _ => .miss
-where
-  ren (new : Array Nat) : Vl → Vl
-    | .k c => .k c
-    | .v i c => .v (new.getD i 0) c
+/-- Who reads what: from the ends back until nothing changes. `size j`: how many parameters node `j` has. -/
+def Graph.reads (G : Graph) (size : Nat → Nat) : Reads := Id.run do
+  let all := List.range G.nodes.size
+  let mut params := (all.map fun j => Array.replicate (size j) false).toArray
+  let mut vars := (all.map fun _ => (#[] : Array Bool)).toArray
+  let mut todo := true
+  for _ in List.range (4 * G.nodes.size + 8) do
+    if !todo then break
+    todo := false
+    for j in all.reverse do
+      let now := params
+      let s := G.nodes[j]!.reads (fun i p => (now[i]!).getD p false) (size j) #[]
+      let l := (List.range (size j)).map (fun p => s.getD p false) |>.toArray
+      vars := vars.set! j (if s.size < 1 then #[false] else s)
+      if l != params[j]! then params := params.set! j l; todo := true
+  return { params, vars }
 
-/-- A node's state without what is known in terms of parameters that are gone. `one more`: a parameter at the end that the code's writer may use. -/
+/-- A node's state without what is known in terms of parameters that are gone. -/
 def Tmpl.cut (t : Tmpl) (live : Array Bool) : KSt := Id.run do
   let mut new := #[]
   let mut n := 0
@@ -534,73 +510,66 @@ def Tmpl.cut (t : Tmpl) (live : Array Bool) : KSt := Id.run do
   let σ := t.σ
   return { σ with regs := σ.regs.map o, frames := σ.frames.map fun f => { f with ret := (o (some f.ret)).getD (.k 0), r6 := o f.r6, r7 := o f.r7, r8 := o f.r8, r9 := o f.r9 },
                   units := o σ.units, cells := (σ.cells.filter fun c => ok c.a && ok c.x).map fun c => ⟨m c.a, c.w, m c.x⟩,
-                  bnds := (σ.bnds.filter fun b => ok b.a).map fun b => ⟨m b.a, b.lo, b.hi⟩, n := n + 1 }
+                  bnds := (σ.bnds.filter fun b => ok b.a).map fun b => ⟨m b.a, b.lo, b.hi⟩, n }
 
 structure Built where
-  cert : KCert
-  nodes : Nat
+  /-- The graph with all its values, and which of them somebody reads. -/
+  whole : Graph
+  reads : Reads
+  /-- What is known at the nodes, in the parameters that are left. -/
+  hints : Array KSt
   ops : Nat
   /-- Why parts of the program are missing. -/
   why : Array String
   rounds : Nat
-  /-- Up to here addresses that are only bound may go on the stack. -/
-  roams : Nat := 0
+  steps : Nat
+  /-- Where on the stack addresses may be that only have a bound. -/
+  roams : List (Nat × Nat) := []
+
+/-- The graph with only what somebody reads. `extra`: nodes with one more parameter, and `ghost` what is passed for it. -/
+def Built.graph (B : Built) (extra : Array Bool := #[]) (ghost : Nat → Nat → Vl := fun _ _ => .k 0) : Graph := B.whole.trim { B.reads with extra } ghost
 
 def GTree.ops : GTree → Nat
   | .op _ k => 1 + k.ops
   | .br _ _ _ _ y n => 1 + y.ops + n.ops
   | _ => 0
 
-def finish (E : BEnv) (w : Work) (rounds : Nat) : Built := Id.run do
-  let tgt (σ : KSt) : Nat × Array Vl := let j := w.ids.getD (keyOf E σ) 0; (j, argsOf E.L w.tmpls[j]! σ)
-  -- which parameters are read; where a caller goes on, and the units, always are
-  let must (t : Tmpl) : Array Bool := t.params.map fun l => match l with | .units => true | .saved _ 0 => true | _ => false
-  let grow (t : Tmpl) (s : Array Bool) : Array Bool := Id.run do
-    let mut s := s
-    for f in t.σ.frames do if let .v i _ := f.ret then s := s.set! i true
-    if let some (.v i _) := t.σ.units then s := s.set! i true
-    return s
-  let mut live := w.tmpls.map fun t => grow t (must t)
-  let mut reads := w.tmpls.map fun _ => (#[] : Array Bool)
-  let mut go := true
-  let mut left := 4 * w.tmpls.size + 8
-  while go && left > 0 do
-    go := false
-    left := left - 1
-    for j in (List.range w.tmpls.size).reverse do
-      let t := w.tmpls[j]!
-      let now := live
-      let r := w.trees[j]!.reads (fun i p => now[i]!.getD p false) tgt t.params.size (Array.replicate t.params.size false)
-      reads := reads.set! j r
-      let l := (List.range t.params.size).map (fun p => live[j]!.getD p false || r.getD p false) |>.toArray
-      if l != live[j]! then live := live.set! j l; go := true
-  let lv := live
-  let jump (m : Vl → Vl) (σ : KSt) : Nat × Array Vl :=
-    let (j, args) := tgt σ
-    (j + 1, (((List.range args.size).filter fun p => lv[j]!.getD p false).map fun p => m args[p]!).toArray.push (.k 0))
-  let mut nodes := #[GTree.miss]
-  let mut states := #[startSt E.P E.L]
-  for j in List.range w.tmpls.size do
-    let t := w.tmpls[j]!
-    let mut new := #[]
-    let mut n := 0
-    for p in List.range t.params.size do
-      new := new.push n
-      if lv[j]!.getD p false then n := n + 1
-    nodes := nodes.push (w.trees[j]!.final reads[j]! jump t.params.size (n + 1) new)
-    states := states.push (t.cut lv[j]!)
-  -- the start: `r2` and the units
-  let (j, args) := jump id (startSt E.P E.L)
-  nodes := nodes.set! 0 (.jump j args)
-  return { cert := { graph := ⟨nodes⟩, states, fuel := w.steps + 1000 }, nodes := nodes.size, ops := nodes.foldl (fun n t => n + t.ops) 0, why := w.why, rounds, roams := if w.roams then stackRoom E else 0 }
+/-- The trees as a graph, and only what somebody reads of it. -/
+def finish (E : BEnv) (w : Work E) (rounds : Nat) : Built :=
+  let tgt (σ : KSt) : Nat × Array Vl := let j := w.ids.getD (keyOf E σ) 0; (j + 1, argsOf E.L w.tmpls[j]! σ σ.index)
+  let G := (knit w.trees tgt).1
+  let R := G.reads fun j => if j = 0 then 2 else (w.tmpls[j - 1]!).params.size
+  { whole := G, reads := R, hints := (List.range G.nodes.size).toArray.map fun j => if j = 0 then startSt E.P E.L else (w.tmpls[j - 1]!).cut (R.at_ j), ops := (G.trim R fun _ _ => .k 0).nodes.foldl (fun n t => n + t.ops) 0, why := w.why, rounds, steps := w.steps,
+    roams := w.roams }
 
-/-- **The graph of what was seen**, with its notes. -/
+/-- **The graph of what was seen.** -/
 def build (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool) : Nat → List (Nat × Nat) → Nat → Built
-  | 0, _, r => { cert := { graph := ⟨#[.miss]⟩, states := #[startSt P L], fuel := 1 }, nodes := 1, ops := 0, why := #["no end of keeping"], rounds := r }
+  | 0, _, r => { whole := ⟨#[.miss]⟩, reads := default, hints := #[startSt P L], ops := 0, why := #["no end of keeping"], rounds := r, steps := 0 }
   | f + 1, keep, r =>
     let E : BEnv := { P, L, S, seen, keep, apart }
     let s0 := startSt P L
-    let w := settle E 20000 [0] { ids := ({} : Std.HashMap NKey Nat).insert (keyOf E s0) 0, tmpls := #[Tmpl.first L s0], trees := #[.miss ""] }
+    let w := settle E 20000 [0] { ids := ({} : Std.HashMap NKey Nat).insert (keyOf E s0) 0, tmpls := #[Tmpl.first L s0], trees := #[default] }
     if w.need.isEmpty then finish E w r else build P L S seen apart f (tidy (w.need ++ keep)) (r + 1)
 
+/-- **Every graph that is built gives the program's answers**, whatever the runs were that it was built from. -/
+theorem build_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {S : CallSpec} (hg : P.cfg.enableStackFrameGaps = false) (hS : Obeys sys S) (seen : Seen) (apart : Bool)
+    (extra : Array Bool) (ghost : Nat → Nat → Vl) : ∀ (f : Nat) (keep : List (Nat × Nat)) (r : Nat), Answers P sys L ((build P L S seen apart f keep r).graph extra ghost) nodeFuel
+  | 0, _, _ => by
+    refine trim_answers ?_ _ _
+    intro p hp f n hf hcu out h ho
+    exfalso
+    have key : ∀ f' ρ m, gseg P.version ⟨#[.miss]⟩ f' 0 ρ m = none := by
+      intro f' ρ m; cases f' <;> simp [gseg, gtree]
+    cases n with
+    | zero => cases h
+    | succ n => unfold build at h; unfold grun at h; rw [key] at h; cases h
+  | f + 1, keep, r => by
+    unfold build
+    dsimp only
+    split
+    · exact trim_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS) _ _
+    · exact build_answers hg hS seen apart extra ghost f _ _
+
 end Trjitt.Decompile.Kind
+
+#trjitt_verify_axioms Trjitt.Decompile.Kind.build_answers

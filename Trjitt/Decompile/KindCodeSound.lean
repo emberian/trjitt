@@ -63,10 +63,13 @@ theorem qdone_sound {s : QSt} {ρ : Vals} {m : GuestMem} {q z : VmState} {t : GT
     (hrun : runFuel Q (metered sys Y.units) N q = .halt c z) : Walk Q sys L Y m₀ A t ρ m q N c z moved := by
   have K := hr.rel
   unfold qdone at h
+  rw [Bool.and_eq_true, Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq] at h
+  obtain ⟨⟨h1, h2⟩, h⟩ := h
+  unfold qends at h
   split at h
   · rename_i r u
     simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
-    obtain ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := h
+    obtain ⟨⟨⟨⟨h3, h4⟩, h5⟩, h6⟩, h7⟩ := h
     rcases run_step hrun with ⟨k1, k2⟩ | ⟨n, rfl, hc, k⟩
     · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
     have hf := no_frames K h3
@@ -85,100 +88,141 @@ theorem qdone_sound {s : QSt} {ρ : Vals} {m : GuestMem} {q z : VmState} {t : GT
     · cases h7
   · cases h
 
-/-- **A tree**: how a run of accepted code went through it. -/
-theorem qchk_sound (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) (hY : Y.wf L = true) (hA : ∀ (j : Nat) (r : QSt), A[j]? = some r → r.wf L = true) {c : ExitCode} {z : VmState} :
-    ∀ (n : Nat) (moved : Bool) (s : QSt) (t : GTree) (ρ : Vals) (m : GuestMem) (q : VmState) (N : Nat), qchk Q L C Y A n moved s t = true → QRel L Y m₀ s ρ m q →
-      runFuel Q (metered sys Y.units) N q = .halt c z → Walk Q sys L Y m₀ A t ρ m q N c z moved
-  | 0, _, _, _, _, _, _, _, h, _, _ => by simp [qchk] at h
-  | n + 1, moved, s, t, ρ, m, q, N, h, hr, hrun => by
-    have K := hr.rel
+/-- **The code follows the tree** from what the notes say. The Boolean: at least one instruction since the node. `qchk` is one way to see it
+(`qchk_tracks`); code that was written with its notes has it by construction (`KindScribe.lean`). -/
+inductive QTracks (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (A : Array QSt) : Bool → QSt → GTree → Prop
+  /-- The code gives up. -/
+  | lost {mv s t} : missAt Q s.st.pc = true → s.st.frames.isEmpty = true → QTracks Q L C Y A mv s t
+  | arrive {s j args r} : A[j]? = some r → qentails Y s r args = true → QTracks Q L C Y A true s (.jump j args)
+  | call {mv s h regs u j args} : qready Q L C Y s h regs u = true → QTracks Q L C Y A true (s.after Y C h) (.jump j args) → QTracks Q L C Y A mv s (.call h regs u j args)
+  | done {mv s t} : qdone Q Y s t = true → QTracks Q L C Y A mv s t
+  | one {mv s t s' t'} : qstep Q L Y s t = some (.one s' t') ∨ qjump Q s t = some (.one s' t') → QTracks Q L C Y A true s' t' → QTracks Q L C Y A mv s t
+  | two {mv s t s₁ t₁ s₂ t₂} : qstep Q L Y s t = some (.two s₁ t₁ s₂ t₂) ∨ qjump Q s t = some (.two s₁ t₁ s₂ t₂) → QTracks Q L C Y A true s₁ t₁ → QTracks Q L C Y A true s₂ t₂ →
+      QTracks Q L C Y A mv s t
+  | log {mv s t s'} : qlog Q L Y s = some s' → QTracks Q L C Y A true s' t → QTracks Q L C Y A mv s t
+  /-- An operation whose value nobody needs. -/
+  | idle {mv s o t} : idle L o = true → QTracks Q L C Y A mv { s with st := { s.st with n := s.st.n + 1 } } t → QTracks Q L C Y A mv s (.op o t)
+
+theorem qchk_tracks : ∀ (n : Nat) (mv : Bool) (s : QSt) (t : GTree), qchk Q L C Y A n mv s t = true → QTracks Q L C Y A mv s t
+  | 0, _, _, _, h => by simp [qchk] at h
+  | n + 1, mv, s, t, h => by
     unfold qchk at h
     dsimp only at h
     simp only [Bool.or_eq_true] at h
     rcases h with ((h | h) | h) | h
-    · -- the code gives up
-      rw [Bool.and_eq_true] at h
-      obtain ⟨k1, k2⟩ := miss_run (by rw [K.pc]; exact h.1) (no_frames K h.2) K.psz hrun
-      exact .lost (by rw [k1]; exact hr.undo) k2
+    · rw [Bool.and_eq_true] at h; exact .lost h.1 h.2
     · rw [Bool.and_eq_true] at h
       obtain ⟨hm, h⟩ := h
+      subst hm
       split at h
-      · rename_i j args
-        split at h
-        · rename_i r hr'
-          exact .jump rfl hr' (qentails_sound hY (hA j r hr') h hr) ⟨rfl, rfl⟩ (by simp [hm]) hrun
+      · split at h
+        · rename_i hr; exact .arrive hr h
         · cases h
       · cases h
-    · exact qdone_sound h hr hrun
+    · exact .done h
     split at h
-    · -- a system call, and the way behind it
-      rename_i s' t' hk
+    · rename_i hk
       unfold qcall at hk
       split at hk
-      · rename_i x regs u j args
-        split at hk
-        · rename_i hat
-          cases hk
-          rcases run_step hrun with ⟨k1, k2⟩ | ⟨N', rfl, hc, k⟩
-          · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
-          rcases qcall_sound hC hY hat hr hc with ⟨c', z', h1, h2, h3⟩ | ⟨q', g, h1, h2, h3, h5, h6, h7⟩
-          · rw [h1] at k
-            rcases k with k | ⟨_, k, _⟩ <;> cases k
-            exact .lost h3 fun e => h2 e.1
-          · rw [h1] at k
-            rcases k with k | ⟨_, k, hrun⟩ <;> cases k
-            cases qchk_sound hg hC hY hA n true _ _ _ g.mem q' N' h h7 hrun with
-            | ends w1 w2 => exact .lost w1 fun e => by obtain ⟨_, _, _, w, _⟩ := w2 e.1 e.2; simp [gtree] at w
-            | jump w1 w2 w3 w4 w5 w6 =>
-              simp only [gtree, Option.some.injEq, Res.jump.injEq] at w1
-              obtain ⟨rfl, rfl, rfl⟩ := w1
-              exact .call rfl h2 h3 w2 w3 (w4.1.trans h5) (w4.2.trans h6) (by simp at w5; omega) w6
-            | call w1 => simp [gtree] at w1
+      · split at hk
+        · rename_i hr; cases hk; exact .call hr (qchk_tracks n _ _ _ h)
         · cases hk
       · cases hk
-    · -- the next node of the tree
-      have next : ∀ {s' : QSt} {t' : GTree}, 0 < q.cu → ∀ N', N = N' + 1 → (stepInsn Q (metered sys Y.units) q = .halt c z ∨ ∃ q', stepInsn Q (metered sys Y.units) q = .cont q' ∧
-          runFuel Q (metered sys Y.units) N' q' = .halt c z) → Goes Q (metered sys Y.units) L Y m₀ t ρ m q s' t' → qchk Q L C Y A n true s' t' = true → Walk Q sys L Y m₀ A t ρ m q N c z moved := by
-        intro s' t' _ N' hN k ⟨q', ρ', m', g1, g2, g3, _, g5⟩ hq
-        rw [g1] at k
-        rcases k with k | ⟨_, k, hrun⟩ <;> cases k
-        exact (qchk_sound hg hC hY hA n true s' t' ρ' m' q' N' hq g5 hrun).back g3 g2 (by omega)
-      split at h
-      · rename_i s' t' hs
-        rcases run_step hrun with ⟨k1, k2⟩ | ⟨N', hN, hc, k⟩
-        · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
-        rcases qstep_sound (sys := metered sys Y.units) hg hY hs (qstep_in hs) K.vars hr hc with ⟨c', z', w1, w2, w3⟩ | ⟨q', w1, w2, w3, w4, hsz⟩ | g
-        · rw [w1] at k
-          rcases k with k | ⟨_, k, _⟩ <;> cases k
-          exact .lost (by rw [w3]; exact hr.undo) fun e => w2 e.1
-        · rw [w1] at k
-          rcases k with k | ⟨_, k, hrun⟩ <;> cases k
-          obtain ⟨k1, k2⟩ := miss_run w3 w4 hsz hrun
-          exact .lost (by rw [k1, w2]; exact hr.undo) k2
-        · exact next hc N' hN k g h
-      · rename_i s₁ t₁ s₂ t₂ hs
-        rw [Bool.and_eq_true] at h
-        rcases run_step hrun with ⟨k1, k2⟩ | ⟨N', hN, hc, k⟩
-        · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
-        rcases qstep_sound (sys := metered sys Y.units) hg hY hs (qstep_in hs) K.vars hr hc with g | g
-        · exact next hc N' hN k g h.1
-        · exact next hc N' hN k g h.2
+    · split at h
+      · rename_i hs; exact .one (.inl hs) (qchk_tracks n _ _ _ h)
+      · rename_i hs; rw [Bool.and_eq_true] at h; exact .two (.inl hs) (qchk_tracks n _ _ _ h.1) (qchk_tracks n _ _ _ h.2)
       · split at h
-        · rename_i s' hs
-          rcases qlog_sound hg hY hs hr hrun with ⟨k1, k2⟩ | ⟨q', N', hN, hrun, g1, g2, -⟩
-          · exact .lost k2 fun e => k1 e.1
-          · exact (qchk_sound hg hC hY hA n true s' t ρ m q' N' h g2 hrun).back rfl g1 (by omega)
+        · rename_i hs; exact .log hs (qchk_tracks n _ _ _ h)
         · split at h
-          · rename_i o t' _ _
-            rw [Bool.and_eq_true] at h
-            obtain ⟨v, hv⟩ := idle_sound (ρ := ρ) h.1 (K.world.same K.mem.lay.symm) Q.version
-            have e : gtree Q.version (.op o t') ρ m = gtree Q.version t' (ρ.push v) m := by simp only [gtree, hv, Option.bind_some]
-            have := qchk_sound hg hC hY hA n moved _ t' (ρ.push v) m q N h.2 (hr.keep (.push ρ v) (K.push v) rfl) hrun
-            cases this with
-            | ends h1 h2 => exact .ends h1 (by rw [e]; exact h2)
-            | jump k1 k2 k3 k4 k5 k6 => exact .jump (e.trans k1) k2 k3 k4 k5 k6
-            | call k1 k2 k3 k4 k5 k6 k7 k8 k9 => exact .call (e.trans k1) k2 k3 k4 k5 k6 k7 k8 k9
+          · rw [Bool.and_eq_true] at h; exact .idle h.1 (qchk_tracks n _ _ _ h.2)
           · cases h
+
+theorem qjump_in {s : QSt} {t : GTree} {nx : QNext} (h : qjump Q s t = some nx) : ¬ s.st.pc ≥ Q.numSlots := by
+  intro hge; unfold qjump at h; rw [ite_eq_left hge] at h; cases h
+
+/-- **A tree**: how a run of its code went through it. -/
+theorem qtracks_sound (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) (hY : Y.wf L = true) (hA : ∀ (j : Nat) (r : QSt), A[j]? = some r → r.wf L = true) {c : ExitCode} {z : VmState}
+    {mv : Bool} {s : QSt} {t : GTree} (h : QTracks Q L C Y A mv s t) : ∀ (ρ : Vals) (m : GuestMem) (q : VmState) (N : Nat), QRel L Y m₀ s ρ m q →
+      runFuel Q (metered sys Y.units) N q = .halt c z → Walk Q sys L Y m₀ A t ρ m q N c z mv := by
+  -- one instruction, and what comes behind it
+  have next : ∀ {mv : Bool} {t : GTree} {ρ : Vals} {m : GuestMem} {q : VmState} {N : Nat} {s' : QSt} {t' : GTree} (N' : Nat), N = N' + 1 → (stepInsn Q (metered sys Y.units) q = .halt c z ∨
+      ∃ q', stepInsn Q (metered sys Y.units) q = .cont q' ∧ runFuel Q (metered sys Y.units) N' q' = .halt c z) → Goes Q (metered sys Y.units) L Y m₀ t ρ m q s' t' →
+      (∀ (ρ : Vals) (m : GuestMem) (q : VmState) (N : Nat), QRel L Y m₀ s' ρ m q → runFuel Q (metered sys Y.units) N q = .halt c z → Walk Q sys L Y m₀ A t' ρ m q N c z true) →
+      Walk Q sys L Y m₀ A t ρ m q N c z mv := by
+    intro mv t ρ m q N s' t' N' hN k ⟨q', ρ', m', g1, g2, g3, _, g5⟩ ih
+    rw [g1] at k
+    rcases k with k | ⟨_, k, hrun⟩ <;> cases k
+    exact (ih ρ' m' q' N' g5 hrun).back g3 g2 (by omega)
+  have step : ∀ {s : QSt} {t : GTree} {nx : QNext} {ρ : Vals} {m : GuestMem} {q : VmState}, qstep Q L Y s t = some nx ∨ qjump Q s t = some nx → QRel L Y m₀ s ρ m q → 0 < q.cu →
+      Adv Q (metered sys Y.units) L Y m₀ t ρ m q nx := by
+    intro s t nx ρ m q h hr hc
+    rcases h with h | h
+    · exact qstep_sound hg hY h (qstep_in h) hr.rel.vars hr hc
+    · exact qjump_sound h hr.rel.vars hr hc (qjump_in h)
+  induction h with
+  | lost h1 h2 =>
+    intro ρ m q N hr hrun
+    obtain ⟨k1, k2⟩ := miss_run (by rw [hr.rel.pc]; exact h1) (no_frames hr.rel h2) hr.rel.psz hrun
+    exact .lost (by rw [k1]; exact hr.undo) k2
+  | arrive hr' h =>
+    intro ρ m q N hr hrun
+    exact .jump rfl hr' (qentails_sound hY (hA _ _ hr') h hr) ⟨rfl, rfl⟩ (by simp) hrun
+  | call h _ ih =>
+    intro ρ m q N hr hrun
+    rcases run_step hrun with ⟨k1, k2⟩ | ⟨N', rfl, hc, k⟩
+    · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
+    rcases qready_sound hC hY h hr hc with ⟨c', z', h1, h2, h3⟩ | ⟨q', g, h1, h2, h3, h5, h6, h7⟩
+    · rw [h1] at k
+      rcases k with k | ⟨_, k, _⟩ <;> cases k
+      exact .lost h3 fun e => h2 e.1
+    · rw [h1] at k
+      rcases k with k | ⟨_, k, hrun⟩ <;> cases k
+      cases ih _ _ _ _ h7 hrun with
+      | ends w1 w2 =>
+        refine .lost w1 fun e => ?_
+        obtain ⟨_, _, _, w, _⟩ := w2 e.1 e.2
+        simp [gtree] at w
+      | jump w1 w2 w3 w4 w5 w6 =>
+        simp only [gtree, Option.some.injEq, Res.jump.injEq] at w1
+        obtain ⟨rfl, rfl, rfl⟩ := w1
+        exact .call rfl h2 h3 w2 w3 (w4.1.trans h5) (w4.2.trans h6) (by simp at w5; omega) w6
+      | call w1 => simp [gtree] at w1
+  | done h => exact fun ρ m q N hr hrun => qdone_sound h hr hrun
+  | one hs _ ih =>
+    intro ρ m q N hr hrun
+    rcases run_step hrun with ⟨k1, k2⟩ | ⟨N', hN, hc, k⟩
+    · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
+    rcases step hs hr hc with ⟨c', z', w1, w2, w3⟩ | ⟨q', w1, w2, w3, w4, hsz⟩ | g
+    · rw [w1] at k
+      rcases k with k | ⟨_, k, _⟩ <;> cases k
+      exact .lost (by rw [w3]; exact hr.undo) fun e => w2 e.1
+    · rw [w1] at k
+      rcases k with k | ⟨_, k, hrun⟩ <;> cases k
+      obtain ⟨k1, k2⟩ := miss_run w3 w4 hsz hrun
+      exact .lost (by rw [k1, w2]; exact hr.undo) k2
+    · exact next N' hN k g ih
+  | two hs _ _ ih₁ ih₂ =>
+    intro ρ m q N hr hrun
+    rcases run_step hrun with ⟨k1, k2⟩ | ⟨N', hN, hc, k⟩
+    · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
+    rcases step hs hr hc with g | g
+    · exact next N' hN k g ih₁
+    · exact next N' hN k g ih₂
+  | log hs _ ih =>
+    intro ρ m q N hr hrun
+    rcases qlog_sound hg hY hs hr hrun with ⟨k1, k2⟩ | ⟨q', N', hN, hrun, g1, g2, -⟩
+    · exact .lost k2 fun e => k1 e.1
+    · exact (ih ρ m q' N' g2 hrun).back rfl g1 (by omega)
+  | @idle mv s o t hi _ ih =>
+    intro ρ m q N hr hrun
+    have K := hr.rel
+    obtain ⟨v, hv⟩ := idle_sound (ρ := ρ) hi (K.world.same K.mem.lay.symm) Q.version
+    have e : gtree Q.version (.op o t) ρ m = gtree Q.version t (ρ.push v) m := by simp only [gtree, hv, Option.bind_some]
+    have := ih (ρ.push v) m q N (hr.keep (.push ρ v) (K.push v) rfl) hrun
+    cases this with
+    | ends h1 h2 => exact .ends h1 (by rw [e]; exact h2)
+    | jump k1 k2 k3 k4 k5 k6 => exact .jump (e.trans k1) k2 k3 k4 k5 k6
+    | call k1 k2 k3 k4 k5 k6 k7 k8 k9 => exact .call (e.trans k1) k2 k3 k4 k5 k6 k7 k8 k9
 
 /-! ## Along the graph -/
 
@@ -224,15 +268,15 @@ structure Left (L : Lims) (Y : Lay) (out : Outcome) (z : VmState) : Prop where
   mem : MemRel (OwnAddr L) z.mem out.mem
 
 /-- **The graph**: how a run of accepted code went through it. -/
-theorem code_run (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) (hY : Y.wf L = true) (hA : ∀ (j : Nat) (r : QSt), A[j]? = some r → r.wf L = true) {G : Graph} {F : Nat}
-    (hG : ∀ (j : Nat) (r : QSt), A[j]? = some r → qchk Q L C Y A F false r (G.nodes.getD j .miss) = true) {c : ExitCode} {z : VmState} :
+theorem code_run (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) (hY : Y.wf L = true) (hA : ∀ (j : Nat) (r : QSt), A[j]? = some r → r.wf L = true) {G : Graph}
+    (hG : ∀ (j : Nat) (r : QSt), A[j]? = some r → QTracks Q L C Y A false r (G.nodes.getD j .miss)) {c : ExitCode} {z : VmState} :
     ∀ (N j : Nat) (r : QSt) (ρ : Vals) (m : GuestMem) (q : VmState), A[j]? = some r → QRel L Y m₀ r ρ m q → runFuel Q (metered sys Y.units) N q = .halt c z →
       Undoable L Y m₀ z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ n out, grun Q.version sys G (N + 1) n j ρ m q.returnData q.returnProgramId = some out ∧ Left L Y out z) := by
   intro N
   induction N using Nat.strongRecOn with
   | ind N ih =>
     intro j r ρ m q hj hr hrun
-    cases qchk_sound hg hC hY hA F false r _ ρ m q N (hG j r hj) hr hrun with
+    cases qtracks_sound hg hC hY hA (hG j r hj) ρ m q N hr hrun with
     | ends h1 h2 =>
       refine ⟨h1, fun a b => ?_⟩
       obtain ⟨v, u, m', k1, k2, k3, k4, k5, k6⟩ := h2 a b
@@ -322,45 +366,72 @@ structure SameEnd (Y : Lay) (y z : VmState) : Prop where
   data : z.returnData = y.returnData ∧ z.returnProgramId = y.returnProgramId
   accounts : SameAccounts y.mem z.mem
 
-/-- **What the code of a graph is worth.** `hC`: the graph is accepted for the program `P`; `hN`: the code `Q` is accepted for the graph. The program
-starts as the runtime starts it, the code on the same memory. However the run of the code ends, the journal takes the accounts back (`Undoable`);
-and if it ends with `r0 = 1`, the program ends well, and what it returns, its units, its return data and its accounts are the code's. -/
-theorem code_sound {P : VerifiedProgram} (hS : Obeys sys C) {K : KCert} (hC : certifyKind P L C K = true) {N : Notes} (hN : codeOk Q L C P.version K.graph N = true) {p q z : VmState}
-    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * K.fuel < 2 ^ 62) (hrun : runFuel Q (metered sys N.lay.units) n q = .halt c z) :
-    Undoable L N.lay p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd N.lay y z) := by
+/-- **A graph's answers are the program's.** Runs are as the runtime starts them (`Starts`), with some units; `F` bounds what a node costs. -/
+def Answers (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (G : Graph) (F : Nat) : Prop :=
+  ∀ {p : VmState}, Starts P L p → ∀ {f n : Nat}, f * F < 2 ^ 62 → 0 ≤ p.cu.toInt → ∀ {out : Outcome},
+    grun P.version sys G f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId = some out → out.units.toNat < 2 ^ 63 →
+    ∃ k z, (∀ e, runFuel P sys (k + e) p = .halt .ok z) ∧ z.getReg 0 = out.r0 ∧ z.cu.toUInt64 = out.units ∧ z.returnData = out.returnData ∧
+      z.returnProgramId = out.returnProgramId ∧ SameAccounts z.mem out.mem
+
+theorem Follows.answers {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {A : Array KSt} {F : Nat} (h : Follows P L C G A F) : Answers P sys L G F :=
+  fun hp _ _ hf hcu _ hg ho => h.sound hS hp hf hcu hg ho
+
+/-- **Code that follows a graph**, with the notes `A` at its nodes. -/
+structure QFollows (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (ver : Version) (Y : Lay) (G : Graph) (A : Array QSt) : Prop where
+  version : Q.version = ver
+  gaps : Q.cfg.enableStackFrameGaps = false
+  lay : Y.wf L = true
+  wf : ∀ (j : Nat) (r : QSt), A[j]? = some r → r.wf L = true
+  start : ∃ s, A[0]? = some s ∧ qentails Y (codeStart Q L Y) s #[.v 0 0, .v 1 0] = true
+  nodes : ∀ (j : Nat) (r : QSt), A[j]? = some r → QTracks Q L C Y A false r (G.nodes.getD j .miss)
+
+/-- **What such code is worth.** The program starts as the runtime starts it, the code on the same memory. However the run of the code ends, the journal
+takes the accounts back (`Undoable`); and if it ends with `r0 = 1`, the program ends well, and what it returns, its units, its return data and its accounts
+are the code's. -/
+theorem QFollows.sound {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {F : Nat} (hG : Answers P sys L G F) (hN : QFollows Q L C P.version Y G A) {p q z : VmState}
+    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered sys Y.units) n q = .halt c z) :
+    Undoable L Y p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) := by
+  obtain ⟨s, hs, h0⟩ := hN.start
+  have e := qentails_sound hN.lay (hN.wf 0 s hs) h0 (code_starts (Q := Q) hN.lay hp hq)
+  rw [show (#[Vl.v 0 0, Vl.v 1 0].map (·.ev #[p.regs[2]!, p.cu.toUInt64])) = #[p.regs[2]!, p.cu.toUInt64] by simp [Vl.ev]] at e
+  obtain ⟨h1, h2⟩ := code_run hN.gaps hS hN.lay hN.wf hN.nodes n 0 s _ _ q hs e hrun
+  refine ⟨h1, fun a b => ?_⟩
+  obtain ⟨n', out, g1, g2⟩ := h2 a b
+  rw [hN.version, hq.data.1, hq.data.2] at g1
+  obtain ⟨k, y, y1, y2, y3, y4, y5, y6⟩ := hG hp hn hcu g1 g2.paid
+  refine ⟨k, y, y1, by rw [g2.ret, y2], by rw [g2.units, y3], ⟨g2.data.1.trans y4.symm, g2.data.2.trans y5.symm⟩, ?_⟩
+  have hW : World L z.mem := by
+    obtain ⟨es, hJ⟩ := h1
+    exact hp.world.same hJ.takes.lay
+  obtain ⟨w1, w2⟩ := accounts_same hW g2.mem
+  refine ⟨y6.1.trans w1.symm, fun ix a1 a2 i hi => ?_⟩
+  rw [y6.2 ix a1 a2 i hi]
+  exact (w2 ix a1 a2 i (by rw [(w1.reg ix).2.1, ← (y6.1.reg ix).2.1]; exact hi)).symm
+
+/-- Accepted code follows its graph. -/
+theorem codeOk_follows {ver : Version} {G : Graph} {N : Notes} (hN : codeOk Q L C ver G N = true) : QFollows Q L C ver N.lay G N.states := by
   unfold codeOk at hN
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hN
   obtain ⟨⟨⟨⟨⟨hver, hg⟩, hY⟩, hw⟩, h0⟩, hc⟩ := hN
-  have hver : Q.version = P.version := by revert hver; cases Q.version <;> cases P.version <;> first | exact fun _ => rfl | exact fun h => absurd h (by decide)
-  have hA : ∀ (j : Nat) (r : QSt), N.states[j]? = some r → r.wf L = true := by
-    intro j r hj
-    obtain ⟨hlt, rfl⟩ := Array.getElem?_eq_some_iff.mp hj
+  refine ⟨?_, hg, hY, fun j r hj => ?_, ?_, fun j r hj => ?_⟩
+  · revert hver; cases Q.version <;> cases ver <;> first | exact fun _ => rfl | exact fun h => absurd h (by decide)
+  · obtain ⟨hlt, rfl⟩ := Array.getElem?_eq_some_iff.mp hj
     exact (Array.all_eq_true.mp hw) j hlt
-  have hall : ∀ (j : Nat) (r : QSt), N.states[j]? = some r → qchk Q L C N.lay N.states N.fuel false r (K.graph.nodes.getD j .miss) = true := by
-    intro j r hj
-    rw [List.all_eq_true] at hc
+  · split at h0
+    · rename_i s hs; exact ⟨s, hs, h0⟩
+    · cases h0
+  · rw [List.all_eq_true] at hc
     have := hc j (List.mem_range.mpr (Array.getElem?_eq_some_iff.mp hj).1)
-    rw [hj] at this; exact this
-  split at h0
-  · rename_i s hs
-    have e := qentails_sound hY (hA 0 s hs) h0 (code_starts (Q := Q) hY hp hq)
-    rw [show (#[Vl.v 0 0, Vl.v 1 0].map (·.ev #[p.regs[2]!, p.cu.toUInt64])) = #[p.regs[2]!, p.cu.toUInt64] by simp [Vl.ev]] at e
-    obtain ⟨h1, h2⟩ := code_run hg hS hY hA hall n 0 s _ _ q hs e hrun
-    refine ⟨h1, fun a b => ?_⟩
-    obtain ⟨n', out, g1, g2⟩ := h2 a b
-    rw [hver, hq.data.1, hq.data.2] at g1
-    obtain ⟨k, y, y1, y2, y3, y4, y5, y6⟩ := certifyKind_sound hS hC hp hn hcu g1 g2.paid
-    refine ⟨k, y, y1, by rw [g2.ret, y2], by rw [g2.units, y3], ⟨g2.data.1.trans y4.symm, g2.data.2.trans y5.symm⟩, ?_⟩
-    have hW : World L z.mem := by
-      obtain ⟨es, hJ⟩ := h1
-      exact hp.world.same hJ.takes.lay
-    obtain ⟨w1, w2⟩ := accounts_same hW g2.mem
-    refine ⟨y6.1.trans w1.symm, fun ix a1 a2 i hi => ?_⟩
-    rw [y6.2 ix a1 a2 i hi]
-    exact (w2 ix a1 a2 i (by rw [(w1.reg ix).2.1, ← (y6.1.reg ix).2.1]; exact hi)).symm
-  · cases h0
+    rw [hj] at this; exact qchk_tracks _ _ _ _ this
+
+/-- **What accepted code of an accepted graph is worth.** -/
+theorem code_sound {P : VerifiedProgram} (hS : Obeys sys C) {K : KCert} (hC : certifyKind P L C K = true) {N : Notes} (hN : codeOk Q L C P.version K.graph N = true) {p q z : VmState}
+    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * K.fuel < 2 ^ 62) (hrun : runFuel Q (metered sys N.lay.units) n q = .halt c z) :
+    Undoable L N.lay p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd N.lay y z) :=
+  (codeOk_follows hN).sound hS ((certify_follows hC).answers hS) hp hcu hq hn hrun
 
 end
 end Trjitt.Decompile.Kind
 
 #trjitt_verify_axioms Trjitt.Decompile.Kind.code_sound
+#trjitt_verify_axioms Trjitt.Decompile.Kind.QFollows.sound

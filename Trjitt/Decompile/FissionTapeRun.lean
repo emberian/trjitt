@@ -202,7 +202,7 @@ def Grows (F : FEnv) (E : World) : Prop := ∀ (τ : XSt) (r : Bool), Spec E (F.
 
 theorem step_grows (hg : Grows F E) : Spec E (step F τ) fun n => charge E τ ≤ charge E n.st := by
   have nx : ∀ i : Insn, Keeps τ (τ.next i) := fun i => ⟨by simp only [XSt.next]; omega, rfl, rfl⟩
-  have st : ∀ (w : MemWidth) (d : Reg) (off : Int16) (v : Atom), Spec E (store F τ w d off v) fun τ' => Keeps τ τ' := fun w d off v => by
+  have st : ∀ (w : MemWidth) (d : Reg) (off : Int16) (v : Option Atom), Spec E (store F τ w d off v) fun τ' => Keeps τ τ' := fun w d off v => by
     unfold store
     refine Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun q _ => Spec.bind Spec.trivial fun _ _ => Spec.except fun _ hc => ?_
     have h := Keeps.of_same (writeCells_same _ _ _ hc)
@@ -244,7 +244,7 @@ theorem step_grows (hg : Grows F E) : Spec E (step F τ) fun n => charge E τ �
         split
         · exact Spec.pure ⟨by simp only [XSt.put]; omega, rfl, rfl⟩
         · exact Spec.bind Spec.trivial fun _ _ => Spec.pure ⟨by simp only [XSt.put]; omega, rfl, rfl⟩
-    · exact Spec.bind Spec.trivial fun _ _ => Spec.bind (st _ _ _ _) fun _ h => Spec.pure h.charge
+    · exact Spec.bind (st _ _ _ _) fun _ h => Spec.pure h.charge
     · exact Spec.bind (st _ _ _ _) fun _ h => Spec.pure h.charge
     · exact Spec.pure (Keeps.charge ⟨by simp only [Next.st]; omega, rfl, rfl⟩)
     · exact Spec.bind Spec.trivial fun _ _ => br _ _ _ _ _
@@ -917,16 +917,15 @@ theorem step_spec (H : Hyp F E δ sys c0) (h : Sim F E c0 τ s) : Spec E (step F
       rfl
     · exact Spec.bind (ldx_spec hX hF H.prog H.progs h hi) fun τ' g => Spec.pure g
     · rename_i w d x off
-      refine Spec.bind (reg_spec _ _) fun v hv => Spec.bind (store_spec hX hF h fun y hy m' hm hpos => ?_) fun τ' g => Spec.pure g
+      refine Spec.bind (store_spec hX hF h (u := s.getReg x) (fun v hv => h.rr.get hv) fun y hy m' hm hpos => ?_) fun τ' g => Spec.pure g
       have h1 : s.getReg d = y.val E := h.rr.get hy
-      have h2 : s.getReg x = v.val E := h.rr.get hv
       rw [stepInsn, if_neg hpos, if_neg (Nat.not_le.mpr hi.lt), hi.insn]
-      simp only [gr, h1, h2]
-      change (match s.mem.storeWithCfg F.P.p.cfg w (y.val E + offU off) (v.val E) with | none => _ | some v => _) = _
+      simp only [gr, h1]
+      change (match s.mem.storeWithCfg F.P.p.cfg w (y.val E + offU off) (s.getReg x) with | none => _ | some v => _) = _
       rw [hm]
       rfl
     · rename_i w d off imm
-      refine Spec.bind (store_spec hX hF h fun y hy m' hm hpos => ?_) fun τ' g => Spec.pure g
+      refine Spec.bind (store_spec hX hF h (u := sext32To64 imm) (fun v hv => by cases hv; rfl) fun y hy m' hm hpos => ?_) fun τ' g => Spec.pure g
       have h1 : s.getReg d = y.val E := h.rr.get hy
       rw [stepInsn, if_neg hpos, if_neg (Nat.not_le.mpr hi.lt), hi.insn]
       simp only [gr, h1]

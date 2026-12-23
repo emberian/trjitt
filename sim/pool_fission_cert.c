@@ -63,12 +63,12 @@ static const uint8_t *sha_of(const FxCertRun *c, const TrjittSimdProgram *p) {
     return NULL;
 }
 
-/* Under a name of its content, since stores number their paths alike, and of what the checker says. */
-static void dump(const char *dir, const FxElves *e, const FxWords *w, int32_t rc) {
-    char name[512];
+/* Under a name of its content, since stores number their paths alike. The caller renames it to what the checker says:
+ * one that it dies of stays `.pending`. */
+static void dump(char name[512], const char *dir, const FxElves *e, const FxWords *w) {
     uint64_t h = 0xCBF29CE484222325ULL;
     for (size_t i = 0U; i < w->n; i++) { h ^= w->p[i]; h *= 0x9E3779B97F4A7C15ULL; h ^= h >> 32; }
-    snprintf(name, sizeof(name), "%s/%016llx%s.cert", dir, (unsigned long long)h, (rc == 1) ? "" : ".refused");
+    snprintf(name, 512U, "%s/%016llx.pending", dir, (unsigned long long)h);
     FILE *f = fopen(name, "wb");
     if (!f) return;
     const uint64_t n = e->n, zero = 0ULL;
@@ -147,9 +147,15 @@ int32_t fx_cert_path(const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *t
     for (uint32_t i = 0U; i < n_ro; i++) put(&w, number(&e, sha_of(c, x->ro[i]), ac, n_ac));
     int32_t rc = FX_CERT_OUTSIDE;
     if (!w.bad) {
-        rc = trjitt_certify_fission_tape(e.elf, e.len, e.n, w.p, w.n);
         const char *dir = getenv("TRJITT_FISSION_CERT_DUMP");
-        if (dir) dump(dir, &e, &w, rc);
+        char name[512], to[512];
+        if (dir) dump(name, dir, &e, &w);
+        rc = trjitt_certify_fission_tape(e.elf, e.len, e.n, w.p, w.n);
+        if (dir) {
+            const int stem = (int)(strrchr(name, '.') - name);
+            snprintf(to, sizeof(to), "%.*s%s", stem, name, (rc == 1) ? ".cert" : ".refused.cert");
+            (void)rename(name, to);
+        }
     }
     free(w.p);
     return rc;

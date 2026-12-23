@@ -986,9 +986,9 @@ theorem unitsOk_sound {E : World} {tb : Tab} (ok : Ok E tb) {fin : TSt} (hrun : 
       omega
     -- the sum is zero
     have hz : (u.val E) = (charge E τ + (limit - start)).toUInt64 := by
-      have := Lin.add_val ok 512 { l with c := l.c + (limit - start).toUInt64 } (0 - 1) u
-      have zero : (Lin.add tb 512 { l with c := l.c + (limit - start).toUInt64 } (0 - 1) u).val E = 0 := by
-        generalize Lin.add tb 512 { l with c := l.c + (limit - start).toUInt64 } (0 - 1) u = z at h1
+      have := Lin.add_val ok 4096 { l with c := l.c + (limit - start).toUInt64 } (0 - 1) u
+      have zero : (Lin.add tb 4096 { l with c := l.c + (limit - start).toUInt64 } (0 - 1) u).val E = 0 := by
+        generalize Lin.add tb 4096 { l with c := l.c + (limit - start).toUInt64 } (0 - 1) u = z at h1
         unfold Lin.isZero at h1
         simp only [decide_eq_true_eq, List.all_eq_true] at h1
         obtain ⟨z1, z2⟩ := h1

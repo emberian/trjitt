@@ -237,7 +237,7 @@ def unitsOk (tp : FissionTape) (tab : Tab) (guards : List Atom) (τ : XSt) (u : 
   match chargeLin tab τ with
   | none => false
   | some l =>
-    let l := Lin.add tab 512 { l with c := l.c + (limit - start).toUInt64 } (0 - 1) u
+    let l := Lin.add tab 4096 { l with c := l.c + (limit - start).toUInt64 } (0 - 1) u
     l.isZero && τ.calls.all (isSteps tp tab) && start ≤ limit && limit < 2 ^ 40 && chargeBound τ < 2 ^ 60 &&
       match u with
       | .k v => v.toNat ≤ limit

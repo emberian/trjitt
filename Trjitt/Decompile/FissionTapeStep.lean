@@ -663,8 +663,8 @@ theorem write_mem (hX : XOk E F.X δ) (hF : FOk F) {n : Nat} {r : Rgn} {o : Nat}
   exact ⟨⟨Mc', this ▸ m1⟩, s1⟩
 
 theorem store_spec (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s)
-    {w : MemWidth} {d : Reg} {off : Int16} {v : Atom}
-    (hs : ∀ (x : Atom), τ.regs.getD d.toNat none = some x → ∀ m', s.mem.storeWithCfg F.P.p.cfg w (x.val E + offU off) (v.val E) = some m' →
+    {w : MemWidth} {d : Reg} {off : Int16} {v : Option Atom} {u : UInt64} (hu : RegIs E v u)
+    (hs : ∀ (x : Atom), τ.regs.getD d.toNat none = some x → ∀ m', s.mem.storeWithCfg F.P.p.cfg w (x.val E + offU off) (u) = some m' →
       ¬ s.cu ≤ 0 → stepInsn F.P.p sys s = .cont { s with cu := s.cu - 1, mem := m', pc := s.pc + 1 }) :
     Spec E (store F τ w d off v) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
   obtain ⟨ρ, σ, hG⟩ := h.shape.rel hF h.nregs
@@ -674,7 +674,7 @@ theorem store_spec (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s)
   obtain ⟨p, y, ka⟩ := q
   obtain ⟨hy, ⟨r', o', hreg, hp⟩, -, -⟩ := hq
   dsimp only at hy hp hτ
-  obtain ⟨hro, hst, hfit⟩ := Sym.store_dispatch hG (v := v.val E) hreg
+  obtain ⟨hro, hst, hfit⟩ := Sym.store_dispatch hG (v := u) hreg
   rw [cfg_eq hF] at hst
   rw [shape_size hF] at hfit
   have hne := rgn_ne_ext hfit (width_pos w).1
@@ -688,11 +688,13 @@ theorem store_spec (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s)
   obtain ⟨Mc, m⟩ := h.mem
   have m0 : MemRel F E (XSt.put { τ with pc := τ.pc + 1, used := τ.used + 1 } d y) (bytesOf s.mem) Mc :=
     ⟨m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
-  obtain ⟨m1, sr⟩ := write_mem hX hF (n := w.bytes.toNat) hp (b := byteOf (v.val E)) (by simp) (fun i hi => by
+  obtain ⟨m1, sr⟩ := write_mem hX hF (n := w.bytes.toNat) hp (b := byteOf (u)) (by simp) (fun i hi => by
       simp only [List.length_map, List.length_range] at hi
       simp only [List.getElem_map, List.getElem_range]
-      exact storeCell_spec hX.wins ok v (by have := (width_pos w).2; omega)) m0 hτ
-    (B' := bytesOf (setRgn s.mem r' (writeBytesLE (rgnData s.mem r') o' w (v.val E)))) (fun r'' j => by
+      cases v with
+      | none => exact ⟨trivial, trivial⟩
+      | some v => rw [hu v rfl]; exact storeCell_spec hX.wins ok v (by have := (width_pos w).2; omega)) m0 hτ
+    (B' := bytesOf (setRgn s.mem r' (writeBytesLE (rgnData s.mem r') o' w (u)))) (fun r'' j => by
       rw [bytesOf_set hne hro]
       by_cases e : r'' = r'
       · subst e

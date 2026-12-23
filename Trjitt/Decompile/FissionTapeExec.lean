@@ -204,7 +204,7 @@ def mkBinN (again : BinOp → Atom → Atom → TM Atom) (op : BinOp) (x y : Ato
         | some r => pure r
         | none =>
           match zextOf t op x c with
-          | some a => node (.un .zext32 a)
+          | some a => if isBool t 4 a then pure a else node (.un .zext32 a)
           | none =>
             match rewriteCmp t op x c with
             | some (o, a, b) => again o a b
@@ -1468,10 +1468,11 @@ def ldx (F : FEnv) (τ : XSt) (w : MemWidth) (d s : Reg) (off : Int16) : TM XSt 
     if .unk ∈ cs then return { τ1.put s y with regs := (τ1.put s y).regs.set! d.toNat none }
     return (τ1.put s y).put d (← word F cs)
 
-def store (F : FEnv) (τ : XSt) (w : MemWidth) (d : Reg) (off : Int16) (v : Atom) : TM XSt := do
+/-- A store of `v`; of a register that was never set, bytes that are not known. -/
+def store (F : FEnv) (τ : XSt) (w : MemWidth) (d : Reg) (off : Int16) (v : Option Atom) : TM XSt := do
   let (p, y, _) ← place F τ (← τ.reg d) (offU off) w.bytes.toNat true (Sym.storeRegion F.cx · w.bytes)
   let t ← table
-  ofExcept (writeCells F p 0 ((List.range w.bytes.toNat).map (storeCell F t v))
+  ofExcept (writeCells F p 0 ((List.range w.bytes.toNat).map (fun i => (v.map fun v => storeCell F t v i).getD .unk))
     ({ τ with pc := τ.pc + 1, used := τ.used + 1 }.put d y))
 
 /-- A call that is followed into the callee. -/
@@ -1510,8 +1511,8 @@ def step (F : FEnv) (τ : XSt) : TM Next := do
   | .endian k d => return .go ((τ.next i).put d (← endian k (← τ.reg d)))
   | .lddw d v => return .go ((τ.next i).put d (.k v))
   | .ldx w d s off => return .go (← ldx F τ w d s off)
-  | .stx w d s off => return .go (← store F τ w d off (← τ.reg s))
-  | .stImm w d off imm => return .go (← store F τ w d off (.k (sext32To64 imm)))
+  | .stx w d s off => return .go (← store F τ w d off (τ.regs.getD s.toNat none))
+  | .stImm w d off imm => return .go (← store F τ w d off (some (.k (sext32To64 imm))))
   | .ja off => return .go { τ with pc := jumpTargetPc τ.pc off, used := τ.used + 1 }
   | .jcc64Imm c d off imm => do branch F τ false c (← τ.reg d) (.k (sext32To64 imm)) off
   | .jcc64Reg c d s off => do branch F τ false c (← τ.reg d) (← τ.reg s) off

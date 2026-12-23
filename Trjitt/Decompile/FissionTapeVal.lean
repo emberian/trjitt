@@ -423,7 +423,11 @@ theorem mkBinN_spec {E : World} {again : BinOp → Atom → Atom → TM Atom}
           · cases h
         · split
           · rename_i h
-            exact (node_spec _).mono fun r hr => hr.trans (zextOf_sound ok h)
+            split
+            · rename_i hb
+              refine Spec.pure (Eq.trans ?_ (zextOf_sound ok h))
+              rcases isBool_sound ok _ _ hb with e | e <;> simp [e, UnOp.eval]
+            · exact (node_spec _).mono fun r hr => hr.trans (zextOf_sound ok h)
           · split
             · rename_i h
               exact (ha _ _ _).mono fun r hr => hr.trans (rewriteCmp_sound ok h)

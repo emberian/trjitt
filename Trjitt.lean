@@ -458,6 +458,12 @@ import Trjitt.Backend.X64EmptyEntry
 import Trjitt.Backend.X64MacroTotal
 import Trjitt.Backend.X64ContractGaps
 import Trjitt.Backend.X64MemBetweenWitness
+import Trjitt.Backend.X64MemFill
+import Trjitt.Backend.X64MemRoutine
+import Trjitt.Backend.X64MemRun
+import Trjitt.Backend.X64MemCopy
+import Trjitt.Backend.X64MemSet
+import Trjitt.Backend.X64MemCmp
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64WindowCache
 import Trjitt.Backend.X64BlockCompiled

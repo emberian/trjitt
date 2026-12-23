@@ -531,6 +531,7 @@ import Trjitt.Decompile.PoolFissionWitness
 import Trjitt.Decompile.FissionTapeWitness
 import Trjitt.Decompile.FissionTreeWitness
 import Trjitt.Decompile.FissionMerge
+import Trjitt.Decompile.FissionBudget
 import Trjitt.Decompile.TapeMachine
 import Trjitt.PoolFissionClmm
 import Trjitt.Gpu.SimtMasked

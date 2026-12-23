@@ -353,22 +353,27 @@ def storeWords (l : Array (Nat × Cell)) : Nat → Nat → Array (MemWidth × Na
 def unitsAtom (τ : XSt) : TM Atom :=
   τ.hops.foldlM (fun u (x, h) => do bin .sub u (← bin .mul x (.k h.toUInt64))) (.k (τ.used + (τ.hops.map (·.2)).sum).toUInt64)
 
-/-- **Record the path** that the transaction `T` of one instruction takes on the accounts `M`, with `limit` units. -/
+/-- The most a path can charge, whatever its values are. -/
+def mostUnits (τ : XSt) : Nat := τ.used + (τ.hops.map (·.2)).sum
+
+/-- **Record the path** that the transaction `T` of one instruction takes on the accounts `S`, with `limit` units. The certificate names
+the most the path can take, which is all it needs (`certifyFissionTree_from`). -/
 def record (Ps : Array Prog) (T : Shape) (S : Store) (limit : Nat) : Except String Cert := do
   let M := T.start S.get
   let X : XEnv := { Ps, facts := {}, wins := #[], calls := #[], T }
-  let go : RecM (UInt64 × Array (MemWidth × Nat × Atom) × Atom) := do
+  let go : RecM (UInt64 × Array (MemWidth × Nat × Atom) × Atom × Nat) := do
     let (r, τ) ← recProgram Ps T M stepLimit
     let u ← lift (unitsAtom τ)
     if (← worth Ps M u).toNat > limit then throw "out of units"
+    let most := mostUnits τ
     if !u.isConst then
       -- `unitsOk` wants the comparison itself among the guards
-      let g ← lift (bin .leu u (.k limit.toUInt64))
+      let g ← lift (bin .leu u (.k most.toUInt64))
       let _ ← settle Ps M g
     let ws := if r = 0 then storeWords (changed X τ) (τ.fixed.size + 1) 0 #[] else #[]
     let ss ← ws.mapM fun (w, a, cs) => do return (w, a, ← lift (word (noFrame X) cs))
-    return (r, ss, u)
-  let ((r, ss, u), s) ← go.run {}
+    return (r, ss, u, most)
+  let ((r, ss, u, most), s) ← go.run {}
   let depth := s.tab.nodes.size + 1
   let emit : OutM Unit := do
     for (x, p) in s.guards do
@@ -380,7 +385,7 @@ def record (Ps : Array Prog) (T : Shape) (S : Store) (limit : Nat) : Except Stri
     let i ← number s.tab depth u
     let _ ← put (.out i 0)
   let ((), o) ← emit.run {}
-  return { tape := { consts := o.consts, ops := o.ops.map (fixNums o.consts.size), calls := #[], ros := Array.range Ps.size }, shape := T, wins := #[], limit, code := r }
+  return { tape := { consts := o.consts, ops := o.ops.map (fixNums o.consts.size), calls := #[], ros := Array.range Ps.size }, shape := T, wins := #[], limit := most, code := r }
 
 /-! ## Reading what is to be recorded -/
 

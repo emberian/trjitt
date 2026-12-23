@@ -2531,7 +2531,8 @@ static int fx_hook_run(void *user, TrjittSimFrameInfo *fi) {
                 (unsigned long long)c->fault_vaddr, c->fault_len, c->syscall_id, (long long)c->cu);
     }
 
-    if (fi->depth == 1U) S->cert.r0 = fi->ctx->regs[0];
+    /* a program whose call fails ends there, with the error of the program it called: that one is noted already */
+    if (fi->ctx->exit_code == TRJITT_HOST_EXIT_OK) S->cert.r0 = fi->ctx->regs[0];
     if (fi->ctx->exit_code == TRJITT_HOST_EXIT_OK && fi->ctx->regs[0] == 0ULL) fx_lam_verify(S, F);
     fi->stack_dirty = F->stack_hi;
     fi->heap_dirty  = F->heap_hi;

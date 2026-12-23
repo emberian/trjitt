@@ -415,7 +415,9 @@ def withCalls (T : Shape) (K : Mem) (L : Lay) (F : Frame) (cfg : AgaveConfig) (M
             match giveBack F cfg M' c.back s.mem with
             | some g => .cont { s with regs := s.regs.set! 0 0, cu := Int64.ofInt cu, mem := g, returnData := ret.1, returnProgramId := ret.2 }
             | none => .halt .syscallAbort s
-          | _ => .halt .syscallAbort s
+          -- the caller ends there too, with its error
+          | some (.err r0 cu) => .halt .ok { s with regs := s.regs.set! 0 r0, cu := Int64.ofInt cu }
+          | none => .halt .syscallAbort s
   else if h = SYS_SOL_SET_RETURN_DATA then
     match base h s with
     | .cont s' => .cont { s' with returnProgramId := (T.acct L.pid).key.getD .empty }

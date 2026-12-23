@@ -21,7 +21,8 @@ def Follows (E : World) (X : XEnv) (c0 : Int) (run : Runner) (lim : Nat → Nat)
   ∀ (ds : List Cell) (d : ByteArray) (τ : XSt) (Mc : Mem), d.size = ds.length → DataIs E X ds d.get! → AcctRel E X τ.fixed τ.moved Mc →
     Spec E (run lim pid uses ds τ) fun r => charge E τ ≤ charge E r.2 ∧ ((charge E r.2 : Int) ≤ c0 → r.1 = 0 →
       ∃ M' rt, mrun d Mc (c0 - charge E τ) = some (.ok M' (c0 - charge E r.2) rt) ∧ AcctRel E X r.2.fixed r.2.moved M' ∧ RetVal E X.wins r.2 rt ∧
-        Touches (Seen X.T lim uses) Mc M')
+        Touches (Seen X.T lim uses) Mc M') ∧
+      ((charge E r.2 : Int) ≤ c0 → r.1 ≠ 0 → mrun d Mc (c0 - charge E τ) = some (.err r.1 (c0 - charge E r.2)))
 
 section
 variable {E : World} {F : FEnv} {δ : Nat → Int} {c0 : Int} {τ : XSt} {s : VmState}
@@ -42,6 +43,22 @@ theorem withCalls_call {T : FissionCert.Shape} {K : Mem} {L : Lay} {g : Frame} {
   rewrite [if_neg hc, hr]
   dsimp only
   rewrite [hg]
+  exact Eq.refl _
+
+theorem withCalls_err {T : FissionCert.Shape} {K : Mem} {L : Lay} {g : Frame} {cfg : AgaveConfig} {M0 : Mem} {base : SyscallHandler} {run : Call → ByteArray → Mem → Int → Option Ended}
+    {k : UInt32} (hk : k = INVOKE_RUST ∨ k = INVOKE_C) {s : VmState} {c : Call} {d : ByteArray} {r0 : UInt64} {cu : Int}
+    (h1 : parseCall (machineLook T K L cfg (g.back M0 s.mem.input.data) s.mem) T L (k = INVOKE_RUST) (s.getReg 1) (s.getReg 2) (s.getReg 3) (s.getReg 4) (s.getReg 5) = some c)
+    (h2 : readGuestSlice cfg s.mem c.data c.dataLen = some d) (h3 : (c.cost : Int) ≤ s.cu.toInt)
+    (h4 : run c d (g.back M0 s.mem.input.data) (s.cu.toInt - c.cost) = some (.err r0 cu)) :
+    withCalls T K L g cfg M0 base run k s = .halt .ok { s with regs := s.regs.set! 0 r0, cu := Int64.ofInt cu } := by
+  delta withCalls
+  rewrite [if_pos hk]
+  dsimp only
+  rewrite [h1]
+  dsimp only
+  rewrite [h2]
+  dsimp only
+  rewrite [if_neg (by omega), h4]
   exact Eq.refl _
 
 theorem callData_spec (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s) (p n : UInt64) :
@@ -120,7 +137,7 @@ theorem giveBackX_charge (τ0 : XSt) : ∀ (l : List (Nat × UInt64)) (τ : XSt)
 theorem cpiX_spec (hX : XOk E F.X δ) (hF : FOk F) (hD : Distinct F.X.T E.M) (h0 : c0 < 2 ^ 40) {L : Lay} {g : Frame} (hgs : g.spans = F.f.spans) {base : SyscallHandler}
     {run : Runner} {mrun : Call → ByteArray → Mem → Int → Option Ended} (hrun : ∀ c : Call, Follows E F.X c0 run L.roomOf c.pid c.uses (mrun c))
     (h : Sim F E c0 τ s) {k : UInt32} (hi : At F s (.callSyscall k)) (hk : k = INVOKE_RUST ∨ k = INVOKE_C) :
-    Spec E (cpiX F L run τ (k = INVOKE_RUST)) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E (withCalls F.X.T E.M L g F.P.p.cfg E.M1 base mrun) c0 τ τ' s := by
+    Spec E (cpiX F L run τ (k = INVOKE_RUST)) (Lands F E (withCalls F.X.T E.M L g F.P.p.cfg E.M1 base mrun) c0 τ s) := by
   unfold cpiX
   refine Spec.bind (pin_spec hX h 1) fun a ha => Spec.bind (pin_spec hX ha.2.1 2) fun b hb => Spec.bind (pin_spec hX hb.2.1 3) fun c hc =>
     Spec.bind (pin_spec hX hc.2.1 4) fun d hd => Spec.bind (pin_spec hX hd.2.1 5) fun e he => ?_
@@ -131,11 +148,51 @@ theorem cpiX_spec (hX : XOk E F.X δ) (hF : FOk F) (hD : Distinct F.X.T E.M) (h0
   refine Spec.bind (parseCall_ag (checkLook_ok hX hF h5 hD L m.acct) F.X.T L (decide (k = INVOKE_RUST)) a.1 b.1 c.1 d.1 e.1) fun q hq => ?_
   refine Spec.bind (callData_spec hX hF h5 q.data q.dataLen) fun ds hds => Spec.guard fun hcov => ?_
   obtain ⟨dB, hdB, hdl, -, hdg⟩ := hds
-  refine Spec.bind (hrun q ds dB { e.2 with used := e.2.used + 1 + q.cost } Mc hdl hdg m.acct) fun r hr => Spec.guard fun hr0 => ?_
+  refine Spec.bind (hrun q ds dB { e.2 with used := e.2.used + 1 + q.cost } Mc hdl hdg m.acct) fun r hr => Spec.ite (fun hr0 => ?_) fun hr0 => Spec.pure fun hch => ?_
+  case refine_2 =>
+    have hchs : charge E { e.2 with used := e.2.used + 1 + q.cost } = charge E τ + 1 + q.cost := by rw [← hch5]; simp only [charge]; omega
+    rw [hchs] at hr
+    have hcf : charge E (e.2.endedBy r.2 r.1) = charge E r.2 := rfl
+    rw [hcf] at hch
+    have hrun' := hr.2.2 hch hr0
+    have htick := h.tick (by omega)
+    have hcu := h.cu
+    have hacu : (Contract.args s).cu.toInt = s.cu.toInt - 1 := htick.2
+    have hcall := withCalls_err (T := F.X.T) (K := E.M) (L := L) (g := g) (cfg := F.P.p.cfg) (M0 := E.M1) (base := base) (run := mrun) hk (s := Contract.args s) (c := q) (d := dB) (r0 := r.1) (cu := c0 - charge E r.2)
+      (by
+        rw [show (Contract.args s).mem = s.mem from rfl, hback]
+        rw [show (Contract.args s).getReg 1 = a.1 from ha.1, show (Contract.args s).getReg 2 = b.1 from hb.1, show (Contract.args s).getReg 3 = c.1 from hc.1,
+          show (Contract.args s).getReg 4 = d.1 from hd.1, show (Contract.args s).getReg 5 = e.1 from he.1]
+        exact hq) hdB (by rw [hacu]; omega)
+      (by
+        rw [show (Contract.args s).mem = s.mem from rfl, hback, hacu]
+        rw [show s.cu.toInt - 1 - q.cost = c0 - (charge E τ + 1 + q.cost : Nat) by omega]
+        exact hrun')
+    refine ⟨{ s with regs := s.regs.set! 0 r.1, cu := Int64.ofInt (c0 - charge E r.2) }, ?_, ?_, by rw [hcf]; omega⟩
+    · rw [Contract.step_syscall ⟨hi.lt, hi.insn⟩ htick.1]
+      unfold Contract.invoke
+      rw [show ({ s with pc := s.pc + 1, cu := s.cu - 1 } : VmState) = Contract.args s from rfl, hcall]
+      rfl
+    · have hregs := h5.rr.set 0 (x := some (.k r.1)) (v := r.1) fun a ha => by cases ha; rfl
+      exact {
+        pc := h5.pc
+        nregs := hregs.2.1
+        nsym := hregs.1
+        regs := hregs.2.2
+        nframes := h5.nframes
+        frames := h5.frames
+        cu := by
+          rw [hcf]
+          show (Int64.ofInt (c0 - charge E r.2)).toInt = _
+          rw [Int64.toInt_ofInt, Int.bmod_def, show ((Int64.size : Nat) : Int) = 2 ^ 64 from rfl]
+          split <;> omega
+        shape := h5.shape
+        mem := ⟨Mc, m.stack, m.heap, m.pad, m.input, m.acct, m.out⟩
+        ret := h5.ret }
   have hchs : charge E { e.2 with used := e.2.used + 1 + q.cost } = charge E τ + 1 + q.cost := by rw [← hch5]; simp only [charge]; omega
   rw [hchs] at hr
   by_cases hle : (charge E r.2 : Int) ≤ c0
-  · obtain ⟨M', rt, hrun', hA', hret, htouch⟩ := hr.2 hle hr0
+  · obtain ⟨M', rt, hrun', hA', hret, htouch⟩ := hr.2.1 hle hr0
     have hout : ∀ a, (∀ j, F.f.lay j ≠ some a) → M' a = Mc a := fun x hx => by
       by_cases hne : M' x = Mc x
       · exact hne
@@ -269,12 +326,17 @@ theorem settleX_only {X : XEnv} (lim : Nat → Nat) (uses : List Use) (L : Lay) 
 theorem OnlyFixed.charge {τ τ' : XSt} (h : OnlyFixed τ τ') : FissionCert.charge E τ' = FissionCert.charge E τ := by unfold OnlyFixed at h; rw [h]; rfl
 
 theorem cpiX_grows {L : Lay} {run : Runner} (hr : ∀ lim pid uses ds τ, Spec E (run lim pid uses ds τ) fun r => charge E τ ≤ charge E r.2) (τ : XSt) (rust : Bool) :
-    Spec E (cpiX F L run τ rust) fun τ' => charge E τ ≤ charge E τ' := by
+    Spec E (cpiX F L run τ rust) fun n => charge E τ ≤ charge E n.st := by
   unfold cpiX
   refine Spec.bind (pin_keeps 1) fun a h1 => Spec.bind (pin_keeps 2) fun b h2 => Spec.bind (pin_keeps 3) fun c h3 => Spec.bind (pin_keeps 4) fun d h4 => Spec.bind (pin_keeps 5) fun e h5 => ?_
   have hk := ((((h1.trans h2).trans h3).trans h4).trans h5).charge (E := E)
-  refine Spec.bind Spec.trivial fun q _ => Spec.bind Spec.trivial fun ds _ => Spec.guard fun _ => Spec.bind (hr _ _ _ _ _) fun r hr1 => Spec.guard fun _ =>
-    Spec.bind (giveBackX_charge _ _ _) fun τ1 h6 => Spec.pure ?_
+  refine Spec.bind Spec.trivial fun q _ => Spec.bind Spec.trivial fun ds _ => Spec.guard fun _ => Spec.bind (hr _ _ _ _ _) fun r hr1 => Spec.ite (fun _ =>
+    Spec.bind (giveBackX_charge _ _ _) fun τ1 h6 => Spec.pure ?_) fun _ => Spec.pure ?_
+  case refine_2 =>
+    have h9 : charge E { e.2 with used := e.2.used + 1 + q.cost } = charge E e.2 + 1 + q.cost := by simp only [charge]; omega
+    show _ ≤ charge E r.2
+    omega
+  show _ ≤ charge E (τ1.put 0 (.k 0))
   have h7 : charge E (τ1.put 0 (.k 0)) = charge E τ1 := rfl
   have h8 : charge E (e.2.after r.2) = charge E r.2 := rfl
   have h9 : charge E { e.2 with used := e.2.used + 1 + q.cost } = charge E e.2 + 1 + q.cost := by simp only [charge]; omega
@@ -337,6 +399,14 @@ theorem Sim.cast {F G : FEnv} {τ : XSt} {s : VmState} (h : Sim F E c0 τ s) (h1
 theorem Goes.cast {F G : FEnv} {sys : SyscallHandler} {τ τ' : XSt} {s : VmState} (h : Goes F E sys c0 τ τ' s) (h1 : G.X = F.X) (h2 : G.P = F.P) (h3 : G.f = F.f) : Goes G E sys c0 τ τ' s := by
   obtain ⟨s', k, e1, e2, e3⟩ := h
   exact ⟨s', k, by rw [h2]; exact e1, e2.cast h1 h2 h3, e3⟩
+
+theorem Lands.cast {F G : FEnv} {sys : SyscallHandler} {τ : XSt} {n : Next} {s : VmState} (h : Lands F E sys c0 τ s n) (h1 : G.X = F.X) (h2 : G.P = F.P) (h3 : G.f = F.f) : Lands G E sys c0 τ s n := by
+  cases n with
+  | go τ' => exact fun hc => (h hc).cast h1 h2 h3
+  | done τ' =>
+    intro hc
+    obtain ⟨s', e1, e2, e3⟩ := h hc
+    exact ⟨s', by rw [h2]; exact e1, e2.cast h1 h2 h3, e3⟩
 
 theorem at_retVal {m : Mem} {ws : Array Win} {τ : XSt} {s : VmState} (h : RetIs (E.at m) ws τ s) : RetVal E ws τ (s.returnData, s.returnProgramId) := fun cs hc => by
   obtain ⟨h1, h2, h3⟩ := h cs hc
@@ -461,7 +531,13 @@ theorem program_spec {X : XEnv} (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps 
               rw [a1] at hd1 hA1 ⊢
               have h2 := ih none L.roomOf c.pid c.uses ds' τ1 M1 (·.withData dB) dB.get! (.inr ⟨Eq.refl _, dB, hs1, Eq.refl _, Eq.refl _⟩) (fun j hj => at_good.mp (hd1 j hj)) (at_acct.mp hA1)
               intro t a t' e ok
-              refine ⟨program_grows left none L.roomOf c.pid c.uses ds' τ1 t a t' e ok, fun hc hz => ?_⟩
+              refine ⟨program_grows left none L.roomOf c.pid c.uses ds' τ1 t a t' e ok, fun hc hz => ?_, fun hc hz => ?_⟩
+              case refine_2 =>
+                rw [at_charge] at hc
+                rw [at_charge, at_charge]
+                show runProgram X.T E.M X.Ps base n left L.roomOf c.pid c.uses (·.withData dB) dB.get! dB.size M1 _ = _
+                rw [hs1]
+                exact (spec_at h2 t a t' e ok hc).2 hz
               rw [at_charge] at hc
               obtain ⟨M', rt, e1, e2, e3, e4⟩ := (spec_at h2 t a t' e ok hc).1 hz
               refine ⟨M', rt, ?_, at_acct.mpr e2, fun cs hcs => ?_, e4 (Eq.refl _)⟩
@@ -474,7 +550,7 @@ theorem program_spec {X : XEnv} (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps 
               (hs.cast (by rw [a1, b1]) (by rw [a2, b2]) (by rw [a3, b3])) (k := k) ⟨by rw [a2, ← b2]; exact hi.lt, by rw [a2, ← b2]; exact hi.insn⟩ hk
             rw [a1, a2] at this
             rw [← hsys]
-            exact this.mono fun τ' h hc => (h hc).cast (by rw [a1, b1]) (by rw [a2, b2]) (by rw [a3, b3])
+            exact this.mono fun n h => h.cast (by rw [a1, b1]) (by rw [a2, b2]) (by rw [a3, b3])
           sys := by
             rw [← hsys, ← b2]
             exact sysFor_withCalls (by rw [b1, b2]; exact hB P hPm _) (by rw [b6, hpid]) }

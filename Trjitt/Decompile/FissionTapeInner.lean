@@ -212,8 +212,11 @@ abbrev Runner := (Nat → Nat) → Nat → List Use → List Cell → XSt → TM
 def XSt.after (τ ρ : XSt) : XSt :=
   { τ with pc := τ.pc + 1, fixed := ρ.fixed, moved := ρ.moved, used := ρ.used, hops := ρ.hops, calls := ρ.calls, ret := ρ.ret, retPid := ρ.retPid }
 
+/-- A caller whose call ended in `ρ` with the error `r0`: it ends there, with that error. -/
+def XSt.endedBy (τ ρ : XSt) (r0 : UInt64) : XSt := { τ.put 0 (.k r0) with used := ρ.used, hops := ρ.hops, calls := ρ.calls }
+
 /-- An inner call of the program that runs in `F`, entered with `L`. -/
-def cpiX (F : FEnv) (L : Lay) (run : Runner) (τ : XSt) (rust : Bool) : TM XSt := do
+def cpiX (F : FEnv) (L : Lay) (run : Runner) (τ : XSt) (rust : Bool) : TM Next := do
   let a ← pin F τ 1
   let b ← pin F a.2 2
   let c ← pin F b.2 3
@@ -223,9 +226,10 @@ def cpiX (F : FEnv) (L : Lay) (run : Runner) (τ : XSt) (rust : Bool) : TM XSt :
   let ds ← callData F e.2 q.data q.dataLen
   ensure (q.uses.all (fun u => (piecesOf F.X.T L.roomOf u.t).all fun p => F.f.spans.toList.any fun s => within p (s.at', s.len)) = true) "accounts of a call"
   let r ← run L.roomOf q.pid q.uses ds { e.2 with used := e.2.used + 1 + q.cost }
-  ensure (r.1 = 0) "a call that fails"
-  let τ ← giveBackX F r.2 q.back (e.2.after r.2)
-  return τ.put 0 (.k 0)
+  if r.1 = 0 then
+    let τ ← giveBackX F r.2 q.back (e.2.after r.2)
+    return .go (τ.put 0 (.k 0))
+  else return .done (e.2.endedBy r.2 r.1)
 
 def padAt (o : Nat) : List Cell → Std.HashMap Nat Cell := fun ds => putCells o ds {}
 

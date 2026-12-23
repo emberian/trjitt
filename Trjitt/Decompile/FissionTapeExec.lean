@@ -360,6 +360,11 @@ structure XSt where
   ret : Option (List Cell) := some []
   retPid : ByteArray := .empty
 
+/-- A program after an instruction: it goes on, or it has ended. -/
+inductive Next where
+  | go (τ : XSt)
+  | done (τ : XSt)
+
 /-- What holds for one instruction. -/
 structure FEnv where
   X : XEnv
@@ -368,7 +373,7 @@ structure FEnv where
   f : Frame
   cx : Sym.Ctx
   /-- What an inner call (`sol_invoke_signed_rust`, or not) does. -/
-  cpi : XSt → Bool → TM XSt
+  cpi : XSt → Bool → TM Next
   /-- The program's address. -/
   self : ByteArray
 
@@ -745,10 +750,6 @@ def choose (n : Atom) : List (Option Atom) → List (Option Atom) → TM (List (
     let r ← chooseOne n ot of
     return r :: (← choose n ts fs)
   | _, _ => pure []
-
-inductive Next where
-  | go (τ : XSt)
-  | done (τ : XSt)
 
 def branch (F : FEnv) (τ : XSt) (w32 : Bool) (c : JmpCond) (a b : Atom) (off : Int16) : TM Next := do
   let to (taken : Bool) : Next :=
@@ -1140,7 +1141,7 @@ def concCells (F : FEnv) : Nat → List Cell → TM (List Cell)
     | none => fail "bytes not known"
 
 /-- The comparison of two runs of cells as a value whose low four bytes are the result
-(`fx_memcmp_node`). Words that the facts say are equal add nothing to it. -/
+(`fx_memcmp_node`). -/
 def cmpWords (F : FEnv) : Nat → List Cell → List Cell → TM Atom
   | 0, _, _ => fail "cmpWords"
   | _ + 1, [], _ => pure (.k 0)
@@ -1149,12 +1150,7 @@ def cmpWords (F : FEnv) : Nat → List Cell → List Cell → TM Atom
     let a := a.take 8
     let b := b.take 8
     if a = b ∧ .unk ∉ a then return acc
-    let x ← word F a
-    let y ← word F b
-    let e ← bin .eq x y
-    let t ← table
-    if F.X.facts.decide t e = some true then return acc
-    let c ← bin .cmp8 x y
+    let c ← bin .cmp8 (← word F a) (← word F b)
     match c, acc with
     | .k v, _ => return (if v = 0 then acc else c)
     | _, .k 0 => return c
@@ -1503,7 +1499,7 @@ def step (F : FEnv) (τ : XSt) : TM Next := do
     let r10 ← bin .add (← τ.reg 10) (.k (callFrameBump F.P.p.version F.P.p.cfg))
     return .go (enter τ r10 ((v - F.P.p.cfg.textVaddr).toNat / 8))
   | .callSyscall h =>
-    if h = INVOKE_RUST ∨ h = INVOKE_C then return .go (← F.cpi τ (h = INVOKE_RUST)) else return .go (← sysCall F τ h)
+    if h = INVOKE_RUST ∨ h = INVOKE_C then F.cpi τ (h = INVOKE_RUST) else return .go (← sysCall F τ h)
   | .exit =>
     if τ.frames.size > 0 then
       let f := τ.frames.back!

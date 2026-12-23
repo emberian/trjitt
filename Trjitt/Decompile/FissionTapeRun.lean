@@ -198,7 +198,7 @@ def Next.st : Next → XSt
   | .go τ | .done τ => τ
 
 /-- An inner call never gives units back. -/
-def Grows (F : FEnv) (E : World) : Prop := ∀ (τ : XSt) (r : Bool), Spec E (F.cpi τ r) fun τ' => charge E τ ≤ charge E τ'
+def Grows (F : FEnv) (E : World) : Prop := ∀ (τ : XSt) (r : Bool), Spec E (F.cpi τ r) fun n => charge E τ ≤ charge E n.st
 
 theorem step_grows (hg : Grows F E) : Spec E (step F τ) fun n => charge E τ ≤ charge E n.st := by
   have nx : ∀ i : Insn, Keeps τ (τ.next i) := fun i => ⟨by simp only [XSt.next]; omega, rfl, rfl⟩
@@ -270,7 +270,7 @@ theorem step_grows (hg : Grows F E) : Spec E (step F τ) fun n => charge E τ �
       refine Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.pure ?_
       exact (h.trans (show Keeps q.2 (enter q.2 _ _) from ⟨by simp only [enter]; omega, rfl, rfl⟩)).charge
     · split
-      · exact Spec.bind (hg _ _) fun _ h => Spec.pure h
+      · exact hg _ _
       · exact Spec.bind (sysCall_keeps _) fun _ h => Spec.pure h.charge
     · split
       · exact Spec.pure (Keeps.charge ⟨by simp only [Next.st]; omega, rfl, rfl⟩)
@@ -845,6 +845,11 @@ theorem applyCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hC : CallsOk E F.X) (hP
 
 /-! ## One instruction, and all of them -/
 
+/-- Where an instruction takes the machine. -/
+def Lands (F : FEnv) (E : World) (sys : SyscallHandler) (c0 : Int) (τ : XSt) (s : VmState) : Next → Prop
+  | .go τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s
+  | .done τ' => (charge E τ' : Int) ≤ c0 → ∃ s', stepInsn F.P.p sys s = .halt .ok s' ∧ Sim F E c0 τ' s' ∧ charge E τ + 1 ≤ charge E τ'
+
 /-- All that is assumed of a program's run. -/
 structure Hyp (F : FEnv) (E : World) (δ : Nat → Int) (sys : SyscallHandler) (c0 : Int) : Prop where
   xok : XOk E F.X δ
@@ -854,13 +859,8 @@ structure Hyp (F : FEnv) (E : World) (δ : Nat → Int) (sys : SyscallHandler) (
   progs : E.Ps = F.X.Ps
   grows : Grows F E
   cpi : ∀ (τ : XSt) (s : VmState) (k : UInt32), Sim F E c0 τ s → At F s (.callSyscall k) → k = INVOKE_RUST ∨ k = INVOKE_C →
-    Spec E (F.cpi τ (k = INVOKE_RUST)) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s
+    Spec E (F.cpi τ (k = INVOKE_RUST)) (Lands F E sys c0 τ s)
   sys : SysFor F E.M sys
-
-/-- Where an instruction takes the machine. -/
-def Lands (F : FEnv) (E : World) (sys : SyscallHandler) (c0 : Int) (τ : XSt) (s : VmState) : Next → Prop
-  | .go τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s
-  | .done τ' => (charge E τ' : Int) ≤ c0 → ∃ s', stepInsn F.P.p sys s = .halt .ok s' ∧ Sim F E c0 τ' s' ∧ charge E τ + 1 = charge E τ'
 
 theorem step_spec (H : Hyp F E δ sys c0) (h : Sim F E c0 τ s) : Spec E (step F τ) (Lands F E sys c0 τ s) := by
   have hX := H.xok
@@ -1009,7 +1009,7 @@ theorem step_spec (H : Hyp F E δ sys c0) (h : Sim F E c0 τ s) : Spec E (step F
       rfl
     · split
       · rename_i hk
-        exact Spec.bind (H.cpi _ _ _ h hi hk) fun τ' g => Spec.pure g
+        exact H.cpi _ _ _ h hi hk
       · exact Spec.bind (sysCall_spec hX hF H.sys h hi) fun τ' g => Spec.pure g
     · split
       · rename_i hf
@@ -1018,7 +1018,7 @@ theorem step_spec (H : Hyp F E δ sys c0) (h : Sim F E c0 τ s) : Spec E (step F
         refine Spec.pure fun hc => ?_
         have hch : charge E { τ with used := τ.used + 1 } = charge E τ + 1 := by simp only [charge]; omega
         obtain ⟨e1, e2⟩ := exit_done (sys := sys) h hi hf (by omega)
-        exact ⟨_, e1, e2, hch.symm⟩
+        exact ⟨_, e1, e2, Nat.le_of_eq hch.symm⟩
   · exact Spec.fail
 
 theorem run_spec (H : Hyp F E δ sys c0) : ∀ (n : Nat) (τ : XSt) (s : VmState), Sim F E c0 τ s → Spec E (run F n τ) fun τ' => (charge E τ' : Int) ≤ c0 →

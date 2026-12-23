@@ -74,7 +74,7 @@ typedef struct FxCall {
 typedef struct FxCertWin { uint64_t root, range; uint32_t lo, hi, wrote, node; } FxCertWin;    /* `node`: the root's */
 typedef struct FxCertRun {
     uint32_t  n_progs, bad, n_wins;
-    uint64_t  heap, r0;                           /* `r0`: what the last instruction returned */
+    uint64_t  heap, r0;                           /* `r0`: what the last instruction, or the call that ended it, returned */
     uint64_t  rent[TRJITT_SIM_MAX_TX_ACCOUNTS];
     uint8_t   rent_sysvar[17];
     const TrjittSimdProgram *prog[FX_CERT_PROGS];

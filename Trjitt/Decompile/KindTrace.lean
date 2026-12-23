@@ -76,6 +76,8 @@ def Seen.watch (s : Seen) (P : VerifiedProgram) (st : VmState) : Seen :=
   | some (.jcc64Reg c d r _) => mark s (if evalJcc64 c (st.getReg d) (st.getReg r) then 2 else 4)
   | some (.jcc32Imm c d _ imm) => mark s (if evalJcc32 c (st.getReg d) (sext32To64 imm) then 2 else 4)
   | some (.jcc32Reg c d r _) => mark s (if evalJcc32 c (st.getReg d) (st.getReg r) then 2 else 4)
+  -- the smaller operand of an addition: is it an index?
+  | some (.alu64Reg .add d r) => s.give pc 0 0 (min (st.getReg d) (st.getReg r))
   | some (.callReg r) => s.goto pc (st.getReg r)
   | some (.callSyscall h) => s.call st h
   | some .exit => if st.frames.size > 0 then s.goto pc st.frames.back!.returnPc.toUInt64 else s

@@ -10,6 +10,7 @@
 
 #include "../include/lean_svm_jit.h"
 #include "../include/trjitt_host.h"
+#include "../include/trjitt_kind.h"
 #include "../include/trjitt_wx_internal.h"
 #include "../include/trjitt_cache_internal.h"
 
@@ -3851,3 +3852,6 @@ TRJITT_CABI_API int64_t trjitt_keep_run(
     lean_dec_ref(r);
     return rc;
 }
+
+#define TRJITT_KIND_API TRJITT_CABI_API
+#include "kind_run.h"

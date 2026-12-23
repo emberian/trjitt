@@ -158,6 +158,23 @@ def calm : AluOp → Bool
 /-- The graph has no operation for this one: its result is not known. -/
 def KSt.lose (σ : KSt) (op : AluOp) (d : Reg) (t : GTree) : Option (KSt × GTree) := if calm op then some (σ.set d none, t) else none
 
+/-- A range for the result of an operation, from the ranges of its operands. -/
+def KSt.reach (σ : KSt) (w32 : Bool) (op : AluOp) (a b : Vl) : Option (Nat × Nat) :=
+  match w32, op, σ.span a, σ.span b, b with
+  | false, .add, some (l, h), some (l', h'), _ => if h + h' < 2 ^ 64 then some (l + l', h + h') else none
+  | false, .mul, some (l, h), some (l', h'), _ => if h * h' < 2 ^ 64 then some (l * l', h * h') else none
+  | false, .and, _, some (_, h'), _ => some (0, h')
+  | false, .rsh, some (_, h), _, .k s => if s < 64 then some (0, h / 2 ^ s.toNat) else none
+  | false, .lsh, some (l, h), _, .k s => if s < 64 ∧ h * 2 ^ s.toNat < 2 ^ 64 then some (l * 2 ^ s.toNat, h * 2 ^ s.toNat) else none
+  | true, .mov, _, _, _ => some (0, 2 ^ 32 - 1)
+  | _, _, _, _, _ => none
+
+/-- The state with the result of an operation as a new variable. -/
+def KSt.gain (σ : KSt) (w32 : Bool) (op : AluOp) (a b : Vl) : KSt :=
+  match σ.reach w32 op a b with
+  | some (l, h) => if h < 2 ^ 64 then ({ σ with n := σ.n + 1 }).bound (.v σ.n 0) (.ofNat l) (.ofNat h) else { σ with n := σ.n + 1 }
+  | none => { σ with n := σ.n + 1 }
+
 /-- An operation of two operands, and the rest of the tree. -/
 def stepAlu (ver : Version) (σ : KSt) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b : Option Vl) (t : GTree) : Option (KSt × GTree) :=
   match a, b with
@@ -166,7 +183,10 @@ def stepAlu (ver : Version) (σ : KSt) (w32 imm : Bool) (op : AluOp) (d : Reg) (
     | some x => some (σ.set d (some x), t)
     | none =>
       match t with
-      | .op (.alu w32' imm' op' a' b') t' => if w32 = w32' ∧ op = op' ∧ sameAlu ver op imm a b imm' a' b' = true then some (σ.def d, t') else σ.lose op d t
+      | .op (.alu w32' imm' op' a' b') t' => if w32 = w32' ∧ op = op' ∧ (w32 = false ∨ ver.explicitSignExt = false) ∧ sameAlu ver op imm a b imm' a' b' = true then
+          some ((σ.gain w32 op a b).set d (some (.v σ.n 0)), t') else σ.lose op d t
+      -- the graph asks about an operand first
+      | .br _ .gt x (.k _) .miss _ => if op = .add ∧ (x = a ∨ x = b) then none else σ.lose op d t
       | _ => σ.lose op d t
   | _, _ => σ.lose op d t
 

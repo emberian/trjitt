@@ -57,7 +57,7 @@ def pushCode (b : ByteArray) : Insn → ByteArray
   | .exit => pushSlot b 0x95 0 0 0 0
   | _ => b
 
-def small (c : UInt64) : Option Int32 := let i := Int32.ofUInt32 c.toUInt32; if sext32To64 i = c then some i else none
+def immOf (c : UInt64) : Option Int32 := let i := Int32.ofUInt32 c.toUInt32; if sext32To64 i = c then some i else none
 
 /-- `a - b` as an offset of an instruction. -/
 def near (a b : UInt64) : Option Int16 :=
@@ -231,7 +231,7 @@ def grab (N : Near) (keep : List Nat) : LM Nat := do
   return r
 
 def loadConst (r : Nat) (c : UInt64) : LM Unit := do
-  match small c with
+  match immOf c with
   | some i => emitI (.alu64Imm .mov r.toUInt8 i)
   | none => emitI (.lddw r.toUInt8 c)
   setR r (some (.k c))
@@ -248,14 +248,14 @@ def place_ (N : Near) (keep : List Nat) (r : Nat) (x : Vl) : LM Unit := do
   if !holds l.regs[r]! x then
     match l.inReg x with
     | some s =>
-      match small (offset l.regs[s]!) with
+      match immOf (offset l.regs[s]!) with
       | some _ => emitI (.alu64Reg .mov r.toUInt8 s.toUInt8); setR r l.regs[s]!
       | none => emitI (.lddw r.toUInt8 (offset l.regs[s]!)); emitI (.alu64Reg .add r.toUInt8 s.toUInt8); setR r (some x)
     | none =>
       let some k := l.inWord x | throw "a value is lost"
       emitI (.ldx .b8 r.toUInt8 10 (← wordOffset E k)); setR r l.words[k]!
   let d := offset (← get).lo.regs[r]!
-  if d != 0 then match small d with
+  if d != 0 then match immOf d with
     | some i => emitI (.alu64Imm .add r.toUInt8 i)
     | none =>
       let t ← grab E N (r :: keep)
@@ -267,7 +267,7 @@ def place_ (N : Near) (keep : List Nat) (r : Nat) (x : Vl) : LM Unit := do
 def addTo (N : Near) (keep : List Nat) (r : Nat) (d : UInt64) : LM Unit := do
   if d = 0 then return
   let some x := (← get).lo.regs[r]! | throw "add"
-  match small d with
+  match immOf d with
   | some i => emitI (.alu64Imm .add r.toUInt8 i)
   | none =>
     let t ← grab E N (r :: keep)
@@ -340,7 +340,7 @@ def jumpIf (N : Near) (c : JmpCond) (a b : Vl) (label : Nat) : LM Unit := do
   let (c, a, b) := match a, b with | .k _, .v .. => (swapped c, b, a) | _, _ => (c, a, b)
   let r ← regOf E N [] a
   match b with
-  | .k x => match small x with
+  | .k x => match immOf x with
     | some i => item (.jcc (.jcc64Imm c r.toUInt8 0 i) label)
     | none => let s ← regOf E N [r] b; item (.jcc (.jcc64Reg c r.toUInt8 s.toUInt8 0) label)
   | _ => let s ← regOf E N [r] b; item (.jcc (.jcc64Reg c r.toUInt8 s.toUInt8 0) label)
@@ -350,7 +350,7 @@ def modSt (f : KSt → KSt) : LM Unit := modLo fun l => { l with st := { l.st wi
 /-- Store `x` at `a`. -/
 def put_ (N : Near) (keep : List Nat) (w : MemWidth) (a x : Vl) : LM Unit := do
   match x with
-  | .k c => if let some i := small c then
+  | .k c => if let some i := immOf c then
       let (r, o) ← address E N keep a
       emitI (.stImm w r.toUInt8 o i)
       return
@@ -381,30 +381,41 @@ def logWord (N : Near) (a : Vl) : LM Unit := do
   emitI (.stx .b8 t.toUInt8 b.toUInt8 o)
   modLo fun l => { l with st := { l.st with top := l.st.top.plus 16, logged := a0 :: l.st.logged } }
 
+/-- A heap address that is only known to be in its region: ask, then the `n` bytes need no journal. -/
+def heapOnly (N : Near) (a : Vl) (n : Nat) : LM Unit := do
+  let s := (← get).lo.st
+  if let some (l, h) := s.st.span a then
+    if 0x300000000 ≤ l && h < 0x400000000 && !s.mine E.L a n && n ≤ E.L.heap then
+      let x := a.plus (0 - 0x300000000)
+      let m := (E.L.heap - n).toUInt64
+      jumpIf E N .gt x (.k m) missLabel
+      modSt fun σ => σ.side false .gt x (.k m) false
+
 def lowOp (N : Near) (o : GOp) : LM Unit := do
   let n := (← get).lo.st.st.n
   let dead := (N.next n).isNone
   let after : Near := { N with pos := N.pos + 1 }
   match o with
   | .alu w32 _ op a b =>
-    if dead && calm op then modSt fun σ => { σ with n := σ.n + 1 }; return
+    let grown (σ : KSt) : KSt := σ.gain w32 op a b
+    if dead && calm op then modSt grown; return
     if op = .mov then
       let r ← regOf E N [] b
       let d ← match b with
         | .v i _ => if (after.next i).isNone then pure r else grab E N [r]
         | _ => grab E N [r]
       emitI (if w32 then .alu32Reg .mov d.toUInt8 r.toUInt8 else .alu64Reg .mov d.toUInt8 r.toUInt8)
-      modSt fun σ => { σ with n := σ.n + 1 }
+      modSt grown
       setR d (some (.v n 0))
       return
     -- the operand that dies, or the constant, on the side where it helps
     let gone (x : Vl) : Bool := match x with | .v i _ => (after.next i).isNone | _ => false
     let (a, b) := if commutes op && (match a, b with | .k _, .v .. => true | .v .., .v .. => gone b && !gone a | _, _ => false) then (b, a) else (a, b)
     match b with
-    | .k c => if let some i := small c then
+    | .k c => if let some i := immOf c then
         let d ← regOf E N [] a true
         emitI (if w32 then .alu32Imm op d.toUInt8 i else .alu64Imm op d.toUInt8 i)
-        modSt fun σ => { σ with n := σ.n + 1 }
+        modSt grown
         setR d (some (.v n 0))
         return
     | _ => pure ()
@@ -412,7 +423,7 @@ def lowOp (N : Near) (o : GOp) : LM Unit := do
     let d ← regOf E N [s] a true
     if d = s then throw "one register for both"
     emitI (if w32 then .alu32Reg op d.toUInt8 s.toUInt8 else .alu64Reg op d.toUInt8 s.toUInt8)
-    modSt fun σ => { σ with n := σ.n + 1 }
+    modSt grown
     setR d (some (.v n 0))
   | .endian e a =>
     if dead then modSt fun σ => { σ with n := σ.n + 1 }; return
@@ -429,6 +440,7 @@ def lowOp (N : Near) (o : GOp) : LM Unit := do
     modSt fun σ => ({ σ with n := σ.n + 1, cells := if E.tables then ⟨a, w, .v σ.n 0⟩ :: σ.cells else [] }).bound (.v σ.n 0) 0 (top w)
     setR d (if dead then none else some (.v n 0))
   | .store w a x =>
+    heapOnly E N a w.bytes.toNat
     let s := (← get).lo.st
     if !s.mine E.L a w.bytes.toNat && !s.saved a w.bytes.toNat then
       let last := a.plus (w.bytes - 1)
@@ -512,7 +524,7 @@ def moveTo (N : Near) (e : Entry) (args : Array Vl) : LM Unit := do
             emitI (.ldx .b8 r.toUInt8 10 (← wordOffset E k)); setR r (some (.v i c))
         let N' := { N with pinned := vars }
         match x with
-        | .k c => match small c with
+        | .k c => match immOf c with
           | some i => emitI (.stImm .b8 10 (← wordOffset E k) i)
           | none => let r ← regOf E N' [] x; emitI (.stx .b8 10 r.toUInt8 (← wordOffset E k))
         | _ => let r ← regOf E N' [] x; emitI (.stx .b8 10 r.toUInt8 (← wordOffset E k))
@@ -568,7 +580,7 @@ def lowJump (N : Near) (node pos j : Nat) (args : Array Vl) : LM Unit := do
   let args := if moving then args.set! (args.size - 1) top else args
   if moving then set { w with tops := w.tops.insert (node, pos) top }
   -- at least one instruction for every node
-  if let some (.label _) := w.items.back? then emitI (.ja 0)
+  if let some (.label l) := w.items.back? then if (w.entries[node]!).any (·.label == l) then emitI (.ja 0)
   match (← get).entries[j]! with
   | some e =>
     conform E j e args
@@ -592,7 +604,7 @@ def lowTree (node : Nat) (uses : Array (Array Nat)) : GTree → Nat → Nat → 
       -- as the graph has it
       let r ← regOf E N [] a
       let jump ← match b with
-        | .k x => match small x with
+        | .k x => match immOf x with
           | some i => pure (Insn.jcc32Imm c r.toUInt8 0 i)
           | none => do let s ← regOf E N [r] b; pure (.jcc32Reg c r.toUInt8 s.toUInt8 0)
         | _ => do let s ← regOf E N [r] b; pure (.jcc32Reg c r.toUInt8 s.toUInt8 0)
@@ -640,6 +652,7 @@ def lowTree (node : Nat) (uses : Array (Array Nat)) : GTree → Nat → Nat → 
     let later := ((← get).lo.st.top.vars ++ args.toList.flatMap Vl.vars).filter (· < n)
     let N : Near := { uses, pos := p, stop := q }
     -- what the call writes to accounts goes to the journal first
+    let q' := q
     for q in (E.S.writes h).getD [] do
       let arg (r : Reg) : Vl := regs[r.toNat - 1]?.getD (.k 0)
       let range : Option (Vl × Nat) := match q with
@@ -648,6 +661,7 @@ def lowTree (node : Nat) (uses : Array (Array Nat)) : GTree → Nat → Nat → 
         | _ => none
       match range with
       | some (a, n) =>
+        heapOnly E { uses, pos := p, stop := q' } a n
         let s := (← get).lo.st
         if !s.mine E.L a n && !s.saved a n then
           if n > 512 then throw "a call writes too much"

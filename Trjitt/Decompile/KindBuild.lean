@@ -112,15 +112,35 @@ def emit : Nat → Bool → KSt → BM BTree
         let a' := a.plus (0 - lo)
         return .br false .gt a' (.k n) (← rest s) (← emit f true (s.side false .gt a' (.k n) false))) (fun _ => return .miss "another region") σ
     let guard (a : Vl) : BM BTree := within a (areas E (E.seen.area.get! pc))
+    -- a range that starts in the heap and reaches past its end
+    let edge (l h : Nat) (w : MemWidth) : Bool := l < h && 0x300000000 ≤ l && l + w.bytes.toNat ≤ 0x300000000 + E.L.heap && h + w.bytes.toNat > 0x300000000 + E.L.heap
+    let tighten (a : Vl) (l : Nat) (w : MemWidth) : BM BTree := do
+      let a' := a.plus (0 - l.toUInt64)
+      let n := (0x300000000 + E.L.heap - w.bytes.toNat - l).toUInt64
+      return .br false .gt a' (.k n) (.miss "past the heap") (← emit f true (σ.side false .gt a' (.k n) false))
     let alu (w32 imm : Bool) (op : AluOp) (d : Reg) (b : Option Vl) : BM BTree :=
       match (if op = .mov then some (Vl.k 0) else σ.reg d), b with
-      | some a, some b => if (fold E.P.version w32 imm op a b).isSome then go [] else go [.alu w32 imm op a b]
+      | some a, some b =>
+        if (fold E.P.version w32 imm op a b).isSome then go [] else
+        -- a pointer and an index: with a bound for the index the sum has one
+        let index := match a, b with
+          | .v .., .v .. => if w32 || op != .add then none else match σ.close a, σ.close b with
+            | some s, none => if s.1 ≥ 2 ^ 32 then some b else none
+            | none, some s => if s.1 ≥ 2 ^ 32 then some a else none
+            | _, _ => none
+          | _, _ => none
+        match index with
+        | some x =>
+          let n := (E.seen.given.getD (pc, 0) (0, 0xffffffffffffffff)).2
+          if n < 0x100000 then do return .br false .gt x (.k 0xffffff) (.miss "a large index") (← emit f true (σ.side false .gt x (.k 0xffffff) false))
+          else go [.alu w32 imm op a b]
+        | none => go [.alu w32 imm op a b]
       | _, _ => go []
     let store (w : MemWidth) (a x : Option Vl) : BM BTree := match a with
       | none => giveUp s!"{pc}: store to nowhere known"
       | some a => match σ.close a with
         | none => guard a
-        | some (l, h) =>
+        | some (l, h) => if edge l h w then tighten a l w else
           let h' := h + w.bytes.toNat
           if E.L.own l (h' - l) && !overlaps E.keep l h' && h - l < 65536 then go []
           else match x with
@@ -159,6 +179,7 @@ def emit : Nat → Bool → KSt → BM BTree
         | none => match σ.close a with
           | none => guard a
           | some (l, h) =>
+            if edge l h w then tighten a l w else
             if σ.fresh a w.bytes.toNat then go [.load w a] else do emit f true (← wantIn σ l (h + w.bytes.toNat))
     | .stx w d s off => store w ((σ.reg d).map (·.plus (offV off))) (σ.reg s)
     | .stImm w d off imm => store w ((σ.reg d).map (·.plus (offV off))) (some (.k (sext32To64 imm)))

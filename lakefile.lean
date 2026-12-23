@@ -95,6 +95,8 @@ target lean_svm_jit_cabi.o pkg : FilePath := do
   let stackHdrJob ← inputTextFile <| pkg.dir / "ffi" / "own_stack.h"
   let depJob := depJob.zipWith (fun s _ => s) stackHdrJob
   let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "ffi" / "region_mem.h")
+  let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "ffi" / "kind_run.h")
+  let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "include" / "trjitt_kind.h")
   let weakArgs := #[
     "-I", (pkg.dir / "include").toString,
     "-I", (← getLeanIncludeDir).toString,

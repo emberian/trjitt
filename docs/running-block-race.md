@@ -140,7 +140,7 @@ cd "$RACE/emberdancer" && ./convert.py ../blocks/SLOT data "$EMBER"
 S="EMBERDANCER_TOKEN_FASTPATH=1 EMBERDANCER_CONVEYOR=1"
 export TRJITT=/path/to/trjitt-runtime/lib/libleansvm_jit.so                # the script's variable, not the engine's
 ./run.sh data off $S EMBERDANCER_POOL_FISSION=0 judge=1                     # fills the store, checks every transaction
-./run.sh data off $S EMBERDANCER_POOL_FISSION=0 from=FIRST_SLOT             # times, without kept paths
+./run.sh data off $S EMBERDANCER_POOL_FISSION=0 from=FIRST_SLOT             # times, without synthesized traces
 ./run.sh data off $S EMBERDANCER_POOL_FISSION=1 from=FIRST_SLOT             # and with them
 ```
 
@@ -151,7 +151,7 @@ export TRJITT=/path/to/trjitt-runtime/lib/libleansvm_jit.so                # the
 | `EMBERDANCER_TOKEN_FASTPATH=1` | Runs the usual instructions of the two token programs in C, with their exact compute units. Off by default in the harness; `token_cpi_fastpath` in the validator. |
 | `EMBERDANCER_CONVEYOR=1` | The default. With one worker it is not asked, so it makes no difference here. |
 | `EMBERDANCER_TOKEN_MEMO_BY_KIND` | Gone. It repaired a table in which the two token programs could evict each other. Since commit `32deaa0` they cannot. |
-| `EMBERDANCER_POOL_FISSION=1` | Kept paths: compiles whole kinds of transactions on long chains, and checks each new path against the runtime. Measure with `0` and `1` and publish both. `run.sh` replays the window once before the clock starts (`warm=window`), so paths may be known already; say so beside the number. |
+| `EMBERDANCER_POOL_FISSION=1` | Dynamic trace synthesis: records how a kind of transaction on a long chain runs, has the trace proved, and runs later ones on it. Each new trace is also checked against the runtime. Measure with `0` and `1` and publish both. `run.sh` replays the window once before the clock starts (`warm=window`), so traces may be known already; say so beside the number. |
 | `EMBERDANCER_JIT_POLICY=full` | Or `quick`. |
 | `EMBERDANCER_JIT_SAMPLE=N` | Interprets one call in `N` to learn which blocks run, and lays code out by that. Fill the store first, then replay earlier blocks with `1` a few times, then time with `0`. The default, 64, learns inside the clock. |
 | `EMBERDANCER_JIT_STORE=FILE` | Keeps compiled programs between runs. The first run fills it. Use a new file after changing the library. |
@@ -174,7 +174,7 @@ sudo "$(make --silent objdir)/unit-test/test_replay_multitile" \
     --jit-store /path/to/jit.store --token-fastpath 1 --paths 0
 ```
 
-- `--paths 1` is `kept_paths = true` in the validator's configuration, `--paths 0` is `false`.
+- `--paths 1` is `kept_paths = true` in the validator's configuration and turns synthesized traces on; `--paths 0` is `false`.
 - The first run fills the store; time the second.
 - `/path/to/tmpfs` must be mounted with `huge=always` and contain an empty directory `.normal`. On 4 KiB pages the page faults alone cost several microseconds per transaction.
 - It needs root for the sandbox and up to 12 GiB of memory.
@@ -202,9 +202,9 @@ On 23 December 2026 we repeated the [block race](https://github.com/BastianMIlla
 | Agave + `trjitt quick` + host patch | 4,547 ms | 4,394 | 4,432–4,592 | 1.65× [1.63, 1.67] | 3,415 ms | 2,502 ms | 38.9 G | 18.2 G |
 | Agave + `trjitt full` + host patch | 4,507 ms | 4,403 | 4,449–4,590 | 1.65× [1.65, 1.67] | 3,402 ms | 2,514 ms | 38.7 G | 18.1 G |
 | Agave + Fang's compiler, as raced | 4,043 ms | 3,958 | 3,983–4,100 | 1.85× [1.83, 1.87] | 2,936 ms | 2,046 ms | 37.2 G | 16.2 G |
-| emberdancer, no kept paths | 1,813 ms | 1,757 | 1,784–1,820 | 4.16× [4.11, 4.19] | 1,633 ms | 1,382 ms | 11.4 G | 7.2 G |
-| emberdancer, kept paths | 1,815 ms | 1,729 | 1,782–1,825 | 4.15× [4.09, 4.25] | 1,631 ms | 1,377 ms | 11.4 G | 7.3 G |
-| emberdancer, only paths proved in Lean | 1,816 ms | 1,736 | 1,779–1,826 | 4.15× [4.09, 4.23] | 1,629 ms | 1,372 ms | 11.4 G | 7.3 G |
+| emberdancer, no synthesized traces | 1,813 ms | 1,757 | 1,784–1,820 | 4.16× [4.11, 4.19] | 1,633 ms | 1,382 ms | 11.4 G | 7.2 G |
+| emberdancer, synthesized traces | 1,815 ms | 1,729 | 1,782–1,825 | 4.15× [4.09, 4.25] | 1,631 ms | 1,377 ms | 11.4 G | 7.3 G |
+| emberdancer, only traces proved in Lean | 1,816 ms | 1,736 | 1,779–1,826 | 4.15× [4.09, 4.23] | 1,629 ms | 1,372 ms | 11.4 G | 7.3 G |
 | **Fang, as raced** | **1,626 ms** | 1,557 | 1,590–1,651 | 4.61× [4.57, 4.66] | 1,364 ms | 978 ms | 10.7 G | 6.5 G |
 
 All 170 timed runs of the three series were right: 192 bank hashes in each. In a run of its own before the clock, every contestant also matched the recorded status and compute units of all 47,120 transactions. Every run is in [`block-race-runs.csv`](block-race-runs.csv).
@@ -212,7 +212,7 @@ All 170 timed runs of the three series were right: 192 bank hashes in each. In a
 - **Fang is the fastest.** It runs the transactions 1.10 times as fast as emberdancer [1.10, 1.14]. In the first race that was 1.29 [1.21, 1.42], on another processor. Without signature checks it is 1.19, inside programs 1.41. emberdancer is ahead in 6 of the 128 blocks.
 - **Fang's compiler alone is faster than `trjitt`** by 11% with the host changes that each brings and by 11% with none.
 - **`trjitt quick` and `full` are level** here, and the host patch is worth 5%.
-- **Kept paths do nothing on these blocks.** 6 to 11 of the 28,868 transactions ran on one. 10 to 16 paths were recorded per run and 1 to 3 of them proved. Nearly all of their gain elsewhere comes from one market maker, and no transaction of these blocks names its program. In the row with only proved paths, 0 to 5 transactions did. Since commit `f5e8d1e` the library keeps no others, so that row is what it does today, and the setting that chose it (`TRJITT_FISSION_STRICT_LEAN_CERT`) is gone.
+- **Synthesized traces do nothing on these blocks.** 6 to 11 of the 28,868 transactions ran on one. 10 to 16 traces were recorded per run and 1 to 3 of them proved. Nearly all of their gain elsewhere comes from one market maker, and no transaction of these blocks names its program. In the row with only proved traces, 0 to 5 transactions did. Since commit `f5e8d1e` the library stores no others, so that row is what it did from then on, and the setting that chose it (`TRJITT_FISSION_STRICT_LEAN_CERT`) is gone. These rows are from before `a3b3b99`, since when a trace holds for other users too; the race has not been run again. In [`block-race-runs.csv`](block-race-runs.csv) the rows are called `kept-paths`, the earlier name.
 
 **With Fang's proof.** Since 22 December Fang has a [checker](https://github.com/BastianMIllan/rattlesnake/tree/main/fang), proved in [Rattle](https://github.com/anthropics/rattle), that reads the machine code of each program before it may run. It belongs to a newer engine than the raced one. 10 rounds, a series of its own:
 
@@ -222,7 +222,7 @@ All 170 timed runs of the three series were right: 192 bank hashes in each. In a
 | Fang, as raced | 1,726 ms | 1,647 | 1,696–1,794 | 4.57× [4.39, 4.61] | 1,454 ms | 1,043 ms | 10.7 G | 6.7 G |
 | Fang, newer, checker off | 1,721 ms | 1,609 | 1,678–1,746 | 4.58× [4.47, 4.65] | 1,445 ms | 1,038 ms | 10.7 G | 6.6 G |
 | Fang, newer, every program checked | 1,742 ms | 1,673 | 1,724–1,761 | 4.47× [4.38, 4.57] | 1,461 ms | 1,048 ms | 10.7 G | 6.7 G |
-| emberdancer, no kept paths | 1,914 ms | 1,778 | 1,888–2,000 | 4.09× [3.87, 4.17] | 1,739 ms | 1,478 ms | 11.4 G | 7.5 G |
+| emberdancer, no synthesized traces | 1,914 ms | 1,778 | 1,888–2,000 | 4.09× [3.87, 4.17] | 1,739 ms | 1,478 ms | 11.4 G | 7.5 G |
 
 The checker costs nothing that these rounds can show: with it the engine is 0.99 times as fast as without [0.97, 1.00]. It runs before the clock, as all compiling does. It was asked about 573 pieces of code and accepted every one; 7 programs of a version that Fang does not compile ran on Agave's compiler. The rest of the machine was busier during this series and every contestant about 5% slower than above, so compare within a table and not between them.
 

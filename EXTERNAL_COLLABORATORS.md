@@ -124,7 +124,7 @@ For Agave, Firedancer, and any host that maps accounts itself and answers system
 
 15 `lean_svm_jit_*` and 4 `litesvm_*` functions. `lean_svm_jit_compile_program_with_mode` takes a mode (`LEAN_SVM_MODE_{FULL,ON_THE_FLY,QUICK,TIERED,COMPACT}`), `lean_svm_jit_compile_batch_with_mode` compiles many programs on all cores and returns results in the order of the input, and `lean_svm_jit_program_code` gives the machine code.
 
-The same header has the checker for recorded transaction paths. `trjitt_certify_fission_tape` returns 1 when a path is proved, 0 when it is refused. `trjitt_keep_run` records one run of a program that calls no other, proves the path, and returns code for it that is checked too.
+The same header has the checker for synthesized traces. `trjitt_certify_fission_tape` returns 1 when a recorded trace is proved, 0 when it is refused. `trjitt_keep_run` records one run of a program that calls no other, proves the trace, and returns code for it that is checked too.
 
 ### Surface C: transaction simulation (`include/trjitt_sim_engine.h`)
 
@@ -142,7 +142,7 @@ cc -std=c17 -O3 -pthread -Iinclude ffi/trjitt_simd_batch.c sim/trjitt_sim_engine
 - **Engine (worker pool):** `trjitt_sim_engine_new`, `trjitt_sim_batch_transactions`, `trjitt_sim_quote_batch` (`TRJITT_SIM_GEAR_*`). `trjitt_sim_engine_enable_gpu` opens `libtrjitt_gpu_quote` at run time for the GPU gear; quotes the GPU cannot decide are finished on the CPU, and without a GPU nothing changes.
 - **Bounds:** 128 accounts per transaction, 255 per instruction, 4,096 dirty 64-byte lines and 768 touched accounts per simulation. Running out returns `TRJITT_SIM_ERR_OVERLAY_CAPACITY`, which is not a transaction outcome: route that request to a simulator without these bounds.
 
-- **Contended batches (`sim/pool_fission.h`):** `trjitt_fission_new` groups transactions that write one pool, `trjitt_fission_extract`, `_reduce` and `_post` run the three phases, and `trjitt_fission_results` and `trjitt_fission_changed_accounts` return what in-order execution would. Only `_reduce` is serial. `trjitt_path_store_*`, `trjitt_path_record` and `trjitt_path_run` keep recorded paths across batches, and across processes in a shared region, for use inside a validator. `trjitt_path_record` keeps a path only if the checker written in Lean proves it. Transactions on a recorded path report no logs, return data or inner instructions. Design, checks and limits: [docs/symbolic-pool-fission.md](docs/symbolic-pool-fission.md).
+- **Contended batches (`sim/pool_fission.h`):** `trjitt_fission_new` groups transactions that write one pool, `trjitt_fission_extract`, `_reduce` and `_post` run the three phases, and `trjitt_fission_results` and `trjitt_fission_changed_accounts` return what in-order execution would. Only `_reduce` is serial. `trjitt_path_store_*`, `trjitt_path_record` and `trjitt_path_run` store, record and run synthesized traces across batches, and across processes in a shared region, for use inside a validator. `trjitt_path_record` stores a trace only if the checker written in Lean proves it. Runs take no lock. The caller puts the accounts of lookup tables in their places first (`trjitt_sim_tx_resolve`). Transactions on a trace report no logs, return data or inner instructions. Design, checks and limits: [docs/symbolic-pool-fission.md](docs/symbolic-pool-fission.md).
 
 What was checked, and what is not covered: [docs/provider-simulation-engine.md](docs/provider-simulation-engine.md). On mainnet transactions of five DeFi venues it reproduces `262 / 262` that succeeded on chain ([docs/mainnet-defi-5venue.md](docs/mainnet-defi-5venue.md)).
 
@@ -187,8 +187,8 @@ The last complete audit, at `f8577ce`, covered `458` modules, `94,678` declarati
 | 9. 8-lane AVX-512 | Selection and encoding proved | `Trjitt/Backend/Simd8*.lean`, `Trjitt/Avx512{CodecSound,EmitSound}.lean`. No machine model of AVX-512, and nothing about `ffi/trjitt_simd8.c`. |
 | 10. Partial evaluation, static analysis | Proved | `Trjitt/Ir/SlotSpec*.lean`, `JoinExplore.lean`, `Trjitt/Analysis/`. The host has to check that a call matches the template. |
 | 11. Split execution | Proved as a model | `Trjitt/Decompile/PoolFission*.lean`, `Trjitt/PoolFissionClmm.lean`. The C engine in `sim/` is tested. |
-| 12. Kept paths | Every kept path is proved | `Trjitt/Decompile/FissionTape*.lean` (`certifyFissionTape_sound`), `TapeKept.lean` (`kept_sound`). Through calls between programs, derived addresses, hashes, return data. Not covered: the comparison of forms, the runtime's checks around programs, the native code a store makes of a path. |
-| 13. Merged graphs | Check proved; not in use | `Trjitt/Decompile/Kind*.lean` (`certifyKind_sound`). Loops, joins and system calls. No calls between programs, and no lowering yet. |
+| 12. Synthesized traces | Every trace is proved before it may run | `Trjitt/Decompile/FissionTape*.lean` (`certifyFissionTape_sound`, `certifyFissionTape_budget`), `TapeKept.lean` (`kept_sound`). Through calls between programs, addresses derived from any user's seeds, hashes, return data. Not covered: the comparison of forms, the runtime's checks around programs, the native code a store makes of a trace. |
+| 13. Merged trace graphs | Checks proved; not in use | `Trjitt/Decompile/Kind*.lean`: the graph (`certifyKind_sound`), its code (`code_sound`), taking a run back (`undo_sound`), the built-in system calls (`builtin_obeys`). Loops, joins, shared functions, `callx`. No calls between programs; what builds the graphs and writes their code is not here. |
 | 14. Tactics | | `Trjitt/Tactics/`. Fixed-width arithmetic, flags, memory framing and symbolic steps, without `bv_decide`. |
 
 A count of blocks is a native evaluation of a check that is proved sound, not a kernel theorem.
@@ -200,7 +200,7 @@ A count of blocks is a native evaluation of a check that is proved sound, not a 
 1. **x86-64: delete the check.** A theorem that `coverB` accepts whatever the planner produces would make it, and the writing out of blocks, unnecessary. It takes about as long as planning and emission do.
 2. **ARM64: the rest of `Full`.** 170 of SPL Token's 3,644 blocks: 115 hand a checked window to the next block, 43 hold a paired load behind a window check, 12 replay a slice in a native copy. Unrolled loops are not covered either. And there is no `VerifiedTarget` instance for arbitrary programs of the intermediate form, only the statement for every output of the pipelines.
 3. **`Lazy`, `Compact` and 8-lane code, end to end.** The last needs a machine model of AVX-512. ARM64 has no generator for `Lazy` or `Compact`.
-4. **Specialization on real DeFi traffic.** Kept paths that hold for any wallet, by recomputing derived addresses instead of fixing them, and for messages with address lookup tables. Merged graphs across calls between programs, and lowered to code. Slot sysvars and derived addresses in partial evaluation. How the methods relate: [README](README.md#specializing-defi-four-methods-and-how-they-fit-together).
+4. **Specialization on real DeFi traffic.** Synthesized traces for concentrated-liquidity swaps, and for transactions that create, resize or close accounts. Merged trace graphs across calls between programs, with a builder and a host that runs them. Slot sysvars and derived addresses in partial evaluation. How the methods relate: [README](README.md#specializing-defi-four-methods-and-how-they-fit-together).
 5. **Speed.** Fang is still faster inside programs ([below](#5-contributors-external-benchmarks--acknowledgments)). Inside Agave, much of the clock is the host's work around inner calls.
 6. **C, Rust and GLSL** around the generated code are trusted and tested, not proved.
 7. **[emberdancer](https://github.com/emberian/emberdancer).** It replays 200 consecutive mainnet slots in `2.35 s` on 8 tiles with `200 / 200` signed bank hashes, `4.7×` as fast as upstream on the same tiles. It has not voted on mainnet. Open there: passing account descriptors through inner calls without copying, and GPU help for hashing and signatures.
@@ -236,7 +236,7 @@ Pinned revisions and licenses are in [`NOTICE`](NOTICE).
   | Fang, compiler only | `3,912 ms` | `1.69×` | `1,962 ms` | `2.26×` |
   | Fang | `1,512 ms` | `4.38×` | `868 ms` | `5.20×` |
 
-  Fang, `rattlesnake`'s own engine, is the fastest: its compiler alone ran programs `1.39×` as fast as `trjitt`. In a separate series emberdancer, with `trjitt` inside and without kept paths, took `2,147 ms` against `6,975 ms` for Agave and `1,664 ms` for Fang.
+  Fang, `rattlesnake`'s own engine, is the fastest: its compiler alone ran programs `1.39×` as fast as `trjitt`. In a separate series emberdancer, with `trjitt` inside and without synthesized traces, took `2,147 ms` against `6,975 ms` for Agave and `1,664 ms` for Fang.
 
   **Repeated with current versions** (`trjitt` `d3955df`, emberdancer `1513406`, 23 December 2026) on the same blocks, with the race's replay program and judge, one isolated Zen 5 core, 10 rounds, every run right:
 
@@ -250,7 +250,7 @@ Pinned revisions and licenses are in [`NOTICE`](NOTICE).
   | emberdancer | `1,813 ms` | `4.16×` | `1,382 ms` | `3.79×` |
   | Fang | `1,626 ms` | `4.61×` | `978 ms` | `5.36×` |
 
-  In that series Fang was `1.10×` as fast as emberdancer, where the first race had `1.29×`. Kept paths change nothing on these blocks.
+  In that series Fang was `1.10×` as fast as emberdancer, where the first race had `1.29×`. Synthesized traces change nothing on these blocks.
 
   **Later the same day, with a [learned block order](docs/block-order.md)** (`trjitt` `9978fbf`, emberdancer `96eff5e`), a series of its own, 10 rounds. The race lets emberdancer replay the window once before the clock starts; Agave and Fang do not get that, so both cases are here:
 

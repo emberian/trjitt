@@ -239,6 +239,59 @@ theorem sysGetRet_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) 
       · exact Spec.fail
   · exact Spec.fail
 
+/-! ## Logs of data -/
+
+theorem logLens_spec (hF : FOk F) (h : Sim F E c0 τ s) {buf D : ByteArray} {o n : Nat} (hD : ∀ i, i < n * 16 → buf.get! (o + i) = D.get! i) :
+    ∀ (k idx acc : Nat), idx + k ≤ n → Spec E (logLens F D k idx acc) fun t => t = acc + Sym.descLenSum buf o k idx ∧
+      ∀ i, idx ≤ i → i < idx + k → Sym.descLen buf o i ≠ 0 → ∃ b q, resolveReadSlice F.P.p.cfg s.mem (Sym.descPtr buf o i) (Sym.descLen buf o i) = some (b, q) := by
+  intro k
+  induction k with
+  | zero => intro idx acc _; exact Spec.pure ⟨rfl, fun i h1 h2 => absurd h2 (by omega)⟩
+  | succ k ih =>
+    intro idx acc hk
+    have e1 : Sym.descPtr buf o idx = Sbpf.readU64LE D (idx * 16) :=
+      readU64LE_congr fun j hj => by rw [Nat.add_assoc]; exact hD _ (by omega)
+    have e2 : Sym.descLen buf o idx = Sbpf.readU64LE D (idx * 16 + 8) :=
+      readU64LE_congr fun j hj => by rw [show o + idx * 16 + 8 + j = o + (idx * 16 + 8 + j) by omega]; exact hD _ (by omega)
+    unfold logLens
+    dsimp only
+    refine Spec.guard fun hl => (ih (idx + 1) _ (by omega)).mono fun t ht => ⟨?_, fun i h1 h2 hz => ?_⟩
+    · rw [ht.1, Sym.descLenSum, e2]; omega
+    · by_cases e : i = idx
+      · subst e
+        rw [e1]
+        rw [e2] at hz ⊢
+        obtain ⟨⟨r, q⟩, hr⟩ := Option.isSome_iff_exists.mp (hl.resolve_left hz)
+        exact ⟨_, _, (src_facts hF h.shape h.nregs hr hz).1⟩
+      · exact ht.2 i (by omega) (by omega) hz
+
+theorem sysLogData_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s) (hi : At F s (.callSyscall SYS_SOL_LOG_DATA)) :
+    Spec E (sysLogData F τ) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
+  unfold sysLogData
+  refine Spec.bind (pin_spec hX h 1) fun a ha => Spec.bind (pin_spec hX ha.2.1 2) fun b hb => Spec.guard fun hn => ?_
+  have h2 := hb.2.1
+  have hr2 : (Contract.args s).getReg 2 = b.1 := hb.1
+  have hr1 : (Contract.args s).getReg 1 = a.1 := ha.1
+  refine Spec.bind (knownDescs_spec hX hF h2 a.1 b.1) fun D hD => ?_
+  obtain ⟨hal, buf, o, hres, hDb⟩ := hD
+  rw [desc_len hn] at hDb
+  refine Spec.bind (logLens_spec hF h2 hDb b.1.toNat 0 0 (by omega)) fun n hlen => Spec.guard fun hbig => Spec.pure fun hc => ?_
+  obtain ⟨hsum, hread⟩ := hlen
+  rw [Nat.zero_add] at hsum
+  subst hsum
+  have hn' : b.1.toNat ≤ 64 := UInt64.le_iff_toNat_le.mp hn
+  rw [charge_sys (same_refl _)] at hc
+  obtain ⟨hpos, hroom, hclean⟩ := room h2 hc
+  obtain ⟨sv, hok, -⟩ := hS.ok
+  obtain ⟨t', hcall, heq, hcu⟩ := hok.logData (by decide) (Contract.args s) hclean (by rw [hr2]; exact UInt64.le_trans hn (by decide))
+    (fun g => by rw [hr1, hr2]; rw [hr2] at g; exact hal (desc_ne hn g)) buf o (by rw [hr1, hr2]; exact hres)
+    (by rw [hr2]; omega) (by rw [hr2]; exact hroom)
+    (fun i hi' hz => by rw [hr2] at hi'; exact hread i (Nat.zero_le _) (by omega) hz)
+  rw [hr2] at hcu
+  refine Goes.call hi hpos hcall ?_ (by rw [charge_sys (same_refl _)]; have := hb.2.2.1; have := ha.2.2.1; omega)
+  have hmem : t'.mem = s.mem := by rw [heq]; rfl
+  exact sys_sim h2 (by omega) (by rw [hmem]; exact heq) hcu (by rw [hmem]; exact h.shape) (same_refl _) (by rw [hmem]; exact memRel_charged h2)
+
 /-! ## All of them -/
 
 theorem sysCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s) {k : UInt32}
@@ -256,7 +309,8 @@ theorem sysCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h
     Spec.ite (fun e => by subst e; exact sysRent_spec hX hF hS h hi) fun _ =>
     Spec.ite (fun e => by subst e; exact sysGetSysvar_spec hX hF hS h hi) fun _ =>
     Spec.ite (fun e => by subst e; exact sysSetRet_spec hX hF hS h hi) fun _ =>
-    Spec.ite (fun e => by subst e; exact sysGetRet_spec hX hF hS h hi) fun _ => Spec.fail
+    Spec.ite (fun e => by subst e; exact sysGetRet_spec hX hF hS h hi) fun _ =>
+    Spec.ite (fun e => by subst e; exact sysLogData_spec hX hF hS h hi) fun _ => Spec.fail
 
 end
 

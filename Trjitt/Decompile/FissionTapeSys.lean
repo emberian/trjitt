@@ -16,7 +16,7 @@ set_option linter.deprecated false
 /-- The system calls the checker follows. -/
 def sysKeys : List UInt32 :=
   [SYS_SOL_MEMCPY, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_MEMCMP, SYS_SOL_LOG, SYS_SOL_LOG_PUBKEY, SYS_SOL_GET_CLOCK_SYSVAR,
-    SYS_SOL_TRY_FIND_PROGRAM_ADDRESS, SYS_SOL_CREATE_PROGRAM_ADDRESS, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR]
+    SYS_SOL_TRY_FIND_PROGRAM_ADDRESS, SYS_SOL_CREATE_PROGRAM_ADDRESS, SYS_SOL_GET_RENT_SYSVAR, SYS_SOL_GET_SYSVAR, SYS_SOL_LOG_DATA]
 
 /-- What `sol_set_return_data` does, but for the program it notes. -/
 def SetOk (cfg : AgaveConfig) (sys : SyscallHandler) : Prop :=

@@ -196,6 +196,7 @@ typedef struct FxPath {
     FxPatch     *patch;
     uint32_t     n_patch;
     uint32_t    *rec;           /* instructions each of the tape's calls took when recorded */
+    uint32_t    *times;         /* how often the program makes the call */
     uint64_t    *pp;            /* per member: the reduce tape's parameters */
     uint64_t     hits, evals;
     int64_t      extra, extra_pos;
@@ -1724,6 +1725,7 @@ typedef struct FxTape {
     uint32_t    n_calls, n_loads, n_patch;
     uint32_t    cse[2048];
     uint32_t    rec[FX_TAPE_CALLS];
+    uint32_t    times[FX_TAPE_CALLS];       /* how often the program makes the call */
     uint32_t    n_ro;
     const TrjittSimdProgram *ro[8];
     FxPatch     patch[FX_TAPE_PATCH];
@@ -1761,6 +1763,22 @@ static uint16_t fx_tp_op(FxTape *t, uint8_t op, uint8_t aux, uint16_t a, uint16_
         }
     }
     return (uint16_t)t->n_ops++;
+}
+
+/* The call of the tape that `sc` would repeat, or `n_calls`: the same function in the same frame, on the same operands. */
+static uint32_t fx_tp_same_call(const FxTape *t, const FxShapeCall *sc) {
+    const FxCall *k = &sc->c;
+    for (uint32_t i = 0U; i < t->n_calls; i++) {
+        const FxShapeCall *o = &t->calls[i];
+        const FxCall *q = &o->c;
+        if (q->prog != k->prog || q->entry_pc != k->entry_pc || q->r10 != k->r10 || q->own_lo != k->own_lo || q->n_in != k->n_in ||
+            q->n_out != k->n_out || memcmp(o->reg, sc->reg, sizeof(o->reg)) != 0) continue;
+        uint32_t same = 1U;
+        for (uint32_t j = 0U; j < k->n_in && same; j++) same = q->in[j].va == k->in[j].va && q->in[j].width == k->in[j].width && o->in[j] == sc->in[j];
+        for (uint32_t j = 0U; j < k->n_out && same; j++) same = q->out[j].va == k->out[j].va && q->out[j].width == k->out[j].width;
+        if (same) return i;
+    }
+    return t->n_calls;
 }
 
 static inline FxFv fx_fc(uint64_t c) { return (FxFv){ 0U, 0U, c }; }
@@ -2051,11 +2069,16 @@ static void fx_fold_path(const TrjittFissionBatch *b, const FxClass *cl, const F
                 for (uint32_t j = 0U; j < k->n_in; j++) { sc->in[j] = fx_tp_ref(t, in[j]); sc->c.in[j].v.node = 0U; sc->c.in[j].v.val = 0ULL; }
                 for (uint32_t j = 0U; j < k->n_out; j++) { sc->c.out[j].v.node = 0U; sc->c.out[j].v.val = 0ULL; }
                 sc->c.r0 = 0ULL; sc->c.steps = 0U;
-                r = fx_fs(fx_tp_op(t, TRJITT_FX_CALLF, (uint8_t)k->n_out, 0U, 0U, 0U, 0U, t->n_calls, 0));
-                for (uint32_t j = 0U; j <= k->n_out; j++) (void)fx_tp_op(t, TRJITT_FX_CALLOUT, (uint8_t)j, r.ref, 0U, 0U, 0U, t->n_calls, 0);
+                const uint32_t at = fx_tp_same_call(t, sc);
+                if (at < t->n_calls) { r = fx_fs(t->calls[at].at); t->times[at]++; }
+                else {
+                    r = fx_fs(sc->at = fx_tp_op(t, TRJITT_FX_CALLF, (uint8_t)k->n_out, 0U, 0U, 0U, 0U, t->n_calls, 0));
+                    for (uint32_t j = 0U; j <= k->n_out; j++) (void)fx_tp_op(t, TRJITT_FX_CALLOUT, (uint8_t)j, r.ref, 0U, 0U, 0U, t->n_calls, 0);
+                    t->rec[t->n_calls] = k->steps;
+                    t->times[t->n_calls] = 1U;
+                    t->n_calls++;
+                }
                 cr[n->x].at = r.ref;
-                t->rec[t->n_calls] = k->steps;
-                t->n_calls++;
                 if (b->keep) cost = fx_tp_bin(t, TRJITT_FX_ADD, cost, fx_tp_bin(t, TRJITT_FX_SUB, fx_fs((uint16_t)(r.ref + 1U + k->n_out)), fx_fc(k->steps), 0), 0);
             }
         } else if (n->op == TRJITT_FX_CALLOUT) {
@@ -2259,7 +2282,8 @@ static void fx_job_fold(TrjittFissionBatch *b, uint32_t tid) {
             p->psrc = (uint64_t *)fx_alloc(&th->pool, ((size_t)t->n_params + 1U) * 8U);
             p->patch = (FxPatch *)fx_dup(&th->pool, t->patch, (size_t)t->n_patch * sizeof(FxPatch));
             p->rec = (uint32_t *)fx_dup(&th->pool, t->rec, (size_t)t->n_calls * 4U);
-            if (!s || !p->psrc || !p->patch || !p->rec) { th->failed = 1U; p->usable = 0U; break; }
+            p->times = (uint32_t *)fx_dup(&th->pool, t->times, (size_t)t->n_calls * 4U);
+            if (!s || !p->psrc || !p->patch || !p->rec || !p->times) { th->failed = 1U; p->usable = 0U; break; }
             uint32_t nv = 0U;
             for (uint32_t q = 0U; q < t->n_params; q++) if (t->psrc[q] != FX_NOSRC) p->psrc[nv++] = t->psrc[q];
             p->n_patch = t->n_patch;
@@ -3586,8 +3610,8 @@ static void fx_job_post(TrjittFissionBatch *b, uint32_t tid) {
                 }
                 for (uint32_t q = 0U; q < s->n_calls; q++) {
                     const uint64_t steps = pout[s->n_patch + q];
-                    delta += (int64_t)steps - (int64_t)p->rec[q];
-                    if (steps > p->rec[q]) longer += steps - p->rec[q];
+                    delta += ((int64_t)steps - (int64_t)p->rec[q]) * (int64_t)p->times[q];
+                    if (steps > p->rec[q]) longer += (steps - p->rec[q]) * p->times[q];
                 }
                 if (s->has_skip) {
                     /* every instruction a choice-branch skipped when recorded and does not skip now is one more executed */

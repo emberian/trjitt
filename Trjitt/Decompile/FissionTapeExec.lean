@@ -1338,6 +1338,24 @@ def sysCreate (F : FEnv) (τ : XSt) : TM XSt := do
   let d ← pin F c.2 4
   createAt F d.2 a.1 b.1 c.1 d.1
 
+/-- The lengths of the slices that `D` describes from the `idx`-th on, after `acc`. All of them can be read. -/
+def logLens (F : FEnv) (D : ByteArray) : Nat → Nat → Nat → TM Nat
+  | 0, _, acc => pure acc
+  | k + 1, idx, acc => do
+    let len := Sbpf.readU64LE D (idx * 16 + 8)
+    ensure (len = 0 ∨ (Sym.readRegion F.cx (Sbpf.readU64LE D (idx * 16)) len).isSome = true) "log fault"
+    logLens F D k (idx + 1) (acc + len.toNat)
+
+/-- `sol_log_data`: nothing of it can be seen but its cost, whatever the bytes are. -/
+def sysLogData (F : FEnv) (τ : XSt) : TM XSt := do
+  let a ← pin F τ 1
+  let b ← pin F a.2 2
+  ensure (b.1 ≤ 64) "too many log slices"
+  let D ← knownDescs F b.2 a.1 b.1
+  let n ← logLens F ⟨D.toArray⟩ b.1.toNat 0 0
+  ensure (n < 2 ^ 40) "log slices"
+  return (b.2.charged (100 + (100 * b.1.toNat + n))).put 0 (.k 0)
+
 /-! Sysvars and return data. -/
 
 /-- Bytes of a sysvar: the clock is the tape's, the rent the shape's. -/
@@ -1443,6 +1461,7 @@ def sysCall (F : FEnv) (τ : XSt) (h : UInt32) : TM XSt :=
   else if h = SYS_SOL_GET_SYSVAR then sysGetSysvar F τ
   else if h = SYS_SOL_SET_RETURN_DATA then sysSetRet F τ
   else if h = SYS_SOL_GET_RETURN_DATA then sysGetRet F τ
+  else if h = SYS_SOL_LOG_DATA then sysLogData F τ
   else fail s!"system call {h} at {τ.pc}"
 
 def callee (F : FEnv) (τ : XSt) (r10 : Atom) (tgt : Nat) : TM (Option Nat) :=

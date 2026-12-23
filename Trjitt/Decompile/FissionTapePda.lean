@@ -173,7 +173,7 @@ theorem pdaRead_of {cfg : AgaveConfig} {t : VmState} {n : UInt64} {sd : ByteArra
   simp only [h2, h3]
   rfl
 
-theorem desc_ne {n : UInt64} (hn : n ≤ 16) (h : n ≠ 0) : n * 16 ≠ 0 := fun e => by
+theorem desc_ne {n : UInt64} (hn : n ≤ 64) (h : n ≠ 0) : n * 16 ≠ 0 := fun e => by
   have h1 := UInt64.le_iff_toNat_le.mp hn
   have h2 := congrArg UInt64.toNat e
   rw [UInt64.toNat_mul] at h2
@@ -181,7 +181,7 @@ theorem desc_ne {n : UInt64} (hn : n ≤ 16) (h : n ≠ 0) : n * 16 ≠ 0 := fun
   simp at h1 h2
   omega
 
-theorem desc_len {n : UInt64} (hn : n ≤ 16) : (n * 16).toNat = n.toNat * 16 := by
+theorem desc_len {n : UInt64} (hn : n ≤ 64) : (n * 16).toNat = n.toNat * 16 := by
   have h1 := UInt64.le_iff_toNat_le.mp hn
   rw [UInt64.toNat_mul]
   simp at h1 ⊢
@@ -231,7 +231,7 @@ theorem findAt_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {τ
   have hn16 : n ≤ 16 := UInt64.le_trans hn (by decide)
   refine Spec.bind (knownDescs_spec hX hF h5 sp n) fun D hD => ?_
   obtain ⟨hal, buf, o0, hres, hDb⟩ := hD
-  rw [desc_len hn16] at hDb
+  rw [desc_len (UInt64.le_trans hn16 (by decide))] at hDb
   refine Spec.bind (knownSeeds_spec hX hF h5 hDb n.toNat 0 _ (by omega)) fun sd hsd => ?_
   refine Spec.bind (knownSlice_spec hX hF h5 pp 32) fun pid hpid => ?_
   generalize hfind : findAddress sd ⟨pid.toArray⟩ = fr
@@ -267,7 +267,7 @@ theorem findAt_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {τ
         have e4 : (Contract.args s).getReg 4 = out := hr4
         have e5 : (Contract.args s).getReg 5 = bp := hr5
         obtain ⟨t', hcall, heq, hcu, tm, htm, hw1, ⟨d1, f1, hl1, hb1⟩, hw2, ⟨d2, f2, hl2, hb2⟩⟩ := find_ok hok (t := Contract.args s) hclean
-          (fun g => by rw [e1, e2]; rw [e2] at g; exact hal (desc_ne hn16 g))
+          (fun g => by rw [e1, e2]; rw [e2] at g; exact hal (desc_ne (UInt64.le_trans hn16 (by decide)) g))
           (pdaRead_of e2 hn (by rw [e1]; exact hres) hsd (by rw [e3]; exact hpid.2)) hfind hsz hu hroom
           (by rw [e4]; exact ⟨_, _, hloc, hwr⟩) (by rw [e5]; exact ⟨_, _, hloc', hwr'⟩)
           (by
@@ -316,7 +316,7 @@ theorem createAt_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {
   refine Spec.guard fun hn => ?_
   refine Spec.bind (knownDescs_spec hX hF h4 sp n) fun D hD => ?_
   obtain ⟨hal, buf, o0, hres, hDb⟩ := hD
-  rw [desc_len hn] at hDb
+  rw [desc_len (UInt64.le_trans hn (by decide))] at hDb
   refine Spec.bind (knownSeeds_spec hX hF h4 hDb n.toNat 0 _ (by omega)) fun sd hsd => ?_
   refine Spec.bind (knownSlice_spec hX hF h4 pp 32) fun pid hpid => ?_
   generalize hhh : addressHash sd ⟨pid.toArray⟩ = hh
@@ -338,7 +338,7 @@ theorem createAt_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) {
     have e3 : (Contract.args s).getReg 3 = pp := hr3
     have e4 : (Contract.args s).getReg 4 = out := hr4
     obtain ⟨t', hcall, ⟨heq, hcu, hset⟩, hw⟩ := create_ok hok (t := Contract.args s) hclean hu hroom
-      (fun g => by rw [e1, e2]; rw [e2] at g; exact hal (desc_ne hn g))
+      (fun g => by rw [e1, e2]; rw [e2] at g; exact hal (desc_ne (UInt64.le_trans hn (by decide)) g))
       (pdaRead_of e2 hn (by rw [e1]; exact hres) hsd (by rw [e3]; exact hpid.2)) hhh hsz hcv
       (by rw [e4]; exact ⟨_, _, hloc, hwr⟩)
     obtain ⟨rid, off, hloc', hbytes⟩ := hset (by rw [hsz]; decide)

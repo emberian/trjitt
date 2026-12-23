@@ -80,7 +80,7 @@ theorem sysCall_keeps (k : UInt32) : Spec E (sysCall F τ k) fun τ' => Keeps τ
   delta sysCall
   refine Spec.ite (fun _ => copy true) fun _ => Spec.ite (fun _ => copy false) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ =>
     Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ =>
-    Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.fail
+    Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.fail
   · unfold sysSet
     refine Spec.bind (pin_keeps 3) fun q h => ?_
     dsimp only
@@ -177,6 +177,9 @@ theorem sysCall_keeps (k : UInt32) : Spec E (sysCall F τ k) fun τ' => Keeps τ
         · exact Spec.fail
       · exact Spec.fail
     · exact Spec.fail
+  · unfold sysLogData
+    refine Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.guard fun _ => Spec.bind Spec.trivial fun _ _ =>
+      Spec.bind Spec.trivial fun _ _ => Spec.guard fun _ => Spec.pure (((h1.trans h2).trans (charged_keeps _)).trans (put_keeps _ _))
 
 theorem putOuts_keeps (j at' : Nat) : ∀ (l : List Nat) (τ : XSt), Spec E (applyCall.putOuts j F at' l τ) fun τ' => Keeps τ τ' := by
   intro l

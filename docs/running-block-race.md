@@ -75,6 +75,7 @@ export TRJITT_OPT_PRESET=full     # or quick
 | `TRJITT_OPT_PRESET` | `full` (default) or `quick` for replay with everything compiled before the clock. `quick` compiles almost twice as fast. `lazy`, `compact` and `tiered` are for compiling inside the clock. |
 | `TRJITT_THREADS` | Threads per compilation. Set it to the cores you allow. |
 | `TRJITT_REGION_MEM=0` | Sends every memory syscall to Agave. On by default: the library answers `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` as soon as Agave has charged a program its usual price once. |
+| `TRJITT_PROFILE_DIR=DIR` | Lays programs out by the [block profiles](block-order.md) in `DIR`. `TRJITT_PROFILE_RUNS=n` makes them from the first `n` runs of each program, which are interpreted. |
 | `TRJITT_TRACK_MEMORY=0` | Switches off what the host patch uses. |
 | `TRJITT_STATS=1` | Counts VM runs. A locked instruction per run, so not while you measure. |
 
@@ -152,6 +153,7 @@ export TRJITT=/path/to/trjitt-runtime/lib/libleansvm_jit.so                # the
 | `EMBERDANCER_TOKEN_MEMO_BY_KIND` | Gone. It repaired a table in which the two token programs could evict each other. Since commit `32deaa0` they cannot. |
 | `EMBERDANCER_POOL_FISSION=1` | Kept paths: compiles whole kinds of transactions on long chains, and checks each new path against the runtime. Measure with `0` and `1` and publish both. `run.sh` replays the window once before the clock starts (`warm=window`), so paths may be known already; say so beside the number. |
 | `EMBERDANCER_JIT_POLICY=full` | Or `quick`. |
+| `EMBERDANCER_JIT_SAMPLE=N` | Interprets one call in `N` to learn which blocks run, and lays code out by that. Fill the store first, then replay earlier blocks with `1` a few times, then time with `0`. The default, 64, learns inside the clock. |
 | `EMBERDANCER_JIT_STORE=FILE` | Keeps compiled programs between runs. The first run fills it. Use a new file after changing the library. |
 | `EMBERDANCER_SIGVERIFY=1` | Puts the signature checks inside the clock. The harness checks eight at a time on processors with AVX-512 IFMA (`8381a79`). |
 
@@ -234,6 +236,19 @@ The checker costs nothing that these rounds can show: with it the engine is 0.99
 | emberdancer, first replay of the window | 1,841 ms | 1,819 | 1,824–1,908 | 4.02× [3.92, 4.06] | 1,683 ms | 1,393 ms | 11.9 G | 7.3 G |
 
 On the first replay Fang is 1.17 times as fast as emberdancer [1.12, 1.17].
+
+**With the code laid out by what ran.** Later the same day: `trjitt` `9978fbf`, emberdancer `96eff5e`. Memory checks try the right account region first, a call no longer starts a block, and programs are compiled in an [order learned from the blocks that ran](block-order.md), here on the 64 blocks before the clocked ones. 10 rounds, a series of its own:
+
+| Contestant | Transactions | Min | Quartiles | vs. Fang | Without signatures | Inside programs | Instructions | Cycles |
+| :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| Fang, as raced | 1,706 ms | 1,658 | 1,691–1,713 | 1.00× | 1,435 ms | 1,030 ms | 10.7 G | 6.6 G |
+| emberdancer, window replayed once before | 1,651 ms | 1,643 | 1,645–1,686 | 1.02× [1.00, 1.04] | 1,477 ms | 1,223 ms | 10.7 G | 6.5 G |
+| emberdancer, first replay of the window | 1,760 ms | 1,727 | 1,745–1,796 | 0.96× [0.81, 0.98] | 1,595 ms | 1,290 ms | 11.2 G | 6.8 G |
+
+- **As raced, the two are level.** emberdancer was faster in 8 of 10 rounds, by 2%. On the first replay, which is what Fang gets, Fang is 1.04 times as fast and won every round.
+- **Inside programs Fang is still ahead**, 1.19 times as fast. emberdancer makes it up at the signatures (174 ms against 271) and in the work around programs (254 against 405).
+- Two first replays took 2.5 and 2.7 s, most of it outside programs. They are in the table. The machine was short of memory; we did not look further.
+- Learning is work before the clock, as Fang's two learned files are.
 
 What to keep in mind:
 

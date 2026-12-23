@@ -123,6 +123,11 @@ private def discover : IO (Array Name) := do
     throw <| IO.userError "No compiled project modules found. Build Trjitt first."
   return modules.qsort Name.lt
 
+/-- Whether a compiled module defines a top-level `main`, as the root of an executable does. Two such modules cannot be
+imported together. -/
+private def definesMain (m : Name) : IO Bool := do
+  return (← readModuleData (← findOLean m)).1.constNames.contains `main
+
 /-- Executable roots each define a separate top-level main. Import those roots in
 separate environments and count each defining module only on its first visit. -/
 unsafe def run (args : List String) : IO UInt32 := do
@@ -130,9 +135,8 @@ unsafe def run (args : List String) : IO UInt32 := do
   let json := args.contains "--json"
   let targets := args.filter (· != "--json")
   let mods ← if targets.isEmpty then discover else pure (targets.toArray.map String.toName)
-  let (exes, lib) := mods.partition fun m =>
-    [`Trjitt.Cli, `Trjitt.Decompile.Trace, `Trjitt.Compile.Emit, `Trjitt.EnvAudit,
-     `Trjitt.Gpu.EmitDirectRdna2].contains m
+  let exes ← mods.filterM definesMain
+  let lib := mods.filter (!exes.contains ·)
   let mut r : Report := {}
   for batch in #[lib] ++ exes.map (fun m => #[m]) do
     if batch.isEmpty then continue

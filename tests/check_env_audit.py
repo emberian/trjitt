@@ -57,6 +57,16 @@ def main():
                 ("proof.opaque_loop_in_spec", "runtimeOnly"),
             }, issues
 
+        # Two roots of executables in one run: each defines `main`, so they need environments of their own.
+        roots = ["RootA", "RootB"]
+        for name in roots:
+            path = folder / (name + ".lean")
+            path.write_text("def main : IO Unit := pure ()\n")
+            subprocess.run(["lean", "-o", path.with_suffix(".olean"), path], cwd=root, env=env, check=True)
+        run = subprocess.run([binary, "--json"] + ["Trjitt." + name for name in roots], env=env,
+                             text=True, stdout=subprocess.PIPE)
+        assert run.returncode == 0 and len(json.loads(run.stdout)["modules"]) == 2, run.stdout
+
 
 if __name__ == "__main__":
     main()

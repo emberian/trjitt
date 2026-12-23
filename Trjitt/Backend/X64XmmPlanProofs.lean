@@ -95,7 +95,7 @@ def saveHint (p : Plan) (w : Window) : Plan :=
                else { p[w.pc]! with save1 := w.xmm })
 
 def useOf (s : State) (g : WindowGuardPlan) (w : Window) : Use :=
-  ⟨w.xmm, g.minOff - w.g.minOff, w.event != s.events.size⟩
+  ⟨w.xmm, g.minOff - w.g.minOff⟩
 
 def setUse (p : Plan) (pc : Nat) (second : Bool) (u : Use) : Plan :=
   p.set! pc (if second then { p[pc]! with second := u } else { p[pc]! with first := u })
@@ -143,8 +143,7 @@ def sliceHead (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (s : State)
     let s1 := request s sl.startPc.toNat g false
     let s2 := if g.writable && s1.hints[sl.startPc.toNat]!.first.xmm == 0 then
         { s1 with wins := s1.wins.filter (·.pc == sl.startPc.toNat) } else s1
-    if (if s2.hints[sl.startPc.toNat]!.first.xmm != 0 then s2.hints[sl.startPc.toNat]!.first.nullable
-        else sl.endPc != sl.startPc + 1 || !singletonHeadFits ir blk sl g) then
+    if s2.hints[sl.startPc.toNat]!.first.xmm != 0 || (sl.endPc != sl.startPc + 1 || !singletonHeadFits ir blk sl g) then
       pushReplay s2 sl.startPc.toNat
     else s2
   | .guarded2 a b =>
@@ -181,7 +180,7 @@ def sliceStep (ir : PackedIrProg) (blk : MachBlock) (x : State × List Frame × 
     State × List Frame × UInt8 :=
   let sl := sliceOf blk si
   let r := scanFuel (scanStop sl.endPc.toNat) (scanStep ir blk si) (sl.endPc.toNat - sl.startPc.toNat)
-    (sliceHead ir blk sl x.1, x.2.1, x.2.2, 0, sl.startPc.toNat)
+    (sliceHead ir blk sl x.1, if dropsFrames ir blk sl (sliceHead ir blk sl x.1) then [] else x.2.1, x.2.2, 0, sl.startPc.toNat)
   if r.2.2.2.1 != 0 then
     ({ r.1 with wins := r.1.wins.filter fun w => r.2.2.2.1 &&& IrOpView.regBit w.g.baseReg == 0 },
       r.2.1, r.2.2.1)
@@ -243,18 +242,25 @@ theorem block_eq (ir : PackedIrProg) (blk : MachBlock) (s : State) :
     unfold sliceStep sliceHead pushReplay
     dsimp only
     generalize sliceOf blk si = sl
+    generalize dropsFrames ir blk sl = D
     rcases hk : sl.kind with _ | g | ⟨a, b⟩
     · simp only [Bool.false_eq_true, ↓reduceIte]
-      split <;> rfl
+      split <;> split <;> rfl
     · dsimp only
       by_cases h1 : (g.writable &&
           (request s sl.startPc.toNat g false).hints[sl.startPc.toNat]!.first.xmm == 0) = true
       · simp only [h1, ↓reduceIte]
-        split <;> split <;> split <;> rfl
+        split <;> (split <;> split <;> rfl)
       · simp only [h1, Bool.false_eq_true, ↓reduceIte]
-        split <;> split <;> split <;> rfl
+        split <;> (split <;> split <;> rfl)
     · simp only [↓reduceIte]
-      split <;> rfl
+      split <;> split <;> rfl
+
+/-- What a slice starts its scan with is among what the last one left. -/
+theorem mem_kept {c : Bool} {f : Frame} {l : List Frame} (h : f ∈ if c = true then [] else l) : f ∈ l := by
+  cases c
+  · exact h
+  · cases h
 
 def enterBlock (s : State) (b : MachBlock) : State :=
   if !s.wins.isEmpty then { s with events := s.events.push ⟨b.startPc.toNat, true⟩ } else s
@@ -658,8 +664,7 @@ theorem sliceStep_justified (ir : PackedIrProg) (blk : MachBlock) (hc : SlicesCh
     refine scanFuel_inv _ _
       (fun (y : Scan) => FrameJustified ir y.1.hints ∧ FramesInv ir y.2.1 y.2.2.2.2)
       (fun y hy _ => scanStep_justified ir blk si y hy.1 hy.2) _
-      (sliceHead ir blk (sliceOf blk si) x.1, x.2.1, x.2.2, 0, (sliceOf blk si).startPc.toNat)
-      ⟨?_, hF⟩
+      _ ⟨?_, fun f hf => hF f (mem_kept hf)⟩
     intro k hk
     rw [sliceHead_frame] at hk
     exact hJ k hk
@@ -1279,8 +1284,7 @@ theorem sliceStep_wf (ir : PackedIrProg) (blk : MachBlock) (x : State × List Fr
   have hinv : ScanWf r := by
     rw [← hr]
     exact scanFuel_inv _ _ ScanWf (fun y hy _ => scanStep_wf ir blk si y hy) _
-      (sliceHead ir blk (sliceOf blk si) x.1, x.2.1, x.2.2, 0, (sliceOf blk si).startPc.toNat)
-      ⟨sliceHead_wf ir blk _ h.1, h.2.1, h.2.2⟩
+      _ ⟨sliceHead_wf ir blk _ h.1, fun f hf => h.2.1 f (mem_kept hf), h.2.2⟩
   split
   · exact ⟨stateWf_mk hinv.1 (fun _ h => (List.mem_filter.mp h).1) _, hinv.2.1, hinv.2.2⟩
   · exact hinv
@@ -1397,35 +1401,10 @@ theorem plan_afterSaveWindows_spec (ir : PackedIrProg) (n : Nat) (getBlock : Nat
     xreg_ne (u8_lt16_of_win (plan_hintWf ir n getBlock edges pc).save0)
       (u8_lt16_of_win (plan_hintWf ir n getBlock edges pc).save1) (hne h0 h1)
 
-/-- Non-nullable `restoreWindow` on a consumer hint of `plan`: the slot is a real XMM register. -/
-theorem plan_restoreWindow_sound (prof : Profile) (base : Addr) (st : EmitState)
-    (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry)
-    (pc : Nat) (g : WindowGuardPlan) (u : X64Xmm.Use) (spill : Bool) (miss : UInt32)
-    (buf : ByteArray) (off : Nat) (s : ZellicX86.State)
-    (hu : u = (hint (plan ir n getBlock edges) pc).first ∨
-      u = (hint (plan ir n getBlock edges) pc).second)
-    (hnn : u.nullable = false)
-    (hem : EmittedAt st.cb (restoreWindow st g u spill miss).cb buf off)
-    (hload : CodeBuf.LoadedX64 prof.feat s base buf)
-    (hrip : s.cpu.rip = base.add off)
-    (htf : s.cpu.rflags.tf = false) :
-    ExecSteps prof (restoreWindowSteps u spill) s (fun s' =>
-      RestorePost g u spill s s' ∧
-      s'.cpu.rip = base.add (off + ((restoreWindow st g u spill miss).cb.bytes.size - st.cb.bytes.size)) ∧
-      CodeBuf.LoadedX64 prof.feat s' base buf ∧
-      s'.cpu.rflags.tf = false ∧ s'.proc = s.proc ∧ s'.cpu.pkru = s.cpu.pkru) :=
-  x64_restoreWindow_sound prof base st g u spill miss buf off s
-    (by
-      rcases hu with rfl | rfl
-      · exact u8_lt16_of_win (plan_hintWf ir n getBlock edges pc).first
-      · exact u8_lt16_of_win (plan_hintWf ir n getBlock edges pc).second)
-    hnn hem hload hrip htf
-
 end Emitted
 
 #trjitt_verify_axioms plan_saveWindows_sound
 #trjitt_verify_axioms plan_afterSaveWindows_spec
-#trjitt_verify_axioms plan_restoreWindow_sound
 
 /-! ## 9. A real instance of the chaining hypothesis -/
 
@@ -1626,8 +1605,7 @@ theorem setUse_marked {p : Plan} {e : Event} {bit : UInt16} (pc : Nat) (second :
 /-- **The certificate `request` issues on a hit.** When `request` finds a live window `w`
     covering the guard `g` at `pc`:
     * `w` comes from another slot, covers `g`, and at most 32 events lie between;
-    * the consumer hint at `pc` names `w`'s slot, the exact offset difference, and is nullable
-      exactly when `w.event` is not the current event count;
+    * the consumer hint at `pc` names `w`'s slot and the exact offset difference;
     * the producer hint at `w.pc` commits `w`'s slot in `save0`/`save1` by window register;
     * every event recorded since `w` was allocated is marked with `w`'s slot bit. -/
 theorem request_certificate (s : State) (pc : Nat) (g : WindowGuardPlan) (second : Bool)
@@ -1636,7 +1614,7 @@ theorem request_certificate (s : State) (pc : Nat) (g : WindowGuardPlan) (second
     w ∈ s.wins ∧ w.pc ≠ pc ∧ covers w.g g = true ∧ s.events.size - w.event ≤ 32 ∧
     (if second then (hint (request s pc g second).hints pc).second
       else (hint (request s pc g second).hints pc).first) =
-        ⟨w.xmm, g.minOff - w.g.minOff, w.event != s.events.size⟩ ∧
+        ⟨w.xmm, g.minOff - w.g.minOff⟩ ∧
     (if w.g.winSlot == 0 then (hint (request s pc g second).hints w.pc).save0
       else (hint (request s pc g second).hints w.pc).save1) = w.xmm ∧
     ∀ i, w.event ≤ i → i < s.events.size → s.events[i]!.pc < s.hints.size →

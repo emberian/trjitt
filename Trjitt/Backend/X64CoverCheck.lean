@@ -595,14 +595,14 @@ theorem simpleB_sound {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {q : N
 
 theorem servesB_sound {cs : List Cert} {u : X64Xmm.Use} {g : WindowGuardPlan} (h : servesB cs u g = true) : Serves cs u g := by
   unfold servesB at h
-  rw [Bool.and_eq_true, List.any_eq_true] at h
-  obtain ⟨h1, c, hc, h2⟩ := h
+  rw [List.any_eq_true] at h
+  obtain ⟨c, hc, h2⟩ := h
   cases c with
   | slot => cases h2
   | win x base mo span wr =>
     simp only [Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h2
     obtain ⟨rfl, rfl, h3, h4, h5, h6⟩ := h2
-    exact ⟨h1, mo, span, wr, hc, fun hw => h3.resolve_left (by rw [hw]; decide), (g.minOff.toInt - mo.toInt).toNat, by omega, by omega, h6⟩
+    exact ⟨mo, span, wr, hc, fun hw => h3.resolve_left (by rw [hw]; decide), (g.minOff.toInt - mo.toInt).toNat, by omega, by omega, h6⟩
 
 theorem saveB_sound {x ws : UInt8} {gs : List WindowGuardPlan} (h : saveB x ws gs = true) :
     x = 0 ∨ (7 ≤ x.toNat ∧ x.toNat < 16) ∧ ∃ g ∈ gs, g.winSlot = ws := by

@@ -587,8 +587,6 @@ theorem emitSl_guarded {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option Wind
       (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl)) (sl.endPc.toNat - guardStop ir plan i g1 sl + 1)
       (guardOut ir plan i s sl g0 g1).toEmitTasks (guardOut ir plan i s sl g0 g1).cb := by
   have hsl := h.slot g0 List.mem_cons_self
-  have hnull : ((hintAt ir plan sl.startPc.toNat).first.xmm != 0 && !(hintAt ir plan sl.startPc.toNat).first.nullable) = false := by
-    rcases h.first with h | ⟨h, -⟩ <;> rw [h] <;> simp
   have hfits := h.notFit
   have hhead := h.head
   rw [emitSl_eq ir plan i, h.kind]
@@ -639,8 +637,8 @@ theorem emitSl_guarded {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option Wind
     rw [es, e1]
     unfold emitX64Slice
     dsimp only
-    simp only [hintAt, loneHead] at hsgl hfit hnull ⊢
-    rw [← hsgl, hfit, hnull]
+    simp only [hintAt, loneHead] at hsgl hfit ⊢
+    rw [← hsgl, hfit]
     simp only [Bool.false_eq_true, ↓reduceIte]
     rw [← est, hn]
     cases single with

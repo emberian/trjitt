@@ -224,7 +224,7 @@ def madeAt (xmm : X64Xmm.Plan) (pc : Nat) : IrOpView → Option Cert
 
 
 /-- Whether slice `[s, e)` starts with its only window access. -/
-abbrev loneHead : PackedIrProg → Nat → Nat → Bool := singletonHead
+abbrev loneHead : PackedIrProg → Nat → Nat → Bool := X64Xmm.singletonHead
 
 /-- The register a slice copies the pointer of guard `g` to, or 0. -/
 def saveOf (h : X64Xmm.Hint) (g : WindowGuardPlan) : UInt8 := if g.winSlot == 0 then h.save0 else h.save1

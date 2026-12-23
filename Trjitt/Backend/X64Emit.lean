@@ -1314,24 +1314,6 @@ def emitCoveredEdge (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
       let b := emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cu)
       emitJmpRelaxFixup (emitJccRelaxFixup b .l ooc) body
 
-/-- A single window operation at the head needs no spill or replay
-    of independent trailing instructions. Fail closed for macros, whose
-    operands can describe more than one access. -/
-private def plainSuffix (ir : PackedIrProg) : Nat → Nat → Bool
-  | _, 0 => true
-  | pc, n+1 =>
-    match ir.getSlot pc with
-    | .nop .. | .alu64Reg .. | .alu64Imm .. | .alu32Reg .. | .alu32Imm ..
-    | .endian .. | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastFrameStoreImm .. =>
-      plainSuffix ir (pc+1) n
-    | _ => false
-
-def singletonHead (ir : PackedIrProg) (start stop : Nat) : Bool :=
-  start+1 < stop && match ir.getSlot start with
-    | .fastWinLoad .. | .fastWinStoreReg .. | .fastWinStoreImm .. =>
-      plainSuffix ir (start+1) (stop-start-1)
-    | _ => false
-
 /-- A singleton owns both scratch registers. EDX carries the address
     (full RDX), ECX the packed fault PC and CU refund. On a miss the
     return address itself occupies the saved qword expected by translate.
@@ -1383,7 +1365,7 @@ def restoreWindow (st : EmitState) (g : WindowGuardPlan) (u : X64Xmm.Use)
   st.withCb fun b =>
     let w := winHostReg g.winSlot
     let b := emitMovqGprFromXmm b w u.xmm
-    let b := if u.nullable then emitJccRelaxFixup (emitTest64rr b w w) .e miss else b
+    let b := emitJccRelaxFixup (emitTest64rr b w w) .e miss
     let b := if u.delta == 0 then b else emitLea64Disp b w w u.delta
     if spill then emitMovqXmmFromGpr b (winSpillXmm g.winSlot) w else b
 
@@ -1421,7 +1403,7 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
   | .plain =>
     emitX64SliceBody ir plan st sPc ePc bMax cuBef false false false xmm
   | .guarded1 g0 =>
-    let single := route.isNone && body.isNone && h.repair.isEmpty && singletonHead ir sPc ePc
+    let single := route.isNone && body.isNone && h.repair.isEmpty && X64Xmm.singletonHead ir sPc ePc
     let refund := bMax - (cuBef + 1)
     if h.first.xmm == 0 && route.isNone && body.isNone && (single || sPc+1 == ePc) &&
         X64Xmm.singletonHeadFits ir blk sl g0 then
@@ -1436,10 +1418,6 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     let needSpill0 := (!single && g0.clobbersHostReg) || (if g0.winSlot == 0 then sc0 else sc1)
     let w0Spill := if g0.winSlot == 0 then needSpill0 else false
     let w1Spill := if g0.winSlot == 1 then needSpill0 else false
-    if h.first.xmm != 0 && !h.first.nullable then
-      let st := restoreWindow st g0 h.first needSpill0 0
-      emitX64SliceBody ir plan st sPc ePc bMax cuBef w0Spill w1Spill false xmm
-    else
     let (st, deoptTgt) := st.allocTarget
     let (st, rejoinTgt) := st.allocTarget
     let (st, external) := if h.first.xmm == 0 then firstProbe st g0 needSpill0 deoptTgt

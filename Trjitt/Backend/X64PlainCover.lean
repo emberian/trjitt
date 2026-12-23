@@ -162,18 +162,17 @@ theorem xmm_plain (ir : PackedIrProg) (n : Nat) (get : Nat → MachBlock) (edges
     intro b hb s
     rw [block_eq]
     refine foldl_preserve (sliceStep ir b) (fun x => x.1.hints = s.hints) _ (fun x si _ hx => ?_) _ rfl
-    have hr := scanFuel_inv (scanStop (sliceOf b si).endPc.toNat) (scanStep ir b si) (fun y => y.1.hints = s.hints)
+    have hr := fun frames => scanFuel_inv (scanStop (sliceOf b si).endPc.toNat) (scanStep ir b si) (fun y => y.1.hints = s.hints)
       (fun y hy _ => by
         rcases scanStep_state ir b si y with e | ⟨d, off, _, e, -⟩
         · rw [e]; exact hy
         · exact absurd e (hop _ _ _ _)) ((sliceOf b si).endPc.toNat - (sliceOf b si).startPc.toNat)
-      (sliceHead ir b (sliceOf b si) x.1, x.2.1, x.2.2, 0, (sliceOf b si).startPc.toNat)
+      (sliceHead ir b (sliceOf b si) x.1, frames, x.2.2, 0, (sliceOf b si).startPc.toNat)
       (by rw [sliceHead_plain _ _ _ _ (sliceOf_plain hb si)]; exact hx)
     unfold sliceStep
     dsimp only
-    split
-    · exact hr
-    · exact hr
+    repeat' split
+    all_goals exact hr _
   rw [plan_eq]
   have key := foldl_preserve (planStep ir n get edges)
     (fun x => (∀ k, X64Xmm.hint x.1.hints k = {}) ∧ ∀ k : Nat, (((x.2.2.getD default).slices[k]!).kind = .plain)) (List.range' 0 n)

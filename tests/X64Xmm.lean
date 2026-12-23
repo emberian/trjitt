@@ -72,12 +72,11 @@ private def checkPlan : IO Unit := do
   let p := hints #[load 1, load 2, load 3, load 4, load 5, load 6,
                    load 1, load 2, load 3, load 4, load 5, load 6]
   for i in [:6] do
-    unless p[i]!.save0 == i.toUInt8 + 7 && p[i+6]!.first.xmm == p[i]!.save0 &&
-        !p[i+6]!.first.nullable do throw <| IO.userError "window reuse"
+    unless p[i]!.save0 == i.toUInt8 + 7 && p[i+6]!.first.xmm == p[i]!.save0 do throw <| IO.userError "window reuse"
   checkHot #[load 1, load 2, load 1, .exit]
     #[(X64CodeBuf.emitMovqXmmFromGpr {} 7 rdx).bytes, (X64CodeBuf.emitMovqGprFromXmm {} rdx 7).bytes]
   let cross := hints #[load 1, load 2, .jcc64Imm .eq 2 2 0, load 1] 3
-  unless cross[3]!.incoming != 0 && cross[3]!.first.nullable do
+  unless cross[3]!.incoming != 0 && cross[3]!.first.xmm != 0 do
     throw <| IO.userError "unguarded public entry"
   let a := guardFor 1 (-16) 32
   unless X64Xmm.covers a (guardFor 1 8) && !X64Xmm.covers a (guardFor 1 9) &&

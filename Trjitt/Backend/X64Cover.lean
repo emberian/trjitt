@@ -199,7 +199,7 @@ def simpleB (ir : PackedIrProg) (fast : Bool) (F : Nat) (xmm : X64Xmm.Plan) (K :
 
 /-- `Serves`. -/
 def servesB (cs : List Cert) (u : X64Xmm.Use) (g : WindowGuardPlan) : Bool :=
-  u.nullable && cs.any fun c => match c with
+  cs.any fun c => match c with
     | .win x base mo span wr => x == u.xmm && (base == g.baseReg && ((!g.writable || wr) && (decide (mo.toInt ≤ g.minOff.toInt) &&
         (decide (u.delta.toInt = g.minOff.toInt - mo.toInt) && decide ((g.minOff.toInt - mo.toInt).toNat + g.span.toNat ≤ span.toNat)))))
     | .slot .. => false

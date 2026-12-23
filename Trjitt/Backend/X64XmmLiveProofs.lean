@@ -411,11 +411,11 @@ def useAt (p : Plan) (pc : Nat) (second : Bool) : Use :=
     * the producer hint commits the register `u.xmm` (one of `XMM7`..`XMM12`) in the save slot of
       `g0`'s window register;
     * only operations that keep a certificate for `g0` lie between `pc0` and `pc`;
-    * the events `e0 .. e1` were recorded between the two, `u` is nullable exactly when there is
-      one, and every one of them is marked with the register's bit. -/
+    * the events `e0 .. e1` were recorded between the two, and every one of them is marked with the
+      register's bit. -/
 def UseCert (ir : PackedIrProg) (s : State) (pc : Nat) (g : WindowGuardPlan) (u : Use) : Prop :=
   ∃ pc0 g0 e0 e1, covers g0 g = true ∧ u.delta = g.minOff - g0.minOff ∧
-    u.nullable = (e0 != e1) ∧ (7 ≤ u.xmm ∧ u.xmm ≤ 12) ∧ (g0.winSlot ≤ 1 ∧ g0.baseReg ≤ 10) ∧
+    (7 ≤ u.xmm ∧ u.xmm ≤ 12) ∧ (g0.winSlot ≤ 1 ∧ g0.baseReg ≤ 10) ∧
     (if g0.winSlot == 0 then (hint s.hints pc0).save0 else (hint s.hints pc0).save1) = u.xmm ∧
     pc0 < pc ∧ WinPath ir g0 pc0 pc ∧ e0 ≤ e1 ∧ e1 ≤ s.events.size ∧ e1 - e0 ≤ 32 ∧
     ∀ i, e0 ≤ i → i < e1 → s.events[i]!.pc < s.hints.size →
@@ -423,12 +423,12 @@ def UseCert (ir : PackedIrProg) (s : State) (pc : Nat) (g : WindowGuardPlan) (u 
 
 theorem UseCert.grow {ir : PackedIrProg} {s s' : State} {pc : Nat} {g : WindowGuardPlan} {u : Use}
     (h : UseCert ir s pc g u) (hg : Grow s s') : UseCert ir s' pc g u := by
-  obtain ⟨pc0, g0, e0, e1, hcov, hd, hn, hx, hg0, hsave, hlt, hpath, he, he1, h32, hm⟩ := h
+  obtain ⟨pc0, g0, e0, e1, hcov, hd, hx, hg0, hsave, hlt, hpath, he, he1, h32, hm⟩ := h
   have hne : u.xmm ≠ 0 := by
     intro h0
     rw [h0] at hx
     exact absurd hx.1 (by decide)
-  refine ⟨pc0, g0, e0, e1, hcov, hd, hn, hx, hg0, ?_, hlt, hpath, he,
+  refine ⟨pc0, g0, e0, e1, hcov, hd, hx, hg0, ?_, hlt, hpath, he,
     Nat.le_trans he1 hg.ev_size, h32, ?_⟩
   · by_cases hc : (g0.winSlot == 0) = true
     · rw [ite_pos' hc] at hsave
@@ -516,8 +516,8 @@ theorem request_live {ir : PackedIrProg} {s : State} (pc : Nat) (h : Live ir (pc
       · exact (requestHit_uses s pc g true w pc).2.1 rfl
     · unfold UseCert
       rw [show useAt (request s pc g second).hints pc second =
-        (⟨w.xmm, g.minOff - w.g.minOff, w.event != s.events.size⟩ : Use) from huse]
-      exact ⟨w.pc, w.g, w.event, s.events.size, hcov, rfl, rfl, h.xmm w hwm, h.guard w hwm, hsave,
+        (⟨w.xmm, g.minOff - w.g.minOff⟩ : Use) from huse]
+      exact ⟨w.pc, w.g, w.event, s.events.size, hcov, rfl, h.xmm w hwm, h.guard w hwm, hsave,
         hwlt, h.path w hwm, h.event w hwm, by rw [hev']; exact Nat.le_refl _, hev,
         fun i h1 h2 h3 => by
           rw [hev'] at h3 ⊢
@@ -856,8 +856,7 @@ theorem sliceStep_live {ir : PackedIrProg} (blk : MachBlock) (si : Nat)
         r.2.2.2.1 &&& IrOpView.regBit w.g.baseReg = 0 → WinPath ir w.g w.pc r.2.2.2.2 := by
     rw [← hr]
     exact scan_live ir blk si _ _
-      (sliceHead ir blk (sliceOf blk si) x.1, x.2.1, x.2.2, 0, (sliceOf blk si).startPc.toNat)
-      (fun w hw _ => hL.path w hw)
+      _ (fun w hw _ => hL.path w hw)
   have hpc : r.2.2.2.2 = (sliceOf blk si).endPc.toNat := by
     rw [← hr]
     exact scanFuel_pc ir blk si _ _ _ hal (Nat.le_refl _)
@@ -1453,7 +1452,8 @@ theorem sliceStep_frames {ir : PackedIrProg} (blk : MachBlock) (hc : SlicesChain
     obtain ⟨hA, hF, hO, hfr⟩ := h
     have hq : ∀ k, (hint (sliceHead ir blk (sliceOf blk si) x.1).hints k).frame =
         (hint x.1.hints k).frame := fun k => sliceHead_frame ir blk _ x.1 k
-    exact ⟨hA.congr hq, hF, ⟨fun f hf => ⟨(hO.1 f hf).1, by rw [hq]; exact (hO.1 f hf).2⟩, hO.2⟩,
+    exact ⟨hA.congr hq, fun f hf => hF f (mem_kept hf),
+      ⟨fun f hf => ⟨(hO.1 f (mem_kept hf)).1, by rw [hq]; exact (hO.1 f (mem_kept hf)).2⟩, fun f hf f' hf' => hO.2 f (mem_kept hf) f' (mem_kept hf')⟩,
       fun k hk => by rw [hq]; exact hfr k hk⟩
   have hpc : r.2.2.2.2 = (sliceOf blk si).endPc.toNat := by
     rw [← hr]

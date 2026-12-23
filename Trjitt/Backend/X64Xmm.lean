@@ -10,7 +10,6 @@ open Trjitt.Ir Trjitt.Sbpf
 structure Use where
   xmm : UInt8 := 0
   delta : Int32 := 0
-  nullable : Bool := false
   deriving Inhabited
 
 structure Frame where
@@ -82,7 +81,7 @@ def request (s : State) (pc : Nat) (g : WindowGuardPlan) (second : Bool) : State
       let h := p[e.pc]!
       p := p.set! e.pc (if e.publicEntry then { h with incoming := h.incoming ||| mask }
                          else { h with invalidate := h.invalidate ||| mask })
-    let use : Use := ⟨w.xmm, g.minOff - w.g.minOff, w.event != events.size⟩
+    let use : Use := ⟨w.xmm, g.minOff - w.g.minOff⟩
     let h := p[pc]!
     p := p.set! pc (if second then { h with second := use } else { h with first := use })
     return ⟨p, wins, events, cursor⟩
@@ -122,6 +121,32 @@ def singletonHeadFits (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (g 
     g.baseReg == base && g.minOff == Int32.ofInt off.toInt
   | _ => false
 
+/-- A single window operation at the head needs no spill or replay
+    of independent trailing instructions. Fail closed for macros, whose
+    operands can describe more than one access. -/
+private def plainSuffix (ir : PackedIrProg) : Nat → Nat → Bool
+  | _, 0 => true
+  | pc, n+1 =>
+    match ir.getSlot pc with
+    | .nop .. | .alu64Reg .. | .alu64Imm .. | .alu32Reg .. | .alu32Imm ..
+    | .endian .. | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastFrameStoreImm .. =>
+      plainSuffix ir (pc+1) n
+    | _ => false
+
+def singletonHead (ir : PackedIrProg) (start stop : Nat) : Bool :=
+  start+1 < stop && match ir.getSlot start with
+    | .fastWinLoad .. | .fastWinStoreReg .. | .fastWinStoreImm .. =>
+      plainSuffix ir (start+1) (stop-start-1)
+    | _ => false
+
+/-- A check that serves one access in front of a plain rest replays that access alone. The replay is not known to keep a copy of a frame
+    slot, so the rest may not count on one from in front of the check. -/
+def dropsFrames (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (s : State) : Bool :=
+  match sl.kind with
+  | .guarded1 g => singletonHead ir sl.startPc.toNat sl.endPc.toNat &&
+      !(s.hints[sl.startPc.toNat]!.first.xmm == 0 && singletonHeadFits ir blk sl g)
+  | _ => false
+
 def block (ir : PackedIrProg) (blk : MachBlock) (s : State) : State := Id.run do
   let mut s := s
   let mut frames : List Frame := []
@@ -143,13 +168,12 @@ def block (ir : PackedIrProg) (blk : MachBlock) (s : State) : State := Id.run do
       s := request s start g false
       if g.writable && s.hints[start]!.first.xmm == 0 then
         s := { s with wins := s.wins.filter (·.pc == start) }
-      let use := s.hints[start]!.first
-      replay := if use.xmm != 0 then use.nullable
-                else sl.endPc != sl.startPc + 1 || !singletonHeadFits ir blk sl g
+      replay := s.hints[start]!.first.xmm != 0 || (sl.endPc != sl.startPc + 1 || !singletonHeadFits ir blk sl g)
     | .guarded2 a b =>
       s := request (request s start a false) start b true
       replay := true
     if replay then s := { s with events := s.events.push ⟨start, false⟩ }
+    if dropsFrames ir blk sl s then frames := []
     let mut defs : UInt16 := 0
     let mut pc := start
     for _ in [start:sl.endPc.toNat] do
@@ -238,13 +262,12 @@ private def blockFast (ir : PackedIrProg) (blk : MachBlock) (s : State) : State 
       s := request s start g false
       if g.writable && s.hints[start]!.first.xmm == 0 then
         s := { s with wins := s.wins.filter (·.pc == start) }
-      let use := s.hints[start]!.first
-      replay := if use.xmm != 0 then use.nullable
-                else sl.endPc != sl.startPc + 1 || !singletonHeadFits ir blk sl g
+      replay := s.hints[start]!.first.xmm != 0 || (sl.endPc != sl.startPc + 1 || !singletonHeadFits ir blk sl g)
     | .guarded2 a b =>
       s := request (request s start a false) start b true
       replay := true
     if replay then s := { s with events := s.events.push ⟨start, false⟩ }
+    if dropsFrames ir blk sl s then frames := []
     let (s', frames', fx', defs) :=
       scanSlots ir blk si sl.endPc.toNat (sl.endPc.toNat - start) start 0 frames fx s
     s := s'

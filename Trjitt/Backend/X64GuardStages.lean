@@ -125,7 +125,7 @@ theorem restore_live (X : Setting arch a ir plan fast H) {x : EmitState} {g : Wi
       xmmLo mt.1 (mirror (1 - g.winSlot)) = xmmLo ms.1 (mirror (1 - g.winSlot)) ∧
       ((Inside arch a ir plan vmE HL st n (offAt ir plan (restoreWindow x g u (spillOf w0 w1 g) dt)) mt.1 ∧ Holds HL w0 w1 g st mt.1) ∨
         Inside arch a ir plan vmE HL st n (finalAt ir plan dt.toNat) mt.1) := by
-  obtain ⟨hn, mo, span, wr, hc, hwr, δ, e1, e2, e3⟩ := hS
+  obtain ⟨mo, span, wr, hc, hwr, δ, e1, e2, e3⟩ := hS
   obtain ⟨⟨r1, r2⟩, hv⟩ := hC _ hc
   obtain ⟨hI, hR, hA⟩ := hL
   have h := X.cov.fits
@@ -134,9 +134,9 @@ theorem restore_live (X : Setting arch a ir plan fast H) {x : EmitState} {g : Wi
   have hx : (⟨u.xmm.toNat, r2⟩ : Fin 16) = xreg u.xmm := xreg_of_lt r2
   obtain ⟨k, mt, s1, s2, s3, s4, s5, -, s6⟩ := sim_restoreWindow (a := arch) (cfg := ir.cfg) (offs := (compileX64CodeBuf ir plan).2)
     (tid := (mkFixedTargets ir.numSlots).pcTable) hslot r2 hI hR hw (wf_compiled h) h.bytes ext
-    (fun _ => ⟨hdt.lt, compiled_valid h _ hdt.lt, by rw [eimg]; exact hdt.inside⟩) (by rw [eimg]; exact hA) (fun hne => by
+    ⟨hdt.lt, compiled_valid h _ hdt.lt, by rw [eimg]; exact hdt.inside⟩ (by rw [eimg]; exact hA) (fun hne => by
       rw [hx] at hne ⊢
-      obtain ⟨hnw, hp⟩ := hv.resolve_left (hne hn)
+      obtain ⟨hnw, hp⟩ := hv.resolve_left hne
       -- the guard's window lies `δ` bytes into the certificate's
       have hsp := span.toNat_lt
       have hδ : (UInt64.ofNat δ).toNat = δ := by rw [UInt64.toNat_ofNat']; exact Nat.mod_eq_of_lt (by omega)
@@ -155,7 +155,7 @@ theorem restore_live (X : Setting arch a ir plan fast H) {x : EmitState} {g : Wi
   have hne : ∀ {y : Fin 16}, y = mirror (1 - g.winSlot) → y ≠ mirror g.winSlot := by
     rintro y rfl; rcases hslot with h | h <;> rw [h] <;> decide
   refine ⟨k, mt, s1, hold_past hC hslot s5, s4 _ (by rcases hslot with h | h <;> rw [h] <;> decide), s5 _ fun _ => hne rfl, ?_⟩
-  rcases s6 with ⟨q1, q2, q3⟩ | ⟨-, -, q1⟩
+  rcases s6 with ⟨q1, q2, q3⟩ | ⟨-, q1⟩
   · exact .inl ⟨⟨s2, s3, q1⟩, q2, q3⟩
   · exact .inr ⟨s2, s3, q1⟩
 

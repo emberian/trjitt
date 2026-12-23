@@ -52,7 +52,7 @@ def EntryCert (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Prop :=
 
 /-- **A guard served from a vector register**: one of the certificates `cs` covers it. -/
 def Serves (cs : List Cert) (u : X64Xmm.Use) (g : WindowGuardPlan) : Prop :=
-  u.nullable = true ∧ ∃ mo span wr, Cert.win u.xmm g.baseReg mo span wr ∈ cs ∧ (g.writable = true → wr = true) ∧
+  ∃ mo span wr, Cert.win u.xmm g.baseReg mo span wr ∈ cs ∧ (g.writable = true → wr = true) ∧
     ∃ δ : Nat, mo.toInt + δ = g.minOff.toInt ∧ u.delta.toInt = δ ∧ δ + g.span.toNat ≤ span.toNat
 
 end Trjitt.Backend.X64BlockRun

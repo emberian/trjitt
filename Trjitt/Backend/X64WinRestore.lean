@@ -7,7 +7,7 @@ import Trjitt.Backend.X64DriverWalk
 
 `sim_restoreWindow`: `restoreWindow` loads a window pointer an earlier slice saved, moves it by the
 distance between the two windows, and copies it to its mirror when the slice spills. If the register
-holds the pointer of the window, the window register does afterwards (`WinAt`); a nullable consumer whose
+holds the pointer of the window, the window register does afterwards (`WinAt`); a consumer whose
 register was cleared goes to the miss label.
 -/
 
@@ -31,7 +31,7 @@ def restoreBuf (b : CodeBuf) (g : WindowGuardPlan) (u : X64Xmm.Use) (spill : Boo
     CodeBuf :=
   let w := winHostReg g.winSlot
   let b := emitMovqGprFromXmm b w u.xmm
-  let b := if u.nullable then emitJccRelaxFixup (emitTest64rr b w w) .e miss else b
+  let b := emitJccRelaxFixup (emitTest64rr b w w) .e miss
   let b := if u.delta == 0 then b else emitLea64Disp b w w u.delta
   if spill then emitMovqXmmFromGpr b (winSpillXmm g.winSlot) w else b
 
@@ -76,11 +76,11 @@ theorem sim_restoreWindow {g : WindowGuardPlan} {u : X64Xmm.Use} {spill : Bool}
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hrel : X64Boundary ms.1 st n)
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
     (ext : X64Ext (restoreBuf b g u spill miss) cb)
-    (hid : u.nullable = true → miss.toNat < offs.size ∧ ValidX64TargetOff cb offs[miss.toNat]!.toNat ∧
+    (hid : miss.toNat < offs.size ∧ ValidX64TargetOff cb offs[miss.toNat]!.toNat ∧
       x64RemapOff cb offs offs[miss.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1)
-    (hptr : (u.nullable = true → xmmLo ms.1 ⟨u.xmm.toNat, hx⟩ ≠ 0) →
+    (hptr : xmmLo ms.1 ⟨u.xmm.toNat, hx⟩ ≠ 0 →
       (st.vm.getReg g.baseReg + sextInt64 g.minOff.toInt).toNat + g.span.toNat ≤ 2 ^ 64 ∧
       WinPtr HL st.vm.mem (st.vm.getReg g.baseReg + sextInt64 g.minOff.toInt).toNat g.span.toNat
         g.writable (xmmLo ms.1 ⟨u.xmm.toNat, hx⟩ + u.delta.toBitVec.signExtend 64)) :
@@ -94,7 +94,7 @@ theorem sim_restoreWindow {g : WindowGuardPlan} {u : X64Xmm.Use} {spill : Bool}
         WinAt HL st mt.1 (winHostReg g.winSlot) g.baseReg g.minOff.toInt g.span.toNat g.writable ∧
         (spill = true →
           mt.1.cpu.gpr.get (winHostReg g.winSlot) = xmmLo mt.1 (mirror g.winSlot))) ∨
-       (u.nullable = true ∧ xmmLo ms.1 ⟨u.xmm.toNat, hx⟩ = 0 ∧
+       (xmmLo ms.1 ⟨u.xmm.toNat, hx⟩ = 0 ∧
         X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
           (x64RemapOff cb offs offs[miss.toNat]!.toNat) mt.1)) := by
   have hwr : winHostReg g.winSlot = rdx ∨ winHostReg g.winSlot = rcx := by
@@ -108,11 +108,10 @@ theorem sim_restoreWindow {g : WindowGuardPlan} {u : X64Xmm.Use} {spill : Bool}
   generalize hxv : xmmLo ms.1 ⟨u.xmm.toNat, hx⟩ = xv at *
   -- the buffers
   generalize hc1 : emitMovqGprFromXmm b w u.xmm = c1 at ext ⊢
-  generalize hc2 : (if u.nullable = true then emitJccRelaxFixup (emitTest64rr c1 w w) .e miss else c1) =
-    c2 at ext ⊢
+  generalize hc2 : emitJccRelaxFixup (emitTest64rr c1 w w) .e miss = c2 at ext ⊢
   generalize hc3 : (if (u.delta == 0) = true then c2 else emitLea64Disp c2 w w u.delta) = c3 at ext ⊢
   have g1 : X64DriverWalk.Grew b c1 := by rw [← hc1]; infer_instance
-  have g2 : X64DriverWalk.Grew c1 c2 := by rw [← hc2]; split <;> infer_instance
+  have g2 : X64DriverWalk.Grew c1 c2 := by rw [← hc2]; infer_instance
   have g3 : X64DriverWalk.Grew c2 c3 := by rw [← hc3]; split <;> infer_instance
   have g4 : X64DriverWalk.Grew c3 (if spill = true then emitMovqXmmFromGpr c3 (winSpillXmm g.winSlot) w
       else c3) := by split <;> infer_instance
@@ -141,17 +140,11 @@ theorem sim_restoreWindow {g : WindowGuardPlan} {u : X64Xmm.Use} {spill : Bool}
       MemInv ver cfg a.profile.feat env HL L top st m2.1 ∧ X64Boundary m2.1 st n ∧
       m2.1.cpu.gpr = m1.1.cpu.gpr ∧ m2.1.cpu.vec = m1.1.cpu.vec ∧
       m2.1.proc.mm.mem = m1.1.proc.mm.mem ∧
-      (((u.nullable = true → xv ≠ 0) ∧ X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
+      ((xv ≠ 0 ∧ X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
           (x64RemapOff cb offs c2.bytes.size) m2.1) ∨
-        (u.nullable = true ∧ xv = 0 ∧ X64At a.profile.feat env.code.base
+        (xv = 0 ∧ X64At a.profile.feat env.code.base
           (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs offs[miss.toNat]!.toNat) m2.1)) := by
-    cases hn : u.nullable
-    · rw [hn] at hc2
-      have hc2' : c1 = c2 := hc2
-      exact ⟨0, m1, .zero _, I1, B1, rfl, rfl, rfl, Or.inl ⟨fun h => (by cases h), by rw [← hc2']; exact A1⟩⟩
-    · obtain ⟨hid1, hv, hin⟩ := hid hn
-      rw [hn] at hc2
-      simp only [↓reduceIte] at hc2
+    · obtain ⟨hid1, hv, hin⟩ := hid
       have gt : X64DriverWalk.Grew c1 (emitTest64rr c1 w w) := inferInstance
       have gj : X64DriverWalk.Grew (emitTest64rr c1 w w) c2 := by rw [← hc2]; infer_instance
       have lt := gt.le; have lj := gj.le
@@ -186,16 +179,16 @@ theorem sim_restoreWindow {g : WindowGuardPlan} {u : X64Xmm.Use} {spill : Bool}
       have hr := h2''.rip_eq
       by_cases hz : xv = 0
       · rw [show (xv == 0) = true from beq_iff_eq.mpr hz] at hr
-        exact Or.inr ⟨rfl, hz, hr, hl2⟩
+        exact Or.inr ⟨hz, hr, hl2⟩
       · rw [show (xv == 0) = false from beq_eq_false_iff_ne.mpr hz] at hr
-        exact Or.inl ⟨fun _ => hz, hr, hl2⟩
+        exact Or.inl ⟨hz, hr, hl2⟩
   obtain ⟨k2, m2, s2, I2, B2, R2, V2, M2, hres⟩ := test
   have hkeep2 : Keep [w] ms.1.cpu.gpr m2.1.cpu.gpr := fun r hr => by
     rw [R2, R1]; exact gprs_get_set_ne _ (fun e => hr (by simp [e])) _
   have hxm2 : ∀ y, xmmLo m2.1 y = xmmLo ms.1 y := fun y => by unfold xmmLo; rw [V2, V1]
-  rcases hres with ⟨hnz, A2⟩ | ⟨hn, hz, A2⟩
+  rcases hres with ⟨hnz, A2⟩ | ⟨hz, A2⟩
   rotate_left
-  · exact ⟨_, m2, s1.trans s2, I2, B2, hkeep2, fun y _ => hxm2 y, M2.trans M1, Or.inr ⟨hn, hz, A2⟩⟩
+  · exact ⟨_, m2, s1.trans s2, I2, B2, hkeep2, fun y _ => hxm2 y, M2.trans M1, Or.inr ⟨hz, A2⟩⟩
   obtain ⟨hnw, hW⟩ := hptr hnz
   -- the distance
   have move : ∃ (k : Nat) (m3 : X64Arch.MachineState), StepN a.machine k m2 m3 ∧

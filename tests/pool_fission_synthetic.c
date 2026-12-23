@@ -40,6 +40,7 @@ static void add_mem(Asm *a, uint8_t base, int16_t off, uint8_t src) { op(a, 0x79
 #define TRY_FIND 0x48504a38U
 #define CREATE 0x9377323cU
 #define SHA256 0x11f49d86U
+#define LOG 0x207559bdU
 
 /* accounts: user (signer), state (256 bytes, ours), pool (128 bytes, ours, shared). `hash`: also
  * keep a hash of the user's address, which no path can follow. */
@@ -241,6 +242,52 @@ static size_t scenario_orders(size_t n, int hash, uint32_t threads, uint32_t nat
     return bad;
 }
 
+/* A message of 13 bytes of the user's own account is logged: text, or bytes that `sol_log_` refuses. */
+static size_t scenario_text(size_t n, uint32_t threads, uint32_t native) {
+    static const uint64_t lens[2] = { 64ULL, 64ULL };
+    const Key prog = key_fill(0x61), pool = rnd_key(), payer = rnd_key();
+    TrjittSimSnapshot *snap = trjitt_sim_snapshot_new(1000U, 1150U);
+    const uint64_t own_va = acct_va(lens, 0U) + A_DATA, pool_va = acct_va(lens, 1U) + A_DATA;
+    Asm a;
+    memset(&a, 0, sizeof(a));
+    li(&a, 6, own_va); li(&a, 7, pool_va);
+    op(&a, 0x79, 9, 6, 0, 0); add_mem(&a, 7, 0, 9);
+    op(&a, 0xbf, 1, 6, 0, 0); op(&a, 0x07, 1, 0, 0, 11); op(&a, 0xb7, 2, 0, 0, 13); SYS(&a, LOG);
+    op(&a, 0xb7, 0, 0, 0, 0); op(&a, 0x95, 0, 0, 0, 0);
+    size_t len;
+    uint8_t *elf = build_v3_elf(a.b, a.n, &len);
+    assert(trjitt_sim_snapshot_add_program(snap, prog.b, elf, len, LEAN_SVM_MODE_QUICK) == 0);
+    uint8_t zero[64] = { 0 };
+    add_acct(snap, pool, prog, 5000000ULL, zero, sizeof(zero));
+    add_acct(snap, payer, SYSTEM_ID, 1000000000000ULL, NULL, 0U);
+    TTx *t = (TTx *)calloc(n, sizeof(TTx));
+    TrjittSimTx *txs = (TrjittSimTx *)calloc(n, sizeof(*txs));
+    for (size_t i = 0U; i < n; i++) {
+        const Key own = rnd_key();
+        uint8_t d[64] = { 0 };
+        wr64(d, rnd() % 1000000ULL);
+        for (uint32_t k = 11U; k < 24U; k++) d[k] = (uint8_t)(rnd() % 128ULL);
+        switch (odd(4U)) {
+            case 1U: d[11U + rnd() % 13ULL] |= 0x80U; break;                                    /* a stray byte */
+            case 2U: memcpy(d + 12, "\xE2\x82\xAC", 3U); break;                              /* a character of three bytes */
+            case 3U: d[23] = 0xC3U; break;                                                      /* one that is cut off */
+            case 4U: d[24] = 0xFFU; break;                                                      /* past the end: not looked at */
+            default: break;
+        }
+        add_acct(snap, own, prog, 3000000ULL, d, sizeof(d));
+        TIx *ix = (TIx *)calloc(1U, sizeof(TIx));
+        ix->prog = prog;
+        ix_acct(ix, own, KF_W); ix_acct(ix, pool, KF_W);
+        compile_tx(&t[i], payer, ix, 1U);
+        txs[i] = t[i].tx;
+    }
+    assert(trjitt_sim_snapshot_seal(snap) == 0);
+    const size_t bad = compare("bytes of an account logged", snap, txs, n, threads, native, 0U);
+    trjitt_sim_snapshot_free(snap);
+    free(t); free(txs); free(elf);
+    return bad;
+}
+
 /* The script program calls itself on the account whose address the data of the user's own account
  * `x` names: one of the user's two others, the shared one, the program, or none. */
 static size_t scenario_named(size_t n, int signer, uint32_t threads, uint32_t native) {
@@ -320,6 +367,7 @@ int main(int argc, char **argv) {
         const uint32_t threads = mode ? 3U : 1U, native = mode ? 2U : 0U;
         bad += scenario_orders(n, 0, threads, native);
         bad += scenario_orders(n / 4U, 1, threads, native);
+        bad += scenario_text(n, threads, native);
         bad += scenario_named(n, 0, threads, native);
         bad += scenario_named(n, 1, threads, native);
     }

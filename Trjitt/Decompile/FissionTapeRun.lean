@@ -137,10 +137,10 @@ theorem sysCall_keeps (k : UInt32) : Spec E (sysCall F τ k) fun τ' => Keeps τ
             obtain ⟨len, τ2⟩ := q'
             dsimp only
             split
-            · refine Spec.bind Spec.trivial fun _ _ => ?_
+            · refine Spec.bind Spec.trivial fun _ _ => Spec.guard fun _ => ?_
               split
               · exact Spec.guard fun _ => Spec.pure (((h.trans h').trans (charged_keeps _)).trans (put_keeps _ _))
-              · exact Spec.fail
+              · exact Spec.bind Spec.trivial fun _ _ => Spec.guard fun _ => Spec.pure (((h.trans h').trans (charged_keeps _)).trans (put_keeps _ _))
             · exact Spec.fail
           · split
             · unfold sysLogPubkey

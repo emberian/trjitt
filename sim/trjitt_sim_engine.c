@@ -2922,6 +2922,33 @@ static int sim_vm_check_readable(TrjittSimWorker *w, SimCallFrame *f, uint64_t v
     return 0;
 }
 
+/* Are the bytes UTF-8 (RFC 3629), as `sol_log_` demands? They are readable. */
+static int sim_vm_utf8(TrjittSimWorker *w, SimCallFrame *f, uint64_t va, size_t len) {
+    uint8_t  b[256];
+    uint32_t need = 0U;                 /* continuation bytes to come, */
+    uint8_t  lo = 0x80U, hi = 0xBFU;    /* and what the next may be */
+    for (size_t at = 0U; at < len;) {
+        const size_t n = (len - at < sizeof(b)) ? len - at : sizeof(b);
+        if (!sim_vm_read(w, f, va + at, b, n)) return 0;
+        for (size_t i = 0U; i < n; i++) {
+            const uint8_t c = b[i];
+            if (need) {
+                if (c < lo || c > hi) return 0;
+                need--; lo = 0x80U; hi = 0xBFU;
+            } else if (c >= 0x80U) {
+                if (c < 0xC2U || c > 0xF4U) return 0;
+                need = (c < 0xE0U) ? 1U : (c < 0xF0U) ? 2U : 3U;
+                if (c == 0xE0U) lo = 0xA0U;
+                else if (c == 0xEDU) hi = 0x9FU;
+                else if (c == 0xF0U) lo = 0x90U;
+                else if (c == 0xF4U) hi = 0x8FU;
+            }
+        }
+        at += n;
+    }
+    return need == 0U;
+}
+
 static int sim_vm_write(TrjittSimWorker *w, SimCallFrame *f,
                         const uint8_t *src, uint64_t va, size_t len,
                         int *out_regions_mutated) {
@@ -4179,6 +4206,7 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                 c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                 return 1;
             }
+            if (!sim_vm_utf8(w, f, msg_va, (size_t)len)) { c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT; return 1; }
             if (w->collect_logs) {
                 char msg[960];
                 size_t cp = (len < sizeof(msg) - 1U) ? (size_t)len : (sizeof(msg) - 1U);

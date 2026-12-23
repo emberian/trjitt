@@ -1139,14 +1139,29 @@ def constBytes : List Cell → Option (List UInt8)
   | .k b :: cs => (constBytes cs).map (b :: ·)
   | _ => none
 
-/-- `sol_log_` of bytes that are constants and valid UTF-8: nothing of it can be seen but its cost. -/
+/-- Every byte is below 128: known, or the guards say that no word of them has a high bit. -/
+def ascii (F : FEnv) : Nat → List Cell → TM Bool
+  | _, [] => pure true
+  | 0, _ => pure false
+  | n + 1, cs => do
+    let x ← word F (cs.take 8)
+    let y ← bin .and x (.k 0x8080808080808080)
+    let t ← table
+    if F.X.facts.decide t y = some false then ascii F n (cs.drop 8) else pure false
+
+/-- `sol_log_` of valid UTF-8, that is, of constants that are, or of ASCII: nothing of it can be seen
+but its cost. Other bytes make the call fail. -/
 def sysLog (F : FEnv) (τ : XSt) : TM XSt := do
   let (ptr, τ) ← pin F τ 1
   let (len, τ) ← pin F τ 2
   let some (r, o) := Sym.readRegion F.cx ptr len | fail "log fault"
   let cs ← ofExcept (readCells F τ (.flat r o) 0 len.toNat)
-  let some bytes := constBytes cs | fail "log of bytes that vary"
-  ensure (len ≠ 0 ∧ isValidUtf8Slice ⟨bytes.toArray⟩ 0 len.toNat = true) "log of invalid text"
+  ensure (len ≠ 0) "log of nothing"
+  match constBytes cs with
+  | some bytes => ensure (isValidUtf8Slice ⟨bytes.toArray⟩ 0 len.toNat = true) "log of invalid text"
+  | none =>
+    let b ← ascii F cs.length cs
+    ensure (b = true) "log of bytes that may be no text"
   return (τ.charged (Sym.logCost len).toNat).put 0 (.k 0)
 
 /-- `sol_log_pubkey` of 32 bytes that can be read. -/

@@ -158,6 +158,84 @@ theorem constBytes_spec : ∀ (cs : List Cell) (bs : List UInt8), constBytes cs 
 
 theorem logCost_eq (len : UInt64) : (if len ≥ 100 then len else 100) = Sym.logCost len := rfl
 
+/-- Cells that say `A k, A (k + 1), …`. -/
+def Says (E : World) (F : FEnv) (A : Nat → UInt8) (k : Nat) (cs : List Cell) : Prop :=
+  ∀ i, (h : i < cs.length) → cs[i].Good E F.X.wins (A (k + i))
+
+theorem Says.take {A : Nat → UInt8} {k : Nat} {cs : List Cell} (h : Says E F A k cs) (n : Nat) : Says E F A k (cs.take n) := fun i hi => by
+  simp only [List.length_take] at hi
+  rw [List.getElem_take]
+  exact h i (by omega)
+
+theorem Says.drop {A : Nat → UInt8} {k : Nat} {cs : List Cell} (h : Says E F A k cs) (n : Nat) : Says E F A (k + n) (cs.drop n) := fun i hi => by
+  simp only [List.length_drop] at hi
+  rw [List.getElem_drop, Nat.add_assoc]
+  exact h (n + i) (by omega)
+
+theorem Says.word (hX : XOk E F.X δ) {A : Nat → UInt8} {k : Nat} {cs : List Cell} (h : Says E F A k cs) (hn : cs.length ≤ 8) :
+    Spec E (word F cs) fun r => WordIs (r.val E) (fun i => A (k + i)) cs.length :=
+  word_spec hX.wins hn fun i hi => by rw [Nat.zero_add]; exact h i hi
+
+theorem utf8_ascii_go (buf : ByteArray) : ∀ n i, (∀ j, j < n → buf.get! (i + j) ≤ 0x7F) → isValidUtf8Slice.go buf n i = true := by
+  intro n
+  induction n with
+  | zero => intro i _; rw [isValidUtf8Slice.go.eq_def]
+  | succ n ih =>
+    intro i h
+    have h0 : buf.get! i ≤ 0x7F := h 0 (by omega)
+    rw [isValidUtf8Slice.go.eq_def]
+    simp only [h0, if_true]
+    exact ih (i + 1) fun j hj => by rw [show i + 1 + j = i + (j + 1) by omega]; exact h (j + 1) (by omega)
+
+theorem byte_ascii (b : UInt8) (h : b &&& 0x80 = 0) : b ≤ 0x7F := by
+  have : ∀ x : Fin 256, (UInt8.ofNat x.val) &&& 0x80 = 0 → UInt8.ofNat x.val ≤ 0x7F := by decide +kernel
+  have e : UInt8.ofNat b.toNat = b := by simp
+  have := this ⟨b.toNat, b.toNat_lt⟩
+  simp only [e] at this
+  exact this h
+
+theorem ascii_spec (hX : XOk E F.X δ) {A : Nat → UInt8} : ∀ (n k : Nat) (cs : List Cell), Says E F A k cs →
+    Spec E (ascii F n cs) fun b => b = true → ∀ i, i < cs.length → A (k + i) ≤ 0x7F := by
+  intro n
+  induction n with
+  | zero =>
+    intro k cs _
+    cases cs with
+    | nil => exact Spec.pure fun _ i hi => absurd hi (by simp)
+    | cons c l => exact Spec.pure fun h => by cases h
+  | succ n ih =>
+    intro k cs h
+    cases cs with
+    | nil => exact Spec.pure fun _ i hi => absurd hi (by simp)
+    | cons c l =>
+      generalize hC : c :: l = cs at *
+      have e : ascii F (n + 1) cs = (do
+          let x ← word F (cs.take 8)
+          let y ← bin .and x (.k 0x8080808080808080)
+          let t ← table
+          if F.X.facts.decide t y = some false then ascii F n (cs.drop 8) else pure false) := by subst hC; rfl
+      rw [e]
+      have hl : (cs.take 8).length = min 8 cs.length := List.length_take
+      refine Spec.bind ((h.take 8).word hX (by omega)) fun x hx => Spec.bind (bin_spec _ _ _) fun y hy => Spec.bind Spec.table fun t ok => ?_
+      split
+      · rename_i hd
+        have hz := Facts.decide_sound hX.facts ok hd
+        have hy0 : x.val E &&& 0x8080808080808080 = 0 := by
+          have : y.val E = 0 := by simpa using hz
+          rw [hy] at this
+          exact this
+        refine (ih (k + 8) _ (h.drop 8)).mono fun b hb ht i hi => ?_
+        by_cases g : i < 8
+        · have h1 := byteOf_and (x.val E) 0x8080808080808080 g
+          rw [hy0, byteOf_zero, hx i g, if_pos (by omega)] at h1
+          have h2 : byteOf 0x8080808080808080 i = 0x80 := by
+            rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7) with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+          rw [h2] at h1
+          exact byte_ascii _ h1.symm
+        · have := hb ht (i - 8) (by simp only [List.length_drop]; omega)
+          rwa [show k + 8 + (i - 8) = k + i by omega] at this
+      · exact Spec.pure fun h => by cases h
+
 theorem sysLog_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s)
     (hi : At F s (.callSyscall SYS_SOL_LOG)) :
     Spec E (sysLog F τ) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
@@ -173,42 +251,48 @@ theorem sysLog_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h 
   obtain ⟨ρ, σ, hG⟩ := h.shape.rel hF h.nregs
   split
   · rename_i r o hreg
-    refine Spec.bind (Spec.except (P := fun cs => readCells F τ2 (.flat r o) 0 len.toNat = .ok cs) fun cs hcs => hcs) fun cs hcs => ?_
+    refine Spec.bind (Spec.except (P := fun cs => readCells F τ2 (.flat r o) 0 len.toNat = .ok cs) fun cs hcs => hcs) fun cs hcs => Spec.guard fun hz => ?_
+    obtain ⟨hres, hfit⟩ := Sym.resolve_dispatch hG hreg hz
+    rw [cfg_eq hF] at hres
+    rw [shape_size hF] at hfit
+    obtain ⟨Mc, m⟩ := h2.mem
+    obtain ⟨g1, g2⟩ := readCells_sound (len := len.toNat) (wr := false) hX m h2.shape.roBytes (show PlaceAt F E len.toNat false r o (.flat r o) from ⟨rfl, rfl⟩) hfit _ 0 cs (by omega) hcs
+    have fin : isValidUtf8Slice (rgnData s.mem r) o len.toNat = true →
+        Spec E (pure ((τ2.charged (Sym.logCost len).toNat).put 0 (.k 0)) : TM XSt) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := fun hvalid =>
+      Spec.pure fun hch => by
+        rw [charge_sys (same_refl _)] at hch
+        obtain ⟨hpos, hroom, hclean⟩ := room h2 hch
+        obtain ⟨sv, cr, hok, -⟩ := hS.ok
+        have e1 : (Contract.args s).getReg 1 = ptr := hr1
+        have e2 : (Contract.args s).getReg 2 = len := hr2
+        have hcost : (Contract.logCost (Contract.args s)).toNat = (Sym.logCost len).toNat := by
+          simp only [Contract.logCost, e2, logCost_eq]
+        obtain ⟨t', hcall, heq, hcu, -⟩ := hok.log (by decide) (Contract.args s) hclean (by rw [hcost]; exact hroom)
+          ⟨_, _, by rw [e1, e2]; exact hres, by rw [e2]; exact hvalid⟩
+        rw [hcost] at hcu
+        refine Goes.call hi hpos hcall ?_ (by rw [charge_sys (same_refl _)]; omega)
+        have hmem : t'.mem = s.mem := by rw [heq]; rfl
+        exact sys_sim h2 (by omega) (by rw [hmem]; exact heq) hcu (by rw [hmem]; exact h.shape) (same_refl _)
+          (by rw [hmem]; exact memRel_charged h2)
     split
     · rename_i bytes hbytes
-      refine Spec.guard fun hc => Spec.pure fun hch => ?_
-      obtain ⟨hz, hval⟩ := hc
-      rw [charge_sys (same_refl _)] at hch
-      obtain ⟨hpos, hroom, hclean⟩ := room h2 hch
-      obtain ⟨hres, hfit⟩ := Sym.resolve_dispatch hG hreg hz
-      rw [cfg_eq hF] at hres
-      rw [shape_size hF] at hfit
-      obtain ⟨Mc, m⟩ := h2.mem
-      obtain ⟨g1, g2⟩ := readCells_sound (len := len.toNat) (wr := false) hX m h2.shape.roBytes (show PlaceAt F E len.toNat false r o (.flat r o) from ⟨rfl, rfl⟩) hfit _ 0 cs (by omega) hcs
+      refine Spec.guard fun hval => fin ?_
       obtain ⟨b1, b2⟩ := constBytes_spec cs bytes hbytes
-      have hvalid : isValidUtf8Slice (rgnData s.mem r) o len.toNat = true := by
-        rw [Sym.utf8_congr (buf' := ⟨bytes.toArray⟩) (off' := 0) (fun i hi => ?_)]
-        · exact hval
-        · have hi' : i < cs.length := by omega
-          have := (g2 i hi').1
-          rw [b2 i hi'] at this
-          simp only [Cell.Is, bytesOf, Nat.zero_add] at this ⊢
-          rw [this]
-          simp only [ByteArray.get!, List.getD_eq_getElem?_getD, Nat.zero_add, List.getElem!_toArray, List.getElem!_eq_getElem?_getD]
-          rfl
-      obtain ⟨sv, cr, hok, -⟩ := hS.ok
-      have e1 : (Contract.args s).getReg 1 = ptr := hr1
-      have e2 : (Contract.args s).getReg 2 = len := hr2
-      have hcost : (Contract.logCost (Contract.args s)).toNat = (Sym.logCost len).toNat := by
-        simp only [Contract.logCost, e2, logCost_eq]
-      obtain ⟨t', hcall, heq, hcu, -⟩ := hok.log (by decide) (Contract.args s) hclean (by rw [hcost]; exact hroom)
-        ⟨_, _, by rw [e1, e2]; exact hres, by rw [e2]; exact hvalid⟩
-      rw [hcost] at hcu
-      refine Goes.call hi hpos hcall ?_ (by rw [charge_sys (same_refl _)]; omega)
-      have hmem : t'.mem = s.mem := by rw [heq]; rfl
-      exact sys_sim h2 (by omega) (by rw [hmem]; exact heq) hcu (by rw [hmem]; exact h.shape) (same_refl _)
-        (by rw [hmem]; exact memRel_charged h2)
-    · exact Spec.fail
+      rw [Sym.utf8_congr (buf' := ⟨bytes.toArray⟩) (off' := 0) (fun i hi => ?_)]
+      · exact hval
+      · have hi' : i < cs.length := by omega
+        have := (g2 i hi').1
+        rw [b2 i hi'] at this
+        simp only [Cell.Is, bytesOf, Nat.zero_add] at this ⊢
+        rw [this]
+        simp only [ByteArray.get!, List.getD_eq_getElem?_getD, Nat.zero_add, List.getElem!_toArray, List.getElem!_eq_getElem?_getD]
+        rfl
+    · refine Spec.bind (ascii_spec hX (A := fun i => (rgnData s.mem r).get! (o + i)) cs.length 0 cs fun i hi => ?_) fun b hb => Spec.guard fun ht => fin ?_
+      · have := g2 i hi
+        simpa [bytesOf] using this
+      · refine utf8_ascii_go _ _ _ fun j hj => ?_
+        have := hb ht j (by omega)
+        simpa using this
   · exact Spec.fail
 
 /-! ## Memory calls -/
@@ -542,24 +626,6 @@ theorem go_bytes (s1 s2 : ByteArray) : ∀ (n i1 i2 : Nat) (A B : Nat → UInt8)
     · have : (s1.get! i1 != s2.get! i2) = true := by simpa using e
       simp only [this, if_true, e, if_false]
       rw [← Sym.le32_sel _ _ j hj, selByte_eq _ _ (by omega)]
-
-/-- Cells that say `A k, A (k + 1), …`. -/
-def Says (E : World) (F : FEnv) (A : Nat → UInt8) (k : Nat) (cs : List Cell) : Prop :=
-  ∀ i, (h : i < cs.length) → cs[i].Good E F.X.wins (A (k + i))
-
-theorem Says.take {A : Nat → UInt8} {k : Nat} {cs : List Cell} (h : Says E F A k cs) (n : Nat) : Says E F A k (cs.take n) := fun i hi => by
-  simp only [List.length_take] at hi
-  rw [List.getElem_take]
-  exact h i (by omega)
-
-theorem Says.drop {A : Nat → UInt8} {k : Nat} {cs : List Cell} (h : Says E F A k cs) (n : Nat) : Says E F A (k + n) (cs.drop n) := fun i hi => by
-  simp only [List.length_drop] at hi
-  rw [List.getElem_drop, Nat.add_assoc]
-  exact h (n + i) (by omega)
-
-theorem Says.word (hX : XOk E F.X δ) {A : Nat → UInt8} {k : Nat} {cs : List Cell} (h : Says E F A k cs) (hn : cs.length ≤ 8) :
-    Spec E (word F cs) fun r => WordIs (r.val E) (fun i => A (k + i)) cs.length :=
-  word_spec hX.wins hn fun i hi => by rw [Nat.zero_add]; exact h i hi
 
 theorem Cell.Is.unique {ws : Array Win} {c : Cell} {a b : UInt8} (h : c.Is E ws a) (g : c.Is E ws b) (hu : c ≠ .unk) : a = b := by
   cases c with

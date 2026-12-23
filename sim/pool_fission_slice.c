@@ -1024,6 +1024,25 @@ static void fx_conc_range(FxSlicer *S, FxFrame *F, uint64_t va, uint64_t len) {
     }
 }
 
+/* `sol_log_` stops a program at bytes that are not UTF-8. ASCII stays ASCII by a guard on the high
+ * bits of each word; a message with other characters is fixed. */
+static void fx_text(FxSlicer *S, FxFrame *F, uint64_t va, uint64_t len) {
+    if (len == 0ULL || len > 262144ULL || !fx_any(S, F, va, len)) return;
+    const uint64_t high = 0x8080808080808080ULL;
+    for (int pass = 0; pass < 2; pass++) for (uint64_t i = 0ULL; i < len; i += 8ULL) {
+        const uint32_t w = (len - i >= 8ULL) ? 8U : (uint32_t)(len - i);
+        uint8_t b[8] = { 0 };
+        uint32_t e[8], n;
+        uint64_t v;
+        fx_peek(F, va + i, b, w);
+        memcpy(&v, b, 8U);
+        if (!pass) { if (v & high) { fx_conc_range(S, F, va, len); return; } continue; }
+        fx_get_entries(S, F, va + i, e, w);
+        if (!(n = fx_entries_node(S, e, w, v))) continue;
+        fx_guard_cmp(S, TRJITT_FX_EQ, fx_n(S, fx_bin(S, TRJITT_FX_AND, fx_n(S, n), fx_c(high))), fx_c(0ULL));
+    }
+}
+
 static inline void fx_conc_reg(FxSlicer *S, FxFrame *F, const uint64_t *r, uint32_t reg) {
     if (!F->rs[reg]) return;
     fx_guard_cmp(S, TRJITT_FX_EQ, fx_n(S, F->rs[reg]), fx_c(r[reg]));
@@ -1686,6 +1705,7 @@ static void fx_sys_pre(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *r, 
                 if (!same) { fx_conc_range(S, F, r[1], r[3]); fx_conc_range(S, F, r[2], r[3]); }
             }
             break;
+        case SYS_LOG: fx_text(S, F, r[1], r[2]); break;
         case SYS_LOG_DATA:
             if (r[2] <= 64ULL) fx_conc_range(S, F, r[1], r[2] * 16ULL);
             break;

@@ -28,6 +28,8 @@ theorem accepted : (verifyProgramWithConfig .v0 text 0 (.forVersion .v0)).toOpti
 def prog : VerifiedProgram := (verifyProgramWithConfig .v0 text 0 (.forVersion .v0)).toOption.get accepted
 
 def lims : Lims := { stack := 4096, heap := 0 }
+/-- One call, 7: it writes a word at `r1`, for ten units, and reads nothing. -/
+def spec : CallSpec := { reads := fun _ => some [], writes := fun _ => some [.fixed 1 8] }
 def input : UInt64 := 0x400000000
 
 /-- Where the loop meets itself: the words left, the sum, the last address and the units are the parameters. -/
@@ -44,15 +46,15 @@ def loop (yes no : GTree) : Graph := ⟨#[entry, .br false .eq (.v 0 0) (.k 0) y
 def cert (G : Graph) : KCert := { graph := G, states := #[startSt prog lims, meet], fuel := 16 }
 def good : Graph := loop (finish (0 - 3)) (again (.v 4 0))
 
-theorem loop_accepted : certifyKind prog lims (cert good) = true := by decide +kernel
+theorem loop_accepted : certifyKind prog lims spec (cert good) = true := by decide +kernel
 
-theorem units_refused : certifyKind prog lims (cert (loop (finish (0 - 2)) (again (.v 4 0)))) = false := by decide +kernel
-theorem sides_refused : certifyKind prog lims (cert (loop (again (.v 4 0)) (finish (0 - 3)))) = false := by decide +kernel
-theorem twice_refused : certifyKind prog lims (cert (loop (finish (0 - 3)) (again (.v 1 0)))) = false := by decide +kernel
-theorem store_refused : certifyKind prog lims (cert (loop (.done (.v 1 0) (.v 3 (0 - 3))) (again (.v 4 0)))) = false := by decide +kernel
+theorem units_refused : certifyKind prog lims spec (cert (loop (finish (0 - 2)) (again (.v 4 0)))) = false := by decide +kernel
+theorem sides_refused : certifyKind prog lims spec (cert (loop (again (.v 4 0)) (finish (0 - 3)))) = false := by decide +kernel
+theorem twice_refused : certifyKind prog lims spec (cert (loop (finish (0 - 3)) (again (.v 1 0)))) = false := by decide +kernel
+theorem store_refused : certifyKind prog lims spec (cert (loop (.done (.v 1 0) (.v 3 (0 - 3))) (again (.v 4 0)))) = false := by decide +kernel
 /-- Without the check of the address, the word loaded could be the one on the stack that the graph did not store. -/
 theorem unchecked_refused :
-    certifyKind prog lims (cert (loop (finish (0 - 3)) (.op (.load .b8 (.v 2 8)) (.op (.alu false false .add (.v 1 0) (.v 4 0)) (.jump 1 #[.v 0 (0 - 1), .v 5 0, .v 2 8, .v 3 (0 - 7)]))))) = false := by
+    certifyKind prog lims spec (cert (loop (finish (0 - 3)) (.op (.load .b8 (.v 2 8)) (.op (.alu false false .add (.v 1 0) (.v 4 0)) (.jump 1 #[.v 0 (0 - 1), .v 5 0, .v 2 8, .v 3 (0 - 7)]))))) = false := by
   decide +kernel
 
 /-- What a word of the stack nobody wrote is worth: `ldxdw r0, [r10-8]; exit` needs no load. -/
@@ -60,7 +62,7 @@ def blankText : ByteArray := ⟨#[0x79, 0xa0, 0xf8, 0xff, 0, 0, 0, 0, 0x95, 0, 0
 theorem blankOk : (verifyProgramWithConfig .v0 blankText 0 (.forVersion .v0)).toOption.isSome = true := by decide +kernel
 def blankProg : VerifiedProgram := (verifyProgramWithConfig .v0 blankText 0 (.forVersion .v0)).toOption.get blankOk
 def blankCert (r : UInt64) : KCert := { graph := ⟨#[.done (.k r) (.v 1 (0 - 2))]⟩, states := #[startSt blankProg lims], fuel := 4 }
-theorem blank_accepted : certifyKind blankProg lims (blankCert 0) = true ∧ certifyKind blankProg lims (blankCert 1) = false := by decide +kernel
+theorem blank_accepted : certifyKind blankProg lims spec (blankCert 0) = true ∧ certifyKind blankProg lims spec (blankCert 1) = false := by decide +kernel
 
 /-! ## A run -/
 
@@ -74,7 +76,58 @@ def mem : GuestMem :=
 
 def vm : VmState := { regs := #[0, input, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000], pc := 0, cu := 1000, frames := #[], mem := mem }
 
-theorem graph_sums : (grun .v0 good 5 0 #[0, 1000] mem).map (fun r => (r.1, r.2.1, r.2.2.load .b8 input)) = some (42, 973, some 42) := by decide +kernel
+/-- The host of these programs: call 7 stores 99. -/
+def host : SyscallHandler := fun h st =>
+  if h = 7 ∧ 10 ≤ st.cu.toInt then
+    match st.mem.store .b8 st.regs[1]! 99 with
+    | some m => .cont { st with regs := st.regs.set! 0 0, mem := m, cu := st.cu - 10 }
+    | none => .halt .accessViolation st
+  else .halt .syscallAbort st
+
+theorem host_obeys : Obeys host spec where
+  same := by
+    intro h p q q' S hsz hr hc h0 hd hp hM _ hq
+    unfold host at hq ⊢
+    rw [hc]
+    split at hq
+    · rename_i hh
+      rw [ite_eq_left hh]
+      split at hq
+      · rename_i m hm
+        cases hq
+        rw [← hr 1 (by omega) (by omega)] at hm
+        obtain ⟨m', h1, h2⟩ := hM.store_keep hm
+        rw [h1]
+        have g0 : ∀ (x : VmState), (x.regs.set! 0 0)[0]! = 0 := by
+          intro x
+          by_cases hx : 0 < x.regs.size
+          · simp [hx]
+          · have : x.regs = #[] := by simpa using hx
+            simp [this]; rfl
+        refine ⟨_, rfl, by simp [hsz], by rw [g0, g0], fun i h3 h4 => ?_, rfl, rfl, rfl, hd, hp, h2, ?_⟩
+        · simp only [Array.set!_eq_setIfInBounds]
+          rw [getElem!_pos _ i (by simp [hsz, h4]), getElem!_pos _ i (by omega), Array.getElem_setIfInBounds_ne (h := by omega)]
+        · refine (MemRel.refl _ p.mem).store_left h1 fun i hi => ⟨.fixed 1 8, by simp, ?_⟩
+          have : (MemWidth.b8.bytes).toNat = 8 := rfl
+          exact ⟨Nat.le_add_right _ _, by show _ < p.regs[1]!.toNat + 8; omega⟩
+      · cases hq
+    · cases hq
+  units := by
+    intro h q q' h0 hq
+    unfold host at hq
+    split at hq
+    · rename_i hh
+      split at hq
+      · cases hq
+        have h1 : (10 : Int64).toInt = 10 := rfl
+        have h2 := Int64.toInt_lt q.cu
+        show 0 ≤ (q.cu - 10).toInt
+        rw [Int64.toInt_sub, h1, Int.bmod_eq_of_le (by omega) (by omega)]
+        omega
+      · cases hq
+    · cases hq
+
+theorem graph_sums : (grun .v0 host good 5 1 0 #[0, 1000] mem .empty .empty).map (fun r => (r.r0, r.units, r.mem.load .b8 input)) = some (42, 973, some 42) := by decide +kernel
 
 theorem sizes : text.size = 96 ∧ (bytes 4096).size = 4096 ∧ (bytes 0).size = 0 ∧ account.size = 32 ∧
     (0x100000000 : UInt64).toNat = 0x100000000 ∧ (0x200000000 : UInt64).toNat = 0x200000000 ∧ (0x300000000 : UInt64).toNat = 0x300000000 ∧ input.toNat = 0x400000000 :=
@@ -123,18 +176,48 @@ theorem starts : Starts prog lims vm where
       | heap => simp only [regionAt, getRegion, mem, s3] at *; omega
       | input => simp only [regionAt, getRegion, mem, s4, a4] at *; omega
 
-/-- **The program does it too**: with 1,000 units it ends with 42 and 973 units left, whatever its calls would do. -/
-theorem sum_run (sys : SyscallHandler) : ∃ k z, (∀ f, runFuel prog sys (k + f) vm = .halt .ok z) ∧ z.getReg 0 = 42 ∧ z.cu.toUInt64 = 973 := by
+/-- **The program does it too**: with 1,000 units it ends with 42 and 973 units left. -/
+theorem sum_run : ∃ k z, (∀ e, runFuel prog host (k + e) vm = .halt .ok z) ∧ z.getReg 0 = 42 ∧ z.cu.toUInt64 = 973 := by
   have h := graph_sums
   rw [Option.map_eq_some_iff] at h
-  obtain ⟨⟨r, u, m'⟩, h, e⟩ := h
+  obtain ⟨out, h, e⟩ := h
   simp only [Prod.mk.injEq] at e
-  obtain ⟨rfl, rfl, -⟩ := e
+  obtain ⟨e1, e2, -⟩ := e
   have hv : prog.version = .v0 := by decide +kernel
-  obtain ⟨k, z, h1, h2, h3, -⟩ := certifyKind_sound (sys := sys) loop_accepted starts (n := 5) (by decide) (by decide) (by rw [hv]; exact h) (by decide)
-  exact ⟨k, z, h1, h2, h3⟩
+  obtain ⟨k, z, h1, h2, h3, -⟩ := certifyKind_sound host_obeys loop_accepted starts (f := 5) (n := 1) (by decide) (by decide) (by rw [hv]; exact h) (by rw [e2]; decide)
+  exact ⟨k, z, h1, h2.trans e1, h3.trans e2⟩
+
+/-! ## A call -/
+
+/-- ```
+0  mov64 r1, r10       3  stxdw [r10-16], r6    6  ldxdw r3, [r10-16]
+1  add64 r1, -8        4  call 7                7  add64 r0, r3
+2  mov64 r6, 5         5  ldxdw r0, [r10-8]     8  exit
+``` -/
+def callText : ByteArray := ⟨#[
+  0xbf, 0xa1, 0, 0, 0, 0, 0, 0,  0x07, 0x01, 0, 0, 0xf8, 0xff, 0xff, 0xff,  0xb7, 0x06, 0, 0, 5, 0, 0, 0,  0x7b, 0x6a, 0xf0, 0xff, 0, 0, 0, 0,
+  0x85, 0, 0, 0, 7, 0, 0, 0,  0x79, 0xa0, 0xf8, 0xff, 0, 0, 0, 0,  0x79, 0xa3, 0xf0, 0xff, 0, 0, 0, 0,  0x0f, 0x30, 0, 0, 0, 0, 0, 0,  0x95, 0, 0, 0, 0, 0, 0, 0]⟩
+theorem callAccepted : (verifyProgramWithConfig .v0 callText 0 (.forVersion .v0)).toOption.isSome = true := by decide +kernel
+def callProg : VerifiedProgram := (verifyProgramWithConfig .v0 callText 0 (.forVersion .v0)).toOption.get callAccepted
+
+/-- After the call: the 5 beside the word that it wrote is still known, though the graph never stored it. -/
+def back : KSt :=
+  { pc := 5, regs := #[some (.v 0 0), some (.k 0x200000ff8), none, none, none, none, some (.k 5), none, none, none, some (.k 0x200001000)],
+    frames := [], units := .v 1 0, cells := [⟨.k 0x200000ff0, .b8, .k 5⟩], stale := [(0x200000ff0, 0x200000ff8)], bnds := [], zero := [], n := 2 }
+
+def callGraph (kept : UInt64) : Graph :=
+  ⟨#[.call 7 #[.k 0x200000ff8, .v 0 0, .k 0, .k 0, .k 0] (.v 1 (0 - 5)) 1 #[.v 2 0, .v 3 0], .op (.load .b8 (.k 0x200000ff8)) (.done (.v 2 kept) (.v 1 (0 - 4)))]⟩
+def callCert (kept : UInt64) : KCert := { graph := callGraph kept, states := #[startSt callProg lims, back], fuel := 16 }
+
+theorem call_accepted : certifyKind callProg lims spec (callCert 5) = true := by decide +kernel
+theorem kept_refused : certifyKind callProg lims spec (callCert 6) = false := by decide +kernel
+/-- If the call may read the stack, the word that the graph left out has to be there. -/
+theorem reads_refused : certifyKind callProg lims { spec with reads := fun _ => none } (callCert 5) = false := by decide +kernel
+/-- If it may write anywhere, the 5 is not known afterwards. -/
+theorem writes_refused : certifyKind callProg lims { spec with writes := fun _ => none } (callCert 5) = false := by decide +kernel
+theorem call_runs : (grun .v0 host (callGraph 5) 5 2 0 #[0, 1000] mem .empty .empty).map (fun r => (r.r0, r.units)) = some (104, 981) := by decide +kernel
 
 end Trjitt.Decompile.Kind.Witness
 
 #trjitt_verify_axioms Trjitt.Decompile.Kind.Witness.sum_run
-#trjitt_verify_axioms Trjitt.Decompile.Kind.Witness.unchecked_refused
+#trjitt_verify_axioms Trjitt.Decompile.Kind.Witness.call_accepted

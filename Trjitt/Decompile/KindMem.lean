@@ -360,6 +360,35 @@ theorem store_isSome {p g : GuestMem} (h : SameLay p g) (w : MemWidth) (a v u : 
             simp only [regionAt] at this
             cases hw : (g.extRegions[q.1]!).writable <;> simp [this, hw]
 
+/-- Both store the same: they differ where they did. -/
+theorem MemRel.store_keep {S : Nat → Prop} {p g g' : GuestMem} (h : MemRel S p g) {w : MemWidth} {a v : UInt64} (hs : g.store w a v = some g') :
+    ∃ p', p.store w a v = some p' ∧ MemRel S p' g' := by
+  have hsome : (p.store w a v).isSome := by rw [store_isSome h.lay w a v v, hs]; rfl
+  obtain ⟨p', hp'⟩ := Option.isSome_iff_exists.mp hsome
+  refine ⟨p', hp', ?_⟩
+  have hlp := store_lay hp'
+  have hlg := store_lay hs
+  obtain ⟨ix, o, hp, rfl⟩ := store_place hp'
+  obtain ⟨jx, o', hg, rfl⟩ := store_place hs
+  rw [← place_same h.lay, hp] at hg
+  cases hg
+  obtain ⟨h1, h2, h3⟩ := place_spec hp
+  have h3' : ∀ i, ix = .ext i → i < g.extRegions.size := fun i e => by rw [← h.lay.count]; exact h3 i e
+  refine ⟨hlp.trans (h.lay.trans hlg.symm), fun jx i hi hn => ?_⟩
+  by_cases e : ix = jx
+  · subst e
+    rw [regionAt_setAt_self h3] at hi hn ⊢
+    rw [regionAt_setAt_self h3']
+    dsimp only at hi hn ⊢
+    rw [writeBytesLE_size] at hi
+    rw [Sym.writeBytesLE_get! _ _ _ _ _ h2, Sym.writeBytesLE_get! _ _ _ _ _ (by rw [← (h.lay.reg ix).2.1]; exact h2)]
+    split
+    · rfl
+    · exact h.byte ix i hi hn
+  · rw [regionAt_setAt_ne e] at hi hn ⊢
+    rw [regionAt_setAt_ne e]
+    exact h.byte jx i hi hn
+
 /-- No guest address is in two regions. -/
 def Apart (m : GuestMem) : Prop := ∀ ix jx i j, ix ≠ jx → i < (regionAt m ix).data.size → j < (regionAt m jx).data.size →
   (regionAt m ix).vaddr.toNat + i ≠ (regionAt m jx).vaddr.toNat + j

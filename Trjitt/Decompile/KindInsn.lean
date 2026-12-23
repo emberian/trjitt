@@ -45,7 +45,7 @@ def Follow (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ σ' : KSt
 
 def Ends (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ : KSt) (ρ : Vals) (m : GuestMem) (res : Res) : Prop :=
   ∃ r u, res = .done r u m ∧ u = σ.units.ev ρ + (0 - 1) ∧
-    ∀ p, 0 < p.cu → KRel L σ ρ m p → ∃ q, stepInsn P sys p = .halt .ok q ∧ q.getReg 0 = r ∧ q.cu = p.cu - 1 ∧ World L q.mem ∧ MemRel (OwnAddr L) q.mem m
+    ∀ p, 0 < p.cu → KRel L σ ρ m p → ∃ q, stepInsn P sys p = .halt .ok q ∧ q.getReg 0 = r ∧ q.cu = p.cu - 1 ∧ (q.returnData = p.returnData ∧ q.returnProgramId = p.returnProgramId) ∧ World L q.mem ∧ MemRel (OwnAddr L) q.mem m
 
 def Good (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ : KSt) (ρ : Vals) (m : GuestMem) (res : Res) : Next → Prop
   | .one σ' t' => Follow P sys L σ σ' t' ρ m res
@@ -529,7 +529,7 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
           rw [hf] at hfr
           have hl := hfr.length
           simp only [List.length_nil, List.length_reverse, Array.length_toList] at hl
-          refine ⟨{ p with cu := p.cu - 1 }, ?_, (hr.reg' 0 _ hr0).2, rfl, hr.world, hr.mem.mono hr.own⟩
+          refine ⟨{ p with cu := p.cu - 1 }, ?_, (hr.reg' 0 _ hr0).2, rfl, ⟨rfl, rfl⟩, hr.world, hr.mem.mono hr.own⟩
           · unfold stepInsn
             rw [ite_eq_right (hcu hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
             dsimp only

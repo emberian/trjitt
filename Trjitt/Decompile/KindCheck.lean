@@ -303,22 +303,77 @@ def entails (σ τ : KSt) (args : Array Vl) : Bool :=
   τ.zero.all (fun s => σ.zero.any fun t => decide (t.1 ≤ s.1 ∧ s.2 ≤ t.2)) &&
   τ.bnds.all (fun b => match σ.span (b.a.sub args) with | some (l, h) => decide (b.lo.toNat ≤ l ∧ h ≤ b.hi.toNat) | none => false)
 
+/-! ## System calls -/
+
+/-- Memory a call reads or writes: from the address in a register, a number of bytes that is fixed or in a register. -/
+inductive Part where
+  | fixed (r : Reg) (n : Nat)
+  | upTo (r len : Reg)
+  deriving DecidableEq, Repr
+
+/-- What each system call reads and writes at most. `none`: anything. -/
+structure CallSpec where
+  reads : UInt32 → Option (List Part)
+  writes : UInt32 → Option (List Part)
+
+/-- A part as an address and a number of bytes, where they are known. -/
+def KSt.part (σ : KSt) : Part → Option (Vl × Nat)
+  | .fixed r n => (σ.reg r).map (·, n)
+  | .upTo r l => match σ.reg r, σ.reg l with
+    | some a, some (.k n) => some (a, n.toNat)
+    | _, _ => none
+
+/-- Nothing the call reads is stale. -/
+def KSt.readable (σ : KSt) (ps : Option (List Part)) : Bool :=
+  σ.stale.isEmpty || match ps with
+    | none => false
+    | some ps => ps.all fun q => match σ.part q with
+      | some (a, n) => σ.fresh a n
+      | none => false
+
+/-- Forget one part that the call may write. `σ`: the state at the call. -/
+def KSt.spoil1 (σ τ : KSt) (q : Part) : KSt :=
+  match σ.part q with
+  | some (a, n) => { τ with cells := τ.cells.filter (fun c => σ.apart c.a c.w.bytes.toNat a n), zero := match σ.span a with | some (l, h) => cutRange l (h + n) τ.zero | none => [] }
+  | none => { τ with cells := [], zero := [] }
+
+/-- Forget what the call may write. -/
+def KSt.spoil (σ : KSt) : Option (List Part) → KSt
+  | none => { σ with cells := [], zero := [] }
+  | some ps => ps.foldl σ.spoil1 σ
+
+/-- The state after a call: its answer and the units are new variables. -/
+def KSt.after (σ : KSt) (C : CallSpec) (h : UInt32) : KSt :=
+  let τ := σ.spoil (C.writes h)
+  { τ.set 0 (some (.v σ.n 0)) with pc := σ.pc + 1, units := .v (σ.n + 1) 0, n := σ.n + 2 }
+
+/-- The program is at the call that ends the tree, with the same operands, and goes on as the target says. -/
+def callOk (P : VerifiedProgram) (C : CallSpec) (A : Array KSt) (σ : KSt) (t : GTree) : Bool :=
+  match t with
+  | .call h regs u j args =>
+    decide (σ.pc < P.numSlots) && decide (P.insns[σ.pc]! = some (.callSyscall h)) && regs.size == 5 &&
+      (List.range 5).all (fun i => σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && u == σ.units.plus (0 - 1) && σ.readable (C.reads h) &&
+      match A[j]? with
+      | some τ => entails (σ.after C h) τ args
+      | none => false
+  | _ => false
+
 /-- Follow the program from `σ` along the tree. The fuel counts instructions and checks. -/
-def chk (P : VerifiedProgram) (L : Lims) (A : Array KSt) : Nat → KSt → GTree → Bool
+def chk (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt) : Nat → KSt → GTree → Bool
   | 0, _, _ => false
   | n + 1, σ, t =>
     match t with
     | .miss => true
-    | .op (.within a lo hi) t => a.ok σ.n && chk P L A n { σ with bnds := ⟨a, lo, hi⟩ :: σ.bnds } t
+    | .op (.within a lo hi) t => a.ok σ.n && chk P L C A n { σ with bnds := ⟨a, lo, hi⟩ :: σ.bnds } t
     | t =>
       let arrived := match t with
         | .jump j args => match A[j]? with
           | some τ => entails σ τ args
           | none => false
         | _ => false
-      arrived || match kstep P L σ t with
-        | some (.one σ t) => chk P L A n σ t
-        | some (.two σ t τ u) => chk P L A n σ t && chk P L A n τ u
+      arrived || callOk P C A σ t || match kstep P L σ t with
+        | some (.one σ t) => chk P L C A n σ t
+        | some (.two σ t τ u) => chk P L C A n σ t && chk P L C A n τ u
         | some .halt => true
         | none => false
 
@@ -345,8 +400,8 @@ def startSt (P : VerifiedProgram) (L : Lims) : KSt :=
     zero := [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)] }
 
 /-- **The check.** Node 0 is where the program starts. -/
-def certifyKind (P : VerifiedProgram) (L : Lims) (C : KCert) : Bool :=
+def certifyKind (P : VerifiedProgram) (L : Lims) (S : CallSpec) (C : KCert) : Bool :=
   !P.cfg.enableStackFrameGaps && C.states.all (KSt.wf L) && (match C.states[0]? with | some σ => entails (startSt P L) σ #[.v 0 0, .v 1 0] | none => false) &&
-  (List.range C.states.size).all fun j => match C.states[j]? with | some σ => chk P L C.states C.fuel σ (C.graph.nodes.getD j .miss) | none => true
+  (List.range C.states.size).all fun j => match C.states[j]? with | some σ => chk P L S C.states C.fuel σ (C.graph.nodes.getD j .miss) | none => true
 
 end Trjitt.Decompile.Kind

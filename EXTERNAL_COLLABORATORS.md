@@ -76,7 +76,7 @@ Designed for production validator runtimes (`solana-sbpf`, Agave `TransactionBat
      - **`TRJITT_EXT_REGION_WRITABLE` (`1 << 0`):** Direct in-bounds native stores (`1` instruction after window validation).
      - **`TRJITT_EXT_REGION_COW` (`1 << 1`):** Read-only pending-COW account (or untouched Firedancer account); first store invokes `ctx->syscall_trampoline(ctx)` with `fault_kind = TRJITT_FAULT_STORE_AV (2)`, refreshes `[roTbl, wrTbl]`, and retries seamlessly on both x86-64 and AArch64.
      - **`TRJITT_EXT_REGION_GROWABLE` (`1 << 2`):** Combinable with `TRJITT_EXT_REGION_WRITABLE` for Solana `SIMD-0033` direct-mapping accounts (including `0`-byte accounts grown via `AccountInfo::realloc` up to `10 KiB` `MAX_PERMITTED_DATA_INCREASE`) — in-bounds stores take the 1-instruction writable fast path, while stores past current `len` invoke `FAULT_STORE_AV` (`AccessViolationHandler`) to grow the account or fault cleanly with `AccessViolation` on both x86-64 and AArch64.
-   - **Strictly Opt-In Native Leaf Memory Syscalls (`trjitt_host_enable_inline_mem` / `ffi/fast_mem.h`):** Executes `≤ 128 B` non-overlapping flat `sol_memcpy_`, `sol_memset_`, and `sol_memcmp_` (`10` CU) in `5.31 ns/call` inline assembly (x86-64 & AArch64); disabled by default so custom, instrumented, or traced host handlers are never bypassed without explicit certification. The Rust adapters opt in with `TRJITT_INLINE_MEM=1`.
+   - **Strictly Opt-In Native Leaf Memory Syscalls (`trjitt_host_enable_inline_mem` / `ffi/fast_mem.h`):** Executes `≤ 128 B` non-overlapping flat `sol_memcpy_`, `sol_memset_`, and `sol_memcmp_` (`10` CU) in `5.31 ns/call` inline assembly (x86-64 & AArch64); disabled by default so custom, instrumented, or traced host handlers are never bypassed without explicit certification. The Rust adapters switch it on for a program once the host has charged it the standard price for a memory call.
    - **Opt-In Memory Syscalls on Direct-Mapped Accounts (`trjitt_host_enable_region_mem(h, base_cost, bytes_per_unit)`, `ffi/region_mem.h`):** For hosts that pass a region table. The library answers `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` when every slice lies in one region it may use and the budget covers the charge (`10` and `250` for mainnet). Faults, slices across regions, pending copy-on-write and all other syscalls reach the host's callback unchanged. Leave it off when tracing. It needs a `TrjittHostCtx`, standard syscall hashes and a stack without frame gaps; the header has the full contract, and [docs/mainnet-defi-5venue.md](docs/mainnet-defi-5venue.md#memory-syscalls-on-direct-mapped-accounts) the measurements.
 4. **Eight Calls at Once (`trjitt_host_*_simd8`, x86-64 with AVX-512):** `trjitt_host_simd8_available`, `trjitt_host_compile_simd8` or `trjitt_host_compile_simd8_elf`, then `trjitt_host_exec_simd8` over up to eight `TrjittNativeCtx`, each left as `trjitt_host_exec` would leave it alone. It pays off on compute-dense programs (`4.7×` scalar `quick` on a mixing loop) and loses on token transfers (`1.9×–3.5×` slower), so measure first: [docs/avx512-native-simd8-jit.md](docs/avx512-native-simd8-jit.md).
 5. **"Verify Your Code, Test Your Semantics" Dual Mode (`TRJITT_HOST_FLAG_EXEC_SEMANTICS`):**
@@ -167,7 +167,7 @@ A block count is a native evaluation of a check that is proved sound. A program 
    - Transaction theorems for programs with `callx`.
 4. **`Lazy`, `Compact` and 8-lane code, end to end**, against `ZellicX86` and a machine model of AVX-512 (none exists here). ARM64 has no `Lazy` or `Compact` code generator.
 5. **The C, Rust and GLSL around the generated code** is trusted and tested: W^X pages, threads, syscall trampolines, `sim/`, the adapters, the GPU shaders and drivers.
-6. **Speed inside Agave.** An outside comparison found the space between `trjitt` and a faster engine ([below](#5-contributors-external-benchmarks--acknowledgments)). One known step is to use `trjitt_host_enable_region_mem` in the Rust adapters.
+6. **Speed inside Agave.** An outside comparison found the space between `trjitt` and a faster engine ([below](#5-contributors-external-benchmarks--acknowledgments)). The adapters now answer memory syscalls in the library, enter native code directly, and tell a host how much of stack and heap to clear. [docs/running-block-race.md](docs/running-block-race.md) has the measurements and how to repeat them.
 7. **Full-Validator Integration ([`emberian/emberdancer`](https://github.com/emberian/emberdancer)):**
    - Done: 200 consecutive mainnet slots with `200 / 200` signed bank hashes in `2.75 s` on 8 tiles, `4.0×` upstream Firedancer on the same tiles, kept paths included. It has not voted on mainnet.
    - Non-blocking background promotion is in the library (`TRJITT_HOST_FLAG_TIERED`, `TRJITT_HOST_FLAG_ASYNC`). Open: zero-copy cross-CPI account descriptors, and hybrid CPU + GPU (`BLAKE3 → LtHash`, batch `Ed25519`, and pre-decoded multi-ELF GPU sBPF Megakernel) block execution.
@@ -192,7 +192,7 @@ Pinned revisions and licenses are in [`NOTICE`](NOTICE).
 
 **External benchmarks**
 
-- [The block race](https://github.com/BastianMIllan/rattlesnake/tree/main/research/block-race) in Bastian Millan's `rattlesnake` replays 128 consecutive mainnet blocks (`484,198,511..484,198,638`, `28,868` transactions) on one Zen 4 core inside Agave `4.5.1`, with rules frozen beforehand and every bank hash checked. It ran `trjitt` at `07b430f`, preset `full`:
+- [The block race](https://github.com/BastianMIllan/rattlesnake/tree/main/research/block-race) in Bastian Milan's `rattlesnake` replays 128 consecutive mainnet blocks (`484,198,511..484,198,638`, `28,868` transactions) on one Zen 4 core inside Agave `4.5.1`, with rules frozen beforehand and every bank hash checked. It ran `trjitt` at `07b430f`, preset `full`:
 
   | Engine | Transactions | vs. Agave | Inside programs | vs. Agave |
   | :--- | ---: | :---: | ---: | :---: |
@@ -203,9 +203,31 @@ Pinned revisions and licenses are in [`NOTICE`](NOTICE).
   | Fang, compiler only | `3,912 ms` | `1.69×` | `1,962 ms` | `2.26×` |
   | Fang | `1,512 ms` | `4.38×` | `868 ms` | `5.20×` |
 
-  Fang, `rattlesnake`'s own engine, is the fastest: its compiler alone runs programs `1.39×` as fast as `trjitt`. Its author calls it experimental and not yet proved. In a separate series emberdancer, with `trjitt` inside and without kept paths, took `2,147 ms` against `6,975 ms` for Agave and `1,664 ms` for Fang.
+  Fang, `rattlesnake`'s own engine, is the fastest: its compiler alone ran programs `1.39×` as fast as `trjitt`. In a separate series emberdancer, with `trjitt` inside and without kept paths, took `2,147 ms` against `6,975 ms` for Agave and `1,664 ms` for Fang.
 
-  These numbers are the author's, not reproduced here, and the measured commit is older than most of this guide.
+  **Repeated with current versions** (`trjitt` `d3955df`, emberdancer `1513406`, 23 December 2026) on the same blocks, with the race's replay program and judge, one isolated Zen 5 core, 10 rounds, every run right:
+
+  | Engine | Transactions | vs. Agave | Inside programs | vs. Agave |
+  | :--- | ---: | :---: | ---: | :---: |
+  | Agave `4.5.1` | `7,456 ms` | `1.00×` | `5,210 ms` | `1.00×` |
+  | `trjitt quick`, adapter alone | `4,751 ms` | `1.57×` | `2,633 ms` | `1.99×` |
+  | Fang, compiler only, host unchanged | `4,285 ms` | `1.74×` | `2,190 ms` | `2.39×` |
+  | `trjitt quick` with our host patch | `4,547 ms` | `1.65×` | `2,502 ms` | `2.09×` |
+  | Fang, compiler only, as raced | `4,043 ms` | `1.85×` | `2,046 ms` | `2.56×` |
+  | emberdancer | `1,813 ms` | `4.16×` | `1,382 ms` | `3.79×` |
+  | Fang | `1,626 ms` | `4.61×` | `978 ms` | `5.36×` |
+
+  Fang is still the fastest, by `1.10×` over emberdancer where the first race had `1.29×`. Kept paths change nothing on these blocks. [All rows, intervals, limits and how to repeat it](docs/running-block-race.md#results-on-the-blocks-of-the-race).
+
+  **Fang's machine code has a proof since 22 December 2026**, of another kind than `trjitt`'s. A [checker](https://github.com/BastianMIllan/rattlesnake/tree/main/fang) written and proved in [Rattle](https://github.com/anthropics/rattle) reads the x86-64 code of each program next to its bytecode before it may run. By its author's count it accepted all 622 programs in 208 blocks for which Fang writes code. The raced engine is older than the checker. We ran the newer one with the checker and without, and found no difference in speed. What each proof covers:
+
+  | | `trjitt` | Fang |
+  | :--- | :--- | :--- |
+  | What is proved | the compiler; optimized plans pass a proved check per program | a checker that reads the finished code of each program |
+  | Machine model | Zellic's x86-64 and LNSym's ARMv8-A, written by others | Rattle's x86-64 |
+  | Targets | x86-64, ARMv8-A | x86-64 |
+  | When units run out | fails as the specification does | may run on for some instructions, then fails with the same error |
+  | Not proved | C and Rust runtime, syscalls | Rust runtime, syscalls, signature checks, account loading |
 
 **AI co-authors.** Most commits were written with AI models, named in their `Co-Authored-By` trailers: Anthropic's Claude Opus 5.5, Claude Opus 5.6 and Claude Fable 5.2, OpenAI's GPT-6.3 Astra, Google's Gemini 4 Carbon and Gemini 4 Neon, and Moonshot AI's Kimi.
 

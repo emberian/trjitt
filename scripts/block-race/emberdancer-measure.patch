@@ -1,0 +1,232 @@
+diff --git a/src/flamenco/runtime/fd_exec_wave.c b/src/flamenco/runtime/fd_exec_wave.c
+index d7b1020..3d3f94f 100644
+--- a/src/flamenco/runtime/fd_exec_wave.c
++++ b/src/flamenco/runtime/fd_exec_wave.c
+@@ -24,6 +24,9 @@
+ #include "../../ballet/lthash/fd_lthash_adder.h"
+ #include "../../ballet/lthash/fd_lthash_tree.h"
+ 
++#include <linux/perf_event.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ #include <errno.h>
+ #include <limits.h>
+ #include <pthread.h>
+@@ -211,6 +214,7 @@ struct fd_wave_stage_ticks {
+   long  load_acct; /* of which: resolving and acquiring the accounts    */
+   long  exec;    /* fd_execute_txn, VM included                         */
+   long  commit;  /* pre-state capture + fd_runtime_commit_txn           */
++  long  capture; /* of which: pre-state capture (raw_ticks)             */
+   long  sched;   /* scheduler lock: successor release, next-task pop    */
+   long  idle;    /* asleep waiting for a runnable transaction           */
+   long  prewarm; /* loading programs ahead of their first use           */
+@@ -1525,7 +1529,9 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
+       } else {
+         if( oob ) {
+           ulong seq = __atomic_fetch_add( &pool->prestate_seq, 1UL, __ATOMIC_RELAXED );
++          long t_cap = fd_tickcount();
+           wave_capture_txn_prestates_tab( pool, tab, seq, out );
++          tk->capture += fd_tickcount() - t_cap;
+         }
+         if( FD_UNLIKELY( res != 0 && !out->err.is_noop ) ) {
+           /* Non-payer writable locks a failed transaction held for nothing */
+@@ -2438,6 +2444,24 @@ wave_rt_metrics_read( fd_runtime_t const * rt ) {
+   };
+ }
+ 
++/* User-space instructions and cycles of the calling thread, for EMBERDANCER_RAW_TICKS.  Zeros if the kernel gives none. */
++static void
++wave_raw_pmu( ulong out[ static 2 ] ) {
++  static FD_TL int fd = -2;
++  if( FD_UNLIKELY( fd==-2 ) ) {
++    struct perf_event_attr a[1];
++    memset( a, 0, sizeof(a) );
++    a->type = PERF_TYPE_HARDWARE; a->size = sizeof(a[0]); a->exclude_kernel = 1; a->exclude_hv = 1; a->read_format = PERF_FORMAT_GROUP;
++    a->config = PERF_COUNT_HW_INSTRUCTIONS;
++    fd = getenv( "EMBERDANCER_RAW_TICKS" ) ? (int)syscall( SYS_perf_event_open, a, 0, -1, -1, PERF_FLAG_FD_CLOEXEC ) : -1;
++    a->config = PERF_COUNT_HW_CPU_CYCLES;
++    if( fd>=0 && syscall( SYS_perf_event_open, a, 0, -1, fd, PERF_FLAG_FD_CLOEXEC )<0L ) fd = -1;
++  }
++  ulong v[ 3 ] = {0};
++  out[ 0 ] = out[ 1 ] = 0UL;
++  if( fd>=0 && read( fd, v, sizeof(v) )==(long)sizeof(v) ) { out[ 0 ] = v[ 1 ]; out[ 1 ] = v[ 2 ]; }
++}
++
+ int
+ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+                             fd_bank_t *                 bank,
+@@ -2477,6 +2501,9 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+     return 1;
+   }
+ 
++  ulong raw_p[ 4 ][ 2 ]; /* before and after the signatures, before and after the execution phase */
++  wave_raw_pmu( raw_p[ 0 ] );
++  long raw_t0 = fd_tickcount();
+   /* 1. Block signature verification */
+   if( sig_enabled ) {
+     double t_sig0   = wave_now_ms();
+@@ -2495,12 +2522,15 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+     }
+   }
+ 
++  long raw_t1 = fd_tickcount();
++  wave_raw_pmu( raw_p[ 1 ] );
+   /* 2. Account read/write conflict DAG */
+   double t_dag0    = wave_now_ms();
+   ulong  sbpf_cnt  = 0UL;
+   fd_exec_par_dag_view_t dag[1];
+   int dag_ok = wave_build_conflict_dag( pool, bank, txn_ptrs, txn_cnt, dag, &sbpf_cnt );
+   pool->last_stats.dag_ms         = wave_now_ms() - t_dag0;
++  long raw_t2 = fd_tickcount();
+   if( FD_UNLIKELY( !dag_ok ) ) FD_LOG_ERR(( "fd_exec_wave: out of memory building the conflict DAG of slot %lu (%lu transactions)", bank->f.slot, txn_cnt ));
+   pool->last_stats.wave_cnt       = dag->level_cnt;
+   pool->last_stats.max_wave_width = dag->level_width;
+@@ -2552,6 +2582,7 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+     m0[ w ] = wave_rt_metrics_read( pool->workers[ w ].runtime );
+   }
+ 
++  wave_raw_pmu( raw_p[ 2 ] );
+   double t_exec0 = wave_now_ms();
+   long   tsc0    = fd_tickcount();
+ 
+@@ -2612,6 +2643,7 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+   }
+ 
+   long   tsc_dt     = fd_tickcount() - tsc0;
++  wave_raw_pmu( raw_p[ 3 ] );
+   double exec_wall  = wave_now_ms() - t_exec0;
+   double tsc_per_ms = (exec_wall > 0.001 && tsc_dt > 0L) ? ((double)tsc_dt / exec_wall) : 2000000.0;
+ 
+@@ -2623,6 +2655,7 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+     tk.load_acct  += wt->load_acct;
+     tk.exec       += wt->exec;
+     tk.commit     += wt->commit;
++    tk.capture    += wt->capture;
+     tk.sched      += wt->sched;
+     tk.idle       += wt->idle;
+     tk.prewarm     += wt->prewarm;
+@@ -2716,6 +2749,7 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+   pool->last_stats.gpu_txns_executed        = pool->gpu_txns_done;
+   pool->last_stats.failed_arb_demoted_locks = tk.failed_arb + engine_arb;
+ 
++  long raw_t3 = fd_tickcount();
+   /* 6. Telescoping slot-end LtHash fold */
+   if( pool->oob_lthash_active ) {
+     bank->lthash_mode = saved_lthash_mode;
+@@ -2730,6 +2764,17 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
+     pool->oob_lthash_active = 0;
+   }
+ 
++  /* Raw time stamps for a comparison with another engine */
++  char const * raw_env = getenv( "EMBERDANCER_RAW_TICKS" );
++  if( FD_UNLIKELY( raw_env ) ) {
++    fprintf( stderr, "raw_ticks slot %lu sig %ld dag %ld phase %ld load %ld load_acct %ld exec %ld commit %ld capture %ld sched %ld idle %ld vm %lu vm_setup %lu vm_commit %lu "
++                     "cpi_setup %lu cpi_commit %lu pc_pull %lu pc_load %lu lt %ld "
++                     "sig_instr %lu sig_cycles %lu phase_instr %lu phase_cycles %lu\n",
++             bank->f.slot, raw_t1 - raw_t0, raw_t2 - raw_t1, tsc_dt, tk.load, tk.load_acct, tk.exec, tk.commit, tk.capture, tk.sched, tk.idle, dm.vm_exec, dm.vm_setup, dm.vm_commit,
++             dm.cpi_setup, dm.cpi_commit, tk.pc_pull, tk.pc_load, fd_tickcount() - raw_t3,
++             raw_p[1][0]-raw_p[0][0], raw_p[1][1]-raw_p[0][1], raw_p[3][0]-raw_p[2][0], raw_p[3][1]-raw_p[2][1] );
++  }
++
+   /* One line per transaction, to find where two runs part ways */
+   if( FD_UNLIKELY( wave_env_ulong( "EMBERDANCER_TXN_TRACE", 0UL, 0UL, 1UL ) ) ) {
+     for( ulong i = 0UL; i < txn_cnt; i++ ) {
+diff --git a/src/flamenco/runtime/tests/fd_block_harness.c b/src/flamenco/runtime/tests/fd_block_harness.c
+index e019327..33c2860 100644
+--- a/src/flamenco/runtime/tests/fd_block_harness.c
++++ b/src/flamenco/runtime/tests/fd_block_harness.c
+@@ -8,6 +8,8 @@
+ #include "../fd_exec_opt_vault.h"
+ #include "../fd_exec_credit.h"
+ #include "../../vm/syscall/fd_vm_syscall.h"
++#include "../../vm/fd_vm_trjitt.h"
++#include "../fd_exec_conveyor.h"
+ #include "../fd_zk_sidecar.h"
+ #include "../fd_runtime_helpers.h"
+ #include "../fd_system_ids.h"
+@@ -260,6 +262,13 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
+   if( solcap_footer != NULL ) {
+     solcap_read_marker( solcap_footer );
+   }
++  /* Replays the same span once more in one process: drops the accounts of the last pass and forgets the chain.  Program cache, native code and
++     derived addresses stay warm. */
++  if( solcap_footer != NULL && solcap_chain.slot && test_ctx->bank.parent_slot != solcap_chain.slot && getenv( "EMBERDANCER_CHAIN_RESTART" ) != NULL ) {
++    fd_accdb_purge( accdb, solcap_chain.fork );
++    memset( &solcap_chain, 0, sizeof(solcap_chain) );
++    if( getenv( "EMBERDANCER_CHAIN_RESTART" )[ 0 ] == '2' ) fd_vm_pda_cache_reset();
++  }
+   if( chain_mode ) {
+     solcap_before_slot( (fd_exec_test_block_bank_t *)(ulong)&test_ctx->bank );
+   }
+@@ -560,6 +569,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
+       if( !( gpu_lthash && gpu_lthash[0]=='0' ) ) fd_exec_gpu_lthash_slot_begin( runner->bank );
+     }
+     fd_zk_sidecar_slot_begin( runner->bank );
++    long raw_b0 = fd_tickcount();
+ 
+     fd_rewards_recalculate_partitioned_rewards( runner->bank, runner->accdb, runner->runtime_stack, capture_ctx );
+ 
+@@ -594,6 +604,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
+       fclose( w );
+     }
+ 
++    long raw_b1 = fd_tickcount();
+     int has_err = 0;
+     fd_exec_wave_stats_t wstats;
+     memset( &wstats, 0, sizeof(wstats) );
+@@ -660,6 +671,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
+     /* At this point we want to set the poh.  This is what will get
+        updated in the blockhash queue. */
+     runner->bank->f.poh = *poh;
++    long raw_b2 = fd_tickcount();
+     /* Finalize the block */
+     long t_fin0 = bench_metrics ? fd_log_wallclock() : 0L;
+     if( solcap_mode ) {
+@@ -669,6 +681,15 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
+       fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, NULL, (ushort)0, NULL );
+     }
+     fd_zk_sidecar_slot_finalize( runner->bank, runner->accdb, txn_ptrs, txn_cnt );
++    if( FD_UNLIKELY( getenv( "EMBERDANCER_RAW_TICKS" ) ) ) {
++      long raw_b3 = fd_tickcount();
++      fd_vm_trjitt_stats_t vs[1];
++      fd_vm_trjitt_get_stats( vs );
++      fd_exec_conveyor_stats_t cs[1];
++      fd_exec_conveyor_get_stats( cs );
++      fprintf( stderr, "raw_block slot %lu prepare %ld block %ld finalize %ld native %lu interp %lu proghash %lu\n", runner->bank->f.slot, raw_b1 - raw_b0, raw_b2 - raw_b1, raw_b3 - raw_b2,
++               vs->native_calls, vs->tier0_interp_calls, cs->token_fastpath_prog_hashes );
++    }
+     if( bench_metrics && used_wave ) {
+       double fin_ms = (double)(fd_log_wallclock() - t_fin0) / 1e6;
+       if( fd_exec_gpu_is_enabled() && !wstats.lthash_used_gpu ) {
+diff --git a/src/flamenco/vm/syscall/fd_vm_syscall.h b/src/flamenco/vm/syscall/fd_vm_syscall.h
+index 8f7a694..025a329 100644
+--- a/src/flamenco/vm/syscall/fd_vm_syscall.h
++++ b/src/flamenco/vm/syscall/fd_vm_syscall.h
+@@ -809,6 +809,10 @@ FD_VM_SYSCALL_DECL( sol_try_find_program_address );
+ void
+ fd_vm_pda_cache_set_enabled( int enabled );
+ 
++/* Forgets what the shared table and the calling thread's own table hold (for measurements) */
++void
++fd_vm_pda_cache_reset( void );
++
+ void
+ fd_vm_pda_cache_stats( ulong * out_hit_cnt,
+                        ulong * out_miss_cnt,
+diff --git a/src/flamenco/vm/syscall/fd_vm_syscall_pda.c b/src/flamenco/vm/syscall/fd_vm_syscall_pda.c
+index e9ff498..6da2e6c 100644
+--- a/src/flamenco/vm/syscall/fd_vm_syscall_pda.c
++++ b/src/flamenco/vm/syscall/fd_vm_syscall_pda.c
+@@ -137,6 +137,12 @@ fd_vm_pda_cache_set_enabled( int enabled ) {
+   FD_VOLATILE( g_pda_cache_enabled ) = enabled ? 1 : 0;
+ }
+ 
++void
++fd_vm_pda_cache_reset( void ) {
++  memset( t_pda_cache, 0, sizeof(t_pda_cache) );
++  memset( g_pda_shared->tag, 0, sizeof(g_pda_shared->tag) );
++}
++
+ void
+ fd_vm_pda_cache_stats( ulong * out_hit_cnt,
+                        ulong * out_miss_cnt,

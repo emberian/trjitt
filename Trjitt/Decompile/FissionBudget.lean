@@ -92,4 +92,12 @@ theorem certifyFissionTree_from {Ps : Array Prog} {c : TreeCert} (hc : certifyFi
   have h1 := certifyFissionTape_limit (L := L) (List.all_eq_true.mp hc (i, q) hq) hL hL'
   exact certifyFissionTape_sound (c := { c.at' i q with limit := L }) h1 hS hD he hfuel
 
+/-- A ComputeBudget instruction takes 150 units and does nothing else. So the transaction without it, whose certificate the
+engine keeps, and the transaction with it differ by what `certifyFissionTape_budget` allows for: the budget. -/
+theorem runIxs_computeBudget {T : FissionCert.Shape} {K : Mem} {Ps : Array Prog} {base : Handlers} {fuel i : Nat} {x : Ix} {xs : List Ix} {M : Mem} {cu : Int}
+    (hp : (T.acct x.pid).prog = none) (hk : (T.acct x.pid).key = some BUDGET) (hc : 150 ≤ cu) :
+    runIxs T K Ps base fuel i (x :: xs) M cu = runIxs T K Ps base fuel (i + 1) xs M (cu - 150) := by
+  rw [runIxs, runProgram]
+  simp only [hp, hk, if_neg (Int.not_lt.mpr hc), if_true]
+
 end Trjitt.Decompile.FissionCert

@@ -72,12 +72,19 @@ theorem lay_inj {f : Frame} (hf : f.Ok) {i j a : Nat} (h : f.lay i = some a) (g 
 
 /-! ## What is known of memory -/
 
+/-- The tape's derivations came to what its values say. -/
+def DerivesOk (E : World) (X : XEnv) : Prop :=
+  ∀ j, j < X.calls.size → ∀ f n, X.calls[j]!.spec.derive = some (f, n) →
+    ∃ k b ws, deriveWords f n (X.calls[j]!.ins.map (Atom.val E)) = some (k, b, ws) ∧ E.T.getD X.calls[j]!.at' 0 = b ∧
+      (∀ i, i < 4 → E.T.getD (X.calls[j]!.at' + 1 + i) 0 = ws.getD i 0) ∧ E.T.getD (X.calls[j]!.at' + 5) 0 = k.toUInt64
+
 /-- What `X` and the world have to do with each other. -/
 structure XOk (E : World) (X : XEnv) (δ : Nat → Int) : Prop where
   facts : FactsOk E X.facts
   wins : WinsOk E X.wins δ
   /-- The shape says nothing of bytes that a window can reach. -/
   org : ∀ w a, w < X.wins.size → X.wins[w]!.fixedAt = false → X.wins[w]!.zlo ≤ a → a < X.wins[w]!.zhi → X.T.known a = none
+  derives : DerivesOk E X
 
 /-- The accounts' bytes `Mc` are what the written cells say, and as they were elsewhere. -/
 structure AcctRel (E : World) (X : XEnv) (fixed : Std.HashMap Nat Cell) (moved : Std.HashMap Nat (Nat × Cell)) (Mc : Mem) : Prop where

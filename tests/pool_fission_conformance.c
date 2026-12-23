@@ -35,6 +35,13 @@
  *   FISSION_DOUBT (0; 1: with FISSION_CERTIFY, the hook denies some of the paths it is asked to confirm)
  *   FISSION_EXTERNAL (0; 1: the engine runs on threads of the test, not its own)
  *   FISSION_PDA_CASES (20000: derivations the address solver is tested on first)
+ *   FISSION_V0 (0; P: P percent of the messages take the accounts that are not a user's from a lookup table)
+ *   FISSION_LIMITS (0; 1: the host gives the limits (`TRJITT_SIM_HOST_LIMITS`), another one to every transaction, some of
+ *                   them about what it needs)
+ *   FISSION_KEPT (0; K: the first K transactions go through kept paths (`TrjittPathStore`) as well, one after the other,
+ *                 with the fee taken by the host, and lamports, data, outcome and units are compared with execution in full;
+ *                 the accounts and the ComputeBudget instructions of each are in an order of its own)
+ *   FISSION_KEPT_THREADS (4: threads that then run all of them at once on the same store)
  *   FISSION_SHAPES (0; 1: print the tapes)   FISSION_DUMP (file to write the reduce problem to)
  */
 #define _GNU_SOURCE
@@ -80,6 +87,8 @@ static int host_execute(void *user, uint32_t thread, size_t tx, const TrjittSimA
     Host *h = (Host *)user;
     uint8_t req[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
     const TrjittSimTx *t = &h->txs[tx];
+    TrjittSimTx whole = { 0 };
+    if (t->address_table_lookups_len) { if (trjitt_sim_tx_resolve(h->snap, t, &whole, NULL, NULL) != 0) return -1; t = &whole; }
     TrjittSimOptions o = h->sim;
     uint32_t n = 0U;
     for (uint32_t a = 0U; a < t->static_accounts_len; a++) {
@@ -92,7 +101,9 @@ static int host_execute(void *user, uint32_t thread, size_t tx, const TrjittSimA
     TrjittSimResult *res = h->res[thread];
     if (!h->wk[thread] || !res) return -1;
     trjitt_sim_result_clear(res);
-    if (trjitt_sim_transaction_with_state(h->wk[thread], t, &o, state, n_state, res) != 0) return -1;
+    const int rc = trjitt_sim_transaction_with_state(h->wk[thread], t, &o, state, n_state, res);
+    trjitt_sim_tx_resolve_free(&whole);
+    if (rc != 0) return -1;
     out->err = res->err; out->units_consumed = res->units_consumed; out->fee_lamports = res->fee_lamports;
     if (res->post_accounts) { out->n_post = n; memcpy(out->post, res->post_accounts, n * sizeof(out->post[0])); }
     __atomic_fetch_add(&h->calls, 1ULL, __ATOMIC_RELAXED);
@@ -445,6 +456,91 @@ static int world_build(World *w, const Template *sell, const Template *buy, size
     return 0;
 }
 
+/* ---- messages that say the same differently ------------------------------------------------------ */
+
+static int is_writable(const TrjittSimTx *t, uint32_t a) {
+    const uint32_t ns = t->num_required_signatures;
+    return a < ns - t->num_readonly_signed || (a >= ns && a < (uint32_t)t->static_accounts_len - t->num_readonly_unsigned);
+}
+
+/* `src` with the accounts that are the template's own, no signer and no program, taken from a lookup table. The table
+ * holds them all; `table` counts them. */
+static int message_v0(const TrjittSimTx *src, const Template *tp, const uint8_t alt[32], uint8_t (*table)[32], uint32_t *n_table, TrjittSimTx *out) {
+    const uint32_t n = src->static_accounts_len;
+    uint8_t to[TRJITT_SIM_MAX_TX_ACCOUNTS], looked[TRJITT_SIM_MAX_TX_ACCOUNTS] = { 0 };
+    uint8_t (*keys)[32] = (uint8_t (*)[32])malloc((size_t)n * 32U);
+    uint8_t *idx = (uint8_t *)malloc(256U);
+    TrjittSimAltLookup *lu = (TrjittSimAltLookup *)calloc(1U, sizeof(*lu));
+    TrjittSimCompiledIx *ix = (TrjittSimCompiledIx *)malloc((size_t)src->instructions_len * sizeof(*ix));
+    if (!keys || !idx || !lu || !ix) return -1;
+    for (uint32_t a = src->num_required_signatures; a < n; a++) looked[a] = a != tp->user && a != tp->user_base && a != tp->user_quote && a != tp->user_vol;
+    for (uint32_t k = 0U; k < src->instructions_len; k++) looked[src->instructions[k].program_id_index] = 0U;
+    uint32_t m = 0U, ro = 0U, at = 0U;
+    for (uint32_t a = 0U; a < n; a++) if (!looked[a]) { memcpy(keys[m], src->static_accounts[a], 32U); to[a] = (uint8_t)m++; ro += a >= src->num_required_signatures && !is_writable(src, a); }
+    *out = *src;
+    out->static_accounts = (const uint8_t (*)[32])keys; out->static_accounts_len = (uint8_t)m; out->num_readonly_unsigned = (uint8_t)ro;
+    memcpy(lu->account_key, alt, 32U);
+    for (int wr = 1; wr >= 0; wr--) {
+        if (wr) lu->writable_indexes = idx; else lu->readonly_indexes = idx + at;
+        for (uint32_t a = 0U; a < n; a++) {
+            if (!looked[a] || is_writable(src, a) != wr) continue;
+            uint32_t q = 0U;
+            while (q < *n_table && memcmp(table[q], src->static_accounts[a], 32U) != 0) q++;
+            if (q == 256U) return -1;
+            if (q == *n_table) memcpy(table[(*n_table)++], src->static_accounts[a], 32U);
+            idx[at++] = (uint8_t)q; to[a] = (uint8_t)m++;
+            if (wr) lu->writable_count++; else lu->readonly_count++;
+        }
+    }
+    for (uint32_t k = 0U; k < src->instructions_len; k++) {
+        ix[k] = src->instructions[k];
+        uint8_t *acc = (uint8_t *)malloc(ix[k].accounts_len + 1U);
+        if (!acc) return -1;
+        for (uint32_t q = 0U; q < ix[k].accounts_len; q++) acc[q] = to[src->instructions[k].accounts[q]];
+        ix[k].accounts = acc; ix[k].program_id_index = to[src->instructions[k].program_id_index];
+    }
+    out->instructions = ix; out->address_table_lookups = lu; out->address_table_lookups_len = 1U;
+    return 0;
+}
+
+/* `src` with its accounts in another order that a header can say, its ComputeBudget instructions elsewhere, and more or
+ * fewer of them. The host gives the limits and has taken the fee. */
+static int message_shuffled(const TrjittSimTx *src, TrjittSimTx *out) {
+    static const uint8_t BUDGET[4] = { 3, 6, 70, 111 };
+    static const uint8_t any[9] = { 3, 1 };
+    const uint32_t n = src->static_accounts_len;
+    uint8_t order[TRJITT_SIM_MAX_TX_ACCOUNTS], to[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    for (uint32_t a = 0U; a < n; a++) order[a] = (uint8_t)a;
+    for (uint32_t a = n - 1U; a > 1U; a--) {        /* the fee payer stays first */
+        const uint32_t q = 1U + (uint32_t)(sm64(&attack_state) % a);
+        const uint8_t x = order[a], y = order[q];
+        if ((x < src->num_required_signatures) != (y < src->num_required_signatures) || is_writable(src, x) != is_writable(src, y)) continue;
+        order[a] = y; order[q] = x;
+    }
+    uint8_t (*keys)[32] = (uint8_t (*)[32])malloc((size_t)n * 32U);
+    TrjittSimCompiledIx *ix = (TrjittSimCompiledIx *)malloc((size_t)(2U * src->instructions_len + 1U) * sizeof(*ix));
+    if (!keys || !ix) return -1;
+    uint32_t cb = UINT32_MAX, m = 0U;
+    for (uint32_t a = 0U; a < n; a++) { memcpy(keys[a], src->static_accounts[order[a]], 32U); to[order[a]] = (uint8_t)a; }
+    for (uint32_t a = 0U; a < n; a++) if (memcmp(keys[a], BUDGET, 4U) == 0) cb = a;
+    for (uint32_t k = 0U; k <= src->instructions_len; k++) {
+        if (cb != UINT32_MAX && sm64(&attack_state) % 3ULL == 0ULL) ix[m++] = (TrjittSimCompiledIx){ .program_id_index = (uint8_t)cb, .data = any, .data_len = 9U };
+        if (k == src->instructions_len) break;
+        const TrjittSimCompiledIx *c = &src->instructions[k];
+        if (memcmp(src->static_accounts[c->program_id_index], BUDGET, 4U) == 0) continue;
+        uint8_t *acc = (uint8_t *)malloc(c->accounts_len + 1U);
+        if (!acc) return -1;
+        for (uint32_t q = 0U; q < c->accounts_len; q++) acc[q] = to[c->accounts[q]];
+        ix[m] = *c; ix[m].program_id_index = to[c->program_id_index]; ix[m++].accounts = acc;
+    }
+    *out = *src;
+    out->static_accounts = (const uint8_t (*)[32])keys; out->instructions = ix; out->instructions_len = m;
+    out->host_rules = TRJITT_SIM_HOST_LIMITS | TRJITT_SIM_HOST_FEE;
+    if (!out->heap_bytes) out->heap_bytes = 32768U;
+    if (!out->cu_limit) out->cu_limit = 1400000U;
+    return 0;
+}
+
 /* What a transaction would hand its user on the initial state: the amount of the token transfer
  * from the pool's vault to the user's account. 0 when it does not get that far. */
 static uint64_t quote_out(TrjittSimWorker *wk, const World *w, size_t i, const Template *tp, const TrjittSimOptions *base_opts) {
@@ -529,6 +625,162 @@ static int run_sequential(const World *w, const TrjittSimOptions *opts, Map *sta
     free(req);
     trjitt_sim_worker_free(wk);
     return 0;
+}
+
+/* ---- the same transactions on kept paths ----------------------------------------------------------- */
+
+/* The accounts of a transaction as a kept path takes them. */
+typedef struct Laid {
+    TrjittSimTx        tx;
+    TrjittPathAccount  ac[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    uint8_t            owner[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
+    TrjittPathOutcome  out;
+    uint8_t          **was, **now;          /* the accounts before the run, and after one that held */
+    int                held;
+} Laid;
+typedef struct Runner { pthread_t th; TrjittPathStore *ps; const Laid *l; size_t n, first; const TrjittSimClock *clock; uint64_t held, bad; } Runner;
+static void *runner_main(void *p) {
+    Runner *r = (Runner *)p;
+    for (int round = 0; round < 8; round++) for (size_t k = 0U; k < r->n; k++) {
+        const Laid *l = &r->l[(r->first + k) % r->n];
+        TrjittPathAccount ac[TRJITT_SIM_MAX_TX_ACCOUNTS];
+        TrjittPathOutcome o;
+        if (!l->held) continue;
+        for (uint32_t a = 0U; a < l->tx.static_accounts_len; a++) {
+            ac[a] = l->ac[a];
+            ac[a].mem = (uint8_t *)malloc((size_t)ac[a].data_len + 16U);
+            memcpy(ac[a].mem, l->was[a], (size_t)ac[a].data_len + 8U);
+        }
+        const int h = trjitt_path_run(r->ps, &l->tx, ac, r->clock, &o);
+        r->held += (uint64_t)h;
+        int same = h && o.err.kind == l->out.err.kind && o.err.ix_index == l->out.err.ix_index && o.err.custom_code == l->out.err.custom_code && o.units_consumed == l->out.units_consumed;
+        for (uint32_t a = 0U; a < l->tx.static_accounts_len; a++) { same = same && memcmp(ac[a].mem, l->now[a], (size_t)ac[a].data_len + 8U) == 0; free(ac[a].mem); }
+        r->bad += h && !same;       /* one whose path had to make room is executed in full */
+    }
+    return NULL;
+}
+
+/* Returns the number of differences. */
+static size_t run_kept(const World *w, const char *elf_dir, const TrjittSimOptions *base, size_t n) {
+    TrjittSimOptions o = *base;
+    o.lamports_per_signature = UINT64_MAX;
+    TrjittPathStore *ps = trjitt_path_store_new(&o, 0U, 0U);
+    TrjittSimProgramStore *st = trjitt_sim_program_store_new();
+    struct { uint8_t key[32]; TrjittSimProgram *p; } prog[64];
+    uint32_t n_prog = 0U;
+    TrjittSimClock clock;
+    TrjittSimAccountView cv;
+    static const uint8_t CLOCK[32] = { 6, 167, 213, 23, 24, 199, 116, 201, 40, 86, 99, 152, 105, 29, 94, 182, 139, 94, 184, 163, 155, 75, 109, 92, 115, 85, 91, 33, 0, 0, 0, 0 };
+    memset(&clock, 0, sizeof(clock));
+    if (trjitt_sim_snapshot_get_account(w->snap, CLOCK, &cv) == 0 && cv.data_len >= sizeof(clock)) memcpy(&clock, cv.data, sizeof(clock));
+    Map state;
+    Laid *l = (Laid *)calloc(n, sizeof(Laid));
+    static TrjittSimResult res;
+    size_t bad = 0U, held = 0U, held_ok = 0U, recorded = 0U, exhausted = 0U, bails[128] = { 0 }, by_attack[ATTACK_COUNT] = { 0 }, taken_by_attack[ATTACK_COUNT] = { 0 };
+    if (!ps || !st || !l || map_init(&state, 8U * n + 1024U) != 0) return 1U;
+    for (size_t i = 0U; i < n; i++) {
+        if (message_shuffled(&w->sim_txs[i], &l[i].tx) != 0) return 1U;
+        const TrjittSimTx *tx = &l[i].tx;
+        const uint32_t cnt = tx->static_accounts_len;
+        TrjittSimAccountUpdate up[TRJITT_SIM_MAX_TX_ACCOUNTS];
+        uint8_t req[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
+        uint32_t n_req = 0U;
+        int twice = 0;
+        l[i].was = (uint8_t **)calloc(cnt, sizeof(uint8_t *)); l[i].now = (uint8_t **)calloc(cnt, sizeof(uint8_t *));
+        for (uint32_t a = 0U; a < cnt; a++) {
+            const uint8_t *key = tx->static_accounts[a];
+            for (uint32_t q = 0U; q < a; q++) twice |= memcmp(key, tx->static_accounts[q], 32U) == 0;
+            TrjittSimAccountView v;
+            memset(&v, 0, sizeof(v));
+            const Acct *c = map_get(&state, key, 0);
+            if (c) { v.lamports = c->lamports; v.data = c->data; v.data_len = c->len; v.executable = c->exec; v.rent_epoch = c->rent_epoch; memcpy(l[i].owner[a], c->owner, 32U); }
+            else if (trjitt_sim_snapshot_get_account(w->snap, key, &v) == 0) memcpy(l[i].owner[a], v.owner, 32U);
+            if (!v.lamports) { memset(l[i].owner[a], 0, 32U); v.data_len = 0ULL; v.executable = 0U; }
+            uint8_t *mem = (uint8_t *)calloc(1U, (size_t)v.data_len + 16U);
+            memcpy(mem, &v.lamports, 8U);
+            if (v.data_len) memcpy(mem + 8, v.data, (size_t)v.data_len);
+            l[i].was[a] = mem;
+            l[i].now[a] = (uint8_t *)malloc((size_t)v.data_len + 16U);
+            memcpy(l[i].now[a], mem, (size_t)v.data_len + 8U);
+            int runs = v.executable != 0U;
+            for (uint32_t k = 0U; k < tx->instructions_len; k++) runs |= tx->instructions[k].program_id_index == a;
+            TrjittSimProgram *p = NULL;
+            if (runs) {
+                uint32_t q = 0U;
+                while (q < n_prog && memcmp(prog[q].key, key, 32U) != 0) q++;
+                if (q == n_prog && n_prog < 64U) {
+                    char b58[45], path[1024];
+                    trjitt_sim_base58_encode32(key, b58);
+                    snprintf(path, sizeof(path), "%s/%s.so", elf_dir, b58);
+                    memcpy(prog[q].key, key, 32U); prog[q].p = NULL; n_prog++;
+                    FILE *f = fopen(path, "rb");
+                    if (f) {
+                        fseek(f, 0, SEEK_END);
+                        const long len = ftell(f);
+                        rewind(f);
+                        uint8_t *b = (uint8_t *)malloc((size_t)len);
+                        if (b && fread(b, 1, (size_t)len, f) == (size_t)len) (void)trjitt_sim_program_store_get(st, b, (uint64_t)len, LEAN_SVM_MODE_QUICK, &prog[q].p);
+                        free(b); fclose(f);
+                    }
+                }
+                p = prog[q].p;
+            }
+            l[i].ac[a] = (TrjittPathAccount){ .mem = l[i].now[a], .owner = l[i].owner[a], .data_len = v.data_len, .program = p, .executable = v.executable };
+            up[a] = (TrjittSimAccountUpdate){ .pubkey = key, .owner = l[i].owner[a], .lamports = v.lamports, .data = mem + 8, .data_len = v.data_len, .rent_epoch = v.lamports ? v.rent_epoch : 0ULL, .executable = v.executable };
+            if (is_writable(tx, a)) memcpy(req[n_req++], key, 32U);
+        }
+        if (twice) continue;
+        TrjittSimSnapshot *snap = trjitt_sim_snapshot_derive_delta(w->snap, up, cnt);
+        if (!snap || trjitt_sim_snapshot_set_clock(snap, &clock) != 0 || trjitt_sim_snapshot_seal(snap) != 0) { printf("  no snapshot for transaction %zu\n", i); return bad + 1U; }
+        TrjittSimWorker *wk = trjitt_sim_worker_new(snap);
+        TrjittSimOptions oo = o;
+        oo.requested_accounts = (const uint8_t (*)[32])req; oo.requested_accounts_len = n_req;
+        trjitt_sim_result_clear(&res);
+        if (trjitt_sim_transaction(wk, tx, &oo, &res) != 0) return bad + 1U;
+        l[i].held = trjitt_path_run(ps, tx, l[i].ac, &clock, &l[i].out);
+        held += (size_t)l[i].held; held_ok += l[i].held && res.err.kind == TRJITT_SIM_OK;
+        exhausted += res.err.kind == TRJITT_SIM_IX_ERR_COMPUTATIONAL_BUDGET;
+        by_attack[w->txs[i].attack]++; taken_by_attack[w->txs[i].attack] += (size_t)l[i].held;
+        if (!l[i].held) {
+            const int64_t id = trjitt_path_record(ps, snap, tx, l[i].ac);
+            if (id < 0) bails[(-id) & 127]++;
+            else {
+                recorded++;
+                l[i].held = trjitt_path_try(ps, (uint32_t)id, tx, l[i].ac, &clock, &l[i].out);
+                if (!l[i].held) { bad++; printf("  kept path of transaction %zu does not hold for it\n", i); }
+                trjitt_path_publish(ps, (uint32_t)id, 0U);
+            }
+        }
+        const TrjittPathOutcome *po = &l[i].out;
+        const char *what = NULL;
+        if (l[i].held && (po->err.kind != res.err.kind || po->err.ix_index != res.err.ix_index || po->err.custom_code != res.err.custom_code)) what = "outcome";
+        else if (l[i].held && po->units_consumed != res.units_consumed) what = "compute units";
+        for (uint32_t a = 0U, q = 0U; a < cnt; a++) {
+            if (!is_writable(tx, a)) { if (l[i].held && memcmp(l[i].now[a], l[i].was[a], (size_t)l[i].ac[a].data_len + 8U) != 0) what = "a read-only account"; continue; }
+            const TrjittSimAccountPost *pa = &res.post_accounts[q++];
+            const uint64_t lam = pa->exists ? pa->lamports : 0ULL, len = pa->exists ? pa->data_len : 0ULL;
+            map_set(&state, pa->pubkey, pa->exists ? pa->owner : NULL, lam, pa->data, len, pa->rent_epoch, pa->executable);
+            if (l[i].held && (memcmp(&lam, l[i].now[a], 8U) != 0 || (lam && (len != l[i].ac[a].data_len || memcmp(pa->owner, l[i].owner[a], 32U) != 0 || (len && memcmp(pa->data, l[i].now[a] + 8, (size_t)len) != 0))))) what = "an account";
+        }
+        if (what) { bad++; if (bad < 10U) printf("  kept path %u on transaction %zu: %s differs (error %u/%u, %" PRIu64 " units; executed %u/%u, %" PRIu64 ")\n", po->path, i, what, po->err.kind, po->err.ix_index, po->units_consumed, res.err.kind, res.err.ix_index, res.units_consumed); }
+        trjitt_sim_worker_free(wk);
+        trjitt_sim_snapshot_free(snap);
+    }
+    printf("kept:      %zu transactions one after the other, %zu on a path recorded before (%zu that succeed), %zu paths recorded, %zu out of units; %zu differ", n, held, held_ok, recorded, exhausted, bad);
+    for (uint32_t k = 0U; k < 128U; k++) if (bails[k]) printf("; reason %u: %zu", k, bails[k]);
+    printf("\n");
+    for (uint32_t a = 1U; a < ATTACK_COUNT; a++) if (by_attack[a]) printf("  attack on kept paths: %-32s %5zu sent, %5zu on a path of another\n", ATTACK_NAME[a], by_attack[a], taken_by_attack[a]);
+    Runner r[64];
+    const uint32_t nt = env_u("FISSION_KEPT_THREADS", 4U) > 64U ? 64U : env_u("FISSION_KEPT_THREADS", 4U);
+    uint64_t together = 0ULL, wrong = 0ULL;
+    const uint64_t t0 = now_ns();
+    for (uint32_t t = 0U; t < nt; t++) { r[t] = (Runner){ .ps = ps, .l = l, .n = n, .first = n * t / nt, .clock = &clock }; if (pthread_create(&r[t].th, NULL, runner_main, &r[t]) != 0) return bad + 1U; }
+    for (uint32_t t = 0U; t < nt; t++) { pthread_join(r[t].th, NULL); together += r[t].held; wrong += r[t].bad; }
+    TrjittPathStats ks;
+    trjitt_path_stats(ps, &ks);
+    printf("           %u threads on the same store: %" PRIu64 " runs held in %.1f ms, %" PRIu64 " differ; %.2f tapes tried a run\n", nt, together, (double)(now_ns() - t0) / 1e6, wrong, ks.n_held ? (double)ks.n_tried / (double)ks.n_held : 0.0);
+    trjitt_path_store_free(ps);
+    return bad + (size_t)wrong;
 }
 
 /* The same for the first `n` transactions with a snapshot derived per transaction, compared with
@@ -760,6 +1012,37 @@ int main(int argc, char **argv) {
         }
         trjitt_sim_worker_free(wk);
     }
+    if (env_u("FISSION_LIMITS", 0U)) {
+        TrjittSimWorker *wk = trjitt_sim_worker_new(w.snap);
+        static TrjittSimResult lr;
+        for (size_t i = 0U; i < n; i++) {
+            TrjittSimTx *t = &w.sim_txs[i];
+            t->host_rules = TRJITT_SIM_HOST_LIMITS; t->heap_bytes = 32768U; t->cu_limit = 1400000U;
+            if (!env_u("FISSION_FEE", 1U)) t->host_rules |= TRJITT_SIM_HOST_FEE;
+            trjitt_sim_result_clear(&lr);
+            if (i % 4U == 0U && trjitt_sim_transaction(wk, t, &opts, &lr) == 0 && lr.units_consumed > 64ULL) t->cu_limit = (uint32_t)lr.units_consumed + (uint32_t)(sm64(&attack_state) % 129ULL) - 64U;
+            else t->cu_limit = 150000U + (uint32_t)(sm64(&attack_state) % 1250000ULL);
+        }
+        trjitt_sim_worker_free(wk);
+    }
+    /* the messages the engine gets, where they are not the ones executed in order */
+    const TrjittSimTx *given = w.sim_txs;
+    if (env_u("FISSION_V0", 0U)) {
+        TrjittSimTx *v0 = (TrjittSimTx *)malloc(n * sizeof(TrjittSimTx));
+        static uint8_t table[256][32];
+        uint8_t alt[32];
+        uint32_t n_table = 0U;
+        memset(alt, 0xA1, 32U);
+        if (!v0) return 2;
+        for (size_t i = 0U; i < n; i++) {
+            v0[i] = w.sim_txs[i];
+            if (sm64(&attack_state) % 100ULL < env_u("FISSION_V0", 0U) && message_v0(&w.sim_txs[i], w.txs[i].is_buy ? &buy : &sell, alt, table, &n_table, &v0[i]) != 0) { fprintf(stderr, "cannot write a v0 message\n"); return 2; }
+        }
+        TrjittSimSnapshot *with = trjitt_sim_snapshot_derive_delta(w.snap, NULL, 0U);
+        if (!with || trjitt_sim_snapshot_add_alt(with, alt, (const uint8_t (*)[32])table, n_table) != 0 || trjitt_sim_snapshot_seal(with) != 0) { fprintf(stderr, "cannot add the lookup table\n"); return 2; }
+        w.snap = with; given = v0;
+        printf("messages:  %u%% of version 0, with a lookup table of %u addresses\n", env_u("FISSION_V0", 0U), n_table);
+    }
     printf("batch: %zu transactions on one pool: %zu buys, %zu sells; %zu with a minimum output at the initial price, %zu from users who cannot pay\n",
            n, n_buy, n - n_buy, n_snipe, n_broke);
     if (wallets) printf("       sent by %zu wallets, each buying and selling from its own accounts\n", wallets);
@@ -807,6 +1090,9 @@ int main(int argc, char **argv) {
            (double)seq_ns / 1e6, (double)n * 1e9 / (double)seq_ns, (double)seq_ns / 1e3 / (double)n, ref_ok, ref_slip, ref_other,
            n_derived, derived_bad ? "NO" : "yes");
 
+    const size_t n_kept = env_u("FISSION_KEPT", 0U) < n ? env_u("FISSION_KEPT", 0U) : n;
+    const size_t kept_bad = n_kept ? run_kept(&w, argv[1], &opts, n_kept) : 0U;
+
     /* fission */
     TrjittFissionOptions fo;
     memset(&fo, 0, sizeof(fo));
@@ -844,7 +1130,7 @@ int main(int argc, char **argv) {
         fo.intrinsics = &intr;
     }
     static Host host;
-    host.snap = w.snap; host.txs = w.sim_txs; host.sim = opts; host.doubt = (int)env_u("FISSION_DOUBT", 0U);
+    host.snap = w.snap; host.txs = given; host.sim = opts; host.doubt = (int)env_u("FISSION_DOUBT", 0U);
     fo.certify = env_u("FISSION_CERTIFY", 0U);
     if (fo.certify) { fo.execute = host_execute; fo.execute_user = &host; }
     static Helper helper[256];
@@ -861,21 +1147,21 @@ int main(int argc, char **argv) {
         }
     } else if (env_u("FISSION_WARM", 0U)) {
         /* an engine that has run batches before: this one, whose data is then driven out of the caches */
-        b = trjitt_fission_new(w.snap, w.sim_txs, n, &fo);
+        b = trjitt_fission_new(w.snap, given, n, &fo);
         for (uint32_t k = env_u("FISSION_WARM", 0U); k > 0U; k--) {
             int rr = -1;
             if (!b || trjitt_fission_extract(b) != 0) { fprintf(stderr, "warming batch failed\n"); return 2; }
             for (int r = 0; r < 8 && rr != 0; r++) { if (trjitt_fission_reduce(b) != 0) break; rr = trjitt_fission_post(b); }
             if (rr != 0) { fprintf(stderr, "warming batch failed\n"); return 2; }
-            if (k > 1U && trjitt_fission_rebind(b, w.snap, w.sim_txs, n) != 0) { fprintf(stderr, "cannot take up the next batch\n"); return 2; }
+            if (k > 1U && trjitt_fission_rebind(b, w.snap, given, n) != 0) { fprintf(stderr, "cannot take up the next batch\n"); return 2; }
         }
         const size_t big = (size_t)256U << 20;
         uint8_t *flush = (uint8_t *)malloc(big);
         if (flush) { memset(flush, 1, big); for (size_t k = 0U; k < big; k += 64U) rng_state += flush[k] - 1U; free(flush); }
     }
     const uint64_t f0 = now_ns();
-    if (!b) b = trjitt_fission_new(w.snap, w.sim_txs, n, &fo);
-    else if (trjitt_fission_rebind(b, w.snap, w.sim_txs, n) != 0) b = NULL;
+    if (!b) b = trjitt_fission_new(w.snap, given, n, &fo);
+    else if (trjitt_fission_rebind(b, w.snap, given, n) != 0) b = NULL;
     if (!b) { fprintf(stderr, "cannot create the batch\n"); return 2; }
     const uint64_t f1 = now_ns();
     if (trjitt_fission_extract(b) != 0) { fprintf(stderr, "extraction failed\n"); return 2; }
@@ -1012,7 +1298,7 @@ int main(int argc, char **argv) {
                getenv("FISSION_DUMP"), drc == 0 ? "ok" : "FAILED", st.n_fallback);
     }
 
-    const int ok = (bad_tx == 0U && bad_acct == 0U && derived_bad == 0U && st.native_mismatches == 0ULL && bad_tag == 0U);
+    const int ok = (bad_tx == 0U && bad_acct == 0U && derived_bad == 0U && kept_bad == 0U && st.native_mismatches == 0ULL && bad_tag == 0U);
     printf("%s\n", ok ? "PASS" : "FAIL");
     trjitt_fission_free(b);
     return ok ? 0 : 1;

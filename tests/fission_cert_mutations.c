@@ -12,9 +12,15 @@
  *   const   a constant of the tape has one bit changed
  *   guard   a GUARD is dropped
  *   range   a RANGE is dropped (its value stays)
+ *   limit   the guard that compares the units with the transaction's limit is dropped
+ *   derive  a derivation of an address searches where it should not (or the other way round), has a seed byte more or
+ *           less, or another word among its seeds
  *
- * A changed store or changed units are never right: accepting one is a failure. A constant may be of no
- * consequence, and a guard or range may follow from the others, so for those the test only counts.
+ * A changed store, changed units or a tape without its limit are never right: accepting one is a failure. (But for a
+ * store of 0 to the lamports of an account without data: that is one the transaction creates and closes again, which had
+ * no lamports before either, and of such an account the theorem says nothing else.) A constant may
+ * be of no consequence, a guard or range may follow from the others, and a derivation may be one whose seeds the guards
+ * fix, so for those the test only counts.
  */
 #include "lean_svm_jit.h"
 
@@ -23,11 +29,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { NOP = 0, OR = 10, GUARD = 46, STORE = 47, OUT = 48, RANGE = 51, STOREX = 53 };
+enum { NOP = 0, LOAD = 2, OR = 10, LEU = 28, GUARD = 46, STORE = 47, OUT = 48, RANGE = 51, STOREX = 53 };
 static uint64_t seed;
 static uint64_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; }
 
-typedef struct { uint64_t *w; uint64_t n, consts, n_consts, ops, n_ops; } Cert;
+typedef struct { uint64_t *w; uint64_t n, consts, n_consts, ops, n_ops, calls, n_calls; } Cert;
 
 /* Where the constants and operations are. */
 static void find(Cert *c) {
@@ -35,6 +41,37 @@ static void find(Cert *c) {
     for (uint64_t k = 0U; k < c->w[8]; k++) at += 4U + (c->w[at + 1U] + 7U) / 8U + (c->w[at + 2U] + 7U) / 8U + 2U * c->w[at + 3U];
     at += c->w[9] * 6U;
     c->consts = at; c->n_consts = c->w[10]; c->ops = at + c->n_consts; c->n_ops = c->w[11];
+    c->calls = c->ops + 2U * c->n_ops; c->n_calls = c->w[12];
+}
+
+/* The guard on the limit: its operand is a LEU whose right side is the LOAD of the word after the clock. */
+static int64_t limit_guard(const Cert *c) {
+    for (uint64_t i = 0U; i < c->n_ops; i++) {
+        const uint64_t g = c->w[c->ops + 2U * i], a = (g >> 16) & 0xFFFFU;
+        if ((g & 255U) != GUARD || a < c->n_consts) continue;
+        const uint64_t l = c->w[c->ops + 2U * (a - c->n_consts)], r = (l >> 32) & 0xFFFFU;
+        if ((l & 255U) != LEU || r < c->n_consts) continue;
+        const uint64_t *o = &c->w[c->ops + 2U * (r - c->n_consts)];
+        if ((o[0] & 255U) == LOAD && (o[1] >> 32) == (127ULL << 24) + 40ULL) return (int64_t)i;
+    }
+    return -1;
+}
+
+/* A store of 0 to the lamports of an account without data. */
+static int of_no_account(const Cert *c, uint64_t i) {
+    const uint64_t *o = &c->w[c->ops + 2U * i], slot = o[1] >> 56, off = (o[1] >> 32) & 0xFFFFFFU, v = (o[0] >> 16) & 0xFFFFU;
+    return (o[0] & 255U) == STORE && off == 0U && slot < c->w[7] && c->w[14U + 12U * slot + 2U] == 0U && v < c->n_consts && c->w[c->consts + v] == 0U;
+}
+
+/* A word of a derivation: which one it is, how many seed bytes, or an operand. Its index in `w`, or -1. */
+static int64_t derivation(const Cert *c) {
+    uint64_t at = c->calls, found[64], n = 0U;
+    for (uint64_t k = 0U; k < c->n_calls; k++) {
+        const uint64_t n_in = c->w[at + 11U], n_out = c->w[at + 12U];
+        if (c->w[at] && n + 3U <= 64U) { found[n++] = at; found[n++] = at + 1U; found[n++] = at + 13U + 3U * (rnd() % n_in) + 2U; }
+        at += 13U + 3U * n_in + 2U * n_out;
+    }
+    return n ? (int64_t)found[rnd() % n] : -1;
 }
 
 /* An operation of one of two kinds, or -1. */
@@ -48,8 +85,8 @@ static int64_t pick(const Cert *c, uint32_t a, uint32_t b) {
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: fission_cert_mutations CHANGES CERTIFICATE...\n"); return 2; }
-    static const char *const KIND[5] = {"store", "units", "const", "guard", "range"};
-    uint64_t made[5] = {0}, taken[5] = {0}, accepted = 0U, bad = 0U;
+    static const char *const KIND[7] = {"store", "units", "const", "guard", "range", "limit", "derive"};
+    uint64_t made[7] = {0}, taken[7] = {0}, accepted = 0U, bad = 0U;
     seed = getenv("CERT_SEED") ? strtoull(getenv("CERT_SEED"), NULL, 10) | 1U : 1U;
     seed *= 0x9E3779B97F4A7C15ULL;
     const uint32_t changes = (uint32_t)strtoul(argv[1], NULL, 10);
@@ -72,11 +109,12 @@ int main(int argc, char **argv) {
         if (trjitt_certify_fission_tape(ps, n_elf, c.w, c.n) != 1) { printf("%s: not certified\n", argv[a]); changes_of = 0U; }
         else { accepted++; changes_of = changes; }
         for (uint32_t m = 0U; m < changes_of; m++) {
-            const uint32_t k = m % 5U;
-            const int64_t i = k == 0U ? pick(&c, STORE, STOREX) : k == 1U ? pick(&c, OUT, OUT) : k == 2U ? (int64_t)(rnd() % c.n_consts) : k == 3U ? pick(&c, GUARD, GUARD) : pick(&c, RANGE, RANGE);
+            const uint32_t k = m % 7U;
+            const int64_t i = k == 0U ? pick(&c, STORE, STOREX) : k == 1U ? pick(&c, OUT, OUT) : k == 2U ? (int64_t)(rnd() % c.n_consts) : k == 3U ? pick(&c, GUARD, GUARD) : k == 4U ? pick(&c, RANGE, RANGE) : k == 5U ? limit_guard(&c) : derivation(&c);
             if (i < 0) continue;
-            uint64_t *const at_ = k == 2U ? &c.w[c.consts + (uint64_t)i] : &c.w[c.ops + 2U * (uint64_t)i], was[2] = {at_[0], at_[1]};
+            uint64_t *const at_ = k == 6U ? &c.w[i] : k == 2U ? &c.w[c.consts + (uint64_t)i] : &c.w[c.ops + 2U * (uint64_t)i], was[2] = {at_[0], at_[1]};
             const char *how = "";
+            if (k == 0U && of_no_account(&c, (uint64_t)i)) continue;
             switch (k) {
                 case 0:
                     switch (rnd() % 3U) {
@@ -87,13 +125,14 @@ int main(int argc, char **argv) {
                     break;
                 case 1: at_[0] &= ~(0xFFFFULL << 16); how = " of a constant"; break;
                 case 2: at_[0] ^= 1ULL << (rnd() % 64U); break;
-                case 3: at_[0] = NOP; at_[1] = 0U; break;
+                case 3: case 5: at_[0] = NOP; at_[1] = 0U; break;
+                case 6: at_[0] = (at_[0] == 1U || at_[0] == 2U) ? 3U - at_[0] : at_[0] + ((rnd() & 1U) && at_[0] ? UINT64_MAX : 1U); break;
                 default: at_[0] = OR | (at_[0] & 0xFFFF0000ULL) | (at_[0] & 0xFFFF0000ULL) << 16; break;     /* a | a */
             }
             if (at_[0] != was[0] || at_[1] != was[1]) {
                 const int32_t rc = trjitt_certify_fission_tape(ps, n_elf, c.w, c.n);
                 made[k]++; taken[k] += rc == 1;
-                if (rc == 1 && k < 2U) { bad++; printf("%s: accepted with operation %" PRId64 " changed: %s%s\n", argv[a], i, KIND[k], how); }
+                if (rc == 1 && (k < 2U || k == 5U)) { bad++; printf("%s: accepted with operation %" PRId64 " changed: %s%s\n", argv[a], i, KIND[k], how); }
             }
             at_[0] = was[0]; at_[1] = was[1];
         }
@@ -101,7 +140,7 @@ int main(int argc, char **argv) {
         free(b);
     }
     printf("%" PRIu64 " certificates accepted;", accepted);
-    for (uint32_t k = 0U; k < 5U; k++) printf(" %s: %" PRIu64 " of %" PRIu64 " changes refused%s", KIND[k], made[k] - taken[k], made[k], k < 4U ? "," : "\n");
+    for (uint32_t k = 0U; k < 7U; k++) printf(" %s: %" PRIu64 " of %" PRIu64 " changes refused%s", KIND[k], made[k] - taken[k], made[k], k < 6U ? "," : "\n");
     if (!accepted || !made[1]) { printf("FAILED: nothing was tested\n"); return 1; }
     printf("%s\n", bad ? "FAILED" : "PASS");
     return bad != 0U;

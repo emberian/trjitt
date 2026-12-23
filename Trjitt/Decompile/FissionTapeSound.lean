@@ -629,20 +629,18 @@ theorem envTM_spec {E : World} {Ps : Array Prog} {c : Cert} {M : Mem} {fin : TSt
     have hW := winsOk hw hreps hap
     refine Spec.guard fun hknown => ?_
     generalize hXd : ({ Ps := Ps, facts := factsOf tab vals c.tape.ops.toList {}, wins := withReps ws.toArray reps, calls := (callsOf c.tape vals).toArray, T := c.shape, tapeNodes := tab.nodes.size } : XEnv) = X
-    have hX : XOk E X fun i => deltaOf E ws.toArray[i]! := by rw [← hXd]; exact ⟨facts, hW, fun w a h1 h2 h3 h4 => winsKnown_ok hknown h1 h2 h3 h4⟩
+    have hX : XOk E X fun i => deltaOf E ws.toArray[i]! := by rw [← hXd]; exact ⟨facts, hW, fun w a h1 h2 h3 h4 => winsKnown_ok hknown h1 h2 h3 h4, derivesOk eP eM hform hrun eT vn vc rfl⟩
     have hC : CallsOk E X := callsOk eP eM hform hrun eT vn vc (by rw [← hXd]) (by rw [← hXd])
     have hXP : X.Ps = Ps := by rw [← hXd]
     have hXT : X.T = c.shape := by rw [← hXd]
     exact Spec.pure ⟨hform, hshape, vn, vc, ⟨_, hX⟩, hC, hXP, hXT⟩
   · exact Spec.fail
 
-/-- **A certified tape does what the transaction does.** On every state of the accounts where its guards hold,
-with system calls that keep their contracts (`BaseOk`) and accounts of different addresses, the transaction of
-the certificate's shape runs on the reference machine, with every program its programs call, to the accounts and
-the units the tape gives, or fails as recorded. -/
-theorem certifyFissionTape_sound {Ps : Array Prog} {c : Cert} (hc : certifyFissionTape Ps c = true) {base : Handlers} {M M' : Mem} {u : UInt64}
-    (hS : ∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) (hD : Distinct c.shape M) (ht : evalTape Ps c.tape M = some (M', u)) {fuel : Nat} (hfuel : c.limit ≤ fuel) :
-    u.toNat ≤ c.limit ∧ Promise base Ps fuel c M M' u := by
+/-- What the check of a tape says for every budget `L`: the units are within the certificate's limit, and a run that has
+as many as the tape takes does what the tape does. -/
+theorem certifyFissionTape_both {Ps : Array Prog} {c : Cert} (hc : certifyFissionTape Ps c = true) {base : Handlers} {M M' : Mem} {u : UInt64}
+    (hS : ∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) (hD : Distinct c.shape M) (ht : evalTape Ps c.tape M = some (M', u)) {L fuel : Nat} (hL : L < 2 ^ 40) (hfuel : L ≤ fuel) :
+    (u.toNat ≤ c.limit ∧ c.limit < 2 ^ 40) ∧ (u.toNat ≤ L → Promise base Ps fuel { c with limit := L } M M' u) := by
   unfold evalTape at ht
   rw [Option.map_eq_some_iff] at ht
   obtain ⟨fin, hrun, he⟩ := ht
@@ -674,63 +672,67 @@ theorem certifyFissionTape_sound {Ps : Array Prog} {c : Cert} (hc : certifyFissi
     have hlen : c.tape.ops.toList.length = c.tape.ops.size := by simp
     have hrefs := refs_lt hform
     obtain ⟨gheld, -⟩ := held hrun hform
-    by_cases hsl : c.limit < 2 ^ 40
-    · refine Spec.bind (runAll_spec (c0 := c.limit) (n := fuel) hX hC (by rw [eP, hXP]) (by rw [hXT, eM]; exact hD) (by omega) (base := base) (by rw [hXP, hXT, eM]; exact hS) (by omega) c.code _ 0 _ (fun j => by rw [hXT]; simp)) fun r hr => ?_
-      obtain ⟨okb, τ⟩ := r
-      obtain ⟨-, hr⟩ := hr
-      dsimp only at hr ⊢
-      refine Spec.bind Spec.table fun t1 ok1 => ?_
-      split
-      · rename_i un hun
-        obtain ⟨u1, u2⟩ := units_spec _ _ _ _ hrun hrefs (fun a ha => by cases ha) hun
-        refine Spec.guard fun hu => ?_
-        have hu := unitsOk_sound ok1 hrun eT (fun g hg => ?_) hu
-        · obtain ⟨b1, b2, b3, b4⟩ := hu
-          have uval : (opnd vals un).val E = fin.units := by rw [vc un (by omega), eT, u1]
-          rw [uval] at b4
-          have hends := hr (by omega) (X.T.start E.M) ⟨fun a c h => by simp at h, fun a v c h => by simp at h, fun a => .inl rfl⟩
-          have hcu : (c.limit : Int) - charge E τ = c.limit - fin.units.toNat := by omega
-          rw [show ((c.limit : Int) - (charge E { pc := 0, regs := #[], stk0 := 0 } : Nat)) = c.limit by simp [charge], hcu, hXT, hXP, eM] at hends
-          refine Spec.bind (Spec.except fun ss hss => hss) fun ss hss => ?_
-          obtain ⟨st1, st2⟩ := stores_spec hX.wins (fun k hk => by rw [vc k hk, eT]) _ _ _ hrun (by simp; omega) hrefs hss
-          simp only [List.append_nil] at st1
-          unfold finish Promise
-          rcases hends with ⟨d1, Mf, d2, d3⟩ | ⟨d1, d4, k, d2⟩
-          · replace d1 : okb = true := d1
-            rw [if_pos d1]
-            refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (deadOf_spec hX _) fun dead hdead => Spec.ensure fun hall => ⟨by omega, .inl ⟨Mf, d2, ?_⟩⟩
-            rw [st1, ← hXT]
-            exact stores_same hX eM (by rw [hXT]; exact hshape) d3 hdead hm hall
-          · replace d1 : okb = false := d1
-            rw [if_neg (by rw [d1]; decide)]
-            refine Spec.ensure fun hemp => ⟨by omega, .inr ⟨⟨k, d2⟩, ?_, d4⟩⟩
-            rw [st1, List.isEmpty_iff.mp hemp]
-            rfl
-        · unfold trueGuards at hg
-          rw [List.mem_filterMap] at hg
-          obtain ⟨o, ho, hg⟩ := hg
-          split at hg
-          · rename_i a
-            cases hg
-            obtain ⟨g1, g2⟩ := gheld a true ho
-            rw [vc a (by omega), eT]
-            simpa using g1
-          · cases hg
-      · exact Spec.fail
-    · -- a limit this large is refused
-      refine Spec.bind Spec.trivial fun r _ => ?_
-      obtain ⟨okb, τ⟩ := r
-      refine Spec.bind Spec.table fun t1 ok1 => ?_
-      dsimp only
-      split
-      · refine Spec.guard fun hu => ?_
-        exfalso
-        unfold unitsOk at hu
-        split at hu
-        · cases hu
-        · simp only [Bool.and_eq_true, decide_eq_true_eq] at hu
-          omega
-      · exact Spec.fail
+    refine Spec.bind (runAll_spec (c0 := L) (n := fuel) hX hC (by rw [eP, hXP]) (by rw [hXT, eM]; exact hD) (by omega) (base := base) (by rw [hXP, hXT, eM]; exact hS) (by omega) c.code _ 0 _ (fun j => by rw [hXT]; simp)) fun r hr => ?_
+    obtain ⟨okb, τ⟩ := r
+    obtain ⟨-, hr⟩ := hr
+    dsimp only at hr ⊢
+    refine Spec.bind Spec.table fun t1 ok1 => ?_
+    split
+    · rename_i un hun
+      obtain ⟨u1, u2⟩ := units_spec _ _ _ _ hrun hrefs (fun a ha => by cases ha) hun
+      refine Spec.guard fun hu => ?_
+      have hu := unitsOk_sound ok1 hrun eT (fun g hg => ?_) hu
+      · obtain ⟨b1, b2, b3, b4⟩ := hu
+        have uval : (opnd vals un).val E = fin.units := by rw [vc un (by omega), eT, u1]
+        rw [uval] at b4
+        by_cases hLu : fin.units.toNat ≤ L
+        case neg => exact Spec.trivial.mono fun _ _ => ⟨⟨by omega, b2⟩, fun h => absurd h hLu⟩
+        have hends := hr (by omega) (X.T.start E.M) ⟨fun a c h => by simp at h, fun a v c h => by simp at h, fun a => .inl rfl⟩
+        have hcu : (L : Int) - charge E τ = L - fin.units.toNat := by omega
+        rw [show ((L : Int) - (charge E { pc := 0, regs := #[], stk0 := 0 } : Nat)) = L by simp [charge], hcu, hXT, hXP, eM] at hends
+        refine Spec.bind (Spec.except fun ss hss => hss) fun ss hss => ?_
+        obtain ⟨st1, st2⟩ := stores_spec hX.wins (fun k hk => by rw [vc k hk, eT]) _ _ _ hrun (by simp; omega) hrefs hss
+        simp only [List.append_nil] at st1
+        unfold finish Promise
+        rcases hends with ⟨d1, Mf, d2, d3⟩ | ⟨d1, d4, k, d2⟩
+        · replace d1 : okb = true := d1
+          rw [if_pos d1]
+          refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (deadOf_spec hX _) fun dead hdead => Spec.ensure fun hall => ⟨⟨by omega, b2⟩, fun _ => .inl ⟨Mf, d2, ?_⟩⟩
+          rw [st1, ← hXT]
+          exact stores_same hX eM (by rw [hXT]; exact hshape) d3 hdead hm hall
+        · replace d1 : okb = false := d1
+          rw [if_neg (by rw [d1]; decide)]
+          refine Spec.ensure fun hemp => ⟨⟨by omega, b2⟩, fun _ => .inr ⟨⟨k, d2⟩, ?_, d4⟩⟩
+          rw [st1, List.isEmpty_iff.mp hemp]
+          rfl
+      · unfold trueGuards at hg
+        rw [List.mem_filterMap] at hg
+        obtain ⟨o, ho, hg⟩ := hg
+        split at hg
+        · rename_i a
+          cases hg
+          obtain ⟨g1, g2⟩ := gheld a true ho
+          rw [vc a (by omega), eT]
+          simpa using g1
+        · cases hg
+    · exact Spec.fail
+
+/-- **A certified tape does what the transaction does, with any budget that is enough for it.** The limit of the
+certificate does not matter: a transaction with `L` compute units runs as the tape says whenever the units the tape gives are
+at most `L`. -/
+theorem certifyFissionTape_budget {Ps : Array Prog} {c : Cert} (hc : certifyFissionTape Ps c = true) {base : Handlers} {M M' : Mem} {u : UInt64}
+    (hS : ∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) (hD : Distinct c.shape M) (ht : evalTape Ps c.tape M = some (M', u)) {L fuel : Nat} (hu : u.toNat ≤ L) (hL : L < 2 ^ 40) (hfuel : L ≤ fuel) :
+    Promise base Ps fuel { c with limit := L } M M' u := (certifyFissionTape_both hc hS hD ht hL hfuel).2 hu
+
+/-- **A certified tape does what the transaction does.** On every state of the accounts where its guards hold,
+with system calls that keep their contracts (`BaseOk`) and accounts of different addresses, the transaction of
+the certificate's shape runs on the reference machine, with every program its programs call, to the accounts and
+the units the tape gives, or fails as recorded. -/
+theorem certifyFissionTape_sound {Ps : Array Prog} {c : Cert} (hc : certifyFissionTape Ps c = true) {base : Handlers} {M M' : Mem} {u : UInt64}
+    (hS : ∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) (hD : Distinct c.shape M) (ht : evalTape Ps c.tape M = some (M', u)) {fuel : Nat} (hfuel : c.limit ≤ fuel) :
+    u.toNat ≤ c.limit ∧ Promise base Ps fuel c M M' u := by
+  obtain ⟨⟨h1, h2⟩, -⟩ := certifyFissionTape_both (L := 0) (fuel := 0) hc hS hD ht (by decide) (Nat.le_refl _)
+  exact ⟨h1, certifyFissionTape_budget hc hS hD ht h1 h2 hfuel⟩
 
 /-- **Two paths that hold on one state agree.** Certified paths of one shape and limit take the same units; both end,
 with the same accounts, or both fail. So it does not matter which of a structure's paths is tried first. -/
@@ -753,18 +755,79 @@ theorem certified_agree {Ps : Array Prog} {a b : Cert} (ha : certifyFissionTape 
   · injection r2 with e0 e1 e2
     exact ⟨units e2, .inl ⟨c1, c2, e1⟩⟩
 
+/-! ## The limit a transaction has -/
+
+theorem certifyFissionTape_form {Ps : Array Prog} {c : Cert} (hc : certifyFissionTape Ps c = true) : tapeOk c.tape = true := by
+  by_cases h : tapeOk c.tape = true
+  · exact h
+  · exfalso
+    have e : (certifyTM Ps c).run {} = .error "form" := by
+      unfold certifyTM envTM ensure
+      rw [if_neg h]
+      rfl
+    unfold certifyFissionTape certify? at hc
+    rw [e] at hc
+    cases hc
+
+theorem limitGuarded_sound {Ps : Array Prog} {t : FissionTape} {M M' : Mem} {u : UInt64} (hok : tapeOk t = true) (hg : limitGuarded t = true) (ht : evalTape Ps t M = some (M', u)) :
+    u ≤ readM M limitAt .b8 := by
+  unfold evalTape at ht
+  rw [Option.map_eq_some_iff] at ht
+  obtain ⟨fin, hrun, he⟩ := ht
+  obtain ⟨-, rfl⟩ := Prod.mk.inj he
+  unfold limitGuarded at hg
+  split at hg
+  · cases hg
+  · rename_i un hun
+    obtain ⟨u1, -⟩ := units_spec _ _ _ _ hrun (refs_lt hok) (fun a ha => by cases ha) hun
+    rw [List.any_eq_true] at hg
+    obtain ⟨o, ho, hg⟩ := hg
+    split at hg
+    · rename_i a
+      obtain ⟨g1, g2⟩ := (held hrun hok).1 a true ho
+      rw [Bool.and_eq_true, decide_eq_true_eq] at hg
+      obtain ⟨h1, hg⟩ := hg
+      split at hg
+      · rename_i x y hop
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hg
+        obtain ⟨⟨rfl, h2⟩, h3⟩ := hg
+        have hi : a - t.consts.size < t.ops.size := by omega
+        have hx := refs_of hok hi (a := x) (by rw [hop]; simp [FissionOp.refs])
+        have hy := refs_of hok hi (a := y) (by rw [hop]; simp [FissionOp.refs])
+        obtain ⟨s, s', b1, b2, b3⟩ := before hrun hi
+        rw [hop] at b3
+        cases b3
+        have v1 := defined b2 b1 rfl
+        obtain ⟨q, q', d1, d2, d3⟩ := before hrun (i := y - t.consts.size) (by omega)
+        rw [h3] at d3
+        cases d3
+        have v2 := defined d2 d1 rfl
+        rw [show t.consts.size + (a - t.consts.size) = a by omega, b1.v hx, b1.v hy] at v1
+        rw [show t.consts.size + (y - t.consts.size) = y by omega] at v2
+        rw [v1, v2, ← u1] at g1
+        by_cases g : fin.units ≤ readM M limitAt .b8
+        · exact g
+        · simp [BinOp.eval, bit, g] at g1
+      · cases hg
+    · cases hg
+
 /-- **What a 1 of `trjitt_certify_fission_tape` means**: the words are a certificate whose tape does
-what the transaction does with the programs `Ps`, each of them loaded from its ELF file (`progOf`). -/
+what the transaction does with the programs `Ps`, each of them loaded from its ELF file (`progOf`), and with whatever
+limit of compute units lies in its memory: where the limit is too low, the tape does not hold. -/
 theorem certifyWords_sound {Ps : Array Prog} {w : ByteArray} (h : certifyWords Ps w = 1) :
     ∃ c, parse w = .ok c ∧
       ∀ (base : Handlers) (M M' : Mem) (u : UInt64), (∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) → Distinct c.shape M → evalTape Ps c.tape M = some (M', u) →
-        ∀ fuel, c.limit ≤ fuel → u.toNat ≤ c.limit ∧ Promise base Ps fuel c M M' u := by
+        ∀ L fuel, (readM M limitAt .b8).toNat = L → L < 2 ^ 40 → L ≤ fuel → u.toNat ≤ L ∧ Promise base Ps fuel { c with limit := L } M M' u := by
   unfold certifyWords at h
   split at h
   · rename_i c h2
     split at h
     · rename_i hc
-      exact ⟨c, h2, fun base M M' u hS hD ht fuel hf => certifyFissionTape_sound hc hS hD ht hf⟩
+      rw [Bool.and_eq_true] at hc
+      refine ⟨c, h2, fun base M M' u hS hD ht L fuel hL hL' hf => ?_⟩
+      have hform : tapeOk c.tape = true := certifyFissionTape_form hc.1
+      have hle : u.toNat ≤ L := by rw [← hL]; exact UInt64.le_iff_toNat_le.mp (limitGuarded_sound hform hc.2 ht)
+      exact ⟨hle, certifyFissionTape_budget hc.1 hS hD ht hle hL' hf⟩
     · cases h
   · cases h
 

@@ -490,6 +490,15 @@ int trjitt_sim_snapshot_add_alt(TrjittSimSnapshot *snap,
                                 const uint8_t (*addresses)[32],
                                 uint32_t addr_count);
 
+/* `tx` with the accounts of its lookup tables among its own, as a legacy message has them: signers, then the
+ * other writable accounts (its own, then those looked up), then the read-only ones. It does what `tx` does.
+ * `pos[a]`, where not NULL, is where account `a` of `tx`, counted as its instructions count, stands in `out`.
+ * Returns 0, or -1 with the transaction's error in `err` (which may be NULL). `out` borrows the instruction
+ * data of `tx` and holds memory of its own until `trjitt_sim_tx_resolve_free`. */
+int  trjitt_sim_tx_resolve(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, TrjittSimTx *out,
+                           uint8_t pos[TRJITT_SIM_MAX_TX_ACCOUNTS], TrjittSimErr *err);
+void trjitt_sim_tx_resolve_free(TrjittSimTx *out);
+
 /* Seal the snapshot for lock-free concurrent read-only sharing across 1..256 workers. */
 int trjitt_sim_snapshot_seal(TrjittSimSnapshot *snap);
 

@@ -374,18 +374,21 @@ theorem callsOf_mem {vals : Array Atom} {c : CanonCall} (h : c ∈ callsOf t val
     exact ⟨i, j, List.mem_range.mp hi, hj, rfl⟩
   · cases h
 
-theorem callsOk {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = true) {fin : TSt}
+/-- What the tape's values say of its call `m`. -/
+theorem callsEval {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = true) {fin : TSt}
     (hrun : trun Ps t M t.ops.toList { vals := t.consts } = some fin) (hT : E.T = fin.vals) {vals : Array Atom}
-    (hn : vals.size = t.consts.size + t.ops.size) (hv : Canon E vals) {X : XEnv} (hX : X.calls = (callsOf t vals).toArray) (hXP : X.Ps = Ps) :
-    CallsOk E X := by
-  intro m hm P hPm
+    (hn : vals.size = t.consts.size + t.ops.size) (hv : Canon E vals) {X : XEnv} (hX : X.calls = (callsOf t vals).toArray) :
+    ∀ m, m < X.calls.size → ∃ k r0 outs, (X.calls[m]!.spec).eval Ps (X.calls[m]!.regs.map (Atom.val E)) (X.calls[m]!.ins.map (Atom.val E)) = some (k, r0, outs) ∧
+      E.T.getD X.calls[m]!.at' 0 = r0 ∧ (∀ i, i < X.calls[m]!.spec.outs.size → E.T.getD (X.calls[m]!.at' + 1 + i) 0 = outs.getD i 0) ∧
+      E.T.getD (X.calls[m]!.at' + 1 + X.calls[m]!.spec.outs.size) 0 = k.toUInt64 ∧ (X.calls[m]!.spec.derive.isNone || X.calls[m]!.spec.outs.size == 4) = true := by
+  intro m hm
   have hmem : X.calls[m]! ∈ callsOf t vals := by
     have := getElem!_mem' hm
     rw [hX] at this ⊢
     simpa using this
   obtain ⟨i, j, hi, hop, hc⟩ := callsOf_mem hmem
-  rw [hc] at hPm ⊢
-  dsimp only at hPm ⊢
+  rw [hc]
+  dsimp only
   have hopk := opOk_of hok hi
   unfold opOk at hopk
   rw [hop, Bool.and_eq_true] at hopk
@@ -397,17 +400,14 @@ theorem callsOk {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = tr
     rw [hcj] at hopk
     dsimp only at hopk
     simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hopk
-    obtain ⟨⟨k1, k2⟩, k3⟩ := hopk
+    obtain ⟨⟨⟨k0, k1⟩, k2⟩, k3⟩ := hopk
     have hcd : t.calls.getD j default = c := by rw [Array.getD_eq_getD_getElem?, hcj]; rfl
-    rw [hcd] at hPm ⊢
+    rw [hcd]
     obtain ⟨s, s', h1, h2, h3⟩ := before hrun hi
     rw [← hT] at h1 h2
     rw [hop] at h3
     simp only [tstep, hcj] at h3
-    rw [hXP] at hPm
-    rw [hPm] at h3
-    dsimp only at h3
-    cases hr : replay P c (c.regs.map s.v) (c.ins.map fun q => s.v q.2.2) with
+    cases hr : c.eval Ps (c.regs.map s.v) (c.ins.map fun q => s.v q.2.2) with
     | none => rw [hr] at h3; cases h3
     | some q =>
       obtain ⟨k, r0, outs⟩ := q
@@ -459,7 +459,7 @@ theorem callsOk {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = tr
         rw [show t.consts.size + i + 1 + q = t.consts.size + (i + 1 + q) by omega, this, hcd, g2, g3]
       refine ⟨k, r0, outs, by rw [e1, e2]; exact hr, defined h2 h1 rfl, fun q hq => ?_, ?_⟩
       · rw [value q (by omega), if_pos hq]
-      · rw [value _ (Nat.le_refl _), if_neg (Nat.lt_irrefl _)]
+      · exact ⟨by rw [value _ (Nat.le_refl _), if_neg (Nat.lt_irrefl _)], k0⟩
 
 /-! ## The windows -/
 
@@ -898,8 +898,63 @@ theorem chargeLin_val {E : World} {tb : Tab} (ok : Ok E tb) {τ : XSt} {l : Lin}
     grind
   · cases h
 
-/-- A re-run takes no more than its limit. -/
-theorem steps_le : ∀ (l : List FissionOp) (s s' : TSt), trun Ps t M l s = some s' → s.steps ≤ replayLimit → s'.steps ≤ replayLimit := by
+theorem callsOk {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = true) {fin : TSt}
+    (hrun : trun Ps t M t.ops.toList { vals := t.consts } = some fin) (hT : E.T = fin.vals) {vals : Array Atom}
+    (hn : vals.size = t.consts.size + t.ops.size) (hv : Canon E vals) {X : XEnv} (hX : X.calls = (callsOf t vals).toArray) (hXP : X.Ps = Ps) :
+    CallsOk E X := by
+  intro m hm hd P hPm
+  obtain ⟨k, r0, outs, h1, h2, h3, h4, -⟩ := callsEval hP hM hok hrun hT hn hv hX m hm
+  unfold CallSpec.eval at h1
+  rw [hd] at h1
+  dsimp only at h1
+  rw [← hXP, hPm, Option.bind_some] at h1
+  exact ⟨k, r0, outs, h1, h2, h3, h4⟩
+
+theorem derivesOk {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = true) {fin : TSt}
+    (hrun : trun Ps t M t.ops.toList { vals := t.consts } = some fin) (hT : E.T = fin.vals) {vals : Array Atom}
+    (hn : vals.size = t.consts.size + t.ops.size) (hv : Canon E vals) {X : XEnv} (hX : X.calls = (callsOf t vals).toArray) :
+    DerivesOk E X := by
+  intro m hm f n hd
+  obtain ⟨k, r0, outs, h1, h2, h3, h4, h5⟩ := callsEval hP hM hok hrun hT hn hv hX m hm
+  unfold CallSpec.eval at h1
+  rw [hd] at h1 h5
+  have h5 : X.calls[m]!.spec.outs.size = 4 := by simpa using h5
+  rw [h5] at h3 h4
+  exact ⟨k, r0, outs, h1, h2, h3, h4⟩
+
+theorem replayLimit_le : replayLimit ≤ callLimit := by decide
+
+/-- A call takes no more than its limit. -/
+theorem eval_le {Ps : Array Prog} {c : CallSpec} {rv iv : Array UInt64} {k : Nat} {r0 : UInt64} {outs : Array UInt64} (h : c.eval Ps rv iv = some (k, r0, outs)) : k ≤ callLimit := by
+  unfold CallSpec.eval at h
+  split at h
+  · unfold deriveWords at h
+    dsimp only at h
+    have hu : pdaUnits.toNat = 1500 := rfl
+    split at h
+    · split at h
+      · split at h
+        · rename_i hc
+          cases h
+          rw [hu]
+          unfold callLimit
+          omega
+        · cases h
+      · cases h
+    · split at h
+      · cases h
+        unfold callLimit
+        omega
+      · cases h
+  · rw [Option.bind_eq_some_iff] at h
+    obtain ⟨P, -, hr⟩ := h
+    unfold replay at hr
+    rw [Option.map_eq_some_iff] at hr
+    obtain ⟨⟨k2, t⟩, hrun, he⟩ := hr
+    cases he
+    exact Nat.le_trans (by simpa using rrun_le _ _ _ _ _ hrun) replayLimit_le
+
+theorem steps_le : ∀ (l : List FissionOp) (s s' : TSt), trun Ps t M l s = some s' → s.steps ≤ callLimit → s'.steps ≤ callLimit := by
   intro l
   induction l with
   | nil => intro s s' h hs; cases h; exact hs
@@ -913,15 +968,9 @@ theorem steps_le : ∀ (l : List FissionOp) (s s' : TSt), trun Ps t M l s = some
       · cases h1
       · split at h1
         · cases h1
-        · split at h1
-          · cases h1
-          · rename_i k r0 outs hr
-            cases h1
-            unfold replay at hr
-            rw [Option.map_eq_some_iff] at hr
-            obtain ⟨⟨k2, t⟩, hrun, he⟩ := hr
-            cases he
-            simpa using rrun_le _ _ _ _ _ hrun
+        · rename_i k r0 outs hr
+          cases h1
+          exact eval_le hr
     · split at h1 <;> cases h1; exact hs
     · rename_i w a p
       split at h1
@@ -933,7 +982,7 @@ theorem steps_le : ∀ (l : List FissionOp) (s s' : TSt), trun Ps t M l s = some
     · split at h1 <;> cases h1; exact hs
 
 theorem isSteps_le {E : World} {tb : Tab} (ok : Ok E tb) {fin : TSt} (hrun : trun Ps t M t.ops.toList { vals := t.consts } = some fin)
-    (hT : E.T = fin.vals) {x : Atom} (h : isSteps t tb x = true) : (x.val E).toNat ≤ replayLimit := by
+    (hT : E.T = fin.vals) {x : Atom} (h : isSteps t tb x = true) : (x.val E).toNat ≤ callLimit := by
   unfold isSteps at h
   split at h
   · rename_i i hg
@@ -972,7 +1021,7 @@ theorem unitsOk_sound {E : World} {tb : Tab} (ok : Ok E tb) {fin : TSt} (hrun : 
         induction τ.hops with
         | nil => simp
         | cons q hs ih => simp only [List.map_cons, List.sum_cons]; split <;> omega
-      have a2 : (τ.calls.map fun c => (c.val E).toNat).sum ≤ τ.calls.length * replayLimit := by
+      have a2 : (τ.calls.map fun c => (c.val E).toNat).sum ≤ τ.calls.length * callLimit := by
         rw [List.all_eq_true] at h2
         generalize τ.calls = cs at h2
         induction cs with

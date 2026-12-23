@@ -116,6 +116,9 @@ theorem Spec.trivial {x : TM α} : Spec E x fun _ => True := fun _ _ _ _ _ => Tr
 
 end
 
+theorem Spec.ite {E : World} {α : Type} {c : Prop} [Decidable c] {x y : TM α} {P : α → Prop} (h1 : c → Spec E x P) (h2 : ¬c → Spec E y P) :
+    Spec E (if c then x else y) P := by split; exact h1 ‹_›; exact h2 ‹_›
+
 theorem push_spec {E : World} (n : Node) : Spec E (push n) fun a => a.val E = n.val E := by
   intro t a t' h ok
   cases h

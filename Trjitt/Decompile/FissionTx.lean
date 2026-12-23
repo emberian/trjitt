@@ -193,12 +193,13 @@ def Lay.withData (L : Lay) (d : ByteArray) : Frame := { L.frame with base := bli
 /-! ## What a call asks for -/
 
 /-- Reading the caller's memory: `n` bytes at an address; which of its accounts has the address that
-lies at `a`; whether an account has one of some addresses; how long an account's data is now. `no` is a call that
-fails, or is not modelled. -/
+lies at `a`; whether the seeds that `n` descriptors describe all give the program `self` an address, and whether one of
+these is an account's; how long an account's data is now. `no` is a call that fails, or is not modelled. -/
 structure Look (m : Type → Type) where
   slice : UInt64 → UInt64 → m ByteArray
   acct : UInt64 → m Nat
-  anyKey : Nat → List ByteArray → m Bool
+  signers : ByteArray → ByteArray → Nat → m Unit
+  signed : ByteArray → ByteArray → Nat → Nat → m Bool
   len : Nat → m Nat
   no : ∀ {α : Type}, String → m α
 
@@ -212,40 +213,36 @@ structure Call where
   cost : Nat
   deriving Inhabited
 
-section
-variable {m : Type → Type} [Monad m] (K : Look m)
-
-def req (p : Bool) (why : String) : m Unit := if p then pure () else K.no why
-
 def u64 (b : ByteArray) (o : Nat) : UInt64 := Sbpf.readU64LE b o
 
+/-! The addresses a caller signs for, from memory that `rd` reads. -/
+
 /-- The bytes of the seeds `(pointer, length)` in `D`. -/
-def seedBytes (D : ByteArray) : Nat → Nat → ByteArray → m ByteArray
-  | 0, _, acc => pure acc
-  | k + 1, i, acc => do
-    req K (u64 D (16 * i + 8) ≤ 32) "long seed"
-    let b ← K.slice (u64 D (16 * i)) (u64 D (16 * i + 8))
-    seedBytes D k (i + 1) (acc ++ b)
+def seedBytes (rd : UInt64 → UInt64 → Option ByteArray) (D : ByteArray) : Nat → Nat → ByteArray → Option ByteArray
+  | 0, _, acc => some acc
+  | k + 1, i, acc =>
+    if u64 D (i * 16 + 8) ≤ 32 then (rd (u64 D (i * 16)) (u64 D (i * 16 + 8))).bind fun b => seedBytes rd D k (i + 1) (acc ++ b) else none
 
 /-- The address of the program `self` with these seeds, when there is one. -/
 def signerOf (seeds self : ByteArray) : Option ByteArray :=
   let h := sha256 (seeds ++ self ++ pdaMarker)
   if ed25519OnCurve h then none else some h
 
-/-- The address with the seeds `S`, `n` of them, before those that `rest` gives. -/
-def oneSigner (self S : ByteArray) (n : Nat) (rest : m (List ByteArray)) : m (List ByteArray) := do
-  let sd ← seedBytes K S n 0 .empty
-  match signerOf sd self with
-  | none => K.no "a signer that is no address"
-  | some h => do let l ← rest; return h :: l
+/-- The address that the `i`-th of the descriptors `D` gives. -/
+def signerAt (rd : UInt64 → UInt64 → Option ByteArray) (self D : ByteArray) (i : Nat) : Option ByteArray :=
+  if u64 D (i * 16 + 8) ≤ 16 then
+    (rd (u64 D (i * 16)) (u64 D (i * 16 + 8) * 16)).bind fun S => (seedBytes rd S (u64 D (i * 16 + 8)).toNat 0 .empty).bind fun sd => signerOf sd self
+  else none
 
 /-- The addresses the caller signs for. -/
-def signersOf (self : ByteArray) (D : ByteArray) : Nat → Nat → m (List ByteArray)
-  | 0, _ => pure []
-  | k + 1, i => do
-    req K (u64 D (16 * i + 8) ≤ 16) "seeds"
-    let S ← K.slice (u64 D (16 * i)) (u64 D (16 * i + 8) * 16)
-    oneSigner K self S (u64 D (16 * i + 8)).toNat (signersOf self D k (i + 1))
+def signersOf (rd : UInt64 → UInt64 → Option ByteArray) (self D : ByteArray) : Nat → Nat → Option (List ByteArray)
+  | 0, _ => some []
+  | k + 1, i => (signerAt rd self D i).bind fun h => (signersOf rd self D k (i + 1)).map fun l => h :: l
+
+section
+variable {m : Type → Type} [Monad m] (K : Look m)
+
+def req (p : Bool) (why : String) : m Unit := if p then pure () else K.no why
 
 /-- Among the account infos `I` the one that is the account whose input starts at `a`: where the
 caller keeps its length. Its pointers have to be the ones the caller was entered with. -/
@@ -264,7 +261,7 @@ def infoOf (rust : Bool) (I : ByteArray) (at' a dlen : UInt64) : Nat → Nat →
       return at' + q.toUInt64 + 16
 
 /-- The accounts of the call from the `i`-th on: the caller must have the rights it gives. -/
-def metasOf (L : Lay) (rust : Bool) (I : ByteArray) (nI : Nat) (iAt mAt : UInt64) (sig : List ByteArray) :
+def metasOf (L : Lay) (rust : Bool) (I : ByteArray) (nI : Nat) (iAt mAt : UInt64) (self S : ByteArray) (nS : Nat) :
     Nat → Nat → List (Use × UInt64 × Nat) → m (List (Use × UInt64 × Nat))
   | 0, _, acc => pure acc
   | k + 1, i, acc => do
@@ -281,11 +278,11 @@ def metasOf (L : Lay) (rust : Bool) (I : ByteArray) (nI : Nat) (iAt mAt : UInt64
     let mine := L.slots.toList.filter fun s => s.use.t = t
     let some s := mine.find? (·.dup.isNone) | K.no "account"
     req K (wr = 0 ∨ mine.any (·.use.writable)) "write privilege"
-    let pda ← if sg = 0 ∨ mine.any (·.use.signer) then pure true else K.anyKey t sig
+    let pda ← if sg = 0 ∨ mine.any (·.use.signer) then pure true else K.signed self S nS t
     req K pda "signer privilege"
     let dl ← K.len t
     let b ← infoOf K rust I iAt (0x400000000 + s.off.toUInt64) dl.toUInt64 nI 0
-    metasOf L rust I nI iAt mAt sig k (i + 1) (acc ++ [(⟨t, sg = 1, wr = 1⟩, b, dl)])
+    metasOf L rust I nI iAt mAt self S nS k (i + 1) (acc ++ [(⟨t, sg = 1, wr = 1⟩, b, dl)])
 
 /-- A repeated account has everywhere the rights that any of its entries up to there gives, and the
 ones before get them too. -/
@@ -297,7 +294,7 @@ def parseCall (T : Shape) (L : Lay) (rust : Bool) (r1 r2 r3 r4 r5 : UInt64) : m 
   req K (r3 ≤ 64 ∧ r5 ≤ 16) "call"
   let some self := (T.acct L.pid).key | K.no "program"
   let S ← K.slice r4 (r5 * 16)
-  let sig ← signersOf K self S r5.toNat 0
+  K.signers self S r5.toNat
   let h ← K.slice r1 (if rust then 48 else 40)
   let (kp, mAt, mN, dAt, dN) := if rust then (r1 + 48, u64 h 0, u64 h 16, u64 h 24, u64 h 40)
     else (u64 h 0, u64 h 8, u64 h 16, u64 h 24, u64 h 32)
@@ -305,7 +302,7 @@ def parseCall (T : Shape) (L : Lay) (rust : Bool) (r1 r2 r3 r4 r5 : UInt64) : m 
   let I ← K.slice r2 (r3 * (if rust then 48 else 56))
   let pid ← K.acct kp
   req K (T.acct pid).exec "program"
-  let l ← metasOf K L rust I r3.toNat r2 mAt sig mN.toNat 0 []
+  let l ← metasOf K L rust I r3.toNat r2 mAt self S r5.toNat mN.toNat 0 []
   let uniq := l.foldl (fun a x => if a.any fun y => y.1.t = x.1.t then a else a ++ [x]) []
   let us := merge (l.map (·.1))
   return { pid, uses := us, data := dAt, dataLen := dN
@@ -379,7 +376,8 @@ def findKey (T : Shape) (M : Mem) (ts : List Nat) (b : ByteArray) : Option Nat :
 def machineLook (T : Shape) (K : Mem) (L : Lay) (cfg : AgaveConfig) (M : Mem) (g : GuestMem) : Look Option where
   slice p n := readGuestSlice cfg g p n
   acct p := (readGuestSlice cfg g p 32).bind (findKey T K (L.slots.toList.map (·.use.t)))
-  anyKey t l := some (l.any fun b => (List.range 32).all fun j => keyOf T K t j = b.get! j)
+  signers self S n := (signersOf (readGuestSlice cfg g) self S n 0).map fun _ => ()
+  signed self S n t := (signersOf (readGuestSlice cfg g) self S n 0).map fun l => l.any fun b => (List.range 32).all fun j => keyOf T K t j = b.get! j
   len t := some (lenOf M t)
   no _ := none
 

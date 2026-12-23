@@ -173,6 +173,8 @@ static void sh_free(FxShadow *s) { free(s->e); free(s->bits); free(s->touched); 
 /* ---- the slicer -------------------------------------------------------------------------------- */
 
 typedef struct FxLam { uint32_t e[8]; uint64_t val; } FxLam;
+/* Seeds and program of a derivation: bytes and shadow entries. */
+typedef struct FxDerive { uint32_t kind, n, e[FX_CALL_MAX_IN * 8U]; uint8_t b[FX_CALL_MAX_IN * 8U]; } FxDerive;
 
 typedef struct FxAcct {
     FxShadow data, lam, key;
@@ -211,7 +213,7 @@ typedef struct FxCand {
     uint64_t   skip_rec;
     uint32_t   inner;       /* a call inside it was summarized: it stays a sequence of operations */
     uint32_t   n_own;       /* stores to its own frames, or UINT32_MAX when there were too many to list */
-    FxCandCell in[FX_CALL_MAX_IN];
+    FxCandCell in[FX_CAND_MAX_IN];
     FxCandCell out[FX_CALL_MAX_OUT];
     struct { uint32_t phys, width; } own[FX_CAND_OWN];
 } FxCand;
@@ -285,6 +287,7 @@ struct FxSlicer {
     FxPda    *pda;    uint32_t n_pda;
     uint32_t  pda_uses[FX_MAX_PDA];
     FxPda    *pda_cur;              /* the query of the syscall being delivered */
+    FxDerive  derive;               /* the same of a kept path */
     uint32_t  pda_live;
     uint32_t  cmp_node, cmp_live;   /* the result of the `sol_memcmp_` being delivered */
     FxIdent  *ident;  uint32_t n_ident;
@@ -475,7 +478,7 @@ static uint32_t fx_entries_node(FxSlicer *S, const uint32_t *e, uint32_t w, uint
         } else {
             uint32_t n = e[k] >> 3, b0 = e[k] & 7U;
             if (n == FX_POISON) { fx_bail(S, TRJITT_FISSION_BAIL_POISON); return FX_POISON; }
-            while (k + m < w && e[k + m] == SH_NODE(n, b0 + m)) m++;
+            while (k + m < w && b0 + m < 8U && e[k + m] == SH_NODE(n, b0 + m)) m++;     /* byte 8 would be the next node's first */
             piece = n;
             if (b0) piece = fx_bin(S, TRJITT_FX_SHR, fx_n(S, piece), fx_c(8ULL * b0));
             if (b0 + m < 8U) piece = fx_bin(S, TRJITT_FX_AND, fx_n(S, piece), fx_c((1ULL << (8U * m)) - 1ULL));
@@ -1261,12 +1264,62 @@ static void fx_pda_bytes(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t len, uin
     }
 }
 
-/* The derivation over the slices `(ptr, len)[0 .. cnt)` at `arr`. 1 when a parameter enters it, 0
- * when it is a constant of the path. A kept path derives nothing when it runs: it is for the seeds
- * it was recorded with, whatever else changes. */
+/* A derivation of a kept path, on whatever its seeds hold: the seeds `(ptr, len)[0 .. cnt)` at `arr` and the program
+ * at `pid` (NULL: `self`). 1 when a value enters it. Where the seeds are laid is a constant of the path; what they
+ * hold is, too, when they are too long for a call of the tape. */
+static int fx_derive_gather(FxSlicer *S, FxFrame *F, uint64_t arr, uint64_t cnt, uint8_t kind, uint64_t pid, const uint8_t *self) {
+    FxDerive *q = &S->derive;
+    uint32_t n = 0U, any = 0U;
+    fx_conc_range(S, F, arr, cnt * 16ULL);
+    for (uint64_t i = 0ULL; i < cnt; i++) {
+        const uint64_t p = fx_peek64(F, arr + i * 16ULL), l = fx_peek64(F, arr + i * 16ULL + 8ULL);
+        if (l > 32ULL || n + l + 32ULL > FX_CALL_MAX_IN * 8U) { fx_conc_slices(S, F, arr, cnt); if (!self) fx_conc_range(S, F, pid, 32ULL); return 0; }
+        fx_peek(F, p, q->b + n, l);
+        fx_get_entries(S, F, p, q->e + n, l);
+        n += (uint32_t)l;
+    }
+    if (self) { memcpy(q->b + n, self, 32U); memset(q->e + n, 0, 128U); }
+    else { fx_peek(F, pid, q->b + n, 32U); fx_get_entries(S, F, pid, q->e + n, 32U); }
+    q->kind = kind; q->n = n;
+    for (uint32_t k = 0U; k < n + 32U; k++) any |= q->e[k];
+    return any != 0U;
+}
+/* That derivation as a call of the tape, with its answer on this run. `out` is the address as the path knows it; the
+ * node of the bump, or 0 after `fx_bail`. */
+static uint32_t fx_derive_record(FxSlicer *S, const uint8_t addr[32], uint8_t bump, FxKey *out) {
+    const FxDerive *q = &S->derive;
+    if (S->n_calls >= FX_MAX_CALLS) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); return 0U; }
+    const uint32_t ki = S->n_calls++, len = q->n + 32U;
+    FxCall *k = &S->calls[ki];
+    memset(k, 0, sizeof(*k));
+    k->derive = q->kind; k->seed_len = q->n;
+    k->r0 = (q->kind == FX_PDA_FIND) ? bump : 0ULL;
+    k->steps = (uint32_t)((q->kind == FX_PDA_FIND) ? FX_PDA_UNITS * (256ULL - bump) : FX_PDA_UNITS);
+    for (uint32_t at = 0U; at < len; at += 8U) {
+        const uint32_t w = (len - at < 8U) ? len - at : 8U;
+        FxCallCell *c = &k->in[k->n_in++];
+        c->va = at; c->width = 8U;
+        memcpy(&c->v.val, q->b + at, w);
+        c->v.node = fx_entries_node(S, q->e + at, w, c->v.val);
+    }
+    k->n_out = 4U;
+    const uint32_t callf = fx_node(S, TRJITT_FX_CALLF, 0U, fx_c(0), fx_c(0), ki, k->r0);
+    memcpy(out->b, addr, 32U);
+    for (uint32_t j = 0U; j < 4U; j++) {
+        k->out[j].va = 8U * j; k->out[j].width = 8U;
+        memcpy(&k->out[j].v.val, addr + 8U * j, 8U);
+        const uint32_t on = fx_node(S, TRJITT_FX_CALLOUT, (uint8_t)j, fx_n(S, callf), fx_c(0), ki, k->out[j].v.val);
+        k->out[j].v.node = on;
+        for (uint32_t b = 0U; b < 8U; b++) out->e[8U * j + b] = SH_NODE(on, b);
+    }
+    (void)fx_node(S, TRJITT_FX_CALLOUT, 0xFFU, fx_n(S, callf), fx_c(0), ki, k->steps);
+    return S->bail ? 0U : callf;
+}
+
+/* The derivation over the slices `(ptr, len)[0 .. cnt)` at `arr`, for a batch. 1 when a parameter enters it, 0
+ * when it is a constant of the path. */
 static int fx_pda_gather(FxSlicer *S, FxFrame *F, uint64_t arr, uint64_t cnt, uint8_t kind, FxPda *q) {
     if (cnt > 16ULL) return 0;
-    if (S->keep) { fx_conc_slices(S, F, arr, cnt); return 0; }
     fx_conc_range(S, F, arr, cnt * 16ULL);
     uint32_t n = 0U, any = 0U;
     for (uint64_t i = 0ULL; i < cnt; i++) {
@@ -1354,7 +1407,7 @@ static void fx_cand_load(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t w, uint6
             if (va < c->in[j].va + c->in[j].width && c->in[j].va < va + w) { fx_cand_drop(S, c); break; }
         }
         if (c->impure || j < c->n_in) continue;
-        if (c->n_in == FX_CALL_MAX_IN) { fx_cand_drop(S, c); continue; }
+        if (c->n_in == FX_CAND_MAX_IN) { fx_cand_drop(S, c); continue; }
         c->in[j].va = va; c->in[j].width = w; c->in[j].val = val;
         memset(c->in[j].e, 0, sizeof(c->in[j].e));
         for (uint32_t k = 0U; k < w; k++) c->in[j].e[k] = sh_get(&F->stack, (uint32_t)phys + k);
@@ -1527,7 +1580,9 @@ static void fx_cpi_pre(FxSlicer *S, FxFrame *F, const uint64_t *r, int is_rust, 
         fx_conc_range(S, F, seeds_va, seeds_n * 16ULL);
         for (uint64_t s = 0ULL; s < seeds_n; s++) {
             FxPda *q = S->pda_cur;
-            const int sym = fx_pda_gather(S, F, fx_peek64(F, seeds_va + s * 16ULL), fx_peek64(F, seeds_va + s * 16ULL + 8ULL), FX_PDA_CREATE, q);
+            const uint64_t s_arr = fx_peek64(F, seeds_va + s * 16ULL), s_cnt = fx_peek64(F, seeds_va + s * 16ULL + 8ULL);
+            const int sym = (s_cnt > 16ULL) ? 0 : S->keep ? fx_derive_gather(S, F, s_arr, s_cnt, FX_PDA_CREATE, 0ULL, F->fi->program_id)
+                                                          : fx_pda_gather(S, F, s_arr, s_cnt, FX_PDA_CREATE, q);
             FxKey *k = &S->signer[n_sig++];
             memset(k, 0, sizeof(*k));
             if (S->bail) continue;
@@ -1543,10 +1598,11 @@ static void fx_cpi_pre(FxSlicer *S, FxFrame *F, const uint64_t *r, int is_rust, 
             const int off_curve = fx_pda_derive(msg, n, NULL, F->fi->program_id, k->b);
             if (!sym) continue;
             if (!off_curve) { fx_bail(S, TRJITT_FISSION_BAIL_TAPE); continue; }
-            memcpy(q->lit + q->n, F->fi->program_id, 32U);
-            memset(q->e + q->n, 0, 128U);
             uint8_t addr[32];
             memcpy(addr, k->b, 32U);
+            if (S->keep) { (void)fx_derive_record(S, addr, 1U, k); continue; }
+            memcpy(q->lit + q->n, F->fi->program_id, 32U);
+            memset(q->e + q->n, 0, 128U);
             (void)fx_pda_record(S, q, addr, 1U, k);
         }
     }
@@ -1717,9 +1773,10 @@ static void fx_sys_pre(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *r, 
             break;
         case SYS_CREATE_PDA: case SYS_TRY_FIND_PDA: {
             FxPda *q = S->pda_cur;
+            const uint8_t kind = (id == SYS_CREATE_PDA) ? FX_PDA_CREATE : FX_PDA_FIND;
             q->n = 0U;
-            S->pda_live = (uint32_t)fx_pda_gather(S, F, r[1], r[2], (id == SYS_CREATE_PDA) ? FX_PDA_CREATE : FX_PDA_FIND, q);
-            if (S->keep) { fx_conc_range(S, F, r[3], 32ULL); break; }
+            if (S->keep) { S->pda_live = (r[2] > 16ULL) ? 0U : (uint32_t)fx_derive_gather(S, F, r[1], r[2], kind, r[3], NULL); break; }
+            S->pda_live = (uint32_t)fx_pda_gather(S, F, r[1], r[2], kind, q);
             fx_pda_bytes(S, F, r[3], 32U, q->e + q->n, q->lit + q->n);
             for (uint32_t k = q->n; k < q->n + 32U; k++) if (q->e[k]) { q->lit[k] = 0U; S->pda_live = 1U; }
             if (r[2] > 16ULL) S->pda_live = 0U;
@@ -1809,6 +1866,14 @@ static void fx_sys_post(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *a,
                 FxKey k;
                 fx_peek(F, a[4], addr, 32U);
                 if (find) fx_peek(F, a[5], &bump, 1U);
+                if (S->keep) {
+                    const uint32_t bn = fx_derive_record(S, addr, bump, &k);
+                    if (!bn) break;
+                    fx_put_entries(S, F, a[4], k.e, 32ULL);
+                    const uint32_t be = SH_NODE(bn, 0U);
+                    if (find) fx_put_entries(S, F, a[5], &be, 1ULL);
+                    break;
+                }
                 const int at = fx_pda_record(S, S->pda_cur, addr, bump, &k);
                 if (at < 0) break;
                 fx_put_entries(S, F, a[4], k.e, 32ULL);
@@ -2567,8 +2632,18 @@ static void fx_hook_builtin(void *user, const TrjittSimFrameInfo *fi, int done, 
         F->rs[0] = S->pend_ix_any;
         if (S->pend_ix_any) memcpy(F->snap[0].e, S->pend_ix + 4U, 8U * sizeof(uint32_t));   /* the amount, bytes 4..12 */
         else memset(F->snap[0].e, 0, sizeof(F->snap[0].e));
-        if (S->pend_ix_any) {
-            for (uint32_t k = 0U; k < S->pend_ix_len; k++) if ((k < 4U || k >= 12U) && S->pend_ix[k]) fx_bail(S, TRJITT_FISSION_BAIL_BUILTIN);
+        /* the amount stays a value; which instruction it is, and what it says of an account's form, is fixed */
+        if (S->pend_ix_any) for (uint32_t k = 0U; k < S->pend_ix_len;) {
+            const uint32_t w = (k < 4U) ? 4U : 8U, m = (S->pend_ix_len - k < w) ? S->pend_ix_len - k : w;
+            uint32_t any = 0U;
+            uint64_t v = 0ULL;
+            for (uint32_t q = 0U; q < m; q++) any |= S->pend_ix[k + q];
+            memcpy(&v, fi->ix_data + k, m);
+            if (any && k != 4U) {
+                const uint32_t n = fx_entries_node(S, S->pend_ix + k, m, v);
+                if (n) fx_guard_cmp(S, TRJITT_FX_EQ, fx_n(S, n), fx_c(v));
+            }
+            k += m;
         }
         S->pend_ix_any = 0U;
         for (uint32_t i = 2U; i < fi->n_accts; i++) (void)fx_acct(S, fi, i);

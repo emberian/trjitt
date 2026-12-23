@@ -10,9 +10,6 @@ open Trjitt.Decompile.Sym (Rgn Shape rgnData)
 set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
-theorem Spec.ite {E : World} {α : Type} {c : Prop} [Decidable c] {x y : TM α} {P : α → Prop} (h1 : c → Spec E x P) (h2 : ¬c → Spec E y P) :
-    Spec E (if c then x else y) P := by split; exact h1 ‹_›; exact h2 ‹_›
-
 section
 variable {E : World} {F : FEnv} {δ : Nat → Int} {c0 : Int} {τ τ' : XSt} {s s' : VmState} {sys : SyscallHandler}
 

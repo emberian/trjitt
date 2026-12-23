@@ -1403,9 +1403,11 @@ static void test_region_mem(void) {
 #define FX_WORDS 128U
 #define FX_WORD_AT ((1U << 24) + 8U)     /* account 1's data in the tape's memory, */
 #define FX_WORD_VA 10432                 /* and in the program's input */
-static uint32_t certify_words(uint64_t w[FX_WORDS], const uint64_t (*ops)[2], uint32_t n_ops, uint64_t units) {
+#define FX(op, aux, a, b, c, imm) {(uint64_t)(op) | (uint64_t)(aux) << 8 | (uint64_t)(a) << 16 | (uint64_t)(b) << 32 | (uint64_t)(c) << 48, (uint64_t)(imm) << 32}
+/* `limit`: the tape compares its units (constant 2) with the limit in its memory, after the clock. */
+static uint32_t certify_words(uint64_t w[FX_WORDS], const uint64_t (*ops)[2], uint32_t n_ops, uint64_t units, int limit) {
     uint32_t n = 0U;
-    const uint64_t head[14] = {2U, 1000U, 0U, 0U, 0U, 0U, 0U, 2U, 1U, 0U, 3U, n_ops, 0U, 0U};  /* two accounts, one instruction, three constants */
+    const uint64_t head[14] = {3U, 1000U, 0U, 0U, 0U, 0U, 0U, 2U, 1U, 0U, 3U, n_ops + (limit ? 3U : 0U), 0U, 0U};  /* two accounts, one instruction, three constants */
     for (uint32_t i = 0U; i < 14U; i++) w[n++] = head[i];
     const uint64_t accts[2][4] = {{1U | 2U | 16U, 0U, 0U, 0U}, {1U | 4U | 8U, UINT64_MAX, 8U, 0U}};    /* the program; a signer's, writable */
     for (uint32_t a = 0U; a < 2U; a++) {
@@ -1417,9 +1419,10 @@ static uint32_t certify_words(uint64_t w[FX_WORDS], const uint64_t (*ops)[2], ui
     for (uint32_t i = 0U; i < 5U; i++) w[n++] = ix[i];
     w[n++] = 5U; w[n++] = 1U; w[n++] = units;
     for (uint32_t i = 0U; i < n_ops; i++) { w[n++] = ops[i][0]; w[n++] = ops[i][1]; }
+    const uint64_t last[3][2] = {FX(2, 8, 0, 0, 0, (127U << 24) + 40U), FX(28, 0, 2, 3U + n_ops, 0, 0), FX(46, 1, 4U + n_ops, 0, 0, 0)};    /* LOAD, LEU, GUARD */
+    for (uint32_t i = 0U; limit && i < 3U; i++) { w[n++] = last[i][0]; w[n++] = last[i][1]; }
     return n;
 }
-#define FX(op, aux, a, b, c, imm) {(uint64_t)(op) | (uint64_t)(aux) << 8 | (uint64_t)(a) << 16 | (uint64_t)(b) << 32 | (uint64_t)(c) << 48, (uint64_t)(imm) << 32}
 
 static void test_certify_fission_tape(void) {
     const SbpfWord prog[8] = {
@@ -1447,10 +1450,11 @@ static void test_certify_fission_tape(void) {
         {"a range that is too wide", window, 8U, 6U, 0}, {"other compute units", good, 6U, 7U, 0}, {"an unknown operation", unknown, 6U, 6U, -1}};
     uint64_t w[FX_WORDS];
     for (size_t i = 0U; i < sizeof(t) / sizeof(t[0]); i++) {
-        const uint32_t n = certify_words(w, t[i].ops, t[i].n, t[i].units);
+        const uint32_t n = certify_words(w, t[i].ops, t[i].n, t[i].units, 1);
         CHECK(trjitt_certify_fission_tape(ps, 1U, w, n) == t[i].want, t[i].what);
     }
-    const uint32_t n = certify_words(w, good, 6U, 6U);
+    CHECK(trjitt_certify_fission_tape(ps, 1U, w, certify_words(w, good, 6U, 6U, 0)) == 0, "a tape that does not ask for its limit");
+    const uint32_t n = certify_words(w, good, 6U, 6U, 1);
     CHECK(trjitt_certify_fission_tape(ps, 1U, w, n - 1U) == -1, "a certificate cut short");
     CHECK(trjitt_certify_fission_tape(ps, 0U, w, n) == 0, "a program that is not there");
     CHECK(trjitt_certify_fission_tape(NULL, 1U, w, n) == -1 && trjitt_certify_fission_tape(ps, 1U, NULL, n) == -1, "missing arguments");

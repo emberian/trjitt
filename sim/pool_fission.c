@@ -26,13 +26,15 @@
 #define FX_TAPE_OPS    16384U
 #define FX_TAPE_CSE    (2U * FX_TAPE_OPS)      /* never more than half full: every value is found again */
 #define FX_TAPE_PARAMS 2048U
-#define FX_TAPE_CALLS  16U
+#define FX_TAPE_CALLS  48U
 #define FX_TAPE_PATCH  512U
 #define FX_PARAM       0x8000U          /* operand of a tape under construction: a parameter */
 #define FX_SEGMENT     16384U           /* transactions a trial reduction looks ahead */
 #define FX_ASK         256U             /* of those that no path holds for: how many are asked why */
 #define FX_WARM        8U               /* interpreted runs before a tape is compiled on demand */
 #define FX_PDA_STEP    1500ULL          /* compute units per bump a search tries */
+#define FX_CU_MAX      1400000U         /* no transaction has more */
+#define FX_CU_BUILTIN  150U             /* what a ComputeBudget instruction takes */
 
 static uint64_t fx_now(void) {
     struct timespec ts;
@@ -329,7 +331,10 @@ typedef struct FxCalleeEnt { FxCall c; uint8_t known[5]; FxCalleeFn fn; struct F
 struct TrjittFissionBatch {
     /* of the batch at hand: all of it is in the pools */
     const TrjittSimSnapshot *snap;
-    const TrjittSimTx       *txs;
+    const TrjittSimTx       *txs;       /* the caller's, or `resolved` */
+    TrjittSimTx             *resolved;  /* them with the accounts of their lookup tables, */
+    uint32_t                *own_tx;    /* and which of these hold memory */
+    size_t                   n_own_tx;
     size_t                   n;
 
     uint64_t  *tab; size_t tab_cap;         /* addresses: see `fx_tab_put` */
@@ -569,32 +574,30 @@ static uint64_t fx_tab_get(const TrjittFissionBatch *b, const uint8_t *k, uint64
 
 static const uint8_t FX_COMPUTE_BUDGET[32] = { 3, 6, 70, 111, 229, 33, 23, 50, 255, 236, 173, 186, 114, 195, 155, 231,
                                                188, 140, 229, 187, 197, 247, 18, 107, 44, 67, 155, 58, 64, 0, 0, 0 };
-static const uint8_t FX_SYSTEM[32] = { 0 };
 
-/* The bytes of instruction `ix` that may be parameters: all of a program's instruction data,
- * the amount of a System transfer or account creation, nothing of a ComputeBudget request. */
+/* The bytes of instruction `ix` that may be parameters: all but those of a ComputeBudget request, which are
+ * the transaction's limits. What a path needs of them it asks of them itself: a program that branches on its
+ * first byte leaves a guard on that byte, and so does the slicer on the number of a System instruction. */
 static void fx_param_range(const TrjittSimTx *tx, uint32_t ix, uint32_t *lo, uint32_t *hi) {
     const TrjittSimCompiledIx *c = &tx->instructions[ix];
     const uint8_t *prog = tx->static_accounts[c->program_id_index % tx->static_accounts_len];
     *lo = 0U; *hi = 0U;
     if (c->program_id_index >= tx->static_accounts_len || memcmp(prog, FX_COMPUTE_BUDGET, 32U) == 0) return;
-    if (memcmp(prog, FX_SYSTEM, 32U) == 0) {
-        uint32_t op = 0xFFFFFFFFU;
-        if (c->data_len >= 12U) memcpy(&op, c->data, 4U);
-        if (op == 0U || op == 2U) { *lo = 4U; *hi = 12U; }
-        return;
-    }
     *hi = (c->data_len <= FX_IX_PARAM_BYTES) ? c->data_len : 0U;
 }
 
+/* With both rules nothing depends on what a ComputeBudget instruction says. */
+#define FX_HOST_RULES (TRJITT_SIM_HOST_LIMITS | TRJITT_SIM_HOST_FEE)
+/* The limit of compute units is not part of a structure: whoever takes a path compares what it takes with
+ * the limit he has. (It is, where the fee is computed from it.) */
 static int fx_same_header(const TrjittSimTx *a, const TrjittSimTx *b) {
     return a->num_required_signatures == b->num_required_signatures && a->num_readonly_signed == b->num_readonly_signed &&
            a->num_readonly_unsigned == b->num_readonly_unsigned && a->static_accounts_len == b->static_accounts_len &&
            a->instructions_len == b->instructions_len && a->host_rules == b->host_rules &&
-           (!(a->host_rules & TRJITT_SIM_HOST_LIMITS) || (a->cu_limit == b->cu_limit && a->heap_bytes == b->heap_bytes));
+           (!(a->host_rules & TRJITT_SIM_HOST_LIMITS) ||
+            (a->heap_bytes == b->heap_bytes && ((a->host_rules & TRJITT_SIM_HOST_FEE) || a->cu_limit == b->cu_limit)));
 }
-/* With both rules nothing depends on what a ComputeBudget instruction says. */
-#define FX_HOST_RULES (TRJITT_SIM_HOST_LIMITS | TRJITT_SIM_HOST_FEE)
+static inline uint64_t fx_limit_of(const TrjittSimTx *tx) { return tx->cu_limit > FX_CU_MAX ? FX_CU_MAX : tx->cu_limit; }
 /* The same instructions over the same positions, up to bytes that may be parameters. The programs
  * are compared by the caller: `fx_param_range` is asked about `a` only. */
 static int fx_same_ixs(const TrjittSimTx *a, const TrjittSimTx *b) {
@@ -1426,7 +1429,10 @@ static void fx_slice_one(TrjittFissionBatch *b, uint32_t tid, uint32_t fi, size_
     memset(p, 0, sizeof(*p));
     p->from = (uint32_t)i;
     if (b->tx[i].alone) { p->bail = TRJITT_FISSION_BAIL_ALIAS; return; }
-    if (fx_slice_tx(b->slicers[tid], tx, &b->sim, st, n_st, (const uint8_t (*)[32])req, n_req,
+    /* recorded with all the units there can be, where only the limit depends on them; every member has its own */
+    TrjittSimTx most = *tx;
+    if ((tx->host_rules & FX_HOST_RULES) == FX_HOST_RULES) most.cu_limit = FX_CU_MAX;
+    if (fx_slice_tx(b->slicers[tid], &most, &b->sim, st, n_st, (const uint8_t (*)[32])req, n_req,
                     (f->pmask || f->has_sym) ? &sym : NULL, &rp) != 0) { p->bail = TRJITT_FISSION_BAIL_ENGINE; return; }
     uint64_t *c = th->st;
     c[0] += rp.insns; c[1] += rp.tainted_insns; c[2] += rp.sliced_frames; c[3] += rp.native_frames;
@@ -1768,7 +1774,7 @@ static uint32_t fx_tp_same_call(const FxTape *t, const FxShapeCall *sc) {
     for (uint32_t i = 0U; i < t->n_calls; i++) {
         const FxShapeCall *o = &t->calls[i];
         const FxCall *q = &o->c;
-        if (q->prog != k->prog || q->entry_pc != k->entry_pc || q->r10 != k->r10 || q->own_lo != k->own_lo || q->n_in != k->n_in ||
+        if (q->derive != k->derive || q->seed_len != k->seed_len || q->prog != k->prog || q->entry_pc != k->entry_pc || q->r10 != k->r10 || q->own_lo != k->own_lo || q->n_in != k->n_in ||
             q->n_out != k->n_out || memcmp(o->reg, sc->reg, sizeof(o->reg)) != 0) continue;
         uint32_t same = 1U;
         for (uint32_t j = 0U; j < k->n_in && same; j++) same = q->in[j].va == k->in[j].va && q->in[j].width == k->in[j].width && o->in[j] == sc->in[j];
@@ -1957,6 +1963,9 @@ static void fx_fold_kept(const FxRec *p, FxTape *t, const FxFv *fv, FxFv cost) {
     FxFv u = fx_tp_bin(t, TRJITT_FX_ADD, cost, fx_fc(p->units), 0);
     if (raw->skip_node) u = fx_tp_bin(t, TRJITT_FX_SUB, fx_tp_bin(t, TRJITT_FX_ADD, u, fx_fc(raw->skip_rec), 0), fv[raw->skip_node], 0);
     if (u.sym) fx_tp_guard(t, fx_tp_bin(t, TRJITT_FX_LEU, u, fx_fc(p->units + p->cu_room), 0), 1U);
+    /* and within what the transaction has that runs it (`limitGuarded`, `Trjitt/Decompile/FissionBudget.lean`) */
+    const FxFv lim = fx_fs(fx_tp_op(t, TRJITT_FX_LOAD, 8U, 0U, 0U, 0U, 0U, FX_AT_LIMIT, 1));
+    (void)fx_tp_op(t, TRJITT_FX_GUARD, 1U, fx_tp_op(t, TRJITT_FX_LEU, 0U, fx_tp_ref(t, u), lim.ref, 0U, 0U, 0U, 1), 0U, 0U, 0U, 0U, 1);
     (void)fx_tp_op(t, TRJITT_FX_OUT, 0U, fx_tp_ref(t, u), 0U, 0U, 0U, 0U, 0);
     for (uint32_t s = 0U; s < raw->n_sinks; s++) {
         const FxSink *k = &raw->sinks[s];
@@ -2049,7 +2058,8 @@ static void fx_fold_path(const TrjittFissionBatch *b, const FxClass *cl, const F
                 uint64_t reg[5], inv[FX_CALL_MAX_IN];
                 for (uint32_t j = 0U; j < 5U; j++) reg[j] = rg[j].c;
                 for (uint32_t j = 0U; j < k->n_in; j++) inv[j] = in[j].c;
-                const int steps = fx_call_replay(k, reg, inv, &cr[n->x].r0, cr[n->x].out);
+                const int steps = k->derive ? (int)fx_pda_site(k->derive, k->seed_len, inv, &cr[n->x].r0, cr[n->x].out)
+                                            : fx_call_replay(k, reg, inv, &cr[n->x].r0, cr[n->x].out);
                 if (steps < 0) { t->bad = -1; break; }
                 cr[n->x].steps = (uint64_t)steps;
                 if (b->keep) cost = fx_tp_bin(t, TRJITT_FX_ADD, cost, fx_fc((uint64_t)steps - (uint64_t)k->steps), 0);
@@ -2076,7 +2086,7 @@ static void fx_fold_path(const TrjittFissionBatch *b, const FxClass *cl, const F
                     t->n_calls++;
                 }
                 cr[n->x].at = r.ref;
-                if (b->keep) cost = fx_tp_bin(t, TRJITT_FX_ADD, cost, fx_tp_bin(t, TRJITT_FX_SUB, fx_fs((uint16_t)(r.ref + 1U + k->n_out)), fx_fc(k->steps), 0), 0);
+                if (b->keep && k->derive != FX_PDA_CREATE) cost = fx_tp_bin(t, TRJITT_FX_ADD, cost, fx_tp_bin(t, TRJITT_FX_SUB, fx_fs((uint16_t)(r.ref + 1U + k->n_out)), fx_fc(k->steps), 0), 0);
             }
         } else if (n->op == TRJITT_FX_CALLOUT) {
             const uint32_t ci = n->x;
@@ -2174,7 +2184,7 @@ static FxShape *fx_intern(TrjittFissionBatch *b, const FxTape *t) {
         }
         for (uint32_t c = 0U; c < t->n_calls && same; c++) {
             const FxShapeCall *x = &s->calls[c], *y = &t->calls[c];
-            same = x->c.prog == y->c.prog && x->c.entry_pc == y->c.entry_pc && x->c.r10 == y->c.r10 && x->c.n_in == y->c.n_in &&
+            same = x->c.derive == y->c.derive && x->c.seed_len == y->c.seed_len && x->c.prog == y->c.prog && x->c.entry_pc == y->c.entry_pc && x->c.r10 == y->c.r10 && x->c.n_in == y->c.n_in &&
                    x->c.n_out == y->c.n_out && memcmp(x->c.in, y->c.in, sizeof(y->c.in)) == 0 && memcmp(x->c.out, y->c.out, sizeof(y->c.out)) == 0;
             for (uint32_t j = 0U; j < 5U && same; j++) same = x->reg[j] == REF(y->reg[j]);
             for (uint32_t j = 0U; j < y->c.n_in && same; j++) same = x->in[j] == REF(y->in[j]);
@@ -2302,13 +2312,17 @@ static void fx_job_fold(TrjittFissionBatch *b, uint32_t tid) {
 /* Run the callee of a call site: its native code where there is some, else the interpreter. */
 static int64_t fx_call_site(void *ctx, FxCallBlk *blk) {
     FxShapeCall *sc = (FxShapeCall *)ctx;
+    if (sc->c.derive) return fx_pda_site(sc->c.derive, sc->c.seed_len, blk->in, &blk->r0, blk->out);
     int64_t st = sc->native ? sc->native(blk) : -1;
     if (st < 0) st = fx_call_replay(&sc->c, blk->reg, blk->in, &blk->r0, blk->out);
     return st;
 }
 /* The same where only the call site itself is to be had: a path shared with other processes. A callee
  * that leaves what its native code covers means that the path does not hold. */
-static int64_t fx_call_site_native(void *ctx, FxCallBlk *blk) { return ((const FxShapeCall *)ctx)->native(blk); }
+static int64_t fx_call_site_native(void *ctx, FxCallBlk *blk) {
+    const FxShapeCall *sc = (const FxShapeCall *)ctx;
+    return sc->c.derive ? fx_pda_site(sc->c.derive, sc->c.seed_len, blk->in, &blk->r0, blk->out) : sc->native(blk);
+}
 /* The same in Phase 3, where the callee's own results are there to be compared with what native
  * arithmetic said they were in Phase 2. */
 static int64_t fx_call_site_checked(void *ctx, FxCallBlk *blk) {
@@ -2817,6 +2831,22 @@ static void fx_job_union(TrjittFissionBatch *b, uint32_t tid) {
 }
 
 /* Which transactions may take which paths, and with what parameters: transactions [adm_lo, adm_hi). */
+/* What transaction `i` has left of its limit after what the record took. */
+static uint64_t fx_room_of(const TrjittFissionBatch *b, size_t i, const FxFam *f, const FxRec *rec) {
+    (void)f;
+    if (!(b->txs[i].host_rules & TRJITT_SIM_HOST_LIMITS)) return rec->cu_room;
+    const uint64_t lim = fx_limit_of(&b->txs[i]);
+    return lim > rec->units ? lim - rec->units : 0ULL;
+}
+/* May a transaction with this limit take the record at all? One that ran out of units, or was charged all of
+ * them, is for its own limit only. */
+static int fx_limit_fits(const TrjittFissionBatch *b, size_t i, const FxRec *rec) {
+    const TrjittSimTx *tx = &b->txs[i];
+    if (!(tx->host_rules & TRJITT_SIM_HOST_LIMITS)) return 1;
+    const uint64_t with = (tx->host_rules & TRJITT_SIM_HOST_FEE) ? FX_CU_MAX : fx_limit_of(&b->txs[rec->from]), has = fx_limit_of(tx);
+    return has == with || (rec->units <= has && !(rec->err.kind != TRJITT_SIM_OK && rec->units >= with));
+}
+
 static void fx_job_admit(TrjittFissionBatch *b, uint32_t tid) {
     FxThread *th = &b->th[tid];
     uint64_t raw[FX_TAPE_PARAMS], uout[FX_UNION_OUTS];
@@ -2858,6 +2888,7 @@ static void fx_job_admit(TrjittFissionBatch *b, uint32_t tid) {
                 }
                 if (ok) m |= 1U << k;
             }
+            for (uint32_t k = 0U; k < f->n_rec; k++) if (((m >> k) & 1U) && !fx_limit_fits(b, i, &f->rec[k])) m &= ~(1U << k);
             c->adm[t->rank] = m;
         }
     }
@@ -3625,7 +3656,7 @@ static void fx_job_post(TrjittFissionBatch *b, uint32_t tid) {
                 delta += d;
                 if (d > 0) longer += (uint64_t)d;
             }
-            if (longer > rec->cu_room) {
+            if (longer > fx_room_of(b, i, f, rec)) {
                 t->force_full = 1U;
                 __atomic_store_n(&b->redo, 1, __ATOMIC_RELAXED);
                 continue;
@@ -3716,11 +3747,30 @@ static void fx_job_setup(TrjittFissionBatch *b, uint32_t tid) {
     }
 }
 
+static void fx_drop_resolved(TrjittFissionBatch *b) {
+    for (size_t i = 0U; i < b->n_own_tx; i++) trjitt_sim_tx_resolve_free(&b->resolved[b->own_tx[i]]);
+    free(b->resolved); free(b->own_tx);
+    b->resolved = NULL; b->own_tx = NULL; b->n_own_tx = 0U;
+}
+
 /* Take up a batch. */
 static int fx_bind(TrjittFissionBatch *b, const TrjittSimSnapshot *snap, const TrjittSimTx *txs, size_t n) {
     if (!snap || (!txs && n) || n >= TRJITT_FISSION_NONE) return -1;
     for (size_t i = 0U; i < n; i++) if (txs[i].static_accounts_len == 0U || txs[i].static_accounts_len > TRJITT_SIM_MAX_TX_ACCOUNTS || !txs[i].static_accounts) return -1;
-    b->snap = snap; b->txs = txs; b->n = n;
+    fx_drop_resolved(b);
+    for (size_t i = 0U; i < n; i++) {
+        if (!txs[i].address_table_lookups_len) continue;
+        if (!b->resolved) {
+            b->resolved = (TrjittSimTx *)malloc(n * sizeof(TrjittSimTx));
+            b->own_tx = (uint32_t *)malloc(n * 4U);
+            if (!b->resolved || !b->own_tx) return -1;
+            memcpy(b->resolved, txs, n * sizeof(TrjittSimTx));
+        }
+        /* one whose tables cannot be read stays as it is: executing it gives the error */
+        TrjittSimTx r;
+        if (trjitt_sim_tx_resolve(snap, &txs[i], &r, NULL, NULL) == 0) { b->resolved[i] = r; b->own_tx[b->n_own_tx++] = (uint32_t)i; }
+    }
+    b->snap = snap; b->txs = b->resolved ? b->resolved : txs; b->n = n;
     b->tx = (FxTx *)fx_zalloc(&b->pool, (n + 1U) * sizeof(FxTx));
     b->umask = (__uint128_t *)fx_alloc(&b->pool, (n + 1U) * sizeof(__uint128_t));
     b->tmpl_of = (uint32_t *)fx_alloc(&b->pool, (n + 1U) * 4U);
@@ -3818,6 +3868,7 @@ void trjitt_fission_free(TrjittFissionBatch *b) {
     }
     if (b->slicers) for (uint32_t t = 0U; t < b->opt.threads; t++) fx_slicer_free(b->slicers[t]);
     fx_pool_free(&b->pool);
+    fx_drop_resolved(b);
     if (b->full_worker) trjitt_sim_worker_free(b->full_worker);
     if (b->full_res) { trjitt_sim_result_clear(b->full_res); free(b->full_res); }
     free(b->full_run);
@@ -4135,13 +4186,19 @@ typedef struct FxKept {
 } FxKept;
 
 #define FX_KIN_PATHS 48U
+#define FX_KIN_CHUNK 64U                /* structures are allocated so many at a time and never move */
+#define FX_KIN_CHUNKS 1024U
 #define FX_SHARED_KIN 2048U             /* structures of a store in shared memory, */
 #define FX_PATH_ROOM  (4U << 20)        /* and what has to be left of either memory to record another path */
-typedef struct FxKin {                  /* a structure */
+/* A structure. All of it but `path`, `first` and `n_path` is as it was before anybody could see it. */
+typedef struct FxKin {
     uint64_t    hash;
     TrjittSimTx tx;                     /* a transaction of it */
     FxKinAcct  *acct;
-    uint32_t    path[FX_KIN_PATHS], n_path;     /* the one that held last comes first */
+    uint64_t    cu_limit;               /* the limit of its transactions, where the structure decides it */
+    uint32_t    path[FX_KIN_PATHS];     /* numbers of published paths, + 1; 0 is a free place */
+    uint32_t    first, n_path;          /* the place of the one that held last; how many there are */
+    uint32_t    evict;                  /* the place that makes room next */
     uint32_t    next;                   /* in its bucket, + 1 */
 } FxKin;
 
@@ -4156,20 +4213,121 @@ static void fx_lock(FxLock *l) {
 }
 static void fx_unlock(FxLock *l) { __atomic_store_n(l, 0U, __ATOMIC_RELEASE); }
 
+/* Counters of transactions that are run, by thread, so that threads do not wait for each other's. */
+#define FX_STRIPES 16U
+typedef struct FxStripe { uint64_t n_run, n_held, n_tried, pad[5]; } FxStripe;
+
+/* Readers take no lock. A structure or a path is complete before its number is stored where a reader finds it
+ * (release, acquire), nothing a reader can hold is ever freed or written again, and a path that is dropped
+ * stays valid for whoever is running it. `mu` is for those who write. */
 struct TrjittPathStore {
     TrjittFissionBatch b;               /* what the folding code works on: it has no batch */
     int                shared;          /* it lies in `arena`, with all that a run looks at */
     FxArena            arena;
     FxClass            cls;
     FxKept            *kept; uint32_t n_kept, cap_kept;
-    FxKin             *kin;  uint32_t n_kin, cap_kin;
+    FxKin             *kin[FX_KIN_CHUNKS]; uint32_t n_kin, cap_kin;
     uint32_t           bucket[4096];
-    FxThread           th;
     FxSlicer          *slicer;
     FxProver          *prover;          /* of the thread that records, as the slicer */
-    FxLock             mu;              /* structures, their lists of paths, the states of paths and `st` */
+    FxLock             mu;
     TrjittPathStats    st;
+    FxStripe           stripe[FX_STRIPES];
 };
+static inline FxKin *fx_kin_at(const TrjittPathStore *s, uint32_t i) { return &s->kin[i / FX_KIN_CHUNK][i % FX_KIN_CHUNK]; }
+static FxStripe *fx_stripe(TrjittPathStore *s) {
+    int here;
+    const uint64_t a = (uint64_t)(uintptr_t)&here >> 16;        /* threads have stacks of their own */
+    return &s->stripe[(a * 0x9E3779B97F4A7C15ULL) >> 60];
+}
+static inline void fx_count(uint64_t *c, uint64_t n) { __atomic_fetch_add(c, n, __ATOMIC_RELAXED); }
+
+/* ---- the form in which a transaction is looked up ----
+ *
+ * Where the host gives the limits and takes the fee, much of a message has no effect on what its programs do:
+ * its ComputeBudget instructions (but for the units each takes), accounts no other instruction names, and the
+ * order of the accounts, which wallets take from their addresses. So a transaction is put into one form: no
+ * such instructions, no such accounts, and the others in the order in which the instructions first name them,
+ * signers before the others and writable before read-only, as a header can say it. */
+#define FX_NORM_IXS  64U
+#define FX_NORM_REFS 4096U
+typedef struct FxNorm {
+    const TrjittSimTx       *tx;        /* `own`, or the transaction as it came */
+    const TrjittPathAccount *ac;
+    uint32_t    n_budget;               /* instructions left out */
+    uint8_t     ix_from[FX_NORM_IXS];   /* where an instruction stood, */
+    uint8_t     from[TRJITT_SIM_MAX_TX_ACCOUNTS];       /* and an account */
+    TrjittSimTx own;
+    TrjittSimCompiledIx ix[FX_NORM_IXS];
+    TrjittPathAccount   acct[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    uint8_t     keys[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
+    uint8_t     refs[FX_NORM_REFS];
+} FxNorm;
+
+/* May a transaction like this one be on a kept path at all? */
+static int fx_keepable(const TrjittSimTx *tx, const TrjittPathAccount *ac) {
+    const uint32_t n = tx->static_accounts_len, n_sig = tx->num_required_signatures;
+    if (n == 0U || n > TRJITT_SIM_MAX_TX_ACCOUNTS || !tx->static_accounts || tx->address_table_lookups_len || tx->instructions_len == 0U || !tx->instructions ||
+        tx->instructions_len > 255U || n_sig == 0U || n_sig > n || tx->num_readonly_signed > n_sig || tx->num_readonly_unsigned > n - n_sig) return 0;
+    for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+        const TrjittSimCompiledIx *c = &tx->instructions[k];
+        if (c->program_id_index >= n || (c->accounts_len && !c->accounts) || (c->data_len && !c->data) || c->data_len > FX_IX_PARAM_BYTES) return 0;
+        for (uint32_t q = 0U; q < c->accounts_len; q++) if (c->accounts[q] >= n) return 0;
+    }
+    for (uint32_t a = 0U; a < n; a++) if (!ac[a].mem || !ac[a].owner || ac[a].data_len > (16U << 20) - 16U) return 0;
+    return 1;
+}
+
+/* 0 when there is no path for a transaction like this one. */
+static int fx_norm(const TrjittSimTx *tx, const TrjittPathAccount *ac, FxNorm *z) {
+    if (!fx_keepable(tx, ac)) return 0;
+    z->tx = tx; z->ac = ac; z->n_budget = 0U;
+    if ((tx->host_rules & FX_HOST_RULES) != FX_HOST_RULES) return tx->static_accounts_len < FX_CLOCK_ACCT && tx->instructions_len <= FX_NORM_IXS;
+    const uint32_t n = tx->static_accounts_len, n_sig = tx->num_required_signatures;
+    uint8_t order[4][TRJITT_SIM_MAX_TX_ACCOUNTS], to[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    uint32_t cnt[4] = { 0U, 0U, 0U, 0U }, n_ix = 0U, n_ref = 0U;
+    __uint128_t seen = 0;
+    #define TAKE(a_) do { const uint32_t t_ = (a_); if (!((seen >> t_) & 1)) { \
+        const uint32_t c_ = (t_ < n_sig ? 0U : 2U) + (fx_tx_writable(tx, t_) ? 0U : 1U); seen |= (__uint128_t)1 << t_; order[c_][cnt[c_]++] = (uint8_t)t_; } } while (0)
+    for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+        const TrjittSimCompiledIx *c = &tx->instructions[k];
+        if (memcmp(tx->static_accounts[c->program_id_index], FX_COMPUTE_BUDGET, 32U) == 0) { z->n_budget++; continue; }
+        if (n_ix == FX_NORM_IXS || n_ref + c->accounts_len > FX_NORM_REFS) return 0;
+        for (uint32_t q = 0U; q < c->accounts_len; q++) TAKE(c->accounts[q]);
+        TAKE(c->program_id_index);
+        z->ix_from[n_ix++] = (uint8_t)k; n_ref += c->accounts_len;
+    }
+    if (n_ix == 0U) return 0;
+    if (cnt[0] + cnt[1] == 0U) TAKE(0U);        /* a message has a signer */
+    #undef TAKE
+    uint32_t m = 0U;
+    for (uint32_t c = 0U; c < 4U; c++) for (uint32_t i = 0U; i < cnt[c]; i++) {
+        const uint32_t a = order[c][i];
+        z->from[m] = (uint8_t)a; to[a] = (uint8_t)m; z->acct[m] = ac[a];
+        memcpy(z->keys[m++], tx->static_accounts[a], 32U);
+    }
+    if (m >= FX_CLOCK_ACCT) return 0;
+    n_ref = 0U;
+    for (uint32_t k = 0U; k < n_ix; k++) {
+        const TrjittSimCompiledIx *c = &tx->instructions[z->ix_from[k]];
+        z->ix[k] = *c;
+        z->ix[k].program_id_index = to[c->program_id_index]; z->ix[k].accounts = z->refs + n_ref;
+        for (uint32_t q = 0U; q < c->accounts_len; q++) z->refs[n_ref++] = to[c->accounts[q]];
+    }
+    z->own = *tx;
+    z->own.num_required_signatures = (uint8_t)(cnt[0] + cnt[1]); z->own.num_readonly_signed = (uint8_t)cnt[1]; z->own.num_readonly_unsigned = (uint8_t)cnt[3];
+    z->own.static_accounts_len = (uint8_t)m; z->own.static_accounts = (const uint8_t (*)[32])z->keys;
+    z->own.instructions = z->ix; z->own.instructions_len = n_ix;
+    z->own.signatures = NULL; z->own.signatures_len = 0U; z->own.message_bytes = NULL; z->own.message_bytes_len = 0U;
+    z->tx = &z->own; z->ac = z->acct;
+    (void)n;
+    return 1;
+}
+/* Units that ComputeBudget instructions take in a transaction that ends as `err` (of the form) says. */
+static uint64_t fx_norm_units(const FxNorm *z, const TrjittSimErr *err) {
+    if (!z->n_budget) return 0ULL;
+    return FX_CU_BUILTIN * (uint64_t)((err->kind == TRJITT_SIM_OK) ? z->n_budget : z->ix_from[err->ix_index] - err->ix_index);
+}
 
 static int fx_is_fixed(const TrjittSimTx *tx, const TrjittPathAccount *ac, uint32_t a) {
     static const uint8_t NATIVE[32] = { 5, 135, 132, 191, 20, 139, 164, 40, 47, 176, 18, 87, 72, 136, 169, 241, 83, 160, 125, 173, 247, 101, 192, 69, 92, 154, 151, 3, 128, 0, 0, 0 };
@@ -4182,7 +4340,7 @@ static uint64_t fx_kin_hash(const TrjittSimTx *tx, const TrjittPathAccount *ac) 
     uint64_t h = fx_mix(0x9E37ULL, ((uint64_t)tx->num_required_signatures << 32) | ((uint64_t)tx->num_readonly_signed << 24) |
                                    ((uint64_t)tx->num_readonly_unsigned << 16) | ((uint64_t)tx->static_accounts_len << 8) | tx->instructions_len);
     h = fx_mix(h, tx->host_rules);
-    if (tx->host_rules & TRJITT_SIM_HOST_LIMITS) h = fx_mix(h, ((uint64_t)tx->cu_limit << 32) | tx->heap_bytes);
+    if (tx->host_rules & TRJITT_SIM_HOST_LIMITS) h = fx_mix(h, tx->heap_bytes);
     for (uint32_t k = 0U; k < tx->instructions_len; k++) {
         const TrjittSimCompiledIx *c = &tx->instructions[k];
         h = fx_mix(h, ((uint64_t)c->program_id_index << 40) | ((uint64_t)c->accounts_len << 20) | c->data_len);
@@ -4209,104 +4367,149 @@ static int fx_in_kin(const FxKin *k, const TrjittSimTx *tx, const TrjittPathAcco
 }
 
 static uint32_t fx_kin_of(const TrjittPathStore *s, uint64_t h, const TrjittSimTx *tx, const TrjittPathAccount *ac) {
-    for (uint32_t i = s->bucket[h & 4095U]; i; i = s->kin[i - 1U].next) if (s->kin[i - 1U].hash == h && fx_in_kin(&s->kin[i - 1U], tx, ac)) return i - 1U;
+    for (uint32_t i = __atomic_load_n(&s->bucket[h & 4095U], __ATOMIC_ACQUIRE); i;) {
+        const FxKin *k = fx_kin_at(s, i - 1U);
+        if (k->hash == h && fx_in_kin(k, tx, ac)) return i - 1U;
+        i = k->next;
+    }
     return UINT32_MAX;
 }
 
-/* May a transaction like this one be on a kept path at all? */
-static int fx_keepable(const TrjittSimTx *tx, const TrjittPathAccount *ac) {
-    if (tx->static_accounts_len == 0U || tx->static_accounts_len >= FX_CLOCK_ACCT || tx->address_table_lookups_len || tx->instructions_len == 0U ||
-        tx->instructions_len > 64U || tx->num_required_signatures > tx->static_accounts_len) return 0;
-    for (uint32_t k = 0U; k < tx->instructions_len; k++) {
-        const TrjittSimCompiledIx *c = &tx->instructions[k];
-        if (c->program_id_index >= tx->static_accounts_len || (c->accounts_len && !c->accounts) || (c->data_len && !c->data) || c->data_len > FX_IX_PARAM_BYTES) return 0;
-        for (uint32_t q = 0U; q < c->accounts_len; q++) if (c->accounts[q] >= tx->static_accounts_len) return 0;
+static void fx_slots(const FxNorm *z, FxEnv *env, uint8_t *slots[FX_SLOT_IX + FX_NORM_IXS]) {
+    for (uint32_t a = 0U; a < z->tx->static_accounts_len; a++) slots[a] = z->ac[a].mem;
+    slots[FX_SLOT_KEYS] = (uint8_t *)(uintptr_t)z->tx->static_accounts;
+    slots[FX_SLOT_CLOCK] = (uint8_t *)env;
+    for (uint32_t i = 0U; i < z->tx->instructions_len; i++) slots[FX_SLOT_IX + i] = (uint8_t *)(uintptr_t)z->tx->instructions[i].data;
+}
+
+/* TRJITT_FISSION_DEBUG: at which operation a path that did not hold is given up, and on what values. */
+static void fx_kept_where(const FxKept *p, uint32_t pi, uint8_t **slots) {
+    const uint32_t base = p->x.n_params + p->x.n_consts;
+    uint64_t *v = (uint64_t *)malloc(((size_t)base + p->x.n_ops + 8U) * 8U), units;
+    if (!v) return;
+    const uint32_t at = fx_tape_where(&p->x, slots, NULL, &units, v);
+    if (at != UINT32_MAX) {
+        fprintf(stderr, "fission: path %u is given up at operation %u of %u:", pi, at, p->x.n_ops);
+        uint32_t q = p->x.ops[at].a;
+        for (int k = 0; k < 6; k++) {
+            fprintf(stderr, " %s%u=%#llx", q < base ? "c" : "v", q < base ? q : q - base, (unsigned long long)v[q]);
+            if (q < base) break;
+            const TrjittFissionOp *o = &p->x.ops[q - base];
+            fprintf(stderr, " (op %u aux %u imm %#x b %u=%#llx)", o->op, o->aux, o->imm, o->b, (unsigned long long)v[o->b]);
+            q = o->a;
+        }
+        fprintf(stderr, "\n");
     }
-    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) if (!ac[a].mem || !ac[a].owner || ac[a].data_len > (16U << 20) - 16U) return 0;
-    return 1;
+    free(v);
 }
 
-static void fx_slots(const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, uint8_t *slots[FX_SLOT_IX + 64U]) {
-    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) slots[a] = ac[a].mem;
-    slots[FX_SLOT_KEYS] = (uint8_t *)(uintptr_t)tx->static_accounts;
-    slots[FX_SLOT_CLOCK] = (uint8_t *)(uintptr_t)clock;
-    for (uint32_t i = 0U; i < tx->instructions_len; i++) slots[FX_SLOT_IX + i] = (uint8_t *)(uintptr_t)tx->instructions[i].data;
-}
-
-/* Each caller brings its own `v`: two threads may be at it. */
-static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, uint8_t **slots, uint64_t *v, TrjittPathOutcome *out) {
+/* Run path `pi` on a transaction of its structure. */
+static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, FxEnv *env, uint8_t **slots, TrjittPathOutcome *out) {
     const FxKept *p = &s->kept[pi];
+    const uint64_t limit = (z->tx->host_rules & TRJITT_SIM_HOST_LIMITS) ? fx_limit_of(z->tx) : fx_kin_at(s, p->kin)->cu_limit, budget = fx_norm_units(z, &p->err);
+    if (limit < budget) return 0;
+    env->cu_limit = limit - budget;
     uint64_t units = 0ULL;
-    if (!(p->x.fn ? p->x.fn(slots, NULL, &units) : fx_tape_run(&p->x, slots, NULL, &units, v))) return 0;
-    *out = (TrjittPathOutcome){ .err = p->err, .path = pi, .tag = p->tag, .units_consumed = units, .fee_lamports = p->fee, .wrote = { p->wrote[0], p->wrote[1] } };
+    if (p->x.fn) { if (!p->x.fn(slots, NULL, &units)) { if (s->b.debug) fx_kept_where(p, pi, slots); return 0; } }
+    else {
+        /* interpreted: only in a store that is one process's own */
+        uint64_t few[1024], *v = few;
+        const size_t nv = (size_t)p->x.n_params + p->x.n_consts + p->x.n_ops + 8U;
+        if (nv > 1024U && !(v = (uint64_t *)malloc(nv * 8U))) return 0;
+        const int64_t held = fx_tape_run(&p->x, slots, NULL, &units, v);
+        if (v != few) free(v);
+        if (!held) return 0;
+    }
+    *out = (TrjittPathOutcome){ .err = p->err, .path = pi, .tag = p->tag, .units_consumed = units + budget, .fee_lamports = p->fee, .wrote = { p->wrote[0], p->wrote[1] } };
+    if (z->tx == &z->own) {
+        if (p->err.kind != TRJITT_SIM_OK) out->err.ix_index = z->ix_from[p->err.ix_index];
+        out->wrote[0] = out->wrote[1] = 0ULL;
+        for (uint32_t w = 0U; w < 2U; w++) for (uint64_t m = p->wrote[w]; m; m &= m - 1ULL) {
+            const uint32_t a = z->from[w * 64U + (uint32_t)__builtin_ctzll(m)];
+            out->wrote[a >> 6] |= 1ULL << (a & 63U);
+        }
+    }
     return 1;
 }
 
 int trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathOutcome *out) {
-    if (!s || !tx || !ac || !clock || !out || !fx_keepable(tx, ac)) return 0;
-    uint8_t *slots[FX_SLOT_IX + 64U];
+    FxNorm z;
+    if (!s || !tx || !ac || !clock || !out || !fx_norm(tx, ac, &z)) return 0;
+    FxStripe *st = fx_stripe(s);
+    fx_count(&st->n_run, 1U);
+    const uint32_t ki = fx_kin_of(s, fx_kin_hash(z.tx, z.ac), z.tx, z.ac);
+    if (ki == UINT32_MAX) return 0;
+    FxKin *k = fx_kin_at(s, ki);
+    if (!__atomic_load_n(&k->n_path, __ATOMIC_ACQUIRE)) return 0;
+    uint8_t *slots[FX_SLOT_IX + FX_NORM_IXS];
+    FxEnv env = { *clock, 0ULL };
+    fx_slots(&z, &env, slots);
+    const uint32_t first = __atomic_load_n(&k->first, __ATOMIC_RELAXED);
+    uint32_t tried = 0U;
     int held = 0;
-    const uint64_t h = fx_kin_hash(tx, ac);
-    fx_lock(&s->mu);
-    s->st.n_run++;
-    const uint32_t ki = fx_kin_of(s, h, tx, ac);
-    if (ki != UINT32_MAX && s->kin[ki].n_path) {
-        FxKin *k = &s->kin[ki];
-        fx_slots(tx, ac, clock, slots);
-        for (uint32_t i = 0U; i < k->n_path && !held; i++) {
-            const uint32_t pi = k->path[i];
-            s->st.n_tried++;
-            if (!fx_kept_run(s, pi, slots, s->th.v, out)) continue;
-            memmove(&k->path[1], &k->path[0], (size_t)i * 4U);
-            k->path[0] = pi;
-            held = 1;
-        }
+    for (uint32_t i = 0U; i <= FX_KIN_PATHS && !held; i++) {
+        /* the one that held last, then the others */
+        const uint32_t at = i ? i - 1U : first;
+        if (i && at == first) continue;
+        const uint32_t pi = __atomic_load_n(&k->path[at], __ATOMIC_ACQUIRE);
+        if (!pi || __atomic_load_n(&s->kept[pi - 1U].state, __ATOMIC_ACQUIRE) != 1U) continue;
+        tried++;
+        held = fx_kept_run(s, pi - 1U, &z, &env, slots, out);
+        if (held && at != first) __atomic_store_n(&k->first, at, __ATOMIC_RELAXED);
     }
-    s->st.n_held += (uint64_t)held;
-    fx_unlock(&s->mu);
+    fx_count(&st->n_tried, tried);
+    fx_count(&st->n_held, (uint64_t)held);
     return held;
 }
 
 int trjitt_path_try(TrjittPathStore *s, uint32_t path, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathOutcome *out) {
-    if (!s || path >= s->n_kept || !tx || !ac || !clock || !out || !fx_keepable(tx, ac)) return 0;
-    fx_lock(&s->mu);
-    const int same = fx_in_kin(&s->kin[s->kept[path].kin], tx, ac);
-    fx_unlock(&s->mu);
-    const int native = s->kept[path].x.fn != NULL;
-    uint64_t *v = (same && !native) ? (uint64_t *)malloc(((size_t)FX_TAPE_PARAMS + FX_TAPE_OPS * 2U + 64U) * 8U) : NULL;
-    if (!same || (!native && !v)) return 0;
-    uint8_t *slots[FX_SLOT_IX + 64U];
-    fx_slots(tx, ac, clock, slots);
-    const int held = fx_kept_run(s, path, slots, v, out);
-    free(v);
-    return held;
+    FxNorm z;
+    if (!s || path >= __atomic_load_n(&s->n_kept, __ATOMIC_ACQUIRE) || !tx || !ac || !clock || !out || !fx_norm(tx, ac, &z)) return 0;
+    if (!fx_in_kin(fx_kin_at(s, s->kept[path].kin), z.tx, z.ac)) return 0;
+    uint8_t *slots[FX_SLOT_IX + FX_NORM_IXS];
+    FxEnv env = { *clock, 0ULL };
+    fx_slots(&z, &env, slots);
+    return fx_kept_run(s, path, &z, &env, slots, out);
 }
 
+/* The two below: with `mu` held. */
 static void fx_unlist(TrjittPathStore *s, uint32_t path) {
-    FxKin *k = &s->kin[s->kept[path].kin];
-    uint32_t m = 0U;
-    for (uint32_t i = 0U; i < k->n_path; i++) if (k->path[i] != path) k->path[m++] = k->path[i];
-    k->n_path = m;
-    s->kept[path].state = 2U;
+    FxKin *k = fx_kin_at(s, s->kept[path].kin);
+    __atomic_store_n(&s->kept[path].state, 2U, __ATOMIC_RELEASE);
+    for (uint32_t i = 0U; i < FX_KIN_PATHS; i++) if (k->path[i] == path + 1U) {
+        __atomic_store_n(&k->path[i], 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&k->n_path, k->n_path - 1U, __ATOMIC_RELEASE);
+    }
     s->st.n_dropped++;
+}
+static uint32_t fx_place(TrjittPathStore *s, FxKin *k) {
+    for (uint32_t i = 0U; i < FX_KIN_PATHS; i++) if (!k->path[i]) return i;
+    /* full: one goes that did not hold last */
+    if (k->evict == __atomic_load_n(&k->first, __ATOMIC_RELAXED)) k->evict = (k->evict + 1U) % FX_KIN_PATHS;
+    const uint32_t at = k->evict;
+    k->evict = (at + 1U) % FX_KIN_PATHS;
+    fx_unlist(s, k->path[at] - 1U);
+    return at;
 }
 
 void trjitt_path_publish(TrjittPathStore *s, uint32_t path, uint32_t tag) {
-    if (!s || path >= s->n_kept) return;
+    if (!s || path >= __atomic_load_n(&s->n_kept, __ATOMIC_ACQUIRE)) return;
     fx_lock(&s->mu);
     if (s->kept[path].state == 0U) {
-        FxKin *k = &s->kin[s->kept[path].kin];
-        if (k->n_path == FX_KIN_PATHS) fx_unlist(s, k->path[FX_KIN_PATHS - 1U]);
-        memmove(&k->path[1], &k->path[0], (size_t)k->n_path * 4U);
-        k->path[0] = path; k->n_path++;
-        s->kept[path].tag = tag; s->kept[path].state = 1U;
+        FxKin *k = fx_kin_at(s, s->kept[path].kin);
+        const uint32_t at = fx_place(s, k);
+        s->kept[path].tag = tag;
+        __atomic_store_n(&s->kept[path].state, 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&k->path[at], path + 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&k->first, at, __ATOMIC_RELAXED);
+        __atomic_store_n(&k->n_path, k->n_path + 1U, __ATOMIC_RELEASE);
         s->st.n_published++;
     }
     fx_unlock(&s->mu);
 }
 
 void trjitt_path_drop(TrjittPathStore *s, uint32_t path) {
-    if (!s || path >= s->n_kept) return;
+    if (!s || path >= __atomic_load_n(&s->n_kept, __ATOMIC_ACQUIRE)) return;
     fx_lock(&s->mu);
     if (s->kept[path].state != 2U) fx_unlist(s, path);
     fx_unlock(&s->mu);
@@ -4314,14 +4517,9 @@ void trjitt_path_drop(TrjittPathStore *s, uint32_t path) {
 
 static uint32_t fx_kin_new(TrjittPathStore *s, uint64_t h, const TrjittSimTx *tx, const TrjittPathAccount *ac) {
     FxPool *pool = &s->b.pool;
-    if (s->n_kin == s->cap_kin) {
-        if (s->shared) return UINT32_MAX;
-        const uint32_t cap = s->cap_kin ? s->cap_kin * 2U : 256U;
-        FxKin *p = (FxKin *)realloc(s->kin, (size_t)cap * sizeof(FxKin));
-        if (!p) return UINT32_MAX;
-        s->kin = p; s->cap_kin = cap;
-    }
-    FxKin *k = &s->kin[s->n_kin];
+    if (s->n_kin == s->cap_kin) return UINT32_MAX;
+    if (!s->kin[s->n_kin / FX_KIN_CHUNK] && !(s->kin[s->n_kin / FX_KIN_CHUNK] = (FxKin *)fx_zalloc(pool, FX_KIN_CHUNK * sizeof(FxKin)))) return UINT32_MAX;
+    FxKin *k = fx_kin_at(s, s->n_kin);
     memset(k, 0, sizeof(*k));
     k->hash = h; k->tx = *tx;
     k->tx.static_accounts = (const uint8_t (*)[32])fx_dup(pool, tx->static_accounts, (size_t)tx->static_accounts_len * 32U);
@@ -4349,7 +4547,7 @@ static uint32_t fx_kin_new(TrjittPathStore *s, uint64_t h, const TrjittSimTx *tx
     /* nothing can fail any more: hold on to the programs, whose code and data the tapes name */
     for (uint32_t a = 0U; a < tx->static_accounts_len; a++) { k->acct[a].program = ac[a].program; trjitt_sim_program_retain(ac[a].program); }
     k->next = s->bucket[h & 4095U];
-    s->bucket[h & 4095U] = s->n_kin + 1U;
+    __atomic_store_n(&s->bucket[h & 4095U], s->n_kin + 1U, __ATOMIC_RELEASE);
     return s->n_kin++;
 }
 
@@ -4374,11 +4572,11 @@ static uint32_t fx_keep_tape(TrjittPathStore *s, const FxRec *rec, FxKept *p, co
     ones = (uint8_t *)malloc(nv); none = (uint8_t *)calloc(nv, 1U); idx = (uint16_t *)calloc(nv, 2U);
     if (!ones || !none || !idx) goto done;
     memset(ones, 1, nv);
-    for (uint32_t c = 0U; c < sh->n_calls; c++) if (b->code && !sh->calls[c].native) sh->calls[c].native = fx_callee_code(b, sh, &sh->calls[c]);
+    for (uint32_t c = 0U; c < sh->n_calls; c++) if (b->code && !sh->calls[c].native && !sh->calls[c].c.derive) sh->calls[c].native = fx_callee_code(b, sh, &sh->calls[c]);
     const FxLower L = { sh, ones, none, idx };
     if (fx_lower(b, &L, FX_TAPE_PATH, 0U, NULL, NULL, 0U, &p->x, 0) != 0) goto done;
     if (s->shared) {
-        for (uint32_t c = 0U; c < sh->n_calls; c++) if (!sh->calls[c].native) { why = TRJITT_FISSION_BAIL_TAPE; goto done; }
+        for (uint32_t c = 0U; c < sh->n_calls; c++) if (!sh->calls[c].native && !sh->calls[c].c.derive) { why = TRJITT_FISSION_BAIL_TAPE; goto done; }
         p->x.call = fx_call_site_native;
     }
     if (b->code) p->x.fn = fx_jit_tape(b->code, &p->x);
@@ -4389,8 +4587,14 @@ done:
     return why;
 }
 
-int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, const TrjittSimTx *tx, const TrjittPathAccount *ac) {
-    if (!s || !snap || !tx || !ac || !fx_keepable(tx, ac)) return -(int64_t)TRJITT_FISSION_BAIL_ALIAS;
+int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, const TrjittSimTx *whole, const TrjittPathAccount *accts) {
+    FxNorm z;
+    if (whole && whole->address_table_lookups_len) return -(int64_t)TRJITT_FISSION_BAIL_LOOKUP_TABLE;
+    if (!s || !snap || !whole || !accts || !fx_norm(whole, accts, &z)) return -(int64_t)TRJITT_FISSION_BAIL_ALIAS;
+    /* recorded with all the units there can be: what it takes is compared with what a transaction has when it runs */
+    if (z.tx == &z.own) z.own.cu_limit = FX_CU_MAX;
+    const TrjittSimTx *const tx = z.tx;
+    const TrjittPathAccount *const ac = z.ac;
     if (s->n_kept == s->cap_kept) return -(int64_t)TRJITT_PATH_BAIL_FULL;
     if (s->shared && (s->n_kin == s->cap_kin || s->arena.cap - s->arena.used < FX_PATH_ROOM || fx_code_room(s->b.code) < FX_PATH_ROOM)) return -(int64_t)TRJITT_PATH_BAIL_FULL;
     const uint64_t t0 = fx_now(), h = fx_kin_hash(tx, ac);
@@ -4441,6 +4645,8 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     if (fx_slice_tx(s->slicer, tx, &s->b.sim, NULL, 0U, (const uint8_t (*)[32])req, fx_requested(tx, req), &all, &rp) != 0) goto done;
     why = rp.bail;
     if (why) goto done;
+    if (z.tx == &z.own && rp.units + fx_norm_units(&z, &rp.err) > fx_limit_of(whole)) { why = TRJITT_PATH_BAIL_LIMIT; goto done; }
+    if (!fx_kin_at(s, ki)->cu_limit) fx_kin_at(s, ki)->cu_limit = rp.cu_limit;       /* before any path of it is published */
     for (uint32_t a = 0U, q = 0U; a < n; a++) {
         if (!fx_tx_writable(tx, a)) continue;
         const uint32_t pi = q++;
@@ -4486,7 +4692,7 @@ done:
     else {
         const FxKept *p = &s->kept[s->n_kept];
         s->st.n_native += p->x.fn != NULL; s->st.ops += p->x.n_ops; s->st.windows += rp.n_win; s->st.n_recorded++;
-        s->n_kept++;
+        __atomic_store_n(&s->n_kept, s->n_kept + 1U, __ATOMIC_RELEASE);
     }
     s->st.record_ns += fx_now() - t0; s->st.certify_ns += cert_ns;
     fx_unlock(&s->mu);
@@ -4509,11 +4715,9 @@ static TrjittPathStore *fx_store_new(const TrjittSimOptions *sim, uint32_t keep_
         memset(s, 0, sizeof(*s));
         s->shared = 1; s->arena = at;
         s->b.pool.arena = &s->arena;
-        s->cap_kin = FX_SHARED_KIN;
-        s->kin = (FxKin *)fx_store_zalloc(s, (size_t)s->cap_kin * sizeof(FxKin));
-        if (!s->kin) return NULL;
     } else s = (TrjittPathStore *)calloc(1U, sizeof(*s));
     if (!s) return NULL;
+    s->cap_kin = r ? FX_SHARED_KIN : FX_KIN_CHUNK * FX_KIN_CHUNKS;
     TrjittFissionBatch *b = &s->b;
     pthread_mutex_init(&b->shape_mu, NULL);
     if (sim) b->sim = *sim;
@@ -4529,9 +4733,8 @@ static TrjittPathStore *fx_store_new(const TrjittSimOptions *sim, uint32_t keep_
     } else b->code = fx_code_new();
     s->cap_kept = max_paths ? max_paths : 4096U;
     s->kept = (FxKept *)fx_store_zalloc(s, (size_t)s->cap_kept * sizeof(FxKept));
-    s->th.v = (uint64_t *)fx_store_zalloc(s, ((size_t)FX_TAPE_PARAMS + FX_TAPE_OPS * 2U + 64U) * 8U);
     b->fam = (FxFam *)fx_store_zalloc(s, sizeof(FxFam));
-    if (!s->kept || !s->th.v || !b->fam || (r && !b->code)) { trjitt_path_store_free(s); return NULL; }
+    if (!s->kept || !b->fam || (r && !b->code)) { trjitt_path_store_free(s); return NULL; }
     return s;
 }
 
@@ -4549,14 +4752,14 @@ void trjitt_path_attach(const void **calls) {
 
 void trjitt_path_store_free(TrjittPathStore *s) {
     if (!s) return;
-    for (uint32_t i = 0U; i < s->n_kin; i++) for (uint32_t a = 0U; a < s->kin[i].tx.static_accounts_len; a++) trjitt_sim_program_release(s->kin[i].acct[a].program);
+    for (uint32_t i = 0U; i < s->n_kin; i++) for (uint32_t a = 0U; a < fx_kin_at(s, i)->tx.static_accounts_len; a++) trjitt_sim_program_release(fx_kin_at(s, i)->acct[a].program);
     fx_slicer_free(s->slicer);
     fx_prover_free(s->prover);
     fx_code_free(s->b.code);
     fx_pool_free(&s->b.pool);
     pthread_mutex_destroy(&s->b.shape_mu);
     if (s->shared) return;
-    free(s->b.fam); free(s->kept); free(s->kin); free(s->th.v);
+    free(s->b.fam); free(s->kept);
     free(s);
 }
 
@@ -4566,10 +4769,15 @@ void trjitt_path_stats(TrjittPathStore *s, TrjittPathStats *out) {
     *out = s->st;
     out->n_structures = s->n_kin; out->n_paths = s->n_kept - s->st.n_dropped;
     fx_unlock(&s->mu);
+    for (uint32_t i = 0U; i < FX_STRIPES; i++) {
+        out->n_run += __atomic_load_n(&s->stripe[i].n_run, __ATOMIC_RELAXED);
+        out->n_held += __atomic_load_n(&s->stripe[i].n_held, __ATOMIC_RELAXED);
+        out->n_tried += __atomic_load_n(&s->stripe[i].n_tried, __ATOMIC_RELAXED);
+    }
 }
 
 uint64_t trjitt_path_abi(void) {
-    uint64_t h = 3ULL;      /* version */
+    uint64_t h = 4ULL;      /* version */
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathAccount));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathOutcome));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathStats));

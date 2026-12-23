@@ -162,7 +162,7 @@ enum {
     TRJITT_FISSION_BAIL_FOREIGN_WRITE,  /* a store whose legality depends on shared bytes */
     TRJITT_FISSION_BAIL_HOT_META,       /* a shared account was resized, reassigned or closed */
     TRJITT_FISSION_BAIL_POISON,         /* a value left behind by a summarized call was read */
-    TRJITT_FISSION_BAIL_LOOKUP_TABLE,   /* the message loads accounts through a lookup table */
+    TRJITT_FISSION_BAIL_LOOKUP_TABLE,   /* the message loads accounts through a lookup table that the snapshot does not have */
     TRJITT_FISSION_BAIL_BUILTIN,        /* a builtin instruction with shared operands that is not modelled */
     TRJITT_FISSION_BAIL_PARAMS,         /* more than TRJITT_FISSION_MAX_PARAMS parameters */
     TRJITT_FISSION_BAIL_OUTS,           /* more than TRJITT_FISSION_MAX_LOADS shared words read */
@@ -379,12 +379,26 @@ int64_t  trjitt_fission_certify_callee(const TrjittFissionBatch *b, uint32_t i, 
  * the same positions with data of the same lengths (and the same ComputeBudget requests), the same
  * programs, and at every other position accounts of the same owner, length and flags.
  *
+ * With both TRJITT_SIM_HOST_* rules this is asked of a normal form, not of the message: without its
+ * ComputeBudget instructions, whatever they say, wherever they stand and however many there are, without
+ * accounts that no other instruction names, and with the rest in the order in which the instructions name
+ * them. So it does not matter how a wallet sorts its accounts or what it asks for. The outcome is that of the
+ * message as it is: its instruction's number, its account positions, and 150 compute units for every
+ * ComputeBudget instruction that ran.
+ *
+ * The limit of compute units is no part of the structure. A path holds for every limit that what it takes
+ * fits in, and for no lower one.
+ *
  * An account may be reached at a place the path computes, like the next entry of a ring buffer: the
  * bytes move with the index, under guards that keep them inside the account and apart from all else
  * the path touches.
  *
- * Not recorded: transactions that resize, create or close an account or derive an address from
- * anything that can vary, and what a batch cannot record either.
+ * Program addresses are derived when the path runs, from whatever their seeds then hold: seeds of the
+ * recorded lengths at the recorded places, up to 224 bytes of them. The answers are remembered. So a path
+ * that is recorded from one user's transaction, with his token accounts, holds for another's.
+ *
+ * Not recorded: transactions that resize, create or close an account, and what a batch cannot record either.
+ * A message with lookup tables is resolved by the caller (`trjitt_sim_tx_resolve`), who has the accounts.
  *
  * Rent, the epoch schedule, the last restart slot and the options are taken to stay as they are for
  * the life of the store. No address may be named twice by a transaction.
@@ -394,13 +408,14 @@ int64_t  trjitt_fission_certify_callee(const TrjittFissionBatch *b, uint32_t i, 
  * acceptance implies that the tape does what the transaction does wherever its guards hold, with the calls
  * its programs make to each other and to the System program (`certifyFissionTape_sound`,
  * `Trjitt/Decompile/FissionTapeSound.lean`; the transaction on the reference machine is
- * `Trjitt/Decompile/FissionTx.lean`). A path it does not accept is not kept: `n_unproved`
+ * `Trjitt/Decompile/FissionTx.lean`), with any limit of compute units the tape's units are within. A path it does not accept is not kept: `n_unproved`
  * counts them, and `trjitt_path_record` gives the reason TRJITT_PATH_BAIL_UNPROVED. Outside the theorem: that a transaction which takes the
- * path has the shape (`fx_in_kin` compares them), what the runtime checks around the programs (fee, rent,
+ * path has the shape (`fx_norm` puts it into its normal form, `fx_in_kin` compares them), what the runtime checks around the programs (fee, rent,
  * balances, who may write to an account), and the native code a tape is compiled to.
  *
  * One thread may record (`trjitt_path_record`, `_try`, `_publish`) while another runs transactions
- * (`trjitt_path_run`); any may drop a path. What is recorded is used only once it is published, so that
+ * (`trjitt_path_run`), and any number may run them at once: they take no lock and wait for nobody. Any may drop
+ * a path. What is recorded is used only once it is published, so that
  * the caller can hold it against an execution of its own first. */
 typedef struct TrjittPathStore TrjittPathStore;
 
@@ -435,11 +450,11 @@ typedef struct TrjittPathStats {
 #define TRJITT_PATH_BAIL_KNOWN   101U   /* it recorded a path the store has, and which did not hold */
 #define TRJITT_PATH_BAIL_FULL    102U   /* the store has no room: start another */
 #define TRJITT_PATH_BAIL_UNPROVED 103U  /* the tape was not proved to do what the programs do */
+#define TRJITT_PATH_BAIL_LIMIT   104U   /* the transaction runs out of compute units before its programs end */
 
 /* `sim`: fee and compute-unit settings, as in `TrjittFissionOptions`. A transaction with TRJITT_SIM_HOST_*
- * rules is of another structure than one without, and than one with other limits. With both rules a
- * structure does not depend on what its ComputeBudget instructions say, and its fee is not in the
- * accounts: they are given, and left, as if it had been paid before. */
+ * rules is of another structure than one without. With both rules the fee is not in the accounts: they are
+ * given, and left, as if it had been paid before. */
 TrjittPathStore *trjitt_path_store_new(const TrjittSimOptions *sim, uint32_t keep_rent_exempt, uint32_t max_paths);
 void             trjitt_path_store_free(TrjittPathStore *s);
 
@@ -464,7 +479,8 @@ TrjittPathStore *trjitt_path_store_new_shared(const TrjittSimOptions *sim, uint3
 void             trjitt_path_attach(const void **calls);
 
 /* Run `tx` on `accts` (one per address, in order) by a recorded path. 1 when one held: the accounts
- * are as executing it leaves them. 0 when none did: nothing was changed. */
+ * are as executing it leaves them. 0 when none did: nothing was changed. No two threads may have the same
+ * account's memory at the same time. */
 int  trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts,
                      const TrjittSimClock *clock, TrjittPathOutcome *out);
 

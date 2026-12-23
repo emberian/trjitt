@@ -200,6 +200,9 @@ structure CallSpec where
   regs : Array Nat
   ins : Array (UInt64 × MemWidth × Nat)
   outs : Array (UInt64 × MemWidth)
+  /-- Not a callee, but a program address derived from values: whether its bump is searched for, and how many
+  bytes of seeds the words `ins` hold before the program's address. -/
+  derive : Option (Bool × Nat) := none
   deriving Repr, Inhabited
 
 /-- The state of a re-run callee (`fx_call_replay`). `own`: bytes it stored in its own frames, by
@@ -343,6 +346,38 @@ def replay (P : Prog) (c : CallSpec) (rv iv : Array UInt64) : Option (Nat × UIn
       frames := #[], own := {}, out := Array.replicate c.outs.size none }).map
     fun (k, s) => (k, s.regs[0]!, s.out.map fun v => v.getD 0)
 
+/-! ### Addresses -/
+
+/-- The first bump, as its distance from 255, that gives an address, and the address. -/
+def findAddress (seeds pid : ByteArray) : Option (Nat × ByteArray) := pdaFind {} seeds pid 0 255
+
+/-- The hash that is the address when it is no point of the curve. -/
+def addressHash (seeds pid : ByteArray) : ByteArray := sha256 (seeds ++ pid ++ pdaMarker)
+
+/-- The bytes of words, the low byte of each first. -/
+def wordsBytes (ws : Array UInt64) : ByteArray := ⟨Array.ofFn (n := 8 * ws.size) fun i => byteOf (ws.getD (i.val / 8) 0) (i.val % 8)⟩
+
+/-- The four words of a hash. -/
+def hashWords (h : ByteArray) : Array UInt64 := (Array.range 4).map fun i => readM (fun j => h.get! j) (8 * i) .b8
+
+/-- The address of the program after the first `n` bytes of `ws`, which are the seeds (`fx_pda_site`): the compute
+units, the bump, the address. `none` when there is none. -/
+def deriveWords (find : Bool) (n : Nat) (ws : Array UInt64) : Option (Nat × UInt64 × Array UInt64) :=
+  let b := wordsBytes ws
+  if find then
+    match findAddress (b.extract 0 n) (b.extract n (n + 32)) with
+    | some (k, h) => if h.size = 32 ∧ k < 255 then some (pdaUnits.toNat * (k + 1), (255 - k).toUInt64, hashWords h) else none
+    | none => none
+  else
+    let h := addressHash (b.extract 0 n) (b.extract n (n + 32))
+    if h.size = 32 ∧ ed25519OnCurve h = false then some (pdaUnits.toNat, 0, hashWords h) else none
+
+/-- What a CALLF computes: its units, its `r0` and its results. -/
+def CallSpec.eval (Ps : Array Prog) (c : CallSpec) (rv iv : Array UInt64) : Option (Nat × UInt64 × Array UInt64) :=
+  match c.derive with
+  | some (find, n) => deriveWords find n iv
+  | none => (Ps[c.prog]?).bind fun P => replay P c rv iv
+
 /-! ## The tape -/
 
 structure FissionTape where
@@ -375,12 +410,9 @@ def tstep (Ps : Array Prog) (t : FissionTape) (M : Mem) (s : TSt) : FissionOp �
     match t.calls[i]? with
     | none => none
     | some c =>
-      match Ps[c.prog]? with
+      match c.eval Ps (c.regs.map s.v) (c.ins.map fun q => s.v q.2.2) with
       | none => none
-      | some P =>
-        match replay P c (c.regs.map s.v) (c.ins.map fun q => s.v q.2.2) with
-        | none => none
-        | some (k, r0, outs) => some { s.push r0 with outs := outs, steps := k }
+      | some (k, r0, outs) => some { s.push r0 with outs := outs, steps := k }
   | .callout k i =>
     some (s.push (if k < (t.calls.getD i default).outs.size then s.outs.getD k 0 else s.steps.toUInt64))
   | .accz => some { s.push 0 with acca := 0, accb := 0 }

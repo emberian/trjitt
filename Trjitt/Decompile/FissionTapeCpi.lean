@@ -33,6 +33,11 @@ theorem at_is (ws : Array Win) (b : UInt8) (c : Cell) : c.Is (E.at m) ws b = c.I
 theorem at_xok {X : XEnv} {δ : Nat → Int} (h : XOk E X δ) : XOk (E.at m) X δ where
   facts := ⟨h.facts.truth, h.facts.eqc⟩
   org := h.org
+  derives := by
+    have e : Atom.val (E.at m) = Atom.val E := funext at_val
+    unfold DerivesOk
+    rw [e]
+    exact h.derives
   wins := {
     ok := fun w hw => by
       have := h.wins.ok w hw

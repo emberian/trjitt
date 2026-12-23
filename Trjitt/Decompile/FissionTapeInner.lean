@@ -45,19 +45,36 @@ def setAcct (X : XEnv) (τ : XSt) (a : Nat) (cs : List Cell) : TM XSt := do
 
 /-! ## Reading a caller's memory -/
 
-/-- Account `t` has the address `b`, as far as is known. -/
-def keyIs (X : XEnv) (t : Nat) (b : ByteArray) : TM Bool :=
+/-- Account `t`'s address. -/
+def keyCells (X : XEnv) (t : Nat) : List Cell :=
   match (X.T.acct t).key with
-  | some k => pure ((List.range 32).all fun j => k.get! j = b.get! j)
-  | none => go 4
-where go : Nat → TM Bool
+  | some k => (List.range 32).map fun j => .k (k.get! j)
+  | none => (List.range 32).map fun j => .src (keyAt t + j)
+
+/-- The values are the same, as far as is known. -/
+def sameVal (X : XEnv) (x y : Atom) : TM Bool := do
+  if x = y then return true
+  let t ← table
+  if (X.facts.value t x).isSome ∧ X.facts.value t x = X.facts.value t y then return true
+  let a ← bin .eq x y
+  let t ← table
+  if X.facts.decide t a = some true then return true
+  let b ← bin .eq y x
+  let t ← table
+  return X.facts.decide t b = some true
+
+/-- The first `8 * n` cells of each hold the same. -/
+def sameCells (X : XEnv) (a b : List Cell) : Nat → TM Bool
   | 0 => pure true
   | n + 1 => do
-    let x ← word (noFrame X) ((List.range 8).map fun j => .src (keyAt t + 8 * n + j))
-    let tb ← table
-    if X.facts.value tb x = some (u64 b (8 * n)) then go n else pure false
+    let x ← word (noFrame X) ((a.drop (8 * n)).take 8)
+    let y ← word (noFrame X) ((b.drop (8 * n)).take 8)
+    if ← sameVal X x y then sameCells X a b n else pure false
 
-def firstKey (X : XEnv) (b : ByteArray) : List Nat → TM Nat
+/-- Account `t` has the address `cs`, as far as is known. -/
+def keyIs (X : XEnv) (t : Nat) (cs : List Cell) : TM Bool := if cs.length = 32 then sameCells X (keyCells X t) cs 4 else pure false
+
+def firstKey (X : XEnv) (b : List Cell) : List Nat → TM Nat
   | [] => fail "no account with this address"
   | t :: ts => do if ← keyIs X t b then pure t else firstKey X b ts
 
@@ -74,20 +91,41 @@ def whoseKey (F : FEnv) (τ : XSt) (ts : List Nat) (p : UInt64) : TM Nat :=
     let cs ← ofExcept (readCells F τ (.flat r o) 0 32)
     let t := srcAcct cs
     let t ← pick (t < F.X.T.accts.size ∧ (F.X.T.acct t).key = none ∧ cs = (List.range 32).map fun j => .src (keyAt t + j))
-      (pure t) (do
-        let b ← knownBytes F τ (.flat r o) 32
-        firstKey F.X ⟨b.toArray⟩ ts)
+      (pure t) (firstKey F.X cs ts)
     ensure (t ∈ ts ∧ t < F.X.T.accts.size) "an account the caller does not have"
     return t
 
-def someKey (X : XEnv) (t : Nat) : List ByteArray → TM Bool
+/-- The address that the `i`-th of the descriptors `D` of seeds gives the program `self`. -/
+def signerCells (F : FEnv) (τ : XSt) (self D : ByteArray) (i : Nat) : TM (List Cell) := do
+  ensure (u64 D (i * 16 + 8) ≤ 16) "seeds"
+  let S ← knownSlice F τ (u64 D (i * 16)) (u64 D (i * 16 + 8) * 16)
+  let n := (u64 D (i * 16 + 8)).toNat
+  ensure (self.size = 32) "program"
+  let o ← derived F τ false ⟨S.toArray⟩ n ((List.range 32).map fun j => .k (self.get! j))
+  match o with
+  | some j => rawCells F 4 (F.X.calls[j]!.at' + 1)
+  | none => do
+    let sd ← knownSeeds F τ ⟨S.toArray⟩ n 0 .empty
+    match signerOf sd self with
+    | none => fail "a signer that is no address"
+    | some h => return (List.range 32).map fun j => .k (h.get! j)
+
+def signersX (F : FEnv) (τ : XSt) (self D : ByteArray) : Nat → Nat → TM (List (List Cell))
+  | 0, _ => pure []
+  | k + 1, i => do
+    let c ← signerCells F τ self D i
+    let l ← signersX F τ self D k (i + 1)
+    return c :: l
+
+def someKey (X : XEnv) (t : Nat) : List (List Cell) → TM Bool
   | [] => fail "a signature that is not known"
   | b :: l => do if ← keyIs X t b then pure true else someKey X t l
 
 def checkLook (F : FEnv) (L : Lay) (τ : XSt) : Look TM where
   slice p n := do return ⟨(← knownSlice F τ p n).toArray⟩
   acct p := whoseKey F τ (L.slots.toList.map (·.use.t)) p
-  anyKey t l := someKey F.X t l
+  signers self S n := do let _ ← signersX F τ self S n 0
+  signed self S n t := do someKey F.X t (← signersX F τ self S n 0)
   len t := knownLen F.X τ t
   no e := fail e
 

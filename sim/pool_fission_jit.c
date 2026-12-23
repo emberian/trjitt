@@ -440,7 +440,7 @@ static void g_save_regs(FxGen *g, int restore) {
     }
 }
 
-static int g_operands(const FxTapeX *t, const TrjittFissionOp *o, uint32_t u[24]) {
+static int g_operands(const FxTapeX *t, const TrjittFissionOp *o, uint32_t u[5U + FX_CALL_MAX_IN]) {
     int n = 0;
     switch (o->op) {
         case TRJITT_FX_LOAD: case TRJITT_FX_NOP: case TRJITT_FX_PART: case TRJITT_FX_CALLOUT:
@@ -756,7 +756,7 @@ static void g_op(FxGen *g, uint32_t i) {
 
         case TRJITT_FX_CALLF: {
             const FxTapeCall *c = &t->calls[o->imm];
-            uint32_t u[24];
+            uint32_t u[5U + FX_CALL_MAX_IN];
             const int n = g_operands(t, o, u);
             for (int j = 0; j < n; j++) {
                 FxX x = g_x(g, u[j]);
@@ -861,13 +861,13 @@ FxTapeFn fx_jit_tape(FxCode *c, const FxTapeX *t) {
     const size_t nv = (size_t)g.nv + 8U;
     g.reg = (int8_t *)malloc(nv); g.slot = (int32_t *)malloc(nv * 4U);
     g.use_at = (uint32_t *)calloc(nv, 4U); g.use_end = (uint32_t *)calloc(nv, 4U);
-    g.use = (uint32_t *)malloc(((size_t)t->n_ops * 4U + (size_t)t->n_calls * 24U + 8U) * 4U);
+    g.use = (uint32_t *)malloc(((size_t)t->n_ops * 4U + (size_t)t->n_calls * (5U + FX_CALL_MAX_IN) + 8U) * 4U);
     g.fail = (size_t *)malloc(((size_t)t->n_ops * 2U + 8U) * sizeof(size_t));
     g.slow_from = (size_t *)malloc(sizeof(size_t));
     if (!g.reg || !g.slot || !g.use_at || !g.use_end || !g.use || !g.fail || !g.slow_from) goto done;
     memset(g.reg, 0xFF, nv); memset(g.slot, 0xFF, nv * 4U);
     /* uses in order, per value; and what the generator relies on: no guard after a store */
-    uint32_t u[24];
+    uint32_t u[5U + FX_CALL_MAX_IN];
     int stored = 0;
     for (uint32_t i = 0U; i < t->n_ops; i++) {
         const TrjittFissionOp *o = &t->ops[i];

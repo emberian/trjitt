@@ -20,7 +20,7 @@ Nothing in it names a program. The swap arithmetic, the fee tiers and the token 
 - A callee that branches on symbolic values at least three times, makes no syscall and touches only its arguments, its own frames and read-only data is **one operation**, re-run on the actual arguments. 128-bit division is such a callee.
 - A load from read-only data at a symbolic address is a **table lookup**. What the engine checks of lamports at every CPI and at exit is recorded as inequalities and exact 128-bit sums. The System program's transfer and account creation are modelled.
 
-A builtin instruction outside that model, a store whose legality would depend on a symbolic byte, a shared account resized, reassigned or closed, and a message that loads accounts through a lookup table leave no path; such transactions are executed in full in Phase 2.
+A builtin instruction outside that model, a store whose legality would depend on a symbolic byte, and a shared account resized, reassigned or closed leave no path; such transactions are executed in full in Phase 2.
 
 **Folding, per class.** A shared byte that no recorded path stores a new value to has one value for the whole batch, so reads of it are constants and guards on it are decided. What is left of a path is a **shape**, cut into three tapes by what they need:
 
@@ -160,6 +160,10 @@ A batch folds its paths against the bytes that nothing in it writes. That makes 
 
 **Everything is an input.** A kept path takes nothing for granted that can differ between two transactions of one *structure*: account data and lamports, addresses, instruction data and the clock are read when it runs. A structure is the header, the instructions with the lengths of their data, the programs by content, and at every other position the owner, length and flags of the account. So one path, with its native code, serves every market and every wallet of that form in any later block.
 
+**One form for many messages.** Two wallets write the same swap differently: another compute unit limit, a price or none, the ComputeBudget instructions in another order, and the accounts sorted by addresses that differ from user to user. None of that changes what the programs do once the host has worked out the limits and taken the fee. So a transaction is first put into a normal form: no ComputeBudget instructions, no accounts that nothing else names, and the rest in the order in which the instructions name them. The outcome is given for the message as it came, with 150 units for each ComputeBudget instruction that ran. Accounts from lookup tables are accounts like any other once `trjitt_sim_tx_resolve` has put them in their places; a batch does that itself.
+
+**Compute units.** The limit is not part of the structure. The last guard of a tape compares the units the path takes with the limit in the tape's memory, so a path recorded once holds for every limit it fits in, and a transaction that is one unit short is executed in full and fails as it should. `certifyFissionTape_budget` (`FissionTapeSound.lean`) is the theorem: a certified tape does what the programs do with any budget that is at least the units it gives.
+
 **Windows.** The Prop AMM writes each quote into the next slot of a ring of 1,024 entries of 504 bytes. A path recorded with fixed addresses would hold once in 1,024 times. The slicer therefore lets an address in account data stay an expression. The bytes reached through one such expression (but for a constant) are a window, which lies where it was recorded plus what the expression differs by. Three kinds of guards make that sound:
 
 - the window stays inside the account and off every byte the path reaches at a fixed address,
@@ -188,9 +192,18 @@ What the theorem leaves out: that the layout and entry state handed over are the
 
 **A store for several processes.** `trjitt_path_store_new_shared` puts a store of kept paths, and their code, in memory that several processes map at the same addresses: one records, the others run, without a system call. Code that has to be good in all of them may not name what lies elsewhere in each: it calls through a small table that every process fills in for itself, and read-only data of programs is copied into the shared memory first. Nor is there an interpreter to fall back on, so a path whose callees have no native code is not kept, and one that needs the interpreter for some arguments does not hold for them. With `PATHS_SHARED=1` the same test runs on such a store and then looks through all constants in the code for addresses of its own process.
 
-**Derived addresses.** Most swaps on Pump.fun, PumpSwap and Meteora derive addresses from the mints and wallets they name. A path does not repeat a derivation. It holds for the seeds it was recorded with, whatever else changes, which suits a bot that comes back to the same pools with the same token accounts. On the captured transactions, changed at random as above, that takes PumpSwap from 14 to 378 of 480 runs on a path and Meteora from 3 to 104 of 163.
+**Derived addresses.** Most swaps on Pump.fun, PumpSwap and Meteora derive addresses from the mints and wallets they name, and compare them with the accounts they were given. The tape derives them too: a derivation is an operation whose operands are the words of the seeds and whose results are the address, the bump and the compute units the search took, which differ from wallet to wallet. What the program makes of the address is then guards like any others. The answers are kept in a table that all threads read without a lock, since a derivation depends on nothing but its seeds. In the checker the program's derivation has to be the tape's: same seeds, as expressions, same program (`derived_spec`, `FissionTapePda.lean`), and the signers of an inner call are found the same way.
 
-**Limits and fees.** A version 1 message has its compute unit limit, heap size and fee in the header, where the engine does not look. A host can give the limits with the transaction and take the fee itself (`TRJITT_SIM_HOST_LIMITS`, `TRJITT_SIM_HOST_FEE`). Then two transactions that differ only in what they pay are on the same paths.
+| captured transactions, each sent by six users: new wallets, addresses derived again, other limits, shuffled messages, half of them version 0 | paths before | runs of the other users on a path before | paths now | on a path now |
+|---|---:|---:|---:|---:|
+| Prop AMM (60) | 305 | 0 of 300 | 5 | 300 of 300 |
+| PumpSwap (30) | 180 | 0 of 150 | 37 | 143 of 150 |
+| Meteora (7) | 24 | 0 of 35 | 4 | 20 of 35 |
+| Whirlpool and Raydium CLMM (5) | 6 | 0 of 25 | 6 | 0 of 25 |
+
+(`PATHS_USERS=6`; the Prop AMM fixtures ran in five stores.) No run differs from execution in full. Of Meteora's transactions three close or create an account; the CLMM paths that are missing are ones the checker does not accept. An address of a lower bump takes a path only where the program does not mind it, or fails the way it fails; a limit one unit below what the transaction takes never does.
+
+**Limits and fees.** A version 1 message has its compute unit limit, heap size and fee in the header, where the engine does not look. A host can give the limits with the transaction and take the fee itself (`TRJITT_SIM_HOST_LIMITS`, `TRJITT_SIM_HOST_FEE`). Then two transactions that differ only in what they pay, or in how much they allow, are on the same paths.
 
 **Loading a program.** Recording interprets. With the mode `TRJITT_SIM_MODE_INTERPRET` a program is decoded and not compiled: 0.2 to 6 ms for the programs of the five venues, instead of 2 to 55 ms with the fastest compiler.
 
@@ -229,9 +242,10 @@ FISSION_INTRINSICS=1 FISSION_THREADS=8 ./pool_fission_conformance ELF_DIR SELL.b
 
 ## What is not done
 
-- With a user per transaction the batch as a whole stays below a million swaps per second on the machines measured; the serial recording rounds and memory-bound grouping are what is in the way. Paths recorded for one batch are not reused in the next. A path store does that, but its tapes are longer (nothing in them is folded away), and it has no answer yet to program addresses derived from what varies.
+- With a user per transaction the batch as a whole stays below a million swaps per second on the machines measured; the serial recording rounds and memory-bound grouping are what is in the way. Paths recorded for one batch are not reused in the next. A path store does that, but its tapes are longer: nothing in them is folded away.
 - The GPU runs Phase 2 only, and only for batches whose every transaction has a recorded path that holds. Its shaders do not know the byte-order comparison the slicer now has (`TRJITT_FX_CMP8`), which has not occurred in a reduce tape so far.
 - An own account hashed by anything but a program-address derivation (`sol_sha256` of an address, say) pins the path to one user; the engine gives such a family up after three tries and executes it in full.
-- A transaction that loads accounts through a lookup table, a fee payer that cannot pay, and builtin instructions other than System transfer and account creation on symbolic operands have no recorded path.
+- A batch puts no message into a normal form, as a path store does: two transactions with their ComputeBudget instructions in different places are of two families.
+- A fee payer that cannot pay and builtin instructions other than System transfer and account creation on symbolic operands have no recorded path.
 - The code generator is x86-64 only.
 - The simulation engine does not check rent exemption at the end of a transaction; neither does this unless `keep_rent_exempt` is set.

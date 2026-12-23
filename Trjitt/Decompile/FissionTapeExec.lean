@@ -794,7 +794,7 @@ def findCall (F : FEnv) (τ : XSt) (tgt : Nat) (r10 : UInt64) (args : List (Opti
   | 0 => pure none
   | j + 1 =>
     let c := F.X.calls[j]!
-    if c.spec.entry = tgt ∧ c.spec.prog = F.pi ∧ c.spec.r10 = r10 ∧ c.regs.toList.map some = args ∧ c.ins.size = c.spec.ins.size then do
+    if c.spec.derive = none ∧ c.spec.entry = tgt ∧ c.spec.prog = F.pi ∧ c.spec.r10 = r10 ∧ c.regs.toList.map some = args ∧ c.ins.size = c.spec.ins.size then do
       if ← sameIns F τ c (List.range c.spec.ins.size) then return some j
       findCall F τ tgt r10 args j
     else findCall F τ tgt r10 args j
@@ -1324,24 +1324,83 @@ def knownSeeds (F : FEnv) (τ : XSt) (D : ByteArray) : Nat → Nat → ByteArray
     let b ← knownSlice F τ (Sbpf.readU64LE D (idx * 16)) len
     knownSeeds F τ D k (idx + 1) (acc ++ ⟨b.toArray⟩)
 
-/-- The first bump, as its distance from 255, that gives an address, and the address. -/
-def findAddress (seeds pid : ByteArray) : Option (Nat × ByteArray) := pdaFind {} seeds pid 0 255
+/-! Seeds that differ from run to run: the tape derives the address (`CallSpec.derive`), and the program's derivation is
+the one of the tape whose words are the same expressions. -/
 
-/-- The hash that is the address when it is no point of the curve. -/
-def addressHash (seeds pid : ByteArray) : ByteArray := sha256 (seeds ++ pid ++ pdaMarker)
+/-- A slice as it lies there. -/
+def sliceCells (F : FEnv) (τ : XSt) (ptr len : UInt64) : TM (List Cell) :=
+  if len = 0 then pure [] else
+    match Sym.readRegion F.cx ptr len with
+    | some (r, o) => ofExcept (readCells F τ (.flat r o) 0 len.toNat)
+    | none => fail s!"fault at {τ.pc}: slice {ptr}"
+
+/-- The seeds `D` describes from the `idx`-th on. -/
+def seedCells (F : FEnv) (τ : XSt) (D : ByteArray) : Nat → Nat → TM (List Cell)
+  | 0, _ => pure []
+  | k + 1, idx => do
+    let len := Sbpf.readU64LE D (idx * 16 + 8)
+    ensure (len ≤ 32) "long seed"
+    let b ← sliceCells F τ (Sbpf.readU64LE D (idx * 16)) len
+    let l ← seedCells F τ D k (idx + 1)
+    return b ++ l
+
+/-- Cells as words of eight. -/
+def wordsOf (F : FEnv) : Nat → List Cell → TM (List Atom)
+  | 0, _ => fail "wordsOf"
+  | _ + 1, [] => pure []
+  | n + 1, c :: cs => do
+    let x ← word F ((c :: cs).take 8)
+    let l ← wordsOf F n ((c :: cs).drop 8)
+    return x :: l
+
+/-- Where the tape derives an address from these words. -/
+def findDerive (X : XEnv) (find : Bool) (n : Nat) (ws : List Atom) : Option Nat :=
+  (List.range X.calls.size).find? fun j => decide (X.calls[j]!.spec.derive = some (find, n) ∧ X.calls[j]!.ins.toList = ws)
+
+/-- The tape's derivation for the `n` seeds that `D` describes and the program `pid`, if it has one. -/
+def derived (F : FEnv) (τ : XSt) (find : Bool) (D : ByteArray) (n : Nat) (pid : List Cell) : TM (Option Nat) :=
+  if F.X.calls.any (·.spec.derive.isSome) then do
+    let sd ← seedCells F τ D n 0
+    let ws ← wordsOf F (sd.length + 33) (sd ++ pid)
+    return findDerive F.X find sd.length ws
+  else pure none
+
+/-- The bytes of `n` of the tape's values, from number `i` on. -/
+def rawCells (F : FEnv) : Nat → Nat → TM (List Cell)
+  | 0, _ => pure []
+  | n + 1, i => do
+    let x ← node (.raw i)
+    let t ← table
+    let l ← rawCells F n (i + 1)
+    return (List.range 8).map (storeCell F t x) ++ l
+
+/-- An address and its bump go to `out` and `bp`. `more`: units that are values. -/
+def putFound (F : FEnv) (τ : XSt) (out bp : UInt64) (cost : Nat) (more : List Atom) (addr : List Cell) (bump : Cell) : TM XSt := do
+  let some (r, o) := Sym.writeRegion F.cx out 32 | fail "address destination"
+  let some (r', o') := Sym.writeRegion F.cx bp 1 | fail "bump destination"
+  ensure (o' + 1 ≤ o ∨ o + 32 ≤ o') "address and bump overlap"
+  let τ ← ofExcept (writeCells F (.flat r o) 0 addr (τ.charged cost))
+  let τ ← ofExcept (writeCells F (.flat r' o') 0 [bump] τ)
+  return { τ.put 0 (.k 0) with calls := more ++ τ.calls }
 
 def findAt (F : FEnv) (τ : XSt) (sp n pp out bp : UInt64) : TM XSt := do
   ensure (n ≤ 15) "too many seeds"
   let D ← knownDescs F τ sp n
+  let p ← sliceCells F τ pp 32
+  let o ← derived F τ true ⟨D.toArray⟩ n.toNat p
+  match o with
+  | some j => do
+    let at' := F.X.calls[j]!.at'
+    let addr ← rawCells F 4 (at' + 1)
+    let b ← rawCells F 1 at'
+    let u ← node (.raw (at' + 5))
+    putFound F τ out bp 0 [u] addr (b.getD 0 .unk)
+  | none => do
   let sd ← knownSeeds F τ ⟨D.toArray⟩ n.toNat 0 ByteArray.empty
   let pid ← knownSlice F τ pp 32
   let some (k, h) := findAddress sd ⟨pid.toArray⟩ | fail "no address"
-  let some (r, o) := Sym.writeRegion F.cx out 32 | fail "address destination"
-  let some (r', o') := Sym.writeRegion F.cx bp 1 | fail "bump destination"
-  ensure (h.size = 32 ∧ (o' + 1 ≤ o ∨ o + 32 ≤ o')) "address and bump overlap"
-  let τ ← ofExcept (writeCells F (.flat r o) 0 ((List.range 32).map fun j => .k (h.get! j)) (τ.charged (pdaUnits.toNat * (k + 1))))
-  let τ ← ofExcept (writeCells F (.flat r' o') 0 [.k (255 - k).toUInt8] τ)
-  return τ.put 0 (.k 0)
+  ensure (h.size = 32) "no address"
+  putFound F τ out bp (pdaUnits.toNat * (k + 1)) [] ((List.range 32).map fun j => .k (h.get! j)) (.k (255 - k).toUInt8)
 
 /-- `sol_try_find_program_address` that finds one. -/
 def sysFind (F : FEnv) (τ : XSt) : TM XSt := do
@@ -1355,17 +1414,28 @@ def sysFind (F : FEnv) (τ : XSt) : TM XSt := do
 /-- A hash that is a point of the curve, and so no address. -/
 def onCurve32 (h : ByteArray) : Bool := h.size = 32 && ed25519OnCurve h
 
+/-- An address goes to `out`. -/
+def putCreated (F : FEnv) (τ : XSt) (out : UInt64) (addr : List Cell) : TM XSt := do
+  let some (r, o) := Sym.writeRegion F.cx out 32 | fail "address destination"
+  let τ ← ofExcept (writeCells F (.flat r o) 0 addr (τ.charged pdaUnits.toNat))
+  return τ.put 0 (.k 0)
+
 /-- The derived address `h` goes to `out`, if it is one. -/
 def createTo (F : FEnv) (τ : XSt) (h : ByteArray) (out : UInt64) : TM XSt :=
   if onCurve32 h = true then pure ((τ.charged pdaUnits.toNat).put 0 (.k 1)) else do
-  let some (r, o) := Sym.writeRegion F.cx out 32 | fail "address destination"
   ensure (h.size = 32 ∧ ed25519OnCurve h = false) "no address"
-  let τ ← ofExcept (writeCells F (.flat r o) 0 ((List.range 32).map fun j => .k (h.get! j)) (τ.charged pdaUnits.toNat))
-  return τ.put 0 (.k 0)
+  putCreated F τ out ((List.range 32).map fun j => .k (h.get! j))
 
 def createAt (F : FEnv) (τ : XSt) (sp n pp out : UInt64) : TM XSt := do
   ensure (n ≤ 16) "too many seeds"
   let D ← knownDescs F τ sp n
+  let p ← sliceCells F τ pp 32
+  let o ← derived F τ false ⟨D.toArray⟩ n.toNat p
+  match o with
+  | some j => do
+    let addr ← rawCells F 4 (F.X.calls[j]!.at' + 1)
+    putCreated F τ out addr
+  | none => do
   let sd ← knownSeeds F τ ⟨D.toArray⟩ n.toNat 0 ByteArray.empty
   let pid ← knownSlice F τ pp 32
   createTo F τ (addressHash sd ⟨pid.toArray⟩) out

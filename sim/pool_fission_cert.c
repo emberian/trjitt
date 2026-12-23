@@ -17,7 +17,8 @@
  *   per window   root as recorded, range (`FX_RANGE_VAL`), first and last address, written, and which
  *                it is of the RANGEs with these bounds and that recorded root, in the tape's order
  *   the constants; the operations, two words each
- *   per call     program, entry, r10, lowest own address, five registers, inputs, outputs,
+ *   per call     what it derives (0: a callee is run; 1, 2: an address, `FX_PDA_*`), seed bytes,
+ *                program, entry, r10, lowest own address, five registers, inputs, outputs,
  *                (address, width, value) per input, (address, width) per output
  *   the programs whose data ROLOAD reads
  * Programs are numbered as in the list of programs that goes with it.
@@ -126,7 +127,7 @@ int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const T
     FxElves e = { .n = 0U };
     uint32_t n_ro = 0U;
     for (uint32_t i = 0U; i < x->n_ops; i++) if (x->ops[i].op == TRJITT_FX_ROLOAD && x->ops[i].imm >= n_ro) n_ro = x->ops[i].imm + 1U;
-    const uint64_t first[4] = { 2ULL, rp->cu_limit, c->heap, c->r0 };
+    const uint64_t first[4] = { 3ULL, rp->cu_limit, c->heap, c->r0 };
     const uint64_t head[7] = { n_ac, tx->instructions_len, c->n_wins, x->n_consts, x->n_ops, x->n_calls, n_ro };
     for (uint32_t i = 0U; i < 4U; i++) put(&w, first[i]);
     put_bytes(&w, c->rent_sysvar, 17U);
@@ -175,7 +176,8 @@ int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const T
     for (uint32_t i = 0U; i < x->n_calls; i++) {
         const FxTapeCall *t = &x->calls[i];
         const FxCall *k = (const FxCall *)t->ctx;      /* the first member of a call site */
-        put(&w, number(&e, k->elf_sha256, ac, n_ac)); put(&w, k->entry_pc); put(&w, k->r10); put(&w, k->own_lo);
+        put(&w, k->derive); put(&w, k->seed_len);
+        put(&w, k->derive ? 0ULL : number(&e, k->elf_sha256, ac, n_ac)); put(&w, k->entry_pc); put(&w, k->r10); put(&w, k->own_lo);
         for (uint32_t j = 0U; j < 5U; j++) put(&w, t->reg[j]);
         put(&w, t->n_in); put(&w, t->n_out);
         for (uint32_t j = 0U; j < t->n_in; j++) { put(&w, k->in[j].va); put(&w, k->in[j].width); put(&w, t->in[j]); }

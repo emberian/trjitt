@@ -5655,14 +5655,12 @@ static inline const TrjittSimCompiledIx *sim_tx_ix(const TrjittSimTx *tx, const 
     return (patch && patch->ix_index == ix) ? &patch->ix : &tx->instructions[ix];
 }
 
-/* Validate a message against `snap` and resolve it into `pt`: the header, the lookup tables, every
- * instruction's program, account indices and data length, and the ComputeBudget instructions.
- * Returns 0, or -1 with the transaction's error in `*err`; nothing has been executed then. */
-static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, const SimIxPatch *patch,
-                        uint32_t default_cu_limit, SimParsedTx *pt, TrjittSimErr *err) {
-    #define SIM_REJECT(KIND, IX)                                                     \
-        do { *err = (TrjittSimErr){ (KIND), (IX), 0U }; return -1; } while (0)
+#define SIM_REJECT(KIND, IX)                                                     \
+    do { *err = (TrjittSimErr){ (KIND), (IX), 0U }; return -1; } while (0)
 
+/* The header and the accounts of a message, those from lookup tables as well: `n_sigs`, `n_accts`,
+ * `keys`, `sig` and `wr` of `pt`. Returns 0, or -1 with the error in `*err`. */
+static int sim_parse_accounts(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, SimParsedTx *pt, TrjittSimErr *err) {
     /* Header */
     const uint32_t n_static = tx->static_accounts_len;
     const uint32_t n_sigs   = tx->num_required_signatures;
@@ -5707,6 +5705,68 @@ static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, co
         }
     }
     pt->n_accts = n;
+    return 0;
+}
+
+TRJITT_SIM_API int trjitt_sim_tx_resolve(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, TrjittSimTx *out,
+                                         uint8_t pos[TRJITT_SIM_MAX_TX_ACCOUNTS], TrjittSimErr *err) {
+    TrjittSimErr none;
+    if (!err) err = &none;
+    memset(err, 0, sizeof(*err));
+    if (!snap || !tx || !out) SIM_REJECT(TRJITT_SIM_ERR_INVALID_PARAMS, 0U);
+    memset(out, 0, sizeof(*out));
+    SimParsedTx *pt = (SimParsedTx *)malloc(sizeof(SimParsedTx));
+    if (!pt) SIM_REJECT(TRJITT_SIM_ERR_ENGINE, 0U);
+    if (sim_parse_accounts(snap, tx, pt, err) != 0) { free(pt); return -1; }
+    const uint32_t n = pt->n_accts;
+    size_t refs = 0U;
+    for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+        const TrjittSimCompiledIx *c = &tx->instructions[k];
+        int bad = c->program_id_index >= n || (c->accounts_len > 0U && !c->accounts);
+        for (uint32_t q = 0U; q < c->accounts_len && !bad; q++) bad = c->accounts[q] >= n;
+        if (bad) { free(pt); SIM_REJECT(TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS, k); }
+        refs += c->accounts_len;
+    }
+    /* one block: instructions, addresses, indices */
+    const size_t at_keys = (size_t)tx->instructions_len * sizeof(TrjittSimCompiledIx), at_refs = at_keys + (size_t)n * 32U;
+    uint8_t *mem = (uint8_t *)malloc(at_refs + refs + 1U), own[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    if (!mem) { free(pt); SIM_REJECT(TRJITT_SIM_ERR_ENGINE, 0U); }
+    uint32_t m = 0U, n_ro = 0U;
+    /* signers stand first as they are; of the others the writable ones come before the rest */
+    for (; m < pt->n_sigs; m++) own[m] = (uint8_t)m;
+    for (int wr = 1; wr >= 0; wr--) for (uint32_t a = pt->n_sigs; a < n; a++) if ((pt->wr[a] != 0U) == wr) { own[a] = (uint8_t)m++; n_ro += !wr; }
+    for (uint32_t a = 0U; a < n; a++) memcpy(mem + at_keys + (size_t)own[a] * 32U, pt->keys[a], 32U);
+    TrjittSimCompiledIx *ix = (TrjittSimCompiledIx *)(void *)mem;
+    uint8_t *r = mem + at_refs;
+    for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+        ix[k] = tx->instructions[k];
+        ix[k].program_id_index = own[tx->instructions[k].program_id_index];
+        ix[k].accounts = r;
+        for (uint32_t q = 0U; q < ix[k].accounts_len; q++) *r++ = own[tx->instructions[k].accounts[q]];
+    }
+    *out = *tx;
+    out->num_readonly_unsigned = (uint8_t)n_ro;
+    out->static_accounts_len = (uint8_t)n;
+    out->static_accounts = (const uint8_t (*)[32])(void *)(mem + at_keys);
+    out->instructions = ix;
+    out->address_table_lookups = NULL; out->address_table_lookups_len = 0U;
+    if (pos) memcpy(pos, own, n);
+    free(pt);
+    return 0;
+}
+TRJITT_SIM_API void trjitt_sim_tx_resolve_free(TrjittSimTx *out) {
+    if (!out) return;
+    free((void *)(uintptr_t)out->instructions);
+    memset(out, 0, sizeof(*out));
+}
+
+/* Validate a message against `snap` and resolve it into `pt`: the header, the lookup tables, every
+ * instruction's program, account indices and data length, and the ComputeBudget instructions.
+ * Returns 0, or -1 with the transaction's error in `*err`; nothing has been executed then. */
+static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, const SimIxPatch *patch,
+                        uint32_t default_cu_limit, SimParsedTx *pt, TrjittSimErr *err) {
+    if (sim_parse_accounts(snap, tx, pt, err) != 0) return -1;
+    const uint32_t n = pt->n_accts;
     for (uint32_t i = 0U; i < n; i++) {
         int32_t sidx = sim_snap_lookup_acct(snap, pt->keys[i]);
         pt->snap_ids[i] = (sidx >= 0) ? (uint32_t)sidx : SIM_COW_NONE;
@@ -5765,8 +5825,8 @@ static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, co
     }
     pt->cu_limit = (cu_limit > 1400000U) ? 1400000U : cu_limit;
     return 0;
-    #undef SIM_REJECT
 }
+#undef SIM_REJECT
 
 /* The worker state every execution of a parsed transaction starts from. */
 static void sim_begin_tx(TrjittSimWorker *w, const SimParsedTx *pt, TrjittSimResult *res) {

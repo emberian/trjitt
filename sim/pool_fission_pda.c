@@ -171,6 +171,57 @@ int fx_pda_derive(const uint8_t *msg, uint32_t n, const uint8_t *bump, const uin
     return sim_ed25519_is_off_curve(out);
 }
 
+static void fx_solve_plain(FxPdaJob *j, FxPdaHash *h);
+
+/* ---- one derivation, as a kept path asks for it ------------------------------------------------------
+ *
+ * An answer depends on nothing but the question, so a question is answered once and looked up from then on.
+ * An entry is good when its number is even and the same before and after it was read; whoever finds it odd, or
+ * another question in it, derives the address himself. */
+#define FX_MEMO 4096U
+typedef struct FxMemo { uint64_t seq, what, in[FX_CALL_MAX_IN], out[4], bump, units; } FxMemo;
+static FxMemo fx_memo[FX_MEMO] __attribute__((aligned(64)));
+
+int64_t fx_pda_site(uint32_t kind, uint32_t seed_len, const uint64_t *in, uint64_t *bump, uint64_t out[4]) {
+    const uint32_t bytes = seed_len + 32U, n = (bytes + 7U) / 8U;
+    if (n > FX_CALL_MAX_IN) return -1;
+    const uint64_t what = ((uint64_t)kind << 32) | (seed_len + 1U);
+    uint64_t h = what * 0x9E3779B97F4A7C15ULL;
+    for (uint32_t k = 0U; k < n; k++) { h = (h ^ in[k]) * 0xD6E8FEB86659FD93ULL; h ^= h >> 32; }
+    FxMemo *e = &fx_memo[h & (FX_MEMO - 1U)];
+    const uint64_t seq = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (seq && !(seq & 1ULL) && __atomic_load_n(&e->what, __ATOMIC_RELAXED) == what) {
+        uint64_t differ = 0ULL, o[4];
+        for (uint32_t k = 0U; k < n; k++) differ |= __atomic_load_n(&e->in[k], __ATOMIC_RELAXED) ^ in[k];
+        for (uint32_t k = 0U; k < 4U; k++) o[k] = __atomic_load_n(&e->out[k], __ATOMIC_RELAXED);
+        const uint64_t b = __atomic_load_n(&e->bump, __ATOMIC_RELAXED), u = __atomic_load_n(&e->units, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (!differ && __atomic_load_n(&e->seq, __ATOMIC_RELAXED) == seq) { *bump = b; memcpy(out, o, 32U); return (int64_t)u; }
+    }
+    /* as the system call does it */
+    uint8_t msg[FX_CALL_MAX_IN * 8U];
+    memcpy(msg, in, (size_t)n * 8U);
+    FxPdaHash x;
+    FxPdaJob j = { .msg = msg, .program = msg + seed_len, .want = NULL, .n = seed_len, .kind = (uint8_t)kind };
+    fx_pda_hash_init(&x, msg, seed_len, kind == FX_PDA_FIND, msg + seed_len);
+    fx_solve_plain(&j, &x);
+    if (!j.ok) return -1;
+    const uint64_t b = (kind == FX_PDA_FIND) ? j.bump : 0ULL, u = (kind == FX_PDA_FIND) ? FX_PDA_UNITS * (256ULL - j.bump) : FX_PDA_UNITS;
+    *bump = b;
+    memcpy(out, j.addr, 32U);
+    uint64_t was = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    if (!(was & 1ULL) && __atomic_compare_exchange_n(&e->seq, &was, was + 1ULL, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&e->what, what, __ATOMIC_RELAXED);
+        for (uint32_t k = 0U; k < n; k++) __atomic_store_n(&e->in[k], in[k], __ATOMIC_RELAXED);
+        for (uint32_t k = 0U; k < 4U; k++) __atomic_store_n(&e->out[k], out[k], __ATOMIC_RELAXED);
+        __atomic_store_n(&e->bump, b, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->units, u, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->seq, was + 2ULL, __ATOMIC_RELEASE);
+    }
+    return (int64_t)u;
+}
+
 /* ---- many symbols at once ------------------------------------------------------------------------ */
 
 #define FX_CLAIMS 8192U

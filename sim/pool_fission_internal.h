@@ -9,6 +9,7 @@
 #include "../ffi/trjitt_simd_batch.h"
 #include "../include/lean_svm_jit.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,7 +64,8 @@ static inline int fx_skips_division(const TrjittSimdProgram *p, uint64_t pc) {
 
 /* A call the slicer recorded as one operation: the callee is re-run on the actual arguments. */
 #define FX_MAX_WIN 48U
-#define FX_CALL_MAX_IN  12U
+#define FX_CALL_MAX_IN  32U     /* of a callee at most FX_CAND_MAX_IN; words of seeds and program of a derivation */
+#define FX_CAND_MAX_IN  12U
 #define FX_CALL_MAX_OUT 4U
 typedef struct FxCallCell { uint64_t va; uint32_t width; FxOpnd v; } FxCallCell;
 typedef struct FxCall {
@@ -79,6 +81,11 @@ typedef struct FxCall {
     uint32_t   steps;
     uint32_t   intrinsic;       /* TRJITT_FX_* a certified table names for this callee, or 0 */
     uint8_t    elf_sha256[32];  /* of the callee's program */
+    /* Not a callee but a program address derived from values (kept paths): FX_PDA_FIND or FX_PDA_CREATE. The
+     * inputs are the words of the seeds, `seed_len` bytes of them, and the program's address after them; the
+     * outputs are the four words of the address, `r0` is the bump and `steps` the compute units (`CallSpec.derive`
+     * in `Trjitt/Decompile/FissionTape.lean`). There is no result when the seeds give no address. */
+    uint32_t   derive, seed_len;
 } FxCall;
 
 /* What a kept path's run was, for the certificate checker (`pool_fission_cert.c`), beside the transaction's
@@ -228,6 +235,10 @@ typedef struct FxPdaJob {
     uint8_t  kind, bump, ok, pad;
     uint8_t  addr[32];
 } FxPdaJob;
+/* The derivation of a call site (`FxCall.derive`) on the words `in`. The compute units, or -1 when there is no
+ * address. What has been derived is remembered, for all threads of the process, without a lock. */
+int64_t   fx_pda_site(uint32_t kind, uint32_t seed_len, const uint64_t *in, uint64_t *bump, uint64_t out[4]);
+#define FX_PDA_UNITS 1500ULL    /* for each bump that is tried */
 typedef struct FxPdaSolver FxPdaSolver;
 FxPdaSolver *fx_pda_solver_new(void);
 void         fx_pda_solver_free(FxPdaSolver *z);
@@ -353,6 +364,9 @@ typedef struct FxTapeCall {
 #define FX_SLOT_KEYS   126U     /* entries after the accounts': the message's addresses, the clock, */
 #define FX_SLOT_CLOCK  127U
 #define FX_SLOT_IX     128U     /* and the data of each instruction */
+/* After the clock: the compute units the transaction may take. A path holds only within them. */
+typedef struct FxEnv { TrjittSimClock clock; uint64_t cu_limit; } FxEnv;
+#define FX_AT_LIMIT    FX_AT(FX_SLOT_CLOCK, offsetof(FxEnv, cu_limit))
 #define FX_MAX_STORES  2048U    /* per tape */
 
 /* Runs a tape. Returns 1 when every guard held (its STOREs are applied), else 0 (none is). */

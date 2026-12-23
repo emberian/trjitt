@@ -257,6 +257,7 @@ theorem bad_window_refused (h : certifyFissionTape #[prog] (certOf tape 6 #[] 0)
   refused h tapes.2.2.2.2.2.2.1 tapes.2.2.2.2.2.2.2 (by decide) (by decide)
 
 #trjitt_verify_axioms certifyFissionTape_sound
+#trjitt_verify_axioms certifyFissionTape_budget
 #trjitt_verify_axioms certifyWords_sound
 #trjitt_verify_axioms certified_agree
 #trjitt_verify_axioms honest_builtin

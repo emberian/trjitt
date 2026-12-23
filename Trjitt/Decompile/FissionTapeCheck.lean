@@ -53,7 +53,7 @@ def opOk (t : FissionTape) (i : Nat) : Bool :=
     | .call j =>
       match t.calls[j]? with
       | none => false
-      | some c => c.regs.toList.all (fun a => a < t.consts.size + i) && c.ins.toList.all (fun q => q.2.2 < t.consts.size + i) &&
+      | some c => (c.derive.isNone || c.outs.size == 4) && c.regs.toList.all (fun a => a < t.consts.size + i) && c.ins.toList.all (fun q => q.2.2 < t.consts.size + i) &&
           (List.range (c.outs.size + 1)).all fun k => t.ops[i + 1 + k]? = some (.callout k j)
     | _ => true
 
@@ -239,8 +239,11 @@ def Lin.add (tab : Tab) : Nat → Lin → UInt64 → Atom → Lin
     | some (.bin .mul a (.k c)) => Lin.add tab d l (k * c) a
     | _ => { l with t := Lin.addTerm n k l.t }
 
-/-- No less than what `τ` has charged, when a re-run takes at most `replayLimit`. -/
-def chargeBound (τ : XSt) : Nat := τ.used + (τ.hops.map (·.2)).sum + τ.calls.length * replayLimit
+/-- What a call of the tape takes at most: a re-run, or the search for a bump. -/
+def callLimit : Nat := 400000
+
+/-- No less than what `τ` has charged, when a call takes at most `callLimit`. -/
+def chargeBound (τ : XSt) : Nat := τ.used + (τ.hops.map (·.2)).sum + τ.calls.length * callLimit
 
 /-- What `τ` has charged. -/
 def chargeLin (tab : Tab) (τ : XSt) : Option Lin :=
@@ -424,6 +427,19 @@ def certifyFissionTape (Ps : Array Prog) (c : Cert) : Bool :=
   | .ok _ => true
   | .error _ => false
 
+/-- Where the tape's memory has the compute units the transaction may take: after the clock (`FX_AT_LIMIT`). -/
+def limitAt : Nat := clockAt + 40
+
+/-- A guard compares the units with that limit. -/
+def limitGuarded (t : FissionTape) : Bool :=
+  match unitsAt t.ops.toList none with
+  | none => false
+  | some u => t.ops.toList.any fun o => match o with
+    | .guard a true => decide (t.consts.size ≤ a) && match t.ops[a - t.consts.size]! with
+      | .bin .leu x y => decide (x = u) && decide (t.consts.size ≤ y) && decide (t.ops[y - t.consts.size]! = .load .b8 limitAt)
+      | _ => false
+    | _ => false
+
 /-! ## Reading a certificate -/
 
 structure Rd where
@@ -476,7 +492,7 @@ def rdIx : RM Ix := do
 
 def parse (w : ByteArray) : Except String Cert := (·.1) <$> (go.run { w })
 where go : RM Cert := do
-  unless (← rd) = 2 do throw "version"
+  unless (← rd) = 3 do throw "version"
   let limit ← rdN
   let heap ← rdN
   let code ← rd
@@ -506,6 +522,13 @@ where go : RM Cert := do
     | some o => pure o
     | none => throw s!"operation {x % 256}"
   let calls ← many ncall do
+    let kind ← rdN
+    let seeds ← rdN
+    let derive ← match kind with
+      | 0 => pure none
+      | 1 => pure (some (true, seeds))
+      | 2 => pure (some (false, seeds))
+      | _ => throw "derivation"
     let prog ← rdN
     let entry ← rdN
     let r10 ← rd
@@ -515,7 +538,7 @@ where go : RM Cert := do
     let nout ← rdN
     let ins ← many ni do return (← rd, ← rdW, ← rdN)
     let outs ← many nout do return (← rd, ← rdW)
-    return { prog, entry, r10, ownLo, regs, ins, outs }
+    return { prog, entry, r10, ownLo, regs, ins, outs, derive }
   let ros ← many nro rdN
   return { tape := { consts, ops, calls, ros }, shape := { accts, ixs, heap, rentVar }, wins, limit, code }
 
@@ -535,7 +558,7 @@ def progOf (elf : ByteArray) : Except String Prog :=
 certificate as words. 1: accepted. 0: refused. 2: not to be read. -/
 def certifyWords (Ps : Array Prog) (w : ByteArray) : UInt32 :=
   match parse w with
-  | .ok c => if certifyFissionTape Ps c then 1 else 0
+  | .ok c => if certifyFissionTape Ps c && limitGuarded c.tape then 1 else 0
   | .error _ => 2
 
 end Trjitt.Decompile.FissionCert

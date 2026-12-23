@@ -86,7 +86,7 @@ def host : SyscallHandler := fun h st =>
 
 theorem host_obeys : Obeys host spec where
   same := by
-    intro h p q q' S hsz hr hc h0 hd hp hM _ hq
+    intro h p q q' S hsz _ hr hc h0 hd hp _ _ hM _ hq
     unfold host at hq ⊢
     rw [hc]
     split at hq
@@ -126,6 +126,25 @@ theorem host_obeys : Obeys host spec where
         omega
       · cases hq
     · cases hq
+  halts := by
+    intro h p q c _ hq
+    unfold host at hq
+    split at hq
+    · split at hq <;> cases hq
+      exact ⟨by decide, .refl _ _⟩
+    · cases hq; exact ⟨by decide, .refl _ _⟩
+  fixed := by
+    intro h p q _ hq ix hx
+    unfold host at hq
+    split at hq
+    · split at hq
+      · rename_i m hm
+        rcases hq with hq | ⟨c, hq⟩ <;> cases hq
+        exact store_fixed hm hx
+      · rcases hq with hq | ⟨c, hq⟩ <;> cases hq
+        rfl
+    · rcases hq with hq | ⟨c, hq⟩ <;> cases hq
+      rfl
 
 theorem graph_sums : (grun .v0 host good 5 1 0 #[0, 1000] mem .empty .empty).map (fun r => (r.r0, r.units, r.mem.load .b8 input)) = some (42, 973, some 42) := by decide +kernel
 
@@ -144,7 +163,7 @@ theorem starts : Starts prog lims vm where
     | n + 10, _, h => omega, rfl⟩
   frames := rfl
   world := by
-    refine ⟨?_, ?_, ⟨rfl, by simp [lims, vm, mem, bytes, ByteArray.size], rfl⟩, ⟨rfl, Nat.zero_le _, rfl⟩⟩
+    refine ⟨?_, ?_, ⟨rfl, by simp [lims, vm, mem, bytes, ByteArray.size], rfl⟩, ⟨rfl, Nat.zero_le _, rfl⟩, rfl⟩
     all_goals obtain ⟨s1, s2, s3, s4, a1, a2, a3, a4⟩ := sizes
     rotate_left
     · intro ix

@@ -602,33 +602,69 @@ def StoreStep (L : Lims) (ver : Version) (σ σ' : KSt) (w : MemWidth) (a x : Vl
   ∃ m', gtree ver t ρ m = gtree ver t' ρ m' ∧ σ'.n = σ.n ∧ σ'.units = σ.units ∧
     ∀ p y z, Is ρ (some a) y → Is ρ (some x) z → KRel L σ ρ m p → ∃ q, p.mem.store w y z = some q ∧ KRel L σ' ρ m' { p with mem := q }
 
+theorem Lims.own_sub {L : Lims} {l n c k : Nat} (h : L.own l n = true) (h1 : l ≤ c) (h2 : c + k ≤ l + n) : L.own c k = true := by
+  unfold Lims.own at h ⊢
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h ⊢
+  omega
+
+theorem Lims.own_addr {L : Lims} {l n x : Nat} (h : L.own l n = true) (h1 : l ≤ x) (h2 : x < l + n) : OwnAddr L x := by
+  unfold Lims.own at h
+  unfold OwnAddr
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h
+  omega
+
+theorem spill_in {z : List (Nat × Nat)} {l h x : Nat} : InStale (spillIn z l h) x → InStale z x ∨ (l ≤ x ∧ x < h) := by
+  unfold spillIn
+  split
+  · exact .inl
+  · rintro ⟨s, h1, h2⟩
+    rcases List.mem_cons.mp h1 with rfl | h1
+    · exact .inr h2
+    · exact .inl ⟨s, h1, h2⟩
+
+theorem spill_sub {z : List (Nat × Nat)} {l h x : Nat} (H : InStale z x ∨ (l ≤ x ∧ x < h)) : InStale (spillIn z l h) x := by
+  unfold spillIn
+  split
+  · rename_i hc
+    rcases H with H | H
+    · exact H
+    · rw [List.any_eq_true] at hc
+      obtain ⟨s, hs, hc⟩ := hc
+      rw [decide_eq_true_eq] at hc
+      exact ⟨s, hs, by omega, by omega⟩
+  · rcases H with ⟨s, h1, h2⟩ | H
+    · exact ⟨s, List.mem_cons_of_mem _ h1, h2⟩
+    · exact ⟨_, List.mem_cons_self, H⟩
+
+/-- The program stores in its own stack or heap, the graph does not. -/
+theorem KRel.spill {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRel L σ ρ m p) {w : MemWidth} {a : Vl} {l h : Nat} (hs : σ.span a = some (l, h))
+    (ho : L.own l (h + w.bytes.toNat - l) = true) (v : UInt64) : ∃ q, p.mem.store w (a.ev ρ) v = some q ∧
+      ∀ cells, (∀ c ∈ cells, CellIs ρ q c) → KRel L ({ σ with cells := cells, zero := σ.cutZero w a }.spill l (h + w.bytes.toNat)) ρ m { p with mem := q } := by
+  obtain ⟨g1, g2⟩ := span_sound hr.bnds hs
+  have hw := width_pos w
+  obtain ⟨q, hq⟩ := writable_own (v := v) (w := w) hr.world (Lims.own_sub ho g1 (by omega))
+  refine ⟨q, hq, fun cells hc => ?_⟩
+  have hz : ∀ b, InStale (σ.cutZero w a) b → ZeroAt q b := cutZero_sound hr.bnds hr.zero hq
+  exact { hr with
+    cells := hc
+    mem := (hr.mem.mono fun b hb => spill_sub (l := l) (h := h + w.bytes.toNat) (.inl hb)).store_left hq fun i hi => spill_sub (.inr ⟨by omega, by omega⟩)
+    world := hr.world.same (store_lay hq)
+    own := fun b hb => (spill_in hb).elim (hr.own b) fun H => Lims.own_addr ho H.1 (by omega)
+    zero := hz }
+
 theorem dropStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} {a x : Vl} {t t' : GTree} {ρ : Vals} {m : GuestMem}
     (hs : dropStore L (σ.put w a x) w a t = some (σ', t')) : StoreStep L ver σ σ' w a x t t' ρ m := by
   unfold dropStore at hs
   split at hs
-  · rename_i c
+  · rename_i l h hsp
     split at hs
     · rename_i ho
       cases hs
       refine .inr ⟨m, rfl, rfl, rfl, fun p y z ha hx hr => ?_⟩
       have a2 := (ha _ rfl).2
-      simp only [Vl.ev] at a2
-      obtain ⟨q, hq⟩ := writable_own (v := z) hr.world ho
+      obtain ⟨q, hq, hk⟩ := hr.spill (w := w) (show σ.span a = some (l, h) from hsp) ho z
       rw [← a2] at hq
-      have hz : ∀ b, InStale (σ.cutZero w (.k c)) b → ZeroAt q b := cutZero_sound hr.bnds hr.zero (v := z) (by show p.mem.store w c z = _; rw [← a2]; exact hq)
-      refine ⟨q, hq, { hr with cells := put_cells ha hx hr hq, mem := ?_, world := hr.world.same (store_lay hq), own := ?own, zero := hz }⟩
-      case own =>
-        rintro b ⟨s, h1, h2⟩
-        rcases List.mem_cons.mp h1 with rfl | h1
-        · unfold Lims.own at ho
-          simp only [Bool.or_eq_true, decide_eq_true_eq] at ho
-          dsimp only at h2
-          unfold OwnAddr
-          omega
-        · exact hr.own b ⟨s, h1, h2⟩
-      refine (hr.mem.mono fun b hb => ?_).store_left hq fun i hi => ?_
-      · obtain ⟨s, h1, h2⟩ := hb; exact ⟨s, List.mem_cons_of_mem _ h1, h2⟩
-      · exact ⟨_, List.mem_cons_self, by rw [a2]; exact ⟨by dsimp only; omega, by dsimp only; omega⟩⟩
+      exact ⟨q, hq, hk _ (put_cells ha hx hr hq)⟩
     · cases hs
   · cases hs
 

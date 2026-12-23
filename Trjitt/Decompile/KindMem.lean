@@ -441,6 +441,92 @@ theorem load_after_apart {m m' : GuestMem} {w w' : MemWidth} {a v b : UInt64} (h
   have h0 : MemRel (fun x => a.toNat ≤ x ∧ x < a.toNat + w'.bytes.toNat) m' m := (MemRel.refl _ m).store_left hs (fun i hi => ⟨by omega, by omega⟩)
   exact h0.load w b (fun i hi hc => by omega)
 
+/-- A store changes only a region that may be written. -/
+theorem store_fixed {m m' : GuestMem} {w : MemWidth} {a v : UInt64} (h : m.store w a v = some m') {jx : RIx} (hj : (regionAt m jx).writable = false) :
+    (regionAt m' jx).data = (regionAt m jx).data := by
+  obtain ⟨ix, o, hp, rfl⟩ := store_place h
+  by_cases e : ix = jx
+  · exfalso
+    subst e
+    unfold GuestMem.store at h
+    unfold place at hp
+    dsimp only at h
+    split at h
+    · rename_i o' h1
+      rw [h1] at hp; cases hp
+      rw [show m.stack.writable = false from hj] at h; cases h
+    · rename_i h1
+      rw [h1] at hp
+      split at h
+      · rename_i o' h2
+        simp only [h2] at hp; cases hp
+        rw [show m.input.writable = false from hj] at h; cases h
+      · rename_i h2
+        simp only [h2] at hp
+        split at h
+        · rename_i o' h3
+          simp only [h3] at hp; cases hp
+          rw [show m.heap.writable = false from hj] at h; cases h
+        · rename_i h3
+          simp only [h3] at hp
+          split at h
+          · cases h
+          split at h
+          · cases h
+          · rename_i h4
+            simp only [h4] at hp
+            split at h
+            · rename_i x hx
+              unfold storeExtRegions at hx
+              split at hx
+              · cases hx
+              cases h5 : findExtRegionIdx m.extRegions a w.bytes with
+              | none => rw [h5] at hx; cases hx
+              | some q =>
+                rw [h5] at hx hp
+                cases hp
+                dsimp only at hx
+                rw [show (m.extRegions[q.1]!).writable = false from hj] at hx
+                cases hx
+            · cases h
+  · rw [regionAt_setAt_ne e]
+
+/-- A place in a region that may be written can be stored to. -/
+theorem store_at {m : GuestMem} (hro : m.rodata.writable = false) {w : MemWidth} {a v : UInt64} {ix : RIx} {o : Nat} (hp : place m a w.bytes = some (ix, o)) (hw : (regionAt m ix).writable = true) :
+    ∃ m', m.store w a v = some m' := by
+  unfold place at hp
+  unfold GuestMem.store
+  dsimp only
+  split at hp
+  · rename_i o' h1; cases hp
+    rw [h1]; dsimp only; rw [ite_eq_left (show m.stack.writable = true from hw)]; exact ⟨_, rfl⟩
+  · rename_i h1
+    rw [h1]
+    split at hp
+    · rename_i o' h2; cases hp
+      simp only [h2]; rw [ite_eq_left (show m.input.writable = true from hw)]; exact ⟨_, rfl⟩
+    · rename_i h2
+      simp only [h2]
+      split at hp
+      · rename_i o' h3; cases hp
+        simp only [h3]; rw [ite_eq_left (show m.heap.writable = true from hw)]; exact ⟨_, rfl⟩
+      · rename_i h3
+        simp only [h3]
+        split at hp
+        · rename_i o' h4; cases hp
+          rw [show (regionAt m (.flat .rodata)).writable = false from hro] at hw; cases hw
+        · rename_i h4
+          cases h5 : findExtRegionIdx m.extRegions a w.bytes with
+          | none => rw [h5] at hp; cases hp
+          | some q =>
+            rw [h5] at hp; cases hp
+            have hne : m.extRegions.isEmpty = false := by
+              have := (findExt_spec m.extRegions a w.bytes _ 0 q.2 rfl q.1 h5).1
+              simp only [Array.isEmpty_eq_false_iff]
+              intro e; rw [e] at this; simp at this
+            simp only [h4, storeExtRegions, hne, h5, Bool.false_eq_true, ↓reduceIte]
+            rw [ite_eq_left (show (m.extRegions[q.1]!).writable = true from hw)]; exact ⟨_, rfl⟩
+
 /-! ## Parts of words -/
 
 theorem width_pos (w : MemWidth) : 0 < w.bytes.toNat := by cases w <;> decide

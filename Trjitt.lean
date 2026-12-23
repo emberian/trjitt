@@ -558,6 +558,9 @@ import Trjitt.Decompile.PoolFissionWitness
 import Trjitt.Decompile.FissionTapeWitness
 import Trjitt.Decompile.FissionTreeWitness
 import Trjitt.Decompile.KindWitness
+import Trjitt.Decompile.KindObeys
+import Trjitt.Decompile.KindCodeSound
+import Trjitt.Decompile.KindUndo
 import Trjitt.Decompile.FissionMerge
 import Trjitt.Decompile.FissionBudget
 import Trjitt.Decompile.TapeMachine

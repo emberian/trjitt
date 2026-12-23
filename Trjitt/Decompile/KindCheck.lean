@@ -224,11 +224,15 @@ def KSt.stored (σ : KSt) (a : Vl) (w : MemWidth) (x : Vl) : List Cell :=
     | some (_, h) => if h ≤ (top w).toNat then [⟨a, w, x⟩] else []
     | none => []
 
+/-- The program has stored in `[l, h)`, the graph has not. -/
+def spillIn (z : List (Nat × Nat)) (l h : Nat) : List (Nat × Nat) := if z.any fun s => decide (s.1 ≤ l ∧ h ≤ s.2) then z else (l, h) :: z
+def KSt.spill (σ : KSt) (l h : Nat) : KSt := { σ with stale := spillIn σ.stale l h }
+
 /-- A store to the stack or heap that the graph leaves out. `τ`: the state after it, but for that. -/
 def dropStore (L : Lims) (τ : KSt) (w : MemWidth) (a : Vl) (t : GTree) : Option (KSt × GTree) :=
-  match a with
-  | .k c => if L.own c.toNat w.bytes.toNat then some ({ τ with stale := (c.toNat, c.toNat + w.bytes.toNat) :: τ.stale }, t) else none
-  | .v _ _ => none
+  match τ.span a with
+  | some (l, h) => if L.own l (h + w.bytes.toNat - l) then some (τ.spill l (h + w.bytes.toNat), t) else none
+  | none => none
 
 /-- What of the ranges is left without `[l, h)`. -/
 def cutRange (l h : Nat) (z : List (Nat × Nat)) : List (Nat × Nat) := z.flatMap fun s => [(s.1, min s.2 l), (max s.1 h, s.2)].filter fun s => decide (s.1 < s.2)
@@ -415,11 +419,16 @@ def KSt.part (σ : KSt) : Part → Option (List (Vl × Nat))
         σ.range (σ.find (a.plus (16 * i).toUInt64) .b8) (σ.find (a.plus (16 * i + 8).toUInt64) .b8) else none
     | _, _ => none
 
+/-- A part, and the table that names it. -/
+def Part.all : Part → List Part
+  | .slices r l => [.table r l, .slices r l]
+  | q => [q]
+
 /-- Nothing the call reads is stale. -/
 def KSt.readable (σ : KSt) (ps : Option (List Part)) : Bool :=
   σ.stale.isEmpty || match ps with
     | none => false
-    | some ps => ps.all fun q => match σ.part q with
+    | some ps => (ps.flatMap Part.all).all fun q => match σ.part q with
       | some l => l.all fun s => σ.fresh s.1 s.2
       | none => false
 

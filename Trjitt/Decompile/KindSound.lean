@@ -157,7 +157,7 @@ theorem chk_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A : 
         · cases h
       · have one : ∀ σ' t'', kstep P L σ t ≠ none → Follow P sys L σ σ' t t'' ρ m → chk P L C A n σ' t'' = true →
             ∃ k, k ≤ n + 1 ∧ Units A (v.ev ρ) k res ∧ ∀ p, KRel L σ ρ m p → (k : Int) ≤ p.cu.toInt → Does P sys L C A p k res := by
-          intro σ' t'' hne ⟨ρ', m', f1, f2, f3, f4⟩ hc
+          intro σ' t'' hne ⟨ρ', m', f1, f2, f3, _, f4⟩ hc
           obtain ⟨v', u0, u1, u2⟩ := f3 v hv hu
           obtain ⟨k, h1, h2, h3⟩ := chk_sound hg hA n σ' t'' ρ' m' res v' hc (f1.symm.trans ht) f2 u0 u1
           rw [u2] at h2

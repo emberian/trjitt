@@ -170,13 +170,18 @@ def InParts (regs : Array UInt64) (m : GuestMem) : Option (List Part) → Nat �
 
 /-- **The host's promise.** `p` is the program at the call, `q` what the graph shows the handler, on a memory that differs in `S`. -/
 structure Obeys (sys : SyscallHandler) (C : CallSpec) : Prop where
-  same : ∀ h (p q q' : VmState) (S : Nat → Prop), p.regs.size = 11 → (∀ i, 1 ≤ i → i ≤ 5 → p.regs[i]! = q.regs[i]!) → p.cu = q.cu → 0 ≤ p.cu.toInt →
-    p.returnData = q.returnData → p.returnProgramId = q.returnProgramId → MemRel S p.mem q.mem → (∀ a, S a → ¬ InParts p.regs p.mem (C.reads h) a) →
+  same : ∀ h (p q q' : VmState) (S : Nat → Prop), p.regs.size = 11 → q.regs.size = 11 → (∀ i, 1 ≤ i → i ≤ 5 → p.regs[i]! = q.regs[i]!) → p.cu = q.cu → 0 ≤ p.cu.toInt →
+    p.returnData = q.returnData → p.returnProgramId = q.returnProgramId → Apart p.mem → Fits p.mem → MemRel S p.mem q.mem → (∀ a, S a → ¬ InParts p.regs p.mem (C.reads h) a) →
     sys h q = .cont q' → ∃ p', sys h p = .cont p' ∧ p'.regs.size = 11 ∧ p'.regs[0]! = q'.regs[0]! ∧ (∀ i, 0 < i → i < 11 → p'.regs[i]! = p.regs[i]!) ∧
       p'.cu = q'.cu ∧ p'.pc = p.pc ∧ p'.frames = p.frames ∧ p'.returnData = q'.returnData ∧ p'.returnProgramId = q'.returnProgramId ∧
       MemRel S p'.mem q'.mem ∧ MemRel (InParts p.regs p.mem (C.writes h)) p'.mem p.mem
   /-- A call that goes on has not used more units than there were. -/
   units : ∀ h (q q' : VmState), 0 ≤ q.cu.toInt → sys h q = .cont q' → 0 ≤ q'.cu.toInt
+  /-- A call that stops the program has changed at most what it writes. -/
+  halts : ∀ h (p q : VmState) (c : ExitCode), p.regs.size = 11 → sys h p = .halt c q → c ≠ .ok ∧ MemRel (InParts p.regs p.mem (C.writes h)) q.mem p.mem
+  /-- Nothing that is read-only changes, whether the program goes on or stops. -/
+  fixed : ∀ h (p q : VmState), p.regs.size = 11 → (sys h p = .cont q ∨ ∃ c, sys h p = .halt c q) → ∀ ix, (regionAt p.mem ix).writable = false →
+    (regionAt q.mem ix).data = (regionAt p.mem ix).data
 
 /-! ## A call -/
 
@@ -247,8 +252,13 @@ theorem part_sound {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRe
       · cases h
     · cases h
 
-theorem readable_sound {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRel L σ ρ m p) {ps : Option (List Part)} (h : σ.readable ps = true) :
-    ∀ a, InStale σ.stale a → ¬ InParts p.regs p.mem ps a := by
+theorem Part.mem_all (q : Part) : q ∈ q.all := by cases q <;> simp [Part.all]
+
+/-- What the call reads, and the tables that name it. -/
+def WithTables : Option (List Part) → Option (List Part) := Option.map (·.flatMap Part.all)
+
+theorem readable_tables {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRel L σ ρ m p) {ps : Option (List Part)} (h : σ.readable ps = true) :
+    ∀ a, InStale σ.stale a → ¬ InParts p.regs p.mem (WithTables ps) a := by
   intro a ha hi
   unfold KSt.readable at h
   rw [Bool.or_eq_true] at h
@@ -269,6 +279,14 @@ theorem readable_sound {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr :
         rw [show (b.ev ρ).toNat + (a - (b.ev ρ).toNat) = a by omega] at g
         exact g ha
       · cases this
+
+theorem readable_sound {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRel L σ ρ m p) {ps : Option (List Part)} (h : σ.readable ps = true) :
+    ∀ a, InStale σ.stale a → ¬ InParts p.regs p.mem ps a := by
+  intro a ha hi
+  refine readable_tables hr h a ha ?_
+  cases ps with
+  | none => trivial
+  | some ps => obtain ⟨q, hq, hx⟩ := hi; exact ⟨q, List.mem_flatMap.mpr ⟨q, hq, q.mem_all⟩, hx⟩
 
 /-- All but the cells and the zero ranges is as it was. -/
 structure SameBut (σ τ : KSt) : Prop where
@@ -449,7 +467,7 @@ theorem call_step {C : CallSpec} (hC : Obeys sys C) {A : Array KSt} (hA : ∀ (j
       | 4, _, _ => exact key 3 (by omega)
       | 5, _, _ => exact key 4 (by omega)
       | n + 6, _, g => omega
-    obtain ⟨p', a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11⟩ := hC.same h { p with cu := p.cu - 1, pc := σ.pc + 1 } _ z (InStale σ.stale) hr.psz hregs hu.symm hcu0 rfl rfl hr.mem
+    obtain ⟨p', a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11⟩ := hC.same h { p with cu := p.cu - 1, pc := σ.pc + 1 } _ z (InStale σ.stale) hr.psz rfl hregs hu.symm hcu0 rfl rfl hr.world.apart hr.world.fits hr.mem
       (readable_sound hr h6) hz
     have hk := after_rel (h := h) (C := C) hr a2 a4 a6 a7 a10 a11
     rw [a3, a5] at hk

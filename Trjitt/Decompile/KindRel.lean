@@ -74,12 +74,13 @@ structure World (L : Lims) (m : GuestMem) : Prop where
   fits  : Fits m
   stack : m.stack.vaddr = 0x200000000 ∧ L.stack ≤ m.stack.data.size ∧ m.stack.writable = true
   heap  : m.heap.vaddr = 0x300000000 ∧ L.heap ≤ m.heap.data.size ∧ m.heap.writable = true
+  image : m.rodata.writable = false
 
 theorem World.same {L : Lims} {m m' : GuestMem} (h : World L m) (hl : SameLay m' m) : World L m' := by
-  have e1 := hl.reg (.flat .stack); have e2 := hl.reg (.flat .heap)
-  simp only [regionAt, getRegion] at e1 e2
+  have e1 := hl.reg (.flat .stack); have e2 := hl.reg (.flat .heap); have e3 := hl.reg (.flat .rodata)
+  simp only [regionAt, getRegion] at e1 e2 e3
   exact ⟨h.apart.same hl.symm, h.fits.same hl.symm, ⟨e1.1.trans h.stack.1, by rw [e1.2.1]; exact h.stack.2.1, e1.2.2.trans h.stack.2.2⟩,
-    ⟨e2.1.trans h.heap.1, by rw [e2.2.1]; exact h.heap.2.1, e2.2.2.trans h.heap.2.2⟩⟩
+    ⟨e2.1.trans h.heap.1, by rw [e2.2.1]; exact h.heap.2.1, e2.2.2.trans h.heap.2.2⟩, e3.2.2.trans h.image⟩
 
 structure CellIs (ρ : Vals) (m : GuestMem) (c : Cell) : Prop where
   a : c.a.ok ρ.size = true

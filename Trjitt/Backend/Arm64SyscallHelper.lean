@@ -211,8 +211,8 @@ theorem syscallResult_frame {vm : VmState} {hash : UInt32} {t u : ArmState} (hwf
   cases hs : sys hash vm with
   | cont vm' =>
     rw [hs] at h
-    obtain ⟨a, b, L', c, d, e, f⟩ := h
-    exact ⟨ec.trans a, holds b, L', mapped c, d, e, fun h0 => f (hk.elim (fun h => h.symm.trans h0) fun h => absurd (h.symm.trans h0) (by decide))⟩
+    obtain ⟨a, b, L', c, d, e⟩ := h
+    exact ⟨ec.trans a, holds b, L', mapped c, d, fun h0 => e (hk.elim (fun h => h.symm.trans h0) fun h => absurd (h.symm.trans h0) (by decide))⟩
   | halt code vm' =>
     rw [hs] at h
     obtain ⟨a, b, c, L', d⟩ := h
@@ -401,7 +401,7 @@ structure TrampBack (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : 
 theorem trampolineHelper (H : HostCallContract ver env sys) (base : BitVec 64) (j F : Nat) (fixed : Bool) (s : ArmState)
     {vm : VmState} {hash : UInt32} (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None) (hsp : CheckSPAlignment s)
     (hw : HasWords base j s (helperWords ver fixed)) (hwf : EnvWf env) (hm : GuestMapped ver env L vm.mem s)
-    (hL : L.Fixed vm.mem) (hrw : RegsWf vm) (htr : HostReady env s) (htab : RegionTables ver L vm.mem F s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
+    (hrw : RegsWf vm) (htr : HostReady env s) (htab : RegionTables ver L vm.mem F s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
     (hlo : env.stack.base.toNat + 16 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
     (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
     (hregs : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (vm.regs[k.val]!).toBitVec) (hcu : r (.GPR xCu) s = vm.cu.toBitVec)
@@ -530,7 +530,7 @@ theorem trampolineHelper (H : HostCallContract ver env sys) (base : BitVec 64) (
     unfold HostEnv.field64
     rw [BitVec.ofNat_add, ← BitVec.add_assoc]; exact h2
   have entry : SyscallEntry ver env L vm hash q := by
-    refine ⟨⟨(qr _ (by decide)).trans ((o7 _ (by decide)).trans x6), ?_, by rw [spq, n16]; omega, qerr⟩, ?_, ?_, ?_, hrw, ⟨fun i hi => ?_, ?_⟩, ?_, hL⟩
+    refine ⟨⟨(qr _ (by decide)).trans ((o7 _ (by decide)).trans x6), ?_, by rw [spq, n16]; omega, qerr⟩, ?_, ?_, ?_, hrw, ⟨fun i hi => ?_, ?_⟩, ?_⟩
     · have ha : Aligned (r (.GPR 31#5) t7) 4 := by
         have := aligned_sub s hsp t7 (-1) (sp7.trans (sub_ofInt 1 (by decide)))
         simpa only [CheckSPAlignment, read_gpr, BitVec.setWidth_eq] using this
@@ -616,7 +616,7 @@ theorem trampolineHelper (H : HostCallContract ver env sys) (base : BitVec 64) (
       | halt code vm' => rw [hs] at hres; exact absurd e0 hres.1
       | cont vm' =>
         rw [hs] at hres
-        obtain ⟨-, -, L', hmap, -, -, hh⟩ := hres
+        obtain ⟨-, -, L', hmap, -, hh⟩ := hres
         obtain ⟨h1, h2⟩ := hh ek
         exact ⟨L', vm'.mem, hmap.frame (fun _ _ a _ _ => congrFun m9 a) (fun _ _ => congrFun m9 _), (htab.congr at9).relayout h1 h2⟩)
   have out10 : ∀ x : BitVec 64, x.toNat < env.stack.base.toNat ∨ env.stack.base.toNat + env.stack.len ≤ x.toNat →
@@ -696,7 +696,7 @@ def SysEnd (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayou
   match sys hash vm with
   | .cont vm' =>
     r (.GPR xTmp1) t = 0#64 ∧ GuestIn vm' t ∧ g' = .of vm' ∧
-    ∃ L' : HostLayout, GuestMapped ver env L' vm'.mem t ∧ (L.Fixed vm.mem → L'.Fixed vm'.mem) ∧ L'.flatPtr .stack = L.flatPtr .stack ∧ RegionTables ver L' vm'.mem F t ∧
+    ∃ L' : HostLayout, GuestMapped ver env L' vm'.mem t ∧ L'.flatPtr .stack = L.flatPtr .stack ∧ RegionTables ver L' vm'.mem F t ∧
       r (.GPR xFrameTop) t = L'.flatPtr .stack + ((vm'.regs[10]!).toBitVec - 0x200000000#64) - (if fixed then 4096#64 else 0#64)
   | .halt code vm' =>
     r (.GPR xTmp1) t = BitVec.setWidth 64 (env.exitCode t) ∧ env.exitCode t ≠ 0 ∧ (code ≠ .syscallAbort → env.exitCode t = code.toUInt32.toBitVec) ∧ GuestIn vm' t
@@ -727,8 +727,8 @@ theorem TrampBack.done {F : Nat} {fixed : Bool} {s t : ArmState} {g' : HostSide}
   cases hs : sys hash vm with
   | cont vm' =>
     rw [hs] at res
-    obtain ⟨h0, hh, L', hm, hf, hp, _⟩ := res
-    refine ⟨by rw [code, h0]; rfl, guest hh, side vm' hs, L', hm, hf, hp, T.tables h0 hm, ?_⟩
+    obtain ⟨h0, hh, L', hm, hp, _⟩ := res
+    refine ⟨by rw [code, h0]; rfl, guest hh, side vm' hs, L', hm, hp, T.tables h0 hm, ?_⟩
     rw [T.top, show env.field64 t 0x78 = L'.flatPtr .stack from hm.flat_ptr .stack, show env.field64 t 80 = (vm'.regs[10]!).toBitVec from hh.1 10 (by decide)]
   | halt c vm' =>
     rw [hs] at res
@@ -744,7 +744,7 @@ open Trjitt.Backend.Arm64MemRoutine in
 theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img : ByteArray) (j F : Nat) (fixed : Bool) (s : ArmState)
     {vm : VmState} {hash : UInt32} (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None) (hsp : CheckSPAlignment s) (hl : CodeBuf.LoadedArm64 s base img)
     (hw : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HasWords base j s (syscallWords ver fixed)) (hwf : EnvWf env) (hm : GuestMapped ver env L vm.mem s) (htab : RegionTables ver L vm.mem F s)
-    (hL : L.Fixed vm.mem) (hrw : RegsWf vm) (htr : HostReady env s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
+    (hrw : RegsWf vm) (htr : HostReady env s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
     (hlo : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
     (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
     (hregs : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (vm.regs[k.val]!).toBitVec) (hcu : r (.GPR xCu) s = vm.cu.toBitVec) (h0 : 0 ≤ vm.cu.toInt)
@@ -785,7 +785,7 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img
       (hm.frame (fun o ho a h1 h2 => quiet a (by have hd := (hm.owned_sep o ho).2; unfold HostSpan.disjoint at hd; omega)
           (by have hd := (hm.owned_sep o ho).1; unfold HostSpan.disjoint HostEnv.ctxSpan at hd; dsimp only at hd; unfold Hint; omega))
         (fun i hi => quiet _ (by rw [hwf.ctx_add (by omega)]; omega) (by unfold Hint; rw [hwf.ctx_add (by omega)]; omega)))
-      hL hrw (htr.congr hwf (fun x hx => by
+      hrw (htr.congr hwf (fun x hx => by
         have h1 := hwf.ready_apart hx
         have h2 := hwf.ctx_code
         unfold ReadyByte at hx
@@ -820,7 +820,7 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img
     · unfold SysEnd
       rw [hsys]
       have hz : 11 ≤ vm.regs.size := hrw
-      refine ⟨A.code, ⟨fun k => ?_, A.cu.trans ?_⟩, rfl, L, A.mapped, A.fixed, rfl, (htab.congr (fun x h1 h2 => stk x (by omega) (by omega))).relayout rfl A.layout, ?_⟩
+      refine ⟨A.code, ⟨fun k => ?_, A.cu.trans ?_⟩, rfl, L, A.mapped, rfl, (htab.congr (fun x h1 h2 => stk x (by omega) (by omega))).relayout rfl A.layout, ?_⟩
       · by_cases e : k = 0
         · subst e
           refine A.r0.trans ?_

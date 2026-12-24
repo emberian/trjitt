@@ -69,8 +69,11 @@ def callState (D : Nat) (img : ByteArray) (ra : BitVec 64) (vm : VmState) : ArmS
 def callLayout : HostLayout where
   flatPtr := fun rid => match rid with
     | .rodata => 0x80000000000#64 | .stack => guestAt | .heap => 0x100000000000#64 | .input => 0x200000000000#64
+  acct := fun _ => 0
   extPtr := 0
+  count := 0
   ext := fun _ => ⟨0, 0, 0, 0⟩
+  home := fun _ => .table
 
 section
 variable {D : Nat} {img : ByteArray} {ra : BitVec 64} {vm : VmState}
@@ -148,15 +151,15 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
     intro sp h
     cases h with
     | flat rid => exact .inr ⟨rid, rfl⟩
-    | table => rw [hext]; exact .inl rfl
+    | table => exact .inl rfl
     | ext i h => exact absurd h (hn i)
   refine
     { flat_vaddr := fun rid hr => ?_, flat_size := fun rid hr => ?_, rodata_vaddr := ?_, rodata_ro := by rw [hm]; rfl
       rodata_nowrap := ?_, rodata_low := ?_, rodata_size := by rw [hm]; exact Nat.zero_le _
       leave := fun h => absurd (Eq.trans (show (0#64 : BitVec 64) = _ from rfl) ((w (k := 24) (by decide)).symm.trans h)) (show ¬ (0#64 = memLeaveWord) by decide)
       flat_ptr := fun rid => ?_, flat_len := fun rid => ?_, flat_wptr := fun rid hr => ?_, flat_wlen := fun rid hr => ?_
-      flat_sync := fun rid i hi => ?_, ext_count := ?_, ext_ptr := w (k := 33) (by decide), ext_ptr_ne := fun h => absurd hext h
-      ext_at := fun i hi => absurd hi (hn i), ext_rel := fun i hi => absurd hi (hn i), ext_sorted := fun _ j _ hj => absurd hj (hn j)
+      flat_sync := fun rid i hi => ?_, ext_count := ?_, ext_ptr := w (k := 33) (by decide), ext_ptr_ne := fun h => absurd rfl h
+      ext_at := fun i hi => absurd hi (Nat.not_lt_zero i), ext_ok := .empty rfl hext, ext_sync := fun i _ hi => absurd hi (hn i), ext_sorted := fun _ j _ hj => absurd hj (hn j)
       ext_nowrap := fun i hi => absurd hi (hn i), ext_flat_disj := fun i hi => absurd hi (hn i)
       owned_canon := fun sp h => ?_, owned_sep := fun sp h => ?_, owned_code := fun sp h => ?_, owned_nonnull := fun sp h => ?_, apart := ?_ }
   · cases rid with
@@ -208,7 +211,7 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
     | rodata => rw [hm] at hi; exact absurd hi (Nat.not_lt_zero _)
     | heap => rw [hm] at hi; exact absurd hi (Nat.not_lt_zero _)
     | input => rw [hm] at hi; exact absurd hi (Nat.not_lt_zero _)
-  · rw [hext]; exact w (k := 34) (by decide)
+  · exact w (k := 34) (by decide)
   · rcases own sp h with rfl | ⟨rid, rfl⟩
     · unfold HostSpan.canonicalLa48 la48UserLimit; decide
     · have := flat rid
@@ -232,7 +235,7 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
       rw [e] at this
       exact absurd this (by decide)
   · intro o o' h h' hne
-    have ht : X64HostOracle.span callLayout vm.mem .table = ⟨0, 0⟩ := by show (⟨0, 32 * vm.mem.extRegions.size⟩ : HostSpan) = _; rw [hext]
+    have ht : X64HostOracle.span callLayout vm.mem .table = ⟨0, 0⟩ := rfl
     cases o with
     | ext i => exact absurd h (hn i)
     | table => rw [ht]; exact .inl (Nat.zero_le _)
@@ -261,7 +264,7 @@ theorem callState_call {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.siz
   have hw := call_wf hD hs
   have reg : ∀ f, r f (callState D img ra vm) = r f (w .PC codeAt (w (.GPR 31#5) (frameBase D + 192#64) (w (.GPR 30#5) ra (w (.GPR xCtx) ctxAt
       (set_program { ArmState.default with mem := imageMem img } (wordsToProgram codeAt (imageWords img))))))) := fun f => by unfold callState; exact r_writeWords _ _ _ _ _
-  refine { err := ?_, ctx := ?_, link := ?_, sp := ?_, align := ?_, wf := hw, room := ?_, regs := ⟨fun i => ?_, ?_⟩, memory := ⟨callLayout, ?_, call_mapped hD hs hS hm⟩, ready := ⟨?_, ?_, ?_⟩ }
+  refine { err := ?_, ctx := ?_, link := ?_, sp := ?_, align := ?_, wf := hw, room := ?_, regs := ⟨fun i => ?_, ?_⟩, memory := ⟨callLayout, call_mapped hD hs hS hm⟩, ready := ⟨?_, ?_, ?_⟩ }
   · rw [reg, r_of_w_different (by decide), r_of_w_different (by decide), r_of_w_different (by decide), r_of_w_different (by decide)]
     with_unfolding_all rfl
   · rw [reg, r_of_w_different (by decide), r_of_w_different (by decide), r_of_w_different (by decide), r_of_w_same]; rfl
@@ -278,9 +281,6 @@ theorem callState_call {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.siz
     unfold callWord contextWord
     rw [ite_eq_left (by omega), ite_eq_left i.isLt]
   · exact call_field (k := 11) (by decide)
-  · intro i hi
-    rw [hm] at hi
-    exact absurd hi (Nat.not_lt_zero i)
   · have h22 : (callEnv D img).tramp (callState D img ra vm) = 0x500000#64 := call_field (k := 22) (by decide)
     rw [h22]; decide
   · have h22 : (callEnv D img).tramp (callState D img ra vm) = 0x500000#64 := call_field (k := 22) (by decide)

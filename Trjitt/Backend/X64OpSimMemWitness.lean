@@ -54,7 +54,7 @@ def witMem : GuestMem :=
     heap := ⟨0x300000000, ⟨(List.replicate 16 (0 : UInt8)).toArray⟩, true⟩ }
 
 def witLayout : HostLayout :=
-  ⟨fun rid => match rid with | .heap => 0x400800 | _ => 0, 0, fun _ => ⟨0, 0, 0, 0⟩⟩
+  ⟨fun rid => match rid with | .heap => 0x400800 | _ => 0, fun _ => 0, 0, 0, fun _ => ⟨0, 0, 0, 0⟩, fun _ => .table⟩
 
 def witSt : PackedIrState :=
   { vm := { regs := #[0, 0, 0x300000000, 0, 0, 0, 0, 0, 0, 0, 0x200000000], pc := 0, cu := 5,
@@ -117,8 +117,10 @@ theorem wit_mapped : GuestMapped .v3 X64Machine.zellicBaseProfile.feat witEnv wi
       ext_count := by decide +kernel
       ext_ptr := by decide +kernel
       ext_ptr_ne := fun h => absurd rfl h
-      ext_at := wit_noExt
-      ext_rel := wit_noExt
+      ext_at := fun i hi => absurd hi (Nat.not_lt_zero i)
+      ext_ok := .empty rfl rfl
+      ext_write := fun i hi => absurd hi (Nat.not_lt_zero i)
+      ext_sync := wit_noExt
       ext_sorted := fun _ j _ hj => absurd hj (Nat.not_lt_zero j)
       ext_nowrap := wit_noExt
       ext_flat_disj := wit_noExt
@@ -173,7 +175,7 @@ theorem wit_memInv (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
   rsp := ⟨304, by decide +kernel, by decide, by decide, by decide +kernel⟩
   depth := by decide
   flat := wit_flat
-  serv := ⟨wit_noExt, fun _ => ⟨0, 0⟩, wit_noExt, fun i _ hi => absurd hi (Nat.not_lt_zero i)⟩
+  serv := ⟨fun _ => ⟨0, 0⟩, wit_noExt, fun i _ hi => absurd hi (Nat.not_lt_zero i)⟩
   mapped := wit_mapped
   tables := by
     unfold X64StoreFault.TablesHold X64Adequacy.tblWords X64Adequacy.tblOver

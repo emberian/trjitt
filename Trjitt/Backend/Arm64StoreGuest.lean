@@ -14,7 +14,7 @@ namespace Trjitt.Backend.Arm64SlowMem
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout GuestExtStoreOk)
+open Trjitt.Backend.X64HostOracle (HostLayout GuestExtStoreOk Candidate)
 open Trjitt.Backend.X64StoreFaultGuest (Within)
 
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
@@ -52,32 +52,24 @@ theorem inRegion_nat {vm len v n : BitVec 64} :
     rw [hd, he]
     exact ⟨a, by omega, by omega⟩
 
-theorem ext_vm (hm : GuestMapped ver env L m s) {i : Nat} (hi : i < m.extRegions.size) :
-    (L.ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := by
-  rw [(hm.ext_rel i hi).vaddr_eq]; rfl
-
 /-- Entries start in order. -/
-theorem raw_sorted (hm : GuestMapped ver env L m s) {j k : Nat} (hjk : j ≤ k) (hk : k < m.extRegions.size) :
-    (L.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat := by
-  rcases Nat.eq_or_lt_of_le hjk with rfl | hlt
-  · exact Nat.le_refl _
-  · have := hm.ext_sorted j k hlt hk
-    rw [ext_vm hm (by omega), ext_vm hm hk]; omega
+theorem raw_sorted (hm : GuestMapped ver env L m s) {j k : Nat} (hjk : j ≤ k) (hk : k < L.count) :
+    (L.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat := hm.ext_ok.mono j k hjk hk
 
 /-- The search ends at an entry of the table: the last one at or below the address, or the first if there is none. -/
-theorem find_ends (hm : GuestMapped ver env L m s) (v : UInt64) (n : BitVec 64) (h0 : 0 < m.extRegions.size) :
-    ∃ i, i < m.extRegions.size ∧ (∀ j, i < j → j < m.extRegions.size → v.toNat < (L.ext j).vmAddr.toNat) ∧
+theorem find_ends (L : HostLayout) (v : UInt64) (n : BitVec 64) (h0 : 0 < L.count) :
+    ∃ i, i < L.count ∧ (∀ j, i < j → j < L.count → v.toNat < (L.ext j).vmAddr.toNat) ∧
       (i = 0 ∨ (L.ext i).vmAddr.toNat ≤ v.toNat) ∧
-      storeFind v.toBitVec n (rawTable L m.extRegions.size) = (rawEntry L i).find v.toBitVec n := by
-  have key : ∀ i, i < m.extRegions.size → (∀ j, i < j → j < m.extRegions.size → v.toNat < (L.ext j).vmAddr.toNat) →
+      storeFind v.toBitVec n (rawTable L L.count) = (rawEntry L i).find v.toBitVec n := by
+  have key : ∀ i, i < L.count → (∀ j, i < j → j < L.count → v.toNat < (L.ext j).vmAddr.toNat) →
       (i = 0 ∨ (L.ext i).vmAddr.toNat ≤ v.toNat) →
-      storeFind v.toBitVec n (rawTable L m.extRegions.size) = (rawEntry L i).find v.toBitVec n := fun i hi h2 h1 => by
-    have hl : i < (rawTable L m.extRegions.size).length := by rwa [rawTable_length]
+      storeFind v.toBitVec n (rawTable L L.count) = (rawEntry L i).find v.toBitVec n := fun i hi h2 h1 => by
+    have hl : i < (rawTable L L.count).length := by rwa [rawTable_length]
     rw [storeFind_at hl (by rw [rawTable_get]; exact h1) fun j hj hij => by
       rw [rawTable_get]; exact h2 j hij (by rwa [rawTable_length] at hj), rawTable_get]
   -- the last entry at or below the address, looking from the end
-  have scan : ∀ d, d < m.extRegions.size → (∀ j, d < j → j < m.extRegions.size → v.toNat < (L.ext j).vmAddr.toNat) →
-      ∃ i, i < m.extRegions.size ∧ (∀ j, i < j → j < m.extRegions.size → v.toNat < (L.ext j).vmAddr.toNat) ∧
+  have scan : ∀ d, d < L.count → (∀ j, d < j → j < L.count → v.toNat < (L.ext j).vmAddr.toNat) →
+      ∃ i, i < L.count ∧ (∀ j, i < j → j < L.count → v.toNat < (L.ext j).vmAddr.toNat) ∧
         (i = 0 ∨ (L.ext i).vmAddr.toNat ≤ v.toNat) := by
     intro d
     induction d with
@@ -90,7 +82,7 @@ theorem find_ends (hm : GuestMapped ver env L m s) (v : UInt64) (n : BitVec 64) 
         by_cases he : j = d + 1
         · rw [he]; exact Nat.not_le.mp hd
         · exact h2 j (by omega) h4
-  obtain ⟨i, hi, h2, h1⟩ := scan (m.extRegions.size - 1) (by omega) (fun j h3 h4 => by omega)
+  obtain ⟨i, hi, h2, h1⟩ := scan (L.count - 1) (by omega) (fun j h3 h4 => by omega)
   exact ⟨i, hi, h2, h1, key i hi h2 h1⟩
 
 theorem StoreEntry.find_hit {e : StoreEntry} {v n h : BitVec 64} (hf : e.find v n = .hit h) :
@@ -112,113 +104,66 @@ theorem StoreEntry.find_hit {e : StoreEntry} {v n h : BitVec 64} (hf : e.find v 
   · rw [ite_eq_left h5] at hf; cases hf
   · rw [ite_eq_right h5] at hf; cases hf
 
-theorem storeFind_empty {v n : BitVec 64} (h0 : m.extRegions.size = 0) : storeFind v n (rawTable L m.extRegions.size) = .refuse := by
+theorem storeFind_empty {v n : BitVec 64} (h0 : L.count = 0) : storeFind v n (rawTable L L.count) = .refuse := by
   rw [h0]; rfl
 
-/-- **A hit is a store the guest accepts, at the host address of its first byte.** -/
-theorem find_hit (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64} {h : BitVec 64}
-    (hf : storeFind v.toBitVec n (rawTable L m.extRegions.size) = .hit h) :
-    ∃ i, i < m.extRegions.size ∧ (m.extRegions[i]!).writable = true ∧
-      (L.ext i).flags &&& 3 = 1 ∧
-      (L.ext i).vmAddr.toNat ≤ v.toNat ∧
-      v.toNat - (L.ext i).vmAddr.toNat + n.toNat ≤ (L.ext i).len.toNat ∧
-      Within (m.extRegions[i]!) v n.toNat ∧
-      h = (L.ext i).hostPtr + BitVec.ofNat 64 (v.toNat - (m.extRegions[i]!).vaddr.toNat) := by
-  rcases Nat.eq_zero_or_pos m.extRegions.size with h0 | h0
+/-- **A hit is an entry that takes stores directly and holds the bytes**, and the host address is what it gives. -/
+theorem find_hit {v : UInt64} {n : BitVec 64} {h : BitVec 64}
+    (hf : storeFind v.toBitVec n (rawTable L L.count) = .hit h) :
+    ∃ k, k < L.count ∧ (L.ext k).flags &&& 3 = 1 ∧ (L.ext k).vmAddr.toNat ≤ v.toNat ∧
+      v.toNat - (L.ext k).vmAddr.toNat + n.toNat ≤ (L.ext k).len.toNat ∧
+      h = (L.ext k).hostPtr + (v.toBitVec - (L.ext k).vmAddr) := by
+  rcases Nat.eq_zero_or_pos L.count with h0 | h0
   · rw [storeFind_empty h0] at hf; cases hf
-  obtain ⟨i, hi, _, _, e0⟩ := find_ends hm v n h0
+  obtain ⟨i, hi, _, _, e0⟩ := find_ends L v n h0
   obtain ⟨hin, hfl, hh⟩ := StoreEntry.find_hit (e0.symm.trans hf)
-  have hr := hm.ext_rel i hi
   obtain ⟨a, b⟩ := inRegion_nat.mp hin
-  have a : (L.ext i).vmAddr.toNat ≤ v.toNat := a
-  have b : v.toNat - (L.ext i).vmAddr.toNat + n.toNat ≤ (L.ext i).len.toNat := b
-  have e := ext_vm hm hi
-  have hle := hr.len_le
-  refine ⟨i, hi, hr.writable_iff.mpr (.inl hfl), hfl, a, b, ⟨by omega, by omega⟩, hh.trans ?_⟩
-  refine congrArg ((L.ext i).hostPtr + ·) (BitVec.eq_of_toNat_eq ?_)
-  show (v.toBitVec - (L.ext i).vmAddr).toNat = _
-  have hvlt := v.toBitVec.isLt
-  have e2 : v.toBitVec.toNat = v.toNat := rfl
-  rw [BitVec.toNat_sub, BitVec.toNat_ofNat, e2, ← e]
-  omega
+  exact ⟨i, hi, hfl, a, b, hh⟩
 
-/-- Where the guest range of an entry holds a store, the search ends at that entry. -/
-theorem find_at (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64} (hn : 1 ≤ n.toNat) {i : Nat}
-    (hi : i < m.extRegions.size) (h1 : (m.extRegions[i]!).vaddr.toNat ≤ v.toNat)
-    (h2 : v.toNat - (m.extRegions[i]!).vaddr.toNat + n.toNat ≤ (m.extRegions[i]!).data.size) :
-    storeFind v.toBitVec n (rawTable L m.extRegions.size) = (rawEntry L i).find v.toBitVec n := by
-  have hl : i < (rawTable L m.extRegions.size).length := by rwa [rawTable_length]
-  have e := ext_vm hm hi
-  rw [storeFind_at hl (.inr (by rw [rawTable_get]; show (L.ext i).vmAddr.toNat ≤ v.toNat; omega)) fun j hj hij => by
+/-- The search ends at the candidate. -/
+theorem find_at {v : UInt64} (n : BitVec 64) {c : Nat} (hc : Candidate L v c) :
+    storeFind v.toBitVec n (rawTable L L.count) = (rawEntry L c).find v.toBitVec n := by
+  have hl : c < (rawTable L L.count).length := by rw [rawTable_length]; exact hc.lt
+  rw [storeFind_at hl (.inr (by rw [rawTable_get]; exact hc.le)) fun j hj hij => by
     rw [rawTable_length] at hj
-    have hs := hm.ext_sorted i j hij hj
-    have e' := ext_vm hm hj
-    rw [rawTable_get]; show v.toNat < (L.ext j).vmAddr.toNat; omega, rawTable_get]
+    rw [rawTable_get]; exact hc.last j hij hj, rawTable_get]
 
 /-- **A store the guest accepts is never refused.** -/
-theorem find_refuse (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64} (hn : 1 ≤ n.toNat)
-    (hf : storeFind v.toBitVec n (rawTable L m.extRegions.size) = .refuse) :
+theorem find_refuse (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64} (hn : 1 ≤ n.toNat) (h8 : n.toNat ≤ 8)
+    (hf : storeFind v.toBitVec n (rawTable L L.count) = .refuse) :
     ¬ GuestExtStoreOk m v n.toNat := by
   rintro ⟨i, hi, hwr, h1, h2⟩
-  rw [find_at hm hn hi h1 h2] at hf
-  have hr := hm.ext_rel i hi
-  have e := ext_vm hm hi
-  have hle := hr.len_le
+  obtain ⟨c, hc, hh, he⟩ := hm.ext_ok.covers i hi v n.toNat hn h8 h1 (by omega)
+  have hle := hc.le
+  rw [find_at n hc] at hf
+  have hw := (hm.ext_ok.piece c hc.lt).writable_iff
+  rw [hh] at hw
   revert hf
   unfold StoreEntry.find
-  have a1 : ¬ v.toBitVec.toNat < (rawEntry L i).vm.toNat := by
-    show ¬ v.toNat < (L.ext i).vmAddr.toNat
+  have a1 : ¬ v.toBitVec.toNat < (rawEntry L c).vm.toNat := by
+    show ¬ v.toNat < (L.ext c).vmAddr.toNat
     omega
-  rw [ite_eq_right a1]
-  by_cases hin : InRegion (rawEntry L i).vm (rawEntry L i).len v.toBitVec n
-  · rw [ite_eq_left hin]
-    by_cases p1 : (rawEntry L i).flags &&& 3 = 1
-    · rw [ite_eq_left p1]; exact fun h => nomatch h
-    · have p2 : (rawEntry L i).flags &&& 3 = 2 := (hr.writable_iff.mp hwr).resolve_left p1
-      rw [ite_eq_right p1, ite_eq_left p2]; exact fun h => nomatch h
-  · rw [ite_eq_right hin]
-    have hgrow : ¬ (rawEntry L i).flags &&& 6 = 0 := by
-      intro h6
-      have h4 : (L.ext i).flags &&& 4 = 0 := by
-        have : (L.ext i).flags &&& 4 = ((L.ext i).flags &&& 6) &&& 4 := by
-          rw [BitVec.and_assoc]; rfl
-        rw [this, show (L.ext i).flags &&& 6 = 0 from h6]; rfl
-      have hl := hr.len_eq h4
-      refine hin (inRegion_nat.mpr ?_)
-      show (L.ext i).vmAddr.toNat ≤ v.toNat ∧
-        v.toNat - (L.ext i).vmAddr.toNat + n.toNat ≤ (L.ext i).len.toNat
-      omega
-    rw [ite_eq_right hgrow]
-    exact fun h => nomatch h
+  have a2 : InRegion (rawEntry L c).vm (rawEntry L c).len v.toBitVec n := inRegion_nat.mpr ⟨hle, by show v.toNat - (L.ext c).vmAddr.toNat + _ ≤ (L.ext c).len.toNat; omega⟩
+  rw [ite_eq_right a1, ite_eq_left a2]
+  by_cases p1 : (rawEntry L c).flags &&& 3 = 1
+  · rw [ite_eq_left p1]; exact fun h => nomatch h
+  · have p2 : (rawEntry L c).flags &&& 3 = 2 := (hw.mp hwr).resolve_left p1
+    rw [ite_eq_right p1, ite_eq_left p2]; exact fun h => nomatch h
 
 /-- **After a served callback the search hits.** `StoreHit` is what the host contract promises. -/
-theorem find_of_storeHit (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64} (hn : 1 ≤ n.toNat)
-    (hs : L.StoreHit m v n.toNat) : ∃ h, storeFind v.toBitVec n (rawTable L m.extRegions.size) = .hit h := by
-  obtain ⟨i, hi, hfl, h1, h2⟩ := hs
-  have e := ext_vm hm hi
-  have hle := (hm.ext_rel i hi).len_le
-  rw [find_at hm hn hi (by omega) (by omega)]
+theorem find_of_storeHit {v : UInt64} {n : BitVec 64}
+    (hs : L.StoreHit v n.toNat) : ∃ h, storeFind v.toBitVec n (rawTable L L.count) = .hit h := by
+  obtain ⟨c, hc, hfl, h2⟩ := hs
+  rw [find_at n hc]
   unfold StoreEntry.find
-  have a1 : ¬ v.toBitVec.toNat < (rawEntry L i).vm.toNat := by
-    show ¬ v.toNat < (L.ext i).vmAddr.toNat
-    omega
-  have a2 : InRegion (rawEntry L i).vm (rawEntry L i).len v.toBitVec n := inRegion_nat.mpr ⟨h1, h2⟩
-  have a3 : (rawEntry L i).flags &&& 3 = 1 := hfl
+  have a1 : ¬ v.toBitVec.toNat < (rawEntry L c).vm.toNat := Nat.not_lt.mpr hc.le
+  have a2 : InRegion (rawEntry L c).vm (rawEntry L c).len v.toBitVec n := inRegion_nat.mpr ⟨hc.le, h2⟩
+  have a3 : (rawEntry L c).flags &&& 3 = 1 := hfl
   rw [ite_eq_right a1, ite_eq_left a2, ite_eq_left a3]
   exact ⟨_, rfl⟩
-
-/-- A host entry that takes the store directly is one the guest accepts. -/
-theorem accept_of_storeHit (hm : GuestMapped ver env L m s) {v : UInt64} {n : Nat}
-    (hs : L.StoreHit m v n) : GuestExtStoreOk m v n := by
-  obtain ⟨i, hi, hfl, h1, h2⟩ := hs
-  have e := ext_vm hm hi
-  have hr := hm.ext_rel i hi
-  have hle := hr.len_le
-  exact ⟨i, hi, hr.writable_iff.mpr (.inl hfl), by omega, by omega⟩
 
 #trjitt_verify_axioms find_hit
 #trjitt_verify_axioms find_refuse
 #trjitt_verify_axioms find_of_storeHit
-#trjitt_verify_axioms accept_of_storeHit
 
 end Trjitt.Backend.Arm64SlowMem

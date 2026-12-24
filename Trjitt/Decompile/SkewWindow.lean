@@ -798,31 +798,31 @@ section
 variable {m : Member} (c : Code X64Fits m) (V : Mem) (arch : X64Arch) (cow : Nat → Bool) (pos : Nat)
 
 /-- The placement of the call, and the host behind the image: `TxRunsMem`'s. -/
-abbrev x64Place : TxPlacement := txPlacement c.ir.cfg.maxCallDepth (c.enter V).mem.extRegions.size
+abbrev x64Place : TxPlacement := txPlacement c.ir.cfg.maxCallDepth (c.enter V).mem cow
 
-abbrev x64Abi : X64Abi := (x64Place c V).toX64Abi
+abbrev x64Abi : X64Abi := (x64Place c V cow).toX64Abi
 
-abbrev x64Host := memoryHost c.ir.version arch.profile (oracleEnv (x64Abi c V)) defaultSyscallHandler_registerSyscalls.memory
+abbrev x64Host := memoryHost c.ir.version arch.profile (oracleEnv (x64Abi c V cow)) defaultSyscallHandler_registerSyscalls.memory
 
 theorem x64_wf : TargetIrWf c.ir := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v0) _ c.compiled.verified c.compiled.small
 
-theorem x64_place : (x64Place c V).Wf c.ir.cfg (c.enter V).mem cow := txPlacement_wf (x64_wf c).callDepth_lt (c.begins V).mem cow
+theorem x64_place : (x64Place c V cow).Wf c.ir.cfg (c.enter V).mem := txPlacement_wf (x64_wf c).callDepth_lt (c.begins V).mem cow
 
-theorem x64_call : AbiCall arch.profile (x64Abi c V) (compileX64 c.ir (planOf c.ir)).code c.ir.version c.ir.cfg (c.enter V)
-    (txEntry (x64Place c V) (compileX64 c.ir (planOf c.ir)).code cow (c.enter V)) :=
+theorem x64_call : AbiCall arch.profile (x64Abi c V cow) (compileX64 c.ir (planOf c.ir)).code c.ir.version c.ir.cfg (c.enter V)
+    (txEntry (x64Place c V cow) (compileX64 c.ir (planOf c.ir)).code (c.enter V)) :=
   txEntry_call (c.begins V).mem (x64_place c V cow) (X64PlannerCover.room_of c.fits)
 
-theorem x64_read {code : ExitCode} {v : VmState} {t : X64Arch.MachineState × HostSide} (hz : v.mem.stack.data.size = (c.enter V).mem.stack.data.size) (h : ObservedMem (x64Abi c V) code v t) :
-    atCleanReturn (x64Abi c V) t.1.1 ∧ x64Fetch (x64Abi c V) t.1.1 = answer code v := by
+theorem x64_read {code : ExitCode} {v : VmState} {t : X64Arch.MachineState × HostSide} (hz : v.mem.stack.data.size = (c.enter V).mem.stack.data.size) (h : ObservedMem (x64Abi c V cow) code v t) :
+    atCleanReturn (x64Abi c V cow) t.1.1 ∧ x64Fetch (x64Abi c V cow) t.1.1 = answer code v := by
   refine ⟨h.1.clean, x64Fetch_read ?_ h⟩
   obtain ⟨f2, f3, -, -⟩ := lifted_stack c.compiled.verified
   rw [hz, (c.begins V).size, f2, f3]
   decide
 
 theorem x64_setting (he : (c.ir.getSlot c.ir.entryPc == .empty) = false) :
-    Setting arch (x64Abi c V) c.ir (planOf c.ir) (!Version.v0.manualStackFrameBump) (x64Host c V arch) :=
-  have hA := x64_call c V arch (fun _ => false)
-  ⟨(lifted_covered c.compiled.verified c.compiled.small he c.fits).1, memoryHost_serves _ _ _ _, defaultSyscallHandler_targetWf, hA.wf, hA.room, hA.pre.env.imgFits, txPlacement_asks⟩
+    Setting arch (x64Abi c V cow) c.ir (planOf c.ir) (!Version.v0.manualStackFrameBump) (x64Host c V arch cow) :=
+  have hA := x64_call c V arch cow
+  ⟨(lifted_covered c.compiled.verified c.compiled.small he c.fits).1, memoryHost_serves _ _ _ _, defaultSyscallHandler_targetWf, hA.wf, hA.room, hA.pre.env.imgFits, txPlacement_asks (cow := cow)⟩
 
 theorem x64_stack : StackOk c.ir.version c.ir.cfg (c.enter V) := by
   have h1 : c.ir.version = .v0 := (verifyProgramWithConfig_raw_operandOk c.compiled.verified).1
@@ -833,30 +833,30 @@ theorem x64_stack : StackOk c.ir.version c.ir.cfg (c.enter V) := by
 /-- **The x86-64 image of a path's code on a processor of the model**, called as `TxRunsMem` has it: `cow` says which accounts are copied on a store. -/
 noncomputable def x64 : Native c.ir (c.enter V) :=
   if he : (c.ir.getSlot c.ir.entryPc == .empty) = true then
-    let host : X64AdequacyBundle.Host ⟨arch, x64Abi c V⟩ (compileX64 c.ir (planOf c.ir)) c.ir.version c.ir.cfg defaultSyscallHandler :=
+    let host : X64AdequacyBundle.Host ⟨arch, x64Abi c V cow⟩ (compileX64 c.ir (planOf c.ir)) c.ir.version c.ir.cfg defaultSyscallHandler :=
       have hA := x64_call c V arch cow
-      ⟨x64Host c V arch, memoryHost_serves _ _ _ _, hA.wf, hA.room, hA.pre.env.imgFits, txPlacement_asks⟩
+      ⟨x64Host c V arch cow, memoryHost_serves _ _ _ _, hA.wf, hA.room, hA.pre.env.imgFits, txPlacement_asks (cow := cow)⟩
     { St := X64Arch.MachineState × HostSide
-      machine := arch.oracleMachine (x64Host c V arch)
-      start := ((txEntry (x64Place c V) (compileX64 c.ir (planOf c.ir)).code cow (c.enter V), pos), .of (c.enter V))
+      machine := arch.oracleMachine (x64Host c V arch cow)
+      start := ((txEntry (x64Place c V cow) (compileX64 c.ir (planOf c.ir)).code (c.enter V), pos), .of (c.enter V))
       sim := emptySim (lifted_empty c.compiled.verified c.compiled.small he c.fits) host
       every := fun _ => rfl
       started := ⟨(c.begins V).entry.pc, (c.begins V).entry.regsWf, (c.begins V).entry.frames, rfl, x64_call c V arch cow⟩
-      back := fun t => atCleanReturn (x64Abi c V) t.1.1
-      fetch := fun t => x64Fetch (x64Abi c V) t.1.1
-      read := fun hz h => x64_read c V hz h }
+      back := fun t => atCleanReturn (x64Abi c V cow) t.1.1
+      fetch := fun t => x64Fetch (x64Abi c V cow) t.1.1
+      read := fun hz h => x64_read c V cow hz h }
   else
-    have X := x64_setting c V arch (Bool.eq_false_iff.mpr he)
+    have X := x64_setting c V arch cow (Bool.eq_false_iff.mpr he)
     have hC := (lifted_covered c.compiled.verified c.compiled.small (Bool.eq_false_iff.mpr he) c.fits).2
     { St := X64Arch.MachineState × HostSide
-      machine := arch.oracleMachine (x64Host c V arch)
-      start := ((txEntry (x64Place c V) (compileX64 c.ir (planOf c.ir)).code cow (c.enter V), pos), .of (c.enter V))
+      machine := arch.oracleMachine (x64Host c V arch cow)
+      start := ((txEntry (x64Place c V cow) (compileX64 c.ir (planOf c.ir)).code (c.enter V), pos), .of (c.enter V))
       sim := compiledSim X hC (ridesAll X (brokes X hC))
       every := fun _ => rfl
       started := .start (c.enter V) rfl (c.begins V).entry (fun _ => x64_stack c V) rfl (x64_call c V arch cow)
-      back := fun t => atCleanReturn (x64Abi c V) t.1.1
-      fetch := fun t => x64Fetch (x64Abi c V) t.1.1
-      read := fun hz h => x64_read c V hz h }
+      back := fun t => atCleanReturn (x64Abi c V cow) t.1.1
+      fetch := fun t => x64Fetch (x64Abi c V cow) t.1.1
+      read := fun hz h => x64_read c V cow hz h }
 
 end
 

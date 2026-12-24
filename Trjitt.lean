@@ -310,6 +310,8 @@ import Trjitt.Backend.X64StoreCallback
 import Trjitt.Backend.X64ServingHost
 import Trjitt.Backend.X64OracleHost
 import Trjitt.Backend.X64TxHost
+import Trjitt.Backend.RegionTable
+import Trjitt.Backend.RegionTableSame
 import Trjitt.Backend.TxPlacement
 import Trjitt.Backend.X64TxEntry
 import Trjitt.Backend.X64OpSimMem
@@ -352,6 +354,7 @@ import Trjitt.Backend.Arm64HostOracle
 import Trjitt.Backend.Arm64SlowMem
 import Trjitt.Backend.Arm64ExtWalk
 import Trjitt.OverlapRegionLookup
+import Trjitt.HostGlue
 import Trjitt.Backend.Arm64Lookup
 import Trjitt.Backend.Arm64SlowMemWitness
 import Trjitt.Backend.Arm64LoadHelper

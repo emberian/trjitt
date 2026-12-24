@@ -38,14 +38,13 @@ structure StoreKept (env : HostEnv) (T : Nat) (s t : ArmState) : Prop where
 
 /-- The host side of the memory invariant for guest memory `m`. -/
 structure HostMem (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (T : Nat) (t : ArmState) : Prop where
-  fixed  : L.Fixed m
   mapped : GuestMapped ver env L m t
   tables : RegionTables ver L m T t
   ready  : HostReady env t
 
 theorem HostMem.congr {T : Nat} {s t : ArmState} (h : HostMem ver env L m T s) (hwf : EnvWf env)
     (hmem : t.mem = s.mem) : HostMem ver env L m T t :=
-  ⟨h.fixed, h.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
+  ⟨h.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
     h.tables.congr (fun x _ _ => congrFun hmem x), h.ready.congr hwf (fun x _ => congrFun hmem x)⟩
 
 /-- **The slow store up to its `STR`.** Word `i` moves the width into `xTmp2`; the helper is at word `J`
@@ -110,7 +109,7 @@ theorem slowStore (H : HostCallContract ver env sys) (hserve : ServesFaults H) (
     mapped_below48 (sp := r (.GPR 31#5) s) hm.mapped hwf ⟨by omega, by omega⟩ (fun a ha _ => mem3 a (by unfold Below48 at ha; omega))
   have a3 : CheckSPAlignment t3 := aligned_sub s hsp t3 (-1) (sp3.trans (sub_ofInt 1 (by decide)))
   obtain ⟨kh, t4, r4, out⟩ := storeHelperAt H hserve base J T t3 g p3 f3.err a3
-    (hw.of_program pr3) hwf hm3 hm.fixed
+    (hw.of_program pr3) hwf hm3
     (hm.ready.congr hwf (fun x hx => mem3 x (by have := hwf.ready_apart hx; omega)))
     (hm.tables.congr (fun x h1 h2 => mem3 x (.inr (by omega))))
     ((k3 _ (by decide) (by decide)).trans ((g1.gpr _ (by decide)).trans hx))
@@ -118,7 +117,7 @@ theorem slowStore (H : HostCallContract ver env sys) (hserve : ServesFaults H) (
     (by rw [sp3, n16]; omega) (by rw [sp3, n16]; omega) hhi v w
     ((k3 _ (by decide) (by decide)).trans ((g1.gpr _ (by decide)).trans hv))
     ((k3 _ (by decide) (by decide)).trans n1)
-  obtain ⟨ret, ready4, L', hp', hL', hm4, tab4, ans⟩ := out
+  obtain ⟨ret, ready4, L', hp', hm4, tab4, ans⟩ := out
   have pr4 : t4.program = s.program := ret.program.trans pr3
   have sp4 : r (.GPR 31#5) t4 = r (.GPR 31#5) s - 16#64 :=
     (ret.gpr _ (by decide) (by decide) (by decide) (by decide)).trans sp3
@@ -148,7 +147,7 @@ theorem slowStore (H : HostCallContract ver env sys) (hserve : ServesFaults H) (
       exact (o5 rn q0 q1 h3).trans ((ret.gpr rn h1 h2 h3 h4).trans ((k3 rn q0 q1).trans
         (g1.gpr rn (regBit_disj_of_ne (a := xTmp2) (b := rn) (Ne.symm h2)))))
     · exact (congrFun m5 a).trans ((ret.above a (by rw [sp3, n16]; omega) ha2 ha3).trans (mem3 a (.inr ha1)))
-  have host5 : HostMem ver env L' m T t5 := HostMem.congr ⟨hL', hm4, tab4, ready4⟩ hwf m5
+  have host5 : HostMem ver env L' m T t5 := HostMem.congr ⟨hm4, tab4, ready4⟩ hwf m5
   have x5 : r (.GPR xTmp1) t5 = r (.GPR xTmp1) t4 := o5 xTmp1 (by decide) (by decide) (by decide)
   -- the branch on the answer
   obtain ⟨f6, p6⟩ := (stepSpec_cbz64_patched defaultZoneMap base xTmp1 (by decide) (i + 4) F hF.1 hF.2).sound
@@ -181,7 +180,7 @@ theorem layout_flat {m m' : GuestMem} (h : ExtMemLayoutEq m m') (rid : MemRegion
 theorem HostMem.stored {T : Nat} {m' : GuestMem} {t u : ArmState} (h : HostMem ver env L m T t) (hwf : EnvWf env)
     (hlo : env.stack.base.toNat ≤ T) (hhi : T + 160 ≤ env.stack.base.toNat + env.stack.len)
     (S : Stored ver env L m m' t u) : HostMem ver env L m' T u := by
-  refine ⟨S.fixed h.fixed, S.mapped,
+  refine ⟨S.mapped,
     (h.tables.congr (fun x h1 h2 => S.mem x (fun sp ho => ?_))).relayout rfl (layout_flat S.layout),
     h.ready.congr hwf (fun x hx => S.mem x (fun sp ho => h.mapped.ready_apart hx ho))⟩
   have hd := (h.mapped.owned_sep sp ho).2

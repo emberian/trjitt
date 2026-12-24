@@ -41,9 +41,9 @@ theorem ctx_pair (s : ArmState) (off : Nat) :
   unfold HostEnv.field64
   rw [show 8#64 = BitVec.ofNat 64 8 from rfl, BitVec.add_assoc, ← BitVec.ofNat_add]
 
-/-- The ext-region entries of `placed`. -/
+/-- The entries of the table in `placed`. -/
 def extEntries (L : HostLayout) (m : GuestMem) : List Entry :=
-  (List.range m.extRegions.size).map fun i => entryOf (m.extRegions[i]!, (L.ext i).hostPtr)
+  (List.range L.count).map fun k => entryOf (pieceRegion L m k, (L.ext k).hostPtr)
 
 theorem placed_entries (L : HostLayout) (m : GuestMem) :
     (placed L m).map entryOf = entryOf (m.stack, L.flatPtr .stack) :: entryOf (m.input, L.flatPtr .input) ::
@@ -51,14 +51,14 @@ theorem placed_entries (L : HostLayout) (m : GuestMem) :
   simp only [placed, extEntries, List.map_cons, List.map_map]
   rfl
 
-theorem tables_of_mapped (hm : GuestMapped ver env L m s) (hL : L.Fixed m)
+theorem tables_of_mapped (hm : GuestMapped ver env L m s)
     (hx : r (.GPR xCtx) s = env.ctx) :
     Tables ver s (entryOf (m.stack, L.flatPtr .stack)) (entryOf (m.input, L.flatPtr .input))
       (entryOf (m.heap, L.flatPtr .heap)) (entryOf (m.rodata, L.flatPtr .rodata)) L.extPtr
       (extEntries L m) := by
   have pair : ∀ off, read_mem_bytes 16 (r (.GPR xCtx) s + BitVec.ofNat 64 off) s =
       (env.field64 s (off + 8) ++ env.field64 s off).cast (by decide) := fun off => by rw [hx]; exact ctx_pair s off
-  have hlen : (extEntries L m).length = m.extRegions.size := by simp [extEntries]
+  have hlen : (extEntries L m).length = L.count := by simp [extEntries]
   have flat : ∀ rid, read_mem_bytes 16 (r (.GPR xCtx) s + BitVec.ofNat 64 (X64HostOracle.flatPtrOff rid)) s =
       ((entryOf (getRegion m rid, L.flatPtr rid)).len ++ (entryOf (getRegion m rid, L.flatPtr rid)).host).cast
         (by decide) := by
@@ -92,20 +92,19 @@ theorem tables_of_mapped (hm : GuestMapped ver env L m s) (hL : L.Fixed m)
     unfold HostSpan.canonicalLa48 la48UserLimit at h
     dsimp only at h
     rw [hlen]; omega
-  · have hk' : k < m.extRegions.size := by omega
+  · have hk' : k < L.count := by omega
     obtain ⟨h1, h2, h3, _⟩ := hm.ext_at k hk'
-    have hr := hm.ext_rel k hk'
-    have hl : (L.ext k).len = BitVec.ofNat 64 (m.extRegions[k]!).data.size := by
-      rw [← hr.len_eq (hL k hk'), BitVec.ofNat_toNat, BitVec.setWidth_eq]
-    have he : (extEntries L m)[k] = entryOf (m.extRegions[k]!, (L.ext k).hostPtr) := by
+    have hl : (L.ext k).len = BitVec.ofNat 64 (pieceRegion L m k).data.size := by
+      rw [piece_size hm hk', BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    have he : (extEntries L m)[k] = entryOf (pieceRegion L m k, (L.ext k).hostPtr) := by
       simp [extEntries]
     rw [he]
     refine ⟨?_, h3⟩
-    rw [read16_split, h1, h2, hl, hr.vaddr_eq]
+    rw [read16_split, h1, h2, hl]
     rfl
 
 /-- The tables after any change to memory confined to the 32 bytes below `sp` on the native stack. -/
-theorem tables_after (hm : GuestMapped ver env L m s) (hw : EnvWf env) (hL : L.Fixed m)
+theorem tables_after (hm : GuestMapped ver env L m s) (hw : EnvWf env)
     (hx : r (.GPR xCtx) s = env.ctx) {sp : BitVec 64}
     (hsp : env.stack.base.toNat + 32 ≤ sp.toNat ∧ sp.toNat ≤ env.stack.base.toNat + env.stack.len) :
     ∀ t : ArmState, (∀ a, ¬ Below sp a → t.mem a = s.mem a) → r (.GPR xCtx) t = r (.GPR xCtx) s →
@@ -113,7 +112,7 @@ theorem tables_after (hm : GuestMapped ver env L m s) (hw : EnvWf env) (hL : L.F
         (entryOf (m.heap, L.flatPtr .heap)) (entryOf (m.rodata, L.flatPtr .rodata)) L.extPtr
         (extEntries L m) := by
   intro t hmem ht
-  refine tables_of_mapped (hm.frame (fun sp' hsp' a h1 h2 => hmem a ?_) (fun i hi => hmem _ ?_)) hL (ht.trans hx)
+  refine tables_of_mapped (hm.frame (fun sp' hsp' a h1 h2 => hmem a ?_) (fun i hi => hmem _ ?_)) (ht.trans hx)
   · have hd := (hm.owned_sep sp' hsp').2
     unfold HostSpan.disjoint at hd
     unfold Below

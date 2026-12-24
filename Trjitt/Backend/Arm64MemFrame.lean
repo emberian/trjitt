@@ -19,7 +19,7 @@ open Trjitt.Backend Trjitt.Backend.Arm64IsaLemmas Trjitt.Backend.Arm64ProofBase 
 open Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64Cold
 open Trjitt.Backend.Arm64HostOracle
 open Trjitt.Backend.X64HostOracle (HostLayout span)
-open Trjitt.Backend.X64StoreFaultGuest (owns_span)
+open Trjitt.Backend.X64HostOracle (owns_of_valid)
 open Trjitt.Backend.X64OpSimMem (WinPtr)
 open Trjitt.SvmSyscalls Trjitt.Backend.MemSyscalls
 
@@ -179,7 +179,6 @@ structure Served (ver : Version) (env : HostEnv) (L : HostLayout) (m m' : GuestM
   top    : r (.GPR 20#5) u = L.flatPtr .stack + (z0.G 11#5 - 0x200000000#64) - (if base.fixed then 4096#64 else 0#64)
   gpr    : ∀ rn, rn ∉ ([1#5, 12#5, 13#5, 14#5, 15#5, 16#5, 17#5, 20#5] : List (BitVec 5)) → r (.GPR rn) u = z0.G rn
   mapped : GuestMapped ver env L m' u
-  fixed  : L.Fixed m → L.Fixed m'
   layout : ∀ rid, (getRegion m' rid).vaddr = (getRegion m rid).vaddr ∧ (getRegion m' rid).data.size = (getRegion m rid).data.size ∧ (getRegion m' rid).writable = (getRegion m rid).writable
   mem    : ∀ a : BitVec 64, ¬ ((z0.G 31#5).toNat - 48 ≤ a.toNat ∧ a.toNat < (z0.G 31#5).toNat) → ¬ Hint env.ctx a →
              (∀ sp, L.Owns m sp → a.toNat < sp.base.toNat ∨ sp.base.toNat + sp.len ≤ a.toNat) → u.mem a = z0.M a
@@ -198,7 +197,7 @@ theorem serve_run {zC : Sy} {tC : ArmState} (o : At base 228 z t) (I : In ver en
     (hout : ∀ j, j < data.size → (j < off ∨ off + n ≤ j) → data.get! j = (d.region m).data.get! j)
     (hd : Done zC.M z.M ((span L m (ownerOf d)).base + BitVec.ofNat 64 off) V 0 n) :
     Go t (Served ver env L m (m.setSlice d data) base z0) := by
-  have hown := owns_span (L := L) hv
+  have hown := owns_of_valid (L := L) hv
   have hcan := I.ready.mapped.owned_canon _ hown
   have hsep := (I.ready.mapped.owned_sep _ hown).2
   have hsc := I.ready.wf.stack_canon
@@ -244,7 +243,7 @@ theorem serve_run {zC : Sy} {tC : ArmState} (o : At base 228 z t) (I : In ver en
   have hu : u.mem = z.M := mm.trans hM2
   have hz0 : ∀ rn, rn ∉ ([13#5, 14#5, 15#5, 16#5, 17#5, 30#5, 31#5] : List (BitVec 5)) → z.G rn = z0.G rn := fun rn h =>
     (hs rn (fun e => h (by revert e; simp only [List.mem_cons, List.not_mem_nil, or_false]; rintro (h | h | h | h | h) <;> simp [h]))).trans (I.same rn h)
-  obtain ⟨l1, l2⟩ := setSlice_layout (m := m) (d := d) hsz
+  obtain ⟨l1, -⟩ := setSlice_layout (m := m) (d := d) hsz
   have mapped' : GuestMapped ver env L (m.setSlice d data) u := mapped_setSlice I.ready.mapped I.ready.wf hv hf hsz hin hout (by rw [hu, hC]; exact hd)
   exact {
     pc := pc.trans k30
@@ -270,7 +269,6 @@ theorem serve_run {zC : Sy} {tC : ArmState} (o : At base 228 z t) (I : In ver en
       simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or] at hn
       exact (s2 rn (by simp [e2, e3, hn])).trans (hz0 rn (by simp [e2, e3, hn]))
     mapped := mapped'
-    fixed := fun h i hi => h i (by rw [← l2]; exact hi)
     layout := l1
     mem := fun a h1 h2 h3 => by rw [hu, out a (h3 _ hown)]; exact I.mem a h1 h2 }
 

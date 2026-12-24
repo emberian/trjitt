@@ -59,8 +59,7 @@ theorem helper_load (h : LoadsAt a.profile ver cfg env img T) (w : MemWidth) :
   intro HL m s hi top va hE hC hrip hax hload hm hsv htab
   have hbel := hC.below
   have htop := hC.room
-  refine oreach_of_exec ((h HL m s hi env.stack.len w va hE (by have := hE.top; omega) hrip hax hload hm
-    hsv.fixed).mono ?_)
+  refine oreach_of_exec ((h HL m s hi env.stack.len w va hE (by have := hE.top; omega) hrip hax hload hm).mono ?_)
   rintro s' ⟨res, R, hvec, hchk, LT⟩
   refine ⟨HL, res, returned_anyTop R, rfl, hsv.frame R.pkru hchk (fun _ => rfl) rfl, LT.mapped, ?_, fun _ => ⟨hvec, rfl⟩, LT⟩
   exact TablesHold.of_bytes hE.env htop hm LT.mapped rfl (fun x hx => by

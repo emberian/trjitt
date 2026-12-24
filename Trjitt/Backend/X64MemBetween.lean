@@ -187,7 +187,7 @@ theorem Live.between (hwf : AbiWf a) (h : Live prof a img ver cfg vmE bias ret t
 
 /-- Back in the C caller the host still holds the guest's memory. -/
 theorem Live.reads {t : State} (hwf : AbiWf a) (h : Live prof a img ver cfg vmE bias ret thunk k st n s) (kept : EndKept a s t) : HostReads a st.vm.mem t :=
-  let ⟨_, _, _, h3⟩ := h; hostReads_of_mapped hwf h3.mapped h3.serv.fixed kept
+  let ⟨_, _, _, h3⟩ := h; hostReads_of_mapped hwf h3.mapped kept
 
 /-- Guest memory lies in the placement. -/
 theorem Live.placed (hwf : AbiWf a) (h : Live prof a img ver cfg vmE bias ret thunk k st n s) :
@@ -222,7 +222,7 @@ theorem Live.of_wrote (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size
     refine X64StoreFault.TrampOk.of_eq ?_ hI.tramp
     exact ctx_load (o := 0xB0) hwf hhi hw (by decide)
   have h1 := memInv_of_between hwf hroom himg h hL hgm
-    (hI.serv.frame hw.pkru hw.frame.check (fun rid => by rw [hm]) (by rw [hm])) htr
+    (hI.serv.frame hw.pkru hw.frame.check (fun rid => by rw [hm]) (by rw [hm]) (fun _ _ => by rw [hm])) htr
   rw [site_eq hI.inv.gmem rfl] at h1
   exact ⟨h.rel.1, ⟨h.rip, h.loaded⟩, HL, h1⟩
 

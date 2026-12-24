@@ -2025,11 +2025,11 @@ theorem ctx_kept (hhi : hi ≤ env.stack.len) (henv : EnvOk feat env s) (off k :
 
 /-- The region table of a mapped guest memory, which the fast path does not write. -/
 theorem tabFrame_of_mapped (hhi : hi ≤ env.stack.len) (hm : GuestMapped ver feat env L m s) :
-    TabFrame feat ⟨s, FastW env hi, env.stack⟩ m.extRegions.size L.extPtr L.ext :=
+    TabFrame feat ⟨s, FastW env hi, env.stack⟩ L.count L.extPtr L.ext :=
   { canon := hm.owned_canon _ .table
     read := hm.owned_read _ .table
     keep := fun off k hk =>
-      fastW_other (sp := ⟨L.extPtr, 32 * m.extRegions.size⟩) (hm.owned_canon _ .table)
+      fastW_other (sp := ⟨L.extPtr, 32 * L.count⟩) (hm.owned_canon _ .table)
         (hm.owned_sep _ .table).2.1 (hm.owned_sep _ .table).1 (by omega) hk
     entries := hm.ext_at }
 
@@ -2037,7 +2037,7 @@ theorem tabFrame_of_mapped (hhi : hi ≤ env.stack.len) (hm : GuestMapped ver fe
     guest memory. -/
 theorem fastFrame_of_entry {lo : Nat} (hE : FastEntry feat env s (lo + 40) width q)
     (hm : GuestMapped ver feat env L m s) :
-    FastFrame feat ⟨s, FastW env (lo + 40), env.stack⟩ env.ctx lo m.extRegions.size
+    FastFrame feat ⟨s, FastW env (lo + 40), env.stack⟩ env.ctx lo L.count
       L.extPtr L.ext q := by
   have henv := hE.env
   have htop := hE.top
@@ -2095,7 +2095,7 @@ theorem ext_fast (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayou
     (hC : ExtFastCode (InsnAt prof.feat s env off) writable q)
     (hm : GuestMapped ver prof.feat env L m s) :
     ExecReach prof s (fun s' =>
-      (∃ i, i < m.extRegions.size ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
+      (∃ i, i < L.count ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
         addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat ∧
         (writable = true → (L.ext i).flags &&& 3 = 1) ∧
         FastExit env hi s ((L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr)) s') ∨
@@ -2143,7 +2143,7 @@ theorem ext_fast_loaded (prof : Profile) (ver : Version) (env : HostEnv) (L : Ho
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
     (hm : GuestMapped ver prof.feat env L m s) :
     ExecReach prof s (fun s' =>
-      (∃ i, i < m.extRegions.size ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
+      (∃ i, i < L.count ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
         addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat ∧
         (writable = true → (L.ext i).flags &&& 3 = 1) ∧
         FastExit env hi s ((L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr)) s') ∨

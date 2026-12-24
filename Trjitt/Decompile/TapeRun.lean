@@ -68,10 +68,10 @@ abbrev irOf (o : OptPreset) (prog : VerifiedProgram) (text : ByteArray) : Packed
 /-- **Kept paths on x86-64**, for the image of either pipeline, called wherever the placement `P` has it. -/
 theorem x64_paths_run (H : Compiled Ps D paths text prog C) (o : OptPreset)
     (hcode : 3 * (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code.size < 2 ^ 31)
-    (arch : X64Arch) (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hD : C.acts.derives = true → Derives sys) {P : X64EntryLive.TxPlacement} {cow : Nat → Bool}
-    (hP : P.Wf (.forVersion .v0) vm.mem cow) (hmem : P.answers = true → X64OpSimCall.AnswersMem sys (.forVersion .v0)) (hsize : (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code.size < P.codeLen)
+    (arch : X64Arch) (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hD : C.acts.derives = true → Derives sys) {P : X64EntryLive.TxPlacement}
+    (hP : P.Wf (.forVersion .v0) vm.mem) (hmem : P.answers = true → X64OpSimCall.AnswersMem sys (.forVersion .v0)) (hsize : (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code.size < P.codeLen)
     (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (hG : Given Ps prog C M vm) (pos : Nat) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
-    X64ProgramWitness.TxRunsMemAt arch P .v0 (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code hsys cow vm code vmF pos ∧ Follows Ps paths C M code vmF := by
+    X64ProgramWitness.TxRunsMemAt arch P .v0 (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code hsys vm code vmF pos ∧ Follows Ps paths C M code vmF := by
   refine ⟨?_, compiled_follows H hD S hG hrun⟩
   have T := H.starts S
   generalize e : irOf o prog text = ir at hcode hsize ⊢

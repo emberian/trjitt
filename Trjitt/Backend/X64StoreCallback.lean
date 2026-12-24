@@ -284,16 +284,16 @@ theorem store_to_cow
       BitVec.ofNat 64 width := hE.rcx
   refine ExecReach.trans (store_to_located hE hrip hrax hC hm hnowrap hflat hcand) ?_
   rintro s1 ⟨r10v, r14v, m1, c1, z1, h1⟩
-  refine ExecReach.trans (ext_bounds F C.ext hcand.1 h1) ?_
+  refine ExecReach.trans (ext_bounds F C.ext hcand.lt h1) ?_
   rintro s2 ⟨c2, z2, hin, hout⟩
   rw [hrcx] at hin hout
   rcases hwhy with ⟨hbd, hfl⟩ | ⟨hbd, hfl⟩
-  · refine (ext_perm_cow F C.ext hcand.1 hfl hcow
-      (hin ((ext_inbounds_iff hE.wlt hcand.2.1).mpr hbd))).mono ?_
+  · refine (ext_perm_cow F C.ext hcand.lt hfl hcow
+      (hin ((ext_inbounds_iff hE.wlt hcand.le).mpr hbd))).mono ?_
     rintro s3 ⟨_, _, _, h3⟩
     exact ⟨_, _, _, _, _, _, _, _, h3⟩
-  · refine (ext_grow_cow F C.ext hcand.1 hfl hcow
-      (hout (fun h => hbd ((ext_inbounds_iff hE.wlt hcand.2.1).mp h)))).mono ?_
+  · refine (ext_grow_cow F C.ext hcand.lt hfl hcow
+      (hout (fun h => hbd ((ext_inbounds_iff hE.wlt hcand.le).mp h)))).mono ?_
     rintro s3 ⟨_, _, _, h3⟩
     exact ⟨_, _, _, _, _, _, _, _, h3⟩
 
@@ -808,7 +808,7 @@ theorem cow_to_callee
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hK : CowCodeP (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hneed : NeedsHost L m vaddr width) :
+    (hneed : NeedsHost L m vaddr width) (hw8 : width ≤ 8) :
     ExecReach prof s (fun s1 =>
       FaultEntry ver prof.feat env L m vaddr width (s.cpu.gpr.get r15) s1 ∧ AtCallback env s1 ∧
       AtCallee env q (Addr.add (Addr.add env.code.base off) 527) s s1) := by
@@ -852,7 +852,8 @@ theorem cow_to_callee
         rw [hE.rcx]
         apply BitVec.eq_of_toNat_eq
         simp
-      width_lt := hE.wlt
+      width_pos := hE.wpos
+      width_le := hw8
       exit0 := a6.exit0
       cu := a6.cu
       mapped := hm6 }
@@ -1719,10 +1720,10 @@ theorem mapped_of_stackFrame {W : Addr → Prop} (hm : GuestMapped ver prof.feat
 
 /-- After a served fault the store no longer needs the host. -/
 theorem not_needsHost_of_storeHit {addr : UInt64} (hm : GuestMapped ver prof.feat env L m s)
-    (hw : 1 ≤ width) (h : L.StoreHit m addr width) : ¬ NeedsHost L m addr width := by
+    (hw : 1 ≤ width) (h : L.StoreHit addr width) : ¬ NeedsHost L m addr width := by
   rintro ⟨_, _, c', hc', hwhy⟩
-  obtain ⟨c, hc, hfl, hbd⟩ := X64StoreFaultGuest.storeHit_candidate hm hw h
-  have e : c = c' := hc.unique ⟨hc'.1, hc'.2.1, hc'.2.2⟩
+  obtain ⟨c, hc, hfl, hbd⟩ := h
+  have e : c = c' := hc.unique hc'
   subst e
   rcases hwhy with ⟨_, h2⟩ | ⟨h1, _⟩
   · rw [hfl] at h2
@@ -1780,7 +1781,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
       unfold StackBelow TableBytes at hb
       omega
     refine X64Arch.OReach.trans (lift (cow_to_callee hE hR hrip hrax
-      (storeCode_of_helperAt hload hlen hat) (cowCode_of_helperAt hload hlen hat) hm hneed)) ?_
+      (storeCode_of_helperAt hload hlen hat) (cowCode_of_helperAt hload hlen hat) hm hneed (X64StoreFaultGuest.memWidth_bytes_le w))) ?_
     rintro s1 ⟨hF, hAt, hA⟩
     have hserv1 : L.Servable a.profile.feat env m s1 :=
       hserv.frame hA.pkru hA.frame.check (fun _ => rfl) rfl

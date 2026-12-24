@@ -176,9 +176,8 @@ theorem callbackReady_of_fall {feat : Features} {env : HostEnv} {hi top off' wid
 theorem loadsAt_of_placed {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {img : ByteArray}
     {T : Nat} (hcfg : cfg.enableStackFrameGaps = false) (hlen : img.size ≤ env.code.len)
     (hat : LoadTargetAt ver.lowerRodataVaddr img T) : LoadsAt prof ver cfg env img T := by
-  intro HL m s hi top w addr hE _ hrip hrax hload hm hfix
-  refine (load_target_translate prof ver cfg env HL m s img T hi w addr hcfg hload hlen hat hE hrip hrax hm
-    hfix).mono ?_
+  intro HL m s hi top w addr hE _ hrip hrax hload hm
+  refine (load_target_translate prof ver cfg env HL m s img T hi w addr hcfg hload hlen hat hE hrip hrax hm).mono ?_
   rintro s' ⟨res, h1, h2, h3, h4⟩
   exact ⟨res, h1 top, h2, h3, h4⟩
 

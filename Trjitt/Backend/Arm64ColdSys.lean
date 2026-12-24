@@ -39,7 +39,7 @@ theorem Held.park (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb) 
     rcases hx with hx | hx
     · exact Memory.write_bytes_eq_of_le (by omega) (by omega)
     · exact Memory.write_bytes_eq_of_ge (by omega) (by omega)
-  refine ⟨by rw [hm, read_same (by omega) (by decide), two_lo], fun i hi => ?_, ⟨h.host.fixed, ?_, h.host.tables.congr (fun x a b => out x (by omega)),
+  refine ⟨by rw [hm, read_same (by omega) (by decide), two_lo], fun i hi => ?_, ⟨?_, h.host.tables.congr (fun x a b => out x (by omega)),
     h.host.ready.congr g.wf (fun x hx => out x (by have := (g.wf.ready_apart hx).1; omega))⟩, fun x a b c => (out x (by omega)).trans (h.above x a b c)⟩
   · have hb : (env.ctx + BitVec.ofNat 64 (8 * i)).toNat = env.ctx.toNat + 8 * i := add_toNat (by omega)
     rw [read_keep (by decide) (by omega) (fun x a b => out x (by omega))]; exact h.regs i hi

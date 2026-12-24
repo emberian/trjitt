@@ -39,10 +39,10 @@ theorem empty_checked_run (W : EmptyWf ir plan) (hsize : (compileX64 ir plan).co
     fun ⟨k, m', h1, h2, h3⟩ => ⟨k, m', h1, h2, h3.1⟩
 
 theorem empty_checked_tx_run_mem_at (W : EmptyWf ir plan)
-    (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
-    (hP : P.Wf ir.cfg vm.mem cow) (hmem : P.answers = true → AnswersMem sys ir.cfg) (hsize : (compileX64 ir plan).code.size < P.codeLen)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
+    (hP : P.Wf ir.cfg vm.mem) (hmem : P.answers = true → AnswersMem sys ir.cfg) (hsize : (compileX64 ir plan).code.size < P.codeLen)
     (S : TxStarts ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
-    TxRunsMemAt arch P ir.version (compileX64 ir plan).code hsys cow vm code vmF pos := by
+    TxRunsMemAt arch P ir.version (compileX64 ir plan).code hsys vm code vmF pos := by
   have hA := txEntry_call (prof := arch.profile) S.mem hP hsize
   let host : Host ⟨arch, P.toX64Abi⟩ (compileX64 ir plan) ir.version ir.cfg sys :=
     ⟨memoryHost ir.version arch.profile (oracleEnv P.toX64Abi) hsys, memoryHost_serves _ _ _ hsys, hA.wf, hA.room, hA.pre.env.imgFits, hmem⟩
@@ -57,10 +57,10 @@ end
     The version and the entry do not matter. -/
 theorem image_tx_run_mem_at {ir : PackedIrProg} (wf : TargetIrWf ir) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf ir.cfg vm.mem cow)
+    {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf ir.cfg vm.mem)
     (hmem : P.answers = true → AnswersMem sys ir.cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen) (S : TxStarts ir vm) (pos : Nat)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
-    TxRunsMemAt arch P ir.version (compileX64 ir (planIn order ir)).code hsys cow vm code vmF pos := by
+    TxRunsMemAt arch P ir.version (compileX64 ir (planIn order ir)).code hsys vm code vmF pos := by
   have canon : LaidPlanWf packedSemantics ir (planIn order ir) := buildMachPlan_laidWf ir wf.toPackedIrWf wf.numSlots_lt order
   have fits : DriverFits ir (planIn order ir) := .of_planned_code _ _ wf.toPackedIrWf (by have := wf.slots_lt; omega) hcode
   cases hentry : ir.getSlot ir.entryPc == .empty with

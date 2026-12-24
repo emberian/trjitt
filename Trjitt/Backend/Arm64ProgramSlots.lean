@@ -935,7 +935,7 @@ theorem At.ldx (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
   rw [(vers X).1] at help
   have h := ldx_slot_linked (sys := sys) (n := n) (emv := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) X.cov.reloc
     (by rw [A.pc]; exact hop) hok.1 hok.2 X.cov.wf.noGaps A.live.size (A.funded (by omega)) (A.num X) A.live.cold rel A.blk.wf H'.size ext A.live.at' help
-    hM.mapped X.wf hM.fixed A.live.ctx I.spAligned ⟨by omega, by omega⟩
+    hM.mapped X.wf A.live.ctx I.spAligned ⟨by omega, by omega⟩
   rcases h with ⟨st', t', k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ | ⟨hs, k, t', hk, hpc, kept, -⟩
   · have hf1 := A.fund
     rw [hc.1] at hf1

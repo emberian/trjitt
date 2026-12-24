@@ -90,7 +90,7 @@ theorem load_step (g : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.
   -- the helper
   obtain ⟨kh, u2, r2, ret, ans⟩ := loadHelperAt ver base (T P.tl) u1 hu1.at'.2 hu1.err
     (align_of hu1 (by show Aligned (hu1.sy.G 31#5) 4; rw [L1.sp]; exact g.align16))
-    (by rw [xs, l4]; omega) (Hp.load u1 hu1.at'.1) H1.host.mapped g.wf H1.host.fixed x0 v w ((hu1.gpr _).trans e13) ((hu1.gpr _).trans e14)
+    (by rw [xs, l4]; omega) (Hp.load u1 hu1.at'.1) H1.host.mapped g.wf x0 v w ((hu1.gpr _).trans e13) ((hu1.gpr _).trans e14)
   have x2 : ∀ rn, rn ≠ 13#5 → rn ≠ 14#5 → rn ≠ 15#5 → r (.GPR rn) u2 = hu1.sy.G rn := fun rn a b c => (ret.gpr rn a b c).trans (hu1.gpr rn)
   have a2 : AtWord base img (k + 6) u2 := atWord_next hu1.at' ret.program (ret.pc.trans ((hu1.gpr _).trans rfl))
   have hu2 := On.start ret.err a2
@@ -99,7 +99,7 @@ theorem load_step (g : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.
   have H2 : Held ver env sp fb lr HL m R E u2 := H1.quiet g (by have := ret.mem; rwa [x0, xs] at this)
   refine Go.trans ⟨kh, u2, r2, rfl⟩ fun u' e => ?_
   subst e
-  have served := load_served H2.host.mapped H2.host.fixed w v
+  have served := load_served H2.host.mapped w v
   revert served ans
   cases (if 2 ^ 64 ≤ v.toBitVec.toNat + (BitVec.ofNat 64 w.bytes.toNat - 1#64).toNat then none
       else serve ((Arm64SlowMem.placed HL m).map entryOf) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat)) with
@@ -116,7 +116,7 @@ theorem load_step (g : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.
     have a13 : r (.GPR xTmp1) u2 = p.2 + BitVec.ofNat 64 (v.toNat - p.1.vaddr.toNat) := ans.trans hhost
     refine Go.trans (hu2.nonzero c3 (by
       show r (.GPR xTmp1) u2 ≠ 0#64
-      rw [a13]; exact host_ne_zero H2.host.mapped H2.host.fixed hp (memWidth_bytes_pos w).1 hin)) fun u3 hu3 => ?_
+      rw [a13]; exact host_ne_zero H2.host.mapped hp (memWidth_bytes_pos w).1 hin)) fun u3 hu3 => ?_
     refine Go.trans (hu3.run (T := T) (n := n) [ldr 10#5 13#5 w 0#12] ⟨c4, trivial⟩ ⟨trivial, trivial⟩) fun u4 hu4 => ?_
     refine (hu4.b c5).mono fun u5 hu5 => ?_
     have m5 : u5.mem = u2.mem := hu5.mem
@@ -125,7 +125,7 @@ theorem load_step (g : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.
     rw [add0, show r (.GPR 13#5) u2 = _ from a13, ← Arm64Walk.read_state]
     refine lnsym_read_mem_bytes_eq_readRegionBytes u2 p.2 p.1 w _ (fun k hk => ?_)
     rw [BitVec.add_assoc, ← BitVec.ofNat_add]
-    exact placed_synced H2.host.mapped H2.host.fixed p hp _ (by have := hin.2; omega)
+    exact placed_synced H2.host.mapped p hp _ (by have := hin.2; omega)
 
 /-- **A store.** The regions may have moved behind it. -/
 theorem store_step (hs : ServesFaults H) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {w : MemWidth} {nx av : UInt32}
@@ -153,7 +153,7 @@ theorem store_step (hs : ServesFaults H) (g0 : Ground env sp fb) (Hp : Helps ver
   have x0 : r (.GPR xCtx) u1 = env.ctx := (hu1.gpr _).trans L1.ctx
   have xs : r (.GPR 31#5) u1 = sp - 16#64 := (hu1.gpr _).trans L1.sp
   obtain ⟨kh, u2, r2, out⟩ := storeHelperAt H hs base (T P.ts) fb.toNat u1 g hu1.at'.2 hu1.err (align_of hu1 (by show Aligned (hu1.sy.G 31#5) 4; rw [L1.sp]; exact g0.align16))
-    (Hp.store u1 hu1.at'.1) g0.wf H1.host.mapped H1.host.fixed H1.host.ready H1.host.tables x0 (congrArg BitVec.toNat ((hu1.gpr _).trans L1.fb))
+    (Hp.store u1 hu1.at'.1) g0.wf H1.host.mapped H1.host.ready H1.host.tables x0 (congrArg BitVec.toNat ((hu1.gpr _).trans L1.fb))
     (by rw [xs, l4]; omega) (by rw [xs, l4]; omega) (by omega) v w ((hu1.gpr _).trans e13) ((hu1.gpr _).trans e14)
   have ret := out.ret
   have a2 : AtWord base img (k + 4) u2 := atWord_next hu1.at' ret.program (ret.pc.trans ((hu1.gpr _).trans rfl))

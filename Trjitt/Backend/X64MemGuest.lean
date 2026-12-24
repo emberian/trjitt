@@ -71,8 +71,11 @@ theorem read_slice (hm : GuestMapped ver prof.feat env HL m s) (hg : cfg.enableS
   unfold resolveReadSlice
   rw [h0, slice_flat hg]
   simp only [Bool.false_eq_true, ↓reduceIte]
-  cases w with
-  | flat rid lo hi hwr he =>
+  obtain ⟨o, hv, hne, lo, hi, -, he⟩ := w.region hm.ext_ok
+  cases o with
+  | table => exact absurd rfl hne
+  | flat rid =>
+    simp only [regionOf, HostLayout.base] at lo hi he
     have H := offset_hit (len := len) lo (by omega)
     have miss : ∀ r', rid ≠ r' → (getRegion m r').offsetOf va len = none := fun r' h =>
       memRegion_offsetOf_none_of_disjoint (flat_disj hm h) hp H
@@ -86,19 +89,18 @@ theorem read_slice (hm : GuestMapped ver prof.feat env HL m s) (hg : cfg.enableS
     | input => rw [show m.stack.offsetOf va len = _ from miss .stack (by decide), show m.input.offsetOf va len = _ from H]; rfl
     | heap => rw [show m.stack.offsetOf va len = _ from miss .stack (by decide), show m.input.offsetOf va len = _ from miss .input (by decide), show m.heap.offsetOf va len = _ from H]; rfl
     | rodata => rw [show m.stack.offsetOf va len = _ from miss .stack (by decide), show m.input.offsetOf va len = _ from miss .input (by decide), show m.heap.offsetOf va len = _ from miss .heap (by decide), show m.rodata.offsetOf va len = _ from H]; rfl
-  | ext i hi lo hb hwr he =>
-    have hr := hm.ext_rel i hi
-    have hv : (HL.ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := by rw [hr.vaddr_eq]; rfl
-    have hle := hr.len_le
+  | ext i =>
+    have hi' : i < m.extRegions.size := hv
+    simp only [regionOf, HostLayout.base] at lo hi he
     have H := offset_hit (r := m.extRegions[i]!) (len := len) (va := va) (by omega) (by omega)
     have miss : ∀ r', (getRegion m r').offsetOf va len = none := fun r' =>
-      memRegion_offsetOf_none_of_disjoint (hm.ext_flat_disj i hi r') hp H
-    have F := findExtRegionIdx_unique_of_disjoint (ext_disj hm) hp hi (by rw [← getElem!_pos m.extRegions i hi]; exact H)
+      memRegion_offsetOf_none_of_disjoint (hm.ext_flat_disj i hi' r') hp H
+    have F := findExtRegionIdx_unique_of_disjoint (ext_disj hm) hp hi' (by rw [← getElem!_pos m.extRegions i hi']; exact H)
     refine ⟨(m.extRegions[i]!).data, va.toNat - (m.extRegions[i]!).vaddr.toNat, ?_, by omega, fun j hj => ?_⟩
     · rw [show m.stack.offsetOf va len = _ from miss .stack, show m.input.offsetOf va len = _ from miss .input,
         show m.heap.offsetOf va len = _ from miss .heap, show m.rodata.offsetOf va len = _ from miss .rodata, F]
-    · rw [he, addr_add_add, ← hv]
-      exact hr.synced _ (by omega)
+    · rw [he, addr_add_add]
+      exact hm.ext_sync i hi' _ (by omega)
 
 /-! ## Writing -/
 
@@ -116,31 +118,33 @@ theorem write_slice (hm : GuestMapped ver prof.feat env HL m s) (hg : cfg.enable
   have hp : 0 < len.toNat := by omega
   unfold locateWrite
   rw [slice_flat hg]
-  cases w with
-  | flat rid lo hi hwr he =>
+  obtain ⟨o, hv, hne, lo, hi, hwr, he⟩ := w.region hm.ext_ok
+  cases o with
+  | table => exact absurd rfl hne
+  | flat rid =>
+    simp only [regionOf, HostLayout.base] at lo hi he hwr
     have H := offset_hit (len := len) lo (by omega)
     have miss : ∀ r', rid ≠ r' → (getRegion m r').offsetOf va len = none := fun r' h =>
       memRegion_offsetOf_none_of_disjoint (flat_disj hm h) hp H
     cases rid with
-    | rodata => exact absurd ((hwr rfl).symm.trans hm.rodata_ro) (by decide)
+    | rodata => exact absurd ((hwr trivial).symm.trans hm.rodata_ro) (by decide)
     | stack =>
-      refine ⟨.stack, _, ?_, hwr rfl, hi, trivial, he, hi⟩
+      refine ⟨.stack, _, ?_, hwr trivial, hi, trivial, he, hi⟩
       rw [show m.stack.offsetOf va len = _ from H]
     | input =>
-      refine ⟨.input, _, ?_, hwr rfl, hi, trivial, he, hi⟩
+      refine ⟨.input, _, ?_, hwr trivial, hi, trivial, he, hi⟩
       rw [show m.stack.offsetOf va len = _ from miss .stack (by decide), show m.input.offsetOf va len = _ from H]
     | heap =>
-      refine ⟨.heap, _, ?_, hwr rfl, hi, trivial, he, hi⟩
+      refine ⟨.heap, _, ?_, hwr trivial, hi, trivial, he, hi⟩
       rw [show m.stack.offsetOf va len = _ from miss .stack (by decide), show m.input.offsetOf va len = _ from miss .input (by decide), show m.heap.offsetOf va len = _ from H]
-  | ext i hi lo hb hwr he =>
-    have hr := hm.ext_rel i hi
-    have hv : (HL.ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := by rw [hr.vaddr_eq]; rfl
-    have hle := hr.len_le
+  | ext i =>
+    have hi' : i < m.extRegions.size := hv
+    simp only [regionOf, HostLayout.base] at lo hi he hwr
     have H := offset_hit (r := m.extRegions[i]!) (len := len) (va := va) (by omega) (by omega)
     have miss : ∀ r', (getRegion m r').offsetOf va len = none := fun r' =>
-      memRegion_offsetOf_none_of_disjoint (hm.ext_flat_disj i hi r') hp H
-    have F := findExtRegionIdx_unique_of_disjoint (ext_disj hm) hp hi (by rw [← getElem!_pos m.extRegions i hi]; exact H)
-    refine ⟨.ext i, va.toNat - (m.extRegions[i]!).vaddr.toNat, ?_, (hr.writable_iff).mpr (.inl (hwr rfl)), by show _ ≤ (m.extRegions[i]!).data.size; omega, hi, by rw [he, hv]; rfl, by show _ ≤ (HL.ext i).len.toNat; omega⟩
+      memRegion_offsetOf_none_of_disjoint (hm.ext_flat_disj i hi' r') hp H
+    have F := findExtRegionIdx_unique_of_disjoint (ext_disj hm) hp hi' (by rw [← getElem!_pos m.extRegions i hi']; exact H)
+    refine ⟨.ext i, va.toNat - (m.extRegions[i]!).vaddr.toNat, ?_, hwr trivial, hi, hi', he, hi⟩
     rw [show m.stack.offsetOf va len = _ from miss .stack, show m.input.offsetOf va len = _ from miss .input,
       show m.heap.offsetOf va len = _ from miss .heap, show m.rodata.offsetOf va len = _ from miss .rodata, F]
     rfl
@@ -195,8 +199,6 @@ theorem mapped_setSlice (hm : GuestMapped ver prof.feat env HL m s) (henv : EnvO
     cases d with
     | ext i =>
       have hi : i < m.extRegions.size := hv
-      have hr := hm.ext_rel i hi
-      have hle := hr.len_le
       have hsz' : data.size = (m.extRegions[i]!).data.size := hsz
       refine guestMapped_of_write hm henv hv (by intro h; cases h) hw (fun rid => by cases rid <;> exact ⟨rfl, rfl, rfl⟩)
         (by show (m.extRegions.set! i _).size = _; simp [Array.set!_eq_setIfInBounds]) (fun j hj => ?_) (fun rid _ => by cases rid <;> rfl)
@@ -210,12 +212,9 @@ theorem mapped_setSlice (hm : GuestMapped ver prof.feat env HL m s) (henv : EnvO
         rw [getElem!_set!_ne _ _ _ _ hne]
       · have he : j = i := by injection h
         subst he
-        show (∀ k, _ → _ = (((m.extRegions.set! j _)[j]!).data.get! k).toBitVec) ∧ ∀ k, _ → k < ((m.extRegions.set! j _)[j]!).data.size → ((m.extRegions.set! j _)[j]!).data.get! k = 0
+        show X86RegionBytesSynced _ ((m.extRegions.set! j _)[j]!) _
         rw [getElem!_set!_self _ _ _ hj]
-        refine ⟨sync (by omega) (Nat.le_refl _) hr.synced, fun k h1 h2 => ?_⟩
-        have hf' : off + n ≤ (HL.ext j).len.toNat := hf
-        have h2' : k < data.size := h2
-        exact (hout k h2' (by omega)).trans (hr.tail_zero k h1 (by omega))
+        exact fun k hk => sync (Nat.le_refl _) (Nat.le_of_eq hsz') (fun k hk => hm.ext_sync j hj k (Nat.lt_of_lt_of_eq hk hsz')) k hk
     | stack =>
       refine guestMapped_of_write hm henv hv (by intro h; cases h) hw (fun rid => by cases rid <;> first | exact ⟨rfl, rfl, rfl⟩ | exact ⟨rfl, hsz, rfl⟩)
         rfl (fun _ _ => ⟨rfl, rfl, rfl⟩) (fun rid h => by cases rid <;> first | rfl | exact absurd rfl h) (fun _ _ _ => rfl) (fun rid h => ?_) (fun _ _ h => by cases h)

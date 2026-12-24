@@ -377,12 +377,22 @@ theorem slow_of_wrote {sp : HostSpan} {o : Nat} {bs : List Byte} (henv : EnvOk f
   rw [addr_add_add]
   exact hb _ (by omega) (by omega)
 
+/-- The accounts are as many and as long as before. -/
+def SameExts (m m' : GuestMem) : Prop :=
+  m'.extRegions.size = m.extRegions.size ∧ ∀ i, i < m.extRegions.size → (m'.extRegions[i]!).data.size = (m.extRegions[i]!).data.size
+
+theorem SameExts.of_layout {m m' : GuestMem} (h : ExtMemLayoutEq m m') : SameExts m m' :=
+  ⟨h.2.1.symm, fun i hi => by
+    have := h.2.2 i hi (by rw [← h.2.1]; exact hi)
+    rw [getElem!_pos m.extRegions i hi, getElem!_pos m'.extRegions i (by rw [← h.2.1]; exact hi)]
+    exact this.2.1.symm⟩
+
 /-- **A guest store keeps the invariant.** `t` is `s` after the `w` low bytes of `v` were written
     at `sp.base + o`, inside a span that holds guest data, and `m'` is the guest memory the host
     then holds. -/
 theorem MemInv.stored {sp : HostSpan} {o : Nat} {bs : List Byte}
     (hI : MemInv ver cfg feat env HL L top st s)
-    (hexts : st'.vm.mem.extRegions.size = st.vm.mem.extRegions.size) (hsp : HL.Owns st.vm.mem sp) (hw : X64StoreFaultGuest.WroteIn s t sp o bs)
+    (hexts : SameExts st.vm.mem st'.vm.mem) (hsp : HL.Owns st.vm.mem sp) (hw : X64StoreFaultGuest.WroteIn s t sp o bs)
     (hm' : GuestMapped ver feat env HL st'.vm.mem t)
     (hrsp : t.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp = s.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp)
     (hrbp : t.cpu.gpr.get Trjitt.Emit.X64Encoder.rbp = s.cpu.gpr.get Trjitt.Emit.X64Encoder.rbp)
@@ -402,7 +412,7 @@ theorem MemInv.stored {sp : HostSpan} {o : Nat} {bs : List Byte}
     hI.tables hI.tramp
   refine hI.rebuild hrsp hrbp hac hdf hss (hw.envOk henv) hfr h10 (fun a h1 h2 _ => ?_)
     (spanPerm_frame hw.pkru (hw.check henv.noalias) hI.codeR) hlay hf
-    (hI.serv.frame hw.pkru (hw.check henv.noalias) (fun rid => (hlay rid).1) hexts)
+    (hI.serv.frame hw.pkru (hw.check henv.noalias) (fun rid => (hlay rid).1) hexts.1 hexts.2)
     hm' ht1 ht2
   obtain ⟨hi, hr, _, hle, _⟩ := hI.rsp
   have htop := hI.topIn
@@ -472,7 +482,7 @@ theorem StoreSite.lay {ver : Version} {feat : Features} {env : HostEnv} {HL : Ho
 theorem StoreSite.exts {ver : Version} {feat : Features} {env : HostEnv} {HL : HostLayout}
     {m m' : GuestMem} {sp : HostSpan} {o : Nat} {w : MemWidth} {v : UInt64} {s : State}
     (S : StoreSite ver feat env HL m m' sp o w v s) :
-    m'.extRegions.size = m.extRegions.size := S.layout.2.1.symm
+    SameExts m m' := .of_layout S.layout
 
 /-- A store inside a writable flat region. -/
 theorem StoreSite.flat {ver : Version} {feat : Features} {env : HostEnv} {HL : HostLayout}
@@ -1201,7 +1211,7 @@ theorem WinPtr.layout {HL : HostLayout} {m m' : GuestMem} {va span : Nat} {wr : 
     obtain ⟨e1, e2, e3⟩ := extLayout_flat hl rid
     exact .flat rid (by rw [e1]; exact lo) (by rw [e1, e2]; exact hi)
       (fun h => by rw [e3]; exact hwr h) (by rw [e1]; exact hp)
-  | ext i hi lo hb hwr hp => exact .ext i (by rw [← hl.2.1]; exact hi) lo hb hwr hp
+  | ext i hi lo hb hwr hp => exact .ext i hi lo hb hwr hp
 
 /-- A part of a window has its pointer at the same distance. -/
 theorem WinPtr.sub {HL : HostLayout} {m : GuestMem} {va span : Nat} {wr : Bool} {p : Addr} (h : WinPtr HL m va span wr p)
@@ -1244,20 +1254,19 @@ theorem WinPtr.load (h : WinPtr HL m va span wr p) (hm : GuestMapped ver feat en
       exact X64Lazy.readBytesW_of_regionSynced _ _ _ w _ (hm.flat_sync rid) (by omega)
   | ext i hi lo hb hwr hp =>
     subst hp
-    have hr := hm.ext_rel i hi
-    have hv : (HL.ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := by rw [hr.vaddr_eq]; rfl
-    have hle := hr.len_le
-    have hin : Within (m.extRegions[i]!) addr w.bytes.toNat := ⟨by omega, by omega⟩
-    refine ⟨_, X64StoreFaultGuest.load_ext hm hcfg hi hin, ?_, ?_⟩
-    · rw [addr_add_add]
-      exact X64StoreFault.subspan_perm (hm.owned_read _ (.ext i hi)) (by omega)
-    · rw [addr_add_add]
-      refine zellicX86_ofBytesLE_eq_readRegionBytes _ w _ _ (by simp [readBytes, byteAddrs])
-        (fun k hk => ?_)
-      simp only [readBytes, byteAddrs, List.getElem_map, List.getElem_range]
-      rw [addr_add_add, show va - (HL.ext i).vmAddr.toNat + δ + k =
-        addr.toNat - (m.extRegions[i]!).vaddr.toNat + k by omega]
-      exact hr.synced _ (by omega)
+    have hle : (HL.ext i).vmAddr.toNat ≤ addr.toNat := by omega
+    have hb' : addr.toNat - (HL.ext i).vmAddr.toNat + w.bytes.toNat ≤ (HL.ext i).len.toNat := by omega
+    have hin := X64StoreFaultGuest.entry_within hm hi hle hb'
+    have hh := hm.ext_ok.home i hi
+    obtain ⟨how, hat, hfit⟩ := hm.ext_ok.owned hi hle hb'
+    refine ⟨_, X64StoreFaultGuest.load_owner hm hcfg hh.1 hh.2.1 hin, ?_⟩
+    have hp : X86SpanPerm feat s ⟨Addr.add (X64HostOracle.span HL m (HL.home i)).base (addr.toNat - (regionOf m (HL.home i)).vaddr.toNat), w.bytes.toNat⟩ .read :=
+      X64StoreFault.subspan_perm (hm.owned_read _ how) hfit
+    rw [← hat] at hp
+    rw [addr_add_add, show va - (HL.ext i).vmAddr.toNat + δ = addr.toNat - (HL.ext i).vmAddr.toNat by omega]
+    refine ⟨hp, ?_⟩
+    rw [(hm.ext_ok.piece i hi).at_ hle]
+    exact X64Lazy.readBytesW_of_regionSynced _ _ _ w _ (X64StoreFaultGuest.owner_sync hm hh.1) hin.2
 
 /-- A guest store at an offset of a writable window lands at the same offset of the pointer. -/
 theorem WinPtr.store (h : WinPtr HL m va span true p) (hm : GuestMapped ver feat env HL m s)
@@ -1278,20 +1287,16 @@ theorem WinPtr.store (h : WinPtr HL m va span true p) (hm : GuestMapped ver feat
     exact congrArg (Addr.add _) (by omega)
   | ext i hi lo hb hwr hp =>
     subst hp
-    have hr := hm.ext_rel i hi
-    have hv : (HL.ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := by rw [hr.vaddr_eq]; rfl
-    have hle := hr.len_le
-    have hin : Within (m.extRegions[i]!) addr w.bytes.toNat := ⟨by omega, by omega⟩
-    have hs := X64StoreFaultGuest.store_ext hm hcfg hi v hin
-    rw [(hr.writable_iff).mpr (Or.inl (hwr rfl)), ite_eq_left rfl] at hs
-    have hb' : addr.toNat - (m.extRegions[i]!).vaddr.toNat + w.bytes.toNat ≤
-      (HL.ext i).len.toNat := by omega
-    refine ⟨_, ⟨(HL.ext i).hostPtr, (HL.ext i).len.toNat⟩, _, hs, ?_, .ext i hi, hb',
-      X64StoreFault.subspan_perm (hr.write (hwr rfl)) hb',
-      fun s'' h1 h2 => (X64StoreFaultGuest.guestMapped_store_ext hm henv hi v hb' h1 h2).1,
+    have hle : (HL.ext i).vmAddr.toNat ≤ addr.toNat := by omega
+    have hb' : addr.toNat - (HL.ext i).vmAddr.toNat + w.bytes.toNat ≤ (HL.ext i).len.toNat := by omega
+    have hs := X64StoreFaultGuest.entry_writable hm hcfg hi hle v hb' (Or.inl (hwr rfl))
+    obtain ⟨how, hat, hfit⟩ := hm.ext_ok.owned hi hle hb'
+    have hp := X64StoreFault.subspan_perm (hm.ext_write i hi (hwr rfl)) hb'
+    refine ⟨_, X64HostOracle.span HL m (HL.home i), _, hs, ?_, how, hfit, by rw [← hat]; exact hp,
+      fun s'' h1 h2 => (X64StoreFaultGuest.guestMapped_store_home hm henv hi v hle hb' (by rw [hat]; exact h1) h2).1,
       extMemLayoutEq_guestMem_storeWithCfg hs⟩
-    rw [addr_add_add]
-    exact congrArg (Addr.add _) (by omega)
+    rw [addr_add_add, show va - (HL.ext i).vmAddr.toNat + δ = addr.toNat - (HL.ext i).vmAddr.toNat by omega]
+    exact hat
 
 end Win
 

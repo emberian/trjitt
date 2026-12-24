@@ -144,7 +144,7 @@ theorem key_cold (X : Setting ir plan H base fb) {st : PackedIrState} {i n : Nat
   have S0 : Spare keyRegs s u := hu.spare (by same) rfl
   have K0 : KeyHost ir.version env HL st.vm.mem (gprOf x) (gprOf y) (st.vm.getReg x) (st.vm.getReg y) s :=
     ⟨L.rel.1, I.spAligned, M.mapped, L.ctx, ⟨by omega, by omega⟩, boundaryReg L.rel hx, boundaryReg L.rel hy⟩
-  refine Go.trans (key_loop cR (key ⟨x.toNat, hx⟩) (key ⟨y.toNat, hy⟩) X.wf M.fixed (fun s hl => by rw [hload]; exact (Setting.helps X).load s hl) 3 0 0 (by decide) (Nat.le_refl _) (fun j h => absurd h (by omega))
+  refine Go.trans (key_loop cR (key ⟨x.toNat, hx⟩) (key ⟨y.toNat, hy⟩) X.wf (fun s hl => by rw [hload]; exact (Setting.helps X).load s hl) 3 0 0 (by decide) (Nat.le_refl _) (fun j h => absurd h (by omega))
     ⟨fun _ q h => absurd h (Nat.not_lt_zero _), fun _ => rfl⟩ (K0.next X.wf (key ⟨x.toNat, hx⟩).1 (key ⟨y.toNat, hy⟩).1 S0) hu.at' ((hu.gpr _).trans (by show BitVec.partInstall _ _ _ _ = _; decide))) fun v hv => ?_
   rw [hw] at hv
   have low : ∀ {q : Nat}, Spare keyRegs u v → AtWord base (image ir plan) q v → Spare keyRegs s v ∧ Live ir plan env base sp ra fb st 0 q v := fun S1 a => by

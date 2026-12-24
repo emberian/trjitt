@@ -69,7 +69,7 @@ theorem leave_state {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestM
     ext_count := (fld _ (by decide)).trans hm.ext_count
     ext_ptr := (fld _ (by decide)).trans hm.ext_ptr
     ext_at := fun i hi => ?_
-    ext_rel := fun i hi => { hm.ext_rel i hi with synced := fun k hk => (own _ (.ext i hi) k hk).trans ((hm.ext_rel i hi).synced k hk) } }, ?_⟩
+    ext_sync := fun i k hi hk => (own _ (.ext i hi) k hk).trans (hm.ext_sync i k hi hk) }, ?_⟩
   · have h0 := hm.rodata_vaddr
     split
     · rename_i h; simpa [h] using h0
@@ -78,7 +78,7 @@ theorem leave_state {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestM
         read_mem_bytes n (L.extPtr + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 j) s := fun j n hj => by
       refine read_congr (by omega) fun k hk => ?_
       rw [BitVec.add_assoc, BitVec.add_assoc, ← BitVec.ofNat_add, ← BitVec.ofNat_add]
-      exact own _ .table _ (show 32 * i + (j + k) < 32 * m.extRegions.size by omega)
+      exact own _ .table _ (show 32 * i + (j + k) < 32 * L.count by omega)
     obtain ⟨h1, h2, h3, h4⟩ := hm.ext_at i hi
     have h0 := tab 0 8 (by omega)
     simp only [BitVec.add_zero] at h0

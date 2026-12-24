@@ -61,26 +61,27 @@ theorem TxBegins.starts {ir : PackedIrProg} {vm : VmState} (S : TxBegins ir vm) 
 
 /-- **The image runs as the guest does**, called where the placement `P` has it, on the memory of a transaction. It returns to the C caller
     with the exit code, meter, halt pc and result of the guest's run, and after `ok` the guest's final memory is in the caller's hands: the
-    stack, the heap, the input and every mapped account. Or the step bound of `code`'s run ran out first. `cow` says which writable
-    accounts are still copy-on-write when the image is called. -/
-def TxRunsMemAt (arch : X64Arch) (P : TxPlacement) (ver : Version) (img : ByteArray) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool)
+    stack, the heap, the input and every mapped account. Or the step bound of `code`'s run ran out first. The placement
+    says where everything is, what the region table shows and which accounts are still copy-on-write when the image is called. -/
+def TxRunsMemAt (arch : X64Arch) (P : TxPlacement) (ver : Version) (img : ByteArray) {sys : SyscallHandler} (hsys : MemorySyscalls sys)
     (vm : VmState) (code : ExitCode) (vmF : VmState) (pos : Nat) : Prop :=
   (∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧
-    StepN (arch.oracleMachine (memoryHost ver arch.profile (oracleEnv P.toX64Abi) hsys)) k ((txEntry P img cow vm, pos), .of vm) m' ∧
+    StepN (arch.oracleMachine (memoryHost ver arch.profile (oracleEnv P.toX64Abi) hsys)) k ((txEntry P img vm, pos), .of vm) m' ∧
     Observed P.toX64Abi code vmF m'.1.1 ∧ (code = .ok → X64ProgramMem.HostReads P.toX64Abi vmF.mem m'.1.1)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
 
-/-- `TxRunsMemAt` for the image of a plan, in the placement that serves every transaction. -/
+/-- `TxRunsMemAt` for the image of a plan, in the placement that serves every transaction. `cow` says which writable accounts are still
+    copy-on-write when the image is called. -/
 def TxRunsMem (arch : X64Arch) (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool)
     (vm : VmState) (code : ExitCode) (vmF : VmState) (pos : Nat) : Prop :=
-  TxRunsMemAt arch (txPlacement ir.cfg.maxCallDepth vm.mem.extRegions.size) ir.version (compileX64 ir plan).code hsys cow vm code vmF pos
+  TxRunsMemAt arch (txPlacement ir.cfg.maxCallDepth vm.mem cow) ir.version (compileX64 ir plan).code hsys vm code vmF pos
 
 /-- **Every covered program, on every transaction, in every placement with room for the image**. -/
 theorem checked_tx_run_mem_at {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     (hC : X64ProgramSim.Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf ir.cfg vm.mem cow) (hmem : P.answers = true → AnswersMem sys ir.cfg) (hsize : (compileX64 ir plan).code.size < P.codeLen)
+    {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf ir.cfg vm.mem) (hmem : P.answers = true → AnswersMem sys ir.cfg) (hsize : (compileX64 ir plan).code.size < P.codeLen)
     (S : TxStarts ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
-    TxRunsMemAt arch P ir.version (compileX64 ir plan).code hsys cow vm code vmF pos := by
+    TxRunsMemAt arch P ir.version (compileX64 ir plan).code hsys vm code vmF pos := by
   have hA := txEntry_call (prof := arch.profile) S.mem hP hsize
   have X : Setting arch P.toX64Abi ir plan fast (memoryHost ir.version arch.profile (oracleEnv P.toX64Abi) hsys) :=
     ⟨hC.1, memoryHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits, hmem⟩
@@ -97,9 +98,9 @@ theorem checked_tx_run_mem {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
   checked_tx_run_mem_at hC arch hsys hwf fuel (txPlacement_wf hC.1.wf.callDepth_lt S.mem cow) txPlacement_asks hsize S pos hrun
 
 /-- What an optimizer pass keeps of a run is all of it that the caller sees. -/
-theorem TxRunsMemAt.congr {arch : X64Arch} {P : TxPlacement} {ver : Version} {img : ByteArray} {sys : SyscallHandler} {hsys : MemorySyscalls sys} {cow : Nat → Bool}
-    {vm vmF vmF' : VmState} {code : ExitCode} {pos : Nat} (h : TxRunsMemAt arch P ver img hsys cow vm code vmF pos) (hpc : vmF'.pc = vmF.pc)
-    (hcu : vmF'.cu = vmF.cu) (hm : vmF'.mem = vmF.mem) (hr : code = .ok → vmF'.getReg 0 = vmF.getReg 0) : TxRunsMemAt arch P ver img hsys cow vm code vmF' pos := by
+theorem TxRunsMemAt.congr {arch : X64Arch} {P : TxPlacement} {ver : Version} {img : ByteArray} {sys : SyscallHandler} {hsys : MemorySyscalls sys}
+    {vm vmF vmF' : VmState} {code : ExitCode} {pos : Nat} (h : TxRunsMemAt arch P ver img hsys vm code vmF pos) (hpc : vmF'.pc = vmF.pc)
+    (hcu : vmF'.cu = vmF.cu) (hm : vmF'.mem = vmF.mem) (hr : code = .ok → vmF'.getReg 0 = vmF.getReg 0) : TxRunsMemAt arch P ver img hsys vm code vmF' pos := by
   rcases h with ⟨k, m', h1, h2, h3⟩ | ⟨h1, h2⟩
   · exact .inl ⟨k, m', h1, h2, ⟨h3.1.clean, h3.1.exit, h3.1.abort, by rw [hcu]; exact h3.1.cu, by rw [hpc]; exact h3.1.haltPc, fun e => by rw [hr e]; exact h3.1.r0 e⟩,
       fun e => by rw [hm]; exact h3.2 e⟩

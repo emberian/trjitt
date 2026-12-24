@@ -31,10 +31,10 @@ variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : HostLayout}
 /-- The store lookup's tables from the memory mapping. Growable entries are allowed. -/
 theorem storeTables_of_mapped (hm : GuestMapped ver env L m s) (hx : r (.GPR xCtx) s = env.ctx) :
     StoreTables s (viewOf L m .stack) (viewOf L m .input) (viewOf L m .heap) L.extPtr
-      (rawTable L m.extRegions.size) := by
+      (rawTable L L.count) := by
   have pair : ∀ off, read_mem_bytes 16 (r (.GPR xCtx) s + BitVec.ofNat 64 off) s =
       (env.field64 s (off + 8) ++ env.field64 s off).cast (by decide) := fun off => by rw [hx]; exact ctx_pair s off
-  have hlen : (rawTable L m.extRegions.size).length = m.extRegions.size := rawTable_length
+  have hlen : (rawTable L L.count).length = L.count := rawTable_length
   have flat : ∀ rid, rid ≠ .rodata →
       read_mem_bytes 16 (r (.GPR xCtx) s + BitVec.ofNat 64 (flatWptrOff rid)) s =
         ((viewOf L m rid).len ++ (viewOf L m rid).host).cast (by decide) := by
@@ -60,9 +60,9 @@ theorem storeTables_of_mapped (hm : GuestMapped ver env L m s) (hx : r (.GPR xCt
     unfold HostSpan.canonicalLa48 la48UserLimit at h
     dsimp only at h
     rw [hlen]; omega
-  · have hk' : k < m.extRegions.size := by omega
+  · have hk' : k < L.count := by omega
     obtain ⟨h1, h2, h3, h4⟩ := hm.ext_at k hk'
-    have he : (rawTable L m.extRegions.size)[k] = rawEntry L k := rawTable_get hk
+    have he : (rawTable L L.count)[k] = rawEntry L k := rawTable_get hk
     rw [he]
     refine ⟨⟨?_, h3⟩, h4⟩
     rw [read16_split, h1, h2]
@@ -183,19 +183,19 @@ theorem writesTo_ne_zero (hm : GuestMapped ver env L m s) {v : UInt64} {w : MemW
   | flat rid _ _ hin hh _ =>
     rw [hh]; have := hin.2
     exact key _ _ (.flat rid) (by show _ < (getRegion m rid).data.size; omega)
-  | ext i hi _ _ hlen _ hh _ =>
-    rw [hh]; rw [ext_vm hm hi] at hlen
-    exact key _ _ (.ext i hi) (by show _ < (L.ext i).len.toNat; omega)
+  | ext i hi _ hin hh _ =>
+    rw [hh]; have := hin.2
+    exact key _ _ (.ext i hi) (by show _ < (m.extRegions[i]!).data.size; omega)
 
 /-- With an entry that takes the store directly, the search hits. -/
-theorem storeAll_of_storeHit (hm : GuestMapped ver env L m s) {v : UInt64} {w : MemWidth}
-    (hs : L.StoreHit m v w.bytes.toNat) (l : List Entry) :
-    ∃ h, storeAll l (rawTable L m.extRegions.size) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) = .hit h := by
+theorem storeAll_of_storeHit {v : UInt64} {w : MemWidth}
+    (hs : L.StoreHit v w.bytes.toNat) (l : List Entry) :
+    ∃ h, storeAll l (rawTable L L.count) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) = .hit h := by
   have hn : (BitVec.ofNat 64 w.bytes.toNat).toNat = w.bytes.toNat := width_toNat w
   unfold storeAll
   cases serve l v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) with
   | some e => exact ⟨_, rfl⟩
-  | none => exact find_of_storeHit hm (by rw [hn]; exact (memWidth_bytes_pos w).1) (by rw [hn]; exact hs)
+  | none => exact find_of_storeHit (by rw [hn]; exact hs)
 
 /-! ## The words -/
 

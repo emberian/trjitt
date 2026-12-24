@@ -99,9 +99,9 @@ variable (o : OptPreset) (order : Array UInt32)
 
 /-- **On x86-64**, for every placement. -/
 theorem moved_run_x64 (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < 2 ^ 31) (arch : X64Arch)
-    {P : X64EntryLive.TxPlacement} (hP : P.Wf T.cfg (start 1000).mem fun _ => true) (hsize : (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < P.codeLen) (pos : Nat) :
+    {P : X64EntryLive.TxPlacement} (hP : P.Wf T.cfg (start 1000).mem) (hsize : (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < P.codeLen) (pos : Nat) :
     ∃ vmF : VmState, vmF.getReg 0 = 7 ∧ vmF.cu = 995 ∧ vmF.mem.extRegions.size = 1 ∧ vmF.mem.extRegions[0]!.data.data = Array.replicate 56 0 ++ #[7, 0, 0, 0, 0, 0, 0, 0] ∧
-      X64ProgramWitness.TxRunsMemAt arch P .v1 (compileFor 2 order (T.ir o) (planFor (T.ir o))).code (solanaBuiltin_memorySyscalls { vm := .forVersion .v1 }) (fun _ => true)
+      X64ProgramWitness.TxRunsMemAt arch P .v1 (compileFor 2 order (T.ir o) (planFor (T.ir o))).code (solanaBuiltin_memorySyscalls { vm := .forVersion .v1 })
         (start 1000) .ok vmF pos := by
   obtain ⟨vmF, h1, h2, h3, h4, h⟩ := guest_end
   exact ⟨vmF, h1, h2, h3, h4, T.tx_runs o order _ (solanaBuiltin_targetWf _) hcode arch hP (fun _ => X64OpSimCall.builtin_answers _) hsize (starts 1000) pos h⟩
@@ -113,13 +113,13 @@ theorem moved_run_arm64 (ra : BitVec 64) {P : Arm64ProgramSim.TxPlacement}
     (hcode : (compileFor 1 order (T.ir o) (planFor (T.ir o))).code.size ≠ 0)
     (hP : P.Wf (compileFor 1 order (T.ir o) (planFor (T.ir o))).code T.cfg (start 1000).mem) :
     ∃ vmF : VmState, vmF.getReg 0 = 7 ∧ vmF.cu = 995 ∧ vmF.mem.extRegions.size = 1 ∧ vmF.mem.extRegions[0]!.data.data = Array.replicate 56 0 ++ #[7, 0, 0, 0, 0, 0, 0, 0] ∧
-      Arm64ProgramWitness.TxRunsMemAt P .v1 (compileFor 1 order (T.ir o) (planFor (T.ir o))).code (solanaBuiltin_memorySyscalls { vm := .forVersion .v1 }) builtin (fun _ => true) ra
+      Arm64ProgramWitness.TxRunsMemAt P .v1 (compileFor 1 order (T.ir o) (planFor (T.ir o))).code (solanaBuiltin_memorySyscalls { vm := .forVersion .v1 }) builtin ra
         (start 1000) .ok vmF := by
   obtain ⟨vmF, h1, h2, h3, h4, h⟩ := guest_end
   exact ⟨vmF, h1, h2, h3, h4, T.tx_runs_arm64 o order _ (solanaBuiltin_targetWf _) ra builtin hcode hP (starts 1000) h⟩
 
 /-- Such placements exist, with images that ask the host for memory system calls and with images that answer them. -/
-theorem placed_x64 (b : Bool) : X64EntryLive.TxPlacement.Wf { X64EntryLive.txPlacement 64 1 with answers := b } T.cfg (start 1000).mem fun _ => true :=
+theorem placed_x64 (b : Bool) : X64EntryLive.TxPlacement.Wf { X64EntryLive.txPlacement 64 (start 1000).mem fun _ => true with answers := b } T.cfg (start 1000).mem :=
   (X64EntryLive.txPlacement_wf (cfg := T.cfg) T.hcfg.callDepth_lt (starts 1000).mem _).answering b
 
 end

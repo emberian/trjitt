@@ -115,7 +115,7 @@ theorem ends_shown : Ends (Shown env sys sp ra) ir plan env sys base sp ra fb wh
   other := fun hs hz hx ho => ⟨ho, fun _ hsys => by
     obtain ⟨h1, -, h2⟩ := stepPackedIr_ok hsys hz hs
     exact absurd (hx h2) (by omega)⟩
-  exit := fun hwf hm kept ho => ⟨ho, fun _ _ => ⟨hostReads_of_mapped hwf hm.mapped hm.fixed kept, rfl⟩⟩
+  exit := fun hwf hm kept ho => ⟨ho, fun _ _ => ⟨hostReads_of_mapped hwf hm.mapped kept, rfl⟩⟩
 
 /-- The simulation relation, at states with the image loaded. -/
 def Linked (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (st : PackedIrState) (m : ArmHostedState) : Prop :=

@@ -14,13 +14,10 @@ namespace Trjitt.Backend.Arm64SlowMem
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim Trjitt.Backend.Arm64IsaLemmas
 open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.GuestStore
-open Trjitt.Backend.X64HostOracle (HostLayout GuestExtStoreOk flatPtrOff)
+open Trjitt.Backend.X64HostOracle (HostLayout GuestExtStoreOk flatPtrOff regionOf)
 open Trjitt.Backend.X64StoreFaultGuest (Within)
 
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
-
-theorem GuestMapped.regions (hm : GuestMapped ver env L m s) : GuestRegions m :=
-  ⟨hm.flat_vaddr, hm.flat_size, hm.ext_sorted, hm.ext_flat_disj⟩
 
 /-- The store view of a flat region: its real length if writable, else 0. -/
 def viewOf (L : HostLayout) (m : GuestMem) (rid : MemRegionId) : Entry :=
@@ -52,18 +49,45 @@ inductive WritesTo (L : HostLayout) (m : GuestMem) (v : UInt64) (w : MemWidth) (
         m.storeWithCfg cfg w v x =
           some (writeRegionBytes m rid (v.toNat - (getRegion m rid).vaddr.toNat) w x))
   | ext (i : Nat) (hi : i < m.extRegions.size) (hw : (m.extRegions[i]!).writable = true)
-      (hfl : (L.ext i).flags &&& 3 = 1)
-      (hlen : v.toNat - (L.ext i).vmAddr.toNat + w.bytes.toNat ≤ (L.ext i).len.toNat)
       (hin : Within (m.extRegions[i]!) v w.bytes.toNat)
-      (hh : h = (L.ext i).hostPtr + BitVec.ofNat 64 (v.toNat - (m.extRegions[i]!).vaddr.toNat))
+      (hh : h = L.acct i + BitVec.ofNat 64 (v.toNat - (m.extRegions[i]!).vaddr.toNat))
       (hs : ∀ (cfg : AgaveConfig) (x : UInt64), cfg.enableStackFrameGaps = false →
         m.storeWithCfg cfg w v x =
           some (writeExtRegionBytes m i (v.toNat - (m.extRegions[i]!).vaddr.toNat) w x))
 
+/-- A store through an entry that takes stores directly and holds the bytes writes the region the entry shows. -/
+theorem WritesTo.entry (hm : GuestMapped ver env L m s) {k : Nat} (hk : k < L.count) (hfl : (L.ext k).flags &&& 3 = 1) {v : UInt64} {w : MemWidth}
+    (hle : (L.ext k).vmAddr.toNat ≤ v.toNat) (hb : v.toNat - (L.ext k).vmAddr.toNat + w.bytes.toNat ≤ (L.ext k).len.toNat) :
+    WritesTo L m v w ((L.ext k).hostPtr + (v.toBitVec - (L.ext k).vmAddr)) := by
+  have hg := GuestMapped.regions hm
+  have p := hm.ext_ok.piece k hk
+  have hh := hm.ext_ok.home k hk
+  have h1 := p.lo
+  have h2 := p.hi
+  have hw := p.writable_iff.mpr (.inl hfl)
+  have hin : Within (regionOf m (L.home k)) v w.bytes.toNat := ⟨by omega, by omega⟩
+  have e : (L.ext k).hostPtr + (v.toBitVec - (L.ext k).vmAddr) = L.base (L.home k) + BitVec.ofNat 64 (v.toNat - (regionOf m (L.home k)).vaddr.toNat) := by
+    refine Eq.trans ?_ (p.at_ hle)
+    refine congrArg ((L.ext k).hostPtr + ·) (BitVec.eq_of_toNat_eq ?_)
+    have h3 := v.toBitVec.isLt
+    have e2 : v.toBitVec.toNat = v.toNat := rfl
+    rw [BitVec.toNat_sub, BitVec.toNat_ofNat, e2]
+    omega
+  rw [e]
+  cases ho : L.home k with
+  | table => exact absurd ho hh.2.1
+  | flat rid =>
+    rw [ho] at hw hin hh
+    have hr : rid ≠ .rodata := fun x => hh.2.2 (by rw [x])
+    exact .flat rid hr hw hin rfl (fun cfg x hc => by rw [store_flat hg hc hr x hin]; exact ite_eq_left hw)
+  | ext i =>
+    rw [ho] at hw hin hh
+    exact .ext i hh.1 hw hin rfl (fun cfg x hc => by rw [store_ext hg hc hh.1 x hin]; exact ite_eq_left hw)
+
 /-- **The store search decides the guest's store.** -/
 theorem store_found (hm : GuestMapped ver env L m s) (w : MemWidth) (v : UInt64) :
     match storeAll [viewOf L m .stack, viewOf L m .input, viewOf L m .heap]
-        (rawTable L m.extRegions.size) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) with
+        (rawTable L L.count) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) with
     | .hit h => WritesTo L m v w h
     | .refuse => ∀ (cfg : AgaveConfig) (x : UInt64), cfg.enableStackFrameGaps = false →
         m.storeWithCfg cfg w v x = none
@@ -95,15 +119,15 @@ theorem store_found (hm : GuestMapped ver env L m s) (w : MemWidth) (v : UInt64)
   by_cases s3 : InRegion (viewOf L m .heap).vm (viewOf L m .heap).len v.toBitVec (BitVec.ofNat 64 w.bytes.toNat)
   · simp only [List.find?_cons, s1, s2, s3, decide_true, decide_false]; exact flat .heap (by decide) s3
   simp only [List.find?_cons, List.find?_nil, s1, s2, s3, decide_false]
-  cases hf : storeFind v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) (rawTable L m.extRegions.size) with
+  cases hf : storeFind v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) (rawTable L L.count) with
   | cow => trivial
   | hit h =>
-    obtain ⟨i, hi, hw, hfl, _, hlen, hin, hh⟩ := find_hit hm hf
-    rw [hn] at hin hlen
-    exact .ext i hi hw hfl hlen hin hh (fun cfg x hc => by rw [store_ext hg hc hi x hin, ite_eq_left hw])
+    obtain ⟨k, hk, hfl, hle, hlen, rfl⟩ := find_hit hf
+    rw [hn] at hlen
+    exact .entry hm hk hfl hle hlen
   | refuse =>
     intro cfg x hc
-    have hno := find_refuse hm hpos hf
+    have hno := find_refuse hm hpos (by rw [hn]; exact X64StoreFaultGuest.memWidth_bytes_le w) hf
     rw [hn] at hno
     have hsome := store_isSome_iff hg hc w v x
     cases hst : m.storeWithCfg cfg w v x with

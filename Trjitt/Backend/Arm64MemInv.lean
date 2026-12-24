@@ -85,7 +85,7 @@ theorem memInv_low (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.fr
     (reg : ∀ rn : BitVec 5, rn ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)) → r (.GPR rn) t = r (.GPR rn) s)
     (kept : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a) (h : MemInv ver arena env fixed calls fb ret st s) :
     MemInv ver arena env fixed calls fb ret st' t := by
-  obtain ⟨L, hp, hL, hg, htab, htr⟩ := h.mapped
+  obtain ⟨L, hp, hg, htab, htr⟩ := h.mapped
   have hsr := h.stackRoom
   have htp := h.site.top
   have hx0 : r (.GPR xCtx) s = env.ctx := h.inv.ctx.1.trans h.site.ctx
@@ -145,7 +145,7 @@ theorem memInv_low (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.fr
       (reg 29#5 (by decide)).trans hfp, (reg 31#5 (by decide)).trans hsp', hchain.congr slot (fun _ => reg 30#5 (by decide)) fun _ => rfl⟩
   refine ⟨inv', h.site, by rw [hfr]; exact h.room, L, hp, ?_⟩
   rw [hm]
-  exact ⟨hL, hg', htab.congr (fun x h1 _ => kept x (by unfold Below48; omega) (by unfold Hint; omega)),
+  exact ⟨hg', htab.congr (fun x h1 _ => kept x (by unfold Below48; omega) (by unfold Hint; omega)),
     htr.congr h.site.wf (fun x hx => by
       have := h.site.wf.ready_apart hx
       exact kept x (by unfold Below48; omega) (by unfold Hint; omega))⟩

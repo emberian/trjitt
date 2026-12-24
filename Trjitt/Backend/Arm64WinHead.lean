@@ -249,10 +249,8 @@ theorem winPtr_nowrap {L : HostLayout} {m : GuestMem} {t : ArmState} {va span : 
       have h2 : (getRegion m rid).vaddr.toNat ≤ 4 * 2 ^ 32 := by rw [hm.flat_vaddr rid hr]; cases rid <;> first | exact absurd rfl hr | decide
       omega
   | ext i hi lo hb hwr hp =>
-    have hr := hm.ext_rel i hi
-    have hv : (L.ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := by rw [hr.vaddr_eq]; rfl
-    have := hr.len_le
-    have := hm.ext_nowrap i hi
+    have := (hm.ext_ok.piece i hi).hi
+    have := region_nowrap hm (hm.ext_ok.home i hi).1
     omega
 
 set_option maxHeartbeats 400000 in

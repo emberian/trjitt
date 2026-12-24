@@ -200,7 +200,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
   have mem3 : ∀ a : BitVec 64, a.toNat < (r (.GPR 31#5) s).toNat - 16 ∨ (r (.GPR 31#5) s).toNat ≤ a.toNat →
       t3.mem a = s.mem a := fun a ha =>
     (congrFun mm3 a).trans ((congrFun m1 a).trans (mem_write16_other _ _ _ _ (by omega) (by omega)))
-  obtain ⟨L, hp, hL, hg, htab, htr⟩ := I.mapped
+  obtain ⟨L, hp, hg, htab, htr⟩ := I.mapped
   have hg3 : GuestMapped ir.version env L (syscallVm st).mem t3 := by
     refine hg.frame (fun sp hsp a h1 h2 => mem3 a ?_) (fun j hj => mem3 _ ?_)
     · have hd := (hg.owned_sep sp hsp).2
@@ -224,7 +224,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     rw [Int64.toInt_sub, e1, Int.bmod_eq_of_le (by omega) (by omega)]
     omega
   obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base img jh fb.toNat fixed t3 p3 f3.err a3
-    (loadedArm64_of_program_eq hat.1 pr3) hh I.site.wf hg3 (htab.congr (fun x h1 h2 => mem3 x (.inr (by omega)))) hL hsize
+    (loadedArm64_of_program_eq hat.1 pr3) hh I.site.wf hg3 (htab.congr (fun x h1 h2 => mem3 x (.inr (by omega)))) hsize
     (htr.congr I.site.wf (fun x hx => mem3 x (by have := I.site.wf.ready_apart hx; omega)))
     ((o3 _ (by decide) (by decide) (by decide)).trans hx)
     (congrArg BitVec.toNat ((o3 _ (by decide) (by decide) (by decide)).trans I.inv.fp))
@@ -299,7 +299,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
   cases hs : sys hash (syscallVm st) with
   | cont vm' =>
     rw [hs] at hres guest
-    obtain ⟨hec, hholds, hg', L', hmap, hfix, hstk, htabs, htop⟩ := hres
+    obtain ⟨hec, hholds, hg', L', hmap, hstk, htabs, htop⟩ := hres
     obtain ⟨hwf', hpc', hfr⟩ := hsys.pcWf hash (syscallVm st) vm' hsize hs
     subst hg'
     have hstk' : L'.flatPtr .stack = arena.stackPtr := hstk.trans (hp .stack)
@@ -307,7 +307,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
       rw [p6, hec, ite_eq_right (by decide), show i + (M + 4) = i + 1 + M + 2 + 1 by omega]
     refine ⟨guest, hpc', hwf', _, t6, L', run, boundary (pc' := vm'.pc) hholds, ⟨loaded6, p6'⟩, hstk', ?_, hfr, fun x h1 h2 => above6 x (by omega) h2 (.inr h1)⟩
     refine memInv_rehost (st' := PackedIrState.clearWins vm' false) I
-      ⟨hfix hL, hmap.frame (fun _ _ a _ _ => congrFun m6 a) (fun _ _ => congrFun m6 _),
+      ⟨hmap.frame (fun _ _ a _ _ => congrFun m6 a) (fun _ _ => congrFun m6 _),
         htabs.congr (fun x _ _ => congrFun m6 x), B.ready.congr I.site.wf (fun x _ => congrFun m6 x)⟩
       hstk' hfr above6 keep6 ?_
     rw [o6 _ (by decide) (by decide), htop]

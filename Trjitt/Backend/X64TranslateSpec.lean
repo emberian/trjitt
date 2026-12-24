@@ -50,7 +50,7 @@ structure Returned (feat : Features) (env : HostEnv) (hi top : Nat) (s : State) 
 
 /-- What a load helper's result means for the guest load of `w` bytes at `addr`: `0` when the
     guest load faults, otherwise a non-null pointer to readable bytes that hold the guest's
-    value. The table must have no growable entry (`HostLayout.Fixed`). -/
+    value. -/
 structure LoadTranslated (ver : Version) (feat : Features) (cfg : AgaveConfig) (env : HostEnv)
     (L : HostLayout) (m : GuestMem) (w : MemWidth) (addr : UInt64) (res : BitVec 64)
     (s' : State) : Prop where

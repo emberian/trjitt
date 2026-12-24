@@ -250,7 +250,7 @@ theorem load_step (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts p
   have A := h.atCall (w := w) (va := coldAddr R b.toNat o) P hE hGc h8 (fun _ hf _ => hf) hkin rfl rfl rfl
   -- the load helper writes no window table: read its contract with the tables out of the way
   refine ExecReach.trans (hT HL m s8 (p - 16) (oracleEnv a).stack.len w _ A.entry (by
-    have := P.top; show p - 16 + 8 ≤ a.stackDepth + 8; omega) h8.rip A.raxV A.loaded A.mem.mapped A.mem.serv.fixed) ?_
+    have := P.top; show p - 16 + 8 ≤ a.stackDepth + 8; omega) h8.rip A.raxV A.loaded A.mem.mapped) ?_
   rintro s9 ⟨res, hr', -, hchk, LT⟩
   have hr : Returned prof.feat (oracleEnv a) (p - 16) (topOff a) s8 res s9 := X64OpSimSlow.returned_anyTop hr'
   have hbytes : ∀ x, TableBytes (oracleEnv a) (topOff a) x → s9.proc.mm.mem.readByte x = s8.proc.mm.mem.readByte x := by

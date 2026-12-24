@@ -150,7 +150,7 @@ theorem ldx_slot_linked (R : relocOk cb offs = true)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.ldx w dst src off)) cb)
     (hat : AtWord base (applyArm64Fixups cb offs) i s)
     (helper : HelperAt false base (wordOf offs emv.helperLoadSlow) s (loadHelperWords ir.version))
-    (hm : GuestMapped ir.version env L st.vm.mem s) (hwf : EnvWf env) (hL : L.Fixed st.vm.mem)
+    (hm : GuestMapped ir.version env L st.vm.mem s) (hwf : EnvWf env)
     (hx : r (.GPR xCtx) s = env.ctx) (hsp : CheckSPAlignment s)
     (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧
       (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len) :
@@ -167,7 +167,7 @@ theorem ldx_slot_linked (R : relocOk cb offs = true)
     ((CodeBufExtends.emitArm64Word _ (encodeLoadWidth w (gprOf dst) xTmp1 0#12)).trans ext)
     (by simp only [emitArm64Word_size, emitAddImm64DeltaToBuf_size, hsz]; omega)
   rw [show i + measureSlowLoadWords src off - 4 + 2 = i + measureSlowLoadWords src off - 2 by omega] at t
-  exact ldx_slot hop hd hs hg hsize hcu hpc hcold hrel hw hsz ext hat c t helper hm hwf hL hx hsp room
+  exact ldx_slot hop hd hs hg hsize hcu hpc hcold hrel hw hsz ext hat c t helper hm hwf hx hsp room
 
 theorem storeHead_sites (R : relocOk cb offs = true) {stub : UInt32} (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (storeHeadBuf b emv w dst off stub) cb) :

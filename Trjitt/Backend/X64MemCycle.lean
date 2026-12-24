@@ -218,17 +218,8 @@ theorem served_done {c : SyscallCfg} {refund : Nat} (hwf : AbiWf a) (hroom : Sta
   obtain ⟨⟨v1, z1, w1, v2, z2, w2, v3, z3, w3, v4, z4, w4⟩, -⟩ := hinv
   have hsz : ∀ rid, (getRegion m' rid).data.size = (getRegion st.vm.mem rid).data.size := fun rid => by
     cases rid <;> first | exact z1.symm | exact z2.symm | exact z3.symm | exact z4.symm
-  have hext : m'.extRegions.size = st.vm.mem.extRegions.size := by
-    have e1 : load64 s.proc.mm.mem (a.ctx.add 0x110) = BitVec.ofNat 64 m'.extRegions.size := hm'.ext_count
-    have e2 : load64 s0.proc.mm.mem (a.ctx.add 0x110) = BitVec.ofNat 64 st.vm.mem.extRegions.size := hgm.ext_count
-    rw [hCtx 0x110 (by omega) (by omega), e2] at e1
-    have b1 := hm'.owned_canon _ .table
-    have b2 := hgm.owned_canon _ .table
-    unfold HostSpan.canonicalLa48 la48UserLimit at b1 b2
-    dsimp only at b1 b2
-    have := congrArg BitVec.toNat e1
-    rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
-    exact this.symm
+  -- one table shows the accounts of both memories
+  have one : OneTable HL st.vm.mem HL m' := ⟨hgm.ext_ok, hm'.ext_ok, X64StoreFaultGuest.regions_of_mapped hgm, X64StoreFaultGuest.regions_of_mapped hm', rfl, fun _ _ => rfl, fun rid _ => hsz rid⟩
   have hfar : FarSide arch a img ver HL (answer (syscallVm st) m') q s0 s :=
     { env := hE
       mapped := hm'
@@ -239,7 +230,7 @@ theorem served_done {c : SyscallCfg} {refund : Nat} (hwf : AbiWf a) (hroom : Sta
       serve := fun hs => hs.frame hpk' F.check (fun _ => rfl) rfl }
   have hspS : s.cpu.gpr.get rsp = a.stackBase.add (q + 24) := by rw [is.gpr]; exact sp'
   refine ⟨rfl, HL, between_of_farSide hwf hroom h hsp hP hfar (fun x h1 h2 _ => above x h1 h2) hHL.2.1 ⟨k1, k3, k4⟩ is.rip ?_ ?_ ?_ hspS h.df ?_,
-    movedAbi_wf hwf hm', placed_of_mapped hwf hm', hm', fun hs => hs.frame hpk' F.check hsz hext, hHL.2.1, hfar.tramp, fun d hd => ?_⟩
+    movedAbi_wf hwf hm', placed_of_mapped hwf hm', hm', fun hs => hs.frame hpk' F.check hsz one.size fun i hi => (one.same hi).2.1, hHL.2.1, hfar.tramp, fun d hd => ?_⟩
   · intro i
     match i with
     | ⟨0, _⟩ =>

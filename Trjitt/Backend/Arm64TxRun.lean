@@ -72,6 +72,8 @@ structure TxPlacement.Wf (P : TxPlacement) (img : ByteArray) (cfg : AgaveConfig)
   align   : Aligned P.frame 4
   deep    : P.native.toNat + 192 + 80 * cfg.maxCallDepth ≤ P.frame.toNat
   room    : P.frame.toNat + 192 ≤ P.native.toNat + P.nativeLen
+  /-- The region table shows the accounts, whole or in pieces. -/
+  table   : X64HostOracle.TableOk (P.places.layout m) m
   /-- The entry point for system calls is outside the image. -/
   tramp   : P.tramp ≠ 0#64 ∧ ¬ (P.code.toNat ≤ P.tramp.toNat ∧ P.tramp.toNat < P.code.toNat + img.size)
 
@@ -103,10 +105,10 @@ end
 /-! ## 2. The C call -/
 
 /-- Every span with what it holds. The context is written afterwards. -/
-def TxPlacement.contents (P : TxPlacement) (img : ByteArray) (m : GuestMem) (cow : Nat → Bool) : List (HostSpan × (Nat → BitVec 8)) :=
-  [(⟨P.ctx, 0x918⟩, fun _ => 0#8), (⟨P.native, P.nativeLen⟩, fun _ => 0#8), (⟨P.code, img.size⟩, fun i => (img.get! i).toBitVec)] ++ P.places.contents m cow
+def TxPlacement.contents (P : TxPlacement) (img : ByteArray) (m : GuestMem) : List (HostSpan × (Nat → BitVec 8)) :=
+  [(⟨P.ctx, 0x918⟩, fun _ => 0#8), (⟨P.native, P.nativeLen⟩, fun _ => 0#8), (⟨P.code, img.size⟩, fun i => (img.get! i).toBitVec)] ++ P.places.contents m
 
-theorem TxPlacement.contents_spans (P : TxPlacement) (img : ByteArray) (m : GuestMem) (cow : Nat → Bool) : (P.contents img m cow).map Prod.fst = P.spans img m := by
+theorem TxPlacement.contents_spans (P : TxPlacement) (img : ByteArray) (m : GuestMem) : (P.contents img m).map Prod.fst = P.spans img m := by
   simp [TxPlacement.contents, TxPlacement.spans, TxPlacement.own, TxPlaces.contents, Function.comp_def]
 
 /-- The 35 words of the context. -/
@@ -130,7 +132,7 @@ def txWord (Q : TxPlaces) (tramp : BitVec 64) (answers : Bool) (vm : VmState) (k
   else if k = 29 then Q.flat .input
   else if k = 30 then BitVec.ofNat 64 (if vm.mem.input.writable then vm.mem.input.data.size else 0)
   else if k = 33 then Q.table
-  else if k = 34 then BitVec.ofNat 64 vm.mem.extRegions.size
+  else if k = 34 then BitVec.ofNat 64 Q.count
   else 0#64
 
 theorem leave_word {Q : TxPlaces} {tramp : BitVec 64} {answers : Bool} {vm : VmState} (h : txWord Q tramp answers vm 24 = memLeaveWord) : answers = true := by
@@ -139,35 +141,35 @@ theorem leave_word {Q : TxPlaces} {tramp : BitVec 64} {answers : Bool} {vm : VmS
   | false => exact absurd (show (0#64 : BitVec 64) = memLeaveWord from h) (by decide)
 
 /-- The registers and memory of the caller, before it fills the context. -/
-def txBase (P : TxPlacement) (img : ByteArray) (ra : BitVec 64) (cow : Nat → Bool) (vm : VmState) : ArmState :=
+def txBase (P : TxPlacement) (img : ByteArray) (ra : BitVec 64) (vm : VmState) : ArmState :=
   w .PC P.code (w (.GPR 31#5) (P.frame + 192#64) (w (.GPR 30#5) ra (w (.GPR xCtx) P.ctx
-    (set_program { ArmState.default with mem := lookupByte (P.contents img vm.mem cow) } (wordsToProgram P.code (imageWords img))))))
+    (set_program { ArmState.default with mem := lookupByte (P.contents img vm.mem) } (wordsToProgram P.code (imageWords img))))))
 
 /-- **The state in which the C caller enters the image.** -/
-def txState (P : TxPlacement) (img : ByteArray) (ra : BitVec 64) (cow : Nat → Bool) (vm : VmState) : ArmState :=
-  writeWords P.ctx (txWord P.places P.tramp P.answers vm) 35 (txBase P img ra cow vm)
+def txState (P : TxPlacement) (img : ByteArray) (ra : BitVec 64) (vm : VmState) : ArmState :=
+  writeWords P.ctx (txWord P.places P.tramp P.answers vm) 35 (txBase P img ra vm)
 
 section
-variable {P : TxPlacement} {img : ByteArray} {cfg : AgaveConfig} {ra : BitVec 64} {vm : VmState} {cow : Nat → Bool} {ver : Version}
+variable {P : TxPlacement} {img : ByteArray} {cfg : AgaveConfig} {ra : BitVec 64} {vm : VmState} {ver : Version}
 
 theorem tx_ctx (hP : P.Wf img cfg vm.mem) : P.ctx.toNat + 0x918 < 2 ^ 47 := hP.env.ctx_canon
 
 theorem tx_mem (hP : P.Wf img cfg vm.mem) {x : BitVec 64} (h : x.toNat < P.ctx.toNat ∨ P.ctx.toNat + 280 ≤ x.toNat) :
-    (txState P img ra cow vm).mem x = lookupByte (P.contents img vm.mem cow) x := by
+    (txState P img ra vm).mem x = lookupByte (P.contents img vm.mem) x := by
   have := tx_ctx hP
   unfold txState
   rw [writeWords_other _ _ _ _ (by omega) (by omega)]
   simp only [txBase, ArmState.mem_w_eq_mem, set_program]
 
-theorem tx_field (hP : P.Wf img cfg vm.mem) {k : Nat} (hk : k < 35) : (P.env img).field64 (txState P img ra cow vm) (8 * k) = txWord P.places P.tramp P.answers vm k :=
+theorem tx_field (hP : P.Wf img cfg vm.mem) {k : Nat} (hk : k < 35) : (P.env img).field64 (txState P img ra vm) (8 * k) = txWord P.places P.tramp P.answers vm k :=
   read_writeWords P.ctx (txWord P.places P.tramp P.answers vm) 35 k _ hk (by have := tx_ctx hP; omega)
 
-theorem tx_at (hP : P.Wf img cfg vm.mem) : AtWord P.code img 0 (txState P img ra cow vm) := by
+theorem tx_at (hP : P.Wf img cfg vm.mem) : AtWord P.code img 0 (txState P img ra vm) := by
   have c := hP.env.code_canon
   unfold HostSpan.canonicalLa48 la48UserLimit at c
   have c : P.code.toNat + img.size < 2 ^ 47 := c
   refine ⟨fun i hi => ?_, ?_⟩
-  · have hl := programLoadedAt_set_program { ArmState.default with mem := lookupByte (P.contents img vm.mem cow) } P.code (imageWords img) (by simp only [imageWords, List.length_ofFn]; omega)
+  · have hl := programLoadedAt_set_program { ArmState.default with mem := lookupByte (P.contents img vm.mem) } P.code (imageWords img) (by simp only [imageWords, List.length_ofFn]; omega)
     have h := hl i (by simp only [imageWords, List.length_ofFn]; omega)
     simp only [imageWords, List.getElem_ofFn] at h
     unfold fetch_inst at *
@@ -178,9 +180,9 @@ theorem tx_at (hP : P.Wf img cfg vm.mem) : AtWord P.code img 0 (txState P img ra
     exact (BitVec.add_zero _).symm
 
 /-- **A span outside the context holds its contents.** -/
-theorem tx_byte (hP : P.Wf img cfg vm.mem) {sp : HostSpan} {f : Nat → BitVec 8} (h : (sp, f) ∈ P.contents img vm.mem cow) (hd : HostSpan.disjoint ⟨P.ctx, 0x918⟩ sp)
-    {i : Nat} (hi : i < sp.len) : (txState P img ra cow vm).mem (sp.base + BitVec.ofNat 64 i) = f i := by
-  have e := P.contents_spans img vm.mem cow
+theorem tx_byte (hP : P.Wf img cfg vm.mem) {sp : HostSpan} {f : Nat → BitVec 8} (h : (sp, f) ∈ P.contents img vm.mem) (hd : HostSpan.disjoint ⟨P.ctx, 0x918⟩ sp)
+    {i : Nat} (hi : i < sp.len) : (txState P img ra vm).mem (sp.base + BitVec.ofNat 64 i) = f i := by
+  have e := P.contents_spans img vm.mem
   have hc := hP.canon sp (e ▸ List.mem_map_of_mem (f := Prod.fst) h)
   have hc' := hc
   unfold HostSpan.canonicalLa48 la48UserLimit at hc'
@@ -192,23 +194,23 @@ theorem tx_byte (hP : P.Wf img cfg vm.mem) {sp : HostSpan} {f : Nat → BitVec 8
 
 /-- What the owners hold. -/
 theorem tx_owner (hP : P.Wf img cfg vm.mem) {o : Owner} (ho : o.Valid vm.mem) {i : Nat} (hi : i < (P.places.span vm.mem o).len) :
-    (txState P img ra cow vm).mem ((P.places.span vm.mem o).base + BitVec.ofNat 64 i) = P.places.byte vm.mem cow o i :=
-  tx_byte hP (List.mem_append_right _ (List.mem_map_of_mem (f := fun o => (P.places.span vm.mem o, P.places.byte vm.mem cow o)) (mem_owners.mpr ho)))
+    (txState P img ra vm).mem ((P.places.span vm.mem o).base + BitVec.ofNat 64 i) = P.places.byte vm.mem o i :=
+  tx_byte hP (List.mem_append_right _ (List.mem_map_of_mem (f := fun o => (P.places.span vm.mem o, P.places.byte vm.mem o)) (mem_owners.mpr ho)))
     (hP.pair.2.2 _ (.head _) _ (List.mem_map_of_mem (mem_owners.mpr ho))) hi
 
 /-- **Guest memory is mapped**, accounts included. -/
 theorem tx_mapped (hm : TxMem ver vm.mem) (hP : P.Wf img cfg vm.mem) :
-    GuestMapped ver (P.env img) (P.places.layout vm.mem cow) vm.mem (txState P img ra cow vm) := by
-  have w := fun {k : Nat} (hk : k < 35) => tx_field (ra := ra) (cow := cow) hP hk
-  have inOwn : ∀ {sp : HostSpan}, (P.places.layout vm.mem cow).Owns vm.mem sp → sp ∈ (owners vm.mem).map (P.places.span vm.mem) := by
+    GuestMapped ver (P.env img) (P.places.layout vm.mem) vm.mem (txState P img ra vm) := by
+  have w := fun {k : Nat} (hk : k < 35) => tx_field (ra := ra) hP hk
+  have inOwn : ∀ {sp : HostSpan}, (P.places.layout vm.mem).Owns vm.mem sp → sp ∈ (owners vm.mem).map (P.places.span vm.mem) := by
     intro sp h
-    obtain ⟨o, ho, rfl⟩ := hm.owner h
+    obtain ⟨o, ho, rfl⟩ := TxPlaces.owner h
     exact List.mem_map_of_mem ho
-  have tab : ∀ i, i < vm.mem.extRegions.size → ∀ k, k < 32 → (txState P img ra cow vm).mem (P.places.table + BitVec.ofNat 64 (32 * i + k)) =
-      (entryWord (P.places.entry vm.mem cow i) (k / 8) >>> (8 * (k % 8))).setWidth 8 := fun i hi k hk =>
-    (tx_owner hP (o := .table) trivial (show 32 * i + k < 32 * vm.mem.extRegions.size by omega)).trans (TxPlaces.table_byte hk)
-  have word : ∀ i, i < vm.mem.extRegions.size → ∀ q n, q < 4 → n ≤ 8 → n ≠ 0 →
-      read_mem_bytes n (P.places.table + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 (8 * q)) (txState P img ra cow vm) = (entryWord (P.places.entry vm.mem cow i) q).setWidth (n * 8) := by
+  have tab : ∀ i, i < P.places.count → ∀ k, k < 32 → (txState P img ra vm).mem (P.places.table + BitVec.ofNat 64 (32 * i + k)) =
+      (entryWord (P.places.entry vm.mem i) (k / 8) >>> (8 * (k % 8))).setWidth 8 := fun i hi k hk =>
+    (tx_owner hP (o := .table) trivial (show 32 * i + k < 32 * P.places.count by omega)).trans (TxPlaces.table_byte hk)
+  have word : ∀ i, i < P.places.count → ∀ q n, q < 4 → n ≤ 8 → n ≠ 0 →
+      read_mem_bytes n (P.places.table + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 (8 * q)) (txState P img ra vm) = (entryWord (P.places.entry vm.mem i) q).setWidth (n * 8) := by
     intro i hi q n hq hn h0
     apply BitVec.eq_of_getLsbD_eq
     intro b hb
@@ -229,12 +231,12 @@ theorem tx_mapped (hm : TxMem ver vm.mem) (hP : P.Wf img cfg vm.mem) :
       leave := fun h => leave_word ((w (k := 24) (by decide)).symm.trans h)
       flat_ptr := fun rid => ?_, flat_len := fun rid => ?_, flat_wptr := fun rid hr => ?_, flat_wlen := fun rid hr => ?_
       flat_sync := fun rid i hi => tx_owner hP (o := .flat rid) trivial hi, ext_count := w (k := 34) (by decide), ext_ptr := w (k := 33) (by decide)
-      ext_ptr_ne := fun hn => hP.nonnull .table (mem_owners.mpr trivial) (show 32 * vm.mem.extRegions.size ≠ 0 by omega)
-      ext_at := fun i hi => ?_, ext_rel := fun i hi => ?_, ext_sorted := hm.sorted, ext_nowrap := hm.nowrap, ext_flat_disj := hm.apart
+      ext_ptr_ne := fun hn => hP.nonnull .table (mem_owners.mpr trivial) (show 32 * P.places.count ≠ 0 from fun h => hn (show P.places.count = 0 by omega))
+      ext_at := fun i hi => ?_, ext_ok := hP.table, ext_sync := fun i k hi hk => tx_owner hP (o := .ext i) hi hk, ext_sorted := hm.sorted, ext_nowrap := hm.nowrap, ext_flat_disj := hm.apart
       owned_canon := fun sp h => hP.canon _ (List.mem_append_right _ (inOwn h))
       owned_sep := fun sp h => ⟨(hP.pair.2.2 _ (.head _) _ (inOwn h)).symm, (hP.pair.2.2 _ (.tail _ (.head _)) _ (inOwn h)).symm⟩
       owned_code := fun sp h => (hP.pair.2.2 _ (.tail _ (.tail _ (.head _))) _ (inOwn h)).symm
-      owned_nonnull := fun sp h => ?_, apart := hm.apart_of hP.pair.2.1 }
+      owned_nonnull := fun sp h => ?_, apart := TxPlaces.apart_of hP.pair.2.1 }
   · cases rid with
     | rodata => exact absurd rfl hr
     | stack => exact hm.stack
@@ -268,28 +270,25 @@ theorem tx_mapped (hm : TxMem ver vm.mem) (hP : P.Wf img cfg vm.mem) :
     rw [show BitVec.ofNat 64 (8 * 0) = 0#64 from rfl, BitVec.add_zero] at w0
     refine ⟨w0.trans (BitVec.setWidth_eq _), (word i hi 1 8 (by decide) (by decide) (by decide)).trans (BitVec.setWidth_eq _),
       (word i hi 2 8 (by decide) (by decide) (by decide)).trans (BitVec.setWidth_eq _), w3.trans ?_⟩
-    show ((P.places.entry vm.mem cow i).flags.setWidth 64).setWidth 32 = _
+    show ((P.places.entry vm.mem i).flags.setWidth 64).setWidth 32 = _
     apply BitVec.eq_of_toNat_eq
-    have := (P.places.entry vm.mem cow i).flags.isLt
-    rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth, Nat.mod_eq_of_lt (a := (P.places.entry vm.mem cow i).flags.toNat) (b := 2 ^ 64) (by omega), Nat.mod_eq_of_lt this]
+    have := (P.places.entry vm.mem i).flags.isLt
+    rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth, Nat.mod_eq_of_lt (a := (P.places.entry vm.mem i).flags.toNat) (b := 2 ^ 64) (by omega), Nat.mod_eq_of_lt this]
     rfl
-  · have elen := hm.len_toNat (Q := P.places) (cow := cow) hi
-    exact ⟨rfl, (TxPlaces.flags i).1, Nat.le_of_eq elen, fun _ => elen, fun k hk => tx_owner hP (o := .ext i) hi (Nat.lt_of_lt_of_eq hk elen),
-      fun k h1 h2 => absurd h2 (Nat.not_lt.mpr (Nat.le_trans (Nat.le_of_eq elen.symm) h1))⟩
-  · obtain ⟨o, ho, rfl⟩ := hm.owner h
+  · obtain ⟨o, ho, rfl⟩ := TxPlaces.owner h
     exact hP.nonnull o ho
 
 /-- **`txState` is a C call**, in every placement. -/
 theorem txState_call (hm : TxMem ver vm.mem) (hP : P.Wf img cfg vm.mem) :
-    AbiCall ver (P.env img) P.frame ra vm (txState P img ra cow vm) := by
-  have reg : ∀ f, r f (txState P img ra cow vm) = r f (txBase P img ra cow vm) := fun f => by unfold txState; exact r_writeWords _ _ _ _ _
-  have h22 : (P.env img).tramp (txState P img ra cow vm) = P.tramp := tx_field (k := 22) hP (by decide)
+    AbiCall ver (P.env img) P.frame ra vm (txState P img ra vm) := by
+  have reg : ∀ f, r f (txState P img ra vm) = r f (txBase P img ra vm) := fun f => by unfold txState; exact r_writeWords _ _ _ _ _
+  have h22 : (P.env img).tramp (txState P img ra vm) = P.tramp := tx_field (k := 22) hP (by decide)
   have hd := hP.deep
   have code := hP.env.code_canon
   unfold HostSpan.canonicalLa48 la48UserLimit at code
   have code : P.code.toNat + img.size < 2 ^ 47 := code
   refine { err := ?_, ctx := ?_, link := ?_, sp := ?_, align := hP.align, wf := hP.env, room := ⟨?_, hP.room⟩, regs := ⟨fun i => ?_, ?_⟩
-           memory := ⟨P.places.layout vm.mem cow, fun i _ => (TxPlaces.flags i).2.1, tx_mapped hm hP⟩
+           memory := ⟨P.places.layout vm.mem, tx_mapped hm hP⟩
            ready := ⟨by rw [h22]; exact hP.tramp.1, by rw [h22]; exact hP.tramp.2, fun x h1 h2 => ?_⟩ }
   · rw [reg]; unfold txBase
     rw [r_of_w_different (by decide), r_of_w_different (by decide), r_of_w_different (by decide), r_of_w_different (by decide)]
@@ -301,7 +300,7 @@ theorem txState_call (hm : TxMem ver vm.mem) (hP : P.Wf img cfg vm.mem) :
   · rw [reg]; unfold txBase
     rw [r_of_w_different (by decide), r_of_w_same]
   · show P.native.toNat + 192 ≤ _; omega
-  · refine (tx_field (ra := ra) (cow := cow) (k := i.val) hP (by omega)).trans ?_
+  · refine (tx_field (ra := ra) (k := i.val) hP (by omega)).trans ?_
     unfold txWord contextWord
     rw [ite_eq_left (by omega), ite_eq_left i.isLt]
   · exact tx_field (k := 11) hP (by decide)
@@ -310,7 +309,7 @@ theorem txState_call (hm : TxMem ver vm.mem) (hP : P.Wf img cfg vm.mem) :
     have hx : x = P.code + BitVec.ofNat 64 (x.toNat - P.code.toNat) := by
       apply BitVec.eq_of_toNat_eq
       rw [add_toNat (by omega)]; omega
-    have hb := tx_byte (ra := ra) (cow := cow) hP (sp := ⟨P.code, img.size⟩) (f := fun i => (img.get! i).toBitVec) (.tail _ (.tail _ (.head _)))
+    have hb := tx_byte (ra := ra) hP (sp := ⟨P.code, img.size⟩) (f := fun i => (img.get! i).toBitVec) (.tail _ (.tail _ (.head _)))
       hP.env.ctx_code (i := x.toNat - P.code.toNat) (show _ < img.size by omega)
     rw [← hx] at hb
     refine hb.trans ?_
@@ -322,53 +321,54 @@ end
 
 /-! ## 3. A placement for every transaction -/
 
-/-- The image, the context and the native stack where `callEnv` has them, the regions from `2^41`, the accounts from `2^44`. -/
-def txPlacement (D : Nat) : TxPlacement where
+/-- The image, the context and the native stack where `callEnv` has them, the regions from `2^41`, the accounts from `2^44`,
+    each whole in one entry of the table. `cow` says which writable accounts are still copy-on-write. -/
+def txPlacement (D : Nat) (m : GuestMem) (cow : Nat → Bool) : TxPlacement where
   code := codeAt
   ctx := ctxAt
   native := nativeAt
   nativeLen := 80 * D + 4096
   frame := frameBase D
   tramp := 0x500000#64
-  places := spreadPlaces fun
+  places := spreadPlaces (fun
     | .rodata => BitVec.ofNat 64 (2 ^ 41) | .stack => BitVec.ofNat 64 (2 ^ 42)
-    | .heap => BitVec.ofNat 64 (5 * 2 ^ 40) | .input => BitVec.ofNat 64 (6 * 2 ^ 40)
+    | .heap => BitVec.ofNat 64 (5 * 2 ^ 40) | .input => BitVec.ofNat 64 (6 * 2 ^ 40)) m cow
   answers := false
 
-theorem txPlacement_wf {img : ByteArray} {cfg : AgaveConfig} {ver : Version} {m : GuestMem} (hD : cfg.maxCallDepth < 2 ^ 31) (hs : img.size < 2 ^ 31) (hm : TxMem ver m) :
-    (txPlacement cfg.maxCallDepth).Wf img cfg m := by
+theorem txPlacement_wf {img : ByteArray} {cfg : AgaveConfig} {ver : Version} {m : GuestMem} (hD : cfg.maxCallDepth < 2 ^ 31) (hs : img.size < 2 ^ 31) (hm : TxMem ver m) (cow : Nat → Bool) :
+    (txPlacement cfg.maxCallDepth m cow).Wf img cfg m := by
   have hn := hm.count
   have s1 : m.rodata.data.size ≤ 2 ^ 32 := hm.size .rodata
   have s2 : m.stack.data.size ≤ 2 ^ 32 := hm.size .stack
   have s3 : m.heap.data.size ≤ 2 ^ 32 := hm.size .heap
   have s4 : m.input.data.size ≤ 2 ^ 32 := hm.size .input
-  have e1 : (txPlacement cfg.maxCallDepth).ctx.toNat = 0x200000000 := rfl
-  have e2 : (txPlacement cfg.maxCallDepth).code.toNat = 0x100000000 := rfl
-  have e3 : (txPlacement cfg.maxCallDepth).native.toNat = 0x10000000000 := rfl
-  have e4 : (txPlacement cfg.maxCallDepth).nativeLen = 80 * cfg.maxCallDepth + 4096 := rfl
-  have e5 : (txPlacement cfg.maxCallDepth).frame.toNat = 0x10000000000 + (80 * cfg.maxCallDepth + 1024) := call_base hD
-  have p1 : ((txPlacement cfg.maxCallDepth).places.span m (.flat .rodata)).base.toNat = 2 ^ 41 := rfl
-  have p2 : ((txPlacement cfg.maxCallDepth).places.span m (.flat .stack)).base.toNat = 2 ^ 42 := rfl
-  have p3 : ((txPlacement cfg.maxCallDepth).places.span m (.flat .heap)).base.toNat = 5 * 2 ^ 40 := rfl
-  have p4 : ((txPlacement cfg.maxCallDepth).places.span m (.flat .input)).base.toNat = 6 * 2 ^ 40 := rfl
-  have p5 : ((txPlacement cfg.maxCallDepth).places.span m .table).base.toNat = 2 ^ 43 := rfl
-  have l1 : ((txPlacement cfg.maxCallDepth).places.span m (.flat .rodata)).len ≤ 2 ^ 32 := s1
-  have l2 : ((txPlacement cfg.maxCallDepth).places.span m (.flat .stack)).len ≤ 2 ^ 32 := s2
-  have l3 : ((txPlacement cfg.maxCallDepth).places.span m (.flat .heap)).len ≤ 2 ^ 32 := s3
-  have l4 : ((txPlacement cfg.maxCallDepth).places.span m (.flat .input)).len ≤ 2 ^ 32 := s4
-  have l5 : ((txPlacement cfg.maxCallDepth).places.span m .table).len ≤ 2 ^ 16 := by show 32 * m.extRegions.size ≤ _; omega
-  have ext : ∀ i, i < m.extRegions.size → ((txPlacement cfg.maxCallDepth).places.span m (.ext i)).base.toNat = 2 ^ 44 + i * 2 ^ 33 ∧
-      ((txPlacement cfg.maxCallDepth).places.span m (.ext i)).len ≤ 2 ^ 32 := fun i hi => ⟨two_pow_toNat (by omega), hm.extLen i hi⟩
+  have e1 : (txPlacement cfg.maxCallDepth m cow).ctx.toNat = 0x200000000 := rfl
+  have e2 : (txPlacement cfg.maxCallDepth m cow).code.toNat = 0x100000000 := rfl
+  have e3 : (txPlacement cfg.maxCallDepth m cow).native.toNat = 0x10000000000 := rfl
+  have e4 : (txPlacement cfg.maxCallDepth m cow).nativeLen = 80 * cfg.maxCallDepth + 4096 := rfl
+  have e5 : (txPlacement cfg.maxCallDepth m cow).frame.toNat = 0x10000000000 + (80 * cfg.maxCallDepth + 1024) := call_base hD
+  have p1 : ((txPlacement cfg.maxCallDepth m cow).places.span m (.flat .rodata)).base.toNat = 2 ^ 41 := rfl
+  have p2 : ((txPlacement cfg.maxCallDepth m cow).places.span m (.flat .stack)).base.toNat = 2 ^ 42 := rfl
+  have p3 : ((txPlacement cfg.maxCallDepth m cow).places.span m (.flat .heap)).base.toNat = 5 * 2 ^ 40 := rfl
+  have p4 : ((txPlacement cfg.maxCallDepth m cow).places.span m (.flat .input)).base.toNat = 6 * 2 ^ 40 := rfl
+  have p5 : ((txPlacement cfg.maxCallDepth m cow).places.span m .table).base.toNat = 2 ^ 43 := rfl
+  have l1 : ((txPlacement cfg.maxCallDepth m cow).places.span m (.flat .rodata)).len ≤ 2 ^ 32 := s1
+  have l2 : ((txPlacement cfg.maxCallDepth m cow).places.span m (.flat .stack)).len ≤ 2 ^ 32 := s2
+  have l3 : ((txPlacement cfg.maxCallDepth m cow).places.span m (.flat .heap)).len ≤ 2 ^ 32 := s3
+  have l4 : ((txPlacement cfg.maxCallDepth m cow).places.span m (.flat .input)).len ≤ 2 ^ 32 := s4
+  have l5 : ((txPlacement cfg.maxCallDepth m cow).places.span m .table).len ≤ 2 ^ 16 := by show 32 * m.extRegions.size ≤ _; omega
+  have ext : ∀ i, i < m.extRegions.size → ((txPlacement cfg.maxCallDepth m cow).places.span m (.ext i)).base.toNat = 2 ^ 44 + i * 2 ^ 33 ∧
+      ((txPlacement cfg.maxCallDepth m cow).places.span m (.ext i)).len ≤ 2 ^ 32 := fun i hi => ⟨two_pow_toNat (by omega), hm.extLen i hi⟩
   -- every owner lies between the native stack and `2^46`
-  have own : ∀ o ∈ owners m, 2 ^ 41 ≤ ((txPlacement cfg.maxCallDepth).places.span m o).base.toNat ∧
-      ((txPlacement cfg.maxCallDepth).places.span m o).base.toNat + ((txPlacement cfg.maxCallDepth).places.span m o).len < 2 ^ 46 := by
+  have own : ∀ o ∈ owners m, 2 ^ 41 ≤ ((txPlacement cfg.maxCallDepth m cow).places.span m o).base.toNat ∧
+      ((txPlacement cfg.maxCallDepth m cow).places.span m o).base.toNat + ((txPlacement cfg.maxCallDepth m cow).places.span m o).len < 2 ^ 46 := by
     intro o ho
     cases o with
     | flat rid => cases rid <;> omega
     | table => omega
     | ext i => have := ext i (mem_owners.mp ho); have : i < m.extRegions.size := mem_owners.mp ho; omega
   refine
-    { canon := ?_, apart := ?_, codeNe := show codeAt ≠ 0#64 by decide, nonnull := fun o ho _ e => ?_, align := ?_, deep := by omega, room := by omega
+    { canon := ?_, apart := ?_, codeNe := show codeAt ≠ 0#64 by decide, nonnull := fun o ho _ e => ?_, align := ?_, deep := by omega, room := by omega, table := whole_table hm cow rfl fun _ _ => rfl
       tramp := ⟨show (0x500000#64 : BitVec 64) ≠ 0#64 by decide, show ¬ (0x100000000 ≤ 0x500000 ∧ _) by omega⟩ }
   · intro sp h
     unfold HostSpan.canonicalLa48 la48UserLimit
@@ -411,10 +411,10 @@ theorem txPlacement_wf {img : ByteArray} {cfg : AgaveConfig} {ver : Version} {m 
 /-- Whether the image may answer memory system calls itself changes nothing about a placement. -/
 theorem TxPlacement.Wf.answering {P : TxPlacement} {img : ByteArray} {cfg : AgaveConfig} {m : GuestMem} (h : P.Wf img cfg m) (b : Bool) :
     TxPlacement.Wf { P with answers := b } img cfg m :=
-  ⟨h.canon, h.apart, h.codeNe, h.nonnull, h.align, h.deep, h.room, h.tramp⟩
+  ⟨h.canon, h.apart, h.codeNe, h.nonnull, h.align, h.deep, h.room, h.table, h.tramp⟩
 
 /-- In `txPlacement` the image asks the host for every system call. -/
-theorem txPlacement_asks {D : Nat} {p : Prop} (h : (txPlacement D).answers = true) : p := Bool.noConfusion (show false = true from h)
+theorem txPlacement_asks {D : Nat} {m : GuestMem} {cow : Nat → Bool} {p : Prop} (h : (txPlacement D m cow).answers = true) : p := Bool.noConfusion (show false = true from h)
 
 #trjitt_verify_axioms tx_mapped
 #trjitt_verify_axioms txState_call
@@ -443,16 +443,16 @@ structure TxBegins (ir : PackedIrProg) (vm : VmState) : Prop where
     transaction, it returns to the C caller with the exit code, meter, halt pc and result of the guest's run, and after `ok` the guest's final
     memory is in the caller's hands (`HostReads`). Where the image may answer memory system calls itself (`P.answers`), the handler has to answer them as the
     built-in one does. Or the step bound of `code`'s run ran out first. -/
-def TxRunsMemAt (P : TxPlacement) (ver : Version) (img : ByteArray) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hmem : P.answers = true → MemSyscalls.BuiltinMem sys) (cow : Nat → Bool) (ra : BitVec 64)
+def TxRunsMemAt (P : TxPlacement) (ver : Version) (img : ByteArray) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hmem : P.answers = true → MemSyscalls.BuiltinMem sys) (ra : BitVec 64)
     (vm : VmState) (code : ExitCode) (vmF : VmState) : Prop :=
   ∃ hw : EnvWf (P.env img), (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧
-    StepN (oracleMachine (memoryHost ver (P.env img) hw hsys hmem)) k (txState P img ra cow vm, .of vm) m' ∧
+    StepN (oracleMachine (memoryHost ver (P.env img) hw hsys hmem)) k (txState P img ra vm, .of vm) m' ∧
     Observed (P.env img).ctx (P.frame + 192#64) ra code vmF m'.1 ∧ (code = .ok → HostReads (P.env img) vmF.mem m'.1)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
 
 /-- `TxRunsMemAt` for the image of a plan, in the placement that serves every transaction. -/
 def TxRunsMem (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool) (ra : BitVec 64)
     (vm : VmState) (code : ExitCode) (vmF : VmState) : Prop :=
-  TxRunsMemAt (txPlacement ir.cfg.maxCallDepth) ir.version (compileArm64 ir plan).code hsys txPlacement_asks cow ra vm code vmF
+  TxRunsMemAt (txPlacement ir.cfg.maxCallDepth vm.mem cow) ir.version (compileArm64 ir plan).code hsys txPlacement_asks ra vm code vmF
 
 variable {ir : PackedIrProg} {plan : MachPlan}
 
@@ -480,18 +480,18 @@ theorem whole_tx_run_mem_at {W : PackedIrState → ArmState → Prop} (hC : Cove
     {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (ra : BitVec 64) {P : TxPlacement} (hmem : P.answers = true → MemSyscalls.BuiltinMem sys)
     (cold : ∀ hw : EnvWf (P.env (compileArm64 ir plan).code),
       ColdTo (ObservedMem (P.env (compileArm64 ir plan).code) (P.frame + 192#64) ra) ir plan (memoryHost ir.version _ hw hsys hmem) P.code (P.frame + 192#64) ra P.frame W)
-    {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf (compileArm64 ir plan).code ir.cfg vm.mem) (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
-    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys hmem cow ra vm code vmF := by
-  have C := txState_call (ra := ra) (cow := cow) S.mem hP
+    (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf (compileArm64 ir plan).code ir.cfg vm.mem) (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
+    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys hmem ra vm code vmF := by
+  have C := txState_call (ra := ra) S.mem hP
   exact ⟨hP.env, Or.imp_left (fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩) (covered_run_mem (sp := P.frame + 192#64) (ra := ra) (tx_setting hC hP hsys hmem hwf hP.env) (memorySyscalls_notOk hsys) (cold hP.env) fuel
-    (m := (txState P _ ra cow vm, .of vm)) S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image]; exact tx_at hP) C hrun)⟩
+    (m := (txState P _ ra vm, .of vm)) S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image]; exact tx_at hP) C hrun)⟩
 
 /-- **Every checked program, on every transaction, in every placement**, with the final memory. -/
 theorem checked_tx_run_mem_at (hC : Covered ir plan)
     {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    (ra : BitVec 64) {P : TxPlacement} (hmem : P.answers = true → MemSyscalls.BuiltinMem sys) {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf (compileArm64 ir plan).code ir.cfg vm.mem)
+    (ra : BitVec 64) {P : TxPlacement} (hmem : P.answers = true → MemSyscalls.BuiltinMem sys) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf (compileArm64 ir plan).code ir.cfg vm.mem)
     (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
-    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys hmem cow ra vm code vmF :=
+    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys hmem ra vm code vmF :=
   whole_tx_run_mem_at (W := Arm64Cold.InText ir plan (P.env (compileArm64 ir plan).code) P.code (P.frame + 192#64) ra P.frame) hC hsys hwf ra hmem
     (fun hw => cold_served (tx_setting hC hP hsys hmem hwf hw) (endsMem (memorySyscalls_notOk hsys))) fuel hP S hF hrun
 
@@ -500,7 +500,7 @@ theorem checked_tx_run_mem (hC : Covered ir plan)
     (hs : (compileArm64 ir plan).code.size < 2 ^ 31) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
     (ra : BitVec 64) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMem ir plan hsys cow ra vm code vmF :=
-  checked_tx_run_mem_at hC hsys hwf ra txPlacement_asks fuel (txPlacement_wf hC.wf.callDepth_lt hs S.mem) S hF hrun
+  checked_tx_run_mem_at hC hsys hwf ra txPlacement_asks fuel (txPlacement_wf hC.wf.callDepth_lt hs S.mem cow) S hF hrun
 
 /-- **A checked program with the built-in Solana syscalls**, with the final memory, for every configuration of them. -/
 theorem solana_tx_run_mem (hC : Covered ir plan)
@@ -523,9 +523,9 @@ theorem lifted_universal_tx_run_mem {ver : Version} {text : ByteArray} {entry : 
     ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry (.forVersion ver) prog verified (by omega) _ fuel vm).trans hrun)
 
 /-- What an optimizer pass keeps of a run is all of it that the caller sees. -/
-theorem TxRunsMemAt.congr {P : TxPlacement} {ver : Version} {img : ByteArray} {sys : SyscallHandler} {hsys : MemorySyscalls sys} {hmem : P.answers = true → MemSyscalls.BuiltinMem sys} {cow : Nat → Bool} {ra : BitVec 64} {vm vmF vmF' : VmState} {code : ExitCode}
-    (h : TxRunsMemAt P ver img hsys hmem cow ra vm code vmF) (hpc : vmF'.pc = vmF.pc) (hcu : vmF'.cu = vmF.cu) (hm : vmF'.mem = vmF.mem) (hr : code = .ok → vmF'.getReg 0 = vmF.getReg 0) :
-    TxRunsMemAt P ver img hsys hmem cow ra vm code vmF' := by
+theorem TxRunsMemAt.congr {P : TxPlacement} {ver : Version} {img : ByteArray} {sys : SyscallHandler} {hsys : MemorySyscalls sys} {hmem : P.answers = true → MemSyscalls.BuiltinMem sys} {ra : BitVec 64} {vm vmF vmF' : VmState} {code : ExitCode}
+    (h : TxRunsMemAt P ver img hsys hmem ra vm code vmF) (hpc : vmF'.pc = vmF.pc) (hcu : vmF'.cu = vmF.cu) (hm : vmF'.mem = vmF.mem) (hr : code = .ok → vmF'.getReg 0 = vmF.getReg 0) :
+    TxRunsMemAt P ver img hsys hmem ra vm code vmF' := by
   obtain ⟨hw, ⟨k, m', h1, h2, h3, h4⟩ | ⟨h1, h2⟩⟩ := h
   · exact ⟨hw, .inl ⟨k, m', h1, h2, ⟨h3.err, h3.pc, h3.sp, h3.exit, h3.abort, by rw [hcu]; exact h3.cu, by rw [hpc]; exact h3.halt, fun e => by rw [hr e]; exact h3.r0 e⟩, fun e => by rw [hm]; exact h4 e⟩⟩
   · exact ⟨hw, .inr ⟨h1, by rw [hcu]; exact h2⟩⟩

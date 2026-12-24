@@ -337,7 +337,7 @@ theorem Ends.trans {st : PackedIrState} {m m1 : X64Arch.MachineState × HostSide
 
 theorem ObservedMem.unmoved {L : HostLayout} {code : ExitCode} {vm : VmState} {m : X64Arch.MachineState × HostSide}
     (h : ObservedMem (movedAbi a L) code vm m) : ObservedMem a code vm m :=
-  ⟨⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩, fun e => ⟨⟨(h.2 e).1.size, (h.2 e).1.bytes, (h.2 e).1.count, (h.2 e).1.fit, (h.2 e).1.account⟩, (h.2 e).2⟩⟩
+  ⟨⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩, fun e => ⟨⟨(h.2 e).1.size, (h.2 e).1.bytes, (h.2 e).1.fit, (h.2 e).1.accounts⟩, (h.2 e).2⟩⟩
 
 theorem Ends.unmoved {L : HostLayout} {st : PackedIrState} {m : X64Arch.MachineState × HostSide}
     (h : Ends arch (movedAbi a L) ir (sys := sys) H st m) : Ends arch a ir H st m := by

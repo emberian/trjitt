@@ -265,12 +265,11 @@ theorem _root_.Trjitt.Backend.Arm64SlowMem.WritesTo.nowrap {ver : Version} {L : 
     dsimp only at hc
     obtain ⟨h1, h2⟩ := hin
     rw [hh, add_toNat (by omega)]; omega
-  | ext k hk hw hfl hlen hin hh hs =>
+  | ext k hk hw hin hh hs =>
     have hc := hm.owned_canon _ (.ext k hk)
     unfold HostSpan.canonicalLa48 la48UserLimit at hc
     dsimp only at hc
     obtain ⟨h1, h2⟩ := hin
-    have hv : (L.ext k).vmAddr.toNat = (m.extRegions[k]!).vaddr.toNat := by rw [(hm.ext_rel k hk).vaddr_eq]; rfl
     rw [hh, add_toNat (by omega)]; omega
 
 /-- The guest's slot stores `x`, and the host has a place `A` for it. -/
@@ -383,7 +382,7 @@ theorem win_store8 (hg : ir.cfg.enableStackFrameGaps = false) (L : Live ir plan 
   obtain ⟨m', hst⟩ : ∃ m', st.vm.mem.storeWithCfg ir.cfg .b8 (st.vm.getReg g.baseReg + sextInt64 off.toInt) (st.vm.getReg x) = some m' := by
     cases to with
     | flat _ _ _ _ _ hs => exact ⟨_, hs _ _ hg⟩
-    | ext _ _ _ _ _ _ _ hs => exact ⟨_, hs _ _ hg⟩
+    | ext _ _ _ _ _ hs => exact ⟨_, hs _ _ hg⟩
   exact ⟨arena, o, I, F, HL, hL, hM, _, m', to, hst, X64OpSimMem.guest_fastWinStoreReg hcu hpc L.cold hop hg V hst⟩
 
 theorem frame_store8 (hg : ir.cfg.enableStackFrameGaps = false) (L : Live ir plan env base sp ra fb st m j s) (P : FramePos ir.cfg.stackFrameSize st) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)

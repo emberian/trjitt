@@ -50,7 +50,7 @@ theorem Spare.mono {l l' : List (BitVec 5)} {s t : ArmState} (h : Spare l s t) (
 
 theorem key_load {rd b : BitVec 5} {off v : UInt64} {load : UInt32} {miss k : Nat} (C : LAt base img T n i (keyLoadL rd b off load miss)) (hrd : rd ≠ 31#5)
     (hb : b ≠ 31#5 ∧ b ≠ 13#5 ∧ b ≠ 15#5) (hmiss : miss < 2 ^ 18) (at' : AtWord base img i s) (err : r .ERR s = .None) (align : CheckSPAlignment s)
-    (help : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HelperAt false base (T load) s (loadHelperWords ver)) (hm : GuestMapped ver env HL m s) (hwf : EnvWf env) (hL : HL.Fixed m) (hx : r (.GPR xCtx) s = env.ctx)
+    (help : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HelperAt false base (T load) s (loadHelperWords ver)) (hm : GuestMapped ver env HL m s) (hwf : EnvWf env) (hx : r (.GPR xCtx) s = env.ctx)
     (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧ (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len)
     (hk : (evalUbfx64 (UInt64.ofBitVec (r (.GPR 17#5) s)) 3 3).toBitVec = BitVec.ofNat 64 k) (hv : r (.GPR b) s = v.toBitVec) :
     match m.load .b8 (v + off + UInt64.ofNat (8 * k)) with
@@ -76,7 +76,7 @@ theorem key_load {rd b : BitVec 5} {off v : UInt64} {load : UInt32} {miss k : Na
   have F := cbz_fix c9 hmiss
   have run := slowLoad (s := u) (L := HL) (m := m) base _ (T load) _ .b8 rd hrd hu.at'.2 hu.err (CheckSPAlignment_of_r_sp_eq (keep _ (by decide) (by decide)) align)
     (c5 u hl) (c6 u hl) (c7.word u hl) (c8 u hl) (F.word u hl) (c10 u hl) ⟨c7.lo, c7.hi⟩ ⟨F.lo, F.hi⟩ (help u hl)
-    (hm.frame (fun _ _ a _ _ => congrFun mem a) (fun _ _ => congrFun mem _)) hwf hL ((keep _ (by decide) (by decide)).trans hx) (by rw [keep _ (by decide) (by decide)]; exact room) _ e13
+    (hm.frame (fun _ _ a _ _ => congrFun mem a) (fun _ _ => congrFun mem _)) hwf ((keep _ (by decide) (by decide)).trans hx) (by rw [keep _ (by decide) (by decide)]; exact room) _ e13
   have back : ∀ {t : ArmState} {l : List (BitVec 5)} {o : Option (BitVec 5)}, Kept u t o → (∀ rn, rn ∉ l → rn ≠ 13#5 ∧ rn ≠ 14#5 ∧ rn ≠ 15#5 ∧ some rn ≠ o) → Spare l s t := fun {t l o} K h =>
     ⟨K.err, fun rn hn => (K.gpr rn (h rn hn).1 (h rn hn).2.1 (h rn hn).2.2.1 (h rn hn).2.2.2).trans (keep rn (h rn hn).1 (h rn hn).2.2.1),
       fun a ha hh => (K.mem a (by rw [keep _ (by decide) (by decide)]; exact ha) (by rw [keep _ (by decide) (by decide)]; exact hh)).trans (congrFun mem a)⟩

@@ -19,7 +19,6 @@ open Trjitt.Backend Trjitt.Backend.Arm64IsaLemmas Trjitt.Backend.Arm64ProofBase 
 open Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64Cold Trjitt.Backend.BitVecBridges
 open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.IndexedWinGuard
 open Trjitt.Backend.X64HostOracle (HostLayout span)
-open Trjitt.Backend.X64StoreFaultGuest (owns_span)
 open Trjitt.Backend.X64OpSimMem (WinPtr)
 open Trjitt.SvmSyscalls Trjitt.Backend.MemSyscalls
 
@@ -79,19 +78,13 @@ theorem refuse_now {z' : Sy} {u : ArmState} (o : At base 430 z' u) (hs : Same [1
 
 /-- A slice that is found does not wrap. -/
 theorem win_fits {m : GuestMem} {va : Nat} {wr : Bool} {p : BitVec 64} (w : WinPtr L m va n wr p) (hm : GuestMapped ver env L m t) : p.toNat + n ≤ 2 ^ 64 := by
-  cases w with
-  | flat rid lo hi hwr he =>
-    have h := hm.owned_canon _ (.flat rid)
-    unfold HostSpan.canonicalLa48 la48UserLimit at h
-    dsimp only at h
-    rw [he, show ZellicX86.Addr.add (L.flatPtr rid) (va - (getRegion m rid).vaddr.toNat) = L.flatPtr rid + BitVec.ofNat 64 (va - (getRegion m rid).vaddr.toNat) from rfl, add_toNat (by omega)]
-    omega
-  | ext i hi lo hb hwr he =>
-    have h := hm.owned_canon _ (.ext i hi)
-    unfold HostSpan.canonicalLa48 la48UserLimit at h
-    dsimp only at h
-    rw [he, show ZellicX86.Addr.add (L.ext i).hostPtr (va - (L.ext i).vmAddr.toNat) = (L.ext i).hostPtr + BitVec.ofNat 64 (va - (L.ext i).vmAddr.toNat) from rfl, add_toNat (by omega)]
-    omega
+  obtain ⟨o, hv, hne, lo, hi, -, he⟩ := w.region hm.ext_ok
+  have h := hm.owned_canon _ (X64HostOracle.owns_of_valid hv)
+  rw [X64HostOracle.span_of_ne hne] at h
+  unfold HostSpan.canonicalLa48 la48UserLimit at h
+  dsimp only at h
+  rw [he, show ZellicX86.Addr.add (L.base o) (va - (X64HostOracle.regionOf m o).vaddr.toNat) = L.base o + BitVec.ofNat 64 (va - (X64HostOracle.regionOf m o).vaddr.toNat) from rfl, add_toNat (by omega)]
+  omega
 
 theorem Entry.n4 (E : Entry ver env L c vm F n z t) : (z.G 4#5).toNat = n := by rw [E.r3]; exact E.n3
 theorem Entry.g4 (E : Entry ver env L c vm F n z t) : z.G 4#5 = BitVec.ofNat 64 n := by rw [← E.n4, BitVec.ofNat_toNat, BitVec.setWidth_eq]

@@ -4,31 +4,21 @@ import Trjitt.Backend.X64StoreFaultGuest
 # Guest stores from the region layout alone
 
 Which region decides a guest store depends only on where the guest's regions lie, not on the host.
-`GuestRegions` is that layout; both backends' memory mappings imply it.
+`Regions` is that layout; both backends' memory mappings imply it.
 -/
 
 namespace Trjitt.Backend.GuestStore
 
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim Trjitt.Ir
-open Trjitt.Backend.X64HostOracle (flatBase guestDisjoint GuestExtStoreOk)
+open Trjitt.Backend.X64HostOracle (flatBase guestDisjoint GuestExtStoreOk Regions)
 open Trjitt.Backend.X64StoreFaultGuest (Within offsetOf_eq_some_iff offsetOf_eq_none_iff offsetOf_of_within
   flatTag flatBase_toNat storeWithCfg_eq_store findExtRegionIdxGo_none findExtRegionIdx_none_of_not_within)
-
-/-- Where the guest's regions lie. -/
-structure GuestRegions (m : GuestMem) : Prop where
-  flat_vaddr    : ∀ rid, rid ≠ .rodata → (getRegion m rid).vaddr = flatBase rid
-  flat_size     : ∀ rid, rid ≠ .rodata → (getRegion m rid).data.size ≤ 2 ^ 32
-  ext_sorted    : ∀ i j, i < j → j < m.extRegions.size →
-                    (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size ≤
-                      (m.extRegions[j]!).vaddr.toNat
-  ext_flat_disj : ∀ i, i < m.extRegions.size → ∀ rid,
-                    guestDisjoint (m.extRegions[i]!) (getRegion m rid)
 
 variable {m : GuestMem} {cfg : AgaveConfig}
 
 /-- For a flat region with a store view, containment is the native test: the tag matches and
     the low 32 bits of the address fit. -/
-theorem flat_within_iff (hm : GuestRegions m) {rid : MemRegionId}
+theorem flat_within_iff (hm : Regions m) {rid : MemRegionId}
     (hrid : rid ≠ .rodata) {addr : UInt64} {len : Nat} (hlen : 1 ≤ len) :
     Within (getRegion m rid) addr len ↔
       addr.toNat / 2 ^ 32 = flatTag rid ∧
@@ -47,7 +37,7 @@ theorem flat_within_iff (hm : GuestRegions m) {rid : MemRegionId}
     constructor <;> omega
 
 /-- Two distinct flat regions with a store view never contain the same access. -/
-theorem flat_within_unique (hm : GuestRegions m) {rid rid' : MemRegionId}
+theorem flat_within_unique (hm : Regions m) {rid rid' : MemRegionId}
     (hrid : rid ≠ .rodata) (hrid' : rid' ≠ .rodata) (hne : rid ≠ rid') {addr : UInt64}
     {len : Nat} (hlen : 1 ≤ len) (h : Within (getRegion m rid) addr len) :
     ¬ Within (getRegion m rid') addr len := by
@@ -58,7 +48,7 @@ theorem flat_within_unique (hm : GuestRegions m) {rid rid' : MemRegionId}
   cases rid <;> cases rid' <;> simp_all [flatTag]
 
 /-- An access inside an ext region is inside no flat region, `rodata` included. -/
-theorem ext_within_not_flat (hm : GuestRegions m) {i : Nat}
+theorem ext_within_not_flat (hm : Regions m) {i : Nat}
     (hi : i < m.extRegions.size) {addr : UInt64} {len : Nat} (hlen : 1 ≤ len)
     (h : Within (m.extRegions[i]!) addr len) (rid : MemRegionId) :
     ¬ Within (getRegion m rid) addr len := by
@@ -70,7 +60,7 @@ theorem ext_within_not_flat (hm : GuestRegions m) {i : Nat}
   omega
 
 /-- At most one ext region contains an access. -/
-theorem ext_within_unique (hm : GuestRegions m) {i j : Nat}
+theorem ext_within_unique (hm : Regions m) {i j : Nat}
     (hi : i < m.extRegions.size) (hj : j < m.extRegions.size) {addr : UInt64} {len : Nat}
     (hlen : 1 ≤ len) (h : Within (m.extRegions[i]!) addr len)
     (h' : Within (m.extRegions[j]!) addr len) : i = j := by
@@ -82,7 +72,7 @@ theorem ext_within_unique (hm : GuestRegions m) {i j : Nat}
   · have := hm.ext_sorted j i hgt hi; omega
 
 /-- The linear scan of the guest semantics finds the region that contains the access. -/
-theorem findExtRegionIdx_of_within (hm : GuestRegions m) {i : Nat}
+theorem findExtRegionIdx_of_within (hm : Regions m) {i : Nat}
     (hi : i < m.extRegions.size) {addr len : UInt64} (hlen : 1 ≤ len.toNat)
     (h : Within (m.extRegions[i]!) addr len.toNat) :
     findExtRegionIdx m.extRegions addr len =
@@ -99,7 +89,7 @@ theorem findExtRegionIdx_of_within (hm : GuestRegions m) {i : Nat}
     subst heq; subst hoff; rfl
 
 /-- A store inside a flat region with a store view is decided by that region alone. -/
-theorem store_flat (hm : GuestRegions m)
+theorem store_flat (hm : Regions m)
     (hcfg : cfg.enableStackFrameGaps = false) {rid : MemRegionId} (hrid : rid ≠ .rodata)
     {w : MemWidth} {addr : UInt64} (v : UInt64)
     (hin : Within (getRegion m rid) addr w.bytes.toNat) :
@@ -132,7 +122,7 @@ theorem store_flat (hm : GuestRegions m)
     rfl
 
 /-- A store inside an ext region is decided by that region alone. -/
-theorem store_ext (hm : GuestRegions m)
+theorem store_ext (hm : Regions m)
     (hcfg : cfg.enableStackFrameGaps = false) {i : Nat} (hi : i < m.extRegions.size)
     {w : MemWidth} {addr : UInt64} (v : UInt64)
     (hin : Within (m.extRegions[i]!) addr w.bytes.toNat) :
@@ -161,7 +151,7 @@ theorem store_ext (hm : GuestRegions m)
 
 /-- A store fails when every flat region with a store view that contains it is read-only and
     no ext region contains it. -/
-theorem store_none (hm : GuestRegions m)
+theorem store_none (hm : Regions m)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} (v : UInt64)
     (hflat : ∀ rid, rid ≠ .rodata → Within (getRegion m rid) addr w.bytes.toNat →
       (getRegion m rid).writable = false)
@@ -186,7 +176,7 @@ theorem store_none (hm : GuestRegions m)
 
 /-- A guest store succeeds exactly when a writable flat region or a writable ext region
     contains it. -/
-theorem store_isSome_iff (hm : GuestRegions m)
+theorem store_isSome_iff (hm : Regions m)
     (hcfg : cfg.enableStackFrameGaps = false) (w : MemWidth) (addr v : UInt64) :
     (m.storeWithCfg cfg w addr v).isSome = true ↔
       ((∃ rid, rid ≠ .rodata ∧ (getRegion m rid).writable = true ∧

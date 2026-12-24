@@ -1655,7 +1655,7 @@ theorem store_to_ext {prof : Profile} {ver : Version} {env : HostEnv} {L : HostL
 theorem extFrame_of_entry {prof : Profile} {ver : Version} {env : HostEnv} {L : HostLayout}
     {m : GuestMem} {s : State} {lo width : Nat}
     (hE : Entry prof.feat env s (lo + 40) width) (hm : GuestMapped ver prof.feat env L m s) :
-    ExtFrame prof.feat ⟨s, StackBelow env (lo + 40), env.stack⟩ env.ctx lo m.extRegions.size
+    ExtFrame prof.feat ⟨s, StackBelow env (lo + 40), env.stack⟩ env.ctx lo L.count
       L.extPtr L.ext := by
   have henv := hE.env
   have htop := hE.top
@@ -1675,26 +1675,15 @@ theorem extFrame_of_entry {prof : Profile} {ver : Version} {env : HostEnv} {L : 
       tabCanon := hm.owned_canon _ .table
       tabR := hm.owned_read _ .table
       tabK := fun off k hk =>
-        stackBelow_other henv (sp := ⟨L.extPtr, 32 * m.extRegions.size⟩)
+        stackBelow_other henv (sp := ⟨L.extPtr, 32 * L.count⟩)
           (hm.owned_canon _ .table) (hm.owned_sep _ .table).2.1 (by omega) hk
       entries := hm.ext_at
       tab_ne := hm.ext_ptr_ne }
 
-theorem ext_vm {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m : GuestMem}
-    {s : State} (hm : GuestMapped ver feat env L m s) {i : Nat} (hi : i < m.extRegions.size) :
-    (L.ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := by
-  rw [(hm.ext_rel i hi).vaddr_eq]; rfl
-
 /-- The table's `vm_addr`s ascend. -/
 theorem ext_mono {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m : GuestMem}
     {s : State} (hm : GuestMapped ver feat env L m s) :
-    ∀ i j, i ≤ j → j < m.extRegions.size → (L.ext i).vmAddr.toNat ≤ (L.ext j).vmAddr.toNat := by
-  intro i j hij hj
-  rcases Nat.eq_or_lt_of_le hij with rfl | hlt
-  · exact Nat.le_refl _
-  · rw [ext_vm hm (by omega), ext_vm hm hj]
-    have := hm.ext_sorted i j hlt hj
-    omega
+    ∀ i j, i ≤ j → j < L.count → (L.ext i).vmAddr.toNat ≤ (L.ext j).vmAddr.toNat := hm.ext_ok.mono
 
 /-- The helper's extended-region exit, entered from the prologue's register file, is the
     helper's exit. -/
@@ -1724,12 +1713,6 @@ section Located
 variable {prof : Profile} {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem}
   {s : State} {off lo width : Nat} {vaddr : UInt64}
 
-/-- Entry `i` is the table entry the search stops at: its `vm_addr` is at most the address and
-    every later entry's is above it. -/
-def Candidate (L : HostLayout) (m : GuestMem) (vaddr : UInt64) (i : Nat) : Prop :=
-  i < m.extRegions.size ∧ (L.ext i).vmAddr.toNat ≤ vaddr.toNat ∧
-  ∀ j, i < j → j < m.extRegions.size → vaddr.toNat < (L.ext j).vmAddr.toNat
-
 /-- From the entry to the bounds test on the candidate entry `i`: `r11` points at the entry
     and `r12` is the offset of the address in it. -/
 theorem store_to_located {i : Nat}
@@ -1740,7 +1723,7 @@ theorem store_to_located {i : Nat}
     (hm : GuestMapped ver prof.feat env L m s)
     (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
     (hflat : FlatMiss m vaddr width)
-    (hcand : Candidate L m vaddr i) :
+    (hcand : Candidate L vaddr i) :
     ExecReach prof s (fun s' => ∃ r10v r14v mem' cf' zf',
       Run ⟨s, StackBelow env (lo + 40), env.stack⟩ s'
         ⟨Addr.add (Addr.add env.code.base off) 359,
@@ -1765,7 +1748,7 @@ theorem store_to_located {i : Nat}
   refine ExecReach.trans (ext_enter F C.ext h1) ?_
   rintro s2 (⟨hn0, _⟩ | ⟨hn0, r14v, m2, c2, z2, h2⟩)
   · omega
-  · refine ExecReach.trans (ext_loop F C.ext (ext_mono hm) m.extRegions.size 0 m.extRegions.size
+  · refine ExecReach.trans (ext_loop F C.ext (ext_mono hm) L.count 0 L.count
       (by omega) (Nat.zero_le _) (Nat.le_refl _) (fun j hj => absurd hj (Nat.not_lt_zero _))
       (fun j hj hjn => absurd hjn (by omega)) s2 _ _ m2 _ _ h2) ?_
     rintro s3 ⟨c, r10v, r12v, r14v', cf3, zf3, hcn, hbelow, habv, h3⟩
@@ -1789,31 +1772,6 @@ theorem store_to_located {i : Nat}
     rw [hG] at h4
     exact ⟨_, _, _, _, _, h4⟩
 
-/-- A table entry that takes the store directly makes every flat region miss, and is the
-    candidate the search stops at. -/
-theorem storeHit_facts {i : Nat} (hm : GuestMapped ver prof.feat env L m s) (hw1 : 1 ≤ width)
-    (hw2 : width < 2 ^ 32) (hi : i < m.extRegions.size)
-    (hlo : (L.ext i).vmAddr.toNat ≤ vaddr.toNat)
-    (hbd : vaddr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat) :
-    vaddr.toNat + (width - 1) < 2 ^ 64 ∧ FlatMiss m vaddr width ∧ Candidate L m vaddr i := by
-  have hvm := ext_vm hm hi
-  have hlen := (hm.ext_rel i hi).len_le
-  have hnw := hm.ext_nowrap i hi
-  refine ⟨by omega, ?_, hi, hlo, ?_⟩
-  · intro rid hrid hw
-    cases hoff : (getRegion m rid).offsetOf vaddr (UInt64.ofNat width) with
-    | none => rfl
-    | some o =>
-      obtain ⟨h1, h2, h3⟩ := offsetOf_some hoff
-      rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)] at h3
-      have hd := hm.ext_flat_disj i hi rid
-      unfold guestDisjoint at hd
-      omega
-  · intro j hij hj
-    rw [ext_vm hm hj]
-    have := hm.ext_sorted i j hij hj
-    omega
-
 /-- Item 4. A store whose bytes lie inside a table entry that is writable and not
     copy-on-write returns `host_ptr + (vaddr - vm_addr)`. -/
 theorem ext_hit (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
@@ -1823,9 +1781,10 @@ theorem ext_hit (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout
     (hrax : s.cpu.gpr.get rax = vaddr.toBitVec)
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hlt : i < m.extRegions.size)
+    (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
+    (hflat : FlatMiss m vaddr width)
+    (hcand : Candidate L vaddr i)
     (hfl : (L.ext i).flags &&& 3 = 1)
-    (hlo : (L.ext i).vmAddr.toNat ≤ vaddr.toNat)
     (hbd : vaddr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat) :
     ExecReach prof s
       (Exit env hi s ((L.ext i).hostPtr + (vaddr.toBitVec - (L.ext i).vmAddr))) := by
@@ -1834,7 +1793,8 @@ theorem ext_hit (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout
   have htop := hE.top
   have C := hC.imp (codeK_of_insnAt (hi := lo + 40) henv (by omega))
   have F := extFrame_of_entry hE hm
-  obtain ⟨hnowrap, hflat, hcand⟩ := storeHit_facts (s := s) hm hE.wpos hE.wlt hlt hlo hbd
+  have hlt := hcand.lt
+  have hlo := hcand.le
   have hrcx : ((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get rcx =
       BitVec.ofNat 64 width := hE.rcx
   refine ExecReach.trans (store_to_located hE hrip hrax hC hm hnowrap hflat hcand) ?_
@@ -1860,7 +1820,7 @@ theorem ext_fail_readonly (prof : Profile) (ver : Version) (env : HostEnv) (L : 
     (hm : GuestMapped ver prof.feat env L m s)
     (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
     (hflat : FlatMiss m vaddr width)
-    (hcand : Candidate L m vaddr i)
+    (hcand : Candidate L vaddr i)
     (hbd : vaddr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat)
     (hfl1 : (L.ext i).flags &&& 3 ≠ 1) (hfl2 : (L.ext i).flags &&& 3 ≠ 2) :
     ExecReach prof s (Exit env hi s 0) := by
@@ -1873,15 +1833,15 @@ theorem ext_fail_readonly (prof : Profile) (ver : Version) (env : HostEnv) (L : 
       BitVec.ofNat 64 width := hE.rcx
   refine ExecReach.trans (store_to_located hE hrip hrax hC hm hnowrap hflat hcand) ?_
   rintro s1 ⟨r10v, r14v, m1, c1, z1, h1⟩
-  refine ExecReach.trans (ext_bounds F C.ext hcand.1 h1) ?_
+  refine ExecReach.trans (ext_bounds F C.ext hcand.lt h1) ?_
   rintro s2 ⟨c2, z2, hin, _⟩
   have hb : (((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get
         rcx).toNat ≤ (L.ext i).len.toNat ∧
       (vaddr.toBitVec - (L.ext i).vmAddr).toNat ≤ ((L.ext i).len -
         ((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get rcx).toNat := by
     rw [hrcx]
-    exact (ext_inbounds_iff hE.wlt hcand.2.1).mpr hbd
-  exact (ext_perm_fail F C.ext hcand.1 hfl1 hfl2 (hin hb)).mono fun s' hs => exit_of_extExit hs
+    exact (ext_inbounds_iff hE.wlt hcand.le).mpr hbd
+  exact (ext_perm_fail F C.ext hcand.lt hfl1 hfl2 (hin hb)).mono fun s' hs => exit_of_extExit hs
 
 /-- Item 5 (out of bounds). The bytes do not fit in the candidate entry and it is neither
     copy-on-write nor growable (`flags & 6 = 0`): the helper returns `0`. -/
@@ -1894,7 +1854,7 @@ theorem ext_fail_oob (prof : Profile) (ver : Version) (env : HostEnv) (L : HostL
     (hm : GuestMapped ver prof.feat env L m s)
     (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
     (hflat : FlatMiss m vaddr width)
-    (hcand : Candidate L m vaddr i)
+    (hcand : Candidate L vaddr i)
     (hbd : ¬ vaddr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat)
     (hfl : (L.ext i).flags &&& 6 = 0) :
     ExecReach prof s (Exit env hi s 0) := by
@@ -1907,15 +1867,15 @@ theorem ext_fail_oob (prof : Profile) (ver : Version) (env : HostEnv) (L : HostL
       BitVec.ofNat 64 width := hE.rcx
   refine ExecReach.trans (store_to_located hE hrip hrax hC hm hnowrap hflat hcand) ?_
   rintro s1 ⟨r10v, r14v, m1, c1, z1, h1⟩
-  refine ExecReach.trans (ext_bounds F C.ext hcand.1 h1) ?_
+  refine ExecReach.trans (ext_bounds F C.ext hcand.lt h1) ?_
   rintro s2 ⟨c2, z2, _, hout⟩
   have hb : ¬ ((((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get
         rcx).toNat ≤ (L.ext i).len.toNat ∧
       (vaddr.toBitVec - (L.ext i).vmAddr).toNat ≤ ((L.ext i).len -
         ((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get rcx).toNat) := by
     rw [hrcx]
-    exact fun h => hbd ((ext_inbounds_iff hE.wlt hcand.2.1).mp h)
-  exact (ext_grow_fail F C.ext hcand.1 hfl (hout hb)).mono fun s' hs => exit_of_extExit hs
+    exact fun h => hbd ((ext_inbounds_iff hE.wlt hcand.le).mp h)
+  exact (ext_grow_fail F C.ext hcand.lt hfl (hout hb)).mono fun s' hs => exit_of_extExit hs
 
 /-- Item 5 (unmapped). No table entry starts at or below the address: the helper returns
     `0`. -/
@@ -1928,7 +1888,7 @@ theorem ext_fail_none (prof : Profile) (ver : Version) (env : HostEnv) (L : Host
     (hm : GuestMapped ver prof.feat env L m s)
     (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
     (hflat : FlatMiss m vaddr width)
-    (hnone : ∀ j, j < m.extRegions.size → vaddr.toNat < (L.ext j).vmAddr.toNat) :
+    (hnone : ∀ j, j < L.count → vaddr.toNat < (L.ext j).vmAddr.toNat) :
     ExecReach prof s (Exit env hi s 0) := by
   obtain ⟨lo, rfl⟩ : ∃ lo, hi = lo + 40 := ⟨hi - 40, by have := hE.room; omega⟩
   have henv := hE.env
@@ -1945,7 +1905,7 @@ theorem ext_fail_none (prof : Profile) (ver : Version) (env : HostEnv) (L : Host
   refine ExecReach.trans (ext_enter F C.ext h1) ?_
   rintro s2 (⟨_, hx⟩ | ⟨hn0, r14v, m2, c2, z2, h2⟩)
   · exact ExecReach.refl (exit_of_extExit hx)
-  · refine ExecReach.trans (ext_loop F C.ext (ext_mono hm) m.extRegions.size 0 m.extRegions.size
+  · refine ExecReach.trans (ext_loop F C.ext (ext_mono hm) L.count 0 L.count
       (by omega) (Nat.zero_le _) (Nat.le_refl _) (fun j hj => absurd hj (Nat.not_lt_zero _))
       (fun j hj hjn => absurd hjn (by omega)) s2 _ _ m2 _ _ h2) ?_
     rintro s3 ⟨c, r10v, r12v, r14v', cf3, zf3, hcn, hbelow, habv, h3⟩
@@ -1999,17 +1959,31 @@ theorem storeCode_of_helperAt {feat : Features} {s : State} {env : HostEnv} {buf
 /-! ## 9. The guest store -/
 
 /-- The host pointer `p` stands for the `span` guest bytes at `va`: they lie in one flat region,
-    or in the host bytes of one ext-region entry, and `p` is where the first of them is. With
+    or in one entry of the ext-region table, and `p` is where the first of them is. With
     `wr`, the region is writable and, for an entry, no copy-on-write is pending. -/
 inductive _root_.Trjitt.Backend.X64OpSimMem.WinPtr (HL : HostLayout) (m : GuestMem) (va span : Nat) (wr : Bool) (p : Addr) : Prop
   | flat (rid : MemRegionId) (lo : (getRegion m rid).vaddr.toNat ≤ va)
       (hi : va - (getRegion m rid).vaddr.toNat + span ≤ (getRegion m rid).data.size)
       (hwr : wr = true → (getRegion m rid).writable = true)
       (hp : p = Addr.add (HL.flatPtr rid) (va - (getRegion m rid).vaddr.toNat))
-  | ext (i : Nat) (hi : i < m.extRegions.size) (lo : (HL.ext i).vmAddr.toNat ≤ va)
+  | ext (i : Nat) (hi : i < HL.count) (lo : (HL.ext i).vmAddr.toNat ≤ va)
       (hb : va - (HL.ext i).vmAddr.toNat + span ≤ (HL.ext i).len.toNat)
       (hwr : wr = true → (HL.ext i).flags &&& 3 = 1)
       (hp : p = Addr.add (HL.ext i).hostPtr (va - (HL.ext i).vmAddr.toNat))
+
+/-- A window lies in one region, and its pointer is where the region has these bytes. -/
+theorem _root_.Trjitt.Backend.X64OpSimMem.WinPtr.region {HL : HostLayout} {m : GuestMem}
+    {va n : Nat} {wr : Bool} {p : Addr} (h : X64OpSimMem.WinPtr HL m va n wr p) (T : TableOk HL m) :
+    ∃ o : Owner, o.Valid m ∧ o ≠ .table ∧ (regionOf m o).vaddr.toNat ≤ va ∧ va - (regionOf m o).vaddr.toNat + n ≤ (regionOf m o).data.size ∧
+      (wr = true → (regionOf m o).writable = true) ∧ p = Addr.add (HL.base o) (va - (regionOf m o).vaddr.toNat) := by
+  cases h with
+  | flat rid lo hi hwr hp => exact ⟨.flat rid, trivial, by simp, lo, hi, hwr, hp⟩
+  | ext i hi lo hb hwr hp =>
+    have hh := T.home i hi
+    have q := T.piece i hi
+    have q1 := q.lo
+    have q2 := q.hi
+    exact ⟨HL.home i, hh.1, hh.2.1, by omega, by omega, fun h => q.writable_iff.mpr (.inl (hwr h)), hp.trans (q.at_ lo)⟩
 
 /-- What the helper's result `res` means for the guest store of the `w` low bytes of `v` at
     `addr`, in the state `s'` the helper returns in. The same guest memory is still mapped. If
@@ -2038,7 +2012,7 @@ structure Translated (ver : Version) (feat : Features) (cfg : AgaveConfig) (env 
     and is copy-on-write or growable. -/
 def NeedsHost (L : HostLayout) (m : GuestMem) (addr : UInt64) (width : Nat) : Prop :=
   addr.toNat + (width - 1) < 2 ^ 64 ∧ FlatMiss m addr width ∧
-  ∃ c, Candidate L m addr c ∧
+  ∃ c, Candidate L addr c ∧
     ((addr.toNat - (L.ext c).vmAddr.toNat + width ≤ (L.ext c).len.toNat ∧
         (L.ext c).flags &&& 3 = 2) ∨
      (¬ addr.toNat - (L.ext c).vmAddr.toNat + width ≤ (L.ext c).len.toNat ∧
@@ -2156,29 +2130,28 @@ theorem translated_flat {rid : MemRegionId} (hE : Entry prof.feat env s hi width
     intro s'' hmem hpk
     exact X64StoreFaultGuest.guestMapped_store_flat hm' henv' hrid v hb hmem hpk
 
-theorem translated_ext {c : Nat} (hE : Entry prof.feat env s hi width)
-    (hm : GuestMapped ver prof.feat env L m s) (hcfg : cfg.enableStackFrameGaps = false)
-    (hc : X64StoreFaultGuest.Candidate L m addr c)
+/-- A store through any entry that holds the bytes and takes stores directly. -/
+theorem translated_entry {c : Nat} (hm : GuestMapped ver prof.feat env L m s) (hm' : GuestMapped ver prof.feat env L m s')
+    (henv' : EnvOk prof.feat env s') (hcfg : cfg.enableStackFrameGaps = false)
+    (hc : c < L.count) (hle : (L.ext c).vmAddr.toNat ≤ addr.toNat)
     (hbd : addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat ≤ (L.ext c).len.toNat)
-    (hfl : (L.ext c).flags &&& 3 = 1)
-    (hx : Exit env hi s ((L.ext c).hostPtr + (addr.toBitVec - (L.ext c).vmAddr)) s') :
+    (hfl : (L.ext c).flags &&& 3 = 1) :
     Translated ver prof.feat cfg env L m w addr v
       ((L.ext c).hostPtr + (addr.toBitVec - (L.ext c).vmAddr)) s' := by
-  have henv' := exit_envOk hE hx
-  have hm' := exit_mapped hE hm hx
-  have hguest := X64StoreFaultGuest.candidate_writable hm hcfg hc v hbd (Or.inl hfl)
+  have hguest := X64StoreFaultGuest.entry_writable hm hcfg hc hle v hbd (Or.inl hfl)
   have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
-  have hcan := hm.owned_canon _ (.ext c hc.lt)
-  have hnn := hm.owned_nonnull _ (.ext c hc.lt) (by show (L.ext c).len.toNat ≠ 0; omega)
-  rw [toBitVec_sub_eq hc.le]
-  refine ⟨henv', hm', fun h => ?_, fun m' h => ?_, fun _ => .ext c hc.lt hc.le hbd (fun _ => hfl) rfl⟩
+  obtain ⟨how, hat, hfit⟩ := hm.ext_ok.owned hc hle hbd
+  have hcan := hm.owned_canon _ how
+  have hnn := hm.owned_nonnull _ how (by omega)
+  rw [toBitVec_sub_eq hle]
+  refine ⟨henv', hm', fun h => ?_, fun m' h => ?_, fun _ => .ext c hc hle hbd (fun _ => hfl) rfl⟩
   · rw [hguest] at h; cases h
   · rw [hguest] at h
     obtain rfl := Option.some.inj h
-    refine ⟨span_add_ne_zero hcan hnn (by show _ ≤ (L.ext c).len.toNat; omega),
-      subspan_perm ((hm'.ext_rel c hc.lt).write hfl) hbd, ⟨_, _, .ext c hc.lt, rfl, hbd⟩, ?_⟩
+    refine ⟨fun e => span_add_ne_zero hcan hnn (o := addr.toNat - (regionOf m (L.home c)).vaddr.toNat) (by omega) (hat.symm.trans e),
+      subspan_perm (hm'.ext_write c hc hfl) hbd, ⟨_, _, how, hat, hfit⟩, ?_⟩
     intro s'' hmem hpk
-    exact X64StoreFaultGuest.guestMapped_store_ext hm' henv' hc.lt v hbd hmem hpk
+    exact X64StoreFaultGuest.guestMapped_store_home hm' henv' hc v hle hbd hmem hpk
 
 end Compose
 
@@ -2229,10 +2202,9 @@ theorem store_translate (prof : Profile) (ver : Version) (cfg : AgaveConfig) (en
     rw [hwr] at this
     cases this
   have hbs := X64StoreFaultGuest.bsRun_search (key := fun i => (L.ext i).vmAddr.toNat)
-    (x := addr.toNat) (n := m.extRegions.size)
-    (fun i j hij hj => X64StoreFaultGuest.ext_key_mono hm hij hj)
-  obtain ⟨lo, hlo_le, hcount⟩ : ∃ lo, lo ≤ m.extRegions.size ∧
-      ∀ i, i < m.extRegions.size → ((L.ext i).vmAddr.toNat ≤ addr.toNat ↔ i < lo) :=
+    (x := addr.toNat) (n := L.count) (ext_mono hm)
+  obtain ⟨lo, hlo_le, hcount⟩ : ∃ lo, lo ≤ L.count ∧
+      ∀ i, i < L.count → ((L.ext i).vmAddr.toNat ≤ addr.toNat ↔ i < lo) :=
     ⟨_, hbs.2.1, hbs.2.2⟩
   by_cases hlo0 : lo = 0
   · subst hlo0
@@ -2242,29 +2214,28 @@ theorem store_translate (prof : Profile) (ver : Version) (cfg : AgaveConfig) (en
     intro s' hx
     exact ⟨0, hx, translated_none hE hm hx
       (X64StoreFaultGuest.no_candidate_none hm hcfg v hflatG hnone)⟩
-  obtain ⟨c, hcG⟩ : ∃ c, X64StoreFaultGuest.Candidate L m addr c :=
+  obtain ⟨c, hc⟩ : ∃ c, Candidate L addr c :=
     ⟨_, X64StoreFaultGuest.candidate_of_count hlo_le hcount (by omega)⟩
-  have hc : Candidate L m addr c := ⟨hcG.lt, hcG.le, hcG.last⟩
   by_cases hbd : addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat ≤ (L.ext c).len.toNat
   · by_cases h1 : (L.ext c).flags &&& 3 = 1
-    · refine (ext_hit prof ver env L m s off hi _ addr c hE hrip hrax hC hm hcG.lt h1 hcG.le
+    · refine (ext_hit prof ver env L m s off hi _ addr c hE hrip hrax hC hm hnowrap hflat hc h1
         hbd).mono ?_
       intro s' hx
-      exact ⟨_, hx, translated_ext hE hm hcfg hcG hbd h1 hx⟩
+      exact ⟨_, hx, translated_entry hm (exit_mapped hE hm hx) (exit_envOk hE hx) hcfg hc.lt hc.le hbd h1⟩
     · have h2 : (L.ext c).flags &&& 3 ≠ 2 := fun h2 =>
         hquiet ⟨hnowrap, hflat, c, hc, Or.inl ⟨hbd, h2⟩⟩
       refine (ext_fail_readonly prof ver env L m s off hi _ addr c hE hrip hrax hC hm hnowrap
         hflat hc hbd h1 h2).mono ?_
       intro s' hx
       exact ⟨0, hx, translated_none hE hm hx
-        (X64StoreFaultGuest.candidate_readonly hm hcfg hcG v hbd h1 h2)⟩
+        (X64StoreFaultGuest.candidate_readonly hm hcfg hc v hbd h1 h2)⟩
   · have h6 : (L.ext c).flags &&& 6 = 0 := Classical.byContradiction fun h6 =>
       hquiet ⟨hnowrap, hflat, c, hc, Or.inr ⟨hbd, h6⟩⟩
     refine (ext_fail_oob prof ver env L m s off hi _ addr c hE hrip hrax hC hm hnowrap hflat hc
       hbd h6).mono ?_
     intro s' hx
     exact ⟨0, hx, translated_none hE hm hx
-      (X64StoreFaultGuest.candidate_oob_fixed hm hcfg hcG v hflatG (by omega) h6)⟩
+      (X64StoreFaultGuest.candidate_oob hm hcfg hc v hflatG (by omega))⟩
 
 /-- `store_translate` for the production store helper loaded at offset `off` of the image. -/
 theorem store_translate_loaded (prof : Profile) (ver : Version) (cfg : AgaveConfig)

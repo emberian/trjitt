@@ -1,5 +1,5 @@
 import Trjitt.Backend.Arm64Adequacy
-import Trjitt.Backend.X64HostOracle
+import Trjitt.Backend.RegionTable
 import Trjitt.Backend.MemSyscalls
 
 /-!
@@ -19,7 +19,7 @@ namespace Trjitt.Backend.Arm64HostOracle
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim
-open Trjitt.Backend.X64HostOracle (ExtEntry HostLayout Owner Apart span guestDisjoint
+open Trjitt.Backend.X64HostOracle (ExtEntry HostLayout TableOk Owner Apart span guestDisjoint
   flatPtrOff flatLenOff flatWptrOff flatWlenOff flatBase GuestExtStoreOk HostSide SideResult)
 open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.Arm64ExtStepper Trjitt.Emit.Arm64Encoder
 
@@ -121,16 +121,6 @@ def EntryAt (e : ExtEntry) (s : ArmState) (a : BitVec 64) : Prop :=
   read_mem_bytes 8 a s = e.vmAddr ∧ read_mem_bytes 8 (a + 8#64) s = e.len ∧
   read_mem_bytes 8 (a + 16#64) s = e.hostPtr ∧ read_mem_bytes 4 (a + 24#64) s = e.flags
 
-/-- Guest meaning of one table entry. The flag rules are those of the x86-64 `ExtMapped`. -/
-structure ExtMapped (s : ArmState) (g : MemRegion) (e : ExtEntry) : Prop where
-  vaddr_eq     : e.vmAddr = g.vaddr.toBitVec
-  writable_iff : g.writable = true ↔ (e.flags &&& 3 = 1 ∨ e.flags &&& 3 = 2)
-  len_le       : e.len.toNat ≤ g.data.size
-  len_eq       : e.flags &&& 4 = 0 → e.len.toNat = g.data.size
-  synced       : ∀ i, i < e.len.toNat →
-                   s.mem (e.hostPtr + BitVec.ofNat 64 i) = (g.data.get! i).toBitVec
-  tail_zero    : ∀ i, e.len.toNat ≤ i → i < g.data.size → g.data.get! i = 0
-
 /-- The guest memory `m` is what the host state `s` holds under layout `L`. -/
 structure GuestMapped (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (s : ArmState) : Prop where
@@ -154,12 +144,14 @@ structure GuestMapped (ver : Version) (env : HostEnv) (L : HostLayout) (m : Gues
   flat_sync     : ∀ rid i, i < (getRegion m rid).data.size →
                     s.mem (L.flatPtr rid + BitVec.ofNat 64 i) =
                       ((getRegion m rid).data.get! i).toBitVec
-  ext_count     : env.field64 s 0x110 = BitVec.ofNat 64 m.extRegions.size
+  ext_count     : env.field64 s 0x110 = BitVec.ofNat 64 L.count
   ext_ptr       : env.field64 s 0x108 = L.extPtr
-  ext_ptr_ne    : m.extRegions.size ≠ 0 → L.extPtr ≠ 0
-  ext_at        : ∀ i, i < m.extRegions.size →
-                    EntryAt (L.ext i) s (L.extPtr + BitVec.ofNat 64 (32 * i))
-  ext_rel       : ∀ i, i < m.extRegions.size → ExtMapped s (m.extRegions[i]!) (L.ext i)
+  ext_ptr_ne    : L.count ≠ 0 → L.extPtr ≠ 0
+  ext_at        : ∀ k, k < L.count →
+                    EntryAt (L.ext k) s (L.extPtr + BitVec.ofNat 64 (32 * k))
+  ext_ok        : TableOk L m
+  ext_sync      : ∀ i j, i < m.extRegions.size → j < (m.extRegions[i]!).data.size →
+                    s.mem (L.acct i + BitVec.ofNat 64 j) = ((m.extRegions[i]!).data.get! j).toBitVec
   ext_sorted    : ∀ i j, i < j → j < m.extRegions.size →
                     (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size ≤
                       (m.extRegions[j]!).vaddr.toNat
@@ -196,14 +188,14 @@ theorem GuestMapped.frame {ver : Version} {env : HostEnv} {L : HostLayout} {m : 
     unfold HostSpan.canonicalLa48 la48UserLimit at hc
     have hn : (sp.base + BitVec.ofNat 64 i).toNat = sp.base.toNat + i := add_toNat (by omega)
     exact hown sp hsp _ (by omega) (by omega)
-  have htab : ∀ i, i < m.extRegions.size → ∀ j n, j + n ≤ 32 →
+  have htab : ∀ i, i < L.count → ∀ j n, j + n ≤ 32 →
       read_mem_bytes n (L.extPtr + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 j) t =
         read_mem_bytes n (L.extPtr + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 j) s := by
     intro i hi j n hj
     apply read_congr (by omega)
     intro k hk
     rw [BitVec.add_assoc, BitVec.add_assoc, ← BitVec.ofNat_add, ← BitVec.ofNat_add]
-    exact ho _ .table _ (show 32 * i + (j + k) < 32 * m.extRegions.size by omega)
+    exact ho _ .table _ (show 32 * i + (j + k) < 32 * L.count by omega)
   refine
     { h with
       rodata_vaddr := ?_
@@ -216,9 +208,7 @@ theorem GuestMapped.frame {ver : Version} {env : HostEnv} {L : HostLayout} {m : 
       ext_count := (hf _ (by decide)).trans h.ext_count
       ext_ptr := (hf _ (by decide)).trans h.ext_ptr
       ext_at := ?_
-      ext_rel := fun i hi =>
-        { h.ext_rel i hi with
-          synced := fun k hk => (ho _ (.ext i hi) k hk).trans ((h.ext_rel i hi).synced k hk) } }
+      ext_sync := fun i j hi hj => (ho _ (.ext i hi) j hj).trans (h.ext_sync i j hi hj) }
   · have h0 := h.rodata_vaddr
     split
     · rename_i hv; simpa [hv] using h0
@@ -311,7 +301,8 @@ structure FaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : Guest
   fvaddr : env.faultVaddr s = vaddr.toBitVec
   flen   : env.faultLen s = BitVec.ofNat 32 width
   -- the context holds the low 32 bits only, so without this one state would be a fault of many widths
-  width_lt : width < 2 ^ 32
+  width_pos : 1 ≤ width
+  width_le : width ≤ 8
   exit0  : env.exitCode s = 0
   cu     : env.cu s = cu
   mapped : GuestMapped ver env L m s
@@ -326,17 +317,15 @@ structure FaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : Gues
   cu    : env.cu t = cu
   regs  : RegsHeld env s t
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t ∧
-            (L.Fixed m → L'.Fixed m) ∧
             (env.exitCode t = 0 →
-              L'.StoreHit m vaddr width ∧ env.faultVaddr t = 0 ∧ env.faultLen t = 0 ∧
+              L'.StoreHit vaddr width ∧ env.faultVaddr t = 0 ∧ env.faultLen t = 0 ∧
               env.faultKind t = 0)
 
 /-- `ctx.regs[0..10]` and `ctx.cu` hold the registers and meter of `vm`. -/
 def CtxHolds (env : HostEnv) (vm : VmState) (s : ArmState) : Prop :=
   (∀ i, i < 11 → env.field64 s (8 * i) = (vm.regs[i]!).toBitVec) ∧ env.cu s = vm.cu.toBitVec
 
-/-- State at the first instruction of the callback for guest syscall `hash`. No region is growable, so the
-    host sees every length the guest does. -/
+/-- State at the first instruction of the callback for guest syscall `hash`. -/
 structure SyscallEntry (ver : Version) (env : HostEnv) (L : HostLayout) (vm : VmState)
     (hash : UInt32) (s : ArmState) : Prop where
   abi    : CallAbi env s
@@ -346,7 +335,6 @@ structure SyscallEntry (ver : Version) (env : HostEnv) (L : HostLayout) (vm : Vm
   regs   : RegsWf vm
   holds  : CtxHolds env vm s
   mapped : GuestMapped ver env L vm.mem s
-  fixed  : L.Fixed vm.mem
 
 /-- State after the callback for guest syscall `hash`: the context holds `sys hash vm`. ARM64
     code rebuilds its region tables after a syscall, so the other regions may move, unless the host left
@@ -358,7 +346,7 @@ def SyscallResult (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : Ho
   match sys hash vm with
   | .cont vm' =>
     env.exitCode t = 0 ∧ CtxHolds env vm' t ∧
-    ∃ L' : HostLayout, GuestMapped ver env L' vm'.mem t ∧ (L.Fixed vm.mem → L'.Fixed vm'.mem) ∧
+    ∃ L' : HostLayout, GuestMapped ver env L' vm'.mem t ∧
       L'.flatPtr .stack = L.flatPtr .stack ∧
       (env.faultKind t = 0x80000000#32 →
         L'.flatPtr = L.flatPtr ∧
@@ -467,7 +455,7 @@ def refusingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.an
   fault_sound := fun ⟨_, ht, hg⟩ he => by
     subst ht
     refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw _ (.inl (by omega)), _, rfl, refuse_mapped hw he.mapped,
-      id, fun h0 => ?_⟩, hg⟩
+      fun h0 => ?_⟩, hg⟩
     rw [refuse_exit hw] at h0
     exact absurd h0 (by decide)
   fault_live := fun _ _ _ h => h.elim

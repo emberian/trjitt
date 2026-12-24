@@ -90,7 +90,7 @@ structure AbiCall (ver : Version) (env : HostEnv) (fb ra : BitVec 64) (vm : VmSt
   /-- The frame, one slot's scratch space and one host call fit on the native stack. -/
   room   : env.stack.base.toNat + 192 ≤ fb.toNat ∧ fb.toNat + 192 ≤ env.stack.base.toNat + env.stack.len
   regs   : contextRegs env.ctx s vm
-  memory : ∃ L : HostLayout, L.Fixed vm.mem ∧ GuestMapped ver env L vm.mem s
+  memory : ∃ L : HostLayout, GuestMapped ver env L vm.mem s
   ready  : HostReady env s
 
 /-- `SUB SP, SP, #imm`. -/
@@ -132,7 +132,7 @@ theorem prologue_entry {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {fb r
       Arm64FaultPath.Caller env.ctx (r (.GPR 31#5) s) ra fb t.mem := by
   rw [prologueWords_emitted b ver cfg calls entry hg] at ext
   generalize hfix : fixedFrame4K ver cfg = fixed at *
-  obtain ⟨L, hL, hm⟩ := A.memory
+  obtain ⟨L, hm⟩ := A.memory
   have hcc := A.wf.ctx_canon
   have hsc := A.wf.stack_canon
   have hcs := A.wf.ctx_stack
@@ -257,7 +257,7 @@ theorem prologue_entry {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {fb r
   have len9 : ∀ rid, read_mem_bytes 8 (env.ctx + BitVec.ofNat 64 (flatLenOff rid)) t9 =
       BitVec.ofNat 64 (getRegion vm.mem rid).data.size := hm9.flat_len
   refine ⟨_, t9, L, run, ⟨f9.err, ?_, guest9⟩, a9, ⟨?_, ⟨rfl, A.wf, A.align, by omega⟩, ?_, L,
-    fun rid => (arenaOf_ptr _ L _ rid).symm, hL, hm9, ?_, A.ready.congr A.wf (fun x hx => mem9 x (by have := A.wf.ready_apart hx; omega))⟩, ?_⟩
+    fun rid => (arenaOf_ptr _ L _ rid).symm, hm9, ?_, A.ready.congr A.wf (fun x hx => mem9 x (by have := A.wf.ready_apart hx; omega))⟩, ?_⟩
   · refine (all9 _).trans ((c8.frame.gpr _ (by decide)).trans (cu7.trans ?_))
     exact A.regs.2.trans (BitVec.sub_zero _).symm
   · unfold Arm64Rel.Inv

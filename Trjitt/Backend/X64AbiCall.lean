@@ -34,8 +34,11 @@ structure PlainMem (ver : Version) (m : GuestMem) : Prop where
 def plainLayout (a : X64Abi) : HostLayout where
   flatPtr := fun rid => match rid with
     | .rodata => a.rodataPtr | .stack => a.stackPtr | .heap => a.heapPtr | .input => a.inputPtr
+  acct := fun _ => 0
   extPtr := 0
+  count := 0
   ext := fun _ => ⟨0, 0, 0, 0⟩
+  home := fun _ => .table
 
 theorem ctx_field {prof : Profile} {a : X64Abi} {img : ByteArray} {off : Nat} {vm : VmState} {s : State}
     (h : AbiEntryPre prof a img off vm s) {k : Nat} (hk : k < 35) :
@@ -62,7 +65,7 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
     intro P h1 h2 sp h
     cases h with
     | flat rid => exact h1 rid
-    | table => rw [hm.noExt]; exact h2
+    | table => exact h2
     | ext i h => exact absurd h (hn i)
   have hidx : ∀ rid : MemRegionId, ∃ i : Nat, 3 ≤ i ∧ ∃ hi : i < 7,
       (a.spans (.ofMem vm.mem))[i]'(by simpa using hi) =
@@ -107,7 +110,7 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
   refine
     { wf := hwf, room := hroom, pre := hpre, df := abiEntry_df a img 0 vm, codeR := abiEntry_codeR prof.feat a img 0 vm hwf
       placed := hpl
-      memory := ⟨plainLayout a, hL, ?_, ⟨fun i hi => absurd hi (hn i), fun _ => ⟨0, 0⟩, fun i hi => absurd hi (hn i),
+      memory := ⟨plainLayout a, hL, ?_, ⟨fun _ => ⟨0, 0⟩, fun i hi => absurd hi (hn i),
         fun i _ hi => absurd hi (hn i)⟩⟩
       tramp := ?_ }
   · exact
@@ -155,11 +158,13 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
           | stack => exact hw
           | heap => exact hw
           | input => exact hw
-        ext_count := by rw [hm.noExt]; exact (w (k := 34) (by decide)).trans (congrArg (BitVec.ofNat 64) hn0)
+        ext_count := (w (k := 34) (by decide)).trans (congrArg (BitVec.ofNat 64) hn0)
         ext_ptr := (w (k := 33) (by decide)).trans hx
-        ext_ptr_ne := fun h => absurd (by rw [hm.noExt]; rfl) h
-        ext_at := fun i hi => absurd hi (hn i)
-        ext_rel := fun i hi => absurd hi (hn i)
+        ext_ptr_ne := fun h => absurd rfl h
+        ext_at := fun i hi => absurd hi (Nat.not_lt_zero i)
+        ext_ok := .empty rfl (by rw [hm.noExt]; rfl)
+        ext_write := fun i hi => absurd hi (Nat.not_lt_zero i)
+        ext_sync := fun i hi => absurd hi (hn i)
         ext_sorted := fun _ j _ hj => absurd hj (hn j)
         ext_nowrap := fun i hi => absurd hi (hn i)
         ext_flat_disj := fun i hi => absurd hi (hn i)
@@ -172,8 +177,7 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
         owned_nonnull := hown (P := fun sp => sp.len ≠ 0 → sp.base ≠ 0) (fun rid _ => hptr rid) (fun h => absurd rfl h)
         apart := by
           have hv : ∀ i, ¬ (Owner.ext i).Valid vm.mem := hn
-          have ht : span (plainLayout a) vm.mem .table = ⟨0, 0⟩ := by
-            show (⟨0, 32 * vm.mem.extRegions.size⟩ : HostSpan) = _; rw [hm.noExt]; rfl
+          have ht : span (plainLayout a) vm.mem .table = ⟨0, 0⟩ := rfl
           intro o o' h h' hne
           cases o with
           | ext i => exact absurd h (hv i)

@@ -147,7 +147,7 @@ theorem spill_held (g : Ground env sp fb) {F : BitVec 4 → Option Bool} (h0 : G
     refine ⟨by rw [← half_lo, h, two_lo], ?_⟩
     rw [BitVec.ofNat_add, ← BitVec.add_assoc]
     exact (half_hi _ _).symm.trans (by rw [h, two_hi])
-  refine ⟨?_, fun i hi => ?_, ⟨hm.fixed, ?_, hm.tables.congr (fun x a b => out x (by omega) (by omega)), hm.ready.congr g.wf (fun x hx => out x (by have := (g.wf.ready_apart hx).2; omega)
+  refine ⟨?_, fun i hi => ?_, ⟨?_, hm.tables.congr (fun x a b => out x (by omega) (by omega)), hm.ready.congr g.wf (fun x hx => out x (by have := (g.wf.ready_apart hx).2; omega)
       (by have := (g.wf.ready_apart hx).1; omega))⟩, fun x a b c => out x (by omega) (by omega)⟩
   · rw [em, read_same (by omega) (by decide), two_lo]
   · match i, hi with

@@ -82,7 +82,7 @@ theorem Cold.wroteGuest (P : ColdPlace a p) (hG : StackFacts p G) {m' : GuestMem
     (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {sp : HostSpan} {o : Nat} {bs : List Byte}
     (hown : HL.Owns m sp) (hw : X64StoreFaultGuest.WroteIn s t sp o bs) (hm' : GuestMapped ver prof.feat (oracleEnv a) HL m' t)
     (hflat : ∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size)
-    (hext : m'.extRegions.size = m.extRegions.size) {k' : Nat} (hrip : t.cpu.rip = a.codeBase.add k')
+    (hext : X64OpSimMem.SameExts m m') {k' : Nat} (hrip : t.cpu.rip = a.codeBase.add k')
     (hgpr : t.cpu.gpr = s.cpu.gpr) (htf : t.cpu.rflags.tf = false) (hac : t.cpu.rflags.ac = false)
     (hdf : t.cpu.rflags.df = false) (hss : t.thread.shstk = none) :
     Cold ver cfg prof a img p G E HL m' R pc md rf cu rd k' t := by
@@ -103,7 +103,7 @@ theorem Cold.wroteGuest (P : ColdPlace a p) (hG : StackFacts p G) {m' : GuestMem
   obtain ⟨t1, t2⟩ := X64OpSimMem.slow_of_wrote (top := topOff a) ho hw hcan dc (fun i _ h2 => stk i (by
     have h2' : i < a.stackDepth - 264 + 216 := h2; have := P.top; omega)) h.mem.tables h.mem.tramp
   refine ⟨⟨h.env.imgFits, fun i hi => ?_, ho'.noalias, ho'.ctx_read, ho'.ctx_write, ho'.stack_read, ho'.stack_write, htf, hac, hss⟩,
-    fun i hi => ?_, hdf, hrip, by rw [hgpr]; exact h.regs, ?_, ⟨hm', h.mem.serv.frame hw.pkru hck hflat hext, t1, t2⟩, ?_⟩
+    fun i hi => ?_, hdf, hrip, by rw [hgpr]; exact h.regs, ?_, ⟨hm', h.mem.serv.frame hw.pkru hck hflat hext.1 hext.2, t1, t2⟩, ?_⟩
   · obtain ⟨b1, b2, b3⟩ := h.env.loaded i hi
     exact ⟨b1, by rw [hw.pkru, hck]; exact b2, (cod i (by have := h.env.imgFits; omega)).trans b3⟩
   · obtain ⟨b1, b2⟩ := h.codeR i hi

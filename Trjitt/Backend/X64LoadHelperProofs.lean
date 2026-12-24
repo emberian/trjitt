@@ -467,12 +467,11 @@ def LoadOut (L : HostLayout) (m : GuestMem) (addr : UInt64) (width : Nat) (res :
     Prop :=
   (∃ rid, Within (getRegion m rid) addr width ∧
     res = L.flatPtr rid + BitVec.ofNat 64 (addr.toNat - (getRegion m rid).vaddr.toNat)) ∨
-  (∃ i, i < m.extRegions.size ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
+  (∃ i, i < L.count ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
     addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat ∧
     res = (L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr)) ∨
   (res = 0 ∧ (∀ rid, ¬ Within (getRegion m rid) addr width) ∧
-    ∀ i, i < m.extRegions.size → ¬ ((L.ext i).vmAddr.toNat ≤ addr.toNat ∧
-      addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat))
+    ∀ i, Candidate L addr i → ¬ addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat)
 
 section Guest
 
@@ -523,39 +522,34 @@ theorem loadTranslated_flat (hm : GuestMapped ver feat env L m s)
   rw [← addr_add_add] at this
   exact this
 
-/-- With no growable entry the guest region is as long as its host entry. -/
-theorem fixed_len (hm : GuestMapped ver feat env L m s) (hfix : L.Fixed m) {i : Nat}
-    (hi : i < m.extRegions.size) : (L.ext i).len.toNat = (m.extRegions[i]!).data.size :=
-  (hm.ext_rel i hi).len_eq (hfix i hi)
-
 theorem loadTranslated_ext (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {i : Nat}
-    (hi : i < m.extRegions.size) {w : MemWidth} (hle : (L.ext i).vmAddr.toNat ≤ addr.toNat)
+    (hi : i < L.count) {w : MemWidth} (hle : (L.ext i).vmAddr.toNat ≤ addr.toNat)
     (hb : addr.toNat - (L.ext i).vmAddr.toNat + w.bytes.toNat ≤ (L.ext i).len.toNat) :
     LoadTranslated ver feat cfg env L m w addr
       ((L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr)) s := by
-  have hvm := ext_vm hm hi
-  have hlen := (hm.ext_rel i hi).len_le
-  have hin : X64StoreFaultGuest.Within (m.extRegions[i]!) addr w.bytes.toNat :=
-    ⟨by omega, by omega⟩
-  have hg := X64StoreFaultGuest.load_ext hm hcfg hi hin
+  have hin := X64StoreFaultGuest.entry_within hm hi hle hb
+  have hh := hm.ext_ok.home i hi
+  have hg := X64StoreFaultGuest.load_owner hm hcfg hh.1 hh.2.1 hin
   have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
+  obtain ⟨how, hat, hfit⟩ := hm.ext_ok.owned hi hle hb
   rw [toBitVec_sub_eq hle]
   refine ⟨hm, fun h => (by rw [hg] at h; cases h), fun v h => ?_, fun _ => .ext i hi hle hb (fun h => by cases h) rfl⟩
-  rw [hg, ← hvm] at h
+  rw [hg] at h
   obtain rfl := Option.some.inj h
-  refine ⟨span_add_ne_zero (hm.owned_canon _ (.ext i hi))
-      (hm.owned_nonnull _ (.ext i hi) (by show (L.ext i).len.toNat ≠ 0; omega))
-      (by show _ ≤ (L.ext i).len.toNat; omega),
-    subspan_perm (hm.owned_read _ (.ext i hi)) hb, ?_⟩
+  have hperm : X86SpanPerm feat s ⟨Addr.add (span L m (L.home i)).base (addr.toNat - (regionOf m (L.home i)).vaddr.toNat), w.bytes.toNat⟩ .read :=
+    subspan_perm (hm.owned_read _ how) hfit
+  rw [← hat] at hperm
+  refine ⟨fun e => span_add_ne_zero (hm.owned_canon _ how) (hm.owned_nonnull _ how (by omega))
+      (o := addr.toNat - (regionOf m (L.home i)).vaddr.toNat) (by omega) (hat.symm.trans e), hperm, ?_⟩
   refine zellicX86_ofBytesLE_eq_readRegionBytes _ w _ _ (by simp [readBytes, byteAddrs]) ?_
   intro k hk
   simp only [readBytes, byteAddrs, List.getElem_map, List.getElem_range]
-  have := (hm.ext_rel i hi).synced (addr.toNat - (L.ext i).vmAddr.toNat + k) (by omega)
-  rw [← addr_add_add] at this
+  have := X64StoreFaultGuest.owner_sync hm hh.1 (addr.toNat - (regionOf m (L.home i)).vaddr.toNat + k) (by have := hin.2; omega)
+  rw [← addr_add_add, ← (hm.ext_ok.piece i hi).at_ hle] at this
   exact this
 
-theorem loadTranslated_of_out (hm : GuestMapped ver feat env L m s) (hfix : L.Fixed m)
+theorem loadTranslated_of_out (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {res : BitVec 64}
     (h : LoadOut L m addr w.bytes.toNat res) :
     LoadTranslated ver feat cfg env L m w addr res s := by
@@ -564,9 +558,8 @@ theorem loadTranslated_of_out (hm : GuestMapped ver feat env L m s) (hfix : L.Fi
   · exact loadTranslated_ext hm hcfg hi hle hb
   · have hg : m.loadWithCfg cfg w addr = none :=
       X64StoreFaultGuest.load_none hcfg hflat fun i hi hin => by
-        refine hext i hi ⟨?_, ?_⟩
-        · rw [ext_vm hm hi]; exact hin.1
-        · rw [ext_vm hm hi, fixed_len hm hfix hi]; exact hin.2
+        obtain ⟨c, hc, -, hb⟩ := X64StoreFaultGuest.candidate_holds hm (X64StoreFaultGuest.memWidth_bytes_pos w) (X64StoreFaultGuest.memWidth_bytes_le w) hi hin
+        exact hext c hc hb
     exact ⟨hm, fun _ => rfl, (fun v h => by rw [hg] at h; cases h), fun h => absurd rfl h⟩
 
 end Guest
@@ -617,11 +610,10 @@ theorem load_helper (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLa
           rw [hm.flat_vaddr rid hr, h2]
           omega) hw1
       omega
-    · rintro i hi ⟨h1, h2⟩
-      have := (L.ext i).len.isLt
-      have h3 := (hm.ext_rel i hi).len_le
-      have h4 := hm.ext_nowrap i hi
-      rw [ext_vm hm hi] at h1 h2
+    · rintro i hi h2
+      have h1 := hi.le
+      have h3 := (hm.ext_ok.piece i hi.lt).hi
+      have h4 := X64StoreFaultGuest.region_nowrap hm (hm.ext_ok.home i hi.lt).1
       omega
   have C := hC.imp (codeK_of_insnAt (hi := lo + 40) henv (by omega))
   have F : RegionFrame prof.feat ⟨s, StackBelow env (lo + 40), env.stack⟩ env.ctx (lo + 24) :=
@@ -683,14 +675,10 @@ theorem load_helper (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLa
       show (L.ext i).hostPtr + (s.cpu.gpr.get rax - (L.ext i).vmAddr) = _
       rw [hrax]
     · refine ⟨0, exit_of_extExit hx, Or.inr (Or.inr ⟨rfl, hflat, fun i hi hin => ?_⟩)⟩
-      refine hno i hi (fun j hij hj => ?_) ((hG i).mpr hin)
+      refine hno i hi.lt (fun j hij hj => ?_) ((hG i).mpr ⟨hi.le, hin⟩)
       show (s.cpu.gpr.get rax).toNat < _
       rw [hvn]
-      have hlen := (hm.ext_rel i hi).len_le
-      have hvi := ext_vm hm hi
-      have hvj := ext_vm hm hj
-      have := hm.ext_sorted i j hij hj
-      omega
+      exact hi.last j hij hj
   refine ExecReach.trans (ExecReach.of_steps (prologue (lo := lo + 24) hE hrip C.wrap
     (by rw [hvn]; omega))) ?_
   rintro s1 ⟨m1, c1, z1, h1⟩
@@ -795,7 +783,7 @@ theorem load_target_translate (prof : Profile) (ver : Version) (cfg : AgaveConfi
     (hE : Entry prof.feat env s hi w.bytes.toNat)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
-    (hm : GuestMapped ver prof.feat env L m s) (hfix : L.Fixed m) :
+    (hm : GuestMapped ver prof.feat env L m s) :
     ExecReach prof s (fun s' => ∃ res, (∀ top, Returned prof.feat env hi top s res s') ∧
       s'.cpu.vec = s.cpu.vec ∧
       (∀ (feat : Features) (pk : BitVec 32) (acc : Access) (a : Addr),
@@ -812,7 +800,7 @@ theorem load_target_translate (prof : Profile) (ver : Version) (cfg : AgaveConfi
     intro s' res hx hout
     obtain ⟨hpk, hf⟩ := hx.frame
     exact ⟨res, hx.returned hE, hx.vec, hf.check,
-      loadTranslated_of_out (mapped_of_frame hm hE.env hhi hpk hf) hfix hcfg hout⟩
+      loadTranslated_of_out (mapped_of_frame hm hE.env hhi hpk hf) hcfg hout⟩
   refine ExecReach.trans (ext_fast_loaded prof ver env L m s buf off hi _ addr false hload hlen
     hat.1 hE.fast hrip hrax hm) ?_
   rintro s1 (⟨i, hi', hle, hb, _, hx⟩ | ⟨hfall, hE1, hm1⟩)
@@ -853,30 +841,8 @@ theorem store_prefix (prof : Profile) (ver : Version) (cfg : AgaveConfig)
   · obtain ⟨hpk, hf⟩ := hx.frame
     have hm' := mapped_of_frame hm hE.env hhi hpk hf
     have henv' := envOk_of_frame hE.env hpk hf
-    have hvm := ext_vm hm hi'
-    have hlen' := (hm.ext_rel i hi').len_le
-    have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
-    have hin : X64StoreFaultGuest.Within (m.extRegions[i]!) addr w.bytes.toNat :=
-      ⟨by omega, by omega⟩
-    have hguest : m.storeWithCfg cfg w addr v = some (writeExtRegionBytes m i
-        (addr.toNat - (L.ext i).vmAddr.toNat) w v) := by
-      rw [X64StoreFaultGuest.store_ext hm hcfg hi' v hin,
-        ((hm.ext_rel i hi').writable_iff).mpr (Or.inl (hfl rfl)), hvm]
-      rfl
-    refine Or.inl ⟨_, hx.returned hE, hx.vec, rfl,
-      fun h => h.frame hpk hf.check (fun _ => rfl) rfl, ?_⟩
-    rw [toBitVec_sub_eq hle]
-    refine ⟨henv', hm', fun h => ?_, fun m' h => ?_, fun _ => .ext i hi' hle hb hfl rfl⟩
-    · rw [hguest] at h; cases h
-    · rw [hguest] at h
-      obtain rfl := Option.some.inj h
-      refine ⟨span_add_ne_zero (hm.owned_canon _ (.ext i hi'))
-          (hm.owned_nonnull _ (.ext i hi') (by show (L.ext i).len.toNat ≠ 0; omega))
-          (by show _ ≤ (L.ext i).len.toNat; omega),
-        subspan_perm ((hm'.ext_rel i hi').write (hfl rfl)) hb,
-        ⟨_, _, .ext i hi', rfl, hb⟩, ?_⟩
-      intro s'' hmem hpk'
-      exact X64StoreFaultGuest.guestMapped_store_ext hm' henv' hi' v hb hmem hpk'
+    exact Or.inl ⟨_, hx.returned hE, hx.vec, rfl, fun h => h.frame hpk hf.check (fun _ => rfl) rfl,
+      translated_entry hm hm' henv' hcfg hi' hle hb (hfl rfl)⟩
   · exact Or.inr ⟨hfall, hE1.entry, hm1, hfall.loaded hE.fast hlen hload, hfall.pkru, hfall.frame.check⟩
 
 #trjitt_verify_axioms store_prefix

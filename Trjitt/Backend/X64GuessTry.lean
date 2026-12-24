@@ -185,15 +185,15 @@ local macro "try_ret_steps " w:term:max o:term:max : tactic => `(tactic| (
     unfold tryRegs pr at h
     kit_norm at h
     refine ExecReach.of_steps (n := 4) ?_
-    have k1 := K.sub64rm h.is $w rax 0 (tryTail wr + 3) ⟨HL.extPtr, 32 * m.extRegions.size⟩ (32 * i) (h.code C.rsub)
-      (h.perm F.read) (show 32 * i + 8 ≤ 32 * m.extRegions.size by omega) (ea_tab' HL.extPtr _)
+    have k1 := K.sub64rm h.is $w rax 0 (tryTail wr + 3) ⟨HL.extPtr, 32 * HL.count⟩ (32 * i) (h.code C.rsub)
+      (h.perm F.read) (show 32 * i + 8 ≤ 32 * HL.count by omega) (ea_tab' HL.extPtr _)
     have v1 := F.load_vm h hi
     dsimp only at v1 k1
     rw [v1] at k1
     kreg h k1 => s2 h2
-    have k2 := K.add64rm_zf h2.is $w rax 16 (tryTail wr + 7) ⟨HL.extPtr, 32 * m.extRegions.size⟩ (32 * i + 16)
-      (h2.code C.radd) (h2.perm F.read) (show 32 * i + 16 + 8 ≤ 32 * m.extRegions.size by omega)
-      (ea_off (sp := ⟨HL.extPtr, 32 * m.extRegions.size⟩) rfl sext_i32_16)
+    have k2 := K.add64rm_zf h2.is $w rax 16 (tryTail wr + 7) ⟨HL.extPtr, 32 * HL.count⟩ (32 * i + 16)
+      (h2.code C.radd) (h2.perm F.read) (show 32 * i + 16 + 8 ≤ 32 * HL.count by omega)
+      (ea_off (sp := ⟨HL.extPtr, 32 * HL.count⟩) rfl sext_i32_16)
     have v2 := F.load_ptr h2 hi
     dsimp only at v2 k2
     rw [v2] at k2
@@ -211,7 +211,7 @@ theorem try_ret (hwo : Pair w o) (henv : EnvOk prof.feat env s) (hq : q + 40 ≤
     (hret : Addr.canonical prof.feat.la57 (rd64 s.proc.mm.mem (Addr.add env.stack.base (q + 8))) = true)
     (hm : GuestMapped ver prof.feat env HL m s)
     (C : TryCode (fun k bs => CodeK prof.feat ⟨s, FastW env (q + 8), env.stack⟩ (Addr.add e k) bs) wr span w o)
-    {i : Nat} (hi : i < m.extRegions.size) (hle : (HL.ext i).vmAddr.toNat ≤ va.toNat)
+    {i : Nat} (hi : i < HL.count) (hle : (HL.ext i).vmAddr.toNat ≤ va.toNat)
     (hb : va.toNat - (HL.ext i).vmAddr.toNat + span.toNat ≤ (HL.ext i).len.toNat)
     (hfl : wr = true → (HL.ext i).flags &&& 3 = 1) {cx : BitVec 64}
     (h : Run ⟨s, FastW env (q + 8), env.stack⟩ s1 ⟨Addr.add e (tryTail wr),
@@ -232,7 +232,7 @@ local macro "try_run_steps " w:term:max o:term:max : tactic => `(tactic| (
     obtain ⟨j, hj, hslot⟩ := guess_slot va.toBitVec
     have hpre : ExecSteps prof 7 s1 (fun t => ∃ i zf', i < 2 ^ 32 ∧ Run ⟨s, FastW env (q + 8), env.stack⟩ t
         ⟨Addr.add e 34, tryRegs env s $w $o q env.ctx (BitVec.ofNat 64 i) va.toBitVec, mem, s.cpu.vec,
-          decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 m.extRegions.size).toNat), zf'⟩ q
+          decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 HL.count).toNat), zf'⟩ q
         [s.cpu.gpr.get $o]) := by
       unfold tryRegs pr at h ⊢
       kit_norm at h
@@ -258,13 +258,13 @@ local macro "try_run_steps " w:term:max o:term:max : tactic => `(tactic| (
       exact ⟨_, _, BitVec.isLt _, by kit_norm_goal; exact h8⟩
     refine ExecReach.trans (ExecReach.of_steps hpre) ?_
     rintro s2 ⟨i, zf2, hi32, h2⟩
-    by_cases hlt : i < m.extRegions.size
+    by_cases hlt : i < HL.count
     case neg =>
-      have hcf : decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 m.extRegions.size).toNat) = false := by
+      have hcf : decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 HL.count).toNat) = false := by
         rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat]
         exact decide_eq_false (by omega)
       exact (ExecReach.of_steps (Run.jcc_taken h2 C.jae_g rfl (cc_ae_t hcf) hend)).mono fun t ht => Or.inr ⟨_, _, _, _, ht⟩
-    have hcf : decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 m.extRegions.size).toNat) = true := by
+    have hcf : decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 HL.count).toNat) = true := by
       rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat]
       exact decide_eq_true (by omega)
     have hpre2 : ExecSteps prof 4 s2 (fun t => ∃ zf', Run ⟨s, FastW env (q + 8), env.stack⟩ t
@@ -282,8 +282,8 @@ local macro "try_run_steps " w:term:max o:term:max : tactic => `(tactic| (
       rw [show rd64 mem (Addr.add env.ctxSpan.base 0x108) = _ from v5] at k5
       kregx h4 k5 => s5 h5
       rw [ofNat_add_tab] at h5
-      have k6 := K.cmp64rm h5.is $w rax 0 50 ⟨HL.extPtr, 32 * m.extRegions.size⟩ (32 * i) (h5.code C.low_g)
-        (h5.perm F.read) (show 32 * i + 8 ≤ 32 * m.extRegions.size by omega) (ea_tab' HL.extPtr _)
+      have k6 := K.cmp64rm h5.is $w rax 0 50 ⟨HL.extPtr, 32 * HL.count⟩ (32 * i) (h5.code C.low_g)
+        (h5.perm F.read) (show 32 * i + 8 ≤ 32 * HL.count by omega) (ea_tab' HL.extPtr _)
       have v6 := F.load_vm h5 hlt
       dsimp only at v6 k6
       rw [v6] at k6
@@ -326,15 +326,15 @@ local macro "try_run_steps " w:term:max o:term:max : tactic => `(tactic| (
       unfold tryRegs pr at h9 ⊢
       kit_norm at h9
       kstep (Run.jcc_fall h9 C.jc_g rfl (cc_b_f (decide_eq_false c2))) => s10 h10
-      have k11 := K.sub64rm h10.is $o rax 0 65 ⟨HL.extPtr, 32 * m.extRegions.size⟩ (32 * i) (h10.code C.sub_g)
-        (h10.perm F.read) (show 32 * i + 8 ≤ 32 * m.extRegions.size by omega) (ea_tab' HL.extPtr _)
+      have k11 := K.sub64rm h10.is $o rax 0 65 ⟨HL.extPtr, 32 * HL.count⟩ (32 * i) (h10.code C.sub_g)
+        (h10.perm F.read) (show 32 * i + 8 ≤ 32 * HL.count by omega) (ea_tab' HL.extPtr _)
       have v11 := F.load_vm h10 hlt
       dsimp only at v11 k11
       rw [v11] at k11
       kreg h10 k11 => s11 h11
-      have k12 := K.cmp64rm h11.is $o rax 8 69 ⟨HL.extPtr, 32 * m.extRegions.size⟩ (32 * i + 8) (h11.code C.len_g)
-        (h11.perm F.read) (show 32 * i + 8 + 8 ≤ 32 * m.extRegions.size by omega)
-        (ea_off (sp := ⟨HL.extPtr, 32 * m.extRegions.size⟩) rfl sext_i32_8)
+      have k12 := K.cmp64rm h11.is $o rax 8 69 ⟨HL.extPtr, 32 * HL.count⟩ (32 * i + 8) (h11.code C.len_g)
+        (h11.perm F.read) (show 32 * i + 8 + 8 ≤ 32 * HL.count by omega)
+        (ea_off (sp := ⟨HL.extPtr, 32 * HL.count⟩) rfl sext_i32_8)
       have v12 := F.load_len h11 hlt
       dsimp only at v12 k12
       rw [v12] at k12
@@ -371,9 +371,9 @@ local macro "try_run_steps " w:term:max o:term:max : tactic => `(tactic| (
             (HL.ext i).flags &&& 3 == 1⟩ q [s.cpu.gpr.get $o]) := by
         unfold tryRegs pr at h13 ⊢
         kit_norm at h13
-        kstep (Run.load32 h13 $o rax 24 74 ⟨HL.extPtr, 32 * m.extRegions.size⟩ (32 * i + 24) (HL.ext i).flags (C.fl_g rfl)
-          F.read (show 32 * i + 24 + 4 ≤ 32 * m.extRegions.size by omega)
-          (ea_off (sp := ⟨HL.extPtr, 32 * m.extRegions.size⟩) rfl sext_i32_24) (F.load_flags h13 hlt)) => s14 h14
+        kstep (Run.load32 h13 $o rax 24 74 ⟨HL.extPtr, 32 * HL.count⟩ (32 * i + 24) (HL.ext i).flags (C.fl_g rfl)
+          F.read (show 32 * i + 24 + 4 ≤ 32 * HL.count by omega)
+          (ea_off (sp := ⟨HL.extPtr, 32 * HL.count⟩) rfl sext_i32_24) (F.load_flags h13 hlt)) => s14 h14
         kreg h14 (K.and32ri h14.is $o 3 77 (h14.code (C.and_g rfl))) => s15 h15
         simp only [zext_trunc32, i32_bv_3] at h15
         refine (Run.reg h15 (K.cmp32ri h15.is $o 1 80 (h15.code (C.one_g rfl))) rfl).mono ?_

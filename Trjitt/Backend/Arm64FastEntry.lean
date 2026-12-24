@@ -18,7 +18,7 @@ open Trjitt.Emit.Arm64BranchFrames
 open Trjitt.Backend.Arm64IsaLemmas Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.Arm64ProofBase
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout guestDisjoint)
+open Trjitt.Backend.X64HostOracle (HostLayout Owner Regions Has regionOf guestDisjoint)
 open Trjitt.Backend.X64StoreFaultGuest (Within)
 open Trjitt.Backend.Arm64ColdStepper (measureArm64ExtFastWords)
 
@@ -52,24 +52,41 @@ theorem HelperAt.enter {writable : Bool} {base : BitVec 64} {J : Nat} {s : ArmSt
 
 /-! ## A hit is the helper's own answer -/
 
-/-- Only one region of the guest holds an access: the ext region `i`, if it does. -/
-theorem serve_ext {s : ArmState} (hm : GuestMapped ver env L m s) (hL : L.Fixed m) {i : Nat}
-    (hi : i < m.extRegions.size) {v : UInt64} {n : Nat} (hn : 1 ≤ n) (hn64 : n < 2 ^ 64)
+/-- **Whichever entry holds an access, it names the address that the search answers.** The search takes the first region that holds the access, and all
+    of them show the same bytes. -/
+theorem serve_ext {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat}
+    (hi : i < L.count) {v : UInt64} {n : Nat} (hn : 1 ≤ n) (hn64 : n < 2 ^ 64)
     (hin : InRegion (L.ext i).vmAddr (L.ext i).len v.toBitVec (BitVec.ofNat 64 n)) :
-    serve ((placed L m).map entryOf) v.toBitVec (BitVec.ofNat 64 n) =
-      some ⟨(L.ext i).vmAddr, (L.ext i).len, (L.ext i).hostPtr⟩ := by
-  have hr := hm.ext_rel i hi
-  have he : (⟨(L.ext i).vmAddr, (L.ext i).len, (L.ext i).hostPtr⟩ : Entry) = entryOf (m.extRegions[i]!, (L.ext i).hostPtr) := by
+    answer v.toBitVec (serve ((placed L m).map entryOf) v.toBitVec (BitVec.ofNat 64 n)) = (L.ext i).hostPtr + (v.toBitVec - (L.ext i).vmAddr) := by
+  have hR := GuestMapped.regions hm
+  have he : (⟨(L.ext i).vmAddr, (L.ext i).len, (L.ext i).hostPtr⟩ : Entry) = entryOf (pieceRegion L m i, (L.ext i).hostPtr) := by
     unfold entryOf
-    rw [hr.vaddr_eq, ← hr.len_eq (hL i hi), BitVec.ofNat_toNat, BitVec.setWidth_eq]
-  have hmem : (m.extRegions[i]!, (L.ext i).hostPtr) ∈ placed L m := by
+    rw [piece_size hm hi, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    rfl
+  have hmem : (pieceRegion L m i, (L.ext i).hostPtr) ∈ placed L m := by
     simp only [placed, List.mem_cons, List.mem_map, List.mem_range]
     exact .inr (.inr (.inr (.inr ⟨i, hi, rfl⟩)))
-  have hsz := placed_sized hm hL
-  have hin' : InRegion (entryOf (m.extRegions[i]!, (L.ext i).hostPtr)).vm (entryOf (m.extRegions[i]!, (L.ext i).hostPtr)).len
+  have hsz := placed_sized hm
+  have hin' : InRegion (entryOf (pieceRegion L m i, (L.ext i).hostPtr)).vm (entryOf (pieceRegion L m i, (L.ext i).hostPtr)).len
       v.toBitVec (BitVec.ofNat 64 n) := by rw [← he]; exact hin
-  have wi := (inRegion_iff (hsz _ hmem) v hn64).mp hin'
-  rw [he]
+  -- the address an entry gives, in terms of the region it shows
+  have addr : ∀ k, k < L.count → InRegion (L.ext k).vmAddr (L.ext k).len v.toBitVec (BitVec.ofNat 64 n) →
+      (L.ext k).hostPtr + (v.toBitVec - (L.ext k).vmAddr) = L.base (L.home k) + BitVec.ofNat 64 (v.toNat - (regionOf m (L.home k)).vaddr.toNat) ∧
+      Has (regionOf m (L.home k)) v.toNat := by
+    intro k hk hin
+    obtain ⟨a, b⟩ := inRegion_nat.mp hin
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hn64] at b
+    have e2 : v.toBitVec.toNat = v.toNat := rfl
+    rw [e2] at a b
+    have p := hm.ext_ok.piece k hk
+    have h1 := p.lo
+    have h2 := p.hi
+    refine ⟨Eq.trans ?_ (p.at_ a), by omega, by omega⟩
+    refine congrArg ((L.ext k).hostPtr + ·) (BitVec.eq_of_toNat_eq ?_)
+    have h3 := v.toBitVec.isLt
+    rw [BitVec.toNat_sub, BitVec.toNat_ofNat, e2]
+    omega
+  obtain ⟨ai, bi⟩ := addr i hi hin
   unfold serve
   cases hf : ((placed L m).map entryOf).find? (fun e => decide (InRegion e.vm e.len v.toBitVec (BitVec.ofNat 64 n))) with
   | none =>
@@ -79,39 +96,69 @@ theorem serve_ext {s : ArmState} (hm : GuestMapped ver env L m s) (hL : L.Fixed 
     obtain ⟨p, hp, rfl⟩ := List.mem_map.mp (List.mem_of_find?_eq_some hf)
     have hq := List.find?_some hf
     have hpin := of_decide_eq_true hq
-    have wp := (inRegion_iff (hsz p hp) v hn64).mp hpin
-    obtain ⟨a1, a2⟩ := wi
-    obtain ⟨b1, b2⟩ := wp
-    dsimp only at a1 a2
-    have flat : ∀ rid, p ≠ (getRegion m rid, L.flatPtr rid) := by
+    show (entryOf p).host + (v.toBitVec - (entryOf p).vm) = _
+    have flat : ∀ rid, p = (getRegion m rid, L.flatPtr rid) → (entryOf p).host + (v.toBitVec - (entryOf p).vm) = (L.ext i).hostPtr + (v.toBitVec - (L.ext i).vmAddr) := by
       rintro rid rfl
-      have hd := hm.ext_flat_disj i hi rid
-      unfold guestDisjoint at hd
+      obtain ⟨b1, b2⟩ := (inRegion_iff (hsz _ hp) v hn64).mp hpin
       dsimp only at b1 b2
+      have hb : Has (getRegion m rid) v.toNat := ⟨b1, by omega⟩
+      have hr : rid ≠ .rodata := by
+        rintro rfl
+        have hh := hm.ext_ok.home i hi
+        cases e : L.home i with
+        | table => exact hh.2.1 e
+        | ext j =>
+          rw [e] at bi hh
+          have hd := hm.ext_flat_disj j hh.1 .rodata
+          unfold guestDisjoint at hd
+          obtain ⟨c1, c2⟩ := bi
+          obtain ⟨c3, c4⟩ := hb
+          simp only [regionOf] at c1 c2
+          omega
+        | flat r =>
+          have hr : r ≠ .rodata := fun x => hh.2.2 (by rw [e, x])
+          rw [e] at bi
+          have lo := hm.rodata_low
+          have c1 := bi.1
+          simp only [regionOf] at c1
+          rw [hm.flat_vaddr r hr] at c1
+          have h2 : 2 * 2 ^ 32 ≤ (X64HostOracle.flatBase r).toNat := by cases r <;> first | exact absurd rfl hr | decide
+          have c4 : v.toNat < m.rodata.vaddr.toNat + m.rodata.data.size := hb.2
+          omega
+      have e := hR.unique (o := .flat rid) (o' := L.home i) ⟨trivial, by simp, by simpa using hr⟩ (hm.ext_ok.home i hi) hb bi
+      rw [ai, ← e]
+      show L.flatPtr rid + (v.toBitVec - (getRegion m rid).vaddr.toBitVec) = L.flatPtr rid + BitVec.ofNat 64 (v.toNat - (getRegion m rid).vaddr.toNat)
+      refine congrArg (L.flatPtr rid + ·) (BitVec.eq_of_toNat_eq ?_)
+      have h3 := v.toBitVec.isLt
+      have e2 : v.toBitVec.toNat = v.toNat := rfl
+      have e1 : (getRegion m rid).vaddr.toBitVec.toNat = (getRegion m rid).vaddr.toNat := rfl
+      rw [BitVec.toNat_sub, BitVec.toNat_ofNat, e2, e1]
       omega
-    simp only [placed, List.mem_cons, List.mem_map, List.mem_range] at hp
-    rcases hp with h | h | h | h | ⟨j, hj, rfl⟩
-    · exact absurd h (flat .stack)
-    · exact absurd h (flat .input)
-    · exact absurd h (flat .heap)
-    · exact absurd h (flat .rodata)
-    · dsimp only at b1 b2
-      have : j = i := by
-        rcases Nat.lt_trichotomy j i with h | h | h
-        · have := hm.ext_sorted j i h hi; omega
-        · exact h
-        · have := hm.ext_sorted i j h hj; omega
-      rw [this]
+    have hp' := hp
+    simp only [placed, List.mem_cons, List.mem_map, List.mem_range] at hp'
+    rcases hp' with h | h | h | h | ⟨j, hj, rfl⟩
+    · exact flat .stack h
+    · exact flat .input h
+    · exact flat .heap h
+    · exact flat .rodata h
+    · have hj' : InRegion (L.ext j).vmAddr (L.ext j).len v.toBitVec (BitVec.ofNat 64 n) := by
+        have e : (entryOf (pieceRegion L m j, (L.ext j).hostPtr)).len = (L.ext j).len := by
+          show BitVec.ofNat 64 (pieceRegion L m j).data.size = _
+          rw [piece_size hm hj, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+        rw [e] at hpin; exact hpin
+      obtain ⟨aj, bj⟩ := addr j hj hj'
+      have e := hR.unique (hm.ext_ok.home j hj) (hm.ext_ok.home i hi) bj bi
+      show (L.ext j).hostPtr + (v.toBitVec - (L.ext j).vmAddr) = _
+      rw [aj, ai, e]
 
 /-- An access inside an ext region does not wrap. -/
-theorem no_wrap {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat} (hi : i < m.extRegions.size)
+theorem no_wrap {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat} (hi : i < L.count)
     {v : BitVec 64} {n : Nat} (hn64 : n < 2 ^ 64) (hin : InRegion (L.ext i).vmAddr (L.ext i).len v (BitVec.ofNat 64 n)) :
     ¬ 2 ^ 64 ≤ v.toNat + (n - 1) := by
   obtain ⟨h1, h2⟩ := inRegion_nat.mp hin
   rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hn64] at h2
-  have := hm.ext_nowrap i hi
-  have := (hm.ext_rel i hi).len_le
-  have := ext_vm hm hi
+  have := region_nowrap hm (hm.ext_ok.home i hi).1
+  have := (hm.ext_ok.piece i hi).hi
   omega
 
 /-! ## The load helper -/
@@ -132,7 +179,7 @@ theorem loadHelperAt (ver : Version) (base : BitVec 64) (j : Nat) (s : ArmState)
     (room : env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧
       (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len)
     (hw : HelperAt false base j s (loadHelperWords ver)) (hm : GuestMapped ver env L m s) (hwf : EnvWf env)
-    (hL : L.Fixed m) (hx : r (.GPR xCtx) s = env.ctx) (v : UInt64) (w : MemWidth)
+    (hx : r (.GPR xCtx) s = env.ctx) (v : UInt64) (w : MemWidth)
     (hv : r (.GPR xTmp1) s = v.toBitVec) (hn : r (.GPR xTmp2) s = BitVec.ofNat 64 w.bytes.toNat) :
     ∃ k t, StepN arm64HostMachine k s t ∧ Answered s t ∧
       r (.GPR xTmp1) t = answer v.toBitVec (if 2 ^ 64 ≤ v.toBitVec.toNat + (BitVec.ofNat 64 w.bytes.toNat - 1#64).toNat then none
@@ -142,7 +189,7 @@ theorem loadHelperAt (ver : Version) (base : BitVec 64) (j : Nat) (s : ArmState)
     have xu : r (.GPR xCtx) u = r (.GPR xCtx) s := h.gpr _ (by decide) (by decide)
     have hmu := mapped_quieted hm hwf room (hx ▸ h.mem)
     obtain ⟨k, t, hk, ret, ans⟩ := loadHelper ver base J u p h.err (CheckSPAlignment_of_r_sp_eq sp hsp)
-      (by rw [sp]; omega) wu (tables_after hmu hwf hL (xu.trans hx) (by rw [sp]; exact room))
+      (by rw [sp]; omega) wu (tables_after hmu hwf (xu.trans hx) (by rw [sp]; exact room))
     refine ⟨_, t, r0.trans hk, ⟨ret.pc.trans (h.gpr _ (by decide) (by decide)), ret.err, ret.program.trans h.program,
       fun rn h1 h2 h3 => (ret.gpr rn h1 h2 h3).trans (h.gpr rn h1 h3),
       fun a h1 h2 => (ret.mem a (by rw [sp]; exact h1)).trans (h.mem a h1 h2)⟩, ?_⟩
@@ -153,8 +200,7 @@ theorem loadHelperAt (ver : Version) (base : BitVec 64) (j : Nat) (s : ArmState)
     have hw64 : w.bytes.toNat < 2 ^ 64 := by cases w <;> decide
     have h1 : (BitVec.ofNat 64 w.bytes.toNat - 1#64).toNat = w.bytes.toNat - 1 := by cases w <;> rfl
     refine ⟨k, t, hk, ⟨p, h.err, h.program, fun rn a1 _ a3 => h.gpr rn a1 a3, h.mem⟩, h.addr.trans ?_⟩
-    rw [h1, ite_eq_right (no_wrap hm hi hw64 hin), serve_ext hm hL hi (memWidth_bytes_pos w).1 hw64 hin]
-    rfl
+    rw [h1, ite_eq_right (no_wrap hm hi hw64 hin), serve_ext hm hi (memWidth_bytes_pos w).1 hw64 hin]
 
 #trjitt_verify_axioms HelperAt.enter
 #trjitt_verify_axioms serve_ext

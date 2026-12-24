@@ -132,7 +132,7 @@ theorem registerCall_returns (hw : EnvWf env) (hsys : RegisterSyscalls sys) : �
     exact ⟨(served_result hw he' ht').1, rfl⟩
   rcases h with ⟨L0, m0, v0, w0, cu0, he0⟩ | ⟨L0, vm0, hash0, he0, hg⟩
   · refine ⟨refuseState env s, g, refuse_aapcs hw he0.abi, fun L m v width cu he => ?_, fun _ _ _ he' _ => split he0 he', fun h => absurd h hc⟩
-    refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw s (.inl (by omega)), L, rfl, refuse_mapped hw he.mapped, id, fun h0 => ?_⟩, rfl⟩
+    refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw s (.inl (by omega)), L, rfl, refuse_mapped hw he.mapped, fun h0 => ?_⟩, rfl⟩
     rw [refuse_exit hw] at h0
     exact absurd h0 (by decide)
   · -- every guest this entry state may stand for gets the same answer
@@ -154,9 +154,8 @@ theorem registerCall_returns (hw : EnvWf env) (hsys : RegisterSyscalls sys) : �
         refine ⟨?_, fun vm3 h3 => ?_⟩
         · unfold SyscallResult
           rw [hv]
-          refine ⟨answer_exit hw, holds_of_agree (answer_holds hw) hs.1 hs.2, L, ?_, ?_, rfl, fun _ => ⟨rfl, fun _ => ?_⟩⟩
+          refine ⟨answer_exit hw, holds_of_agree (answer_holds hw) hs.1 hs.2, L, ?_, rfl, fun _ => ⟨rfl, fun _ => ?_⟩⟩
           · rw [hq.1]; exact answer_mapped hw he.mapped
-          · rw [hq.1]; exact id
           · rw [hq.1]; exact ⟨rfl, rfl, rfl⟩
         · rw [hv] at h3
           injection h3 with h3
@@ -183,12 +182,11 @@ theorem registerCall_returns (hw : EnvWf env) (hsys : RegisterSyscalls sys) : �
         rw [hq.2]
         exact answer_mapped hw he.mapped
 
-/-- A store in a guest without growing regions can be served. -/
-theorem takes_served : ∀ (L : HostLayout) (m : GuestMem) (v : UInt64) (width : Nat) (cu : BitVec 64) (u : ArmState), L.Fixed m → FaultEntry ver env L m v width cu u →
+/-- A store the guest accepts can be served. -/
+theorem takes_served : ∀ (L : HostLayout) (m : GuestMem) (v : UInt64) (width : Nat) (cu : BitVec 64) (u : ArmState), FaultEntry ver env L m v width cu u →
     ∀ L m v width cu, FaultEntry ver env L m v width cu u → GuestExtStoreOk m v width → CanTake ver env u := by
-  intro L m v width cu u hL he L' m' v' width' cu' he' hok
-  obtain ⟨_, e2, e3⟩ := table_unique he.mapped he'.mapped
-  obtain ⟨c, hc⟩ := takes_of_ok he'.mapped (fun i hi => by rw [e3 i (by omega)]; exact hL i (by omega)) hok
+  intro L m v width cu u _ L' m' v' width' cu' he' hok
+  obtain ⟨c, hc⟩ := takes_of_ok he'.mapped he'.width_pos he'.width_le hok
   exact ⟨L', m', v', width', cu', c, he', hc⟩
 
 /-- **A host for every register-only handler.** -/

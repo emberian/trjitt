@@ -157,7 +157,7 @@ theorem ldx_slot {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     (trap : ∀ b5 : CodeBuf, b5.bytes.size = 4 * (i + measureSlowLoadWords src off - 2) →
       BranchSite b5 cb offs (emv.avLoadStubOf st.vm.pc) (i + measureSlowLoadWords src off - 2) F 18)
     (helper : HelperAt false base H s (loadHelperWords ir.version))
-    (hm : GuestMapped ir.version env L st.vm.mem s) (hwf : EnvWf env) (hL : L.Fixed st.vm.mem)
+    (hm : GuestMapped ir.version env L st.vm.mem s) (hwf : EnvWf env)
     (hx : r (.GPR xCtx) s = env.ctx) (hsp : CheckSPAlignment s)
     (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧
       (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len) :
@@ -230,7 +230,7 @@ theorem ldx_slot {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     (fetch_emitted_word wf1 z1 (hb2 ▸ x2) hl) (fetch_emitted_word wf2 z2 (hb3 ▸ x3) hl)
     (fetch_fixup sc (hb4 ▸ x4) hl) (fetch_emitted_word wf4 z4 (hb5 ▸ x5) hl)
     (fetch_fixup st5 x6 hl) (fetch_emitted_word wf6 z6 ext hl)
-    ⟨sc.lo, sc.hi⟩ ⟨st5.lo, st5.hi⟩ hlp hm1 hwf hL ((f1.gpr _ (by decide)).trans hx)
+    ⟨sc.lo, sc.hi⟩ ⟨st5.lo, st5.hi⟩ hlp hm1 hwf ((f1.gpr _ (by decide)).trans hx)
     (by rw [f1.sp]; exact room) addr v1'
   obtain ⟨k1, r1⟩ := h1.run
   -- changes since `s1` are changes since `s`

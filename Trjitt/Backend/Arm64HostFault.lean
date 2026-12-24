@@ -76,7 +76,7 @@ theorem hostFault (H : HostCallContract ver env sys) (base : BitVec 64) (i : Nat
     (hsp : CheckSPAlignment s) (hx : r (.GPR xCtx) s = env.ctx) (hS : (r (.GPR 31#5) s).toNat = S)
     (hlo : env.stack.base.toNat + 112 ≤ S) (hhi : S ≤ env.stack.base.toNat + env.stack.len)
     (hwf : EnvWf env) (hm : GuestMapped ver env L m s) (htr : HostReady env s)
-    (ht2 : r (.GPR xTmp2) s = env.tramp s) (hwd : width < 2 ^ 32)
+    (ht2 : r (.GPR xTmp2) s = env.tramp s) (hwd : 1 ≤ width ∧ width ≤ 8)
     (hv : r (.GPR xWin0) s = v.toBitVec) (hn : r (.GPR xWin1) s = BitVec.ofNat 64 width) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Back ver env L m base i s v width S t ∧
       (GuestExtStoreOk m v width → (∀ u, FaultEntry ver env L m v width (r (.GPR xCu) s) u → H.canServe u) →
@@ -126,7 +126,7 @@ theorem hostFault (H : HostCallContract ver env sys) (base : BitVec 64) (i : Nat
   have spn : (BitVec.ofNat 64 (S - 112)).toNat = S - 112 := by
     rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
   have entry : FaultEntry ver env L m v width (r (.GPR xCu) s) q := by
-    refine ⟨⟨(qr _ (by decide)).trans x1, ?_, by rw [spq, spn]; omega, qerr⟩, ?_, ?_, ?_, hwd, ?_, ?_, ?_⟩
+    refine ⟨⟨(qr _ (by decide)).trans x1, ?_, by rw [spq, spn]; omega, qerr⟩, ?_, ?_, ?_, hwd.1, hwd.2, ?_, ?_, ?_⟩
     · have ha : Aligned (r (.GPR 31#5) u) 4 := by
         simpa only [CheckSPAlignment, read_gpr, BitVec.setWidth_eq] using h1.align
       rw [spq, ← h1.sp]

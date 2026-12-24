@@ -80,7 +80,7 @@ theorem Held.back (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb) 
     rcases hx with hx | hx
     · exact Memory.write_bytes_eq_of_le (by omega) (by omega)
     · exact Memory.write_bytes_eq_of_ge (by omega) (by omega)
-  refine ⟨?_, fun i hi => ?_, ⟨h.host.fixed, ?_, h.host.tables.congr (fun x a b => out x (by omega)), h.host.ready.congr g.wf (fun x hx => out x (by
+  refine ⟨?_, fun i hi => ?_, ⟨?_, h.host.tables.congr (fun x a b => out x (by omega)), h.host.ready.congr g.wf (fun x hx => out x (by
       have := (g.wf.ready_apart hx).2; omega))⟩, fun x a b c => (out x (by omega)).trans (h.above x a b c)⟩
   · rw [read_keep (by decide) (by omega) (fun x a b => out x (by omega))]; exact h.link
   · rw [hm]
@@ -105,7 +105,7 @@ theorem Held.quiet (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb)
   have g3 := g.hi
   have out : ∀ x : BitVec 64, (x.toNat < sp.toNat - 48 ∨ sp.toNat - 16 ≤ x.toNat) → (x.toNat < env.ctx.toNat + 0x118 ∨ env.ctx.toNat + 0x918 ≤ x.toNat) → t.mem x = s.mem x :=
     fun x a b => hq x (by unfold Below; rw [l4]; omega) (by unfold Hint; omega)
-  refine ⟨?_, fun i hi => ?_, ⟨h.host.fixed, mapped_quieted h.host.mapped g.wf ⟨by rw [l4]; omega, by rw [l4]; omega⟩ hq, h.host.tables.congr (fun x a b => out x (by omega) (by omega)),
+  refine ⟨?_, fun i hi => ?_, ⟨mapped_quieted h.host.mapped g.wf ⟨by rw [l4]; omega, by rw [l4]; omega⟩ hq, h.host.tables.congr (fun x a b => out x (by omega) (by omega)),
     h.host.ready.congr g.wf (fun x hx => out x (by have := (g.wf.ready_apart hx).1; omega) (by have := (g.wf.ready_apart hx).2; omega))⟩,
     fun x a b c => (out x (by omega) (by omega)).trans (h.above x a b c)⟩
   · rw [read_keep (by decide) (by omega) (fun x a b => out x (by omega) (by omega))]; exact h.link
@@ -119,10 +119,10 @@ theorem Held.stored {v : UInt64} {w : MemWidth} (h : Held ver env sp fb lr HL m 
   have g1 := g.lo
   have g2 := g.le
   have g3 := g.hi
-  obtain ⟨ret, ready, HL', e, fx, mp, tb, ans⟩ := o
+  obtain ⟨ret, ready, HL', e, mp, tb, ans⟩ := o
   have up : ∀ x : BitVec 64, sp.toNat - 16 ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < fb.toNat ∨ fb.toNat + 160 ≤ x.toNat) → t.mem x = s.mem x :=
     fun x a b c => ret.above x (by rw [hsp, l4]; exact a) b c
-  refine ⟨HL', e, ⟨?_, fun i hi => ?_, ⟨fx, mp, tb, ready⟩, fun x a b c => (up x (by omega) b c).trans (h.above x a b c)⟩, ans⟩
+  refine ⟨HL', e, ⟨?_, fun i hi => ?_, ⟨mp, tb, ready⟩, fun x a b c => (up x (by omega) b c).trans (h.above x a b c)⟩, ans⟩
   · rw [read_keep (by decide) (by omega) (fun x a b => up x (by omega) (by omega) (.inl (by omega)))]; exact h.link
   · have hb : (env.ctx + BitVec.ofNat 64 (8 * i)).toNat = env.ctx.toNat + 8 * i := add_toNat (by omega)
     rw [read_keep (by decide) (by omega) (fun x a b => ret.held hx x (by omega) (by omega))]; exact h.regs i hi

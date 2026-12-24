@@ -21,10 +21,10 @@ variable {Ps : Array Prog} {D : Dag} {paths : Array Path} {text : ByteArray} {pr
 /-- **Kept paths on ARM64**, for the image of either pipeline, called wherever the placement `P` has it. -/
 theorem arm64_paths_run (H : Compiled Ps D paths text prog C) (o : OptPreset) (hcode : (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code.size ≠ 0)
     (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hD : C.acts.derives = true → Derives sys) (ra : BitVec 64) {P : Arm64ProgramSim.TxPlacement}
-    (hmem : P.answers = true → MemSyscalls.BuiltinMem sys) {cow : Nat → Bool}
+    (hmem : P.answers = true → MemSyscalls.BuiltinMem sys)
     (hP : P.Wf (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code (.forVersion .v0) vm.mem) (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm)
     (hG : Given Ps prog C M vm) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
-    Arm64ProgramWitness.TxRunsMemAt P .v0 (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code hsys hmem cow ra vm code vmF ∧ Follows Ps paths C M code vmF := by
+    Arm64ProgramWitness.TxRunsMemAt P .v0 (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code hsys hmem ra vm code vmF ∧ Follows Ps paths C M code vmF := by
   refine ⟨?_, compiled_follows H hD S hG hrun⟩
   have T := H.starts S
   generalize e : irOf o prog text = ir at hcode hP ⊢

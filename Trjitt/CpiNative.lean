@@ -70,14 +70,6 @@ theorem code_ok {e : UInt32} {code : ExitCode} (h1 : code ≠ .syscallAbort → 
     | exact ⟨fun h => absurd h (h2 rfl), fun h => by cases h⟩
     | exact ⟨fun h => absurd ((h1 (by decide)).symm.trans h) (by decide), fun h => by cases h⟩
 
-theorem bytes_eq {x y : ByteArray} {P : Nat → BitVec 8} (h0 : x.size = y.size) (h1 : ∀ i, i < x.size → P i = (x.get! i).toBitVec)
-    (h2 : ∀ i, i < y.size → P i = (y.get! i).toBitVec) : x = y := by
-  apply ByteArray.ext
-  refine Array.ext h0 fun i hx hy => ?_
-  have := UInt8.toBitVec_inj.mp ((h1 i hx).symm.trans (h2 i hy))
-  change x.data[i]! = y.data[i]! at this
-  rwa [getElem!_pos _ i hx, getElem!_pos _ i hy] at this
-
 /-! ## x86-64 -/
 
 namespace X64
@@ -90,11 +82,7 @@ structure Reads (a : X64Abi) (l : Left) (m : HostedState) : Prop where
   r0       : l.r0 = readRetR0 a m.1.1
   cu       : l.cu = readRemCu a m.1.1
   ret      : l.ret = (m.2.returnData, m.2.returnProgramId)
-  size     : l.input.size = ((oracleEnv a).field64 m.1.1.proc.mm.mem (flatLenOff .input)).toNat
-  input    : ∀ i, i < l.input.size → m.1.1.proc.mm.mem.readByte (Addr.add ((oracleEnv a).field64 m.1.1.proc.mm.mem (flatPtrOff .input)) i) = (l.input.get! i).toBitVec
-  count    : l.accounts.size = ((oracleEnv a).field64 m.1.1.proc.mm.mem 0x110).toNat
-  accounts : ∀ i, i < l.accounts.size → ∃ e : ExtEntry, e.At m.1.1.proc.mm.mem (Addr.add ((oracleEnv a).field64 m.1.1.proc.mm.mem 0x108) (32 * i)) ∧
-              (l.accounts[i]!).size = e.len.toNat ∧ ∀ k, k < (l.accounts[i]!).size → m.1.1.proc.mm.mem.readByte (e.hostPtr.add k) = ((l.accounts[i]!).get! k).toBitVec
+  memory   : ∃ g : GuestMem, X64ProgramMem.HostReads a g m.1.1 ∧ l.input = g.input.data ∧ l.accounts = g.extRegions.map (·.data)
 
 /-- **How a called program ended**, as the runtime reads it. -/
 inductive Shown (a : X64Abi) (m : HostedState) : Ended → Prop
@@ -153,18 +141,7 @@ theorem reads_of {a : X64Abi} {vm : VmState} {m : HostedState} (h0 : readRetR0 a
   r0 := h0.symm
   cu := h1.symm
   ret := by rw [h3]; rfl
-  size := by rw [h2.size .input, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (h2.fit.1 .input)]; rfl
-  input := h2.bytes .input
-  count := by rw [h2.count, BitVec.toNat_ofNat, Nat.mod_eq_of_lt h2.fit.2.1]; exact Array.size_map
-  accounts := fun i hi => by
-    have hi : i < vm.mem.extRegions.size := by simpa [Left.of] using hi
-    have e0 : (Left.of vm).accounts[i]! = (vm.mem.extRegions[i]!).data := by
-      show (vm.mem.extRegions.map (·.data))[i]! = _
-      rw [getElem!_pos _ i (by simpa using hi), getElem!_pos _ i hi, Array.getElem_map]
-    obtain ⟨e, h4, -, h5, h6⟩ := h2.account i hi
-    refine ⟨e, h4, ?_, ?_⟩ <;> rw [e0]
-    · rw [h5, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (h2.fit.2.2 i hi)]
-    · exact h6
+  memory := ⟨vm.mem, h2, rfl, rfl⟩
 
 theorem shown_of {a : X64Abi} {code : ExitCode} {vm : VmState} {m : HostedState}
     (h : ExportsProved.Reads (readExitCode a m.1.1) (readRemCu a m.1.1) (readHaltPc a m.1.1) (readRetR0 a m.1.1) code vm)
@@ -186,21 +163,14 @@ theorem Shown.unique {a : X64Abi} {m : HostedState} {e e' : Ended} (h : Shown a 
     | ok l' c' h' =>
       obtain ⟨i, ac, r, u, d⟩ := l
       obtain ⟨i', ac', r', u', d'⟩ := l'
-      have e1 : i = i' := bytes_eq (h.size.trans h'.size.symm) h.input h'.input
+      obtain ⟨g, g1, g2, g3⟩ := h.memory
+      obtain ⟨g', g4, g5, g6⟩ := h'.memory
+      obtain ⟨u1, u2⟩ := g1.unique g4
+      have e1 : i = i' := g2.trans ((u1 .input).symm.trans g5.symm)
+      have e2 : ac = ac' := g3.trans ((congrArg (Array.map (·.data)) u2.symm).trans g6.symm)
       have e3 : r = r' := h.r0.trans h'.r0.symm
       have e4 : u = u' := h.cu.trans h'.cu.symm
       have e5 : d = d' := h.ret.trans h'.ret.symm
-      have hs : ac.size = ac'.size := h.count.trans h'.count.symm
-      have e2 : ac = ac' := by
-        refine Array.ext hs fun j hj hj' => ?_
-        obtain ⟨x, x1, x2, x3⟩ := h.accounts j hj
-        obtain ⟨y, y1, y2, y3⟩ := h'.accounts j hj'
-        obtain ⟨p1, p2, p3, p4⟩ := x1
-        obtain ⟨q1, q2, q3, q4⟩ := y1
-        have := bytes_eq (x2.trans ((congrArg BitVec.toNat (p2.symm.trans q2)).trans y2.symm)) x3 (by
-          rw [show x.hostPtr = y.hostPtr from p3.symm.trans q3]; exact y3)
-        dsimp only at this
-        rwa [getElem!_pos _ j hj, getElem!_pos _ j hj'] at this
       subst e1 e2 e3 e4 e5; rfl
 
 /-! ### The induction -/
@@ -309,7 +279,7 @@ theorem enter (arch : X64Arch) (p : Program) (small : 3 * (p.image 2).code.size 
   have hc : (p.image 2).code.size < 2 ^ 31 - 4096 := by omega
   have A := X64EntryLive.txEntry_call (prof := arch.profile) B.mem
     (X64EntryLive.txPlacement_wf p.text.hcfg.callDepth_lt B.mem fun _ => false) (img := (p.image 2).code) hc
-  exact ⟨_, ((X64EntryLive.txEntry (X64EntryLive.txPlacement p.text.cfg.maxCallDepth v.mem.extRegions.size) (p.image 2).code (fun _ => false) v, 0), .of v),
+  exact ⟨_, ((X64EntryLive.txEntry (X64EntryLive.txPlacement p.text.cfg.maxCallDepth v.mem fun _ => false) (p.image 2).code v, 0), .of v),
     A.wf, A.room, A.pre.env.imgFits, rfl, A, rfl, B.stack⟩
 
 /-- One image, once the calls it makes run right. -/
@@ -381,11 +351,7 @@ structure Reads (s : Arm64Site) (env : HostEnv) (l : Left) (m : ArmHostedState) 
   r0       : l.r0 = readRetR0 s m
   cu       : l.cu = readRemCu s m
   ret      : l.ret = (m.2.returnData, m.2.returnProgramId)
-  size     : l.input.size = (env.field64 m.1 (flatLenOff .input)).toNat
-  input    : ∀ i, i < l.input.size → m.1.mem (env.field64 m.1 (flatPtrOff .input) + BitVec.ofNat 64 i) = (l.input.get! i).toBitVec
-  count    : l.accounts.size = (env.field64 m.1 0x110).toNat
-  accounts : ∀ i, i < l.accounts.size → ∃ e : ExtEntry, EntryAt e m.1 (env.field64 m.1 0x108 + BitVec.ofNat 64 (32 * i)) ∧
-              (l.accounts[i]!).size = e.len.toNat ∧ ∀ k, k < (l.accounts[i]!).size → m.1.mem (e.hostPtr + BitVec.ofNat 64 k) = ((l.accounts[i]!).get! k).toBitVec
+  memory   : ∃ g : GuestMem, Arm64ProgramSim.HostReads env g m.1 ∧ l.input = g.input.data ∧ l.accounts = g.extRegions.map (·.data)
 
 /-- **How a called program ended**, as the runtime reads it. -/
 inductive Shown (s : Arm64Site) (env : HostEnv) (m : ArmHostedState) : Ended → Prop
@@ -454,18 +420,7 @@ theorem reads_of {s : Arm64Site} {env : HostEnv} {vm : VmState} {m : ArmHostedSt
   r0 := h0.symm
   cu := h1.symm
   ret := by rw [h3]; rfl
-  size := by rw [h2.size .input, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (h2.fit.1 .input)]; rfl
-  input := h2.bytes .input
-  count := by rw [h2.count, BitVec.toNat_ofNat, Nat.mod_eq_of_lt h2.fit.2.1]; exact Array.size_map
-  accounts := fun i hi => by
-    have hi : i < vm.mem.extRegions.size := by simpa [Left.of] using hi
-    have e0 : (Left.of vm).accounts[i]! = (vm.mem.extRegions[i]!).data := by
-      show (vm.mem.extRegions.map (·.data))[i]! = _
-      rw [getElem!_pos _ i (by simpa using hi), getElem!_pos _ i hi, Array.getElem_map]
-    obtain ⟨e, h4, -, h5, h6⟩ := h2.account i hi
-    refine ⟨e, h4, ?_, ?_⟩ <;> rw [e0]
-    · rw [h5, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (h2.fit.2.2 i hi)]
-    · exact h6
+  memory := ⟨vm.mem, h2, rfl, rfl⟩
 
 theorem shown_of {s : Arm64Site} {env : HostEnv} {code : ExitCode} {vm : VmState} {m : ArmHostedState}
     (h : ExportsProved.Reads (readExitCode s m) (readRemCu s m) (readHaltPc s m) (readRetR0 s m) code vm)
@@ -487,21 +442,14 @@ theorem Shown.unique {s : Arm64Site} {env : HostEnv} {m : ArmHostedState} {e e' 
     | ok l' c' h' =>
       obtain ⟨i, ac, r, u, d⟩ := l
       obtain ⟨i', ac', r', u', d'⟩ := l'
-      have e1 : i = i' := bytes_eq (h.size.trans h'.size.symm) h.input h'.input
+      obtain ⟨g, g1, g2, g3⟩ := h.memory
+      obtain ⟨g', g4, g5, g6⟩ := h'.memory
+      obtain ⟨u1, u2⟩ := g1.unique g4
+      have e1 : i = i' := g2.trans ((u1 .input).symm.trans g5.symm)
+      have e2 : ac = ac' := g3.trans ((congrArg (Array.map (·.data)) u2.symm).trans g6.symm)
       have e3 : r = r' := h.r0.trans h'.r0.symm
       have e4 : u = u' := h.cu.trans h'.cu.symm
       have e5 : d = d' := h.ret.trans h'.ret.symm
-      have hs : ac.size = ac'.size := h.count.trans h'.count.symm
-      have e2 : ac = ac' := by
-        refine Array.ext hs fun j hj hj' => ?_
-        obtain ⟨x, x1, x2, x3⟩ := h.accounts j hj
-        obtain ⟨y, y1, y2, y3⟩ := h'.accounts j hj'
-        obtain ⟨p1, p2, p3, p4⟩ := x1
-        obtain ⟨q1, q2, q3, q4⟩ := y1
-        have := bytes_eq (x2.trans ((congrArg BitVec.toNat (p2.symm.trans q2)).trans y2.symm)) x3 (by
-          rw [show x.hostPtr = y.hostPtr from p3.symm.trans q3]; exact y3)
-        dsimp only at this
-        rwa [getElem!_pos _ j hj, getElem!_pos _ j hj'] at this
       subst e1 e2 e3 e4 e5; rfl
 
 /-! ### The induction -/
@@ -614,12 +562,12 @@ theorem image_small (p : Program) : (p.image 1).code.size < 2 ^ 31 := by
 theorem enter (p : Program) {v : VmState} (B : Begins p.text v) :
     ∃ (s : Arm64Site) (env : HostEnv) (m : ArmHostedState), env.answers = false ∧ Called s env p v m := by
   have hd : p.text.cfg.maxCallDepth < 2 ^ 31 := p.text.hcfg.callDepth_lt
-  have W := Arm64ProgramSim.txPlacement_wf (img := (p.image 1).code) hd (image_small p) B.mem
-  have A := Arm64ProgramSim.txState_call (ra := 0#64) (cow := fun _ => false) B.mem W
-  have P : Placed ⟨codeAt, ctxAt, frameBase p.text.cfg.maxCallDepth, 0#64⟩ ((Arm64ProgramSim.txPlacement p.text.cfg.maxCallDepth).env (p.image 1).code) p :=
+  have W := Arm64ProgramSim.txPlacement_wf (img := (p.image 1).code) hd (image_small p) B.mem fun _ => false
+  have A := Arm64ProgramSim.txState_call (ra := 0#64) B.mem W
+  have P : Placed ⟨codeAt, ctxAt, frameBase p.text.cfg.maxCallDepth, 0#64⟩ ((Arm64ProgramSim.txPlacement p.text.cfg.maxCallDepth v.mem fun _ => false).env (p.image 1).code) p :=
     { wf := W.env, ctx := rfl, img := W.image, room := W.room, deep := W.deep
       place := ⟨show codeAt ≠ 0#64 by decide, show codeAt.toNat + 2 ^ 32 ≤ 2 ^ 64 by decide⟩ }
-  exact ⟨_, _, (Arm64ProgramSim.txState (Arm64ProgramSim.txPlacement p.text.cfg.maxCallDepth) (p.image 1).code 0#64 (fun _ => false) v, .of v), rfl, P, A, Arm64ProgramSim.tx_at W, rfl, B.stack⟩
+  exact ⟨_, _, (Arm64ProgramSim.txState (Arm64ProgramSim.txPlacement p.text.cfg.maxCallDepth v.mem fun _ => false) (p.image 1).code 0#64 v, .of v), rfl, P, A, Arm64ProgramSim.tx_at W, rfl, B.stack⟩
 
 /-- One image, once the calls it makes run right. -/
 theorem one {R : Hosts X K} (Z : Setting X K R) (d : Nat) (ih : ∀ e, d = e + 1 → Right X K R e) (c : γ) {p : Arm64Site} {env : HostEnv}

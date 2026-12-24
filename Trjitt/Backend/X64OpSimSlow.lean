@@ -51,7 +51,7 @@ def LoadsAt (prof : Profile) (ver : Version) (cfg : AgaveConfig) (env : HostEnv)
     Entry prof.feat env s hi w.bytes.toNat → hi + 8 ≤ top →
     s.cpu.rip = Addr.add env.code.base T → s.cpu.gpr.get rax = addr.toBitVec →
     CodeBuf.LoadedX64 prof.feat s env.code.base img →
-    GuestMapped ver prof.feat env HL m s → HL.Fixed m →
+    GuestMapped ver prof.feat env HL m s →
     ExecReach prof s (fun s' => ∃ res, Returned prof.feat env hi top s res s' ∧
       s'.cpu.vec = s.cpu.vec ∧
       (∀ (feat : Features) (pk : BitVec 32) (acc : Access) (a : Addr),
@@ -257,7 +257,7 @@ theorem load_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List By
   refine ExecReach.trans (site_call (st := st) hsrc hI hrel hhi hroom hle hat.1 hat.2 P.len
     P.size P.tIn P.site) fun s1 A => ?_
   refine ExecReach.mono (hT HL st.vm.mem s1 (hi - 16) env.stack.len w _ A.entry (by omega) A.rip
-    A.raxV A.loaded A.mapped hI.serv.fixed) ?_
+    A.raxV A.loaded A.mapped) ?_
   rintro s' ⟨res, R, hvec, hchk, LT⟩
   have htab : TablesHold ver cfg env top s'.proc.mm.mem :=
     TablesHold.of_bytes hI.env_ok hI.topIn hI.mapped LT.mapped rfl (fun x hx => by

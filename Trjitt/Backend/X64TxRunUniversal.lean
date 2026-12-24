@@ -31,11 +31,11 @@ theorem pass_tx_run_mem_at (opt : VerifiedPackedPass packedSemantics.runFuel) (v
     (wf : TargetIrWf (opt.run (liftVerifiedProgramWithRaw prog text))) (hh : SameHeader (opt.run (liftVerifiedProgramWithRaw prog text)) (liftVerifiedProgramWithRaw prog text))
     (order : Array UInt32) (hcode : 3 * (compileX64 (opt.run (liftVerifiedProgramWithRaw prog text)) (planIn order (opt.run (liftVerifiedProgramWithRaw prog text)))).code.size < 2 ^ 31)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem cow)
+    {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
     (hmem : P.answers = true → X64OpSimCall.AnswersMem sys cfg) (hsize : (compileX64 (opt.run (liftVerifiedProgramWithRaw prog text)) (planIn order (opt.run (liftVerifiedProgramWithRaw prog text)))).code.size < P.codeLen)
     (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
     TxRunsMemAt arch P ver (compileX64 (opt.run (liftVerifiedProgramWithRaw prog text)) (planIn order (opt.run (liftVerifiedProgramWithRaw prog text)))).code
-      hsys cow vm code vmF pos := by
+      hsys vm code vmF pos := by
   obtain ⟨h1, h2, -⟩ := verifyProgramWithConfig_raw_operandOk verified
   have e1 : (opt.run (liftVerifiedProgramWithRaw prog text)).version = ver := hh.1.trans h1
   have e2 : (opt.run (liftVerifiedProgramWithRaw prog text)).cfg = cfg := hh.2.1.trans h2
@@ -49,33 +49,33 @@ theorem pass_tx_run_mem_at (opt : VerifiedPackedPass packedSemantics.runFuel) (v
   | halt code' vmF' =>
     intro hs
     obtain ⟨rfl, q1, q2, q3, q4, q5⟩ := hs
-    have h := image_tx_run_mem_at wf order hcode arch hsys hwf fuel (P := P) (cow := cow) (by rw [e2]; exact hP) (by rw [e2]; exact hmem) hsize S' pos ho
+    have h := image_tx_run_mem_at wf order hcode arch hsys hwf fuel (P := P) (by rw [e2]; exact hP) (by rw [e2]; exact hmem) hsize S' pos ho
     rw [e1] at h
     exact h.congr q1.symm q2.symm q4.symm fun e => (q5 e).symm
 
 /-- **Every verified program, compiled as it is.** -/
 theorem solana_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23)
     (order : Array UInt32) (hcode : 3 * (compileX64 (liftVerifiedProgramWithRaw prog text) (planIn order (liftVerifiedProgramWithRaw prog text))).code.size < 2 ^ 31)
-    (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem cow)
+    (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
     (hmem : P.answers = true → c.vm = cfg) (hsize : (compileX64 (liftVerifiedProgramWithRaw prog text) (planIn order (liftVerifiedProgramWithRaw prog text))).code.size < P.codeLen)
     (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat) (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
     TxRunsMemAt arch P ver (compileX64 (liftVerifiedProgramWithRaw prog text) (planIn order (liftVerifiedProgramWithRaw prog text))).code
-      (solanaBuiltin_memorySyscalls c) cow vm code vmF pos := by
+      (solanaBuiltin_memorySyscalls c) vm code vmF pos := by
   obtain ⟨h1, h2, -⟩ := verifyProgramWithConfig_raw_operandOk verified
   have e1 : (liftVerifiedProgramWithRaw prog text).version = ver := h1
   have e2 : (liftVerifiedProgramWithRaw prog text).cfg = cfg := h2
   have h := image_tx_run_mem_at (verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ verified hsz) order hcode arch (solanaBuiltin_memorySyscalls c) (solanaBuiltin_targetWf c) fuel
-    (P := P) (cow := cow) (by rw [e2]; exact hP) (fun h => ⟨c, (hmem h).trans e2.symm, fun _ _ _ => rfl⟩) hsize S pos ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry cfg prog verified (by omega) _ fuel vm).trans hrun)
+    (P := P) (by rw [e2]; exact hP) (fun h => ⟨c, (hmem h).trans e2.symm, fun _ _ _ => rfl⟩) hsize S pos ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry cfg prog verified (by omega) _ fuel vm).trans hrun)
   rw [e1] at h; exact h
 
 /-- **Every verified program through the Quick pipeline**, for any syscalls that write guest memory only. -/
 theorem quick_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = FusedPipeline.optimizePackedQuick.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem cow)
+    {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
     (hmem : P.answers = true → X64OpSimCall.AnswersMem sys cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen)
     (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
-    TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code hsys cow vm code vmF pos := by
+    TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code hsys vm code vmF pos := by
   have h1 := optimizePackedQuick_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ verified hsz) (fresh_lifted prog text)
   have h2 := SameHeader.of_hdr (FusedPipeline.optimizePackedQuick_hdr (liftVerifiedProgramWithRaw prog text))
   generalize FusedPipeline.optimizePackedQuick = opt at *
@@ -86,10 +86,10 @@ theorem quick_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry c
 theorem full_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem cow)
+    {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
     (hmem : P.answers = true → X64OpSimCall.AnswersMem sys cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen)
     (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
-    TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code hsys cow vm code vmF pos := by
+    TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code hsys vm code vmF pos := by
   have h1 := optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ verified hsz) (fresh_lifted prog text)
   have h2 := optimizePackedFusedFull_header (liftVerifiedProgramWithRaw prog text)
   generalize FusedPipeline.optimizePackedFusedFull = opt at *
@@ -99,19 +99,19 @@ theorem full_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cf
 /-- **A Solana program through the Quick pipeline**, with the built-in syscalls. -/
 theorem quick_solana_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = FusedPipeline.optimizePackedQuick.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
-    (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem cow)
+    (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
     (hmem : P.answers = true → c.vm = cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen) (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
-    TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code (solanaBuiltin_memorySyscalls c) cow vm code vmF pos :=
+    TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code (solanaBuiltin_memorySyscalls c) vm code vmF pos :=
   quick_tx_run_mem_at verified hcfg hsz hir order hcode arch _ (solanaBuiltin_targetWf c) fuel hP (fun h => ⟨c, hmem h, fun _ _ _ => rfl⟩) hsize S pos hrun
 
 /-- **A Solana program through the full pipeline**, with the built-in syscalls. -/
 theorem full_solana_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
-    (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem cow)
+    (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
     (hmem : P.answers = true → c.vm = cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen) (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
-    TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code (solanaBuiltin_memorySyscalls c) cow vm code vmF pos :=
+    TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code (solanaBuiltin_memorySyscalls c) vm code vmF pos :=
   full_tx_run_mem_at verified hcfg hsz hir order hcode arch _ (solanaBuiltin_targetWf c) fuel hP (fun h => ⟨c, hmem h, fun _ _ _ => rfl⟩) hsize S pos hrun
 
 /-! ## In the placement that serves every transaction -/

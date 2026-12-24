@@ -24,29 +24,35 @@ open Trjitt.Backend.X64StoreFaultGuest (Within)
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
 
 /-- A served access has a non-null host address: 0 means "no region" to the caller. -/
-theorem host_ne_zero (hm : GuestMapped ver env L m s) (hL : L.Fixed m) {p : MemRegion × BitVec 64}
+theorem host_ne_zero (hm : GuestMapped ver env L m s) {p : MemRegion × BitVec 64}
     (hp : p ∈ placed L m) {v : UInt64} {n : Nat} (hn : 1 ≤ n) (hin : Within p.1 v n) :
     p.2 + BitVec.ofNat 64 (v.toNat - p.1.vaddr.toNat) ≠ 0#64 := by
-  have own : ∃ sp, L.Owns m sp ∧ sp.base = p.2 ∧ sp.len = p.1.data.size := by
+  -- the first byte lies in a span that the guest owns
+  have own : ∃ sp o, L.Owns m sp ∧ p.2 + BitVec.ofNat 64 (v.toNat - p.1.vaddr.toNat) = sp.base + BitVec.ofNat 64 o ∧ o < sp.len := by
+    obtain ⟨h1, h2⟩ := hin
     simp only [placed, List.mem_cons, List.mem_map, List.mem_range] at hp
-    rcases hp with rfl | rfl | rfl | rfl | ⟨i, hi, rfl⟩
-    · exact ⟨_, .flat .stack, rfl, rfl⟩
-    · exact ⟨_, .flat .input, rfl, rfl⟩
-    · exact ⟨_, .flat .heap, rfl, rfl⟩
-    · exact ⟨_, .flat .rodata, rfl, rfl⟩
-    · exact ⟨_, .ext i hi, rfl, (hm.ext_rel i hi).len_eq (hL i hi)⟩
-  obtain ⟨sp, ho, hb, hl⟩ := own
-  have h2 := hin.2
+    rcases hp with rfl | rfl | rfl | rfl | ⟨k, hk, rfl⟩
+    · exact ⟨_, _, .flat .stack, rfl, by show _ < m.stack.data.size; dsimp only at h2 ⊢; omega⟩
+    · exact ⟨_, _, .flat .input, rfl, by show _ < m.input.data.size; dsimp only at h2 ⊢; omega⟩
+    · exact ⟨_, _, .flat .heap, rfl, by show _ < m.heap.data.size; dsimp only at h2 ⊢; omega⟩
+    · exact ⟨_, _, .flat .rodata, rfl, by show _ < m.rodata.data.size; dsimp only at h2 ⊢; omega⟩
+    · have hz := piece_size hm hk
+      dsimp only at h1 h2
+      have h1 : (L.ext k).vmAddr.toNat ≤ v.toNat := h1
+      have h2 : v.toNat - (L.ext k).vmAddr.toNat + n ≤ (L.ext k).len.toNat := by rw [← hz]; exact h2
+      obtain ⟨a, b, c⟩ := hm.ext_ok.owned hk h1 h2
+      exact ⟨_, _, a, b, by omega⟩
+  obtain ⟨sp, o, ho, he, hl⟩ := own
   have hc := hm.owned_canon sp ho
   have h0 := hm.owned_nonnull sp ho (by omega)
   unfold HostSpan.canonicalLa48 la48UserLimit at hc
-  rw [hb] at hc h0
+  rw [he]
   intro hz
   have hz := congrArg BitVec.toNat hz
   rw [add_toNat (by omega)] at hz
   apply h0
   apply BitVec.eq_of_toNat_eq
-  show p.2.toNat = 0
+  show sp.base.toNat = 0
   simp only [BitVec.toNat_ofNat, Nat.zero_mod] at hz
   omega
 
@@ -117,7 +123,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
     (hH : -(2 ^ 25 : Int) ≤ (H : Int) - (i + 2 : Nat) ∧ (H : Int) - (i + 2 : Nat) < 2 ^ 25)
     (hF : -(2 ^ 18 : Int) ≤ (F : Int) - (i + 4 : Nat) ∧ (F : Int) - (i + 4 : Nat) < 2 ^ 18)
     (hw : HelperAt false base H s (loadHelperWords ver))
-    (hm : GuestMapped ver env L m s) (hwf : EnvWf env) (hL : L.Fixed m)
+    (hm : GuestMapped ver env L m s) (hwf : EnvWf env)
     (hx : r (.GPR xCtx) s = env.ctx)
     (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧
       (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len)
@@ -179,7 +185,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
     rw [show (16 : Int) * (-1) = -16 by decide, show BitVec.ofInt 64 (-16) = -16#64 by decide,
       ← BitVec.sub_eq_add_neg]))
   obtain ⟨kh, t4, r4, ret, ans⟩ := loadHelperAt ver base H t3 p3 f3.err a3 (by rw [sp3, n16]; omega)
-    (hw.of_program pr3) hm3 hwf hL x3 v w v3 ((k3 xTmp2 (by decide) (by decide)).trans n1)
+    (hw.of_program pr3) hm3 hwf x3 v w v3 ((k3 xTmp2 (by decide) (by decide)).trans n1)
   have pr4 : t4.program = s.program := ret.program.trans pr3
   have sp4 : r (.GPR 31#5) t4 = r (.GPR 31#5) s - 16#64 :=
     (ret.gpr _ (by decide) (by decide) (by decide)).trans sp3
@@ -226,7 +232,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
   have kept6 : Kept s t6 none := ⟨f6.err, f6.prog.trans pr5,
     fun rn h1 h2 h3 h4 => (all6 rn).trans (kept5.gpr rn h1 h2 h3 h4),
     fun a ha hh => (congrFun f6.mem_eq_of_pure a).trans (kept5.mem a ha hh)⟩
-  have served := load_served hm hL w v
+  have served := load_served hm w v
   revert served ans5
   cases (if 2 ^ 64 ≤ v.toBitVec.toNat + (BitVec.ofNat 64 w.bytes.toNat - 1#64).toNat then none
       else serve ((placed L m).map entryOf) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat)) with
@@ -245,7 +251,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
       rw [ans5]
       show e.host + (v.toBitVec - e.vm) ≠ 0#64
       rw [hhost]
-      exact host_ne_zero hm hL hp (memWidth_bytes_pos w).1 hin
+      exact host_ne_zero hm hp (memWidth_bytes_pos w).1 hin
     rw [ite_eq_right hne] at p6
     obtain ⟨f7, p7, d7⟩ := (stepSpec_loadWidth0 defaultZoneMap (wordAddr base (i + 5)) w dst xTmp1 hd
       (by decide)).sound t6 f6.err ⟨p6, fetch_of (f6.prog.trans pr5) w5⟩
@@ -262,7 +268,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
     rw [d7, a6]
     refine lnsym_read_mem_bytes_eq_readRegionBytes t6 p.2 p.1 w _ (fun k hk => ?_)
     rw [BitVec.add_assoc, ← BitVec.ofNat_add]
-    exact placed_synced hm6 hL p hp _ (by have := hin.2; omega)
+    exact placed_synced hm6 p hp _ (by have := hin.2; omega)
 
 #trjitt_verify_axioms host_ne_zero
 #trjitt_verify_axioms slowLoad

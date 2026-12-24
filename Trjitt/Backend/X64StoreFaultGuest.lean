@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64HostOracle
+import Trjitt.Backend.RegionTable
 
 /-!
 # Guest side of the store slow path
@@ -8,11 +8,11 @@ translate helper computes:
 
 * which region a store lands in (`store_flat`, `store_ext`, `store_none`, `store_isSome_iff`),
   and that 64-bit wrap is always a fault (`store_wrap`);
-* what each decision of the ext-table path means for the guest (`HostLayout.Candidate` and the
-  `candidate_*` lemmas, `storeHit_candidate`);
+* what each decision of the ext-table path means for the guest (`Candidate` and the
+  `candidate_*` lemmas);
 * the binary search as a step function on `(lo, hi)` (`bsStep`, `BsInv`, `bsRun_spec`);
 * that the host store at the translated address re-establishes `GuestMapped` for the guest
-  result (`guestMapped_store_flat`, `guestMapped_store_ext`).
+  result (`guestMapped_store_flat`, `guestMapped_store_home`).
 -/
 
 namespace Trjitt.Backend.X64StoreFaultGuest
@@ -161,22 +161,6 @@ theorem ext_within_unique (hm : GuestMapped ver feat env L m s) {i j : Nat}
   · have := hm.ext_sorted i j hlt hj; omega
   · exact heq
   · have := hm.ext_sorted j i hgt hi; omega
-
-/-- The ext region containing an access is the last one that starts at or below it. -/
-theorem ext_within_last (hm : GuestMapped ver feat env L m s) {i : Nat}
-    (hi : i < m.extRegions.size) {addr : UInt64} {len : Nat} (hlen : 1 ≤ len)
-    (h : Within (m.extRegions[i]!) addr len) (j : Nat) (hj : j < m.extRegions.size) :
-    (m.extRegions[j]!).vaddr.toNat ≤ addr.toNat ↔ j ≤ i := by
-  obtain ⟨a1, a2⟩ := h
-  constructor
-  · intro hle
-    by_cases hji : j ≤ i
-    · exact hji
-    · have := hm.ext_sorted i j (by omega) hj; omega
-  · intro hji
-    rcases Nat.lt_or_eq_of_le hji with hlt | heq
-    · have := hm.ext_sorted j i hlt hi; omega
-    · subst heq; exact a1
 
 /-! ## 2. Where a guest store lands -/
 
@@ -364,41 +348,56 @@ theorem store_wrap (hm : GuestMapped ver feat env L m s)
 
 /-! ## 3. The ext-table path -/
 
-/-- `c` is the last ext-table index whose `vm_addr` is at most `addr`: the entry the native
-    binary search selects. -/
-structure Candidate (L : HostLayout) (m : GuestMem) (addr : UInt64) (c : Nat) : Prop where
-  lt   : c < m.extRegions.size
-  le   : (L.ext c).vmAddr.toNat ≤ addr.toNat
-  last : ∀ j, c < j → j < m.extRegions.size → addr.toNat < (L.ext j).vmAddr.toNat
+theorem regions_of_mapped (hm : GuestMapped ver feat env L m s) : Regions m :=
+  ⟨hm.flat_vaddr, hm.flat_size, hm.ext_sorted, hm.ext_nowrap, hm.ext_flat_disj⟩
 
-theorem Candidate.unique {addr : UInt64} {c c' : Nat} (h : Candidate L m addr c)
-    (h' : Candidate L m addr c') : c = c' := by
-  rcases Nat.lt_trichotomy c c' with hlt | heq | hgt
-  · have := h.last c' hlt h'.lt; have := h'.le; omega
-  · exact heq
-  · have := h'.last c hgt h.lt; have := h.le; omega
+/-- No region wraps. -/
+theorem region_nowrap (hm : GuestMapped ver feat env L m s) {o : Owner} (ho : o.Valid m) :
+    (regionOf m o).vaddr.toNat + (regionOf m o).data.size ≤ 2 ^ 64 := by
+  cases o with
+  | flat rid =>
+    show (getRegion m rid).vaddr.toNat + (getRegion m rid).data.size ≤ _
+    by_cases hr : rid = .rodata
+    · subst hr; exact hm.rodata_nowrap
+    · have h1 := hm.flat_size rid hr
+      have h2 := flatBase_toNat rid
+      have h3 : flatTag rid ≤ 4 := by cases rid <;> decide
+      rw [hm.flat_vaddr rid hr, h2]; omega
+  | table => show (0 : UInt64).toNat + 0 ≤ _; decide
+  | ext i => exact hm.ext_nowrap i ho
 
-theorem ext_vmAddr (hm : GuestMapped ver feat env L m s) {i : Nat} (hi : i < m.extRegions.size) :
-    (L.ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := by
-  rw [(hm.ext_rel i hi).vaddr_eq]; rfl
+/-- Every region's bytes are in step with the host. -/
+theorem owner_sync (hm : GuestMapped ver feat env L m s) {o : Owner} (ho : o.Valid m) :
+    X86RegionBytesSynced (L.base o) (regionOf m o) s.proc.mm.mem := by
+  cases o with
+  | flat rid => exact hm.flat_sync rid
+  | table => exact fun i hi => absurd hi (Nat.not_lt_zero i)
+  | ext i => exact hm.ext_sync i ho
 
-/-- The ext table fits below `2 ^ 47`, so it has fewer than `2 ^ 42` entries. -/
-theorem ext_table_bound (hm : GuestMapped ver feat env L m s) :
-    L.extPtr.toNat + 32 * m.extRegions.size < 2 ^ 47 :=
+/-- Guest memory after a store into the region of an owner, at offset `o`. -/
+def writeOwner (m : GuestMem) : Owner → Nat → MemWidth → UInt64 → GuestMem
+  | .flat rid, o, w, v => writeRegionBytes m rid o w v
+  | .table, _, _, _ => m
+  | .ext i, o, w, v => writeExtRegionBytes m i o w v
+
+/-- A store inside a region an entry may show is decided by that region alone. -/
+theorem store_shown (hm : GuestMapped ver feat env L m s) (hcfg : cfg.enableStackFrameGaps = false) {o : Owner} (ho : Shown m o)
+    {w : MemWidth} {addr : UInt64} (v : UInt64) (hin : Within (regionOf m o) addr w.bytes.toNat) :
+    m.storeWithCfg cfg w addr v =
+      if (regionOf m o).writable then some (writeOwner m o (addr.toNat - (regionOf m o).vaddr.toNat) w v) else none := by
+  cases o with
+  | table => exact absurd rfl ho.2.1
+  | flat rid => exact store_flat hm hcfg (fun e => ho.2.2 (by rw [e])) v hin
+  | ext i => exact store_ext hm hcfg ho.1 v hin
+
+/-- The table fits below `2 ^ 47`, so it has fewer than `2 ^ 42` entries. -/
+theorem ext_table_bound (hm : GuestMapped ver feat env L m s) : L.extPtr.toNat + 32 * L.count < 2 ^ 47 :=
   hm.owned_canon _ .table
 
-/-- The search keys are nondecreasing. -/
-theorem ext_key_mono (hm : GuestMapped ver feat env L m s) {i j : Nat} (hij : i ≤ j)
-    (hj : j < m.extRegions.size) : (L.ext i).vmAddr.toNat ≤ (L.ext j).vmAddr.toNat := by
-  rw [ext_vmAddr hm (by omega), ext_vmAddr hm hj]
-  rcases Nat.lt_or_eq_of_le hij with hlt | heq
-  · have := hm.ext_sorted i j hlt hj; omega
-  · subst heq; exact Nat.le_refl _
-
 /-- The index the search returns, as the count `lo` of keys at most `addr`. -/
-theorem candidate_of_count {addr : UInt64} {lo : Nat} (hlo : lo ≤ m.extRegions.size)
-    (hcount : ∀ i, i < m.extRegions.size → ((L.ext i).vmAddr.toNat ≤ addr.toNat ↔ i < lo))
-    (hpos : 0 < lo) : Candidate L m addr (lo - 1) where
+theorem candidate_of_count {addr : UInt64} {lo : Nat} (hlo : lo ≤ L.count)
+    (hcount : ∀ i, i < L.count → ((L.ext i).vmAddr.toNat ≤ addr.toNat ↔ i < lo))
+    (hpos : 0 < lo) : Candidate L addr (lo - 1) where
   lt := by omega
   le := (hcount (lo - 1) (by omega)).mpr (by omega)
   last := fun j hj1 hj2 => by
@@ -408,100 +407,83 @@ theorem candidate_of_count {addr : UInt64} {lo : Nat} (hlo : lo ≤ m.extRegions
     · omega
 
 theorem no_candidate_of_count {addr : UInt64}
-    (hcount : ∀ i, i < m.extRegions.size → ((L.ext i).vmAddr.toNat ≤ addr.toNat ↔ i < 0))
-    (j : Nat) (hj : j < m.extRegions.size) : addr.toNat < (L.ext j).vmAddr.toNat := by
+    (hcount : ∀ i, i < L.count → ((L.ext i).vmAddr.toNat ≤ addr.toNat ↔ i < 0))
+    (j : Nat) (hj : j < L.count) : addr.toNat < (L.ext j).vmAddr.toNat := by
   have := hcount j hj
   by_cases h : (L.ext j).vmAddr.toNat ≤ addr.toNat
   · have := this.mp h; omega
   · omega
 
-/-- Only the candidate can contain the access. -/
-theorem candidate_within (hm : GuestMapped ver feat env L m s) {addr : UInt64} {c : Nat}
-    (hc : Candidate L m addr c) {len : Nat} (hlen : 1 ≤ len) {i : Nat}
-    (hi : i < m.extRegions.size) (h : Within (m.extRegions[i]!) addr len) : i = c := by
-  have hlast := ext_within_last hm hi hlen h
-  have hci : c ≤ i := (hlast c hc.lt).mp (by rw [← ext_vmAddr hm hc.lt]; exact hc.le)
-  rcases Nat.lt_or_eq_of_le hci with hlt | heq
-  · have h1 := hc.last i hlt hi
-    rw [ext_vmAddr hm hi] at h1
-    have := h.1; omega
-  · exact heq.symm
+/-- **The search never misses**: the candidate of an access of up to 8 bytes inside an account shows all of it. -/
+theorem candidate_holds (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len : Nat} (h1 : 1 ≤ len) (h8 : len ≤ 8) {i : Nat}
+    (hi : i < m.extRegions.size) (h : Within (m.extRegions[i]!) addr len) :
+    ∃ c, Candidate L addr c ∧ L.home c = .ext i ∧ addr.toNat - (L.ext c).vmAddr.toNat + len ≤ (L.ext c).len.toNat := by
+  obtain ⟨a1, a2⟩ := h
+  obtain ⟨c, hc, hh, he⟩ := hm.ext_ok.covers i hi addr len h1 h8 a1 (by omega)
+  exact ⟨c, hc, hh, by have := hc.le; omega⟩
 
-/-- Inside the host length of the candidate is inside its guest region. -/
+/-- Bytes inside an entry are inside the region it shows. -/
+theorem entry_within (hm : GuestMapped ver feat env L m s) {addr : UInt64} {c len : Nat} (hc : c < L.count)
+    (hle : (L.ext c).vmAddr.toNat ≤ addr.toNat) (hb : addr.toNat - (L.ext c).vmAddr.toNat + len ≤ (L.ext c).len.toNat) :
+    Within (regionOf m (L.home c)) addr len := by
+  have := (hm.ext_ok.piece c hc).lo
+  have := (hm.ext_ok.piece c hc).hi
+  unfold Within; omega
+
 theorem candidate_within_host (hm : GuestMapped ver feat env L m s) {addr : UInt64} {c : Nat}
-    (hc : Candidate L m addr c) {len : Nat}
+    (hc : Candidate L addr c) {len : Nat}
     (hb : addr.toNat - (L.ext c).vmAddr.toNat + len ≤ (L.ext c).len.toNat) :
-    Within (m.extRegions[c]!) addr len := by
-  have hle := hc.le
-  have hlen := (hm.ext_rel c hc.lt).len_le
-  rw [ext_vmAddr hm hc.lt] at hle hb
-  exact ⟨hle, by omega⟩
+    Within (regionOf m (L.home c)) addr len := entry_within hm hc.lt hc.le hb
 
-/-- With a candidate, the guest accepts an ext store exactly when the candidate's region is
-    writable and contains it. -/
-theorem candidate_extStoreOk_iff (hm : GuestMapped ver feat env L m s) {addr : UInt64} {c : Nat}
-    (hc : Candidate L m addr c) {len : Nat} (hlen : 1 ≤ len) :
-    GuestExtStoreOk m addr len ↔
-      ((m.extRegions[c]!).writable = true ∧ Within (m.extRegions[c]!) addr len) := by
-  constructor
-  · rintro ⟨i, hi, hw, h1, h2⟩
-    have := candidate_within hm hc hlen hi ⟨h1, h2⟩
-    subst this
-    exact ⟨hw, h1, h2⟩
-  · rintro ⟨hw, h1, h2⟩
-    exact ⟨c, hc.lt, hw, h1, h2⟩
-
-/-- In host bounds, `flags &&& 3 = 1` or `2`: the guest store succeeds in the candidate's region
-    at offset `addr - vm_addr`. With `1` the native code returns `host_ptr + (addr - vm_addr)`;
-    with `2` it asks the host first. -/
-theorem candidate_writable (hm : GuestMapped ver feat env L m s)
+/-- Bytes inside an entry with `flags &&& 3 = 1` or `2`: the guest store succeeds, in the region the entry shows. -/
+theorem entry_writable (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} {c : Nat}
-    (hc : Candidate L m addr c) (v : UInt64)
+    (hc : c < L.count) (hle : (L.ext c).vmAddr.toNat ≤ addr.toNat) (v : UInt64)
     (hb : addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat ≤ (L.ext c).len.toNat)
     (hf : (L.ext c).flags &&& 3 = 1 ∨ (L.ext c).flags &&& 3 = 2) :
     m.storeWithCfg cfg w addr v =
-      some (writeExtRegionBytes m c (addr.toNat - (L.ext c).vmAddr.toNat) w v) := by
-  have hin := candidate_within_host hm hc hb
-  rw [store_ext hm hcfg hc.lt v hin, ((hm.ext_rel c hc.lt).writable_iff).mpr hf,
-    ext_vmAddr hm hc.lt]
+      some (writeOwner m (L.home c) (addr.toNat - (regionOf m (L.home c)).vaddr.toNat) w v) := by
+  rw [store_shown hm hcfg (hm.ext_ok.home c hc) v (entry_within hm hc hle hb), ((hm.ext_ok.piece c hc).writable_iff).mpr hf]
   rfl
+
+/-- With `1` the native code returns `host_ptr + (addr - vm_addr)`; with `2` it asks the host first. -/
+theorem candidate_writable (hm : GuestMapped ver feat env L m s)
+    (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} {c : Nat}
+    (hc : Candidate L addr c) (v : UInt64)
+    (hb : addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat ≤ (L.ext c).len.toNat)
+    (hf : (L.ext c).flags &&& 3 = 1 ∨ (L.ext c).flags &&& 3 = 2) :
+    m.storeWithCfg cfg w addr v =
+      some (writeOwner m (L.home c) (addr.toNat - (regionOf m (L.home c)).vaddr.toNat) w v) :=
+  entry_writable hm hcfg hc.lt hc.le v hb hf
 
 /-- In host bounds and `flags &&& 3` neither `1` nor `2`: the guest region is read-only. -/
 theorem candidate_readonly (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} {c : Nat}
-    (hc : Candidate L m addr c) (v : UInt64)
+    (hc : Candidate L addr c) (v : UInt64)
     (hb : addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat ≤ (L.ext c).len.toNat)
     (hf1 : (L.ext c).flags &&& 3 ≠ 1) (hf2 : (L.ext c).flags &&& 3 ≠ 2) :
     m.storeWithCfg cfg w addr v = none := by
-  have hin := candidate_within_host hm hc hb
-  have hw : (m.extRegions[c]!).writable = false := by
-    cases h : (m.extRegions[c]!).writable
+  have hw : (regionOf m (L.home c)).writable = false := by
+    cases h : (regionOf m (L.home c)).writable
     · rfl
-    · rcases ((hm.ext_rel c hc.lt).writable_iff).mp h with h1 | h1
+    · rcases ((hm.ext_ok.piece c hc.lt).writable_iff).mp h with h1 | h1
       · exact absurd h1 hf1
       · exact absurd h1 hf2
-  rw [store_ext hm hcfg hc.lt v hin, hw]
+  rw [store_shown hm hcfg (hm.ext_ok.home c hc.lt) v (candidate_within_host hm hc hb), hw]
   rfl
 
-/-- Past the host length of a candidate that is neither `COW` nor `GROWABLE`, after the flat
-    tries missed: the guest store fails. -/
-theorem candidate_oob_fixed (hm : GuestMapped ver feat env L m s)
+/-- Past the end of the candidate, after the flat tries missed: the guest store fails, whatever the entry's flags say. -/
+theorem candidate_oob (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} {c : Nat}
-    (hc : Candidate L m addr c) (v : UInt64)
+    (hc : Candidate L addr c) (v : UInt64)
     (hflat : ∀ rid, rid ≠ .rodata → Within (getRegion m rid) addr w.bytes.toNat →
       (getRegion m rid).writable = false)
-    (hnb : (L.ext c).len.toNat < addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat)
-    (hf : (L.ext c).flags &&& 6 = 0) :
+    (hnb : (L.ext c).len.toNat < addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat) :
     m.storeWithCfg cfg w addr v = none := by
   apply store_none hm hcfg v hflat
   intro i hi hin
-  have := candidate_within hm hc (memWidth_bytes_pos w) hi hin
-  subst this
-  have hlen := (hm.ext_rel i hi).len_eq (by
-    have h4 : (4 : BitVec 32) = 6 &&& 4 := by decide
-    rw [h4, ← BitVec.and_assoc, hf]; decide)
-  rw [ext_vmAddr hm hi] at hnb
-  have := hin.2
+  obtain ⟨c', hc', -, hb⟩ := candidate_holds hm (memWidth_bytes_pos w) (memWidth_bytes_le w) hi hin
+  rw [← hc.unique hc'] at hb
   omega
 
 /-- No entry starts at or below `addr` (an empty table included), after the flat tries missed:
@@ -510,49 +492,25 @@ theorem no_candidate_none (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} (v : UInt64)
     (hflat : ∀ rid, rid ≠ .rodata → Within (getRegion m rid) addr w.bytes.toNat →
       (getRegion m rid).writable = false)
-    (hnc : ∀ j, j < m.extRegions.size → addr.toNat < (L.ext j).vmAddr.toNat) :
+    (hnc : ∀ j, j < L.count → addr.toNat < (L.ext j).vmAddr.toNat) :
     m.storeWithCfg cfg w addr v = none := by
   apply store_none hm hcfg v hflat
   intro i hi hin
-  have h1 := hnc i hi
-  rw [ext_vmAddr hm hi] at h1
-  have := hin.1
+  obtain ⟨c, hc, -⟩ := candidate_holds hm (memWidth_bytes_pos w) (memWidth_bytes_le w) hi hin
+  have := hnc c hc.lt
+  have := hc.le
   omega
-
-/-- A `StoreHit` entry is the candidate, in host bounds, with `flags &&& 3 = 1`. -/
-theorem storeHit_candidate (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len : Nat}
-    (hlen : 1 ≤ len) (h : L.StoreHit m addr len) :
-    ∃ c, Candidate L m addr c ∧ (L.ext c).flags &&& 3 = 1 ∧
-      addr.toNat - (L.ext c).vmAddr.toNat + len ≤ (L.ext c).len.toNat := by
-  obtain ⟨i, hi, hf, h1, h2⟩ := h
-  have hle := (hm.ext_rel i hi).len_le
-  have hin : Within (m.extRegions[i]!) addr len := by
-    rw [ext_vmAddr hm hi] at h1 h2
-    exact ⟨h1, by omega⟩
-  refine ⟨i, ⟨hi, h1, fun j hj1 hj2 => ?_⟩, hf, h2⟩
-  have hlast := (ext_within_last hm hi hlen hin j hj2)
-  rw [ext_vmAddr hm hj2]
-  by_cases hc : (m.extRegions[j]!).vaddr.toNat ≤ addr.toNat
-  · have := hlast.mp hc; omega
-  · omega
 
 /-- After a successful fault callback the guest store succeeds, in the entry the retry finds. -/
 theorem storeHit_store (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} (v : UInt64)
-    (h : L.StoreHit m addr w.bytes.toNat) :
-    ∃ c, Candidate L m addr c ∧ (L.ext c).flags &&& 3 = 1 ∧
+    (h : L.StoreHit addr w.bytes.toNat) :
+    ∃ c, Candidate L addr c ∧ (L.ext c).flags &&& 3 = 1 ∧
       addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat ≤ (L.ext c).len.toNat ∧
       m.storeWithCfg cfg w addr v =
-        some (writeExtRegionBytes m c (addr.toNat - (L.ext c).vmAddr.toNat) w v) := by
-  obtain ⟨c, hc, hf, hb⟩ := storeHit_candidate hm (memWidth_bytes_pos w) h
+        some (writeOwner m (L.home c) (addr.toNat - (regionOf m (L.home c)).vaddr.toNat) w v) := by
+  obtain ⟨c, hc, hf, hb⟩ := h
   exact ⟨c, hc, hf, hb, candidate_writable hm hcfg hc v hb (Or.inl hf)⟩
-
-theorem storeHit_extStoreOk (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len : Nat}
-    (h : L.StoreHit m addr len) : GuestExtStoreOk m addr len := by
-  obtain ⟨i, hi, hf, h1, h2⟩ := h
-  have hle := (hm.ext_rel i hi).len_le
-  rw [ext_vmAddr hm hi] at h1 h2
-  exact ⟨i, hi, ((hm.ext_rel i hi).writable_iff).mpr (Or.inl hf), h1, by omega⟩
 
 end Mapped
 
@@ -563,13 +521,11 @@ end Mapped
 #trjitt_verify_axioms store_none
 #trjitt_verify_axioms store_isSome_iff
 #trjitt_verify_axioms store_wrap
-#trjitt_verify_axioms candidate_within
-#trjitt_verify_axioms candidate_extStoreOk_iff
+#trjitt_verify_axioms candidate_holds
 #trjitt_verify_axioms candidate_writable
 #trjitt_verify_axioms candidate_readonly
-#trjitt_verify_axioms candidate_oob_fixed
+#trjitt_verify_axioms candidate_oob
 #trjitt_verify_axioms no_candidate_none
-#trjitt_verify_axioms storeHit_candidate
 #trjitt_verify_axioms storeHit_store
 
 /-! ## 4. The binary search -/
@@ -674,11 +630,11 @@ theorem bsRun_search {key : Nat → Nat} {x n : Nat}
 
 /-- The exit state of the search over the ext table names the candidate, or shows there is
     none. -/
-theorem candidate_of_bsInv {L : HostLayout} {m : GuestMem} {addr : UInt64} {p : Nat × Nat}
-    (h : BsInv (fun i => (L.ext i).vmAddr.toNat) addr.toNat m.extRegions.size p)
+theorem candidate_of_bsInv {L : HostLayout} {addr : UInt64} {p : Nat × Nat}
+    (h : BsInv (fun i => (L.ext i).vmAddr.toNat) addr.toNat L.count p)
     (hge : ¬ p.1 < p.2) :
-    (0 < p.1 → Candidate L m addr (p.1 - 1)) ∧
-    (p.1 = 0 → ∀ j, j < m.extRegions.size → addr.toNat < (L.ext j).vmAddr.toNat) := by
+    (0 < p.1 → Candidate L addr (p.1 - 1)) ∧
+    (p.1 = 0 → ∀ j, j < L.count → addr.toNat < (L.ext j).vmAddr.toNat) := by
   obtain ⟨_, hle, hcount⟩ := bsInv_done h hge
   refine ⟨fun hpos => candidate_of_count hle hcount hpos, fun h0 j hj => ?_⟩
   rw [h0] at hcount
@@ -692,13 +648,6 @@ theorem candidate_of_bsInv {L : HostLayout} {m : GuestMem} {addr : UInt64} {p : 
 #trjitt_verify_axioms candidate_of_bsInv
 
 /-! ## 5. The host store -/
-
-theorem owns_span {L : HostLayout} {m : GuestMem} {o : Owner} (h : o.Valid m) :
-    L.Owns m (span L m o) := by
-  cases o with
-  | flat rid => exact .flat rid
-  | table => exact .table
-  | ext i => exact .ext i h
 
 theorem toBytesLE_getElem_u64 (val : UInt64) (n k : Nat) (hk : k < n) (hn : n ≤ 8) :
     (ZellicX86.toBytesLE val.toBitVec n)[k]'(by rw [zellicX86_toBytesLE_length]; exact hk) =
@@ -847,16 +796,12 @@ theorem guestMapped_of_write {o₀ : Owner} {off : Nat} {bs : List Byte}
     (hflatS : ∀ rid, Owner.flat rid = o₀ →
       X86RegionBytesSynced (L.flatPtr rid) (getRegion m' rid) s'.proc.mm.mem)
     (hextS : ∀ i, i < m.extRegions.size → Owner.ext i = o₀ →
-      (∀ k, k < (L.ext i).len.toNat →
-        s'.proc.mm.mem.readByte ((L.ext i).hostPtr.add k) =
-          ((m'.extRegions[i]!).data.get! k).toBitVec) ∧
-      (∀ k, (L.ext i).len.toNat ≤ k → k < (m'.extRegions[i]!).data.size →
-        (m'.extRegions[i]!).data.get! k = 0)) :
+      X86RegionBytesSynced (L.acct i) (m'.extRegions[i]!) s'.proc.mm.mem) :
     GuestMapped ver feat env L m' s' := by
   have hap := hm.apart
   have hna := henv.noalias
-  have hcan₀ := hm.owned_canon _ (owns_span hv)
-  have hsep₀ := hm.owned_sep _ (owns_span hv)
+  have hcan₀ := hm.owned_canon _ (owns_of_valid hv)
+  have hsep₀ := hm.owned_sep _ (owns_of_valid hv)
   have hf : ∀ o, o + 8 ≤ 0x918 → env.field64 s'.proc.mm.mem o = env.field64 s.proc.mm.mem o :=
     fun o ho => hw.field64 henv hcan₀ hsep₀.1 o ho
   have hchk := hw.check hna
@@ -864,8 +809,13 @@ theorem guestMapped_of_write {o₀ : Owner} {off : Nat} {bs : List Byte}
     intro o
     cases o with
     | flat rid => show HostSpan.mk _ _ = HostSpan.mk _ _; rw [(hflatL rid).2.1]
-    | table => show HostSpan.mk _ _ = HostSpan.mk _ _; rw [hextSz]
-    | ext i => rfl
+    | table => rfl
+    | ext i =>
+      show HostSpan.mk _ _ = HostSpan.mk _ _
+      by_cases hi : i < m.extRegions.size
+      · rw [(hextL i hi).2.1]
+      · rw [getElem!_neg m.extRegions i hi, getElem!_neg m'.extRegions i (by rw [hextSz]; exact hi)]
+  have hshape : SameShape m m' := ⟨hflatL, hextSz, hextL⟩
   have hvalid : ∀ o : Owner, o.Valid m' ↔ o.Valid m := by
     intro o
     cases o with
@@ -876,12 +826,14 @@ theorem guestMapped_of_write {o₀ : Owner} {off : Nat} {bs : List Byte}
     intro sp h
     cases h with
     | flat rid => rw [(hflatL rid).2.1]; exact .flat rid
-    | table => rw [hextSz]; exact .table
-    | ext i h => exact .ext i (by rw [← hextSz]; exact h)
+    | table => exact .table
+    | ext i h =>
+      have h' : i < m.extRegions.size := by rw [← hextSz]; exact h
+      rw [(hextL i h').2.1]; exact .ext i h'
   have hother : ∀ o, o.Valid m → o ≠ o₀ → ∀ k, k < (span L m o).len →
       s'.proc.mm.mem.readByte (Addr.add (span L m o).base k) =
         s.proc.mm.mem.readByte (Addr.add (span L m o).base k) := fun o ho hno k hk =>
-    hw.other hna hcan₀ (hm.owned_canon _ (owns_span ho)) (hap o₀ o hv ho (Ne.symm hno)) k hk
+    hw.other hna hcan₀ (hm.owned_canon _ (owns_of_valid ho)) (hap o₀ o hv ho (Ne.symm hno)) k hk
   refine
     { flat_vaddr := fun rid hr => (hflatL rid).1.trans (hm.flat_vaddr rid hr)
       flat_size := fun rid hr => by rw [(hflatL rid).2.1]; exact hm.flat_size rid hr
@@ -905,11 +857,13 @@ theorem guestMapped_of_write {o₀ : Owner} {off : Nat} {bs : List Byte}
       flat_write := fun rid hwr => by
         rw [(hflatL rid).2.1]
         exact spanPerm_frame hw.pkru hchk (hm.flat_write rid (by rw [← (hflatL rid).2.2]; exact hwr))
-      ext_count := by rw [hf _ (by decide), hextSz]; exact hm.ext_count
+      ext_count := (hf _ (by decide)).trans hm.ext_count
       ext_ptr := (hf _ (by decide)).trans hm.ext_ptr
-      ext_ptr_ne := fun h => hm.ext_ptr_ne (by rw [← hextSz]; exact h)
+      ext_ptr_ne := hm.ext_ptr_ne
       ext_at := ?_
-      ext_rel := ?_
+      ext_ok := hm.ext_ok.congr hshape
+      ext_write := fun k hk h => spanPerm_frame hw.pkru hchk (hm.ext_write k hk h)
+      ext_sync := ?_
       ext_sorted := ?_
       ext_nowrap := ?_
       ext_flat_disj := ?_
@@ -933,33 +887,18 @@ theorem guestMapped_of_write {o₀ : Owner} {off : Nat} {bs : List Byte}
       have hk' : k < (getRegion m rid).data.size := by rw [← (hflatL rid).2.1]; exact hk
       rw [hflatD rid h]
       exact (hother (.flat rid) trivial h k hk').trans (hm.flat_sync rid k hk')
-  · intro i hi
-    have hi' : i < m.extRegions.size := by rw [← hextSz]; exact hi
+  · intro k hk
     exact hw.extAt hna hcan₀ (hm.owned_canon _ .table) (hap o₀ .table hv trivial hne)
-      (tab := ⟨L.extPtr, 32 * m.extRegions.size⟩) (o := 32 * i)
-      (by show 32 * i + 32 ≤ 32 * m.extRegions.size; omega) (hm.ext_at i hi')
+      (tab := ⟨L.extPtr, 32 * L.count⟩) (o := 32 * k)
+      (by show 32 * k + 32 ≤ 32 * L.count; omega) (hm.ext_at k hk)
   · intro i hi
     have hi' : i < m.extRegions.size := by rw [← hextSz]; exact hi
-    have hr := hm.ext_rel i hi'
-    obtain ⟨hvv, hss, hww⟩ := hextL i hi'
-    refine
-      { vaddr_eq := by rw [hvv]; exact hr.vaddr_eq
-        writable_iff := by rw [hww]; exact hr.writable_iff
-        len_le := by rw [hss]; exact hr.len_le
-        len_eq := fun h => by rw [hss]; exact hr.len_eq h
-        synced := ?_
-        tail_zero := ?_
-        write := fun h => spanPerm_frame hw.pkru hchk (hr.write h) }
-    · by_cases h : Owner.ext i = o₀
-      · exact (hextS i hi' h).1
-      · intro k hk
-        rw [hextD i hi' h]
-        exact (hother (.ext i) hi' h k hk).trans (hr.synced k hk)
-    · by_cases h : Owner.ext i = o₀
-      · exact (hextS i hi' h).2
-      · intro k h1 h2
-        rw [hextD i hi' h]
-        exact hr.tail_zero k h1 (by rw [← hss]; exact h2)
+    by_cases h : Owner.ext i = o₀
+    · exact hextS i hi' h
+    · intro k hk
+      have hk' : k < (m.extRegions[i]!).data.size := by rw [← (hextL i hi').2.1]; exact hk
+      rw [hextD i hi' h]
+      exact (hother (.ext i) hi' h k hk').trans (hm.ext_sync i hi' k hk')
   · intro i j hij hj
     have hj' : j < m.extRegions.size := by rw [← hextSz]; exact hj
     rw [(hextL i (by omega)).1, (hextL i (by omega)).2.1, (hextL j hj').1]
@@ -1048,18 +987,16 @@ theorem guestMapped_store_flat_bytes (hm : GuestMapped ver feat env L m s)
     (by intro i _ h; cases h)
   exact ⟨hres, hw.envOk henv⟩
 
-/-- The host store of a guest store into an ext region, inside the host length of its entry,
-    keeps the relation. -/
+/-- The host store of a guest store into an ext region keeps the relation. -/
 theorem guestMapped_store_ext_bytes (hm : GuestMapped ver feat env L m s)
     (henv : EnvOk feat env s) {i : Nat} (hi : i < m.extRegions.size)
     {w : MemWidth} {o : Nat} (v : UInt64) {bs : List Byte} (hlen : bs.length = w.bytes.toNat)
     (hbs : ∀ k (hk : k < bs.length), bs[k] = (u64ByteLE v k).toBitVec)
-    (hb : o + w.bytes.toNat ≤ (L.ext i).len.toNat)
-    (hmem : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add (L.ext i).hostPtr o) bs)
+    (hb : o + w.bytes.toNat ≤ (m.extRegions[i]!).data.size)
+    (hmem : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add (L.acct i) o) bs)
     (hpk : s'.cpu.pkru = s.cpu.pkru) :
     GuestMapped ver feat env L (writeExtRegionBytes m i o w v) s' ∧ EnvOk feat env s' := by
   have hw : WroteIn s s' (span L m (.ext i)) o bs := ⟨hmem, hpk, by rw [hlen]; exact hb⟩
-  have hr := hm.ext_rel i hi
   have hflat : ∀ rid, getRegion (writeExtRegionBytes m i o w v) rid = getRegion m rid := by
     intro rid; cases rid <;> rfl
   have hexts : (writeExtRegionBytes m i o w v).extRegions =
@@ -1086,19 +1023,15 @@ theorem guestMapped_store_ext_bytes (hm : GuestMapped ver feat env L m s)
       have he : j = i := by injection h
       subst he
       rw [hexts, getElem!_set!_self _ _ _ hj]
-      refine ⟨fun k hk => ?_, fun k h1 h2 => ?_⟩
-      · rw [hmem]
-        exact synced_write w v hlen hbs henv.noalias (hm.owned_canon _ (.ext j hj)) hr.len_le hb
-          hr.synced
-          (fun q hq => by
-            rw [addr_add_add]
-            exact x86_mapped_of_check_none ((hm.owned_read _ (.ext j hj)) (o + q)
-              (by show o + q < (L.ext j).len.toNat; omega)).2) k hk
-      · have hle := hr.len_le
-        rw [writeBytesLE_size] at h2
-        rw [byteArray_get!_writeBytesLE _ o w v (by omega) k,
-          ite_eq_right (by omega : ¬ (o ≤ k ∧ k < o + w.bytes.toNat))]
-        exact hr.tail_zero k h1 h2)
+      intro k hk
+      have hk' : k < (m.extRegions[j]!).data.size := by rw [← writeBytesLE_size (m.extRegions[j]!).data o w v]; exact hk
+      rw [hmem]
+      exact synced_write w v hlen hbs henv.noalias (hm.owned_canon _ (.ext j hj)) (Nat.le_refl _) hb
+        (hm.ext_sync j hj)
+        (fun q hq => by
+          rw [addr_add_add]
+          exact x86_mapped_of_check_none ((hm.owned_read _ (.ext j hj)) (o + q)
+            (by show o + q < (m.extRegions[j]!).data.size; omega)).2) k hk')
   exact ⟨hres, hw.envOk henv⟩
 
 /-- `guestMapped_store_flat_bytes` for the byte list `toBytesLE v.toBitVec w.bytes.toNat`. -/
@@ -1114,18 +1047,37 @@ theorem guestMapped_store_flat (hm : GuestMapped ver feat env L m s) (henv : Env
     (fun k hk => toBytesLE_getElem_u64 v w.bytes.toNat k
       (by rw [zellicX86_toBytesLE_length] at hk; exact hk) (memWidth_bytes_le w)) hb hmem hpk
 
-/-- `guestMapped_store_ext_bytes` for the byte list `toBytesLE v.toBitVec w.bytes.toNat`. -/
-theorem guestMapped_store_ext (hm : GuestMapped ver feat env L m s) (henv : EnvOk feat env s)
-    {i : Nat} (hi : i < m.extRegions.size) {w : MemWidth} {o : Nat}
-    (v : UInt64) (hb : o + w.bytes.toNat ≤ (L.ext i).len.toNat)
-    (hmem : s'.proc.mm.mem =
-      writeBytes s.proc.mm.mem (Addr.add (L.ext i).hostPtr o)
-        (ZellicX86.toBytesLE v.toBitVec w.bytes.toNat))
+/-- **The host store of a guest store through an entry** keeps the relation, whichever entry shows the bytes. -/
+theorem guestMapped_store_home_bytes (hm : GuestMapped ver feat env L m s) (henv : EnvOk feat env s) {c : Nat} (hc : c < L.count)
+    {w : MemWidth} {addr : UInt64} (v : UInt64) {bs : List Byte} (hlen : bs.length = w.bytes.toNat)
+    (hbs : ∀ k (hk : k < bs.length), bs[k] = (u64ByteLE v k).toBitVec)
+    (hle : (L.ext c).vmAddr.toNat ≤ addr.toNat) (hb : addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat ≤ (L.ext c).len.toNat)
+    (hmem : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add (L.ext c).hostPtr (addr.toNat - (L.ext c).vmAddr.toNat)) bs)
     (hpk : s'.cpu.pkru = s.cpu.pkru) :
-    GuestMapped ver feat env L (writeExtRegionBytes m i o w v) s' ∧ EnvOk feat env s' :=
-  guestMapped_store_ext_bytes hm henv hi v (zellicX86_toBytesLE_length _ _)
+    GuestMapped ver feat env L (writeOwner m (L.home c) (addr.toNat - (regionOf m (L.home c)).vaddr.toNat) w v) s' ∧ EnvOk feat env s' := by
+  have hin := entry_within hm hc hle hb
+  have ho := hm.ext_ok.home c hc
+  rw [(hm.ext_ok.piece c hc).at_ hle] at hmem
+  cases hh : L.home c with
+  | table => exact absurd hh ho.2.1
+  | flat rid =>
+    rw [hh] at hin hmem ho
+    exact guestMapped_store_flat_bytes hm henv (fun e => ho.2.2 (by rw [e])) v hlen hbs hin.2 hmem hpk
+  | ext i =>
+    rw [hh] at hin hmem ho
+    exact guestMapped_store_ext_bytes hm henv ho.1 v hlen hbs hin.2 hmem hpk
+
+/-- `guestMapped_store_home_bytes` for the byte list `toBytesLE v.toBitVec w.bytes.toNat`. -/
+theorem guestMapped_store_home (hm : GuestMapped ver feat env L m s) (henv : EnvOk feat env s) {c : Nat} (hc : c < L.count)
+    {w : MemWidth} {addr : UInt64} (v : UInt64)
+    (hle : (L.ext c).vmAddr.toNat ≤ addr.toNat) (hb : addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat ≤ (L.ext c).len.toNat)
+    (hmem : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add (L.ext c).hostPtr (addr.toNat - (L.ext c).vmAddr.toNat))
+      (ZellicX86.toBytesLE v.toBitVec w.bytes.toNat))
+    (hpk : s'.cpu.pkru = s.cpu.pkru) :
+    GuestMapped ver feat env L (writeOwner m (L.home c) (addr.toNat - (regionOf m (L.home c)).vaddr.toNat) w v) s' ∧ EnvOk feat env s' :=
+  guestMapped_store_home_bytes hm henv hc v (zellicX86_toBytesLE_length _ _)
     (fun k hk => toBytesLE_getElem_u64 v w.bytes.toNat k
-      (by rw [zellicX86_toBytesLE_length] at hk; exact hk) (memWidth_bytes_le w)) hb hmem hpk
+      (by rw [zellicX86_toBytesLE_length] at hk; exact hk) (memWidth_bytes_le w)) hle hb hmem hpk
 
 end Store
 
@@ -1134,6 +1086,6 @@ end Store
 #trjitt_verify_axioms guestMapped_store_flat_bytes
 #trjitt_verify_axioms guestMapped_store_ext_bytes
 #trjitt_verify_axioms guestMapped_store_flat
-#trjitt_verify_axioms guestMapped_store_ext
+#trjitt_verify_axioms guestMapped_store_home
 
 end Trjitt.Backend.X64StoreFaultGuest

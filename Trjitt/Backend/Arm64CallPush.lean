@@ -55,7 +55,7 @@ theorem kept_reads (h : MemInv ver arena env fixed calls fb ret st s) {lo : Nat}
     (∀ d, d + 8 ≤ 0x118 → read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 d) t =
         read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 d) s) ∧
     (∃ L : HostLayout, (∀ rid, L.flatPtr rid = arena.regionPtr rid) ∧ HostMem ver env L st.vm.mem fb.toNat t) := by
-  obtain ⟨L, hp, hL, hg, htab, htr⟩ := h.mapped
+  obtain ⟨L, hp, hg, htab, htr⟩ := h.mapped
   have htp := h.site.top
   have hcs := h.site.wf.ctx_stack
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
@@ -65,7 +65,7 @@ theorem kept_reads (h : MemInv ver arena env fixed calls fb ret st s) {lo : Nat}
     refine hmem _ ?_
     rw [h.site.wf.ctx_add (by omega)]
     omega
-  refine ⟨fun d hd => read_congr (by decide) (fun k hk => ?_), L, hp, hL, ?_, ?_, ?_⟩
+  refine ⟨fun d hd => read_congr (by decide) (fun k hk => ?_), L, hp, ?_, ?_, ?_⟩
   · rw [h.site.ctx, BitVec.add_assoc, ← BitVec.ofNat_add]
     exact ctxm _ (by omega)
   · refine hg.frame (fun sp hsp a h1 h2 => hmem a ?_) (fun j hj => ctxm j (by omega))

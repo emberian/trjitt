@@ -37,7 +37,10 @@ structure Lies (feat : Features) (env : HostEnv) (HL : HostLayout) (m : GuestMem
 def startOf (HL : HostLayout) (m : GuestMem) : Owner → Nat
   | .flat rid => (getRegion m rid).vaddr.toNat
   | .table => 0
-  | .ext i => (HL.ext i).vmAddr.toNat
+  | .ext i => (m.extRegions[i]!).vaddr.toNat
+
+theorem startOf_eq {w : Owner} (h : w ≠ .table) : startOf HL m w = (regionOf m w).vaddr.toNat := by
+  cases w <;> first | rfl | exact absurd rfl h
 
 theorem lies_of_winPtr {va : Nat} {wr : Bool} {D : Addr} (h : WinPtr HL m va n wr D) (hm : GuestMapped ver prof.feat env HL m s) :
     ∃ w o, Lies prof.feat env HL m s va n wr D w o ∧ va = startOf HL m w + o := by
@@ -50,16 +53,13 @@ theorem lies_of_winPtr {va : Nat} {wr : Bool} {D : Addr} (h : WinPtr HL m va n w
     · show va = (getRegion m rid).vaddr.toNat + _; omega
   | ext i hi lo hb hwr hp =>
     subst hp
-    refine ⟨.ext i, va - (HL.ext i).vmAddr.toNat, ⟨hi, (by intro h; cases h), rfl, hb, ?_, fun h => ?_⟩, ?_⟩
-    · exact subspan_perm (hm.owned_read _ (.ext i hi)) hb
-    · exact subspan_perm ((hm.ext_rel i hi).write (hwr h)) hb
-    · show va = (HL.ext i).vmAddr.toNat + _; omega
-
-theorem owns_of_valid {w : Owner} (h : w.Valid m) : HL.Owns m (span HL m w) := by
-  cases w with
-  | flat rid => exact .flat rid
-  | table => exact .table
-  | ext i => exact .ext i h
+    obtain ⟨how, hat, hfit⟩ := hm.ext_ok.owned hi lo hb
+    have hh := hm.ext_ok.home i hi
+    have hp := (hm.ext_ok.piece i hi).lo
+    refine ⟨HL.home i, va - (regionOf m (HL.home i)).vaddr.toNat, ⟨hh.1, hh.2.1, hat, hfit, ?_, fun h => ?_⟩, ?_⟩
+    · rw [hat]; exact subspan_perm (hm.owned_read _ how) hfit
+    · exact subspan_perm (hm.ext_write i hi (hwr h)) hb
+    · rw [startOf_eq hh.2.1]; omega
 
 theorem Lies.canon {va : Nat} {wr : Bool} {D : Addr} {w : Owner} {o : Nat} (h : Lies prof.feat env HL m s va n wr D w o)
     (hm : GuestMapped ver prof.feat env HL m s) : HostSpan.canonicalLa48 ⟨D, n⟩ := by

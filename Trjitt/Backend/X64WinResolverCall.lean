@@ -55,7 +55,7 @@ theorem FastFall.fastExit {feat : Features} (h : FastFall env hi off' s s1)
   exact ⟨g', mem', cf', zf', his, hr, hsp, hk, h.frame.trans hf⟩
 
 /-- Entry `i` holds the window: its host pointer. -/
-theorem winPtr_ext {i : Nat} {w : Bool} (hi : i < m.extRegions.size)
+theorem winPtr_ext {i : Nat} {w : Bool} (hi : i < HL.count)
     (hle : (HL.ext i).vmAddr.toNat ≤ addr.toNat)
     (hb : addr.toNat - (HL.ext i).vmAddr.toNat + span ≤ (HL.ext i).len.toNat)
     (hfl : w = true → (HL.ext i).flags &&& 3 = 1) :
@@ -79,8 +79,8 @@ theorem resolvesAt {img : ByteArray} {T : Nat} {w : Bool} (hlen : img.size ≤ e
     (codeK_fast (hi := lo + 40) henv (by omega))
   have h0 := Run.start (W := FastW env (lo + 40)) (stack := env.stack) hE1.tf hE1.ac hE1.shstk
     henv.noalias hfall.rip hE1.rsp (by omega)
-  have hne : m.extRegions.size ≠ 0 → HL.extPtr ≠ 0 := fun h =>
-    hm1.owned_nonnull _ .table (by show 32 * m.extRegions.size ≠ 0; omega)
+  have hne : HL.count ≠ 0 → HL.extPtr ≠ 0 := fun h =>
+    hm1.owned_nonnull _ .table (by show 32 * HL.count ≠ 0; omega)
   refine (resolve_run F C hne (ext_mono hm1) h0).mono ?_
   have wrap : ∀ {s' : State} {res : BitVec 64},
       ResolveRet ⟨s1, FastW env (lo + 40), env.stack⟩ lo s1.cpu.gpr s1.cpu.vec res s' →

@@ -22,7 +22,7 @@ open Trjitt.Emit.MemAndCallSim Trjitt.Emit.Arm64Stepper Trjitt.Emit.Arm64BranchF
 open Trjitt.Backend.Arm64IsaLemmas Trjitt.Backend.Arm64Emit Trjitt.Backend.TargetCfgSim
 open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.Arm64SliceSim Trjitt.Backend.Arm64OpSimAlu Trjitt.Backend.Arm64OpSim
 open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64FrameHost Trjitt.Backend.Arm64OpSimFrame Trjitt.Backend.Arm64MemCallProofs
-open Trjitt.Backend.X64HostOracle (HostLayout HostSide)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide Regions regionOf)
 open Trjitt.Backend.X64StoreFaultGuest (Within offsetOf_of_within offsetOf_eq_none_iff)
 open Trjitt.Backend.X64OpSimMem (WinPtr win_offset)
 open Trjitt.Backend.GuestStore
@@ -33,7 +33,7 @@ section Guest
 variable {m : GuestMem} {cfg : AgaveConfig} {w : MemWidth} {addr : UInt64}
 
 /-- A load inside a flat region reads that region. -/
-theorem load_in_flat (hm : GuestRegions m) (low : m.rodata.vaddr.toNat + m.rodata.data.size ≤ 2 * 2 ^ 32) (hcfg : cfg.enableStackFrameGaps = false)
+theorem load_in_flat (hm : Regions m) (low : m.rodata.vaddr.toNat + m.rodata.data.size ≤ 2 * 2 ^ 32) (hcfg : cfg.enableStackFrameGaps = false)
     {rid : MemRegionId} (hin : Within (getRegion m rid) addr w.bytes.toNat) :
     m.loadWithCfg cfg w addr = some (readRegionBytes (getRegion m rid) w (addr.toNat - (getRegion m rid).vaddr.toNat)) := by
   have hpos := (memWidth_bytes_pos w).1
@@ -67,7 +67,7 @@ theorem load_in_flat (hm : GuestRegions m) (low : m.rodata.vaddr.toNat + m.rodat
     simp only [getRegion] at hself h1 h2 h3 ⊢; simp only [hself, h1, h2, h3]
 
 /-- A load inside an ext region reads that region. -/
-theorem load_in_ext (hm : GuestRegions m) (hcfg : cfg.enableStackFrameGaps = false) {i : Nat} (hi : i < m.extRegions.size)
+theorem load_in_ext (hm : Regions m) (hcfg : cfg.enableStackFrameGaps = false) {i : Nat} (hi : i < m.extRegions.size)
     (hin : Within (m.extRegions[i]!) addr w.bytes.toNat) :
     m.loadWithCfg cfg w addr = some (readRegionBytes (m.extRegions[i]!) w (addr.toNat - (m.extRegions[i]!).vaddr.toNat)) := by
   have hpos := (memWidth_bytes_pos w).1
@@ -93,57 +93,53 @@ theorem winPtr_load (h : WinPtr L m va span wr p) (hm : GuestMapped ver env L m 
     (hδ : δ + w.bytes.toNat ≤ span) (ha : addr.toNat = va + δ) :
     ∃ v, m.loadWithCfg cfg w addr = some v ∧ setWidth 64 (read_mem_bytes w.bytes.toNat (p + BitVec.ofNat 64 δ) s) = v.toBitVec := by
   have hw := (memWidth_bytes_pos w).1
-  cases h with
-  | flat rid lo hi hwr hp =>
-    subst hp
-    have hin : Within (getRegion m rid) addr w.bytes.toNat := ⟨by omega, by omega⟩
-    refine ⟨_, load_in_flat (GuestMapped.regions hm) hm.rodata_low hcfg hin, ?_⟩
-    have e : ZellicX86.Addr.add (L.flatPtr rid) (va - (getRegion m rid).vaddr.toNat) + BitVec.ofNat 64 δ = L.flatPtr rid + BitVec.ofNat 64 (addr.toNat - (getRegion m rid).vaddr.toNat) := by
-      show L.flatPtr rid + BitVec.ofNat 64 _ + _ = _
-      rw [BitVec.add_assoc, ← BitVec.ofNat_add]; congr 2; omega
-    rw [e]
-    refine lnsym_read_mem_bytes_eq_readRegionBytes s _ _ w _ fun k hk => ?_
-    rw [BitVec.add_assoc, ← BitVec.ofNat_add]
-    exact hm.flat_sync rid _ (by have := hin.2; omega)
-  | ext i hi lo hb hwr hp =>
-    subst hp
-    have hr := hm.ext_rel i hi
-    have hv : (L.ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := by rw [hr.vaddr_eq]; rfl
-    have hle := hr.len_le
-    have hin : Within (m.extRegions[i]!) addr w.bytes.toNat := ⟨by omega, by omega⟩
-    refine ⟨_, load_in_ext (GuestMapped.regions hm) hcfg hi hin, ?_⟩
-    have e : ZellicX86.Addr.add (L.ext i).hostPtr (va - (L.ext i).vmAddr.toNat) + BitVec.ofNat 64 δ = (L.ext i).hostPtr + BitVec.ofNat 64 (addr.toNat - (m.extRegions[i]!).vaddr.toNat) := by
-      show (L.ext i).hostPtr + BitVec.ofNat 64 _ + _ = _
-      rw [BitVec.add_assoc, ← BitVec.ofNat_add]; congr 2; omega
-    rw [e]
-    refine lnsym_read_mem_bytes_eq_readRegionBytes s _ _ w _ fun k hk => ?_
-    rw [BitVec.add_assoc, ← BitVec.ofNat_add]
-    exact hr.synced _ (by omega)
+  obtain ⟨o, hv, hne, lo, hi, -, hp⟩ := h.region hm.ext_ok
+  subst hp
+  have hin : Within (regionOf m o) addr w.bytes.toNat := ⟨by omega, by omega⟩
+  have hl : m.loadWithCfg cfg w addr = some (readRegionBytes (regionOf m o) w (addr.toNat - (regionOf m o).vaddr.toNat)) := by
+    cases o with
+    | table => exact absurd rfl hne
+    | flat rid => exact load_in_flat (GuestMapped.regions hm) hm.rodata_low hcfg hin
+    | ext i => exact load_in_ext (GuestMapped.regions hm) hcfg hv hin
+  refine ⟨_, hl, ?_⟩
+  have e : ZellicX86.Addr.add (L.base o) (va - (regionOf m o).vaddr.toNat) + BitVec.ofNat 64 δ = L.base o + BitVec.ofNat 64 (addr.toNat - (regionOf m o).vaddr.toNat) := by
+    show L.base o + BitVec.ofNat 64 _ + _ = _
+    rw [BitVec.add_assoc, ← BitVec.ofNat_add]; congr 2; omega
+  rw [e]
+  refine lnsym_read_mem_bytes_eq_readRegionBytes s _ _ w _ fun k hk => ?_
+  rw [BitVec.add_assoc, ← BitVec.ofNat_add]
+  exact owner_sync hm hv (by have := hin.2; omega)
 
 /-- A guest store at an offset of a writable window lands at the same offset of the pointer. -/
 theorem winPtr_store (h : WinPtr L m va span true p) (hm : GuestMapped ver env L m s)
     (hδ : δ + w.bytes.toNat ≤ span) (ha : addr.toNat = va + δ) : WritesTo L m addr w (p + BitVec.ofNat 64 δ) := by
   have hw := (memWidth_bytes_pos w).1
   have hg := GuestMapped.regions hm
-  cases h with
-  | flat rid lo hi hwr hp =>
-    subst hp
+  obtain ⟨o, hv, hne, lo, hi, hwr, hp⟩ := h.region hm.ext_ok
+  subst hp
+  have hin : Within (regionOf m o) addr w.bytes.toNat := ⟨by omega, by omega⟩
+  have e : ZellicX86.Addr.add (L.base o) (va - (regionOf m o).vaddr.toNat) + BitVec.ofNat 64 δ = L.base o + BitVec.ofNat 64 (addr.toNat - (regionOf m o).vaddr.toNat) := by
+    show L.base o + BitVec.ofNat 64 _ + _ = _
+    rw [BitVec.add_assoc, ← BitVec.ofNat_add]; congr 2; omega
+  have hwr := hwr rfl
+  rw [e]
+  cases o with
+  | table => exact absurd rfl hne
+  | flat rid =>
     have hrid : rid ≠ .rodata := fun e => by
-      subst e; have := hwr rfl; have h2 := hm.rodata_ro; exact absurd (this.symm.trans h2) (by decide)
-    have hin : Within (getRegion m rid) addr w.bytes.toNat := ⟨by omega, by omega⟩
-    refine .flat rid hrid (hwr rfl) hin ?_ (fun cfg x hc => by rw [store_flat hg hc hrid x hin, ite_eq_left (hwr rfl)])
-    show L.flatPtr rid + BitVec.ofNat 64 _ + _ = _
-    rw [BitVec.add_assoc, ← BitVec.ofNat_add]; congr 2; omega
-  | ext i hi lo hb hwr hp =>
-    subst hp
-    have hr := hm.ext_rel i hi
-    have hv : (L.ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := by rw [hr.vaddr_eq]; rfl
-    have hle := hr.len_le
-    have hin : Within (m.extRegions[i]!) addr w.bytes.toNat := ⟨by omega, by omega⟩
-    have hwe : (m.extRegions[i]!).writable = true := (hr.writable_iff).mpr (Or.inl (hwr rfl))
-    refine .ext i hi hwe (hwr rfl) (by omega) hin ?_ (fun cfg x hc => by rw [store_ext hg hc hi x hin, ite_eq_left hwe])
-    show (L.ext i).hostPtr + BitVec.ofNat 64 _ + _ = _
-    rw [BitVec.add_assoc, ← BitVec.ofNat_add]; congr 2; omega
+      subst e; have h2 := hm.rodata_ro; exact absurd (Eq.symm hwr |>.trans h2) (by decide)
+    exact .flat rid hrid hwr hin rfl (fun cfg x hc => by rw [store_flat hg hc hrid x hin]; exact ite_eq_left hwr)
+  | ext i => exact .ext i hv hwr hin rfl (fun cfg x hc => by rw [store_ext hg hc hv x hin]; exact ite_eq_left hwr)
+
+/-- The number of entries is in the context. -/
+theorem count_eq {L' : HostLayout} {m' : GuestMem} (hm : GuestMapped ver env L m s) (hm' : GuestMapped ver env L' m' s) : L'.count = L.count := by
+  have e := congrArg BitVec.toNat (hm'.ext_count.symm.trans hm.ext_count)
+  have b := hm.owned_canon _ .table
+  have b' := hm'.owned_canon _ .table
+  unfold HostSpan.canonicalLa48 la48UserLimit at b b'
+  dsimp only at b b'
+  rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at e
+  exact e
 
 /-- Two descriptions of one memory agree on a window. -/
 theorem winPtr_agree {L' : HostLayout} (h : WinPtr L m va span wr p) (hm : GuestMapped ver env L m s) (hm' : GuestMapped ver env L' m s) : WinPtr L' m va span wr p := by
@@ -151,14 +147,15 @@ theorem winPtr_agree {L' : HostLayout} (h : WinPtr L m va span wr p) (hm : Guest
   | flat rid lo hi hwr hp => exact .flat rid lo hi hwr (by rw [hp, ← hm.flat_ptr rid, ← hm'.flat_ptr rid])
   | ext i hi lo hb hwr hp =>
     have ht : L'.extPtr = L.extPtr := hm'.ext_ptr.symm.trans hm.ext_ptr
+    have hi' : i < L'.count := by rw [count_eq hm hm']; exact hi
     obtain ⟨a1, a2, a3, a4⟩ := hm.ext_at i hi
-    obtain ⟨b1, b2, b3, b4⟩ := hm'.ext_at i hi
+    obtain ⟨b1, b2, b3, b4⟩ := hm'.ext_at i hi'
     rw [ht] at b1 b2 b3 b4
     have e1 := b1.symm.trans a1
     have e2 := b2.symm.trans a2
     have e3 := b3.symm.trans a3
     have e4 := b4.symm.trans a4
-    exact .ext i hi (by rw [e1]; exact lo) (by rw [e1, e2]; exact hb) (by rw [e4]; exact hwr) (by rw [e1, e3]; exact hp)
+    exact .ext i hi' (by rw [e1]; exact lo) (by rw [e1, e2]; exact hb) (by rw [e4]; exact hwr) (by rw [e1, e3]; exact hp)
 
 end Win
 
@@ -296,7 +293,7 @@ theorem winStore_slot (hm : HostMem ir.version env L st.vm.mem fb.toNat s) (hW :
   obtain ⟨m', hst⟩ : ∃ m', st.vm.mem.storeWithCfg ir.cfg mw (st.vm.getReg g.baseReg + sextInt64 off.toInt) x = some m' := by
     cases to with
     | flat _ _ _ _ _ hs => exact ⟨_, hs _ _ hg⟩
-    | ext _ _ _ _ _ _ _ hs => exact ⟨_, hs _ _ hg⟩
+    | ext _ _ _ _ _ hs => exact ⟨_, hs _ _ hg⟩
   exact directStore_slot hfb hg hrel I hm to hst (guest m' hst) host
 
 /-- A direct store keeps every window whose base it does not write. -/

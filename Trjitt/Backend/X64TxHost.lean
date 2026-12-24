@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64OracleHost
-import Trjitt.Ir.MemorySyscalls
+import Trjitt.Backend.RegionTableSame
 
 /-!
 # An x86-64 host for syscalls that write guest memory
@@ -18,9 +18,9 @@ open Trjitt.Backend.X64StoreFault (ServesFaults)
 
 /-! ## 1. What a host state says about the guest -/
 
-/-- Without growable regions, a host state determines the guest memory up to the access right of empty regions. -/
+/-- A host state determines the guest memory up to the access right of empty regions. -/
 theorem sameMem_of_mapped {ver : Version} {feat : Features} {env : HostEnv} {L L' : HostLayout} {m m' : GuestMem} {s : State}
-    (h : GuestMapped ver feat env L m s) (h' : GuestMapped ver feat env L' m' s) (hf : L.Fixed m) : SameMem m m' := by
+    (h : GuestMapped ver feat env L m s) (h' : GuestMapped ver feat env L' m' s) : SameMem m m' := by
   have ag := agree_of_mapped h h'
   have bytes : ∀ {x y : ByteArray}, y.size = x.size → (∀ i, i < x.size → (x.get! i).toBitVec = (y.get! i).toBitVec) → x = y := by
     intro x y hs hb
@@ -59,19 +59,14 @@ theorem sameMem_of_mapped {ver : Version} {feat : Features} {env : HostEnv} {L L
     rw [hx, hy] at ev ed ew
     cases ev; cases ed; cases ew; rfl
   · refine Array.ext ag.size.symm fun i h1 h2 => ?_
-    have r := h.ext_rel i h1
-    have r' := h'.ext_rel i h2
-    rw [ag.ext i h1] at r'
-    have l := r.len_eq (hf i h1)
-    have l' := r'.len_eq (hf i h1)
-    rw [getElem!_pos _ i h1] at r l
-    rw [getElem!_pos _ i h2] at r' l'
-    have ev := UInt64.toBitVec_inj.mp (r.vaddr_eq.symm.trans r'.vaddr_eq)
-    have ew : m.extRegions[i].writable = m'.extRegions[i].writable := by
-      have := r.writable_iff.trans r'.writable_iff.symm
-      cases h3 : m.extRegions[i].writable <;> cases h4 : m'.extRegions[i].writable <;> simp_all
-    have ed := bytes (x := m.extRegions[i].data) (y := m'.extRegions[i].data) (l'.symm.trans l)
-      fun k hk => (r.synced k (by omega)).symm.trans (r'.synced k (by omega))
+    obtain ⟨ev, ez, ew, ep⟩ := ag.acct i h1
+    have r := h.ext_sync i h1
+    have r' := h'.ext_sync i h2
+    rw [ep] at r'
+    rw [getElem!_pos m.extRegions i h1] at r ev ez ew
+    rw [getElem!_pos m'.extRegions i h2] at r' ev ez ew
+    have ed := bytes (x := m.extRegions[i].data) (y := m'.extRegions[i].data) ez
+      fun k hk => (r k hk).symm.trans (r' k (by rw [ez]; exact hk))
     cases hx : m.extRegions[i]; cases hy : m'.extRegions[i]
     rw [hx, hy] at ev ed ew
     cases ev; cases ed; cases ew; rfl
@@ -85,14 +80,14 @@ theorem GuestMapped.same {ver : Version} {feat : Features} {env : HostEnv} {L : 
     intro o
     cases o with
     | flat rid => show HostSpan.mk _ _ = HostSpan.mk _ _; rw [hd rid]
-    | table => show HostSpan.mk _ _ = HostSpan.mk _ _; rw [e.ext]
-    | ext i => rfl
+    | table => rfl
+    | ext i => show HostSpan.mk _ _ = HostSpan.mk _ _; rw [e.ext]
   have ho : ∀ sp, L.Owns n sp → L.Owns m sp := by
     intro sp h
     cases h with
     | flat rid => rw [hd rid]; exact .flat rid
-    | table => rw [← e.ext]; exact .table
-    | ext i hi => exact .ext i (by rw [e.ext]; exact hi)
+    | table => exact .table
+    | ext i hi => rw [← e.ext]; exact .ext i (by rw [e.ext]; exact hi)
   have hval : ∀ o : Owner, o.Valid n → o.Valid m := by
     intro o hv
     cases o with
@@ -124,11 +119,13 @@ theorem GuestMapped.same {ver : Version} {feat : Features} {env : HostEnv} {L : 
         by_cases hz : (getRegion m rid).data.size = 0
         · rw [hz]; exact fun i hi => absurd hi (Nat.not_lt_zero i)
         · exact h.flat_write rid (((e.region rid).writable hz).trans hw)
-      ext_count := by rw [← e.ext]; exact h.ext_count
+      ext_count := h.ext_count
       ext_ptr := h.ext_ptr
-      ext_ptr_ne := by rw [← e.ext]; exact h.ext_ptr_ne
-      ext_at := by rw [← e.ext]; exact h.ext_at
-      ext_rel := by rw [← e.ext]; exact h.ext_rel
+      ext_ptr_ne := h.ext_ptr_ne
+      ext_at := h.ext_at
+      ext_ok := h.ext_ok.same e
+      ext_write := h.ext_write
+      ext_sync := by rw [← e.ext]; exact h.ext_sync
       ext_sorted := by rw [← e.ext]; exact h.ext_sorted
       ext_nowrap := by rw [← e.ext]; exact h.ext_nowrap
       ext_flat_disj := fun i hi rid => by
@@ -164,7 +161,7 @@ structure Private (ver : Version) (feat : Features) (env : HostEnv) (L : HostLay
   mapped : GuestMapped ver feat env L1 m (s.withMem mem)
   flat   : L1.flatPtr = L.flatPtr
   room   : L1.Servable feat env m (s.withMem mem)
-  done   : ∀ i, i < k → i < m.extRegions.size → P i → ¬ (L1.ext i).flags &&& 3 = 2
+  done   : ∀ i, i < k → i < m.extRegions.size → P i → ¬ L1.Pending i
 
 theorem privatize (henv : EnvOk feat env s) (hm : GuestMapped ver feat env L m s) (hs : L.Servable feat env m s) (P : Nat → Prop) :
     ∀ k, ∃ L1 mem, Private ver feat env L m s P k L1 mem := by
@@ -173,61 +170,26 @@ theorem privatize (henv : EnvOk feat env s) (hm : GuestMapped ver feat env L m s
   | zero => exact ⟨L, s.proc.mm.mem, .refl henv, hm, rfl, hs, fun _ h => absurd h (Nat.not_lt_zero _)⟩
   | succ k ih =>
     obtain ⟨L1, mem, q, h1, h2, h3, h4⟩ := ih
-    by_cases hc : k < m.extRegions.size ∧ (L1.ext k).flags &&& 3 = 2
+    by_cases hc : k < m.extRegions.size ∧ L1.Pending k
     · obtain ⟨hi, hf⟩ := hc
-      obtain ⟨hfix, spare, r1, r2⟩ := h3
+      obtain ⟨spare, r1, r2⟩ := h3
       have henv1 : EnvOk feat env (s.withMem mem) := SameMap.envOk henv rfl q.same
-      have mv := spare_moved h1 henv1 hi (r1 k hi hf)
-      refine ⟨moveEntry L1 k (spare k).base, _, q.trans (moved_quiet h1 hi (r1 k hi hf) mv), moved_mapped h1 henv1 hi hf (r1 k hi hf) mv,
-        h2, moved_servable hi hf hfix r1 r2 rfl mv.same.check, fun i h5 h6 h7 => ?_⟩
-      by_cases e : i = k
-      · subst e
-        rw [moveEntry_self]
-        dsimp only
-        rw [writableFlags_low]; decide
-      · rw [moveEntry_ne _ _ e]; exact h4 i (by omega) h6 h7
+      have hwr : (m.extRegions[k]!).writable = true := by
+        obtain ⟨x, hx, e, hf⟩ := hf
+        have p := h1.ext_ok.piece x hx
+        rw [e] at p
+        exact p.writable_iff.mpr (.inr hf)
+      have mv := spare_moved h1 henv1 (r1 k hi hf)
+      refine ⟨moveAcct L1 k (spare k).base, _, q.trans (moved_quiet h1 (r1 k hi hf) mv), moved_mapped h1 henv1 hi hwr (r1 k hi hf) mv,
+        h2, moved_servable hi hf r1 r2 rfl mv.same.check, fun i h5 h6 h7 h8 => ?_⟩
+      obtain ⟨h8, h9⟩ := moved_pending h8
+      exact h4 i (by omega) h6 h7 h9
     · refine ⟨L1, mem, q, h1, h2, h3, fun i h5 h6 h7 => ?_⟩
       by_cases e : i = k
       · subst e; exact fun hf => hc ⟨h6, hf⟩
       · exact h4 i (by omega) h6 h7
 
 /-! ## 3. Writing the guest regions -/
-
-/-- `mem` with each listed run of bytes at its address. -/
-def putAll (mem : ZellicX86.Memory) : List (Addr × List Byte) → ZellicX86.Memory
-  | [] => mem
-  | (a, bs) :: r => writeBytes (putAll mem r) a bs
-
-theorem putAll_same {mem : ZellicX86.Memory} (h : X86PrivNoAlias mem) : ∀ l, SameMap mem (putAll mem l)
-  | [] => .refl h
-  | (a, bs) :: r => (putAll_same h r).write a bs
-
-theorem putAll_other {mem : ZellicX86.Memory} (h : X86PrivNoAlias mem) {x : Addr} : ∀ l : List (Addr × List Byte),
-    (∀ p ∈ l, p.1.toNat + p.2.length ≤ 2 ^ 64 ∧ ¬ (p.1.toNat ≤ x.toNat ∧ x.toNat < p.1.toNat + p.2.length)) →
-    (putAll mem l).readByte x = mem.readByte x
-  | [], _ => rfl
-  | (a, bs) :: r, hl => by
-    have h1 := hl (a, bs) List.mem_cons_self
-    exact (write_other (putAll_same h r).noalias h1.1 h1.2).trans (putAll_other h r fun p hp => hl p (List.mem_cons_of_mem _ hp))
-
-/-- Runs of bytes that do not overlap are all there. -/
-theorem putAll_hit {mem : ZellicX86.Memory} (h : X86PrivNoAlias mem) : ∀ l : List (Addr × List Byte),
-    (∀ p ∈ l, p.1.toNat + p.2.length ≤ 2 ^ 64) →
-    l.Pairwise (fun p q => p.1.toNat + p.2.length ≤ q.1.toNat ∨ q.1.toNat + q.2.length ≤ p.1.toNat) →
-    ∀ p ∈ l, ∀ k (hk : k < p.2.length), (mem.map (pageOf (p.1.add k))).isSome = true → (putAll mem l).readByte (p.1.add k) = p.2[k]
-  | [], _, _, _, hp, _, _, _ => nomatch hp
-  | (a, bs) :: r, hf, hd, p, hp, k, hk, hmap => by
-    have hs := putAll_same h r
-    rcases List.mem_cons.mp hp with rfl | hp
-    · exact x86_readByte_writeBytes_hit _ _ _ k hk hs.noalias (hf _ List.mem_cons_self) (by rw [hs.map]; exact hmap)
-    · have hd' := List.pairwise_cons.mp hd
-      have h1 := hf _ List.mem_cons_self
-      have h2 := hf p (List.mem_cons_of_mem _ hp)
-      have h3 := hd'.1 p hp
-      have e : (p.1.add k).toNat = p.1.toNat + k := add_toNat (by omega)
-      dsimp only at h1 h3
-      exact (write_other hs.noalias h1 (by rw [e]; omega)).trans
-        (putAll_hit h r (fun q hq => hf q (List.mem_cons_of_mem _ hq)) hd'.2 p hp k hk hmap)
 
 /-- The bytes of a guest region. -/
 def regionBytes (d : ByteArray) : List Byte := (List.range d.size).map fun k => (d.get! k).toBitVec
@@ -239,15 +201,16 @@ theorem regionBytes_get (d : ByteArray) {k : Nat} (h : k < (regionBytes d).lengt
 /-- What a syscall leaves in memory: the new contents of the writable flat regions and of the private accounts. -/
 def newBytes (L : HostLayout) (m : GuestMem) : Owner → Addr × List Byte
   | .flat rid => (L.flatPtr rid, regionBytes (getRegion m rid).data)
-  | .ext i => ((L.ext i).hostPtr, regionBytes (m.extRegions[i]!).data)
+  | .ext i => (L.acct i, regionBytes (m.extRegions[i]!).data)
   | .table => (0, [])
 
-def writtenOwners (L : HostLayout) (m : GuestMem) : List Owner :=
+open Classical in
+noncomputable def writtenOwners (L : HostLayout) (m : GuestMem) : List Owner :=
   (([.stack, .heap, .input].filter fun rid => (getRegion m rid).writable).map Owner.flat) ++
-    ((List.range m.extRegions.size).filter fun i => decide ((L.ext i).flags &&& 3 = 1)).map Owner.ext
+    ((List.range m.extRegions.size).filter fun i => decide ((m.extRegions[i]!).writable = true ∧ ¬ L.Pending i)).map Owner.ext
 
 theorem mem_writtenOwners {o : Owner} : o ∈ writtenOwners L m ↔
-    (∃ rid, o = .flat rid ∧ rid ≠ .rodata ∧ (getRegion m rid).writable = true) ∨ ∃ i, o = .ext i ∧ i < m.extRegions.size ∧ (L.ext i).flags &&& 3 = 1 := by
+    (∃ rid, o = .flat rid ∧ rid ≠ .rodata ∧ (getRegion m rid).writable = true) ∨ ∃ i, o = .ext i ∧ i < m.extRegions.size ∧ (m.extRegions[i]!).writable = true ∧ ¬ L.Pending i := by
   unfold writtenOwners
   simp only [List.mem_append, List.mem_map, List.mem_filter, List.mem_range, decide_eq_true_eq]
   constructor
@@ -271,20 +234,20 @@ theorem writtenOwners_nodup : (writtenOwners L m).Nodup := by
     cases e
 
 /-- Its bytes are where the layout has the owner's span. -/
-theorem newBytes_span (hf : L.Fixed m) (hw : MemWrites m m') (hm : GuestMapped ver feat env L m s) {o : Owner} (ho : o ∈ writtenOwners L m) :
+theorem newBytes_span (hw : MemWrites m m') {o : Owner} (ho : o ∈ writtenOwners L m) :
     o.Valid m ∧ (newBytes L m' o).1 = (span L m o).base ∧ (newBytes L m' o).2.length = (span L m o).len := by
   rcases mem_writtenOwners.mp ho with ⟨rid, rfl, _, _⟩ | ⟨i, rfl, hi, _⟩
   · exact ⟨trivial, rfl, (regionBytes_length _).trans (hw.flat rid).size⟩
-  · exact ⟨hi, rfl, (regionBytes_length _).trans ((hw.ext i hi).size.trans ((hm.ext_rel i hi).len_eq (hf i hi)).symm)⟩
+  · exact ⟨hi, rfl, (regionBytes_length _).trans (hw.ext i hi).size⟩
 
 /-- **The guest after the syscall is mapped once its regions are written**, if every account that changed is private. -/
-theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMapped ver feat env L m s) (hw : MemWrites m m')
-    (hp : ∀ i, i < m.extRegions.size → (m'.extRegions[i]!).data ≠ (m.extRegions[i]!).data → ¬ (L.ext i).flags &&& 3 = 2) :
+theorem written_mapped (henv : EnvOk feat env s) (hm : GuestMapped ver feat env L m s) (hw : MemWrites m m')
+    (hp : ∀ i, i < m.extRegions.size → (m'.extRegions[i]!).data ≠ (m.extRegions[i]!).data → ¬ L.Pending i) :
     ∃ mem, Quiet env s mem ∧ GuestMapped ver feat env L m' (s.withMem mem) := by
   let l := (writtenOwners L m).map (newBytes L m')
   have hl : ∀ p ∈ l, ∃ o ∈ writtenOwners L m, p = newBytes L m' o := fun p hp => by
     obtain ⟨o, h1, h2⟩ := List.mem_map.mp hp; exact ⟨o, h1, h2.symm⟩
-  have own : ∀ {o : Owner}, o.Valid m → L.Owns m (span L m o) := fun h => X64StoreFaultGuest.owns_span h
+  have own : ∀ {o : Owner}, o.Valid m → L.Owns m (span L m o) := fun h => owns_of_valid h
   have can : ∀ {o : Owner}, o.Valid m → (span L m o).base.toNat + (span L m o).len ≤ 2 ^ 47 := fun h => by
     have := hm.owned_canon _ (own h)
     unfold HostSpan.canonicalLa48 la48UserLimit at this
@@ -292,13 +255,13 @@ theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMap
   have fit : ∀ p ∈ l, p.1.toNat + p.2.length ≤ 2 ^ 64 := by
     intro p hp
     obtain ⟨o, h1, rfl⟩ := hl p hp
-    obtain ⟨h2, h3, h4⟩ := newBytes_span hf hw hm h1
+    obtain ⟨h2, h3, h4⟩ := newBytes_span hw h1
     have := can h2
     rw [h3, h4]; omega
   have apart : l.Pairwise (fun p q => p.1.toNat + p.2.length ≤ q.1.toNat ∨ q.1.toNat + q.2.length ≤ p.1.toNat) := by
     refine List.pairwise_map.mpr (List.Pairwise.imp_of_mem (fun {o o'} h1 h2 hne => ?_) (writtenOwners_nodup (L := L) (m := m)))
-    obtain ⟨a1, a2, a3⟩ := newBytes_span hf hw hm h1
-    obtain ⟨b1, b2, b3⟩ := newBytes_span hf hw hm h2
+    obtain ⟨a1, a2, a3⟩ := newBytes_span hw h1
+    obtain ⟨b1, b2, b3⟩ := newBytes_span hw h2
     rw [a2, a3, b2, b3]
     exact hm.apart o o' a1 b1 hne
   have same := putAll_same henv.noalias l
@@ -308,13 +271,13 @@ theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMap
     intro x hx
     refine putAll_other henv.noalias l fun p hp => ⟨fit p hp, ?_⟩
     obtain ⟨o, h1, rfl⟩ := hl p hp
-    obtain ⟨h2, h3, h4⟩ := newBytes_span hf hw hm h1
+    obtain ⟨h2, h3, h4⟩ := newBytes_span hw h1
     rw [h3, h4]; exact hx o h1
   have sep : ∀ {o : Owner}, o.Valid m → o ∉ writtenOwners L m → ∀ k, k < (span L m o).len →
       (putAll s.proc.mm.mem l).readByte (Addr.add (span L m o).base k) = s.proc.mm.mem.readByte (Addr.add (span L m o).base k) := by
     intro o hv hn k hk
     refine off _ fun o' h1 => ?_
-    have hv' := (newBytes_span hf hw hm h1).1
+    have hv' := (newBytes_span hw h1).1
     have hd := hm.apart o o' hv hv' (fun e => hn (e ▸ h1))
     have := can hv
     rw [add_toNat (by omega)]
@@ -323,23 +286,23 @@ theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMap
   have hit : ∀ {o : Owner}, o ∈ writtenOwners L m → ∀ k (hk : k < (newBytes L m' o).2.length),
       (putAll s.proc.mm.mem l).readByte (Addr.add (span L m o).base k) = (newBytes L m' o).2[k] := by
     intro o ho k hk
-    obtain ⟨h2, h3, h4⟩ := newBytes_span hf hw hm ho
+    obtain ⟨h2, h3, h4⟩ := newBytes_span hw ho
     have := putAll_hit henv.noalias l fit apart _ (List.mem_map_of_mem ho) k hk
       (by rw [h3]; exact x86_mapped_of_check_none (hm.owned_read _ (own h2) k (by omega)).2)
     rw [h3] at this; exact this
   have ctx : ∀ a : Addr, env.ctx.toNat ≤ a.toNat → a.toNat < env.ctx.toNat + 0x918 → (putAll s.proc.mm.mem l).readByte a = s.proc.mm.mem.readByte a := by
     intro a h1 h2
     refine off a fun o ho => ?_
-    have := (hm.owned_sep _ (own (newBytes_span hf hw hm ho).1)).1
+    have := (hm.owned_sep _ (own (newBytes_span hw ho).1)).1
     unfold HostSpan.disjoint HostEnv.ctxSpan at this
     dsimp only at this
     omega
   have quiet : Quiet env s (putAll s.proc.mm.mem l) := by
     refine ⟨same, ctx, fun a h1 h2 => off a fun o ho => ?_, fun a h1 h2 => off a fun o ho => ?_⟩
-    · have := (hm.owned_sep _ (own (newBytes_span hf hw hm ho).1)).2.1
+    · have := (hm.owned_sep _ (own (newBytes_span hw ho).1)).2.1
       unfold HostSpan.disjoint at this
       omega
-    · have := (hm.owned_sep _ (own (newBytes_span hf hw hm ho).1)).2.2
+    · have := (hm.owned_sep _ (own (newBytes_span hw ho).1)).2.2
       unfold HostSpan.disjoint at this
       omega
   refine ⟨_, quiet, ?_⟩
@@ -355,8 +318,12 @@ theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMap
     intro o
     cases o with
     | flat rid => show HostSpan.mk _ _ = HostSpan.mk _ _; rw [(hw.flat rid).size]
-    | table => show HostSpan.mk _ _ = HostSpan.mk _ _; rw [hw.count]
-    | ext i => rfl
+    | table => rfl
+    | ext i =>
+      show HostSpan.mk _ _ = HostSpan.mk _ _
+      by_cases hi : i < m.extRegions.size
+      · rw [(hw.ext i hi).size]
+      · rw [getElem!_neg m.extRegions i hi, getElem!_neg m'.extRegions i (by rw [hw.count]; exact hi)]
   have valid : ∀ o : Owner, o.Valid m' → o.Valid m := by
     intro o h
     cases o with
@@ -367,12 +334,14 @@ theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMap
     intro sp h
     cases h with
     | flat rid => rw [(hw.flat rid).size]; exact .flat rid
-    | table => rw [hw.count]; exact .table
-    | ext i hi => exact .ext i (by rw [← hw.count]; exact hi)
-  have tab : ∀ i, i < m.extRegions.size → ∀ k, k < 32 → (putAll s.proc.mm.mem l).readByte (L.extPtr.add (32 * i + k)) =
+    | table => exact .table
+    | ext i hi =>
+      have hi' : i < m.extRegions.size := by rw [← hw.count]; exact hi
+      rw [(hw.ext i hi').size]; exact .ext i hi'
+  have tab : ∀ i, i < L.count → ∀ k, k < 32 → (putAll s.proc.mm.mem l).readByte (L.extPtr.add (32 * i + k)) =
       s.proc.mm.mem.readByte (L.extPtr.add (32 * i + k)) := fun i hi k hk =>
     sep (o := .table) trivial (fun h => by rcases mem_writtenOwners.mp h with ⟨_, e, _⟩ | ⟨_, e, _⟩ <;> cases e) _
-      (show 32 * i + k < 32 * m.extRegions.size by omega)
+      (show 32 * i + k < 32 * L.count by omega)
   exact
     { flat_vaddr := fun rid hr => (hw.flat rid).vaddr.trans (hm.flat_vaddr rid hr)
       flat_size := fun rid hr => by rw [(hw.flat rid).size]; exact hm.flat_size rid hr
@@ -395,7 +364,7 @@ theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMap
       flat_sync := fun rid k hk => by
         have hk' : k < (getRegion m rid).data.size := by rw [← (hw.flat rid).size]; exact hk
         by_cases hin : Owner.flat rid ∈ writtenOwners L m
-        · exact (hit hin k (by rw [(newBytes_span hf hw hm hin).2.2]; exact hk')).trans (regionBytes_get _ _)
+        · exact (hit hin k (by rw [(newBytes_span hw hin).2.2]; exact hk')).trans (regionBytes_get _ _)
         · have hro : (getRegion m rid).writable = false := by
             cases hx : (getRegion m rid).writable with
             | false => rfl
@@ -407,38 +376,34 @@ theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMap
       flat_write := fun rid h => by
         rw [(hw.flat rid).size]
         exact spanPerm_frame hpk same.check (hm.flat_write rid ((hw.flat rid).writable.symm.trans h))
-      ext_count := by rw [hw.count]; exact (fld _ (by decide)).trans hm.ext_count
+      ext_count := (fld _ (by decide)).trans hm.ext_count
       ext_ptr := (fld _ (by decide)).trans hm.ext_ptr
-      ext_ptr_ne := by rw [hw.count]; exact hm.ext_ptr_ne
+      ext_ptr_ne := hm.ext_ptr_ne
       ext_at := fun i hi => by
-        rw [hw.count] at hi
         obtain ⟨h1, h2, h3, h4⟩ := hm.ext_at i hi
         refine ⟨?_, ?_, ?_, ?_⟩
         · rw [← h1]; exact rd64_congr fun k hk => by rw [addr_add_add]; exact tab i hi k (by omega)
         · rw [← h2]; exact rd64_congr fun k hk => by rw [addr_add_add, addr_add_add]; exact tab i hi (8 + k) (by omega)
         · rw [← h3]; exact rd64_congr fun k hk => by rw [addr_add_add, addr_add_add]; exact tab i hi (16 + k) (by omega)
         · rw [← h4]; exact rd32_congr fun k hk => by rw [addr_add_add, addr_add_add]; exact tab i hi (24 + k) (by omega)
-      ext_rel := fun i hi => by
+      ext_ok := hm.ext_ok.congr ⟨fun rid => ⟨(hw.flat rid).vaddr, (hw.flat rid).size, (hw.flat rid).writable⟩, hw.count,
+        fun i hi => ⟨(hw.ext i hi).vaddr, (hw.ext i hi).size, (hw.ext i hi).writable⟩⟩
+      ext_write := fun k hk h => spanPerm_frame hpk same.check (hm.ext_write k hk h)
+      ext_sync := fun i hi k hk => by
         rw [hw.count] at hi
-        have r := hm.ext_rel i hi
         have w := hw.ext i hi
-        refine ⟨r.vaddr_eq.trans (congrArg _ w.vaddr.symm), by rw [w.writable]; exact r.writable_iff, by rw [w.size]; exact r.len_le,
-          fun h => by rw [w.size]; exact r.len_eq h, fun k hk => ?_, fun k h1 h2 => ?_, fun h => spanPerm_frame hpk same.check (r.write h)⟩
-        · by_cases hin : Owner.ext i ∈ writtenOwners L m
-          · exact (hit hin k (by rw [(newBytes_span hf hw hm hin).2.2]; exact hk)).trans (regionBytes_get _ _)
-          · have hd : (m'.extRegions[i]!).data = (m.extRegions[i]!).data := by
-              refine Classical.byContradiction fun hne => ?_
-              have hwr : (m.extRegions[i]!).writable = true := by
-                cases hx : (m.extRegions[i]!).writable with
-                | true => rfl
-                | false => exact absurd (w.kept hx) hne
-              rcases r.writable_iff.mp hwr with h1 | h2
-              · exact hin (mem_writtenOwners.mpr (.inr ⟨i, rfl, hi, h1⟩))
-              · exact hp i hi hne h2
-            rw [hd]
-            exact (sep (o := .ext i) hi hin k hk).trans (r.synced k hk)
-        · rw [w.size] at h2
-          exact absurd h2 (by have := r.len_eq (hf i hi); omega)
+        have hk' : k < (m.extRegions[i]!).data.size := by rw [← w.size]; exact hk
+        by_cases hin : Owner.ext i ∈ writtenOwners L m
+        · exact (hit hin k (by rw [(newBytes_span hw hin).2.2]; exact hk')).trans (regionBytes_get _ _)
+        · have hd : (m'.extRegions[i]!).data = (m.extRegions[i]!).data := by
+            refine Classical.byContradiction fun hne => ?_
+            have hwr : (m.extRegions[i]!).writable = true := by
+              cases hx : (m.extRegions[i]!).writable with
+              | true => rfl
+              | false => exact absurd (w.kept hx) hne
+            exact hin (mem_writtenOwners.mpr (.inr ⟨i, rfl, hi, hwr, hp i hi hne⟩))
+          rw [hd]
+          exact (sep (o := .ext i) hi hin k hk').trans (hm.ext_sync i hi k hk')
       ext_sorted := fun i j h1 h2 => by
         rw [hw.count] at h2
         rw [(hw.ext i (by omega)).vaddr, (hw.ext i (by omega)).size, (hw.ext j h2).vaddr]; exact hm.ext_sorted i j h1 h2
@@ -492,7 +457,7 @@ theorem answer_exists {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver 
   obtain ⟨L1, mem1, p⟩ := privatize he.env_ok he.mapped he.room
     (fun i => (vm'.mem.extRegions[i]!).data ≠ (vm.mem.extRegions[i]!).data) vm.mem.extRegions.size
   have henv1 : EnvOk feat env (s.withMem mem1) := SameMap.envOk he.env_ok rfl p.quiet.same
-  obtain ⟨mem2, q2, hm2⟩ := written_mapped henv1 p.room.fixed p.mapped hw fun i hi hne => p.done i hi hi hne
+  obtain ⟨mem2, q2, hm2⟩ := written_mapped henv1 p.mapped hw fun i hi hne => p.done i hi hi hne
   have q := p.quiet.trans q2
   have henv2 : EnvOk feat env (s.withMem mem2) := SameMap.envOk he.env_ok rfl q.same
   have habi2 : CallAbi env (s.withMem mem2) := ⟨he.abi.rdi, he.abi.align, he.abi.ret_slot, he.abi.df⟩
@@ -503,7 +468,7 @@ theorem answer_exists {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver 
   · rw [addr_add_add]
     have e : (env.ctx.add (0x104 + k)).toNat = env.ctx.toNat + (0x104 + k) := add_toNat (by omega)
     exact q.ctx _ (by omega) (by omega)
-  · refine p.room.frame rfl (fun f pk a x => ?_) (fun rid => (hw.flat rid).size) hw.count
+  · refine p.room.frame rfl (fun f pk a x => ?_) (fun rid => (hw.flat rid).size) hw.count (fun i hi => (hw.ext i hi).size)
     exact (answerState_check henv2 f pk a x).trans (q2.same.check f pk a x)
 
 /-! ## 5. The host -/
@@ -531,7 +496,7 @@ def memoryHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : SyscallHa
           SameReply (sys hash0 vm0) (sys hash vm) ∧ SameMem vm0.mem vm.mem ∧ L.flatPtr = L0.flatPtr := fun he hg' => by
         obtain ⟨hr, hc⟩ := he0.holds.agree he.holds
         rw [← UInt32.toBitVec_inj.mp (he0.id.symm.trans he.id)]
-        have hm := sameMem_of_mapped he0.mapped he.mapped he0.room.fixed
+        have hm := sameMem_of_mapped he0.mapped he.mapped
         have hs := hg.symm.trans hg'
         exact ⟨hsys.visible hash0 vm0 _ he0.regs he.regs ⟨hr, hc, hm⟩ (congrArg HostSide.returnData hs) (congrArg HostSide.returnProgramId hs),
           hm, (agree_of_mapped he0.mapped he.mapped).flatPtr⟩
@@ -553,7 +518,7 @@ def memoryHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : SyscallHa
             rw [hv]
             refine ⟨h2, h3.of_agree r1 r2, .inl h4, L1, h6.same r3, fun _ => ?_, by rw [h5, hp], fun hk => ?_⟩
             · exact h7.frame rfl (fun _ _ _ _ => rfl) (fun rid => congrArg ByteArray.size (r3.region rid).data.symm)
-                (congrArg Array.size r3.ext.symm)
+                (congrArg Array.size r3.ext.symm) (fun i _ => by rw [r3.ext])
             · rw [h4] at hk; exact absurd hk (by decide)
           · rw [hv] at h3'
             cases h3'

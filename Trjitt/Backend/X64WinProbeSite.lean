@@ -83,9 +83,8 @@ theorem winPtr_nowrap {m : GuestMem} {va span : Nat} {wr : Bool} {p : Addr}
         rw [hm.flat_vaddr rid hr]; cases rid <;> decide
       omega
   | ext i hi lo hb _ _ =>
-    have h1 := hm.ext_nowrap i hi
-    have h2 := (hm.ext_rel i hi).len_le
-    have h3 := X64StoreFault.ext_vm hm hi
+    have h1 := X64StoreFaultGuest.region_nowrap hm (hm.ext_ok.home i hi).1
+    have h2 := (hm.ext_ok.piece i hi).hi
     omega
 
 /-- A run that writes only below `rsp` and the remembered ext index keeps the block invariant. -/

@@ -264,7 +264,7 @@ variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {wr : B
 
 /-- What a caller of the resolver finds in `xTmp1`. -/
 def Resolved (L : HostLayout) (m : GuestMem) (wr : Bool) (v n res : BitVec 64) : Prop :=
-  res = 0#64 ∨ ∃ e, e < m.extRegions.size ∧ Holding L wr v n e ∧ res = (L.ext e).hostPtr + (v - (L.ext e).vmAddr)
+  res = 0#64 ∨ ∃ e, e < L.count ∧ Holding L wr v n e ∧ res = (L.ext e).hostPtr + (v - (L.ext e).vmAddr)
 
 /-- **The resolver**, called with a guest address in `xTmp1` and a span in `xTmp2`. -/
 theorem resolveHelper (hw : HasWords base j s (resolveWords wr)) (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None)
@@ -272,7 +272,7 @@ theorem resolveHelper (hw : HasWords base j s (resolveWords wr)) (hpc : r .PC s 
     (room : env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧ (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len) :
     ∃ k t, StepN arm64HostMachine k s t ∧ Returned s t ∧ Resolved L m wr (r (.GPR xTmp1) s) (r (.GPR xTmp2) s) (r (.GPR xTmp1) t) := by
   have hx4 : fastExtra wr ≤ 4 := by cases wr <;> decide
-  have hN : L.extPtr.toNat + 32 * m.extRegions.size < 2 ^ 64 := by
+  have hN : L.extPtr.toNat + 32 * L.count < 2 ^ 64 := by
     have h := hm.owned_canon _ .table
     unfold HostSpan.canonicalLa48 la48UserLimit at h
     dsimp only at h
@@ -374,11 +374,11 @@ theorem resolveHelper (hw : HasWords base j s (resolveWords wr)) (hpc : r .PC s 
   have l4 := l4.trans (pair_hi _ L.extPtr)
   have c4 : Cur base allMask t2 (j + 9) u4 := c4.widen (by decide)
   have b4 := stepSpec_cbz64 defaultZoneMap (wordAddr base (j + 9)) xFrameTop (BitVec.ofNat 19 (17 + fastExtra wr)) (by decide)
-  by_cases h0 : BitVec.ofNat 64 m.extRegions.size = 0#64
+  by_cases h0 : BitVec.ofNat 64 L.count = 0#64
   · obtain ⟨u5, c5, _⟩ := c4.step (j := j + 26 + fastExtra wr) b4 ⟨c4.pc, c4.fetch (w1 9 (by simp [resolveHead]))⟩ (fun u hu => by
       rw [hu, l4, ite_eq_left h0]; exact (branch19 base (j + 9) _ (by omega)).trans (by congr 1; omega))
     exact fail (c5.widen (by decide))
-  have hn : m.extRegions.size ≠ 0 := fun h => h0 (by rw [h])
+  have hn : L.count ≠ 0 := fun h => h0 (by rw [h])
   obtain ⟨u5, c5, g5, _⟩ := c4.step (j := j + 10) b4 ⟨c4.pc, c4.fetch (w1 9 (by simp [resolveHead]))⟩ (fun u hu => by
     rw [hu, l4, ite_eq_right h0]; exact wordAddr_succ _ _)
   have p5 : r (.GPR xCallDepth) u5 = L.extPtr := (g5.gpr _ (by simp)).trans p4
@@ -394,7 +394,7 @@ theorem resolveHelper (hw : HasWords base j s (resolveWords wr)) (hpc : r .PC s 
   have g47 := g4.trans (g5.trans (g6.trans g7))
   have m7 : GuestMapped ver env L m u7 := mapped_quieted hm hwf room fun a h1 _ =>
     (congrFun c7.frame.mem_eq_of_pure a).trans (in2.mem a h1)
-  have h := resolveWalk base (j + 12) wr L m.extRegions.size hN m.extRegions.size 0 u7 (Nat.zero_add _).symm c7.pc c7.frame.err
+  have h := resolveWalk base (j + 12) wr L L.count hN L.count 0 u7 (Nat.zero_add _).symm c7.pc c7.frame.err
     ((fetch_of in2.program w2).keep c7) (((g7.gpr _ (by decide)).trans ((g6.gpr _ (by simp)).trans p5)).trans (by simp)) e7
     (fun e he => entry_of_mapped m7 he)
   rw [g47.gpr xWin0 (by decide), g47.gpr xWin1 (by decide), x3, y3] at h
@@ -408,7 +408,7 @@ theorem resolveHelper (hw : HasWords base j s (resolveWords wr)) (hpc : r .PC s 
     exact fail (show Cur base allMask t2 (j + 26 + fastExtra wr) u from ⟨c.pc.trans (by congr 1), c.frame, c.run⟩)
 
 /-- Entry `e` holds the window: its host pointer. -/
-theorem winPtr_holding {v : UInt64} {n : BitVec 64} {e : Nat} (he : e < m.extRegions.size) (h : Holding L wr v.toBitVec n e) :
+theorem winPtr_holding {v : UInt64} {n : BitVec 64} {e : Nat} (he : e < L.count) (h : Holding L wr v.toBitVec n e) :
     WinPtr L m v.toNat n.toNat wr ((L.ext e).hostPtr + (v.toBitVec - (L.ext e).vmAddr)) := by
   obtain ⟨⟨h1, h2, h3⟩, hf⟩ := h
   have h1 : (L.ext e).vmAddr.toNat ≤ v.toNat := h1

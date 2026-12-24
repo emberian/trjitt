@@ -72,7 +72,7 @@ theorem addr_second (k : Nat) : pkAddr (A + offA) (B + offB) (2 * k + 1) = B + o
 theorem mov_small (u : UInt64) : measureMovImm64Words u ≤ 4 := Arm64Relocation.mov_le u
 
 /-- **One round.** -/
-theorem key_round {load : UInt32} (C : LAt base img T n i (keyRoundL a b offA offB load)) (ha : a ∉ keyRegs ∧ a ≠ 31#5) (hb : b ∉ keyRegs ∧ b ≠ 31#5) (hwf : EnvWf env) (hL : HL.Fixed m)
+theorem key_round {load : UInt32} (C : LAt base img T n i (keyRoundL a b offA offB load)) (ha : a ∉ keyRegs ∧ a ≠ 31#5) (hb : b ∉ keyRegs ∧ b ≠ 31#5) (hwf : EnvWf env)
     (help : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HelperAt false base (T load) s (loadHelperWords ver)) (h : KeyHost ver env HL m a b A B s) (at' : AtWord base img i s) {k c : Nat} (hk : k < 4) (hc : c ≤ k)
     (h17 : r (.GPR 17#5) s = tally k c) : Go s (RoundEnds m (A + offA) (B + offB) base img i (measureKeyRoundWords offA offB) k c s) := by
   obtain ⟨c0, C⟩ := lat_append.mp C
@@ -95,7 +95,7 @@ theorem key_round {load : UInt32} (C : LAt base img T n i (keyRoundL a b offA of
   have H0 := h.next hwf ha.1 hb.1 S0'
   have e16 : r (.GPR 16#5) u = 0#64 := (hu.gpr _).trans (by show BitVec.partInstall _ _ _ _ = _; decide)
   have e17 : r (.GPR 17#5) u = tally k c := (S0.gpr _ (by decide)).trans h17
-  have lA := key_load cA (rd := 16#5) (by decide) ⟨ha.2, na⟩ (by omega) hu.at' H0.err H0.align help H0.mapped hwf hL H0.ctx H0.room (k := k) (by rw [e17]; exact tally_index k c (by omega) (by omega)) H0.first
+  have lA := key_load cA (rd := 16#5) (by decide) ⟨ha.2, na⟩ (by omega) hu.at' H0.err H0.align help H0.mapped hwf H0.ctx H0.room (k := k) (by rw [e17]; exact tally_index k c (by omega) (by omega)) H0.first
   rw [← addr_first (B := B) (offB := offB)] at lA
   cases h1 : keyWord m (A + offA) (B + offB) (2 * k) with
   | none =>
@@ -108,7 +108,7 @@ theorem key_round {load : UInt32} (C : LAt base img T n i (keyRoundL a b offA of
   have S1 := S0'.trans (S.mono (l' := keyRegs) (by decide)) (by decide) (by decide)
   have H1 := h.next hwf ha.1 hb.1 S1
   have f17 : r (.GPR 17#5) v = tally k c := (S.gpr _ (by decide)).trans e17
-  have lB := key_load cB (rd := 13#5) (by decide) ⟨hb.2, nb⟩ (by decide) p H1.err H1.align help H1.mapped hwf hL H1.ctx H1.room (k := k) (by rw [f17]; exact tally_index k c (by omega) (by omega)) H1.second
+  have lB := key_load cB (rd := 13#5) (by decide) ⟨hb.2, nb⟩ (by decide) p H1.err H1.align help H1.mapped hwf H1.ctx H1.room (k := k) (by rw [f17]; exact tally_index k c (by omega) (by omega)) H1.second
   rw [← addr_second (A := A) (offA := offA)] at lB
   cases h2 : keyWord m (A + offA) (B + offB) (2 * k + 1) with
   | none =>
@@ -155,7 +155,7 @@ inductive LoopEnds (m : GuestMem) (A B : UInt64) (base : BitVec 64) (img : ByteA
       (h16 : j % 2 = 0 → r (.GPR 16#5) t = 0#64) (at' : AtWord base img (if j % 2 = 0 then i + w + 8 else i + w + 7) t)
 
 /-- **The loop.** -/
-theorem key_loop {load : UInt32} (C : LAt base img T n i (keyRoundL a b offA offB load)) (ha : a ∉ keyRegs ∧ a ≠ 31#5) (hb : b ∉ keyRegs ∧ b ≠ 31#5) (hwf : EnvWf env) (hL : HL.Fixed m)
+theorem key_loop {load : UInt32} (C : LAt base img T n i (keyRoundL a b offA offB load)) (ha : a ∉ keyRegs ∧ a ≠ 31#5) (hb : b ∉ keyRegs ∧ b ≠ 31#5) (hwf : EnvWf env)
     (help : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HelperAt false base (T load) s (loadHelperWords ver)) : ∀ (r' k c : Nat) {s : ArmState}, k + (r' + 1) = 4 → c ≤ k →
       (∀ j, j < 2 * k → keyWord m (A + offA) (B + offB) j ≠ none) → (c = 0 ↔ ∀ q, q < k → keyWord m (A + offA) (B + offB) (2 * q) = keyWord m (A + offA) (B + offB) (2 * q + 1)) →
       KeyHost ver env HL m a b A B s → AtWord base img i s → r (.GPR 17#5) s = tally k c → Go s (LoopEnds m (A + offA) (B + offB) base img i (measureKeyRoundWords offA offB) s) := by
@@ -165,7 +165,7 @@ theorem key_loop {load : UInt32} (C : LAt base img T n i (keyRoundL a b offA off
   | succ r' ih => ?_
   all_goals
     intro k c s hk hc ok same h at' h17
-    refine Go.trans (key_round C ha hb hwf hL help h at' (by omega) hc h17) fun t ht => ?_
+    refine Go.trans (key_round C ha hb hwf help h at' (by omega) hc h17) fun t ht => ?_
     cases ht with
     | first h1 sp h16 h17 at' =>
       exact .refl (.miss (2 * k) c (by omega) ok h1 (by omega) sp (by rw [show 2 * k / 2 = k by omega]; exact h17) (fun _ => h16) (by rw [ite_eq_left (by omega)]; exact at'))

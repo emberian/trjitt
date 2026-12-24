@@ -276,7 +276,7 @@ theorem Live.stored1 (X : Setting ir plan H base fb) {m j k : Nat} {t' : ArmStat
   obtain ⟨m', hst⟩ : ∃ m', st.vm.mem.storeWithCfg ir.cfg .b8 (st.vm.getReg w.baseReg + sextInt64 e) x = some m' := by
     cases to with
     | flat _ _ _ _ _ hs => exact ⟨_, hs _ _ X.cov.wf.noGaps⟩
-    | ext _ _ _ _ _ _ _ hs => exact ⟨_, hs _ _ X.cov.wf.noGaps⟩
+    | ext _ _ _ _ _ hs => exact ⟨_, hs _ _ X.cov.wf.noGaps⟩
   obtain ⟨hb, E⟩ := direct_lands (u := t') (by omega) X.cov.wf.noGaps L.rel I hM to hst hf hk er ep hr (by rw [hm]; congr 1)
   exact ⟨m', hst, E.layout, L.stored I F X.room hL E.toStoreEff hb ha rfl rfl, W.direct hM E fun g hg => rfl⟩
 

@@ -136,6 +136,17 @@ theorem load_ext (hm : GuestMapped ver feat env L m s) (hcfg : cfg.enableStackFr
   rw [loadWithCfg_eq hcfg]
   simp only [h1, h2, h3, h4, findExtRegionIdx_of_within hm hi hpos hin]
 
+/-- A load inside any owner's region reads that region. -/
+theorem load_owner (hm : GuestMapped ver feat env L m s) (hcfg : cfg.enableStackFrameGaps = false)
+    {o : Owner} (ho : o.Valid m) (hne : o ≠ .table) {w : MemWidth} {addr : UInt64}
+    (hin : Within (regionOf m o) addr w.bytes.toNat) :
+    m.loadWithCfg cfg w addr =
+      some (readRegionBytes (regionOf m o) w (addr.toNat - (regionOf m o).vaddr.toNat)) := by
+  cases o with
+  | flat rid => exact load_flat hm hcfg hin
+  | table => exact absurd rfl hne
+  | ext i => exact load_ext hm hcfg ho hin
+
 /-- A load in no region fails. -/
 theorem load_none (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64}
     (hflat : ∀ rid, ¬ Within (getRegion m rid) addr w.bytes.toNat)

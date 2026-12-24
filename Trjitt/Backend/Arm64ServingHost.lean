@@ -13,7 +13,7 @@ namespace Trjitt.Backend.Arm64SlowMem
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim Trjitt.Backend.Arm64IsaLemmas
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout HostSide GuestExtStoreOk ExtEntry Owner Apart span)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide GuestExtStoreOk ExtEntry Owner Apart span TableOk Candidate)
 
 variable {ver : Version} {env : HostEnv} {L L' : HostLayout} {m m' : GuestMem} {s : ArmState}
 
@@ -26,37 +26,31 @@ theorem ownedFlags_low (f : BitVec 32) : ownedFlags f &&& 3 = 1 := by
     BitVec.and_zero, BitVec.zero_or]
   decide
 
-theorem ownedFlags_grow (f : BitVec 32) : ownedFlags f &&& 4 = f &&& 4 := by
-  unfold ownedFlags
-  rw [BitVec.and_or_distrib_right, BitVec.and_assoc, show (~~~3#32 &&& 4 : BitVec 32) = 4#32 by decide,
-    show (1#32 &&& 4 : BitVec 32) = 0#32 by decide, BitVec.or_zero]
-  rfl
-
 /-- Entry `c` of the table takes the store once it is private. -/
-structure Takes (L : HostLayout) (m : GuestMem) (v : UInt64) (width c : Nat) : Prop where
-  lt    : c < m.extRegions.size
+structure Takes (L : HostLayout) (v : UInt64) (width c : Nat) : Prop where
+  cand  : Candidate L v c
   write : (L.ext c).flags &&& 3 = 1 ∨ (L.ext c).flags &&& 3 = 2
-  lo    : (L.ext c).vmAddr.toNat ≤ v.toNat
   hi    : v.toNat - (L.ext c).vmAddr.toNat + width ≤ (L.ext c).len.toNat
 
-/-- A store the guest accepts has such an entry when no entry is growable. -/
-theorem takes_of_ok (hm : GuestMapped ver env L m s) (hL : L.Fixed m) {v : UInt64} {width : Nat}
-    (h : GuestExtStoreOk m v width) : ∃ c, Takes L m v width c := by
-  obtain ⟨i, hi, hw, h1, h2⟩ := h
-  have hr := hm.ext_rel i hi
-  have e := ext_vm hm hi
-  exact ⟨i, hi, hr.writable_iff.mp hw, by omega, by rw [hr.len_eq (hL i hi)]; omega⟩
+/-- A store the guest accepts has such an entry. -/
+theorem takes_of_ok (hm : GuestMapped ver env L m s) {v : UInt64} {width : Nat} (h1 : 1 ≤ width) (h8 : width ≤ 8)
+    (h : GuestExtStoreOk m v width) : ∃ c, Takes L v width c := by
+  obtain ⟨i, hi, hw, h3, h4⟩ := h
+  obtain ⟨c, hc, hh, he⟩ := hm.ext_ok.covers i hi v width h1 h8 h3 (by omega)
+  have w := (hm.ext_ok.piece c hc.lt).writable_iff
+  rw [hh] at w
+  exact ⟨c, hc, w.mp hw, by have := hc.le; omega⟩
 
 /-- Two layouts of one state have the same table. -/
 theorem table_unique (h : GuestMapped ver env L m s) (h' : GuestMapped ver env L' m' s) :
-    L'.extPtr = L.extPtr ∧ m'.extRegions.size = m.extRegions.size ∧
-      ∀ i, i < m.extRegions.size → L'.ext i = L.ext i := by
+    L'.extPtr = L.extPtr ∧ L'.count = L.count ∧
+      ∀ i, i < L.count → L'.ext i = L.ext i := by
   have e1 : L'.extPtr = L.extPtr := h'.ext_ptr.symm.trans h.ext_ptr
   have c1 := h.owned_canon _ .table
   have c2 := h'.owned_canon _ .table
   unfold HostSpan.canonicalLa48 la48UserLimit at c1 c2
   dsimp only at c1 c2
-  have e2 : m'.extRegions.size = m.extRegions.size := by
+  have e2 : L'.count = L.count := by
     have := congrArg BitVec.toNat (h'.ext_count.symm.trans h.ext_count)
     simp only [BitVec.toNat_ofNat] at this
     omega
@@ -125,11 +119,27 @@ theorem owned_owns {c : Nat} {sp : HostSpan} (h : (owned L c).Owns m sp) : L.Own
   cases h with
   | flat rid => exact .flat rid
   | table => exact .table
-  | ext i hi => rw [(owned_ext L c i).2.1, (owned_ext L c i).2.2.1]; exact .ext i hi
+  | ext i hi => exact .ext i hi
+
+/-- The table shows the same pieces, one more of them for direct stores. -/
+theorem owned_table {c : Nat} (T : TableOk L m) (hw : (L.ext c).flags &&& 3 = 1 ∨ (L.ext c).flags &&& 3 = 2) : TableOk (owned L c) m := by
+  have o := owned_ext L c
+  refine ⟨T.home, fun k hk => ?_, fun j k h1 h2 => by rw [(o j).1, (o k).1]; exact T.mono j k h1 h2, fun i hi a n h1 h2 h3 h4 => ?_, T.seen, T.order,
+    fun k hk => by rw [(o k).2.1]; exact T.full k hk⟩
+  · have p := T.piece k hk
+    refine ⟨by rw [(o k).1]; exact p.lo, by rw [(o k).1, (o k).2.1]; exact p.hi, by rw [(o k).1, (o k).2.2.1]; exact p.host, ?_⟩
+    rw [(o k).2.2.2]
+    by_cases hc : k = c
+    · subst hc
+      rw [ite_eq_left rfl]
+      exact ⟨fun _ => .inl (ownedFlags_low _), fun _ => p.writable_iff.mpr hw⟩
+    · rw [ite_eq_right hc]; exact p.writable_iff
+  · obtain ⟨k, hc, h5, h6⟩ := T.covers i hi a n h1 h2 h3 h4
+    exact ⟨k, ⟨hc.lt, by rw [(o k).1]; exact hc.le, fun x h7 h8 => by rw [(o x).1]; exact hc.last x h7 h8⟩, h5, by rw [(o k).1, (o k).2.1]; exact h6⟩
 
 /-- **Serving is sound.** The same guest memory is mapped, and entry `c` now takes the store. -/
 theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
-    (he : FaultEntry ver env L m v width cu s) (ht : Takes L m v width c) :
+    (he : FaultEntry ver env L m v width cu s) (ht : Takes L v width c) :
     FaultResult ver env L m v width cu s (servedState env L.extPtr c (L.ext c).flags s) ∧
       env.exitCode (servedState env L.extPtr c (L.ext c).flags s) = 0 := by
   have hm := he.mapped
@@ -140,7 +150,7 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
   unfold HostSpan.disjoint HostEnv.ctxSpan at hts
   unfold HostEnv.ctxSpan at hcc
   dsimp only at hcc htc hts
-  have hlt := ht.lt
+  have hlt := ht.cand.lt
   obtain ⟨cells, mem⟩ := served_mem (s := s) (env := env) (tab := L.extPtr) (c := c) (f := (L.ext c).flags)
     (by omega) (by omega) (by omega)
   generalize servedState env L.extPtr c (L.ext c).flags s = t at cells mem ⊢
@@ -153,10 +163,10 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
     fun n off h => read_congr (by omega) (fun k hk => by
       rw [BitVec.add_assoc, ← BitVec.ofNat_add]; exact ctxMem _ (by omega))
   -- the table outside the one flags word
-  have tabMem : ∀ d, d < 32 * m.extRegions.size → ¬ (32 * c + 24 ≤ d ∧ d < 32 * c + 28) →
+  have tabMem : ∀ d, d < 32 * L.count → ¬ (32 * c + 24 ≤ d ∧ d < 32 * c + 28) →
       t.mem (L.extPtr + BitVec.ofNat 64 d) = s.mem (L.extPtr + BitVec.ofNat 64 d) := fun d h1 h2 =>
     mem _ (by unfold ServedArea; rw [add_toNat (by omega)]; omega)
-  have tabRead : ∀ i j n, i < m.extRegions.size → j + n ≤ 32 → (i ≠ c ∨ j + n ≤ 24) →
+  have tabRead : ∀ i j n, i < L.count → j + n ≤ 32 → (i ≠ c ∨ j + n ≤ 24) →
       read_mem_bytes n (L.extPtr + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 j) t =
         read_mem_bytes n (L.extPtr + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 j) s := by
     intro i j n hi hj hne
@@ -168,14 +178,14 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
       t.mem ((span L m o).base + BitVec.ofNat 64 k) = s.mem ((span L m o).base + BitVec.ofNat 64 k) := by
     intro o ho hne k hk
     have hd := hm.apart o .table ho trivial hne
-    have hs := (hm.owned_sep _ (X64StoreFaultGuest.owns_span ho)).1
-    have hc := hm.owned_canon _ (X64StoreFaultGuest.owns_span ho)
+    have hs := (hm.owned_sep _ (X64HostOracle.owns_of_valid ho)).1
+    have hc := hm.owned_canon _ (X64HostOracle.owns_of_valid ho)
     unfold HostSpan.canonicalLa48 la48UserLimit at hc
     unfold HostSpan.disjoint HostEnv.ctxSpan at hs
     unfold HostSpan.disjoint at hd
     dsimp only at hs
     have ht1 : (span L m .table).base = L.extPtr := rfl
-    have ht2 : (span L m .table).len = 32 * m.extRegions.size := rfl
+    have ht2 : (span L m .table).len = 32 * L.count := rfl
     rw [ht1, ht2] at hd
     exact mem _ (by unfold ServedArea; rw [add_toNat (by omega)]; omega)
   have hmap : GuestMapped ver env (owned L c) m t := by
@@ -191,7 +201,8 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
         ext_count := (field 8 0x110 (by decide)).trans hm.ext_count
         ext_ptr := (field 8 0x108 (by decide)).trans hm.ext_ptr
         ext_at := fun i hi => ?_
-        ext_rel := fun i hi => ?_
+        ext_ok := owned_table hm.ext_ok ht.write
+        ext_sync := fun i k hi hk => (data (.ext i) hi (by intro h; cases h) k hk).trans (hm.ext_sync i k hi hk)
         owned_canon := fun sp h => hm.owned_canon sp (owned_owns h)
         owned_sep := fun sp h => hm.owned_sep sp (owned_owns h)
         owned_code := fun sp h => hm.owned_code sp (owned_owns h)
@@ -222,37 +233,16 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
         rw [ea]; exact hread
       · rw [ite_eq_right hc]
         exact (tabRead i 24 4 hi (by omega) (.inl hc)).trans a4
-    · obtain ⟨o1, o2, o3, o4⟩ := owned_ext L c i
-      have hr := hm.ext_rel i hi
-      refine ⟨by rw [o1]; exact hr.vaddr_eq, ?_, by rw [o2]; exact hr.len_le, ?_, ?_, by rw [o2]; exact hr.tail_zero⟩
-      · rw [o4]
-        by_cases hc : i = c
-        · subst hc
-          rw [ite_eq_left rfl]
-          exact ⟨fun _ => .inl (ownedFlags_low _), fun _ => hr.writable_iff.mpr ht.write⟩
-        · rw [ite_eq_right hc]; exact hr.writable_iff
-      · rw [o4, o2]
-        by_cases hc : i = c
-        · rw [ite_eq_left hc, ownedFlags_grow]; exact hr.len_eq
-        · rw [ite_eq_right hc]; exact hr.len_eq
-      · rw [o2, o3]
-        exact fun k hk => (data (.ext i) hi (by intro h; cases h) k hk).trans (hr.synced k hk)
     · have hs : ∀ o, span (owned L c) m o = span L m o := by
         intro o
-        cases o with
-        | flat rid => rfl
-        | table => rfl
-        | ext i => show HostSpan.mk _ _ = HostSpan.mk _ _; rw [(owned_ext L c i).2.1, (owned_ext L c i).2.2.1]
+        cases o <;> rfl
       intro o o' h1 h2 h3
       rw [hs, hs]; exact hm.apart o o' h1 h2 h3
-  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega), owned L c, rfl, hmap, fun hf i hi => ?_, fun _ => ⟨?_, ?_, ?_, ?_⟩⟩,
+  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega), owned L c, rfl, hmap, fun _ => ⟨?_, ?_, ?_, ?_⟩⟩,
     (field 4 0x60 (by decide)).trans he.exit0⟩
-  · rw [(owned_ext L c i).2.2.2]
-    split
-    · rw [ownedFlags_grow]; exact hf i hi
-    · exact hf i hi
   · obtain ⟨o1, o2, _, o4⟩ := owned_ext L c c
-    exact ⟨c, ht.lt, by rw [o4, ite_eq_left rfl]; exact ownedFlags_low _, by rw [o1]; exact ht.lo, by rw [o1, o2]; exact ht.hi⟩
+    exact ⟨c, ⟨hlt, by rw [o1]; exact ht.cand.le, fun x h1 h2 => by rw [(owned_ext L c x).1]; exact ht.cand.last x h1 h2⟩,
+      by rw [o4, ite_eq_left rfl]; exact ownedFlags_low _, by rw [o1, o2]; exact ht.hi⟩
   · show read_mem_bytes 8 _ t = _
     rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0xF8) (by simp)
   · show read_mem_bytes 4 _ t = _
@@ -262,7 +252,7 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
 
 /-- The return conditions of the serving call. -/
 theorem served_aapcs (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
-    (he : FaultEntry ver env L m v width cu s) (ht : Takes L m v width c) :
+    (he : FaultEntry ver env L m v width cu s) (ht : Takes L v width c) :
     AapcsReturn env s (servedState env L.extPtr c (L.ext c).flags s) := by
   have hm := he.mapped
   have hcc := hwf.ctx_canon
@@ -274,7 +264,7 @@ theorem served_aapcs (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec
   unfold HostSpan.disjoint at htk
   unfold HostEnv.ctxSpan at hcc
   dsimp only at hcc htc hts hcs htk
-  have hlt := ht.lt
+  have hlt := ht.cand.lt
   have hsp := he.abi.sp_in
   obtain ⟨_, mem⟩ := served_mem (s := s) (env := env) (tab := L.extPtr) (c := c) (f := (L.ext c).flags)
     (by omega) (by omega) (by omega)
@@ -292,31 +282,31 @@ theorem served_aapcs (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec
 
 /-- A fault this host can serve. -/
 def CanTake (ver : Version) (env : HostEnv) (s : ArmState) : Prop :=
-  ∃ L m v width cu c, FaultEntry ver env L m v width cu s ∧ Takes L m v width c
+  ∃ L m v width cu c, FaultEntry ver env L m v width cu s ∧ Takes L v width c
 
 /-- What one state says about its fault does not depend on the layout it is read with. -/
 theorem takes_transfer {v v' : UInt64} {width width' c : Nat} {cu cu' : BitVec 64}
-    (h : FaultEntry ver env L m v width cu s) (ht : Takes L m v width c)
+    (h : FaultEntry ver env L m v width cu s) (ht : Takes L v width c)
     (h' : FaultEntry ver env L' m' v' width' cu' s) :
-    Takes L' m' v' width' c ∧ L'.extPtr = L.extPtr ∧ L'.ext c = L.ext c := by
+    Takes L' v' width' c ∧ L'.extPtr = L.extPtr ∧ L'.ext c = L.ext c := by
   obtain ⟨e1, e2, e3⟩ := table_unique h.mapped h'.mapped
   have ev : v' = v := UInt64.toBitVec_inj.mp (h'.fvaddr.symm.trans h.fvaddr)
   have ew : width' = width := by
     have := congrArg BitVec.toNat (h'.flen.symm.trans h.flen)
-    have h1 := h.width_lt
-    have h2 := h'.width_lt
+    have h1 := h.width_le
+    have h2 := h'.width_le
     simp only [BitVec.toNat_ofNat] at this
     omega
-  have ec := e3 c ht.lt
+  have ec := e3 c ht.cand.lt
   subst ev ew
-  exact ⟨⟨by rw [e2]; exact ht.lt, by rw [ec]; exact ht.write, by rw [ec]; exact ht.lo, by rw [ec]; exact ht.hi⟩, e1, ec⟩
+  exact ⟨⟨ht.cand.of_eq e2 e3, by rw [ec]; exact ht.write, by rw [ec]; exact ht.hi⟩, e1, ec⟩
 
 /-- **A host that serves every fault it can and refuses the rest**, for the default syscall handler. -/
 def servingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler) :
     HostCallContract ver env defaultSyscallHandler where
   mem := hmem
   call s g t g' := g' = g ∧
-    ((∃ L m v width cu c, FaultEntry ver env L m v width cu s ∧ Takes L m v width c ∧
+    ((∃ L m v width cu c, FaultEntry ver env L m v width cu s ∧ Takes L v width c ∧
         t = servedState env L.extPtr c (L.ext c).flags s) ∨
       (¬ CanTake ver env s ∧ (refusingHost ver env hw hmem).call s g t g'))
   canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestExtStoreOk m v width → CanTake ver env s
@@ -353,16 +343,15 @@ def servingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.ans
 /-- **The contract and the promise the store slots ask for are met together.** -/
 theorem servingHost_serves (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler) :
     ServesFaults (servingHost ver env hw hmem) := by
-  intro L m v width cu u hL he L' m' v' width' cu' he' hok
-  obtain ⟨_, e2, e3⟩ := table_unique he.mapped he'.mapped
-  obtain ⟨c, hc⟩ := takes_of_ok he'.mapped (fun i hi => by rw [e3 i (by omega)]; exact hL i (by omega)) hok
+  intro L m v width cu u _ L' m' v' width' cu' he' hok
+  obtain ⟨c, hc⟩ := takes_of_ok he'.mapped he'.width_pos he'.width_le hok
   exact ⟨L', m', v', width', cu', c, he', hc⟩
 
 /-- A call at a fault the guest accepts returns with exit code 0. -/
-theorem servingHost_live {hw : EnvWf env} {hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler} {v : UInt64} {width : Nat} {cu : BitVec 64} (hL : L.Fixed m)
+theorem servingHost_live {hw : EnvWf env} {hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler} {v : UInt64} {width : Nat} {cu : BitVec 64}
     (he : FaultEntry ver env L m v width cu s) (hok : GuestExtStoreOk m v width) (g : HostSide) :
     ∃ t, (servingHost ver env hw hmem).call s g t g ∧ env.exitCode t = 0 := by
-  obtain ⟨c, hc⟩ := takes_of_ok he.mapped hL hok
+  obtain ⟨c, hc⟩ := takes_of_ok he.mapped he.width_pos he.width_le hok
   exact ⟨_, ⟨rfl, .inl ⟨L, m, v, width, cu, c, he, hc, rfl⟩⟩, (served_result hw he hc).2⟩
 
 #trjitt_verify_axioms served_result

@@ -28,6 +28,10 @@ structure Lay where
   /-- The journal: pairs of words from here, `pairs` of them. -/
   jnl : UInt64
   pairs : Nat
+  /-- The host has a copy of the accounts and puts them back itself: the code keeps no journal. A graph with calls into other programs needs that. -/
+  free : Bool := false
+  /-- Ranges of the stack that are the code's own. A call that may look at anything finds zeros there (`veiled`). -/
+  own : List (Nat × Nat) := []
   deriving Repr, Inhabited
 
 def Lay.jEnd (Y : Lay) : Nat := Y.jnl.toNat + 16 * Y.pairs
@@ -59,6 +63,17 @@ def QSt.clear (Y : Lay) (s : QSt) (a : Vl) (n : Nat) : Bool :=
   | some (l, h) => decide (h + n ≤ 2 ^ 64 ∧ (h + n ≤ Y.jnl.toNat ∨ Y.jEnd ≤ l))
   | none => false
 
+/-- These bytes are not the code's own. -/
+def KSt.off (σ : KSt) (Y : Lay) (a : Vl) (n : Nat) : Bool :=
+  match σ.span a with
+  | some (l, h) => Y.own.all fun r => decide (h + n ≤ r.1 ∨ r.2 ≤ l)
+  | none => false
+
+/-- Where a journal is not kept, the graph's next store must not be to the code's own words: they stay zero in the graph's memory. -/
+def KSt.apartFrom (σ : KSt) (Y : Lay) (t : GTree) : Bool := !Y.free || match t with
+  | .op (.store w a _) _ => σ.off Y a w.bytes.toNat
+  | _ => true
+
 /-- The code may change these bytes. -/
 def QSt.may (L : Lims) (Y : Lay) (s : QSt) (a : Vl) (n : Nat) : Bool := s.clear Y a n && (s.mine L a n || s.saved a n)
 
@@ -88,6 +103,7 @@ def QSt.room (Y : Lay) (s : QSt) : Bool := match s.st.span s.top with | some (_,
 /-- What a store may do: complete a pair with an address whose word is in the pair already, write the first half of a pair, or change bytes that are the code's
 own or in the journal. `σ'`: the state behind it. -/
 def QSt.store (L : Lims) (Y : Lay) (s : QSt) (σ' : KSt) (w : MemWidth) (a x : Vl) : Option QSt :=
+  if Y.free = true then some { s with st := σ' } else
   if a = s.top then
     if w = .b8 ∧ (s.st.find x .b8).isSome ∧ s.st.find x .b8 = s.st.find (s.top.plus 8) .b8 then (s.pair Y x).map ({ · with st := σ' }) else none
   else if s.may L Y a w.bytes.toNat || (decide (w = .b8 ∧ a = s.top.plus 8) && s.room Y) then some { s with st := σ' } else none
@@ -144,6 +160,7 @@ where
 
 /-- One instruction of the code. `none`: refused. -/
 def qstep (Q : VerifiedProgram) (L : Lims) (Y : Lay) (s : QSt) (t : GTree) : Option QNext :=
+  if s.st.apartFrom Y t = false then none else
   match kstep Q L s.st t with
   | some (.one σ' t') =>
     match (Q.insns[s.st.pc]!).bind (storeOf s.st) with
@@ -156,6 +173,7 @@ def qstep (Q : VerifiedProgram) (L : Lims) (Y : Lay) (s : QSt) (t : GTree) : Opt
 
 /-- Three instructions that fill a pair: `ldxdw d, [a]; stxdw [top + 8], d; stxdw [top], b`, where `b` holds `a`. What `d` holds then nobody knows. -/
 def qpair (L : Lims) (Y : Lay) (s : QSt) (i₀ i₁ i₂ : Insn) : Option QSt :=
+    if Y.free = true then none else
     match i₀, i₁, i₂ with
     | .ldx .b8 d r off, .stx .b8 r₁ d' off₁, .stx .b8 r₂ b off₂ =>
       match s.st.reg b, s.st.span s.top with
@@ -194,7 +212,13 @@ def QSt.after (Y : Lay) (s : QSt) (C : CallSpec) (h : UInt32) : QSt :=
 /-- The part is given by the first `n` arguments of the call. -/
 def Part.args (n : Nat) : Part → Bool
   | .fixed r _ => 1 ≤ r.toNat && r.toNat ≤ 5 && r.toNat ≤ n
+  | .beyond _ => true
   | .upTo r l | .table r l | .slices r l => 1 ≤ r.toNat && r.toNat ≤ 5 && r.toNat ≤ n && 1 ≤ l.toNat && l.toNat ≤ 5 && l.toNat ≤ n
+
+/-- Which bytes these are does not depend on the memory. -/
+def Part.plain : Part → Bool
+  | .slices .. => false
+  | _ => true
 
 /-- A table does not go past the last address. -/
 def KSt.short (σ : KSt) : Part → Bool
@@ -210,11 +234,14 @@ def qfits (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (h : UInt32) (regs : Arr
     let σ := s.st
     regs.size == 5 &&
       (List.range 5).all (fun i => decide (C.args h ≤ i) || σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && σ.find (.k Y.units) .b8 == some u &&
-      σ.stale.any (fun r => decide (r.1 ≤ Y.units.toNat ∧ Y.units.toNat + 8 ≤ r.2)) && s.clear Y (.k Y.units) 8 && σ.readable (C.reads h) &&
-      (match C.reads h with | some ps => ps.all fun q => q.args (C.args h) && σ.short q | none => false) &&
+      σ.stale.any (fun r => decide (r.1 ≤ Y.units.toNat ∧ Y.units.toNat + 8 ≤ r.2)) && s.clear Y (.k Y.units) 8 &&
+      (match C.reads h with
+        | some ps => σ.readable (some ps) && ps.all fun q => q.args (C.args h) && σ.short q
+        -- it may look at anything: then only the code's own words may differ
+        | none => Y.free && σ.stale.all fun r => Y.own.any fun o => decide (o.1 ≤ r.1 ∧ r.2 ≤ o.2)) &&
       (match C.writes h with
-        | some ps => ps.all fun q => match σ.part q with
-          | some l => l.all fun r => s.may L Y r.1 r.2
+        | some ps => ps.all fun q => (!Y.free || (q.plain && q.args (C.args h))) && match σ.part q with
+          | some l => l.all fun r => if Y.free then σ.off Y r.1 r.2 else s.may L Y r.1 r.2
           | none => false
         | none => false)
 
@@ -270,7 +297,9 @@ structure Notes where
 
 def QSt.wf (L : Lims) (s : QSt) : Bool := s.st.wf L && s.top.ok s.st.n && s.logged.all (·.ok s.st.n)
 
-def Lay.wf (L : Lims) (Y : Lay) : Bool := L.own Y.units.toNat 8 && L.own Y.jnl.toNat (16 * Y.pairs) && decide (0 < Y.pairs ∧ Y.jEnd < 2 ^ 64)
+/-- The words of its own that the code may keep: on the stack, the word of the units among them. -/
+def Lay.wf (L : Lims) (Y : Lay) : Bool :=
+  (Y.own.all fun r => decide (0x200000000 ≤ r.1 ∧ r.2 ≤ 0x200000000 + L.stack)) && L.own Y.units.toNat 8 && L.own Y.jnl.toNat (16 * Y.pairs) && decide (0 < Y.pairs ∧ Y.jEnd < 2 ^ 64)
 
 /-- How the code starts: `r1` and `r2` as the program, the units in `r3`. -/
 def codeStart (Q : VerifiedProgram) (L : Lims) (Y : Lay) : QSt :=
@@ -285,6 +314,24 @@ def codeOk (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (ver : Version) (G : 
     (List.range N.states.size).all fun j => match N.states[j]? with | some s => qchk Q L C N.lay N.states N.fuel false s (G.nodes.getD j .miss) | none => true
 
 /-! ## System calls -/
+
+/-- `new`, but the code's own words of the stack as in `old`. -/
+def coverMem (own : List (Nat × Nat)) (old new : GuestMem) : GuestMem :=
+  { new with stack := { new.stack with data := ⟨Array.ofFn (n := new.stack.data.size) fun i =>
+      if own.any fun r => decide (r.1 ≤ 0x200000000 + i.1 ∧ 0x200000000 + i.1 < r.2) then old.stack.data.get! i.1 else new.stack.data.get! i.1⟩ } }
+
+/-- The memory without the code's own words: zeros there. -/
+def blankMem (own : List (Nat × Nat)) (m : GuestMem) : GuestMem :=
+  { m with stack := { m.stack with data := ⟨Array.ofFn (n := m.stack.data.size) fun i =>
+      if own.any fun r => decide (r.1 ≤ 0x200000000 + i.1 ∧ 0x200000000 + i.1 < r.2) then 0 else m.stack.data.get! i.1⟩ } }
+
+/-- A call that may look at anything does not see the code's own words, and they stay. -/
+def veiled (sys : SyscallHandler) (C : CallSpec) (Y : Lay) : SyscallHandler := fun h st =>
+  if (C.reads h).isNone then
+    match sys h { st with mem := blankMem Y.own st.mem } with
+    | .cont q => .cont { q with mem := coverMem Y.own st.mem q.mem }
+    | .halt c q => .halt c { q with mem := coverMem Y.own st.mem q.mem }
+  else sys h st
 
 /-- A system call of the code: the handler sees the program's units, not the code's, and they are in the word `at_` before and after. -/
 def metered (sys : SyscallHandler) (at_ : UInt64) : SyscallHandler := fun h st =>

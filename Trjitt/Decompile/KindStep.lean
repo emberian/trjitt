@@ -745,10 +745,13 @@ theorem put_cells {L : Lims} {σ : KSt} {w : MemWidth} {a : Vl} {x : Option Vl} 
     rw [← a2] at this
     exact this
 
+/-- What happened to the graph's memory: nothing, or what the store at the head of the tree does. -/
+def Stored (t : GTree) (ρ : Vals) (m m' : GuestMem) : Prop := m' = m ∨ ∃ w a x k, t = .op (.store w a x) k ∧ m.store w (a.ev ρ) (x.ev ρ) = some m'
+
 /-- A store of the program: the graph stores the same, or leaves it out, or both fail. -/
 def StoreStep (L : Lims) (ver : Version) (σ σ' : KSt) (w : MemWidth) (a : Vl) (x : Option Vl) (t t' : GTree) (ρ : Vals) (m : GuestMem) : Prop :=
   (gtree ver t ρ m = none ∧ ∀ p y z, Is ρ (some a) y → Is ρ x z → KRel L σ ρ m p → p.mem.store w y z = none) ∨
-  ∃ m', gtree ver t ρ m = gtree ver t' ρ m' ∧ σ'.n = σ.n ∧ σ'.units = σ.units ∧
+  ∃ m', gtree ver t ρ m = gtree ver t' ρ m' ∧ σ'.n = σ.n ∧ σ'.units = σ.units ∧ Stored t ρ m m' ∧
     ∀ p y z, Is ρ (some a) y → Is ρ x z → KRel L σ ρ m p → ∃ q, p.mem.store w y z = some q ∧ KRel L σ' ρ m' { p with mem := q }
 
 theorem Lims.own_addr {L : Lims} {l n x : Nat} (h : L.own l n = true) (h1 : l ≤ x) (h2 : x < l + n) : OwnAddr L x := by
@@ -804,7 +807,7 @@ theorem dropStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth}
     split at hs
     · rename_i ho
       cases hs
-      refine .inr ⟨m, rfl, rfl, rfl, fun p y z ha hx hr => ?_⟩
+      refine .inr ⟨m, rfl, rfl, rfl, .inl rfl, fun p y z ha hx hr => ?_⟩
       have a2 := (ha _ rfl).2
       obtain ⟨q, hq, hk⟩ := hr.spill (w := w) (show σ.span a = some (l, h) from hsp) ho z
       rw [← a2] at hq
@@ -834,7 +837,7 @@ theorem stepStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth}
           rw [hm] at this
           simpa using this
         | some m' =>
-        refine .inr ⟨m', rfl, rfl, rfl, fun p y z ha hx hr => ?_⟩
+        refine .inr ⟨m', rfl, rfl, rfl, .inr ⟨w, a, x', _, rfl, hm⟩, fun p y z ha hx hr => ?_⟩
         have a2 := (ha a rfl).2; have x2 := (hx x' rfl).2
         rw [← a2, ← x2] at hm
         obtain ⟨q, hq, hM⟩ := hr.mem.store_both hr.world.apart hm

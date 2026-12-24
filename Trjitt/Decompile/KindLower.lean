@@ -372,6 +372,7 @@ def put_ (N : Near) (keep : List Nat) (w : MemWidth) (a x : Vl) : LM Unit := do
 
 /-- A heap address that is only known to be in its region: ask, then the `n` bytes need no journal. -/
 def heapOnly (N : Near) (a : Vl) (n : Nat) : LM Unit := do
+  if E.Y.free then return
   let s := (← get).lo.st
   if let some (l, h) := s.st.span a then
     if 0x300000000 ≤ l && h < 0x400000000 && !s.mine E.L a n && n ≤ E.L.heap then
@@ -450,7 +451,7 @@ def lowOp (N : Near) (o : GOp) : LM Unit := do
   | .store w a x =>
     heapOnly E N a w.bytes.toNat
     let s := (← get).lo.st
-    if !s.mine E.L a w.bytes.toNat && !s.saved a w.bytes.toNat then
+    if !E.Y.free && !s.mine E.L a w.bytes.toNat && !s.saved a w.bytes.toNat then
       let last := a.plus (w.bytes - 1)
       let word (x : Vl) : UInt64 := match x with | .v _ c | .k c => c / 8
       logWord E N a
@@ -626,7 +627,7 @@ def lowHead (N : Near) (node : Nat) : GTree → LM Unit
     let n := (← get).lo.st.st.n
     let later := ((← get).lo.st.top.vars ++ args.toList.flatMap Vl.vars).filter (· < n)
     -- what the call writes to accounts goes to the journal first
-    for q in (E.S.writes h).getD [] do
+    for q in (if E.Y.free then [] else (E.S.writes h).getD []) do
       let arg (r : Reg) : Vl := regs[r.toNat - 1]?.getD (.k 0)
       let range : Option (Vl × Nat) := match q with
         | .fixed r n => some (arg r, n)
@@ -877,7 +878,7 @@ def lowRound (ver : Version) (E : LEnv) (uses : Array (Array (Array Nat))) (plan
   let w : LW := { entries := (Array.replicate E.G.nodes.size none).set! 0 (some first), plan, lo := { words := #[], st := default } }
   let t := E.G.nodes.getD 0 .miss
   let r := Written.make (ver := ver) (L := E.L) (C := E.S) (Y := E.Y) (penFor E uses) codeFuel (startNotes E.L E.Y) t { node := 0, words := #[], pos := 0, stop := t.size } w
-  let q := lowAll ver E uses (40 * E.G.nodes.size + 1) (Array.replicate E.G.nodes.size none) r.2
+  let q := lowAll ver E uses (16 * E.G.nodes.size + 1) (Array.replicate E.G.nodes.size none) r.2
   ({ lay := E.Y, script := scriptOf r.1 q.1, why := q.2.why, rounds, graph := scriptOf_graph .., first := fun h => by
       simp only [scriptOf, Array.getElem?_ofFn, h, ↓reduceDIte, Option.map_some, codeOf]
       exact congrArg some make_notes }, if q.2.again then some q.2.plan else none)
@@ -969,11 +970,13 @@ def lowerKind (ver : Version) (L : Lims) (S : CallSpec) (Gs : Shapes) (hints : A
   let pairs := 128
   let jnl := (pool.foldl (fun m a => max m (a.toNat + 8)) used + 4095) / 4096 * 4096
   if pool.size < 32 || jnl + 16 * pairs > 0x200000000 + L.stack then throw "no room on the stack"
-  let Y : Lay := { units := pool[0]!, ret := pool[1]!, jnl := jnl.toUInt64, pairs }
   let mine := (pool.toList.map fun a => (a.toNat, a.toNat + 8)) ++ [(jnl, jnl + 16 * pairs)]
   let mine := (mine.toArray.qsort fun a b => a.1 < b.1).toList
   let mine := (mine.foldl (init := []) fun (l : List (Nat × Nat)) s => match l with | t :: r => if s.1 ≤ t.2 then (t.1, max t.2 s.2) :: r else s :: l | [] => [s])
+  -- calls that may look at anything: the host has a copy of the accounts then
+  let free := G.nodes.any (·.hasCalls fun h => (S.reads h).isNone)
+  let Y : Lay := { units := pool[0]!, ret := pool[1]!, jnl := jnl.toUInt64, pairs, free, own := mine }
   let tables := G.nodes.any (·.hasCalls fun h => ((S.reads h).getD []).any fun q => match q with | .slices .. => true | _ => false)
-  return lowRounds ver L S Gs (fun G => { L, S, G, states := hints, Y, pool, mine, tables }) (fun _ => ⟨rfl, rfl, rfl⟩) hints 40 { claims := (G.moving S L).map fun m => { moving := m } } 1
+  return lowRounds ver L S Gs (fun G => { L, S, G, states := hints, Y, pool, mine, tables }) (fun _ => ⟨rfl, rfl, rfl⟩) hints 8 { claims := (G.moving S L).map fun m => { moving := m && !free } } 1
 
 end Trjitt.Decompile.Kind

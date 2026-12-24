@@ -33,6 +33,8 @@ structure Seen where
   onStack : Std.HashMap (Nat × Nat) (UInt64 × UInt64) := {}
   /-- The greatest of these. -/
   deep : UInt64 := 0x200000fff
+  /-- The system calls that were made. -/
+  calls : List UInt32 := []
   runs : Nat := 0
   steps : Nat := 0
   deriving Inhabited
@@ -72,6 +74,7 @@ def Seen.call (s : Seen) (st : VmState) (h : UInt32) : Seen :=
   ((builtinSpec.reads h).getD [] ++ (builtinSpec.writes h).getD []).foldl (init := s) fun s q => match q with
     | .fixed r _ => s.give st.pc r.toNat (st.getReg r) 0
     | .upTo r l | .table r l => (s.give st.pc r.toNat (st.getReg r) 0).give st.pc l.toNat 0 (st.getReg l)
+    | .beyond _ => s
     | .slices r l => (List.range (min 64 (st.getReg l).toNat)).foldl (init := s) fun s i =>
         match st.mem.load .b8 (st.getReg r + (16 * i).toUInt64), st.mem.load .b8 (st.getReg r + (16 * i + 8).toUInt64) with
         | some a, some n => s.give st.pc (8 + i) a n
@@ -93,20 +96,38 @@ def Seen.watch (s : Seen) (P : VerifiedProgram) (st : VmState) : Seen :=
   | some (.callReg r) => s.goto pc (st.getReg r)
   -- the smaller operand of an addition: is it an index?
   | some (.alu64Reg .add d r) => s.give pc 0 0 (min (st.getReg d) (st.getReg r))
-  | some (.callSyscall h) => s.call st h
+  | some (.callSyscall h) => { s.call st h with calls := if s.calls.contains h then s.calls else h :: s.calls }
   | some .exit => if st.frames.size > 0 then s.goto pc st.frames.back!.returnPc.toUInt64 else s
   | _ => s
 
-/-- Follow one run to its end. -/
-def trace (P : VerifiedProgram) (sys : SyscallHandler) : Nat → VmState → Seen → Seen × StepOutcome
-  | 0, st, s => (s, .halt .outOfCompute st)
-  | n + 1, st, s =>
+/-- What a called program did, as a host recorded it: what the call returned, the units that were left, and the bytes it changed. -/
+structure Callee where
+  r0 : UInt64
+  units : UInt64
+  patches : List (UInt64 × ByteArray)
+  deriving Inhabited
+
+/-- The machine behind a call into another program. -/
+def Callee.answer (c : Callee) (st : VmState) : Option VmState :=
+  let mem := c.patches.foldl (init := some st.mem) fun m (a, b) =>
+    (List.range b.size).foldl (init := m) fun m i => m.bind fun m => m.store .b1 (a + i.toUInt64) (b.get! i).toUInt64
+  mem.map fun mem => { st.setReg 0 c.r0 with mem, cu := c.units.toInt64, pc := st.pc + 1 }
+
+/-- Follow one run to its end. `calls`: what the programs did that it called, in order. -/
+def trace (P : VerifiedProgram) (sys : SyscallHandler) : Nat → VmState → Seen → (calls : List Callee := []) → Seen × StepOutcome
+  | 0, st, s, _ => (s, .halt .outOfCompute st)
+  | n + 1, st, s, calls =>
     if st.pc ≥ P.numSlots then (s, .halt .executionOverrun st) else
     let s := s.watch P st
     let pc := st.pc
-    match stepInsn P sys st with
-    | .cont st' => trace P sys n st' { s.arrive pc st'.pc with steps := s.steps + 1 }
-    | .halt c z => ({ s with steps := s.steps + 1, runs := s.runs + 1 }, .halt c z)
+    let inner := match P.insns[pc]!, calls with
+      | some (.callSyscall h), c :: rest => if invokes.contains h then (c.answer st).map (·, rest) else none
+      | _, _ => none
+    match inner with
+    | some (st', rest) => trace P sys n st' { s.arrive pc st'.pc with steps := s.steps + 1 } rest
+    | none => match stepInsn P sys st with
+      | .cont st' => trace P sys n st' { s.arrive pc st'.pc with steps := s.steps + 1 } calls
+      | .halt c z => ({ s with steps := s.steps + 1, runs := s.runs + 1 }, .halt c z)
 
 /-- How the runtime starts a program: `input` at `0x400000000`, `r2`, the units, and further regions. -/
 structure Launch where
@@ -114,6 +135,7 @@ structure Launch where
   r2 : UInt64
   units : UInt64
   exts : Array MemRegion := #[]
+  calls : List Callee := []
   deriving Inhabited
 
 def zeros (n : Nat) : ByteArray := ⟨Array.replicate n 0⟩

@@ -125,7 +125,7 @@ theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A
         ρ.size = σ'.n → σ'.units = some v → v.ok ρ.size = true → ∃ k, k ≤ n ∧ Units A (v.ev ρ) k res ∧ ∀ p, KRel L σ' ρ m p → (k : Int) ≤ p.cu.toInt → Does P sys L C A p k res) →
       ∀ {ρ : Vals} {m : GuestMem} {res : Res} {v : Vl}, Follow P sys L σ σ' t t'' ρ m → gtree P.version t ρ m = some res → σ.units = some v → v.ok ρ.size = true →
       ∃ k, k ≤ n + 1 ∧ Units A (v.ev ρ) k res ∧ ∀ p, KRel L σ ρ m p → (k : Int) ≤ p.cu.toInt → Does P sys L C A p k res := by
-    intro n σ σ' t t'' hns ih ρ m res v ⟨ρ', m', f1, f2, f3, _, f4⟩ ht hv hu
+    intro n σ σ' t t'' hns ih ρ m res v ⟨ρ', m', f1, f2, f3, _, _, f4⟩ ht hv hu
     obtain ⟨v', u0, u1, u2⟩ := f3 v hv hu
     obtain ⟨k, h1, h2, h3⟩ := ih (f1.symm.trans ht) f2 u0 u1
     rw [u2] at h2

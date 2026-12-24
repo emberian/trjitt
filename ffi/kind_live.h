@@ -47,7 +47,9 @@ typedef struct LiveJob { struct LiveJob *next; TrjittLive *live; LiveKey *key; }
 static struct { pthread_mutex_t lock; pthread_cond_t work, idle; LiveJob *first, *last; int started; } g_live = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0 };
 
-static _Thread_local struct { trjitt_host_syscall_cb_t host; uint32_t effects; uint32_t tick; } t_live;
+/* What called programs did in a learning run, as `rdJob` wants it. */
+typedef struct { uint8_t *bytes; uint64_t n, room; uint64_t calls; int lost; } LiveCalls;
+static _Thread_local struct { trjitt_host_syscall_cb_t host; uint32_t effects; uint32_t tick; LiveCalls *calls; } t_live;
 
 static uint64_t live_now(void) {
 #ifdef __APPLE__
@@ -147,12 +149,52 @@ static int live_pure(uint32_t id) {
     default: return 0;
     }
 }
+static uint8_t *live_calls_room(LiveCalls *q, uint64_t n) {
+    if (q->n + n > q->room) {
+        const uint64_t room = (q->n + n) * 2ULL + 256ULL;
+        uint8_t *b = realloc(q->bytes, (size_t)room);
+        if (!b) { q->lost = 1; return NULL; }
+        q->bytes = b; q->room = room;
+    }
+    uint8_t *p = q->bytes + q->n;
+    q->n += n;
+    return p;
+}
+/* What the call returned, the units left, and the words of the input that are not as they were (`in`). */
+static void live_calls_add(LiveCalls *q, const TrjittNativeCtx *c, const uint8_t *in) {
+    const uint64_t len = c->input_len, head[3] = { c->regs[0], (uint64_t)c->cu, 0ULL }, at_ = q->n;
+    uint64_t ranges = 0ULL;
+    uint8_t *p = live_calls_room(q, sizeof(head));
+    if (!p) return;
+    memcpy(p, head, sizeof(head));
+    for (uint64_t i = 0; i < len;) {
+        const uint64_t w = len - i < 8ULL ? len - i : 8ULL;
+        if (!memcmp(in + i, c->input_ptr + i, (size_t)w)) { i += w; continue; }
+        uint64_t e = i + w;
+        while (e < len) { const uint64_t v = len - e < 8ULL ? len - e : 8ULL; if (!memcmp(in + e, c->input_ptr + e, (size_t)v)) break; e += v; }
+        const uint64_t h[2] = { 0x400000000ULL + i, e - i }, pad = (e - i + 7ULL) & ~7ULL;
+        if (!(p = live_calls_room(q, 16ULL + pad))) return;
+        memcpy(p, h, sizeof(h)); memset(p + 16, 0, (size_t)pad); memcpy(p + 16, c->input_ptr + i, (size_t)(e - i));
+        ranges++; i = e;
+    }
+    memcpy(q->bytes + at_ + 16U, &ranges, 8U);
+    q->calls++;
+}
 static int64_t live_watch(TrjittNativeCtx *c) {
     const trjitt_host_syscall_cb_t host = t_live.host;
     const uint32_t before = t_live.effects | (c->fault_kind == TRJITT_FAULT_NONE && !live_pure(c->syscall_id));
+    LiveCalls *q = t_live.calls;
+    uint8_t *in = NULL;
+    const uint64_t in_len = c->input_len;
+    if (q && c->fault_kind == TRJITT_FAULT_NONE && trjitt_kind_invokes(c->syscall_id)) {
+        if (c->ext_regions_count || !(in = malloc((size_t)in_len + 1U))) q->lost = 1;
+        else memcpy(in, c->input_ptr, (size_t)in_len);
+    }
     const int64_t r = host(c);
+    if (in) { if (c->input_len == in_len) live_calls_add(q, c, in); else q->lost = 1; free(in); }
     t_live.host = host;                 /* the call may have run another program */
     t_live.effects = before;
+    t_live.calls = q;
     return r;
 }
 
@@ -225,17 +267,24 @@ static int64_t live_learn(const TrjittHostProgram *prog, TrjittLive *v, LiveKey 
     }
     const trjitt_host_syscall_cb_t host = c->syscall_trampoline, outer = t_live.host;
     const uint32_t outer_effects = t_live.effects;
-    t_live.host = host; t_live.effects = 0U;
+    LiveCalls *const outer_calls = t_live.calls;
+    LiveCalls calls = {0};
+    t_live.host = host; t_live.effects = 0U; t_live.calls = &calls;
     c->syscall_trampoline = live_watch;
     const int64_t rc = LIVE_PLAIN(prog, c);
     const uint32_t effects = t_live.effects;
     if (c->syscall_trampoline == live_watch) c->syscall_trampoline = host;
-    t_live.host = outer; t_live.effects = outer_effects;
+    t_live.host = outer; t_live.effects = outer_effects; t_live.calls = outer_calls;
+    if (!calls.lost) {
+        uint8_t *b = realloc(r.bytes, (size_t)(r.n_bytes + 8ULL + calls.n));
+        if (b) { memcpy(b + r.n_bytes, &calls.calls, 8U); if (calls.n) memcpy(b + r.n_bytes + 8U, calls.bytes, (size_t)calls.n); r.bytes = b; r.n_bytes += 8ULL + calls.n; } else calls.lost = 1;
+    }
+    free(calls.bytes);
     const int good = rc == 0 && c->exit_code == TRJITT_HOST_EXIT_OK && c->regs[0] == 0ULL;
     if (effects && !v->cfg.rollback) {
         free(r.bytes);
         if (first) live_off(k, TRJITT_KINDS_EFFECTS);       /* else the kind misses there, and that is that */
-    } else if (!good || (k->n_runs && k->runs[0].heap_len != r.heap_len)) {
+    } else if (!good || calls.lost || (k->n_runs && k->runs[0].heap_len != r.heap_len)) {
         free(r.bytes);
         if (first && ++k->tries >= 8U * v->cfg.learn_runs) live_off(k, TRJITT_KINDS_FEW);
     } else {
@@ -267,7 +316,7 @@ static void live_build(TrjittLive *v, LiveKey *k) {
     char why[96] = "no memory";
     const uint64_t t0 = live_now();
     if (job) {
-        const uint64_t head[5] = { 1ULL, TRJITT_KIND_STACK_LEN, k->runs[0].heap_len, v->n_sysvars, k->n_runs };
+        const uint64_t head[5] = { 2ULL, TRJITT_KIND_STACK_LEN, k->runs[0].heap_len, v->n_sysvars, k->n_runs };
         memcpy(p, head, sizeof(head)); p += sizeof(head);
         if (v->sysvar_bytes) memcpy(p, v->sysvars, (size_t)v->sysvar_bytes);
         p += v->sysvar_bytes;
@@ -318,9 +367,9 @@ static void *live_worker(void *unused) {
 static int live_try(TrjittLive *v, LiveKey *k, TrjittNativeCtx *c) {
     void *mark = v->cfg.mark ? v->cfg.mark(c) : NULL;
     const int r = trjitt_kind_exec(LIVE_GET(k->kind), c);
-    if (r <= 0 && v->cfg.rollback) v->cfg.rollback(c, mark);
+    if (r != 1 && v->cfg.rollback) v->cfg.rollback(c, mark);
     if (r < 0) c->exit_code = UINT32_MAX;
-    return r;
+    return r == 2 ? 0 : r;      /* 2 needs a `rollback`: without one no kind makes inner calls */
 }
 
 /* The program's own image behind a miss. A few of these runs make a better kind. */

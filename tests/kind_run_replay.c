@@ -5,6 +5,8 @@
  * program and the first eight bytes of the instruction in common. Each kind learns from its first three runs. On every hit the result, the units and
  * the whole input region must be what the program's own image makes of them. Then the run is cut short at each of its system calls, and repeated
  * on input with a bit changed: whenever it does not hit, every byte of the input must be as before.
+ * With KIND_CALLS in the environment calls into other programs are answered by a stand-in: it takes 1,000 units and adds one to the lamports of the first account. The
+ * programs then go their way with that, in both images, and their kinds are made and compared like the others.
  * The system calls here have no clock: a program that reads it sees zeros, in both images. */
 #include "lean_svm_jit.h"
 #include "trjitt_kind.h"
@@ -81,6 +83,8 @@ static uint8_t *at(const TrjittNativeCtx *c, uint64_t a, uint64_t n, int w) {
     default: o = a - c->rodata_vaddr; return !w && o <= c->rodata_len && n <= c->rodata_len - o ? c->rodata_ptr + o : NULL;
     }
 }
+static int with_calls;
+static struct { uint64_t n, units[64], lamports[64]; } called;     /* what the stand-in did in the last run */
 static int64_t answer(TrjittNativeCtx *c) {
     const uint64_t a = c->regs[1], b = c->regs[2], n = c->regs[3]; uint64_t r = 0; uint8_t *x, *y;
     #define DIE do { c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT; return 0; } while (0)
@@ -118,6 +122,8 @@ static int64_t answer(TrjittNativeCtx *c) {
         }
         if (!found) { r = 1U; break; }
         memcpy(o, dg, 32U); if (find) { x = at(c, c->regs[5], 1U, 1); if (!x) DIE; *x = (uint8_t)(255 - k); } break; }
+    case 0xa22b9c85U: case 0xd7449092U: { if (!with_calls) DIE; PAY(1000U); x = at(c, 0x400000050ULL, 8U, 1); if (!x) DIE; const uint64_t v = rd(x) + 1U; memcpy(x, &v, 8U);
+        if (called.n < 64U) { called.units[called.n] = (uint64_t)c->cu; called.lamports[called.n] = v; } called.n++; break; }
     default: DIE;
     }
     c->regs[0] = r; trjitt_host_regions_unchanged(c); return 0;
@@ -130,15 +136,19 @@ static void ready(TrjittNativeCtx *c, const Run *r, const uint8_t *in) {
     c->stack_ptr = c->stack_wptr = stack; c->stack_len = c->stack_wlen = STACK;
     c->heap_ptr = c->heap_wptr = heap; c->heap_len = c->heap_wlen = heap_len; c->input_ptr = c->input_wptr = buf; c->input_len = c->input_wlen = r->n; c->syscall_trampoline = answer;
 }
-static TrjittKind *learn(const Run *const *rs, int n, const uint8_t *elf, uint64_t elf_len, char *why) {
-    uint64_t words = 64U; for (int i = 0; i < n; i++) words += 4U + rs[i]->n / 8U + 1U;
+static void ready(TrjittNativeCtx *c, const Run *r, const uint8_t *in);
+static TrjittKind *learn(const LeanSvmCompiledProgram *prog, const Run *const *rs, int n, const uint8_t *elf, uint64_t elf_len, char *why) {
+    uint64_t words = 64U; for (int i = 0; i < n; i++) words += 5U + 64U * 6U + rs[i]->n / 8U + 1U;
     uint8_t *j = calloc(words, 8U), *p = j;
     static const uint8_t rent_id[32] = {6,167,213,23,25,44,92,81,33,140,201,76,61,74,241,127,88,218,238,8,155,161,253,68,227,219,217,138};
     static const uint8_t clock_id[32] = {6,167,213,23,24,199,116,201,40,86,99,152,105,29,94,182,139,94,184,163,155,75,109,92,115,85,91,33};
-    p = wr(wr(wr(wr(wr(p, 1U), STACK), rs[0]->heap), 2U), (uint64_t)n);
+    p = wr(wr(wr(wr(wr(p, 2U), STACK), rs[0]->heap), 2U), (uint64_t)n);
     memcpy(p, rent_id, 32U); p = wr(p + 32, 17U); memcpy(p, rs[0]->rent, 17U); p += 24;
     memcpy(p, clock_id, 32U); p = wr(p + 32, 40U); p += 40;
-    for (int i = 0; i < n; i++) { p = wr(wr(wr(wr(p, rs[i]->r2), rs[i]->units), 0U), rs[i]->n); memcpy(p, rs[i]->in, rs[i]->n); p += (rs[i]->n + 7U) & ~7ULL; }
+    for (int i = 0; i < n; i++) { p = wr(wr(wr(wr(p, rs[i]->r2), rs[i]->units), 0U), rs[i]->n); memcpy(p, rs[i]->in, rs[i]->n); p += (rs[i]->n + 7U) & ~7ULL;
+        TrjittNativeCtx c; ready(&c, rs[i], rs[i]->in); called.n = 0U; if (with_calls) (void)trjitt_host_exec_program((const struct LeanSvmCompiledProgram *)prog, &c);
+        const uint64_t nc = called.n < 64U ? called.n : 64U; p = wr(p, nc);
+        for (uint64_t q = 0; q < nc; q++) p = wr(wr(wr(wr(wr(wr(p, 0U), called.units[q]), 1U), 0x400000050ULL), 8U), called.lamports[q]); }
     TrjittKind *k = NULL; const int64_t rc = trjitt_kind_build(elf, elf_len, (const uint64_t *)(void *)j, (uint64_t)(p - j) / 8U, &k, why, 200U);
     if (rc != 0 && rc != 1) snprintf(why, 200U, "status %lld", (long long)rc);
     free(j); return k;
@@ -153,7 +163,7 @@ static int once(const TrjittKind *k, const LeanSvmCompiledProgram *prog, const R
     const int got = trjitt_kind_exec(k, &c);
     stop_at = -1; if (n_calls) *n_calls = calls;
     if (got != 1) {
-        int same = got == 0 && !memcmp(buf, in, r->n) && c.cu == (int64_t)r->units && c.regs[1] == 0x400000000ULL && c.regs[2] == r->r2;
+        int same = (got == 0 || got == 2) && !memcmp(buf, in, r->n) && c.cu == (int64_t)r->units && c.regs[1] == 0x400000000ULL && c.regs[2] == r->r2;
         for (uint64_t i = 0; i < STACK && same; i++) same = stack[i] == 0U;
         return same ? 0 : -1;
     }
@@ -172,6 +182,7 @@ static void measure(const TrjittKind *k, const LeanSvmCompiledProgram *prog, con
 }
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "kind_run_replay ELF_DIR RUN_FILE...\n"); return 2; }
+    with_calls = getenv("KIND_CALLS") != NULL; setvbuf(stdout, NULL, _IOLBF, 0U);
     stack = aligned_alloc(4096U, STACK); heap = aligned_alloc(4096U, 1U << 20);
     Run *R = calloc((size_t)argc, sizeof(Run)); int nr = 0, kinds = 0, built = 0; Sum all = {0};
     for (int i = 2; i < argc; i++) if (load(&R[nr], argv[i]) && R[nr].heap <= (1U << 20)) nr++;
@@ -184,9 +195,9 @@ int main(int argc, char **argv) {
         char path[4200], hex[65], why[200] = ""; for (int j = 0; j < 32; j++) snprintf(hex + 2 * j, 3U, "%02x", R[i].pid[j]);
         snprintf(path, sizeof(path), "%s/%s", argv[1], hex);
         uint64_t z; uint8_t *elf = slurp(path, &z); if (!elf) continue;
-        const double t0 = now(); TrjittKind *k = learn(m, LEARN, elf, z, why); const double ms = (now() - t0) / 1e6;
         LeanSvmCompiledProgram *prog = NULL;
-        if (!k || lean_svm_jit_compile_program(elf, z, &prog) != 0) { printf("%.8s %02x%02x runs %d: %s\n", hex, R[i].tag[0], R[i].tag[1], n, k ? "the program does not compile" : why); trjitt_kind_free(k); free(elf); continue; }
+        const int loads = lean_svm_jit_compile_program(elf, z, &prog) == 0; const double t1 = now(); TrjittKind *k = loads ? learn(prog, m, LEARN, elf, z, why) : NULL; const double ms = (now() - t1) / 1e6;
+        if (!k) { printf("%.8s %02x%02x runs %d: %s\n", hex, R[i].tag[0], R[i].tag[1], n, loads ? why : "the program does not compile"); lean_svm_jit_free_program(prog); free(elf); continue; }
         built++; Sum s = {0};
         for (int j = LEARN; j < n; j++) {
             const Run *r = m[j]; long nc = 0; const int got = once(k, prog, r, r->in, -1, &nc);

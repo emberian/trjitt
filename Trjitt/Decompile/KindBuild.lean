@@ -27,6 +27,8 @@ structure BEnv where
   keep : List (Nat × Nat)
   /-- A function has a copy of its own for every chain of calls that leads to it. -/
   apart : Bool
+  /-- Instructions to follow at most. -/
+  most : Nat
 
 /-- What came up on the way: ranges of the program's own memory that have to be stored, and instructions followed. -/
 structure BLog where
@@ -44,11 +46,16 @@ structure Way where
   areas : List (Vl × UInt64) := []
   /-- What a target was not. -/
   past : List UInt64 := []
+  /-- An address of this instruction was in one of several regions: the ways meet again behind it, if the node is long. -/
+  split : Bool := false
   deriving Inhabited
 
 abbrev BM := StateM BLog
 /-- Advice, and what to remember where the condition holds and where not. -/
 abbrev Say := Advice × (Way × Way)
+
+/-- Instructions in all ways through one node, at most. -/
+def nodeSteps : Nat := 6000
 
 section
 variable (E : BEnv)
@@ -104,23 +111,27 @@ def partOps (σ : KSt) (x : Vl) (w : MemWidth) (n i : Nat) : List GOp :=
 def unitsAt (σ : KSt) : Vl := (σ.units.getD (.k 0)).plus (0 - 1)
 
 /-- Is the address in one of these regions? The way that runs took most is asked for first. -/
-def askArea : List (Vl × UInt64) → BM Say
+def askArea (split : Bool) : List (Vl × UInt64) → BM Say
   | [] => return (.stop, ({}, {}))
-  | (a, n) :: rest => say (.ask false .gt a (.k n) (!rest.isEmpty) true) { areas := rest } {}
+  | (a, n) :: rest =>
+    let split := split || !rest.isEmpty
+    say (.ask false .gt a (.k n) (!rest.isEmpty) true) { areas := rest, split } { split }
 
 /-- What to do at the instruction that `σ` is at. -/
 def advise (σ : KSt) (b : Way) : BM Say := do
-    if !b.areas.isEmpty then return ← askArea b.areas
+    if !b.areas.isEmpty then return ← askArea b.split b.areas
     let pc := σ.pc
-    if !b.here && E.seen.has pc 8 then return ← say .edge {} {}
+    if !b.here && (E.seen.has pc 8 || (b.split && (← get).steps > 300)) then return ← say .edge {} {}
     modify fun g => { g with steps := g.steps + 1 }
+    if (← get).steps > nodeSteps then return ← giveUp s!"{pc}: a node without an end"
     let some i := E.P.insns[pc]! | giveUp s!"{pc}: no instruction"
     let nx := pc + i.slots
-    let on : Way := { here := false }
+    let on : Way := { here := false, split := b.split }
+    let asked : Way := { split := b.split }
     let go (os : List GOp) : BM Say := say (.ops os) on on
     let within (a : Vl) (rs : List (UInt64 × UInt64)) : BM Say := do
       for (l, n) in rs do roam l.toNat (l.toNat + n.toNat + 1)
-      askArea (rs.map fun (lo, n) => (a.plus (0 - lo), n))
+      askArea b.split (rs.map fun (lo, n) => (a.plus (0 - lo), n))
     let guard (a : Vl) : BM Say := within a (areas E (pc, accessKey) (E.seen.area.get! pc))
     let alu (w32 imm : Bool) (op : AluOp) (d : Reg) (b : Option Vl) : BM Say :=
       match (if op = .mov then some (Vl.k 0) else σ.reg d), b with
@@ -134,17 +145,17 @@ def advise (σ : KSt) (b : Way) : BM Say := do
             | _, _ => none
           | _, _ => none
         match index with
-        | some x => if (E.seen.given.getD (pc, 0) (0, 0xffffffffffffffff)).2 < 0x100000 then say (.ask false .gt x (.k 0xffffff) false true) {} {} else go [.alu w32 imm op a b]
+        | some x => if (E.seen.given.getD (pc, 0) (0, 0xffffffffffffffff)).2 < 0x100000 then say (.ask false .gt x (.k 0xffffff) false true) asked asked else go [.alu w32 imm op a b]
         | none => go [.alu w32 imm op a b]
       | _, _ => go []
     -- a range that starts in the heap and reaches past its end
     let edge (l h : Nat) (w : MemWidth) : Bool := l < h && 0x300000000 ≤ l && l + w.bytes.toNat ≤ 0x300000000 + E.L.heap && h + w.bytes.toNat > 0x300000000 + E.L.heap
     let tighten (a : Vl) (l : Nat) (w : MemWidth) : BM Say :=
-      say (.ask false .gt (a.plus (0 - l.toUInt64)) (.k (0x300000000 + E.L.heap - w.bytes.toNat - l).toUInt64) false true) {} {}
+      say (.ask false .gt (a.plus (0 - l.toUInt64)) (.k (0x300000000 + E.L.heap - w.bytes.toNat - l).toUInt64) false true) asked asked
     -- a range on the stack that is wider than the frames where runs had it
     let frames := stackRoom E (pc, accessKey)
     let wide (l h : Nat) : Bool := l < h && l / 2 ^ 32 = 2 && (l < frames.1.toNat || h ≥ (frames.1 + frames.2).toNat)
-    let narrow (a : Vl) : BM Say := say (.ask false .gt (a.plus (0 - frames.1)) (.k (frames.2 - 1)) false true) {} {}
+    let narrow (a : Vl) : BM Say := say (.ask false .gt (a.plus (0 - frames.1)) (.k (frames.2 - 1)) false true) asked asked
     let store (w : MemWidth) (a x : Option Vl) : BM Say := match a with
       | none => giveUp s!"{pc}: store to nowhere known"
       | some a => match σ.close a with
@@ -208,7 +219,12 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     | .callSyscall h =>
       if !E.seen.has nx 1 then return ← say .stop {} {}
       if (List.range (E.S.args h)).any fun i => (σ.regs.getD (i + 1) none).isNone then return ← giveUp s!"{pc}: an argument is not known"
-      let some ps := E.S.reads h | giveUp s!"{pc}: system call {h}"
+      let some ps := E.S.reads h |
+        if (E.S.writes h).isNone then giveUp s!"{pc}: system call {h}" else
+        -- it may look at anything: all that was stored has to be there
+        if σ.stale.isEmpty then return ← say (.call h ((List.range 5).map fun i => (σ.regs.getD (i + 1) none).getD (.k 0)).toArray (unitsAt σ)) {} {}
+        for s in σ.stale do want s.1 s.2
+        say (.pretend { σ with stale := [] }) {} {}
       -- the entries of a table that nobody knows are loaded
       let blind := ps.flatMap fun q => match q with
         | .slices r l => match σ.reg r, σ.reg l with
@@ -227,13 +243,14 @@ def advise (σ : KSt) (b : Way) : BM Say := do
       let vague := ((ps ++ (E.S.writes h).getD []).flatMap Part.all).flatMap fun q => match q with
         | .fixed r _ => open_ r.toNat false (σ.reg r)
         | .upTo r l | .table r l => open_ r.toNat false (σ.reg r) ++ open_ l.toNat true (σ.reg l)
+        | .beyond _ => []
         | .slices r l => match σ.reg r, σ.reg l with
           | some a, some (.k n) => (List.range (min 64 n.toNat)).flatMap fun i =>
               open_ (8 + i) false (σ.find (a.plus (16 * i).toUInt64) .b8) ++ open_ (8 + i) true (σ.find (a.plus (16 * i + 8).toUInt64) .b8)
           | _, _ => []
       if let (i, len, x) :: _ := vague then
         let (r, n) := E.seen.given.getD (pc, i) (0, 0)
-        if len then return ← say (.ask false .gt x (.k (lengthBound n)) false true) {} {} else return ← within x (areas E (pc, i) r)
+        if len then return ← say (.ask false .gt x (.k (lengthBound n)) false true) asked asked else return ← within x (areas E (pc, i) r)
       let mut σ' := σ
       let mut known := true
       for q in ps.flatMap Part.all do
@@ -451,18 +468,22 @@ structure Work (E : BEnv) where
   why : Array String := #[]
   steps : Nat := 0
   roams : List (Nat × Nat) := []
+  /-- It took too long. -/
+  late : Bool := false
 
 /-- Emit nodes until what is known at them does not change. -/
 def settle (E : BEnv) : Nat → List Nat → Work E → Work E
   | 0, _, w => { w with why := w.why.push "no end" }
   | _, [], w => w
   | f + 1, j₀ :: todo₀, w => Id.run do
+    if w.steps > E.most then return { w with late := true }
     -- the one that runs came to first: what is behind it is then written once
     let when_ (j : Nat) : Nat := E.seen.last[(w.tmpls[j]!).σ.pc]!
     let j := todo₀.foldl (fun j i => if when_ i < when_ j then i else j) j₀
     let todo := (j₀ :: todo₀).filter (· != j)
     let (tree, g) := Woven.make E.P E.L E.S (fun σ b g => let r := (advise E σ b).run g; (r.1.1, r.1.2, r.2)) nodeFuel w.tmpls[j]!.σ {} {}
-    let mut w := { w with trees := w.trees.set! j tree, need := g.need ++ w.need, why := w.why ++ g.why, steps := w.steps + g.steps, roams := g.roams.foldl (fun z s => spillIn z s.1 s.2) w.roams }
+    let mut w := { w with trees := w.trees.set! j tree, need := g.need ++ w.need, why := w.why ++ g.why, steps := w.steps + g.steps, roams := g.roams.foldl (fun z s => spillIn z s.1 s.2) w.roams, late := g.steps > nodeSteps }
+    if w.late then return w
     let mut todo := todo
     for σ in tree.tree.edges do
       match w.ids[keyOf E σ]? with
@@ -562,33 +583,41 @@ def finish (E : BEnv) (w : Work E) (rounds : Nat) : Built :=
   { whole := G, reads := R, hints := (List.range G.nodes.size).toArray.map fun j => if j = 0 then startSt E.P E.L else (w.tmpls[j - 1]!).cut (R.at_ j), ops := (G.trim R fun _ _ => .k 0).nodes.foldl (fun n t => n + t.ops) 0, why := w.why, rounds, steps := w.steps,
     roams := w.roams }
 
-/-- **The graph of what was seen.** -/
-def build (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool) : Nat → List (Nat × Nat) → Nat → Built
-  | 0, _, r => { whole := ⟨#[.miss]⟩, reads := default, hints := #[startSt P L], ops := 0, why := #["no end of keeping"], rounds := r, steps := 0 }
-  | f + 1, keep, r =>
-    let E : BEnv := { P, L, S, seen, keep, apart }
+/-- A graph that says nothing. -/
+def Built.nothing (P : VerifiedProgram) (L : Lims) (why : String) (rounds : Nat) : Built :=
+  { whole := ⟨#[.miss]⟩, reads := default, hints := #[startSt P L], ops := 0, why := #[why], rounds, steps := 0 }
+
+/-- **The graph of what was seen.** `left`: instructions to follow at most, in all rounds. -/
+def build (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool) : Nat → Nat → List (Nat × Nat) → Nat → Built
+  | 0, _, _, r => .nothing P L "no end of keeping" r
+  | f + 1, left, keep, r =>
+    let E : BEnv := { P, L, S, seen, keep, apart, most := left }
     let s0 := startSt P L
     let w := settle E 20000 [0] { ids := ({} : Std.HashMap NKey Nat).insert (keyOf E s0) 0, tmpls := #[Tmpl.first L s0], trees := #[default] }
-    if w.need.isEmpty then finish E w r else build P L S seen apart f (tidy (w.need ++ keep)) (r + 1)
+    if w.late then .nothing P L "too many instructions to follow" r
+    else if w.need.isEmpty then finish E w r else build P L S seen apart f (left - w.steps) (tidy (w.need ++ keep)) (r + 1)
+
+theorem nothing_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} (why : String) (r : Nat) : Answers P sys L (Built.nothing P L why r).whole nodeFuel := by
+  intro p hp f n hf hcu out h ho
+  exfalso
+  have key : ∀ f' ρ m, gseg P.version ⟨#[.miss]⟩ f' 0 ρ m = none := by
+    intro f' ρ m; cases f' <;> simp [gseg, gtree]
+  cases n with
+  | zero => cases h
+  | succ n => unfold grun at h; rw [show (Built.nothing P L why r).whole = ⟨#[.miss]⟩ from rfl, key] at h; cases h
 
 /-- **Every graph that is built gives the program's answers**, whatever the runs were that it was built from. -/
 theorem build_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {S : CallSpec} (hg : P.cfg.enableStackFrameGaps = false) (hS : Obeys sys S) (seen : Seen) (apart : Bool)
-    (extra : Array Bool) (ghost : Nat → Nat → Vl) : ∀ (f : Nat) (keep : List (Nat × Nat)) (r : Nat), Answers P sys L ((build P L S seen apart f keep r).graph extra ghost) nodeFuel
-  | 0, _, _ => by
-    refine trim_answers ?_ _ _
-    intro p hp f n hf hcu out h ho
-    exfalso
-    have key : ∀ f' ρ m, gseg P.version ⟨#[.miss]⟩ f' 0 ρ m = none := by
-      intro f' ρ m; cases f' <;> simp [gseg, gtree]
-    cases n with
-    | zero => cases h
-    | succ n => unfold build at h; unfold grun at h; rw [key] at h; cases h
-  | f + 1, keep, r => by
+    (extra : Array Bool) (ghost : Nat → Nat → Vl) : ∀ (f left : Nat) (keep : List (Nat × Nat)) (r : Nat), Answers P sys L ((build P L S seen apart f left keep r).graph extra ghost) nodeFuel
+  | 0, _, _, _ => trim_answers (nothing_answers _ _) _ _
+  | f + 1, left, keep, r => by
     unfold build
     dsimp only
     split
+    · exact trim_answers (nothing_answers _ _) _ _
+    split
     · exact trim_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS) _ _
-    · exact build_answers hg hS seen apart extra ghost f _ _
+    · exact build_answers hg hS seen apart extra ghost f _ _ _
 
 end Trjitt.Decompile.Kind
 

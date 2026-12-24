@@ -18,19 +18,19 @@ variable {Q : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {Y : Lay} {m₀
 /-! ## Along a tree -/
 
 /-- How a run of the code that ended as `c`, `z` went through the tree `t`: it ended there, or got to a node, or through a call to a node. -/
-inductive Walk (Q : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (Y : Lay) (m₀ : GuestMem) (A : Array QSt) (t : GTree) (ρ : Vals) (m : GuestMem) (q : VmState) (N : Nat) (c : ExitCode)
+inductive Walk (Q : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (C : CallSpec) (Y : Lay) (m₀ : GuestMem) (A : Array QSt) (t : GTree) (ρ : Vals) (m : GuestMem) (q : VmState) (N : Nat) (c : ExitCode)
     (z : VmState) (moved : Bool) : Prop
   | ends : Undoable L Y m₀ z.mem → (c = .ok → z.getReg 0 = 1 → ∃ r u m', gtree Q.version t ρ m = some (.done r u m') ∧ u.toNat < 2 ^ 63 ∧ z.mem.load .b8 Y.ret = some r ∧
-      z.mem.load .b8 Y.units = some u ∧ SameData q z ∧ MemRel (OwnAddr L) z.mem m') → Walk Q sys L Y m₀ A t ρ m q N c z moved
+      z.mem.load .b8 Y.units = some u ∧ SameData q z ∧ MemRel (OwnAddr L) z.mem m') → Walk Q sys L C Y m₀ A t ρ m q N c z moved
   | jump {j ρ' m' r q' n} : gtree Q.version t ρ m = some (.jump j ρ' m') → A[j]? = some r → QRel L Y m₀ r ρ' m' q' → SameData q q' → n + (if moved then 0 else 1) ≤ N →
-      runFuel Q (metered sys Y.units) n q' = .halt c z → Walk Q sys L Y m₀ A t ρ m q N c z moved
+      runFuel Q (metered (veiled sys C Y) Y.units) n q' = .halt c z → Walk Q sys L C Y m₀ A t ρ m q N c z moved
   | call {h rs u j args ρ' m' g r q' n} : gtree Q.version t ρ m = some (.call h rs u j args ρ' m') → u.toNat < 2 ^ 63 → sys h (seen rs u m' q.returnData q.returnProgramId) = .cont g →
       A[j]? = some r → QRel L Y m₀ r (args.map (·.ev ((ρ'.push g.regs[0]!).push g.cu.toUInt64))) g.mem q' → q'.returnData = g.returnData → q'.returnProgramId = g.returnProgramId → n < N →
-      runFuel Q (metered sys Y.units) n q' = .halt c z → Walk Q sys L Y m₀ A t ρ m q N c z moved
+      runFuel Q (metered (veiled sys C Y) Y.units) n q' = .halt c z → Walk Q sys L C Y m₀ A t ρ m q N c z moved
 
 /-- Steps in front. -/
-theorem Walk.back {t t' : GTree} {ρ ρ' : Vals} {m m' : GuestMem} {q q' : VmState} {N n : Nat} {c : ExitCode} {z : VmState} {moved : Bool} (h : Walk Q sys L Y m₀ A t' ρ' m' q' n c z true)
-    (ht : gtree Q.version t ρ m = gtree Q.version t' ρ' m') (hd : SameData q q') (hn : n < N) : Walk Q sys L Y m₀ A t ρ m q N c z moved := by
+theorem Walk.back {t t' : GTree} {ρ ρ' : Vals} {m m' : GuestMem} {q q' : VmState} {N n : Nat} {c : ExitCode} {z : VmState} {moved : Bool} (h : Walk Q sys L C Y m₀ A t' ρ' m' q' n c z true)
+    (ht : gtree Q.version t ρ m = gtree Q.version t' ρ' m') (hd : SameData q q') (hn : n < N) : Walk Q sys L C Y m₀ A t ρ m q N c z moved := by
   have tr : ∀ {z}, SameData q' z → SameData q z := fun h => ⟨h.1.trans hd.1, h.2.trans hd.2⟩
   cases h with
   | ends h1 h2 =>
@@ -41,7 +41,7 @@ theorem Walk.back {t t' : GTree} {ρ ρ' : Vals} {m m' : GuestMem} {q q' : VmSta
   | call k1 k2 k3 k4 k5 k6 k7 k8 k9 => exact .call (ht.trans k1) k2 (by rw [← hd.1, ← hd.2]; exact k3) k4 k5 k6 k7 (by omega) k9
 
 theorem Walk.lost {t : GTree} {ρ : Vals} {m : GuestMem} {q : VmState} {N : Nat} {c : ExitCode} {z : VmState} {moved : Bool} (h : Undoable L Y m₀ z.mem) (hn : ¬ (c = .ok ∧ z.getReg 0 = 1)) :
-    Walk Q sys L Y m₀ A t ρ m q N c z moved := .ends h fun a b => (hn ⟨a, b⟩).elim
+    Walk Q sys L C Y m₀ A t ρ m q N c z moved := .ends h fun a b => (hn ⟨a, b⟩).elim
 
 /-- An operation that is left out does not fail. -/
 theorem idle_sound {o : GOp} (h : idle L o = true) {ρ : Vals} {m : GuestMem} (hW : World L m) (ver : Version) : ∃ v, gop ver ρ m o = some (ρ.push v, m) := by
@@ -60,7 +60,7 @@ theorem idle_sound {o : GOp} (h : idle L o = true) {ρ : Vals} {m : GuestMem} (h
   | store w a x => cases h
 
 theorem qdone_sound {s : QSt} {ρ : Vals} {m : GuestMem} {q z : VmState} {t : GTree} {N : Nat} {c : ExitCode} {moved : Bool} (h : qdone Q Y s t = true) (hr : QRel L Y m₀ s ρ m q)
-    (hrun : runFuel Q (metered sys Y.units) N q = .halt c z) : Walk Q sys L Y m₀ A t ρ m q N c z moved := by
+    (hrun : runFuel Q (metered (veiled sys C Y) Y.units) N q = .halt c z) : Walk Q sys L C Y m₀ A t ρ m q N c z moved := by
   have K := hr.rel
   unfold qdone at h
   rw [Bool.and_eq_true, Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq] at h
@@ -73,7 +73,7 @@ theorem qdone_sound {s : QSt} {ρ : Vals} {m : GuestMem} {q z : VmState} {t : GT
     rcases run_step hrun with ⟨k1, k2⟩ | ⟨n, rfl, hc, k⟩
     · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
     have hf := no_frames K h3
-    have e1 : stepInsn Q (metered sys Y.units) q = .halt .ok { q with cu := q.cu - 1 } := by
+    have e1 : stepInsn Q (metered (veiled sys C Y) Y.units) q = .halt .ok { q with cu := q.cu - 1 } := by
       unfold stepInsn
       rw [ite_eq_right (not_le_zero hc), ite_eq_right (by rw [K.pc]; omega), K.pc, h2]
       dsimp only
@@ -143,18 +143,18 @@ theorem qjump_in {s : QSt} {t : GTree} {nx : QNext} (h : qjump Q s t = some nx) 
 /-- **A tree**: how a run of its code went through it. -/
 theorem qtracks_sound (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) (hY : Y.wf L = true) (hA : ∀ (j : Nat) (r : QSt), A[j]? = some r → r.wf L = true) {c : ExitCode} {z : VmState}
     {mv : Bool} {s : QSt} {t : GTree} (h : QTracks Q L C Y A mv s t) : ∀ (ρ : Vals) (m : GuestMem) (q : VmState) (N : Nat), QRel L Y m₀ s ρ m q →
-      runFuel Q (metered sys Y.units) N q = .halt c z → Walk Q sys L Y m₀ A t ρ m q N c z mv := by
+      runFuel Q (metered (veiled sys C Y) Y.units) N q = .halt c z → Walk Q sys L C Y m₀ A t ρ m q N c z mv := by
   -- one instruction, and what comes behind it
-  have next : ∀ {mv : Bool} {t : GTree} {ρ : Vals} {m : GuestMem} {q : VmState} {N : Nat} {s' : QSt} {t' : GTree} (N' : Nat), N = N' + 1 → (stepInsn Q (metered sys Y.units) q = .halt c z ∨
-      ∃ q', stepInsn Q (metered sys Y.units) q = .cont q' ∧ runFuel Q (metered sys Y.units) N' q' = .halt c z) → Goes Q (metered sys Y.units) L Y m₀ t ρ m q s' t' →
-      (∀ (ρ : Vals) (m : GuestMem) (q : VmState) (N : Nat), QRel L Y m₀ s' ρ m q → runFuel Q (metered sys Y.units) N q = .halt c z → Walk Q sys L Y m₀ A t' ρ m q N c z true) →
-      Walk Q sys L Y m₀ A t ρ m q N c z mv := by
+  have next : ∀ {mv : Bool} {t : GTree} {ρ : Vals} {m : GuestMem} {q : VmState} {N : Nat} {s' : QSt} {t' : GTree} (N' : Nat), N = N' + 1 → (stepInsn Q (metered (veiled sys C Y) Y.units) q = .halt c z ∨
+      ∃ q', stepInsn Q (metered (veiled sys C Y) Y.units) q = .cont q' ∧ runFuel Q (metered (veiled sys C Y) Y.units) N' q' = .halt c z) → Goes Q (metered (veiled sys C Y) Y.units) L Y m₀ t ρ m q s' t' →
+      (∀ (ρ : Vals) (m : GuestMem) (q : VmState) (N : Nat), QRel L Y m₀ s' ρ m q → runFuel Q (metered (veiled sys C Y) Y.units) N q = .halt c z → Walk Q sys L C Y m₀ A t' ρ m q N c z true) →
+      Walk Q sys L C Y m₀ A t ρ m q N c z mv := by
     intro mv t ρ m q N s' t' N' hN k ⟨q', ρ', m', g1, g2, g3, _, g5⟩ ih
     rw [g1] at k
     rcases k with k | ⟨_, k, hrun⟩ <;> cases k
     exact (ih ρ' m' q' N' g5 hrun).back g3 g2 (by omega)
   have step : ∀ {s : QSt} {t : GTree} {nx : QNext} {ρ : Vals} {m : GuestMem} {q : VmState}, qstep Q L Y s t = some nx ∨ qjump Q s t = some nx → QRel L Y m₀ s ρ m q → 0 < q.cu →
-      Adv Q (metered sys Y.units) L Y m₀ t ρ m q nx := by
+      Adv Q (metered (veiled sys C Y) Y.units) L Y m₀ t ρ m q nx := by
     intro s t nx ρ m q h hr hc
     rcases h with h | h
     · exact qstep_sound hg hY h (qstep_in h) hr.rel.vars hr hc
@@ -218,7 +218,7 @@ theorem qtracks_sound (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys 
     have K := hr.rel
     obtain ⟨v, hv⟩ := idle_sound (ρ := ρ) hi (K.world.same K.mem.lay.symm) Q.version
     have e : gtree Q.version (.op o t) ρ m = gtree Q.version t (ρ.push v) m := by simp only [gtree, hv, Option.bind_some]
-    have := ih (ρ.push v) m q N (hr.keep (.push ρ v) (K.push v) rfl) hrun
+    have := ih (ρ.push v) m q N (hr.keep (.push ρ v) (K.push v) rfl hr.blank) hrun
     cases this with
     | ends h1 h2 => exact .ends h1 (by rw [e]; exact h2)
     | jump k1 k2 k3 k4 k5 k6 => exact .jump (e.trans k1) k2 k3 k4 k5 k6
@@ -270,7 +270,7 @@ structure Left (L : Lims) (Y : Lay) (out : Outcome) (z : VmState) : Prop where
 /-- **The graph**: how a run of accepted code went through it. -/
 theorem code_run (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) (hY : Y.wf L = true) (hA : ∀ (j : Nat) (r : QSt), A[j]? = some r → r.wf L = true) {G : Graph}
     (hG : ∀ (j : Nat) (r : QSt), A[j]? = some r → QTracks Q L C Y A false r (G.nodes.getD j .miss)) {c : ExitCode} {z : VmState} :
-    ∀ (N j : Nat) (r : QSt) (ρ : Vals) (m : GuestMem) (q : VmState), A[j]? = some r → QRel L Y m₀ r ρ m q → runFuel Q (metered sys Y.units) N q = .halt c z →
+    ∀ (N j : Nat) (r : QSt) (ρ : Vals) (m : GuestMem) (q : VmState), A[j]? = some r → QRel L Y m₀ r ρ m q → runFuel Q (metered (veiled sys C Y) Y.units) N q = .halt c z →
       Undoable L Y m₀ z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ n out, grun Q.version sys G (N + 1) n j ρ m q.returnData q.returnProgramId = some out ∧ Left L Y out z) := by
   intro N
   induction N using Nat.strongRecOn with
@@ -330,7 +330,14 @@ structure CodeStarts (Q : VerifiedProgram) (p q : VmState) : Prop where
 theorem code_starts {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = true) (hp : Starts P L p) (h : CodeStarts Q p q) :
     QRel L Y p.mem (codeStart Q L Y) #[p.regs[2]!, p.cu.toUInt64] p.mem q := by
   obtain ⟨r1, r2, r3, r10⟩ := h.regs
-  refine ⟨?_, rfl, [], by rw [h.mem]; exact .empty hY hp.world hp.zero, by simp [codeStart, Vl.ev], fun b hb => (nomatch hb)⟩
+  have hown : ∀ a, InStale Y.own a → OwnAddr L a := by
+    rintro a ⟨r, hr, h1, h2⟩
+    unfold Lay.wf at hY
+    simp only [Bool.and_eq_true] at hY
+    have := (List.all_eq_true.mp hY.1.1.1) r hr
+    rw [decide_eq_true_eq] at this
+    exact .inl ⟨by omega, by omega⟩
+  refine ⟨?_, rfl, .inr ⟨[], by rw [h.mem]; exact .empty hY hp.world hp.zero, by simp [codeStart, Vl.ev], fun b hb => (nomatch hb)⟩, fun _ a ha => hp.zero a (hown a ha)⟩
   refine
     { pc := h.pc
       vars := rfl
@@ -389,7 +396,7 @@ structure QFollows (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (ver : Versio
 takes the accounts back (`Undoable`); and if it ends with `r0 = 1`, the program ends well, and what it returns, its units, its return data and its accounts
 are the code's. -/
 theorem QFollows.sound {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {F : Nat} (hG : Answers P sys L G F) (hN : QFollows Q L C P.version Y G A) {p q z : VmState}
-    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered sys Y.units) n q = .halt c z) :
+    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
     Undoable L Y p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) := by
   obtain ⟨s, hs, h0⟩ := hN.start
   have e := qentails_sound hN.lay (hN.wf 0 s hs) h0 (code_starts (Q := Q) hN.lay hp hq)
@@ -400,9 +407,7 @@ theorem QFollows.sound {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {F :
   rw [hN.version, hq.data.1, hq.data.2] at g1
   obtain ⟨k, y, y1, y2, y3, y4, y5, y6⟩ := hG hp hn hcu g1 g2.paid
   refine ⟨k, y, y1, by rw [g2.ret, y2], by rw [g2.units, y3], ⟨g2.data.1.trans y4.symm, g2.data.2.trans y5.symm⟩, ?_⟩
-  have hW : World L z.mem := by
-    obtain ⟨es, hJ⟩ := h1
-    exact hp.world.same hJ.takes.lay
+  have hW : World L z.mem := h1.1
   obtain ⟨w1, w2⟩ := accounts_same hW g2.mem
   refine ⟨y6.1.trans w1.symm, fun ix a1 a2 i hi => ?_⟩
   rw [y6.2 ix a1 a2 i hi]
@@ -426,7 +431,7 @@ theorem codeOk_follows {ver : Version} {G : Graph} {N : Notes} (hN : codeOk Q L 
 
 /-- **What accepted code of an accepted graph is worth.** -/
 theorem code_sound {P : VerifiedProgram} (hS : Obeys sys C) {K : KCert} (hC : certifyKind P L C K = true) {N : Notes} (hN : codeOk Q L C P.version K.graph N = true) {p q z : VmState}
-    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * K.fuel < 2 ^ 62) (hrun : runFuel Q (metered sys N.lay.units) n q = .halt c z) :
+    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * K.fuel < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C N.lay) N.lay.units) n q = .halt c z) :
     Undoable L N.lay p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd N.lay y z) :=
   (codeOk_follows hN).sound hS ((certify_follows hC).answers hS) hp hcu hq hn hrun
 

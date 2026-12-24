@@ -163,6 +163,9 @@ def Part.has (regs : Array UInt64) (m : GuestMem) : Part → Nat → Prop
   | .table r l, a => regs[r.toNat]!.toNat ≤ a ∧ a < regs[r.toNat]!.toNat + 16 * regs[l.toNat]!.toNat
   | .slices r l, a => ∃ i p n, i < regs[l.toNat]!.toNat ∧ m.load .b8 (regs[r.toNat]! + (16 * i).toUInt64) = some p ∧ m.load .b8 (regs[r.toNat]! + (16 * i + 8).toUInt64) = some n ∧
       p.toNat ≤ a ∧ a < p.toNat + n.toNat
+  | .beyond lo, a => lo.toNat ≤ a ∧ a < 2 ^ 64
+
+theorem has_beyond (regs : Array UInt64) (m : GuestMem) (lo : UInt64) (a : Nat) : (Part.beyond lo).has regs m a = (lo.toNat ≤ a ∧ a < 2 ^ 64) := by unfold Part.has; rfl
 
 def InParts (regs : Array UInt64) (m : GuestMem) : Option (List Part) → Nat → Prop
   | none, _ => True
@@ -251,6 +254,12 @@ theorem part_sound {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRe
         exact ⟨s, hs, by rw [← g1]; omega⟩
       · cases h
     · cases h
+  | beyond lo =>
+    simp only [Option.some.injEq] at h
+    subst h
+    have := lo.toNat_lt
+    simp only [Part.has] at hx
+    exact ⟨_, List.mem_singleton_self _, hx.1, by simp only [Vl.ev]; omega⟩
 
 theorem Part.mem_all (q : Part) : q ∈ q.all := by cases q <;> simp [Part.all]
 

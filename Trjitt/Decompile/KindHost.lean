@@ -50,4 +50,20 @@ def builtinArgs (h : UInt32) : Nat :=
 /-- What the runtime's built-in system calls read and write at most. -/
 def builtinSpec : CallSpec := ⟨builtinReads, builtinWrites, builtinArgs⟩
 
+/-- With calls into other programs. Such a call may look at anything, and it changes no more than the caller's input and accounts: a program that is called
+cannot reach the caller's stack or heap. That a host keeps to this (`Obeys`) is for the host to promise. -/
+def withCalls (C : CallSpec) (calls : List UInt32) : CallSpec where
+  reads h := if calls.contains h then none else C.reads h
+  writes h := if calls.contains h then some [.beyond 0x400000000] else C.writes h
+  args h := if calls.contains h then 5 else C.args h
+
+/-- What a call into another program may do: look at anything, change the input and the accounts. -/
+def innerSpec : CallSpec := { reads := fun _ => none, writes := fun _ => some [.beyond 0x400000000], args := fun _ => 5 }
+
+/-- `sol_invoke_signed_c` and `sol_invoke_signed_rust`. -/
+def invokes : List UInt32 := [0xa22b9c85, 0xd7449092]
+
+/-- The runtime's system calls and calls into other programs. -/
+def runtimeSpec : CallSpec := withCalls builtinSpec invokes
+
 end Trjitt.Decompile.Kind

@@ -33,7 +33,7 @@ structure KindJob where
   runs : Array Launch
 
 structure KeptKind (P : Loaded) (L : Lims) where
-  synth : Synth P.prog L builtinSpec
+  synth : Synth P.prog L runtimeSpec
   /-- Runs that ended well, and their instructions. -/
   runs : Nat
   steps : Nat
@@ -41,14 +41,14 @@ structure KeptKind (P : Loaded) (L : Lims) where
 def keepKind (P : Loaded) (J : KindJob) : Except String (KeptKind P J.lims) :=
   let sys := solanaBuiltinSyscallHandler { vm := P.prog.cfg, sysvars := J.sysvars }
   let (seen, good) := J.runs.foldl (init := (Seen.new P.prog, 0)) fun (s, good) l =>
-    let (s', out) := trace P.prog sys l.units.toNat (l.state P.prog J.lims P.ro P.roAt) s
+    let (s', out) := trace P.prog sys l.units.toNat (l.state P.prog J.lims P.ro P.roAt) s l.calls
     match out with
     | .halt .ok _ => (s', good + 1)
     | _ => (s, good)
   if good = 0 then .error "no run ends well without calling another program" else
-  match synthesize P.prog J.lims builtinSpec seen true with
+  match synthesize P.prog J.lims runtimeSpec seen true with
   | .ok k => .ok ⟨k, good, seen.steps⟩
-  | .error e => match synthesize P.prog J.lims builtinSpec seen false with
+  | .error e => match synthesize P.prog J.lims runtimeSpec seen false with
     | .ok k => .ok ⟨k, good, seen.steps⟩
     | .error e' => .error s!"{e}; with one copy of every function: {e'}"
 
@@ -73,9 +73,11 @@ def rdBytes (n : Nat) : RdM ByteArray := do
   return r.w.extract (8 * r.i) (8 * r.i + n)
 
 /-- 1; the sizes of the stack and the heap; how many sysvars and how many runs. A sysvar: its key, its length, its bytes. A run: `r2`, the units, how
-many further regions; the length of the input, its bytes; for a region its address, its length, whether it may be written, its bytes. -/
+many further regions; the length of the input, its bytes; for a region its address, its length, whether it may be written, its bytes. In version 2 then the number of calls into other programs, and
+for each what it returned, the units that were left, the number of changed ranges, and for each of them its address, its length and its bytes. -/
 def rdJob : RdM KindJob := do
-  unless (← rdWord) = 1 do throw "version of the job"
+  let version ← rdWord
+  unless version = 1 || version = 2 do throw "version of the job"
   let stack := (← rdWord).toNat
   let heap := (← rdWord).toNat
   let nv := (← rdWord).toNat
@@ -98,17 +100,31 @@ def rdJob : RdM KindJob := do
       let len := (← rdWord).toNat
       let writable := (← rdWord) != 0
       exts := exts.push { vaddr, writable, data := ← rdBytes len : MemRegion }
-    runs := runs.push { input, r2, units, exts : Launch }
+    -- what the programs did that it called
+    let mut calls := []
+    if version = 2 then
+      for _ in List.range (← rdWord).toNat do
+        let r0 ← rdWord
+        let left ← rdWord
+        let mut patches := []
+        for _ in List.range (← rdWord).toNat do
+          let a ← rdWord
+          let n := (← rdWord).toNat
+          patches := (a, ← rdBytes n) :: patches
+        calls := { r0, units := left, patches := patches.reverse : Callee } :: calls
+    runs := runs.push { input, r2, units, exts, calls := calls.reverse : Launch }
   return { lims := { stack, heap }, sysvars, runs }
 
 def pushW (b : ByteArray) (v : UInt64) : ByteArray := (List.range 8).foldl (fun b i => b.push (v >>> (8 * i).toUInt64).toUInt8) b
 
 /-- 1; the version of the code; where it leaves the result and the units, and the journal's start and number of pairs; how many runs it was made from, their
-instructions, nodes, operations; the size of the code; the address and the size of the program's read-only data; the code; the data. -/
+instructions, nodes, operations; the size of the code; the address and the size of the program's read-only data; 1 if the host keeps a copy of the accounts;
+how many ranges of the stack are the code's own, and for each its address and its length; the code; the data. -/
 def KeptKind.words {P : Loaded} {L : Lims} (k : KeptKind P L) : ByteArray :=
   let ver : UInt64 := match k.synth.code.version with | .v0 => 0 | .v1 => 1 | .v2 => 2 | .v3 => 3
   let Y := k.synth.lay
-  ([1, ver, Y.ret, Y.units, Y.jnl, Y.pairs.toUInt64, k.runs.toUInt64, k.steps.toUInt64, k.synth.nodes.toUInt64, k.synth.ops.toUInt64, k.synth.text.size.toUInt64, P.roAt, P.ro.size.toUInt64].foldl pushW .empty) ++ k.synth.text ++ P.ro
+  ([1, ver, Y.ret, Y.units, Y.jnl, Y.pairs.toUInt64, k.runs.toUInt64, k.steps.toUInt64, k.synth.nodes.toUInt64, k.synth.ops.toUInt64, k.synth.text.size.toUInt64, P.roAt, P.ro.size.toUInt64,
+    if Y.free then 1 else 0, Y.own.length.toUInt64] ++ Y.own.flatMap fun r => [r.1.toUInt64, (r.2 - r.1).toUInt64]).foldl pushW .empty ++ k.synth.text ++ P.ro
 
 /-- `KeptKind.words`, or 0 and why there is none. -/
 @[export trjitt_cabi_keep_kind]

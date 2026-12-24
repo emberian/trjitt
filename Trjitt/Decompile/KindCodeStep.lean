@@ -19,19 +19,43 @@ variable {Q : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {Y : Lay} {m₀
 structure QRel (L : Lims) (Y : Lay) (m₀ : GuestMem) (s : QSt) (ρ : Vals) (m : GuestMem) (q : VmState) : Prop where
   rel : KRel L s.st ρ m q
   top : s.top.ok ρ.size = true
-  jnl : ∃ es, Jnl L Y m₀ es q.mem ∧ (s.top.ev ρ).toNat = Y.jnl.toNat + 16 * es.length ∧ ∀ b ∈ s.logged, b.ok ρ.size = true ∧ ∃ e ∈ es, e.1 = b.ev ρ ∧ e.1 ≠ 0
+  /-- The journal, if one is kept. -/
+  jnl : Y.free = true ∨ ∃ es, Jnl L Y m₀ es q.mem ∧ (s.top.ev ρ).toNat = Y.jnl.toNat + 16 * es.length ∧ ∀ b ∈ s.logged, b.ok ρ.size = true ∧ ∃ e ∈ es, e.1 = b.ev ρ ∧ e.1 ≠ 0
+  /-- If none is kept, the graph's memory is zero where the code has its own words. -/
+  blank : Y.free = true → ∀ a, InStale Y.own a → ZeroAt m a
 
-/-- The accounts can be taken back. -/
-def Undoable (L : Lims) (Y : Lay) (m₀ m : GuestMem) : Prop := ∃ es, Jnl L Y m₀ es m
+/-- The accounts can be taken back: the host has a copy, or the journal is good. -/
+def Undoable (L : Lims) (Y : Lay) (m₀ m : GuestMem) : Prop := World L m ∧ (Y.free = true ∨ ∃ es, Jnl L Y m₀ es m)
 
-theorem QRel.undo {s : QSt} {ρ : Vals} {m : GuestMem} {q : VmState} (h : QRel L Y m₀ s ρ m q) : Undoable L Y m₀ q.mem := let ⟨es, h, _⟩ := h.jnl; ⟨es, h⟩
+theorem QRel.undo {s : QSt} {ρ : Vals} {m : GuestMem} {q : VmState} (h : QRel L Y m₀ s ρ m q) : Undoable L Y m₀ q.mem := ⟨h.rel.world, h.jnl.imp_right fun ⟨es, h, _⟩ => ⟨es, h⟩⟩
 
 /-- The code's own state changes, the memory does not. -/
-theorem QRel.keep {s : QSt} {ρ ρ' : Vals} {m m' : GuestMem} {q q' : VmState} (h : QRel L Y m₀ s ρ m q) (hg : Grows ρ ρ') {σ' : KSt} (hk : KRel L σ' ρ' m' q') (hm : q'.mem = q.mem) :
-    QRel L Y m₀ { s with st := σ' } ρ' m' q' := by
-  obtain ⟨es, h1, h2, h3⟩ := h.jnl
+theorem QRel.keep {s : QSt} {ρ ρ' : Vals} {m m' : GuestMem} {q q' : VmState} (h : QRel L Y m₀ s ρ m q) (hg : Grows ρ ρ') {σ' : KSt} (hk : KRel L σ' ρ' m' q') (hm : q'.mem = q.mem)
+    (hz : Y.free = true → ∀ a, InStale Y.own a → ZeroAt m' a) : QRel L Y m₀ { s with st := σ' } ρ' m' q' := by
   obtain ⟨t1, t2⟩ := hg _ h.top
-  exact ⟨hk, t1, es, by rw [hm]; exact h1, by dsimp only; rw [t2]; exact h2, fun b hb => ⟨(hg _ (h3 b hb).1).1, by rw [(hg _ (h3 b hb).1).2]; exact (h3 b hb).2⟩⟩
+  refine ⟨hk, t1, h.jnl.imp_right fun ⟨es, h1, h2, h3⟩ => ?_, hz⟩
+  exact ⟨es, by rw [hm]; exact h1, by dsimp only; rw [t2]; exact h2, fun b hb => ⟨(hg _ (h3 b hb).1).1, by rw [(hg _ (h3 b hb).1).2]; exact (h3 b hb).2⟩⟩
+
+/-- Bytes that are not the code's own. -/
+theorem off_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {a : Vl} {n : Nat} (h : σ.off Y a n = true) : ∀ x, InStale Y.own x → x < (a.ev ρ).toNat ∨ (a.ev ρ).toNat + n ≤ x := by
+  intro x ⟨r, hr, h1, h2⟩
+  unfold KSt.off at h
+  split at h
+  · rename_i l u hs
+    obtain ⟨g1, g2⟩ := span_sound hb hs
+    have := (List.all_eq_true.mp h) r hr
+    rw [decide_eq_true_eq] at this
+    omega
+  · cases h
+
+/-- The graph's step leaves the code's own words zero in its memory. -/
+theorem QRel.blank_after {s : QSt} {ρ : Vals} {m m' : GuestMem} {q : VmState} (h : QRel L Y m₀ s ρ m q) {t : GTree} (ha : s.st.apartFrom Y t = true) (hs : Stored t ρ m m') :
+    Y.free = true → ∀ a, InStale Y.own a → ZeroAt m' a := by
+  intro hf x hx
+  rcases hs with rfl | ⟨w, a, v, k, rfl, hs⟩
+  · exact h.blank hf x hx
+  · simp only [KSt.apartFrom, hf, Bool.not_true, Bool.false_or] at ha
+    exact zero_after hs (h.blank hf x hx) (off_sound h.rel.bnds ha x hx)
 
 /-! ## What an instruction does to memory -/
 
@@ -173,9 +197,15 @@ theorem pair_sound {s s' : QSt} {ρ : Vals} (hb : ∀ b ∈ s.st.bnds, BndIs ρ 
 
 /-- **A store that the check lets pass** keeps the journal good. `q'`: the state behind it. -/
 theorem store_sound (hY : Y.wf L = true) {s s' : QSt} {σ' : KSt} {ρ ρ' : Vals} {m m' : GuestMem} {q q' : VmState} (h : QRel L Y m₀ s ρ m q) (hgr : Grows ρ ρ') {w : MemWidth} {a x : Vl}
-    (hc : s.store L Y σ' w a x = some s') (hx : x.ok ρ.size = true) (hs : q.mem.store w (a.ev ρ) (x.ev ρ) = some q'.mem) (hk : KRel L σ' ρ' m' q') : QRel L Y m₀ s' ρ' m' q' ∧ s'.st = σ' := by
-  obtain ⟨es, hJ, ht, hl⟩ := h.jnl
+    (hc : s.store L Y σ' w a x = some s') (hx : x.ok ρ.size = true) (hs : q.mem.store w (a.ev ρ) (x.ev ρ) = some q'.mem) (hk : KRel L σ' ρ' m' q')
+    (hz : Y.free = true → ∀ a, InStale Y.own a → ZeroAt m' a) : QRel L Y m₀ s' ρ' m' q' ∧ s'.st = σ' := by
   unfold QSt.store at hc
+  by_cases hf : Y.free = true
+  · rw [ite_eq_left hf] at hc
+    cases hc
+    exact ⟨⟨hk, (hgr _ h.top).1, .inl hf, hz⟩, rfl⟩
+  rw [ite_eq_right hf] at hc
+  obtain ⟨es, hJ, ht, hl⟩ := h.jnl.resolve_left hf
   split at hc
   · rename_i e
     split at hc
@@ -193,7 +223,7 @@ theorem store_sound (hY : Y.wf L = true) {s s' : QSt} {σ' : KSt} {ρ ρ' : Vals
       rw [t2] at l2
       have hJ' := hJ.full hY h.rel.world.apart hk' h0 haw l2 l1 hs
       obtain ⟨g1, g2⟩ := hgr _ h.top
-      refine ⟨⟨hk, Vl.ok_plus _ g1, _, hJ', ?_, fun b hb => ?_⟩, rfl⟩
+      refine ⟨⟨hk, Vl.ok_plus _ g1, .inr ⟨_, hJ', ?_, fun b hb => ?_⟩, hz⟩, rfl⟩
       · dsimp only
         have := (Lay.at_spec hY (i := 2 * es.length) (by omega)).1
         have hY' := Lay.wf_end hY
@@ -213,7 +243,7 @@ theorem store_sound (hY : Y.wf L = true) {s s' : QSt} {σ' : KSt} {ρ ρ' : Vals
       have keep : Jnl L Y m₀ es q'.mem → QRel L Y m₀ { s with st := σ' } ρ' m' q' := by
         intro hJ'
         obtain ⟨g1, g2⟩ := hgr _ h.top
-        exact ⟨hk, g1, es, hJ', by dsimp only; rw [g2]; exact ht, fun b hb => ⟨(hgr _ (hl b hb).1).1, by rw [(hgr _ (hl b hb).1).2]; exact (hl b hb).2⟩⟩
+        exact ⟨hk, g1, .inr ⟨es, hJ', by dsimp only; rw [g2]; exact ht, fun b hb => ⟨(hgr _ (hl b hb).1).1, by rw [(hgr _ (hl b hb).1).2]; exact (hl b hb).2⟩⟩, hz⟩
       refine ⟨keep ?_, rfl⟩
       rw [Bool.or_eq_true] at hcond
       rcases hcond with hc | hc

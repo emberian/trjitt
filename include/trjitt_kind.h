@@ -23,7 +23,9 @@ typedef struct TrjittKind TrjittKind;
  *   1, the size of the stack (262144) and of the heap, the number of sysvars, the number of runs;
  *   for every sysvar its key (32 bytes), its length and its bytes;
  *   for every run `r2`, the units it may take, the number of further regions, the length of the input and its bytes, and for every region its address, its
- *   length, whether it may be written, and its bytes.
+ *   length, whether it may be written, and its bytes;
+ *   if the first word is 2, for every run then the number of calls into other programs, and for each what it returned, the units that were left, the number of
+ *   ranges it changed, and for each of them its address, its length and its bytes.
  * Bytes are filled up to words. A run starts as the runtime starts the program, with the input at 0x400000000.
  * 0: `*out` has the kind. 1: there is none, and `why` says why, if it is not NULL. -1: an argument is missing. -10: the runtime did not start, or the
  * code could not be mapped. It takes milliseconds, and some seconds where the runs are long; call it on a thread of its own. */
@@ -33,7 +35,10 @@ int64_t trjitt_kind_build(const uint8_t *elf, uint64_t elf_len, const uint64_t *
  * bytes and a zeroed heap. The callback must answer the runtime's system calls as the runtime does.
  *   1: a hit. `regs[0]`, `cu` and the accounts are as the program leaves them.
  *   0: no hit. The accounts and the context are as they were, and the stack and the heap are zero again: run the program.
+ *   2: no hit, as 0, but the callback has made calls into other programs. What those did outside of this program's memory (the accounts as the runtime has
+ *      them, logs, units of the transaction) is for the host to take back before it runs the program, or it would do it twice.
  *  -1: the accounts could not be put back. Nothing may use them.
+ * A kind of a program that calls others is refused with 0 where the accounts are regions of their own.
  * If `rodata_ptr` is NULL the kind lends the program's read-only data, relocated, for the time of the call.
  * What the callback did outside of the guest's memory is not taken back: logs, and the return data. A host takes them back itself after a 0.
  * A context with the native memory leaf (`trjitt_host_enable_inline_mem`) is refused with 0: the leaf charges the context's units, and those are the code's
@@ -66,7 +71,7 @@ typedef struct TrjittKindsConfig {
     /* What a system call left with the host (logs, return data, whatever is not in the guest's memory) stays when a kind misses, and then the program runs from
      * its start and does it again. `mark` is called before a kind runs and `rollback` with its result after a miss. Without `rollback` a key is given up as
      * soon as one of its learning runs makes such a call: anything but the memory calls, the sysvars, sha256, program addresses, the stack height and
-     * get_return_data. */
+     * get_return_data. With `rollback` programs that call others get kinds too: it then has to take back all that the called programs did. */
     void *(*mark)(TrjittNativeCtx *ctx);
     void (*rollback)(TrjittNativeCtx *ctx, void *mark);
     /* 0 takes the default. */

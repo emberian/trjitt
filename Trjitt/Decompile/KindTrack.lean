@@ -510,13 +510,19 @@ theorem ops_sound {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} (hg : 
     (hs : kstep P L σ (wrap os .miss) = some (.one σ' .miss)) (hn : ρ.size = σ.n) (t : GTree) :
     Fails P sys L σ (wrap os t) ρ m ∨ Follow P sys L σ σ' (wrap os t) t ρ m := by
   obtain ⟨h1, h2⟩ := kstep_ops hs
-  rcases kstep_sound (sys := sys) (m := m) hg (h2 (.jump 0 (allVars σ'.n)) rfl) hn with ⟨g1, g2⟩ | ⟨ρ', m', f1, f2, f3⟩
+  rcases kstep_sound (sys := sys) (m := m) hg (h2 (.jump 0 (allVars σ'.n)) rfl) hn with ⟨g1, g2⟩ | ⟨ρ', m', f1, f2, f3, f4, f5, f6⟩
   · refine .inl ⟨?_, g2⟩
     rw [gtree_wrap] at g1 ⊢
     cases hq : gops P.version os ρ m with
     | none => rfl
     | some q => rw [hq] at g1; cases g1
-  · refine .inr ⟨ρ', m', ?_, f2, f3⟩
+  · refine .inr ⟨ρ', m', ?_, f2, f3, f4, ?_, f6⟩
+    rotate_left
+    · rcases f5 with rfl | ⟨w, a, x, k, e, hst⟩
+      · exact .inl rfl
+      · cases os with
+        | nil => cases e
+        | cons o l => simp only [wrap, List.foldr_cons, GTree.op.injEq] at e; exact .inr ⟨w, a, x, wrap l t, by rw [e.1]; rfl, hst⟩
     rw [gtree_wrap] at f1 ⊢
     cases hq : gops P.version os ρ m with
     | none => rw [hq] at f1; cases f1

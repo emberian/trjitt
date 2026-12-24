@@ -46,7 +46,7 @@ def Paid (σ σ' : KSt) (ρ ρ' : Vals) : Prop := ∀ v, σ.units = some v → v
 
 /-- The rest of the tree gives what the tree gives, one unit is paid, and the machine follows. -/
 def Follow (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (σ σ' : KSt) (t t' : GTree) (ρ : Vals) (m : GuestMem) : Prop :=
-  ∃ ρ' m', gtree P.version t ρ m = gtree P.version t' ρ' m' ∧ ρ'.size = σ'.n ∧ Paid σ σ' ρ ρ' ∧ Grows ρ ρ' ∧
+  ∃ ρ' m', gtree P.version t ρ m = gtree P.version t' ρ' m' ∧ ρ'.size = σ'.n ∧ Paid σ σ' ρ ρ' ∧ Grows ρ ρ' ∧ Stored t ρ m m' ∧
     ∀ p, 0 < p.cu → KRel L σ ρ m p → ∃ p', stepInsn P sys p = .cont p' ∧ p'.cu = p.cu - 1 ∧ KRel L σ' ρ' m' p'
 
 /-- The tree gives nothing, and the machine stops with an error. -/
@@ -90,7 +90,7 @@ theorem alu_follow (hn : ρ.size = σ.n) {nx : Nat} {w32 imm : Bool} {op : AluOp
   · refine .inl ⟨h1, fun p hc hr => ?_⟩
     obtain ⟨ha, hb⟩ := hxy p hr
     exact (hi p hc hr.pc).2 (h2 _ _ ha hb)
-  · refine .inr ⟨ρ', m, h1, h2, units_next nx h3 h4, h4, fun p hc hr => ?_⟩
+  · refine .inr ⟨ρ', m, h1, h2, units_next nx h3 h4, h4, .inl rfl, fun p hc hr => ?_⟩
     obtain ⟨ha, hb⟩ := hxy p hr
     obtain ⟨v, hv, hk⟩ := h5 p _ _ ha hb hr
     exact ⟨_, (hi p hc hr.pc).1 v hv, rfl, hk.next nx⟩
@@ -103,7 +103,7 @@ theorem load_follow (hn : ρ.size = σ.n) {nx : Nat} {w : MemWidth} {d : Reg} {a
     Good P sys L σ t ρ m (.one (σ'.next nx) t') := by
   rcases stepLoad_sound (L := L) (ver := P.version) (m := m) hd hs hn with ⟨h1, h2⟩ | ⟨ρ', h1, h2, h3, h4, h5⟩
   · exact .inl ⟨h1, fun p hc hr => (hi p hc hr.pc).2 (h2 p _ (hx p hr) hr)⟩
-  · refine .inr ⟨ρ', m, h1, h2, units_next nx h3 h4, h4, fun p hc hr => ?_⟩
+  · refine .inr ⟨ρ', m, h1, h2, units_next nx h3 h4, h4, .inl rfl, fun p hc hr => ?_⟩
     obtain ⟨v, hv, hk⟩ := h5 p _ (hx p hr) hr
     exact ⟨_, (hi p hc hr.pc).1 v hv, rfl, hk.next nx⟩
 
@@ -114,11 +114,11 @@ theorem store_follow (hn : ρ.size = σ.n) {nx : Nat} {w : MemWidth} {a b : Opti
       (p.mem.store w (x p) (y p) = none → ∃ c q, stepInsn P sys p = .halt c q ∧ c ≠ .ok ∧ q.mem = p.mem)) :
     Good P sys L σ t ρ m (.one (σ'.next nx) t') := by
   obtain ⟨a', rfl, h⟩ := stepStore_sound (ver := P.version) (ρ := ρ) (m := m) hs
-  rcases h with ⟨h1, h2⟩ | ⟨m', h1, h2, h3, h5⟩
+  rcases h with ⟨h1, h2⟩ | ⟨m', h1, h2, h3, h4, h5⟩
   · refine .inl ⟨h1, fun p hc hr => ?_⟩
     obtain ⟨ha, hb⟩ := hxy p hr
     exact (hi p hc hr.pc).2 (h2 p _ _ ha hb hr)
-  · refine .inr ⟨ρ, m', h1, by rw [hn]; exact h2.symm, units_next nx h3 (.refl ρ), .refl ρ, fun p hc hr => ?_⟩
+  · refine .inr ⟨ρ, m', h1, by rw [hn]; exact h2.symm, units_next nx h3 (.refl ρ), .refl ρ, h4, fun p hc hr => ?_⟩
     obtain ⟨ha, hb⟩ := hxy p hr
     obtain ⟨q, hq, hk⟩ := h5 p _ _ ha hb hr
     exact ⟨_, (hi p hc hr.pc).1 q hq, rfl, hk.next nx⟩
@@ -127,7 +127,7 @@ theorem store_follow (hn : ρ.size = σ.n) {nx : Nat} {w : MemWidth} {a b : Opti
 theorem plain_follow {σ' : KSt} {nx : Nat} {t : GTree} (hn : ρ.size = σ'.n) (hu : σ'.units = σ.units)
     (hi : ∀ p, 0 < p.cu → KRel L σ ρ m p → ∃ q, q.cu = p.cu ∧ stepInsn P sys p = .cont { q with cu := q.cu - 1, pc := nx } ∧ KRel L σ' ρ m q) :
     Good P sys L σ t ρ m (.one (σ'.next nx) t) := by
-  refine .inr ⟨ρ, m, rfl, hn, units_next nx hu (.refl ρ), .refl ρ, fun p hc hr => ?_⟩
+  refine .inr ⟨ρ, m, rfl, hn, units_next nx hu (.refl ρ), .refl ρ, .inl rfl, fun p hc hr => ?_⟩
   obtain ⟨q, h0, h1, h2⟩ := hi p hc hr
   exact ⟨_, h1, by rw [← h0], h2.next nx⟩
 
@@ -295,7 +295,7 @@ theorem side_units {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} (h : jccV 
 theorem side_follow {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} {nx : Nat} {t t' : GTree} (hj : jccV w32 c (a.ev ρ) (b.ev ρ) = yes) (ht : gtree P.version t ρ m = gtree P.version t' ρ m)
     (hn : ρ.size = σ.n) (hi : ∀ p, 0 < p.cu → KRel L σ ρ m p → a.ok ρ.size = true ∧ stepInsn P sys p = .cont { p with cu := p.cu - 1, pc := nx }) :
     Follow P sys L σ ((σ.side w32 c a b yes).next nx) t t' ρ m := by
-  refine ⟨ρ, m, ht, by rw [hn]; exact (side_n σ w32 c a b yes).symm, fun v hv hk => ?_, .refl ρ, fun p hc hr => ⟨_, (hi p hc hr).2, rfl, (hr.side (hi p hc hr).1 hj).next nx⟩⟩
+  refine ⟨ρ, m, ht, by rw [hn]; exact (side_n σ w32 c a b yes).symm, fun v hv hk => ?_, .refl ρ, .inl rfl, fun p hc hr => ⟨_, (hi p hc hr).2, rfl, (hr.side (hi p hc hr).1 hj).next nx⟩⟩
   obtain ⟨v', h1, h2, h3⟩ := side_units hj hv hk
   exact ⟨v'.plus (0 - 1), by simp [KSt.next, h1], Vl.ok_plus _ h2, by rw [Vl.ev_plus, h3]⟩
 
@@ -515,7 +515,7 @@ theorem kstep_sound (hg : P.cfg.enableStackFrameGaps = false) {t : GTree} {nxt :
         · rename_i hce
           obtain ⟨rfl, rfl⟩ := hce
           cases hs
-          refine .inr ⟨_, m, rfl, by simp [KSt.next, KSt.def, hn], units_next _ rfl (.push ρ _), .push ρ _, fun p hc hr => ?_⟩
+          refine .inr ⟨_, m, rfl, by simp [KSt.next, KSt.def, hn], units_next _ rfl (.push ρ _), .push ρ _, .inl rfl, fun p hc hr => ?_⟩
           have h2 := (hr.reg' d _ hreg).2
           refine ⟨_, ?_, rfl, (hr.defReg (d := d) (by omega) _).next _⟩
           unfold stepInsn

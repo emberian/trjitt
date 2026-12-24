@@ -48,6 +48,7 @@ variable (ver : Version) (L : Lims) (C : CallSpec) (Y : Lay)
 
 /-- One plain instruction of the code (`qstep`). -/
 def qplain (s : QSt) (i : Insn) (t : GTree) : Option (QSt × GTree) :=
+  if s.st.apartFrom Y t = false then none else
   match kplain ver L i s.st t with
   | none => none
   | some (σ, t) =>
@@ -158,6 +159,8 @@ theorem store_on (s : QSt) (p q : Nat) (σ : KSt) (w : MemWidth) (a x : Vl) : (s
   unfold QSt.store
   rw [show (s.on p).top = s.top from rfl, show (s.on p).st.find = s.st.find from rfl, show (s.on p).may L Y a = s.may L Y a from rfl, show (s.on p).room Y = s.room Y from rfl]
   split
+  · rfl
+  split
   · split
     · unfold QSt.pair
       rw [show (s.on p).top = s.top from rfl, show (s.on p).st.span = s.st.span from rfl, show (s.on p).clear Y x 8 = s.clear Y x 8 from rfl]
@@ -173,11 +176,15 @@ theorem qplain_on (hv : Q.version = ver) {s s' : QSt} {i : Insn} {t t' : GTree} 
   unfold qplain at h
   split at h
   · cases h
+  rename_i hap
+  split at h
+  · cases h
   rename_i σ u hk
   have e := kplain_on s.st p ver L i t
   rw [hk] at e
   have hs := kstep_plain (P := Q) (by rw [hv]; exact e) h1 h2
   unfold qstep
+  rw [show (s.on p).st.apartFrom Y t = s.st.apartFrom Y t from rfl, ite_eq_right hap]
   rw [show kstep Q L (s.on p).st t = _ from hs]
   dsimp only
   rw [show (s.on p).st.pc = p from rfl, h2, Option.bind_some, show storeOf (s.on p).st i = storeOf s.st i from storeOf_on ..]
@@ -201,6 +208,10 @@ theorem qpair_on {s s' : QSt} {a b c : Insn} (h : qpair L Y s a b c = some s') {
   rw [show (s.on p).st.pc = p from rfl, ite_eq_left c1, a2, b2, c2]
   dsimp only
   unfold qpair at h ⊢
+  split at h
+  · cases h
+  rename_i hf
+  rw [ite_eq_right hf]
   split at h
   · split at h
     · rename_i hb hsp
@@ -272,7 +283,7 @@ theorem short_on (σ : KSt) (p : Nat) : (σ.on p).short = σ.short := by
 theorem qfits_on (s : QSt) (p : Nat) (h : UInt32) (regs : Array Vl) (u : Vl) : qfits L C Y (s.on p) h regs u = qfits L C Y s h regs u := by
   unfold qfits
   dsimp only
-  rw [show (s.on p).st.readable (C.reads h) = s.st.readable (C.reads h) from readable_on .., show (s.on p).st.short = s.st.short from short_on .., show (s.on p).st.part = s.st.part from part_on ..]
+  rw [show (s.on p).st.readable = s.st.readable from funext fun _ => readable_on .., show (s.on p).st.short = s.st.short from short_on .., show (s.on p).st.part = s.st.part from part_on ..]
   rfl
 
 theorem qentails_on (s r : QSt) (args : Array Vl) (p : Nat) : qentails Y (s.on p) (r.on p) args = qentails Y (s.on 0) (r.on 0) args := by
@@ -292,7 +303,7 @@ theorem jumpLike_on {i i' : Insn} {o : Int16} (h : jumpLike i i' = some o) (σ :
     · cases h
   · cases h
 
-theorem leads_step {s : QSt} {p q : Nat} (h : leads Q p = some q) (t : GTree) : qstep Q L Y (s.on p) t = some (.one ({ s with st := s.st.next 0 }.on q) t) := by
+theorem leads_step {s : QSt} {p q : Nat} (h : leads Q p = some q) (t : GTree) (ha : s.st.apartFrom Y t = true) : qstep Q L Y (s.on p) t = some (.one ({ s with st := s.st.next 0 }.on q) t) := by
   unfold leads at h
   split at h
   · rename_i hlt
@@ -303,6 +314,7 @@ theorem leads_step {s : QSt} {p q : Nat} (h : leads Q p = some q) (t : GTree) : 
         unfold kstep
         rw [ite_eq_right (show ¬ (s.on p).st.pc ≥ Q.numSlots from by show ¬ p ≥ _; omega), show (s.on p).st.pc = p from rfl, hi]; rfl
       unfold qstep
+      rw [show (s.on p).st.apartFrom Y t = s.st.apartFrom Y t from rfl, ha, ite_eq_right (by decide)]
       rw [this]
       dsimp only
       rw [show (s.on p).st.pc = p from rfl, hi]; rfl
@@ -363,6 +375,8 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
           unfold qplain at hq
           split at hq
           · cases hq
+          split at hq
+          · cases hq
           rename_i σ u hk
           have fk := kplain_frames hk
           split at hq
@@ -372,6 +386,8 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
             cases he
             have : s'.st = σ.next 0 := by
               unfold QSt.store at hr
+              split at hr
+              · cases hr; rfl
               split at hr
               · split at hr
                 · rw [Option.map_eq_some_iff] at hr; obtain ⟨_, _, rfl⟩ := hr; rfl
@@ -388,6 +404,8 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
         simp only [CTree.link, placed, Bool.and_eq_true] at h
         have hf' : s'.st.frames = [] := by
           unfold qpair at hq
+          split at hq
+          · cases hq
           split at hq
           · split at hq
             · split at hq
@@ -514,7 +532,7 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
             rcases h with ⟨h1, h2⟩ | h
             · subst h1; subst h2
               exact .arrive hA (by rw [qentails_on]; exact hq)
-            · refine .one (.inl (leads_step h _)) (.arrive hA ?_)
+            · refine .one (.inl (leads_step h _ (by simp [KSt.apartFrom]))) (.arrive hA ?_)
               rw [qentails_on, ← hq]
               unfold qentails entails
               rw [show (r.on 0).st.units = none from Option.isNone_iff_eq_none.mp hu]

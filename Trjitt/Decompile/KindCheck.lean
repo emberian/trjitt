@@ -429,6 +429,8 @@ inductive Part where
   | table (r cnt : Reg)
   /-- The bytes that such a table names. -/
   | slices (r cnt : Reg)
+  /-- Anything from this address on. -/
+  | beyond (lo : UInt64)
   deriving DecidableEq, Repr
 
 /-- What each system call reads and writes at most (`none`: anything), and how many of `r1` to `r5` it looks at. -/
@@ -452,6 +454,7 @@ def KSt.part (σ : KSt) : Part → Option (List (Vl × Nat))
     | some a, some (.k n) => if n ≤ 64 then (List.range n.toNat).mapM fun i =>
         σ.range (σ.find (a.plus (16 * i).toUInt64) .b8) (σ.find (a.plus (16 * i + 8).toUInt64) .b8) else none
     | _, _ => none
+  | .beyond lo => some [(.k lo, 2 ^ 64 - lo.toNat)]
 
 /-- A part, and the table that names it. -/
 def Part.all : Part → List Part

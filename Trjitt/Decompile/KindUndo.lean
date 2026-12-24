@@ -225,10 +225,10 @@ structure UndoStarts (Y : Lay) (m : GuestMem) (u : VmState) : Prop where
   units : (9 * Y.pairs + 3 : Int) ≤ u.cu.toInt
 
 /-- **The accounts are as they were.** `m₀`: the memory the code started on. -/
-theorem undo_sound (hY : Y.wf L = true) {m : GuestMem} (hW : World L m) (h : Undoable L Y m₀ m) {u : VmState} (hu : UndoStarts Y m u) :
+theorem undo_sound (hY : Y.wf L = true) {m : GuestMem} (hW : World L m) (hf : Y.free = false) (h : Undoable L Y m₀ m) {u : VmState} (hu : UndoStarts Y m u) :
     ∃ k z, (∀ e, runFuel undoProg sys (k + e) u = .halt .ok z) ∧ SameAccounts z.mem m₀ := by
   obtain ⟨-, -, -, -, i0, -, -, -, -, -, -, -, -, i9, i10⟩ := undo_code
-  obtain ⟨es, hJ⟩ := h
+  obtain ⟨es, hJ⟩ := h.2.resolve_left (by rw [hf]; decide)
   have hc := hu.units
   have g0 : Go sys u 0 0 (fun r => u.regs[r]!) m := ⟨u, .nil u, by simp, hu.pc, hu.size, hu.frames, hu.mem, fun _ _ => rfl⟩
   obtain ⟨n, R, m', h1, h2, h3, h4, h5⟩ := undo_all hY Y.pairs 0 _ m es g0 hu.regs.1 hu.regs.2

@@ -98,7 +98,7 @@ theorem qjump_sound {s : QSt} {t : GTree} {nx : QNext} {ρ : Vals} {m : GuestMem
       refine ⟨_, ρ, m, hstep, ⟨rfl, rfl⟩, ht, hn.trans (side_n s.st false c a b yes).symm, ?_⟩
       have := (hr.rel.side (w32 := false) ha he).next pc
       rw [he, hpc]
-      exact hr.keep (.refl ρ) this rfl
+      exact hr.keep (.refl ρ) this rfl hr.blank
     have single : qjump.one Q s t taken (s.st.pc + 1) ((s.st.side false c a b true).next taken) ((s.st.side false c a b false).next (s.st.pc + 1)) = some nx → Adv Q sys L Y m₀ t ρ m q nx := by
       intro h
       unfold qjump.one at h
@@ -144,10 +144,14 @@ theorem qstep_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = tru
     (hlt : ¬ s.st.pc ≥ Q.numSlots) (hn : ρ.size = s.st.n) (hr : QRel L Y m₀ s ρ m q) (hc : 0 < q.cu) : Adv Q sys L Y m₀ t ρ m q nx := by
   unfold qstep at h
   split at h
+  · cases h
+  rename_i hap
+  have hap : s.st.apartFrom Y t = true := by simpa using hap
+  split at h
   · rename_i σ' t' hk
     have hG := kstep_sound (sys := sys) (m := m) hg hk hn
     have hns := kstep_notcall hk
-    rcases hG with hG | ⟨ρ', m', f1, f2, -, f3, f4⟩
+    rcases hG with hG | ⟨ρ', m', f1, f2, -, f3, fs, f4⟩
     · have hst : Stops Q sys q := by
         obtain ⟨c, z, h1, h2, h3⟩ := hG.2 q hc hr.rel
         exact ⟨c, z, h1, h2, h3⟩
@@ -170,14 +174,14 @@ theorem qstep_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = tru
           | some i =>
             rw [hi] at hso
             exact step_mem g1 (by rw [hr.rel.pc]; exact hi) (fun x e => hns x (by rw [hi, e])) (storeOf_none hso)
-        exact .inr (.inr ⟨q', ρ', m', g1, hd, f1, f2, hr.keep f3 g3 hm⟩)
+        exact .inr (.inr ⟨q', ρ', m', g1, hd, f1, f2, hr.keep f3 g3 hm (hr.blank_after hap fs)⟩)
       · rename_i w a x hso
         rw [Option.map_eq_some_iff] at h
         obtain ⟨s', hs', rfl⟩ := h
         rw [Option.bind_eq_some_iff] at hso
         obtain ⟨i, hi, hso⟩ := hso
         obtain ⟨-, x1, x2⟩ := step_store hg g1 (by rw [hr.rel.pc]; exact hi) hr.rel hso
-        obtain ⟨k1, k2⟩ := store_sound hY hr f3 hs' x1 x2 g3
+        obtain ⟨k1, k2⟩ := store_sound hY hr f3 hs' x1 x2 g3 (hr.blank_after hap fs)
         exact .inr (.inr ⟨q', ρ', m', g1, hd, f1, by rw [k2]; exact f2, k1⟩)
       · cases h
   · rename_i σ₁ t₁ σ₂ t₂ hk
@@ -193,7 +197,7 @@ theorem qstep_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = tru
         | rfl
         | (simp only [Option.map_eq_some_iff, reduceCtorEq, and_false, exists_false] at hk)
     have one : ∀ σ' t', Follow Q sys L s.st σ' t t' ρ m → Goes Q sys L Y m₀ t ρ m q { s with st := σ' } t' := by
-      intro σ' t' ⟨ρ', m', f1, f2, _, f3, f4⟩
+      intro σ' t' ⟨ρ', m', f1, f2, _, f3, fs, f4⟩
       obtain ⟨q', g1, -, g3⟩ := f4 q hc hr.rel
       have hm : q'.mem = q.mem := by
         cases hi : Q.insns[s.st.pc]! with
@@ -201,7 +205,7 @@ theorem qstep_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = tru
           unfold kstep at hk
           rw [ite_eq_right hlt, hi] at hk; cases hk
         | some i => exact step_mem g1 (by rw [hr.rel.pc]; exact hi) (fun x e => hns x (by rw [hi, e])) (hso i hi)
-      exact ⟨q', ρ', m', g1, step_data g1 (by rw [hr.rel.pc]; exact hns), f1, f2, hr.keep f3 g3 hm⟩
+      exact ⟨q', ρ', m', g1, step_data g1 (by rw [hr.rel.pc]; exact hns), f1, f2, hr.keep f3 g3 hm (hr.blank_after hap fs)⟩
     exact hG.imp (one _ _) (one _ _)
   · cases h
   · exact qjump_sound h hn hr hc hlt
@@ -210,6 +214,8 @@ theorem qstep_in {s : QSt} {t : GTree} {nx : QNext} (h : qstep Q L Y s t = some 
   intro hge
   have hk : kstep Q L s.st t = none := by unfold kstep; rw [ite_eq_left hge]
   unfold qstep at h
+  split at h
+  · cases h
   rw [hk] at h
   dsimp only at h
   unfold qjump at h
@@ -303,6 +309,9 @@ theorem qlog_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true
   rename_i i0 i1 i2
   unfold qpair at h
   split at h
+  · cases h
+  rename_i hf
+  split at h
   rotate_left
   · cases h
   rename_i d r off r₁ d' off₁ r₂ b off₂
@@ -317,7 +326,7 @@ theorem qlog_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true
   obtain ⟨hd, rfl, n1, n2, n3, ha, ht1, ht0, hown⟩ := hcond
   rw [Option.map_eq_some_iff] at h
   obtain ⟨s₁, hp, rfl⟩ := h
-  obtain ⟨es, hJ, ht, hl⟩ := hr.jnl
+  obtain ⟨es, hJ, ht, hl⟩ := hr.jnl.resolve_left hf
   obtain ⟨rfl, hk, h0, haw⟩ := pair_sound hr.rel.bnds hp ht
   obtain ⟨t0, t1⟩ := top_at hY ht hk
   have K := hr.rel
@@ -336,7 +345,7 @@ theorem qlog_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true
     · rw [getElem!_neg (q.regs.setIfInBounds d'.toNat v) x.toNat (by simpa using hs), getElem!_neg q.regs x.toNat hs]
   -- the load
   rcases run_step hrun with ⟨k1, k2⟩ | ⟨n, rfl, hc, k⟩
-  · exact .inl ⟨k1, es, by rw [k2]; exact hJ⟩
+  · exact .inl ⟨k1, by rw [k2]; exact K.world, .inr ⟨es, by rw [k2]; exact hJ⟩⟩
   have s0 := ldx_step (sys := sys) hg hc (by rw [K.pc]; omega) (by rw [K.pc]; exact i0)
   rw [show q.getReg r + offV off = a.ev ρ from ea] at s0
   cases hv : q.mem.load .b8 (a.ev ρ) with
@@ -344,7 +353,7 @@ theorem qlog_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true
     obtain ⟨c', z', w1, w2, w3⟩ := s0.2 hv
     rw [w1] at k
     rcases k with k | ⟨_, k, _⟩ <;> cases k
-    exact .inl ⟨w2, es, by rw [w3]; exact hJ⟩
+    exact .inl ⟨w2, by rw [w3]; exact K.world, .inr ⟨es, by rw [w3]; exact hJ⟩⟩
   | some v =>
   rw [s0.1 v hv] at k
   rcases k with k | ⟨q₁, k, hrun⟩
@@ -352,7 +361,7 @@ theorem qlog_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true
   cases k
   -- the second word
   rcases run_step hrun with ⟨k1, k2⟩ | ⟨n, rfl, hc, k⟩
-  · exact .inl ⟨k1, es, by rw [k2]; exact hJ⟩
+  · exact .inl ⟨k1, by rw [k2]; exact K.world, .inr ⟨es, by rw [k2]; exact hJ⟩⟩
   have own1 := (Lay.at_spec hY (i := 2 * es.length + 1) (by omega)).2
   have own0 := (Lay.at_spec hY (i := 2 * es.length) (by omega)).2
   obtain ⟨m₁, hm1⟩ := writable_own (v := v) (w := .b8) K.world own1
@@ -369,7 +378,7 @@ theorem qlog_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true
   have hJ1 : Jnl L Y m₀ es m₁ := hJ.half hY hk hm1
   -- the first word
   rcases run_step hrun with ⟨k1, k2⟩ | ⟨n, rfl, hc, k⟩
-  · exact .inl ⟨k1, es, by rw [k2]; exact hJ1⟩
+  · exact .inl ⟨k1, by rw [k2]; exact K.world.same (store_lay hm1), .inr ⟨es, by rw [k2]; exact hJ1⟩⟩
   have hW1 : World L m₁ := K.world.same (store_lay hm1)
   obtain ⟨m₂, hm2⟩ := writable_own (v := a.ev ρ) (w := .b8) hW1 own0
   have s2 := stx_step (sys := sys) (q := { q.setReg d' v with mem := m₁, cu := q.cu - 1 - 1, pc := q.pc + 1 + 1 }) (m' := m₂) hg hc (by dsimp only; rw [K.pc]; omega)
@@ -399,7 +408,7 @@ theorem qlog_sound (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true
   obtain ⟨z1, z2, z3⟩ := spoil0_sound (τ := s.st) K.bnds (s.top, 16)
   dsimp only at z2 z3
   rw [t0] at z2 z3
-  refine ⟨?_, Vl.ok_plus _ hr.top, _, hJ2, ?_, fun x hx => ?_⟩
+  refine ⟨?_, Vl.ok_plus _ hr.top, .inr ⟨_, hJ2, ?_, fun x hx => ?_⟩, hr.blank⟩
   · refine
       { pc := by show q.pc + 1 + 1 + 1 = s.st.pc + 3; rw [K.pc]
         vars := K.vars

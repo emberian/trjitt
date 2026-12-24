@@ -1,0 +1,43 @@
+-- SPDX-License-Identifier: Apache-2.0
+import Trjitt.Decompile.KindCall
+import Trjitt.Decompile.KindHost
+
+/-!
+# Calls into other programs
+
+The runtime's own system calls keep to what `builtinSpec` says of them (`builtin_obeys`). What a called program does nobody proves: a host promises that it is a function
+of the caller's memory and units, that it changes nothing but the caller's input and accounts, and nothing that is read-only (`Obeys inner innerSpec`).
+`with_calls_obeys`: with both, the host keeps to the whole of `runtimeSpec`.
+-/
+
+namespace Trjitt.Decompile.Kind
+open Sbpf SvmSyscalls
+
+/-- One handler for the calls in `calls`, another one for the rest. -/
+def withInner (sys inner : SyscallHandler) (calls : List UInt32) : SyscallHandler := fun h st => if calls.contains h then inner h st else sys h st
+
+theorem with_calls_obeys {sys inner : SyscallHandler} {C : CallSpec} (h₁ : Obeys sys C) (h₂ : Obeys inner innerSpec) (calls : List UInt32) : Obeys (withInner sys inner calls) (withCalls C calls) where
+  same h := by
+    unfold withInner withCalls
+    cases hc : calls.contains h with
+    | true => simpa only [innerSpec, hc, ↓reduceIte] using h₂.same h
+    | false => simpa only [hc, Bool.false_eq_true, ↓reduceIte] using h₁.same h
+  units h := by
+    unfold withInner
+    cases hc : calls.contains h with
+    | true => simpa only [hc, ↓reduceIte] using h₂.units h
+    | false => simpa only [hc, Bool.false_eq_true, ↓reduceIte] using h₁.units h
+  halts h := by
+    unfold withInner withCalls
+    cases hc : calls.contains h with
+    | true => simpa only [innerSpec, hc, ↓reduceIte] using h₂.halts h
+    | false => simpa only [hc, Bool.false_eq_true, ↓reduceIte] using h₁.halts h
+  fixed h := by
+    unfold withInner
+    cases hc : calls.contains h with
+    | true => simpa only [hc, ↓reduceIte] using h₂.fixed h
+    | false => simpa only [hc, Bool.false_eq_true, ↓reduceIte] using h₁.fixed h
+
+end Trjitt.Decompile.Kind
+
+#trjitt_verify_axioms Trjitt.Decompile.Kind.with_calls_obeys

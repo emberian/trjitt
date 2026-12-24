@@ -126,7 +126,7 @@ private theorem baReadU16LE_eq_readU16LE (b : ByteArray) (off : Nat) (h : off + 
   unfold baReadU16LE readU16LE
   simp only [h, ↓reduceIte]
 
-private theorem lvarGet_eq_getSlotLive (s : LVarU16Slab) (numSlots pc : Nat)
+theorem lvarGet_eq_getSlotLive (s : LVarU16Slab) (numSlots pc : Nat)
     (hcap : s.cap = numSlots) :
     s.get pc = getSlotLive s.buf numSlots pc := by
   unfold LVarU16Slab.get getSlotLive
@@ -137,7 +137,7 @@ private theorem lvarGet_eq_getSlotLive (s : LVarU16Slab) (numSlots pc : Nat)
     rw [baReadU16LE_eq_readU16LE s.buf (2 * pc) hsz]
   · simp only [hpc, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
 
-private theorem and_allRegsMask_idem (x : UInt16) :
+theorem and_allRegsMask_idem (x : UInt16) :
     ((x &&& allRegsMask) &&& lvarMask11) = (x &&& allRegsMask) := by
   have hm : allRegsMask = lvarMask11 := rfl
   rw [hm]
@@ -145,7 +145,7 @@ private theorem and_allRegsMask_idem (x : UInt16) :
   simp only [UInt16.toBitVec_and, BitVec.getLsbD_and]
   cases lvarMask11.toBitVec.getLsbD i <;> simp
 
-private theorem fastSlotLiveReq_mask11 (p : PackedIrProg) (exitMask : UInt16)
+theorem fastSlotLiveReq_mask11 (p : PackedIrProg) (exitMask : UInt16)
     (s : LVarU16Slab) (pc : Nat) :
     (fastSlotLiveReq p exitMask s pc &&& lvarMask11) = fastSlotLiveReq p exitMask s pc := by
   unfold fastSlotLiveReq
@@ -159,7 +159,7 @@ theorem fastSlotLiveReq_eq_slotLiveReq (p : PackedIrProg) (exitMask : UInt16)
   cases h : p.getSlot pc <;>
     simp only [lvarGet_eq_getSlotLive s p.numSlots _ hcap]
 
-private theorem lvarGet_eq_of_succ {g : CsrPreds} {s₁ s₂ : LVarU16Slab} {p : PackedIrProg}
+theorem lvarGet_eq_of_succ {g : CsrPreds} {s₁ s₂ : LVarU16Slab} {p : PackedIrProg}
     {pc u : Nat}
     (hbuild : ∀ q < p.numSlots, ∀ v < p.numSlots, (slotSucc0 p q = v ∨ slotSucc1 p q = v) → g.ContainsEdge q v)
     (hgn : g.numNodes = p.numSlots)
@@ -245,7 +245,7 @@ private theorem maskSub16_and_right_mono {a b c : UInt16} (h : maskSub16 a b) :
   cases ha : a.toBitVec.getLsbD i <;> cases hb : b.toBitVec.getLsbD i <;>
     cases hc : c.toBitVec.getLsbD i <;> simp [ha, hb] at hi ⊢
 
-private theorem lvarGet_mono {s₁ s₂ : LVarU16Slab} (hle : LVarU16Slab.Le s₁ s₂) (v : Nat) :
+theorem lvarGet_mono {s₁ s₂ : LVarU16Slab} (hle : LVarU16Slab.Le s₁ s₂) (v : Nat) :
     maskSub16 (s₁.get v) (s₂.get v) := by
   by_cases hv : v < s₁.cap
   · exact hle.2 v hv

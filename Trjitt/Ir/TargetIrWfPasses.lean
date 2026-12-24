@@ -250,10 +250,7 @@ theorem optimizePackedFusedFull_calls (p : PackedIrProg) (hwf : PackedIrWf p) : 
   have w4 := deadDefElimPass.wf p3 w3
   have h4 := (deadDefElimPass_calls p3).trans h3
   generalize deadDefElimPass.run p3 = p4 at w4 h4 ⊢
-  have w5 := deadDefElimPass.wf p4 w4
-  have h5 := (deadDefElimPass_calls p4).trans h4
-  generalize deadDefElimPass.run p4 = p5 at w5 h5 ⊢
-  exact (macroAndBranchFusionPass_calls p5 w5).trans h5
+  exact (macroAndBranchFusionPass_calls p4 w4).trans h4
 
 /-! ## 3. Both pipelines -/
 

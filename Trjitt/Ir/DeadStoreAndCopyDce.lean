@@ -17,7 +17,7 @@ import Trjitt.Ir.FastFrontend
    `guestMem_storeWithCfg_b8_disjoint_r10`, consumed by the fused forward pass's redundant
    stack-store elimination (`Trjitt.Ir.FusedPipeline`).
 2. **`deadDefElimPass`:**
-   - Uses `MacroLiveness.computeVerifiedLiveness` (`@[csimp]`-accelerated by `FastLiveness`
+   - Uses liveness in which an operand of a pure definition counts only if the result does (`strongLive`, solved by the
      Briggs–Torczon sparse worklist) + `MacroLiveness.LiveRel` to rewrite any 1-slot non-trapping
      pure register-defining op (`.alu64Imm`/`.alu64Reg` with `aop ∉ {.div, .mod, .sdiv, .smod}`,
      `.alu32Imm`/`.alu32Reg` with `aop ∉ {.div, .mod, .sdiv, .smod, .uhmul, .shmul, .hor64}`,
@@ -565,6 +565,169 @@ private theorem evalAlu32_pure_isSome (ver : Version) (aop : AluOp) (isImm : Boo
   | mov => unfold evalAlu32; dsimp only; split <;> exact ⟨_, rfl⟩
   | _ => unfold evalAlu32; dsimp only; exact ⟨_, rfl⟩
 
+/-! ### Liveness that asks who reads the result
+
+An operand of a pure definition is needed only if the definition's own result is. One solution of these equations finds every definition that
+becomes dead once another one is gone, and it is also the ordinary liveness of the program that is left (`strongLive_eq`). -/
+
+open FastLiveness
+
+/-- What must be live in front of slot `pc`. -/
+@[inline] def strongReq (p : PackedIrProg) (exitMask : UInt16) (s : LVarU16Slab) (pc : Nat) : UInt16 :=
+  let d := pureDefDst (p.getSlot pc)
+  if d.toNat < 10 && (s.get (pc + 1) &&& regBit d) == 0 then s.get (pc + 1) else fastSlotLiveReq p exitMask s pc
+
+private theorem get_mask (s : LVarU16Slab) (v : Nat) : s.get v &&& lvarMask11 = s.get v := by
+  unfold LVarU16Slab.get
+  split
+  · exact and_allRegsMask_idem _
+  · rfl
+
+private theorem strongReq_mask (p : PackedIrProg) (m : UInt16) (s : LVarU16Slab) (pc : Nat) : strongReq p m s pc &&& lvarMask11 = strongReq p m s pc := by
+  unfold strongReq
+  dsimp only
+  split
+  · exact get_mask s _
+  · exact fastSlotLiveReq_mask11 p m s pc
+
+private theorem pure_succ {p : PackedIrProg} {pc : Nat} (h : (pureDefDst (p.getSlot pc)).toNat < 10) : slotSucc0 p pc = pc + 1 := by
+  unfold slotSucc0
+  generalize p.getSlot pc = op at h ⊢
+  cases op <;> first | rfl | (exfalso; revert h; simp [pureDefDst])
+
+/-- The ordinary equation of a pure definition: its operands, and what is live behind it but for its result. -/
+private theorem pure_req {p : PackedIrProg} {pc : Nat} (m : UInt16) (h : (pureDefDst (p.getSlot pc)).toNat < 10) :
+    ∃ u : UInt16, ∀ s : LVarU16Slab, fastSlotLiveReq p m s pc = (u ||| (s.get (pc + 1) &&& ~~~regBit (pureDefDst (p.getSlot pc)))) &&& allRegsMask := by
+  have name {c : Bool} {d : Reg} (h : (if c then d else 0xFF).toNat < 10) : (if c then d else 0xFF) = d := by
+    cases c
+    · exact absurd (show (0xFF : UInt8).toNat < 10 from h) (by decide)
+    · rfl
+  refine ⟨(liveSlotUseDef m (p.getSlot pc)).1, fun s => ?_⟩
+  unfold fastSlotLiveReq
+  generalize p.getSlot pc = op at h ⊢
+  cases op with
+  | alu64Imm a d i =>
+    rw [show pureDefDst (.alu64Imm a d i) = d from name h]
+    simp only [liveSlotUseDef, IrOpView.slotSpan]; split <;> rfl
+  | alu32Imm a d i =>
+    rw [show pureDefDst (.alu32Imm a d i) = d from name h]
+    simp only [liveSlotUseDef, IrOpView.slotSpan]; split <;> rfl
+  | alu64Reg a d i =>
+    rw [show pureDefDst (.alu64Reg a d i) = d from name h]
+    simp only [liveSlotUseDef, IrOpView.slotSpan]; split
+    · rfl
+    · split <;> rfl
+  | alu32Reg a d i =>
+    rw [show pureDefDst (.alu32Reg a d i) = d from name h]
+    simp only [liveSlotUseDef, IrOpView.slotSpan]; split
+    · rfl
+    · split <;> rfl
+  | endian k d =>
+    by_cases hd : d.toNat < 10
+    · rw [show pureDefDst (.endian k d) = d by simp only [pureDefDst, hd, ↓reduceIte]]; rfl
+    · simp only [pureDefDst, hd, ↓reduceIte] at h; exact absurd h (by decide)
+  | _ => exact absurd h (by simp [pureDefDst])
+
+/-- A set without `d` survives a definition of `d`. -/
+private theorem sub_req {u o o' d : UInt16} (ho : o &&& lvarMask11 = o) (hs : maskSub16 o o') (hd : o &&& d = 0) :
+    maskSub16 o ((u ||| (o' &&& ~~~d)) &&& allRegsMask) := by
+  apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i hi
+  have h1 := congrArg (fun x : UInt16 => x.toBitVec.getLsbD i) ho
+  have h2 := congrArg (fun x : UInt16 => x.toBitVec.getLsbD i) hs
+  have h3 := congrArg (fun x : UInt16 => x.toBitVec.getLsbD i) hd
+  rw [show allRegsMask = lvarMask11 from rfl]
+  generalize lvarMask11 = k at h1 ⊢
+  simp only [UInt16.toBitVec_and, UInt16.toBitVec_or, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_not, hi, decide_true,
+    Bool.true_and] at h1 h2 h3 ⊢
+  cases ho : o.toBitVec.getLsbD i
+  · rfl
+  · rw [ho] at h1 h2 h3
+    have h3 : d.toBitVec.getLsbD i = false := by simpa using h3
+    simp only [Bool.true_and] at h1 h2
+    simp [h1, h2, h3]
+
+private theorem dead_mono {o o' d : UInt16} (hs : maskSub16 o o') (hd : o' &&& d = 0) : o &&& d = 0 := by
+  unfold maskSub16 at hs
+  rw [← hs, UInt16.and_assoc, hd, UInt16.and_zero]
+
+private theorem strongReq_local (p : PackedIrProg) (hn : p.numSlots < 2 ^ 31) (m : UInt16) : ReqLocal (dependencies p) (strongReq p m) := by
+  intro s₁ s₂ pc hpc h1 h2 hag
+  have hb := CsrPreds.build2_sound p.numSlots hn (slotSucc0 p) (slotSucc1 p)
+  have hf := fastSlotLiveReq_local p hn m s₁ s₂ pc hpc h1 h2 hag
+  rw [fastSlotLiveReq_mask11, fastSlotLiveReq_mask11] at hf
+  rw [strongReq_mask, strongReq_mask]
+  unfold strongReq
+  dsimp only
+  rw [hf]
+  by_cases hd : (pureDefDst (p.getSlot pc)).toNat < 10
+  · rw [lvarGet_eq_of_succ (g := dependencies p) hb.2 hb.1 (hb.1 ▸ hpc) (h1.trans hb.1) (h2.trans hb.1) hag (.inl (pure_succ hd))]
+  · simp only [hd, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+
+private theorem strongReq_mono (p : PackedIrProg) (m : UInt16) : ReqMono p.numSlots (strongReq p m) := by
+  intro s₁ s₂ pc hpc h1 h2 hle
+  have hf := fastSlotLiveReq_mono p m s₁ s₂ pc hpc h1 h2 hle
+  rw [fastSlotLiveReq_mask11, fastSlotLiveReq_mask11] at hf
+  rw [strongReq_mask, strongReq_mask]
+  have hg := lvarGet_mono hle (pc + 1)
+  unfold strongReq
+  dsimp only
+  by_cases hd : (pureDefDst (p.getSlot pc)).toNat < 10
+  · simp only [hd, decide_true, Bool.true_and, beq_iff_eq]
+    split
+    · rename_i d1
+      split
+      · exact hg
+      · obtain ⟨u, hu⟩ := pure_req m hd
+        rw [hu]; exact sub_req (get_mask _ _) hg d1
+    · rename_i d1
+      rw [ite_eq_right fun d2 => d1 (dead_mono hg d2)]; exact hf
+  · simp only [hd, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]; exact hf
+
+/-- The least solution. -/
+def strongLive (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds) (hg : g = dependencies p) (hn : p.numSlots < 2 ^ 31) : UInt16 × ByteArray :=
+  have e : g.numNodes = p.numSlots := by rw [hg]; rfl
+  let mask : UInt16 := if fl.hasIntCalls then 0x003F else exitUseMask
+  (mask, (solveLVarWorklist g (by omega) (strongReq p mask) (LVarU16Slab.empty p.numSlots) e.symm).buf)
+
+/-- Without a loop that brings something new, one sweep from the end is all. -/
+theorem solve_of_seed {g : CsrPreds} {hCap : g.numNodes < 2 ^ 32} {req : LVarU16Slab → Nat → UInt16} {s0 : LVarU16Slab} {hEq : s0.cap = g.numNodes}
+    (h : (seedBackLoop g req g.numNodes s0 (SparseWorklist.empty g.numNodes hCap)).2.sp = 0) :
+    solveLVarWorklist g hCap req s0 hEq = (seedBackLoop g req g.numNodes s0 (SparseWorklist.empty g.numNodes hCap)).1 := by
+  unfold solveLVarWorklist
+  dsimp only
+  rw [drainWorklist, dite_eq_right (by omega)]
+
+/-- Whether slot `q` holds a pure definition whose result `live` does not list behind it. -/
+@[inline] def deadAt (p : PackedIrProg) (live : ByteArray) (q : Nat) : Bool :=
+  (pureDefDst (p.getSlot q)).toNat < 10 && (getSlotLive live p.numSlots (q + 1) &&& regBit (pureDefDst (p.getSlot q))) == 0
+
+/-- **The two facts the pass rests on**: what is live behind a dead definition is live in front of it, and at every other slot the ordinary
+    equation holds. -/
+theorem strongLive_sound (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds) (hg : g = dependencies p) (hn : p.numSlots < 2 ^ 31) :
+    let lv := strongLive p fl g hg hn
+    (fl.hasIntCalls = false → lv.1 = exitUseMask) ∧ (fl.hasIntCalls = true → lv.1 = 0x003F) ∧
+    ∀ pc, pc < p.numSlots →
+      if deadAt p lv.2 pc then maskSub (getSlotLive lv.2 p.numSlots (pc + 1)) (getSlotLive lv.2 p.numSlots pc)
+      else maskSub (slotLiveReq p lv.1 lv.2 pc) (getSlotLive lv.2 p.numSlots pc) := by
+  subst hg
+  refine ⟨fun h => by simp [strongLive, h], fun h => by simp [strongLive, h], fun pc hpc => ?_⟩
+  let m : UInt16 := if fl.hasIntCalls then 0x003F else exitUseMask
+  let L := solveLVarWorklist (dependencies p) (by show p.numSlots < _; omega) (strongReq p m) (LVarU16Slab.empty p.numSlots) rfl
+  have hS := solveLVarWorklist_postFixpoint (dependencies p) (by show p.numSlots < _; omega) (strongReq p m) (strongReq_local p hn m)
+    (LVarU16Slab.empty p.numSlots) rfl
+  have hc : L.cap = p.numSlots := hS.1
+  have hr : maskSub16 (strongReq p m L pc &&& lvarMask11) (L.get pc) := hS.2.2.2.2 pc hpc
+  show if deadAt p L.buf pc then _ else maskSub (slotLiveReq p m L.buf pc) (getSlotLive L.buf p.numSlots pc)
+  change if deadAt p L.buf pc then maskSub (getSlotLive L.buf p.numSlots (pc + 1)) (getSlotLive L.buf p.numSlots pc) else _
+  rw [strongReq_mask] at hr
+  unfold strongReq at hr
+  dsimp only at hr
+  rw [lvarGet_eq_getSlotLive L p.numSlots pc hc, lvarGet_eq_getSlotLive L p.numSlots (pc + 1) hc, fastSlotLiveReq_eq_slotLiveReq p m L hc] at hr
+  unfold deadAt
+  split at hr
+  · rename_i h; rw [ite_eq_left h]; exact hr
+  · rename_i h; rw [ite_eq_right h]; exact hr
+
 /-- Single linear sweep rewriting every dead 1-slot pure register def (`dst < 10` dead at `pc + 1`)
     to `.nop 1` (`0` host machine bytes, `0` cycles, exact `1` CU). -/
 private def deadDefSweepLoop (orig : PackedIrProg) (live : ByteArray) :
@@ -580,13 +743,24 @@ private def deadDefSweepLoop (orig : PackedIrProg) (live : ByteArray) :
     deadDefSweepLoop orig live rem (pc + 1) prog'
 
 def runDeadDefElim (p : PackedIrProg) : PackedIrProg :=
-  if p.slots.size = 16 * p.numSlots then
+  if h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 31 then
     let fl := scanProgFlags p
     if fl.hasMacroOp then p
-    else
-      let (_, live) := computeVerifiedLiveness p fl
-      deadDefSweepLoop p live p.numSlots 0 p
+    else deadDefSweepLoop p (strongLive p fl (dependencies p) rfl h.2).2 p.numSlots 0 p
   else p
+
+/-- In a program where no edge brings news from below, the sweep reads the solution of one pass from the end. For the kernel. -/
+theorem runDeadDefElim_straight {p : PackedIrProg} (hs : p.slots.size = 16 * p.numSlots) (hn : p.numSlots < 2 ^ 31)
+    (hm : (scanProgFlags p).hasMacroOp = false) {m : UInt16} (hx : (if (scanProgFlags p).hasIntCalls then 0x003F else exitUseMask) = m)
+    (h : (seedBackLoop (dependencies p) (strongReq p m) p.numSlots (LVarU16Slab.empty p.numSlots) (SparseWorklist.empty p.numSlots (Nat.lt_trans hn (by decide)))).2.sp = 0) :
+    runDeadDefElim p = deadDefSweepLoop p (seedBackLoop (dependencies p) (strongReq p m) p.numSlots (LVarU16Slab.empty p.numSlots)
+      (SparseWorklist.empty p.numSlots (Nat.lt_trans hn (by decide)))).1.buf p.numSlots 0 p := by
+  subst hx
+  unfold runDeadDefElim strongLive
+  rw [dite_eq_left ⟨hs, hn⟩]
+  dsimp only
+  rw [hm, ite_eq_right (by decide), solve_of_seed (g := dependencies p) (hCap := by show p.numSlots < _; omega) (hEq := rfl) h]
+  rfl
 
 private theorem deadDefSweepLoop_hdr (orig : PackedIrProg) (live : ByteArray) :
     ∀ rem pc prog, ProgHeaderEq prog orig →
@@ -649,8 +823,6 @@ private theorem runDeadDefElim_hdr (p : PackedIrProg) :
     · exact deadDefSweepLoop_hdr p _ p.numSlots 0 p (ProgHeaderEq.refl p)
   · exact ProgHeaderEq.refl p
 
-open FastLiveness
-
 /-- A dead pure definition occupies exactly one slot, just like its replacement.
     The header, both liveness edges (even out of bounds), and call classification
     are unchanged. No such claim is made about the live registers. -/
@@ -669,8 +841,8 @@ theorem deadDef_structure (p : PackedIrProg) :
       dsimp only
       split
       · exact .inl rfl
-      · have hs := deadDefSweepLoop_slot p (computeVerifiedLiveness p (scanProgFlags p)).2
-          h p.numSlots 0 p i (by omega) (ProgHeaderEq.refl p)
+      · have hs := deadDefSweepLoop_slot p (strongLive p (scanProgFlags p) (dependencies p) rfl h.2).2
+          h.1 p.numSlots 0 p i (by omega) (ProgHeaderEq.refl p)
         by_cases hi : i < p.numSlots
         · rw [hs.2.1 (Nat.zero_le i) (by omega)]
           split
@@ -717,8 +889,8 @@ theorem runDeadDefElim_pure (p : PackedIrProg) (i : Nat) :
     dsimp only
     split
     · exact .inl rfl
-    · have hs := deadDefSweepLoop_slot p (computeVerifiedLiveness p (scanProgFlags p)).2
-        h p.numSlots 0 p i (by omega) (ProgHeaderEq.refl p)
+    · have hs := deadDefSweepLoop_slot p (strongLive p (scanProgFlags p) (dependencies p) rfl h.2).2
+        h.1 p.numSlots 0 p i (by omega) (ProgHeaderEq.refl p)
       by_cases hi : i < p.numSlots
       · rw [hs.2.1 (Nat.zero_le i) (by omega)]
         split
@@ -736,57 +908,110 @@ theorem runDeadDefElim_slot (p : PackedIrProg) (i : Nat) :
 #trjitt_verify_axioms runDeadDefElim_pure
 #trjitt_verify_axioms runDeadDefElim_slot
 
-/-- Execute one sweep against an existing dependency graph. -/
-def sweepWithGraph (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds)
-    (hg : g = dependencies p) : PackedIrProg :=
-  if p.slots.size = 16 * p.numSlots then
-    if fl.hasMacroOp then p
-    else deadDefSweepLoop p (solveWithGraph p fl g hg).2 p.numSlots 0 p
-  else p
+/-- The program without its dead definitions, and what is live in it. -/
+def sweepLive (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds) (hg : g = dependencies p) (hn : p.numSlots < 2 ^ 31) : PackedIrProg × UInt16 × ByteArray :=
+  let lv := strongLive p fl g hg hn
+  (deadDefSweepLoop p lv.2 p.numSlots 0 p, lv)
 
-theorem sweepWithGraph_eq (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds)
-    (hg : g = dependencies p) (hf : fl = scanProgFlags p) :
-    sweepWithGraph p fl g hg = runDeadDefElim p := by
-  simp only [sweepWithGraph, runDeadDefElim, solveWithGraph_eq, hf]
+theorem sweepLive_prog {p : PackedIrProg} {fl : ProgFlags} {g : CsrPreds} (hg : g = dependencies p) (hf : fl = scanProgFlags p)
+    (hs : p.slots.size = 16 * p.numSlots) (hn : p.numSlots < 2 ^ 31) (hm : fl.hasMacroOp = false) :
+    (sweepLive p fl g hg hn).1 = runDeadDefElim p := by
+  subst hg hf
+  unfold sweepLive runDeadDefElim
+  simp only [hs, hn, hm, and_self, ↓reduceDIte, Bool.false_eq_true, ↓reduceIte]
+
+/-- One slot of the swept program. -/
+private theorem swept_slot {p : PackedIrProg} (live : ByteArray) (hs : p.slots.size = 16 * p.numSlots) {q : Nat} (hq : q < p.numSlots) :
+    (deadDefSweepLoop p live p.numSlots 0 p).getSlot q = if deadAt p live q then .nop 1 else p.getSlot q :=
+  (deadDefSweepLoop_slot p live hs p.numSlots 0 p q (by omega) (ProgHeaderEq.refl p)).2.1 (Nat.zero_le _) (by omega)
+
+/-- **No second look is needed**: the solution that found the dead definitions is the ordinary liveness of the program without them. -/
+theorem sweepLive_live {p : PackedIrProg} {fl : ProgFlags} {g : CsrPreds} (hg : g = dependencies p) (hf : fl = scanProgFlags p)
+    (hs : p.slots.size = 16 * p.numSlots) (hn : p.numSlots < 2 ^ 31) (hm : fl.hasMacroOp = false) :
+    (sweepLive p fl g hg hn).2 = computeVerifiedLiveness (runDeadDefElim p) fl := by
+  have hq : runDeadDefElim p = (deadDefSweepLoop p (strongLive p fl g hg hn).2 p.numSlots 0 p) := (sweepLive_prog hg hf hs hn hm).symm
+  subst hg
+  obtain ⟨hdr, hdep, -⟩ := deadDef_structure p
+  let q := runDeadDefElim p
+  have hN : q.numSlots = p.numSlots := hdr.numSlots_eq
+  let m : UInt16 := if fl.hasIntCalls then 0x003F else exitUseMask
+  let z := LVarU16Slab.empty p.numSlots
+  let L := solveLVarWorklist (dependencies p) (by show p.numSlots < _; omega) (strongReq p m) z rfl
+  let M := solveLVarWorklist (dependencies p) (by show p.numSlots < _; omega) (fastSlotLiveReq q m) z rfl
+  have hloc : ReqLocal (dependencies p) (fastSlotLiveReq q m) := by
+    have h := fastSlotLiveReq_local q (hN ▸ hn) m
+    change ReqLocal (dependencies q) _ at h
+    rwa [hdep] at h
+  have hmono : ReqMono p.numSlots (fastSlotLiveReq q m) := hN ▸ fastSlotLiveReq_mono q m
+  obtain ⟨lc, l0, lr, lp⟩ := solveLVarWorklist_postFixpoint (dependencies p) (by show p.numSlots < _; omega) (strongReq p m) (strongReq_local p hn m) z rfl
+  obtain ⟨mc, m0, mr, mp⟩ := solveLVarWorklist_postFixpoint (dependencies p) (by show p.numSlots < _; omega) (fastSlotLiveReq q m) hloc z rfl
+  change L.cap = p.numSlots at lc
+  change M.cap = p.numSlots at mc
+  have dead (u : Nat) : deadAt p L.buf u = ((pureDefDst (p.getSlot u)).toNat < 10 && (L.get (u + 1) &&& regBit (pureDefDst (p.getSlot u))) == 0) := by
+    unfold deadAt; rw [lvarGet_eq_getSlotLive L p.numSlots (u + 1) lc]
+  have slot (u : Nat) (hu : u < p.numSlots) : q.getSlot u = if deadAt p L.buf u then .nop 1 else p.getSlot u := by
+    show (runDeadDefElim p).getSlot u = _
+    rw [hq]; exact swept_slot _ hs hu
+  have gone (s : LVarU16Slab) (u : Nat) (hu : u < p.numSlots) (h : deadAt p L.buf u = true) : fastSlotLiveReq q m s u = s.get (u + 1) := by
+    unfold fastSlotLiveReq
+    rw [slot u hu, ite_eq_left h]
+    simp only [liveSlotUseDef, IrOpView.slotSpan]
+    show (0 ||| (s.get (u + 1) &&& ~~~0)) &&& lvarMask11 = _
+    rw [show s.get (u + 1) &&& ~~~(0 : UInt16) = s.get (u + 1) from UInt16.and_neg_one, UInt16.zero_or, get_mask]
+  have kept (s : LVarU16Slab) (u : Nat) (hu : u < p.numSlots) (h : ¬ deadAt p L.buf u = true) : fastSlotLiveReq q m s u = fastSlotLiveReq p m s u := by
+    unfold fastSlotLiveReq
+    rw [slot u hu, ite_eq_right h]
+  have lq : IsPostFixpoint p.numSlots (fastSlotLiveReq q m) L := by
+    refine ⟨lc, fun u hu => ?_⟩
+    have h := lp.2 u hu
+    change maskSub16 (strongReq p m L u &&& lvarMask11) (L.get u) at h
+    by_cases hd : deadAt p L.buf u = true
+    · rw [gone L u hu hd]
+      have hd' := hd
+      rw [dead] at hd'
+      unfold strongReq at h; dsimp only at h; rwa [ite_eq_left hd'] at h
+    · rw [kept L u hu hd]
+      have hd' := hd
+      rw [dead] at hd'
+      unfold strongReq at h; dsimp only at h; rwa [ite_eq_right hd'] at h
+  have hML : LVarU16Slab.Le M L := solveLVarWorklist_le_anyPostFixpoint _ _ _ hmono z L rfl l0 lq
+  have ms : IsPostFixpoint p.numSlots (strongReq p m) M := by
+    refine ⟨mc, fun u hu => ?_⟩
+    have h := mp.2 u hu
+    change maskSub16 (fastSlotLiveReq q m M u &&& lvarMask11) (M.get u) at h
+    rw [strongReq_mask]
+    rw [fastSlotLiveReq_mask11] at h
+    unfold strongReq; dsimp only
+    by_cases hd : deadAt p L.buf u = true
+    · rw [gone M u hu hd] at h
+      rw [dead, Bool.and_eq_true, beq_iff_eq] at hd
+      rw [ite_eq_left (by rw [Bool.and_eq_true, beq_iff_eq]; exact ⟨hd.1, dead_mono (lvarGet_mono hML _) hd.2⟩)]
+      exact h
+    · rw [kept M u hu hd] at h
+      split
+      · rename_i hc
+        rw [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hc
+        obtain ⟨w, hw⟩ := pure_req m hc.1
+        rw [hw] at h
+        exact maskSub16_trans (sub_req (get_mask _ _) (maskSub16_refl _) hc.2) h
+      · exact h
+  have hLM : LVarU16Slab.Le L M := solveLVarWorklist_le_anyPostFixpoint _ _ _ (strongReq_mono p m) z M rfl m0 ms
+  have e : L.buf = M.buf := LVarU16Slab.eq_buf_of_get_eq lr mr fun i _ => LVarU16Slab.Le.antisymm_get hLM hML i
+  rw [computeVerifiedLiveness_eq_sparse]
+  show (m, L.buf) = (m, fastSparseLivenessFixpoint q m (zeroByteArray (2 * q.numSlots)) _)
+  rw [e]
+  unfold fastSparseLivenessFixpoint
+  rw [dite_eq_left (hN ▸ hn)]
+  dsimp only
+  have same : ∀ (g : CsrPreds) (s : LVarU16Slab) (h1 : g.numNodes < 2 ^ 32) (h2 : s.cap = g.numNodes), g = dependencies p → s = z →
+      (solveLVarWorklist g h1 (fastSlotLiveReq q m) s h2).buf = M.buf := by rintro _ _ _ _ rfl rfl; rfl
+  exact congrArg (Prod.mk m) (same _ _ _ _ hdep (show LVarU16Slab.empty q.numSlots = z by rw [hN])).symm
 
 #trjitt_verify_axioms deadDef_structure
-#trjitt_verify_axioms sweepWithGraph_eq
-
-private theorem deadMask_sub_of_slotReq {u outM d liveCur : UInt16}
-    (hreq : maskSub ((u ||| (outM &&& ~~~d)) &&& allRegsMask) liveCur)
-    (houtAll : (outM &&& allRegsMask) = outM)
-    (hdead : (outM &&& d) = 0) :
-    maskSub outM liveCur := by
-  have h1 : (outM &&& ~~~d) = outM := by
-    apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i hi
-    have hdi := congrArg (fun x : UInt16 => x.toBitVec.getLsbD i) hdead
-    simp only [UInt16.toBitVec_and, UInt16.toBitVec_not, BitVec.getLsbD_and, BitVec.getLsbD_not,
-               hi, decide_true, Bool.true_and] at hdi ⊢
-    cases ho : outM.toBitVec.getLsbD i
-    · rfl
-    · cases hd : d.toBitVec.getLsbD i
-      · rfl
-      · rw [ho, hd] at hdi; simp at hdi
-  have h2 : maskSub outM ((u ||| (outM &&& ~~~d)) &&& allRegsMask) := by
-    rw [h1]
-    apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i _
-    have hai := congrArg (fun x : UInt16 => x.toBitVec.getLsbD i) houtAll
-    simp only [UInt16.toBitVec_and, UInt16.toBitVec_or, BitVec.getLsbD_and, BitVec.getLsbD_or] at hai ⊢
-    cases ho : outM.toBitVec.getLsbD i <;> cases ha : allRegsMask.toBitVec.getLsbD i
-    · simp
-    · simp
-    · simp only [ho, Bool.true_and] at hai
-      rw [ha] at hai; cases hai
-    · simp
-  exact maskSub_trans h2 hreq
-
-private theorem getSlotLive_and_allRegs_dce (live : ByteArray) (n pc : Nat) :
-    (getSlotLive live n pc &&& allRegsMask) = getSlotLive live n pc := by
-  unfold getSlotLive; split
-  · apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i _
-    simp only [UInt16.toBitVec_and, BitVec.getLsbD_and]
-    cases allRegsMask.toBitVec.getLsbD i <;> simp
-  · decide
+#trjitt_verify_axioms strongLive_sound
+#trjitt_verify_axioms runDeadDefElim_straight
+#trjitt_verify_axioms sweepLive_prog
+#trjitt_verify_axioms sweepLive_live
 
 private theorem stepPackedIr_normal_dce (prog : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < prog.numSlots)
@@ -858,8 +1083,9 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
   wf         := fun p hwf => (runDeadDefElim_hdr p).wf hwf
   sound      := fun p sys hsys fuel vm hentry => by
     unfold runDeadDefElim
-    by_cases hsz : p.slots.size = 16 * p.numSlots
-    · simp only [hsz, ↓reduceIte]
+    by_cases hsz : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 31
+    · rw [dite_eq_left hsz]
+      dsimp only
       let fl := scanProgFlags p
       by_cases hmac : fl.hasMacroOp = true
       · simp only [fl, hmac, ↓reduceIte]; exact OutcomeObsEq.refl _
@@ -868,8 +1094,8 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
           · rfl
           · exact absurd hb hmac
         simp only [fl, hmacF, Bool.false_eq_true, ↓reduceIte]
-        have hliveSound := computeVerifiedLiveness_sound p fl
-        let lv := computeVerifiedLiveness p fl
+        have hliveSound := strongLive_sound p fl (dependencies p) rfl hsz.2
+        let lv := strongLive p fl (dependencies p) rfl hsz.2
         let exitMask := lv.1
         let live := lv.2
         let p2 := deadDefSweepLoop p live p.numSlots 0 p
@@ -887,7 +1113,7 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
                  (getSlotLive live p.numSlots (q + 1) &&& regBit (pureDefDst (p.getSlot q))) == 0
               then .nop 1 else p.getSlot q
             else p.getSlot q := fun q => by
-          have hs := deadDefSweepLoop_slot p live hsz p.numSlots 0 p q (by omega) (ProgHeaderEq.refl p)
+          have hs := deadDefSweepLoop_slot p live hsz.1 p.numSlots 0 p q (by omega) (ProgHeaderEq.refl p)
           by_cases hq : q < p.numSlots
           · simp only [hq, ↓reduceIte]; exact hs.2.1 (Nat.zero_le _) (by omega)
           · simp only [hq, ↓reduceIte]; exact hs.2.2 (by omega)
@@ -913,11 +1139,13 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
         · have hcu : ¬ s1.vm.cu ≤ 0 := fun h => hcase (Or.inl h)
           have hpc : s1.vm.pc < p.numSlots := Nat.lt_of_not_ge fun h => hcase (Or.inr (Or.inl h))
           have hcold : ¬ (s1.coldMidBlock && !p.isLeader s1.vm.pc) = true := fun h => hcase (Or.inr (Or.inr h))
-          have hlivePc := hliveSound.2.2.2 s1.vm.pc hpc
+          have hlivePc := hliveSound.2.2 s1.vm.pc hpc
           by_cases hrew : ((pureDefDst (p.getSlot s1.vm.pc)).toNat < 10 &&
               (getSlotLive live p.numSlots (s1.vm.pc + 1) &&& regBit (pureDefDst (p.getSlot s1.vm.pc))) == 0) = true
           · -- Rewritten dead pure def (`p2` steps `.nop 1`, `p` steps pure ALU/endian!)
             apply packedStepSim_of_lockstep
+            have hsub : maskSub (getSlotLive live p.numSlots (s1.vm.pc + 1)) (getSlotLive live p.numSlots s1.vm.pc) := by
+              rwa [ite_eq_left (show deadAt p live s1.vm.pc = true from hrew)] at hlivePc
             have hcu2 : ¬ s2.vm.cu ≤ 0 := fun h => hcu (hR0.cuEq ▸ h)
             have hpc2 : s2.vm.pc < p2.numSlots := by rw [hR0.pcEq, hhdrM.numSlotsEq]; exact hpc
             have hcold2 : ¬ (s2.coldMidBlock && !p2.isLeader s2.vm.pc) = true := by
@@ -952,10 +1180,6 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
                 simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
                 obtain ⟨v, hv⟩ := evalAlu64_pure_isSome p.version aop true
                   ({ s1.vm with cu := s1.vm.cu - 1 }.getReg dst) (sext32To64 imm) hc.1
-                unfold slotLiveReq liveSlotUseDef at hlivePc; rw [hop] at hlivePc
-                simp only [IrOpView.slotSpan] at hlivePc
-                have hsub : maskSub (getSlotLive live p.numSlots (s1.vm.pc + 1)) (getSlotLive live p.numSlots s1.vm.pc) := by
-                  split at hlivePc <;> exact deadMask_sub_of_slotReq hlivePc (getSlotLive_and_allRegs_dce _ _ _) hdead
                 simp only [stepOpView, IrOpView.slotSpan, Bool.false_and, hv]
                 exact liveRel_nop_vs_deadDef dst v hR hc.2 hdead hsub
               · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hdLt; exact absurd hdLt (by decide)
@@ -967,12 +1191,6 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
                 simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
                 obtain ⟨v, hv⟩ := evalAlu64_pure_isSome p.version aop false
                   ({ s1.vm with cu := s1.vm.cu - 1 }.getReg dst) ({ s1.vm with cu := s1.vm.cu - 1 }.getReg src) hc.1
-                unfold slotLiveReq liveSlotUseDef at hlivePc; rw [hop] at hlivePc
-                simp only [IrOpView.slotSpan] at hlivePc
-                have hsub : maskSub (getSlotLive live p.numSlots (s1.vm.pc + 1)) (getSlotLive live p.numSlots s1.vm.pc) := by
-                  split at hlivePc
-                  · exact deadMask_sub_of_slotReq hlivePc (getSlotLive_and_allRegs_dce _ _ _) hdead
-                  · split at hlivePc <;> exact deadMask_sub_of_slotReq hlivePc (getSlotLive_and_allRegs_dce _ _ _) hdead
                 simp only [stepOpView, IrOpView.slotSpan, Bool.false_and, hv]
                 exact liveRel_nop_vs_deadDef dst v hR hc.2 hdead hsub
               · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hdLt; exact absurd hdLt (by decide)
@@ -984,10 +1202,6 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
                 simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
                 obtain ⟨v, hv⟩ := evalAlu32_pure_isSome p.version aop true
                   ({ s1.vm with cu := s1.vm.cu - 1 }.getReg dst) (sext32To64 imm) hc.1
-                unfold slotLiveReq liveSlotUseDef at hlivePc; rw [hop] at hlivePc
-                simp only [IrOpView.slotSpan] at hlivePc
-                have hsub : maskSub (getSlotLive live p.numSlots (s1.vm.pc + 1)) (getSlotLive live p.numSlots s1.vm.pc) := by
-                  split at hlivePc <;> exact deadMask_sub_of_slotReq hlivePc (getSlotLive_and_allRegs_dce _ _ _) hdead
                 simp only [stepOpView, IrOpView.slotSpan, Bool.false_and, hv]
                 exact liveRel_nop_vs_deadDef dst v hR hc.2 hdead hsub
               · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hdLt; exact absurd hdLt (by decide)
@@ -999,12 +1213,6 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
                 simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
                 obtain ⟨v, hv⟩ := evalAlu32_pure_isSome p.version aop false
                   ({ s1.vm with cu := s1.vm.cu - 1 }.getReg dst) ({ s1.vm with cu := s1.vm.cu - 1 }.getReg src) hc.1
-                unfold slotLiveReq liveSlotUseDef at hlivePc; rw [hop] at hlivePc
-                simp only [IrOpView.slotSpan] at hlivePc
-                have hsub : maskSub (getSlotLive live p.numSlots (s1.vm.pc + 1)) (getSlotLive live p.numSlots s1.vm.pc) := by
-                  split at hlivePc
-                  · exact deadMask_sub_of_slotReq hlivePc (getSlotLive_and_allRegs_dce _ _ _) hdead
-                  · split at hlivePc <;> exact deadMask_sub_of_slotReq hlivePc (getSlotLive_and_allRegs_dce _ _ _) hdead
                 simp only [stepOpView, IrOpView.slotSpan, Bool.false_and, hv]
                 exact liveRel_nop_vs_deadDef dst v hR hc.2 hdead hsub
               · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hdLt; exact absurd hdLt (by decide)
@@ -1013,10 +1221,6 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
               dsimp only [pureDefDst] at hdLt hdead
               by_cases hc : dst.toNat < 10
               · simp only [hc, ↓reduceIte] at hdLt hdead
-                unfold slotLiveReq liveSlotUseDef at hlivePc; rw [hop] at hlivePc
-                simp only [IrOpView.slotSpan] at hlivePc
-                have hsub : maskSub (getSlotLive live p.numSlots (s1.vm.pc + 1)) (getSlotLive live p.numSlots s1.vm.pc) :=
-                  deadMask_sub_of_slotReq hlivePc (getSlotLive_and_allRegs_dce _ _ _) hdead
                 simp only [stepOpView, IrOpView.slotSpan, Bool.false_and]
                 exact liveRel_nop_vs_deadDef dst _ hR hc hdead hsub
               · simp only [hc, ↓reduceIte] at hdLt; exact absurd hdLt (by decide)
@@ -1025,9 +1229,11 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
           · -- Untouched slot: handled universally by `MacroLiveness.liveStep_untouched_op`!
             have hsame : p2.getSlot s1.vm.pc = p.getSlot s1.vm.pc := by
               rw [hslot s1.vm.pc]; simp [hpc, hrew]
-            exact liveStep_untouched_op hhdrM hemp hsys rfl hmacF ⟨hliveSound.2.1, hliveSound.2.2.1⟩
-              hcu hpc hcold hlivePc hR0 hsame (hwinOk s1.vm.pc (p.getSlot s1.vm.pc))
-    · simp only [hsz, ↓reduceIte]; exact OutcomeObsEq.refl _
+            have hreq : maskSub (slotLiveReq p exitMask live s1.vm.pc) (getSlotLive live p.numSlots s1.vm.pc) := by
+              rwa [ite_eq_right (show ¬ deadAt p live s1.vm.pc = true from hrew)] at hlivePc
+            exact liveStep_untouched_op hhdrM hemp hsys rfl hmacF ⟨hliveSound.1, hliveSound.2.1⟩
+              hcu hpc hcold hreq hR0 hsame (hwinOk s1.vm.pc (p.getSlot s1.vm.pc))
+    · rw [dite_eq_right hsz]; exact OutcomeObsEq.refl _
 
 theorem deadDefElimPass_numSlots_eq (p : PackedIrProg) :
     (deadDefElimPass.run p).numSlots = p.numSlots :=

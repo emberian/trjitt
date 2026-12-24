@@ -186,7 +186,7 @@ theorem chainWindowPass_operandWf (p : PackedIrProg) (h : OperandWf p) :
   OperandWf.of_slots (chainWindowPass_rel p).hdr.version_eq (chainWindowPass_rel p).hdr.numSlots_eq
     (fun q _ hok => winReindexSlotRel_operandOk ((chainWindowPass_rel p).slotRel q) _ _ _ hok) h
 
-/-- Stages 4 and 5 (`deadDefElimPass`) replace dead pure definitions by `.nop 1`. -/
+/-- Stage 4 (`deadDefElimPass`) replaces dead pure definitions by `.nop 1`. -/
 theorem deadDefElimPass_operandWf (p : PackedIrProg) (h : OperandWf p) :
     OperandWf (deadDefElimPass.run p) :=
   OperandWf.of_slots (p' := runDeadDefElim p) (deadDef_structure p).1.version_eq
@@ -196,7 +196,7 @@ theorem deadDefElimPass_operandWf (p : PackedIrProg) (h : OperandWf p) :
       · rw [hq]; exact hok
       · rw [hq]; rfl) h
 
-/-! ## 4. Stage 6: what the certified scanner leaves in a slot -/
+/-! ## 4. Stage 5: what the certified scanner leaves in a slot -/
 
 /-- A slot of the scanner's output: the input op, or the op of a rule the scanner returned at
     that slot. -/
@@ -723,7 +723,7 @@ theorem scanMacroAt_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16}
     | (injection h with h; subst h; exact hok)
     | (split at h))
 
-/-- Stage 6 (`macroAndBranchFusionPass`): the 19 macro kinds and `.fusedCmpBranch`. -/
+/-- Stage 5 (`macroAndBranchFusionPass`): the 19 macro kinds and `.fusedCmpBranch`. -/
 theorem macroAndBranchFusionPass_operandWf (p : PackedIrProg) (h : OperandWf p) :
     OperandWf (macroAndBranchFusionPass.run p) := by
   obtain ⟨hv, hn, hq⟩ := runMacroAndBranchFusion_scanned p
@@ -738,9 +738,8 @@ theorem macroAndBranchFusionPass_operandWf (p : PackedIrProg) (h : OperandWf p) 
 theorem optimizePackedFusedFull_operandWf (p : PackedIrProg) (h : OperandWf p) :
     OperandWf (optimizePackedFusedFull.run p) := by
   rw [optimizePackedFusedFull_run_eq]
-  exact macroAndBranchFusionPass_operandWf _ (deadDefElimPass_operandWf _
-    (deadDefElimPass_operandWf _ (chainWindowPass_operandWf _
-      (optimizePackedQuick_operandWf _ (directEntries_operandWf _ h)))))
+  exact macroAndBranchFusionPass_operandWf _ (deadDefElimPass_operandWf _ (chainWindowPass_operandWf _
+    (optimizePackedQuick_operandWf _ (directEntries_operandWf _ h))))
 
 /-- **Optimized IR of a verified program is operand-well-formed.** -/
 theorem verifyProgramWithConfig_optimized_operandWf (ver : Version) (text : ByteArray)

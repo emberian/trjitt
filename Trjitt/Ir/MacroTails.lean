@@ -397,9 +397,6 @@ theorem optimizePackedFusedFull_shape (p : PackedIrProg) (hwf : PackedIrWf p) (h
   have w := deadDefElimPass.wf p w
   have h := deadDefElimPass_fresh p h
   generalize deadDefElimPass.run p = p at w h ⊢
-  have w := deadDefElimPass.wf p w
-  have h := deadDefElimPass_fresh p h
-  generalize deadDefElimPass.run p = p at w h ⊢
   exact macroAndBranchFusionPass_shape p w h
 
 theorem ofInsn_fresh (i : Insn) : FreshOp (IrOpView.ofInsn i) := by cases i <;> exact ⟨rfl, rfl⟩

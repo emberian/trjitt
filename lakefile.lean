@@ -11,7 +11,9 @@ def ltoArgs : Array String :=
 
 package «trjitt» where
   version := v!"0.1.0"
-  moreLeancArgs := #["-O3", "-DNDEBUG"] ++ ltoArgs
+  -- `ffi/trjitt_inline.h` goes in front of every generated C file. The path is not part of the trace. The number is: raise it with the header.
+  moreLeancArgs := #["-O3", "-DNDEBUG", "-DTRJITT_INLINE_H_VERSION=1"] ++ ltoArgs
+  weakLeancArgs := #["-include", (__dir__ / "ffi" / "trjitt_inline.h").toString]
   leanOptions := #[
     ⟨`linter.unusedSimpArgs, false⟩,
     ⟨`linter.unusedVariables, false⟩

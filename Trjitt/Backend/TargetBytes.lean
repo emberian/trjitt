@@ -55,21 +55,81 @@ def codeForFast (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan
     · unfold X64Safe.compileIn; exact compileX64_code _ _
     · rfl
 
+/-! ## x86-64 without a stored plan
+
+The emitter reads the planner's blocks three times (shared window checks, vector plan, code) and never the planner's fault table. So the blocks are made
+once, from their headers, in the form in which the emitter reads them. -/
+
+/-- The blocks of `r`. -/
+def blocksIn (block : Nat → MachBlock) (r : ParallelEmit.Span) : Array MachBlock := Array.ofFn (n := r.hi - r.lo) fun j => block (r.lo + j.val)
+
+/-- The first `n` blocks, made by `workers` threads. -/
+def blocksOf (workers : Nat) (block : Nat → MachBlock) (n : Nat) : Array MachBlock :=
+  if workers ≤ 1 || n < 128 then blocksIn block ⟨0, n⟩
+  else (ParallelEmit.orderedMap (blocksIn block) (ParallelEmit.spans id (max 64 ((n + workers - 1) / workers)) 0 n)).foldl (· ++ ·) #[]
+
+theorem blocksIn_toList (block : Nat → MachBlock) (r : ParallelEmit.Span) : (blocksIn block r).toList = r.indices.map block := by
+  unfold blocksIn ParallelEmit.Span.indices
+  apply List.ext_getElem <;> simp
+
+theorem blocksOf_toList (workers : Nat) (block : Nat → MachBlock) (n : Nat) : (blocksOf workers block n).toList = (List.range' 0 n).map block := by
+  unfold blocksOf
+  split
+  · exact blocksIn_toList block ⟨0, n⟩
+  · have flat : ∀ (xs : List ParallelEmit.Span) (a : Array MachBlock),
+        ((xs.map (blocksIn block)).foldl (· ++ ·) a).toList = a.toList ++ (xs.map ParallelEmit.Span.indices).flatten.map block := by
+      intro xs
+      induction xs with
+      | nil => simp
+      | cons x xs ih => intro a; simp only [List.map_cons, List.foldl_cons, ih, Array.toList_append, blocksIn_toList, List.flatten_cons, List.map_append, List.append_assoc]
+    rw [ParallelEmit.orderedMap_eq, flat, ParallelEmit.spans, ParallelEmit.partition_covers]
+    simp
+
+/-- The emitter's input with its blocks in an array. -/
+def stored (workers : Nat) (inp : X64Stream.Input) : X64Stream.Input :=
+  let blocks := blocksOf workers inp.block inp.headers.size
+  { inp with block := fun i => blocks[i]?.getD default }
+
+theorem stored_eq (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) : stored workers (X64Stream.build ir cfg) = X64Stream.build ir cfg := by
+  unfold stored
+  dsimp only
+  congr 1
+  funext i
+  rw [← Array.getElem?_toList, blocksOf_toList]
+  by_cases h : i < (X64Stream.build ir cfg).headers.size
+  · simp only [List.getElem?_map, List.getElem?_range', h, ↓reduceIte, Option.map_some, Option.getD_some, Nat.zero_add, Nat.one_mul]
+    rfl
+  · rw [List.getElem?_eq_none (by simpa using h), Option.getD_none]
+    show default = (Option.map _ (X64Stream.build ir cfg).headers[i]?).getD default
+    rw [Array.getElem?_eq_none (by omega)]
+    rfl
+
+/-- The image of the plan for `(ir, cfg)`. -/
+def x64Bytes (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) : ByteArray :=
+  let (cb, offs) := (X64Emit.layout 1 ir (stored workers (X64Stream.build ir cfg))).1
+  FastFinalize.finalizeX64BytesFast cb offs (X64Emit.mkFixedTargets ir.numSlots).pcTable
+
+theorem x64Bytes_eq (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) :
+    x64Bytes workers ir cfg = FastFinalize.compileX64BytesFast ir (buildMachPlan ir cfg) := by
+  unfold x64Bytes
+  rw [stored_eq, X64Stream.build_eq]
+  rfl
+
 /-- `imageOf`, with the plan made by `workers` threads. -/
 def imageFor (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) :
     Except VerifyError ByteArray := do
   let ir := preset.pass.run (← FastFrontend.verifyAndLiftPacked ver cfg code entryPc)
   let bounds := FastFrontend.buildBlockBoundsCfg ir
-  let plan := buildMachPlanWithWorkers workers ir { bounds with rpoOrder := order }
-  if arch == 2 then return FastFinalize.compileX64BytesFast ir plan
-  if arch == 1 then return Arm64TargetCompile.targetBytes ir plan
+  let bounds := { bounds with rpoOrder := order }
+  if arch == 2 then return x64Bytes workers ir bounds
+  if arch == 1 then return Arm64TargetCompile.targetBytes ir (buildMachPlanWithWorkers workers ir bounds)
   return ByteArray.empty
 
 /-- **What a host gets is the image the target theorems speak of**, for every number of threads. -/
 theorem imageFor_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) :
     imageFor workers arch order preset ver cfg code entryPc = imageOf (compileFor arch order) preset ver cfg code entryPc := by
   unfold imageFor imageOf
-  simp only [buildMachPlanWithWorkers_eq]
+  simp only [buildMachPlanWithWorkers_eq, x64Bytes_eq]
   cases FastFrontend.verifyAndLiftPacked ver cfg code entryPc with
   | error e => rfl
   | ok p =>
@@ -89,6 +149,7 @@ theorem imageFor_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) (pres
       rfl
 
 #trjitt_verify_axioms codeFor_eq_fast
+#trjitt_verify_axioms x64Bytes_eq
 #trjitt_verify_axioms imageFor_eq
 
 end Trjitt.Backend

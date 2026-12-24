@@ -76,7 +76,7 @@ The allocator requests transparent huge pages before copying images with mapping
 
 ### Shared liveness graph and x86-64 cursor emission
 
-The full preset removed **3,147 additional dead definitions** across the eight pinned ELFs on its second sweep, including 794 on Jupiter. The two sweeps and the macro scanner share one predecessor graph. Each solves liveness from scratch so a deleted consumer can expose a dead producer.
+The full preset removed **3,147 additional dead definitions** across the eight pinned ELFs on its second sweep, including 794 on Jupiter. The two sweeps and the macro scanner share one predecessor graph. Each solves liveness from scratch so a deleted consumer can expose a dead producer. (One sweep does this since 2026-12-24: [below](#one-liveness-solution).)
 
 | Corpus | Preset | Before | After | Change | Native bytes before | Native bytes after |
 |---|---|---:|---:|---:|---:|---:|
@@ -90,6 +90,45 @@ The [per-ELF samples](compiler-performance/two-sweep.csv) compare `dc1e982` with
 Run `trjitt bench-mainnet <dir> --breakdown` on the pinned programs and on the [106 programs from slot 482,653,434](compiler-performance/programs.csv). Each process measures verification through finalized x86-64 code, quick then full per ELF, excluding file I/O and ELF parsing. The table averages two corpus sums per binary in before, after, after, before order. Each process used the same shared logical CPU. Load varied substantially. For example, the two full runs on eight ELFs took 3.722 and 2.495 seconds before, 3.027 and 2.110 seconds after. Mean user plus system CPU time for the entire two-preset process fell from 5.200 to 4.469 seconds on eight ELFs and from 45.970 to 33.620 seconds on 106. Hardware counters were unavailable.
 
 The full preset was faster on average on 96 of 106 programs. The combined image grew by 4,825 bytes. Immediate short back edges keep intervening branch widths fixed so later relaxation preserves their displacements. DCE can also change which macros match. Code sizes were stable across repetitions of each build. Both presets matched the interpreter on all 18 execution scenarios, including CU and writable memory. The last CSV column comes from a separate `--stages` run on the eight pinned programs.
+
+## One liveness solution
+
+Compile cost of the 106 programs of slot 482,653,434, one thread, verification to finished x86-64 image (`imageFor`), on an isolated Zen 5 core at
+4.0 GHz. Old and new ran back to back for each program, best of two rounds. Quick's image is the same to the byte for all 106.
+
+| | time before | after | instructions before | after | image before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| Quick | 6,701 ms | 5,736 ms (−14.4%) | 93.0 G | 81.3 G (−12.6%) | 185.71 MB | 185.71 MB |
+| Full | 11,283 ms | 9,060 ms (−19.7%) | 171.2 G | 135.3 G (−20.9%) | 241.76 MB | 241.76 MB |
+
+* **Dead definitions in one sweep.** An operand of a pure definition counts as live only if the definition's result does. The least solution finds whole
+  chains of dead definitions at once, where two sweeps found chains of two. It is also the ordinary liveness of the program that is left
+  (`sweepLive_live`), so the fusion pass uses it. Full solved the equations three times before.
+* **No stored plan on x86-64.** The emitter reads each block three times and never the planner's fault table. Blocks are made once, from their headers
+  (`x64Bytes_eq`).
+* **Byte primitives inlined.** `ffi/trjitt_inline.h` goes in front of every generated C file. As calls the slab reads and writes took 4 to 7% of the
+  instructions.
+
+### Why Full is larger than Quick, and what dropping the difference does
+
+Full's images are 30.2% larger than Quick's, and nearly all of the excess is cold. A branch around a move (`cond ? 1 : 0`, a conditional move,
+minimum, maximum, saturating difference, 128-bit carry) costs the guest less on one side, so a block with such an idiom has no fixed cost. The shared
+stream for blocks that cannot be paid for holds straight runs only, and each such block gets a native replay, about 750 bytes for each idiom: 60.9 MB for
+80,802 idioms, of which 6,930 ran at all in 2,960 recorded runs. Full also shares window checks between neighbouring blocks (`chainWindowPass`), which adds
+1.5 MB of hot code, 86 bytes for each of 17,567 pairs.
+
+Neither is worth dropping for speed. Medians of six passes over the 128 blocks of the [block race](running-block-race.md), one isolated core:
+
+| Series | Build | Instructions | Cycles | Inside programs | Image, 106 programs |
+|---|---|---:|---:|---:|---:|
+| 1 | Quick | 10.78 G | 7.27 G | 1,391 ms | 185.71 MB |
+| 1 | Full | 10.64 G | 7.31 G | 1,403 ms | 241.76 MB |
+| 1 | Full, no idioms with two costs | 10.71 G | 7.34 G | 1,416 ms | 185.50 MB |
+| 2 | Quick | 10.78 G | 7.24 G | 1,384 ms | 185.71 MB |
+| 2 | Full | 10.64 G | 7.24 G | 1,411 ms | 241.76 MB |
+| 2 | Full, neither these nor shared checks | 10.75 G | 7.33 G | 1,429 ms | 182.91 MB |
+
+Full executes 1.3% fewer instructions than Quick and is not faster.
 
 ## Eight-program compiler comparison
 

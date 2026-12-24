@@ -77,7 +77,7 @@ theorem optimizePackedFusedFull_frameOps (p : PackedIrProg) (q : Nat) (hq : q < 
     (h : FrameOpOk p.version p.cfg (p.getSlot q)) :
     FrameOpOk p.version p.cfg ((optimizePackedFusedFull.run p).getSlot q) := by
   rw [optimizePackedFusedFull_run_eq]
-  exact macro_frameOp _ (dead_frameOp _ (dead_frameOp _ (chain_frameOp _ (spec_quick_frameOp p q hq h))))
+  exact macro_frameOp _ (dead_frameOp _ (chain_frameOp _ (spec_quick_frameOp p q hq h)))
 
 theorem liftVerifiedProgramWithRaw_frameOps (prog : VerifiedProgram) (raw : ByteArray) (q : Nat)
     (hq : q < prog.numSlots) :
@@ -311,9 +311,9 @@ private theorem spec_header (p : PackedIrProg) : SameHeader (DirectEntries.speci
 theorem optimizePackedFusedFull_header (p : PackedIrProg) :
     SameHeader (optimizePackedFusedFull.run p) p := by
   rw [optimizePackedFusedFull_run_eq]
-  exact (runMacroAndBranchFusion_header _).trans ((dead_header _).trans ((dead_header _).trans
+  exact (runMacroAndBranchFusion_header _).trans ((dead_header _).trans
     ((SameHeader.of_hdr (chainWindowPass_rel _).hdr).trans
-      ((SameHeader.of_hdr (optimizePackedQuick_hdr _)).trans (spec_header p)))))
+      ((SameHeader.of_hdr (optimizePackedQuick_hdr _)).trans (spec_header p))))
 
 private theorem frameSafe_of_header {ver : Version} {text : ByteArray} {entryPc : Nat}
     {cfg : AgaveConfig} {prog : VerifiedProgram}

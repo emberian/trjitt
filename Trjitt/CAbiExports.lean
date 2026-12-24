@@ -135,6 +135,14 @@ def verifyAndCompilePackedWithPreset (preset : OptPreset)
   let irOpt := preset.pass.run ir0
   return codeFor arch #[] irOpt (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
 
+/-- The same image without the maps beside it, which none of the exports hands out. -/
+def verifyAndCompilePackedFast (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (arch : UInt32) :
+    Except VerifyError ByteArray := imageFor 1 arch #[] preset ver cfg code entryPc
+
+@[csimp] theorem verifyAndCompilePackedWithPreset_eq_fast : @verifyAndCompilePackedWithPreset = @verifyAndCompilePackedFast := by
+  funext preset ver cfg code entryPc arch
+  exact (imageFor_eq 1 arch #[] preset ver cfg code entryPc).symm
+
 def verifyAndCompilePacked := verifyAndCompilePackedWithPreset .full
 def verifyAndCompilePackedQuick := verifyAndCompilePackedWithPreset .quick
 
@@ -1196,6 +1204,7 @@ def certifyIntrinsicCAbi (program : Trjitt.Decompile.FissionCert.Prog) (entry : 
 
 #trjitt_verify_axioms verifyAndCompilePackedWithPreset_eq
 #trjitt_verify_axioms verifyAndCompilePackedWithWorkers_eq
+#trjitt_verify_axioms verifyAndCompilePackedWithPreset_eq_fast
 #trjitt_verify_axioms verifyAndCompilePackedWithPreset_ok_preserves_sbpf
 #trjitt_verify_axioms verifyAndCompilePackedQuick_ok_preserves_sbpf
 #trjitt_verify_axioms compileCodeCAbiPreset_ok_preserves_semantics

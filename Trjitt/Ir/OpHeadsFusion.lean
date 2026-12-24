@@ -656,20 +656,15 @@ theorem optimizePackedFusedFull_heads (p : PackedIrProg) (hwf : PackedIrWf p) (h
   have h4 := deadDefElimPass_heads p3 w3 h3
   have n4 : (deadDefElimPass.run p3).numSlots = p3.numSlots := (deadDef_structure p3).1.numSlots_eq
   generalize deadDefElimPass.run p3 = p4 at w4 h4 n4 ⊢
-  have w5 := deadDefElimPass.wf p4 w4
-  have h5 := deadDefElimPass_heads p4 w4 h4
-  have n5 : (deadDefElimPass.run p4).numSlots = p4.numSlots := (deadDef_structure p4).1.numSlots_eq
-  generalize deadDefElimPass.run p4 = p5 at w5 h5 n5 ⊢
-  exact macroAndBranchFusionPass_heads p5 w5 (by omega) h5
+  exact macroAndBranchFusionPass_heads p4 w4 (by omega) h4
 
 /-- The pipeline empties no slot and fills none. -/
 theorem optimizePackedFusedFull_empty (p : PackedIrProg) (hwf : PackedIrWf p) {i : Nat} (hi : i < p.numSlots) :
     ((optimizePackedFusedFull.run p).getSlot i == .empty) = (p.getSlot i == .empty) := by
   rw [optimizePackedFusedFull_run_eq]
-  have w := deadDefElimPass.wf _ (deadDefElimPass.wf _ (chainWindowPass.wf _ (optimizePackedQuick.wf _
-    (DirectEntries.specialize.wf p hwf))))
-  exact (macroAndBranchFusionPass_empty _ w i).trans ((deadDefElimPass_flow _ i).empty.trans ((deadDefElimPass_flow _ i).empty.trans
-    ((chainWindowPass_flow _ i).empty.trans (optimizePackedQuick_flow (DirectEntries.specialize.run p) i hi).empty)))
+  have w := deadDefElimPass.wf _ (chainWindowPass.wf _ (optimizePackedQuick.wf _ (DirectEntries.specialize.wf p hwf)))
+  exact (macroAndBranchFusionPass_empty _ w i).trans ((deadDefElimPass_flow _ i).empty.trans
+    ((chainWindowPass_flow _ i).empty.trans (optimizePackedQuick_flow (DirectEntries.specialize.run p) i hi).empty))
 
 #trjitt_verify_axioms macroAndBranchFusionPass_heads
 #trjitt_verify_axioms directEntries_heads

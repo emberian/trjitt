@@ -25,7 +25,7 @@ open Trjitt.Emit.Arm64BranchFrames
 open Trjitt.Backend Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation
 open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64CoverCheck
 open Trjitt.Backend.Arm64Cold (cold_served)
-open Trjitt.Backend.Arm64PlannedCover (covered_of_laid keyFree_sound)
+open Trjitt.Backend.Arm64PlannedCover (covered_of_laid)
 open Trjitt.Backend.Arm64MemCallProofs (AtWord)
 open Trjitt.Backend.X64HostOracle (HostSide)
 
@@ -88,7 +88,7 @@ theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
 
 /-- **The program is covered.** -/
 theorem covered : Covered ir plan :=
-  covered_of_laid targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (by decide +kernel) (keyFree_sound (by decide +kernel))
+  covered_of_laid targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (by decide +kernel)
     (by rw [output_eq]; unfold outputOk; rw [reloc]; decide +kernel)
 
 /-- **The compiled program runs as the guest does**, for every meter and every value of `r0..r9`. -/
@@ -107,7 +107,7 @@ theorem targetWf : TargetIrWf ir :=
 theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
 
 theorem covered : Covered ir plan :=
-  covered_of_laid targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (by decide +kernel) (keyFree_sound (by decide +kernel))
+  covered_of_laid targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (by decide +kernel)
     (by rw [output_eq]; unfold outputOk; rw [reloc]; decide +kernel)
 
 /-- **Nested calls, a store, a syscall and `exit`, compiled and run.** -/

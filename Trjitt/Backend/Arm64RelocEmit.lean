@@ -286,6 +286,10 @@ instance (pc : Nat) (t : UInt32) [Jmp C N t] : Em C T N a (emitDoorToBuf b pc t)
 instance (pc : Nat) (t : UInt32) [Jmp C N t] : Em C T N a (emitEmptyToBuf b pc t) := by unfold emitEmptyToBuf; em
 instance (op : IrOpView) (pc : Nat) (t inv last : UInt32) [Jmp C N t] [Jmp C N inv] [Jmp C N last] : Em C T N a (emitLastToBuf b op pc t inv last) := by unfold emitLastToBuf; split <;> infer_instance
 instance (c : Nat) : Em C T N a (emitRefundToBuf b c) := by unfold emitRefundToBuf; em
+instance (d r : BitVec 5) (o : UInt64) (t : UInt32) (m : Nat) [Jmp C N t] : Em C T N a (emitKeyLoadToBuf b d r o t m) := by unfold emitKeyLoadToBuf; em
+instance (x y : BitVec 5) (oa ob : UInt64) (ne : Bool) (pc : Nat) (t n l o v : UInt32) [Jmp C N t] [Jmp C N n] [Jmp C N l] [Jmp C N o] [Jmp C N v] :
+    Em C T N a (emitKeyColdToBuf b x y oa ob ne pc t n l o v) := by unfold emitKeyColdToBuf; em
+instance (ir : PackedIrProg) (e : EmitEnv) (pc : Nat) [EnvOk C N e] : Em C T N a (emitKeyToBuf b ir e pc) := by unfold emitKeyToBuf; split <;> infer_instance
 instance (ir : PackedIrProg) (e : EmitEnv) (pc : Nat) (op : IrOpView) [EnvOk C N e] [BitOk T e] : Em C T N a (emitMeteredToBuf b ir e pc op) := by
   unfold emitMeteredToBuf
   cases op
@@ -305,6 +309,8 @@ theorem em_chainOoc (h next last : UInt32) [Jmp C N h] [Jmp C N next] [Jmp C N l
     dsimp only
     split
     · split
+      · exact (inferInstance : Em C T N t.buf (emitKeyToBuf (emitDoorToBuf t.buf pc e.epOoc) ir e pc))
+      split
       · exact (inferInstance : Em C T N t.buf (emitLastToBuf (emitDoorToBuf t.buf pc e.epOoc) (ir.getSlot pc) pc e.epOoc e.epInvalidCall last))
       · split
         · exact (em_run ir h t _ _ _).trans (em_chainOoc h next last stop fuel _ _)
@@ -318,6 +324,8 @@ theorem em_chainReplay (h r : UInt32) [Jmp C N h] [Jmp C N r] (stop : Nat) : ∀
     dsimp only
     split
     · split
+      · exact (inferInstance : Em C T N t.buf (emitKeyToBuf (emitRefundToBuf t.buf owed) ir e pc))
+      split
       · exact (em_run ir h t _ _ _).trans (em_chainReplay h r stop fuel _ _ _)
       · exact Em.trans (inferInstance : Em C T N t.buf (emitOpToBuf t.buf e pc (ir.getSlot pc))) (em_chainReplay h r stop fuel _ _ { t with buf := emitOpToBuf t.buf e pc (ir.getSlot pc) })
     · exact (inferInstance : Em C T N t.buf (emitBToTarget t.buf r))

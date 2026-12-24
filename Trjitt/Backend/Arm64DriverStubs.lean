@@ -312,6 +312,8 @@ theorem chains_ooc (ir : PackedIrProg) (e : EmitEnv) (h next last : UInt32) (sto
     split
     · split
       · exact .code t inferInstance
+      split
+      · exact .code t inferInstance
       · split
         · exact (chains_run ir h t _ _ _).trans (chains_ooc ir e h next last stop fuel _ _)
         · exact Chains.trans (.code t inferInstance) (chains_ooc ir e h next last stop fuel _ _)
@@ -324,6 +326,8 @@ theorem chains_replay (ir : PackedIrProg) (e : EmitEnv) (h r : UInt32) (stop : N
     dsimp only
     split
     · split
+      · exact .code t inferInstance
+      split
       · exact (chains_run ir h t _ _ _).trans (chains_replay ir e h r stop fuel _ _ _)
       · exact Chains.trans (.code t inferInstance) (chains_replay ir e h r stop fuel _ _ _)
     · exact .code t inferInstance

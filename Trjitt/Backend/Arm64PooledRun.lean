@@ -76,7 +76,7 @@ theorem pooled_op (wf : TargetIrWf ir) {pc : Nat} (hpc : pc < ir.numSlots) (hk :
     ((unitSlot (ir.getSlot pc) = true ∧ ∃ tok, decodeColdIrSlot ir pc false = .ok ((ir.getSlot pc).slotStride, some tok)) ∨ ∃ E, MacroAt ir pc E) ∧
       ∀ q, pc < q → q < pc + (ir.getSlot pc).slotStride → unitSlot (ir.getSlot q) = true := by
   simp only [isPooled, Bool.and_eq_true, Bool.not_eq_true'] at h
-  obtain ⟨hl, hr⟩ := h
+  obtain ⟨⟨hl, -⟩, hr⟩ := h
   have two : ∀ {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32}, ir.getSlot pc = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1 → (k = .winLoadPair64 ∨ k = .winStorePair64) →
       (ir.getSlot pc).slotStride = 2 ∧ unitSlot (ir.getSlot (pc + 1)) = true := fun {k sp ct ca r0 r1 r2 r3 a0 a1} hs hk' => by
     have T := wf.tails pc hpc

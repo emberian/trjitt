@@ -257,7 +257,7 @@ theorem key_spent (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDesc
   obtain ⟨mt, n', r1, r2⟩ := spent_halts (vm' := { st.vm with cu := 0, pc := st.vm.pc + k }) X hj (by omega) h rfl rfl (rung_zero hcu (by omega))
   obtain ⟨u, -, C⟩ := h
   obtain ⟨ws, ws', r3, a0, hop⟩ := K.op
-  obtain ⟨vm', g1, g2⟩ := guest_stops sys X.cov.wf.noGaps K.tail hop (by omega) K.cold h0 (by omega) K.wins (code := .outOfCompute)
+  obtain ⟨vm', g1, g2⟩ := guest_stops sys X.cov.wf.noGaps K.tail hop (by omega) K.cold h0 K.wins (fun _ => by omega) (code := .outOfCompute)
     (vm := { st.vm with cu := 0, pc := st.vm.pc + k }) (.inr ⟨fun i hi h => by rw [ok i (front i hi (by omega))]; simp, rfl, by
       show st.vm.pc + k = _; rw [hcu]; rfl, rfl⟩)
   exact .inr (ends_of_run X (.now g1) g2 (by decide) ⟨C.rel, C.at_, C.inv.mem⟩ (m' := (mt, m.2)) (X64Arch.stepN_oracle_of_machine arch H m.2 r1) r2)

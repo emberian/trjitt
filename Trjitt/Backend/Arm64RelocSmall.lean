@@ -100,6 +100,8 @@ theorem even_chainOoc (ir : PackedIrProg) (e : EmitEnv) (h next last : UInt32) (
     split
     · split
       · exact hp
+      split
+      · exact hp
       · split
         · exact even_chainOoc ir e h next last stop fuel _ _ (even_appendAt hp _ _ _ _)
         · exact even_chainOoc ir e h next last stop fuel _ _ hp
@@ -112,6 +114,8 @@ theorem even_chainReplay (ir : PackedIrProg) (e : EmitEnv) (h r : UInt32) (stop 
     dsimp only
     split
     · split
+      · exact hp
+      split
       · exact even_chainReplay ir e h r stop fuel _ _ _ (even_appendAt hp _ _ _ _)
       · exact even_chainReplay ir e h r stop fuel _ _ _ hp
     · exact hp

@@ -5,6 +5,7 @@ import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.Ir.PackedIr
+import Trjitt.Ir.OpClass
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.HostSim
 import Trjitt.Backend.Arm64EmitCore
@@ -1442,12 +1443,75 @@ def leavesBlock : IrOpView → Bool
   | _ => false
 
 /-- The stepper runs the operation as the guest does: it does not end the block, and the slots of a macro still hold the instructions it was fused from. -/
-def isPooled (ir : PackedIrProg) (pc : Nat) : Bool := !leavesBlock (ir.getSlot pc) && X64ColdMacro.replaysAt ir pc
+def isPooled (ir : PackedIrProg) (pc : Nat) : Bool := !leavesBlock (ir.getSlot pc) && !(ir.getSlot pc).isKey && X64ColdMacro.replaysAt ir pc
 
 /-- The end of the run of such operations from `pc`, and `n` more than their price. -/
 def pooledRun (ir : PackedIrProg) (stop : Nat) : Nat → Nat → Nat → Nat × Nat
   | 0, pc, n => (pc, n)
   | fuel + 1, pc, n => if pc < stop && isPooled ir pc then pooledRun ir stop fuel (pc + (ir.getSlot pc).slotStride) (n + (ir.getSlot pc).maxCu) else (pc, n)
+
+/-- Give back the debit of the block's header. -/
+def emitRefundToBuf (b : CodeBuf) (cost : Nat) : CodeBuf :=
+  (emitMovImm64ToBuf b xTmp1 (UInt64.ofNat cost)).emitArm64Word (encodeAddReg64 xCu xCu xTmp1)
+
+/-! ### A comparison of two keys, on a cold path
+
+`pubkeyEqBranch` writes no register, and the fifteen slots behind it write temporaries, so the stepper cannot run them in its place. This code does: eight loads through the lookup helper, in the order of
+the slots, with the guest's registers left alone. The guest has not paid. The first load that faults is a trap at its slot if the units reach it, and else the units ran out in front of it. -/
+
+/-- One word of a key, from `base + off + 8k` into `rd`, where bits 3 to 5 of `x17` are `k`. A null answer of the helper goes `miss` words on. -/
+def emitKeyLoadToBuf (b : CodeBuf) (rd base : BitVec 5) (off : UInt64) (helper : UInt32) (miss : Nat) : CodeBuf :=
+  let b := (emitMovImm64ToBuf b xTmp1 off).emitArm64Word (encodeUbfx64 xTmp3 xWin1 3 3)
+  let b := (b.emitArm64Word (encodeAddReg64 xTmp1 xTmp1 xTmp3 0#2 3#6)).emitArm64Word (encodeAddReg64 xTmp1 xTmp1 base)
+  let b := (b.emitArm64Word (encodeMovz64 xTmp2 8#16 0#2)).emitArm64Word (encodeStp64Pre 30#5 xTmp1 31#5 (BitVec.ofInt 7 (-2)))
+  let b := (emitBlToTarget b helper).emitArm64Word (encodeLdp64Post 30#5 xTmp3 31#5 2#7)
+  (b.emitArm64Word (encodeCbz64 xTmp1 (BitVec.ofNat 19 miss))).emitArm64Word (encodeLoadWidth .b8 rd xTmp1 0#12)
+
+def measureKeyLoadWords (off : UInt64) : Nat := measureMovImm64Words off + 9
+
+/-- Words of a round of the loop: both loads, and the comparison. -/
+def measureKeyRoundWords (offA offB : UInt64) : Nat := 1 + measureKeyLoadWords offA + measureKeyLoadWords offB + 7
+
+/-- **The comparison.** `x17` is 8 times the number of words compared, plus 64 for each pair that differed. `eq` is the condition under which the guest goes to `tgt`, and `next` is the slot behind. -/
+def emitKeyColdToBuf (b : CodeBuf) (baseA baseB : BitVec 5) (offA offB : UInt64) (isNe : Bool) (pc : Nat) (tgt next load ooc av : UInt32) : CodeBuf :=
+  let movPc := measureMovImm64Words (UInt64.ofNat pc)
+  let b := b.emitArm64Word (encodeMovz64 xWin1 0#16 0#2)
+  -- a round
+  let b := b.emitArm64Word (encodeMovz64 xWin0 0#16 0#2)
+  let b := emitKeyLoadToBuf b xWin0 baseA offA load (measureKeyLoadWords offB + 17)
+  let b := emitKeyLoadToBuf b xTmp1 baseB offB load 16
+  let b := (b.emitArm64Word (encodeCmpReg64 xWin0 xTmp1)).emitArm64Word (encodeAddImm64 xTmp1 xWin1 64#12)
+  let b := (b.emitArm64Word (encodeCsel64 xWin1 xTmp1 xWin1 Cond.ne)).emitArm64Word (encodeAddImm64 xWin1 xWin1 8#12)
+  let b := (b.emitArm64Word (encodeUbfx64 xTmp3 xWin1 3 3)).emitArm64Word (encodeCmpImm64 xTmp3 4#12)
+  let b := b.emitArm64Word (encodeBcond Cond.ne (BitVec.ofInt 19 (1 - (measureKeyRoundWords offA offB : Int))))
+  -- all eight loads served: pay, and go
+  let b := b.emitArm64Word (encodeCmpImm64 xCu 16#12)
+  let b := b.emitArm64Word (encodeBcond Cond.lt (BitVec.ofNat 19 (movPc + 23)))
+  let b := (b.emitArm64Word (encodeSubImm64 xCu xCu 16#12)).emitArm64Word (encodeCmpImm64 xWin1 32#12)
+  let b := b.emitArm64Word (encodeBcond (if isNe then Cond.eq else Cond.ne) 2#19)
+  let b := emitBToTarget (emitBToTarget b tgt) next
+  -- a load faulted: `x16` becomes its slot, counted from here
+  let b := (b.emitArm64Word (encodeMovz64 xWin0 1#16 0#2)).emitArm64Word (encodeUbfx64 xWin1 xWin1 3 3)
+  let b := (b.emitArm64Word (encodeAddReg64 xWin0 xWin0 xWin1 0#2 2#6)).emitArm64Word (encodeCmpImm64 xWin1 0#12)
+  let b := (b.emitArm64Word (encodeSubImm64 xTmp1 xWin0 1#12)).emitArm64Word (encodeCsel64 xWin0 xTmp1 xWin0 Cond.ne)
+  let b := (b.emitArm64Word (encodeCmpReg64 xCu xWin0)).emitArm64Word (encodeBcond Cond.le (BitVec.ofNat 19 (movPc + 10)))
+  let b := (b.emitArm64Word (encodeSubReg64 xCu xCu xWin0)).emitArm64Word (encodeSubImm64 xCu xCu 1#12)
+  let b := (emitMovImm64ToBuf b xTmp1 (UInt64.ofNat pc)).emitArm64Word (encodeAddReg64 xTmp1 xTmp1 xWin0)
+  let b := (b.emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)).emitArm64Word (encodeStr64 xTmp3 xCtx 31#12)
+  let b := (b.emitArm64Word (encodeMovz64 xTmp1 8#16 0#2)).emitArm64Word (encodeStr32 xTmp1 xCtx 64#12)
+  let b := emitBToTarget (b.emitArm64Word (encodeStr32 xTmp2 xCtx 65#12)) av
+  -- out of units
+  let b := (emitMovImm64ToBuf b xTmp1 (UInt64.ofNat pc)).emitArm64Word (encodeAddReg64 xTmp1 xTmp1 xCu)
+  let b := (b.emitArm64Word (encodeStr64 xTmp1 xCtx 24#12)).emitArm64Word (encodeMovz64 xCu 0#16 0#2)
+  emitBToTarget b ooc
+
+/-- The comparison at slot `pc`. The loads of the slots behind it name the keys: the first one's second word is loaded at slot 3, the second one's first word at slot 1. -/
+def emitKeyToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) (pc : Nat) : CodeBuf :=
+  match ir.getSlot pc, ir.getSlot (pc + 3), ir.getSlot (pc + 1) with
+  | .macroOp _ span _ _ _ _ r2 _ _ a1, .fastWinLoad _ _ _ baseA offA _, .fastWinLoad _ _ _ baseB offB _ =>
+    emitKeyColdToBuf b (gprOf baseA) (gprOf baseB) (sextInt64 (offA.toInt - 8)) (sextInt64 offB.toInt) (r2 != 0) pc
+      (env.pcToBlockId (pubkeyTargetPcOf pc span a1)) (env.pcToBlockId (pc + span.toNat)) env.helperLoadSlow env.epOoc env.epAv
+  | _, _, _ => b
 
 /-- What a chain appends to: the code, the pool, and the table of its descriptors. -/
 structure ChainSt where
@@ -1475,7 +1539,8 @@ def chainOoc (ir : PackedIrProg) (env : EmitEnv) (helper next last : UInt32) (st
   | fuel + 1, pc, t =>
     if pc < stop then
       let op := ir.getSlot pc
-      if leavesBlock op then { t with buf := emitLastToBuf (emitDoorToBuf t.buf pc env.epOoc) op pc env.epOoc env.epInvalidCall last }
+      if op.isKey then { t with buf := emitKeyToBuf (emitDoorToBuf t.buf pc env.epOoc) ir env pc }
+      else if leavesBlock op then { t with buf := emitLastToBuf (emitDoorToBuf t.buf pc env.epOoc) op pc env.epOoc env.epInvalidCall last }
       else
         let (e, _) := pooledRun ir stop (stop - pc) pc 0
         if pc < e then chainOoc ir env helper next last stop fuel e (chainRun ir helper t pc e 0)
@@ -1488,14 +1553,11 @@ def chainReplay (ir : PackedIrProg) (env : EmitEnv) (helper resume : UInt32) (st
   | fuel + 1, pc, owed, t =>
     if pc < stop then
       let op := ir.getSlot pc
+      if op.isKey then { t with buf := emitKeyToBuf (emitRefundToBuf t.buf owed) ir env pc } else
       let (e, n) := pooledRun ir stop (stop - pc) pc 0
       if pc < e then chainReplay ir env helper resume stop fuel e (owed - n) (chainRun ir helper t pc e owed)
       else chainReplay ir env helper resume stop fuel (pc + op.slotStride) (owed - op.maxCu) { t with buf := emitOpToBuf t.buf env pc op }
     else { t with buf := emitBToTarget t.buf resume }
-
-/-- Give back the debit of the block's header. -/
-def emitRefundToBuf (b : CodeBuf) (cost : Nat) : CodeBuf :=
-  (emitMovImm64ToBuf b xTmp1 (UInt64.ofNat cost)).emitArm64Word (encodeAddReg64 xCu xCu xTmp1)
 
 /-! ## 5. Single-Pass `applyArm64Fixups` & `<= 640 KiB` Island Compilation Driver -/
 

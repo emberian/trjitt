@@ -63,9 +63,17 @@ theorem SlotOk.meta {F : Nat} {op : IrOpView} (h : SlotOk F op) : opSlotStride o
     | exact wideSlot_meta h
     | (obtain ⟨a, b, c, d⟩ := bumpOf_meta h; rw [a, b, c, d]; exact ⟨rfl, rfl, Nat.le_refl 1⟩)
 
+/-- Slot `q` compares two keys, each inside one of the two windows `gs`. Slot `q + 3` loads the second word of the first key, slot `q + 1` the first word of the second. -/
+def KeyIn (ir : PackedIrProg) (gs : List WindowGuardPlan) (q : Nat) : Prop :=
+  ∃ (r2 r3 : UInt8) (a0 a1 : UInt32) (w3 t3 : UInt8) (oa : Int16) (da : UInt16) (w1 t1 : UInt8) (ob : Int16) (db : UInt16) (g0 g1 : WindowGuardPlan),
+    ir.getSlot q = .macroOp .pubkeyEqBranch 16 0 0 g0.winSlot g1.winSlot r2 r3 a0 a1 ∧ ir.getSlot (q + 3) = .fastWinLoad w3 .b8 t3 g0.baseReg oa da ∧
+    ir.getSlot (q + 1) = .fastWinLoad w1 .b8 t1 g1.baseReg ob db ∧ gs = [g0, g1] ∧
+    (g0.minOff.toInt + ((a0 &&& 0xFFFF).toNat : Int) = oa.toInt - 8 ∧ (a0 &&& 0xFFFF).toNat + 32 ≤ g0.span.toNat) ∧
+    (g1.minOff.toInt + (((a0 >>> 16) &&& 0xFFFF).toNat : Int) = ob.toInt ∧ ((a0 >>> 16) &&& 0xFFFF).toNat + 32 ≤ g1.span.toNat)
+
 /-- The slot at `q` of a slice with checks `gs` that ends at `stop`. All but the last leave the windows' base registers alone. -/
 structure HeldOk (ir : PackedIrProg) (gs : List WindowGuardPlan) (q stop : Nat) (op : IrOpView) : Prop where
-  slot : heldSlot ir.cfg.stackFrameSize gs op = true ∨ pairHeld ir gs q = true
+  slot : (heldSlot ir.cfg.stackFrameSize gs op = true ∨ pairHeld ir gs q = true) ∨ KeyIn ir gs q
   base : q + op.slotStride < stop → ∀ g ∈ gs, op.defRegMask &&& IrOpView.regBit g.baseReg = 0
 
 theorem heldSlot_meta {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (h : heldSlot F gs op = true) :
@@ -99,15 +107,19 @@ theorem pairHeld_meta {ir : PackedIrProg} {gs : List WindowGuardPlan} {q : Nat} 
 
 theorem HeldOk.meta {ir : PackedIrProg} {gs : List WindowGuardPlan} {q stop : Nat} (h : HeldOk ir gs q stop (ir.getSlot q)) :
     opSlotStride (ir.getSlot q) = (ir.getSlot q).slotSpan ∧ (ir.getSlot q).slotStride = (ir.getSlot q).slotSpan ∧ 1 ≤ (ir.getSlot q).maxCu := by
-  rcases h.slot with h | h
+  rcases h.slot with (h | h) | h
   · exact (heldSlot_meta h).1
   · obtain ⟨a, b, c, d, -⟩ := pairHeld_meta h
     exact ⟨a.trans c.symm, b.trans c.symm, by omega⟩
+  · obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, h, -⟩ := h
+    rw [h]; exact ⟨rfl, rfl, by show 1 ≤ 16; decide⟩
 
 /-- A slot that is no macro is held alone. -/
 theorem HeldOk.alone {ir : PackedIrProg} {gs : List WindowGuardPlan} {q stop : Nat} (h : HeldOk ir gs q stop (ir.getSlot q))
     (ha : (match ir.getSlot q with | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastWinLoad .. | .fastWinStoreReg .. => true | _ => false) = true) : heldSlot ir.cfg.stackFrameSize gs (ir.getSlot q) = true :=
-  h.slot.resolve_right fun hp => by
+  (h.slot.resolve_right fun hk => by
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, h, -⟩ := hk
+    rw [h] at ha; cases ha).resolve_right fun hp => by
     unfold pairHeld at hp
     split at hp
     · rename_i e; rw [e] at ha; cases ha
@@ -1155,14 +1167,14 @@ theorem At.last (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
   omega
 
 /-- The word behind a block's last slot. -/
-theorem At.behind_eq (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t si u st s n) (hok : SlotOk ir.cfg.stackFrameSize (ir.getSlot u.pc))
+theorem At.behind_eq (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t si u st s n) (hm : opSlotStride (ir.getSlot u.pc) = (ir.getSlot u.pc).slotSpan ∧ (ir.getSlot u.pc).slotStride = (ir.getSlot u.pc).slotSpan)
     (ht : (ir.getSlot u.pc).isBlockTerminator = true) : behind ir plan i = word (after ir plan isl i si u) := by
   have e := (A.last X ht).1
   have S := A.blk.shape
   have hs := A.inS
   have r := A.blk.rest hs
   have epc := (after_buf (isl := isl) hs A.one).2.2.1
-  rw [hok.meta.1, ← hok.meta.2.1, e] at epc
+  rw [hm.1, ← hm.2, e] at epc
   have hl : si + 1 = plan.blocks[i]!.slices.size := by
     rcases S.next with ⟨-, h, -⟩ | ⟨h, -⟩
     · have := strides_next (A.blk.strides.tail (S.lead.trans S.run) (Nat.le_of_lt hs)) hs
@@ -1232,7 +1244,7 @@ theorem At.call (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
     unfold callStackBumpBytes
     (repeat' split) <;> omega
   have hver := vers X
-  have hbe := A.behind_eq X (by rw [hop]; exact .inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨tgt, rfl⟩))))))) hc.2.2.1
+  have hbe := A.behind_eq X (by rw [hop]; exact ⟨rfl, rfl⟩) hc.2.2.1
   have hlen : measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) u.pc (.callImm tgt) =
       measureCallPushWords ir.version ir.cfg + 2 := by
     unfold measureOpWords
@@ -1307,7 +1319,7 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
     unfold callStackBumpBytes
     (repeat' split) <;> omega
   have hver := vers X
-  have hbe := A.behind_eq X (by rw [hop]; exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨reg, rfl⟩)))))))))) hc.2.2.1
+  have hbe := A.behind_eq X (by rw [hop]; exact ⟨rfl, rfl⟩) hc.2.2.1
   obtain ⟨em, mm⟩ := callReg_emit u.buf (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) st.vm.pc reg
   rw [H'.next, hop, ← A.pc] at hbe
   have hpush := push_le plan.version plan.cfg
@@ -1613,7 +1625,7 @@ theorem At.syscall (X : Setting ir plan H base fb) (A : At ir plan env base sp r
   have hf : slotFaults (baseEnv ir plan).isInvalidCallImm false (ir.getSlot u.pc) = [(.sysAbort, .syscallAbort, faultKindNone, 0)] := by rw [hop]; rfl
   have O := syscall_slot_linked (emv := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) X.cov.reloc H hop' X.sysWf A.live.size hcu hpc
     A.live.cold rel A.blk.wf H'.size ext A.live.at' (by rw [← (vers X).1]; rw [← (vers X).1] at help; exact help) I
-  have hbe := A.behind_eq X (by rw [hop]; exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hash, rfl⟩)))))))) hc.2.2
+  have hbe := A.behind_eq X (by rw [hop]; exact ⟨rfl, rfl⟩) hc.2.2
   rw [H'.next, hop, ← A.pc] at hbe
   have hn := X.cov.bounds A.blk.lt
   have hn' := X.cov.wf.numSlots_lt

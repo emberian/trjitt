@@ -19,6 +19,19 @@ set_option autoImplicit false
 
 /-! ## The images -/
 
+/-- The programs agree in every field. -/
+def sameB (p q : PackedIrProg) : Bool :=
+  decide (p.version = q.version) && decide (p.cfg = q.cfg) && decide (p.entryPc = q.entryPc) && decide (p.numSlots = q.numSlots) &&
+    decide (p.slots = q.slots) && decide (p.leaders.numBits = q.leaders.numBits) && decide (p.leaders.bytes = q.leaders.bytes) && decide (p.rawText = q.rawText)
+
+theorem same_of {p q : PackedIrProg} (h : sameB p q = true) : p = q := by
+  simp only [sameB, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩ := h
+  obtain ⟨v, c, e, n, s, ⟨b, l⟩, r⟩ := p
+  obtain ⟨v', c', e', n', s', ⟨b', l'⟩, r'⟩ := q
+  dsimp only at *
+  subst h1 h2 h3 h4 h5 h6 h7 h8; rfl
+
 /-- What the full pipeline makes of the caller, evaluated. -/
 def callerIr : PackedIrProg :=
   { version := .v0, cfg := config, entryPc := 0, numSlots := 7, rawText := callerText, leaders := { numBits := 7, bytes := ⟨#[23]⟩ }
@@ -47,8 +60,8 @@ theorem descs_ok {ir : PackedIrProg} {ds : Array ColdOocBlockDesc} (h : (ds.toLi
   rw [getElem!_pos ds j hj]
   exact List.all_eq_true.mp h _ (Array.getElem_mem_toList hj)
 
-theorem caller_same : Arm64TargetCompile.sameB (caller.ir .full) callerIr = true := by decide +kernel
-theorem caller_ir : caller.ir .full = callerIr := Arm64TargetCompile.sameB_iff.mp caller_same
+theorem caller_same : sameB (caller.ir .full) callerIr = true := by decide +kernel
+theorem caller_ir : caller.ir .full = callerIr := same_of caller_same
 
 theorem caller_code : (sHot callerIr (drvInp (planFor callerIr))).cb.bytes.size ≤ 2 ^ 19 := by decide +kernel
 theorem caller_shared : (sHot callerIr (drvInp (planFor callerIr))).sharedStubs.size ≤ 2 ^ 8 := by decide +kernel
@@ -64,8 +77,8 @@ theorem caller_plan : (planFor callerIr).hasCallReg = false ∧ ((planFor caller
 theorem caller_x64 : 3 * (compileX64 callerIr (planFor callerIr)).code.size < 2 ^ 31 :=
   Spin.small_of (Spin.front_of_plain caller_plan.1 caller_code caller_shared caller_stubs caller_pool caller_tasks (descs_ok caller_plan.2.1) caller_plan.2.2.1 caller_plan.2.2.2.1 caller_plan.2.2.2.2)
 
-theorem callee_same : Arm64TargetCompile.sameB (callee.ir .full) calleeIr = true := by decide +kernel
-theorem callee_ir : callee.ir .full = calleeIr := Arm64TargetCompile.sameB_iff.mp callee_same
+theorem callee_same : sameB (callee.ir .full) calleeIr = true := by decide +kernel
+theorem callee_ir : callee.ir .full = calleeIr := same_of callee_same
 
 theorem callee_code : (sHot calleeIr (drvInp (planFor calleeIr))).cb.bytes.size ≤ 2 ^ 19 := by decide +kernel
 theorem callee_shared : (sHot calleeIr (drvInp (planFor calleeIr))).sharedStubs.size ≤ 2 ^ 8 := by decide +kernel
@@ -101,31 +114,28 @@ theorem small_x64 (c : Bool) : 3 * ((programs c).image 2).code.size < 2 ^ 31 := 
 /-! ### Their sizes on ARM64 -/
 
 theorem caller_bytes : 0 < (Arm64Driver.fin callerIr (planFor callerIr)).1.bytes.size ∧ (Arm64Driver.fin callerIr (planFor callerIr)).1.bytes.size < 2 ^ 20 := by decide +kernel
-theorem caller_keys : Arm64TargetCompile.keyFree callerIr = true := by decide +kernel
 
 theorem callee_bytes : 0 < (Arm64Driver.fin calleeIr (planFor calleeIr)).1.bytes.size ∧ (Arm64Driver.fin calleeIr (planFor calleeIr)).1.bytes.size < 2 ^ 20 := by decide +kernel
-theorem callee_keys : Arm64TargetCompile.keyFree calleeIr = true := by decide +kernel
 
 /-- A small program is compiled as the optimizer left it. Stated for any program, so that nobody compares two images by running the compiler. -/
 theorem made_of_ir {T : Text} {ir : PackedIrProg} (e : T.ir .full = ir)
-    (h1 : 0 < (Arm64Driver.fin ir (planFor ir)).1.bytes.size ∧ (Arm64Driver.fin ir (planFor ir)).1.bytes.size < 2 ^ 20) (h2 : Arm64TargetCompile.keyFree ir = true) :
+    (h1 : 0 < (Arm64Driver.fin ir (planFor ir)).1.bytes.size ∧ (Arm64Driver.fin ir (planFor ir)).1.bytes.size < 2 ^ 20) :
     ((⟨T, .full, #[]⟩ : CpiNative.Program).image 1).code.size ≠ 0 := by
   subst e
   have hz : (Arm64Emit.compileArm64 (T.ir .full) (planFor (T.ir .full))).code.size = (Arm64Driver.fin (T.ir .full) (planFor (T.ir .full))).1.bytes.size := by
     rw [Arm64ProgramWitness.compiled_image]
     unfold Arm64Driver.image
     rw [Arm64Emit.applyArm64Fixups_size]
-  have hf : (Arm64TargetCompile.keyFree (T.ir .full) && Arm64CoverCheck.outputB (T.ir .full) (planFor (T.ir .full))) = true := by
-    rw [h2, Arm64CoverCheck.outputB_of_small (T.wf .full) (T.canon .full).laid (by rw [hz]; exact h1.2)]; rfl
+  have hf := Arm64CoverCheck.outputB_of_small (T.wf .full) (T.canon .full).laid (by rw [hz]; exact h1.2)
   show (compileFor 1 #[] (T.ir .full) (planFor (T.ir .full))).code.size ≠ 0
   rw [compileFor_arm64]
-  show (Arm64TargetCompile.compileLaid #[] (T.ir .full) (planFor (T.ir .full))).code.size ≠ 0
+  show (Arm64TargetCompile.compileLaid (T.ir .full) (planFor (T.ir .full))).code.size ≠ 0
   rw [Arm64TargetCompile.compile_fast hf, hz]; exact Nat.ne_of_gt h1.1
 
 theorem made_arm64 (c : Bool) : ((programs c).image 1).code.size ≠ 0 := by
   cases c
-  · rw [programs_caller]; exact made_of_ir caller_ir caller_bytes caller_keys
-  · rw [programs_callee]; exact made_of_ir callee_ir callee_bytes callee_keys
+  · rw [programs_caller]; exact made_of_ir caller_ir caller_bytes
+  · rw [programs_callee]; exact made_of_ir callee_ir callee_bytes
 
 #trjitt_verify_axioms small_x64
 #trjitt_verify_axioms made_arm64

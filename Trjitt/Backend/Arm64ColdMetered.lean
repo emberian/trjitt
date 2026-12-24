@@ -48,7 +48,7 @@ variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHan
 /-- **What the stepper has no word for**: a macro in registers, or an `lddw` in front of something else than its second half. -/
 theorem unpooled_op (wf : TargetIrWf ir) {pc : Nat} (hpc : pc < ir.numSlots) (hk : (ir.getSlot pc).isKey = false) (hl : leavesBlock (ir.getSlot pc) = false) (h : isPooled ir pc = false) :
     (∃ k sp ct ca r0 r1 r2 r3 a0 a1, ir.getSlot pc = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1 ∧ inRegs k = true) ∨ ∃ d v, ir.getSlot pc = .lddw d v := by
-  simp only [isPooled, hl, Bool.not_false, Bool.true_and] at h
+  simp only [isPooled, hl, hk, Bool.not_false, Bool.true_and] at h
   unfold X64ColdMacro.replaysAt at h
   generalize ir.getSlot pc = op at *
   cases op with

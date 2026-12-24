@@ -35,22 +35,22 @@ theorem code_x64 (order : Array UInt32) (ir : PackedIrProg) :
   rw [X64Safe.compileIn_eq]; exact compileX64_code ir _
 
 theorem code_arm64 (order : Array UInt32) (ir : PackedIrProg) :
-    (compileFor 1 order ir (planOf ir)).code = Arm64TargetCompile.targetBytes order ir (planIn order ir) := by
+    (compileFor 1 order ir (planOf ir)).code = Arm64TargetCompile.targetBytes ir (planIn order ir) := by
   show (Arm64TargetCompile.compileArm64Target order ir _).code = _
   unfold Arm64TargetCompile.compileArm64Target
-  rw [X64Safe.laid_eq]; exact (Arm64TargetCompile.targetBytes_eq _ _ _).symm
+  rw [X64Safe.laid_eq]; exact (Arm64TargetCompile.targetBytes_eq _ _).symm
 
 /-- The machine code alone. -/
 def codeFor (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray := (compileFor arch order ir plan).code
 
 def codeForFast (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
-  if arch == 1 then Arm64TargetCompile.targetBytes order ir (X64Safe.laid order ir plan) else if arch == 2 then FastFinalize.compileX64BytesFast ir (X64Safe.laid order ir plan) else ByteArray.empty
+  if arch == 1 then Arm64TargetCompile.targetBytes ir (X64Safe.laid order ir plan) else if arch == 2 then FastFinalize.compileX64BytesFast ir (X64Safe.laid order ir plan) else ByteArray.empty
 
 @[csimp] theorem codeFor_eq_fast : @codeFor = @codeForFast := by
   funext arch order ir plan
   unfold codeFor compileFor codeForFast
   split
-  · exact (Arm64TargetCompile.targetBytes_eq _ _ _).symm
+  · exact (Arm64TargetCompile.targetBytes_eq _ _).symm
   · split
     · unfold X64Safe.compileIn; exact compileX64_code _ _
     · rfl
@@ -62,7 +62,7 @@ def imageFor (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : Op
   let bounds := FastFrontend.buildBlockBoundsCfg ir
   let plan := buildMachPlanWithWorkers workers ir { bounds with rpoOrder := order }
   if arch == 2 then return FastFinalize.compileX64BytesFast ir plan
-  if arch == 1 then return Arm64TargetCompile.targetBytes order ir plan
+  if arch == 1 then return Arm64TargetCompile.targetBytes ir plan
   return ByteArray.empty
 
 /-- **What a host gets is the image the target theorems speak of**, for every number of threads. -/

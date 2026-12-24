@@ -168,6 +168,23 @@ theorem key_slot (wf : TargetIrWf ir) {q : Nat} (hq : q < ir.numSlots) {id : UIn
     exact ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl, e3, e1, hne, (Option.some.inj h).symm⟩
   | _ => cases hk
 
+/-- **A slice without checks compares no keys**: the planner tries the first slot, and cuts in front of any other. -/
+theorem plain_no_key (wf : TargetIrWf ir) {sl : MachSlice} (head : ∀ id, pubkeySliceRaw? ir sl.startPc.toNat id (rawLoAt ir sl.startPc.toNat) = none) {q : Nat} (hq : q < ir.numSlots) (h1 : Strides ir sl.startPc.toNat q)
+    (inner : sl.startPc.toNat < q → NoKey ir q) : (ir.getSlot q).isKey = false := by
+  refine Bool.eq_false_iff.mpr fun hk => ?_
+  have T := wf.tails q hq
+  generalize hop : ir.getSlot q = op at hk T
+  cases op with
+  | macroOp k sp ct ca wa wb r2 r3 a0 a1 =>
+    cases k <;> first | (cases hk; done) | skip
+    by_cases e : q = sl.startPc.toNat
+    · subst e
+      obtain ⟨-, a, b, _, _, _, _, _, _, _, _, _, e1, -, e3, -⟩ := T
+      have := head 0
+      rw [pubkey_guards (id := 0) hop e3 e1] at this; cases this
+    · exact (inner (by have := h1.le; omega)).slot hop
+  | _ => cases hk
+
 /-- **The checks of a slice**: encodable, through different window registers. -/
 theorem guards_ok (wf : TargetIrWf ir) {b : MachBlock} {sl : MachSlice} (S : SliceWf ir b sl) :
     (∀ g ∈ guardsOfKind sl.kind, GuardOk g) ∧ (guardsOfKind sl.kind).Pairwise fun x y => x.ws ≠ y.ws := by

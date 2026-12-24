@@ -69,10 +69,11 @@ theorem _root_.Trjitt.Backend.Arm64ProgramSim.Covered.text (C : Covered ir plan)
 
 theorem _root_.Trjitt.Backend.Arm64ProgramSim.Headed.mono {O' : ExitCode → VmState → ArmState × X64HostOracle.HostSide → Prop} {isl : Arm64Island} {i : Nat} {t : Arm64Driver.HotSt} {k : Nat} {st : PackedIrState} {m : ArmState × X64HostOracle.HostSide}
     (h : Headed O' ir plan H base sp ra fb isl i t k st m) (hO : ∀ {code vm t}, O' code vm t → O code vm t) : Headed O ir plan H base sp ra fb isl i t k st m := by
-  obtain ⟨n, u, run, h | h | ⟨code, vm, hd, n', v, h1, h2, h3⟩⟩ := h
+  obtain ⟨n, u, run, h | h | h | ⟨code, vm, hd, n', v, h1, h2, h3⟩⟩ := h
   · exact ⟨n, u, run, .inl h⟩
   · exact ⟨n, u, run, .inr (.inl h)⟩
-  · exact ⟨n, u, run, .inr (.inr ⟨code, vm, hd, n', v, h1, h2, hO h3⟩)⟩
+  · exact ⟨n, u, run, .inr (.inr (.inl h))⟩
+  · exact ⟨n, u, run, .inr (.inr (.inr ⟨code, vm, hd, n', v, h1, h2, hO h3⟩))⟩
 
 /-- **A covered program gets all it asks of the cold paths.** -/
 theorem cold_served (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) : ColdTo O ir plan H base sp ra fb (InText ir plan env base sp ra fb) :=

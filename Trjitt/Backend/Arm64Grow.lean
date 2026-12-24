@@ -165,6 +165,9 @@ instance (pc : Nat) (t : UInt32) : Grew a (emitEmptyToBuf b pc t) := by unfold e
 instance (op : IrOpView) (pc : Nat) (t inv last : UInt32) : Grew a (emitLastToBuf b op pc t inv last) := by unfold emitLastToBuf; split <;> infer_instance
 instance (c : Nat) : Grew a (emitRefundToBuf b c) := by unfold emitRefundToBuf; grow
 instance (i t : UInt32) : Grew a (emitArm64CompactDeoptStub b i t) := by unfold emitArm64CompactDeoptStub; grow
+instance (d r : BitVec 5) (o : UInt64) (t : UInt32) (m : Nat) : Grew a (emitKeyLoadToBuf b d r o t m) := by unfold emitKeyLoadToBuf; grow
+instance (x y : BitVec 5) (oa ob : UInt64) (ne : Bool) (pc : Nat) (t n l o v : UInt32) : Grew a (emitKeyColdToBuf b x y oa ob ne pc t n l o v) := by unfold emitKeyColdToBuf; grow
+instance (ir : PackedIrProg) (e : EmitEnv) (pc : Nat) : Grew a (emitKeyToBuf b ir e pc) := by unfold emitKeyToBuf; split <;> infer_instance
 instance (ir : PackedIrProg) (e : EmitEnv) (pc : Nat) (op : IrOpView) : Grew a (emitMeteredToBuf b ir e pc op) := by
   unfold emitMeteredToBuf
   cases op

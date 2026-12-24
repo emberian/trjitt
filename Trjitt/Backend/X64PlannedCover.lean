@@ -616,19 +616,7 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
     change Strides ir sl.startPc.toNat q at h1; change q < sl.endPc.toNat at h2
     obtain ⟨o1, o2⟩ := ops q h1 h2
     have hq : q < ir.numSlots := by omega
-    have hkey : (ir.getSlot q).isKey = false := Bool.eq_false_iff.mpr fun hk' => by
-      have T := wf.tails q hq
-      generalize hop : ir.getSlot q = op at hk' T
-      cases op with
-      | macroOp k' sp ct ca wa wb r2 r3 a0 a1 =>
-        cases k' <;> first | (cases hk'; done) | skip
-        by_cases e : q = sl.startPc.toNat
-        · subst e
-          obtain ⟨-, a, b, _, _, _, _, _, _, _, _, _, e1, -, e3, -⟩ := T
-          have := head 0
-          rw [pubkey_guards (id := 0) hop e3 e1] at this; cases this
-        · exact (o2 (by have := h1.le; omega)).slot hop
-      | _ => cases hk'
+    have hkey : (ir.getSlot q).isKey = false := PlannedIr.plain_no_key wf head hq h1 o2
     have R : ∃ D' : List Cert, SlotRule (Kept ir) (ir.getSlot q) (hintAt ir (buildMachPlan ir cfg) q).frame (certsAt ir (buildMachPlan ir cfg) q) D' ∧ ∀ c ∈ certsAt ir (buildMachPlan ir cfg) (q + (ir.getSlot q).slotStride), c ∈ D' := by
       cases ha : X64Xmm.apart ir (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) with
       | true =>
@@ -888,19 +876,7 @@ theorem block_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
           rw [hpl] at h; cases h
         | plain hk head ops =>
           obtain ⟨o1, o2⟩ := ops q h4 h5
-          refine ⟨no_access wf hq o1, Bool.eq_false_iff.mpr fun hk' => ?_⟩
-          have T := wf.tails q hq
-          generalize hop : ir.getSlot q = op at hk' T
-          cases op with
-          | macroOp k' sp ct ca wa wb r2 r3 a0 a1 =>
-            cases k' <;> first | (cases hk'; done) | skip
-            by_cases e : q = sl.startPc.toNat
-            · subst e
-              obtain ⟨-, a, b, _, _, _, _, _, _, _, _, _, e1, -, e3, -⟩ := T
-              have := head 0
-              rw [pubkey_guards (id := 0) hop e3 e1] at this; cases this
-            · exact (o2 (by have := h4.le; omega)).slot hop
-          | _ => cases hk'
+          exact ⟨no_access wf hq o1, PlannedIr.plain_no_key wf head hq h4 o2⟩
       cases ha : X64Xmm.apart ir (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) with
       | true =>
         obtain ⟨o1, o2⟩ := V.out ha

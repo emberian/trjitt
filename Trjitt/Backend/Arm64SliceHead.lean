@@ -26,7 +26,7 @@ open Trjitt.Backend.X64HostOracle (HostLayout HostSide)
 open Trjitt.Backend.X64ColdSim (Sits Issued.streamed regOf regOf_num runToks ColdTok)
 open Trjitt.Backend.X64ColdBroke (coldTakes takes_any)
 open Trjitt.Backend.X64ColdSlice (RunOver run_of_success run_toks run_sum over_of_run Over Whole)
-open Trjitt.Backend.X64BlockRun (GPath)
+open Trjitt.Backend.X64BlockRun (GPath Took)
 open Trjitt.Backend.Reach (Strides)
 open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx xCu xWin0 xWin1 xCallDepth xFrameTop sbpfGpr)
 
@@ -36,9 +36,11 @@ set_option autoImplicit false
 section
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {H : HostCallContract ir.version env sys}
 
-/-- What stands behind a check neither ends its block nor compares two keys. -/
-theorem held_inner {gs : List WindowGuardPlan} {q stop : Nat} (h : HeldOk ir gs q stop (ir.getSlot q)) : (ir.getSlot q).isKey = false ∧ leavesBlock (ir.getSlot q) = false := by
-  rcases h.slot with h | h
+/-- What stands behind a check does not end its block, or it compares two keys. -/
+theorem held_inner {gs : List WindowGuardPlan} {q stop : Nat} (h : HeldOk ir gs q stop (ir.getSlot q)) :
+    ((ir.getSlot q).isKey = false ∧ leavesBlock (ir.getSlot q) = false) ∨ ∃ gs, KeyIn ir gs q := by
+  refine h.slot.imp (fun h => ?_) fun h => ⟨_, h⟩
+  rcases h with h | h
   · refine ⟨heldSlot_not_key h, ?_⟩
     have ht := (heldSlot_meta h).2
     generalize ir.getSlot q = op at h ht
@@ -53,13 +55,14 @@ theorem held_inner {gs : List WindowGuardPlan} {q stop : Nat} (h : HeldOk ir gs 
     · rename_i e; rw [e]; rfl
     · cases h
 
-/-- **The cold replay of a slice**, from its stub to the word behind the slice or to the guest's halt. -/
+/-- **The cold replay of a slice**, from its stub to the word behind the slice, to the block a comparison of two keys sends the guest to, or to the guest's halt. -/
 theorem replay_slice (X : Setting ir plan H base fb) {i k out : Nat} {isl : UInt32} (hi : i < plan.blocks.size) (hk : k < plan.blocks[i]!.slices.size) (hc : checks ir plan i k ≠ []) {st : PackedIrState} {g : HostSide}
     {s : ArmState} (Gu : Guest ir sys st g) (hpc : st.vm.pc = startAt ir plan i k) (fund : (left ir plan i (startAt ir plan i k) : Int) ≤ st.vm.cu.toInt) {x : QueuedDeoptSlice} (hx : DeoptAt ir plan isl x)
     (x1 : x.slice = sliceAt ir plan i k) (x2 : x.blockMaxCu = plan.blocks[i]!.blockMaxCu.toNat) (hr : wordOf (fin ir plan).2 x.resumeTarget = out)
     (L : Live ir plan env base sp ra fb st (left ir plan i (startAt ir plan i k)) (wordOf (fin ir plan).2 x.targetId) s) :
     OGo H g s (fun u => (∃ c st1, GPath ir sys c st st1 ∧ Guest ir sys st1 g ∧ st1.vm.pc = stopAt ir plan i k ∧ (left ir plan i (stopAt ir plan i k) : Int) ≤ st1.vm.cu.toInt ∧
-        Live ir plan env base sp ra fb st1 (left ir plan i (stopAt ir plan i k)) out u) ∨ ∃ code vm, Fated ir sys code vm st ∧ Failed env sp ra code vm u) := by
+        Live ir plan env base sp ra fb st1 (left ir plan i (stopAt ir plan i k)) out u) ∨
+        (∃ c st1 c' st2, GPath ir sys c st st1 ∧ Took ir sys c' st1 st2 ∧ Guest ir sys st2 g ∧ Arrived ir plan env base sp ra fb st2 u) ∨ ∃ code vm, Fated ir sys code vm st ∧ Failed env sp ra code vm u) := by
   have S := X.cov.shape hi hk
   have hbd := X.cov.bounds hi
   have hM := plan.blocks[i]!.blockMaxCu.toNat_lt
@@ -82,7 +85,7 @@ theorem replay_slice (X : Setting ir plan H base fb) {i k out : Nat} {isl : UInt
   have Ok : ChainOk ⟨cs.buf, cs.pool, cs.deopt, cs.deoptN⟩ := ⟨Gd.wf, Gd.al, Gd.replays, by have := Gd.room; dsimp only; omega, Gd.dict⟩
   have hqz : cs.buf.bytes.size = 4 * wordOf (fin ir plan).2 x.targetId := word_of_offset Gd.al o1 (Nat.le_trans ch.buf.le In.code.bytesPrefix.1) F.code
   have hw : wordOf (fin ir plan).2 x.targetId = chainWord ⟨cs.buf, cs.pool, cs.deopt, cs.deoptN⟩ := by show _ = cs.buf.bytes.size / 4; omega
-  have go := replay_chain (sys := sys) X (M := left ir plan i (stopAt ir plan i k)) (by omega) _ (by omega) Ok In Gu hpc S.run (fun q a b => held_inner (held q a b)) hN fund (by unfold left; omega) (hw ▸ L)
+  have go := replay_chain (sys := sys) X (M := left ir plan i (stopAt ir plan i k)) (by omega) (X.cov.leads hi) (by have := S.le; omega) _ (by omega) Ok In Gu hpc S.run S.lead (fun q a b => held_inner (held q a b)) hN fund (by unfold left; omega) (hw ▸ L)
   rw [← hr]
   exact go
 
@@ -223,9 +226,10 @@ theorem headed (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t 
     have hd := (B.deopts _ (sd { targetId := ((sliceIn ir plan isl.islandId i t k).offs.push 0).size.toUInt32, slice := sliceAt ir plan i k, resumeTarget := (sliceIn ir plan isl.islandId i t k).offs.size.toUInt32, blockMaxCu := plan.blocks[i]!.blockMaxCu.toNat } (by
       unfold sliceOut; rw [show (sliceSlots ir plan isl.islandId i k (sliceIn ir plan isl.islandId i t k)).deopts = _ from qd, e0, (guards_kept _ _ _).2.2]
       exact Array.mem_toList_iff.mpr Array.mem_push_self))).1
-    obtain ⟨n', u, r1, ⟨c, st1, p, G1, q1, q2, L1⟩ | ⟨code, vm, hf, ho⟩⟩ := replay_slice (H := H) X A.lt A.idx hc G A.pc A.fund hd rfl rfl back L0
+    obtain ⟨n', u, r1, ⟨c, st1, p, G1, q1, q2, L1⟩ | ⟨c, st1, c', st2, p, took, G1, h1⟩ | ⟨code, vm, hf, ho⟩⟩ := replay_slice (H := H) X A.lt A.idx hc G A.pc A.fund hd rfl rfl back L0
     · exact ⟨_, u, r0.trans r1, .inr (.inl ⟨c, st1, p, G1, q1, q2, L1⟩)⟩
-    · refine ⟨0, m.1, .zero _, .inr (.inr ⟨code, vm, hf, n + n', (u, m.2), ?_, r0.trans r1, ho⟩)⟩
+    · exact ⟨_, u, r0.trans r1, .inr (.inr (.inl ⟨c, st1, c', st2, p, took, G1, h1⟩))⟩
+    · refine ⟨0, m.1, .zero _, .inr (.inr (.inr ⟨code, vm, hf, n + n', (u, m.2), ?_, r0.trans r1, ho⟩))⟩
       rcases Nat.eq_zero_or_pos (n + n') with h0 | h0
       · have h := r0.trans r1
         rw [h0] at h

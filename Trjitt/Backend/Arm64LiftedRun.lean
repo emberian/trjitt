@@ -47,7 +47,7 @@ theorem lifted_covered {ver : Version} {text : ByteArray} {entry : Nat} {prog : 
     (hfits : arm64FitsB (liftVerifiedProgramWithRaw prog text) = true) : Covered (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) := by
   have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   simp only [arm64FitsB, Bool.and_eq_true, Bool.not_eq_true'] at hfits
-  exact covered_of_laid wf (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt).laid hfits.1 (plain_keyless (lifted_plain verified)) hfits.2
+  exact covered_of_laid wf (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt).laid hfits.1 hfits.2
 
 /-- **Every verified program without the optimizer**, for register-only syscalls. -/
 theorem lifted_universal_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}

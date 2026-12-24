@@ -53,11 +53,12 @@ theorem native_arm64 {o : OptPreset} {b : ByteArray} (h : nativeOf o 1 prog text
   dsimp only at h
   change (if (1 : UInt32) = 1 then (if (codeFor 1 #[] (irOf o prog text) (planOf (irOf o prog text))).size ≠ 0 then Except.ok (codeFor 1 #[] (irOf o prog text) (planOf (irOf o prog text))) else _) else _) = _ at h
   generalize irOf o prog text = ir at h ⊢
+  have e : codeFor 1 #[] ir (planOf ir) = (Arm64TargetCompile.compileArm64Target #[] ir (planOf ir)).code := by unfold codeFor compileFor; rw [ite_eq_left (by decide)]
   rw [ite_eq_left rfl] at h
   split at h
   · rename_i hc
     cases h
-    exact ⟨rfl, hc⟩
+    exact ⟨e, by rw [← e]; exact hc⟩
   · cases h
 
 /-- What `lowerTapes` gives is checked, and its paths are the tapes. -/

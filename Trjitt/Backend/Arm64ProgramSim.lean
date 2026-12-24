@@ -1,6 +1,6 @@
 import Trjitt.Backend.Arm64Overrun
 import Trjitt.Backend.Arm64SharedEdge
-import Trjitt.Backend.Arm64PairMacro
+import Trjitt.Backend.Arm64KeyHot
 import Trjitt.Backend.X64ProgramSim
 import Trjitt.Backend.X64ReturnSites
 import Trjitt.Backend.X64FrameSafe
@@ -83,12 +83,19 @@ def Onward (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb 
   (st.vm.pc = plan.blocks[i]!.endPc.toNat ∧ Live ir plan env base sp ra fb st 0 (wordOf (fin ir plan).2 (pcToBlk ir plan plan.blocks[i]!.endPc.toNat)) s) ∨
     ∃ isl t si u, Front ir plan env base sp ra fb isl i t si u st s
 
+/-- **At a slot control goes to**, with no debit outstanding: a block starts there, or the program ends. -/
+structure Arrived (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState) : Prop where
+  place : st.vm.pc = ir.numSlots ∨ st.vm.pc < ir.numSlots ∧ hotLeader ir st.vm.pc
+  live  : Live ir plan env base sp ra fb st 0 (wordOf (fin ir plan).2 (pcToBlk ir plan st.vm.pc)) s
+
 /-- **What an underfunded entry into block `i` does**: the guest halts somewhere in the block, out of compute
-    or at a trap in front of that, and the host reports the same halt to the C caller. Or a cheap outcome of a macro leaves the guest enough to go on. -/
+    or at a trap in front of that, and the host reports the same halt to the C caller. Or a cheap outcome of a macro leaves the guest enough to go on, at the end of the block, at its last slot, or over
+    a comparison of two keys that the cold path made itself. -/
 def BrokeTo (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop :=
   ∀ (st : PackedIrState) (m : ArmState × HostSide), Guest ir sys st m.2 → AtBlock ir plan env base sp ra fb i st m.1 → st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat →
     (∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t) ∨
-    ∃ c st1 k s1, GPath ir sys c st st1 ∧ Guest ir sys st1 m.2 ∧ StepN (oracleMachine H) k m (s1, m.2) ∧ Onward ir plan env base sp ra fb i st1 s1
+    (∃ c st1 k s1, GPath ir sys c st st1 ∧ Guest ir sys st1 m.2 ∧ StepN (oracleMachine H) k m (s1, m.2) ∧ Onward ir plan env base sp ra fb i st1 s1) ∨
+    ∃ c st1 c' st2 k s2, GPath ir sys c st st1 ∧ Took ir sys c' st1 st2 ∧ Guest ir sys st2 m.2 ∧ StepN (oracleMachine H) k m (s2, m.2) ∧ Arrived ir plan env base sp ra fb st2 s2
 
 abbrev Broke (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop := BrokeTo (Seen (Observed env.ctx sp ra)) ir plan H base sp ra fb i
 
@@ -116,13 +123,14 @@ structure AtSlice (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp
   fund  : (left ir plan i (startAt ir plan i k) : Int) ≤ st.vm.cu.toInt
 
 /-- **What the host does with the checks of slice `k`**, without a step of the guest: it stands behind them with the windows held. Or it has replayed the slice and stands
-    behind it, where the guest will arrive. Or the replay met the guest's halt and reports it. -/
+    behind it, where the guest will arrive, or, after a comparison of two keys, at the block the guest goes to. Or the replay met the guest's halt and reports it. -/
 def Headed (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (k : Nat)
     (st : PackedIrState) (m : ArmState × HostSide) : Prop :=
   ∃ n u, StepN (oracleMachine H) n m (u, m.2) ∧
     ((Live ir plan env base sp ra fb st (left ir plan i (startAt ir plan i k)) (word (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k))) u ∧ Held ir.version env (checks ir plan i k) st u) ∨
      (∃ c st1, GPath ir sys c st st1 ∧ Guest ir sys st1 m.2 ∧ st1.vm.pc = stopAt ir plan i k ∧ (left ir plan i (stopAt ir plan i k) : Int) ≤ st1.vm.cu.toInt ∧
         Live ir plan env base sp ra fb st1 (left ir plan i (stopAt ir plan i k)) (word (sliceIn ir plan isl.islandId i t (k + 1))) u) ∨
+     (∃ c st1 c' st2, GPath ir sys c st st1 ∧ Took ir sys c' st1 st2 ∧ Guest ir sys st2 m.2 ∧ Arrived ir plan env base sp ra fb st2 u) ∨
      ∃ code vm, Fated ir sys code vm st ∧ ∃ n' v, 1 ≤ n' ∧ StepN (oracleMachine H) n' (u, m.2) v ∧ O code vm v)
 
 /-- **What the cold stepper owes a program**: its underfunded blocks and, with `W` for the host in front of a word of the text, the way
@@ -461,7 +469,7 @@ theorem enter_slice (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
     · refine ⟨0, m, .zero _, front ?_ (by rw [hc]; exact fun _ h => absurd h List.not_mem_nil)⟩
       have ew : word (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)) = word (sliceIn ir plan isl.islandId i t k) := by unfold word; rw [head_plain _ hc]
       rw [ew]; exact A.live
-    obtain ⟨n, u, run, ⟨L, Hd⟩ | ⟨c, st1, p, G1, q1, q2, L1⟩ | ⟨code, vm, hd, n', v, h1, h2, h3⟩⟩ := hcold.head G A hc
+    obtain ⟨n, u, run, ⟨L, Hd⟩ | ⟨c, st1, p, G1, q1, q2, L1⟩ | ⟨c, st1, c', st2, p, took, G1, h1⟩ | ⟨code, vm, hd, n', v, h1, h2, h3⟩⟩ := hcold.head G A hc
     · exact ⟨n, _, run, front L Hd⟩
     · have next : k + 1 < plan.blocks[i]!.slices.size → ∀ (st : PackedIrState) (m : ArmState × HostSide), Guest ir sys st m.2 → AtSlice ir plan env base sp ra fb isl i t (k + 1) st m.1 →
           ∃ n m', StepN (oracleMachine H) n m m' ∧ Ready O ir plan H base sp ra fb W st m' := by
@@ -474,6 +482,10 @@ theorem enter_slice (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
       cases p with
       | refl => exact absurd (A.pc.symm.trans q1) (Nat.ne_of_lt S.lt)
       | step t p => exact ⟨_, _, t, R.behind p⟩
+    · have R := (arrive (W := W) X hO (m := (u, m.2)) (fun _ => G1.reach) h1.place h1.live).rel G1
+      cases p with
+      | refl => exact ⟨n, _, run, .inr (.inl ⟨_, _, took, R⟩)⟩
+      | step t p => exact ⟨n, _, run, .inr (.inl ⟨_, _, t, R.behind (p.trans (.step took (.refl _)))⟩)⟩
     · exact ⟨n, _, run, .inr (.inr ⟨code, vm, hd, n', v, h1, h2, h3⟩)⟩
 
 /-- **Behind a slot**: in front of the next one, or on to the next slice or block. -/
@@ -613,6 +625,20 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   have hns : ∀ h, ir.getSlot u.pc ≠ .callSyscall h := fun h e => hsc ⟨h, e⟩
   have G' : ∀ {c : Nat} {st' : PackedIrState}, ExtMemLayoutEq st.vm.mem st'.vm.mem → Took ir sys c st st' → Guest ir sys st' m.2 :=
     fun lay took => G.step hcu (A.num X) A.live.cold (by rw [A.pc]; exact hns) lay took
+  by_cases hky : KeyIn ir (checks ir plan i si) u.pc
+  · obtain ⟨c, st', k, t', taken, took, run, emem, place, fall, live⟩ := A.key X m.2 G.cacheless F.held hky
+    have hop : (ir.getSlot u.pc).isBlockTerminator = true ∧ opSlotStride (ir.getSlot u.pc) = (ir.getSlot u.pc).slotSpan ∧ (ir.getSlot u.pc).slotStride = (ir.getSlot u.pc).slotSpan := by
+      obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, h, -⟩ := hky
+      rw [h]; exact ⟨rfl, rfl, rfl⟩
+    obtain ⟨hend, hn⟩ := A.last X hop.1
+    have G1 := G' (lay_of_eq emem) took
+    rw [hn] at live
+    cases taken with
+    | true => exact .inl ⟨_, _, _, _, took, run, (arrive X hO (m := (t', m.2)) (fun _ => G1.reach) place live).rel G1⟩
+    | false =>
+      rw [ite_eq_right (by decide), ← A.behind_eq X hop.2 hop.1] at live
+      obtain ⟨k', m', r2, S'⟩ := last_moves (W := W) X hO (m := (t', m.2)) A.blk.lt (fun _ => G1.reach) ((fall rfl).trans (by rw [← hop.2.2]; exact hend)) live
+      exact .inl ⟨_, _, _, (m', m.2), took, run.trans r2, S'.rel G1⟩
   by_cases hpr : checks ir plan i si ≠ [] ∧ pairHeld ir (checks ir plan i si) u.pc = true
   · obtain ⟨st', t', k, took, run, lay, pc, cu, live, keep⟩ := A.pair X G.cacheless F.held hpr.2
     obtain ⟨-, p2, p3, p4, -⟩ := pairHeld_meta hpr.2
@@ -631,7 +657,7 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     · exact A.step X m.2 (fit.plain hc _ str F.inS) hns (fun r h => by
         have h' : ir.getSlot st.vm.pc = .callReg r := by rw [A.pc]; exact h
         exact ⟨(X.cov.callx (A.num X) h').1, Reach.runs_callReg X.sysWf.pcWf G.reach (A.num X) h' _⟩) (G.framePos X)
-    · exact A.held X m.2 G.valid F.held ((fit.held hc _ str F.inS).slot.resolve_right fun h => hpr ⟨hc, h⟩) (G.framePos X)
+    · exact A.held X m.2 G.valid F.held (((fit.held hc _ str F.inS).slot.resolve_right hky).resolve_right fun h => hpr ⟨hc, h⟩) (G.framePos X)
   cases R with
   | on hc took run lay pc cu live win =>
     rename_i c k st' t'
@@ -648,7 +674,7 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       by_cases hc : checks ir plan i si = []
       · rw [hc]; exact fun _ h => absurd h List.not_mem_nil
       · have Hk := fit.held hc _ str F.inS
-        exact win _ (Hk.slot.resolve_right fun h => hpr ⟨hc, h⟩) F.held (hlt.elim (fun hlt => Hk.base (by rw [hm.2.1, ← e3]; exact hlt)) (fun h => kept h _ str.le F.inS)))
+        exact win _ ((Hk.slot.resolve_right hky).resolve_right fun h => hpr ⟨hc, h⟩) F.held (hlt.elim (fun hlt => Hk.base (by rw [hm.2.1, ← e3]; exact hlt)) (fun h => kept h _ str.le F.inS)))
     exact .inl ⟨_, _, _, m', took, run.trans r2, rel⟩
   | jump hc took run lay ends lands inside live =>
     rw [A.pc] at hc ends lands
@@ -769,8 +795,13 @@ theorem Ready.moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
 theorem block_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {i : Nat} {st : PackedIrState}
     {m : ArmState × HostSide} (G : Guest ir sys st m.2) (A : AtBlock ir plan env base sp ra fb i st m.1) : Moves O ir plan H base sp ra fb W st m := by
   by_cases hu : st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat
-  · rcases hcold.broke i A.lt st m G A hu with ⟨_, vm, hd, k, t, hk, run, ho⟩ | ⟨c, st1, k, s1, p, G1, run, h⟩
+  · rcases hcold.broke i A.lt st m G A hu with ⟨_, vm, hd, k, t, hk, run, ho⟩ | h
     · exact broke_moves hd hk run ho
+    rcases h.symm with ⟨c, st1, c', st2, k, s2, p, took, G2, run, h⟩ | ⟨c, st1, k, s1, p, G1, run, h⟩
+    · have R := (arrive (W := W) X hO (m := (s2, m.2)) (fun _ => G2.reach) h.place h.live).rel G2
+      cases p with
+      | refl => exact .inl ⟨_, _, k, (s2, m.2), took, run, R⟩
+      | step took1 p => exact .inl ⟨_, _, k, (s2, m.2), took1, run, .behind (p.trans (.step took (.refl _))) R⟩
     have B := X.cov.leads A.lt
     cases p with
     | refl =>

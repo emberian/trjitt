@@ -95,28 +95,8 @@ end
 
 /-! ## The chain of a block -/
 
-/-- The header's debit goes back. -/
-def giveBackL (cost : Nat) : List L := .mv 13#5 (UInt64.ofNat cost) :: ws [addR 12#5 12#5 13#5]
-
-theorem refund_code (b : CodeBuf) (cost : Nat) : emitRefundToBuf b cost = codeOf (giveBackL cost) b := rfl
-
 section
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {H : HostCallContract ir.version env sys}
-
-theorem refund_step {st : PackedIrState} {N i n : Nat} {T : UInt32 → Nat} {s : ArmState} (L : Live ir plan env base sp ra fb st N i s) (hN : N < 2 ^ 32) (C : LAt base (image ir plan) T n i (giveBackL N)) :
-    Go s (Live ir plan env base sp ra fb st 0 (i + len (giveBackL N))) := by
-  obtain ⟨c1, c2⟩ := C
-  refine Go.trans ((On.start L.rel.1 L.at').mov (by decide) c1) fun u hu => ?_
-  refine (hu.run _ c2 ⟨trivial, trivial⟩).mono fun u2 h2 => ?_
-  have s1 : Same [12#5, 13#5] (here s).G h2.sy.G := by same
-  have o : ∀ rn, rn ∉ ([12#5, 13#5] : List (BitVec 5)) → r (.GPR rn) u2 = r (.GPR rn) s := fun rn h => (h2.gpr rn).trans (s1 rn h)
-  have key : ∀ k : Fin 11, sbpfGpr k.val ∉ ([12#5, 13#5] : List (BitVec 5)) := by decide
-  have low : ∀ rn, rn ∉ slotRegs → rn ∉ ([12#5, 13#5] : List (BitVec 5)) := fun rn h e => h (by
-    simp only [List.mem_cons, List.mem_nil_iff, or_false] at e
-    rcases e with rfl | rfl <;> decide)
-  refine L.moved (On.at' (h2.cast (by simp only [giveBackL, ws_len, len, Arm64Cold.L.len, List.length_cons, List.length_nil]; omega))) h2.mem (fun rn a _ _ => o rn (low rn a)) ⟨h2.err, (h2.gpr _).trans ?_, fun k => (o _ (key k)).trans (L.rel.2.2 k)⟩ rfl rfl rfl rfl L.cold
-  show (here s).G 12#5 + (UInt64.ofNat N).toBitVec = _
-  rw [show (here s).G 12#5 = _ from L.rel.2.1, show (UInt64.ofNat N).toBitVec = BitVec.ofNat 64 N from rfl, BitVec.sub_add_cancel, BitVec.sub_zero]
 
 /-- What the descriptor of a block writes when the stepper does not serve all of it. -/
 theorem ooc_chained {isl : UInt32} {t : ColdSt} {x : UInt32 × ColdOocBlockDesc} (h1 : ¬ x.2.blockMaxCu.toNat ≤ 1) (h2 : isPureSingleSlotBlock ir x.2.startPc.toNat x.2.endPc.toNat = false)
@@ -173,7 +153,7 @@ theorem chain_block (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
   have C0 := placed_plain (base := base) R F.ids (is := giveBackL plan.blocks[i]!.blockMaxCu.toNat) rfl G.wf hqz (by rw [← refund_code]; exact x0)
   have go : OGo H m.2 s' (OocEnds ir plan env sys base sp ra fb plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat (lastAt plan i).toUInt32 m.2 st) := by
     refine OGo.trans (refund_step L plan.blocks[i]!.blockMaxCu.toNat_lt C0).lift fun u L0 => ?_
-    refine ooc_chain X hbd.2 _ (by omega) Ok0 In Gu hpc (X.cov.strides hi) (fun q a b => X.cov.no_key hi a b) ?_
+    refine ooc_chain X hbd.2 (X.cov.leads hi) _ (by omega) Ok0 In Gu hpc (X.cov.strides hi) (.refl _) (fun q a b => X.cov.keyIn hi a b) ?_
     have : oocWord ir plan t + len (giveBackL plan.blocks[i]!.blockMaxCu.toNat) = chainWord ⟨emitRefundToBuf cs.buf plan.blocks[i]!.blockMaxCu.toNat, pool, cs.step, cs.stepN⟩ := by
       have e : (codeOf (giveBackL plan.blocks[i]!.blockMaxCu.toNat) cs.buf).bytes.size = cs.buf.bytes.size + 4 * len (giveBackL plan.blocks[i]!.blockMaxCu.toNat) := emitL_size 0 _ (cs.buf, #[])
       show _ = (emitRefundToBuf cs.buf plan.blocks[i]!.blockMaxCu.toNat).bytes.size / 4
@@ -181,16 +161,20 @@ theorem chain_block (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
     rw [← this]; exact L0
   obtain ⟨k2, u, r2, h⟩ := go
   have r0 := (stepN_oracle H m.2 run).trans r2
-  rcases h with ⟨c, st1, p, G1, ⟨e, L1⟩ | ⟨str, lt, lv, ne, fund, L1⟩⟩ | ⟨code, vm, hd, ho⟩
-  · exact .inr ⟨c, st1, _, u, p, G1, r0, .inl ⟨e, L1⟩⟩
+  rcases h with ⟨c, st1, p, G1, ⟨e, L1⟩ | ⟨str, lt, lv, ne, fund, L1⟩⟩ | ⟨c, st1, c', st2, p, took, G2, h⟩ | ⟨code, vm, hd, ho⟩
+  · exact .inr (.inl ⟨c, st1, _, u, p, G1, r0, .inl ⟨e, L1⟩⟩)
   · have B := Arm64ProgramSim.Fits.pick X.cov.fits hi
     generalize hq : pickAt ir plan i = q at B
     obtain ⟨isl', t'⟩ := q
+    have nk : (ir.getSlot st1.vm.pc).isKey = false := by
+      generalize ir.getSlot st1.vm.pc = op at lv
+      cases op <;> first | rfl | (cases lv; done)
     have ht : (ir.getSlot st1.vm.pc).isBlockTerminator = true := by
       generalize ir.getSlot st1.vm.pc = op at lv ne
       cases op <;> first | rfl | (cases lv; done) | exact absurd rfl ne
-    obtain ⟨si, v, Fr⟩ := last_front X hi B hq.symm str lt ht fund L1
-    exact .inr ⟨c, st1, _, u, p, G1, r0, .inr ⟨isl', t', si, v, Fr⟩⟩
+    obtain ⟨si, v, Fr⟩ := last_front X hi B hq.symm str lt ht nk fund L1
+    exact .inr (.inl ⟨c, st1, _, u, p, G1, r0, .inr ⟨isl', t', si, v, Fr⟩⟩)
+  · exact .inr (.inr ⟨c, st1, c', st2, _, u, p, took, G2, r0, h⟩)
   · refine .inl ⟨code, vm, hd, k + k2, (u, m.2), ?_, r0, ho⟩
     rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
     · rw [h0] at r0
@@ -216,7 +200,9 @@ theorem failed_block (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.bl
   | false =>
     by_cases h : X64ColdMacro.replays ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = true ∧ coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true
     · refine cold_block_ooc X hi h1' h2 (X64ColdMacro.replays_sound wf.toPackedIrWf wf.operands hbd.2 (X.cov.strides hi) (fun q a b => ?_) h.1) h.1 h.2
-      have hk := X.cov.no_key hi a b
+      cases hk : (ir.getSlot q).isKey with
+      | true => exact .inr (.inr (X64MacroTotal.key_seen wf (by omega) hk))
+      | false =>
       cases ht : X64ColdMacro.inTurn (ir.getSlot q) with
       | true => exact .inl ht
       | false =>

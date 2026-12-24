@@ -15,8 +15,6 @@ set_option autoImplicit false
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Backend.Arm64Emit Trjitt.Backend.ColdOp Trjitt.Emit.Arm64Encoder
 open Trjitt.Backend.TargetCfgSim Trjitt.Tactics.FrameSpec
 open Trjitt.Backend.FrameGuest (frameFits)
-open Trjitt.Backend.X64CoverCheck (rangeAll)
-open Trjitt.Backend.X64PlannerCover (planIn)
 
 namespace Trjitt.Backend.Arm64ProgramSim
 
@@ -99,39 +97,14 @@ namespace Trjitt.Backend.Arm64TargetCompile
 
 open Trjitt.Backend.Arm64OpSimAlu Trjitt.Backend.Arm64OpSimMacro Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64OpSimBranch Trjitt.Backend.Arm64OpSimDiv Trjitt.Backend.Arm64Relocation Trjitt.Backend.Arm64OpSimFrame Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64Cold Trjitt.Backend.Arm64CoverCheck
 
-/-- The programs agree in every field. -/
-def sameB (p q : PackedIrProg) : Bool :=
-  decide (p.version = q.version) && decide (p.cfg = q.cfg) && decide (p.entryPc = q.entryPc) && decide (p.numSlots = q.numSlots) &&
-    decide (p.slots = q.slots) && decide (p.leaders.numBits = q.leaders.numBits) && decide (p.leaders.bytes = q.leaders.bytes) && decide (p.rawText = q.rawText)
-
-/-- `ir` is `b`, or what one of the pipelines makes of it. -/
-def madeB (ir b : PackedIrProg) : Bool := sameB ir b || (sameB ir (OptPreset.quick.pass.run b) || sameB ir (OptPreset.full.pass.run b))
-
-/-- **The program `ir` was made from**: its text, verified again and lifted, if `ir` is what a pipeline makes of that. -/
-def recover (ir : PackedIrProg) : Option PackedIrProg :=
-  match verifyProgramWithConfig ir.version ir.rawText ir.entryPc ir.cfg with
-  | .error _ => none
-  | .ok prog => if madeB ir (liftVerifiedProgramWithRaw prog ir.rawText) then some (liftVerifiedProgramWithRaw prog ir.rawText) else none
-
-/-- The program compares no two keys at once (`pubkeyEqBranch`). -/
-def keyFree (ir : PackedIrProg) : Bool := rangeAll ir (fun op => !op.isKey) ir.numSlots 0
-
 /-- No image. The C interface answers it with a status that is not 0. -/
 def refused : CompiledArtifact := { code := ByteArray.empty, entryOffset := 0, pcOffsets := #[] }
 
-/-- The image of `ir`, if its branches reach their targets. -/
-def imageB (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact := if outputB ir plan then compileArm64 ir plan else refused
-
-/-- **The compiler.** Every program is compiled as the optimizer left it. Two things have no proof on this target: a comparison of two keys at once, and a branch the image is too large for. A program with one of
-    them is compiled from its text, without the optimizer. If a branch of that image does not reach either, there is no image: a block can be as long as the text, and then its stubs are too far away.
-    `plan` is laid out already; `order` is for the plan of that other program. -/
-def compileLaid (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
-  if keyFree ir && outputB ir plan then compileArm64 ir plan else
-    match recover ir with
-    | some b => imageB b (planIn order b)
-    | none => refused
+/-- **The compiler**, for a plan that is laid out already. Every program is compiled as the optimizer left it. If a branch does not reach, there is no image: a block can be as long as the text, and then its
+    stubs are too far away. -/
+def compileLaid (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact := if outputB ir plan then compileArm64 ir plan else refused
 
 /-- **The compiler**, with a hint of which blocks to place first. -/
-def compileArm64Target (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact := compileLaid order ir (X64Safe.laid order ir plan)
+def compileArm64Target (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact := compileLaid ir (X64Safe.laid order ir plan)
 
 end Trjitt.Backend.Arm64TargetCompile

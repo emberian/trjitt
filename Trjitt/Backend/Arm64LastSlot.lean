@@ -130,20 +130,24 @@ theorem Covered.sliceOf (C : Covered ir plan) (hi : i < plan.blocks.size) {q : N
     · exact C.sliceOf hi hq n (k + 1) h1 (by omega) (by rw [e]; omega)
     · omega
 
-/-- **A covered block compares no two keys at once.** -/
-theorem Covered.no_key (C : Covered ir plan) (hi : i < plan.blocks.size) {q : Nat} (hs : Strides ir plan.blocks[i]!.startPc.toNat q) (hq : q < plan.blocks[i]!.endPc.toNat) : (ir.getSlot q).isKey = false := by
+/-- **A comparison of two keys in a covered block** is a slice of its own: it stands behind checks of both keys. -/
+theorem Covered.keyIn (C : Covered ir plan) (hi : i < plan.blocks.size) {q : Nat} (hs : Strides ir plan.blocks[i]!.startPc.toNat q) (hq : q < plan.blocks[i]!.endPc.toNat) (key : (ir.getSlot q).isKey = true) :
+    ∃ gs, KeyIn ir gs q := by
   obtain ⟨h0, h1⟩ := C.first hi
   obtain ⟨k, hk, a, b⟩ := C.sliceOf hi hq _ 0 h0 (Nat.le_refl _) (by rw [h1]; exact hs.le)
   have str := (C.shape hi hk).lead.tail hs a
   have F := C.slices i hi k hk
   by_cases hc : checks ir plan i k = []
-  · exact slotOk_not_key (F.plain hc q str b)
-  · exact (F.held hc q str b).slot.elim heldSlot_not_key pairHeld_not_key
+  · rw [slotOk_not_key (F.plain hc q str b)] at key; cases key
+  · rcases (F.held hc q str b).slot with (h | h) | h
+    · rw [heldSlot_not_key h] at key; cases key
+    · rw [pairHeld_not_key h] at key; cases key
+    · exact ⟨_, h⟩
 
 /-- **In front of the last operation** of block `i`, paid for. -/
 theorem last_front (X : Setting ir plan H base fb) (hi : i < plan.blocks.size) (B : BlockAt ir plan isl i t) (hp : (isl, t) = pickAt ir plan i) {st : PackedIrState} {s : ArmState}
     (hs : Strides ir plan.blocks[i]!.startPc.toNat st.vm.pc) (hq : st.vm.pc < plan.blocks[i]!.endPc.toNat) (ht : (ir.getSlot st.vm.pc).isBlockTerminator = true)
-    (fund : ((ir.getSlot st.vm.pc).maxCu : Int) ≤ st.vm.cu.toInt) (L : Live ir plan env base sp ra fb st (ir.getSlot st.vm.pc).maxCu (wordOf (fin ir plan).2 (Arm64Driver.lastAt plan i).toUInt32) s) :
+    (nk : (ir.getSlot st.vm.pc).isKey = false) (fund : ((ir.getSlot st.vm.pc).maxCu : Int) ≤ st.vm.cu.toInt) (L : Live ir plan env base sp ra fb st (ir.getSlot st.vm.pc).maxCu (wordOf (fin ir plan).2 (Arm64Driver.lastAt plan i).toUInt32) s) :
     ∃ si v, Front ir plan env base sp ra fb isl i t si v st s := by
   have hend := (X.cov.leads hi).ends X.cov.heads X.cov.wf.operands hs hq ht
   have h0 := (X.cov.first hi).1
@@ -191,15 +195,16 @@ theorem last_front (X : Setting ir plan H base fb) (hi : i < plan.blocks.size) (
     · exact h
     exfalso
     have hh := ((X.cov.slices i hi si (by omega)).held h _ str (by rw [estop]; exact hq)).slot
-    rcases hh with hh | hh
+    rcases hh with (hh | hh) | ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hh, -⟩
     · rw [(heldSlot_meta hh).2] at ht; cases ht
     · rw [(pairHeld_meta hh).2.2.2.2] at ht; cases ht
+    · rw [hh] at nk; cases nk
   refine ⟨si, v, Iv, inS, ?_, pv.symm, by rw [eleft]; exact fund, by rw [hc]; exact fun _ h => absurd h List.not_mem_nil⟩
   rw [eleft, ← hword]; exact L
 
 end
 
-#trjitt_verify_axioms Covered.no_key
+#trjitt_verify_axioms Covered.keyIn
 #trjitt_verify_axioms last_front
 
 end Trjitt.Backend.Arm64ProgramSim

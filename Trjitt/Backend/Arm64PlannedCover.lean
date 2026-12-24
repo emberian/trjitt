@@ -7,8 +7,7 @@ import Trjitt.Backend.Arm64ImageFits
 /-!
 # Every planned program is covered on ARM64
 
-`slices_of_planned`: what the planner puts into a slice is what the simulation runs, behind window checks or without any. So no block of a program is ever checked (`covered_of_planned`). A comparison of two keys at once is
-excepted.
+`slices_of_planned`: what the planner puts into a slice is what the simulation runs, behind window checks or without any. So no block of a program is ever checked (`covered_of_planned`).
 -/
 
 namespace Trjitt.Backend.Arm64PlannedCover
@@ -100,7 +99,7 @@ theorem guards_same (k : SliceKind) : X64BlockRun.guardsOf k = Arm64Driver.guard
 /-- **What the planner puts behind checks** is what the simulation runs there. -/
 theorem held_ok (wf : TargetIrWf ir) {sl : MachSlice} {k : SliceKind} (T : X64PlannedCover.Held ir sl k) (hn : sl.endPc.toNat ≤ ir.numSlots) {q : Nat} (h1 : Strides ir sl.startPc.toNat q)
     (h2 : q < sl.endPc.toNat) : HeldOk ir (Arm64Driver.guardsOf k) q sl.endPc.toNat (ir.getSlot q) := by
-  refine ⟨?_, fun h g hg => T.bases g (by rw [guards_same]; exact hg) q h1 h⟩
+  refine ⟨.inl ?_, fun h g hg => T.bases g (by rw [guards_same]; exact hg) q h1 h⟩
   obtain ⟨o1, o2⟩ := T.ops q h1 h2
   cases ha : (ir.getSlot q).isAccess with
   | false => exact .inl (carried_slot wf (by omega) o1 o2 ha)
@@ -191,7 +190,7 @@ section
 variable {cfg : CfgSummary}
 
 /-- **Every slice of a planned block** is one the simulation runs. -/
-theorem slices_of_planned (wf : TargetIrWf ir) (F : HeadsWf ir) (nokey : ∀ q, q < ir.numSlots → (ir.getSlot q).isKey = false) {i k : Nat} (hi : i < (buildMachPlan ir cfg).blocks.size)
+theorem slices_of_planned (wf : TargetIrWf ir) (F : HeadsWf ir) {i k : Nat} (hi : i < (buildMachPlan ir cfg).blocks.size)
     (hk : k < (buildMachPlan ir cfg).blocks[i]!.slices.size) : SliceFit ir (buildMachPlan ir cfg) i k := by
   have hsl : (buildMachPlan ir cfg).blocks[i]!.slices[k]! ∈ (buildMachPlan ir cfg).blocks[i]!.slices.toList := by
     rw [getElem!_pos _ k hk]; exact Array.getElem_mem_toList hk
@@ -208,7 +207,7 @@ theorem slices_of_planned (wf : TargetIrWf ir) (F : HeadsWf ir) (nokey : ∀ q, 
       rcases first_kind (ir := ir) (buildMachPlan ir cfg).blocks hi with e | ⟨req, E⟩
       · left
         show (WindowEdges.plan ir (buildMachPlan ir cfg).blocks)[i]!.kind = _
-        rw [e]; unfold WindowEdges.firstKind; rw [if_neg (by simpa [Array.isEmpty_iff_size_eq_zero] using Nat.ne_of_gt hk)]
+        rw [e]; unfold WindowEdges.firstKind; rw [ite_eq_right (by simpa [Array.isEmpty_iff_size_eq_zero] using Nat.ne_of_gt hk)]
       · exact .inr ⟨req, rfl, E⟩
     · exact .inl rfl
   have es : startAt ir (buildMachPlan ir cfg) i k = (buildMachPlan ir cfg).blocks[i]!.slices[k]!.startPc.toNat := congrArg UInt32.toNat e1
@@ -219,9 +218,58 @@ theorem slices_of_planned (wf : TargetIrWf ir) (F : HeadsWf ir) (nokey : ∀ q, 
   have hnum := A.num
   cases A.kind with
   | key id hk' =>
-    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, e, -⟩ := PlannedIr.key_slot wf (show sl.startPc.toNat < ir.numSlots by have := A.lt; omega) hk'
-    have := nokey _ (show sl.startPc.toNat < ir.numSlots by have := A.lt; omega)
-    rw [e] at this; cases this
+    obtain ⟨wa, wb, r2, r3, a0, a1, a, b, w3, t3, oa, da, w1, t1, ob, db, hop, e3, e1, hne, ek⟩ := PlannedIr.key_slot wf (show sl.startPc.toNat < ir.numSlots by have := A.lt; omega) hk'
+    have hw := wf.operands _ (show sl.startPc.toNat < ir.numSlots by have := A.lt; omega)
+    have wa' := wf.operands _ (X64ColdMacro.slot_ne_lt wf.toPackedIrWf (k := sl.startPc.toNat + 3) (by rw [e3]; simp))
+    have wb' := wf.operands _ (X64ColdMacro.slot_ne_lt wf.toPackedIrWf (k := sl.startPc.toNat + 1) (by rw [e1]; simp))
+    rw [hop] at hw; rw [e3] at wa'; rw [e1] at wb'
+    simp only [IrOpView.operandOk, macroOperandOk, winSlotOk, wregOk, rregOk, Bool.and_eq_true, decide_eq_true_eq] at hw wa' wb'
+    -- nothing widens its checks: the loads in front of a shared edge are single
+    have eknd : knd = .guarded2 (spanGuard id wa false a oa 8 a0.toUInt16 32) (spanGuard id wb false b ob 0 (a0 >>> 16).toUInt16 32) := by
+      rcases kinds with e | ⟨req, h0, E⟩
+      · exact e.trans ek
+      · subst h0
+        have l := E.loads
+        rw [hsle] at l
+        have hlt := A.lt
+        obtain ⟨m, hm⟩ : ∃ m, sl.endPc.toNat - sl.startPc.toNat = m + 1 := ⟨sl.endPc.toNat - sl.startPc.toNat - 1, by omega⟩
+        rw [hm] at l
+        unfold WindowEdges.cleanLoads at l
+        rw [hop] at l; cases l
+    have G0 := spanGuard_covers id wa false a oa 8 a0.toUInt16 32 (by decide) (by decide)
+    have G1 := spanGuard_covers id wb false b ob 0 (a0 >>> 16).toUInt16 32 (by decide) (by decide)
+    dsimp only at G0 G1
+    generalize spanGuard id wa false a oa 8 a0.toUInt16 32 = g0 at G0 eknd
+    generalize spanGuard id wb false b ob 0 (a0 >>> 16).toUInt16 32 = g1 at G1 eknd
+    obtain ⟨b0, s0, -, m0, z0⟩ := G0
+    obtain ⟨b1, s1, -, m1, z1⟩ := G1
+    subst b0 s0 b1 s1
+    have d0 : a0.toUInt16.toNat = (a0 &&& 0xFFFF).toNat := X64OpSimWinMacro.low16_toNat a0
+    have d1 : (a0 >>> 16).toUInt16.toNat = ((a0 >>> 16) &&& 0xFFFF).toNat := X64OpSimWinMacro.low16_toNat (a0 >>> 16)
+    rw [eknd] at hc
+    have hc : checks ir (buildMachPlan ir cfg) i k = [g0, g1] := hc
+    have hm := Array.getElem_mem_toList hi
+    rw [← getElem!_pos _ i hi] at hm
+    have hend := (PlanFlow.planned_bounds ir cfg wf.numSlots_lt _ hm).ends F wf.operands A.from_ (Nat.lt_of_lt_of_le A.lt A.le) (by rw [hop]; rfl)
+    have e16 : (ir.getSlot sl.startPc.toNat).slotStride = 16 := by rw [hop]; rfl
+    have hle := A.le
+    refine ⟨fun h => (by rw [hc] at h; cases h), fun _ q h1 h2 => ?_, fun g hg => ?_, fun g h e => ?_⟩
+    · rw [es] at h1
+      rw [ez] at h2 ⊢
+      obtain rfl : q = sl.startPc.toNat := by
+        cases h1 with
+        | refl => rfl
+        | step h => have := h.le; omega
+      rw [hc]
+      exact ⟨.inr ⟨r2, r3, a0, a1, w3, t3, oa, da, w1, t1, ob, db, g0, g1, hop, e3, e1, rfl, ⟨by omega, by omega⟩, ⟨by omega, by omega⟩⟩, fun h => by omega⟩
+    · rw [hc] at hg
+      rcases List.mem_cons.mp hg with rfl | hg
+      · exact ⟨by omega, by omega⟩
+      · rw [List.mem_singleton.mp hg]; exact ⟨by omega, by omega⟩
+    · rw [hc] at e; cases e
+      have w0 := PlannedIr.win_slot (w := g0.winSlot) (by simp only [winSlotOk, decide_eq_true_eq]; omega)
+      have w1 := PlannedIr.win_slot (w := g1.winSlot) (by simp only [winSlotOk, decide_eq_true_eq]; omega)
+      rcases w0 with h1 | h1 <;> rcases w1 with h2 | h2 <;> rw [h1, h2] at hne ⊢ <;> first | exact absurd rfl hne | decide
   | plain hk' head ops =>
     have ek : knd = .plain := by
       rcases kinds with e | ⟨req, h0, E⟩
@@ -234,7 +282,7 @@ theorem slices_of_planned (wf : TargetIrWf ir) (F : HeadsWf ir) (nokey : ∀ q, 
     refine ⟨fun _ q h1 h2 => ?_, fun h => absurd hc h, fun g hg => (by rw [hc] at hg; cases hg), fun g h e => (by rw [hc] at e; cases e)⟩
     rw [es] at h1
     rw [ez] at h2
-    exact slotB_sound (plain_slot wf (by omega) (PlannedIr.no_access wf (by omega) (ops q h1 h2).1) (nokey q (by omega)))
+    exact slotB_sound (plain_slot wf (by omega) (PlannedIr.no_access wf (by omega) (ops q h1 h2).1) (PlannedIr.plain_no_key wf head (by omega) h1 (ops q h1 h2).2))
   | guarded hk' head made =>
     have T0 : X64PlannedCover.Held ir sl sl.kind := X64PlannedCover.held_of wf A.lt hnum rfl A.cover hk' head made
     have T : X64PlannedCover.Held ir sl knd ∧ knd ≠ .plain := by
@@ -268,7 +316,7 @@ theorem slices_of_planned (wf : TargetIrWf ir) (F : HeadsWf ir) (nokey : ∀ q, 
 
 /-- **Every planned program is covered**, once its branches reach. -/
 theorem covered_of_planned (wf : TargetIrWf ir) (flags : CallFlagsWf ir { cfg with rpoOrder := #[] }) (canon : LaidPlanWf packedSemantics ir (buildMachPlan ir cfg))
-    (entry : (ir.getSlot ir.entryPc == .empty) = false) (nokey : ∀ q, q < ir.numSlots → (ir.getSlot q).isKey = false) (small : (Arm64Driver.fin ir (buildMachPlan ir cfg)).1.bytes.size < 2 ^ 31)
+    (entry : (ir.getSlot ir.entryPc == .empty) = false) (small : (Arm64Driver.fin ir (buildMachPlan ir cfg)).1.bytes.size < 2 ^ 31)
     (ids : (Arm64Driver.fin ir (buildMachPlan ir cfg)).2.size < 2 ^ 32) (reach : Arm64Relocation.relocOk (Arm64Driver.fin ir (buildMachPlan ir cfg)).1 (Arm64Driver.fin ir (buildMachPlan ir cfg)).2 = true) :
     Covered ir (buildMachPlan ir cfg) := by
   have F := wf.heads entry
@@ -279,7 +327,7 @@ theorem covered_of_planned (wf : TargetIrWf ir) (flags : CallFlagsWf ir { cfg wi
     start := entry
     frames := fun hF => ⟨hF.fixed wf, wf.operands, wf.frames, wf.rawOps⟩
     table := fun hc => tableOk_of_targets (X64PlannedCover.mid_of_planned wf flags entry hc).targets small
-    slices := fun i hi k hk => slices_of_planned wf F nokey hi hk
+    slices := fun i hi k hk => slices_of_planned wf F hi hk
     entry := ⟨_, h8, h9, by unfold Arm64Driver.entryTgt; rw [ite_eq_right (by rw [entry]; decide), ite_eq_left h8]; exact (UInt32.ofNat_toNat ..).symm⟩ }
 
 end
@@ -292,21 +340,11 @@ theorem output_fits {plan : MachPlan} (h : outputB ir plan = true) : (Arm64Drive
 
 /-- **The same for any plan of the planner**, in the order of any hint. -/
 theorem covered_of_laid {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan) (entry : (ir.getSlot ir.entryPc == .empty) = false)
-    (nokey : ∀ q, q < ir.numSlots → (ir.getSlot q).isKey = false) (h : outputB ir plan = true) : Covered ir plan := by
+    (h : outputB ir plan = true) : Covered ir plan := by
   obtain ⟨h1, h2, h3⟩ := output_fits h
   obtain ⟨cfgS, flags, e⟩ := canon.laid_eq
   subst e
-  exact covered_of_planned wf flags canon entry nokey h1 h2 h3
-
-theorem keyFree_sound (h : Arm64TargetCompile.keyFree ir = true) : ∀ q, q < ir.numSlots → (ir.getSlot q).isKey = false := fun q hq => by
-  have := X64CoverCheck.rangeAll_sound _ _ h q (Nat.zero_le _) (by omega)
-  simpa using this
-
-/-- An unoptimized program has nothing fused. -/
-theorem plain_keyless (P : X64PlannerCover.Plain ir) : ∀ q, q < ir.numSlots → (ir.getSlot q).isKey = false := fun q hq => by
-  rcases P.slots q hq with e | ⟨x, e⟩ <;> rw [e]
-  · rfl
-  · cases x <;> rfl
+  exact covered_of_planned wf flags canon entry h1 h2 h3
 
 #trjitt_verify_axioms slices_of_planned
 #trjitt_verify_axioms covered_of_planned

@@ -289,10 +289,10 @@ theorem cu_minus : ∀ (n : Nat) {cu : Int64}, (n : Int) ≤ cu.toInt → (cu - 
     have c := (cu_step hz).1
     rw [← sub_ofInt_succ, cu_minus n (by rw [c]; omega), c]; omega
 
-/-- The macro step of such a guest. -/
+/-- The macro step of such a guest. A guest with more units stops at a fault only. -/
 theorem guest_stops (sys : SyscallHandler) (hg : p.cfg.enableStackFrameGaps = false) {t : PackedIrState} (T : PkTail p t.vm.pc a b oa ob)
     {r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32} (hs : p.getSlot t.vm.pc = .macroOp .pubkeyEqBranch 16 0 0 r0 r1 r2 r3 a0 a1) (lt : t.vm.pc < p.numSlots)
-    (hc : t.coldMidBlock = false) (hz : ¬ t.vm.cu ≤ 0) (h15 : t.vm.cu.toInt ≤ 15) (hwin : ∀ ws, t.getWin ws = none) {code : ExitCode} {vm : VmState}
+    (hc : t.coldMidBlock = false) (hz : ¬ t.vm.cu ≤ 0) (hwin : ∀ ws, t.getWin ws = none) {code : ExitCode} {vm : VmState} (h15 : code = .outOfCompute → t.vm.cu.toInt ≤ 15)
     (h : Stops p t.vm a b (oa.toInt - 8) ob.toInt code vm) : ∃ vm', HaltsAt p sys code vm' t ∧ Alike code vm vm' := by
   obtain ⟨ws, tA, dA, e3⟩ := T.first
   obtain ⟨ws', tB, dB, x, y, e1, -, -, -⟩ := T.second
@@ -320,7 +320,8 @@ theorem guest_stops (sys : SyscallHandler) (hg : p.cfg.enableStackFrameGaps = fa
       · exact ⟨_, .span _ _ e, rfl, rfl⟩
     obtain ⟨vm', q1, q2, q3⟩ := H
     exact ⟨vm', q1, by rw [q2, h1], Int64.toInt_inj.mp (by rw [q3, h2]; exact cu_minus _ (by omega)), fun h => by cases h⟩
-  · have oom : ∀ {o : PackedStepOutcome}, stepPackedIr p sys t = o → (∃ (f : Nat → VmState), o = (if t.vm.cu.toInt.toNat ≤ 1 then
+  · have h15 := h15 rfl
+    have oom : ∀ {o : PackedStepOutcome}, stepPackedIr p sys t = o → (∃ (f : Nat → VmState), o = (if t.vm.cu.toInt.toNat ≤ 1 then
           .halt .outOfCompute { t.vm with cu := 0, pc := t.vm.pc + t.vm.cu.toInt.toNat }
         else .haltSpan (t.vm.cu.toInt.toNat - 1) .outOfCompute { t.vm with cu := 0, pc := t.vm.pc + t.vm.cu.toInt.toNat } f)) →
         ∃ vm', HaltsAt p sys .outOfCompute vm' t ∧ Alike .outOfCompute vm vm' := fun {o} e ⟨f, ho⟩ => by
@@ -430,7 +431,7 @@ theorem pubkey_sound (hw : PackedIrWf p) (hop : OperandWf p) (hg : p.cfg.enableS
     have R := run_stops sys (vm0 := t.vm) hword E 0 s (cut E r _ (hE ▸ hwords)) (by omega)
       ⟨by rw [h1], by rw [h1], by rw [h1], h2, by rw [h1]; rfl, by rw [h1]; simp⟩ (by rw [h1]; omega) (by rw [h1]; exact hcu)
       (fun j _ h => absurd h (Nat.not_lt_zero _)) hr
-    exact guest_stops sys hg T hs lt h3 hz (by omega) (fun ws => hca.getWin hn ws) R
+    exact guest_stops sys hg T hs lt h3 hz (fun ws => hca.getWin hn ws) (fun _ => by omega) R
 
 /-- A backend compiles only programs that check no window. -/
 theorem windowlessB_of_fits {ir : PackedIrProg} (wf : TargetIrWf ir) : windowlessB ir = true := by

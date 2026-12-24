@@ -164,10 +164,34 @@ theorem paid_step (X : Setting ir plan H base fb) {st : PackedIrState} {i cost n
     · exact (o _).trans (v _ (by decide))
     · exact Sd.out x (by have := hc.apart; omega)
 
+/-! ## Giving a debit back -/
+
+/-- The header's debit goes back. -/
+def giveBackL (cost : Nat) : List L := .mv 13#5 (UInt64.ofNat cost) :: ws [addR 12#5 12#5 13#5]
+
+theorem refund_code (b : CodeBuf) (cost : Nat) : emitRefundToBuf b cost = codeOf (giveBackL cost) b := rfl
+
+/-- **A debit given back.** -/
+theorem refund_step {st : PackedIrState} {N i n : Nat} {T : UInt32 → Nat} {s : ArmState} (L : Live ir plan env base sp ra fb st N i s) (hN : N < 2 ^ 32) (C : LAt base (image ir plan) T n i (giveBackL N)) :
+    Go s (Live ir plan env base sp ra fb st 0 (i + len (giveBackL N))) := by
+  obtain ⟨c1, c2⟩ := C
+  refine Go.trans ((On.start L.rel.1 L.at').mov (by decide) c1) fun u hu => ?_
+  refine (hu.run _ c2 ⟨trivial, trivial⟩).mono fun u2 h2 => ?_
+  have s1 : Same [12#5, 13#5] (here s).G h2.sy.G := by same
+  have o : ∀ rn, rn ∉ ([12#5, 13#5] : List (BitVec 5)) → r (.GPR rn) u2 = r (.GPR rn) s := fun rn h => (h2.gpr rn).trans (s1 rn h)
+  have key : ∀ k : Fin 11, sbpfGpr k.val ∉ ([12#5, 13#5] : List (BitVec 5)) := by decide
+  have low : ∀ rn, rn ∉ slotRegs → rn ∉ ([12#5, 13#5] : List (BitVec 5)) := fun rn h e => h (by
+    simp only [List.mem_cons, List.mem_nil_iff, or_false] at e
+    rcases e with rfl | rfl <;> decide)
+  refine L.moved (On.at' (h2.cast (by simp only [giveBackL, ws_len, len, Arm64Cold.L.len, List.length_cons, List.length_nil]; omega))) h2.mem (fun rn a _ _ => o rn (low rn a)) ⟨h2.err, (h2.gpr _).trans ?_, fun k => (o _ (key k)).trans (L.rel.2.2 k)⟩ rfl rfl rfl rfl L.cold
+  show (here s).G 12#5 + (UInt64.ofNat N).toBitVec = _
+  rw [show (here s).G 12#5 = _ from L.rel.2.1, show (UInt64.ofNat N).toBitVec = BitVec.ofNat 64 N from rfl, BitVec.sub_add_cancel, BitVec.sub_zero]
+
 end
 
 #trjitt_verify_axioms door_step
 #trjitt_verify_axioms empty_step
 #trjitt_verify_axioms paid_step
+#trjitt_verify_axioms refund_step
 
 end Trjitt.Backend.Arm64Cold

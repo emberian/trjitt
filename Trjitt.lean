@@ -459,6 +459,8 @@ import Trjitt.Backend.X64TxWitness
 import Trjitt.Backend.X64PairWitness
 import Trjitt.Backend.X64PlannerCover
 import Trjitt.Backend.PlainProg
+import Trjitt.Backend.PlannedIr
+import Trjitt.Backend.PlannedTable
 import Trjitt.Backend.X64PlannedSlices
 import Trjitt.Backend.X64PlannedSlots
 import Trjitt.Backend.X64PlannedCover

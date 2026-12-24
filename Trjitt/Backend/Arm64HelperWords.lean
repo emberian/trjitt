@@ -20,7 +20,7 @@ open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.A
 set_option maxRecDepth 20000
 
 theorem fast_emitted (b : CodeBuf) (w : Bool) : emitArm64ExtFast b w = b.emitArm64Words (fastWords w) := by
-  unfold emitArm64ExtFast fastWords fastHead hintWords checkWords searchLoop foundWords flagWords hitWords outWords
+  unfold emitArm64ExtFast emitArm64ExtSearch emitArm64GuessTry fastWords tryWords tryHead tryFlags tryHit lookWords fastHead hintWords checkWords searchLoop foundWords flagWords hitWords outWords
   cases w <;> simp only [Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append, List.append_assoc, CodeBuf.emitArm64Words] <;> rfl
 
 theorem loadWords_emitted (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :

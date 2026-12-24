@@ -395,8 +395,7 @@ def oocNext (isl : UInt32) (t : ColdSt) (x : UInt32 × ColdOocBlockDesc) : ColdS
     slice's cold replay. -/
 def missNext (t : ColdSt) (x : QueuedWinMiss) : ColdSt :=
   let w := winRegOf x.guard.winSlot
-  let b := emitCbzToTarget (t.buf.emitArm64Word (encodeLdr64 xTmp2 xCtx 34#12)) xTmp2 x.deoptTarget true
-  let b := (emitMovImm64ToBuf (b.emitArm64Word (encodeMovReg64 xTmp1 w)) xTmp2 x.guard.span.toUInt64).emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))
+  let b := (emitMovImm64ToBuf (t.buf.emitArm64Word (encodeMovReg64 xTmp1 w)) xTmp2 x.guard.span.toUInt64).emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))
   let b := (emitBlToTarget b (if x.guard.writable then fid plan 16 else fid plan 15)).emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
   let b := (emitCbzToTarget b xTmp1 x.deoptTarget true).emitArm64Word (encodeMovReg64 w xTmp1)
   { t with offs := t.offs.set! x.targetId.toNat t.buf.bytes.size.toUInt32, buf := emitBToTarget b x.resumeAfterGuard }

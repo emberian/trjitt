@@ -209,7 +209,7 @@ instance (e o : UInt32) (pc : Nat) (z : Bool) [Jmp C N e] [Cnd C N o] : Em C T N
 instance : Em C T N a (emitCommonEpilogueToBuf b) := by unfold emitCommonEpilogueToBuf; em
 instance (v : Version) (c : AgaveConfig) (w : Bool) : Em C T N a (emitSlowMemHelperToBuf b v c w) := by unfold emitSlowMemHelperToBuf; em
 instance (v : Version) (c : AgaveConfig) : Em C T N a (emitSyscallHelperToBuf b v c) := by unfold emitSyscallHelperToBuf; em
-instance (w : Bool) : Em C T N a (emitArm64ExtFast b w) := by unfold emitArm64ExtFast; em
+instance (w : Bool) : Em C T N a (emitArm64ExtFast b w) := by unfold emitArm64ExtFast emitArm64ExtSearch emitArm64GuessTry; em
 instance (i t : UInt32) [Jmp C N t] : Em C T N a (emitArm64CompactIdxJump b i t) := by unfold emitArm64CompactIdxJump; em
 instance (i t : UInt32) [Jmp C N i] [Jmp C N t] : Em C T N a (emitArm64FaultTableHelper b i t) := by unfold emitArm64FaultTableHelper; em
 instance (i t : UInt32) [Jmp C N i] [Jmp C N t] : Em C T N a (emitArm64OocPureHelper b i t) := by unfold emitArm64OocPureHelper; em

@@ -47,11 +47,55 @@ private abbrev encAdr := Arm64Emit.encodeAdr
 
 /-! ## 1. Shared `ext_regions` Window Resolver (`helperResolveWindowExt`) -/
 
-/-- Exact word count of `emitArm64ExtFast` (`53` load / `57` store). -/
-@[inline] def measureArm64ExtFastWords (writable : Bool) : Nat :=
+/-- Exact word count of `emitArm64GuessTry`. -/
+@[inline] def measureArm64GuessTryWords (writable : Bool) : Nat :=
+  22 + (if writable then 4 else 0)
+
+/-- **The guessed entry, tried first**, with one pair of registers saved: `x19` and the return address, which the processor predicts, so nothing waits for its reload.
+    - Entry, hit and the guess table as for `emitArm64ExtFast`, which follows. Without a region table, or if the guess does not serve the access, control
+      falls through with everything but `xTmp3` and the flags as at entry. -/
+def emitArm64GuessTry (b : CodeBuf) (writable : Bool) : CodeBuf :=
+  let n : Nat := 21 + (if writable then 4 else 0)
+  let to := fun (idx : Nat) => BitVec.ofNat 19 (n - idx)
+  let b := b.emitArm64Word (encodeLdr64 xTmp3 xCtx 34#12)                          -- `count`
+  let b := b.emitArm64Word (encodeCbz64 xTmp3 (to 0))
+  let b := b.emitArm64Word (encodeStp64Pre xCallDepth 30#5 31#5 (BitVec.ofInt 7 (-2)))
+  let b := b.emitArm64Word (encodeLdp64Signed xTmp3 30#5 xCtx 33#7)                -- `table, count`
+  let b := b.emitArm64Word (encodeUbfx64 xCallDepth xTmp1 13 9)                    -- page
+  let b := b.emitArm64Word (encodeAddReg64 xCallDepth xCtx xCallDepth 0#2 2#6)
+  let b := b.emitArm64Word (encodeLdr32 xCallDepth xCallDepth 70#12)               -- `region_guess`
+  let b := b.emitArm64Word (encodeCmpReg64 xCallDepth 30#5)
+  let b := b.emitArm64Word (encodeBcond Cond.cs (to 8))
+  let b := b.emitArm64Word (encodeAddReg64 xTmp3 xTmp3 xCallDepth 0#2 5#6)
+  let b := b.emitArm64Word (encodeLdp64Signed xCallDepth 30#5 xTmp3 0#7)           -- `vm_addr, len`
+  let b := b.emitArm64Word (encodeSubsReg64 xCallDepth xTmp1 xCallDepth)           -- `off`
+  let b := b.emitArm64Word (encodeBcond Cond.cc (to 12))
+  let b := b.emitArm64Word (encodeSubsReg64 30#5 30#5 xCallDepth)                  -- `len - off`
+  let b := b.emitArm64Word (encodeBcond Cond.cc (to 14))
+  let b := b.emitArm64Word (encodeCmpReg64 30#5 xTmp2)
+  let b := b.emitArm64Word (encodeBcond Cond.cc (to 16))
+  let b :=
+    if writable then
+      let b := b.emitArm64Word (encodeLdr32 30#5 xTmp3 6#12)                       -- `flags`
+      let b := b.emitArm64Word (encodeUbfx64 30#5 30#5 0 2)
+      let b := b.emitArm64Word (encCmpImm64 30#5 1#12)
+      b.emitArm64Word (encodeBcond Cond.ne (to 20))
+    else b
+  let b := b.emitArm64Word (encodeLdr64 30#5 xTmp3 2#12)                           -- `host_ptr`
+  let b := b.emitArm64Word (encodeAddReg64 xTmp1 30#5 xCallDepth)
+  let b := b.emitArm64Word (encodeLdp64Post xCallDepth 30#5 31#5 2#7)
+  let b := b.emitArm64Word (encodeRet 30#5)
+  b.emitArm64Word (encodeLdp64Post xCallDepth 30#5 31#5 2#7)
+
+@[simp] theorem emitArm64GuessTry_size (b : CodeBuf) (writable : Bool) :
+    (emitArm64GuessTry b writable).bytes.size = b.bytes.size + 4 * measureArm64GuessTryWords writable := by
+  cases writable <;> simp [emitArm64GuessTry, measureArm64GuessTryWords]
+
+/-- Exact word count of `emitArm64ExtSearch` (`53` load / `57` store). -/
+@[inline] def measureArm64ExtSearchWords (writable : Bool) : Nat :=
   53 + (if writable then 4 else 0)
 
-/-- Fast path in front of a region lookup helper (`emitSlowMemHelperToBuf` or
+/-- The lookup in the region table, in front of a region lookup helper (`emitSlowMemHelperToBuf` or
     `emitArm64ResolveWindowExtHelper`), as `X64EmitOps.emitX64ExtFast`: resolves an access that lies
     inside one `ext_regions` entry and falls through into the helper for everything else.
     - Entry as for the helpers: `xTmp1 = vaddr`, `xTmp2 = len`, `xCtx = ctx`.
@@ -63,7 +107,7 @@ private abbrev encAdr := Arm64Emit.encodeAdr
       512 pages of 8 KiB. The host fills it, and a search writes what it found. Any value is only a guess.
     - Hit: `xTmp1 := host_ptr + (vaddr - vm_addr)` and `RET`. Fall-through: `xTmp1`, `xTmp2` and SP
       as at entry. Clobbers only `xTmp3` and flags. -/
-def emitArm64ExtFast (b : CodeBuf) (writable : Bool) : CodeBuf :=
+def emitArm64ExtSearch (b : CodeBuf) (writable : Bool) : CodeBuf :=
   let hitIdx : Nat := 46
   let outIdx : Nat := hitIdx + (if writable then 4 else 0) + 5
   let to := fun (tgt idx : Nat) => BitVec.ofInt 19 ((tgt : Int) - (idx : Int))
@@ -132,10 +176,21 @@ def emitArm64ExtFast (b : CodeBuf) (writable : Bool) : CodeBuf :=
   let b := b.emitArm64Word (encodeLdp64Signed xWin0 xWin1 31#5 2#7)
   b.emitArm64Word (encodeLdp64Post xCallDepth xFrameTop 31#5 4#7)
 
+@[simp] theorem emitArm64ExtSearch_size (b : CodeBuf) (writable : Bool) :
+    (emitArm64ExtSearch b writable).bytes.size =
+      b.bytes.size + 4 * measureArm64ExtSearchWords writable := by
+  cases writable <;> simp [emitArm64ExtSearch, measureArm64ExtSearchWords]
+
+/-- Exact word count of `emitArm64ExtFast`. -/
+@[inline] def measureArm64ExtFastWords (writable : Bool) : Nat := measureArm64GuessTryWords writable + measureArm64ExtSearchWords writable
+
+/-- **What stands in front of a region lookup helper**: the guessed entry, then the search of the table. -/
+def emitArm64ExtFast (b : CodeBuf) (writable : Bool) : CodeBuf := emitArm64ExtSearch (emitArm64GuessTry b writable) writable
+
 @[simp] theorem emitArm64ExtFast_size (b : CodeBuf) (writable : Bool) :
-    (emitArm64ExtFast b writable).bytes.size =
-      b.bytes.size + 4 * measureArm64ExtFastWords writable := by
-  cases writable <;> simp [emitArm64ExtFast, measureArm64ExtFastWords]
+    (emitArm64ExtFast b writable).bytes.size = b.bytes.size + 4 * measureArm64ExtFastWords writable := by
+  unfold emitArm64ExtFast measureArm64ExtFastWords
+  rw [emitArm64ExtSearch_size, emitArm64GuessTry_size]; omega
 
 /-- Exact closed-form word count of `emitArm64ResolveWindowExtHelper` (`33` load / `37` store). -/
 @[inline] def measureArm64ResolveWindowExtWords (writable : Bool) : Nat :=
@@ -923,6 +978,8 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitBToTarget buf mc.epInvalidCall
     (buf, o)
 
+#trjitt_verify_axioms emitArm64GuessTry_size
+#trjitt_verify_axioms emitArm64ExtSearch_size
 #trjitt_verify_axioms emitArm64ExtFast_size
 #trjitt_verify_axioms emitArm64ResolveWindowExtHelper_size
 #trjitt_verify_axioms emitArm64FaultTableHelper_size

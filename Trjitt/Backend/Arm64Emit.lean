@@ -2193,8 +2193,6 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
         targetOffs := targetOffs.set! wm.targetId.toNat buf.bytes.size.toUInt32
         let wReg := winRegOf wm.guard.winSlot
         let extH := if wm.guard.writable then helperWinExtStoreId else helperWinExtLoadId
-        buf := buf.emitArm64Word (encodeLdr64 xTmp2 xCtx 34#12)
-        buf := emitCbzToTarget buf xTmp2 wm.deoptTarget true
         buf := buf.emitArm64Word (encodeMovReg64 xTmp1 wReg)
         buf := emitMovImm64ToBuf buf xTmp2 wm.guard.span.toUInt64
         buf := buf.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))

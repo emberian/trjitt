@@ -207,10 +207,10 @@ theorem check_run (X : Setting ir plan H base fb) (L : Live ir plan env base sp 
 
 /-! ## The miss stub -/
 
-/-- `missNext` as a list: no mapped account and no pointer lead to `deopt`, a pointer goes to the window register `w` and on to `resume`. -/
+/-- `missNext` as a list: no pointer leads to `deopt`, a pointer goes to the window register `w` and on to `resume`. -/
 def missL (w : BitVec 5) (hw : w ≠ 31#5) (helper deopt resume : UInt32) (span : UInt64) : List L :=
-  ws [ldr 14#5 0#5 .b8 34#12] ++ (cz 14#5 deopt :: (ws [movR 13#5 w ⟨by decide, hw⟩] ++ (.mv 14#5 span :: (ws [pushZ 30#5] ++ (blTo helper :: (ws [popZ 30#5] ++
-    (cz 13#5 deopt :: (ws [movR w 13#5 ⟨hw, by decide⟩] ++ [bTo resume]))))))))
+  ws [movR 13#5 w ⟨by decide, hw⟩] ++ (.mv 14#5 span :: (ws [pushZ 30#5] ++ (blTo helper :: (ws [popZ 30#5] ++
+    (cz 13#5 deopt :: (ws [movR w 13#5 ⟨hw, by decide⟩] ++ [bTo resume]))))))
 
 theorem miss_code (t : ColdSt) (x : QueuedWinMiss) : (missNext plan t x).buf =
     codeOf (missL (winRegOf x.guard.winSlot) (winRegOf_facts _).1 (if x.guard.writable then fid plan 16 else fid plan 15) x.deoptTarget x.resumeAfterGuard x.guard.span.toUInt64) t.buf := rfl
@@ -305,8 +305,6 @@ theorem miss_run (X : Setting ir plan H base fb) (L : Live ir plan env base sp r
       exact ⟨k, t, run, l2, .inr l1⟩
   have o0 := On.start L.rel.1 L.at'
   unfold missL at C
-  obtain ⟨c1, C⟩ := lat_append.mp C
-  obtain ⟨c2, C⟩ := C
   obtain ⟨c3, C⟩ := lat_append.mp C
   obtain ⟨c4, C⟩ := C
   obtain ⟨c5, C⟩ := lat_append.mp C
@@ -315,16 +313,9 @@ theorem miss_run (X : Setting ir plan H base fb) (L : Live ir plan env base sp r
   obtain ⟨c8, C⟩ := C
   obtain ⟨c9, C⟩ := lat_append.mp C
   obtain ⟨c10, -⟩ := C
-  simp only [ws_len, List.length_cons, List.length_nil, Nat.zero_add] at c2 c3 c4 c5 c6 c7 c8 c9 c10
-  -- leaving from a point that only wrote scratch registers
-  have leave : ∀ {j : Nat} {z : Sy} {t : ArmState}, On base (image ir plan) j z t → (∀ rn, rn ∉ ([13#5, 14#5, 15#5, w] : List (BitVec 5)) → z.G rn = r (.GPR rn) s) → z.M = s.mem → Out t :=
-    fun h h1 h2 => ⟨h.err, fun rn hn => (h.gpr rn).trans (h1 rn hn), fun x _ _ => by rw [h.mem, h2]⟩
+  simp only [ws_len, List.length_cons, List.length_nil, Nat.zero_add] at c3 c4 c5 c6 c7 c8 c9 c10
   have ne14 : ∀ rn, rn ∉ ([13#5, 14#5, 15#5, w] : List (BitVec 5)) → rn ≠ 13#5 ∧ rn ≠ 14#5 ∧ rn ≠ 15#5 ∧ rn ≠ w := fun rn h => by simpa only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or] using h
-  refine Go.trans (o0.run _ c1 ⟨trivial, trivial⟩) fun t1 h1 => ?_
-  by_cases hz : (exec [ldr 14#5 0#5 .b8 34#12] (here s)).G 14#5 = 0#64
-  · refine (h1.zero c2 hz).mono fun t2 h2 => ⟨leave h2 (fun rn hn => up_ne _ _ (ne14 rn hn).2.1) rfl, .inr h2.at'⟩
-  refine Go.trans (h1.nonzero c2 hz) fun t2 h2 => ?_
-  refine Go.trans (h2.run _ c3 ⟨trivial, trivial⟩) fun t3 h3 => ?_
+  refine Go.trans (o0.run _ c3 ⟨trivial, trivial⟩) fun t3 h3 => ?_
   refine Go.trans (h3.mov (by decide) c4) fun t4 h4 => ?_
   refine Go.trans (h4.run _ c5 ⟨G.align, trivial⟩) fun t5 h5 => ?_
   refine Go.trans (h5.bl c6) fun t6 h6 => ?_
@@ -342,8 +333,7 @@ theorem miss_run (X : Setting ir plan H base fb) (L : Live ir plan env base sp r
     rw [s6, BitVec.sub_eq_add_neg, show (-16#64 : BitVec 64) = BitVec.ofInt 64 (16 * (-1)) by decide]; exact aligned4_add_mul16 _ _ G.align
   have v6 : r (.GPR xTmp1) t6 = (winStart st g).toBitVec := by
     refine (h6.gpr _).trans ?_
-    show (up (fun rn => r (.GPR rn) s) 14#5 _ : Regs) w = _
-    rw [up_ne _ _ (by rintro rfl; exact w3 rfl)]; exact hv
+    exact hv
   have sp6 : r (.GPR xTmp2) t6 = g.span.toUInt64.toBitVec := h6.gpr _
   obtain ⟨k7, t7, r7, p7, e7, pr7, gp7, q7, res⟩ := resolves (wr := g.writable) (j := wordOf (fin ir plan).2 (if g.writable then fid plan 16 else fid plan 15)) (v := winStart st g)
     (resolver_words X.cov.fits g.writable hh h6.at'.1) h6.at'.2 h6.err (align_of h6 (by rw [← h6.gpr]; exact al6)) hm6 hwf ((h6.gpr _).trans L.ctx) (by rw [s6, n16]; omega) v6
@@ -373,8 +363,8 @@ theorem miss_run (X : Setting ir plan H base fb) (L : Live ir plan env base sp r
     · subst e2; rw [up_self, rd]; exact pair_lo _ _
     rw [up_ne _ _ e2]
     refine (gp7 rn a b c).trans ((h6.gpr rn).trans ?_)
-    show (up (up (up (up (up (fun rn => r (.GPR rn) s) 14#5 _) 13#5 _) 14#5 _) 31#5 _) 30#5 _ : Regs) rn = _
-    rw [up_ne _ _ e2, up_ne _ _ e1, up_ne _ _ b, up_ne _ _ a, up_ne _ _ b]
+    show (up (up (up (up (fun rn => r (.GPR rn) s) 13#5 _) 14#5 _) 31#5 _) 30#5 _ : Regs) rn = _
+    rw [up_ne _ _ e2, up_ne _ _ e1, up_ne _ _ b, up_ne _ _ a]
   have m8 : ∀ x, ¬ Below48 (r (.GPR 31#5) s) x → ¬ Hint env.ctx x → t8.mem x = s.mem x := by
     intro x h1 h2
     have e8 : t8.mem = t7.mem := h8.mem

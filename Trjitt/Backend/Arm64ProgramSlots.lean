@@ -1,6 +1,7 @@
 import Trjitt.Backend.Arm64Cover
 import Trjitt.Backend.Arm64Live
 import Trjitt.Backend.Arm64BranchLinks
+import Trjitt.Backend.Arm64RelocNear
 import Trjitt.Backend.Arm64HelperWords
 import Trjitt.Backend.MachPlanBounds
 import Trjitt.Backend.Arm64CallLinks
@@ -136,8 +137,6 @@ structure Covered (ir : PackedIrProg) (plan : MachPlan) : Prop where
   canon  : CanonicalPlanWf packedSemantics ir plan
   /-- The program is not entered in the second slot of an `lddw`, where it would trap at once. -/
   start  : (ir.getSlot ir.entryPc == .empty) = false
-  /-- No window is carried over a block edge. -/
-  share  : NoShare ir plan
   fits   : Fits ir plan
   reloc  : relocOk (fin ir plan).1 (fin ir plan).2 = true
   slices : ∀ i, i < plan.blocks.size → ∀ k, k < plan.blocks[i]!.slices.size → SliceFit ir plan i k
@@ -218,6 +217,14 @@ theorem Covered.first (C : Covered ir plan) {i : Nat} (hi : i < plan.blocks.size
   rw [← getElem!_pos _ i hi] at hm
   subst hp
   exact buildMachPlan_blockSlices ir cfgS _ hm
+
+/-- The last slice of a block hands nothing on. -/
+theorem last_keeps {isl : UInt32} {i k : Nat} (hi : i < plan.blocks.size) (hk : k + 1 = plan.blocks[i]!.slices.size) : shares ir plan isl i k = false := by
+  by_cases h : shares ir plan isl i k = true
+  · obtain ⟨h0, -, -, E⟩ := shares_spec ir plan hi h
+    have := E.two
+    omega
+  · exact Bool.eq_false_iff.mpr h
 
 /-- From `u` over the remaining slots of a slice of block `bi` that ends at `stop`, to `e`. -/
 inductive SlotRun (ir : PackedIrProg) (plan : MachPlan) (isl : UInt32) (bi stop : Nat) : SlotSt → SlotSt → Prop
@@ -1100,7 +1107,7 @@ theorem At.behind_eq (X : Setting ir plan H base fb) (A : At ir plan env base sp
   unfold behind word lastAt
   rw [← A.blk.pick, hd]
   dsimp only
-  rw [slots_last isl.islandId i t hl]
+  rw [← slots_last isl.islandId i t hl, slots_next isl.islandId i t (last_keeps A.blk.lt hl)]
 
 /-! ### Calls -/
 
@@ -1301,11 +1308,11 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
       rw [hld] at hg hb I' size fr
       obtain ⟨hts, bid, hbid, hbl, hst⟩ := T.leader tgt htn hld
       have B := Arm64ProgramSim.Fits.pick X.cov.fits hbl
-      have hB := X.cov.fits.blocks
+      have hB := X.cov.fits.base
       have hids : bid.toNat < (fin ir plan).2.size := by
         have := (cold_goes ir plan (by omega)).keeps.offs.size
         have := (finish_le ir plan (cold ir plan)).2
-        have e0 : (cur (start ir plan)).2.size = plan.blocks.size + 29 := Array.size_replicate
+        have e0 : (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size := Array.size_replicate
         have : (cur (start ir plan)).2.size ≤ (cur (cold ir plan)).2.size := by assumption
         have h5 : (cur (cold ir plan)).2.size ≤ (fin ir plan).2.size := by assumption
         omega
@@ -1314,7 +1321,7 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
         rw [ite_eq_left hts, hbid]
         exact ite_eq_left hids
       have hbz : (pickAt ir plan bid.toNat).2.buf.bytes.size ≤ (fin ir plan).1.bytes.size := by
-        have k := keeps_block ir plan (X := 2 ^ 32) (pickAt ir plan bid.toNat).1.islandId (pickAt ir plan bid.toNat).1.endBlk bid.toNat (pickAt ir plan bid.toNat).2 (by have := bid.toNat_lt; omega)
+        have k := keeps_block ir plan (X := 2 ^ 32) (pickAt ir plan bid.toNat).1.islandId (pickAt ir plan bid.toNat).1.endBlk bid.toNat (pickAt ir plan bid.toNat).2 (apart_max plan hB hbl)
         exact Nat.le_trans k.buf.le B.ext.bytesPrefix.1
       have hsm := T.small
       have hal := B.al

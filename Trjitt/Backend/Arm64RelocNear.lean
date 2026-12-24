@@ -5,8 +5,8 @@ import Trjitt.Backend.Arm64DriverLayout
 # The driver's estimate of a block
 
 The driver emits a `TBZ` where the prefix sums of `partitionIslands` differ by less than 8192 words. Each block counts there with
-`measureBlockWords` for far branches, and 24 more. Here: the words a block really emits stay below that by the 24 (`block_words`), so blocks
-`lo` to `hi` of one island span at most the difference of the sums, less 24 words (`span_le`).
+`measureBlockWords` for far branches, and 24 more. Here: the words a block really emits stay below that by 8 (`block_words`: a way into the next
+block behind its checks takes at most 16), so blocks `lo` to `hi` of one island span at most the difference of the sums, less 8 words (`span_le`).
 -/
 
 namespace Trjitt.Backend.Arm64Driver
@@ -175,12 +175,57 @@ theorem head_words (bi k : Nat) (t : SlotSt) : (sliceHead ir plan bi k t).pc = (
 
 /-! ## Blocks -/
 
+/-- A block that shares its windows ends in a conditional branch, and the next block is one of the island. -/
+theorem shares_spec {isl : UInt32} {bi k : Nat} (hb : bi < plan.blocks.size) (h : shares ir plan isl bi k = true) : k = 0 ∧ bi + 1 < plan.blocks.size ∧
+    nearIn ir plan isl (bi + 1).toUInt32 = true ∧
+    WindowEdges.Edge ir plan.blocks[bi]! plan.blocks[bi + 1]! (WindowEdges.plan ir plan.blocks)[bi + 1]!.kind (WindowEdges.plan ir plan.blocks)[bi]!.kind := by
+  unfold shares at h
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨h1, h2⟩ := WindowEdges.plan_reuse ir plan.blocks bi hb h.1.2
+  exact ⟨h.1.1, h1, h.2, WindowEdges.edge_spec h2⟩
+
+theorem edge_size (b : CodeBuf) (e : EmitEnv) (pc : Nat) (op : IrOpView) (cost child body : UInt32) (hj : WindowEdges.isConditional op = true) :
+    (emitSharedEdgeToBuf b e pc op cost child body).bytes.size ≤ b.bytes.size + 64 := by
+  have hm : ∀ u : UInt64, measureMovImm64Words u ≤ 4 := fun u => by unfold measureMovImm64Words; dsimp only; (repeat' split) <;> omega
+  have hc : ∀ n, measureBcondWords n ≤ 2 := fun n => by cases n <;> decide
+  have hop : measureOpWords e pc op ≤ 7 := by
+    cases op <;> simp only [WindowEdges.isConditional, Bool.false_eq_true] at hj
+    all_goals
+      unfold measureOpWords
+      dsimp only
+    case jcc64Imm c d o i =>
+      have := hc (e.isNearBlock (e.pcToBlockId (jumpPcOf pc o)))
+      have h2 : measureCmp64FlagsWords c true i ≤ 5 := by unfold measureCmp64FlagsWords; dsimp only; have := hm (sext32To64 i); (repeat' split) <;> omega
+      unfold measureImmJcc; simp only [Bool.false_eq_true, ite_false]; split <;> omega
+    case jcc32Imm c d o i =>
+      have := hc (e.isNearBlock (e.pcToBlockId (jumpPcOf pc o)))
+      have h2 : measureCmp32FlagsWords c true i ≤ 5 := by unfold measureCmp32FlagsWords; dsimp only; have := hm i.toUInt32.toUInt64; (repeat' split) <;> omega
+      unfold measureImmJcc; simp only [ite_true]; split <;> omega
+    case jcc64Reg c d r o => have := hc (e.isNearBlock (e.pcToBlockId (jumpPcOf pc o))); unfold measureCmp64FlagsWords; simp only [Bool.false_eq_true, ↓reduceIte]; omega
+    case jcc32Reg c d r o => have := hc (e.isNearBlock (e.pcToBlockId (jumpPcOf pc o))); unfold measureCmp32FlagsWords; simp only [Bool.false_eq_true, ↓reduceIte]; omega
+  have := hm cost.toUInt64
+  unfold emitSharedEdgeToBuf emitPayToBuf
+  dsimp only
+  split <;> simp only [emitBToTarget_size, emitArm64Word_size, emitMovImm64ToBuf_size, emitOpToBuf_size] <;> omega
+
+theorem slice_edge (isl : UInt32) {bi k : Nat} (hb : bi < plan.blocks.size) (t : SlotSt) :
+    (sliceEdge ir plan isl bi k t).buf.bytes.size ≤ t.buf.bytes.size + if k = 0 then 64 else 0 := by
+  unfold sliceEdge
+  split
+  · rename_i h
+    obtain ⟨h0, -, -, E⟩ := shares_spec ir plan hb h
+    subst h0
+    refine edge_size _ _ _ _ _ _ _ ?_
+    have e : (sliceAt ir plan bi 0).endPc = plan.blocks[bi]!.slices[1]!.startPc := E.meets
+    rw [e]; exact E.branch
+  · omega
+
 theorem slice_words (isl : UInt32) {bi k : Nat} (hb : bi < plan.blocks.size) (hk : k < plan.blocks[bi]!.slices.size) (t : SlotSt) :
-    (sliceNext ir plan isl bi k t).buf.bytes.size ≤ t.buf.bytes.size + 4 * measureSliceWords ir (baseEnv ir plan) plan.blocks[bi]!.slices[k]! := by
+    (sliceNext ir plan isl bi k t).buf.bytes.size ≤ t.buf.bytes.size + 4 * measureSliceWords ir (baseEnv ir plan) plan.blocks[bi]!.slices[k]! + if k = 0 then 64 else 0 := by
   have h1 := slots_words ir plan isl bi (sliceAt ir plan bi k).endPc.toNat ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 (sliceHead ir plan bi k t)
   obtain ⟨h2, h3⟩ := head_words ir plan bi k t
   rw [h2, h3] at h1
-  refine Nat.le_trans h1 ?_
+  refine Nat.le_trans (slice_edge ir plan isl hb _) (Nat.add_le_add_right (Nat.le_trans h1 ?_) _)
   unfold measureSliceWords
   have e : (sliceAt ir plan bi k).startPc = plan.blocks[bi]!.slices[k]!.startPc ∧ (sliceAt ir plan bi k).endPc = plan.blocks[bi]!.slices[k]!.endPc ∧
       measureSliceGuardWords (baseEnv ir plan) (sliceAt ir plan bi k).kind = measureSliceGuardWords (baseEnv ir plan) plan.blocks[bi]!.slices[k]!.kind := by
@@ -197,24 +242,25 @@ theorem slice_words (isl : UInt32) {bi k : Nat} (hb : bi < plan.blocks.size) (hk
   rw [e.1, e.2.1, e.2.2]; omega
 
 theorem slices_words (isl : UInt32) {bi : Nat} (hb : bi < plan.blocks.size) : ∀ (n k : Nat) (t : SlotSt), k + n = plan.blocks[bi]!.slices.size →
-    (loop (sliceNext ir plan isl bi) k n t).buf.bytes.size ≤ t.buf.bytes.size + 4 * measureSlicesWords ir (baseEnv ir plan) (plan.blocks[bi]!.slices.toList.drop k) := by
+    (loop (sliceNext ir plan isl bi) k n t).buf.bytes.size ≤ t.buf.bytes.size + 4 * measureSlicesWords ir (baseEnv ir plan) (plan.blocks[bi]!.slices.toList.drop k) + if k = 0 then 64 else 0 := by
   intro n
   induction n with
-  | zero => exact fun _ _ _ => Nat.le_add_right _ _
+  | zero => exact fun _ _ _ => by simp only [loop]; omega
   | succ n ih =>
     intro k t hk
     refine Nat.le_trans (ih (k + 1) _ (by omega)) ?_
+    rw [ite_eq_right (Nat.succ_ne_zero k)]
     have h := slice_words ir plan isl hb (show k < plan.blocks[bi]!.slices.size by omega) t
     have hk' : k < plan.blocks[bi]!.slices.toList.length := by rw [Array.length_toList]; omega
     rw [List.drop_eq_getElem_cons hk']
-    show _ ≤ _ + 4 * (measureSliceWords _ _ _ + _)
+    show _ ≤ _ + 4 * (measureSliceWords _ _ _ + _) + _
     rw [show plan.blocks[bi]!.slices.toList[k] = plan.blocks[bi]!.slices[k]! by
       rw [Array.length_toList] at hk'; simp [hk']]
     omega
 
-/-- **A block emits no more than its measure**, the jump at the end of an island included. -/
+/-- **A block emits at most 16 words more than its measure**, the jump at the end of an island included. -/
 theorem block_words (isl : UInt32) (stop : Nat) {bi : Nat} (hb : bi < plan.blocks.size) (t : HotSt) :
-    (blockNext ir plan isl stop bi t).buf.bytes.size ≤ t.buf.bytes.size + 4 * measureBlockWords ir (baseEnv ir plan) plan.blocks[bi]! true := by
+    (blockNext ir plan isl stop bi t).buf.bytes.size ≤ t.buf.bytes.size + 4 * measureBlockWords ir (baseEnv ir plan) plan.blocks[bi]! true + 64 := by
   have h := slices_words ir plan isl hb (plan.blocks[bi]!.slices.size - 0) 0 (blockHead plan bi t) (by omega)
   have h1 : (blockHead plan bi t).buf.bytes.size = t.buf.bytes.size + 4 * measureBlockHeaderWords plan.blocks[bi]!.blockMaxCu := emitBlockHeaderToBuf_size ..
   have h2 : (blockNext ir plan isl stop bi t).buf.bytes.size ≤ (blockSlots ir plan isl bi t).buf.bytes.size + 4 := by
@@ -224,7 +270,7 @@ theorem block_words (isl : UInt32) (stop : Nat) {bi : Nat} (hb : bi < plan.block
     · split <;> rw [emitBToTarget_size] <;> exact Nat.le_refl _
     · omega
   have h3 : (blockSlots ir plan isl bi t).buf.bytes.size ≤ _ := h
-  rw [h1, List.drop_zero] at h3
+  rw [h1, List.drop_zero, ite_eq_left rfl] at h3
   unfold measureBlockWords
   simp only [ite_true]
   omega
@@ -324,16 +370,16 @@ theorem parts_spec (hB : plan.blocks.size < 2 ^ 32) : (parts ir plan).2.1.size =
       · omega
   · exact ⟨h0, h2, old⟩
 
-/-- **Blocks `lo` to `hi - 1` span less than their sums say**, by 24 words. -/
+/-- **Blocks `lo` to `hi - 1` span less than their sums say**, by 8 words. -/
 theorem span_le (hB : plan.blocks.size < 2 ^ 32) (isl : UInt32) (stop : Nat) : ∀ (n lo : Nat) (t : HotSt), lo + (n + 1) ≤ plan.blocks.size →
-    (loop (blockNext ir plan isl stop) lo (n + 1) t).buf.bytes.size + 4 * (parts ir plan).2.2[lo]! + 96 ≤ t.buf.bytes.size + 4 * (parts ir plan).2.2[lo + (n + 1)]! := by
+    (loop (blockNext ir plan isl stop) lo (n + 1) t).buf.bytes.size + 4 * (parts ir plan).2.2[lo]! + 32 ≤ t.buf.bytes.size + 4 * (parts ir plan).2.2[lo + (n + 1)]! := by
   intro n
   induction n with
   | zero =>
     intro lo t h
     have h1 := block_words ir plan isl stop (show lo < plan.blocks.size by omega) t
     have h2 := (parts_spec ir plan hB).2.1 lo (by omega)
-    show (blockNext ir plan isl stop lo t).buf.bytes.size + _ + 96 ≤ _ + 4 * (parts ir plan).2.2[lo + 1]!
+    show (blockNext ir plan isl stop lo t).buf.bytes.size + _ + 32 ≤ _ + 4 * (parts ir plan).2.2[lo + 1]!
     rw [h2]; unfold est; omega
   | succ n ih =>
     intro lo t h
@@ -341,7 +387,7 @@ theorem span_le (hB : plan.blocks.size < 2 ^ 32) (isl : UInt32) (stop : Nat) : �
     have h2 := (parts_spec ir plan hB).2.1 lo (by omega)
     have h3 := ih (lo + 1) (blockNext ir plan isl stop lo t) (by omega)
     rw [show lo + 1 + (n + 1) = lo + (n + 1 + 1) by omega, h2] at h3
-    show (loop (blockNext ir plan isl stop) (lo + 1) (n + 1) (blockNext ir plan isl stop lo t)).buf.bytes.size + _ + 96 ≤ _
+    show (loop (blockNext ir plan isl stop) (lo + 1) (n + 1) (blockNext ir plan isl stop lo t)).buf.bytes.size + _ + 32 ≤ _
     unfold est at h3; omega
 
 end Phases

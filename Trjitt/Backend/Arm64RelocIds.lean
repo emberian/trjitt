@@ -112,8 +112,8 @@ theorem slice_ids (isl : UInt32) (bi k : Nat) (t : SlotSt) : (sliceNext ir plan 
   have h1 := slots_ids ir plan isl bi (sliceAt ir plan bi k).endPc.toNat ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 (sliceHead ir plan bi k t)
   have h2 := head_ids ir plan bi k t
   have h3 := (slots_rest (ir := ir) (plan := plan) isl bi (sliceAt ir plan bi k).endPc.toNat ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 (sliceHead ir plan bi k t)).2.1
-  have z : (sliceNext ir plan isl bi k t).offs.size = (sliceSlots ir plan isl bi k t).offs.size := set_size _ _ _
-  have z2 : (sliceNext ir plan isl bi k t).deopts = (sliceHead ir plan bi k t).deopts := h3
+  have z : (sliceNext ir plan isl bi k t).offs.size = (sliceSlots ir plan isl bi k t).offs.size := (bindBody_size _ _ _ _ _).trans (set_size _ _ _)
+  have z2 : (sliceNext ir plan isl bi k t).deopts = (sliceHead ir plan bi k t).deopts := (edge_rest ir plan isl bi k _).2.2.2.2.1.trans h3
   have h1 : (sliceSlots ir plan isl bi k t).offs.size ≤ _ := h1
   rw [z, z2]
   rw [(sliceAt_bounds ir plan bi k).1, (sliceAt_bounds ir plan bi k).2] at h1 h2
@@ -452,7 +452,7 @@ theorem fits_of_code {cfg : CfgSummary} (hnat : cfg.rpoOrder = #[]) (hwf : Targe
       rw [show plan.blocks.size - 1 + 1 = plan.blocks.size by omega] at a
       omega
   have c := islands_ids hp (by omega) (parts_chain ir plan (baseEnv ir plan)) (Nat.le_refl _) (start ir plan)
-  rw [Array.foldl_toList, show (start ir plan).offs.size = plan.blocks.size + 29 from Array.size_replicate, Nat.sub_zero] at c
+  rw [Array.foldl_toList, show (start ir plan).offs.size = plan.blocks.size + 29 + plan.blocks.size from Array.size_replicate, Nat.sub_zero] at c
   have c : (cold ir plan).offs.size ≤ _ := c
   have d := finish_ids (ir := ir) (plan := plan) (cold ir plan)
   show (finish ir plan (cold ir plan)).2.size < 2 ^ 32

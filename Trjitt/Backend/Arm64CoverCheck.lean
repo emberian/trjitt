@@ -80,16 +80,12 @@ theorem sliceB_sound {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) 
       exact bne_iff_ne.mp h3
     · exact wholeAll_sound wf.toPackedIrWf wf.operands hz _ _ h6 q a (by show q < startAt ir plan i k + (stopAt ir plan i k - startAt ir plan i k); omega) b
 
-theorem planB_share {ir : PackedIrProg} {plan : MachPlan} (h : planB ir plan = true) : NoShare ir plan := by
-  simp only [planB, blockB, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.not_eq_true'] at h
-  exact fun i hi => (h.2 i hi).1
-
 theorem planB_slices {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan) (h : planB ir plan = true) :
     ∀ i, i < plan.blocks.size → ∀ k, k < plan.blocks[i]!.slices.size → SliceFit ir plan i k := fun i hi k hk => by
   simp only [planB, blockB, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.not_eq_true'] at h
   have hb := canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
   rw [← getElem!_pos _ i hi] at hb
-  refine sliceB_sound wf ?_ ((h.2 i hi).2 k hk)
+  refine sliceB_sound wf ?_ (h.2 i hi k hk)
   obtain ⟨cfgS, -, hp⟩ := canon.canonical_eq
   have hm := Array.getElem_mem_toList hi
   rw [← getElem!_pos _ i hi] at hm
@@ -106,13 +102,12 @@ theorem planB_slices {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) 
   omega
 
 /-- What the production driver writes is what the phases write. -/
-theorem output_eq {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) : outputB ir plan = outputOk ir plan (fin ir plan) := by
+theorem output_eq (ir : PackedIrProg) (plan : MachPlan) : outputB ir plan = outputOk ir plan (fin ir plan) := by
   unfold outputB
-  rw [body_phases P]
+  rw [body_phases]
 
 theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan)
     (frames : HasFrames ir → Trjitt.Ir.FrameSafe ir) (hp : planB ir plan = true) (ho : outputOk ir plan (fin ir plan) = true) : Covered ir plan := by
-  have P := planB_share hp
   have Fs := planB_slices wf canon hp
   simp only [planB, outputOk, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true', Bool.or_eq_true] at hp ho
   obtain ⟨⟨h1, h2⟩, h4⟩ := hp
@@ -120,7 +115,6 @@ theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf
   exact {
     wf, canon, frames
     start := h1
-    share := P
     fits := ⟨Nat.lt_trans h5 (by decide), h6⟩
     table := fun hc => tableB_sound (h2.resolve_left (by rw [decide_eq_true hc]; decide)) h5
     reloc := h7
@@ -131,7 +125,7 @@ theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf
 theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan)
     (frames : HasFrames ir → Trjitt.Ir.FrameSafe ir) (h : arm64CoverB ir plan = true) : Covered ir plan := by
   simp only [arm64CoverB, Bool.and_eq_true] at h
-  exact covered_of_output wf canon frames h.1 (output_eq (planB_share h.1) ▸ h.2)
+  exact covered_of_output wf canon frames h.1 (output_eq ir plan ▸ h.2)
 
 /-- No slot is an unchecked frame access. -/
 def framelessB (ir : PackedIrProg) : Bool := rangeAll ir (fun op => !frameSlot ir.cfg.stackFrameSize op) ir.numSlots 0

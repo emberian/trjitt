@@ -525,8 +525,15 @@ theorem queues_slice (isl : UInt32) (bi k : Nat) (t : SlotSt) : Queues t (sliceN
       rw [ite_eq_left h]
       exact ⟨by rw [Array.size_push]; omega, fun _ h => h, fun _ h => h, fun _ h => h, fun L lo hlo hs hi => hi.mono (by dsimp only; rw [Array.size_push]; omega)⟩
   have h2 := h1.trans (loop_queues (queues_slot ir plan isl bi (sliceAt ir plan bi k).endPc.toNat) ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 _)
-  have e : (sliceNext ir plan isl bi k t).offs.size = (sliceSlots ir plan isl bi k t).offs.size := set_size _ _ _
-  exact ⟨by rw [e]; exact h2.size, h2.faults, h2.misses, h2.deopts, fun L lo hlo hs hi => by rw [e] at hs ⊢; exact h2.ids L lo hlo hs hi⟩
+  have e : (sliceNext ir plan isl bi k t).offs.size = (sliceSlots ir plan isl bi k t).offs.size := (bindBody_size _ _ _ _ _).trans (set_size _ _ _)
+  obtain ⟨-, -, r1, r2, r3, -, -⟩ := edge_rest ir plan isl bi k (sliceSlots ir plan isl bi k t)
+  have ei : (sliceNext ir plan isl bi k t).ids = (sliceSlots ir plan isl bi k t).ids := by
+    show (_ ++ (_ ++ (_ ++ (_ ++ _))) : List UInt32) = _
+    rw [show (sliceNext ir plan isl bi k t).faults = _ from r1, show (sliceNext ir plan isl bi k t).misses = _ from r2, show (sliceNext ir plan isl bi k t).deopts = _ from r3]; rfl
+  exact ⟨by rw [e]; exact h2.size, fun x hx => by rw [show (sliceNext ir plan isl bi k t).faults = _ from r1]; exact h2.faults x hx,
+    fun x hx => by rw [show (sliceNext ir plan isl bi k t).misses = _ from r2]; exact h2.misses x hx,
+    fun x hx => by rw [show (sliceNext ir plan isl bi k t).deopts = _ from r3]; exact h2.deopts x hx,
+    fun L lo hlo hs hi => by rw [e] at hs ⊢; rw [ei]; exact h2.ids L lo hlo hs hi⟩
 
 theorem queues_block (isl : UInt32) (bi : Nat) (t : HotSt) : Queues (blockHead plan bi t) (blockSlots ir plan isl bi t) :=
   loop_queues (queues_slice ir plan isl bi) _ _ _

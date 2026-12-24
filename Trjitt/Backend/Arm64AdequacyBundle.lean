@@ -22,7 +22,7 @@ open Trjitt.Backend Trjitt.Backend.Arm64Emit Trjitt.Backend.TargetCfgSim Trjitt.
 open Trjitt.Backend.Arm64MemCallProofs (AtWord)
 open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64CoverCheck
 open Trjitt.Backend.Arm64Cold (stepperB cold_of_check InText)
-open Trjitt.Backend.Arm64ProgramWitness (compiled_image lifted_checks arm64FitsB lifted_noShare lifted_fits)
+open Trjitt.Backend.Arm64ProgramWitness (compiled_image lifted_checks arm64FitsB lifted_fits)
 open Trjitt.Backend.Arm64Call (AbiCall)
 open Trjitt.Backend.X64ProgramWitness (lifted_frameSafe)
 open Trjitt.Backend.X64HostOracle (HostSide)
@@ -115,6 +115,7 @@ theorem _root_.Trjitt.Backend.Arm64ProgramSim.Rel.loaded {st : PackedIrState} {m
   | start vm hst he hz hg hF hsp hat C => exact .inl hat.1
   | block i G h => exact .inl h.live.at'.1
   | slot isl i t si u G h => exact .inl h.live.at'.1
+  | edge isl i t G h => exact .inl h.live.at'.1
   | ahead c st' T _ ih => exact ih.imp_right fun ⟨code, vm, hd, r⟩ => ⟨code, vm, .later T hd, r⟩
   | text G h =>
     obtain ⟨_, _, _, _, _, _, _, _, -, ⟨_, on, -⟩, -⟩ := h.at'
@@ -219,7 +220,7 @@ theorem observed_reads {s : Arm64Site} {env : HostEnv} (hc : env.ctx = s.ctx) {c
 
 /-- **Every covered program is adequate.** -/
 def adequateFor {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (hB : stepperB ir plan = true) : AdequateFor ir plan :=
-  have hi : (compileArm64 ir plan).code = image ir plan := compiled_image hC.share
+  have hi : (compileArm64 ir plan).code = image ir plan := compiled_image
   have set : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys), TargetSyscallWf sys →
       Setting ir plan host.call s.base s.fb := fun s sys host hsys =>
     { cov := hC, serves := host.serves, img := hi ▸ host.img, wf := host.wf, room := host.room, deep := fun _ => host.deep, place := fun _ => host.place, sysWf := hsys }
@@ -233,11 +234,11 @@ def adequateFor {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (hB
 
 /-- **Every program entered at an empty slot is adequate**, whatever its blocks are. -/
 def emptyAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (planWf : MachPlanWf ir plan) (he : (ir.getSlot ir.entryPc == .empty) = true)
-    (N : NoShare ir plan) (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) : AdequateFor ir plan :=
+    (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) : AdequateFor ir plan :=
   have hi : (compileArm64 ir plan).code = image ir plan := by
     show applyArm64Fixups (compileArm64Full ir plan).1 (compileArm64Full ir plan).2 = _
     unfold compileArm64Full
-    rw [body_phases N]; rfl
+    rw [body_phases]; rfl
   { sim := fun s _ host _ => emptySim (H := host.call) (base := s.base) (sp := s.fb + 192#64) (ra := s.ra) (fb := s.fb) F R wf planWf host.wf he
     units := fun _ _ _ _ _ => rfl
     accepts := fun _ _ _ _ _ _ hs e => ⟨_, rfl, hs, e.call.sp, hi ▸ e.at', e.call⟩
@@ -253,14 +254,13 @@ def lifted_adequate {ver : Version} {text : ByteArray} {entry : Nat} {prog : Ver
   have canon : CanonicalPlanWf packedSemantics _ (planOf (liftVerifiedProgramWithRaw prog text)) := buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt
   have hfits : outputB (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) = true := hcode.2.elim (lifted_fits verified hsz) fun h => h _ _ rfl
   if he : ((liftVerifiedProgramWithRaw prog text).getSlot (liftVerifiedProgramWithRaw prog text).entryPc == .empty) = true then
-    have N := lifted_noShare verified hsz
     have F : Fits (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) ∧
         relocOk (fin (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text))).1 (fin (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text))).2 = true := by
       unfold outputB at hfits
-      rw [body_phases N] at hfits
+      rw [body_phases] at hfits
       simp only [outputOk, Bool.and_eq_true, decide_eq_true_eq] at hfits
       exact ⟨⟨Nat.lt_trans hfits.1.1.1.1 (by decide), hfits.1.1.1.2⟩, hfits.1.1.2⟩
-    emptyAdequate wf canon.toMachPlanWf he N F.1 F.2
+    emptyAdequate wf canon.toMachPlanWf he F.1 F.2
   else
     have h := lifted_checks verified hsz (show arm64FitsB _ = true by unfold arm64FitsB; rw [Bool.eq_false_iff.mpr he, hfits]; rfl)
     adequateFor (covered_of_check wf canon (fun hF => lifted_frameSafe verified wf ((verifyProgramWithConfig_raw_operandOk verified).1 ▸ hF.fixed wf)) h.1) h.2

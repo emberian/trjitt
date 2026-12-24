@@ -86,7 +86,7 @@ def sliceW (w : Bool) (ir : PackedIrProg) (sl : MachSlice) : Bool :=
     ((match gs with | [g, h] => winRegOf g.winSlot != winRegOf h.winSlot | _ => true) && (coldTakes ir a z 0 && (linearDeoptEnd ir a z == z && wholeAllW w ir z (z - a) a))))
 
 def blockW (w : Bool) (ir : PackedIrProg) (plan : MachPlan) (edges : Array WindowEdges.Entry) (i : Nat) : Bool :=
-  !edges[i]!.reuseNext && (List.range plan.blocks[i]!.slices.size).all fun k => sliceW w ir (edgeSlice plan edges i k)
+  (List.range plan.blocks[i]!.slices.size).all fun k => sliceW w ir (edgeSlice plan edges i k)
 
 def servedW (w : Bool) (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Bool :=
   let s := plan.blocks[i]!.startPc.toNat

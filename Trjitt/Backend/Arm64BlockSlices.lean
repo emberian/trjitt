@@ -40,20 +40,23 @@ theorem sliceIn_succ (k : Nat) : sliceIn ir plan isl i t (k + 1) = sliceNext ir 
   rw [loop_split, Nat.zero_add]
   rfl
 
+/-- Behind the slots and the way into the next block, if there is one, the next slice starts. -/
+theorem sliceIn_buf (k : Nat) : (sliceIn ir plan isl i t (k + 1)).buf = (sliceEdge ir plan isl i k (sliceOut ir plan isl i t k)).buf := by rw [sliceIn_succ]; rfl
+
 theorem sliceIn_all : sliceIn ir plan isl i t plan.blocks[i]!.slices.size = blockSlots ir plan isl i t := rfl
 
 /-- The code and the queues behind slice `k` are part of the block's. -/
-theorem slice_rest {k : Nat} (hk : k ≤ plan.blocks[i]!.slices.size) (X : Nat) :
+theorem slice_rest {k : Nat} (hk : k ≤ plan.blocks[i]!.slices.size) (X : Nat) (hX : k = 0 → bodyAt plan i ≠ X) :
     Keeps X ((sliceIn ir plan isl i t k).buf, (sliceIn ir plan isl i t k).offs) ((blockSlots ir plan isl i t).buf, (blockSlots ir plan isl i t).offs) ∧
     Queues (sliceIn ir plan isl i t k) (blockSlots ir plan isl i t) := by
   have e : blockSlots ir plan isl i t = loop (sliceNext ir plan isl i) k (plan.blocks[i]!.slices.size - k) (sliceIn ir plan isl i t k) := by
     unfold blockSlots sliceIn
     rw [show plan.blocks[i]!.slices.size - 0 = k + (plan.blocks[i]!.slices.size - k) by omega, loop_split, Nat.zero_add]
   rw [e]
-  refine ⟨keeps_slices ir plan X isl i _ _ _, ?_⟩
+  refine ⟨keeps_slices ir plan isl i _ _ _ hX, ?_⟩
   generalize plan.blocks[i]!.slices.size - k = n
   generalize sliceIn ir plan isl i t k = u
-  clear e hk
+  clear e hk hX
   induction n generalizing k u with
   | zero => exact .refl _
   | succ n ih => exact (queues_slice ir plan isl i k u).trans (ih _)
@@ -64,18 +67,22 @@ theorem slots_rest {k : Nat} (hk : k < plan.blocks[i]!.slices.size) :
     (∀ x ∈ (sliceOut ir plan isl i t k).faults.toList, x ∈ (blockSlots ir plan isl i t).faults.toList) ∧
     (∀ x ∈ (sliceOut ir plan isl i t k).misses.toList, x ∈ (blockSlots ir plan isl i t).misses.toList) ∧
     (∀ x ∈ (sliceOut ir plan isl i t k).deopts.toList, x ∈ (blockSlots ir plan isl i t).deopts.toList) := by
-  obtain ⟨a, b⟩ := slice_rest (ir := ir) (plan := plan) isl i t (k := k + 1) hk 0
+  obtain ⟨a, b⟩ := slice_rest (ir := ir) (plan := plan) isl i t (k := k + 1) hk 0 (fun h => absurd h (Nat.succ_ne_zero _))
   rw [sliceIn_succ] at a b
-  exact ⟨a.buf, b.faults, b.misses, b.deopts⟩
+  obtain ⟨g, -, r1, r2, r3, -, -⟩ := edge_rest ir plan isl i k (sliceOut ir plan isl i t k)
+  exact ⟨g.trans a.buf, fun x hx => b.faults x (by show x ∈ (sliceEdge ir plan isl i k _).faults.toList; rw [r1]; exact hx),
+    fun x hx => b.misses x (by show x ∈ (sliceEdge ir plan isl i k _).misses.toList; rw [r2]; exact hx),
+    fun x hx => b.deopts x (by show x ∈ (sliceEdge ir plan isl i k _).deopts.toList; rw [r3]; exact hx)⟩
 
-/-- Behind the slots of the last slice the block's code is complete. -/
-theorem slots_last {k : Nat} (hk : k + 1 = plan.blocks[i]!.slices.size) : (sliceOut ir plan isl i t k).buf = (blockSlots ir plan isl i t).buf := by
-  rw [← sliceIn_all, ← hk, sliceIn_succ]; rfl
+/-- A slice that hands nothing on is complete behind its slots. -/
+theorem slots_next {k : Nat} (h : shares ir plan isl i k = false) : (sliceIn ir plan isl i t (k + 1)).buf = (sliceOut ir plan isl i t k).buf := by
+  rw [sliceIn_buf]; unfold sliceEdge; rw [ite_eq_right (by rw [h]; exact Bool.false_ne_true)]
 
-/-- The next slice starts where the slots of this one end. -/
-theorem slots_next (k : Nat) : (sliceIn ir plan isl i t (k + 1)).buf = (sliceOut ir plan isl i t k).buf := by rw [sliceIn_succ]; rfl
+/-- Behind the last slice the block's code is complete. -/
+theorem slots_last {k : Nat} (hk : k + 1 = plan.blocks[i]!.slices.size) : (sliceIn ir plan isl i t (k + 1)).buf = (blockSlots ir plan isl i t).buf := by
+  rw [← sliceIn_all, ← hk]
 
-theorem grew_in (k : Nat) : Grew (blockHead plan i t).buf (sliceIn ir plan isl i t k).buf := (keeps_slices ir plan 0 isl i k 0 (blockHead plan i t)).buf
+theorem grew_in (k : Nat) : Grew (blockHead plan i t).buf (sliceIn ir plan isl i t k).buf := (keeps_slices ir plan (X := 0) isl i k 0 (blockHead plan i t) (fun _ => by unfold bodyAt; omega)).buf
 
 end
 

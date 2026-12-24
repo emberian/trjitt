@@ -409,6 +409,8 @@ import Trjitt.Backend.Arm64ImageData
 import Trjitt.Backend.Arm64OracleHost
 import Trjitt.Backend.Arm64TxHost
 import Trjitt.Backend.Arm64DriverLayout
+import Trjitt.Backend.Arm64PayNext
+import Trjitt.Backend.Arm64SharedEdge
 import Trjitt.Backend.Arm64ProgramSim
 import Trjitt.Backend.Arm64WinResolver
 import Trjitt.Backend.Arm64PairSlot

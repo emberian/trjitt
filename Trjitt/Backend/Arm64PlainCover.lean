@@ -101,7 +101,7 @@ theorem one_slice (P : X64PlannerCover.Plain ir) (wf : PackedIrWf ir) : ∀ b �
   exact buildMachBlocksLoop_forall _ _ _ (fun b => ∃ c, b.slices = #[⟨b.startPc, b.endPc, 0, c, .plain⟩])
     (fun _ _ _ _ _ _ d hlt => outer_plain ht hlt d) _ _ _ _ _ _ (fun _ h => by cases h)
 
-/-- No block shares a window check. -/
+/-- No block hands a window check to the next one. -/
 theorem edges_plain (ir : PackedIrProg) (bs : Array MachBlock) (h : ∀ i, i < bs.size → ∃ c, bs[i]!.slices = #[⟨bs[i]!.startPc, bs[i]!.endPc, 0, c, .plain⟩]) {i : Nat} (hi : i < bs.size) :
     (WindowEdges.plan ir bs)[i]! = (⟨.plain, false⟩ : WindowEdges.Entry) := by
   have key : ∃ f : Nat → Array WindowEdges.Entry → Array WindowEdges.Entry, (∀ out, f 0 out = out) ∧
@@ -202,8 +202,8 @@ theorem planB_of_plain (wf : TargetIrWf ir) (P : X64PlannerCover.Plain ir) (entr
         obtain ⟨x, e⟩ := insn_at wf P F (mem i hi) h1 h2
         rw [e]
         exact slotB_insn x
-    simp only [blockB, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.not_eq_true']
-    refine ⟨by rw [edges_plain ir _ one hi], fun k hk => ?_⟩
+    simp only [blockB, List.all_eq_true, List.mem_range]
+    intro k hk
     have h0 : k = 0 := by rw [hc] at hk; exact Nat.lt_one_iff.mp hk
     subst h0
     have e : edgeSlice (buildMachPlan ir cfg) (WindowEdges.plan ir (buildMachPlan ir cfg).blocks) i 0 = ⟨(buildMachPlan ir cfg).blocks[i]!.startPc, (buildMachPlan ir cfg).blocks[i]!.endPc, 0, c, .plain⟩ := by

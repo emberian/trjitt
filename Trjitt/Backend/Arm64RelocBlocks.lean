@@ -203,6 +203,14 @@ theorem run_slot (hB : plan.blocks.size + 29 < 2 ^ 32) (hC : ∀ u, Fx plan u �
     rw [ite_eq_right h]
     exact .refl _
 
+theorem coldEnv_ok (hB : plan.blocks.size + 29 < 2 ^ 32) {N : Nat} (hN : plan.blocks.size + 29 ≤ N) (hC : ∀ t, Fx plan t → C t) (isl : UInt32) : EnvOk C N (coldEnv ir plan isl) := by
+  refine env_ok hB hN hC rfl rfl ⟨isl, rfl⟩ (fun _ x hx => ?_)
+  have hx : x ∈ [fid plan 2, fid plan 2, fid plan 3, fid plan 3, fid plan 4, fid plan 5, fid plan 7] := hx
+  have hx : x ∈ ([2, 2, 3, 3, 4, 5, 7] : List UInt32).map (fid plan) := hx
+  exact ⟨fids_lt hB hN _ (by decide) x hx, hC _ (fids_fx _ (by decide) x hx)⟩
+
+instance (isl : UInt32) : BitOk No (coldEnv ir plan isl) := ⟨fun _ h => (Bool.false_ne_true h).elim⟩
+
 /-! ## Slices -/
 
 /-- What is queued has ids of the table, and a miss stub leaves for a cold replay that is queued too. -/
@@ -223,7 +231,7 @@ theorem QOk.grow {f : Array QueuedFaultStub} {m : Array QueuedWinMiss} {d : Arra
 
 /-- One piece of a block: the queues stay in order, and if `C` holds for what is queued behind it, its branches aim well. -/
 def Piece (plan : MachPlan) (C : UInt32 → Prop) (Q : Fixup → Prop) (t u : SlotSt) : Prop :=
-  plan.blocks.size + 29 ≤ t.offs.size → QOk t.faults t.misses t.deopts t.offs.size →
+  plan.blocks.size + 29 + plan.blocks.size ≤ t.offs.size → QOk t.faults t.misses t.deopts t.offs.size →
     t.offs.size ≤ u.offs.size ∧ QOk u.faults u.misses u.deopts u.offs.size ∧ (Cov C u.faults u.misses u.deopts → Cov C t.faults t.misses t.deopts) ∧
     (Cov C u.faults u.misses u.deopts → Run C No Q (t.buf, t.offs) (u.buf, u.offs))
 
@@ -250,7 +258,7 @@ include hB hC hQ
 
 theorem piece_slot (stop k : Nat) (t : SlotSt) : Piece plan C Q t (slotNext ir plan isl bi stop k t) := fun hN hq => by
   have q := queues_slot ir plan isl bi stop k t
-  refine ⟨q.size, ?_, .of_queues q, fun h => run_slot hB hC isl bi stop k t hN h.faults hq.faults hQ⟩
+  refine ⟨q.size, ?_, .of_queues q, fun h => run_slot hB hC isl bi stop k t (by omega) h.faults hq.faults hQ⟩
   have hs := q.size
   have r : (slotNext ir plan isl bi stop k t).misses = t.misses ∧ (slotNext ir plan isl bi stop k t).deopts = t.deopts ∧
       ∀ x ∈ (slotNext ir plan isl bi stop k t).faults.toList, x ∈ t.faults.toList ∨ x.targetId.toNat < (slotNext ir plan isl bi stop k t).offs.size := by
@@ -324,7 +332,24 @@ theorem piece_head (k : Nat) (t : SlotSt) : Piece plan C Q t (sliceHead ir plan 
     rw [ite_eq_left h]
     exact fun hN hq => ⟨by dsimp only; rw [Array.size_push]; omega, hq.grow (by rw [Array.size_push]; omega), id, fun _ => (Run.refl _).push⟩
 
-theorem piece_slice (k : Nat) (t : SlotSt) : Piece plan C Q t (sliceNext ir plan isl bi k t) := by
+omit hQ in
+/-- **The way into the next block** goes to blocks only. -/
+theorem run_edge (hb : bi < plan.blocks.size) (k : Nat) {x : Cur} (t : SlotSt) (hN : plan.blocks.size + 29 + plan.blocks.size ≤ t.offs.size) (r : Run C No Q x (t.buf, t.offs)) :
+    Run C No Q x ((sliceEdge ir plan isl bi k t).buf, t.offs) := by
+  unfold sliceEdge
+  split
+  · rename_i h
+    obtain ⟨-, h1, -, -⟩ := shares_spec ir plan hb h
+    haveI := coldEnv_ok (ir := ir) (C := fun u => C u ∨ No u) hB (show plan.blocks.size + 29 ≤ t.offs.size by omega) (fun u h => .inl (hC u h)) isl
+    haveI : Jmp (fun u => C u ∨ No u) t.offs.size (bi + 1).toUInt32 := ⟨by rw [small_id (by omega)]; omega⟩
+    haveI : Jmp (fun u => C u ∨ No u) t.offs.size (bodyAt plan (bi + 1)).toUInt32 := ⟨size_lt (by unfold bodyAt; omega)⟩
+    refine r.emit (T := No) (N := t.offs.size) ?_ (Nat.le_refl _) (fun _ _ _ h => h.elim)
+    unfold emitSharedEdgeToBuf emitPayToBuf
+    dsimp only
+    split <;> dsimp only <;> infer_instance
+  · exact r
+
+theorem piece_slice (hb : bi < plan.blocks.size) (k : Nat) (t : SlotSt) : Piece plan C Q t (sliceNext ir plan isl bi k t) := by
   have h : Piece plan C Q t (sliceSlots ir plan isl bi k t) := (piece_head bi k t).trans (Piece.loop (fun k t => piece_slot hB hC isl bi hQ _ k t) _ _ _)
   intro hN hq
   obtain ⟨a1, a2, a3, a4⟩ := h hN hq
@@ -340,12 +365,35 @@ theorem piece_slice (k : Nat) (t : SlotSt) : Piece plan C Q t (sliceNext ir plan
         rw [ite_eq_left h, Array.size_push]; exact Nat.le_refl _
     have h2 := (keeps_slots ir plan 0 isl bi (sliceAt ir plan bi k).endPc.toNat ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 (sliceHead ir plan bi k t)).offs.size
     exact Nat.lt_of_lt_of_le h1 h2
-  have z : (sliceNext ir plan isl bi k t).offs.size = (sliceSlots ir plan isl bi k t).offs.size := set_size _ _ _
-  exact ⟨by omega, by rw [z]; exact a2, a3, fun h => ((a4 h).set t.offs.size lt).weak (fun _ h => h.elim) (fun _ h => h)⟩
+  have z : (sliceNext ir plan isl bi k t).offs.size = (sliceSlots ir plan isl bi k t).offs.size := (bindBody_size _ _ _ _ _).trans (set_size _ _ _)
+  obtain ⟨g1, -, r1, r2, r3, -, -⟩ := edge_rest ir plan isl bi k (sliceSlots ir plan isl bi k t)
+  have r1 : (sliceNext ir plan isl bi k t).faults = (sliceSlots ir plan isl bi k t).faults := r1
+  have r2 : (sliceNext ir plan isl bi k t).misses = (sliceSlots ir plan isl bi k t).misses := r2
+  have r3 : (sliceNext ir plan isl bi k t).deopts = (sliceSlots ir plan isl bi k t).deopts := r3
+  rw [r1, r2, r3]
+  refine ⟨by omega, by rw [z]; exact a2, a3, fun h => ?_⟩
+  have e0 : Run C No Q (t.buf, t.offs) ((sliceEdge ir plan isl bi k (sliceSlots ir plan isl bi k t)).buf, (sliceSlots ir plan isl bi k t).offs) :=
+    run_edge (ir := ir) hB hC isl bi hb k (sliceSlots ir plan isl bi k t) (by omega) (a4 h)
+  have e := (e0.set t.offs.size lt).weak (B' := No) (fun _ h => h.elim) (fun _ h => h)
+  show Run C No Q _ (_, bindBody plan bi k _ _)
+  unfold bindBody
+  split
+  · have h0 := (keeps_sliceHead ir plan 0 bi k t).buf
+    have h1 := (keeps_slots ir plan 0 isl bi (sliceAt ir plan bi k).endPc.toNat ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 (sliceHead ir plan bi k t)).buf
+    refine e.label (bodyAt plan bi) _ (by rw [set_size]; unfold bodyAt; omega) (fun hs ha => ?_)
+    have l1 := h0.le
+    have l2 : (sliceHead ir plan bi k t).buf.bytes.size ≤ (sliceSlots ir plan isl bi k t).buf.bytes.size := h1.le
+    have l3 := g1.le
+    have l4 : (sliceEdge ir plan isl bi k (sliceSlots ir plan isl bi k t)).buf.bytes.size < 2 ^ 32 := hs.1
+    have e := small_id (Nat.lt_of_le_of_lt (Nat.le_trans l2 l3) l4)
+    unfold Off
+    rw [e]
+    exact ⟨l1, Nat.le_trans l2 l3, h0.al ha⟩
+  · exact e
 
 /-! ## Blocks -/
 
-theorem run_block (stop : Nat) (t : HotSt) (hb : bi < plan.blocks.size) (hN : plan.blocks.size + 29 ≤ t.offs.size) (hq : QOk t.faults t.misses t.deopts t.offs.size)
+theorem run_block (stop : Nat) (t : HotSt) (hb : bi < plan.blocks.size) (hN : plan.blocks.size + 29 + plan.blocks.size ≤ t.offs.size) (hq : QOk t.faults t.misses t.deopts t.offs.size)
     (ho : ∀ x ∈ t.ooc.toList, x.1.toNat < t.offs.size) :
     let u := blockNext ir plan isl stop bi t
     t.offs.size ≤ u.offs.size ∧ QOk u.faults u.misses u.deopts u.offs.size ∧ (∀ x ∈ u.ooc.toList, x.1.toNat < u.offs.size) ∧
@@ -355,7 +403,7 @@ theorem run_block (stop : Nat) (t : HotSt) (hb : bi < plan.blocks.size) (hN : pl
   have z : (blockHead plan bi t).offs.size = t.offs.size + 1 := by
     show ((t.offs.set! bi _).push 0).size = _
     rw [Array.size_push, set_size]
-  have p : Piece plan C Q (blockHead plan bi t) (blockSlots ir plan isl bi t) := Piece.loop (fun k t => piece_slice hB hC isl bi hQ k t) _ _ _
+  have p : Piece plan C Q (blockHead plan bi t) (blockSlots ir plan isl bi t) := Piece.loop (fun k t => piece_slice hB hC isl bi hQ hb k t) _ _ _
   obtain ⟨a1, a2, a3, a4⟩ := p (by omega) (hq.grow (by omega))
   have a1 : t.offs.size + 1 ≤ u.offs.size := by rw [← z]; exact a1
   have oo : ∀ x ∈ u.ooc.toList, x ∈ t.ooc.toList ∨ x.1 = t.offs.size.toUInt32 := by
@@ -401,7 +449,7 @@ end Pieces
 
 /-- **The blocks of an island.** Its conditional branches go to `Fx`, or to a stub that is queued. -/
 theorem run_hot (hB : plan.blocks.size + 29 < 2 ^ 32) (hC : ∀ u, Fx plan u → C u) (isl : UInt32) (stop : Nat) : ∀ (n lo : Nat) (t : HotSt), lo + n ≤ plan.blocks.size →
-    plan.blocks.size + 29 ≤ t.offs.size → QOk t.faults t.misses t.deopts t.offs.size → (∀ x ∈ t.ooc.toList, x.1.toNat < t.offs.size) →
+    plan.blocks.size + 29 + plan.blocks.size ≤ t.offs.size → QOk t.faults t.misses t.deopts t.offs.size → (∀ x ∈ t.ooc.toList, x.1.toNat < t.offs.size) →
     (∀ k, k < n → ∀ f : Fixup, (loop (blockNext ir plan isl stop) lo k t).buf.bytes.size ≤ f.1.toNat → f.1.toNat + 4 ≤ (loop (blockNext ir plan isl stop) lo (k + 1) t).buf.bytes.size →
       nearIn ir plan isl f.2.1 = true → (slotEnv ir plan isl (lo + k) (baseEnv ir plan).sharedTraps).bitNear f.2.1 = true → Q f) →
     let u := loop (blockNext ir plan isl stop) lo n t

@@ -85,9 +85,9 @@ def sliceB (ir : PackedIrProg) (sl : MachSlice) : Bool :=
   else walkAll ir (heldB ir.cfg.stackFrameSize gs z) z (z - a + 1) a && (gs.all (fun g => decide (g.baseReg.toNat < 11) && decide (0 < g.span.toNat)) &&
     ((match gs with | [g, h] => winRegOf g.winSlot != winRegOf h.winSlot | _ => true) && (coldTakes ir a z 0 && (linearDeoptEnd ir a z == z && wholeAll ir z (z - a) a))))
 
-/-- No window crosses the end of block `i`, and each of its slices passes. -/
+/-- Each slice of block `i` passes. -/
 def blockB (ir : PackedIrProg) (plan : MachPlan) (edges : Array WindowEdges.Entry) (i : Nat) : Bool :=
-  !edges[i]!.reuseNext && (List.range plan.blocks[i]!.slices.size).all fun k => sliceB ir (edgeSlice plan edges i k)
+  (List.range plan.blocks[i]!.slices.size).all fun k => sliceB ir (edgeSlice plan edges i k)
 
 /-- The planner's table has the block of every leader. -/
 def tableB (ir : PackedIrProg) (plan : MachPlan) : Bool :=

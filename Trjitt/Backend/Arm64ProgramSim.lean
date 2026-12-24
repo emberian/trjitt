@@ -1,5 +1,5 @@
 import Trjitt.Backend.Arm64Overrun
-import Trjitt.Backend.Arm64PairSlot
+import Trjitt.Backend.Arm64SharedEdge
 import Trjitt.Backend.X64ProgramSim
 import Trjitt.Backend.X64ReturnSites
 import Trjitt.Backend.X64FrameSafe
@@ -111,7 +111,7 @@ def Headed (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) 
   ∃ n u, StepN (oracleMachine H) n m (u, m.2) ∧
     ((Live ir plan env base sp ra fb st (left ir plan i (startAt ir plan i k)) (word (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k))) u ∧ Held ir.version env (checks ir plan i k) st u) ∨
      (∃ c st1, GPath ir sys c st st1 ∧ Guest ir sys st1 m.2 ∧ st1.vm.pc = stopAt ir plan i k ∧ (left ir plan i (stopAt ir plan i k) : Int) ≤ st1.vm.cu.toInt ∧
-        Live ir plan env base sp ra fb st1 (left ir plan i (stopAt ir plan i k)) (word (sliceOut ir plan isl.islandId i t k)) u) ∨
+        Live ir plan env base sp ra fb st1 (left ir plan i (stopAt ir plan i k)) (word (sliceIn ir plan isl.islandId i t (k + 1))) u) ∨
      ∃ code vm, Fated ir sys code vm st ∧ ∃ n' v, 1 ≤ n' ∧ StepN (oracleMachine H) n' (u, m.2) v ∧ O code vm v.1)
 
 /-- **What the cold stepper owes a program**: its underfunded blocks and, with `W` for the host in front of a word of the text, the way
@@ -166,6 +166,8 @@ inductive Rel (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrPro
   | block {st : PackedIrState} {m : ArmState × HostSide} (i : Nat) (G : Guest ir sys st m.2) (h : AtBlock ir plan env base sp ra fb i st m.1) : Rel O ir plan H base sp ra fb W st m
   /-- In front of a slot. -/
   | slot {st : PackedIrState} {m : ArmState × HostSide} (isl : Arm64Island) (i : Nat) (t : HotSt) (si : Nat) (u : SlotSt) (G : Guest ir sys st m.2) (h : Front ir plan env base sp ra fb isl i t si u st m.1) : Rel O ir plan H base sp ra fb W st m
+  /-- Behind the loads of a slice that hands its windows on to the next block. -/
+  | edge {st : PackedIrState} {m : ArmState × HostSide} (isl : Arm64Island) (i : Nat) (t : HotSt) (G : Guest ir sys st m.2) (h : AtEdge ir plan env base sp ra fb isl i t st m.1) : Rel O ir plan H base sp ra fb W st m
   /-- The host has done the guest's next step already. -/
   | ahead {st : PackedIrState} {m : ArmState × HostSide} (c : Nat) (st' : PackedIrState) (h : Took ir sys c st st') (h' : Rel O ir plan H base sp ra fb W st' m) : Rel O ir plan H base sp ra fb W st m
   /-- In the stepper, in front of a word of the program's text. -/
@@ -279,7 +281,7 @@ theorem boundary_same {st : PackedIrState} {n : Nat} {s t : ArmState} (h : Bound
   exact ⟨hf.err, (hf.gpr _ (key _)).trans h.2.1, fun i => (hf.gpr _ (key _)).trans (h.2.2 i)⟩
 
 theorem grew_block (isl : Arm64Island) (i : Nat) (t : HotSt) : Grew (blockHead plan i t).buf (blockNext ir plan isl.islandId isl.endBlk i t).buf := by
-  have h := (slice_rest (ir := ir) (plan := plan) isl.islandId i t (Nat.zero_le _) 0).1.buf
+  have h := (slice_rest (ir := ir) (plan := plan) isl.islandId i t (Nat.zero_le _) 0 (fun _ => by unfold bodyAt; omega)).1.buf
   have e : Grew (blockSlots ir plan isl.islandId i t).buf (blockNext ir plan isl.islandId isl.endBlk i t).buf := by
     show Grew _ (islandJump _ _ _ _ _)
     unfold islandJump; infer_instance
@@ -291,40 +293,6 @@ theorem block_word (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.bloc
   have k : Grew t.buf (blockHead plan i t).buf := by unfold blockHead; infer_instance
   have g := k.trans (grew_block (ir := ir) isl i t)
   exact word_of_offset B.al (by rw [small_id (by omega)]; exact B.here) (Nat.le_trans g.le B.ext.bytesPrefix.1) X.cov.fits.code
-
-/-! ### The head of a slice -/
-
-theorem guards_pc (d : UInt32) : ∀ (l : List WindowGuardPlan) (t : SlotSt), (l.foldl (guardNext d) t).pc = t.pc ∧ (l.foldl (guardNext d) t).cu = t.cu
-  | [], _ => ⟨rfl, rfl⟩
-  | g :: l, t => by have h := guards_pc d l (guardNext d t g); exact ⟨h.1, h.2⟩
-
-theorem head_pc (i k : Nat) (t : SlotSt) : (sliceHead ir plan i k t).pc = startAt ir plan i k ∧ (sliceHead ir plan i k t).cu = (sliceAt ir plan i k).cuConsumedBefore.toNat := by
-  unfold sliceHead
-  dsimp only
-  split
-  · exact ⟨rfl, rfl⟩
-  · exact guards_pc _ _ _
-
-theorem head_grew (i k : Nat) (t : SlotSt) : Grew t.buf (sliceHead ir plan i k t).buf := (keeps_sliceHead ir plan 0 i k t).buf
-
-/-- No checks, no words. -/
-theorem head_plain {i k : Nat} (t : SlotSt) (h : checks ir plan i k = []) : (sliceHead ir plan i k t).buf = t.buf := by
-  unfold sliceHead
-  dsimp only
-  rw [show guardsOf (sliceAt ir plan i k).kind = [] from h]
-  rfl
-
-/-- **The first slot of slice `k`.** -/
-theorem inBlock_head (C : Covered ir plan) {isl : Arm64Island} {i k : Nat} {t : HotSt} (hi : i < plan.blocks.size) (B : BlockAt ir plan isl i t) (hp : (isl, t) = pickAt ir plan i)
-    (hk : k < plan.blocks[i]!.slices.size) : InBlock ir plan isl i t k (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)) := by
-  have S := C.shape hi hk
-  obtain ⟨e1, e2⟩ := head_pc (ir := ir) (plan := plan) i k (sliceIn ir plan isl.islandId i t k)
-  have run : SlotRun ir plan isl.islandId i (stopAt ir plan i k) (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)) (sliceOut ir plan isl.islandId i t k) :=
-    slotRun_loop isl.islandId i _ _ 0 _ (by rw [e1]; have := S.lt; show stopAt ir plan i k ≤ startAt ir plan i k + (stopAt ir plan i k - startAt ir plan i k - 0); omega)
-  have g0 : Grew t.buf (blockHead plan i t).buf := by unfold blockHead; infer_instance
-  have g := (g0.trans (grew_in (ir := ir) isl.islandId i t k)).trans (head_grew (ir := ir) (plan := plan) i k _)
-  have small := Nat.lt_of_le_of_lt (Nat.le_trans ((run.keeps 0).buf.trans (grew_tail isl t hk)).le B.ext.bytesPrefix.1) C.fits.code
-  exact ⟨hi, B, hp, hk, S, run, g.wf small B.wf, g.al B.al, by rw [e1]; exact S.lead, by rw [e1]; exact Nat.le_refl _, by rw [e1, e2]; exact S.cu⟩
 
 /-- Every operation of a slice is charged for, and ends where the next one starts. -/
 theorem Covered.meta (C : Covered ir plan) {i k q : Nat} (hi : i < plan.blocks.size) (hk : k < plan.blocks[i]!.slices.size) (hs : Strides ir (startAt ir plan i k) q) (hlt : q < stopAt ir plan i k) :
@@ -366,7 +334,7 @@ theorem last_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   rw [eL] at L
   generalize hu : blockSlots ir plan isl.islandId i t = u at L
   have g0 : Grew t.buf (blockHead plan i t).buf := by unfold blockHead; infer_instance
-  have gu : Grew t.buf u.buf := by rw [← hu]; exact g0.trans (slice_rest (ir := ir) (plan := plan) isl.islandId i t (Nat.zero_le _) 0).1.buf
+  have gu : Grew t.buf u.buf := by rw [← hu]; exact g0.trans (slice_rest (ir := ir) (plan := plan) isl.islandId i t (Nat.zero_le _) 0 (fun _ => by unfold bodyAt; omega)).1.buf
   have gt : Grew u.buf (blockNext ir plan isl.islandId isl.endBlk i t).buf := by
     rw [← hu]
     show Grew _ (islandJump _ _ _ _ _)
@@ -462,18 +430,17 @@ theorem leave_of (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys ba
     (next : k + 1 < plan.blocks[i]!.slices.size → ∀ (st : PackedIrState) (m : ArmState × HostSide), Guest ir sys st m.2 → AtSlice ir plan env base sp ra fb isl i t (k + 1) st m.1 →
       ∃ n m', StepN (oracleMachine H) n m m' ∧ Ready O ir plan H base sp ra fb W st m')
     {st : PackedIrState} {m : ArmState × HostSide} (G : Guest ir sys st m.2) (hpc : st.vm.pc = stopAt ir plan i k) (hf : (left ir plan i (stopAt ir plan i k) : Int) ≤ st.vm.cu.toInt)
-    (L : Live ir plan env base sp ra fb st (left ir plan i (stopAt ir plan i k)) (word (sliceOut ir plan isl.islandId i t k)) m.1) :
+    (L : Live ir plan env base sp ra fb st (left ir plan i (stopAt ir plan i k)) (word (sliceIn ir plan isl.islandId i t (k + 1))) m.1) :
     ∃ n m', StepN (oracleMachine H) n m m' ∧ Rel O ir plan H base sp ra fb W st m' := by
   rcases (X.cov.shape hi hk).next with ⟨h1, -, e⟩ | ⟨h1, e⟩
   · obtain ⟨n, m', run, r⟩ := next h1 st m G ⟨hi, B, hp, h1, by rw [e]; exact hpc, by
       rw [e]
-      have ew : word (sliceIn ir plan isl.islandId i t (k + 1)) = word (sliceOut ir plan isl.islandId i t k) := by unfold word; rw [slots_next]
-      rw [ew]; exact L, by rw [e]; exact hf⟩
+      exact L, by rw [e]; exact hf⟩
     exact ⟨n, m', run, r.rel⟩
   · have hz : left ir plan i (stopAt ir plan i k) = 0 := blockCuSum_of_ge ir (by omega)
     rw [hz] at L
     obtain ⟨n, m', r, S⟩ := last_moves (W := W) X hO (m := m) hi (fun _ => G.reach) (hpc.trans e) (by
-      have ew : behind ir plan i = word (sliceOut ir plan isl.islandId i t k) := by
+      have ew : behind ir plan i = word (sliceIn ir plan isl.islandId i t (k + 1)) := by
         unfold behind word lastAt
         rw [← hp, slots_last isl.islandId i t h1]
       rw [ew]; exact L)
@@ -517,14 +484,18 @@ theorem enter_slice (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
 /-- **Behind a slot**: in front of the next one, or on to the next slice or block. -/
 theorem after_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {isl : Arm64Island} {i si : Nat} {t : HotSt} {u : SlotSt} {st : PackedIrState} {s : ArmState} {g : HostSide}
     (I : InBlock ir plan isl i t si u) (hle : u.pc ≤ stopAt ir plan i si) (G : Guest ir sys st g) (hpc : st.vm.pc = u.pc) (hf : (left ir plan i u.pc : Int) ≤ st.vm.cu.toInt)
-    (L : Live ir plan env base sp ra fb st (left ir plan i u.pc) (word u) s) (Hd : u.pc < stopAt ir plan i si → Held ir.version env (checks ir plan i si) st s) :
+    (L : Live ir plan env base sp ra fb st (left ir plan i u.pc) (word u) s) (Hd : u.pc < stopAt ir plan i si ∨ shares ir plan isl.islandId i si = true → Held ir.version env (checks ir plan i si) st s) :
     ∃ k m', StepN (oracleMachine H) k (s, g) m' ∧ Rel O ir plan H base sp ra fb W st m' := by
   by_cases hlt : u.pc < stopAt ir plan i si
-  · exact ⟨0, (s, g), .zero _, .slot isl i t si u G ⟨I, hlt, L, hpc, hf, Hd hlt⟩⟩
+  · exact ⟨0, (s, g), .zero _, .slot isl i t si u G ⟨I, hlt, L, hpc, hf, Hd (.inl hlt)⟩⟩
   · have he : u.pc = stopAt ir plan i si := by omega
     have eo := I.run.over (by omega)
+    by_cases hs : shares ir plan isl.islandId i si = true
+    · obtain ⟨rfl, -⟩ := shared_of I.lt hs
+      exact ⟨0, (s, g), .zero _, .edge isl i t G ⟨I.lt, I.block, I.pick, hs, hpc.trans he, by rw [← he, ← eo]; exact L, by rw [← he]; exact hf, Hd (.inr hs)⟩⟩
+    have hs := Bool.eq_false_iff.mpr hs
     refine leave_of X hO I.lt I.block I.pick I.idx (fun _ st m G A => enter_slice X hO hcold _ (si + 1) (Nat.le_add_left _ _) st m G A) (m := (s, g)) G (hpc.trans he) (by rw [← he]; exact hf) ?_
-    rw [← he, ← eo]; exact L
+    rw [show word (sliceIn ir plan isl.islandId i t (si + 1)) = word (sliceOut ir plan isl.islandId i t si) by unfold word; rw [slots_next _ _ _ hs], ← he, ← eo]; exact L
 
 theorem access_direct {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (ha : (match op with | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastWinLoad .. | .fastWinStoreReg .. => true | _ => false) = true)
     (h1 : gs = [] → SlotOk F op) (h2 : gs ≠ [] → heldSlot F gs op = true) : Direct F gs op := by
@@ -569,18 +540,22 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   have S := F.blk.shape
   have str := F.blk.strideIn
   have fit := X.cov.slices i F.blk.lt si F.blk.idx
+  -- the last slot of a slice that hands its windows on keeps them too
+  have kept : shares ir plan isl.islandId i si = true → ∀ q, startAt ir plan i si ≤ q → q < stopAt ir plan i si → ∀ g ∈ checks ir plan i si, (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0 := fun hs q h1 h2 g hg => by
+    obtain ⟨rfl, Sh⟩ := shared_of F.blk.lt hs
+    exact Sh.base g hg (fit.wf g hg).1 q h1 h2
   cases two : pairAt ir plan i si u with
   | some p =>
     obtain ⟨a1, a2, hs1, st1⟩ := pair_access two
     have str1 : Strides ir (startAt ir plan i si) (u.pc + 1) := str.trans (by have := Strides.step (ir := ir) (a := u.pc) (.refl _); rwa [st1] at this)
     have hne : ∀ {gs : List WindowGuardPlan} {w : WindowGuardPlan}, w ∈ gs → gs ≠ [] := fun h e => by rw [e] at h; cases h
-    obtain ⟨M1, M2, M3, M4, s1, s2, t', R⟩ := F.pair X two G.valid (G.framePos X) (access_direct a1 (fun h => fit.plain h _ str F.inS) (fun h => (fit.held h _ str F.inS).slot))
+    obtain ⟨M1, M2, M3, M4, s1, s2, t', R⟩ := F.pair (K := u.pc + 2 < stopAt ir plan i si ∨ shares ir plan isl.islandId i si = true) X two G.valid (G.framePos X) (access_direct a1 (fun h => fit.plain h _ str F.inS) (fun h => (fit.held h _ str F.inS).slot))
       (access_direct a2 (fun h => fit.plain h _ str1 hs1) (fun h => (fit.held h _ str1 hs1).slot))
       (fun g hg => (fit.held (hne hg) _ str F.inS).base (by rw [st1]; exact hs1) g hg)
-      (fun h g hg => (fit.held (hne hg) _ str1 hs1).base (by
+      (fun h g hg => h.elim (fun h => (fit.held (hne hg) _ str1 hs1).base (by
         have hm := (heldSlot_meta (fit.held (hne hg) _ str1 hs1).slot).1
         have : (ir.getSlot (u.pc + 1)).slotStride = 1 := by revert a2; cases ir.getSlot (u.pc + 1) <;> first | exact fun h => absurd h Bool.false_ne_true | exact fun _ => rfl
-        omega) g hg)
+        omega) g hg) (fun h => kept h _ str1.le hs1 g hg))
     have hbd := X.cov.bounds F.blk.lt
     have hin := F.blk.inside F.inS
     have hle := S.le
@@ -662,7 +637,7 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       by_cases hc : checks ir plan i si = []
       · rw [hc]; exact fun _ h => absurd h List.not_mem_nil
       · have Hk := fit.held hc _ str F.inS
-        exact win _ Hk.slot F.held (Hk.base (by rw [hm.2.1, ← e3]; exact hlt)))
+        exact win _ Hk.slot F.held (hlt.elim (fun hlt => Hk.base (by rw [hm.2.1, ← e3]; exact hlt)) (fun h => kept h _ str.le F.inS)))
     exact .inl ⟨_, _, _, m', took, run.trans r2, rel⟩
   | jump hc took run lay ends lands inside live =>
     rw [A.pc] at hc ends lands
@@ -751,6 +726,26 @@ theorem header (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t 
     refine ⟨_, s', h1, fin' h1 h2 ?_ h4⟩
     rw [hword, ← Nat.add_assoc]; exact h3
 
+/-- **Over a shared edge.** -/
+theorem edge_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) {isl : Arm64Island} {i : Nat} {t : HotSt} {st : PackedIrState} {m : ArmState × HostSide}
+    (G : Guest ir sys st m.2) (E : AtEdge ir plan env base sp ra fb isl i t st m.1) : Moves O ir plan H base sp ra fb W st m := by
+  obtain ⟨-, Sh⟩ := shared_of E.lt E.share
+  have hbd := X.cov.bounds E.lt
+  have hstop := Sh.stop
+  have S := X.cov.shape E.lt (X.cov.first E.lt).1
+  have hlt : stopAt ir plan i 0 < plan.blocks[i]!.endPc.toNat := by omega
+  obtain ⟨-, one, -, -, hns⟩ := jcc_meta Sh.branch
+  have hf := E.fund
+  have hl := blockCuSum_of_lt ir hlt
+  obtain ⟨st', k, s', took, run, lay, R⟩ := edge_step (sys := sys) (H := H) X E
+  have G' := G.step (by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; unfold left at hf; omega) (by rw [E.pc]; omega) E.live.cold (fun h => by rw [E.pc]; exact hns h) lay took
+  refine .inl ⟨_, st', k, (s', m.2), took, stepN_oracle H m.2 run, ?_⟩
+  cases R with
+  | jump ends lands inside live =>
+    exact (arrive X hO (m := (s', m.2)) (fun _ => G'.reach) (.inr ⟨inside, (X.cov.leads E.lt).lands X.cov.heads (S.lead.trans S.run) hlt ends lands inside⟩) live).rel G'
+  | label lt pc live => exact .block (i + 1) G' ⟨lt, pc, live⟩
+  | front isl' t' u h => exact .slot isl' (i + 1) t' 0 u G' h
+
 /-- What is ready is matched. -/
 theorem Ready.moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {st : PackedIrState} {m : ArmState × HostSide} (h : Ready O ir plan H base sp ra fb W st m) :
     Moves O ir plan H base sp ra fb W st m := by
@@ -801,6 +796,7 @@ theorem rel_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys b
   | start vm hst he hz hg hF hsp hat C => subst hst; exact start_moves X hO hcold he hz hg hF hsp hat C
   | block i G h => exact block_moves X hO hcold G h
   | slot isl i t si u G h => exact slot_moves X hO hcold G h
+  | edge isl i t G h => exact edge_moves X hO G h
   | ahead c st' h h' => exact .inl ⟨c, st', 0, m, h, .zero _, h'⟩
   | text G h =>
     obtain ⟨s, g⟩ := m

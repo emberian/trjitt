@@ -408,7 +408,7 @@ theorem headed (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t 
     revert hc; show guardsOf _ ≠ [] → _; cases guardsOf (sliceAt ir plan i k).kind <;> simp)
   -- what the slots behind the checks keep
   have run := I.run
-  have tail := fun Y => (slice_rest (ir := ir) (plan := plan) isl.islandId i t (k := k + 1) A.idx Y).1
+  have tail := fun Y => (slice_rest (ir := ir) (plan := plan) isl.islandId i t (k := k + 1) A.idx Y (fun h => absurd h (Nat.succ_ne_zero _))).1
   have ids : (blockSlots ir plan isl.islandId i t).offs.size < 2 ^ 32 := B.ids
   have ext := ((((run.keeps 0).buf).trans (grew_tail isl t A.idx)).ext (Nat.lt_of_le_of_lt B.ext.bytesPrefix.1 F.code)).trans B.ext
   have code := ext.bytesPrefix.1
@@ -422,7 +422,7 @@ theorem headed (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t 
       have := A.idx
       rw [show plan.blocks[i]!.slices.size - 0 = (k + 1) + (plan.blocks[i]!.slices.size - (k + 1)) by omega, loop_split, Nat.zero_add]
     rw [e]
-    exact (slices_uses ir plan isl.islandId i _ _ _).1 (by rw [sliceIn_succ]; exact ql.trans h)
+    exact (slices_uses ir plan isl.islandId i _ _ _).1 (by rw [sliceIn_succ]; exact (edge_rest ir plan isl.islandId i k _).2.2.2.2.2.1.trans (ql.trans h))
   have uwr : (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)).wr = true → (cold ir plan).wr = true := fun h => by
     refine B.uses.2 ?_
     have e : blockSlots ir plan isl.islandId i t = loop (sliceNext ir plan isl.islandId i) (k + 1) (plan.blocks[i]!.slices.size - (k + 1)) (sliceIn ir plan isl.islandId i t (k + 1)) := by
@@ -430,28 +430,39 @@ theorem headed (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t 
       have := A.idx
       rw [show plan.blocks[i]!.slices.size - 0 = (k + 1) + (plan.blocks[i]!.slices.size - (k + 1)) by omega, loop_split, Nat.zero_add]
     rw [e]
-    exact (slices_uses ir plan isl.islandId i _ _ _).2 (by rw [sliceIn_succ]; exact qw.trans h)
+    exact (slices_uses ir plan isl.islandId i _ _ _).2 (by rw [sliceIn_succ]; exact (edge_rest ir plan isl.islandId i k _).2.2.2.2.2.2.trans (qw.trans h))
   -- a label bound at or in front of the head keeps its offset
   have hzh : (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)).offs.size ≤ (sliceOut ir plan isl.islandId i t k).offs.size := (run.keeps 0).offs.size
   have hzo : (sliceOut ir plan isl.islandId i t k).offs.size ≤ (blockSlots ir plan isl.islandId i t).offs.size := by
     have h := (tail 0).offs.size
     rw [sliceIn_succ] at h
-    exact Nat.le_trans (Nat.le_of_eq (Arm64Driver.set_size _ _ _).symm) h
+    refine Nat.le_trans (Nat.le_of_eq ?_) h
+    unfold sliceNext; dsimp only; rw [bindBody_size, Arm64Driver.set_size]
   have hz0 : (sliceIn ir plan isl.islandId i t k).offs.size + 2 ≤ (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)).offs.size := by
     rw [e0]
     refine Nat.le_trans ?_ (keeps_guards 0 _ _ (checksFrom plan i (sliceAt ir plan i k) (sliceIn ir plan isl.islandId i t k))).offs.size
     show _ ≤ (((sliceIn ir plan isl.islandId i t k).offs.push 0).push 0).size
     rw [Array.size_push, Array.size_push]; exact Nat.le_refl _
+  have low : bodyAt plan i < (sliceIn ir plan isl.islandId i t k).offs.size := by
+    have h1 := B.room
+    have h2 : t.offs.size ≤ (blockHead plan i t).offs.size := by unfold blockHead; dsimp only; rw [Array.size_push, Arm64Driver.set_size]; omega
+    have h3 : (blockHead plan i t).offs.size ≤ (sliceIn ir plan isl.islandId i t k).offs.size := (keeps_slices ir plan (X := 0) isl.islandId i k 0 (blockHead plan i t) (fun _ => by unfold bodyAt; omega)).offs.size
+    have := A.lt
+    unfold bodyAt; omega
   have label : ∀ Y, (sliceIn ir plan isl.islandId i t k).offs.size < Y → Y < (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)).offs.size → (blockSlots ir plan isl.islandId i t).offs[Y]! = (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k)).offs[Y]! := fun Y h1 h2 => by
-    have t1 := (tail Y).offs.keep ids (by rw [sliceIn_succ]; show Y < (Array.set! _ _ _).size; rw [Arm64Driver.set_size]; have := (run.keeps 0).offs.size; exact Nat.lt_of_lt_of_le h2 this)
+    have h3 := (run.keeps 0).offs.size
+    have t1 := (tail Y).offs.keep ids (by rw [sliceIn_succ]; unfold sliceNext; dsimp only; rw [bindBody_size, Arm64Driver.set_size]; exact Nat.lt_of_lt_of_le h2 h3)
     refine t1.trans ?_
-    rw [sliceIn_succ]
-    show ((sliceSlots ir plan isl.islandId i k (sliceIn ir plan isl.islandId i t k)).offs.set! _ _)[Y]! = _
-    rw [Arm64Driver.set_get_ne _ (by rw [Arm64Driver.small_id (by omega)]; omega)]
-    have r1 := (run.keeps Y).offs.keep (Nat.lt_of_le_of_lt hzo ids) h2
-    exact r1
+    have e : (sliceIn ir plan isl.islandId i t (k + 1)).offs[Y]! = (sliceSlots ir plan isl.islandId i k (sliceIn ir plan isl.islandId i t k)).offs[Y]! := by
+      rw [sliceIn_succ]
+      unfold sliceNext bindBody
+      dsimp only
+      split
+      · rw [Arm64Driver.set_get_ne _ (by omega), Arm64Driver.set_get_ne _ (by rw [Arm64Driver.small_id (by omega)]; omega)]
+      · rw [Arm64Driver.set_get_ne _ (by rw [Arm64Driver.small_id (by omega)]; omega)]
+    exact e.trans ((run.keeps Y).offs.keep (Nat.lt_of_le_of_lt hzo ids) h2)
   -- the word behind the slice
-  have back : wordOf (fin ir plan).2 (sliceIn ir plan isl.islandId i t k).offs.size.toUInt32 = word (sliceSlots ir plan isl.islandId i k (sliceIn ir plan isl.islandId i t k)) := by
+  have back : wordOf (fin ir plan).2 (sliceIn ir plan isl.islandId i t k).offs.size.toUInt32 = word (sliceIn ir plan isl.islandId i t (k + 1)) := by
     have hlt : (sliceIn ir plan isl.islandId i t k).offs.size < (sliceSlots ir plan isl.islandId i k (sliceIn ir plan isl.islandId i t k)).offs.size :=
       Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right (by decide)) (Nat.le_trans hz0 hzh)
     have hx := (B.deopts _ (sd { targetId := ((sliceIn ir plan isl.islandId i t k).offs.push 0).size.toUInt32, slice := sliceAt ir plan i k, resumeTarget := (sliceIn ir plan isl.islandId i t k).offs.size.toUInt32, blockMaxCu := plan.blocks[i]!.blockMaxCu.toNat } (by
@@ -460,17 +471,21 @@ theorem headed (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t 
     dsimp only at hx
     unfold wordOf word
     rw [hx, Arm64Driver.small_id (by omega)]
-    have t1 := (tail (sliceIn ir plan isl.islandId i t k).offs.size).offs.keep ids (by rw [sliceIn_succ]; show _ < (Array.set! _ _ _).size; rw [Arm64Driver.set_size]; exact hlt)
+    have hsz : (sliceIn ir plan isl.islandId i t (k + 1)).offs.size = (sliceSlots ir plan isl.islandId i k (sliceIn ir plan isl.islandId i t k)).offs.size := by
+      rw [sliceIn_succ]; unfold sliceNext; dsimp only; rw [bindBody_size, Arm64Driver.set_size]
+    have t1 := (tail (sliceIn ir plan isl.islandId i t k).offs.size).offs.keep ids (by dsimp only; omega)
     rw [show (blockSlots ir plan isl.islandId i t).offs[(sliceIn ir plan isl.islandId i t k).offs.size]! = _ from t1]
-    show (sliceIn ir plan isl.islandId i t (k + 1)).offs[(sliceIn ir plan isl.islandId i t k).offs.size]!.toNat / 4 = _
-    rw [sliceIn_succ]
-    show ((sliceSlots ir plan isl.islandId i k (sliceIn ir plan isl.islandId i t k)).offs.set! _ _)[(sliceIn ir plan isl.islandId i t k).offs.size]!.toNat / 4 = _
-    rw [Arm64Driver.small_id (by omega), Arm64Driver.set_get _ hlt, Arm64Driver.small_id]
-    have h1 := (grew_tail (ir := ir) (plan := plan) (i := i) isl t A.idx).le
-    have h2 := B.ext.bytesPrefix.1
-    have h3 := F.code
-    have h1' : (sliceSlots ir plan isl.islandId i k (sliceIn ir plan isl.islandId i t k)).buf.bytes.size ≤ _ := h1
-    omega
+    have h2 : (sliceIn ir plan isl.islandId i t (k + 1)).buf.bytes.size < 2 ^ 32 := Nat.lt_of_le_of_lt (Nat.le_trans ((tail 0).buf.trans (show Grew _ (blockNext ir plan isl.islandId isl.endBlk i t).buf by
+      show Grew _ (islandJump _ _ _ _ _); unfold islandJump; infer_instance)).le B.ext.bytesPrefix.1) F.code
+    have e : (sliceIn ir plan isl.islandId i t (k + 1)).offs[(sliceIn ir plan isl.islandId i t k).offs.size]! = (sliceIn ir plan isl.islandId i t (k + 1)).buf.bytes.size.toUInt32 := by
+      rw [sliceIn_succ]
+      unfold sliceNext bindBody
+      dsimp only
+      split
+      · rw [Arm64Driver.set_get_ne _ (Nat.ne_of_lt low), Arm64Driver.small_id (by omega), Arm64Driver.set_get _ hlt]
+      · rw [Arm64Driver.small_id (by omega), Arm64Driver.set_get _ hlt]
+    dsimp only
+    rw [e, Arm64Driver.small_id h2]
   -- the replay, from its stub
   have replay : ∀ {n : Nat} {s : ArmState}, StepN (oracleMachine H) n m (s, m.2) → Live ir plan env base sp ra fb st (left ir plan i (startAt ir plan i k)) (wordOf (fin ir plan).2 ((sliceIn ir plan isl.islandId i t k).offs.push 0).size.toUInt32) s →
       Headed (Failed env sp ra) ir plan H base sp ra fb isl i t k st m := fun {n s} r0 L0 => by

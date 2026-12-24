@@ -39,22 +39,18 @@ theorem plain_frameless {ir : PackedIrProg} (P : Plain ir) : ¬ HasFrames ir := 
   · cases h
   · cases i <;> cases h
 
-theorem plain_noShare {ir : PackedIrProg} (P : Plain ir) (wf : TargetIrWf ir) : NoShare ir (planOf ir) := fun i hi => by
-  rw [edges_plain _ _ (fun j hj => one_slice P wf.toPackedIrWf _ (by rw [getElem!_pos _ j hj]; exact Array.getElem_mem_toList hj)) hi]
-
 /-- **Every such program is adequate**, for every configuration. -/
 def plainAdequate {ir : PackedIrProg} (wf : TargetIrWf ir) (P : Plain ir) {s : Arm64Site} (hcode : codeFits s (compileArm64 ir (planOf ir))) :
     AdequateFor ir (planOf ir) :=
   have canon : CanonicalPlanWf packedSemantics ir (planOf ir) := buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt
-  have N := plain_noShare P wf
-  have fits : outputB ir (planOf ir) = true := hcode.2.elim (outputB_of_small wf canon N) fun h => h _ _ rfl
+  have fits : outputB ir (planOf ir) = true := hcode.2.elim (outputB_of_small wf canon) fun h => h _ _ rfl
   if he : (ir.getSlot ir.entryPc == .empty) = true then
     have F : Fits ir (planOf ir) ∧ relocOk (fin ir (planOf ir)).1 (fin ir (planOf ir)).2 = true := by
       unfold outputB at fits
-      rw [body_phases N] at fits
+      rw [body_phases] at fits
       simp only [outputOk, Bool.and_eq_true, decide_eq_true_eq] at fits
       exact ⟨⟨Nat.lt_trans fits.1.1.1.1 (by decide), fits.1.1.1.2⟩, fits.1.1.2⟩
-    emptyAdequate wf canon.toMachPlanWf he N F.1 F.2
+    emptyAdequate wf canon.toMachPlanWf he F.1 F.2
   else
     have entry := Bool.eq_false_iff.mpr he
     have mid : CallxLive ir (planOf ir) → X64ReturnSites.MidOk ir (planOf ir) := fun hc =>

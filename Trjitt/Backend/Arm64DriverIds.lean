@@ -144,32 +144,77 @@ theorem keeps_sliceSlots (X : Nat) (isl : UInt32) (bi k : Nat) (t : SlotSt) :
     Keeps X (t.buf, t.offs) ((sliceSlots ir plan isl bi k t).buf, (sliceSlots ir plan isl bi k t).offs) :=
   (keeps_sliceHead ir plan X bi k t).trans (keeps_slots ir plan X isl bi _ _ _ _)
 
-theorem keeps_slice (X : Nat) (isl : UInt32) (bi k : Nat) (t : SlotSt) :
+omit ir plan in
+instance grew_edge {a b : CodeBuf} [g : Grew a b] (e : EmitEnv) (pc : Nat) (op : IrOpView) (cost child body : UInt32) : Grew a (emitSharedEdgeToBuf b e pc op cost child body) := by
+  unfold emitSharedEdgeToBuf emitPayToBuf
+  dsimp only
+  split <;> dsimp only <;> infer_instance
+
+/-- Behind the slots of a slice only code follows. -/
+theorem edge_rest (isl : UInt32) (bi k : Nat) (t : SlotSt) : Grew t.buf (sliceEdge ir plan isl bi k t).buf ∧ (sliceEdge ir plan isl bi k t).offs = t.offs ∧
+    (sliceEdge ir plan isl bi k t).faults = t.faults ∧ (sliceEdge ir plan isl bi k t).misses = t.misses ∧ (sliceEdge ir plan isl bi k t).deopts = t.deopts ∧
+    (sliceEdge ir plan isl bi k t).ld = t.ld ∧ (sliceEdge ir plan isl bi k t).wr = t.wr := by
+  unfold sliceEdge
+  split
+  · exact ⟨inferInstance, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · exact ⟨.refl _, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+omit ir in
+theorem bindBody_size (bi k : Nat) (v : UInt32) (o : Array UInt32) : (bindBody plan bi k v o).size = o.size := by
+  unfold bindBody; split
+  · exact set_size _ _ _
+  · rfl
+
+omit ir in
+theorem KeepsO.body {X bi k : Nat} {o p : Array UInt32} (h : KeepsO X o p) (hX : k = 0 → bodyAt plan bi ≠ X) (v : UInt32) : KeepsO X o (bindBody plan bi k v p) := by
+  unfold bindBody; split
+  · rename_i hk; exact h.set _ (hX (by simpa using hk))
+  · exact h
+
+theorem keeps_slice {X : Nat} (isl : UInt32) (bi k : Nat) (t : SlotSt) (hX : k = 0 → bodyAt plan bi ≠ X) :
     Keeps X (t.buf, t.offs) ((sliceNext ir plan isl bi k t).buf, (sliceNext ir plan isl bi k t).offs) := by
   have h := keeps_sliceSlots ir plan X isl bi k t
-  exact ⟨h.buf, h.offs.fresh _ (Nat.le_refl _) h.offs.size⟩
+  exact ⟨h.buf.trans (edge_rest ir plan isl bi k _).1, (h.offs.fresh _ (Nat.le_refl _) h.offs.size).body plan hX _⟩
 
-theorem keeps_slices (X : Nat) (isl : UInt32) (bi n k : Nat) (t : SlotSt) :
+theorem keeps_slices {X : Nat} (isl : UInt32) (bi : Nat) (n k : Nat) (t : SlotSt) (hX : k = 0 → bodyAt plan bi ≠ X) :
     Keeps X (t.buf, t.offs) ((loop (sliceNext ir plan isl bi) k n t).buf, (loop (sliceNext ir plan isl bi) k n t).offs) := by
   induction n generalizing k t with
   | zero => exact .refl _ _
-  | succ n ih => exact (keeps_slice ir plan X isl bi k t).trans (ih _ _)
+  | succ n ih => exact (keeps_slice ir plan isl bi k t hX).trans (ih _ _ (fun h => absurd h (Nat.succ_ne_zero _)))
 
-/-- Block `bi` binds its own id and fresh ones. -/
-theorem keeps_block {X : Nat} (isl : UInt32) (stop bi : Nat) (t : HotSt) (hX : bi ≠ X) :
+omit ir in
+/-- `X` is neither the label of a block from `lo` to `hi` nor the word behind its checks. -/
+def Apart (X lo hi : Nat) : Prop := ∀ i, lo ≤ i → i < hi → i ≠ X ∧ bodyAt plan i ≠ X
+
+omit ir in
+theorem apart_big {X lo hi : Nat} (h : plan.blocks.size + 29 + plan.blocks.size ≤ X) (hh : hi ≤ plan.blocks.size) : Apart plan X lo hi := fun i h1 h2 => by
+  unfold bodyAt; omega
+
+omit ir in
+theorem apart_id {X lo hi : Nat} (h : X < lo ∨ hi ≤ X) (hX : X < plan.blocks.size) : Apart plan X lo hi := fun i h1 h2 => by unfold bodyAt; omega
+
+omit ir in
+theorem apart_body {j lo hi : Nat} (h : j < lo ∨ hi ≤ j) (hh : hi ≤ plan.blocks.size) : Apart plan (bodyAt plan j) lo hi := fun i h1 h2 => by unfold bodyAt; omega
+
+omit ir in
+theorem apart_max {i : Nat} (h : plan.blocks.size + 29 + plan.blocks.size < 2 ^ 32) (hi : i < plan.blocks.size) : i ≠ 2 ^ 32 ∧ bodyAt plan i ≠ 2 ^ 32 := by
+  unfold bodyAt; omega
+
+/-- Block `bi` binds its own two ids and fresh ones. -/
+theorem keeps_block {X : Nat} (isl : UInt32) (stop bi : Nat) (t : HotSt) (hX : bi ≠ X ∧ bodyAt plan bi ≠ X) :
     Keeps X (t.buf, t.offs) ((blockNext ir plan isl stop bi t).buf, (blockNext ir plan isl stop bi t).offs) := by
-  have hs := keeps_slices ir plan X isl bi (plan.blocks[bi]!.slices.size - 0) 0 (blockHead plan bi t)
-  have h0 : KeepsO X t.offs (blockHead plan bi t).offs := .push (h := (KeepsO.refl X t.offs).set _ hX) _
+  have hs := keeps_slices ir plan isl bi (plan.blocks[bi]!.slices.size - 0) 0 (blockHead plan bi t) (fun _ => hX.2)
+  have h0 : KeepsO X t.offs (blockHead plan bi t).offs := .push (h := (KeepsO.refl X t.offs).set _ hX.1) _
   have h1 : Grew t.buf (blockHead plan bi t).buf := by unfold blockHead; infer_instance
   refine ⟨h1.trans (hs.buf.trans ?_), h0.trans hs.offs⟩
   show Grew (blockSlots ir plan isl bi t).buf (islandJump _ _ _ _ _)
   unfold islandJump; infer_instance
 
-theorem keeps_hot {X : Nat} (isl : UInt32) (stop : Nat) (n lo : Nat) (t : HotSt) (hX : X < lo ∨ lo + n ≤ X) :
+theorem keeps_hot {X : Nat} (isl : UInt32) (stop : Nat) (n lo : Nat) (t : HotSt) (hX : Apart plan X lo (lo + n)) :
     Keeps X (t.buf, t.offs) ((loop (blockNext ir plan isl stop) lo n t).buf, (loop (blockNext ir plan isl stop) lo n t).offs) := by
   induction n generalizing lo t with
   | zero => exact .refl _ _
-  | succ n ih => exact (keeps_block ir plan isl stop lo t (by omega)).trans (ih _ _ (by omega))
+  | succ n ih => exact (keeps_block ir plan isl stop lo t (hX lo (Nat.le_refl _) (by omega))).trans (ih _ _ (fun i h1 h2 => hX i (by omega) (by omega)))
 
 /-! ## Stubs -/
 

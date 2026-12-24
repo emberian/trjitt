@@ -7,7 +7,7 @@ import Trjitt.Tactics.OpenPrivate
 
 `compileArm64Body` is one function of 450 lines. Here every phase is a definition of its own and every loop
 a recursion, so the cursor in front of each block, slot, stub and helper has a name. `body_phases` says that
-the phases compose to the driver, for programs in which no window is carried over a block edge (`NoShare`).
+the phases compose to the driver.
 -/
 
 namespace Trjitt.Backend.Arm64Driver
@@ -275,10 +275,27 @@ def sliceHead (bi k : Nat) (t : SlotSt) : SlotSt :=
 def sliceSlots (isl : UInt32) (bi k : Nat) (t : SlotSt) : SlotSt :=
   loop (slotNext ir plan isl bi (sliceAt ir plan bi k).endPc.toNat) 0 ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) (sliceHead ir plan bi k t)
 
+/-- The id of the word behind the checks of block `bi`'s first slice, where the block in front may enter it. -/
+def bodyAt (bi : Nat) : Nat := plan.blocks.size + 29 + bi
+
+/-- Slice `k` of block `bi` hands its windows on to the next block. -/
+def shares (isl : UInt32) (bi k : Nat) : Bool :=
+  k == 0 && (WindowEdges.plan ir plan.blocks)[bi]!.reuseNext && nearIn ir plan isl (bi + 1).toUInt32
+
+/-- Behind the slots of a slice and its way into the next block, if it has one. -/
+def sliceEdge (isl : UInt32) (bi k : Nat) (t : SlotSt) : SlotSt :=
+  if shares ir plan isl bi k then
+    { t with buf := emitSharedEdgeToBuf t.buf (coldEnv ir plan isl) (sliceAt ir plan bi k).endPc.toNat (ir.getSlot (sliceAt ir plan bi k).endPc.toNat) plan.blocks[bi+1]!.blockMaxCu (bi + 1).toUInt32 (bodyAt plan (bi + 1)).toUInt32 }
+  else t
+
+/-- The first slice of block `bi` binds the word behind its checks. -/
+def bindBody (bi k : Nat) (p : UInt32) (o : Array UInt32) : Array UInt32 := if k == 0 then o.set! (bodyAt plan bi) p else o
+
 /-- Slice `k`, and the target its cold replay goes on from. -/
 def sliceNext (isl : UInt32) (bi k : Nat) (t : SlotSt) : SlotSt :=
-  { sliceSlots ir plan isl bi k t with
-    offs := (sliceSlots ir plan isl bi k t).offs.set! t.offs.size.toUInt32.toNat (sliceSlots ir plan isl bi k t).buf.bytes.size.toUInt32 }
+  { sliceEdge ir plan isl bi k (sliceSlots ir plan isl bi k t) with
+    offs := bindBody plan bi k (sliceHead ir plan bi k t).buf.bytes.size.toUInt32
+      ((sliceSlots ir plan isl bi k t).offs.set! t.offs.size.toUInt32.toNat (sliceEdge ir plan isl bi k (sliceSlots ir plan isl bi k t)).buf.bytes.size.toUInt32) }
 
 /-! ## Blocks -/
 
@@ -418,7 +435,7 @@ def entryTgt : UInt32 :=
 
 /-- Behind the prologue. -/
 def start : ColdSt where
-  offs := Array.replicate (plan.blocks.size + 29) 0
+  offs := Array.replicate (plan.blocks.size + 29 + plan.blocks.size) 0
   buf := emitPrologueToBuf (buf0 ir plan) plan.version plan.cfg plan.hasInternalCalls (entryTgt ir plan)
   table := ByteArray.emptyWithCapacity 512
   count := 0
@@ -537,9 +554,6 @@ def finish (t : ColdSt) : Cur :=
     deoptTable plan t.deoptN t.deopt <| stepTable plan t.stepN t.step <| pureTable plan t.pureN t.pure <| faultTable plan t.count t.table <|
     winStoreHelper plan t.wr <| winLoadHelper plan t.ld <| helpers ir plan (t.buf, t.offs)
 
-/-- **The programs this file follows**: no window is carried over a block edge. -/
-def NoShare : Prop := ∀ i, i < plan.blocks.size → (WindowEdges.plan ir plan.blocks)[i]!.reuseNext = false
-
 end Phases
 
 /-! ## The composition -/
@@ -554,13 +568,13 @@ theorem forIn_one {σ : Type} {f : Nat → σ → Id (ForInStep σ)} {b : Nat} {
 theorem forIn_none {α σ : Type} (f : α → σ → Id (ForInStep σ)) (s : σ) : (forIn (#[] : Array α) s f : Id σ) = pure s := by
   rw [← Array.forIn_toList]; rfl
 
-abbrev hotView (t : HotSt) : CodeBuf × Array UInt32 × Bool × Bool × Option UInt32 × Option UInt32 ×
+abbrev hotView (t : HotSt) : CodeBuf × Array UInt32 × Bool × Bool ×
     Array (UInt32 × ColdOocBlockDesc) × Array QueuedFaultStub × Array QueuedWinMiss × Array QueuedDeoptSlice :=
-  (t.buf, t.offs, t.ld, t.wr, none, none, t.ooc, t.faults, t.misses, t.deopts)
+  (t.buf, t.offs, t.ld, t.wr, t.ooc, t.faults, t.misses, t.deopts)
 
-abbrev sliceView (t : SlotSt) : CodeBuf × Array UInt32 × Bool × Bool × Option UInt32 × Option UInt32 ×
+abbrev sliceView (t : SlotSt) : CodeBuf × Array UInt32 × Bool × Bool ×
     Array QueuedFaultStub × Array QueuedWinMiss × Array QueuedDeoptSlice :=
-  (t.buf, t.offs, t.ld, t.wr, none, none, t.faults, t.misses, t.deopts)
+  (t.buf, t.offs, t.ld, t.wr, t.faults, t.misses, t.deopts)
 
 /-- No slot's words name the slice's cold replay. -/
 theorem emitOp_cold (b : CodeBuf) (e : EmitEnv) (f : UInt32 → UInt32) (pc : Nat) (op : IrOpView) :
@@ -662,12 +676,12 @@ theorem pc_loop (ir : PackedIrProg) (plan : MachPlan) (o : Array UInt32) (e : UI
 set_option maxHeartbeats 2000000 in
 set_option maxRecDepth 4000 in
 /-- **The phases compose to the driver.** -/
-theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) :
+theorem body_phases (ir : PackedIrProg) (plan : MachPlan) :
     compileArm64Body ir plan = finish ir plan (cold ir plan) := by
   unfold compileArm64Body compileArm64BodyWithWorkers
   dsimp (config := {zeta := false}) only
   extract_lets nBlks nSlots arr0 pcArr epBase epOk epOoc epDiv epAv epCallDepth epInvalid epOverrun epSys hLoad hStore hSys hCallee hCallx pcTable epCommon hWinL hWinS hFault tFault hPure tPure hOoc tOoc hDeopt tDeopt hStep tPool hMid hResolve dynBase pcTo benv
-    arr1 oocArr offs0 alloc bufI gl tb0 fc0 op0 pool0 entry bufP edges nb0 oocs0 fs0 wm0 ds0 dt0 gs1 emitHot mid0 jp0 midCfg
+    arr1 oocArr offs0 alloc bufI gl tb0 fc0 op0 pool0 entry bufP edges oocs0 fs0 wm0 ds0 dt0 gs1 emitHot mid0 jp0 midCfg
   have hpc : pcArr = pcMap ir plan := by
     exact congrArg Id.run (forIn_loop (abs := id) _ _ rfl (fun i t _ _ => by dsimp only [id]; split <;> rfl))
   have hto : pcTo = pcToBlk ir plan := by funext pc; show _ = _; simp only [pcTo, hpc]; rfl
@@ -687,7 +701,6 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) 
     rw [forIn_loop hotView (blockNext ir plan isl.islandId isl.endBlk) ⟨b, o, #[], #[], #[], #[], false, false⟩ rfl ?_]
     · rfl
     intro bi t h1 h2
-    have hre : edges[bi]!.reuseNext = false := P bi (by omega)
     dsimp only [hotView]
     rw [forIn_loop sliceView (sliceNext ir plan isl.islandId bi) (blockHead plan bi t) ?_ ?_]
     · unfold blockNext islandJump
@@ -704,10 +717,15 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) 
       fun v stop n cold f h => forIn_loop slotView _ v rfl fun i w _ _ => h i w
     generalize hsl : (if (k == 0) = true then { plan.blocks[bi]!.slices[k]! with kind := edges[bi]!.kind } else plan.blocks[bi]!.slices[k]! : MachSlice) = sl
     have hsl : sliceAt ir plan bi k = sl := hsl
-    have e : sliceNext ir plan isl.islandId bi k u = { loop (slotNext ir plan isl.islandId bi sl.endPc.toNat) 0 (sl.endPc.toNat - sl.startPc.toNat - 0) (sliceHead ir plan bi k u) with
-        offs := (loop (slotNext ir plan isl.islandId bi sl.endPc.toNat) 0 (sl.endPc.toNat - sl.startPc.toNat - 0) (sliceHead ir plan bi k u)).offs.set! u.offs.size.toUInt32.toNat
-          (loop (slotNext ir plan isl.islandId bi sl.endPc.toNat) 0 (sl.endPc.toNat - sl.startPc.toNat - 0) (sliceHead ir plan bi k u)).buf.bytes.size.toUInt32 } := by
-      unfold sliceNext sliceSlots; rw [hsl]
+    have e : sliceNext ir plan isl.islandId bi k u =
+        let v := loop (slotNext ir plan isl.islandId bi sl.endPc.toNat) 0 (sl.endPc.toNat - sl.startPc.toNat - 0) (sliceHead ir plan bi k u)
+        let b := if shares ir plan isl.islandId bi k then emitSharedEdgeToBuf v.buf (coldEnv ir plan isl.islandId) sl.endPc.toNat (ir.getSlot sl.endPc.toNat)
+          plan.blocks[bi+1]!.blockMaxCu (bi + 1).toUInt32 (bodyAt plan (bi + 1)).toUInt32 else v.buf
+        { v with buf := b, offs := bindBody plan bi k (sliceHead ir plan bi k u).buf.bytes.size.toUInt32 (v.offs.set! u.offs.size.toUInt32.toNat b.bytes.size.toUInt32) } := by
+      unfold sliceNext sliceEdge sliceSlots; rw [hsl]
+      by_cases hs : shares ir plan isl.islandId bi k = true
+      · simp only [hs, ite_true]
+      · simp only [hs, ite_false, Bool.false_eq_true]
     have rest := slots_rest (ir := ir) (plan := plan) isl.islandId bi sl.endPc.toNat (sl.endPc.toNat - sl.startPc.toNat - 0) 0 (sliceHead ir plan bi k u)
     rw [e]
     dsimp only
@@ -730,36 +748,36 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) 
         · rw [emitOp_cold]
       · rfl
     obtain ⟨a, b, c, d, kd⟩ := sl
+    generalize hs : shares ir plan isl.islandId bi k = sh
+    have hs : ((k == 0) && edges[bi]!.reuseNext && nearIn ir plan isl.islandId (bi + 1).toUInt32) = sh := hs
     cases kd with
     | plain =>
       rw [sliceHead_plain hsl rfl]
-      by_cases hk0 : (k == 0) = true <;> simp only [hk0, hre, Bool.and_false, Bool.false_eq_true, ite_true, ite_false]
-      all_goals
-        refine (congrArg (fun z : Id _ => z >>= _) (slots { u with offs := u.offs.push 0, pc := a.toNat, cu := c.toNat } b.toNat _ 0 _ ?_)).trans ?_
-        · exact one (fid plan 6) b.toNat
-        · rfl
+      refine (congrArg (fun z : Id _ => z >>= _) (slots { u with offs := u.offs.push 0, pc := a.toNat, cu := c.toNat } b.toNat _ 0 _ ?_)).trans ?_
+      · exact one (fid plan 6) b.toNat
+      · cases k <;> cases sh <;> first
+            | exact (ite_eq_left hs).trans rfl
+            | exact (ite_eq_right (Bool.eq_false_iff.mp hs)).trans rfl
+            | exact absurd hs Bool.false_ne_true
     | guarded1 g =>
       rw [sliceHead_checks hsl rfl]
-      cases hw : g.writable <;> by_cases hk0 : (k == 0) = true <;>
-        simp only [hk0, hre, hw, Bool.and_false, Bool.false_eq_true, ite_true, ite_false]
+      cases hw : g.writable
       all_goals
         simp only [guardsOf, List.foldl_cons, List.foldl_nil, guardNext, hw, Bool.false_eq_true, ite_true, ite_false]
       · refine (congrArg (fun z : Id _ => z >>= _) (slots (guardAt arm64RoWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded1 g⟩ u) g) b.toNat _ 0 _ ?_)).trans ?_
         · exact one (u.offs.push 0).size.toUInt32 b.toNat
         · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or]
-          rfl
-      · refine (congrArg (fun z : Id _ => z >>= _) (slots (guardAt arm64RoWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded1 g⟩ u) g) b.toNat _ 0 _ ?_)).trans ?_
-        · exact one (u.offs.push 0).size.toUInt32 b.toNat
-        · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or]
-          rfl
+          cases k <;> cases sh <;> first
+            | exact (ite_eq_left hs).trans rfl
+            | exact (ite_eq_right (Bool.eq_false_iff.mp hs)).trans rfl
+            | exact absurd hs Bool.false_ne_true
       · refine (congrArg (fun z : Id _ => z >>= _) (slots (guardAt arm64WrWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded1 g⟩ u) g) b.toNat _ 0 _ ?_)).trans ?_
         · exact one (u.offs.push 0).size.toUInt32 b.toNat
         · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or]
-          rfl
-      · refine (congrArg (fun z : Id _ => z >>= _) (slots (guardAt arm64WrWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded1 g⟩ u) g) b.toNat _ 0 _ ?_)).trans ?_
-        · exact one (u.offs.push 0).size.toUInt32 b.toNat
-        · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or]
-          rfl
+          cases k <;> cases sh <;> first
+            | exact (ite_eq_left hs).trans rfl
+            | exact (ite_eq_right (Bool.eq_false_iff.mp hs)).trans rfl
+            | exact absurd hs Bool.false_ne_true
     | guarded2 g h =>
       rw [sliceHead_checks hsl rfl]
       -- the driver takes the four ids of two checks first, `guardAt` two at a time
@@ -776,8 +794,7 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) 
         have h3 := hi (((u.offs.push 0).push 0).push 0)
         rw [set_push _ _ (Nat.lt_of_le_of_lt h3 (by simp only [Array.size_push]; omega)), set_push _ _ (Nat.lt_of_le_of_lt h3 (by simp only [Array.size_push]; omega))]
         simp only [slotView, guardAt, checksFrom, Array.set!_eq_setIfInBounds, Array.size_push, Array.size_setIfInBounds]
-      cases hw : g.writable <;> cases hv : h.writable <;> by_cases hk0 : (k == 0) = true <;>
-        simp only [hk0, hre, hw, hv, Bool.and_false, Bool.false_eq_true, ite_true, ite_false]
+      cases hw : g.writable <;> cases hv : h.writable
       all_goals
         simp only [guardsOf, List.foldl_cons, List.foldl_nil, guardNext, hw, hv, Bool.false_eq_true, ite_true, ite_false]
       · refine (congrArg (fun z : Id _ => z >>= _) (Eq.trans (congrArg (fun v => forIn (IdxRange.mk 0 _) v _) ?_) (slots (guardAt arm64RoWinTblOff (u.offs.push 0).size.toUInt32 (guardAt arm64RoWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded2 g h⟩ u) g) h) b.toNat _ 0 _ ?_))).trans ?_
@@ -785,53 +802,41 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) 
         · exact one (u.offs.push 0).size.toUInt32 b.toNat
         · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, hv, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or, Bool.true_or, Bool.or_assoc, alloc,
             Array.set!_eq_setIfInBounds, Array.size_push, Array.size_setIfInBounds]
-          rfl
-      · refine (congrArg (fun z : Id _ => z >>= _) (Eq.trans (congrArg (fun v => forIn (IdxRange.mk 0 _) v _) ?_) (slots (guardAt arm64RoWinTblOff (u.offs.push 0).size.toUInt32 (guardAt arm64RoWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded2 g h⟩ u) g) h) b.toNat _ 0 _ ?_))).trans ?_
-        · exact two _ _
-        · exact one (u.offs.push 0).size.toUInt32 b.toNat
-        · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, hv, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or, Bool.true_or, Bool.or_assoc, alloc,
-            Array.set!_eq_setIfInBounds, Array.size_push, Array.size_setIfInBounds]
-          rfl
+          cases k <;> cases sh <;> first
+            | exact (ite_eq_left hs).trans rfl
+            | exact (ite_eq_right (Bool.eq_false_iff.mp hs)).trans rfl
+            | exact absurd hs Bool.false_ne_true
       · refine (congrArg (fun z : Id _ => z >>= _) (Eq.trans (congrArg (fun v => forIn (IdxRange.mk 0 _) v _) ?_) (slots (guardAt arm64WrWinTblOff (u.offs.push 0).size.toUInt32 (guardAt arm64RoWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded2 g h⟩ u) g) h) b.toNat _ 0 _ ?_))).trans ?_
         · exact two _ _
         · exact one (u.offs.push 0).size.toUInt32 b.toNat
         · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, hv, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or, Bool.true_or, Bool.or_assoc, alloc,
             Array.set!_eq_setIfInBounds, Array.size_push, Array.size_setIfInBounds]
-          rfl
-      · refine (congrArg (fun z : Id _ => z >>= _) (Eq.trans (congrArg (fun v => forIn (IdxRange.mk 0 _) v _) ?_) (slots (guardAt arm64WrWinTblOff (u.offs.push 0).size.toUInt32 (guardAt arm64RoWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded2 g h⟩ u) g) h) b.toNat _ 0 _ ?_))).trans ?_
-        · exact two _ _
-        · exact one (u.offs.push 0).size.toUInt32 b.toNat
-        · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, hv, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or, Bool.true_or, Bool.or_assoc, alloc,
-            Array.set!_eq_setIfInBounds, Array.size_push, Array.size_setIfInBounds]
-          rfl
+          cases k <;> cases sh <;> first
+            | exact (ite_eq_left hs).trans rfl
+            | exact (ite_eq_right (Bool.eq_false_iff.mp hs)).trans rfl
+            | exact absurd hs Bool.false_ne_true
       · refine (congrArg (fun z : Id _ => z >>= _) (Eq.trans (congrArg (fun v => forIn (IdxRange.mk 0 _) v _) ?_) (slots (guardAt arm64RoWinTblOff (u.offs.push 0).size.toUInt32 (guardAt arm64WrWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded2 g h⟩ u) g) h) b.toNat _ 0 _ ?_))).trans ?_
         · exact two _ _
         · exact one (u.offs.push 0).size.toUInt32 b.toNat
         · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, hv, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or, Bool.true_or, Bool.or_assoc, alloc,
             Array.set!_eq_setIfInBounds, Array.size_push, Array.size_setIfInBounds]
-          rfl
-      · refine (congrArg (fun z : Id _ => z >>= _) (Eq.trans (congrArg (fun v => forIn (IdxRange.mk 0 _) v _) ?_) (slots (guardAt arm64RoWinTblOff (u.offs.push 0).size.toUInt32 (guardAt arm64WrWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded2 g h⟩ u) g) h) b.toNat _ 0 _ ?_))).trans ?_
-        · exact two _ _
-        · exact one (u.offs.push 0).size.toUInt32 b.toNat
-        · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, hv, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or, Bool.true_or, Bool.or_assoc, alloc,
-            Array.set!_eq_setIfInBounds, Array.size_push, Array.size_setIfInBounds]
-          rfl
+          cases k <;> cases sh <;> first
+            | exact (ite_eq_left hs).trans rfl
+            | exact (ite_eq_right (Bool.eq_false_iff.mp hs)).trans rfl
+            | exact absurd hs Bool.false_ne_true
       · refine (congrArg (fun z : Id _ => z >>= _) (Eq.trans (congrArg (fun v => forIn (IdxRange.mk 0 _) v _) ?_) (slots (guardAt arm64WrWinTblOff (u.offs.push 0).size.toUInt32 (guardAt arm64WrWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded2 g h⟩ u) g) h) b.toNat _ 0 _ ?_))).trans ?_
         · exact two _ _
         · exact one (u.offs.push 0).size.toUInt32 b.toNat
         · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, hv, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or, Bool.true_or, Bool.or_assoc, alloc,
             Array.set!_eq_setIfInBounds, Array.size_push, Array.size_setIfInBounds]
-          rfl
-      · refine (congrArg (fun z : Id _ => z >>= _) (Eq.trans (congrArg (fun v => forIn (IdxRange.mk 0 _) v _) ?_) (slots (guardAt arm64WrWinTblOff (u.offs.push 0).size.toUInt32 (guardAt arm64WrWinTblOff (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded2 g h⟩ u) g) h) b.toNat _ 0 _ ?_))).trans ?_
-        · exact two _ _
-        · exact one (u.offs.push 0).size.toUInt32 b.toNat
-        · simp only [checksFrom, guardAt, guardsOf, List.any_cons, List.any_nil, hw, hv, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true, Bool.false_or, Bool.true_or, Bool.or_assoc, alloc,
-            Array.set!_eq_setIfInBounds, Array.size_push, Array.size_setIfInBounds]
-          rfl
+          cases k <;> cases sh <;> first
+            | exact (ite_eq_left hs).trans rfl
+            | exact (ite_eq_right (Bool.eq_false_iff.mp hs)).trans rfl
+            | exact absurd hs Bool.false_ne_true
   -- islands
-  have hw : ∀ isl : Arm64Island, isl.endBlk ≤ plan.blocks.size → ∀ (w : Nat) c b o, w = 0 → parallelIsland dynBase w isl c (emitHot isl) b o =
+  have hw : ∀ isl : Arm64Island, isl.endBlk ≤ plan.blocks.size → ∀ (w : Nat) b o, w = 0 → parallelIsland (nBlks + 29) dynBase w isl (emitHot isl) b o =
       IslandHot.mk (hot ir plan isl b o).buf (hot ir plan isl b o).offs (hot ir plan isl b o).ooc (hot ir plan isl b o).faults (hot ir plan isl b o).misses (hot ir plan isl b o).deopts (hot ir plan isl b o).ld (hot ir plan isl b o).wr := by
-    intro isl h w c b o h0
+    intro isl h w b o h0
     subst h0
     exact hHot isl h b o
   clear_value emitHot
@@ -934,7 +939,7 @@ theorem body_phases {ir : PackedIrProg} {plan : MachPlan} (P : NoShare ir plan) 
   · intro isl hi t
     dsimp only [coldView]
     have h1 : (decide (1 ≤ 1) || decide (nBlks < 512)) = true := rfl
-    simp only [h1, ite_true, hw isl (((parts_chain ir plan _).le.2 isl (Array.mem_toList_iff.mpr hi)).2.2) 0 _ _ _ rfl]
+    simp only [h1, ite_true, hw isl (((parts_chain ir plan _).le.2 isl (Array.mem_toList_iff.mpr hi)).2.2) 0 _ _ rfl]
     rw [forIn_array oocView (oocNext ir plan isl.islandId) { t with
       buf := (emitFaultStubs (coldEnv ir plan isl.islandId) (fid plan 17) (hot ir plan isl t.buf t.offs).faults (hot ir plan isl t.buf t.offs).buf (hot ir plan isl t.buf t.offs).offs t.table t.count).1
       offs := (emitFaultStubs (coldEnv ir plan isl.islandId) (fid plan 17) (hot ir plan isl t.buf t.offs).faults (hot ir plan isl t.buf t.offs).buf (hot ir plan isl t.buf t.offs).offs t.table t.count).2.1

@@ -182,6 +182,29 @@ theorem Run.set {b : CodeBuf} {o : Array UInt32} (n : Nat) (r : Run C No Q x (b,
     Run C (fun u => u.toNat = n) Q x (b, o.set! n.toUInt32.toNat b.bytes.size.toUInt32) :=
   ((r.weak (B' := fun u => No u ∧ u.toNat ≠ n) (C' := fun u => C u ∨ u.toNat = n) (fun _ h => h.1) (fun _ h => .inl h)).bindN n hn).weak (fun _ h => .inr h) (fun _ h => h)
 
+/-- Binding `n` to a word already behind `x`. -/
+theorem Run.label {b : CodeBuf} {o : Array UInt32} (n : Nat) (v : UInt32) (r : Run C B Q x (b, o)) (hn : n < o.size)
+    (hv : Small (b, o) → x.1.bytes.size % 4 = 0 → Off x.1.bytes.size b.bytes.size v) : Run C B Q x (b, o.set! n v) := by
+  have s : Small (b, o.set! n v) → Small (b, o) := fun h => ⟨h.1, by have := h.2; rwa [set_size] at this⟩
+  have key : Small (b, o) → x.1.bytes.size % 4 = 0 → 0 < x.1.bytes.size → ∀ i : Nat, o[i]! ≠ 0 → (o.set! n v)[i]! ≠ 0 := fun h1 ha hp i h => by
+    by_cases e : n = i
+    · subst e
+      rw [set_get _ hn]
+      intro hz
+      have := (hv h1 ha).1
+      rw [hz] at this
+      exact absurd this (by show ¬ _ ≤ 0; omega)
+    · rw [set_get_ne _ e]; exact h
+  refine ⟨r.buf, by show _ ≤ (Array.set! _ _ _).size; rw [set_size]; exact r.tab, fun hs ha hp i => ⟨?_, fun h => ?_⟩, fun hs ha hp f hf => ?_, fun hs ha hp u hu => key (s hs) ha hp _ (r.bnd (s hs) ha hp u hu)⟩
+  · dsimp only
+    by_cases e : n = i
+    · subst e; rw [set_get _ hn]; exact .inr (hv (s hs) ha)
+    · rw [set_get_ne _ e]; exact (r.off (s hs) ha hp i).1
+  · exact key (s hs) ha hp i ((r.off (s hs) ha hp i).2 h)
+  · rcases r.fix (s hs) ha hp f hf with h | ⟨p1, p2, p3, p4⟩
+    · exact .inl h
+    · exact .inr ⟨p1, p2, p3, p4.imp (by show o.size ≤ (Array.set! _ _ _).size; rw [set_size]; exact Nat.le_refl _) (Or.imp id (key (s hs) ha hp _)) id⟩
+
 #trjitt_verify_axioms Run.trans
 #trjitt_verify_axioms Run.bindN
 

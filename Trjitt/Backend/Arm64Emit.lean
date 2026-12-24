@@ -748,6 +748,20 @@ def emitBlockHeaderToBuf (b : CodeBuf) (blockMaxCu : UInt32) (oocStub : UInt32) 
   · simp
   · split <;> simp [measureBcondWords] <;> omega
 
+/-- Pay for the next block and enter it at `body`. If the units do not suffice they are given back, and the block's own entry `child` decides. -/
+def emitPayToBuf (b : CodeBuf) (cost child body : UInt32) : CodeBuf :=
+  let (b, undo) :=
+    if cost.toNat < 4096 then
+      (b.emitArm64Word (encodeSubsImm64 xCu xCu (BitVec.ofNat 12 cost.toNat)), encodeAddImm64 xCu xCu (BitVec.ofNat 12 cost.toNat))
+    else ((emitMovImm64ToBuf b xTmp1 cost.toUInt64).emitArm64Word (encodeSubsReg64 xCu xCu xTmp1), encodeAddReg64 xCu xCu xTmp1)
+  let b := emitBToTarget (b.emitArm64Word (encodeBcond Cond.lt 2#19)) body
+  emitBToTarget (b.emitArm64Word undo) child
+
+/-- **From a slice into the next block, behind that block's checks**, which this slice's checks cover. `op` is the conditional branch that ends the block, once more:
+    a cold replay goes on at the original. -/
+def emitSharedEdgeToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) (cost child body : UInt32) : CodeBuf :=
+  emitPayToBuf (emitOpToBuf b env pc op) cost child body
+
 /-- Exact closed-form word count for a list of `MachSlice`s. -/
 def measureSlicesWords (ir : PackedIrProg) (env : EmitEnv) : List MachSlice → Nat
   | [] => 0
@@ -1831,8 +1845,8 @@ private structure IslandHot where
   stores : Bool := false
 
 /-- Keep the original island IDs for branch selection. Only labels after
-the fixed helper table are private. Queue order is also pool insertion order. -/
-private def linkHot (fixed : Nat) (dst : IslandHot) (base : Nat)
+the fixed helper table and the entries behind the checks (from `bodies` on) are private. Queue order is also pool insertion order. -/
+private def linkHot (bodies fixed : Nat) (dst : IslandHot) (base : Nat)
     (part : ParallelEmit.Span × IslandHot) : IslandHot := Id.run do
   let (r, src) := part
   let ⟨cb, offsets, ooc, faults, misses, deopts, loads, stores⟩ := dst
@@ -1841,6 +1855,7 @@ private def linkHot (fixed : Nat) (dst : IslandHot) (base : Nat)
   let mut offsets := offsets
   for i in [r.lo:r.hi] do
     offsets := offsets.set! i (src.offsets[i]! + base.toUInt32)
+    offsets := offsets.set! (bodies + i) (src.offsets[bodies + i]! + base.toUInt32)
   for i in [fixed:src.offsets.size] do
     let off := src.offsets[i]!
     offsets := offsets.push (if off == 0 then 0 else off + base.toUInt32)
@@ -1859,7 +1874,7 @@ private def linkHot (fixed : Nat) (dst : IslandHot) (base : Nat)
   return ⟨{ cb with fixupData := fs }, offsets, ooc, faults, misses, deopts,
     loads || src.loads, stores || src.stores⟩
 
-private def parallelIsland (fixed width : Nat) (isl : Arm64Island) (cut : Nat → Nat)
+private def parallelIsland (bodies fixed width : Nat) (isl : Arm64Island)
     (emit : ParallelEmit.Span → CodeBuf → Array UInt32 → IslandHot)
     (buf : CodeBuf) (offsets : Array UInt32) : IslandHot :=
   if width == 0 then emit ⟨isl.startBlk,isl.endBlk⟩ buf offsets else
@@ -1867,10 +1882,10 @@ private def parallelIsland (fixed width : Nat) (isl : Arm64Island) (cut : Nat �
     let n := r.hi - r.lo
     let cb : CodeBuf := { bytes := ByteArray.emptyWithCapacity (n * 96)
                           fixupData := FixupSlab.emptyWithCapacity (n * 4) }
-    (r, emit r cb (Array.replicate fixed 0))) (ParallelEmit.spans cut width isl.startBlk isl.endBlk)
+    (r, emit r cb (Array.replicate fixed 0))) (ParallelEmit.spans id width isl.startBlk isl.endBlk)
   let ⟨bytes,pcs,fs⟩ := buf
   let (out,h) := ParallelEmit.concatChunksWithPrefixSum
-    (fun (c : ParallelEmit.Span × IslandHot) => c.2.buf.bytes) (linkHot fixed)
+    (fun (c : ParallelEmit.Span × IslandHot) => c.2.buf.bytes) (linkHot bodies fixed)
     (bytes, { buf := ⟨ByteArray.empty,pcs,fs⟩, offsets }) chunks
   ⟨⟨out,h.buf.pcOffs,h.buf.fixupData⟩, h.offsets, h.ooc, h.faults, h.misses, h.deopts, h.loads, h.stores⟩
 
@@ -1920,7 +1935,8 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
   let coldRawPoolId       := epBase + 26
   let helperColdMidId     := epBase + 27
   let helperResolvePcId   := epBase + 28
-  let dynBase             := nBlks + 29
+  --  `nBlks + 29 ..`: for each block, the word behind the checks of its first slice, where the block in front may enter it
+  let dynBase             := nBlks + 29 + nBlks
   let pcToBlk (pc : Nat) : UInt32 :=
     if pc < pcToBlkArr.size then
       let bid := pcToBlkArr[pc]!
@@ -1988,8 +2004,6 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
       let mut targetOffs := initOffs
       let mut hasGuardedLoad := false
       let mut hasGuardedStore := false
-      let mut nextBody : Option UInt32 := none
-      let mut nextOoc : Option UInt32 := none
       let mut islandOocTargets : Array (UInt32 × ColdOocBlockDesc) := #[]
       let mut islandFaultStubs : Array QueuedFaultStub := #[]
       let mut islandWinMisses  : Array QueuedWinMiss := #[]
@@ -2001,10 +2015,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
         let blkByteOff := buf.bytes.size.toUInt32
         targetOffs := targetOffs.set! bi blkByteOff
         -- Allocate island-local OOC target for this block (if `blockMaxCu > 0`)
-        let (oocTgt, to1) := match nextOoc with
-          | some id => (id, targetOffs)
-          | none => allocTarget targetOffs
-        nextOoc := none
+        let (oocTgt, to1) := allocTarget targetOffs
         targetOffs := to1
         let oocDesc : ColdOocBlockDesc :=
           if bi < oocByBlk.size && oocByBlk[bi]! != 0xFFFFFFFF then
@@ -2065,10 +2076,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
             (buf, targetOffs) := buf.recordTarget targetOffs afterTgt1
             islandWinMisses := islandWinMisses.push
               { targetId := missTgt1, deoptTarget := deoptTgt1, resumeAfterGuard := afterTgt1, guard := g1 }
-          if si == 0 then
-            if let some id := nextBody then
-              (buf, targetOffs) := buf.recordTarget targetOffs id
-              nextBody := none
+          let body := buf.bytes.size.toUInt32
           -- Walk ops in slice, allocating compact per-trapping-op island-local stubs (total `for`, zero `partial`!)
           let mut curPc := sl.startPc.toNat
           let mut cuUsed := sl.cuConsumedBefore.toNat
@@ -2113,20 +2121,14 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
               | none =>
                 buf := emitOpToBuf buf opEnv curPc op
                 curPc := curPc + stride
-          -- A successful probe can use the internal fallthrough. A cold
-          -- replay resumes at the original comparison and canonical entry.
-          if si == 0 && bi + 1 < isl.endBlk && edges[bi]!.reuseNext then
-            let (childBody, toB) := allocTarget targetOffs
-            let (childOoc, toC) := allocTarget toB
-            targetOffs := toC
-            nextOoc := some childOoc
-            nextBody := some childBody
+          -- The checks of this slice serve the next block too: enter it behind its own. A cold replay goes on at the original branch.
+          if si == 0 && edges[bi]!.reuseNext && isNearInIsland (bi + 1).toUInt32 then
             let pc := sl.endPc.toNat
-            buf := emitOpToBuf buf { baseEnv with isNearBlock := isNearInIsland } pc (ir.getSlot pc)
-            buf := emitBlockHeaderToBuf buf plan.blocks[bi+1]!.blockMaxCu childOoc
-            buf := emitBToTarget buf childBody
+            buf := emitSharedEdgeToBuf buf { baseEnv with isNearBlock := isNearInIsland } pc (ir.getSlot pc)
+              plan.blocks[bi+1]!.blockMaxCu (bi + 1).toUInt32 (nBlks + 29 + (bi + 1)).toUInt32
           -- Mark resume point immediately after slice
           (buf, targetOffs) := buf.recordTarget targetOffs resumeTgt
+          if si == 0 then targetOffs := targetOffs.set! (nBlks + 29 + bi) body
         -- If this block is the last block of an island and falls through to the next island's first block,
         -- emit 1-word `B nextBlock` (or `B epOverrun` if falling off end of `.text`!)
         let fallPc := blk.endPc.toNat
@@ -2138,11 +2140,10 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
       return ⟨buf, targetOffs, islandOocTargets, islandFaultStubs, islandWinMisses, islandDeopts,
         hasGuardedLoad, hasGuardedStore⟩
     for isl in islands do
-      let cut := ParallelEmit.afterChain (fun i => edges[i]!.reuseNext) isl.endBlk
       let width := if workers ≤ 1 || nBlks < 512 then 0 else
         max 256 ((isl.endBlk - isl.startBlk + workers - 1) / workers)
       let ⟨out, offs, islandOocTargets, islandFaultStubs, islandWinMisses, islandDeopts, ld, wr⟩ :=
-        parallelIsland dynBase width isl cut (emitHot isl) buf targetOffs
+        parallelIsland (nBlks + 29) dynBase width isl (emitHot isl) buf targetOffs
       buf := out
       targetOffs := offs
       hasGuardedLoad := hasGuardedLoad || ld

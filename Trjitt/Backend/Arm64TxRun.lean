@@ -380,12 +380,12 @@ theorem whole_tx_run {W : PackedIrState → ArmState → Prop} (hC : Covered ir 
   refine ⟨hw, ?_⟩
   have C := txState_call (ra := ra) (cow := cow) S.mem hd hs
   have X : Setting ir plan (memoryHost ir.version (callEnv D img) hw hsys) codeAt (frameBase D) :=
-    { cov := hC, serves := memoryHost_serves _ _ _ hsys, img := by rw [← compiled_image hC.share]; exact call_image hs, wf := hw, room := C.room.2
+    { cov := hC, serves := memoryHost_serves _ _ _ hsys, img := by rw [← compiled_image]; exact call_image hs, wf := hw, room := C.room.2
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 192 + 80 * D ≤ _; omega
       place := fun _ => ⟨by decide, by decide⟩
       sysWf := hwf }
   exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X (cold hw) fuel (m := (txState D img ra cow vm, .of vm))
-    S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image hC.share]; exact tx_at hs) C hrun
+    S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image]; exact tx_at hs) C hrun
 
 /-- **The image runs as the guest does, and the accounts end as the guest left them**: `TxRuns` with the guest's final
     memory in the C caller's hands after `ok` (`ObservedMem`). -/
@@ -423,12 +423,12 @@ theorem whole_tx_run_mem {W : PackedIrState → ArmState → Prop} (hC : Covered
   refine ⟨hw, ?_⟩
   have C := txState_call (ra := ra) (cow := cow) S.mem hd hs
   have X : Setting ir plan (memoryHost ir.version (callEnv D img) hw hsys) codeAt (frameBase D) :=
-    { cov := hC, serves := memoryHost_serves _ _ _ hsys, img := by rw [← compiled_image hC.share]; exact call_image hs, wf := hw, room := C.room.2
+    { cov := hC, serves := memoryHost_serves _ _ _ hsys, img := by rw [← compiled_image]; exact call_image hs, wf := hw, room := C.room.2
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 192 + 80 * D ≤ _; omega
       place := fun _ => ⟨by decide, by decide⟩
       sysWf := hwf }
   exact covered_run_mem (sp := frameBase D + 192#64) (ra := ra) X (memorySyscalls_notOk hsys) (cold hw) fuel (m := (txState D img ra cow vm, .of vm))
-    S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image hC.share]; exact tx_at hs) C hrun
+    S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image]; exact tx_at hs) C hrun
 
 /-- **Every checked program with a small image, on every transaction**, with the final memory. -/
 theorem checked_tx_run_mem (hC : Covered ir plan) (hB : stepperB ir plan = true)
@@ -439,7 +439,7 @@ theorem checked_tx_run_mem (hC : Covered ir plan) (hB : stepperB ir plan = true)
   refine whole_tx_run_mem (W := Arm64Cold.InText ir plan (callEnv ir.cfg.maxCallDepth (compileArm64 ir plan).code) codeAt (frameBase ir.cfg.maxCallDepth + 192#64) ra
     (frameBase ir.cfg.maxCallDepth)) hC hs hsys hwf ra (fun hw => ?_) cow fuel S hF hrun
   have X : Setting ir plan (memoryHost ir.version (callEnv ir.cfg.maxCallDepth (compileArm64 ir plan).code) hw hsys) codeAt (frameBase ir.cfg.maxCallDepth) :=
-    { cov := hC, serves := memoryHost_serves _ _ _ hsys, img := by rw [← compiled_image hC.share]; exact call_image hs, wf := hw
+    { cov := hC, serves := memoryHost_serves _ _ _ hsys, img := by rw [← compiled_image]; exact call_image hs, wf := hw
       room := (txState_call (ra := ra) (cow := cow) S.mem hd hs).room.2
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 192 + 80 * _ ≤ _; omega
       place := fun _ => ⟨by decide, by decide⟩

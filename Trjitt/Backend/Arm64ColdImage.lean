@@ -229,10 +229,10 @@ theorem Setting.leader (X : Setting ir plan H base fb) (hcr : CallxLive ir plan)
   have T := X.cov.table hcr
   obtain ⟨hts, bid, hbid, hbl, hst⟩ := T.leader pc hpc hl
   have B := Arm64ProgramSim.Fits.pick X.cov.fits hbl
-  have hB := X.cov.fits.blocks
+  have hB := X.cov.fits.base
   have hids : bid.toNat < (fin ir plan).2.size := by
     have := (cold_goes ir plan (by omega)).keeps.offs.size
-    have e0 : (cur (start ir plan)).2.size = plan.blocks.size + 29 := Array.size_replicate
+    have e0 : (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size := Array.size_replicate
     have : (cur (start ir plan)).2.size ≤ (cur (cold ir plan)).2.size := by assumption
     have h5 : (cur (cold ir plan)).2.size ≤ (fin ir plan).2.size := (finish_le ir plan (cold ir plan)).2
     omega
@@ -241,7 +241,7 @@ theorem Setting.leader (X : Setting ir plan H base fb) (hcr : CallxLive ir plan)
     rw [ite_eq_left hts, hbid]
     exact ite_eq_left hids
   have hbz : (pickAt ir plan bid.toNat).2.buf.bytes.size ≤ (fin ir plan).1.bytes.size := by
-    have k := keeps_block ir plan (X := 2 ^ 32) (pickAt ir plan bid.toNat).1.islandId (pickAt ir plan bid.toNat).1.endBlk bid.toNat (pickAt ir plan bid.toNat).2 (by have := bid.toNat_lt; omega)
+    have k := keeps_block ir plan (X := 2 ^ 32) (pickAt ir plan bid.toNat).1.islandId (pickAt ir plan bid.toNat).1.endBlk bid.toNat (pickAt ir plan bid.toNat).2 (apart_max plan hB hbl)
     exact Nat.le_trans k.buf.le B.ext.bytesPrefix.1
   have hsm := T.small
   have hal := B.al

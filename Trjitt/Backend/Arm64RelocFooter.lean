@@ -23,13 +23,6 @@ variable {ir : PackedIrProg} {plan : MachPlan} {C B : UInt32 → Prop} {Q : Fixu
 
 /-! ## Environments of the footer -/
 
-theorem coldEnv_ok (hB : plan.blocks.size + 29 < 2 ^ 32) {N : Nat} (hN : plan.blocks.size + 29 ≤ N) (hC : ∀ t, Fx plan t → C t) (isl : UInt32) : EnvOk C N (coldEnv ir plan isl) := by
-  refine env_ok hB hN hC rfl rfl ⟨isl, rfl⟩ (fun _ x hx => ?_)
-  have hx : x ∈ [fid plan 2, fid plan 2, fid plan 3, fid plan 3, fid plan 4, fid plan 5, fid plan 7] := hx
-  have hx : x ∈ ([2, 2, 3, 3, 4, 5, 7] : List UInt32).map (fid plan) := hx
-  exact ⟨fids_lt hB hN _ (by decide) x hx, hC _ (fids_fx _ (by decide) x hx)⟩
-
-instance (isl : UInt32) : BitOk No (coldEnv ir plan isl) := ⟨fun _ h => (Bool.false_ne_true h).elim⟩
 instance (isl : UInt32) (sp : Nat) (ts : Array TrapTargets) : BitOk No ((coldEnv ir plan isl).withTraps sp ts) := ⟨fun _ h => (Bool.false_ne_true h).elim⟩
 
 theorem getD_append {α : Type} {P : α → Prop} {ts : Array α} {t s : α} {k : Nat} (h : ∀ i, P (ts.getD i s)) (ht : P t) (hs : P s) (i : Nat) :
@@ -197,7 +190,7 @@ end
 /-! ## Islands -/
 
 /-- **An island pays for itself.** Behind it, only `Fx` is owed, and its blocks are bound. -/
-theorem run_island (hB : plan.blocks.size + 29 < 2 ^ 32) (t : ColdSt) (isl : Arm64Island) (h1 : isl.startBlk ≤ isl.endBlk) (h2 : isl.endBlk ≤ plan.blocks.size) (hN : plan.blocks.size + 29 ≤ t.offs.size)
+theorem run_island (hB : plan.blocks.size + 29 < 2 ^ 32) (t : ColdSt) (isl : Arm64Island) (h1 : isl.startBlk ≤ isl.endBlk) (h2 : isl.endBlk ≤ plan.blocks.size) (hN : plan.blocks.size + 29 + plan.blocks.size ≤ t.offs.size)
     (hQ : ∀ i, isl.startBlk ≤ i → i < isl.endBlk → ∀ f : Fixup, (inIsland (ir := ir) (plan := plan) t isl i).buf.bytes.size ≤ f.1.toNat →
       f.1.toNat + 4 ≤ (inIsland (ir := ir) (plan := plan) t isl (i + 1)).buf.bytes.size →
       nearIn ir plan isl.islandId f.2.1 = true → (slotEnv ir plan isl.islandId i (baseEnv ir plan).sharedTraps).bitNear f.2.1 = true → Q f) :
@@ -212,7 +205,7 @@ theorem run_island (hB : plan.blocks.size + 29 < 2 ^ 32) (t : ColdSt) (isl : Arm
   have r0 : Run C (fun v => isl.startBlk ≤ v.toNat ∧ v.toNat < isl.endBlk) Q (cur t) (cur (footer ir plan t isl)) :=
     (a6 ⟨fun x hx => .inr (.inl ⟨x, hx, rfl⟩), fun x hx => .inr (.inr (.inl ⟨x, hx, rfl⟩)), fun x hx => .inr (.inr (.inr (.inl ⟨x, hx, rfl⟩)))⟩
       (fun x hx => .inr (.inr (.inr (.inr ⟨x, hx, rfl⟩))))).weak (fun v h => by omega) (fun _ h => h)
-  have hN' : plan.blocks.size + 29 ≤ h.offs.size := Nat.le_trans hN a1
+  have hN' : plan.blocks.size + 29 ≤ h.offs.size := Nat.le_trans (Nat.le_trans (Nat.le_add_right _ _) hN) a1
   have a2 : QOk h.faults h.misses h.deopts h.offs.size := a2
   have a3 : ∀ x ∈ h.ooc.toList, x.1.toNat < h.offs.size := a3
   have r1 : Run C (fun u => ∃ x ∈ h.faults.toList, u = x.targetId) Q (cur (footer ir plan t isl)) (cur (behindFaults ir plan t isl)) := run_fold (id := (·.targetId)) h.offs.size h.faults.toList

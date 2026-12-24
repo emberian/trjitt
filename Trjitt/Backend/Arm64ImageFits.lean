@@ -45,21 +45,21 @@ theorem planned_entry (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemant
   rw [e, small_id (by omega)]
   exact ⟨by omega, j2⟩
 
-theorem code_size (N : NoShare ir plan) : (compileArm64 ir plan).code.size = (fin ir plan).1.bytes.size := by
+theorem code_size : (compileArm64 ir plan).code.size = (fin ir plan).1.bytes.size := by
   show (applyArm64Fixups (compileArm64Full ir plan).1 (compileArm64Full ir plan).2).size = _
   unfold compileArm64Full
-  rw [body_phases N]
+  rw [body_phases]
   exact applyArm64Fixups_size _ _
 
 /-- **An image below 1 MiB passes.** -/
-theorem outputB_of_small (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan) (N : NoShare ir plan) (h : (compileArm64 ir plan).code.size < 2 ^ 20) :
+theorem outputB_of_small (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan) (h : (compileArm64 ir plan).code.size < 2 ^ 20) :
     outputB ir plan = true := by
-  rw [code_size N] at h
+  rw [code_size] at h
   obtain ⟨cfgS, C, hp⟩ := canon.canonical_eq
   have F := fits_of_code C.rpoOrder_empty wf hp (Nat.lt_trans h (by decide))
   obtain ⟨e1, e2⟩ := planned_entry wf canon (by have := F.blocks; omega)
   unfold outputB
-  rw [body_phases N]
+  rw [body_phases]
   simp only [outputOk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
   exact ⟨⟨⟨⟨Nat.lt_trans h (by decide), F.ids⟩, relocOk_of_planned C.rpoOrder_empty wf hp h⟩, e1⟩, e2⟩
 

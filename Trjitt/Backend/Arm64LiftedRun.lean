@@ -30,28 +30,21 @@ open Trjitt.Backend.X64ProgramWitness (lifted_frameSafe)
 def arm64FitsB (ir : PackedIrProg) : Bool :=
   !(ir.getSlot ir.entryPc == .empty) && outputB ir (planOf ir)
 
-/-- No block of an unoptimized program shares a window check. -/
-theorem lifted_noShare {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
-    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23) :
-    NoShare (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) := fun i hi => by
-  have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
-  rw [edges_plain _ _ (fun j hj => one_slice (lifted_plain verified) wf.toPackedIrWf _ (by rw [getElem!_pos _ j hj]; exact Array.getElem_mem_toList hj)) hi]
-
 /-- **An image below 1 MiB fits.** -/
 theorem lifted_fits {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
     (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
     (h : (compileArm64 (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text))).code.size < 2 ^ 20) :
     outputB (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) = true :=
   have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
-  outputB_of_small wf (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt) (lifted_noShare verified hsz) h
+  outputB_of_small wf (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt) h
 
 /-- The image of a program that passes is small. -/
 theorem image_fits {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (h : arm64CoverB ir plan = true) : (compileArm64 ir plan).code.size < 2 ^ 31 := by
   simp only [arm64CoverB, Bool.and_eq_true] at h
   have ho := h.2
-  rw [output_eq hC.share] at ho
+  rw [output_eq] at ho
   simp only [outputOk, Bool.and_eq_true, decide_eq_true_eq] at ho
-  rw [compiled_image hC.share]
+  rw [compiled_image]
   unfold image
   rw [applyArm64Fixups_size]
   exact ho.1.1.1.1

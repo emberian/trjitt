@@ -174,7 +174,7 @@ theorem Live.wrote {m j k next : Nat} {t' : ArmState} {d : Reg} {v : UInt64} (L 
   exact ⟨q, L.quiet q (boundary_wrote (by omega) L.size L.rel hf hk hv) ha (by simp [Arm64SliceSim.wrote, PackedIrState.setReg, VmState.setReg]) rfl⟩
 
 /-- **Two slots behind one word**: where the guest is after each, and the host behind both. -/
-structure PairRes (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) (gs : List WindowGuardPlan) (stop pc n j : Nat) (st : PackedIrState) (s : ArmState)
+structure PairRes (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) (gs : List WindowGuardPlan) (K : Prop) (pc n j : Nat) (st : PackedIrState) (s : ArmState)
     (st1 st2 : PackedIrState) (t : ArmState) : Prop where
   took1 : stepPackedIr ir sys st = .cont st1
   took2 : stepPackedIr ir sys st1 = .cont st2
@@ -187,8 +187,8 @@ structure PairRes (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : S
   cu1   : st1.vm.cu = st.vm.cu - 1
   cu2   : st2.vm.cu = st1.vm.cu - 1
   live  : Live ir plan env base sp ra fb st2 n j t
-  /-- The windows stay held if the slice goes on. -/
-  held  : pc + 2 < stop → Held ir.version env gs st2 t
+  /-- The windows stay held if they are still used. -/
+  held  : K → Held ir.version env gs st2 t
 
 /-- What two adjacent accesses at displacements `a` and `b` select. -/
 theorem adjacent64_some {load : Bool} {rn : BitVec 5} {x y : Reg} {a b : Int} {p : Pair64} (h : adjacent64 load rn x y a b = some p) :
@@ -214,7 +214,7 @@ theorem adjacent64_some {load : Bool} {rn : BitVec 5} {x y : Reg} {a b : Int} {p
   · cases h
 
 /-- The host behind the first of two loads: the word has run, the guest has taken one step, and the second register still holds its old value. -/
-theorem pair_loads (F : Front ir plan env base sp ra fb isl i t si u st s) {gs : List WindowGuardPlan} (hwf : EnvWf env) (W : Held ir.version env gs st s) {x y : Reg} {A B : BitVec 64} {t' : ArmState} {m j : Nat}
+theorem pair_loads {K : Prop} (F : Front ir plan env base sp ra fb isl i t si u st s) {gs : List WindowGuardPlan} (hwf : EnvWf env) (W : Held ir.version env gs st s) {x y : Reg} {A B : BitVec 64} {t' : ArmState} {m j : Nat}
     (hx : x.toNat < 10) (hy : y.toNat < 10) (hm : left ir plan i u.pc = m + 1 + 1)
     (run : Landing2 base (image ir plan) j s t') (hne : x ≠ y) (vx : r (.GPR (gprOf x)) t' = read_mem_bytes 8 A s) (vy : r (.GPR (gprOf y)) t' = read_mem_bytes 8 B s)
     (vo : ∀ z, z ≠ gprOf x → z ≠ gprOf y → r (.GPR z) t' = r (.GPR z) s) (vm : t'.mem = s.mem)
@@ -222,8 +222,8 @@ theorem pair_loads (F : Front ir plan env base sp ra fb isl i t si u st s) {gs :
     (h2 : ∀ (v : UInt64) (s1 : ArmState), stepPackedIr ir sys st = .cont (wrote st x v (st.vm.pc + 1)) → s1.mem = s.mem → r (.GPR xFrameTop) s1 = r (.GPR xFrameTop) s → Live ir plan env base sp ra fb (wrote st x v (st.vm.pc + 1)) (m + 1) (word u) s1 →
       Held ir.version env gs (wrote st x v (st.vm.pc + 1)) s1 → (∀ ws : UInt8, r (.GPR (winRegOf ws)) s1 = r (.GPR (winRegOf ws)) s) →
       ∃ w : UInt64, read_mem_bytes 8 B s1 = w.toBitVec ∧ stepPackedIr ir sys (wrote st x v (st.vm.pc + 1)) = .cont (wrote (wrote st x v (st.vm.pc + 1)) y w (st.vm.pc + 1 + 1)))
-    (hb1 : ∀ g ∈ gs, IrOpView.regBit x &&& IrOpView.regBit g.baseReg = 0) (hb2 : u.pc + 2 < stopAt ir plan i si → ∀ g ∈ gs, IrOpView.regBit y &&& IrOpView.regBit g.baseReg = 0) :
-    ∃ st1 st2, PairRes ir plan env sys base sp ra fb gs (stopAt ir plan i si) u.pc m j st s st1 st2 t' := by
+    (hb1 : ∀ g ∈ gs, IrOpView.regBit x &&& IrOpView.regBit g.baseReg = 0) (hb2 : K → ∀ g ∈ gs, IrOpView.regBit y &&& IrOpView.regBit g.baseReg = 0) :
+    ∃ st1 st2, PairRes ir plan env sys base sp ra fb gs K u.pc m j st s st1 st2 t' := by
   obtain ⟨v, e1, g1⟩ := h1
   have L := F.live
   rw [hm] at L
@@ -296,13 +296,13 @@ theorem Live.put (X : Setting ir plan H base fb) {m j k : Nat} {t' : ArmState} {
   exact ⟨m', hg, E.layout, L.stored I F X.room hL E.toStoreEff hb ha rfl rfl, fun gs W => W.direct hM E fun g hg => rfl⟩
 
 /-- **Two stores behind one word**, in the order the guest makes them. -/
-theorem pair_stores (X : Setting ir plan H base fb) (F : Front ir plan env base sp ra fb isl i t si u st s) {gs : List WindowGuardPlan} (W : Held ir.version env gs st s) {x y : UInt64} {A B : BitVec 64} {t' : ArmState} {m j : Nat}
+theorem pair_stores {K : Prop} (X : Setting ir plan H base fb) (F : Front ir plan env base sp ra fb isl i t si u st s) {gs : List WindowGuardPlan} (W : Held ir.version env gs st s) {x y : UInt64} {A B : BitVec 64} {t' : ArmState} {m j : Nat}
     (hm : left ir plan i u.pc = m + 1 + 1) (run : Landing2 base (image ir plan) j s t') (vr : ∀ z, r (.GPR z) t' = r (.GPR z) s) (apart : B = A + 8#64 ∨ A = B + 8#64)
     (vm : t'.mem = Memory.write_bytes 8 B y.toBitVec (Memory.write_bytes 8 A x.toBitVec s.mem) ∨ t'.mem = Memory.write_bytes 8 A x.toBitVec (Memory.write_bytes 8 B y.toBitVec s.mem))
     (h1 : Stores ir plan env sys base fb A x st s)
     (h2 : ∀ (m' : GuestMem) (s1 : ArmState), stepPackedIr ir sys st = .cont (X64OpSimMem.storedTo st m') → ExtMemLayoutEq st.vm.mem m' → (∀ z, r (.GPR z) s1 = r (.GPR z) s) →
       Live ir plan env base sp ra fb (X64OpSimMem.storedTo st m') (m + 1) (word u) s1 → Held ir.version env gs (X64OpSimMem.storedTo st m') s1 → Stores ir plan env sys base fb B y (X64OpSimMem.storedTo st m') s1) :
-    ∃ st1 st2, PairRes ir plan env sys base sp ra fb gs (stopAt ir plan i si) u.pc m j st s st1 st2 t' := by
+    ∃ st1 st2, PairRes ir plan env sys base sp ra fb gs K u.pc m j st s st1 st2 t' := by
   have L := F.live
   rw [hm] at L
   -- a host that has made the first store only
@@ -414,12 +414,12 @@ theorem framePos_stored {F : Nat} {m' : GuestMem} (P : FramePos F st) (h : ExtMe
   exact ⟨hl.2.2.trans P.writable, P.lo, by show _ ≤ _ + m'.stack.data.size; rw [show m'.stack.data.size = _ from hl.2.1]; exact P.hi⟩
 
 /-- **Two accesses in one word.** -/
-theorem Front.pair (X : Setting ir plan H base fb) (F : Front ir plan env base sp ra fb isl i t si u st s) {p : Pair64} (two : pairAt ir plan i si u = some p) (V : PackedIrStateValid st)
+theorem Front.pair {K : Prop} (X : Setting ir plan H base fb) (F : Front ir plan env base sp ra fb isl i t si u st s) {p : Pair64} (two : pairAt ir plan i si u = some p) (V : PackedIrStateValid st)
     (P : HasFrames ir → FramePos ir.cfg.stackFrameSize st) (D1 : Direct ir.cfg.stackFrameSize (checks ir plan i si) (ir.getSlot u.pc)) (D2 : Direct ir.cfg.stackFrameSize (checks ir plan i si) (ir.getSlot (u.pc + 1)))
     (S1 : ∀ g ∈ checks ir plan i si, (ir.getSlot u.pc).defRegMask &&& IrOpView.regBit g.baseReg = 0)
-    (S2 : u.pc + 2 < stopAt ir plan i si → ∀ g ∈ checks ir plan i si, (ir.getSlot (u.pc + 1)).defRegMask &&& IrOpView.regBit g.baseReg = 0) :
+    (S2 : K → ∀ g ∈ checks ir plan i si, (ir.getSlot (u.pc + 1)).defRegMask &&& IrOpView.regBit g.baseReg = 0) :
     left ir plan i u.pc = left ir plan i (u.pc + 2) + 1 + 1 ∧ (after ir plan isl i si u).cu = u.cu + 2 ∧ Strides ir u.pc (u.pc + 2) ∧ u.pc + 2 ≤ stopAt ir plan i si ∧
-      ∃ st1 st2 t', PairRes ir plan env sys base sp ra fb (checks ir plan i si) (stopAt ir plan i si) u.pc (left ir plan i (u.pc + 2)) (word (after ir plan isl i si u)) st s st1 st2 t' := by
+      ∃ st1 st2 t', PairRes ir plan env sys base sp ra fb (checks ir plan i si) K u.pc (left ir plan i (u.pc + 2)) (word (after ir plan isl i si u)) st s st1 st2 t' := by
   obtain ⟨e1, e2, e3⟩ := after_pair (isl := isl) F.inS two
   have hg := X.cov.wf.noGaps
   have hin := F.blk.inside F.inS

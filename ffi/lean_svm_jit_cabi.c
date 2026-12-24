@@ -3363,7 +3363,7 @@ static int64_t cabi_specialize(
     if (!log_fits) {
         /* More than the host can be told: the call keeps its system calls. */
         lean_dec_ref(pair);
-        return cabi_specialize(code, code_len, entry_pc, sbpf_ver, cfg, t, unknown_input_mask, spec, flags & ~TRJITT_SLOT_SPEC_SKIP_SYSCALLS,
+        return cabi_specialize(code, code_len, entry_pc, sbpf_ver, cfg, t, unknown_input_mask, spec, flags & ~(TRJITT_SLOT_SPEC_SKIP_SYSCALLS | TRJITT_SLOT_SPEC_PHASES),
                                info, facts, path_slots, stack_snapshot, heap_snapshot, out);
     }
     if (!snap_ok) {
@@ -3413,7 +3413,7 @@ TRJITT_CABI_API int64_t trjitt_host_specialize_slot(
     uint8_t *stack_snapshot, uint8_t *heap_snapshot, TrjittHostProgram **out
 ) {
     const uint32_t known = TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS | TRJITT_SLOT_SPEC_STD_SYSCALLS |
-                           TRJITT_SLOT_SPEC_CALLS_LAND | TRJITT_SLOT_SPEC_SKIP_SYSCALLS;
+                           TRJITT_SLOT_SPEC_CALLS_LAND | TRJITT_SLOT_SPEC_SKIP_SYSCALLS | TRJITT_SLOT_SPEC_PHASES;
     if (spec == NULL || spec->struct_size != sizeof(*spec) || (spec->flags & ~known) != 0U ||
         spec->reserved != 0U || t == NULL || ((spec->flags & TRJITT_SLOT_SPEC_SKIP_SYSCALLS) != 0U && facts == NULL) || (t->stack_len != 0ULL && stack_snapshot == NULL) ||
         (t->heap_len != 0ULL && heap_snapshot == NULL)) {

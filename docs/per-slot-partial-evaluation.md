@@ -131,10 +131,12 @@ If the code finds no place, because the original call sites stay reachable or no
 ### Phases behind the first per-call decision
 
 `specializeBehind` leaves everything after the first per-call decision as it was. On the recorded swaps 72 to 83% of all instructions are the same for every call of the envelope; most of them come after it.
-`specializePhases` ([`SlotSpecPhaseBehind.lean`](../Trjitt/Ir/SlotSpecPhaseBehind.lean)) takes these too. It is not in the C interface yet, and generated code has not been measured.
+`specializePhases` ([`SlotSpecPhaseBehind.lean`](../Trjitt/Ir/SlotSpecPhaseBehind.lean)) takes these too; hosts ask for it with `TRJITT_SLOT_SPEC_PHASES`, whose comment in `trjitt_host.h` says what a host has
+to do.
 
 - **Phases.** Where a stretch begins that goes the same way for every call, the residual jumps to a stub: it writes the memory and registers the stretch leaves behind, copies the per-call bytes, and
-  charges the units of the stretch with no-ops. The check runs both from the same abstract state and compares (`glue_sound`).
+  charges the units of the stretch with no-ops of one unit, which compile to nothing (the backends are not right for one of several units in a block that cannot be paid for). No phase leaves out a
+  message of the program. The check runs both from the same abstract state and compares (`glue_sound`).
 - **Copies.** What is known differs from one call of a function to the next. The residual is the original program, unchanged, with copies of functions behind it, one for each call on the way of the template.
   A map `φ` takes each slot of a copy to where it came from.
 - **Bail-outs.** Before the program has invoked another one, a path that leads nowhere may end in the system call `SYS_BAIL`. The host then undoes the writes of the call and runs the original program. So a

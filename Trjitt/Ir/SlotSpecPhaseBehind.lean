@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Ir.SlotSpecPhaseMain
 import Trjitt.Ir.SlotSpecPlan
+import Trjitt.SbpfEncode
 
 /-!
 # Starting behind the prefix, with phases (`Trjitt.Ir.SlotSpecialize`)
@@ -33,6 +34,17 @@ structure Phased where
 /-! ## 1. The check -/
 
 
+/-- The calls a phase may leave out: those the host vouches for, but no message of the program. -/
+def silent (allow : UInt32 → Bool) (h : UInt32) : Bool := allow h && h != SYS_SOL_LOG
+
+theorem PhaseHost.silent {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {sys : SyscallHandler} (h : PhaseHost c allow M sys) : PhaseHost c (silent allow) M sys where
+  model := h.model
+  exact := fun q s s' ha => h.exact q s s' (by simp only [SlotSpecialize.silent, Bool.and_eq_true] at ha; exact ha.1)
+  poor  := fun q s v ha => h.poor q s v (by simp only [SlotSpecialize.silent, Bool.and_eq_true] at ha; exact ha.1)
+  pcWf  := h.pcWf
+  blind := h.blind
+  bail  := h.bail
+
 /-- Everything the theorem needs. `none`: accepted; otherwise what is wrong. -/
 def checkPhased (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (r : Phased) : Option String :=
   let B := openBase P
@@ -43,7 +55,7 @@ def checkPhased (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env :
     match phaseRun c allow M B r.steps ⟨env.template, env.marks, .start env.template env.marks, 0⟩, phaseRun c allow M r.prog r.extra ⟨u, env.marks.onlyInput u, .start u env.marks, 0⟩ with
     | some a, some b =>
       if !(decide (0 < r.steps) && decide (0 < r.extra) && agreeBy r.cert.φ a b && decide (b.k ≤ a.k) && decide (r.needs = a.k) && decide (r.debit = a.k - b.k)) then some "entry"
-      else (certPhases c allow M B r.prog r.cert r.L ⟨env.maxSteps, env.maxForks⟩ b.t b.T).map fun p => s!"slot {p}, from {r.cert.φ.at p}"
+      else (certPhases c (silent allow) M B r.prog r.cert r.L ⟨env.maxSteps, env.maxForks⟩ b.t b.T).map fun p => s!"slot {p}, from {r.cert.φ.at p}"
     | _, _ => some "prefix"
 
 /-! ## 2. The guarantee -/
@@ -82,7 +94,7 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
   rename_i hg
   simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.and_eq_true, decide_eq_true_eq] at hg
   obtain ⟨⟨⟨⟨⟨k1, k2⟩, k3⟩, k4⟩, k5⟩, k6⟩ := hg
-  have hc : certPhases c allow M (openBase P) r.prog r.cert r.L ⟨env.maxSteps, env.maxForks⟩ b.t b.T = none := by simpa using h
+  have hc : certPhases c (silent allow) M (openBase P) r.prog r.cert r.L ⟨env.maxSteps, env.maxForks⟩ b.t b.T = none := by simpa using h
   have hm : PrefixRel env.marks st env.template := hm
   have hue : r.state.mem.extRegions = #[] := Array.eq_empty_of_size_eq_zero g4
   have huf : r.state.frames = #[] := Array.eq_empty_of_size_eq_zero g2
@@ -113,7 +125,7 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
   have hag : ∀ i, i < P.numSlots → DirectEntries.agrees P i = true := scan_agrees P g0
   have hbase : ∀ f, OutcomeObsEq (packedSemantics.runFuel (openBase P) sys f st) (packedSemantics.runFuel P sys f st) := fun f => DirectEntries.run_eq P sys (everywhere P.numSlots) hag f st
   -- the kept code of the residual
-  obtain ⟨q1, q2, -⟩ := phases_sound hc hh p2.rel (hland s2.vm J2 j1)
+  obtain ⟨q1, q2, -⟩ := phases_sound hc (PhaseHost.silent hh) p2.rel (hland s2.vm J2 j1)
   constructor
   · intro f k v hr hk
     by_cases g : f < J2
@@ -170,19 +182,63 @@ structure PhaseLimits where
   /-- Steps a phase has at least. -/
   least  : Nat := 20
 
+/-- A host for the template's own run whose invocations return 0 and change nothing. -/
+def quietHost (c : SyscallCfg) : SyscallHandler := fun h v => if isCpiHash h then .cont (v.setReg 0 0) else slotHandler c h v
+
+/-- The residual as the result of a specialization. Of its system calls it says only that they are among those of the original `P`. -/
+def Phased.spec (r : Phased) (P : PackedIrProg) : SpecResult where
+  prog := r.prog
+  certified := true
+  callxFree := noKeptCallx r.prog r.cert.K
+  use := { openCpi := true, hashes := P.numSlots.fold (fun i _ (a : Array UInt32) => match P.getSlot i with | .callSyscall h => if a.contains h then a else a.push h | _ => a) #[] }
+  steps := r.steps
+  keep := r.cert.K
+  path := BitSet.empty 0
+  forks := 0
+  joins := 0
+  leaves := #[]
+
+/-- The text of the slots from `n` on, as the decoder reads it: compiled code steps through the text when a block cannot be paid for. A no-op is a jump to the next slot. -/
+def withText (R : PackedIrProg) (n : Nat) : PackedIrProg := Id.run do
+  let put (t : ByteArray) (pc : Nat) (w : RawWord) : ByteArray := (pushRawWord ByteArray.empty w).copySlice 0 t (8 * pc) 8
+  let mut t := R.rawText
+  for pc in [n:R.numSlots] do
+    let i : Option Insn := match R.getSlot pc with
+      | .alu64Imm a b c => some (.alu64Imm a b c) | .alu64Reg a b c => some (.alu64Reg a b c) | .alu32Imm a b c => some (.alu32Imm a b c) | .alu32Reg a b c => some (.alu32Reg a b c)
+      | .endian a b => some (.endian a b) | .lddw a b => some (.lddw a b) | .ldx a b c d => some (.ldx a b c d) | .stx a b c d => some (.stx a b c d) | .stImm a b c d => some (.stImm a b c d)
+      | .ja a => some (.ja a) | .jcc64Imm a b c d => some (.jcc64Imm a b c d) | .jcc64Reg a b c d => some (.jcc64Reg a b c d)
+      | .jcc32Imm a b c d => some (.jcc32Imm a b c d) | .jcc32Reg a b c d => some (.jcc32Reg a b c d)
+      | .callImm g => some (.callImm g.toNat) | .callSyscall h => some (.callSyscall h) | .callReg r => some (.callReg r) | .exit => some .exit
+      | .nop _ => some (.ja 0)
+      | _ => none
+    match i with
+    | none => pure ()
+    | some i =>
+      let (w, w2) := encodeInsnRaw R.version pc i
+      t := put t pc w
+      match w2 with
+      | some w => t := put t (pc + 1) w
+      | none => pure ()
+  return { R with rawText := t }
+
 /-- One attempt: enter behind `n` steps. -/
 def phasedAt (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (lim : PhaseLimits) (K : Copies) (o : Own) (n : Nat) : Except String Phased := do
   let some a := skipRun c allow M (openBase P) n ⟨env.template, env.marks, .start env.template env.marks, 0⟩ | throw "prefix"
   if !covered a then throw "covered"
   let a := { a with t := inCopies K o n a.t }
-  let some q := planPhases c allow M env P K a.t a.T lim.rounds lim.least | throw "plan"
+  let some q := planPhases c (silent allow) M env P K a.t a.T lim.rounds lim.least | throw "plan"
   -- the calls of the prefix are made anew from their places, which no path may go through
   let sites := (Array.range a.t.frames.size).map fun k => a.t.frames[k]!.returnPc - 1
   if sites.any fun p => q.acc.path.test p || q.C.K.test p || (q.C.H[p]?).isSome then throw "site"
   let free := q.R.numSlots.fold (fun i _ (f : BitSet) => if (q.free.test i && !q.acc.pen.used.test i) || sites.contains i then f.set i else f) (BitSet.empty q.R.numSlots)
   let some (p, entry) := reentryCode P.cfg q.R free env.marks.input env.template.mem.input.data a | throw "entry"
   let u := { snapshotOf env a entry with mem := { (snapshotOf env a entry).mem with input := env.template.mem.input, rodata := env.template.mem.rodata, extRegions := #[] } }
-  let R := { p.R with entryPc := entry, leaders := q.R.leaders.set entry }
+  -- what no call reaches is blank: an `exit`, or a no-op where an indirect call stays, as in `SlotSpecialize.plan`
+  let live (i : Nat) : Bool := q.C.K.test i || q.acc.path.test i || (q.C.H[i]?).isSome || p.used.test i || q.acc.pen.used.test i || q.gone.test i
+  let R := p.R
+  let fill : IrOpView := if noKeptCallx R q.C.K then .exit else .nop 1
+  let R := R.numSlots.fold (fun i _ (R : PackedIrProg) => if live i then R else match R.getSlot i with | .empty | .lddw _ _ => R | _ => R.setSlot i fill) R
+  let R := withText { R with entryPc := entry, leaders := q.R.leaders.set entry } P.numSlots
   let some b := phaseRun c allow M R p.n ⟨u, env.marks.onlyInput u, .start u env.marks, 0⟩ | throw "entry run"
   return { prog := R, cert := q.C, L := q.L, needs := a.k, debit := a.k - b.k, steps := n, extra := p.n, state := u, log := q.log }
 
@@ -190,7 +246,7 @@ def phasedAt (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : Sl
 def specializePhases (host : SyscallHandler) (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (lim : PhaseLimits := {}) : Except String Phased :=
   let B := openBase P
   let s := scan c allow M B env.maxSteps 0 ⟨env.template, env.marks, .start env.template env.marks, 0⟩ {}
-  let o := ownRun host c allow M B 400000 env.template env.marks {}
+  let o := ownRun host c (silent allow) M B 400000 env.template env.marks {}
   let K := makeCopies P o lim.slots
   s.places.foldl (init := .error "") fun r n =>
     match r with

@@ -27,6 +27,7 @@ import Trjitt.Backend.ArenaFinalize
 import Trjitt.Backend.X64Simd8Emit
 import Trjitt.Ir.SlotSpecialize
 import Trjitt.Ir.SlotSpecBehind
+import Trjitt.Ir.SlotSpecPhaseBehind
 import Trjitt.Analysis.CAbi
 import Trjitt.Decompile.ShiftTape
 import Trjitt.Decompile.TapeKeep
@@ -1044,7 +1045,7 @@ def slotAllow (flags : UInt32) (cpi : Bool) (h : UInt32) : Bool :=
     `slotAllow`; 2 the host vouches for `SlotSpecialize.CallsLand`, so a residual that keeps an
     indirect call may be used; 3 skip the part that is the same for every matching call
     (`specializeResume`); 4 with its calls and system calls, which the host lets the reference handler
-    stand for (`SlotSpec.Exact`, `specializeBehind`).
+    stand for (`SlotSpec.Exact`, `specializeBehind`); 5 with phases and bail-outs (`specializePhases`).
 
     Result: `(info, (stack, heap, callees), (status, code))` with `info = #[ok, skippedSteps, resumePc,
     residualPrefixSteps, keptSlots, totalSlots, cpiFree, syscallFree, pathSlots, keptIndirectCalls,
@@ -1084,10 +1085,16 @@ def specializeSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) 
         let ir1 := DirectEntries.specialize.run ir0
         let allow := slotAllow flags false
         -- `(least budget, skipped system calls, skipped log)` go with the first of the three.
-        let behind := if flags &&& 16 == 0 then none
+        let phased := if flags &&& 32 == 0 then none
+          else (Trjitt.Ir.SlotSpecialize.specializePhases (Trjitt.Ir.SlotSpecialize.quietHost host) host allow M env ir1).toOption
+        let behind := if flags &&& 16 == 0 || phased.isSome then none
           else (Trjitt.Ir.SlotSpecialize.specializeBehind host allow M env ir1).filter fun r => r.extra < r.steps
         let (rs, least, calls, log) : Trjitt.Ir.SlotSpecialize.ResumeSpec × Nat × Nat × ByteArray :=
-          match behind with
+          if let some r := phased then
+            let (log, calls) := Trjitt.Ir.SlotSpecialize.skippedCalls host allow M (Trjitt.Ir.SlotSpecialize.openBase ir1) r.steps
+              ⟨template, env.marks, .start template env.marks, 0⟩ (ByteArray.empty, 0)
+            (⟨true, r.debit, r.state, env.marks, r.spec ir1⟩, r.needs, calls, log)
+          else match behind with
           | some r =>
             let (log, calls) := Trjitt.Ir.SlotSpecialize.skippedCalls host allow M (Trjitt.Ir.SlotSpecialize.openBase ir1) r.steps
               ⟨template, env.marks, .start template env.marks, 0⟩ (ByteArray.empty, 0)
@@ -1111,7 +1118,7 @@ def specializeSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) 
         let use : Trjitt.Ir.SlotSpec.SysUse := if ok then spec.use else {}
         let info : Array UInt64 := #[
           b true, n rs.steps, snap.pc.toUInt64, n spec.steps,
-          (countKept spec.keep ir0.numSlots 0).toUInt64, ir0.numSlots.toUInt64,
+          (countKept spec.keep prog.numSlots 0).toUInt64, prog.numSlots.toUInt64,
           b use.cpiFree, b use.syscallFree, (countKept spec.path ir0.numSlots 0).toUInt64,
           b (!spec.callxFree), b use.openCpi, use.callees.size.toUInt64, use.hashes.size.toUInt64] ++
           (Array.range 11).map (fun i => snap.regs[i]!) ++ use.hashes.map (·.toUInt64) ++ #[n least, n calls]

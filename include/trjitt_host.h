@@ -575,6 +575,18 @@ int64_t trjitt_host_specialize_resume(const uint8_t *code, uint64_t code_len,
  *   - before entering, the host logs `facts->skipped_log`. The proof is about registers, memory and compute units; it does not speak of the log.
  * Where no such start is found the program is as without this flag; `min_units` is then `skipped_steps`. */
 #define TRJITT_SLOT_SPEC_SKIP_SYSCALLS (1U << 4)
+/* With TRJITT_SLOT_SPEC_SKIP_SYSCALLS, which must be set too: the residual also leaves out stretches behind the first per-call
+ * decision that go the same way for every matching call (`Trjitt.Ir.SlotSpecialize.checkPhased_sound`). Their units are charged, their
+ * system calls are not made, and the calls that are made see the units the original program would have left. Three things change for a call:
+ *   - The residual may make the system call `TRJITT_SYSCALL_BAIL`. The host's handler returns an error for it, the host undoes what
+ *     the call wrote to the input and logged, and runs the unspecialized program from the start. The residual does this only before its
+ *     first cross-program invocation.
+ *   - When the residual runs out of compute units, so does the original program, but halt pc and memory are not those of the original.
+ *   - `halt_pc` counts slots of the residual, which has copies of functions behind the original ones.
+ * No left-out stretch behind the snapshot contains a `sol_log_`, so the log is complete with `facts->skipped_log` in front.
+ * Where no such residual is found the program is as without this flag. Planning takes seconds. */
+#define TRJITT_SLOT_SPEC_PHASES (1U << 5)
+#define TRJITT_SYSCALL_BAIL 0x74724a42U
 
 /* Account data of one sysvar, as the runtime's sysvar cache serves it: clock 40 bytes, rent 17,
  * epoch schedule 33, last restart slot 8. */
@@ -611,7 +623,7 @@ typedef struct TrjittSlotFacts {
     uint32_t kept_indirect_calls;  /* 1: the residual relies on TRJITT_SLOT_SPEC_CALLS_LAND */
     uint32_t callees_known;        /* 1: `callees` lists every program a matching call can invoke */
     uint32_t n_callees;
-    uint32_t syscalls_known;       /* 1: `syscalls` lists every system call a matching call can make */
+    uint32_t syscalls_known;       /* 1: `syscalls` lists every system call a matching call can make (with phases: that the program has) */
     uint32_t n_syscalls;
     uint32_t min_units;            /* a call with a smaller `cu` runs the unspecialized program */
     uint8_t  callees[TRJITT_SLOT_MAX_CALLEES][32];

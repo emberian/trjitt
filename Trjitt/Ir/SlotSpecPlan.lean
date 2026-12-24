@@ -286,9 +286,10 @@ def writeStub (p : Pen) (pc to k : Nat) (ops : Array IrOpView) : Option (Pen × 
   let probe ← hops 7 q to
   let hop := probe.n - q.n
   if used + hop + 1 > k then none
+  -- the units of the phase: no-ops of one unit each, which compile to nothing. The backends are not right for a no-op of several units in a block that cannot be paid for.
   let left := k - used - hop
-  let nops := Array.replicate (left / 255) (IrOpView.nop 255) ++ (if left % 255 == 0 then #[] else #[.nop (left % 255).toUInt8])
-  let q ← q.writes nops
+  if left > 24000 then none
+  let q ← q.writes (Array.replicate left (IrOpView.nop 1))
   let q ← hops 7 q to
   let off : Int := (entry : Int) - (pc + 1)
   if !(-32768 ≤ off && off < 32768) then none
@@ -304,6 +305,8 @@ structure Own where
   taken : Array Bool := #[]
   /-- Steps the evaluator refuses. -/
   dead  : Array Bool := #[]
+  /-- Compute units, without those of invocations. -/
+  cost  : Array Nat := #[]
 
 def markRange (T : Marks) (m : GuestMem) (a n : UInt64) : Marks :=
   let go (r : MemRegion) (mk : ByteArray) : ByteArray :=
@@ -336,8 +339,8 @@ def ownRun (host : SyscallHandler) (c : SyscallCfg) (allow : UInt32 → Bool) (M
             | .callImm _ | .callReg _ => T.call
             | _ => T
       let dead := (forkOff T op).isNone && (cstepOp M B op s T).isNone
-      ownRun host c allow M B n v T' { pcs := o.pcs.push s.pc, depth := o.depth.push d, stop := o.stop.push (!easy), taken := o.taken.push (v.pc != s.pc + 1), dead := o.dead.push dead }
-    | _ => { pcs := o.pcs.push s.pc, depth := o.depth.push d, stop := o.stop.push false, taken := o.taken.push false, dead := o.dead.push false }
+      ownRun host c allow M B n v T' { pcs := o.pcs.push s.pc, depth := o.depth.push d, stop := o.stop.push (!easy), taken := o.taken.push (v.pc != s.pc + 1), dead := o.dead.push dead, cost := o.cost.push (match op with | .callSyscall h => if isCpiHash h then 1 else (s.cu - v.cu).toInt.toNat | _ => 1) }
+    | _ => { pcs := o.pcs.push s.pc, depth := o.depth.push d, stop := o.stop.push false, taken := o.taken.push false, dead := o.dead.push false, cost := o.cost.push 1 }
 
 /-- First and last slot of the function at `f`, without what it calls. -/
 def extent (P : PackedIrProg) (f : Nat) : Nat × Nat := Id.run do
@@ -366,7 +369,7 @@ structure Inst where
   hi : Nat
   /-- Where slot `lo` is copied to. -/
   at' : Nat
-  /-- Steps of the template's run in it and in what it calls without a copy. -/
+  /-- Units of the template's run in it and in what it calls without a copy. -/
   work : Nat := 0
   deriving Inhabited
 
@@ -414,7 +417,7 @@ def makeCopies (P : PackedIrProg) (o : Own) (limit : Nat) : Copies := Id.run do
     let me := stack.back!
     owner := owner.push me
     -- the steps of a clean call count for the copy it is called from
-    if let some m := stack.findRev? (· != none') then insts := insts.modify m fun x => { x with work := x.work + 1 }
+    if let some m := stack.findRev? (· != none') then insts := insts.modify m fun x => { x with work := x.work + o.cost[i]! }
     if i + 1 < len && o.depth[i + 1]! > d then
       let f := o.pcs[i + 1]!
       if me == none' then stack := stack.push none'
@@ -606,6 +609,8 @@ structure PhasePlan where
   acc   : PlanAcc
   /-- Slots stubs may still use. -/
   free  : BitSet
+  /-- Slots at which the residual gives up. -/
+  gone  : BitSet
   log   : Array String
   ok    : Bool
 
@@ -645,7 +650,7 @@ def planPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : 
       let kinds := stuck.foldl (fun (a : Array (Nat × Bool)) (e : Nat × Bool × List Nat) => let p := K0.φ.at e.1; if a.contains (p, e.2.1) then a else a.push (p, e.2.1)) #[]
       log := log.push s!"round {i}: steps {env.maxSteps - acc.budget} forks {acc.forks} joins {acc.joins} phases {acc.H.size} saved {acc.saved} clashes {(acc.clash.toList.take 3).map K0.φ.at}/{acc.clash.size} ends {acc.ends.size} cold {(new.toList.take 4).map fun e => (K0.φ.at (if e % 2 == 1 then e / 2 else e / 2 - 1), e % 2 == 0)}/{new.size} stuck {stuck.size} at {kinds.toList.take 12}"
       if i == 0 then log := log.push s!"   no phase at {acc.notes.toList.take 14}"
-      let L := (if n.fold (fun p _ b => b || (kept.test p && (match G.getSlot p with | .callReg _ => true | _ => false))) false then taken else BitSet.empty n)
+      let L := (if n.fold (fun p _ b => b || (kept.test p && (match G.getSlot p with | .callReg _ => true | _ => false))) false then both (BitSet.empty n) taken P.numSlots else BitSet.empty n)
       let quiet := acc.clash.isEmpty && acc.ends.isEmpty
       -- the bail-outs
       let R := n.fold (fun p _ (R : PackedIrProg) => if cold.test p then R.setSlot p (.callSyscall SYS_BAIL) else R) acc.pen.R
@@ -661,7 +666,7 @@ def planPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : 
           | .jcc32Imm c d _ i => R.setSlot p (.jcc32Imm c d o i)
           | .jcc32Reg c d r _ => R.setSlot p (.jcc32Reg c d r o)
           | _ => R) R
-      last := some ⟨{ R with leaders := acc.targets.foldl BitSet.set L }, ⟨G, φ, kept, acc.H⟩, L, start, acc, free, log, quiet⟩
+      last := some ⟨{ R with leaders := acc.targets.foldl BitSet.set L }, ⟨G, φ, kept, acc.H⟩, L, start, acc, free, cuts.fold (init := cold) (fun s p to => if coldT.test p then s.set to else s), log, quiet⟩
       if quiet then return last
       bad := acc.bad
       for pc in acc.clash do bad := bad.set pc; if cold.test pc || coldT.test pc then never := never.set pc

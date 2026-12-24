@@ -239,6 +239,40 @@ theorem KRel.signed {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {a : Vl} {y
     · rfl
   rw [e]; exact { hr with bnds := bnds_signed hr.bnds ha h }
 
+theorem bnds_unlike {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {a : Vl} {y : UInt64} (ha : a.ok ρ.size = true) (h : a.ev ρ ≠ y) : ∀ b ∈ (σ.unlike a y).bnds, BndIs ρ b := by
+  have h : (a.ev ρ).toNat ≠ y.toNat := fun e => h (UInt64.toNat_inj.mp e)
+  have := (a.ev ρ).toNat_lt
+  unfold KSt.unlike
+  split
+  · rename_i l u hs
+    have g := span_sound hb hs
+    split
+    · refine bnds_bound hb ha ?_ (u64_hi _)
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_add]
+      show (y.toNat + 1) % 2 ^ 64 ≤ _
+      omega
+    split
+    · refine bnds_bound hb ha (u64_lo _) ?_
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le]; show 1 ≤ _; omega)]
+      show _ ≤ y.toNat - 1
+      omega
+    · exact hb
+  · exact hb
+
+theorem unlike_only (σ : KSt) (a : Vl) (y : UInt64) : σ.unlike a y = { σ with bnds := (σ.unlike a y).bnds } := by
+  unfold KSt.unlike; split
+  · split
+    · exact bound_only ..
+    · split
+      · exact bound_only ..
+      · rfl
+  · rfl
+
+theorem unlike_same (σ : KSt) (a : Vl) (y : UInt64) : (σ.unlike a y).n = σ.n ∧ (σ.unlike a y).units = σ.units := by rw [unlike_only]; exact ⟨rfl, rfl⟩
+
+theorem KRel.unlike {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {a : Vl} {y : UInt64} {p : VmState} (ha : a.ok ρ.size = true) (h : a.ev ρ ≠ y) (hr : KRel L σ ρ m p) : KRel L (σ.unlike a y) ρ m p := by
+  rw [unlike_only]; exact { hr with bnds := bnds_unlike hr.bnds ha h }
+
 theorem signed_same (σ : KSt) (a : Vl) (y : UInt64) : (σ.signed a y).n = σ.n ∧ (σ.signed a y).units = σ.units := by
   unfold KSt.signed; split
   · exact bound_same ..

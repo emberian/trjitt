@@ -124,7 +124,7 @@ def KeptKind.words {P : Loaded} {L : Lims} (k : KeptKind P L) : ByteArray :=
   let ver : UInt64 := match k.synth.code.version with | .v0 => 0 | .v1 => 1 | .v2 => 2 | .v3 => 3
   let Y := k.synth.lay
   ([1, ver, Y.ret, Y.units, Y.jnl, Y.pairs.toUInt64, k.runs.toUInt64, k.steps.toUInt64, k.synth.nodes.toUInt64, k.synth.ops.toUInt64, k.synth.text.size.toUInt64, P.roAt, P.ro.size.toUInt64,
-    if Y.free then 1 else 0, Y.own.length.toUInt64] ++ Y.own.flatMap fun r => [r.1.toUInt64, (r.2 - r.1).toUInt64]).foldl pushW .empty ++ k.synth.text ++ P.ro
+    if Y.free then 1 else 0, Y.fp, Y.own.length.toUInt64] ++ Y.own.flatMap fun r => [r.1.toUInt64, (r.2 - r.1).toUInt64]).foldl pushW .empty ++ k.synth.text ++ P.ro
 
 /-- `KeptKind.words`, or 0 and why there is none. -/
 @[export trjitt_cabi_keep_kind]

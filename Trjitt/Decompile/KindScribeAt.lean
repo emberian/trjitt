@@ -40,6 +40,13 @@ theorem signed_on (a : Vl) (y : UInt64) : (σ.on p).signed a y = (σ.signed a y)
   · exact bound_on ..
   · rfl
 
+theorem unlike_on (a : Vl) (y : UInt64) : (σ.on p).unlike a y = (σ.unlike a y).on p := by
+  unfold KSt.unlike
+  rw [show (σ.on p).span = σ.span from rfl]
+  split
+  · (repeat' split) <;> first | exact bound_on .. | rfl
+  · rfl
+
 theorem gain_on (w32 : Bool) (op : AluOp) (a b : Vl) : (σ.on p).gain w32 op a b = (σ.gain w32 op a b).on p := by
   unfold KSt.gain
   rw [show (σ.on p).reach w32 op a b = σ.reach w32 op a b from rfl]

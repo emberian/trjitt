@@ -26,7 +26,7 @@ structure Synth (P : VerifiedProgram) (L : Lims) (S : CallSpec) where
   layOk : lay.wf L = true
   /-- **What it is worth.** On the memory that the program would start on: however a run of the code ends, its journal takes the accounts back (`undo_sound`). And if it
   ends with `r0 = 1`, the program ends well from the same start, with the value, the units, the return data and the accounts that the code leaves. -/
-  sound : ∀ {sys : SyscallHandler}, Obeys sys S → ∀ {p q z : VmState} {n : Nat} {c : ExitCode}, Starts P L p → 0 ≤ p.cu.toInt → CodeStarts code p q → (n + 1) * nodeFuel < 2 ^ 62 →
+  sound : ∀ {sys : SyscallHandler}, Obeys sys S → ∀ {p q z : VmState} {n : Nat} {c : ExitCode}, Starts P L p → 0 ≤ p.cu.toInt → CodeStarts code lay p q → (n + 1) * nodeFuel < 2 ^ 62 →
     runFuel code (metered (veiled sys S lay) lay.units) n q = .halt c z →
     Undoable L lay p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd lay y z)
 
@@ -41,6 +41,9 @@ theorem script_lies {ver : Version} {L : Lims} {S : CallSpec} {Y : Lay} {W : Scr
 def keepFirst (S : CallSpec) (L : Lims) (seen : Seen) : List (Nat × Nat) :=
   if seen.calls.any fun h => (S.reads h).isNone && (S.writes h).isSome then [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)] else []
 
+/-- One frame that is as large as `r10` reaches. The code calls no function of its own. -/
+def codeConfig (ver : Version) : AgaveConfig := { AgaveConfig.forVersion ver with stackFrameSize := 32768 }
+
 /-- **Code for what was seen.** `apart`: a function has a copy for every chain of calls that leads to it. `most`: operations of the graph at most. -/
 def synthesize (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool := true) (most : Nat := 20000) : Except String (Synth P L S) :=
   if hg : P.cfg.enableStackFrameGaps = false then
@@ -54,7 +57,7 @@ def synthesize (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (ap
       match ha : assemble P.version (W.script.map (·.2.code.link P.version W.lay W.script.notes)) with
       | .error e => .error e
       | .ok (text, _) =>
-        match hQ : verifyProgramWithConfig P.version text 0 (.forVersion P.version) with
+        match hQ : verifyProgramWithConfig P.version text 0 (codeConfig P.version) with
         | .error e => .error s!"verifier: {repr e}"
         | .ok Q =>
           if h : W.lay.wf L = true ∧ 0 < (B.graph K.extra K.ghost).nodes.size then

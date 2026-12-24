@@ -27,6 +27,7 @@ struct TrjittKind {
     TrjittHostProgram *code, *undo;
     uint64_t ret, units;                /* offsets on the stack */
     uint64_t jnl, jnl_end;              /* addresses */
+    uint64_t fp;                        /* what r10 holds: the code's one frame is the 32 KiB below it */
     int copy;                           /* the program calls others: keep a copy, there is no journal */
     uint64_t n_own, own[2U * TRJITT_KIND_OWN_MAX];   /* the code's own words: offsets on the stack and lengths */
     uint64_t stats[6];
@@ -301,7 +302,7 @@ TRJITT_KIND_API int trjitt_kind_exec_with(const TrjittKind *k, TrjittNativeCtx *
     trjitt_kind_now = (TrjittKindRun){ .host = host, .kind = k, .before = k->copy ? &before : NULL };
     c->syscall_trampoline = trjitt_kind_syscall;
     c->regs[3] = (uint64_t)cu;
-    c->regs[10] = TRJITT_KIND_STACK_AT + 4096ULL;
+    c->regs[10] = k->fp;
     /* the code takes some more instructions than the program where it asks and saves; far more than the program may take is a loop that will not hit */
     c->cu = cu < (TRJITT_KIND_UNITS - 65536LL) / 8 ? cu * 8 + 65536LL : TRJITT_KIND_UNITS;
     const int64_t rc = trjitt_host_exec(k->code, c);
@@ -365,8 +366,8 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
     const uint8_t *p = lean_sarray_cptr(r);
     const uint64_t bytes = (uint64_t)lean_sarray_size(r);
     /* 1; version; the result's word, the units' word; the journal and its pairs; runs, steps, nodes, operations; the size of the text; the address
-     * and the size of the read-only data; 1 if there has to be a copy; how many ranges are the code's own, their addresses and lengths; the text; the data */
-    uint64_t h[15] = {0};
+     * and the size of the read-only data; 1 if there has to be a copy; what r10 starts with; how many ranges are the code's own, their addresses and lengths; the text; the data */
+    uint64_t h[16] = {0};
     memcpy(h, p, (size_t)(bytes < sizeof(h) ? bytes : sizeof(h)));
     if (h[0] != 1ULL) {
         if (why && n_why && bytes > 8ULL) {
@@ -390,11 +391,12 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
         k->ro_at = h[11];
         k->ro_len = h[12];
         k->copy = h[13] != 0ULL;
-        k->n_own = h[14];
+        k->fp = h[14];
+        k->n_own = h[15];
         uint64_t own = 0ULL;
-        const uint8_t *text = p + sizeof(h) + 16ULL * h[14];
-        if (h[14] > TRJITT_KIND_OWN_MAX) rc = -10;
-        else for (uint64_t i = 0; i < h[14]; i++) {
+        const uint8_t *text = p + sizeof(h) + 16ULL * h[15];
+        if (h[15] > TRJITT_KIND_OWN_MAX) rc = -10;
+        else for (uint64_t i = 0; i < h[15]; i++) {
             memcpy(&k->own[2U * i], p + sizeof(h) + 16ULL * i, 16U);
             k->own[2U * i] -= TRJITT_KIND_STACK_AT;
             own += k->own[2U * i + 1U];
@@ -403,7 +405,7 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
         k->ro = malloc((size_t)h[12] + 1U);
         if (k->ro) memcpy(k->ro, text + h[10], (size_t)h[12]);
         /* the memory layout of the program's version: read-only data at 0 from version 3 on */
-        const TrjittHostConfig code_cfg = { .text_vaddr = h[1] == 3ULL ? 0ULL : 0x100000000ULL, .max_call_depth = 64U };
+        const TrjittHostConfig code_cfg = { .text_vaddr = h[1] == 3ULL ? 0ULL : 0x100000000ULL, .max_call_depth = 64U, .stack_frame_size = 32768U };
         const TrjittHostConfig undo_cfg = { .text_vaddr = 0x100000000ULL, .max_call_depth = 64U };
         if (rc != 0 || !k->ro || trjitt_host_compile_with_config(text, h[10], 0ULL, (uint32_t)h[1], &code_cfg, &k->code) != 0 ||
             trjitt_host_compile_with_config(lean_sarray_cptr(u), (uint64_t)lean_sarray_size(u), 0ULL, 0U, &undo_cfg, &k->undo) != 0) rc = -10;

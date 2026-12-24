@@ -332,6 +332,12 @@ def KSt.under (σ : KSt) (x y : Vl) (d : Nat) : KSt :=
 /-- `y ≤ a` as signed numbers: where `y` is not negative, `a` is neither. -/
 def KSt.signed (σ : KSt) (a : Vl) (y : UInt64) : KSt := if y.toNat < 2 ^ 63 then σ.bound a y 0x7fffffffffffffff else σ
 
+/-- `a` is not `y`: where `y` is the least or the greatest value that `a` can have, there is one less. -/
+def KSt.unlike (σ : KSt) (a : Vl) (y : UInt64) : KSt :=
+  match σ.span a with
+  | some (l, h) => if y.toNat = l then σ.bound a (y + 1) 0xffffffffffffffff else if y.toNat = h then σ.bound a 0 (y - 1) else σ
+  | none => σ
+
 /-- What a branch says on one side (`yes`: it was taken). -/
 def KSt.side (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : KSt :=
   if w32 then σ else
@@ -343,6 +349,9 @@ def KSt.side (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : KSt
   | .gt, true | .le, false => σ.under b a 1
   | .sge, true | .slt, false | .sgt, true | .sle, false => match b with
     | .k y => σ.signed a y
+    | .v .. => σ
+  | .ne, true | .eq, false => match b with
+    | .k y => σ.unlike a y
     | .v .. => σ
   | _, _ => σ
 

@@ -166,6 +166,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
             | some s, none => if s.1 ≥ 2 ^ 32 then some b else none
             | none, some s => if s.1 ≥ 2 ^ 32 then some a else none
             | _, _ => none
+          | .k c, x@(.v ..) | x@(.v ..), .k c => if w32 || op != .add || c < 0x100000000 || c ≥ 0x500000000 || (σ.close x).isSome then none else some x
           | _, _ => none
         match index with
         | some x => if (E.seen.given.getD (pc, 0) (0, 0xffffffffffffffff)).2 < 0x100000 then say (.ask false .gt x (.k 0xffffff) false true) asked asked else go [.alu w32 imm op a b]
@@ -369,10 +370,12 @@ def tidy (z : List (Nat × Nat)) : List (Nat × Nat) :=
     | t :: r => if s.1 ≤ t.2 then (t.1, max t.2 s.2) :: r else s :: l
     | [] => [s]).reverse
 
-/-- Bounds `l` and `h` that keep growing: the side that grew goes to the end of its region. -/
-def widen (l h l' h' : Nat) : Option (Nat × Nat) :=
+/-- Bounds `l` and `h` that keep growing, to `l'` and `h'`: the side that grew goes in steps of pages, and a little behind one (a pointer that was asked for and moved
+on is there), and at last to the end of its region. -/
+def widen (steps : Bool) (l h l' h' : Nat) : Option (Nat × Nat) :=
+  let up (e : Nat) : Nat := if h' = h then h else if !steps then e else if h' % 4096 < 64 then h' / 4096 * 4096 + 63 else h' / 4096 * 4096 + 4095
   if l' ≥ 0x400000000 then some (if l' = l then l else 0x400000000, if h' = h then h else 2 ^ 64 - 1)
-  else if l' / 2 ^ 32 = h' / 2 ^ 32 then some (if l' = l then l else l' / 2 ^ 32 * 2 ^ 32, if h' = h then h else l' / 2 ^ 32 * 2 ^ 32 + 0xffffffff) else none
+  else if l' / 2 ^ 32 = h' / 2 ^ 32 then some (if l' = l then l else l' / 2 ^ 32 * 2 ^ 32, min (up (l' / 2 ^ 32 * 2 ^ 32 + 0xffffffff)) (l' / 2 ^ 32 * 2 ^ 32 + 0xffffffff)) else none
 
 /-- What both the node (`t`) and a state that arrives (`σ`) know. The first time `t` is that state. -/
 def join (L : Lims) (t : Tmpl) (σ : KSt) : Tmpl := Id.run do
@@ -424,7 +427,7 @@ def join (L : Lims) (t : Tmpl) (σ : KSt) : Tmpl := Id.run do
     let y := news[p]!
     if let (some (l, h), some (l', h')) := (x.bind τ.span, σ.span y) then
       let (a, b) := (min l l', max h h')
-      let r := if a = l && b = h then some (a, b) else if t.grown < 3 then some (a, b) else widen l h a b
+      let r := if a = l && b = h then some (a, b) else if t.grown < 3 then some (a, b) else widen (t.grown < 10 && a / 2 ^ 32 = 2) l h a b
       if !(a = l && b = h) then grew := true
       if let some (a, b) := r then if a > 0 || b < 2 ^ 64 - 1 then bnds := ⟨.v p 0, a.toUInt64, b.toUInt64⟩ :: bnds
   return { σ := { pc := τ.pc, regs, frames := frames.toList, units, cells := cells.toList, stale := tidy (τ.stale ++ σ.stale), bnds, zero := tidy (meetRanges τ.zero σ.zero), n := g.params.size },
@@ -610,7 +613,7 @@ def GTree.ops : GTree → Nat
 def finish (E : BEnv) (w : Work E) (rounds : Nat) : Built :=
   let tgt (σ : KSt) : Nat × Array Vl := let j := w.ids.getD (keyOf E σ) 0; (j + 1, argsOf E.L w.tmpls[j]! σ σ.index)
   let size := fun j => if j = 0 then 2 else (w.tmpls[j - 1]!).params.size
-  let G := (knit w.trees tgt).1.sift E.P.version size
+  let G := (knit w.trees tgt).1.sift E.P.version size fun j => (w.tmpls[j - 1]!).σ.bnds
   let R := G.reads size
   { whole := G, reads := R, hints := (List.range G.nodes.size).toArray.map fun j => if j = 0 then startSt E.P E.L else (w.tmpls[j - 1]!).cut (R.at_ j), ops := (G.trim R fun _ _ => .k 0).nodes.foldl (fun n t => n + t.ops) 0, why := w.why, rounds, steps := w.steps,
     roams := w.roams }
@@ -648,7 +651,7 @@ theorem build_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {S
     split
     · exact trim_answers (nothing_answers _ _) _ _
     split
-    · exact trim_answers (sift_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS) _) _ _
+    · exact trim_answers (sift_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS) _ _) _ _
     · exact build_answers hg hS seen apart extra ghost f _ _ _
 
 end Trjitt.Decompile.Kind

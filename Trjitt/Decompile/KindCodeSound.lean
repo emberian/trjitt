@@ -68,7 +68,7 @@ theorem qdone_sound {s : QSt} {ρ : Vals} {m : GuestMem} {q z : VmState} {t : GT
   unfold qends at h
   split at h
   · rename_i r u
-    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
     obtain ⟨⟨⟨⟨h3, h4⟩, h5⟩, h6⟩, h7⟩ := h
     rcases run_step hrun with ⟨k1, k2⟩ | ⟨n, rfl, hc, k⟩
     · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
@@ -285,15 +285,15 @@ theorem code_run (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) (h
 /-! ## The program -/
 
 /-- How the host starts the code: on the program's memory, with the program's `r2` and units in registers. -/
-structure CodeStarts (Q : VerifiedProgram) (p q : VmState) : Prop where
+structure CodeStarts (Q : VerifiedProgram) (Y : Lay) (p q : VmState) : Prop where
   pc : q.pc = Q.entryPc
   size : q.regs.size = 11
-  regs : q.regs[1]! = 0x400000000 ∧ q.regs[2]! = p.regs[2]! ∧ q.regs[3]! = p.cu.toUInt64 ∧ q.regs[10]! = 0x200001000
+  regs : q.regs[1]! = 0x400000000 ∧ q.regs[2]! = p.regs[2]! ∧ q.regs[3]! = p.cu.toUInt64 ∧ q.regs[10]! = Y.fp
   frames : q.frames = #[]
   mem : q.mem = p.mem
   data : q.returnData = p.returnData ∧ q.returnProgramId = p.returnProgramId
 
-theorem code_starts {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = true) (hp : Starts P L p) (h : CodeStarts Q p q) :
+theorem code_starts {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = true) (hp : Starts P L p) (h : CodeStarts Q Y p q) :
     QRel L Y p.mem (codeStart Q L Y) #[p.regs[2]!, p.cu.toUInt64] p.mem q := by
   obtain ⟨r1, r2, r3, r10⟩ := h.regs
   have hown : ∀ a, InStale Y.own a → OwnAddr L a := by
@@ -362,7 +362,7 @@ structure QFollows (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (ver : Versio
 takes the accounts back (`Undoable`); and if it ends with `r0 = 1`, the program ends well, and what it returns, its units, its return data and its accounts
 are the code's. -/
 theorem QFollows.sound {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {F : Nat} (hG : Answers P sys L G F) (hN : QFollows Q L C P.version Y G A) {p q z : VmState}
-    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
+    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q Y p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
     Undoable L Y p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) := by
   obtain ⟨s, hs, h0⟩ := hN.start
   have e := qentails_sound hN.lay (hN.wf 0 s hs) h0 (code_starts (Q := Q) hN.lay hp hq)

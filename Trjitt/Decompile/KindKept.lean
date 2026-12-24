@@ -20,7 +20,7 @@ open Sbpf SvmSyscalls
 calls into other programs, and what it promises of that. -/
 theorem kept_kind_sound {P : Loaded} {L : Lims} (k : KeptKind P L) (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false)
     (hd : ∀ m, (c.crypto.sha256 m).size ≤ 32) {inner : SyscallHandler} (hi : Obeys inner innerSpec) {p q z : VmState} (hp : Starts P.prog L p) (hcu : 0 ≤ p.cu.toInt)
-    (hq : CodeStarts k.synth.code p q) {n : Nat} {e : ExitCode} (hn : (n + 1) * nodeFuel < 2 ^ 62)
+    (hq : CodeStarts k.synth.code k.synth.lay p q) {n : Nat} {e : ExitCode} (hn : (n + 1) * nodeFuel < 2 ^ 62)
     (hrun : runFuel k.synth.code (metered (veiled (withInner (solanaBuiltinSyscallHandler c) inner invokes) runtimeSpec k.synth.lay) k.synth.lay.units) n q = .halt e z) :
     (e = .ok → z.getReg 0 = 1 →
       ∃ f y, (∀ g, runFuel P.prog (withInner (solanaBuiltinSyscallHandler c) inner invokes) (f + g) p = .halt .ok y) ∧ SameEnd k.synth.lay y z) ∧

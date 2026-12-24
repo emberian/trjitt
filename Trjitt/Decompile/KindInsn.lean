@@ -205,7 +205,7 @@ theorem KRel.side {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} {p : VmStat
   rename_i h32
   have h32 : w32 = false := by simpa using h32
   subst h32
-  split <;> simp only [jccV, Bool.false_eq_true, ↓reduceIte, evalJcc64, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, bne_eq_false_iff_eq] at h
+  split <;> simp only [jccV, Bool.false_eq_true, ↓reduceIte, evalJcc64, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, bne_eq_false_iff_eq, bne_iff_ne, beq_eq_false_iff_ne, ne_eq] at h
   · exact hr.equal h
   · exact hr.equal h
   · exact hr.under ha hb (UInt64.le_iff_toNat_le.mp h)
@@ -228,6 +228,12 @@ theorem KRel.side {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} {p : VmStat
   · split
     · exact hr.signed ha (Int64.le_of_lt (Int64.not_le.mp h))
     · exact hr
+  · split
+    · exact hr.unlike ha h
+    · exact hr
+  · split
+    · exact hr.unlike ha h
+    · exact hr
   · exact hr
 
 theorem side_n (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : (σ.side w32 c a b yes).n = σ.n := by
@@ -235,7 +241,7 @@ theorem side_n (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : (
   unfold KSt.side
   split
   · rfl
-  · split <;> first | exact e _ _ | exact (under_same _ _ _ _).1 | (split <;> first | rfl | exact (signed_same _ _ _).1) | rfl
+  · split <;> first | exact e _ _ | exact (under_same _ _ _ _).1 | (split <;> first | rfl | exact (signed_same _ _ _).1 | exact (unlike_same _ _ _).1) | rfl
 
 /-- The units of a side are worth the same. -/
 theorem side_units {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} (h : jccV w32 c (a.ev ρ) (b.ev ρ) = yes) {v : Vl} (hv : σ.units = some v) (hk : v.ok ρ.size = true) :
@@ -251,6 +257,7 @@ theorem side_units {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} (h : jccV 
     · exact ⟨v, hv, hk, rfl⟩
   have b : ∀ x y d, ∃ v', (σ.under x y d).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := fun x y d => ⟨v, by rw [(under_same _ _ _ _).2]; exact hv, hk, rfl⟩
   have b' : ∀ a y, ∃ v', (σ.signed a y).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := fun a y => ⟨v, by rw [(signed_same _ _ _).2]; exact hv, hk, rfl⟩
+  have b'' : ∀ a y, ∃ v', (σ.unlike a y).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := fun a y => ⟨v, by rw [(unlike_same _ _ _).2]; exact hv, hk, rfl⟩
   unfold KSt.side
   split
   · exact ⟨v, hv, hk, rfl⟩
@@ -259,7 +266,7 @@ theorem side_units {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} (h : jccV 
   subst h32
   split <;> first
     | exact b _ _ _
-    | (split <;> first | exact ⟨v, hv, hk, rfl⟩ | exact b' _ _)
+    | (split <;> first | exact ⟨v, hv, hk, rfl⟩ | exact b' _ _ | exact b'' _ _)
     | exact ⟨v, hv, hk, rfl⟩
     | (refine e _ _ ?_; simpa [jccV, evalJcc64] using h)
 

@@ -32,6 +32,8 @@ structure Lay where
   free : Bool := false
   /-- Ranges of the stack that are the code's own. A call that may look at anything finds zeros there (`veiled`). -/
   own : List (Nat × Nat) := []
+  /-- What `r10` holds. Machine code reaches the frame below it without a look at the region. -/
+  fp : UInt64 := 0x200001000
   deriving Repr, Inhabited
 
 def Lay.jEnd (Y : Lay) : Nat := Y.jnl.toNat + 16 * Y.pairs
@@ -270,7 +272,7 @@ def Lay.wf (L : Lims) (Y : Lay) : Bool :=
 
 /-- How the code starts: `r1` and `r2` as the program, the units in `r3`. -/
 def codeStart (Q : VerifiedProgram) (L : Lims) (Y : Lay) : QSt :=
-  { st := { pc := Q.entryPc, regs := #[none, some (.k 0x400000000), some (.v 0 0), some (.v 1 0), none, none, none, none, none, none, some (.k 0x200001000)],
+  { st := { pc := Q.entryPc, regs := #[none, some (.k 0x400000000), some (.v 0 0), some (.v 1 0), none, none, none, none, none, none, some (.k Y.fp)],
             frames := [], units := none, cells := [], stale := [], bnds := [], n := 2, zero := [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)] },
     top := .k Y.jnl, logged := [] }
 

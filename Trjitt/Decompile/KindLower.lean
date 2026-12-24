@@ -135,8 +135,6 @@ structure LEnv where
 
 abbrev LM := StateT LW (Except String)
 
-def r10 : UInt64 := 0x200001000
-
 section
 variable (E : LEnv)
 
@@ -207,7 +205,7 @@ def freeWord (N : Near) : LM Nat := do
   | none => throw "no word is free"
 
 /-- The address of a word of the pool is near `r10`, or it is not used. -/
-def wordOffset (j : Nat) : LM Int16 := match near E.pool[j]! r10 with | some o => return o | none => throw "a word is far"
+def wordOffset (j : Nat) : LM Int16 := match near E.pool[j]! E.Y.fp with | some o => return o | none => throw "a word is far"
 
 /-- Before register `r` gets something else: keep what is needed. -/
 def vacate (N : Near) (r : Nat) : LM Unit := do
@@ -346,7 +344,7 @@ def regOf (N : Near) (keep : List Nat) (x : Vl) (own : Bool := false) : LM Nat :
 def address (N : Near) (keep : List Nat) (a : Vl) : LM (Nat × Int16) := do
   match a with
   | .k c =>
-    if let some o := near c r10 then return (10, o)
+    if let some o := near c E.Y.fp then return (10, o)
     let l := (← get).lo
     for r in List.range 10 do
       if let some (.k d) := l.regs[r]! then if let some o := near c d then return (r, o)
@@ -532,7 +530,7 @@ def propose (N : Near) (j : Nat) (args : Array Vl) : LM Entry := do
       | _ => false else []
   let logged := s.logged.filterMap fun b => unsub args b
   let top := match s.top with | .k a => max a cl.top | _ => cl.top
-  let st : KSt := { pc := 0, regs := (regs.push (some (.k r10))), frames := [], units := none, cells := cells ++ words.map (fun x => ⟨.k E.pool[x.1]!, .b8, x.2⟩), stale := E.mine, bnds, zero := [], n := args.size }
+  let st : KSt := { pc := 0, regs := (regs.push (some (.k E.Y.fp))), frames := [], units := none, cells := cells ++ words.map (fun x => ⟨.k E.pool[x.1]!, .b8, x.2⟩), stale := E.mine, bnds, zero := [], n := args.size }
   let e : Entry := { regs, words, st := { st, top := if cl.moving then .v (args.size - 1) 0 else .k top, logged := logged.eraseDups } }
   modify fun w => { w with entries := w.entries.set! j (some e) }
   return e
@@ -900,6 +898,18 @@ def Graph.wanted (G : Graph) (consts : Array Consts) : Array (List UInt64) :=
       if i = j || ((R[j]!)[i]! && (R[i]!)[j]!) then (consts[i]!).fold (fun m c ps => m.insert c (m.getD c 0 + ps.size)) m else m
     ((all.toArray.qsort fun a b => a.2 > b.2 || (a.2 = b.2 && a.1 < b.1)).toList.take 3).map (·.1)
 
+/-- The jumps of a tree: where they are, and to which nodes. -/
+def GTree.jumps : GTree → Nat → List (Nat × Nat)
+  | .op _ k, p => k.jumps (p + 1)
+  | .br _ _ _ _ y n, p => n.jumps (p + 1) ++ y.jumps (p + 1 + n.size)
+  | .jump j _, p => [(p, j)]
+  | _, _ => []
+
+/-- What the next node wants is of use at the jump to it. -/
+def Graph.onward (G : Graph) (consts : Array Consts) (wanted : Array (List UInt64)) : Array Consts :=
+  consts.mapIdx fun i m => (G.nodes[i]!.jumps 0).foldl (init := m) fun m (p, j) =>
+    (wanted.getD j []).foldl (init := m) fun m c => m.insert c (((m.getD c #[]).push p).qsort (· < ·))
+
 /-- What the caller has: a graph for every plan. -/
 abbrev Shapes := Array Bool → (Nat → Nat → Vl) → Graph
 
@@ -926,25 +936,24 @@ def lowRounds (ver : Version) (L : Lims) (S : CallSpec) (G : Shapes) (env : (H :
 def lowerKind (ver : Version) (L : Lims) (S : CallSpec) (Gs : Shapes) (hints : Array KSt) (roams : List (Nat × Nat)) : Except String (Coded ver L S Gs) := do
   let G := Gs #[] fun _ _ => .k 0
   let touched := roams ++ G.nodes.toList.flatMap (·.touch S)
-  let used := touched.foldl (fun m s => if s.2 ≤ 0x200000000 + L.stack && s.1 ≥ 0x200000000 then max m s.2 else m) 0x200001000
-  -- words that `r10` reaches: of the first frame, from the top, then of the next ones
-  let pool := Id.run do
-    let mut pool : Array UInt64 := #[]
-    for i in List.range 4608 do
-      if pool.size ≥ 200 then break
-      let a := if i < 512 then 0x200001000 - 8 - 8 * i else 0x200001000 + 8 * (i - 512)
-      if !touched.any fun s => decide (s.1 < a + 8 ∧ a < s.2) then pool := pool.push a.toUInt64
-    return pool
-  let pairs := 128
-  let jnl := (pool.foldl (fun m a => max m (a.toNat + 8)) used + 4095) / 4096 * 4096
-  if pool.size < 32 || jnl + 16 * pairs > 0x200000000 + L.stack then throw "no room on the stack"
-  let mine := (pool.toList.map fun a => (a.toNat, a.toNat + 8)) ++ [(jnl, jnl + 16 * pairs)]
-  let mine := (mine.toArray.qsort fun a b => a.1 < b.1).toList
-  let mine := (mine.foldl (init := []) fun (l : List (Nat × Nat)) s => match l with | t :: r => if s.1 ≤ t.2 then (t.1, max t.2 s.2) :: r else s :: l | [] => [s])
-  -- calls that may look at anything: the host has a copy of the accounts then
+  -- calls that may look at anything: the host has a copy of the accounts then, and there is no journal
   let free := G.nodes.any (·.hasCalls fun h => (S.reads h).isNone)
-  let Y : Lay := { units := pool[0]!, ret := pool[1]!, jnl := jnl.toUInt64, pairs, free, own := mine }
+  -- one range for all that the code keeps, as low as the graph leaves one: the journal, then the words
+  let base := 0x200000000
+  let pairs := if free then 1 else 128
+  let words := 256
+  let size := 16 * pairs + 8 * words
+  let start := (touched.map fun s => (s.2 + 63) / 64 * 64).foldl (init := base + L.stack) fun m a =>
+    if base ≤ a && a < m && !touched.any fun s => decide (s.1 < a + size ∧ a < s.2) then a else m
+  let start := if touched.any fun s => decide (s.1 < base + size ∧ base < s.2) then start else base
+  if start + size > base + L.stack || L.stack < 32768 then throw "no room on the stack"
+  let jnl := start
+  let pool := (Array.range words).map fun i => (jnl + 16 * pairs + 8 * i).toUInt64
+  -- `r10` reaches 32 KiB down: all of the stack that is in use, if there is no more of it
+  let fp := max (base + 32768) (start + size)
+  let mine := [(start, start + size)]
+  let Y : Lay := { units := pool[0]!, ret := pool[1]!, jnl := jnl.toUInt64, pairs, free, own := mine, fp := fp.toUInt64 }
   let tables := G.nodes.any (·.hasCalls fun h => ((S.reads h).getD []).any fun q => match q with | .slices .. => true | _ => false)
-  return lowRounds ver L S Gs (fun G => let consts := G.nodes.map fun t => t.consts 0 {}; { L, S, G, states := hints, Y, pool, mine, tables, consts, wanted := G.wanted consts }) (fun _ => ⟨rfl, rfl, rfl⟩) hints 8 { claims := (G.moving S L).map fun m => { moving := m && !free } } 1
+  return lowRounds ver L S Gs (fun G => let consts := G.nodes.map fun t => t.consts 0 {}; let wanted := G.wanted consts; { L, S, G, states := hints, Y, pool, mine, tables, consts := G.onward consts wanted, wanted }) (fun _ => ⟨rfl, rfl, rfl⟩) hints 8 { claims := (G.moving S L).map fun m => { moving := m && !free } } 1
 
 end Trjitt.Decompile.Kind

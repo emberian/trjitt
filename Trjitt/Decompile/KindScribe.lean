@@ -245,7 +245,7 @@ theorem side_on (σ : KSt) (p : Nat) (c : JmpCond) (a b : Vl) (yes : Bool) : (σ
   split <;> first
     | exact eq
     | exact under_on ..
-    | (split <;> first | rfl | exact signed_on ..)
+    | (split <;> first | rfl | exact signed_on .. | exact unlike_on ..)
     | rfl
 
 theorem spoil_on (σ : KSt) (p : Nat) (ps : Option (List Part)) : (σ.on p).spoil ps = (σ.spoil ps).on p := by
@@ -362,10 +362,12 @@ theorem side_frames (s : QSt) (c : JmpCond) (a b : Vl) (yes : Bool) (hf : s.st.f
     | exact hf
     | (rw [u']; exact hf)
     | (split
-       · unfold KSt.signed
-         split
-         · rw [b']; exact hf
-         · exact hf
+       · first
+         | (rw [unlike_only]; exact hf)
+         | (unfold KSt.signed
+            split
+            · rw [b']; exact hf
+            · exact hf)
        · exact hf)
 
 /-- **The code that `scribe` writes follows the tree**, wherever it was placed and whoever held the pen. -/

@@ -13,7 +13,7 @@ open Sbpf
 
 /-- The notes at the start of the code, wherever it is. -/
 def startNotes (L : Lims) (Y : Lay) : QSt :=
-  { st := { pc := 0, regs := #[none, some (.k 0x400000000), some (.v 0 0), some (.v 1 0), none, none, none, none, none, none, some (.k 0x200001000)],
+  { st := { pc := 0, regs := #[none, some (.k 0x400000000), some (.v 0 0), some (.v 1 0), none, none, none, none, none, none, some (.k Y.fp)],
             frames := [], units := none, cells := [], stale := [], bnds := [], n := 2, zero := [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)] },
     top := .k Y.jnl, logged := [] }
 
@@ -64,7 +64,7 @@ theorem start_notes_entail (Q : VerifiedProgram) (L : Lims) : qentails Y (codeSt
   have hk : Y.jnl.toNat ≤ Y.jEnd := by unfold Lay.jEnd; omega
   have e : entails (codeStart Q L Y).st ((startNotes L Y).on Q.entryPc).st #[.v 0 0, .v 1 0] = true := by
     simp only [entails, codeStart, startNotes, QSt.on, KSt.on, Bool.and_eq_true, beq_self_eq_true, List.all_nil, List.zip_nil_left, List.all_cons, List.any_cons, List.any_nil, Bool.or_false, and_true, true_and]
-    refine ⟨⟨⟨⟨⟨rfl, by simp [Vl.ok]⟩, by decide⟩, by decide⟩, by decide⟩, ?_⟩
+    refine ⟨⟨⟨⟨⟨rfl, by simp [Vl.ok]⟩, by simp⟩, by simp [List.range, List.range.loop, entReg, Vl.sub, Vl.plus]⟩, by decide⟩, ?_⟩
     simp
   unfold qentails
   rw [e]
@@ -101,7 +101,7 @@ that was made here), its code written with its notes and put into a program `Q`.
 `r0 = 1`, the program ends well from the same start, with the value, the units, the return data and the accounts that the code leaves. -/
 theorem synthesized_sound {P Q : VerifiedProgram} {sys : SyscallHandler} (hS : Obeys sys C) (hv : Q.version = P.version) (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true)
     {W : Script P.version L C Y} {at_ : Array Nat} (h0 : (W[0]?).map (·.2.notes) = some (startNotes L Y)) (h : W.lies Q at_) {F : Nat} (hG : Answers P sys L W.graph F) {p q z : VmState}
-    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
+    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q Y p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
     Undoable L Y p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) :=
   (written_follows hv hg hY h0 h).sound hS hG hp hcu hq hn hrun
 

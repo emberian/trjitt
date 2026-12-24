@@ -128,6 +128,38 @@ theorem specializeBehind_sound (h : specializeBehind c allow M env P = some r)
 
 If the code finds no place, because the original call sites stay reachable or nothing was pruned, earlier places are tried, and then `specializeResume`.
 
+### Phases behind the first per-call decision
+
+`specializeBehind` leaves everything after the first per-call decision as it was. On the recorded swaps 72 to 83% of all instructions are the same for every call of the envelope; most of them come after it.
+`specializePhases` ([`SlotSpecPhaseBehind.lean`](../Trjitt/Ir/SlotSpecPhaseBehind.lean)) takes these too. It is not in the C interface yet, and generated code has not been measured.
+
+- **Phases.** Where a stretch begins that goes the same way for every call, the residual jumps to a stub: it writes the memory and registers the stretch leaves behind, copies the per-call bytes, and
+  charges the units of the stretch with no-ops. The check runs both from the same abstract state and compares (`glue_sound`).
+- **Copies.** What is known differs from one call of a function to the next. The residual is the original program, unchanged, with copies of functions behind it, one for each call on the way of the template.
+  A map `φ` takes each slot of a copy to where it came from.
+- **Bail-outs.** Before the program has invoked another one, a path that leads nowhere may end in the system call `SYS_BAIL`. The host then undoes the writes of the call and runs the original program. So a
+  single path that cannot be followed no longer keeps the whole program, which is why Raydium CLMM and Meteora DAMM v2 gain here and gained nothing before.
+
+`checkPhased_sound` is about what the check accepts, for every budget that covers the skipped prefix: the residual ends as the original does, or gives up; if one of the two runs out of compute units, so does
+the other (or the residual gives up), but not at the same instruction and not with the same memory. `phases_sound` adds that a run that gives up is the same under every handler that differs in invocations
+only: it has made none. `slotHandler_phaseHost` shows that the reference handler meets what the theorems ask of a host. The same as before is not proved: that a host's context matches the environment, and where
+kept indirect calls land.
+
+For one wallet each, as elsewhere on this page. Instructions the `PackedIr` semantics execute on the first recorded call of each envelope (system calls answered from the recording; every recorded call ends as in the original program):
+
+| Call | Original | `specializeBehind` | With phases | System calls | Address derivations |
+|---|---:|---:|---:|---:|---:|
+| Pump `buy_exact_quote_in_v3` | 29,402 | 16,824 | 14,700 | 200 → 92 | 13 → 1 |
+| Pump AMM, 92,992 units | 40,633 | 33,942 | 22,399 | 319 → 178 | 10 → 2 |
+| Raydium CPMM `swap_base_input` | 17,030 | 6,598 | 4,910 | 80 → 23 | 1 → 0 |
+| Raydium CLMM | 37,713 | 37,713 | 28,655 | 108 → 65 | 3 → 1 |
+| Meteora DAMM v2 | 10,891 | 10,891 | 8,265 | 25 → 16 | 0 |
+| Whirlpool `swap_v2` | 21,455 | 19,753 | 17,179 | 161 → 96 | 2 → 1 |
+| Meteora DLMM `swap2` | 35,246 | 29,817 | 29,396 | 88 → 66 | 0 |
+
+The `specializeBehind` column is the original less the skipped steps plus the entry code; CLMM and DAMM v2 find no room for entry code there. DLMM hardly gains: a store through an unknown index ends the
+analysis at step 13,237. Planning takes 4 to 150 s an envelope on a loaded laptop, one Pump AMM envelope more than 400 s: far too long for one slot.
+
 ### Indirect calls
 
 ```lean
@@ -615,6 +647,10 @@ The conformance test does the same in generated code and sweeps the compute budg
 | `Trjitt/Ir/SlotSpecSkip.lean` | `sysSkip_sound`: system calls that go the same way for every matching call |
 | `Trjitt/Ir/SlotSpecReentry.lean` | `skipRun`, `agree`, `reentry_run` |
 | `Trjitt/Ir/SlotSpecBehind.lean` | `specializeBehind`: where to start, the entry code, `specializeBehind_sound` |
+| `Trjitt/Ir/SlotSpecPhase.lean` | `glue`, `Origin`, `slotFollows`, `certPhases`: the check of a residual with phases |
+| `Trjitt/Ir/SlotSpecPoor.lean`, `SlotSpecPhaseRun.lean`, `SlotSpecPhaseSound.lean`, `SlotSpecPhaseMain.lean` | its soundness: `sysSkip_poor`, `glue_sound`, `certPhases_accepted`, `phases_sound` |
+| `Trjitt/Ir/SlotSpecPhaseHost.lean` | `slotHandler_phaseHost`: a host that meets the premises |
+| `Trjitt/Ir/SlotSpecPlan.lean`, `SlotSpecPhaseBehind.lean` | the search for phases (untrusted); `specializePhases`, `checkPhased_sound` |
 | `Trjitt/Ir/SlotSpecialize.lean` | `addressTaken`, `specialize`, `specializeResume`, `recertify`, the theorems above |
 | `Trjitt/SlotSpecEnvelope.lean` | recorded envelopes: file format, replay handler, report |
 | `Trjitt/SlotSpecBench.lean`, `Trjitt/SlotSpecMain.lean` | corpus driver, `--recorded` |

@@ -1,0 +1,207 @@
+-- SPDX-License-Identifier: Apache-2.0
+import Trjitt.Ir.SlotSpecPhaseMain
+import Trjitt.Ir.SlotSpecPlan
+
+/-!
+# Starting behind the prefix, with phases (`Trjitt.Ir.SlotSpecialize`)
+
+`specializePhases` starts like `specializeBehind`: a call enters the residual with a snapshot of the state behind the work all calls have in common. What follows is a residual with
+phases and bail-outs. `specializePhases_sound` is the guarantee, against the original program.
+-/
+
+namespace Trjitt.Ir.SlotSpecialize
+
+open Trjitt.Sbpf Trjitt.SvmSyscalls Trjitt.Backend Trjitt.Ir.SlotSpec
+
+structure Phased where
+  /-- The residual. Its entry pc is where a call enters it. -/
+  prog  : PackedIrProg
+  cert  : PhCert
+  /-- Slots of the original an indirect call in kept code may enter. -/
+  L     : BitSet
+  /-- What the skipped part costs. A call with a smaller budget runs the original program. -/
+  needs : Nat
+  /-- What the host debits. -/
+  debit : Nat
+  /-- Instructions of the original that are skipped, and those run instead. -/
+  steps : Nat
+  extra : Nat
+  /-- Registers, pc, stack and heap a call is entered with. -/
+  state : VmState
+  log   : Array String := #[]
+
+/-! ## 1. The check -/
+
+
+/-- Everything the theorem needs. `none`: accepted; otherwise what is wrong. -/
+def checkPhased (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (r : Phased) : Option String :=
+  let B := openBase P
+  let u := r.state
+  if !((DirectEntries.scan P P.numSlots 0 (BitSet.empty P.numSlots)).isSome && decide (env.template.frames.size = 0) && decide (u.frames.size = 0) && decide (u.regs.size = 11) &&
+      decide (u.mem.extRegions.size = 0)) then some "shape"
+  else
+    match phaseRun c allow M B r.steps ⟨env.template, env.marks, .start env.template env.marks, 0⟩, phaseRun c allow M r.prog r.extra ⟨u, env.marks.onlyInput u, .start u env.marks, 0⟩ with
+    | some a, some b =>
+      if !(decide (0 < r.steps) && decide (0 < r.extra) && agreeBy r.cert.φ a b && decide (b.k ≤ a.k) && decide (r.needs = a.k) && decide (r.debit = a.k - b.k)) then some "entry"
+      else (certPhases c allow M B r.prog r.cert r.L ⟨env.maxSteps, env.maxForks⟩ b.t b.T).map fun p => s!"slot {p}, from {r.cert.φ.at p}"
+    | _, _ => some "prefix"
+
+/-! ## 2. The guarantee -/
+
+/-- The outcome of the original program for an outcome of the residual: the same, but for the names of slots. -/
+def Renamed (φ : Origin) (v w : VmState) : Prop :=
+  w.pc = φ.at v.pc ∧ w.cu = v.cu ∧ w.frames = (φ.map v).frames ∧ w.mem = v.mem
+
+/-- **Phases, end to end.** Let the check accept `r`, and let `st` be a call that matches the environment and can pay `r.needs` units. The host enters `r.prog` in
+`reentryState st r.state cu`, with `r.debit` units less. Then
+* what the residual ends with other than running out of compute units, the original program ends with on `st`, with the same memory, units and result, unless the residual gave up;
+* what the original ends with other than running out of compute units, the residual ends with, or it gives up;
+* when it gives up, it has invoked nothing. -/
+theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {env : SlotEnv} {P : PackedIrProg} {r : Phased} (h : checkPhased c allow M env P r = none)
+    (hui : r.state.mem.input = env.template.mem.input) (hro : r.state.mem.rodata = env.template.mem.rodata) {sys : SyscallHandler} (hh : PhaseHost c allow M sys) {st : VmState}
+    (hm : env.Matches st) (hcu : (r.needs : Int) ≤ st.cu.toInt) {cu : Int64} (hd : cu.toInt = st.cu.toInt - r.debit)
+    (hland : ∀ s J, (∀ f, packedSemantics.runFuel r.prog sys (J + f) (reentryState st r.state cu) = packedSemantics.runFuel r.prog sys f s) →
+      KeptLand r.prog r.cert.K r.L r.cert.φ.n sys { vm := s }) :
+    (∀ f k v, packedSemantics.runFuel r.prog sys f (reentryState st r.state cu) = .halt k v → k ≠ .outOfCompute →
+      GaveUp r.prog v ∨ ∃ f' w, packedSemantics.runFuel P sys f' st = .halt k w ∧ Renamed r.cert.φ v w ∧ (k = .ok → w.getReg 0 = v.getReg 0)) ∧
+    (∀ f k w, packedSemantics.runFuel P sys f st = .halt k w → k ≠ .outOfCompute →
+      ∃ f' k' v, packedSemantics.runFuel r.prog sys f' (reentryState st r.state cu) = .halt k' v ∧ (GaveUp r.prog v ∨ (k' = k ∧ Renamed r.cert.φ v w ∧ (k = .ok → w.getReg 0 = v.getReg 0)))) := by
+  unfold checkPhased at h
+  dsimp only at h
+  split at h
+  · cases h
+  rename_i hg
+  simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.and_eq_true, decide_eq_true_eq] at hg
+  obtain ⟨⟨⟨⟨g0, g1⟩, g2⟩, g3⟩, g4⟩ := hg
+  split at h
+  rotate_left
+  · cases h
+  rename_i a b ha hb
+  split at h
+  · cases h
+  rename_i hg
+  simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.and_eq_true, decide_eq_true_eq] at hg
+  obtain ⟨⟨⟨⟨⟨k1, k2⟩, k3⟩, k4⟩, k5⟩, k6⟩ := hg
+  have hc : certPhases c allow M (openBase P) r.prog r.cert r.L ⟨env.maxSteps, env.maxForks⟩ b.t b.T = none := by simpa using h
+  have hm : PrefixRel env.marks st env.template := hm
+  have hue : r.state.mem.extRegions = #[] := Array.eq_empty_of_size_eq_zero g4
+  have huf : r.state.frames = #[] := Array.eq_empty_of_size_eq_zero g2
+  -- both runs up to where they meet
+  have o1 : On st.mem.input.data st { vm := st } ⟨env.template, env.marks, .start env.template env.marks, 0⟩ :=
+    ⟨hm, .start (by rw [hm.frames.size]; exact g1), rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have z := fun n i => get!_zeros n i
+  have hrel : PrefixRel (env.marks.onlyInput r.state) (reentryState st r.state cu) r.state := by
+    refine ⟨rfl, ⟨by rw [huf]; rfl, by rw [huf]; rfl, fun i hi => by rw [huf] at hi; exact absurd hi (Nat.not_lt_zero _)⟩, ⟨rfl, by rw [g3]; decide, rfl, fun _ _ => rfl⟩,
+      ⟨⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩, by rw [hui]; exact hm.mem.input, ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩,
+        hm.mem.rodata.trans hro.symm, hm.mem.extA, hue⟩⟩
+  have o2 : On st.mem.input.data (reentryState st r.state cu) { vm := reentryState st r.state cu } ⟨r.state, env.marks.onlyInput r.state, .start r.state env.marks, 0⟩ :=
+    ⟨hrel, Copy.start (s := reentryState st r.state cu) rfl, rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hdd : (reentryState st r.state cu).cu.toInt = st.cu.toInt - r.debit := hd
+  rw [k5] at hcu
+  obtain ⟨s1, p1, l1⟩ := (phaseRun_run hh.model hh.exact hh.poor r.steps _ a _ k1 ha o1 (by show ((0 : Nat) : Int) ≤ _; omega)).1 hcu
+  obtain ⟨s2, p2, l2⟩ := (phaseRun_run hh.model hh.exact hh.poor r.extra _ b _ k2 hb o2 (by show ((0 : Nat) : Int) ≤ _; rw [hdd]; omega)).1 (by rw [hdd]; omega)
+  have e := agree_sound (agreeBy_agree k3) p1 (p2.relabel r.cert.φ.at) rfl (by rw [hdd]; show _ - (a.k : Int) = _ - (b.k : Int); omega) rfl rfl rfl rfl rfl
+  have es : s2 = { vm := s2.vm } := by
+    have a1 := p2.win0; have a2 := p2.win1; have a3 := p2.warm
+    obtain ⟨v, w0, w1, w⟩ := s2
+    simp only at a1 a2 a3; subst a1 a2 a3; rfl
+  have e1 : s1 = { vm := r.cert.φ.map s2.vm } := by rw [← e]; rw [es]; rfl
+  rw [e1] at l1
+  rw [es] at l2
+  obtain ⟨J1, i0, i1, i2⟩ := l1
+  obtain ⟨J2, j0, j1, j2⟩ := l2
+  have hag : ∀ i, i < P.numSlots → DirectEntries.agrees P i = true := scan_agrees P g0
+  have hbase : ∀ f, OutcomeObsEq (packedSemantics.runFuel (openBase P) sys f st) (packedSemantics.runFuel P sys f st) := fun f => DirectEntries.run_eq P sys (everywhere P.numSlots) hag f st
+  -- the kept code of the residual
+  obtain ⟨q1, q2, -⟩ := phases_sound hc hh p2.rel (hland s2.vm J2 j1)
+  constructor
+  · intro f k v hr hk
+    by_cases g : f < J2
+    · obtain ⟨w, hw⟩ := j2 f g
+      have hr : packedSemantics.runState r.prog sys f { vm := reentryState st r.state cu } = .halt k v := hr
+      rw [hw] at hr; cases hr; exact absurd rfl hk
+    have hr : packedSemantics.runState r.prog sys f { vm := reentryState st r.state cu } = .halt k v := hr
+    rw [show f = J2 + (f - J2) by omega, j1] at hr
+    refine (q1 _ k v hr hk).imp id fun ⟨f', h'⟩ => ⟨J1 + f', ?_⟩
+    have hB : packedSemantics.runFuel (openBase P) sys (J1 + f') st = .halt k (r.cert.φ.map v) := (i1 f').trans h'
+    have ho := hbase (J1 + f')
+    rw [hB] at ho
+    cases hP : packedSemantics.runFuel P sys (J1 + f') st with
+    | cont w => rw [hP] at ho; exact ho.elim
+    | halt k' w =>
+      rw [hP] at ho
+      obtain ⟨rfl, x1, x2, x3, x4, x5⟩ := ho
+      exact ⟨w, rfl, ⟨x1.symm, x2.symm, x3.symm, x4.symm⟩, fun hok => (x5 hok).symm⟩
+  · intro f k w hr hk
+    have ho := hbase f
+    rw [hr] at ho
+    cases hB : packedSemantics.runFuel (openBase P) sys f st with
+    | cont u => rw [hB] at ho; exact ho.elim
+    | halt k' u =>
+      rw [hB] at ho
+      obtain ⟨rfl, x1, x2, x3, x4, x5⟩ := ho
+      have hB : packedSemantics.runState (openBase P) sys f { vm := st } = .halt k' u := hB
+      by_cases g : f < J1
+      · obtain ⟨w', hw⟩ := i2 f g; rw [hw] at hB; cases hB; exact absurd rfl hk
+      rw [show f = J1 + (f - J1) by omega, i1] at hB
+      obtain ⟨f', k2, v, h1, h2⟩ := q2 _ k' u hB hk
+      refine ⟨J2 + f', k2, v, (j1 f').trans h1, h2.imp id fun ⟨h3, h4⟩ => ?_⟩
+      subst h4
+      exact ⟨h3, ⟨x1.symm, x2.symm, x3.symm, x4.symm⟩, fun hok => (x5 hok).symm⟩
+
+/-! ## 3. The search (untrusted) -/
+
+/-- The state after `n` steps of the template's run, with the names the slots have in the copies. -/
+def inCopies (K : Copies) (o : Own) (n : Nat) (t : VmState) : VmState := Id.run do
+  let mut calls : Array Nat := #[]
+  for i in [0:n] do
+    let d := o.depth[i]!
+    while calls.size > d do calls := calls.pop
+    if (if i + 1 < o.depth.size then o.depth[i + 1]! else d) > d then calls := calls.push i
+  while calls.size > t.frames.size do calls := calls.pop
+  let ks := calls
+  return { t with pc := K.way.getD n 0, frames := t.frames.mapIdx fun k f => { f with returnPc := K.way.getD (ks.getD k 0) 0 + 1 } }
+
+structure PhaseLimits where
+  /-- Rounds of the planner. -/
+  rounds : Nat := 9
+  /-- Slots of all copies. -/
+  slots  : Nat := 400000
+  /-- Steps a phase has at least. -/
+  least  : Nat := 20
+
+/-- One attempt: enter behind `n` steps. -/
+def phasedAt (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (lim : PhaseLimits) (K : Copies) (o : Own) (n : Nat) : Except String Phased := do
+  let some a := skipRun c allow M (openBase P) n ⟨env.template, env.marks, .start env.template env.marks, 0⟩ | throw "prefix"
+  if !covered a then throw "covered"
+  let a := { a with t := inCopies K o n a.t }
+  let some q := planPhases c allow M env P K a.t a.T lim.rounds lim.least | throw "plan"
+  -- the calls of the prefix are made anew from their places, which no path may go through
+  let sites := (Array.range a.t.frames.size).map fun k => a.t.frames[k]!.returnPc - 1
+  if sites.any fun p => q.acc.path.test p || q.C.K.test p || (q.C.H[p]?).isSome then throw "site"
+  let free := q.R.numSlots.fold (fun i _ (f : BitSet) => if (q.free.test i && !q.acc.pen.used.test i) || sites.contains i then f.set i else f) (BitSet.empty q.R.numSlots)
+  let some (p, entry) := reentryCode P.cfg q.R free env.marks.input env.template.mem.input.data a | throw "entry"
+  let u := { snapshotOf env a entry with mem := { (snapshotOf env a entry).mem with input := env.template.mem.input, rodata := env.template.mem.rodata, extRegions := #[] } }
+  let R := { p.R with entryPc := entry, leaders := q.R.leaders.set entry }
+  let some b := phaseRun c allow M R p.n ⟨u, env.marks.onlyInput u, .start u env.marks, 0⟩ | throw "entry run"
+  return { prog := R, cert := q.C, L := q.L, needs := a.k, debit := a.k - b.k, steps := n, extra := p.n, state := u, log := q.log }
+
+/-- A residual with phases, for the farthest place it can start from. -/
+def specializePhases (host : SyscallHandler) (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (lim : PhaseLimits := {}) : Except String Phased :=
+  let B := openBase P
+  let s := scan c allow M B env.maxSteps 0 ⟨env.template, env.marks, .start env.template env.marks, 0⟩ {}
+  let o := ownRun host c allow M B 400000 env.template env.marks {}
+  let K := makeCopies P o lim.slots
+  s.places.foldl (init := .error "") fun r n =>
+    match r with
+    | .ok r => .ok r
+    | .error e =>
+      match phasedAt c allow M env P lim K o n with
+      | .error e' => .error s!"{e} at {n}: {e'};"
+      | .ok r => match checkPhased c allow M env P r with
+        | none => .ok r
+        | some e' => .error s!"{e} at {n}: {e'};"
+
+#trjitt_verify_axioms checkPhased_sound
+
+end Trjitt.Ir.SlotSpecialize

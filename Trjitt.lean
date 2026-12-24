@@ -666,6 +666,14 @@ import Trjitt.Ir.SlotSpecCopy
 import Trjitt.Ir.SlotSpecSkip
 import Trjitt.Ir.SlotSpecReentry
 import Trjitt.Ir.SlotSpecBehind
+import Trjitt.Ir.SlotSpecPoor
+import Trjitt.Ir.SlotSpecPhase
+import Trjitt.Ir.SlotSpecPhaseRun
+import Trjitt.Ir.SlotSpecPhaseSound
+import Trjitt.Ir.SlotSpecPhaseMain
+import Trjitt.Ir.SlotSpecPhaseHost
+import Trjitt.Ir.SlotSpecPlan
+import Trjitt.Ir.SlotSpecPhaseBehind
 import Trjitt.SlotSpecBench
 import Trjitt.SlotSpecEnvelope
 import Trjitt.Gpu.Rdna2.Encode

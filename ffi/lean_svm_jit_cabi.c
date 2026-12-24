@@ -3834,6 +3834,38 @@ TRJITT_CABI_API int32_t trjitt_certify_fission_tape(
     return (rc <= 1U) ? (int32_t)rc : -1;
 }
 
+extern lean_object *trjitt_cabi_certify_account_roles(lean_obj_arg programs, lean_obj_arg words);
+
+TRJITT_CABI_API int32_t trjitt_certify_account_roles(
+    TrjittCertProgram *const *programs, uint32_t n_programs, const uint64_t *words, uint64_t n_words,
+    TrjittAccountRole *roles, uint32_t n_roles
+) {
+    if (words == NULL || n_words == 0ULL || n_words > (SIZE_MAX >> 4) || (n_programs != 0U && programs == NULL) || (n_roles != 0U && roles == NULL)) return -1;
+    for (uint32_t i = 0U; i < n_programs; i++) if (programs[i] == NULL) return -1;
+    if (!cabi_ensure_lean_thread()) return -10;
+    lean_object *ps = lean_alloc_array(n_programs, n_programs);
+    for (uint32_t i = 0U; i < n_programs; i++) {
+        lean_inc((lean_object *)programs[i]);
+        lean_array_set_core(ps, i, (lean_object *)programs[i]);
+    }
+    lean_object *r = trjitt_cabi_certify_account_roles(
+        ps, trjitt_mk_lean_byte_array((const uint8_t *)words, (size_t)n_words * 8U));
+    /* a word that says whether the certificate is accepted, then three words for each account */
+    const uint64_t n = (uint64_t)lean_sarray_size(r) / 8ULL;
+    const uint8_t *p = lean_sarray_cptr(r);
+    uint64_t ok = 2ULL;
+    if (n != 0ULL) memcpy(&ok, p, 8U);
+    int32_t rc = (ok <= 1ULL) ? (int32_t)ok : -1;
+    if (rc == 1 && (n - 1ULL) / 3ULL != n_roles) rc = -1;
+    if (rc == 1) for (uint32_t i = 0U; i < n_roles; i++) {
+        uint64_t v[3];
+        memcpy(v, p + 8U + 24U * (size_t)i, 24U);
+        roles[i] = (TrjittAccountRole){.role = (uint32_t)v[0], .reserved = 0U, .min_lamports = v[1], .min_amount = v[2]};
+    }
+    lean_dec_ref(r);
+    return rc;
+}
+
 extern lean_object *trjitt_cabi_keep_run(lean_obj_arg elf, lean_obj_arg job);
 
 TRJITT_CABI_API int64_t trjitt_keep_run(

@@ -1458,6 +1458,12 @@ static void test_certify_fission_tape(void) {
     CHECK(trjitt_certify_fission_tape(ps, 1U, w, n - 1U) == -1, "a certificate cut short");
     CHECK(trjitt_certify_fission_tape(ps, 0U, w, n) == 0, "a program that is not there");
     CHECK(trjitt_certify_fission_tape(NULL, 1U, w, n) == -1 && trjitt_certify_fission_tape(ps, 1U, NULL, n) == -1, "missing arguments");
+    /* the program's account is left alone; what the other one holds is compared and raised, and is no balance */
+    TrjittAccountRole role[2] = {{.role = 9U}, {.role = 9U}};
+    CHECK(trjitt_certify_account_roles(ps, 1U, w, n, role, 2U) == 1 && role[0].role == TRJITT_ROLE_KEPT && role[1].role == TRJITT_ROLE_EXCLUSIVE, "the roles of its accounts");
+    CHECK(trjitt_certify_account_roles(ps, 1U, w, n, role, 1U) == -1 && trjitt_certify_account_roles(ps, 1U, w, n, NULL, 2U) == -1, "roles for another number of accounts");
+    CHECK(trjitt_certify_account_roles(ps, 1U, w, n - 1U, role, 2U) == -1, "roles from a certificate cut short");
+    CHECK(trjitt_certify_account_roles(ps, 1U, w, certify_words(w, open_, 6U, 6U, 1), role, 2U) == 0, "no roles without a proof");
     trjitt_certify_program_free(ps[0]);
     printf("[certify] a tape is proved; without its guard, with another store, range or units it is refused PASS\n");
 }

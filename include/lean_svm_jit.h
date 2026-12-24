@@ -173,6 +173,28 @@ int32_t trjitt_certify_fission_tape(TrjittCertProgram *const *programs, uint32_t
 TrjittCertProgram *trjitt_certify_program(const uint8_t *elf, uint64_t elf_len);
 void               trjitt_certify_program_free(TrjittCertProgram *program);
 
+/* What a certified path does with an account (`Trjitt/Decompile/ShiftCert.lean`, `certified_shift` and `accountRole_sound`).
+ * A balance that MOVES decides nothing: on every state on which the path holds, and with any `d` more in the balance, the transaction
+ * does the same, takes the same compute units, and leaves `d` more in the balance. This holds for balances from `min_lamports` or
+ * `min_amount` on, as long as neither the balance found nor the one left wraps with `d` more. No other byte of the account changes.
+ * So transactions on paths that only move an account need not wait for each other because of it.
+ * It is said of the path, not of the program: of a transaction that no certified path holds for, nothing is known. */
+#define TRJITT_ROLE_EXCLUSIVE 0U    /* nothing is known */
+#define TRJITT_ROLE_KEPT      1U    /* the path leaves the account as it was. It may well read it */
+#define TRJITT_ROLE_LAMPORTS  2U    /* the lamports move */
+#define TRJITT_ROLE_AMOUNT    3U    /* the word at 64 of the data moves, the amount of a token account */
+#define TRJITT_ROLE_BOTH      4U    /* both move, as for wrapped SOL */
+typedef struct TrjittAccountRole {
+    uint32_t role;
+    uint32_t reserved;
+    uint64_t min_lamports, min_amount;
+} TrjittAccountRole;
+/* As `trjitt_certify_fission_tape`, and on 1 the roles of the transaction's accounts, in its order. `n_roles` is the number of
+ * accounts of the certificate; with another number the answer is -1. */
+int32_t trjitt_certify_account_roles(TrjittCertProgram *const *programs, uint32_t n_programs,
+                                     const uint64_t *words, uint64_t n_words,
+                                     TrjittAccountRole *roles, uint32_t n_roles);
+
 /* Keeps the path of one run of a program that calls no other: records it, has it certified, and writes code for it
  * that is checked (`Trjitt/Decompile/TapeKeep.lean`). What the code is good for is `kept_sound`
  * (`TapeKept.lean`). `job` is the run as `Record.rdJob` reads it (`FissionRecord.lean`): the units it may take, the

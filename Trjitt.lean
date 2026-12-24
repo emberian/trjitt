@@ -558,6 +558,7 @@ import Trjitt.Decompile.PoolFissionSlice
 import Trjitt.Decompile.PoolFissionGpu
 import Trjitt.Decompile.PoolFissionWitness
 import Trjitt.Decompile.FissionTapeWitness
+import Trjitt.Decompile.ShiftCert
 import Trjitt.Decompile.FissionTreeWitness
 import Trjitt.Decompile.GuardMemo
 import Trjitt.Decompile.KindWitness

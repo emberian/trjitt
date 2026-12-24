@@ -253,6 +253,25 @@ Only a trace that was proved is stored; `TrjittPathStats.n_unproved` counts the 
 
 Outside the theorem: that a transaction on a trace has its shape, which the store compares; what the runtime checks around programs (fee, rent, balances, who may write to an account); and the native code that `sim/pool_fission_jit.c` makes of a tape.
 
+### Accounts that need no order
+
+Two transactions that pay into one account both lock it for writing, so a scheduler runs one after the other. That is needed only if the balance matters to one of them. `trjitt_certify_account_roles` answers this for a certified trace. For each account it gives a role: the trace *keeps* it, only *moves* its lamports, its token amount or both, or nothing is known (*exclusive*).
+
+A balance moves when the trace may add to it, subtract from it, store it back and compare it where more of it cannot change the outcome, and does nothing else that depends on it (`shiftTape`, [`ShiftTape.lean`](../Trjitt/Decompile/ShiftTape.lean)). The check follows the balance through the trace. It knows no program and no address.
+
+- `certified_shift` ([`ShiftCert.lean`](../Trjitt/Decompile/ShiftCert.lean)): on every state on which the trace holds, the programs, with all of their inner calls, do the same with `d` more in the balance, take the same compute units and leave `d` more in it. The balance has to be at least the number that comes with the role, and may not wrap with `d` more, neither before nor after.
+- `accountRole_sound`: no other byte of the account changes, and of a kept account none.
+
+The number is there because programs ask whether an account has the lamports that free it of rent, and take more compute units if not. For PumpSwap's fee accounts it is 2,039,280.
+
+Recorded from captured mainnet transactions, 46 of 47 traces were certified. On PumpSwap swaps the protocol's and the pool creator's fee accounts move. On Whirlpool, Raydium CLMM and most Meteora swaps the pool's token vaults and the user's token accounts move as well, while the pool itself stays exclusive. A transaction that fails keeps all of its accounts. `tests/account_roles_conformance.c` runs each transaction in full, and again with more in one balance after the other: 400 runs on 38 transactions with more in a balance that moves, up to as much as fits, and no difference. With more in a balance without a role 178 of 1,988 runs came out differently.
+
+What this does not say:
+
+- **It is about a trace, not about a program.** A transaction that no certified trace holds for has no roles. So a scheduler that lets transactions pass each other has to find out while it executes them whether they were on such a trace, and must be able to run them again if not.
+- The runtime's own look at a balance, for the fee and for rent, is outside the theorem.
+- Nothing uses the roles yet. That the order of whole transactions does not matter is proved for batches in [`AlgebraicFastLane.lean`](../Trjitt/Decompile/AlgebraicFastLane.lean) from a law for each execution (`LawAt`). `certified_shift` has the content of that law, but on the traces' flat memory. The step between the two is not proved.
+
 ### From a trace to proved code
 
 For one run of a program that calls no other, that last gap is closed. `trjitt_keep_run` records the run with a recorder written in Lean, which drives the checker's own step function and notes each decision it asks for; has the trace certified; writes it as an sBPF program on ten registers and one stack frame; and has that program checked against the tape. Nothing in the recorder or the code writer is trusted.

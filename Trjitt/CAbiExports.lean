@@ -25,7 +25,7 @@ import Trjitt.Backend.ArenaFinalize
 import Trjitt.Backend.X64Simd8Emit
 import Trjitt.Ir.SlotSpecialize
 import Trjitt.Analysis.CAbi
-import Trjitt.Decompile.FissionTapeCheck
+import Trjitt.Decompile.ShiftTape
 import Trjitt.Decompile.TapeKeep
 import Trjitt.Decompile.KindKeep
 
@@ -1140,6 +1140,12 @@ def certifyProgramCAbi (elf : ByteArray) : Option Trjitt.Decompile.FissionCert.P
 @[export trjitt_cabi_certify_fission_tape]
 def certifyFissionTapeCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words : ByteArray) : UInt32 :=
   Trjitt.Decompile.FissionCert.certifyWords programs words
+
+/-- `trjitt_certify_account_roles` backing export. What the roles mean is `certified_shift` and
+    `accountRole_sound` (`Trjitt/Decompile/ShiftCert.lean`). -/
+@[export trjitt_cabi_certify_account_roles]
+def certifyAccountRolesCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words : ByteArray) : ByteArray :=
+  Trjitt.Decompile.FissionCert.accountRolesWords programs words
 
 #trjitt_verify_axioms verifyAndCompilePackedWithPreset_eq
 #trjitt_verify_axioms verifyAndCompilePackedWithWorkers_eq

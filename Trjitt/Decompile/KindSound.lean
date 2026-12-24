@@ -208,7 +208,7 @@ theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A
       show p.mem.load w (a.ev (ρ.push x)) = some ((Vl.v σ.n 0).ev (ρ.push x))
       rw [Vl.ev_push ha, hr.mem.load w _ (fresh_sound hr.bnds hf), hx, ← hn, Vl.ev_new]
     · exact (hr.cells c hc).push x
-  | @ask n σ w32 c a b yes no ha _ _ ih₁ ih₂ =>
+  | @ask n σ w32 c a b yes no ha hb _ _ ih₁ ih₂ =>
     intro ρ m res v ht hn hv hu
     have half : ∀ (s : Bool) (t' : GTree), jccV w32 c (a.ev ρ) (b.ev ρ) = s → gtree P.version t' ρ m = some res → (∀ {ρ : Vals} {m : GuestMem} {res : Res} {v : Vl}, gtree P.version t' ρ m = some res →
           ρ.size = (σ.side w32 c a b s).n → (σ.side w32 c a b s).units = some v → v.ok ρ.size = true → ∃ k, k ≤ n ∧ Units A (v.ev ρ) k res ∧
@@ -217,7 +217,7 @@ theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A
       intro s t' hj ht' ih
       obtain ⟨v', u1, u2, u3⟩ := side_units hj hv hu
       obtain ⟨k, h1, h2, h3⟩ := ih ht' (hn.trans (side_n ..).symm) u1 u2
-      exact ⟨k, by omega, by rw [← u3]; exact h2, fun p hr hcu => h3 p (hr.side (by rw [hn]; exact ha) hj) hcu⟩
+      exact ⟨k, by omega, by rw [← u3]; exact h2, fun p hr hcu => h3 p (hr.side (by rw [hn]; exact ha) (by rw [hn]; exact hb) hj) hcu⟩
     simp only [gtree] at ht
     split at ht
     · rename_i hj; exact half true yes hj ht ih₁

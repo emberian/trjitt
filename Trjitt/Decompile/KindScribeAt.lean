@@ -30,6 +30,16 @@ theorem bound_on (a : Vl) (lo hi : UInt64) : (σ.on p).bound a lo hi = (σ.bound
   · rw [show (σ.on p).span _ = σ.span _ from rfl]
     split <;> rfl
 
+theorem under_on (x y : Vl) (d : Nat) : (σ.on p).under x y d = (σ.under x y d).on p := by
+  unfold KSt.under
+  rw [show (σ.on p).span = σ.span from rfl]
+  cases σ.span x <;> cases σ.span y <;> dsimp only <;> (repeat' split) <;> simp only [bound_on]
+
+theorem signed_on (a : Vl) (y : UInt64) : (σ.on p).signed a y = (σ.signed a y).on p := by
+  unfold KSt.signed; split
+  · exact bound_on ..
+  · rfl
+
 theorem gain_on (w32 : Bool) (op : AluOp) (a b : Vl) : (σ.on p).gain w32 op a b = (σ.gain w32 op a b).on p := by
   unfold KSt.gain
   rw [show (σ.on p).reach w32 op a b = σ.reach w32 op a b from rfl]

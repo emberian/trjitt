@@ -33,7 +33,7 @@ inductive Tracks (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt)
   | two {n σ t σ₁ t₁ σ₂ t₂} : kstep P L σ t = some (.two σ₁ t₁ σ₂ t₂) → Tracks P L C A n σ₁ t₁ → Tracks P L C A n σ₂ t₂ → Tracks P L C A (n + 1) σ t
   | halt {n σ t} : kstep P L σ t = some .halt → Tracks P L C A (n + 1) σ t
   /-- A question the program does not ask. -/
-  | ask {n σ w32 c a b yes no} : a.ok σ.n = true → Tracks P L C A n (σ.side w32 c a b true) yes → Tracks P L C A n (σ.side w32 c a b false) no →
+  | ask {n σ w32 c a b yes no} : a.ok σ.n = true → b.ok σ.n = true → Tracks P L C A n (σ.side w32 c a b true) yes → Tracks P L C A n (σ.side w32 c a b false) no →
       Tracks P L C A (n + 1) σ (.br w32 c a b yes no)
   /-- A word that the program does not load. -/
   | peek {n σ w a t} : a.ok σ.n = true → σ.fresh a w.bytes.toNat = true → Tracks P L C A n (σ.peek w a) t → Tracks P L C A (n + 1) σ (.op (.load w a) t)
@@ -61,7 +61,7 @@ theorem chk_tracks {P : VerifiedProgram} {L : Lims} {C : CallSpec} {A : Array KS
         · rename_i hs; exact .halt hs
         · split at h
           · simp only [Bool.and_eq_true] at h
-            exact .ask h.1.1.1 (chk_tracks n _ _ h.1.2) (chk_tracks n _ _ h.2)
+            exact .ask h.1.1.1 h.1.1.2 (chk_tracks n _ _ h.1.2) (chk_tracks n _ _ h.2)
           · simp only [Bool.and_eq_true] at h
             exact .peek h.1.1 h.1.2 (chk_tracks n _ _ h.2)
           · cases h

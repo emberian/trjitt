@@ -44,6 +44,21 @@ where
     | .k _ => u
     | .v i _ => (if u.size ≤ i then u ++ Array.replicate (i + 1 - u.size) #[] else u).modify i (·.push p)
 
+/-- Constants that an instruction can not hold, and where in the tree a register with them is of use. -/
+abbrev Consts := Std.HashMap UInt64 (Array Nat)
+
+def GTree.consts : GTree → Nat → Consts → Consts
+  | .op o k, p, u => k.consts (p + 1) <| match o with
+    | .alu _ _ _ a b => add (add u a p) b p
+    | .endian _ a | .load _ a => add u a p
+    | .store _ a x => add (add u a p) x p
+  | .br _ _ a b y n, p, u => y.consts (p + 1 + n.size) (n.consts (p + 1) (add (add u a p) b p))
+  | _, _, u => u
+where
+  add (u : Consts) (x : Vl) (p : Nat) : Consts := match x with
+    | .k c => if (immOf c).isSome || (c ≥ 0x200000000 && c < 0x300000000) then u else u.insert c ((u.getD c #[]).push p)
+    | .v .. => u
+
 /-! ## The writer's state -/
 
 /-- What the first jump to a node claimed, or what is left of that. -/
@@ -114,6 +129,9 @@ structure LEnv where
   /-- All that the code may write for itself. -/
   mine : List (Nat × Nat)
   tables : Bool
+  /-- By node: the constants of its tree, and those worth a register when it starts. -/
+  consts : Array Consts := #[]
+  wanted : Array (List UInt64) := #[]
 
 abbrev LM := StateT LW (Except String)
 
@@ -137,11 +155,17 @@ structure Near where
   stop : Nat
   /-- Needed at any rate. -/
   pinned : List Nat := []
+  consts : Consts := {}
 
 def Near.next (N : Near) (i : Nat) : Option Nat :=
   if N.pinned.contains i then some N.pos else match (N.uses.getD i #[]).find? (N.pos ≤ ·) with
     | some p => if p < N.stop then some p else none
     | none => none
+
+/-- Where a constant is of use next. -/
+def Near.nextConst (N : Near) (c : UInt64) : Option Nat := match (N.consts.getD c #[]).find? (N.pos ≤ ·) with
+  | some p => if p < N.stop then some p else none
+  | none => none
 
 def sameBase : Vl → Vl → Bool
   | .v i _, .v j _ => i == j
@@ -155,7 +179,18 @@ def holds (y : Option Vl) (x : Vl) : Bool := match y with | some y => sameBase y
   if h : i < a.size then if holds a[i] x && !skip i then some i else scan a x skip (i + 1) else none
 termination_by a.size - i
 
-@[inline] def Lo.inReg (l : Lo) (x : Vl) (skip : Nat → Bool := fun _ => false) : Option Nat := scan l.regs x skip 0
+/-- How far a register is from holding `x`: it does, an addition is missing, or one of a constant that needs a register. -/
+def farFrom (y : Option Vl) (x : Vl) : Nat := match y, x with
+  | some (.v _ c), .v _ d => if c = d then 0 else if (immOf (d - c)).isSome then 1 else 2
+  | _, _ => 3
+
+/-- A register that holds the variable of `x`: the one that is nearest to `x` itself. -/
+def Lo.inReg (l : Lo) (x : Vl) (skip : Nat → Bool := fun _ => false) : Option Nat :=
+  match scan l.regs x skip 0 with
+  | none => none
+  | some r => if farFrom l.regs[r]! x = 0 then some r else
+    let q := (List.range l.regs.size).foldl (init := (r, farFrom l.regs[r]! x)) fun q s => if s > r && holds l.regs[s]! x && !skip s then (let f := farFrom l.regs[s]! x; if f < q.2 then (s, f) else q) else q
+    some q.1
 @[inline] def Lo.inWord (l : Lo) (x : Vl) (skip : Nat → Bool := fun _ => false) : Option Nat := scan l.words x skip 0
 
 def Near.idle (N : Near) (y : Option Vl) : Bool := match y with | some (.v i _) => (N.next i).isNone | _ => true
@@ -191,7 +226,9 @@ def grab (N : Near) (keep : List Nat) : LM Nat := do
   let l := (← get).lo
   let cost (r : Nat) : Nat := match l.regs[r]! with
     | none => 1000000000
-    | some (.k _) => 900000000
+    | some (.k c) => match N.nextConst c with
+      | none => 900000000
+      | some p => 1000000 + (p - N.pos)
     | some (.v i c) => match N.next i with
       | none => 1000000000
       | some p =>
@@ -214,6 +251,31 @@ def findR (p : Vl → Bool) : LM (Option Nat) := do
   let l := (← get).lo
   return l.regs.findIdx? fun y => match y with | some x => p x | none => false
 
+/-- Add a constant to a register that may be changed. -/
+def addTo (N : Near) (keep : List Nat) (r : Nat) (d : UInt64) : LM Unit := do
+  if d = 0 then return
+  let some x := (← get).lo.regs[r]! | throw "add"
+  match immOf d with
+  | some i => emitI (.alu64Imm .add r.toUInt8 i)
+  | none =>
+    let l := (← get).lo
+    match (List.range 10).find? fun s => s != r && (l.regs[s]! == some (.k d) || l.regs[s]! == some (.k (0 - d))) with
+    | some s => emitI (.alu64Reg (if l.regs[s]! == some (.k d) then .add else .sub) r.toUInt8 s.toUInt8)
+    | none =>
+      if (List.range 10).all (r :: keep).contains then
+        -- no register is left for the constant: some steps
+        let back := d ≥ 0x8000000000000000
+        let m := if back then 0 - d else d
+        let q := (m / 0x40000000).toNat
+        if q > 24 then throw "no register for a constant"
+        for _ in List.range q do emitI (.alu64Imm .add r.toUInt8 (if back then -0x40000000 else 0x40000000))
+        if m % 0x40000000 != 0 then if let some i := immOf (if back then 0 - m % 0x40000000 else m % 0x40000000) then emitI (.alu64Imm .add r.toUInt8 i)
+      else
+        let t ← grab E N (r :: keep)
+        emitI (.lddw t.toUInt8 d); setR t (some (.k d))
+        emitI (.alu64Reg .add r.toUInt8 t.toUInt8)
+  setR r (some (x.plus d))
+
 /-- Put `x`, which is not a constant, into register `r`, whose content nobody needs any more but for `x` itself. -/
 def place_ (N : Near) (keep : List Nat) (r : Nat) (x : Vl) : LM Unit := do
   let l := (← get).lo
@@ -229,30 +291,13 @@ def place_ (N : Near) (keep : List Nat) (r : Nat) (x : Vl) : LM Unit := do
       let some k := l.inWord x | throw "a value is lost"
       emitI (.ldx .b8 r.toUInt8 10 (← wordOffset E k)); setR r l.words[k]!
   let d := offset (← get).lo.regs[r]!
-  if d != 0 then match immOf d with
-    | some i => emitI (.alu64Imm .add r.toUInt8 i)
-    | none =>
-      let t ← grab E N (r :: keep)
-      emitI (.lddw t.toUInt8 d); setR t (some (.k d))
-      emitI (.alu64Reg .add r.toUInt8 t.toUInt8)
+  if d != 0 then addTo E N keep r d
   setR r (some x)
-
-/-- Add a constant to a register that may be changed. -/
-def addTo (N : Near) (keep : List Nat) (r : Nat) (d : UInt64) : LM Unit := do
-  if d = 0 then return
-  let some x := (← get).lo.regs[r]! | throw "add"
-  match immOf d with
-  | some i => emitI (.alu64Imm .add r.toUInt8 i)
-  | none =>
-    let t ← grab E N (r :: keep)
-    emitI (.lddw t.toUInt8 d); setR t (some (.k d))
-    emitI (.alu64Reg .add r.toUInt8 t.toUInt8)
-  setR r (some (x.plus d))
 
 /-- A register that holds a value of the variable of `x`, moved by some constant. -/
 def someReg (N : Near) (keep : List Nat) (x : Vl) : LM Nat := do
-  if let some r ← findR (sameBase x) then return r
   let l := (← get).lo
+  if let some r := l.inReg x then return r
   match l.inWord x with
   | some j =>
     let r ← grab E N keep
@@ -278,10 +323,20 @@ def regOf (N : Near) (keep : List Nat) (x : Vl) (own : Bool := false) : LM Nat :
     -- may this register be changed?
     let l := (← get).lo
     let copy := (l.inReg x (· == r)).isSome || (l.inWord x).isSome
-    if !keep.contains r && ((after.next i).isNone || copy || (!own && have_ != c)) then
+    -- a small step may be taken back later, a far one is better made in another register
+    if !keep.contains r && ((after.next i).isNone || copy || (!own && have_ != c && (immOf (c - have_)).isSome)) then
       addTo E N keep r (c - have_)
       return r
     let d ← grab E N (r :: keep)
+    if (immOf (c - have_)).isNone then
+      -- the constant and the variable, in the constant's register
+      match l.regs.findIdx? (· == some (.k (c - have_))) with
+      | some k => if k = d then emitI (.lddw d.toUInt8 (c - have_)) else emitI (.alu64Reg .mov d.toUInt8 k.toUInt8)
+      | none => emitI (.lddw d.toUInt8 (c - have_))
+      setR d (some (.k (c - have_)))
+      emitI (.alu64Reg .add d.toUInt8 r.toUInt8)
+      setR d (some x)
+      return d
     emitI (.alu64Reg .mov d.toUInt8 r.toUInt8)
     setR d (l.regs[r]!)
     addTo E N (r :: keep) d (c - have_)
@@ -460,6 +515,13 @@ def propose (N : Near) (j : Nat) (args : Array Vl) : LM Entry := do
         let had := words
         let some k := N.free l.words E.pool.size (fun k => had.any (·.1 == k)) | throw "no word for a parameter"
         words := (k, .v p 0) :: words
+  -- constants that the node wants, in registers that are left
+  let wanted := (E.wanted.getD j []).filter fun c => !regs.contains (some (.k c))
+  for c in wanted do
+    let left := (List.range 10).filter fun r => (regs[r]!).isNone && !taken.contains r && N.idle l.regs[r]!
+    if left.length > 3 then
+      let r := (left.find? fun r => l.regs[r]! == some (.k c)).getD left.head!
+      regs := regs.set! r (some (.k c)); taken := r :: taken
   let τ := E.states[j]!
   let s := l.st
   let bnds := τ.bnds.filter fun b => match b.a with
@@ -563,7 +625,7 @@ def lowJump (N : Near) (node j : Nat) (args : Array Vl) : LM Unit := do
   | none => let e ← propose E N j args; moveTo E N e args
   pen .goto
 
-def nearOf (uses : Array (Array Nat)) (pos stop : Nat) : Near := { uses, pos, stop }
+def nearOf (uses : Array (Array Nat)) (consts : Consts) (pos stop : Nat) : Near := { uses, consts, pos, stop }
 
 /-- The code for the head of the tree. -/
 def lowHead (N : Near) (node : Nat) : GTree → LM Unit
@@ -653,7 +715,7 @@ def lowHead (N : Near) (node : Nat) : GTree → LM Unit
     setW 0 (some (.v (n + 1) 0))
 /-- **What to write next**, from the notes `s` and the rest `t` of the tree. -/
 def penFor (uses : Array (Array (Array Nat))) (s : QSt) (t : GTree) (b : Spot) (w : LW) : List Pen × (Spot × Spot) × LW :=
-  let N := nearOf (uses[b.node]!) b.pos b.stop
+  let N := nearOf (uses[b.node]!) (E.consts.getD b.node {}) b.pos b.stop
   let w := { w with pens := #[], lo := { regs := s.st.regs.extract 0 10, words := b.words, st := s } }
   match (lowHead E N b.node t).run w with
   | .error e => ([], (b, b), { w with why := w.why.push s!"node {b.node}: {e}" })
@@ -814,6 +876,30 @@ def Graph.moving (G : Graph) (S : CallSpec) (L : Lims) : Array Bool := Id.run do
           todo := nexts[j]! ++ todo
   return out
 
+/-- What every node can get to. -/
+def Graph.reach (G : Graph) : Array (Array Bool) :=
+  let nexts := G.nodes.map (·.nexts)
+  (Array.range G.nodes.size).map fun j => Id.run do
+    let mut seen := Array.replicate G.nodes.size false
+    let mut todo := nexts[j]!
+    for _ in List.range (4 * G.nodes.size + 4) do
+      match todo with
+      | [] => break
+      | i :: l =>
+        todo := l
+        if !seen.getD i true then seen := seen.set! i true; todo := nexts[i]! ++ todo
+    return seen
+
+/-- Constants worth a register at the start of a node: at the head of a loop those of the whole loop, else its own. -/
+def Graph.wanted (G : Graph) (consts : Array Consts) : Array (List UInt64) :=
+  if G.nodes.size > 600 then #[] else
+  let R := G.reach
+  (Array.range G.nodes.size).map fun j =>
+    if !(R[j]!)[j]! then [] else
+    let all := (List.range G.nodes.size).foldl (init := ({} : Std.HashMap UInt64 Nat)) fun m i =>
+      if i = j || ((R[j]!)[i]! && (R[i]!)[j]!) then (consts[i]!).fold (fun m c ps => m.insert c (m.getD c 0 + ps.size)) m else m
+    ((all.toArray.qsort fun a b => a.2 > b.2 || (a.2 = b.2 && a.1 < b.1)).toList.take 3).map (·.1)
+
 /-- What the caller has: a graph for every plan. -/
 abbrev Shapes := Array Bool → (Nat → Nat → Vl) → Graph
 
@@ -859,6 +945,6 @@ def lowerKind (ver : Version) (L : Lims) (S : CallSpec) (Gs : Shapes) (hints : A
   let free := G.nodes.any (·.hasCalls fun h => (S.reads h).isNone)
   let Y : Lay := { units := pool[0]!, ret := pool[1]!, jnl := jnl.toUInt64, pairs, free, own := mine }
   let tables := G.nodes.any (·.hasCalls fun h => ((S.reads h).getD []).any fun q => match q with | .slices .. => true | _ => false)
-  return lowRounds ver L S Gs (fun G => { L, S, G, states := hints, Y, pool, mine, tables }) (fun _ => ⟨rfl, rfl, rfl⟩) hints 8 { claims := (G.moving S L).map fun m => { moving := m && !free } } 1
+  return lowRounds ver L S Gs (fun G => let consts := G.nodes.map fun t => t.consts 0 {}; { L, S, G, states := hints, Y, pool, mine, tables, consts, wanted := G.wanted consts }) (fun _ => ⟨rfl, rfl, rfl⟩) hints 8 { claims := (G.moving S L).map fun m => { moving := m && !free } } 1
 
 end Trjitt.Decompile.Kind

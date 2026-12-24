@@ -197,7 +197,7 @@ theorem KRel.equal {a b : Vl} {p : VmState} (h : a.ev ρ = b.ev ρ) (hr : KRel L
   · exact hr
 
 /-- What a side of a branch says holds there. -/
-theorem KRel.side {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} {p : VmState} (ha : a.ok ρ.size = true) (h : jccV w32 c (a.ev ρ) (b.ev ρ) = yes) (hr : KRel L σ ρ m p) :
+theorem KRel.side {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} {p : VmState} (ha : a.ok ρ.size = true) (hb : b.ok ρ.size = true) (h : jccV w32 c (a.ev ρ) (b.ev ρ) = yes) (hr : KRel L σ ρ m p) :
     KRel L (σ.side w32 c a b yes) ρ m p := by
   unfold KSt.side
   split
@@ -205,58 +205,29 @@ theorem KRel.side {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} {p : VmStat
   rename_i h32
   have h32 : w32 = false := by simpa using h32
   subst h32
-  have ev_k : ∀ y, (Vl.k y).ev ρ = y := fun _ => rfl
-  have lo : ∀ x : UInt64, 0 ≤ x := fun x => by rw [UInt64.le_iff_toNat_le]; exact Nat.zero_le _
-  have hi : ∀ x : UInt64, x ≤ 0xffffffffffffffff := fun x => by rw [UInt64.le_iff_toNat_le]; exact Nat.le_of_lt_succ (UInt64.toNat_lt _)
-  split <;> simp only [jccV, Bool.false_eq_true, ↓reduceIte, evalJcc64, decide_eq_true_eq, decide_eq_false_iff_not, ev_k, beq_iff_eq, bne_eq_false_iff_eq] at h
+  split <;> simp only [jccV, Bool.false_eq_true, ↓reduceIte, evalJcc64, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, bne_eq_false_iff_eq] at h
   · exact hr.equal h
   · exact hr.equal h
-  · exact hr.bound ha (lo _) h
-  · exact hr.bound ha (lo _) (UInt64.not_lt.mp h)
-  · exact hr.bound ha h (hi _)
-  · exact hr.bound ha (UInt64.not_lt.mp h) (hi _)
-  · rename_i y
-    split
+  · exact hr.under ha hb (UInt64.le_iff_toNat_le.mp h)
+  · exact hr.under ha hb (UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp h))
+  · exact hr.under hb ha (UInt64.le_iff_toNat_le.mp h)
+  · exact hr.under hb ha (UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp h))
+  · exact hr.under ha hb (UInt64.lt_iff_toNat_lt.mp h)
+  · exact hr.under ha hb (UInt64.lt_iff_toNat_lt.mp (UInt64.not_le.mp h))
+  · exact hr.under hb ha (UInt64.lt_iff_toNat_lt.mp h)
+  · exact hr.under hb ha (UInt64.lt_iff_toNat_lt.mp (UInt64.not_le.mp h))
+  · split
+    · exact hr.signed ha h
     · exact hr
-    · rename_i hy
-      refine hr.bound ha (lo _) ?_
-      have hy' : y.toNat ≠ 0 := fun e => hy (UInt64.toNat_inj.mp e)
-      rw [UInt64.lt_iff_toNat_lt] at h
-      rw [UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le]; show 1 ≤ _; omega)]
-      show _ ≤ y.toNat - 1
-      omega
-  · rename_i y
-    split
+  · split
+    · exact hr.signed ha (Int64.not_lt.mp h)
     · exact hr
-    · rename_i hy
-      refine hr.bound ha (lo _) ?_
-      have hy' : y.toNat ≠ 0 := fun e => hy (UInt64.toNat_inj.mp e)
-      rw [ge_iff_le, UInt64.le_iff_toNat_le] at h
-      rw [UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le]; show 1 ≤ _; omega)]
-      show _ ≤ y.toNat - 1
-      omega
-  · rename_i y
-    split
+  · split
+    · exact hr.signed ha (Int64.le_of_lt h)
     · exact hr
-    · rename_i hy
-      refine hr.bound ha ?_ (hi _)
-      have hy' : y.toNat ≠ 2 ^ 64 - 1 := fun e => hy (UInt64.toNat_inj.mp e)
-      have := y.toNat_lt
-      rw [gt_iff_lt, UInt64.lt_iff_toNat_lt] at h
-      rw [UInt64.le_iff_toNat_le, UInt64.toNat_add]
-      show (y.toNat + 1) % 2 ^ 64 ≤ _
-      omega
-  · rename_i y
-    split
+  · split
+    · exact hr.signed ha (Int64.le_of_lt (Int64.not_le.mp h))
     · exact hr
-    · rename_i hy
-      refine hr.bound ha ?_ (hi _)
-      have hy' : y.toNat ≠ 2 ^ 64 - 1 := fun e => hy (UInt64.toNat_inj.mp e)
-      have := y.toNat_lt
-      rw [UInt64.le_iff_toNat_le] at h
-      rw [UInt64.le_iff_toNat_le, UInt64.toNat_add]
-      show (y.toNat + 1) % 2 ^ 64 ≤ _
-      omega
   · exact hr
 
 theorem side_n (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : (σ.side w32 c a b yes).n = σ.n := by
@@ -264,7 +235,7 @@ theorem side_n (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : (
   unfold KSt.side
   split
   · rfl
-  · split <;> first | exact e _ _ | exact (bound_same _ _ _ _).1 | (split <;> first | rfl | exact (bound_same _ _ _ _).1) | rfl
+  · split <;> first | exact e _ _ | exact (under_same _ _ _ _).1 | (split <;> first | rfl | exact (signed_same _ _ _).1) | rfl
 
 /-- The units of a side are worth the same. -/
 theorem side_units {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} (h : jccV w32 c (a.ev ρ) (b.ev ρ) = yes) {v : Vl} (hv : σ.units = some v) (hk : v.ok ρ.size = true) :
@@ -278,7 +249,8 @@ theorem side_units {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} (h : jccV 
       simp only [Vl.ev] at h
       rw [← h, UInt64.add_sub_cancel]
     · exact ⟨v, hv, hk, rfl⟩
-  have b : ∀ a lo hi, ∃ v', (σ.bound a lo hi).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := fun a lo hi => ⟨v, by rw [(bound_same _ _ _ _).2]; exact hv, hk, rfl⟩
+  have b : ∀ x y d, ∃ v', (σ.under x y d).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := fun x y d => ⟨v, by rw [(under_same _ _ _ _).2]; exact hv, hk, rfl⟩
+  have b' : ∀ a y, ∃ v', (σ.signed a y).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := fun a y => ⟨v, by rw [(signed_same _ _ _).2]; exact hv, hk, rfl⟩
   unfold KSt.side
   split
   · exact ⟨v, hv, hk, rfl⟩
@@ -287,15 +259,15 @@ theorem side_units {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} (h : jccV 
   subst h32
   split <;> first
     | exact b _ _ _
-    | (split <;> first | exact ⟨v, hv, hk, rfl⟩ | exact b _ _ _)
+    | (split <;> first | exact ⟨v, hv, hk, rfl⟩ | exact b' _ _)
     | exact ⟨v, hv, hk, rfl⟩
     | (refine e _ _ ?_; simpa [jccV, evalJcc64] using h)
 
 /-- A branch, with what it says of its operands. -/
 theorem side_follow {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} {nx : Nat} {t t' : GTree} (hj : jccV w32 c (a.ev ρ) (b.ev ρ) = yes) (ht : gtree P.version t ρ m = gtree P.version t' ρ m)
-    (hn : ρ.size = σ.n) (hi : ∀ p, 0 < p.cu → KRel L σ ρ m p → a.ok ρ.size = true ∧ stepInsn P sys p = .cont { p with cu := p.cu - 1, pc := nx }) :
+    (hn : ρ.size = σ.n) (hi : ∀ p, 0 < p.cu → KRel L σ ρ m p → (a.ok ρ.size = true ∧ b.ok ρ.size = true) ∧ stepInsn P sys p = .cont { p with cu := p.cu - 1, pc := nx }) :
     Follow P sys L σ ((σ.side w32 c a b yes).next nx) t t' ρ m := by
-  refine ⟨ρ, m, ht, by rw [hn]; exact (side_n σ w32 c a b yes).symm, fun v hv hk => ?_, .refl ρ, .inl rfl, fun p hc hr => ⟨_, (hi p hc hr).2, rfl, (hr.side (hi p hc hr).1 hj).next nx⟩⟩
+  refine ⟨ρ, m, ht, by rw [hn]; exact (side_n σ w32 c a b yes).symm, fun v hv hk => ?_, .refl ρ, .inl rfl, fun p hc hr => ⟨_, (hi p hc hr).2, rfl, (hr.side (hi p hc hr).1.1 (hi p hc hr).1.2 hj).next nx⟩⟩
   obtain ⟨v', h1, h2, h3⟩ := side_units hj hv hk
   exact ⟨v'.plus (0 - 1), by simp [KSt.next, h1], Vl.ok_plus _ h2, by rw [Vl.ev_plus, h3]⟩
 
@@ -323,11 +295,11 @@ theorem jcc_ev {w32 : Bool} {c : JmpCond} {a b : Option Vl} {taken nx : Nat} {t 
         | true =>
           refine .inl (side_follow hj (by simp [gtree, hj]) hn fun p hc hr => ?_)
           obtain ⟨ha, hb⟩ := hxy p hr
-          exact ⟨(ha _ rfl).1, by rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2, ite_eq_left hj]⟩
+          exact ⟨⟨(ha _ rfl).1, (hb _ rfl).1⟩, by rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2, ite_eq_left hj]⟩
         | false =>
           refine .inr (side_follow hj (by simp [gtree, hj]) hn fun p hc hr => ?_)
           obtain ⟨ha, hb⟩ := hxy p hr
-          exact ⟨(ha _ rfl).1, by rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2, hj]; rfl⟩
+          exact ⟨⟨(ha _ rfl).1, (hb _ rfl).1⟩, by rw [hi p hc hr.pc, (ha _ rfl).2, (hb _ rfl).2, hj]; rfl⟩
       · cases hs
     · cases hs
   · cases hs

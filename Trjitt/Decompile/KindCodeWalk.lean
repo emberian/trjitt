@@ -68,18 +68,21 @@ theorem asks_sound {c c' : JmpCond} {a b a' b' : Vl} {r : Bool} (h : asks c a b 
 
 theorem step_jump {i : Insn} {q : VmState} {σ : KSt} {ρ : Vals} {m : GuestMem} (hr : KRel L σ ρ m q) (hc : 0 < q.cu) (hlt : ¬ σ.pc ≥ Q.numSlots) (hi : Q.insns[σ.pc]! = some i) {c : JmpCond}
     {a b : Vl} {taken : Nat} (h : jumpOf σ i = some (c, some a, some b, taken)) :
-    a.ok ρ.size = true ∧ stepInsn Q sys q = .cont { q with cu := q.cu - 1, pc := if evalJcc64 c (a.ev ρ) (b.ev ρ) then taken else σ.pc + 1 } := by
+    (a.ok ρ.size = true ∧ b.ok ρ.size = true) ∧ stepInsn Q sys q = .cont { q with cu := q.cu - 1, pc := if evalJcc64 c (a.ev ρ) (b.ev ρ) then taken else σ.pc + 1 } := by
   cases i <;> simp only [jumpOf, Option.some.injEq, Prod.mk.injEq, reduceCtorEq] at h
   all_goals
     obtain ⟨rfl, ha, hb, rfl⟩ := h
     obtain ⟨a1, a2⟩ := hr.reg' _ _ ha
-    refine ⟨a1, ?_⟩
+  · cases hb
+    refine ⟨⟨a1, rfl⟩, ?_⟩
     unfold stepInsn
     rw [ite_eq_right (not_le_zero hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
-  · cases hb
     dsimp only [VmState.getReg] at a2 ⊢
     rw [a2]; rfl
   · obtain ⟨b1, b2⟩ := hr.reg' _ _ hb
+    refine ⟨⟨a1, b1⟩, ?_⟩
+    unfold stepInsn
+    rw [ite_eq_right (not_le_zero hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
     dsimp only [VmState.getReg] at a2 b2 ⊢
     rw [a2, b2]; rfl
 
@@ -96,7 +99,7 @@ theorem qjump_sound {s : QSt} {t : GTree} {nx : QNext} {ρ : Vals} {m : GuestMem
         Goes Q sys L Y m₀ t ρ m q { s with st := (s.st.side false c a b yes).next pc } t' := by
       intro yes pc t' he hpc ht
       refine ⟨_, ρ, m, hstep, ⟨rfl, rfl⟩, ht, hn.trans (side_n s.st false c a b yes).symm, ?_⟩
-      have := (hr.rel.side (w32 := false) ha he).next pc
+      have := (hr.rel.side (w32 := false) ha.1 ha.2 he).next pc
       rw [he, hpc]
       exact hr.keep (.refl ρ) this rfl hr.blank
     have single : qjump.one Q s t taken (s.st.pc + 1) ((s.st.side false c a b true).next taken) ((s.st.side false c a b false).next (s.st.pc + 1)) = some nx → Adv Q sys L Y m₀ t ρ m q nx := by

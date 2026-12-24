@@ -244,8 +244,8 @@ theorem side_on (σ : KSt) (p : Nat) (c : JmpCond) (a b : Vl) (yes : Bool) : (σ
   simp only [Bool.false_eq_true, ↓reduceIte]
   split <;> first
     | exact eq
-    | exact bound_on ..
-    | (split <;> first | rfl | exact bound_on ..)
+    | exact under_on ..
+    | (split <;> first | rfl | exact signed_on ..)
     | rfl
 
 theorem spoil_on (σ : KSt) (p : Nat) (ps : Option (List Part)) : (σ.on p).spoil ps = (σ.spoil ps).on p := by
@@ -333,6 +333,22 @@ theorem side_frames (s : QSt) (c : JmpCond) (a b : Vl) (yes : Bool) (hf : s.st.f
     unfold KSt.bound; split
     · rfl
     · split <;> rfl
+  have u' : ∀ (x y : Vl) (d : Nat), (s.st.under x y d).frames = s.st.frames := fun x y d => by
+    have e : ∀ (τ : KSt) (P : Prop) [Decidable P] (a : Vl) (lo hi : UInt64), τ.frames = s.st.frames → (if P then τ.bound a lo hi else τ).frames = s.st.frames := by
+      intro τ P _ a lo hi h
+      split
+      · rw [b']; exact h
+      · exact h
+    unfold KSt.under
+    dsimp only
+    split
+    · refine e _ _ _ _ _ ?_
+      split
+      · exact e _ _ _ _ _ rfl
+      · rfl
+    · split
+      · exact e _ _ _ _ _ rfl
+      · rfl
   have e : (s.st.equal a b).frames = [] := by
     unfold KSt.equal; split
     · simp [KSt.learn, hf]
@@ -344,10 +360,13 @@ theorem side_frames (s : QSt) (c : JmpCond) (a b : Vl) (yes : Bool) (hf : s.st.f
   all_goals first
     | exact e
     | exact hf
-    | (rw [b']; exact hf)
+    | (rw [u']; exact hf)
     | (split
-       · exact hf
-       · rw [b']; exact hf)
+       · unfold KSt.signed
+         split
+         · rw [b']; exact hf
+         · exact hf
+       · exact hf)
 
 /-- **The code that `scribe` writes follows the tree**, wherever it was placed and whoever held the pen. -/
 theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List Pen × (β × β) × α} (hv : Q.version = ver) (E : Array QSt) (at_ : Array Nat) :

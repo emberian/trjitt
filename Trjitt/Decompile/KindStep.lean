@@ -27,6 +27,21 @@ theorem fold_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {a b x : Vl} {n
     simp only [aluV, Bool.false_eq_true, ↓reduceIte, evalAlu64, Vl.ev]
     congr 1
     rw [UInt64.add_comm, UInt64.add_assoc]
+  · split at h
+    · cases h
+    · rename_i hi
+      cases h
+      refine ⟨ha, ?_⟩
+      simp only [aluV, Bool.false_eq_true, ↓reduceIte, evalAlu64, Vl.ev, ite_eq_right hi, Option.some.injEq]
+      apply UInt64.toBitVec_inj.mp; simp only [UInt64.toBitVec_sub, UInt64.toBitVec_add]; bv_omega
+  · split at h
+    · rename_i hi
+      obtain ⟨rfl, rfl⟩ := hi
+      cases h
+      refine ⟨rfl, ?_⟩
+      simp only [aluV, Bool.false_eq_true, ↓reduceIte, evalAlu64, Vl.ev, Bool.false_and, Option.some.injEq]
+      apply UInt64.toBitVec_inj.mp; simp only [UInt64.toBitVec_sub, UInt64.toBitVec_add]; bv_omega
+    · cases h
   · rename_i a b
     rw [Option.map_eq_some_iff] at h
     obtain ⟨y, hy, rfl⟩ := h
@@ -108,15 +123,15 @@ theorem span_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {
     exact ⟨this.1, this.2.1⟩
 
 /-- A range that a value is in. -/
-theorem KRel.bound {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (h : KRel L σ ρ m p) {a : Vl} {lo hi : UInt64} (ha : a.ok ρ.size = true) (h1 : lo ≤ a.ev ρ)
-    (h2 : a.ev ρ ≤ hi) : KRel L (σ.bound a lo hi) ρ m p := by
+theorem bnds_bound {σ : KSt} {ρ : Vals} (h : ∀ b ∈ σ.bnds, BndIs ρ b) {a : Vl} {lo hi : UInt64} (ha : a.ok ρ.size = true) (h1 : lo ≤ a.ev ρ) (h2 : a.ev ρ ≤ hi) :
+    ∀ b ∈ (σ.bound a lo hi).bnds, BndIs ρ b := by
   unfold KSt.bound
   split
   · exact h
   · split
     · rename_i l u hs
-      obtain ⟨g1, g2⟩ := span_sound h.bnds hs
-      refine { h with bnds := fun b hb => ?_ }
+      obtain ⟨g1, g2⟩ := span_sound h hs
+      intro b hb
       rcases List.mem_cons.mp hb with rfl | hb
       · refine ⟨ha, ?_, ?_⟩
         · dsimp only
@@ -128,11 +143,20 @@ theorem KRel.bound {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState
           · exact h2
           · rename_i hu
             rw [UInt64.le_iff_toNat_le, UInt64.toNat_ofNat_of_lt' (Nat.lt_trans (Nat.lt_of_not_le hu) (UInt64.toNat_lt _))]; exact g2
-      · exact h.bnds b hb
-    · refine { h with bnds := fun b hb => ?_ }
+      · exact h b hb
+    · intro b hb
       rcases List.mem_cons.mp hb with rfl | hb
       · exact ⟨ha, h1, h2⟩
-      · exact h.bnds b hb
+      · exact h b hb
+
+theorem bound_only (σ : KSt) (a : Vl) (lo hi : UInt64) : σ.bound a lo hi = { σ with bnds := (σ.bound a lo hi).bnds } := by
+  unfold KSt.bound; split
+  · rfl
+  · split <;> rfl
+
+theorem KRel.bound {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (h : KRel L σ ρ m p) {a : Vl} {lo hi : UInt64} (ha : a.ok ρ.size = true) (h1 : lo ≤ a.ev ρ)
+    (h2 : a.ev ρ ≤ hi) : KRel L (σ.bound a lo hi) ρ m p := by
+  rw [bound_only]; exact { h with bnds := bnds_bound h.bnds ha h1 h2 }
 
 theorem bound_same (σ : KSt) (a : Vl) (lo hi : UInt64) : (σ.bound a lo hi).n = σ.n ∧ (σ.bound a lo hi).units = σ.units := by
   unfold KSt.bound
@@ -140,12 +164,109 @@ theorem bound_same (σ : KSt) (a : Vl) (lo hi : UInt64) : (σ.bound a lo hi).n =
   · exact ⟨rfl, rfl⟩
   · split <;> exact ⟨rfl, rfl⟩
 
+theorem under_same (σ : KSt) (x y : Vl) (d : Nat) : (σ.under x y d).n = σ.n ∧ (σ.under x y d).units = σ.units := by
+  unfold KSt.under
+  have e : ∀ (τ : KSt) (P : Prop) [Decidable P] (a : Vl) (lo hi : UInt64), τ.n = σ.n ∧ τ.units = σ.units → (if P then τ.bound a lo hi else τ).n = σ.n ∧ (if P then τ.bound a lo hi else τ).units = σ.units := by
+    intro τ P _ a lo hi h
+    split
+    · rw [(bound_same ..).1, (bound_same ..).2]; exact h
+    · exact h
+  have h1 : (match σ.span y with | some (_, u) => if d ≤ u ∧ u < 2 ^ 64 then σ.bound x 0 (.ofNat (u - d)) else σ | none => σ).n = σ.n ∧
+      (match σ.span y with | some (_, u) => if d ≤ u ∧ u < 2 ^ 64 then σ.bound x 0 (.ofNat (u - d)) else σ | none => σ).units = σ.units := by
+    split
+    · exact e σ _ _ _ _ ⟨rfl, rfl⟩
+    · exact ⟨rfl, rfl⟩
+  dsimp only
+  split
+  · exact e _ _ _ _ _ h1
+  · exact h1
+
+theorem u64_lo (x : UInt64) : 0 ≤ x := by rw [UInt64.le_iff_toNat_le]; exact Nat.zero_le _
+theorem u64_hi (x : UInt64) : x ≤ 0xffffffffffffffff := by rw [UInt64.le_iff_toNat_le]; exact Nat.le_of_lt_succ (UInt64.toNat_lt _)
+
+theorem bnds_under {σ : KSt} {ρ : Vals} (h : ∀ b ∈ σ.bnds, BndIs ρ b) {x y : Vl} {d : Nat} (hx : x.ok ρ.size = true) (hy : y.ok ρ.size = true) (hd : (x.ev ρ).toNat + d ≤ (y.ev ρ).toNat) :
+    ∀ b ∈ (σ.under x y d).bnds, BndIs ρ b := by
+  unfold KSt.under
+  have h1 : ∀ b ∈ (match σ.span y with | some (_, u) => if d ≤ u ∧ u < 2 ^ 64 then σ.bound x 0 (.ofNat (u - d)) else σ | none => σ).bnds, BndIs ρ b := by
+    split
+    · rename_i l u hs
+      split
+      · rename_i hu
+        have := (span_sound h hs).2
+        refine bnds_bound h hx (u64_lo _) ?_
+        rw [UInt64.le_iff_toNat_le, UInt64.toNat_ofNat_of_lt' (by show _ < 2 ^ 64; omega)]; omega
+      · exact h
+    · exact h
+  dsimp only
+  split
+  · rename_i l u hs
+    split
+    · rename_i hu
+      have := (span_sound h hs).1
+      refine bnds_bound h1 hy ?_ (u64_hi _)
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_ofNat_of_lt' hu]; omega
+    · exact h1
+  · exact h1
+
+theorem under_only (σ : KSt) (x y : Vl) (d : Nat) : σ.under x y d = { σ with bnds := (σ.under x y d).bnds } := by
+  unfold KSt.under
+  cases σ.span x <;> cases σ.span y <;> dsimp only <;> (repeat' split) <;> first | rfl | exact bound_only .. | (rw [bound_only (σ.bound _ _ _), bound_only σ])
+
+theorem KRel.under {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {x y : Vl} {d : Nat} {p : VmState} (hx : x.ok ρ.size = true) (hy : y.ok ρ.size = true)
+    (h : (x.ev ρ).toNat + d ≤ (y.ev ρ).toNat) (hr : KRel L σ ρ m p) : KRel L (σ.under x y d) ρ m p := by
+  rw [under_only]; exact { hr with bnds := bnds_under hr.bnds hx hy h }
+
+theorem bnds_signed {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {a : Vl} {y : UInt64} (ha : a.ok ρ.size = true) (h : Int64.ofUInt64 y ≤ Int64.ofUInt64 (a.ev ρ)) :
+    ∀ b ∈ (σ.signed a y).bnds, BndIs ρ b := by
+  unfold KSt.signed
+  split
+  · rename_i hy
+    have key : ∀ x y : BitVec 64, y.toNat < 2 ^ 63 → y.sle x = true → y.toNat ≤ x.toNat ∧ x.toNat ≤ 2 ^ 63 - 1 := by
+      intro x y h1 h2
+      simp only [BitVec.sle, decide_eq_true_eq, BitVec.toInt] at h2
+      have := x.isLt
+      split at h2 <;> split at h2 <;> omega
+    obtain ⟨g1, g2⟩ := key (a.ev ρ).toBitVec y.toBitVec hy (by rw [Int64.le_iff_toBitVec_sle] at h; exact h)
+    exact bnds_bound hb ha (UInt64.le_iff_toNat_le.mpr g1) (UInt64.le_iff_toNat_le.mpr g2)
+  · exact hb
+
+theorem KRel.signed {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {a : Vl} {y : UInt64} {p : VmState} (ha : a.ok ρ.size = true) (h : Int64.ofUInt64 y ≤ Int64.ofUInt64 (a.ev ρ))
+    (hr : KRel L σ ρ m p) : KRel L (σ.signed a y) ρ m p := by
+  have e : σ.signed a y = { σ with bnds := (σ.signed a y).bnds } := by
+    unfold KSt.signed
+    split
+    · exact bound_only ..
+    · rfl
+  rw [e]; exact { hr with bnds := bnds_signed hr.bnds ha h }
+
+theorem signed_same (σ : KSt) (a : Vl) (y : UInt64) : (σ.signed a y).n = σ.n ∧ (σ.signed a y).units = σ.units := by
+  unfold KSt.signed; split
+  · exact bound_same ..
+  · exact ⟨rfl, rfl⟩
+
 /-! ## The range of a result -/
 
 theorem two_pow_shift {s : UInt64} (h : s < 64) : (s &&& 63) = s ∧ s.toNat < 64 := by
   have hs : s.toNat < 64 := by rw [UInt64.lt_iff_toNat_lt] at h; exact h
   refine ⟨UInt64.toNat_inj.mp ?_, hs⟩
   rw [UInt64.toNat_and, show (63 : UInt64).toNat = 2 ^ 6 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+  omega
+
+/-- What a mask takes away is no more than what it does not have. -/
+theorem and_least (x s : UInt64) : x.toNat ≤ (x &&& s).toNat + (2 ^ 64 - 1 - s.toNat) := by
+  have h : x = (x &&& s) + (x &&& ~~~s) := by
+    apply UInt64.toBitVec_inj.mp
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_and, UInt64.toBitVec_not]
+    rw [BitVec.add_eq_or_of_and_eq_zero]
+    · ext i hi; simp only [BitVec.getElem_or, BitVec.getElem_and, BitVec.getElem_not]; cases x.toBitVec[i] <;> cases s.toBitVec[i] <;> rfl
+    · ext i hi; simp only [BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero]; cases x.toBitVec[i] <;> cases s.toBitVec[i] <;> rfl
+  have h1 : (x &&& ~~~s).toNat ≤ 2 ^ 64 - 1 - s.toNat := by
+    rw [UInt64.toNat_and]
+    refine Nat.le_trans Nat.and_le_right ?_
+    rw [UInt64.toNat_not]; exact Nat.le_refl _
+  have h2 : x.toNat = ((x &&& s) + (x &&& ~~~s)).toNat := congrArg UInt64.toNat h
+  rw [UInt64.toNat_add] at h2
+  have := Nat.mod_le ((x &&& s).toNat + (x &&& ~~~s).toNat) (2 ^ 64)
   omega
 
 theorem reach_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {ver : Version} {w32 imm : Bool} {op : AluOp} {a b : Vl} {l h : Nat} (hx : w32 = false ∨ ver.explicitSignExt = false)
@@ -170,6 +291,17 @@ theorem reach_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) 
       rw [UInt64.toNat_mul, Nat.mod_eq_of_lt (by omega)]
       exact ⟨Nat.mul_le_mul g1.1 g2.1, u⟩
     · cases hr
+  · rename_i s h1 h2
+    have g1 := span_sound hb h1; have g2 := span_sound hb h2
+    cases hr
+    simp only [aluV, evalAlu64, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hz
+    subst hz
+    have := and_least (a.ev ρ) s
+    have e : (Vl.k s).ev ρ = s := rfl
+    rw [e] at g2 ⊢
+    refine ⟨by omega, Nat.le_min.mpr ⟨?_, ?_⟩⟩ <;> rw [UInt64.toNat_and]
+    · exact Nat.le_trans Nat.and_le_left g1.2
+    · exact Nat.le_trans Nat.and_le_right g2.2
   · rename_i h2
     have g2 := span_sound hb h2
     cases hr

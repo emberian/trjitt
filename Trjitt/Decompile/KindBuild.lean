@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindTrace
-import Trjitt.Decompile.KindTrim
+import Trjitt.Decompile.KindSift
 import Trjitt.Decompile.KindWeave
 
 /-!
@@ -13,7 +13,7 @@ A node is an instruction that runs reached from more than one place, or the one 
 instruction which operation the graph should have. What is known at a node is what all ways to it agree on (`join`), so nodes are written again until nothing
 changes. A store to the stack or the heap is left out, unless a load or a system call turns out to need it (`keep`): then all starts again.
 
-At last, values that nobody reads go (`trim`).
+At last, questions that are answered already go (`sift`), and values that nobody reads (`trim`).
 -/
 
 namespace Trjitt.Decompile.Kind
@@ -42,8 +42,8 @@ structure BLog where
 structure Way where
   /-- No instruction since the node or the last question: here is no other node. -/
   here : Bool := true
-  /-- The regions still to ask for: an address below the start, and a length less one. -/
-  areas : List (Vl × UInt64) := []
+  /-- The regions still to ask for: what holds of an address outside of the region. -/
+  areas : List (JmpCond × Vl × UInt64) := []
   /-- What a target was not. -/
   past : List UInt64 := []
   /-- An address of this instruction was in one of several regions: the ways meet again behind it, if the node is long. -/
@@ -98,8 +98,15 @@ def areas (E : BEnv) (k : Nat × Nat) (a : UInt8) : List (UInt64 × UInt64) :=
 def lengthBound (n : UInt64) : UInt64 := if n ≤ 64 then 64 else if n ≤ 1024 then 1024 else if n ≤ 16384 then 16384 else 0x7fffffff
 
 /-- Where an address may be, if that is known well enough to tell regions apart. -/
-def KSt.close (σ : KSt) (a : Vl) : Option (Nat × Nat) := (σ.span a).bind fun s => if s.1 / 2 ^ 32 = s.2 / 2 ^ 32 then some s else none
+def KSt.close (σ : KSt) (a : Vl) : Option (Nat × Nat) :=
+  -- all from the input on is as good as one region: no word of the program's own is there
+  (σ.span a).bind fun s => if s.1 / 2 ^ 32 = s.2 / 2 ^ 32 || (s.1 ≥ 0x400000000 && s.2 < 2 ^ 64 - 2 ^ 33) then some s else none
 
+/-- What is asked to learn that `a` is in the region of `n + 1` bytes from `lo`: one comparison, where one side is known. -/
+def outside (σ : KSt) (a : Vl) (lo n : UInt64) : JmpCond × Vl × UInt64 :=
+  match σ.span a with
+  | some (l, h) => if lo.toNat ≤ l then (.gt, a, lo + n) else if h ≤ (lo + n).toNat then (.lt, a, lo) else (.gt, a.plus (0 - lo), n)
+  | none => (.gt, a.plus (0 - lo), n)
 
 /-- What the graph does for a part of a known word (`stepPart`). -/
 def partOps (σ : KSt) (x : Vl) (w : MemWidth) (n i : Nat) : List GOp :=
@@ -113,11 +120,11 @@ def partOps (σ : KSt) (x : Vl) (w : MemWidth) (n i : Nat) : List GOp :=
 def unitsAt (σ : KSt) : Vl := (σ.units.getD (.k 0)).plus (0 - 1)
 
 /-- Is the address in one of these regions? The way that runs took most is asked for first. -/
-def askArea (split : Bool) (asks : Nat) : List (Vl × UInt64) → BM Say
+def askArea (split : Bool) (asks : Nat) : List (JmpCond × Vl × UInt64) → BM Say
   | [] => return (.stop, ({}, {}))
-  | (a, n) :: rest =>
+  | (c, a, n) :: rest =>
     let split := split || !rest.isEmpty
-    say (.ask false .gt a (.k n) (!rest.isEmpty) true) { areas := rest, split, asks := asks + 1 } { split, asks := asks + 1 }
+    say (.ask false c a (.k n) (!rest.isEmpty) true) { areas := rest, split, asks := asks + 1 } { split, asks := asks + 1 }
 
 /-- What to do at the instruction that `σ` is at. -/
 def advise (σ : KSt) (b : Way) : BM Say := do
@@ -132,12 +139,16 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     let on : Way := { here := false, split := b.split }
     let asked : Way := { split := b.split, asks := b.asks + 1 }
     let go (os : List GOp) : BM Say := say (.ops os) on on
-    let within (a : Vl) (rs : List (UInt64 × UInt64)) : BM Say := do
-      for (l, n) in rs do roam l.toNat (l.toNat + n.toNat + 1)
-      askArea b.split b.asks (rs.map fun (lo, n) => (a.plus (0 - lo), n))
     -- a range without a number in it: no run comes this way
     let empty (a : Vl) : Bool := match σ.span a with | some (l, h) => l > h | none => false
-    let guard (a : Vl) : BM Say := if empty a then say .stop {} {} else within a (areas E (pc, accessKey) (E.seen.area.get! pc))
+    let within (a : Vl) (rs : List (UInt64 × UInt64)) : BM Say := do
+      -- only regions that it can be in
+      let rs := rs.filter fun (lo, n) => match σ.span a with | some (l, h) => l ≤ (lo + n).toNat && lo.toNat ≤ h || (lo = 0x400000000 && h ≥ lo.toNat) | none => true
+      if empty a || rs.isEmpty then return ← say .stop {} {}
+      for (l, n) in rs do roam l.toNat (l.toNat + n.toNat + 1)
+      -- not below the input, as a signed number: that is an upper bound as well
+      askArea b.split b.asks (rs.map fun (lo, n) => if lo = 0x400000000 then (.slt, a, lo) else outside σ a lo n)
+    let guard (a : Vl) : BM Say := within a (areas E (pc, accessKey) (E.seen.area.get! pc))
     let alu (w32 imm : Bool) (op : AluOp) (d : Reg) (b : Option Vl) : BM Say :=
       match (if op = .mov then some (Vl.k 0) else σ.reg d), b with
       | some a, some b =>
@@ -160,7 +171,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     -- a range on the stack that is wider than the frames where runs had it
     let frames := stackRoom E (pc, accessKey)
     let wide (l h : Nat) : Bool := l < h && l / 2 ^ 32 = 2 && (l < frames.1.toNat || h ≥ (frames.1 + frames.2).toNat)
-    let narrow (a : Vl) : BM Say := say (.ask false .gt (a.plus (0 - frames.1)) (.k (frames.2 - 1)) false true) asked asked
+    let narrow (a : Vl) : BM Say := let (c, x, n) := outside σ a frames.1 (frames.2 - 1); say (.ask false c x (.k n) false true) asked asked
     let store (w : MemWidth) (a x : Option Vl) : BM Say := match a with
       | none => giveUp s!"{pc}: store to nowhere known"
       | some a => match σ.close a with
@@ -345,8 +356,10 @@ def tidy (z : List (Nat × Nat)) : List (Nat × Nat) :=
     | t :: r => if s.1 ≤ t.2 then (t.1, max t.2 s.2) :: r else s :: l
     | [] => [s]).reverse
 
-/-- Bounds of a whole region, or none. -/
-def widen (l h : Nat) : Option (Nat × Nat) := if l / 2 ^ 32 = h / 2 ^ 32 then some (l / 2 ^ 32 * 2 ^ 32, l / 2 ^ 32 * 2 ^ 32 + 0xffffffff) else none
+/-- Bounds `l` and `h` that keep growing: the side that grew goes to the end of its region. -/
+def widen (l h l' h' : Nat) : Option (Nat × Nat) :=
+  if l' ≥ 0x400000000 then some (if l' = l then l else 0x400000000, if h' = h then h else 2 ^ 64 - 1)
+  else if l' / 2 ^ 32 = h' / 2 ^ 32 then some (if l' = l then l else l' / 2 ^ 32 * 2 ^ 32, if h' = h then h else l' / 2 ^ 32 * 2 ^ 32 + 0xffffffff) else none
 
 /-- What both the node (`t`) and a state that arrives (`σ`) know. The first time `t` is that state. -/
 def join (L : Lims) (t : Tmpl) (σ : KSt) : Tmpl := Id.run do
@@ -398,7 +411,7 @@ def join (L : Lims) (t : Tmpl) (σ : KSt) : Tmpl := Id.run do
     let y := news[p]!
     if let (some (l, h), some (l', h')) := (x.bind τ.span, σ.span y) then
       let (a, b) := (min l l', max h h')
-      let r := if a = l && b = h then some (a, b) else if t.grown < 3 then some (a, b) else widen a b
+      let r := if a = l && b = h then some (a, b) else if t.grown < 3 then some (a, b) else widen l h a b
       if !(a = l && b = h) then grew := true
       if let some (a, b) := r then if a > 0 || b < 2 ^ 64 - 1 then bnds := ⟨.v p 0, a.toUInt64, b.toUInt64⟩ :: bnds
   return { σ := { pc := τ.pc, regs, frames := frames.toList, units, cells := cells.toList, stale := tidy (τ.stale ++ σ.stale), bnds, zero := tidy (meetRanges τ.zero σ.zero), n := g.params.size },
@@ -583,8 +596,9 @@ def GTree.ops : GTree → Nat
 /-- The trees as a graph, and only what somebody reads of it. -/
 def finish (E : BEnv) (w : Work E) (rounds : Nat) : Built :=
   let tgt (σ : KSt) : Nat × Array Vl := let j := w.ids.getD (keyOf E σ) 0; (j + 1, argsOf E.L w.tmpls[j]! σ σ.index)
-  let G := (knit w.trees tgt).1
-  let R := G.reads fun j => if j = 0 then 2 else (w.tmpls[j - 1]!).params.size
+  let size := fun j => if j = 0 then 2 else (w.tmpls[j - 1]!).params.size
+  let G := (knit w.trees tgt).1.sift E.P.version size
+  let R := G.reads size
   { whole := G, reads := R, hints := (List.range G.nodes.size).toArray.map fun j => if j = 0 then startSt E.P E.L else (w.tmpls[j - 1]!).cut (R.at_ j), ops := (G.trim R fun _ _ => .k 0).nodes.foldl (fun n t => n + t.ops) 0, why := w.why, rounds, steps := w.steps,
     roams := w.roams }
 
@@ -621,7 +635,7 @@ theorem build_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {S
     split
     · exact trim_answers (nothing_answers _ _) _ _
     split
-    · exact trim_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS) _ _
+    · exact trim_answers (sift_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS) _) _ _
     · exact build_answers hg hS seen apart extra ghost f _ _ _
 
 end Trjitt.Decompile.Kind

@@ -119,6 +119,8 @@ def fold (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : Vl) : Option Vl :=
   | false, .add, .k a, .k b => some (.k (a + b))
   | false, .add, .v i a, .k b => some (.v i (a + b))
   | false, .add, .k a, .v i b => some (.v i (b + a))
+  | false, .sub, .v i a, .k b => if imm && ver.swapSubImm then none else some (.v i (a - b))
+  | false, .sub, .v i a, .v j b => if i = j ∧ imm = false then some (.k (a - b)) else none
   | w32, op, .k a, .k b => (aluV ver w32 imm op a b).map .k
   | _, _, _, _ => none
 
@@ -163,6 +165,7 @@ def KSt.reach (σ : KSt) (w32 : Bool) (op : AluOp) (a b : Vl) : Option (Nat × N
   match w32, op, σ.span a, σ.span b, b with
   | false, .add, some (l, h), some (l', h'), _ => if h + h' < 2 ^ 64 then some (l + l', h + h') else none
   | false, .mul, some (l, h), some (l', h'), _ => if h * h' < 2 ^ 64 then some (l * l', h * h') else none
+  | false, .and, some (l, h), some (_, h'), .k s => some (l - (2 ^ 64 - 1 - s.toNat), min h h')
   | false, .and, _, some (_, h'), _ => some (0, h')
   | false, .rsh, some (_, h), _, .k s => if s < 64 then some (0, h / 2 ^ s.toNat) else none
   | false, .lsh, some (l, h), _, .k s => if s < 64 ∧ h * 2 ^ s.toNat < 2 ^ 64 then some (l * 2 ^ s.toNat, h * 2 ^ s.toNat) else none
@@ -317,16 +320,31 @@ def KSt.equal (σ : KSt) (a b : Vl) : KSt :=
   | .v i c, .k y => σ.learn i (y - c)
   | _, _ => σ
 
+/-- `x + d ≤ y`, as numbers: a bound for `x` where `y` has one, and the other way round. -/
+def KSt.under (σ : KSt) (x y : Vl) (d : Nat) : KSt :=
+  let τ := match σ.span y with
+    | some (_, h) => if d ≤ h ∧ h < 2 ^ 64 then σ.bound x 0 (.ofNat (h - d)) else σ
+    | none => σ
+  match σ.span x with
+  | some (l, _) => if l + d < 2 ^ 64 then τ.bound y (.ofNat (l + d)) 0xffffffffffffffff else τ
+  | none => τ
+
+/-- `y ≤ a` as signed numbers: where `y` is not negative, `a` is neither. -/
+def KSt.signed (σ : KSt) (a : Vl) (y : UInt64) : KSt := if y.toNat < 2 ^ 63 then σ.bound a y 0x7fffffffffffffff else σ
+
 /-- What a branch says on one side (`yes`: it was taken). -/
 def KSt.side (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : KSt :=
   if w32 then σ else
-  match c, yes, b with
-  | .eq, true, _ | .ne, false, _ => σ.equal a b
-  | .le, true, .k y | .gt, false, .k y => σ.bound a 0 y
-  | .ge, true, .k y | .lt, false, .k y => σ.bound a y 0xffffffffffffffff
-  | .lt, true, .k y | .ge, false, .k y => if y = 0 then σ else σ.bound a 0 (y - 1)
-  | .gt, true, .k y | .le, false, .k y => if y = 0xffffffffffffffff then σ else σ.bound a (y + 1) 0xffffffffffffffff
-  | _, _, _ => σ
+  match c, yes with
+  | .eq, true | .ne, false => σ.equal a b
+  | .le, true | .gt, false => σ.under a b 0
+  | .ge, true | .lt, false => σ.under b a 0
+  | .lt, true | .ge, false => σ.under a b 1
+  | .gt, true | .le, false => σ.under b a 1
+  | .sge, true | .slt, false | .sgt, true | .sle, false => match b with
+    | .k y => σ.signed a y
+    | .v .. => σ
+  | _, _ => σ
 
 inductive Next where
   | one (σ : KSt) (t : GTree)

@@ -73,7 +73,7 @@ def weave : Nat → KSt → β → α → BTree × α
         (.br w32 c x z r.1 s.1, s.2)
       | _ => (.miss, g)
     | (.ask w32 c x z y m, b, g) =>
-      if x.ok σ.n then
+      if x.ok σ.n ∧ z.ok σ.n then
         let r := if y then weave n (σ.side w32 c x z true) b.1 g else (.miss, g)
         let s := if m then weave n (σ.side w32 c x z false) b.2 r.2 else (.miss, r.2)
         (.br w32 c x z r.1 s.1, s.2)
@@ -177,7 +177,7 @@ theorem weave_tracks (A : Array KSt) (tgt : KSt → Nat × Array Vl) : ∀ (n : 
       · exact .miss
     · split
       · rename_i ha
-        exact .ask ha (side _ _ _ _) (side _ _ _ _)
+        exact .ask ha.1 ha.2 (side _ _ _ _) (side _ _ _ _)
       · exact .miss
     · split
       · rename_i ha

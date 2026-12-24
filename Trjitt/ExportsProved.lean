@@ -2,6 +2,7 @@ import Trjitt.CAbiExports
 import Trjitt.EndToEnd
 import Trjitt.Backend.X64Inst
 import Trjitt.Backend.Arm64TargetCompile
+import Trjitt.Backend.Arm64Inst
 
 /-!
 # The images the C interface returns
@@ -177,6 +178,26 @@ theorem image_arm64 (T : Text) (o : OptPreset) {order : Array UInt32} {s : Arm64
         (Arm64AdequacyBundle.readRetR0 s m') code vmF) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
   (image_arm64_ends T o hcode hsys host hvm hm hrun).imp_left fun ⟨k, m', h1, h2, h3, h4, _⟩ => ⟨k, m', h1, h2, h3, h4⟩
 
+/-- **Any verified backend.** What its image of a program does when a host that meets the contract calls it, in the backend's own words for a return. x86-64 (`X64Safe.targetIn`) and ARM64
+    (`Arm64Safe.targetIn`) are the two there are. -/
+theorem image_on {Arch MState : Type} (vt : VerifiedTarget Arch MState packedSemantics) (T : Text) (o : OptPreset) {s : Arch} (hcode : vt.codeFits s (vt.compile s (T.ir o) (planFor (T.ir o))))
+    {sys : SyscallHandler} (hsys : TargetSyscallWf sys) (host : vt.Host s (vt.compile s (T.ir o) (planFor (T.ir o))) (T.ir o).version (T.ir o).cfg sys)
+    {fuel : Nat} {vm vmF : VmState} {code : ExitCode} {m : MState} (hvm : T.Starts vm) (hm : vt.adequacy.abiEntryRel host vm m) (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt code vmF) :
+    (∃ k m', 1 ≤ k ∧ StepN (vt.hostMachine host) k m m' ∧ vt.adequacy.atCleanReturn s m' ∧
+      Reads (vt.adequacy.readExitCode s m') (vt.adequacy.readRemCu s m') (vt.adequacy.readHaltPc s m') (vt.adequacy.readRetR0 s m') code vmF) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
+  obtain ⟨v, hv, obs⟩ := T.runs o hsys hvm hrun
+  have e := vt.adequacy.sim_accepts_abi_entry s _ _ sys host (T.wf o) (T.canon o) hsys hcode vm m (T.entry_state o hvm) hm
+  rcases verifiedTarget_whole_run s _ _ sys host (T.wf o) (T.canon o) hsys hcode fuel vm m e hv with ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
+  · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := vt.adequacy.sim_observes_halt s _ _ sys host (T.wf o) (T.canon o) hsys hcode _ _ _ hh
+    exact .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs⟩
+  · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
+
+/-- **The images the C interface returns are those of the two backends**: on x86-64 always, on ARM64 whenever there is one. -/
+theorem compileFor_targets (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) :
+    (∀ s, compileFor 2 order ir plan = (X64Safe.targetIn fun _ => order).compile s ir plan) ∧
+      ∀ s, (compileFor 1 order ir plan).code.size ≠ 0 → compileFor 1 order ir plan = (Arm64Safe.targetIn fun _ => order).compile s ir plan :=
+  ⟨fun _ => rfl, fun s h => (Arm64Safe.target_image s (fun _ => order) h).1⟩
+
 /-! ## The export -/
 
 section
@@ -208,6 +229,8 @@ end
 
 #trjitt_verify_axioms image_x64_ends
 #trjitt_verify_axioms image_arm64_ends
+#trjitt_verify_axioms image_on
+#trjitt_verify_axioms compileFor_targets
 #trjitt_verify_axioms image_x64
 #trjitt_verify_axioms image_arm64
 #trjitt_verify_axioms registries_export

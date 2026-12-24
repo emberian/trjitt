@@ -484,6 +484,7 @@ import Trjitt.Backend.X64TxWitness
 import Trjitt.Backend.X64PairWitness
 import Trjitt.Backend.X64PlannerCover
 import Trjitt.Backend.PlainProg
+import Trjitt.Backend.Arm64Inst
 import Trjitt.Backend.Arm64KeyCode
 import Trjitt.Backend.Arm64KeyCold
 import Trjitt.Backend.Arm64KeyHot

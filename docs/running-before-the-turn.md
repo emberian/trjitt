@@ -40,9 +40,9 @@ System calls stand behind a promise, `SysLike`: given the same bytes at the plac
 | `sol_get_sysvar` | The sysvar's address |
 | `sol_memset_`, `sol_get_return_data`, `sol_get_clock_sysvar`, `sol_get_rent_sysvar`, `sol_panic_`, the other logging calls | Nothing |
 
-For a call into another program ([`InnerReads.lean`](../Trjitt/InnerReads.lean), `run_reads_inner`), at any depth: what the runtime reads of the caller to start the program and to finish the call, and every byte that the called program reads, at the place in the caller that it came from. A byte that is only copied for the called program is not read. The accounts of the runtime may be others at the turn than they were early (`RuntimeLike`).
+For a call into another program ([`InnerReads.lean`](../Trjitt/InnerReads.lean), `run_reads_inner`), at any depth: what the runtime reads of the caller to start the program and to finish the call, and every byte that the called program reads, at the place in the caller that it came from. A byte that is only copied for the called program is not read. What a runtime owes for that is `RuntimeLike`. The runtimes of the two runs may hold different accounts, and so may what they know of an invocation.
 
-Every handler keeps the promise if its calls count as reading everything (`coarse_like`, `coarse_runtime`).
+Every handler keeps the promise if its calls count as reading everything (`coarse_like`, `coarse_runtime`). `Passing.like` is a small runtime that keeps it with marks as fine as the called program's reads.
 
 ## What the host owes
 
@@ -54,4 +54,8 @@ Every handler keeps the promise if its calls count as reading everything (`coars
 - **Marks.** Every place that is read or stored to is marked, in native code, in the interpreter, in system calls, and in the runtime around the program. What the runtime reads and does not mark counts as the whole account.
 - **The turn.** From the comparison to the commit nobody else changes the accounts. The status cache and the block's limits are asked then, and not when the transaction ran early.
 
-Not stated here: that transactions with a lock in common have their turns in the order of the block, and that a runtime's calls between programs, with marks finer than whole accounts, keep `RuntimeLike`.
+## What is not proved
+
+- That transactions with a lock in common have their turns in the order of the block is assumed, as is that a turn is one step.
+- That the Solana runtime of [`CpiSolana.lean`](../Trjitt/CpiSolana.lean) keeps `RuntimeLike` with marks finer than the whole caller.
+- The step from a run's bytes to a transaction's places. `run_reads` speaks of bytes in a program's memory, and `Look` of places of accounts. That the layout of the input takes one to the other, and that what the runtime does around the programs is a `Look` too, is what the field `inputs` and the marks of `MarkTurn` ask of the host. For whole versions nothing of this is needed.

@@ -936,28 +936,45 @@ def lowRounds (ver : Version) (L : Lims) (S : CallSpec) (G : Shapes) (env : (H :
     | f + 1, some plan => lowRounds ver L S G env henv hints f plan (r + 1)
     | _, _ => done
 
+/-- Loads and stores at constant addresses from `lo` up to `hi`. -/
+def GTree.within (lo hi : Nat) : GTree → Nat
+  | .op o k => (match o with | .load _ (.k c) | .store _ (.k c) _ => if lo ≤ c.toNat && c.toNat < hi then 1 else 0 | _ => 0) + k.within lo hi
+  | .br _ _ _ _ y n => y.within lo hi + n.within lo hi
+  | _ => 0
+
 /-- **A graph's code.** `roams`: where on the stack addresses may be that the graph only has a bound for; `hints`: bounds and known words at the nodes. -/
 def lowerKind (ver : Version) (L : Lims) (S : CallSpec) (Gs : Shapes) (hints : Array KSt) (roams : List (Nat × Nat)) : Except String (Coded ver L S Gs) := do
   let G := Gs #[] fun _ _ => .k 0
   let touched := roams ++ G.nodes.toList.flatMap (·.touch S)
   -- calls that may look at anything: the host has a copy of the accounts then, and there is no journal
   let free := G.nodes.any (·.hasCalls fun h => (S.reads h).isNone)
-  -- one range for all that the code keeps, as low as the graph leaves one: the journal, then the words
   let base := 0x200000000
-  let pairs := if free then 1 else 128
-  let words := 256
-  let size := 16 * pairs + 8 * words
-  let start := (touched.map fun s => (s.2 + 63) / 64 * 64).foldl (init := base + L.stack) fun m a =>
-    if base ≤ a && a < m && !touched.any fun s => decide (s.1 < a + size ∧ a < s.2) then a else m
-  let start := if touched.any fun s => decide (s.1 < base + size ∧ base < s.2) then start else base
-  if start + size > base + L.stack || L.stack < 32768 then throw "no room on the stack"
-  let jnl := start
-  let pool := (Array.range words).map fun i => (jnl + 16 * pairs + 8 * i).toUInt64
-  -- `r10` reaches 32 KiB down: all of the stack that is in use, if there is no more of it
-  let fp := max (base + 32768) (start + size)
-  let mine := [(start, start + size)]
-  let Y : Lay := { units := pool[0]!, ret := pool[1]!, jnl := jnl.toUInt64, pairs, free, own := mine, fp := fp.toUInt64 }
+  if L.stack < 32768 then throw "no room on the stack"
   let tables := G.nodes.any (·.hasCalls fun h => ((S.reads h).getD []).any fun q => match q with | .slices .. => true | _ => false)
-  return lowRounds ver L S Gs (fun G => let consts := G.nodes.map fun t => t.consts 0 {}; let wanted := G.wanted consts; { L, S, G, states := hints, Y, pool, mine, tables, consts := G.onward consts wanted, wanted }) (fun _ => ⟨rfl, rfl, rfl⟩) hints 8 { claims := (G.moving S L).map fun m => { moving := m && !free } } 1
+  -- one range for all that the code keeps: the journal, then the words. `r10` reaches 32 KiB down: all of the stack that is in use, if there is no more of it
+  let code (start pairs words : Nat) : Coded ver L S Gs :=
+    let size := 16 * pairs + 8 * words
+    let pool := (Array.range words).map fun i => (start + 16 * pairs + 8 * i).toUInt64
+    let mine := [(start, start + size)]
+    let Y : Lay := { units := pool[0]!, ret := pool[1]!, jnl := start.toUInt64, pairs, free, own := mine, fp := (max (base + 32768) (start + size)).toUInt64 }
+    lowRounds ver L S Gs (fun G => let consts := G.nodes.map fun t => t.consts 0 {}; let wanted := G.wanted consts; { L, S, G, states := hints, Y, pool, mine, tables, consts := G.onward consts wanted, wanted }) (fun _ => ⟨rfl, rfl, rfl⟩) hints 8 { claims := (G.moving S L).map fun m => { moving := m && !free } } 1
+  let clear (a size : Nat) : Bool := !touched.any fun s => decide (s.1 < a + size ∧ a < s.2)
+  let pairs := if free then 1 else 128
+  let size := 16 * pairs + 8 * 256
+  -- as low as the graph leaves a range
+  let start := (touched.map fun s => (s.2 + 63) / 64 * 64).foldl (init := base + L.stack) fun m a => if base ≤ a && a < m && clear a size then a else m
+  let start := if clear base size then base else start
+  -- Machine code reaches the frame below `r10` in one instruction and everything else by a look at the regions. Where the code's words lie above the program's
+  -- first frames, those frames are out of reach: fewer words at the bottom of the stack, where there is room for them, and both are in the frame.
+  let low := if start = base then none else [(pairs, 128), (min pairs 64, 128), (min pairs 64, 64)].find? fun q => clear base (16 * q.1 + 8 * q.2)
+  let reach (top : Nat) : Nat := G.nodes.foldl (fun n t => n + t.within (top - 32768) top) 0
+  match low with
+  | some (p, w) =>
+    if start + size ≤ base + L.stack && reach (max (base + 32768) (start + size)) ≥ reach (base + 32768) then return code start pairs 256
+    let l := code base p w
+    if l.code.why.isEmpty || start + size > base + L.stack then return l
+    let h := code start pairs 256
+    return if l.code.why.size ≤ h.code.why.size then l else h
+  | none => if start + size > base + L.stack then throw "no room on the stack" else return code start pairs 256
 
 end Trjitt.Decompile.Kind

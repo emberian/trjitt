@@ -350,7 +350,8 @@ typedef struct {
     const TrjittExtRegion *regions;     /* the host's, while the code sees others */
     uint64_t n_regions, stack_wlen, heap_wlen, input_wlen;
 } TrjittKindRun;
-static _Thread_local TrjittKindRun *trjitt_kind_now;
+/* Read at every system call of the code: one word that the thread reaches without a call into the loader (as the allocator of the Lean runtime keeps its own). */
+static _Thread_local TrjittKindRun *trjitt_kind_now __attribute__((tls_model("initial-exec")));
 
 /* The context as the code sees it: checked stores to the stack and the heap end at `reach`, and what is lent calls back. `same`: the host has not touched
  * its table since the last time. 0: it is another one now. */
@@ -441,9 +442,31 @@ static int64_t kind_metered(TrjittNativeCtx *c, TrjittKindRun *run, int invokes)
     return rc;
 }
 
+/* A system call of code that keeps a journal: there is no copy to make and no table to change. What `trjitt_kind_syscall` does below, for that case alone. */
+static int64_t kind_call_journaled(TrjittNativeCtx *c, TrjittKindRun *run) {
+    const uint64_t stack_wlen = c->stack_wlen, heap_wlen = c->heap_wlen;
+    c->stack_wlen = run->stack_wlen; c->heap_wlen = run->heap_wlen;
+    const uint64_t effect = trjitt_kind_call_effect(c->syscall_id);
+    if (!(effect & KIND_KNOWN)) run->stack.reach = run->heap.reach = UINT64_MAX;
+    else for (uint64_t e = effect >> 4; e & 7ULL; e >>= 12) {
+        const uint64_t len = (e >> 4) & 255ULL, a = c->regs[e & 7ULL], n = e & 8ULL ? c->regs[len] : len;
+        if (a >> 32 == 2ULL) kind_dirty(&run->stack, c->stack_wlen, a, n);
+        else if (a >> 32 == 3ULL) kind_dirty(&run->heap, c->heap_wlen, a, n);
+    }
+    if (!run->told) run->told = !(effect & KIND_QUIET);
+    const int64_t rc = kind_metered(c, run, 0);
+    run->stack_wlen = c->stack_wlen; run->heap_wlen = c->heap_wlen;
+    if (run->stack.reach < c->stack_wlen) c->stack_wlen = run->stack.reach;
+    if (run->heap.reach < c->heap_wlen) c->heap_wlen = run->heap.reach;
+    /* unchanged for the host, but not for the code */
+    if ((c->stack_wlen != stack_wlen || c->heap_wlen != heap_wlen) && c->fault_kind == TRJITT_HOST_REGIONS_UNCHANGED) c->fault_kind = TRJITT_FAULT_NONE;
+    return rc;
+}
+
 static int64_t trjitt_kind_syscall(TrjittNativeCtx *c) {
     TrjittKindRun *run = trjitt_kind_now;           /* a call may run other kinds on this thread */
     if (run->open) return c->fault_kind != TRJITT_FAULT_NONE ? run->host(c) : kind_metered(c, run, (trjitt_kind_call_effect(c->syscall_id) & KIND_INVOKES) != 0U);
+    if (!run->before && c->fault_kind == TRJITT_FAULT_NONE) return kind_call_journaled(c, run);
     KindBefore *b = run->before;
     int64_t rc = 0;
     const TrjittExtRegion *const table = c->ext_regions_ptr;

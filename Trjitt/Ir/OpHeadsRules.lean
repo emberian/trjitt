@@ -287,34 +287,6 @@ theorem matchRot32Imm_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {li
   peel
   all_goals first | line_rule
 
-theorem matchSatSub64_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} {flow : ExactFlow} {pc : Nat}
-    {r : CertifiedSpanRule p1 fl m live pc} (h : matchSatSub64 p1 fl m live flow pc = some r) :
-    RuleFlow p1 fl flow pc r.op2 r.span r.clrInteriorLeaders := by
-  unfold matchSatSub64 at h
-  peel
-  all_goals first | line_diamond | if_else | (split_ands; subst_vars; first | skip1 | skip0 | line_diamond | if_else)
-
-theorem matchUMin64_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} {flow : ExactFlow} {pc : Nat}
-    {r : CertifiedSpanRule p1 fl m live pc} (h : matchUMin64 p1 fl m live flow pc = some r) :
-    RuleFlow p1 fl flow pc r.op2 r.span r.clrInteriorLeaders := by
-  unfold matchUMin64 at h
-  peel
-  all_goals first | line_diamond | if_else | (split_ands; subst_vars; first | skip1 | skip0 | line_diamond | if_else)
-
-theorem matchUMax64_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} {flow : ExactFlow} {pc : Nat}
-    {r : CertifiedSpanRule p1 fl m live pc} (h : matchUMax64 p1 fl m live flow pc = some r) :
-    RuleFlow p1 fl flow pc r.op2 r.span r.clrInteriorLeaders := by
-  unfold matchUMax64 at h
-  peel
-  all_goals first | line_diamond | if_else | (split_ands; subst_vars; first | skip1 | skip0 | line_diamond | if_else)
-
-theorem matchCsel64_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} {flow : ExactFlow} {pc : Nat}
-    {r : CertifiedSpanRule p1 fl m live pc} (h : matchCsel64 p1 fl m live flow pc = some r) :
-    RuleFlow p1 fl flow pc r.op2 r.span r.clrInteriorLeaders := by
-  unfold matchCsel64 at h
-  peel
-  all_goals first | line_diamond | if_else | (split_ands; subst_vars; first | skip1 | skip0 | line_diamond | if_else)
-
 theorem matchZextShift64_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} (flow : ExactFlow) {pc : Nat}
     {r : CertifiedSpanRule p1 fl m live pc} (h : matchZextShift64 p1 fl m live pc = some r) :
     RuleFlow p1 fl flow pc r.op2 r.span r.clrInteriorLeaders := by
@@ -349,27 +321,6 @@ theorem matchLeaImm64_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {li
   unfold matchLeaImm64 at h
   peel
   all_goals first | line_rule
-
-theorem matchBoolCset64_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} {flow : ExactFlow} {pc : Nat}
-    {r : CertifiedSpanRule p1 fl m live pc} (h : matchBoolCset64 p1 fl m live flow pc = some r) :
-    RuleFlow p1 fl flow pc r.op2 r.span r.clrInteriorLeaders := by
-  unfold matchBoolCset64 at h
-  peel
-  all_goals first | line_diamond | if_else | (split_ands; subst_vars; first | skip1 | skip0 | line_diamond | if_else)
-
-theorem matchU128Add_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} {flow : ExactFlow} {pc : Nat}
-    {r : CertifiedSpanRule p1 fl m live pc} (h : matchU128Add p1 fl m live flow pc = some r) :
-    RuleFlow p1 fl flow pc r.op2 r.span r.clrInteriorLeaders := by
-  unfold matchU128Add at h
-  peel
-  all_goals first | line_diamond | if_else | (split_ands; subst_vars; first | skip1 | skip0 | line_diamond | if_else)
-
-theorem matchU128Sub_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} {flow : ExactFlow} {pc : Nat}
-    {r : CertifiedSpanRule p1 fl m live pc} (h : matchU128Sub p1 fl m live flow pc = some r) :
-    RuleFlow p1 fl flow pc r.op2 r.span r.clrInteriorLeaders := by
-  unfold matchU128Sub at h
-  peel
-  all_goals first | line_diamond | if_else | (split_ands; subst_vars; first | skip1 | skip0 | line_diamond | if_else)
 
 theorem matchConstUdiv64_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} (flow : ExactFlow) {pc : Nat}
     {r : CertifiedSpanRule p1 fl m live pc} (h : matchConstUdiv64 p1 fl m live pc = some r) :
@@ -431,29 +382,23 @@ macro "dispatch_flow" : tactic => `(tactic|
     | (guard_lhs_head Trjitt.Ir.matchWinStorePair64; exact matchWinStorePair64_flow flow h)
     | (guard_lhs_head Trjitt.Ir.matchRot64Imm; exact matchRot64Imm_flow flow h)
     | (guard_lhs_head Trjitt.Ir.matchRot32Imm; exact matchRot32Imm_flow flow h)
-    | (guard_lhs_head Trjitt.Ir.matchSatSub64; exact matchSatSub64_flow h)
-    | (guard_lhs_head Trjitt.Ir.matchUMin64; exact matchUMin64_flow h)
-    | (guard_lhs_head Trjitt.Ir.matchUMax64; exact matchUMax64_flow h)
-    | (guard_lhs_head Trjitt.Ir.matchCsel64; exact matchCsel64_flow h)
     | (guard_lhs_head Trjitt.Ir.matchZextShift64; exact matchZextShift64_flow flow h)
     | (guard_lhs_head Trjitt.Ir.matchSextShift64; exact matchSextShift64_flow flow h)
     | (guard_lhs_head Trjitt.Ir.matchUbfx64; exact matchUbfx64_flow flow h)
     | (guard_lhs_head Trjitt.Ir.matchShiftAdd64; exact matchShiftAdd64_flow flow h)
     | (guard_lhs_head Trjitt.Ir.matchLeaImm64; exact matchLeaImm64_flow flow h)
-    | (guard_lhs_head Trjitt.Ir.matchBoolCset64; exact matchBoolCset64_flow h)
-    | (guard_lhs_head Trjitt.Ir.matchU128Add; exact matchU128Add_flow h)
-    | (guard_lhs_head Trjitt.Ir.matchU128Sub; exact matchU128Sub_flow h)
     | (guard_lhs_head Trjitt.Ir.matchConstUdiv64; exact matchConstUdiv64_flow flow h)
     | (guard_lhs_head Trjitt.Ir.matchConstUdiv32; exact matchConstUdiv32_flow flow h)
     | (guard_lhs_head Trjitt.Ir.matchFusedCmpBranch; exact matchFusedCmpBranch_flow flow h)
     | (guard_lhs_head Trjitt.Ir.matchPubkeyEqBranch; exact matchPubkeyEqBranch_flow flow h)
     | (guard_lhs_head Trjitt.Ir.orElseCert
        have h' := orElseCert_eq_some h; clear h; rcases h' with h | h)
-    | whnf_lhs))
+    | whnf_lhs
+    | (split at h)))
 
 theorem scanCandidate_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} {flow : ExactFlow} {pc : Nat}
     {win : WinExpect × WinExpect} {hw : win = winSpecAt p1 pc} {r : CertifiedSpanRule p1 fl m live pc}
-    (h : scanCandidate p1 fl m live flow pc win hw = some r) : RuleFlow p1 fl flow pc r.op2 r.span r.clrInteriorLeaders := by
+    (h : scanCandidate p1 fl m live pc win hw = some r) : RuleFlow p1 fl flow pc r.op2 r.span r.clrInteriorLeaders := by
   unfold scanCandidate at h
   split at h
   all_goals dispatch_flow
@@ -466,31 +411,14 @@ theorem scanMacroAt_flow {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live
       diamondInteriorSafe p1 flow pc r.span d = true := by
   unfold scanMacroAt at h
   obtain ⟨r0, hr0, h⟩ := Option.bind_eq_some_iff.mp h
-  obtain ⟨hc, d, hs, hd⟩ := scanCandidate_flow hr0
-  have plain : (if diamondInteriorSafe p1 flow pc r0.span 0 then some r0 else none) = some r → isDiamond r0.op2 = false →
-      Clears p1 fl pc r.span r.clrInteriorLeaders ∧ ∃ d, SpanFlow p1 pc r.op2 r.span d ∧
-        diamondInteriorSafe p1 flow pc r.span d = true := fun h hn => by
-    split at h
-    · rename_i hsafe
-      injection h with h; subst h
-      rcases hd with hd | ⟨rfl, -⟩
-      · exact ⟨hc, d, hs, hd⟩
-      · exact ⟨hc, 0, hs, hsafe⟩
-    · cases h
-  have own : some r0 = some r → isDiamond r0.op2 = true →
-      Clears p1 fl pc r.span r.clrInteriorLeaders ∧ ∃ d, SpanFlow p1 pc r.op2 r.span d ∧
-        diamondInteriorSafe p1 flow pc r.span d = true := fun h hn => by
+  obtain ⟨hc, d, hs, hd⟩ := scanCandidate_flow (flow := flow) hr0
+  split at h
+  · rename_i hsafe
     injection h with h; subst h
-    rcases hd with hd | ⟨-, hd⟩
+    rcases hd with hd | ⟨rfl, -⟩
     · exact ⟨hc, d, hs, hd⟩
-    · rw [hn] at hd; cases hd
-  cases ho : r0.op2 with
-  | macroOp k =>
-    simp only [ho] at h
-    cases k <;> first | exact own h (by rw [ho]; rfl) | exact plain h (by rw [ho]; rfl)
-  | _ =>
-    simp only [ho] at h
-    exact plain h (by rw [ho]; rfl)
+    · exact ⟨hc, 0, hs, hsafe⟩
+  · cases h
 
 #trjitt_verify_axioms scanMacroAt_flow
 

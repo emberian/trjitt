@@ -15,7 +15,7 @@ import Trjitt.Backend.BitVecBridges
 /-!
 # Verified Single-Pass Macro & Branch Fusion Rules (`Trjitt.Ir.MacroRules`)
 
-Implements all **19 `MacroKind`s + `.fusedCmpBranch`** (20 rules, all multi-form variants) using
+Implements the **12 `MacroKind`s of fixed cost + `.fusedCmpBranch`** (13 rules, all multi-form variants) using
 McBride–McKinna certified views (`guardP`, `orElseCert`, `CertifiedSpanRule`) and the universal
 symbolic-execution & span-simulation combinators from `Trjitt.Ir.SymbolicMacroRule`:
 
@@ -1128,808 +1128,7 @@ def matchConstUdiv32 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
 
 end StraightLineRules
 
-/-! ## 3. Diamond & 2-Output Macro Rules (7 `MacroKind`s) -/
-
-section DiamondRules
-
-/-- Rule 4: `u128Add` (4-slot Form 1 & Form 2 128-bit unsigned addition). -/
-def matchU128Add (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
-    (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
-    Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
-  let ⟨op0, loDst, loSrc, ⟨h0⟩⟩ ← viewAlu64Reg (p1.getSlot pc)
-  let ⟨hAdd0⟩ ← guardP (op0 = .add)
-  let m1 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 3 = true)
-    let ⟨c1, jLo, jSrc, off1, ⟨h1⟩⟩ ← viewJcc64Reg (p1.getSlot (pc + 1))
-    let ⟨op2, hiDst, imm2, ⟨h2⟩⟩ ← viewAlu64Imm (p1.getSlot (pc + 2))
-    let ⟨op3, hiDst2, hiSrc, ⟨h3⟩⟩ ← viewAlu64Reg (p1.getSlot (pc + 3))
-    let ⟨hOps⟩ ← guardP (c1 = .ge ∧ off1 = 1 ∧ op2 = .add ∧ imm2 = 1 ∧ op3 = .add)
-    let ⟨hOk⟩ ← guardP (loDst.toNat < 10 ∧ hiDst.toNat < 10 ∧ loSrc.toNat < 11 ∧ hiSrc.toNat < 11 ∧
-      loDst = jLo ∧ loSrc = jSrc ∧ hiDst = hiDst2 ∧
-      loDst ≠ hiDst ∧ loDst ≠ loSrc ∧ loDst ≠ hiSrc ∧ hiDst ≠ hiSrc)
-    some <| mkCertPure2Out (.macroOp .u128Add 4 3 4 loDst hiDst loSrc hiSrc 0 0) 4 loDst hiDst
-      (fun rf => if rf loDst + rf loSrc ≥ rf loSrc then 3 else 4)
-      (fun rf k => if (decide (rf loDst + rf loSrc ≥ rf loSrc) && (k == 2)) = true then pc + 3 else pc + k)
-      (fun rf => rf loDst + rf loSrc)
-      (fun rf => rf hiDst + rf hiSrc + (if rf loDst + rf loSrc ≥ rf loSrc then 0 else 1))
-      (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
-      hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
-      (winSpecAt_diamond (fun j hj => by
-        match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
-      (fun {_ _ _} _ hPc htails => by
-        have ht1 : _ = IrOpView.jcc64Reg c1 jLo jSrc off1 := (htails 1 (by omega) (by omega)).trans h1
-        simp only [stepOpView, stepMacroOp, show decodeMacroCu 3 = 3 from rfl,
-          show decodeMacroCu 4 = 4 from rfl, hPc, ht1, Bool.true_and]; rfl)
-      (fun rf => by
-        rcases hAdd0 with rfl
-        rcases hOps with ⟨rfl, rfl, rfl, rfl, rfl⟩
-        rcases hOk with ⟨hLo, hHi, _, _, rfl, rfl, rfl, hLoHi, hLoS, hLoHS, hHiHS⟩
-        by_cases hnc : rf loDst + rf loSrc ≥ rf loSrc
-        · simp only [hnc, ↓reduceIte, decide_true, Bool.true_and]
-          refine ⟨_, symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hLo (Or.inl rfl) <|
-            symJcc64Reg (nextPc := pc + 3) (by omega) h1 (by
-                simp only [evalJcc64, rfSet_self, rfSet_ne _ _ hLoS.symm, hnc, decide_true, ↓reduceIte]
-                exact jumpTargetPc_add pc 1 3 _ (by decide))
-              (fun _ => rfl) <|
-            symAlu64Reg (by omega) h3 rfl (fun h => by omega) hHi (Or.inr rfl) <|
-            by simpa [Nat.add_assoc] using symDone,
-            by simp [rfSet, beq_false_of_ne hLoHi],
-            by simp [rfSet, beq_false_of_ne hLoHi.symm, beq_false_of_ne hLoHS.symm]⟩
-        · simp only [hnc, ↓reduceIte, decide_false, Bool.false_and, Bool.false_eq_true]
-          refine ⟨_, symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hLo (Or.inl rfl) <|
-            symJcc64Reg (nextPc := pc + 2) (by omega) h1 (by simp [evalJcc64, rfSet, beq_false_of_ne hLoS.symm, hnc])
-              (fun _ => by omega) <|
-            symAlu64Imm (by omega) h2 rfl (fun _ => by omega) hHi (Or.inr rfl) <|
-            symAlu64Reg (by omega) h3 rfl (fun h => by omega) hHi (Or.inr rfl) <|
-            by simpa [Nat.add_assoc] using symDone,
-            by simp [rfSet, beq_false_of_ne hLoHi],
-            by simp only [rfSet_self, rfSet_ne _ _ hLoHi.symm, rfSet_ne _ _ hLoHS.symm, rfSet_ne _ _ hHiHS.symm,
-                 sext_one, u64_add_1_comm]⟩)
-  orElseCert m1 fun _ => do
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
-    let ⟨op1, hiDst, hiSrc, ⟨h1⟩⟩ ← viewAlu64Reg (p1.getSlot (pc + 1))
-    let ⟨c2, jLo, jSrc, off2, ⟨h2⟩⟩ ← viewJcc64Reg (p1.getSlot (pc + 2))
-    let ⟨op3, hiDst2, imm3, ⟨h3⟩⟩ ← viewAlu64Imm (p1.getSlot (pc + 3))
-    let ⟨hOps⟩ ← guardP (op1 = .add ∧ c2 = .ge ∧ off2 = 1 ∧ op3 = .add ∧ imm3 = 1)
-    let ⟨hOk⟩ ← guardP (loDst.toNat < 10 ∧ hiDst.toNat < 10 ∧ loSrc.toNat < 11 ∧ hiSrc.toNat < 11 ∧
-      loDst = jLo ∧ loSrc = jSrc ∧ hiDst = hiDst2 ∧
-      loDst ≠ hiDst ∧ loDst ≠ loSrc ∧ loDst ≠ hiSrc ∧ hiDst ≠ loSrc)
-    some <| mkCertPure2Out (.macroOp .u128Add 4 3 4 loDst hiDst loSrc hiSrc 0 0) 4 loDst hiDst
-      (fun rf => if rf loDst + rf loSrc ≥ rf loSrc then 3 else 4)
-      (fun _ k => pc + k)
-      (fun rf => rf loDst + rf loSrc)
-      (fun rf => rf hiDst + rf hiSrc + (if rf loDst + rf loSrc ≥ rf loSrc then 0 else 1))
-      (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
-      hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
-      (winSpecAt_diamond (fun j hj => by
-        match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
-      (fun {_ _ _} _ hPc htails => by
-        have ht1 : _ = IrOpView.alu64Reg op1 hiDst hiSrc := (htails 1 (by omega) (by omega)).trans h1
-        simp only [stepOpView, stepMacroOp, show decodeMacroCu 3 = 3 from rfl,
-          show decodeMacroCu 4 = 4 from rfl, hPc, ht1, Bool.false_and, Bool.false_eq_true, ↓reduceIte]; rfl)
-      (fun rf => by
-        rcases hAdd0 with rfl
-        rcases hOps with ⟨rfl, rfl, rfl, rfl, rfl⟩
-        rcases hOk with ⟨hLo, hHi, _, _, rfl, rfl, rfl, hLoHi, hLoS, hLoHS, hHiLS⟩
-        by_cases hnc : rf loDst + rf loSrc ≥ rf loSrc
-        · simp only [hnc, ↓reduceIte]
-          refine ⟨_, symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hLo (Or.inl rfl) <|
-            symAlu64Reg (by omega) h1 rfl (fun _ => by omega) hHi (Or.inr rfl) <|
-            symJcc64Reg (nextPc := pc + 4) (by omega) h2 (by
-                simp only [evalJcc64, rfSet_ne _ _ hLoHi, rfSet_self, rfSet_ne _ _ hLoS.symm,
-                  rfSet_ne _ _ hHiLS.symm, hnc, decide_true, ↓reduceIte]
-                exact jumpTargetPc_add pc 2 4 _ (by decide)) (fun h => by omega) <|
-            symDone,
-            by simp [rfSet, beq_false_of_ne hLoHi],
-            by simp [rfSet, beq_false_of_ne hLoHi.symm, beq_false_of_ne hLoHS.symm]⟩
-        · simp only [hnc, ↓reduceIte]
-          refine ⟨_, symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hLo (Or.inl rfl) <|
-            symAlu64Reg (by omega) h1 rfl (fun _ => by omega) hHi (Or.inr rfl) <|
-            symJcc64Reg (nextPc := pc + 3) (by omega) h2 (by simp [evalJcc64, rfSet, beq_false_of_ne hLoHi, beq_false_of_ne hLoS.symm,
-              beq_false_of_ne hHiLS.symm, hnc]) (fun _ => by omega) <|
-            symAlu64Imm (by omega) h3 rfl (fun h => by omega) hHi (Or.inr rfl) <|
-            by simpa [Nat.add_assoc] using symDone,
-            by simp [rfSet, beq_false_of_ne hLoHi],
-            by simp only [rfSet_self, rfSet_ne _ _ hLoHi.symm, rfSet_ne _ _ hLoHS.symm, sext_one]⟩)
-
-/-- Rule 5: `u128Sub` (4-slot Form 4 `isForm1=true` & Form 3 `isForm1=false` 128-bit unsigned subtraction). -/
-def matchU128Sub (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
-    (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
-    Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
-  let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 3 = true)
-    match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1), h3 : p1.getSlot (pc + 3) with
-    | .alu64Reg .sub hiDst hiSrc, .jcc64Reg .ge loDst loSrc 1, .alu64Reg .sub loDst2 loSrc2 =>
-      let ⟨h2⟩ ← viewDec1 p1.version (p1.getSlot (pc + 2)) hiDst
-      let ⟨hOk⟩ ← guardP (loDst.toNat < 10 ∧ hiDst.toNat < 10 ∧ loSrc.toNat < 11 ∧ hiSrc.toNat < 11 ∧
-        loDst = loDst2 ∧ loSrc = loSrc2 ∧ loDst ≠ hiDst ∧ hiDst ≠ loSrc)
-      some <| mkCertPure2Out (.macroOp .u128Sub 4 3 4 loDst hiDst loSrc hiSrc 0 0) 4 loDst hiDst
-        (fun rf => if decide (rf loDst ≥ rf loSrc) then 3 else 4)
-        (fun rf k => match decide (rf loDst ≥ rf loSrc) with
-          | true => if k == 2 then pc + 3 else pc + k | false => pc + k)
-        (fun rf => rf loDst - rf loSrc)
-        (fun rf => rf hiDst - rf hiSrc - (if decide (rf loDst ≥ rf loSrc) then 0 else 1))
-        (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
-        hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by
-          match j with
-          | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl
-          | 2 => rcases h2 with h | ⟨_, h⟩ <;> rw [h] <;> rfl
-          | 3 => rw [h3]; rfl | _ + 4 => omega))
-        (fun {_ _ s2} _ hPc htails => by
-          have ht1 : _ = IrOpView.jcc64Reg .ge loDst loSrc 1 := (htails 1 (by omega) (by omega)).trans h1
-          simp only [stepOpView, stepMacroOp, show decodeMacroCu 3 = 3 from rfl,
-            show decodeMacroCu 4 = 4 from rfl, hPc, ht1]
-          cases decide (s2.vm.getReg loDst ≥ s2.vm.getReg loSrc) <;>
-            simp only [Bool.false_eq_true, ↓reduceIte] <;> rfl)
-        (fun rf => by
-          rcases hOk with ⟨hLo, hHi, _, _, rfl, rfl, hLoHi, hHiLS⟩
-          by_cases hnb : rf loDst ≥ rf loSrc
-          · simp only [hnb, decide_true, ↓reduceIte]
-            refine ⟨_, symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hHi (Or.inr rfl) <|
-              symJcc64Reg (nextPc := pc + 3) (by omega) h1 (by
-                  simp only [evalJcc64, rfSet_ne _ _ hLoHi, rfSet_ne _ _ hHiLS.symm, hnb, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_add pc 1 3 _ (by decide)) (fun _ => rfl) <|
-              symAlu64Reg (by omega) h3 rfl (fun h => by omega) hLo (Or.inl rfl) <|
-              by simpa [Nat.add_assoc] using symDone,
-              by simp [rfSet, beq_false_of_ne hLoHi, beq_false_of_ne hHiLS.symm],
-              by simp [rfSet, beq_false_of_ne hLoHi.symm]⟩
-          · simp only [hnb, decide_false, Bool.false_eq_true, ↓reduceIte]
-            refine ⟨_, symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hHi (Or.inr rfl) <|
-              symJcc64Reg (nextPc := pc + 2) (by omega) h1 (by simp [evalJcc64, rfSet, beq_false_of_ne hLoHi, beq_false_of_ne hHiLS.symm, hnb])
-                (fun _ => by omega) <|
-              symDec1 (by omega) h2 (fun _ => by omega) hHi (Or.inr rfl) <|
-              symAlu64Reg (by omega) h3 rfl (fun h => by omega) hLo (Or.inl rfl) <|
-              by simpa [Nat.add_assoc] using symDone,
-              by simp [rfSet, beq_false_of_ne hLoHi, beq_false_of_ne hHiLS.symm],
-              by simp [rfSet, beq_false_of_ne hLoHi.symm]⟩)
-    | _, _, _ => none
-  orElseCert m4 fun _ => do
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 2 = true)
-    match h0 : p1.getSlot pc, h2 : p1.getSlot (pc + 2), h3 : p1.getSlot (pc + 3) with
-    | .jcc64Reg .ge loDst loSrc 1, .alu64Reg .sub loDst2 loSrc2, .alu64Reg .sub hiDst hiSrc =>
-      let ⟨h1⟩ ← viewDec1 p1.version (p1.getSlot (pc + 1)) hiDst
-      let ⟨hOk⟩ ← guardP (loDst.toNat < 10 ∧ hiDst.toNat < 10 ∧ loSrc.toNat < 11 ∧ hiSrc.toNat < 11 ∧
-        loDst = loDst2 ∧ loSrc = loSrc2 ∧ loDst ≠ hiDst ∧ loDst ≠ hiSrc ∧ hiDst ≠ loSrc ∧ hiDst ≠ hiSrc)
-      some <| mkCertPure2Out (.macroOp .u128Sub 4 3 4 loDst hiDst loSrc hiSrc 0 0) 4 loDst hiDst
-        (fun rf => if decide (rf loDst ≥ rf loSrc) then 3 else 4)
-        (fun rf k => match decide (rf loDst ≥ rf loSrc) with
-          | true => if k == 1 then pc + 2 else if k == 2 then pc + 3 else pc + k
-          | false => pc + k)
-        (fun rf => rf loDst - rf loSrc)
-        (fun rf => rf hiDst - rf hiSrc - (if decide (rf loDst ≥ rf loSrc) then 0 else 1))
-        (by omega) hEnd (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl)
-        hOk.1 hOk.2.1 hOk.2.2.2.2.2.2.1 (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by
-          match j with
-          | 0 => rw [Nat.add_zero, h0]; rfl
-          | 1 => rcases h1 with h | ⟨_, h⟩ <;> rw [h] <;> rfl
-          | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
-        (fun {_ _ s2} _ hPc htails => by
-          have ht1 := htails 1 (by omega) (by omega)
-          rcases h1 with h1' | ⟨_, h1'⟩ <;>
-          · simp only [stepOpView, stepMacroOp, show decodeMacroCu 3 = 3 from rfl,
-              show decodeMacroCu 4 = 4 from rfl, hPc, ht1, h1']
-            cases decide (s2.vm.getReg loDst ≥ s2.vm.getReg loSrc) <;>
-              simp only [Bool.false_eq_true, ↓reduceIte] <;> rfl)
-        (fun rf => by
-          rcases hOk with ⟨hLo, hHi, _, _, rfl, rfl, hLoHi, hLoHS, hHiLS, hHiHS⟩
-          by_cases hnb : rf loDst ≥ rf loSrc
-          · simp only [hnb, decide_true, ↓reduceIte]
-            refine ⟨_, symJcc64Reg (nextPc := pc + 2) (by omega) h0 (by
-                  simp only [evalJcc64, hnb, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 2 _ (by decide))
-                (fun _ => rfl) <|
-              symAlu64Reg (by omega) h2 rfl (fun _ => rfl) hLo (Or.inl rfl) <|
-              symAlu64Reg (by omega) h3 rfl (fun h => by omega) hHi (Or.inr rfl) <|
-              by simpa [Nat.add_assoc] using symDone,
-              by simp [rfSet, beq_false_of_ne hLoHi],
-              by simp [rfSet, beq_false_of_ne hLoHi.symm, beq_false_of_ne hLoHS.symm]⟩
-          · simp only [hnb, decide_false, Bool.false_eq_true, ↓reduceIte]
-            refine ⟨_, symJcc64Reg (nextPc := pc + 1) (by omega) h0 (by simp [evalJcc64, hnb]) (fun _ => rfl) <|
-              symDec1 (by omega) h1 (fun _ => by omega) hHi (Or.inr rfl) <|
-              symAlu64Reg (by omega) h2 rfl (fun _ => by omega) hLo (Or.inl rfl) <|
-              symAlu64Reg (by omega) h3 rfl (fun h => by omega) hHi (Or.inr rfl) <|
-              by simpa [Nat.add_assoc] using symDone,
-              by simp [rfSet, beq_false_of_ne hLoHi, beq_false_of_ne hHiLS.symm],
-              by simp [rfSet, beq_false_of_ne hLoHi.symm, beq_false_of_ne hLoHS.symm, beq_false_of_ne hHiHS.symm,
-                   u64_sub_1_comm]⟩)
-    | _, _, _ => none
-
-/-- Rule 6: `satSub64` (4-slot Forms 1, 2, 3 saturating subtraction). -/
-def matchSatSub64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
-    (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
-    Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
-  let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
-  let m1 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    match h0 : p1.getSlot pc, h2 : p1.getSlot (pc + 2), h3 : p1.getSlot (pc + 3) with
-    | .jcc64Reg .ge a b 2, .ja 1, .alu64Reg .sub a2 b2 =>
-      let ⟨h1⟩ ← viewMovZero (p1.getSlot (pc + 1)) a
-      let ⟨hOk⟩ ← guardP (a.toNat < 10 ∧ b.toNat < 11 ∧ a = a2 ∧ b = b2)
-      some <| mkCertPureDiamond (.macroOp .satSub64 4 2 3 a a b 0 0 0) 4 a
-        (fun rf => if rf a ≥ rf b then 2 else 3)
-        (fun rf k => if rf a ≥ rf b then pc + 3 else pc + k)
-        (fun rf => evalSatSub64 (rf a) (rf b)) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by
-          match j with
-          | 0 => rw [Nat.add_zero, h0]; rfl
-          | 1 => rcases h1 with h | h <;> rw [h] <;> rfl
-          | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          simp only [stepOpView, stepMacroOp, show decodeMacroCu 2 = 2 from rfl,
-            show decodeMacroCu 3 = 3 from rfl, spanU8_4, nat_beq_4_4, nat_beq_2_2,
-            Bool.true_and, decide_eq_true_eq, hPc]; rfl)
-        (fun rf => by
-          rcases hOk with ⟨hA, _, rfl, rfl⟩
-          by_cases hge : rf a ≥ rf b
-          · simp only [hge, ↓reduceIte, evalSatSub64]
-            refine ⟨_, symJcc64Reg (by omega) h0 (by
-                  simp only [evalJcc64, hge, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 3 _ (by decide))
-                (fun _ => rfl) <|
-              symAlu64Reg (by omega) h3 rfl (fun h => by omega) hA rfl <|
-              by simpa [Nat.add_assoc] using symDone, by simp [rfSet]⟩
-          · simp only [hge, ↓reduceIte, evalSatSub64]
-            refine ⟨_, symJcc64Reg (by omega) h0 (by simp [evalJcc64, hge]) (fun _ => rfl) <|
-              symMovBool (b := false) (by omega) h1 (fun _ => by omega) hA rfl <|
-              symJa (by omega) h2 (jumpTargetPc_add pc 2 4 _ (by decide)) (fun h => by omega) <|
-              symDone, by simp [rfSet]⟩)
-    | _, _, _ => none
-  orElseCert m1 fun _ =>
-  let m2 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    match h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2), h3 : p1.getSlot (pc + 3) with
-    | .jcc64Reg .lt a b 2, .alu64Reg .mov dst a2, .alu64Reg .sub dst2 b2 =>
-      let ⟨h0⟩ ← viewMovZero (p1.getSlot pc) dst
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ a.toNat < 11 ∧ b.toNat < 11 ∧
-        a = a2 ∧ dst = dst2 ∧ b = b2 ∧ dst ≠ a ∧ dst ≠ b)
-      some <| mkCertPureDiamond (.macroOp .satSub64 4 4 2 dst a b 0 0 0) 4 dst
-        (fun rf => if rf a ≥ rf b then 4 else 2) (fun _ k => pc + k)
-        (fun rf => evalSatSub64 (rf a) (rf b)) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by
-          match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          simp only [stepOpView, stepMacroOp, show decodeMacroCu 4 = 4 from rfl,
-            show decodeMacroCu 2 = 2 from rfl, spanU8_4, nat_beq_4_4, nat_beq_4_2,
-            Bool.true_and, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hPc]; rfl)
-        (fun rf => by
-          rcases hOk with ⟨hDst, _, _, rfl, rfl, rfl, hDA, hDB⟩
-          have hltIff : (rf a < rf b) ↔ ¬ (rf a ≥ rf b) := by
-            simp only [ge_iff_le, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le]; omega
-          by_cases hge : rf a ≥ rf b
-          · have hnlt : ¬ (rf a < rf b) := fun h => hltIff.mp h hge
-            simp only [hge, ↓reduceIte, evalSatSub64]
-            refine ⟨_, symMovBool (b := false) (by omega) h0 (fun _ => rfl) hDst rfl <|
-              symJcc64Reg (by omega) h1 (by simp [evalJcc64, rfSet, beq_false_of_ne hDA.symm, beq_false_of_ne hDB.symm, hnlt])
-                (fun _ => by omega) <|
-              symAlu64Reg (by omega) h2 rfl (fun _ => by omega) hDst rfl <|
-              symAlu64Reg (by omega) h3 rfl (fun h => by omega) hDst rfl <|
-              by simpa [Nat.add_assoc] using symDone,
-              by simp [rfSet, beq_false_of_ne hDA.symm, beq_false_of_ne hDB.symm]⟩
-          · have hlt : rf a < rf b := hltIff.mpr hge
-            simp only [hge, ↓reduceIte, evalSatSub64]
-            refine ⟨_, symMovBool (b := false) (by omega) h0 (fun _ => rfl) hDst rfl <|
-              symJcc64Reg (by omega) h1 (by
-                  simp only [evalJcc64, rfSet_ne _ _ hDA.symm, rfSet_ne _ _ hDB.symm, hlt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_add pc 1 4 _ (by decide)) (fun h => by omega) <|
-              symDone, by simp [rfSet]⟩)
-    | _, _, _ => none
-  orElseCert m2 fun _ => do
-    match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2) with
-    | .alu64Reg .mov dst a, .alu64Reg .sub dst2 b, .jcc64Reg .ge a2 b2 1 =>
-      let ⟨h3⟩ ← viewMovZero (p1.getSlot (pc + 3)) dst
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ a.toNat < 11 ∧ b.toNat < 11 ∧
-        dst = dst2 ∧ a = a2 ∧ b = b2 ∧ dst ≠ a ∧ dst ≠ b)
-      some <| mkCertPureDiamond (.macroOp .satSub64 4 3 4 dst a b 0 0 0) 4 dst
-        (fun rf => if rf a ≥ rf b then 3 else 4) (fun _ k => pc + k)
-        (fun rf => evalSatSub64 (rf a) (rf b)) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by
-          match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rcases h3 with h | h <;> rw [h] <;> rfl | _ + 4 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          simp only [stepOpView, stepMacroOp, show decodeMacroCu 3 = 3 from rfl,
-            show decodeMacroCu 4 = 4 from rfl, spanU8_4, nat_beq_4_4, nat_beq_3_2,
-            Bool.true_and, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hPc]; rfl)
-        (fun rf => by
-          rcases hOk with ⟨hDst, _, _, rfl, rfl, rfl, hDA, hDB⟩
-          by_cases hge : rf a ≥ rf b
-          · simp only [hge, ↓reduceIte, evalSatSub64]
-            refine ⟨_, symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hDst rfl <|
-              symAlu64Reg (by omega) h1 rfl (fun _ => by omega) hDst rfl <|
-              symJcc64Reg (by omega) h2 (by
-                  simp only [evalJcc64, rfSet_ne _ _ hDA.symm, rfSet_ne _ _ hDB.symm, hge, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_add pc 2 4 _ (by decide)) (fun h => by omega) <|
-              symDone, by simp [rfSet, beq_false_of_ne hDB.symm]⟩
-          · simp only [hge, ↓reduceIte, evalSatSub64]
-            refine ⟨_, symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hDst rfl <|
-              symAlu64Reg (by omega) h1 rfl (fun _ => by omega) hDst rfl <|
-              symJcc64Reg (by omega) h2 (by simp [evalJcc64, rfSet, beq_false_of_ne hDA.symm, beq_false_of_ne hDB.symm, hge])
-                (fun _ => by omega) <|
-              symMovBool (b := false) (by omega) h3 (fun h => by omega) hDst rfl <|
-              by simpa [Nat.add_assoc] using symDone, by simp [rfSet]⟩)
-    | _, _, _ => none
-
-/-- Rule 7: `uMin64` (4-slot diamond, 3-slot branch-over-mov, 2-slot in-place). -/
-def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
-    (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
-    Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
-    match h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2), h3 : p1.getSlot (pc + 3) with
-    | .alu64Reg .mov dst b, .ja 1, .alu64Reg .mov dst2 a =>
-      let ⟨h0⟩ ← viewULtBranch (p1.getSlot pc) a b 2
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ a.toNat < 11 ∧ b.toNat < 11 ∧ dst = dst2)
-      some <| mkCertPureDiamond (.macroOp .uMin64 4 2 3 dst a b 0 0 0) 4 dst
-        (fun rf => if rf a < rf b then 2 else 3)
-        (fun rf k => if rf a < rf b then pc + 3 else pc + k)
-        (fun rf => if rf a < rf b then rf a else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          simp only [stepOpView, stepMacroOp, show decodeMacroCu 2 = 2 from rfl,
-            show decodeMacroCu 3 = 3 from rfl, spanU8_4, nat_beq_4_4, Bool.true_and,
-            decide_eq_true_eq, hPc]; rfl)
-        (fun rf => by
-          rcases hOk with ⟨hDst, _, _, rfl⟩
-          by_cases hlt : rf a < rf b
-          · simp only [hlt, ↓reduceIte]
-            refine ⟨rfSet rf dst (rf a), ?_, by simp [rfSet]⟩
-            rcases h0 with h0' | h0'
-            · exact symJcc64Reg (by omega) h0' (by
-                  simp only [evalJcc64, hlt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 3 _ (by decide)) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h3 rfl (fun h => by omega) hDst rfl <| by simpa [Nat.add_assoc] using symDone
-            · exact symJcc64Reg (by omega) h0' (by
-                  simp only [evalJcc64, hlt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 3 _ (by decide)) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h3 rfl (fun h => by omega) hDst rfl <| by simpa [Nat.add_assoc] using symDone
-          · simp only [hlt, ↓reduceIte]
-            refine ⟨rfSet rf dst (rf b), ?_, by simp [rfSet]⟩
-            rcases h0 with h0' | h0'
-            · exact symJcc64Reg (by omega) h0' (by simp [evalJcc64, hlt]) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h1 rfl (fun _ => by omega) hDst rfl <|
-                symJa (by omega) h2 (jumpTargetPc_add pc 2 4 _ (by decide)) (fun h => by omega) symDone
-            · exact symJcc64Reg (by omega) h0' (by simp [evalJcc64, hlt]) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h1 rfl (fun _ => by omega) hDst rfl <|
-                symJa (by omega) h2 (jumpTargetPc_add pc 2 4 _ (by decide)) (fun h => by omega) symDone)
-    | _, _, _ => none
-  orElseCert m4 fun _ =>
-  let m3 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 3 0 = true)
-    match h0 : p1.getSlot pc, h2 : p1.getSlot (pc + 2) with
-    | .alu64Reg .mov dst a, .alu64Reg .mov dst2 b =>
-      let ⟨h1⟩ ← viewULtBranch (p1.getSlot (pc + 1)) a b 1
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ a.toNat < 11 ∧ b.toNat < 11 ∧ dst = dst2 ∧ dst ≠ b)
-      some <| mkCertPureDiamond (.macroOp .uMin64 3 2 3 dst a b 0 0 0) 3 dst
-        (fun rf => if rf a < rf b then 2 else 3) (fun _ k => pc + k)
-        (fun rf => if rf a < rf b then rf a else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rcases h1 with h | h <;> rw [h] <;> rfl | 2 => rw [h2]; rfl | _ + 3 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          simp only [stepOpView, stepMacroOp, show decodeMacroCu 2 = 2 from rfl,
-            show decodeMacroCu 3 = 3 from rfl, spanU8_3, nat_beq_3_4, Bool.false_and,
-            Bool.false_eq_true, ↓reduceIte, hPc]; rfl)
-        (fun rf => by
-          rcases hOk with ⟨hDst, _, _, rfl, hDB⟩
-          have ha1 : rfSet rf dst (rf a) a = rf a := by by_cases h : a = dst <;> simp [rfSet, h]
-          have hb1 : rfSet rf dst (rf a) b = rf b := rfSet_ne rf (rf a) hDB.symm
-          by_cases hlt : rf a < rf b
-          · simp only [hlt, ↓reduceIte]
-            refine ⟨rfSet rf dst (rf a), symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hDst rfl ?_, by simp [rfSet]⟩
-            rcases h1 with h1' | h1'
-            · exact symJcc64Reg (by omega) h1' (by
-                  simp only [evalJcc64, ha1, hb1, hlt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_add pc 1 3 _ (by decide)) (fun h => by omega) symDone
-            · exact symJcc64Reg (by omega) h1' (by
-                  simp only [evalJcc64, ha1, hb1, hlt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_add pc 1 3 _ (by decide)) (fun h => by omega) symDone
-          · simp only [hlt, ↓reduceIte]
-            refine ⟨rfSet (rfSet rf dst (rf a)) dst (rf b), symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hDst rfl ?_, by simp [rfSet]⟩
-            rcases h1 with h1' | h1'
-            · exact symJcc64Reg (by omega) h1' (by simp [evalJcc64, ha1, hb1, hlt]) (fun _ => by omega) <|
-                symAlu64Reg (v := rf b) (by omega) h2 (by simp [evalAlu64, hb1]) (fun h => by omega) hDst rfl <| by simpa [Nat.add_assoc] using symDone
-            · exact symJcc64Reg (by omega) h1' (by simp [evalJcc64, ha1, hb1, hlt]) (fun _ => by omega) <|
-                symAlu64Reg (v := rf b) (by omega) h2 (by simp [evalAlu64, hb1]) (fun h => by omega) hDst rfl <| by simpa [Nat.add_assoc] using symDone)
-    | _, _ => none
-  orElseCert m3 fun _ => do
-    let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 2 0 = true)
-    match h1 : p1.getSlot (pc + 1) with
-    | .alu64Reg .mov dst b =>
-      let ⟨h0⟩ ← viewULtBranch (p1.getSlot pc) dst b 1
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ b.toNat < 11)
-      some <| mkCertPureDiamond (.macroOp .uMin64 2 1 2 dst dst b 0 0 0) 2 dst
-        (fun rf => if rf dst < rf b then 1 else 2) (fun _ k => pc + k)
-        (fun rf => if rf dst < rf b then rf dst else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | _ + 2 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          simp only [stepOpView, stepMacroOp, show decodeMacroCu 1 = 1 from rfl,
-            show decodeMacroCu 2 = 2 from rfl, spanU8_2, nat_beq_2_4, Bool.false_and,
-            Bool.false_eq_true, ↓reduceIte, hPc]; rfl)
-        (fun rf => by
-          by_cases hlt : rf dst < rf b
-          · simp only [hlt, ↓reduceIte]
-            refine ⟨_, ?_, rfl⟩
-            rcases h0 with h0' | h0'
-            · exact symJcc64Reg (by omega) h0' (by
-                  simp only [evalJcc64, hlt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 2 _ (by decide)) (fun h => by omega) symDone
-            · exact symJcc64Reg (by omega) h0' (by
-                  simp only [evalJcc64, hlt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 2 _ (by decide)) (fun h => by omega) symDone
-          · simp only [hlt, ↓reduceIte]
-            refine ⟨rfSet rf dst (rf b), ?_, by simp [rfSet]⟩
-            rcases h0 with h0' | h0'
-            · exact symJcc64Reg (by omega) h0' (by simp [evalJcc64, hlt]) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h1 rfl (fun h => by omega) hOk.1 rfl <| by simpa [Nat.add_assoc] using symDone
-            · exact symJcc64Reg (by omega) h0' (by simp [evalJcc64, hlt]) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h1 rfl (fun h => by omega) hOk.1 rfl <| by simpa [Nat.add_assoc] using symDone)
-    | _ => none
-
-/-- Rule 8: `uMax64` (4-slot diamond, 3-slot branch-over-mov, 2-slot in-place). -/
-def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
-    (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
-    Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
-    match h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2), h3 : p1.getSlot (pc + 3) with
-    | .alu64Reg .mov dst b, .ja 1, .alu64Reg .mov dst2 a =>
-      let ⟨h0⟩ ← viewUGtBranch (p1.getSlot pc) a b 2
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ a.toNat < 11 ∧ b.toNat < 11 ∧ dst = dst2)
-      some <| mkCertPureDiamond (.macroOp .uMax64 4 2 3 dst a b 0 0 0) 4 dst
-        (fun rf => if rf a > rf b then 2 else 3)
-        (fun rf k => if rf a > rf b then pc + 3 else pc + k)
-        (fun rf => if rf a > rf b then rf a else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          simp only [stepOpView, stepMacroOp, show decodeMacroCu 2 = 2 from rfl,
-            show decodeMacroCu 3 = 3 from rfl, spanU8_4, nat_beq_4_4, Bool.true_and,
-            decide_eq_true_eq, hPc]; rfl)
-        (fun rf => by
-          rcases hOk with ⟨hDst, _, _, rfl⟩
-          by_cases hgt : rf a > rf b
-          · simp only [hgt, ↓reduceIte]
-            refine ⟨rfSet rf dst (rf a), ?_, by simp [rfSet]⟩
-            rcases h0 with h0' | h0'
-            · exact symJcc64Reg (by omega) h0' (by
-                  simp only [evalJcc64, hgt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 3 _ (by decide)) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h3 rfl (fun h => by omega) hDst rfl <| by simpa [Nat.add_assoc] using symDone
-            · exact symJcc64Reg (by omega) h0' (by
-                  simp only [evalJcc64, hgt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 3 _ (by decide)) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h3 rfl (fun h => by omega) hDst rfl <| by simpa [Nat.add_assoc] using symDone
-          · simp only [hgt, ↓reduceIte]
-            refine ⟨rfSet rf dst (rf b), ?_, by simp [rfSet]⟩
-            rcases h0 with h0' | h0'
-            · exact symJcc64Reg (by omega) h0' (by simp [evalJcc64, hgt]) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h1 rfl (fun _ => by omega) hDst rfl <|
-                symJa (by omega) h2 (jumpTargetPc_add pc 2 4 _ (by decide)) (fun h => by omega) symDone
-            · exact symJcc64Reg (by omega) h0' (by simp [evalJcc64, hgt]) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h1 rfl (fun _ => by omega) hDst rfl <|
-                symJa (by omega) h2 (jumpTargetPc_add pc 2 4 _ (by decide)) (fun h => by omega) symDone)
-    | _, _, _ => none
-  orElseCert m4 fun _ =>
-  let m3 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 3 0 = true)
-    match h0 : p1.getSlot pc, h2 : p1.getSlot (pc + 2) with
-    | .alu64Reg .mov dst a, .alu64Reg .mov dst2 b =>
-      let ⟨h1⟩ ← viewUGtBranch (p1.getSlot (pc + 1)) a b 1
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ a.toNat < 11 ∧ b.toNat < 11 ∧ dst = dst2 ∧ dst ≠ b)
-      some <| mkCertPureDiamond (.macroOp .uMax64 3 2 3 dst a b 0 0 0) 3 dst
-        (fun rf => if rf a > rf b then 2 else 3) (fun _ k => pc + k)
-        (fun rf => if rf a > rf b then rf a else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rcases h1 with h | h <;> rw [h] <;> rfl | 2 => rw [h2]; rfl | _ + 3 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          simp only [stepOpView, stepMacroOp, show decodeMacroCu 2 = 2 from rfl,
-            show decodeMacroCu 3 = 3 from rfl, spanU8_3, nat_beq_3_4, Bool.false_and,
-            Bool.false_eq_true, ↓reduceIte, hPc]; rfl)
-        (fun rf => by
-          rcases hOk with ⟨hDst, _, _, rfl, hDB⟩
-          have ha1 : rfSet rf dst (rf a) a = rf a := by by_cases h : a = dst <;> simp [rfSet, h]
-          have hb1 : rfSet rf dst (rf a) b = rf b := rfSet_ne rf (rf a) hDB.symm
-          by_cases hgt : rf a > rf b
-          · simp only [hgt, ↓reduceIte]
-            refine ⟨rfSet rf dst (rf a), symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hDst rfl ?_, by simp [rfSet]⟩
-            rcases h1 with h1' | h1'
-            · exact symJcc64Reg (by omega) h1' (by
-                  simp only [evalJcc64, ha1, hb1, hgt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_add pc 1 3 _ (by decide)) (fun h => by omega) symDone
-            · exact symJcc64Reg (by omega) h1' (by
-                  simp only [evalJcc64, ha1, hb1, hgt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_add pc 1 3 _ (by decide)) (fun h => by omega) symDone
-          · simp only [hgt, ↓reduceIte]
-            refine ⟨rfSet (rfSet rf dst (rf a)) dst (rf b), symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hDst rfl ?_, by simp [rfSet]⟩
-            rcases h1 with h1' | h1'
-            · exact symJcc64Reg (by omega) h1' (by simp [evalJcc64, ha1, hb1, hgt]) (fun _ => by omega) <|
-                symAlu64Reg (v := rf b) (by omega) h2 (by simp [evalAlu64, hb1]) (fun h => by omega) hDst rfl <| by simpa [Nat.add_assoc] using symDone
-            · exact symJcc64Reg (by omega) h1' (by simp [evalJcc64, ha1, hb1, hgt]) (fun _ => by omega) <|
-                symAlu64Reg (v := rf b) (by omega) h2 (by simp [evalAlu64, hb1]) (fun h => by omega) hDst rfl <| by simpa [Nat.add_assoc] using symDone)
-    | _, _ => none
-  orElseCert m3 fun _ => do
-    let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 2 0 = true)
-    match h1 : p1.getSlot (pc + 1) with
-    | .alu64Reg .mov dst b =>
-      let ⟨h0⟩ ← viewUGtBranch (p1.getSlot pc) dst b 1
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ b.toNat < 11)
-      some <| mkCertPureDiamond (.macroOp .uMax64 2 1 2 dst dst b 0 0 0) 2 dst
-        (fun rf => if rf dst > rf b then 1 else 2) (fun _ k => pc + k)
-        (fun rf => if rf dst > rf b then rf dst else rf b) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; rfl | _ + 2 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          simp only [stepOpView, stepMacroOp, show decodeMacroCu 1 = 1 from rfl,
-            show decodeMacroCu 2 = 2 from rfl, spanU8_2, nat_beq_2_4, Bool.false_and,
-            Bool.false_eq_true, ↓reduceIte, hPc]; rfl)
-        (fun rf => by
-          by_cases hgt : rf dst > rf b
-          · simp only [hgt, ↓reduceIte]
-            refine ⟨_, ?_, rfl⟩
-            rcases h0 with h0' | h0'
-            · exact symJcc64Reg (by omega) h0' (by
-                  simp only [evalJcc64, hgt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 2 _ (by decide)) (fun h => by omega) symDone
-            · exact symJcc64Reg (by omega) h0' (by
-                  simp only [evalJcc64, hgt, decide_true, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 2 _ (by decide)) (fun h => by omega) symDone
-          · simp only [hgt, ↓reduceIte]
-            refine ⟨rfSet rf dst (rf b), ?_, by simp [rfSet]⟩
-            rcases h0 with h0' | h0'
-            · exact symJcc64Reg (by omega) h0' (by simp [evalJcc64, hgt]) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h1 rfl (fun h => by omega) hOk.1 rfl <| by simpa [Nat.add_assoc] using symDone
-            · exact symJcc64Reg (by omega) h0' (by simp [evalJcc64, hgt]) (fun _ => rfl) <|
-                symAlu64Reg (by omega) h1 rfl (fun h => by omega) hOk.1 rfl <| by simpa [Nat.add_assoc] using symDone)
-    | _ => none
-
-/-- Rule 9: `boolCset64` (4-slot diamond & 3-slot branch-over-mov boolean materialization). -/
-def matchBoolCset64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
-    (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
-    Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
-    let ⟨cond, isImm, lhs, rhsReg, cmpImm, ⟨h0⟩⟩ ← viewJcc64At (p1.getSlot pc) 2
-    match h2 : p1.getSlot (pc + 2) with
-    | .ja 1 =>
-      let dst ← match p1.getSlot (pc + 1) with
-        | .alu64Imm .mov d _ | .alu32Imm .mov d _ => some d | _ => none
-      let ⟨falseVal, ⟨h1⟩⟩ ← viewMovBool (p1.getSlot (pc + 1)) dst
-      let ⟨trueVal, ⟨h3⟩⟩ ← viewMovBool (p1.getSlot (pc + 3)) dst
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ lhs.toNat < 11 ∧ rhsReg.toNat < 11 ∧ trueVal = !falseVal)
-      let inv := !trueVal
-      let arg0 : UInt32 := (jmpCondToU8 cond).toUInt32 ||| ((if isImm then (1 : UInt32) else 0) <<< 8) ||| ((if inv then (1 : UInt32) else 0) <<< 16)
-      let takenFn (rf : Reg → UInt64) := evalJcc64 cond (rf lhs) (if isImm then sext32To64 cmpImm else rf rhsReg)
-      some <| mkCertPureDiamond (.macroOp .boolCset64 4 2 3 dst lhs rhsReg 0 arg0 cmpImm.toUInt32) 4 dst
-        (fun rf => if takenFn rf then 2 else 3)
-        (fun rf k => if takenFn rf then pc + 3 else pc + k)
-        (fun rf => if takenFn rf != inv then 1 else 0) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by match j with
-            | 0 => rw [Nat.add_zero, h0]; cases isImm <;> rfl
-            | 1 => rcases h1 with h | h <;> rw [h] <;> rfl
-            | 2 => rw [h2]; rfl
-            | 3 => rcases h3 with h | h <;> rw [h] <;> rfl | _ + 4 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          have hu := boolCset64_arg0_unpack cond isImm inv
-          simp only [stepOpView, stepMacroOp, arg0, show decodeMacroCu 2 = 2 from rfl,
-            show decodeMacroCu 3 = 3 from rfl, spanU8_4, nat_beq_4_4, Bool.true_and,
-            hu.1, hu.2.1, hu.2.2, int32_ofUInt32_toUInt32, hPc]; rfl)
-        (fun rf => by
-          rcases hOk with ⟨hDst, _, _, hFlip⟩
-          cases ht : takenFn rf
-          · simp only [Bool.false_eq_true, ↓reduceIte]
-            refine ⟨_, symJcc64At (by omega) h0 (by simp [takenFn] at ht; simp [ht]) (fun _ => rfl) <|
-              symMovBool (by omega) h1 (fun _ => by omega) hDst rfl <|
-              symJa (by omega) h2 (jumpTargetPc_add pc 2 4 _ (by decide)) (fun h => by omega) symDone, ?_⟩
-            simp only [rfSet_self, inv, hFlip]; cases falseVal <;> rfl
-          · simp only [↓reduceIte]
-            refine ⟨_, symJcc64At (by omega) h0 (by
-                  simp only [takenFn] at ht; simp only [ht, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 3 _ (by decide)) (fun _ => rfl) <|
-              symMovBool (by omega) h3 (fun h => by omega) hDst rfl <|
-              by simpa [Nat.add_assoc] using symDone, ?_⟩
-            simp only [rfSet_self, inv]; cases trueVal <;> rfl)
-    | _ => none
-  orElseCert m4 fun _ => do
-    let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 3 0 = true)
-    let ⟨cond, isImm, lhs, rhsReg, cmpImm, ⟨h1⟩⟩ ← viewJcc64At (p1.getSlot (pc + 1)) 1
-    let dst ← match p1.getSlot pc with
-      | .alu64Imm .mov d _ | .alu32Imm .mov d _ => some d | _ => none
-    let ⟨trueVal, ⟨h0⟩⟩ ← viewMovBool (p1.getSlot pc) dst
-    let ⟨falseVal, ⟨h2⟩⟩ ← viewMovBool (p1.getSlot (pc + 2)) dst
-    let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ lhs.toNat < 11 ∧ rhsReg.toNat < 11 ∧
-      falseVal = !trueVal ∧ dst ≠ lhs ∧ (isImm = true ∨ dst ≠ rhsReg))
-    let inv := !trueVal
-    let arg0 : UInt32 := (jmpCondToU8 cond).toUInt32 ||| ((if isImm then (1 : UInt32) else 0) <<< 8) ||| ((if inv then (1 : UInt32) else 0) <<< 16)
-    let takenFn (rf : Reg → UInt64) := evalJcc64 cond (rf lhs) (if isImm then sext32To64 cmpImm else rf rhsReg)
-    some <| mkCertPureDiamond (.macroOp .boolCset64 3 2 3 dst lhs rhsReg 0 arg0 cmpImm.toUInt32) 3 dst
-      (fun rf => if takenFn rf then 2 else 3) (fun _ k => pc + k)
-      (fun rf => if takenFn rf != inv then 1 else 0) (by omega) hEnd
-      (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rcases h0 with h | h <;> rw [h] <;> rfl) hOk.1
-      (fun rf => by split <;> omega)
-      (winSpecAt_diamond (fun j hj => by match j with | 0 => rcases h0 with h | h <;> rw [Nat.add_zero, h] <;> rfl | 1 => rw [h1]; cases isImm <;> rfl | 2 => rcases h2 with h | h <;> rw [h] <;> rfl | _ + 3 => omega))
-      (fun {_ _ _} _ hPc _ => by
-        have hu := boolCset64_arg0_unpack cond isImm inv
-        simp only [stepOpView, stepMacroOp, arg0, show decodeMacroCu 2 = 2 from rfl,
-          show decodeMacroCu 3 = 3 from rfl, spanU8_3, nat_beq_3_4, Bool.false_and,
-          Bool.false_eq_true, ↓reduceIte, hu.1, hu.2.1, hu.2.2, int32_ofUInt32_toUInt32, hPc]; rfl)
-      (fun rf => by
-        rcases hOk with ⟨hDst, _, _, hFlip, hDL, hDR⟩
-        have hCondEq : evalJcc64 cond (rfSet rf dst (if trueVal then 1 else 0) lhs)
-            (if isImm then sext32To64 cmpImm else rfSet rf dst (if trueVal then 1 else 0) rhsReg) = takenFn rf := by
-          rw [rfSet_ne _ _ hDL.symm]
-          cases isImm
-          · rcases hDR with h | hne
-            · cases h
-            · rw [rfSet_ne _ _ hne.symm]
-          · rfl
-        cases ht : takenFn rf
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          refine ⟨_, symMovBool (by omega) h0 (fun _ => rfl) hDst rfl <|
-            symJcc64At (by omega) h1 (by rw [hCondEq, ht]; rfl) (fun _ => by omega) <|
-            symMovBool (by omega) h2 (fun h => by omega) hDst rfl <|
-            by simpa [Nat.add_assoc] using symDone, ?_⟩
-          simp only [rfSet_self, inv, hFlip]; cases trueVal <;> rfl
-        · simp only [↓reduceIte]
-          refine ⟨_, symMovBool (by omega) h0 (fun _ => rfl) hDst rfl <|
-            symJcc64At (by omega) h1 (by
-                rw [hCondEq, ht]; simp only [↓reduceIte]
-                exact jumpTargetPc_add pc 1 3 _ (by decide)) (fun h => by omega) <|
-            symDone, ?_⟩
-          simp only [rfSet_self, inv]; cases trueVal <;> rfl)
-
-/-- Rule 10: `csel64` (4-slot diamond, 3-slot branch-over-mov, 2-slot conditional move). -/
-def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
-    (live : ByteArray) (flow : ExactFlow) (pc : Nat) :
-    Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-  let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
-    let ⟨cond, isImm, lhs, cmpRhs, cmpImm, ⟨h0⟩⟩ ← viewJcc64At (p1.getSlot pc) 2
-    match h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2), h3 : p1.getSlot (pc + 3) with
-    | .alu64Reg .mov dst falseReg, .ja 1, .alu64Reg .mov dst2 trueReg =>
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ lhs.toNat < 11 ∧ cmpRhs.toNat < 11 ∧
-        trueReg.toNat < 11 ∧ falseReg.toNat < 11 ∧ dst = dst2)
-      let arg0 : UInt32 := (jmpCondToU8 cond).toUInt32 ||| ((if isImm then (1 : UInt32) else 0) <<< 8) ||| (cmpRhs.toUInt32 <<< 16)
-      let takenFn (rf : Reg → UInt64) := evalJcc64 cond (rf lhs) (if isImm then sext32To64 cmpImm else rf cmpRhs)
-      some <| mkCertPureDiamond (.macroOp .csel64 4 2 3 dst lhs trueReg falseReg arg0 cmpImm.toUInt32) 4 dst
-        (fun rf => if takenFn rf then 2 else 3)
-        (fun rf k => if takenFn rf then pc + 3 else pc + k)
-        (fun rf => if takenFn rf then rf trueReg else rf falseReg) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; cases isImm <;> rfl | 1 => rw [h1]; rfl | 2 => rw [h2]; rfl | 3 => rw [h3]; rfl | _ + 4 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          have hu := csel64_arg0_unpack cond isImm cmpRhs
-          simp only [stepOpView, stepMacroOp, arg0, show decodeMacroCu 2 = 2 from rfl,
-            show decodeMacroCu 3 = 3 from rfl, spanU8_4, nat_beq_4_4, Bool.true_and,
-            hu.1, hu.2.1, hu.2.2, int32_ofUInt32_toUInt32, hPc]; rfl)
-        (fun rf => by
-          rcases hOk with ⟨hDst, _, _, _, _, rfl⟩
-          cases ht : takenFn rf
-          · simp only [Bool.false_eq_true, ↓reduceIte]
-            exact ⟨_, symJcc64At (by omega) h0 (by simp [takenFn] at ht; simp [ht]) (fun _ => rfl) <|
-              symAlu64Reg (by omega) h1 rfl (fun _ => by omega) hDst rfl <|
-              symJa (by omega) h2 (jumpTargetPc_add pc 2 4 _ (by decide)) (fun h => by omega) symDone, by simp [rfSet]⟩
-          · simp only [↓reduceIte]
-            exact ⟨_, symJcc64At (by omega) h0 (by
-                  simp only [takenFn] at ht; simp only [ht, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 3 _ (by decide)) (fun _ => rfl) <|
-              symAlu64Reg (by omega) h3 rfl (fun h => by omega) hDst rfl <|
-              by simpa [Nat.add_assoc] using symDone, by simp [rfSet]⟩)
-    | _, _, _ => none
-  orElseCert m4 fun _ =>
-  let m3 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
-    let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 3 0 = true)
-    let ⟨cond, isImm, lhs, cmpRhs, cmpImm, ⟨h1⟩⟩ ← viewJcc64At (p1.getSlot (pc + 1)) 1
-    match h0 : p1.getSlot pc, h2 : p1.getSlot (pc + 2) with
-    | .alu64Reg .mov dst trueReg, .alu64Reg .mov dst2 falseReg =>
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ lhs.toNat < 11 ∧ cmpRhs.toNat < 11 ∧
-        trueReg.toNat < 11 ∧ falseReg.toNat < 11 ∧ dst = dst2 ∧
-        (dst = trueReg ∨ (dst ≠ lhs ∧ (isImm = true ∨ dst ≠ cmpRhs) ∧ dst ≠ falseReg)))
-      let arg0 : UInt32 := (jmpCondToU8 cond).toUInt32 ||| ((if isImm then (1 : UInt32) else 0) <<< 8) ||| (cmpRhs.toUInt32 <<< 16)
-      let takenFn (rf : Reg → UInt64) := evalJcc64 cond (rf lhs) (if isImm then sext32To64 cmpImm else rf cmpRhs)
-      some <| mkCertPureDiamond (.macroOp .csel64 3 2 3 dst lhs trueReg falseReg arg0 cmpImm.toUInt32) 3 dst
-        (fun rf => if takenFn rf then 2 else 3) (fun _ k => pc + k)
-        (fun rf => if takenFn rf then rf trueReg else rf falseReg) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; rfl | 1 => rw [h1]; cases isImm <;> rfl | 2 => rw [h2]; rfl | _ + 3 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          have hu := csel64_arg0_unpack cond isImm cmpRhs
-          simp only [stepOpView, stepMacroOp, arg0, show decodeMacroCu 2 = 2 from rfl,
-            show decodeMacroCu 3 = 3 from rfl, spanU8_3, nat_beq_3_4, Bool.false_and,
-            Bool.false_eq_true, ↓reduceIte, hu.1, hu.2.1, hu.2.2, int32_ofUInt32_toUInt32, hPc]; rfl)
-        (fun rf => by
-          rcases hOk with ⟨hDst, _, _, _, _, rfl, hAlias⟩
-          have hCondEq : evalJcc64 cond (rfSet rf dst (rf trueReg) lhs)
-              (if isImm then sext32To64 cmpImm else rfSet rf dst (rf trueReg) cmpRhs) = takenFn rf := by
-            rcases hAlias with rfl | ⟨hDL, hDR, _⟩
-            · have hnoop : rfSet rf dst (rf dst) = rf := by funext q; by_cases h : q = dst <;> simp [rfSet, h]
-              rw [hnoop]
-            · rw [rfSet_ne _ _ hDL.symm]
-              cases isImm
-              · rcases hDR with h | hne
-                · cases h
-                · rw [rfSet_ne _ _ hne.symm]
-              · rfl
-          have hFalseEq : rfSet rf dst (rf trueReg) falseReg = rf falseReg := by
-            rcases hAlias with rfl | ⟨_, _, hDF⟩
-            · by_cases h : falseReg = dst <;> simp [rfSet, h]
-            · exact rfSet_ne _ _ hDF.symm
-          cases ht : takenFn rf
-          · simp only [Bool.false_eq_true, ↓reduceIte]
-            exact ⟨_, symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hDst rfl <|
-              symJcc64At (by omega) h1 (by rw [hCondEq, ht]; rfl) (fun _ => by omega) <|
-              symAlu64Reg (by omega) h2 rfl (fun h => by omega) hDst rfl <|
-              by simpa [Nat.add_assoc] using symDone, by rw [rfSet_self, hFalseEq]⟩
-          · simp only [↓reduceIte]
-            exact ⟨_, symAlu64Reg (by omega) h0 rfl (fun _ => rfl) hDst rfl <|
-              symJcc64At (by omega) h1 (by
-                  rw [hCondEq, ht]; simp only [↓reduceIte]
-                  exact jumpTargetPc_add pc 1 3 _ (by decide)) (fun h => by omega) <|
-              symDone, by simp [rfSet]⟩)
-    | _, _ => none
-  orElseCert m3 fun _ => do
-    let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
-    let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 2 0 = true)
-    let ⟨cond, isImm, lhs, cmpRhs, cmpImm, ⟨h0⟩⟩ ← viewJcc64At (p1.getSlot pc) 1
-    match h1 : p1.getSlot (pc + 1) with
-    | .alu64Reg .mov dst falseReg =>
-      let ⟨hOk⟩ ← guardP (dst.toNat < 10 ∧ lhs.toNat < 11 ∧ cmpRhs.toNat < 11 ∧ falseReg.toNat < 11)
-      let arg0 : UInt32 := (jmpCondToU8 cond).toUInt32 ||| ((if isImm then (1 : UInt32) else 0) <<< 8) ||| (cmpRhs.toUInt32 <<< 16)
-      let takenFn (rf : Reg → UInt64) := evalJcc64 cond (rf lhs) (if isImm then sext32To64 cmpImm else rf cmpRhs)
-      some <| mkCertPureDiamond (.macroOp .csel64 2 1 2 dst lhs dst falseReg arg0 cmpImm.toUInt32) 2 dst
-        (fun rf => if takenFn rf then 1 else 2) (fun _ k => pc + k)
-        (fun rf => if takenFn rf then rf dst else rf falseReg) (by omega) hEnd
-        (by dsimp only [IrOpView.WellFormed]; decide) rfl (by rw [h0]; cases isImm <;> rfl) hOk.1
-        (fun rf => by split <;> omega)
-        (winSpecAt_diamond (fun j hj => by match j with | 0 => rw [Nat.add_zero, h0]; cases isImm <;> rfl | 1 => rw [h1]; rfl | _ + 2 => omega))
-        (fun {_ _ _} _ hPc _ => by
-          have hu := csel64_arg0_unpack cond isImm cmpRhs
-          simp only [stepOpView, stepMacroOp, arg0, show decodeMacroCu 1 = 1 from rfl,
-            show decodeMacroCu 2 = 2 from rfl, spanU8_2, nat_beq_2_4, Bool.false_and,
-            Bool.false_eq_true, ↓reduceIte, hu.1, hu.2.1, hu.2.2, int32_ofUInt32_toUInt32, hPc]; rfl)
-        (fun rf => by
-          cases ht : takenFn rf
-          · simp only [Bool.false_eq_true, ↓reduceIte]
-            exact ⟨_, symJcc64At (by omega) h0 (by simp [takenFn] at ht; simp [ht]) (fun _ => rfl) <|
-              symAlu64Reg (by omega) h1 rfl (fun h => by omega) hOk.1 rfl <|
-              by simpa [Nat.add_assoc] using symDone, by simp [rfSet]⟩
-          · simp only [↓reduceIte]
-            exact ⟨_, symJcc64At (by omega) h0 (by
-                  simp only [takenFn] at ht; simp only [ht, ↓reduceIte]
-                  exact jumpTargetPc_0 pc 2 _ (by decide))
-              (fun h => by omega) symDone, rfl⟩)
-    | _ => none
-
-end DiamondRules
-
-/-! ## 4. Window-Pair, Pubkey-Equality, & Fused-Cmp-Branch Rules (4 Rules) -/
+/-! ## 3. Window-Pair, Pubkey-Equality, & Fused-Cmp-Branch Rules (4 Rules) -/
 
 section SpecializedRules
 
@@ -2097,13 +1296,13 @@ def matchFusedCmpBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
 
 end SpecializedRules
 
-/-! ## 5. Tag-Indexed Certified Scanner & Exported Verified Passes -/
+/-! ## 4. Tag-Indexed Certified Scanner & Exported Verified Passes -/
 
-/-- Tag-indexed priority dispatcher over all 20 certified macro & branch fusion rules
-    (`O(1)` rejection on non-matching opcodes; zero dispatch soundness proof required!). -/
-def scanCandidate (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
-    (live : ByteArray) (flow : ExactFlow) :
-    CertifiedScanner p1 fl exitMask live :=
+/-- The rule for each opcode, by priority. Every rule has one cost on every path. An idiom of a branch around a move (`cond ? 1 : 0`, minimum,
+    maximum, saturating difference) costs a guest less on one path than on the other, so a block that holds one has no fixed cost, cannot be
+    replayed from the shared cold stream, and needs a replay of its own in native code: about 1 KB each and a third of the image of a large
+    program, for idioms that hardly ever run. They stay branches. -/
+def scanCandidate (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16) (live : ByteArray) : CertifiedScanner p1 fl exitMask live :=
   fun pc curWin hWinEq =>
     match p1.getSlot pc with
     | .fastWinLoad _ _ _ _ _ _ =>
@@ -2112,28 +1311,20 @@ def scanCandidate (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     | .fastWinStoreReg _ _ _ _ _ _ =>
       matchWinStorePair64 p1 fl exitMask live pc curWin hWinEq
     | .alu64Reg .mov _ _ =>
-      orElseCert (matchRot64Imm p1 fl exitMask live pc) fun _ =>
-      orElseCert (matchRot32Imm p1 fl exitMask live pc) fun _ =>
-      orElseCert (matchSatSub64 p1 fl exitMask live flow pc) fun _ =>
-      orElseCert (matchUMin64 p1 fl exitMask live flow pc) fun _ =>
-      orElseCert (matchUMax64 p1 fl exitMask live flow pc) fun _ =>
-      orElseCert (matchCsel64 p1 fl exitMask live flow pc) fun _ =>
-      orElseCert (matchZextShift64 p1 fl exitMask live pc) fun _ =>
-      orElseCert (matchSextShift64 p1 fl exitMask live pc) fun _ =>
-      orElseCert (matchUbfx64 p1 fl exitMask live pc) fun _ =>
-      orElseCert (matchShiftAdd64 p1 fl exitMask live pc) fun _ =>
-        matchLeaImm64 p1 fl exitMask live pc
+      -- What starts with a move goes on with an immediate operand.
+      match p1.getSlot (pc + 1) with
+      | .alu64Imm _ _ _ | .alu32Imm _ _ _ =>
+        orElseCert (matchRot64Imm p1 fl exitMask live pc) fun _ =>
+        orElseCert (matchRot32Imm p1 fl exitMask live pc) fun _ =>
+        orElseCert (matchZextShift64 p1 fl exitMask live pc) fun _ =>
+        orElseCert (matchSextShift64 p1 fl exitMask live pc) fun _ =>
+        orElseCert (matchUbfx64 p1 fl exitMask live pc) fun _ =>
+        orElseCert (matchShiftAdd64 p1 fl exitMask live pc) fun _ =>
+          matchLeaImm64 p1 fl exitMask live pc
+      | _ => none
     | .alu32Reg .mov _ _ =>
       matchRot32Imm p1 fl exitMask live pc
-    | .alu64Imm .mov _ _ | .alu32Imm .mov _ _ =>
-      orElseCert (matchSatSub64 p1 fl exitMask live flow pc) fun _ =>
-        matchBoolCset64 p1 fl exitMask live flow pc
-    | .alu64Reg .add _ _ =>
-      orElseCert (matchU128Add p1 fl exitMask live flow pc) fun _ =>
-        matchFusedCmpBranch p1 fl exitMask live pc
-    | .alu64Reg .sub _ _ =>
-      orElseCert (matchU128Sub p1 fl exitMask live flow pc) fun _ =>
-        matchFusedCmpBranch p1 fl exitMask live pc
+    | .alu64Imm .mov _ _ | .alu32Imm .mov _ _ => none
     | .alu64Imm .lsh _ _ =>
       orElseCert (matchZextShift64 p1 fl exitMask live pc) fun _ =>
       orElseCert (matchSextShift64 p1 fl exitMask live pc) fun _ =>
@@ -2146,32 +1337,17 @@ def scanCandidate (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
       matchConstUdiv32 p1 fl exitMask live pc
     | .alu64Imm _ _ _ | .alu64Reg _ _ _ | .alu32Imm _ _ _ | .alu32Reg _ _ _ =>
       matchFusedCmpBranch p1 fl exitMask live pc
-    | .jcc64Reg _ _ _ _ =>
-      orElseCert (matchU128Sub p1 fl exitMask live flow pc) fun _ =>
-      orElseCert (matchSatSub64 p1 fl exitMask live flow pc) fun _ =>
-      orElseCert (matchUMin64 p1 fl exitMask live flow pc) fun _ =>
-      orElseCert (matchUMax64 p1 fl exitMask live flow pc) fun _ =>
-      orElseCert (matchBoolCset64 p1 fl exitMask live flow pc) fun _ =>
-        matchCsel64 p1 fl exitMask live flow pc
-    | .jcc64Imm _ _ _ _ =>
-      orElseCert (matchBoolCset64 p1 fl exitMask live flow pc) fun _ =>
-        matchCsel64 p1 fl exitMask live flow pc
     | _ => none
 
-/-- A straight-line rewrite needs every direct branch to miss the interior of its span. The
+/-- A rewrite needs every direct branch to miss the interior of its span. The
     leader set alone does not say so: a target can have moved to raw `callx` dispatch, or been
     dropped from the leaders by specialization. The edge counts of `flow` decide it for every
-    program. Diamond candidates already checked the exact multiplicity of each internal edge. -/
+    program. -/
 def scanMacroAt (p : PackedIrProg) (fl : ProgFlags) (mask : UInt16)
     (live : ByteArray) (flow : ExactFlow) : CertifiedScanner p fl mask live :=
   fun pc win hw => do
-    let r ← scanCandidate p fl mask live flow pc win hw
-    match r.op2 with
-    | .macroOp k .. =>
-      match k with
-      | .u128Add | .u128Sub | .satSub64 | .uMin64 | .uMax64 | .boolCset64 | .csel64 => some r
-      | _ => if diamondInteriorSafe p flow pc r.span 0 then some r else none
-    | _ => if diamondInteriorSafe p flow pc r.span 0 then some r else none
+    let r ← scanCandidate p fl mask live pc win hw
+    if diamondInteriorSafe p flow pc r.span 0 then some r else none
 
 /-- Minimal `CfgSummary` containing `(numBlocks, blockStart, blockEnd, pcToBlock)` for `buildExactFlow`
     (skips successor scanning, RPO DFS, and full-sweep liveness while staying 100% kernel-`decide` reducible). -/
@@ -2196,7 +1372,7 @@ def runMacroAndBranchFusion (p : PackedIrProg) : PackedIrProg :=
   else p
 
 /-- **Verified Single-Pass Macro & Branch Fusion Pass (`macroAndBranchFusionPass`):**
-    Fuses all 19 `MacroKind`s + `.fusedCmpBranch` in one greedy left-to-right pass over
+    Fuses the 12 `MacroKind`s of fixed cost + `.fusedCmpBranch` in one greedy left-to-right pass over
     `FastLiveness`-accelerated backward liveness and `O(1)` dominating window specs. -/
 def macroAndBranchFusionPass : VerifiedPackedPass packedSemantics.runFuel where
   name       := "macroAndBranchFusion"
@@ -2251,12 +1427,6 @@ theorem nonvac_constUdiv64 :
       (mkTestProg [.alu64Imm .div 1 10, .exit])).getSlot 0 =
     .macroOp .constUdiv64 1 1 1 1 0 0 0 2 10 := by decide
 
-/-- Non-vacuity 4: `uMin64` diamond fires on `jlt r1, r2, +1; mov64 r1, r2; exit`. -/
-theorem nonvac_uMin64_diamond :
-    (macroAndBranchFusionPass.run
-      (mkTestProg [.jcc64Reg .lt 1 2 1, .alu64Reg .mov 1 2, .exit] [0, 2])).getSlot 0 =
-    .macroOp .uMin64 2 1 2 1 1 2 0 0 0 := by decide
-
 /-- Non-vacuity 5: `fusedCmpBranch` fires on `and64 r1, 7; jeq r1, 0, +1; mov64 r0, 1; exit` (with `r1` dead). -/
 theorem nonvac_fusedCmpBranch :
     (macroAndBranchFusionPass.run
@@ -2299,13 +1469,6 @@ theorem nonvac_winLoadPair64 :
                    .exit])).getSlot 1 =
     .macroOp .winLoadPair64 2 2 2 0 2 3 0 0 0 := by decide
 
-/-- Non-vacuity 7: `u128Add` 2-output diamond fires on Form 1 (`add lo; jge +1; add hi, 1; add hi, hiSrc; exit`). -/
-theorem nonvac_u128Add :
-    (macroAndBranchFusionPass.run
-      (mkTestProg [.alu64Reg .add 1 3, .jcc64Reg .ge 1 3 1, .alu64Imm .add 2 1, .alu64Reg .add 2 4, .exit]
-                  [0, 3, 4])).getSlot 0 =
-    .macroOp .u128Add 4 3 4 1 2 3 4 0 0 := by decide
-
 /-- The production pipeline emits fast slots directly, without a check. -/
 theorem nonvac_inferredPairs :
     (macroAndBranchFusionPass.run (mkTestProg [
@@ -2325,13 +1488,6 @@ end NonVacuity
 #trjitt_verify_axioms matchPubkeyEqBranch
 #trjitt_verify_axioms matchRot64Imm
 #trjitt_verify_axioms matchRot32Imm
-#trjitt_verify_axioms matchU128Add
-#trjitt_verify_axioms matchU128Sub
-#trjitt_verify_axioms matchSatSub64
-#trjitt_verify_axioms matchUMin64
-#trjitt_verify_axioms matchUMax64
-#trjitt_verify_axioms matchBoolCset64
-#trjitt_verify_axioms matchCsel64
 #trjitt_verify_axioms matchZextShift64
 #trjitt_verify_axioms matchSextShift64
 #trjitt_verify_axioms matchUbfx64

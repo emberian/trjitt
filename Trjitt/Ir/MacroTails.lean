@@ -117,26 +117,6 @@ theorem matchRot32Imm_tail (h : matchRot32Imm p1 fl m live pc = some r) : RuleTa
   peel
   all_goals exact ⟨trivial, CertifiedSpanRule.span_pos _, rfl⟩
 
-theorem matchSatSub64_tail {flow : ExactFlow} (h : matchSatSub64 p1 fl m live flow pc = some r) : RuleTail r := by
-  unfold matchSatSub64 at h
-  peel
-  all_goals exact ⟨trivial, CertifiedSpanRule.span_pos _, rfl⟩
-
-theorem matchUMin64_tail {flow : ExactFlow} (h : matchUMin64 p1 fl m live flow pc = some r) : RuleTail r := by
-  unfold matchUMin64 at h
-  peel
-  all_goals exact ⟨trivial, CertifiedSpanRule.span_pos _, rfl⟩
-
-theorem matchUMax64_tail {flow : ExactFlow} (h : matchUMax64 p1 fl m live flow pc = some r) : RuleTail r := by
-  unfold matchUMax64 at h
-  peel
-  all_goals exact ⟨trivial, CertifiedSpanRule.span_pos _, rfl⟩
-
-theorem matchCsel64_tail {flow : ExactFlow} (h : matchCsel64 p1 fl m live flow pc = some r) : RuleTail r := by
-  unfold matchCsel64 at h
-  peel
-  all_goals exact ⟨trivial, CertifiedSpanRule.span_pos _, rfl⟩
-
 theorem matchZextShift64_tail (h : matchZextShift64 p1 fl m live pc = some r) : RuleTail r := by
   unfold matchZextShift64 at h
   peel
@@ -159,21 +139,6 @@ theorem matchShiftAdd64_tail (h : matchShiftAdd64 p1 fl m live pc = some r) : Ru
 
 theorem matchLeaImm64_tail (h : matchLeaImm64 p1 fl m live pc = some r) : RuleTail r := by
   unfold matchLeaImm64 at h
-  peel
-  all_goals exact ⟨trivial, CertifiedSpanRule.span_pos _, rfl⟩
-
-theorem matchBoolCset64_tail {flow : ExactFlow} (h : matchBoolCset64 p1 fl m live flow pc = some r) : RuleTail r := by
-  unfold matchBoolCset64 at h
-  peel
-  all_goals exact ⟨trivial, CertifiedSpanRule.span_pos _, rfl⟩
-
-theorem matchU128Add_tail {flow : ExactFlow} (h : matchU128Add p1 fl m live flow pc = some r) : RuleTail r := by
-  unfold matchU128Add at h
-  peel
-  all_goals exact ⟨trivial, CertifiedSpanRule.span_pos _, rfl⟩
-
-theorem matchU128Sub_tail {flow : ExactFlow} (h : matchU128Sub p1 fl m live flow pc = some r) : RuleTail r := by
-  unfold matchU128Sub at h
   peel
   all_goals exact ⟨trivial, CertifiedSpanRule.span_pos _, rfl⟩
 
@@ -202,26 +167,20 @@ macro "tail_of_rule" : tactic => `(tactic|
     | (guard_lhs_head Trjitt.Ir.matchWinStorePair64; exact matchWinStorePair64_tail h)
     | (guard_lhs_head Trjitt.Ir.matchRot64Imm; exact matchRot64Imm_tail h)
     | (guard_lhs_head Trjitt.Ir.matchRot32Imm; exact matchRot32Imm_tail h)
-    | (guard_lhs_head Trjitt.Ir.matchSatSub64; exact matchSatSub64_tail h)
-    | (guard_lhs_head Trjitt.Ir.matchUMin64; exact matchUMin64_tail h)
-    | (guard_lhs_head Trjitt.Ir.matchUMax64; exact matchUMax64_tail h)
-    | (guard_lhs_head Trjitt.Ir.matchCsel64; exact matchCsel64_tail h)
     | (guard_lhs_head Trjitt.Ir.matchZextShift64; exact matchZextShift64_tail h)
     | (guard_lhs_head Trjitt.Ir.matchSextShift64; exact matchSextShift64_tail h)
     | (guard_lhs_head Trjitt.Ir.matchUbfx64; exact matchUbfx64_tail h)
     | (guard_lhs_head Trjitt.Ir.matchShiftAdd64; exact matchShiftAdd64_tail h)
     | (guard_lhs_head Trjitt.Ir.matchLeaImm64; exact matchLeaImm64_tail h)
-    | (guard_lhs_head Trjitt.Ir.matchBoolCset64; exact matchBoolCset64_tail h)
-    | (guard_lhs_head Trjitt.Ir.matchU128Add; exact matchU128Add_tail h)
-    | (guard_lhs_head Trjitt.Ir.matchU128Sub; exact matchU128Sub_tail h)
     | (guard_lhs_head Trjitt.Ir.matchFusedCmpBranch; exact matchFusedCmpBranch_tail h)
     | (guard_lhs_head Trjitt.Ir.matchConstUdiv64; exact matchConstUdiv64_tail h)
     | (guard_lhs_head Trjitt.Ir.matchConstUdiv32; exact matchConstUdiv32_tail h)
     | (guard_lhs_head Trjitt.Ir.orElseCert
        have h' := orElseCert_eq_some h; clear h; rcases h' with h | h)
-    | whnf_lhs))
+    | whnf_lhs
+    | (split at h)))
 
-theorem scanCandidate_tail {flow : ExactFlow} (h : scanCandidate p1 fl m live flow pc win hw = some r) : RuleTail r := by
+theorem scanCandidate_tail (h : scanCandidate p1 fl m live pc win hw = some r) : RuleTail r := by
   unfold scanCandidate at h
   split at h
   all_goals tail_of_rule

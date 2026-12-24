@@ -572,64 +572,6 @@ theorem matchFusedCmpBranch_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : 
     | (simp [isFlagAluOp_alu32OpOk ‹isFlagAluOp _ = true›,
         isFlagAluOp_alu64RegOpOk ‹isFlagAluOp _ = true›] <;> omega)
 
-set_option maxHeartbeats 1000000 in
-theorem matchU128Add_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (_hwf : OperandWf p1) (h : matchU128Add p1 fl m live flow pc = some r) :
-    r.op2.operandOk p1.version p1.numSlots pc = true := by
-  unfold matchU128Add at h
-  peel
-  all_goals (op_conjuncts <;> leaf)
-
-set_option maxHeartbeats 1000000 in
-theorem matchU128Sub_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (_hwf : OperandWf p1) (h : matchU128Sub p1 fl m live flow pc = some r) :
-    r.op2.operandOk p1.version p1.numSlots pc = true := by
-  unfold matchU128Sub at h
-  peel
-  all_goals (op_conjuncts <;> leaf)
-
-theorem matchSatSub64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (_hwf : OperandWf p1) (h : matchSatSub64 p1 fl m live flow pc = some r) :
-    r.op2.operandOk p1.version p1.numSlots pc = true := by
-  unfold matchSatSub64 at h
-  peel
-  all_goals (op_conjuncts <;> leaf)
-
-theorem matchUMin64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (_hwf : OperandWf p1) (h : matchUMin64 p1 fl m live flow pc = some r) :
-    r.op2.operandOk p1.version p1.numSlots pc = true := by
-  unfold matchUMin64 at h
-  peel
-  all_goals (op_conjuncts <;> leaf)
-
-theorem matchUMax64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (_hwf : OperandWf p1) (h : matchUMax64 p1 fl m live flow pc = some r) :
-    r.op2.operandOk p1.version p1.numSlots pc = true := by
-  unfold matchUMax64 at h
-  peel
-  all_goals (op_conjuncts <;> leaf)
-
-theorem matchBoolCset64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (_hwf : OperandWf p1) (h : matchBoolCset64 p1 fl m live flow pc = some r) :
-    r.op2.operandOk p1.version p1.numSlots pc = true := by
-  unfold matchBoolCset64 at h
-  peel
-  all_goals (op_conjuncts <;> leaf)
-
-theorem matchCsel64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
-    {pc : Nat} {flow : ExactFlow} {r : CertifiedSpanRule p1 fl m live pc}
-    (_hwf : OperandWf p1) (h : matchCsel64 p1 fl m live flow pc = some r) :
-    r.op2.operandOk p1.version p1.numSlots pc = true := by
-  unfold matchCsel64 at h
-  peel
-  all_goals (op_conjuncts <;> leaf)
-
 theorem matchWinLoadPair64_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray}
     {pc : Nat} {win : WinExpect × WinExpect}
     {hw : win = winSpecAt p1 pc} {r : CertifiedSpanRule p1 fl m live pc}
@@ -677,29 +619,23 @@ macro "dispatch_rule" : tactic => `(tactic|
     | (guard_lhs_head Trjitt.Ir.matchWinStorePair64; exact matchWinStorePair64_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.matchRot64Imm; exact matchRot64Imm_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.matchRot32Imm; exact matchRot32Imm_operandOk hwf h)
-    | (guard_lhs_head Trjitt.Ir.matchSatSub64; exact matchSatSub64_operandOk hwf h)
-    | (guard_lhs_head Trjitt.Ir.matchUMin64; exact matchUMin64_operandOk hwf h)
-    | (guard_lhs_head Trjitt.Ir.matchUMax64; exact matchUMax64_operandOk hwf h)
-    | (guard_lhs_head Trjitt.Ir.matchCsel64; exact matchCsel64_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.matchZextShift64; exact matchZextShift64_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.matchSextShift64; exact matchSextShift64_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.matchUbfx64; exact matchUbfx64_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.matchShiftAdd64; exact matchShiftAdd64_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.matchLeaImm64; exact matchLeaImm64_operandOk hwf h)
-    | (guard_lhs_head Trjitt.Ir.matchBoolCset64; exact matchBoolCset64_operandOk hwf h)
-    | (guard_lhs_head Trjitt.Ir.matchU128Add; exact matchU128Add_operandOk hwf h)
-    | (guard_lhs_head Trjitt.Ir.matchU128Sub; exact matchU128Sub_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.matchFusedCmpBranch; exact matchFusedCmpBranch_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.matchConstUdiv64; exact matchConstUdiv64_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.matchConstUdiv32; exact matchConstUdiv32_operandOk hwf h)
     | (guard_lhs_head Trjitt.Ir.orElseCert
        have h' := orElseCert_eq_some h; clear h; rcases h' with h | h)
-    | whnf_lhs))
+    | whnf_lhs
+    | (split at h)))
 
 theorem scanCandidate_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16}
-    {live : ByteArray} {flow : ExactFlow} {pc : Nat} {win : WinExpect × WinExpect}
+    {live : ByteArray} {pc : Nat} {win : WinExpect × WinExpect}
     {hw : win = winSpecAt p1 pc} {r : CertifiedSpanRule p1 fl m live pc}
-    (hwf : OperandWf p1) (h : scanCandidate p1 fl m live flow pc win hw = some r) :
+    (hwf : OperandWf p1) (h : scanCandidate p1 fl m live pc win hw = some r) :
     r.op2.operandOk p1.version p1.numSlots pc = true := by
   unfold scanCandidate at h
   split at h
@@ -723,7 +659,7 @@ theorem scanMacroAt_operandOk {p1 : PackedIrProg} {fl : ProgFlags} {m : UInt16}
     | (injection h with h; subst h; exact hok)
     | (split at h))
 
-/-- Stage 5 (`macroAndBranchFusionPass`): the 19 macro kinds and `.fusedCmpBranch`. -/
+/-- Stage 5 (`macroAndBranchFusionPass`): the macro kinds of fixed cost and `.fusedCmpBranch`. -/
 theorem macroAndBranchFusionPass_operandWf (p : PackedIrProg) (h : OperandWf p) :
     OperandWf (macroAndBranchFusionPass.run p) := by
   obtain ⟨hv, hn, hq⟩ := runMacroAndBranchFusion_scanned p

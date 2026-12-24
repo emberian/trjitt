@@ -499,6 +499,16 @@ def makeCopies (P : PackedIrProg) (o : Own) (limit : Nat) : Copies := Id.run do
 
 /-! ## 5. The exploration -/
 
+/-- A conditional branch from `p` that leads to `to` when it is taken. -/
+def redirect (p to : Nat) (op : IrOpView) : IrOpView :=
+  let o := Int16.ofInt ((to : Int) - (p + 1))
+  match op with
+  | .jcc64Imm c d _ i => .jcc64Imm c d o i
+  | .jcc64Reg c d r _ => .jcc64Reg c d r o
+  | .jcc32Imm c d _ i => .jcc32Imm c d o i
+  | .jcc32Reg c d r _ => .jcc32Reg c d r o
+  | op => op
+
 structure PlanAcc where
   pen    : Pen
   H      : Phases := {}
@@ -510,6 +520,8 @@ structure PlanAcc where
   /-- Slots, and branches when taken, at which the residual gives up. -/
   cold   : BitSet
   coldT  : BitSet
+  /-- Where a branch that gives up when taken leads. -/
+  cuts   : Std.HashMap Nat Nat
   path   : BitSet
   starts : BitSet
   heads  : Heads
@@ -572,7 +584,8 @@ def planStep (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (φ : Ori
     else if ¬ pc < G.numSlots ∨ acc.budget = 0 then leaf acc
     else if acc.cold.test pc then (if y.inv then .ok (.done, { acc with clash := acc.clash.push pc }) else .ok (.done, acc))
     else
-      let op := G.getSlot pc
+      -- a cut branch is seen as the residual has it, as the check sees it: what is merged depends on the order of all paths
+      let op := if acc.coldT.test pc then redirect pc (acc.cuts.getD pc 0) (G.getSlot pc) else G.getSlot pc
       let acc := { acc with budget := acc.budget - 1 }
       let plain (acc : PlanAcc) : Except Unit (JoinExplore.Out PhState × PlanAcc) :=
         let acc := { acc with path := acc.path.set pc }
@@ -584,9 +597,7 @@ def planStep (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (φ : Ori
             let acc := { acc with forksLeft := acc.forksLeft - 1, forks := acc.forks + 1, heads := acc.heads.note G op t false, headsI := acc.headsI.note G op t false, starts := (acc.starts.set (pc + 1)).set to }
             let side := if hot && acc.own.test pc && !acc.taken.test pc then [2 * pc + 2] else last
             let e : PhState := ⟨⟨{ t with pc := pc + 1 }, T⟩, y.inv, last⟩
-            let acc := if acc.coldT.test pc && y.inv then { acc with clash := acc.clash.push pc } else acc
-            if acc.coldT.test pc && !y.inv then .ok (.one e, acc)
-            else .ok (.two ⟨⟨{ t with pc := to }, T⟩, y.inv, side⟩ e, acc)
+            .ok (.two ⟨⟨{ t with pc := to }, T⟩, y.inv, side⟩ e, acc)
         | none =>
           if stopsAt M op || ends G op t T then .ok (.done, acc)
           else
@@ -611,11 +622,11 @@ def planStep (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (φ : Ori
       | none =>
         if hot && acc.starts.test pc && !acc.path.test pc && !acc.bad.test pc then
           match acc with
-          | { pen, H, bad, own, taken, dead, kept, cold, coldT, path, starts, heads, headsI, budget, forksLeft, seeds, ends, clash, forks, joins, saved, targets, notes } =>
+          | { pen, H, bad, own, taken, dead, kept, cold, coldT, cuts, path, starts, heads, headsI, budget, forksLeft, seeds, ends, clash, forks, joins, saved, targets, notes } =>
             let (pen, H, r, s, why) := tryPhase c allow M φ B ⟨t, T⟩ pen H least
             match r with
-            | some z => .ok (.one ⟨z, y.inv, last⟩, { pen, H, bad, own, taken, dead, kept, cold, coldT, path, starts := starts.set z.t.pc, heads, headsI, budget, forksLeft, seeds, ends, clash, forks, joins, saved := saved + s, targets, notes })
-            | none => plain { pen, H, bad := bad.set pc, own, taken, dead, kept, cold, coldT, path, starts, heads, headsI, budget, forksLeft, seeds, ends, clash, forks, joins, saved, targets, notes := if s ≥ 100 then notes.push s!"{φ.at pc}:{s} {why}" else notes }
+            | some z => .ok (.one ⟨z, y.inv, last⟩, { pen, H, bad, own, taken, dead, kept, cold, coldT, cuts, path, starts := starts.set z.t.pc, heads, headsI, budget, forksLeft, seeds, ends, clash, forks, joins, saved := saved + s, targets, notes })
+            | none => plain { pen, H, bad := bad.set pc, own, taken, dead, kept, cold, coldT, cuts, path, starts, heads, headsI, budget, forksLeft, seeds, ends, clash, forks, joins, saved, targets, notes := if s ≥ 100 then notes.push s!"{φ.at pc}:{s} {why}" else notes }
         else plain acc
 
 structure PhasePlan where
@@ -654,7 +665,7 @@ def planPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : 
   let taken := addressTaken P env.template.mem.rodata
   for i in [0:rounds] do
     let a0 : PlanAcc :=
-      { pen := { R := G, free, used := none', pos := 0 }, bad, own := K0.own, taken := K0.taken, dead := K0.dead, kept, cold, coldT, path := none', starts := none'.set start.pc
+      { pen := { R := G, free, used := none', pos := 0 }, bad, own := K0.own, taken := K0.taken, dead := K0.dead, kept, cold, coldT, cuts, path := none', starts := none'.set start.pc
         heads := Heads.start G, headsI := Heads.start G, budget := env.maxSteps, forksLeft := env.maxForks }
     match JoinExplore.explore { phMachine G (planStep c allow M φ B G least) (fun _ => ()) with joined := fun a => { a with joins := a.joins + 1 } } prefixPolicy (prefixFuel env.maxSteps) ⟨⟨start, T0⟩, false, []⟩ a0 with
     | .error _ => return last
@@ -675,18 +686,15 @@ def planPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : 
         match (if coldT.test p then cuts[p]? else none) with
         | none => R
         | some to =>
-          let o := Int16.ofInt ((to : Int) - (p + 1))
           let R := R.setSlot to (.callSyscall SYS_BAIL)
-          match R.getSlot p with
-          | .jcc64Imm c d _ i => R.setSlot p (.jcc64Imm c d o i)
-          | .jcc64Reg c d r _ => R.setSlot p (.jcc64Reg c d r o)
-          | .jcc32Imm c d _ i => R.setSlot p (.jcc32Imm c d o i)
-          | .jcc32Reg c d r _ => R.setSlot p (.jcc32Reg c d r o)
-          | _ => R) R
+          R.setSlot p (redirect p to (R.getSlot p))) R
       last := some ⟨{ R with leaders := acc.targets.foldl BitSet.set L }, ⟨G, φ, kept, acc.H⟩, L, start, acc, free, cuts.fold (init := cold) (fun s p to => if coldT.test p then s.set to else s), log, quiet⟩
       if quiet then return last
       bad := acc.bad
-      for pc in acc.clash do bad := bad.set pc; if cold.test pc || coldT.test pc then never := never.set pc
+      for pc in acc.clash do bad := bad.set pc; if cold.test pc then never := never.set pc
+      -- a cut branch met after an invocation is whole again
+      let hit := acc.clash
+      for (p, to) in cuts do if hit.contains to then never := never.set p
       if new.isEmpty then
         for k in [0:acc.ends.size] do
           if stuck.contains acc.ends[k]! then seeds := seeds ++ acc.seeds[k]!
@@ -707,7 +715,7 @@ def planPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : 
         if e % 2 == 1 then cold := cold.set (e / 2)
         else
           let p := e / 2 - 1
-          if cuts.contains p then coldT := coldT.set p
+          if cuts.contains p then coldT := coldT.set p; cold := cold.set (cuts.getD p 0)
           else
             -- a free slot within reach of the branch, from the end of the room behind the copy
             let hi := match K0.insts.findIdx? fun x => x.at' ≤ p && p < x.at' + (x.hi - x.lo) with
@@ -724,6 +732,7 @@ def planPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : 
               φ := { φ with tab := φ.tab.set! (to - φ.n) target }
               cuts := cuts.insert p to
               coldT := coldT.set p
+              cold := cold.set to
       cold := n.fold (fun p _ s => if cold.test p && !kept.test p && !never.test p then s.set p else s) none'
       coldT := n.fold (fun p _ s => if coldT.test p && !kept.test p && !never.test p then s.set p else s) none'
   return last.map fun p => { p with log := log }

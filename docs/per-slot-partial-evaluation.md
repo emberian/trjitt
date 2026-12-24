@@ -179,6 +179,11 @@ budget tried from `min_units` on agrees with the unspecialized program, and no r
 | Whirlpool | 6.88 → 6.54 (any trader) | 6.92 → 6.63 | 6.79 → 7.33 |
 | Associated token account, creation | 1.83 → 1.50 | 1.96 → 1.29 | 1.92 → 1.33 |
 
+On x86-64 the same calls and budgets agree as well; there is no timing from a quiet machine yet.
+
+A host can freeze the one-byte flags of the instruction data and keep an envelope for each value. Whirlpool's `swap_v2` branches on two of them early: with both frozen the residual starts behind 6,822 units
+instead of 1,892 and executes 16,383 instructions instead of 17,201, for any trader.
+
 What holds it back. Memory has to end up exactly as the original leaves it, dead stack included, so a stub writes about a fifth as many instructions as its stretch had. Stretches between two branches on per-call
 data are often shorter than 32 steps, and those are left alone. DLMM ends at step 13,237, at a store through an unknown index: if every such store could be followed, DLMM would come to about 19,900
 instructions and DAMM v2 to 5,900, and Pump, Whirlpool and CLMM would hardly change (tried without proof). Images grow by the copies. Planning takes 1 to 60 s an envelope on a loaded laptop, far too long for one

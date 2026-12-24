@@ -221,6 +221,13 @@ def withText (R : PackedIrProg) (n : Nat) : PackedIrProg := Id.run do
       | none => pure ()
   return { R with rawText := t }
 
+/-- The slots the check goes through, or where it fails. -/
+def walked (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (B R : PackedIrProg) (C : PhCert) (lim : PrefixLimits) (t : VmState) (T : Marks) : Except Nat BitSet :=
+  let step (y : PhState) (a : PhBudget × BitSet) : Except Nat (JoinExplore.Out PhState × PhBudget × BitSet) :=
+    (phStep c allow M B R C y a.1).map fun (o, b) => (o, b, a.2.set y.x.t.pc)
+  (JoinExplore.explore (phMachine C.G step (fun y => y.x.t.pc)) prefixPolicy (prefixFuel lim.steps) ⟨⟨t, T⟩, false, []⟩
+    (⟨lim.steps, lim.forks, Heads.start C.G, Heads.start C.G⟩, BitSet.empty R.numSlots)).map (·.2)
+
 /-- One attempt: enter behind `n` steps. -/
 def phasedAt (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (lim : PhaseLimits) (K : Copies) (o : Own) (n : Nat) : Except String Phased := do
   let some a := skipRun c allow M (openBase P) n ⟨env.template, env.marks, .start env.template env.marks, 0⟩ | throw "prefix"
@@ -233,13 +240,14 @@ def phasedAt (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : Sl
   let free := q.R.numSlots.fold (fun i _ (f : BitSet) => if (q.free.test i && !q.acc.pen.used.test i) || sites.contains i then f.set i else f) (BitSet.empty q.R.numSlots)
   let some (p, entry) := reentryCode P.cfg q.R free env.marks.input env.template.mem.input.data a | throw "entry"
   let u := { snapshotOf env a entry with mem := { (snapshotOf env a entry).mem with input := env.template.mem.input, rodata := env.template.mem.rodata, extRegions := #[] } }
+  let R0 := { p.R with entryPc := entry, leaders := q.R.leaders.set entry }
+  let some b := phaseRun c allow M R0 p.n ⟨u, env.marks.onlyInput u, .start u env.marks, 0⟩ | throw "entry run"
   -- what no call reaches is blank: an `exit`, or a no-op where an indirect call stays, as in `SlotSpecialize.plan`
-  let live (i : Nat) : Bool := q.C.K.test i || q.acc.path.test i || (q.C.H[i]?).isSome || p.used.test i || q.acc.pen.used.test i || q.gone.test i
-  let R := p.R
-  let fill : IrOpView := if noKeptCallx R q.C.K then .exit else .nop 1
-  let R := R.numSlots.fold (fun i _ (R : PackedIrProg) => if live i then R else match R.getSlot i with | .empty | .lddw _ _ => R | _ => R.setSlot i fill) R
-  let R := withText { R with entryPc := entry, leaders := q.R.leaders.set entry } P.numSlots
-  let some b := phaseRun c allow M R p.n ⟨u, env.marks.onlyInput u, .start u env.marks, 0⟩ | throw "entry run"
+  let seen ← (walked c (silent allow) M (openBase P) R0 q.C ⟨env.maxSteps, env.maxForks⟩ b.t b.T).mapError fun e => s!"slot {e}, from {q.C.φ.at e}"
+  let live (i : Nat) : Bool := q.C.K.test i || seen.test i || p.used.test i || q.acc.pen.used.test i || q.gone.test i
+  let fill : IrOpView := if noKeptCallx R0 q.C.K then .exit else .nop 1
+  let R := R0.numSlots.fold (fun i _ (R : PackedIrProg) => if live i then R else match R.getSlot i with | .empty | .lddw _ _ => R | _ => R.setSlot i fill) R0
+  let R := withText R P.numSlots
   return { prog := R, cert := q.C, L := q.L, needs := a.k, debit := a.k - b.k, steps := n, extra := p.n, state := u, log := q.log }
 
 /-- A residual with phases, for the farthest place it can start from. -/

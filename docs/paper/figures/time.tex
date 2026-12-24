@@ -1,0 +1,20 @@
+% Tile time of eight execution tiles per slot, in ms. 1 cm = 70 ms.
+\begin{tikzpicture}[x=0.0143cm,y=1cm]
+\foreach[count=\i from 0,evaluate=\i as \y using {-0.62*\i}] \n/\a/\b/\c/\d/\e/\t in {
+  upstream/97.6/8.2/20.1/21.8/288.4/436.1,
+  stored code/32.9/5.9/10.8/15.5/69.6/134.7,
+  and traces/23.7/7.2/9.2/15.2/38.4/93.7}{
+  \node[lbl,anchor=east] at (-6,\y) {\n};
+  \draw[fill=black!62] (0,\y-0.19) rectangle ++(\a,0.38);
+  \draw[fill=black!36] (\a,\y-0.19) rectangle ++(\b,0.38);
+  \draw[fill=black!16] (\a+\b,\y-0.19) rectangle ++(\c,0.38);
+  \draw[pattern=north east lines] (\a+\b+\c,\y-0.19) rectangle ++(\d,0.38);
+  \draw[fill=white] (\a+\b+\c+\d,\y-0.19) rectangle ++(\e,0.38);
+  \node[lbl,anchor=west] at (\t+6,\y) {\t};}
+\node[lbl,text=white] at (48.8,0) {97.6}; \node[lbl] at (291.9,0) {288.4};
+\node[lbl] at (99.9,-0.62) {69.6}; \node[lbl] at (74.5,-1.24) {38.4};
+\foreach \x/\f/\l in {-40/black!62/programs,75/black!36/around them,206/black!16/accounts}{
+  \draw[fill=\f] (\x,-1.98) rectangle ++(16,0.2); \node[lbl,anchor=west] at (\x+20,-1.88) {\l};}
+\draw[pattern=north east lines] (300,-1.98) rectangle ++(16,0.2); \node[lbl,anchor=west] at (320,-1.88) {hashes, signatures};
+\draw (-40,-2.32) rectangle ++(16,0.2); \node[lbl,anchor=west] at (-20,-2.22) {waiting for a transaction that may run};
+\end{tikzpicture}

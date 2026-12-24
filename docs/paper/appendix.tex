@@ -1,0 +1,978 @@
+\section{Full statements}\label{app:statements}
+
+This appendix prints the statements behind Section~\ref{sec:proved} as Lean's pretty printer gives them for the compiled library, each
+with a sentence on how to read it. The script that prints them stops at a statement that depends on an axiom other than Lean's three
+standard ones. Table~\ref{index} lists the files.
+
+\subsection{Compiled images}
+
+\begin{athm}[\decl{registries\_export}]\label{thm:export}
+The arguments are the text of a program, its entry point and version, the tables of system calls and functions, the number of threads
+and a layout hint. If the status is~0, there is a \decl{Text}, a byte string with the proof that the verifier accepts it under the
+configuration in the arguments, and the bytes returned are those of \code{compileFor} for it.
+\LeanRegistriesExport
+\end{athm}
+
+\begin{athm}[\decl{image\_x64}]\label{thm:x64}
+\code{T} is any verified text and \code{o} is \code{Quick} or \code{Full}. \code{host} is a machine that runs the image and answers it
+under the contract \decl{HostCallContract}, \code{vm} a state in which the runtime may start the program, and \code{hrun} says that the
+reference interpreter halts. The last alternative is the interpreter's own step bound.
+\LeanImageX
+\end{athm}
+
+\begin{athm}[\decl{image\_arm64}]\label{thm:arm64}
+The same on LNSym's model of ARMv8-A.
+\LeanImageArm
+\end{athm}
+
+\begin{athm}[\decl{covered\_of\_planned}]\label{thm:covered}
+\code{Covered} is the premise of the x86-64 simulation, and \code{ColdOk} its part for blocks that the guest cannot pay for.
+\LeanCovered
+\end{athm}
+
+\begin{athm}[\decl{arrange\_spec}]\label{thm:arrange}
+A layout hint permutes the blocks: each is in the plan exactly once.
+\LeanArrangeSpec
+\end{athm}
+
+\begin{athm}[\decl{frameAccess\_in\_stack}]\label{thm:frame}
+In every state that a program with fixed frames can reach, an access between minus one frame and zero from \code{r10} lies inside the
+stack. \code{StackCovers} is what the caller provides, and the C entry point evaluates the same inequalities.
+\LeanFrameAccess
+\end{athm}
+
+\begin{athm}[\decl{optimizePackedFusedFull\_run\_eq}]\label{thm:passes}
+The stages of \code{Full}. The first separates blocks that only indirect calls can reach from those that direct control flow reaches.
+\LeanFullPasses
+\end{athm}
+
+\begin{athm}[\decl{tx\_runs}]\label{thm:txruns}
+On a transaction, \decl{TxRunsMem} adds to Theorem~\ref{thm:x64} that after success the caller finds the guest's final memory. \code{cow}
+says which writable accounts are still shared.
+\LeanTxRuns
+\end{athm}
+
+\begin{athm}[\decl{tiered\_schedule\_sound\_x64}]\label{thm:tiered}
+\code{s} is any state of the protocol of Section~\ref{tiered}. The first part is about threads that are running a version, the second
+about calls that have returned.
+\LeanTieredX
+\end{athm}
+
+\begin{athm}[\decl{glue\_coherent}]\label{thm:glue}
+The table that a model of the host's code builds satisfies the conditions of Appendix~\ref{app:overlap}, for any accounts and any marks.
+\LeanGlueCoherent
+\end{athm}
+
+\subsection{Traces and graphs}
+
+\begin{athm}[\decl{certifyFissionTape\_sound}]\label{thm:tape}
+\code{M} is the memory of the accounts. If the guards of an accepted trace hold on it and the trace gives memory~\code{M'} and \code{u}
+units, then \decl{Promise} holds: on the reference machine the instructions run to their ends and leave the accounts of~\code{M'}, or one
+of them returns the recorded error. \code{BaseOk} asks that system calls keep their contract and \code{Distinct} that no two accounts
+have one address.
+\LeanTapeSound
+\end{athm}
+
+\begin{athm}[\decl{certifyFissionTape\_budget}]\label{thm:budget}
+The same with any limit that covers the units.
+\LeanTapeBudget
+\end{athm}
+
+\begin{athm}[\decl{guardSplit\_memo\_sound}]\label{thm:memo}
+\code{T} is a tree of traces with hints that say which guards to leave out, and \code{Earned} says that an earlier run on the same words
+has found them to hold.
+\LeanGuardMemo
+\end{athm}
+
+\begin{athm}[\decl{certified\_shift}]\label{thm:shift}
+\code{shiftTape} decides whether the balance at \code{b} only moves, and \code{bump} adds \code{d} to it.
+\LeanShift
+\end{athm}
+
+\begin{athm}[\decl{kept\_sound}]\label{thm:kept}
+For one run of a program that calls no other. If the code ends with~1 on other accounts of the same form, the program, started with any
+budget above the trace's own, runs to the accounts and units that the code's results give.
+\LeanKeptSound
+\end{athm}
+
+\begin{athm}[\decl{script\_lies}]\label{thm:script}
+The program that the verifier makes of the assembled text has the code of every node at the node's place.
+\LeanScriptLies
+\end{athm}
+
+\begin{athm}[\decl{synthesized\_sound}]\label{thm:synth}
+\code{Q} is the synthesized program. However its run ends, what it did can be taken back; if it ends with~1, the original program
+\code{P} ends well from the same start, and \code{SameEnd} compares result, units, return data and accounts.
+\LeanSynthesized
+\end{athm}
+
+\begin{athm}[\decl{kept\_kind\_sound}]\label{thm:kind}
+The same for everything the library returns, with the runtime's system calls and a host that answers calls into other programs
+(\code{inner}).
+\LeanKeptKind
+\end{athm}
+
+\begin{athm}[\decl{undo\_sound}]\label{thm:undo}
+One fixed program puts the accounts back.
+\LeanKindUndo
+\end{athm}
+
+\begin{athm}[\decl{builtin\_obeys}]\label{thm:obeys}
+The built-in system calls read and write no more than the table \code{builtinSpec} says.
+\LeanKindBuiltin
+\end{athm}
+
+\begin{athm}[\decl{specializeProg\_sound}]\label{thm:slot}
+\code{env} is a template state with marks on the bytes that vary, and \code{Lands} restricts indirect calls if any remain.
+\LeanSlotSpec
+\end{athm}
+
+\begin{athm}[\decl{envelope\_confined}]\label{thm:envelope}
+The outcome of the original program depends on the host only through the listed system calls and callees.
+\LeanEnvelope
+\end{athm}
+
+\subsection{Batches, division and tokens}
+
+\begin{athm}[\decl{split\_fission\_batch\_sound}]\label{thm:split}
+The result is the bank and the outcomes of sequential execution. \code{TxFissionSpec} asks that an accepted or rejected transaction
+leaves what \code{step} would have left, and asks nothing of a digest that \code{reduce} declines.
+\LeanSplitFission
+\end{athm}
+
+\begin{athm}[\decl{kernel\_sound}]\label{thm:clmm}
+\code{swap} is the walk from tick to tick.
+\LeanClmmKernel
+\end{athm}
+
+\begin{athm}[\decl{intrinsicAt\_sound}]\label{thm:div}
+\code{Certified} says that from every state at \code{f} with room for its frames, the function returns the words that the kind of
+\code{s} promises within its bound of instructions and leaves every byte outside its output and frames as it was.
+\LeanDivision
+\end{athm}
+
+\begin{athm}[\decl{transfer\_instr}]\label{thm:transfer}
+\code{runInstr} serializes the accounts, runs the program with \code{runFuel}, reads the accounts back and makes the runtime's checks.
+\decl{checked\_instr} is the same with a mint.
+\LeanTransfer
+\end{athm}
+
+\subsection{Vector code}
+
+\begin{athm}[\decl{native\_run\_sound}]\label{thm:simd}
+For any sequence of blocks, each running lane has followed its own run of the reference interpreter, with its own memory, meter and
+branches.
+\LeanNativeRun
+\end{athm}
+
+\begin{table}[t]
+\caption{Files of the printed statements, below \code{Trjitt/}, without the suffix \code{.lean}.}\label{index}
+\centering\scriptsize\setlength{\tabcolsep}{3pt}\let\codesize\scriptsize
+\begin{tabular}{@{}ll@{}}
+\toprule
+Declaration & File \\
+\midrule
+\LeanIndexRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Secondary material}\label{app:secondary}
+
+\subsection{The workload (measured)}\label{app:census}
+
+Two runs over the 200 slots supply the data. The first timed programs and system calls on one core with everything compiled in advance.
+The second ran in an interpreter that tracks which 8-byte words each transaction reads and writes. Both reproduced the signed bank hash
+of every slot. Counts are exact. Times are good to a few percent, since the machine was shared, and include about 10~ns for reading the
+clock around each system call. Solana's cost model charges 6.83 billion units for these blocks, because it adds units for signatures,
+locks and data.
+
+\begin{table*}[t]
+\caption{The programs that take the most time in 200 slots. Calls are top-level and nested; token instructions that the runtime executes itself are counted for the token programs. The census identifies some programs only by address.}\label{programs}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l*{8}{>{\raggedleft\arraybackslash}X}@{}}
+\toprule
+Program & Top level & Nested & M units & \% units & ms & \% time & \textmu{}s per call & ns per unit \\
+\midrule
+\code{dammHkt7}, proprietary AMM & 213,602 & 0 & 2,620.7 & 43.3 & 2,342 & 31.0 & 11.0 & 0.89 \\
+PumpSwap & 8,039 & 9,581 & 565.6 & 9.3 & 502 & 6.7 & 28.5 & 0.89 \\
+Associated Token Account & 22,727 & 1,263 & 291.0 & 4.8 & 327 & 4.3 & 13.6 & 1.12 \\
+Pump.fun & 2,956 & 6,585 & 271.8 & 4.5 & 275 & 3.6 & 28.8 & 1.01 \\
+\code{EtrnLzgb} & 7,559 & 3,892 & 201.8 & 3.3 & 185 & 2.5 & 16.2 & 0.92 \\
+Jupiter v6 & 3,843 & 5,840 & 54.9 & 0.9 & 175 & 2.3 & 18.1 & 3.20 \\
+Raydium CLMM & 1,070 & 1,666 & 114.7 & 1.9 & 142 & 1.9 & 52.0 & 1.24 \\
+Orca Whirlpool & 565 & 2,055 & 93.1 & 1.5 & 120 & 1.6 & 45.6 & 1.28 \\
+BisonFi & 2,493 & 2,873 & 175.8 & 2.9 & 116 & 1.5 & 21.5 & 0.66 \\
+Meteora DLMM & 410 & 4,170 & 83.2 & 1.4 & 112 & 1.5 & 24.5 & 1.35 \\
+Raydium CPMM & 514 & 2,596 & 72.5 & 1.2 & 89 & 1.2 & 28.8 & 1.23 \\
+SPL Token & 20,763 & 96,911 & 15.0 & 0.2 & 67 & 0.9 & 0.6 & 4.48 \\
+Token-2022 & 5,790 & 46,406 & 129.4 & 2.1 & 63 & 0.8 & 1.2 & 0.49 \\
+Meteora DAMM v2 & 1,662 & 2,048 & 27.3 & 0.5 & 60 & 0.8 & 16.3 & 2.21 \\
+\code{BevFQ2LK} & 5,464 & 0 & 7.4 & 0.1 & 40 & 0.5 & 7.2 & 5.32 \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\para{Programs.} The distribution is skewed (Table~\ref{programs}), and its tail is slow: the 710 programs outside the thirty largest
+account for 12.0\% of units but 27.8\% of time, since they run cold and call the runtime more often per unit. Time per unit varies by
+more than a factor of ten, so compute units are a poor predictor of time.
+
+\begin{table}[t]
+\caption{The system calls that take the most time.}\label{syscalls}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+System call & Calls & ms & ns each \\
+\midrule
+\code{sol\_memcpy\_} & 19,795,438 & 476.8 & 24 \\
+\code{sol\_invoke\_signed\_rust} & 192,498 & 227.0 & 1,194 \\
+\code{sol\_try\_find\_program\_address} & 180,685 & 170.7 & 954 \\
+\code{sol\_invoke\_signed\_c} & 49,533 & 97.6 & 2,017 \\
+\code{sol\_memcmp\_} & 2,148,104 & 78.1 & 37 \\
+\code{sol\_secp256k1\_recover} & 766 & 62.5 & 88,140 \\
+\code{sol\_log\_} & 352,308 & 35.7 & 102 \\
+\code{sol\_memset\_} & 1,050,447 & 33.9 & 32 \\
+\code{sol\_sha256} & 226,320 & 19.1 & 86 \\
+\code{sol\_get\_clock\_sysvar} & 290,645 & 11.7 & 41 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\para{System calls.} Programs copy memory 19.8 million times (Table~\ref{syscalls}). All memory calls together take about 0.6 of
+7.6~seconds, timer included. Calls into other programs, 242,031 in the two calling conventions, cost one to two microseconds each, not
+counting the callee.
+
+\begin{table*}[t]
+\caption{What orders consecutive transactions on the longest chains of 200 slots. Time is that of the later transaction.}\label{chains}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+ & \multicolumn{4}{c}{By number} & \multicolumn{4}{c}{By time} \\
+Shared state & edges & \% & ms & \% & edges & \% & ms & \% \\
+\midrule
+one proprietary AMM & 24,053 & 70.3 & 2,622 & 86.4 & 24,237 & 83.9 & 2,699 & 75.8 \\
+other pools & 7,862 & 23.0 & 214 & 7.0 & 3,006 & 10.4 & 258 & 7.2 \\
+other program state & 457 & 1.3 & 46 & 1.5 & 460 & 1.6 & 96 & 2.7 \\
+token accounts & 969 & 2.8 & 57 & 1.9 & 383 & 1.3 & 56 & 1.6 \\
+tip accounts & 64 & 0.2 & 5 & 0.2 & 88 & 0.3 & 16 & 0.4 \\
+fee payer's own chain & 569 & 1.7 & 47 & 1.6 & 556 & 1.9 & 51 & 1.4 \\
+other System accounts & 201 & 0.6 & 8 & 0.3 & 107 & 0.4 & 9 & 0.3 \\
+barriers & 58 & 0.2 & 5 & 0.2 & 58 & 0.2 & 37 & 1.0 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\para{Chains.} For every slot we take the longest chain by number of transactions and by time (Table~\ref{chains}). One fee payer sends
+86\% of the market maker's updates, 119 in a slot, and those alone are 66\% of the critical path. The three busiest accounts
+(Table~\ref{accounts}) are named by the same transactions, so a scheduler that found a way around one would still be held by the other
+two. 145 stretches of 64 or more transactions contain 24,451 of the transactions on the chains (Table~\ref{stretch}), less than one per
+slot.
+
+\begin{table}[t]
+\caption{Accounts on the longest chains by number. ``Alone'' counts edges that no other account explains.}\label{accounts}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Account & Owner & Edges & Alone & ms \\
+\midrule
+\code{895iPhzw} & prop AMM dammHkt7 & 23,729 & 92 & 2,571 \\
+\code{DZ7XfUqy} & prop AMM dammHkt7 & 23,617 & 0 & 2,562 \\
+\code{9ZmkAjch} & System & 21,303 & 511 & 2,302 \\
+\code{3xcF5HdR} & prop AMM dammHkt7 & 8,063 & 0 & 874 \\
+\code{FNrcQDHN} & prop AMM dammHkt7 & 6,132 & 0 & 664 \\
+\code{H2jHE8Dp} & Token-2022 & 2,838 & 720 & 61 \\
+\code{5YxQFdt3} & Pump fees & 2,386 & 888 & 66 \\
+\code{5csnFLkQ} & Pump.fun & 1,044 & 0 & 25 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Stretches of the longest chains, by number, that one account explains.}\label{stretch}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Transactions in the stretch & Stretches & Transactions \\
+\midrule
+2--3 & 2,091 & 4,930 \\
+4--7 & 828 & 4,098 \\
+8--15 & 237 & 2,411 \\
+16--31 & 47 & 982 \\
+32--63 & 16 & 725 \\
+64 or more & 145 & 24,451 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table*}[t]
+\caption{For each edge of the longest chains by number: what the earlier transaction changed in the accounts the two share.}\label{edges}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l*{5}{>{\raggedleft\arraybackslash}X}@{}}
+\toprule
+Edge & Edges & Later one reads changed data & of these, 1 to 8 words & Only lamports, size or owner changed & Nothing visible changed \\
+\midrule
+one proprietary AMM & 24,053 & 23,662 & 23,652 & 107 & 284 \\
+other pools & 7,862 & 274 & 192 & 3,707 & 3,881 \\
+other program state & 457 & 56 & 48 & 96 & 305 \\
+token accounts & 969 & 16 & 16 & 73 & 880 \\
+tip accounts & 64 & 0 & 0 & 39 & 25 \\
+fee payer's own chain & 569 & 0 & 0 & 569 & 0 \\
+other System accounts & 201 & 0 & 0 & 16 & 185 \\
+barriers & 58 & 0 & 0 & 0 & 58 \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\begin{table*}[t]
+\caption{The four accounts that consecutive quote updates of the market maker share.}\label{maker}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Account & Reads & Writes & Changes \\
+\midrule
+\code{895iPhzw} & the word at 0 & the word at 0 & nothing, in 26,616 transactions \\
+\code{DZ7XfUqy} & the header of a ring, at 0 to 24 & the header and an entry & the cursor at 8 and 16, and the entry \\
+one of several & 29 words & the same 29 & the word at 40 \\
+fee payer &  &  & its lamports \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\para{What the later transaction reads.} Table~\ref{edges} compares the words that a transaction read with those its predecessor changed.
+Consecutive updates of the market maker share four accounts (Table~\ref{maker}). Pools are locked far more often than they are changed:
+of 7,862 edges that are due to other pools, 274 carry pool data that the later transaction reads. The other 96.5\% are mostly arbitrage
+attempts that look at the reserves and find nothing to do.
+
+\begin{table}[t]
+\caption{Accounts acquired for writing in 200 slots, by size, counted when they were released.}\label{sizes}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Size & Changed & MB & Not changed & MB \\
+\midrule
+up to 256 bytes & 184,744 & 29 & 465,162 & 73 \\
+to 1 KiB & 16,294 & 8 & 60,991 & 36 \\
+to 4 KiB & 150,842 & 498 & 85,153 & 161 \\
+to 16 KiB & 10,052 & 76 & 99,890 & 836 \\
+to 64 KiB & 848 & 23 & 669 & 16 \\
+to 256 KiB & 588 & 60 & 26,867 & 4,804 \\
+to 1 MiB & 26,905 & 13,329 & 207 & 132 \\
+larger & 1,142 & 1,757 & 204 & 283 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\para{What locks make the host do.} An account locked for writing is made private before it is written, copied back if it changed, and
+hashed (Table~\ref{sizes}). The 13,329~MB in the class up to 1~MiB are the market maker's ring, which changes every time by about 4~KB.
+The 4,804~MB in the class below are its first account, which never changes. The slots carry 196,021 signatures by 13,804 keys, and the
+three busiest keys made a quarter of them.
+
+\subsection{The compiler}\label{app:compiler}
+
+\begin{table}[t]
+\caption{Differences between the four bytecode versions, as the reference semantics defines them. A dot marks a version that has the feature.}\label{versions}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}Xcccc@{}}
+\toprule
+Feature & v0 & v1 & v2 & v3 \\
+\midrule
+Program moves \code{r10} itself &  & $\bullet$ & $\bullet$ &  \\
+Product, quotient and remainder class &  &  & $\bullet$ &  \\
+Explicit sign extension of 32-bit results &  &  & $\bullet$ &  \\
+\code{sub} with an immediate has operands swapped &  &  & $\bullet$ &  \\
+No \code{neg}, \code{le} or \code{lddw} &  &  & $\bullet$ &  \\
+Memory opcodes moved &  &  & $\bullet$ &  \\
+\code{callx} register in the source field &  &  & $\bullet$ &  \\
+\code{callx} register in the destination field &  &  &  & $\bullet$ \\
+System calls resolved statically &  &  &  & $\bullet$ \\
+Compare and branch on 32 bits &  &  &  & $\bullet$ \\
+Read-only data at address 0 &  &  &  & $\bullet$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\para{Bytecode versions.} The same bytes can mean different things in different versions (Table~\ref{versions}): \code{sub r1, 5} computes
+\code{r1 - 5} in versions 0, 1 and 3 and \code{5 - r1} in version 2. The second half of the wide load \code{lddw} is not an
+instruction, but control can reach it; the semantics halts there after charging one unit.
+
+\begin{table}[t]
+\caption{Idioms that the last pass of \code{Full} fuses.}\label{macros}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}lX@{}}
+\toprule
+Group & What is recognized \\
+\midrule
+Rotates & two shifts and an \code{or}, in 64 and 32 bits \\
+Selection & a branch around one or two moves: conditional move, Boolean result, saturating subtraction, minimum, maximum \\
+Extension & pairs of shifts that extend from 8, 16 or 32 bits, with sign or zero \\
+Fields & shift and mask \\
+Address arithmetic & shift and add; copy and add a constant \\
+Wide arithmetic & 128-bit addition and subtraction with carry \\
+Division & 64- and 32-bit division by a constant \\
+Key comparison & four 8-byte loads from each of two addresses, compared, and a branch \\
+Pairs & two adjacent 8-byte loads or stores through one window \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\para{Idioms.} An idiom of Table~\ref{macros} covers several positions, and a branch into its middle would find instructions that are no
+longer there. Each candidate is accepted only with a proof that no edge of the control-flow graph enters it from outside. For division by
+a constant the compiler computes a multiplier, checks it, and falls back to a division instruction if the check fails;
+\decl{chooseUdiv64Magic\_isSome} proves that it never does for a divisor other than zero.
+
+\begin{table}[t]
+\caption{Register use on x86-64.}\label{regs}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}l>{\RR}X@{}}
+\toprule
+Host & Holds \\
+\midrule
+\code{rbx}, \code{rdi}, \code{rsi}, \code{r8}--\code{r14} & guest \code{r0} to \code{r9} \\
+\code{rbp} & host address of the current frame's top \\
+\code{r15} & compute units left \\
+\code{rdx}, \code{rcx} & the two windows \\
+\code{rax} & scratch \\
+\code{xmm5}, \code{xmm6} & windows across multiplications, divisions and shifts \\
+\code{xmm7}--\code{xmm12} & windows of earlier groups of accesses \\
+\code{xmm13}--\code{xmm15} & copies of stack slots \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\para{Registers and branches.} On x86-64 the ten general registers of the guest are pinned to host registers (Table~\ref{regs}), and
+vector registers hold what has to survive. x86-64 branches have a short and a long form, chosen by a fixpoint computation. ARMv8-A
+conditional branches reach 1~MiB, less than some mainnet programs, so its code is laid out in islands of at most 640~KiB, each with its
+own cold code. On ARMv8-A the lookup of a region tries the guess before anything else, which takes 21 instructions instead of 33.
+
+\begin{table}[t]
+\caption{Modes, with the size of native code for the 106 programs of one mainnet slot and the time to compile them all on 16 cores.}\label{modes}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}lXrr@{}}
+\toprule
+Mode & What it does & MB & ms \\
+\midrule
+\code{Lazy} & one scan ahead; compiles regions of up to 24 blocks when first reached & 9.36 & 28.5--65.7 \\
+\code{Compact} & every block, no optimizer, compact tables & 92.99 & 274.6--336.1 \\
+\code{Quick} & one optimizing walk & 187.02 & 1,259.6 \\
+\code{Full} & all passes & 248.34 & 1,961.8 \\
+\code{Tiered} & \code{Lazy} first, then \code{Quick} and \code{Full} in the background &  &  \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\para{Modes.} \code{Lazy} and \code{Compact} compile fast and optimize little (Table~\ref{modes}); \code{Tiered} replaces their code by
+that of the other two. For the same programs Agave's compiler takes 373.6~ms on one thread and produces 235.81~MB.
+
+\begin{table}[t]
+\caption{What a backend may assume of an intermediate program. Each clause is proved for the output of both pipelines on verified programs.}\label{irwf}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}lX@{}}
+\toprule
+Clause & Meaning \\
+\midrule
+\code{operands} & operand shapes are ones the decoder or optimizer writes \\
+\code{tails} & a paired access or key comparison stands before the accesses it was fused from \\
+\code{fits} & no operation caches a window for later ones or costs more than a unit per position \\
+\code{frames} & unchecked frame accesses stay in the current frame \\
+\code{rawOps}, \code{text} & with indirect calls, the original text is well formed where control may land \\
+\code{heads} & blocks start at operations \\
+\code{slots\_lt} & at most 64 MiB of text \\
+\code{noGaps} & no gaps between stack frames \\
+\code{callDepth\_pos} & room for at least one frame \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\para{What a backend may assume.} A backend is proved for every intermediate program that satisfies \decl{TargetIrWf}
+(Table~\ref{irwf}), the interface being \decl{VerifiedTarget}. In its first form this obligation was false: running random intermediate
+programs natively showed some that no pass produces and that the backend compiled wrongly. Most clauses were added because something went
+wrong without them. \decl{scribble\_excluded}, \decl{gapped\_excluded} and \decl{depth\_gap} are proved examples: a system call that
+aborts and changes \code{r10} on the way, a program whose indirect call returns to a position that starts no block, and a call depth of
+zero.
+
+\para{Memory calls in machine code.} A routine that answers short copies, fills and comparisons inside the x86-64 image exists with its
+proofs (\decl{copy\_whole}, \decl{set\_whole}, \decl{cmp\_whole}). The emitter does not place it in images at the commit described here.
+
+\para{Proof engineering.} The development has 890 Lean files, and 545 of them belong to the backends. A verified SAT procedure would
+require trusting compiled code, so tactics turn fixed-width arithmetic into linear arithmetic over natural numbers, whose proofs the
+kernel checks. For small programs the kernel evaluates the compiler and nothing is left to assume: \decl{windowed\_run} is an optimized
+program of seven instructions with a shared check, \decl{pair\_run} stores two words into a copy-on-write account, and
+\decl{spin\_loop\_run} is an unrolled loop, right for every counter and every meter.
+
+\subsection{Anatomy of the defects}\label{app:defects}
+
+\para{1. Stale flags.} x86-64 arithmetic sets the zero flag, so the emitter leaves out the compare of a value with zero right after the
+instruction that computed it. A second rule says that adding or or-ing the constant zero needs no instruction. Together they leave a
+branch that reads the flags of whatever came before:
+
+\begin{lstlisting}
+guest                  emitted
+  sub64 r1, 1            sub rdi, 1
+  jeq   r1, 0, target    je  target
+  or64  r1, 0            (nothing)
+  jeq   r1, 0, target    je  target   ; wrong
+\end{lstlisting}
+
+The proof needs that the zero flag equals ``the result is zero'' after the first half, and \decl{fusedFlagsExact} now names the condition
+under which that holds. No compiler writes an \code{or} with zero in front of a branch on the same register.
+
+\para{2. A stale window.}
+
+\begin{lstlisting}
+r6 = [r1]       ; window A over the account
+r7 = [r3]       ; window B over another account
+[r4] = r2       ; plain store, and r4 == r1
+r0 = [r1]       ; through window A: must be r2
+\end{lstlisting}
+
+See Section~\ref{sec:defects}. The reference interpreter knows no copy-on-write, so a comparison with it finds the error only if the
+harness supplies a shared account and models its move.
+
+\para{3. Equal keys that compare unequal.} Comparing two public keys takes the guest sixteen instructions, which \code{Full} fuses into
+one vector comparison. If its check misses, the replay has to reconstruct the first load, and it took the destination register from the
+first exclusive or. An exclusive or has two operand orders; the matcher accepted both and the replay assumed one. In the other order two
+equal keys came out as different. The regression test tries every order with keys that run into another region or past the end of theirs.
+
+\para{4. Sixteen bits of refund.} The stub that refunds a trap finds the amount in a table whose field has 16 bits, and a block can be
+longer than 65,535 instructions. \decl{allocFaultStub\_refund} states that the parts of the refund add up to its value, which needs a bound
+that nothing supplied.
+
+\para{5. A branch into a fused idiom.}
+
+\begin{lstlisting}
+0: jeq   r2, 0, → 2
+1: and64 r1, 7      ┐ fused into
+2: jeq   r1, 0, → 4 ┘ one operation
+\end{lstlisting}
+
+The fusion pass checked for branches into an idiom only in programs with indirect calls. The simulation assumes that control enters at the
+first instruction and asked for this fact in every program. \decl{interiorTarget\_not\_fused} keeps the example.
+
+\para{6. Units left, but not reported.} When units do not cover the dearest way through a block, a cold path replays it one instruction at
+a time. If the guest took the cheaper side of a conditional move, the replay reached the end of the block with units left and stopped there
+with ``out of units''. The budget has to fall in a window of one unit; the test for it runs small programs with every budget from zero up.
+
+\para{7. Faults without a position.} In the same path some instructions jumped straight to the shared exits when they failed, without writing
+position and kind of the fault. The jump had a reach of 1~MiB, and in a larger image its displacement was truncated. Two sites in the
+compiled \code{jupiter\_v6.so} were affected. The reach of a branch is a premise of its encoding theorem.
+
+\para{8. Half of a wide load.}
+
+\begin{lstlisting}
+0: lddw r0, 5      ; two positions, 0 and 1
+2: exit
+3: call → 1        ; accepted by the verifier, traps
+\end{lstlisting}
+
+The planner started a block at the target of every call, also of one that never runs, and so cut the \code{lddw} in half. That every block
+starts at an instruction does not follow from what was known of a program (\decl{headsWf\_not\_free}); \decl{wide\_not\_cut} keeps the
+regression. An attacker can write such a call, and a validator with \code{trjitt} would have disagreed with one without.
+
+\para{9. Escape from the guest stack.}
+
+\begin{lstlisting}
+     mov64 r1, 3
+L:   add64 r10, -4096
+     stxdw [r10], r0
+     add64 r1, -1
+     jne   r1, 0, L
+\end{lstlisting}
+
+See Section~\ref{sec:defects}. Frame accesses are now lowered for versions 0 and 3 only, and \decl{optimized\_manualFrames\_checked} shows
+that no unchecked access is left in programs of the others. The entry points refuse to run unless the stack holds every frame the program
+can reach.
+
+\para{10. Metering of a replayed key comparison.} On ARMv8-A the replay of a key comparison checks the meter for the whole idiom before it loads, while the
+guest alternates between paying and loading. A program that can pay for the first load, and faults on it, should report an access
+violation; this code reports that units ran out. The check of Section~\ref{coverage-check} refuses every block that needs it. A check whose
+acceptance is proved sound does not have to know what is wrong with what it refuses.
+
+\para{11. Keys that agree in one word.} Differences appeared in closing an account and burning, when the owner shares a word with the
+system program or the incinerator; in Token-2022 transfers, burns and initializations, when a permanent delegate has a word of zeros; and in
+initialization, when the rent threshold is not the usual one. The guard that repaired the C code is ``equal, or no word in common''. A
+first repair compared only the first word, and the fuzzer, taught to make such keys, found it wrong as well, because one program starts with
+the second.
+
+\subsection{Overlapping region tables (proved, for a model)}\label{app:overlap}
+
+\begin{figure}[t]
+\centering
+\input{figures/pieces}
+\caption{An account of three chunks whose middle chunk is private, as native code sees it.}\label{pieces}
+\end{figure}
+
+An access must lie inside one entry of the table. If the pieces of an account were disjoint, an 8-byte load across the end of a chunk would
+be refused in the middle of the account. So an entry that calls the host on a store goes on to the end of the account, and the last seven
+bytes of a private run belong to the entry after it (Figure~\ref{pieces}). All entries map an address to the same place. A load through any
+entry that holds it reads the right host address (\decl{overlap\_lookup\_load\_sound}), and the x86-64 search, which takes the last entry
+that starts at or below the address, always finds one (\decl{last\_holds}), for a store to a private chunk the direct one
+(\decl{last\_direct}). The ARMv8-A search takes the first entry that holds the access, and there the construction fails
+(\decl{first\_match\_refuses\_marked}), so accounts are split on x86-64 only. Nothing in the construction is optional: letting a private
+run extend past its end loses writes (\decl{tooth\_run\_past\_its\_end}), and trimming either kind of piece refuses legal loads
+(\decl{tooth\_run\_not\_trimmed}, \decl{tooth\_trapping\_piece\_stops}).
+
+\subsection{Specializing a program to a slot (proved)}\label{app:slotspec}
+
+During a slot most of what a program reads does not change from call to call: owners, flags, headers of pools and mints, sysvars, the
+discriminator of the instruction. \decl{specializeProg} evaluates a program on that part, with a mark on every byte that varies, explores both
+sides of branches on marked data, closes loops by widening, and removes what cannot be reached. The analysis is not trusted; a certificate
+is checked. On 325 recorded forms of call with 405 calls, taken from nine programs, every residual gave the recorded outcome. For Token-2022
+transfers without an active hook 97.6 to 98.1\% of the reachable instructions go away and the call is proved to invoke nothing; for Raydium
+CPMM swaps 73.2 to 73.3\% go away, with every callee known; for Raydium CLMM nothing does. Code that does not run costs little, so the residual
+runs as fast as the original. What helps is starting behind the common prefix, from a stored state: 1.24 to 1.27 times as fast on SPL Token.
+
+\subsection{Merged graphs (measured)}\label{app:graphs}
+
+A node's tree of operations is written while the program is followed:
+
+\begin{lstlisting}
+inductive GTree where
+  | op (o : GOp) (k : GTree)
+  | br (w32 : Bool) (c : JmpCond) (a b : Vl) (yes no : GTree)
+  | jump (j : Nat) (args : Array Vl)
+  | done (r0 units : Vl)
+  | call (h : UInt32) (regs : Array Vl) (units : Vl)
+         (j : Nat) (args : Array Vl)
+  | miss
+\end{lstlisting}
+
+A graph made by somebody else can be decided by \decl{certifyKind}, which accepts a small program with a loop by evaluation in the kernel and
+refuses five broken ones. On recorded mainnet runs, with three runs to learn from, 28 of 37 kinds of call got code that hit on runs it had not
+seen, and 69 of the 90 runs kept back hit. None was wrong. Making a graph and its code took 2.9~ms in the middle case and 161~ms for the
+largest.
+
+\subsection{Eight lanes of AVX-512 (operations proved, bytes tested)}\label{vector}
+
+The eight-lane backend keeps each guest register of eight instances in one 512-bit register, for simulation and price quotes. Lanes that take
+different branches are separated by an opmask and run together again when they meet. The eight copies of a guest word lie in one 64-byte line,
+so an access at an address that all lanes share is a single aligned load or store.
+
+\begin{table}[t]
+\caption{Eight simultaneous runs: nanoseconds per run on one Zen~5 core at 4.0~GHz, medians of 4,000 rounds.}\label{simd}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xrrrr@{}}
+\toprule
+Program & Units & 8 $\times$ scalar & 8 lanes & Ratio \\
+\midrule
+SPL Token transfer & 105 & 62.6 & 216.6 & 0.29 \\
+Token-2022 transfer with fee & 3,540 & 1,178.5 & 2,253.0 & 0.52 \\
+Loop whose lanes diverge & 10,856 & 1,247.4 & 2,052.6 & 0.61 \\
+64-bit mixing & 123,009 & 24,090.5 & 5,112.1 & 4.71 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+On a compute-dense loop the backend is 4.7 times as fast as scalar code, and on a plain token transfer 3.5 times slower (Table~\ref{simd}),
+because the first access to each span of 64 bytes costs 115 to 240~ns. On-chain programs are mostly of the second kind.
+\decl{native\_run\_sound} is about the selected operations. \decl{decode\_encode} shows that a decoder written from the manual recovers every
+encodable instruction, and \decl{encode\_prefix\_free} that no instruction's bytes begin with another's. There is no external model of
+AVX-512 here, so the meaning of each operation is a definition of ours; 59,130 encodings are compared with an independent assembler.
+
+\subsection{Direct code for AMD RDNA~2 (proved on our model)}
+
+For straight-line programs with forward branches in version 3, \code{trjitt} writes the machine code of an RDNA~2 GPU itself. Memory on this
+target is asynchronous: a load returns at once, and a wait instruction blocks until enough loads have arrived. Reading a register too early is
+not an error that hardware reports. \decl{asyncWave\_eq\_syncWave\_of\_waitcnt} proves that code which passes a syntactic check of its waits
+behaves on every schedule as if memory were synchronous, and \decl{concurrentDispatch\_confluent\_of\_disjoint\_lanes} that waves whose lanes
+write to disjoint words end in the same memory on every schedule. \decl{compileSbpfToRdna2\_sound} puts these together: the output of the
+compiler decodes, never races, and gives every lane what the reference interpreter computes. Overlapping writes do race in the model
+(\decl{concurrentDispatch\_races\_on\_overlap}). Decoder and semantics derive from AMD's machine-readable description; the model of the memory
+pipeline is ours.
+
+\subsection{Quotes and cryptography on a GPU (tested)}\label{gpu}
+
+\begin{table}[t]
+\caption{Quotes per second on an AMD Radeon RX 6750 XT in batches of 16,384, host to host.}\label{quotes}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xrrr@{}}
+\toprule
+Call & ms & on device & Rate \\
+\midrule
+PumpSwap swap, 7 nested calls & 9.23 & 8.67 & 1.78 M/s \\
+Whirlpool swap with a transfer fee, 3 nested calls & 8.15 & 7.61 & 2.01 M/s \\
+Whirlpool swap, 2 nested calls & 7.17 & 6.67 & 2.29 M/s \\
+Pump.fun purchase, 2 nested calls & 5.02 & 4.64 & 3.26 M/s \\
+Raydium CPMM with address search & 4.27 & 3.72 & 3.84 M/s \\
+Token-2022 transfer with fee & 0.81 & 0.42 & 20.3 M/s \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+What a given swap would return for thousands of amounts are independent questions. A library generates Vulkan shaders for whole programs,
+including their calls into others, and answers batches of them (Table~\ref{quotes}), with every receipt checked against a processor's result.
+These are quotes against one starting state, not swaps that follow each other.
+
+\begin{table}[t]
+\caption{Co-processor kernels on a Radeon RX 6750 XT, against eight threads of an i9-12900 without AVX-512.}\label{gpucrypto}
+\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xrrr@{}}
+\toprule
+Primitive & On device & With copy & Factor \\
+\midrule
+Account hashes, 165 bytes & 44.4 M/s & 12.2 M/s & 16.2$\times$ \\
+Ed25519 verification & 1.17 M/s & 1.13 M/s & 3.0$\times$ \\
+Reed--Solomon coding, 32:32 & 463 Gbit/s & 17 Gbit/s & 3.9$\times$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\code{emberdancer} also contains Vulkan kernels for the cryptography of a validator (Table~\ref{gpucrypto}). They agree bit for bit with the
+CPU code on their tests, among them 1,443 published edge cases for Ed25519. On a CPU with AVX-512 one core verifies about 130,000 per second, so
+that eight come close to the GPU.
+
+\subsection{Split execution (measured)}\label{app:split}
+
+\begin{table}[t]
+\caption{The library for split execution on 65,536 swaps by as many users: milliseconds per phase, and swaps per second.}\label{threads}
+\centering\footnotesize\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+Threads & Pre & Reduce & Post & All & Swaps/s \\
+\midrule
+1 & 174.9 & 4.85 & 21.2 & 200.9 & 326,243 \\
+3 & 82.9 & 4.79 & 10.5 & 98.2 & 667,515 \\
+8 & 76.9 & 4.88 & 7.6 & 89.3 & 733,611 \\
+16 & 65.1 & 5.95 & 5.2 & 76.2 & 859,616 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{threads} shows the library alone on a server. The ordered phase stays at 5~ms for 65,536 swaps; the first phase, which reads accounts
+and answers address queries, is bound by memory.
+
+\para{Concentrated liquidity on real accounts.} The reducer of Section~\ref{clmm} reads pools, ticks, vaults and token accounts from a snapshot.
+By default it only predicts the state that each transaction will meet; the transactions then execute side by side and are accepted in order if
+the prediction held, so units and bytes are the programs' own. On 377 captured transactions of 192 blocks and on 120,832 swaps derived on the 56
+pools of those blocks, no outcome, fee or byte differed from sequential execution. For 2,048 users on one Whirlpool pool a swap takes 34~\textmu{}s in
+order, 12~\textmu{}s with eight threads confirmed in this way, and 0.65~\textmu{}s reduced without execution, which gives no units.
+
+\subsection{Inside the validator}\label{app:validator}
+
+\begin{table}[t]
+\caption{States of a program's native word.}\label{word}
+\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}l>{\RR}X>{\RR}X@{}}
+\toprule
+State & Meaning & Left by \\
+\midrule
+0 & nothing requested & first use, which queues a request \\
+pending & request queued or running & compiler: ready or rejected \\
+ready & directory index and generation & eviction, which changes the generation \\
+rejected & the compiler does not take this program & --- \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\para{One word per program.} The state of a program's code is one 32-bit word in its record in the program cache (Table~\ref{word}). A
+compiler publishes by a compare-and-swap of exactly the request it was asked to serve. The runtime of a Lean library starts a thread and opens
+files on first use, so the compiler tile lets it do so, forks, and continues in the child, which then enters a policy that allows heap management
+and one store file.
+
+\para{Stacks.} Native code runs on a stack of its own, and calls back into C on the original one. Stack and heap of a program, 256~KiB each, must
+be zero for the next one. The host opens to stores only as much as the program used in earlier runs, and a store beyond that calls the host.
+
+\para{Copies.} Over the 200 slots, commits of large accounts copy 386~MB by chunks and 304~MB whole. A check build compares every byte of each
+tracked account at every commit.
+
+\para{Hashes.} After a block, the validator updates a hash over all accounts. The tiles share a table of the hashes of recent versions, and hash
+trees of recent versions of large accounts, 120~MiB in all, so that only changed pieces of 1~KiB are hashed again. An account of 516~KiB with one
+changed piece takes 14~\textmu{}s instead of 91 to 105.
+
+\para{Signatures.} Eight signatures are verified at once with AVX-512. For keys that sign often the tiles share tables of multiples of the key,
+with which a group of eight takes 60 point doublings instead of 252. On one core all signatures of the 200 slots take 1.02~s instead of 1.67.
+
+\para{Derived addresses.} A shared table of 32,768 derived addresses leaves 48,428 derivations to compute instead of 96,992.
+
+\para{Chains.} The scheduler finds transactions that wait only for each other and sends up to 128 of them to one tile, where those on traces run
+on one copy of the accounts and commit once. On the 200 slots, 80 to 120 traces carried about 24,000 transactions, 18\% of all.
+
+\begin{table}[t]
+\caption{Units that Token-2022 charges for an extension it finds, on top of 54 per entry passed.}\label{tokencost}
+\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xr@{}}
+\toprule
+Lookup & Units \\
+\midrule
+Transfer: fee, pause switch, permanent delegate, hook & 260, 68, 80, 73 \\
+Transfer: CPI guard of the source, memo switch of the destination & 86, 68 \\
+Burn: pause switch, permanent delegate, CPI guard & 68, 80, 86 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\para{Token-2022 in C.} The program finds an extension by walking a list from its start, at 54 units per entry passed, and charges a constant for
+each it was looking for and found (Table~\ref{tokencost}). The C code that uses this rule is tested, not proved, and is off unless asked for.
+
+\para{Dropped.} Some ideas did not survive measurement. Comparing before copying: reading both copies of a large account takes as long as writing
+one, 19.0~\textmu{}s either way. Tracking both ends of the heap cost 1.3\% more cycles in total. Placing a transaction on the tile that holds its
+accounts in cache changed nothing measurable. Letting transactions that only add to an account run side by side would shorten the longest chains
+of the 200 slots from 34,433 transactions to 34,426.
+
+\subsection{Replay, further measurements}\label{app:replay}
+
+\begin{table*}[t]
+\caption{Step by step. Steps 3 to 7 each add one thing to the step before, at eight execution tiles. The time for a slot is the median, the factor is against one upstream tile.}\label{ablation}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}rlrrrr>{\raggedright\arraybackslash}X@{}}
+\toprule
+ & Configuration & Total, s & Slot, ms & Trans./s & Factor & Remark \\
+\midrule
+0 & upstream, 1 tile & 28.41 & 142 & 4,820 & 1.00$\times$ & 150 \textmu{}s to execute a transaction \\
+1 & upstream, 4 tiles & 11.23 & 67 & 12,200 & 2.53$\times$ & near the parallelism that locks admit \\
+2 & upstream, 8 tiles & 10.94 & 67 & 12,500 & 2.60$\times$ & tiles wait for chains \\
+3 & + changes always on & 9.96 & 61 & 13,800 & 2.85$\times$ & polling, shared addresses, chunk copies, signer tables, hash trees \\
+4 & + token programs in C & 9.85 & 60 & 13,900 & 2.88$\times$ & ranges overlap: nothing measurable while programs are interpreted \\
+5 & + \code{trjitt}, first boot & 4.31 & 18 & 31,800 & 6.59$\times$ & compiles some 130 programs while they are being replayed \\
+6 & + stored code & 3.38 & 17 & 40,600 & 8.41$\times$ & loads 1.01 GiB of code before the first slot \\
+7 & + synthesized traces & 2.35 & 9.3 & 58,300 & 12.1$\times$ & chains run as units \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+Table~\ref{ablation} adds the parts one at a time. The compiler brings the largest step.
+
+\begin{table}[t]
+\caption{Mean time per transaction in \textmu{}s, upstream and \code{emberdancer} (warm store, no traces).}\label{stages}
+\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Stage & 1 tile & 4 tiles & 8 tiles \\
+\midrule
+Execute & 150 $\to$ 52 & 152 $\to$ 55 & 154 $\to$ 58 \\
+Load accounts & 13.7 $\to$ 5.3 & 15.5 $\to$ 5.8 & 18.2 $\to$ 8.0 \\
+Pre-checks & 2.2 $\to$ 2.2 & 2.3 $\to$ 2.3 & 2.5 $\to$ 2.5 \\
+Commit & 5.1 $\to$ 1.9 & 5.8 $\to$ 2.5 & 6.1 $\to$ 2.8 \\
+\code{replay} to tile and back & 1.9 $\to$ 2.1 & 3.6 $\to$ 4.7 & 7.6 $\to$ 11.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Signatures and hashes, in ms of tile time per slot, before and after the signer tables with remembered hashes, and after the hash trees. The first column is from an earlier series.}\label{sigs}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+ & Before & + tables & + trees \\
+\midrule
+Transaction signatures & 8.4 & 6.2 & 6.1 \\
+Account hashes & 9.2 & 6.2 & 4.6 \\
+Vote rewards & 3.6 & 3.6 & 3.5 \\
+Certificates & 0.9 & 1.0 & 0.9 \\
+Together & 22.1 & 17.0 & 15.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Four changes, each against the build before it: seconds for the 200 slots with eight tiles.}\label{steps}
+\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xlrr@{}}
+\toprule
+Change & Commit & Before & After \\
+\midrule
+Traces for version 1 transactions, tips, derived addresses & \code{0491e0d} & 2.77 & 2.56 \\
+Copy only written chunks & \code{57e74a5} & 2.76 & 2.46 \\
+Signer tables, remembered hashes & \code{e6687d9} & 2.60 & 2.43 \\
+Hash trees & \code{2838408} & 2.45 & 2.35 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+One stage has become slower (Table~\ref{stages}). The way from the scheduler to a tile and back takes 11.6~\textmu{}s with eight tiles, against 7.6 for
+upstream: the scheduler is a single core, and the faster the tiles are, the more often they ask it for work. Table~\ref{sigs} gives the time for
+signatures and hashes, and Table~\ref{steps} four recent changes, each measured in turn with the build before it.
+
+\begin{table*}[t]
+\caption{Milliseconds per pass and ratio to the Agave JIT, by venue.}\label{venues}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Engine & Pump.fun & PumpSwap & Proprietary AMM & Meteora & Raydium, Orca CLMM \\
+\midrule
+\code{trjitt} Quick & 0.470 (2.78$\times$) & 3.811 (2.91$\times$) & 32.075 (1.88$\times$) & 0.940 (2.27$\times$) & 2.003 (2.50$\times$) \\
+\code{trjitt} Full & 0.476 (2.74$\times$) & 3.787 (2.93$\times$) & 32.095 (1.87$\times$) & 0.940 (2.27$\times$) & 2.019 (2.48$\times$) \\
+\code{trjitt} Compact & 0.528 (2.47$\times$) & 4.570 (2.43$\times$) & 35.911 (1.68$\times$) & 0.992 (2.15$\times$) & 2.219 (2.25$\times$) \\
+\code{trjitt} Lazy & 0.704 (1.85$\times$) & 5.527 (2.01$\times$) & 38.240 (1.57$\times$) & 1.415 (1.51$\times$) & 3.118 (1.60$\times$) \\
+Agave JIT & 1.305 & 11.083 & 60.178 & 2.132 & 4.999 \\
+Firedancer interpreter & 1.113 (1.17$\times$) & 11.278 (0.98$\times$) & 77.657 (0.77$\times$) & 2.434 (0.88$\times$) & 4.630 (1.08$\times$) \\
+LLVM with profile & 0.519 (2.51$\times$) & 3.771 (2.94$\times$) & 30.793 (1.95$\times$) & 0.939 (2.27$\times$) & 2.027 (2.47$\times$) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+By venue (Table~\ref{venues}) the advantage over Agave ranges from 1.88 to 2.91 times for \code{Quick}. It is smallest where most of the time is
+spent. Half of the proprietary AMM's cycles go into applying recorded system calls, which costs every engine the same.
+
+\subsection{The block race (measured)}\label{app:race}
+
+\begin{table*}[t]
+\caption{The block race on one Zen~5 core: 128 blocks, medians of 10 rounds in ms. Instructions and cycles are in units of $10^{9}$, in user space.}\label{race}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Engine & Transactions & Without sign. & Inside programs & Instr. & Cycles \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{First series}} \\
+Agave 4.5.1 & 7,456 & 6,330 & 5,210 & 62.9 & 29.9 \\
+\code{trjitt} in Agave & 4,751 & 3,644 & 2,633 & 39.4 & 19.0 \\
+Fang's compiler in Agave & 4,285 & 3,180 & 2,190 & 38.1 & 17.1 \\
+\code{trjitt}, host patched & 4,547 & 3,415 & 2,502 & 38.9 & 18.2 \\
+Fang's compiler, host patched & 4,043 & 2,936 & 2,046 & 37.2 & 16.2 \\
+\code{emberdancer} & 1,813 & 1,633 & 1,382 & 11.4 & 7.2 \\
+Fang & 1,626 & 1,364 & 978 & 10.7 & 6.5 \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Last series, with the learned order of blocks}} \\
+\code{emberdancer}, window replayed once before & 1,651 & 1,477 & 1,223 & 10.7 & 6.5 \\
+\code{emberdancer}, first replay & 1,760 & 1,595 & 1,290 & 11.2 & 6.8 \\
+Fang & 1,706 & 1,435 & 1,030 & 10.7 & 6.6 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Bastian Milan replays 128 mainnet blocks on one core, with rules fixed beforehand, and compares every receipt and bank hash with the
+chain~\cite{blockrace}. On a Zen~4 desktop, \code{trjitt} at the older commit \code{07b430f} ran transactions inside Agave 1.39 times as fast as
+Agave and programs alone 1.65 times. Milan's own engine, Fang, reached 4.38 times on transactions, and 1.69 times with its compiler alone.
+
+We repeated the race with the same blocks, replay program and judge, on an isolated Zen~5 core at 4.0~GHz, in several series of one day while our code
+changed (Table~\ref{race}). Times compare within a series only, and every timed run was right. In the first series Fang was 1.10 times as fast as
+\code{emberdancer}, where the original race had 1.29. In the last, \code{emberdancer} took 1,651~ms and Fang 1,706 after a warm-up that Fang does
+not get; it is 2\%, and Fang won two of the ten rounds. On a first replay Fang is 1.04 times as fast, and won every round. Inside programs Fang is
+1.19 times as fast, and \code{emberdancer} makes that up at the signatures, 174~ms against 271, and in the work around programs, 254 against 405.
+
+What holds compiled programs back is fetching code: in a profile of the generated code alone, before blocks were placed by a learned order,
+\code{trjitt} lost 88\% and Fang about 90\% of their issue slots to instruction fetch. Synthesized traces did nothing in this race, because at the
+time a trace held for one user only. Fang's checker accepted all 622 programs in 208 blocks for which Fang writes code, and running with it or
+without makes no difference that 10 rounds can show.
+
+\subsection{Trusted and tested components}\label{app:trust}
+
+\begin{table*}[t]
+\caption{What a user of the system relies on, and why one might.}\label{trust}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{0.26\linewidth}@{}}
+\toprule
+Component & Basis & If it is wrong \\
+\midrule
+Lean's kernel, three standard axioms & trusted; small and widely used & all theorems are void \\
+LNSym, Zellic's x86-64 model & trusted; written by others, unchanged here & machine-code theorems may not describe hardware \\
+Lean's compiler to C, the C compiler & trusted & the library may differ from the proved functions \\
+Reference semantics of sBPF & compared with Agave and Firedancer by replay and fuzzing & proved code is faithfully different from the chain \\
+Verifier, optimizers, \code{Quick} and \code{Full} for both targets & theorems of Section~\ref{sec:proved} & --- \\
+\code{Lazy}, \code{Compact}, the eight-lane runtime & compared with the interpreter and recordings & wrong result or memory corruption \\
+Replacing a program's code while it runs (\code{Tiered}) & a model of the protocol is proved; the C code is tested & a call into unmapped memory \\
+C runtime and glue: pages, stacks, region tables, code cache & tests, a check build, a race test; model of the region table proved & wrong result or memory corruption \\
+Synthesized traces: comparison of forms, native code & tests; the runtime confirms each trace and repeats one run in 1,024. The tape itself is proved & wrong bank hash \\
+Engine for split execution & a model is proved; the C code is tested & wrong bank hash \\
+SPL Token transfers executed directly & \decl{transfer\_instr}, \decl{checked\_instr}; loading and storing the words is tested & wrong bank hash \\
+Other token instructions in C, off unless asked for & randomized runs, replay & wrong bank hash \\
+Caches of hashes, signer tables, addresses & tests; a wrong account hash shows at the next bank hash & wrong bank hash, or a bad signature accepted \\
+The store of compiled code & file permissions & control of the validator \\
+Firedancer & trusted & --- \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+Table~\ref{trust} lists the components with the basis for relying on each. The proofs do not look at timing, and an on-chain program has no
+secrets to protect; the account data that it could observe through a side channel is public. The cost of compilation is exposed to
+attackers, since \code{Full} takes a quarter of a second for the market maker's program. It runs in tiles of its own, so a slow compilation
+delays native code for others but not execution.

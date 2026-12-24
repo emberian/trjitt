@@ -7,11 +7,11 @@
 arguments both are checked. Such a file pins one commit per repository and lists what the paper relies on. Everything is
 read from the pinned commits with git, so uncommitted or later work cannot change the outcome. The words of a LaTeX paper
 are compared as plain text: without commands and mathematics signs, and with ` | ` between the cells of a table. The
-script checks that
+script checks that (main.tex is read with its appendix and the words of its figures)
 
 * decl      every declaration the paper names (`\\decl{...}`, `#decl("...")`) is declared in the stated file, and that its source
             contains the hypotheses and conclusions the paper mentions;
-* source    every quoted figure or fact occurs in the stated file, in the stated words;
+* source    every quoted figure or fact occurs in the stated file, or in the message of the stated commit, in the stated words;
 * count     every count is what counting gives;
 * derived   every ratio or percentage follows from its inputs;
 * numbers   every number in the paper, except single digits, belongs to one of the claims above or to the short list of
@@ -85,6 +85,7 @@ def plain(s):
     """LaTeX as plain text. Arguments that are not words (labels, references, coordinates, column types) are dropped."""
     s = re.sub(r"(?<!\\)%.*", "", s)
     s = re.sub(r"\\(?:label|ref|cite|vspace|definecolor|begin|end|swatch|bibliography\w*)(?:\{[^{}]*\}(?:\{[A-Z]+\}\{[\d,]*\})?|\[[^\]]*\])", " ", s)
+    s = re.sub(r"\\(?:setlength|fontsize)\{[^{}]*\}\{[^{}]*\}|\\vspace\{[^{}]*\}|\[\w*\]\{(?=@)", " ", s)
     s = re.sub(r"\\(?:draw|fill)\b[^;]*;|\\node\s*\[[^\]]*\]\s*(?:at \([^)]*\))?|\\multicolumn\{\d+\}\{[^{}]*(?:\{\})?[^{}]*\}", " ", s)
     for a, b in TEX:
         s = re.sub(a, b, s)
@@ -93,6 +94,24 @@ def plain(s):
     s = re.sub(r"\\[A-Za-z]+\*?", " ", s).replace("&", " | ").replace("\1", "&")
     s = re.sub(r"\$|[{}]", "", s).replace("\\,", "")
     return re.sub(r" ([.,;:)])", r"\1", re.sub(r"\( ", "(", flat(s)))
+
+
+def figure_words(s):
+    """The words of a figure: the texts of its nodes and the lists it loops over."""
+    s = re.sub(r"(?<!\\)%.*", "", s)
+    found = re.findall(r"node(?:\[[^\]]*\])*\s*(?:\([^)]*\)\s*)?(?:at\s*\([^)]*\)\s*)?(?:\+\+\([^)]*\)\s*)?\{((?:[^{}]|\{[^{}]*\})*)\}", s)
+    lists = re.findall(r" in \{((?:[^{}]|\{[^{}]*\})*)\}\s*\{", s)
+    return " ".join([t.replace("\\[-1pt]", " ") for t in found] + [t.replace("/", " | ") for t in lists if re.search(r"[a-z]{3}", t) and "!" not in t])
+
+
+def whole(path):
+    """A LaTeX file with its appendix and the words of its figures in place."""
+    def part(m):
+        p = path.parent / (m[1] + ".tex")
+        if m[1] == "generated_theorems" or not p.exists():
+            return ""
+        return figure_words(p.read_text()) if m[1].startswith("figures/") else whole(p)
+    return re.sub(r"\\input\{([^{}]+)\}", part, path.read_text())
 
 
 def declaration(text, name):
@@ -125,8 +144,10 @@ def compile_paper(src, tmp):
         r = subprocess.run(["typst", "compile", "--ignore-system-fonts", str(src), f"{tmp}/{src.stem}.pdf"], capture_output=True, text=True)
         return r.stderr.strip()
     for f in src.parent.glob("*"):
-        if f.suffix in {".tex", ".bib"}:
+        if f.suffix in {".tex", ".bib", ".bst"}:
             shutil.copy(f, tmp)
+    if (src.parent / "figures").is_dir():
+        shutil.copytree(src.parent / "figures", pathlib.Path(tmp, "figures"))
     for tool in ("pdflatex", "bibtex", "pdflatex", "pdflatex"):
         arg = [src.stem] if tool == "bibtex" else ["-interaction=nonstopmode", "-halt-on-error", src.name]
         r = subprocess.run([tool, *arg], cwd=tmp, capture_output=True, text=True, errors="replace")
@@ -146,7 +167,7 @@ def check_paper(a, claims_file):
     home = next(iter(repos))
 
     # Everything before the line "// BODY" or "% BODY" is layout.
-    body = typ.read_text().split("% BODY\n" if tex else "// BODY\n", 1)[1]
+    body = (whole(typ) if tex else typ.read_text()).split("% BODY\n" if tex else "// BODY\n", 1)[1]
     body = re.sub(r"(?<!\\)%.*" if tex else r"^\s*//.*$", "", body, flags=re.M)
     body = body.replace("\\brk ", "")
     prose = plain(body) if tex else flat(body)
@@ -156,6 +177,9 @@ def check_paper(a, claims_file):
             check("used", flat(t) in prose, f"{what}: the paper does not say {t!r}")
 
     def text_of(c):
+        if "commit" in c:
+            r = repos[c.get("repo", home)].git("show", "-s", "--format=%B", c["commit"])
+            return None if r.returncode else r.stdout.decode(errors="replace")
         if c.get("repo") == "here":
             p = HERE / c["file"]
             return p.read_text() if p.exists() else None
@@ -181,7 +205,8 @@ def check_paper(a, claims_file):
     # Quoted figures.
     for c in claims.get("source", []):
         text = text_of(c)
-        check("source", text is not None, f"no file {c['file']}")
+        c.setdefault("file", "the message of " + c.get("commit", ""))
+        check("source", text is not None, f"cannot read {c['file']}")
         have = flat(re.sub(r"[`*]", "", text or ""))
         for m in c["match"]:
             check("source", flat(re.sub(r"[`*]", "", m)) in have, f"{c['file']} does not say {m!r}")

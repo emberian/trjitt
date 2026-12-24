@@ -1,0 +1,36 @@
+% The running example: one program as bytecode, as native code, as a trace, and in a batch of three.
+\begin{tikzpicture}[x=1cm,y=1cm]
+\tikzset{ins/.style={font=\fontsize{6.6}{8}\selectfont\ttfamily,anchor=west,inner sep=1pt},hd/.style={font=\footnotesize\bfseries,anchor=west},nt/.style={lbl,align=left,anchor=west}}
+% (a) bytecode
+\node[hd] at (0,0.45) {(a) Bytecode};
+\foreach \n/\t in {0/{ldxdw r3, [r1+96]},1/{ldxdw r4, [r1+10360]},2/{jlt \ \ r3, r4, 6},3/{sub64 r3, r4},4/{stxdw [r1+96], r3},5/{exit},6/{mov64 r0, 1},7/{exit}}{
+  \node[ins] at (0.3,-0.40*\n) {\t}; \node[lbl,black!55,anchor=east] at (0.22,-0.40*\n) {\n};}
+\draw[faint] (0.0,-0.99) -- (3.85,-0.99) (0.0,-2.19) -- (3.85,-2.19);
+\node[lbl,anchor=east] at (3.85,0) {balance};
+\node[lbl,anchor=east] at (3.85,-0.40) {amount};
+\node[lbl,anchor=east] at (3.85,-1.60) {pay out};
+\node[lbl,anchor=east] at (3.85,-2.60) {refuse};
+% (b) native code
+\node[hd] at (4.35,0.45) {(b) Native code};
+\node[bx,anchor=north west,text width=3.35cm] (b0) at (4.45,0.12) {charge 3; check the span\\of both loads once; load;\\compare};
+\node[bx,anchor=north west,text width=3.35cm] (b1) at (4.45,-1.30) {charge 3; subtract; store:\\a shared account is first\\made private by the host};
+\node[bx,anchor=north west,text width=3.35cm] (b2) at (4.45,-2.62) {charge 2; result 1};
+\draw[->] (b0) -- (b1);
+\draw[->] (b0.east) -- (8.25,-0.40) -- (8.25,-2.80) -- (b2.east);
+% (c) trace
+\node[hd] at (8.75,0.45) {(c) Trace of a payment};
+\node[bx,anchor=north west,text width=3.15cm] (t0) at (8.85,0.12) {guard: amount $\le$ balance};
+\node[bx,anchor=north west,text width=3.15cm] (t1) at (8.85,-0.75) {balance $:=$ balance $-$ amount};
+\node[bx,anchor=north west,text width=3.15cm] (t2) at (8.85,-1.62) {result 0; 6 units;\\guard: limit $\ge 6$};
+\draw[->] (t0) -- (t1); \draw[->] (t1) -- (t2);
+\node[nt] at (8.80,-2.80) {holds for every balance,\\amount, account and limit};
+% (d) batch
+\node[hd] at (12.65,0.45) {(d) Batch of three};
+\foreach \k in {1,2,3}{
+  \node[bx,minimum width=0.95cm] (p\k) at (13.05,0.72-0.85*\k) {read $a_\k$};
+  \node[bx,grey,minimum width=1.7cm] (r\k) at (14.92,0.72-0.85*\k) {$a_\k \le b$; $b := b-a_\k$};
+  \node[bx,minimum width=0.85cm] (q\k) at (16.75,0.72-0.85*\k) {result};
+  \draw[->] (p\k) -- (r\k); \draw[->] (r\k) -- (q\k);}
+\draw[->] (r1) -- (r2); \draw[->] (r2) -- (r3);
+\node[lbl] at (13.05,-2.45) {parallel}; \node[lbl] at (14.92,-2.45) {in order}; \node[lbl] at (16.75,-2.45) {parallel};
+\end{tikzpicture}

@@ -1,0 +1,13 @@
+% An account of three chunks whose middle chunk is private, and its three table entries.
+\begin{tikzpicture}[x=1cm,y=1cm]
+\tikzset{c/.style={draw,minimum height=0.5cm,inner sep=1pt,font=\scriptsize}}
+\foreach \y/\l in {0/chunks,-0.68/entry 1,-1.36/entry 2,-2.04/entry 3} \node[lbl,anchor=east] at (-0.1,\y) {\l};
+\node[c,minimum width=2.2cm] at (1.1,0) {shared};
+\node[c,grey,minimum width=2.2cm] at (3.3,0) {private};
+\node[c,minimum width=2.2cm] at (5.5,0) {shared};
+\node[c,minimum width=6.6cm] at (3.3,-0.68) {from 0 to the end: a store calls the host};
+\node[c,grey,minimum width=2.2cm] at (3.3,-1.36) {direct store};
+\node[c,minimum width=2.55cm] at (5.325,-2.04) {a store calls the host};
+\draw (4.05,-2.42) -- (4.05,-2.52) -- (4.4,-2.52) -- (4.4,-2.42); \node[lbl,anchor=east] at (3.95,-2.5) {last 7 bytes of the private run};
+\draw[faint,densely dotted] (4.4,-0.95) -- (4.4,-1.78);
+\end{tikzpicture}

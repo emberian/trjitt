@@ -1,0 +1,17 @@
+% The compiler and what stands around it. Grey: subject of a theorem.
+\begin{tikzpicture}[x=1cm,y=1cm]
+\tikzset{w/.style={bx,text width=7.6cm},h/.style={bx,text width=3.55cm}}
+\node[w,grey] (a) at (4,0) {ELF text: relocation, bytecode verifier (versions 0 to 3)};
+\node[w,grey] (b) at (4,-0.78) {lifting to the intermediate form};
+\node[h,grey] (c) at (1.98,-1.72) {\code{Quick}: one walk,\\frame accesses, windows};
+\node[h,grey] (d) at (6.02,-1.72) {\code{Full}: \code{Quick}, window\\chains, dead code, idioms};
+\node[w,grey] (e) at (4,-2.66) {plan: blocks and their order, checks, cold paths};
+\node[h,grey] (f) at (1.98,-3.48) {x86-64 emitter};
+\node[h,grey] (g) at (6.02,-3.48) {ARMv8-A emitter, check};
+\node[w] (i) at (4,-4.40) {C runtime: pages, region tables, system calls, code cache};
+\node[w,densely dashed] (j) at (4,-5.22) {Lean kernel and compiler; machine models; hardware};
+\draw[->] (a) -- (b); \draw[->] (b.south -| c) -- (c); \draw[->] (b.south -| d) -- (d);
+\draw[->] (c) -- (c |- e.north); \draw[->] (d) -- (d |- e.north);
+\draw[->] (e.south -| f) -- (f); \draw[->] (e.south -| g) -- (g);
+\draw[<->] (f) -- (f |- i.north); \draw[<->] (g) -- (g |- i.north);
+\end{tikzpicture}

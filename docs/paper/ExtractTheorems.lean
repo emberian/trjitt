@@ -21,24 +21,35 @@ def targets : Array (String × Name × Name × List Name) :=
   let exp := ir ++ [`Trjitt.ExportsProved, `Trjitt.CAbiExports, `Trjitt.Backend.TargetCfgSim]
   let tape := [`Trjitt, `Trjitt.Sbpf, `Trjitt.Decompile, `Trjitt.Decompile.FissionCert]
   let kind := [`Trjitt, `Trjitt.Sbpf, `Trjitt.SvmSyscalls, `Trjitt.Decompile, `Trjitt.Decompile.Kind]
+  let slot := ir ++ [`Trjitt.Ir.SlotSpec, `Trjitt.Ir.SlotSpecialize]
+  let token := [`Trjitt, `Trjitt.Sbpf, `Trjitt.Decompile, `Trjitt.Decompile.FastLane, `Trjitt.Decompile.SplToken]
   #[("RegistriesExport", `Trjitt.ExportsProved, `Trjitt.ExportsProved.registries_export, exp),
     ("ImageX", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_x64, exp),
     ("ImageArm", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_arm64, exp),
+    ("Covered", `Trjitt.Backend.X64PlannedCover, `Trjitt.Backend.X64PlannedCover.covered_of_planned, ir ++ [`Trjitt.Backend.X64PlannedCover]),
     ("ArrangeSpec", `Trjitt.Backend.BlockOrder, `Trjitt.Backend.BlockOrder.arrange_spec, ir ++ [`Trjitt.Backend.BlockOrder]),
     ("FrameAccess", `Trjitt.Ir.FrameBounds, `Trjitt.Ir.frameAccess_in_stack, ir),
     ("GlueCoherent", `Trjitt.OverlapRegionLookup, `Trjitt.OverlapRegionLookup.glue_coherent, ir ++ [`Trjitt.OverlapRegionLookup]),
     ("FullPasses", `Trjitt.Ir.FusedPipeline, `Trjitt.Ir.FusedPipeline.optimizePackedFusedFull_run_eq, ir ++ [`Trjitt.Ir.FusedPipeline]),
-    ("NativeRun", `Trjitt.Backend.Simd8MemCtrlProofs, `Trjitt.Backend.Simd8Select.native_run_sound, ir ++ [`Trjitt.Backend.Simd8Select]),
-    ("SplitFission", `Trjitt.Decompile.PoolFission, `Trjitt.Decompile.PoolFission.split_fission_batch_sound, [`Trjitt, `Trjitt.Decompile, `Trjitt.Decompile.PoolFission]),
-    ("ClmmKernel", `Trjitt.PoolFissionClmm, `Trjitt.PoolFissionClmm.kernel_sound, [`Trjitt, `Trjitt.PoolFissionClmm]),
+    ("TxRuns", `Trjitt.TieredSound, `Trjitt.ExportsProved.Text.tx_runs, exp ++ [`Trjitt.Backend.X64TxRun, `Trjitt.ExportsProved.Text]),
+    ("TieredX", `Trjitt.TieredSound, `Trjitt.Tiered.tiered_schedule_sound_x64, exp ++ [`Trjitt.Tiered]),
     ("TapeSound", `Trjitt.Decompile.FissionTapeSound, `Trjitt.Decompile.FissionCert.certifyFissionTape_sound, tape),
     ("TapeBudget", `Trjitt.Decompile.FissionTapeSound, `Trjitt.Decompile.FissionCert.certifyFissionTape_budget, tape),
+    ("GuardMemo", `Trjitt.Decompile.GuardMemo, `Trjitt.Decompile.FissionCert.guardSplit_memo_sound, tape),
+    ("Shift", `Trjitt.Decompile.ShiftCert, `Trjitt.Decompile.FissionCert.certified_shift, tape),
     ("KeptSound", `Trjitt.Decompile.TapeKept, `Trjitt.Decompile.TapeCode.kept_sound, tape ++ [`Trjitt.Decompile.TapeCode]),
-    ("KindSound", `Trjitt.Decompile.KindSound, `Trjitt.Decompile.Kind.certifyKind_sound, kind),
-    ("KindCode", `Trjitt.Decompile.KindCodeSound, `Trjitt.Decompile.Kind.code_sound, kind),
+    ("ScriptLies", `Trjitt.Decompile.KindSynth, `Trjitt.Decompile.Kind.script_lies, kind),
+    ("Synthesized", `Trjitt.Decompile.KindWritten, `Trjitt.Decompile.Kind.synthesized_sound, kind),
+    ("KeptKind", `Trjitt.Decompile.KindKept, `Trjitt.Decompile.Kind.kept_kind_sound, kind),
     ("KindUndo", `Trjitt.Decompile.KindUndo, `Trjitt.Decompile.Kind.undo_sound, kind),
     ("KindBuiltin", `Trjitt.Decompile.KindObeys, `Trjitt.Decompile.Kind.builtin_obeys, kind),
-    ("SlotSpec", `Trjitt.Ir.SlotSpecialize, `Trjitt.Ir.SlotSpecialize.specializeProg_sound, ir ++ [`Trjitt.Ir.SlotSpecialize])]
+    ("SlotSpec", `Trjitt.Ir.SlotSpecialize, `Trjitt.Ir.SlotSpecialize.specializeProg_sound, slot),
+    ("Envelope", `Trjitt.Ir.SlotSpecialize, `Trjitt.Ir.SlotSpecialize.envelope_confined, slot),
+    ("SplitFission", `Trjitt.Decompile.PoolFission, `Trjitt.Decompile.PoolFission.split_fission_batch_sound, [`Trjitt, `Trjitt.Decompile, `Trjitt.Decompile.PoolFission, `Trjitt.Decompile.FastLane]),
+    ("ClmmKernel", `Trjitt.PoolFissionClmm, `Trjitt.PoolFissionClmm.kernel_sound, [`Trjitt, `Trjitt.PoolFissionClmm, `Trjitt.Decompile.PoolFission]),
+    ("Division", `Trjitt.Decompile.Udiv128Host, `Trjitt.Decompile.Udiv128.intrinsicAt_sound, [`Trjitt, `Trjitt.Sbpf, `Trjitt.Decompile, `Trjitt.Decompile.Udiv128]),
+    ("Transfer", `Trjitt.Decompile.VerifiedTokenFastPath, `Trjitt.Decompile.TokenFastPath.transfer_instr, token ++ [`Trjitt.Decompile.TokenFastPath]),
+    ("NativeRun", `Trjitt.Backend.Simd8MemCtrlProofs, `Trjitt.Backend.Simd8Select.native_run_sound, ir ++ [`Trjitt.Backend.Simd8Select])]
 
 def allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
 
@@ -54,10 +65,14 @@ def texChar : Char → String
   | 'α' => "\\ensuremath{\\alpha}" | 'β' => "\\ensuremath{\\beta}" | 'δ' => "\\ensuremath{\\delta}" | 'Δ' => "\\ensuremath{\\Delta}" | 'τ' => "\\ensuremath{\\tau}"
   | 'ρ' => "\\ensuremath{\\rho}" | 'σ' => "\\ensuremath{\\sigma}" | 'Φ' => "\\ensuremath{\\Phi}" | 'ℕ' => "\\ensuremath{\\mathbb{N}}"
   | '₀' => "\\ensuremath{{}_0}" | '₁' => "\\ensuremath{{}_1}" | '₂' => "\\ensuremath{{}_2}" | '✝' => ""
+  | '↑' => "\\ensuremath{\\uparrow}" | '∉' => "\\ensuremath{\\notin}" | '∅' => "\\ensuremath{\\emptyset}" | 'ₓ' => "\\ensuremath{{}_x}"
   | ' ' => "\\ " | '\n' => "\\\\\n"
   | c => String.singleton c
 
 def tex (s : String) : String := String.join (s.toList.map texChar)
+
+/-- Characters in a line of one column of the paper. Longer names break at the next space. -/
+def columns : Nat := 60
 
 /-- The statement of `decl`, and the axioms behind it. -/
 def statement (env : Environment) (decl : Name) (opens : List Name) : IO (String × Array Name) := do
@@ -65,7 +80,7 @@ def statement (env : Environment) (decl : Name) (opens : List Name) : IO (String
   let ctx : Core.Context := { fileName := "<extract>", fileMap := .ofString "", options := opts, openDecls := opens.map (.simple · []), maxHeartbeats := 0 }
   let act : CoreM (String × Array Name) := do
     let sig ← (PrettyPrinter.ppSignature decl).run' {} {}
-    return (sig.fmt.pretty 92, ← collectAxioms decl)
+    return (sig.fmt.pretty columns, ← collectAxioms decl)
   match ← (act.run ctx { env }).toIO' with
   | .ok (r, _) => return r
   | .error e => throw <| IO.userError s!"{decl}: {← e.toMessageData.toString}"

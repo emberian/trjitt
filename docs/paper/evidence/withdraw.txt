@@ -1,0 +1,34 @@
+bal=1000 amt=300 units=100: Trjitt.Sbpf.ExitCode.ok pc=5 cu=94 r0=0 bal'=(some 700)
+bal=1000 amt=300 units=6: Trjitt.Sbpf.ExitCode.ok pc=5 cu=0 r0=0 bal'=(some 700)
+bal=1000 amt=300 units=5: Trjitt.Sbpf.ExitCode.outOfCompute pc=5 cu=0 r0=0 bal'=(some 700)
+bal=1000 amt=300 units=4: Trjitt.Sbpf.ExitCode.outOfCompute pc=4 cu=0 r0=0 bal'=(some 1000)
+bal=1000 amt=300 units=3: Trjitt.Sbpf.ExitCode.outOfCompute pc=3 cu=0 r0=0 bal'=(some 1000)
+bal=200 amt=300 units=100: Trjitt.Sbpf.ExitCode.ok pc=7 cu=95 r0=1 bal'=(some 200)
+bal=200 amt=300 units=5: Trjitt.Sbpf.ExitCode.ok pc=7 cu=0 r0=1 bal'=(some 200)
+quick
+  block 0: 0..3 charge 3 slices 3
+  block 1: 3..6 charge 3 slices 3
+  block 2: 6..8 charge 2 slices 1
+   0: Trjitt.Ir.IrOpView.fastWinLoad 0 (Trjitt.Sbpf.MemWidth.b8) 3 1 96 0
+   1: Trjitt.Ir.IrOpView.fastWinLoad 0 (Trjitt.Sbpf.MemWidth.b8) 4 1 10360 0
+   2: Trjitt.Ir.IrOpView.jcc64Reg (Trjitt.Sbpf.JmpCond.lt) 3 4 3
+   3: Trjitt.Ir.IrOpView.alu64Reg (Trjitt.Sbpf.AluOp.sub) 3 4
+   4: Trjitt.Ir.IrOpView.fastWinStoreReg 0 (Trjitt.Sbpf.MemWidth.b8) 1 3 96 0
+   5: Trjitt.Ir.IrOpView.exit
+   6: Trjitt.Ir.IrOpView.alu64Imm (Trjitt.Sbpf.AluOp.mov) 0 1
+   7: Trjitt.Ir.IrOpView.exit
+  x64 bytes 5671  arm64 bytes 5272
+full
+  block 0: 0..3 charge 3 slices 3
+  block 1: 3..6 charge 3 slices 3
+  block 2: 6..8 charge 2 slices 1
+   0: Trjitt.Ir.IrOpView.fastWinLoad 0 (Trjitt.Sbpf.MemWidth.b8) 3 1 96 0
+   1: Trjitt.Ir.IrOpView.fastWinLoad 0 (Trjitt.Sbpf.MemWidth.b8) 4 1 10360 0
+   2: Trjitt.Ir.IrOpView.jcc64Reg (Trjitt.Sbpf.JmpCond.lt) 3 4 3
+   3: Trjitt.Ir.IrOpView.alu64Reg (Trjitt.Sbpf.AluOp.sub) 3 4
+   4: Trjitt.Ir.IrOpView.fastWinStoreReg 0 (Trjitt.Sbpf.MemWidth.b8) 1 3 96 0
+   5: Trjitt.Ir.IrOpView.exit
+   6: Trjitt.Ir.IrOpView.alu64Imm (Trjitt.Sbpf.AluOp.mov) 0 1
+   7: Trjitt.Ir.IrOpView.exit
+  x64 bytes 5671  arm64 bytes 5272
+graph nodes 2 ops 5 code slots 25

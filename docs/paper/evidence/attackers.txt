@@ -1,0 +1,8 @@
+Split execution under attack. 16,384 PumpSwap swaps, each by a user of its own, three isolated Zen 5 cores at 4 GHz, 23 December 2026, medians
+of 5 runs. Before and after commit 42cb29c of trjitt, whose message has the times. The factor is against execution in order on one core.
+The 128-bit divisions of the programs ran on their own code in both builds.
+
+attackers    before             after
+none         39.7 ms, 22.7x     38.7 ms, 23.1x
+10%          91.5 ms, 9.6x      80.0 ms, 11.0x
+50%          343.7 ms, 2.3x     174.8 ms, 4.5x

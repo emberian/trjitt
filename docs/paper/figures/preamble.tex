@@ -1,0 +1,11 @@
+% Shared set-up of the figures. Line styles and greys only, so that they print in black and white.
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc,positioning,decorations.pathreplacing,patterns}
+\tikzset{
+  >={Stealth[length=1.7mm,width=1.3mm]},
+  every picture/.style={line width=0.5pt,font=\footnotesize},
+  lbl/.style={font=\scriptsize,inner sep=1pt},
+  bx/.style={draw,align=center,inner sep=3pt,font=\scriptsize},
+  grey/.style={fill=black!16},
+  faint/.style={draw=black!45,text=black!55},
+}

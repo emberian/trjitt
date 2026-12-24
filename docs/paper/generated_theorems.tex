@@ -1,85 +1,155 @@
 % Written by ExtractTheorems.lean from the compiled library. Do not edit.
-% source Trjitt/ExportsProved.lean 31d897f3df20967be97fbb2b6ca2a4d3383e9829
+% source Trjitt/ExportsProved.lean 31e32fe4ed360346ce62abc7a1fed909fba017a5
+% source Trjitt/Backend/X64PlannedCover.lean 707654ff9db41140f5b47fd8a60bb66c6f2041e2
 % source Trjitt/Backend/BlockOrder.lean 491d7d1dd8e3d35551ed5ba0d5c27b1bd10d3c4c
 % source Trjitt/Ir/FrameBounds.lean 59b337eb80b622d617f63fce15b1d54f1348ec32
 % source Trjitt/OverlapRegionLookup.lean f98e94ae48f5e7453f3579718f868cdf3b133dca
 % source Trjitt/Ir/FusedPipeline.lean 654151c19b762608fa95217c924e73f58ab44d7a
-% source Trjitt/Backend/Simd8MemCtrlProofs.lean d80f52b7703a8bd9ee40786387b6f0b88feb705c
-% source Trjitt/Decompile/PoolFission.lean 76ad996f82ebf79c43632dc4f8b75f18a32625db
-% source Trjitt/PoolFissionClmm.lean 053bc0ddf879e06d43d5a20e2d7ee1e921139c26
-% source Trjitt/Decompile/FissionTapeSound.lean d006db75aa0f3b37790c4d4febfe088dd8eb4e4c
+% source Trjitt/TieredSound.lean e366154fc2232e878e62f979158935b98654f1b9
+% source Trjitt/Decompile/FissionTapeSound.lean acb2919cc0800ab910b8faa29380371197dfec45
+% source Trjitt/Decompile/GuardMemo.lean 1b59b18353e0247f52988c725bf730e8edaaffb5
+% source Trjitt/Decompile/ShiftCert.lean 40f697dd3679d4177435d3860ba631232fce02d0
 % source Trjitt/Decompile/TapeKept.lean 7d2c7e8547114960463fca8209951b295d381f35
-% source Trjitt/Decompile/KindSound.lean 4052a3d4437ac5cde7b927e95f06fd3d8061711e
-% source Trjitt/Decompile/KindCodeSound.lean d8fcc458e6785530f1deb0eba352b956b205f721
-% source Trjitt/Decompile/KindUndo.lean 818d49b2c154fdb9d7bacb12f005007639299744
-% source Trjitt/Decompile/KindObeys.lean e4f9bd96ad105f25e031c137b2e3c17f9d948814
-% source Trjitt/Ir/SlotSpecialize.lean 290b11e7044bba71548d6ac95ddc0a90f39744c2
+% source Trjitt/Decompile/KindSynth.lean 4c805a7446d49737cffe7bdb42b1f17fa7b5a3bc
+% source Trjitt/Decompile/KindWritten.lean 725a8c8c6d950cfcd65ba62a0a3be62aea2b0ef9
+% source Trjitt/Decompile/KindKept.lean f3dd3b1abd639c04fd76ed11cdbb1a4bbeeda94a
+% source Trjitt/Decompile/KindUndo.lean 182e4b5b930cf0e27ae8339325007fc019d981e2
+% source Trjitt/Decompile/KindObeys.lean 3bcf121f472661d44bec0a874bb55382a9d59a89
+% source Trjitt/Ir/SlotSpecialize.lean 149d7e3d016f3b776b65234f1cf5b45507891a09
+% source Trjitt/Decompile/PoolFission.lean 76ad996f82ebf79c43632dc4f8b75f18a32625db
+% source Trjitt/PoolFissionClmm.lean 0d03ce409b390122b9c439b7b39cb615aa69d4e7
+% source Trjitt/Decompile/Udiv128Host.lean df17ffe317a83d8a612bbbc7fe28bfd9250354bb
+% source Trjitt/Decompile/VerifiedTokenFastPath.lean b92c1fda16261056c49cedd11f65111cedfb74ba
+% source Trjitt/Backend/Simd8MemCtrlProofs.lean d80f52b7703a8bd9ee40786387b6f0b88feb705c
 % declaration registries_export Trjitt/ExportsProved.lean
 \newcommand{\LeanRegistriesExport}{\begin{leanbox}
-theorem\ Trjitt.ExportsProved.registries\_export\ \{workers\ :\ UInt32\}\ \{o\ :\ OptPreset\}\ \{code\ :\ ByteArray\}\\
-\ \ \{startPc\ :\ UInt64\}\ \{sbpfVer\ arch\ :\ UInt32\}\ \{textVaddr\ :\ UInt64\}\\
-\ \ \{maxCallDepth\ stackFrameSize\ :\ UInt32\}\ \{syscallKeys\ funcKeysAndPcs\ order\ :\ ByteArray\}\\
-\ \ (hdepth\ :\ 0\ \ensuremath{<}\ maxCallDepth.toNat)\ (hdepth\textquotesingle{}\ :\ maxCallDepth.toNat\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31)\\
-\ \ (hframe\ :\ stackFrameSize.toNat\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31)\ (hslots\ :\ code.size\ /\ 8\ \ensuremath{<}\ 2\ \textasciicircum{}\ 23)\\
+theorem\ Trjitt.ExportsProved.registries\_export\ \{workers\ :\ UInt32\}\\
+\ \ \{o\ :\ OptPreset\}\ \{code\ :\ ByteArray\}\ \{startPc\ :\ UInt64\}\\
+\ \ \{sbpfVer\ arch\ :\ UInt32\}\ \{textVaddr\ :\ UInt64\}\\
+\ \ \{maxCallDepth\ stackFrameSize\ :\ UInt32\}\\
+\ \ \{syscallKeys\ funcKeysAndPcs\ order\ :\ ByteArray\}\\
+\ \ (hdepth\ :\ 0\ \ensuremath{<}\ maxCallDepth.toNat)\\
+\ \ (hdepth\textquotesingle{}\ :\ maxCallDepth.toNat\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31)\\
+\ \ (hframe\ :\ stackFrameSize.toNat\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31)\\
+\ \ (hslots\ :\ code.size\ /\ 8\ \ensuremath{<}\ 2\ \textasciicircum{}\ 23)\\
 \ \ (hOk\ :\\
-\ \ \ \ (compileCodeWithRegistriesCAbiPresetWorkers\ workers\ o\ code\ startPc\ sbpfVer\ arch\\
-\ \ \ \ \ \ \ \ \ \ textVaddr\ maxCallDepth\ stackFrameSize\ 0\ syscallKeys\ funcKeysAndPcs\ order).fst\ =\\
+\ \ \ \ (compileCodeWithRegistriesCAbiPresetWorkers\ workers\ o\\
+\ \ \ \ \ \ \ \ \ \ code\ startPc\ sbpfVer\ arch\ textVaddr\ maxCallDepth\\
+\ \ \ \ \ \ \ \ \ \ stackFrameSize\ 0\ syscallKeys\ funcKeysAndPcs\\
+\ \ \ \ \ \ \ \ \ \ order).fst\ =\\
 \ \ \ \ \ \ 0)\ :\\
 \ \ \ensuremath{\exists}\ T,\\
 \ \ \ \ Version.ofFlags\ sbpfVer\ =\ some\ T.ver\ \ensuremath{\land}\\
-\ \ \ \ \ \ T.cfg\ =\ mkAgaveConfig\ textVaddr\ maxCallDepth\ stackFrameSize\ 0\ \ensuremath{\land}\\
+\ \ \ \ \ \ T.cfg\ =\\
+\ \ \ \ \ \ \ \ \ \ mkAgaveConfig\ textVaddr\ maxCallDepth\\
+\ \ \ \ \ \ \ \ \ \ \ \ stackFrameSize\ 0\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ T.entry\ =\ startPc.toNat\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ T.text\ =\ LegacyRegistry.resolveLegacyCalls\ T.ver\ syscallKeys\ funcKeysAndPcs\ code\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ (compileCodeWithRegistriesCAbiPresetWorkers\ workers\ o\ code\ startPc\ sbpfVer\ arch\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ textVaddr\ maxCallDepth\ stackFrameSize\ 0\ syscallKeys\ funcKeysAndPcs\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ order).snd\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ (compileFor\ arch\ (orderOf\ order)\ (T.ir\ o)\ (planFor\ (T.ir\ o))).code
+\ \ \ \ \ \ \ \ \ \ T.text\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ LegacyRegistry.resolveLegacyCalls\ T.ver\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ syscallKeys\ funcKeysAndPcs\ code\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ (compileCodeWithRegistriesCAbiPresetWorkers\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ workers\ o\ code\ startPc\ sbpfVer\ arch\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ textVaddr\ maxCallDepth\ stackFrameSize\ 0\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ syscallKeys\ funcKeysAndPcs\ order).snd\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (compileFor\ arch\ (orderOf\ order)\ (T.ir\ o)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code
 \end{leanbox}}
 % declaration image_x64 Trjitt/ExportsProved.lean
 \newcommand{\LeanImageX}{\begin{leanbox}
-theorem\ Trjitt.ExportsProved.image\_x64\ (T\ :\ Text)\ (o\ :\ OptPreset)\ \{order\ :\ Array\ UInt32\}\\
-\ \ (hcode\ :\ 3\ *\ (compileFor\ 2\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o))).code.size\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31)\\
-\ \ \{s\ :\ X64AdequacyBundle.Site\}\ \{sys\ :\ SyscallHandler\}\ (hsys\ :\ TargetSyscallWf\ sys)\\
+theorem\ Trjitt.ExportsProved.image\_x64\ (T\ :\ Text)\ (o\ :\ OptPreset)\\
+\ \ \{order\ :\ Array\ UInt32\}\\
+\ \ (hcode\ :\\
+\ \ \ \ 3\ *\\
+\ \ \ \ \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code.size\ \ensuremath{<}\\
+\ \ \ \ \ \ 2\ \textasciicircum{}\ 31)\\
+\ \ \{s\ :\ X64AdequacyBundle.Site\}\ \{sys\ :\ SyscallHandler\}\\
+\ \ (hsys\ :\ TargetSyscallWf\ sys)\\
 \ \ (host\ :\\
-\ \ \ \ X64AdequacyBundle.Host\ s\ (compileFor\ 2\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o)))\ T.ver\ T.cfg\\
-\ \ \ \ \ \ sys)\\
-\ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\ \{m\ :\ X64AdequacyBundle.HostedState\}\\
-\ \ (hvm\ :\ T.Starts\ vm)\ (hm\ :\ X64AdequacyBundle.Entered\ host\ vm\ m)\\
-\ \ (hrun\ :\ runFuel\ T.prog\ sys\ fuel\ vm\ =\ StepOutcome.halt\ code\ vmF)\ :\\
+\ \ \ \ X64AdequacyBundle.Host\ s\\
+\ \ \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o)))\ T.ver\\
+\ \ \ \ \ \ T.cfg\ sys)\\
+\ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
+\ \ \{m\ :\ X64AdequacyBundle.HostedState\}\ (hvm\ :\ T.Starts\ vm)\\
+\ \ (hm\ :\ X64AdequacyBundle.Entered\ host\ vm\ m)\\
+\ \ (hrun\ :\\
+\ \ \ \ runFuel\ T.prog\ sys\ fuel\ vm\ =\\
+\ \ \ \ \ \ StepOutcome.halt\ code\ vmF)\ :\\
 \ \ (\ensuremath{\exists}\ k\ m\textquotesingle{},\\
 \ \ \ \ \ \ 1\ \ensuremath{\le}\ k\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ StepN\ host.machine\ k\ m\ m\textquotesingle{}\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ X64Adequacy.atCleanReturn\ s.abi\ m\textquotesingle{}.fst.fst\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ Reads\ (X64Adequacy.readExitCode\ s.abi\ m\textquotesingle{}.fst.fst)\\
+\ \ \ \ \ \ \ \ \ \ \ \ Reads\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readExitCode\ s.abi\ m\textquotesingle{}.fst.fst)\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readRemCu\ s.abi\ m\textquotesingle{}.fst.fst)\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readHaltPc\ s.abi\ m\textquotesingle{}.fst.fst)\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readRetR0\ s.abi\ m\textquotesingle{}.fst.fst)\ code\ vmF)\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readRetR0\ s.abi\ m\textquotesingle{}.fst.fst)\ code\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF)\ \ensuremath{\lor}\\
 \ \ \ \ code\ =\ ExitCode.outOfCompute\ \ensuremath{\land}\ \ensuremath{\neg}vmF.cu\ \ensuremath{\le}\ 0
 \end{leanbox}}
 % declaration image_arm64 Trjitt/ExportsProved.lean
 \newcommand{\LeanImageArm}{\begin{leanbox}
-theorem\ Trjitt.ExportsProved.image\_arm64\ (T\ :\ Text)\ (o\ :\ OptPreset)\ \{order\ :\ Array\ UInt32\}\\
-\ \ \{s\ :\ Arm64AdequacyBundle.Arm64Site\}\\
-\ \ (hcode\ :\ Arm64AdequacyBundle.codeFits\ s\ (compileFor\ 1\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o))))\\
+theorem\ Trjitt.ExportsProved.image\_arm64\ (T\ :\ Text)\ (o\ :\ OptPreset)\\
+\ \ \{order\ :\ Array\ UInt32\}\ \{s\ :\ Arm64AdequacyBundle.Arm64Site\}\\
+\ \ (hcode\ :\\
+\ \ \ \ Arm64AdequacyBundle.codeFits\ s\\
+\ \ \ \ \ \ (compileFor\ 1\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o))))\\
 \ \ \{sys\ :\ SyscallHandler\}\ (hsys\ :\ TargetSyscallWf\ sys)\\
 \ \ (host\ :\\
-\ \ \ \ Arm64AdequacyBundle.Arm64Host\ s\ (compileFor\ 1\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o)))\ T.ver\\
+\ \ \ \ Arm64AdequacyBundle.Arm64Host\ s\\
+\ \ \ \ \ \ (compileFor\ 1\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o)))\ T.ver\\
 \ \ \ \ \ \ T.cfg\ sys)\\
-\ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\ \{m\ :\ Arm64AdequacyBundle.ArmHostedState\}\\
-\ \ (hvm\ :\ T.Starts\ vm)\ (hm\ :\ Arm64AdequacyBundle.Entered\ host\ vm\ m)\\
-\ \ (hrun\ :\ runFuel\ T.prog\ sys\ fuel\ vm\ =\ StepOutcome.halt\ code\ vmF)\ :\\
+\ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
+\ \ \{m\ :\ Arm64AdequacyBundle.ArmHostedState\}\\
+\ \ (hvm\ :\ T.Starts\ vm)\\
+\ \ (hm\ :\ Arm64AdequacyBundle.Entered\ host\ vm\ m)\\
+\ \ (hrun\ :\\
+\ \ \ \ runFuel\ T.prog\ sys\ fuel\ vm\ =\\
+\ \ \ \ \ \ StepOutcome.halt\ code\ vmF)\ :\\
 \ \ (\ensuremath{\exists}\ k\ m\textquotesingle{},\\
 \ \ \ \ \ \ 1\ \ensuremath{\le}\ k\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ StepN\ host.machine\ k\ m\ m\textquotesingle{}\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ Arm64AdequacyBundle.atCleanReturn\ s\ m\textquotesingle{}\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ Reads\ (Arm64AdequacyBundle.readExitCode\ s\ m\textquotesingle{})\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ (Arm64AdequacyBundle.readRemCu\ s\ m\textquotesingle{})\ (Arm64AdequacyBundle.readHaltPc\ s\ m\textquotesingle{})\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ (Arm64AdequacyBundle.readRetR0\ s\ m\textquotesingle{})\ code\ vmF)\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (Arm64AdequacyBundle.readRemCu\ s\ m\textquotesingle{})\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (Arm64AdequacyBundle.readHaltPc\ s\ m\textquotesingle{})\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (Arm64AdequacyBundle.readRetR0\ s\ m\textquotesingle{})\ code\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF)\ \ensuremath{\lor}\\
 \ \ \ \ code\ =\ ExitCode.outOfCompute\ \ensuremath{\land}\ \ensuremath{\neg}vmF.cu\ \ensuremath{\le}\ 0
+\end{leanbox}}
+% declaration covered_of_planned Trjitt/Backend/X64PlannedCover.lean
+\newcommand{\LeanCovered}{\begin{leanbox}
+theorem\ Trjitt.Backend.X64PlannedCover.covered\_of\_planned\\
+\ \ \{ir\ :\ PackedIrProg\}\ \{cfg\ :\ CfgSummary\}\\
+\ \ (wf\ :\ TargetIrWf\ ir)\\
+\ \ (flags\ :\\
+\ \ \ \ CallFlagsWf\ ir\\
+\ \ \ \ \ \ \{\ numBlocks\ :=\ cfg.numBlocks,\\
+\ \ \ \ \ \ \ \ blockStart\ :=\ cfg.blockStart,\\
+\ \ \ \ \ \ \ \ blockEnd\ :=\ cfg.blockEnd,\\
+\ \ \ \ \ \ \ \ pcToBlock\ :=\ cfg.pcToBlock,\ rpoOrder\ :=\ \#[],\\
+\ \ \ \ \ \ \ \ predCount\ :=\ cfg.predCount,\\
+\ \ \ \ \ \ \ \ singlePred\ :=\ cfg.singlePred,\ liveIn\ :=\ cfg.liveIn,\\
+\ \ \ \ \ \ \ \ liveOut\ :=\ cfg.liveOut,\\
+\ \ \ \ \ \ \ \ hasInternalCalls\ :=\ cfg.hasInternalCalls,\\
+\ \ \ \ \ \ \ \ hasSyscalls\ :=\ cfg.hasSyscalls,\\
+\ \ \ \ \ \ \ \ hasCallReg\ :=\ cfg.hasCallReg\ \})\\
+\ \ (canon\ :\\
+\ \ \ \ LaidPlanWf\ packedSemantics\ ir\ (buildMachPlan\ ir\ cfg))\\
+\ \ (entry\ :\\
+\ \ \ \ (ir.getSlot\ ir.entryPc\ ==\ IrOpView.empty)\ =\ false)\\
+\ \ (fits\ :\\
+\ \ \ \ X64DriverTotal.DriverFits\ ir\ (buildMachPlan\ ir\ cfg))\ :\\
+\ \ X64ProgramSim.Covered\ ir\ (buildMachPlan\ ir\ cfg)\\
+\ \ \ \ \ \ (X64Safe.fastOf\ ir)\ \ensuremath{\land}\\
+\ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ i\ \ensuremath{<}\ (buildMachPlan\ ir\ cfg).blocks.size\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ X64ColdBroke.ColdOk\ ir\ (buildMachPlan\ ir\ cfg)\ i
 \end{leanbox}}
 % declaration arrange_spec Trjitt/Backend/BlockOrder.lean
 \newcommand{\LeanArrangeSpec}{\begin{leanbox}
-theorem\ Trjitt.Backend.BlockOrder.arrange\_spec\ (order\ starts\ ends\ :\ Array\ UInt32)\\
+theorem\ Trjitt.Backend.BlockOrder.arrange\_spec\\
+\ \ (order\ starts\ ends\ :\ Array\ UInt32)\\
 \ \ (hsz\ :\ starts.size\ =\ ends.size)\ :\\
 \ \ (arrange\ order\ starts\ ends).fst.size\ =\ starts.size\ \ensuremath{\land}\\
 \ \ \ \ (arrange\ order\ starts\ ends).snd.size\ =\ starts.size\ \ensuremath{\land}\\
@@ -87,153 +157,318 @@ theorem\ Trjitt.Backend.BlockOrder.arrange\_spec\ (order\ starts\ ends\ :\ Array
 \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (k\ :\ Nat),\\
 \ \ \ \ \ \ \ \ \ \ \ \ k\ \ensuremath{<}\ starts.size\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ at\_\ k\ \ensuremath{<}\ starts.size\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (arrange\ order\ starts\ ends).fst[k]!\ =\ starts[at\_\ k]!\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (arrange\ order\ starts\ ends).snd[k]!\ =\ ends[at\_\ k]!)\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (i\ j\ :\ Nat),\ i\ \ensuremath{<}\ starts.size\ \ensuremath{\to}\ j\ \ensuremath{<}\ starts.size\ \ensuremath{\to}\ at\_\ i\ =\ at\_\ j\ \ensuremath{\to}\ i\ =\ j)\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (k\ :\ Nat),\ k\ \ensuremath{<}\ starts.size\ \ensuremath{\to}\ \ensuremath{\exists}\ j,\ j\ \ensuremath{<}\ starts.size\ \ensuremath{\land}\ at\_\ j\ =\ k
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (arrange\ order\ starts\ ends).fst[k]!\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ starts[at\_\ k]!\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (arrange\ order\ starts\ ends).snd[k]!\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ends[at\_\ k]!)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (i\ j\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ starts.size\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ j\ \ensuremath{<}\ starts.size\ \ensuremath{\to}\ at\_\ i\ =\ at\_\ j\ \ensuremath{\to}\ i\ =\ j)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (k\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ k\ \ensuremath{<}\ starts.size\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ j,\ j\ \ensuremath{<}\ starts.size\ \ensuremath{\land}\ at\_\ j\ =\ k
 \end{leanbox}}
 % declaration frameAccess_in_stack Trjitt/Ir/FrameBounds.lean
 \newcommand{\LeanFrameAccess}{\begin{leanbox}
-theorem\ Trjitt.Ir.frameAccess\_in\_stack\ \{p\ :\ PackedIrProg\}\ (hp\ :\ FrameSafe\ p)\ \{sys\ :\ SyscallHandler\}\\
-\ \ (hsys\ :\ SyscallPcWf\ sys)\ (hsys10\ :\ SyscallKeepsR10\ sys)\ \{st0\ st\ :\ PackedIrState\}\\
-\ \ (hregs\ :\ RegsWf\ st0.vm)\ (hcold\ :\ st0.coldMidBlock\ =\ false)\ (hentry\ :\ st0.vm.frames\ =\ \#[])\\
-\ \ \{base\ len\ :\ Nat\}\ (hcov\ :\ StackCovers\ p.version\ p.cfg\ base\ len\ (st0.vm.getReg\ 10))\\
-\ \ (hr\ :\ PackedReach\ p\ sys\ st0\ st)\ \{w\ :\ MemWidth\}\ \{off\ :\ Int16\}\\
-\ \ (hlo\ :\ {-}↑p.cfg.stackFrameSize\ \ensuremath{\le}\ off.toInt)\ (hhi\ :\ off.toInt\ +\ ↑w.bytes.toNat\ \ensuremath{\le}\ 0)\ :\\
+theorem\ Trjitt.Ir.frameAccess\_in\_stack\ \{p\ :\ PackedIrProg\}\\
+\ \ (hp\ :\ FrameSafe\ p)\ \{sys\ :\ SyscallHandler\}\\
+\ \ (hsys\ :\ SyscallPcWf\ sys)\ (hsys10\ :\ SyscallKeepsR10\ sys)\\
+\ \ \{st0\ st\ :\ PackedIrState\}\ (hregs\ :\ RegsWf\ st0.vm)\\
+\ \ (hcold\ :\ st0.coldMidBlock\ =\ false)\\
+\ \ (hentry\ :\ st0.vm.frames\ =\ \#[])\ \{base\ len\ :\ Nat\}\\
+\ \ (hcov\ :\\
+\ \ \ \ StackCovers\ p.version\ p.cfg\ base\ len\ (st0.vm.getReg\ 10))\\
+\ \ (hr\ :\ PackedReach\ p\ sys\ st0\ st)\ \{w\ :\ MemWidth\}\\
+\ \ \{off\ :\ Int16\}\ (hlo\ :\ {-}\ensuremath{\uparrow}p.cfg.stackFrameSize\ \ensuremath{\le}\ off.toInt)\\
+\ \ (hhi\ :\ off.toInt\ +\ \ensuremath{\uparrow}w.bytes.toNat\ \ensuremath{\le}\ 0)\ :\\
 \ \ base\ \ensuremath{\le}\ (st.vm.getReg\ 10\ +\ sextInt64\ off.toInt).toNat\ \ensuremath{\land}\\
-\ \ \ \ (st.vm.getReg\ 10\ +\ sextInt64\ off.toInt).toNat\ +\ w.bytes.toNat\ \ensuremath{\le}\ base\ +\ len
+\ \ \ \ (st.vm.getReg\ 10\ +\ sextInt64\ off.toInt).toNat\ +\\
+\ \ \ \ \ \ \ \ w.bytes.toNat\ \ensuremath{\le}\\
+\ \ \ \ \ \ base\ +\ len
 \end{leanbox}}
 % declaration glue_coherent Trjitt/OverlapRegionLookup.lean
 \newcommand{\LeanGlueCoherent}{\begin{leanbox}
-theorem\ Trjitt.OverlapRegionLookup.glue\_coherent\ \{accts\ :\ List\ Account\}\\
+theorem\ Trjitt.OverlapRegionLookup.glue\_coherent\\
+\ \ \{accts\ :\ List\ Account\}\\
 \ \ (hok\ :\ \ensuremath{\forall}\ (A\ :\ Account),\ A\ \ensuremath{\in}\ accts\ \ensuremath{\to}\ A.Ok)\\
-\ \ (hap\ :\ List.Pairwise\ (fun\ A\ B\ \ensuremath{\mapsto}\ A.stop\ \ensuremath{\le}\ B.base.toNat)\ accts)\ :\\
+\ \ (hap\ :\\
+\ \ \ \ List.Pairwise\ (fun\ A\ B\ \ensuremath{\mapsto}\ A.stop\ \ensuremath{\le}\ B.base.toNat)\ accts)\ :\\
 \ \ CoherentOverlappingTable\ accts\ (glue\ accts)
 \end{leanbox}}
 % declaration optimizePackedFusedFull_run_eq Trjitt/Ir/FusedPipeline.lean
 \newcommand{\LeanFullPasses}{\begin{leanbox}
-theorem\ Trjitt.Ir.FusedPipeline.optimizePackedFusedFull\_run\_eq\ (p\ :\ PackedIrProg)\ :\\
+theorem\ Trjitt.Ir.FusedPipeline.optimizePackedFusedFull\_run\_eq\\
+\ \ (p\ :\ PackedIrProg)\ :\\
 \ \ optimizePackedFusedFull.run\ p\ =\\
 \ \ \ \ macroAndBranchFusionPass.run\\
 \ \ \ \ \ \ (DeadStoreAndCopyDce.deadDefElimPass.run\\
 \ \ \ \ \ \ \ \ (DeadStoreAndCopyDce.deadDefElimPass.run\\
-\ \ \ \ \ \ \ \ \ \ (chainWindowPass.run\ (optimizePackedQuick.run\ (DirectEntries.specialize.run\ p)))))
+\ \ \ \ \ \ \ \ \ \ (chainWindowPass.run\\
+\ \ \ \ \ \ \ \ \ \ \ \ (optimizePackedQuick.run\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (DirectEntries.specialize.run\ p)))))
 \end{leanbox}}
-% declaration native_run_sound Trjitt/Backend/Simd8MemCtrlProofs.lean
-\newcommand{\LeanNativeRun}{\begin{leanbox}
-theorem\ Trjitt.Backend.Simd8Select.native\_run\_sound\ (p\ :\ VerifiedProgram)\ (sys\ :\ SyscallHandler)\\
-\ \ (A\ :\ ArenaMap)\ (hA\ :\ A.Ok)\ (hgap\ :\ p.cfg.enableStackFrameGaps\ =\ false)\ \{c\ c\textquotesingle{}\ :\ SimdBatch8\}\\
-\ \ (hrun\ :\ NativeRun\ p\ A\ c\ c\textquotesingle{})\ (vm\ :\ Fin\ 8\ \ensuremath{\to}\ VmState)\ :\\
-\ \ BatchRel\ A\ c\ vm\ \ensuremath{\to}\\
-\ \ \ \ \ensuremath{\exists}\ vm\textquotesingle{},\\
-\ \ \ \ \ \ BatchRel\ A\ c\textquotesingle{}\ vm\textquotesingle{}\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Fin\ 8),\\
-\ \ \ \ \ \ \ \ \ \ BitVec.getLsbD\ c.live\ ↑i\ =\ true\ \ensuremath{\to}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ n,\ \ensuremath{\forall}\ (m\ :\ Nat),\ runFuel\ p\ sys\ (n\ +\ m)\ (vm\ i)\ =\ runFuel\ p\ sys\ m\ (vm\textquotesingle{}\ i)
+% declaration tx_runs Trjitt/TieredSound.lean
+\newcommand{\LeanTxRuns}{\begin{leanbox}
+theorem\ Trjitt.ExportsProved.Text.tx\_runs\ (T\ :\ Text)\ (o\ :\ OptPreset)\\
+\ \ (order\ :\ Array\ UInt32)\\
+\ \ (hcfg\ :\ T.cfg\ =\ AgaveConfig.forVersion\ T.ver)\\
+\ \ (entered\ :\\
+\ \ \ \ ((T.ir\ o).getSlot\ (T.ir\ o).entryPc\ ==\ IrOpView.empty)\ =\\
+\ \ \ \ \ \ false)\\
+\ \ (hcode\ :\\
+\ \ \ \ 3\ *\\
+\ \ \ \ \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code.size\ \ensuremath{<}\\
+\ \ \ \ \ \ 2\ \textasciicircum{}\ 31)\\
+\ \ (arch\ :\ X64Arch)\ \{sys\ :\ SyscallHandler\}\\
+\ \ (hsys\ :\ MemorySyscalls\ sys)\ (hwf\ :\ TargetSyscallWf\ sys)\\
+\ \ (cow\ :\ Nat\ \ensuremath{\to}\ Bool)\ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\\
+\ \ \{code\ :\ ExitCode\}\\
+\ \ (S\ :\\
+\ \ \ \ X64ProgramWitness.TxBegins\\
+\ \ \ \ \ \ (liftVerifiedProgramWithRaw\ T.prog\ T.text)\ vm)\\
+\ \ (pos\ :\ Nat)\\
+\ \ (hrun\ :\\
+\ \ \ \ runFuel\ T.prog\ sys\ fuel\ vm\ =\\
+\ \ \ \ \ \ StepOutcome.halt\ code\ vmF)\ :\\
+\ \ X64ProgramWitness.TxRunsMem\ arch\ (T.ir\ o)\\
+\ \ \ \ (X64PlannerCover.planIn\ order\ (T.ir\ o))\ hsys\ cow\ vm\ code\\
+\ \ \ \ vmF\ pos
 \end{leanbox}}
-% declaration split_fission_batch_sound Trjitt/Decompile/PoolFission.lean
-\newcommand{\LeanSplitFission}{\begin{leanbox}
-theorem\ Trjitt.Decompile.PoolFission.split\_fission\_batch\_sound\ \{\ensuremath{\tau}\ O\ A\ B\ D\ Out\ \ensuremath{\Delta}\ :\ Type\}\\
-\ \ (S\ :\ FastLane.Sem\ \ensuremath{\tau}\ O)\ (L\ :\ FastLane.Acc\ A)\ (C\ :\ FastLane.Acc\ B)\\
-\ \ (alg\ :\ FastLane.DeltaAlg\ B\ \ensuremath{\Delta})\ (F\ :\ Fission\ \ensuremath{\tau}\ O\ A\ D\ Out\ \ensuremath{\Delta})\\
-\ \ (wfB\ :\ FastLane.BankState\ \ensuremath{\to}\ Bool)\ (okB\ :\ B\ \ensuremath{\to}\ \ensuremath{\Delta}\ \ensuremath{\to}\ Bool)\ (W\ :\ FastLane.BankState\ \ensuremath{\to}\ Prop)\\
-\ \ (bank0\ :\ FastLane.BankState)\ (txs\ :\ List\ \ensuremath{\tau})\\
-\ \ (hwf\ :\ \ensuremath{\forall}\ (g\ :\ FastLane.BankState),\ wfB\ g\ =\ true\ \ensuremath{\to}\ W\ g)\\
-\ \ (hW\ :\ \ensuremath{\forall}\ (g\ :\ FastLane.BankState),\ W\ g\ \ensuremath{\to}\ L.wf\ g\ \ensuremath{\land}\ C.wf\ g)\\
-\ \ (hWc\ :\\
-\ \ \ \ \ensuremath{\forall}\ (g\ q\ :\ FastLane.BankState),\\
-\ \ \ \ \ \ (\ensuremath{\forall}\ (k\ :\ FastLane.Pubkey),\ hot\ L\ C\ k\ =\ true\ \ensuremath{\to}\ q\ k\ =\ g\ k)\ \ensuremath{\to}\ W\ g\ \ensuremath{\to}\ W\ q)\\
-\ \ (hok\ :\ \ensuremath{\forall}\ (a\ :\ B)\ (d\ :\ \ensuremath{\Delta}),\ okB\ a\ d\ =\ true\ \ensuremath{\to}\ alg.ok\ a\ d)\\
-\ \ (hdisj\ :\\
-\ \ \ \ List.Pairwise\\
-\ \ \ \ \ \ (fun\ a\ b\ \ensuremath{\mapsto}\\
-\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (k\ :\ FastLane.Pubkey),\\
-\ \ \ \ \ \ \ \ \ \ S.writes\ a\ k\ =\ true\ \ensuremath{\to}\ S.reads\ b\ k\ =\ true\ \ensuremath{\to}\ hot\ L\ C\ k\ =\ true)\\
-\ \ \ \ \ \ txs)\\
-\ \ (hspec\ :\ \ensuremath{\forall}\ (t\ :\ \ensuremath{\tau}),\ t\ \ensuremath{\in}\ txs\ \ensuremath{\to}\ TxFissionSpec\ S\ L\ C\ alg\ F\ W\ bank0\ t)\ :\\
-\ \ FastLane.seqExec\ S\ bank0\ txs\ =\ fissionBatchExec\ S\ L\ C\ alg\ F\ wfB\ okB\ bank0\ txs
-\end{leanbox}}
-% declaration kernel_sound Trjitt/PoolFissionClmm.lean
-\newcommand{\LeanClmmKernel}{\begin{leanbox}
-theorem\ Trjitt.PoolFissionClmm.kernel\_sound\ (c\ :\ Cfg)\ (p\ :\ Pool)\ (a\ :\ Args)\\
-\ \ (h\ :\ kernel\ c\ p\ a\ \ensuremath{\neq}\ Decompile.PoolFission.GuardResult.fallback\_full\_vm)\ :\\
-\ \ kernel\ c\ p\ a\ =\ answer\ (swap\ c\ p\ a)
+% declaration tiered_schedule_sound_x64 Trjitt/TieredSound.lean
+\newcommand{\LeanTieredX}{\begin{leanbox}
+theorem\ Trjitt.Tiered.tiered\_schedule\_sound\_x64\ \{I\ :\ Source\}\\
+\ \ \{T\ :\ Text\}\ (hT\ :\ I.Text\ T)\ \{sys\ :\ SyscallHandler\}\\
+\ \ (hsys\ :\ TargetSyscallWf\ sys)\\
+\ \ \{s\ :\ State\ (Option\ ByteArray)\ VmState\}\\
+\ \ (h\ :\ Reach\ (Tiered.Version\ I\ 2)\ s)\ :\\
+\ \ (\ensuremath{\forall}\ (t\ :\ Nat)\ (vm\ :\ VmState)\ (g\ :\ Nat)\ (bytes\ :\ ByteArray),\\
+\ \ \ \ \ \ s.who\ t\ =\ Caller.running\ vm\ g\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ (s.gens\ g).code\ =\ some\ bytes\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ 3\ *\ bytes.size\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ (s.gens\ g).unmaps\ =\ 0\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (s.gens\ g).due\ =\ false\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ReturnsX64\ T\ sys\ bytes\ vm)\ \ensuremath{\land}\\
+\ \ \ \ \ensuremath{\forall}\ (vm\ :\ VmState)\ (bytes\ :\ ByteArray),\\
+\ \ \ \ \ \ (vm,\ some\ (some\ bytes))\ \ensuremath{\in}\ s.log\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ 3\ *\ bytes.size\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31\ \ensuremath{\to}\ ReturnsX64\ T\ sys\ bytes\ vm
 \end{leanbox}}
 % declaration certifyFissionTape_sound Trjitt/Decompile/FissionTapeSound.lean
 \newcommand{\LeanTapeSound}{\begin{leanbox}
-theorem\ Trjitt.Decompile.FissionCert.certifyFissionTape\_sound\ \{Ps\ :\ Array\ Prog\}\ \{c\ :\ Cert\}\\
-\ \ (hc\ :\ certifyFissionTape\ Ps\ c\ =\ true)\ \{base\ :\ Handlers\}\ \{M\ M\textquotesingle{}\ :\ Mem\}\ \{u\ :\ UInt64\}\\
-\ \ (hS\ :\ \ensuremath{\forall}\ (P\ :\ Prog),\ P\ \ensuremath{\in}\ Ps\ \ensuremath{\to}\ \ensuremath{\forall}\ (n\ :\ Nat),\ BaseOk\ c.shape\ M\ P\ (base\ P\ n))\\
-\ \ (hD\ :\ Distinct\ c.shape\ M)\ (ht\ :\ evalTape\ Ps\ c.tape\ M\ =\ some\ (M\textquotesingle{},\ u))\ \{fuel\ :\ Nat\}\\
-\ \ (hfuel\ :\ c.limit\ \ensuremath{\le}\ fuel)\ :\ u.toNat\ \ensuremath{\le}\ c.limit\ \ensuremath{\land}\ Promise\ base\ Ps\ fuel\ c\ M\ M\textquotesingle{}\ u
+theorem\ Trjitt.Decompile.FissionCert.certifyFissionTape\_sound\\
+\ \ \{Ps\ :\ Array\ Prog\}\ \{c\ :\ Cert\}\\
+\ \ (hc\ :\ certifyFissionTape\ Ps\ c\ =\ true)\ \{base\ :\ Handlers\}\\
+\ \ \{M\ M\textquotesingle{}\ :\ Mem\}\ \{u\ :\ UInt64\}\\
+\ \ (hS\ :\\
+\ \ \ \ \ensuremath{\forall}\ (P\ :\ Prog),\\
+\ \ \ \ \ \ P\ \ensuremath{\in}\ Ps\ \ensuremath{\to}\ \ensuremath{\forall}\ (n\ :\ Nat),\ BaseOk\ c.shape\ M\ P\ (base\ P\ n))\\
+\ \ (hD\ :\ Distinct\ c.shape\ M)\\
+\ \ (ht\ :\ evalTape\ Ps\ c.tape\ M\ =\ some\ (M\textquotesingle{},\ u))\ \{fuel\ :\ Nat\}\\
+\ \ (hfuel\ :\ c.limit\ \ensuremath{\le}\ fuel)\ :\\
+\ \ u.toNat\ \ensuremath{\le}\ c.limit\ \ensuremath{\land}\ Promise\ base\ Ps\ fuel\ c\ M\ M\textquotesingle{}\ u
 \end{leanbox}}
 % declaration certifyFissionTape_budget Trjitt/Decompile/FissionTapeSound.lean
 \newcommand{\LeanTapeBudget}{\begin{leanbox}
-theorem\ Trjitt.Decompile.FissionCert.certifyFissionTape\_budget\ \{Ps\ :\ Array\ Prog\}\ \{c\ :\ Cert\}\\
-\ \ (hc\ :\ certifyFissionTape\ Ps\ c\ =\ true)\ \{base\ :\ Handlers\}\ \{M\ M\textquotesingle{}\ :\ Mem\}\ \{u\ :\ UInt64\}\\
-\ \ (hS\ :\ \ensuremath{\forall}\ (P\ :\ Prog),\ P\ \ensuremath{\in}\ Ps\ \ensuremath{\to}\ \ensuremath{\forall}\ (n\ :\ Nat),\ BaseOk\ c.shape\ M\ P\ (base\ P\ n))\\
-\ \ (hD\ :\ Distinct\ c.shape\ M)\ (ht\ :\ evalTape\ Ps\ c.tape\ M\ =\ some\ (M\textquotesingle{},\ u))\ \{L\ fuel\ :\ Nat\}\\
+theorem\ Trjitt.Decompile.FissionCert.certifyFissionTape\_budget\\
+\ \ \{Ps\ :\ Array\ Prog\}\ \{c\ :\ Cert\}\\
+\ \ (hc\ :\ certifyFissionTape\ Ps\ c\ =\ true)\ \{base\ :\ Handlers\}\\
+\ \ \{M\ M\textquotesingle{}\ :\ Mem\}\ \{u\ :\ UInt64\}\\
+\ \ (hS\ :\\
+\ \ \ \ \ensuremath{\forall}\ (P\ :\ Prog),\\
+\ \ \ \ \ \ P\ \ensuremath{\in}\ Ps\ \ensuremath{\to}\ \ensuremath{\forall}\ (n\ :\ Nat),\ BaseOk\ c.shape\ M\ P\ (base\ P\ n))\\
+\ \ (hD\ :\ Distinct\ c.shape\ M)\\
+\ \ (ht\ :\ evalTape\ Ps\ c.tape\ M\ =\ some\ (M\textquotesingle{},\ u))\ \{L\ fuel\ :\ Nat\}\\
 \ \ (hu\ :\ u.toNat\ \ensuremath{\le}\ L)\ (hL\ :\ L\ \ensuremath{<}\ 2\ \textasciicircum{}\ 40)\ (hfuel\ :\ L\ \ensuremath{\le}\ fuel)\ :\\
 \ \ Promise\ base\ Ps\ fuel\\
-\ \ \ \ \{\ tape\ :=\ c.tape,\ shape\ :=\ c.shape,\ wins\ :=\ c.wins,\ limit\ :=\ L,\ code\ :=\ c.code\ \}\ M\ M\textquotesingle{}\ u
+\ \ \ \ \{\ tape\ :=\ c.tape,\ shape\ :=\ c.shape,\ wins\ :=\ c.wins,\\
+\ \ \ \ \ \ limit\ :=\ L,\ code\ :=\ c.code\ \}\\
+\ \ \ \ M\ M\textquotesingle{}\ u
+\end{leanbox}}
+% declaration guardSplit_memo_sound Trjitt/Decompile/GuardMemo.lean
+\newcommand{\LeanGuardMemo}{\begin{leanbox}
+theorem\ Trjitt.Decompile.FissionCert.guardSplit\_memo\_sound\\
+\ \ \{Ps\ :\ Array\ Prog\}\ \{c\ :\ TreeCert\}\\
+\ \ (hc\ :\ certifyFissionTree\ Ps\ c\ =\ true)\ \{base\ :\ Handlers\}\\
+\ \ \{T\ :\ MTree\}\ (hT\ :\ T.plain\ =\ c.tree)\ \{M\ M\textquotesingle{}\ :\ Mem\}\\
+\ \ (he\ :\ MTree.Earned\ Ps\ c.tape\ M\ []\ T)\ \{i\ :\ Nat\}\\
+\ \ \{u\ :\ UInt64\}\\
+\ \ (hS\ :\\
+\ \ \ \ \ensuremath{\forall}\ (P\ :\ Prog),\\
+\ \ \ \ \ \ P\ \ensuremath{\in}\ Ps\ \ensuremath{\to}\ \ensuremath{\forall}\ (n\ :\ Nat),\ BaseOk\ c.shape\ M\ P\ (base\ P\ n))\\
+\ \ (hD\ :\ Distinct\ c.shape\ M)\\
+\ \ (ht\ :\ evalMTree\ Ps\ c.tape\ T\ M\ =\ some\ (i,\ M\textquotesingle{},\ u))\\
+\ \ \{fuel\ :\ Nat\}\ (hfuel\ :\ c.limit\ \ensuremath{\le}\ fuel)\ :\\
+\ \ \ensuremath{\exists}\ q,\\
+\ \ \ \ (i,\ q)\ \ensuremath{\in}\ Tree.leaves\ c.tape\ c.tree\ \ensuremath{\land}\\
+\ \ \ \ \ \ u.toNat\ \ensuremath{\le}\ c.limit\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ Promise\ base\ Ps\ fuel\ (c.at\textquotesingle{}\ i\ q)\ M\ M\textquotesingle{}\ u
+\end{leanbox}}
+% declaration certified_shift Trjitt/Decompile/ShiftCert.lean
+\newcommand{\LeanShift}{\begin{leanbox}
+theorem\ Trjitt.Decompile.FissionCert.certified\_shift\\
+\ \ \{Ps\ :\ Array\ Prog\}\ \{w\ :\ ByteArray\}\\
+\ \ (h\ :\ certifyWords\ Ps\ w\ =\ 1)\ :\\
+\ \ \ensuremath{\exists}\ c,\\
+\ \ \ \ parse\ w\ =\ Except.ok\ c\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ shiftTape\ c.tape\ b\ =\ true\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ b\ +\ 8\ \ensuremath{\le}\ 126\ *\ 2\ \textasciicircum{}\ 24\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (base\ :\ Handlers)\ (M\ M\textquotesingle{}\ :\ Mem)\ (u\ d\ :\ UInt64),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (P\ :\ Prog),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ P\ \ensuremath{\in}\ Ps\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (n\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BaseOk\ c.shape\ M\ P\ (base\ P\ n))\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Distinct\ c.shape\ M\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ evalTape\ Ps\ c.tape\ M\ =\ some\ (M\textquotesingle{},\ u)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ floorOf\ c.tape\ b\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ readM\ M\ b\ MemWidth.b8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (readM\ M\ b\ MemWidth.b8).toNat\ +\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ d.toNat\ \ensuremath{<}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ 64\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (readM\ M\textquotesingle{}\ b\ MemWidth.b8).toNat\ +\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ d.toNat\ \ensuremath{<}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ 64\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (L\ fuel\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (readM\ M\ limitAt\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ MemWidth.b8).toNat\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ L\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ L\ \ensuremath{<}\ 2\ \textasciicircum{}\ 40\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ L\ \ensuremath{\le}\ fuel\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Promise\ base\ Ps\ fuel\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{\ tape\ :=\ c.tape,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ shape\ :=\ c.shape,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ wins\ :=\ c.wins,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ limit\ :=\ L,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ code\ :=\ c.code\ \}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ M\ M\textquotesingle{}\ u\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Promise\ base\ Ps\ fuel\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{\ tape\ :=\ c.tape,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ shape\ :=\ c.shape,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ wins\ :=\ c.wins,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ limit\ :=\ L,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ code\ :=\ c.code\ \}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bump\ M\ b\ d)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bump\ M\textquotesingle{}\ b\ d)\ u
 \end{leanbox}}
 % declaration kept_sound Trjitt/Decompile/TapeKept.lean
 \newcommand{\LeanKeptSound}{\begin{leanbox}
-theorem\ Trjitt.Decompile.TapeCode.kept\_sound\ \{P\ :\ Prog\}\ \{job\ :\ ByteArray\}\ \{k\ :\ Kept\}\\
-\ \ (h\ :\ keep\ P\ job\ =\ Except.ok\ k)\ \{M\ :\ Mem\}\ \{base\ :\ Handlers\}\ \{vmF\ :\ VmState\}\\
-\ \ (hS\ :\ \ensuremath{\forall}\ (Q\ :\ Prog),\ Q\ \ensuremath{\in}\ \#[P]\ \ensuremath{\to}\ \ensuremath{\forall}\ (n\ :\ Nat),\ BaseOk\ k.cert.shape\ M\ Q\ (base\ Q\ n))\\
+theorem\ Trjitt.Decompile.TapeCode.kept\_sound\ \{P\ :\ Prog\}\\
+\ \ \{job\ :\ ByteArray\}\ \{k\ :\ Kept\}\\
+\ \ (h\ :\ keep\ P\ job\ =\ Except.ok\ k)\ \{M\ :\ Mem\}\ \{base\ :\ Handlers\}\\
+\ \ \{vmF\ :\ VmState\}\\
+\ \ (hS\ :\\
+\ \ \ \ \ensuremath{\forall}\ (Q\ :\ Prog),\\
+\ \ \ \ \ \ Q\ \ensuremath{\in}\ \#[P]\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (n\ :\ Nat),\ BaseOk\ k.cert.shape\ M\ Q\ (base\ Q\ n))\\
 \ \ (hD\ :\ Distinct\ k.cert.shape\ M)\\
-\ \ (hf\ :\ TapeCode.Follows\ \#[P]\ k.cert.tape\ k.code\ M\ ExitCode.ok\ vmF)\ (h0\ :\ vmF.getReg\ 0\ =\ 1)\\
-\ \ \{L\ :\ Nat\}\ (hL\ :\ k.cert.limit\ \ensuremath{\le}\ L)\ (hL\textquotesingle{}\ :\ L\ \ensuremath{<}\ 2\ \textasciicircum{}\ 40)\ \{n\ :\ Nat\}\ (hn\ :\ L\ \ensuremath{\le}\ n)\ :\\
+\ \ (hf\ :\\
+\ \ \ \ TapeCode.Follows\ \#[P]\ k.cert.tape\ k.code\ M\ ExitCode.ok\\
+\ \ \ \ \ \ vmF)\\
+\ \ (h0\ :\ vmF.getReg\ 0\ =\ 1)\ \{L\ :\ Nat\}\ (hL\ :\ k.cert.limit\ \ensuremath{\le}\ L)\\
+\ \ (hL\textquotesingle{}\ :\ L\ \ensuremath{<}\ 2\ \textasciicircum{}\ 40)\ \{n\ :\ Nat\}\ (hn\ :\ L\ \ensuremath{\le}\ n)\ :\\
 \ \ (Src.read\ vmF.mem.stack.data\ k.code.units).toNat\ \ensuremath{\le}\ L\ \ensuremath{\land}\\
 \ \ \ \ Promise\ base\ \#[P]\ n\\
 \ \ \ \ \ \ (have\ \_\_src\ :=\ k.cert;\\
-\ \ \ \ \ \ \{\ tape\ :=\ \_\_src.tape,\ shape\ :=\ \_\_src.shape,\ wins\ :=\ \_\_src.wins,\ limit\ :=\ L,\\
+\ \ \ \ \ \ \{\ tape\ :=\ \_\_src.tape,\ shape\ :=\ \_\_src.shape,\\
+\ \ \ \ \ \ \ \ wins\ :=\ \_\_src.wins,\ limit\ :=\ L,\\
 \ \ \ \ \ \ \ \ code\ :=\ \_\_src.code\ \})\\
 \ \ \ \ \ \ M\ (applyStores\ M\ (k.code.writes\ vmF.mem.stack.data))\\
 \ \ \ \ \ \ (Src.read\ vmF.mem.stack.data\ k.code.units)
 \end{leanbox}}
-% declaration certifyKind_sound Trjitt/Decompile/KindSound.lean
-\newcommand{\LeanKindSound}{\begin{leanbox}
-theorem\ Trjitt.Decompile.Kind.certifyKind\_sound\ \{P\ :\ VerifiedProgram\}\ \{sys\ :\ SyscallHandler\}\\
-\ \ \{L\ :\ Lims\}\ \{S\ :\ CallSpec\}\ (hS\ :\ Obeys\ sys\ S)\ \{C\ :\ KCert\}\ (hC\ :\ certifyKind\ P\ L\ S\ C\ =\ true)\\
-\ \ \{p\ :\ VmState\}\ (hp\ :\ Starts\ P\ L\ p)\ \{f\ n\ :\ Nat\}\ (hf\ :\ f\ *\ C.fuel\ \ensuremath{<}\ 2\ \textasciicircum{}\ 62)\\
-\ \ (hcu\ :\ 0\ \ensuremath{\le}\ p.cu.toInt)\ \{out\ :\ Outcome\}\\
+% declaration script_lies Trjitt/Decompile/KindSynth.lean
+\newcommand{\LeanScriptLies}{\begin{leanbox}
+theorem\ Trjitt.Decompile.Kind.script\_lies\ \{ver\ :\ Version\}\ \{L\ :\ Lims\}\\
+\ \ \{S\ :\ CallSpec\}\ \{Y\ :\ Lay\}\ \{W\ :\ Script\ ver\ L\ S\ Y\}\\
+\ \ \{t\ :\ ByteArray\}\ \{at\_\ :\ Array\ Nat\}\\
 \ \ (h\ :\\
-\ \ \ \ grun\ P.version\ sys\ C.graph\ f\ n\ 0\ \#[p.regs[2]!,\ p.cu.toUInt64]\ p.mem\ p.returnData\\
-\ \ \ \ \ \ \ \ p.returnProgramId\ =\\
-\ \ \ \ \ \ some\ out)\\
-\ \ (ho\ :\ out.units.toNat\ \ensuremath{<}\ 2\ \textasciicircum{}\ 63)\ :\\
-\ \ \ensuremath{\exists}\ k\ z,\\
-\ \ \ \ (\ensuremath{\forall}\ (e\ :\ Nat),\ runFuel\ P\ sys\ (k\ +\ e)\ p\ =\ StepOutcome.halt\ ExitCode.ok\ z)\ \ensuremath{\land}\\
-\ \ \ \ \ \ z.getReg\ 0\ =\ out.r0\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ z.cu.toUInt64\ =\ out.units\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ z.returnData\ =\ out.returnData\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ z.returnProgramId\ =\ out.returnProgramId\ \ensuremath{\land}\ SameAccounts\ z.mem\ out.mem
+\ \ \ \ assemble\ ver\\
+\ \ \ \ \ \ \ \ (Array.map\\
+\ \ \ \ \ \ \ \ \ \ (fun\ x\ \ensuremath{\mapsto}\ CTree.link\ ver\ Y\ W.notes\ x.snd.code)\ W)\ =\\
+\ \ \ \ \ \ Except.ok\ (t,\ at\_))\\
+\ \ \{cfg\ :\ AgaveConfig\}\ \{Q\ :\ VerifiedProgram\}\\
+\ \ (hQ\ :\ verifyProgramWithConfig\ ver\ t\ 0\ cfg\ =\ Except.ok\ Q)\ :\\
+\ \ W.lies\ Q\ at\_
 \end{leanbox}}
-% declaration code_sound Trjitt/Decompile/KindCodeSound.lean
-\newcommand{\LeanKindCode}{\begin{leanbox}
-theorem\ Trjitt.Decompile.Kind.code\_sound\ \{Q\ :\ VerifiedProgram\}\ \{sys\ :\ SyscallHandler\}\ \{L\ :\ Lims\}\\
-\ \ \{C\ :\ CallSpec\}\ \{P\ :\ VerifiedProgram\}\ (hS\ :\ Obeys\ sys\ C)\ \{K\ :\ KCert\}\\
-\ \ (hC\ :\ certifyKind\ P\ L\ C\ K\ =\ true)\ \{N\ :\ Notes\}\\
-\ \ (hN\ :\ codeOk\ Q\ L\ C\ P.version\ K.graph\ N\ =\ true)\ \{p\ q\ z\ :\ VmState\}\ (hp\ :\ Starts\ P\ L\ p)\\
-\ \ (hcu\ :\ 0\ \ensuremath{\le}\ p.cu.toInt)\ (hq\ :\ CodeStarts\ Q\ p\ q)\ \{n\ :\ Nat\}\ \{c\ :\ ExitCode\}\\
-\ \ (hn\ :\ (n\ +\ 1)\ *\ K.fuel\ \ensuremath{<}\ 2\ \textasciicircum{}\ 62)\\
-\ \ (hrun\ :\ runFuel\ Q\ (metered\ sys\ N.lay.units)\ n\ q\ =\ StepOutcome.halt\ c\ z)\ :\\
-\ \ Undoable\ L\ N.lay\ p.mem\ z.mem\ \ensuremath{\land}\\
+% declaration synthesized_sound Trjitt/Decompile/KindWritten.lean
+\newcommand{\LeanSynthesized}{\begin{leanbox}
+theorem\ Trjitt.Decompile.Kind.synthesized\_sound\ \{L\ :\ Lims\}\\
+\ \ \{C\ :\ CallSpec\}\ \{Y\ :\ Lay\}\ \{P\ Q\ :\ VerifiedProgram\}\\
+\ \ \{sys\ :\ SyscallHandler\}\ (hS\ :\ Obeys\ sys\ C)\\
+\ \ (hv\ :\ Q.version\ =\ P.version)\\
+\ \ (hg\ :\ Q.cfg.enableStackFrameGaps\ =\ false)\\
+\ \ (hY\ :\ Lay.wf\ L\ Y\ =\ true)\ \{W\ :\ Script\ P.version\ L\ C\ Y\}\\
+\ \ \{at\_\ :\ Array\ Nat\}\\
+\ \ (h0\ :\\
+\ \ \ \ Option.map\ (fun\ x\ \ensuremath{\mapsto}\ x.snd.notes)\ W[0]?\ =\\
+\ \ \ \ \ \ some\ (startNotes\ L\ Y))\\
+\ \ (h\ :\ W.lies\ Q\ at\_)\ \{F\ :\ Nat\}\\
+\ \ (hG\ :\ Answers\ P\ sys\ L\ W.graph\ F)\ \{p\ q\ z\ :\ VmState\}\\
+\ \ (hp\ :\ Starts\ P\ L\ p)\ (hcu\ :\ 0\ \ensuremath{\le}\ p.cu.toInt)\\
+\ \ (hq\ :\ CodeStarts\ Q\ Y\ p\ q)\ \{n\ :\ Nat\}\ \{c\ :\ ExitCode\}\\
+\ \ (hn\ :\ (n\ +\ 1)\ *\ F\ \ensuremath{<}\ 2\ \textasciicircum{}\ 62)\\
+\ \ (hrun\ :\\
+\ \ \ \ runFuel\ Q\ (metered\ (veiled\ sys\ C\ Y)\ Y.units)\ n\ q\ =\\
+\ \ \ \ \ \ StepOutcome.halt\ c\ z)\ :\\
+\ \ Undoable\ L\ Y\ p.mem\ z.mem\ \ensuremath{\land}\\
 \ \ \ \ (c\ =\ ExitCode.ok\ \ensuremath{\to}\\
 \ \ \ \ \ \ z.getReg\ 0\ =\ 1\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ensuremath{\exists}\ k\ y,\\
-\ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (e\ :\ Nat),\ runFuel\ P\ sys\ (k\ +\ e)\ p\ =\ StepOutcome.halt\ ExitCode.ok\ y)\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ SameEnd\ N.lay\ y\ z)
+\ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (e\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ runFuel\ P\ sys\ (k\ +\ e)\ p\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepOutcome.halt\ ExitCode.ok\ y)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ SameEnd\ Y\ y\ z)
+\end{leanbox}}
+% declaration kept_kind_sound Trjitt/Decompile/KindKept.lean
+\newcommand{\LeanKeptKind}{\begin{leanbox}
+theorem\ Trjitt.Decompile.Kind.kept\_kind\_sound\ \{P\ :\ Loaded\}\\
+\ \ \{L\ :\ Lims\}\ (k\ :\ KeptKind\ P\ L)\ (c\ :\ SyscallCfg)\\
+\ \ (hg\ :\ c.vm.enableStackFrameGaps\ =\ false)\\
+\ \ (hd\ :\ \ensuremath{\forall}\ (m\ :\ ByteArray),\ (c.crypto.sha256\ m).size\ \ensuremath{\le}\ 32)\\
+\ \ \{inner\ :\ SyscallHandler\}\ (hi\ :\ Obeys\ inner\ innerSpec)\\
+\ \ \{p\ q\ z\ :\ VmState\}\ (hp\ :\ Starts\ P.prog\ L\ p)\\
+\ \ (hcu\ :\ 0\ \ensuremath{\le}\ p.cu.toInt)\\
+\ \ (hq\ :\ CodeStarts\ k.synth.code\ k.synth.lay\ p\ q)\ \{n\ :\ Nat\}\\
+\ \ \{e\ :\ ExitCode\}\ (hn\ :\ (n\ +\ 1)\ *\ nodeFuel\ \ensuremath{<}\ 2\ \textasciicircum{}\ 62)\\
+\ \ (hrun\ :\\
+\ \ \ \ runFuel\ k.synth.code\\
+\ \ \ \ \ \ \ \ (metered\\
+\ \ \ \ \ \ \ \ \ \ (veiled\\
+\ \ \ \ \ \ \ \ \ \ \ \ (withInner\ (solanaBuiltinSyscallHandler\ c)\ inner\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ invokes)\\
+\ \ \ \ \ \ \ \ \ \ \ \ runtimeSpec\ k.synth.lay)\\
+\ \ \ \ \ \ \ \ \ \ k.synth.lay.units)\\
+\ \ \ \ \ \ \ \ n\ q\ =\\
+\ \ \ \ \ \ StepOutcome.halt\ e\ z)\ :\\
+\ \ (e\ =\ ExitCode.ok\ \ensuremath{\to}\\
+\ \ \ \ \ \ z.getReg\ 0\ =\ 1\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\exists}\ f\ y,\\
+\ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (g\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ runFuel\ P.prog\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (withInner\ (solanaBuiltinSyscallHandler\ c)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ inner\ invokes)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (f\ +\ g)\ p\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepOutcome.halt\ ExitCode.ok\ y)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ SameEnd\ k.synth.lay\ y\ z)\ \ensuremath{\land}\\
+\ \ \ \ (k.synth.lay.free\ =\ false\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (sys\ :\ SyscallHandler)\ (u\ :\ VmState),\\
+\ \ \ \ \ \ \ \ UndoStarts\ k.synth.lay\ z.mem\ u\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ f\ w,\\
+\ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (g\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ runFuel\ undoProg\ sys\ (f\ +\ g)\ u\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepOutcome.halt\ ExitCode.ok\ w)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ SameAccounts\ w.mem\ p.mem)
 \end{leanbox}}
 % declaration undo_sound Trjitt/Decompile/KindUndo.lean
 \newcommand{\LeanKindUndo}{\begin{leanbox}
-theorem\ Trjitt.Decompile.Kind.undo\_sound\ \{sys\ :\ SyscallHandler\}\ \{L\ :\ Lims\}\ \{Y\ :\ Lay\}\ \{m\ensuremath{{}_0}\ :\ GuestMem\}\\
-\ \ (hY\ :\ Lay.wf\ L\ Y\ =\ true)\ \{m\ :\ GuestMem\}\ (hW\ :\ World\ L\ m)\ (h\ :\ Undoable\ L\ Y\ m\ensuremath{{}_0}\ m)\\
+theorem\ Trjitt.Decompile.Kind.undo\_sound\ \{sys\ :\ SyscallHandler\}\\
+\ \ \{L\ :\ Lims\}\ \{Y\ :\ Lay\}\ \{m\ensuremath{{}_0}\ :\ GuestMem\}\\
+\ \ (hY\ :\ Lay.wf\ L\ Y\ =\ true)\ \{m\ :\ GuestMem\}\ (hW\ :\ World\ L\ m)\\
+\ \ (hf\ :\ Y.free\ =\ false)\ (h\ :\ Undoable\ L\ Y\ m\ensuremath{{}_0}\ m)\\
 \ \ \{u\ :\ VmState\}\ (hu\ :\ UndoStarts\ Y\ m\ u)\ :\\
 \ \ \ensuremath{\exists}\ k\ z,\\
-\ \ \ \ (\ensuremath{\forall}\ (e\ :\ Nat),\ runFuel\ undoProg\ sys\ (k\ +\ e)\ u\ =\ StepOutcome.halt\ ExitCode.ok\ z)\ \ensuremath{\land}\\
+\ \ \ \ (\ensuremath{\forall}\ (e\ :\ Nat),\\
+\ \ \ \ \ \ \ \ runFuel\ undoProg\ sys\ (k\ +\ e)\ u\ =\\
+\ \ \ \ \ \ \ \ \ \ StepOutcome.halt\ ExitCode.ok\ z)\ \ensuremath{\land}\\
 \ \ \ \ \ \ SameAccounts\ z.mem\ m\ensuremath{{}_0}
 \end{leanbox}}
 % declaration builtin_obeys Trjitt/Decompile/KindObeys.lean
@@ -245,30 +480,146 @@ theorem\ Trjitt.Decompile.Kind.builtin\_obeys\ (c\ :\ SyscallCfg)\\
 \end{leanbox}}
 % declaration specializeProg_sound Trjitt/Ir/SlotSpecialize.lean
 \newcommand{\LeanSlotSpec}{\begin{leanbox}
-theorem\ Trjitt.Ir.SlotSpecialize.specializeProg\_sound\ (M\ :\ SlotSpec.SysModel)\ (env\ :\ SlotEnv)\\
-\ \ (P\ :\ PackedIrProg)\ (sys\ :\ SyscallHandler)\ (hM\ :\ M.Sound\ sys)\ (hsys\ :\ SyscallPcWf\ sys)\\
-\ \ (st\ :\ VmState)\ (hm\ :\ env.Matches\ st)\ (honce\ :\ EntryOnce\ P\ sys\ st\ env.template.pc)\\
+theorem\ Trjitt.Ir.SlotSpecialize.specializeProg\_sound\ (M\ :\ SysModel)\\
+\ \ (env\ :\ SlotEnv)\ (P\ :\ PackedIrProg)\ (sys\ :\ SyscallHandler)\\
+\ \ (hM\ :\ M.Sound\ sys)\ (hsys\ :\ SyscallPcWf\ sys)\ (st\ :\ VmState)\\
+\ \ (hm\ :\ env.Matches\ st)\\
+\ \ (hland\ :\ (specialize\ M\ env\ P).Lands\ P\ sys\ st)\\
 \ \ (fuel\ :\ Nat)\ :\\
-\ \ OutcomeObsEq\ (packedSemantics.runFuel\ (specializeProg\ M\ env\ P)\ sys\ fuel\ st)\\
+\ \ OutcomeObsEq\\
+\ \ \ \ (packedSemantics.runFuel\ (specializeProg\ M\ env\ P)\ sys\\
+\ \ \ \ \ \ fuel\ st)\\
 \ \ \ \ (packedSemantics.runFuel\ P\ sys\ fuel\ st)
+\end{leanbox}}
+% declaration envelope_confined Trjitt/Ir/SlotSpecialize.lean
+\newcommand{\LeanEnvelope}{\begin{leanbox}
+theorem\ Trjitt.Ir.SlotSpecialize.envelope\_confined\ (M\ :\ SysModel)\\
+\ \ (env\ :\ SlotEnv)\ (P\ :\ PackedIrProg)\\
+\ \ (hcert\ :\ (specialize\ M\ env\ P).certified\ =\ true)\\
+\ \ (sys\ sys\textquotesingle{}\ :\ SyscallHandler)\ (hM\ :\ M.Sound\ sys)\\
+\ \ (hsys\ :\ SyscallPcWf\ sys)\ (st\ :\ VmState)\\
+\ \ (hm\ :\ env.Matches\ st)\\
+\ \ (hland\ :\ (specialize\ M\ env\ P).Lands\ P\ sys\ st)\\
+\ \ (hsame\ :\\
+\ \ \ \ \ensuremath{\forall}\ (h\ :\ UInt32)\ (s\ :\ VmState),\\
+\ \ \ \ \ \ (specialize\ M\ env\ P).use.Allows\ P.cfg\ h\ s\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ sys\textquotesingle{}\ h\ s\ =\ sys\ h\ s)\\
+\ \ (fuel\ :\ Nat)\ :\\
+\ \ OutcomeObsEq\ (packedSemantics.runFuel\ P\ sys\textquotesingle{}\ fuel\ st)\\
+\ \ \ \ (packedSemantics.runFuel\ P\ sys\ fuel\ st)
+\end{leanbox}}
+% declaration split_fission_batch_sound Trjitt/Decompile/PoolFission.lean
+\newcommand{\LeanSplitFission}{\begin{leanbox}
+theorem\ Trjitt.Decompile.PoolFission.split\_fission\_batch\_sound\\
+\ \ \{\ensuremath{\tau}\ O\ A\ B\ D\ Out\ \ensuremath{\Delta}\ :\ Type\}\ (S\ :\ Sem\ \ensuremath{\tau}\ O)\\
+\ \ (L\ :\ FastLane.Acc\ A)\ (C\ :\ FastLane.Acc\ B)\\
+\ \ (alg\ :\ DeltaAlg\ B\ \ensuremath{\Delta})\ (F\ :\ Fission\ \ensuremath{\tau}\ O\ A\ D\ Out\ \ensuremath{\Delta})\\
+\ \ (wfB\ :\ BankState\ \ensuremath{\to}\ Bool)\ (okB\ :\ B\ \ensuremath{\to}\ \ensuremath{\Delta}\ \ensuremath{\to}\ Bool)\\
+\ \ (W\ :\ BankState\ \ensuremath{\to}\ Prop)\ (bank0\ :\ BankState)\ (txs\ :\ List\ \ensuremath{\tau})\\
+\ \ (hwf\ :\ \ensuremath{\forall}\ (g\ :\ BankState),\ wfB\ g\ =\ true\ \ensuremath{\to}\ W\ g)\\
+\ \ (hW\ :\ \ensuremath{\forall}\ (g\ :\ BankState),\ W\ g\ \ensuremath{\to}\ L.wf\ g\ \ensuremath{\land}\ C.wf\ g)\\
+\ \ (hWc\ :\\
+\ \ \ \ \ensuremath{\forall}\ (g\ q\ :\ BankState),\\
+\ \ \ \ \ \ (\ensuremath{\forall}\ (k\ :\ Pubkey),\ hot\ L\ C\ k\ =\ true\ \ensuremath{\to}\ q\ k\ =\ g\ k)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ W\ g\ \ensuremath{\to}\ W\ q)\\
+\ \ (hok\ :\ \ensuremath{\forall}\ (a\ :\ B)\ (d\ :\ \ensuremath{\Delta}),\ okB\ a\ d\ =\ true\ \ensuremath{\to}\ alg.ok\ a\ d)\\
+\ \ (hdisj\ :\\
+\ \ \ \ List.Pairwise\\
+\ \ \ \ \ \ (fun\ a\ b\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (k\ :\ Pubkey),\\
+\ \ \ \ \ \ \ \ \ \ S.writes\ a\ k\ =\ true\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ S.reads\ b\ k\ =\ true\ \ensuremath{\to}\ hot\ L\ C\ k\ =\ true)\\
+\ \ \ \ \ \ txs)\\
+\ \ (hspec\ :\\
+\ \ \ \ \ensuremath{\forall}\ (t\ :\ \ensuremath{\tau}),\\
+\ \ \ \ \ \ t\ \ensuremath{\in}\ txs\ \ensuremath{\to}\ TxFissionSpec\ S\ L\ C\ alg\ F\ W\ bank0\ t)\ :\\
+\ \ seqExec\ S\ bank0\ txs\ =\\
+\ \ \ \ fissionBatchExec\ S\ L\ C\ alg\ F\ wfB\ okB\ bank0\ txs
+\end{leanbox}}
+% declaration kernel_sound Trjitt/PoolFissionClmm.lean
+\newcommand{\LeanClmmKernel}{\begin{leanbox}
+theorem\ Trjitt.PoolFissionClmm.kernel\_sound\ (c\ :\ Cfg)\ (p\ :\ Pool)\\
+\ \ (a\ :\ Args)\\
+\ \ (h\ :\ kernel\ c\ p\ a\ \ensuremath{\neq}\ GuardResult.fallback\_full\_vm)\ :\\
+\ \ kernel\ c\ p\ a\ =\ answer\ (swap\ c\ p\ a)
+\end{leanbox}}
+% declaration intrinsicAt_sound Trjitt/Decompile/Udiv128Host.lean
+\newcommand{\LeanDivision}{\begin{leanbox}
+theorem\ Trjitt.Decompile.Udiv128.intrinsicAt\_sound\\
+\ \ \{p\ :\ VerifiedProgram\}\ \{f\ :\ Nat\}\ \{s\ :\ Spec\}\\
+\ \ (h\ :\ intrinsicAt\ p\ f\ =\ some\ s)\ (g\ :\ Bool)\\
+\ \ (sys\ :\ SyscallHandler)\ :\ Certified\ (withGaps\ p\ g)\ sys\ f\ s
+\end{leanbox}}
+% declaration transfer_instr Trjitt/Decompile/VerifiedTokenFastPath.lean
+\newcommand{\LeanTransfer}{\begin{leanbox}
+theorem\ Trjitt.Decompile.TokenFastPath.transfer\_instr\ \{tx\ :\ Tx\}\\
+\ \ \{S\ D\ A\ :\ Pubkey\ \ensuremath{\times}\ AccountState\}\ \{ix\ elf\ :\ ByteArray\}\\
+\ \ (c\ :\ Certificate\ elf)\ \{env\ :\ Env\}\ \{P\ :\ FastLane.Program\}\\
+\ \ (dep\ :\ Deployed\ c\ env\ P)\ (R\ :\ Real\ [S,\ D,\ A])\\
+\ \ (hS\ :\ S.snd.owner\ =\ MainnetBench.splTokenProgramId)\\
+\ \ (hD\ :\ D.snd.owner\ =\ MainnetBench.splTokenProgramId)\\
+\ \ (hi\ :\ ix.size\ \ensuremath{<}\ 2\ \textasciicircum{}\ 64)\ \{cu\ :\ Int64\}\ \{keys\ :\ List\ Pubkey\}\\
+\ \ (h\ :\ transferAnswer\ tx\ S\ D\ A\ ix\ \ensuremath{\neq}\ 0)\\
+\ \ (fuel\ :\ (transferAnswer\ tx\ S\ D\ A\ ix).toNat\ \ensuremath{\le}\ env.fuel)\\
+\ \ (budget\ :\\
+\ \ \ \ \ensuremath{\uparrow}(transferAnswer\ tx\ S\ D\ A\ ix).toNat\ \ensuremath{\le}\ cu.toInt)\ :\\
+\ \ runInstr\ env\ tx\ cu\\
+\ \ \ \ \ \ \{\ programId\ :=\ MainnetBench.splTokenProgramId,\\
+\ \ \ \ \ \ \ \ accounts\ :=\ keys,\ data\ :=\ ix\ \}\\
+\ \ \ \ \ \ [S,\ D,\ A]\ =\\
+\ \ \ \ Except.ok\\
+\ \ \ \ \ \ ([(S.fst,\ debited\ S.snd\ (readU64LE\ ix\ 1)),\\
+\ \ \ \ \ \ \ \ \ \ (D.fst,\\
+\ \ \ \ \ \ \ \ \ \ \ \ credited\ D.snd\ (S.snd.data.get!\ 109\ ==\ 1)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (readU64LE\ ix\ 1)),\\
+\ \ \ \ \ \ \ \ \ \ A],\\
+\ \ \ \ \ \ \ \ cu\ {-}\\
+\ \ \ \ \ \ \ \ \ \ Int64.ofInt\ \ensuremath{\uparrow}(transferAnswer\ tx\ S\ D\ A\ ix).toNat)
+\end{leanbox}}
+% declaration native_run_sound Trjitt/Backend/Simd8MemCtrlProofs.lean
+\newcommand{\LeanNativeRun}{\begin{leanbox}
+theorem\ Trjitt.Backend.Simd8Select.native\_run\_sound\\
+\ \ (p\ :\ VerifiedProgram)\ (sys\ :\ SyscallHandler)\\
+\ \ (A\ :\ ArenaMap)\ (hA\ :\ A.Ok)\\
+\ \ (hgap\ :\ p.cfg.enableStackFrameGaps\ =\ false)\\
+\ \ \{c\ c\textquotesingle{}\ :\ SimdBatch8\}\ (hrun\ :\ NativeRun\ p\ A\ c\ c\textquotesingle{})\\
+\ \ (vm\ :\ Fin\ 8\ \ensuremath{\to}\ VmState)\ :\\
+\ \ BatchRel\ A\ c\ vm\ \ensuremath{\to}\\
+\ \ \ \ \ensuremath{\exists}\ vm\textquotesingle{},\\
+\ \ \ \ \ \ BatchRel\ A\ c\textquotesingle{}\ vm\textquotesingle{}\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Fin\ 8),\\
+\ \ \ \ \ \ \ \ \ \ BitVec.getLsbD\ c.live\ \ensuremath{\uparrow}i\ =\ true\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ n,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (m\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ runFuel\ p\ sys\ (n\ +\ m)\ (vm\ i)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ runFuel\ p\ sys\ m\ (vm\textquotesingle{}\ i)
 \end{leanbox}}
 \newcommand{\LeanIndexRows}{%
 \decl{registries\_export} & \srcfile{Trjitt/ExportsProved.lean} \\
 \decl{image\_x64} & \srcfile{Trjitt/ExportsProved.lean} \\
 \decl{image\_arm64} & \srcfile{Trjitt/ExportsProved.lean} \\
+\decl{covered\_of\_planned} & \srcfile{Trjitt/Backend/X64PlannedCover.lean} \\
 \decl{arrange\_spec} & \srcfile{Trjitt/Backend/BlockOrder.lean} \\
 \decl{frameAccess\_in\_stack} & \srcfile{Trjitt/Ir/FrameBounds.lean} \\
 \decl{glue\_coherent} & \srcfile{Trjitt/OverlapRegionLookup.lean} \\
 \decl{optimizePackedFusedFull\_run\_eq} & \srcfile{Trjitt/Ir/FusedPipeline.lean} \\
-\decl{native\_run\_sound} & \srcfile{Trjitt/Backend/Simd8MemCtrlProofs.lean} \\
-\decl{split\_fission\_batch\_sound} & \srcfile{Trjitt/Decompile/PoolFission.lean} \\
-\decl{kernel\_sound} & \srcfile{Trjitt/PoolFissionClmm.lean} \\
+\decl{tx\_runs} & \srcfile{Trjitt/TieredSound.lean} \\
+\decl{tiered\_schedule\_sound\_x64} & \srcfile{Trjitt/TieredSound.lean} \\
 \decl{certifyFissionTape\_sound} & \srcfile{Trjitt/Decompile/FissionTapeSound.lean} \\
 \decl{certifyFissionTape\_budget} & \srcfile{Trjitt/Decompile/FissionTapeSound.lean} \\
+\decl{guardSplit\_memo\_sound} & \srcfile{Trjitt/Decompile/GuardMemo.lean} \\
+\decl{certified\_shift} & \srcfile{Trjitt/Decompile/ShiftCert.lean} \\
 \decl{kept\_sound} & \srcfile{Trjitt/Decompile/TapeKept.lean} \\
-\decl{certifyKind\_sound} & \srcfile{Trjitt/Decompile/KindSound.lean} \\
-\decl{code\_sound} & \srcfile{Trjitt/Decompile/KindCodeSound.lean} \\
+\decl{script\_lies} & \srcfile{Trjitt/Decompile/KindSynth.lean} \\
+\decl{synthesized\_sound} & \srcfile{Trjitt/Decompile/KindWritten.lean} \\
+\decl{kept\_kind\_sound} & \srcfile{Trjitt/Decompile/KindKept.lean} \\
 \decl{undo\_sound} & \srcfile{Trjitt/Decompile/KindUndo.lean} \\
 \decl{builtin\_obeys} & \srcfile{Trjitt/Decompile/KindObeys.lean} \\
 \decl{specializeProg\_sound} & \srcfile{Trjitt/Ir/SlotSpecialize.lean} \\
+\decl{envelope\_confined} & \srcfile{Trjitt/Ir/SlotSpecialize.lean} \\
+\decl{split\_fission\_batch\_sound} & \srcfile{Trjitt/Decompile/PoolFission.lean} \\
+\decl{kernel\_sound} & \srcfile{Trjitt/PoolFissionClmm.lean} \\
+\decl{intrinsicAt\_sound} & \srcfile{Trjitt/Decompile/Udiv128Host.lean} \\
+\decl{transfer\_instr} & \srcfile{Trjitt/Decompile/VerifiedTokenFastPath.lean} \\
+\decl{native\_run\_sound} & \srcfile{Trjitt/Backend/Simd8MemCtrlProofs.lean} \\
 }

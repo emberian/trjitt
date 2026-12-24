@@ -1,18 +1,14 @@
-# What main.tex relies on, and where it is written down. verify_paper_claims.py checks it.
-# "match" are words of the file (Markdown emphasis and line breaks do not count); "text" are words of the paper as plain
-# text, with " | " between the cells of a table.
+# What main.tex and appendix.tex rely on, and where it is written down. verify_paper_claims.py checks it.
+# "match" are words of the file, or of the message of a commit (Markdown emphasis and line breaks do not count); "text" are
+# words of the paper as plain text, with " | " between the cells of a table.
 paper = "main.tex"
 
 [repo.trjitt]
 path = "."
-rev = "060392e"
+rev = "608c698"
 [repo.emberdancer]
 path = "../emberdancer"
-rev = "dce5682"
-
-[repo.token]
-path = "."
-rev = "6e8c083"
+rev = "9de28ef"
 
 # Numbers that are not findings.
 [allow]
@@ -22,21 +18,277 @@ rev = "6e8c083"
 "2.0" = "licence version"
 "5.5" = "model name"
 "5.6" = "model name"
-"5.2" = "model name; also 5.2 µs, claimed below"
+"5.2" = "model name"
 "6.3" = "model name"
-"256" = "SHA-256; size class; bytes of stack and heap in KiB; scalar width"
+"256" = "SHA-256; size class; bytes of stack and heap in KiB"
 "200" = "slots of the span"
-"512" = "width of a vector register"
+"512" = "width of a vector register; also entries of the table of guesses"
 "2022" = "Token-2022, a program"
-"23" = "exponent in the quoted theorems"
-"31" = "exponent in the quoted theorem"
-"32" = "word size, exponents"
+"23" = "exponent in a result; day of the month"
+"32" = "word size"
 "128" = "word size; also a chain's length, claimed below"
-"10" = "base of a power of ten; also claimed below"
-"12" = "exponent; also claimed below"
-"060392" = "part of a commit hash"
+"10" = "number of a defect; also claimed below"
+"11" = "number of a defect"
+"12" = "also claimed below"
+"608" = "part of a commit hash"
+"3289" = "part of a commit hash"
+"2026" = "year"
+"0009" = "ORCID"
+"0002" = "ORCID"
+"3750" = "ORCID"
+"9516" = "ORCID"
 
-# ---------------------------------------------------------------- declarations
+# ---------------------------------------------------------------- new in this version
+[[decl]]
+name = "accountRole_sound"
+file = "Trjitt/Decompile/ShiftTapeSound.lean"
+[[decl]]
+name = "certified_shift"
+file = "Trjitt/Decompile/ShiftCert.lean"
+contains = ["certifyWords Ps w = 1", "shiftTape c.tape b = true", "bump M b d"]
+[[decl]]
+name = "certifyFissionTape_budget"
+file = "Trjitt/Decompile/FissionTapeSound.lean"
+contains = ["certifyFissionTape Ps c = true"]
+[[decl]]
+name = "envelope_confined"
+file = "Trjitt/Ir/SlotSpecialize.lean"
+contains = ["use.Allows P.cfg h s"]
+[[decl]]
+name = "fast_lane_sound"
+file = "Trjitt/Decompile/AlgebraicFastLane.lean"
+contains = ["LaneDisjoint", "ZeroNetAt", "LawAt", "seqExec S bank0 (sched.map (·.2)) = fastLaneExec"]
+[[decl]]
+name = "guardSplit_memo_sound"
+file = "Trjitt/Decompile/GuardMemo.lean"
+contains = ["certifyFissionTree Ps c = true", "T.Earned"]
+[[decl]]
+name = "intrinsicAt_sound"
+file = "Trjitt/Decompile/Udiv128Host.lean"
+contains = ["intrinsicAt p f = some s", "Certified (withGaps p g) sys f s"]
+[[decl]]
+name = "kept_kind_sound"
+file = "Trjitt/Decompile/KindKept.lean"
+contains = ["KeptKind P L", "Obeys inner innerSpec", "SameEnd", "undoProg"]
+[[decl]]
+name = "scanZero_sound"
+file = "Trjitt/Decompile/Udiv128Cert.lean"
+contains = ["CertifiedZero"]
+[[decl]]
+name = "script_lies"
+file = "Trjitt/Decompile/KindSynth.lean"
+contains = ["assemble ver", "W.lies Q at_"]
+[[decl]]
+name = "specializeProg_sound"
+file = "Trjitt/Ir/SlotSpecialize.lean"
+contains = ["env.Matches st", "Lands P sys st"]
+[[decl]]
+name = "synthesized_sound"
+file = "Trjitt/Decompile/KindWritten.lean"
+contains = ["Undoable L Y p.mem z.mem", "SameEnd Y y z"]
+[[decl]]
+name = "tiered_schedule_sound_x64"
+file = "Trjitt/TieredSound.lean"
+contains = ["Reach (Version I 2) s", "ReturnsX64"]
+[[decl]]
+name = "tiered_schedule_sound_arm64"
+file = "Trjitt/TieredSound.lean"
+contains = ["Reach (Version I 1) s", "ReturnsArm64"]
+[[decl]]
+name = "tx_runs"
+file = "Trjitt/TieredSound.lean"
+contains = ["order : Array UInt32", "T.cfg = .forVersion T.ver", "TxBegins", "TxRunsMem"]
+[[source]]
+repo = "here"
+file = "evidence/withdraw.txt"
+match = ["bal=1000 amt=300 units=5: Trjitt.Sbpf.ExitCode.outOfCompute pc=5 cu=0 r0=0 bal'=(some 700)", "bal=1000 amt=300 units=4: Trjitt.Sbpf.ExitCode.outOfCompute pc=4 cu=0 r0=0 bal'=(some 1000)", "block 0: 0..3 charge 3", "block 1: 3..6 charge 3", "block 2: 6..8 charge 2", "fastWinLoad 0 (Trjitt.Sbpf.MemWidth.b8) 4 1 10360 0", "graph nodes 2 ops 5"]
+text = ["a balance of 1,000, an amount of 300 and a budget of 4 units", "with 5 units it halts at position 5 and the balance is 700", "a graph of 2 nodes and 5 operations", "three blocks charged 3, 3 and 2 units"]
+[[source]]
+repo = "emberdancer"
+file = "docs/MAINNET_WORKLOAD_200SLOT.md"
+match = ["One fee payer sends 86% of them, 119 a slot, and those alone are 66% of the critical path"]
+text = ["One fee payer sends 86% of the market maker's updates, 119 in a slot, and those alone are 66% of the critical path"]
+[[source]]
+repo = "emberdancer"
+file = "EMBERDANCER.md"
+match = ["196,021 signatures by 13,804 keys", "took 1.67 s before and 1.02 s now"]
+text = ["take 1.02 s instead of 1.67"]
+[[source]]
+file = "README.md"
+match = ["| 235.81 MB | 373.6 ms (1T) |"]
+text = ["Agave's compiler takes 373.6 ms on one thread and produces 235.81 MB"]
+[[source]]
+file = "docs/avx512-native-simd8-jit.md"
+match = ["| 115 to 240 ns |"]
+text = ["costs 115 to 240 ns"]
+[[source]]
+file = "docs/symbolic-pool-fission.md"
+match = ["is about 50 to 60 ns per swap on a recording", "some 233 to 248 operations with four divisions", "about 60 ns per swap instead of 85 µs"]
+text = ["which take 50 to 60 ns of the 85 µs of a whole transaction"]
+[[source]]
+file = "Trjitt/PoolFissionClmm.lean"
+match = ["some 19550169617", "some 19556052233"]
+text = ["pays 19,550,169,617 in place of 19,556,052,233"]
+rounded = ["19550169617", "19556052233"]
+[[source]]
+file = "docs/symbolic-pool-fission.md"
+match = ["writes each quote into the next slot of a ring of 1,024 entries of 504 bytes"]
+text = ["into the next of 1,024 entries of a ring", "hold once in 1,024 times"]
+[[source]]
+file = "docs/symbolic-pool-fission.md"
+match = ["1.6 us, for 98,102 compute units", "3,656 operations, of 89,964 instructions executed"]
+text = ["89,964 instructions become 3,656 operations, and a run takes 1.6 µs"]
+[[source]]
+repo = "emberdancer"
+file = "EMBERDANCER.md"
+match = ["One in 1,024 transactions on a path is executed by the runtime as well"]
+text = ["One run in 1,024 is repeated by the runtime"]
+[[source]]
+repo = "emberdancer"
+file = "EMBERDANCER.md"
+match = ["after 64 calls or 2,000,000 compute units"]
+text = ["after 64 calls or 2,000,000 units"]
+[[source]]
+repo = "emberdancer"
+file = "docs/MAINNET_WORKLOAD_200SLOT.md"
+match = ["Accounts of 32 KiB and more keep a mark for each 4 KiB chunk", "An update of the ring now copies 12 KB at commit instead of 516"]
+text = ["12 KB in place of 516 for one update"]
+[[source]]
+repo = "emberdancer"
+file = "EMBERDANCER.md"
+match = ["in 120 MiB of memory", "takes 14 us instead of 91 to 105"]
+text = ["one changed piece takes 14 µs instead of 91 to 105", "120 MiB in all"]
+[[source]]
+repo = "emberdancer"
+file = "docs/DEFI_GAUNTLET_REPORT.md"
+match = ["derivations fall from 96,992 calls to 48,428"]
+text = ["leaves 48,428 derivations to compute instead of 96,992"]
+[[source]]
+repo = "emberdancer"
+file = "README.md"
+match = ["A 32,768-entry lock-free seqlock table"]
+text = ["shared table of 32,768 derived addresses"]
+[[source]]
+file = "EXTERNAL_COLLABORATORS.md"
+match = ["accepted all 622 programs in 208 blocks for which Fang writes code"]
+text = ["accepted all 622 programs in 208 blocks for which Fang writes code"]
+[[source]]
+repo = "here"
+file = "evidence/trace-census.txt"
+match = ["85 to 88% 85%", "32% 27%"]
+text = ["85% of the instructions belong to a kind of call", "only 27% to a path that had been seen"]
+[[source]]
+repo = "here"
+file = "evidence/compiled-code-profile.txt"
+match = ["issue slots lost to instruction fetch 88% about 90%"]
+text = ["lost 88% and Fang about 90% of their issue slots to instruction fetch"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["runs the transactions 1.10 times as fast as emberdancer", "In the first race that was 1.29"]
+text = ["Fang was 1.10 times as fast as emberdancer, where the original race had 1.29"]
+[[source]]
+file = "docs/block-order.md"
+match = ["| blocks in program order | 1,328 ms |", "| order learned on the 64 blocks before | 1,214 ms |", "The number of instructions is the same"]
+text = ["from 1,328 to 1,214 ms, with the number of instructions unchanged"]
+[[source]]
+commit = "c1dc56a"
+match = ["With the windows handed on to the next block (0b3d618) the check refuses 31 of the 3,488 blocks of mainnet's SPL Token under Full, where it was 189, and none under Quick. All 31 hold a conditional macro whose two ways differ in cost"]
+text = ["of the 3,488 blocks of mainnet's SPL Token the check refuses 31 under Full, where it was 189, and none under Quick", "All 31 hold a conditional idiom whose two ways differ in cost"]
+[[source]]
+commit = "f5238f6"
+match = ["21 instructions instead of 33"]
+text = ["takes 21 instructions instead of 33"]
+[[source]]
+file = "docs/symbolic-pool-fission.md"
+match = ["| PumpSwap, repeated, 3 transactions | 491 to 631 | 372 to 496 |"]
+text = ["takes 372 to 496 ns with the memo and 491 to 631 without"]
+[[source]]
+file = "scripts/algebraic-fastlane/results.md"
+match = ["| and this harness | 361.1 | 376.5 | 204.7 | 144.8 | 2.49× |", "4,096 transactions, medians of 5 runs", "64 chains"]
+text = ["on 4,096 swaps through 64 pools", "three cores take 144.8 ms where one takes 361.1"]
+[[source]]
+file = "docs/symbolic-pool-fission.md"
+match = ["some 640 instructions of bit counting", "157 to 188 ns per transaction with native division and 359 to 430 ns without", "The ten divisions are four different compilations"]
+text = ["a function of some 640 instructions", "takes 157 to 188 ns per swap, and 359 to 430 without"]
+[[source]]
+repo = "here"
+file = "evidence/attackers.txt"
+match = ["none 39.7 ms, 22.7x 38.7 ms, 23.1x", "10% 91.5 ms, 9.6x 80.0 ms, 11.0x", "50% 343.7 ms, 2.3x 174.8 ms, 4.5x", "16,384 PumpSwap swaps", "three isolated Zen 5 cores"]
+text = ["none | 39.7 | 38.7 | 23.1×", "one in ten | 91.5 | 80.0 | 11.0×", "half | 343.7 | 174.8 | 4.5×"]
+[[source]]
+commit = "42cb29c"
+match = ["with half of them attacks 343.7 ms are now 174.8", "A class of fewer than eight now gets the three recordings that held most often"]
+text = ["the engine took 343.7 ms", "brings it to 174.8"]
+[[source]]
+commit = "e4f7b09"
+match = ["the programs' images 193 thousand, kinds before this work 264 thousand, now 178 thousand", "Kinds of more than 360 steps are all below their programs, from 0.35 to 0.98 of the instructions"]
+text = ["takes 178 thousand machine instructions where the programs' own images take 193 thousand", "Kinds of more than 360 guest instructions need 0.35 to 0.98 of the instructions"]
+[[source]]
+commit = "e27449b"
+match = ["39 kinds, 131 of 147 hits, 0 wrong, 2,559 inner calls"]
+text = ["131 of 147 runs hit, with 2,559 inner calls"]
+[[source]]
+file = "docs/symbolic-pool-fission.md"
+match = ["28 of 37 kinds got code that hit on runs it had not seen: 69 of the 90 kept back, and none was wrong", "took 2.9 ms in the middle case", "161 ms for the largest"]
+text = ["28 of 37 kinds of call got code that hit on runs it had not seen, and 69 of the 90 runs kept back hit", "took 2.9 ms in the middle case and 161 ms for the largest"]
+[[source]]
+file = "README.md"
+match = ["at a1babea (23 December 2026), covered 829 modules, 133,329 declarations, 90,431 theorems", "It found no axiom beyond the three, one unused premise"]
+text = ["90,431 theorems in 829 modules"]
+[[source]]
+repo = "emberdancer"
+commit = "9de28ef"
+match = ["57,685 of 169,870 token calls run directly", "An answer takes 19 ns"]
+text = ["57,685 of 169,870 token calls take this path", "19 ns an answer"]
+[[source]]
+repo = "emberdancer"
+commit = "3289ff3"
+match = ["by 1 to 6, for keys that agree with another key in one of their four words", "Found with 25 classes of instruction built for it, 13 of which differed"]
+text = ["Of 25 classes of instruction built for it 13 differed, by 1 to 6 units in most"]
+[[source]]
+file = "docs/per-slot-partial-evaluation.md"
+match = ["There are 325 envelopes with 405 calls, and every one passes", "| Token-2022 TransferChecked, no active hook | 95 / 96 | 1,411–4,224 | 64,164 | 1,392 | 97.6–98.1% | 95 |", "| 73.2–73.3% |", "0.79 / 0.80 / 0.80 of it (1.24–1.27× faster)"]
+text = ["On 325 recorded forms of call with 405 calls", "97.6 to 98.1% of the reachable instructions go away", "73.2 to 73.3% go away", "1.24 to 1.27 times as fast on SPL Token"]
+[[source]]
+file = "docs/symbolic-pool-fission.md"
+match = ["captured: all 377 of 192 consecutive mainnet blocks", "derived: 120,832 swaps of new users on the 27 Whirlpool and 29 Raydium pools", "| executed in order | 34 us |", "| state_only, one thread | 0.65 us |", "| confirmed, 2 / 4 / 8 threads | 23 / 16 / 12 us |", "2,048 users on one pool"]
+text = ["On 377 captured transactions of 192 blocks and on 120,832 swaps derived", "For 2,048 users on one Whirlpool pool a swap takes 34 µs in order, 12 µs with eight threads confirmed in this way, and 0.65 µs reduced"]
+[[source]]
+repo = "emberdancer"
+file = "README.md"
+match = ["| Runtime around programs | 8.2 | 5.9 | 7.2 |", "| Signatures, PoH, BLS certificates, LtHash, vote rewards | 21.8 | 15.5 | 15.2 |", "| sBPF programs and their system calls | 97.6 | 32.9 (3.0× less) | 23.7"]
+text = ["8.2", "5.9", "21.8", "15.5", "23.7"]
+[[count]]
+files = ["Trjitt/*.lean"]
+what = "files"
+expect = 890
+text = ["has 890 Lean files"]
+[[count]]
+files = ["Trjitt/Backend/*.lean"]
+what = "files"
+expect = 545
+text = ["545 of them belong to the backends"]
+[[derived]]
+expr = "96 + 8 + 10240 + 8 + 8"
+format = "d"
+value = "10360"
+text = ["the amount at offset 10,360", "ldxdw r4, [r1+10360]"]
+[[derived]]
+expr = "27 + 29"
+format = "d"
+value = "56"
+text = ["the 56 pools of those blocks"]
+[[derived]]
+expr = "18.4 + 1.7"
+format = ".1f"
+value = "20.1"
+text = ["20.1"]
+[[derived]]
+expr = "9.1 + 1.7"
+format = ".1f"
+value = "10.8"
+text = ["10.8"]
+# ---------------------------------------------------------------- from the previous version
 [[decl]]
 name = "full_solana_run_mem"
 file = "Trjitt/Backend/X64TxRun.lean"
@@ -45,10 +297,6 @@ contains = ["ver.manualStackFrameBump = false", "optimizePackedFusedFull.run", "
 name = "TxRunsMem"
 file = "Trjitt/Backend/X64TxRun.lean"
 contains = ["1 ≤ k", "ObservedMem a code vmF", "code = .outOfCompute ∧ ¬ vmF.cu ≤ 0", "memoryHost"]
-[[decl]]
-name = "lifted_universal_tx_run_mem"
-file = "Trjitt/Backend/X64LiftedRun.lean"
-contains = ["verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog", ".code.size < 2 ^ 31", "TxRunsMem arch"]
 [[decl]]
 name = "windowed_run"
 file = "Trjitt/Backend/X64WindowWitness.lean"
@@ -62,17 +310,9 @@ name = "spin_loop_run"
 file = "Trjitt/Backend/X64LoopSuperblockWitness.lean"
 contains = ["n ≠ 0"]
 [[decl]]
-name = "compileArm64Target"
-file = "Trjitt/Backend/Arm64Cover.lean"
-contains = ["if fastB ir plan then compileArm64 ir plan", "written 4 (writeRejected ir plan)", "recover ir"]
-[[decl]]
 name = "pipeline_adequate"
 file = "Trjitt/Backend/Arm64TargetCompile.lean"
 contains = ["verifyProgramWithConfig ver text entry cfg = .ok prog", "AdequateImage (compileArm64Target"]
-[[decl]]
-name = "transfer"
-file = "Trjitt/Backend/RunTransfer.lean"
-contains = ["PackedSegmentSimSpec M packedSemantics b sys", "RunsAs p b sys", "PackedSegmentSimSpec M packedSemantics p sys"]
 [[decl]]
 name = "VerifiedTarget"
 file = "Trjitt/Backend/VerifiedTarget.lean"
@@ -96,14 +336,6 @@ contains = ["¬ TargetIrWf gapped"]
 name = "depth_gap"
 file = "Trjitt/Backend/X64ContractGaps.lean"
 contains = ["cfg.maxCallDepth = 0"]
-[[decl]]
-name = "IrOpView"
-file = "Trjitt/Ir/PackedIr.lean"
-contains = ["macroOp", "checkedWindow", "fastFrameLoad"]
-[[decl]]
-name = "optimizePackedQuick"
-file = "Trjitt/Ir/FusedPipeline.lean"
-contains = ["fusedPass"]
 [[decl]]
 name = "optimizePackedFusedFull_run_eq"
 file = "Trjitt/Ir/FusedPipeline.lean"
@@ -159,13 +391,6 @@ contains = ["0x400000fff 8"]
 name = "tooth_trapping_piece_stops"
 file = "Trjitt/OverlapRegionLookup.lean"
 [[decl]]
-name = "solanaBuiltinSyscallHandler"
-file = "Trjitt/SvmSyscalls.lean"
-contains = ["SyscallHandler"]
-[[decl]]
-name = "solanaBuiltin_targetWf"
-file = "Trjitt/SolanaMemorySyscalls.lean"
-[[decl]]
 name = "fusedFlagsExact"
 file = "Trjitt/Backend/X64Emit.lean"
 contains = ["(is32 || !isImm || aluImm != 0)"]
@@ -217,25 +442,9 @@ name = "split_fission_batch_sound"
 file = "Trjitt/Decompile/PoolFission.lean"
 contains = ["seqExec S bank0 txs = fissionBatchExec", "TxFissionSpec", "Pairwise", "S.writes a k = true → S.reads b k = true → hot L C k = true"]
 [[decl]]
-name = "extractDigest"
-file = "Trjitt/Decompile/PoolFissionSlice.lean"
-contains = ["Sym.run"]
-[[decl]]
-name = "concolic_fission_extract_sound"
-file = "Trjitt/Decompile/PoolFissionSlice.lean"
-contains = ["d.guardsHold", "runFuel p sys n"]
-[[decl]]
 name = "concolic_split_execution_sound"
 file = "Trjitt/Decompile/PoolFissionSlice.lean"
 contains = ["seqBatchExec env bank0 txs = fissionBatchExec"]
-[[decl]]
-name = "boundaryA"
-file = "Trjitt/PoolFissionClmm.lean"
-contains = ["amt < deltaA true L t cur"]
-[[decl]]
-name = "boundaryB"
-file = "Trjitt/PoolFissionClmm.lean"
-contains = ["amt < deltaB true L cur t"]
 [[decl]]
 name = "kernel_sound"
 file = "Trjitt/PoolFissionClmm.lean"
@@ -250,12 +459,10 @@ file = "Trjitt/Decompile/FissionTapeSound.lean"
 contains = ["certifyWords Ps w = 1", "u.toNat ≤ L"]
 [[decl]]
 name = "transfer_instr"
-repo = "token"
 file = "Trjitt/Decompile/VerifiedTokenFastPath.lean"
 contains = ["transferAnswer tx S D A ix ≠ 0", "debited S.2 (readU64LE ix 1)", "cu - Int64.ofInt (transferAnswer tx S D A ix).toNat"]
 [[decl]]
 name = "checked_instr"
-repo = "token"
 file = "Trjitt/Decompile/VerifiedTokenFastPath.lean"
 contains = ["checkedAnswer tx S M D A ix ≠ 0", "debited S.2 (readU64LE ix 1)", "cu - Int64.ofInt (checkedAnswer tx S M D A ix).toNat"]
 [[decl]]
@@ -291,10 +498,6 @@ name = "Text"
 file = "Trjitt/ExportsProved.lean"
 contains = ["verifyProgramWithConfig ver text entry cfg = .ok prog"]
 [[decl]]
-name = "imageFor_eq"
-file = "Trjitt/Backend/TargetBytes.lean"
-contains = ["workers"]
-[[decl]]
 name = "arrange_spec"
 file = "Trjitt/Backend/BlockOrder.lean"
 contains = ["starts.size = ends.size"]
@@ -302,14 +505,6 @@ contains = ["starts.size = ends.size"]
 name = "covered_of_planned"
 file = "Trjitt/Backend/X64PlannedCover.lean"
 contains = ["TargetIrWf ir", "LaidPlanWf", "X64ProgramSim.Covered"]
-[[decl]]
-name = "targetIn"
-file = "Trjitt/Backend/X64Inst.lean"
-contains = ["VerifiedTarget Site HostedState packedSemantics"]
-[[decl]]
-name = "compileBatch_ordered"
-file = "Trjitt/CAbiExports.lean"
-contains = ["items.map"]
 [[decl]]
 name = "copy_whole"
 file = "Trjitt/Backend/X64MemWhole.lean"
@@ -335,21 +530,9 @@ contains = ["vmF.getReg 0 = 1"]
 name = "certifyKind"
 file = "Trjitt/Decompile/KindCheck.lean"
 [[decl]]
-name = "SameAccounts"
-file = "Trjitt/Decompile/KindSound.lean"
-contains = ["ix ≠ .flat .stack", "ix ≠ .flat .heap"]
-[[decl]]
-name = "Obeys"
-file = "Trjitt/Decompile/KindCall.lean"
-contains = ["sys h q = .cont q'"]
-[[decl]]
 name = "builtin_obeys"
 file = "Trjitt/Decompile/KindObeys.lean"
 contains = ["Obeys (solanaBuiltinSyscallHandler c) builtinSpec"]
-[[decl]]
-name = "code_sound"
-file = "Trjitt/Decompile/KindCodeSound.lean"
-contains = ["Undoable L N.lay p.mem z.mem", "SameEnd N.lay y z"]
 [[decl]]
 name = "undo_sound"
 file = "Trjitt/Decompile/KindUndo.lean"
@@ -357,13 +540,11 @@ contains = ["runFuel undoProg sys", "SameAccounts z.mem m₀"]
 [[decl]]
 name = "specializeProg"
 file = "Trjitt/Ir/SlotSpecialize.lean"
-
-# ---------------------------------------------------------------- figures and facts
 [[source]]
 repo = "emberdancer"
 file = "docs/MAINNET_WORKLOAD_200SLOT.md"
 match = ["Slots 482,658,242 to 482,658,441: 136,961 transactions, 740 programs, 6.05 billion compute units executed (6.83 billion counting what the cost model adds for signatures, locks and data)"]
-text = ["slots 482,658,242 to 482,658,441, which hold 136,961 transactions that call 740 programs", "6.05 billion compute units", "charges 6.83 billion", "136,961 transactions, with the critical path"]
+text = ["slots 482,658,242 to 482,658,441, which hold 136,961 transactions that call 740 programs", "6.05 billion compute units", "charges 6.83 billion"]
 [[source]]
 repo = "emberdancer"
 file = "docs/MAINNET_WORKLOAD_200SLOT.md"
@@ -518,17 +699,6 @@ rounded = ["19.8"]
 [[source]]
 repo = "emberdancer"
 file = "docs/MAINNET_WORKLOAD_200SLOT.md"
-match = ["| sol_memcpy_ | 19,795,438 | 19,707,757 | 19,584,478 |"]
-text = ["answers 19.6 million of them from the region table"]
-rounded = ["19.6"]
-[[source]]
-repo = "emberdancer"
-file = "docs/MAINNET_WORKLOAD_200SLOT.md"
-match = ["| sol_try_find_program_address | 180,685 | 178,868 | 0 | 170.7 | 954 |"]
-text = ["180,685 searches at 954 ns"]
-[[source]]
-repo = "emberdancer"
-file = "docs/MAINNET_WORKLOAD_200SLOT.md"
 match = ["| prop AMM state | 24,053 | 70.3 | 2,622 | 86.4 |", "| prop AMM state | 24,237 | 83.9 | 2,699 | 75.8 |"]
 text = ["one proprietary AMM | 24,053 | 70.3 | 2,622 | 86.4 | 24,237 | 83.9 | 2,699 | 75.8"]
 [[source]]
@@ -566,16 +736,6 @@ repo = "emberdancer"
 file = "docs/MAINNET_WORKLOAD_200SLOT.md"
 match = ["| barrier | 58 | 0.2 | 5 | 0.2 |", "| barrier | 58 | 0.2 | 37 | 1.0 |"]
 text = ["barriers | 58 | 0.2 | 5 | 0.2 | 58 | 0.2 | 37 | 1.0"]
-[[source]]
-repo = "emberdancer"
-file = "docs/MAINNET_WORKLOAD_200SLOT.md"
-match = ["One fee payer sends 86% of them, 119 a slot, and those alone are 66% of the critical path"]
-text = ["One fee payer sends 86% of its quote updates, 119 in a slot, and those alone are 66% of the critical path"]
-[[source]]
-repo = "emberdancer"
-file = "docs/MAINNET_WORKLOAD_200SLOT.md"
-match = ["which gives the 34,433 quoted elsewhere"]
-text = ["The chains hold 34,433 transactions when counted"]
 [[source]]
 repo = "emberdancer"
 file = "EMBERDANCER.md"
@@ -654,11 +814,6 @@ text = ["64 or more | 145 | 24,451"]
 [[source]]
 repo = "emberdancer"
 file = "docs/MAINNET_WORKLOAD_200SLOT.md"
-match = ["| 64+ | 8.9 | 197 |"]
-text = ["8.9 accounts with a chain of 64 or more of their own"]
-[[source]]
-repo = "emberdancer"
-file = "docs/MAINNET_WORKLOAD_200SLOT.md"
 match = ["| 64+ | 145 | 24,451 |"]
 text = ["145 stretches of 64 or more transactions contain 24,451"]
 [[source]]
@@ -709,18 +864,8 @@ text = ["On 23,662 of its 24,053 edges"]
 [[source]]
 repo = "emberdancer"
 file = "docs/MAINNET_WORKLOAD_200SLOT.md"
-match = ["One is a ring of at least 516 KB in which each update overwrites its own slot", "One is never changed", "about 500 words of one ring slot", "a sequence number, two words of ring cursor, and the payer's balance"]
-text = ["a ring of at least 516 KB", "its own slot of about 500 words", "The first is never changed"]
-[[source]]
-repo = "emberdancer"
-file = "docs/MAINNET_WORKLOAD_200SLOT.md"
 match = ["nothing, in 26,616 transactions", "the words at 0 to 24, the header of a ring", "the cursor at 8 and 16, and the slot", "29 words | the same 29 | the word at 40"]
-text = ["nothing, in 26,616 transactions", "at 0 to 24", "the cursor at 8 and 16, and the slot", "29 words | the same 29 | the word at 40"]
-[[source]]
-repo = "emberdancer"
-file = "docs/MAINNET_WORKLOAD_200SLOT.md"
-match = ["| pool state | 7,862 | 274 | 192 | 3,707 | 3,881 |"]
-text = ["Of 7,862 edges that are due to other pools, 274 carry pool data that the later transaction reads", "For 3,707 more", "for 3,881 nothing visible did"]
+text = ["nothing, in 26,616 transactions", "at 0 to 24", "29 words | the same 29 | the word at 40"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"
@@ -730,12 +875,7 @@ text = ["The other 96.5%"]
 repo = "emberdancer"
 file = "EMBERDANCER.md"
 match = ["shortens it by 1.09x: 84% of the conflicts on it are data the later transaction really reads"]
-text = ["84% of the conflicts are data the later transaction really reads", "it shortens the critical path by 1.09 times", "gains at most 1.09 times"]
-[[source]]
-repo = "emberdancer"
-file = "EMBERDANCER.md"
-match = ["whole-account validation the ceiling is 1.21x"]
-text = ["the ceiling is 1.21 times"]
+text = ["it shortens the critical path by 1.09 times"]
 [[source]]
 repo = "emberdancer"
 file = "docs/MAINNET_WORKLOAD_200SLOT.md"
@@ -780,30 +920,18 @@ text = ["larger | 1,142 | 1,757 | 204 | 283"]
 repo = "emberdancer"
 file = "docs/MAINNET_WORKLOAD_200SLOT.md"
 match = ["| to 1 MiB | 26,905 | 13,329 |", "| to 256 KiB | 588 | 60 | 26,867 | 4,804 |"]
-text = ["The 13,329 MB in the class", "The 4,804 MB in the class below", "came to 13,329 MB alone"]
+text = ["The 13,329 MB in the class", "The 4,804 MB in the class below"]
 [[source]]
 repo = "emberdancer"
 file = "EMBERDANCER.md"
 match = ["196,021 signatures by 13,804 keys, and the three busiest keys made a quarter of them", "takes 60 doublings instead of 252", "took 1.67 s before and 1.02 s now", "Without the tasks of their own it is 1.25 s", "is hardly there in the first 47 of these 200 slots"]
-text = ["196,021 signatures by 13,804 keys, and the three busiest keys made a quarter of them", "takes 60 point doublings instead of 252", "take 1.02 s instead of 1.67, and 1.25 without the separate tasks", "hardly trades in the first 47 slots"]
+text = ["196,021 signatures by 13,804 keys, and the three busiest keys made a quarter of them", "takes 60 point doublings instead of 252"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"
 match = ["80.0 s of real chain time"]
-text = ["It covers 80 seconds of one day", "(80.0 s of chain time)"]
+text = ["(80.0 s of chain time)"]
 rounded = ["80"]
-[[source]]
-file = "Trjitt/Backend/X64TxEntry.lean"
-match = ["m.extRegions.size ≤ 2048"]
-text = ["up to 2,048 of them in our theorems"]
-[[source]]
-file = "Trjitt/OverlapRegionLookup.lean"
-match = ["no entry would hold an 8-byte load at offset 4095"]
-text = ["an 8-byte load at offset 4,095 would cross"]
-[[source]]
-file = "Trjitt/Ir/PackedIr.lean"
-match = ["slots has size 16 * numSlots"]
-text = ["– 16 * numSlots"]
 [[source]]
 file = "README.md"
 match = ["compiles regions of up to 24 blocks when they first run"]
@@ -826,10 +954,6 @@ match = ["| 248.34 MB | 1,961.8 ms"]
 text = ["248.34 | 1,961.8"]
 [[source]]
 file = "README.md"
-match = ["| 235.81 MB | 373.6 ms (1T) |"]
-text = ["Agave's compiler takes 373.6 ms on one thread for the same programs and produces 235.81 MB"]
-[[source]]
-file = "README.md"
 match = ["16-Core Batch Compile (106 ELFs)"]
 text = ["for the 106 programs of one mainnet slot and the time to compile them all on 16 cores"]
 [[source]]
@@ -840,19 +964,6 @@ text = ["takes 13 to 16 times as long as Agave"]
 file = "Trjitt/Backend/Arm64Emit.lean"
 match = ["<= 640 KiB"]
 text = ["islands of at most 640 KiB"]
-[[source]]
-repo = "here"
-file = "evidence/vendored-isa.txt"
-match = ["0 differ"]
-text = ["we compared them byte by byte with the pinned upstream commits: no file differs"]
-[[source]]
-file = "NOTICE"
-match = ["Vendored verbatim from leanprover/LNSym @ 9dbef107d4ffc5d1e9b0816c5b3f70d97c4de57e", "Vendored verbatim from Zellic/x86-formal-verification-research @ 5f8ed375bc60d7d140415061bad01d491e497f0e"]
-text = ["parts of the upstream repositories"]
-[[source]]
-file = "README.md"
-match = ["at f8577ce, covered 458 modules, 94,678 declarations and 64,369 theorems"]
-text = ["64,369 theorems in 458 modules"]
 [[source]]
 file = "README.md"
 match = ["or64 r1, 0; jeq r1, 0 skipped its compare and branched on stale flags | x86-64 | c0e65db"]
@@ -908,15 +1019,7 @@ text = ["one Zen 5 core at 4.0 GHz, medians of 4,000 rounds"]
 [[source]]
 file = "docs/avx512-native-simd8-jit.md"
 match = ["| 21.6x faster | 4.7x faster |", "| 2.0x faster | 3.5x slower |"]
-text = ["the backend is 4.7 times as fast as scalar code", "it is 3.5 times slower"]
-[[source]]
-file = "docs/avx512-native-simd8-jit.md"
-match = ["| ALU instruction, per lane | 0.09 ns", "| 115 to 240 ns |", "about 460 ns"]
-text = ["costs 0.09 ns per lane, but the first access to a span costs 115 to 240 ns, and entering and leaving a batch about 460"]
-[[source]]
-file = "docs/avx512-native-simd8-jit.md"
-match = ["touches 15 tiles in 105 compute units"]
-text = ["touches 15 spans in 105 units"]
+text = ["the backend is 4.7 times as fast as scalar code"]
 [[source]]
 file = "docs/avx512-native-simd8-jit.md"
 match = ["assembles 59,130 instruction instances"]
@@ -950,52 +1053,23 @@ file = "docs/gpu-quote-library.md"
 match = ["| Token-2022 TransferChecked with fee | 0.81 | 20.3 M/s | 0.42 | 1.50 ms | 2.33 ms |"]
 text = ["Token-2022 transfer with fee | 0.81 | 0.42 | 20.3 M/s"]
 [[source]]
-file = "docs/gpu-quote-library.md"
-match = ["2.95 ms per try for 16,384 lanes, 71 of the 94 ms a batch took"]
-text = ["took 2.95 ms for a batch, 71 of the 94 ms that a PumpSwap batch needed at first"]
-[[source]]
-file = "docs/symbolic-pool-fission.md"
-match = ["90% of the instructions of a PumpSwap swap have no shadow on their operands"]
-text = ["Of the instructions of a PumpSwap swap, 90% have no unknown operand"]
-[[source]]
 file = "docs/symbolic-pool-fission.md"
 match = ["is about 50 to 60 ns per swap on a recording", "some 233 to 248 operations with four divisions", "about 60 ns per swap instead of 85 µs"]
-text = ["about 240 operations with four divisions", "they take 50 to 60 ns, against some 85 µs for the whole transaction"]
+text = ["about 240 operations with four divisions"]
 rounded = ["240"]
 [[source]]
 file = "docs/symbolic-pool-fission.md"
 match = ["| A user per transaction | 65,536 |"]
 text = ["on batches of up to 65,536 swaps"]
 [[source]]
-file = "docs/symbolic-pool-fission.md"
-match = ["In the batch above 8,267 transactions do one of these; 4,902 of them still run on a recording"]
-text = ["8,267 transactions of one batch do such things. 4,902 of them still run on a recording"]
-[[source]]
-file = "docs/symbolic-pool-fission.md"
-match = ["A swap takes about 30 ns on one core of an i9-12900 (--bench; the machine was busy)", "The engine above does not call it", "Exact-output swaps, the fee growth a tick records when crossed, reward growth and mint transfer fees are not in it"]
-text = ["about 30 ns per swap on a busy desktop processor"]
-[[source]]
 file = "Trjitt/PoolFissionClmm.lean"
 match = ["buy 20000000000", "some 19550169617", "some 19556052233", "[sell 1001, sell 1001]", "[sell 2002]"]
-text = ["A sale of 20,000,000,000 that crosses the next tick yields 19,556,052,233 in the full walk", "pays 19,550,169,617", "Two sales of 1,001 and one of 2,002"]
-[[source]]
-repo = "emberdancer"
-file = "EMBERDANCER.md"
-match = ["market maker sends some 190 quote updates per slot, each waiting for the one before, and that is half of the critical path. In 200 slots these 27,000 transactions take 11 ways through the program"]
-text = ["the market maker sends some 190 transactions per slot, and in 200 slots they take 11 ways through its program"]
-[[source]]
-file = "docs/symbolic-pool-fission.md"
-match = ["writes each quote into the next slot of a ring of 1,024 entries of 504 bytes"]
-text = ["into the next of 1,024 entries of its ring"]
-[[source]]
-file = "docs/symbolic-pool-fission.md"
-match = ["191 captured Prop AMM transactions, eight times each in a row", "| Runs on them | 1,526 of 1,528 |", "1.6 us, for 98,102 compute units", "3,656 operations, of 89,964 instructions executed"]
-text = ["On 191 captured transactions of the maker, run eight times each, two traces served 1,526 of 1,528 runs", "number 89,964, its tape 3,656 operations, and a run takes 1.6 µs"]
+text = ["pays 19,550,169,617"]
 [[source]]
 repo = "emberdancer"
 file = "EMBERDANCER.md"
 match = ["Over the 200 slots about 24,000 transactions, 18%, run on 80 to 120 kept paths", "One in 1,024 transactions on a path is executed by the runtime as well", "138,404 in five runs with one, four and eight tiles, without a difference", "sends up to 128 of them to one execution tile"]
-text = ["80 to 120 traces carried about 24,000 transactions, 18% of all", "one run in 1,024 is repeated by the runtime", "138,404 comparisons", "up to 128 of them to one execution tile"]
+text = ["80 to 120 traces carried about 24,000 transactions, 18% of all"]
 [[source]]
 repo = "emberdancer"
 file = "EMBERDANCER.md"
@@ -1003,24 +1077,9 @@ match = ["one 32-bit word in its program cache record"]
 text = ["one 32-bit word"]
 [[source]]
 repo = "emberdancer"
-file = "EMBERDANCER.md"
-match = ["after 64 calls or 2,000,000 compute units"]
-text = ["after 64 calls or 2,000,000 compute units"]
-[[source]]
-repo = "emberdancer"
-file = "README.md"
-match = ["298 KB → 59 KB cleared per call"]
-text = ["This leaves 59 KB per call where the first version cleared 298."]
-[[source]]
-repo = "emberdancer"
-file = "docs/MAINNET_WORKLOAD_200SLOT.md"
-match = ["it compared 22,787,840 calls"]
-text = ["22,787,840 calls, without a difference"]
-[[source]]
-repo = "emberdancer"
 file = "docs/MAINNET_WORKLOAD_200SLOT.md"
 match = ["Accounts of 32 KiB and more keep a mark for each 4 KiB chunk", "An update of the ring now copies 12 KB at commit instead of 516", "| Committed by chunks | 28,653 | 386 |", "| Copied at the first write | 2,890 | 1,784 |", "chunks of 32 bytes on all accounts"]
-text = ["Accounts of 32 KiB and more now carry marks", "copies 12 KB at commit in place of 516", "386 MB by chunks", "adds up to 1,784 MB", "chunks of 32 bytes"]
+text = ["386 MB by chunks"]
 [[source]]
 repo = "emberdancer"
 file = "EMBERDANCER.md"
@@ -1029,43 +1088,8 @@ text = ["120 MiB in all", "An account of 516 KiB with one changed piece takes 14
 [[source]]
 repo = "emberdancer"
 file = "README.md"
-match = ["0.5 instead of 1.8 GiB in 200 slots", "| LtHash | 9.2 | 6.2 | 4.6 |"]
-text = ["0.5 GiB are hashed in 200 slots instead of 1.8", "from 9.2 ms per slot to 6.2 with the first cache and to 4.6 with the second"]
-[[source]]
-repo = "emberdancer"
-file = "README.md"
-match = ["| Transaction signatures | 8.4 | 6.2 | 6.1 |"]
-text = ["they fall from 8.4 to 6.1 ms per slot"]
-[[source]]
-repo = "emberdancer"
-file = "docs/DEFI_GAUNTLET_REPORT.md"
-match = ["derivations fall from 96,992 calls to 48,428"]
-text = ["48,428 instead of 96,992 are computed"]
-[[source]]
-repo = "emberdancer"
-file = "README.md"
-match = ["A 32,768-entry lock-free seqlock table", "round-trip latency 5.2 → 3.9 µs/tx"]
-text = ["a table of 32,768 derived addresses", "from 5.2 to 3.9 µs per transaction"]
-[[source]]
-repo = "emberdancer"
-file = "EMBERDANCER.md"
-match = ["Before, 5 of 15 runs with 8 tiles got next to nothing from them", "the recorder was busy for 600 ms"]
-text = ["In 5 of 15 runs with eight tiles", "held up for 600 ms on purpose"]
-[[source]]
-repo = "emberdancer"
-file = "README.md"
-match = ["the old code missed in 5 of 5 runs and the new one engaged in 4 of 4"]
-text = ["the old code missed in 5 of 5 runs, and the new one engaged in 4 of 4"]
-[[source]]
-repo = "emberdancer"
-file = "README.md"
 match = ["96.6% of 169,870 mainnet token calls in C (204,000 randomized differential fuzz runs"]
-text = ["96.6% of 169,870 calls", "204,000 randomized runs"]
-[[source]]
-repo = "emberdancer"
-file = "docs/DEFI_GAUNTLET_REPORT.md"
-match = ["204,000 random instructions, 133,089 taken directly, all equal to the VM"]
-text = ["of which it took 133,089 itself"]
+text = ["204,000 randomized runs"]
 [[source]]
 repo = "emberdancer"
 file = "docs/DEFI_GAUNTLET_REPORT.md"
@@ -1090,12 +1114,12 @@ text = ["cost 1.3% more cycles in total"]
 repo = "emberdancer"
 file = "docs/DEFI_GAUNTLET_REPORT.md"
 match = ["from 34,433 transactions to 34,426", "let 256 unrelated pools run eight at a time"]
-text = ["from 34,433 transactions to 34,426", "256 unrelated pools"]
+text = ["from 34,433 transactions to 34,426"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"
 match = ["one 16-vCPU AMD EPYC Genoa server", "Medians [min – max] of 5 runs per row", "less than 10% of one CPU", "Every run, upstream's included, reproduced 200 / 200 signed Alpenglow bank hashes"]
-text = ["16-vCPU AMD EPYC Genoa server", "medians of 5 runs per configuration", "reproduced all 200 signed bank hashes"]
+text = ["16-vCPU AMD EPYC Genoa server"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"
@@ -1110,12 +1134,7 @@ text = ["4 | 11.23 (11.19–11.28) | 5.04 (4.72–5.12), 2.2× | 3.70 (3.65–3.
 repo = "emberdancer"
 file = "README.md"
 match = ["| 8 | 10.94 s [10.87 – 10.98] | 4.31 s [4.26 – 4.67] · 2.5× | 3.38 s [3.35 – 3.43] · 3.2× | 2.35 s [2.32 – 2.43] · 4.7× |"]
-text = ["8 | 10.94 (10.87–10.98) | 4.31 (4.26–4.67), 2.5× | 3.38 (3.35–3.43), 3.2× | 2.35 (2.32–2.43), 4.7×", "in 2.35 s on eight execution tiles, against 10.94 s for upstream"]
-[[source]]
-repo = "emberdancer"
-file = "README.md"
-match = ["| 4 | 11.23 s", "| 8 | 10.94 s"]
-text = ["in 11.23 s on four execution tiles and in 10.94 s on eight"]
+text = ["8 | 10.94 (10.87–10.98) | 4.31 (4.26–4.67), 2.5× | 3.38 (3.35–3.43), 3.2× | 2.35 (2.32–2.43), 4.7×"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"
@@ -1125,7 +1144,7 @@ text = ["34 times the speed at which the chain produced them"]
 repo = "emberdancer"
 file = "README.md"
 match = ["58,300 tx/s", "(67 ms p50/slot)", "(9.3 ms p50/slot)"]
-text = ["58,300 transactions per second", "The median slot takes 9.3 ms, against 67 for upstream"]
+text = ["58,300 transactions per second"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"
@@ -1175,12 +1194,7 @@ text = ["compiles some 130 programs while they are being replayed", "loads 1.01 
 repo = "emberdancer"
 file = "README.md"
 match = ["| sBPF programs and their system calls | 97.6 | 32.9 (3.0× less) | 23.7 (4.1× less) |", "| Runtime around programs | 8.2 | 5.9 | 7.2 |", "| Signatures, PoH, BLS certificates, LtHash, vote rewards | 21.8 | 15.5 | 15.2 |", "| Waiting for a transaction that may run | 288.4 | 69.6 | 38.4 |"]
-text = ["falls from 288.4 to 38.4 ms", "from 97.6 to 23.7"]
-[[source]]
-repo = "emberdancer"
-file = "README.md"
-match = ["Why 3.0× faster programs make replay 3.2× faster"]
-text = ["programs that are 3.0 times faster make replay 3.2 times faster"]
+text = ["falls from 288.4 to 38.4 ms"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"
@@ -1252,11 +1266,6 @@ file = "README.md"
 match = ["| Hash trees of large accounts (2838408) | 5 | 2.45 s [2.36 – 2.51] | 2.35 s [2.32 – 2.43] |"]
 text = ["2838408 | 2.45 | 2.35"]
 [[source]]
-repo = "emberdancer"
-file = "README.md"
-match = ["Step 7 was 2.75 s when it was first measured against upstream"]
-text = ["was 2.75 s when we first compared with upstream"]
-[[source]]
 file = "docs/mainnet-defi-5venue.md"
 match = ["replays 2,407 recorded invocations", "83.07% of the slot's VM compute units", "One isolated Zen 5 core at 4.000 GHz", "24 warm passes"]
 text = ["2,407 recorded invocations of five trading venues", "83.07% of its compute units", "Medians of 24 passes"]
@@ -1302,28 +1311,16 @@ text = ["retires 783 million instructions on a set of mainnet calls for which ou
 rounded = ["783", "191"]
 [[source]]
 file = "docs/mainnet-defi-5venue.md"
-match = ["| Five venues, quick | 229,616,005 | 193,739,982 | −15.6% |", "46% of those sat in 2 KiB at the end of the image"]
-text = ["The instruction count fell by 15.6%"]
-[[source]]
-file = "docs/mainnet-defi-5venue.md"
 match = ["| trjitt quick | 0.470 (2.78×) | 3.811 (2.91×) | 32.075 (1.88×) | 0.940 (2.27×) | 2.003 (2.50×) |"]
 text = ["trjitt Quick | 0.470 (2.78×) | 3.811 (2.91×) | 32.075 (1.88×) | 0.940 (2.27×) | 2.003 (2.50×)"]
 [[source]]
 file = "EXTERNAL_COLLABORATORS.md"
 match = ["replays 128 consecutive mainnet blocks", "trjitt at 07b430f", "| trjitt full | 4,768 ms | 1.39× | 2,729 ms | 1.65× |", "| Fang | 1,512 ms | 4.38×", "| Fang, compiler only | 3,912 ms | 1.69×", "took 2,147 ms against 6,975 ms for Agave and 1,664 ms for Fang", "on one Zen 4 core"]
-text = ["replays 128 mainnet blocks on one core", "trjitt at the older commit 07b430f", "1.39 times as fast as Agave and programs alone 1.65 times", "4.38 times on transactions, and 1.69 times with its compiler alone", "took 2,147 ms against 6,975 for Agave and 1,664 for Fang"]
+text = ["replays 128 mainnet blocks on one core", "trjitt at the older commit 07b430f", "1.39 times as fast as Agave and programs alone 1.65 times", "4.38 times on transactions, and 1.69 times with its compiler alone"]
 [[source]]
 file = "docs/running-block-race.md"
 match = ["One isolated Zen 5 core", "pinned at 4.0 GHz", "Medians of 10 rounds in turn", "The clock counts the 128 closed blocks", "All 170 timed runs of the three series were right", "runs the transactions 1.10 times as fast as emberdancer", "In the first race that was 1.29", "On the first replay Fang is 1.17 times as fast as emberdancer", "by 11% with the host changes that each brings and by 11% with none", "6 to 11 of the 28,868 transactions ran on one"]
 text = ["on an isolated Zen 5 core at 4.0 GHz", "128 blocks, medians of 10 rounds in ms"]
-[[source]]
-file = "docs/running-block-race.md"
-match = ["| Fang, newer, every program checked | 1,742 ms | 1,673 | 1,724–1,761 | 4.47× [4.38, 4.57] | 1,461 ms | 1,048 ms | 10.7 G | 6.7 G |", "| Fang, newer, checker off | 1,721 ms | 1,609 | 1,678–1,746 | 4.58× [4.47, 4.65] | 1,445 ms | 1,038 ms | 10.7 G | 6.6 G |", "10 rounds, a series of its own"]
-text = ["1,742 and 1,721 ms, no difference that 10 rounds can show"]
-[[source]]
-file = "EXTERNAL_COLLABORATORS.md"
-match = ["accepted all 622 programs in 208 blocks for which Fang writes code"]
-text = ["it accepted all 622 programs in 208 blocks for which Fang writes code"]
 [[source]]
 file = "docs/mainnet-defi-5venue.md"
 match = ["| trjitt full | 0.476 (2.74×) | 3.787 (2.93×) | 32.095 (1.87×) | 0.940 (2.27×) | 2.019 (2.48×) |"]
@@ -1356,17 +1353,12 @@ text = ["ranges from 1.88 to 2.91 times for Quick"]
 repo = "emberdancer"
 file = "README.md"
 match = ["16,384 7-CPI PumpSwap Swaps on One Pool", "| 1 | 4,870 swaps/s |", "| 1 | 23,400 swaps/s |", "| 1 | 143,000 swaps/s |", "| 8 | 282,000 swaps/s |", "Only 0.13 µs/swap has to stay in order", "This engine runs in the block harness and not in the validator's tiles"]
-text = ["16,384 swaps on one PumpSwap pool", "4,870 swaps per second", "in order reaches 23,400", "143,000 on one core and 282,000 on eight", "0.13 µs per swap"]
+text = ["16,384 swaps on one PumpSwap pool", "4,870 swaps per second"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"
 match = ["| 4,870 swaps/s | 205 µs [203 – 210] | 1.0×", "| 23,400 swaps/s | 42.8 µs [41.2 – 45.6] | 4.8× |", "| 1 | 143,000 swaps/s | 7.0 µs [6.6 – 7.1] | 29× |", "| 8 | 282,000 swaps/s | 3.5 µs [3.5 – 3.6] | 58× |"]
 text = ["4,870 | 1.0×", "23,400 | 4.8×", "143,000 | 29×", "282,000 | 58×"]
-[[source]]
-repo = "emberdancer"
-file = "docs/DEFI_GAUNTLET_REPORT.md"
-match = ["Recording the paths takes 10 to 15 ms per block whatever its size"]
-text = ["10 to 15 ms per block"]
 [[source]]
 file = "docs/symbolic-pool-fission.md"
 match = ["| 65,536, a user each | 1 | 5,534 ms | 174.9 ms | 4.85 ms | 21.2 ms | 200.9 ms | 326,243 | 27.6× |"]
@@ -1387,10 +1379,6 @@ text = ["16 | 65.1 | 5.95 | 5.2 | 76.2 | 859,616"]
 file = "docs/symbolic-pool-fission.md"
 match = ["| 65,536, a user each | 1 |"]
 text = ["on 65,536 swaps by as many users"]
-[[source]]
-file = "docs/symbolic-pool-fission.md"
-match = ["runs 2.5 times as fast as in order on 8 threads of the server; with one attacker in ten it is 6.9 times"]
-text = ["falls to 2.5 times, and with one attacker in ten it is 6.9 times"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"
@@ -1423,15 +1411,10 @@ format = "d"
 value = "242031"
 text = ["Calls into other programs, 242,031 in the two calling conventions"]
 [[derived]]
-expr = "24053 + 7862 + 457 + 969 + 64 + 569 + 201 + 58"
-format = "d"
-value = "34233"
-text = ["joined by 34,233 edges"]
-[[derived]]
 expr = "34433 / 200"
 format = ".0f"
 value = "172"
-text = ["some 170 per slot", "on average some 170 transactions long in a slot"]
+text = ["some 170 per slot"]
 [[derived]]
 expr = "62.6 / 216.6"
 format = ".2f"
@@ -1494,36 +1477,12 @@ value = "2.03"
 text = ["2.03×"]
 [[source]]
 file = "README.md"
-match = ["| Unoptimized | 3,546 / 3,546 | 3,546 / 3,546 |"]
-text = ["no optimizer | 3,546 / 3,546 | 3,546 / 3,546"]
-[[source]]
-file = "README.md"
-match = ["(optimizePackedQuick) | 3,546 / 3,546 | 3,546 / 3,546 |"]
-text = ["Quick | 3,546 / 3,546 | 3,546 / 3,546"]
-[[source]]
-file = "README.md"
-match = ["(optimizePackedFusedFull) | 3,644 / 3,644 | 3,474 / 3,644 |", "They are not themselves kernel theorems"]
-text = ["Full | 3,644 / 3,644 | 3,474 / 3,644"]
-[[source]]
-file = "README.md"
-match = ["170 of SPL Token's 3,644 blocks are compiled with their memory operations written out: 115 hand their windows to the next block, 43 hold a paired load behind a window check, and 12 replay a slice in a native copy"]
-text = ["170 blocks of SPL Token are written out on ARMv8-A: 115 hand a checked window on to the next block, 43 hold a paired load behind a window check, and 12 replay a slice"]
-[[source]]
-file = "README.md"
 match = ["a text of fewer than 2^23 slots (64 MiB), an image under 2 GiB / 3 (on ARM64: one whose branches reach, which any image under 1 MiB does)"]
-text = ["which is 64 MiB", "smaller than 2 GiB/3", "any image under 1 MiB satisfies"]
-[[source]]
-file = "docs/block-order.md"
-match = ["| blocks in program order | 1,328 ms | 1,753 ms | 6.92 G |", "| order learned on the 64 blocks before | 1,214 ms | 1,636 ms | 6.47 G |", "The number of instructions is the same"]
-text = ["from 1,328 to 1,214 ms and the cycles from 6.92 to 6.47 billion"]
+text = ["smaller than 2 GiB/3", "any image under 1 MiB satisfies"]
 [[source]]
 file = "EXTERNAL_COLLABORATORS.md"
 match = ["uint32_t region_guess[512]", "one word per 8 KiB page", "Any content is safe, garbage and stale entries included, and the proofs assume nothing about it"]
 text = ["a table of 512 guesses", "the entry for its 8 KiB page"]
-[[source]]
-file = "Trjitt/Backend/X64MemRoutine.lean"
-match = ["the charge is the base charge of 10 units and the meter covers it"]
-text = ["the base charge of 10 units covers it"]
 [[source]]
 file = "docs/symbolic-pool-fission.md"
 match = ["| Prop AMM (60) | 305 | 0 of 300 | 5 | 300 of 300 |"]
@@ -1545,28 +1504,14 @@ file = "docs/symbolic-pool-fission.md"
 match = ["Together 478 of 510 runs", "Of Meteora's transactions three close or create an account", "one has a trace that the checker does not accept, and one fails"]
 text = ["Of 510 runs by other users 478 were on a trace"]
 [[source]]
-file = "docs/symbolic-pool-fission.md"
-match = ["the tree has 7,474 operations and the tapes together 14,773"]
-text = ["the tree has 7,474 operations and the four tapes together 14,773"]
-[[source]]
-repo = "here"
-file = "evidence/trace-census.txt"
-match = ["85 to 88% 85%", "32% 27%"]
-text = ["85% belong to a kind of call", "Only 27% are on a way through the program"]
-[[source]]
 repo = "here"
 file = "evidence/compiled-code-profile.txt"
 match = ["issue slots lost to instruction fetch 88% about 90%", "blocks 1,742 M", "1,927 M"]
 text = ["lost 88% and Fang about 90% of their issue slots to instruction fetch"]
 [[source]]
-file = "docs/per-slot-partial-evaluation.md"
-match = ["| SPL Token `Transfer` | 11,928 | 413 | 413 | 146 (98.8% pruned) |", "| 1,958 (96.8%) |", "snapshot resume 1.24–1.27× faster"]
-text = ["98.8% of the slots of SPL Token that are reachable at all go away, and 96.8% of those of Token-2022", "1.24 to 1.27 times as fast on SPL Token"]
-rounded = ["2022"]
-[[source]]
 file = "docs/running-block-race.md"
 match = ["runs the transactions 1.10 times as fast as emberdancer", "In the first race that was 1.29", "by 11% with the host changes that each brings and by 11% with none"]
-text = ["beats trjitt by 11%", "Fang was 1.10 times as fast as emberdancer in the first series, where the original race had 1.29"]
+text = ["beats trjitt by 11%"]
 [[source]]
 file = "docs/running-block-race.md"
 match = ["One isolated Zen 5 core", "pinned at 4.0 GHz", "Medians of 10 rounds in turn", "The clock counts the 128 closed blocks"]
@@ -1578,19 +1523,15 @@ text = ["it is 2%, and Fang won two of the ten rounds", "1.04 times as fast, and
 [[source]]
 file = "docs/running-block-race.md"
 match = ["| Fang, as raced | 1,706 ms | 1,658 | 1,691–1,713 | 1.00× | 1,435 ms | 1,030 ms | 10.7 G | 6.6 G |"]
-text = ["Fang | 1,706 | 1,435 | 1,030 | 10.7 | 6.6", "Fang needs 1,030 ms"]
+text = ["Fang | 1,706 | 1,435 | 1,030 | 10.7 | 6.6"]
 [[source]]
 file = "docs/running-block-race.md"
 match = ["| emberdancer, window replayed once before | 1,651 ms | 1,643 | 1,645–1,686 | 1.02× [1.00, 1.04] | 1,477 ms | 1,223 ms | 10.7 G | 6.5 G |", "| Fang, as raced | 1,706 ms |"]
-text = ["emberdancer, window replayed once before | 1,651 | 1,477 | 1,223 | 10.7 | 6.5", "took 1,651 ms and Fang 1,706", "emberdancer 1,223"]
+text = ["emberdancer, window replayed once before | 1,651 | 1,477 | 1,223 | 10.7 | 6.5", "took 1,651 ms and Fang 1,706"]
 [[source]]
 file = "docs/running-block-race.md"
 match = ["| emberdancer, first replay of the window | 1,760 ms | 1,727 | 1,745–1,796 | 0.96× [0.81, 0.98] | 1,595 ms | 1,290 ms | 11.2 G | 6.8 G |"]
 text = ["emberdancer, first replay | 1,760 | 1,595 | 1,290 | 11.2 | 6.8"]
-[[source]]
-file = "docs/running-block-race.md"
-match = ["6 to 11 of the 28,868 transactions ran on one"]
-text = ["At most 11 of the 28,868 transactions ran on one"]
 [[source]]
 file = "docs/running-block-race.md"
 match = ["| Agave 4.5.1 | 7,456 ms | 7,306 | 7,388–7,531 | 1.00× [1.00, 1.00] | 6,330 ms | 5,210 ms | 62.9 G | 29.9 G |"]
@@ -1619,16 +1560,6 @@ text = ["emberdancer | 1,813 | 1,633 | 1,382 | 11.4 | 7.2"]
 file = "docs/running-block-race.md"
 match = ["| Fang, as raced | 1,626 ms | 1,557 | 1,590–1,651 | 4.61× [4.57, 4.66] | 1,364 ms | 978 ms | 10.7 G | 6.5 G |"]
 text = ["Fang | 1,626 | 1,364 | 978 | 10.7 | 6.5"]
-[[count]]
-files = ["Trjitt/*.lean"]
-what = "files"
-expect = 843
-text = ["has 843 Lean files"]
-[[count]]
-files = ["Trjitt/Backend/*.lean"]
-what = "files"
-expect = 539
-text = ["539 of them belong to the backends"]
 [[source]]
 repo = "emberdancer"
 file = "README.md"

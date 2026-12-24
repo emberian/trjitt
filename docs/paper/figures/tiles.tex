@@ -1,0 +1,15 @@
+% Processes of the validator and the memory they share.
+\begin{tikzpicture}[x=1cm,y=1cm]
+\tikzset{p/.style={bx,text width=4.7cm,minimum height=1.15cm},m/.style={bx,grey,text width=4.7cm,minimum height=0.78cm}}
+\node[p] (r) at (2.6,0) {\textbf{replay}\\orders transactions, builds chains,\\checks each bank hash};
+\node[p] (x) at (8.5,0) {\textbf{execution} $\times N$\\no files, threads, new mappings\\or executable memory};
+\node[p] (j) at (14.4,0) {\textbf{compiler} $\times M$\\compiles, records and certifies traces;\\never runs either};
+\node[m] (c) at (2.6,-1.65) {chains of transactions; traces};
+\node[m] (k) at (8.5,-1.65) {machine code\\(execution maps it read and execute only)};
+\node[m] (q) at (14.4,-1.65) {requests, reader epochs, usage;\\directory of code};
+\draw[->] (r) -- node[lbl,above] {tasks} (x);
+\draw[->] (x) -- node[lbl,above] {requests} (j);
+\draw[<->] (r) -- (c); \draw[<-] (x) -- (k); \draw[<->] (j) -- (q);
+\draw[->] (j.south west) -- (k.north east);
+\draw[->] (j.south west) ++(0.35,0) -- (c.north east);
+\end{tikzpicture}

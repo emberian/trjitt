@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindWritten
+import Trjitt.Decompile.KindPlace
 
 /-!
 # The allocator that writes a merged graph's code
@@ -16,46 +17,6 @@ first jump proposes, and where another one can not keep to it the claim is weake
 
 namespace Trjitt.Decompile.Kind
 open Sbpf
-
-/-! ## Encoding -/
-
-def pushSlot (b : ByteArray) (opc : UInt8) (dst src : UInt8) (off : Int16) (imm : UInt32) : ByteArray :=
-  let o := off.toUInt16
-  let b := (((b.push opc).push (dst ||| (src <<< 4))).push o.toUInt8).push (o >>> 8).toUInt8
-  (((b.push imm.toUInt8).push (imm >>> 8).toUInt8).push (imm >>> 16).toUInt8).push (imm >>> 24).toUInt8
-
-def aluCode : AluOp → UInt8
-  | .add => 0x00 | .sub => 0x10 | .mul => 0x20 | .div => 0x30 | .or => 0x40 | .and => 0x50 | .lsh => 0x60 | .rsh => 0x70
-  | .neg => 0x80 | .mod => 0x90 | .xor => 0xa0 | .mov => 0xb0 | .arsh => 0xc0 | _ => 0xf0
-
-def jccCode : JmpCond → UInt8
-  | .eq => 0x10 | .gt => 0x20 | .ge => 0x30 | .set => 0x40 | .ne => 0x50 | .sgt => 0x60 | .sge => 0x70 | .lt => 0xa0 | .le => 0xb0 | .slt => 0xc0 | .sle => 0xd0
-
-def widthCode : MemWidth → UInt8
-  | .b4 => 0x00 | .b2 => 0x08 | .b1 => 0x10 | .b8 => 0x18
-
-/-- An instruction for version 0 or 3. -/
-def pushCode (b : ByteArray) : Insn → ByteArray
-  | .alu64Imm op d imm => pushSlot b (0x07 ||| aluCode op) d 0 0 imm.toUInt32
-  | .alu64Reg op d s => pushSlot b (0x0f ||| aluCode op) d s 0 0
-  | .alu32Imm op d imm => pushSlot b (0x04 ||| aluCode op) d 0 0 imm.toUInt32
-  | .alu32Reg op d s => pushSlot b (0x0c ||| aluCode op) d s 0 0
-  | .endian k d => match k with
-    | .be16 => pushSlot b 0xdc d 0 0 16 | .be32 => pushSlot b 0xdc d 0 0 32 | .be64 => pushSlot b 0xdc d 0 0 64
-    | .le16 => pushSlot b 0xd4 d 0 0 16 | .le32 => pushSlot b 0xd4 d 0 0 32 | .le64 => pushSlot b 0xd4 d 0 0 64
-  | .lddw d v => pushSlot (pushSlot b 0x18 d 0 0 v.toUInt32) 0 0 0 0 (v >>> 32).toUInt32
-  | .ldx w d s off => pushSlot b (0x61 ||| widthCode w) d s off 0
-  | .stx w d s off => pushSlot b (0x63 ||| widthCode w) d s off 0
-  | .stImm w d off imm => pushSlot b (0x62 ||| widthCode w) d 0 off imm.toUInt32
-  | .ja off => pushSlot b 0x05 0 0 off 0
-  | .jcc64Imm c d off imm => pushSlot b (0x05 ||| jccCode c) d 0 off imm.toUInt32
-  | .jcc64Reg c d s off => pushSlot b (0x0d ||| jccCode c) d s off 0
-  -- from version 3 on
-  | .jcc32Imm c d off imm => pushSlot b (0x06 ||| jccCode c) d 0 off imm.toUInt32
-  | .jcc32Reg c d s off => pushSlot b (0x0e ||| jccCode c) d s off 0
-  | .callSyscall h => pushSlot b 0x85 0 0 0 h
-  | .exit => pushSlot b 0x95 0 0 0 0
-  | _ => b
 
 def immOf (c : UInt64) : Option Int32 := let i := Int32.ofUInt32 c.toUInt32; if sext32To64 i = c then some i else none
 
@@ -731,85 +692,6 @@ def GTree.hasCalls (p : UInt32 → Bool) : GTree → Bool
   | .br _ _ _ _ y n => y.hasCalls p || n.hasCalls p
   | .call h .. => p h
   | _ => false
-
-/-! ### A place for every instruction -/
-
-structure Asm where
-  /-- By slot; the second slot of an `lddw` is empty. -/
-  out : Array (Option Insn) := #[]
-  /-- Where the nodes are. -/
-  at_ : Array (Option Nat)
-  /-- Slots whose jump goes to a node that had no place yet. -/
-  open_ : List (Nat × Nat) := []
-  /-- The other sides of branches: the jump's slot, and the code. -/
-  todo : List (Nat × CTree) := []
-  /-- Where the code gives up. -/
-  lost : Option Nat := none
-  far : Bool := false
-  deriving Inhabited
-
-def Insn.toward (i : Insn) (o : Int16) : Insn := match i with
-  | .jcc64Imm c d _ v => .jcc64Imm c d o v
-  | .jcc64Reg c d s _ => .jcc64Reg c d s o
-  | .ja _ => .ja o
-  | i => i
-
-/-- The jump at slot `p` goes to `q`. -/
-def Asm.aim (a : Asm) (p q : Nat) : Asm :=
-  let d : Int := (q : Int) - p - 1
-  if d < -32768 || d > 32767 then { a with far := true } else { a with out := a.out.modify p (·.map (Insn.toward · (Int16.ofInt d))) }
-
-def Asm.push (a : Asm) (i : Insn) : Asm := { a with out := let o := a.out.push (some i); if i.slots = 2 then o.push none else o }
-
-/-- Put code behind what there is; a node that has no place yet follows its first jump. `mv`: there is an instruction since the node. -/
-def Asm.tree (codes : Array CTree) : Nat → Asm → Bool → CTree → Asm
-  | 0, a, _, _ => { a with far := true }
-  | f + 1, a, mv, c =>
-    match c with
-    | .ins i k => tree codes f (a.push i) true k
-    | .log x y z k => tree codes f (((a.push x).push y).push z) true k
-    | .call h k => tree codes f (a.push (.callSyscall h)) true k
-    | .exit => a.push .exit
-    | .miss => let a := { a with lost := some a.out.size }; (a.push (.alu64Imm .mov 0 0)).push .exit
-    | .fork i y n =>
-      let p := a.out.size
-      let a := a.push i
-      let a := match y, a.lost with
-        | .miss, some q => if p - q < 32000 then a.aim p q else { a with todo := (p, y) :: a.todo }
-        | _, _ => { a with todo := (p, y) :: a.todo }
-      tree codes f a true n
-    | .goto j _ _ =>
-      let p := a.out.size
-      match a.at_.getD j none with
-      | some q => (a.push (.ja 0)).aim p q
-      | none =>
-        let a := if mv then a else a.push (.ja 0)
-        tree codes f { a with at_ := a.at_.setIfInBounds j (some a.out.size) } false (codes.getD j .miss)
-
-def Asm.rest (codes : Array CTree) : Nat → Asm → Asm
-  | 0, a => { a with far := true }
-  | f + 1, a => match a.todo with
-    | [] => a
-    | (p, c) :: l =>
-      let a := { a with todo := l }
-      match c, a.lost with
-      | .miss, some q => if p - q < 32000 then rest codes f (a.aim p q) else rest codes f (Asm.tree codes 1000000 (a.aim p a.out.size) true c)
-      | _, _ => rest codes f (Asm.tree codes 1000000 (a.aim p a.out.size) true c)
-
-/-- Nodes that nothing leads to any more have a place too: those that give up lie where the code gives up. -/
-def Asm.others (codes : Array CTree) : List Nat → Asm → Asm
-  | [], a => a
-  | j :: l, a =>
-    if (a.at_.getD j none).isSome then others codes l a else
-    match codes.getD j .miss, a.lost with
-    | .miss, some q => others codes l { a with at_ := a.at_.setIfInBounds j (some q) }
-    | c, _ => others codes l (Asm.rest codes 1000000 (Asm.tree codes 1000000 { a with at_ := a.at_.setIfInBounds j (some a.out.size) } false c))
-
-/-- The code of a graph: instructions by slot, and where the nodes are. -/
-def assemble (codes : Array CTree) : Except String (Array (Option Insn) × Array Nat) :=
-  let a := Asm.rest codes 1000000 (Asm.tree codes 1000000 { at_ := (Array.replicate codes.size none).setIfInBounds 0 (some 0) } false (codes.getD 0 .miss))
-  let a := Asm.others codes (List.range codes.size) a
-  if a.far then .error "a long jump" else .ok (a.out, a.at_.map (·.getD a.out.size))
 
 /-! ### Rounds -/
 

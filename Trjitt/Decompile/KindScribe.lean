@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindScribeAt
+import Trjitt.SbpfEncode
 
 /-!
 # Writing code that needs no check
@@ -13,7 +14,7 @@ together (`scribe_tracks`): what the code does is known from its making.
 -/
 
 namespace Trjitt.Decompile.Kind
-open Sbpf
+open Sbpf Sbpf.Encode
 
 /-- Code of a tree, before it has a place. The offsets of jumps mean nothing yet. -/
 inductive CTree where
@@ -103,12 +104,19 @@ def scribe : Nat → List Pen → QSt → GTree → β × β → α → CTree ×
 
 end
 
-/-- With the notes of all nodes known: a jump to a node that asks for more than is known here is none. -/
-def CTree.link (Y : Lay) (E : Array QSt) : CTree → CTree
-  | .ins i k => .ins i (k.link Y E)
-  | .log a b c k => .log a b c (k.link Y E)
-  | .fork i y n => .fork i (y.link Y E) (n.link Y E)
-  | .call h k => .call h (k.link Y E)
+/-- The same jump, but for its offset, which is this. -/
+def jumpLike : Insn → Insn → Option Int16
+  | .jcc64Imm c d _ v, .jcc64Imm c' d' o v' => if c = c' ∧ d = d' ∧ v = v' then some o else none
+  | .jcc64Reg c d s _, .jcc64Reg c' d' s' o => if c = c' ∧ d = d' ∧ s = s' then some o else none
+  | _, _ => none
+
+/-- With the notes of all nodes known: a jump to a node that asks for more than is known here is none. And where an instruction is none of this version's the code
+gives up. -/
+def CTree.link (ver : Version) (Y : Lay) (E : Array QSt) : CTree → CTree
+  | .ins i k => if writable ver i then .ins i (k.link ver Y E) else .miss
+  | .log a b c k => if (writable ver a && a.slots == 1) && (writable ver b && b.slots == 1) && (writable ver c && c.slots == 1) then .log a b c (k.link ver Y E) else .miss
+  | .fork i y n => if writable ver i && (jumpLike i i).isSome then .fork i (y.link ver Y E) (n.link ver Y E) else .miss
+  | .call h k => .call h (k.link ver Y E)
   | .goto j args s => match E[j]? with
     | some r => if r.st.units.isNone && qentails Y (s.on 0) (r.on 0) args then .goto j args s else .miss
     | none => .miss
@@ -116,12 +124,6 @@ def CTree.link (Y : Lay) (E : Array QSt) : CTree → CTree
   | .miss => .miss
 
 /-! ## In a program -/
-
-/-- The same jump, but for its offset, which is this. -/
-def jumpLike : Insn → Insn → Option Int16
-  | .jcc64Imm c d _ v, .jcc64Imm c' d' o v' => if c = c' ∧ d = d' ∧ v = v' then some o else none
-  | .jcc64Reg c d s _, .jcc64Reg c' d' s' o => if c = c' ∧ d = d' ∧ s = s' then some o else none
-  | _, _ => none
 
 section
 variable (Q : VerifiedProgram)
@@ -349,7 +351,7 @@ theorem side_frames (s : QSt) (c : JmpCond) (a b : Vl) (yes : Bool) (hf : s.st.f
 
 /-- **The code that `scribe` writes follows the tree**, wherever it was placed and whoever held the pen. -/
 theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List Pen × (β × β) × α} (hv : Q.version = ver) (E : Array QSt) (at_ : Array Nat) :
-    ∀ (n : Nat) (l : List Pen) (s : QSt) (t : GTree) (b : β × β) (g : α) (mv : Bool) (p : Nat), s.st.frames = [] → placed Q at_ ((scribe ver L C Y adv n l s t b g).1.link Y E) mv p = true →
+    ∀ (n : Nat) (l : List Pen) (s : QSt) (t : GTree) (b : β × β) (g : α) (mv : Bool) (p : Nat), s.st.frames = [] → placed Q at_ ((scribe ver L C Y adv n l s t b g).1.link ver Y E) mv p = true →
       QTracks Q L C Y (notesAt E at_) mv (s.on p) t := by
   intro n
   induction n with
@@ -370,7 +372,11 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
       unfold scribe at h
       split at h
       · rename_i s' t' hq
-        simp only [CTree.link, placed, Bool.and_eq_true] at h
+        rw [CTree.link] at h
+        split at h
+        rotate_left
+        · exact miss_tracks h s hf _
+        simp only [placed, Bool.and_eq_true] at h
         have hf' : s'.st.frames = [] := by
           unfold qplain at hq
           split at hq
@@ -401,7 +407,11 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
       unfold scribe at h
       split at h
       · rename_i s' hq
-        simp only [CTree.link, placed, Bool.and_eq_true] at h
+        rw [CTree.link] at h
+        split at h
+        rotate_left
+        · exact miss_tracks h s hf _
+        simp only [placed, Bool.and_eq_true] at h
         have hf' : s'.st.frames = [] := by
           unfold qpair at hq
           split at hq
@@ -447,7 +457,10 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
         split at h
         · -- the graph's branch
           rename_i y m ho
-          simp only [CTree.link] at h
+          rw [CTree.link] at h
+          split at h
+          rotate_left
+          · exact miss_tracks h s hf _
           obtain ⟨i', o, h1, h2, h3, h4, h5⟩ := key h
           split at ho
           · rename_i c' a' b' y' m'
@@ -463,7 +476,10 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
           · cases ho
         · -- the code gives up on one side
           rename_i ho
-          simp only [CTree.link] at h
+          rw [CTree.link] at h
+          split at h
+          rotate_left
+          · exact miss_tracks h s hf _
           obtain ⟨i', o, h1, h2, h3, h4, h5⟩ := key h
           have hq : qjump Q (s.on p) t = some (.one ((s.side c a b false).on (p + 1)) t) := by
             have one : qjump.one Q (s.on p) t (jumpTargetPc p o) (p + 1) (((s.on p).st.side false c a b true).next (jumpTargetPc p o)) (((s.on p).st.side false c a b false).next (p + 1)) =

@@ -25,7 +25,7 @@ structure Written (ver : Version) (L : Lims) (C : CallSpec) (Y : Lay) (t : GTree
   notes : QSt
   code : CTree
   fit : notes.fit L = true
-  tracks : ∀ (Q : VerifiedProgram) (E : Array QSt) (at_ : Array Nat) (mv : Bool) (p : Nat), Q.version = ver → placed Q at_ (code.link Y E) mv p = true →
+  tracks : ∀ (Q : VerifiedProgram) (E : Array QSt) (at_ : Array Nat) (mv : Bool) (p : Nat), Q.version = ver → placed Q at_ (code.link ver Y E) mv p = true →
     QTracks Q L C Y (notesAt E at_) mv (notes.on p) t
 
 theorem startNotes_fit (L : Lims) (Y : Lay) : (startNotes L Y).fit L = true := by
@@ -56,12 +56,9 @@ abbrev Script (ver : Version) (L : Lims) (C : CallSpec) (Y : Lay) := Array ((t :
 def Script.graph (W : Script ver L C Y) : Graph := ⟨W.map (·.1)⟩
 def Script.notes (W : Script ver L C Y) : Array QSt := W.map (·.2.notes)
 
-/-- All of it lies in the program, the first node where the program starts. -/
-def Script.lies (W : Script ver L C Y) (Q : VerifiedProgram) (at_ : Array Nat) : Bool :=
-  let E := W.notes
-  at_.size == W.size && Q.entryPc == at_.getD 0 0 && (List.range W.size).all fun j => match W[j]? with
-    | some w => placed Q at_ (w.2.code.link Y E) false (at_.getD j 0)
-    | none => true
+/-- All of it lies in the program, the first node where the program starts. `script_lies` (`KindSynth.lean`): so it is with every program that `assemble` makes. -/
+def Script.lies (W : Script ver L C Y) (Q : VerifiedProgram) (at_ : Array Nat) : Prop :=
+  Q.entryPc = at_.getD 0 0 ∧ ∀ (j : Nat) (w : (t : GTree) × Written ver L C Y t), W[j]? = some w → placed Q at_ (w.2.code.link ver Y W.notes) false (at_.getD j 0) = true
 
 theorem start_notes_entail (Q : VerifiedProgram) (L : Lims) : qentails Y (codeStart Q L Y) ((startNotes L Y).on Q.entryPc) #[.v 0 0, .v 1 0] = true := by
   have hk : Y.jnl.toNat ≤ Y.jEnd := by unfold Lay.jEnd; omega
@@ -76,9 +73,8 @@ theorem start_notes_entail (Q : VerifiedProgram) (L : Lims) : qentails Y (codeSt
 
 /-- **The code follows the graph.** -/
 theorem written_follows {Q : VerifiedProgram} (hv : Q.version = ver) (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true) {W : Script ver L C Y} {at_ : Array Nat}
-    (h0 : (W[0]?).map (·.2.notes) = some (startNotes L Y)) (h : W.lies Q at_ = true) : QFollows Q L C ver Y W.graph (notesAt W.notes at_) := by
-  simp only [Script.lies, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_range] at h
-  obtain ⟨⟨-, he⟩, h⟩ := h
+    (h0 : (W[0]?).map (·.2.notes) = some (startNotes L Y)) (h : W.lies Q at_) : QFollows Q L C ver Y W.graph (notesAt W.notes at_) := by
+  obtain ⟨he, h⟩ := h
   have look : ∀ (j : Nat) (r : QSt), (notesAt W.notes at_)[j]? = some r → ∃ w, W[j]? = some w ∧ r = w.2.notes.on (at_.getD j 0) := by
     intro j r hj
     simp only [notesAt, Script.notes, Array.getElem?_mapIdx, Array.getElem?_map, Option.map_map, Option.map_eq_some_iff] at hj
@@ -95,9 +91,7 @@ theorem written_follows {Q : VerifiedProgram} (hv : Q.version = ver) (hg : Q.cfg
     refine ⟨(startNotes L Y).on Q.entryPc, ?_, start_notes_entail Q L⟩
     simp [notesAt, Script.notes, Array.getElem?_mapIdx, hw, h0, he]
   · obtain ⟨w, hw, rfl⟩ := look j r hj
-    have hlt : j < W.size := (Array.getElem?_eq_some_iff.mp hw).1
-    have := h j hlt
-    rw [hw] at this
+    have := h j w hw
     simp only [Script.graph, Array.getD_eq_getD_getElem?, Array.getElem?_map, hw, Option.map_some, Option.getD_some]
     rw [← Array.getD_eq_getD_getElem?]
     exact w.2.tracks Q _ at_ false _ hv this
@@ -106,7 +100,7 @@ theorem written_follows {Q : VerifiedProgram} (hv : Q.version = ver) (hg : Q.cfg
 that was made here), its code written with its notes and put into a program `Q`. However a run of `Q` ends, its journal takes the accounts back; if it ends with
 `r0 = 1`, the program ends well from the same start, with the value, the units, the return data and the accounts that the code leaves. -/
 theorem synthesized_sound {P Q : VerifiedProgram} {sys : SyscallHandler} (hS : Obeys sys C) (hv : Q.version = P.version) (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true)
-    {W : Script P.version L C Y} {at_ : Array Nat} (h0 : (W[0]?).map (·.2.notes) = some (startNotes L Y)) (h : W.lies Q at_ = true) {F : Nat} (hG : Answers P sys L W.graph F) {p q z : VmState}
+    {W : Script P.version L C Y} {at_ : Array Nat} (h0 : (W[0]?).map (·.2.notes) = some (startNotes L Y)) (h : W.lies Q at_) {F : Nat} (hG : Answers P sys L W.graph F) {p q z : VmState}
     (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
     Undoable L Y p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) :=
   (written_follows hv hg hY h0 h).sound hS hG hp hcu hq hn hrun

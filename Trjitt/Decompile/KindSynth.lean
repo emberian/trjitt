@@ -6,12 +6,12 @@ import Trjitt.Decompile.KindLower
 # From runs of a program to code that needs no check
 
 `synthesize` looks at what some runs of a program did and gives an sBPF program for the proved compiler, with the proof of what it is worth (`Synth.sound`).
-The graph follows the program because of how it was made (`build_answers`), and so does the code follow the graph (`written_follows`). Neither is followed a second time:
-what is looked at in the end is that the verifier's instructions are the ones that were written, one comparison for each.
+The graph follows the program because of how it was made (`build_answers`), and so does the code follow the graph (`written_follows`). The verifier's program is the code that was written (`script_lies`). Nothing is
+looked at a second time.
 -/
 
 namespace Trjitt.Decompile.Kind
-open Sbpf
+open Sbpf Sbpf.Encode
 
 /-- **Synthesized code for the program `P`.** -/
 structure Synth (P : VerifiedProgram) (L : Lims) (S : CallSpec) where
@@ -30,9 +30,12 @@ structure Synth (P : VerifiedProgram) (L : Lims) (S : CallSpec) where
     runFuel code (metered (veiled sys S lay) lay.units) n q = .halt c z →
     Undoable L lay p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd lay y z)
 
-/-- The text of instructions by slot. -/
-def textOf (insns : Array (Option Insn)) : ByteArray :=
-  insns.foldl (fun b i => match i with | some i => pushCode b i | none => b) (.emptyWithCapacity (8 * insns.size))
+/-- **The verifier's program is what was written.** -/
+theorem script_lies {ver : Version} {L : Lims} {S : CallSpec} {Y : Lay} {W : Script ver L S Y} {t : ByteArray} {at_ : Array Nat}
+    (h : assemble ver (W.map (·.2.code.link ver Y W.notes)) = .ok (t, at_)) {cfg : AgaveConfig} {Q : VerifiedProgram} (hQ : verifyProgramWithConfig ver t 0 cfg = .ok Q) : W.lies Q at_ := by
+  obtain ⟨-, h1, h2⟩ := assembled_placed (fun c hc => by
+    obtain ⟨w, -, rfl⟩ := Array.mem_map.mp hc; exact link_fits _) h hQ
+  exact ⟨h1, fun j w hw => h2 j _ (by rw [Array.getElem?_map, hw]; rfl)⟩
 
 /-- Calls that may look at anything find all that the program has stored: then its stores to the stack and the heap stay from the start. -/
 def keepFirst (S : CallSpec) (L : Lims) (seen : Seen) : List (Nat × Nat) :=
@@ -48,21 +51,21 @@ def synthesize (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (ap
     | .error e => .error e
     | .ok K =>
       let W := K.code
-      let E := W.script.notes
-      match assemble (W.script.map (·.2.code.link W.lay E)) with
+      match ha : assemble P.version (W.script.map (·.2.code.link P.version W.lay W.script.notes)) with
       | .error e => .error e
-      | .ok (insns, at_) =>
-        let text := textOf insns
-        match verifyProgramWithConfig P.version text 0 (.forVersion P.version) with
+      | .ok (text, _) =>
+        match hQ : verifyProgramWithConfig P.version text 0 (.forVersion P.version) with
         | .error e => .error s!"verifier: {repr e}"
         | .ok Q =>
-          if h : (Q.version = P.version ∧ Q.cfg.enableStackFrameGaps = false) ∧ W.lay.wf L = true ∧ 0 < (B.graph K.extra K.ghost).nodes.size ∧ W.script.lies Q at_ = true then
-            .ok { text, code := Q, lay := W.lay, nodes := B.whole.nodes.size, ops := B.ops, rounds := (B.rounds, W.rounds), why := B.why ++ W.why, layOk := h.2.1,
+          if h : W.lay.wf L = true ∧ 0 < (B.graph K.extra K.ghost).nodes.size then
+            .ok { text, code := Q, lay := W.lay, nodes := B.whole.nodes.size, ops := B.ops, rounds := (B.rounds, W.rounds), why := B.why ++ W.why, layOk := h.1,
                   sound := fun hS _ _ _ _ _ hp hcu hq hn hrun =>
-                    synthesized_sound hS h.1.1 h.1.2 h.2.1 (W.first h.2.2.1) h.2.2.2 (by rw [W.graph]; exact build_answers hg hS seen apart _ _ 40 120000 _ 0) hp hcu hq hn hrun }
-          else .error "the text is not what was written"
+                    synthesized_sound hS (verified_reads hQ).1 (by rw [(verified_reads hQ).2.1]; rfl) h.1 (W.first h.2) (script_lies ha hQ)
+                      (by rw [W.graph]; exact build_answers hg hS seen apart _ _ 40 120000 _ 0) hp hcu hq hn hrun }
+          else .error "no room for the code's words"
   else .error "stack frames with gaps"
 
 end Trjitt.Decompile.Kind
 
+#trjitt_verify_axioms Trjitt.Decompile.Kind.script_lies
 #trjitt_verify_axioms Trjitt.Decompile.Kind.synthesize

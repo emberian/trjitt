@@ -4,7 +4,7 @@ import Trjitt.Decompile.KindCodeCall
 /-!
 # What the code of a graph is worth
 
-`code_sound`: code that `codeOk` accepts for a graph that `certifyKind` accepts for a program. If a run of the code ends with `r0 = 1`, the program
+`QFollows.sound`: code that follows a graph (`QTracks`, node by node) whose answers are a program's. If a run of the code ends with `r0 = 1`, the program
 ends well from the same start, with the value and the units that the code left in their words, and the code has left the accounts as the program
 does. However a run ends, the journal takes the accounts back to the start (`Undoable`).
 -/
@@ -88,8 +88,8 @@ theorem qdone_sound {s : QSt} {ρ : Vals} {m : GuestMem} {q z : VmState} {t : GT
     · cases h7
   · cases h
 
-/-- **The code follows the tree** from what the notes say. The Boolean: at least one instruction since the node. `qchk` is one way to see it
-(`qchk_tracks`); code that was written with its notes has it by construction (`KindScribe.lean`). -/
+/-- **The code follows the tree** from what the notes say. The Boolean: at least one instruction since the node. Code that was
+written with its notes has it by construction (`KindScribe.lean`). -/
 inductive QTracks (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (A : Array QSt) : Bool → QSt → GTree → Prop
   /-- The code gives up. -/
   | lost {mv s t} : missAt Q s.st.pc = true → s.st.frames.isEmpty = true → QTracks Q L C Y A mv s t
@@ -102,40 +102,6 @@ inductive QTracks (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (A :
   | log {mv s t s'} : qlog Q L Y s = some s' → QTracks Q L C Y A true s' t → QTracks Q L C Y A mv s t
   /-- An operation whose value nobody needs. -/
   | idle {mv s o t} : idle L o = true → QTracks Q L C Y A mv { s with st := { s.st with n := s.st.n + 1 } } t → QTracks Q L C Y A mv s (.op o t)
-
-theorem qchk_tracks : ∀ (n : Nat) (mv : Bool) (s : QSt) (t : GTree), qchk Q L C Y A n mv s t = true → QTracks Q L C Y A mv s t
-  | 0, _, _, _, h => by simp [qchk] at h
-  | n + 1, mv, s, t, h => by
-    unfold qchk at h
-    dsimp only at h
-    simp only [Bool.or_eq_true] at h
-    rcases h with ((h | h) | h) | h
-    · rw [Bool.and_eq_true] at h; exact .lost h.1 h.2
-    · rw [Bool.and_eq_true] at h
-      obtain ⟨hm, h⟩ := h
-      subst hm
-      split at h
-      · split at h
-        · rename_i hr; exact .arrive hr h
-        · cases h
-      · cases h
-    · exact .done h
-    split at h
-    · rename_i hk
-      unfold qcall at hk
-      split at hk
-      · split at hk
-        · rename_i hr; cases hk; exact .call hr (qchk_tracks n _ _ _ h)
-        · cases hk
-      · cases hk
-    · split at h
-      · rename_i hs; exact .one (.inl hs) (qchk_tracks n _ _ _ h)
-      · rename_i hs; rw [Bool.and_eq_true] at h; exact .two (.inl hs) (qchk_tracks n _ _ _ h.1) (qchk_tracks n _ _ _ h.2)
-      · split at h
-        · rename_i hs; exact .log hs (qchk_tracks n _ _ _ h)
-        · split at h
-          · rw [Bool.and_eq_true] at h; exact .idle h.1 (qchk_tracks n _ _ _ h.2)
-          · cases h
 
 theorem qjump_in {s : QSt} {t : GTree} {nx : QNext} (h : qjump Q s t = some nx) : ¬ s.st.pc ≥ Q.numSlots := by
   intro hge; unfold qjump at h; rw [ite_eq_left hge] at h; cases h
@@ -413,30 +379,7 @@ theorem QFollows.sound {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {F :
   rw [y6.2 ix a1 a2 i hi]
   exact (w2 ix a1 a2 i (by rw [(w1.reg ix).2.1, ← (y6.1.reg ix).2.1]; exact hi)).symm
 
-/-- Accepted code follows its graph. -/
-theorem codeOk_follows {ver : Version} {G : Graph} {N : Notes} (hN : codeOk Q L C ver G N = true) : QFollows Q L C ver N.lay G N.states := by
-  unfold codeOk at hN
-  simp only [Bool.and_eq_true, Bool.not_eq_true'] at hN
-  obtain ⟨⟨⟨⟨⟨hver, hg⟩, hY⟩, hw⟩, h0⟩, hc⟩ := hN
-  refine ⟨?_, hg, hY, fun j r hj => ?_, ?_, fun j r hj => ?_⟩
-  · revert hver; cases Q.version <;> cases ver <;> first | exact fun _ => rfl | exact fun h => absurd h (by decide)
-  · obtain ⟨hlt, rfl⟩ := Array.getElem?_eq_some_iff.mp hj
-    exact (Array.all_eq_true.mp hw) j hlt
-  · split at h0
-    · rename_i s hs; exact ⟨s, hs, h0⟩
-    · cases h0
-  · rw [List.all_eq_true] at hc
-    have := hc j (List.mem_range.mpr (Array.getElem?_eq_some_iff.mp hj).1)
-    rw [hj] at this; exact qchk_tracks _ _ _ _ this
-
-/-- **What accepted code of an accepted graph is worth.** -/
-theorem code_sound {P : VerifiedProgram} (hS : Obeys sys C) {K : KCert} (hC : certifyKind P L C K = true) {N : Notes} (hN : codeOk Q L C P.version K.graph N = true) {p q z : VmState}
-    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * K.fuel < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C N.lay) N.lay.units) n q = .halt c z) :
-    Undoable L N.lay p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd N.lay y z) :=
-  (codeOk_follows hN).sound hS ((certify_follows hC).answers hS) hp hcu hq hn hrun
-
 end
 end Trjitt.Decompile.Kind
 
-#trjitt_verify_axioms Trjitt.Decompile.Kind.code_sound
 #trjitt_verify_axioms Trjitt.Decompile.Kind.QFollows.sound

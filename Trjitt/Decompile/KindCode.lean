@@ -2,11 +2,11 @@
 import Trjitt.Decompile.KindCheck
 
 /-!
-# The code of a merged graph, and its check
+# The code of a merged graph
 
 A graph is run as an sBPF program of its own (`Q`), written by an allocator nobody trusts and compiled by the proved compiler. It works on the
-memory the program would have: the same accounts, and a zeroed stack and heap, of which it uses some words for itself. `codeOk` follows `Q`
-along the graph with the check's own `kstep`: a register or a word of `Q` holds a value of the graph (`KSt`), and a word that `Q` keeps for itself is
+memory the program would have: the same accounts, and a zeroed stack and heap, of which it uses some words for itself. `QSt` is what is
+known of `Q`'s state, instruction by instruction with the check's own `kstep`: a register or a word of `Q` holds a value of the graph (`KSt`), and a word that `Q` keeps for itself is
 a store the graph does not have.
 
 `Q` may always give up (`r0 = 0`). So it has to be able to take back what it did to the accounts, wherever it stops. Before it changes eight bytes
@@ -249,12 +249,6 @@ def qfits (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (h : UInt32) (regs : Arr
 def qready (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (h : UInt32) (regs : Array Vl) (u : Vl) : Bool :=
   (decide (s.st.pc < Q.numSlots) && decide (Q.insns[s.st.pc]! = some (.callSyscall h))) && qfits L C Y s h regs u
 
-/-- The code is at the call that ends the tree. Behind it the way to the next node is still to go. -/
-def qcall (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (t : GTree) : Option (QSt × GTree) :=
-  match t with
-  | .call h regs u j args => if qready Q L C Y s h regs u then some (s.after Y C h, .jump j args) else none
-  | _ => none
-
 /-- All is ready for the end: `r0 = 1`, the program's value and units in their words, and the units not below zero. -/
 def qends (Y : Lay) (s : QSt) (t : GTree) : Bool :=
   match t with
@@ -268,33 +262,6 @@ def qends (Y : Lay) (s : QSt) (t : GTree) : Bool :=
 def qdone (Q : VerifiedProgram) (Y : Lay) (s : QSt) (t : GTree) : Bool :=
   (decide (s.st.pc < Q.numSlots) && decide (Q.insns[s.st.pc]! = some .exit)) && qends Y s t
 
-/-- Follow the code from `s` along the tree. `moved`: at least one instruction since the node. -/
-def qchk (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (A : Array QSt) : Nat → Bool → QSt → GTree → Bool
-  | 0, _, _, _ => false
-  | n + 1, moved, s, t =>
-    let arrived := moved && match t with
-      | .jump j args => match A[j]? with
-        | some r => qentails Y s r args
-        | none => false
-      | _ => false
-    (missAt Q s.st.pc && s.st.frames.isEmpty) || arrived || qdone Q Y s t || match qcall Q L C Y s t with
-      | some (s, t) => qchk Q L C Y A n true s t
-      | none => match qstep Q L Y s t with
-        | some (.one s t) => qchk Q L C Y A n true s t
-        | some (.two s t r u) => qchk Q L C Y A n true s t && qchk Q L C Y A n true r u
-        | none => match qlog Q L Y s with
-          | some s => qchk Q L C Y A n true s t
-          | none => match t with
-            | .op o t => idle L o && qchk Q L C Y A n moved { s with st := { s.st with n := s.st.n + 1 } } t
-            | _ => false
-
-/-- The notes that come with the code: its state at every node, where it keeps things, and enough instructions for every node. -/
-structure Notes where
-  states : Array QSt
-  lay : Lay
-  fuel : Nat
-  deriving Inhabited
-
 def QSt.wf (L : Lims) (s : QSt) : Bool := s.st.wf L && s.top.ok s.st.n && s.logged.all (·.ok s.st.n)
 
 /-- The words of its own that the code may keep: on the stack, the word of the units among them. -/
@@ -306,12 +273,6 @@ def codeStart (Q : VerifiedProgram) (L : Lims) (Y : Lay) : QSt :=
   { st := { pc := Q.entryPc, regs := #[none, some (.k 0x400000000), some (.v 0 0), some (.v 1 0), none, none, none, none, none, none, some (.k 0x200001000)],
             frames := [], units := none, cells := [], stale := [], bnds := [], n := 2, zero := [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)] },
     top := .k Y.jnl, logged := [] }
-
-/-- **The check of the code.** -/
-def codeOk (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (ver : Version) (G : Graph) (N : Notes) : Bool :=
-  Q.version == ver && !Q.cfg.enableStackFrameGaps && N.lay.wf L && N.states.all (QSt.wf L) &&
-    (match N.states[0]? with | some s => qentails N.lay (codeStart Q L N.lay) s #[.v 0 0, .v 1 0] | none => false) &&
-    (List.range N.states.size).all fun j => match N.states[j]? with | some s => qchk Q L C N.lay N.states N.fuel false s (G.nodes.getD j .miss) | none => true
 
 /-! ## System calls -/
 

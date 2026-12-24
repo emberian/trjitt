@@ -148,14 +148,17 @@ static inline uint64_t own_stack_used(uint8_t *top) {
     return used == OWN_STACK_WINDOW ? UINT64_MAX : line;
 }
 
-TRJITT_CABI_API int trjitt_host_exec_tracked(const TrjittHostProgram *prog, TrjittNativeCtx *ctx,
-                                             uint64_t *stack_end) {
-    if (!prog || !ctx || !stack_end || prog->is_semantics || !prog->obj) return 0;
+static int own_stack_fits(const TrjittHostProgram *prog, const TrjittNativeCtx *ctx) {
+    const CabiCodeObj *obj = prog->obj;
+    return !prog->is_semantics && obj && trjitt_host_fn_ptr(prog) && ctx->syscall_trampoline && obj->max_calls &&
+        obj->max_calls <= OWN_STACK_SIZE / 2 / OWN_STACK_CALL_MAX && cabi_stack_covers(obj, ctx);
+}
+
+/* Run the image. 0: nothing ran. */
+static int cabi_exec_own_stack(const TrjittHostProgram *prog, TrjittNativeCtx *ctx, uint64_t *stack_end) {
+    if (!own_stack_fits(prog, ctx)) return 0;
     const CabiCodeObj *obj = prog->obj;
     trjitt_fn_t fn = trjitt_host_fn_ptr(prog);
-    if (!fn || !ctx->syscall_trampoline || !obj->max_calls ||
-        obj->max_calls > OWN_STACK_SIZE / 2 / OWN_STACK_CALL_MAX ||
-        !cabi_stack_covers(obj, ctx)) return 0;
     OwnStacks *t = g_own_stacks;
     if (t && t->depth >= OWN_STACK_NEST) return 0;
     uint8_t *stack = t ? t->stack[t->depth] : NULL;
@@ -186,8 +189,24 @@ TRJITT_CABI_API int trjitt_host_exec_tracked(const TrjittHostProgram *prog, Trji
     }
     return 1;
 }
+
+TRJITT_CABI_API int trjitt_host_exec_tracked(const TrjittHostProgram *prog, TrjittNativeCtx *ctx,
+                                             uint64_t *stack_end) {
+    if (!prog || !ctx || !stack_end) return 0;
+    if (__builtin_expect(prog->live != NULL, 0)) {
+        if (!own_stack_fits(prog, ctx)) return 0;
+        /* a failure leaves an exit code that no program has */
+        if (live_exec(prog, prog->live, ctx, stack_end) < 0) ctx->exit_code = UINT32_MAX;
+        return 1;
+    }
+    return cabi_exec_own_stack(prog, ctx, stack_end);
+}
 #else
 static trjitt_host_syscall_cb_t *trjitt_callback_slot(TrjittNativeCtx *ctx) { return &ctx->syscall_trampoline; }
+static int cabi_exec_own_stack(const TrjittHostProgram *prog, TrjittNativeCtx *ctx, uint64_t *stack_end) {
+    (void)prog; (void)ctx; (void)stack_end;
+    return 0;
+}
 TRJITT_CABI_API int trjitt_host_exec_tracked(const TrjittHostProgram *prog, TrjittNativeCtx *ctx,
                                              uint64_t *stack_end) {
     (void)prog; (void)ctx; (void)stack_end;

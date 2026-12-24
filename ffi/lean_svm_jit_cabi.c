@@ -2390,10 +2390,11 @@ struct LeanSvmCompiledProgram {
     uint32_t     sbpf_ver;
     uint64_t     entry_pc;
     uint64_t     rodata_vaddr;
+    struct TrjittLive *live;    /* `trjitt_host_enable_kinds_program`, or NULL */
 };
 
 static int64_t cabi_make_program(CabiCodeObj *obj, CabiElfMeta meta, LeanSvmCompiledProgram **out_prog) {
-    LeanSvmCompiledProgram *prog = (LeanSvmCompiledProgram *)malloc(sizeof(*prog));
+    LeanSvmCompiledProgram *prog = (LeanSvmCompiledProgram *)calloc(1U, sizeof(*prog));
     if (prog == NULL) {
         cabi_code_obj_release(obj);
         return -10;
@@ -2753,6 +2754,7 @@ TRJITT_CABI_API int64_t lean_svm_jit_exec_program(
 
 TRJITT_CABI_API void lean_svm_jit_free_program(LeanSvmCompiledProgram *prog) {
     if (prog == NULL) return;
+    trjitt_host_disable_kinds_program(prog);
     if (prog->obj) __atomic_store_n(&prog->obj->abandoned, 1U, __ATOMIC_RELEASE);
     cabi_code_obj_release(prog->obj);
     free(prog);
@@ -3569,7 +3571,7 @@ TRJITT_CABI_API int64_t trjitt_host_exec_semantics(const TrjittHostProgram *prog
     return (int64_t)ec;
 }
 
-static int64_t live_exec(const TrjittHostProgram *prog, struct TrjittLive *live, TrjittNativeCtx *ctx);
+static int64_t live_exec(const TrjittHostProgram *prog, struct TrjittLive *live, TrjittNativeCtx *ctx, uint64_t *stack_end);
 
 static inline int64_t cabi_exec_plain(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {
     if (prog->is_semantics) {
@@ -3620,7 +3622,7 @@ static inline int64_t cabi_exec_plain(const TrjittHostProgram *prog, TrjittNativ
 
 TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {
     if (prog == NULL || ctx == NULL) return -1;
-    if (__builtin_expect(prog->live != NULL, 0)) return live_exec(prog, prog->live, ctx);
+    if (__builtin_expect(prog->live != NULL, 0)) return live_exec(prog, prog->live, ctx, NULL);
     return cabi_exec_plain(prog, ctx);
 }
 
@@ -3637,7 +3639,7 @@ TRJITT_CABI_API int64_t trjitt_host_exec_program(
     ctx->rodata_ptr = prog->obj->rodata_buf;
     ctx->rodata_len = prog->obj->rodata_len;
     ctx->rodata_vaddr = prog->rodata_vaddr;
-    const TrjittHostProgram view = { .obj = prog->obj };
+    const TrjittHostProgram view = { .obj = prog->obj, .live = prog->live };
     int64_t rc = trjitt_host_exec(&view, ctx);
     ctx->rodata_ptr = saved_ptr;
     ctx->rodata_len = saved_len;
@@ -3927,6 +3929,13 @@ TRJITT_CABI_API int64_t trjitt_keep_run(
 
 #define TRJITT_KIND_API TRJITT_CABI_API
 #include "kind_run.h"
-#define LIVE_PLAIN(prog, ctx) cabi_exec_plain((prog), (ctx))
+/* A run of the image, for `trjitt_host_exec_tracked` on the library's stack if that can be. */
+static int64_t cabi_exec_image(const TrjittHostProgram *prog, TrjittNativeCtx *ctx, uint64_t *stack_end) {
+    if (stack_end && cabi_exec_own_stack(prog, ctx, stack_end)) return (int64_t)ctx->exit_code;
+    if (stack_end) *stack_end = TRJITT_KIND_STACK_LEN;
+    return cabi_exec_plain(prog, ctx);
+}
+#define LIVE_PLAIN(prog, ctx, end) cabi_exec_image((prog), (ctx), (end))
 #define LIVE_OF(prog) ((prog)->live)
+#define LIVE_OF_ELF(prog) ((prog)->live)
 #include "kind_live.h"

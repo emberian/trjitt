@@ -36,14 +36,22 @@ int64_t trjitt_kind_build(const uint8_t *elf, uint64_t elf_len, const uint64_t *
  *   1: a hit. `regs[0]`, `cu` and the accounts are as the program leaves them.
  *   0: no hit. The accounts and the context are as they were, and the stack and the heap are zero again: run the program.
  *   2: no hit, as 0, but the callback has made calls into other programs. What those did outside of this program's memory (the accounts as the runtime has
- *      them, logs, units of the transaction) is for the host to take back before it runs the program, or it would do it twice.
+ *      them, logs, units of the transaction) is for the host to take back before it runs the program, or it would do it twice. Entries of the region table
+ *      whose address or length the callback has changed, and their bytes, are the host's to put back too.
  *  -1: the accounts could not be put back. Nothing may use them.
- * A kind of a program that calls others is refused with 0 where the accounts are regions of their own.
+ * A call into another program may change the input and the data of accounts that the instruction may write (also where a region is read-only for this program), and
+ * nothing else that the program sees. A called program that
+ * changes the length of an account's data makes the kind miss (2): a host writes the new length to the caller's heap too, and may give a region another length.
  * If `rodata_ptr` is NULL the kind lends the program's read-only data, relocated, for the time of the call.
  * What the callback did outside of the guest's memory is not taken back: logs, and the return data. A host takes them back itself after a 0.
  * A context with the native memory leaf (`trjitt_host_enable_inline_mem`) is refused with 0: the leaf charges the context's units, and those are the code's
  * own here. `trjitt_host_enable_region_mem` works. */
 int trjitt_kind_exec(const TrjittKind *kind, TrjittNativeCtx *ctx);
+
+/* The same. A kind of a program that calls others keeps what may change of the accounts. The 10,240 bytes behind each account's data are most of the input; they
+ * need not be kept while they are zero, but are looked at. With TRJITT_KIND_EMPTY_ROOMS the host promises that they are zero, as the runtime writes them. */
+#define TRJITT_KIND_EMPTY_ROOMS (1U << 0)
+int trjitt_kind_exec_with(const TrjittKind *kind, TrjittNativeCtx *ctx, uint32_t flags);
 
 /* The runs it was made from, their instructions, the graph's nodes and operations, the instructions of the code, and the bytes of the image. */
 void trjitt_kind_stats(const TrjittKind *kind, uint64_t out[6]);
@@ -56,7 +64,8 @@ void trjitt_kind_free(TrjittKind *kind);
  * included, and used only if it is at least 3% faster. If more than a quarter of the calls miss later, it is timed again. A few runs that missed make a better kind.
  * What a call returns does not depend on any of this, but for `halt_pc`, which a hit leaves unspecified.
  *
- * Only `trjitt_host_exec` does it. `trjitt_host_exec_program`, `trjitt_host_exec_tracked` and calls through `trjitt_host_fn_ptr` run the image as ever.
+ * `trjitt_host_exec` and `trjitt_host_exec_tracked` do it, and `trjitt_host_exec_program` for a program with `trjitt_host_enable_kinds_program`. Calls through
+ * `trjitt_host_fn_ptr` run the image as ever. After a hit `trjitt_host_exec_tracked` says that all of the stack may be written: a kind has words of its own there.
  * A context that does not start as the runtime starts a program (registers, a stack of 262144 bytes, no native memory leaf) runs the image too. */
 typedef struct TrjittKindSysvar { uint8_t key[32]; const uint8_t *data; uint64_t len; } TrjittKindSysvar;
 
@@ -80,6 +89,7 @@ typedef struct TrjittKindsConfig {
     uint32_t learn_runs;                /* 3, at most 8 */
     uint32_t max_relearn;               /* 3, at most 7; UINT32_MAX: never */
     uint64_t max_run_bytes;             /* of one copied run: 256 KiB. A key with a longer one is given up */
+    int empty_rooms;                    /* the promise of TRJITT_KIND_EMPTY_ROOMS */
 } TrjittKindsConfig;
 
 /* 0; -1: an argument or the promise is missing, or it is enabled already; -10: no memory. No call of the program may be running, here and in `_disable_`. */
@@ -88,6 +98,15 @@ int  trjitt_host_enable_kinds(TrjittHostProgram *prog, const TrjittKindsConfig *
 void trjitt_host_disable_kinds(TrjittHostProgram *prog);
 /* Until nothing is being made for this program. */
 void trjitt_host_kinds_wait(const TrjittHostProgram *prog);
+
+/* The same for `trjitt_host_exec_program`; `lean_svm_jit_free_program` disables. */
+struct LeanSvmCompiledProgram;
+struct TrjittKindsStats;
+struct TrjittKindStats;
+int  trjitt_host_enable_kinds_program(struct LeanSvmCompiledProgram *prog, const TrjittKindsConfig *cfg);
+void trjitt_host_disable_kinds_program(struct LeanSvmCompiledProgram *prog);
+void trjitt_host_kinds_wait_program(const struct LeanSvmCompiledProgram *prog);
+uint32_t trjitt_host_kinds_stats_program(const struct LeanSvmCompiledProgram *prog, struct TrjittKindsStats *sum, struct TrjittKindStats *each, uint32_t n_each);
 
 enum { TRJITT_KINDS_LEARNS = 0, TRJITT_KINDS_BUILDS = 1, TRJITT_KINDS_TRIAL = 2, TRJITT_KINDS_ON = 3, TRJITT_KINDS_OFF = 4 };
 /* why a key is off */

@@ -57,6 +57,8 @@ def hotStart : EmitState :=
     faultStubs   := #[]
     exitStubs    := #[]
     coldDeopts   := #[]
+    hasWinExtLoad  := answersMem inp.info.cfg inp.info.hasSyscalls
+    hasWinExtStore := answersMem inp.info.cfg inp.info.hasSyscalls
   }
   init.withCb (emitX64Entry ir (drvTargets ir inp) (resolveJumpTarget (drvTargets ir inp) inp.info.entryPc.toNat)
     (if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc else false))
@@ -245,7 +247,7 @@ def storePhase (st : EmitState) : EmitState :=
 def syscallPhase (st : EmitState) : EmitState :=
   if inp.info.hasSyscalls then
     (st.markTargetHere (drvTargets ir inp).syscallTramp).withCb fun b =>
-      emitX64SyscallTramp b (drvTargets ir inp)
+      emitX64SyscallTramp (emitSyscallFront inp.info.cfg b (drvTargets ir inp)) (drvTargets ir inp)
   else st
 
 def extLoadPhase (st : EmitState) : EmitState :=

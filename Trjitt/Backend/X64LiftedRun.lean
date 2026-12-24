@@ -33,7 +33,7 @@ theorem empty_checked_run (W : EmptyWf ir plan) (hsize : (compileX64 ir plan).co
   have hA := callAbi_call (prof := arch.profile) (cfg := ir.cfg) (by rw [f2]; decide) (by rw [f2, f3]; decide) hm hsize
   let host : Host ⟨arch, callAbi ir.cfg.maxCallDepth⟩ (compileX64 ir plan) ir.version ir.cfg sys :=
     ⟨registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys, registerHost_serves _ _ _ hsys, hA.wf, hA.room,
-      hA.pre.env.imgFits⟩
+      hA.pre.env.imgFits, fun h => nomatch h⟩
   exact (packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨he.pc, he.regsWf, he.frames, rfl, hA⟩ hrun).imp_left
     fun ⟨k, m', h1, h2, h3⟩ => ⟨k, m', h1, h2, h3.1⟩
 
@@ -46,7 +46,7 @@ theorem empty_checked_tx_run_mem (W : EmptyWf ir plan) (hsize : (compileX64 ir p
   have hA := txEntry_call (prof := arch.profile) (cfg := ir.cfg) (cow := cow) (by rw [f2]; decide) hm hsize
   let host : Host ⟨arch, txAbi ir.cfg.maxCallDepth vm.mem.extRegions.size⟩ (compileX64 ir plan) ir.version ir.cfg sys :=
     ⟨memoryHost ir.version arch.profile (oracleEnv (txAbi ir.cfg.maxCallDepth vm.mem.extRegions.size)) hsys, memoryHost_serves _ _ _ hsys,
-      hA.wf, hA.room, hA.pre.env.imgFits⟩
+      hA.wf, hA.room, hA.pre.env.imgFits, fun h => nomatch h⟩
   exact packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨he.pc, he.regsWf, he.frames, rfl, hA⟩ hrun
 
 end

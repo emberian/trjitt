@@ -25,10 +25,6 @@ open Trjitt.Backend.X64Lazy (prefixes_66_opc)
 
 /-! ## Bytes and decoding -/
 
-/-- `MOVUPS xmm, [base + disp]` for `xmm0..xmm7` and a base below `r8`. -/
-def movupsRm (x : Fin 8) (base : X64Reg) (disp : Int32) : List Byte :=
-  [0x0F#8, 0x10#8] ++ encodeMemRM x.val base disp
-
 attribute [local trjitt_x86_decode_simp] ZellicX86.Decode.sse
 
 theorem decode_movupsRm (feat : Features) (fetch : Nat → Option Byte) (x : Fin 8) (base : X64Reg)

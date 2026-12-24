@@ -34,12 +34,12 @@ variable {arch : X64Arch} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : 
   {vmE : VmState} {bias : Nat} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop}
   {st : PackedIrState} {sys : SyscallHandler} {HL : HostLayout} {s0 sT s : State} {kS kR q n : Nat} {hash : UInt32}
 
-/-- The trampoline's first instruction: the return address pushed, hash and pc in `rax` and `rcx`, the
-    block's debit refunded, and everything else as at the call site. -/
+/-- The routine's first instruction: the return address pushed, hash and pc in `rax` and `rcx`, the
+    block's debit refunded, and everything but `rdx` as at the call site. -/
 structure Arrived (a : X64Abi) (hash : UInt32) (st : PackedIrState) (q k kR : Nat) (s0 sT : State) : Prop where
   cs   : ∃ g, CS a q (q + 24) true s0 k g (.w64 (.stk (q + 16)) (a.codeBase.add kR) ::
     callerHeader (q + 24) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase) sT
-  keep : Keep [rax, rcx, rsp, r15] s0.cpu.gpr sT.cpu.gpr
+  keep : Keep [rax, rcx, rdx, rsp, r15] s0.cpu.gpr sT.cpu.gpr
   rax  : sT.cpu.gpr.get rax = hash.toBitVec.setWidth 64
   cu   : sT.cpu.gpr.get r15 = (syscallVm st).cu.toBitVec
   rsp  : sT.cpu.gpr.get rsp = a.stackBase.add (q + 16)
@@ -212,7 +212,7 @@ theorem served_done {c : SyscallCfg} {refund : Nat} (hwf : AbiWf a) (hroom : Sta
     rw [is.gpr]
     refine (kg r hr).trans (A.keep r ?_)
     simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or] at hr ⊢
-    exact ⟨hr.1, hr.2.1, hr.2.2.2.2.1, hr.2.2.2.2.2⟩
+    exact ⟨hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.2.1, hr.2.2.2.2.2⟩
   have hi : X64HostInv arch.profile.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames (st.vm.getReg 10) s0 := h.rel.2
   -- sizes
   obtain ⟨⟨v1, z1, w1, v2, z2, w2, v3, z3, w3, v4, z4, w4⟩, -⟩ := hinv

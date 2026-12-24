@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64CallIndirect
-import Trjitt.Backend.X64OpSimSyscall
+import Trjitt.Backend.X64MemServe
 import Trjitt.Backend.X64OpEmitArms
 
 /-!
@@ -181,20 +181,20 @@ theorem callImm_invalid_slot {kS refund : Nat} {s0 : State} {t inv : UInt32}
 /-- **`callSyscall`**: the guest step is the handler's answer, and the host run ends in
     `SyscallDone` for that answer. -/
 theorem callSyscall_slot {H : HostCallContract ver arch.profile (oracleEnv a) sys}
-    {HL : HostLayout} {kS refund : Nat} {s0 : State} {hash pc32 tramp refresh epi : UInt32}
+    {HL : HostLayout} {kS refund : Nat} {s0 : State} {hash pc32 tramp refresh epi l s : UInt32}
     {bR bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hrefund : refund < 2 ^ 31) (hbias : bias < 2 ^ 31)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .callSyscall hash) (hpc32 : st.vm.pc = pc32.toNat)
-    (hkeeps : SyscallKeeps sys)
+    (hkeeps : SyscallKeeps sys) (hgap : cfg.enableStackFrameGaps = false) (hmem : a.answers = true → AnswersMem sys cfg)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hHL : LayoutOf a HL)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
     (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
     (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
-    (htramp : TrampAt img off (off tramp) bias refresh epi)
+    (FR : FrontAt arch.profile ver (oracleEnv a) img off (off tramp) bias refresh epi l s)
     (hkR : kS + itemsLen (sysSiteItems hash pc32 refund tramp) < img.size)
     (hrf : off refresh < img.size) (hepi : off epi < img.size)
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi
@@ -206,8 +206,8 @@ theorem callSyscall_slot {H : HostCallContract ver arch.profile (oracleEnv a) sy
     arch.OReachSide H s0 (.of st.vm)
       (SyscallDone arch a img ver cfg bias ret thunk HL st
         (kS + itemsLen (sysSiteItems hash pc32 refund tramp)) (sys hash (syscallVm st)) s0) := by
-  refine ⟨?_, callSyscall_done hwf hroom himg hrefund hbias hpc32 hkeeps h hHL hgm hsv htr hsite
-    htramp hkR hrf hepi hemR hemE⟩
+  refine ⟨?_, callSyscall_done hwf hroom himg hrefund hbias hpc32 hkeeps hgap hmem hcu h hHL hgm hsv htr hsite
+    FR hkR hrf hepi hemR hemE⟩
   cases hs : sys hash (syscallVm st) with
   | cont vm' => exact guest_syscall_cont hcu hpc hcold hop hs
   | halt ec vm' => exact guest_syscall_halt hcu hpc hcold hop hs

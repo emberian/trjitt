@@ -893,6 +893,7 @@ theorem guestMapped_of_write {o₀ : Owner} {off : Nat} {bs : List Byte}
         have hss : m'.rodata.data.size = m.rodata.data.size := (hflatL .rodata).2.1
         rw [hvv, hss]; exact hm.rodata_low
       rodata_size := Nat.le_trans (Nat.le_of_eq (hflatL .rodata).2.1) hm.rodata_size
+      leave := fun e => hm.leave ((hf _ (by decide)).symm.trans e)
       flat_ptr := fun rid => (hf _ (by cases rid <;> decide)).trans (hm.flat_ptr rid)
       flat_len := fun rid => by
         rw [hf _ (by cases rid <;> decide), (hflatL rid).2.1]; exact hm.flat_len rid

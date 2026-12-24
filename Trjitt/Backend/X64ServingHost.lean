@@ -314,6 +314,7 @@ theorem moved_mapped (hm : GuestMapped ver feat env L m s) (henv : EnvOk feat en
       rodata_nowrap := hm.rodata_nowrap
       rodata_low := hm.rodata_low
       rodata_size := hm.rodata_size
+      leave := fun e => hm.leave ((hcx (by decide)).symm.trans e)
       flat_ptr := fun rid => (hcx (by cases rid <;> decide)).trans (hm.flat_ptr rid)
       flat_len := fun rid => (hcx (by cases rid <;> decide)).trans (hm.flat_len rid)
       flat_wptr := fun rid hr => (hcx (by cases rid <;> decide)).trans (hm.flat_wptr rid hr)
@@ -800,7 +801,7 @@ def faultPage : ByteArray :=
     [2, 0, 0, 0, 0, 0, 0, 0] ++ List.replicate 0x20 (0 : UInt8) ++
     [1, 2, 3, 4, 5, 6, 7, 8]).toArray⟩
 
-def faultEnv : HostEnv := ⟨0x200000, ⟨0x100000, 16⟩, ⟨0x300F00, 0x100⟩⟩
+def faultEnv : HostEnv := ⟨0x200000, ⟨0x100000, 16⟩, ⟨0x300F00, 0x100⟩, false⟩
 
 def faultGuest : GuestMem :=
   { canonicalEmptyGuestMem .v3 with
@@ -847,6 +848,7 @@ theorem fault_mapped : GuestMapped .v3 X64Machine.zellicBaseProfile.feat faultEn
       rodata_nowrap := by decide +kernel
       rodata_low := by decide +kernel
       rodata_size := by decide +kernel
+      leave := by decide +kernel
       flat_ptr := fun rid => by cases rid <;> decide +kernel
       flat_len := fun rid => by cases rid <;> decide +kernel
       flat_wptr := fun rid _ => by cases rid <;> decide +kernel

@@ -74,12 +74,19 @@ theorem readBytes_writeBytes_self (mem : ZellicX86.Memory) (a : Addr) (bs : List
 
 /-! ## 2. The native context and the static facts of one execution -/
 
+/-- What `ctx.halt_pc` holds at entry when the image may answer memory system calls itself. No pc is that large, and hosts that
+    know nothing of it leave zero, the pc of the last halt or `2 ^ 64 - 1` there. -/
+abbrev memLeaveWord : BitVec 64 := 0xFFFFFFFFFFFFFFFE#64
+
 /-- What the host and the emitted code agree on for one execution: the `TrjittNativeCtx*` passed
     to every callback, the finalized code image, and the native stack the JIT frames live on. -/
 structure HostEnv where
-  ctx   : Addr
-  code  : HostSpan
-  stack : HostSpan
+  ctx     : Addr
+  code    : HostSpan
+  stack   : HostSpan
+  /-- The host's callback answers the memory system calls as the built-in handler does, so the image may
+      answer them itself. -/
+  answers : Bool
 
 /-- `TrjittNativeCtx` is `0x918` bytes. -/
 def HostEnv.ctxSpan (env : HostEnv) : HostSpan := ⟨env.ctx, 0x918⟩
@@ -240,6 +247,9 @@ structure GuestMapped (ver : Version) (feat : Features) (env : HostEnv) (L : Hos
   flat_wlen     : ∀ rid, rid ≠ .rodata → env.field64 s.proc.mm.mem (flatWlenOff rid) =
                     BitVec.ofNat 64
                       (if (getRegion m rid).writable then (getRegion m rid).data.size else 0)
+  /-- `ctx.halt_pc` (`+0xC0`), which emitted code writes only when it halts, asks for such answers only where the host
+      would give them. -/
+  leave         : env.field64 s.proc.mm.mem 0xC0 = memLeaveWord → env.answers = true
   flat_sync     : ∀ rid, X86RegionBytesSynced (L.flatPtr rid) (getRegion m rid) s.proc.mm.mem
   flat_write    : ∀ rid, (getRegion m rid).writable = true →
                     X86SpanPerm feat s ⟨L.flatPtr rid, (getRegion m rid).data.size⟩ .write
@@ -329,6 +339,7 @@ theorem GuestMapped.frame {ver : Version} {feat : Features} {env : HostEnv} {L :
       flat_len := fun rid => (hf _ (by cases rid <;> decide)).trans (h.flat_len rid)
       flat_wptr := fun rid hr => (hf _ (by cases rid <;> decide)).trans (h.flat_wptr rid hr)
       flat_wlen := fun rid hr => (hf _ (by cases rid <;> decide)).trans (h.flat_wlen rid hr)
+      leave := fun e => h.leave ((hf _ (by decide)).symm.trans e)
       flat_sync := fun rid i hi => (ho _ (.flat rid) i hi).trans (h.flat_sync rid i hi)
       flat_write := fun rid hw => spanPerm_frame hpk hchk (h.flat_write rid hw)
       ext_count := (hf _ (by decide)).trans h.ext_count

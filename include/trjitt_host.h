@@ -154,7 +154,8 @@ struct TrjittNativeCtx {
     trjitt_host_syscall_cb_t syscall_trampoline;/* 0xB0 (NULL: every syscall aborts) */
     void    *user_data;                         /* 0xB8 */
     uint64_t halt_pc;                           /* 0xC0 written on every halt: sBPF pc of the
-                                                        instruction that halted (exit included) */
+                                                        instruction that halted (exit included).
+                                                        At entry: see TRJITT_HOST_ANSWER_MEM */
     /* Store views: pointer and length the store path uses. `*_wptr` is the region pointer;
        `*_wlen` is the region length if the region is writable and 0 if it is read-only. */
     uint8_t *stack_wptr;                        /* 0xC8 */
@@ -193,6 +194,20 @@ static inline void trjitt_host_guess_regions(TrjittNativeCtx *ctx) {
         for (; at <= end; at++) ctx->region_guess[at % TRJITT_REGION_GUESS_COUNT] = (uint32_t)i;
     }
 }
+
+/* In `halt_pc` when native code starts: the image may answer `sol_memcpy_`, `sol_memmove_`,
+ * `sol_memset_` and `sol_memcmp_` itself, without the callback. It does so on x86-64 (not in LAZY
+ * fragments) when every slice lies inside one region with the access the call needs, no entry it
+ * writes to is pending copy-on-write, the operands of a copy do not overlap and the charge is the base
+ * charge of 10 units; every other call reaches the callback as before. Proved: with this value the
+ * image ends as the interpreter does if the callback would have answered those calls as the
+ * built-in handler does (`X64OpSimCall.front_run`, `HostEnv.answers`).
+ *
+ * So set it only if the callback has the standard hashes and prices (10 units, 250 bytes a unit) and
+ * needs no notice of these calls. Set it before every run: a halt overwrites it. Any other value,
+ * the pc a halt left there included, changes nothing. Works with and without a region table and leaves
+ * `user_data` to the host. */
+#define TRJITT_HOST_ANSWER_MEM (UINT64_MAX - 1ULL)
 
 /* Explicitly opt a flat native context into the standard memory builtins
  * (10 CU through 128 bytes). Returns 1 on success. Requires a fallback

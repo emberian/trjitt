@@ -33,7 +33,7 @@ open Trjitt.Backend.X64Rel Trjitt.Backend.X64SliceSim Trjitt.Backend.X64XmmProof
 open Trjitt.Backend.X64BranchSites Trjitt.Backend.X64RunKit
 open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64OpSimMem
 open Trjitt.Backend.X64StoreFault (Is St Keep ccVal ccTracked)
-open Trjitt.Backend.X64Adequacy (effLenWord slotAdj slotEff tblWords upd)
+open Trjitt.Backend.X64Adequacy (effLenWord slotAdj slotEff tblWords tblOver upd)
 open Trjitt.Backend.IndexedWinGuard (canonicalTagVaddr_toNat emitAdd64rm_bytes emitCmp64rm_bytes
   step_shift32imm_ac step_add64rm_ac)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
@@ -87,7 +87,7 @@ theorem entryLen_le {ver : Version} {cfg : AgaveConfig} {cw : Nat → BitVec 64}
   have hcases : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   cases wr <;> cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
     rcases hcases with rfl | rfl | rfl | rfl | rfl <;>
-    simp [entryWord, tblWords, upd, rodataTagOf, hl, hg, -BitVec.toNat_ofNat, slotEff_le,
+    simp [entryWord, tblWords, tblOver, upd, rodataTagOf, hl, hg, -BitVec.toNat_ofNat, slotEff_le,
       effLenWord_le]
 
 section Table
@@ -171,7 +171,7 @@ theorem table_hit (hm : GuestMapped ver feat env HL st.vm.mem s) {tag lo span : 
   have hcases : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   cases wr <;> cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
     rcases hcases with rfl | rfl | rfl | rfl | rfl <;>
-    simp [entryWord, tblWords, upd, rodataTagOf, hl, hg] at hle ⊢
+    simp [entryWord, tblWords, tblOver, upd, rodataTagOf, hl, hg] at hle ⊢
   all_goals first
     | omega
     | exact fin .stack _ _ zs vs (by simp) (by rw [ls]; simp) hle (by rw [ps])

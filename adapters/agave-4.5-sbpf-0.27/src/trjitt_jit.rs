@@ -62,6 +62,8 @@ fn round_up_to_os_page(bytes: usize) -> usize {
 }
 
 pub const UNKNOWN_PC: u64 = u64::MAX;
+/// `TRJITT_HOST_ANSWER_MEM`: in `halt_pc` at entry, the image may answer memory syscalls itself.
+const ANSWER_MEM: u64 = u64::MAX - 1;
 
 const EXIT_OK: u32 = 0;
 const EXIT_OOC: u32 = 1;
@@ -1436,6 +1438,8 @@ impl RegionMem {
         if proven == Self::SHORT {
             host.mem_max_len = MEM_BASE_LEN as u32;
         }
+        // Only the base charge is at stake: the image leaves calls that cost more to the callback.
+        host.native.halt_pc = ANSWER_MEM;
         if let Some(enable) = self.enable_leaf {
             unsafe { enable(&mut host.native) };
         }

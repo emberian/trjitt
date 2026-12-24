@@ -916,18 +916,6 @@ theorem CS.loadImg8 (z : RunIn prof a img hi s0) (hR : X86SpanPerm prof.feat s0 
 
 /-! ### Emitted pieces with resolved branches -/
 
-/-- A piece of emitted code: fixed bytes, or an opcode with a `rel32` field aimed at a target. -/
-inductive Item where
-  | ins (bs : List Byte)
-  | rel (opc : List Byte) (tid : UInt32)
-
-def Item.len : Item → Nat
-  | .ins bs => bs.length
-  | .rel opc _ => opc.length + 4
-
-/-- Bytes of a run of items. -/
-def itemsLen (is : List Item) : Nat := (is.map Item.len).sum
-
 /-- The items sit in the image from offset `k` on, each `rel32` field holding the displacement
     to `off` of its target. -/
 def ItemsAt (img : ByteArray) (off : UInt32 → Nat) : Nat → List Item → Prop

@@ -1,4 +1,5 @@
 import Trjitt.Backend.X64MemRoutine
+import Trjitt.Backend.X64MemFill
 import Trjitt.Backend.X64ExtFastProofs
 import Trjitt.Backend.X64RefreshProofs
 

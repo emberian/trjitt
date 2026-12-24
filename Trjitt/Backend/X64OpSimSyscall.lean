@@ -69,14 +69,13 @@ theorem held_moved {L : HostLayout} {m : ZellicX86.Memory} {F : List Fact} (h : 
   | w64 l v => cases l <;> exact ⟨h1, h2⟩
   | w32 l v => cases l <;> exact ⟨h1, h2⟩
 
-/-- **A syscall's cycle over the oracle machine**, for any site that reaches the callback (`hin`) with the trampoline's words in the
-    frame and the return address `kR`. The site and the trampoline sync the guest into the context and reach the callback
-    with the block's debit refunded; one contract step answers as the handler `sys` does; the
-    trampoline refills the window tables when regions may have moved, reloads the guest and
+/-- **From the callback to the end of a syscall, over the oracle machine.** `s0` is the call site, `s1` the callback's first
+    instruction, with the guest synced into the context and the block's debit refunded. One contract step answers as the handler `sys`
+    does; the trampoline at `K` refills the window tables when regions may have moved, reloads the guest and
     either returns to the call site, between slots again, or unwinds to the C caller with the
     handler's exit code. -/
-theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
-    {HL : HostLayout} {kS kR refund : Nat} {s0 : State} {hash pc32 tramp refresh epi : UInt32}
+theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
+    {HL : HostLayout} {q K kS kR refund : Nat} {s0 s1 : State} {gC : Gprs} {T X : BitVec 64} {hash pc32 refresh epi : UInt32}
     {bR bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hrefund : refund < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
@@ -86,70 +85,38 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
     (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
-    (hin : ∀ {q : Nat} {T X : BitVec 64}, RunIn arch.profile a img (q + 24) s0 → s0.cpu.gpr.get rsp = a.stackBase.add (q + 24) →
-      Held a s0.proc.mm.mem (callerHeader (q + 24) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase ++
-        [.w64 (.ctx 0xB0) T, .w64 (.ctx 0x108) X]) → ¬ T = 0#64 → Addr.canonical arch.profile.feat.la57 T = true →
-      X ≠ BitVec.allOnes 64 → ∃ g', g'.rdi = a.ctx ∧ g'.rsp = a.stackBase.add q ∧
-        ExecReach arch.profile s0 (CS a q (q + 24) true s0 (T - a.codeBase).toNat g'
-          (callbackFacts a s0.cpu.gpr q (oHint (off tramp)) kR (pc32.toBitVec.setWidth 64) (st.vm.getReg 10).toBitVec
-            (BitVec.ofNat 64 st.vm.frames.size) a.frameBase
-            (s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64) T X hash)))
-    (htramp : TrampAt img off (off tramp) bias refresh epi)
+    (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) (hp1 : q + 24 + 264 ≤ a.stackDepth)
+    (hT : T = load64 s0.proc.mm.mem (a.ctx.add 0xB0))
+    (h1 : SysAt arch.profile a img q s0 (T - a.codeBase).toNat gC
+      (callbackFacts a s0.cpu.gpr q (oHint K) kR (pc32.toBitVec.setWidth 64) (st.vm.getReg 10).toBitVec
+        (BitVec.ofNat 64 st.vm.frames.size) a.frameBase
+        (s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64) T X hash) s1)
+    (gC1 : gC.rdi = a.ctx) (gC2 : gC.rsp = a.stackBase.add q)
+    (htramp : TrampAt img off K bias refresh epi)
     (hkR : kR < img.size)
     (hrf : off refresh < img.size) (hepi : off epi < img.size)
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi
       frameOffRoWinTbl frameOffWrWinTbl rsi)) img (off refresh))
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
-    arch.OReachSide H s0 (.of st.vm)
+    arch.OReachSide H s1 (.of st.vm)
       (SyscallDone arch a img ver cfg bias ret thunk HL st
         kR (sys hash (syscallVm st)) s0) := by
-  obtain ⟨P, hsp, hp1, hp2, hH⟩ := h.sp hwf hroom
   have hi : X64HostInv arch.profile.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
     (st.vm.getReg 10) s0 := h.rel.2
-  have hroom' := hroom
-  unfold StackRoom at hroom'
-  have hm : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ h.depth
-  obtain ⟨q, rfl⟩ : ∃ q, P = q + 24 := ⟨P - 24, by omega⟩
   have hst := hwf.stack_lt
   have hD := hwf.stackRoom
   have hfb := X64Abi.frameBase_toNat hwf
   have hal : (a.stackBase.toNat + (q + 24)) % 16 = 0 := by
+    have hroom' := hroom
+    unfold StackRoom at hroom'
+    have hm : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ h.depth
     have h1 := framesMapped_aligned hi.frames (show 112 * st.vm.frames.size ≤ a.frameBase.toNat by omega)
     have h2 : (a.site vmE bias ret thunk).entryRsp.toNat = a.frameBase.toNat := rfl
     rw [hsp, h2, hfb, addr_add_toNat _ _ (by omega)] at h1
     have := hwf.stackAligned
     omega
   have henv := h.env himg
-  have z : RunIn arch.profile a img (q + 24) s0 := ⟨hwf, henv, by omega⟩
-  have hTload : (oracleEnv a).tramp s0.proc.mm.mem = load64 s0.proc.mm.mem (a.ctx.add 0xB0) := rfl
-  have hne := htr.ne
-  have hcan := htr.canon
-  rw [hTload] at hne hcan
-  -- the table pointer is a canonical address, so the native leaf is not taken
-  have hX : load64 s0.proc.mm.mem (a.ctx.add 0x108) ≠ BitVec.allOnes 64 := by
-    intro hx
-    have hp : load64 s0.proc.mm.mem (a.ctx.add 0x108) = HL.extPtr := hgm.ext_ptr
-    have hc := hgm.owned_canon _ .table
-    unfold HostSpan.canonicalLa48 la48UserLimit at hc
-    dsimp only at hc
-    rw [← hp, hx] at hc
-    have : (BitVec.allOnes 64).toNat = 2 ^ 64 - 1 := by decide
-    omega
-  have hH' : Held a s0.proc.mm.mem (callerHeader (q + 24) a.ctx
-      (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase ++
-      [.w64 (.ctx 0xB0) (load64 s0.proc.mm.mem (a.ctx.add 0xB0)),
-       .w64 (.ctx 0x108) (load64 s0.proc.mm.mem (a.ctx.add 0x108))]) := by
-    intro f hf
-    rcases List.mem_append.mp hf with hf | hf
-    · exact hH f hf
-    · simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl
-      · exact ⟨show 0xB0 + 8 ≤ 2328 by decide, rfl⟩
-      · exact ⟨show 0x108 + 8 ≤ 2328 by decide, rfl⟩
-  obtain ⟨gC, gC1, gC2, hrun⟩ := hin z hsp hH' hne hcan hX
-  refine X64Arch.OReachSide.trans ((oreach_of_execReach H hrun) _) ?_
-  rintro s1 _ ⟨h1, rfl⟩
-  obtain ⟨hent, hat⟩ := sysEntry_of_in hwf himg h hsp hp1 hal hrefund hgm hsv htr rfl h1 gC1 gC2
+  obtain ⟨hent, hat⟩ := sysEntry_of_in hwf himg h hsp hp1 hal hrefund hgm hsv htr hT h1 gC1 gC2
   obtain ⟨t, g', hcall⟩ := H.returns (s := s1) (g := .of (syscallVm st))
     (Or.inr ⟨HL, syscallVm st, hash, hent, rfl⟩)
   refine X64Arch.OReachSide.trans (X64Arch.OReachSide.call hat hcall) ?_
@@ -159,7 +126,7 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
   have hsysv := H.sysv hcall
   obtain ⟨hres, hside⟩ := H.sys_sound hcall hent
   -- the state after the callback
-  have he1 := h1.env z
+  have he1 := h1.env
   have w1 := h1.wrote
   have fact1 := fun f hf => (h1.held f hf).2
   unfold callbackFacts at fact1
@@ -167,7 +134,7 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     (by rw [h1.gpr]; exact gC2) (fact1 (.w64 (.stk q) _) (by kmem)) (w1.perm h.codeR) hsysv
   have htr1 : TrampOk arch.profile.feat (oracleEnv a) s1.proc.mm.mem := by
     have e : (oracleEnv a).tramp s1.proc.mm.mem = (oracleEnv a).tramp s0.proc.mm.mem :=
-      fact1 (.w64 (.ctx 0xB0) _) (by kmem)
+      (fact1 (.w64 (.ctx 0xB0) T) (by kmem)).trans hT
     exact ⟨by rw [e]; exact htr.ne, by rw [e]; exact htr.canon, by rw [e]; exact htr.out⟩
   have htr2 := hsysv.tramp htr1
   obtain ⟨vmN, HL', hhold, hgmN, hcase⟩ := syscallResult_common hres
@@ -249,7 +216,7 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     intro hf x h5 h6 h7
     refine (hf.keep x h5 h6 h7).trans ((hstack2 x (by omega) h6).trans (w1.frame.read x ?_))
     have h8 := hwf.ctx_stack_nat
-    unfold Zone
+    unfold SysW Zone
     omega
   have hbandpc : pc32.toBitVec.setWidth 64 = BitVec.ofNat 64 st.vm.pc := by
     rw [hpc]
@@ -305,9 +272,15 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
         have h02 : ∀ o, 56 ≤ o → o + 8 ≤ 216 → load64 t.proc.mm.mem (a.frameBase.add o) =
             load64 s0.proc.mm.mem (a.frameBase.add o) := by
           intro o h5 h6
-          refine Eq.trans ?_ (tz w1 o h5 h6)
           have e : a.frameBase.add o = a.stackBase.add (a.stackDepth - 264 + o) := addr_add_add _ _ _
           rw [e]
+          refine Eq.trans ?_ (w1.load64 fun i hi' hx => ?_ : load64 s1.proc.mm.mem (a.stackBase.add (a.stackDepth - 264 + o)) = _)
+          rotate_left
+          · have h8 := hwf.ctx_stack_nat
+            have h9 := hwf.ctx_lt
+            unfold SysW Zone at hx
+            rw [addr_add_add, addr_add_toNat _ _ (by omega)] at hx
+            omega
           exact word2 _ _ (by omega) (by omega) rfl
         have h04 := move (b := a) rfl (fun o h5 h6 =>
           (tz hz34 o h5 h6).trans ((tz (n3 hk) o h5 h6).trans (h02 o h5 h6))) h.tables
@@ -354,39 +327,8 @@ theorem syscall_cycle {H : HostCallContract ver arch.profile (oracleEnv a) sys}
       fun _ _ hx => ⟨fun e => hec ((hcode (by rw [e]; decide)).trans (by rw [e]; rfl)), hx.1⟩
 
 
-/-- **`callSyscall`, the whole cycle over the oracle machine.** From between slots at a syscall
-    site, the site and the trampoline sync the guest into the context and reach the callback
-    with the block's debit refunded; one contract step answers as the handler `sys` does; the
-    trampoline refills the window tables when regions may have moved, reloads the guest and
-    either returns to the call site, between slots again, or unwinds to the C caller with the
-    handler's exit code. -/
-theorem callSyscall_done {H : HostCallContract ver arch.profile (oracleEnv a) sys}
-    {HL : HostLayout} {kS refund : Nat} {s0 : State} {hash pc32 tramp refresh epi : UInt32}
-    {bR bE : CodeBuf}
-    (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
-    (hrefund : refund < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
-    (hkeeps : SyscallKeeps sys)
-    (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
-    (hHL : LayoutOf a HL)
-    (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
-    (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
-    (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
-    (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
-    (htramp : TrampAt img off (off tramp) bias refresh epi)
-    (hkR : kS + itemsLen (sysSiteItems hash pc32 refund tramp) < img.size)
-    (hrf : off refresh < img.size) (hepi : off epi < img.size)
-    (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi
-      frameOffRoWinTbl frameOffWrWinTbl rsi)) img (off refresh))
-    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
-    arch.OReachSide H s0 (.of st.vm)
-      (SyscallDone arch a img ver cfg bias ret thunk HL st
-        (kS + itemsLen (sysSiteItems hash pc32 refund tramp)) (sys hash (syscallVm st)) s0) :=
-  syscall_cycle (kS := kS) hwf hroom himg hrefund hbias hpc hkeeps h hHL hgm hsv htr
-    (fun z hsp hH hne hcan hX => ⟨_, rfl, rfl, sysIn_run z h.rip hsp hH hsite htramp hne hcan hX⟩) htramp hkR hrf hepi hemR hemE
-
 end
 
-#trjitt_verify_axioms syscall_cycle
-#trjitt_verify_axioms callSyscall_done
+#trjitt_verify_axioms syscall_host
 
 end Trjitt.Backend.X64OpSimCall

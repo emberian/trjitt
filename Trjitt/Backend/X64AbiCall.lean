@@ -121,6 +121,7 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
         rodata_nowrap := by omega
         rodata_low := by omega
         rodata_size := hrs
+        leave := fun e => answers_of_word (vm := vm) ((w (k := 24) (by decide)).symm.trans e)
         flat_ptr := fun rid => by
           cases rid with
           | rodata => exact w (k := 13) (by decide)

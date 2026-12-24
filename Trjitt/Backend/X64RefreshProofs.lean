@@ -796,55 +796,36 @@ theorem slot_opt_run (hwf : RefreshWf a) (hX : ActIn prof a img X)
     exact slot_run hwf hX hctx tblOff tag ptrOff lenOff check w kp kl hkp hkl hpo hlo hd1 hd2 hw
       hWt hsl hrdi hrsi h
 
-/-- The four zero stores of one tag. -/
-def zeroTagInsns (tag : Nat) : List (List Byte) :=
-  storeInsns (frameOffRoWinTbl + Int32.ofInt (tag * 16))
-      (frameOffRoWinTbl + Int32.ofInt (tag * 16) + 8) rax rax ++
-    storeInsns (frameOffWrWinTbl + Int32.ofInt (tag * 16))
-      (frameOffWrWinTbl + Int32.ofInt (tag * 16) + 8) rax rax
+/-- The stores that zero one entry of a table. -/
+def zeroEntry (tblOff : Int32) (tag : Nat) : List (List Byte) :=
+  storeInsns (tblOff + Int32.ofInt (tag * 16)) (tblOff + Int32.ofInt (tag * 16) + 8) rax rax
 
-theorem zeroTag_run (hwf : RefreshWf a) (hX : ActIn prof a img X) {g : Gprs} (tag : Nat)
-    (htag : tag < 5)
+/-- The entries no region fills: the low tag without rodata, both low tags of the write table, a gapped stack. -/
+def zeroInsns (ver : Version) (cfg : AgaveConfig) : List (List Byte) :=
+  [alu32rr .xor rax rax] ++ (zeroEntry frameOffRoWinTbl (1 - rodataTagOf ver) ++
+    (zeroEntry frameOffWrWinTbl 0 ++ (zeroEntry frameOffWrWinTbl 1 ++
+    (if cfg.enableStackFrameGaps then zeroEntry frameOffRoWinTbl 2 ++ zeroEntry frameOffWrWinTbl 2 else []))))
+
+/-- `f` with those entries zero. -/
+def zeroed (ver : Version) (cfg : AgaveConfig) (f : Nat → BitVec 64) : Nat → BitVec 64 :=
+  let z := fun (f : Nat → BitVec 64) (w : Nat) => upd (upd f w 0) (w + 1) 0
+  let f1 := z (z (z f (2 * (1 - rodataTagOf ver))) (10 + 2 * 0)) (10 + 2 * 1)
+  if cfg.enableStackFrameGaps then z (z f1 (2 * 2)) (10 + 2 * 2) else f1
+
+/-- The zeroing pass: `rax := 0`, and the entries no region fills become zero. -/
+theorem zero_run (hwf : RefreshWf a) (hX : ActIn prof a img X) {g : Gprs} (ver : Version) (cfg : AgaveConfig)
     (hWt : ∀ j, j < 20 → ∀ i, i < 8 → X.W ((tblWord a j).add i))
-    (hsl : SlicesAt img k (zeroTagInsns tag))
-    (hrax : g.get rax = 0) (hrsi : g.get rsi = a.frameBase)
-    (h : Trk X s ⟨a.codeBase.add k, g, mem, vec, cf, zf⟩) :
-    ExecReach prof s (fun s' => ∃ mem',
-      Trk X s' ⟨a.codeBase.add (k + (zeroTagInsns tag).flatten.length), g, mem', vec, cf, zf⟩ ∧
-      ∀ f, Tbl a f mem → Tbl a (upd (upd (upd (upd f (2 * tag) 0) (2 * tag + 1) 0)
-        (10 + 2 * tag) 0) (10 + 2 * tag + 1) 0) mem') := by
-  unfold zeroTagInsns at hsl ⊢
-  obtain ⟨hs1, hs2⟩ := slicesAt_append _ _ _ _ hsl
-  refine ExecReach.trans (stores_run hwf hX _ _ rax rax (2 * tag) (by omega)
-    (roDisp_sext tag htag) (roDisp8_sext tag htag) hWt hs1 hrsi h) ?_
-  rintro s1 ⟨m1, h1, ht1⟩
-  refine (stores_run hwf hX _ _ rax rax (10 + 2 * tag) (by omega)
-    (wrDisp_sext tag htag) (wrDisp8_sext tag htag) hWt hs2 hrsi h1).mono ?_
-  rintro s2 ⟨m2, h2, ht2⟩
-  refine ⟨m2, h2.cast ?_, fun f ht => ?_⟩
-  · simp only [List.flatten_append, List.length_append, Nat.add_assoc]
-  · have := ht2 _ (ht1 f ht)
-    rwa [hrax] at this
-
-def zeroInsns : List (List Byte) :=
-  [alu32rr .xor rax rax] ++ (zeroTagInsns 0 ++ (zeroTagInsns 1 ++ (zeroTagInsns 2 ++
-    (zeroTagInsns 3 ++ zeroTagInsns 4))))
-
-/-- The zeroing pass: all twenty table words become zero, `rax := 0`. -/
-theorem zero_run (hwf : RefreshWf a) (hX : ActIn prof a img X) {g : Gprs}
-    (hWt : ∀ j, j < 20 → ∀ i, i < 8 → X.W ((tblWord a j).add i))
-    (hsl : SlicesAt img k zeroInsns)
+    (hsl : SlicesAt img k (zeroInsns ver cfg))
     (hrsi : g.get rsi = a.frameBase)
     (h : Trk X s ⟨a.codeBase.add k, g, mem, vec, cf, zf⟩) :
     ExecReach prof s (fun s' => ∃ g' mem' cf' zf', Keep [rax] g g' ∧
-      Trk X s' ⟨a.codeBase.add (k + zeroInsns.flatten.length), g', mem', vec, cf', zf'⟩ ∧
-      Tbl a (fun _ => 0) mem') := by
+      Trk X s' ⟨a.codeBase.add (k + (zeroInsns ver cfg).flatten.length), g', mem', vec, cf', zf'⟩ ∧
+      Tbl a (zeroed ver cfg fun j => rd64 mem (tblWord a j)) mem') := by
   unfold zeroInsns at hsl ⊢
   obtain ⟨⟨cx, -⟩, hr0⟩ := slicesAt_append _ _ _ _ hsl
   obtain ⟨hz0, hr1⟩ := slicesAt_append _ _ _ _ hr0
   obtain ⟨hz1, hr2⟩ := slicesAt_append _ _ _ _ hr1
-  obtain ⟨hz2, hr3⟩ := slicesAt_append _ _ _ _ hr2
-  obtain ⟨hz3, hz4⟩ := slicesAt_append _ _ _ _ hr3
+  obtain ⟨hz2, hz3⟩ := slicesAt_append _ _ _ _ hr2
   have stx := K.xor32rr h.is rax rax _ (h.code (hX.code hwf cx)) rfl
   have hx0 : (((g.get rax).setWidth 32 ^^^ (g.get rax).setWidth 32).setWidth 64) = 0#64 := by
     simp
@@ -853,30 +834,40 @@ theorem zero_run (hwf : RefreshWf a) (hX : ActIn prof a img X) {g : Gprs}
   have hrax0 : (g.set rax 0#64).get rax = 0 := gprs_get_set_self _ _ _
   have hrsi0 : (g.set rax 0#64).get rsi = a.frameBase :=
     (gprs_get_set_ne g (by decide) _).trans hrsi
-  refine ExecReach.trans (zeroTag_run hwf hX 0 (by decide) hWt hz0 hrax0 hrsi0
+  have hk : Keep [rax] g (g.set rax 0#64) := fun r hr =>
+    gprs_get_set_ne g (fun e => hr (by rw [← e]; exact List.mem_singleton.mpr rfl)) _
+  have ht : 1 - rodataTagOf ver < 5 := by omega
+  refine ExecReach.trans (stores_run hwf hX _ _ rax rax (2 * (1 - rodataTagOf ver)) (by omega)
+    (roDisp_sext _ ht) (roDisp8_sext _ ht) hWt hz0 hrsi0
     (h0.cast (by simp only [List.flatten_cons, List.flatten_nil, List.append_nil]))) ?_
-  rintro s1 ⟨m1, h1, ht1⟩
-  refine ExecReach.trans (zeroTag_run hwf hX 1 (by decide) hWt hz1 hrax0 hrsi0 h1) ?_
-  rintro s2 ⟨m2, h2, ht2⟩
-  refine ExecReach.trans (zeroTag_run hwf hX 2 (by decide) hWt hz2 hrax0 hrsi0 h2) ?_
-  rintro s3 ⟨m3, h3, ht3⟩
-  refine ExecReach.trans (zeroTag_run hwf hX 3 (by decide) hWt hz3 hrax0 hrsi0 h3) ?_
-  rintro s4 ⟨m4, h4, ht4⟩
-  refine (zeroTag_run hwf hX 4 (by decide) hWt hz4 hrax0 hrsi0 h4).mono ?_
-  rintro s5 ⟨m5, h5, ht5⟩
-  refine ⟨_, m5, _, _, ?_, h5.cast ?_, ?_⟩
-  · intro r hr
-    exact gprs_get_set_ne g (fun e => hr (by rw [← e]; exact List.mem_singleton.mpr rfl)) _
-  · simp only [List.flatten_append, List.length_append, Nat.add_assoc]
-  · have hT := ht5 _ (ht4 _ (ht3 _ (ht2 _ (ht1 (fun j => rd64 mem (tblWord a j))
-      (fun _ _ => rfl)))))
-    intro j hj
-    rw [hT j hj]
-    have hc : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ j = 8 ∨ j = 9 ∨
-        j = 10 ∨ j = 11 ∨ j = 12 ∨ j = 13 ∨ j = 14 ∨ j = 15 ∨ j = 16 ∨ j = 17 ∨ j = 18 ∨
-        j = 19 := by omega
-    rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-      rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [upd]
+  rintro s1 ⟨m1, h1, t1⟩
+  refine ExecReach.trans (stores_run hwf hX _ _ rax rax (10 + 2 * 0) (by decide)
+    (wrDisp_sext 0 (by decide)) (wrDisp8_sext 0 (by decide)) hWt hz1 hrsi0 h1) ?_
+  rintro s2 ⟨m2, h2, t2⟩
+  refine ExecReach.trans (stores_run hwf hX _ _ rax rax (10 + 2 * 1) (by decide)
+    (wrDisp_sext 1 (by decide)) (wrDisp8_sext 1 (by decide)) hWt hz2 hrsi0 h2) ?_
+  rintro s3 ⟨m3, h3, t3⟩
+  have hT := t3 _ (t2 _ (t1 (fun j => rd64 mem (tblWord a j)) (fun _ _ => rfl)))
+  rw [hrax0] at hT
+  unfold zeroed
+  cases hg : cfg.enableStackFrameGaps with
+  | false =>
+    refine ExecReach.refl ⟨_, m3, _, _, hk, h3.cast ?_, hT⟩
+    simp only [Bool.false_eq_true, ↓reduceIte, zeroEntry, List.flatten_append, List.flatten_nil, List.length_append,
+      List.length_nil, Nat.add_zero, Nat.add_assoc]
+  | true =>
+    rw [hg] at hz3
+    obtain ⟨hz3, hz4⟩ := slicesAt_append _ _ _ _ hz3
+    refine ExecReach.trans (stores_run hwf hX _ _ rax rax (2 * 2) (by decide)
+      (roDisp_sext 2 (by decide)) (roDisp8_sext 2 (by decide)) hWt hz3 hrsi0 h3) ?_
+    rintro s4 ⟨m4, h4, t4⟩
+    refine (stores_run hwf hX _ _ rax rax (10 + 2 * 2) (by decide)
+      (wrDisp_sext 2 (by decide)) (wrDisp8_sext 2 (by decide)) hWt hz4 hrsi0 h4).mono ?_
+    rintro s5 ⟨m5, h5, t5⟩
+    have hT' := t5 _ (t4 _ hT)
+    rw [hrax0] at hT'
+    refine ⟨_, m5, _, _, hk, h5.cast ?_, hT'⟩
+    simp only [↓reduceIte, zeroEntry, List.flatten_append, List.length_append, Nat.add_assoc]
 
 end Helper
 
@@ -887,7 +878,7 @@ end Helper
 
 /-- The instructions of `emitRet (emitX64InitRegionTables ver cfg b rdi 56 136 rsi)`. -/
 def tableInsns (ver : Version) (cfg : AgaveConfig) : List (List Byte) :=
-  zeroInsns ++
+  zeroInsns ver cfg ++
   (slotInsns frameOffRoWinTbl (rodataTagOf ver) ctxOffRodataPtr ctxOffRodataLen
       (!ver.lowerRodataVaddr) ++
   ((if cfg.enableStackFrameGaps then []
@@ -926,21 +917,19 @@ theorem refreshHelper_bytes (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) :
       emitX64InitRegionSlot_bytes _ frameOffRoWinTbl 2 ctxOffStackPtr ctxOffStackLen false (by simp),
       emitX64InitRegionSlot_bytes _ frameOffRoWinTbl (rodataTagOf ver) ctxOffRodataPtr
         ctxOffRodataLen (!ver.lowerRodataVaddr) hro]
-    simp only [emitMov64mr_bytes, emitAlu32rr_bytes, zeroInsns, zeroTagInsns, storeInsns,
+    simp only [emitMov64mr_bytes, emitAlu32rr_bytes, zeroInsns, zeroEntry, storeInsns, hg, Bool.false_eq_true, ↓reduceIte,
       List.flatten_cons, List.flatten_nil, List.flatten_append, List.map_append,
       CodeBuf.pushBytes_append, List.append_assoc, List.nil_append, List.append_nil,
       List.cons_append]
-    rfl
   · rw [emitX64InitRegionSlot_bytes _ frameOffRoWinTbl 4 ctxOffInputPtr ctxOffInputLen false
         (by simp),
       emitX64InitRegionSlot_bytes _ frameOffRoWinTbl 3 ctxOffHeapPtr ctxOffHeapLen false (by simp),
       emitX64InitRegionSlot_bytes _ frameOffRoWinTbl (rodataTagOf ver) ctxOffRodataPtr
         ctxOffRodataLen (!ver.lowerRodataVaddr) hro]
-    simp only [emitMov64mr_bytes, emitAlu32rr_bytes, zeroInsns, zeroTagInsns, storeInsns,
+    simp only [emitMov64mr_bytes, emitAlu32rr_bytes, zeroInsns, zeroEntry, storeInsns, hg, Bool.false_eq_true, ↓reduceIte,
       List.flatten_cons, List.flatten_nil, List.flatten_append, List.map_append,
       CodeBuf.pushBytes_append, List.append_assoc, List.nil_append, List.append_nil,
       List.cons_append]
-    rfl
 
 #trjitt_verify_axioms refreshHelper_bytes
 
@@ -990,9 +979,8 @@ structure WinTables (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (vm : VmSta
     load64 m (a.frameBase.add (136 + 16 * tag)) = (wrEntry a cfg vm tag).1 ∧
     load64 m (a.frameBase.add (136 + 16 * tag + 8)) = (wrEntry a cfg vm tag).2
 
-/-- The table words the helper leaves when the context words are `cw`, in store order. -/
-def tblWords (ver : Version) (cfg : AgaveConfig) (cw : Nat → BitVec 64) : Nat → BitVec 64 :=
-  let f0 : Nat → BitVec 64 := fun _ => 0
+/-- The table words the helper leaves when the context words are `cw` and the tables held `f0`, in store order. -/
+def tblOver (f0 : Nat → BitVec 64) (ver : Version) (cfg : AgaveConfig) (cw : Nat → BitVec 64) : Nat → BitVec 64 :=
   let f1 := upd (upd f0 (2 * rodataTagOf ver) (slotAdj (rodataTagOf ver) (cw 13)))
     (2 * rodataTagOf ver + 1)
     (slotEff (rodataTagOf ver) (!ver.lowerRodataVaddr) (cw 14) (cw 21))
@@ -1010,6 +998,20 @@ def tblWords (ver : Version) (cfg : AgaveConfig) (cw : Nat → BitVec 64) : Nat 
     (slotEff 3 false (cw 28) (cw 21))
   upd (upd f6 (10 + 2 * 4) (slotAdj 4 (cw 29))) (10 + 2 * 4 + 1)
     (slotEff 4 false (cw 30) (cw 21))
+
+/-- The table words the helper leaves when the context words are `cw`. -/
+def tblWords (ver : Version) (cfg : AgaveConfig) (cw : Nat → BitVec 64) : Nat → BitVec 64 := tblOver (fun _ => 0) ver cfg cw
+
+/-- The words in the tables before do not matter: every entry is filled or zeroed. -/
+theorem tblWords_zeroed (ver : Version) (cfg : AgaveConfig) (cw f : Nat → BitVec 64) (j : Nat) (hj : j < 20) :
+    tblOver (zeroed ver cfg f) ver cfg cw j = tblWords ver cfg cw j := by
+  have hc : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ j = 8 ∨ j = 9 ∨
+      j = 10 ∨ j = 11 ∨ j = 12 ∨ j = 13 ∨ j = 14 ∨ j = 15 ∨ j = 16 ∨ j = 17 ∨ j = 18 ∨
+      j = 19 := by omega
+  unfold tblWords tblOver zeroed
+  cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
+    rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [upd, rodataTagOf, hl]
 
 /-- The table words the helper leaves for guest state `vm`. -/
 def tblFinal (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (vm : VmState) : Nat → BitVec 64 :=
@@ -1030,7 +1032,7 @@ theorem winTables_of_tbl {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : 
       exact congrArg _ (by omega)
     rw [e1, e2, ← rd64_eq_load64, ← rd64_eq_load64, h _ (by omega), h _ (by omega)]
     have hc : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
-    unfold tblFinal tblWords roEntry
+    unfold tblFinal tblWords tblOver roEntry
     cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
       rcases hc with rfl | rfl | rfl | rfl | rfl <;>
       simp [upd, rodataTagOf, hl, hg, ctxWord]
@@ -1044,7 +1046,7 @@ theorem winTables_of_tbl {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : 
       exact congrArg _ (by omega)
     rw [e1, e2, ← rd64_eq_load64, ← rd64_eq_load64, h _ (by omega), h _ (by omega)]
     have hc : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
-    unfold tblFinal tblWords wrEntry
+    unfold tblFinal tblWords tblOver wrEntry
     cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
       rcases hc with rfl | rfl | rfl | rfl | rfl <;>
       simp [upd, rodataTagOf, hl, hg, ctxWord]
@@ -1094,7 +1096,7 @@ theorem refreshHelper_words (prof : Profile) (a : X64Abi) (img : ByteArray)
       ⟨a.codeBase.add off, s.cpu.gpr, s.proc.mm.mem, s.cpu.vec, s.cpu.rflags.cf,
         s.cpu.rflags.zf⟩ :=
     Trk.start henv.tf henv.ac henv.shstk henv.noAlias hrip
-  refine ExecReach.trans (zero_run hwf hX hWt hz hrsi h0) ?_
+  refine ExecReach.trans (zero_run hwf hX ver cfg hWt hz hrsi h0) ?_
   rintro s1 ⟨g1, m1, cf1, zf1, k1, h1, t1⟩
   have k1' : Keep [rax, rcx, rdx] s.cpu.gpr g1 := k1.mono (by decide)
   refine ExecReach.trans (slot_run hwf hX hctx frameOffRoWinTbl (rodataTagOf ver) ctxOffRodataPtr
@@ -1140,7 +1142,8 @@ theorem refreshHelper_words (prof : Profile) (a : X64Abi) (img : ByteArray)
     ((k7' rdi (by decide)).trans hrdi) ((k7' rsi (by decide)).trans hrsi) h7) ?_
   rintro s8 ⟨g8, m8, cf8, zf8, k8, h8, t8⟩
   have k8' := k7'.trans k8
-  have hT : Tbl a (tblWords ver cfg cw) m8 := t8 _ (t7 _ (t6 _ (t5 _ (t4 _ (t3 _ (t2 _ t1))))))
+  have hT : Tbl a (tblWords ver cfg cw) m8 := fun j hj =>
+    ((t8 _ (t7 _ (t6 _ (t5 _ (t4 _ (t3 _ (t2 _ t1))))))) j hj).trans (tblWords_zeroed ver cfg cw _ j hj)
   have hsp : g8.get rsp = Addr.add a.stackSpan.base o := (k8' rsp (by decide)).trans hrsp
   have hret : rd64 m8 (Addr.add a.stackSpan.base o) = retIp := by
     refine (h8.frame.rd64 (fun i hi hw => ?_)).trans hretw
@@ -1170,7 +1173,7 @@ structure RegionCtx (a : X64Abi) (vm : VmState) (m : ZellicX86.Memory) : Prop wh
 
 theorem tblWords_congr {ver : Version} {cfg : AgaveConfig} {cw cw' : Nat → BitVec 64}
     (h : ∀ k, RegionWord k → cw k = cw' k) : tblWords ver cfg cw = tblWords ver cfg cw' := by
-  unfold tblWords
+  unfold tblWords tblOver
   rw [h 13 (by decide), h 14 (by decide), h 15 (by decide), h 16 (by decide), h 17 (by decide),
     h 18 (by decide), h 19 (by decide), h 20 (by decide), h 21 (by decide), h 25 (by decide),
     h 26 (by decide), h 27 (by decide), h 28 (by decide), h 29 (by decide), h 30 (by decide)]

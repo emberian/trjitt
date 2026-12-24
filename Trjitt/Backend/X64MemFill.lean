@@ -28,10 +28,6 @@ open Trjitt.Backend.X64SsePubkey (movupsRm setX getX getX_setX_self rd128 step_m
 
 /-! ## `movups [base + disp], xmm` -/
 
-/-- `MOVUPS [base + disp], xmm` for `xmm0..xmm7` and a base below `r8`. -/
-def movupsMr (base : X64Reg) (disp : Int32) (x : Fin 8) : List Byte :=
-  [0x0F#8, 0x11#8] ++ encodeMemRM x.val base disp
-
 section Decode
 attribute [local trjitt_x86_decode_simp] ZellicX86.Decode.sse
 

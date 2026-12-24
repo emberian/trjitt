@@ -888,7 +888,7 @@ theorem tblWords_congr (ver : Version) (cfg : AgaveConfig) {cw cw' : Nat → Bit
     (h : ∀ k, (13 ≤ k ∧ k ≤ 20) ∨ (25 ≤ k ∧ k ≤ 30) → cw k = cw' k)
     (h21 : ver.lowerRodataVaddr = false → cw 21 = cw' 21) :
     X64Adequacy.tblWords ver cfg cw = X64Adequacy.tblWords ver cfg cw' := by
-  unfold X64Adequacy.tblWords
+  unfold X64Adequacy.tblWords X64Adequacy.tblOver
   cases hl : ver.lowerRodataVaddr
   · simp only [X64Adequacy.slotEff_false, h21 hl, h 13 (by decide), h 14 (by decide),
       h 15 (by decide), h 16 (by decide), h 17 (by decide), h 18 (by decide), h 19 (by decide),
@@ -954,7 +954,10 @@ theorem refresh_lt {ver : Version} {cfg : AgaveConfig} {bRef : Trjitt.Tactics.Fr
       cfg bRef rdi X64EmitOps.frameOffRoWinTbl X64EmitOps.frameOffWrWinTbl rsi)) buf refOff) :
     refOff < buf.size := by
   have h := (hem.to_sliceAt (X64Adequacy.refreshHelper_bytes ver cfg bRef)).1.1
-  have hz : 0 < X64Adequacy.zeroInsns.flatten.length := by decide +kernel
+  have hz : 0 < (X64Adequacy.zeroInsns ver cfg).flatten.length := by
+    unfold X64Adequacy.zeroInsns
+    rw [List.flatten_append, List.length_append]
+    exact Nat.add_pos_left (by decide +kernel) _
   unfold X64Adequacy.tableInsns at h
   rw [List.length_map, List.flatten_append, List.length_append] at h
   omega

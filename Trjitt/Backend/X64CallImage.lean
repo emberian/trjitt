@@ -1,6 +1,6 @@
 import Trjitt.Backend.X64ColdOocSim
 import Trjitt.Backend.X64OpEmitArms
-import Trjitt.Backend.X64OpSimSyscall
+import Trjitt.Backend.X64MemServe
 
 /-!
 # The call and fault code of a compiled program
@@ -8,7 +8,7 @@ import Trjitt.Backend.X64OpSimSyscall
 `Emits.at_label` puts what the emitter wrote at a label of `compileX64` into the image, as the
 item lists the call theorems read. For the shared fault dispatcher and the syscall trampoline of
 every compiled program this leaves no hypothesis about the image
-(`compiled_faultShared_items`, `compiled_trampAt`).
+(`compiled_faultShared_items`, `compiled_front`).
 -/
 
 namespace Trjitt.Backend.X64OpSimCall
@@ -54,28 +54,43 @@ theorem compiled_faultShared_items (h : DriverFits ir plan) :
   · exact (fixedId_lt h (by decide)).2
   · exact (fixedId_lt h (by decide)).2
 
-/-- **The syscall trampoline of every compiled program with syscalls**, as `callSyscall_done`
-    reads it. -/
-theorem compiled_trampAt (h : DriverFits ir plan) (hsys : plan.hasSyscalls = true) :
-    TrampAt (compileX64 ir plan).code (land ir plan)
-      (land ir plan (ir.numSlots + 8).toUInt32) (x64FrameBias ir plan.cfg)
-      (ir.numSlots + 18).toUInt32 (ir.numSlots + 0).toUInt32 := by
+/-- **The memory routine and the syscall trampoline of every compiled program with syscalls**, and where its label is. -/
+theorem compiled_front (h : DriverFits ir plan) (hsys : plan.hasSyscalls = true) (hgap : plan.cfg.enableStackFrameGaps = false) :
+    ItemsAt (compileX64 ir plan).code (land ir plan) (land ir plan (ir.numSlots + 8).toUInt32)
+        (X64MemRoutine.frontItems (ir.numSlots + 10).toUInt32 (ir.numSlots + 11).toUInt32) ∧
+      TrampAt (compileX64 ir plan).code (land ir plan)
+        (land ir plan (ir.numSlots + 8).toUInt32 + 1247) (x64FrameBias ir plan.cfg)
+        (ir.numSlots + 18).toUInt32 (ir.numSlots + 0).toUInt32 := by
   rw [land_fixed h (by decide)]
-  refine trampAt_of_items (Emits.at_label h (compiled_syscallTramp h hsys) (trampoline_emits _ _)
-    fun opc t hm => ?_)
-  have hm' : t = (ir.numSlots + 18).toUInt32 ∨ t = (ir.numSlots + 0).toUInt32 := by
-    simp only [trampItems, trEntry, trSync, trCall, trHint, trConsume, trResume, trReturn, trRefresh,
-      trRefill, trNull, trAbort, List.mem_append, List.mem_cons, List.not_mem_nil, or_false,
-      false_or, reduceCtorEq, Item.rel.injEq] at hm
-    rcases hm with ⟨-, h1⟩ | ⟨-, h1⟩
-    · exact Or.inl h1
-    · exact Or.inr h1
-  rcases hm' with rfl | rfl
-  · exact (fixedId_lt h (by decide)).2
-  · exact (fixedId_lt h (by decide)).2
+  have L := compiled_syscallTramp h hsys
+  unfold emitSyscallFront at L
+  rw [hgap] at L
+  have E := (X64MemRoutine.front_emits (sStore ir (drvInp plan)).cb (drvTargets ir (drvInp plan)).winExtLoad
+    (drvTargets ir (drvInp plan)).winExtStore).trans (trampoline_emits _ (drvTargets ir (drvInp plan)))
+  have I := Emits.at_label h L E fun opc t hm => by
+    have hm' : t = (ir.numSlots + 18).toUInt32 ∨ t = (ir.numSlots + 0).toUInt32 ∨ t = (ir.numSlots + 10).toUInt32 ∨
+        t = (ir.numSlots + 11).toUInt32 := by
+      rcases List.mem_append.mp hm with hm | hm
+      · rcases X64MemRoutine.front_callees _ _ _ _ hm with h1 | h1
+        · exact .inr (.inr (.inl h1))
+        · exact .inr (.inr (.inr h1))
+      · simp only [trampItems, trEntry, trSync, trCall, trHint, trConsume, trResume, trReturn, trRefresh,
+          trRefill, trNull, trAbort, List.mem_append, List.mem_cons, List.not_mem_nil, or_false,
+          false_or, reduceCtorEq, Item.rel.injEq] at hm
+        rcases hm with ⟨-, h1⟩ | ⟨-, h1⟩
+        · exact .inl h1
+        · exact .inr (.inl h1)
+    rcases hm' with rfl | rfl | rfl | rfl
+    · exact (fixedId_lt h (by decide)).2
+    · exact (fixedId_lt h (by decide)).2
+    · exact (fixedId_lt h (by decide)).2
+    · exact (fixedId_lt h (by decide)).2
+  obtain ⟨I1, I2⟩ := itemsAt_append.mp I
+  rw [frontItems_len] at I2
+  exact ⟨I1, trampAt_of_items I2⟩
 
 #trjitt_verify_axioms Emits.at_label
 #trjitt_verify_axioms compiled_faultShared_items
-#trjitt_verify_axioms compiled_trampAt
+#trjitt_verify_axioms compiled_front
 
 end Trjitt.Backend.X64OpSimCall

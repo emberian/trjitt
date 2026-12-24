@@ -262,7 +262,7 @@ theorem refresh_fixups (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (c t : 
   unfold emitX64InitRegionTables
   dsimp only [List.foldl]
   rw [fr, fs, fs]
-  split <;> simp only [fs, f2, f9]
+  cases cfg.enableStackFrameGaps <;> simp only [Bool.false_eq_true, ↓reduceIte, fs, f2, f9]
 
 section Compiled
 

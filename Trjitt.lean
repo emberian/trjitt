@@ -501,6 +501,9 @@ import Trjitt.Backend.X64MemGuest
 import Trjitt.Backend.X64MemHandler
 import Trjitt.Backend.X64MemFront
 import Trjitt.Backend.X64MemCycle
+import Trjitt.Backend.X64MemFrontEmit
+import Trjitt.Backend.X64MemServe
+import Trjitt.Backend.X64FrontImage
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64WindowCache
 import Trjitt.Backend.X64BlockCompiled

@@ -67,7 +67,7 @@ theorem stack_len (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top) :
   have e : X64Adequacy.tblWords ver cfg (fun k => env.field64 s0.proc.mm.mem (8 * k)) 15 =
       if cfg.enableStackFrameGaps then 0 else X64Adequacy.effLenWord (env.field64 s0.proc.mm.mem 0xD0) := by
     cases hg : cfg.enableStackFrameGaps <;> cases hl : ver.lowerRodataVaddr <;>
-      simp [X64Adequacy.tblWords, X64Adequacy.upd, rodataTagOf, hg, hl]
+      simp [X64Adequacy.tblWords, X64Adequacy.tblOver, X64Adequacy.upd, rodataTagOf, hg, hl]
   rw [e]
   split
   · exact Nat.zero_le _

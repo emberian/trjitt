@@ -38,7 +38,7 @@ def witPage : ByteArray :=
       0, 0, 0, 0, adj 2 0, 0, adj 3 0x400800, 16, adj 4 0, 0,
       0, 0, 0, 0, adj 2 0, 0, adj 3 0x400800, 16, adj 4 0, 0] : List Nat).flatMap bytes8).toArray⟩
 
-def witEnv : HostEnv := ⟨0x200000, ⟨0x100000, 4096⟩, ⟨0x400000, 576⟩⟩
+def witEnv : HostEnv := ⟨0x200000, ⟨0x100000, 4096⟩, ⟨0x400000, 576⟩, false⟩
 
 def witArena : NativeArena :=
   { codeBase := 0x100000, codeBytes := 4096, ctxBase := 0x200000, spBase := 0x400000, spSize := 576,
@@ -107,6 +107,7 @@ theorem wit_mapped : GuestMapped .v3 X64Machine.zellicBaseProfile.feat witEnv wi
       rodata_nowrap := by decide +kernel
       rodata_low := by decide +kernel
       rodata_size := by decide +kernel
+      leave := by decide +kernel
       flat_ptr := fun rid => by cases rid <;> decide +kernel
       flat_len := fun rid => by cases rid <;> decide +kernel
       flat_wptr := fun rid _ => by cases rid <;> decide +kernel
@@ -175,7 +176,7 @@ theorem wit_memInv (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
   serv := ⟨wit_noExt, fun _ => ⟨0, 0⟩, wit_noExt, fun i _ hi => absurd hi (Nat.not_lt_zero i)⟩
   mapped := wit_mapped
   tables := by
-    unfold X64StoreFault.TablesHold X64Adequacy.tblWords
+    unfold X64StoreFault.TablesHold X64Adequacy.tblWords X64Adequacy.tblOver
     rw [hg]
     decide +kernel
   tramp := ⟨by decide +kernel, by decide +kernel, by decide +kernel⟩

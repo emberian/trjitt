@@ -5,6 +5,7 @@ import Trjitt.Backend.X64OocPlace
 import Trjitt.Backend.X64EntryLive
 import Trjitt.Backend.X64OpEmitArms
 import Trjitt.Backend.X64ColdMidCalls
+import Trjitt.Backend.X64FrontImage
 import Trjitt.Backend.X64ColdMidCompiled
 
 /-!
@@ -453,7 +454,7 @@ theorem syscall_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : T
     (hsc : plan.hasSyscalls = true) {H : HostCallContract ir.version arch.profile (oracleEnv a) sys}
     (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
     {hash : UInt32} {cu bmax : Nat} (hlast : cu + 1 = bmax) (hop : ir.getSlot st.vm.pc = .callSyscall hash)
-    (hkeeps : SyscallKeeps sys)
+    (hkeeps : SyscallKeeps sys) (hmem : a.answers = true → AnswersMem sys ir.cfg)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hT : s.targets = drvTargets ir (drvInp plan)) (hw : CodeBufFixupsWf s.cb)
     (ext : X64Ext (slotOut ir (hotPlan (drvInp plan)) bmax false false st.vm.pc cu s).cb (compileX64CodeBuf ir plan).1)
@@ -489,7 +490,8 @@ theorem syscall_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : T
   rw [← land_fixed h (by decide), hcfg] at hR
   have key := callSyscall_live (sys := sys) (H := H) (refund := 0) hwf hroom himg (by decide)
     (Nat.lt_of_le_of_lt (x64FrameBias_bound ir plan.cfg) (by decide)) hcu hpc hcold hop
-    (toUInt32_toNat_of_lt (by omega)).symm hkeeps hL I (compiled_trampAt h hsc) (by rw [← eO]; exact hin)
+    (toUInt32_toNat_of_lt (by omega)).symm hkeeps hir.noGaps hmem hL I
+    (compiled_frontAt h hsc (by rw [hcfg]; exact hir.noGaps) arch himg) (by rw [← eO]; exact hin)
     (show land ir plan _ < _ by rw [land_fixed h (by decide)]; exact (compiled_refresh h).inside) (epi_inside h) hR (epilogueAt_compiled h)
   refine ⟨key.1, key.2.mono fun t g hd => ?_⟩
   revert hd

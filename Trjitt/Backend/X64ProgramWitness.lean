@@ -77,7 +77,7 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
   have hA := callAbi_call (prof := arch.profile) (cfg := ir.cfg) (by rw [f2]; decide) (by rw [f2, f3]; decide) hm hsize
   have X : Setting arch (callAbi ir.cfg.maxCallDepth) ir plan fast
       (registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys) :=
-    ⟨hC.1, registerHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits⟩
+    ⟨hC.1, registerHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits, fun h => nomatch h⟩
   have h10 : (vm.getReg 10).toNat = 0x200001000 := by rw [hr10, f3]; decide
   have hsz : vm.mem.stack.data.size = 262144 := by rw [hm, canonicalStackGuestMem_stack_size, f2, f3]
   exact program_whole_run X (brokes X hC.2) (ridesAll X (brokes X hC.2)) fuel (m := ((_, pos), .of vm)) he

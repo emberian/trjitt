@@ -25,14 +25,6 @@ open Trjitt.Backend.X64Proofs
 
 /-! ## 1. The bytes `pushMovq` appends -/
 
-/-- `MOVQ xmm, r64` (`66 REX.W 0F 6E /r`): the XMM index is ModRM.reg, the GPR is r/m. -/
-def movqXmmFromGprBytes (x : Fin 16) (gpr : X64Reg) : List Byte :=
-  [0x66#8, rexByte true (x.val ≥ 8) false (gpr.val ≥ 8), 0x0F#8, 0x6E#8, modrmByte 3 x.val gpr.val]
-
-/-- `MOVQ r64, xmm` (`66 REX.W 0F 7E /r`): same operand placement, opposite direction. -/
-def movqGprFromXmmBytes (gpr : X64Reg) (x : Fin 16) : List Byte :=
-  [0x66#8, rexByte true (x.val ≥ 8) false (gpr.val ≥ 8), 0x0F#8, 0x7E#8, modrmByte 3 x.val gpr.val]
-
 private theorem movq_rex_u8 : ∀ (x g : Fin 16),
     ((0x48 : UInt8) ||| ((UInt8.ofNat x.val &&& 8) >>> 1) ||| (UInt8.ofNat g.val >>> 3)) =
       byteToU8 (rexByte true (decide (x.val ≥ 8)) false (decide (g.val ≥ 8))) := by

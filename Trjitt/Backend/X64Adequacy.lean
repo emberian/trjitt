@@ -177,6 +177,8 @@ structure X64Abi where
   /-- The `TrjittExtRegion` table and its number of entries. -/
   extPtr       : Addr := 0
   extCount     : Nat := 0
+  /-- The host leaves the memory system calls to the image: `HostEnv.answers`. -/
+  answers      : Bool := false
 
 namespace X64Abi
 
@@ -295,7 +297,8 @@ theorem Placed.arenaDisjoint {a : X64Abi} {m : GuestMem} (h : Placed a (.ofMem m
 
 /-- The 35 little-endian words of `TrjittNativeCtx` as the host fills them before the call:
     guest registers, meter, region pointers and lengths, the rodata address, the two syscall
-    words, the store views and the account table. Exit code, halt pc and fault fields are zero. -/
+    words, the store views and the account table. The word of the halt pc says whether the image may
+    answer memory system calls; exit code and fault fields are zero. -/
 def ctxWord (a : X64Abi) (vm : VmState) (k : Nat) : BitVec 64 :=
   if k < 11 then (vm.getReg k.toUInt8).toBitVec
   else if k = 11 then vm.cu.toBitVec
@@ -310,6 +313,7 @@ def ctxWord (a : X64Abi) (vm : VmState) (k : Nat) : BitVec 64 :=
   else if k = 21 then vm.mem.rodata.vaddr.toBitVec
   else if k = 22 then a.syscallTramp
   else if k = 23 then a.userData
+  else if k = 24 then (if a.answers then 0xFFFFFFFFFFFFFFFE#64 else 0)
   else if k = 25 then a.stackPtr
   else if k = 26 then BitVec.ofNat 64 (if vm.mem.stack.writable then vm.mem.stack.data.size else 0)
   else if k = 27 then a.heapPtr
@@ -319,6 +323,14 @@ def ctxWord (a : X64Abi) (vm : VmState) (k : Nat) : BitVec 64 :=
   else if k = 33 then a.extPtr
   else if k = 34 then BitVec.ofNat 64 a.extCount
   else 0
+
+theorem answers_of_word {a : X64Abi} {vm : VmState} (h : ctxWord a vm 24 = 0xFFFFFFFFFFFFFFFE#64) : a.answers = true := by
+  cases ha : a.answers with
+  | true => rfl
+  | false =>
+    have : ctxWord a vm 24 = 0 := by simp [ctxWord, ha]
+    rw [this] at h
+    exact absurd h (by decide)
 
 def ctxByte (a : X64Abi) (vm : VmState) (i : Nat) : Byte :=
   (ctxWord a vm (i / 8) >>> (8 * (i % 8))).setWidth 8

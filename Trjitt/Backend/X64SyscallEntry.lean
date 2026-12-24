@@ -1,6 +1,7 @@
 import Trjitt.Backend.X64SyscallIn
 import Trjitt.Backend.X64SyscallHost
 import Trjitt.Backend.X64CallHalt
+import Trjitt.Backend.X64ExtFastProofs
 
 /-!
 # The guest side of a syscall, and the state the callback finds
@@ -73,6 +74,28 @@ theorem oreach_of_execReach (H : HostCallContract ver arch.profile (oracleEnv a)
   obtain ⟨n, t, ht, hp⟩ := of_execReach arch h pos
   exact ⟨n, (t, g), arch.stepN_oracle_of_machine H g ht, hp, rfl⟩
 
+/-- Where a system call writes before the host is called: the native stack below the call site, the
+    scratch fields of the context and the guess table. -/
+def SysW (a : X64Abi) (q : Nat) (x : Addr) : Prop :=
+  Zone a 0 (q + 24) true x ∨ (a.ctx.toNat + 0x118 ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x918)
+
+/-- At image offset `k` on the way to the host, `s0` being the call site. -/
+structure SysAt (prof : Profile) (a : X64Abi) (img : ByteArray) (q : Nat) (s0 : State) (k : Nat) (g : Gprs) (F : List Fact)
+    (s : State) : Prop where
+  env   : HostEnv prof a img s
+  wrote : Wrote (SysW a q) s0 s
+  gpr   : s.cpu.gpr = g
+  rip   : s.cpu.rip = a.codeBase.add k
+  df    : s.cpu.rflags.df = s0.cpu.rflags.df
+  held  : Held a s.proc.mm.mem F
+
+theorem zone_sysW {q : Nat} {x : Addr} (h : Zone a q (q + 24) true x) : SysW a q x :=
+  .inl (h.imp (fun h => ⟨by omega, h.2⟩) id)
+
+theorem SysAt.of_cs {q k : Nat} {s0 s : State} {g : Gprs} {F : List Fact} (z : RunIn arch.profile a img (q + 24) s0)
+    (h : CS a q (q + 24) true s0 k g F s) : SysAt arch.profile a img q s0 k g F s :=
+  ⟨h.env z, h.wrote.mono fun _ => zone_sysW, h.gpr, h.rip, h.df, h.held⟩
+
 /-- **What the callback finds** satisfies the contract's syscall entry, at the callback. -/
 theorem sysEntry_of_in {q kR kH refund : Nat} {s0 s : State} {hash : UInt32} {T X : BitVec 64}
     {pcv : BitVec 64} {HL : HostLayout} {k : Nat} {g' : Gprs}
@@ -85,7 +108,7 @@ theorem sysEntry_of_in {q kR kH refund : Nat} {s0 s : State} {hash : UInt32} {T 
     (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
     (hT : T = load64 s0.proc.mm.mem (a.ctx.add 0xB0))
-    (hc : CS a q (q + 24) true s0 (T - a.codeBase).toNat g'
+    (hc : SysAt arch.profile a img q s0 (T - a.codeBase).toNat g'
       (callbackFacts a s0.cpu.gpr q kH kR pcv (st.vm.getReg 10).toBitVec
         (BitVec.ofNat 64 st.vm.frames.size) a.frameBase
         (s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64) T X hash) s)
@@ -93,8 +116,7 @@ theorem sysEntry_of_in {q kR kH refund : Nat} {s0 s : State} {hash : UInt32} {T 
     SyscallEntry ver arch.profile.feat (oracleEnv a) HL (syscallVm st) hash s ∧
       AtCallback (oracleEnv a) s := by
   have henv := h.env himg
-  have z : RunIn arch.profile a img (q + 24) s0 := ⟨hwf, henv, by omega⟩
-  have he := hc.env z
+  have he := hc.env
   have hst := hwf.stack_lt
   have fact : ∀ f ∈ callbackFacts a s0.cpu.gpr q kH kR pcv (st.vm.getReg 10).toBitVec
       (BitVec.ofNat 64 st.vm.frames.size) a.frameBase
@@ -159,8 +181,10 @@ theorem sysEntry_of_in {q kR kH refund : Nat} {s0 s : State} {hash : UInt32} {T 
     have n1' : ¬ (a.ctx.toNat ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x68) := n1
     have n2' : ¬ (a.ctx.toNat + 0xF8 ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x108) := n2
     have n3' : ¬ (a.stackBase.toNat ≤ x.toNat ∧ x.toNat < a.stackBase.toNat + (a.stackDepth + 8)) := n3
-    unfold Zone at hz
-    omega
+    rcases hz with hz | hz
+    · unfold Zone at hz
+      omega
+    · exact X64StoreFault.mappedBytes_not_guess hgm (envOk_of_hostEnv hwf henv) hx hz
   · rw [hc.gpr]; exact hrdi
   · rw [hc.rip, hTr, hTs]
   · rw [hc.rip, hTr]

@@ -39,6 +39,8 @@ structure SiteWf (s : Site) : Prop where
   tramp  : s.abi.syscallTramp ≠ 0 ∧ (∀ la57, Addr.canonical la57 s.abi.syscallTramp = true) ∧
     ¬ (s.abi.codeBase.toNat ≤ s.abi.syscallTramp.toNat ∧ s.abi.syscallTramp.toNat < s.abi.codeBase.toNat + s.abi.codeLen)
   noExt  : s.abi.extPtr = 0 ∧ s.abi.extCount = 0
+  /-- The image asks the host for every system call, so any handler will do. -/
+  asks   : s.abi.answers = false
 
 /-- Such a placement exists for every machine. -/
 theorem siteWf_inhabited (arch : X64Arch) : SiteWf ⟨arch, callAbi (2 ^ 31 - 1)⟩ where
@@ -56,6 +58,7 @@ theorem siteWf_inhabited (arch : X64Arch) : SiteWf ⟨arch, callAbi (2 ^ 31 - 1)
     fun la57 => show Addr.canonical la57 0x500000#64 = true by cases la57 <;> decide,
     show ¬ (2 ^ 32 ≤ 0x500000 ∧ _) by omega⟩
   noExt := ⟨rfl, rfl⟩
+  asks := rfl
 
 /-- **A host** for the image `art` of a version `ver` program compiled for `cfg`: what its callbacks do, and that the placement has room. -/
 structure Host (s : Site) (art : CompiledArtifact) (ver : Version) (cfg : AgaveConfig) (sys : SyscallHandler) where
@@ -64,6 +67,8 @@ structure Host (s : Site) (art : CompiledArtifact) (ver : Version) (cfg : AgaveC
   wf     : AbiWf s.abi
   room   : StackRoom s.abi cfg
   fits   : art.code.size ≤ s.abi.codeLen
+  /-- A host that leaves the memory system calls to the image would answer them as the built-in handler does. -/
+  mem    : s.abi.answers = true → X64OpSimCall.AnswersMem sys cfg
 
 abbrev HostedState := X64Arch.MachineState × HostSide
 
@@ -226,7 +231,8 @@ theorem host_entered {s : Site} (hs : SiteWf s) {art : CompiledArtifact} (hsz : 
     ∃ (host : Host s art ver cfg sys) (m : HostedState), Entered host vm m := by
   have hc := hs.code
   have hst := stackOk_canonical hG hD hF hS hm hr
-  refine ⟨⟨registerHost ver s.arch.profile (oracleEnv s.abi) hsys, registerHost_serves _ _ _ hsys, hs.wf, hs.room _ hL, by omega⟩,
+  refine ⟨⟨registerHost ver s.arch.profile (oracleEnv s.abi) hsys, registerHost_serves _ _ _ hsys, hs.wf, hs.room _ hL, by omega,
+    fun h => absurd (hs.asks.symm.trans h) (by decide)⟩,
     ((abiEntry s.abi art.code 0 vm, 0), .of vm), ⟨?_, rfl, hst⟩⟩
   clear hst
   generalize cfg.maxCallDepth * cfg.stackFrameSize = S at hm hS
@@ -246,7 +252,7 @@ def adequateFor {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     (C : X64ProgramSim.Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i) : AdequateFor ir plan :=
   have set : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys), TargetSyscallWf sys →
       Setting s.arch s.abi ir plan fast host.call := fun s sys host hsys =>
-    ⟨C.1, host.serves, hsys, host.wf, host.room, host.fits⟩
+    ⟨C.1, host.serves, hsys, host.wf, host.room, host.fits, host.mem⟩
   { sim := fun s _ host hsys => linkedSim (set s host hsys) (brokes (set s host hsys) C.2) (ridesAll (set s host hsys) (brokes (set s host hsys) C.2))
     units := fun _ _ _ _ _ => rfl
     nonvacuous := fun _ _ _ hs hsys hm hr hS hsz =>

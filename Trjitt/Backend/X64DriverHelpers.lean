@@ -243,21 +243,36 @@ theorem compiled_translateStore : LabelAt ir plan (ir.numSlots + 2) (sLoad ir (d
   haveI := grew_extFast_push true (sLoad ir (drvInp plan)).cb (frameOffCtx + 16)
   infer_instance
 
-/-- The syscall trampoline (`numSlots + 8`), when the program has syscalls. -/
+/-- The syscall trampoline and what stands in front of it (`numSlots + 8`), when the program has syscalls. -/
 theorem compiled_syscallTramp (hsys : plan.hasSyscalls = true) :
     LabelAt ir plan (ir.numSlots + 8) (sStore ir (drvInp plan)).cb
-      (emitX64SyscallTramp (sStore ir (drvInp plan)).cb (drvTargets ir (drvInp plan))) := by
+      (emitX64SyscallTramp (emitSyscallFront plan.cfg (sStore ir (drvInp plan)).cb (drvTargets ir (drvInp plan)))
+        (drvTargets ir (drvInp plan))) := by
   have T := t_syscall ir (drvInp plan) hf hk h.small
   have e : sSyscall ir (drvInp plan) = ((sStore ir (drvInp plan)).markTargetHere
       (drvTargets ir (drvInp plan)).syscallTramp).withCb fun b =>
-        emitX64SyscallTramp b (drvTargets ir (drvInp plan)) := by
+        emitX64SyscallTramp (emitSyscallFront plan.cfg b (drvTargets ir (drvInp plan))) (drvTargets ir (drvInp plan)) := by
     unfold sSyscall syscallPhase; exact ite_eq_left hsys
-  refine label_code h (k := 8) (f := fun b => emitX64SyscallTramp b (drvTargets ir (drvInp plan)))
+  refine label_code h (k := 8) (f := fun b => emitX64SyscallTramp (emitSyscallFront plan.cfg b (drvTargets ir (drvInp plan)))
+      (drvTargets ir (drvInp plan)))
     e rfl (by decide) (by decide) (st_store h) T (r_syscall ir _ hf hk).tab.cb ?_
-  refine inside_first h (st_store h).tab.wf (push64_fixups _ rcx) (push64_lt _ rcx) ?_
-  refine Grew.trans ?_ T.reach.tab.cb
-  rw [e, withCb_cb, markTargetHere_cb]
-  unfold emitX64SyscallTramp; dsimp only; infer_instance
+  have T' := T.reach.tab.cb
+  rw [e, withCb_cb, markTargetHere_cb] at T'
+  by_cases hg : plan.cfg.enableStackFrameGaps = true
+  · refine inside_first h (st_store h).tab.wf (push64_fixups _ rcx) (push64_lt _ rcx) (Grew.trans ?_ T')
+    unfold emitSyscallFront
+    rw [ite_eq_left hg]
+    unfold emitX64SyscallTramp; dsimp only; infer_instance
+  · refine inside_first h (st_store h).tab.wf (b₁ := emitX64List (sStore ir (drvInp plan)).cb (Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16)) rfl ?_ (Grew.trans ?_ T')
+    · rw [emitX64List_bytes, CodeBuf.pushBytes_size]
+      have : 0 < ((Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16).map byteToU8).length := by decide
+      omega
+    · unfold emitSyscallFront
+      rw [ite_eq_right hg]
+      have g : Grew (emitX64List (sStore ir (drvInp plan)).cb (Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16))
+          (X64MemRoutine.emitX64MemFront (sStore ir (drvInp plan)).cb (drvTargets ir (drvInp plan)).winExtLoad (drvTargets ir (drvInp plan)).winExtStore) :=
+        front_first _ _ _
+      infer_instance
 
 /-- The unpacking code in front of a wide cold entry. -/
 def unpackCode (b : CodeBuf) : CodeBuf :=

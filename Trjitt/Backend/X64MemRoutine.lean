@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64MemFill
+import Trjitt.Backend.X64EmitOps
 import Trjitt.SvmSyscalls
 
 /-!
@@ -18,6 +18,60 @@ of 4.1 million calls in 193 blocks, 98% of the compares are of 32 bytes, half of
 of 33 to 128 bytes, and 0.03% cost more than the base charge.
 -/
 
+/-! ## Pieces of code, and four encodings -/
+
+namespace Trjitt.Backend.X64CallKit
+
+open ZellicX86 Trjitt.Emit.X64Encoder
+
+/-- A piece of emitted code: fixed bytes, or an opcode with a `rel32` field aimed at a target. -/
+inductive Item where
+  | ins (bs : List Byte)
+  | rel (opc : List Byte) (tid : UInt32)
+
+def Item.len : Item → Nat
+  | .ins bs => bs.length
+  | .rel opc _ => opc.length + 4
+
+/-- Bytes of a run of items. -/
+def itemsLen (is : List Item) : Nat := (is.map Item.len).sum
+
+end Trjitt.Backend.X64CallKit
+
+namespace Trjitt.Backend.X64XmmProofs
+
+open ZellicX86 Trjitt.Emit.X64Encoder
+
+/-- `MOVQ xmm, r64` (`66 REX.W 0F 6E /r`): the XMM index is ModRM.reg, the GPR is r/m. -/
+def movqXmmFromGprBytes (x : Fin 16) (gpr : X64Reg) : List Byte :=
+  [0x66#8, rexByte true (x.val ≥ 8) false (gpr.val ≥ 8), 0x0F#8, 0x6E#8, modrmByte 3 x.val gpr.val]
+
+/-- `MOVQ r64, xmm` (`66 REX.W 0F 7E /r`): same operand placement, opposite direction. -/
+def movqGprFromXmmBytes (gpr : X64Reg) (x : Fin 16) : List Byte :=
+  [0x66#8, rexByte true (x.val ≥ 8) false (gpr.val ≥ 8), 0x0F#8, 0x7E#8, modrmByte 3 x.val gpr.val]
+
+end Trjitt.Backend.X64XmmProofs
+
+namespace Trjitt.Backend.X64SsePubkey
+
+open ZellicX86 Trjitt.Emit.X64Encoder
+
+/-- `MOVUPS xmm, [base + disp]` for `xmm0..xmm7` and a base below `r8`. -/
+def movupsRm (x : Fin 8) (base : X64Reg) (disp : Int32) : List Byte :=
+  [0x0F#8, 0x10#8] ++ encodeMemRM x.val base disp
+
+end Trjitt.Backend.X64SsePubkey
+
+namespace Trjitt.Backend.X64MemFill
+
+open ZellicX86 Trjitt.Emit.X64Encoder
+
+/-- `MOVUPS [base + disp], xmm` for `xmm0..xmm7` and a base below `r8`. -/
+def movupsMr (base : X64Reg) (disp : Int32) (x : Fin 8) : List Byte :=
+  [0x0F#8, 0x11#8] ++ encodeMemRM x.val base disp
+
+end Trjitt.Backend.X64MemFill
+
 namespace Trjitt.Backend.X64MemRoutine
 
 open ZellicX86 Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step Trjitt.Emit.X64Stepper
@@ -27,6 +81,7 @@ open Trjitt.Backend.X64SsePubkey (movupsRm)
 open Trjitt.Backend.X64MemFill (movupsMr)
 open Trjitt.Backend.X64XmmProofs
 open Trjitt.SvmSyscalls
+open Trjitt.Tactics.FrameSpec (CodeBuf)
 
 /-! ## Code with labels -/
 
@@ -204,5 +259,35 @@ def memCode (extLoad extStore : UInt32) : List Asm :=
 /-- The code in front of the trampoline. -/
 def memItems (extLoad extStore : UInt32) : List Item :=
   resolve (labelAt · 0 (memCode extLoad extStore)) 0 (memCode extLoad extStore)
+
+/-! ## The host's leave -/
+
+/-- The word of the context that lets the image answer: `halt_pc`. The value -2 at entry says that the
+    host's callback would answer the four calls as the built-in handler does; no halt leaves that
+    value there. -/
+def memLeave : Int32 := 0xC0
+
+/-- Without the host's leave the call goes on to the trampoline, behind `len` more bytes. -/
+def gateItems (len : Nat) : List Item := [
+  .ins (mov64rm rdx rsp 16), .ins (mov64rm rdx rdx memLeave), .ins (alu64ri32 .cmp rdx (-2)),
+  .ins (jccRel32 .ne (Int32.ofInt len))]
+
+def frontItems (extLoad extStore : UInt32) : List Item :=
+  gateItems 1225 ++ memItems extLoad extStore
+
+/-! ## Emission -/
+
+/-- The routine with its two callees named 0 and 1, resolved once. -/
+def frontCode : List Item := frontItems 0 1
+
+def aim (extLoad extStore t : UInt32) : UInt32 := if t == 0 then extLoad else extStore
+
+def emitPiece (extLoad extStore : UInt32) (b : CodeBuf) : Item → CodeBuf
+  | .ins bs => emitX64List b bs
+  | .rel opc t => (emitX64List b opc).emitRel32Fixup (aim extLoad extStore t) fixupKindRel32
+
+/-- Append `frontItems extLoad extStore`. -/
+def emitX64MemFront (b : CodeBuf) (extLoad extStore : UInt32) : CodeBuf :=
+  frontCode.foldl (emitPiece extLoad extStore) b
 
 end Trjitt.Backend.X64MemRoutine

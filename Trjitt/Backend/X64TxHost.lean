@@ -107,6 +107,7 @@ theorem GuestMapped.same {ver : Version} {feat : Features} {env : HostEnv} {L : 
       rodata_nowrap := by rw [← e.rodata]; exact h.rodata_nowrap
       rodata_low := by rw [← e.rodata]; exact h.rodata_low
       rodata_size := by rw [← e.rodata]; exact h.rodata_size
+      leave := h.leave
       flat_ptr := h.flat_ptr
       flat_len := fun rid => by rw [hd rid]; exact h.flat_len rid
       flat_wptr := h.flat_wptr
@@ -385,6 +386,7 @@ theorem written_mapped (henv : EnvOk feat env s) (hf : L.Fixed m) (hm : GuestMap
       rodata_nowrap := by rw [hw.rodata]; exact hm.rodata_nowrap
       rodata_low := by rw [hw.rodata]; exact hm.rodata_low
       rodata_size := by rw [hw.rodata]; exact hm.rodata_size
+      leave := fun e => hm.leave ((fld _ (by decide)).symm.trans e)
       flat_ptr := fun rid => (fld _ (by cases rid <;> decide)).trans (hm.flat_ptr rid)
       flat_len := fun rid => by rw [(hw.flat rid).size]; exact (fld _ (by cases rid <;> decide)).trans (hm.flat_len rid)
       flat_wptr := fun rid hr => (fld _ (by cases rid <;> decide)).trans (hm.flat_wptr rid hr)

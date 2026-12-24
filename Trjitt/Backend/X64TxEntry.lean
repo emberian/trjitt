@@ -397,6 +397,7 @@ theorem tx_mapped (prof : Profile) (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) :
       rodata_nowrap := Nat.le_trans hm.low (by decide)
       rodata_low := hm.low
       rodata_size := hm.size .rodata
+      leave := fun e => answers_of_word (vm := vm) ((w (k := 24) (by decide)).symm.trans e)
       flat_ptr := fun rid => ?_
       flat_len := fun rid => ?_
       flat_wptr := fun rid hr => ?_

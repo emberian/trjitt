@@ -347,15 +347,15 @@ theorem debit_live {kR refund : Nat} {s : State} (hwf : AbiWf a) (hroom : StackR
 /-- **`callSyscall`.** A continuing syscall ends in the joint state for the placement with the regions where
     the host put them; a halting one has returned to the C caller. -/
 theorem callSyscall_live {H : HostCallContract ver arch.profile (oracleEnv a) sys}
-    {kS refund : Nat} {s0 : State} {hash pc32 tramp refresh epi : UInt32} {bR bE : CodeBuf}
+    {kS refund : Nat} {s0 : State} {hash pc32 tramp refresh epi l s : UInt32} {bR bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hrefund : refund < 2 ^ 31) (hbias : bias < 2 ^ 31)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .callSyscall hash) (hpc32 : st.vm.pc = pc32.toNat)
-    (hkeeps : SyscallKeeps sys)
+    (hkeeps : SyscallKeeps sys) (hgap : cfg.enableStackFrameGaps = false) (hmem : a.answers = true → AnswersMem sys cfg)
     (h : Live arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
-    (htramp : TrampAt img off (off tramp) bias refresh epi)
+    (FR : FrontAt arch.profile ver (oracleEnv a) img off (off tramp) bias refresh epi l s)
     (hkR : kS + itemsLen (sysSiteItems hash pc32 refund tramp) < img.size)
     (hrf : off refresh < img.size) (hepi : off epi < img.size)
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi
@@ -373,7 +373,7 @@ theorem callSyscall_live {H : HostCallContract ver arch.profile (oracleEnv a) sy
   have hB := h.between hwf
   obtain ⟨hb0, ha0, HL, hI⟩ := h
   obtain ⟨g1, g2⟩ := callSyscall_slot (sys := sys) (H := H) hwf hroom himg hrefund hbias hcu hpc hcold hop hpc32
-    hkeeps hB (between_of_memInv hwf hI hb0 ha0).1 hI.mapped hI.serv hI.tramp hsite htramp hkR hrf hepi hemR hemE
+    hkeeps hgap hmem hB (between_of_memInv hwf hI hb0 ha0).1 hI.mapped hI.serv hI.tramp hsite FR hkR hrf hepi hemR hemE
   refine ⟨g1, g2.mono fun s g hd => ?_⟩
   unfold SyscallDone at hd
   cases hs : sys hash (syscallVm st) with

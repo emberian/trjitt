@@ -439,11 +439,12 @@ structure Setting (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : Mach
   abi    : AbiWf a
   room   : StackRoom a ir.cfg
   img    : (compileX64 ir plan).code.size ≤ a.codeLen
+  mem    : a.answers = true → AnswersMem sys ir.cfg
 
 /-- The same program in the placement a syscall left. -/
 theorem Setting.moved (X : Setting arch a ir plan fast H) (L : HostLayout) (h : AbiWf (movedAbi a L)) :
     Setting arch (movedAbi a L) ir plan fast (H := H) :=
-  ⟨X.cov, X.serves, X.sysWf, h, X.room, X.img⟩
+  ⟨X.cov, X.serves, X.sysWf, h, X.room, X.img, X.mem⟩
 
 theorem Setting.heads (X : Setting arch a ir plan fast H) : HeadsWf ir := X.cov.wf.heads X.cov.entry
 
@@ -1390,7 +1391,7 @@ theorem transfer_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {
       rw [jumpId, ite_eq_left htn]; exact r2
   | callSyscall hash =>
     have hsc := X.syscalls hlt hop'
-    obtain ⟨g1, g2⟩ := syscall_run (H := H) h X.cfg_eq X.cov.wf hsc X.abi X.room X.img hlast hop' (X.sysWf.keeps)
+    obtain ⟨g1, g2⟩ := syscall_run (H := H) h X.cfg_eq X.cov.wf hsc X.abi X.room X.img hlast hop' (X.sysWf.keeps) X.mem
       hcu hlt hcold hT hwb hext (by rw [he]; exact R.inside h X.starts) hL
     obtain ⟨k, mt, r1, r2⟩ := g2 m.1.2
     have em : ((m.1.1, m.1.2), HostSide.of st.vm) = m := by rw [← G.side]
@@ -1615,7 +1616,7 @@ theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan) 
     {m : X64Arch.MachineState × HostSide} (G : Guest ir plan fast sys vm0 vmE st m.2) (hc : st.coldMidBlock = true)
     (hA : AtMid arch a ir plan vmE st m.1.1) : Moves arch a ir plan fast H vm0 st m := by
   have h := X.cov.fits
-  obtain ⟨k, mt, r1, r2⟩ := mid_step_run h hcr X.cfg_eq X.cov.wf (X.cov.mid hcr) X.starts (X.stepper hcr) X.abi X.room X.img (fun _ => X.sysWf.keeps)
+  obtain ⟨k, mt, r1, r2⟩ := mid_step_run h hcr X.cfg_eq X.cov.wf (X.cov.mid hcr) X.starts (X.stepper hcr) X.abi X.room X.img (fun _ => X.sysWf.keeps) X.mem
     (G.back hcr) hc hA m.1.2
   rw [show ((m.1.1, m.1.2), HostSide.of st.vm) = m by rw [← G.side]] at r1
   have hne := mid_rsp X.abi hA

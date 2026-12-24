@@ -29,7 +29,7 @@ theorem entry_words (ver : Version) (cfg : AgaveConfig) (a : X64Abi) (vm : VmSta
     (roEntry a ver cfg vm tag = (tblFinal a ver cfg vm (2 * tag), tblFinal a ver cfg vm (2 * tag + 1))) ∧
     (wrEntry a cfg vm tag = (tblFinal a ver cfg vm (10 + 2 * tag), tblFinal a ver cfg vm (10 + 2 * tag + 1))) := by
   have hc : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
-  unfold tblFinal tblWords roEntry wrEntry
+  unfold tblFinal tblWords tblOver roEntry wrEntry
   constructor <;> cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
     rcases hc with rfl | rfl | rfl | rfl | rfl <;> simp [upd, rodataTagOf, hl, hg, ctxWord]
 

@@ -29,7 +29,7 @@ open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 /-! ## The host contract's view of an activation -/
 
 /-- The execution environment of the host contract for placement `a`. -/
-def oracleEnv (a : X64Abi) : X64HostOracle.HostEnv := ⟨a.ctx, a.codeSpan, a.stackSpan⟩
+def oracleEnv (a : X64Abi) : X64HostOracle.HostEnv := ⟨a.ctx, a.codeSpan, a.stackSpan, a.answers⟩
 
 /-- The placement after a host call that may have moved guest regions: the same image, context,
     host stack and C caller, with the region pointers of the layout `L`. -/

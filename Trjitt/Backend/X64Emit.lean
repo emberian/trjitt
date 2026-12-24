@@ -10,6 +10,7 @@ import Trjitt.Backend.MachPlan
 import Trjitt.Backend.HostSim
 import Trjitt.Backend.X64IsaLemmas
 import Trjitt.Backend.X64CodeBuf
+import Trjitt.Backend.X64MemRoutine
 import Trjitt.Backend.X64EmitOps
 import Trjitt.Backend.ColdOp
 import Trjitt.Backend.X64Replay
@@ -495,6 +496,15 @@ def emitX64OocPureShared (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   let b := emitJmpFixup b targets.epilogueCommon
   let delta : Int := (landOff : Int) - ((leOff + 2 : Nat) : Int)
   b.withBytes fun bytes => bytes.set! (leOff + 1) (Int8.ofInt delta).toUInt8
+
+/-- Whether the image can answer memory system calls itself: its lookup takes the stack as one
+    piece. -/
+def answersMem (cfg : AgaveConfig) (hasSyscalls : Bool) : Bool := hasSyscalls && !cfg.enableStackFrameGaps
+
+/-- In front of the trampoline: the memory system calls that need no host. -/
+def emitSyscallFront (cfg : AgaveConfig) (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
+  if cfg.enableStackFrameGaps then b
+  else X64MemRoutine.emitX64MemFront b targets.winExtLoad targets.winExtStore
 
 /-- Emit shared register-aware SysV C `syscall_trampoline` stub (`tgtSyscallTramp`):
     - Entry (via `CALL rel32`): `eax = syscall_hash`, `ecx = call_pc`.
@@ -2132,6 +2142,9 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     faultStubs   := #[]
     exitStubs    := #[]
     coldDeopts   := #[]
+    -- The routine in front of the trampoline calls both resolvers.
+    hasWinExtLoad  := answersMem plan.cfg plan.hasSyscalls
+    hasWinExtStore := answersMem plan.cfg plan.hasSyscalls
   }
   -- 1. Function prologue (falls straight into block 0 if block 0 starts at `entryPc`!).
   let entryTgt := resolveJumpTarget targets plan.entryPc.toNat
@@ -2316,7 +2329,7 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
   let st :=
     if plan.hasSyscalls then
       let s1 := st.markTargetHere targets.syscallTramp
-      s1.withCb fun b => emitX64SyscallTramp b targets
+      s1.withCb fun b => emitX64SyscallTramp (emitSyscallFront plan.cfg b targets) targets
     else st
   let st :=
     if st.hasWinExtLoad then

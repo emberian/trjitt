@@ -1,4 +1,5 @@
 import Trjitt.Backend.X64ColdMidDispatch
+import Trjitt.Backend.X64MemServe
 
 /-!
 # The call words in the middle of a block
@@ -438,9 +439,10 @@ theorem sys_word (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
 /-- **A syscall out of the middle of a block**: the handler's answer in the C caller, or at label 21 with the slot behind the call,
     in the placement the host left guest memory in. -/
 theorem sys_out (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc < 2 ^ 32)
-    (hkeeps : SyscallKeeps sys) {tramp refresh : UInt32} {hash : UInt32} {k : Nat}
+    (hkeeps : SyscallKeeps sys) (hgap : cfg.enableStackFrameGaps = false) (hmem : a.answers = true → AnswersMem sys cfg)
+    (hcu : ¬ st.vm.cu ≤ 0) {tramp refresh l s' : UInt32} {hash : UInt32} {k : Nat}
     (h : AtSys arch ver cfg a img off n tramp vmE bias ret thunk st hash k s) (h21 : off (lid n 21) < img.size)
-    (htramp : TrampAt img off (off tramp) bias refresh epi) (hrf : off refresh < img.size) (hepi : off epi < img.size) {bR bE : CodeBuf}
+    (FR : FrontAt arch.profile ver (oracleEnv a) img off (off tramp) bias refresh epi l s') (hrf : off refresh < img.size) (hepi : off epi < img.size) {bR bE : CodeBuf}
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi frameOffRoWinTbl frameOffWrWinTbl rsi)) img (off refresh))
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
     arch.OReachSide H s (.of st.vm) (fun t g => match sys hash (syscallVm st) with
@@ -457,12 +459,12 @@ theorem sys_out (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a
     rw [List.length_map] at this
     have h0 : 0 < (mov64rm rdx rsp frameOffWin0Spill).length := by decide
     omega
-  have cyc := syscall_cycle (sys := sys) (H := H) (kS := k) (kR := k + 5) (refund := 0) (hash := hash) (pc32 := st.vm.pc.toUInt32) (tramp := tramp) hwf hroom himg
-    (by decide) hbias (toUInt32_toNat_of_lt hpc).symm hkeeps hB (between_of_memInv hwf hI hb0 ha0).1 hI.mapped hI.serv hI.tramp
-    (fun {q T X} z hsp hH hne hcan hX => ⟨_, rfl, rfl, by
-      have r := sysCall_run (tramp := tramp) z rfl (CS.start (lo := q) (c := true) z hB.rip hH) hax hcx hsp c1 htramp hne hcan hX
-      rw [e0, BitVec.add_zero]
-      exact r⟩) htramp hkR hrf hepi hemR hemE
+  have cyc := syscall_from (sys := sys) (H := H) (kS := k) (k3 := k) (refund := 0) (hash := hash) (pc32 := st.vm.pc.toUInt32) (tramp := tramp) hwf hroom himg
+    (by decide) hbias (toUInt32_toNat_of_lt hpc).symm hkeeps hgap hmem hcu hB (between_of_memInv hwf hI hb0 ha0).1 hI.mapped hI.serv hI.tramp
+    (fun {q FF} z hH => by
+      have r := CS.start (lo := q) (c := true) z hB.rip hH
+      refine ExecReach.refl (r.cast rfl ?_ fun _ hf => hf)
+      rw [e0, BitVec.add_zero, ← hax, ← hcx]) c1 FR hkR hrf hepi hemR hemE
   refine X64Arch.OReachSide.trans cyc fun t g hd => ?_
   unfold SyscallDone at hd
   cases hs : sys hash (syscallVm st) with

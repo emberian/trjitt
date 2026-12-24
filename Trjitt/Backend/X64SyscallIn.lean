@@ -173,22 +173,21 @@ theorem setWidth_64_32 (x : BitVec 32) : (x.setWidth 64).setWidth 32 = x := by
   have := x.isLt
   omega
 
-/-- **From the `call` of the trampoline to the first instruction of the callback.** The syscall's hash is in `eax`, its pc in `rcx`. -/
-theorem sysCall_run {q k3 bias : Nat} {c' : Bool} {s0 s3 : State} {g : Gprs} {hash tramp refresh epi : UInt32}
-    {pcv r10v depth entry T X : BitVec 64} (z : RunIn prof a img (q + 24) s0) (hc' : c' = true)
-    (h3 : CS a q (q + 24) c' s0 k3 g (callerHeader (q + 24) a.ctx depth r10v entry ++
-      [.w64 (.ctx 0xB0) T, .w64 (.ctx 0x108) X]) s3)
-    (hrax : g.rax = hash.toBitVec.setWidth 64) (hrcx : g.rcx = pcv) (hsp' : g.rsp = a.stackBase.add (q + 24))
-    (c4 : CodeBuf.SliceAt img k3 ((callRel32 (rel32Disp (k3 + 5) (off tramp))).map byteToU8))
-    (htr : TrampAt img off (off tramp) bias refresh epi)
+/-- **From the trampoline's first instruction to the callback's.** The syscall's hash is in `eax`, its pc in `rcx`, and the return address
+    of the call site on the stack. -/
+theorem tramp_run {q K kR bias : Nat} {s0 s4 : State} {g : Gprs} {hash refresh epi : UInt32}
+    {pcv r10v depth entry T X : BitVec 64} (z : RunIn prof a img (q + 24) s0)
+    (h4 : CS a q (q + 24) true s0 K g (.w64 (.stk (q + 16)) (a.codeBase.add kR) :: callerHeader (q + 24) a.ctx depth r10v entry ++
+      [.w64 (.ctx 0xB0) T, .w64 (.ctx 0x108) X]) s4)
+    (hrax : g.rax = hash.toBitVec.setWidth 64) (hrcx : g.rcx = pcv) (hsp' : g.rsp = a.stackBase.add (q + 16))
+    (htr : TrampAt img off K bias refresh epi)
     (hT : ¬ T = 0#64) (hTc : Addr.canonical prof.feat.la57 T = true) (hX : X ≠ BitVec.allOnes 64) :
-    ExecReach prof s3 (CS a q (q + 24) true s0 (T - a.codeBase).toNat
+    ExecReach prof s4 (CS a q (q + 24) true s0 (T - a.codeBase).toNat
       { g with rax := T, rdx := a.ctx, rdi := a.ctx, rsp := a.stackBase.add q }
-      (callbackFacts a g q (oHint (off tramp)) (k3 + 5) pcv r10v depth entry g.r15 T X hash)) := by
-  subst hc'
+      (callbackFacts a g q (oHint K) kR pcv r10v depth entry g.r15 T X hash)) := by
   have hbnd := htr.bound
-  unfold callerHeader at h3
-  simp only [List.cons_append, List.nil_append] at h3
+  unfold callerHeader at h4
+  simp only [List.cons_append, List.nil_append] at h4
   have hen := htr.entry
   have hsy := htr.sync
   have hca := htr.call
@@ -199,20 +198,18 @@ theorem sysCall_run {q k3 bias : Nat} {c' : Bool} {s0 s3 : State} {g : Gprs} {ha
   obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18, -⟩ := hsy
   simp only [trCall, ItemsAt] at hca
   obtain ⟨d1, d2, -⟩ := hca
-  have hord : oSync (off tramp) < img.size := by
+  have hord : oSync K < img.size := by
     have := b1.1
     rw [List.length_map] at this
     have hp : 0 < (mov32mr rdx 0x64 rax).length := by decide
     omega
-  krun h3.call z (off tramp) (q + 16) hsp' (by omega) (by omega) (by kclear) (by
-    refine Nat.lt_of_le_of_lt ?_ hord; unfold oSync; omega) c4 => s4 h4
-  krun h4.push z rcx (q + 8) rfl (by omega) (by omega) (by kclear) a1 => s5 h5
+  krun h4.push z rcx (q + 8) hsp' (by omega) (by omega) (by kclear) a1 => s5 h5
   krun h5.load z rdx rsp 24 (.stk (q + 24 + 8)) a.ctx (by kmem) (eas 24) a2 => s6 h6
   have hj2 : (jccRel8 .ne (Int8.ofInt ((20 : Nat) : Int))).length = 2 := rfl
   have hp8 : KY.probeBytes.length = 8 := rfl
   have hl20 : leafBytes.length = 20 := rfl
-  have es : off tramp + (Trjitt.Emit.X64Encoder.push64 rcx).length + (mov64rm rdx rsp 24).length + 8 +
-      2 + 20 = oSync (off tramp) := by
+  have es : K + (Trjitt.Emit.X64Encoder.push64 rcx).length + (mov64rm rdx rsp 24).length + 8 +
+      2 + 20 = oSync K := by
     unfold oSync trEntry
     simp only [itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, hj2, hp8,
       hl20]
@@ -254,66 +251,51 @@ theorem sysCall_run {q k3 bias : Nat} {c' : Bool} {s0 s3 : State} {g : Gprs} {ha
     ⟨rfl, Or.inl (by decide)⟩ (by kclear) (ea_ctxt rfl (by decide +kernel)) b16 => s26 h26
   krun h26.load z rax rdx 0xB0 (.ctx 0xB0) T (by kmem) (ea_ctxt rfl (by decide +kernel)) b17 => s27 h27
 
-  have ej : oSync (off tramp) + (itemsLen trSync - (test64rr rax rax).length) +
-      (test64rr rax rax).length = jNull (off tramp) := by
+  have ej : oSync K + (itemsLen trSync - (test64rr rax rax).length) +
+      (test64rr rax rax).length = jNull K := by
     have hl : (test64rr rax rax).length ≤ itemsLen trSync := by unfold trSync; klen
     unfold jNull; omega
   replace h27 := h27.cast
-    (k' := oSync (off tramp) + (itemsLen trSync - (test64rr rax rax).length))
+    (k' := oSync K + (itemsLen trSync - (test64rr rax rax).length))
     (by unfold trSync; klen) rfl (fun _ hf => hf)
-  have b18' : CodeBuf.SliceAt img (oSync (off tramp) + (itemsLen trSync - (test64rr rax rax).length))
+  have b18' : CodeBuf.SliceAt img (oSync K + (itemsLen trSync - (test64rr rax rax).length))
       ((test64rr rax rax).map byteToU8) := by
     refine Eq.mp (congrArg (fun o => CodeBuf.SliceAt img o ((test64rr rax rax).map byteToU8)) ?_) b18
     unfold trSync; klen
   rw [← ej] at hnu
-  kruns ExecReach.of_steps (h27.testJe_f z rax (oNull (off tramp) bias refresh)
+  kruns ExecReach.of_steps (h27.testJe_f z rax (oNull K bias refresh)
     (Nat.lt_of_le_of_lt (by unfold oAbort; omega) hbnd) b18' hnu hT) => sJ hJ
   rw [ej] at hJ
   krun hJ.mov64rr z rdi rdx d1 => sK hK
   krun hK.callOut z rax q hTc rfl (by omega) (by omega) (by kclear) d2 => sL hL
   rw [hrax, setWidth_64_32, hrcx] at hL
   refine ExecReach.refl (hL.cast rfl (by rw [hrcx]) ?_)
-  have k2 : oHint (off tramp) = oCall (off tramp) + (mov64rr rdi rdx).length +
+  have k2 : oHint K = oCall K + (mov64rr rdi rdx).length +
       (Trjitt.Emit.X64Encoder.callReg rax).length := by unfold oHint trCall; klen
   rw [k2]
   intro f hf
   simp only [callbackFacts, List.mem_cons, List.not_mem_nil, or_false] at hf
   rcases hf with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> kmem
 
-/-- **From a syscall site to the first instruction of the callback.** -/
-theorem sysIn_run {q kS bias refund : Nat} {s0 : State} {hash pc32 tramp refresh epi : UInt32}
-    {r10v depth entry T X : BitVec 64}
-    (z : RunIn prof a img (q + 24) s0) (hrip : s0.cpu.rip = a.codeBase.add kS)
-    (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24))
-    (hH : Held a s0.proc.mm.mem (callerHeader (q + 24) a.ctx depth r10v entry ++
-      [.w64 (.ctx 0xB0) T, .w64 (.ctx 0x108) X]))
-    (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
-    (htr : TrampAt img off (off tramp) bias refresh epi)
-    (hT : ¬ T = 0#64) (hTc : Addr.canonical prof.feat.la57 T = true) (hX : X ≠ BitVec.allOnes 64) :
-    ExecReach prof s0 (CS a q (q + 24) true s0 (T - a.codeBase).toNat
-      { s0.cpu.gpr with
-        rax := T, rcx := pc32.toBitVec.setWidth 64, rdx := a.ctx, rdi := a.ctx
-        r15 := s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64
-        rsp := a.stackBase.add q }
-      (callbackFacts a s0.cpu.gpr q (oHint (off tramp))
-        (kS + itemsLen (sysSiteItems hash pc32 refund tramp)) (pc32.toBitVec.setWidth 64) r10v depth
-        entry (s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64) T X hash)) := by
-  have hsp' : s0.cpu.gpr.rsp = a.stackBase.add (q + 24) := hsp
-  have h0 := CS.start (lo := q) (c := true) z hrip hH
-  obtain ⟨c1, c2⟩ := itemsAt_append.mp hsite
-  obtain ⟨c2, c3, c4, -⟩ := c2
-  kruns h0.optAdd z _ x64Cu _ (optRefund_zero refund) c1 => s1 h1
-  krun h1.mov32ri z rax hash c2 => s2 h2
-  krun h2.mov32ri z rcx pc32 c3 => s3 h3
-  have e5 : kS + itemsLen (sysSiteItems hash pc32 refund tramp) =
-      kS + itemsLen (optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund))) + (mov32ri rax hash).length +
-        (mov32ri rcx pc32).length + 5 := by unfold sysSiteItems; klen
-  rw [e5]
-  exact sysCall_run z rfl h3 rfl rfl hsp' c4 htr hT hTc hX
+/-- **From the `call` of the trampoline to the first instruction of the callback.** The syscall's hash is in `eax`, its pc in `rcx`. -/
+theorem sysCall_arrive {q k3 K : Nat} {s0 s3 : State} {g : Gprs} {tramp : UInt32}
+    {r10v depth entry : BitVec 64} {F : List Fact} (z : RunIn prof a img (q + 24) s0)
+    (h3 : CS a q (q + 24) true s0 k3 g (callerHeader (q + 24) a.ctx depth r10v entry ++ F) s3) (hF : Clear 8 (.stk (q + 16)) F)
+    (hsp' : g.rsp = a.stackBase.add (q + 24)) (hK : off tramp = K) (hKl : K < img.size)
+    (c4 : CodeBuf.SliceAt img k3 ((callRel32 (rel32Disp (k3 + 5) (off tramp))).map byteToU8)) :
+    ExecReach prof s3 (CS a q (q + 24) true s0 K { g with rsp := a.stackBase.add (q + 16) }
+      (.w64 (.stk (q + 16)) (a.codeBase.add (k3 + 5)) :: (callerHeader (q + 24) a.ctx depth r10v entry ++ F))) := by
+  subst hK
+  refine ExecReach.of_steps ((h3.call z (off tramp) (q + 16) hsp' (by omega) (by omega) (fun f hf => ?_) hKl c4).mono fun _ h => h.cast rfl ?_ fun _ hf => hf)
+  · have hC : Clear 8 (.stk (q + 16)) (callerHeader (q + 24) a.ctx depth r10v entry) := by unfold callerHeader; kclear
+    rcases List.mem_append.mp hf with hf | hf
+    · exact hC f hf
+    · exact hF f hf
+  · rfl
 
 end
 
-#trjitt_verify_axioms sysCall_run
-#trjitt_verify_axioms sysIn_run
+#trjitt_verify_axioms tramp_run
+#trjitt_verify_axioms sysCall_arrive
 
 end Trjitt.Backend.X64OpSimCall

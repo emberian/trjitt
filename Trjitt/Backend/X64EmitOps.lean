@@ -1413,24 +1413,29 @@ def emitX64InitRegionSlot (b : CodeBuf) (tblOff : Int32) (tag : Nat)
   let b := emitMov64mr b tblBase slotOff rax
   emitMov64mr b tblBase (slotOff + 8) rdx
 
-/-- Emit Zen 5 code zeroing and populating BOTH 5-entry `(adj_base, eff_len)` tables
+/-- Emit Zen 5 code populating BOTH 5-entry `(adj_base, eff_len)` tables
     `roTbl` (`[tblBase + roTblOff .. +80)`) and `wrTbl` (`[tblBase + wrTblOff .. +80)`).
     Uses `rodataTagOf ver` (`0` on `v3`, `1` on `v0/v1/v2`), skips `rodata_vaddr` check on `v3`
     (matching `trjitt_host.h` & ARM64), and leaves `wrTbl[roTag].eff_len = 0` (and `stack.eff_len = 0`
-    when `cfg.enableStackFrameGaps = true`). Clobbers only `rax`, `rcx`, `rdx`, and `RFLAGS`. -/
+    when `cfg.enableStackFrameGaps = true`). Zeroes only the entries no region fills. Clobbers only `rax`, `rcx`, `rdx`, and `RFLAGS`. -/
 def emitX64InitRegionTables (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
     (ctxBase : X64Reg) (roTblOff wrTblOff : Int32) (tblBase : X64Reg := rsp) : CodeBuf :=
-  -- Zero all 10 `(adj_base, eff_len)` entries (`20 × 8 B = 160 B`)
-  let b := emitAlu32rr b .xor rax rax
-  let b := [0, 1, 2, 3, 4].foldl (fun acc tag =>
-    let offRo : Int32 := roTblOff + Int32.ofInt (tag * 16)
-    let offWr : Int32 := wrTblOff + Int32.ofInt (tag * 16)
-    let acc := emitMov64mr acc tblBase offRo rax
-    let acc := emitMov64mr acc tblBase (offRo + 8) rax
-    let acc := emitMov64mr acc tblBase offWr rax
-    emitMov64mr acc tblBase (offWr + 8) rax) b
-  -- Populate `roTbl`: `rodata` at `rodataTagOf ver`, `stack` (if flat) at 2, `heap` at 3, `input` at 4
   let roTag := rodataTagOf ver
+  -- Zero the entries nothing below fills: the low tag without rodata, both low tags of `wrTbl`, a gapped stack.
+  let b := emitAlu32rr b .xor rax rax
+  let b := emitMov64mr b tblBase (roTblOff + Int32.ofInt ((1 - roTag : Nat) * 16)) rax
+  let b := emitMov64mr b tblBase (roTblOff + Int32.ofInt ((1 - roTag : Nat) * 16) + 8) rax
+  let b := emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((0 : Nat) * 16)) rax
+  let b := emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((0 : Nat) * 16) + 8) rax
+  let b := emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((1 : Nat) * 16)) rax
+  let b := emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((1 : Nat) * 16) + 8) rax
+  let b := if cfg.enableStackFrameGaps then
+      let b := emitMov64mr b tblBase (roTblOff + Int32.ofInt ((2 : Nat) * 16)) rax
+      let b := emitMov64mr b tblBase (roTblOff + Int32.ofInt ((2 : Nat) * 16) + 8) rax
+      let b := emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((2 : Nat) * 16)) rax
+      emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((2 : Nat) * 16) + 8) rax
+    else b
+  -- Populate `roTbl`: `rodata` at `rodataTagOf ver`, `stack` (if flat) at 2, `heap` at 3, `input` at 4
   let b := emitX64InitRegionSlot b roTblOff roTag ctxBase ctxOffRodataPtr ctxOffRodataLen
     (checkRoVaddr := !ver.lowerRodataVaddr) (tblBase := tblBase)
   let b := if cfg.enableStackFrameGaps then b

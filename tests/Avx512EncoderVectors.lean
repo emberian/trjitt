@@ -206,9 +206,9 @@ def gathers (o : Out) : Out := Id.run do
   for m in vsibMems do
     for (r, k) in [(1, 1), (17, 7), (30, 2)] do
       if some r ≠ m.index then
-        o := emit o s!"vpgatherqq zmm{r} \{k{k}}, qword ptr {memTxt m true}"
+        o := emit o s!"vpgatherqq zmm{r} \{k{k}}, {memTxt m true}"
           fun b => evexVsib Op.vpgatherqq b r m k
-        o := emit o s!"vpscatterqq qword ptr {memTxt m true} \{k{k}}, zmm{r}"
+        o := emit o s!"vpscatterqq {memTxt m true} \{k{k}}, zmm{r}"
           fun b => evexVsib Op.vpscatterqq b r m k
   return o
 

@@ -62,9 +62,9 @@ static int read_cert(const char *path, Cert *c) {
     memcpy(w, b + o, (size_t)n_words * 8U);
     c->path = path;
     c->result = w[3];
-    c->n = (uint32_t)w[7];      /* after version, limit, heap, result and the 17 bytes of the rent sysvar */
+    c->n = (uint32_t)w[14];     /* behind the rent sysvar; the accounts start behind the seven counts (sim/pool_fission_cert.c) */
     if (c->n > MAX_AC) return -1;
-    for (uint32_t a = 0U; a < c->n; a++) memcpy(c->keys[a], &w[14U + 12U * a + 4U], 32U);
+    for (uint32_t a = 0U; a < c->n; a++) memcpy(c->keys[a], &w[21U + 12U * a + 4U], 32U);
     const int rc = trjitt_certify_account_roles(ps, (uint32_t)n, w, n_words, c->role, c->n);
     for (uint64_t i = 0ULL; i < n; i++) trjitt_certify_program_free(ps[i]);
     free(w);

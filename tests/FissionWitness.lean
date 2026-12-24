@@ -4,7 +4,7 @@ import Trjitt.Decompile.FissionMerge
 
 /-! The recordings that `FissionTapeWitness.lean` and `FissionTreeWitness.lean` start from are certified, and broken
     ones are not. Run with
-    lake env lean --load-dynlib=.lake/build/lib/libleansvm_jit.so --run tests/FissionWitness.lean -/
+    tests/run_lean.sh tests/FissionWitness.lean -/
 
 open Trjitt.Decompile.FissionCert Trjitt.Decompile.FissionCert.Witness Trjitt.Decompile.FissionCert.Record
 

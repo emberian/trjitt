@@ -3,7 +3,7 @@ import Trjitt.ElfReloc
 
 /-! Compare lazy verification with the full frontend at register, immediate,
     and branch boundaries for every opcode. Run with
-    lake env lean --load-dynlib=.lake/build/lib/libleansvm_jit.so --run tests/LazyFrontend.lean [corpus/mainnet/*.so] -/
+    tests/run_lean.sh tests/LazyFrontend.lean [corpus/mainnet/*.so] -/
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend
 

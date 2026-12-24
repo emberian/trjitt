@@ -1,7 +1,7 @@
 import Trjitt.Backend.X64Emit
 import Trjitt.Backend.X64Machine
 
-/-! Run with lake env lean --load-dynlib=.lake/build/lib/libleansvm_jit.so --run tests/X64Xmm.lean [movq.bin].
+/-! Run with tests/run_lean.sh tests/X64Xmm.lean [movq.bin].
     The optional output is xmm-major, then GPR, then both directions. -/
 
 open Trjitt.Backend Trjitt.Ir Trjitt.Sbpf Trjitt.Emit.X64Encoder

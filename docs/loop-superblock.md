@@ -100,7 +100,7 @@ transports the window invariant under the per-operation register and memory
 layout frame conditions. These are composition lemmas. Instantiating every
 host step with a proof about the finalized bytes remains a separate obligation.
 
-Run `lake env lean --load-dynlib=.lake/build/lib/libleansvm_jit.{so,dylib} --run tests/LoopSuperblock.lean`
+Run `tests/run_lean.sh tests/LoopSuperblock.lean`
 for the shape and threshold checks (or compile `tests/LoopSuperblock.lean`
 with `leanc` against `libleansvm_jit` to scan full ELF corpora). Passing ELF
 paths prints planned window guards, four-copy superblock groups, checked loop

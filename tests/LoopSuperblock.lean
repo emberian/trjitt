@@ -1,6 +1,6 @@
 import Trjitt.CAbiExports
 
-/-! Run with lake env lean --run tests/LoopSuperblock.lean.
+/-! Run with tests/run_lean.sh tests/LoopSuperblock.lean.
     Inspect the same optimized plans and pass-one bytes used by the native
     tests, so an always-scalar emitter cannot satisfy the boundary tests. -/
 

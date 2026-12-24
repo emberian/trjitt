@@ -35,5 +35,5 @@ The full preset passed 18 mainnet scenarios and 2,012 differential programs. The
 lake build trjitt libleansvm_jit
 .lake/build/bin/trjitt bench-mainnet corpus/mainnet --full --breakdown --stages --exec
 .lake/build/bin/trjitt fuzz 2000
-lake env lean -M 8000 --load-dynlib=.lake/build/lib/libleansvm_jit.so --run tests/PairSelection.lean
+LEAN_FLAGS='-M 8000' tests/run_lean.sh tests/PairSelection.lean
 ```

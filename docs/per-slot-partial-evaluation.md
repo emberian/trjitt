@@ -361,8 +361,38 @@ Reading it.
 - The zero rows are certified and correct, but the residual is the whole program.
 - 303 of the 325 envelopes hold a single recorded call. Parity between calls that differ in amounts
   rests on 22 envelopes with 102 calls.
+- **An envelope here is for one wallet.** Its key holds the address of every account, the trader's included,
+  so a second trader on the same pool needs an envelope and a residual of their own. In this slot 405 calls
+  fell into 325 envelopes, 1.25 calls each. Every speed and share on this page is for the same wallet doing the
+  same trade again, unless it says otherwise. What is left for any trader is next.
+
+### What does not depend on who trades
+
+`mkenv.py --any-user` also marks what belongs to the signers: their addresses, those of their token accounts,
+of accounts that name them and of accounts the call creates, wherever these stand in the input, and what those
+accounts hold. That is 3 to 7 addresses of a swap. The pool, its vaults, mints, configuration and the slot's
+sysvars stay frozen. One recorded call of each program was followed step by step under both masks. "Frozen" is the
+share of its executed instructions, without those of inner calls, that work on frozen values alone:
+
+| Call | Instructions | Frozen, one wallet | Frozen, any wallet | Address derivations frozen | First per-call operation at |
+|---|---:|---:|---:|---:|---:|
+| Pump `buy_exact_quote_in_v3` | 29,201 | 83% | 82% | 13 → 10 of 13 | 10,152 → 10,152 |
+| Pump AMM swap | 40,313 | 84% | 83% | 9 → 8 of 10 | 6,788 → 6,788 |
+| Meteora DLMM `swap2` | 35,157 | 83% | 77% | none made | 5,547 → 5,547 |
+| Meteora DAMM v2 swap | 10,865 | 80% | 80% | none made | 1,223 → 1,200 |
+| Raydium CPMM `swap_base_input` | 16,949 | 93% | 81% | 1 → 1 of 1 | 10,386 → 6,611 |
+| Raydium CLMM swap | 37,604 | 72% | 66% | 3 → 3 of 3 | 3,697 → 3,697 |
+| Associated token account, creation | 7,088 | 88% | 86% | 1 → 0 of 1 | 1,566 → 1,450 |
+
+So most of a swap is about the pool and not about the trader. Two limits go with that. The pool's own balances are
+frozen too, and each swap changes them, so these are shares for a pool between two of its transactions. And a
+frozen instruction is not one that a residual leaves out: it can only start behind the common prefix, whose end is the
+last column, and for Raydium CPMM that prefix is a third shorter when the trader is unknown. No residual was
+built or timed for an unknown trader.
 
 ### Starting behind the prefix, in generated code
+
+For one wallet each, as above.
 
 `tests/slot_spec_conformance.c --recorded`, x86-64, with `TRJITT_SLOT_SPEC_SKIP_SYSCALLS`: 75 envelopes of the nine programs. All 155 calls agree with the unspecialized program, and so do all 70,520 budgets tried from
 `min_units` on. "Units skipped" is `min_units`. "Time" is inside the program only, best of 400 runs in turn with the unspecialized program, on a machine busy with other work: read it as
@@ -553,7 +583,7 @@ lake build trjitt-slot-spec libleansvm_jit
 .lake/build/bin/trjitt-slot-spec --dir corpus/mainnet --iters 1000
 .lake/build/bin/trjitt-slot-spec --only spl_token_2022.so --dump out/   # .trjspec / .trjresume
 # recorded calls: RECORDS is a block in the block-replay format
-python3 -I scripts/slot-spec-envelopes/mkenv.py RECORDS envelopes/
+python3 -I scripts/slot-spec-envelopes/mkenv.py RECORDS envelopes/      # --any-user: for every trader
 .lake/build/bin/trjitt-slot-spec --recorded RECORDS/elf/<program>.so envelopes/<file>.env ...
 # generated code, through the C ABI
 cc -std=c11 -O2 -Wall -Wextra -Iinclude tests/slot_spec_conformance.c -L.lake/build/lib \

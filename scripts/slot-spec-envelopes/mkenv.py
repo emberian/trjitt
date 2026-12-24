@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write envelope files (Trjitt/SlotSpecEnvelope.lean) from a recorded block.
 
-    python3 -I mkenv.py RECORDS OUT
+    python3 -I mkenv.py RECORDS OUT [--any-user]
 
 RECORDS holds `order.txt` (program, run file per line) and the run files of the block-replay format.
 Calls of one program with the same first eight instruction bytes, accounts, flags and layout form one
@@ -11,6 +11,10 @@ invocation mask marks owner, lamports, data length, data and growth area of ever
 The slot's clock and rent are read off the getters the recorded calls made. OUT/index.tsv lists the
 files: program, discriminator, calls, accounts, instruction length, input length, unknown bytes,
 compute units, statuses, invocations, first run.
+
+Such an envelope holds for one wallet: every address in the input is frozen. `--any-user` marks what belongs to the
+signers as well: their addresses, those of their token accounts, of accounts that name them and of accounts still to be
+created, wherever these addresses stand in the input, and what those accounts hold.
 """
 import collections
 import os
@@ -58,9 +62,29 @@ def accts(b):
         if b[c]!=0xff: out.append((c,b[c],0,b'')); c+=8; continue
         dl=struct.unpack_from('<Q',b,c+80)[0]; out.append((c,255,dl,bytes(b[c+1:c+4]))); c+=88+dl+10240+(-dl%8)+8
     l=struct.unpack_from('<Q',b,c)[0]; return out,c+8,l
+TOKEN={bytes.fromhex('06ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a9'),bytes.fromhex('06ddf6e1ee758fde18425dbce46ccddab61afc4d83b90d27febdf928d8a18bfc')}
+def any_user(b,m):
+    a=[(c,dl) for c,mk,dl,_ in accts(b)[0] if mk==255]; key=lambda c:b[c+8:c+40]; own=lambda c:b[c+40:c+72]
+    users={key(c) for c,_ in a if b[c+1]}; grew=True
+    while grew:
+        grew=False
+        for c,dl in a:
+            if key(c) in users or b[c+3]: continue
+            data=b[c+88:c+88+dl]
+            if own(c) in TOKEN: mine=dl>=165 and data[32:64] in users
+            elif dl==0: mine=own(c)==bytes(32) and b[c+2] and b[c+72:c+80]==bytes(8)   # an account this call creates
+            else: mine=any(u in data for u in users)
+            if mine: users.add(key(c)); grew=True
+    for c,dl in a:
+        if key(c) in users:
+            lo,hi=(32,72) if own(c) in TOKEN else (min(8,dl),dl)   # owner and amount; or all behind a discriminator
+            m[c+88+lo:c+88+hi]=b'\1'*(hi-lo)
+    for u in users:
+        i=b.find(u)
+        while i>=0: m[i:i+32]=b'\1'*32; i=b.find(u,i+1)
 def bl(x): return P('<Q',len(x))+x
 if __name__=='__main__':
-    rec,out=sys.argv[1:3]; os.makedirs(out,exist_ok=True)
+    args=[x for x in sys.argv[1:] if x!='--any-user']; rec,out=args; any_=len(args)<len(sys.argv)-1; os.makedirs(out,exist_ok=True)
     G=collections.OrderedDict(); sysv={}
     default=dict(rent=bytes([0x98,0x0d]+[0]*13+[0x40,0x32]))   # clock, epoch schedule and restart slot: zeros
     names={0xd56b5fe9:('clock',40),0xbf7188f6:('rent',17),0x23a29a61:('epoch',40),0x188a0031:('restart',8)}
@@ -101,6 +125,7 @@ if __name__=='__main__':
         # calls of one envelope have the same layout, so the data length at entry is frozen even if a call changes it
         for c,mk,dl,fl in a:
             if mk==255: m[c+80:c+88]=bytes(8)
+        if any_: any_user(t['buf'],m)
         num[prog]+=1; fn=f'{prog[:6]}-{num[prog]:02d}.env'
         with open(f'{out}/{fn}','wb') as f:
             f.write(b'SENV0001'+P('<13Q',*t['regs'],t['stack'],t['heap'])+bl(bytes(m))+bl(bytes(W))+P('<Q',len(tab)))

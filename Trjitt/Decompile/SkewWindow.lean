@@ -90,49 +90,94 @@ end
 
 /-! ## A frame to call the code with -/
 
-/-- The inputs lie in different words of the first frame. -/
-def Placed (C : TapeCode) : Prop := C.inputs.toList.Pairwise (fun p q => p.1 ≠ q.1) ∧ ∀ p ∈ C.inputs, p.1 < 512
+/-- The inputs lie in different words of the code's frame, which is one of the stack's. -/
+def Placed (C : PathCode) : Prop := C.inputs.toList.Pairwise (fun p q => p.1 ≠ q.1) ∧ (∀ p ∈ C.inputs, p.1 < 512) ∧ C.nest < 64
 
-instance (C : TapeCode) : Decidable (Placed C) := by unfold Placed; infer_instance
+instance (C : PathCode) : Decidable (Placed C) := by unfold Placed; infer_instance
 
 /-- The stack a host makes for the call: the inputs in their words, zeros elsewhere. -/
-def frameByte (C : TapeCode) (V : Mem) (j : Fin 262144) : UInt8 := match C.inputs.toList.find? fun p => p.1 == j.val / 8 with
+def frameByte (C : PathCode) (V : Mem) (j : Fin 262144) : UInt8 := match C.inputs.toList.find? fun p => 512 * C.nest + p.1 == j.val / 8 with
   | some p => V (p.2 + j.val % 8)
   | none => 0
 
-def frameBytes (C : TapeCode) (V : Mem) : ByteArray := ⟨Array.ofFn (frameByte C V)⟩
+def frameBytes (C : PathCode) (V : Mem) : ByteArray := ⟨Array.ofFn (frameByte C V)⟩
 
-/-- The call: `q` units, no accounts mapped, the code reads its frame only. -/
-def frameCall (entry : Nat) (C : TapeCode) (q : Int64) (V : Mem) : VmState :=
+/-- The call: `q` units and nothing mapped, so the code has what it finds in its frame. -/
+def frameCall (entry : Nat) (C : PathCode) (q : Int64) (V : Mem) : VmState :=
   { regs := #[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000], pc := entry, cu := q, frames := #[]
     mem := { rodata := ⟨0, .empty, false⟩, stack := ⟨0x200000000, frameBytes C V, true⟩, heap := ⟨0x300000000, .empty, true⟩, input := ⟨0x400000000, .empty, true⟩ } }
 
-theorem find_placed : ∀ {l : List (Nat × Nat)} {p : Nat × Nat}, l.Pairwise (fun p q => p.1 ≠ q.1) → p ∈ l → l.find? (fun x => x.1 == p.1) = some p
+theorem find_placed (k : Nat) : ∀ {l : List (Nat × Nat)} {p : Nat × Nat}, l.Pairwise (fun p q => p.1 ≠ q.1) → p ∈ l → l.find? (fun x => k + x.1 == k + p.1) = some p
   | x :: l, p, h, hp => by
     rw [List.pairwise_cons] at h
     rw [List.find?_cons]
     rcases List.mem_cons.mp hp with rfl | hp
     · simp
-    · rw [show (x.1 == p.1) = false by simpa using h.1 p hp]
-      exact find_placed h.2 hp
+    · rw [show (k + x.1 == k + p.1) = false by have := h.1 p hp; simp only [beq_eq_false_iff_ne, ne_eq]; omega]
+      exact find_placed k h.2 hp
 
 theorem ofFn_get {n : Nat} (f : Fin n → UInt8) {i : Nat} (h : i < n) : (ByteArray.mk (Array.ofFn f)).get! i = f ⟨i, h⟩ :=
   (getElem!_pos (Array.ofFn f) i (by rw [Array.size_ofFn]; exact h)).trans (Array.getElem_ofFn _)
 
-theorem frame_loaded {C : TapeCode} (h : Placed C) (V : Mem) : C.Loaded V (frameBytes C V) := by
+theorem frame_loaded {C : PathCode} (h : Placed C) (V : Mem) : C.Loaded V fun j => (frameBytes C V).get! j := by
   intro p hp
-  unfold readM
-  refine readU64LE_congr fun k hk => ?_
-  have hw := h.2 p hp
-  have hb : 8 * p.1 + k < 262144 := by omega
-  have e : (frameBytes C V).get! (8 * p.1 + k) = V (p.2 + k) := by
+  have hw := h.2.1 p hp
+  have hn := h.2.2
+  have hb : C.base = 4096 * C.nest := rfl
+  have e : ∀ k, k < 8 → (frameBytes C V).get! (C.base + 8 * p.1 + k) = V (p.2 + k) := fun k hk => by
+    have hb : C.base + 8 * p.1 + k < 262144 := by omega
     refine (ofFn_get _ hb).trans ?_
     unfold frameByte
-    rw [show (8 * p.1 + k) / 8 = p.1 by omega, show (8 * p.1 + k) % 8 = k by omega, find_placed h.1 (Array.mem_toList_iff.mpr hp)]
-  rw [e]
-  rcases (by omega : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7) with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+    rw [show (C.base + 8 * p.1 + k) / 8 = 512 * C.nest + p.1 by omega, show (C.base + 8 * p.1 + k) % 8 = k by omega, find_placed _ h.1 (Array.mem_toList_iff.mpr hp)]
+  unfold readM
+  dsimp only
+  rw [e 1 (by decide), e 2 (by decide), e 3 (by decide), e 4 (by decide), e 5 (by decide), e 6 (by decide), e 7 (by decide), show (frameBytes C V).get! (C.base + 8 * p.1) = V p.2 from e 0 (by decide)]
 
-theorem frame_begins {t : FissionTape} {text : ByteArray} {prog : VerifiedProgram} {C : TapeCode} (H : Compiled t text prog C) (q : Int64) (V : Mem) :
+/-- Nothing is mapped but the stack. -/
+theorem frame_bare {C : PathCode} {V : Mem} {entry : Nat} {q : Int64} {cfg : AgaveConfig} {w : MemWidth} {a : UInt64} (hg : cfg.enableStackFrameGaps = false) (ha : ¬(0x200000000 ≤ a ∧ a < 0x300000000)) :
+    (frameCall entry C q V).mem.loadWithCfg cfg w a = none := by
+  have hs : (frameBytes C V).size = 262144 := Array.size_ofFn
+  have hw : 0 < w.bytes.toNat := by cases w <;> decide
+  have none_ : ∀ v wr, (⟨v, .empty, wr⟩ : MemRegion).offsetOf a w.bytes = none := fun v wr => by
+    unfold MemRegion.offsetOf
+    split
+    · dsimp only
+      rw [ite_eq_right (by show ¬(_ + _ ≤ 0); omega)]
+    · rfl
+  have off : (⟨0x200000000, frameBytes C V, true⟩ : MemRegion).offsetOf a w.bytes = none := by
+    unfold MemRegion.offsetOf
+    split
+    · rename_i h
+      have h : (0x200000000 : UInt64) ≤ a := h
+      show (if (a - 0x200000000).toNat + w.bytes.toNat ≤ (frameBytes C V).size then _ else _) = _
+      refine ite_eq_right ?_
+      rw [hs, UInt64.toNat_sub_of_le _ _ h]
+      have h1 : ¬ a < 0x300000000 := fun x => ha ⟨h, x⟩
+      have h2 := UInt64.le_iff_toNat_le.mp h
+      rw [UInt64.lt_iff_toNat_lt] at h1
+      have e1 : (0x300000000 : UInt64).toNat = 0x300000000 := rfl
+      have e2 : (0x200000000 : UInt64).toNat = 0x200000000 := rfl
+      omega
+    · rfl
+  simp [frameCall, GuestMem.loadWithCfg, GuestMem.load, none_, off, hg]
+
+/-- What the code asks of its caller. -/
+theorem frame_given {Ps : Array Prog} {prog : VerifiedProgram} {C : PathCode} (hg : prog.cfg.enableStackFrameGaps = false) (h : Placed C) (q : Int64) (V : Mem) : Given Ps prog C V (frameCall prog.entryPc C q V) where
+  loaded := frame_loaded h V
+  mapped := fun w a v ha hv => by
+    rw [frame_bare hg (fun x => ?_)] at hv
+    · cases hv
+    · have h1 := UInt64.lt_iff_toNat_lt.mp x.2
+      have e : accountsAt.toNat = 0x400000000 := rfl
+      have hw : 0 < w.bytes.toNat := by cases w <;> decide
+      rw [UInt64.toNat_add, e, nat_word (by omega)] at h1
+      have e1 : (0x300000000 : UInt64).toNat = 0x300000000 := rfl
+      omega
+  data := fun p P _ _ w va v v' h1 h2 => by
+    rw [frame_bare hg (fun x => absurd (UInt64.lt_of_lt_of_le (roWord_low h1) x.1) (UInt64.lt_irrefl _))] at h2
+    cases h2
+
+theorem frame_begins {Ps : Array Prog} {D : Dag} {paths : Array TapeCode.Path} {text : ByteArray} {prog : VerifiedProgram} {C : PathCode} (H : Compiled Ps D paths text prog C) (q : Int64) (V : Mem) :
     TxBegins (liftVerifiedProgramWithRaw prog text) (frameCall prog.entryPc C q V) := by
   have F : X64ProgramWitness.StackFacts (liftVerifiedProgramWithRaw prog text) := X64PlannerCover.lifted_stack H.verified
   have hsz : (frameBytes C V).size = 262144 := Array.size_ofFn
@@ -153,21 +198,30 @@ theorem frame_begins {t : FissionTape} {text : ByteArray} {prog : VerifiedProgra
 structure Code (Fits : PackedIrProg → Prop) (m : Member) where
   text : ByteArray
   prog : VerifiedProgram
-  notes : TapeCode
-  compiled : Compiled m.cert.tape text prog notes
+  dag : Dag
+  paths : Array TapeCode.Path
+  notes : PathCode
+  compiled : Compiled m.Ps dag paths text prog notes
+  one : paths.size = 1 ∧ paths[0]!.t = m.cert.tape
+  /-- It makes no system calls: the machines here know none. -/
+  quiet : notes.acts.derives = false
   fits : Fits (liftVerifiedProgramWithRaw prog text)
   enter : Mem → VmState
   begins : ∀ V, TxBegins (liftVerifiedProgramWithRaw prog text) (enter V)
-  loaded : ∀ V, notes.Loaded V (enter V).mem.stack.data
+  given : ∀ V, Given m.Ps prog notes V (enter V)
 
 variable {Fits : PackedIrProg → Prop}
 
 abbrev Code.ir {m : Member} (c : Code Fits m) : PackedIrProg := liftVerifiedProgramWithRaw c.prog c.text
 
-/-- **Every checked tape whose inputs are placed apart has such a call.** -/
-def Code.make {m : Member} {text : ByteArray} {prog : VerifiedProgram} {notes : TapeCode} (H : Compiled m.cert.tape text prog notes)
-    (fits : Fits (liftVerifiedProgramWithRaw prog text)) (hp : Placed notes) (q : Int64) : Code Fits m :=
-  ⟨text, prog, notes, H, fits, frameCall prog.entryPc notes q, frame_begins H q, frame_loaded hp⟩
+/-- **Every checked tape that derives no addresses and whose inputs are placed apart has such a call.** -/
+def Code.make {m : Member} {dag : Dag} {paths : Array TapeCode.Path} {text : ByteArray} {prog : VerifiedProgram} {notes : PathCode} (H : Compiled m.Ps dag paths text prog notes)
+    (one : paths.size = 1 ∧ paths[0]!.t = m.cert.tape) (quiet : notes.acts.derives = false) (fits : Fits (liftVerifiedProgramWithRaw prog text)) (hp : Placed notes) (q : Int64) : Code Fits m :=
+  ⟨text, prog, dag, paths, notes, H, one, quiet, fits, frameCall prog.entryPc notes q, frame_begins H q, frame_given H.no_gaps hp q⟩
+
+/-- The stores and the units that the frame `d` has. -/
+def Code.stores {m : Member} (c : Code Fits m) (d : ByteArray) : List (Nat × MemWidth × UInt64) := c.notes.leaves[0]!.writes (fun j => d.get! j) c.notes.base
+def Code.units {m : Member} (c : Code Fits m) (d : ByteArray) : UInt64 := c.notes.leaves[0]!.units.read (fun j => d.get! j) c.notes.base
 
 /-- A transaction, and the code of its path if it has any. -/
 structure Job (Fits : PackedIrProg → Prop) where
@@ -187,8 +241,8 @@ def answer (code : ExitCode) (vm : VmState) : Option ByteArray := if code = .ok 
 
 /-- The accounts and the receipt that the frame `d` stands for. -/
 def Code.result {m : Member} (c : Code Fits m) (B1 : Bank) (d : ByteArray) : Bank × Receipt :=
-  if m.cert.code = 0 then (m.writeBack B1 (readAcct (applyStores (m.view B1) (c.notes.writes d)) (m.view B1)), ⟨(c.notes.units.read d).toNat, none⟩)
-  else (B1, ⟨(c.notes.units.read d).toNat, some m.cert.code⟩)
+  if m.cert.code = 0 then (m.writeBack B1 (readAcct (applyStores (m.view B1) (c.stores d)) (m.view B1)), ⟨(c.units d).toNat, none⟩)
+  else (B1, ⟨(c.units d).toNat, some m.cert.code⟩)
 
 section
 variable (js : List (Job Fits)) (B : Bank)
@@ -266,10 +320,10 @@ end
 /-- What a run of the code from `enter` comes to. -/
 theorem code_ends {m : Member} (c : Code Fits m) (V : Mem) {n : Nat} (hn : (c.enter V).cu.toInt ≤ n) :
     ∃ code vm, packedSemantics.runState c.ir defaultSyscallHandler n { vm := c.enter V } = .halt code vm ∧ (code = .outOfCompute → vm.cu ≤ 0) ∧
-      vm.mem.stack.data.size = (c.enter V).mem.stack.data.size ∧ Follows m.Ps m.cert.tape c.notes V code vm := by
+      vm.mem.stack.data.size = (c.enter V).mem.stack.data.size ∧ Follows m.Ps c.paths c.notes V code vm := by
   obtain ⟨code, vm, h1, h2, h3⟩ := run_ends (prog := c.prog) n (c.enter V) hn
   exact ⟨code, vm, (verifyProgramWithConfig_liftWithRaw_eq_sbpf .v0 c.text 0 (.forVersion .v0) c.prog c.compiled.verified (by have := c.compiled.small; omega) _ n _).trans h1,
-    h2, h3, compiled_follows m.Ps c.compiled (c.begins V) (c.loaded V) h1⟩
+    h2, h3, compiled_follows c.compiled (fun e => by rw [c.quiet] at e; cases e) (c.begins V) (c.given V) h1⟩
 
 section
 variable {js : List (Job Fits)} {B : Bank}
@@ -341,14 +395,18 @@ def Stands (B : Bank) (s : Serial) (x : Mid Fits) : Prop := ∃ p : Spot, x = .a
 
 /-- **What a path's code gave is what the transaction does.** -/
 theorem result_run {j : Job Fits} (hj : j.tx.Ok) {m : Member} {c : Code Fits m} (hc : j.code = some ⟨m, c⟩) {o : Priv} {B1 : Bank} (hp : m.pay (o.over B) = some B1) (hf : m.fits B1 = true)
-    {code : ExitCode} {vm : VmState} (H : Follows m.Ps m.cert.tape c.notes (m.view B1) code vm) {d : ByteArray} (ha : answer code vm = some d) :
+    {code : ExitCode} {vm : VmState} (H : Follows m.Ps c.paths c.notes (m.view B1) code vm) {d : ByteArray} (ha : answer code vm = some d) :
     j.tx.run (o.over B) = some (c.result B1 d) := by
   unfold answer at ha
   split at ha
   case isFalse => cases ha
   rename_i h
   cases ha
-  have e := H h.1 h.2
+  obtain ⟨n, h1, -, e⟩ := H h.1 (by rw [h.2]; decide)
+  have h0 : n = 0 := by have := c.one.1; omega
+  subst h0
+  rw [c.one.2] at e
+  change _ = some (applyStores (m.view B1) (c.stores vm.mem.stack.data), c.units vm.mem.stack.data) at e
   refine j.tx.path_run hj ?_
   rw [j.of_path hc, Option.bind_some]
   unfold Member.onPath

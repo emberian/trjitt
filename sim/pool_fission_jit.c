@@ -150,8 +150,6 @@ const FxLog *fx_log_of(const TrjittFissionOp *ops, uint32_t n_ops, uint32_t n_le
     return l;
 }
 
-#if defined(__x86_64__)
-
 /* ---- memory for code -------------------------------------------------------------------------------- */
 
 #define FX_CODE_ARENA (64U << 20)
@@ -205,6 +203,7 @@ void fx_code_reset(FxCode *c) {
 }
 size_t fx_code_bytes(const FxCode *c) { return c ? c->used : 0U; }
 size_t fx_code_room(const FxCode *c) { return c && c->w ? c->cap - c->used : 0U; }
+int fx_code_runs(const FxCode *c) { return c && !(c->calls && c->w == c->x); }
 
 FxCode *fx_code_new_shared(void *w, void *x, size_t size, const void *const *calls, FxArena *data) {
     FxCode *c = (FxCode *)calloc(1U, sizeof(*c));
@@ -215,6 +214,7 @@ FxCode *fx_code_new_shared(void *w, void *x, size_t size, const void *const *cal
     return c;
 }
 
+#if defined(__x86_64__)
 /* The read-only data of `p` where generated code finds it, or NULL. */
 static const uint8_t *fx_code_rodata(FxCode *c, const TrjittSimdProgram *p) {
     if (!c->calls || !p->rodata_owned) return p->rodata_owned;
@@ -227,7 +227,10 @@ static const uint8_t *fx_code_rodata(FxCode *c, const TrjittSimdProgram *p) {
     return at;
 }
 
-static void *fx_code_publish(FxCode *c, const uint8_t *code, size_t n) {
+#endif
+
+void *fx_code_publish(FxCode *c, const uint8_t *code, size_t n) {
+    if (!c || !n) return NULL;
     void *at = NULL;
     pthread_mutex_lock(&c->mu);
     if (c->w && c->used + n + 64U <= c->cap) {
@@ -236,11 +239,22 @@ static void *fx_code_publish(FxCode *c, const uint8_t *code, size_t n) {
         c->used += (n + 63U) & ~(size_t)63U;
     } else if (!c->calls) {
         const size_t page = (size_t)sysconf(_SC_PAGESIZE), len = (n + page - 1U) & ~(page - 1U);
+#if defined(__APPLE__) && defined(__aarch64__)
+        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+#else
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
         FxCodeMap *m = (FxCodeMap *)malloc(sizeof(*m));
         if (p != MAP_FAILED && m) {
+#if defined(__APPLE__) && defined(__aarch64__)
+            pthread_jit_write_protect_np(0);
+            memcpy(p, code, n);
+            pthread_jit_write_protect_np(1);
+            if (1) {
+#else
             memcpy(p, code, n);
             if (mprotect(p, len, PROT_READ | PROT_EXEC) == 0) {
+#endif
                 m->p = p; m->len = len; m->next = c->maps; c->maps = m;
                 c->used += len;
                 at = p; m = NULL; p = MAP_FAILED;
@@ -250,8 +264,11 @@ static void *fx_code_publish(FxCode *c, const uint8_t *code, size_t n) {
         free(m);
     }
     pthread_mutex_unlock(&c->mu);
+    if (at) __builtin___clear_cache((char *)at, (char *)at + n);
     return at;
 }
+
+#if defined(__x86_64__)
 
 /* ---- an assembler ------------------------------------------------------------------------------------- */
 
@@ -1633,14 +1650,8 @@ done:
     return fn;
 }
 
-#else  /* no code generator for this machine: the interpreters do everything */
+#else  /* no generator for this machine: the interpreters stand in for it, and kept paths have proved code */
 
-FxCode    *fx_code_new(void) { return NULL; }
-void       fx_code_free(FxCode *c) { (void)c; }
-void       fx_code_reset(FxCode *c) { (void)c; }
-size_t     fx_code_bytes(const FxCode *c) { (void)c; return 0U; }
-size_t     fx_code_room(const FxCode *c) { (void)c; return 0U; }
-FxCode    *fx_code_new_shared(void *w, void *x, size_t size, const void *const *calls, FxArena *data) { (void)w; (void)x; (void)size; (void)calls; (void)data; return NULL; }
 void       fx_code_calls(const void **table) { (void)table; }
 FxTapeFn   fx_jit_tape(FxCode *c, const FxTapeX *t) { (void)c; (void)t; return NULL; }
 FxCalleeFn fx_jit_callee(FxCode *c, const FxCall *k, const uint8_t known[5]) { (void)c; (void)k; (void)known; return NULL; }

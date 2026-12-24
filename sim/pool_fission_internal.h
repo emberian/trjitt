@@ -499,18 +499,31 @@ typedef struct FxCode FxCode;
  * slot stands for, or there is no memory. */
 const FxLog *fx_log_of(const TrjittFissionOp *ops, uint32_t n_ops, uint32_t n_leaf, void *(*take)(void *user, size_t n), void *user);
 const FxMemoPlan *fx_memo_plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, void *(*take)(void *user, size_t n), void *user);
-FxCode    *fx_code_new(void);           /* NULL where there is no code generator */
+FxCode    *fx_code_new(void);
 /* Code goes to `w`, which is `x` where it runs, and names nothing that only this process has: it
  * calls through `calls`, and read-only data of programs is copied to `data` first. */
 FxCode    *fx_code_new_shared(void *w, void *x, size_t size, const void *const *calls, FxArena *data);
 size_t     fx_code_room(const FxCode *c);
+int        fx_code_runs(const FxCode *c);  /* in this process */
 void       fx_code_free(FxCode *c);
+/* Puts `n` bytes of code where they run; NULL without room. */
+void      *fx_code_publish(FxCode *c, const uint8_t *code, size_t n);
 void       fx_code_reset(FxCode *c);    /* forget all of it; none of it may be running */
 size_t     fx_code_bytes(const FxCode *c);
 /* NULL when the tape or the callee has something the generator does not cover. */
 FxTapeFn   fx_jit_tape(FxCode *c, const FxTapeX *t);
 /* `known[i]`: register r(i + 1) always holds `k->reg[i].val`. */
 FxCalleeFn fx_jit_callee(FxCode *c, const FxCall *k, const uint8_t known[5]);
+
+/* ---- kept paths as proved code (`pool_fission_proved.c`) ------------------------------------- */
+
+typedef struct FxProved FxProved;
+/* The tapes of `n` paths of one structure as code that is proved to do what they do: what `trjitt_lower_tapes` says of them, in
+ * memory of `malloc`, or NULL (`why`, when not NULL). `ro[i]`: the hashes of the programs whose data tape i reads. */
+uint64_t  *fx_lower_paths(FxProver *v, const FxTapeX *const *x, const uint8_t (*const *ro)[32], uint32_t n, const TrjittPathAccount *ac, uint32_t n_ac, uint64_t *n_words, char why[128]);
+const FxProved *fx_proved_load(FxCode *code, uint64_t *w, uint64_t n, const FxTapeX *const *x, uint32_t n_x, const uint64_t len[FX_SLOTS], uint32_t *joined, void *(*take)(void *user, size_t n), void *user);
+/* 1 when a path held. `left[0]`: its units, `left[1]`: which one; behind them its log, as `x->log` of its tape says. `say`: how it ended, if none did. */
+int        fx_proved_run(const FxProved *p, const FxSlots *slots, uint64_t *left, int say);
 
 /* The interpreter of the same tapes; `v` has room for every value. */
 int64_t    fx_tape_run(const FxTapeX *t, void *mem, const uint64_t *params, uint64_t *out, uint64_t *v);

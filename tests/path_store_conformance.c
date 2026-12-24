@@ -58,6 +58,9 @@ static void mem_is(TrjittPathAccount *a, uint8_t *m) { a->lamports = (uint64_t *
 #define SHARED_SIZE (256ULL << 20)
 #define SHARED_CODE (SHARED_DATA + SHARED_SIZE)
 #define SHARED_CALLS (SHARED_CODE + SHARED_SIZE)
+#if !defined(__linux__)
+static TrjittPathStore *shared_store(const TrjittSimOptions *o) { (void)o; return NULL; }
+#else
 static TrjittPathStore *shared_store(const TrjittSimOptions *o) {
     static int fd = -1;
     static uint8_t *w;
@@ -74,6 +77,7 @@ static TrjittPathStore *shared_store(const TrjittSimOptions *o) {
     r.code_w = w;
     return trjitt_path_store_new_shared(o, 0U, 0U, &r);
 }
+#endif
 /* 64-bit constants of the code (movabs) that are addresses in this process but not in the shared memory. */
 static uint64_t shared_leaks(void) {
     static struct { uint64_t lo, hi; } m[4096];
@@ -496,6 +500,7 @@ int main(int argc, char **argv) {
             o.default_cu_limit = cu_limit = fix.default_cu_limit;       /* an option: fixed for the life of a store */
             if (ps) { add_stats(&s, ps); trjitt_path_store_free(ps); }
             ps = shared ? shared_store(&o) : trjitt_path_store_new(&o, 0U, 0U);
+            if (env_u("PATHS_MEMO", 0U) || spin) trjitt_path_store_unproved_memos(ps);
             if (!ps) { printf("no store\n"); return 2; }
         }
         const uint32_t n = fix.tx.static_accounts_len;

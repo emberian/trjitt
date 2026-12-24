@@ -167,6 +167,13 @@ int64_t            litesvm_execute_elf(LiteSvmInstance *vm,
 typedef struct TrjittCertProgram TrjittCertProgram;
 int32_t trjitt_certify_fission_tape(TrjittCertProgram *const *programs, uint32_t n_programs,
                                     const uint64_t *words, uint64_t n_words);
+/* Tapes of paths of one structure as machine code for this host, proved to do what they do (`codeOk`, `code_sound` in
+ * `Trjitt/Decompile/TapeCompiled.lean`; `x64_paths_run`, `arm64_paths_run` in `TapeMachine.lean`). `words`: how many tapes, and for each the numbers of its
+ * constants, operations, calls and programs with data, and then these as in a certificate. Returns how many words there are to say (`out` has them if
+ * `cap` suffices): 1 and the layout with the code (`Ready.words` in `TapeHost.lean`), or 0 and why there is none, as text. Below 0: an argument is
+ * missing, or the runtime did not start. Milliseconds to some tens of them. */
+int64_t trjitt_lower_tapes(TrjittCertProgram *const *programs, uint32_t n_programs, const uint64_t *words, uint64_t n_words, uint64_t *out, uint64_t cap);
+
 /* A program for the checker, from its ELF file, which is not needed afterwards. To load one takes several times as
  * long as to check a tape with it, so it is worth keeping. NULL when it cannot be read. One thread at a time may use a
  * program: to check, or to free it. */

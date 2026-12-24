@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.FissionTapeWitness
-import Trjitt.Decompile.TapeLower
+import Trjitt.Decompile.TapeHost
 import Trjitt.Decompile.SkewWindow
 
 /-! Windows of transactions on private copies against the same transactions one after the other, in full, on the reference machine
@@ -34,13 +34,14 @@ def same (a b : AcctSt) : Bool := a.lam == b.lam && a.len == b.len && (List.rang
 
 /-- The code of a certified tape, as `keep` makes it. -/
 def codeOf (m : Member) : Except String (Code (fun _ => True) m) :=
-  match lower m.cert.tape with
+  match (mergeTapes #[m.cert.tape]).bind fun p => (lowerDeep m.Ps p).map fun L => (p, L) with
   | .error e => .error e
-  | .ok (text, notes) =>
-    match h : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) with
+  | .ok (p, L) =>
+    match h : verifyProgramWithConfig .v0 L.text 0 (.forVersion .v0) with
     | .error _ => .error "verifier"
-    | .ok p =>
-      if h2 : text.size / 8 < 2 ^ 23 ∧ codeOk p m.cert.tape notes = true ∧ Placed notes then .ok (.make ⟨h, h2.1, h2.2.1⟩ trivial h2.2.2 100000) else .error "code"
+    | .ok q =>
+      if h2 : L.text.size / 8 < 2 ^ 23 ∧ codeOk m.Ps q p.dag p.paths L.code = true ∧ (p.paths.size = 1 ∧ p.paths[0]!.t = m.cert.tape) ∧ L.code.acts.derives = false ∧ Placed L.code then
+        .ok (.make ⟨h, h2.1, h2.2.1⟩ h2.2.2.1 h2.2.2.2.1 trivial h2.2.2.2.2 100000) else .error "code"
 
 def job (m : Member) (path code : Bool) : Except String (Job fun _ => True) :=
   if path then

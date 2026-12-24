@@ -30,6 +30,7 @@ import Trjitt.Ir.SlotSpecBehind
 import Trjitt.Analysis.CAbi
 import Trjitt.Decompile.ShiftTape
 import Trjitt.Decompile.TapeKeep
+import Trjitt.Decompile.TapeNative
 import Trjitt.Decompile.Udiv128Host
 import Trjitt.Decompile.KindKeep
 import Trjitt.Decompile.TokenKernel
@@ -1153,6 +1154,12 @@ def certifyProgramCAbi (elf : ByteArray) : Option Trjitt.Decompile.FissionCert.P
 @[export trjitt_cabi_certify_fission_tape]
 def certifyFissionTapeCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words : ByteArray) : UInt32 :=
   Trjitt.Decompile.FissionCert.certifyWords programs words
+
+/-- `trjitt_lower_tapes` backing export: tapes as checked code, compiled without the optimizer. What the code does is `x64_paths_run` and
+    `arm64_paths_run` (`Trjitt/Decompile/TapeMachine.lean`). -/
+@[export trjitt_cabi_lower_tapes]
+def lowerTapesCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words : ByteArray) (arch : UInt32) : ByteArray :=
+  Trjitt.Decompile.TapeCode.lowerTapesWords (Trjitt.Decompile.TapeCode.nativeOf .full arch) programs words
 
 /-- `trjitt_certify_account_roles` backing export. What the roles mean is `certified_shift` and
     `accountRole_sound` (`Trjitt/Decompile/ShiftCert.lean`). -/

@@ -393,7 +393,12 @@ uint32_t trjitt_fission_callees(const TrjittFissionBatch *b, TrjittFissionCallee
  * `Trjitt/Decompile/FissionTx.lean`), with any limit of compute units the tape's units are within. A path it does not accept is not kept: `n_unproved`
  * counts them, and `trjitt_path_record` gives the reason TRJITT_PATH_BAIL_UNPROVED. Outside the theorem: that a transaction which takes the
  * path has the shape (`fx_norm` puts it into its normal form, `fx_in_kin` compares them), what the runtime checks around the programs (fee, rent,
- * balances, who may write to an account), and the native code a tape is compiled to.
+ * balances, who may write to an account).
+ *
+ * A path that is kept has machine code for this host, x86-64 or ARM64, that is proved to do what its tape says: the library's own compiler makes it
+ * (`trjitt_lower_tapes`; `x64_paths_run`, `arm64_paths_run`, `Trjitt/Decompile/TapeRun.lean` and `TapeMachine.lean`). Where there is none, or it does not
+ * hold for the very transaction it was recorded from, the path is not kept: `n_no_code`, TRJITT_PATH_BAIL_NO_CODE. What is left to trust is
+ * `pool_fission_proved.c`, which sets up a run and stores what it computed.
  *
  * One thread may record (`trjitt_path_record`, `_try`, `_publish`) while another runs transactions
  * (`trjitt_path_run`), and any number may run them at once: they take no lock and wait for nobody. Any may drop
@@ -428,11 +433,14 @@ typedef struct TrjittPathStats {
     uint64_t windows;
     uint64_t n_unproved;                        /* of those given up, the ones whose tape was not proved to do what the programs do */
     uint64_t certify_ns;                        /* part of record_ns */
+    uint64_t n_no_code;                         /* of those given up, the ones for which no proved code was found */
+    uint64_t code_ns;                           /* of record_ns: to write, check and compile the code */
 } TrjittPathStats;
 
 #define TRJITT_PATH_BAIL_KNOWN   101U   /* it recorded a path the store has, and which did not hold */
 #define TRJITT_PATH_BAIL_FULL    102U   /* the store has no room: start another */
 #define TRJITT_PATH_BAIL_UNPROVED 103U  /* the tape was not proved to do what the programs do */
+#define TRJITT_PATH_BAIL_NO_CODE 106U   /* the tape was proved, but there is no code that is proved to do what it does */
 #define TRJITT_PATH_BAIL_LIMIT   104U   /* the transaction runs out of compute units before its programs end */
 #define TRJITT_PATH_BAIL_CALL    105U   /* a call that ends in an error which is not a program's own, or makes too many calls */
 
@@ -448,9 +456,7 @@ void             trjitt_path_store_free(TrjittPathStore *s);
  * per process, writable in the one that records (`code_w == code_x`) and executable in the others.
  * At `calls`, the same address again, each process has TRJITT_PATH_CALLS words of its own, filled in by
  * `trjitt_path_attach`. Programs are compared by their addresses in the process that records, and only
- * there looked into. In this store a path is native code or not kept, and a run makes no system call.
- * Now and then a path does not hold for the very transaction it was recorded from, because a function it
- * calls does what only the interpreter of a private store can follow: try a path before publishing it.
+ * there looked into. A run makes no system call.
  * With `code_w == code_x`, the process that records cannot try the path: another one does
  * (`trjitt_path_try`), and publishes it. */
 #define TRJITT_PATH_CALLS 8U
@@ -489,6 +495,10 @@ typedef struct TrjittPathMemoStats { uint64_t n_run, n_known, n_part; } TrjittPa
 size_t           trjitt_path_memo_footprint(uint32_t entries);
 TrjittPathMemo  *trjitt_path_memo_init(void *mem, size_t size);
 void             trjitt_path_memo_stats(const TrjittPathMemo *m, TrjittPathMemoStats *out);
+/* Kept paths run as code that is proved to do what they do. The blocks that a memo leaves out are not: they are written by the C generator of
+ * `pool_fission_jit.c`, for x86-64 only. So a memo is used, and paths are compiled a second time for it, only in a store that was told so before it recorded
+ * anything; in any other it makes no difference. */
+void             trjitt_path_store_unproved_memos(TrjittPathStore *s);
 /* `trjitt_path_run` with a memo, and with a stamp for each account or NULL. Without a memo it is `trjitt_path_run`. */
 int  trjitt_path_run_memo(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts, TrjittPathStamp *stamps,
                           const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathOutcome *out);

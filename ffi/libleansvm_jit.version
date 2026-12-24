@@ -9,6 +9,7 @@
     trjitt_path_*;
     trjitt_certify_*;
     trjitt_keep_run;
+    trjitt_lower_tapes;
     trjitt_kind_*;
     trjitt_profile_*;
     trjitt_token_transfer;

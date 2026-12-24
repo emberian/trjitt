@@ -1,12 +1,13 @@
+-- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.TapeRun
-import Trjitt.Backend.Arm64TxRun
+import Trjitt.Decompile.TapeNative
+import Trjitt.Backend.Arm64TxRunUniversal
 
 /-!
-# A kept path as machine code
+# Kept paths as machine code
 
-`x64_tape_run` (`TapeRun.lean`) and `arm64_tape_run`: a C call of the image the proved compiler writes for a tape's code runs to the
-end of the guest's run, and when it reports success with `r0 = 1`, the tape evaluates on the accounts' memory, to the results the
-caller finds in the frame.
+`arm64_paths_run` is `x64_paths_run` (`TapeRun.lean`) for ARM64. `native_x64`, `native_arm64`: what the library compiles for a kept path are the images
+these two speak of, and `lowerTapes_compiled`: they are images of checked code.
 -/
 
 namespace Trjitt.Decompile.TapeCode
@@ -15,53 +16,81 @@ open Trjitt.Backend.X64PlannerCover (planOf)
 open Trjitt.Backend.X64ProgramWitness (TxBegins)
 
 section
-variable {t : FissionTape} {text : ByteArray} {prog : VerifiedProgram} {C : TapeCode} {M : Mem} {sys : SyscallHandler} {fuel : Nat} {vm vmF : VmState} {code : ExitCode}
+variable {Ps : Array Prog} {D : Dag} {paths : Array Path} {text : ByteArray} {prog : VerifiedProgram} {C : PathCode} {M : Mem} {sys : SyscallHandler} {fuel : Nat} {vm vmF : VmState} {code : ExitCode}
 
-/-- **A kept path on ARM64**, with the built-in system calls in the handler's place (the code of a tape makes none). -/
-theorem arm64_tape_run (Ps : Array Prog) (H : Compiled t text prog C) (hfits : Arm64ProgramWitness.arm64FitsB (liftVerifiedProgramWithRaw prog text) = true)
-    (c : SvmSyscalls.SyscallCfg) (ra : BitVec 64) (cow : Nat → Bool) (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm)
-    (hF : Arm64ProgramSim.HasFrames (liftVerifiedProgramWithRaw prog text) → Arm64ProgramSim.StackIn (liftVerifiedProgramWithRaw prog text) vm)
-    (hl : C.Loaded M vm.mem.stack.data) (hrun : Sbpf.runFuel prog (SvmSyscalls.solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
-    Arm64ProgramWitness.TxRunsMem (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) (SvmSyscalls.solanaBuiltin_memorySyscalls c) cow ra vm code vmF ∧
-      Follows Ps t C M code vmF :=
-  ⟨Arm64ProgramWitness.lifted_universal_tx_run_mem H.verified H.small hfits c ra cow fuel ⟨S.entry, S.mem⟩ hF hrun, compiled_follows Ps H S hl hrun⟩
+/-- **Kept paths on ARM64**, for the image of either pipeline, called wherever the placement `P` has it. -/
+theorem arm64_paths_run (H : Compiled Ps D paths text prog C) (o : OptPreset) (hcode : (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code.size ≠ 0)
+    (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hD : C.acts.derives = true → Derives sys) (ra : BitVec 64) {P : Arm64ProgramSim.TxPlacement} {cow : Nat → Bool}
+    (hP : P.Wf (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code (.forVersion .v0) vm.mem) (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm)
+    (hG : Given Ps prog C M vm) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
+    Arm64ProgramWitness.TxRunsMemAt P .v0 (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code hsys cow ra vm code vmF ∧ Follows Ps paths C M code vmF := by
+  refine ⟨?_, compiled_follows H hD S hG hrun⟩
+  have T := H.starts S
+  generalize e : irOf o prog text = ir at hcode hP ⊢
+  exact Arm64ProgramWitness.target_tx_run_mem_at H.verified (targetConfigWf_forVersion .v0) H.small (some o) #[] e.symm hsys hwf ra hcode fuel hP T hrun
+
+/-- What `nativeOf` gives for x86-64 is the image of `x64_paths_run`. -/
+theorem native_x64 {o : OptPreset} {b : ByteArray} (h : nativeOf o 2 prog text = .ok b) :
+    b = (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code ∧ 3 * (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code.size < 2 ^ 31 := by
+  unfold nativeOf at h
+  dsimp only at h
+  change (if (2 : UInt32) = 1 then _ else if (2 : UInt32) = 2 then (if 3 * (codeFor 2 #[] (irOf o prog text) (planOf (irOf o prog text))).size < 2 ^ 31 then Except.ok (codeFor 2 #[] (irOf o prog text) (planOf (irOf o prog text))) else _) else _) = _ at h
+  generalize irOf o prog text = ir at h ⊢
+  have e : codeFor 2 #[] ir (planOf ir) = (X64Emit.compileX64 ir (planOf ir)).code := by
+    show (X64Safe.compileIn #[] _ _).code = _
+    rw [X64Safe.compileIn_eq]; rfl
+  rw [ite_eq_right (by decide), ite_eq_left rfl] at h
+  split at h
+  · rename_i hc
+    cases h
+    exact ⟨e, by rw [← e]; exact hc⟩
+  · cases h
+
+/-- ... and for ARM64 that of `arm64_paths_run`. -/
+theorem native_arm64 {o : OptPreset} {b : ByteArray} (h : nativeOf o 1 prog text = .ok b) :
+    b = (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code ∧ (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code.size ≠ 0 := by
+  unfold nativeOf at h
+  dsimp only at h
+  change (if (1 : UInt32) = 1 then (if (codeFor 1 #[] (irOf o prog text) (planOf (irOf o prog text))).size ≠ 0 then Except.ok (codeFor 1 #[] (irOf o prog text) (planOf (irOf o prog text))) else _) else _) = _ at h
+  generalize irOf o prog text = ir at h ⊢
+  rw [ite_eq_left rfl] at h
+  split at h
+  · rename_i hc
+    cases h
+    exact ⟨rfl, hc⟩
+  · cases h
+
+/-- What `lowerTapes` gives is checked, and its paths are the tapes. -/
+theorem lowerTapes_compiled {ts : Array FissionTape} {r : Ready} (h : lowerTapes Ps ts = .ok r) :
+    Compiled Ps r.plan.dag r.plan.paths r.text r.prog r.code ∧ r.plan.paths.size = ts.size ∧ ∀ n, n < ts.size → r.plan.paths[n]!.t = ts[n]! := by
+  unfold lowerTapes at h
+  cases hp : mergeTapes ts with
+  | error e => rw [hp] at h; cases h
+  | ok p =>
+  rw [hp] at h
+  cases hl : lowerDeep Ps p with
+  | error e => simp only [bind, Except.bind, hl] at h; cases h
+  | ok L =>
+  simp only [bind, Except.bind, hl] at h
+  split at h
+  · cases h
+  · rename_i prog hv
+    split at h
+    · rename_i hc
+      cases h
+      obtain ⟨c1, c2, c3⟩ := hc
+      have hs : p.paths.size = ts.size := by rw [← c3]; simp
+      refine ⟨⟨hv, c1, c2⟩, hs, fun n hn => ?_⟩
+      have h1 : n < p.paths.size := by omega
+      rw [getElem!_pos p.paths n h1, getElem!_pos ts n hn]
+      simp only [← c3, Array.getElem_map]
+    · cases h
 
 end
 
-#trjitt_verify_axioms arm64_tape_run
+#trjitt_verify_axioms arm64_paths_run
+#trjitt_verify_axioms native_x64
+#trjitt_verify_axioms native_arm64
+#trjitt_verify_axioms lowerTapes_compiled
 
-/-! ## It is not empty -/
-
-namespace Witness
-
-/-- Load a counter, give up from 200 on, add one, store it; six units. -/
-def tape : FissionTape :=
-  { consts := #[200, 1, 6], ops := #[.load .b8 8, .bin .ltu 3 0, .guard 4 true, .bin .add 3 1, .store .b8 6 8, .out 2 0], calls := #[], ros := #[] }
-
-/-- `ldxdw r1, [r10-8]; jge r1, 200, fail; add64 r1, 1; stxdw [r10-8], r1; mov64 r0, 1; exit; fail: mov64 r0, 0; exit` -/
-def text : ByteArray := ⟨#[
-  0x79, 0xa1, 0xf8, 0xff, 0, 0, 0, 0,  0x35, 0x01, 0x04, 0x00, 200, 0, 0, 0,  0x07, 0x01, 0, 0, 1, 0, 0, 0,  0x7b, 0x1a, 0xf8, 0xff, 0, 0, 0, 0,
-  0xb7, 0, 0, 0, 1, 0, 0, 0,  0x95, 0, 0, 0, 0, 0, 0, 0,  0xb7, 0, 0, 0, 0, 0, 0, 0,  0x95, 0, 0, 0, 0, 0, 0, 0]⟩
-
-def notes : TapeCode :=
-  { inputs := #[(511, 8)], acts := [.step, .bind 1 0, .test 2, .step, .bind 1 3, .step, .stop], fail := 6,
-    puts := [{ w := .b8, a := 8, x := .word 511, d := none }], units := .lit 6 }
-
-theorem accepted : (verifyProgramWithConfig .v0 text 0 (.forVersion .v0)).toOption.isSome = true := by decide +kernel
-def prog : VerifiedProgram := (verifyProgramWithConfig .v0 text 0 (.forVersion .v0)).toOption.get accepted
-theorem verified : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) = .ok prog := by
-  have key : ∀ (x : Except VerifyError VerifiedProgram) (h : x.toOption.isSome = true), x = .ok (x.toOption.get h) := by
-    intro x h; cases x with
-    | ok p => rfl
-    | error e => cases h
-  exact key _ accepted
-
-theorem compiled : Compiled tape text prog notes := ⟨verified, by decide +kernel, by decide +kernel⟩
-
-/-- Notes that leave the guard out, a result read from a word the code never wrote, and one that is stored elsewhere: refused. -/
-theorem untested_refused : codeOk prog tape { notes with acts := [.step, .bind 1 0, .step, .step, .bind 1 3, .step, .stop] } = false := by decide +kernel
-theorem unwritten_refused : codeOk prog tape { notes with puts := [{ w := .b8, a := 8, x := .word 510, d := none }] } = false := by decide +kernel
-theorem misplaced_refused : codeOk prog tape { notes with puts := [{ w := .b8, a := 16, x := .word 511, d := none }] } = false := by decide +kernel
-
-end Witness
 end Trjitt.Decompile.TapeCode

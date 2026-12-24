@@ -637,6 +637,7 @@ import Trjitt.Decompile.PathWindow
 import Trjitt.Decompile.TapeRun
 import Trjitt.Decompile.TapeMachine
 import Trjitt.Decompile.TapeKept
+import Trjitt.Decompile.TapeWitness
 import Trjitt.Decompile.SkewWindow
 import Trjitt.PoolFissionClmm
 import Trjitt.Gpu.SimtMasked

@@ -4324,7 +4324,10 @@ typedef struct FxKept {
     uint32_t     n_inner, ret_len;      /* of a call: the calls it makes in turn, and what it returns */
     uint8_t      ret_program[32];
     const FxMemoPlan *memo;     /* how to run it with a memo, or NULL */
+    const FxProved *code;       /* its proved code */
+    const uint8_t (*ro)[32];    /* the hashes of the programs whose data it reads */
     const struct FxTree *tree;  /* it and paths of its structure that were published before it, as one; or NULL */
+    const struct FxTree *joined;    /* the same as proved code */
 } FxKept;
 
 #define FX_KIN_PATHS 48U
@@ -4332,7 +4335,9 @@ typedef struct FxKept {
 #define FX_KIN_CHUNKS 1024U
 #define FX_SHARED_KIN 2048U             /* structures of a store in shared memory, */
 #define FX_PATH_ROOM  (4U << 20)        /* and what has to be left of either memory to record another path */
-typedef struct FxTree { FxTapeFn fn; const FxLog *log; const FxMemoPlan *memo; uint32_t n, path[FX_TREE_PATHS], n_inner; } FxTree;     /* `n_inner`: the most of any */
+/* Several paths of one structure as one. `code`: their proved code; else `fn`, `log` and `memo`, of the generator in `pool_fission_jit.c`.
+ * `n_inner`: the most calls of any; `words`: what the longest log of any takes. */
+typedef struct FxTree { FxTapeFn fn; const FxLog *log; const FxMemoPlan *memo; const FxProved *code; uint32_t n, path[FX_TREE_PATHS], n_inner, words; } FxTree;
 
 /* A structure. All of it but `path`, `tree`, `first` and `n_path` is as it was before anybody could see it. */
 typedef struct FxKin {
@@ -4341,7 +4346,7 @@ typedef struct FxKin {
     FxKinAcct  *acct;
     uint64_t    cu_limit;               /* the limit of its transactions, where the structure decides it */
     uint32_t    path[FX_KIN_PATHS];     /* numbers of published paths, + 1; 0 is a free place */
-    const FxTree *tree;                 /* of published paths only, or NULL */
+    const FxTree *tree, *proved;        /* of published paths only, or NULL; the second as proved code */
     uint32_t    first, n_path;          /* the place of the one that held last; how many there are */
     uint32_t    evict;                  /* the place that makes room next */
     uint32_t    next;                   /* in its bucket, + 1 */
@@ -4368,6 +4373,7 @@ typedef struct FxStripe { uint64_t n_run, n_held, n_tried, pad[5]; } FxStripe;
 struct TrjittPathStore {
     TrjittFissionBatch b;               /* what the folding code works on: it has no batch */
     int                shared;          /* it lies in `arena`, with all that a run looks at */
+    int                memos;           /* `trjitt_path_store_unproved_memos` */
     FxArena            arena;
     FxClass            cls;
     FxKept            *kept; uint32_t n_kept, cap_kept;
@@ -4625,16 +4631,6 @@ static void fx_returned(const FxKept *p, const FxEnv *env, const FxWith *with) {
     uint64_t left_[left_##_n];                                                                                \
     left_[0] = left_[1] = 0ULL
 
-/* Interpreted: only in a store that is one process's own. */
-static __attribute__((noinline)) int fx_kept_interpret(const FxTapeX *x, FxSlots *slots, uint64_t *left) {
-    uint64_t few[1024], *v = few;
-    const size_t nv = (size_t)x->n_params + x->n_consts + x->n_ops + 8U;
-    if (nv > 1024U && !(v = (uint64_t *)malloc(nv * 8U))) return 0;
-    const int held = fx_tape_run(x, slots, NULL, left, v) != 0;
-    if (v != few) free(v);
-    return held;
-}
-
 static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, FxEnv *env, FxSlots *slots, const FxWith *with, TrjittPathOutcome *out) {
     const FxKept *p = &s->kept[pi];
     if (with->call && p->n_inner > with->call->room) return 0;
@@ -4645,8 +4641,7 @@ static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, F
     const int by_memo = fx_with_memo(p->memo, with, z, slots, left);
     if (by_memo == 0) return 0;
     if (by_memo > 0) { fx_store(p->memo->log, 0U, left, z, with); fx_kept_outcome(s, pi, z, left[0], out); fx_returned(p, env, with); return 1; }
-    if (p->x.fn) { if (!p->x.fn(slots, NULL, left)) { if (s->b.debug) fx_kept_where(p, pi, slots); return 0; } }
-    else if (!fx_kept_interpret(&p->x, slots, left)) return 0;
+    if (!fx_proved_run(p->code, slots, left, s->b.debug != 0)) { if (s->b.debug) fx_kept_where(p, pi, slots); return 0; }
     fx_store(p->x.log, 0U, left, z, with);
     fx_unstamp(with, z, p);
     fx_kept_outcome(s, pi, z, left[0], out);
@@ -4672,6 +4667,23 @@ static int fx_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTree *t, 
     fx_returned(&s->kept[t->path[left[1]]], env, with);
     return 1;
 }
+/* Run the paths of a tree as proved code. They all compare their units with one limit, the least of those that their outcomes leave:
+ * that of success, for which every ComputeBudget instruction has been taken. */
+static int fx_proved_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTree *t, const FxNorm *z, FxEnv *env, FxSlots *slots, const FxWith *with, TrjittPathOutcome *out) {
+    if (with->call && t->n_inner > with->call->room) return 0;
+    const TrjittSimErr ok = { TRJITT_SIM_OK, 0U, 0U };
+    const uint64_t limit = fx_limit_for(s, kin, z), budget = fx_norm_units(z, &ok);
+    if (limit < budget) return 0;
+    env->cu_limit = limit - budget;
+    uint64_t left[t->words];
+    if (!fx_proved_run(t->code, slots, left, 0)) return 0;
+    const FxKept *p = &s->kept[t->path[left[1]]];
+    fx_store(p->x.log, 0U, left, z, with);
+    fx_unstamp(with, z, p);
+    fx_kept_outcome(s, t->path[left[1]], z, left[0], out);
+    fx_returned(p, env, with);
+    return 1;
+}
 static inline int fx_tree_has(const FxTree *t, uint32_t path) {
     for (uint32_t i = 0U; t && i < t->n; i++) if (t->path[i] == path) return 1;
     return 0;
@@ -4684,7 +4696,7 @@ int trjitt_path_run_memo(TrjittPathStore *s, const TrjittSimTx *tx, const Trjitt
     return trjitt_path_run_call(s, tx, ac, stamps, clock, memo, NULL, out);
 }
 int trjitt_path_run_call(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, TrjittPathStamp *stamps, const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathCall *call, TrjittPathOutcome *out) {
-    const FxWith with = { memo, stamps, call };
+    const FxWith with = { s && s->memos ? memo : NULL, stamps, call };
     FxNorm z;
     if (!tx || !TRJITT_SIM_HOST_CALL_OF(tx->host_rules) != !call) return 0;
     if (!s || !tx || !ac || !clock || !out || !fx_norm(tx, ac, &z, 0)) return 0;
@@ -4698,11 +4710,12 @@ int trjitt_path_run_call(TrjittPathStore *s, const TrjittSimTx *tx, const Trjitt
     FxEnv env;
     env.clock = *clock;
     fx_slots(&z, &env, &slots);
-    const FxTree *tree = __atomic_load_n(&k->tree, __ATOMIC_ACQUIRE);
+    /* a run with a memo is the C generator's, in a store that allows it; the paths themselves run as proved code */
+    const FxTree *tree = with.memo ? __atomic_load_n(&k->tree, __ATOMIC_ACQUIRE) : __atomic_load_n(&k->proved, __ATOMIC_ACQUIRE);
     const uint32_t first = __atomic_load_n(&k->first, __ATOMIC_RELAXED);
     uint32_t tried = 0U;
     int held = 0;
-    if (tree) { tried++; held = fx_tree_run(s, ki, tree, &z, &env, &slots, &with, out); }
+    if (tree) { tried++; held = tree->code ? fx_proved_tree_run(s, ki, tree, &z, &env, &slots, &with, out) : fx_tree_run(s, ki, tree, &z, &env, &slots, &with, out); }
     for (uint32_t i = 0U; i <= FX_KIN_PATHS && !held; i++) {
         /* the one that held last, then the others */
         const uint32_t at = i ? i - 1U : first;
@@ -4738,6 +4751,7 @@ int trjitt_path_try_call(TrjittPathStore *s, uint32_t path, const TrjittSimTx *t
 static void fx_unlist(TrjittPathStore *s, uint32_t path) {
     FxKin *k = fx_kin_at(s, s->kept[path].kin);
     if (fx_tree_has(k->tree, path)) __atomic_store_n(&k->tree, NULL, __ATOMIC_RELEASE);
+    if (fx_tree_has(k->proved, path)) __atomic_store_n(&k->proved, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&s->kept[path].state, 2U, __ATOMIC_RELEASE);
     for (uint32_t i = 0U; i < FX_KIN_PATHS; i++) if (k->path[i] == path + 1U) {
         __atomic_store_n(&k->path[i], 0U, __ATOMIC_RELEASE);
@@ -4770,6 +4784,10 @@ void trjitt_path_publish(TrjittPathStore *s, uint32_t path, uint32_t tag) {
         int whole = t != NULL;
         for (uint32_t i = 0U; whole && i < t->n; i++) whole = s->kept[t->path[i]].state == 1U;
         if (whole) __atomic_store_n(&k->tree, t, __ATOMIC_RELEASE);
+        t = s->kept[path].joined;
+        whole = t != NULL;
+        for (uint32_t i = 0U; whole && i < t->n; i++) whole = t->path[i] == UINT32_MAX || s->kept[t->path[i]].state == 1U;
+        if (whole) __atomic_store_n(&k->proved, t, __ATOMIC_RELEASE);
         s->st.n_published++;
     }
     fx_unlock(&s->mu);
@@ -4841,17 +4859,15 @@ static uint32_t fx_keep_tape(TrjittPathStore *s, const FxRec *rec, FxKept *p, co
     ones = (uint8_t *)malloc(nv); none = (uint8_t *)calloc(nv, 1U); idx = (uint16_t *)calloc(nv, 2U);
     if (!ones || !none || !idx) goto done;
     memset(ones, 1, nv);
-    for (uint32_t c = 0U; c < sh->n_calls; c++) if (b->code && !sh->calls[c].native && !sh->calls[c].c.derive) sh->calls[c].native = fx_callee_code(b, sh, &sh->calls[c]);
+    for (uint32_t c = 0U; c < sh->n_calls && s->memos; c++) if (b->code && !sh->calls[c].native && !sh->calls[c].c.derive) sh->calls[c].native = fx_callee_code(b, sh, &sh->calls[c]);
     const FxLower L = { sh, ones, none, idx };
     if (fx_lower(&b->pool, &L, FX_TAPE_PATH, 0U, NULL, NULL, 0U, &p->x, 0) != 0) goto done;
-    if (s->shared) {
-        for (uint32_t c = 0U; c < sh->n_calls; c++) if (!sh->calls[c].native && !sh->calls[c].c.derive) { why = TRJITT_FISSION_BAIL_TAPE; goto done; }
+    if (s->shared && s->memos) {
         p->x.call = fx_call_site_native;
     }
     p->x.log = fx_log_of(p->x.ops, p->x.n_ops, 0U, fx_plan_take, &b->pool);
     if (!p->x.log) { why = TRJITT_FISSION_BAIL_TAPE; goto done; }
-    if (b->code) p->x.fn = fx_jit_tape(b->code, &p->x);
-    if (s->shared && !p->x.fn) { why = TRJITT_FISSION_BAIL_TAPE; goto done; }
+    if (b->code && s->memos) p->x.fn = fx_jit_tape(b->code, &p->x);
     if (p->x.fn) p->memo = fx_memo_plan(b->code, &p->x, 0U, fx_plan_take, &b->pool);
     if (b->debug && p->memo) fprintf(stderr, "fission: with a memo: %u of %u guards and calls can be left out, on %u words of %u units; %u values kept\n", p->memo->n_skip, p->memo->n_guards, p->memo->n_pieces, p->memo->n_units, p->memo->n_saved);
     why = 0U;
@@ -5192,6 +5208,77 @@ done:
     return tree;
 }
 
+/* ---- kept paths as proved code ---- */
+
+/* How long the memory of every slot is. */
+static void fx_slot_lens(const TrjittSimTx *tx, const TrjittPathAccount *ac, uint64_t len[FX_SLOTS]) {
+    memset(len, 0, FX_SLOTS * sizeof(*len));
+    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) len[a] = 8ULL + ac[a].data_len;
+    len[FX_SLOT_KEYS] = 32ULL * tx->static_accounts_len;
+    len[FX_SLOT_CLOCK] = sizeof(FxEnv);
+    for (uint32_t i = 0U; i < tx->instructions_len; i++) len[FX_SLOT_IX + i] = tx->instructions[i].data_len;
+}
+
+/* The code of `n` paths as one, or NULL. */
+static const FxProved *fx_prove_code(TrjittPathStore *s, const uint32_t *path, uint32_t n, const TrjittSimTx *tx, const TrjittPathAccount *ac, uint32_t *joined) {
+    const FxTapeX *x[FX_TREE_PATHS];
+    const uint8_t (*ro[FX_TREE_PATHS])[32];
+    uint64_t len[FX_SLOTS], words = 0ULL;
+    char why[128];
+    for (uint32_t i = 0U; i < n; i++) { x[i] = &s->kept[path[i]].x; ro[i] = s->kept[path[i]].ro; }
+    uint64_t *w = fx_lower_paths(s->prover, x, ro, n, ac, tx->static_accounts_len, &words, why);
+    if (!w) { if (s->b.debug) fprintf(stderr, "fission: no proved code for path %u and %u others: %s\n", path[0], n - 1U, why); return NULL; }
+    fx_slot_lens(tx, ac, len);
+    const FxProved *c = fx_proved_load(s->b.code, w, words, x, n, len, joined, fx_plan_take, &s->b.pool);
+    free(w);
+    return c;
+}
+
+/* Does the code of path `p` hold for the transaction it was recorded from? It may give up where its tape does not: at what a callee does that its copy does not
+ * follow. In a store whose code only other processes can run, they find out (`trjitt_path_try`). */
+static int fx_code_holds(const TrjittPathStore *s, const FxKept *p, const FxNorm *z, const TrjittSimSnapshot *snap) {
+    if (!fx_code_runs(s->b.code)) return 1;
+    FxSlots slots;
+    FxEnv env;
+    memset(&env, 0, sizeof(env));
+    if (trjitt_sim_snapshot_get_clock(snap, &env.clock) != 0) return 0;
+    env.cu_limit = FX_CU_MAX;
+    fx_slots(z, &env, &slots);
+    uint64_t left[p->x.log->words];
+    const int held = fx_proved_run(p->code, &slots, left, s->b.debug != 0);
+    if (!held && s->b.debug) fprintf(stderr, "fission: the code does not hold for the transaction it was recorded from\n");
+    return held;
+}
+
+/* Path `pi`, which was just recorded, and the published ones of its structure as one. */
+static const FxTree *fx_join_proved(TrjittPathStore *s, uint32_t pi, const TrjittSimTx *tx, const TrjittPathAccount *ac) {
+    const FxKin *k = fx_kin_at(s, s->kept[pi].kin);
+    uint32_t path[FX_TREE_PATHS], n = 0U, total = 0U, joined = 0U;
+    if (s->shared && fx_code_room(s->b.code) < 8U * FX_PATH_ROOM) return NULL;
+    for (uint32_t i = 0U; i <= FX_KIN_PATHS && n < FX_TREE_PATHS; i++) {
+        const uint32_t at = i ? __atomic_load_n(&k->path[i - 1U], __ATOMIC_ACQUIRE) : pi + 1U;
+        if (!at || (i && s->kept[at - 1U].state != 1U) || !s->kept[at - 1U].code) continue;
+        if (total + s->kept[at - 1U].x.n_ops > FX_TREE_OPS / 2U) continue;
+        total += s->kept[at - 1U].x.n_ops;
+        path[n++] = at - 1U;
+    }
+    if (n < 2U) return NULL;
+    const FxProved *c = fx_prove_code(s, path, n, tx, ac, &joined);
+    if (!c || (joined & (joined - 1U)) == 0U) return NULL;
+    FxTree *r = (FxTree *)fx_zalloc(&s->b.pool, sizeof(FxTree));
+    if (!r) return NULL;
+    r->code = c; r->n = n;
+    for (uint32_t i = 0U; i < n; i++) {
+        r->path[i] = (joined >> i) & 1U ? path[i] : UINT32_MAX;
+        if (r->path[i] == UINT32_MAX) continue;
+        const FxKept *p = &s->kept[path[i]];
+        if (p->n_inner > r->n_inner) r->n_inner = p->n_inner;
+        if (p->x.log->words > r->words) r->words = p->x.log->words;
+    }
+    if (s->b.debug) fprintf(stderr, "fission: %u of %u paths joined as proved code\n", (uint32_t)__builtin_popcount(joined), n);
+    return r;
+}
+
 int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, const TrjittSimTx *whole, const TrjittPathAccount *accts) {
     FxNorm z;
     if (whole && whole->address_table_lookups_len) return -(int64_t)TRJITT_FISSION_BAIL_LOOKUP_TABLE;
@@ -5203,7 +5290,7 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     if (s->n_kept == s->cap_kept) return -(int64_t)TRJITT_PATH_BAIL_FULL;
     if (s->shared && (s->n_kin == s->cap_kin || s->arena.cap - s->arena.used < FX_PATH_ROOM || fx_code_room(s->b.code) < FX_PATH_ROOM)) return -(int64_t)TRJITT_PATH_BAIL_FULL;
     const uint64_t t0 = fx_now(), h = fx_kin_hash(tx, ac);
-    uint64_t cert_ns = 0ULL;
+    uint64_t cert_ns = 0ULL, code_ns = 0ULL;
     uint32_t why = TRJITT_FISSION_BAIL_ENGINE, ki, n_hot = 0U;
     int64_t rc = 0;
     const uint32_t n = tx->static_accounts_len;
@@ -5277,8 +5364,8 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     const FxShape *sh = NULL;
     const uint32_t shapes = s->b.n_shapes;
     why = fx_keep_tape(s, &rec, p, &sh);
-    if (s->b.debug) fprintf(stderr, "fission: kept path %u of structure %u: reason %u, %u instructions, %u nodes, %u guards, %u stores; tape of %u operations, %u constants%s, %zu bytes of code\n",
-                            s->n_kept, ki, why, (uint32_t)rp.insns, rec.raw.n_nodes, rec.raw.n_guards, rec.raw.n_sinks, p->x.n_ops, p->x.n_consts, p->x.fn ? "" : ", interpreted", fx_code_bytes(s->b.code));
+    if (s->b.debug) fprintf(stderr, "fission: kept path %u of structure %u: reason %u, %u instructions, %u nodes, %u guards, %u stores; tape of %u operations, %u constants, %zu bytes of code\n",
+                            s->n_kept, ki, why, (uint32_t)rp.insns, rec.raw.n_nodes, rec.raw.n_guards, rec.raw.n_sinks, p->x.n_ops, p->x.n_consts, fx_code_bytes(s->b.code));
     fx_pool_free(&raw);
     if (!why && s->b.n_shapes == shapes) for (uint32_t i = 0U; i < s->n_kept && !why; i++) {
         const FxKept *o = &s->kept[i];
@@ -5291,21 +5378,37 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     if (fx_cert_path(s->prover, &rp, &p->x, tx, ac, &all) != 1) why = TRJITT_PATH_BAIL_UNPROVED;
     cert_ns = fx_now() - t1;
     if (why) goto done;
+    /* and only one with code that is proved to do what the path does */
+    {
+        const uint64_t t2 = fx_now();
+        uint32_t n_ro = 0U, joined = 0U;
+        const uint32_t one = s->n_kept;
+        for (uint32_t i = 0U; i < p->x.n_ops; i++) if (p->x.ops[i].op == TRJITT_FX_ROLOAD && p->x.ops[i].imm >= n_ro) n_ro = p->x.ops[i].imm + 1U;
+        uint8_t (*ro)[32] = (uint8_t (*)[32])fx_zalloc(&s->b.pool, (size_t)(n_ro + 1U) * 32U);
+        for (uint32_t i = 0U; ro && i < n_ro; i++) for (uint32_t f = 0U; f < rp.cert->n_progs; f++) if (rp.cert->prog[f] == p->x.ro[i]) { memcpy(ro[i], rp.cert->elf_sha256[f], 32U); break; }
+        p->ro = (const uint8_t (*)[32])ro;
+        p->code = ro ? fx_prove_code(s, &one, 1U, tx, ac, &joined) : NULL;
+        code_ns = fx_now() - t2;
+        if (!p->code || !fx_code_holds(s, p, &z, snap)) { why = TRJITT_PATH_BAIL_NO_CODE; goto done; }
+    }
     rc = (int64_t)s->n_kept;
     p->tree = fx_tree_of(s, s->n_kept);
+    { const uint64_t t2 = fx_now(); p->joined = fx_join_proved(s, s->n_kept, tx, ac); code_ns += fx_now() - t2; }
 done:
     free(mask);
     fx_lock(&s->mu);
-    if (why) { s->st.n_given_up++; s->st.n_unproved += why == TRJITT_PATH_BAIL_UNPROVED; rc = -(int64_t)why; }
+    if (why) { s->st.n_given_up++; s->st.n_unproved += why == TRJITT_PATH_BAIL_UNPROVED; s->st.n_no_code += why == TRJITT_PATH_BAIL_NO_CODE; rc = -(int64_t)why; }
     else {
         const FxKept *p = &s->kept[s->n_kept];
-        s->st.n_native += p->x.fn != NULL; s->st.ops += p->x.n_ops; s->st.windows += rp.n_win; s->st.n_recorded++;
+        s->st.n_native++; s->st.ops += p->x.n_ops; s->st.windows += rp.n_win; s->st.n_recorded++;
         __atomic_store_n(&s->n_kept, s->n_kept + 1U, __ATOMIC_RELEASE);
     }
-    s->st.record_ns += fx_now() - t0; s->st.certify_ns += cert_ns;
+    s->st.record_ns += fx_now() - t0; s->st.certify_ns += cert_ns; s->st.code_ns += code_ns;
     fx_unlock(&s->mu);
     return rc;
 }
+
+void trjitt_path_store_unproved_memos(TrjittPathStore *s) { if (s) s->memos = 1; }
 
 static void *fx_store_zalloc(TrjittPathStore *s, size_t n) {
     if (!s->shared) return calloc(1U, n);

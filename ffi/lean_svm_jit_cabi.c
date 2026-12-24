@@ -3891,6 +3891,34 @@ TRJITT_CABI_API int32_t trjitt_certify_fission_tape(
     return (rc <= 1U) ? (int32_t)rc : -1;
 }
 
+extern lean_object *trjitt_cabi_lower_tapes(lean_obj_arg programs, lean_obj_arg words, uint32_t arch);
+
+TRJITT_CABI_API int64_t trjitt_lower_tapes(
+    TrjittCertProgram *const *programs, uint32_t n_programs, const uint64_t *words, uint64_t n_words, uint64_t *out, uint64_t cap
+) {
+    if (words == NULL || n_words == 0ULL || n_words > (SIZE_MAX >> 4) || (n_programs != 0U && programs == NULL) || (cap != 0ULL && out == NULL)) return -1;
+    for (uint32_t i = 0U; i < n_programs; i++) if (programs[i] == NULL) return -1;
+    if (!cabi_ensure_lean_thread()) return -10;
+    lean_object *ps = lean_alloc_array(n_programs, n_programs);
+    for (uint32_t i = 0U; i < n_programs; i++) {
+        lean_inc((lean_object *)programs[i]);
+        lean_array_set_core(ps, i, (lean_object *)programs[i]);
+    }
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint32_t arch = 1U;
+#else
+    const uint32_t arch = 2U;
+#endif
+    lean_object *r = trjitt_cabi_lower_tapes(ps, trjitt_mk_lean_byte_array((const uint8_t *)words, (size_t)n_words * 8U), arch);
+    const size_t bytes = lean_sarray_size(r), n = (bytes + 7U) / 8U;
+    if ((uint64_t)n <= cap && n != 0U) {
+        out[n - 1U] = 0ULL;
+        memcpy(out, lean_sarray_cptr(r), bytes);
+    }
+    lean_dec_ref(r);
+    return (int64_t)n;
+}
+
 extern lean_object *trjitt_cabi_certify_account_roles(lean_obj_arg programs, lean_obj_arg words);
 
 TRJITT_CABI_API int32_t trjitt_certify_account_roles(

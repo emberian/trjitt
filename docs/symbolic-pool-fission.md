@@ -14,8 +14,8 @@ No program is named in either method. The swap arithmetic, the fee tiers and the
 | | Proved in Lean | Tested |
 | :--- | :--- | :--- |
 | Split execution | The three-phase method, for whole transactions with the calls between their programs, made from certified traces (`certified_cpi_batch_fission_sound`) | The C engine, against execution in order |
-| Synthesized traces | Every single trace, before it may run (`certifyFissionTape_sound`) | The recorder, the comparison of forms, the native code of whole-transaction traces |
-| A chain of transactions on private copies, committed once | That it is the chain in order (`window_serial`), down to the x86-64 processor for traces whose code is proved (`window_x64`) | The C that takes the fee, compares shapes and copies accounts |
+| Synthesized traces | Every single trace, before it may run (`certifyFissionTape_sound`), and its machine code on x86-64 and ARM64 (`x64_paths_run`, `arm64_paths_run`) | The recorder, the comparison of forms, setting up a run of the code and storing its results |
+| A chain of transactions on private copies, committed once | That it is the chain in order (`window_serial`), down to the x86-64 processor for traces that derive no addresses (`window_x64`) | The C that takes the fee, compares shapes and copies accounts |
 | Code of a trace, for a program without inner calls | The code, for every trace (`kept_sound`) and as machine code (`image_x64`, `image_arm64`) | Gathering its inputs and writing its results |
 | Merged trace graphs | Every graph and all code that is synthesized, without a check when it is made, and taking a run back (`kept_kind_sound`) | Setting up a run and reading its result (`ffi/kind_run.h`) |
 
@@ -69,7 +69,7 @@ A class of fewer than eight members gets only the three recordings of its family
 
 **Phase 3, parallel.** Own accounts take the recorded image with the member's own bytes and the computed ones filled in. Compute units are the recorded number corrected by what the callees, the choices and the bump searches cost on the actual values. A transaction that would run past its budget is sent back to Phase 2 for full execution.
 
-**Native code.** On x86-64 all tapes are compiled (`sim/pool_fission_jit.c`): nine registers allocated by next use, comparisons folded into the guards that follow them, the hardware divider for 128-bit division by 64-bit divisors. Callees are compiled from their sBPF with an instruction count per basic block; memory is reached only at addresses a dataflow pass has shown to be constants naming initialized bytes, and a callee it cannot show that for stays interpreted. The interpreter of the same tapes serves other machines and, with `native = 2`, runs beside the native code and compares.
+**Native code.** On x86-64 the tapes of a batch are compiled by a generator written in C (`sim/pool_fission_jit.c`), which is tested and not proved; [synthesized traces](#from-a-trace-to-proved-code) do not use it. It has nine registers allocated by next use, comparisons folded into the guards that follow them, the hardware divider for 128-bit division by 64-bit divisors. Callees are compiled from their sBPF with an instruction count per basic block; memory is reached only at addresses a dataflow pass has shown to be constants naming initialized bytes, and a callee it cannot show that for stays interpreted. The interpreter of the same tapes serves other machines and, with `native = 2`, runs beside the native code and compares.
 
 ## What it was checked against
 
@@ -307,6 +307,8 @@ Nanoseconds per transaction, lookup included, on one isolated Zen 5 core at 4 GH
 
 A transaction that no trace holds for finds that out later with a memo, in the worst case measured 1.2 microseconds later; executing it in full takes hundreds. A trace takes about twice the memory for code.
 
+**A store uses memos only when it is told to** (`trjitt_path_store_unproved_memos`, before anything is recorded), because these blocks are the one piece of code for traces that is not proved. In any other store a memo that is passed makes no difference, and the C generator is not run. The numbers above are of code that the C generator wrote for both columns.
+
 ### The certificate
 
 The recorder is C and not proved. What it records is checked. Once it has a tape, `trjitt_path_record` hands it to `trjitt_certify_fission_tape`, with the ELF files of the programs and the *shape* of the transaction: its accounts (address where it is fixed, owner, length, rights), its instructions, and which of their bytes vary. The checker runs the whole transaction symbolically on the tape's own values. It lays out each program's input itself, follows the calls programs make to each other to any depth, the System program's transfers and account creations inside them, return data, address derivation, sysvars and logs. It accepts only if the tape's guards decide every branch, address and division, and its stores, result and units are the transaction's. The recorder's hints are not trusted.
@@ -322,7 +324,7 @@ Only a trace that was proved is stored; `TrjittPathStats.n_unproved` counts the 
 
 The error a certificate names is checked as well: a trace that reports an error for a transaction that ends well is refused, and so is the opposite.
 
-Outside the theorem: that a transaction on a trace has its shape, which the store compares; what the runtime checks around programs (fee, rent, balances, who may write to an account); and the native code that `sim/pool_fission_jit.c` makes of a tape.
+Outside the theorem: that a transaction on a trace has its shape, which the store compares; what the runtime checks around programs (fee, rent, balances, who may write to an account); and the C that sets up a run of a trace's code and stores what it computed (`sim/pool_fission_proved.c`).
 
 ### Accounts that need no order
 
@@ -351,11 +353,30 @@ One thing the roles do not say by themselves: an account that a trace *keeps* ma
 
 ### From a trace to proved code
 
-For one run of a program that calls no other, that last gap is closed. `trjitt_keep_run` records the run with a recorder written in Lean, which drives the checker's own step function and notes each decision it asks for; has the trace certified; writes it as an sBPF program on ten registers and one stack frame; and has that program checked against the tape. Nothing in the recorder or the code writer is trusted.
+A trace that is certified is compiled by the library's own compiler, like any program, and what runs is proved to do what the trace says. That holds for traces of whole transactions, with all the calls between their programs, for traces of single calls, and for several traces of one form joined into one; on x86-64 and on ARM64.
 
-The sBPF program goes through the library's compiler like any other. [`ExportsProved.lean`](../Trjitt/ExportsProved.lean) covers that part: `registries_export` says that the C interface returns an image of the compiler that the theorems are about, and `image_x64` and `image_arm64` that running it gives what the interpreter computes. `kept_sound` ([`TapeKept.lean`](../Trjitt/Decompile/TapeKept.lean)) says the rest: if the code ends with 1 on other accounts of the same shape, the program, started with any budget above the trace's own and at any depth of calls, runs to the accounts and the units that the code's results give, or fails with the error it names. `kept_returns` adds the return data.
+1. **Written as sBPF.** [`TapeLower.lean`](../Trjitt/Decompile/TapeLower.lean) writes the traces as one sBPF program on ten registers and one stack frame. The words of the accounts that the guards read lie in the frame when it starts. Facts that several traces need are tested once, and where two want the opposite of each other the program forks. A function that a trace runs again, such as a 128-bit division, is copied into the program with its loops, and counts its instructions there ([`TapeCopy.lean`](../Trjitt/Decompile/TapeCopy.lean)). Derived addresses are asked of the standard system calls.
+2. **Checked.** None of this is trusted. `codeOk` ([`TapeCode.lean`](../Trjitt/Decompile/TapeCode.lean)) follows the program that the verifier makes of the text, with notes the writer left, and accepts it only if every way through it is a trace that was asked for. `code_sound` ([`TapeCompiled.lean`](../Trjitt/Decompile/TapeCompiled.lean)): if a run ends with `n + 1`, trace `n` holds on the accounts, and its stores, units and return data are the ones the frame has.
+3. **Compiled.** The program goes through the optimizer and `compileFor`. `x64_paths_run` ([`TapeRun.lean`](../Trjitt/Decompile/TapeRun.lean)) and `arm64_paths_run` ([`TapeMachine.lean`](../Trjitt/Decompile/TapeMachine.lean)) say what a call of the image does, wherever the host has put it, and `path_does_what_programs_do` puts the certificate in front: then the programs of the transaction, on the reference machine, come to the same accounts and units, or to the recorded error. `native_x64` and `native_arm64` say that the bytes the library makes are these images.
 
-Traces of one program that share a beginning can be merged into a tree, which is certified leaf by leaf (`certifyFissionTree_sound`). Runs with inner calls are not covered, and no host calls `trjitt_keep_run` yet.
+The code writes nothing but its own stack. It ends with 0 when no trace holds, and then no account has changed. When one holds, [`pool_fission_proved.c`](../sim/pool_fission_proved.c) takes the results from the frame and stores them, or hands them to the host. That C is what is left to trust here: that it puts the inputs where the program expects them, maps each account at its place with its length, answers the two system calls, and stores the results in the order given.
+
+**What has no code is not kept.** `TrjittPathStats.n_no_code` counts such traces, and the transaction is executed in full. There are two reasons. A function that is run again is followed anew for every chain of calls that leads to it, so one that calls others in many places, several levels deep, becomes too large; the tick arithmetic of a concentrated-liquidity program is like that. And a copy gives up where it was not followed, for instance where a function formats a message for a panic; if that happens on the very transaction the trace was recorded from, the trace is refused. Of 129 traces from 27 captured transactions of four venues, 6 have no code, all of them of concentrated-liquidity swaps.
+
+Nanoseconds for one transaction, lookup included, on one isolated Zen 5 core at 4 GHz (24 December 2026, 30,000 runs each on the state the last one left), and what the C generator needed for the same traces before:
+
+| Trace | Operations | Proved code | C generator | Ratio | In full |
+|---|---:|---:|---:|---:|---:|
+| Concentrated liquidity, 1 | 2,234 and 3,802 | 596 | 394 to 402 | 1.5 | 190,000 |
+| Concentrated liquidity, 2 | 1,730 | 1,129 | 499 to 582 | 2.1 | 219,000 |
+| Meteora | 1,381 and 1,728 | 1,310 | 507 to 508 | 2.6 | 272,000 |
+| PumpSwap, 1 | 6,752 | 5,146 | 1,540 to 1,582 | 3.3 | 410,000 |
+| Prop AMM | 3,249 | 4,444 | 1,187 to 1,211 | 3.7 | 309,000 |
+| PumpSwap, 2 | 7,548 | 5,949 | 1,108 to 1,186 | 5.2 | 430,000 |
+
+"In full" is the transaction executed by the simulation engine, the mean of a few runs. The proof costs speed here, against the C generator. A good third of what is left goes into finding addresses: the functions that a trace runs again work on the stack addresses they had in the transaction, which lie outside of the frame that the compiler reaches directly. Without the optimizer the same code took up to three times as long. Recording such a transaction, with the certificate and the code, took 0.1 to 0.7 seconds on that core.
+
+`trjitt_keep_run` does the same for one run of one program from its ELF file, with a recorder written in Lean that drives the checker's own step function. `kept_sound` ([`TapeKept.lean`](../Trjitt/Decompile/TapeKept.lean)) is its theorem, for any budget above the trace's own and at any depth of calls, and `kept_returns` adds the return data.
 
 ### Many transactions, one commit
 
@@ -373,7 +394,7 @@ It is one theorem about all chains of certified traces, so there is nothing to c
 
 The bound belongs to that execution: the longest way between two such places in it. No one figure for all chains is proved. The proof composes the two layers by [`SkewSpan.lean`](../Trjitt/SkewSpan.lean), after François-René Rideau's *Towers*: a layer has places to start and places to look, which may differ; and a state of the composite is a state of both with a future that the two have in common, so that either may be ahead. `Branch.no_simulation` in the same file is a warning that goes with it: going ahead silently past an input that has not been read yet is wrong, even if nobody can see it.
 
-`window_x64` is about the code of `trjitt_keep_run`. The code for whole transactions with inner calls comes from the C generator `sim/pool_fission_jit.c`; for it `window_serial` holds as far as that code does what its tape says.
+`window_x64` is about code that asks the runtime for no addresses, since its machines know no system calls, and about images made without the optimizer. A trace that derives addresses has `x64_paths_run` for each transaction, and `window_serial` for the chain.
 
 `tests/run_lean.sh tests/PathWindow.lean` runs a chain in both ways and compares, and shows that one which forgets its copies is found out.
 
@@ -482,7 +503,7 @@ cc -std=gnu17 -O3 -pthread -Iinclude -Isim -Itests tests/clmm_batch_conformance.
 
 ```
 cc -std=gnu17 -O3 -march=native -pthread -Iinclude -Isim \
-   tests/pool_fission_conformance.c sim/pool_fission.c sim/pool_fission_slice.c sim/pool_fission_jit.c \
+   tests/pool_fission_conformance.c sim/pool_fission.c sim/pool_fission_slice.c sim/pool_fission_jit.c sim/pool_fission_proved.c \
    sim/pool_fission_pda.c sim/pool_fission_cert.c sim/trjitt_sim_engine.c \
    -L.lake/build/lib -lleansvm_jit -lm -o pool_fission_conformance
 FISSION_INTRINSICS=1 FISSION_THREADS=8 ./pool_fission_conformance ELF_DIR SELL.bin BUY.bin 65536
@@ -497,6 +518,7 @@ FISSION_INTRINSICS=1 FISSION_THREADS=8 ./pool_fission_conformance ELF_DIR SELL.b
 - An own account hashed by anything but a program-address derivation (`sol_sha256` of an address, say) pins the recording to one user; the engine gives such a family up after three tries and executes it in full.
 - A batch puts no message into a normal form, as a store of traces does: two transactions with their ComputeBudget instructions in different places are of two families.
 - A fee payer that cannot pay and builtin instructions other than System transfer and account creation on symbolic operands have no recording.
-- The code generator for whole-transaction traces is x86-64 only, and it is C.
+- A function with many calls inside of calls has no proved copy, so a trace that runs it again is not kept.
+- The blocks that a memo leaves out, and the tapes of batches, come from a code generator in C, for x86-64 only.
 - The simulation engine does not check rent exemption at the end of a transaction; neither does this unless `keep_rent_exempt` is set.
 - No host runs merged trace graphs, and they do not cross calls between programs.

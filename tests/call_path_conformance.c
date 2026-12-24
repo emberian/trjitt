@@ -31,6 +31,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec; }
 static uint64_t rs = 1ULL;
@@ -148,7 +149,7 @@ static void at_home(Call *c) { c->ix.accounts = c->refs; c->ix.data = c->data; c
 
 typedef struct Tally { uint64_t calls, held, inner, inner_held, failed, bad, returned, recorded, unproved, given_up, changed, changed_held, path_ns, full_ns, spun, placed, untouched, runs, wrote, in_accounts; uint64_t by_height[10], bails[128]; } Tally;
 static Tally T;
-static uint32_t brk;
+static uint32_t spoil;
 
 static const char *differs(const Call *c, uint8_t *const *mem, const TrjittPathOutcome *o, const TrjittPathCall *r, const TrjittSimResult *res) {
     if (o->err.kind != res->err.kind || o->err.custom_code != res->err.custom_code) return "outcome";
@@ -177,7 +178,7 @@ static void host_write(void *user, uint32_t a, uint64_t off, const void *bytes, 
 /* The same lookup on accounts that cannot be written. `was`: whether a path held and what it gave, in `cp`. */
 static const char *in_place(TrjittPathStore *ps, const Call *c, const TrjittPathAccount *like, const TrjittSimClock *clock, int was, const TrjittPathOutcome *o, uint8_t *const *cp) {
     static TrjittPathCall r;
-    const size_t page = 4096U;
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     TrjittPathAccount ac[TRJITT_SIM_MAX_TX_ACCOUNTS];
     uint8_t *map[TRJITT_SIM_MAX_TX_ACCOUNTS];
     size_t size[TRJITT_SIM_MAX_TX_ACCOUNTS];
@@ -262,7 +263,7 @@ static int one(TrjittPathStore *ps, TrjittSimProgramStore *st, const char *dir, 
     if (h) {
         const char *why = in_place(ps, c, ac, clock, 1, &out, cp);
         if (why) { T.bad++; printf("%s: height %u: %s differs\n", name, c->height, why); }
-        if (brk && r.ret_len) r.ret[r.ret_len - 1U] ^= 1U; else if (brk) cp[0][8U * (c->len[0] != 0ULL)] ^= 1U;
+        if (spoil && r.ret_len) r.ret[r.ret_len - 1U] ^= 1U; else if (spoil) cp[0][8U * (c->len[0] != 0ULL)] ^= 1U;
         const char *what = differs(c, cp, &out, &r, res);
         if (what) { T.bad++; if (T.bad < 20U) printf("%s: height %u: %s differs (error %u/%u, %" PRIu64 " units, %u calls, %u returned; executed %u/%u, %" PRIu64 ", %u, %u)\n", name, c->height, what, out.err.kind, out.err.custom_code, out.units_consumed, r.n_calls, r.ret_len,
                                              res->err.kind, res->err.custom_code, res->units_consumed, res->inner_ix_count, res->return_data.len); }
@@ -304,7 +305,7 @@ static int one(TrjittPathStore *ps, TrjittSimProgramStore *st, const char *dir, 
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: call_path_conformance ELF_DIR ROUNDS FIXTURE.bin...\n"); return 2; }
     const uint32_t rounds = (uint32_t)strtoul(argv[2], NULL, 10), spin = env_u("CALLS_SPIN", 0U);
-    rs = env_u("CALLS_SEED", 1U); brk = env_u("CALLS_BREAK", 0U);
+    rs = env_u("CALLS_SEED", 1U); spoil = env_u("CALLS_BREAK", 0U);
     TrjittSimProgramStore *st = trjitt_sim_program_store_new();
     TrjittSimOptions o;
     memset(&o, 0, sizeof(o));

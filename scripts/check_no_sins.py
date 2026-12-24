@@ -9,7 +9,7 @@ Fails non-zero if any Lean / C file reintroduces:
    - `ByteArray.mk (Array.replicate` (banned across all `Trjitt/**/*.lean` — use `zeroByteArray`)
    - `HashMap String`
    - Hidden runtime translation validators (`ValidBool`, `isReachClosed`, `checkEnvelopeSound`)
-3. Internal infra / hostname / path leaks across tracked repository files.
+3. Internal infra / hostname / path leaks, and merge conflict markers, across tracked repository files.
 4. A Lean module under `Trjitt/` that neither the library, an executable nor a test imports. No build compiles it, so it can
    be wrong without anybody noticing.
 """
@@ -38,6 +38,8 @@ REARCH_SINS = [
     (re.compile(r"HashMap\s+String\b"), "string-keyed `HashMap String` assembler in `Ir/` or `Backend/`"),
     (re.compile(r"\b(?:webMapValidBool|ValidBool|isReachClosed|checkEnvelopeSound)\b"), "hidden runtime translation validator"),
 ]
+
+CONFLICT_MARKER = re.compile(r"^(?:<<<<<<<|>>>>>>>) ", re.M)
 
 LEAK_PATTERNS = [
     re.compile(r"\b(?:tokeman|xbus|persvati|hbox|dregg-forge|antigravity|claude-501)\b", re.I),
@@ -150,6 +152,8 @@ def main() -> int:
         if rel_s.startswith("scripts/check_no_sins.py"):
             continue
         raw = p.read_text(errors="replace")
+        for m in CONFLICT_MARKER.finditer(raw):
+            errors.append(f"{rel_s}:{raw.count(chr(10), 0, m.start()) + 1}: merge conflict marker")
         for rx in LEAK_PATTERNS:
             for m in rx.finditer(raw):
                 line_no = raw.count("\n", 0, m.start()) + 1

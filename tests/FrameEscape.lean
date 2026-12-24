@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.Arm64WholeSim
 
 /-!
@@ -8,11 +9,13 @@ stack in a loop and accesses `[r10]`. The guest semantics halts at the access, p
 of both pipelines runs in the LNSym model and must halt there too, with the same fault, and leave
 the host memory on both sides of the stack alone.
 
-    lake exe trjitt-frame-escape
+    tests/run_lean.sh tests/FrameEscape.lean
+
+or, compiled, `lake exe trjitt-frame-escape`.
 -/
 
 open Trjitt.Emit.Arm64Stepper Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Backend.Arm64Emit
-open Trjitt.Backend.Arm64WholeSim.LoopFrameCfg Trjitt.EndToEnd Trjitt.Ir
+open Trjitt.EndToEnd
 open Trjitt.Backend.Arm64ExtStepper Trjitt.Tactics Trjitt.Tactics.LnsymSim
 
 def slot (opc dst src : UInt8) (off : Int16) (imm : Int32) : List UInt8 :=
@@ -25,6 +28,26 @@ def slot (opc dst src : UInt8) (off : Int16) (imm : Int32) : List UInt8 :=
 def text (access : List UInt8) (back : Int32) : ByteArray :=
   ⟨(slot 0xb7 1 0 0 3 ++ slot 0x07 10 0 0 (-4096) ++ access ++ slot 0x07 10 0 0 back ++
     slot 0x07 1 0 0 (-1) ++ slot 0x55 1 0 (-5) 0 ++ slot 0x95 0 0 0 0).toArray⟩
+
+/-- The guest: 100 units, and one page of stack. -/
+def startVm : VmState where
+  regs   := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000]
+  pc     := 0
+  cu     := 100
+  frames := #[]
+  mem    := {
+    rodata := { vaddr := 0, data := ByteArray.empty, writable := false }
+    stack  := { vaddr := 0x200000000, data := zeroByteArray 4096, writable := true }
+    heap   := { vaddr := 0x300000000, data := ByteArray.empty, writable := true }
+    input  := { vaddr := 0x400000000, data := ByteArray.empty, writable := true } }
+
+/-- The host's state at the call of the image: it is loaded at `0x10000`, the context is at `0x20000`, and the stack at `0x60000`. -/
+def entryWithStack (buf : ByteArray) : ArmState :=
+  let s := Trjitt.Backend.Arm64MemCallProofs.entry buf
+  let s := write_mem_bytes 8 (0x20000#64 + 0x78#64) 0x60000#64 s
+  let s := write_mem_bytes 8 (0x20000#64 + 0x80#64) 4096#64 s
+  let s := write_mem_bytes 8 (0x20000#64 + 0xC8#64) 0x60000#64 s
+  write_mem_bytes 8 (0x20000#64 + 0xD0#64) 4096#64 s
 
 def ctxWord (n : Nat) (off : Nat) (s : ArmState) : Nat :=
   (read_mem_bytes n (0x20000#64 + BitVec.ofNat 64 off) s).toNat
@@ -47,8 +70,7 @@ def check (ver : Version) (name : String) (access : List UInt8) (back : Int32) :
   match verifyProgramWithConfig ver t 0 (.forVersion ver) with
   | .error e => IO.println s!"{name}: rejected {repr e}"; return false
   | .ok prog =>
-    let vm0 := { loopVm0 with regs := loopVm0.regs.set! 10 0x200001000 }
-    let .halt code vm := runFuel prog defaultSyscallHandler 100 vm0
+    let .halt code vm := runFuel prog defaultSyscallHandler 100 startVm
       | IO.println s!"{name}: guest still running"; return false
     let mut ok := code == .accessViolation && vm.pc == 2
     for (pass, pname) in [(OptPreset.full.pass, "full"), (OptPreset.quick.pass, "quick")] do

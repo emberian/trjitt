@@ -1,8 +1,10 @@
+-- SPDX-License-Identifier: Apache-2.0
 import Trjitt.CAbiExports
 
 /-! Cross-target differential tests. Comparing the unpatched buffer as well
 as the executable catches stale unused labels and changed relaxation kinds.
-Pass a list of ELF paths to the native test executable. -/
+Pass a list of ELF paths: `tests/run_lean.sh tests/ParallelEmit.lean ELF...`, or to the native test
+executable (docs/parallel-compile.md), which is faster. -/
 open Trjitt Trjitt.Backend Trjitt.Tactics.FrameSpec Trjitt.Sbpf Trjitt.Ir
 
 private def compareLayout (name : String) (serial parallel : CodeBuf × Array UInt32) :
@@ -43,9 +45,9 @@ def main (paths : List String) : IO Unit := do
         compareLayout s!"{label} x64" x.1 y.1
         compareLayout s!"{label} arm64" a (Arm64Emit.compileArm64BodyWithWorkers workers ir plan)
       for arch in [1,2] do
-        let some want := (imageOf (compileFor arch) preset ver { textVaddr := rel.textVaddr } rel.text rel.entryPc).toOption
+        let some want := (imageOf (compileFor arch #[]) preset ver { textVaddr := rel.textVaddr } rel.text rel.entryPc).toOption
           | throw <| IO.userError s!"{path} target {arch} does not verify"
-        let some code := (imageFor 8 arch preset ver { textVaddr := rel.textVaddr } rel.text rel.entryPc).toOption
+        let some code := (imageFor 8 arch #[] preset ver { textVaddr := rel.textVaddr } rel.text rel.entryPc).toOption
           | throw <| IO.userError s!"{path} target {arch} does not verify"
         unless !code.isEmpty && code == want do throw <| IO.userError s!"{path} target {arch} fixed-up bytes"
       IO.println s!"{path} {repr preset} {plan.blocks.size} blocks, both layouts and images identical"

@@ -529,6 +529,8 @@ FxCode    *fx_code_new(void);
  * calls through `calls`, and read-only data of programs is copied to `data` first. */
 FxCode    *fx_code_new_shared(void *w, void *x, size_t size, const void *const *calls, FxArena *data);
 size_t     fx_code_room(const FxCode *c);
+size_t     fx_code_size(const FxCode *c);
+uint32_t   fx_paths_joined(const TrjittPathStore *s);      /* how often paths of one structure were joined to run as one */
 int        fx_code_runs(const FxCode *c);  /* in this process */
 void       fx_code_free(FxCode *c);
 /* Puts `n` bytes of code where they run; NULL without room. */

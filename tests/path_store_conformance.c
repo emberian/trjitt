@@ -17,6 +17,8 @@
  *   PATHS_BREAK (0; 1: change one byte of what the paths leave, which the test has to notice)
  *   PATHS_SHARED (0; 1: the store for several processes (`trjitt_path_store_new_shared`). At the end its
  *                 code is searched for addresses that only this process has.)
+ *   PATHS_CODE_MIB (256; the memory for code of a shared store; a validator gives 32, see `FD_EXEC_FISSION_CODE_SZ` in emberdancer)
+ *   PATHS_JOINED (0; so many times at least paths of one structure have to have been joined to run as one)
  *   PATHS_INTERPRET (0; 1: paths are recorded from programs that were decoded and not compiled
  *                 (`TRJITT_SIM_MODE_INTERPRET`), which a transaction without hooks cannot run)
  *   PATHS_HOST (0; 1: limits are given and the fee is taken by the host (`TRJITT_SIM_HOST_*`). They are
@@ -58,13 +60,15 @@ static void mem_is(TrjittPathAccount *a, uint8_t *m) { a->lamports = (uint64_t *
 #define SHARED_SIZE (256ULL << 20)
 #define SHARED_CODE (SHARED_DATA + SHARED_SIZE)
 #define SHARED_CALLS (SHARED_CODE + SHARED_SIZE)
+static uint32_t env_u(const char *n, uint32_t d);
 #if !defined(__linux__)
 static TrjittPathStore *shared_store(const TrjittSimOptions *o) { (void)o; return NULL; }
 #else
 static TrjittPathStore *shared_store(const TrjittSimOptions *o) {
     static int fd = -1;
     static uint8_t *w;
-    TrjittPathRegion r = { (void *)SHARED_DATA, SHARED_SIZE, NULL, (void *)SHARED_CODE, SHARED_SIZE, (const void **)SHARED_CALLS };
+    TrjittPathRegion r = { (void *)SHARED_DATA, SHARED_SIZE, NULL, (void *)SHARED_CODE, (size_t)env_u("PATHS_CODE_MIB", 256U) << 20, (const void **)SHARED_CALLS };
+    if (r.code_size > SHARED_SIZE) return NULL;
     if (fd < 0) {
         fd = memfd_create("paths", 0);
         if (fd < 0 || ftruncate(fd, (off_t)(2U * SHARED_SIZE)) != 0) return NULL;
@@ -140,8 +144,10 @@ static int writable(const TrjittSimTx *t, uint32_t a) {
     return a < ns - t->num_readonly_signed || (a >= ns && a < (uint32_t)t->static_accounts_len - t->num_readonly_unsigned);
 }
 
+static uint32_t joined;
 static void add_stats(TrjittPathStats *sum, TrjittPathStore *ps) {
     TrjittPathStats s;
+    joined += fx_paths_joined(ps);
     trjitt_path_stats(ps, &s);
     sum->n_recorded += s.n_recorded; sum->n_given_up += s.n_given_up; sum->n_unproved += s.n_unproved;
     sum->record_ns += s.record_ns; sum->certify_ns += s.certify_ns; sum->ops += s.ops; sum->windows += s.windows;
@@ -739,6 +745,10 @@ int main(int argc, char **argv) {
     printf("%" PRIu64 " paths certified by Lean, %" PRIu64 " refused, %.1f ms each\n", s.n_recorded, s.n_unproved,
            s.n_recorded + s.n_unproved ? (double)s.certify_ns / 1e6 / (double)(s.n_recorded + s.n_unproved) : 0.0);
     if (s.n_unproved > env_u("PATHS_UNPROVED", 0U)) { bad++; printf("too many refused\n"); }
+    {
+        printf("%u times paths of one structure were joined\n", joined);
+        if (joined < env_u("PATHS_JOINED", 0U)) { bad++; printf("too few\n"); }
+    }
     if (shared) {
         printf("%" PRIu64 " recorded paths dropped because native code does not cover them\n", uncovered);
         bad += shared_leaks() + (uncovered > fresh / 8U);

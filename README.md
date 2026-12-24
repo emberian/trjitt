@@ -174,7 +174,7 @@ Details: [split execution and synthesized traces](docs/symbolic-pool-fission.md)
         │
         ├──► x86-64   windows and spills kept in vector registers
         ├──► ARMv8-A  paired loads and stores, compare-and-branch, W^X pages with cache maintenance
-        └──► other generators: Lazy and Compact (x86-64), 8-lane AVX-512, RDNA 2
+        └──► other generators: Lazy and Compact (x86-64), RDNA 2, and an experiment: 8-lane AVX-512
 ```
 
 **Written in Lean, run as C.** Lean compiles the compiler to C, and the theorems are about that same Lean program. Lean code can be fast if it updates flat arrays in place, and slow when it allocates. Every hot pass works on unboxed 64-bit words, and [scripts/check_lean_perf.py](scripts/check_lean_perf.py) looks through the generated C for allocations that crept back.
@@ -306,13 +306,13 @@ It does not show that the premises of a theorem hold together somewhere. For tha
 
 ### What is proved
 
-1. **Loader and verifier.** `Sbpf.verifyProgramWithConfig` (`v0..v3`, `LegacyRegistry`) and the relocating ELF loader, with a theorem for each kind of file it refuses ([`ElfRelocLoaderProofs`](Trjitt/ElfRelocLoaderProofs.lean)). Agreement with the runtime itself is tested: of `18,000` mutated files, `solana-sbpf` refused `4,086` under the rules in question, and the loader accepted none of them.
+1. **Loader and verifier.** `Sbpf.verifyProgramWithConfig` (`v0..v3`, `LegacyRegistry`) and the relocating ELF loader, with a theorem for each kind of file it refuses ([`ElfRelocLoaderProofs`](Trjitt/ElfRelocLoaderProofs.lean)). Agreement with the runtime itself is tested: of `18,000` mutated files, `solana-sbpf` refused `4,086` under the rules in question, and the loader accepted none of them. The parity is not complete: of the same files the loader accepts `1,680` that `solana-sbpf` refuses by other rules (sizes in headers, order and overlap of sections, lengths of symbol names, the entry point), refuses `55` that it accepts, and loads `245` with other bytes. Both adapters and emberdancer load files with the runtime's own loader.
 2. **Optimizers.** Lifting, `optimizePackedQuick` and `optimizePackedFusedFull` with all 19 idioms, for every program; the in-place loops that replace the plain definitions; and [`FrameBounds`](Trjitt/Ir/FrameBounds.lean), by which every unchecked frame access of a fixed-frame program stays in its stack.
 3. **Order and threads.** `BlockOrder.arrange_spec`: whatever layout hint a host gives, every block is in the image exactly once. `buildMachPlanWithWorkers_eq`, `imageFor_eq` and `compileBatch_ordered` give the bytes of sequential compilation. Hot code emitted by several threads (`Compact` only) is tested against the serial order.
 4. **x86-64 images.** Whole programs with internal calls, `callx`, system calls, faults, blocks that cannot be paid for, failed window checks, shared window checks, and windows and spills kept in vector registers. [`X64Safe.target`](Trjitt/Backend/X64Inst.lean) is an instance of `VerifiedTarget`: for every program in the contract, `compileIn` gives an image that simulates it. The C library calls that function.
 5. **ARM64 images.** The same kinds of programs, with constant division, paired loads and stores, and the search through the account table. [`Arm64Safe.target`](Trjitt/Backend/Arm64Inst.lean) is an instance of `VerifiedTarget` too: for every program in the contract, `compileArm64` gives an image that simulates it, if the image's branches reach. The C library returns that image or none (`target_image`). [`image_on`](Trjitt/ExportsProved.lean) is one statement for both backends.
 6. **Parts of `Lazy`.** The scan, the lowering of blocks, the linking of branches, the offsets of the helpers, the contract of the linked image (`runtime_run_contract`), and that the preparation hands the emitters exactly the verified program (`lazy_prepare_export`).
-7. **8-lane AVX-512.** `native_run_sound`: any sequence of native blocks takes each lane along its own `Sbpf.runFuel` trace. It is about the selected operations. [`Avx512CodecSound`](Trjitt/Avx512CodecSound.lean) and [`Avx512EmitSound`](Trjitt/Avx512EmitSound.lean) show that the emitted bytes for arithmetic and arena operations (byte swaps excepted) decode to them. What the processor does with those instructions is not covered; there is no machine model of AVX-512 here.
+7. **8-lane AVX-512**, an experiment: on token transfers it takes `1.9×` to `3.5×` the time of eight runs of the scalar code, and only a synthetic mixing loop is faster ([measurements](docs/avx512-native-simd8-jit.md#results)). `native_run_sound`: any sequence of native blocks takes each lane along its own `Sbpf.runFuel` trace. It is about the selected operations. [`Avx512CodecSound`](Trjitt/Avx512CodecSound.lean) and [`Avx512EmitSound`](Trjitt/Avx512EmitSound.lean) show that the emitted bytes for arithmetic and arena operations (byte swaps excepted) decode to them. What the processor does with those instructions is not covered; there is no machine model of AVX-512 here.
 8. **Partial evaluation and static analysis.** Residual programs and contract summaries, with paths merged where they meet (`joinState_sound`).
 9. **Split execution, as a model.** The three-phase executor returns the accounts and outcomes of sequential execution for any batch, and two counterexamples show which checks it needs. [`PoolFissionClmm`](Trjitt/PoolFissionClmm.lean) extends it to concentrated-liquidity pools; its arithmetic is transcribed from the venue's source, not lifted from an image.
 10. **Synthesized traces and merged trace graphs.** `certifyFissionTape_sound`, `certifyFissionTape_budget`, `certified_agree`, `path_does_what_programs_do`, `x64_paths_run`, `arm64_paths_run`, `kept_sound`, `certifyKind_sound`, `synthesized_sound`, `undo_sound` and `builtin_obeys`, described [above](#specializing-defi-four-methods-and-how-they-fit-together).
@@ -352,17 +352,22 @@ tests/run_lean.sh tests/ByteFfi.lean
 .lake/build/bin/trjitt fuzz 5000
 
 # 4. Mainnet programs: fetch, compile, run against the interpreter:
-python3 scripts/fetch_mainnet_corpus.py
+python3 scripts/fetch_mainnet_corpus.py          # tests/run_all.sh uses them too
 .lake/build/bin/trjitt bench-mainnet corpus/mainnet --exec --quick
 .lake/build/bin/trjitt bench-mainnet corpus/mainnet --exec --full
 
-# 5. The tests of solana-sbpf with trjitt as its compiler, then with the Lean interpreter:
+# 5. Every test in tests/: the C interface, the C runtime against references, the engines, the packaged library. What it skips it names, with
+#    the reason; replays of captured transactions need recordings that are not in this repository:
+tests/run_all.sh
+
+# 6. The tests of solana-sbpf with trjitt as its compiler, then with the Lean interpreter. In the second run 47 of the 149 tests of 0.27.0 fail:
+#    they want a v0 stack with gaps between the frames, which the interpreter behind the C interface declines:
 SBPF_JIT_BACKEND=trjitt TRJITT_OPT_PRESET=lazy TRJITT_LIB="$PWD/.lake/build/lib/libleansvm_jit.so" \
   cargo test --release --features "jit trjitt-jit" --lib --test execution
 SBPF_JIT_BACKEND=trjitt-sem TRJITT_LIB="$PWD/.lake/build/lib/libleansvm_jit.so" \
   cargo test --release --features "jit trjitt-jit" --test execution
 
-# 6. RDNA 2 (Linux, Mesa RADV, gfx1031):
+# 7. RDNA 2 (Linux, Mesa RADV, gfx1031):
 REPS=11 gpu/build_and_bench.sh
 python3 gpu/run_direct_rdna2.py
 gpu/megakernel/build_and_bench.sh --prod-suite

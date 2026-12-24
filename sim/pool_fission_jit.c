@@ -203,6 +203,7 @@ void fx_code_reset(FxCode *c) {
 }
 size_t fx_code_bytes(const FxCode *c) { return c ? c->used : 0U; }
 size_t fx_code_room(const FxCode *c) { return c && c->w ? c->cap - c->used : 0U; }
+size_t fx_code_size(const FxCode *c) { return c && c->w ? c->cap : 0U; }
 int fx_code_runs(const FxCode *c) { return c && !(c->calls && c->w == c->x); }
 
 FxCode *fx_code_new_shared(void *w, void *x, size_t size, const void *const *calls, FxArena *data) {

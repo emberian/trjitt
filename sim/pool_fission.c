@@ -4428,6 +4428,13 @@ struct TrjittPathStore {
     TrjittPathStats    st;
     FxStripe           stripe[FX_STRIPES];
 };
+/* May paths be joined? A joined one is written beside its paths, which stay. In a store of a fixed size it needs room for itself and for the next
+ * path, and paths come first: joined ones are made while half of the code's memory is free. */
+static int fx_join_room(const TrjittPathStore *s) {
+    if (!s->shared) return 1;
+    const size_t room = fx_code_room(s->b.code);
+    return room >= 2U * (size_t)FX_PATH_ROOM && room >= fx_code_size(s->b.code) / 2U && s->arena.cap - s->arena.used >= 2U * (size_t)FX_PATH_ROOM;
+}
 static inline FxKin *fx_kin_at(const TrjittPathStore *s, uint32_t i) { return &s->kin[i / FX_KIN_CHUNK][i % FX_KIN_CHUNK]; }
 static FxStripe *fx_stripe(TrjittPathStore *s) {
     int here;
@@ -5193,7 +5200,7 @@ static int fx_tree_check(FxTb *b, const FxTw *w, uint32_t leaf, uint8_t *on) {
 static const FxTree *fx_tree_of(TrjittPathStore *s, uint32_t pi) {
     TrjittFissionBatch *b = &s->b;
     const FxKin *k = fx_kin_at(s, s->kept[pi].kin);
-    if (!b->code || !s->kept[pi].x.fn || (s->shared && fx_code_room(b->code) < 8U * FX_PATH_ROOM)) return NULL;
+    if (!b->code || !s->kept[pi].x.fn || !fx_join_room(s)) return NULL;
     FxTw w[FX_TREE_PATHS];
     uint32_t n = 0U, total = 0U, consts = 0U, calls = 0U;
     memset(w, 0, sizeof(w));
@@ -5297,7 +5304,7 @@ static int fx_code_holds(const TrjittPathStore *s, const FxKept *p, const FxNorm
 static const FxTree *fx_join_proved(TrjittPathStore *s, uint32_t pi, const TrjittSimTx *tx, const TrjittPathAccount *ac) {
     const FxKin *k = fx_kin_at(s, s->kept[pi].kin);
     uint32_t path[FX_TREE_PATHS], n = 0U, total = 0U, joined = 0U;
-    if (s->shared && fx_code_room(s->b.code) < 8U * FX_PATH_ROOM) return NULL;
+    if (!fx_join_room(s)) return NULL;
     for (uint32_t i = 0U; i <= FX_KIN_PATHS && n < FX_TREE_PATHS; i++) {
         const uint32_t at = i ? __atomic_load_n(&k->path[i - 1U], __ATOMIC_ACQUIRE) : pi + 1U;
         if (!at || (i && s->kept[at - 1U].state != 1U) || !s->kept[at - 1U].code) continue;
@@ -5452,6 +5459,11 @@ done:
     return rc;
 }
 
+uint32_t fx_paths_joined(const TrjittPathStore *s) {
+    uint32_t n = 0U;
+    for (uint32_t i = 0U; i < s->n_kept; i++) n += s->kept[i].joined != NULL;
+    return n;
+}
 void trjitt_path_store_unproved_memos(TrjittPathStore *s) { if (s) s->memos = 1; }
 
 static void *fx_store_zalloc(TrjittPathStore *s, size_t n) {

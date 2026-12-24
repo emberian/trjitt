@@ -29,20 +29,17 @@ python3 scripts/check_no_sins.py
 python3 scripts/check_lean_perf.py
 lake env .lake/build/bin/trjitt-check-env
 
-# 3. The C interface, linked and through dlopen:
-mkdir -p build
-cc tests/cabi_conformance.c -Iinclude -L.lake/build/lib -lleansvm_jit -ldl -lpthread \
-   -Wl,-rpath,"$PWD/.lake/build/lib" -O3 -Wall -Wextra -Werror -o build/cabi_conformance
-build/cabi_conformance --dlopen "$PWD/.lake/build/lib/libleansvm_jit.so"
+# 3. Every test in tests/, with a line for each and the reason for what is skipped; or some of them by name:
+python3 scripts/fetch_mainnet_corpus.py
+tests/run_all.sh
+tests/run_all.sh cabi_conformance runtime_bundle_churn
 
 # 4. The machine models against this processor, and random programs against the interpreter:
 .lake/build/bin/trjitt test-semantics
 .lake/build/bin/trjitt fuzz 5000
 
-# 5. A bundle that needs no Lean on the target machine, and a test of it with 256 threads:
+# 5. A bundle that needs no Lean on the target machine (tests/run_all.sh makes one and tests it with 256 threads):
 ./scripts/package_runtime.sh ./trjitt-runtime
-cc tests/runtime_bundle_churn.c -Itrjitt-runtime/include -ldl -lpthread -O2 -Wall -Wextra -Werror -o build/runtime_bundle_churn
-env -u LEAN_PATH -u LD_LIBRARY_PATH build/runtime_bundle_churn "$PWD/trjitt-runtime/lib/libleansvm_jit.so"
 
 # 6. The adapters for solana-sbpf 0.23.0 and 0.27.0:
 ./adapters/verify_adapters.sh
@@ -118,7 +115,7 @@ For Agave, Firedancer, and any host that maps accounts itself and answers system
 - **Specialization for a slot** (`trjitt_host_specialize_slot`; `trjitt_host_specialize_for_slot` and `trjitt_host_specialize_resume` are older and see no sysvars): give a representative context, the slot's sysvars, and a mask with one byte per input byte, non-zero where calls differ. `certified == 0` means you got the unspecialized program. The result may run only on contexts that match the template outside the mask, with the same region lengths and permissions and `ext_regions_count == 0`. The library does not check that; the host must. [docs/per-slot-partial-evaluation.md](docs/per-slot-partial-evaluation.md).
 - **Static summary** (`trjitt_host_analyze_elf`): for a whole class of calls, a bound on compute units and the input bytes any path can read or write. [docs/static-contract-analysis.md](docs/static-contract-analysis.md).
 - **Eight calls at once** (`trjitt_host_*_simd8`, AVX-512): each lane ends as `trjitt_host_exec` would leave it. It is `4.7×` as fast as scalar `quick` on a compute loop and `1.9×–3.5×` slower on token transfers, so measure first. [docs/avx512-native-simd8-jit.md](docs/avx512-native-simd8-jit.md).
-- **The Lean interpreter as an engine** (`TRJITT_HOST_FLAG_EXEC_SEMANTICS`, or `SBPF_JIT_BACKEND=trjitt-sem` in `solana-sbpf`): runs `Trjitt.Sbpf.runFuel`, the specification itself, behind the same context and your system calls. It passes `149/149` of `solana-sbpf`'s execution tests.
+- **The Lean interpreter as an engine** (`TRJITT_HOST_FLAG_EXEC_SEMANTICS`, or `SBPF_JIT_BACKEND=trjitt-sem` in `solana-sbpf`): runs `Trjitt.Sbpf.runFuel`, the specification itself, behind the same context and your system calls. It declines a v0 stack with gaps between the frames, which `47` of the `149` execution tests of `solana-sbpf 0.27.0` want; the others pass.
 
 ### Surface B: whole ELF files (`include/lean_svm_jit.h`)
 

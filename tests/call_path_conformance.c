@@ -9,7 +9,9 @@
  * transaction's own instructions and whatever they call, at any depth. Each of these is then a call of its own
  * (TRJITT_SIM_HOST_CALL): it is executed in full by the engine, and by a synthesized trace if one holds. Outcome, units, return data, the
  * calls it makes and every byte of every account have to be the same. When none holds its path is recorded, and has to hold then, with
- * exactly the units it takes and not with one less, with room for exactly the calls it makes and not for one less. All fixtures share one
+ * exactly the units it takes and not with one less, with room for exactly the calls it makes and not for one less. Every call is looked up
+ * once more by a host that writes itself (`TrjittPathCall.write`): its accounts are read-only pages with nothing readable before them, so that
+ * a store or a read out of place is a fault; a path that does not hold must not write, and what one writes has to give the same accounts. All fixtures share one
  * store, so most calls run on what another transaction left there. ROUNDS times more, bytes of accounts and instruction data are changed first.
  *
  * What the calls at height 1 come to, one after the other, has to be what the transaction came to. So a call by itself is what it is
@@ -27,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec; }
@@ -143,7 +146,7 @@ static int note(void *user, TrjittSimFrameInfo *fi) {
 }
 static void at_home(Call *c) { c->ix.accounts = c->refs; c->ix.data = c->data; c->tx.instructions = &c->ix; c->tx.static_accounts = (const uint8_t (*)[32])c->keys; }
 
-typedef struct Tally { uint64_t calls, held, inner, inner_held, failed, bad, returned, recorded, unproved, given_up, changed, changed_held, path_ns, full_ns, spun; uint64_t by_height[10], bails[128]; } Tally;
+typedef struct Tally { uint64_t calls, held, inner, inner_held, failed, bad, returned, recorded, unproved, given_up, changed, changed_held, path_ns, full_ns, spun, placed, untouched, runs, wrote, in_accounts; uint64_t by_height[10], bails[128]; } Tally;
 static Tally T;
 static uint32_t brk;
 
@@ -161,6 +164,57 @@ static const char *differs(const Call *c, uint8_t *const *mem, const TrjittPathO
     return NULL;
 }
 
+/* A host that writes itself. */
+typedef struct Host { const Call *c; uint8_t *to[TRJITT_SIM_MAX_TX_ACCOUNTS]; uint64_t runs, bytes; int bad; } Host;
+static void host_write(void *user, uint32_t a, uint64_t off, const void *bytes, uint64_t len) {
+    Host *h = (Host *)user;
+    h->runs++; h->bytes += len;
+    if (a >= h->c->n || !len) { h->bad = 1; return; }
+    if (off == TRJITT_PATH_LAMPORTS) { if (len != 8U) h->bad = 1; else memcpy(h->to[a], bytes, 8U); return; }
+    if (off > h->c->len[a] || h->c->len[a] - off < len) { h->bad = 1; return; }
+    memcpy(h->to[a] + 8U + off, bytes, len);
+}
+/* The same lookup on accounts that cannot be written. `was`: whether a path held and what it gave, in `cp`. */
+static const char *in_place(TrjittPathStore *ps, const Call *c, const TrjittPathAccount *like, const TrjittSimClock *clock, int was, const TrjittPathOutcome *o, uint8_t *const *cp) {
+    static TrjittPathCall r;
+    const size_t page = 4096U;
+    TrjittPathAccount ac[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    uint8_t *map[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    size_t size[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    uint64_t *lam = (uint64_t *)mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Host h = { .c = c };
+    const char *what = NULL;
+    if (lam == MAP_FAILED) return "no memory";
+    for (uint32_t a = 0U; a < c->n; a++) {
+        const size_t n = ((size_t)c->len[a] + page - 1U) & ~(page - 1U);
+        size[a] = n + 2U * page;
+        map[a] = (uint8_t *)mmap(NULL, size[a], PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (map[a] == MAP_FAILED || (n && mprotect(map[a] + page, n, PROT_READ | PROT_WRITE) != 0)) { printf("no memory\n"); exit(2); }
+        ac[a] = like[a];
+        memcpy(&lam[a], c->mem[a], 8U);
+        ac[a].lamports = &lam[a]; ac[a].data = c->len[a] ? map[a] + page : NULL;
+        if (n) { memcpy(ac[a].data, c->mem[a] + 8, (size_t)c->len[a]); (void)mprotect(ac[a].data, n, PROT_READ); }
+        h.to[a] = (uint8_t *)malloc(16U + (size_t)c->len[a]);
+        memcpy(h.to[a], c->mem[a], 8U + (size_t)c->len[a]);
+    }
+    (void)mprotect(lam, page, PROT_READ);
+    TrjittPathOutcome out;
+    r.room = 63U; r.write = host_write; r.user = &h;
+    const int held = trjitt_path_run_call(ps, &c->tx, ac, NULL, clock, NULL, &r, &out);
+    if (held != was) what = "with accounts in place: whether a path holds";
+    else if (!held && h.runs) what = "with accounts in place: a path that does not hold writes; that";
+    else if (h.bad) what = "with accounts in place: a write out of bounds; it";
+    else if (held && (out.units_consumed != o->units_consumed || out.err.kind != o->err.kind || out.path != o->path)) what = "with accounts in place: outcome";
+    for (uint32_t a = 0U; a < c->n; a++) {
+        if (held && !what && memcmp(h.to[a], cp[a], 8U + (size_t)c->len[a]) != 0) what = "with accounts in place: an account";
+        T.in_accounts += held ? 8U + c->len[a] : 0U;
+        free(h.to[a]); (void)munmap(map[a], size[a]);
+    }
+    (void)munmap(lam, page);
+    if (held) { T.placed++; T.runs += h.runs; T.wrote += h.bytes; } else T.untouched++;
+    return what;
+}
+
 /* One call on the accounts as `c` has them. `next`: what the engine leaves of them goes there. */
 static int one(TrjittPathStore *ps, TrjittSimProgramStore *st, const char *dir, const TrjittSimClock *clock, const TrjittSimOptions *o, Call *c, int changed, const char *name, uint32_t spin, TrjittSimResult *res) {
     at_home(c);
@@ -172,7 +226,7 @@ static int one(TrjittPathStore *ps, TrjittSimProgramStore *st, const char *dir, 
         memcpy(&up[a].lamports, c->mem[a], 8U);
         cp[a] = (uint8_t *)malloc(16U + (size_t)c->len[a]);
         memcpy(cp[a], c->mem[a], 8U + (size_t)c->len[a]);
-        ac[a] = (TrjittPathAccount){ .mem = cp[a], .owner = c->owner[a], .data_len = c->len[a], .program = c->exec[a] ? prog_of(st, dir, c->keys[a]) : NULL, .executable = c->exec[a] };
+        ac[a] = (TrjittPathAccount){ .lamports = (uint64_t *)(void *)cp[a], .data = cp[a] + 8, .owner = c->owner[a], .data_len = c->len[a], .program = c->exec[a] ? prog_of(st, dir, c->keys[a]) : NULL, .executable = c->exec[a] };
     }
     #define BACK() do { for (uint32_t a_ = 0U; a_ < c->n; a_++) memcpy(cp[a_], c->mem[a_], 8U + (size_t)c->len[a_]); } while (0)
     TrjittSimSnapshot *snap = trjitt_sim_snapshot_derive_delta(whole_snap, up, c->n);
@@ -186,6 +240,7 @@ static int one(TrjittPathStore *ps, TrjittSimProgramStore *st, const char *dir, 
     TrjittPathOutcome out;
     r.room = 63U;
     int h = trjitt_path_run_call(ps, &c->tx, ac, NULL, clock, NULL, &r, &out);
+    if (!h) { const char *why = in_place(ps, c, ac, clock, 0, &out, cp); if (why) { T.bad++; printf("%s: %s differs\n", name, why); } }
     if (changed) { T.changed++; T.changed_held += (uint64_t)h; }
     else { T.calls++; T.held += (uint64_t)h; if (c->height > 1U) { T.inner++; T.inner_held += (uint64_t)h; } T.by_height[c->height]++; T.failed += res->err.kind != TRJITT_SIM_OK; T.returned += res->return_data.present && res->return_data.len; }
     if (!h && !changed) {
@@ -205,6 +260,8 @@ static int one(TrjittPathStore *ps, TrjittSimProgramStore *st, const char *dir, 
         }
     }
     if (h) {
+        const char *why = in_place(ps, c, ac, clock, 1, &out, cp);
+        if (why) { T.bad++; printf("%s: height %u: %s differs\n", name, c->height, why); }
         if (brk && r.ret_len) r.ret[r.ret_len - 1U] ^= 1U; else if (brk) cp[0][8U * (c->len[0] != 0ULL)] ^= 1U;
         const char *what = differs(c, cp, &out, &r, res);
         if (what) { T.bad++; if (T.bad < 20U) printf("%s: height %u: %s differs (error %u/%u, %" PRIu64 " units, %u calls, %u returned; executed %u/%u, %" PRIu64 ", %u, %u)\n", name, c->height, what, out.err.kind, out.err.custom_code, out.units_consumed, r.n_calls, r.ret_len,
@@ -341,6 +398,7 @@ int main(int argc, char **argv) {
     printf("%" PRIu64 " paths recorded in %.1f ms each (%.1f certified), %" PRIu64 " given up:", T.recorded, T.recorded ? (double)s.record_ns / 1e6 / (double)(T.recorded + T.given_up) : 0.0, T.recorded ? (double)s.certify_ns / 1e6 / (double)(T.recorded + T.given_up) : 0.0, T.given_up);
     for (uint32_t b = 0U; b < 128U; b++) if (T.bails[b]) printf(" reason %u: %" PRIu64, b, T.bails[b]);
     printf("\n%" PRIu64 " changed calls, %" PRIu64 " on a path\n", T.changed, T.changed_held);
+    printf("%" PRIu64 " calls on read-only accounts: %" PRIu64 " runs of %" PRIu64 " bytes written, of %" PRIu64 " bytes that the accounts have; nothing in %" PRIu64 " that did not hold\n", T.placed, T.runs, T.wrote, T.in_accounts, T.untouched);
     if (T.spun) printf("%" PRIu64 " calls: %.0f ns on a path, %.0f in full\n", T.spun, (double)T.path_ns / (double)T.spun, (double)T.full_ns / (double)T.spun);
     const int ok = T.bad == 0ULL && T.unproved <= env_u("CALLS_UNPROVED", 0U) && T.recorded;
     printf("%s: %" PRIu64 " differences\n", ok ? "PASS" : "FAIL", T.bad);

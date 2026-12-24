@@ -49,6 +49,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+/* An account in one piece: its lamports, then its data. */
+#define MEM(a_) ((uint8_t *)(a_).lamports)
+static void mem_is(TrjittPathAccount *a, uint8_t *m) { a->lamports = (uint64_t *)(void *)m; a->data = m + 8; }
+
 /* The memory of a shared store, where another process could map it too. */
 #define SHARED_DATA 0x2A0000000000ULL
 #define SHARED_SIZE (256ULL << 20)
@@ -156,7 +160,7 @@ static Named *named_at(const uint8_t key[32]) {
 static void named_keep(Named *q, const uint8_t key[32], const TrjittPathAccount *a) {
     memcpy(q->key, key, 32U); memcpy(q->owner, a->owner, 32U);
     q->mem = (uint8_t *)realloc(q->mem, 8U + (size_t)a->data_len); q->len = a->data_len;
-    memcpy(q->mem, a->mem, 8U + (size_t)a->data_len);
+    memcpy(q->mem, MEM(*a), 8U + (size_t)a->data_len);
 }
 static uint64_t differing(const uint8_t *x, const uint8_t *y, uint64_t n) { uint64_t m = 0ULL; for (uint64_t i = 0ULL; i < n; i++) if (x[i] != y[i]) m |= 1ULL << (i / 8U & 63U); return m; }
 
@@ -173,11 +177,11 @@ static int path_run(TrjittPathStore *ps, const TrjittSimTx *tx, const TrjittPath
     TrjittPathAccount cp[TRJITT_SIM_MAX_TX_ACCOUNTS];
     TrjittPathStamp st[TRJITT_SIM_MAX_TX_ACCOUNTS];
     for (uint32_t a = 0U; a < n; a++) {
-        cp[a] = ac[a]; cp[a].mem = (uint8_t *)malloc(8U + (size_t)ac[a].data_len);
-        memcpy(cp[a].mem, ac[a].mem, 8U + (size_t)ac[a].data_len);
+        cp[a] = ac[a]; mem_is(&cp[a], (uint8_t *)malloc(8U + (size_t)ac[a].data_len));
+        memcpy(MEM(cp[a]), MEM(ac[a]), 8U + (size_t)ac[a].data_len);
         Named *q = named_at(tx->static_accounts[a]);
         const int same_form = q->mem && q->len == ac[a].data_len && memcmp(q->owner, ac[a].owner, 32U) == 0;
-        const uint64_t d = same_form ? differing(q->mem, ac[a].mem, 8U + q->len) : UINT64_MAX;
+        const uint64_t d = same_form ? differing(q->mem, MEM(ac[a]), 8U + q->len) : UINT64_MAX;
         if (memo_mode < 3U || !q->s.version) {
             if (!same_form || !q->s.version || (d && (next_version & 1U))) q->s = (TrjittPathStamp){ next_version++, 0ULL };
             else { q->s.dirty |= d; next_version += d != 0ULL; }
@@ -191,12 +195,12 @@ static int path_run(TrjittPathStore *ps, const TrjittSimTx *tx, const TrjittPath
     int differs = h != g || (h && (memcmp(&want.err, &out->err, sizeof(want.err)) != 0 || want.units_consumed != out->units_consumed || want.wrote[0] != out->wrote[0] || want.wrote[1] != out->wrote[1]));
     for (uint32_t a = 0U; a < n; a++) {
         Named *q = named_at(tx->static_accounts[a]);
-        if (memcmp(cp[a].mem, ac[a].mem, 8U + (size_t)ac[a].data_len) != 0) differs = 1;
+        if (memcmp(MEM(cp[a]), MEM(ac[a]), 8U + (size_t)ac[a].data_len) != 0) differs = 1;
         /* what the stamps say of what the path wrote */
-        if (memo_mode > 1U && st[a].version && (st[a].version != q->s.version || (differing(q->mem, ac[a].mem, 8U + q->len) & ~st[a].dirty))) differs = 1;
+        if (memo_mode > 1U && st[a].version && (st[a].version != q->s.version || (differing(q->mem, MEM(ac[a]), 8U + q->len) & ~st[a].dirty))) differs = 1;
         q->s = st[a];
         named_keep(q, tx->static_accounts[a], &ac[a]);
-        free(cp[a].mem);
+        free(MEM(cp[a]));
     }
     if (differs) { memo_bad++; if (memo_bad < 10U) printf("with a memo: another result (%d, %d)\n", h, g); }
     return g;
@@ -223,9 +227,9 @@ static void keep2(Kept2 *k, const TrjittSimTx *tx, const TrjittPathAccount *ac, 
     for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
         const size_t n = 8U + (size_t)ac[a].data_len;
         uint32_t q = 0U;
-        while (mem[q] != ac[a].mem) q++;
+        while (mem[q] != MEM(ac[a])) q++;
         k->ac[a] = ac[a]; k->ac[a].owner = (uint8_t *)dup_of(ac[a].owner, 32U);
-        k->pre[a] = (uint8_t *)dup_of(pre[q], n); k->ac[a].mem = (uint8_t *)malloc(n + 8U);
+        k->pre[a] = (uint8_t *)dup_of(pre[q], n); mem_is(&k->ac[a], (uint8_t *)malloc(n + 8U));
     }
 }
 static void in_turn(TrjittPathStore *ps, const Kept2 k[2], const TrjittSimClock *clock, uint32_t spin) {
@@ -235,7 +239,7 @@ static void in_turn(TrjittPathStore *ps, const Kept2 k[2], const TrjittSimClock 
     TrjittPathOutcome out;
     for (uint32_t q = 0U; q < spin / 20U; q++) {
         TrjittPathMemo *m = (q & 1U) ? trjitt_path_memo_init(mem, trjitt_path_memo_footprint(64U)) : NULL;
-        for (uint32_t w = 0U; w < 2U; w++) for (uint32_t a = 0U; a < k[w].tx.static_accounts_len; a++) memcpy(k[w].ac[a].mem, k[w].pre[a], 8U + (size_t)k[w].ac[a].data_len);
+        for (uint32_t w = 0U; w < 2U; w++) for (uint32_t a = 0U; a < k[w].tx.static_accounts_len; a++) memcpy(MEM(k[w].ac[a]), k[w].pre[a], 8U + (size_t)k[w].ac[a].data_len);
         for (uint32_t w = 0U; w < 2U; w++) (void)trjitt_path_run_memo(ps, &k[w].tx, k[w].ac, NULL, clock, m, &out);
         const uint64_t t0 = now_ns();
         for (uint32_t i = 0U; i < 10U; i++) for (uint32_t w = 0U; w < 2U; w++, n++) ok += (uint64_t)trjitt_path_run_memo(ps, &k[w].tx, k[w].ac, NULL, clock, m, &out);
@@ -355,7 +359,7 @@ static int run_users(TrjittPathStore *ps, const TrjittSimLoadedFixture *fix, con
             if (!may[s]) for (uint32_t q = 0U; q < n; q++) if (changed[q]) exchange(data[a] + 8, (size_t)v[s].data_len, src->static_accounts[q], keys[q]);
             cp[a] = (uint8_t *)malloc(16U + (size_t)v[s].data_len);
             memcpy(cp[a], data[a], 8U + (size_t)v[s].data_len);
-            ac[a] = (TrjittPathAccount){ .mem = cp[a], .owner = own[a], .data_len = v[s].data_len, .program = may[s] ? prog_of(st, dir, keys[s]) : NULL, .executable = v[s].executable };
+            ac[a] = (TrjittPathAccount){ .lamports = (uint64_t *)(void *)cp[a], .data = cp[a] + 8, .owner = own[a], .data_len = v[s].data_len, .program = may[s] ? prog_of(st, dir, keys[s]) : NULL, .executable = v[s].executable };
             up[a] = (TrjittSimAccountUpdate){ .pubkey = kept_keys[a], .owner = own[a], .lamports = v[s].lamports, .data = data[a] + 8, .data_len = v[s].data_len, .rent_epoch = UINT64_MAX, .executable = v[s].executable };
         }
         static const uint8_t price[9] = { 3, 7 };
@@ -545,22 +549,22 @@ int main(int argc, char **argv) {
             memset(&v, 0, sizeof(v));
             memset(owners[a], 0, 32U);
             if (trjitt_sim_snapshot_get_account(fix.snapshot, keys[a], &v) == 0) memcpy(owners[a], v.owner, 32U);
-            ac[a].mem = (uint8_t *)calloc(1U, 8U + (size_t)v.data_len + 8U);
-            memcpy(ac[a].mem, &v.lamports, 8U);
-            if (v.data_len) memcpy(ac[a].mem + 8, v.data, (size_t)v.data_len);
+            mem_is(&ac[a], (uint8_t *)calloc(1U, 8U + (size_t)v.data_len + 8U));
+            memcpy(MEM(ac[a]), &v.lamports, 8U);
+            if (v.data_len) memcpy(MEM(ac[a]) + 8, v.data, (size_t)v.data_len);
             ac[a].owner = owners[a]; ac[a].data_len = v.data_len; ac[a].executable = v.executable;
             if (v.executable) ac[a].program = prog_of(st, argv[1], keys[a]);
             for (uint32_t k = 0U; k < tx.instructions_len; k++) if (ix[k].program_id_index == a) ac[a].program = prog_of(st, argv[1], keys[a]);
             cp[a] = ac[a];
             was[a] = (uint8_t *)malloc(8U + (size_t)v.data_len + 8U);
-            cp[a].mem = (uint8_t *)malloc(8U + (size_t)v.data_len + 8U);
+            mem_is(&cp[a], (uint8_t *)malloc(8U + (size_t)v.data_len + 8U));
         }
         for (uint32_t r = 0U; r < rounds; r++) {
             int changed = 0;
             if (r) { clock.slot += rnd() % 3U; clock.unix_timestamp += (int64_t)(rnd() % 2U); }
             if (r > 1U && rnd() % 100U < mutate) {
                 changed = 1;
-                for (uint32_t a = 0U; a < n; a++) memcpy(was[a], ac[a].mem, 8U + (size_t)ac[a].data_len);
+                for (uint32_t a = 0U; a < n; a++) memcpy(was[a], MEM(ac[a]), 8U + (size_t)ac[a].data_len);
                 memcpy(was_keys, keys, (size_t)n * 32U);
                 for (uint32_t k = 0U; k < tx.instructions_len; k++) { was_ix[k] = (uint8_t *)malloc(ix[k].data_len + 1U); memcpy(was_ix[k], ix[k].data, ix[k].data_len); }
                 if (host && rnd() % 4U == 0U) {     /* just enough, or not quite */
@@ -577,16 +581,16 @@ int main(int argc, char **argv) {
                         const uint32_t a = (uint32_t)(rnd() % n);
                         if (ac[a].program || ac[a].executable || !ac[a].data_len) break;
                         const uint64_t at = (rnd() % 2U) ? rnd() % ac[a].data_len : rnd() % (ac[a].data_len < 256U ? ac[a].data_len : 256U);
-                        ac[a].mem[8U + at] ^= (uint8_t)(1U << (rnd() % 8U));
+                        MEM(ac[a])[8U + at] ^= (uint8_t)(1U << (rnd() % 8U));
                         break;
                     }
                     case 6: {
                         const uint32_t a = (uint32_t)(rnd() % n);
                         uint64_t l;
-                        memcpy(&l, ac[a].mem, 8U);
+                        memcpy(&l, MEM(ac[a]), 8U);
                         if (ac[a].program || ac[a].executable || !l) break;
                         l += rnd() % 1000000U;
-                        memcpy(ac[a].mem, &l, 8U);
+                        memcpy(MEM(ac[a]), &l, 8U);
                         break;
                     }
                     default: {
@@ -599,9 +603,9 @@ int main(int argc, char **argv) {
             }
             TrjittSimAccountUpdate up[TRJITT_SIM_MAX_TX_ACCOUNTS];
             for (uint32_t a = 0U; a < n; a++) {
-                up[a] = (TrjittSimAccountUpdate){ .pubkey = keys[a], .owner = owners[a], .data = ac[a].mem + 8, .data_len = ac[a].data_len, .rent_epoch = UINT64_MAX, .executable = ac[a].executable };
-                memcpy(&up[a].lamports, ac[a].mem, 8U);
-                memcpy(cp[a].mem, ac[a].mem, 8U + (size_t)ac[a].data_len);
+                up[a] = (TrjittSimAccountUpdate){ .pubkey = keys[a], .owner = owners[a], .data = MEM(ac[a]) + 8, .data_len = ac[a].data_len, .rent_epoch = UINT64_MAX, .executable = ac[a].executable };
+                memcpy(&up[a].lamports, MEM(ac[a]), 8U);
+                memcpy(MEM(cp[a]), MEM(ac[a]), 8U + (size_t)ac[a].data_len);
             }
             TrjittSimSnapshot *snap = trjitt_sim_snapshot_derive_delta(fix.snapshot, up, n);
             if (!snap || trjitt_sim_snapshot_set_clock(snap, &clock) != 0 || trjitt_sim_snapshot_seal(snap) != 0) { printf("no snapshot\n"); return 2; }
@@ -659,7 +663,7 @@ int main(int argc, char **argv) {
                     else if (!h || out.path != (uint32_t)id) { bad++; printf("%s run %u: the path just recorded does not hold\n", argv[f], r); }
                 }
             }
-            if (h && brk) cp[0].mem[0] ^= 1U;
+            if (h && brk) MEM(cp[0])[0] ^= 1U;
             /* take over what the engine says, and compare */
             uint32_t q = 0U;
             const char *what = NULL;
@@ -672,16 +676,16 @@ int main(int argc, char **argv) {
                     const TrjittSimAccountPost *pa = &res.post_accounts[q++];
                     const uint64_t lam = pa->exists ? pa->lamports : 0ULL;
                     if ((pa->exists ? pa->data_len : 0ULL) != ac[a].data_len || (pa->exists && memcmp(pa->owner, owners[a], 32U) != 0)) { shape_changed = 1; if (h) what = "form"; continue; }
-                    memcpy(ac[a].mem, &lam, 8U);
-                    if (pa->data_len) memcpy(ac[a].mem + 8, pa->data, (size_t)pa->data_len);
+                    memcpy(MEM(ac[a]), &lam, 8U);
+                    if (pa->data_len) memcpy(MEM(ac[a]) + 8, pa->data, (size_t)pa->data_len);
                 }
-                if (h && memcmp(cp[a].mem, ac[a].mem, 8U + (size_t)ac[a].data_len) != 0) what = "an account";
+                if (h && memcmp(MEM(cp[a]), MEM(ac[a]), 8U + (size_t)ac[a].data_len) != 0) what = "an account";
             }
             if (what) { bad++; if (bad < 20U) printf("%s run %u%s%s: %s differs (path %u; %" PRIu64 " units, executed %" PRIu64 "; error %u, executed %u)\n", argv[f], r, changed ? ", changed" : "", is_new ? ", just recorded" : "", what, out.path, out.units_consumed, res.units_consumed, out.err.kind, res.err.kind); }
             trjitt_sim_worker_free(wk);
             trjitt_sim_snapshot_free(snap);
             if (changed) {
-                for (uint32_t a = 0U; a < n; a++) memcpy(ac[a].mem, was[a], 8U + (size_t)ac[a].data_len);
+                for (uint32_t a = 0U; a < n; a++) memcpy(MEM(ac[a]), was[a], 8U + (size_t)ac[a].data_len);
                 memcpy(keys, was_keys, (size_t)n * 32U);
                 if (host) tx.cu_limit = own_limit;
                 for (uint32_t k = 0U; k < tx.instructions_len; k++) { memcpy((uint8_t *)(uintptr_t)ix[k].data, was_ix[k], ix[k].data_len); free(was_ix[k]); }
@@ -690,7 +694,7 @@ int main(int argc, char **argv) {
         if (spin) {
             TrjittPathOutcome out;
             uint64_t ok = 0ULL, sum = 0ULL;
-            for (uint32_t a = 0U; a < n; a++) memcpy(cp[a].mem, ac[a].mem, 8U + (size_t)ac[a].data_len);
+            for (uint32_t a = 0U; a < n; a++) memcpy(MEM(cp[a]), MEM(ac[a]), 8U + (size_t)ac[a].data_len);
             static void *mem;
             if (!mem && posix_memalign(&mem, 64U, trjitt_path_memo_footprint(64U)) != 0) return 2;
             TrjittPathStamp stamps[TRJITT_SIM_MAX_TX_ACCOUNTS];
@@ -700,7 +704,7 @@ int main(int argc, char **argv) {
             for (uint32_t q = 0U; q < 60U; q++) {
                 const uint32_t k = q % 3U;
                 TrjittPathMemo *m = k ? trjitt_path_memo_init(mem, trjitt_path_memo_footprint(64U)) : NULL;
-                for (uint32_t a = 0U; a < n; a++) { memcpy(cp[a].mem, ac[a].mem, 8U + (size_t)ac[a].data_len); stamps[a].dirty = 0ULL; }
+                for (uint32_t a = 0U; a < n; a++) { memcpy(MEM(cp[a]), MEM(ac[a]), 8U + (size_t)ac[a].data_len); stamps[a].dirty = 0ULL; }
                 (void)trjitt_path_run_memo(ps, &tx, cp, k == 2U ? stamps : NULL, &clock, m, &out);
                 const uint64_t t0 = now_ns();
                 for (uint32_t i = 0U; i < spin / 60U; i++) { ok += (uint64_t)trjitt_path_run_memo(ps, &tx, cp, k == 2U ? stamps : NULL, &clock, m, &out); sum += out.units_consumed; }

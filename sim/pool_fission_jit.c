@@ -27,8 +27,11 @@ static inline __attribute__((always_inline)) int64_t fx_tape_step(const FxTapeX 
     uint64_t *const r = v + t->n_params + t->n_consts;
     struct { uint8_t *at; uint32_t w; uint64_t val; } st[FX_MAX_STORES];
     uint32_t n_st = 0U;
-    uint8_t *const *const slots = (uint8_t *const *)mem;
-    #define PLACE(o_) ((t->kind == FX_TAPE_PATH) ? slots[(o_)->imm >> 24] + ((o_)->imm & 0xFFFFFFU) : (uint8_t *)mem + (o_)->imm)
+    /* only the environment, which is the caller's own, is written through a slot */
+    #define PLACE(o_) ((t->kind == FX_TAPE_PATH) ? (uint8_t *)(uintptr_t)fx_slot_at((const FxSlots *)mem, (o_)->imm >> 24, (o_)->imm & 0xFFFFFFU) : (uint8_t *)mem + (o_)->imm)
+    FxLogAt log;
+    memset(&log, 0, sizeof(log));
+    uint8_t *const log_at = (uint8_t *)out + FX_LOG_AT;
     __uint128_t acca = 0, accb = 0;
     if (t->n_params) memcpy(v, params, (size_t)t->n_params * 8U);
     if (t->n_consts) memcpy(v + t->n_params, t->consts, (size_t)t->n_consts * 8U);
@@ -56,8 +59,15 @@ static inline __attribute__((always_inline)) int64_t fx_tape_step(const FxTapeX 
             case TRJITT_FX_GUARD: if ((v[o->a] != 0ULL) != (o->aux != 0U)) { *where = i; return 0; } break;
             case TRJITT_FX_RANGE: if (v[o->a] - v[o->b] > v[o->c]) { *where = i; return 0; } r[i] = v[o->a]; break;
             case TRJITT_FX_LOADX: { uint64_t x = 0ULL; memcpy(&x, PLACE(o) + (int64_t)v[o->b], o->aux); r[i] = x; break; }
-            case TRJITT_FX_STORE: st[n_st].at = PLACE(o); st[n_st].w = o->aux; st[n_st].val = v[o->a]; n_st++; break;
-            case TRJITT_FX_STOREX: st[n_st].at = PLACE(o) + (int64_t)v[o->b]; st[n_st].w = o->aux; st[n_st].val = v[o->a]; n_st++; break;
+            case TRJITT_FX_STORE: case TRJITT_FX_STOREX:
+                if (t->kind == FX_TAPE_PATH && fx_is_logged(o)) {
+                    const uint32_t at = fx_log_step(&log, o);
+                    if (log.fresh && log.run.moves) memcpy(log_at + at - 8U, &v[o->b], 8U);
+                    memcpy(log_at + at, &v[o->a], o->aux);
+                    break;
+                }
+                st[n_st].at = PLACE(o) + (o->op == TRJITT_FX_STOREX ? (int64_t)v[o->b] : 0); st[n_st].w = o->aux; st[n_st].val = v[o->a]; n_st++;
+                break;
             case TRJITT_FX_OUT: out[o->imm] = v[o->a]; break;
             case TRJITT_FX_UDIVMOD128:
                 if ((v[o->c] | v[o->d]) == 0ULL) { *where = i; return 0; }
@@ -100,6 +110,44 @@ int64_t fx_tape_run(const FxTapeX *t, void *mem, const uint64_t *params, uint64_
 uint32_t fx_tape_where(const FxTapeX *t, void *mem, const uint64_t *params, uint64_t *out, uint64_t *v) {
     uint32_t where = 0U;
     return fx_tape_step(t, mem, params, out, v, &where) ? UINT32_MAX : where;
+}
+
+const FxLog *fx_log_of(const TrjittFissionOp *ops, uint32_t n_ops, uint32_t n_leaf, void *(*take)(void *user, size_t n), void *user) {
+    uint32_t n = 0U;
+    for (uint32_t i = 0U; i < n_ops; i++) {
+        const TrjittFissionOp *o = &ops[i];
+        const uint32_t slot = o->imm >> 24, off = o->imm & 0xFFFFFFU;
+        n += (uint32_t)fx_is_logged(o);
+        /* lamports and data are not next to each other, and only data is ever reached through a window */
+        if ((o->op == TRJITT_FX_LOAD || o->op == TRJITT_FX_STORE) && fx_is_lamports(slot, off) && off + o->aux > 8U) return NULL;
+        if ((o->op == TRJITT_FX_LOADX || o->op == TRJITT_FX_STOREX) && fx_is_lamports(slot, off)) return NULL;
+        if (o->op == TRJITT_FX_STOREX && !fx_is_logged(o)) return NULL;
+    }
+    if (n_leaf > 8U) return NULL;
+    FxLog *l = (FxLog *)take(user, sizeof(FxLog) + ((size_t)n + 1U) * sizeof(FxLogRun));
+    if (!l) return NULL;
+    memset(l, 0, sizeof(*l));
+    FxLogAt at;
+    memset(&at, 0, sizeof(at));
+    uint32_t nr = 0U, first = 0U, most = 0U;
+    for (uint32_t i = 0U; i < n_ops; i++) {
+        const TrjittFissionOp *o = &ops[i];
+        if (o->op == FX_OP_END) {
+            if (o->imm >= n_leaf) return NULL;
+            l->first[o->imm] = (uint16_t)first; l->n[o->imm] = (uint16_t)(nr - first);
+            first = nr;
+            memset(&at, 0, sizeof(at));
+        }
+        if (!fx_is_logged(o)) continue;
+        (void)fx_log_step(&at, o);
+        if (at.fresh) nr++;
+        if (at.end > FX_LOG_BYTES) return NULL;
+        if (at.end > most) most = at.end;
+        l->run[nr - 1U] = at.run;
+    }
+    if (n_leaf == 0U) l->n[0] = (uint16_t)nr;
+    l->words = (FX_LOG_AT + most + 7U) / 8U;
+    return l;
 }
 
 #if defined(__x86_64__)
@@ -338,6 +386,7 @@ typedef struct FxGen {
     struct { size_t from; int8_t *reg; int32_t *slot; uint32_t *use_at; int32_t holds[16]; } fork[FX_TREE_FORKS];
     size_t    end[FX_TREE_FORKS + 1U]; uint32_t n_end;
     size_t    skip;             /* where the block being written is jumped over from */
+    FxLogAt   log;
 } FxGen;
 
 static inline uint32_t g_left(const FxGen *g, uint32_t v) { return g->use_end[v] - g->use_at[v]; }
@@ -467,10 +516,11 @@ static int g_operands(const FxTapeX *t, const TrjittFissionOp *o, uint32_t u[5U 
     return n;
 }
 
-/* Memory operand of a LOAD, STORE, LOADX or STOREX; clobbers `tmp` where the address takes work. */
+/* Memory operand of a LOAD, LOADX or a STORE that is not logged; clobbers `tmp` where the address takes work. */
 static FxX g_place(FxGen *g, const TrjittFissionOp *o, uint8_t tmp) {
     const int moves = (o->op == TRJITT_FX_LOADX || o->op == TRJITT_FX_STOREX);
     if (g->t->kind != FX_TAPE_PATH) return x_mem(RDI, (int32_t)o->imm);
+    if (fx_is_lamports(o->imm >> 24, o->imm & 0xFFFFFFU)) return x_mem(RDI, (int32_t)(offsetof(FxSlots, lamports) + (o->imm >> 24) * 8U + (o->imm & 0xFFFFFFU)));
     a_mov(&g->a, tmp, x_mem(RDI, (int32_t)((o->imm >> 24) * 8U)));
     if (moves) { const FxX x = g_x(g, o->b); if (x.kind == X_IMM) { g->a.bad = 1; return x; } a_op(&g->a, 0, 1, 0, 0, 0x03U, tmp, x); }
     return x_mem(tmp, (int32_t)(o->imm & 0xFFFFFFU));
@@ -506,6 +556,7 @@ static void g_end(FxGen *g, const TrjittFissionOp *o) {
     a_movi(&g->a, RAX, o->imm);
     a_store(&g->a, x_mem(R8, 8), RAX);
     a_movi(&g->a, RAX, 1ULL);
+    memset(&g->log, 0, sizeof(g->log));
     g->end[g->n_end++] = a_jmp(&g->a);
 }
 
@@ -526,8 +577,9 @@ static void g_same(FxGen *g) {
         a_movi(a, RDX, 0ULL);
         for (uint32_t i = q->piece, end = i + q->n_pieces; i < end; i++) {
             const FxMemoPiece *c = &p->piece[i];
-            if (c->slot != slot) { slot = c->slot; a_mov(a, RAX, x_mem(RDI, (int32_t)(slot * 8U))); }
-            const FxX m = x_mem(RAX, (int32_t)c->off);
+            const int lam = fx_is_lamports(c->slot, c->off);
+            if (!lam && c->slot != slot) { slot = c->slot; a_mov(a, RAX, x_mem(RDI, (int32_t)(slot * 8U))); }
+            const FxX m = lam ? x_mem(RDI, (int32_t)(offsetof(FxSlots, lamports) + c->slot * 8U + c->off)) : x_mem(RAX, (int32_t)c->off);
             if (c->w == 8U) a_mov(a, RCX, m);
             else if (c->w == 4U) a_mov32(a, RCX, m);
             else a_op(a, 0, 0, 0, 1, c->w == 2U ? 0xB7U : 0xB6U, RCX, m);
@@ -645,7 +697,12 @@ static void g_op(FxGen *g, uint32_t i) {
         }
         case TRJITT_FX_STORE: case TRJITT_FX_STOREX: case TRJITT_FX_OUT: {
             const int st = (o->op != TRJITT_FX_OUT);
-            const FxX m = st ? g_place(g, o, RCX) : x_mem(R8, (int32_t)(o->imm * 8U));
+            FxX m;
+            if (st && t->kind == FX_TAPE_PATH && fx_is_logged(o)) {
+                const int32_t at = (int32_t)(FX_LOG_AT + fx_log_step(&g->log, o));
+                if (g->log.fresh && g->log.run.moves) { a_mov(a, RCX, g_x(g, o->b)); a_store(a, x_mem(R8, at - 8), RCX); }
+                m = x_mem(R8, at);
+            } else m = st ? g_place(g, o, RCX) : x_mem(R8, (int32_t)(o->imm * 8U));
             if (o->op == TRJITT_FX_STOREX) g_used(g, o->b);
             FxX x = g_x(g, o->a);
             const uint32_t w = st ? o->aux : 8U;

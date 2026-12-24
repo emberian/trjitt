@@ -4332,7 +4332,7 @@ typedef struct FxKept {
 #define FX_KIN_CHUNKS 1024U
 #define FX_SHARED_KIN 2048U             /* structures of a store in shared memory, */
 #define FX_PATH_ROOM  (4U << 20)        /* and what has to be left of either memory to record another path */
-typedef struct FxTree { FxTapeFn fn; const FxMemoPlan *memo; uint32_t n, path[FX_TREE_PATHS], n_inner; } FxTree;     /* `n_inner`: the most of any */
+typedef struct FxTree { FxTapeFn fn; const FxLog *log; const FxMemoPlan *memo; uint32_t n, path[FX_TREE_PATHS], n_inner; } FxTree;     /* `n_inner`: the most of any */
 
 /* A structure. All of it but `path`, `tree`, `first` and `n_path` is as it was before anybody could see it. */
 typedef struct FxKin {
@@ -4418,12 +4418,12 @@ static int fx_keepable(const TrjittSimTx *tx, const TrjittPathAccount *ac) {
         if (c->program_id_index >= n || (c->accounts_len && !c->accounts) || (c->data_len && !c->data) || c->data_len > FX_IX_PARAM_BYTES) return 0;
         for (uint32_t q = 0U; q < c->accounts_len; q++) if (c->accounts[q] >= n) return 0;
     }
-    for (uint32_t a = 0U; a < n; a++) if (!ac[a].mem || !ac[a].owner || ac[a].data_len > (16U << 20) - 16U) return 0;
+    for (uint32_t a = 0U; a < n; a++) if (!ac[a].lamports || (!ac[a].data && ac[a].data_len) || !ac[a].owner || ac[a].data_len > (16U << 20) - 16U) return 0;
     return 1;
 }
 
-/* 0 when there is no path for a transaction like this one. */
-static int fx_norm(const TrjittSimTx *tx, const TrjittPathAccount *ac, FxNorm *z) {
+/* 0 when there is no path for a transaction like this one. A message that has the form already is taken as it is, unless `copy`. */
+static int fx_norm(const TrjittSimTx *tx, const TrjittPathAccount *ac, FxNorm *z, int copy) {
     if (!fx_keepable(tx, ac)) return 0;
     z->tx = tx; z->ac = ac; z->n_budget = 0U;
     if ((tx->host_rules & FX_HOST_RULES) != FX_HOST_RULES) return tx->static_accounts_len < FX_CLOCK_ACCT && tx->instructions_len <= FX_NORM_IXS;
@@ -4444,7 +4444,14 @@ static int fx_norm(const TrjittSimTx *tx, const TrjittPathAccount *ac, FxNorm *z
     if (n_ix == 0U) return 0;
     if (cnt[0] + cnt[1] == 0U) TAKE(0U);        /* a message has a signer */
     #undef TAKE
-    uint32_t m = 0U;
+    uint32_t m = cnt[0] + cnt[1] + cnt[2] + cnt[3];
+    if (!copy && z->n_budget == 0U && m == n && m < FX_CLOCK_ACCT) {
+        /* accounts of a class are next to each other in a header, so nothing moves if no class is out of order */
+        uint32_t at = 0U, same = 1U;
+        for (uint32_t c = 0U; c < 4U; c++) for (uint32_t i = 0U; i < cnt[c]; i++) same &= order[c][i] == at++;
+        if (same) return 1;
+    }
+    m = 0U;
     for (uint32_t c = 0U; c < 4U; c++) for (uint32_t i = 0U; i < cnt[c]; i++) {
         const uint32_t a = order[c][i];
         z->from[m] = (uint8_t)a; to[a] = (uint8_t)m; z->acct[m] = ac[a];
@@ -4504,8 +4511,8 @@ static int fx_in_kin(const FxKin *k, const TrjittSimTx *tx, const TrjittPathAcco
         const FxKinAcct *x = &k->acct[a];
         if (x->data_len != ac[a].data_len || x->program != ac[a].program || x->executable != ac[a].executable || memcmp(x->owner, ac[a].owner, 32U) != 0) return 0;
         if (!x->fixed) { if (ac[a].program || ac[a].executable) return 0; continue; }
-        if (memcmp(x->fixed->key, tx->static_accounts[a], 32U) != 0 || memcmp(&x->fixed->lamports, ac[a].mem, 8U) != 0) return 0;
-        if (x->data_len <= 64U && memcmp(x->fixed->data, ac[a].mem + 8, (size_t)x->data_len) != 0) return 0;
+        if (memcmp(x->fixed->key, tx->static_accounts[a], 32U) != 0 || x->fixed->lamports != *ac[a].lamports) return 0;
+        if (x->data_len && x->data_len <= 64U && memcmp(x->fixed->data, ac[a].data, (size_t)x->data_len) != 0) return 0;
     }
     return fx_same_ixs(&k->tx, tx);
 }
@@ -4519,24 +4526,22 @@ static uint32_t fx_kin_of(const TrjittPathStore *s, uint64_t h, const TrjittSimT
     return UINT32_MAX;
 }
 
-/* The accounts' memory again, once the host has it all. */
-static void fx_norm_mem(FxNorm *z, const TrjittPathAccount *ac) {
-    if (z->tx == &z->own) for (uint32_t a = 0U; a < z->own.static_accounts_len; a++) z->acct[a].mem = ac[z->from[a]].mem;
-}
-
-static void fx_slots(const FxNorm *z, FxEnv *env, uint8_t *slots[FX_SLOT_IX + FX_NORM_IXS]) {
-    for (uint32_t a = 0U; a < z->tx->static_accounts_len; a++) slots[a] = z->ac[a].mem;
-    slots[FX_SLOT_KEYS] = (uint8_t *)(uintptr_t)z->tx->static_accounts;
-    slots[FX_SLOT_CLOCK] = (uint8_t *)env;
-    for (uint32_t i = 0U; i < z->tx->instructions_len; i++) slots[FX_SLOT_IX + i] = (uint8_t *)(uintptr_t)z->tx->instructions[i].data;
+static void fx_slots(const FxNorm *z, FxEnv *env, FxSlots *slots) {
+    for (uint32_t a = 0U; a < z->tx->static_accounts_len; a++) {
+        slots->at[a] = (const uint8_t *)((uintptr_t)z->ac[a].data - 8U);
+        slots->lamports[a] = *z->ac[a].lamports;
+    }
+    slots->at[FX_SLOT_KEYS] = (const uint8_t *)z->tx->static_accounts;
+    slots->at[FX_SLOT_CLOCK] = (const uint8_t *)env;
+    for (uint32_t i = 0U; i < z->tx->instructions_len; i++) slots->at[FX_SLOT_IX + i] = z->tx->instructions[i].data;
 }
 
 /* TRJITT_FISSION_DEBUG: at which operation a path that did not hold is given up, and on what values. */
-static void fx_kept_where(const FxKept *p, uint32_t pi, uint8_t **slots) {
+static void fx_kept_where(const FxKept *p, uint32_t pi, FxSlots *slots) {
     const uint32_t base = p->x.n_params + p->x.n_consts;
-    uint64_t *v = (uint64_t *)malloc(((size_t)base + p->x.n_ops + 8U) * 8U), units;
+    uint64_t *v = (uint64_t *)malloc(((size_t)base + p->x.n_ops + 8U) * 8U + FX_LOG_AT + FX_LOG_BYTES);
     if (!v) return;
-    const uint32_t at = fx_tape_where(&p->x, slots, NULL, &units, v);
+    const uint32_t at = fx_tape_where(&p->x, slots, NULL, v + base + p->x.n_ops + 8U, v);
     if (at != UINT32_MAX) {
         fprintf(stderr, "fission: path %u is given up at operation %u of %u:", pi, at, p->x.n_ops);
         uint32_t q = p->x.ops[at].a;
@@ -4571,7 +4576,7 @@ static void fx_kept_outcome(const TrjittPathStore *s, uint32_t pi, const FxNorm 
 /* Run path `pi` on a transaction of its structure. */
 typedef struct FxWith { TrjittPathMemo *memo; TrjittPathStamp *stamps; TrjittPathCall *call; } FxWith;
 /* Path or tree `m` with a memo, if it can be and there is one: 1, 0, or -1 when it has to be run without. */
-static int fx_with_memo(const FxMemoPlan *m, const FxWith *with, const FxNorm *z, uint8_t **slots, uint64_t *left) {
+static int fx_with_memo(const FxMemoPlan *m, const FxWith *with, const FxNorm *z, const FxSlots *slots, uint64_t *left) {
     if (!m || !with->memo) return -1;
     return fx_memo_run(m, with->memo, slots, with->stamps, z->tx == &z->own ? z->from : NULL, left);
 }
@@ -4580,6 +4585,27 @@ static void fx_unstamp(const FxWith *with, const FxNorm *z, const FxKept *p) {
     if (with->stamps) for (uint32_t w = 0U; w < 2U; w++) for (uint64_t m = p->wrote[w]; m; m &= m - 1ULL) {
         const uint32_t a = w * 64U + (uint32_t)__builtin_ctzll(m);
         with->stamps[z->tx == &z->own ? z->from[a] : a].version = 0ULL;
+    }
+}
+
+/* Word by word, as a tape wrote them a moment ago: a load over several stores that are not yet in the cache waits for all of them. */
+static inline void fx_put_run(uint8_t *to, const uint8_t *from, uint32_t n) {
+    uint64_t w;
+    for (; n >= 8U; n -= 8U, to += 8, from += 8) { memcpy(&w, from, 8U); memcpy(to, &w, 8U); }
+    if (n & 4U) { uint32_t x; memcpy(&x, from, 4U); memcpy(to, &x, 4U); to += 4; from += 4; }
+    if (n & 2U) { uint16_t x; memcpy(&x, from, 2U); memcpy(to, &x, 2U); to += 2; from += 2; }
+    if (n & 1U) *to = *from;
+}
+/* A path held: its stores (`l`, by leaf) go from the log behind `left` to the accounts. */
+static void fx_store(const FxLog *l, uint64_t leaf, const uint64_t *left, const FxNorm *z, const FxWith *with) {
+    const uint8_t *const log = (const uint8_t *)left + FX_LOG_AT;
+    const TrjittPathCall *const c = with->call;
+    for (const FxLogRun *r = &l->run[l->first[leaf]], *end = r + l->n[leaf]; r < end; r++) {
+        uint64_t off = r->off, moved;
+        if (r->moves) { memcpy(&moved, log + r->at - 8U, 8U); off += moved; }
+        const int lam = !r->moves && r->off < 8U;
+        if (c && c->write && (!lam || r->len == 8U)) { c->write(c->user, z->tx == &z->own ? z->from[r->acct] : r->acct, lam ? TRJITT_PATH_LAMPORTS : off - 8U, log + r->at, r->len); continue; }
+        fx_put_run(lam ? (uint8_t *)z->ac[r->acct].lamports + off : z->ac[r->acct].data + (off - 8U), log + r->at, r->len);
     }
 }
 
@@ -4592,38 +4618,47 @@ static void fx_returned(const FxKept *p, const FxEnv *env, const FxWith *with) {
     if (c->ret_len) { memcpy(c->ret_program, p->ret_program, 32U); memcpy(c->ret, env->ret, c->ret_len); }
 }
 
-static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, FxEnv *env, uint8_t **slots, const FxWith *with, TrjittPathOutcome *out) {
+/* What a path leaves: its units, which of a tree it is, and its log. The array is as long as it has to be: one for the longest log
+ * is eight pages of stack. */
+#define FX_LEFT(left_, a_, b_)                                                                               \
+    const uint32_t left_##_n = (a_)->words > ((b_) ? (b_)->log->words : 0U) ? (a_)->words : (b_)->log->words; \
+    uint64_t left_[left_##_n];                                                                                \
+    left_[0] = left_[1] = 0ULL
+
+/* Interpreted: only in a store that is one process's own. */
+static __attribute__((noinline)) int fx_kept_interpret(const FxTapeX *x, FxSlots *slots, uint64_t *left) {
+    uint64_t few[1024], *v = few;
+    const size_t nv = (size_t)x->n_params + x->n_consts + x->n_ops + 8U;
+    if (nv > 1024U && !(v = (uint64_t *)malloc(nv * 8U))) return 0;
+    const int held = fx_tape_run(x, slots, NULL, left, v) != 0;
+    if (v != few) free(v);
+    return held;
+}
+
+static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, FxEnv *env, FxSlots *slots, const FxWith *with, TrjittPathOutcome *out) {
     const FxKept *p = &s->kept[pi];
     if (with->call && p->n_inner > with->call->room) return 0;
     const uint64_t limit = fx_limit_for(s, p->kin, z), budget = fx_norm_units(z, &p->err);
     if (limit < budget) return 0;
     env->cu_limit = limit - budget;
-    uint64_t left[2] = { 0ULL, 0ULL };
+    FX_LEFT(left, p->x.log, p->memo);
     const int by_memo = fx_with_memo(p->memo, with, z, slots, left);
     if (by_memo == 0) return 0;
-    uint64_t units = left[0];
-    if (by_memo > 0) { fx_kept_outcome(s, pi, z, units, out); fx_returned(p, env, with); return 1; }
-    if (p->x.fn) { if (!p->x.fn(slots, NULL, &units)) { if (s->b.debug) fx_kept_where(p, pi, slots); return 0; } }
-    else {
-        /* interpreted: only in a store that is one process's own */
-        uint64_t few[1024], *v = few;
-        const size_t nv = (size_t)p->x.n_params + p->x.n_consts + p->x.n_ops + 8U;
-        if (nv > 1024U && !(v = (uint64_t *)malloc(nv * 8U))) return 0;
-        const int64_t held = fx_tape_run(&p->x, slots, NULL, &units, v);
-        if (v != few) free(v);
-        if (!held) return 0;
-    }
+    if (by_memo > 0) { fx_store(p->memo->log, 0U, left, z, with); fx_kept_outcome(s, pi, z, left[0], out); fx_returned(p, env, with); return 1; }
+    if (p->x.fn) { if (!p->x.fn(slots, NULL, left)) { if (s->b.debug) fx_kept_where(p, pi, slots); return 0; } }
+    else if (!fx_kept_interpret(&p->x, slots, left)) return 0;
+    fx_store(p->x.log, 0U, left, z, with);
     fx_unstamp(with, z, p);
-    fx_kept_outcome(s, pi, z, units, out);
+    fx_kept_outcome(s, pi, z, left[0], out);
     fx_returned(p, env, with);
     return 1;
 }
 
 /* Run the paths of a tree. */
-static int fx_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTree *t, const FxNorm *z, FxEnv *env, uint8_t **slots, const FxWith *with, TrjittPathOutcome *out) {
+static int fx_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTree *t, const FxNorm *z, FxEnv *env, FxSlots *slots, const FxWith *with, TrjittPathOutcome *out) {
     if (with->call && t->n_inner > with->call->room) return 0;
     const uint64_t limit = fx_limit_for(s, kin, z);
-    uint64_t left[2] = { 0ULL, 0ULL };
+    FX_LEFT(left, t->log, t->memo);
     for (uint32_t k = 0U; k <= z->tx->instructions_len; k++) {
         const TrjittSimErr e = { k ? TRJITT_SIM_IX_ERR_CUSTOM : TRJITT_SIM_OK, k ? k - 1U : 0U, 0U };
         const uint64_t budget = fx_norm_units(z, &e);
@@ -4631,6 +4666,7 @@ static int fx_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTree *t, 
     }
     const int by_memo = fx_with_memo(t->memo, with, z, slots, left);
     if (by_memo == 0 || (by_memo < 0 && !t->fn(slots, NULL, left))) return 0;
+    fx_store(by_memo < 0 ? t->log : t->memo->log, left[1], left, z, with);
     if (by_memo < 0) fx_unstamp(with, z, &s->kept[t->path[left[1]]]);
     fx_kept_outcome(s, t->path[left[1]], z, left[0], out);
     fx_returned(&s->kept[t->path[left[1]]], env, with);
@@ -4651,23 +4687,22 @@ int trjitt_path_run_call(TrjittPathStore *s, const TrjittSimTx *tx, const Trjitt
     const FxWith with = { memo, stamps, call };
     FxNorm z;
     if (!tx || !TRJITT_SIM_HOST_CALL_OF(tx->host_rules) != !call) return 0;
-    if (!s || !tx || !ac || !clock || !out || !fx_norm(tx, ac, &z)) return 0;
+    if (!s || !tx || !ac || !clock || !out || !fx_norm(tx, ac, &z, 0)) return 0;
     FxStripe *st = fx_stripe(s);
     fx_count(&st->n_run, 1U);
     const uint32_t ki = fx_kin_of(s, fx_kin_hash(z.tx, z.ac), z.tx, z.ac);
     if (ki == UINT32_MAX) return 0;
     FxKin *k = fx_kin_at(s, ki);
     if (!__atomic_load_n(&k->n_path, __ATOMIC_ACQUIRE)) return 0;
-    if (call && call->ready) { if (!call->ready(call->user)) return 0; fx_norm_mem(&z, ac); }
-    uint8_t *slots[FX_SLOT_IX + FX_NORM_IXS];
+    FxSlots slots;
     FxEnv env;
     env.clock = *clock;
-    fx_slots(&z, &env, slots);
+    fx_slots(&z, &env, &slots);
     const FxTree *tree = __atomic_load_n(&k->tree, __ATOMIC_ACQUIRE);
     const uint32_t first = __atomic_load_n(&k->first, __ATOMIC_RELAXED);
     uint32_t tried = 0U;
     int held = 0;
-    if (tree) { tried++; held = fx_tree_run(s, ki, tree, &z, &env, slots, &with, out); }
+    if (tree) { tried++; held = fx_tree_run(s, ki, tree, &z, &env, &slots, &with, out); }
     for (uint32_t i = 0U; i <= FX_KIN_PATHS && !held; i++) {
         /* the one that held last, then the others */
         const uint32_t at = i ? i - 1U : first;
@@ -4675,7 +4710,7 @@ int trjitt_path_run_call(TrjittPathStore *s, const TrjittSimTx *tx, const Trjitt
         const uint32_t pi = __atomic_load_n(&k->path[at], __ATOMIC_ACQUIRE);
         if (!pi || __atomic_load_n(&s->kept[pi - 1U].state, __ATOMIC_ACQUIRE) != 1U || fx_tree_has(tree, pi - 1U)) continue;
         tried++;
-        held = fx_kept_run(s, pi - 1U, &z, &env, slots, &with, out);
+        held = fx_kept_run(s, pi - 1U, &z, &env, &slots, &with, out);
         if (held && at != first) __atomic_store_n(&k->first, at, __ATOMIC_RELAXED);
     }
     fx_count(&st->n_tried, tried);
@@ -4689,14 +4724,14 @@ int trjitt_path_try(TrjittPathStore *s, uint32_t path, const TrjittSimTx *tx, co
 int trjitt_path_try_call(TrjittPathStore *s, uint32_t path, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathCall *call, TrjittPathOutcome *out) {
     FxNorm z;
     if (!tx || !TRJITT_SIM_HOST_CALL_OF(tx->host_rules) != !call) return 0;
-    if (!s || path >= __atomic_load_n(&s->n_kept, __ATOMIC_ACQUIRE) || !tx || !ac || !clock || !out || !fx_norm(tx, ac, &z)) return 0;
+    if (!s || path >= __atomic_load_n(&s->n_kept, __ATOMIC_ACQUIRE) || !tx || !ac || !clock || !out || !fx_norm(tx, ac, &z, 0)) return 0;
     if (!fx_in_kin(fx_kin_at(s, s->kept[path].kin), z.tx, z.ac)) return 0;
-    uint8_t *slots[FX_SLOT_IX + FX_NORM_IXS];
+    FxSlots slots;
     FxEnv env;
     env.clock = *clock;
-    fx_slots(&z, &env, slots);
+    fx_slots(&z, &env, &slots);
     const FxWith without = { NULL, NULL, call };
-    return fx_kept_run(s, path, &z, &env, slots, &without, out);
+    return fx_kept_run(s, path, &z, &env, &slots, &without, out);
 }
 
 /* The two below: with `mu` held. */
@@ -4773,8 +4808,8 @@ static uint32_t fx_kin_new(TrjittPathStore *s, uint64_t h, const TrjittSimTx *tx
         x->fixed = (FxFixed *)fx_zalloc(pool, sizeof(FxFixed));
         if (!x->fixed) return UINT32_MAX;
         memcpy(x->fixed->key, tx->static_accounts[a], 32U);
-        memcpy(&x->fixed->lamports, ac[a].mem, 8U);
-        if (x->data_len <= 64U) memcpy(x->fixed->data, ac[a].mem + 8, (size_t)x->data_len);
+        x->fixed->lamports = *ac[a].lamports;
+        if (x->data_len && x->data_len <= 64U) memcpy(x->fixed->data, ac[a].data, (size_t)x->data_len);
     }
     /* nothing can fail any more: hold on to the programs, whose code and data the tapes name */
     for (uint32_t a = 0U; a < tx->static_accounts_len; a++) { k->acct[a].program = ac[a].program; trjitt_sim_program_retain(ac[a].program); }
@@ -4813,6 +4848,8 @@ static uint32_t fx_keep_tape(TrjittPathStore *s, const FxRec *rec, FxKept *p, co
         for (uint32_t c = 0U; c < sh->n_calls; c++) if (!sh->calls[c].native && !sh->calls[c].c.derive) { why = TRJITT_FISSION_BAIL_TAPE; goto done; }
         p->x.call = fx_call_site_native;
     }
+    p->x.log = fx_log_of(p->x.ops, p->x.n_ops, 0U, fx_plan_take, &b->pool);
+    if (!p->x.log) { why = TRJITT_FISSION_BAIL_TAPE; goto done; }
     if (b->code) p->x.fn = fx_jit_tape(b->code, &p->x);
     if (s->shared && !p->x.fn) { why = TRJITT_FISSION_BAIL_TAPE; goto done; }
     if (p->x.fn) p->memo = fx_memo_plan(b->code, &p->x, 0U, fx_plan_take, &b->pool);
@@ -5146,8 +5183,9 @@ static const FxTree *fx_tree_of(TrjittPathStore *s, uint32_t pi) {
     x.kind = FX_TAPE_PATH; x.n_consts = t.nc; x.n_ops = t.n; x.ops = t.ops; x.consts = t.consts; x.calls = t.calls; x.n_calls = t.n_calls; x.ro = t.ro;
     x.call = s->kept[pi].x.call;
     const FxTapeFn fn = fx_jit_tape(b->code, &x);
-    FxTree *r = fn ? (FxTree *)fx_zalloc(&b->pool, sizeof(FxTree)) : NULL;
-    if (r) { r->fn = fn; r->memo = fx_memo_plan(b->code, &x, t.n_leaf, fx_plan_take, &b->pool); r->n = t.n_leaf; memcpy(r->path, t.path, sizeof(r->path)); for (uint32_t i = 0U; i < r->n; i++) if (s->kept[r->path[i]].n_inner > r->n_inner) r->n_inner = s->kept[r->path[i]].n_inner; tree = r; }
+    const FxLog *log = fn ? fx_log_of(t.ops, t.n, t.n_leaf, fx_plan_take, &b->pool) : NULL;
+    FxTree *r = log ? (FxTree *)fx_zalloc(&b->pool, sizeof(FxTree)) : NULL;
+    if (r) { r->fn = fn; r->log = log; r->memo = fx_memo_plan(b->code, &x, t.n_leaf, fx_plan_take, &b->pool); r->n = t.n_leaf; memcpy(r->path, t.path, sizeof(r->path)); for (uint32_t i = 0U; i < r->n; i++) if (s->kept[r->path[i]].n_inner > r->n_inner) r->n_inner = s->kept[r->path[i]].n_inner; tree = r; }
     if (b->debug) fprintf(stderr, "fission: a tree of %u of %u paths: %u operations of %u, %u forks%s\n", t.n_leaf, n, t.n, total, t.n_fork, fn ? "" : ", no code");
 done:
     free(t.ops); free(t.consts); free(t.calls); free(t.cse); free(t.log); free(maps); free(on); free(has); free(waits);
@@ -5157,7 +5195,7 @@ done:
 int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, const TrjittSimTx *whole, const TrjittPathAccount *accts) {
     FxNorm z;
     if (whole && whole->address_table_lookups_len) return -(int64_t)TRJITT_FISSION_BAIL_LOOKUP_TABLE;
-    if (!s || !snap || !whole || !accts || !fx_norm(whole, accts, &z)) return -(int64_t)TRJITT_FISSION_BAIL_ALIAS;
+    if (!s || !snap || !whole || !accts || !fx_norm(whole, accts, &z, 1)) return -(int64_t)TRJITT_FISSION_BAIL_ALIAS;
     /* recorded with all the units there can be: what it takes is compared with what a transaction has when it runs */
     if (z.tx == &z.own) z.own.cu_limit = FX_CU_MAX;
     const TrjittSimTx *const tx = z.tx;
@@ -5221,8 +5259,7 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
         const uint32_t pi = q++;
         if (!rp.res->post_accounts || pi >= rp.res->post_account_count) continue;
         const TrjittSimAccountPost *pa = &rp.res->post_accounts[pi];
-        uint64_t lam;
-        memcpy(&lam, ac[a].mem, 8U);
+        const uint64_t lam = *ac[a].lamports;
         if ((lam != 0ULL) != (pa->exists && pa->lamports != 0ULL) ||
             (lam && (pa->data_len != ac[a].data_len || memcmp(pa->owner, ac[a].owner, 32U) != 0 || !pa->executable != !ac[a].executable))) { why = TRJITT_FISSION_BAIL_HOT_META; goto done; }
     }
@@ -5348,7 +5385,7 @@ void trjitt_path_stats(TrjittPathStore *s, TrjittPathStats *out) {
 }
 
 uint64_t trjitt_path_abi(void) {
-    uint64_t h = 5ULL;      /* version */
+    uint64_t h = 6ULL;      /* version */
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathCall));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathAccount));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathOutcome));

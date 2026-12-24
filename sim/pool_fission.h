@@ -402,7 +402,8 @@ uint32_t trjitt_fission_callees(const TrjittFissionBatch *b, TrjittFissionCallee
 typedef struct TrjittPathStore TrjittPathStore;
 
 typedef struct TrjittPathAccount {
-    uint8_t          *mem;          /* the lamports (8 bytes), then the data: read, and written by a path that holds */
+    uint64_t         *lamports;     /* both are read where they are, and written by a path that holds, but not */
+    uint8_t          *data;         /* with `TrjittPathCall.write`; NULL when there is none */
     const uint8_t    *owner;        /* 32 bytes; of an account that is not there: all zero */
     uint64_t          data_len;
     TrjittSimProgram *program;      /* of an account that is a program the engine can run, else NULL */
@@ -478,7 +479,7 @@ int  trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPath
  * With a stamp for an account not even that. `version` names a state of an account, its address, owner, lamports and data:
  * two accounts, or one at two times or on two forks, may have the same version only if they are the same. A slot
  * number is no such name, nor a count of writes that two forks both go on from. 0: not known. `dirty`: what may have been
- * written since; bit `i % 64` for the 8 bytes at `8 * i` of `TrjittPathAccount.mem` (so bit 0 for the lamports). A path that holds adds what it
+ * written since; bit `i % 64` for the 8 bytes at `8 * i` of the lamports and the data after them (so bit 0 for the lamports). A path that holds adds what it
  * writes, or sets `version` to 0. Whatever else changes an account has to do the same, and a new version starts with `dirty` 0. */
 typedef struct TrjittPathMemo TrjittPathMemo;
 typedef struct TrjittPathStamp { uint64_t version, dirty; } TrjittPathStamp;
@@ -506,11 +507,15 @@ int  trjitt_path_run_memo(TrjittPathStore *s, const TrjittSimTx *tx, const Trjit
  * one that calls itself), how deep calls may go; and after: the balances. `room` is how many more instructions the transaction may
  * have; a path with more calls than that does not hold.
  *
- * To look a call up takes its accounts' addresses, owners and lengths, and of those that are programs the lamports and the first 64 bytes. So
- * a host that has to copy the rest gives `ready`: it is called when there are paths for the structure, before one runs, and may put
- * other `mem` pointers into the `accts` it passed (which it then has to be able to write to). 0 from it: no path is run. */
+ * Nothing is written before a path holds, and then only the bytes it stores. A host whose accounts are not simply there to be written (they are
+ * shared until somebody writes, or it notes which bytes change) gives `write`: it is called for each run of bytes that a path stores, after
+ * all guards held and in order, and puts them in place itself. Then `lamports` and `data` of the accounts are only read, and not any more once
+ * the first `write` is called. A path that holds always comes to its end: `write` cannot refuse. */
+#define TRJITT_PATH_LAMPORTS UINT64_MAX
 typedef struct TrjittPathCall {
-    int    (*ready)(void *user);    /* in: or NULL */
+    /* in: or NULL. `bytes[0 .. len - 1]` go to the data of `accts[account]` from `offset`, or, with TRJITT_PATH_LAMPORTS for the offset, are
+     * its lamports (`len` is 8). */
+    void   (*write)(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len);
     void    *user;
     uint32_t room;                  /* in: calls it may make */
     uint32_t n_calls;               /* out: calls it made, at any depth, itself not counted */

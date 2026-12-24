@@ -364,8 +364,9 @@ typedef struct FxTapeCall {
 
 #define FX_TAPE_REDUCE 0U       /* LOAD reads `aux` bytes at `imm` of `mem` and leaves them at `out[d]`; STOREs go to `mem` */
 #define FX_TAPE_POST   1U       /* LOAD reads word `d` of `mem`; OUT writes word `imm` of `out` */
-#define FX_TAPE_PATH   2U       /* a whole path: `mem` is a table of addresses, LOAD and STORE name an entry in the
-                                   upper byte of `imm` and an offset from it in the rest; OUT as above */
+#define FX_TAPE_PATH   2U       /* a whole path: `mem` is a `FxSlots`, LOAD and STORE name an entry in the upper byte of
+                                   `imm` and an offset from it in the rest; OUT as above; STOREs to accounts go
+                                   to the log (`FxLog`) */
 #define FX_AT(slot, off) (((uint32_t)(slot) << 24) | (uint32_t)(off))
 #define FX_SLOT_KEYS   126U     /* entries after the accounts': the message's addresses, the clock, */
 #define FX_SLOT_CLOCK  127U
@@ -381,9 +382,41 @@ typedef struct FxEnv {
     uint8_t        ret[TRJITT_SIM_MAX_RETURN_DATA];     /* what a call returned (`retAt`, `Trjitt/Decompile/FissionTx.lean`) */
 } FxEnv;
 _Static_assert(offsetof(FxEnv, ret) == 1024U, "retAt");
+/* What a path reads. An account is where its owner has it, and nothing else is there: its data at `at[a] + 8`, and its lamports,
+ * which a tape has at offsets 0 .. 7, in the table itself. */
+#define FX_SLOTS       (FX_SLOT_IX + FX_NORM_IXS)
+typedef struct FxSlots { const uint8_t *at[FX_SLOTS]; uint64_t lamports[FX_SLOT_KEYS]; } FxSlots;
+static inline int fx_is_lamports(uint32_t slot, uint32_t off) { return slot < FX_SLOT_KEYS && off < 8U; }
+static inline const uint8_t *fx_slot_at(const FxSlots *s, uint32_t slot, uint32_t off) {
+    return fx_is_lamports(slot, off) ? (const uint8_t *)&s->lamports[slot] + off : (const uint8_t *)((uintptr_t)s->at[slot] + off);
+}
 #define FX_AT_LIMIT    FX_AT(FX_SLOT_CLOCK, offsetof(FxEnv, cu_limit))
 #define FX_AT_BY(k)    FX_AT(FX_SLOT_CLOCK, offsetof(FxEnv, by) + 8U * (k))
 #define FX_MAX_STORES  2048U    /* per tape */
+
+/* What a path writes to accounts. A tape leaves the values behind the first FX_LOG_AT bytes of `out`, and only when it holds
+ * are they put where they belong, by `fx_store` or by the host. Stores to bytes that follow each other are a *run*, whose bytes lie side by
+ * side in the log. Runs are put in place in the order of the tape. One that moves (STOREX) has the distance, 8 bytes, right before its bytes. */
+#define FX_LOG_AT      16U      /* the units, and which path of a tree */
+#define FX_LOG_BYTES   (16U * FX_MAX_STORES)
+typedef struct FxLogRun { uint32_t off; uint16_t at, len; uint8_t acct, moves; } FxLogRun;
+typedef struct FxLog { uint32_t words; uint16_t first[9], n[9]; FxLogRun run[]; } FxLog;     /* what `out` has to have room for; the runs by path of the tree */
+/* Where the log is while the operations of a tape go by: the same for the generator, the interpreter and `fx_log_of`. */
+typedef struct FxLogAt { FxLogRun run; uint32_t end; uint16_t by; uint8_t open, fresh; } FxLogAt;
+static inline int fx_is_logged(const TrjittFissionOp *o) { return (o->op == TRJITT_FX_STORE || o->op == TRJITT_FX_STOREX) && (o->imm >> 24) < FX_SLOT_KEYS; }
+/* Where in the log the bytes of store `o` are. `fresh`: it is the first of its run. */
+static inline uint32_t fx_log_step(FxLogAt *l, const TrjittFissionOp *o) {
+    const uint8_t acct = (uint8_t)(o->imm >> 24), moves = o->op == TRJITT_FX_STOREX;
+    const uint32_t off = o->imm & 0xFFFFFFU;
+    l->fresh = !(l->open && l->run.acct == acct && l->run.moves == moves && l->run.off + l->run.len == off && off != 8U && (!moves || l->by == o->b));
+    if (l->fresh) {
+        l->run = (FxLogRun){ off, (uint16_t)(l->end + (moves ? 8U : 0U)), 0U, acct, moves };
+        l->end = l->run.at; l->by = o->b; l->open = 1U;
+    }
+    const uint32_t at = l->end;
+    l->end += o->aux; l->run.len = (uint16_t)(l->run.len + o->aux);
+    return at;
+}
 
 /* Operations of a tree of paths, for the code generator only. FORK: go on when (a != 0) == aux, else at the ELSE
  * with the same `imm`. END: a path ends, `imm` is its number in the tree, left in word 1 of `out`. After an END
@@ -397,7 +430,7 @@ enum { FX_OP_FORK = TRJITT_FX_OP_COUNT, FX_OP_ELSE, FX_OP_END,
 #define FX_TREE_PATHS 8U        /* paths of one structure whose beginnings they share: code that goes through these once */
 #define FX_TREE_OPS   40000U
 
-/* Runs a tape. Returns 1 when every guard held (its STOREs are applied), else 0 (none is). */
+/* Runs a tape. Returns 1 when every guard held (its STOREs are applied, or those of a path to accounts in the log), else 0 (none is). */
 typedef int64_t (*FxTapeFn)(void *mem, const uint64_t *params, uint64_t *out);
 
 struct FxTapeX {
@@ -413,6 +446,7 @@ struct FxTapeX {
     uint32_t               runs;        /* interpreted runs so far: when to compile */
     const uint16_t        *takes;       /* pre and post tapes: which of the path's own words each parameter is */
     const struct FxMemoPlan *memo;      /* with a memo: its units */
+    const FxLog           *log;         /* of a path: what it leaves in the log */
 };
 
 /* ---- guards that need not be evaluated again (`pool_fission_memo.c`) ------------------------ */
@@ -425,6 +459,7 @@ typedef struct FxMemoPiece { uint32_t off; uint8_t slot, w; } FxMemoPiece;
 typedef struct FxMemoWrote { uint64_t words; uint8_t acct; } FxMemoWrote;
 typedef struct FxMemoPlan {
     FxTapeFn    fn;             /* takes the entry for its parameters */
+    const FxLog *log;
     uint64_t    made;           /* when: another plan may come to lie here, in a store that takes this one's memory */
     uint32_t    n_units, n_pieces, n_saved, n_sets;
     uint32_t    n_guards, n_skip;
@@ -443,7 +478,7 @@ typedef struct FxMemoEntry {
     uint64_t data[FX_MEMO_WORDS];       /* the pieces, then the values of calls */
 } FxMemoEntry;
 _Static_assert(sizeof(FxMemoEntry) == 8192U, "FX_MEMO_ENTRY");
-int fx_memo_run(const FxMemoPlan *p, TrjittPathMemo *m, uint8_t **slots, TrjittPathStamp *stamps, const uint8_t *from, uint64_t *left);
+int fx_memo_run(const FxMemoPlan *p, TrjittPathMemo *m, const FxSlots *slots, TrjittPathStamp *stamps, const uint8_t *from, uint64_t *left);
 
 /* Memory handed out once and never taken back. */
 typedef struct FxArena { uint8_t *p; size_t used, cap; } FxArena;
@@ -460,6 +495,9 @@ enum { FX_FN_OP_SLOW, FX_FN_DIV_SLOW, FX_FN_CALL, FX_FN_COUNT };
 void       fx_code_calls(const void **table);       /* fills in all but FX_FN_CALL */
 
 typedef struct FxCode FxCode;
+/* The log of a tape or tree of `n_leaf` paths (0: a tape), in memory from `take`; NULL when it has a store or load that no log and no
+ * slot stands for, or there is no memory. */
+const FxLog *fx_log_of(const TrjittFissionOp *ops, uint32_t n_ops, uint32_t n_leaf, void *(*take)(void *user, size_t n), void *user);
 const FxMemoPlan *fx_memo_plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, void *(*take)(void *user, size_t n), void *user);
 FxCode    *fx_code_new(void);           /* NULL where there is no code generator */
 /* Code goes to `w`, which is `x` where it runs, and names nothing that only this process has: it

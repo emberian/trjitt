@@ -64,10 +64,10 @@ static inline uint64_t version_of(const FxMemoUnit *u, const TrjittPathStamp *st
 }
 
 /* `slots` as for the path itself, `from[a]`: where account `a` of the path stands in `stamps`. */
-int fx_memo_run(const FxMemoPlan *p, TrjittPathMemo *m, uint8_t **slots, TrjittPathStamp *stamps, const uint8_t *from, uint64_t *left) {
+int fx_memo_run(const FxMemoPlan *p, TrjittPathMemo *m, const FxSlots *slots, TrjittPathStamp *stamps, const uint8_t *from, uint64_t *left) {
     const uint64_t all = p->n_units == 64U ? UINT64_MAX : (1ULL << p->n_units) - 1ULL;
     uint64_t k = ((uint64_t)(uintptr_t)p >> 6) * 0x9E3779B97F4A7C15ULL;
-    if (p->anchor != UINT8_MAX) k ^= piece_get(slots[FX_SLOT_KEYS] + 32U * p->anchor, 8U);
+    if (p->anchor != UINT8_MAX) k ^= piece_get(fx_slot_at(slots, FX_SLOT_KEYS, 32U * p->anchor), 8U);
     k *= 0xD6E8FEB86659FD93ULL;
     FxMemoEntry *e = entry_at(m, (k >> 32) & (m->n_entries - 1ULL));
     m->n_run++;
@@ -85,11 +85,11 @@ int fx_memo_run(const FxMemoPlan *p, TrjittPathMemo *m, uint8_t **slots, TrjittP
     }
     /* `stale`: the units whose words are not those of the memo. What the blocks compute goes into the entry at once,
      * so with one of these it is no entry until the path has held. */
-    if (!p->fn(slots, (const uint64_t *)(const void *)e, left)) { if (e->stale) e->plan = NULL; return 0; }
+    if (!p->fn((void *)(uintptr_t)slots, (const uint64_t *)(const void *)e, left)) { if (e->stale) e->plan = NULL; return 0; }
     const uint64_t way = p->way[left[1]], stale = e->stale;
     for (uint64_t s = stale; s; s &= s - 1ULL) {
         const FxMemoUnit *u = &p->unit[__builtin_ctzll(s)];
-        for (uint32_t i = u->piece, end = u->piece + u->n_pieces; i < end; i++) e->data[i] = piece_get(slots[p->piece[i].slot] + p->piece[i].off, p->piece[i].w);
+        for (uint32_t i = u->piece, end = u->piece + u->n_pieces; i < end; i++) e->data[i] = piece_get(fx_slot_at(slots, p->piece[i].slot, p->piece[i].off), p->piece[i].w);
         e->version[u - p->unit] = 0ULL;     /* it was of the words before */
     }
     e->held = stale ? way : e->held | way;
@@ -281,7 +281,8 @@ static uint32_t pieces(const Mk *k, FxMemoPiece *out, uint32_t cap, uint32_t slo
     for (uint32_t i = lo; i < hi;) {
         if (!(b[i] & 2U)) { i++; continue; }
         uint32_t end = i + 1U;
-        for (uint32_t j = i + 1U; j < hi && j < i + 8U && !(b[j] & 1U); j++) if (b[j] & 2U) end = j + 1U;
+        const uint32_t stop = fx_is_lamports(slot, i) ? 8U : i + 8U;     /* they are not next to the data */
+        for (uint32_t j = i + 1U; j < hi && j < stop && !(b[j] & 1U); j++) if (b[j] & 2U) end = j + 1U;
         const uint32_t len = end - i, w = len >= 8U ? 8U : len >= 4U ? 4U : len >= 2U ? 2U : 1U;
         if (n < cap) out[n] = (FxMemoPiece){ i, (uint8_t)slot, (uint8_t)w };
         n++;
@@ -347,6 +348,7 @@ static const FxMemoPlan *plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, v
         k->foot[nc + i] = f;
     }
     if (k->bad) goto done;
+    const uint32_t x_leaf = n_leaf;
     if (n_leaf == 0U) { n_leaf = 1U; tmp.way[0] = 1ULL; }
 
     /* what is left to do in every run, from the last operation to the first */
@@ -477,6 +479,8 @@ static const FxMemoPlan *plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, v
     y.ops = k->ops; y.n_ops = k->n_out; y.calls = k->calls; y.n_calls = k->n_calls; y.memo = &tmp; y.fn = NULL;
     tmp.fn = fx_jit_tape(code, &y);
     if (!tmp.fn) goto done;
+    tmp.log = fx_log_of(y.ops, y.n_ops, x_leaf, take, user);
+    if (!tmp.log) goto done;
     r = (FxMemoPlan *)take(user, sizeof(FxMemoPlan));
     FxMemoPiece *p2 = (FxMemoPiece *)take(user, (size_t)np * sizeof(FxMemoPiece) + 1U);
     FxMemoWrote *w2 = (FxMemoWrote *)take(user, (size_t)nw * sizeof(FxMemoWrote) + 1U);

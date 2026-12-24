@@ -62,6 +62,10 @@
 #include <string.h>
 #include <time.h>
 
+/* An account in one piece: its lamports, then its data. */
+#define MEM(a_) ((uint8_t *)(a_).lamports)
+static void mem_is(TrjittPathAccount *a, uint8_t *m) { a->lamports = (uint64_t *)(void *)m; a->data = m + 8; }
+
 static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -673,15 +677,15 @@ static void *runner_main(void *p) {
         if (!l->held) continue;
         for (uint32_t a = 0U; a < l->tx.static_accounts_len; a++) {
             ac[a] = l->ac[a];
-            ac[a].mem = (uint8_t *)malloc((size_t)ac[a].data_len + 16U);
-            memcpy(ac[a].mem, l->was[a], (size_t)ac[a].data_len + 8U);
+            mem_is(&ac[a], (uint8_t *)malloc((size_t)ac[a].data_len + 16U));
+            memcpy(MEM(ac[a]), l->was[a], (size_t)ac[a].data_len + 8U);
         }
         const uint64_t t0 = now_ns();
         const int h = trjitt_path_run(r->ps, &l->tx, ac, r->clock, &o);
         r->ns += now_ns() - t0;
         r->held += (uint64_t)h;
         int same = h && o.err.kind == l->out.err.kind && o.err.ix_index == l->out.err.ix_index && o.err.custom_code == l->out.err.custom_code && o.units_consumed == l->out.units_consumed;
-        for (uint32_t a = 0U; a < l->tx.static_accounts_len; a++) { same = same && memcmp(ac[a].mem, l->now[a], (size_t)ac[a].data_len + 8U) == 0; free(ac[a].mem); }
+        for (uint32_t a = 0U; a < l->tx.static_accounts_len; a++) { same = same && memcmp(MEM(ac[a]), l->now[a], (size_t)ac[a].data_len + 8U) == 0; free(MEM(ac[a])); }
         r->bad += h && !same;       /* one whose path had to make room is executed in full */
     }
     return NULL;
@@ -755,7 +759,7 @@ static size_t run_kept(const World *w, const char *elf_dir, const TrjittSimOptio
                 }
                 p = prog[q].p;
             }
-            l[i].ac[a] = (TrjittPathAccount){ .mem = l[i].now[a], .owner = l[i].owner[a], .data_len = v.data_len, .program = p, .executable = v.executable };
+            l[i].ac[a] = (TrjittPathAccount){ .lamports = (uint64_t *)(void *)l[i].now[a], .data = l[i].now[a] + 8, .owner = l[i].owner[a], .data_len = v.data_len, .program = p, .executable = v.executable };
             up[a] = (TrjittSimAccountUpdate){ .pubkey = key, .owner = l[i].owner[a], .lamports = v.lamports, .data = mem + 8, .data_len = v.data_len, .rent_epoch = v.lamports ? v.rent_epoch : 0ULL, .executable = v.executable };
             if (is_writable(tx, a)) memcpy(req[n_req++], key, 32U);
         }

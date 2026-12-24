@@ -48,6 +48,8 @@ structure Way where
   past : List UInt64 := []
   /-- An address of this instruction was in one of several regions: the ways meet again behind it, if the node is long. -/
   split : Bool := false
+  /-- Questions asked at this instruction. -/
+  asks : Nat := 0
   deriving Inhabited
 
 abbrev BM := StateM BLog
@@ -111,28 +113,31 @@ def partOps (σ : KSt) (x : Vl) (w : MemWidth) (n i : Nat) : List GOp :=
 def unitsAt (σ : KSt) : Vl := (σ.units.getD (.k 0)).plus (0 - 1)
 
 /-- Is the address in one of these regions? The way that runs took most is asked for first. -/
-def askArea (split : Bool) : List (Vl × UInt64) → BM Say
+def askArea (split : Bool) (asks : Nat) : List (Vl × UInt64) → BM Say
   | [] => return (.stop, ({}, {}))
   | (a, n) :: rest =>
     let split := split || !rest.isEmpty
-    say (.ask false .gt a (.k n) (!rest.isEmpty) true) { areas := rest, split } { split }
+    say (.ask false .gt a (.k n) (!rest.isEmpty) true) { areas := rest, split, asks := asks + 1 } { split, asks := asks + 1 }
 
 /-- What to do at the instruction that `σ` is at. -/
 def advise (σ : KSt) (b : Way) : BM Say := do
-    if !b.areas.isEmpty then return ← askArea b.split b.areas
+    if !b.areas.isEmpty then return ← askArea b.split b.asks b.areas
     let pc := σ.pc
     if !b.here && (E.seen.has pc 8 || (b.split && (← get).steps > 300)) then return ← say .edge {} {}
     modify fun g => { g with steps := g.steps + 1 }
+    if b.asks > 12 then return ← giveUp s!"{pc}: questions without an end"
     if (← get).steps > nodeSteps then return ← giveUp s!"{pc}: a node without an end"
     let some i := E.P.insns[pc]! | giveUp s!"{pc}: no instruction"
     let nx := pc + i.slots
     let on : Way := { here := false, split := b.split }
-    let asked : Way := { split := b.split }
+    let asked : Way := { split := b.split, asks := b.asks + 1 }
     let go (os : List GOp) : BM Say := say (.ops os) on on
     let within (a : Vl) (rs : List (UInt64 × UInt64)) : BM Say := do
       for (l, n) in rs do roam l.toNat (l.toNat + n.toNat + 1)
-      askArea b.split (rs.map fun (lo, n) => (a.plus (0 - lo), n))
-    let guard (a : Vl) : BM Say := within a (areas E (pc, accessKey) (E.seen.area.get! pc))
+      askArea b.split b.asks (rs.map fun (lo, n) => (a.plus (0 - lo), n))
+    -- a range without a number in it: no run comes this way
+    let empty (a : Vl) : Bool := match σ.span a with | some (l, h) => l > h | none => false
+    let guard (a : Vl) : BM Say := if empty a then say .stop {} {} else within a (areas E (pc, accessKey) (E.seen.area.get! pc))
     let alu (w32 imm : Bool) (op : AluOp) (d : Reg) (b : Option Vl) : BM Say :=
       match (if op = .mov then some (Vl.k 0) else σ.reg d), b with
       | some a, some b =>
@@ -594,7 +599,7 @@ def build (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart :
     let E : BEnv := { P, L, S, seen, keep, apart, most := left }
     let s0 := startSt P L
     let w := settle E 20000 [0] { ids := ({} : Std.HashMap NKey Nat).insert (keyOf E s0) 0, tmpls := #[Tmpl.first L s0], trees := #[default] }
-    if w.late then .nothing P L "too many instructions to follow" r
+    if w.late then .nothing P L s!"too many instructions to follow; {w.why.back?.getD ""}" r
     else if w.need.isEmpty then finish E w r else build P L S seen apart f (left - w.steps) (tidy (w.need ++ keep)) (r + 1)
 
 theorem nothing_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} (why : String) (r : Nat) : Answers P sys L (Built.nothing P L why r).whole nodeFuel := by

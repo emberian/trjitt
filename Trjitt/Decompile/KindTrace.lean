@@ -45,11 +45,12 @@ def Seen.new (P : VerifiedProgram) : Seen :=
 
 def Seen.has (s : Seen) (pc : Nat) (b : UInt8) : Bool := s.flags.get! pc &&& b != 0
 
+/-- One step, to `dst`. All is changed in one record: whoever keeps the old one makes every step copy arrays as long as the program. -/
 def Seen.arrive (s : Seen) (src dst : Nat) : Seen :=
-  if dst ≥ s.pred.size then s else
+  if dst ≥ s.pred.size then { s with steps := s.steps + 1 } else
   let p := s.pred[dst]!
   let f := s.flags.get! dst ||| 1 ||| (if p != 0 && p != src + 1 then 8 else 0)
-  { s with flags := s.flags.set! dst f, pred := if p = 0 then s.pred.set! dst (src + 1) else s.pred, count := s.count.modify dst (· + 1), last := s.last.set! dst (s.steps + 1) }
+  { s with flags := s.flags.set! dst f, pred := if p = 0 then s.pred.set! dst (src + 1) else s.pred, count := s.count.modify dst (· + 1), last := s.last.set! dst (s.steps + 1), steps := s.steps + 1 }
 
 def Seen.goto (s : Seen) (pc : Nat) (a : UInt64) : Seen :=
   let l := s.goes.getD pc #[]
@@ -67,7 +68,8 @@ def accessKey : Nat := 1000
 
 def Seen.give (s : Seen) (pc i : Nat) (a n : UInt64) : Seen :=
   let (r, m) := s.given.getD (pc, i) (0, 0)
-  { s.touch (pc, i) a with given := s.given.insert (pc, i) (r ||| regionBit a, max m n) }
+  let s := s.touch (pc, i) a
+  { s with given := s.given.insert (pc, i) (r ||| regionBit a, max m n) }
 
 /-- The memory that a system call is given. -/
 def Seen.call (s : Seen) (st : VmState) (h : UInt32) : Seen :=
@@ -86,7 +88,8 @@ def Seen.watch (s : Seen) (P : VerifiedProgram) (st : VmState) : Seen :=
   let mark (s : Seen) (b : UInt8) : Seen := { s with flags := s.flags.set! pc (s.flags.get! pc ||| b) }
   let area (s : Seen) (r : Reg) (off : Int16) : Seen :=
     let a := st.getReg r + offV off
-    { s.touch (pc, accessKey) a with area := s.area.set! pc (s.area.get! pc ||| regionBit a) }
+    let s := s.touch (pc, accessKey) a
+    { s with area := s.area.set! pc (s.area.get! pc ||| regionBit a) }
   match P.insns[pc]! with
   | some (.ldx _ _ r off) | some (.stx _ r _ off) | some (.stImm _ r off _) => area s r off
   | some (.jcc64Imm c d _ imm) => mark s (if evalJcc64 c (st.getReg d) (sext32To64 imm) then 2 else 4)
@@ -96,7 +99,7 @@ def Seen.watch (s : Seen) (P : VerifiedProgram) (st : VmState) : Seen :=
   | some (.callReg r) => s.goto pc (st.getReg r)
   -- the smaller operand of an addition: is it an index?
   | some (.alu64Reg .add d r) => s.give pc 0 0 (min (st.getReg d) (st.getReg r))
-  | some (.callSyscall h) => { s.call st h with calls := if s.calls.contains h then s.calls else h :: s.calls }
+  | some (.callSyscall h) => let s := s.call st h; if s.calls.contains h then s else { s with calls := h :: s.calls }
   | some .exit => if st.frames.size > 0 then s.goto pc st.frames.back!.returnPc.toUInt64 else s
   | _ => s
 
@@ -124,9 +127,9 @@ def trace (P : VerifiedProgram) (sys : SyscallHandler) : Nat → VmState → See
       | some (.callSyscall h), c :: rest => if invokes.contains h then (c.answer st).map (·, rest) else none
       | _, _ => none
     match inner with
-    | some (st', rest) => trace P sys n st' { s.arrive pc st'.pc with steps := s.steps + 1 } rest
+    | some (st', rest) => trace P sys n st' (s.arrive pc st'.pc) rest
     | none => match stepInsn P sys st with
-      | .cont st' => trace P sys n st' { s.arrive pc st'.pc with steps := s.steps + 1 } calls
+      | .cont st' => trace P sys n st' (s.arrive pc st'.pc) calls
       | .halt c z => ({ s with steps := s.steps + 1, runs := s.runs + 1 }, .halt c z)
 
 /-- How the runtime starts a program: `input` at `0x400000000`, `r2`, the units, and further regions. -/

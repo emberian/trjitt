@@ -285,7 +285,7 @@ Slot `482,653,434`, 106 programs, warm, one Zen 5 core at `4.000 GHz` ([docs/mai
 
 ### The audit
 
-[`Trjitt/EnvAudit.lean`](Trjitt/EnvAudit.lean) loads the compiled library and looks at every declaration in it, private helpers and generated lemmas included, so nothing depends on somebody remembering a tag. The last audit of a complete build, at `f8577ce`, covered `458` modules, `94,678` declarations and `64,369` theorems. It checks that
+[`Trjitt/EnvAudit.lean`](Trjitt/EnvAudit.lean) loads the compiled library and looks at every declaration in it, private helpers and generated lemmas included, so nothing depends on somebody remembering a tag. The last audit of a complete build, at `a1babea` (23 December 2026), covered `829` modules, `133,329` declarations, `90,431` theorems and `36,157` definitions. It found no axiom beyond the three, one unused premise, and 36 marks for two type classes without a global instance: 35 for one whose instances the ARM64 driver's proof builds where it needs them, one for a class that wraps `a ≤ b`. The audit checks that
 
 1. every declaration depends on `propext`, `Classical.choice` and `Quot.sound` at most (`axiom.illegal`);
 2. no public `*_sound`, `*_spec` or `*_e2e` theorem speaks of a `partial` function or an opaque loop, about which nothing could be proved (`proof.opaque_loop_in_spec`);

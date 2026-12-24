@@ -45,10 +45,11 @@ int64_t trjitt_kind_build(const uint8_t *elf, uint64_t elf_len, const uint64_t *
  * If `rodata_ptr` is NULL the kind lends the program's read-only data, relocated, for the time of the call.
  * What the callback did outside of the guest's memory is not taken back: logs, and the return data. A host takes them back itself after a 0.
  * A context with the native memory leaf (`trjitt_host_enable_inline_mem`) is refused with 0: the leaf charges the context's units, and those are the code's
- * own here. `trjitt_host_enable_region_mem` works. */
+ * own here. `trjitt_host_enable_region_mem` works. TRJITT_HOST_ANSWER_MEM in `halt_pc` holds for the program's image, not for the kind's: after a miss it is there again. */
 int trjitt_kind_exec(const TrjittKind *kind, TrjittNativeCtx *ctx);
 
-/* The same. A kind of a program that calls others keeps what may change of the accounts. The 10,240 bytes behind each account's data are most of the input; they
+/* The same. A kind of a program that calls others keeps what may change of the accounts, a large region only when it is first written: while the
+ * kind's code runs, `ctx` has a region table of the library, and the callback finds the host's own in it. The 10,240 bytes behind each account's data are most of the input; they
  * need not be kept while they are zero, but are looked at. With TRJITT_KIND_EMPTY_ROOMS the host promises that they are zero, as the runtime writes them. */
 #define TRJITT_KIND_EMPTY_ROOMS (1U << 0)
 int trjitt_kind_exec_with(const TrjittKind *kind, TrjittNativeCtx *ctx, uint32_t flags);
@@ -59,7 +60,7 @@ void trjitt_kind_free(TrjittKind *kind);
 
 /* ---- kinds that a program makes for itself ----
  *
- * After `trjitt_host_enable_kinds`, `trjitt_host_exec` looks at the first eight bytes of the instruction (`tag_bytes`) and its length. The first runs of each such key are
+ * After `trjitt_host_enable_kinds`, `trjitt_host_exec` looks at the first eight bytes of the instruction (`tag_bytes`), its length and the number of accounts. The first runs of each such key are
  * copied before they run; a thread of the library makes a kind of them; then the kind is timed against the program's own image on 64 calls each, misses
  * included, and used only if it is at least 3% faster. If more than a quarter of the calls miss later, it is timed again. A few runs that missed make a better kind.
  * What a call returns does not depend on any of this, but for `halt_pc`, which a hit leaves unspecified.

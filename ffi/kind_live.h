@@ -82,22 +82,27 @@ static void live_unref(TrjittLive *v) {
 
 /* ---- what kind of call it is ---- */
 
-/* The first eight bytes of the instruction and how long it is, roughly. 0: not found. Nothing here is trusted: a wrong key only makes a kind miss. */
-static uint64_t live_key(const TrjittNativeCtx *c, uint32_t tag_bytes) {
-    uint64_t a = c->regs[2], r = 0ULL, len = 0ULL, tag = 0ULL;
-    const uint8_t *p = a >= TRJITT_KIND_INPUT_AT + 8ULL ? kind_find(c, a - 8ULL, 8ULL, &r) : NULL;
+/* The first eight bytes of the instruction, how long it is, roughly, and how many accounts there are: code for one number of accounts misses on another. How long the
+ * accounts' data are is left to the kinds: of 3,000 recorded runs a sixth fewer would find a key that has learned already. 0: not found. Nothing here is trusted: a
+ * wrong key only makes a kind miss. A runtime that gives the address of the instruction in `r2` saves the walk; else `w` has it for the kind. */
+static uint64_t live_key(const TrjittNativeCtx *c, uint32_t tag_bytes, KindWalk *w) {
+    uint64_t a = c->regs[2], r = 0ULL, len = 0ULL, tag = 0ULL, n = 0ULL;
+    const uint8_t *p = kind_find(c, TRJITT_KIND_INPUT_AT, 8ULL, &r);
+    if (!p) return 0ULL;
+    memcpy(&n, p, 8U);
+    r = 0ULL;
+    p = a >= TRJITT_KIND_INPUT_AT + 8ULL ? kind_find(c, a - 8ULL, 8ULL, &r) : NULL;
     if (!p) {
-        KindBefore b;
-        kind_walk(c, &b);
+        kind_walk(c, w);
         r = 0ULL;
-        if (!b.walked || !(p = kind_find(c, b.end, 8ULL, &r))) return 0ULL;
-        a = b.end + 8ULL;
+        if (!w->walked || !(p = kind_find(c, w->end, 8ULL, &r))) return 0ULL;
+        a = w->end + 8ULL;
     }
     memcpy(&len, p, 8U);
     if (!(p = kind_find(c, a, len, &r))) return 0ULL;
     memcpy(&tag, p, len < tag_bytes ? (size_t)len : tag_bytes);
     const uint64_t size = len <= 8ULL ? len : 72ULL - (uint64_t)__builtin_clzll(len);
-    const uint64_t key = (tag ^ (size * 0x9E3779B97F4A7C15ULL)) * 0xFF51AFD7ED558CCDULL;
+    const uint64_t key = (tag ^ ((size + (n << 8)) * 0x9E3779B97F4A7C15ULL)) * 0xFF51AFD7ED558CCDULL;
     return key ? key : 1ULL;
 }
 
@@ -125,16 +130,6 @@ static int live_suits(const TrjittNativeCtx *c) {
 
 /* ---- learning ---- */
 
-/* Does the call leave nothing outside of the guest's memory? The ids are murmur3 of the names, as in `Trjitt/SvmSyscalls.lean`. */
-static int live_pure(uint32_t id) {
-    switch (id) {
-    case 0x717cc4a3U: case 0x434371f8U: case 0x3770fb22U: case 0x5fdcde31U:     /* memcpy, memmove, memset, memcmp */
-    case 0xd56b5fe9U: case 0xbf7188f6U: case 0x13c1b505U:                       /* clock, rent, any sysvar */
-    case 0x11f49d86U: case 0x9377323cU: case 0x48504a38U:                       /* sha256, program addresses */
-    case 0x5d2245e4U: case 0x85532d94U: return 1;                              /* get_return_data, stack height */
-    default: return 0;
-    }
-}
 static uint8_t *live_calls_room(LiveCalls *q, uint64_t n) {
     if (q->n + n > q->room) {
         const uint64_t room = (q->n + n) * 2ULL + 256ULL;
@@ -160,40 +155,32 @@ static int live_calls_range(LiveCalls *q, uint64_t at, const uint8_t *was, const
     }
     return 1;
 }
-/* The input and all regions before a call into another program, so that what it changed can be told. */
-typedef struct { uint8_t *bytes; TrjittExtRegion *regions; uint64_t input_len, n_regions, lens[TRJITT_KIND_ACCOUNTS_MAX]; KindBefore walk; } LiveBefore;
-static void live_before_free(LiveBefore *b) { if (b) { free(b->bytes); free(b->regions); free(b); } }
+/* The input and the regions before a call into another program, so that what it changed can be told: as a kind keeps them, but in a store of its own. */
+typedef struct { KindStore s; KindWalk walk; KindBefore b; uint64_t lens[TRJITT_KIND_ACCOUNTS_MAX]; } LiveBefore;
+static void live_before_free(LiveBefore *b) { if (b) { free(b->s.bytes); free(b); } }
 static LiveBefore *live_before(const TrjittNativeCtx *c) {
-    LiveBefore *b = calloc(1U, sizeof(*b));
+    LiveBefore *b = malloc(sizeof(*b));
     if (!b) return NULL;
-    uint64_t n = c->input_len;
-    for (uint64_t i = 0; i < c->ext_regions_count; i++) n += c->ext_regions_ptr[i].len;
-    b->input_len = c->input_len; b->n_regions = c->ext_regions_count;
-    b->bytes = malloc((size_t)n + 1U); b->regions = malloc((size_t)b->n_regions * sizeof(TrjittExtRegion) + 1U);
-    kind_walk(c, &b->walk);
-    if (!b->bytes || !b->regions || !kind_lens(c, &b->walk, b->lens)) { live_before_free(b); return NULL; }
-    if (b->n_regions) memcpy(b->regions, c->ext_regions_ptr, (size_t)b->n_regions * sizeof(TrjittExtRegion));
-    uint8_t *p = b->bytes;
-    memcpy(p, c->input_ptr, (size_t)c->input_len); p += c->input_len;
-    for (uint64_t i = 0; i < b->n_regions; i++) { if (b->regions[i].len) memcpy(p, b->regions[i].host_ptr, (size_t)b->regions[i].len); p += b->regions[i].len; }
-    return b;
+    b->s = (KindStore){0}; b->walk.looked = 0; b->b.walk = &b->walk; b->b.empty = 0;
+    int ok = kind_before(c, &b->s, &b->b) && kind_keep_input(c, &b->s, &b->b) && kind_lens(c, &b->walk, b->lens);
+    for (uint32_t i = 0; i < b->b.n_regions && ok; i++) ok = kind_keep_region(c, &b->s, &b->b, i);
+    if (ok) return b;
+    live_before_free(b);
+    return NULL;
 }
 /* What the call returned, the units left, and the words of the accounts that are not as they were. A call that changed a length makes every kind miss: nothing to learn. */
 static void live_calls_add(LiveCalls *q, const TrjittNativeCtx *c, const LiveBefore *b) {
+    static const uint8_t zeros[TRJITT_KIND_ROOM + 8ULL];
     const uint64_t head[3] = { c->regs[0], (uint64_t)c->cu, 0ULL }, at_ = q->n;
     uint64_t ranges = 0ULL, lens[TRJITT_KIND_ACCOUNTS_MAX];
-    int ok = c->input_len == b->input_len && c->ext_regions_count == b->n_regions && kind_lens(c, &b->walk, lens) && !memcmp(lens, b->lens, b->walk.n_accounts * sizeof(lens[0]));
-    for (uint64_t i = 0; i < b->n_regions && ok; i++) ok = b->regions[i].vm_addr == c->ext_regions_ptr[i].vm_addr && b->regions[i].len == c->ext_regions_ptr[i].len;
+    int ok = kind_same_regions(c, &b->s, &b->b) && kind_lens(c, &b->walk, lens) && !memcmp(lens, b->lens, b->walk.n_accounts * sizeof(lens[0]));
     uint8_t *p = ok ? live_calls_room(q, sizeof(head)) : NULL;
     if (!p) { q->lost = 1; return; }
     memcpy(p, head, sizeof(head));
-    const uint8_t *was = b->bytes;
-    ok = live_calls_range(q, TRJITT_KIND_INPUT_AT, was, c->input_ptr, b->input_len, &ranges);
-    was += b->input_len;
-    for (uint64_t i = 0; i < b->n_regions && ok; i++) {
-        const TrjittExtRegion *e = &c->ext_regions_ptr[i];
-        if (e->vm_addr >= TRJITT_KIND_INPUT_AT) ok = live_calls_range(q, e->vm_addr, was, e->host_ptr, e->len, &ranges);
-        was += e->len;
+    const KindPart *part = (const KindPart *)(const void *)(b->s.bytes + b->b.parts);
+    for (uint32_t i = 0; i < b->b.n_parts && ok; i++, part++) {
+        const TrjittExtRegion *e = part->region == KIND_INPUT ? NULL : &c->ext_regions_ptr[part->region];
+        ok = live_calls_range(q, (e ? e->vm_addr : TRJITT_KIND_INPUT_AT) + part->at, part->zero ? zeros : b->s.bytes + part->kept, (e ? e->host_ptr : c->input_ptr) + part->at, part->len, &ranges);
     }
     if (!ok) return;
     memcpy(q->bytes + at_ + 16U, &ranges, 8U);
@@ -201,7 +188,7 @@ static void live_calls_add(LiveCalls *q, const TrjittNativeCtx *c, const LiveBef
 }
 static int64_t live_watch(TrjittNativeCtx *c) {
     const trjitt_host_syscall_cb_t host = t_live.host;
-    const uint32_t before = t_live.effects | (c->fault_kind == TRJITT_FAULT_NONE && !live_pure(c->syscall_id));
+    const uint32_t before = t_live.effects | (c->fault_kind == TRJITT_FAULT_NONE && !kind_pure(c->syscall_id));
     LiveCalls *q = t_live.calls;
     LiveBefore *b = NULL;
     if (q && c->fault_kind == TRJITT_FAULT_NONE && trjitt_kind_invokes(c->syscall_id) && !(b = live_before(c))) q->lost = 1;
@@ -381,9 +368,9 @@ static void *live_worker(void *unused) {
 /* ---- running ---- */
 
 /* 1: a hit. 0: the context is as it was. -1: the accounts are lost. */
-static int live_try(TrjittLive *v, LiveKey *k, TrjittNativeCtx *c) {
+static int live_try(TrjittLive *v, LiveKey *k, TrjittNativeCtx *c, KindWalk *w) {
     void *mark = v->cfg.mark ? v->cfg.mark(c) : NULL;
-    const int r = trjitt_kind_exec_with(LIVE_GET(k->kind), c, v->cfg.empty_rooms ? TRJITT_KIND_EMPTY_ROOMS : 0U);
+    const int r = kind_exec(LIVE_GET(k->kind), c, v->cfg.empty_rooms ? TRJITT_KIND_EMPTY_ROOMS : 0U, w);
     if (r != 1 && v->cfg.rollback) v->cfg.rollback(c, mark);
     if (r < 0) c->exit_code = UINT32_MAX;
     return r == 2 ? 0 : r;      /* 2 needs a `rollback`: without one no kind makes inner calls */
@@ -428,11 +415,13 @@ static void live_decide(LiveKey *k) {
 static int64_t live_exec(const TrjittHostProgram *prog, TrjittLive *v, TrjittNativeCtx *c, uint64_t *end) {
     if (end) *end = TRJITT_KIND_STACK_LEN;
     LiveKey *k = NULL;
+    KindWalk w;
+    w.looked = 0;
     const uint32_t sampled = (++t_live.tick % LIVE_SAMPLED) == 0U;
-    if (live_suits(c)) { const uint64_t key = live_key(c, v->cfg.tag_bytes); if (key) k = live_find(v, key); }
+    if (live_suits(c)) { const uint64_t key = live_key(c, v->cfg.tag_bytes, &w); if (key) k = live_find(v, key); }
     const uint32_t state = k ? LIVE_GET(k->state) : LIVE_OFF;
     if (state == LIVE_ON) {
-        const int r = live_try(v, k, c);
+        const int r = live_try(v, k, c, &w);
         if (sampled) {
             (void)__atomic_fetch_add(&v->tried, LIVE_SAMPLED, __ATOMIC_RELAXED);
             const uint32_t calls = LIVE_ADD(k->calls, LIVE_SAMPLED) + LIVE_SAMPLED;
@@ -450,7 +439,7 @@ static int64_t live_exec(const TrjittHostProgram *prog, TrjittLive *v, TrjittNat
     if (state == LIVE_TRIAL) {
         const uint32_t side = LIVE_ADD(k->turn, 1U) & 1U;
         const uint64_t t0 = live_now();
-        const int r = side ? live_try(v, k, c) : 0;
+        const int r = side ? live_try(v, k, c, &w) : 0;
         const int64_t rc = r == 1 ? 0 : r < 0 ? -10 : side ? live_behind(prog, v, k, c, end) : LIVE_PLAIN(prog, c, end);
         const uint64_t t = live_now() - t0;
         const uint32_t i = LIVE_ADD(k->taken[side], 1U);

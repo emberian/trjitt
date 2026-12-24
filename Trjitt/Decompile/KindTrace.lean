@@ -182,10 +182,8 @@ structure Launch where
   calls : List Callee := []
   deriving Inhabited
 
-def zeros (n : Nat) : ByteArray := ⟨Array.replicate n 0⟩
-
 def Launch.state (l : Launch) (P : VerifiedProgram) (L : Lims) (ro : ByteArray) (roAt : UInt64) : VmState :=
   { regs := #[0, 0x400000000, l.r2, 0, 0, 0, 0, 0, 0, 0, 0x200001000], pc := P.entryPc, cu := l.units.toInt64, frames := #[],
-    mem := { rodata := ⟨roAt, ro, false⟩, stack := ⟨0x200000000, zeros L.stack, true⟩, heap := ⟨0x300000000, zeros L.heap, true⟩, input := ⟨0x400000000, l.input, true⟩, extRegions := l.exts } }
+    mem := { rodata := ⟨roAt, ro, false⟩, stack := ⟨0x200000000, zeroByteArray L.stack, true⟩, heap := ⟨0x300000000, zeroByteArray L.heap, true⟩, input := ⟨0x400000000, l.input, true⟩, extRegions := l.exts } }
 
 end Trjitt.Decompile.Kind

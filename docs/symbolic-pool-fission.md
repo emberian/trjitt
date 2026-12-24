@@ -176,7 +176,7 @@ Programs divide 128-bit numbers with a function that Rust links into them, `u128
 
 SPL Token has the product (12751) and no division. The ten divisions are four different compilations of the same source. Of 280 mutants of them with one instruction changed, compared with an interpreter on some 500 operand pairs each, the checker accepted none that gives another result, and 14 that give the same. `tests/run_lean.sh tests/IntrinsicScan.lean ELF...` prints the table.
 
-The theorems are about sBPF v0 and v3, and a memory whose accounts are in the input region; a program of v1 or v2 is refused. One function takes about 0.3 to 0.6 s to prove, once in the life of the process, and loading the program 0.1 s more. A scan of a whole program takes 1 to 9 s. On a PumpSwap batch of 2,048 swaps Phase 2 takes 157 to 188 ns per transaction with native division and 359 to 430 ns without, three runs of each in turn on one thread of an i9-12900 whose other cores were busy (load 75).
+The theorems are about sBPF v0 and v3, and a memory whose accounts are in the input region; a program of v1 or v2 is refused. One function takes about 0.3 to 0.6 s to prove, once in the life of the process, and loading the program 0.1 s more. A scan of a whole program takes 1 to 9 s. On a PumpSwap batch of 2,048 swaps Phase 2 takes 157 to 188 ns per transaction with native division and 359 to 430 ns without, three runs of each in turn on one thread of a Ryzen AI 9 HX PRO 370 that was busy with other work (load 75).
 
 Phase 3 still runs the callee's own code for every call, because compute units need its instruction count, and compares the results. A disagreement would be a mistake of the engine; it makes the batch divide by the callee's code. A zero divisor is a guard that fails.
 

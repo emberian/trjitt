@@ -161,7 +161,8 @@ def poolFissionO (pkg : Package) (stem : String) : FetchM (Job FilePath) := do
   let oFile := pkg.buildDir / "c" / (stem ++ ".o")
   let mut depJob ← inputTextFile <| pkg.dir / "sim" / (stem ++ ".c")
   for hdr in #[pkg.dir / "sim" / "pool_fission.h", pkg.dir / "sim" / "pool_fission_internal.h",
-               pkg.dir / "sim" / "pool_fission_clmm.h", pkg.dir / "include" / "lean_svm_jit.h",
+               pkg.dir / "sim" / "pool_fission_clmm.h", pkg.dir / "sim" / "pool_fission_clmm_batch.h",
+               pkg.dir / "include" / "lean_svm_jit.h",
                pkg.dir / "include" / "trjitt_sim_engine.h", pkg.dir / "include" / "trjitt_simd_batch.h",
                pkg.dir / "include" / "trjitt_host.h", pkg.dir / "ffi" / "trjitt_simd_batch.h"] do
     depJob := depJob.zipWith (fun s _ => s) (← inputTextFile hdr)
@@ -178,6 +179,7 @@ target pool_fission_pda.o pkg : FilePath := poolFissionO pkg "pool_fission_pda"
 target pool_fission_cert.o pkg : FilePath := poolFissionO pkg "pool_fission_cert"
 target pool_fission_memo.o pkg : FilePath := poolFissionO pkg "pool_fission_memo"
 target pool_fission_clmm.o pkg : FilePath := poolFissionO pkg "pool_fission_clmm"
+target pool_fission_clmm_batch.o pkg : FilePath := poolFissionO pkg "pool_fission_clmm_batch"
 
 /-- Drop-in `include/lean_svm_jit.h` C ABI shared library (`libleansvm_jit.{dylib,so}`)
     exporting all 10 verified `lean_svm_jit_*` and `litesvm_*` entrypoints. -/
@@ -196,7 +198,7 @@ target libleansvm_jit pkg : Dynlib := do
     if ← (pkg.dir / "sim" / "trjitt_sim_engine.c").pathExists then
       pure #[← trjitt_sim_engine.o.fetch, ← pool_fission.o.fetch, ← pool_fission_slice.o.fetch,
              ← pool_fission_jit.o.fetch, ← pool_fission_pda.o.fetch, ← pool_fission_cert.o.fetch,
-             ← pool_fission_clmm.o.fetch, ← pool_fission_memo.o.fetch]
+             ← pool_fission_clmm.o.fetch, ← pool_fission_clmm_batch.o.fetch, ← pool_fission_memo.o.fetch]
     else
       pure #[]
   let allowlistFile :=

@@ -21,6 +21,7 @@ batch equal to executing the swaps in order, each by the full tick walk.
   `boundaryA`, `boundaryB` are why one price move suffices: the moved price passes the target
   exactly when the amount covers the distance to it, so the walk's separate division for that
   amount is not needed. `kernel_fallback`: it hands over only at a tick (or without liquidity).
+  `kernel_narrow`: a nearer bound than the tick changes nothing but where it hands over.
 * `runSwaps_eq`, `split_index`: the loop that runs the kernel, executes the swap at the index
   where it stops with the full walk and goes on, equals the sequential walk.
 * `clmm_split_batch_sound`: the same on a bank. Phase 1 reads each user's token accounts and
@@ -34,9 +35,10 @@ batch equal to executing the swaps in order, each by the full tick walk.
 `sim/pool_fission_clmm.c` is the kernel in C; `tests/ClmmVectors.lean` makes `kernel` and `swap`
 check it.
 
-The arithmetic is transcribed from the venue's source and is not lifted from a deployed image. Not
-modelled: exact-output swaps (Phase 1 has to give them no digest), the fee growth a tick records
-when it is crossed, reward growth, and transfer fees of a mint.
+The arithmetic is transcribed from the venues' source. Nothing here is about a deployed program: that
+two of them compute this is tested (`tests/clmm_batch_conformance.c`), and `sim/pool_fission_clmm_batch.c`
+uses the kernel for their exact images only. Not modelled: exact-output swaps (Phase 1 has to give them
+no digest), the fee growth a tick records when it is crossed, reward growth, and transfer fees of a mint.
 -/
 
 namespace Trjitt.PoolFissionClmm
@@ -117,24 +119,28 @@ structure Pool where
   growthB : BitVec 128
   protoA  : BitVec 64
   protoB  : BitVec 64
+  fundA   : BitVec 64
+  fundB   : BitVec 64
   tick    : BitVec 32
   vaultA  : BitVec 64
   vaultB  : BitVec 64
   deriving DecidableEq, Repr
 
 /-- What no swap changes. `price i` is the square-root price of initialized tick `i`, `net i` the
-liquidity added when the price rises through it. Fees are in millionths, the protocol's share of
-them in ten-thousandths. `extra + 2` is the number of steps a swap may take. -/
+liquidity added when the price rises through it. Fees are in millionths of the input, the
+protocol's and the fund's shares in millionths of the fee. Raydium has both; Whirlpool has no fund
+and gives the protocol's share in ten-thousandths (`share_tenThousandths`). `extra + 2` is the number of steps a swap may take. -/
 structure Cfg where
   feeRate   : Nat
   protoRate : Nat
+  fundRate  : Nat
   minP      : Nat
   maxP      : Nat
   price     : Nat → Nat
   net       : Nat → Int
   extra     : Nat
 
-/-- One million: the unit of `feeRate`. -/
+/-- One million: the unit of the three rates. -/
 def M : Nat := 1000000
 
 /-- A swap once Phase 1 has read the user's side of it. -/
@@ -183,17 +189,38 @@ ended at its target, the rate on the amount used, rounded up. -/
 def stepFee (c : Cfg) (rem dIn : Nat) (reached : Bool) : Nat :=
   if reached then ceilDiv (dIn * c.feeRate) (M - c.feeRate) else rem - dIn
 
-/-- The pool after a step: the price, and the fee split between the protocol and the growth per
-unit of liquidity. Both counters wrap, as on chain. -/
+/-- What goes to the protocol, or to the fund, of a fee: each share is rounded down by itself. -/
+def share (fee rate : Nat) : Nat := fee * rate / M
+
+/-- A share given in ten-thousandths, as Whirlpool does, is one in millionths. -/
+theorem share_tenThousandths (fee r : Nat) : share fee (r * 100) = fee * r / 10000 := by
+  unfold share M
+  rw [← Nat.mul_assoc]
+  exact Nat.mul_div_mul_right (fee * r) 10000 (by decide : 0 < 100)
+
+/-- The two shares together are never more than the fee. -/
+theorem share_add_le (fee r s : Nat) (h : r + s ≤ M) : share fee r + share fee s ≤ fee := by
+  unfold share M at *
+  have hr := Nat.div_mul_le_self (fee * r) 1000000
+  have hs := Nat.div_mul_le_self (fee * s) 1000000
+  have hrs := Nat.mul_le_mul_left fee h
+  rw [Nat.mul_add] at hrs
+  omega
+
+/-- The pool after a step: the price, and the fee split between the protocol, the fund and the
+growth per unit of liquidity. The counters wrap. -/
 def book (c : Cfg) (p : Pool) (aToB : Bool) (next fee : Nat) : Pool :=
-  let proto := fee * c.protoRate / 10000
-  let growth := BitVec.ofNat 128 ((fee - proto) * Q / p.liq.toNat)
+  let proto := share fee c.protoRate
+  let fund := share fee c.fundRate
+  let growth := BitVec.ofNat 128 ((fee - proto - fund) * Q / p.liq.toNat)
   { p with
     sqrtP := BitVec.ofNat 128 next
     growthA := if aToB then p.growthA + growth else p.growthA
     growthB := if aToB then p.growthB else p.growthB + growth
     protoA := if aToB then p.protoA + BitVec.ofNat 64 proto else p.protoA
-    protoB := if aToB then p.protoB else p.protoB + BitVec.ofNat 64 proto }
+    protoB := if aToB then p.protoB else p.protoB + BitVec.ofNat 64 proto
+    fundA := if aToB then p.fundA + BitVec.ofNat 64 fund else p.fundA
+    fundB := if aToB then p.fundB else p.fundB + BitVec.ofNat 64 fund }
 
 /-- One step to `next` within an interval, with `rem` of the input left and `out` taken so far. -/
 def advance (c : Cfg) (p : Pool) (aToB : Bool) (rem out next : Nat) (reached : Bool) :
@@ -509,6 +536,46 @@ theorem kernel_fallback (c : Cfg) (p : Pool) (a : Args) (h : kernel c p a = .fal
     have hneed : ¬ _ := fun e => hq (by have := hb.mpr e; omega)
     simp only [stepPrice, target, Bool.false_eq_true, ↓reduceIte, Nat.not_lt.mp hneed]
     omega
+
+/-- **A nearer bound is safe.** The kernel may be given any interval inside the one between the two
+initialized ticks: where it answers then, it answers what it does with the ticks themselves. So
+transactions that name different tick arrays, or a part of an array, can share one interval. -/
+theorem kernel_narrow (c : Cfg) (price' : Nat → Nat) (p : Pool) (a : Args)
+    (hlo : c.price p.tick.toNat ≤ price' p.tick.toNat)
+    (hhi : price' (p.tick.toNat + 1) ≤ c.price (p.tick.toNat + 1))
+    (h : kernel { c with price := price' } p a ≠ .fallback_full_vm) :
+    kernel { c with price := price' } p a = kernel c p a := by
+  have hf : ∀ n r, finish { c with price := price' } p a n r = finish c p a n r := fun _ _ => rfl
+  have hn : ∀ x, ({ c with price := price' } : Cfg).net' x = c.net' x := fun _ => rfl
+  unfold kernel at h ⊢
+  simp only [hf, hn, Cfg.boundary] at h ⊢
+  split; · rfl
+  split; · rfl
+  split; · rfl
+  split; · rfl
+  rename_i h0 h1 h2 h3
+  simp only [h0, h1, h2, h3, Bool.false_eq_true, ↓reduceIte] at h
+  cases hd : a.aToB with
+  | true =>
+    simp only [hd, ↓reduceIte] at h ⊢
+    generalize nextA p.liq.toNat p.sqrtP.toNat (c.net' a.amount) = q at h ⊢
+    by_cases hq : price' p.tick.toNat < q ∧ a.limit < q
+    · rw [ite_eq_left hq, ite_eq_left ⟨Nat.lt_of_le_of_lt hlo hq.1, hq.2⟩]
+    · rw [ite_eq_right hq] at h ⊢
+      by_cases hl : price' p.tick.toNat < a.limit
+      · rw [ite_eq_left hl, ite_eq_right (fun e => hq ⟨Nat.lt_trans hl e.2, e.2⟩),
+          ite_eq_left (Nat.lt_of_le_of_lt hlo hl)]
+      · rw [ite_eq_right hl] at h; exact absurd rfl h
+  | false =>
+    simp only [hd, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    generalize nextB p.liq.toNat p.sqrtP.toNat (c.net' a.amount) = q at h ⊢
+    by_cases hq : q < price' (p.tick.toNat + 1) ∧ q < a.limit
+    · rw [ite_eq_left hq, ite_eq_left ⟨Nat.lt_of_lt_of_le hq.1 hhi, hq.2⟩]
+    · rw [ite_eq_right hq] at h ⊢
+      by_cases hl : a.limit < price' (p.tick.toNat + 1)
+      · rw [ite_eq_left hl, ite_eq_right (fun e => hq ⟨Nat.lt_trans e.2 hl, e.2⟩),
+          ite_eq_left (Nat.lt_of_lt_of_le hl hhi)]
+      · rw [ite_eq_right hl] at h; exact absurd rfl h
 
 /-! ## 4. A run of swaps -/
 
@@ -874,9 +941,10 @@ theorem field_head (n v : Nat) (l : List UInt8) (h : v < 256 ^ n) :
 /-- The words of the pool account, at the start of its data. -/
 def poolBytes (p : Pool) : List UInt8 :=
   le 16 p.sqrtP.toNat ++ (le 16 p.liq.toNat ++ (le 16 p.growthA.toNat ++ (le 16 p.growthB.toNat ++
-    (le 8 p.protoA.toNat ++ (le 8 p.protoB.toNat ++ le 4 p.tick.toNat)))))
+    (le 8 p.protoA.toNat ++ (le 8 p.protoB.toNat ++
+      (le 8 p.fundA.toNat ++ (le 8 p.fundB.toNat ++ le 4 p.tick.toNat)))))))
 
-theorem poolBytes_length (p : Pool) : (poolBytes p).length = 84 := by
+theorem poolBytes_length (p : Pool) : (poolBytes p).length = 100 := by
   simp [poolBytes]
 
 /-- The pool from the data of its account and of its two vaults. -/
@@ -887,7 +955,9 @@ def poolOf (l va vb : List UInt8) : Pool where
   growthB := BitVec.ofNat _ (field l 48 16)
   protoA  := BitVec.ofNat _ (field l 64 8)
   protoB  := BitVec.ofNat _ (field l 72 8)
-  tick    := BitVec.ofNat _ (field l 80 4)
+  fundA   := BitVec.ofNat _ (field l 80 8)
+  fundB   := BitVec.ofNat _ (field l 88 8)
+  tick    := BitVec.ofNat _ (field l 96 4)
   vaultA  := BitVec.ofNat _ (field va 0 8)
   vaultB  := BitVec.ofNat _ (field vb 0 8)
 
@@ -905,8 +975,8 @@ theorem poolOf_poolBytes (p : Pool) (r ra rb : List UInt8) :
   simp only [s16, s8, Nat.reduceLeDiff, Nat.le_refl, Nat.reduceSub, Nat.sub_self,
     field_head 16 _ _ (h16 _), field_head 8 _ _ (h8 _), field_head 4 _ _ (h4 _), BitVec.ofNat_toNat, BitVec.setWidth_eq]
 
-theorem poolBytes_poolOf (l va vb : List UInt8) (h : 84 ≤ l.length) :
-    poolBytes (poolOf l va vb) = l.take 84 := by
+theorem poolBytes_poolOf (l va vb : List UInt8) (h : 100 ≤ l.length) :
+    poolBytes (poolOf l va vb) = l.take 100 := by
   have h16 : ∀ off, (BitVec.ofNat 128 (field l off 16)).toNat = field l off 16 := fun off =>
     (BitVec.toNat_ofNat _ _).trans (Nat.mod_eq_of_lt (field_lt l off 16))
   have h8 : ∀ off, (BitVec.ofNat 64 (field l off 8)).toNat = field l off 8 := fun off =>
@@ -917,9 +987,11 @@ theorem poolBytes_poolOf (l va vb : List UInt8) (h : 84 ≤ l.length) :
   simp only [h16, h8, h4]
   rw [le_field l 0 16 (by omega), le_field l 16 16 (by omega), le_field l 32 16 (by omega),
     le_field l 48 16 (by omega), le_field l 64 8 (by omega), le_field l 72 8 (by omega),
-    le_field l 80 4 (by omega), List.drop_zero]
+    le_field l 80 8 (by omega), le_field l 88 8 (by omega), le_field l 96 4 (by omega),
+    List.drop_zero]
   have t : ∀ a b, l.take (a + b) = l.take a ++ (l.drop a).take b := fun a b => List.take_add
-  rw [show (84 : Nat) = 80 + 4 by rfl, t, show (80 : Nat) = 72 + 8 by rfl, t,
+  rw [show (100 : Nat) = 96 + 4 by rfl, t, show (96 : Nat) = 88 + 8 by rfl, t,
+    show (88 : Nat) = 80 + 8 by rfl, t, show (80 : Nat) = 72 + 8 by rfl, t,
     show (72 : Nat) = 64 + 8 by rfl, t, show (64 : Nat) = 48 + 16 by rfl, t,
     show (48 : Nat) = 32 + 16 by rfl, t, show (32 : Nat) = 16 + 16 by rfl, t]
   simp only [List.append_assoc]
@@ -935,7 +1007,7 @@ structure Venue where
 
 /-- The three accounts are long enough. -/
 def Venue.wfB (v : Venue) (b : BankState) : Bool :=
-  decide (84 ≤ (dataOf (b v.pool)).length) && decide (8 ≤ (dataOf (b v.vaultA)).length) &&
+  decide (100 ≤ (dataOf (b v.pool)).length) && decide (8 ≤ (dataOf (b v.vaultA)).length) &&
     decide (8 ≤ (dataOf (b v.vaultB)).length)
 
 def Venue.write (v : Venue) (b : BankState) (p : Pool) : BankState := fun k =>
@@ -945,7 +1017,7 @@ def Venue.write (v : Venue) (b : BankState) (p : Pool) : BankState := fun k =>
   else b k
 
 theorem Venue.wfB_iff (v : Venue) (b : BankState) : v.wfB b = true ↔
-    84 ≤ (dataOf (b v.pool)).length ∧ 8 ≤ (dataOf (b v.vaultA)).length ∧
+    100 ≤ (dataOf (b v.pool)).length ∧ 8 ≤ (dataOf (b v.vaultA)).length ∧
       8 ≤ (dataOf (b v.vaultB)).length := by
   simp [Venue.wfB, and_assoc]
 
@@ -1341,10 +1413,11 @@ local instance : DecidableEq (Except Err Fill)
   | .error _, .ok _ => isFalse nofun
 
 /-- Initialized ticks at `1 ∓ 1/64` and `1 ± 1/32` of price one; fee 0.3 %, an eighth of it to the
-protocol. Rising through tick 2 adds half the liquidity. -/
+protocol and 4 % to the fund. Rising through tick 2 adds half the liquidity. -/
 def demoCfg : Cfg where
   feeRate := 3000
-  protoRate := 1250
+  protoRate := 125000
+  fundRate := 40000
   minP := 4295048016
   maxP := 79226673515401279992447579055
   price i := if i = 0 then Q - Q / 32 else if i = 1 then Q - Q / 64 else if i = 2 then Q + Q / 64
@@ -1360,6 +1433,8 @@ def demoPool : Pool where
   growthB := 0
   protoA := 0
   protoB := 0
+  fundA := 0
+  fundB := 0
   tick := 1
   vaultA := 1000000000000
   vaultB := 1000000000000
@@ -1477,6 +1552,9 @@ theorem demo_batch :
 #trjitt_verify_axioms kernel_abort
 #trjitt_verify_axioms kernel_fallback
 #trjitt_verify_axioms kernel_fast_interval
+#trjitt_verify_axioms kernel_narrow
+#trjitt_verify_axioms share_tenThousandths
+#trjitt_verify_axioms share_add_le
 #trjitt_verify_axioms runSwaps_eq
 #trjitt_verify_axioms split_index
 #trjitt_verify_axioms swap_conserves

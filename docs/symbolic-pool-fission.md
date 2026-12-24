@@ -359,15 +359,52 @@ For synthesized traces the recorder does not matter, because each trace is certi
 
 Between two initialized ticks a Whirlpool or a Raydium CLMM pool has one liquidity, and an exact-input swap reads and writes a few words of it. `sim/pool_fission_clmm.h` reduces a run of such swaps: it moves the Q64.64 price once per swap, books the fee, the fee growth and the vaults, and returns at the first swap that reaches a tick, which the caller executes in full before calling again. A swap that fails its minimum or whose price limit the price has passed leaves the pool as it is; one that stops at its limit before the tick is a partial fill.
 
-[`Trjitt/PoolFissionClmm.lean`](../Trjitt/PoolFissionClmm.lean) proves the reducer equal to the walk that divides at every step for the amount that reaches the next tick: `boundaryA` and `boundaryB` show that the moved price decides the same thing. `clmm_split_batch_sound` puts it into the three phases on a bank, `step_conserves` and `runSwaps_conserves` say that no tokens appear or vanish, over any mix of fills, failures and crossings, and `tick_guard_needed` and `rounding_drift` show what happens without the comparison with the tick and when amounts are added up first.
+[`Trjitt/PoolFissionClmm.lean`](../Trjitt/PoolFissionClmm.lean) proves the reducer equal to the walk that divides at every step for the amount that reaches the next tick: `boundaryA` and `boundaryB` show that the moved price decides the same thing, and `kernel_narrow` that a bound nearer than the tick changes nothing but where it stops. `clmm_split_batch_sound` puts it into the three phases on a bank, `step_conserves` and `runSwaps_conserves` say that no tokens appear or vanish, over any mix of fills, failures and crossings, and `tick_guard_needed` and `rounding_drift` show what happens without the comparison with the tick and when amounts are added up first.
 
 `tests/pool_fission_clmm.c` compares the C code with a walk that has its own 512-bit arithmetic: 10,000 runs of 24 swaps, 53% filled, 6% through a tick, prices from 2^40 to 2^90, no difference; each of ten builds with one thing broken is noticed. `tests/ClmmVectors.lean` recomputes runs with the definitions the theorems are about. A swap takes about 30 ns on one core of an i9-12900 (`--bench`; the machine was busy).
 
-The engine above does not call it. Its arithmetic comes from the program that ran, this one's from the venue's source, so it is for callers who know that a program computes this. Exact-output swaps, the fee growth a tick records when crossed, reward growth and mint transfer fees are not in it.
+`sim/pool_fission_clmm_batch.h` puts it to work on real accounts. `trjitt_fission_clmm_run(snapshot, transactions, n, options)` reads the pool, its fee settings, the initialized ticks around the price from the tick arrays each transaction names (fixed, dynamic and absent ones, and Raydium's bitmap with its extension), the vaults and the users' token accounts, and reduces every run of swaps it can. It writes all a swap writes: price, tick, fee growth, the protocol's and the fund's fees, vaults, token accounts, the lamports of wrapped SOL, Whirlpool's reward growth and its time, and Raydium's price observation. A transaction it has no model for is executed in full in its turn, and the reduction goes on from there. The list:
+
+- a swap that reaches a tick or the end of its tick arrays, or a tick where limit orders wait; a pool without liquidity
+- exact output, two-hop swaps, every other instruction of the two programs
+- a pool with an adaptive (Whirlpool) or dynamic (Raydium) fee, one that takes its fee from one side only, one with an action switched off, one where a Raydium reward accrues
+- Token-2022 mints with a transfer fee, a hook, a pause in force or an extension not in the list (metadata, permanent delegate, scaled display, confidential transfers and the like only carry data), accounts that are frozen, need a memo or whose signer is a delegate
+- a swap the reducer says fails, except for its minimum output
+- a program image, of the venue or of the token program, whose SHA-256 is not one the tests ran on
+
+The reducer does not know compute units. So there are two ways to run a batch:
+
+- **Confirmed**, the default. The reducer runs ahead and says what state each transaction will meet. The transactions then execute in full, side by side on several threads, and are accepted in order, each if every account it names was what the one before it left. What comes out, compute units included, is what the executions gave; a wrong prediction costs time only. Transactions with other instructions around the swap take part.
+- **`state_only`** does not execute what it reduces. It gives outcome, fee and every byte, and `units_known = 0`: no figure for the units. Other instructions than ComputeBudget and System transfers send a transaction to full execution, and so does a compute-unit limit below `min_units` (200,000 by default), since the limit decides whether a swap succeeds. No reduced swap of the tests took more than 68,186 units; that is an observation and not a bound.
+
+`trjitt_fission_new` does not call it, because that engine promises the units of every transaction; the confirmed mode does by itself what a hook there would.
+
+`tests/clmm_batch_conformance.c` runs each batch both ways and one transaction after another, and compares outcomes, fees, units where given, and every byte of every account:
+
+| Transactions | | `state_only` | confirmed | differences |
+|---|---|---|---|---|
+| captured: all 377 of 192 consecutive mainnet blocks that call one of the two programs at top level, on the accounts before the first block (342 with a swap: 141 Whirlpool, 201 Raydium) | by block | 0 reduced | 142 side by side, 125 predicted, 27 of them wrongly | 0 |
+| | as one batch | 0 reduced | 182 side by side, 124 predicted, 16 wrongly | 0 |
+| derived: 120,832 swaps of new users on the 27 Whirlpool and 29 Raydium pools of those blocks (four seeds) | | 30,350 reduced | 62,151 side by side, 49,032 predicted, 1,769 wrongly | 0 |
+
+So `state_only` reduces nothing of the captured flow: 296 of the 377 have a guard program or another instruction beside the swap, and the seven that qualify ask for less than 200,000 units (with `min_units = 1`, five are reduced, rightly). 154 of the 377 succeed on these accounts, because what the rest of the blocks did in between is missing. Of the 56 pools, 22 are never reduced: an adaptive or dynamic fee, a fee from one side only, or a mint with a transfer fee. In the derived batches one in eight swaps is made wrong on purpose and one in seven has a tight limit. Of the 115 batches of a seed, 56 are on a pool as captured, 58 on one that was changed to pay rewards or to stand next to a limit order or the end of a tick array, and one takes all pools in turns. The test also changes one byte of what each batch leaves, and notices every time; with other image hashes nothing is reduced. Of 25 versions of the module with one thing broken, 24 differ; the one that does not (Whirlpool's shift to the next tick array near the end of one) only stops earlier.
+
+Time per swap for 2,048 users on one pool, on a shared 16-core EPYC under load, best of six, a guide only:
+
+| | Whirlpool, 32,213 units | Raydium, 48,375 units |
+|---|---|---|
+| executed in order | 34 us | 36 us |
+| `state_only`, one thread | 0.65 us | 0.8 us |
+| confirmed, 2 / 4 / 8 threads | 23 / 16 / 12 us | 24 / 16 / 15 us |
+
+**What is proved and what is tested.** The theorems are about the arithmetic of `kernel`. That the programs on chain compute it, where they keep what, and the whole of `pool_fission_clmm_batch.c` is tested on those images and not proved. The test was worth it: the first version of the kernel had one cut of the fee where Raydium takes two (protocol and fund, each rounded down), now `share` in the Lean file; and a Whirlpool reward whose growth overflows 128 bits before the division counts as nothing.
 
 ```
 cc -std=gnu17 -O3 tests/pool_fission_clmm.c -lm -o pool_fission_clmm && ./pool_fission_clmm
 ./pool_fission_clmm --emit runs.txt 1000 24 5 && lake env lean --run tests/ClmmVectors.lean runs.txt
+python3 scripts/block-replay/clmm_world.py BLOCKCTX_DIR clmm.wld      # the captured transactions, their accounts and programs
+cc -std=gnu17 -O3 -pthread -Iinclude -Isim -Itests tests/clmm_batch_conformance.c sim/pool_fission_clmm_batch.c sim/pool_fission_clmm.c \
+   sim/pool_fission_pda.c sim/trjitt_sim_engine.c -L.lake/build/lib -lleansvm_jit -lm -o clmm_batch_conformance && ./clmm_batch_conformance clmm.wld 256
 ```
 
 ## Running it

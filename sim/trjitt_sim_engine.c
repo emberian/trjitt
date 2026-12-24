@@ -927,6 +927,12 @@ TRJITT_SIM_API int trjitt_sim_snapshot_set_rent(TrjittSimSnapshot *s, const Trji
     return 0;
 }
 
+TRJITT_SIM_API int trjitt_sim_snapshot_get_clock(const TrjittSimSnapshot *s, TrjittSimClock *out) {
+    if (!s || !out) return -1;
+    *out = s->clock;
+    return 0;
+}
+
 TRJITT_SIM_API int trjitt_sim_snapshot_get_rent(const TrjittSimSnapshot *s, TrjittSimRent *out) {
     if (!s || !out) return -1;
     *out = s->rent;
@@ -1291,6 +1297,13 @@ TRJITT_SIM_API uint32_t trjitt_sim_snapshot_account_count(const TrjittSimSnapsho
 
 TRJITT_SIM_API uint32_t trjitt_sim_snapshot_program_count(const TrjittSimSnapshot *s) {
     return s ? s->prog_count : 0U;
+}
+
+TRJITT_SIM_API const uint8_t *trjitt_sim_snapshot_program_sha256(const TrjittSimSnapshot *s, const uint8_t program_id[32]) {
+    const int32_t i = (s && program_id) ? sim_snap_lookup_prog(s, program_id) : -1;
+    const uint8_t *sha = NULL;
+    if (i >= 0) (void)trjitt_sim_program_elf(s->progs[i].p, NULL, &sha);
+    return sha;
 }
 
 TRJITT_SIM_API int trjitt_sim_snapshot_get_account(const TrjittSimSnapshot *s,

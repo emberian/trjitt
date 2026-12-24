@@ -13,9 +13,9 @@
  *
  * The caller reads each user's accounts first (`TrjittClmmSwap`), runs the swap the reducer stopped
  * at in full, calls it again with the interval the price is in then, and writes the users' token
- * accounts from `TrjittClmmFill` at the end. The engine of `pool_fission.h` does not call it: there
- * the arithmetic comes from the program that ran, here it is the venue's published source. Use it
- * for a program known to compute this.
+ * accounts from `TrjittClmmFill` at the end. `pool_fission_clmm_batch.h` is that caller, for
+ * accounts and transactions as they are on chain. The engine of `pool_fission.h` does not call it: there
+ * the arithmetic comes from the program that ran, here it is the venue's published source.
  */
 #ifndef TRJITT_POOL_FISSION_CLMM_H
 #define TRJITT_POOL_FISSION_CLMM_H
@@ -33,6 +33,7 @@ typedef struct TrjittClmmPool {
     uint64_t liquidity[2];
     uint64_t growth_a[2], growth_b[2];      /* fees per unit of liquidity, Q64.64, wrapping */
     uint64_t protocol_a, protocol_b;        /* wrapping */
+    uint64_t fund_a, fund_b;                /* Raydium's second share of the fee; wrapping */
     uint64_t vault_a, vault_b;
 } TrjittClmmPool;
 
@@ -42,7 +43,9 @@ typedef struct TrjittClmmInterval {
     uint64_t lo[2], hi[2];
     uint64_t min_price[2], max_price[2];
     uint32_t fee_rate;                      /* millionths of the input, below 1,000,000 */
-    uint32_t protocol_rate;                 /* ten-thousandths of the fee, at most 10,000 */
+    uint32_t protocol_rate;                 /* millionths of the fee; Whirlpool's are ten-thousandths: times 100 */
+    uint32_t fund_rate;                     /* the same; with `protocol_rate` at most 1,000,000 */
+    uint32_t pad;
 } TrjittClmmInterval;
 
 /* Outcomes. Failures leave the pool as it is. */
@@ -70,7 +73,8 @@ typedef struct TrjittClmmSwap {
 } TrjittClmmSwap;
 
 typedef struct TrjittClmmFill {
-    uint64_t paid, got;                     /* zero when it failed */
+    uint64_t paid, got;                     /* zero when it failed; but for TRJITT_CLMM_BELOW_MINIMUM `got` is
+                                               what the user would have received */
     uint32_t outcome;
     uint32_t pad;
 } TrjittClmmFill;

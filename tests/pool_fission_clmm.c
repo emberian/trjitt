@@ -11,7 +11,7 @@
  * that reaches the next tick or the limit, compares, and goes on through as many ticks as the
  * amount needs, with 512-bit integers divided one bit at a time. The split side reduces until the
  * reducer stops, runs that one swap by the reference, and goes on in the interval the price is in
- * then. Compared after every run: price, liquidity, both growths, both protocol fees, both
+ * then. Compared after every run: price, liquidity, both growths, both protocol and fund fees, both
  * vaults, the tick, and each swap's outcome, input and output. Pools have prices from 2^40 to 2^90,
  * liquidities up to 2^110, intervals without liquidity, and fees from nothing to 10 %.
  *
@@ -104,7 +104,7 @@ typedef struct Venue {
     u128 price[MAX_TICKS];
     i128 net[MAX_TICKS];
     u128 min, max;
-    uint32_t fee, prot;
+    uint32_t fee, prot, fund;
 } Venue;
 typedef struct State { TrjittClmmPool p; uint32_t tick; } State;
 
@@ -117,7 +117,7 @@ static TrjittClmmFill ref_swap(const Venue *v, State *st, const TrjittClmmSwap *
     const u128 limit = rd(s->limit);
     const int a2b = s->a_to_b != 0;
     u128 cur = rd(st->p.sqrt_price), L = rd(st->p.liquidity), g[2] = { rd(st->p.growth_a), rd(st->p.growth_b) }, out = 0;
-    uint64_t pf[2] = { st->p.protocol_a, st->p.protocol_b }, rem = s->amount;
+    uint64_t pf[2] = { st->p.protocol_a, st->p.protocol_b }, ff[2] = { st->p.fund_a, st->p.fund_b }, rem = s->amount;
     uint32_t tick = st->tick;
     uint64_t crossed = 0, stopped = 0;
 #define FAIL(o) do { f.outcome = (o); return f; } while (0)
@@ -143,9 +143,9 @@ static TrjittClmmFill ref_swap(const Venue *v, State *st, const TrjittClmmSwap *
         if (next == target) fee = (in * v->fee + (1000000U - v->fee) - 1U) / (1000000U - v->fee);
         else fee = rem - in;
         if (in + fee > rem) FAIL(TRJITT_CLMM_AMOUNT_REMAINING);
-        const u128 cut = fee * v->prot / 10000U;
-        if (L) { const Big x = quot(mul(big(fee - cut), q64()), big(L), 0); g[!a2b] += low(&x); }
-        pf[!a2b] += (uint64_t)cut;
+        const u128 cut = fee * v->prot / 1000000U, cut2 = fee * v->fund / 1000000U;
+        if (L) { const Big x = quot(mul(big(fee - cut - cut2), q64()), big(L), 0); g[!a2b] += low(&x); }
+        pf[!a2b] += (uint64_t)cut; ff[!a2b] += (uint64_t)cut2;
         rem -= (uint64_t)(in + fee); out += got; cur = next;
         if (next == tp) {
             L = (u128)((i128)L + (a2b ? -v->net[tick] : v->net[tick + 1]));
@@ -155,12 +155,12 @@ static TrjittClmmFill ref_swap(const Venue *v, State *st, const TrjittClmmSwap *
     }
     const uint64_t paid = s->amount - rem;
     uint64_t *vin = a2b ? &st->p.vault_a : &st->p.vault_b, *vout = a2b ? &st->p.vault_b : &st->p.vault_a;
-    if (out < s->min_out) FAIL(TRJITT_CLMM_BELOW_MINIMUM);
+    if (out < s->min_out) { f.got = (uint64_t)out; FAIL(TRJITT_CLMM_BELOW_MINIMUM); }
     if (out > *vout) FAIL(TRJITT_CLMM_VAULT_EMPTY);
     if ((out + s->balance_out) >> 64 || ((u128)*vin + paid) >> 64) FAIL(TRJITT_CLMM_OVERFLOW);
     *vin += paid; *vout -= (uint64_t)out;
     wr(st->p.sqrt_price, cur); wr(st->p.liquidity, L); wr(st->p.growth_a, g[0]); wr(st->p.growth_b, g[1]);
-    st->p.protocol_a = pf[0]; st->p.protocol_b = pf[1]; st->tick = tick;
+    st->p.protocol_a = pf[0]; st->p.protocol_b = pf[1]; st->p.fund_a = ff[0]; st->p.fund_b = ff[1]; st->tick = tick;
     n_cross += crossed != 0; n_limit += stopped;
     f.paid = paid; f.got = (uint64_t)out;
     return f;
@@ -178,7 +178,8 @@ static void make_venue(Venue *v, State *st) {
     static const uint32_t fees[] = { 0, 100, 400, 500, 2500, 3000, 10000, 100000 };
     memset(v, 0, sizeof *v); memset(st, 0, sizeof *st);
     v->n = 4 + (int)below(MAX_TICKS - 3);
-    v->fee = fees[below(8)]; v->prot = below(4) ? (uint32_t)below(2501) : (uint32_t)(below(2) * 10000);
+    v->fee = fees[below(8)]; v->prot = below(4) ? (uint32_t)below(250001) : (uint32_t)(below(2) * 1000000);
+    v->fund = below(3) ? (uint32_t)below(1000001U - v->prot) : 0U;
     v->min = 4295048016ULL; v->max = ((u128)4294967295ULL << 64) - 1U;
     const double mid = 40.0 + 50.0 * unit(), step = exp2(-14.0 + 12.0 * unit());
     const int inner = v->n - 2;
@@ -198,6 +199,7 @@ static void make_venue(Venue *v, State *st) {
     wr(st->p.liquidity, liq[st->tick]);
     wr(st->p.growth_a, (u128)rnd() << 64 | rnd()); wr(st->p.growth_b, below(2) ? ~(u128)0 - rnd() : rnd());
     st->p.protocol_a = below(8) ? below(1ULL << 40) : ~0ULL - below(1000); st->p.protocol_b = below(1ULL << 40);
+    st->p.fund_a = below(1ULL << 40); st->p.fund_b = below(8) ? below(1ULL << 40) : ~0ULL - below(1000);
     st->p.vault_a = below(8) ? 1ULL << 63 | rnd() >> 3 : rnd() >> below(60); st->p.vault_b = below(8) ? 1ULL << 63 | rnd() >> 3 : rnd() >> below(60);
 }
 static uint64_t clamp(double x) { return !(x > 0) ? 0 : x >= 1.8e19 ? ~0ULL - below(100) : (uint64_t)x; }
@@ -230,7 +232,7 @@ static void make_swap(const Venue *v, const State *st, TrjittClmmSwap *s) {
 static uint64_t n_reduced, n_stops;
 static void interval_of(const Venue *v, uint32_t tick, TrjittClmmInterval *iv) {
     wr(iv->lo, v->price[tick]); wr(iv->hi, v->price[tick + 1]); wr(iv->min_price, v->min); wr(iv->max_price, v->max);
-    iv->fee_rate = v->fee; iv->protocol_rate = v->prot;
+    iv->fee_rate = v->fee; iv->protocol_rate = v->prot; iv->fund_rate = v->fund; iv->pad = 0;
 }
 static int split(const Venue *v, State *st, const TrjittClmmSwap *sw, size_t n, TrjittClmmFill *f) {
     for (size_t i = 0; i < n;) {
@@ -258,9 +260,9 @@ static int same_state(const State *a, const State *b) { return !memcmp(&a->p, &b
 static void dec(FILE *o, u128 v) { char b[48]; int i = 47; b[i] = 0; do { b[--i] = (char)('0' + (int)(v % 10)); v /= 10; } while (v); fprintf(o, "%s ", b + i); }
 static void put_state(FILE *o, const State *s) {
     dec(o, rd(s->p.sqrt_price)); dec(o, rd(s->p.liquidity)); dec(o, rd(s->p.growth_a)); dec(o, rd(s->p.growth_b));
-    dec(o, s->p.protocol_a); dec(o, s->p.protocol_b); dec(o, s->tick); dec(o, s->p.vault_a); dec(o, s->p.vault_b);
+    dec(o, s->p.protocol_a); dec(o, s->p.protocol_b); dec(o, s->p.fund_a); dec(o, s->p.fund_b); dec(o, s->tick); dec(o, s->p.vault_a); dec(o, s->p.vault_b);
 }
-static void put_fills(FILE *o, const TrjittClmmFill *f, size_t n) { for (size_t i = 0; i < n; i++) { dec(o, f[i].outcome); dec(o, f[i].paid); dec(o, f[i].got); } }
+static void put_fills(FILE *o, const TrjittClmmFill *f, size_t n) { for (size_t i = 0; i < n; i++) { dec(o, f[i].outcome); dec(o, f[i].paid); dec(o, f[i].outcome ? 0 : f[i].got); } }
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e9 + (double)t.tv_nsec; }
 
@@ -276,7 +278,7 @@ static int bench(void) {
     wr(p0.sqrt_price, (u128)(s * 0x1p64)); wr(p0.liquidity, (u128)400000000000000ULL);
     wr(iv.lo, (u128)(s * 0.9968 * 0x1p64)); wr(iv.hi, (u128)(s * 1.0032 * 0x1p64));
     wr(iv.min_price, 4295048016ULL); wr(iv.max_price, ((u128)4294967295ULL << 64) - 1U);
-    iv.fee_rate = 400; iv.protocol_rate = 1300;
+    iv.fee_rate = 400; iv.protocol_rate = 130000; iv.fund_rate = 0; iv.pad = 0;
     p0.vault_a = p0.vault_b = 1ULL << 60;
     for (int side = 0; side < 3; side++) {
         for (int i = 0; i < N; i++) {
@@ -337,13 +339,13 @@ int main(int argc, char **argv) {
         }
         /* Tokens: what a vault gained is what was paid less what was given. */
         u128 in[2] = { st0.p.vault_a, st0.p.vault_b }, out[2] = { got.p.vault_a, got.p.vault_b };
-        for (size_t i = 0; i < n; i++) { in[!sw[i].a_to_b] += fs[i].paid; out[sw[i].a_to_b] += fs[i].got; }
+        for (size_t i = 0; i < n; i++) { in[!sw[i].a_to_b] += fs[i].paid; if (!fs[i].outcome) out[sw[i].a_to_b] += fs[i].got; }
         if (in[0] != out[0] || in[1] != out[1]) { bad++; printf("run %zu: tokens are not conserved\n", r); }
         if (emit) {
             dec(emit, (u128)v.n);
             for (int i = 0; i < v.n; i++) dec(emit, v.price[i]);
             for (int i = 0; i < v.n; i++) { fprintf(emit, "%d ", v.net[i] < 0); dec(emit, v.net[i] < 0 ? (u128)-v.net[i] : (u128)v.net[i]); }
-            dec(emit, v.fee); dec(emit, v.prot); dec(emit, v.min); dec(emit, v.max);
+            dec(emit, v.fee); dec(emit, v.prot); dec(emit, v.fund); dec(emit, v.min); dec(emit, v.max);
             put_state(emit, &st0);
             dec(emit, n);
             for (size_t i = 0; i < n; i++) {

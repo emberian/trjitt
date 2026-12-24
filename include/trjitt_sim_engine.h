@@ -445,6 +445,7 @@ int trjitt_sim_snapshot_set_clock(TrjittSimSnapshot *snap, const TrjittSimClock 
  * holds the LastRestartSlot sysvar account. */
 int trjitt_sim_snapshot_set_rent(TrjittSimSnapshot *snap, const TrjittSimRent *rent);
 int trjitt_sim_snapshot_get_rent(const TrjittSimSnapshot *snap, TrjittSimRent *out);
+int trjitt_sim_snapshot_get_clock(const TrjittSimSnapshot *snap, TrjittSimClock *out);
 int trjitt_sim_snapshot_set_epoch_schedule(TrjittSimSnapshot *snap,
                                            const TrjittSimEpochSchedule *sched);
 int trjitt_sim_snapshot_add_blockhash(TrjittSimSnapshot *snap, const uint8_t blockhash[32]);
@@ -505,6 +506,8 @@ int trjitt_sim_snapshot_seal(TrjittSimSnapshot *snap);
 /* Inspect snapshot metadata & accounts (zero-copy). */
 uint32_t trjitt_sim_snapshot_account_count(const TrjittSimSnapshot *snap);
 uint32_t trjitt_sim_snapshot_program_count(const TrjittSimSnapshot *snap);
+/* The SHA-256 of the ELF of the program at `program_id`; NULL when the snapshot has no such program. */
+const uint8_t *trjitt_sim_snapshot_program_sha256(const TrjittSimSnapshot *snap, const uint8_t program_id[32]);
 int      trjitt_sim_snapshot_get_account(const TrjittSimSnapshot *snap,
                                          const uint8_t pubkey[32],
                                          TrjittSimAccountView *out_view);

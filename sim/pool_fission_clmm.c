@@ -19,7 +19,6 @@ typedef unsigned __int128 u128;
 typedef uint64_t u64;
 
 #define FEE_UNIT 1000000U
-#define PROTOCOL_UNIT 10000U
 
 static inline u128 rd(const u64 w[2]) { return ((u128)w[1] << 64) | w[0]; }
 static inline void wr(u64 w[2], u128 v) { w[0] = (u64)v; w[1] = (u64)(v >> 64); }
@@ -200,8 +199,8 @@ static inline u64 scale(u64 x, u64 a, u64 b) {
 size_t trjitt_fission_clmm_reduce(const TrjittClmmInterval *iv, TrjittClmmPool *pool,
                                   const TrjittClmmSwap *swaps, size_t n, TrjittClmmFill *fills) {
     const u128 lo = rd(iv->lo), hi = rd(iv->hi), min_p = rd(iv->min_price), max_p = rd(iv->max_price);
-    if (iv->fee_rate >= FEE_UNIT || iv->protocol_rate > PROTOCOL_UNIT || lo >= hi) return SIZE_MAX;
-    const u64 keep = FEE_UNIT - iv->fee_rate, rate = iv->fee_rate, prot = iv->protocol_rate;
+    if (iv->fee_rate >= FEE_UNIT || iv->protocol_rate > FEE_UNIT || iv->fund_rate > FEE_UNIT - iv->protocol_rate || lo >= hi) return SIZE_MAX;
+    const u64 keep = FEE_UNIT - iv->fee_rate, rate = iv->fee_rate, prot = iv->protocol_rate, fund_rate = iv->fund_rate;
     Run r = { 0 };
     r.liq = rd(pool->liquidity);
     if (r.liq) {
@@ -209,7 +208,7 @@ size_t trjitt_fission_clmm_reduce(const TrjittClmmInterval *iv, TrjittClmmPool *
         divisor_init(&r.by_liq, w);
     }
     u128 cur = rd(pool->sqrt_price), growth[2] = { rd(pool->growth_a), rd(pool->growth_b) };
-    u64 protocol[2] = { pool->protocol_a, pool->protocol_b }, vault[2] = { pool->vault_a, pool->vault_b };
+    u64 protocol[2] = { pool->protocol_a, pool->protocol_b }, fund[2] = { pool->fund_a, pool->fund_b }, vault[2] = { pool->vault_a, pool->vault_b };
 
     size_t i = 0;
     for (; i < n; i++) {
@@ -218,6 +217,7 @@ size_t trjitt_fission_clmm_reduce(const TrjittClmmInterval *iv, TrjittClmmPool *
         const u128 limit = rd(s->limit);
         const int sell_a = s->a_to_b != 0, in = sell_a ? 0 : 1;
         uint32_t outcome;
+        u64 short_got = 0;
         if (s->failed) { outcome = s->failed; goto abort; }
         if (s->amount == 0) { outcome = TRJITT_CLMM_ZERO_AMOUNT; goto abort; }
         if (limit < min_p || limit > max_p || limit == 0) { outcome = TRJITT_CLMM_LIMIT_OUT_OF_BOUNDS; goto abort; }
@@ -254,26 +254,28 @@ size_t trjitt_fission_clmm_reduce(const TrjittClmmInterval *iv, TrjittClmmPool *
             if (paid_in + fee > s->amount) { outcome = TRJITT_CLMM_AMOUNT_REMAINING; goto abort; }
         }
         const u64 paid = (u64)paid_in + (u64)fee;
-        if (got < s->min_out) { outcome = TRJITT_CLMM_BELOW_MINIMUM; goto abort; }
+        if (got < s->min_out) { short_got = (u64)got; outcome = TRJITT_CLMM_BELOW_MINIMUM; goto abort; }
         if (got > vault[1 - in]) { outcome = TRJITT_CLMM_VAULT_EMPTY; goto abort; }
         if (s->balance_out + (u64)got < s->balance_out || vault[in] + paid < paid) {
             outcome = TRJITT_CLMM_OVERFLOW; goto abort;
         }
-        const u64 cut = scale((u64)fee, prot, PROTOCOL_UNIT);
+        const u64 cut = scale((u64)fee, prot, FEE_UNIT), cut_fund = scale((u64)fee, fund_rate, FEE_UNIT);
         cur = next;
-        growth[in] += per_liquidity(&r, (u64)fee - cut);
+        growth[in] += per_liquidity(&r, (u64)fee - cut - cut_fund);
         protocol[in] += cut;
+        fund[in] += cut_fund;
         vault[in] += paid;
         vault[1 - in] -= (u64)got;
         *f = (TrjittClmmFill){ paid, (u64)got, TRJITT_CLMM_OK, 0 };
         continue;
     abort:
-        *f = (TrjittClmmFill){ 0, 0, outcome, 0 };
+        *f = (TrjittClmmFill){ 0, short_got, outcome, 0 };
     }
     wr(pool->sqrt_price, cur);
     wr(pool->growth_a, growth[0]);
     wr(pool->growth_b, growth[1]);
     pool->protocol_a = protocol[0]; pool->protocol_b = protocol[1];
+    pool->fund_a = fund[0]; pool->fund_b = fund[1];
     pool->vault_a = vault[0]; pool->vault_b = vault[1];
     return i;
 }

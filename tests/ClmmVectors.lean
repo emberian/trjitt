@@ -28,9 +28,9 @@ def many {α : Type} (n : Nat) (p : P α) : P (List α) := (List.range n).mapM f
 
 def pool : P Pool := do
   let sqrtP ← num; let liq ← num; let gA ← num; let gB ← num
-  let pA ← num; let pB ← num; let tick ← num; let vA ← num; let vB ← num
+  let pA ← num; let pB ← num; let fA ← num; let fB ← num; let tick ← num; let vA ← num; let vB ← num
   return { sqrtP := .ofNat _ sqrtP, liq := .ofNat _ liq, growthA := .ofNat _ gA,
-           growthB := .ofNat _ gB, protoA := .ofNat _ pA, protoB := .ofNat _ pB,
+           growthB := .ofNat _ gB, protoA := .ofNat _ pA, protoB := .ofNat _ pB, fundA := .ofNat _ fA, fundB := .ofNat _ fB,
            tick := .ofNat _ tick, vaultA := .ofNat _ vA, vaultB := .ofNat _ vB }
 
 /-- The outcome numbers of `sim/pool_fission_clmm.h`. -/
@@ -66,8 +66,8 @@ def check : P (Nat × Nat) := do
   let n ← num
   let prices := (← many n num).toArray
   let nets := (← many n (do let s ← num; let v ← num; return if s = 0 then (v : Int) else -v)).toArray
-  let feeRate ← num; let protoRate ← num; let minP ← num; let maxP ← num
-  let c : Cfg := { feeRate, protoRate, minP, maxP, price := fun i => prices.getD i 0,
+  let feeRate ← num; let protoRate ← num; let fundRate ← num; let minP ← num; let maxP ← num
+  let c : Cfg := { feeRate, protoRate, fundRate, minP, maxP, price := fun i => prices.getD i 0,
                    net := fun i => nets.getD i 0, extra := 64 }
   let p ← pool
   let m ← num

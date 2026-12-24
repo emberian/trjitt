@@ -182,8 +182,9 @@ structure Obeys (sys : SyscallHandler) (C : CallSpec) : Prop where
   units : ∀ h (q q' : VmState), 0 ≤ q.cu.toInt → sys h q = .cont q' → 0 ≤ q'.cu.toInt
   /-- A call that stops the program has changed at most what it writes. -/
   halts : ∀ h (p q : VmState) (c : ExitCode), p.regs.size = 11 → sys h p = .halt c q → c ≠ .ok ∧ MemRel (InParts p.regs p.mem (C.writes h)) q.mem p.mem
-  /-- Nothing that is read-only changes, whether the program goes on or stops. -/
-  fixed : ∀ h (p q : VmState), p.regs.size = 11 → (sys h p = .cont q ∨ ∃ c, sys h p = .halt c q) → ∀ ix, (regionAt p.mem ix).writable = false →
+  /-- Nothing that is read-only changes, whether the program goes on or stops: the journal could not put it back. A call that may look at anything, into another
+  program, is free of this. An account in a region of its own is read-only for a program that does not own it, and its owner changes it when it is called. -/
+  fixed : ∀ h, (C.reads h).isSome = true → ∀ (p q : VmState), p.regs.size = 11 → (sys h p = .cont q ∨ ∃ c, sys h p = .halt c q) → ∀ ix, (regionAt p.mem ix).writable = false →
     (regionAt q.mem ix).data = (regionAt p.mem ix).data
 
 /-! ## A call -/

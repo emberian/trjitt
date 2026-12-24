@@ -134,7 +134,7 @@ theorem host_obeys : Obeys host spec where
       exact ⟨by decide, .refl _ _⟩
     · cases hq; exact ⟨by decide, .refl _ _⟩
   fixed := by
-    intro h p q _ hq ix hx
+    intro h _ p q _ hq ix hx
     unfold host at hq
     split at hq
     · split at hq

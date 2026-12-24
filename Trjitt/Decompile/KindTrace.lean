@@ -110,10 +110,16 @@ structure Callee where
   patches : List (UInt64 × ByteArray)
   deriving Inhabited
 
+/-- Other bytes in the input or in a further region, whether or not the program may write there. -/
+def patch (m : GuestMem) (a : UInt64) (b : ByteArray) : Option GuestMem :=
+  let put (r : MemRegion) : Option MemRegion := (r.offsetOf a b.size.toUInt64).map fun o => { r with data := b.copySlice 0 r.data o b.size }
+  match put m.input with
+  | some input => some { m with input }
+  | none => (List.range m.extRegions.size).findSome? fun i => (put m.extRegions[i]!).map fun r => { m with extRegions := m.extRegions.set! i r }
+
 /-- The machine behind a call into another program. -/
 def Callee.answer (c : Callee) (st : VmState) : Option VmState :=
-  let mem := c.patches.foldl (init := some st.mem) fun m (a, b) =>
-    (List.range b.size).foldl (init := m) fun m i => m.bind fun m => m.store .b1 (a + i.toUInt64) (b.get! i).toUInt64
+  let mem := c.patches.foldl (init := some st.mem) fun m (a, b) => m.bind (patch · a b)
   mem.map fun mem => { st.setReg 0 c.r0 with mem, cu := c.units.toInt64, pc := st.pc + 1 }
 
 /-- Follow one run to its end. `calls`: what the programs did that it called, in order. -/

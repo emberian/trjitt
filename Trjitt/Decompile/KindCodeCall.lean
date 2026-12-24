@@ -209,7 +209,7 @@ structure Called (L : Lims) (C : CallSpec) (Y : Lay) (h : UInt32) (S : Nat → P
   data : g'.returnData = gg.returnData ∧ g'.returnProgramId = gg.returnProgramId
   same : MemRel S g'.mem gg.mem
   wrote : MemRel (InParts q.regs q.mem (C.writes h)) g'.mem q.mem
-  fixed : ∀ ix, (regionAt q.mem ix).writable = false → (regionAt g'.mem ix).data = (regionAt q.mem ix).data
+  fixed : Y.free = false → ∀ ix, (regionAt q.mem ix).writable = false → (regionAt g'.mem ix).data = (regionAt q.mem ix).data
   blank : Y.free = true → (∀ a, InStale Y.own a → ZeroAt m a) → ∀ a, InStale Y.own a → ZeroAt gg.mem a
 
 theorem plain_has {q : Part} (hp : q.plain = true) {n : Nat} (ha : q.args n = true) {r r' : Array UInt64} (hr : ∀ i, 1 ≤ i → i ≤ 5 → i ≤ n → r[i]! = r'[i]!) (m m' : GuestMem) (x : Nat) :
@@ -364,13 +364,7 @@ theorem qready_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Val
           rw [f3] at n11
           have n11 := n11.mono (parts hf _ _ hreg)
           obtain ⟨v1, v2⟩ := veil_after K.world K.mem (hO hf) n10 n11 k11
-          refine ⟨gg, n1, ⟨k2, n3.symm, k4, n5.symm, k7, ⟨n8.symm, n9.symm⟩, v1, v2, fun ix hx => ?_, fun _ hz a ha => zero_same n11 (fun hw => hO hf a hw ha) (hz a ha)⟩, k6⟩
-          have hne : ix ≠ .flat .stack := by
-            rintro rfl
-            have : q.mem.stack.writable = false := hx
-            rw [K.world.stack.2.2] at this; cases this
-          have := hC.fixed h { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1, mem := blankMem Y.own q.mem } g₀ K.psz (.inl hs) ix (by rw [((blank_lay (own := Y.own) (m := q.mem)).reg ix).2.2]; exact hx)
-          rw [cover_other hne, this, blank_other hne]
+          refine ⟨gg, n1, ⟨k2, n3.symm, k4, n5.symm, k7, ⟨n8.symm, n9.symm⟩, v1, v2, fun hn => absurd (hf.symm.trans hn) (by decide), fun _ hz a ha => zero_same n11 (fun hw => hO hf a hw ha) (hz a ha)⟩, k6⟩
         · cases hg
     | some ps =>
       rw [hrd] at h8
@@ -386,7 +380,7 @@ theorem qready_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Val
         by_cases hf : Y.free = true
         · exact .inl hf
         obtain ⟨es, hJ, ht, hl⟩ := hr.jnl.resolve_left hf
-        refine .inr ⟨es, hJ.change hY hh (fun x hx => ?_) (hC.fixed h { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } z K.psz (.inr ⟨c, hs⟩))⟩
+        refine .inr ⟨es, hJ.change hY hh (fun x hx => ?_) (hC.fixed h (by rw [hrd]; rfl) { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } z K.psz (.inr ⟨c, hs⟩))⟩
         rw [hws] at hx
         obtain ⟨p, hp, hx⟩ := hx
         obtain ⟨t, ht', a1, a2⟩ := (wr ws hws p hp).2 x hx
@@ -401,7 +395,7 @@ theorem qready_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Val
           exact short_sound K (Bool.and_eq_true _ _ ▸ h9 _ hx).2
         obtain ⟨gg, n1, n2, n3, -, n5, -, -, n8, n9, n10, n11⟩ := hC.same h G { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } g (InStale s.st.stale) f1 K.psz hreg f2
           (by rw [f2]; exact hcu) f4 f5 (by rw [f3]; exact K.world.apart.same K.mem.lay) (by rw [f3]; exact K.world.fits.same K.mem.lay) (by rw [f3]; exact K.mem.symm) (by rw [f3]; exact hread) hs
-        refine ⟨gg, n1, ⟨k2, n3.symm, k4, n5.symm, k7, ⟨n8.symm, n9.symm⟩, n10.symm, k11, hC.fixed h { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } g K.psz (.inl hs), fun hf hz a ha => ?_⟩, k6⟩
+        refine ⟨gg, n1, ⟨k2, n3.symm, k4, n5.symm, k7, ⟨n8.symm, n9.symm⟩, n10.symm, k11, fun _ => hC.fixed h (by rw [hrd]; rfl) { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } g K.psz (.inl hs), fun hf hz a ha => ?_⟩, k6⟩
         rw [f3] at n11
         exact zero_same n11 (fun hw => hO hf a (parts hf _ _ hreg a hw) ha) (hz a ha)
   cases hs : veiled sys C Y h { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } with
@@ -422,7 +416,7 @@ theorem qready_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Val
         obtain ⟨p, hp, hx⟩ := hx
         obtain ⟨t, ht', a1, a2⟩ := (wr ws hws p hp).2 x hx
         rw [ite_eq_right hf] at ht'
-        exact may_sound hr hJ hl ht' x a1 a2) R.fixed
+        exact may_sound hr hJ hl ht' x a1 a2) (R.fixed (Bool.eq_false_iff.mpr hf))
       refine hJ1.change hY (store_rel hmm) (fun x hx => ⟨?_, .inl (Lims.own_addr hown.2 hx.1 (by omega))⟩) fun ix hx => store_fixed hmm hx
       have := (clear_sound (ρ := ρ) K.bnds h7).2
       rw [eY] at this

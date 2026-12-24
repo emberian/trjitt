@@ -88,6 +88,55 @@ structure Certified (stops : UInt32 → Bool) (B R : PackedIrProg) (S : BitSet) 
   calls   : ∀ pc, pc < B.numSlots → S.test pc = true → ∀ r, B.getSlot pc = .callReg r →
     ∀ x, x < B.numSlots → B.isLeader x = true → x ≠ B.entryPc → S.test x = true
 
+/-! ### Calls taken in one step -/
+
+/-- From here on `B` runs in kept slots until a state of `Q`, unless it halts before. -/
+inductive Through (B : PackedIrProg) (sys : SyscallHandler) (S : BitSet) (Q : PackedIrState → Prop) : PackedIrState → Prop where
+  | here (s : PackedIrState) : Q s → Through B sys S Q s
+  | step (s : PackedIrState) : s.coldMidBlock = false → S.test s.vm.pc = true →
+      (∀ s', stepPackedIr B sys s = .cont s' → Through B sys S Q s') → Through B sys S Q s
+
+/-- Every kept slot has its static successors in the kept set. -/
+def Closed (stops : UInt32 → Bool) (B : PackedIrProg) (S : BitSet) : Prop :=
+  ∀ pc, pc < B.numSlots → S.test pc = true → succsOk stops S B.numSlots pc (B.getSlot pc) = true
+
+/-- A state that follows the template, in the packed slots. -/
+def Tracks (t : VmState) (T : Marks) (s : PackedIrState) : Prop := PrefixRel T s.vm t ∧ s.coldMidBlock = false
+
+/-- Internal calls whose whole effect is known. `step` answers at a template that stands at a call: the entry of the function, which has to be kept, the
+    template behind the call, and where what is known leaves some calls out, a template inside the function for those. -/
+structure CallTable (stops : UInt32 → Bool) (B : PackedIrProg) where
+  step  : VmState → Marks → Option (Nat × PrefixState × Option PrefixState)
+  call  : ∀ {t T r}, step t T = some r → ∃ g, B.getSlot t.pc = .callImm g
+  sound : ∀ {S : BitSet}, Closed stops B S → ∀ {t : VmState} {T : Marks} {f : Nat} {y : PrefixState} {z : Option PrefixState}, step t T = some (f, y, z) → inS S B.numSlots f = true →
+    ∀ (sys : SyscallHandler) (s : PackedIrState), Tracks t T s → ∀ s', stepOpView B sys (B.getSlot t.pc) s false = .cont s' →
+      Through B sys S (Tracks y.t y.T) s' ∨ ∃ x, z = some x ∧ Tracks x.t x.T s'
+
+/-- No call is taken in one step. -/
+def CallTable.none {stops : UInt32 → Bool} {B : PackedIrProg} : CallTable stops B where
+  step := fun _ _ => .none
+  call := fun h => by cases h
+  sound := fun _ _ _ _ _ _ h => by cases h
+
+/-- A division by a register that is known to be zero: every call that comes here stops. -/
+def trapsAt (op : IrOpView) (t : VmState) (T : Marks) : Bool :=
+  match op with
+  | .alu64Reg aop _ src => decide (aop = .div ∨ aop = .mod) && T.reg src == false && t.getReg src == 0
+  | _ => false
+
+theorem trapsAt_halts {B : PackedIrProg} {sys : SyscallHandler} {op : IrOpView} {s : PackedIrState} {t : VmState} {T : Marks} (h : trapsAt op t T = true) (hr : PrefixRel T s.vm t) :
+    ∃ c vm, stepOpView B sys op s false = .halt c vm := by
+  unfold trapsAt at h
+  split at h
+  · rename_i aop dst src
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    obtain ⟨⟨h1, h2⟩, h3⟩ := h
+    have e : ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg src = 0 := (hr.regs.vals src h2).trans h3
+    have hn : ∀ a, evalAlu64 B.version aop false a 0 = none := fun a => by rcases h1 with rfl | rfl <;> simp [evalAlu64]
+    simp only [stepOpView, e, hn]
+    exact ⟨_, _, rfl⟩
+  · cases h
+
 /-- The residual slot acts like the base slot on the template state: identical, or a
     conditional branch on unmarked operands replaced by the jump the template takes. -/
 def opAgrees (B R : PackedIrProg) (t : VmState) (T : Marks) : Bool :=
@@ -217,6 +266,12 @@ def Heads.arrive (h : Heads) (x : PrefixState) : Option (PrefixState × Heads) :
       some (y, { h with states := h.states.push y,
                         index := h.index.insert pc (h.states.size :: h.index.getD pc []) })
 
+/-- The place behind a call that is taken in one step. Where the function is followed as well (`z`), that way ends when it comes back: the state behind the call is recorded, and covers it. -/
+def Heads.behind (h : Heads) (pc : Nat) (z : Option PrefixState) : Heads :=
+  if z.isNone then h else { h with opened := h.opened.set pc }
+
+theorem Heads.behind_states (h : Heads) (pc : Nat) (z : Option PrefixState) : (h.behind pc z).states = h.states := by unfold Heads.behind; split <;> rfl
+
 /-- `opened` and `bounded` after a conditional branch at `pc` with successors `a` and `b`. -/
 def Heads.leaves (h : Heads) (pc a b : Nat) (known : Bool) : Heads :=
   let around (p : Nat) := if p < h.tb.meets.size then JoinExplore.nest h.tb 64 (JoinExplore.rd h.tb.hdr p) [] else []
@@ -330,7 +385,7 @@ def stopsAt (M : SysModel) : IrOpView → Bool
     reached, and must then be at a kept pc with a kept call stack. At a branch on per-call data
     the slot must be unmodified; both arms continue from the template with only the pc changed,
     which is sound because the relation to an actual state ignores marked values. -/
-def certStep (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (x : PrefixState) (b : PrefixBudget) :
+def certStep (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet) (x : PrefixState) (b : PrefixBudget) :
     Except Unit (JoinExplore.Out PrefixState × PrefixBudget) :=
   match b with
   | ⟨steps, forks, heads⟩ =>
@@ -354,6 +409,13 @@ def certStep (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (x 
             ⟨steps - 1, forks - 1, heads.note B op t false⟩)
         else .error ()
       | none =>
+        match C.step t T with
+        | some (f, y, z) =>
+          if inS S B.numSlots f && decide (R.getSlot pc = op) then
+            .ok (match z with | none => .one y | some x => .two y x, ⟨steps - 1, forks, heads.behind (pc + 1) z⟩)
+          else .error ()
+        | none =>
+        if trapsAt op t T && decide (R.getSlot pc = op) then .ok (.done, ⟨steps, forks, heads⟩) else
         if stopsAt M op && decide (R.getSlot pc = op) && obsOk obs op t T
         then .ok (.done, ⟨steps, forks, heads⟩) else
         let ag := opAgrees B R t T && obsOk obs op t T
@@ -366,9 +428,9 @@ def certStep (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (x 
 def prefixFuel (steps : Nat) : Nat := 64 * steps + 64
 
 /-- Replay the template prefix, checking the residual at every visited pc. -/
-def certPrefix (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (lim : PrefixLimits)
+def certPrefix (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet) (lim : PrefixLimits)
     (t : VmState) (T : Marks) : Bool :=
-  match JoinExplore.explore (prefixMachine B (certStep M obs B R S) (fun _ => ())) prefixPolicy
+  match JoinExplore.explore (prefixMachine B (certStep M obs B R C S) (fun _ => ())) prefixPolicy
       (prefixFuel lim.steps) ⟨t, T⟩ ⟨lim.steps, lim.forks, Heads.start B⟩ with
   | .ok _ => true
   | .error _ => false
@@ -377,86 +439,104 @@ def certPrefix (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (
     every path, up to a kept pc, a call that stops the program, or a state of `V`. `widen` moves to a
     template that covers more states. `V` holds the recorded loop heads; `PreHead` says for each that
     the residual follows the base from there too, so a run may pass through `V` any number of times. -/
-inductive Pre (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (V : PrefixState → Prop) :
+inductive Pre (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet) (V : PrefixState → Prop) :
     VmState → Marks → Prop where
   | leaf (t : VmState) (T : Marks) :
       inS S B.numSlots t.pc = true →
-      t.frames.all (fun f => inS S B.numSlots f.returnPc) = true → Pre M obs B R S V t T
+      t.frames.all (fun f => inS S B.numSlots f.returnPc) = true → Pre M obs B R C S V t T
   | step (t : VmState) (T : Marks) (t' : VmState) (T' : Marks) :
       t.pc < B.numSlots → opAgrees B R t T = true → obsOk obs (B.getSlot t.pc) t T = true →
-      cstepOp M B (B.getSlot t.pc) t T = some (t', T') → Pre M obs B R S V t' T' → Pre M obs B R S V t T
+      cstepOp M B (B.getSlot t.pc) t T = some (t', T') → Pre M obs B R C S V t' T' → Pre M obs B R C S V t T
   | stop (t : VmState) (T : Marks) :
       t.pc < B.numSlots → stopsAt M (B.getSlot t.pc) = true → R.getSlot t.pc = B.getSlot t.pc →
-      obsOk obs (B.getSlot t.pc) t T = true → Pre M obs B R S V t T
+      obsOk obs (B.getSlot t.pc) t T = true → Pre M obs B R C S V t T
+  | call (t : VmState) (T : Marks) (f : Nat) (y : PrefixState) (z : Option PrefixState) :
+      t.pc < B.numSlots → R.getSlot t.pc = B.getSlot t.pc → C.step t T = some (f, y, z) → inS S B.numSlots f = true →
+      Pre M obs B R C S V y.t y.T → (∀ x, z = some x → Pre M obs B R C S V x.t x.T) → Pre M obs B R C S V t T
+  | trap (t : VmState) (T : Marks) :
+      t.pc < B.numSlots → R.getSlot t.pc = B.getSlot t.pc → trapsAt (B.getSlot t.pc) t T = true → Pre M obs B R C S V t T
   | fork (t : VmState) (T : Marks) (off : Int16) :
       t.pc < B.numSlots → R.getSlot t.pc = B.getSlot t.pc →
       condOff (B.getSlot t.pc) = some off →
-      Pre M obs B R S V { t with pc := jumpTargetPc t.pc off } T →
-      Pre M obs B R S V { t with pc := t.pc + 1 } T → Pre M obs B R S V t T
+      Pre M obs B R C S V { t with pc := jumpTargetPc t.pc off } T →
+      Pre M obs B R C S V { t with pc := t.pc + 1 } T → Pre M obs B R C S V t T
   | widen (t : VmState) (T : Marks) (t' : VmState) (T' : Marks) :
-      (∀ s, PrefixRel T s t → PrefixRel T' s t') → Pre M obs B R S V t' T' → Pre M obs B R S V t T
+      (∀ s, PrefixRel T s t → PrefixRel T' s t') → Pre M obs B R C S V t' T' → Pre M obs B R C S V t T
   | back (t : VmState) (T : Marks) (v : PrefixState) :
-      V v → (∀ s, PrefixRel T s t → PrefixRel v.T s v.t) → Pre M obs B R S V t T
+      V v → (∀ s, PrefixRel T s t → PrefixRel v.T s v.t) → Pre M obs B R C S V t T
 
 /-- `Pre` at a template that ends, steps or forks. -/
-inductive PreHead (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (V : PrefixState → Prop) :
+inductive PreHead (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet) (V : PrefixState → Prop) :
     VmState → Marks → Prop where
   | leaf (t : VmState) (T : Marks) :
       inS S B.numSlots t.pc = true →
-      t.frames.all (fun f => inS S B.numSlots f.returnPc) = true → PreHead M obs B R S V t T
+      t.frames.all (fun f => inS S B.numSlots f.returnPc) = true → PreHead M obs B R C S V t T
   | step (t : VmState) (T : Marks) (t' : VmState) (T' : Marks) :
       t.pc < B.numSlots → opAgrees B R t T = true → obsOk obs (B.getSlot t.pc) t T = true →
-      cstepOp M B (B.getSlot t.pc) t T = some (t', T') → Pre M obs B R S V t' T' → PreHead M obs B R S V t T
+      cstepOp M B (B.getSlot t.pc) t T = some (t', T') → Pre M obs B R C S V t' T' → PreHead M obs B R C S V t T
   | stop (t : VmState) (T : Marks) :
       t.pc < B.numSlots → stopsAt M (B.getSlot t.pc) = true → R.getSlot t.pc = B.getSlot t.pc →
-      obsOk obs (B.getSlot t.pc) t T = true → PreHead M obs B R S V t T
+      obsOk obs (B.getSlot t.pc) t T = true → PreHead M obs B R C S V t T
+  | call (t : VmState) (T : Marks) (f : Nat) (y : PrefixState) (z : Option PrefixState) :
+      t.pc < B.numSlots → R.getSlot t.pc = B.getSlot t.pc → C.step t T = some (f, y, z) → inS S B.numSlots f = true →
+      Pre M obs B R C S V y.t y.T → (∀ x, z = some x → Pre M obs B R C S V x.t x.T) → PreHead M obs B R C S V t T
+  | trap (t : VmState) (T : Marks) :
+      t.pc < B.numSlots → R.getSlot t.pc = B.getSlot t.pc → trapsAt (B.getSlot t.pc) t T = true → PreHead M obs B R C S V t T
   | fork (t : VmState) (T : Marks) (off : Int16) :
       t.pc < B.numSlots → R.getSlot t.pc = B.getSlot t.pc →
       condOff (B.getSlot t.pc) = some off →
-      Pre M obs B R S V { t with pc := jumpTargetPc t.pc off } T →
-      Pre M obs B R S V { t with pc := t.pc + 1 } T → PreHead M obs B R S V t T
+      Pre M obs B R C S V { t with pc := jumpTargetPc t.pc off } T →
+      Pre M obs B R C S V { t with pc := t.pc + 1 } T → PreHead M obs B R C S V t T
 
 /-- A state covered by a template of a certified prefix is covered by one that ends, steps or
     forks. -/
-theorem Pre.head {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : BitSet} {V : PrefixState → Prop}
-    (hV : ∀ v, V v → PreHead M obs B R S V v.t v.T) {t : VmState} {T : Marks}
-    (h : Pre M obs B R S V t T) : ∀ {s : VmState}, PrefixRel T s t →
-    ∃ t' T', PreHead M obs B R S V t' T' ∧ PrefixRel T' s t' := by
+theorem Pre.head {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {C : CallTable M.stops B} {S : BitSet} {V : PrefixState → Prop}
+    (hV : ∀ v, V v → PreHead M obs B R C S V v.t v.T) {t : VmState} {T : Marks}
+    (h : Pre M obs B R C S V t T) : ∀ {s : VmState}, PrefixRel T s t →
+    ∃ t' T', PreHead M obs B R C S V t' T' ∧ PrefixRel T' s t' := by
   induction h with
   | leaf t T h1 h2 => exact fun hr => ⟨t, T, .leaf t T h1 h2, hr⟩
   | step t T t' T' h1 h2 h3 h4 h5 _ => exact fun hr => ⟨t, T, .step t T t' T' h1 h2 h3 h4 h5, hr⟩
   | stop t T h1 h2 h3 h4 => exact fun hr => ⟨t, T, .stop t T h1 h2 h3 h4, hr⟩
+  | call t T f y z h1 h2 h3 h4 h5 h6 _ _ => exact fun hr => ⟨t, T, .call t T f y z h1 h2 h3 h4 h5 h6, hr⟩
+  | trap t T h1 h2 h3 => exact fun hr => ⟨t, T, .trap t T h1 h2 h3, hr⟩
   | fork t T off h1 h2 h3 h4 h5 _ _ => exact fun hr => ⟨t, T, .fork t T off h1 h2 h3 h4 h5, hr⟩
   | widen t T t' T' hw _ ih => exact fun hr => ih (hw _ hr)
   | back t T v hv hw => exact fun hr => ⟨v.t, v.T, hV v hv, hw _ hr⟩
 
-theorem PreHead.pre {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : BitSet}
-    {V : PrefixState → Prop} {t : VmState} {T : Marks} (h : PreHead M obs B R S V t T) :
-    Pre M obs B R S V t T := by
+theorem PreHead.pre {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {C : CallTable M.stops B} {S : BitSet}
+    {V : PrefixState → Prop} {t : VmState} {T : Marks} (h : PreHead M obs B R C S V t T) :
+    Pre M obs B R C S V t T := by
   cases h with
   | leaf h1 h2 => exact .leaf t T h1 h2
   | step t' T' h1 h2 h3 h4 h5 => exact .step t T t' T' h1 h2 h3 h4 h5
   | stop h1 h2 h3 h4 => exact .stop t T h1 h2 h3 h4
+  | call f y z h1 h2 h3 h4 h5 h6 => exact .call t T f y z h1 h2 h3 h4 h5 h6
+  | trap h1 h2 h3 => exact .trap t T h1 h2 h3
   | fork off h1 h2 h3 h4 h5 => exact .fork t T off h1 h2 h3 h4 h5
 
-theorem Pre.mono {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : BitSet}
+theorem Pre.mono {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {C : CallTable M.stops B} {S : BitSet}
     {V W : PrefixState → Prop} (hVW : ∀ v, V v → W v) {t : VmState} {T : Marks}
-    (h : Pre M obs B R S V t T) : Pre M obs B R S W t T := by
+    (h : Pre M obs B R C S V t T) : Pre M obs B R C S W t T := by
   induction h with
   | leaf t T h1 h2 => exact .leaf t T h1 h2
   | step t T t' T' h1 h2 h3 h4 _ ih => exact .step t T t' T' h1 h2 h3 h4 ih
   | stop t T h1 h2 h3 h4 => exact .stop t T h1 h2 h3 h4
+  | call t T f y z h1 h2 h3 h4 _ _ ih ih2 => exact .call t T f y z h1 h2 h3 h4 ih ih2
+  | trap t T h1 h2 h3 => exact .trap t T h1 h2 h3
   | fork t T off h1 h2 h3 _ _ ih1 ih2 => exact .fork t T off h1 h2 h3 ih1 ih2
   | widen t T t' T' hw _ ih => exact .widen t T t' T' hw ih
   | back t T v hv hw => exact .back t T v (hVW v hv) hw
 
-theorem PreHead.mono {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : BitSet}
+theorem PreHead.mono {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {C : CallTable M.stops B} {S : BitSet}
     {V W : PrefixState → Prop} (hVW : ∀ v, V v → W v) {t : VmState} {T : Marks}
-    (h : PreHead M obs B R S V t T) : PreHead M obs B R S W t T := by
+    (h : PreHead M obs B R C S V t T) : PreHead M obs B R C S W t T := by
   cases h with
   | leaf h1 h2 => exact .leaf t T h1 h2
   | step t' T' h1 h2 h3 h4 h5 => exact .step t T t' T' h1 h2 h3 h4 (h5.mono hVW)
   | stop h1 h2 h3 h4 => exact .stop t T h1 h2 h3 h4
+  | call f y z h1 h2 h3 h4 h5 h6 => exact .call t T f y z h1 h2 h3 h4 (h5.mono hVW) fun x hx => (h6 x hx).mono hVW
+  | trap h1 h2 h3 => exact .trap t T h1 h2 h3
   | fork off h1 h2 h3 h4 h5 => exact .fork t T off h1 h2 h3 (h4.mono hVW) (h5.mono hVW)
 
 /-- The recorded states of `b`. -/
@@ -464,16 +544,16 @@ def PrefixBudget.recorded (b : PrefixBudget) : PrefixState → Prop := fun v => 
 
 /-- `r` was reached from `a`: it keeps the states `a` recorded, and from every other state it recorded
     the residual follows the base. -/
-def Grown (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (a r : PrefixBudget) : Prop :=
+def Grown (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet) (a r : PrefixBudget) : Prop :=
   (∀ v, a.recorded v → r.recorded v) ∧
-  ∀ v, r.recorded v → a.recorded v ∨ PreHead M obs B R S r.recorded v.t v.T
+  ∀ v, r.recorded v → a.recorded v ∨ PreHead M obs B R C S r.recorded v.t v.T
 
-theorem Grown.refl (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (a : PrefixBudget) :
-    Grown M obs B R S a a := ⟨fun _ h => h, fun _ h => Or.inl h⟩
+theorem Grown.refl (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet) (a : PrefixBudget) :
+    Grown M obs B R C S a a := ⟨fun _ h => h, fun _ h => Or.inl h⟩
 
-theorem Grown.trans {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : BitSet}
-    {a b c : PrefixBudget} (h1 : Grown M obs B R S a b) (h2 : Grown M obs B R S b c) :
-    Grown M obs B R S a c := by
+theorem Grown.trans {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {C : CallTable M.stops B} {S : BitSet}
+    {a b c : PrefixBudget} (h1 : Grown M obs B R C S a b) (h2 : Grown M obs B R C S b c) :
+    Grown M obs B R C S a c := by
   refine ⟨fun v h => h2.1 v (h1.1 v h), fun v h => ?_⟩
   rcases h2.2 v h with h | h
   · rcases h1.2 v h with h | h
@@ -482,11 +562,11 @@ theorem Grown.trans {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : BitS
   · exact Or.inr h
 
 /-- One step of the certificate, seen from its result `r`. -/
-theorem certStep_pre (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (x : PrefixState)
-    (b b' : PrefixBudget) (o : JoinExplore.Out PrefixState) (h : certStep M obs B R S x b = .ok (o, b'))
-    (r : PrefixBudget) (hr : Grown M obs B R S b' r)
-    (hs : ∀ y ∈ o.succs, Pre M obs B R S r.recorded y.t y.T) :
-    Grown M obs B R S b r ∧ Pre M obs B R S r.recorded x.t x.T := by
+theorem certStep_pre (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet) (x : PrefixState)
+    (b b' : PrefixBudget) (o : JoinExplore.Out PrefixState) (h : certStep M obs B R C S x b = .ok (o, b'))
+    (r : PrefixBudget) (hr : Grown M obs B R C S b' r)
+    (hs : ∀ y ∈ o.succs, Pre M obs B R C S r.recorded y.t y.T) :
+    Grown M obs B R C S b r ∧ Pre M obs B R C S r.recorded x.t x.T := by
   obtain ⟨steps, forks, heads⟩ := b
   obtain ⟨hnone, hsome⟩ := heads.arrive_spec x
   simp only [certStep] at h
@@ -498,8 +578,8 @@ theorem certStep_pre (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : Bit
   rename_i t T heads' ha
   obtain ⟨hw, hrec⟩ := hsome _ _ ha
   -- It is enough to follow the base from the state the step starts in.
-  have key : b'.heads.states = heads'.states → PreHead M obs B R S r.recorded t T →
-      Grown M obs B R S ⟨steps, forks, heads⟩ r ∧ Pre M obs B R S r.recorded x.t x.T := by
+  have key : b'.heads.states = heads'.states → PreHead M obs B R C S r.recorded t T →
+      Grown M obs B R C S ⟨steps, forks, heads⟩ r ∧ Pre M obs B R C S r.recorded x.t x.T := by
     intro hst hp
     refine ⟨?_, .widen _ _ _ _ hw hp.pre⟩
     rcases hrec with ⟨_, h2⟩ | h2
@@ -519,7 +599,7 @@ theorem certStep_pre (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : Bit
   have hleaf : (if inS S B.numSlots t.pc && t.frames.all (fun f => inS S B.numSlots f.returnPc)
         then (.ok (.done, ⟨steps, forks, heads'⟩) : Except Unit (JoinExplore.Out PrefixState × PrefixBudget))
         else .error ()) = .ok (o, b') →
-      Grown M obs B R S ⟨steps, forks, heads⟩ r ∧ Pre M obs B R S r.recorded x.t x.T := by
+      Grown M obs B R C S ⟨steps, forks, heads⟩ r ∧ Pre M obs B R C S r.recorded x.t x.T := by
     intro h
     split at h
     · rename_i hc
@@ -543,6 +623,21 @@ theorem certStep_pre (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : Bit
             (hs _ (List.mem_cons_of_mem _ List.mem_cons_self)))
       · cases h
   · split at h
+    · rename_i hcall
+      split at h
+      · rename_i hk
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hk
+        injection h with h; injection h with h1 h2; subst h1
+        refine key (by rw [← h2]; exact heads'.behind_states _ _) (.call t T _ _ _ hg.1 hk.2 hcall hk.1 (hs _ ?_) fun x hx => hs _ ?_)
+        · split <;> exact List.mem_cons_self
+        · subst hx; exact List.mem_cons_of_mem _ List.mem_cons_self
+      · cases h
+    split at h
+    · rename_i htr
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at htr
+      injection h with h; injection h with _ h2
+      exact key (by rw [← h2]) (.trap t T hg.1 htr.2 htr.1)
+    split at h
     · rename_i hst
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hst
       injection h with h; injection h with _ h2
@@ -558,18 +653,18 @@ theorem certStep_pre (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : Bit
           (.step t T t' T' hg.1 hag.1 hag.2 hstep (hs _ List.mem_cons_self))
       · cases h
 
-theorem certPrefix_pre (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (lim : PrefixLimits)
-    (t : VmState) (T : Marks) (h : certPrefix M obs B R S lim t T = true) :
-    ∃ V, Pre M obs B R S V t T ∧ ∀ v, V v → PreHead M obs B R S V v.t v.T := by
+theorem certPrefix_pre (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet) (lim : PrefixLimits)
+    (t : VmState) (T : Marks) (h : certPrefix M obs B R C S lim t T = true) :
+    ∃ V, Pre M obs B R C S V t T ∧ ∀ v, V v → PreHead M obs B R C S V v.t v.T := by
   unfold certPrefix at h
   split at h
   rotate_left
   · cases h
   rename_i r hr
-  obtain ⟨g1, g2⟩ := JoinExplore.explore_good' _ prefixPolicy (Grown M obs B R S)
-    (fun r (x : PrefixState) => Pre M obs B R S r.recorded x.t x.T) (Grown.refl M obs B R S)
-    (fun _ _ _ h1 h2 => h1.trans h2) (fun a => Grown.refl M obs B R S a)
-    (fun x a o a' hs r hr hg => certStep_pre M obs B R S x a a' o hs r hr hg) (by
+  obtain ⟨g1, g2⟩ := JoinExplore.explore_good' _ prefixPolicy (Grown M obs B R C S)
+    (fun r (x : PrefixState) => Pre M obs B R C S r.recorded x.t x.T) (Grown.refl M obs B R C S)
+    (fun _ _ _ h1 h2 => h1.trans h2) (fun a => Grown.refl M obs B R C S a)
+    (fun x a o a' hs r hr hg => certStep_pre M obs B R C S x a a' o hs r hr hg) (by
       intro x y z hj r hz
       simp only [prefixMachine, Option.map_eq_some_iff] at hj
       obtain ⟨⟨t', T'⟩, hj, rfl⟩ := hj
@@ -791,23 +886,26 @@ def KeptCallsLand (B : PackedIrProg) (S : BitSet) (sys : SyscallHandler) (init :
         B.isLeader (callxTarget B (vm.getReg r)) = true ∧ callxTarget B (vm.getReg r) ≠ B.entryPc
 
 /-- What holds of every state of the run: it is `n` steps from `init`, it stays in the packed
-    slots, and it is either still following the template prefix or inside the kept set. -/
-structure Inv (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet) (V : PrefixState → Prop)
+    slots, and it is still following the template prefix, or inside the kept set, or inside a call that the
+    certificate takes in one step. -/
+structure Inv (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet) (V : PrefixState → Prop)
     (sys : SyscallHandler) (init s : PackedIrState) : Prop where
   wf    : RegsWf s.vm
   warm  : s.coldMidBlock = false
   trace : ∃ n, ∀ m, packedSemantics.runState B sys (n + m) init = packedSemantics.runState B sys m s
   phase :
-    (∃ t T, Pre M obs B R S V t T ∧ PrefixRel T s.vm t) ∨
-    (inS S B.numSlots s.vm.pc = true ∧ FramesIn S B.numSlots s.vm.frames)
+    (∃ t T, Pre M obs B R C S V t T ∧ PrefixRel T s.vm t) ∨
+    (inS S B.numSlots s.vm.pc = true ∧ FramesIn S B.numSlots s.vm.frames) ∨
+    -- inside a call that the certificate takes in one step
+    (∃ t T, Pre M obs B R C S V t T ∧ Through B sys S (Tracks t T) s)
 
 theorem runState_succ_cont (B : PackedIrProg) (sys : SyscallHandler) (m : Nat)
     (s s' : PackedIrState) (h : stepPackedIr B sys s = .cont s') :
     packedSemantics.runState B sys (m + 1) s = packedSemantics.runState B sys m s' := by
   simp only [PackedSemantics.runState, packedSemantics, h]
 
-theorem Inv.trace_next {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : BitSet}
-    {V : PrefixState → Prop} {sys : SyscallHandler} {init s : PackedIrState} (h : Inv M obs B R S V sys init s)
+theorem Inv.trace_next {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {C : CallTable M.stops B} {S : BitSet}
+    {V : PrefixState → Prop} {sys : SyscallHandler} {init s : PackedIrState} (h : Inv M obs B R C S V sys init s)
     (s' : PackedIrState) (hs : stepPackedIr B sys s = .cont s') :
     ∃ n, ∀ m, packedSemantics.runState B sys (n + m) init =
       packedSemantics.runState B sys m s' := by
@@ -816,8 +914,8 @@ theorem Inv.trace_next {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : B
   rw [show n + 1 + m = n + (m + 1) by omega, hn (m + 1), runState_succ_cont B sys m s s' hs]
 
 /-- The run stands at `s` when its fuel ends there. -/
-theorem Inv.stands {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : BitSet}
-    {V : PrefixState → Prop} {sys : SyscallHandler} {init s : PackedIrState} (h : Inv M obs B R S V sys init s) :
+theorem Inv.stands {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {C : CallTable M.stops B} {S : BitSet}
+    {V : PrefixState → Prop} {sys : SyscallHandler} {init s : PackedIrState} (h : Inv M obs B R C S V sys init s) :
     ∃ n, packedSemantics.runState B sys n init = .halt .outOfCompute s.vm := by
   obtain ⟨n, hn⟩ := h.trace
   refine ⟨n, (hn 0).trans ?_⟩
@@ -857,12 +955,12 @@ theorem step_warm (B : PackedIrProg) (sys : SyscallHandler) (s : PackedIrState)
 
 /-- **One lockstep step.** From a state satisfying the invariant, the residual and the base
     take the same step, and a continuing step re-establishes the invariant. -/
-theorem certified_step (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet)
-    (V : PrefixState → Prop) (hV : ∀ v, V v → PreHead M obs B R S V v.t v.T)
+theorem certified_step (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet)
+    (V : PrefixState → Prop) (hV : ∀ v, V v → PreHead M obs B R C S V v.t v.T)
     (hc : Certified M.stops B R S) (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys)
     (init : PackedIrState) (hland : KeptCallsLand B S sys init) (s : PackedIrState)
-    (hinv : Inv M obs B R S V sys init s) :
-    StepOutcomeRel (fun s2 s1 => s2 = s1 ∧ Inv M obs B R S V sys init s1)
+    (hinv : Inv M obs B R C S V sys init s) :
+    StepOutcomeRel (fun s2 s1 => s2 = s1 ∧ Inv M obs B R C S V sys init s1)
       (stepPackedIr R sys s) (stepPackedIr B sys s) := by
   by_cases hcu : s.vm.cu ≤ 0
   · simp only [stepPackedIr, hcu, ↓reduceIte]; exact ⟨rfl, rfl⟩
@@ -873,7 +971,7 @@ theorem certified_step (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : B
   have hR := step_warm R sys s hcu (by rw [hc.hdr.numSlots_eq]; exact hlt) hinv.warm
   have hB := step_warm B sys s hcu hlt hinv.warm
   have hkept : inS S B.numSlots s.vm.pc = true → FramesIn S B.numSlots s.vm.frames →
-      StepOutcomeRel (fun s2 s1 => s2 = s1 ∧ Inv M obs B R S V sys init s1)
+      StepOutcomeRel (fun s2 s1 => s2 = s1 ∧ Inv M obs B R C S V sys init s1)
         (stepPackedIr R sys s) (stepPackedIr B sys s) := by
     intro hin hfr
     have htest := inS_test hin hlt
@@ -907,15 +1005,46 @@ theorem certified_step (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : B
             rw [hpc']; exact hlands r rfl hlo (by rw [hpc'] at hhi; exact hhi)
           have hS := hcalls r rfl s'.vm.pc hhi hlead hne
           exact { wf := hwf', warm := by rw [hflag, hlead]; rfl, trace := htr,
-                  phase := Or.inr ⟨by simp only [inS, hS, Bool.or_true], hfr'⟩ }
-        · exact { wf := hwf', warm := hw, trace := htr, phase := Or.inr ⟨hin', hfr'⟩ }
+                  phase := Or.inr (Or.inl ⟨by simp only [inS, hS, Bool.or_true], hfr'⟩) }
+        · exact { wf := hwf', warm := hw, trace := htr, phase := Or.inr (Or.inl ⟨hin', hfr'⟩) }
       | contSpan ex s' sv =>
         exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).1 ex s' sv)
       | haltSpan ex c vm sv =>
         exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).2 ex c vm sv)
-  rcases hinv.phase with ⟨t0, T0, hpre0, hrel0⟩ | ⟨hin, hfr⟩
+  -- a slot whose step cannot end in a span
+  have hview : ∀ s', stepPackedIr B sys s = .cont s' → stepOpView B sys (B.getSlot s.vm.pc) { s with coldMidBlock := false } false = .cont s' := fun s' h => hB ▸ h
+  -- inside a call that is taken in one step
+  have hthrough : ∀ t1 T1, Pre M obs B R C S V t1 T1 → S.test s.vm.pc = true → (∀ s', stepPackedIr B sys s = .cont s' → Through B sys S (Tracks t1 T1) s') →
+      StepOutcomeRel (fun s2 s1 => s2 = s1 ∧ Inv M obs B R C S V sys init s1) (stepPackedIr R sys s) (stepPackedIr B sys s) := by
+    intro t1 T1 hpre1 htest hnext
+    have hsame := hc.same s.vm.pc hlt htest
+    rcases hc.canon s.vm.pc hlt with he | ⟨i, _, hi⟩
+    · rw [hR, hB, hsame, he]
+      simp only [stepOpView]
+      exact ⟨rfl, rfl⟩
+    · have hcong : stepOpView R sys (.ofInsn i) { s with coldMidBlock := false } false = stepOpView B sys (.ofInsn i) { s with coldMidBlock := false } false :=
+        stepOpView_congr_prog R B sys _ _ false hc.hdr hc.emp (fun hm => absurd hm (ofInsn_not_macro i))
+      rw [hi] at hB
+      rw [hR, hsame, hi, hcong, ← hB]
+      cases ho : stepPackedIr B sys s with
+      | halt c vm => exact ⟨rfl, rfl⟩
+      | cont s' =>
+        have hth := hnext s' ho
+        have hw : s'.coldMidBlock = false := by cases hth with | here _ h => exact h.2 | step _ h _ _ => exact h
+        exact ⟨rfl, { wf := (stepOpView_preserves_regsWf B sys hsys _ (st := { s with coldMidBlock := false }) false hinv.wf).1 (hB ▸ ho), warm := hw,
+                      trace := hinv.trace_next s' ho, phase := Or.inr (Or.inr ⟨t1, T1, hpre1, hth⟩) }⟩
+      | contSpan ex s' sv => exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).1 ex s' sv)
+      | haltSpan ex c vm sv => exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).2 ex c vm sv)
+  have hphase : (∃ t T, Pre M obs B R C S V t T ∧ PrefixRel T s.vm t) ∨ StepOutcomeRel (fun s2 s1 => s2 = s1 ∧ Inv M obs B R C S V sys init s1) (stepPackedIr R sys s) (stepPackedIr B sys s) := by
+    rcases hinv.phase with h | ⟨hin, hfr⟩ | ⟨t1, T1, hpre1, hth⟩
+    · exact .inl h
+    · exact .inr (hkept hin hfr)
+    · cases hth with
+      | here _ h => exact .inl ⟨t1, T1, hpre1, h.1⟩
+      | step _ _ h2 h3 => exact .inr (hthrough t1 T1 hpre1 h2 h3)
+  rcases hphase with ⟨t0, T0, hpre0, hrel0⟩ | hdone
   rotate_left
-  · exact hkept hin hfr
+  · exact hdone
   obtain ⟨t, T, hpre, hrel⟩ := hpre0.head hV hrel0
   cases hpre with
   | leaf hin hall =>
@@ -957,6 +1086,38 @@ theorem certified_step (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : B
       | cont s' => exact absurd hcall (hM.halt h _ s' hst)
       | halt c vm' => exact ⟨rfl, rfl⟩
     | _ => rw [hop] at hst; cases hst
+  | trap hlt' hsame htr =>
+    have hsl : R.getSlot s.vm.pc = B.getSlot s.vm.pc := by rw [hrel.pc]; exact hsame
+    have hcong : stepOpView R sys (B.getSlot s.vm.pc) { s with coldMidBlock := false } false = stepOpView B sys (B.getSlot s.vm.pc) { s with coldMidBlock := false } false :=
+      stepOpView_congr_prog R B sys _ _ false hc.hdr hc.emp (fun hm => by obtain ⟨_, _, _, _, _, _, _, _, _, _, hm⟩ := hm; rw [← hrel.pc] at htr; rw [hm] at htr; cases htr)
+    rw [← hrel.pc] at htr
+    obtain ⟨c, vm, hh⟩ := trapsAt_halts (B := B) (sys := sys) (s := { s with coldMidBlock := false }) htr hrel
+    rw [hR, hsl, hcong, hh, hB, hh]; exact ⟨rfl, rfl⟩
+  | call f y z hlt' hsame hcall hf hcert hcert2 =>
+    have hsl : R.getSlot s.vm.pc = B.getSlot s.vm.pc := by rw [hrel.pc]; exact hsame
+    obtain ⟨g, hg⟩ := C.call hcall
+    rw [← hrel.pc] at hg
+    have hcong : stepOpView R sys (B.getSlot s.vm.pc) { s with coldMidBlock := false } false = stepOpView B sys (B.getSlot s.vm.pc) { s with coldMidBlock := false } false :=
+      stepOpView_congr_prog R B sys _ _ false hc.hdr hc.emp (fun hm => by rw [hg] at hm; obtain ⟨_, _, _, _, _, _, _, _, _, _, hm⟩ := hm; cases hm)
+    rw [hR, hsl, hcong, ← hB]
+    cases ho : stepPackedIr B sys s with
+    | halt c vm => exact ⟨rfl, rfl⟩
+    | cont s' =>
+      have hv := hview s' ho
+      have hth := C.sound hc.closed hcall hf sys { s with coldMidBlock := false } ⟨hrel, rfl⟩ s' (by rw [← hrel.pc]; exact hv)
+      have hwf := (stepOpView_preserves_regsWf B sys hsys _ (st := { s with coldMidBlock := false }) false hinv.wf).1 hv
+      rcases hth with hth | ⟨x, hx, hth⟩
+      · have hw : s'.coldMidBlock = false := by cases hth with | here _ h => exact h.2 | step _ h _ _ => exact h
+        exact ⟨rfl, { wf := hwf, warm := hw, trace := hinv.trace_next s' ho, phase := Or.inr (Or.inr ⟨y.t, y.T, hcert, hth⟩) }⟩
+      · exact ⟨rfl, { wf := hwf, warm := hth.2, trace := hinv.trace_next s' ho, phase := Or.inl ⟨x.t, x.T, hcert2 x hx, hth.1⟩ }⟩
+    | contSpan ex s' sv =>
+      rcases hc.canon s.vm.pc hlt with he | ⟨i, _, hi⟩
+      · rw [he] at hg; cases hg
+      · rw [hi] at hB; exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).1 ex s' sv)
+    | haltSpan ex c vm sv =>
+      rcases hc.canon s.vm.pc hlt with he | ⟨i, _, hi⟩
+      · rw [he] at hg; cases hg
+      · rw [hi] at hB; exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).2 ex c vm sv)
   | step t' T' hlt' hag _ hstep hcert =>
     have hrel0 : PrefixRel T ({ s with coldMidBlock := false } : PackedIrState).vm t := hrel
     have hsound := cstepOp_sound M B sys hM (B.getSlot t.pc) { s with coldMidBlock := false }
@@ -988,9 +1149,9 @@ theorem certified_step (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : B
       · rw [hi] at hB
         exact absurd (hB ▸ ho) ((stepOpView_ofInsn_noSpan B sys i _ false).2 ex c vm sv)
 
-theorem Inv.init {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : BitSet}
-    {V : PrefixState → Prop} {sys : SyscallHandler} {t : VmState} {T : Marks} (hcert : Pre M obs B R S V t T) {st : VmState}
-    (hrel : PrefixRel T st t) : Inv M obs B R S V sys { vm := st } { vm := st } where
+theorem Inv.init {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {C : CallTable M.stops B} {S : BitSet}
+    {V : PrefixState → Prop} {sys : SyscallHandler} {t : VmState} {T : Marks} (hcert : Pre M obs B R C S V t T) {st : VmState}
+    (hrel : PrefixRel T st t) : Inv M obs B R C S V sys { vm := st } { vm := st } where
   wf := by
     show 11 ≤ st.regs.size
     rw [hrel.regs.size]; exact hrel.regs.wf
@@ -1001,17 +1162,17 @@ theorem Inv.init {M : SysModel} {obs : SysObs} {B R : PackedIrProg} {S : BitSet}
 /-- **Certified residuals are exchangeable.** For every state related to the template, the
     residual and the base agree at every fuel, provided indirect calls made in the kept set enter
     landing points. -/
-theorem certified_sim (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet)
-    (V : PrefixState → Prop) (hV : ∀ v, V v → PreHead M obs B R S V v.t v.T)
+theorem certified_sim (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet)
+    (V : PrefixState → Prop) (hV : ∀ v, V v → PreHead M obs B R C S V v.t v.T)
     (hc : Certified M.stops B R S) (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys)
-    (t : VmState) (T : Marks) (hcert : Pre M obs B R S V t T) (st : VmState) (hrel : PrefixRel T st t)
+    (t : VmState) (T : Marks) (hcert : Pre M obs B R C S V t T) (st : VmState) (hrel : PrefixRel T st t)
     (hland : KeptCallsLand B S sys { vm := st }) (fuel : Nat) :
     OutcomeObsEq (packedSemantics.runFuel R sys fuel st) (packedSemantics.runFuel B sys fuel st) := by
-  refine runFuel_obsEq_of_stepRel (fun s2 s1 => s2 = s1 ∧ Inv M obs B R S V sys { vm := st } s1)
+  refine runFuel_obsEq_of_stepRel (fun s2 s1 => s2 = s1 ∧ Inv M obs B R C S V sys { vm := st } s1)
     (fun _ _ h => by rw [h.1]) ?_ fuel st ⟨rfl, Inv.init hcert hrel⟩
   intro s2 s1 ⟨heq, hinv⟩
   subst heq
-  exact certified_step M obs B R S V hV hc sys hM hsys _ hland s2 hinv
+  exact certified_step M obs B R C S V hV hc sys hM hsys _ hland s2 hinv
 
 /-- Without a kept indirect call there is nothing to assume. -/
 theorem keptCallsLand_of_none {B : PackedIrProg} {S : BitSet}
@@ -1081,24 +1242,24 @@ theorem stepOpView_handler (B : PackedIrProg) (sys sys' : SyscallHandler) (op : 
     covers and every kept syscall slot satisfies it. Then replacing the handler by any handler that
     agrees on allowed calls leaves the outcome of every matching run of the base unchanged.
     Nothing else is assumed about the replacement. -/
-theorem certified_confined (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S : BitSet)
-    (V : PrefixState → Prop) (hV : ∀ v, V v → PreHead M obs B R S V v.t v.T)
+theorem certified_confined (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (C : CallTable M.stops B) (S : BitSet)
+    (V : PrefixState → Prop) (hV : ∀ v, V v → PreHead M obs B R C S V v.t v.T)
     (hc : Certified M.stops B R S) (sys sys' : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys)
     (A : UInt32 → VmState → Prop)
     (hobs : ∀ h s t T, PrefixRel T s t → obs h t T = true → A h s)
     (hkeptA : ∀ pc, pc < B.numSlots → S.test pc = true → ∀ h, B.getSlot pc = .callSyscall h →
       ∀ s, A h s)
     (hsame : ∀ h s, A h s → sys' h s = sys h s)
-    (t : VmState) (T : Marks) (hcert : Pre M obs B R S V t T) (st : VmState) (hrel : PrefixRel T st t)
+    (t : VmState) (T : Marks) (hcert : Pre M obs B R C S V t T) (st : VmState) (hrel : PrefixRel T st t)
     (hland : KeptCallsLand B S sys { vm := st }) (fuel : Nat) :
     OutcomeObsEq (packedSemantics.runFuel B sys' fuel st) (packedSemantics.runFuel B sys fuel st) := by
-  refine runState_obsEq_of_stepRel2 (fun s2 s1 => s2 = s1 ∧ Inv M obs B R S V sys { vm := st } s1)
+  refine runState_obsEq_of_stepRel2 (fun s2 s1 => s2 = s1 ∧ Inv M obs B R C S V sys { vm := st } s1)
     (fun _ _ h => by rw [h.1]) ?_ fuel { vm := st } { vm := st } ⟨rfl, Inv.init hcert hrel⟩
   intro s2 s ⟨heq, hinv⟩
   subst heq
-  have hself : StepOutcomeRel (fun s2 s1 => s2 = s1 ∧ Inv M obs B R S V sys { vm := st } s1)
+  have hself : StepOutcomeRel (fun s2 s1 => s2 = s1 ∧ Inv M obs B R C S V sys { vm := st } s1)
       (stepPackedIr B sys s2) (stepPackedIr B sys s2) := by
-    have h1 := certified_step M obs B R S V hV hc sys hM hsys _ hland s2 hinv
+    have h1 := certified_step M obs B R C S V hV hc sys hM hsys _ hland s2 hinv
     cases hr : stepPackedIr R sys s2 <;> cases hb : stepPackedIr B sys s2 <;> rw [hr, hb] at h1
     case cont.cont => exact ⟨rfl, h1.2⟩
     case halt.halt => exact ⟨rfl, rfl⟩
@@ -1113,7 +1274,14 @@ theorem certified_confined (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S
   have heq : stepPackedIr B sys' s2 = stepPackedIr B sys s2 := by
     rw [step_warm B sys' s2 hcu hlt hinv.warm, step_warm B sys s2 hcu hlt hinv.warm]
     refine stepOpView_handler B sys sys' _ _ (fun hash hop => hsame _ _ ?_)
-    rcases hinv.phase with ⟨t0, T0, hpre0, hrel0⟩ | ⟨hin, _⟩
+    have hphase : (∃ t T, Pre M obs B R C S V t T ∧ PrefixRel T s2.vm t) ∨ inS S B.numSlots s2.vm.pc = true := by
+      rcases hinv.phase with h | ⟨hin, _⟩ | ⟨t1, T1, hpre1, hth⟩
+      · exact .inl h
+      · exact .inr hin
+      · cases hth with
+        | here _ h => exact .inl ⟨t1, T1, hpre1, h.1⟩
+        | step _ _ h2 _ => exact .inr (by simp only [inS, h2, Bool.or_true])
+    rcases hphase with ⟨t0, T0, hpre0, hrel0⟩ | hin
     · obtain ⟨t, T, hpre, hrel⟩ := hpre0.head hV hrel0
       cases hpre with
       | leaf hin _ =>
@@ -1125,6 +1293,11 @@ theorem certified_confined (M : SysModel) (obs : SysObs) (B R : PackedIrProg) (S
         rw [← hrel.pc, hop] at hob
         simp only [obsOk] at hob
         exact hobs hash _ _ T (hrel.jump (s2.vm.cu - 1) _ _ (congrArg (· + 1) hrel.pc)) hob
+      | trap _ _ htr =>
+        rw [← hrel.pc, hop] at htr; cases htr
+      | call f y z _ _ hcall _ _ _ =>
+        obtain ⟨g, hg⟩ := C.call hcall
+        rw [← hrel.pc, hop] at hg; cases hg
       | step t' T' _ _ hob _ _ =>
         rw [← hrel.pc, hop] at hob
         simp only [obsOk] at hob

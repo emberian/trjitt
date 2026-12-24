@@ -209,6 +209,12 @@ def advance (g : FlowGraph) (tb : Tables) (p : Pos) (pc d pc' d' : Nat) : Tables
 /-- The position of an arm of a fork. -/
 def advanceArm (tb : Tables) (p : Pos) (pc' : Nat) : Pos := { p with here := p.here.move tb pc' }
 
+/-- The position of the second state of a step from `pc` at depth `d`: an arm of a fork, or inside a function that the step calls. -/
+def advanceOther (g : FlowGraph) (tb : Tables) (p : Pos) (pc d pc' d' : Nat) : Tables × Pos :=
+  if d' = d then (tb, advanceArm tb p pc') else
+  let (tb, p, _) := advance g tb p pc d pc' d'
+  (tb, p)
+
 /-! ## 3. The worklist -/
 
 /-- Successors of one step. -/
@@ -346,8 +352,8 @@ def run {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) :
           let (tb, work) := placeAll M tb (⟨z, pos, []⟩ :: work)
           run M pol fuel tb y pos true work a
       else
+        let (tb, pz) := advanceOther M.graph tb pos pc d (M.pc z) (M.depth z)
         let py := advanceArm tb pos (M.pc y)
-        let pz := advanceArm tb pos (M.pc z)
         run M pol fuel tb y py true (insert ⟨z, pz, pz.key tb⟩ work) a
 
 /-- Explore from a single state. -/

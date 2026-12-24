@@ -205,6 +205,35 @@ untrusted input and is checked by output parity.
 Every unchanged slot costs what it cost; nothing is re-attributed, so compute-unit accounting
 and every out-of-compute boundary are identical by construction of the lockstep proof.
 
+### 128-bit helpers in one step
+
+The compiler's 128-bit division branches on every quotient bit of per-call data. The certifier of `Trjitt/Decompile/Udiv128Cert.lean` knows
+what such a function does, and for a multiplication or a shift too. At a call of one the explorer and the certificate go on behind the call in one step
+(`SlotSpecCall.sumUp`): the results are computed, or marked where an argument is, and the function's own stack frames and `r0` to `r5` are marked. The function stays in the kept set
+and runs as before.
+
+* `packed` makes the packed program a machine of that certifier (`Udiv128.World`): what is certified then says that the program goes through kept slots to its return.
+  `Pre.call` is the case of the certificate, `Through` the part of the run inside the function.
+* The certificate of a division says nothing of a divisor of zero. Where the divisor is marked, the function is followed as well, for a divisor that is known to be zero. That way is
+  short: it ends in a division by zero (`Pre.trap`), or comes back to a state that the one behind the call covers.
+* Certificates are made when a call is met, once for `specialize`: about 0.15 s for a division, 0.2 ms for the others.
+
+Recorded swaps, 200,000 steps and 8,192 forks at most, explored and certified. The work is instructions retired on an M-series Mac, the certificates of the functions included, against
+following the functions:
+
+| Envelope | Steps | Forks | Work |
+|---|---:|---:|---:|
+| Pump `6EF8rr-03` | 78,363 -> 64,831 | 812 -> 146 | 0.68 |
+| Raydium CPMM `CPMMoo-02`, `-01` | 106,507 -> 75,935, 75,904 -> 61,838 | 1,681 -> 628, 863 -> 422 | 0.78, 0.93 |
+| Meteora DLMM `LBUZKh-03` | 64,864 -> 52,074 | 423 -> 145 | 0.88 |
+| Pump AMM `pAMMBa-24`, `-12` | 59,952 -> 49,981, 99,381 -> 94,232 | 283 -> 42, 349 -> 76 | 0.99, 1.03 |
+| Pump `6EF8rr-04`, `-06` | all | 1,562 -> 789, 3,188 -> 1,000 | 0.82, 0.92 |
+| Meteora DAMM v2 `cpamdp-07` | 133,089 -> 138,817 | all | 1.03 |
+| Whirlpool `whirLb-10`, DLMM `LBUZKh-04`, Raydium CLMM `CAMMCz-04` | all | 7,236 -> 6,766, 4,448 -> 5,543, 7,386 -> 7,212 | 1.17, 1.19, 1.33 |
+
+Over the twelve the work is the same (872 and 876 billion instructions), and what is pruned hardly changes: at most 1.4% fewer slots are kept, none in ten of them. Who wins is who fits into the limits. Where the
+steps run out ("all"), they are spent farther into the program, where a step costs more, and nothing is gained for it: a host that sees this should give such envelopes fewer steps.
+
 ## What a host asserts about its system calls
 
 `hostModel_sound` proves the model sound for every handler that meets this contract:
@@ -493,8 +522,8 @@ experiment, not a transpiler option.
    destination or length is unknown (`717cc4a3` in the driver's output) end paths for the same reason.
 2. **The step budget.** With 200,000 steps many of the larger swaps still have paths that end only
    because the budget is used up.
-3. **Software 128-bit division.** The compiler's division routine branches on every quotient bit of
-   per-call data. Its loops are closed by widening, but they take a large share of the steps.
+3. **Calls taken in one step are few.** The compiler's 128-bit helpers are ([below](#128-bit-helpers-in-one-step)); any
+   other function is followed again at every call.
 4. **Specialization takes seconds on swaps**, 0.3 to 24 s per envelope here, and two envelopes did not
    finish in 80 s. That fits a residual reused across slots through `recertify`, which replays the whole
    prefix, better than one built per slot. The cost of `recertify` on swaps has not been measured.
@@ -547,7 +576,9 @@ The conformance test does the same in generated code and sweeps the compute budg
 | `Trjitt/Sha256Congr.lean` | SHA-256 depends on the bytes it is given only; digests have 32 bytes |
 | `Trjitt/Ir/JoinExplore.lean` | ordered worklist with merges, `run_good'`, `explore_good'` |
 | `Trjitt/Ir/SlotSpecJoin.lean` | `joinState`, `joinState_sound` |
-| `Trjitt/Ir/SlotSpecCert.lean` | `Certified`, `Heads`, `covers`, `certPrefix`, `Pre`, `certified_sim`, `certified_confined` |
+| `Trjitt/Ir/SlotSpecCert.lean` | `Certified`, `CallTable`, `Heads`, `covers`, `certPrefix`, `Pre`, `certified_sim`, `certified_confined` |
+| `Trjitt/Ir/SlotSpecWorld.lean` | `packed`: packed programs as a machine of the certifier of 128-bit helpers |
+| `Trjitt/Ir/SlotSpecCall.lean` | `sumUp`, `sumUp_sound`, `Finder`, `callTable`: those helpers in one step |
 | `Trjitt/Ir/SlotSpecFacts.lean` | `SysUse`: system calls and callees of an envelope |
 | `Trjitt/Ir/SlotSpecResume.lean` | `cleanRun`, `resumeState`, `snapshotResume_sound` |
 | `Trjitt/Ir/SlotSpecCopy.lean` | `Prov`, `Copy`: which input byte an unknown byte is a copy of; `Copy.step` |

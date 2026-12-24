@@ -1,6 +1,7 @@
 import Trjitt.AxiomGate
 import Trjitt.Ir.DirectEntries
 import Trjitt.Ir.SlotSpecCert
+import Trjitt.Ir.SlotSpecCall
 import Trjitt.Ir.SlotSpecFacts
 import Trjitt.Ir.SlotSpecResume
 import Trjitt.Ir.SlotSpecHost
@@ -141,11 +142,13 @@ structure Acc where
   joins  : Nat
   /-- Targets of the indirect calls the prefix followed. -/
   targets : Array Nat := #[]
-  /-- Paths that end at a system call that stops the program. -/
+  /-- Paths that end at a system call that stops the program, or at a division by zero. -/
   stops  : Nat := 0
   /-- Paths that end in a state a recorded loop head covers. -/
   closed : Nat := 0
   use    : SysUse := {}
+  /-- Functions whose calls were taken in one step (`SlotSpec.sumUp`). -/
+  whole  : Array Nat := #[]
   heads  : Heads
   deriving Inhabited
 
@@ -166,7 +169,7 @@ structure Acc where
 /-- One template step of the exploration. A path ends where the evaluator refuses to step, when
     the step budget is used up, and at a branch on per-call data once the fork limit is reached.
     `SlotSpec.certStep` takes the same decisions while checking. -/
-def exploreStep (M : SysModel) (B : PackedIrProg) (x : PrefixState) (acc : Acc) :
+def exploreStep (M : SysModel) (B : PackedIrProg) (C : CallTable M.stops B) (x : PrefixState) (acc : Acc) :
     Except Unit (JoinExplore.Out PrefixState × Acc) :=
   match acc.heads.arrive x with
   | none => .ok (.done, { acc with closed := acc.closed + 1 })
@@ -186,6 +189,13 @@ def exploreStep (M : SysModel) (B : PackedIrProg) (x : PrefixState) (acc : Acc) 
                        forksLeft := acc.forksLeft - 1, steps := acc.steps + 1,
                        forks := acc.forks + 1, heads := acc.heads.note B op t false })
       | none =>
+        match C.step t T with
+        | some (f, y, z) =>
+          .ok (match z with | none => .one y | some x => .two y x,
+            { acc with path := acc.path.set pc, budget := acc.budget - 1, steps := acc.steps + 1, heads := acc.heads.behind (pc + 1) z,
+                       whole := if acc.whole.contains f then acc.whole else acc.whole.push f })
+        | none =>
+        if trapsAt op t T then .ok (.done, { acc with path := acc.path.set pc, stops := acc.stops + 1 }) else
         let o := branchOutcome op t
         let noted := acc.noteOp B op t T
         if stopsAt M op then .ok (.done, { noted with path := noted.path.set pc, stops := noted.stops + 1 })
@@ -198,8 +208,8 @@ def exploreStep (M : SysModel) (B : PackedIrProg) (x : PrefixState) (acc : Acc) 
                          budget := noted.budget - 1, steps := noted.steps + 1, heads })
         | none => .ok (.done, acc.leaf pc fr)
 
-def exploreMachine (M : SysModel) (B : PackedIrProg) : JoinExplore.Machine PrefixState Acc Unit :=
-  { prefixMachine B (exploreStep M B) (fun _ => ()) with
+def exploreMachine (M : SysModel) (B : PackedIrProg) (C : CallTable M.stops B) : JoinExplore.Machine PrefixState Acc Unit :=
+  { prefixMachine B (exploreStep M B C) (fun _ => ()) with
     joined := fun acc => { acc with joins := acc.joins + 1 } }
 
 /-- Worklist closure of the kept set under the static successors of `B`. -/
@@ -375,10 +385,10 @@ structure SpecResult where
   deriving Inhabited
 
 /-- Certify the residual with landing points `L` and kept set `S`. -/
-def certifyAll (M : SysModel) (P : PackedIrProg) (L : BitSet) (ns : ByteArray) (S : BitSet) (u : SysUse)
+def certifyAll (M : SysModel) (P : PackedIrProg) (F : Finder (asProg P)) (L : BitSet) (ns : ByteArray) (S : BitSet) (u : SysUse)
     (lim : PrefixLimits) (t : VmState) (T : Marks) : Bool :=
   certifyStatic M.stops (withLandings P L) ns S && u.covers (withLandings P L) S &&
-  certPrefix M (u.obs P.cfg) (withLandings P L) { withLandings P L with slots := ns } S lim t T
+  certPrefix M (u.obs P.cfg) (withLandings P L) { withLandings P L with slots := ns } (callTable (withLandings P L) M.stops F) S lim t T
 
 /-- An uncertified candidate: landing points, kept set, residual slots and system calls. -/
 structure Plan where
@@ -390,18 +400,20 @@ structure Plan where
 
 /-- Explore the prefix and lay out the residual. If an indirect call stays reachable, every function
     whose address the program holds is a landing point and is kept. -/
-def plan (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : Option Plan :=
+def plan (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (F : Finder (asProg P)) : Option Plan :=
   let start : Acc :=
     { path := BitSet.empty P.numSlots, dec := zeroByteArray P.numSlots, seeds := #[], leaves := #[],
       heads := Heads.start (withLandings P (everywhere P.numSlots)), budget := env.maxSteps, forksLeft := env.maxForks, steps := 0, forks := 0, joins := 0 }
-  match JoinExplore.explore (exploreMachine M (withLandings P (everywhere P.numSlots))) prefixPolicy
+  match JoinExplore.explore (exploreMachine M (withLandings P (everywhere P.numSlots)) (callTable (withLandings P (everywhere P.numSlots)) M.stops F)) prefixPolicy
       (prefixFuel env.maxSteps) ⟨env.template, env.marks⟩ start with
   | .error _ => none
   | .ok acc =>
     let close (seeds : Array Nat) :=
       closureLoop M.stops P (2 * P.numSlots + seeds.size + 1) seeds (BitSet.empty P.numSlots)
     let near := acc.targets.push P.entryPc
-    let S0 := close acc.seeds
+    -- a function that was taken in one step runs all the same
+    let seeds := acc.seeds ++ acc.whole
+    let S0 := close seeds
     -- Without a kept indirect call the backends drop what the entry does not reach, and `exit` has no
     -- successor. Otherwise they emit every block: a run of no-ops is one small block, not one a slot.
     let free := noKeptCallx P S0
@@ -410,17 +422,18 @@ def plan (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : Option Plan :=
       if free then (near.foldl BitSet.set (BitSet.empty P.numSlots), S0)
       else
         let L := near.foldl BitSet.set (addressTaken P env.template.mem.rodata)
-        (L, close (P.numSlots.fold (fun x _ a => if L.test x && x != P.entryPc then a.push x else a) acc.seeds))
+        (L, close (P.numSlots.fold (fun x _ a => if L.test x && x != P.entryPc then a.push x else a) seeds))
     some { L, S, acc, use := SysUse.keep P S P.numSlots acc.use,
            ns := (buildLoop P S acc.path acc.dec env.rewriteBranches fill P.numSlots 0 P).slots }
 
 def specialize (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : SpecResult :=
   let unspec : SpecResult :=
     ⟨P, false, false, { openCpi := true }, 0, BitSet.empty 0, BitSet.empty 0, 0, 0, #[]⟩
-  match plan M env P with
+  let F := Finder.make (asProg P)
+  match plan M env P F with
   | none => unspec
   | some p =>
-    if certifyAll M P p.L p.ns p.S p.use ⟨env.maxSteps, env.maxForks⟩ env.template env.marks then
+    if certifyAll M P F p.L p.ns p.S p.use ⟨env.maxSteps, env.maxForks⟩ env.template env.marks then
       ⟨{ withLandings P p.L with slots := p.ns }, true, noKeptCallx P p.S, p.use, p.acc.steps, p.S,
         p.acc.path, p.acc.forks, p.acc.joins, p.acc.leaves⟩
     else unspec
@@ -432,7 +445,7 @@ def specializeProg (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : PackedIrP
 /-- Re-validate an existing specialization of `P` for a new environment of the same program: only the
     prefix is replayed. -/
 def recertify (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (old : SpecResult) : Bool :=
-  certPrefix M (old.use.obs P.cfg) (withLandings P old.prog.leaders) old.prog old.keep
+  certPrefix M (old.use.obs P.cfg) (withLandings P old.prog.leaders) old.prog (callTable (withLandings P old.prog.leaders) M.stops (Finder.make (asProg P))) old.keep
     ⟨env.maxSteps, env.maxForks⟩ env.template env.marks
 
 /-! ## 6. Soundness -/
@@ -441,9 +454,9 @@ def recertify (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (old : SpecResul
     the residual is exchangeable for `P`, and the outcome of `P` depends on the handler through the
     calls `u` allows only. -/
 theorem certified_sound (M : SysModel) (P : PackedIrProg) (L : BitSet) (ns : ByteArray) (S : BitSet)
-    (u : SysUse) (hstatic : certifyStatic M.stops (withLandings P L) ns S = true)
+    (u : SysUse) (C : CallTable M.stops (withLandings P L)) (hstatic : certifyStatic M.stops (withLandings P L) ns S = true)
     (hcov : u.covers (withLandings P L) S = true) (lim : PrefixLimits) (t : VmState) (T : Marks)
-    (hprefix : certPrefix M (u.obs P.cfg) (withLandings P L) { withLandings P L with slots := ns } S
+    (hprefix : certPrefix M (u.obs P.cfg) (withLandings P L) { withLandings P L with slots := ns } C S
       lim t T = true)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
     (hm : PrefixRel T st t) (hland : noKeptCallx P S = true ∨ CallsLand P L sys st) :
@@ -457,17 +470,17 @@ theorem certified_sound (M : SysModel) (P : PackedIrProg) (L : BitSet) (ns : Byt
   have hbase : ∀ (sy : SyscallHandler) f, OutcomeObsEq
       (packedSemantics.runFuel (withLandings P L) sy f st) (packedSemantics.runFuel P sy f st) :=
     fun sy f => DirectEntries.run_eq P sy L hag f st
-  obtain ⟨V, hpre, hV⟩ := certPrefix_pre M _ (withLandings P L) _ S lim t T hprefix
+  obtain ⟨V, hpre, hV⟩ := certPrefix_pre M _ (withLandings P L) _ C S lim t T hprefix
   have hk : KeptCallsLand (withLandings P L) S sys { vm := st } := by
     rcases hland with hfree | hl
     · exact keptCallsLand_of_none (B := withLandings P L)
         (fun pc hpc hS r => noKeptCallx_spec P S hfree pc hpc hS r) sys _
     · exact fun n vm hr hlt _ r hop hlo hhi => hl n vm hr hlt r hop hlo hhi
   refine ⟨fun fuel => OutcomeObsEq.trans
-    (certified_sim M _ (withLandings P L) _ S V hV hc sys hM hsys t T hpre st hm hk fuel) (hbase sys fuel),
+    (certified_sim M _ (withLandings P L) _ C S V hV hc sys hM hsys t T hpre st hm hk fuel) (hbase sys fuel),
     fun sys' hsame fuel => ?_⟩
   exact OutcomeObsEq.trans (OutcomeObsEq.symm (hbase sys' fuel)) (OutcomeObsEq.trans
-    (certified_confined M _ (withLandings P L) _ S V hV hc sys sys' hM hsys (u.Allows P.cfg)
+    (certified_confined M _ (withLandings P L) _ C S V hV hc sys sys' hM hsys (u.Allows P.cfg)
       (fun h s t T hr ho => u.obs_sound P.cfg h s t T hr ho)
       (fun pc hpc hS h hop s => SysUse.covers_sound hcov P.cfg pc hpc hS h hop s) hsame t T hpre st hm
       hk fuel) (hbase sys fuel))
@@ -483,7 +496,7 @@ theorem specialize_spec (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
       certifyStatic M.stops (withLandings P L) ns (specialize M env P).keep = true ∧
       (specialize M env P).use.covers (withLandings P L) (specialize M env P).keep = true ∧
       certPrefix M ((specialize M env P).use.obs P.cfg) (withLandings P L)
-        { withLandings P L with slots := ns } (specialize M env P).keep ⟨env.maxSteps, env.maxForks⟩
+        { withLandings P L with slots := ns } (callTable (withLandings P L) M.stops (Finder.make (asProg P))) (specialize M env P).keep ⟨env.maxSteps, env.maxForks⟩
         env.template env.marks = true ∧
       (specialize M env P).callxFree = noKeptCallx P (specialize M env P).keep := by
   revert h
@@ -525,7 +538,7 @@ theorem specializeProg_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
     unfold SpecResult.Lands at hland
     rw [h4, hprog] at hland
     rw [hprog]
-    exact (certified_sound M P L ns _ _ h1 h2 _ env.template env.marks h3 sys hM hsys st hm hland).1 fuel
+    exact (certified_sound M P L ns _ _ _ h1 h2 _ env.template env.marks h3 sys hM hsys st hm hland).1 fuel
   · rw [specialize_uncertified M env P hcert]
     exact OutcomeObsEq.refl _
 
@@ -550,7 +563,7 @@ theorem envelope_confined (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
   obtain ⟨L, ns, hprog, h1, h2, h3, h4⟩ := specialize_spec M env P hcert
   unfold SpecResult.Lands at hland
   rw [h4, hprog] at hland
-  exact (certified_sound M P L ns _ _ h1 h2 _ env.template env.marks h3 sys hM hsys st hm hland).2
+  exact (certified_sound M P L ns _ _ _ h1 h2 _ env.template env.marks h3 sys hM hsys st hm hland).2
     sys' hsame fuel
 
 /-- **A leaf envelope.** With `use.cpiFree` the outcome is independent of what a cross-program
@@ -580,7 +593,7 @@ theorem recertify_sound (M : SysModel) (env env' : SlotEnv) (P : PackedIrProg)
   unfold specializeProg
   rw [h4, hprog] at hland
   rw [hprog] at hre ⊢
-  exact certified_sound M P L ns _ _ h1 h2 _ env'.template env'.marks hre sys hM hsys st hm hland
+  exact certified_sound M P L ns _ _ _ h1 h2 _ env'.template env'.marks hre sys hM hsys st hm hland
 
 /-- The specialized program keeps the layout of the original. -/
 theorem specializeProg_numSlots (M : SysModel) (env : SlotEnv) (P : PackedIrProg) :

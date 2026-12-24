@@ -245,35 +245,35 @@ structure Behind where
   deriving Inhabited
 
 /-- Everything the theorem needs: the prefix ends in `a`, the entry code leads to the same state, and the residual is certified from there on. -/
-def certifyBehind (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (n m : Nat) (a : SlotSpec.Trail) (u : VmState)
+def certifyBehind (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (F : Finder (asProg P)) (n m : Nat) (a : SlotSpec.Trail) (u : VmState)
     (L : BitSet) (ns : ByteArray) (S : BitSet) (use : SysUse) : Option SlotSpec.Trail :=
   let B : PackedIrProg := { P with entryPc := u.pc }
   let R : PackedIrProg := { withLandings B L with slots := ns }
   if env.template.frames.size = 0 ∧ u.frames.size = 0 ∧ u.regs.size = 11 ∧ u.mem.extRegions.size = 0 then
     match skipRun c allow M R m ⟨u, env.marks.onlyInput u, .start u env.marks, 0⟩ with
     | none => none
-    | some b => if agree a b && decide (b.k ≤ a.k) && certifyAll M B L ns S use ⟨env.maxSteps, env.maxForks⟩ a.t a.T then some b else none
+    | some b => if agree a b && decide (b.k ≤ a.k) && certifyAll M B F L ns S use ⟨env.maxSteps, env.maxForks⟩ a.t a.T then some b else none
   else none
 
 /-- One attempt: skip exactly `n` steps. -/
-def behindAt (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (n : Nat) : Option Behind := do
+def behindAt (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (F : Finder (asProg P)) (n : Nat) : Option Behind := do
   let a ← skipRun c allow M (openBase P) n ⟨env.template, env.marks, .start env.template env.marks, 0⟩
   if !covered a then none
-  let pl ← plan M { env with template := a.t, marks := a.T, rewriteBranches := false } P
+  let pl ← plan M { env with template := a.t, marks := a.T, rewriteBranches := false } P F
   let free := P.numSlots.fold (fun i _ (f : BitSet) => if !(P.getSlot i == .empty) && !pl.S.test i && !pl.acc.path.test i then f.set i else f) (BitSet.empty P.numSlots)
   let (p, entry) ← reentryCode P.cfg { P with slots := pl.ns } free env.marks.input env.template.mem.input.data a
   if entry == P.entryPc then none
   let callxFree := noKeptCallx P pl.S
   let L := (pl.acc.targets.push entry).foldl BitSet.set (if callxFree then BitSet.empty P.numSlots else addressTaken P env.template.mem.rodata)
   let u := { snapshotOf env a entry with mem := { (snapshotOf env a entry).mem with input := env.template.mem.input, rodata := env.template.mem.rodata, extRegions := #[] } }
-  let b ← certifyBehind c allow M env P n p.n a u L p.R.slots pl.S pl.use
+  let b ← certifyBehind c allow M env P F n p.n a u L p.R.slots pl.S pl.use
   return { ok := true, needs := a.k, debit := a.k - b.k, steps := n, extra := p.n, state := u, trail := a,
            spec := ⟨{ withLandings { P with entryPc := entry } L with slots := p.R.slots }, true, callxFree, pl.use, pl.acc.steps, pl.S, pl.acc.path, pl.acc.forks, pl.acc.joins, pl.acc.leaves⟩ }
 
 /-- The farthest place the residual can start from. `none`: there is none, and `specializeResume` or `specialize` have to do. -/
 def specializeBehind (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : Option Behind :=
   let s := scan c allow M (openBase P) env.maxSteps 0 ⟨env.template, env.marks, .start env.template env.marks, 0⟩ {}
-  s.places.findSome? (behindAt c allow M env P)
+  s.places.findSome? (behindAt c allow M env P (Finder.make (asProg P)))
 
 /-- What the prefix logs, for the host to log in its place (each line with its length before it), and how many system calls it makes. The state of a program says nothing of its log, and
 neither do the theorems. -/
@@ -293,9 +293,9 @@ def skippedCalls (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : 
 
 /-! ## 4. Soundness -/
 
-theorem certifyBehind_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {env : SlotEnv} {P : PackedIrProg} {n m : Nat} {a b : SlotSpec.Trail} {u : VmState} {L : BitSet}
+theorem certifyBehind_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {env : SlotEnv} {P : PackedIrProg} {F : Finder (asProg P)} {n m : Nat} {a b : SlotSpec.Trail} {u : VmState} {L : BitSet}
     {ns : ByteArray} {S : BitSet} {use : SysUse} (ha : skipRun c allow M (openBase P) n ⟨env.template, env.marks, .start env.template env.marks, 0⟩ = some a)
-    (h : certifyBehind c allow M env P n m a u L ns S use = some b) (hui : u.mem.input = env.template.mem.input) (hro : u.mem.rodata = env.template.mem.rodata)
+    (h : certifyBehind c allow M env P F n m a u L ns S use = some b) (hui : u.mem.input = env.template.mem.input) (hro : u.mem.rodata = env.template.mem.rodata)
     {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys) (hsys : SyscallPcWf sys) {st : VmState} (hm : env.Matches st) (hcu : (a.k : Int) ≤ st.cu.toInt)
     {cu : Int64} (hd : cu.toInt = st.cu.toInt - (a.k - b.k : Nat))
     (hland : noKeptCallx P S = true ∨ ∀ s, (∀ f, packedSemantics.runFuel (openBase P) sys (n + f) st = packedSemantics.runFuel (openBase P) sys f s) →
@@ -322,7 +322,7 @@ theorem certifyBehind_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysM
   simp only [certifyAll, Bool.and_eq_true] at k3
   obtain ⟨⟨c1, c2⟩, c3⟩ := k3
   have hag : ∀ i, i < P.numSlots → DirectEntries.agrees P i = true := fun i hi => certifyStatic_agrees M.stops _ ns S c1 i hi
-  have e1 := (certified_sound M { P with entryPc := u.pc } L ns S use c1 c2 _ a.t a.T c3 sys hM hsys s hs
+  have e1 := (certified_sound M { P with entryPc := u.pc } L ns S use _ c1 c2 _ a.t a.T c3 sys hM hsys s hs
     (hland.imp id fun H => H s r1)).1 f
   have e2 : OutcomeObsEq (packedSemantics.runFuel { P with entryPc := u.pc } sys f s) (packedSemantics.runFuel P sys f s) :=
     runFuel_obsEq_of_stepRel (fun a b => a = b) (fun _ _ h => by rw [h]) (fun a b h => by subst h; exact stepOutcomeRel_eq_refl _) f s rfl
@@ -336,7 +336,7 @@ theorem certifyBehind_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysM
 
 /-- **Starting behind the prefix, end to end.** For every call `st` that matches the environment and can pay `r.needs` units: entering the residual in `reentryState st r.state cu`, with
 `r.debit` units less, gives the outcome of the original program on `st`. The host's system calls are what `M` and `Exact` ask; an indirect call that the residual keeps enters one of its landing points. -/
-theorem behindAt_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {env : SlotEnv} {P : PackedIrProg} {n : Nat} {r : Behind} (h : behindAt c allow M env P n = some r)
+theorem behindAt_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {env : SlotEnv} {P : PackedIrProg} {F : Finder (asProg P)} {n : Nat} {r : Behind} (h : behindAt c allow M env P F n = some r)
     {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys) (hsys : SyscallPcWf sys) {st : VmState} (hm : env.Matches st) (hcu : (r.needs : Int) ≤ st.cu.toInt)
     {cu : Int64} (hd : cu.toInt = st.cu.toInt - r.debit)
     (hland : r.spec.callxFree = true ∨ ∀ s, (∀ f, packedSemantics.runFuel (openBase P) sys (r.steps + f) st = packedSemantics.runFuel (openBase P) sys f s) →

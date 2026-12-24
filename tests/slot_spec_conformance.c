@@ -94,7 +94,13 @@ static void fail(const char *fmt, ...) {
     g_failures++;
 }
 
+#if defined(__APPLE__)
+extern uint64_t clock_gettime_nsec_np(int);   /* hidden by _POSIX_C_SOURCE; CLOCK_MONOTONIC counts whole microseconds */
+#endif
 static uint64_t now_ns(void) {
+#if defined(__APPLE__)
+    return clock_gettime_nsec_np(8 /* CLOCK_UPTIME_RAW */);
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;

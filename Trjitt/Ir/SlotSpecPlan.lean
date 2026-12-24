@@ -275,21 +275,33 @@ def hops : Nat → Pen → Nat → Option Pen
       let mid := if to > p.pos then p.pos + 31000 else p.pos - 31000
       (p.seek 1700 mid).bind fun q => (p.jump q).bind fun p => hops n { p with pos := q } to
 
-/-- The stub of a phase from `pc` to `to` that costs `k`: the pen, and the steps the residual takes. -/
+/-- How many jumps `hops` takes from `pos`. -/
+def hopLen (p : Pen) (to : Nat) : Nat → Nat → Option Nat
+  | 0, _ => none
+  | n + 1, pos =>
+    let off : Int := (to : Int) - (pos + 1)
+    if -32768 ≤ off && off < 32768 then some 1
+    else (p.seek 1700 (if to > pos then pos + 31000 else pos - 31000)).bind fun q => (hopLen p to n q).map (· + 1)
+
+/-- No-ops of one unit until the stub that began at the count `n0` has taken `k` units, the way to `to` included. -/
+def pay (to k n0 : Nat) : Nat → Pen → Option Pen
+  | 0, _ => none
+  | n + 1, p =>
+    match hopLen p to 7 p.pos with
+    | none => none
+    | some h =>
+      let used := p.n - n0 + 1 + h
+      if used = k then some p else if used > k then none else (p.write (.nop 1)).bind (pay to k n0 n)
+
+/-- The stub of a phase from `pc` to `to` that costs `k`: the pen, and the steps the residual takes. Its units are paid with no-ops of one unit each, which compile to nothing.
+The backends are not right for a no-op of several units in a block that cannot be paid for. -/
 def writeStub (p : Pen) (pc to k : Nat) (ops : Array IrOpView) : Option (Pen × Nat × Nat) := do
+  if k > 24000 then none
   let n0 := p.n
   let q ← p.start (max pc 1001)
   let entry := q.pos
   let q ← q.writes ops
-  let used := q.n - n0 + 1
-  -- the way to the end has at most six hops
-  let probe ← hops 7 q to
-  let hop := probe.n - q.n
-  if used + hop + 1 > k then none
-  -- the units of the phase: no-ops of one unit each, which compile to nothing. The backends are not right for a no-op of several units in a block that cannot be paid for.
-  let left := k - used - hop
-  if left > 24000 then none
-  let q ← q.writes (Array.replicate left (IrOpView.nop 1))
+  let q ← pay to k n0 (k + 1) q
   let q ← hops 7 q to
   let off : Int := (entry : Int) - (pc + 1)
   if !(-32768 ≤ off && off < 32768) then none
@@ -445,7 +457,7 @@ def makeCopies (P : PackedIrProg) (o : Own) (limit : Nat) : Copies := Id.run do
     let x := insts[j]!
     insts := insts.set! j { x with at' := pos }
     for p in [x.lo:x.hi] do tab := tab.push p
-    let room := x.work + 300
+    let room := 3 * x.work + 1000
     for _ in [0:room] do tab := tab.push n
     pens := pens.push (pos + (x.hi - x.lo), room)
     pos := pos + (x.hi - x.lo) + room
@@ -518,7 +530,7 @@ def phaseOf (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (φ : Orig
     match stubOps B.cfg y x.T a with
     | .error e => (p, H, none, n, e)
     | .ok ops =>
-      if ops.size + 6 + n / 8 > n then (p, H, none, n, s!"long {ops.size}") else
+      if ops.size + ops.size / 2 + 16 > n then (p, H, none, n, s!"long {ops.size}") else
       -- both ends lie in one copy
       let to := x.t.pc + a.t.pc - y.pc
       if φ.at to != a.t.pc then (p, H, none, n, "end") else

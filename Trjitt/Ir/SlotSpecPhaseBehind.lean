@@ -180,7 +180,7 @@ structure PhaseLimits where
   /-- Slots of all copies. -/
   slots  : Nat := 400000
   /-- Steps a phase has at least. -/
-  least  : Nat := 20
+  least  : Nat := 32
 
 /-- A host for the template's own run whose invocations return 0 and change nothing. -/
 def quietHost (c : SyscallCfg) : SyscallHandler := fun h v => if isCpiHash h then .cont (v.setReg 0 0) else slotHandler c h v

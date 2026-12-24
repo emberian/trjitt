@@ -617,11 +617,12 @@ the second.
 An access must lie inside one entry of the table. If the pieces of an account were disjoint, an 8-byte load across the end of a chunk would
 be refused in the middle of the account. So an entry that calls the host on a store goes on to the end of the account, and the last seven
 bytes of a private run belong to the entry after it (Figure~\ref{pieces}). All entries map an address to the same place. A load through any
-entry that holds it reads the right host address (\decl{overlap\_lookup\_load\_sound}), and the x86-64 search, which takes the last entry
-that starts at or below the address, always finds one (\decl{last\_holds}), for a store to a private chunk the direct one
-(\decl{last\_direct}). The ARMv8-A search takes the first entry that holds the access, and there the construction fails
-(\decl{first\_match\_refuses\_marked}), so accounts are split on x86-64 only. Nothing in the construction is optional: letting a private
-run extend past its end loses writes (\decl{tooth\_run\_past\_its\_end}), and trimming either kind of piece refuses legal loads
+entry that holds it reads the right host address (\decl{overlap\_lookup\_load\_sound}). A store goes by the last entry that starts at or
+below the address, on both targets. That entry always holds it (\decl{last\_holds}), and for a store to a private chunk it is the direct one
+(\decl{last\_direct}); \decl{arm64\_overlap\_store\_last\_direct} says so of the machine words that search the table on ARMv8-A. Taking the
+first entry that holds the store instead would refuse valid ones (\decl{first\_match\_refuses\_marked}). A store to the last seven bytes of a
+private run may call the host once more, which then makes the next chunk private too (\decl{run\_end\_traps\_once}). Nothing in the
+construction is optional: letting a private run extend past its end loses writes (\decl{tooth\_run\_past\_its\_end}), and trimming either kind of piece refuses legal loads
 (\decl{tooth\_run\_not\_trimmed}, \decl{tooth\_trapping\_piece\_stops}).
 
 \subsection{Specializing a program to a slot (proved)}\label{app:slotspec}

@@ -12,6 +12,10 @@ rev = "a4337be"
 [repo.emberdancer]
 path = "../emberdancer"
 rev = "9de28ef"
+# the search of the region table on ARMv8-A, which is newer than the rest
+[repo.regions]
+path = "."
+rev = "b8bef81"
 
 # Numbers that are not findings.
 [allow]
@@ -387,6 +391,16 @@ contains = ["LastAt t a i", "k ≤ 8"]
 name = "last_direct"
 file = "Trjitt/OverlapRegionLookup.lean"
 contains = ["Direct (glue accts)[i]"]
+[[decl]]
+name = "arm64_overlap_store_last_direct"
+repo = "regions"
+file = "Trjitt/OverlapRegionLookup.lean"
+contains = ["ArmStore base i s (glue accts) tab", "A.host + (r (.GPR Trjitt.Backend.Arm64IsaLemmas.xWin0) s - A.base)"]
+[[decl]]
+name = "run_end_traps_once"
+repo = "regions"
+file = "Trjitt/OverlapRegionLookup.lean"
+contains = ["(demo 1).MarkedAt 0x400001ffa", "Traps e"]
 [[decl]]
 name = "first_match_refuses_marked"
 file = "Trjitt/OverlapRegionLookup.lean"

@@ -236,6 +236,9 @@ structure Callee where
   r0 : UInt64
   units : UInt64
   patches : List (UInt64 × ByteArray)
+  /-- What it left as return data, and which program that was from. -/
+  data : ByteArray := .empty
+  program : ByteArray := .empty
   deriving Inhabited
 
 /-- Other bytes in the input or in a further region, whether or not the program may write there. -/
@@ -248,7 +251,7 @@ def patch (m : GuestMem) (a : UInt64) (b : ByteArray) : Option GuestMem :=
 /-- The machine behind a call into another program. -/
 def Callee.answer (c : Callee) (st : VmState) : Option VmState :=
   let mem := c.patches.foldl (init := some st.mem) fun m (a, b) => m.bind (patch · a b)
-  mem.map fun mem => { st.setReg 0 c.r0 with mem, cu := c.units.toInt64, pc := st.pc + 1 }
+  mem.map fun mem => { st.setReg 0 c.r0 with mem, cu := c.units.toInt64, pc := st.pc + 1, returnData := c.data, returnProgramId := c.program }
 
 /-- Follow one run to its end. `calls`: what the programs did that it called, in order. -/
 def follow (P : VerifiedProgram) (sys : SyscallHandler) : Nat → VmState → Seen → (calls : List Callee := []) → Seen × StepOutcome

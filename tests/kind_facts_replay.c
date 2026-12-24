@@ -28,7 +28,7 @@
 #define INVOKE_C 0xa22b9c85U
 #define INVOKE_RUST 0xd7449092U
 
-typedef struct { uint32_t hash; uint64_t before, after, r0, failed, n_edits; const uint8_t *edits; } Event;
+typedef struct { uint32_t hash; uint64_t r[5], before, after, r0, failed, n_edits; const uint8_t *edits; } Event;
 typedef struct { const uint8_t *input, *final; uint64_t cu, left, r0, status, n_events; Event *events; } Call;
 typedef struct { const Call *call; uint64_t next; int lost; } Answers;
 
@@ -141,6 +141,29 @@ static void put_pieces(Job *j, const uint8_t *mask, uint64_t n, int set, const u
     }
 }
 
+/* What the call left as return data: what the program read of it before its next call into another program. */
+static void put_return_data(Job *j, const Call *k, uint64_t e) {
+    uint8_t id[32] = { 0 }, data[1024] = { 0 };
+    uint64_t size = 0;
+    for (e++; e < k->n_events && k->events[e].hash != INVOKE_C && k->events[e].hash != INVOKE_RUST; e++) {
+        const Event *v = &k->events[e];
+        if (v->hash != 0x5d2245e4U || v->r0 > sizeof(data)) continue;       /* sol_get_return_data(buffer, its length, id) */
+        size = v->r0;
+        const uint8_t *q = v->edits;
+        for (uint64_t i = 0; i < v->n_edits; i++) {
+            uint64_t n;
+            const uint64_t a = take(&q);
+            const uint8_t *b = blob(&q, &n);
+            for (uint64_t x = 0; x < n; x++) {
+                if (a + x - v->r[0] < size && a + x - v->r[0] < v->r[1]) data[a + x - v->r[0]] = b[x];
+                if (a + x - v->r[2] < 32U) id[a + x - v->r[2]] = b[x];
+            }
+        }
+        if (v->r[1]) break;     /* a first call with an empty buffer only asks for the length */
+    }
+    put_bytes(j, id, 32U); put(j, size); put_bytes(j, data, size);
+}
+
 static void envelope(const LoadedProgram *lp, const TrjittHostProgram *prog, const uint8_t *elf, uint64_t elf_len, const char *path, int must_hit) {
     uint64_t len = 0, n = 0;
     uint8_t *file = read_entire_file(path, &len);
@@ -172,7 +195,7 @@ static void envelope(const LoadedProgram *lp, const TrjittHostProgram *prog, con
         for (uint64_t e = 0; e < k->n_events; e++) {
             Event *v = &k->events[e];
             v->hash = (uint32_t)take(&p);
-            for (int r = 0; r < 5; r++) (void)take(&p);
+            for (int r = 0; r < 5; r++) v->r[r] = take(&p);
             v->before = take(&p); v->after = take(&p); v->r0 = take(&p); v->failed = take(&p); v->n_edits = take(&p);
             v->edits = p;
             for (uint64_t q = 0; q < v->n_edits; q++) { (void)take(&p); (void)blob(&p, &n); }
@@ -191,6 +214,7 @@ static void envelope(const LoadedProgram *lp, const TrjittHostProgram *prog, con
             put(&runs, 0U);
             const uint8_t *q = v->edits;
             for (uint64_t i2 = 0; i2 < v->n_edits; i2++) { const uint64_t a = take(&q); const uint8_t *b = blob(&q, &n); if (a < 0x400000000ULL) continue; put(&runs, a); put(&runs, n); put_bytes(&runs, b, n); runs.w[count]++; }
+            put_return_data(&runs, k, e);
         }
     }
     const char *name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;

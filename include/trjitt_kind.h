@@ -26,7 +26,8 @@ typedef struct TrjittKind TrjittKind;
  *   length, whether it may be written, and its bytes;
  *   if the first word is 2, for every run then the number of calls into other programs, and for each what it returned, the units that were left, the number of
  *   ranges it changed, and for each of them its address, its length and its bytes.
- *   if the first word is 3, then as in 2, and behind all runs the number of facts, for each its address, its length and its bytes; and the number of
+ *   if the first word is 3, then as in 2, but behind every call into another program also the id of the program (32 bytes) that the return data is from
+ *   when the call returns, the length of that data and its bytes; and behind all runs the number of facts, for each its address, its length and its bytes; and the number of
  *   ranges that calls into other programs may change, for each its address and its length.
  * A fact is a piece of memory that the host promises every run of the kind to start with, for as long as it uses the kind: bytes of an account that nobody has
  * changed since. The code does not look at them again: what the program works out from them is worked out now. The program's read-only data is a fact without

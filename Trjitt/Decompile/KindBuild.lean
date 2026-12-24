@@ -61,16 +61,23 @@ def say (a : Advice) (y m : Way) : BM Say := return (a, (y, m))
 def giveUp (s : String) : BM Say := do modify fun g => { g with why := g.why.push s }; return (.stop, ({}, {}))
 def want (l h : Nat) : BM Unit := modify fun g => { g with need := (l, h) :: g.need }
 
+/-- An access somewhere in `[l, h)`: the code's own words have to be elsewhere. -/
+def roam (l h : Nat) : BM Unit := if l / 2 ^ 32 = 2 then modify fun g => { g with roams := spillIn g.roams l h } else pure ()
+
 /-- The ranges of stale bytes that an access in `[l, h)` might read have to be stored. The state as if they had been: all starts again anyway. -/
 def wantIn (σ : KSt) (l h : Nat) : BM KSt := do
   for s in σ.stale do if s.1 < h && l < s.2 then want (max s.1 l) (min s.2 h)
   return { σ with stale := cutRange l h σ.stale }
 
-/-- The frames of the stack that an address was in, as a start and a length. -/
+/-- Where on the stack an address may be, as a start and a length: anywhere that was used, if that leaves enough words that `r10` reaches for the code; else
+the frames where this address was, and one more on each side. -/
 def stackRoom (E : BEnv) (k : Nat × Nat) : UInt64 × UInt64 :=
-  let (l, h) := E.seen.onStack.getD k (0x200000000, 0x200000fff)
-  let l := l / 4096 * 4096
-  (l, min (h / 4096 * 4096 + 4096 - l) (E.L.stack.toUInt64 - (l - 0x200000000)))
+  let deep := E.seen.deep / 4096 * 4096 + 4096
+  let (l, h) := if deep ≤ 0x200008000 then (0x200000000, deep) else
+    match E.seen.onStack[k]? with
+    | some (l, h) => (max 0x200000000 (l / 4096 * 4096 - 4096), h / 4096 * 4096 + 8192)
+    | none => (0x200000000, 0x200001000)
+  (l, min h (0x200000000 + E.L.stack.toUInt64) - l)
 
 /-- Where addresses pointed before, as a start and a length less one. `k`: which address it is. -/
 def areas (E : BEnv) (k : Nat × Nat) (a : UInt8) : List (UInt64 × UInt64) :=
@@ -82,7 +89,7 @@ def areas (E : BEnv) (k : Nat × Nat) (a : UInt8) : List (UInt64 × UInt64) :=
 def lengthBound (n : UInt64) : UInt64 := if n ≤ 64 then 64 else if n ≤ 1024 then 1024 else if n ≤ 16384 then 16384 else 0x7fffffff
 
 /-- Where an address may be, if that is known well enough to tell regions apart. -/
-def KSt.close (σ : KSt) (a : Vl) : Option (Nat × Nat) := (σ.span a).bind fun s => if s.2 - s.1 < 2 ^ 32 then some s else none
+def KSt.close (σ : KSt) (a : Vl) : Option (Nat × Nat) := (σ.span a).bind fun s => if s.1 / 2 ^ 32 = s.2 / 2 ^ 32 then some s else none
 
 
 /-- What the graph does for a part of a known word (`stepPart`). -/
@@ -112,7 +119,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     let on : Way := { here := false }
     let go (os : List GOp) : BM Say := say (.ops os) on on
     let within (a : Vl) (rs : List (UInt64 × UInt64)) : BM Say := do
-      for (l, n) in rs do if l >>> 32 == 2 then modify fun g => { g with roams := spillIn g.roams l.toNat (l.toNat + n.toNat + 1) }
+      for (l, n) in rs do roam l.toNat (l.toNat + n.toNat + 1)
       askArea (rs.map fun (lo, n) => (a.plus (0 - lo), n))
     let guard (a : Vl) : BM Say := within a (areas E (pc, accessKey) (E.seen.area.get! pc))
     let alu (w32 imm : Bool) (op : AluOp) (d : Reg) (b : Option Vl) : BM Say :=
@@ -134,12 +141,19 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     let edge (l h : Nat) (w : MemWidth) : Bool := l < h && 0x300000000 ≤ l && l + w.bytes.toNat ≤ 0x300000000 + E.L.heap && h + w.bytes.toNat > 0x300000000 + E.L.heap
     let tighten (a : Vl) (l : Nat) (w : MemWidth) : BM Say :=
       say (.ask false .gt (a.plus (0 - l.toUInt64)) (.k (0x300000000 + E.L.heap - w.bytes.toNat - l).toUInt64) false true) {} {}
+    -- a range on the stack that is wider than the frames where runs had it
+    let frames := stackRoom E (pc, accessKey)
+    let wide (l h : Nat) : Bool := l < h && l / 2 ^ 32 = 2 && (l < frames.1.toNat || h ≥ (frames.1 + frames.2).toNat)
+    let narrow (a : Vl) : BM Say := say (.ask false .gt (a.plus (0 - frames.1)) (.k (frames.2 - 1)) false true) {} {}
     let store (w : MemWidth) (a x : Option Vl) : BM Say := match a with
       | none => giveUp s!"{pc}: store to nowhere known"
       | some a => match σ.close a with
         | none => guard a
-        | some (l, h) => if edge l h w then tighten a l w else
+        | some (l, h) => do
+          if edge l h w then return ← tighten a l w
+          if wide l h then return ← narrow a
           let h' := h + w.bytes.toNat
+          if l < h then roam l h'
           if E.L.own l (h' - l) && !overlaps E.keep l h' && h - l < 65536 then go []
           else match x with
             | some x => go [.store w a x]
@@ -169,7 +183,11 @@ def advise (σ : KSt) (b : Way) : BM Say := do
         | some (x, n, i) => go (partOps σ x w n i)
         | none => match σ.close a with
           | none => guard a
-          | some (l, h) => if edge l h w then tighten a l w else if σ.fresh a w.bytes.toNat then go [.load w a] else say (.pretend (← wantIn σ l (h + w.bytes.toNat))) {} {}
+          | some (l, h) => do
+            if edge l h w then return ← tighten a l w
+            if wide l h then return ← narrow a
+            if l < h then roam l (h + w.bytes.toNat)
+            if σ.fresh a w.bytes.toNat then go [.load w a] else say (.pretend (← wantIn σ l (h + w.bytes.toNat))) {} {}
     | .stx w d s off => store w ((σ.reg d).map (·.plus (offV off))) (σ.reg s)
     | .stImm w d off imm => store w ((σ.reg d).map (·.plus (offV off))) (some (.k (sext32To64 imm)))
     | .jcc64Imm c d _ imm => branch false c (σ.reg d) (some (.k (sext32To64 imm)))
@@ -222,7 +240,9 @@ def advise (σ : KSt) (b : Way) : BM Say := do
         match σ.part q with
         | none => known := false
         | some l => for r in l do
-            if let some (lo, hi) := σ.span r.1 then if !σ.fresh r.1 r.2 then σ' ← wantIn σ' lo (hi + r.2)
+            if let some (lo, hi) := σ.span r.1 then
+              if lo < hi || r.2 > 4096 then roam lo (hi + r.2)
+              if !σ.fresh r.1 r.2 then σ' ← wantIn σ' lo (hi + r.2)
       if !known then giveUp s!"{pc}: what call {h} reads is not known"
       else if σ'.stale != σ.stale then say (.pretend σ') {} {}
       else say (.call h ((List.range 5).map fun i => (σ.regs.getD (i + 1) none).getD (.k 0)).toArray (unitsAt σ)) {} {}

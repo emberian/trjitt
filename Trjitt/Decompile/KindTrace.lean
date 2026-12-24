@@ -31,6 +31,8 @@ structure Seen where
   given : Std.HashMap (Nat × Nat) (UInt8 × UInt64) := {}
   /-- The least and the greatest address on the stack, for the same, and for an access itself (`accessKey`). -/
   onStack : Std.HashMap (Nat × Nat) (UInt64 × UInt64) := {}
+  /-- The greatest of these. -/
+  deep : UInt64 := 0x200000fff
   runs : Nat := 0
   steps : Nat := 0
   deriving Inhabited
@@ -54,6 +56,7 @@ def Seen.goto (s : Seen) (pc : Nat) (a : UInt64) : Seen :=
 /-- A place on the stack was used. -/
 def Seen.touch (s : Seen) (k : Nat × Nat) (a : UInt64) : Seen :=
   if a >>> 32 != 2 then s else
+  let s := if a > s.deep then { s with deep := a } else s
   match s.onStack[k]? with
   | some (l, h) => if l ≤ a && a ≤ h then s else { s with onStack := s.onStack.insert k (min l a, max h a) }
   | none => { s with onStack := s.onStack.insert k (a, a) }

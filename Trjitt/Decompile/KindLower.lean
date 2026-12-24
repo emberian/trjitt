@@ -939,13 +939,16 @@ structure Coded (ver : Version) (L : Lims) (S : CallSpec) (G : Shapes) where
   extra : Array Bool
   ghost : Nat → Nat → Vl
   code : Lowered ver L S (G extra ghost)
+  /-- Words that the code may use for itself, for whoever wants to look. -/
+  pool : Array UInt64
+  mine : List (Nat × Nat)
 
 def lowRounds (ver : Version) (L : Lims) (S : CallSpec) (G : Shapes) (env : (H : Graph) → LEnv) (henv : ∀ H, (env H).L = L ∧ (env H).S = S ∧ (env H).G = H) (hints : Array KSt) :
     Nat → Plan → Nat → Coded ver L S G
   | f, plan, r =>
     let H := G plan.extra plan.ghost
     let q := lowRound ver (env H) (usesOf H hints plan.extra) plan r
-    let done : Coded ver L S G := ⟨plan.extra, plan.ghost, by have h := henv H; rw [← h.1, ← h.2.1, show G plan.extra plan.ghost = (env H).G from h.2.2.symm]; exact q.1⟩
+    let done : Coded ver L S G := ⟨plan.extra, plan.ghost, by have h := henv H; rw [← h.1, ← h.2.1, show G plan.extra plan.ghost = (env H).G from h.2.2.symm]; exact q.1, (env H).pool, (env H).mine⟩
     match f, q.2 with
     | f + 1, some plan => lowRounds ver L S G env henv hints f plan (r + 1)
     | _, _ => done
@@ -953,8 +956,7 @@ def lowRounds (ver : Version) (L : Lims) (S : CallSpec) (G : Shapes) (env : (H :
 /-- **A graph's code.** `roams`: where on the stack addresses may be that the graph only has a bound for; `hints`: bounds and known words at the nodes. -/
 def lowerKind (ver : Version) (L : Lims) (S : CallSpec) (Gs : Shapes) (hints : Array KSt) (roams : List (Nat × Nat)) : Except String (Coded ver L S Gs) := do
   let G := Gs #[] fun _ _ => .k 0
-  -- what the graph touches; behind an address with a bound a little more
-  let touched := (roams.map fun s => (s.1, s.2 + 1024)) ++ G.nodes.toList.flatMap (·.touch S)
+  let touched := roams ++ G.nodes.toList.flatMap (·.touch S)
   let used := touched.foldl (fun m s => if s.2 ≤ 0x200000000 + L.stack && s.1 ≥ 0x200000000 then max m s.2 else m) 0x200001000
   -- words that `r10` reaches: of the first frame, from the top, then of the next ones
   let pool := Id.run do

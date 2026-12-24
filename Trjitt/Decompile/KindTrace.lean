@@ -46,6 +46,8 @@ structure Seen where
   /-- What comparisons of bytes gave: 1 the same, 2 not. By the instruction and by who was waiting (`chainKey`): a program has one function that makes the call, and
   what its callers compare has nothing in common. -/
   same : Std.HashMap (Nat × UInt64) UInt8 := {}
+  /-- How many bytes in the first two were that differed, where a comparison found some and it was always the same number; by the same. -/
+  parts : Std.HashMap (Nat × UInt64) (Option Nat) := {}
   /-- How many bytes a call moved or compared, where it was always the same number; by the same. -/
   lens : Std.HashMap (Nat × UInt64) (Option UInt64) := {}
   /-- Which sides of a branch were taken (2 and 4, as in `flags`); by the same. -/
@@ -176,7 +178,15 @@ def Seen.reads (s : Seen) (st : VmState) (h : UInt32) : Seen :=
 def Seen.compare (s : Seen) (st : VmState) : Seen :=
   let eq := (List.range (st.getReg 3).toNat).all fun i => st.mem.load .b1 (st.getReg 1 + i.toUInt64) == st.mem.load .b1 (st.getReg 2 + i.toUInt64)
   let put (m : Std.HashMap (Nat × UInt64) UInt8) (k : Nat × UInt64) := m.insert k (m.getD k 0 ||| if eq then 1 else 2)
-  { s with same := put (put s.same (st.pc, 0)) (st.pc, chainOf st) }
+  let s := { s with same := put (put s.same (st.pc, 0)) (st.pc, chainOf st) }
+  match (List.range (st.getReg 3).toNat).find? fun i => st.mem.load .b1 (st.getReg 1 + i.toUInt64) != st.mem.load .b1 (st.getReg 2 + i.toUInt64) with
+  | none => s
+  | some k =>
+    let part (m : Std.HashMap (Nat × UInt64) (Option Nat)) (key : Nat × UInt64) := match m[key]? with
+      | none => m.insert key (some k)
+      | some (some j) => if j = k then m else m.insert key none
+      | some none => m
+    { s with parts := part (part s.parts (st.pc, 0)) (st.pc, chainOf st) }
 
 /-- The length that a call which moves or compares bytes is given. -/
 def Seen.long (s : Seen) (st : VmState) : Seen :=

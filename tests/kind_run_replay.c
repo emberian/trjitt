@@ -10,6 +10,7 @@
  * With KIND_CALLS in the environment calls into other programs are made, with those programs' own images (`kind_host.h`); without it they stop the run.
  * With KIND_REGIONS the accounts' data are regions of their own. With KIND_ROOMS the kind is told that the room behind the data is empty.
  * KIND_WHY says what was wrong.
+ * A run that does not hit is tried once more before it counts as a miss: the first run of new code may only widen what the code may write.
  * Times, cycles and instructions are the least of 40 calls for each run, then the mean over the runs that hit; for misses of 20 calls, of up to 24 runs for each hit. */
 #include "kind_host.h"
 #include <time.h>
@@ -159,7 +160,10 @@ int main(int argc, char **argv) {
         if (!k) { printf("%.8s %02x%02x runs %d: %s\n", hex, R[i].tag[0], R[i].tag[1], n, loads ? why : "the program does not compile"); lean_svm_jit_free_program(prog); free(elf); continue; }
         built++; Sum s = {0};
         for (int j = LEARN; j < n; j++) {
-            const Run *r = m[j]; long nc = 0; const int got = once(k, prog, r, r->in, -1, &nc);
+            const Run *r = m[j]; long nc = 0; int got = once(k, prog, r, r->in, -1, &nc);
+            /* a miss can be the runtime letting the code write further up the stack or the heap for the next run, which it could not start again once the host had
+             * heard of this one: the run a second time says whether the kind holds for it */
+            if (got == 0) got = once(k, prog, r, r->in, -1, &nc);
             s.runs++; s.wrong += got < 0; if (got != 1) continue;
             s.hits++; measure(k, prog, r, &s);
             if (s.hits > 8) continue;

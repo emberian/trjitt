@@ -647,8 +647,9 @@ def callOk (P : VerifiedProgram) (C : CallSpec) (A : Array KSt) (σ : KSt) (t : 
       | none => false
   | _ => false
 
-/-- The graph loads a word that the program does not. -/
-def KSt.peek (σ : KSt) (w : MemWidth) (a : Vl) : KSt := { σ with n := σ.n + 1, cells := ⟨a, w, .v σ.n 0⟩ :: σ.cells }
+/-- The graph loads a word that the program does not. What is loaded has the width's bound, as with a load of the program (`stepLoad`): whoever follows the
+code knows that bound, and a graph that did not would have operations which the code has no use for. -/
+def KSt.peek (σ : KSt) (w : MemWidth) (a : Vl) : KSt := ({ σ with n := σ.n + 1, cells := ⟨a, w, .v σ.n 0⟩ :: σ.cells }).bound (.v σ.n 0) 0 (top w)
 
 /-- The graph stores a word of the stack or the heap that the program has stored before. -/
 def KSt.owes (L : Lims) (σ : KSt) (w : MemWidth) (a x : Vl) : Bool :=

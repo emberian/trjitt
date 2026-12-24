@@ -533,15 +533,11 @@ theorem fill_put {m g : GuestMem} {v l : UInt64} {x : UInt8} {ix : RIx} {o : Nat
   refine Put.one ⟨_, rfl, fillBytes_size .., fun j _ => ?_⟩ h fun _ _ => rfl
   exact (fill_go_get o x l.toNat _ p2 j : (fillBytesSpec.go o x l.toNat _).get! j = if o ≤ j ∧ j < o + l.toNat then (fun _ : Nat => x) (j - o) else _)
 
-theorem compare_same {b b' : ByteArray} : ∀ (n o o' : Nat), (∀ i, i < n → b.get! (o + i) = b'.get! (o' + i)) → compareBytesDiffAt.go b b' o o' n = 0
-  | 0, _, _, _ => rfl
-  | n + 1, o, o', h => by
-    unfold compareBytesDiffAt.go
-    have h0 := h 0 (by omega)
-    simp only [Nat.add_zero] at h0
-    dsimp only
-    rw [h0, ite_eq_right (by simp)]
-    exact compare_same n (o + 1) (o' + 1) fun i hi => by have := h (i + 1) (by omega); rwa [show o + (i + 1) = o + 1 + i by omega, show o' + (i + 1) = o' + 1 + i by omega] at this
+/-- The four bytes that a comparison writes are the low four of the word that a store writes. -/
+theorem le32_sel (d : UInt64) (i : Nat) (hi : i < 4) : (le32Bytes d.toUInt32).get! i = Sym.selByte d i := by
+  have h4 : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
+  have key : ∀ t : Nat, t &&& 255 = t % 256 := fun t => Nat.and_two_pow_sub_one_eq_mod t 8
+  rcases h4 with rfl | rfl | rfl | rfl <;> apply UInt8.toNat_inj.mp <;> simp [le32Bytes, Sym.selByte, ByteArray.get!, key, Nat.shiftRight_eq_div_pow] <;> omega
 
 include hg in
 /-- **The runtime's handler does what a direct call does.** -/
@@ -596,17 +592,16 @@ theorem builtin_direct {h : UInt32} {f : MemFn} (hf : builtinDirect h = some f) 
   split at hf
   · rename_i e; have e : h = SYS_SOL_MEMCMP := by simpa using e
     subst e; cases hf
-    obtain ⟨ix, o, jx, o', p1, p2, p3, p4, ⟨r, o4, hr, p5, p6⟩, p7⟩ := hm
+    obtain ⟨ix, o, jx, o', d, p1, p2, p3, p4, ⟨r, o4, hr, p5, p6⟩, p7⟩ := hm
     rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide),
       hcost, consume_ten hcu]
     dsimp only
     erw [read p1]; dsimp only; erw [read p2]; dsimp only
-    have hz : compareBytesDiffAt (regionAt p.mem ix).data o (regionAt p.mem jx).data o' p.regs[3]!.toNat = 0 := compare_same _ _ _ p3
-    erw [hz]
     have hro : RIx.flat r ≠ .flat .rodata := by rcases hr with rfl | rfl <;> intro e <;> cases e
-    have hwr : writeGuestSlice c.vm p.mem p.regs[4]! (le32Bytes (0 : Int32).toUInt32) = some m := by
+    have hwr : writeGuestSlice c.vm p.mem p.regs[4]! (le32Bytes (compareBytesDiffAt (regionAt p.mem ix).data o (regionAt p.mem jx).data o' p.regs[3]!.toNat).toUInt32) = some m := by
+      rw [← p3]
       unfold writeGuestSlice
-      have hs : (le32Bytes (0 : Int32).toUInt32).size = 4 := rfl
+      have hs : (le32Bytes d.toUInt32).size = 4 := rfl
       rw [ite_eq_right (by rw [hs]; decide), ite_eq_right (by rw [hs]; decide), hs]
       have p5' : place p.mem p.regs[4]! MemWidth.b4.bytes = some (.flat r, o4) := p5
       refine blit_put hg (by decide) p5 hro (store_writable p7 p5') (by rw [hs]; decide) ?_
@@ -617,7 +612,7 @@ theorem builtin_direct {h : UInt32} {f : MemFn} (hf : builtinDirect h = some f) 
       rw [Sym.writeBytesLE_get! _ _ _ _ _ q2]
       by_cases hj : o4 ≤ j ∧ j < o4 + MemWidth.b4.bytes.toNat
       · rw [ite_eq_left hj, ite_eq_left (by exact hj), Nat.zero_add]
-        exact (Sym.le32_zero _ (by have : MemWidth.b4.bytes.toNat = 4 := rfl; omega)).symm
+        exact (le32_sel d _ (by have : MemWidth.b4.bytes.toNat = 4 := rfl; omega)).symm
       · rw [ite_eq_right hj, ite_eq_right (by exact hj)]
     erw [hwr]
     dsimp only

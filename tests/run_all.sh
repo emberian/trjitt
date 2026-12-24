@@ -136,7 +136,7 @@ done
 only '[ -n "${TEST_ENVELOPES:-}" ]' "needs TEST_ENVELOPES" c kind_facts_replay "" ${TEST_ENVELOPES:-}
 # Lean tests, in Lean's interpreter.
 only "[ -x .lake/build/bin/trjitt-check-env ]" "no trjitt-check-env (lake build trjitt-check-env)" add check_env_audit "" lake env python3 tests/check_env_audit.py
-for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries KindBranch32 KindBytes LazyFrontend LcnfBackendBench PairSelection PathWindow SimdBatch X64Xmm; do only "$oleans" "$nooleans" l $t; done
+for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries KindBranch32 KindBytes KindUnequal LazyFrontend LcnfBackendBench PairSelection PathWindow SimdBatch X64Xmm; do only "$oleans" "$nooleans" l $t; done
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l IntrinsicScan corpus/mainnet/raydium_cpmm.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainnet/spl_token.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate

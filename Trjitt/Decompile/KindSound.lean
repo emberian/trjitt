@@ -228,10 +228,11 @@ theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} (h
     obtain ⟨_, ⟨x, hx, rfl⟩, ht⟩ := ht
     have ha : a.ok ρ.size = true := by rw [hn]; exact ha
     obtain ⟨u1, u2⟩ := Grows.push ρ x v hu
-    obtain ⟨k, h1, h2, h3⟩ := ih ht (by simp [KSt.peek, hn]) hv u1
+    obtain ⟨k, h1, h2, h3⟩ := ih ht (by rw [KSt.peek, (bound_same _ _ _ _).1]; simp [hn]) (by rw [KSt.peek, (bound_same _ _ _ _).2]; exact hv) u1
     refine ⟨k, by omega, by rw [← u2]; exact h2, fun p hr hcu => h3 p ?_ hcu⟩
     have K := hr.push x
-    refine { K with cells := fun c hc => ?_ }
+    have ev : (Vl.v σ.n 0).ev (ρ.push x) = x := by rw [← hn]; exact Vl.ev_new ρ x
+    refine KRel.bound (σ := { σ with n := σ.n + 1, cells := ⟨a, w, .v σ.n 0⟩ :: σ.cells }) { K with cells := fun c hc => ?_ } (by simp [Vl.ok, hn]) (UInt64.zero_le) (by rw [ev]; exact load_le hx)
     rcases List.mem_cons.mp hc with rfl | hc
     · refine ⟨(Grows.push ρ x a ha).1, by simp [Vl.ok, hn], ?_⟩
       show p.mem.load w (a.ev (ρ.push x)) = some ((Vl.v σ.n 0).ev (ρ.push x))

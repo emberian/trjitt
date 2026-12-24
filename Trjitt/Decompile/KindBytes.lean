@@ -327,8 +327,37 @@ theorem Stores.writable {m q : GuestMem} {w : MemWidth} {ws : List MemWidth} {a 
 
 /-! ## What such a call does -/
 
-/-- **What a call that moves or compares bytes does** when nothing is wrong: `m` is the memory behind it. A comparison is only described where the bytes are the same; then
-it stores zero, at an aligned address of a region whose start on the host is known to be aligned. -/
+/-- A comparison of bytes that are all the same gives zero. -/
+theorem compare_same {b b' : ByteArray} : ∀ (n o o' : Nat), (∀ i, i < n → b.get! (o + i) = b'.get! (o' + i)) → compareBytesDiffAt.go b b' o o' n = 0
+  | 0, _, _, _ => rfl
+  | n + 1, o, o', h => by
+    unfold compareBytesDiffAt.go
+    have h0 := h 0 (by omega)
+    simp only [Nat.add_zero] at h0
+    dsimp only
+    rw [h0, ite_eq_right (by simp)]
+    exact compare_same n (o + 1) (o' + 1) fun i hi => by have := h (i + 1) (by omega); rwa [show o + (i + 1) = o + 1 + i by omega, show o' + (i + 1) = o' + 1 + i by omega] at this
+
+/-- Where the first bytes that differ are `k` bytes in, a comparison gives their difference. -/
+theorem compare_first {b b' : ByteArray} : ∀ (k n o o' : Nat), k < n → (∀ i, i < k → b.get! (o + i) = b'.get! (o' + i)) → b.get! (o + k) ≠ b'.get! (o' + k) →
+    compareBytesDiffAt.go b b' o o' n = Int32.ofUInt32 ((b.get! (o + k)).toUInt32 - (b'.get! (o' + k)).toUInt32)
+  | _, 0, _, _, hk, _, _ => absurd hk (Nat.not_lt_zero _)
+  | 0, n + 1, o, o', _, _, hd => by
+    unfold compareBytesDiffAt.go
+    simp only [Nat.add_zero] at hd ⊢
+    rw [ite_eq_left (by simpa using hd)]
+  | k + 1, n + 1, o, o', hk, he, hd => by
+    unfold compareBytesDiffAt.go
+    have h0 := he 0 (by omega)
+    simp only [Nat.add_zero] at h0
+    dsimp only
+    rw [h0, ite_eq_right (by simp)]
+    rw [compare_first k n (o + 1) (o' + 1) (by omega) (fun i hi => by have := he (i + 1) (by omega); rwa [show o + (i + 1) = o + 1 + i by omega, show o' + (i + 1) = o' + 1 + i by omega] at this)
+      (by rwa [show o + 1 + k = o + (k + 1) by omega, show o' + 1 + k = o' + (k + 1) by omega])]
+    rw [show o + 1 + k = o + (k + 1) by omega, show o' + 1 + k = o' + (k + 1) by omega]
+
+/-- **What a call that moves or compares bytes does** when nothing is wrong: `m` is the memory behind it. A comparison stores what it found, in 32 bits (`d` has them): zero,
+or the difference of the first two bytes that differ; at an aligned address of a region whose start on the host is known to be aligned. -/
 def Moved (f : MemFn) (p : VmState) (m : GuestMem) : Prop :=
   let n := p.regs[3]!
   match f with
@@ -336,10 +365,10 @@ def Moved (f : MemFn) (p : VmState) (m : GuestMem) : Prop :=
   | .copy | .move => ∃ ix o jx o', place p.mem p.regs[1]! n = some (ix, o) ∧ ix ≠ .flat .rodata ∧ (regionAt p.mem ix).writable = true ∧ place p.mem p.regs[2]! n = some (jx, o') ∧
       (f = .copy → p.regs[1]!.toNat + n.toNat ≤ p.regs[2]!.toNat ∨ p.regs[2]!.toNat + n.toNat ≤ p.regs[1]!.toNat) ∧
       Put p.mem ix o n.toNat (fun i => (regionAt p.mem jx).data.get! (o' + i)) m
-  | .compare => ∃ ix o jx o', place p.mem p.regs[1]! n = some (ix, o) ∧ place p.mem p.regs[2]! n = some (jx, o') ∧
-      (∀ i, i < n.toNat → (regionAt p.mem ix).data.get! (o + i) = (regionAt p.mem jx).data.get! (o' + i)) ∧
+  | .compare => ∃ ix o jx o' d, place p.mem p.regs[1]! n = some (ix, o) ∧ place p.mem p.regs[2]! n = some (jx, o') ∧
+      UInt64.toUInt32 d = (compareBytesDiffAt (regionAt p.mem ix).data o (regionAt p.mem jx).data o' n.toNat).toUInt32 ∧
       p.regs[4]!.toNat % 4 = 0 ∧ (∃ r o, (r = .stack ∨ r = .heap) ∧ place p.mem p.regs[4]! 4 = some (.flat r, o) ∧ (regionAt p.mem (.flat r)).vaddr.toNat % 4 = 0) ∧
-      p.mem.store .b4 p.regs[4]! 0 = some m
+      p.mem.store .b4 p.regs[4]! d = some m
 
 /-! ## A store that was left out, made up for -/
 

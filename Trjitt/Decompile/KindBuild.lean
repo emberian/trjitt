@@ -438,10 +438,16 @@ def advise (σ : KSt) (b : Way) : BM Say := do
             if (direct E.P E.L E.S σ ps []).isSome then return ← say (.bytes ps []) on on
           | .set, _ => pure ()
           | .compare, _ => if mine b then
-              let mut a' := a; let mut b' := b; let mut left := n; let mut ps := #[]; let mut open_ := false
+              let same := E.seen.same.getD site 0
+              -- the bytes were never all the same, and the first two that differed were always so many bytes in: that byte is a word of its own, and what is
+              -- before it has to be the same again
+              let part : Option Nat := if same = 2 then (match E.seen.parts[site]? with | some (some k) => some k | _ => none) else none
+              let mut a' := a; let mut b' := b; let mut left := n; let mut ps := #[]; let mut open_ := false; let mut parted : Option (Vl × Vl) := none
               for _ in List.range n do
                 if left > 0 && !open_ then
-                  match (widths a' left).find? fun w => (wordOps E.L σ a' w).isSome && (wordOps E.L σ b' w).isSome with
+                  let at_ := n - left
+                  let most := match part with | some k => if at_ < k then k - at_ else if at_ = k then 1 else left | none => left
+                  match (widths a' (min left most)).find? fun w => (wordOps E.L σ a' w).isSome && (wordOps E.L σ b' w).isSome with
                   | none => open_ := true
                   | some w =>
                     let val (c : Vl) : Option Vl := match σ.find c w with
@@ -451,19 +457,27 @@ def advise (σ : KSt) (b : Way) : BM Say := do
                         | _ => none
                     match val a', val b' with
                     | some x, some y =>
-                      if x != y && !(match x, y with | .k _, .k _ => true | _, _ => false) then
-                        if E.seen.same.getD site 0 = 1 then
-                          -- the variable first: what is known of the other one becomes known of it (`KSt.equal`)
+                      let consts := match x, y with | .k _, .k _ => true | _, _ => false
+                      if part == some at_ then
+                        -- the two bytes that differ: two values, of which the graph takes the difference
+                        if x == y then open_ := true else parted := some (x, y)
+                      else if parted.isNone && x != y && !consts then
+                        -- the variable first: what is known of the other one becomes known of it
+                        if same = 1 || part.isSome then
                           let (p, q) := match x with | .k _ => (y, x) | .v .. => (x, y)
                           return ← say (.ask false .ne p q false true) on b0
                         else open_ := true
                       ps := ps.push ({ w } : Piece); a' := a'.plus w.bytes; b' := b'.plus w.bytes; left := left - w.bytes.toNat
                     | x, _ =>
-                      if E.seen.same.getD site 0 != 1 then open_ := true else
+                      if same != 1 && part.isNone then open_ := true else
                       let c := if x.isNone then a' else b'
                       if σ.fresh c w.bytes.toNat then return ← say (.peek w c) b0 b0 else open_ := true
-              if let some (.k r) := σ.reg 4 then if !open_ then
-                let last : List GOp := if own (.k r) 4 then [] else [.store .b4 (.k r) (.k 0)]
+              if let some (.k r) := σ.reg 4 then if !open_ && (part.isNone || parted.isSome) then
+                -- what is stored: zero, or the difference, which needs an operation or is a value already (`aluVal`)
+                let z : Vl := match parted with
+                  | some (x, y) => (fold E.P.version false false .sub x y).getD (.v σ.n 0)
+                  | none => .k 0
+                let last : List GOp := if own (.k r) 4 then [] else [.store .b4 (.k r) z]
                 if (direct E.P E.L E.S σ ps.toList last).isSome then return ← say (.bytes ps.toList last) on on
           | _, _ => if mine b then if let some (ps, _) := getPlan E.L n σ b n then if let some (_, xs) := getWords E.L (·.get) ps σ b then
               let ps := puts a xs n ps

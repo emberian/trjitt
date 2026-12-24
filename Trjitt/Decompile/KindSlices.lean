@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Lean.Elab.Term
-import Trjitt.Decompile.KindCall
+import Trjitt.Decompile.KindInsn
 import Trjitt.SvmSyscalls
 
 /-!

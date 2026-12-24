@@ -85,6 +85,7 @@ def host : SyscallHandler := fun h st =>
   else .halt .syscallAbort st
 
 theorem host_obeys : Obeys host spec where
+  direct := fun _ _ h => nomatch h
   same := by
     intro h p q q' S hsz _ hr hc h0 hd hp _ _ hM _ hq
     unfold host at hq ⊢
@@ -163,7 +164,7 @@ theorem starts : Starts prog lims vm where
     | n + 10, _, h => omega, rfl⟩
   frames := rfl
   world := by
-    refine ⟨?_, ?_, ⟨rfl, by simp [lims, vm, mem, bytes, ByteArray.size], rfl⟩, ⟨rfl, Nat.zero_le _, rfl⟩, rfl⟩
+    refine ⟨?_, ?_, ⟨rfl, by simp [lims, vm, mem, bytes, ByteArray.size], rfl⟩, ⟨rfl, Nat.zero_le _, rfl⟩, rfl, fun h => absurd h (by decide)⟩
     all_goals obtain ⟨s1, s2, s3, s4, a1, a2, a3, a4⟩ := sizes
     rotate_left
     · intro ix

@@ -102,13 +102,17 @@ def KSt.find (σ : KSt) (a : Vl) (w : MemWidth) : Option Vl :=
 def KSt.kill (σ : KSt) (a : Vl) (w : MemWidth) : KSt :=
   { σ with cells := σ.cells.filter fun c => σ.apart c.a c.w.bytes.toNat a w.bytes.toNat }
 
-/-- `lo ≤ a ≤ hi` is known, beside what was. -/
+/-- The bounds of all variables but `i`. -/
+def dropBnd (i : Nat) (l : List Bnd) : List Bnd := l.filter fun b => match b.a with | .v j _ => j != i | .k _ => false
+
+/-- `lo ≤ a ≤ hi` is known, and what was. A variable has one bound: the new one takes the old one's place, and nothing changes where it says nothing new. -/
 def KSt.bound (σ : KSt) (a : Vl) (lo hi : UInt64) : KSt :=
   match a with
   | .k _ => σ
-  | .v .. => match σ.span a with
-    | some (l, h) => { σ with bnds := ⟨a, if l ≤ lo.toNat then lo else .ofNat l, if hi.toNat ≤ h then hi else .ofNat h⟩ :: σ.bnds }
-    | none => { σ with bnds := ⟨a, lo, hi⟩ :: σ.bnds }
+  | .v i _ => match σ.span a with
+    | some (l, h) => if lo.toNat ≤ l ∧ h ≤ hi.toNat then σ else
+        { σ with bnds := ⟨a, if l ≤ lo.toNat then lo else .ofNat l, if hi.toNat ≤ h then hi else .ofNat h⟩ :: dropBnd i σ.bnds }
+    | none => { σ with bnds := ⟨a, lo, hi⟩ :: dropBnd i σ.bnds }
 
 /-! ## Arithmetic that needs no operation -/
 
@@ -133,6 +137,8 @@ def top (w : MemWidth) : UInt64 := match w with | .b1 => 0xff | .b2 => 0xffff | 
 structure Lims where
   stack : Nat
   heap : Nat
+  /-- No region ends where another starts: words that lie side by side are then in one. -/
+  solid : Bool := false
 
 /-- `[c, c + w)` is stack or heap. -/
 def Lims.own (L : Lims) (c w : Nat) : Bool :=
@@ -178,6 +184,41 @@ def KSt.gain (σ : KSt) (w32 : Bool) (op : AluOp) (a b : Vl) : KSt :=
   | some (l, h) => if h < 2 ^ 64 then ({ σ with n := σ.n + 1 }).bound (.v σ.n 0) (.ofNat l) (.ofNat h) else { σ with n := σ.n + 1 }
   | none => { σ with n := σ.n + 1 }
 
+/-- No number up to `h` has a bit that the mask does not have. -/
+def covers (h : Nat) (m : UInt64) : Bool := (2 ^ (h.log2 + 1) - 1) &&& m.toNat == 2 ^ (h.log2 + 1) - 1
+
+/-- An operation that leaves a value as it is: nothing is added, moved or masked away, or the value has no more than 32 bits anyway. -/
+def KSt.still (σ : KSt) (ver : Version) (w32 : Bool) (op : AluOp) (a b : Vl) : Option Vl :=
+  match w32, op, b with
+  | false, .or, .k c | false, .xor, .k c | false, .lsh, .k c | false, .rsh, .k c => if c = 0 then some a else none
+  | false, .mul, .k c => if c = 1 then some a else if c = 0 then some b else none
+  | false, .or, b => if a = .k 0 then some b else none
+  | false, .xor, b => if a = .k 0 then some b else none
+  | false, .and, .v _ _ | false, .mul, .v _ _ => if a = .k 0 then some a else none
+  | false, .and, .k m => (σ.span a).bind fun s => if covers s.2 m = true then some a else none
+  | true, .and, .k m => (σ.span a).bind fun s => if s.2 < 2 ^ 32 ∧ covers s.2 m = true then some a else none
+  | true, .mov, b => (σ.span b).bind fun s => if s.2 < 2 ^ 32 ∧ ver.explicitSignExt = false then some b else none
+  | _, _, _ => none
+
+/-- A result that has one value only. -/
+def KSt.lone (σ : KSt) (w32 : Bool) (op : AluOp) (a b : Vl) : Option Vl :=
+  if w32 then none else (σ.reach false op a b).bind fun s => if s.1 = s.2 ∧ s.2 < 2 ^ 64 then some (.k (.ofNat s.2)) else none
+
+/-- `fold`, with what is known of the operands: what a copy, a mask or an extension to 64 bits does not change stays the same value. -/
+def KSt.foldIn (σ : KSt) (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : Vl) : Option Vl :=
+  match fold ver w32 imm op a b with
+  | some x => some x
+  | none => match σ.still ver w32 op a b with
+    | some x => some x
+    | none => σ.lone w32 op a b
+
+/-- The graph has no operation for this one, or not here: it needs none, or its result is not known. A graph that has the operation is followed there: whoever wrote it may
+have known less. -/
+def KSt.mild (σ : KSt) (ver : Version) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b : Vl) (t : GTree) : Option (KSt × GTree) :=
+  match σ.foldIn ver w32 imm op a b with
+  | some x => some (σ.set d (some x), t)
+  | none => σ.lose op d t
+
 /-- An operation of two operands, and the rest of the tree. -/
 def stepAlu (ver : Version) (σ : KSt) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b : Option Vl) (t : GTree) : Option (KSt × GTree) :=
   match a, b with
@@ -187,10 +228,10 @@ def stepAlu (ver : Version) (σ : KSt) (w32 imm : Bool) (op : AluOp) (d : Reg) (
     | none =>
       match t with
       | .op (.alu w32' imm' op' a' b') t' => if w32 = w32' ∧ op = op' ∧ (w32 = false ∨ ver.explicitSignExt = false) ∧ sameAlu ver op imm a b imm' a' b' = true then
-          some ((σ.gain w32 op a b).set d (some (.v σ.n 0)), t') else σ.lose op d t
+          some ((σ.gain w32 op a b).set d (some (.v σ.n 0)), t') else σ.mild ver w32 imm op d a b t
       -- the graph asks about an operand first
-      | .br _ .gt x (.k _) .miss _ => if op = .add ∧ (x = a ∨ x = b) then none else σ.lose op d t
-      | _ => σ.lose op d t
+      | .br _ .gt x (.k _) .miss _ => if op = .add ∧ (x = a ∨ x = b) then none else σ.mild ver w32 imm op d a b t
+      | _ => σ.mild ver w32 imm op d a b t
   | _, _ => σ.lose op d t
 
 /-- A word that nothing has written yet. -/
@@ -315,9 +356,19 @@ def KSt.learn (σ : KSt) (i : Nat) (z : UInt64) : KSt :=
            cells := σ.cells.map fun c => ⟨c.a.put i z, c.w, c.x.put i z⟩, bnds := σ.bnds.map fun b => ⟨b.a.put i z, b.lo, b.hi⟩ }
 
 /-- What a branch says on the side where `a` equals the constant `b`. -/
+def Vl.swap (i j : Nat) (z : UInt64) : Vl → Vl
+  | .k c => .k c
+  | .v l c => if l = i then .v j (z + c) else .v l c
+def KFrame.swap (i j : Nat) (z : UInt64) (f : KFrame) : KFrame :=
+  { f with ret := f.ret.swap i j z, r6 := f.r6.map (.swap i j z), r7 := f.r7.map (.swap i j z), r8 := f.r8.map (.swap i j z), r9 := f.r9.map (.swap i j z) }
+/-- Variable `i` is worth variable `j` and `z`. -/
+def KSt.swap (σ : KSt) (i j : Nat) (z : UInt64) : KSt :=
+  { σ with regs := σ.regs.map (·.map (.swap i j z)), frames := σ.frames.map (.swap i j z), units := σ.units.map (.swap i j z),
+           cells := σ.cells.map fun c => ⟨c.a.swap i j z, c.w, c.x.swap i j z⟩, bnds := σ.bnds.map fun b => ⟨b.a.swap i j z, b.lo, b.hi⟩ }
 def KSt.equal (σ : KSt) (a b : Vl) : KSt :=
   match a, b with
   | .v i c, .k y => σ.learn i (y - c)
+  | .v i c, .v j d => if j < i then σ.swap i j (d - c) else if i < j then σ.swap j i (c - d) else σ
   | _, _ => σ
 
 /-- `x + d ≤ y`, as numbers: a bound for `x` where `y` has one, and the other way round. -/
@@ -461,10 +512,16 @@ inductive Part where
   deriving DecidableEq, Repr
 
 /-- What each system call reads and writes at most (`none`: anything), and how many of `r1` to `r5` it looks at. -/
+inductive MemFn where
+  | copy | move | set | compare
+  deriving DecidableEq, Repr
+
 structure CallSpec where
   reads : UInt32 → Option (List Part)
   writes : UInt32 → Option (List Part)
   args : UInt32 → Nat
+  /-- The calls that only move or compare bytes: a graph may do these itself. -/
+  direct : UInt32 → Option MemFn := fun _ => none
 
 /-- An address and at most how many bytes, where they are known. -/
 def KSt.range (σ : KSt) (a n : Option Vl) : Option (Vl × Nat) :=

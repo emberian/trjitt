@@ -187,6 +187,73 @@ theorem KRel.learn {i : Nat} {z : UInt64} {p : VmState} (h : ρ.getD i 0 = z) (h
   own := hr.own
   zero := hr.zero
 
+theorem Vl.ev_swap {i j : Nat} {z : UInt64} (h : ρ.getD i 0 = ρ.getD j 0 + z) (x : Vl) : (x.swap i j z).ev ρ = x.ev ρ := by
+  cases x with
+  | k c => rfl
+  | v l c =>
+    simp only [Vl.swap]
+    split
+    · rename_i e; subst e; simp only [Vl.ev, h, UInt64.add_assoc]
+    · rfl
+
+theorem Vl.ok_swap {n i j : Nat} {z : UInt64} {x : Vl} (hj : j < i) (h : x.ok n = true) : (x.swap i j z).ok n = true := by
+  cases x with
+  | k c => rfl
+  | v l c => simp only [Vl.ok, decide_eq_true_eq] at h; simp only [Vl.swap]; split <;> simp only [Vl.ok, decide_eq_true_eq] <;> omega
+
+theorem Is.swap {i j : Nat} {z : UInt64} (hj : j < i) (h : ρ.getD i 0 = ρ.getD j 0 + z) {x : Option Vl} {y : UInt64} (hx : Is ρ x y) : Is ρ (x.map (.swap i j z)) y := by
+  intro v hv
+  rw [Option.map_eq_some_iff] at hv
+  obtain ⟨w, rfl, rfl⟩ := hv
+  exact ⟨Vl.ok_swap hj (hx w rfl).1, by rw [Vl.ev_swap h]; exact (hx w rfl).2⟩
+
+theorem FramesAre.swap {i j : Nat} {z : UInt64} (hj : j < i) (h : ρ.getD i 0 = ρ.getD j 0 + z) {l : List KFrame} {k : List CallFrame} (hF : FramesAre ρ l k) :
+    FramesAre ρ (l.map (.swap i j z)) k := by
+  induction hF with
+  | nil => exact .nil
+  | cons f _ ih => exact .cons ⟨⟨Vl.ok_swap hj f.ret.1, by show _ = ((Vl.swap i j z _).ev ρ).toNat; rw [Vl.ev_swap h]; exact f.ret.2⟩, f.r6.swap hj h, f.r7.swap hj h, f.r8.swap hj h, f.r9.swap hj h, f.r10⟩ ih
+
+theorem bnds_swap {σ : KSt} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {i j : Nat} {z : UInt64} (hj : j < i) (h : ρ.getD i 0 = ρ.getD j 0 + z) : ∀ b ∈ (σ.swap i j z).bnds, BndIs ρ b := by
+  intro b hb'
+  simp only [KSt.swap, List.mem_map] at hb'
+  obtain ⟨d, hd, rfl⟩ := hb'
+  have := hb d hd
+  exact ⟨Vl.ok_swap hj this.a, by rw [Vl.ev_swap h]; exact this.lo, by rw [Vl.ev_swap h]; exact this.hi⟩
+
+/-- A variable that is worth another one and a constant is not needed any more. -/
+theorem KRel.swap {i j : Nat} {z : UInt64} {p : VmState} (hj : j < i) (h : ρ.getD i 0 = ρ.getD j 0 + z) (hr : KRel L σ ρ m p) : KRel L (σ.swap i j z) ρ m p where
+  pc := hr.pc
+  vars := hr.vars
+  psz := hr.psz
+  ssz := by simp [KSt.swap, hr.ssz]
+  regs := by
+    intro r hr'
+    have e : (σ.swap i j z).regs.getD r none = (σ.regs.getD r none).map (.swap i j z) := by
+      simp only [KSt.swap, Array.getD_eq_getD_getElem?, Array.getElem?_map]
+      cases σ.regs[r]? <;> rfl
+    rw [e]; exact (hr.regs r hr').swap hj h
+  frames := hr.frames.swap hj h
+  units := hr.units.swap hj h
+  cells := by
+    intro c hc
+    simp only [KSt.swap, List.mem_map] at hc
+    obtain ⟨d, hd, rfl⟩ := hc
+    have := hr.cells d hd
+    exact ⟨Vl.ok_swap hj this.a, Vl.ok_swap hj this.x, by rw [Vl.ev_swap h, Vl.ev_swap h]; exact this.eq⟩
+  mem := hr.mem
+  bnds := bnds_swap hr.bnds hj h
+  world := hr.world
+  own := hr.own
+  zero := hr.zero
+
+/-- What two values that are the same say of their variables. -/
+theorem swap_of {i j : Nat} {c d : UInt64} (h : ρ.getD i 0 + c = ρ.getD j 0 + d) : ρ.getD i 0 = ρ.getD j 0 + (d - c) := by
+  generalize ρ.getD i 0 = x at *; generalize ρ.getD j 0 = y at *
+  apply UInt64.toBitVec_inj.mp
+  have h := congrArg UInt64.toBitVec h
+  simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub] at h ⊢
+  bv_omega
+
 theorem KRel.equal {a b : Vl} {p : VmState} (h : a.ev ρ = b.ev ρ) (hr : KRel L σ ρ m p) : KRel L (σ.equal a b) ρ m p := by
   unfold KSt.equal
   split
@@ -194,6 +261,12 @@ theorem KRel.equal {a b : Vl} {p : VmState} (h : a.ev ρ = b.ev ρ) (hr : KRel L
     refine hr.learn ?_
     simp only [Vl.ev] at h
     rw [← h, UInt64.add_sub_cancel]
+  · simp only [Vl.ev] at h
+    split
+    · rename_i hj; exact hr.swap hj (swap_of h)
+    split
+    · rename_i hj; exact hr.swap hj (swap_of h.symm)
+    · exact hr
   · exact hr
 
 /-- What a side of a branch says holds there. -/
@@ -237,7 +310,7 @@ theorem KRel.side {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} {p : VmStat
   · exact hr
 
 theorem side_n (σ : KSt) (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : (σ.side w32 c a b yes).n = σ.n := by
-  have e : ∀ a b, (σ.equal a b).n = σ.n := by intro a b; unfold KSt.equal; split <;> rfl
+  have e : ∀ a b, (σ.equal a b).n = σ.n := by intro a b; unfold KSt.equal; split <;> first | rfl | (split <;> first | rfl | (split <;> rfl))
   unfold KSt.side
   split
   · rfl
@@ -254,6 +327,12 @@ theorem side_units {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} (h : jccV 
       refine ⟨v.put i (y - c), by simp [KSt.learn, hv], Vl.ok_put hk, Vl.ev_put ?_ _⟩
       simp only [Vl.ev] at h
       rw [← h, UInt64.add_sub_cancel]
+    · simp only [Vl.ev] at h
+      split
+      · rename_i hj; exact ⟨_, by simp only [KSt.swap, hv]; rfl, Vl.ok_swap hj hk, Vl.ev_swap (swap_of h) _⟩
+      split
+      · rename_i hj; exact ⟨_, by simp only [KSt.swap, hv]; rfl, Vl.ok_swap hj hk, Vl.ev_swap (swap_of h.symm) _⟩
+      · exact ⟨v, hv, hk, rfl⟩
     · exact ⟨v, hv, hk, rfl⟩
   have b : ∀ x y d, ∃ v', (σ.under x y d).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := fun x y d => ⟨v, by rw [(under_same _ _ _ _).2]; exact hv, hk, rfl⟩
   have b' : ∀ a y, ∃ v', (σ.signed a y).units = some v' ∧ v'.ok ρ.size = true ∧ v'.ev ρ = v.ev ρ := fun a y => ⟨v, by rw [(signed_same _ _ _).2]; exact hv, hk, rfl⟩

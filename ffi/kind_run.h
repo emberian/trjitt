@@ -38,6 +38,7 @@ struct TrjittKind {
     uint64_t jnl, jnl_end;              /* addresses */
     uint64_t fp;                        /* what r10 holds: the code's one frame is the 32 KiB below it */
     int copy;                           /* the program calls others: keep a copy, there is no journal */
+    int solid;                          /* the code moves bytes itself where the program asks the runtime: only where no region ends where another starts */
     uint64_t n_own, own[2U * TRJITT_KIND_OWN_MAX];   /* the code's own words: offsets on the stack and lengths */
     uint64_t stats[6];
     uint64_t *reach;                    /* so far up the stack and the heap checked stores may go: these two rise when a run needs more */
@@ -120,6 +121,17 @@ static int kind_keep(KindStore *s, KindBefore *b, uint32_t region, const uint8_t
     if (k == UINT64_MAX) return 0;
     memcpy(s->bytes + k, from + at, (size_t)len);
     ((KindPart *)(void *)(s->bytes + b->parts))[b->n_parts++] = (KindPart){ .region = region, .at = at, .len = len, .kept = k };
+    return 1;
+}
+/* No region of the accounts ends where another one starts (`Solid`, `Trjitt/Decompile/KindMem.lean`). Regions in another order than by address count as touching. */
+static int kind_gaps(const TrjittNativeCtx *c) {
+    uint64_t end = c->input_len ? TRJITT_KIND_INPUT_AT + c->input_len : 0ULL;
+    for (uint64_t i = 0; i < c->ext_regions_count; i++) {
+        const TrjittExtRegion *e = &c->ext_regions_ptr[i];
+        if (e->vm_addr < TRJITT_KIND_INPUT_AT || e->len == 0ULL) continue;
+        if (e->vm_addr <= end || e->len > UINT64_MAX - e->vm_addr) return 0;
+        end = e->vm_addr + e->len;
+    }
     return 1;
 }
 static uint32_t kind_writable(const TrjittExtRegion *e) { return (e->flags & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) != 0U; }
@@ -575,6 +587,7 @@ static void kind_clear(const TrjittKind *k, TrjittNativeCtx *c, const TrjittKind
 static int kind_exec(const TrjittKind *k, TrjittNativeCtx *c, uint32_t flags, KindWalk *walk) {
     if (!k || !c || c->cu < 0 || c->stack_ptr != c->stack_wptr || c->stack_len < TRJITT_KIND_STACK_LEN || c->stack_wlen < TRJITT_KIND_STACK_LEN ||
         !c->syscall_trampoline || (c->ext_regions_count == 0ULL && c->ext_regions_ptr != NULL)) return 0;
+    if (k->solid && !kind_gaps(c)) return 0;
     KindBefore before;
     KindStore *store = NULL;
     uint64_t used = 0ULL, regs[11];
@@ -688,7 +701,7 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
     const uint8_t *p = lean_sarray_cptr(r);
     const uint64_t bytes = (uint64_t)lean_sarray_size(r);
     /* 1; version; the result's word, the units' word; the journal and its pairs; runs, steps, nodes, operations; the size of the text; the address
-     * and the size of the read-only data; 1 if there has to be a copy; what r10 starts with; how many ranges are the code's own, their addresses and lengths; the text; the data */
+     * and the size of the read-only data; 1 if there has to be a copy, and 2 for `solid`; what r10 starts with; how many ranges are the code's own, their addresses and lengths; the text; the data */
     uint64_t h[16] = {0};
     memcpy(h, p, (size_t)(bytes < sizeof(h) ? bytes : sizeof(h)));
     if (h[0] != 1ULL) {
@@ -712,7 +725,8 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
         k->stats[4] = h[10] / 8ULL;
         k->ro_at = h[11];
         k->ro_len = h[12];
-        k->copy = h[13] != 0ULL;
+        k->copy = (h[13] & 1ULL) != 0ULL;
+        k->solid = (h[13] & 2ULL) != 0ULL;
         k->fp = h[14];
         k->n_own = h[15];
         uint64_t own = 0ULL;

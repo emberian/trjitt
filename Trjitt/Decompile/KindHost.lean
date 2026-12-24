@@ -47,8 +47,12 @@ def builtinArgs (h : UInt32) : Nat :=
   else if h == SYS_SOL_MEMCMP || h == SYS_SOL_GET_SYSVAR || h == SYS_SOL_CREATE_PROGRAM_ADDRESS then 4
   else 5
 
+/-- The calls that only move, fill or compare bytes: a graph may do these itself (`KindDirect.lean`). -/
+def builtinDirect (h : UInt32) : Option MemFn :=
+  if h == SYS_SOL_MEMCPY then some .copy else if h == SYS_SOL_MEMMOVE then some .move else if h == SYS_SOL_MEMSET then some .set else if h == SYS_SOL_MEMCMP then some .compare else none
+
 /-- What the runtime's built-in system calls read and write at most. -/
-def builtinSpec : CallSpec := ⟨builtinReads, builtinWrites, builtinArgs⟩
+def builtinSpec : CallSpec := ⟨builtinReads, builtinWrites, builtinArgs, builtinDirect⟩
 
 /-- With calls into other programs. Such a call may look at anything, and it changes no more than the caller's input and accounts: a program that is called
 cannot reach the caller's stack or heap. That a host keeps to this (`Obeys`) is for the host to promise. -/
@@ -56,6 +60,7 @@ def withCalls (C : CallSpec) (calls : List UInt32) : CallSpec where
   reads h := if calls.contains h then none else C.reads h
   writes h := if calls.contains h then some [.beyond 0x400000000] else C.writes h
   args h := if calls.contains h then 5 else C.args h
+  direct h := if calls.contains h then none else C.direct h
 
 /-- What a call into another program may do: look at anything, change the input and the accounts. -/
 def innerSpec : CallSpec := { reads := fun _ => none, writes := fun _ => some [.beyond 0x400000000], args := fun _ => 5 }

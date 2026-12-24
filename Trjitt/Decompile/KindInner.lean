@@ -39,6 +39,12 @@ theorem with_calls_obeys {sys inner : SyscallHandler} {C : CallSpec} (h₁ : Obe
     cases hc : calls.contains h with
     | true => simp only [hc, ↓reduceIte] at hr; cases hr
     | false => simp only [hc, Bool.false_eq_true, ↓reduceIte] at hr ⊢; exact h₁.fixed h hr
+  direct h f hf := by
+    unfold withCalls at hf
+    unfold withInner
+    cases hc : calls.contains h with
+    | true => simp only [hc, ↓reduceIte] at hf; cases hf
+    | false => simp only [hc, Bool.false_eq_true, ↓reduceIte] at hf ⊢; exact h₁.direct h f hf
 
 end Trjitt.Decompile.Kind
 

@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
-import Trjitt.Decompile.KindCall
+import Trjitt.Decompile.KindWords
 
 /-!
 # A tree that follows the program
@@ -13,9 +13,6 @@ what it says then holds whatever comes behind (`kstep_ops`).
 
 namespace Trjitt.Decompile.Kind
 open Sbpf
-
-/-- Operations, and what comes behind. -/
-def wrap (os : List GOp) (t : GTree) : GTree := os.foldr .op t
 
 /-- An operation that gives a value. -/
 def GOp.val : GOp → Nat
@@ -37,6 +34,8 @@ inductive Tracks (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt)
       Tracks P L C A (n + 1) σ (.br w32 c a b yes no)
   /-- A word that the program does not load. -/
   | peek {n σ w a t} : a.ok σ.n = true → σ.fresh a w.bytes.toNat = true → Tracks P L C A n (σ.peek w a) t → Tracks P L C A (n + 1) σ (.op (.load w a) t)
+  /-- A call that moves or compares bytes, done word by word. -/
+  | bytes {n σ ps last σ' os t} : direct P L C σ ps last = some (σ', os) → Tracks P L C A n σ' t → Tracks P L C A (n + charge) σ (wrap os t)
   /-- One instruction with the operations `os`, whatever comes behind them. -/
   | ops {n σ os σ' t} : kstep P L σ (wrap os .miss) = some (.one σ' .miss) → Tracks P L C A n σ' t → Tracks P L C A (n + 1) σ (wrap os t)
 
@@ -84,9 +83,7 @@ variable {σ : KSt}
 
 theorem set_n (σ : KSt) (d : Reg) (x : Option Vl) : (σ.set d x).n = σ.n := rfl
 theorem bound_n (σ : KSt) (a : Vl) (lo hi : UInt64) : (σ.bound a lo hi).n = σ.n := by
-  unfold KSt.bound; split
-  · rfl
-  · split <;> rfl
+  rw [bound_only]
 
 /-- Nothing is taken. -/
 theorem front_id {σ' : KSt} {n : Nat} (h : σ'.n = n) : Front n fun t => some (σ', t) := by
@@ -102,6 +99,12 @@ theorem front_lose (op : AluOp) (d : Reg) : Front σ.n (σ.lose op d) := by
   · exact front_id rfl
   · intro os τ e; cases e
 
+theorem front_mild (ver : Version) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b : Vl) : Front σ.n (σ.mild ver w32 imm op d a b) := by
+  unfold KSt.mild
+  split
+  · exact front_id rfl
+  · exact front_lose op d
+
 theorem front_alu (ver : Version) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b : Option Vl) : Front σ.n (stepAlu ver σ w32 imm op d a b) := by
   unfold stepAlu
   split
@@ -110,13 +113,15 @@ theorem front_alu (ver : Version) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b :
     · intro os τ e
       cases os with
       | nil =>
-        obtain ⟨h1, h2⟩ := front_lose op d [] τ e
+        obtain ⟨h1, h2⟩ := front_mild ver w32 imm op d _ _ [] τ e
         refine ⟨h1, fun t ht => ?_⟩
         have := h2 t ht
         cases t <;> first | (cases ht; done) | exact this
       | cons o l =>
-        have bad : ∀ {τ}, σ.lose op d (wrap (o :: l) .miss) ≠ some (τ, .miss) := by
-          intro τ h; unfold KSt.lose at h; split at h <;> simp [wrap] at h
+        have bad : ∀ {τ x y}, σ.mild ver w32 imm op d x y (wrap (o :: l) .miss) ≠ some (τ, .miss) := by
+          intro τ x y h; unfold KSt.mild KSt.lose at h; split at h
+          · simp [wrap] at h
+          · split at h <;> simp [wrap] at h
         cases o with
         | alu w' i' op' a' b' =>
           simp only [wrap, List.foldr_cons] at e ⊢

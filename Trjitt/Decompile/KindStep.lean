@@ -125,12 +125,15 @@ theorem span_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {
 /-- A range that a value is in. -/
 theorem bnds_bound {σ : KSt} {ρ : Vals} (h : ∀ b ∈ σ.bnds, BndIs ρ b) {a : Vl} {lo hi : UInt64} (ha : a.ok ρ.size = true) (h1 : lo ≤ a.ev ρ) (h2 : a.ev ρ ≤ hi) :
     ∀ b ∈ (σ.bound a lo hi).bnds, BndIs ρ b := by
+  have rest : ∀ i, ∀ b ∈ dropBnd i σ.bnds, BndIs ρ b := fun i b hb => h b (List.mem_filter.mp hb).1
   unfold KSt.bound
   split
   · exact h
   · split
     · rename_i l u hs
       obtain ⟨g1, g2⟩ := span_sound h hs
+      split
+      · exact h
       intro b hb
       rcases List.mem_cons.mp hb with rfl | hb
       · refine ⟨ha, ?_, ?_⟩
@@ -143,26 +146,25 @@ theorem bnds_bound {σ : KSt} {ρ : Vals} (h : ∀ b ∈ σ.bnds, BndIs ρ b) {a
           · exact h2
           · rename_i hu
             rw [UInt64.le_iff_toNat_le, UInt64.toNat_ofNat_of_lt' (Nat.lt_trans (Nat.lt_of_not_le hu) (UInt64.toNat_lt _))]; exact g2
-      · exact h b hb
+      · exact rest _ b hb
     · intro b hb
       rcases List.mem_cons.mp hb with rfl | hb
       · exact ⟨ha, h1, h2⟩
-      · exact h b hb
+      · exact rest _ b hb
 
 theorem bound_only (σ : KSt) (a : Vl) (lo hi : UInt64) : σ.bound a lo hi = { σ with bnds := (σ.bound a lo hi).bnds } := by
   unfold KSt.bound; split
   · rfl
-  · split <;> rfl
+  · split
+    · split <;> rfl
+    · rfl
 
 theorem KRel.bound {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (h : KRel L σ ρ m p) {a : Vl} {lo hi : UInt64} (ha : a.ok ρ.size = true) (h1 : lo ≤ a.ev ρ)
     (h2 : a.ev ρ ≤ hi) : KRel L (σ.bound a lo hi) ρ m p := by
   rw [bound_only]; exact { h with bnds := bnds_bound h.bnds ha h1 h2 }
 
 theorem bound_same (σ : KSt) (a : Vl) (lo hi : UInt64) : (σ.bound a lo hi).n = σ.n ∧ (σ.bound a lo hi).units = σ.units := by
-  unfold KSt.bound
-  split
-  · exact ⟨rfl, rfl⟩
-  · split <;> exact ⟨rfl, rfl⟩
+  rw [bound_only]; exact ⟨rfl, rfl⟩
 
 theorem under_same (σ : KSt) (x y : Vl) (d : Nat) : (σ.under x y d).n = σ.n ∧ (σ.under x y d).units = σ.units := by
   unfold KSt.under
@@ -375,6 +377,120 @@ theorem reach_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) 
     exact ⟨Nat.zero_le _, Nat.le_pred_of_lt (UInt32.toNat_lt _)⟩
   · cases hr
 
+theorem covers_and {h : Nat} {m x : UInt64} (hc : covers h m = true) (hx : x.toNat ≤ h) : x &&& m = x := by
+  unfold covers at hc
+  rw [beq_iff_eq] at hc
+  have hlt : x.toNat < 2 ^ (h.log2 + 1) := Nat.lt_of_le_of_lt hx Nat.lt_log2_self
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_and]
+  generalize h.log2 + 1 = k at *
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_and]
+  by_cases hi : i < k
+  · have := congrArg (·.testBit i) hc
+    simp only [Nat.testBit_and, Nat.testBit_two_pow_sub_one, hi, decide_true, Bool.true_and] at this
+    rw [this, Bool.and_true]
+  · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by decide) (by omega))), Bool.false_and]
+
+theorem low_small {x : UInt64} (h : x.toNat < 2 ^ 32) : x.toUInt32.toUInt64 = x := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt32.toNat_toUInt64, UInt64.toNat_toUInt32]
+  exact Nat.mod_eq_of_lt h
+
+theorem still_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {ver : Version} {w32 imm : Bool} {op : AluOp} {a b x : Vl} (h : σ.still ver w32 op a b = some x) :
+    (x = a ∨ x = b) ∧ aluV ver w32 imm op (a.ev ρ) (b.ev ρ) = some (x.ev ρ) := by
+  unfold KSt.still at h
+  split at h
+  · split at h
+    · rename_i hc; subst hc; cases h; exact ⟨.inl rfl, by simp [aluV, evalAlu64, Vl.ev]⟩
+    · cases h
+  · split at h
+    · rename_i hc; subst hc; cases h; exact ⟨.inl rfl, by simp [aluV, evalAlu64, Vl.ev]⟩
+    · cases h
+  · split at h
+    · rename_i hc; subst hc; cases h; exact ⟨.inl rfl, by simp [aluV, evalAlu64, Vl.ev]⟩
+    · cases h
+  · split at h
+    · rename_i hc; subst hc; cases h; exact ⟨.inl rfl, by simp [aluV, evalAlu64, Vl.ev]⟩
+    · cases h
+  · split at h
+    · rename_i hc; subst hc; cases h; exact ⟨.inl rfl, by simp [aluV, evalAlu64, Vl.ev]⟩
+    split at h
+    · rename_i hc; subst hc; cases h; exact ⟨.inr rfl, by simp [aluV, evalAlu64, Vl.ev]⟩
+    · cases h
+  · split at h
+    · rename_i hc; subst hc; cases h; exact ⟨.inr rfl, by simp [aluV, evalAlu64, Vl.ev.eq_1]⟩
+    · cases h
+  · split at h
+    · rename_i hc; subst hc; cases h; exact ⟨.inr rfl, by simp [aluV, evalAlu64, Vl.ev.eq_1]⟩
+    · cases h
+  · split at h
+    · rename_i hc; subst hc; cases h; exact ⟨.inl rfl, by simp [aluV, evalAlu64, Vl.ev.eq_1]⟩
+    · cases h
+  · split at h
+    · rename_i hc; subst hc; cases h; exact ⟨.inl rfl, by simp [aluV, evalAlu64, Vl.ev.eq_1]⟩
+    · cases h
+  · rename_i m
+    rw [Option.bind_eq_some_iff] at h
+    obtain ⟨s, hs, h⟩ := h
+    split at h
+    · rename_i hc; cases h
+      exact ⟨.inl rfl, by simp only [aluV, evalAlu64, Bool.false_eq_true, ↓reduceIte, Vl.ev.eq_1]; rw [covers_and hc (span_sound hb hs).2]⟩
+    · cases h
+  · rename_i m
+    rw [Option.bind_eq_some_iff] at h
+    obtain ⟨s, hs, h⟩ := h
+    split at h
+    · rename_i hc; cases h
+      have g := (span_sound hb hs).2
+      refine ⟨.inl rfl, ?_⟩
+      simp only [aluV, evalAlu32, ↓reduceIte, Vl.ev.eq_1, Option.some.injEq]
+      rw [← UInt64.toUInt32_and, covers_and hc.2 g]
+      exact low_small (Nat.lt_of_le_of_lt g hc.1)
+    · cases h
+  · rw [Option.bind_eq_some_iff] at h
+    obtain ⟨s, hs, h⟩ := h
+    split at h
+    · rename_i hc; cases h
+      refine ⟨.inr rfl, ?_⟩
+      simp only [aluV, evalAlu32, ↓reduceIte, hc.2, Bool.and_false, Bool.false_eq_true, Option.some.injEq]
+      exact low_small (Nat.lt_of_le_of_lt (span_sound hb hs).2 hc.1)
+    · cases h
+  · cases h
+
+/-- What needs no operation is a value that is known, and it is the result. -/
+theorem foldIn_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {ver : Version} {w32 imm : Bool} {op : AluOp} {a b x : Vl} {n : Nat} (h : σ.foldIn ver w32 imm op a b = some x)
+    (h1 : a.ok n = true) (h2 : b.ok n = true) : x.ok n = true ∧ aluV ver w32 imm op (a.ev ρ) (b.ev ρ) = some (x.ev ρ) := by
+  unfold KSt.foldIn at h
+  split at h
+  · rename_i y hf; cases h; exact fold_sound ρ hf h1 h2
+  split at h
+  · rename_i y hs; cases h
+    obtain ⟨g1, g2⟩ := still_sound (imm := imm) hb hs
+    exact ⟨by rcases g1 with rfl | rfl <;> assumption, g2⟩
+  unfold KSt.lone at h
+  split at h
+  · cases h
+  rename_i hw
+  have hw : w32 = false := by simpa using hw
+  subst hw
+  rw [Option.bind_eq_some_iff] at h
+  obtain ⟨⟨l, u⟩, hr, h⟩ := h
+  dsimp only at h
+  split at h
+  · rename_i hc; cases h
+    refine ⟨rfl, ?_⟩
+    have hcalm : calm op = true := by unfold KSt.reach at hr; split at hr <;> first | rfl | cases hr
+    obtain ⟨z, hz⟩ := calm_sound hcalm ver false imm (a.ev ρ) (b.ev ρ)
+    obtain ⟨g1, g2⟩ := reach_sound hb (.inl rfl) hz hr
+    rw [hz]
+    congr 1
+    apply UInt64.toNat_inj.mp
+    show _ = (UInt64.ofNat u).toNat
+    rw [UInt64.toNat_ofNat_of_lt' hc.2]; omega
+  · cases h
+
 theorem gain_same (σ : KSt) (w32 : Bool) (op : AluOp) (a b : Vl) : (σ.gain w32 op a b).n = σ.n + 1 ∧ (σ.gain w32 op a b).units = σ.units := by
   unfold KSt.gain
   split
@@ -418,6 +534,19 @@ theorem stepAlu_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w32 imm : Bool}
       obtain ⟨v, hv⟩ := calm_sound hc ver w32 imm x y
       exact ⟨v, hv, hr.setReg (by omega) (fun _ h => nomatch h)⟩
     · cases h
+  have mild : ∀ a' b' t, a = some a' → b = some b' → σ.mild ver w32 imm op d a' b' t = some (σ', t') → ∃ ρ', gtree ver t ρ m = gtree ver t' ρ' m ∧ ρ'.size = σ'.n ∧ σ'.units = σ.units ∧ Grows ρ ρ' ∧
+      ∀ p x y, Is ρ a x → Is ρ b y → KRel L σ ρ m p → ∃ v, aluV ver w32 imm op x y = some v ∧ KRel L σ' ρ' m (p.setReg d v) := by
+    intro a' b' t ea eb h
+    unfold KSt.mild at h
+    split at h
+    · rename_i v hf
+      cases h
+      refine ⟨ρ, rfl, hn, rfl, .refl ρ, fun p x y ha hb hr => ?_⟩
+      obtain ⟨ha1, ha2⟩ := ha a' ea
+      obtain ⟨hb1, hb2⟩ := hb b' eb
+      obtain ⟨h1, h2⟩ := foldIn_sound hr.bnds hf ha1 hb1
+      exact ⟨v.ev ρ, by rw [ha2, hb2, h2], hr.setReg (by omega) (fun w hw => by cases hw; exact ⟨h1, rfl⟩)⟩
+    · exact lost t h
   unfold stepAlu at hs
   split at hs
   · rename_i a b
@@ -444,11 +573,11 @@ theorem stepAlu_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w32 imm : Bool}
             obtain ⟨g1, g2⟩ := gain_same σ w32 op a b
             refine .inr ⟨ρ.push z, rfl, by simp [KSt.set, g1, hn], by simp [KSt.set, g2], .push ρ z, fun p x y ha hb hr => ?_⟩
             exact ⟨z, by rw [(ha a rfl).2, (hb b rfl).2, hz], (hr.gain hx hz).setReg (by omega) (Is.new z hr.vars)⟩
-        · exact .inr (lost _ hs)
+        · exact .inr (mild _ _ _ rfl rfl hs)
       · split at hs
         · cases hs
-        · exact .inr (lost _ hs)
-      · exact .inr (lost _ hs)
+        · exact .inr (mild _ _ _ rfl rfl hs)
+      · exact .inr (mild _ _ _ rfl rfl hs)
   · exact .inr (lost _ hs)
 
 /-! ## Two addresses -/

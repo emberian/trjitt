@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindHost
 import Trjitt.Decompile.KindSlices
+import Trjitt.Decompile.KindCall
 
 /-!
 # The runtime's system calls keep to what is said of them
@@ -455,13 +456,203 @@ theorem Two.builtin (hash : UInt32) (hr : ArgsAre hash a b) (hS : ∀ x, S x →
 
 end
 
+/-! ## Calls that move or compare bytes -/
+
+section
+variable {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false)
+
+theorem toUInt64_pos {c : Int64} (h : 0 ≤ c.toInt) : (c.toUInt64.toNat : Int) = c.toInt := by
+  have h1 : c.toUInt64.toNat = c.toBitVec.toNat := rfl
+  have h2 : c.toInt = c.toBitVec.toInt := rfl
+  have h3 := c.toBitVec.isLt
+  have h4 := BitVec.toInt_eq_toNat_cond c.toBitVec
+  rw [h1, h2]
+  rw [h2] at h
+  split at h4 <;> omega
+
+theorem cost_ten {n : UInt64} (h : n.toNat ≤ 2048) : memOpCuCost n = 10 := by
+  have e : (n / 250).toNat = n.toNat / 250 := UInt64.toNat_div n 250
+  have hlt : ¬ n / 250 ≥ 10 := by
+    rw [ge_iff_le, UInt64.le_iff_toNat_le, e]
+    have : (10 : UInt64).toNat = 10 := rfl
+    omega
+  unfold memOpCuCost
+  exact ite_eq_right hlt
+
+theorem consume_ten {p : VmState} (h : 10 ≤ p.cu.toInt) : consumeCu p 10 = some { p with cu := p.cu - 10 } := by
+  have h1 := toUInt64_pos (c := p.cu) (by omega)
+  have a : ¬ p.cu < 0 := by rw [Int64.lt_iff_toInt_lt]; have : (0 : Int64).toInt = 0 := rfl; omega
+  have b : ¬ (10 : UInt64) > p.cu.toUInt64 := by
+    rw [gt_iff_lt, UInt64.lt_iff_toNat_lt]; have : (10 : UInt64).toNat = 10 := rfl; omega
+  unfold consumeCu
+  rw [ite_eq_right (by simp [a, b])]
+  rfl
+
+include hg in
+theorem locate_of_place {m : GuestMem} {v l : UInt64} {ix : RIx} {o : Nat} (h : place m v l = some (ix, o)) (hr : ix ≠ .flat .rodata) : ∃ d, dix d = ix ∧ locateWrite c.vm m v l = some (d, o) := by
+  unfold locateWrite
+  unfold place at h
+  rw [sliceOffset_flat hg]
+  cases h1 : m.stack.offsetOf v l with
+  | some o => rw [h1] at h; cases h; exact ⟨.stack, rfl, rfl⟩
+  | none => rw [h1] at h; cases h2 : m.input.offsetOf v l with
+    | some o => rw [h2] at h; cases h; exact ⟨.input, rfl, rfl⟩
+    | none => rw [h2] at h; cases h3 : m.heap.offsetOf v l with
+      | some o => rw [h3] at h; cases h; exact ⟨.heap, rfl, rfl⟩
+      | none => rw [h3] at h; cases h4 : m.rodata.offsetOf v l with
+        | some o => rw [h4] at h; cases h; exact absurd rfl hr
+        | none => rw [h4] at h; cases h5 : findExtRegionIdx m.extRegions v l with
+          | none => rw [h5] at h; cases h
+          | some q => rw [h5] at h; cases h; exact ⟨.ext q.1, rfl, rfl⟩
+
+theorem not_zero {n : UInt64} (h : 0 < n.toNat) : ¬ (n == 0) = true := by
+  intro e; have : n = 0 := by simpa using e
+  subst this; simp at h
+
+include hg in
+theorem blit_put {m g : GuestMem} {v l : UInt64} {ix : RIx} {o so : Nat} {b : ByteArray} (hl : 0 < l.toNat) (hp : place m v l = some (ix, o)) (hr : ix ≠ .flat .rodata)
+    (hw : (regionAt m ix).writable = true) (hb : so + l.toNat ≤ b.size) (h : Put m ix o l.toNat (fun i => b.get! (so + i)) g) : blitGuestSliceFrom c.vm m v b so l = some g := by
+  obtain ⟨d, rfl, hd⟩ := locate_of_place hg hp hr
+  obtain ⟨-, p2, -⟩ := place_spec hp
+  unfold blitGuestSliceFrom
+  rw [ite_eq_right (not_zero hl), hd]
+  simp only [region_dix, setSlice_dix, hw, ↓reduceIte]
+  congr 1
+  refine Put.one ⟨_, rfl, blitBytesSlice_size .., fun j _ => ?_⟩ h fun _ _ => rfl
+  rw [blit_get _ _ _ _ _ _ hb p2]
+
+include hg in
+theorem fill_put {m g : GuestMem} {v l : UInt64} {x : UInt8} {ix : RIx} {o : Nat} (hl : 0 < l.toNat) (hp : place m v l = some (ix, o)) (hr : ix ≠ .flat .rodata)
+    (hw : (regionAt m ix).writable = true) (h : Put m ix o l.toNat (fun _ => x) g) : fillGuestSlice c.vm m v l x = some g := by
+  obtain ⟨d, rfl, hd⟩ := locate_of_place hg hp hr
+  obtain ⟨-, p2, -⟩ := place_spec hp
+  unfold fillGuestSlice
+  rw [ite_eq_right (not_zero hl), hd]
+  simp only [region_dix, setSlice_dix, hw, ↓reduceIte]
+  congr 1
+  refine Put.one ⟨_, rfl, fillBytes_size .., fun j _ => ?_⟩ h fun _ _ => rfl
+  exact (fill_go_get o x l.toNat _ p2 j : (fillBytesSpec.go o x l.toNat _).get! j = if o ≤ j ∧ j < o + l.toNat then (fun _ : Nat => x) (j - o) else _)
+
+theorem compare_same {b b' : ByteArray} : ∀ (n o o' : Nat), (∀ i, i < n → b.get! (o + i) = b'.get! (o' + i)) → compareBytesDiffAt.go b b' o o' n = 0
+  | 0, _, _, _ => rfl
+  | n + 1, o, o', h => by
+    unfold compareBytesDiffAt.go
+    have h0 := h 0 (by omega)
+    simp only [Nat.add_zero] at h0
+    dsimp only
+    rw [h0, ite_eq_right (by simp)]
+    exact compare_same n (o + 1) (o' + 1) fun i hi => by have := h (i + 1) (by omega); rwa [show o + (i + 1) = o + 1 + i by omega, show o' + (i + 1) = o' + 1 + i by omega] at this
+
+include hg in
+/-- **The runtime's handler does what a direct call does.** -/
+theorem builtin_direct {h : UInt32} {f : MemFn} (hf : builtinDirect h = some f) {p : VmState} {m : GuestMem} (h0 : 0 < p.regs[3]!.toNat) (h1 : p.regs[3]!.toNat ≤ 2048) (hcu : 10 ≤ p.cu.toInt)
+    (hm : Moved f p m) : solanaBuiltinSyscallHandler c h p = .cont { p.setReg 0 0 with mem := m, cu := p.cu - 10 } := by
+  have hcost : memOpCuCost (p.getReg 3) = 10 := cost_ten h1
+  have read : ∀ {v : UInt64} {ix : RIx} {o : Nat}, place p.mem v p.regs[3]! = some (ix, o) → resolveReadSlice c.vm p.mem v p.regs[3]! = some ((regionAt p.mem ix).data, o) := fun hp => by
+    rw [resolve_place hg _ _ _ (not_zero h0), hp]; rfl
+  have copy : ∀ g, g = MemFn.copy ∨ g = .move → Moved g p m → (g = .copy → ¬ (p.regs[3]! > 0 && absDiffU64 p.regs[1]! p.regs[2]! < p.regs[3]!) = true) ∧
+      ∃ b o, resolveReadSlice c.vm p.mem p.regs[2]! p.regs[3]! = some (b, o) ∧ blitGuestSliceFrom c.vm p.mem p.regs[1]! b o p.regs[3]! = some m := by
+    intro g hgc hm
+    have key : ∃ ix o jx o', place p.mem p.regs[1]! p.regs[3]! = some (ix, o) ∧ ix ≠ .flat .rodata ∧ (regionAt p.mem ix).writable = true ∧ place p.mem p.regs[2]! p.regs[3]! = some (jx, o') ∧
+          (g = .copy → p.regs[1]!.toNat + p.regs[3]!.toNat ≤ p.regs[2]!.toNat ∨ p.regs[2]!.toNat + p.regs[3]!.toNat ≤ p.regs[1]!.toNat) ∧
+          Put p.mem ix o p.regs[3]!.toNat (fun i => (regionAt p.mem jx).data.get! (o' + i)) m := by
+      rcases hgc with rfl | rfl <;> exact hm
+    obtain ⟨ix, o, jx, o', p1, p2, p3, p4, p5, p6⟩ := key
+    refine ⟨fun e hc => ?_, _, _, read p4, blit_put hg h0 p1 p2 p3 (place_spec p4).2.1 p6⟩
+    rw [Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq] at hc
+    have hc := UInt64.lt_iff_toNat_lt.mp hc.2
+    have p5 := p5 e
+    unfold absDiffU64 at hc
+    split at hc
+    · rename_i hle; rw [UInt64.toNat_sub_of_le _ _ hle] at hc; have := UInt64.le_iff_toNat_le.mp hle; omega
+    · rename_i hle
+      have hle : p.regs[1]! ≤ p.regs[2]! := by rw [UInt64.le_iff_toNat_le]; rw [ge_iff_le, UInt64.le_iff_toNat_le] at hle; omega
+      rw [UInt64.toNat_sub_of_le _ _ hle] at hc; have := UInt64.le_iff_toNat_le.mp hle; omega
+  unfold builtinDirect at hf
+  unfold solanaBuiltinSyscallHandler
+  dsimp only
+  split at hf
+  · rename_i e; have e : h = SYS_SOL_MEMCPY := by simpa using e
+    subst e; cases hf
+    obtain ⟨g1, b, o, g2, g3⟩ := copy _ (.inl rfl) hm
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide), hcost, consume_ten hcu]
+    dsimp only
+    erw [ite_eq_right (g1 rfl)]
+    erw [g2]; dsimp only; erw [g3]; rfl
+  split at hf
+  · rename_i e; have e : h = SYS_SOL_MEMMOVE := by simpa using e
+    subst e; cases hf
+    obtain ⟨-, b, o, g2, g3⟩ := copy _ (.inr rfl) hm
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide), hcost, consume_ten hcu]
+    dsimp only
+    erw [g2]; dsimp only; erw [g3]; rfl
+  split at hf
+  · rename_i e; have e : h = SYS_SOL_MEMSET := by simpa using e
+    subst e; cases hf
+    obtain ⟨ix, o, p1, p2, p3, p4⟩ := hm
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide), hcost, consume_ten hcu]
+    dsimp only
+    erw [fill_put hg h0 p1 p2 p3 p4]; rfl
+  split at hf
+  · rename_i e; have e : h = SYS_SOL_MEMCMP := by simpa using e
+    subst e; cases hf
+    obtain ⟨ix, o, jx, o', p1, p2, p3, p4, ⟨r, o4, hr, p5, p6⟩, p7⟩ := hm
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide),
+      hcost, consume_ten hcu]
+    dsimp only
+    erw [read p1]; dsimp only; erw [read p2]; dsimp only
+    have hz : compareBytesDiffAt (regionAt p.mem ix).data o (regionAt p.mem jx).data o' p.regs[3]!.toNat = 0 := compare_same _ _ _ p3
+    erw [hz]
+    have hro : RIx.flat r ≠ .flat .rodata := by rcases hr with rfl | rfl <;> intro e <;> cases e
+    have hwr : writeGuestSlice c.vm p.mem p.regs[4]! (le32Bytes (0 : Int32).toUInt32) = some m := by
+      unfold writeGuestSlice
+      have hs : (le32Bytes (0 : Int32).toUInt32).size = 4 := rfl
+      rw [ite_eq_right (by rw [hs]; decide), ite_eq_right (by rw [hs]; decide), hs]
+      have p5' : place p.mem p.regs[4]! MemWidth.b4.bytes = some (.flat r, o4) := p5
+      refine blit_put hg (by decide) p5 hro (store_writable p7 p5') (by rw [hs]; decide) ?_
+      obtain ⟨kx, k, q1, rfl⟩ := store_place p7
+      rw [p5'] at q1; cases q1
+      obtain ⟨-, q2, -⟩ := place_spec p5'
+      refine ⟨_, rfl, writeBytesLE_size .., fun j _ => ?_⟩
+      rw [Sym.writeBytesLE_get! _ _ _ _ _ q2]
+      by_cases hj : o4 ≤ j ∧ j < o4 + MemWidth.b4.bytes.toNat
+      · rw [ite_eq_left hj, ite_eq_left (by exact hj), Nat.zero_add]
+        exact (Sym.le32_zero _ (by have : MemWidth.b4.bytes.toNat = 4 := rfl; omega)).symm
+      · rw [ite_eq_right hj, ite_eq_right (by exact hj)]
+    erw [hwr]
+    dsimp only
+    have hal : hostAligned c p.mem p.regs[4]! 4 4 = true := by
+      obtain ⟨a1, -, -⟩ := place_spec p5
+      have a2 : o4 % 4 = 0 := by omega
+      have a3 : hostOffset c p.mem p.regs[4]! 4 = o4 := by
+        unfold hostOffset
+        rw [sliceOffset_flat hg]
+        unfold place at p5
+        cases b1 : p.mem.stack.offsetOf p.regs[4]! 4 with
+        | some o => rw [b1] at p5; cases p5; rfl
+        | none => rw [b1] at p5; cases b2 : p.mem.input.offsetOf p.regs[4]! 4 with
+          | some o => rw [b2] at p5; cases p5; rcases hr with e | e <;> cases e
+          | none => rw [b2] at p5; cases b3 : p.mem.heap.offsetOf p.regs[4]! 4 with
+            | some o => rw [b3] at p5; cases p5; rfl
+            | none => rw [b3] at p5; cases b4 : p.mem.rodata.offsetOf p.regs[4]! 4 with
+              | some o => rw [b4] at p5; cases p5; rcases hr with e | e <;> cases e
+              | none => rw [b4] at p5; cases b5 : findExtRegionIdx p.mem.extRegions p.regs[4]! 4 with
+                | none => rw [b5] at p5; cases p5
+                | some q => rw [b5] at p5; cases p5
+      unfold hostAligned
+      rw [a3, a2]; simp
+    erw [hal]; rfl
+  · cases hf
+
+end
+
 /-! ## The promise -/
 
 theorem le5 (h : UInt32) : builtinArgs h ≤ 5 := by
   unfold builtinArgs; repeat' split
   all_goals decide
 
-theorem obeys_of {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false) {C : CallSpec} (hR : C.reads = builtinReads) (hN : C.args = builtinArgs)
+theorem obeys_of {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false) {C : CallSpec} (hR : C.reads = builtinReads) (hN : C.args = builtinArgs) (hM : C.direct = builtinDirect)
     (hW : ∀ h regs m x, InParts regs m (builtinWrites h) x → InParts regs m (C.writes h) x)
     (hD : ∀ h, h = SYS_SOL_CREATE_PROGRAM_ADDRESS ∨ h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS →
       ∀ regs m d x, Within regs[4]! (c.crypto.sha256 d).size x → InParts regs m (C.writes h) x) :
@@ -497,18 +688,20 @@ theorem obeys_of {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false) {C : 
     rcases e with e | ⟨x, e⟩ <;> rw [e] at k
     · exact k.1.wrote.fixed
     · exact k.2.fixed
+  case direct => exact fun h f hf p m _ h0 h1 hcu hm => builtin_direct hg (by rw [← hM]; exact hf) h0 h1 hcu hm
 
 /-- **The runtime's system calls read and write no more than `builtinSpec` says**, where digests have at most 32 bytes. -/
 theorem builtin_obeys (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false) (hd : ∀ m, (c.crypto.sha256 m).size ≤ 32) :
     Obeys (solanaBuiltinSyscallHandler c) builtinSpec := by
-  refine obeys_of hg rfl rfl (fun _ _ _ _ => id) fun h g regs m d x hx => ?_
+  refine obeys_of hg rfl rfl rfl (fun _ _ _ _ => id) fun h g regs m d x hx => ?_
   have hx : (Part.fixed 4 32).has regs m x := ⟨hx.1, Nat.lt_of_lt_of_le hx.2 (Nat.add_le_add_left (hd d) _)⟩
   rcases g with rfl | rfl <;> exact ⟨.fixed 4 32, by decide, hx⟩
 
 theorem solana_obeys (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false) (hc : c.crypto = {}) : Obeys (solanaBuiltinSyscallHandler c) builtinSpec :=
   builtin_obeys c hg fun m => by rw [hc]; exact Nat.le_of_eq (sha256_size m)
 
-#trjitt_verify_axioms builtin_obeys
-#trjitt_verify_axioms solana_obeys
 
 end Trjitt.Decompile.Kind
+
+#trjitt_verify_axioms Trjitt.Decompile.Kind.builtin_obeys
+#trjitt_verify_axioms Trjitt.Decompile.Kind.solana_obeys

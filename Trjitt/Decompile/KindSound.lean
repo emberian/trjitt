@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
-import Trjitt.Decompile.KindTrack
+import Trjitt.Decompile.KindDirect
 
 /-!
 # What an accepted graph is worth
@@ -31,6 +31,13 @@ theorem Steps.run {k n : Nat} {p q : VmState} (h : Steps P sys k p q) : runFuel 
   | nil => simp
   | cons h _ ih => rw [Nat.add_right_comm, runFuel, h]; exact ih
 
+/-- The machine comes from one state to the other. -/
+def Reach (P : VerifiedProgram) (sys : SyscallHandler) (p q : VmState) : Prop := ∃ k, Steps P sys k p q
+
+theorem Reach.refl (p : VmState) : Reach P sys p p := ⟨0, .nil p⟩
+theorem Reach.cons {p q r : VmState} (h : stepInsn P sys p = .cont q) : Reach P sys q r → Reach P sys p r := fun ⟨k, g⟩ => ⟨k + 1, .cons h g⟩
+theorem Reach.trans {p q r : VmState} : Reach P sys p q → Reach P sys q r → Reach P sys p r := fun ⟨_, h⟩ ⟨_, g⟩ => ⟨_, Steps.trans h g⟩
+
 /-- `k` less, in 64 bits. -/
 def less (u : UInt64) (k : Nat) : UInt64 := u - UInt64.ofNat k
 
@@ -44,6 +51,11 @@ theorem less_less (u : UInt64) (j k : Nat) : less (less u j) k = less u (j + k) 
   simp only [less, UInt64.ofNat_add, sub_two]
 theorem less_succ (u : UInt64) (k : Nat) : less u (k + 1) = less (u + (0 - 1)) k := by
   rw [Nat.add_comm, ← less_less, sub_one']; rfl
+theorem less_charge (u : UInt64) (k : Nat) : less u (k + charge) = less (u + (0 - 11)) k := by
+  have e : less u charge = u + (0 - 11) := by
+    show u - 11 = u + (0 - 11)
+    apply UInt64.toBitVec_inj.mp; simp only [UInt64.toBitVec_sub, UInt64.toBitVec_add, UInt64.toBitVec_ofNat]; bv_omega
+  rw [Nat.add_comm, ← less_less, e]
 theorem less_toNat (u : UInt64) (k : Nat) (h : k < 2 ^ 64) : (less u k).toNat = (u.toNat + (2 ^ 64 - k)) % 2 ^ 64 := by
   have : (UInt64.ofNat k).toNat = k := UInt64.toNat_ofNat_of_lt' h
   rw [less, UInt64.toNat_sub, this, Nat.add_comm]
@@ -57,11 +69,11 @@ def Units (A : Array KSt) (u : UInt64) (k : Nat) : Res → Prop
 /-- The return data is as it was. -/
 def SameData (p q : VmState) : Prop := q.returnData = p.returnData ∧ q.returnProgramId = p.returnProgramId
 
-/-- What the program does while the graph runs a tree: `k` instructions, the last of them the call or the exit. -/
+/-- What the program does while the graph runs a tree, for `k` units. The last instruction is the call or the exit. -/
 def Does (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (C : CallSpec) (A : Array KSt) (p : VmState) (k : Nat) : Res → Prop
-  | .jump j ρ' m' => ∃ q, Steps P sys k p q ∧ q.cu.toInt = p.cu.toInt - k ∧ SameData p q ∧ ∀ τ, A[j]? = some τ → KRel L τ ρ' m' q
-  | .done r _ m' => ∃ q z, Steps P sys (k - 1) p q ∧ stepInsn P sys q = .halt .ok z ∧ z.getReg 0 = r ∧ z.cu.toInt = p.cu.toInt - k ∧ SameData p z ∧ World L z.mem ∧ MemRel (OwnAddr L) z.mem m'
-  | .call h rs v j args ρ' m' => ∃ q σ regs u, Steps P sys (k - 1) p q ∧ 0 < q.cu ∧ q.cu.toInt = p.cu.toInt - (k - 1 : Nat) ∧ SameData p q ∧ KRel L σ ρ' m' q ∧
+  | .jump j ρ' m' => ∃ q, Reach P sys p q ∧ q.cu.toInt = p.cu.toInt - k ∧ SameData p q ∧ ∀ τ, A[j]? = some τ → KRel L τ ρ' m' q
+  | .done r _ m' => ∃ q z, Reach P sys p q ∧ stepInsn P sys q = .halt .ok z ∧ z.getReg 0 = r ∧ z.cu.toInt = p.cu.toInt - k ∧ SameData p z ∧ World L z.mem ∧ MemRel (OwnAddr L) z.mem m'
+  | .call h rs v j args ρ' m' => ∃ q σ regs u, Reach P sys p q ∧ 0 < q.cu ∧ q.cu.toInt = p.cu.toInt - (k - 1 : Nat) ∧ SameData p q ∧ KRel L σ ρ' m' q ∧
       callOk P C A σ (.call h regs u j args) = true ∧ rs = regs.map (·.ev ρ') ∧ v = u.ev ρ'
 
 /-- Not a jump: then the last instruction is counted. -/
@@ -69,9 +81,9 @@ def Res.ends : Res → Prop
   | .jump .. => False
   | _ => True
 
-theorem Does.cons {C : CallSpec} {A : Array KSt} {p q : VmState} {k : Nat} (h : stepInsn P sys p = .cont q) (hc : 0 < p.cu) (hq : q.cu = p.cu - 1) (hd : SameData p q) :
-    ∀ {res : Res}, (res.ends → 0 < k) → Does P sys L C A q k res → Does P sys L C A p (k + 1) res := by
-  have hcu : q.cu.toInt = p.cu.toInt - 1 := by rw [hq]; exact cu_pred hc
+/-- An instruction that takes `c` units, in front. -/
+theorem Does.cons {C : CallSpec} {A : Array KSt} {p q : VmState} {k c : Nat} (h : stepInsn P sys p = .cont q) (hcu : q.cu.toInt = p.cu.toInt - c) (hd : SameData p q) :
+    ∀ {res : Res}, (res.ends → 0 < k) → Does P sys L C A q k res → Does P sys L C A p (k + c) res := by
   have tr : ∀ {z}, SameData q z → SameData p z := fun h => ⟨h.1.trans hd.1, h.2.trans hd.2⟩
   intro res
   cases res with
@@ -80,16 +92,11 @@ theorem Does.cons {C : CallSpec} {A : Array KSt} {p q : VmState} {k : Nat} (h : 
     exact ⟨z, .cons h h1, by omega, tr h3, h4⟩
   | done r v m' =>
     rintro hk ⟨z, w, h1, h2, h3, h4, h5, h6⟩
-    have := hk trivial
-    refine ⟨z, w, ?_, h2, h3, by omega, tr h5, h6⟩
-    rw [show k + 1 - 1 = (k - 1) + 1 by omega]
-    exact .cons h h1
-  | call c rs v j args ρ' m' =>
+    exact ⟨z, w, .cons h h1, h2, h3, by omega, tr h5, h6⟩
+  | call x rs v j args ρ' m' =>
     rintro hk ⟨z, σ, regs, u, h1, h2, h3, h4, h5⟩
     have := hk trivial
-    refine ⟨z, σ, regs, u, ?_, h2, by omega, tr h4, h5⟩
-    rw [show k + 1 - 1 = (k - 1) + 1 by omega]
-    exact .cons h h1
+    exact ⟨z, σ, regs, u, .cons h h1, h2, by omega, tr h4, h5⟩
 
 theorem kstep_notcall {σ : KSt} {t : GTree} {nxt : Next} (h : kstep P L σ t = some nxt) (x : UInt32) : P.insns[σ.pc]! ≠ some (.callSyscall x) := by
   intro e
@@ -117,7 +124,7 @@ theorem step_data {p q : VmState} (h : stepInsn P sys p = .cont q) (hi : ∀ x, 
 
 set_option maxRecDepth 4000 in
 /-- **A tree**: the program follows it to its end. -/
-theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A : Array KSt} (hA : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → τ.wf L = true ∧ τ.units.isSome = true)
+theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} (hC : Obeys sys C) {A : Array KSt} (hA : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → τ.wf L = true ∧ τ.units.isSome = true)
     {n : Nat} {σ : KSt} {t : GTree} (h : Tracks P L C A n σ t) : ∀ {ρ : Vals} {m : GuestMem} {res : Res} {v : Vl}, gtree P.version t ρ m = some res → ρ.size = σ.n →
       σ.units = some v → v.ok ρ.size = true → ∃ k, k ≤ n ∧ Units A (v.ev ρ) k res ∧ ∀ p, KRel L σ ρ m p → (k : Int) ≤ p.cu.toInt → Does P sys L C A p k res := by
   -- one instruction, and what comes behind it
@@ -143,7 +150,7 @@ theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A
     · have hpos := cu_steps hcu (Nat.succ_pos k)
       obtain ⟨p', s1, s2, s3⟩ := f4 p hpos hr
       have hcu' : p'.cu.toInt = p.cu.toInt - 1 := by rw [s2]; exact cu_pred hpos
-      exact Does.cons s1 hpos s2 (step_data s1 (by rw [hr.pc]; exact hns)) hends (h3 p' s3 (by omega))
+      exact Does.cons (c := 1) s1 hcu' (step_data s1 (by rw [hr.pc]; exact hns)) hends (h3 p' s3 (by omega))
   induction h with
   | miss => intro ρ m res v ht; simp [gtree] at ht
   | @jump n σ j args τ hτ h =>
@@ -153,7 +160,7 @@ theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A
     obtain ⟨w, hw⟩ := Option.isSome_iff_exists.mp (hA _ τ hτ).2
     obtain ⟨g1, g2, v', g3, g4⟩ := entails_units (ρ := ρ) (hA _ τ hτ).1 h hw
     rw [hv] at g3; cases g3
-    refine ⟨0, by omega, ⟨τ, w, hτ, g1, hw, g2, by rw [less_zero]; exact g4⟩, fun p hr _ => ⟨p, .nil p, by simp, ⟨rfl, rfl⟩, fun τ' hτ' => ?_⟩⟩
+    refine ⟨0, by omega, ⟨τ, w, hτ, g1, hw, g2, by rw [less_zero]; exact g4⟩, fun p hr _ => ⟨p, .refl p, by simp, ⟨rfl, rfl⟩, fun τ' hτ' => ?_⟩⟩
     rw [hτ] at hτ'; cases hτ'
     exact entails_sound (hA _ τ hτ).1 h hr
   | call h =>
@@ -165,7 +172,7 @@ theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A
       obtain ⟨⟨⟨-, h5⟩, -⟩, -⟩ := h
       simp only [gtree, Option.some.injEq] at ht
       subst ht
-      refine ⟨1, by omega, ⟨by omega, ?_⟩, fun p hr hcu => ⟨p, _, _, _, .nil p, cu_steps hcu (by omega), by simp, ⟨rfl, rfl⟩, hr, hok, rfl, rfl⟩⟩
+      refine ⟨1, by omega, ⟨by omega, ?_⟩, fun p hr hcu => ⟨p, _, _, _, .refl p, cu_steps hcu (by omega), by simp, ⟨rfl, rfl⟩, hr, hok, rfl, rfl⟩⟩
       rw [hv] at h5
       simp only [Option.map_some, Option.some.injEq] at h5
       rw [h5, Vl.ev_plus, show 1 = 0 + 1 from rfl, less_succ, less_zero]
@@ -192,7 +199,29 @@ theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A
     refine ⟨1, by omega, ⟨by omega, by rw [show 1 = 0 + 1 from rfl, less_succ, less_zero]; exact e2 v hv⟩, fun p hr hcu => ?_⟩
     have hpos := cu_steps hcu (by omega)
     obtain ⟨q, s1, s2, s3, sd, s4, s5⟩ := e3 p hpos hr
-    exact ⟨p, q, .nil p, s1, s2, by rw [s3, cu_pred hpos]; rfl, sd, s4, s5⟩
+    exact ⟨p, q, .refl p, s1, s2, by rw [s3, cu_pred hpos]; rfl, sd, s4, s5⟩
+  | @bytes n σ ps last σ' os t hs _ ih =>
+    intro ρ m res v ht hn hv hu
+    rw [gtree_wrap, Option.bind_eq_some_iff] at ht
+    obtain ⟨q, hq, ht⟩ := ht
+    obtain ⟨g1, g2, g3, g4⟩ := direct_sound hC hs hn hq
+    obtain ⟨u1, u2⟩ := g2 v hu
+    obtain ⟨k, h1, h2, h3⟩ := ih ht g1 (by rw [g3, hv]; rfl) (Vl.ok_plus (0 - 11) u1)
+    rw [Vl.ev_plus, u2] at h2
+    have hends : res.ends → 0 < k := by
+      intro he
+      cases res with
+      | jump j r q => cases he
+      | done r v q => exact h2.1
+      | call c rs v j args r q => exact h2.1
+    refine ⟨k + charge, by omega, ?_, fun p hr hcu => ?_⟩
+    · cases res with
+      | jump j r q => obtain ⟨τ, w, a1, a2, a3, a4, a5⟩ := h2; exact ⟨τ, w, a1, a2, a3, a4, by rw [less_charge]; exact a5⟩
+      | done r v q => exact ⟨by have := h2.1; omega, by rw [less_charge]; exact h2.2⟩
+      | call c rs v j args r q => exact ⟨by have := h2.1; omega, by rw [less_charge]; exact h2.2⟩
+    · have hch : charge = 11 := rfl
+      obtain ⟨p', s1, s2, s3, s4, s5⟩ := g4 p hr (by omega)
+      exact Does.cons (c := charge) s1 (by omega) ⟨s3, s4⟩ hends (h3 p' s5 (by omega))
   | @peek n σ w a t ha hf _ ih =>
     intro ρ m res v ht hn hv hu
     simp only [gtree, gop, Option.bind_eq_some_iff, Option.map_eq_some_iff] at ht
@@ -227,7 +256,7 @@ theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {A
 
 set_option maxRecDepth 4000 in
 /-- **From call to call**: the program follows the graph from node to node, to a call or its end. -/
-theorem gseg_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {G : Graph} {A : Array KSt} {F : Nat} (hA : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → τ.wf L = true ∧ τ.units.isSome = true)
+theorem gseg_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} (hC : Obeys sys C) {G : Graph} {A : Array KSt} {F : Nat} (hA : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → τ.wf L = true ∧ τ.units.isSome = true)
     (hc : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → Tracks P L C A F τ (G.nodes.getD j .miss)) {res : Res} :
     ∀ (n j : Nat) (ρ : Vals) (m : GuestMem) (τ : KSt) (v : Vl), gseg P.version G n j ρ m = some res → A[j]? = some τ → ρ.size = τ.n → τ.units = some v → v.ok ρ.size = true →
       res.ends ∧ ∃ k, k ≤ n * F ∧ Units A (v.ev ρ) k res ∧ ∀ p, KRel L τ ρ m p → (k : Int) ≤ p.cu.toInt → Does P sys L C A p k res
@@ -236,8 +265,8 @@ theorem gseg_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {G :
     unfold gseg at h
     split at h
     · rename_i j' ρ' m₁ ht
-      obtain ⟨k, h1, ⟨τ', v', g1, g2, gv, g3, g4⟩, h3⟩ := tracks_sound (sys := sys) hg hA (hc _ τ hτ) ht hn hv hu
-      obtain ⟨he, l, i2, i3, i4⟩ := gseg_sound hg hA hc n j' ρ' m₁ τ' v' h g1 g2 gv g3
+      obtain ⟨k, h1, ⟨τ', v', g1, g2, gv, g3, g4⟩, h3⟩ := tracks_sound hg hC hA (hc _ τ hτ) ht hn hv hu
+      obtain ⟨he, l, i2, i3, i4⟩ := gseg_sound hg hC hA hc n j' ρ' m₁ τ' v' h g1 g2 gv g3
       refine ⟨he, k + l, by rw [Nat.succ_mul]; omega, ?_, fun p hr hcu => ?_⟩
       · cases res with
         | jump => cases he
@@ -251,22 +280,18 @@ theorem gseg_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} {G :
       | done r v m' =>
         have hl := i3.1
         obtain ⟨q', z, t1, t2, t3, t4, t5, t6⟩ := this
-        refine ⟨q', z, ?_, t2, t3, by omega, tr t5, t6⟩
-        rw [show k + l - 1 = k + (l - 1) by omega]
-        exact s1.trans t1
+        exact ⟨q', z, s1.trans t1, t2, t3, by omega, tr t5, t6⟩
       | call c rs v j args r m' =>
         have hl := i3.1
         obtain ⟨q', σ, regs, u, t1, t2, t3, t4, t5⟩ := this
-        refine ⟨q', σ, regs, u, ?_, t2, by omega, tr t4, t5⟩
-        rw [show k + l - 1 = k + (l - 1) by omega]
-        exact s1.trans t1
+        exact ⟨q', σ, regs, u, s1.trans t1, t2, by omega, tr t4, t5⟩
     · rename_i hnj
       have he : res.ends := by
         cases res with
         | jump j' ρ' m' => exact absurd h (hnj j' ρ' m')
         | done => trivial
         | call => trivial
-      obtain ⟨k, h1, h2, h3⟩ := tracks_sound (sys := sys) hg hA (hc _ τ hτ) h hn hv hu
+      obtain ⟨k, h1, h2, h3⟩ := tracks_sound hg hC hA (hc _ τ hτ) h hn hv hu
       exact ⟨he, k, by rw [Nat.succ_mul]; omega, h2, h3⟩
 
 theorem toUInt64_nonneg {c : Int64} (h : 0 ≤ c.toInt) : (c.toUInt64.toNat : Int) = c.toInt := by
@@ -297,7 +322,7 @@ theorem paid {c : Int64} {k : Nat} {u : UInt64} (hc : 0 ≤ c.toInt) (hk : k < 2
 theorem grun_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} (hC : Obeys sys C) {G : Graph} {A : Array KSt} {F f : Nat} (hf : f * F < 2 ^ 62)
     (hA : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → τ.wf L = true ∧ τ.units.isSome = true) (hc : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → Tracks P L C A F τ (G.nodes.getD j .miss)) {out : Outcome} (ho : out.units.toNat < 2 ^ 63) :
     ∀ (n j : Nat) (ρ : Vals) (m : GuestMem) (p : VmState) (τ : KSt), grun P.version sys G f n j ρ m p.returnData p.returnProgramId = some out → A[j]? = some τ → KRel L τ ρ m p → 0 ≤ p.cu.toInt →
-      ∃ k q z, Steps P sys k p q ∧ stepInsn P sys q = .halt .ok z ∧ z.getReg 0 = out.r0 ∧ z.cu.toUInt64 = out.units ∧ z.returnData = out.returnData ∧ z.returnProgramId = out.returnProgramId ∧
+      ∃ q z, Reach P sys p q ∧ stepInsn P sys q = .halt .ok z ∧ z.getReg 0 = out.r0 ∧ z.cu.toUInt64 = out.units ∧ z.returnData = out.returnData ∧ z.returnProgramId = out.returnProgramId ∧
         World L z.mem ∧ MemRel (OwnAddr L) z.mem out.mem
   | 0, _, _, _, _, _, h, _, _, _ => by simp [grun] at h
   | n + 1, j, ρ, m, p, τ, h, hτ, hr, hcu => by
@@ -306,19 +331,19 @@ theorem grun_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} (hC 
     split at h
     · rename_i r u m' hs
       cases h
-      obtain ⟨-, k, k1, ⟨k2, k3⟩, k4⟩ := gseg_sound (sys := sys) hg hA hc f j ρ m τ v hs hτ hr.vars hv (hr.units v hv).1
+      obtain ⟨-, k, k1, ⟨k2, k3⟩, k4⟩ := gseg_sound hg hC hA hc f j ρ m τ v hs hτ hr.vars hv (hr.units v hv).1
       rw [← (hr.units v hv).2] at k3
       obtain ⟨p1, p2⟩ := paid hcu (by omega) k3 ho
       obtain ⟨q, z, s1, s2, s3, s4, s5, s6, s7⟩ := k4 p hr p1
       have hz : 0 ≤ z.cu.toInt := by omega
       have := toUInt64_nonneg hz
-      exact ⟨k - 1, q, z, s1, s2, s3, UInt64.toNat_inj.mp (by dsimp only at p2 ⊢; omega), s5.1, s5.2, s6, s7⟩
+      exact ⟨q, z, s1, s2, s3, UInt64.toNat_inj.mp (by dsimp only at p2 ⊢; omega), s5.1, s5.2, s6, s7⟩
     · rename_i c rs u j' args ρ' m' hs
       split at h
       · rename_i hu
         split at h
         · rename_i z hz
-          obtain ⟨-, k, k1, ⟨k2, k3⟩, k4⟩ := gseg_sound (sys := sys) hg hA hc f j ρ m τ v hs hτ hr.vars hv (hr.units v hv).1
+          obtain ⟨-, k, k1, ⟨k2, k3⟩, k4⟩ := gseg_sound hg hC hA hc f j ρ m τ v hs hτ hr.vars hv (hr.units v hv).1
           rw [← (hr.units v hv).2] at k3
           obtain ⟨p1, p2⟩ := paid hcu (by omega) k3 hu
           obtain ⟨q, σ, regs, w, s1, s2, s3, s4, s5, s6, rfl, rfl⟩ := k4 p hr p1
@@ -326,8 +351,8 @@ theorem grun_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} (hC 
           obtain ⟨p', τ', t1, t2, t3, t4, t5, t6⟩ := call_step hC (fun j τ h => (hA j τ h).1) s5 s2 s6 hz
           rw [← t4, ← t5] at h
           have hnn : 0 ≤ p'.cu.toInt := by rw [t3]; exact hC.units c _ z (toInt64_nonneg hu) hz
-          obtain ⟨k', q', z', u1, u2, u3⟩ := grun_sound hg hC hf hA hc ho n j' _ _ p' τ' h t2 t6 hnn
-          exact ⟨(k - 1) + (k' + 1), q', z', s1.trans (.cons t1 u1), u2, u3⟩
+          obtain ⟨q', z', u1, u2, u3⟩ := grun_sound hg hC hf hA hc ho n j' _ _ p' τ' h t2 t6 hnn
+          exact ⟨q', z', s1.trans (.cons t1 u1), u2, u3⟩
         · cases h
       · cases h
     · cases h
@@ -421,7 +446,7 @@ theorem Follows.sound {S : CallSpec} (hS : Obeys sys S) {G : Graph} {A : Array K
   have hargs : (#[Vl.v 0 0, Vl.v 1 0].map (·.ev #[p.regs[2]!, p.cu.toUInt64])) = #[p.regs[2]!, p.cu.toUInt64] := by simp [Vl.ev]
   have e := entails_sound (hC.wf 0 σ hσ).1 h0 (starts_rel hp)
   rw [hargs] at e
-  obtain ⟨k, q, z, s1, s2, s3, s4, s5, s6, s7, s8⟩ := grun_sound hC.gaps hS hf hC.wf hC.nodes ho n 0 _ _ p σ h hσ e hcu
+  obtain ⟨q, z, ⟨k, s1⟩, s2, s3, s4, s5, s6, s7, s8⟩ := grun_sound hC.gaps hS hf hC.wf hC.nodes ho n 0 _ _ p σ h hσ e hcu
   refine ⟨k + 1, z, fun e => ?_, s3, s4, s5, s6, accounts_same s7 s8⟩
   rw [Nat.add_assoc, s1.run, Nat.add_comm 1 e, runFuel, s2]
 

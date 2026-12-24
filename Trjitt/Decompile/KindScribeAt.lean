@@ -28,7 +28,9 @@ theorem bound_on (a : Vl) (lo hi : UInt64) : (σ.on p).bound a lo hi = (σ.bound
   split
   · rfl
   · rw [show (σ.on p).span _ = σ.span _ from rfl]
-    split <;> rfl
+    split
+    · split <;> rfl
+    · rfl
 
 theorem under_on (x y : Vl) (d : Nat) : (σ.on p).under x y d = (σ.under x y d).on p := by
   unfold KSt.under
@@ -56,6 +58,13 @@ theorem gain_on (w32 : Bool) (op : AluOp) (a b : Vl) : (σ.on p).gain w32 op a b
     · rfl
   · rfl
 
+theorem mild_on (ver : Version) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b : Vl) (t : GTree) : (σ.on p).mild ver w32 imm op d a b t = (σ.mild ver w32 imm op d a b t).map (onto p) := by
+  unfold KSt.mild
+  rw [show (σ.on p).foldIn ver w32 imm op a b = σ.foldIn ver w32 imm op a b from rfl]
+  split
+  · rfl
+  · exact lose_on ..
+
 theorem stepAlu_on (ver : Version) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b : Option Vl) (t : GTree) :
     stepAlu ver (σ.on p) w32 imm op d a b t = (stepAlu ver σ w32 imm op d a b t).map (onto p) := by
   unfold stepAlu
@@ -65,11 +74,11 @@ theorem stepAlu_on (ver : Version) (w32 imm : Bool) (op : AluOp) (d : Reg) (a b 
     · split
       · split
         · rw [gain_on]; rfl
-        · exact lose_on ..
+        · exact mild_on ..
       · split
         · rfl
-        · exact lose_on ..
-      · exact lose_on ..
+        · exact mild_on ..
+      · exact mild_on ..
   · exact lose_on ..
 
 theorem eat_on (o : GOp) (t : GTree) : (σ.on p).eat o t = (σ.eat o t).map fun q => (q.1, q.2.1.on p, q.2.2) := by
@@ -255,9 +264,7 @@ theorem kstep_plain {P : VerifiedProgram} {L : Lims} {i : Insn} {σ τ : KSt} {t
 /-! ## What stays as it is -/
 
 theorem bound_frames (σ : KSt) (a : Vl) (lo hi : UInt64) : (σ.bound a lo hi).frames = σ.frames := by
-  unfold KSt.bound; split
-  · rfl
-  · split <;> rfl
+  rw [bound_only]
 
 theorem gain_frames (σ : KSt) (w32 : Bool) (op : AluOp) (a b : Vl) : (σ.gain w32 op a b).frames = σ.frames := by
   unfold KSt.gain
@@ -269,9 +276,7 @@ theorem gain_frames (σ : KSt) (w32 : Bool) (op : AluOp) (a b : Vl) : (σ.gain w
 
 theorem stepPart_frames {σ τ : KSt} {w : MemWidth} {d : Reg} {x : Vl} {n i : Nat} {t u : GTree} (h : stepPart σ w d x n i t = some (τ, u)) : τ.frames = σ.frames := by
   have bf : ∀ (σ : KSt) (a : Vl) (lo hi : UInt64), (σ.bound a lo hi).frames = σ.frames := fun σ a lo hi => by
-    unfold KSt.bound; split
-    · rfl
-    · split <;> rfl
+    rw [bound_only]
   have ef : ∀ {σ : KSt} {o : GOp} {t : GTree} {q : Vl × KSt × GTree}, σ.eat o t = some q → q.2.1.frames = σ.frames := fun h => by
     unfold KSt.eat at h; split at h
     · split at h <;> cases h; rfl
@@ -297,6 +302,10 @@ theorem stepPart_frames {σ τ : KSt} {w : MemWidth} {d : Reg} {x : Vl} {n i : N
 theorem kplain_frames {ver : Version} {L : Lims} {i : Insn} {σ τ : KSt} {t u : GTree} (h : kplain ver L i σ t = some (τ, u)) : τ.frames = σ.frames := by
   have lf : ∀ {op : AluOp} {d : Reg} {t : GTree}, σ.lose op d t = some (τ, u) → τ.frames = σ.frames := fun h => by
     unfold KSt.lose at h; split at h <;> cases h; rfl
+  have mf : ∀ {w32 imm : Bool} {op : AluOp} {d : Reg} {a b : Vl} {t : GTree}, σ.mild ver w32 imm op d a b t = some (τ, u) → τ.frames = σ.frames := fun h => by
+    unfold KSt.mild at h; split at h
+    · cases h; rfl
+    · exact lf h
   have af : ∀ {w32 imm : Bool} {op : AluOp} {d : Reg} {a b : Option Vl}, stepAlu ver σ w32 imm op d a b t = some (τ, u) → τ.frames = σ.frames := fun h => by
     unfold stepAlu at h
     split at h
@@ -305,11 +314,11 @@ theorem kplain_frames {ver : Version} {L : Lims} {i : Insn} {σ τ : KSt} {t u :
       · split at h
         · split at h
           · cases h; exact gain_frames ..
-          · exact lf h
+          · exact mf h
         · split at h
           · cases h
-          · exact lf h
-        · exact lf h
+          · exact mf h
+        · exact mf h
     · exact lf h
   have df : ∀ {σ' : KSt} {w : MemWidth} {a : Vl}, σ'.frames = σ.frames → dropStore L σ' w a t = some (τ, u) → τ.frames = σ.frames := fun e h => by
     unfold dropStore at h
@@ -353,7 +362,7 @@ theorem kplain_frames {ver : Version} {L : Lims} {i : Insn} {σ τ : KSt} {t u :
           split at h
           · split at h
             · cases h
-              unfold KSt.bound; dsimp only; split <;> rfl
+              exact bound_frames ..
             · exact part h
           · exact part h
   unfold kplain at h

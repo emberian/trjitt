@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindSound
+import Trjitt.Decompile.KindDirect
 
 /-!
 # Making a graph that needs no check
@@ -30,6 +31,8 @@ inductive BTree where
 inductive Advice where
   /-- The instruction, with these operations in the graph. -/
   | ops (os : List GOp)
+  /-- A call that moves or compares bytes, done by the graph. -/
+  | bytes (ps : List Piece) (last : List GOp)
   /-- The program's branch: which sides to follow. -/
   | branch (w32 : Bool) (c : JmpCond) (a b : Vl) (yes no : Bool)
   /-- A question the program does not ask. -/
@@ -65,6 +68,10 @@ def weave : Nat → KSt → β → α → BTree × α
       match kstep P L σ (wrap os .miss) with
       | some (.one τ .miss) => let r := weave n τ b.1 g; (.wrap os r.1, r.2)
       | _ => (.miss, g)
+    | (.bytes ps last, b, g) =>
+      match direct P L C σ ps last with
+      | some (τ, os) => if charge ≤ n + 1 then let r := weave (n + 1 - charge) τ b.1 g; (.wrap os r.1, r.2) else (.miss, g)
+      | none => (.miss, g)
     | (.branch w32 c x z y m, b, g) =>
       match kstep P L σ (.br w32 c x z .miss .miss) with
       | some (.two σ₁ .miss σ₂ .miss) =>
@@ -84,6 +91,8 @@ def weave : Nat → KSt → β → α → BTree × α
     | (.call h regs u, _, g) => (if callFits P C σ h regs u then .call h regs u (σ.after C h) else .miss, g)
     | (.pretend τ, b, g) => (.miss, (weave n τ b.1 g).2)
     | (.stop, _, g) => (.miss, g)
+termination_by n => n
+decreasing_by all_goals simp_wf; try (simp only [charge]; omega)
 
 end
 
@@ -156,7 +165,7 @@ theorem branch_two {σ σ₁ σ₂ : KSt} {w32 : Bool} {c : JmpCond} {a b : Vl} 
 
 /-- **What `weave` writes follows the program**, whatever the advice was and whatever the nodes are. -/
 theorem weave_tracks (A : Array KSt) (tgt : KSt → Nat × Array Vl) : ∀ (n : Nat) (σ : KSt) (b : β) (g : α), Tracks P L C A n σ ((weave P L C adv n σ b g).1.link A tgt)
-  | 0, _, _, _ => .miss
+  | 0, _, _, _ => by unfold weave; exact .miss
   | n + 1, σ, b, g => by
     have side : ∀ (y : Bool) (τ : KSt) (b : β) (g : α), Tracks P L C A n τ ((if y then weave P L C adv n τ b g else (.miss, g)).1.link A tgt) := by
       intro y τ b g
@@ -170,6 +179,18 @@ theorem weave_tracks (A : Array KSt) (tgt : KSt → Nat × Array Vl) : ∀ (n : 
         dsimp only
         rw [link_wrap]
         exact .ops hs (weave_tracks A tgt n _ _ _)
+      · exact .miss
+    · split
+      · rename_i τ os hs
+        split
+        · rename_i hn
+          dsimp only
+          rw [link_wrap]
+          have key : ∀ t, Tracks P L C A (n + 1 - charge) τ t → Tracks P L C A (n + 1) σ (wrap os t) := fun t h => by
+            have := Tracks.bytes hs h
+            rwa [Nat.sub_add_cancel hn] at this
+          exact key _ (weave_tracks A tgt (n + 1 - charge) τ _ _)
+        · exact .miss
       · exact .miss
     · split
       · rename_i hs
@@ -211,6 +232,8 @@ theorem weave_tracks (A : Array KSt) (tgt : KSt → Nat × Array Vl) : ∀ (n : 
       · exact .miss
     · exact .miss
     · exact .miss
+termination_by n => n
+decreasing_by all_goals simp_wf; try (simp only [charge]; omega)
 
 /-- **A tree with where it came from.** It follows the program, whatever graph it will be a part of. -/
 structure Woven (P : VerifiedProgram) (L : Lims) (C : CallSpec) (n : Nat) where

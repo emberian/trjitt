@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.AxiomGate
 import Trjitt.Decompile.KindInsn
+import Trjitt.Decompile.KindBytes
 
 /-!
 # Arriving at a node, and system calls
@@ -186,6 +187,9 @@ structure Obeys (sys : SyscallHandler) (C : CallSpec) : Prop where
   program, is free of this. An account in a region of its own is read-only for a program that does not own it, and its owner changes it when it is called. -/
   fixed : ∀ h, (C.reads h).isSome = true → ∀ (p q : VmState), p.regs.size = 11 → (sys h p = .cont q ∨ ∃ c, sys h p = .halt c q) → ∀ ix, (regionAt p.mem ix).writable = false →
     (regionAt q.mem ix).data = (regionAt p.mem ix).data
+  /-- A call that only moves or compares bytes takes ten units for up to 2048 of them, and does that. -/
+  direct : ∀ h f, C.direct h = some f → ∀ (p : VmState) (m : GuestMem), p.regs.size = 11 → 0 < p.regs[3]!.toNat → p.regs[3]!.toNat ≤ 2048 → 10 ≤ p.cu.toInt → Moved f p m →
+    sys h p = .cont { p.setReg 0 0 with mem := m, cu := p.cu - 10 }
 
 /-! ## A call -/
 

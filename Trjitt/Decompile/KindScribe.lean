@@ -241,7 +241,7 @@ theorem qpair_on {s s' : QSt} {a b c : Insn} (h : qpair L Y s a b c = some s') {
   · cases h
 
 theorem side_on (σ : KSt) (p : Nat) (w : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : (σ.on p).side w c a b yes = (σ.side w c a b yes).on p := by
-  have eq : (σ.on p).equal a b = (σ.equal a b).on p := by unfold KSt.equal; split <;> rfl
+  have eq : (σ.on p).equal a b = (σ.equal a b).on p := by unfold KSt.equal; split <;> first | rfl | (split <;> first | rfl | (split <;> rfl))
   unfold KSt.side
   split
   · rfl
@@ -335,9 +335,7 @@ theorem miss_tracks {at_ : Array Nat} {mv : Bool} {p : Nat} (h : placed Q at_ .m
 
 theorem side_frames (s : QSt) (w : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) (hf : s.st.frames = []) : (s.side w c a b yes).st.frames = [] := by
   have b' : ∀ (σ : KSt) (a : Vl) (lo hi : UInt64), (σ.bound a lo hi).frames = σ.frames := fun σ a lo hi => by
-    unfold KSt.bound; split
-    · rfl
-    · split <;> rfl
+    rw [bound_only]
   have u' : ∀ (x y : Vl) (d : Nat), (s.st.under x y d).frames = s.st.frames := fun x y d => by
     have e : ∀ (τ : KSt) (P : Prop) [Decidable P] (a : Vl) (lo hi : UInt64), τ.frames = s.st.frames → (if P then τ.bound a lo hi else τ).frames = s.st.frames := by
       intro τ P _ a lo hi h
@@ -357,6 +355,11 @@ theorem side_frames (s : QSt) (w : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) (
   have e : (s.st.equal a b).frames = [] := by
     unfold KSt.equal; split
     · simp [KSt.learn, hf]
+    · split
+      · simp [KSt.swap, hf]
+      split
+      · simp [KSt.swap, hf]
+      · exact hf
     · exact hf
   show (s.st.side w c a b yes).frames = []
   unfold KSt.side

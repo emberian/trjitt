@@ -185,13 +185,33 @@ def Facts.learn (K : Facts) (i : Nat) (z : UInt64) : Facts where
 
 def Ren.learn (ν : Ren) (i : Nat) (z : UInt64) : Ren := ν.map (·.map (.put i z))
 
+/-- What an answer says of two variables: the later one is worth the other and a number. `KSt.equal` takes the same one, so whoever follows the tree with the
+program's state in hand (the code writer) finds the variable that he still has. -/
+def twins (w32 : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : Option (Nat × Nat × UInt64) :=
+  if w32 = false ∧ ((c = .eq ∧ yes = true) ∨ (c = .ne ∧ yes = false)) then match a, b with
+    | .v i c, .v j d => if j < i then some (i, j, d - c) else if i < j then some (j, i, c - d) else none
+    | _, _ => none
+  else none
+
+def Vl.twin (s : Option (Nat × Nat × UInt64)) (x : Vl) : Vl := match s with | some (i, j, z) => x.swap i j z | none => x
+def Ren.twin (ν : Ren) (s : Option (Nat × Nat × UInt64)) : Ren := match s with | some (i, j, z) => ν.map (·.map (.swap i j z)) | none => ν
+def Facts.twin (K : Facts) (s : Option (Nat × Nat × UInt64)) : Facts := match s with
+  | some (i, j, z) => { K with
+      σ := K.σ.swap i j z
+      done := K.done.map fun q => (q.1, q.2.1, q.2.2.1, q.2.2.2.1.swap i j z, q.2.2.2.2.1.swap i j z, q.2.2.2.2.2.swap i j z)
+      loads := K.loads.map fun q => (q.1, q.2.1.swap i j z, q.2.2.swap i j z)
+      nots := K.nots.map fun q => (q.1, q.2.1.swap i j z, q.2.2.swap i j z)
+      owed := K.owed.map fun q => (q.1, q.2.1.swap i j z, q.2.2.swap i j z) }
+  | none => K
+
 /-- These are equal: a variable that has to have some value has it. -/
 def learnAll : Nat → List (Vl × Vl) → Ren → Facts → Ren × Facts
   | 0, _, ν, K => (ν, K)
   | _, [], ν, K => (ν, K)
   | f + 1, (a, b) :: l, ν, K => match a, b with
     | .v i c, .k y => learnAll f (l.map fun q => (q.1.put i (y - c), q.2.put i (y - c))) (ν.learn i (y - c)) (K.learn i (y - c))
-    | a, b => learnAll f l ν { K with nots := (.ne, a, b) :: K.nots }
+    | a, b => let s := twins false .eq a b true
+      learnAll f (l.map fun q => (q.1.twin s, q.2.twin s)) (ν.twin s) ({ K with nots := (.ne, a, b) :: K.nots }.twin s)
 
 /-- Forget the words that a store may change. -/
 def Facts.store (K : Facts) (w : MemWidth) (a : Vl) : Facts := { K with loads := K.loads.filter fun q => K.σ.apart q.2.1 q.1.bytes.toNat a w.bytes.toNat }
@@ -233,6 +253,14 @@ def GTree.first (t : GTree) (ν : Ren) (K : Facts) : Option (JmpCond × Vl × UI
       | none => none
   | _ => none
 
+/-- A value that was moved up by 32 bits and is moved down again, as compilers write an extension to 64 bits: it is what it was, if it has no more than 32 bits (31 where the
+sign comes along). -/
+def Facts.narrow (K : Facts) (w32 : Bool) (o : AluOp) (a b : Vl) : Option Vl :=
+  if w32 = false ∧ b = .k 32 ∧ (o = .rsh ∨ o = .arsh) then
+    (K.done.find? fun q => q.1 = false && q.2.2.1 = .lsh && q.2.2.2.2.1 = .k 32 && q.2.2.2.2.2 = a).bind fun q =>
+      (K.σ.span q.2.2.2.1).bind fun s => if s.2 < 2 ^ 31 ∨ (o = .rsh ∧ s.2 < 2 ^ 32) then some q.2.2.2.1 else none
+  else none
+
 /-- One tree. `size j`: how many parameters node `j` has, `A j`: bounds for them; `n`: new variables so far. -/
 def GTree.sift (ver : Version) (size : Nat → Nat) (A : Nat → List Bnd) : Nat → GTree → Nat → Ren → Facts → GTree
   | 0, _, _, _, _ => .miss
@@ -246,7 +274,9 @@ def GTree.sift (ver : Version) (size : Nat → Nat) (A : Nat → List Bnd) : Nat
     | some (c, a, u) => if a.ok n then .br false c a (.k u) .miss (t.sift ver size A f n ν (K.side false c a (.k u) false)) else .miss
     | .none => match t with
       | .op (.alu w32 imm o a b) k => match ν.vl a, ν.vl b with
-        | some a, some b => match fold ver w32 imm o a b with
+        | some a, some b => match K.σ.foldIn ver w32 imm o a b with
+          | some x => k.sift ver size A f n (ν.push (some x)) K
+          | .none => match K.narrow w32 o a b with
           | some x => k.sift ver size A f n (ν.push (some x)) K
           | .none => match K.done.find? fun q => q.1 = w32 && q.2.1 = imm && q.2.2.1 = o && q.2.2.2.1 = a && q.2.2.2.2.1 = b with
             | some q => k.sift ver size A f n (ν.push (some q.2.2.2.2.2)) K
@@ -279,7 +309,8 @@ def GTree.sift (ver : Version) (size : Nat → Nat) (A : Nat → List Bnd) : Nat
         | some a, some b => match K.answer w32 c a b with
           | some true => y.sift ver size A f n ν K
           | some false => m.sift ver size A f n ν K
-          | .none => .br w32 c a b (y.sift ver size A f n ν (K.side w32 c a b true)) (m.sift ver size A f n ν (K.side w32 c a b false))
+          | .none => .br w32 c a b (y.sift ver size A f n (ν.twin (twins w32 c a b true)) ((K.side w32 c a b true).twin (twins w32 c a b true)))
+              (m.sift ver size A f n (ν.twin (twins w32 c a b false)) ((K.side w32 c a b false).twin (twins w32 c a b false)))
         | _, _ => .miss
       | .jump j args => match ν.all args.toList with
         | some l => if !K.owed.isEmpty then .miss else if l.length = size j then K.σ.prove l.toArray (A j) (.jump j l.toArray) else .miss
@@ -361,6 +392,12 @@ theorem bnds_side {σ : KSt} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {w32 : Bool} {
     · refine bnds_learn hb ?_
       simp only [Vl.ev] at h
       rw [← h, UInt64.add_sub_cancel]
+    · simp only [Vl.ev] at h
+      split
+      · rename_i hj; exact bnds_swap hb hj (swap_of h)
+      split
+      · rename_i hj; exact bnds_swap hb hj (swap_of h.symm)
+      · exact hb
     · exact hb
   unfold KSt.side
   split
@@ -723,6 +760,88 @@ theorem RenIs.learn (h : RenIs ν ρ ρ') {i : Nat} {z : UInt64} (hz : ρ'.getD 
     obtain ⟨h1, h2⟩ := h.is j y hy
     exact ⟨Vl.ok_put h1, by rw [Vl.ev_put hz, h2]⟩
 
+/-- What `twins` says is so. -/
+def Twins (ρ : Vals) (s : Option (Nat × Nat × UInt64)) : Prop := ∀ i j z, s = some (i, j, z) → j < i ∧ ρ.getD i 0 = ρ.getD j 0 + z
+
+theorem twins_sound {w32 : Bool} {c : JmpCond} {a b : Vl} {yes : Bool} (e : jccV w32 c (a.ev ρ) (b.ev ρ) = yes) : Twins ρ (twins w32 c a b yes) := by
+  intro i j z h
+  unfold twins at h
+  split at h
+  · rename_i hc
+    obtain ⟨rfl, hc⟩ := hc
+    have e : a.ev ρ = b.ev ρ := by
+      rcases hc with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> simpa [jccV, evalJcc64] using e
+    split at h
+    · simp only [Vl.ev] at e
+      split at h
+      · rename_i hj; cases h; exact ⟨hj, swap_of e⟩
+      split at h
+      · rename_i hj; cases h; exact ⟨hj, swap_of e.symm⟩
+      · cases h
+    · cases h
+  · cases h
+
+theorem Vl.ok_twin {s : Option (Nat × Nat × UInt64)} (hs : Twins ρ s) {n : Nat} {x : Vl} (h : x.ok n = true) : (x.twin s).ok n = true := by
+  unfold Vl.twin
+  split
+  · exact Vl.ok_swap (hs _ _ _ rfl).1 h
+  · exact h
+
+theorem Vl.ev_twin {s : Option (Nat × Nat × UInt64)} (hs : Twins ρ s) (x : Vl) : (x.twin s).ev ρ = x.ev ρ := by
+  unfold Vl.twin
+  split
+  · exact Vl.ev_swap (hs _ _ _ rfl).2 x
+  · rfl
+
+theorem Holds.twin {m : GuestMem} (h : Holds ver K ρ m) {s : Option (Nat × Nat × UInt64)} (hs : Twins ρ s) : Holds ver (K.twin s) ρ m := by
+  unfold Facts.twin
+  split
+  rotate_left
+  · exact h
+  rename_i i j z
+  obtain ⟨hj, hz⟩ := hs i j z rfl
+  refine ⟨h.n, bnds_swap h.bnds hj hz, ?_, ?_, ?_, ?_⟩ <;>
+    (intro q hq; simp only [List.mem_map] at hq; obtain ⟨d, hd, rfl⟩ := hq)
+  · obtain ⟨⟨h1, h2, h3⟩, h4⟩ := h.done d hd
+    exact ⟨⟨Vl.ok_swap hj h1, Vl.ok_swap hj h2, Vl.ok_swap hj h3⟩, by rw [Vl.ev_swap hz, Vl.ev_swap hz, Vl.ev_swap hz]; exact h4⟩
+  · obtain ⟨⟨h1, h2⟩, h4⟩ := h.loads d hd
+    exact ⟨⟨Vl.ok_swap hj h1, Vl.ok_swap hj h2⟩, by rw [Vl.ev_swap hz, Vl.ev_swap hz]; exact h4⟩
+  · obtain ⟨⟨h1, h2⟩, h4⟩ := h.nots d hd
+    exact ⟨⟨Vl.ok_swap hj h1, Vl.ok_swap hj h2⟩, by rw [Vl.ev_swap hz, Vl.ev_swap hz]; exact h4⟩
+  · exact ⟨Vl.ok_swap hj (h.owed d hd).1, Vl.ok_swap hj (h.owed d hd).2⟩
+
+theorem stores_twin {s : Option (Nat × Nat × UInt64)} (hs : Twins ρ s) (K : Facts) (m : GuestMem) : stores ρ (K.twin s).owed m = stores ρ K.owed m := by
+  unfold Facts.twin
+  split
+  rotate_left
+  · rfl
+  rename_i i j z
+  have hz := (hs i j z rfl).2
+  show stores ρ (K.owed.map _) m = _
+  generalize K.owed = l
+  induction l generalizing m with
+  | nil => rfl
+  | cons q l ih =>
+    simp only [List.map_cons, stores, Vl.ev_swap hz]
+    cases m.store q.1 (q.2.1.ev ρ) (q.2.2.ev ρ) with
+    | none => rfl
+    | some m' => exact ih m'
+
+theorem RenIs.twin (h : RenIs ν ρ ρ') {s : Option (Nat × Nat × UInt64)} (hs : Twins ρ' s) : RenIs (ν.twin s) ρ ρ' := by
+  unfold Ren.twin
+  split
+  rotate_left
+  · exact h
+  rename_i i j z
+  obtain ⟨hj, hz⟩ := hs i j z rfl
+  refine ⟨by simp [h.size], fun k x e => ?_⟩
+  have e : (ν.getD k none).map (.swap i j z) = some x := by
+    rw [← e]; simp only [Array.getD_eq_getD_getElem?, Array.getElem?_map]; cases ν[k]? <;> rfl
+  rw [Option.map_eq_some_iff] at e
+  obtain ⟨y, hy, rfl⟩ := e
+  obtain ⟨h1, h2⟩ := h.is k y hy
+  exact ⟨Vl.ok_swap hj h1, by rw [Vl.ev_swap hz, h2]⟩
+
 theorem learnAll_owed {m : GuestMem} : ∀ (f : Nat) (l : List (Vl × Vl)) (ν : Ren) (K : Facts), (∀ q ∈ l, q.1.ev ρ' = q.2.ev ρ') → stores ρ' (learnAll f l ν K).2.owed m = stores ρ' K.owed m
   | 0, _, _, _, _ => rfl
   | _ + 1, [], _, _, _ => rfl
@@ -739,7 +858,13 @@ theorem learnAll_owed {m : GuestMem} : ∀ (f : Nat) (l : List (Vl × Vl)) (ν :
       · simp only [List.mem_map] at hq
         obtain ⟨d, hd, rfl⟩ := hq
         rw [Vl.ev_put hz, Vl.ev_put hz]; exact hl d (List.mem_cons_of_mem _ hd)
-    · exact learnAll_owed f l ν _ fun q hq => hl q (List.mem_cons_of_mem _ hq)
+    · have hs := twins_sound (ρ := ρ') (w32 := false) (c := .eq) (yes := true) (by simpa [jccV, evalJcc64] using e)
+      dsimp only
+      rw [learnAll_owed f _ _ _ fun q hq => ?_]
+      · exact stores_twin hs _ m
+      · simp only [List.mem_map] at hq
+        obtain ⟨d, hd, rfl⟩ := hq
+        rw [Vl.ev_twin hs, Vl.ev_twin hs]; exact hl d (List.mem_cons_of_mem _ hd)
 
 theorem learnAll_sound {m : GuestMem} : ∀ (f : Nat) (l : List (Vl × Vl)) (ν : Ren) (K : Facts), RenIs ν ρ ρ' → Holds ver K ρ' m →
     (∀ q ∈ l, (q.1.ok ρ'.size = true ∧ q.2.ok ρ'.size = true) ∧ q.1.ev ρ' = q.2.ev ρ') → RenIs (learnAll f l ν K).1 ρ ρ' ∧ Holds ver (learnAll f l ν K).2 ρ' m
@@ -758,12 +883,19 @@ theorem learnAll_sound {m : GuestMem} : ∀ (f : Nat) (l : List (Vl × Vl)) (ν 
       obtain ⟨d, hd, rfl⟩ := hq
       obtain ⟨⟨u1, u2⟩, u3⟩ := hl d (List.mem_cons_of_mem _ hd)
       exact ⟨⟨Vl.ok_put u1, Vl.ok_put u2⟩, by rw [Vl.ev_put hz, Vl.ev_put hz]; exact u3⟩
-    · refine learnAll_sound f l ν _ h { hK with nots := fun q hq => ?_ } fun q hq => hl q (List.mem_cons_of_mem _ hq)
-      rcases List.mem_cons.mp hq with rfl | hq
-      · exact ⟨⟨o1, o2⟩, by simpa [evalJcc64] using e⟩
-      · exact hK.nots q hq
+    · have hs := twins_sound (ρ := ρ') (w32 := false) (c := .eq) (yes := true) (by simpa [jccV, evalJcc64] using e)
+      have hn' : ∀ q ∈ (JmpCond.ne, a, b) :: K.nots, (q.2.1.ok ρ'.size = true ∧ q.2.2.ok ρ'.size = true) ∧ evalJcc64 q.1 (q.2.1.ev ρ') (q.2.2.ev ρ') = false := by
+        intro q hq
+        rcases List.mem_cons.mp hq with rfl | hq
+        · exact ⟨⟨o1, o2⟩, by simpa [evalJcc64] using e⟩
+        · exact hK.nots q hq
+      have hK₁ : Holds ver { K with nots := (.ne, a, b) :: K.nots } ρ' m := { hK with nots := hn' }
+      refine learnAll_sound f _ _ _ (h.twin hs) (hK₁.twin hs) fun q hq => ?_
+      simp only [List.mem_map] at hq
+      obtain ⟨d, hd, rfl⟩ := hq
+      obtain ⟨⟨u1, u2⟩, u3⟩ := hl d (List.mem_cons_of_mem _ hd)
+      exact ⟨⟨Vl.ok_twin hs u1, Vl.ok_twin hs u2⟩, by rw [Vl.ev_twin hs, Vl.ev_twin hs]; exact u3⟩
 
-/-- A value that is there already. -/
 theorem RenIs.known (h : RenIs ν ρ ρ') {x : Vl} {z : UInt64} (h1 : x.ok ρ'.size = true) (h2 : x.ev ρ' = z) : RenIs (ν.push (some x)) (ρ.push z) ρ' where
   size := by simp [h.size]
   is := by
@@ -777,6 +909,63 @@ theorem RenIs.known (h : RenIs ν ρ ρ') {x : Vl} {z : UInt64} (h1 : x.ok ρ'.s
     · rename_i hi
       rw [ite_eq_right (by rw [← h.size]; exact hi)]
       simpa [Array.getD_eq_getD_getElem?] using h.is i y (by simpa [Array.getD_eq_getD_getElem?] using e)
+
+theorem up_down {x : UInt64} (h : x.toNat < 2 ^ 32) : (x <<< (32 &&& 63)) >>> (32 &&& 63) = x := by
+  apply UInt64.toNat_inj.mp
+  rw [show (32 &&& 63 : UInt64) = 32 from rfl, UInt64.toNat_shiftRight, UInt64.toNat_shiftLeft, show (32 : UInt64).toNat % 64 = 32 from rfl, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow,
+    Nat.mod_eq_of_lt (by omega)]
+  omega
+
+theorem up_down_signed {x : UInt64} (h : x.toNat < 2 ^ 31) : arsh64 (x <<< (32 &&& 63)) 32 = x := by
+  have e : (x <<< (32 &&& 63)).toNat = x.toNat * 2 ^ 32 := by
+    rw [show (32 &&& 63 : UInt64) = 32 from rfl, UInt64.toNat_shiftLeft, show (32 : UInt64).toNat % 64 = 32 from rfl, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega)]
+  have top : (x <<< (32 &&& 63)) &&& 0x8000000000000000 = 0 := by
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_and, show (0x8000000000000000 : UInt64).toNat = 2 ^ 63 from rfl]
+    apply Nat.eq_of_testBit_eq
+    intro i
+    rw [Nat.testBit_and, Nat.testBit_two_pow, show (0 : UInt64).toNat = 0 from rfl, Nat.zero_testBit]
+    by_cases hi : 63 = i
+    · subst hi; rw [Nat.testBit_lt_two_pow (by rw [e]; omega), Bool.false_and]
+    · simp [hi]
+  have back := up_down (x := x) (by omega)
+  generalize x <<< (32 &&& 63) = y at top back ⊢
+  unfold arsh64
+  dsimp only
+  rw [top]
+  exact back
+
+theorem narrow_sound {ver : Version} {K : Facts} {ρ : Vals} {m : GuestMem} (h : Holds ver K ρ m) {w32 imm : Bool} {o : AluOp} {a b x : Vl} (e : K.narrow w32 o a b = some x) :
+    x.ok ρ.size = true ∧ aluV ver w32 imm o (a.ev ρ) (b.ev ρ) = some (x.ev ρ) := by
+  unfold Facts.narrow at e
+  split at e
+  rotate_left
+  · cases e
+  rename_i hc
+  obtain ⟨rfl, rfl, ho⟩ := hc
+  rw [Option.bind_eq_some_iff] at e
+  obtain ⟨q, hq, e⟩ := e
+  rw [Option.bind_eq_some_iff] at e
+  obtain ⟨s, hs, e⟩ := e
+  split at e
+  rotate_left
+  · cases e
+  rename_i hlt
+  cases e
+  have hp := List.find?_some hq
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
+  obtain ⟨⟨⟨p1, p2⟩, p3⟩, p4⟩ := hp
+  obtain ⟨⟨g1, -, -⟩, g2⟩ := h.done q (List.mem_of_find?_eq_some hq)
+  have hb := (span_sound h.bnds hs).2
+  rw [p1, p2, p3, p4] at g2
+  simp only [aluV, evalAlu64, Bool.false_eq_true, ↓reduceIte, Vl.ev.eq_1, Option.some.injEq] at g2
+  refine ⟨g1, ?_⟩
+  rcases ho with rfl | rfl <;> simp only [aluV, evalAlu64, Bool.false_eq_true, ↓reduceIte, Vl.ev.eq_1, Option.some.injEq] <;> rw [← g2]
+  · exact up_down (by omega)
+  · refine up_down_signed ?_
+    rcases hlt with hlt | ⟨hlt, -⟩
+    · omega
+    · cases hlt
 
 /-- Values that node `j` may start with. -/
 def Fine (size : Nat → Nat) (A : Nat → List Bnd) (j : Nat) (ρ : Vals) : Prop := ρ.size = size j ∧ ∀ b ∈ A j, BndIs ρ b
@@ -852,7 +1041,13 @@ theorem sift_tree {A : Nat → List Bnd} (hA : ∀ j, ∀ b ∈ A j, b.a.ok (siz
         have oa := h.vl ha; have ob := h.vl hb
         split at e
         · rename_i x hx
-          obtain ⟨g1, g2⟩ := fold_sound ρ' hx oa.1 ob.1
+          obtain ⟨g1, g2⟩ := foldIn_sound hK.bnds hx oa.1 ob.1
+          rw [oa.2, ob.2] at g2
+          obtain ⟨m', hs, res, r1, r2⟩ := ih k n _ K (ρ.push (x.ev ρ')) ρ' m res' (h.known g1 rfl) hK hn e
+          exact ⟨m', hs, res, by simp only [gtree, gop, g2, Option.map_some, Option.bind_some]; exact r1, r2⟩
+        split at e
+        · rename_i x hx
+          obtain ⟨g1, g2⟩ := narrow_sound (imm := imm) hK hx
           rw [oa.2, ob.2] at g2
           obtain ⟨m', hs, res, r1, r2⟩ := ih k n _ K (ρ.push (x.ev ρ')) ρ' m res' (h.known g1 rfl) hK hn e
           exact ⟨m', hs, res, by simp only [gtree, gop, g2, Option.map_some, Option.bind_some]; exact r1, r2⟩
@@ -1003,16 +1198,20 @@ theorem sift_tree {A : Nat → List Bnd} (hA : ∀ j, ∀ b ∈ A j, b.a.ok (siz
           split at e
           · rename_i hj
             have hK' := hK.side oa.1 ob.1 hj
+            have hs := twins_sound hj
             rw [oa.2, ob.2] at hj
             simp only [hj, ↓reduceIte]
-            have := ih y n ν _ ρ ρ' m res' h hK' hn e
+            have := ih y n _ _ ρ ρ' m res' (h.twin hs) (hK'.twin hs) hn e
+            rw [stores_twin hs] at this
             exact this
           · rename_i hj
             have hK' := hK.side (yes := false) oa.1 ob.1 (by simpa using hj)
+            have hs := twins_sound (yes := false) (by simpa using hj)
             rw [oa.2, ob.2] at hj
             have hj : jccV w32 c (a.ev ρ) (b.ev ρ) = false := by simpa using hj
             simp only [hj, Bool.false_eq_true, ↓reduceIte]
-            have := ih k n ν _ ρ ρ' m res' h hK' hn e
+            have := ih k n _ _ ρ ρ' m res' (h.twin hs) (hK'.twin hs) hn e
+            rw [stores_twin hs] at this
             exact this
       · cases e
     · -- a jump

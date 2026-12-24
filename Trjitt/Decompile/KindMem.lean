@@ -624,6 +624,18 @@ def Fits (m : GuestMem) : Prop := ∀ ix, (regionAt m ix).vaddr.toNat + (regionA
 
 theorem Fits.same {p g : GuestMem} (h : SameLay p g) (hp : Fits p) : Fits g := fun ix => by rw [← (h.reg ix).1, ← (h.reg ix).2.1]; exact hp ix
 
+/-- No region ends where another one starts, or at the last address. -/
+structure Solid (m : GuestMem) : Prop where
+  gap : ∀ ix jx, ix ≠ jx → (regionAt m jx).data.size ≠ 0 → (regionAt m ix).vaddr.toNat + (regionAt m ix).data.size ≠ (regionAt m jx).vaddr.toNat
+  low : ∀ ix, (regionAt m ix).vaddr.toNat + (regionAt m ix).data.size < 2 ^ 64
+
+theorem Solid.same {p g : GuestMem} (h : SameLay p g) (hp : Solid p) : Solid g where
+  gap ix jx e hj := by
+    rw [← (h.reg jx).2.1] at hj
+    rw [← (h.reg ix).1, ← (h.reg ix).2.1, ← (h.reg jx).1]
+    exact hp.gap ix jx e hj
+  low ix := by rw [← (h.reg ix).1, ← (h.reg ix).2.1]; exact hp.low ix
+
 /-- **Part of a loaded word** is part of its value. -/
 theorem load_part {m : GuestMem} (hA : Apart m) (hF : Fits m) {W w : MemWidth} {a d v : UInt64} (h : m.load W a = some v) (hd : d.toNat + w.bytes.toNat ≤ W.bytes.toNat) :
     m.load w (a + d) = some ((v >>> (8 * d.toNat).toUInt64) &&& top w) := by

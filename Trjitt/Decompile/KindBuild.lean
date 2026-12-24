@@ -35,6 +35,8 @@ structure BLog where
   need : List (Nat × Nat) := []
   steps : Nat := 0
   why : Array String := #[]
+  /-- Where other nodes begin, on ways that only pretend that something was stored too: what is behind them has its needs as well. -/
+  ends : List KSt := []
   /-- Where on the stack addresses may be that only have a bound. -/
   roams : List (Nat × Nat) := []
 
@@ -103,6 +105,12 @@ def areas (E : BEnv) (k : Nat × Nat) (a : UInt8) : List (UInt64 × UInt64) :=
 /-- A bound for a length: the next power of two. -/
 def lengthBound (n : UInt64) : UInt64 := if n ≤ 64 then 64 else if n ≤ 1024 then 1024 else if n ≤ 16384 then 16384 else 0x7fffffff
 
+/-- A bound for an index: no program has as many bytes in one region, and a pointer and twice as many stays between two regions. -/
+def farthest : UInt64 := 0x7fffffff
+
+/-- The next power of two, from 64 on: for lengths where a wide bound would reach past the end of the heap. -/
+def tightBound (n : UInt64) : UInt64 := ((List.range 20).map fun i => (64 : UInt64) <<< i.toUInt64).find? (n ≤ ·) |>.getD 0x7fffffff
+
 /-- Where an address may be, if that is known well enough to tell regions apart. -/
 def KSt.close (σ : KSt) (a : Vl) : Option (Nat × Nat) :=
   -- all from the input on is as good as one region: no word of the program's own is there
@@ -125,6 +133,31 @@ def partOps (σ : KSt) (x : Vl) (w : MemWidth) (n i : Nat) : List GOp :=
 
 def unitsAt (σ : KSt) : Vl := (σ.units.getD (.k 0)).plus (0 - 1)
 
+/-- The operations for `w` bytes at `a`, or `none`, where the graph's memory does not have them. -/
+def wordOps (L : Lims) (σ : KSt) (a : Vl) (w : MemWidth) : Option (List GOp) :=
+  if (σ.find a w).isSome || σ.blank L a w then some [] else match σ.around a w with
+    | some (x, n, i) => some (partOps σ x w n i)
+    | none => if σ.fresh a w.bytes.toNat then some [.load w a] else none
+
+/-- Widths for the next word, the widest first; words of the program's own lie at multiples of their width. -/
+def widths (a : Vl) (left : Nat) : List MemWidth := [MemWidth.b8, .b4, .b2, .b1].filter fun w => w.bytes.toNat ≤ left && match a with | .k c => c.toNat % w.bytes.toNat = 0 || left % 8 = 0 && c.toNat / 2 ^ 32 = 4 | .v .. => true
+
+/-- Pieces of `left` bytes at `a` for `getWords`, and the state behind them. -/
+def getPlan (L : Lims) : Nat → KSt → Vl → Nat → Option (List Piece × KSt)
+  | 0, σ, _, left => if left = 0 then some ([], σ) else none
+  | f + 1, σ, a, left => if left = 0 then some ([], σ) else do
+    let (w, os) ← (widths a left).findSome? fun w => (wordOps L σ a w).map (w, ·)
+    let (τ, _) ← getWord L σ w a os
+    let (l, τ) ← getPlan L f τ (a.plus w.bytes) (left - w.bytes.toNat)
+    return ({ w, get := os } :: l, τ)
+
+/-- Pieces of `left` bytes with nothing to load. -/
+def setPlan : Nat → Vl → Nat → List Piece
+  | 0, _, _ => []
+  | f + 1, a, left => match (widths a left).head? with
+    | some w => { w } :: setPlan f (a.plus w.bytes) (left - w.bytes.toNat)
+    | none => []
+
 /-- Is the address in one of these regions? The way that runs took most is asked for first. -/
 def askArea (forked split : Bool) (asks : Nat) : List (JmpCond × Vl × UInt64) → BM Say
   | [] => return (.stop, ({}, {}))
@@ -137,7 +170,8 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     let b0 := b
     if !b.areas.isEmpty then return ← askArea b.forked b.split b.asks b.areas
     let pc := σ.pc
-    if !b.here && ((E.seen.has pc 8 && (b.forked || (← get).steps > unroll)) || (b.split && (← get).steps > 300)) then return ← say .edge {} {}
+    let ends (σ : KSt) : BM Unit := modify fun g => { g with ends := σ :: g.ends }
+    if !b.here && ((E.seen.has pc 8 && (b.forked || (← get).steps > unroll)) || (b.split && (← get).steps > 300)) then ends σ; return ← say .edge {} {}
     modify fun g => { g with steps := g.steps + 1 }
     if b.asks > 12 then return ← giveUp s!"{pc}: questions without an end"
     if (← get).steps > nodeSteps then return ← giveUp s!"{pc}: a node without an end"
@@ -159,7 +193,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     let alu (w32 imm : Bool) (op : AluOp) (d : Reg) (b : Option Vl) : BM Say :=
       match (if op = .mov then some (Vl.k 0) else σ.reg d), b with
       | some a, some b =>
-        if (fold E.P.version w32 imm op a b).isSome then go [] else
+        if (σ.foldIn E.P.version w32 imm op a b).isSome then go [] else
         -- a pointer and an index: with a bound for the index the sum has one
         let index := match a, b with
           | .v .., .v .. => if w32 || op != .add then none else match σ.close a, σ.close b with
@@ -169,7 +203,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
           | .k c, x@(.v ..) | x@(.v ..), .k c => if w32 || op != .add || c < 0x100000000 || c ≥ 0x500000000 || (σ.close x).isSome then none else some x
           | _, _ => none
         match index with
-        | some x => if (E.seen.given.getD (pc, 0) (0, 0xffffffffffffffff)).2 < 0x100000 then say (.ask false .gt x (.k 0xffffff) false true) asked asked else go [.alu w32 imm op a b]
+        | some x => if (E.seen.given.getD (pc, 0) (0, 0xffffffffffffffff)).2 ≤ farthest then say (.ask false .gt x (.k farthest) false true) asked asked else go [.alu w32 imm op a b]
         | none => go [.alu w32 imm op a b]
       | _, _ => go []
     -- a range that starts in the heap and reaches past its end
@@ -203,6 +237,9 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     let oneOf (x : Vl) : BM Say := match (E.seen.goes.getD pc #[]).find? fun c => !b.past.contains c with
       | some c => say (.ask false .eq x (.k c) true true) { forked := true } { b with past := c :: b.past, forked := true }
       | none => say .stop {} {}
+    -- a call: no deeper into itself than the runs were
+    let enter : BM Say :=
+      if σ.frames.foldl (fun n f => if f.ret == .k nx.toUInt64 then n + 1 else n) 1 ≤ E.seen.again.getD nx 0 then go [] else say .stop {} {}
     match i with
     | .alu64Imm op d imm => alu false true op d (some (.k (sext32To64 imm)))
     | .alu64Reg op d s => alu false false op d (σ.reg s)
@@ -211,7 +248,8 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     | .endian e d => match σ.reg d with
       | some (.v i c) => go [.endian e (.v i c)]
       | _ => go []
-    | .lddw .. | .ja .. | .callImm .. => go []
+    | .lddw .. | .ja .. => go []
+    | .callImm .. => enter
     | .ldx w _ s off => match (σ.reg s).map (·.plus (offV off)) with
       | none => giveUp s!"{pc}: load from nowhere known"
       | some a =>
@@ -236,7 +274,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     | .jcc32Imm c d _ imm => branch true c (σ.reg d) (some (.k (sext32To64 imm)))
     | .jcc32Reg c d s _ => branch true c (σ.reg d) (σ.reg s)
     | .callReg r => match σ.reg r with
-      | some (.k _) => go []
+      | some (.k _) => enter
       | some x => oneOf x
       | none => giveUp s!"{pc}: callx to nowhere known"
     | .exit => match σ.frames with
@@ -252,7 +290,9 @@ def advise (σ : KSt) (b : Way) : BM Say := do
       let some ps := E.S.reads h |
         if (E.S.writes h).isNone then giveUp s!"{pc}: system call {h}" else
         -- it may look at anything: all that was stored has to be there
-        if σ.stale.isEmpty then return ← say (.call h ((List.range 5).map fun i => (σ.regs.getD (i + 1) none).getD (.k 0)).toArray (unitsAt σ)) {} {}
+        if σ.stale.isEmpty then
+          ends (σ.after E.S h)
+          return ← say (.call h ((List.range 5).map fun i => (σ.regs.getD (i + 1) none).getD (.k 0)).toArray (unitsAt σ)) {} {}
         for s in σ.stale do want s.1 s.2
         say (.pretend { σ with stale := [] }) {} {}
       -- the entries of a table that nobody knows are loaded
@@ -281,6 +321,57 @@ def advise (σ : KSt) (b : Way) : BM Say := do
       if let (i, len, x) :: _ := vague then
         let (r, n) := E.seen.given.getD (pc, i) (0, 0)
         if len then return ← say (.ask false .gt x (.k (lengthBound n)) false true) asked asked else return ← within x (areas E (pc, i) r)
+      -- how many bytes are moved: where runs always had the same number, that one
+      if let (some _, some x@(.v ..), some (some n)) := (E.S.direct h, σ.reg 3, E.seen.lens[pc]?) then
+        if n ≤ 4096 && (match σ.span x with | some (l, u) => l ≤ n.toNat && n.toNat ≤ u | none => true) then return ← say (.ask false .eq x (.k n) true false) asked asked
+      -- and not past the end of the heap
+      if let (some _, some a, some n) := (E.S.direct h, σ.reg 1, σ.reg 3) then if let some (l, u) := σ.close a then
+        let last := 0x300000000 + E.L.heap
+        let most := ((σ.span n).map (·.2)).getD (2 ^ 64)
+        if 0x300000000 ≤ l && u < 0x400000000 && u + most > last then
+          let t := match n with | .k _ => most | .v .. => min (tightBound (E.seen.given.getD (pc, 3) (0, 0)).2).toNat (if l = u then last - l else 2 ^ 64)
+          if t < most then return ← say (.ask false .gt n (.k t.toUInt64) false true) asked asked
+          if l < u && l + most ≤ last then return ← say (.ask false .gt (a.plus (0 - l.toUInt64)) (.k (last - most - l).toUInt64) false true) asked asked
+      -- a call that the graph can do itself
+      let own (a : Vl) (n : Nat) : Bool := match σ.span a with | some (l, h) => l = h && E.L.own l n && !overlaps E.keep l (l + n) | none => false
+      let mine (a : Vl) : Bool := match σ.span a with | some (l, h) => l = h || l ≥ 0x400000000 | none => false
+      let puts (a : Vl) (xs : List Vl) (n : Nat) (ps : List Piece) : List Piece :=
+        if own a n then ps else (ps.zip xs).foldl (init := (([] : List Piece), a)) (fun (l, a) (q, x) => (l ++ [{ q with put := [.store q.w a x] }], a.plus q.w.bytes)) |>.1
+      if let (some f, some a, some b, some (.k n)) := (E.S.direct h, σ.reg 1, σ.reg 2, σ.reg 3) then
+        let n := n.toNat
+        if 0 < n && n ≤ 1024 && mine a && (own a n || n ≤ 64) then match f, b with
+          | .set, .k x =>
+            let ps := setPlan n a n
+            let ps := puts a (ps.map fun q => .k (fill x.toUInt8 q.w)) n ps
+            if (direct E.P E.L E.S σ ps []).isSome then return ← say (.bytes ps []) on on
+          | .set, _ => pure ()
+          | .compare, _ => if mine b then
+              let mut a' := a; let mut b' := b; let mut left := n; let mut ps := #[]; let mut open_ := false
+              for _ in List.range n do
+                if left > 0 && !open_ then
+                  match (widths a' left).find? fun w => (wordOps E.L σ a' w).isSome && (wordOps E.L σ b' w).isSome with
+                  | none => open_ := true
+                  | some w =>
+                    let val (c : Vl) : Option Vl := match σ.find c w with
+                      | some x => some x
+                      | none => if σ.blank E.L c w then some (.k 0) else match σ.around c w with
+                        | some (.k z, _, i) => some (.k ((z >>> (8 * i).toUInt64) &&& top w))
+                        | _ => none
+                    match val a', val b' with
+                    | some x, some y =>
+                      if x != y && !(match x, y with | .k _, .k _ => true | _, _ => false) then
+                        if E.seen.same.getD pc 0 = 1 then return ← say (.ask false .ne x y false true) on b0 else open_ := true
+                      ps := ps.push ({ w } : Piece); a' := a'.plus w.bytes; b' := b'.plus w.bytes; left := left - w.bytes.toNat
+                    | x, _ =>
+                      if E.seen.same.getD pc 0 != 1 then open_ := true else
+                      let c := if x.isNone then a' else b'
+                      if σ.fresh c w.bytes.toNat then return ← say (.peek w c) b0 b0 else open_ := true
+              if let some (.k r) := σ.reg 4 then if !open_ then
+                let last : List GOp := if own (.k r) 4 then [] else [.store .b4 (.k r) (.k 0)]
+                if (direct E.P E.L E.S σ ps.toList last).isSome then return ← say (.bytes ps.toList last) on on
+          | _, _ => if mine b then if let some (ps, _) := getPlan E.L n σ b n then if let some (_, xs) := getWords E.L (·.get) ps σ b then
+              let ps := puts a xs n ps
+              if (direct E.P E.L E.S σ ps []).isSome then return ← say (.bytes ps []) on on
       let mut σ' := σ
       let mut known := true
       for q in ps.flatMap Part.all do
@@ -292,7 +383,9 @@ def advise (σ : KSt) (b : Way) : BM Say := do
               if !σ.fresh r.1 r.2 then σ' ← wantIn σ' lo (hi + r.2)
       if !known then giveUp s!"{pc}: what call {h} reads is not known"
       else if σ'.stale != σ.stale then say (.pretend σ') {} {}
-      else say (.call h ((List.range 5).map fun i => (σ.regs.getD (i + 1) none).getD (.k 0)).toArray (unitsAt σ)) {} {}
+      else
+        ends (σ.after E.S h)
+        say (.call h ((List.range 5).map fun i => (σ.regs.getD (i + 1) none).getD (.k 0)).toArray (unitsAt σ)) {} {}
 
 end
 
@@ -505,6 +598,9 @@ structure Work (E : BEnv) where
   /-- It took too long. -/
   late : Bool := false
 
+/-- What a state that arrives at a node brings: no words that runs never read again from there on. All known words are parameters otherwise, hundreds in a large program, at every node. -/
+def bring (E : BEnv) (σ : KSt) : KSt := { σ with cells := σ.cells.filter fun c => match c.a with | .k a => E.seen.needs σ.pc a c.w.bytes.toNat | .v .. => true }
+
 /-- Emit nodes until what is known at them does not change. -/
 def settle (E : BEnv) : Nat → List Nat → Work E → Work E
   | 0, _, w => { w with why := w.why.push "no end" }
@@ -519,7 +615,9 @@ def settle (E : BEnv) : Nat → List Nat → Work E → Work E
     let mut w := { w with trees := w.trees.set! j tree, need := g.need ++ w.need, why := w.why ++ g.why, steps := w.steps + g.steps, roams := g.roams.foldl (fun z s => spillIn z s.1 s.2) w.roams, late := g.steps > nodeSteps }
     if w.late then return w
     let mut todo := todo
-    for σ in tree.tree.edges do
+    -- where something has to be stored all starts again: then the ways that pretend are followed too, to find all of that at once
+    for σ in (if w.need.isEmpty then tree.tree.edges else g.ends.reverse) do
+      let σ := bring E σ
       match w.ids[keyOf E σ]? with
       | none =>
         let i := w.tmpls.size

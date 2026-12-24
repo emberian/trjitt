@@ -26,6 +26,12 @@ def loadElf (elf : ByteArray) : Except String Loaded := do
   | .error _ => throw "verifier"
   | .ok prog => return { prog, ro := rel.rodata, roAt := rel.rodataVaddr }
 
+/-- No region of the input or an account ends where another one starts (`Solid`): then the code may move bytes itself that a system call moved. The host keeps to that. -/
+def Launch.gaps (l : Launch) : Bool :=
+  let all := (0x400000000, l.input.size) :: l.exts.toList.map fun e => (e.vaddr.toNat, e.data.size)
+  let ends : Std.HashSet Nat := all.foldl (fun s r => s.insert (r.1 + r.2)) {}
+  all.all fun r => r.2 = 0 || !ends.contains r.1
+
 /-- What is to be kept: the sizes of the stack and the heap, and runs to learn from. -/
 structure KindJob where
   lims : Lims
@@ -113,18 +119,18 @@ def rdJob : RdM KindJob := do
           patches := (a, ← rdBytes n) :: patches
         calls := { r0, units := left, patches := patches.reverse : Callee } :: calls
     runs := runs.push { input, r2, units, exts, calls := calls.reverse : Launch }
-  return { lims := { stack, heap }, sysvars, runs }
+  return { lims := { stack, heap, solid := runs.all (·.gaps) }, sysvars, runs }
 
 def pushW (b : ByteArray) (v : UInt64) : ByteArray := (List.range 8).foldl (fun b i => b.push (v >>> (8 * i).toUInt64).toUInt8) b
 
 /-- 1; the version of the code; where it leaves the result and the units, and the journal's start and number of pairs; how many runs it was made from, their
-instructions, nodes, operations; the size of the code; the address and the size of the program's read-only data; 1 if the host keeps a copy of the accounts;
+instructions, nodes, operations; the size of the code; the address and the size of the program's read-only data; 1 if the host keeps a copy of the accounts, and 2 if no region may end where another starts;
 how many ranges of the stack are the code's own, and for each its address and its length; the code; the data. -/
 def KeptKind.words {P : Loaded} {L : Lims} (k : KeptKind P L) : ByteArray :=
   let ver : UInt64 := match k.synth.code.version with | .v0 => 0 | .v1 => 1 | .v2 => 2 | .v3 => 3
   let Y := k.synth.lay
   ([1, ver, Y.ret, Y.units, Y.jnl, Y.pairs.toUInt64, k.runs.toUInt64, k.steps.toUInt64, k.synth.nodes.toUInt64, k.synth.ops.toUInt64, k.synth.text.size.toUInt64, P.roAt, P.ro.size.toUInt64,
-    if Y.free then 1 else 0, Y.fp, Y.own.length.toUInt64] ++ Y.own.flatMap fun r => [r.1.toUInt64, (r.2 - r.1).toUInt64]).foldl pushW .empty ++ k.synth.text ++ P.ro
+    (if Y.free then 1 else 0) + (if L.solid then 2 else 0), Y.fp, Y.own.length.toUInt64] ++ Y.own.flatMap fun r => [r.1.toUInt64, (r.2 - r.1).toUInt64]).foldl pushW .empty ++ k.synth.text ++ P.ro
 
 /-- `KeptKind.words`, or 0 and why there is none. -/
 @[export trjitt_cabi_keep_kind]

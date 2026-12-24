@@ -334,14 +334,14 @@ def depthFaultItems (epi : UInt32) : List Item :=
 
 /-- **`callImm` with the call depth used up**: the C caller sees `callDepthExceeded`. -/
 theorem callImm_depth_haltRel {off : UInt32 → Nat} {kS refund : Nat} {s0 : State}
-    {pc32 stub fault callee epi : UInt32} {step : Int32} {bE : CodeBuf}
+    {pc32 stub fault callee epi : UInt32} {m : UInt8} {step : Int32} {bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hmax : cfg.maxCallDepth < 2 ^ 31) (hrefund : refund < 2 ^ 31)
     (hpc : st.vm.pc = pc32.toNat)
     (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hdepth : st.vm.frames.size + 1 ≥ cfg.maxCallDepth)
     (hsite : ItemsAt img off kS (callSiteItems pc32 refund stub))
-    (hthunk : ItemsAt img off (off stub) (thunkItems
+    (hthunk : ItemsAt img off (off stub) (thunkItems m
       (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) step fault callee))
     (hpad : ItemsAt img off (off fault) (depthFaultItems epi))
     (hstub : off stub < img.size) (hfault : off fault < img.size) (hepi : off epi < img.size)
@@ -371,7 +371,7 @@ theorem callImm_depth_haltRel {off : UInt32 → Nat} {kS refund : Nat} {s0 : Sta
   obtain ⟨c2, c3⟩ := itemsAt_append.mp hsite
   obtain ⟨c3, -⟩ := c3
   obtain ⟨hhead, -⟩ := itemsAt_append.mp hthunk
-  simp only [thunkHead, ItemsAt] at hhead
+  simp only [thunkGuard, ItemsAt] at hhead
   obtain ⟨t1, t2, t3, -⟩ := hhead
   simp only [depthFaultItems, ItemsAt] at hpad
   obtain ⟨d1, d2, d3, -⟩ := hpad

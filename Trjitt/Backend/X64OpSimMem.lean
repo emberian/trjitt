@@ -1016,7 +1016,7 @@ theorem framesMapped_setR10 {m m' : ZellicX86.Memory} {frames : Array CallFrame}
     rw [Array.size_push] at hroom
     obtain ⟨b1, b2⟩ := caller.offset_nat (by omega)
     have hk := k.bytes_le
-    have hk' : 96 ≤ k.bytes := by cases k <;> decide
+    have hk' := k.le_bytes
     have e : (q - BitVec.ofNat 64 k.bytes).toNat = q.toNat - k.bytes := by
       rw [BitVec.toNat_sub_of_le (by
         rw [BitVec.le_def, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega),
@@ -1026,22 +1026,8 @@ theorem framesMapped_setR10 {m m' : ZellicX86.Memory} {frames : Array CallFrame}
         X64Adequacy.load64 m (q - BitVec.ofNat 64 k.bytes) := by
       have := word 0 (by omega) (by omega)
       rwa [addr_add_zero] at this
-    refine .push k (caller.congr (by omega) htop fun x h1 h2 => hs x (by omega) h2 (by omega))
-      (head hh) ?_
-    have hs1 : 40 ≤ k.save := by cases k <;> decide
-    have hs2 : k.save + 40 ≤ k.bytes := by cases k <;> decide
-    have hres : k.resume m' (q - BitVec.ofNat 64 k.bytes) =
-        k.resume m (q - BitVec.ofNat 64 k.bytes) := by
-      cases k
-      · exact word 104 (by simp only [CallKind.bytes]; simp only [CallKind.bytes] at *; omega) (by omega)
-      · exact congrArg (fun x => Addr.add x _) w0
-      · exact congrArg (fun x => Addr.add x _) w0
-    exact ⟨by rw [w0]; exact saved.thunk, (word _ (by omega) (by omega)).trans saved.top,
-      (word _ (by omega) (by omega)).trans saved.r9, (word _ (by omega) (by omega)).trans saved.r8,
-      (word _ (by omega) (by omega)).trans saved.r7, (word _ (by omega) (by omega)).trans saved.r6,
-      by rw [hres]; exact saved.site,
-      fun hm => (word 112 (by subst hm; simp only [CallKind.bytes] at *; omega) (by omega)).trans
-        (saved.mid hm)⟩
+    exact .push k (caller.congr (by omega) htop fun x h1 h2 => hs x (by omega) h2 (by omega))
+      (head hh) (saved.of_words w0 fun o h1 h2 => word o (by omega) (.inr h1))
 
 /-- What the emitter writes for `frameBump`. -/
 def emitBump (b : CodeBuf) (delta : Int32) : CodeBuf :=

@@ -175,7 +175,7 @@ def callThunk (st : EmitState) (ir : PackedIrProg) (indirect : Bool) (dest : UIn
       let b := emitAlu64rr b .cmp rdx rax
       let b := emitJccFixup b .ae invalid
       emitMov64rm b rax rsp (frameOffCallDepth + 8)
-    emitRet (emitX64RsbCallSeq ir.version ir.cfg b dest)
+    emitRet (emitX64RsbCallSeq ir.version ir.cfg CalleeSaves.full b dest)
   (st.markTargetHere invalid).withCb fun b =>
     let b := emitAlu64ri32 b .add rsp 8
     emitJmpFixup (emitMov32ri b rax ExitCode.invalidCallTarget.toUInt32) t.epilogueCommon

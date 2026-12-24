@@ -155,7 +155,7 @@ def sharedNext (key : SharedStub) (tid : UInt32) (s : EmitState) : EmitState :=
       let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
       let b := emitAlu64ri32 b .cmp rax (Int32.ofInt (inp.info.cfg.maxCallDepth - 1 : Nat))
       let b := emitJccFixup b .ae (drvTargets ir inp).directDepthFault
-      emitRet (emitX64RsbCallSeq ir.version inp.info.cfg b callee)
+      emitRet (emitX64RsbCallSeq ir.version inp.info.cfg ((CalleeSaves.calleeSaves ir).saved ir callee.toNat) b callee)
 
 def sharedPhase (st : EmitState) : EmitState :=
   let s := (stubList st).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) st
@@ -426,7 +426,7 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
   dsimp (config := {zeta := false}) only
   extract_lets n numSlots src targets numColdOoc initTargetsCount arr blockOocMap tableBytes
     fixupsPerBlock initCb initState entryTgt fallthroughEntry st34 edges xmm hotP planP body route
-    emit cut st33 hotEnd s3 tasks st32 s2 st31 depthFault s1 maxD stubs st30 s0 exitStubs st29 st28
+    emit cut st33 hotEnd s3 tasks st32 s2 st31 depthFault s1 maxD saves stubs st30 s0 exitStubs st29 st28
     st27 st26 st25 st24 st23 st22 st21 st20 st19 st18 st17 st16 st15 s14 st14 s13 st13 s12 st12
     runs st11 st10 st9 st8 s7 st7 midCfg s6 st6 st5 faultDescs st4 st3 pool st2 st1 groups tail st0
     offs1 overrun offs

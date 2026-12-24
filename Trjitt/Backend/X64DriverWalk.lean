@@ -594,6 +594,20 @@ instance grew_emitPop64 {b₀ : CodeBuf} (b : CodeBuf) (r : X64Reg)
   h.pure (by rcases b with ⟨_, _, _⟩; rfl)
     (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitPop64; x64_prefix)
 
+instance grew_emitSaves {b₀ : CodeBuf} (b : CodeBuf) (m : UInt8) [h : Grew b₀ b] : Grew b₀ (emitSaves b m) := by
+  unfold emitSaves
+  generalize savedRegs m = l
+  induction l generalizing b with
+  | nil => exact h
+  | cons r l ih => exact ih (emitPush64 b r)
+
+instance grew_emitRestores {b₀ : CodeBuf} (b : CodeBuf) (m : UInt8) [h : Grew b₀ b] : Grew b₀ (emitRestores b m) := by
+  unfold emitRestores
+  generalize (savedRegs m).reverse = l
+  induction l generalizing b with
+  | nil => exact h
+  | cons r l ih => exact ih (emitPop64 b r)
+
 instance grew_emitCallRel32 {b₀ : CodeBuf} (b : CodeBuf) (off : Int32)
     [h : Grew b₀ b] : Grew b₀ (emitCallRel32 b off) :=
   h.pure (by rcases b with ⟨_, _, _⟩; rfl)
@@ -1088,8 +1102,8 @@ instance grew_emitSyscallFront {b₀ : CodeBuf} (cfg : AgaveConfig) (b : CodeBuf
   · exact h
   · exact h.trans (grew_pieces _ _ _ b)
 
-instance grew_emitX64RsbCallSeq {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
-    (id : UInt32) [Grew b₀ b] : Grew b₀ (emitX64RsbCallSeq ver cfg b id) := by
+instance grew_emitX64RsbCallSeq {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (m : UInt8) (b : CodeBuf)
+    (id : UInt32) [Grew b₀ b] : Grew b₀ (emitX64RsbCallSeq ver cfg m b id) := by
   unfold emitX64RsbCallSeq; dsimp only; infer_instance
 
 /-- A conditional exit with a refund skips the refund and the jump with a `rel8` branch

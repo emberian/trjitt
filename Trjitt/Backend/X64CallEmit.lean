@@ -112,6 +112,20 @@ instance em_leaRcx {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (t : UInt3
     Em b (emitLeaRipFixup b1 rcx t) (xs ++ [.rel [0x48#8, 0x8D#8, 0x0D#8] t]) :=
   ⟨Emits.rel (bo := ((b1.emitU8 0x48).emitU8 0x8D).emitU8 0x0D) h.out rfl rfl⟩
 
+theorem em_foldl {b : CodeBuf} (f : CodeBuf → X64Reg → CodeBuf) (e : X64Reg → List Byte) (H : ∀ (c : CodeBuf) (xs : List Item) (r : X64Reg), Emits b c xs →
+    Emits b (f c r) (xs ++ [.ins (e r)])) : ∀ (l : List X64Reg) (c : CodeBuf) (xs : List Item), Emits b c xs → Emits b (l.foldl f c) (xs ++ l.map fun r => .ins (e r))
+  | [], _, _, h => by simpa using h
+  | r :: l, c, xs, h => by
+    have := em_foldl f e H l _ _ (H c xs r h)
+    simpa using this
+
+instance em_emitSaves {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (m : UInt8) :
+    Em b (emitSaves b1 m) (xs ++ (savedRegs m).map fun r => .ins (Trjitt.Emit.X64Encoder.push64 r)) :=
+  ⟨em_foldl _ _ (fun c _ r h => h.ins (emitPush64_bytes c r) rfl) _ _ _ h.out⟩
+instance em_emitRestores {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (m : UInt8) :
+    Em b (emitRestores b1 m) (xs ++ (savedRegs m).reverse.map fun r => .ins (Trjitt.Emit.X64Encoder.pop64 r)) :=
+  ⟨em_foldl _ _ (fun c _ r h => h.ins (emitPop64_bytes c r) rfl) _ _ _ h.out⟩
+
 /-- Close `_ = is` for a list built one item at a time. -/
 macro "eitems" : tactic => `(tactic|
   (simp only [List.append_assoc, List.cons_append, List.nil_append, List.append_nil] <;> rfl))
@@ -132,24 +146,25 @@ theorem callBack_emits (b : CodeBuf) (refund : Nat) :
   Emits.opt (Emits.refl b) _ (emitAlu64ri32_bytes _ _ _ _) rfl
 
 /-- The shared thunk of a direct callee, as the driver writes it for `SharedStub.direct`. -/
-def directThunkCode (ver : Version) (cfg : AgaveConfig) (fault callee : UInt32) (b : CodeBuf) :
+def directThunkCode (ver : Version) (cfg : AgaveConfig) (m : UInt8) (fault callee : UInt32) (b : CodeBuf) :
     CodeBuf :=
   let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
   let b := emitAlu64ri32 b .cmp rax (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int))
   let b := emitJccFixup b .ae fault
-  emitRet (emitX64RsbCallSeq ver cfg b callee)
+  emitRet (emitX64RsbCallSeq ver cfg m b callee)
 
-theorem directThunk_emits (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (fault callee : UInt32) :
-    Emits b (directThunkCode ver cfg fault callee b)
-      (thunkItems (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault
-        callee ++ popItems .direct) := by
+theorem directThunk_emits (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (m : UInt8) (back : Nat) (fault callee : UInt32) :
+    Emits b (directThunkCode ver cfg m fault callee b)
+      (thunkItems m (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault
+        callee ++ popItems (.direct m back)) := by
   unfold directThunkCode emitX64RsbCallSeq callFrameStep
   dsimp only
   generalize x64CallFrameStep ver cfg = step
   generalize Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int) = maxD
   apply Emits.via
-  unfold thunkItems thunkHead popItems popTail
-  eitems
+  unfold thunkItems thunkGuard pushItems thunkHead popItems popTail
+  simp only [List.map_cons, List.map_append, List.map_map, List.map_nil, List.append_assoc, List.cons_append, List.nil_append, List.append_nil]
+  rfl
 
 theorem depthPad_emits (b : CodeBuf) (epi : UInt32) :
     Emits b (emitJmpFixup (emitMov32ri (emitAlu64ri32 b .add rsp 8) rax

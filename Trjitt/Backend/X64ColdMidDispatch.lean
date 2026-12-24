@@ -58,7 +58,11 @@ structure MidDisp (img : ByteArray) (off : UInt32 → Nat) (n : Nat) (epi : UInt
 
 attribute [local irreducible] LAt
 
-theorem popLen (kd : CallKind) : itemsLen (popItems kd) = (popTail kd).flatten.length := by cases kd <;> rfl
+theorem popLen (kd : CallKind) : itemsLen (popItems kd) = (popTail kd).flatten.length := by
+  unfold popItems
+  induction popTail kd with
+  | nil => rfl
+  | cons x l ih => rw [List.map_cons, itemsLen_cons, ih, List.flatten_cons, List.length_append]; rfl
 
 theorem midDisp_of {img : ByteArray} {off : UInt32 → Nat} {n k : Nat} {pool tl ts epi : UInt32} {mc : X64ColdMidConfig} {dict bias : Nat}
     (h : LAt img off n k (coreL n pool tl ts epi (some mc) dict bias)) (hend : EndsIn img k (coreL n pool tl ts epi (some mc) dict bias)) :

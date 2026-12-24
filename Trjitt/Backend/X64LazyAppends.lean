@@ -751,9 +751,9 @@ instance appends_emitX64FaultShared {P : UInt32 → Prop} {b₀ : CodeBuf} (b : 
     Appends P b₀ (emitX64FaultShared b t) := by
   unfold emitX64FaultShared; dsimp only; infer_instance
 
-instance appends_emitX64RsbCallSeq {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
-    (id : UInt32) [Appends AnyId b₀ b] : Appends AnyId b₀ (emitX64RsbCallSeq ver cfg b id) := by
-  unfold emitX64RsbCallSeq; dsimp only; infer_instance
+instance appends_emitX64RsbCallSeq {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (m : UInt8) (b : CodeBuf)
+    (id : UInt32) [Appends AnyId b₀ b] : Appends AnyId b₀ (emitX64RsbCallSeq ver cfg m b id) := by
+  unfold emitX64RsbCallSeq emitSaves emitRestores; dsimp only; infer_instance
 
 instance appends_emitX64InitRegionSlot {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)
     (tblOff : Int32) (tag : Nat) (ctxBase : X64Reg) (p l : Int32) (chk : Bool) (tblBase : X64Reg)

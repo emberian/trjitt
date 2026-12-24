@@ -40,10 +40,10 @@ variable {arch : X64Arch} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : 
 /-- **The `ret` of a callee**, from the joint state to the joint state. -/
 theorem ret_live {kX : Nat} {s0 : State} (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hsites : RetSites a img off ret thunk) (h : Live arch.profile a img ver cfg vmE bias ret thunk kX st 1 s0)
-    (hfr : st.vm.frames.size > 0) (hcode : CodeBuf.SliceAt img kX (Trjitt.Emit.X64Encoder.ret.map byteToU8)) :
+    (hfr : st.vm.frames.size > 0) (hleft : LeftAlone thunk st.vm) (hcode : CodeBuf.SliceAt img kX (Trjitt.Emit.X64Encoder.ret.map byteToU8)) :
     ExecReach arch.profile s0 (fun s => ∃ kR, Back a ret thunk st.vm.frames.back!.returnPc kR s ∧
       Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := returnedVm st st.vm.frames.back! } 0 s) :=
-  (ret_returns hwf hroom (h.placed hwf) himg hsites (h.between hwf) hfr hcode).mono fun _ ⟨kR, h1, h2, h3⟩ =>
+  (ret_returns hwf hroom (h.placed hwf) himg hsites (h.between hwf) hfr hleft hcode).mono fun _ ⟨kR, h1, h2, h3⟩ =>
     ⟨kR, h1, Live.of_wrote hwf hroom himg h h2 rfl (Nat.zero_le _) h3⟩
 
 end
@@ -225,7 +225,7 @@ theorem sys_pass {lo hi k : Nat} {c' : Bool} {s0 : State} {g : Gprs} {F : List F
 theorem exit_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict bias) (MH : MidHalt img off n bias epi)
     (hMC : ∀ kD, kD = off (lid n 5) + (mov32rr rax r10).length + (alu32ri32 .and rax 0x3F).length → MidCases img off n bias mc tl ts kD)
     (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hsites : RetSites a img off ret thunk)
-    (hm : mid.isSome = true) (hcu : ¬ st.vm.cu ≤ 0) {w : Nat} (hW : WordAt img w ⟨coldOpcExit, 0, 0, 0, 0⟩)
+    (hleft : st.vm.frames.size > 0 → LeftAlone thunk st.vm) (hm : mid.isSome = true) (hcu : ¬ st.vm.cu ≤ 0) {w : Nat} (hW : WordAt img w ⟨coldOpcExit, 0, 0, 0, 0⟩)
     (h : AtWord arch.profile ver cfg a img vmE bias ret thunk (off (lid n 26)) w st s) :
     ExecReach arch.profile s (fun t => (st.vm.frames.size = 0 ∧ HaltRel a .ok { st.vm with cu := st.vm.cu - 1 } t ∧ X64ProgramMem.HostReads a st.vm.mem t) ∨
       (st.vm.frames.size > 0 ∧ ∃ kR, Back a ret thunk st.vm.frames.back!.returnPc kR t ∧
@@ -309,7 +309,7 @@ theorem exit_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
       omega))) fun s7 h7 => ?_
     refine ExecReach.trans (reload_live P.wf I.biasLt T h7 (fun f hf => List.mem_cons_of_mem _ hf) La.1.rbx hrsp La.1.r15 i3) fun s8 h8 => ?_
     obtain ⟨g', -, -, -, -, h8⟩ := h8
-    exact (ret_live P.wf hroom himg hsites h8 h0 i4.1).mono fun t ht => .inr ⟨h0, ht⟩
+    exact (ret_live P.wf hroom himg hsites h8 h0 (hleft h0) i4.1).mono fun t ht => .inr ⟨h0, ht⟩
 
 end
 

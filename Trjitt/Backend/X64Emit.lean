@@ -1,4 +1,5 @@
 import Trjitt.Backend.ParallelEmit
+import Trjitt.Backend.CalleeSaves
 import Trjitt.Backend.WindowEdges
 import Trjitt.Backend.X64Xmm
 import Trjitt.Backend.LoopSuperblock
@@ -619,20 +620,27 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
 @[inline] def callFrameStep (ver : Version) (cfg : AgaveConfig) : Int32 :=
   x64CallFrameStep ver cfg
 
-/-- A direct call enters a shared thunk with its own return address.
-    Reserve an extra eight bytes so the callee still enters with aligned RSP.
-    The guest header layout is identical for indirect and direct calls. -/
-def emitX64RsbCallSeq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
+/-- The host registers of the callee-saved guest registers in `m`, in the order a call pushes them: `r6..r9` and the
+    pinned frame pointer, which stands for `r10`. -/
+def savedRegs (m : UInt8) : List X64Reg :=
+  [(0, r11), (1, r12), (2, r13), (3, r14), (4, rbp)].filterMap fun x => if CalleeSaves.hit m x.1 then some x.2 else none
+
+def emitSaves (b : CodeBuf) (m : UInt8) : CodeBuf := (savedRegs m).foldl emitPush64 b
+
+def emitRestores (b : CodeBuf) (m : UInt8) : CodeBuf := (savedRegs m).reverse.foldl emitPop64 b
+
+/-- The callee's header, the word that aligns it, and the words of the registers a call does not save. -/
+def saveGap (m : UInt8) : Int32 := Int32.ofInt ((96 - 8 * (savedRegs m).length : Nat) : Int)
+
+/-- A direct call enters a shared thunk with its own return address and saves the registers in `m`.
+    The frame takes 112 bytes whatever it saves, so the callee enters with an aligned RSP and
+    the guest header lies where an indirect call puts it. -/
+def emitX64RsbCallSeq (ver : Version) (cfg : AgaveConfig) (m : UInt8) (b : CodeBuf)
     (directTargetId : UInt32) : CodeBuf :=
   let step := callFrameStep ver cfg
-  -- Push caller's callee-saved guest regs `r6..r9` (`r11..r14`) + `rbp` (`40 B`).
-  let b := emitPush64 b r11
-  let b := emitPush64 b r12
-  let b := emitPush64 b r13
-  let b := emitPush64 b r14
-  let b := emitPush64 b rbp
-  -- From the caller's RSP, 8 (thunk IP) + 40 (saves) + 56 = 104.
-  let b := emitAlu64ri32 b .sub rsp (calleeHeaderBytes + 8)
+  let b := emitSaves b m
+  -- From the caller's RSP: 8 (thunk IP), the saves, and the gap make 104.
+  let b := emitAlu64ri32 b .sub rsp (saveGap m)
   let b := emitMov64rm b rcx rsp (104 + frameOffCtx)
   let b := emitMov64mr b rsp 0 rcx
   let b := emitMov64rm b rcx rsp (104 + frameOffEntryRsp)
@@ -644,12 +652,8 @@ def emitX64RsbCallSeq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
   let b := emitMov64mr b rsp 24 rcx
   let b := if step == 0 then b else emitAlu64ri32 b .add rbp step
   let b := emitCallFixup b directTargetId
-  let b := emitAlu64ri32 b .add rsp (calleeHeaderBytes + 8)
-  let b := emitPop64 b rbp
-  let b := emitPop64 b r14
-  let b := emitPop64 b r13
-  let b := emitPop64 b r12
-  emitPop64 b r11
+  let b := emitAlu64ri32 b .add rsp (saveGap m)
+  emitRestores b m
 
 /-! ## 4. Per-Op Zen 5 Emission (Shared by Hot Slices, Cold Deopts & Mid-Block `callx` Pads) -/
 
@@ -2177,6 +2181,7 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     let depthFault := targets.directDepthFault
     let mut s := st
     let maxD := plan.cfg.maxCallDepth - 1
+    let saves := CalleeSaves.calleeSaves ir
     let stubs := stubList s
     for (key, tid) in stubs do
       s := s.markTargetHere tid
@@ -2188,7 +2193,7 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
           let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
           let b := emitAlu64ri32 b .cmp rax (Int32.ofInt maxD)
           let b := emitJccFixup b .ae depthFault
-          emitRet (emitX64RsbCallSeq ir.version plan.cfg b callee)
+          emitRet (emitX64RsbCallSeq ir.version plan.cfg (saves.saved ir callee.toNat) b callee)
     s := s.markTargetHere depthFault
     return s.withCb fun b =>
       let b := emitAlu64ri32 b .add rsp 8

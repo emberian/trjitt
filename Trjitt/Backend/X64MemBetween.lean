@@ -237,7 +237,7 @@ variable {arch : X64Arch} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : 
   {ir : PackedIrProg} {st : PackedIrState} {off : UInt32 → Nat} {sys : SyscallHandler}
 
 /-- **`callImm` to a valid target**, from the state memory slots leave to the state they start from. -/
-theorem callImm_live {kS refund : Nat} {s0 : State} {t pc32 stub fault callee epi : UInt32}
+theorem callImm_live {m : UInt8} {kS refund : Nat} {s0 : State} {t pc32 stub fault callee epi : UInt32}
     {bE : CodeBuf} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (himg : img.size ≤ a.codeLen) (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
     (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
@@ -247,13 +247,13 @@ theorem callImm_live {kS refund : Nat} {s0 : State} {t pc32 stub fault callee ep
     (htgt : (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty) = false)
     (h : Live arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hsite : ItemsAt img off kS (callSiteItems pc32 refund stub))
-    (hthunk : ItemsAt img off (off stub) (thunkItems
+    (hthunk : ItemsAt img off (off stub) (thunkItems m
       (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault callee))
     (hpad : ItemsAt img off (off fault) (depthFaultItems epi))
     (hstub : off stub < img.size) (hfault : off fault < img.size) (hcallee : off callee < img.size)
     (hepi : off epi < img.size)
     (hret : ret (st.vm.pc + 1) (a.codeBase.add (kS + itemsLen (callSiteItems pc32 refund stub))))
-    (hth : thunk .direct (a.codeBase.add (off stub + itemsLen (thunkItems
+    (hth : thunk (.direct m (st.vm.pc + 1)) (a.codeBase.add (off stub + itemsLen (thunkItems m
       (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault callee))))
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
     (stepPackedIr ir sys st = .halt .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } ∧
@@ -312,7 +312,7 @@ theorem callReg_live {kS refund tgt K : Nat} {s0 : State}
     of the caller's call site, ready for its next memory slot. -/
 theorem exit_live {kX refund : Nat} {s0 : State} {pc32 exitTop epi : UInt32} {bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hrefund : refund < 2 ^ 31)
-    (hsites : RetSites a img off ret thunk)
+    (hsites : RetSites a img off ret thunk) (hleft : st.vm.frames.size > 0 → LeftAlone thunk st.vm)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .exit) (hpc32 : st.vm.pc = pc32.toNat)
     (h : Live arch.profile a img ver cfg vmE bias ret thunk kX st (refund + 1) s0)
@@ -327,7 +327,7 @@ theorem exit_live {kX refund : Nat} {s0 : State} {pc32 exitTop epi : UInt32} {bE
       ExecReach arch.profile s0 (fun s => ∃ kR,
         Back a ret thunk st.vm.frames.back!.returnPc kR s ∧
         Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := returnedVm st st.vm.frames.back! } 0 s)) := by
-  rcases exit_slot (sys := sys) hwf hroom (h.placed hwf) himg hrefund hsites hcu hpc hcold hop hpc32 (h.between hwf)
+  rcases exit_slot (sys := sys) hwf hroom (h.placed hwf) himg hrefund hsites hleft hcu hpc hcold hop hpc32 (h.between hwf)
     hcode hstub htop hepi hemE with h1 | ⟨h1, h2, h3⟩
   · exact Or.inl ⟨h1.1, h1.2.1, h1.2.2.mono fun t ht => ⟨ht.1, h.reads hwf ht.2⟩⟩
   · refine Or.inr ⟨h1, h2, h3.mono ?_⟩

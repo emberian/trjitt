@@ -193,10 +193,12 @@ def RetAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (pc : Nat) (x : Ad
 def midPop (ir : PackedIrProg) (plan : MachPlan) : Nat :=
   X64ColdSim.popAt (land ir plan) (X64ColdCompiled.coreN ir plan) (X64ColdCompiled.midCfg ir plan)
 
-/-- **Where a pop tail of kind `kd` stands.** There is one for calls out of the middle of a block. -/
+/-- **Where a pop tail of kind `kd` stands.** There is one for calls out of the middle of a block, and the one a direct call
+    returns to restores what `CalleeSaves` says of its callee. -/
 def ThunkAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (kd : CallKind) (x : Addr) : Prop :=
   ∃ kT, x = base.add kT ∧ kT < (compileX64 ir plan).code.size ∧
-    ItemsAt (compileX64 ir plan).code (land ir plan) kT (popItems kd) ∧ (kd = .mid → CallxLive ir plan ∧ kT = midPop ir plan)
+    ItemsAt (compileX64 ir plan).code (land ir plan) kT (popItems kd) ∧ (kd = .mid → CallxLive ir plan ∧ kT = midPop ir plan) ∧
+    ∀ m back, kd = .direct m back → ∃ t, ir.getSlot (back - 1) = .callImm t ∧ m = (CalleeSaves.calleeSaves ir).saved ir t.toNat
 
 section Compiled
 
@@ -222,7 +224,9 @@ theorem retSites (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (a : 
 theorem popItems_inside {img : ByteArray} {off : UInt32 → Nat} {kd : CallKind} {k : Nat}
     (h : ItemsAt img off k (popItems kd)) : k < img.size := by
   have h1 : ∃ bs : List Byte, 0 < bs.length ∧ CodeBuf.SliceAt img k (bs.map byteToU8) := by
-    cases kd <;> (unfold popItems popTail at h; exact ⟨_, by decide, h.1⟩)
+    cases kd with
+    | direct m q => unfold popItems popTail at h; exact ⟨_, (by unfold alu64ri32; split <;> exact Nat.succ_pos _), h.1⟩
+    | _ => unfold popItems popTail at h; exact ⟨_, by decide, h.1⟩
   obtain ⟨bs, h0, h1⟩ := h1
   have := h1.1
   rw [List.length_map] at this
@@ -269,9 +273,15 @@ theorem cameBack_of {kR : Nat} {t : State} (h : Back a (RetAt ir plan a.codeBase
   · obtain ⟨e, R, r2⟩ := h
     exact .inl ⟨e, R, l1, ⟨by rw [g1]; exact r2, g2⟩, l3⟩
   · obtain ⟨kT', h1, h4⟩ := h4
-    obtain ⟨hcr, hk⟩ := h4.2.2 rfl
+    obtain ⟨hcr, hk⟩ := h4.2.2.1 rfl
     refine .inr ⟨hcr, ⟨l1, ⟨?_, g2⟩, l3⟩, h6⟩
     rw [g1, h5, ← addr_add_add, h1, hk, addr_add_add]
+
+/-- **What a thunk of the image did not save is untouched when its callee returns.** -/
+theorem leftAlone (hir : TargetIrWf ir) (hsys : TargetSyscallWf sys) (hr : Reach.Runs ir sys st) (hf : st.vm.frames.size > 0) :
+    LeftAlone (ThunkAt ir plan a.codeBase) st.vm := fun _ _ ⟨_, _, _, _, _, h⟩ _ hk hm => by
+  obtain ⟨t, ht, rfl⟩ := h _ _ rfl
+  exact CalleeSaves.kept_of_runs hir.numSlots_lt hsys hr hf ht hk hm
 
 /-- **A direct call at the end of its block.** `hret` says that the code behind it is a return address. -/
 theorem call_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir)
@@ -317,7 +327,7 @@ theorem call_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : Targ
   have hci : land ir plan callee < (compileX64 ir plan).code.size := by
     have := (compiled_jump h t.toNat).2.2; rw [jumpId, ite_eq_left htn] at this
     show x64RemapOff _ _ _ < _; rw [eT]; exact this
-  obtain ⟨T1, T2⟩ := compiled_directThunk h hstub hcl
+  obtain ⟨T1, T2⟩ := compiled_directThunk h (st.vm.pc + 1) hstub hcl
   rw [hcfg] at T1
   obtain ⟨t1, t2⟩ := itemsAt_append.mp T1
   obtain ⟨D1, D2⟩ := compiled_depthPad h
@@ -340,7 +350,7 @@ theorem call_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : Targ
   have key := callImm_live (sys := sys) (refund := 0) hwf hroom himg rfl rfl hir.callDepth_lt
     (by rw [hir.noGaps]; exact hir.frameSize_lt) (by decide) hcu hpc hcold hop
     (toUInt32_toNat_of_lt (by omega)).symm hok hL I t1 D1 T2 D2 hci hepi hret
-    ⟨_, rfl, popItems_inside t2, t2, fun hx => by cases hx⟩ (epilogueAt_compiled h)
+    ⟨_, rfl, popItems_inside t2, t2, fun hx => (by cases hx), fun _ _ e => (by cases e; exact ⟨t, hop, by rw [eT]⟩)⟩ (epilogueAt_compiled h)
   have eF : finalAt ir plan t.toNat = land ir plan callee := by unfold land landing finalAt; rw [eT]
   rw [eF]
   exact key
@@ -360,7 +370,7 @@ theorem fixed_target (h : DriverFits ir plan) {k : Nat} (hk : k ≤ 18) :
 theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir : TargetIrWf ir)
     (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
     {cu bmax : Nat} (hlt : cu + 1 ≤ bmax) (hb : bmax < 2 ^ 31) (hop : ir.getSlot st.vm.pc = .exit)
-    (hleaf : plan.hasInternalCalls = false → st.vm.frames = #[])
+    (hleaf : plan.hasInternalCalls = false → st.vm.frames = #[]) (hleft : st.vm.frames.size > 0 → LeftAlone (ThunkAt ir plan a.codeBase) st.vm)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hT : s.targets = drvTargets ir (drvInp plan)) (hw : CodeBufFixupsWf s.cb)
     (ext : X64Ext (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s).cb (compileX64CodeBuf ir plan).1)
@@ -441,7 +451,7 @@ theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir 
             simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq,
               false_or, Item.rel.injEq] at ht <;> exact ht.2
         rw [e']; exact hid)
-    rcases exit_live (sys := sys) hwf hroom himg (by omega) (retSites h hs a) hcu hpc hcold hop hpc32 hL I X1 X2
+    rcases exit_live (sys := sys) hwf hroom himg (by omega) (retSites h hs a) hleft hcu hpc hcold hop hpc32 hL I X1 X2
       (epi_inside h) (epilogueAt_compiled h) with ⟨-, h1, h2⟩ | ⟨h0, h1, h2⟩
     · exact .inl ⟨h1, h2⟩
     · refine .inr ⟨h0, h1, h2.mono ?_⟩

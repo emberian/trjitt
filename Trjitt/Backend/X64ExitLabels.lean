@@ -309,17 +309,17 @@ theorem compiled_shared (h : DriverFits ir plan) {key : SharedStub} {tid : UInt3
 
 /-- **The thunk of a direct callee**, as `callImm_called` and `callImm_depth_haltRel` read it: the call,
     then the pop tail the callee returns to. -/
-theorem compiled_directThunk (h : DriverFits ir plan) {callee tid : UInt32}
+theorem compiled_directThunk (h : DriverFits ir plan) {callee tid : UInt32} (back : Nat)
     (hk : (sMid ir (drvInp plan)).1.sharedStubs[SharedStub.direct callee]? = some tid)
     (hc : callee.toNat < (compileX64CodeBuf ir plan).2.size) :
     ItemsAt (compileX64 ir plan).code (land ir plan) (land ir plan tid)
-      (thunkItems (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int)) (X64ColdStepper.x64CallFrameStep ir.version plan.cfg)
-        (ir.numSlots + 15).toUInt32 callee ++ popItems .direct) ∧
+      (thunkItems ((CalleeSaves.calleeSaves ir).saved ir callee.toNat) (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int)) (X64ColdStepper.x64CallFrameStep ir.version plan.cfg)
+        (ir.numSlots + 15).toUInt32 callee ++ popItems (.direct ((CalleeSaves.calleeSaves ir).saved ir callee.toNat) back)) ∧
     land ir plan tid < (compileX64 ir plan).code.size := by
   obtain ⟨s, L⟩ := compiled_shared h hk
-  have E := directThunk_emits s.cb ir.version plan.cfg (ir.numSlots + 15).toUInt32 callee
+  have E := directThunk_emits s.cb ir.version plan.cfg ((CalleeSaves.calleeSaves ir).saved ir callee.toNat) back (ir.numSlots + 15).toUInt32 callee
   have hcb : (sharedNext ir (drvInp plan) (.direct callee) tid s).cb =
-      directThunkCode ir.version plan.cfg (ir.numSlots + 15).toUInt32 callee s.cb := by
+      directThunkCode ir.version plan.cfg ((CalleeSaves.calleeSaves ir).saved ir callee.toNat) (ir.numSlots + 15).toUInt32 callee s.cb := by
     unfold sharedNext
     dsimp only
     rw [X64LayoutProofs.withCb_cb, markTargetHere_cb]
@@ -327,10 +327,10 @@ theorem compiled_directThunk (h : DriverFits ir plan) {callee tid : UInt32}
   rw [hcb] at L
   refine ⟨Emits.at_label h L E fun opc t ht => ?_, L.inside⟩
   have e : t = (ir.numSlots + 15).toUInt32 ∨ t = callee := by
-    unfold thunkItems thunkHead popItems popTail optIns at ht
+    unfold thunkItems thunkGuard pushItems thunkHead popItems popTail optIns at ht
     split at ht <;>
-      simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq,
-        false_or, Item.rel.injEq, List.map_cons, List.map_nil] at ht <;>
+      simp only [List.cons_append, List.nil_append, List.mem_cons, List.mem_append, List.mem_map, List.not_mem_nil, or_false, reduceCtorEq,
+        and_false, exists_false, false_or, Item.rel.injEq, List.map_cons, List.map_nil] at ht <;>
       (rcases ht with ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> simp)
   rcases e with rfl | rfl
   · exact (fixedId_lt h (by decide)).2

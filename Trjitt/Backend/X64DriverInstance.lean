@@ -237,6 +237,37 @@ instance costs_emitPush64 {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (r : X64Reg)
     [h : Costs b₀ b n] : Costs b₀ (emitPush64 b r) (n + 16) :=
   h.step (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitPush64; byte_cost)
 
+theorem savedRegs_length (m : UInt8) : (savedRegs m).length ≤ 5 := List.length_filterMap_le _ _
+
+instance costs_emitSaves {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (m : UInt8) [h : Costs b₀ b n] : Costs b₀ (emitSaves b m) (n + 80) := by
+  have key : ∀ (l : List X64Reg) (b : CodeBuf), (l.foldl emitPush64 b).bytes.size ≤ b.bytes.size + 16 * l.length := by
+    intro l
+    induction l with
+    | nil => exact fun b => Nat.le_refl _
+    | cons r l ih =>
+      intro b
+      have h1 := ih (emitPush64 b r)
+      have h2 : (emitPush64 b r).bytes.size ≤ b.bytes.size + 16 := by rcases b with ⟨bytes, pcs, fx⟩; unfold emitPush64; byte_cost
+      rw [List.foldl_cons, List.length_cons]; omega
+  have h1 := key (savedRegs m) b
+  have h2 := savedRegs_length m
+  exact h.step (by unfold emitSaves; omega)
+
+instance costs_emitRestores {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (m : UInt8) [h : Costs b₀ b n] : Costs b₀ (emitRestores b m) (n + 80) := by
+  have key : ∀ (l : List X64Reg) (b : CodeBuf), (l.foldl emitPop64 b).bytes.size ≤ b.bytes.size + 16 * l.length := by
+    intro l
+    induction l with
+    | nil => exact fun b => Nat.le_refl _
+    | cons r l ih =>
+      intro b
+      have h1 := ih (emitPop64 b r)
+      have h2 : (emitPop64 b r).bytes.size ≤ b.bytes.size + 16 := by rcases b with ⟨bytes, pcs, fx⟩; unfold emitPop64; byte_cost
+      rw [List.foldl_cons, List.length_cons]; omega
+  have h1 := key (savedRegs m).reverse b
+  have h2 := savedRegs_length m
+  rw [List.length_reverse] at h1
+  exact h.step (by unfold emitRestores; omega)
+
 instance costs_emitPop64 {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (r : X64Reg)
     [h : Costs b₀ b n] : Costs b₀ (emitPop64 b r) (n + 16) :=
   h.step (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitPop64; byte_cost)

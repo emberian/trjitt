@@ -206,13 +206,13 @@ theorem callTail_called {ir : PackedIrProg} {kd : CallKind} {kS kC refund tgt K 
     rcases hkd with rfl | rfl
     · refine h.called (kd := .indirect) (q := q) (refund := refund) hwf hroom hpl himg hsp
         (by show q + 96 + 264 ≤ _; omega) (by omega) hc g1 g2 g3' g4 hhead
-        ⟨t0, w56, w64, w72, w80, w88, fun hk => ?_, fun hx => by cases hx⟩
+        (.of_all (fun _ _ h => nomatch h) t0 w56 w64 w72 w80 w88 (fun hk => ?_) fun hx => by cases hx)
       show ret _ ((load64 s6.proc.mm.mem (a.stackBase.add q)).add (popTail .indirect).flatten.length)
       rw [hq0]
       exact (congrArg (ret (st.vm.pc + 1)) (addr_add_add a.codeBase _ _)).mpr (hret hk)
     · refine h.called (kd := .mid) (q := q) (refund := refund) hwf hroom hpl himg hsp
         (by show q + 96 + 264 ≤ _; omega) (by omega) hc g1 g2 g3' g4 hhead
-        ⟨t0, w56, w64, w72, w80, w88, fun hk => absurd rfl hk, fun _ => ?_⟩
+        (.of_all (fun _ _ h => nomatch h) t0 w56 w64 w72 w80 w88 (fun hk => absurd rfl hk) fun _ => ?_)
       rw [addr_add_add, zone_load hwf hc.wrote (by omega) (by omega)]
       exact hmid rfl
   have wz : ∀ {s6 : State}, Wrote (Zone a q (q + 96) false) s0 s6 →

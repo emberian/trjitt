@@ -46,9 +46,7 @@ theorem framesMapped_rehead {L : X64Site} {m m' : ZellicX86.Memory} {frames : Ar
     rw [Array.size_push] at hroom
     obtain ⟨b1, b2⟩ := caller.offset_nat (by omega)
     have hk := k.bytes_le
-    have hk' : 96 ≤ k.bytes := by cases k <;> decide
-    have hsv : 56 ≤ k.save ∧ k.save ≤ 64 := by cases k <;> decide
-    have hsb : k.save + 40 ≤ k.bytes := by cases k <;> decide
+    have hk' := k.le_bytes
     have e : (p - BitVec.ofNat 64 k.bytes).toNat = p.toNat - k.bytes := by
       rw [BitVec.toNat_sub_of_le (by
         rw [BitVec.le_def, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega),
@@ -58,18 +56,10 @@ theorem framesMapped_rehead {L : X64Site} {m m' : ZellicX86.Memory} {frames : Ar
       load64_congr fun i hi => by
         rw [addr_add_add]
         exact hs _ (by rw [at_ _ _ (by omega)]; omega) (by rw [at_ _ _ (by omega)]; omega)
-    have hres : k.resume m' q = k.resume m q := by
-      cases k
-      · exact hs' 104 (by omega) (by omega)
-      · exact congrArg (fun x => Addr.add x _) w0
-      · exact congrArg (fun x => Addr.add x _) w0
     subst hq
     refine .push k (caller.congr (by omega) htop fun x h1 h2 => hs x (by omega) h2)
       (head (fun x h1 h2 => hs x h1 (by omega)) (by omega) w8 w32 h)
-      ⟨by rw [w0]; exact saved.thunk, (hs' _ (by omega) (by omega)).trans saved.top, (hs' _ (by omega) (by omega)).trans saved.r9,
-        (hs' _ (by omega) (by omega)).trans saved.r8, (hs' _ (by omega) (by omega)).trans saved.r7,
-        (hs' _ (by omega) (by omega)).trans saved.r6, by rw [hres]; exact saved.site,
-        fun hm => (hs' _ (by omega) (by omega)).trans (saved.mid hm)⟩
+      (saved.of_words w0 hs')
 
 /-- **The invariant with a new `r10`.** `s` is the state the invariant holds in; `t` has the same `rsp`, the header words
     of the frame with the new `r10`, and every native-stack byte from the depth word up, the window tables excepted. -/

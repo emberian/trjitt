@@ -246,7 +246,7 @@ theorem framesMapped_aligned {L : X64Site} {m : ZellicX86.Memory} {fs : Array Ca
     rw [Array.size_push] at hroom
     obtain ⟨b1, b2⟩ := caller.offset_nat (by omega)
     have hk := k.bytes_le
-    have h16 : k.bytes % 16 = 0 := by cases k <;> decide
+    have h16 : k.bytes % 16 = 0 := by cases k <;> simp [CallKind.bytes]
     have e : (p - BitVec.ofNat 64 k.bytes).toNat = p.toNat - k.bytes := by
       rw [BitVec.toNat_sub_of_le (by
         rw [BitVec.le_def, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega),

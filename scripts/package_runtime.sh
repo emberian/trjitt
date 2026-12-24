@@ -7,6 +7,7 @@
 #       trjitt_host.h
 #       trjitt_token.h
 #       trjitt_token_kernel.h
+#       trjitt_early.h                  (may a result that waits be taken; stands alone)
 #       trjitt_simd_batch.h
 #       trjitt_sim_engine.h              (provider simulation engine; includes the other three)
 #     lib/
@@ -44,7 +45,7 @@ fi
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/include" "$OUT_DIR/lib/runtime" "$OUT_DIR/LICENSES"
 
-for header in lean_svm_jit.h trjitt_host.h trjitt_simd_batch.h trjitt_sim_engine.h trjitt_token.h trjitt_token_kernel.h; do
+for header in lean_svm_jit.h trjitt_host.h trjitt_simd_batch.h trjitt_sim_engine.h trjitt_token.h trjitt_token_kernel.h trjitt_early.h; do
   cp "$REPO_ROOT/include/$header" "$OUT_DIR/include/"
 done
 if [[ -f "$REPO_ROOT/LICENSE" ]]; then

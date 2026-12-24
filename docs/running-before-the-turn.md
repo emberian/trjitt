@@ -54,6 +54,14 @@ Every handler keeps the promise if its calls count as reading everything (`coars
 - **Marks.** Every place that is read or stored to is marked, in native code, in the interpreter, in system calls, and in the runtime around the program. What the runtime reads and does not mark counts as the whole account.
 - **The turn.** From the comparison to the commit nobody else changes the accounts. The status cache and the block's limits are asked then, and not when the transaction ran early.
 
+## The decision in C
+
+[`include/trjitt_early.h`](../include/trjitt_early.h) has the decision for hosts whose threads can have no Lean runtime: which accounts have another name (`trjitt_early_changed`), the room of the fee payer's balance (`trjitt_early_least`, `trjitt_early_most`), whether the result holds (`trjitt_early_payer`), and the balance to store (`trjitt_early_balance`). It allocates nothing and calls nothing. [`EarlyKernel.lean`](../Trjitt/Decompile/EarlyKernel.lean) has the functions, on machine words, and [`EarlyKernelSound.lean`](../Trjitt/Decompile/EarlyKernelSound.lean) what they decide: `all_take` and `first_take` say that a result which they let a host take is what running the transaction now gives.
+
+`scripts/kernel_c.py` writes the header from the C that the Lean compiler makes of the source. Not proved, and to be trusted for it: Lean's compiler, the script, which copies the functions, renames them and writes the five one-line operations on words, that a table of words in C has the words that `word` reads in Lean, and the C compiler. `tests/early_kernel.c` compares the header with the definitions of `EarlyRun.lean`, not with the kernel, on random runs and tables, and counts how often rules without one of the bounds would be wrong.
+
+The way to have that step proved is there for functions without a loop: `#trjitt_reflect_def` makes a program of such a function with a proof that the two agree, `compileLcnfToSbpf_sound` takes it to sBPF, and the theorems on images to machine code. What it lacks for this kernel is a loop in the reflector, for the table of names, and a host that calls such an image as a function.
+
 ## What is not proved
 
 - That transactions with a lock in common have their turns in the order of the block is assumed, as is that a turn is one step.

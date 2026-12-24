@@ -645,6 +645,8 @@ import Trjitt.Decompile.Udiv128Host
 import Trjitt.Decompile.PathWindow
 import Trjitt.Decompile.EarlyRun
 import Trjitt.Decompile.EarlyHost
+import Trjitt.Decompile.EarlyKernel
+import Trjitt.Decompile.EarlyKernelSound
 import Trjitt.Decompile.TapeRun
 import Trjitt.Decompile.TapeMachine
 import Trjitt.Decompile.TapeKept

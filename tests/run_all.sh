@@ -71,7 +71,8 @@ kind_memory() { local t; t=$("${LEANC[@]}" --print-prefix); run_c kind_memory "-
 bundle() { env -u LEAN_PATH scripts/package_runtime.sh "$OUT/bundle" "$LIB/libleansvm_jit.$so" &&
   "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/runtime_bundle_churn.c -I"$OUT/bundle/include" -ldl -lpthread -o "$OUT/bin/churn" &&
     env -u LEAN_PATH -u LD_LIBRARY_PATH "$OUT/bin/churn" "$OUT/bundle/lib/libleansvm_jit.$so"; }
-token_header() { python3 scripts/token_kernel_c.py --check; }
+kernel_headers() { python3 scripts/kernel_c.py --check; }
+early_rule() { $LEAN --run tests/EarlyKernel.lean "$OUT/early.txt" && run_c early_kernel "" "$OUT/early.txt"; }
 
 corpus='[ -f corpus/mainnet/spl_token.so ]'; nocorpus="no corpus/mainnet (scripts/fetch_mainnet_corpus.py)"
 captured='[ -d "${TEST_ELF:-}" ] && [ -d "${TEST_FIXTURES:-}" ]'; nocaptured="needs TEST_ELF and TEST_FIXTURES"
@@ -108,7 +109,8 @@ only "$corpus" "$nocorpus" c token_fast_path ""
 only "$arm && $oleans" "ARM64 only, with the compiled Lean library" add arm64_image_mem "" arm64_words
 only "$arm && $oleans" "ARM64 only, with the compiled Lean library" add arm64_pubkey "" arm64_keys
 add runtime_bundle_churn "" bundle
-only "$oleans" "$nooleans" add token_kernel_c "" token_header
+only "$oleans" "$nooleans" add kernel_c "" kernel_headers
+only "$oleans" "$nooleans" add early_kernel "" early_rule
 add check_no_sins "" python3 scripts/check_no_sins.py
 # The simulation engine and the 8-lane code.
 only "$corpus" "$nocorpus" c sim_engine_conformance "$ENGINE"

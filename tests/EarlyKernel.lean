@@ -1,0 +1,95 @@
+-- SPDX-License-Identifier: Apache-2.0
+import Trjitt.Decompile.EarlyRun
+
+/-!
+Random runs, and what is to become of their results, by the definitions of `EarlyRun.lean`: `Look.run`, `Stands`, `Change.on`. `tests/early_kernel.c` makes the same decisions with
+`include/trjitt_early.h` and compares.
+
+    lake env lean --run tests/EarlyKernel.lean cases.txt [runs] [seed]
+
+A line `R start n (kind value)* read same k (balance taken stored)*` is a run on a balance: kind 0 asks whether there is `value`, 1 adds it, 2 takes it. A line `N n name* now* answer` is two tables.
+-/
+
+open Trjitt.Decompile.EarlyRun Trjitt.Decompile.PathWindow
+
+abbrev G := StateM UInt64
+
+def next : G UInt64 := do
+  let s : UInt64 := (← get) + 0x9E3779B97F4A7C15
+  set s
+  let z : UInt64 := (s ^^^ (s >>> 30)) * 0xBF58476D1CE4E5B9
+  let z : UInt64 := (z ^^^ (z >>> 27)) * 0x94D049BB133111EB
+  return z ^^^ (z >>> 31)
+
+def below (n : Nat) : G Nat := return (← next).toNat % n
+
+/-- Numbers of all sizes, and those at both ends. -/
+def number : G Nat := do
+  match ← below 8 with
+  | 0 => below 4
+  | 1 => return 2 ^ 64 - 1 - (← below 4)
+  | 2 => below (2 ^ 64)
+  | _ => below (2 ^ (1 + (← below 40)))
+
+def near (v : Nat) : G Nat := do
+  match ← below 3 with
+  | 0 => return v - (← below 3)
+  | 1 => return min (2 ^ 64 - 1) (v + (← below 3))
+  | _ => number
+
+inductive Op where
+  | ask (x : Nat) | add (d : Nat) | take (d : Nat)
+
+/-- Steps of a run that has `now`. A step takes no more than there is and adds no more than fits; whether the run asked first is left to chance, as only the last question makes up for it. -/
+def ops : Nat → Nat → G (List Op)
+  | 0, _ => return []
+  | n + 1, now => do
+    match ← below 3 with
+    | 0 => let x ← near now; return .ask x :: (← ops n now)
+    | 1 => let d := min (← number) (2 ^ 64 - 1 - now); let l ← ops n (now + d); return if d = 0 then l else .ask (2 ^ 64 - d) :: .add d :: l
+    | _ => let d := min (← near now) now; return .take d :: (← ops n (now - d))
+
+def look : List Op → Bool → Look Unit
+  | [], read => if read then .read 0 .lam fun _ => .atLeast 0 0 fun _ => .done () else .atLeast 0 0 fun _ => .done ()
+  | .ask x :: l, read => .atLeast 0 x fun _ => look l read
+  | .add d :: l, read => .move 0 d (look l read)
+  | .take d :: l, read => .move 0 (-d) (look l read)
+
+def bank (lam owner : Nat) : Bank := fun _ => ⟨lam.toUInt64, fun _ => owner.toUInt8, 0, fun _ => 0⟩
+
+def run : G String := do
+  let start ← number
+  let l ← ops (← below 6) start
+  let read := (← below 12) == 0
+  let same := (← below 12) != 0
+  -- The owner stands for all of the account but the balance.
+  let r := (Look.read 0 (.owner 0) fun _ => look l read).run (bank start 7) fun _ => 0
+  let c : Change := ⟨fun _ _ => false, fun _ => .gone⟩
+  let edges := r.seen.filterMap fun a => match a with | .least _ x _ => some x.toNat | _ => none
+  let mut out := s!"R {start} {l.length}"
+  for o in l do out := out ++ match o with | .ask x => s!" 0 {x % 2 ^ 64}" | .add d => s!" 1 {d}" | .take d => s!" 2 {d}"
+  out := out ++ s!" {read.toNat} {same.toNat} 8"
+  for _ in List.range 8 do
+    let b ← near (edges.getD (← below (edges.length + 1)) start)
+    let b := b % 2 ^ 64
+    let B := bank b (if same then 7 else 8)
+    out := out ++ s!" {b} {(decide (Stands r.seen B)).toNat} {(c.on r.moved B 0).lam}"
+  return out
+
+def tables : G String := do
+  let n ← below 10
+  let a ← (List.range n).mapM fun _ => below 3
+  let b ← a.mapM fun x => do if (← below 8) == 0 then below 3 else return x
+  let diff := (List.range n).filter fun i => a[i]! != b[i]!
+  let answer := match diff.filter (· ≠ 0), diff with | i :: _, _ => i | [], _ :: _ => 0 | [], [] => 2 ^ 64 - 1
+  return s!"N {n}" ++ String.join ((a ++ b).map fun x => s!" {x}") ++ s!" {answer}"
+
+def main (args : List String) : IO Unit := do
+  let n := (args[1]?.bind String.toNat?).getD 20000
+  let seed := ((args[2]?.bind String.toNat?).getD 1).toUInt64
+  IO.FS.withFile args[0]! .write fun h => do
+    let mut s := seed
+    for i in List.range n do
+      let (l, s') := (if i % 4 == 3 then tables else run).run s
+      s := s'
+      h.putStrLn l

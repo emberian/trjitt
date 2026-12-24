@@ -10,6 +10,8 @@ Fails non-zero if any Lean / C file reintroduces:
    - `HashMap String`
    - Hidden runtime translation validators (`ValidBool`, `isReachClosed`, `checkEnvelopeSound`)
 3. Internal infra / hostname / path leaks across tracked repository files.
+4. A Lean module under `Trjitt/` that neither the library, an executable nor a test imports. No build compiles it, so it can
+   be wrong without anybody noticing.
 """
 import argparse
 import pathlib
@@ -86,6 +88,25 @@ def strip_lean_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
+IMPORT = re.compile(r"^(?:public\s+)?import\s+(?:all\s+)?(Trjitt[\w.]*)", re.M)
+
+
+def modules_nobody_builds() -> list[pathlib.Path]:
+    """Lean files under `Trjitt/` outside the import closure of `Trjitt.lean`, the executables and the tests."""
+    files = {".".join(p.relative_to(REPO).with_suffix("").parts): p for p in (REPO / "Trjitt").rglob("*.lean")}
+    todo = IMPORT.findall((REPO / "Trjitt.lean").read_text())
+    todo += re.findall(r"root := `(Trjitt[\w.]*)", (REPO / "lakefile.lean").read_text())
+    for test in (REPO / "tests").rglob("*.lean"):
+        todo += IMPORT.findall(test.read_text(errors="replace"))
+    built = set()
+    while todo:
+        module = todo.pop()
+        if module in files and module not in built:
+            built.add(module)
+            todo += IMPORT.findall(files[module].read_text(errors="replace"))
+    return sorted(p for m, p in files.items() if m not in built)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", action="store_true",
@@ -115,6 +136,9 @@ def main() -> int:
                 for m in rx.finditer(code):
                     line_no = code.count("\n", 0, m.start()) + 1
                     errors.append(f"{rel}:{line_no}: {msg}")
+
+    for p in modules_nobody_builds():
+        errors.append(f"{p.relative_to(REPO)}: neither the library, an executable nor a test imports this module")
 
     tracked = subprocess.check_output(["git", "-C", str(REPO), "ls-files"], text=True).splitlines()
     for rel_s in tracked:

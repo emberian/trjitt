@@ -4,6 +4,11 @@ import Trjitt.AxiomGate
 Audit the compiled environment, including generated and private declarations. Ownership
 comes from the defining module, even for declarations in the root namespace. The default
 scope is all built Trjitt modules. Pass module names to check a smaller import closure.
+
+Foreign axioms are looked for behind every declaration, and opaque loops in the statement of every theorem. Whether a premise is
+false on its face, repeats the conclusion or is never used is asked of the results: the theorems that README or paper name, and
+those called `*_sound`, `*_spec` or `*_e2e`. That no premise is `False` does not say that the premises hold together somewhere;
+for that a theorem needs a witness.
 Only import trusted build products, since Lean runs their initializers to load extensions.
 -/
 
@@ -23,6 +28,8 @@ structure Report where
   modules : Array Name := #[]
   declarations : Nat := 0
   theorems : Nat := 0
+  /-- Theorems whose premises were looked at. -/
+  results : Nat := 0
   safeDefinitions : Nat := 0
   findings : Array Finding := #[]
   deriving ToJson
@@ -36,18 +43,36 @@ private def barrier (env : Environment) (n : Name) : Bool :=
   | some ci => ci.isPartial
   | none => false
 
-private def publicSpec (n : Name) : Bool :=
-  !isPrivateName n && ["_sound", "_spec", "_e2e"].any (n.toString.endsWith ·)
+/-- What a text for readers names: every word between backticks, and every `\decl{...}` of the paper. -/
+def namedIn (text : String) : Array String := Id.run do
+  let mut out := #[]
+  let mut code := false
+  for part in text.splitOn "`" do
+    if code && !part.isEmpty && !part.any Char.isWhitespace then out := out.push part
+    code := !code
+  for part in (text.splitOn "\\decl{").drop 1 do
+    out := out.push (((part.splitOn "}").headD "").replace "\\_" "_")
+  return out
+
+/-- The files whose words `named` collects. -/
+def papers : List System.FilePath := ["README.md", "docs/paper/main.tex", "docs/paper/appendix.tex"]
+
+/-- The premises of a theorem are looked at if its name says that it is a result, or if README or paper name it, in full or by its last parts. -/
+private def isResult (named : Std.HashSet String) (n : Name) : Bool :=
+  let user := privateToUserName n
+  let parts := user.components
+  (!isPrivateName n && ["_sound", "_spec", "_e2e"].any (n.toString.endsWith ·)) ||
+    (List.range parts.length).any fun i => named.contains (".".intercalate ((parts.drop i).map toString))
 
 /-- Open both terms with the same locals. A later dependent binder counts as a use.
 Check instance registration at the class head, independently of the local context. -/
-private def statements (env : Environment) (mod : Name) (d : TheoremVal) :
+private def statements (env : Environment) (named : Std.HashSet String) (mod : Name) (d : TheoremVal) :
     MetaM (Array Finding) := do
   let mut issues := #[]
   for n in d.type.getUsedConstants do
     if barrier env n then
       issues := issues.push ⟨"P1", "proof.opaque_loop_in_spec", mod, d.name, s!"references {n}"⟩
-  let spec := publicSpec d.name
+  let spec := isResult named d.name
   if !spec && (d.type.find? fun e => e.isForall && e.binderInfo.isInstImplicit).isNone then
     return issues
   forallTelescope d.type fun xs target => do
@@ -70,9 +95,9 @@ private def statements (env : Environment) (mod : Name) (d : TheoremVal) :
       unless spec && (← isProp t) do continue
       let label := s!"premise {i+1} ({decl.userName})"
       let rest := xs.extract (i+1) xs.size
-      if t.isConstOf `False then
+      if (← whnfR t).isConstOf `False then
         issues := issues.push ⟨"P1", "spec.vacuous_trivial", mod, d.name, label ++ " is False"⟩
-      else if t == target.consumeMData ||
+      else if (← withReducible <| isDefEq t target) ||
           (t.isForall && t == (← mkForallFVars rest target).consumeMData) then
         issues := issues.push ⟨"P1", "spec.vacuous_trivial", mod, d.name,
           label ++ " repeats the conclusion"⟩
@@ -82,7 +107,7 @@ private def statements (env : Environment) (mod : Name) (d : TheoremVal) :
           label ++ " absent from proof and remaining signature"⟩
     return issues
 
-private def audit (report : Report) : MetaM Report := do
+private def audit (named : Std.HashSet String) (report : Report) : MetaM Report := do
   let env ← getEnv
   let modules := env.header.moduleNames.filter fun m =>
     (`Trjitt).isPrefixOf m && !report.modules.contains m
@@ -100,7 +125,8 @@ private def audit (report : Report) : MetaM Report := do
     match ci with
     | .thmInfo d =>
       r := { r with theorems := r.theorems + 1,
-                    findings := r.findings ++ (← statements env mod d) }
+                    results := r.results + (if isResult named d.name then 1 else 0),
+                    findings := r.findings ++ (← statements env named mod d) }
     | .defnInfo d =>
       if d.safety != .safe then continue
       r := { r with safeDefinitions := r.safeDefinitions + 1 }
@@ -139,12 +165,15 @@ unsafe def run (args : List String) : IO UInt32 := do
   let mods ← if targets.isEmpty then discover else pure (targets.toArray.map String.toName)
   let exes ← mods.filterM definesMain
   let lib := mods.filter (!exes.contains ·)
+  let mut named : Std.HashSet String := {}
+  for file in papers do
+    if ← file.pathExists then named := named.insertMany (namedIn (← IO.FS.readFile file))
   let mut r : Report := {}
   for batch in #[lib] ++ exes.map (fun m => #[m]) do
     if batch.isEmpty then continue
     enableInitializersExecution
     let env ← importModules (batch.map fun m => { module := m }) {} (loadExts := true)
-    let (result, _, _) ← (audit r).toIO
+    let (result, _, _) ← (audit named r).toIO
       { fileName := "<audit>", fileMap := default, maxHeartbeats := 0 } { env }
     r := result
   if r.modules.isEmpty then throw <| IO.userError "No Trjitt modules in import closure"
@@ -158,7 +187,7 @@ unsafe def run (args : List String) : IO UInt32 := do
     for issue in r.findings do
       IO.println s!"{issue.severity} {issue.rule} {issue.moduleName} {issue.declaration}: {issue.detail}"
     IO.println s!"Checked {r.declarations} declarations across {r.modules.size} Trjitt modules: \
-      {r.theorems} theorems, {r.safeDefinitions} safe definitions, {p0} P0, {r.findings.size - p0} warnings."
+      {r.theorems} theorems ({r.results} of them results whose premises were checked), {r.safeDefinitions} safe definitions, {p0} P0, {r.findings.size - p0} warnings."
   return if p0 == 0 then 0 else 1
 
 end Trjitt.EnvAudit

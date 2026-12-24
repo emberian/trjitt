@@ -289,10 +289,13 @@ Slot `482,653,434`, 106 programs, warm, one Zen 5 core at `4.000 GHz` ([docs/mai
 [`Trjitt/EnvAudit.lean`](Trjitt/EnvAudit.lean) loads the compiled library and looks at every declaration in it, private helpers and generated lemmas included, so nothing depends on somebody remembering a tag. The last audit of a complete build, at `c9ab7f2` (24 December 2026), covered `890` modules, `144,297` declarations, `96,494` theorems and `40,361` definitions. It found no axiom beyond the three, two unused premises, and 36 marks for two type classes without a global instance: 35 for one whose instances the ARM64 driver's proof builds where it needs them, one for a class that wraps `a ≤ b`. The audit checks that
 
 1. every declaration depends on `propext`, `Classical.choice` and `Quot.sound` at most (`axiom.illegal`);
-2. no public `*_sound`, `*_spec` or `*_e2e` theorem speaks of a `partial` function or an opaque loop, about which nothing could be proved (`proof.opaque_loop_in_spec`);
-3. no such theorem has a premise that is false, repeats the conclusion, or is not used (`spec.vacuous_trivial`, `spec.unused`), and it lists type classes that nobody has instantiated (`spec.uninhabited_class`).
+2. no theorem speaks of a `partial` function or an opaque loop, about which nothing could be proved (`proof.opaque_loop_in_spec`);
+3. no result has a premise that is the constant `False`, repeats the conclusion, or is not used (`spec.vacuous_trivial`, `spec.unused`). Results are the public theorems called `*_sound`, `*_spec` or `*_e2e`, and every theorem that this README or [the paper](docs/paper/main.pdf) names: `2,639` of the `101,885` theorems of `c37bfea`, with no finding beyond the two;
+4. it lists type classes that nobody has instantiated (`spec.uninhabited_class`).
 
-`scripts/check_no_sins.py` checks the source text for the forbidden shortcuts, and runs in seconds.
+It does not show that the premises of a theorem hold together somewhere. For that there are witnesses: `txPlacement` for the placement, model hosts for the host contracts, and [whole programs](#whole-programs-proved-on-models-of-x86-64-and-armv8-a) with nothing left to assume.
+
+`scripts/check_no_sins.py` checks the source text for the forbidden shortcuts and for modules that no build compiles, and runs in seconds.
 
 ### Proof tools
 

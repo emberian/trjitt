@@ -39,8 +39,10 @@ structure Seen where
   /-- Words that the layout of the input depends on and the first bytes of the instruction, by the address of each of their bytes: where the word starts, its width, and
   its value, where all runs had the same. -/
   fixed : Std.HashMap UInt64 (UInt64 × MemWidth × UInt64) := {}
-  /-- Loads that found something else in such a word: the program had written there. -/
-  moved : Std.HashMap Nat Unit := {}
+  /-- Words of the input and the accounts that were no longer what the run had started with when they were read: by the instruction, who was waiting (`chainOf`) and the address. -/
+  moved : Std.HashMap (Nat × UInt64 × UInt64) Unit := {}
+  /-- The memory that this run started on. -/
+  origin : Option GuestMem := none
   /-- What comparisons of bytes gave: 1 the same, 2 not. By the instruction and by who was waiting (`chainKey`): a program has one function that makes the call, and
   what its callers compare has nothing in common. -/
   same : Std.HashMap (Nat × UInt64) UInt8 := {}
@@ -66,13 +68,6 @@ structure Seen where
 def chainKey (rets : List UInt64) : UInt64 := (rets.foldl (fun h r => (h ^^^ r) * 0x100000001b3) 0xcbf29ce484222325) ||| 1
 
 def chainOf (st : VmState) : UInt64 := chainKey (st.frames.toList.reverse.map (·.returnPc.toUInt64))
-
-/-- `n` bytes at `a` are read. -/
-def Seen.look (s : Seen) (a : UInt64) (n : Nat) : Seen :=
-  if n = 0 then s else
-  let i := a.toNat / 8
-  let steps := s.steps
-  { s with looks := (List.range (min 8192 ((a.toNat + n - 1) / 8 - i + 1))).foldl (fun m k => m.insert (i + k).toUInt64 steps) s.looks }
 
 /-- Whether some run read from these bytes after it came to `pc`. What nobody read again is not worth knowing there. -/
 def Seen.needs (s : Seen) (pc : Nat) (a : UInt64) (n : Nat) : Bool :=
@@ -109,6 +104,21 @@ def Seen.touch (s : Seen) (k : Nat × Nat) (a : UInt64) : Seen :=
 
 def accessKey : Nat := 1000
 
+/-- `n` bytes at `a` are read. -/
+def Seen.look (s : Seen) (st : VmState) (a : UInt64) (n : Nat) : Seen :=
+  if n = 0 then s else
+  let i := a.toNat / 8
+  let steps := s.steps
+  let words := List.range (min 8192 ((a.toNat + n - 1) / 8 - i + 1))
+  let s := { s with looks := words.foldl (fun m k => m.insert (i + k).toUInt64 steps) s.looks }
+  if a < 0x400000000 then s else match s.origin with
+    | none => s
+    | some m =>
+      let chain := chainOf st
+      words.foldl (init := s) fun s k =>
+        let b := (8 * (i + k)).toUInt64
+        if st.mem.load .b8 b == m.load .b8 b then s else { s with moved := s.moved.insert (st.pc, chain, b) () }
+
 /-- The words that say where things are in the input (`serialize_parameters`): the number of accounts, for each account the marker of a repeated one with its flags and the
 length of its data, the length of the instruction; and the first bytes of the instruction, which say what it is. -/
 def layoutWords (m : GuestMem) : List (UInt64 × MemWidth) := Id.run do
@@ -127,7 +137,7 @@ def Seen.start (s : Seen) (m : GuestMem) : Seen :=
   let now := (layoutWords m).foldl (init := ({} : Std.HashMap UInt64 (UInt64 × MemWidth × UInt64))) fun t (a, w) => match m.load w a with
     | some x => (List.range w.bytes.toNat).foldl (fun t i => t.insert (a + i.toUInt64) (a, w, x)) t
     | none => t
-  { s with past := (s.firsts, s.looks) :: s.past, firsts := {}, looks := {}, fixed := if s.steps = 0 then now else s.fixed.filter fun a q => now[a]? == some q }
+  { s with past := (s.firsts, s.looks) :: s.past, firsts := {}, looks := {}, origin := some m, fixed := if s.steps = 0 then now else s.fixed.filter fun a q => now[a]? == some q }
 
 def Seen.give (s : Seen) (pc i : Nat) (a n : UInt64) : Seen :=
   let (r, m) := s.given.getD (pc, i) (0, 0)
@@ -153,13 +163,13 @@ def Seen.call (s : Seen) (st : VmState) (h : UInt32) : Seen :=
 /-- What a system call reads. -/
 def Seen.reads (s : Seen) (st : VmState) (h : UInt32) : Seen :=
   ((builtinSpec.reads h).getD []).foldl (init := s) fun s q => match q with
-    | .fixed r n => s.look (st.getReg r) n
-    | .upTo r l => s.look (st.getReg r) (st.getReg l).toNat
-    | .table r l => s.look (st.getReg r) (16 * min 64 (st.getReg l).toNat)
+    | .fixed r n => s.look st (st.getReg r) n
+    | .upTo r l => s.look st (st.getReg r) (st.getReg l).toNat
+    | .table r l => s.look st (st.getReg r) (16 * min 64 (st.getReg l).toNat)
     | .place .. | .invoke _ => s
     | .slices r l => (List.range (min 64 (st.getReg l).toNat)).foldl (init := s) fun s i =>
         match st.mem.load .b8 (st.getReg r + (16 * i).toUInt64), st.mem.load .b8 (st.getReg r + (16 * i + 8).toUInt64) with
-        | some a, some n => s.look a n.toNat
+        | some a, some n => s.look st a n.toNat
         | _, _ => s
 
 /-- Whether the bytes that are compared are the same. -/
@@ -207,12 +217,7 @@ def Seen.watch (s : Seen) (P : VerifiedProgram) (st : VmState) : Seen :=
     let s := s.touch (pc, accessKey) a
     { s with area := s.area.set! pc (s.area.get! pc ||| regionBit a) }
   match P.insns[pc]! with
-  | some (.ldx w _ r off) =>
-    let s := (area s r off).look (st.getReg r + offV off) w.bytes.toNat
-    let a := st.getReg r + offV off
-    match s.fixed[a]? with
-    | some (c, w, x) => if st.mem.load w c == some x then s else { s with moved := s.moved.insert pc () }
-    | none => s
+  | some (.ldx w _ r off) => (area s r off).look st (st.getReg r + offV off) w.bytes.toNat
   | some (.stx _ r _ off) | some (.stImm _ r off _) => area s r off
   | some (.jcc64Imm c d _ imm) => mark s (if evalJcc64 c (st.getReg d) (sext32To64 imm) then 2 else 4)
   | some (.jcc64Reg c d r _) => mark s (if evalJcc64 c (st.getReg d) (st.getReg r) then 2 else 4)

@@ -31,6 +31,8 @@ structure BEnv where
   most : Nat
   /-- How often the way to this node came to a place, by the place and who is waiting. -/
   visits : Std.HashMap (Nat × List UInt64) Nat := {}
+  /-- By node (`NKey`): words that not all ways to it know. A way that has left out such a store makes up for it before it goes there. -/
+  dues : Std.HashMap (Nat × List UInt64) (List (Nat × Nat)) := {}
 
 /-- What came up on the way: ranges of the program's own memory that have to be stored, and instructions followed. -/
 structure BLog where
@@ -210,8 +212,17 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     let pc := σ.pc
     -- who is waiting, where every caller is known: what runs did here they did for this chain of callers
     let site : Nat × UInt64 := (pc, chainAt σ)
+    -- a word that every run found here as it was at its start
+    let stays (q : UInt64 × MemWidth × UInt64) : Bool :=
+      let word (a : UInt64) := (pc, site.2, a - a % 8)
+      !E.seen.moved.contains (word q.1) && !E.seen.moved.contains (word (q.1 + q.2.1.bytes - 1))
     let ends (σ : KSt) : BM Unit := modify fun g => { g with ends := σ :: g.ends }
-    if !b.here && ((E.seen.has pc 8 && (b.forked || (← get).steps > unroll)) || (b.split && (← get).steps > 300)) then ends { σ with visit := visitOf E σ pc }; return ← say (.edge (visitOf E σ pc)) {} {}
+    -- what this way has to store before it goes to a node at `to`
+    let due (to : Nat) : Option (MemWidth × Vl × Vl) :=
+      (E.dues[(to, (visitOf E σ to).toUInt64 :: callersOf E σ)]?).bind fun z => z.findSome? fun s => σ.debt E.L s.1 s.2
+    if !b.here && ((E.seen.has pc 8 && (b.forked || (← get).steps > unroll)) || (b.split && (← get).steps > 300)) then
+      if let some (w, a, x) := due pc then return ← say (.pay w a x) b0 b0
+      ends { σ with visit := visitOf E σ pc }; return ← say (.edge (visitOf E σ pc)) {} {}
     modify fun g => { g with steps := g.steps + 1 }
     if b.asks > 400 then return ← giveUp s!"{pc}: questions without an end"
     if (← get).steps > nodeSteps then return ← giveUp s!"{pc}: a node without an end"
@@ -225,7 +236,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     let within (a : Vl) (rs : List (UInt64 × UInt64)) : BM Say := do
       -- only regions that it can be in
       let rs := rs.filter fun (lo, n) => match σ.span a with | some (l, h) => l ≤ (lo + n).toNat && lo.toNat ≤ h || (lo = 0x400000000 && h ≥ lo.toNat) | none => true
-      if empty a || rs.isEmpty then return ← say .stop {} {}
+      if empty a || rs.isEmpty then return ← giveUp s!"{pc}: an address where no run had one"
       for (l, n) in rs do roam l.toNat (l.toNat + n.toNat + 1)
       -- not below the input, as a signed number: that is an upper bound as well
       askArea b.forked b.split b.asks (rs.map fun (lo, n) => if lo = 0x400000000 then (.slt, a, lo) else outside σ a lo n)
@@ -280,12 +291,13 @@ def advise (σ : KSt) (b : Way) : BM Say := do
         say (.branch w32 c a b (sides &&& 2 != 0) (sides &&& 4 != 0)) { on with forked := b0.forked || both } { on with forked := b0.forked || both }
       | _, _ => giveUp s!"{pc}: branch on an unknown value"
     -- one of the values that were seen
-    let oneOf (x : Vl) : BM Say := match (E.seen.goes.getD pc #[]).find? fun c => !b.past.contains c with
-      | some c => say (.ask false .eq x (.k c) true true) { forked := true } { b with past := c :: b.past, forked := true }
-      | none => say .stop {} {}
+    let oneOf (x : Vl) : BM Say := match (E.seen.goes.getD pc #[]).toList.filter fun c => !b.past.contains c with
+      | [c] => say (.ask false .eq x (.k c) true false) { forked := b.forked } {}
+      | c :: _ => say (.ask false .eq x (.k c) true true) { forked := true } { b with past := c :: b.past, forked := true }
+      | [] => giveUp s!"{pc}: a target that no run had"
     -- a call: no deeper into itself than the runs were
     let enter : BM Say :=
-      if σ.frames.foldl (fun n f => if f.ret == .k nx.toUInt64 then n + 1 else n) 1 ≤ E.seen.again.getD nx 0 then go [] else say .stop {} {}
+      if σ.frames.foldl (fun n f => if f.ret == .k nx.toUInt64 then n + 1 else n) 1 ≤ E.seen.again.getD nx 0 then go [] else giveUp s!"{pc}: a call deeper into itself than the runs"
     match i with
     | .alu64Imm op d imm => alu false true op d (some (.k (sext32To64 imm)))
     | .alu64Reg op d s => alu false false op d (σ.reg s)
@@ -304,7 +316,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
         | some (x, n, i) => go (partOps σ x w n i)
         | none =>
         -- a word that says where things are in the input: with its value, what is behind it has a constant address
-        let word := match a with | .k c => ((if E.seen.moved.contains pc then none else E.seen.fixed[c]?).orElse fun _ => if E.seen.moved.contains pc then none else E.L.once c w).filter fun q => c + w.bytes - q.1 ≤ q.2.1.bytes && σ.fresh (.k q.1) q.2.1.bytes.toNat && (σ.find (.k q.1) q.2.1).isNone | .v .. => none
+        let word := match a with | .k c => ((E.seen.fixed[c]?).filter stays |>.orElse fun _ => (E.L.once c w).filter stays).filter fun q => c + w.bytes - q.1 ≤ q.2.1.bytes && σ.fresh (.k q.1) q.2.1.bytes.toNat && (σ.find (.k q.1) q.2.1).isNone | .v .. => none
         if let some (c, w', x) := word then say (.peek w' (.k c)) { b with areas := [(.ne, .v σ.n 0, x)] } {} else
         match σ.close a with
           | none => guard a
@@ -331,21 +343,24 @@ def advise (σ : KSt) (b : Way) : BM Say := do
         | .k _ => go []
         | x => oneOf x
     | .callSyscall h =>
-      if !E.seen.has nx 1 then return ← say .stop {} {}
+      if !E.seen.has nx 1 then return ← giveUp s!"{pc}: no run came back from call {h}"
       if (List.range (E.S.args h)).any fun i => (σ.regs.getD (i + 1) none).isNone then return ← giveUp s!"{pc}: an argument is not known"
       let some ps := E.S.reads h |
         if (E.S.writes h).isNone then giveUp s!"{pc}: system call {h}" else
         -- it may look at anything: all that was stored has to be there
         if σ.stale.isEmpty then
+          if let some (w, a, x) := due nx then return ← say (.pay w a x) b b
           ends { σ.after E.S h with visit := visitOf E σ nx }
           return ← say (.call h ((List.range 5).map fun i => (σ.regs.getD (i + 1) none).getD (.k 0)).toArray (unitsAt σ) (visitOf E σ nx)) {} {}
         if let some (w, a, x) := σ.stale.findSome? fun s => σ.debt E.L s.1 s.2 then return ← say (.pay w a x) b b
         for s in σ.stale do want s.1 s.2
         say (.pretend { σ with stale := [] }) {} {}
       -- a word that the runtime follows for a call into another program has to be known: one of the values that it had
-      let one (x : Vl) (a : UInt64) : BM Say := match (E.seen.led.getD (pc, site.2, a) #[]).find? fun c => !b.past.contains c && (match σ.span x with | some (l, h) => l ≤ c.toNat && c.toNat ≤ h | none => true) with
-        | some c => say (.ask false .eq x (.k c) true true) { asked with past := [] } { b with past := c :: b.past }
-        | none => say .stop {} {}
+      let one (x : Vl) (a : UInt64) : BM Say :=
+        match (E.seen.led.getD (pc, site.2, a) #[]).toList.filter fun c => !b.past.contains c && (match σ.span x with | some (l, h) => l ≤ c.toNat && c.toNat ≤ h | none => true) with
+        | [c] => say (.ask false .eq x (.k c) true false) { asked with past := [] } {}
+        | c :: _ => say (.ask false .eq x (.k c) true true) { asked with past := [] } { b with past := c :: b.past }
+        | [] => giveUp s!"{pc}: a value that a call follows and no run had"
       if let .invoke rust :: _ := ps then
         if let some i := [1, 2, 3, 4, 5].find? fun i => match σ.regs.getD i none with | some (.k _) => false | _ => true then
           let some x := σ.regs.getD i none | return ← giveUp s!"{pc}: argument {i} of call {h} is not known"
@@ -394,7 +409,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
               if a ≥ c + r.2.toUInt64 then none else
               let lo := max a c; let hi := min (a + 8) (c + r.2.toUInt64)
               let w := if hi - lo ≥ 8 then MemWidth.b8 else .b1
-              if E.seen.moved.contains pc then none else (E.L.once lo w).bind fun q => if (σ.find (.k q.1) q.2.1).isNone && (σ.around (.k lo) w).isNone && σ.fresh (.k q.1) q.2.1.bytes.toNat then some q else none
+              ((E.L.once lo w).filter stays).bind fun q => if (σ.find (.k q.1) q.2.1).isNone && (σ.around (.k lo) w).isNone && σ.fresh (.k q.1) q.2.1.bytes.toNat then some q else none
           | .v .. => none
         | none => []
       if let (c, w', x) :: _ := facts then return ← say (.peek w' (.k c)) { b with areas := [(.ne, .v σ.n 0, x)] } {}
@@ -474,6 +489,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
       if !known then giveUp s!"{pc}: what call {h} reads is not known"
       else if σ'.stale != σ.stale then say (.pretend σ') {} {}
       else
+        if let some (w, a, x) := due nx then return ← say (.pay w a x) b b
         ends { σ.after E.S h with visit := visitOf E σ nx }
         say (.call h ((List.range 5).map fun i => (σ.regs.getD (i + 1) none).getD (.k 0)).toArray (unitsAt σ) (visitOf E σ nx)) {} {}
 
@@ -589,8 +605,10 @@ def join (L : Lims) (t : Tmpl) (σ : KSt) : Tmpl := Id.run do
   -- constant addresses first, so that the parameters they hold are there for the others
   for c in τ.cells do
     if let .k a := c.a then
-      let (v, g') := both g (.cell a c.w) (some c.x)
-      if let some v := v then g := g'; cells := cells.push { a := .k a, w := c.w, x := v : Cell }
+      -- a way that knows the word only because nobody wrote there has no such cell to show; both know that much by `zero`
+      if (ix.find (.k a) c.w).isSome then
+        let (v, g') := both g (.cell a c.w) (some c.x)
+        if let some v := v then g := g'; cells := cells.push { a := .k a, w := c.w, x := v : Cell }
   for c in τ.cells do
     if let .v p d := c.a then
       if let some y := args[p]? then
@@ -682,6 +700,8 @@ structure Work (E : BEnv) where
   tmpls : Array Tmpl := #[]
   /-- By node: how often its way came to a place. -/
   visits : Array (Std.HashMap (Nat × List UInt64) Nat) := #[]
+  /-- What was lost where ways met (`BEnv.dues`). -/
+  dues : List (NKey × List (Nat × Nat)) := []
   trees : Array (Tree E) := #[]
   need : List (Nat × Nat) := []
   why : Array String := #[]
@@ -692,6 +712,11 @@ structure Work (E : BEnv) where
 
 /-- What a state that arrives at a node brings: no words that runs never read again from there on. All known words are parameters otherwise, hundreds in a large program, at every node. -/
 def bring (E : BEnv) (σ : KSt) : KSt := { σ with cells := σ.cells.filter fun c => match c.a with | .k a => E.seen.needs σ.pc a c.w.bytes.toNat | .v .. => true }
+
+/-- Words of the stack and the heap that a state knows and has not stored, and that `ix` knows nothing of. -/
+def KSt.lost (σ : KSt) (ix : Index) : List (Nat × Nat) := σ.cells.filterMap fun c => match c.a with
+  | .k a => let l := a.toNat; let h := l + c.w.bytes.toNat; if ownRange l && overlaps σ.stale l h && (ix.find c.a c.w).isNone then some (l, h) else none
+  | .v .. => none
 
 /-- Emit nodes until what is known at them does not change. -/
 def settle (E : BEnv) : Nat → List Nat → Work E → Work E
@@ -719,7 +744,9 @@ def settle (E : BEnv) : Nat → List Nat → Work E → Work E
         let t := w.tmpls[i]!
         let t' := join E.L t σ
         if !sameTmpl t t' then
-          w := { w with tmpls := w.tmpls.set! i t' }
+          let ix := t'.σ.index
+          let z := t.σ.lost ix ++ σ.lost ix
+          w := { w with tmpls := w.tmpls.set! i t', dues := if z.isEmpty then w.dues else (keyOf E σ, z) :: w.dues }
           if !todo.contains i then todo := todo ++ [i]
     return settle E f todo w
 
@@ -799,13 +826,34 @@ def GTree.ops : GTree → Nat
   | .br _ _ _ _ y n => 1 + y.ops + n.ops
   | _ => 0
 
+/-- Why a way that arrives with `σ` can not go to the node that knows `τ` (`entails`): it is a miss then. -/
+def misfit (σ τ : KSt) (args : Array Vl) : Option String :=
+  if entails σ τ args then none else
+  if σ.pc != τ.pc || args.size != τ.n || !args.all (·.ok σ.n) then some "parameters" else
+  match (List.range 11).find? fun r => !entReg args (τ.regs.getD r none) (σ.regs.getD r none) with
+  | some r => some s!"r{r} {repr (σ.regs.getD r none)}"
+  | none =>
+  if σ.frames.length != τ.frames.length || !(τ.frames.zip σ.frames).all (fun q => entFrame args q.1 q.2) then some "a caller" else
+  if !entReg args τ.units σ.units then some "units" else
+  match τ.cells.find? fun c => σ.find (c.a.sub args) c.w != some (c.x.sub args) with
+  | some c => some s!"word {repr (c.a.sub args)} of {c.w.bytes}: {repr (σ.find (c.a.sub args) c.w)}, there {repr (c.x.sub args)}"
+  | none =>
+  match σ.stale.find? fun s => !τ.stale.any fun t => decide (t.1 ≤ s.1 ∧ s.2 ≤ t.2) with
+  | some s => some s!"owes {s}"
+  | none => if !τ.zero.all fun s => σ.zero.any fun t => decide (t.1 ≤ s.1 ∧ s.2 ≤ t.2) then some "untouched memory" else some "a bound"
+
 /-- The trees as a graph, and only what somebody reads of it. -/
 def finish (E : BEnv) (w : Work E) (rounds : Nat) : Built :=
   let tgt (σ : KSt) : Nat × Array Vl := let j := w.ids.getD (keyOf E σ) 0; (j + 1, argsOf E.L w.tmpls[j]! σ σ.index)
   let size := fun j => if j = 0 then 2 else (w.tmpls[j - 1]!).params.size
   let G := (knit w.trees tgt).1.sift E.P.version size fun j => (w.tmpls[j - 1]!).σ.bnds
   let R := G.reads size
-  { whole := G, reads := R, hints := (List.range G.nodes.size).toArray.map fun j => if j = 0 then startSt E.P E.L else (w.tmpls[j - 1]!).cut (R.at_ j), ops := (G.trim R fun _ _ => .k 0).nodes.foldl (fun n t => n + t.ops) 0, why := w.why, rounds, steps := w.steps,
+  { whole := G, reads := R, hints := (List.range G.nodes.size).toArray.map fun j => if j = 0 then startSt E.P E.L else (w.tmpls[j - 1]!).cut (R.at_ j), ops := (G.trim R fun _ _ => .k 0).nodes.foldl (fun n t => n + t.ops) 0,
+    why := w.trees.foldl (init := w.why) fun y t => t.tree.edges.foldl (init := y) fun y σ =>
+      let q := tgt σ
+      match misfit σ (if q.1 = 0 then startSt E.P E.L else (w.tmpls[q.1 - 1]!).σ) q.2 with
+      | some m => y.push s!"{t.σ.pc} to {σ.pc} does not fit: {m}"
+      | none => y, rounds, steps := w.steps,
     roams := w.roams }
 
 /-- A graph that says nothing. -/
@@ -813,14 +861,18 @@ def Built.nothing (P : VerifiedProgram) (L : Lims) (why : Array String) (rounds 
   { whole := ⟨#[.miss]⟩, reads := default, hints := #[startSt P L], ops := 0, why, rounds, steps := 0 }
 
 /-- **The graph of what was seen.** `left`: instructions to follow at most, in all rounds. -/
-def build (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool) : Nat → Nat → List (Nat × Nat) → Nat → Built
-  | 0, _, _, r => .nothing P L #["no end of keeping"] r
-  | f + 1, left, keep, r =>
-    let E : BEnv := { P, L, S, seen, keep, apart, most := left }
+def build (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool) : Nat → Nat → List (Nat × Nat) → Nat → (dues : Std.HashMap NKey (List (Nat × Nat)) := {}) → Built
+  | 0, _, _, r, _ => .nothing P L #["no end of keeping"] r
+  | f + 1, left, keep, r, dues =>
+    let E : BEnv := { P, L, S, seen, keep, apart, most := left, dues }
     let s0 := startSt P L
     let w := settle E 20000 [0] { ids := ({} : Std.HashMap NKey Nat).insert (keyOf E s0) 0, tmpls := #[Tmpl.first L s0], trees := #[default], visits := #[{}] }
     if w.late then .nothing P L (w.why.push "too many instructions to follow") r
-    else if w.need.isEmpty then finish E w r else build P L S seen apart f (left - w.steps) (tidy (w.need ++ keep)) (r + 1)
+    else if w.need.isEmpty then finish E w r else
+    -- a word was lost where ways met: the next time those that know it store it. If that is not it, or does not come to an end, every store there is kept
+    let more := w.dues.foldl (init := dues) fun m (k, z) => m.insert k (tidy (z ++ m.getD k []))
+    let grew := r < 3 && w.dues.any fun (k, _) => more.getD k [] != dues.getD k []
+    build P L S seen apart f (left - w.steps) (if grew then keep else tidy (w.need ++ keep)) (r + 1) more
 
 theorem nothing_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} (why : Array String) (r : Nat) : Answers P sys L (Built.nothing P L why r).whole nodeFuel := by
   intro p hp f n hf hcu out h ho
@@ -833,16 +885,16 @@ theorem nothing_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} 
 
 /-- **Every graph that is built gives the program's answers**, whatever the runs were that it was built from. -/
 theorem build_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {S : CallSpec} (hg : P.cfg.enableStackFrameGaps = false) (hS : Obeys sys S) (seen : Seen) (apart : Bool)
-    (extra : Array Bool) (ghost : Nat → Nat → Vl) : ∀ (f left : Nat) (keep : List (Nat × Nat)) (r : Nat), Answers P sys L ((build P L S seen apart f left keep r).graph extra ghost) nodeFuel
-  | 0, _, _, _ => trim_answers (nothing_answers _ _) _ _
-  | f + 1, left, keep, r => by
+    (extra : Array Bool) (ghost : Nat → Nat → Vl) : ∀ (f left : Nat) (keep : List (Nat × Nat)) (r : Nat) (dues : Std.HashMap NKey (List (Nat × Nat))), Answers P sys L ((build P L S seen apart f left keep r dues).graph extra ghost) nodeFuel
+  | 0, _, _, _, _ => trim_answers (nothing_answers _ _) _ _
+  | f + 1, left, keep, r, dues => by
     unfold build
     dsimp only
     split
     · exact trim_answers (nothing_answers _ _) _ _
     split
     · exact trim_answers (sift_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS) _ _) _ _
-    · exact build_answers hg hS seen apart extra ghost f _ _ _
+    · exact build_answers hg hS seen apart extra ghost f _ _ _ _
 
 end Trjitt.Decompile.Kind
 

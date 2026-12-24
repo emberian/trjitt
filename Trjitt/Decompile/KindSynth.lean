@@ -42,9 +42,9 @@ theorem script_lies {ver : Version} {L : Lims} {S : CallSpec} {Y : Lay} {W : Scr
 def codeConfig (ver : Version) : AgaveConfig := { AgaveConfig.forVersion ver with stackFrameSize := 32768 }
 
 /-- **Code for what was seen.** `apart`: a function has a copy for every chain of calls that leads to it. `most`: operations of the graph at most. -/
-def synthesize (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool := true) (most : Nat := 20000) : Except String (Synth P L S) :=
+def synthesize (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool := true) (most : Nat := 60000) : Except String (Synth P L S) :=
   if hg : P.cfg.enableStackFrameGaps = false then
-    let B := build P L S seen apart 40 120000 [] 0
+    let B := build P L S seen apart 40 1000000 [] 0
     if B.ops > most then .error "too large" else
     if B.ops = 0 && B.whole.nodes.size ≤ 1 then .error s!"{B.why.toList}" else
     match lowerKind P.version L S.wide (fun e g => B.graph e g) B.hints B.roams with
@@ -61,7 +61,7 @@ def synthesize (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (ap
             .ok { text, code := Q, lay := W.lay, nodes := B.whole.nodes.size, ops := B.ops, rounds := (B.rounds, W.rounds), why := B.why ++ W.why, layOk := h.1, flat := by rw [(verified_reads hQ).2.1]; rfl,
                   sound := fun hS _ _ _ _ _ hp hcu hq hn hrun =>
                     synthesized_sound hS.wide (verified_reads hQ).1 (by rw [(verified_reads hQ).2.1]; rfl) h.1 (W.first h.2) (script_lies ha hQ)
-                      (by rw [W.graph]; exact build_answers hg hS seen apart _ _ 40 120000 _ 0) hp hcu hq hn hrun }
+                      (by rw [W.graph]; exact build_answers hg hS seen apart _ _ 40 1000000 _ 0 _) hp hcu hq hn hrun }
           else .error "no room for the code's words"
   else .error "stack frames with gaps"
 

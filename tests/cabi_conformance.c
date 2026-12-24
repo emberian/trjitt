@@ -1101,7 +1101,7 @@ static int fb_differential(const char *name, const SbpfWord *code, size_t bytes,
         cfg.flags = g_fb_modes[m].flags;
         p = fb_compile(name, code, bytes, ver, &cfg);
         /* Tiered: before, across and after both promotions. */
-        for (int run = 0; run < (cfg.flags == TRJITT_HOST_FLAG_TIERED ? 70 : 1); run++) {
+        for (volatile int run = 0; run < (cfg.flags == TRJITT_HOST_FLAG_TIERED ? 70 : 1); run++) {
             fb_ctx(&got, r10, FB_STACK);
             g_fb_armed = 1;
             int escaped = sigsetjmp(g_fb_jmp, 1);
@@ -1156,7 +1156,7 @@ static int fb_differential(const char *name, const SbpfWord *code, size_t bytes,
 
 static int fb_expect_refused(const char *name, const SbpfWord *code, size_t bytes, uint32_t ver,
                              uint32_t depth, uint64_t r10, uint64_t len, uint64_t wlen, int refused) {
-    int bad = 0;
+    volatile int bad = 0;
     for (size_t m = 0; m < sizeof(g_fb_modes) / sizeof(g_fb_modes[0]); m++) {
         TrjittNativeCtx c;
         TrjittHostConfig cfg = {.text_vaddr = ver == 3U ? 0ULL : 0x100000000ULL, .max_call_depth = depth,

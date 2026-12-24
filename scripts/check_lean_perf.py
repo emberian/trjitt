@@ -39,6 +39,18 @@ RECORD_UPDATE_TRAPS = [
     ),
 ]
 
+DECLARATION = re.compile(r"^(?:@\[[^\]]*\]\s*|(?:private|protected|noncomputable|unsafe|partial|scoped|local)\s+)*"
+                         r"(theorem|lemma|example|def|abbrev|instance|structure|class|inductive|opaque)\b", re.M)
+
+
+def in_proof(code: str, at: int) -> bool:
+    """Whether the declaration around `at` is a theorem: nothing in it is ever run."""
+    kind = ""
+    for m in DECLARATION.finditer(code, 0, at):
+        kind = m.group(1)
+    return kind in ("theorem", "lemma")
+
+
 HOT_C_NO_CLOSURE_LOOPS = [
     "emitX64SliceBody_go",
     "solveLVarWorklist",
@@ -149,6 +161,8 @@ def main() -> int:
         code = strip_lean_comments_and_strings(p.read_text(errors="replace"))
         for rx, msg in RECORD_UPDATE_TRAPS:
             for m in rx.finditer(code):
+                if in_proof(code, m.start()):
+                    continue
                 ln = code.count("\n", 0, m.start()) + 1
                 errors.append(f"{rel}:{ln}: {msg}")
 

@@ -4,15 +4,21 @@
 use litesvm::LiteSVM;
 use sha2::{Digest, Sha256};
 use solana_account::{Account, AccountSharedData, ReadableAccount};
-use solana_address::Address;
+use solana_address::{Address, AddressHasherBuilder};
 use solana_clock::Clock;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_message::Message;
 use solana_sbpf::trjitt_jit::{flush_trjitt_promotions, runtime_stats, trjitt_runtime_status};
 use solana_transaction::Transaction;
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
     env, fs,
+    ops::Range,
+    sync::{
+        mpsc::{channel, Receiver, Sender},
+        Arc, Mutex,
+    },
     time::Instant,
 };
 
@@ -88,7 +94,7 @@ struct Outcome {
 
 struct World {
     svm: LiteSVM,
-    txs: Vec<Transaction>,
+    txs: Arc<Vec<Transaction>>,
     /// Regime 1: shared accounts every transaction must leave byte-identical.
     vaults: Vec<Address>,
     /// Regime 2: the shared collector, changed only through its balance.
@@ -353,11 +359,20 @@ fn build_world(o: &Opts) -> World {
         };
         txs[g] = Transaction::new_unsigned(Message::new(&[ix], Some(&wallet)));
     }
-    World { svm, txs, vaults: vec![program_src, program_dst], collector, pool0: pools[0].0 }
+    World { svm, txs: Arc::new(txs), vaults: vec![program_src, program_dst], collector, pool0: pools[0].0 }
 }
 
-fn put(svm: &mut LiteSVM, key: Address, account: &AccountSharedData) {
-    svm.set_account(key, Account::from(account.clone())).unwrap();
+fn get(svm: &LiteSVM, key: &Address) -> AccountSharedData {
+    svm.accounts_db().inner.get(key).cloned().unwrap_or_default()
+}
+/// Shares the data where `LiteSVM::set_account` would copy it. Nothing the batch writes is a
+/// program or a sysvar, whose caches only `set_account` keeps.
+fn put(svm: &mut LiteSVM, key: Address, account: AccountSharedData) {
+    if account.lamports() == 0 || account.executable() {
+        svm.set_account(key, account.into()).unwrap();
+    } else {
+        svm.set_account_no_checks(key, account);
+    }
 }
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -398,72 +413,101 @@ fn pin(cpu: usize) {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_SET(cpu, &mut set);
-        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        let rc = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        assert_eq!(rc, 0, "cannot run on CPU {cpu}");
     }
 }
 
-/// Writable and read-only keys of a legacy message, from its header.
-fn access(tx: &Transaction) -> (Vec<Address>, Vec<Address>) {
-    let m = &tx.message;
-    let (s, rs, ru) = (
-        m.header.num_required_signatures as usize,
-        m.header.num_readonly_signed_accounts as usize,
-        m.header.num_readonly_unsigned_accounts as usize,
-    );
-    let n = m.account_keys.len();
-    let (mut w, mut r) = (vec![], vec![]);
-    for (i, k) in m.account_keys.iter().enumerate() {
-        if i < s - rs || (i >= s && i < n - ru) {
-            w.push(*k)
-        } else {
-            r.push(*k)
+/// What every transaction touches, from the message headers, with the accounts numbered.
+struct Access {
+    keys: Vec<Address>,
+    /// The accounts the fast lane exempts from conflicts: shared vaults and collector.
+    lane: Vec<bool>,
+    /// `(account, written)`; transaction `g` has the entries `spans[g]..spans[g + 1]`.
+    uses: Vec<(u32, bool)>,
+    spans: Vec<usize>,
+}
+impl Access {
+    fn new(txs: &[Transaction], lanes: &[Address]) -> Self {
+        let mut ids: HashMap<Address, u32, AddressHasherBuilder> = HashMap::default();
+        let (mut keys, mut uses, mut spans) = (Vec::new(), Vec::new(), vec![0]);
+        for tx in txs {
+            let m = &tx.message;
+            let (s, rs, ru) = (
+                m.header.num_required_signatures as usize,
+                m.header.num_readonly_signed_accounts as usize,
+                m.header.num_readonly_unsigned_accounts as usize,
+            );
+            let n = m.account_keys.len();
+            for (i, k) in m.account_keys.iter().enumerate() {
+                let id = *ids.entry(*k).or_insert_with(|| {
+                    keys.push(*k);
+                    keys.len() as u32 - 1
+                });
+                uses.push((id, i < s - rs || (i >= s && i < n - ru)));
+            }
+            spans.push(uses.len());
         }
+        let lane = keys.iter().map(|k| lanes.contains(k)).collect();
+        Self { keys, lane, uses, spans }
     }
-    (w, r)
+    /// What `g` touches outside the lanes.
+    fn of(&self, g: usize) -> impl Iterator<Item = (usize, bool)> + '_ {
+        self.uses[self.spans[g]..self.spans[g + 1]]
+            .iter()
+            .map(|&(k, written)| (k as usize, written))
+            .filter(|&(k, _)| !self.lane[k])
+    }
 }
 
-/// Connected components of the conflict graph over `idxs`, where two
-/// transactions conflict when one writes an account the other touches.
-/// Accounts in `lanes` are exempt. Components keep the original order.
-fn chains(txs: &[Transaction], idxs: &[usize], lanes: &HashSet<Address>) -> Vec<Vec<usize>> {
-    let pos: HashMap<usize, usize> = idxs.iter().enumerate().map(|(i, &g)| (g, i)).collect();
-    let mut parent: Vec<usize> = (0..idxs.len()).collect();
-    fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+/// Transactions that have to run one after another, in the original order.
+struct Chain {
+    txs: Vec<usize>,
+    /// The accounts one of them writes and another one touches.
+    shared: Vec<Address>,
+}
+
+/// Connected components of the conflict graph over `idxs` (ascending), where two
+/// transactions conflict when one writes an account the other touches, the lanes exempt.
+fn chains(a: &Access, idxs: &[usize]) -> Vec<Chain> {
+    const NONE: usize = usize::MAX;
+    fn find(p: &mut [usize], mut x: usize) -> usize {
         while p[x] != x {
             p[x] = p[p[x]];
             x = p[x];
         }
         x
     }
-    let mut writers: HashMap<Address, usize> = HashMap::new();
-    let mut readers: HashMap<Address, Vec<usize>> = HashMap::new();
-    for &g in idxs {
-        let (w, r) = access(&txs[g]);
-        for k in w.into_iter().filter(|k| !lanes.contains(k)) {
-            if let Some(&o) = writers.get(&k) {
-                let (a, b) = (find(&mut parent, pos[&g]), find(&mut parent, o));
-                parent[a] = b;
-            } else {
-                writers.insert(k, pos[&g]);
+    let mut parent: Vec<usize> = (0..idxs.len()).collect();
+    let mut writer = vec![NONE; a.keys.len()];
+    let mut touched = vec![0usize; a.keys.len()];
+    for (i, &g) in idxs.iter().enumerate() {
+        for (k, written) in a.of(g) {
+            touched[k] += 1;
+            if written && writer[k] == NONE {
+                writer[k] = i;
             }
         }
-        for k in r {
-            readers.entry(k).or_default().push(pos[&g]);
+    }
+    for (i, &g) in idxs.iter().enumerate() {
+        for (k, _) in a.of(g).filter(|&(k, _)| writer[k] != NONE) {
+            let (x, y) = (find(&mut parent, i), find(&mut parent, writer[k]));
+            parent[x] = y;
         }
     }
-    for (k, w) in &writers {
-        for &r in readers.get(k).map(|v| v.as_slice()).unwrap_or(&[]) {
-            let (a, b) = (find(&mut parent, r), find(&mut parent, *w));
-            parent[a] = b;
-        }
-    }
-    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut number = vec![NONE; idxs.len()];
+    let mut out: Vec<Chain> = Vec::new();
     for (i, &g) in idxs.iter().enumerate() {
         let root = find(&mut parent, i);
-        groups.entry(root).or_default().push(g);
+        if number[root] == NONE {
+            number[root] = out.len();
+            out.push(Chain { txs: Vec::new(), shared: Vec::new() });
+        }
+        out[number[root]].txs.push(g);
     }
-    let mut out: Vec<Vec<usize>> = groups.into_values().collect();
-    out.sort_by_key(|c| c[0]);
+    for k in (0..a.keys.len()).filter(|&k| writer[k] != NONE && touched[k] > 1) {
+        out[number[find(&mut parent, writer[k])]].shared.push(a.keys[k]);
+    }
     out
 }
 
@@ -476,157 +520,211 @@ struct Record {
     /// The transaction left a virtual vault changed, or changed the collector
     /// other than through its balance.
     violation: bool,
+    /// The transaction's writable accounts outside the lanes, as it left them.
+    post: Vec<(usize, AccountSharedData)>,
 }
+
+/// One speculative round. Every transaction runs against the vaults and the collector as they
+/// were when the round began.
+struct Round {
+    txs: Arc<Vec<Transaction>>,
+    access: Arc<Access>,
+    plan: Vec<Chain>,
+    vaults: Vec<(Address, AccountSharedData)>,
+    collector: (Address, AccountSharedData),
+    workers: usize,
+    queue: Mutex<Queue>,
+}
+struct Queue {
+    /// Chains nobody is running, by how much of them is left.
+    waiting: BinaryHeap<(usize, Reverse<usize>)>,
+    /// Each chain's `shared` accounts after its last finished slice.
+    state: Vec<Vec<AccountSharedData>>,
+    /// Transactions not handed out yet.
+    left: usize,
+}
+/// No slice but a chain's last is shorter than this.
+const MIN_SLICE: usize = 4;
+
+impl Round {
+    fn new(w: &World, bank: &LiteSVM, access: &Arc<Access>, plan: Vec<Chain>, workers: usize) -> Self {
+        let queue = Queue {
+            waiting: plan.iter().enumerate().map(|(c, x)| (x.txs.len(), Reverse(c))).collect(),
+            state: plan.iter().map(|c| c.shared.iter().map(|k| get(bank, k)).collect()).collect(),
+            left: plan.iter().map(|c| c.txs.len()).sum(),
+        };
+        Self {
+            txs: w.txs.clone(),
+            access: access.clone(),
+            vaults: w.vaults.iter().map(|k| (*k, get(bank, k))).collect(),
+            collector: (w.collector, get(bank, &w.collector)),
+            workers,
+            plan,
+            queue: Mutex::new(queue),
+        }
+    }
+
+    /// The next slice of the longest waiting chain. Slices are whole chains while plenty is
+    /// left and get shorter towards the end, so that the workers finish together. A worker
+    /// that finds nothing is done: every chain still running stays with the worker that has it.
+    fn next(&self) -> Option<(usize, Range<usize>, Vec<AccountSharedData>)> {
+        let mut q = self.queue.lock().unwrap();
+        let (rest, Reverse(c)) = q.waiting.pop()?;
+        let len = (q.left / (4 * self.workers)).max(MIN_SLICE).min(rest);
+        q.left -= len;
+        let start = self.plan[c].txs.len() - rest;
+        Some((c, start..start + len, std::mem::take(&mut q.state[c])))
+    }
+
+    fn hand_back(&self, c: usize, end: usize, state: Vec<AccountSharedData>) {
+        let rest = self.plan[c].txs.len() - end;
+        if rest > 0 {
+            let mut q = self.queue.lock().unwrap();
+            q.state[c] = state;
+            q.waiting.push((rest, Reverse(c)));
+        }
+    }
+
+    fn work(&self, svm: &mut LiteSVM) -> Vec<Record> {
+        let mut records = Vec::with_capacity(self.txs.len());
+        while let Some((c, slice, state)) = self.next() {
+            let chain = &self.plan[c];
+            for (k, a) in chain.shared.iter().zip(state) {
+                put(svm, *k, a);
+            }
+            let end = slice.end;
+            records.extend(chain.txs[slice].iter().map(|&g| self.run(svm, g)));
+            self.hand_back(c, end, chain.shared.iter().map(|k| get(svm, k)).collect());
+        }
+        records
+    }
+
+    fn run(&self, svm: &mut LiteSVM, g: usize) -> Record {
+        let (outcome, ns) = execute(svm, &self.txs[g]);
+        // Whatever the engine did to the transaction's own accounts stands, failed
+        // transactions included.
+        let post = self
+            .access
+            .of(g)
+            .filter(|&(_, written)| written)
+            .map(|(k, _)| (k, get(svm, &self.access.keys[k])))
+            .collect();
+        let mut violation = false;
+        for (k, v0) in &self.vaults {
+            if svm.accounts_db().inner.get(k) != Some(v0) {
+                violation = true;
+                put(svm, *k, v0.clone());
+            }
+        }
+        let (key, f0) = &self.collector;
+        let mut delta = (0, 0);
+        let f = get(svm, key);
+        if f != *f0 {
+            let (a, b) = (f.data(), f0.data());
+            if f.owner() != f0.owner()
+                || f.executable() != f0.executable()
+                || a.len() != b.len()
+                || a.len() < 72
+                || a[..64] != b[..64]
+                || a[72..] != b[72..]
+            {
+                violation = true;
+            } else {
+                delta = (
+                    u64at(a, 64) as i128 - u64at(b, 64) as i128,
+                    f.lamports() as i128 - f0.lamports() as i128,
+                );
+            }
+            put(svm, *key, f0.clone());
+        }
+        Record { index: g, outcome, ns, delta, violation, post }
+    }
+}
+
+/// A private copy of the bank. Copies share only immutable program cache entries and
+/// reference-counted account data.
+struct Copy(LiteSVM);
+unsafe impl Send for Copy {}
+
 struct WorkerOut {
-    svm: LiteSVM,
+    svm: Copy,
     records: Vec<Record>,
-    touched: Vec<Address>,
-    /// Preimages of each transaction's own writable accounts, in execution order.
-    journal: Vec<(usize, Vec<(Address, AccountSharedData)>)>,
-    /// Wall and CPU time of the worker's loop: they part when the box
+    /// Wall and CPU time of the worker's round: they part when the box
     /// preempts the worker.
     wall_ns: u64,
     cpu_ns: u64,
 }
-struct Sendable(LiteSVM);
-// Each worker owns an independent clone of the bank. Clones share only the
-// immutable program cache entries.
-unsafe impl Send for Sendable {}
 
-/// One speculative round over `idxs`: chains run in parallel, each transaction
-/// against the vaults and the collector as they were when the round began.
-#[allow(clippy::too_many_arguments)]
-fn speculate(
-    bank: &LiteSVM,
-    clones: Option<Vec<LiteSVM>>,
-    w: &World,
-    plan: &[Vec<usize>],
-    workers: usize,
-    cpus: &[usize],
-    apart: bool,
-) -> Vec<WorkerOut> {
-    let base: Vec<(Address, AccountSharedData)> = w
-        .vaults
-        .iter()
-        .map(|k| (*k, bank.accounts_db().inner[k].clone()))
-        .collect();
-    let f0 = bank.accounts_db().inner[&w.collector].clone();
-    let lanes: HashSet<Address> = w.vaults.iter().copied().chain([w.collector]).collect();
-    // Longest chains first onto the least loaded worker.
-    let mut order: Vec<usize> = (0..plan.len()).collect();
-    order.sort_by_key(|&c| std::cmp::Reverse(plan[c].len()));
-    let mut load = vec![0usize; workers];
-    let mut lists: Vec<Vec<usize>> = vec![vec![]; workers];
-    for c in order {
-        // The split control keeps its two halves on different workers.
-        let t = if apart && c < 2 { c } else { (0..workers).min_by_key(|&t| load[t]).unwrap() };
-        load[t] += plan[c].len();
-        lists[t].extend(&plan[c]);
-    }
-    let mut clones = clones.unwrap_or_else(|| (0..workers).map(|_| bank.clone()).collect());
-    let stride = if workers * 2 <= cpus.len() { 2 } else { 1 };
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (t, mut list) in lists.into_iter().enumerate() {
-            list.sort_unstable();
-            let svm = Sendable(clones.remove(0));
-            let (base, f0, lanes, txs) = (&base, &f0, &lanes, &w.txs);
-            let (collector, cpu) = (w.collector, cpus[(t * stride) % cpus.len()]);
-            handles.push(scope.spawn(move || {
-                pin(cpu);
-                let (wall0, cpu0) = (Instant::now(), thread_cpu_ns());
-                let mut svm = svm;
-                let mut records = Vec::with_capacity(list.len());
-                let mut touched = HashSet::new();
-                let mut journal = Vec::with_capacity(list.len());
-                for g in list {
-                    // Whatever the engine does to the transaction's own accounts
-                    // stands, failed transactions included. Their preimages
-                    // let a refused round be rolled back to any transaction.
-                    let own: Vec<Address> = access(&txs[g]).0.into_iter().filter(|k| !lanes.contains(k)).collect();
-                    let before: Vec<(Address, AccountSharedData)> = own
-                        .iter()
-                        .map(|k| (*k, svm.0.accounts_db().inner.get(k).cloned().unwrap_or_default()))
-                        .collect();
-                    journal.push((g, before));
-                    touched.extend(own);
-                    let (outcome, ns) = execute(&mut svm.0, &txs[g]);
-                    let mut violation = false;
-                    for (k, b0) in base {
-                        if svm.0.accounts_db().inner.get(k) != Some(b0) {
-                            violation = true;
-                            put(&mut svm.0, *k, b0);
+/// Worker threads, one per CPU, that live as long as the rounds they serve. Agave keeps the VM
+/// stacks and heaps (7 MB) per thread, and so does the allocator with its caches: a new thread per
+/// round would pay for them again every time.
+struct Crew {
+    jobs: Vec<Sender<(Arc<Round>, Copy)>>,
+    done: Receiver<WorkerOut>,
+}
+impl Crew {
+    fn new(workers: usize, cpus: &[usize]) -> Self {
+        let stride = if workers * 2 <= cpus.len() { 2 } else { 1 };
+        let (report, done) = channel();
+        let jobs = (0..workers)
+            .map(|t| {
+                let (cpu, report) = (cpus[(t * stride) % cpus.len()], report.clone());
+                let (send, jobs) = channel::<(Arc<Round>, Copy)>();
+                std::thread::spawn(move || {
+                    pin(cpu);
+                    for (round, mut svm) in jobs {
+                        let (wall0, cpu0) = (Instant::now(), thread_cpu_ns());
+                        let records = round.work(&mut svm.0);
+                        let (wall_ns, cpu_ns) = (wall0.elapsed().as_nanos() as u64, thread_cpu_ns() - cpu0);
+                        drop(round);
+                        if report.send(WorkerOut { svm, records, wall_ns, cpu_ns }).is_err() {
+                            break;
                         }
                     }
-                    let f = svm.0.accounts_db().inner[&collector].clone();
-                    let mut delta = (0, 0);
-                    if f != *f0 {
-                        let (a, b) = (f.data(), f0.data());
-                        if f.owner() != f0.owner()
-                            || f.executable() != f0.executable()
-                            || a.len() != b.len()
-                            || a.len() < 72
-                            || a[..64] != b[..64]
-                            || a[72..] != b[72..]
-                        {
-                            violation = true;
-                        } else {
-                            delta = (
-                                u64at(a, 64) as i128 - u64at(b, 64) as i128,
-                                f.lamports() as i128 - f0.lamports() as i128,
-                            );
-                        }
-                        put(&mut svm.0, collector, f0);
-                    }
-                    records.push(Record { index: g, outcome, ns, delta, violation });
-                }
-                let (wall, cpu) = (wall0.elapsed().as_nanos() as u64, thread_cpu_ns() - cpu0);
-                (svm, records, touched.into_iter().collect::<Vec<_>>(), journal, wall, cpu)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| {
-                let (svm, records, touched, journal, wall_ns, cpu_ns) = h.join().unwrap();
-                WorkerOut { svm: svm.0, records, touched, journal, wall_ns, cpu_ns }
+                });
+                send
             })
-            .collect()
-    })
+            .collect();
+        Self { jobs, done }
+    }
+    fn run(&self, round: &Arc<Round>, copies: Vec<LiteSVM>) -> Vec<WorkerOut> {
+        assert_eq!(copies.len(), self.jobs.len());
+        for (job, svm) in self.jobs.iter().zip(copies) {
+            job.send((round.clone(), Copy(svm))).expect("worker");
+        }
+        self.jobs.iter().map(|_| self.done.recv().expect("worker")).collect()
+    }
 }
 
 /// The first transaction, in original order, at which the round is not
 /// justified: a violation, or a collector prefix outside `[0, 2^64)`.
-/// Returns the deltas' totals when every prefix is in range.
-fn validate(f0: &AccountSharedData, outs: &[WorkerOut], idxs: &[usize]) -> Result<(i128, i128), usize> {
-    let mut by_index: HashMap<usize, &Record> = HashMap::new();
-    for o in outs {
-        for r in &o.records {
-            by_index.insert(r.index, r);
-        }
-    }
-    let (mut amount, mut lamports) = (u64at(f0.data(), 64) as i128, f0.lamports() as i128);
-    let (a0, l0) = (amount, lamports);
-    let top = 1i128 << 64;
-    for &g in idxs {
-        let r = by_index[&g];
+/// Otherwise the total of the deltas.
+fn validate(f0: &AccountSharedData, records: &[Record]) -> Result<(i128, i128), usize> {
+    let (a0, l0) = (u64at(f0.data(), 64) as i128, f0.lamports() as i128);
+    let (mut amount, mut lamports) = (a0, l0);
+    let range = 0..1i128 << 64;
+    for r in records {
         amount += r.delta.0;
         lamports += r.delta.1;
-        if r.violation || amount < 0 || amount >= top || lamports < 0 || lamports >= top {
-            return Err(g);
+        if r.violation || !range.contains(&amount) || !range.contains(&lamports) {
+            return Err(r.index);
         }
     }
     Ok((amount - a0, lamports - l0))
 }
 
-fn commit(bank: &mut LiteSVM, w: &World, outs: &[WorkerOut], total: (i128, i128)) {
-    for o in outs {
-        for k in &o.touched {
-            let a = o.svm.accounts_db().inner.get(k).cloned().unwrap_or_default();
-            put(bank, *k, &a);
+/// Writes what `records` (in original order) left behind to the bank: of every account the
+/// last version.
+fn commit(bank: &mut LiteSVM, w: &World, access: &Access, records: &mut [Record], total: (i128, i128)) {
+    let mut written = vec![false; access.keys.len()];
+    for r in records.iter_mut().rev() {
+        for (k, a) in r.post.drain(..) {
+            if !std::mem::replace(&mut written[k], true) {
+                put(bank, access.keys[k], a);
+            }
         }
     }
-    let f0 = bank.accounts_db().inner[&w.collector].clone();
-    let mut f = Account::from(f0);
+    let mut f = Account::from(get(bank, &w.collector));
     let amount = (u64at(&f.data, 64) as i128 + total.0) as u64;
     f.data[64..72].copy_from_slice(&amount.to_le_bytes());
     f.lamports = (f.lamports as i128 + total.1) as u64;
@@ -635,8 +733,11 @@ fn commit(bank: &mut LiteSVM, w: &World, outs: &[WorkerOut], total: (i128, i128)
 
 #[derive(Default)]
 struct FastStats {
+    /// `plan`, `execute`, `validate` and `commit` add up to it, but for later rounds' copies of
+    /// the bank and what runs serially.
     wall_ns: u64,
     plan_ns: u64,
+    execute_ns: u64,
     validate_ns: u64,
     commit_ns: u64,
     rounds: usize,
@@ -644,117 +745,114 @@ struct FastStats {
     discarded: usize,
     chains: usize,
     first_bad: Option<usize>,
-    /// First round: the slowest worker's wall time, and all workers' CPU time.
+    /// First round: the slowest and the fastest worker's wall time, and all workers' CPU time.
     worker_wall_ns: u64,
+    worker_wall_min_ns: u64,
     worker_cpu_ns: u64,
     worker_cpu_max_ns: u64,
 }
 
-/// The fast-lane schedule with its fallback. A round that does not validate
-/// is rolled back to its first refused transaction. That transaction runs on
+/// The fast-lane schedule with its fallback. Of a round that does not validate
+/// only what came before its first refused transaction is committed. That transaction runs on
 /// the real bank and a new round starts behind it; after `max_rounds` the
-/// tail runs serially.
+/// tail runs serially. `copies` are the workers' banks for the first round.
 fn fast_lane(
     w: &World,
     mut bank: LiteSVM,
-    mut clones: Option<Vec<LiteSVM>>,
-    workers: usize,
-    o: &Opts,
+    copies: Vec<LiteSVM>,
+    crew: &Crew,
+    max_rounds: usize,
     split: bool,
 ) -> (LiteSVM, Vec<Outcome>, Vec<u64>, FastStats) {
     let n = w.txs.len();
-    let lanes: HashSet<Address> = w.vaults.iter().copied().chain([w.collector]).collect();
-    let mut outcomes: Vec<Option<Outcome>> = vec![None; n];
-    let mut lat = vec![0u64; n];
+    let workers = crew.jobs.len();
+    let mut results: Vec<(Outcome, u64)> = Vec::with_capacity(n);
     let mut st = FastStats::default();
-    let mut next = 0;
-    let start = Instant::now();
-    let record = |outs: &[WorkerOut], outcomes: &mut Vec<Option<Outcome>>, lat: &mut Vec<u64>| {
-        for out in outs {
-            for r in &out.records {
-                outcomes[r.index] = Some(r.outcome.clone());
-                lat[r.index] = r.ns;
-            }
-        }
+    let mut copies = Some(copies);
+    // A validator's workers share one account store. The private copies stand in for it, so
+    // making and freeing them is not part of the schedule's time.
+    let mut used = Vec::new();
+    let lap = |t: &mut Instant, ns: &mut u64| {
+        let now = Instant::now();
+        *ns += (now - *t).as_nanos() as u64;
+        *t = now;
     };
-    while next < n {
-        let idxs: Vec<usize> = (next..n).collect();
-        if st.rounds >= o.max_rounds {
-            for g in idxs {
-                let (out, ns) = execute(&mut bank, &w.txs[g]);
-                outcomes[g] = Some(out);
-                lat[g] = ns;
+    let start = Instant::now();
+    let mut t = start;
+    let lanes: Vec<Address> = w.vaults.iter().copied().chain([w.collector]).collect();
+    let access = Arc::new(Access::new(&w.txs, &lanes));
+    while results.len() < n {
+        if st.rounds >= max_rounds {
+            for tx in &w.txs[results.len()..] {
+                results.push(execute(&mut bank, tx));
                 st.serial += 1;
             }
             break;
         }
         st.rounds += 1;
-        let t = Instant::now();
-        let mut plan = chains(&w.txs, &idxs, &lanes);
+        let first = results.len();
+        let mut plan = chains(&access, &(first..n).collect::<Vec<_>>());
         if split {
             // Unsound on purpose: tear one pool's chain into two that start
             // from the same snapshot.
-            let c = plan.iter().position(|c| access(&w.txs[c[0]]).0.contains(&w.pool0)).unwrap();
-            let chain = plan.remove(c);
-            let (even, odd): (Vec<_>, Vec<_>) = chain.iter().enumerate().partition(|(i, _)| i % 2 == 0);
-            plan.insert(0, even.into_iter().map(|(_, g)| *g).collect());
-            plan.insert(1, odd.into_iter().map(|(_, g)| *g).collect());
+            let c = plan.iter().position(|c| c.shared.contains(&w.pool0)).unwrap();
+            let Chain { txs, shared } = plan.swap_remove(c);
+            for half in 0..2 {
+                let txs = txs.iter().copied().skip(half).step_by(2).collect();
+                plan.push(Chain { txs, shared: shared.clone() });
+            }
         }
         if st.rounds == 1 {
             st.chains = plan.len();
         }
-        st.plan_ns += t.elapsed().as_nanos() as u64;
-        let f0 = bank.accounts_db().inner[&w.collector].clone();
-        let mut outs = speculate(&bank, clones.take(), w, &plan, workers, &o.cpus, split);
+        let round = Arc::new(Round::new(w, &bank, &access, plan, workers));
+        lap(&mut t, &mut st.plan_ns);
+        let banks = copies.take().unwrap_or_else(|| (0..workers).map(|_| bank.clone()).collect());
+        t = Instant::now();
+        let outs = crew.run(&round, banks);
+        lap(&mut t, &mut st.execute_ns);
         if st.rounds == 1 {
             st.worker_wall_ns = outs.iter().map(|x| x.wall_ns).max().unwrap();
+            st.worker_wall_min_ns = outs.iter().map(|x| x.wall_ns).min().unwrap();
             st.worker_cpu_ns = outs.iter().map(|x| x.cpu_ns).sum();
             st.worker_cpu_max_ns = outs.iter().map(|x| x.cpu_ns).max().unwrap();
         }
-        let t = Instant::now();
-        let verdict = validate(&f0, &outs, &idxs);
-        st.validate_ns += t.elapsed().as_nanos() as u64;
-        match verdict {
-            Ok(total) => {
-                let t = Instant::now();
-                commit(&mut bank, w, &outs, total);
-                st.commit_ns += t.elapsed().as_nanos() as u64;
-                record(&outs, &mut outcomes, &mut lat);
-                next = n;
+        let mut slots: Vec<Option<Record>> = (first..n).map(|_| None).collect();
+        for out in outs {
+            used.push(out.svm);
+            for r in out.records {
+                let i = r.index - first;
+                slots[i] = Some(r);
             }
+        }
+        let mut records: Vec<Record> = slots.into_iter().map(|r| r.expect("every transaction ran")).collect();
+        let f0 = &round.collector.1;
+        let verdict = validate(f0, &records);
+        let (total, bad) = match verdict {
+            Ok(total) => (total, None),
             Err(bad) => {
+                // Up to `bad` every transaction ran on exactly what the serial schedule
+                // shows it. Speculation behind it is discarded.
                 st.first_bad.get_or_insert(bad);
-                // Roll every chain back to just before `bad` and keep that
-                // prefix: its transactions ran on exactly what the serial
-                // schedule shows them. Speculation behind `bad` is discarded.
-                let t = Instant::now();
-                for out in outs.iter_mut() {
-                    let WorkerOut { svm, records, journal, .. } = out;
-                    for (g, before) in journal.iter().rev() {
-                        if *g >= bad {
-                            for (k, a) in before {
-                                put(svm, *k, a);
-                            }
-                        }
-                    }
-                    st.discarded += records.iter().filter(|r| r.index >= bad).count();
-                    records.retain(|r| r.index < bad);
-                }
-                let prefix: Vec<usize> = (next..bad).collect();
-                let total = validate(&f0, &outs, &prefix).expect("everything before the first refusal is justified");
-                commit(&mut bank, w, &outs, total);
-                st.commit_ns += t.elapsed().as_nanos() as u64;
-                record(&outs, &mut outcomes, &mut lat);
-                let (out, ns) = execute(&mut bank, &w.txs[bad]);
-                outcomes[bad] = Some(out);
-                lat[bad] = ns;
-                st.serial += 1;
-                next = bad + 1;
+                st.discarded += n - bad;
+                records.truncate(bad - first);
+                (validate(f0, &records).expect("everything before the first refusal is justified"), Some(bad))
             }
+        };
+        lap(&mut t, &mut st.validate_ns);
+        commit(&mut bank, w, &access, &mut records, total);
+        results.extend(records.into_iter().map(|r| (r.outcome, r.ns)));
+        lap(&mut t, &mut st.commit_ns);
+        if let Some(bad) = bad {
+            results.push(execute(&mut bank, &w.txs[bad]));
+            st.serial += 1;
+            t = Instant::now();
         }
     }
     st.wall_ns = start.elapsed().as_nanos() as u64;
-    (bank, outcomes.into_iter().map(Option::unwrap).collect(), lat, st)
+    drop(used);
+    let (outcomes, lat) = results.into_iter().unzip();
+    (bank, outcomes, lat, st)
 }
 
 fn serial(w: &World, mut bank: LiteSVM, cpu: usize) -> (LiteSVM, Vec<Outcome>, Vec<u64>, u64, u64) {
@@ -762,7 +860,7 @@ fn serial(w: &World, mut bank: LiteSVM, cpu: usize) -> (LiteSVM, Vec<Outcome>, V
     let (start, cpu0) = (Instant::now(), thread_cpu_ns());
     let mut outcomes = Vec::with_capacity(w.txs.len());
     let mut lat = Vec::with_capacity(w.txs.len());
-    for tx in &w.txs {
+    for tx in w.txs.iter() {
         let (o, ns) = execute(&mut bank, tx);
         outcomes.push(o);
         lat.push(ns);
@@ -830,13 +928,13 @@ fn main() {
         return;
     }
 
-    let lanes: HashSet<Address> = w.vaults.iter().copied().chain([w.collector]).collect();
+    let lanes: Vec<Address> = w.vaults.iter().copied().chain([w.collector]).collect();
     let all: Vec<usize> = (0..w.txs.len()).collect();
     println!(
         "conflict|txs={}|lock_schedule_chains={}|fast_lane_chains={}",
         w.txs.len(),
-        chains(&w.txs, &all, &HashSet::new()).len(),
-        chains(&w.txs, &all, &lanes).len()
+        chains(&Access::new(&w.txs, &[]), &all).len(),
+        chains(&Access::new(&w.txs, &lanes), &all).len()
     );
 
     // Warm-up on a discarded bank: every program compiled and resident.
@@ -845,7 +943,8 @@ fn main() {
 
     if o.control == "fee-overflow" || o.control == "lamport-overflow" {
         // Leave room in the collector for about three quarters of the batch's fees.
-        let (_, outs, _, _) = fast_lane(&w, w.svm.clone(), None, 1, &o, false);
+        let crew = Crew::new(1, &o.cpus);
+        let (_, outs, _, _) = fast_lane(&w, w.svm.clone(), vec![w.svm.clone()], &crew, o.max_rounds, false);
         assert!(outs.iter().filter(|x| x.ok).count() > w.txs.len() / 2);
         let (bank, _, _, _, _) = serial(&w, w.svm.clone(), o.cpus[0]);
         let f0 = w.svm.get_account(&w.collector).unwrap();
@@ -913,12 +1012,18 @@ fn main() {
         let (mut walls, mut clone_ns) = (Vec::new(), Vec::new());
         let (mut accounts, mut results, mut keys) = (0, 0, 0);
         let mut last = None;
-        for _ in 0..o.runs {
+        let crew = Crew::new(workers, &o.cpus);
+        // One discarded run, as for the serial schedule.
+        for run in 0..=o.runs {
             let t = Instant::now();
             let bank = w.svm.clone();
-            let clones: Vec<LiteSVM> = (0..workers).map(|_| w.svm.clone()).collect();
-            clone_ns.push(t.elapsed().as_nanos() as u64);
-            let r = fast_lane(&w, bank, Some(clones), workers, &o, split);
+            let copies: Vec<LiteSVM> = (0..workers).map(|_| w.svm.clone()).collect();
+            let copy_ns = t.elapsed().as_nanos() as u64;
+            let r = fast_lane(&w, bank, copies, &crew, o.max_rounds, split);
+            if run == 0 {
+                continue;
+            }
+            clone_ns.push(copy_ns);
             walls.push(r.3.wall_ns);
             // Every timed run is compared, and the worst one is reported.
             let (a, k) = bank_diff(&seq_bank, &r.0);
@@ -933,7 +1038,7 @@ fn main() {
         let wall = median(&mut walls);
         let fcu: u64 = outcomes.iter().map(|x| x.cu).sum();
         println!(
-            "fastlane|workers={workers}|chains={}|wall_ms={:.3}|tps={:.1}|speedup={:.2}|exec_p50_us={:.1}|exec_p95_us={:.1}|plan_ms={:.3}|validate_ms={:.3}|commit_ms={:.3}|snapshot_ms={:.3}|slowest_worker_ms={:.3}|workers_cpu_ms={:.3}|busiest_worker_cpu_ms={:.3}|rounds={}|serial_fallback_txs={}|discarded_speculations={}|first_unjustified={:?}|cu={fcu}|account_mismatches={accounts}/{keys}|outcome_mismatches={results}/{}|runs_ms={samples}",
+            "fastlane|workers={workers}|chains={}|wall_ms={:.3}|tps={:.1}|speedup={:.2}|exec_p50_us={:.1}|exec_p95_us={:.1}|plan_ms={:.3}|execute_ms={:.3}|validate_ms={:.3}|commit_ms={:.3}|snapshot_ms={:.3}|slowest_worker_ms={:.3}|fastest_worker_ms={:.3}|workers_cpu_ms={:.3}|busiest_worker_cpu_ms={:.3}|rounds={}|serial_fallback_txs={}|discarded_speculations={}|first_unjustified={:?}|cu={fcu}|account_mismatches={accounts}/{keys}|outcome_mismatches={results}/{}|runs_ms={samples}",
             st.chains,
             wall as f64 / 1e6,
             n / (wall as f64 / 1e9),
@@ -941,10 +1046,12 @@ fn main() {
             pct(&mut lat, 0.5),
             pct(&mut lat, 0.95),
             st.plan_ns as f64 / 1e6,
+            st.execute_ns as f64 / 1e6,
             st.validate_ns as f64 / 1e6,
             st.commit_ns as f64 / 1e6,
             median(&mut clone_ns) as f64 / 1e6,
             st.worker_wall_ns as f64 / 1e6,
+            st.worker_wall_min_ns as f64 / 1e6,
             st.worker_cpu_ns as f64 / 1e6,
             st.worker_cpu_max_ns as f64 / 1e6,
             st.rounds,

@@ -11,7 +11,8 @@ path = "src/main.rs"
 [dependencies]
 agave-feature-set = "=4.3.2"
 libc = "0.2"
-litesvm = "=0.18.3"
+# persistence-internal: `set_account_no_checks` stores an account without copying its data.
+litesvm = { version = "=0.18.3", features = ["persistence-internal"] }
 sha2 = "0.10.9"
 solana-account = "4.3.0"
 solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519"] }
@@ -26,7 +27,10 @@ tikv-jemallocator = "0.6"
 [profile.release]
 opt-level = 3
 debug = 1
+panic = "abort" # a worker that panics ends the run
 
-# build.sh links .sbpf-0.23.0 to the release-pinned adapter (adapters/agave-4.3-sbpf-0.23).
+# build.sh makes both: a link to the release-pinned adapter (adapters/agave-4.3-sbpf-0.23), and
+# solana-program-runtime 4.3.2 with adapters/agave-4.3-program-runtime.patch.
 [patch.crates-io]
 solana-sbpf = { path = ".sbpf-0.23.0" }
+solana-program-runtime = { path = ".program-runtime-4.3.2" }

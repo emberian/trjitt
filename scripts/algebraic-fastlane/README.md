@@ -13,7 +13,10 @@ Jupiter v6, Orca Whirlpool and SPL Token, plus the SPL Memo program that Whirlpo
 account. They run in LiteSVM 0.18.3 (Agave 4.3.2 `solana-program-runtime`, real syscalls and CPI) with
 `solana-sbpf` 0.23.0 replaced by the [release-pinned adapter](../../adapters/agave-4.3-sbpf-0.23), so
 `SBPF_JIT_BACKEND=trjitt` compiles and runs all four programs through trjitt. `SBPF_JIT_BACKEND=agave` runs
-the same harness on the stock JIT.
+the same harness on the stock JIT. `solana-program-runtime` carries the
+[host patch](../../adapters/agave-4.3-program-runtime.patch), so a VM run clears only the stack and heap its
+program wrote; as published it clears 768 KiB after every run, inner calls included. `HOST_PATCH=0 build.sh`
+builds against the published crate.
 
 ## The batch
 
@@ -40,8 +43,9 @@ That slot contains no `shared_accounts_route` call, so the harness builds its ow
 
 1. **Chains.** Two transactions conflict when one writes an account the other touches, except through the
    two shared vaults and the collector. Connected components of that relation are chains; here there are
-   64, one per pool, against one chain under plain account locks. A chain never leaves its worker and keeps
-   its original order.
+   64, one per pool, against one chain under plain account locks. A chain keeps its original order. Workers
+   take slices of the longest waiting chain: whole chains at first, shorter slices towards the end, so
+   that they finish together. The accounts a chain's transactions share travel with it from worker to worker.
 2. **Shared vaults.** Every transaction sees the vaults as they were when the round began. After each
    transaction the worker compares both vaults with that snapshot, account for account. A difference
    refuses the transaction.
@@ -50,10 +54,9 @@ That slot contains no `shared_accounts_route` call, so the harness builds its ow
 4. **Prefix check.** After the workers join, one pass in original order adds the recorded changes to the
    collector's starting amount and lamports. A prefix outside `[0, 2^64)` refuses that transaction.
 5. **Commit or fall back.** With nothing refused, the workers' accounts and the collector's total are
-   written to the bank. Otherwise every chain is rolled back to just before the first refused transaction
-   (workers journal the preimages of each transaction's own writable accounts), that prefix is committed,
-   the refused transaction runs on the real bank, and a new round starts behind it. After four refused
-   rounds the remainder runs serially.
+   written to the bank. Otherwise only what came before the first refused transaction is committed (workers
+   keep every transaction's writable accounts as it left them, by reference), the refused transaction runs
+   on the real bank, and a new round starts behind it. After four refused rounds the remainder runs serially.
 
 The comparison covers every account either bank holds (lamports, owner, data, executable flag, rent epoch)
 and, per transaction, success or the error, compute units, fee, return data and a hash of the log lines.
@@ -119,9 +122,11 @@ when the fast lane differs from the serial schedule, or, for `split-pool`, when 
 unnoticed.
 
 Each timed run starts from a fresh copy of the bank after one discarded serial pass has compiled every
-program. The serial time covers its executions. The fast-lane time runs from chain construction to the
-committed bank and includes worker start and join, execution, validation, the prefix pass and the commit.
-Copying the bank for the workers of the first round is outside it and reported as `snapshot_ms`; later
-rounds copy inside it. Wall times are medians over the timed runs and `runs_ms` lists them all. The phase
+program. The worker threads live through all runs of a worker count, and their first run is discarded too:
+Agave keeps 7 MB of VM stacks and heaps per thread, which a new thread first has to allocate and clear. The
+serial time covers its executions. The fast-lane time runs from chain construction to the committed bank and
+includes handing out the work, execution, validation, the prefix pass and the commit. The workers' private
+copies of the bank stand in for a validator's shared account store. Making them for the first round is outside
+the time and reported as `snapshot_ms`, and so is freeing them; later rounds copy inside it. Wall times are medians over the timed runs and `runs_ms` lists them all. The phase
 times and the workers' CPU time are those of the last run. Every timed run is compared with the serial
 bank. Results are in [results.md](results.md).

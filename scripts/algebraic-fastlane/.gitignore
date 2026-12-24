@@ -1,3 +1,7 @@
 /target/
 /.sbpf-0.23.0
+/.program-runtime-4.3.2
+/.solana-program-runtime-4.3.2-*/
+/.unpack.*/
+/build.log
 /out/

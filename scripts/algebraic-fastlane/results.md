@@ -10,9 +10,56 @@ fallbacks in every run below). [README.md](README.md) describes the batch, the s
 worker count, on both backends, on both machines. Under plain account locks the batch is 1 chain. With the
 two shared vaults and the fee collector exempted it is 64 chains.
 
-**The speed-up is real and well short of linear.** On three isolated cores it was 2.31× with
-3 workers. On eight shared cores it was 4.03× and 2.82× with 8 workers while other
-jobs loaded both machines. No measurement was taken on an idle 8-core or 16-core machine.
+**Three workers on three isolated cores now take 143 to 145 ms for 4,096 transactions, where the first version of
+this harness takes 225 ms.** The serial schedule went from 551 to 361 ms, so the speed-up over it is still
+2.5×. The [next section](#why-it-is-not-linear) says where the rest goes. No measurement was taken on an idle
+8-core or 16-core machine.
+
+## Why it is not linear
+
+Machine A, CPUs 1 to 3 at a fixed 4 GHz, 4,096 transactions, medians of 5 runs, all builds one after the other with
+one runtime library. The rest of the machine was busy (1-minute load 75). Every run was byte-identical.
+
+| Build | Serial ms | 1 worker | 2 workers | 3 workers | Speedup at 3 | Exec p50 µs, serial / 3 workers |
+|---|---:|---:|---:|---:|---:|---:|
+| First version | 551.3 | 574.9 | 347.0 | 224.8 | 2.45× | 124.0 / 143.0 |
+| with the host patch | 365.3 | 397.4 | 216.1 | 159.3 | 2.29× | 85.4 / 92.7 |
+| and this harness | 361.1 | 376.5 | 204.7 | 144.8 | 2.49× | 83.3 / 94.6 |
+
+* **The host patch** is [`agave-4.3-program-runtime.patch`](../../adapters/agave-4.3-program-runtime.patch). As published,
+  Agave clears 512 KiB of stack and 256 KiB of heap after every VM run, inner calls included, and `memset` was 22%
+  of the samples. With the patch it is under 2%. That makes both schedules faster. It does not improve the ratio.
+* **The harness** keeps its worker threads between runs, hands out slices of chains so that workers finish together
+  (3.7 ms apart at 3 workers), numbers the accounts before it plans (4.6 to 1.6 ms) and stores accounts by reference
+  (commit 6.9 to 3.6 ms). It also frees the workers' private bank copies outside the timed part, which the first
+  version did inside.
+
+A second series (7 runs each, load 90) ran independent serial processes as the hardware's own limit:
+
+| Processes or workers | Independent processes, summed TPS | against one | Fast lane TPS | Fast lane / independent |
+|---:|---:|---:|---:|---:|
+| 1 | 11,458 | 1.00× | | |
+| 2 | 21,687 | 1.89× | | |
+| 3 | 31,646 | 2.76× | 28,557 | 90% |
+
+So 3 workers need 143.4 ms where a third of the serial 355.8 ms is 118.6:
+
+| Cost | ms |
+|---|---:|
+| Three busy cores are each slower than one alone, with nothing shared in software | 10 |
+| Planning, validation and commit on one core | 6 |
+| Checking the vaults and the collector and keeping each transaction's accounts | 5 |
+| Handing out work, and workers waiting for the last one | 3 |
+
+Kernel time is under 1% of all cycles, and switching off the allocator's purging changes nothing. On eight shared Zen 5c cores
+at load 94, three alternating rounds with 8 workers gave a median of 556 ms for the first version and 234 ms for this
+one (speed-ups 1.8 to 3.2× and 3.3 to 3.5×); under that load they show a direction, not a size.
+
+Raw logs: [logs/a-isolated-zen5-before-after](logs/a-isolated-zen5-before-after). The library was `libleansvm_jit.so`
+sha256 `e971a41512f1…`: the Lean objects of `668d812` with the C files of `4f90c48`.
+
+**Everything below was measured with the first version**, with an older library. The stock JIT and the
+1,024-transaction batch have not been timed with this one; the negative controls were repeated on 1,024 transactions, with the same counts.
 
 ## What was measured
 

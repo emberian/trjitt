@@ -2901,8 +2901,6 @@ dependencies = [
 [[package]]
 name = "solana-program-runtime"
 version = "4.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88c8bc45f8c07f5eb88dd0621e1ec4541accfaa33c0bdf03de40082e88ee5f49"
 dependencies = [
  "base64",
  "bincode",

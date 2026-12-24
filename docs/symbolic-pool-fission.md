@@ -15,7 +15,7 @@ No program is named in either method. The swap arithmetic, the fee tiers and the
 | :--- | :--- | :--- |
 | Split execution | The three-phase method, for whole transactions with the calls between their programs, made from certified traces (`certified_cpi_batch_fission_sound`) | The C engine, against execution in order |
 | Synthesized traces | Every single trace, before it may run (`certifyFissionTape_sound`) | The recorder, the comparison of forms, the native code of whole-transaction traces |
-| A chain of transactions on private copies, committed once | That it is the chain in order (`window_serial`) | The C that takes the fee, compares shapes and copies accounts |
+| A chain of transactions on private copies, committed once | That it is the chain in order (`window_serial`), down to the x86-64 processor for traces whose code is proved (`window_x64`) | The C that takes the fee, compares shapes and copies accounts |
 | Code of a trace, for a program without inner calls | The code, for every trace (`kept_sound`) and as machine code (`image_x64`, `image_arm64`) | Gathering its inputs and writing its results |
 | Merged trace graphs | Every graph and all code that is synthesized, without a check when it is made, and taking a run back (`kept_kind_sound`) | Setting up a run and reading its result (`ffi/kind_run.h`) |
 
@@ -366,7 +366,16 @@ A host that runs a chain of dependent transactions need not write anything back 
 
 It is one theorem about all chains of certified traces, so there is nothing to check when a chain is put together. What the host has to do is written down in `Member.Ok` and `Tx.Ok`: compare the shape, with the accounts as the last transaction left them, take the fee first and keep it whatever happens, and give the trace the clock and the limit the transaction has. **An account without lamports is gone.** The next transaction must find it without owner and data. With `keep_rent_exempt` no trace holds that would leave one, and the host has nothing to do.
 
-What a trace computes is its tape here. For whole transactions with inner calls the code comes from the C generator `sim/pool_fission_jit.c`, and the theorem holds as far as that code does what its tape says.
+[`SkewWindow.lean`](../Trjitt/Decompile/SkewWindow.lean) takes this down to the processor, for traces whose code is proved. Here two layers meet that never stop at the same places. A chain can say what it did only between two transactions. The compiled code can be read only where its proof has it: at a block's door, in front of a slot inside a block, where the units of the rest of the block are taken already, or behind a call. `window_x64` says that there is an execution of the whole chain such that
+
+- wherever the processor is stopped in it, a bounded number of further instructions brings it to a place of the second kind, and from there it is known which transactions are done and what the copies are worth, without writing anything back or running the processor to the end of the transaction;
+- at the end the copies are worth what the transactions leave in order.
+
+The bound belongs to that execution: the longest way between two such places in it. No one figure for all chains is proved. The proof composes the two layers by [`SkewSpan.lean`](../Trjitt/SkewSpan.lean), after François-René Rideau's *Towers*: a layer has places to start and places to look, which may differ; and a state of the composite is a state of both with a future that the two have in common, so that either may be ahead. `Branch.no_simulation` in the same file is a warning that goes with it: going ahead silently past an input that has not been read yet is wrong, even if nobody can see it.
+
+`window_x64` is about the code of `trjitt_keep_run`. The code for whole transactions with inner calls comes from the C generator `sim/pool_fission_jit.c`; for it `window_serial` holds as far as that code does what its tape says.
+
+`tests/run_lean.sh tests/PathWindow.lean` runs a chain in both ways and compares, and shows that one which forgets its copies is found out.
 
 ## Merged trace graphs
 
@@ -387,6 +396,8 @@ A graph consists of nodes. Each has parameters and a tree of operations on value
 [`KindWitness.lean`](../Trjitt/Decompile/KindWitness.lean) shows on small graphs what following the program means. `certifyKind` decides it for a graph that somebody else made. It accepts one of a program with a loop, by evaluation in the kernel, and refuses others: one with wrong units, one with the sides of a branch exchanged, one that adds a word twice, one that leaves out an account's store, and one that does not check an address.
 
 **Making them.** [`KindTrace`](../Trjitt/Decompile/KindTrace.lean) runs a program on the reference machine and notes which ways it took, [`KindBuild`](../Trjitt/Decompile/KindBuild.lean) gives the advice for the graph, and [`KindLower`](../Trjitt/Decompile/KindLower.lean) the advice for its code: registers, spill words, journal and system calls. Nothing in the three is trusted. [`synthesize`](../Trjitt/Decompile/KindSynth.lean) puts it together, and its result carries the theorem. `trjitt_kind_build` and `trjitt_kind_exec` ([`trjitt_kind.h`](../include/trjitt_kind.h)) are the C interface.
+
+**What a miss clears.** The code runs on the program's stack and heap, and after a miss both must be zero again. Clearing all of it would cost more than the miss, so the host clears what can have been written, and that is computed and proved in Lean. [`dirtyOf`](../Trjitt/Decompile/KindDirty.lean) reads the lines of the stack that stores through `r10` reach off the code when it is made; every other store is checked against a length that the host lowers; and [`callEffect`](../Trjitt/Decompile/KindEffect.lean) says in one word what a system call writes, whether it leaves something outside of the guest's memory, and whether it calls another program. `callEffect_writes` proves that the word says what `runtimeSpec` says, and `builtin_obeys` that the runtime's calls keep to it. `kept_kind_clean` puts it together: however a run under these limits ends, a byte of the stack or the heap in none of these places is still zero. Trusted here are that machine code stops at the lengths, and the C code that clears.
 
 On recorded mainnet runs, with three runs to learn from, 28 of 37 kinds got code that hit on runs it had not seen: 69 of the 90 kept back, and none was wrong. Five large kinds were over the builder's budget; the other misses took a way that the three runs had not shown, or the code gave up. Making the graph and its code took 2.9 ms in the middle case, 29 ms or less for nine in ten and 161 ms for the largest, on a busy laptop; recording the runs comes on top. A hit is mostly not faster than the program's own image: about the same for kinds of some hundred instructions, and slower where a system call writes much to an account, because the code saves every word of it first. No host runs graphs by default; `trjitt_host_enable_kinds` makes `trjitt_host_exec` learn them, time them against the program's own image, and use only those that are at least 3% faster.
 

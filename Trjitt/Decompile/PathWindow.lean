@@ -20,7 +20,7 @@ the copies once, at the end. Nothing reaches the shared accounts in between.
   every transaction in full and committing each would have left**, and it stops where that would.
 
 So a path needs no trust in who recorded it, and a chain none in who joined it. What a path computes is a tape here. That the
-code of the paths does what the tapes do is another matter: `TapeMachine.lean`.
+code of the paths does what the tapes do is another matter: `TapeMachine.lean`, and `SkewWindow.lean` for a whole window.
 -/
 
 namespace Trjitt.Decompile.PathWindow

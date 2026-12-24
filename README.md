@@ -11,7 +11,7 @@ What stands behind each part:
 | Proved in Lean, about the functions that ship | Compared with a reference by testing | Trusted |
 | :--- | :--- | :--- |
 | Loader, verifier and lifting of sBPF v0 to v3 | The C runtime: pages, threads, system calls, region tables | Lean's kernel, and its compiler to C |
-| Both optimizer pipelines, `Quick` and `Full`, for every program | `Lazy`, `Compact` and `Tiered` as wholes | The two machine models, and the hardware |
+| Both optimizer pipelines, `Quick` and `Full`, for every program | `Lazy` and `Compact` as wholes; the C of `Tiered`, whose protocol is proved for a model | The two machine models, and the hardware |
 | x86-64 and ARMv8-A code of whole programs | The simulation engine and the fission engine in C | The host around the library |
 | The checker that every synthesized trace has to pass | GPU quotes, the Rust adapters | GPU drivers and shader compilers |
 
@@ -304,12 +304,13 @@ Slot `482,653,434`, 106 programs, warm, one Zen 5 core at `4.000 GHz` ([docs/mai
 3. **Order and threads.** `BlockOrder.arrange_spec`: whatever layout hint a host gives, every block is in the image exactly once. `buildMachPlanWithWorkers_eq`, `imageFor_eq` and `compileBatch_ordered` give the bytes of sequential compilation. Hot code emitted by several threads (`Compact` only) is tested against the serial order.
 4. **x86-64 images.** Whole programs with internal calls, `callx`, system calls, faults, blocks that cannot be paid for, failed window checks, shared window checks, and windows and spills kept in vector registers. [`X64Safe.target`](Trjitt/Backend/X64Inst.lean) is an instance of `VerifiedTarget`: for every program in the contract, `compileIn` gives an image that simulates it. The C library calls that function.
 5. **ARM64 images.** The same kinds of programs, with constant division, paired loads and stores, and the search through the account table. [`pipeline_adequate`](Trjitt/Backend/Arm64TargetCompile.lean) has the statement for every output of the two pipelines, and the C library calls its compiler.
-6. **Parts of `Lazy`.** The scan, the lowering of blocks, the linking of branches, the offsets of the helpers, and the contract of the linked image (`runtime_run_contract`).
+6. **Parts of `Lazy`.** The scan, the lowering of blocks, the linking of branches, the offsets of the helpers, the contract of the linked image (`runtime_run_contract`), and that the preparation hands the emitters exactly the verified program (`lazy_prepare_export`).
 7. **8-lane AVX-512.** `native_run_sound`: any sequence of native blocks takes each lane along its own `Sbpf.runFuel` trace. It is about the selected operations. [`Avx512CodecSound`](Trjitt/Avx512CodecSound.lean) and [`Avx512EmitSound`](Trjitt/Avx512EmitSound.lean) show that the emitted bytes for arithmetic and arena operations (byte swaps excepted) decode to them. What the processor does with those instructions is not covered; there is no machine model of AVX-512 here.
 8. **Partial evaluation and static analysis.** Residual programs and contract summaries, with paths merged where they meet (`joinState_sound`).
 9. **Split execution, as a model.** The three-phase executor returns the accounts and outcomes of sequential execution for any batch, and two counterexamples show which checks it needs. [`PoolFissionClmm`](Trjitt/PoolFissionClmm.lean) extends it to concentrated-liquidity pools; its arithmetic is transcribed from the venue's source, not lifted from an image.
 10. **Synthesized traces and merged trace graphs.** `certifyFissionTape_sound`, `certifyFissionTape_budget`, `certified_agree`, `kept_sound`, `certifyKind_sound`, `synthesized_sound`, `undo_sound` and `builtin_obeys`, described [above](#specializing-defi-four-methods-and-how-they-fit-together).
 11. **GPU and decompiler.** `SimtMasked`, `BlockMegakernel`, `Rdna2AsyncModel` with `compileSbpfToRdna2_sound`, and the SPL Token and Token-2022 theorems.
+12. **Replacing code between calls**, for a model of the C: a thread runs only mapped code, a version is unmapped once, and every call that runs `quick` or `full` returns what the interpreter computes, whatever the schedule (`Trjitt/TieredProtocol.lean`, `tiered_schedule_sound_x64`, `_arm64`, `_tx`).
 
 ### What is open
 
@@ -317,7 +318,7 @@ Slot `482,653,434`, 106 programs, warm, one Zen 5 core at `4.000 GHz` ([docs/mai
 2. **ARM64, `Full`.** `170` of SPL Token's `3,644` blocks are compiled with their memory operations written out: `115` hand their windows to the next block, `43` hold a paired load behind a window check, and `12` replay a slice in a native copy. Unrolled loops are not covered on ARM64.
 3. **An instance of `VerifiedTarget` on ARM64** for arbitrary programs of the intermediate form. The pipelines' outputs have the statement. `EndToEnd.lean` takes the instance as a parameter.
 4. **The edges of the contract.** [`X64ContractGaps`](Trjitt/Backend/X64ContractGaps.lean) has a witness for each clause: handlers that change `r10` while halting, programs whose `callx` returns to no block start, and a call depth of zero are outside. The verifier and both pipelines establish the clauses on programs.
-5. **`Lazy`, `Compact` and the 8-lane compiler, end to end.** They are tested against the interpreter and mainnet recordings.
+5. **`Lazy`, `Compact` and the 8-lane compiler, end to end.** They are tested against the interpreter and mainnet recordings. `Compact` needs `Lazy` for this: a block that the remaining units do not cover runs in a fragment that the host compiles then, one instruction at a time, in memory outside the image.
 6. **Calls into other programs**, in the theorems about native code. The checker of synthesized traces does follow them, on the reference semantics.
 7. **Everything around the generated code** is trusted and tested, not proved: the C runtime (`ffi/*.c`: pages, threads, system-call trampolines), the engines in `sim/`, the Rust adapters, the GLSL in `gpu/`, Mesa and the GPU drivers. The host contracts in Lean are shown to be satisfiable by model hosts, not by the C code.
 

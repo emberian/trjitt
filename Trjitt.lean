@@ -535,6 +535,9 @@ import Trjitt.TestIsaSemantics
 import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd
 import Trjitt.ExportsProved
+import Trjitt.TieredProtocol
+import Trjitt.TieredSound
+import Trjitt.Backend.X64LazyExports
 import Trjitt.Backend.TargetBytes
 import Trjitt.DiffFuzz
 import Trjitt.Bench

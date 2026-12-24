@@ -2,7 +2,9 @@
 
 A program that arrives during a slot has to run at once, and a program that runs often should run fast. `tiered` starts a program in a version that costs almost nothing to make and replaces it later with a better one, compiled by other threads. A thread that executes transactions never waits for `quick` or `full` code. This page describes how that works in `ffi/lean_svm_jit_cabi.c`, the C interface, and what it measures.
 
-None of this is proved. The code that `quick` and `full` produce has theorems ([README](../README.md#proofs-and-their-limits)); the threads and the replacement are C, and tested.
+The threads and the replacement are C, and tested. A model of the replacement is proved: in `Trjitt/TieredProtocol.lean` every atomic operation of `cabi_invoke`, `cabi_gen_acquire`, `cabi_gen_release`, `cabi_publish_gen` and of the jobs is one step, the steps of any number of threads interleave in any order, and a load may return any version published so far. Then a thread executes only mapped code (`Reach.runs_mapped`), a version is unmapped at most once (`Reach.unmaps_le_one`), none is forgotten (`Reach.handed_over`), and a last version is never replaced (`Reach.replaced_not_last`), which `cabi_publish_gen` relies on because the readers of a last version do not count themselves in. `Trjitt/TieredSound.lean` joins this to the theorems about the code of `quick` and `full` ([README](../README.md#proofs-and-their-limits)): every call that runs one of these versions comes back with what the interpreter computes, whatever the schedule.
+
+Not in the model: freeing a handle during a call, which the host must not do, and more than `2^62` threads. Nothing is proved about what the first version computes when it is `lazy` code.
 
 ## Before and now
 

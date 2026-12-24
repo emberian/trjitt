@@ -277,6 +277,19 @@ file = "docs/running-block-race.md"
 match = ["6 to 11 of the 28,868 transactions ran on one", "no transaction of these blocks names its program"]
 text = ["6 to 11 of 28,868 transactions ran on one"]
 [[source]]
+repo = "emberdancer"
+file = "EMBERDANCER.md"
+match = ["all 200 captured ones are declined"]
+text = ["the engine declines all of the 200 captured ones"]
+[[source]]
+file = "docs/symbolic-pool-fission.md"
+match = ["reduces nothing of the captured flow: 296 of the 377 have a guard program or another instruction beside the swap"]
+text = ["Reduction without execution took none of the captured transactions"]
+[[source]]
+file = "docs/paired-frame-codegen.md"
+match = ["None of these ELFs has the exact 16-slot XOR/OR comparison"]
+text = ["we have not found that form in a mainnet program"]
+[[source]]
 repo = "later"
 file = "README.md"
 match = ["It does not occur in 388 mainnet programs, Quick or Full"]
@@ -284,7 +297,7 @@ text = ["This does not occur in 388 mainnet programs"]
 [[source]]
 repo = "later"
 file = "README.md"
-match = ["13 C functions on byte arrays that replace Lean ones", "accounts that can grow, and images that answer memory system calls themselves", "Proof became the condition for using one a day later (f5e8d1e), and the replay has not been timed since"]
+match = ["13 C functions on byte arrays that replace Lean ones", "Proof became the condition for using one a day later (f5e8d1e), and the replay has not been timed since"]
 text = ["except for 13 small functions on byte arrays", "a proof has been the condition for using one since f5e8d1e"]
 [[source]]
 repo = "emberdancer"

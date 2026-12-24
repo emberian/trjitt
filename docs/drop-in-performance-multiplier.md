@@ -46,7 +46,7 @@ Agave's compiler translates one instruction at a time and checks address and bud
 
 1. **Compute units once per block.** If the block may not be affordable, or something in it fails, it is replayed one instruction at a time, so the remaining units are exact.
 2. **Address checks once per group of accesses.** The range is checked at the start, and the translated pointer is kept, in registers and on x86-64 in vector registers. Accesses to the current stack frame need no check.
-3. **Native calls and returns**, which the processor predicts, and fused idioms: comparison of public keys, division by constants, 128-bit arithmetic.
+3. **Native calls and returns**, which the processor predicts, and fused idioms: division by constants, 128-bit arithmetic, conditional moves.
 4. **System calls for memory without the host**, if you allow it.
 
 [docs/compiler-performance.md](compiler-performance.md) has the details.

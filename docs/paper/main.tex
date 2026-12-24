@@ -88,7 +88,8 @@ error in one of them separates it from the network. We present Trjitt, an optimi
 bytecode to x86-64 and ARMv8-A written in Lean~4, and Emberdancer, a fork of the Firedancer validator that runs it inside
 the validator's sandbox. We prove in Lean, on published models of the two processors, one of which we had to extend, that every
 image returned by the compiler's two optimizing modes ends as the reference interpreter does, with the same exit code, remaining
-compute units, halt position and result, for every program that the bytecode verifier accepts. The proofs
+compute units, halt position and result, for every program that the bytecode verifier accepts, on a layout of guest memory that a
+model host has and that is simpler than the one our validator uses. The proofs
 exposed ten defects in shipped code generation. We then compile recorded transactions, with their calls between programs,
 into code that serves later transactions of any user, each recording accepted by a proved checker, and we prove that token
 transfers executed without the virtual machine agree with the deployed bytecode. Emberdancer replays 200 consecutive mainnet
@@ -266,7 +267,8 @@ Compiled code leaves its image at system calls and when a store meets a shared a
 compiler's doing, so the proof takes it as a contract: the host follows the calling convention, answers a store by making the
 account private or by reporting an error, and answers a system call as the handler of the reference semantics does. The
 simulation holds for every host that meets the contract. A model host is constructed in Lean, which shows that the contract can
-be met; an earlier contract for ARMv8-A could not, and only the attempt to build the host showed it.
+be met; an earlier contract for ARMv8-A could not, and only the attempt to build the host showed it. Our validator does not meet all of
+it: it presents guest memory in a way that the contract does not describe (Section~\ref{limits}).
 
 \subsection{Simulation by blocks}\label{sec:simulation}
 
@@ -503,8 +505,7 @@ registers restored, and the caller reads the guest's exit code, remaining units,
 \rpart{Assumes.} A text of fewer than $2^{23}$ instructions, a call depth of at least one and no gaps between stack frames; an
 image smaller than 2~GiB/3 on x86-64; a host
 that meets the contract of Section~\ref{sec:host}; Zellic's model of x86-64, and LNSym's of ARMv8-A with our additions.
-\rpart{Does not cover.} Runs on an account that can grow: both hosts mark such an account in the region table, so that a store
-behind its end calls them, and the theorem asks for a table without this mark. Runs that the interpreter's own step bound ends while units are left, which cannot occur with more steps
+\rpart{Does not cover.} The memory layout of our validator, which breaks the contract in four places (Section~\ref{limits}). Runs that the interpreter's own step bound ends while units are left, which cannot occur with more steps
 than units. Instruction timing, speculation, and the modes \code{Lazy} and \code{Compact} as whole programs.
 \end{res}
 
@@ -530,7 +531,7 @@ regions, tables and accounts in user space in which nothing overlaps (\decl{TxPl
 other versions may start with any stack and any \code{r10}.
 \rpart{Does not cover.} Calls into other programs, which are the subject of Result~\ref{res:calls}. Images that answer memory system
 calls themselves: here the host answers every system call, while both of our hosts let the image answer short copies, fills and
-comparisons, as Result~\ref{res:image} allows. Accounts that can grow, as there.
+comparisons, as Result~\ref{res:image} allows. The memory layout of our validator, as there.
 \end{res}
 
 \begin{res}[programs that call programs]\label{res:calls}
@@ -677,8 +678,8 @@ C runtime, batch engine, caches & Tested & Table~\ref{trust} \\
   file differs. What we add to LNSym (Section~\ref{sec:simulation}) stands in files of ours.
 \item \emph{The reference semantics} is compared with Agave and Firedancer by replay and fuzzing. On the 200 slots every signed
   bank hash is reproduced.
-\item \emph{The host contract} is met by a host constructed in Lean. That the C runtime meets it is tested, with native code running
-  between guard pages.
+\item \emph{The host contract} is met by a host constructed in Lean. The C runtime meets the part about calls, which is tested, with
+  native code running between guard pages. It does not meet the part about the layout of memory (Section~\ref{limits}).
 \item \emph{Traces} are used only if certified, and after they have reproduced what the runtime did with the transaction they were
   recorded from. One run in 1,024 is repeated by the runtime.
 \item \emph{The batch engine} is compared with in-order execution on batches of up to 65,536 swaps, half of them attacks in some,
@@ -861,13 +862,14 @@ half & 343.7 & 174.8 & 4.5$\times$ \\
 \para{One contested pool.} 16,384 swaps on one PumpSwap pool, each with seven calls into other programs, leave upstream at 4,870 swaps
 per second on any number of cores (Table~\ref{pool}). Split execution on one core outruns native code on one core six times, because the work is gone
 and not because it is spread.
+Mainnet blocks are not like this: the engine declines all of the 200 captured ones, and it is not part of the validator.
 Attackers name wrong accounts, frozen ones or the pool's own vault. With half of the batch attacks the engine took 343.7~ms. Most of
 that was adapting every recording to classes of transactions with a single member; giving classes of fewer than eight only the
 recordings that held most often brings it to 174.8.
 
 \para{Merged graphs.} On recorded mainnet calls the code of graphs takes 178 thousand machine instructions where the programs' own images
 take 193 thousand. Kinds of more than 360 guest instructions need 0.35 to 0.98 of the instructions of their program; small ones need
-more, and the runtime uses a graph only after timing it at least 3\% faster. With calls into real programs 131 of 147 runs hit, with 2,559 inner
+more, so the library uses a graph only after timing it at least 3\% faster. No validator uses graphs yet. With calls into real programs 131 of 147 runs hit, with 2,559 inner
 calls, and none was wrong.
 
 \section{Related work}\label{sec:related}
@@ -904,6 +906,15 @@ read-copy-update are known, and are used here in a new setting.
 \para{Workload.} The replay covers 80 seconds of one day, in which one market maker dominates. The captured slots are not in the
 repository, so others need a capture of their own to repeat it. No comparison covers forks beyond one rejected block, epoch
 boundaries, voting or block production, and neither system has voted on mainnet.
+
+\para{Memory layout.} The results on images assume that all of the stack and the heap is open to stores, that the table of further regions
+does not list them again, that its entries do not overlap, and that none of them may grow. In \code{emberdancer}, on x86-64 and for
+bytecode versions 0 and 3, none of the four holds: stack and heap are opened to stores as programs need them, so that little has to be
+cleared afterwards; they stand in the table a second time, so that a store beyond the open part calls the host; large accounts are shown
+in overlapping pieces (Section~\ref{chunks}); and accounts that may be resized are marked. The adapters for Agave mark accounts as well.
+So for the runs of Section~\ref{sec:eval} the results on images do not apply as they stand. The bytes that ran are those the results are
+about, but that they are right on these layouts is known from tests and from the bank hashes. Closing this gap means a more general
+contract, for which the theorems on overlapping tables (Result~\ref{res:more}) are a part.
 
 \para{Versions.} The text describes \code{trjitt} at \code{c37bfea} and \code{emberdancer} at \code{9de28ef}, and the use of the search
 of the region table (Appendix~\ref{app:overlap}) at \code{b49613f}. Measurements are from the

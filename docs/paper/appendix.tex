@@ -431,7 +431,8 @@ Pairs & two adjacent 8-byte loads or stores through one window \\
 \para{Idioms.} An idiom of Table~\ref{macros} covers several positions, and a branch into its middle would find instructions that are no
 longer there. Each candidate is accepted only with a proof that no edge of the control-flow graph enters it from outside. For division by
 a constant the compiler computes a multiplier, checks it, and falls back to a division instruction if the check fails;
-\decl{chooseUdiv64Magic\_isSome} proves that it never does for a divisor other than zero.
+\decl{chooseUdiv64Magic\_isSome} proves that it never does for a divisor other than zero. The key comparison looks for sixteen
+instructions in one form, and we have not found that form in a mainnet program.
 
 \begin{table}[t]
 \caption{Register use on x86-64.}\label{regs}
@@ -766,7 +767,8 @@ and answers address queries, is bound by memory.
 
 \para{Concentrated liquidity on real accounts.} The reducer of Section~\ref{clmm} reads pools, ticks, vaults and token accounts from a snapshot.
 By default it only predicts the state that each transaction will meet; the transactions then execute side by side and are accepted in order if
-the prediction held, so units and bytes are the programs' own. On 377 captured transactions of 192 blocks and on 120,832 swaps derived on the 56
+the prediction held, so units and bytes are the programs' own. Reduction without execution took none of the captured transactions: most have a
+guard program or another instruction beside the swap. On 377 captured transactions of 192 blocks and on 120,832 swaps derived on the 56
 pools of those blocks, no outcome, fee or byte differed from sequential execution. For 2,048 users on one Whirlpool pool a swap takes 34~\textmu{}s in
 order, 12~\textmu{}s with eight threads confirmed in this way, and 0.65~\textmu{}s reduced without execution, which gives no units.
 
@@ -987,7 +989,7 @@ Reference semantics of sBPF & compared with Agave and Firedancer by replay and f
 Verifier, optimizers, \code{Quick} and \code{Full} for both targets & theorems of Section~\ref{sec:proved} & --- \\
 \code{Lazy}, \code{Compact}, the eight-lane runtime & compared with the interpreter and recordings & wrong result or memory corruption \\
 Replacing a program's code while it runs (\code{Tiered}) & a model of the protocol is proved; the C code is tested & a call into unmapped memory \\
-C runtime and glue: pages, stacks, region tables, code cache & tests, a check build, a race test; model of the region table proved & wrong result or memory corruption \\
+C runtime and glue: pages, stacks, region tables, code cache & tests, a check build, a race test; model of the region table proved; the layout is not the one of the theorems & wrong result or memory corruption \\
 Synthesized traces: comparison of forms, passing accounts and results & tests; the runtime confirms each trace and repeats one run in 1,024. The tape and its machine code are proved & wrong bank hash \\
 Engine for split execution & a model is proved; the C code is tested & wrong bank hash \\
 SPL Token transfers executed directly & \decl{transfer\_instr}, \decl{checked\_instr}; loading and storing the words is tested & wrong bank hash \\

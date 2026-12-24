@@ -141,7 +141,7 @@ extern lean_obj_res trjitt_cabi_sem_prepare(
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver,
     uint64_t text_vaddr, uint32_t max_call_depth, uint32_t stack_frame_size,
     uint8_t enable_stack_frame_gaps,
-    lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs
+    lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs, uint8_t resolved
 );
 extern lean_obj_res trjitt_cabi_sem_exec(lean_obj_arg prog, uint64_t ctx_ptr);
 
@@ -2927,6 +2927,15 @@ static int64_t cabi_finish_sem_prepare(lean_object *pair, TrjittHostProgram **ou
     return 0;
 }
 
+/* Consumes the three byte arrays. */
+static int64_t cabi_prepare_semantics(lean_object *code, uint64_t entry_pc, uint32_t sbpf_ver, const TrjittHostConfig *cfg,
+                                      lean_object *syscalls, lean_object *functions, uint8_t resolved, TrjittHostProgram **out) {
+    return cabi_finish_sem_prepare(trjitt_cabi_sem_prepare(
+        code, entry_pc, sbpf_ver, cfg != NULL ? cfg->text_vaddr : sbpf_ver == 3U ? 0ULL : 0x100000000ULL,
+        cfg != NULL ? cfg->max_call_depth : 64U, cfg != NULL && cfg->stack_frame_size != 0U ? cfg->stack_frame_size : 4096U,
+        cfg != NULL && cfg->enable_stack_frame_gaps != 0U ? 1U : 0U, syscalls, functions, resolved), out);
+}
+
 /* The hint of `cfg`, or NULL if it has none. Only a hint, so an unusable one is no error. */
 static const TrjittBlockOrder *cabi_order_of(const TrjittHostConfig *cfg) {
     const TrjittBlockOrder *o = cfg ? cfg->order : NULL;
@@ -3121,9 +3130,15 @@ TRJITT_CABI_API int64_t trjitt_host_compile_with_config(
             if (out != NULL) *out = NULL;
             return -1;
         }
-        return trjitt_host_compile_with_registries(
-            code, code_len, entry_pc, sbpf_ver, cfg, NULL, 0ULL, NULL, 0ULL, out
-        );
+        if (out != NULL) *out = NULL;
+        if (code == NULL || out == NULL || code_len == 0ULL ||
+            (code_len & 7ULL) != 0ULL || sbpf_ver > 3U) {
+            return -1;
+        }
+        if (!cabi_ensure_lean_thread()) return -10;
+        /* The calls in this text are resolved, as for the native compilers. */
+        return cabi_prepare_semantics(trjitt_mk_lean_byte_array(code, (size_t)code_len), entry_pc, sbpf_ver, cfg,
+                                      lean_alloc_sarray(1, 0, 0), lean_alloc_sarray(1, 0, 0), 1U, out);
     }
     if (cfg != NULL && (cfg->flags & TRJITT_HOST_FLAG_ASYNC) != 0U) {
         return cabi_compile_host_async_impl(
@@ -3196,14 +3211,7 @@ TRJITT_CABI_API int64_t trjitt_host_compile_with_registries(
     lean_object *code_ba = trjitt_mk_lean_byte_array(code, (size_t)code_len);
     lean_object *sys_ba  = cabi_mk_u32_le_byte_array(syscall_keys, syscall_keys_count);
     lean_object *func_ba = cabi_mk_u32_le_byte_array(func_keys_and_pcs, func_pairs_count * 2ULL);
-    if (is_sem) {
-        lean_object *pair = trjitt_cabi_sem_prepare(
-            code_ba, entry_pc, sbpf_ver,
-            text_vaddr, max_call_depth, stack_frame_size, enable_gaps,
-            sys_ba, func_ba
-        ); /* consumes code_ba, sys_ba, func_ba */
-        return cabi_finish_sem_prepare(pair, out);
-    }
+    if (is_sem) return cabi_prepare_semantics(code_ba, entry_pc, sbpf_ver, cfg, sys_ba, func_ba, 0U, out);
     CabiInput in = {
         .bytes = code_ba, .syscalls = sys_ba, .functions = func_ba, .order = cabi_order_bytes(cfg),
         .entry_pc = entry_pc, .sbpf_ver = sbpf_ver, .arch = arch,

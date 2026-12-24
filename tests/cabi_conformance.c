@@ -713,6 +713,17 @@ static void test_host_entry(void) {
           "prepare semantics");
     CHECK(trjitt_host_fn_ptr(p) == NULL, "no native entry for semantics");
     trjitt_host_free(p);
+    /* An internal call in text whose calls are resolved, for every version: the semantics take it as the compilers do. */
+    const SbpfWord calls[] = { sbpf(0xb7, 0, 0, 0, 1), sbpf(0x85, 0, 1, 0, 1), sbpf(0x95, 0, 0, 0, 0), sbpf(0x07, 0, 0, 0, 41), sbpf(0x95, 0, 0, 0, 0) };
+    static uint8_t frames[64 * 8192];
+    for (uint32_t ver = 0; ver <= 3; ++ver) for (int sem = 0; sem < 2; ++sem) {
+        TrjittHostConfig c = {.max_call_depth = 64, .flags = sem ? TRJITT_HOST_FLAG_EXEC_SEMANTICS : 0};
+        CHECK(trjitt_host_compile_with_config((const uint8_t *)calls, sizeof(calls), 0, ver, &c, &p) == 0, "compile an internal call");
+        TrjittNativeCtx x = {.cu = 100, .stack_ptr = frames, .stack_wptr = frames, .stack_len = sizeof(frames), .stack_wlen = sizeof(frames)};
+        x.regs[10] = UINT64_C(0x200001000);
+        CHECK(trjitt_host_exec(p, &x) == 0 && x.exit_code == 0 && x.regs[0] == 42 && x.cu == 95, "an internal call, natively and by the semantics");
+        trjitt_host_free(p);
+    }
 }
 
 static void *run_tiered_host(void *arg) {

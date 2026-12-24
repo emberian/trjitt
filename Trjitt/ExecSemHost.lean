@@ -71,7 +71,7 @@ theorem semVerifyErrorToCode_ne_zero (e : VerifyError) :
   cases e <;> simp only [semVerifyErrorToCode] <;> decide
 
 /-- Resolve legacy `v0..v2` call registries and verify raw sBPF `.text` into a `VerifiedProgram`
-    for direct execution via `Sbpf.runFuel`.
+    for direct execution via `Sbpf.runFuel`. Text whose calls are `resolved` already is taken as it is, as the native compilers take it.
     Returns `(0, prog)` on success or `(negativeStatusBits, default)` on rejection. -/
 @[export trjitt_cabi_sem_prepare]
 def prepareSemProgCAbi
@@ -83,34 +83,35 @@ def prepareSemProgCAbi
     (stackFrameSize : UInt32)
     (enableStackFrameGaps : UInt8)
     (syscallKeys : ByteArray)
-    (funcKeysAndPcs : ByteArray) :
+    (funcKeysAndPcs : ByteArray)
+    (resolved : UInt8) :
     UInt64 × VerifiedProgram :=
   match Version.ofFlags sbpfVer with
   | none => (Int64.toUInt64 (-1), default)
   | some ver =>
-    let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
+    let text := if resolved != 0 then code else Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
     let cfg : AgaveConfig := {
       textVaddr := textVaddr
       maxCallDepth := maxCallDepth.toNat
       stackFrameSize := if stackFrameSize == 0 then 4096 else stackFrameSize.toNat
       enableStackFrameGaps := enableStackFrameGaps != 0
     }
-    match verifyProgramWithConfig ver resolved startPc.toNat cfg with
+    match verifyProgramWithConfig ver text startPc.toNat cfg with
     | .ok prog => (0, prog)
     | .error e => (Int64.toUInt64 (semVerifyErrorToCode e), default)
 
 /-- `prepareSemProgCAbi` returns status `0` iff `sbpfVer` is valid (`0..3`) and
-    `verifyProgramWithConfig` accepts the `LegacyRegistry`-resolved bytecode. -/
+    `verifyProgramWithConfig` accepts the bytecode with its calls resolved. -/
 theorem prepareSemProgCAbi_ok_iff
     (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
     (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32)
-    (enableStackFrameGaps : UInt8) (syscallKeys funcKeysAndPcs : ByteArray) :
+    (enableStackFrameGaps : UInt8) (syscallKeys funcKeysAndPcs : ByteArray) (resolved : UInt8) :
     (prepareSemProgCAbi code startPc sbpfVer textVaddr maxCallDepth stackFrameSize
-      enableStackFrameGaps syscallKeys funcKeysAndPcs).1 = 0 ↔
+      enableStackFrameGaps syscallKeys funcKeysAndPcs resolved).1 = 0 ↔
       ∃ ver prog,
         Version.ofFlags sbpfVer = some ver ∧
         verifyProgramWithConfig ver
-          (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code)
+          (if resolved != 0 then code else Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code)
           startPc.toNat
           { textVaddr := textVaddr
             maxCallDepth := maxCallDepth.toNat
@@ -126,7 +127,7 @@ theorem prepareSemProgCAbi_ok_iff
   | some ver =>
     simp only
     cases hp : verifyProgramWithConfig ver
-        (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code)
+        (if resolved != 0 then code else Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code)
         startPc.toNat
         { textVaddr := textVaddr
           maxCallDepth := maxCallDepth.toNat

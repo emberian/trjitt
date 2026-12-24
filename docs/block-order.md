@@ -52,9 +52,18 @@ out. The number of instructions is the same: what is saved is fetching them.
 In Agave with an order taken from another engine's profile, paired medians of 3 rounds: -83 ms for the
 order and the shared bodies, -245 ms together with the blocks that end at calls.
 
-On ARM64 it is not worth much on the machine at hand: an M2 has 192 KB of first-level instruction cache,
-a Zen 5 core 32 KB. `tests/mainnet_run_bench.c` runs recorded mainnet calls in shuffled order and prints
-time, instructions and cycles for Quick, Full and Full with a learned order.
+On ARM64 it is worth almost nothing on the machine at hand: an M2 has 192 KB of first-level instruction
+cache, a Zen 5 core 32 KB. 194 recorded mainnet calls of 22 programs in shuffled order, accounts in a region
+table, on a busy M2 Max, inside programs, per call:
+
+| | run 1 | run 2 |
+| :--- | ---: | ---: |
+| `Quick` | 1,932 ns | 1,593 ns |
+| `Full` | 1,887 ns | 1,584 ns |
+| `Full`, order learned on every other call | 1,874 ns | 1,575 ns |
+
+Only the rows of one run compare with each other. `tests/mainnet_run_bench.c` prints this, with instructions
+and cycles, and checks every result.
 
 `tests/block_profile.c` checks the orders of small profiles worked out by hand and damaged profiles.
 `tests/block_order.c` runs one program under useless and hostile hints, for every budget up to its end.

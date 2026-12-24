@@ -112,7 +112,8 @@ static void address(const uint8_t *k, char *out, size_t most) {
 }
 /* Where a call stands when it has used `u` units. */
 static uint64_t stands(Call *k, int64_t u) {
-    TrjittNativeCtx *c = context(k, 0, 0); c->cu = u; (void)trjitt_host_exec(k->g->as[FULL], c); put_back(k);
+    TrjittNativeCtx *c = context(k, 0, 0); c->cu = u; (void)trjitt_host_exec(k->g->as[FULL], c);
+    memcpy(buf, k->r->in, k->r->n); memset(stack, 0, STACK); memset(heap, 0, k->r->heap);     /* a run cut short leaves what a whole run would have put back itself */
     return c->exit_code == TRJITT_HOST_EXIT_OOC ? c->halt_pc : UINT64_MAX;
 }
 static int64_t target(const uint8_t *i) { int16_t o; memcpy(&o, i + 2, 2U); return o; }
@@ -165,13 +166,18 @@ static void *compiles(void *unused) {
 }
 static void compile_all(Prog *g, int n, const int on[MODES], int threads) {
     pthread_t t[64]; work.g = g; work.n = n; work.next = 0; work.failed = 0; memcpy(work.on, on, sizeof(work.on)); if (threads > 64) threads = 64;
-    for (int i = 0; i < threads; i++) pthread_create(&t[i], NULL, compiles, NULL);
+    pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 256U << 20);       /* the compiler recurses deeply for large programs; 512 KiB, as on a Mac, is too little */
+    for (int i = 0; i < threads; i++) pthread_create(&t[i], &a, compiles, NULL);
     for (int i = 0; i < threads; i++) pthread_join(t[i], NULL);
 }
 /* Taking turns with another process: wait for the word, give it. */
 static int turn_in = -1, turn_out = -1;
 static void my_turn(void) { char c; if (turn_in >= 0 && read(turn_in, &c, 1U) != 1) turn_in = -1; }
 static void your_turn(void) { if (turn_out >= 0 && write(turn_out, "t", 1U) != 1) turn_out = -1; }
+
+/* This host keeps nothing of a system call, so there is nothing to take back. */
+static void *mark(TrjittNativeCtx *c) { (void)c; return NULL; }
+static void rollback(TrjittNativeCtx *c, void *m) { (void)c; (void)m; }
 
 static int by_time(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 static double trimmed(double *t, int n) { qsort(t, (size_t)n, sizeof(*t), by_time); const int m = n - n / 2; double s = 0; for (int i = 0; i < m; i++) s += t[i]; return s / m; }
@@ -185,7 +191,7 @@ int main(int argc, char **argv) {
     const char *want = getenv("MODES") ? getenv("MODES") : "quick,full,order"; int on[MODES]; for (int m = 0; m < MODES; m++) on[m] = strstr(want, NAME[m]) != NULL;
     const int passes = setting("PASSES", 24), most = setting("RUNS", 24), regions = setting("REGIONS", 1), each = setting("EACH", 0);
     stack = aligned_alloc(4096U, STACK); heap = aligned_alloc(4096U, 1U << 20); memset(stack, 0, STACK); memset(heap, 0, 1U << 20);
-    Prog *G = calloc((size_t)argc, sizeof(*G)); int ng = 0; Call *K = calloc((size_t)argc, sizeof(*K)); uint8_t **mine = calloc((size_t)argc, sizeof(*mine)); int nk = 0; long wrong = 0;
+    Prog *G = calloc((size_t)argc, sizeof(*G)); int ng = 0; Call *K = calloc((size_t)argc, sizeof(*K)); uint8_t **mine = calloc((size_t)argc, sizeof(*mine)); int nk = 0; long wrong[MODES] = {0}, bad = 0;
     if (getenv("TURNS")) (void)sscanf(getenv("TURNS"), "%d,%d", &turn_in, &turn_out);
     else if (getenv("OTHER")) {
         int go[2], back[2]; if (pipe(go) || pipe(back)) return 1;
@@ -220,7 +226,10 @@ int main(int argc, char **argv) {
     if (on[ORDER]) for (int i = 0; i < nk; i += 2) { use(&K[i], mine[i]); buf_len = K[i].r->n; trace(&K[i]); }
     compile_all(G, ng, on, threads); if (work.failed) return 1;
     if (on[KINDS]) for (int j = 0; j < ng; j++) if (G[j].as[KINDS]) {
-        const TrjittKindsConfig cfg = { .elf = G[j].elf, .elf_len = G[j].elf_len, .zeroed_stack_and_heap = 1, .max_kinds = 256U, .tag_bytes = (uint32_t)setting("TAG", 8) };
+        static const uint8_t clock_id[32] = {6,167,213,23,24,199,116,201,40,86,99,152,105,29,94,182,139,94,184,163,155,75,109,92,115,85,91,33}, zero[40];
+        static const uint8_t rent_id[32] = {6,167,213,23,25,44,92,81,33,140,201,76,61,74,241,127,88,218,238,8,155,161,253,68,227,219,217,138};
+        TrjittKindSysvar v[2]; memcpy(v[0].key, rent_id, 32U); v[0].data = K[0].r->rent; v[0].len = 17U; memcpy(v[1].key, clock_id, 32U); v[1].data = zero; v[1].len = 40U;
+        const TrjittKindsConfig cfg = { .sysvars = v, .n_sysvars = 2U, .mark = mark, .rollback = rollback, .elf = G[j].elf, .elf_len = G[j].elf_len, .zeroed_stack_and_heap = 1, .max_kinds = 256U, .tag_bytes = (uint32_t)setting("TAG", 8) };
         if (trjitt_host_enable_kinds(G[j].as[KINDS], &cfg) != 0) return 1;
     }
     if (nk == 0) { fprintf(stderr, "no call to run\n"); return 2; }
@@ -242,20 +251,25 @@ int main(int argc, char **argv) {
             if (m == MODES) { __asm__ volatile("" : : "r"(c) : "memory"); put_back(k); continue; }
             outside = 0U; const uint64_t t = tick(); (void)trjitt_host_exec(k->g->as[m], c); const uint64_t d = tick() - t;
             T[(m * nk + turn[i]) * passes + q] = (double)d * unit; O[(m * nk + turn[i]) * passes + q] = (double)(d - outside) * unit;
-            const int ok = c->regs[0] == k->r0 && c->cu == k->cu && c->exit_code == k->exit; wrong += !ok || ((q == 0 || q == passes - 1) && memcmp(buf, k->want, k->r->n)); put_back(k);
+            const int ok = c->regs[0] == k->r0 && c->cu == k->cu && c->exit_code == k->exit; wrong[m] += !ok || ((q == 0 || q == passes - 1) && memcmp(buf, k->want, k->r->n)); put_back(k);
         }
         counts(b); your_turn(); for (int x = 0; x < 2; x++) if (b[x] - a[x] < C[m][x]) C[m][x] = b[x] - a[x];
     }
     long insns = 0; for (int i = 0; i < nk; i++) insns += (long)((int64_t)K[i].r->units - K[i].cu);
-    printf("%d calls of %d programs, %ld units a pass, %s, %d passes\n%-9s %12s %12s %12s %12s %10s %9s\n", nk, ng, insns, regions ? "accounts in a region table" : "one input region", passes, "", "program ns", "call ns", "instructions", "cycles", "code KiB", "build ms");
+    printf("%d calls of %d programs, %ld units a pass, %s, %d passes\n%-9s %12s %12s %12s %12s %10s %9s %6s\n", nk, ng, insns, regions ? "accounts in a region table" : "one input region", passes, "", "program ns", "call ns", "instructions", "cycles", "code KiB", "build ms", "WRONG");
     for (int m = 0; m < MODES; m++) {
         if (!on[m]) continue;
         double all = 0, own = 0; const int n = m == EXACT ? 1 : passes;
         for (int i = 0; i < nk; i++) { all += trimmed(&T[(m * nk + i) * passes], n); const double o = trimmed(&O[(m * nk + i) * passes], n); own += o; K[i].g->ns[m] += o; }
         #define PER(x) ((double)C[m][x] - (double)C[MODES][x]) / nk
-        printf("%-9s %12.1f %12.1f %12.0f %12.0f %10.0f %9.0f\n", NAME[m], own / nk, all / nk, PER(0), PER(1), (double)work.bytes[m] / 1024.0, work.ns[m] / 1e6);
+        printf("%-9s %12.1f %12.1f %12.0f %12.0f %10.0f %9.0f %6ld\n", NAME[m], own / nk, all / nk, PER(0), PER(1), (double)work.bytes[m] / 1024.0, work.ns[m] / 1e6, wrong[m]); bad += wrong[m];
     }
     if (each) for (int j = 0; j < ng; j++) if (G[j].runs) { printf("%-9s %3d calls", G[j].name, G[j].runs); for (int m = 0; m < MODES; m++) if (on[m]) printf("  %s %9.1f", NAME[m], G[j].ns[m] / G[j].runs); printf("\n"); }
-    printf("WRONG %ld\n", wrong); fflush(stdout); if (turn_out >= 0) close(turn_out); while (wait(NULL) > 0) { }
-    return wrong != 0;
+    if (on[KINDS]) for (int j = 0; j < ng; j++) if (G[j].runs) {
+        TrjittKindsStats t; TrjittKindStats k[256]; const uint32_t n = trjitt_host_kinds_stats(G[j].as[KINDS], &t, k, 256U); printf("%-9s %u keys: %u on, %u off, %u undecided", G[j].name, t.keys, t.on, t.off, t.undecided);
+        for (uint32_t i = 0; i < n && i < 256U; i++) if (k[i].state == TRJITT_KINDS_ON) printf("; %u -> %u ns", k[i].program_ns, k[i].kind_ns);
+        printf("\n");
+    }
+    printf("WRONG %ld\n", bad); fflush(stdout); if (turn_out >= 0) close(turn_out); while (wait(NULL) > 0) { }
+    return bad != 0;
 }

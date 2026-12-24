@@ -508,7 +508,7 @@ zero.
 base charge and each slice lies in one region (\decl{copy\_whole}, \decl{set\_whole}, \decl{cmp\_whole} on x86-64, \decl{mem\_run} on
 ARMv8-A). It leaves every other call to the host. The host allows this run by run.
 
-\para{Proof engineering.} The development has 1,003 Lean files, and 607 of them belong to the backends. A verified SAT procedure would
+\para{Proof engineering.} The development has 1,011 Lean files, and 601 of them belong to the backends. A verified SAT procedure would
 require trusting compiled code, so tactics turn fixed-width arithmetic into linear arithmetic over natural numbers, whose proofs the
 kernel checks. For small programs the kernel evaluates the compiler and nothing is left to assume: \decl{windowed\_run} is an optimized
 program of seven instructions with a shared check, \decl{pair\_run} stores two words into a copy-on-write account, and
@@ -989,7 +989,7 @@ Reference semantics of sBPF & compared with Agave and Firedancer by replay and f
 Verifier, optimizers, \code{Quick} and \code{Full} for both targets & theorems of Section~\ref{sec:proved} & --- \\
 \code{Lazy}, \code{Compact}, the eight-lane runtime & compared with the interpreter and recordings & wrong result or memory corruption \\
 Replacing a program's code while it runs (\code{Tiered}) & a model of the protocol is proved; the C code is tested & a call into unmapped memory \\
-C runtime and glue: pages, stacks, region tables, code cache & tests, a check build, a race test; model of the region table proved; the layout is not the one of the theorems & wrong result or memory corruption \\
+C runtime and glue: pages, stacks, region tables, code cache & tests, a check build, a race test; model of the region table proved to be one that the theorems allow; the store view is shorter than theirs & wrong result or memory corruption \\
 Synthesized traces: comparison of forms, passing accounts and results & tests; the runtime confirms each trace and repeats one run in 1,024. The tape and its machine code are proved & wrong bank hash \\
 Engine for split execution & a model is proved; the C code is tested & wrong bank hash \\
 SPL Token transfers executed directly & \decl{transfer\_instr}, \decl{checked\_instr}; loading and storing the words is tested & wrong bank hash \\

@@ -5,7 +5,7 @@ paper = "main.tex"
 
 [repo.trjitt]
 path = "."
-rev = "c37bfea"
+rev = "5dd0de4"
 [repo.batch]
 path = "."
 rev = "a4337be"
@@ -76,11 +76,11 @@ contains = ["intrinsicAt p f = some s", "Certified (withGaps p g) sys f s"]
 [[decl]]
 name = "kept_kind_sound"
 file = "Trjitt/Decompile/KindKept.lean"
-contains = ["KeptKind P L", "Obeys inner innerSpec", "SameEnd", "undoProg"]
+contains = ["KeptKind P L", "Obeys inner (innerSpec W)", "SameEnd", "undoProg"]
 [[decl]]
 name = "scanZero_sound"
 file = "Trjitt/Decompile/Udiv128Cert.lean"
-contains = ["CertifiedZero"]
+contains = ["scanZero p (scan p)", "s.kind = .divmod", "ZeroIn W f s"]
 [[decl]]
 name = "script_lies"
 file = "Trjitt/Decompile/KindSynth.lean"
@@ -104,7 +104,7 @@ contains = ["Reach (Version I 1) s", "ReturnsArm64"]
 [[decl]]
 name = "tx_runs"
 file = "Trjitt/ExportsTransaction.lean"
-contains = ["compileFor 2 order", "P.Wf T.cfg vm.mem cow", "TxStarts", "TxRunsMemAt arch P T.ver"]
+contains = ["compileFor 2 order", "P.Wf T.cfg vm.mem", "P.answers = true → X64OpSimCall.AnswersMem sys T.cfg", "TxStarts", "TxRunsMemAt arch P T.ver"]
 [[decl]]
 name = "tx_runs_arm64"
 file = "Trjitt/ExportsTransaction.lean"
@@ -114,9 +114,13 @@ name = "TxPlacement.Wf"
 file = "Trjitt/Backend/X64TxEntry.lean"
 contains = ["sp.canonicalLa48", "Pairwise HostSpan.disjoint", "StackRoom P.toX64Abi cfg"]
 [[decl]]
+name = "host_table"
+file = "Trjitt/HostGlue.lean"
+contains = ["Regions m", "C.Fits m", "TableOk (Q.layout m) m"]
+[[decl]]
 name = "txPlacement_wf"
 file = "Trjitt/Backend/X64TxEntry.lean"
-contains = ["TxMem ver m", ".Wf cfg m cow"]
+contains = ["TxMem ver m", ".Wf cfg m"]
 [[source]]
 repo = "here"
 file = "evidence/withdraw.txt"
@@ -321,13 +325,13 @@ text = ["8.2", "5.9", "21.8", "15.5", "23.7"]
 [[count]]
 files = ["Trjitt/*.lean"]
 what = "files"
-expect = 1003
-text = ["has 1,003 Lean files"]
+expect = 1011
+text = ["has 1,011 Lean files"]
 [[count]]
 files = ["Trjitt/Backend/*.lean"]
 what = "files"
-expect = 607
-text = ["607 of them belong to the backends"]
+expect = 601
+text = ["601 of them belong to the backends"]
 [[derived]]
 expr = "96 + 8 + 10240 + 8 + 8"
 format = "d"
@@ -395,7 +399,7 @@ contains = ["cfg.maxCallDepth = 0"]
 [[decl]]
 name = "optimizePackedFusedFull_run_eq"
 file = "Trjitt/Ir/FusedPipeline.lean"
-contains = ["macroAndBranchFusionPass.run (deadDefElimPass.run (deadDefElimPass.run (chainWindowPass.run (optimizePackedQuick.run (DirectEntries.specialize.run p)))))"]
+contains = ["macroAndBranchFusionPass.run (deadDefElimPass.run (chainWindowPass.run (optimizePackedQuick.run (DirectEntries.specialize.run p))))"]
 [[decl]]
 name = "optimized_manualFrames_checked"
 file = "Trjitt/Ir/FrameBoundsPasses.lean"

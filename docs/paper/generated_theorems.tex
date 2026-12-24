@@ -1,26 +1,26 @@
 % Written by ExtractTheorems.lean from the compiled library. Do not edit.
-% source Trjitt/ExportsProved.lean 9d105c2a037f7e002f49aae6016047d5a170affd
-% source Trjitt/Backend/X64PlannedCover.lean 7affb9f9baff66f6d575239cbc32c7a212ed55f6
+% source Trjitt/ExportsProved.lean d0dc742eb545c0f88b155c0862c1fafc7ed9750b
+% source Trjitt/Backend/X64PlannedCover.lean 4b8d3281c5b0613441b206f8ccbb7b5478dd7998
 % source Trjitt/Backend/BlockOrder.lean 491d7d1dd8e3d35551ed5ba0d5c27b1bd10d3c4c
 % source Trjitt/Ir/FrameBounds.lean 59b337eb80b622d617f63fce15b1d54f1348ec32
 % source Trjitt/OverlapRegionLookup.lean ea44b5538422e6bf088763550decc47aa8505b2e
-% source Trjitt/Ir/FusedPipeline.lean 654151c19b762608fa95217c924e73f58ab44d7a
-% source Trjitt/ExportsTransaction.lean 958957d5b46405e23b8087f8a07ccd5604fa8e7e
-% source Trjitt/CpiNative.lean a1014291804af78d104787c56f13afd2fc2ef239
-% source Trjitt/TieredSound.lean 0fdb207754bf36d5c52be2a74c967ef74cccb115
+% source Trjitt/Ir/FusedPipeline.lean 472492f6991518b35ef80da44d54e8911aec51d8
+% source Trjitt/ExportsTransaction.lean 2009ae1c31ff43c065e47b11d5c5a7763fb474a3
+% source Trjitt/CpiNative.lean 33544cb5709134627fb9e662b97094abfba1d383
+% source Trjitt/TieredSound.lean f41c301ab1c2194b09b876bc3a0a5371d5f989d0
 % source Trjitt/Decompile/FissionTapeSound.lean cab643985596d07ddce0a13c3296cd46c1212865
 % source Trjitt/Decompile/GuardMemo.lean 1b59b18353e0247f52988c725bf730e8edaaffb5
 % source Trjitt/Decompile/ShiftCert.lean 05cedd10bf63ecfdf1845a95dce1899d49bf0cdf
 % source Trjitt/Decompile/TapeKept.lean 22831df7112f2fea3265454b711eccfc62a09e69
-% source Trjitt/Decompile/KindSynth.lean e5f44712c2b96780cf77028c52912dcbc49b917a
+% source Trjitt/Decompile/KindSynth.lean 99e716b4c16dff61723e335f2f286956b9f1c987
 % source Trjitt/Decompile/KindWritten.lean 725a8c8c6d950cfcd65ba62a0a3be62aea2b0ef9
-% source Trjitt/Decompile/KindKept.lean c2436f03aaf98399fd86078ec7b051107359a7ab
+% source Trjitt/Decompile/KindKept.lean 69b6df596e7a6b48f6c362b0307fd71d95208a08
 % source Trjitt/Decompile/KindUndo.lean 182e4b5b930cf0e27ae8339325007fc019d981e2
-% source Trjitt/Decompile/KindObeys.lean cf200b330cb0246afa908b2de1eb1c278bf31d5e
-% source Trjitt/Ir/SlotSpecialize.lean 149d7e3d016f3b776b65234f1cf5b45507891a09
+% source Trjitt/Decompile/KindObeys.lean a6708087fa552f991dc20090fa2f9182764d2f1e
+% source Trjitt/Ir/SlotSpecialize.lean bf20e407ccf352c9671eaedbbe51b4faae0e064b
 % source Trjitt/Decompile/PoolFission.lean 9352a525f5ddd9f1efd3f137a82f822c317f7f98
 % source Trjitt/PoolFissionClmm.lean 0d03ce409b390122b9c439b7b39cb615aa69d4e7
-% source Trjitt/Decompile/Udiv128Host.lean df17ffe317a83d8a612bbbc7fe28bfd9250354bb
+% source Trjitt/Decompile/Udiv128Host.lean e54a77d70e870d92601db46420c4af25a8e8d957
 % source Trjitt/Decompile/VerifiedTokenFastPath.lean b92c1fda16261056c49cedd11f65111cedfb74ba
 % source Trjitt/Backend/Simd8MemCtrlProofs.lean d80f52b7703a8bd9ee40786387b6f0b88feb705c
 % declaration registries_export Trjitt/ExportsProved.lean
@@ -208,10 +208,9 @@ theorem\ Trjitt.Ir.FusedPipeline.optimizePackedFusedFull\_run\_eq\\
 \ \ optimizePackedFusedFull.run\ p\ =\\
 \ \ \ \ macroAndBranchFusionPass.run\\
 \ \ \ \ \ \ (DeadStoreAndCopyDce.deadDefElimPass.run\\
-\ \ \ \ \ \ \ \ (DeadStoreAndCopyDce.deadDefElimPass.run\\
-\ \ \ \ \ \ \ \ \ \ (chainWindowPass.run\\
-\ \ \ \ \ \ \ \ \ \ \ \ (optimizePackedQuick.run\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ (DirectEntries.specialize.run\ p)))))
+\ \ \ \ \ \ \ \ (chainWindowPass.run\\
+\ \ \ \ \ \ \ \ \ \ (optimizePackedQuick.run\\
+\ \ \ \ \ \ \ \ \ \ \ \ (DirectEntries.specialize.run\ p))))
 \end{leanbox}}
 % declaration tx_runs Trjitt/ExportsTransaction.lean
 \newcommand{\LeanTxRuns}{\begin{leanbox}
@@ -219,14 +218,15 @@ theorem\ Trjitt.ExportsProved.Text.tx\_runs\ (T\ :\ Text)\ (o\ :\ OptPreset)\\
 \ \ (order\ :\ Array\ UInt32)\ \{sys\ :\ SyscallHandler\}\\
 \ \ (hsys\ :\ MemorySyscalls\ sys)\ (hwf\ :\ TargetSyscallWf\ sys)\\
 \ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
-\ \ \{cow\ :\ Nat\ \ensuremath{\to}\ Bool\}\\
 \ \ (hcode\ :\\
 \ \ \ \ 3\ *\\
 \ \ \ \ \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code.size\ \ensuremath{<}\\
 \ \ \ \ \ \ 2\ \textasciicircum{}\ 31)\\
 \ \ (arch\ :\ X64Arch)\ \{P\ :\ TxPlacement\}\\
-\ \ (hP\ :\ P.Wf\ T.cfg\ vm.mem\ cow)\\
+\ \ (hP\ :\ P.Wf\ T.cfg\ vm.mem)\\
+\ \ (hmem\ :\\
+\ \ \ \ P.answers\ =\ true\ \ensuremath{\to}\ X64OpSimCall.AnswersMem\ sys\ T.cfg)\\
 \ \ (hsize\ :\\
 \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\\
 \ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code.size\ \ensuremath{<}\\
@@ -239,7 +239,7 @@ theorem\ Trjitt.ExportsProved.Text.tx\_runs\ (T\ :\ Text)\ (o\ :\ OptPreset)\\
 \ \ \ \ \ \ StepOutcome.halt\ code\ vmF)\ :\\
 \ \ TxRunsMemAt\ arch\ P\ T.ver\\
 \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o))).code\\
-\ \ \ \ hsys\ cow\ vm\ code\ vmF\ pos
+\ \ \ \ hsys\ vm\ code\ vmF\ pos
 \end{leanbox}}
 % declaration cpi_image_x64 Trjitt/CpiNative.lean
 \newcommand{\LeanCpiX}{\begin{leanbox}
@@ -498,10 +498,10 @@ theorem\ Trjitt.Decompile.Kind.synthesized\_sound\ \{L\ :\ Lims\}\\
 % declaration kept_kind_sound Trjitt/Decompile/KindKept.lean
 \newcommand{\LeanKeptKind}{\begin{leanbox}
 theorem\ Trjitt.Decompile.Kind.kept\_kind\_sound\ \{P\ :\ Loaded\}\\
-\ \ \{L\ :\ Lims\}\ (k\ :\ KeptKind\ P\ L)\ (c\ :\ SyscallCfg)\\
-\ \ (hg\ :\ c.vm.enableStackFrameGaps\ =\ false)\\
+\ \ \{L\ :\ Lims\}\ \{W\ :\ Changes\}\ (k\ :\ KeptKind\ P\ L\ W)\\
+\ \ (c\ :\ SyscallCfg)\ (hg\ :\ c.vm.enableStackFrameGaps\ =\ false)\\
 \ \ (hd\ :\ \ensuremath{\forall}\ (m\ :\ ByteArray),\ (c.crypto.sha256\ m).size\ \ensuremath{\le}\ 32)\\
-\ \ \{inner\ :\ SyscallHandler\}\ (hi\ :\ Obeys\ inner\ innerSpec)\\
+\ \ \{inner\ :\ SyscallHandler\}\ (hi\ :\ Obeys\ inner\ (innerSpec\ W))\\
 \ \ \{p\ q\ z\ :\ VmState\}\ (hp\ :\ Starts\ P.prog\ L\ p)\\
 \ \ (hcu\ :\ 0\ \ensuremath{\le}\ p.cu.toInt)\\
 \ \ (hq\ :\ CodeStarts\ k.synth.code\ k.synth.lay\ p\ q)\ \{n\ :\ Nat\}\\
@@ -512,7 +512,7 @@ theorem\ Trjitt.Decompile.Kind.kept\_kind\_sound\ \{P\ :\ Loaded\}\\
 \ \ \ \ \ \ \ \ \ \ (veiled\\
 \ \ \ \ \ \ \ \ \ \ \ \ (withInner\ (solanaBuiltinSyscallHandler\ c)\ inner\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ invokes)\\
-\ \ \ \ \ \ \ \ \ \ \ \ runtimeSpec\ k.synth.lay)\\
+\ \ \ \ \ \ \ \ \ \ \ \ (runtimeSpec\ W).wide\ k.synth.lay)\\
 \ \ \ \ \ \ \ \ \ \ k.synth.lay.units)\\
 \ \ \ \ \ \ \ \ n\ q\ =\\
 \ \ \ \ \ \ StepOutcome.halt\ e\ z)\ :\\

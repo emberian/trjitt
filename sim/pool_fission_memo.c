@@ -106,7 +106,13 @@ int fx_memo_run(const FxMemoPlan *p, TrjittPathMemo *m, uint8_t **slots, TrjittP
 #define UNIT_BAD UINT64_MAX     /* a value that no memo can speak for */
 #define MAX_SETS 512U
 
+typedef struct UnitId { uint8_t slot, acct; uint32_t word; } UnitId;
+/* Units that are not worth it: their guards stay where they are. */
+typedef struct Drop { UnitId id[FX_MEMO_UNITS * 4U]; uint32_t n; } Drop;
+#define MAX_DROP (FX_MEMO_UNITS * 4U)
+
 typedef struct Mk {
+    const Drop *drop;
     const FxTapeX *x;
     uint32_t  nc, n;
     uint64_t *foot;             /* per value: the units it depends on, or UNIT_BAD */
@@ -121,12 +127,13 @@ typedef struct Mk {
     uint8_t  *bytes[256];       /* per slot, 2 bits a byte: 1 written, 2 read */
     uint32_t  len[256];
     uint8_t   moves[256];
-    struct { uint8_t slot, acct; uint32_t word; } unit[64];
+    UnitId    unit[64];
     uint32_t  n_units;
     TrjittFissionOp *ops; uint32_t n_out;
     FxTapeCall *calls; uint32_t n_calls;
     uint32_t *masks; uint32_t n_sets;
     uint64_t *set;
+    uint32_t *work;             /* per set: operations in its block */
     int       bad;
 } Mk;
 
@@ -144,6 +151,7 @@ static int mark(Mk *k, uint32_t slot, uint32_t off, uint32_t w, uint8_t what) {
 }
 static uint64_t unit_of(Mk *k, uint32_t slot, uint32_t acct, uint32_t word) {
     for (uint32_t u = 0U; u < k->n_units; u++) if (k->unit[u].slot == slot && k->unit[u].acct == acct && k->unit[u].word == word) return 1ULL << u;
+    for (uint32_t i = 0U; i < k->drop->n; i++) if (k->drop->id[i].slot == slot && k->drop->id[i].acct == acct && k->drop->id[i].word == word) return UNIT_BAD;
     if (k->n_units == 63U) return UNIT_BAD;     /* one is left free, so that no set is UNIT_BAD */
     k->unit[k->n_units].slot = (uint8_t)slot; k->unit[k->n_units].acct = (uint8_t)acct; k->unit[k->n_units].word = word;
     return 1ULL << k->n_units++;
@@ -242,6 +250,7 @@ static void block(Mk *k, uint32_t seg, uint64_t set, uint32_t lo, uint32_t hi) {
     }
     put(k, (TrjittFissionOp){ .op = FX_OP_SKIP, .imm = k->n_sets });
     k->set[k->n_sets++] = set;
+    const uint32_t from = k->n_out;
     for (uint32_t i = 0U; i < top; i++) {
         if (k->in_block[i] != id) continue;
         const TrjittFissionOp *o = &k->x->ops[i];
@@ -252,6 +261,8 @@ static void block(Mk *k, uint32_t seg, uint64_t set, uint32_t lo, uint32_t hi) {
         } else if (k->saved[i] >= 0) k->bnum[i] = put(k, (TrjittFissionOp){ .op = FX_OP_SAVED, .imm = (uint32_t)k->saved[i] });
         else copy(k, i, 1);
     }
+    k->work[k->n_sets - 1U] = k->n_out - from;
+    for (uint32_t i = from; i < k->n_out; i++) if (k->ops[i].op == TRJITT_FX_CALLF) k->work[k->n_sets - 1U] += 100U;       /* a look at a table by some 100 bytes, or more */
     put(k, (TrjittFissionOp){ .op = FX_OP_JOIN });
 }
 
@@ -280,25 +291,24 @@ static uint32_t pieces(const Mk *k, FxMemoPiece *out, uint32_t cap, uint32_t slo
     return n;
 }
 
-/* The plan for tape or tree `x` of `n_leaf` paths, with its code; NULL when there is nothing to gain or no code
- * generator. It lies in memory from `take`, `cap_bytes` of which are the caller's to give. */
-const FxMemoPlan *fx_memo_plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, void *(*take)(void *user, size_t n), void *user) {
-    if (!code || !x->n_ops || x->n_params || x->kind != FX_TAPE_PATH || n_leaf > FX_TREE_PATHS) return NULL;
+/* As `fx_memo_plan`, without the units in `drop`; `again`: some more were added to it. */
+static const FxMemoPlan *plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, void *(*take)(void *user, size_t n), void *user, Drop *drop, int *again) {
+    *again = 0;
     Mk *k = (Mk *)calloc(1U, sizeof(Mk));
     FxMemoPlan *r = NULL, tmp;
     if (!k) return NULL;
     memset(&tmp, 0, sizeof(tmp));
     const uint32_t n = x->n_ops, nc = x->n_consts;
-    k->x = x; k->n = n; k->nc = nc;
+    k->x = x; k->n = n; k->nc = nc; k->drop = drop;
     k->foot = (uint64_t *)calloc((size_t)nc + n, 8U); k->seg = (uint8_t *)calloc(n, 1U); k->saved = (int32_t *)malloc((size_t)n * 4U);
     k->skip = (uint8_t *)calloc(n, 1U); k->need = (uint8_t *)calloc(n, 1U); k->in_block = (uint32_t *)calloc(n, 4U);
     k->num = (uint16_t *)calloc(n, 2U); k->bnum = (uint16_t *)calloc(n, 2U);
     k->ops = (TrjittFissionOp *)malloc(FX_TREE_OPS * sizeof(TrjittFissionOp)); k->calls = (FxTapeCall *)calloc((size_t)x->n_calls + 1U, sizeof(FxTapeCall));
-    k->set = (uint64_t *)malloc(MAX_SETS * 8U);
+    k->set = (uint64_t *)malloc(MAX_SETS * 8U); k->work = (uint32_t *)malloc(MAX_SETS * 4U);
     uint64_t *here = (uint64_t *)malloc(MAX_SETS * 8U);
     FxMemoPiece *pc = (FxMemoPiece *)malloc(FX_MEMO_WORDS * sizeof(FxMemoPiece));
     uint32_t u[5U + FX_CALL_MAX_IN], at[FX_TREE_FORKS * 2U + 2U], way_at[FX_TREE_FORKS + 1U];
-    if (!k->foot || !k->seg || !k->saved || !k->skip || !k->need || !k->in_block || !k->num || !k->bnum || !k->ops || !k->calls || !k->set || !here || !pc) goto done;
+    if (!k->foot || !k->seg || !k->saved || !k->skip || !k->need || !k->in_block || !k->num || !k->bnum || !k->ops || !k->calls || !k->set || !k->work || !here || !pc) goto done;
     memset(k->saved, 0xFF, (size_t)n * 4U);
 
     /* what the path writes, on any way */
@@ -432,6 +442,19 @@ const FxMemoPlan *fx_memo_plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, 
         if (q->acct != UINT8_MAX && ties > most) { most = ties; tmp.anchor = q->acct; }
     }
     if (np + n_saved > FX_MEMO_WORDS) goto done;
+    /* To compare a word takes about four instructions, and a unit ten besides. A unit has to save that, its share of the blocks it is in; one of
+     * instruction data, which changes more often, twice that. Without the ones that do not, others are worth less: again, the worst third of the way first. */
+    uint32_t least = 100U;
+    for (uint32_t round = 0U; round < 2U && !*again; round++) for (uint32_t v = 0U; v < k->n_units; v++) {
+        uint32_t saves = 0U;
+        for (uint32_t j = 0U; j < k->n_sets; j++) if (k->set[j] >> v & 1ULL) saves += k->work[j] / (uint32_t)__builtin_popcountll(k->set[j]);
+        const uint32_t part = 100U * saves / ((tmp.unit[v].acct == UINT8_MAX ? 2U : 1U) * (4U * tmp.unit[v].n_pieces + 10U));     /* per cent of what it has to */
+        if (round == 0U && part < least) least = part;
+        if (part >= (round == 0U ? 50U : least + (102U - least) / 3U)) continue;
+        if (drop->n == MAX_DROP) goto done;
+        drop->id[drop->n++] = k->unit[v]; *again = 1;
+    }
+    if (*again) goto done;
     FxMemoWrote wr[FX_TREE_PATHS * TRJITT_SIM_MAX_TX_ACCOUNTS / 4U];
     uint32_t nw = 0U;
     for (uint32_t l = 0U; l < n_leaf; l++) {
@@ -465,7 +488,18 @@ const FxMemoPlan *fx_memo_plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, 
     *r = tmp;
 done:
     for (uint32_t s = 0U; s < 256U; s++) free(k->bytes[s]);
-    free(k->foot); free(k->seg); free(k->saved); free(k->skip); free(k->need); free(k->in_block); free(k->num); free(k->bnum); free(k->ops); free(k->calls); free(k->set); free(here); free(pc);
+    free(k->foot); free(k->seg); free(k->saved); free(k->skip); free(k->need); free(k->in_block); free(k->num); free(k->bnum); free(k->ops); free(k->calls); free(k->set); free(k->work); free(here); free(pc);
     free(k);
+    return r;
+}
+
+/* The plan for tape or tree `x` of `n_leaf` paths, with its code; NULL when there is nothing to gain or no code
+ * generator. It lies in memory from `take`. */
+const FxMemoPlan *fx_memo_plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, void *(*take)(void *user, size_t n), void *user) {
+    if (!code || !x->n_ops || x->n_params || x->kind != FX_TAPE_PATH || n_leaf > FX_TREE_PATHS) return NULL;
+    Drop drop = { .n = 0U };
+    const FxMemoPlan *r;
+    int again;
+    do r = plan(code, x, n_leaf, take, user, &drop, &again); while (again);
     return r;
 }

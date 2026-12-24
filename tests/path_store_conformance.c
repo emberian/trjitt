@@ -12,7 +12,8 @@
  * every account have to be the same. When none holds, the path is recorded, and has to hold then.
  *
  *   PATHS_SEED (1)   PATHS_MUTATE (60: per cent of runs with changes)
- *   PATHS_SPIN (0; run the last state this many times more on the path, and print the time)
+ *   PATHS_SPIN (0; run the last state this many times more on the path, and print the time;
+ *                 with PATHS_USERS: the second and the third user in turn)
  *   PATHS_BREAK (0; 1: change one byte of what the paths leave, which the test has to notice)
  *   PATHS_SHARED (0; 1: the store for several processes (`trjitt_path_store_new_shared`). At the end its
  *                 code is searched for addresses that only this process has.)
@@ -209,6 +210,41 @@ static uint64_t memo_verdict(void) {
     return memo_bad;
 }
 
+/* ---- two users in turn ---- */
+typedef struct Kept2 { TrjittSimTx tx; TrjittPathAccount ac[TRJITT_SIM_MAX_TX_ACCOUNTS]; uint8_t *pre[TRJITT_SIM_MAX_TX_ACCOUNTS]; } Kept2;
+static void *dup_of(const void *p, size_t n) { void *q = malloc(n + 1U); if (n) memcpy(q, p, n); return q; }
+/* `tx` on `ac`, whose accounts were `pre` (by the account's memory) before it ran */
+static void keep2(Kept2 *k, const TrjittSimTx *tx, const TrjittPathAccount *ac, uint8_t *const *mem, uint8_t *const *pre) {
+    k->tx = *tx;
+    k->tx.static_accounts = (const uint8_t (*)[32])dup_of(tx->static_accounts, (size_t)tx->static_accounts_len * 32U);
+    TrjittSimCompiledIx *ix = (TrjittSimCompiledIx *)dup_of(tx->instructions, tx->instructions_len * sizeof(*ix));
+    for (uint32_t i = 0U; i < tx->instructions_len; i++) { ix[i].accounts = (uint8_t *)dup_of(ix[i].accounts, ix[i].accounts_len); ix[i].data = (uint8_t *)dup_of(ix[i].data, ix[i].data_len); }
+    k->tx.instructions = ix; k->tx.address_table_lookups_len = 0U;
+    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) {
+        const size_t n = 8U + (size_t)ac[a].data_len;
+        uint32_t q = 0U;
+        while (mem[q] != ac[a].mem) q++;
+        k->ac[a] = ac[a]; k->ac[a].owner = (uint8_t *)dup_of(ac[a].owner, 32U);
+        k->pre[a] = (uint8_t *)dup_of(pre[q], n); k->ac[a].mem = (uint8_t *)malloc(n + 8U);
+    }
+}
+static void in_turn(TrjittPathStore *ps, const Kept2 k[2], const TrjittSimClock *clock, uint32_t spin) {
+    static void *mem;
+    if (!mem && posix_memalign(&mem, 64U, trjitt_path_memo_footprint(64U)) != 0) return;
+    uint64_t best[2] = { UINT64_MAX, UINT64_MAX }, ok = 0ULL, n = 0ULL;
+    TrjittPathOutcome out;
+    for (uint32_t q = 0U; q < spin / 20U; q++) {
+        TrjittPathMemo *m = (q & 1U) ? trjitt_path_memo_init(mem, trjitt_path_memo_footprint(64U)) : NULL;
+        for (uint32_t w = 0U; w < 2U; w++) for (uint32_t a = 0U; a < k[w].tx.static_accounts_len; a++) memcpy(k[w].ac[a].mem, k[w].pre[a], 8U + (size_t)k[w].ac[a].data_len);
+        for (uint32_t w = 0U; w < 2U; w++) (void)trjitt_path_run_memo(ps, &k[w].tx, k[w].ac, NULL, clock, m, &out);
+        const uint64_t t0 = now_ns();
+        for (uint32_t i = 0U; i < 10U; i++) for (uint32_t w = 0U; w < 2U; w++, n++) ok += (uint64_t)trjitt_path_run_memo(ps, &k[w].tx, k[w].ac, NULL, clock, m, &out);
+        const uint64_t t = now_ns() - t0;
+        if (t < best[q & 1U]) best[q & 1U] = t;
+    }
+    printf("two users in turn, %" PRIu64 " of %" PRIu64 " on a path: %.0f ns each, %.0f with a memo\n", ok, n, (double)best[0] / 20.0, (double)best[1] / 20.0);
+}
+
 /* ---- other users ---------------------------------------------------------------------------------------- */
 
 /* An address of the transaction as the runtime derives it: seeds are literal bytes and other addresses, `of` with
@@ -403,6 +439,13 @@ static int run_users(TrjittPathStore *ps, const TrjittSimLoadedFixture *fix, con
                     if (!h) { u->bad++; printf("%s user %u: the path just recorded does not hold\n", name, w); }
                 }
             }
+        }
+        if (env_u("PATHS_SPIN", 0U) && !low && !spoof && (w == 1U || w == 2U)) {
+            static Kept2 two[2];
+            static uint32_t have;
+            if (w == 1U) have = 0U;
+            if (h) { keep2(&two[w - 1U], path_tx, rac, cp, data); have++; }
+            if (w == 2U && have == 2U) in_turn(ps, two, clock, env_u("PATHS_SPIN", 0U));
         }
         const char *what = NULL;
         if (h && (out.err.kind != res.err.kind || out.err.ix_index != res.err.ix_index || out.err.custom_code != res.err.custom_code)) what = "outcome";

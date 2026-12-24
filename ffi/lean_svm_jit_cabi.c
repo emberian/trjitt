@@ -2882,6 +2882,7 @@ struct TrjittHostProgram {
     CabiCodeObj *obj;
     lean_object *sem_prog;
     uint8_t      is_semantics;
+    struct TrjittLive *live;    /* `trjitt_host_enable_kinds`, or NULL */
 };
 
 TRJITT_CABI_API uint64_t trjitt_host_ctx_size(void) {
@@ -2929,6 +2930,7 @@ static int64_t cabi_finish_sem_prepare(lean_object *pair, TrjittHostProgram **ou
     prog->obj          = NULL;
     prog->sem_prog     = vprog;
     prog->is_semantics = 1U;
+    prog->live         = NULL;
     *out = prog;
     return 0;
 }
@@ -3567,8 +3569,9 @@ TRJITT_CABI_API int64_t trjitt_host_exec_semantics(const TrjittHostProgram *prog
     return (int64_t)ec;
 }
 
-TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {
-    if (prog == NULL || ctx == NULL) return -1;
+static int64_t live_exec(const TrjittHostProgram *prog, struct TrjittLive *live, TrjittNativeCtx *ctx);
+
+static inline int64_t cabi_exec_plain(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {
     if (prog->is_semantics) {
         return trjitt_host_exec_semantics(prog, ctx);
     }
@@ -3615,6 +3618,12 @@ TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNa
     return cabi_invoke(prog->obj, ctx);
 }
 
+TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {
+    if (prog == NULL || ctx == NULL) return -1;
+    if (__builtin_expect(prog->live != NULL, 0)) return live_exec(prog, prog->live, ctx);
+    return cabi_exec_plain(prog, ctx);
+}
+
 #include "own_stack.h"
 #include "region_mem.h"
 
@@ -3638,6 +3647,7 @@ TRJITT_CABI_API int64_t trjitt_host_exec_program(
 
 TRJITT_CABI_API void trjitt_host_free(TrjittHostProgram *prog) {
     if (prog == NULL) return;
+    trjitt_host_disable_kinds(prog);
     if (prog->is_semantics) {
         if (prog->sem_prog != NULL) {
             if (g_cabi_lean_ok) (void)cabi_ensure_lean_thread();
@@ -3855,3 +3865,6 @@ TRJITT_CABI_API int64_t trjitt_keep_run(
 
 #define TRJITT_KIND_API TRJITT_CABI_API
 #include "kind_run.h"
+#define LIVE_PLAIN(prog, ctx) cabi_exec_plain((prog), (ctx))
+#define LIVE_OF(prog) ((prog)->live)
+#include "kind_live.h"

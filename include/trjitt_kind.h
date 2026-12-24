@@ -44,6 +44,68 @@ int trjitt_kind_exec(const TrjittKind *kind, TrjittNativeCtx *ctx);
 void trjitt_kind_stats(const TrjittKind *kind, uint64_t out[6]);
 void trjitt_kind_free(TrjittKind *kind);
 
+/* ---- kinds that a program makes for itself ----
+ *
+ * After `trjitt_host_enable_kinds`, `trjitt_host_exec` looks at the first eight bytes of the instruction and its length. The first runs of each such key are
+ * copied before they run; a thread of the library makes a kind of them; then the kind is timed against the program's own image on 64 calls each, misses
+ * included, and used only if it is at least 3% faster. If more than a quarter of the calls miss later, it is timed again. A few runs that missed make a better kind.
+ * What a call returns does not depend on any of this, but for `halt_pc`, which a hit leaves unspecified.
+ *
+ * Only `trjitt_host_exec` does it. `trjitt_host_exec_program`, `trjitt_host_exec_tracked` and calls through `trjitt_host_fn_ptr` run the image as ever.
+ * A context that does not start as the runtime starts a program (registers, a stack of 262144 bytes, no native memory leaf) runs the image too. */
+typedef struct TrjittKindSysvar { uint8_t key[32]; const uint8_t *data; uint64_t len; } TrjittKindSysvar;
+
+typedef struct TrjittKindsConfig {
+    const uint8_t *elf;                 /* the file that the program is from; copied, as are the sysvars */
+    uint64_t elf_len;
+    const TrjittKindSysvar *sysvars;    /* values that learning runs may find; old ones do, they are only for learning */
+    uint64_t n_sysvars;
+    /* The host promises that stack and heap are all zero at every `trjitt_host_exec` of this program. Without it no kind is right, and nothing is enabled.
+     * After any run all of both counts as written. */
+    int zeroed_stack_and_heap;
+    /* What a system call left with the host (logs, return data, whatever is not in the guest's memory) stays when a kind misses, and then the program runs from
+     * its start and does it again. `mark` is called before a kind runs and `rollback` with its result after a miss. Without `rollback` a key is given up as
+     * soon as one of its learning runs makes such a call: anything but the memory calls, the sysvars, sha256, program addresses, the stack height and
+     * get_return_data. */
+    void *(*mark)(TrjittNativeCtx *ctx);
+    void (*rollback)(TrjittNativeCtx *ctx, void *mark);
+    /* 0 takes the default. */
+    uint32_t max_kinds;                 /* keys; further ones run the image. 32, at most 1024 */
+    uint32_t learn_runs;                /* 3, at most 8 */
+    uint32_t max_relearn;               /* 3, at most 7; UINT32_MAX: never */
+    uint64_t max_run_bytes;             /* of one copied run: 256 KiB. A key with a longer one is given up */
+} TrjittKindsConfig;
+
+/* 0; -1: an argument or the promise is missing, or it is enabled already; -10: no memory. No call of the program may be running, here and in `_disable_`. */
+int  trjitt_host_enable_kinds(TrjittHostProgram *prog, const TrjittKindsConfig *cfg);
+/* `trjitt_host_free` does it too. It does not wait for a kind that is being made. */
+void trjitt_host_disable_kinds(TrjittHostProgram *prog);
+/* Until nothing is being made for this program. */
+void trjitt_host_kinds_wait(const TrjittHostProgram *prog);
+
+enum { TRJITT_KINDS_LEARNS = 0, TRJITT_KINDS_BUILDS = 1, TRJITT_KINDS_TRIAL = 2, TRJITT_KINDS_ON = 3, TRJITT_KINDS_OFF = 4 };
+/* why a key is off */
+enum {
+    TRJITT_KINDS_SLOWER = 1,            /* not faster than the image */
+    TRJITT_KINDS_EFFECTS = 2,           /* system calls that cannot be taken back */
+    TRJITT_KINDS_LARGE = 3,             /* a run is longer than `max_run_bytes` */
+    TRJITT_KINDS_FEW = 4,               /* too few runs end well */
+    TRJITT_KINDS_REFUSED = 5            /* no kind could be made; `why` */
+};
+typedef struct TrjittKindStats {
+    uint64_t key;                       /* a hash */
+    uint32_t state, reason;
+    uint32_t program_ns, kind_ns;       /* the last trial, for one call; misses count for the kind with the run behind them */
+    uint32_t builds, build_ms;
+    char why[96];
+} TrjittKindStats;
+typedef struct TrjittKindsStats {
+    uint32_t keys, on, off, undecided;
+    uint64_t kind_runs, misses, program_runs;   /* the first and the last are counted in steps of 16 */
+} TrjittKindsStats;
+/* Returns the number of keys and fills in at most `n_each`. */
+uint32_t trjitt_host_kinds_stats(const TrjittHostProgram *prog, TrjittKindsStats *sum, TrjittKindStats *each, uint32_t n_each);
+
 #ifdef __cplusplus
 }
 #endif

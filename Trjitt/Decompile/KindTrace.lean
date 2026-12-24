@@ -297,13 +297,14 @@ def Seen.read (s : Seen) (f : Nat × ByteArray) : List (Nat × ByteArray) := Id.
 def trace (P : VerifiedProgram) (sys : SyscallHandler) (n : Nat) (st : VmState) (s : Seen) (calls : List Callee := []) : Seen × StepOutcome :=
   follow P sys n st (s.start st.mem) calls
 
-/-- How the runtime starts a program: `input` at `0x400000000`, `r2`, the units, and further regions. -/
+/-- How the runtime starts a program: `input` at `0x400000000`, `r2`, the units, and further regions; then what called programs did in the run, and the sysvars as it saw them. -/
 structure Launch where
   input : ByteArray
   r2 : UInt64
   units : UInt64
   exts : Array MemRegion := #[]
   calls : List Callee := []
+  sysvars : SysvarTable := []
   deriving Inhabited
 
 def Launch.state (l : Launch) (P : VerifiedProgram) (L : Lims) (ro : ByteArray) (roAt : UInt64) : VmState :=

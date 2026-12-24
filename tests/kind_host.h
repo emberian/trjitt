@@ -10,7 +10,7 @@
  * With `with_regions` the data of every account is a region of its own (`direct_mapping`): read-only where the program may not write it, and every second one that it
  * may write is still to be copied. A called program that gives an account's data another length gives the region another length.
  *
- * The system calls here have no clock: a program that reads it sees zeros, in all images. */
+ * The clock that programs read is `clock_now`: zeros, unless the test sets it before the first run. */
 #ifndef TRJITT_KIND_HOST_H
 #define TRJITT_KIND_HOST_H
 #include "lean_svm_jit.h"
@@ -29,6 +29,7 @@ typedef struct { uint8_t pid[32], rent[24], tag[8]; uint8_t *in; uint64_t n, r2,
 static const char *elf_dir;
 static int with_calls, with_regions;
 static const uint8_t RENT_ID[32] = {6,167,213,23,25,44,92,81,33,140,201,76,61,74,241,127,88,218,238,8,155,161,253,68,227,219,217,138};
+static uint8_t clock_now[40];
 static const uint8_t CLOCK_ID[32] = {6,167,213,23,24,199,116,201,40,86,99,152,105,29,94,182,139,94,184,163,155,75,109,92,115,85,91,33};
 
 static uint8_t *slurp(const char *p, uint64_t *n) {
@@ -414,9 +415,9 @@ static int64_t answer(TrjittNativeCtx *c) {
     case 0x7317b434U: { PAY(100U); x = at(c, a, 16U * b, 0); if (!x) DIE; uint64_t s = 0; for (uint64_t i = 0; i < b; i++) s += rd(x + 16U * i + 8U); PAY(100U * b + s); break; }
     case 0x85532d94U: PAY(100U); r = 1U + (uint64_t)vm.level; break;               /* stack height */
     case 0xbf7188f6U: PAY(124U); x = at(c, a, 24U, 1); if (!x) DIE; memset(x, 0, 24U); memcpy(x, rent, 17U); break;
-    case 0xd56b5fe9U: PAY(140U); x = at(c, a, 40U, 1); if (!x) DIE; memset(x, 0, 40U); break;
+    case 0xd56b5fe9U: PAY(140U); x = at(c, a, 40U, 1); if (!x) DIE; memcpy(x, clock_now, 40U); break;
     case 0x13c1b505U: { const uint64_t len = c->regs[4]; PAY(100U + MEM(len)); x = at(c, b, len, 1); y = at(c, a, 32U, 0); if (!x || !y || n + len < n) DIE;     /* any sysvar: rent and clock */
-        static const uint8_t zero[40]; const int is_rent = !memcmp(y, RENT_ID, 32U); const uint8_t *v = is_rent ? rent : zero; const uint64_t have = is_rent ? 17U : 40U;
+        const int is_rent = !memcmp(y, RENT_ID, 32U); const uint8_t *v = is_rent ? rent : clock_now; const uint64_t have = is_rent ? 17U : 40U;
         if (!is_rent && memcmp(y, CLOCK_ID, 32U)) r = 2U; else if (have < n + len) r = 1U; else memcpy(x, v + n, len); break; }
     case 0xa226d3ebU: PAY(b / 250U + 100U); if (b > 1024U) DIE; if (b) { x = at(c, a, b, 0); if (!x) DIE; memcpy(vm.ret, x, b); } vm.ret_n = b; memcpy(vm.ret_pid, vm.lv[vm.level].pid, 32U); break;
     case 0x5d2245e4U: { PAY(100U); const uint64_t k = b < vm.ret_n ? b : vm.ret_n; r = vm.ret_n; if (!k) break; PAY((k + 32U) / 250U); x = at(c, a, k, 1); y = at(c, n, 32U, 1); if (!x || !y) DIE; memcpy(x, vm.ret, k); memcpy(y, vm.ret_pid, 32U); break; }

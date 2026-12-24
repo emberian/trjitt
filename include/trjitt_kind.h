@@ -27,7 +27,8 @@ typedef struct TrjittKind TrjittKind;
  *   if the first word is 2, for every run then the number of calls into other programs, and for each what it returned, the units that were left, the number of
  *   ranges it changed, and for each of them its address, its length and its bytes.
  *   if the first word is 3, then as in 2, but behind every call into another program also the id of the program (32 bytes) that the return data is from
- *   when the call returns, the length of that data and its bytes; and behind all runs the number of facts, for each its address, its length and its bytes; and the number of
+ *   when the call returns, the length of that data and its bytes; behind the calls of a run the number of sysvars that it saw with other bytes than
+ *   those above, each as above (the clock: a program that finds an account written after "now" goes a way that no run goes); and behind all runs the number of facts, for each its address, its length and its bytes; and the number of
  *   ranges that calls into other programs may change, for each its address and its length.
  * A fact is a piece of memory that the runs of the kind start with, in one region: bytes of an account that nobody changes for a while. What the program works out from
  * it is worked out now. `trjitt_kind_exec` compares the facts before a run (TRJITT_KIND_FACTS_HOLD). The program's read-only data is a fact without being named. The ranges
@@ -83,7 +84,7 @@ typedef struct TrjittKindSysvar { uint8_t key[32]; const uint8_t *data; uint64_t
 typedef struct TrjittKindsConfig {
     const uint8_t *elf;                 /* the file that the program is from; copied, as are the sysvars */
     uint64_t elf_len;
-    const TrjittKindSysvar *sysvars;    /* values that learning runs may find; old ones do, they are only for learning */
+    const TrjittKindSysvar *sysvars;    /* what learning runs find of a sysvar that nobody saw them read; what they read is recorded */
     uint64_t n_sysvars;
     /* The host promises that stack and heap are all zero at every `trjitt_host_exec` of this program. Without it no kind is right, and nothing is enabled.
      * After any run all of both counts as written. */

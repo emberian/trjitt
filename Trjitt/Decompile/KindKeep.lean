@@ -57,8 +57,9 @@ structure Kept (P : Loaded) (W : Changes) where
 def KindJob.known (J : KindJob) (P : Loaded) (seen : Seen) : Lims := { J.lims with facts := (P.roAt.toNat, P.ro) :: J.lims.facts.flatMap seen.read }
 
 def keepKind (P : Loaded) (J : KindJob) : Except String (Kept P J.changes) :=
-  let sys := solanaBuiltinSyscallHandler { vm := P.prog.cfg, sysvars := J.sysvars }
   let (seen, good) := J.runs.foldl (init := (Seen.new P.prog, 0)) fun (s, good) l =>
+    -- a run goes on with the clock that it saw: with an older one, what was written since lies in its future
+    let sys := solanaBuiltinSyscallHandler { vm := P.prog.cfg, sysvars := l.sysvars ++ J.sysvars }
     let (s', out) := trace P.prog sys l.units.toNat (l.state P.prog J.lims P.ro P.roAt) s l.calls
     match out with
     | .halt .ok _ => (s', good + 1)
@@ -94,7 +95,7 @@ def rdBytes (n : Nat) : RdM ByteArray := do
 /-- 1; the sizes of the stack and the heap; how many sysvars and how many runs. A sysvar: its key, its length, its bytes. A run: `r2`, the units, how
 many further regions; the length of the input, its bytes; for a region its address, its length, whether it may be written, its bytes. In version 2 then the number of calls into other programs, and
 for each what it returned, the units that were left, the number of changed ranges, and for each of them its address, its length and its bytes; in version 3 then the program that its return data
-is from, the length of that data and its bytes. In version 3 behind all runs also the
+is from, the length of that data and its bytes. In version 3 a run ends with the number of sysvars that it saw with other bytes than those above, each written as there. In version 3 behind all runs also the
 number of facts, for each its address, its length and its bytes; and the number of ranges that calls into other programs may change, for each its address and its length. -/
 def rdJob : RdM KindJob := do
   let version ← rdWord
@@ -135,7 +136,13 @@ def rdJob : RdM KindJob := do
         let program ← if version = 3 then rdBytes 32 else pure .empty
         let data ← if version = 3 then rdBytes (← rdWord).toNat else pure .empty
         calls := { r0, units := left, patches := patches.reverse, data, program : Callee } :: calls
-    runs := runs.push { input, r2, units, exts, calls := calls.reverse : Launch }
+    let mut saw := []
+    if version = 3 then
+      for _ in List.range (← rdWord).toNat do
+        let key ← rdBytes 32
+        let n := (← rdWord).toNat
+        saw := (key, ← rdBytes n) :: saw
+    runs := runs.push { input, r2, units, exts, calls := calls.reverse, sysvars := saw : Launch }
   let mut facts := []
   let mut changes := everywhere
   if version = 3 then

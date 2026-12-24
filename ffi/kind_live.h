@@ -47,8 +47,14 @@ typedef struct LiveJob { struct LiveJob *next; TrjittLive *live; LiveKey *key; }
 static struct { pthread_mutex_t lock; pthread_cond_t work, idle; LiveJob *first, *last; int workers, waiting; } g_live = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0, 0 };
 
-/* What called programs did in a learning run, as `rdJob` wants it. */
-typedef struct { uint8_t *bytes; uint64_t n, room; uint64_t calls; int lost; } LiveCalls;
+/* What called programs did in a learning run, as `rdJob` wants it. `open`: the last call still lacks what it returned as data. The library cannot ask the host for that, but
+ * it matters only if the program does, and then the answer passes by here (`live_returned`). */
+enum { LIVE_RETURN_MOST = 1024, LIVE_SYSVARS = 4, LIVE_SYSVAR_MOST = 1024 };
+#define SYS_GET_RETURN_DATA 0x5d2245e4U
+#define SYS_GET_CLOCK 0xd56b5fe9U
+#define SYS_GET_SYSVAR 0x13c1b505U
+typedef struct { uint8_t *bytes; uint64_t n, room; uint64_t calls; int lost, open; uint64_t returned; uint8_t id[32], data[LIVE_RETURN_MOST];
+    struct { uint8_t id[32], bytes[LIVE_SYSVAR_MOST]; uint64_t len; } saw[LIVE_SYSVARS]; uint32_t n_saw; } LiveCalls;     /* `saw`: sysvars, from their start on, as the run read them */
 static _Thread_local struct { trjitt_host_syscall_cb_t host; uint32_t effects; uint32_t tick; LiveCalls *calls; } t_live;
 
 static uint64_t live_now(void) {
@@ -154,6 +160,53 @@ static int live_calls_range(LiveCalls *q, uint64_t at, const uint8_t *was, const
     }
     return 1;
 }
+static void live_calls_close(LiveCalls *q) {
+    if (!q->open) return;
+    q->open = 0;
+    const uint64_t pad = (q->returned + 7ULL) & ~7ULL;
+    uint8_t *p = live_calls_room(q, 40ULL + pad);
+    if (!p) return;
+    memcpy(p, q->id, 32U); memcpy(p + 32, &q->returned, 8U); memset(p + 40, 0, (size_t)pad); memcpy(p + 40, q->data, (size_t)q->returned);
+}
+static const uint8_t *live_at(const TrjittNativeCtx *c, uint64_t a, uint64_t n) {
+    const uint64_t o = a & 0xFFFFFFFFULL;
+    uint64_t r = 0ULL;
+    if (a >> 32 == 2ULL) return o <= c->stack_len && n <= c->stack_len - o ? c->stack_ptr + o : NULL;
+    if (a >> 32 == 3ULL) return o <= c->heap_len && n <= c->heap_len - o ? c->heap_ptr + o : NULL;
+    if (a >= TRJITT_KIND_INPUT_AT) return kind_find(c, a, n, &r);
+    return c->rodata_ptr && a >= c->rodata_vaddr && a - c->rodata_vaddr <= c->rodata_len && n <= c->rodata_len - (a - c->rodata_vaddr) ? c->rodata_ptr + (a - c->rodata_vaddr) : NULL;
+}
+/* The program has asked for the return data: `buffer`, `room`, `id` as it gave them, the length in `r0`. A first question with no room is only for the length. */
+static void live_returned(LiveCalls *q, const TrjittNativeCtx *c, uint64_t buffer, uint64_t room, uint64_t id) {
+    const uint64_t n = c->regs[0];
+    if (!q->open || c->exit_code != TRJITT_HOST_EXIT_OK || n == 0ULL) return;
+    if (n > LIVE_RETURN_MOST) { q->lost = 1; return; }
+    if (room < n) return;
+    const uint8_t *b = live_at(c, buffer, n), *p = live_at(c, id, 32ULL);
+    if (!b || !p) { q->lost = 1; return; }
+    memcpy(q->data, b, (size_t)n); memcpy(q->id, p, 32U); q->returned = n;
+}
+/* The run has read `n` bytes at `off` of a sysvar, and they are at `to`. The clock is another one in every block, and what a program does with an account depends on whether
+ * it was written before "now": with a clock older than the run a kind learns ways that no run goes. */
+static void live_saw(LiveCalls *q, const TrjittNativeCtx *c, const uint8_t id[32], uint64_t to, uint64_t off, uint64_t n) {
+    uint32_t i = 0U;
+    while (i < q->n_saw && memcmp(q->saw[i].id, id, 32U)) i++;
+    const uint8_t *b = live_at(c, to, n);
+    if (!b || i == LIVE_SYSVARS || off > LIVE_SYSVAR_MOST || n > LIVE_SYSVAR_MOST - off || off > (i < q->n_saw ? q->saw[i].len : 0ULL)) return;
+    if (i == q->n_saw) { memcpy(q->saw[i].id, id, 32U); q->saw[i].len = 0ULL; q->n_saw++; }
+    memcpy(q->saw[i].bytes + off, b, (size_t)n);
+    if (off + n > q->saw[i].len) q->saw[i].len = off + n;
+}
+static void live_saw_close(LiveCalls *q) {
+    uint8_t *p = live_calls_room(q, 8ULL);
+    const uint64_t n = q->n_saw;
+    if (p) memcpy(p, &n, 8U);
+    for (uint32_t i = 0; i < q->n_saw && !q->lost; i++) {
+        const uint64_t len = q->saw[i].len, pad = (len + 7ULL) & ~7ULL;
+        if (!(p = live_calls_room(q, 40ULL + pad))) return;
+        memcpy(p, q->saw[i].id, 32U); memcpy(p + 32, &len, 8U); memset(p + 40, 0, (size_t)pad); memcpy(p + 40, q->saw[i].bytes, (size_t)len);
+    }
+}
 /* The input and the regions before a call into another program, so that what it changed can be told: as a kind keeps them, but in a store of its own. */
 typedef struct { KindStore s; KindWalk walk; KindBefore b; uint64_t lens[TRJITT_KIND_ACCOUNTS_MAX]; } LiveBefore;
 static void live_before_free(LiveBefore *b) { if (b) { free(b->s.bytes); free(b); } }
@@ -184,6 +237,7 @@ static void live_calls_add(LiveCalls *q, const TrjittNativeCtx *c, const LiveBef
     if (!ok) return;
     memcpy(q->bytes + at_ + 16U, &ranges, 8U);
     q->calls++;
+    q->open = 1; q->returned = 0ULL; memset(q->id, 0, sizeof(q->id));
 }
 static int64_t live_watch(TrjittNativeCtx *c) {
     const trjitt_host_syscall_cb_t host = t_live.host;
@@ -191,8 +245,17 @@ static int64_t live_watch(TrjittNativeCtx *c) {
     const uint32_t before = t_live.effects | !(effect & KIND_QUIET);
     LiveCalls *q = t_live.calls;
     LiveBefore *b = NULL;
-    if (q && (effect & KIND_INVOKES) && !(b = live_before(c))) q->lost = 1;
+    static const uint8_t clock_id[32] = { 6,167,213,23,24,199,116,201,40,86,99,152,105,29,94,182,139,94,184,163,155,75,109,92,115,85,91,33 };
+    const uint32_t asks = q && c->fault_kind == TRJITT_FAULT_NONE ? c->syscall_id : 0U;
+    const uint64_t a1 = c->regs[1], a2 = c->regs[2], a3 = c->regs[3], a4 = c->regs[4];
+    if (q && (effect & KIND_INVOKES)) { live_calls_close(q); if (!(b = live_before(c))) q->lost = 1; }
     const int64_t r = host(c);
+    if (asks == SYS_GET_RETURN_DATA) live_returned(q, c, a1, a2, a3);
+    else if (asks == SYS_GET_CLOCK && c->exit_code == TRJITT_HOST_EXIT_OK && c->regs[0] == 0ULL) live_saw(q, c, clock_id, a1, 0ULL, 40ULL);
+    else if (asks == SYS_GET_SYSVAR && c->exit_code == TRJITT_HOST_EXIT_OK && c->regs[0] == 0ULL) {
+        const uint8_t *id = live_at(c, a1, 32ULL);
+        if (id) live_saw(q, c, id, a2, a3, a4);
+    }
     if (b) { live_calls_add(q, c, b); live_before_free(b); }
     t_live.host = host;                 /* the call may have run another program */
     t_live.effects = before;
@@ -277,6 +340,8 @@ static int64_t live_learn(const TrjittHostProgram *prog, TrjittLive *v, LiveKey 
     const uint32_t effects = t_live.effects;
     if (c->syscall_trampoline == live_watch) c->syscall_trampoline = host;
     t_live.host = outer; t_live.effects = outer_effects; t_live.calls = outer_calls;
+    live_calls_close(&calls);
+    live_saw_close(&calls);
     if (!calls.lost) {
         uint8_t *b = realloc(r.bytes, (size_t)(r.n_bytes + 8ULL + calls.n));
         if (b) { memcpy(b + r.n_bytes, &calls.calls, 8U); if (calls.n) memcpy(b + r.n_bytes + 8U, calls.bytes, (size_t)calls.n); r.bytes = b; r.n_bytes += 8ULL + calls.n; } else calls.lost = 1;
@@ -311,18 +376,21 @@ static void live_trial_begin(LiveKey *k) {
 }
 
 static void live_build(TrjittLive *v, LiveKey *k) {
-    uint64_t bytes = 40ULL + v->sysvar_bytes;
+    /* no facts, and a call into another program may change the input and all behind it */
+    const uint64_t tail[4] = { 0ULL, 1ULL, TRJITT_KIND_INPUT_AT, 0ULL - TRJITT_KIND_INPUT_AT };
+    uint64_t bytes = 40ULL + v->sysvar_bytes + sizeof(tail);
     for (uint32_t i = 0; i < k->n_runs; i++) bytes += k->runs[i].n_bytes;
     uint8_t *job = malloc((size_t)bytes), *p = job;
     TrjittKind *kind = NULL;
     char why[96] = "no memory";
     const uint64_t t0 = live_now();
     if (job) {
-        const uint64_t head[5] = { 2ULL, TRJITT_KIND_STACK_LEN, k->runs[0].heap_len, v->n_sysvars, k->n_runs };
+        const uint64_t head[5] = { 3ULL, TRJITT_KIND_STACK_LEN, k->runs[0].heap_len, v->n_sysvars, k->n_runs };
         memcpy(p, head, sizeof(head)); p += sizeof(head);
         if (v->sysvar_bytes) memcpy(p, v->sysvars, (size_t)v->sysvar_bytes);
         p += v->sysvar_bytes;
         for (uint32_t i = 0; i < k->n_runs; i++) { memcpy(p, k->runs[i].bytes, (size_t)k->runs[i].n_bytes); p += k->runs[i].n_bytes; }
+        memcpy(p, tail, sizeof(tail));
         if (trjitt_kind_build(v->elf, v->elf_len, (const uint64_t *)(const void *)job, bytes / 8ULL, &kind, why, sizeof(why)) != 0) kind = NULL;
         free(job);
     }

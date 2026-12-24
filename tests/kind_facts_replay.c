@@ -216,6 +216,7 @@ static void envelope(const LoadedProgram *lp, const TrjittHostProgram *prog, con
             for (uint64_t i2 = 0; i2 < v->n_edits; i2++) { const uint64_t a = take(&q); const uint8_t *b = blob(&q, &n); if (a < 0x400000000ULL) continue; put(&runs, a); put(&runs, n); put_bytes(&runs, b, n); runs.w[count]++; }
             put_return_data(&runs, k, e);
         }
+        put(&runs, 0U);         /* the sysvars are those of the file */
     }
     const char *name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
     if (!facts_from) { printf("%s: no call ended well\n", name); goto out; }

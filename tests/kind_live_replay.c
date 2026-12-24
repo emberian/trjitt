@@ -74,6 +74,8 @@ static double nothing(TrjittHostProgram *h, uint8_t *in, uint64_t n) {
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "kind_live_replay ELF_DIR RUN_FILE...\n"); return 2; }
+    /* The programs see a clock that the library is not told of (`config` says zeros): what it learns with has to be what the runs saw. */
+    { const uint64_t now_[5] = { 484198500ULL, 1797700000ULL, 1120ULL, 1121ULL, 1797855000ULL }; memcpy(clock_now, now_, sizeof(now_)); }
     elf_dir = argv[1]; with_calls = getenv("KIND_CALLS") != NULL; with_regions = getenv("KIND_REGIONS") != NULL;
     Run *R = calloc((size_t)argc, sizeof(Run)); int nr = 0; long wrong = 0, total = 0;
     for (int i = 2; i < argc; i++) if (load(&R[nr], argv[i])) nr++;

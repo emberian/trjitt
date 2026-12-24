@@ -507,7 +507,7 @@ theorem windowIn_atx {at' w : Nat} {lo n v : UInt64} (h : windowIn at' w (some (
   omega
 
 /-- **What a host compares**: the accounts `M` that the path ran on, the values `T` of that run, and the accounts `N` as they are now. -/
-structure Agrees (F : Foot) (T : Array UInt64) (M N : Mem) : Prop where
+structure Agrees (F : Footprint) (T : Array UInt64) (M N : Mem) : Prop where
   reads : ∀ r ∈ F.reads, ∀ i, i < r.2.bytes.toNat → N (r.1 + i) = M (r.1 + i)
   whole : ∀ u ∈ F.whole, ∀ i, i < 2 ^ 24 → N (u * 2 ^ 24 + i) = M (u * 2 ^ 24 + i)
   /-- Of a word that moves there is as much more or less as every need leaves room for. -/
@@ -515,7 +515,7 @@ structure Agrees (F : Foot) (T : Array UInt64) (M N : Mem) : Prop where
 
 /-- **A result that still stands.** The tape ran on `M`, to the state `fin`. If `N` agrees with `M` in what the tape reads, the tape runs on `N` as well, in the same compute
 units, and leaves `N` with the same stores, where a value that moves with a word has as much more or less as there is in the word. -/
-theorem take_sound {Ps : Array Prog} {t : FissionTape} {F : Foot} {M N : Mem} {fin : TSt} (hF : footprint t = some F)
+theorem take_sound {Ps : Array Prog} {t : FissionTape} {F : Footprint} {M N : Mem} {fin : TSt} (hF : footprint t = some F)
     (hr : trun Ps t M t.ops.toList { vals := t.consts } = some fin) (hA : Agrees F fin.vals M N) :
     evalTape Ps t N = some (applyStores N (adjust M N F.marks fin.stores), fin.units) := by
   unfold footprint at hF
@@ -551,7 +551,7 @@ theorem take_sound {Ps : Array Prog} {t : FissionTape} {F : Foot} {M N : Mem} {f
 /-- **What the programs do on the accounts as they are now.** The words are accepted by the checker, and their tape ran on `M`, to `fin`. If `N` agrees with `M` in what it reads, then the
 programs, on the reference machine with all of their calls to each other, do on `N` what `take_sound` says, within the limit of compute units that `N` has. -/
 theorem certified_take {Ps : Array Prog} {w : ByteArray} (h : certifyWords Ps w = 1) :
-    ∃ c, parse w = .ok c ∧ ∀ (F : Foot), footprint c.tape = some F → ∀ (base : Handlers) (M N : Mem) (fin : TSt),
+    ∃ c, parse w = .ok c ∧ ∀ (F : Footprint), footprint c.tape = some F → ∀ (base : Handlers) (M N : Mem) (fin : TSt),
       trun Ps c.tape M c.tape.ops.toList { vals := c.tape.consts } = some fin → Agrees F fin.vals M N →
         (∀ P ∈ Ps, ∀ n, BaseOk c.shape N P (base P n)) → Distinct c.shape N →
           ∀ L fuel, (readM N limitAt .b8).toNat = L → L < 2 ^ 40 → L ≤ fuel →

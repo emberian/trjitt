@@ -156,7 +156,7 @@ def movers (t : FissionTape) : Nat → Std.HashSet Nat → Std.HashSet Nat
     | l => movers t n (l.foldl (·.erase ·) ws)
 
 /-- What a tape reads. -/
-structure Foot where
+structure Footprint where
   /-- Loads at fixed places, but not those of words that move. -/
   reads : List (Nat × MemWidth)
   /-- Accounts that are read through a window. -/
@@ -175,7 +175,7 @@ def windowsIn (t : FissionTape) : Bool :=
     | _ => true
 
 /-- **What the tape reads**; `none` if a window may leave its account. -/
-def footprint (t : FissionTape) : Option Foot :=
+def footprint (t : FissionTape) : Option Footprint :=
   -- of an account: its lamports or its data, and not both
   let ws := movers t 16 (t.ops.foldl (fun s o => match o with | .load .b8 a => if a / 2 ^ 24 < 126 ∧ (a % 2 ^ 24 = 0 ∨ 8 ≤ a % 2 ^ 24) then s.insert a else s | _ => s) {})
   let h := tiePass t ws

@@ -352,8 +352,9 @@ typedef struct {
     const TrjittExtRegion *regions;     /* the host's, while the code sees others */
     uint64_t n_regions, stack_wlen, heap_wlen, input_wlen;
 } TrjittKindRun;
-/* Read at every system call of the code: one word that the thread reaches without a call into the loader (as the allocator of the Lean runtime keeps its own). */
-static _Thread_local TrjittKindRun *trjitt_kind_now __attribute__((tls_model("initial-exec")));
+/* Read at every system call of the code. Not `initial-exec`, which saves a call into the loader: one such variable takes all of the library's thread-local memory from the
+ * few hundred bytes that glibc has to spare for libraries that come late, and `dlopen` of the library fails. */
+static _Thread_local TrjittKindRun *trjitt_kind_now;
 
 /* The context as the code sees it: checked stores to the stack and the heap end at `reach`, and what is lent calls back. `same`: the host has not touched
  * its table since the last time. 0: it is another one now. */

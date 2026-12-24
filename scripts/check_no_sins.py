@@ -12,6 +12,8 @@ Fails non-zero if any Lean / C file reintroduces:
 3. Internal infra / hostname / path leaks, and merge conflict markers, across tracked repository files.
 4. A Lean module under `Trjitt/` that neither the library, an executable nor a test imports. No build compiles it, so it can
    be wrong without anybody noticing.
+5. Thread-local memory of the model `initial-exec` or `local-exec` in the C of the library: a host that opens it with `dlopen` (every adapter) then
+   gets "cannot allocate memory in static TLS block".
 """
 import argparse
 import pathlib
@@ -38,6 +40,10 @@ REARCH_SINS = [
     (re.compile(r"HashMap\s+String\b"), "string-keyed `HashMap String` assembler in `Ir/` or `Backend/`"),
     (re.compile(r"\b(?:webMapValidBool|ValidBool|isReachClosed|checkEnvelopeSound)\b"), "hidden runtime translation validator"),
 ]
+
+# The attribute, a flag of the compiler, or a pragma; the C that the library is linked from.
+STATIC_TLS = re.compile(r"tls_model\s*\(\s*\"(?:initial|local)-exec\"|-ftls-model=(?:initial|local)-exec")
+LIBRARY_C = ("ffi/", "sim/", "include/", "lakefile.lean")
 
 CONFLICT_MARKER = re.compile(r"^(?:<<<<<<<|>>>>>>>) ", re.M)
 
@@ -154,6 +160,9 @@ def main() -> int:
         raw = p.read_text(errors="replace")
         for m in CONFLICT_MARKER.finditer(raw):
             errors.append(f"{rel_s}:{raw.count(chr(10), 0, m.start()) + 1}: merge conflict marker")
+        if rel_s.startswith(LIBRARY_C):
+            for m in STATIC_TLS.finditer(raw):
+                errors.append(f"{rel_s}:{raw.count(chr(10), 0, m.start()) + 1}: static thread-local memory `{m.group(0)}`: `dlopen` of the library fails")
         for rx in LEAK_PATTERNS:
             for m in rx.finditer(raw):
                 line_no = raw.count("\n", 0, m.start()) + 1

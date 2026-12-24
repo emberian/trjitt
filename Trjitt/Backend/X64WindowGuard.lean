@@ -5,8 +5,7 @@ import Trjitt.Backend.X64PubkeySlice
 # A guarded slice inside a block
 
 `ride_guarded`: in front of a guarded slice the host checks the windows, or takes their pointers back from vector registers. If they are
-good it runs the slice on their host pointers. If the inline check of the first window fails, the resolver is asked; if a check fails for
-good, the shared stepper or an unguarded copy replays the slice and the repair behind it makes the certificates good again. Either way the host is behind the slice with the guest behind the slice's operations, or the guest halts in the slice and
+good it runs the slice on their host pointers. If a check fails, the shared stepper or an unguarded copy replays the slice and the repair behind it makes the certificates good again. Either way the host is behind the slice with the guest behind the slice's operations, or the guest halts in the slice and
 the host reports it. `rides`: every window item of a covered program.
 -/
 
@@ -66,7 +65,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
   have A := after_of_rest hr (hw0.trans wT) ht
   have P := placed_block hF X.starts hi'
   have GS := P.good_at hw0 (wT.trans A.walk)
-  have GP := guard_place hF X.starts hi' sp0 sp1 hw0 GS A
+  have GP := guard_place hF X.starts hi' hw0 GS A
   have I := X.image
   have eimg := image_eq ir plan
   have eO : offAt ir plan (guardOut ir plan i s sl g0 g1) = offAt ir plan (edgePart ir plan i s sl g0 g1) := by
@@ -74,26 +73,25 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
   rw [eO]
   -- the replay
   obtain ⟨l1, l2, hl⟩ := List.append_of_mem (Array.mem_toList_iff.mpr GP.queued)
-  have estop : (replayOf ir plan i s sl g0 g1).endPc.toNat = guardStop ir plan i g1 sl :=
+  have estop : (replayOf ir plan i s sl g1).endPc.toNat = guardStop ir plan i g1 sl :=
     toUInt32_toNat_of_lt (by have := X.cov.wf.numSlots_lt; omega)
-  have hlin : linearDeoptEnd ir (replayOf ir plan i s sl g0 g1).startPc.toNat (replayOf ir plan i s sl g0 g1).endPc.toNat =
-      (replayOf ir plan i s sl g0 g1).endPc.toNat := by
+  have hlin : linearDeoptEnd ir (replayOf ir plan i s sl g1).startPc.toNat (replayOf ir plan i s sl g1).endPc.toNat =
+      (replayOf ir plan i s sl g1).endPc.toNat := by
     show linearDeoptEnd ir sl.startPc.toNat _ = _; rw [estop]; exact h.linear
   have hpos : 0 < blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl) := by
     rw [blockCuSum_of_lt ir h.lt]; have := maxCu_pos (ir.getSlot sl.startPc.toNat); omega
   -- either replay, from the label
   have again : ∀ {z : State}, (∀ t1, Within ir sys (guardStop ir plan i g1 sl) st t1 → (hintAt ir plan sl.startPc.toNat).repair ≠ [] → FramePos ir.cfg.stackFrameSize t1) →
       LiveIn arch a ir plan vmE (finalAt ir plan s.allocTarget.2.toNat) st (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat) z →
-      X64Arch.OReach arch H z (SliceEnd arch a ir plan sys vmE (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) (replayOf ir plan i s sl g0 g1) st) :=
+      X64Arch.OReach arch H z (SliceEnd arch a ir plan sys vmE (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) (replayOf ir plan i s sl g1) st) :=
       fun {z} hfr hL => by
-    have hsl : ∀ f ∈ (hintOf ir plan (replayOf ir plan i s sl g0 g1)).repair, f.xmm.toNat < 16 ∧ FrameGuest.frameFits ir.cfg.stackFrameSize .b8 f.off = true :=
+    have hsl : ∀ f ∈ (hintOf ir plan (replayOf ir plan i s sl g1)).repair, f.xmm.toNat < 16 ∧ FrameGuest.frameFits ir.cfg.stackFrameSize .b8 f.off = true :=
       fun f hf => ⟨(h.repair f hf).2.1, (h.repair f hf).2.2⟩
-    have hcle' : (replayOf ir plan i s sl g0 g1).cuConsumedBefore.toNat + blockCuSum ir (replayOf ir plan i s sl g0 g1).startPc.toNat
-        (replayOf ir plan i s sl g0 g1).endPc.toNat ≤ (replayOf ir plan i s sl g0 g1).blockMaxCu.toNat := by rw [estop]; exact hcle
+    have hcle' : (replayOf ir plan i s sl g1).cuConsumedBefore.toNat + blockCuSum ir (replayOf ir plan i s sl g1).startPc.toNat
+        (replayOf ir plan i s sl g1).endPc.toNat ≤ (replayOf ir plan i s sl g1).blockMaxCu.toNat := by rw [estop]; exact hcle
     rcases h.replay with ⟨htk, whole⟩ | ⟨hno, slots⟩
-    · have R : Replays ir plan ir.cfg.stackFrameSize (replayOf ir plan i s sl g0 g1) :=
-        { ordinary := rfl
-          linear := hlin
+    · have R : Replays ir plan ir.cfg.stackFrameSize (replayOf ir plan i s sl g1) :=
+        { linear := hlin
           takes := by rw [estop]; exact htk
           known := fun q h1 h2 => X64ColdSlice.Whole.known (whole q h1 (by rw [estop] at h2; exact h2))
           before := by omega
@@ -106,7 +104,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
       exact slice_steps (H := H) hF X.serves X.cfg_eq X.cov.wf.noGaps X.cov.wf.toPackedIrWf X.cov.wf.operands X.starts X.abi X.img hl R
         (fun q h1 h2 => by rw [estop] at h2 ⊢; exact whole q h1 h2) (t := st) C.pc C.cold G.valid G.cacheless C.fund
         (fun hne t1 p => hfr t1 (by rw [estop] at p; exact p) hne) hL
-    · exact slice_slow X hl rfl (by rw [estop]; exact hno) hcle' hb hsl (gs := guardPair g0 g1) h.base (by rw [estop]; omega)
+    · exact slice_slow X hl (by rw [estop]; exact hno) hcle' hb hsl (gs := guardPair g0 g1) h.base (by rw [estop]; omega)
         (by rw [estop]; exact h.lands) (fun q h1 h2 => by rw [estop] at h2; exact ⟨slice_plain (h.ops q h1 h2), slots q h1 h2⟩)
         C.pc C.cold G.valid G.cacheless C.fund C.inv.frame (fun hne t1 p => hfr t1 (by rw [estop] at p; exact p) hne) hL
   generalize hcost : blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl) = cost at *
@@ -138,7 +136,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < pl
     rcases r with ⟨t1, p, p2, pf, ⟨q1, v, qv⟩⟩ | ⟨code, vm, vm', hf, al, hc, hh⟩
     · left
       have p1 := p.pc
-      rw [show blockCuSum ir (replayOf ir plan i s sl g0 g1).startPc.toNat (guardStop ir plan i g1 sl) = cost from hcost] at pf q1
+      rw [show blockCuSum ir (replayOf ir plan i s sl g1).startPc.toNat (guardStop ir plan i g1 sl) = cost from hcost] at pf q1
       obtain ⟨⟨c, go⟩, G', -⟩ := over p
       have q1 : LiveIn arch a ir plan vmE (offAt ir plan (edgePart ir plan i s sl g0 g1)) t1
           (((drvInp plan).block i).blockMaxCu.toNat - (sl.cuConsumedBefore.toNat + cost)) mt'.1.1 := by

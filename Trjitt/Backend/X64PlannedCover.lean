@@ -464,7 +464,7 @@ theorem view (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buildMac
 /-- A block the vector plan leaves out: it hands checks on, or takes them, or is a loop the emitter unrolls. -/
 theorem apart_iff {plan : MachPlan} {i : Nat} : X64Xmm.apart ir (drvEdges ir (drvInp plan)) i ((drvInp plan).block i) = true ↔
     (drvEdges ir (drvInp plan))[i]!.reuseNext = true ∨ (0 < i ∧ (drvEdges ir (drvInp plan))[i - 1]!.reuseNext = true) ∨
-      (LoopSuperblock.select? ir ((drvInp plan).block i) (drvEdges ir (drvInp plan))[i]!.kind none).isSome = true := by
+      (LoopSuperblock.select? ir ((drvInp plan).block i) (drvEdges ir (drvInp plan))[i]!.kind).isSome = true := by
   unfold X64Xmm.apart
   rw [Bool.or_eq_true, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, or_assoc]
 
@@ -828,7 +828,7 @@ theorem block_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
     | none => exact .inl rfl
     | some p =>
       right
-      obtain ⟨sel, -, -, hg⟩ := LoopSuperblock.select_spec hl
+      obtain ⟨sel, -, hg⟩ := LoopSuperblock.select_spec hl
       have hkp : kindAt ir (drvInp (buildMachPlan ir cfg)) i = .plain := by
         cases hk : kindAt ir (drvInp (buildMachPlan ir cfg)) i with
         | plain => rfl

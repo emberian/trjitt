@@ -169,7 +169,7 @@ theorem walk_block (i : Nat) (h : HotOk ir inp (hot ir inp i).1 (hot ir inp i).2
       haveI := hd.all
       change Walk _ _ ((clearWindows (((labelSt ir inp i).markTargetHere _).withCb _) _).markTargetHere _)
       infer_instance
-  exact walk_blockRest (h := hopen) ir _ _ _ _ _ _ _ _ _ _ _ hbody
+  exact walk_blockRest (h := hopen) ir _ _ _ _ _ _ _ _ _ hbody
 
 theorem hotStart_ok : HotOk ir inp (hotStart ir inp) none where
   targets := rfl

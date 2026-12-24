@@ -29,7 +29,7 @@ def flagOf (t : EmitState) (wr : Bool) : Bool := if wr then t.hasWinExtStore els
 
 /-- The stubs that call the resolver. -/
 def asks (wr : Bool) : SharedStub → Bool
-  | .window _ w _ | .external _ w _ => w == wr
+  | .window _ w _ => w == wr
   | _ => false
 
 /-- A known stub that calls the resolver has its flag up. -/
@@ -203,10 +203,6 @@ instance flags_probeSite {s : EmitState} (st : EmitState) (g : WindowGuardPlan) 
     [h : Flags s st] : Flags s (emitProbeSite st g spill deopt) := by
   unfold emitProbeSite; dsimp only; infer_instance
 
-instance flags_firstProbe {s : EmitState} (st : EmitState) (g : WindowGuardPlan) (spill : Bool) (deopt : UInt32)
-    [h : Flags s st] : Flags s (firstProbe st g spill deopt).1 := by
-  unfold firstProbe; dsimp only; infer_instance
-
 instance flags_coveredEdge {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
     (route : Option (UInt32 × UInt32 × UInt32)) [h : Flags s st] : Flags s (emitCoveredEdge ir plan st pc route) := by
   unfold emitCoveredEdge
@@ -239,17 +235,6 @@ theorem flags_slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk 
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split
   all_goals (repeat' split) <;> infer_instance
 
-theorem flags_loopGuards (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32) :
-    Flags st (loopGuards st blk kind ooc) := by
-  unfold loopGuards
-  cases kind with
-  | plain => exact .refl st
-  | guarded1 a => dsimp only; infer_instance
-  | guarded2 a b => dsimp only; infer_instance
-
-instance flags_guards {s : EmitState} (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32) [h : Flags s st] :
-    Flags s (loopGuards st blk kind ooc) := h.trans (flags_loopGuards ..)
-
 instance flags_debit {s : EmitState} (st : EmitState) (cost ooc : UInt32) [h : Flags s st] : Flags s (debit st cost ooc) := by
   unfold debit; infer_instance
 
@@ -258,12 +243,12 @@ instance flags_iteration {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (
     Flags s (emitIteration ir plan st blk tail redirect) := by
   unfold emitIteration; dsimp only; infer_instance
 
-theorem flags_loop_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (kind : SliceKind)
-    (loop : LoopSuperblock.Plan) (ooc : UInt32) (child : Option (MachBlock × UInt32)) :
-    Flags st (emitLoop ir plan st blk kind loop ooc child) := by
+theorem flags_loop_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
+    (tail : LoopSuperblock.Tail) (ooc : UInt32) :
+    Flags st (emitLoop ir plan st blk tail ooc) := by
   unfold emitLoop
   simp only [LoopSuperblock.copies, List.foldl]
-  rcases child with _ | ⟨c, cold⟩ <;> dsimp only <;> split <;> infer_instance
+  infer_instance
 
 theorem flags_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32)
     (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
@@ -297,8 +282,8 @@ theorem flags_open (st : EmitState) (inc : UInt16) (pc : UInt32) : Flags st (blo
 
 theorem flags_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock) :
-    Flags st (emitX64Block ir plan st i blk next? ooc? kind body route childOoc xmm nextBlock) := by
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
+    Flags st (emitX64Block ir plan st i blk next? ooc? kind body route xmm) := by
   rw [emitX64Block_split]
   refine (flags_open st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc).trans ?_
   generalize blockOpen st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc = t
@@ -347,9 +332,8 @@ theorem flags_array {α : Type} (f : EmitState → α → EmitState) (hf : ∀ t
 theorem flags_deopt (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (st : EmitState) :
     Flags st (deoptNext ir inp t st) := by
   unfold deoptNext
-  cases h2 : t.external <;> cases h1 : t.loopOoc <;>
-    simp only [Option.isSome_none, Option.isSome_some, Bool.false_eq_true, ↓reduceIte, Id.run_pure, Id.run_bind] <;>
-    (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
+  simp only [Id.run_pure, Id.run_bind]
+  (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
 
 theorem flags_coldGo {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
     ∀ (fuel pc : Nat) (st : EmitState), Flags s st → Flags s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)
@@ -407,8 +391,7 @@ theorem flags_shared (ir : PackedIrProg) (inp : X64Stream.Input) (key : SharedSt
   unfold sharedNext
   cases key with
   | singleton wr span => unfold emitSingleton; dsimp only; infer_instance
-  | window slot wr span => unfold emitProbe resolveExternal; dsimp only; infer_instance
-  | external slot wr span => unfold resolveExternal; dsimp only; infer_instance
+  | window slot wr span => unfold emitProbe; dsimp only; infer_instance
   | direct callee => dsimp only; infer_instance
 
 /-- **From behind a block to where the resolvers are emitted no flag goes down.** -/

@@ -155,8 +155,6 @@ structure ColdDeoptTask where
   endPc            : UInt32
   cuConsumedBefore : UInt32
   rejoinTgt        : UInt32
-  external         : Option (UInt32 × UInt32 × UInt32) := none
-  loopOoc          : Option UInt32 := none
   deriving Inhabited
 
 /-- Deferred trap stub (`mov eax, faultIdx; jmp faultShared`, 10 bytes). A `FaultDesc` holds
@@ -180,7 +178,6 @@ structure ExitStubTask where
 inductive SharedStub where
   | singleton (write : Bool) (span : UInt32)
   | window (slot : UInt8) (write : Bool) (span : UInt32)
-  | external (slot : UInt8) (write : Bool) (span : UInt32)
   | direct (callee : UInt32)
   deriving BEq, Hashable, Inhabited
 
@@ -282,8 +279,8 @@ def stubFor (st : EmitState) (key : SharedStub) : EmitState × UInt32 :=
     let (st, tid) := st.allocTarget
     match st with
     | ⟨⟨tgts, toffs, fds, fss, ess, cds, stubs, pool, hwl, hws⟩, cb⟩ =>
-      let load := match key with | .window _ false _ | .external _ false _ => true | _ => false
-      let store := match key with | .window _ true _ | .external _ true _ => true | _ => false
+      let load := match key with | .window _ false _ => true | _ => false
+      let store := match key with | .window _ true _ => true | _ => false
       (⟨⟨tgts, toffs, fds, fss, ess, cds, stubs.insert key tid,
         pool, hwl || load, hws || store⟩, cb⟩, tid)
 
@@ -1259,18 +1256,11 @@ def emitProbeSite (st : EmitState) (g : WindowGuardPlan) (spill : Bool)
       emitMovqXmmFromGpr b (winSpillXmm g.winSlot) w
     else b
 
-def resolveExternal (st : EmitState) (w other : X64Reg) (span resolver : UInt32) : EmitState :=
-  st.withCb fun b =>
-    let b := emitMov64rr b rax w
-    let b := emitMov32ri b rcx span
-    let b := emitCallFixup b resolver
-    let b := emitPop64 b other
-    let b := emitMov64rr b w rax
-    emitRet (emitTest64rr b rax rax)
-
 /-- Share both halves of a window check. The saved sibling is scratch for
-    the table entry pointer. It is restored on both paths. The existing
-    external resolver checks wrap, access rights, zero count and pending COW. -/
+    the table entry pointer. It is restored on every path. A window outside the
+    flat regions, which every account is, is tried against the guessed region entry
+    (`emitGuessTry`) before the resolver, which checks wrap, access rights, zero
+    count and pending COW. -/
 def emitProbe (st : EmitState) (slot : UInt8) (write : Bool) (span : UInt32) : EmitState :=
   let (st, miss) := st.allocTarget
   let w := winHostReg slot
@@ -1292,25 +1282,14 @@ def emitProbe (st : EmitState) (slot : UInt8) (write : Bool) (span : UInt32) : E
     let b := emitAdd64rm b w other tbl
     let b := emitPop64 b other
     emitRet (emitTest64rr b w w)
-  let st := st.markTargetHere miss
-  resolveExternal st w other span resolver
-
-/-- Only the first probe owns both scratch windows. Preserve the compact
-    shared probe for unrepresentable spans and live siblings. -/
-def firstProbe (st : EmitState) (g : WindowGuardPlan) (spill : Bool)
-    (deopt : UInt32) : EmitState × Option (UInt32 × UInt32 × UInt32) :=
-  if g.span == 0 || g.span ≥ 0x80000000 then (emitProbeSite st g spill deopt, none)
-  else
-    let (st, miss) := st.allocTarget
-    let (st, after) := st.allocTarget
-    let (st, helper) := st.stubFor (.external g.winSlot g.writable g.span)
-    let tbl := if g.writable then frameOffWrWinTbl else frameOffRoWinTbl
-    let st := st.withCb fun b => emitX64DeadSiblingGuard b g tbl miss
-    let st := st.markTargetHere after
-    let st := if spill then st.withCb fun b =>
-      emitMovqXmmFromGpr b (winSpillXmm g.winSlot) (winHostReg g.winSlot)
-      else st
-    (st, some (miss, after, helper))
+  (st.markTargetHere miss).withCb fun b =>
+    let b := emitGuessTry b write span w other
+    let b := emitMov64rr b rax w
+    let b := emitMov32ri b rcx span
+    let b := emitCallFixup b resolver
+    let b := emitPop64 b other
+    let b := emitMov64rr b w rax
+    emitRet (emitTest64rr b rax rax)
 
 /-- Successful loads branch before the child CU debit. Replay rejoins
     immediately after this sequence at the original branch. -/
@@ -1351,7 +1330,7 @@ def emitSingleton (st : EmitState) (write : Bool) (span : UInt32) : EmitState :=
     let b := emitAdd64rm b rdx rcx tbl
     emitRet (emitPop64 b rcx)
   let st := (st.markTargetHere miss).withCb fun b =>
-    let b := emitGuessTry b write span
+    let b := emitGuessTry b write span rdx rcx
     let b := emitPop64 b rcx
     let b := emitMovqXmmFromGpr b 6 rcx
     let b := emitShift32imm b .shr rcx 22
@@ -1433,8 +1412,8 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     let w1Spill := if g0.winSlot == 1 then needSpill0 else false
     let (st, deoptTgt) := st.allocTarget
     let (st, rejoinTgt) := st.allocTarget
-    let (st, external) := if h.first.xmm == 0 then firstProbe st g0 needSpill0 deoptTgt
-      else (restoreWindow st g0 h.first needSpill0 deoptTgt, none)
+    let st := if h.first.xmm == 0 then emitProbeSite st g0 needSpill0 deoptTgt
+      else restoreWindow st g0 h.first needSpill0 deoptTgt
     let st := saveWindows st h
     let st := match body with | some id => st.markTargetHere id | none => st
     let st := emitX64SliceBody ir plan st sPc stop bMax cuBef w0Spill w1Spill false xmm
@@ -1443,7 +1422,7 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     let st := st.pushColdDeopt {
       targetId := deoptTgt, blockEndPc := blk.endPc, blockMaxCu := blk.blockMaxCu,
       startPc := sl.startPc, endPc := stop.toUInt32, cuConsumedBefore := sl.cuConsumedBefore,
-      rejoinTgt := rejoinTgt, external
+      rejoinTgt := rejoinTgt
     }
     if single then emitX64SliceBody ir plan st stop ePc bMax (cuBef+1) false false false xmm
     else st
@@ -1455,8 +1434,8 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     let w1Spill := (g0.winSlot == 1 && needSpill0) || (g1.winSlot == 1 && needSpill1)
     let (st, deoptTgt) := st.allocTarget
     let (st, rejoinTgt) := st.allocTarget
-    let (st, external) := if h.first.xmm == 0 then firstProbe st g0 needSpill0 deoptTgt
-      else (restoreWindow st g0 h.first needSpill0 deoptTgt, none)
+    let st := if h.first.xmm == 0 then emitProbeSite st g0 needSpill0 deoptTgt
+      else restoreWindow st g0 h.first needSpill0 deoptTgt
     let st := if h.second.xmm == 0 then emitProbeSite st g1 needSpill1 deoptTgt
       else restoreWindow st g1 h.second needSpill1 deoptTgt
     let st := saveWindows st h
@@ -1467,7 +1446,7 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     st.pushColdDeopt {
       targetId := deoptTgt, blockEndPc := blk.endPc, blockMaxCu := blk.blockMaxCu,
       startPc := sl.startPc, endPc := sl.endPc, cuConsumedBefore := sl.cuConsumedBefore,
-      rejoinTgt := rejoinTgt, external
+      rejoinTgt := rejoinTgt
     }
 
 /-- Check if a block `[startPc, endPc)` is pure & non-trapping with no 2-slot `lddw`s,
@@ -1513,23 +1492,6 @@ def blockEndsUnconditional (ir : PackedIrProg) (blk : MachBlock) : Bool :=
 def debit (st : EmitState) (cost ooc : UInt32) : EmitState :=
   st.withCb fun b => emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)) .l ooc
 
-def loopGuards (st : EmitState) (blk : MachBlock) (kind : SliceKind)
-    (ooc : UInt32) : EmitState :=
-  if !LoopSuperblock.guarded kind then st else
-  let (st, miss) := st.allocTarget
-  let (st, rejoin) := st.allocTarget
-  let (st, external) := match kind with
-    | .plain => (st, none)
-    | .guarded1 a => firstProbe st a false miss
-    | .guarded2 a b =>
-      let (st, ext) := firstProbe st a false miss
-      (emitProbeSite st b false miss, ext)
-  st.pushColdDeopt {
-    targetId := miss, blockEndPc := blk.endPc, blockMaxCu := blk.blockMaxCu,
-    startPc := blk.startPc, endPc := blk.slices[0]!.endPc, cuConsumedBefore := 0,
-    rejoinTgt := rejoin, external, loopOoc := some ooc
-  }
-
 /-- Shared by the four hot copies and the scalar remainder. Retain the
     existing ALU/flags lowering even for an inverted fused latch. -/
 def emitIteration (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
@@ -1541,39 +1503,25 @@ def emitIteration (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
   emitX64Op ir plan st tail.pc op cost (cost - op.maxCu) false false false redirect
 
 /-- Only the canonical label is a PC-table target. Checked back edges
-    re-enter before the debit. A plain successor with a back edge is copied
-    privately so indirect and side entries cannot inherit a stale pointer. -/
+    re-enter before the debit. -/
 def emitLoop (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (kind : SliceKind) (loop : LoopSuperblock.Plan)
-    (ooc : UInt32) (child : Option (MachBlock × UInt32)) : EmitState :=
-  let st := loopGuards st blk kind ooc
+    (blk : MachBlock) (tail : LoopSuperblock.Tail) (ooc : UInt32) : EmitState :=
   let (st, back) := st.allocTarget
   let st := st.markTargetHere back
   let cost := blk.blockMaxCu
-  if let some tail := loop.second then
-    let st := emitIteration ir plan (debit st cost ooc) blk loop.first none
-    match child with
-    | none => st
-    | some (c, cold) =>
-      let st := emitIteration ir plan (debit st c.blockMaxCu cold) c tail (some (back, false))
-      let exitId := resolveJumpTarget st.targets c.endPc.toNat
-      st.withCb fun b => emitJmpRelaxFixup b exitId
-  else if !loop.unroll then
-    emitIteration ir plan (debit st cost ooc) blk loop.first (some (back, false))
-  else
-    let (st, scalar) := st.allocTarget
-    let (st, finish) := st.allocTarget
-    let st := st.withCb fun b =>
-      let b := emitAlu64ri32 b .cmp x64Cu (Int32.ofUInt32 (LoopSuperblock.threshold cost))
-      emitJccRelaxFixup b .l scalar
-    let st := LoopSuperblock.copies.foldl (fun s inverted =>
-      let s := s.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)
-      let dest := if inverted then finish else back
-      emitIteration ir plan s blk loop.first (some (dest, inverted))) st
-    let st := st.withCb fun b => emitJmpRelaxFixup b finish
-    let st := debit (st.markTargetHere scalar) cost ooc
-    let st := emitIteration ir plan st blk loop.first (some (scalar, false))
-    st.markTargetHere finish
+  let (st, scalar) := st.allocTarget
+  let (st, finish) := st.allocTarget
+  let st := st.withCb fun b =>
+    let b := emitAlu64ri32 b .cmp x64Cu (Int32.ofUInt32 (LoopSuperblock.threshold cost))
+    emitJccRelaxFixup b .l scalar
+  let st := LoopSuperblock.copies.foldl (fun s inverted =>
+    let s := s.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)
+    let dest := if inverted then finish else back
+    emitIteration ir plan s blk tail (some (dest, inverted))) st
+  let st := st.withCb fun b => emitJmpRelaxFixup b finish
+  let st := debit (st.markTargetHere scalar) cost ooc
+  let st := emitIteration ir plan st blk tail (some (scalar, false))
+  st.markTargetHere finish
 
 def emitOrdinaryBlock (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (blk : MachBlock) (oocTgt? : Option UInt32) (kind : SliceKind)
@@ -1603,8 +1551,7 @@ def emitOrdinaryBlock (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx : Nat)
     (blk : MachBlock) (nextBlockStartPc? : Option Nat) (oocTgt? : Option UInt32)
     (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
-    (childOoc : UInt32 := 0xffffffff) (xmm : X64Xmm.Plan := #[])
-    (nextBlock : Option MachBlock := plan.blocks[blkIdx+1]?) : EmitState :=
+    (xmm : X64Xmm.Plan := #[]) : EmitState :=
   let startPc := blk.startPc.toNat
   let incoming := (X64Xmm.hint xmm startPc).incoming
   -- Only physical fallthrough skips invalidation. The PC table, direct
@@ -1621,9 +1568,8 @@ def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx 
   let st :=
     if body.isSome || route.isSome then ordinary ()
     else if let some ooc := oocTgt? then
-      let child := if childOoc == 0xffffffff then none else nextBlock
-      match LoopSuperblock.select? ir blk kind child with
-      | some loop => emitLoop ir plan st blk kind loop ooc (child.map (·, childOoc))
+      match LoopSuperblock.select? ir blk kind with
+      | some tail => emitLoop ir plan st blk tail ooc
       | none => ordinary ()
     else ordinary ()
   -- Fallthrough handling: if next block in layout isn't `blk.endPc` and block didn't end with `ja`/`exit`, emit `JMP`.
@@ -2037,9 +1983,7 @@ private def linkHot (startPcOf : Nat → Nat) (fixed : Nat) (dst : EmitState) (b
   for t in src.exitStubs do exits := exits.push { t with targetId := rename t.targetId }
   let mut deopts := deopts0
   for t in src.coldDeopts do
-    let ext := t.external.map fun (m,a,h) => (rename m, rename a, rename h)
-    deopts := deopts.push { t with targetId := rename t.targetId, rejoinTgt := rename t.rejoinTgt,
-                                    external := ext, loopOoc := t.loopOoc.map rename }
+    deopts := deopts.push { t with targetId := rename t.targetId, rejoinTgt := rename t.rejoinTgt }
   return ⟨⟨tgts, offsets, descs ++ src.faultDescs, faults, exits, deopts, stubs, pool,
     loads || src.hasWinExtLoad, stores || src.hasWinExtStore⟩, ⟨cb.bytes, pcs, fs⟩⟩
 
@@ -2161,12 +2105,8 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     let plan := hotPlan
     let mut s := start
     let mut body := none
-    -- The lookahead used for loop selection becomes the next iteration's block.
-    let mut current := if r.lo < r.hi then some (getBlock r.lo) else none
     for i in [r.lo:r.hi] do
-      let blk := current.getD default
-      let child := if i+1 < n then some (getBlock (i+1)) else none
-      current := child
+      let blk := getBlock i
       let nextStart? :=
         if i + 1 < n then some headers[i + 1]!.startPc.toNat else none
       let oocRaw : UInt32 := if blk.blockId.toNat < blockOocMap.size then blockOocMap[blk.blockId.toNat]! else 0xFFFFFFFF
@@ -2177,9 +2117,8 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
         let (s', dest) := s.allocTarget
         s := s'
         route := some (dest, headers[i+1]!.blockMaxCu, blockOocMap[i+1]!)
-      let childOoc := if i+1 < blockOocMap.size then blockOocMap[i+1]! else 0xffffffff
       let kind := if edge.reuseNext then edge.kind else WindowEdges.firstKind blk
-      s := emitX64Block ir plan s i blk nextStart? oocTgt? kind body route childOoc (xmm := xmm) (nextBlock := child)
+      s := emitX64Block ir plan s i blk nextStart? oocTgt? kind body route (xmm := xmm)
       body := route.map Prod.fst
     return s
   let cut := ParallelEmit.afterChain (fun i => edges[i]!.reuseNext) n
@@ -2191,20 +2130,7 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     let mut s := st
     let tasks := s.coldDeopts
     for t in tasks do
-      if t.loopOoc.isSome then
-        -- A cold replay has no pointer certificate. Its original latch
-        -- branches to the public header or the canonical successor.
-        s := s.markTargetHere t.rejoinTgt
-        let pc := t.endPc.toNat
-        let op := ir.getSlot pc
-        s := emitX64Op ir plan s pc op op.maxCu 0 false false
-        let dest := resolveJumpTarget targets t.blockEndPc.toNat
-        s := s.withCb fun b => emitJmpRelaxFixup b dest
-      if let some (miss, after, helper) := t.external then
-        s := s.markTargetHere miss
-        s := s.withCb fun b => emitJccRelaxFixup (emitCallFixup b helper) .ne after
       s := s.markTargetHere t.targetId
-      if let some ooc := t.loopOoc then s := debit s t.blockMaxCu ooc
       let sp := t.startPc.toNat
       let ep := t.endPc.toNat
       -- The stepper would leave the loads of a pubkey comparison in the guest's registers, which the comparison does not write.
@@ -2257,11 +2183,6 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
       match key with
       | .singleton wr span => s := emitSingleton s wr span
       | .window slot wr span => s := emitProbe s slot wr span
-      | .external slot wr span =>
-        let other := if slot == 0 then x64Win1 else x64Win0
-        let resolver := if wr then targets.winExtStore else targets.winExtLoad
-        s := resolveExternal (s.withCb fun b => emitPush64 b other)
-          (winHostReg slot) other span resolver
       | .direct callee =>
         s := s.withCb fun b =>
           let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)

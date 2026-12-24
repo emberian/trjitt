@@ -446,9 +446,7 @@ theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hclear : clearAt ir (drvInp (buildMachPlan ir cfg)) i = 0)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfg)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfg)) i)
-      (if childOocAt ir (drvInp (buildMachPlan ir cfg)) i == 0xffffffff then none
-        else childAt (drvInp (buildMachPlan ir cfg)) i) = none)
+      (kindAt ir (drvInp (buildMachPlan ir cfg)) i) = none)
     (hs : ((drvInp (buildMachPlan ir cfg)).block i).slices.isEmpty = true)
     (hrun : Run (coveredIn (buildMachPlan ir cfg)) ir
       (blockEnv (hotPlan (drvInp (buildMachPlan ir cfg)))
@@ -508,8 +506,7 @@ theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
       (some (oocId ir (drvInp (buildMachPlan ir cfg)) j))
       (kindAt ir (drvInp (buildMachPlan ir cfg)) i) (hot ir (drvInp (buildMachPlan ir cfg)) i).2
       (routeAt ir (drvInp (buildMachPlan ir cfg)) i (hot ir (drvInp (buildMachPlan ir cfg)) i).1)
-      (childOocAt ir (drvInp (buildMachPlan ir cfg)) i) (drvXmm ir (drvInp (buildMachPlan ir cfg)))
-      (childAt (drvInp (buildMachPlan ir cfg)) i)).cb
+      (drvXmm ir (drvInp (buildMachPlan ir cfg)))).cb
       (compileX64CodeBuf ir (buildMachPlan ir cfg)).1 := by
     rw [← hooc]; exact LB.ext
   rw [← eS] at hrun hpc hat
@@ -521,8 +518,7 @@ theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     (oocId ir (drvInp (buildMachPlan ir cfg)) j) (kindAt ir (drvInp (buildMachPlan ir cfg)) i)
     (hot ir (drvInp (buildMachPlan ir cfg)) i).2
     (routeAt ir (drvInp (buildMachPlan ir cfg)) i (hot ir (drvInp (buildMachPlan ir cfg)) i).1)
-    (childOocAt ir (drvInp (buildMachPlan ir cfg)) i) (drvXmm ir (drvInp (buildMachPlan ir cfg)))
-    (childAt (drvInp (buildMachPlan ir cfg)) i) sys hclear (fun _ => hord) hs hrun hja hpcJ hend
+    (drvXmm ir (drvInp (buildMachPlan ir cfg))) sys hclear (fun _ => hord) hs hrun hja hpcJ hend
     (by rw [eE] at hpcJ; omega) hcostLo hcost31 LB.wf hext h.bytes h.image LO.lt LO.valid LO.inside
     (by rw [hId]; exact hJ.1) (by rw [hId]; exact hJ.2.1) ?_ (by rw [hId]; exact hJ.2.2)
     hpc hcold hfund hrel (by rw [← LB.offset]; exact hat) hI (by rw [hId]; exact hentry)

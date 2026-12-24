@@ -217,13 +217,7 @@ instance leaves_repair {L : List Nat} {s : EmitState} (st : EmitState) (h : X64X
 
 /-! ## The code of one task -/
 
-/-- In front of the label the guards branch to: the call of the resolver for a first probe that missed its inline check. -/
-def deoptHead (t : ColdDeoptTask) (s : EmitState) : EmitState :=
-  match t.external with
-  | none => s
-  | some (miss, after, helper) => (s.markTargetHere miss).withCb fun b => emitJccRelaxFixup (emitCallFixup b helper) .ne after
-
-/-- Behind that label, for the slice of an ordinary block. -/
+/-- Behind the label the guards branch to. -/
 def deoptTail (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) : EmitState :=
   let sp := t.startPc.toNat
   let ep := t.endPc.toNat
@@ -236,12 +230,11 @@ def deoptTail (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s
     else emitX64SliceBody ir inp.info r.1 sp ep t.blockMaxCu.toNat t.cuConsumedBefore.toNat false false true
   (repairReplay s (X64Xmm.hint (drvXmm ir inp) sp)).withCb fun b => emitJmpRelaxFixup b t.rejoinTgt
 
-theorem deoptNext_split (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) (hl : t.loopOoc = none) :
-    deoptNext ir inp t s = deoptTail ir inp t ((deoptHead t s).markTargetHere t.targetId) := by
-  unfold deoptNext deoptTail deoptHead
-  cases hx : t.external <;>
-    simp only [hl, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Id.run_pure, Id.run_bind] <;>
-    split <;> (try split) <;> rfl
+theorem deoptNext_split (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) :
+    deoptNext ir inp t s = deoptTail ir inp t (s.markTargetHere t.targetId) := by
+  unfold deoptNext deoptTail
+  simp only [Id.run_pure, Id.run_bind]
+  split <;> (try split) <;> rfl
 
 theorem leaves_tail (L : List Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) :
     Leaves L s (deoptTail ir inp t s) := by
@@ -254,27 +247,8 @@ theorem leaves_deoptNext (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDe
     Leaves (taskIds t) s (deoptNext ir inp t s) := by
   haveI h0 : ∀ u, Binds (taskIds t) s u t.targetId := fun u => ⟨fun _ _ => .inl List.mem_cons_self⟩
   unfold deoptNext
-  cases h2 : t.external with
-  | none =>
-    cases h1 : t.loopOoc with
-    | none =>
-      simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Id.run_pure, Id.run_bind]
-      (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
-    | some l =>
-      haveI h3 : ∀ u, Binds (taskIds t) s u t.rejoinTgt := fun u => ⟨fun _ _ => .inl (by unfold taskIds; rw [h1, h2]; simp)⟩
-      simp only [Option.isSome_some, ↓reduceIte, Id.run_pure, Id.run_bind]
-      (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
-  | some x =>
-    obtain ⟨miss, after, helper⟩ := x
-    haveI h4 : ∀ u, Binds (taskIds t) s u miss := fun u => ⟨fun _ _ => .inl (by unfold taskIds; rw [h2]; simp)⟩
-    cases h1 : t.loopOoc with
-    | none =>
-      simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Id.run_pure, Id.run_bind]
-      (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
-    | some l =>
-      haveI h3 : ∀ u, Binds (taskIds t) s u t.rejoinTgt := fun u => ⟨fun _ _ => .inl (by unfold taskIds; rw [h1, h2]; simp)⟩
-      simp only [Option.isSome_some, ↓reduceIte, Id.run_pure, Id.run_bind]
-      (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
+  simp only [Id.run_pure, Id.run_bind]
+  (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
 
 /-! ## Later phases -/
 
@@ -328,9 +302,8 @@ theorem leaves_desc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (desc
 
 theorem tidy_tail (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (st : EmitState) : Tidy st (deoptNext ir inp t st) := by
   unfold deoptNext
-  cases h2 : t.external <;> cases h1 : t.loopOoc <;>
-    simp only [Option.isSome_none, Option.isSome_some, Bool.false_eq_true, ↓reduceIte, Id.run_pure, Id.run_bind] <;>
-    (repeat' split) <;> (simp only [Id.run_pure]; (try unfold debit); infer_instance)
+  simp only [Id.run_pure, Id.run_bind]
+  (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
 
 theorem tidy_coldGo {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
     ∀ (fuel pc : Nat) (st : EmitState), Tidy s st → Tidy s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)

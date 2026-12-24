@@ -733,8 +733,7 @@ open Trjitt.Backend.X64DriverWalk
 /-- The debit of a block, behind its door, is in front of the rest of the block. -/
 theorem grew_door_debit {plan : MachPlan} {i : Nat} {ooc : UInt32} (hpos : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
-    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-      (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none) :
+    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none) :
     Grew (emitJccRelaxFixup (emitAlu64ri32 (doorSt ir (drvInp plan) i).cb .sub x64Cu
       (Int32.ofUInt32 ((drvInp plan).block i).blockMaxCu)) .l ooc) (hot ir (drvInp plan) (i + 1)).1.cb := by
   rw [hot_door hord, hooc]
@@ -786,9 +785,7 @@ theorem ooc_debit {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
-      (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
-        else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
+      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hpos : 0 < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
     (hc31 : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat < 2 ^ 31)
     {vmE : VmState} {cfg : AgaveConfig} {bias : Nat} {ret : Nat → Addr → Prop}
@@ -841,9 +838,7 @@ theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
-      (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
-        else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
+      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hdesc : PureDesc ir (X64Stream.header (buildMachPlan ir cfgS).blocks[i]!))
     (hpos : 0 < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
     (hc31 : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat < 2 ^ 31)
@@ -873,9 +868,7 @@ theorem pure_block_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
-      (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
-        else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
+      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hpure : isPureFixedSlotOocBlock ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat
       (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat = true)
     (hcost : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat =

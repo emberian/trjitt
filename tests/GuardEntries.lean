@@ -1,6 +1,6 @@
 import Trjitt.CAbiExports
 
-/-! Exercise both entry maps and the actual first-probe emitters.
+/-! Exercise both entry maps and the emitters of a window check.
     Pass ELF paths to collect static full-pipeline counts. -/
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Tactics.FrameSpec
 
@@ -28,13 +28,14 @@ private def checkShapes : IO Unit := do
   let (_, wide) ← compileText (ByteArray.mk #[
     0x18,7,0,0,8,0,0,0, 0,0,0,0,1,0,0,0,
     0x8d,7,0,0,0,0,0,0, 0x07,0,0,0,1,0,0,0, 0x95,0,0,0,0,0,0,0])
-  unless wide.blocks[0]!.endPc == 2 && wide.blocks[0]!.blockMaxCu == 1 &&
+  -- A call ends its block and does not start one, so the first block is the load and the call.
+  unless wide.blocks[0]!.endPc == 3 && wide.blocks[0]!.blockMaxCu == 2 &&
       wide.callxTable[1]! == .invalidTarget do
-    throw <| IO.userError "LDDW continuation became a separate block"
+    throw <| IO.userError s!"LDDW continuation became a separate block: {repr wide.blocks[0]!}, {repr wide.callxTable[1]!}"
   let g : WindowGuardPlan := ⟨0,false,1,0,8,false,0⟩
-  let x := X64EmitOps.emitX64DeadSiblingGuard {} g X64EmitOps.frameOffRoWinTbl 0
+  let x := (X64Emit.emitProbeSite default g false 0).cb
   let a := Arm64Emit.emitArm64IndexedWinGuard {} g Arm64Emit.arm64RoWinTblOff 0
-  unless x.bytes.size == 47 && a.bytes.size == 40 do
+  unless x.bytes.size == 14 && a.bytes.size == 40 do
     throw <| IO.userError s!"guard bytes x86 {x.bytes.size}, ARM {a.bytes.size}"
   let (q, plan) ← compileText (ByteArray.mk #[
     0x15,2,2,0,0,0,0,0, 0x8d,2,0,0,0,0,0,0, 0x95,0,0,0,0,0,0,0,

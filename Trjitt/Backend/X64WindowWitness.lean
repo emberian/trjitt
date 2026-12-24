@@ -75,25 +75,24 @@ def debitOf (i : Nat) (x : EmitState) : EmitState :=
     emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 (inp.block i).blockMaxCu)) .l (ooc i)
 
 /-- The state a guarded slice asks for its stub in. -/
-def asking (D : EmitState) : EmitState := (armed D).allocTarget.1.allocTarget.1
+def asking (D : EmitState) : EmitState := armed D
 
 /-- A guarded slice emitted from `D`, given what the table of stubs answers. -/
 def sliceWith (i : Nat) (w1 : Bool) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (D : EmitState)
     (p : EmitState × UInt32) : EmitState :=
-  let m := (p.1.withCb fun b => emitX64DeadSiblingGuard b (g i) frameOffRoWinTbl (fpMiss (armed D))).markTargetHere (fpAfter (armed D))
+  let m := p.1.withCb fun b => emitJccFixup (emitCallFixup (emitX64WinStart b x64Win0 (g i).baseReg (g i).minOff) p.2) .e D.allocTarget.2
   let B := emitX64SliceBody ir (hotPlan inp) (bodyMark m body) (sl0 i).startPc.toNat (sl0 i).endPc.toNat (inp.block i).blockMaxCu.toNat
     (sl0 i).cuConsumedBefore.toNat false w1 false (drvXmm ir inp)
   ((emitCoveredEdge ir (hotPlan inp) B (sl0 i).endPc.toNat route).markTargetHere D.allocTarget.1.allocTarget.2).pushColdDeopt
     { targetId := D.allocTarget.2, blockEndPc := (inp.block i).endPc, blockMaxCu := (inp.block i).blockMaxCu, startPc := (sl0 i).startPc,
-      endPc := (sl0 i).endPc, cuConsumedBefore := (sl0 i).cuConsumedBefore, rejoinTgt := D.allocTarget.1.allocTarget.2,
-      external := some (fpMiss (armed D), fpAfter (armed D), p.2) }
+      endPc := (sl0 i).endPc, cuConsumedBefore := (sl0 i).cuConsumedBefore, rejoinTgt := D.allocTarget.1.allocTarget.2 }
 
 /-- The branch behind a guarded slice, and the end of the block. -/
 def closing (i : Nat) (x : EmitState) : EmitState :=
   blockTail ir plan i (emitX64Slice ir (hotPlan inp) x (inp.block i) { sl1 i with kind := .plain } none none (drvXmm ir inp))
 
 /-- The stub of both blocks. -/
-def key : SharedStub := .external 0 false 3
+def key : SharedStub := .window 0 false 3
 
 /-- A state with the table `m` that has the stub. -/
 def withStub (t : EmitState) (m : Std.HashMap SharedStub UInt32) : EmitState :=
@@ -176,23 +175,22 @@ theorem guard_ok {i : Nat} (hi : i < plan.blocks.size) (hne : (inp.block i).slic
 theorem slice_eq {i : Nat} (hi : i < plan.blocks.size) (hne : (inp.block i).slices.isEmpty = false) (hm : sl0 i ∈ (inp.block i).slices.toList) (h : sliceFacts i = true) (hk : slKind ir plan i (sl0 i) = .guarded1 (g i)) (h0 : (g i).winSlot = 0)
     (h1 : (g i).writable = false) (hsh : slRoute ir plan i (sl0 i) ≠ none ∨ slBody ir plan i (sl0 i) ≠ none) :
     ∃ w1, ∀ D, emitSl ir plan i D (sl0 i) = sliceWith i w1 (slBody ir plan i (sl0 i)) (slRoute ir plan i (sl0 i)) D
-      ((asking D).stubFor (.external (g i).winSlot (g i).writable (g i).span)) := by
+      ((asking D).stubFor (.window (g i).winSlot (g i).writable (g i).span)) := by
   simp only [sliceFacts, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h
   obtain ⟨hs, x1, x2, x3⟩ := h
   have G := guard_ok hi hne hm hk hsh
   obtain ⟨-, est⟩ := stop_shared (g1 := none) hsh
-  obtain ⟨sp0, sp1⟩ := G.span (g i) List.mem_cons_self
   have hsp := (spill_shared G hsh (g i) List.mem_cons_self).trans hs
   have e0 : (spillsOf ir plan i (sl0 i) (g i) none).1 = false := by unfold spillOf at hsp; rw [h0] at hsp; exact hsp
   refine ⟨(spillsOf ir plan i (sl0 i) (g i) none).2, fun D => ?_⟩
-  have FP : firstPart ir plan i D (sl0 i) (g i) none = (fpEnd (armed D) (g i) false, some (fpMiss (armed D), fpAfter (armed D), (fpStub (armed D) (g i)).2)) := by
+  have FP : firstPart ir plan i D (sl0 i) (g i) none = emitProbeSite (armed D) (g i) false D.allocTarget.2 := by
     unfold firstPart firstOut
-    rw [x1, hsp, beq_self_eq_true, ite_eq_left rfl, firstProbe_parts _ _ _ _ sp0 sp1]
+    rw [x1, hsp, beq_self_eq_true, ite_eq_left rfl]
   rw [emitSl_guarded G, est, go_done ir _ _ _ _ _ _ (Nat.le_refl _)]
   unfold guardOut edgePart bodyPart guardsPart replayOf secondOut saveWindows
   rw [FP, est, e0, x2, x3]
-  unfold fpEnd fpMark fpStub sliceWith asking
-  simp only [Bool.false_eq_true, ↓reduceIte, h1, beq_self_eq_true, UInt32.ofNat_toNat, Bool.and_self]
+  unfold emitProbeSite sliceWith asking
+  simp only [Bool.false_eq_true, ↓reduceIte, h0, h1, winHostReg, beq_self_eq_true, UInt32.ofNat_toNat, Bool.and_self]
 
 theorem parts0 : sliceFacts 0 = true ∧ g 0 = guard ∧
     (sl0 0).startPc = (inp.block 0).startPc ∧ (sl1 0).startPc ≠ (inp.block 0).startPc := by decide +kernel
@@ -209,21 +207,20 @@ theorem list2 : (inp.block 2).slices.isEmpty = true := by kernel_rfl
 /-- What ties a block to its emission. -/
 def blockFacts (i : Nat) : Bool :=
   decide ((inp.block i).endPc.toNat ≤ ir.numSlots) && (oocTgtAt ir inp i == some (ooc i) &&
-    ((LoopSuperblock.select? ir (inp.block i) (kindAt ir inp i) (if childOocAt ir inp i == 0xffffffff then none else childAt inp i)).isNone &&
+    ((LoopSuperblock.select? ir (inp.block i) (kindAt ir inp i)).isNone &&
     (!(inp.block i).slices.isEmpty && decide (0 < (inp.block i).blockMaxCu.toNat))))
 
 theorem facts : blockFacts 0 = true ∧ blockFacts 1 = true := by decide +kernel
 
 theorem facts2 : 0 < (inp.block 2).blockMaxCu.toNat ∧ oocTgtAt ir inp 2 = some (ooc 2) ∧
-    (LoopSuperblock.select? ir (inp.block 2) (kindAt ir inp 2) (if childOocAt ir inp 2 == 0xffffffff then none else childAt inp 2)).isNone = true := by
+    (LoopSuperblock.select? ir (inp.block 2) (kindAt ir inp 2)).isNone = true := by
   decide +kernel
 
 theorem block_eq {i : Nat} (hi : i < plan.blocks.size) (h : blockFacts i = true) : (hot ir inp (i + 1)).1 =
     blockTail ir plan i ((inp.block i).slices.toList.foldl (emitSl ir plan i) (debitOf i (hot ir inp i).1)) := by
   simp only [blockFacts, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.isNone_iff_eq_none, Bool.not_eq_true'] at h
   obtain ⟨h1, h2, h3, h4, h5⟩ := h
-  have h3' : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-      (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none := by simpa using h3
+  have h3' : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none := by simpa using h3
   exact (block_chain h1 (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) h2 h3' h4 h5
     (slices_ok hi h4)).2
 
@@ -252,8 +249,8 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
   obtain ⟨r0, r1, -⟩ := shares
   have n0 : 0 < plan.blocks.size := by rw [shape.2.1]; decide
   have n1 : 1 < plan.blocks.size := by rw [shape.2.1]; decide
-  have key0 : SharedStub.external (g 0).winSlot (g 0).writable (g 0).span = key := by rw [p3]; rfl
-  have key1 : SharedStub.external (g 1).winSlot (g 1).writable (g 1).span = key := by rw [q3]; rfl
+  have key0 : SharedStub.window (g 0).winSlot (g 0).writable (g 0).span = key := by rw [p3]; rfl
+  have key1 : SharedStub.window (g 1).winSlot (g 1).writable (g 1).span = key := by rw [q3]; rfl
   have b0 : slBody ir plan 0 (sl0 0) = none ∧ slRoute ir plan 0 (sl0 0) = routeAt ir inp 0 (hot ir inp 0).1 := by
     unfold slBody slRoute; rw [p5, beq_self_eq_true, ite_eq_left rfl, ite_eq_left rfl]; exact ⟨rfl, rfl⟩
   have b1 : slBody ir plan 1 (sl0 1) = (routeAt ir inp 0 (hot ir inp 0).1).map Prod.fst ∧ slRoute ir plan 1 (sl0 1) = none := by
@@ -282,18 +279,18 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
 /-! ## The image -/
 
 /-- The replays the slices queue, and what the pool and the vector plan say of them. -/
-def taskKey (t : ColdDeoptTask) : Nat × Nat × Bool := (t.startPc.toNat, t.endPc.toNat, t.loopOoc.isNone)
+def taskKey (t : ColdDeoptTask) : Nat × Nat := (t.startPc.toNat, t.endPc.toNat)
 
 theorem tasks_eq (w1 w2 : Bool) (m : Std.HashMap SharedStub UInt32) :
-    (X3 w1 w2 m).coldDeopts.toList.map taskKey = [(0, 2, true), (3, 5, true)] := by
+    (X3 w1 w2 m).coldDeopts.toList.map taskKey = [(0, 2), (3, 5)] := by
   cases w1 <;> cases w2 <;> kernel_rfl
 
 /-- `taskOk`, of what `taskKey` keeps. -/
-def keyOk (k : Nat × Nat × Bool) : Bool :=
-  k.2.2 && (linearDeoptEnd ir k.1 k.2.1 == k.2.1 && (runTakes ir k.1 k.2.1 0 &&
-    ((X64Xmm.hint (drvXmm ir inp) k.1).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) k.1).repair.isEmpty)))
+def keyOk (k : Nat × Nat) : Bool :=
+  linearDeoptEnd ir k.1 k.2 == k.2 && (runTakes ir k.1 k.2 0 &&
+    ((X64Xmm.hint (drvXmm ir inp) k.1).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) k.1).repair.isEmpty))
 
-theorem keys_ok : [(0, 2, true), (3, 5, true)].all keyOk = true := by decide +kernel
+theorem keys_ok : [(0, 2), (3, 5)].all keyOk = true := by decide +kernel
 
 theorem tasks_ok (w1 w2 : Bool) (m : Std.HashMap SharedStub UInt32) :
     ((X3 w1 w2 m).coldDeopts.toList.all fun t => taskOk ir inp t) = true := by

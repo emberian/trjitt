@@ -725,16 +725,17 @@ theorem cmp64rm (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (a base
   · simp only [Rflags.arith, setWidth_64_self, bitvec_sub_zero_bool, rd64]
     exact bitvec_sub_eq_zero_iff _ _
 
-/-- `ADD r64, [base + disp]`. The flags after it are not tracked. -/
-theorem add64rm_at (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst base : X64Reg)
+/-- `ADD r64, [base + disp]`. The zero flag after it tells whether the sum is 0. -/
+theorem add64rm_zf (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst base : X64Reg)
     (disp : Int32) (k' : Nat) (sp : HostSpan) (off : Nat)
     (hc : BytesAt prof.feat s (Addr.add e k) (Trjitt.Backend.X64EmitOps.add64rm dst base disp))
     (hperm : X86SpanPerm prof.feat s sp .read) (hin : off + 8 ≤ sp.len)
     (hea : g.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off)
     (hk : k + (Trjitt.Backend.X64EmitOps.add64rm dst base disp).length = k' := by kit_k) :
-    ExecSteps prof 1 s (fun s' => ∃ cf' zf', Is pk df s'
+    ExecSteps prof 1 s (fun s' => ∃ cf', Is pk df s'
       ⟨Addr.add e k', g.set dst (g.get dst + rd64 mem (Addr.add sp.base off)), mem, vec,
-        cf', zf'⟩) := by
+        cf',
+        g.get dst + rd64 mem (Addr.add sp.base off) == 0⟩) := by
   kit_open h
   rw [← hrip] at hc
   refine ExecSteps.one_of_bytesAt htf hc (fun f => decode_add64rm prof.feat f dst base disp) ?_
@@ -748,9 +749,22 @@ theorem add64rm_at (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst
   rw [haddr, show (64 / 8 : Nat) = 8 by decide,
       checkAccess_rip_rf_fast prof.feat s sp .read _ off 8 _ false hac hperm hin]
   trjitt_x86_req
-  refine ⟨_, rfl, _, _, ⟨rip_step hrip hk, ?_, rfl, rfl, rfl, rfl, by simp [Rflags.arith, htf],
+  refine ⟨_, rfl, _, ⟨rip_step hrip hk, ?_, rfl, rfl, rfl, ?_, by simp [Rflags.arith, htf],
     by simp [Rflags.arith, hac], by simp [Rflags.arith], rfl, hss⟩⟩
-  simp [rd64]
+  · simp [rd64]
+  · simp [Rflags.arith, rd64]
+
+/-- `ADD r64, [base + disp]`. The flags after it are not tracked. -/
+theorem add64rm_at (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst base : X64Reg)
+    (disp : Int32) (k' : Nat) (sp : HostSpan) (off : Nat)
+    (hc : BytesAt prof.feat s (Addr.add e k) (Trjitt.Backend.X64EmitOps.add64rm dst base disp))
+    (hperm : X86SpanPerm prof.feat s sp .read) (hin : off + 8 ≤ sp.len)
+    (hea : g.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off)
+    (hk : k + (Trjitt.Backend.X64EmitOps.add64rm dst base disp).length = k' := by kit_k) :
+    ExecSteps prof 1 s (fun s' => ∃ cf' zf', Is pk df s'
+      ⟨Addr.add e k', g.set dst (g.get dst + rd64 mem (Addr.add sp.base off)), mem, vec,
+        cf', zf'⟩) :=
+  (add64rm_zf h dst base disp k' sp off hc hperm hin hea hk).mono fun _ ⟨_, h⟩ => ⟨_, _, h⟩
 
 /-- `SUB r64, [base + disp]`. -/
 theorem sub64rm (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst base : X64Reg)
@@ -787,6 +801,7 @@ end K
 
 #trjitt_verify_axioms K.jmp8
 #trjitt_verify_axioms K.cmp64rm
+#trjitt_verify_axioms K.add64rm_zf
 #trjitt_verify_axioms K.add64rm_at
 #trjitt_verify_axioms K.sub64rm
 

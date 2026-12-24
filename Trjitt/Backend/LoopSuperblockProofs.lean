@@ -986,19 +986,19 @@ theorem guard_bind {α : Type} {p : Prop} [Decidable p] {f : Unit → Option α}
     exact (none_ne h).elim
 
 /-- The header block of a selected loop. -/
-structure Selected (ir : PackedIrProg) (b : MachBlock) (kind : SliceKind) (plan : Plan) :
+structure Selected (ir : PackedIrProg) (b : MachBlock) (kind : SliceKind) (tail : Tail) :
     Prop where
   nonempty : b.startPc.toNat < b.endPc.toNat
   inside : b.endPc.toNat ≤ ir.numSlots
   costly : 0 < b.blockMaxCu
   small : b.blockMaxCu ≤ 0x1fffffff
-  chain : Chain ir kind (guarded kind) b.endPc.toNat plan.first b.startPc.toNat
+  chain : Chain ir kind (guarded kind) b.endPc.toNat tail b.startPc.toNat
     b.blockMaxCu.toNat
 
 /-- **What a selection says**: a plain block of at most 12 slots that branches to its own start, unrolled. -/
 theorem select_spec {ir : PackedIrProg} {b : MachBlock} {kind : SliceKind}
-    {child : Option MachBlock} {plan : Plan} (sel : select? ir b kind child = some plan) :
-    Selected ir b kind plan ∧ plan = ⟨plan.first, none, true⟩ ∧ plan.first.target = b.startPc.toNat ∧
+    {tail : Tail} (sel : select? ir b kind = some tail) :
+    Selected ir b kind tail ∧ tail.target = b.startPc.toNat ∧
     guarded kind = false := by
   cases hg : guarded kind
   · simp [select?, hg] at sel
@@ -1009,7 +1009,7 @@ theorem select_spec {ir : PackedIrProg} {b : MachBlock} {kind : SliceKind}
     obtain ⟨t, sc, sel⟩ := Option.bind_eq_some_iff.mp sel
     obtain ⟨back, sel⟩ := guard_bind sel
     cases sel
-    exact ⟨⟨by omega, inside, costly, small, by rw [hg]; exact scan_chain sc⟩, rfl, back, rfl⟩
+    exact ⟨⟨by omega, inside, costly, small, by rw [hg]; exact scan_chain sc⟩, back, rfl⟩
   · simp [select?, hg] at sel
     exact (guard_bind sel).1.elim
 
@@ -1103,13 +1103,13 @@ theorem Chain.windows {ir : PackedIrProg} {sys : SyscallHandler} {k : SliceKind}
 /-- **Unrolled superblock, guest side.** Past the four-trip threshold the
     run from the loop head is a batch of four copies. -/
 theorem unrollLoopSuperblock_guest {ir : PackedIrProg} {b : MachBlock} {kind : SliceKind}
-    {child : Option MachBlock} {plan : Plan} (sel : select? ir b kind child = some plan)
+    {tail : Tail} (sel : select? ir b kind = some tail)
     (sys : SyscallHandler) {a : PackedIrState}
     (here : a.vm.pc = b.startPc.toNat) (hot : a.coldMidBlock = false)
     (budget : (threshold b.blockMaxCu).toNat ≤ a.vm.cu.toInt) :
-    Batch ir sys (Interior kind (guarded kind)) plan.first b.startPc.toNat b.endPc.toNat
+    Batch ir sys (Interior kind (guarded kind)) tail b.startPc.toNat b.endPc.toNat
       b.blockMaxCu.toNat copies.length a := by
-  obtain ⟨found, -, self, -⟩ := select_spec sel
+  obtain ⟨found, self, -⟩ := select_spec sel
   rw [(threshold_exact _ found.small).1] at budget
   exact found.chain.batch found.inside sys self _ here hot budget
 
@@ -1121,20 +1121,20 @@ theorem unrollLoopSuperblock_guest {ir : PackedIrProg} {b : MachBlock} {kind : S
     to a halt (`H`). No hypothesis asks a copy to check its own units: the
     threshold supplies `cost ≤ cu` at every copy. -/
 theorem unrollLoopSuperblock_sound {σ : Type} {M : HostMachine σ} {ir : PackedIrProg}
-    {b : MachBlock} {kind : SliceKind} {child : Option MachBlock} {plan : Plan}
+    {b : MachBlock} {kind : SliceKind} {tail : Tail}
     {sys : SyscallHandler} {a : PackedIrState}
-    (sel : select? ir b kind child = some plan)
+    (sel : select? ir b kind = some tail)
     (here : a.vm.pc = b.startPc.toNat) (hot : a.coldMidBlock = false)
     (budget : (threshold b.blockMaxCu).toNat ≤ a.vm.cu.toInt)
     (R : Nat → PackedIrState → σ → Prop) (Q : PackedIrState → σ → Prop)
     (H : ExitCode → VmState → σ → Prop)
     (again : ∀ i x y s, i < copies.length → x.vm.pc = b.startPc.toNat →
       x.coldMidBlock = false → (b.blockMaxCu.toNat : Int) ≤ x.vm.cu.toInt →
-      Pass ir sys (Interior kind (guarded kind)) plan.first b.blockMaxCu.toNat x y →
+      Pass ir sys (Interior kind (guarded kind)) tail b.blockMaxCu.toNat x y →
       y.vm.pc = b.startPc.toNat → R i x s → ∃ k t, StepN M k s t ∧ R (i+1) y t)
     (leave : ∀ i x y s, i < copies.length → x.vm.pc = b.startPc.toNat →
       x.coldMidBlock = false → (b.blockMaxCu.toNat : Int) ≤ x.vm.cu.toInt →
-      Pass ir sys (Interior kind (guarded kind)) plan.first b.blockMaxCu.toNat x y →
+      Pass ir sys (Interior kind (guarded kind)) tail b.blockMaxCu.toNat x y →
       y.vm.pc = b.endPc.toNat → R i x s → ∃ k t, StepN M k s t ∧ Q y t)
     (fault : ∀ i x m code vm s, i < copies.length → x.vm.pc = b.startPc.toNat →
       x.coldMidBlock = false → (b.blockMaxCu.toNat : Int) ≤ x.vm.cu.toInt →
@@ -1156,7 +1156,7 @@ theorem unrollLoopSuperblock_sound {σ : Type} {M : HostMachine σ} {ir : Packed
         .halt code vm) := by
   have small := (select_spec sel).1.small
   have one : ∀ i x y f s, i < copies.length →
-      Taken ir sys (Interior kind (guarded kind)) plan.first b.startPc.toNat
+      Taken ir sys (Interior kind (guarded kind)) tail b.startPc.toNat
         b.blockMaxCu.toNat f x y →
       (b.blockMaxCu.toNat : Int) ≤ x.vm.cu.toInt → R i x s →
       ∃ k t, StepN M k s t ∧ R (i+1) y t :=
@@ -1231,8 +1231,8 @@ theorem Pass.guest {ir : PackedIrProg} {sys : SyscallHandler} {P : IrOpView → 
 /-- `unrollLoopSuperblock_sound` with the guest simulating itself. Every
     simulation hypothesis is discharged, so they are jointly satisfiable. -/
 theorem unrollLoopSuperblock_self {ir : PackedIrProg} {b : MachBlock} {kind : SliceKind}
-    {child : Option MachBlock} {plan : Plan} {sys : SyscallHandler} {a : PackedIrState}
-    (sel : select? ir b kind child = some plan)
+    {tail : Tail} {sys : SyscallHandler} {a : PackedIrState}
+    (sel : select? ir b kind = some tail)
     (here : a.vm.pc = b.startPc.toNat) (hot : a.coldMidBlock = false)
     (budget : (threshold b.blockMaxCu).toNat ≤ a.vm.cu.toInt) :
     (∃ e k, StepN (guestMachine ir sys) k a e ∧ e.vm.pc = b.startPc.toNat ∧

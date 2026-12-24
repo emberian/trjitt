@@ -302,14 +302,10 @@ theorem grown_stub (key : SharedStub) (tid : UInt32) :
       (pooled (grown_label _ _ _ (Costs.mono (m := 736) inferInstance (by decide)))
         (grown_label _ _ _ (Costs.mono (m := 256) inferInstance (by decide)))))).imp (fun h => h.mono (by decide)) id
   | window slot wr span =>
-    unfold emitProbe resolveExternal
+    unfold emitProbe
     dsimp only
     exact (pooled (pooled hm (grown_alloc s)) (pooled (grown_codeP _ _ (Costs.mono (m := 384) inferInstance (by decide)))
-      (grown_label _ _ _ (Costs.mono (m := 256) inferInstance (by decide))))).imp (fun h => h.mono (by decide)) id
-  | external slot wr span =>
-    unfold resolveExternal
-    exact (pooled hm (pooled (grown_codeP _ _ (Costs.mono (m := 64) inferInstance (by decide))) (grown_codeP _ _ (Costs.mono (m := 256) inferInstance
-      (by decide))))).imp (fun h => h.mono (by decide)) id
+      (grown_label _ _ _ (Costs.mono (m := 768) inferInstance (by decide))))).imp (fun h => h.mono (by decide)) id
   | direct callee =>
     refine (pooled hm (grown_codeP _ _ (c := 640) (.mk ?_))).imp (fun h => h.mono (by decide)) id
     unfold emitX64RsbCallSeq
@@ -346,31 +342,20 @@ theorem grown_extStore : Grown 24576 st (extStorePhase ir inp st) := by
 
 /-- A replay the driver writes as one transfer: an ordinary slice the pool takes to its end, with no vector register to restore. -/
 def taskOk (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) : Bool :=
-  t.loopOoc.isNone && (linearDeoptEnd ir t.startPc.toNat t.endPc.toNat == t.endPc.toNat && (runTakes ir t.startPc.toNat t.endPc.toNat 0 &&
-    ((X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).repair.isEmpty)))
+  linearDeoptEnd ir t.startPc.toNat t.endPc.toNat == t.endPc.toNat && (runTakes ir t.startPc.toNat t.endPc.toNat 0 &&
+    ((X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).repair.isEmpty))
 
 theorem deopt_grown (t : ColdDeoptTask) (h : taskOk ir inp t = true) :
     Grown 256 st (deoptNext ir inp t st) ∧
       (deoptNext ir inp t st).coldRawPool.words.size ≤ st.coldRawPool.words.size + 16 * (t.endPc.toNat - t.startPc.toNat + 1) ∧
       (deoptNext ir inp t st).coldRawPool.refs.size ≤ st.coldRawPool.refs.size + 6 * (t.endPc.toNat - t.startPc.toNat + 1) := by
-  simp only [taskOk, Bool.and_eq_true, Option.isNone_iff_eq_none, beq_iff_eq, List.isEmpty_iff] at h
-  obtain ⟨h1, h2, h3, h4, h5⟩ := h
+  simp only [taskOk, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff] at h
+  obtain ⟨h2, h3, h4, h5⟩ := h
   have hrep : ∀ s : EmitState, repairReplay s (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat) = s := fun s => by
     unfold repairReplay clearWindows; rw [h4, h5]; rfl
-  -- the way in: the miss label of the first window, and the label of the replay
-  have front : ∀ x : Option (UInt32 × UInt32 × UInt32), ∃ m : EmitState, Grown 64 st m ∧ m.coldRawPool = st.coldRawPool ∧
-      ((match x with
-        | some (miss, after, helper) => (st.markTargetHere miss).withCb fun b => emitJccRelaxFixup (emitCallFixup b helper) .ne after
-        | none => st).markTargetHere t.targetId) = m := by
-    intro x
-    refine ⟨_, ?_, ?_, rfl⟩
-    · cases x with
-      | none => exact (grown_mark _ _).mono (by decide)
-      | some e => exact ((grown_label st e.1 _ (Costs.mono (m := 64) inferInstance (by decide))).1.trans (grown_mark _ _)).mono (by decide)
-    · cases x with
-      | none => exact (mark_tasks _ _).2.2.2.2.2
-      | some e => exact (mark_tasks _ _).2.2.2.2.2.trans (grown_label st e.1 _ (Costs.mono (m := 64) inferInstance (by decide))).2
-  obtain ⟨m, g1, g2, em⟩ := front t.external
+  -- the label of the replay
+  obtain ⟨m, g1, g2, em⟩ : ∃ m : EmitState, Grown 64 st m ∧ m.coldRawPool = st.coldRawPool ∧ st.markTargetHere t.targetId = m :=
+    ⟨_, (grown_mark _ _).mono (by decide), (mark_tasks _ _).2.2.2.2.2, rfl⟩
   have eN : deoptNext ir inp t st = ((m.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).1.withCb fun b =>
       emitColdTransfer (emitMov32ri b rax (m.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).2.1) t.startPc
         (if t.blockMaxCu.toNat ≥ t.cuConsumedBefore.toNat then UInt32.ofNat (t.blockMaxCu.toNat - t.cuConsumedBefore.toNat) else 0)
@@ -380,15 +365,8 @@ theorem deopt_grown (t : ColdDeoptTask) (h : taskOk ir inp t = true) :
       simp only [EmitState.appendColdRun, (runTakes_yes h3).1, ↓reduceIte]
       exact takes_any crp (runTakes_yes h3).2
     unfold deoptNext
-    cases hx : t.external with
-    | none =>
-      rw [hx] at em
-      simp only [h1, h2, hrep, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, Id.run, em, hc]
-      rfl
-    | some e =>
-      rw [hx] at em
-      simp only [h1, h2, hrep, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, Id.run, em, hc]
-      rfl
+    simp only [h2, hrep, ↓reduceIte, beq_self_eq_true, Id.run, em, hc]
+    rfl
   rw [eN]
   clear eN em
   rw [← g2]

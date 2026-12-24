@@ -99,7 +99,7 @@ variable {ir : PackedIrProg} {plan : MachPlan} {l1 l2 : List ColdDeoptTask} {d :
 
 /-- The state at the label the guards of a task branch to. -/
 abbrev entrySt (ir : PackedIrProg) (plan : MachPlan) (l1 : List ColdDeoptTask) (d : ColdDeoptTask) : EmitState :=
-  (deoptHead d (deoptAt ir plan l1)).markTargetHere d.targetId
+  (deoptAt ir plan l1).markTargetHere d.targetId
 
 abbrev callSt (ir : PackedIrProg) (plan : MachPlan) (l1 : List ColdDeoptTask) (d : ColdDeoptTask) : EmitState :=
   afterCall ir (drvInp plan) d (entrySt ir plan l1 d)
@@ -158,15 +158,10 @@ theorem hot_bound (hs : StartsWf ir (drvInp plan)) (tgt : Nat)
     omega
 
 omit h in
-theorem walk_entry {B : Nat} {s : EmitState} (t : ColdDeoptTask) (st : EmitState) [hw : Walk B s st] (ht : DynAt B s t.targetId)
-    (hext : ∀ x, t.external = some x → DynAt B s x.1) : Walk B s ((deoptHead t st).markTargetHere t.targetId) := by
+theorem walk_entry {B : Nat} {s : EmitState} (t : ColdDeoptTask) (st : EmitState) [hw : Walk B s st] (ht : DynAt B s t.targetId) :
+    Walk B s (st.markTargetHere t.targetId) := by
   haveI := ht.all
-  unfold deoptHead
-  cases hx : t.external with
-  | none => dsimp only; infer_instance
-  | some x =>
-    haveI := (hext _ hx).all
-    dsimp only; infer_instance
+  infer_instance
 
 omit h in
 theorem walk_tail (B : Nat) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) : Walk B s (deoptTail ir inp t s) := by
@@ -176,29 +171,18 @@ omit h in
 /-- A guest label keeps what the hot code bound it to. -/
 theorem entry_low (g : Good (fixedIds ir (drvInp plan)) (sHot ir (drvInp plan))) (hd : d ∈ (sHot ir (drvInp plan)).coldDeopts) {u : EmitState}
     (hsk : u.targets.skip = 0) {i : Nat} (hi : i < fixedIds ir (drvInp plan)) :
-    ((deoptHead d u).markTargetHere d.targetId).targetOffs[i]! = u.targetOffs[i]! := by
-  obtain ⟨a1, -, a3⟩ := g.ids.deopt d hd
-  unfold deoptHead
-  cases hx : d.external with
-  | none => dsimp only; rw [mark_offs _ _ hsk, set!_get!_ne _ (by have := a1.1; omega)]
-  | some e =>
-    have := (a3 e hx).1
-    dsimp only
-    rw [mark_offs _ _ (by rw [withCb_tasks, markTargetHere_targets]; exact hsk), set!_get!_ne _ (by have := a1.1; omega), withCb_tasks,
-      mark_offs _ _ hsk, set!_get!_ne _ (by omega)]
+    (u.markTargetHere d.targetId).targetOffs[i]! = u.targetOffs[i]! := by
+  have a1 := (g.ids.deopt d hd).1.1
+  rw [mark_offs _ _ hsk, set!_get!_ne _ (by omega)]
 
 omit h in
-theorem entry_pool {u : EmitState} : ((deoptHead d u).markTargetHere d.targetId).coldRawPool = u.coldRawPool := by
-  unfold deoptHead
-  cases d.external <;> dsimp only
-  · exact pool_mark _ _
-  · rw [pool_mark, pool_withCb, pool_mark]
+theorem entry_pool {u : EmitState} : (u.markTargetHere d.targetId).coldRawPool = u.coldRawPool := pool_mark _ _
 
 /-- The rejoin label of a task is final and in the image. -/
 theorem task_rejoin (hd : d ∈ (sHot ir (drvInp plan)).coldDeopts) :
     d.rejoinTgt.toNat < (compileX64CodeBuf ir plan).2.size ∧ land ir plan d.rejoinTgt < (compileX64 ir plan).code.size := by
   have gH : Good (fixedIds ir (drvInp plan)) (sHot ir (drvInp plan)) := good_hot h (Nat.le_refl _)
-  obtain ⟨-, a2, -⟩ := gH.ids.deopt d hd
+  have a2 := (gH.ids.deopt d hd).2
   have z1 := (deoptW ir (drvInp plan)).size
   have z2 := (oocW ir (drvInp plan) 0 plan.coldOocDescs.size).size
   rw [Nat.zero_add] at z2
@@ -213,24 +197,24 @@ theorem task_rejoin (hd : d ∈ (sHot ir (drvInp plan)).coldDeopts) :
     inside_early h (Nat.lt_of_lt_of_le hz z4) (not_at_ge (by decide) (by have := a2.1; unfold fixedIds at this; omega))⟩
 
 /-- **The code of a task lies in the final buffer**, from the label its guards branch to up to its end. -/
-theorem task_placed (hs : StartsWf ir (drvInp plan)) (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) (ho : d.loopOoc = none) :
+theorem task_placed (hs : StartsWf ir (drvInp plan)) (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) :
     Placed (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
       (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) (entrySt ir plan l1 d) (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) ∧
     finalAt ir plan d.targetId.toNat = x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (entrySt ir plan l1 d).cb.bytes.size ∧
     TasksLe (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) (sExit ir (drvInp plan)) := by
-  obtain ⟨L, -, -, wD, hT, -, -, hSd⟩ := compiled_deopt h hl ho
+  obtain ⟨L, -, wD, hT, -, -, hSd⟩ := compiled_deopt h hl
   have hd : d ∈ (sHot ir (drvInp plan)).coldDeopts := Array.mem_toList_iff.mp (by rw [hl]; exact List.mem_append_right _ List.mem_cons_self)
   have gH : Good (fixedIds ir (drvInp plan)) (sHot ir (drvInp plan)) := good_hot h (Nat.le_refl _)
-  have eN : deoptNext ir (drvInp plan) d (deoptAt ir plan l1) = deoptTail ir (drvInp plan) d (entrySt ir plan l1 d) := deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1) ho
+  have eN : deoptNext ir (drvInp plan) d (deoptAt ir plan l1) = deoptTail ir (drvInp plan) d (entrySt ir plan l1 d) := deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1)
   have wU : Walk (fixedIds ir (drvInp plan)) (sHot ir (drvInp plan)) (deoptAt ir plan l1) := deopt_walk hl
   have wT : ∀ B, Walk B (entrySt ir plan l1 d) (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) := fun B => by rw [eN]; exact walk_tail B _ d _
   have hSu : Small (deoptAt ir plan l1) := deopt_walk_small h hl
   have wE : Walk (fixedIds ir (drvInp plan)) (sHot ir (drvInp plan)) (entrySt ir plan l1 d) := by
     haveI := wU
-    exact walk_entry d _ ⟨fun _ hg => (hg.ids.deopt d hd).1⟩ fun x hx => ⟨fun _ hg => (hg.ids.deopt d hd).2.2 x hx⟩
+    exact walk_entry d _ ⟨fun _ hg => (hg.ids.deopt d hd).1⟩
   have gE := wE.good ((wT 0).small hSd) gH
   have gN := (wT _).good hSd gE
-  have ec : (entrySt ir plan l1 d).cb = (deoptHead d (deoptAt ir plan l1)).cb := markTargetHere_cb _ _
+  have ec : (entrySt ir plan l1 d).cb = (deoptAt ir plan l1).cb := markTargetHere_cb _ _
   have wO := oocW ir (drvInp plan) 0 plan.coldOocDescs.size
   rw [Nat.zero_add] at wO
   have wR := restW ir (drvInp plan)
@@ -257,11 +241,11 @@ theorem task_placed (hs : StartsWf ir (drvInp plan)) (hl : (sHot ir (drvInp plan
     inside_before h (h0.good (h1.small hSd) gE).wf ((h1.cb.trans (wDcb.trans gO)).trans (fault_to_ooc h))⟩, lab, tk⟩
 
 /-- **At the label the guards of a task branch to.** -/
-theorem task_entry (hs : StartsWf ir (drvInp plan)) (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) (ho : d.loopOoc = none) :
+theorem task_entry (hs : StartsWf ir (drvInp plan)) (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) :
     X64Ext (entrySt ir plan l1 d).cb (compileX64CodeBuf ir plan).1 ∧
       finalAt ir plan d.targetId.toNat = x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (entrySt ir plan l1 d).cb.bytes.size := by
-  obtain ⟨P, lab, -⟩ := task_placed h hs hl ho
-  exact ⟨P.ext_at (.refl _ _) (by rw [deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1) ho]; exact walk_tail _ _ d _), lab⟩
+  obtain ⟨P, lab, -⟩ := task_placed h hs hl
+  exact ⟨P.ext_at (.refl _ _) (by rw [deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1)]; exact walk_tail _ _ d _), lab⟩
 
 omit h in
 /-- A state on the way through a task is a cursor of the image. -/
@@ -271,12 +255,12 @@ theorem _root_.Trjitt.Backend.X64BlockRun.Placed.cur {S0 S1 s : EmitState} (P : 
   ⟨(P.good_at a b).wf, P.ext_at a b, by have := P.inside _ a b; rwa [← compileX64_code ir plan] at this⟩
 
 theorem task_laid (hs : StartsWf ir (drvInp plan)) (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2)
-    (ho : d.loopOoc = none) (hlin : linearDeoptEnd ir d.startPc.toNat d.endPc.toNat = d.endPc.toNat)
+    (hlin : linearDeoptEnd ir d.startPc.toNat d.endPc.toNat = d.endPc.toNat)
     (hok : runTakes ir d.startPc.toNat d.endPc.toNat 0 = true) : Laid ir plan l1 d := by
-  obtain ⟨P, lab, -⟩ := task_placed h hs hl ho
+  obtain ⟨P, lab, -⟩ := task_placed h hs hl
   have hd : d ∈ (sHot ir (drvInp plan)).coldDeopts := Array.mem_toList_iff.mp (by rw [hl]; exact List.mem_append_right _ List.mem_cons_self)
-  obtain ⟨-, -, p1, wD, -, -, -, hSd⟩ := compiled_deopt h hl ho
-  have eN := deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1) ho
+  obtain ⟨-, p1, wD, -, -, -, hSd⟩ := compiled_deopt h hl
+  have eN := deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1)
   rw [tail_split ir (drvInp plan) d (entrySt ir plan l1 d) (runTakes_yes hok).1 hlin (takes_any _ (runTakes_yes hok).2)] at eN
   have eN : deoptNext ir (drvInp plan) d (deoptAt ir plan l1) = (repairSt ir plan l1 d).withCb
       fun b => emitJmpRelaxFixup b d.rejoinTgt := eN

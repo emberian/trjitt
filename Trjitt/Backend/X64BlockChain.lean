@@ -138,9 +138,8 @@ def bodyMark (s : EmitState) : Option UInt32 → EmitState
 abbrev armed (s : EmitState) : EmitState := s.allocTarget.1.allocTarget.1
 
 /-- The first guard: a probe, or a pointer taken back from a vector register. `dt` is the label a guard that fails goes to. -/
-def firstOut (s : EmitState) (g : WindowGuardPlan) (u : X64Xmm.Use) (spill : Bool) (dt : UInt32) :
-    EmitState × Option (UInt32 × UInt32 × UInt32) :=
-  if u.xmm == 0 then firstProbe s g spill dt else (restoreWindow s g u spill dt, none)
+def firstOut (s : EmitState) (g : WindowGuardPlan) (u : X64Xmm.Use) (spill : Bool) (dt : UInt32) : EmitState :=
+  if u.xmm == 0 then emitProbeSite s g spill dt else restoreWindow s g u spill dt
 
 /-- The second guard, if there is one. -/
 def secondOut (s : EmitState) (g1 : Option WindowGuardPlan) (u : X64Xmm.Use) (w0 w1 : Bool) (dt : UInt32) : EmitState :=
@@ -167,14 +166,14 @@ variable (s : EmitState) (sl : MachSlice) (g0 : WindowGuardPlan) (g1 : Option Wi
 abbrev spillsOf : Bool × Bool :=
   spillPair ir sl.startPc.toNat (guardStop ir plan i g1 sl) (headOnly ir plan i sl) g0 g1
 
-/-- The state behind the first guard, and the label pair of its inline check. -/
-def firstPart : EmitState × Option (UInt32 × UInt32 × UInt32) :=
+/-- The state behind the first guard. -/
+def firstPart : EmitState :=
   firstOut (armed s) g0 (hintAt ir plan sl.startPc.toNat).first (spillOf (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g0)
     s.allocTarget.2
 
 /-- The state behind the guards and the copies of their pointers. -/
 def guardsPart : EmitState :=
-  saveWindows (secondOut (firstPart ir plan i s sl g0 g1).1 g1 (hintAt ir plan sl.startPc.toNat).second (spillsOf ir plan i sl g0 g1).1
+  saveWindows (secondOut (firstPart ir plan i s sl g0 g1) g1 (hintAt ir plan sl.startPc.toNat).second (spillsOf ir plan i sl g0 g1).1
     (spillsOf ir plan i sl g0 g1).2 s.allocTarget.2) (hintAt ir plan sl.startPc.toNat)
 
 /-- The state behind the operations. -/
@@ -195,11 +194,10 @@ def replayOf : ColdDeoptTask where
   endPc := (guardStop ir plan i g1 sl).toUInt32
   cuConsumedBefore := sl.cuConsumedBefore
   rejoinTgt := s.allocTarget.1.allocTarget.2
-  external := (firstPart ir plan i s sl g0 g1).2
 
 /-- **What a guarded slice emits** up to the slot its guards serve. -/
 def guardOut : EmitState :=
-  ((edgePart ir plan i s sl g0 g1).markTargetHere s.allocTarget.1.allocTarget.2).pushColdDeopt (replayOf ir plan i s sl g0 g1)
+  ((edgePart ir plan i s sl g0 g1).markTargetHere s.allocTarget.1.allocTarget.2).pushColdDeopt (replayOf ir plan i s sl g1)
 
 end Parts
 
@@ -322,7 +320,7 @@ instance walk_loneIn {B : Nat} {s0 : EmitState} (s : EmitState) (sl : MachSlice)
   unfold loneIn loneSite; infer_instance
 
 instance walk_firstOut {B : Nat} {s0 : EmitState} (s : EmitState) (g : WindowGuardPlan) (u : X64Xmm.Use) (spill : Bool) (dt : UInt32)
-    [Walk B s0 s] : Walk B s0 (firstOut s g u spill dt).1 := by unfold firstOut; split <;> infer_instance
+    [Walk B s0 s] : Walk B s0 (firstOut s g u spill dt) := by unfold firstOut; split <;> infer_instance
 instance walk_secondOut {B : Nat} {s0 : EmitState} (s : EmitState) (g1 : Option WindowGuardPlan) (u : X64Xmm.Use) (w0 w1 : Bool) (dt : UInt32)
     [Walk B s0 s] : Walk B s0 (secondOut s g1 u w0 w1 dt) := by
   unfold secondOut; cases g1 <;> dsimp only <;> (try split) <;> infer_instance
@@ -748,8 +746,7 @@ theorem plain_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
     (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
-    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-      (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none)
+    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none)
     (hs : ((drvInp plan).block i).slices.isEmpty = true) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
     (hS : Strides ir ((drvInp plan).block i).startPc.toNat ((drvInp plan).block i).endPc.toNat)
     (hC : blockCuSum ir ((drvInp plan).block i).startPc.toNat ((drvInp plan).block i).endPc.toNat = ((drvInp plan).block i).blockMaxCu.toNat)
@@ -768,8 +765,7 @@ theorem block_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
     (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
-    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-      (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none)
+    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none)
     (hs : ((drvInp plan).block i).slices.isEmpty = false) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
     (h : SlicesOk ir plan i fast Q ((drvInp plan).block i).slices.toList ((drvInp plan).block i).startPc.toNat 0) :
     Chain ir plan i fast Q (blockDebit ir plan i ooc) ((drvInp plan).block i).startPc.toNat 0

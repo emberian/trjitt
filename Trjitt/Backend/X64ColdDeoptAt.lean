@@ -25,9 +25,8 @@ set_option maxRecDepth 8192
 theorem grew_deoptNext (ir : PackedIrProg) (inp : X64Stream.Input) (b : ColdDeoptTask) (s : EmitState) :
     Grew s.cb (deoptNext ir inp b s).cb := by
   unfold deoptNext
-  cases h2 : b.external <;> cases h1 : b.loopOoc <;>
-    simp only [Option.isSome_none, Option.isSome_some, Bool.false_eq_true, ↓reduceIte, Id.run_pure, Id.run_bind] <;>
-    (repeat' split) <;> (simp only [Id.run_pure]; (try unfold debit); infer_instance)
+  simp only [Id.run_pure, Id.run_bind]
+  (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
 
 section Compiled
 variable {ir : PackedIrProg} {plan : MachPlan} (h : DriverFits ir plan)
@@ -98,10 +97,8 @@ theorem late_label {l : List ColdDeoptTask} {S : EmitState}
 
 /-- **The code of a deopt slice in the image.** `d` is any task of an ordinary slice; `l1` are the tasks in front of it. -/
 theorem compiled_deopt {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
-    (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) (ho : d.loopOoc = none) :
-    LabelAt ir plan d.targetId.toNat (deoptHead d (deoptAt ir plan l1)).cb (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)).cb ∧
-      (∀ e, d.external = some e → LabelAt ir plan e.1.toNat (deoptAt ir plan l1).cb
-        (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)).cb) ∧
+    (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) :
+    LabelAt ir plan d.targetId.toNat (deoptAt ir plan l1).cb (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)).cb ∧
       ColdOp.PoolLe (sHot ir (drvInp plan)).coldRawPool (deoptAt ir plan l1).coldRawPool ∧
       Walk 0 (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) (sDeopt ir (drvInp plan)) ∧
       (deoptAt ir plan l1).targets = drvTargets ir (drvInp plan) ∧
@@ -121,8 +118,7 @@ theorem compiled_deopt {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
       Walk (fixedIds ir (drvInp plan)) (sHot ir (drvInp plan)) (deoptNext ir (drvInp plan) b s) := fun b hb s hs => by
     have hb := hmem b hb
     haveI := hs
-    exact walk_deoptNext ir _ b s ⟨fun _ hg => (hg.ids.deopt b hb).1⟩ ⟨fun _ hg => (hg.ids.deopt b hb).2.1⟩
-      fun x hx => ⟨fun _ hg => (hg.ids.deopt b hb).2.2 x hx⟩
+    exact walk_deoptNext ir _ b s ⟨fun _ hg => (hg.ids.deopt b hb).1⟩ ⟨fun _ hg => (hg.ids.deopt b hb).2⟩
   have w1 : Walk (fixedIds ir (drvInp plan)) (sHot ir (drvInp plan)) (deoptAt ir plan l1) :=
     walk_list_foldl_mem _ _ (fun s b hb hs => step b (List.mem_append_left _ hb) s hs) _ (Walk.refl _ _)
   have hu : (deoptAt ir plan l1).targetOffs.size ≥ (sHot ir (drvInp plan)).targetOffs.size := w1.size
@@ -131,11 +127,10 @@ theorem compiled_deopt {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
   -- a single step from any later state
   have one : ∀ b ∈ l1 ++ d :: l2, ∀ s : EmitState, (sHot ir (drvInp plan)).targetOffs.size ≤ s.targetOffs.size →
       Walk 0 s (deoptNext ir (drvInp plan) b s) := fun b hb s hs => by
-    obtain ⟨a1, a2, a3⟩ := gH.ids.deopt b (hmem b hb)
+    obtain ⟨a1, a2⟩ := gH.ids.deopt b (hmem b hb)
     haveI : Walk 0 s s := .refl _ _
     exact walk_deoptNext ir _ b s ⟨fun _ _ => ⟨Nat.zero_le _, Nat.lt_of_lt_of_le a1.2 hs⟩⟩
       ⟨fun _ _ => ⟨Nat.zero_le _, Nat.lt_of_lt_of_le a2.2 hs⟩⟩
-      fun x hx => ⟨fun _ _ => ⟨Nat.zero_le _, Nat.lt_of_lt_of_le (a3 x hx).2 hs⟩⟩
   have wd := one d (List.mem_append_right _ List.mem_cons_self) _ hu
   generalize hU : deoptAt ir plan l1 = u at *
   have w2 : Walk 0 (deoptNext ir (drvInp plan) d u) (sDeopt ir (drvInp plan)) := by
@@ -158,14 +153,7 @@ theorem compiled_deopt {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
     intro i hi v hv
     have iH : i < (sHot ir (drvInp plan)).targetOffs.size := T.lt i (.inr ⟨d, hd, hi⟩)
     have hB : fixedIds ir (drvInp plan) ≤ i := by
-      obtain ⟨a1, a2, a3⟩ := gH.ids.deopt d hd
-      unfold taskIds at hi
-      rw [ho, List.mem_cons] at hi
-      rcases hi with rfl | hi
-      · exact a1.1
-      · cases hx : d.external with
-        | none => rw [hx] at hi; simp at hi
-        | some e => rw [hx] at hi; simp at hi; rw [hi]; exact (a3 e hx).1
+      rw [List.mem_singleton.mp hi]; exact (gH.ids.deopt d hd).1.1
     have hskD : (deoptNext ir (drvInp plan) d u).targets.skip = 0 := by rw [wd.targets]; exact hskU
     have iD : i < (deoptNext ir (drvInp plan) d u).targetOffs.size := Nat.lt_of_lt_of_le iH (Nat.le_trans hu wd.size)
     have pr := T.pair
@@ -180,22 +168,14 @@ theorem compiled_deopt {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
       · omega)
     exact ⟨hB, x1, x2.trans hv⟩
   -- what the task binds
-  have L0 := leaves_tail [] ir (drvInp plan) d ((deoptHead d u).markTargetHere d.targetId)
-  have eN := deoptNext_split ir (drvInp plan) d u ho
+  have L0 := leaves_tail [] ir (drvInp plan) d (u.markTargetHere d.targetId)
+  have eN := deoptNext_split ir (drvInp plan) d u
   rw [← eN] at L0
-  have hskHd : (deoptHead d u).targets.skip = 0 ∧ u.targetOffs.size ≤ (deoptHead d u).targetOffs.size ∧ Grew u.cb (deoptHead d u).cb := by
-    unfold deoptHead
-    cases d.external with
-    | none => exact ⟨hskU, Nat.le_refl _, .refl _⟩
-    | some e => exact ⟨by dsimp only; rw [withCb_tasks, markTargetHere_targets]; exact hskU, by dsimp only; rw [withCb_tasks, mark_size]; exact Nat.le_refl _,
-        by dsimp only; infer_instance⟩
-  obtain ⟨s1, s2, s3⟩ := hskHd
   have hidT : d.targetId.toNat < u.targetOffs.size := Nat.lt_of_lt_of_le (gH.ids.deopt d hd).1.2 hu
-  have gT : Grew (deoptHead d u).cb (deoptNext ir (drvInp plan) d u).cb := by
+  have gT : Grew u.cb (deoptNext ir (drvInp plan) d u).cb := by
     rw [eN]
-    have := grew_tail ir (drvInp plan) d ((deoptHead d u).markTargetHere d.targetId)
+    have := grew_tail ir (drvInp plan) d (u.markTargetHere d.targetId)
     rwa [markTargetHere_cb] at this
-  have hwH : CodeBufFixupsWf (deoptHead d u).cb := (s3.ext (Nat.lt_of_le_of_lt gT.le hSd.2) gU.wf).2
   have gF : Grew (deoptNext ir (drvInp plan) d u).cb (sFault ir (drvInp plan)).cb :=
     w2.cb.trans ((oocW ir (drvInp plan) 0 plan.coldOocDescs.size).cb |> fun g => by
       rw [Nat.zero_add] at g; exact g.trans (restW ir (drvInp plan)).cb)
@@ -205,24 +185,11 @@ theorem compiled_deopt {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
     obtain ⟨f1, f2, f3⟩ := fin i hi _ hb
     exact label_front h hw hg gF f2 (by unfold fixedIds at f1; omega) (dyn_not_tail f1) f3
   have hSn := hSd.1
-  refine ⟨mk _ List.mem_cons_self _ hwH gT ?_, fun e he => mk _ ?_ _ gU.wf (s3.trans gT) ?_, w1.tasks.pool, w2,
+  refine ⟨mk _ List.mem_cons_self _ gU.wf gT ?_, w1.tasks.pool, w2,
     w1.targets.trans ((hotW ir (drvInp plan) 0 (drvInp plan).headers.size).targets |> fun g => by rw [Nat.zero_add] at g; exact g),
     _, gU, hSd⟩
-  · rw [L0.keep hSn (by rw [markTargetHere_targets]; exact s1) _ (by rw [mark_size]; omega) List.not_mem_nil,
-      mark_get s1 (by omega)]
-  · unfold taskIds; rw [he]; simp
-  · have hne : d.targetId.toNat ≠ e.1.toNat := by
-      have := T.nodup d hd
-      unfold taskIds at this
-      rw [he, ho] at this
-      simpa using this
-    have hie : e.1.toNat < u.targetOffs.size := Nat.lt_of_lt_of_le ((gH.ids.deopt d hd).2.2 e he).2 hu
-    rw [L0.keep hSn (by rw [markTargetHere_targets]; exact s1) _ (by rw [mark_size]; omega) List.not_mem_nil,
-      mark_offs _ _ s1, set!_get!_ne _ hne]
-    unfold deoptHead
-    rw [he]
-    dsimp only
-    rw [withCb_tasks, mark_get hskU hie]
+  rw [L0.keep hSn (by rw [markTargetHere_targets]; exact hskU) _ (by rw [mark_size]; omega) List.not_mem_nil,
+    mark_get hskU (by omega)]
 
 omit h in
 /-- The tasks in front of one bind no reserved label. -/
@@ -231,8 +198,7 @@ theorem deopt_walk {l1 l2 : List ColdDeoptTask} (hl : (sHot ir (drvInp plan)).co
   refine walk_list_foldl_mem _ _ (fun s b hb hs => ?_) _ (Walk.refl _ _)
   have hb : b ∈ (sHot ir (drvInp plan)).coldDeopts := Array.mem_toList_iff.mp (by rw [hl]; exact List.mem_append_left _ hb)
   haveI := hs
-  exact walk_deoptNext ir _ b s ⟨fun _ hg => (hg.ids.deopt b hb).1⟩ ⟨fun _ hg => (hg.ids.deopt b hb).2.1⟩
-    fun x hx => ⟨fun _ hg => (hg.ids.deopt b hb).2.2 x hx⟩
+  exact walk_deoptNext ir _ b s ⟨fun _ hg => (hg.ids.deopt b hb).1⟩ ⟨fun _ hg => (hg.ids.deopt b hb).2⟩
 
 theorem deopt_walk_small {l1 l2 : List ColdDeoptTask} (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ l2) :
     Small (deoptAt ir plan l1) := by
@@ -251,12 +217,12 @@ theorem deopt_walk_small {l1 l2 : List ColdDeoptTask} (hl : (sHot ir (drvInp pla
 
 /-- **A label a task allocates for itself** lands where the task binds it: `x` is the state it is bound in. -/
 theorem task_label {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask} (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2)
-    (ho : d.loopOoc = none) {x : EmitState} {id : UInt32} (L : Leaves [] (x.markTargetHere id) (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)))
+    {x : EmitState} {id : UInt32} (L : Leaves [] (x.markTargetHere id) (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)))
     (W : Grew x.cb (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)).cb) (hnew : (deoptAt ir plan l1).targetOffs.size ≤ id.toNat)
     (hid : id.toNat < x.targetOffs.size) (hsk : x.targets.skip = 0) (hw : CodeBufFixupsWf x.cb)
     (hp : ¬ StubId (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)) id.toNat) :
     LabelAt ir plan id.toNat x.cb (deoptNext ir (drvInp plan) d (deoptAt ir plan l1)).cb := by
-  obtain ⟨-, -, -, w2, -, -, -, hSd⟩ := compiled_deopt h hl ho
+  obtain ⟨-, -, w2, -, -, -, hSd⟩ := compiled_deopt h hl
   have gH : Good (fixedIds ir (drvInp plan)) (sHot ir (drvInp plan)) := good_hot h (Nat.le_refl _)
   have T : Tame (sHot ir (drvInp plan)) := tame_hot ir (drvInp plan) _ (small_hot h (Nat.le_refl _)).1
   have hu : (sHot ir (drvInp plan)).targetOffs.size ≤ (deoptAt ir plan l1).targetOffs.size :=

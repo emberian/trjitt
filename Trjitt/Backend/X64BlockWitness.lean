@@ -35,8 +35,7 @@ theorem covered0 {F : Nat} (xmm : X64Xmm.Plan) (q : Nat) (hq : q < 3) : BlockOp 
 /-- **Every planner-side hypothesis of `compiled_block_run` at once**, for block 0. -/
 theorem ready0 :
     DriverFits ir plan ∧ clearAt ir (drvInp plan) 0 = 0 ∧
-    LoopSuperblock.select? ir ((drvInp plan).block 0) (kindAt ir (drvInp plan) 0)
-      (if childOocAt ir (drvInp plan) 0 == 0xffffffff then none else childAt (drvInp plan) 0) = none ∧
+    LoopSuperblock.select? ir ((drvInp plan).block 0) (kindAt ir (drvInp plan) 0) = none ∧
     ((drvInp plan).block 0).slices.isEmpty = true ∧
     (nextPcAt (drvInp plan) 0 = some plan.blocks[0]!.endPc.toNat → clearAt ir (drvInp plan) 1 = 0) ∧
     Strides ir plan.blocks[0]!.startPc.toNat plan.blocks[0]!.endPc.toNat ∧

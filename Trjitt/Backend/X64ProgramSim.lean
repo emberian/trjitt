@@ -632,12 +632,6 @@ theorem SlotOk.loop {xmm : X64Xmm.Plan} {F q : Nat} {op : IrOpView} (h : SlotOk 
   | regs h => cases h; rcases hl with h | ⟨_, h⟩ <;> cases h
   | _ => rcases hl with h | ⟨_, h⟩ <;> cases h
 
-/-- What the emitter selects of a block that starts with a plain slice. -/
-theorem select_plain_spec {b : MachBlock} {c : Option MachBlock} {p : LoopSuperblock.Plan} (h : LoopSuperblock.select? ir b .plain c = some p) :
-    p = ⟨p.first, none, true⟩ ∧ LoopSuperblock.Selected ir b .plain p ∧ p.first.target = b.startPc.toNat := by
-  obtain ⟨h1, h2, h3, -⟩ := LoopSuperblock.select_spec h
-  exact ⟨h2, h1, h3⟩
-
 /-- **A selected loop**, with its cold descriptor. -/
 theorem Setting.spin (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) (hloop : loopOf ir plan i ≠ none) :
     SpinOk ir plan fast i ∧ ∃ (t : LoopSuperblock.Tail) (j : Nat), (j < plan.coldOocDescs.size ∧ plan.coldOocDescs[j]! = X64Stream.header plan.blocks[i]!) ∧
@@ -652,9 +646,8 @@ theorem Setting.spin (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < pla
     have hsel' := hsel
     unfold loopOf at hsel'
     rw [S.kind] at hsel'
-    obtain ⟨e, h1, h2⟩ := select_plain_spec hsel'
-    have hsel : loopOf ir plan i = some ⟨p.first, none, true⟩ := hsel.trans (congrArg some e)
-    exact ⟨p.first, j, hj, h1.inside, h1.small, by rw [← eC]; exact c0, h1.chain, h2,
+    obtain ⟨h1, h2, -⟩ := LoopSuperblock.select_spec hsel'
+    exact ⟨p, j, hj, h1.inside, h1.small, by rw [← eC]; exact c0, h1.chain, h2,
       fun q hq hlt => (S.slots q (by rw [eS]; exact hq) (by rw [eE]; exact hlt)).loop (chain_ops h1.chain hq hlt),
       hot_loop hsel S.kind hoj S.body S.route⟩
 

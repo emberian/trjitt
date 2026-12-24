@@ -28,28 +28,17 @@ set_option linter.unusedSimpArgs false
 instance owes_debit {k : Nat} {s : EmitState} (st : EmitState) (cost ooc : UInt32) [h : Owes 5 s st] :
     Owes k s (debit st cost ooc) := by unfold debit; infer_instance
 
-theorem owes_loopGuards (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32) :
-    Owes 0 st (loopGuards st blk kind ooc) := by
-  unfold loopGuards
-  cases kind with
-  | plain => exact owes_refl 0 st
-  | guarded1 a => dsimp only; infer_instance
-  | guarded2 a b => dsimp only; infer_instance
-
-instance owes_guards {k : Nat} {s : EmitState} (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32)
-    [h : Owes k s st] : Owes k s (loopGuards st blk kind ooc) := h.after (owes_loopGuards ..)
-
 instance owes_iteration {k : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (blk : MachBlock) (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool)) [Owes k s st] :
     Owes k s (emitIteration ir plan st blk tail redirect) := by
   unfold emitIteration; dsimp only; infer_instance
 
-theorem owes_loop_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (kind : SliceKind)
-    (loop : LoopSuperblock.Plan) (ooc : UInt32) (child : Option (MachBlock × UInt32)) :
-    Owes 0 st (emitLoop ir plan st blk kind loop ooc child) := by
+theorem owes_loop_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
+    (tail : LoopSuperblock.Tail) (ooc : UInt32) :
+    Owes 0 st (emitLoop ir plan st blk tail ooc) := by
   unfold emitLoop
   simp only [LoopSuperblock.copies, List.foldl]
-  rcases child with _ | ⟨c, cold⟩ <;> dsimp only <;> split <;> infer_instance
+  infer_instance
 
 /-! ## Blocks -/
 
@@ -85,8 +74,8 @@ theorem owes_open (st : EmitState) (inc : UInt16) (pc : UInt32) : Owes 0 st (blo
 
 theorem owes_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock) :
-    Owes 0 st (emitX64Block ir plan st i blk next? ooc? kind body route childOoc xmm nextBlock) := by
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
+    Owes 0 st (emitX64Block ir plan st i blk next? ooc? kind body route xmm) := by
   rw [emitX64Block_split]
   refine (owes_open st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc).after ?_
   generalize blockOpen st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc = t
@@ -126,9 +115,8 @@ theorem owes_deoptNext (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeop
   unfold deoptNext
   have replay : ∀ {u : EmitState} (h : X64Xmm.Hint), Owes 0 st u → Owes 0 st (repairReplay u h) :=
     fun h hu => hu.after (owes_repairReplay _ h)
-  cases h2 : t.external <;> cases h1 : t.loopOoc <;>
-    simp only [Option.isSome_none, Option.isSome_some, Bool.false_eq_true, ↓reduceIte, Id.run_pure, Id.run_bind] <;>
-    (repeat' split) <;> (simp only [Id.run_pure]) <;>
+  simp only [Id.run_pure, Id.run_bind]
+  (repeat' split) <;> (simp only [Id.run_pure]) <;>
     (refine Owes.after (replay _ ?_) (owes_code (h := owes_refl 0 _) _ _)
      infer_instance)
 
@@ -203,7 +191,6 @@ theorem owes_sharedNext (ir : PackedIrProg) (inp : X64Stream.Input) (key : Share
   cases key <;> dsimp only
   · exact (inferInstance : Owes 0 st (st.markTargetHere tid)).after (owes_singleton ..)
   · exact (inferInstance : Owes 0 st (st.markTargetHere tid)).after (owes_emitProbe ..)
-  · infer_instance
   · infer_instance
 
 theorem owes_shared (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Owes 0 st (sharedPhase ir inp st) := by

@@ -217,7 +217,6 @@ theorem repair_run (h : DriverFits ir plan) {x : EmitState} (hT : x.targets = dr
 
 /-- What a task has to satisfy for its replay. All of it is a computation on the program and its plan. -/
 structure Replays (ir : PackedIrProg) (plan : MachPlan) (F : Nat) (d : ColdDeoptTask) : Prop where
-  ordinary : d.loopOoc = none
   linear   : linearDeoptEnd ir d.startPc.toNat d.endPc.toNat = d.endPc.toNat
   takes    : runTakes ir d.startPc.toNat d.endPc.toNat 0 = true
   known    : ∀ q, d.startPc.toNat ≤ q → q < d.endPc.toNat → KnownAt ir q
@@ -242,7 +241,7 @@ theorem slice_replay (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan
         | .cont st1 => Rejoined arch a ir plan vmE ret thunk d st1 (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - toks.length) s'
         | .halt code vm => HaltRel a code vm s'
         | _ => False) := by
-  have X := task_laid h hsw hl R.ordinary R.linear R.takes
+  have X := task_laid h hsw hl R.linear R.takes
   have eo := owed_toNat R.before
   obtain ⟨toks, hrun, htoks, hreach⟩ := call_run h X hS hcfg hgap hir hop hwf himg R.takes R.known (fun t ht => by rw [eo]; exact R.paid t ht)
     hpc (by rw [eo]; exact hfund) (by rw [eo]; exact hL)

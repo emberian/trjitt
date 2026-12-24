@@ -427,13 +427,13 @@ theorem boundOffset_markTargetHere (st : EmitState) (tid : UInt32)
     successor unless the successor follows or the block ends in `ja` or `exit`. -/
 theorem emitX64Block_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat)
     (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32)
-    (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock)
+    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (xmm : X64Xmm.Plan)
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
     (hord : ∀ ooc, ooc? = some ooc → (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind (if childOoc == 0xffffffff then none else nextBlock) =
+      LoopSuperblock.select? ir blk kind =
         none) :
-    emitX64Block ir plan st i blk next? ooc? kind body route childOoc xmm nextBlock =
+    emitX64Block ir plan st i blk next? ooc? kind body route xmm =
       (if (next? == some blk.endPc.toNat || blockEndsUnconditional ir blk) = true then
         emitOrdinaryBlock ir plan
           ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat)
@@ -514,36 +514,30 @@ abbrev jaState (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : Mac
 theorem block_layout {frag : Frag} (hg : FragGrows frag) (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (i : Nat) (blk : MachBlock) (next? : Option Nat) (ooc : UInt32)
     (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
-    (childOoc : UInt32) (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock)
+    (xmm : X64Xmm.Plan)
     {pcJ cuJ len : Nat} {off : Int16}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
     (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind (if childOoc == 0xffffffff then none else nextBlock) =
+      LoopSuperblock.select? ir blk kind =
         none)
     (hs : blk.slices.isEmpty = true) (hcost : 0 < blk.blockMaxCu.toNat)
     (hrun : Run frag ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
     (hend : blk.endPc.toNat ≤ pcJ + 1) (hw : CodeBufFixupsWf st.cb) :
     st.cb.bytes.size ≤
-      (emitX64Block ir plan st i blk next? (some ooc) kind body route childOoc xmm
-        nextBlock).cb.bytes.size ∧
-    ((emitX64Block ir plan st i blk next? (some ooc) kind body route childOoc xmm
-        nextBlock).cb.bytes.size < 2 ^ 32 →
-      X64Ext st.cb (emitX64Block ir plan st i blk next? (some ooc) kind body route childOoc xmm
-        nextBlock).cb ∧
-      CodeBufFixupsWf (emitX64Block ir plan st i blk next? (some ooc) kind body route childOoc
-        xmm nextBlock).cb ∧
+      (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb.bytes.size ∧
+    ((emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb.bytes.size < 2 ^ 32 →
+      X64Ext st.cb (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb ∧
+      CodeBufFixupsWf (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb ∧
       CodeBufFixupsWf (st.cb.markPc blk.startPc.toNat) ∧
       CodeBufFixupsWf (jaState ir plan st blk ooc xmm len).cb ∧
       X64Ext (debitBuf st blk ooc) (emitX64Block ir plan st i blk next? (some ooc) kind body
-        route childOoc xmm nextBlock).cb ∧
+        route xmm).cb ∧
       X64Ext (sliceOp ir (blockEnv plan blk xmm) pcJ cuJ
           (jaState ir plan st blk ooc xmm len).toEmitTasks
           (jaState ir plan st blk ooc xmm len).cb).cb
-        (emitX64Block ir plan st i blk next? (some ooc) kind body route childOoc xmm
-          nextBlock).cb ∧
-      ∀ cb, X64Ext (emitX64Block ir plan st i blk next? (some ooc) kind body route childOoc xmm
-          nextBlock).cb cb →
+        (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb ∧
+      ∀ cb, X64Ext (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb cb →
         Laid frag ir (blockEnv plan blk xmm) cb blk.startPc.toNat
           (debitBuf st blk ooc).bytes.size pcJ (jaState ir plan st blk ooc xmm len).cb.bytes.size
           len) := by
@@ -577,11 +571,9 @@ theorem block_layout {frag : Frag} (hg : FragGrows frag) (ir : PackedIrProg) (pl
     rw [emitOrdinaryBlock_empty ir plan _ blk ooc kind body route xmm hs hcost, withCb_cb,
       withCb_tasks, markTargetHere_cb, hfuel, hgo]
     exact go_last ir (blockEnv plan blk xmm) pcJ cuJ _ _ _ hpcJ (by rw [hja]; exact hend)
-  have hR := emitX64Block_ordinary ir plan st i blk next? (some ooc) kind body route childOoc xmm
-    nextBlock hin (fun _ _ hbr => hord hbr)
+  have hR := emitX64Block_ordinary ir plan st i blk next? (some ooc) kind body route xmm hin (fun _ _ hbr => hord hbr)
   rw [hS] at hR
-  generalize emitX64Block ir plan st i blk next? (some ooc) kind body route childOoc xmm
-    nextBlock = R at hR ⊢
+  generalize emitX64Block ir plan st i blk next? (some ooc) kind body route xmm = R at hR ⊢
   generalize hrJ : sliceOp ir (blockEnv plan blk xmm) pcJ cuJ
     (jaState ir plan st blk ooc xmm len).toEmitTasks (jaState ir plan st blk ooc xmm len).cb = rJ
     at hR hszR hcondR ⊢
@@ -649,14 +641,13 @@ theorem block_trace (a : X64Arch) {E : Effect} {I : PackedIrState → ZellicX86.
     (hq : FragQuiet frag) (hu : FragUnit frag)
     (ir : PackedIrProg) (plan planC : MachPlan) (est : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan)
-    (nextBlock : Option MachBlock) {pcJ cuJ len : Nat} {off : Int16} {cb : CodeBuf}
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16} {cb : CodeBuf}
     {offs : Array UInt32} {ptid : UInt32} (sys : SyscallHandler)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
     (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind (if childOoc == 0xffffffff then none else nextBlock) =
+      LoopSuperblock.select? ir blk kind =
         none)
     (hs : blk.slices.isEmpty = true)
     (hrun : Run frag ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
@@ -666,8 +657,7 @@ theorem block_trace (a : X64Arch) {E : Effect} {I : PackedIrState → ZellicX86.
     (hend : blk.endPc.toNat ≤ pcJ + 1) (hnumJ : pcJ < ir.numSlots)
     (hcostLo : len + 1 ≤ blk.blockMaxCu.toNat) (hcost31 : blk.blockMaxCu.toNat < 2 ^ 31)
     (hw : CodeBufFixupsWf est.cb) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Block ir plan est i blk next? (some ooc) kind body route childOoc xmm
-      nextBlock).cb cb)
+    (ext : X64Ext (emitX64Block ir plan est i blk next? (some ooc) kind body route xmm).cb cb)
     (hsize : cb.bytes.size < 2 ^ 31)
     (himg : (finalizeX64CodeBuf cb offs ptid).1.size < 2 ^ 31)
     (hooc : ooc.toNat < offs.size) (hvooc : ValidX64TargetOff cb offs[ooc.toNat]!.toNat)
@@ -703,8 +693,7 @@ theorem block_trace (a : X64Arch) {E : Effect} {I : PackedIrState → ZellicX86.
       I st' mt.1 → entry st' mt) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
       CfgTrace a.machine Bnd ir planC sys entry halt blk.blockMaxCu.toNat st mt := by
-  obtain ⟨_, hcondR⟩ := block_layout hg ir plan est i blk next? ooc kind body route childOoc xmm
-    nextBlock hin hord hs (by omega) hrun hja hpcJ hend hw
+  obtain ⟨_, hcondR⟩ := block_layout hg ir plan est i blk next? ooc kind body route xmm hin hord hs (by omega) hrun hja hpcJ hend hw
   obtain ⟨_, _, hwH, hwJ, hextD, hextJ, hlaid⟩ := hcondR (by have := ext.bytes.1; omega)
   have hcuJ : cuJ = len := by have := Run.cu_eq hu hrun; omega
   have hJt := run_quiet hq hrun (est.markTargetHere blk.startPc).toEmitTasks
@@ -750,14 +739,13 @@ def coveredIn (planC : MachPlan) : Frag :=
 theorem coveredBlock_trace (a : X64Arch) (base : Addr) (L : X64Site)
     (ir : PackedIrProg) (plan planC : MachPlan) (est : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan)
-    (nextBlock : Option MachBlock) {pcJ cuJ len : Nat} {off : Int16} {cb : CodeBuf}
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16} {cb : CodeBuf}
     {offs : Array UInt32} {ptid : UInt32} (sys : SyscallHandler)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
     (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind (if childOoc == 0xffffffff then none else nextBlock) =
+      LoopSuperblock.select? ir blk kind =
         none)
     (hs : blk.slices.isEmpty = true)
     (hrun : Run (coveredIn planC) ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
@@ -765,8 +753,7 @@ theorem coveredBlock_trace (a : X64Arch) (base : Addr) (L : X64Site)
     (hend : blk.endPc.toNat ≤ pcJ + 1) (hnumJ : pcJ < ir.numSlots)
     (hcostLo : len + 1 ≤ blk.blockMaxCu.toNat) (hcost31 : blk.blockMaxCu.toNat < 2 ^ 31)
     (hw : CodeBufFixupsWf est.cb) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Block ir plan est i blk next? (some ooc) kind body route childOoc xmm
-      nextBlock).cb cb)
+    (ext : X64Ext (emitX64Block ir plan est i blk next? (some ooc) kind body route xmm).cb cb)
     (hsize : cb.bytes.size < 2 ^ 31)
     (himg : (finalizeX64CodeBuf cb offs ptid).1.size < 2 ^ 31)
     (hooc : ooc.toNat < offs.size) (hvooc : ValidX64TargetOff cb offs[ooc.toNat]!.toNat)
@@ -809,7 +796,7 @@ theorem coveredBlock_trace (a : X64Arch) (base : Addr) (L : X64Site)
     (fragGrows_covered.mono (fun _ _ _ _ h => h.1))
     (fragQuiet_covered.mono (fun _ _ _ _ h => h.1))
     (fragUnit_covered.mono (fun _ _ _ _ h => h.1))
-    ir plan planC est i blk next? ooc kind body route childOoc xmm nextBlock sys hin hord hs hrun
+    ir plan planC est i blk next? ooc kind body route xmm sys hin hord hs hrun
     (fun _ h => h.2) hja hpcJ hend hnumJ hcostLo hcost31 hw wf ext hsize himg hooc hvooc hjooc
     htid hv hbound hj hpc hcold hfund hrel hat hI hentry
 
@@ -896,13 +883,12 @@ theorem relaxWf_of_same {cb cb' : CodeBuf} (hb : cb'.bytes = cb.bytes)
 theorem coveredBlock_trace_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     (ir : PackedIrProg) (planE planC : MachPlan) (est : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan)
-    (nextBlock : Option MachBlock) {pcJ cuJ len : Nat} {off : Int16} (sys : SyscallHandler)
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16} (sys : SyscallHandler)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
     (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind (if childOoc == 0xffffffff then none else nextBlock) =
+      LoopSuperblock.select? ir blk kind =
         none)
     (hs : blk.slices.isEmpty = true)
     (hrun : Run (coveredIn planC) ir (blockEnv planE blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
@@ -910,8 +896,7 @@ theorem coveredBlock_trace_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     (hend : blk.endPc.toNat ≤ pcJ + 1) (hnumJ : pcJ < ir.numSlots)
     (hcostLo : len + 1 ≤ blk.blockMaxCu.toNat) (hcost31 : blk.blockMaxCu.toNat < 2 ^ 31)
     (hw : CodeBufFixupsWf est.cb) (wf : X64RelaxFixupsWf (compileX64CodeBuf ir planC).1)
-    (ext : X64Ext (emitX64Block ir planE est i blk next? (some ooc) kind body route childOoc xmm
-      nextBlock).cb (compileX64CodeBuf ir planC).1)
+    (ext : X64Ext (emitX64Block ir planE est i blk next? (some ooc) kind body route xmm).cb (compileX64CodeBuf ir planC).1)
     (hsize : (compileX64CodeBuf ir planC).1.bytes.size < 2 ^ 31)
     (himg : (compileX64 ir planC).code.size < 2 ^ 31)
     (hooc : ooc.toNat < (compileX64CodeBuf ir planC).2.size)
@@ -951,8 +936,7 @@ theorem coveredBlock_trace_compiled (a : X64Arch) (base : Addr) (L : X64Site)
       Inv a.profile.feat L st' mt.1 → entry st' mt) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
       CfgTrace a.machine Bnd ir planC sys entry halt blk.blockMaxCu.toNat st mt :=
-  coveredBlock_trace a base L ir planE planC est i blk next? ooc kind body route childOoc xmm
-    nextBlock (cb := (compileX64CodeBuf ir planC).1) (offs := (compileX64CodeBuf ir planC).2)
+  coveredBlock_trace a base L ir planE planC est i blk next? ooc kind body route xmm (cb := (compileX64CodeBuf ir planC).1) (offs := (compileX64CodeBuf ir planC).2)
     (ptid := (mkFixedTargets ir.numSlots).pcTable) sys hin hord hs hrun hja hpcJ hend hnumJ
     hcostLo hcost31 hw wf ext hsize himg hooc hvooc hjooc htid hv hbound hj hpc hcold hfund hrel
     hat hI hentry
@@ -1162,20 +1146,17 @@ theorem run_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
 theorem block_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
     (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan)
-    (nextBlock : Option MachBlock) {pcJ cuJ len : Nat} {off : Int16}
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
     (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind (if childOoc == 0xffffffff then none else nextBlock) =
+      LoopSuperblock.select? ir blk kind =
         none)
     (hs : blk.slices.isEmpty = true) (hcost : 0 < blk.blockMaxCu.toNat)
     (hrun : Run frag ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
     (hend : blk.endPc.toNat ≤ pcJ + 1) (h : X64RelaxFixupsWf st.cb)
-    (hsize : (emitX64Block ir plan st i blk next? (some ooc) kind body route childOoc xmm
-      nextBlock).cb.bytes.size < 2 ^ 32) :
-    X64RelaxFixupsWf (emitX64Block ir plan st i blk next? (some ooc) kind body route childOoc xmm
-      nextBlock).cb := by
+    (hsize : (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb.bytes.size < 2 ^ 32) :
+    X64RelaxFixupsWf (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb := by
   have hlen := hrun.len_le
   have hfuel : blk.endPc.toNat - blk.startPc.toNat + 1 =
       ((blk.endPc.toNat - blk.startPc.toNat + 1 - len - 1) + 1) + len := by omega
@@ -1204,11 +1185,9 @@ theorem block_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
     rw [emitOrdinaryBlock_empty ir plan _ blk ooc kind body route xmm hs hcost, withCb_cb,
       withCb_tasks, markTargetHere_cb, hfuel, hgo]
     exact go_last ir (blockEnv plan blk xmm) pcJ cuJ _ _ _ hpcJ (by rw [hja]; exact hend)
-  have hR := emitX64Block_ordinary ir plan st i blk next? (some ooc) kind body route childOoc xmm
-    nextBlock hin (fun _ _ hbr => hord hbr)
+  have hR := emitX64Block_ordinary ir plan st i blk next? (some ooc) kind body route xmm hin (fun _ _ hbr => hord hbr)
   rw [hS] at hR
-  generalize emitX64Block ir plan st i blk next? (some ooc) kind body route childOoc xmm
-    nextBlock = R at hR hsize ⊢
+  generalize emitX64Block ir plan st i blk next? (some ooc) kind body route xmm = R at hR hsize ⊢
   generalize sliceOp ir (blockEnv plan blk xmm) pcJ cuJ
     (jaState ir plan st blk ooc xmm len).toEmitTasks (jaState ir plan st blk ooc xmm len).cb = rJ
     at hR hszR hrelR

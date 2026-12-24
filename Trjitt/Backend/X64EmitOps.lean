@@ -1527,26 +1527,6 @@ def cmp64rm (dst base : X64Reg) (disp : Int32) : List ZellicX86.Byte :=
     let b0 := (bytes.push (rexU8 true (dst.val ≥ 8) false (base.val ≥ 8))).push 0x3B
     pushMemRM b0 dst.val base disp
 
-/-- First probe in a slice. The sibling is free until its own probe.
-    The offset is zero extended before the 64-bit addition so an end beyond
-    4 GiB cannot wrap back into the region. Requires a positive signed span. -/
-def emitX64DeadSiblingGuard (b : CodeBuf) (g : WindowGuardPlan) (tbl : Int32)
-    (miss : UInt32) : CodeBuf :=
-  let w := winHostReg g.winSlot
-  let ptr := if g.winSlot == 0 then x64Win1 else x64Win0
-  let b := emitX64WinStart b w g.baseReg g.minOff
-  let b := emitMov64rr b ptr w
-  let b := emitShift64imm b .shr ptr 32
-  let b := emitAlu32ri32 b .cmp ptr 4
-  let b := emitJccFixup b .a miss
-  let b := emitShift32imm b .shl ptr 4
-  let b := emitAdd64rm b ptr rsp frameOffEntryRsp
-  let b := emitMov32rr b rax w
-  let b := emitLea64Disp b rax rax (Int32.ofUInt32 g.span)
-  let b := emitCmp64rm b rax ptr (tbl + 8)
-  let b := emitJccFixup b .a miss
-  emitAdd64rm b w ptr tbl
-
 /-- `SUB r64, [base + disp]` -/
 def sub64rm (dst base : X64Reg) (disp : Int32) : List ZellicX86.Byte :=
   [rexByte true (dst.val ≥ 8) false (base.val ≥ 8), 0x2B#8] ++ encodeMemRM dst.val base disp
@@ -1730,35 +1710,36 @@ def emitX64ExtFast (writable : Bool) (b : CodeBuf) (ctxOff : Int32) : CodeBuf :=
     | none => bytes
 
 /-- What a shared check does with an address outside the flat regions, before it asks a helper: try the
-    `ext_regions` entry the guess table names. The address is in `rdx`, the caller's `rcx` on top of the
+    `ext_regions` entry the guess table names. The address is in `w`, the caller's `o` on top of the
     stack, a return address under it. If the entry holds `span` bytes there (and may be stored to when
-    `write`), this returns the host address in `rdx`. Else it falls through with `rdx` and the stack as at
-    entry. Clobbers `rax` and, on the fall-through, `rcx`. All jumps go to its end. -/
-def emitGuessTry (b : CodeBuf) (write : Bool) (span : UInt32) : CodeBuf :=
-  let b := emitMov64rm b rcx rsp (frameOffCtx + 16)
-  let b := emitGuessSlot b rax rdx rcx
+    `write`), this returns the host address in `w` and `ZF` tells whether it is 0. Else it falls through
+    with `w` and the stack as at entry. Clobbers `rax` and, on the fall-through, `o`. `w` and `o` are `rdx`
+    and `rcx` in either order: the jumps, all to its end, count on their short encodings. -/
+def emitGuessTry (b : CodeBuf) (write : Bool) (span : UInt32) (w o : X64Reg) : CodeBuf :=
+  let b := emitMov64rm b o rsp (frameOffCtx + 16)
+  let b := emitGuessSlot b rax w o
   let b := emitMov32rm b rax rax ctxOffRegionGuess
-  let b := emitCmp64rm b rax rcx ctxOffExtRegionsCount
+  let b := emitCmp64rm b rax o ctxOffExtRegionsCount
   let b := emitJccRel8 b .ae (if write then 55 else 44)
   let b := emitShift64imm b .shl rax 5
-  let b := emitAdd64rm b rax rcx ctxOffExtRegionsPtr         -- `rax := &ext_regions[idx]`
-  let b := emitCmp64rm b rdx rax 0
+  let b := emitAdd64rm b rax o ctxOffExtRegionsPtr         -- `rax := &ext_regions[idx]`
+  let b := emitCmp64rm b w rax 0
   let b := emitJccRel8 b .b (if write then 39 else 28)
-  let b := emitMov32ri b rcx span
-  let b := emitAlu64rr b .add rcx rdx                        -- one past the access
+  let b := emitMov32ri b o span
+  let b := emitAlu64rr b .add o w                        -- one past the access
   let b := emitJccRel8 b .b (if write then 29 else 18)
-  let b := emitSub64rm b rcx rax 0
-  let b := emitCmp64rm b rcx rax 8
+  let b := emitSub64rm b o rax 0
+  let b := emitCmp64rm b o rax 8
   let b := emitJccRel8 b .a (if write then 20 else 9)
   let b :=
     if write then
-      let b := emitMov32rm b rcx rax 24
-      let b := emitAlu32ri32 b .and rcx 3
-      emitJccRel8 (emitAlu32ri32 b .cmp rcx 1) .ne 9
+      let b := emitMov32rm b o rax 24
+      let b := emitAlu32ri32 b .and o 3
+      emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 9
     else b
-  let b := emitSub64rm b rdx rax 0
-  let b := emitAdd64rm b rdx rax 16
-  emitRet (emitPop64 b rcx)
+  let b := emitSub64rm b w rax 0
+  let b := emitAdd64rm b w rax 16
+  emitRet (emitPop64 b o)
 
 /-! ## 7. Shared Out-Of-Line Slow-Path Memory Translation Helpers (Zero Inline Bloat!) -/
 

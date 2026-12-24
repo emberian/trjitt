@@ -30,13 +30,13 @@ def block : MachBlock := plan.blocks[1]!
 def kind : SliceKind := WindowEdges.firstKind block
 
 /-- The selection `emitX64Block` makes for this block. -/
-def loop : Plan := (select? ir block kind plan.blocks[2]?).get (by decide +kernel)
+def loop : Tail := (select? ir block kind).get (by decide +kernel)
 
-theorem selected : select? ir block kind plan.blocks[2]? = some loop :=
+theorem selected : select? ir block kind = some loop :=
   (Option.some_get _).symm
 
 theorem shape :
-    loop.unroll = true ∧ loop.second.isNone = true ∧ loop.first.pc = 3 ∧ loop.first.target = 1 ∧
+    loop.pc = 3 ∧ loop.target = 1 ∧
     block.startPc = 1 ∧ block.endPc = 4 ∧ block.blockMaxCu = 3 ∧ guarded kind = false ∧
     ir.getSlot 1 = .alu64Reg .add 0 1 ∧ ir.getSlot 2 = .alu64Imm .add 1 (-1) ∧
     ir.getSlot 3 = .jcc64Imm .ne 1 (-3) 0 := by
@@ -55,7 +55,7 @@ theorem at_head : head.vm.pc = block.startPc.toNat := by
 
 /-- The guest decomposition on this loop. -/
 theorem batch :
-    Batch ir defaultSyscallHandler (Interior kind (guarded kind)) loop.first block.startPc.toNat
+    Batch ir defaultSyscallHandler (Interior kind (guarded kind)) loop block.startPc.toNat
       block.endPc.toNat block.blockMaxCu.toNat copies.length head :=
   unrollLoopSuperblock_guest selected _ at_head rfl funded
 

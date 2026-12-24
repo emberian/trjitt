@@ -64,8 +64,7 @@ def DynId (B : Nat) (t : EmitState) (tid : UInt32) : Prop :=
 
 /-- Every id a deferred task will bind was allocated during emission. -/
 structure TaskIds (B : Nat) (t : EmitState) : Prop where
-  deopt  : ∀ d ∈ t.coldDeopts, DynId B t d.targetId ∧ DynId B t d.rejoinTgt ∧
-             ∀ e, d.external = some e → DynId B t e.1
+  deopt  : ∀ d ∈ t.coldDeopts, DynId B t d.targetId ∧ DynId B t d.rejoinTgt
   fault  : ∀ f ∈ t.faultStubs, DynId B t f.targetId
   exit   : ∀ e ∈ t.exitStubs, DynId B t e.targetId
   shared : ∀ (k : SharedStub) (v : UInt32), t.sharedStubs[k]? = some v → DynId B t v
@@ -161,8 +160,8 @@ theorem TaskIds.mono {B : Nat} {s t : EmitState} (hs : s.targetOffs.size ≤ t.t
     (h : TaskIds B s) : TaskIds B t where
   deopt := fun d hd => by
     rw [h1] at hd
-    obtain ⟨a, b, c⟩ := h.deopt d hd
-    exact ⟨a.mono hs, b.mono hs, fun e he => (c e he).mono hs⟩
+    obtain ⟨a, b⟩ := h.deopt d hd
+    exact ⟨a.mono hs, b.mono hs⟩
   fault := fun f hf => by rw [h2] at hf; exact (h.fault f hf).mono hs
   exit := fun e he => by rw [h3] at he; exact (h.exit e he).mono hs
   shared := fun k v hv => by rw [h4] at hv; exact (h.shared k v hv).mono hs
@@ -393,8 +392,8 @@ theorem walk_allocFaultStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : N
     refine ⟨fun d hd => ?_, fun f hf => ?_, fun x hx => (hi.exit x hx).mono hle,
       fun key v hv => (hi.shared key v hv).mono hle, ?_, hi.exitNe, fun x hx f hf => ?_, hi.sharedNe,
       hi.sharedExit, fun key v hv f hf => ?_⟩
-    · obtain ⟨a, b, c⟩ := hi.deopt d hd
-      exact ⟨a.mono hle, b.mono hle, fun x hx => (c x hx).mono hle⟩
+    · obtain ⟨a, b⟩ := hi.deopt d hd
+      exact ⟨a.mono hle, b.mono hle⟩
     · rcases Array.mem_push.mp hf with hf | hf
       · exact (hi.fault f hf).mono hle
       · subst hf; exact hnew
@@ -436,8 +435,8 @@ theorem walk_allocExitStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : Na
     refine ⟨fun d hd => ?_, fun f hf => (hi.fault f hf).mono hle, fun x hx => ?_,
       fun key v hv => (hi.shared key v hv).mono hle, hi.faultNe, ?_, fun x hx f hf => ?_, hi.sharedNe,
       fun key v hv x hx => ?_, hi.sharedFault⟩
-    · obtain ⟨a, b, c⟩ := hi.deopt d hd
-      exact ⟨a.mono hle, b.mono hle, fun x hx => (c x hx).mono hle⟩
+    · obtain ⟨a, b⟩ := hi.deopt d hd
+      exact ⟨a.mono hle, b.mono hle⟩
     · rcases Array.mem_push.mp hx with hx | hx
       · exact (hi.exit x hx).mono hle
       · subst hx; exact hnew
@@ -497,8 +496,8 @@ theorem walk_stubFor_self (B : Nat) (st : EmitState) (key : SharedStub) :
       refine ⟨fun d hd => ?_, fun f hf => (hi.fault f hf).mono hle,
         fun x hx => (hi.exit x hx).mono hle, fun k v hv => ?_, hi.faultNe, hi.exitNe, hi.crossNe,
         fun k k' v hv hv' => ?_, fun k v hv x hx => ?_, fun k v hv f hf => ?_⟩
-      · obtain ⟨a, b, c⟩ := hi.deopt d hd
-        exact ⟨a.mono hle, b.mono hle, fun x hx => (c x hx).mono hle⟩
+      · obtain ⟨a, b⟩ := hi.deopt d hd
+        exact ⟨a.mono hle, b.mono hle⟩
       · rw [ins] at hv
         split at hv
         · cases hv; exact hnew _ rfl hS
@@ -558,15 +557,8 @@ instance walk_appendColdRun {B : Nat} {s : EmitState} (st : EmitState) (ir : Pac
     (sp ep cost : Nat) [h : Walk B s st] : Walk B s (st.appendColdRun ir sp ep cost).1 :=
   h.trans (walk_appendColdRun_self B st ir sp ep cost)
 
-/-- The external continuation of a task names a dynamic id. -/
-class DynExt (B : Nat) (s t : EmitState) (e : Option (UInt32 × UInt32 × UInt32)) : Prop where
-  dyn : Small t → Good B s → ∀ x, e = some x → DynId B t x.1
-
-instance dynExt_none {B : Nat} {s t : EmitState} : DynExt B s t none := ⟨by intros; contradiction⟩
-
 instance walk_pushColdDeopt {B : Nat} {s : EmitState} (st : EmitState) (t : ColdDeoptTask)
-    [h : Walk B s st] [d1 : Dyn B s st t.targetId] [d2 : Dyn B s st t.rejoinTgt]
-    [d3 : DynExt B s st t.external] : Walk B s (st.pushColdDeopt t) where
+    [h : Walk B s st] [d1 : Dyn B s st t.targetId] [d2 : Dyn B s st t.rejoinTgt] : Walk B s (st.pushColdDeopt t) where
   cb := by have := h.cb; infer_instance
   size := by
     have := h.size
@@ -579,13 +571,12 @@ instance walk_pushColdDeopt {B : Nat} {s : EmitState} (st : EmitState) (t : Cold
     have g := h.good hS' hs
     have a1 := d1.dyn hS' hs
     have a2 := d2.dyn hS' hs
-    have a3 := d3.dyn hS' hs
     rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
     refine ⟨g.skip, g.base, g.wf, g.valid, ⟨fun d hd => ?_, g.ids.2, g.ids.3, g.ids.4,
       g.ids.5, g.ids.6, g.ids.7, g.ids.8, g.ids.9, g.ids.10⟩⟩
     rcases Array.mem_push.mp hd with hd | hd
     · exact g.ids.1 d hd
-    · subst hd; exact ⟨a1, a2, a3⟩
+    · subst hd; exact ⟨a1, a2⟩
   keep := fun hS hs => by
     have hS' : Small st := by rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact hS
     have := h.keep hS' hs

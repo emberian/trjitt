@@ -55,31 +55,20 @@ theorem walk_array_foldl_mem {B : Nat} {s : EmitState} {α : Type}
 
 theorem walk_deoptNext {B : Nat} {s : EmitState} (ir : PackedIrProg) (inp : X64Stream.Input)
     (t : ColdDeoptTask) (st : EmitState) [h : Walk B s st] (ht : DynAt B s t.targetId)
-    (hr : DynAt B s t.rejoinTgt) (hext : ∀ x, t.external = some x → DynAt B s x.1) :
+    (hr : DynAt B s t.rejoinTgt) :
     Walk B s (deoptNext ir inp t st) := by
   haveI := ht.all
   haveI := hr.all
   unfold deoptNext
-  cases h2 : t.external with
-  | none =>
-    cases h1 : t.loopOoc <;>
-      simp only [Option.isSome_none, Option.isSome_some, Bool.false_eq_true, ↓reduceIte,
-        Id.run_pure, Id.run_bind] <;>
-      (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
-  | some x =>
-    obtain ⟨miss, after, helper⟩ := x
-    haveI := (show DynAt B s miss from hext _ h2).all
-    cases h1 : t.loopOoc <;>
-      simp only [Option.isSome_none, Option.isSome_some, Bool.false_eq_true, ↓reduceIte,
-        Id.run_pure, Id.run_bind] <;>
-      (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
+  simp only [Id.run_pure, Id.run_bind]
+  (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
 
 theorem walk_deoptPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
     Walk B st (deoptPhase ir inp st) := by
   unfold deoptPhase
   refine walk_array_foldl_mem _ _ (fun u t ht hu => ?_) _ (Walk.refl B st)
   haveI := hu
-  exact walk_deoptNext ir inp t u ⟨fun _ hg => (hg.ids.deopt t ht).1⟩ ⟨fun _ hg => (hg.ids.deopt t ht).2.1⟩ fun x hx => ⟨fun _ hg => (hg.ids.deopt t ht).2.2 x hx⟩
+  exact walk_deoptNext ir inp t u ⟨fun _ hg => (hg.ids.deopt t ht).1⟩ ⟨fun _ hg => (hg.ids.deopt t ht).2⟩
 
 /-! ## Out-of-compute descriptors -/
 

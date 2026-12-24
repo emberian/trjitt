@@ -48,17 +48,10 @@ abbrev drvEdges := streamEdges ir inp.headers inp.block
 
 abbrev drvXmm : X64Xmm.Plan := X64Xmm.plan ir inp.headers.size inp.block (drvEdges ir inp)
 
-/-- The planned successor block handed to loop selection. -/
-def childAt (i : Nat) : Option MachBlock :=
-  if i + 1 < inp.headers.size then some (inp.block (i + 1)) else none
-
 /-- Block `i` hands a private body label to block `i + 1`. -/
 def routedAt (i : Nat) : Bool :=
   (drvEdges ir inp)[i]!.reuseNext && i + 1 < inp.headers.size &&
     (oocMap ir inp)[i + 1]! != 0xFFFFFFFF
-
-def childOocAt (i : Nat) : UInt32 :=
-  if i + 1 < (oocMap ir inp).size then (oocMap ir inp)[i + 1]! else 0xffffffff
 
 def kindAt (i : Nat) : SliceKind :=
   if (drvEdges ir inp)[i]!.reuseNext then (drvEdges ir inp)[i]!.kind
@@ -176,9 +169,8 @@ namespace Trjitt.Backend.X64ProgramSim
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke Trjitt.Backend.RegMacro
 
 /-- The block's loop, if the emitter selects one. -/
-abbrev loopOf (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Option LoopSuperblock.Plan :=
+abbrev loopOf (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Option LoopSuperblock.Tail :=
   LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-    (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i)
 
 end Trjitt.Backend.X64ProgramSim
 

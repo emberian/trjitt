@@ -5,9 +5,8 @@ import Trjitt.Backend.X64SingletonExit
 /-!
 # The window stubs of a compiled program
 
-`compiled_resolver`: the window resolver of a compiled program is code that resolves windows. `compiled_external`,
-`compiled_probe`: every external stub and every shared probe a compiled program asked for is where `ExternalBound` and `ProbeBound`
-say, with the resolver behind it.
+`compiled_resolver`: the window resolver of a compiled program is code that resolves windows. `compiled_probe`: every shared
+probe a compiled program asked for is where `ProbeBound` says, with the resolver behind it.
 -/
 
 namespace Trjitt.Backend.X64WinProbeSite
@@ -99,24 +98,6 @@ theorem resolver_ok (h : DriverFits ir plan) (prof : Profile) {env : HostEnv} (h
   rw [L.offset]
   exact resolvesAt hlen ⟨s1, s2⟩
 
-/-- **An external stub of a compiled program.** -/
-theorem compiled_external (h : DriverFits ir plan) (prof : Profile) {env : HostEnv}
-    {g : WindowGuardPlan} {tid : UInt32} (hR : ResolverOk prof env ir plan g.writable)
-    (hk : (sMid ir (drvInp plan)).1.sharedStubs[SharedStub.external g.winSlot g.writable g.span]? = some tid) :
-    ∃ bs, Grew (sMid ir (drvInp plan)).1.cb bs ∧ ExternalBound prof ir.version env (compileX64CodeBuf ir plan).1 bs
-      (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable tid (resolverId (drvTargets ir (drvInp plan)) g.writable) g := by
-  obtain ⟨u, U⟩ := compiled_sharedAt h hk
-  have L := U.label
-  have ecb : (sharedNext ir (drvInp plan) (.external g.winSlot g.writable g.span) tid u).cb =
-      missPart (emitPush64 u.cb (sib g.winSlot)) (winHostReg g.winSlot) (sib g.winSlot) g.span
-        (resolverId (drvTargets ir (drvInp plan)) g.writable) := by
-    have := external_cb (u.markTargetHere tid) g.winSlot g.span (resolverId (drvTargets ir (drvInp plan)) g.writable)
-    rw [markTargetHere_cb] at this
-    exact this
-  rw [ecb] at L
-  exact ⟨u.cb, U.front, { ext := L.ext, wf := L.wf, tidLt := L.lt, tidAt := L.offset, tidIn := L.inside
-                          resLt := hR.lt, resLe := hR.le, resIn := hR.ins, code := hR.code }⟩
-
 /-- The local label of the shared probe, as the emitter binds it. -/
 theorem emitProbe_offs (s : EmitState) (slot : UInt8) (wr : Bool) (span : UInt32) (hs : s.targets.skip = 0)
     (hS : (emitProbe s slot wr span).targetOffs.size < 2 ^ 32) :
@@ -126,7 +107,7 @@ theorem emitProbe_offs (s : EmitState) (slot : UInt8) (wr : Bool) (span : UInt32
   obtain ⟨p1, p2, p3, -⟩ := allocTarget_facts s
   have c1 := X64DriverWalk.allocTarget_cb s
   rw [hs, Nat.add_zero] at p3
-  unfold emitProbe resolveExternal at hS ⊢
+  unfold emitProbe at hS ⊢
   generalize hp : s.allocTarget = p at *
   obtain ⟨P, miss⟩ := p
   dsimp only at hS p1 p2 p3 c1 ⊢
@@ -166,7 +147,7 @@ theorem compiled_probe (h : DriverFits ir plan) (prof : Profile) {env : HostEnv}
     unfold probeHead hitPart lookStub foundPart rowPart tagPart; infer_instance
   have g2 : Grew (probeHead u.cb (winHostReg g.winSlot) (sib g.winSlot) (tblOf g.writable) g.span miss)
       (probeStub u.cb (winHostReg g.winSlot) (sib g.winSlot) (tblOf g.writable) g.span miss
-        (resolverId (drvTargets ir (drvInp plan)) g.writable)) := by unfold probeStub missPart; infer_instance
+        (resolverId (drvTargets ir (drvInp plan)) g.writable) g.writable) := by unfold probeStub probeTry missPart; infer_instance
   have hzc := L.ext.bytes.1
   have hB := h.bytes
   have l2 := g2.le
@@ -181,7 +162,6 @@ theorem compiled_probe (h : DriverFits ir plan) (prof : Profile) {env : HostEnv}
       resLt := hR.lt, resLe := hR.le, resIn := hR.ins, code := hR.code }⟩
 
 #trjitt_verify_axioms resolver_ok
-#trjitt_verify_axioms compiled_external
 #trjitt_verify_axioms compiled_probe
 
 end Compiled

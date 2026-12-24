@@ -53,10 +53,10 @@ def lastSt : EmitState := emitIteration ir p (debit (scalarSt ir p blk t D) blk.
 /-- **What the loop emits.** -/
 def loopEnd : EmitState := (lastSt ir p blk t ooc D).markTargetHere (finishId D)
 
-theorem emitLoop_plain (child : Option (MachBlock × UInt32)) :
-    emitLoop ir p D blk .plain ⟨t, none, true⟩ ooc child = loopEnd ir p blk t ooc D := by
-  unfold emitLoop loopGuards
-  simp only [LoopSuperblock.guarded, LoopSuperblock.copies, List.foldl, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+theorem emitLoop_plain :
+    emitLoop ir p D blk t ooc = loopEnd ir p blk t ooc D := by
+  unfold emitLoop
+  simp only [LoopSuperblock.copies, List.foldl]
   rfl
 
 variable {ir p blk t ooc D} {B : Nat} {L : List Nat} {s : EmitState}
@@ -70,13 +70,13 @@ instance tidy_copy (id : UInt32) (inv : Bool) [Tidy s D] : Tidy s (copySt ir p b
 instance flags_copy (id : UInt32) (inv : Bool) [Flags s D] : Flags s (copySt ir p blk t id inv D) := by unfold copySt; infer_instance
 instance leaves_copy (id : UInt32) (inv : Bool) [Leaves L s D] : Leaves L s (copySt ir p blk t id inv D) := by unfold copySt; infer_instance
 
-theorem tidy_loopEnd : Tidy D (loopEnd ir p blk t ooc D) := by rw [← emitLoop_plain ir p blk t ooc D none]; exact tidy_loop_block ..
-theorem flags_loopEnd : Flags D (loopEnd ir p blk t ooc D) := by rw [← emitLoop_plain ir p blk t ooc D none]; exact flags_loop_block ..
+theorem tidy_loopEnd : Tidy D (loopEnd ir p blk t ooc D) := by rw [← emitLoop_plain ir p blk t ooc D]; exact tidy_loop_block ..
+theorem flags_loopEnd : Flags D (loopEnd ir p blk t ooc D) := by rw [← emitLoop_plain ir p blk t ooc D]; exact flags_loop_block ..
 theorem leaves_loopEnd : Leaves L D (loopEnd ir p blk t ooc D) := by
-  rw [← emitLoop_plain ir p blk t ooc D none]; exact leaves_loop_block ..
+  rw [← emitLoop_plain ir p blk t ooc D]; exact leaves_loop_block ..
 theorem walk_loopEnd : Walk B D (loopEnd ir p blk t ooc D) := by
   haveI : Walk B D D := .refl _ _
-  rw [← emitLoop_plain ir p blk t ooc D none]; infer_instance
+  rw [← emitLoop_plain ir p blk t ooc D]; infer_instance
 
 /-- From the armed state to the last copy nothing is bound. -/
 instance walk_leave : Walk B (armSt D) (leaveSt ir p blk t D) := by
@@ -111,8 +111,7 @@ variable {ir : PackedIrProg} {plan : MachPlan} {i : Nat}
 
 /-- **A block that is emitted as an unrolled loop** is its door, the loop, and what closes an ordinary block. -/
 theorem hot_loop {t : LoopSuperblock.Tail} {ooc : UInt32}
-    (hsel : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-      (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = some ⟨t, none, true⟩)
+    (hsel : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = some t)
     (hk : kindAt ir (drvInp plan) i = .plain) (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
     (hb : (hot ir (drvInp plan) i).2 = none) (hr : routedAt ir (drvInp plan) i = false) :
     (hot ir (drvInp plan) (i + 1)).1 =
@@ -121,17 +120,15 @@ theorem hot_loop {t : LoopSuperblock.Tail} {ooc : UInt32}
   unfold hotNext
   dsimp only
   rw [emitX64Block_split]
-  change blockRest ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) _ _ _ _ _ _ _ _ _ = _
+  change blockRest ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) _ _ _ _ _ _ _ = _
   have er : routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1 = none := by unfold routeAt; rw [hr]; rfl
   unfold blockRest
   have e : (if ((hot ir (drvInp plan) i).2.isSome || (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1).isSome) = true then
         emitOrdinaryBlock ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) (oocTgtAt ir (drvInp plan) i)
           (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2 (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan))
       else match oocTgtAt ir (drvInp plan) i with
-        | some ooc => match LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-            (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) with
-          | some loop => emitLoop ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) (kindAt ir (drvInp plan) i) loop ooc
-              ((if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i).map (·, childOocAt ir (drvInp plan) i))
+        | some ooc => match LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) with
+          | some tail => emitLoop ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) tail ooc
           | none => emitOrdinaryBlock ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) (oocTgtAt ir (drvInp plan) i)
               (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2 (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan))
         | none => emitOrdinaryBlock ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) (oocTgtAt ir (drvInp plan) i)
@@ -139,7 +136,7 @@ theorem hot_loop {t : LoopSuperblock.Tail} {ooc : UInt32}
       loopEnd ir (hotPlan (drvInp plan)) ((drvInp plan).block i) t ooc (doorSt ir (drvInp plan) i) := by
     rw [hb, er, hooc]
     simp only [Option.isSome_none, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
-    rw [hsel, hk]
+    rw [hsel]
     exact emitLoop_plain ..
   exact congrArg (fun X : EmitState => if (nextPcAt (drvInp plan) i == some ((drvInp plan).block i).endPc.toNat ||
     blockEndsUnconditional ir ((drvInp plan).block i)) = true then X else X.withCb fun b => emitLocalBranch b none

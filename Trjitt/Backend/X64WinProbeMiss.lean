@@ -1,5 +1,4 @@
-import Trjitt.Backend.X64WinProbeKit
-import Trjitt.Backend.X64RefreshProofs
+import Trjitt.Backend.X64GuessTry
 
 /-!
 # The code of the shared window probe, and its miss path
@@ -74,16 +73,17 @@ structure LookCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) (
   adj   : P F (add64rm w o d)
   hpop  : P (F + (add64rm w o d).length) (Trjitt.Emit.X64Encoder.pop64 o)
 
-/-- Every instruction of the window probe: the lookup, the test and return of a hit, and the call of the
-    resolver at `T` from the miss path `M`. -/
-structure ProbeCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) (span : UInt32)
+/-- Every instruction of the window probe: the lookup, the test and return of a hit, and at `M` the guessed
+    region entry and behind it the call of the resolver at `T`. -/
+structure ProbeCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) (wr : Bool) (span : UInt32)
     (T A B D F M : Nat) : Prop where
   look  : LookCode P w o d span A B D F M
   htest : P (F + (add64rm w o d).length + (Trjitt.Emit.X64Encoder.pop64 o).length)
             (Trjitt.Emit.X64Encoder.test64rr w w)
   hret  : P (F + (add64rm w o d).length + (Trjitt.Emit.X64Encoder.pop64 o).length + 3)
             Trjitt.Emit.X64Encoder.ret
-  miss  : MissCode P w o span T M
+  tries : TryCode (fun k bs => P (M + k) bs) wr span w o
+  miss  : MissCode P w o span T (M + tryEnd wr)
 
 /-- The surroundings of the stub at its first instruction: the return address at `hp`, the block's
     frame header above it, and the window tables of the entry frame at `top`. -/

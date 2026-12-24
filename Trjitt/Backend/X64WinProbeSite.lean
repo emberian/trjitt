@@ -4,13 +4,9 @@ import Trjitt.Backend.X64JumpRun
 /-!
 # The call of the shared window probe
 
-`sim_probeSite`: the code `emitProbeSite` writes for a slice's second window, or for a first window
-whose span the inline guard cannot encode. It reaches the end of the site with the window register at
+`sim_probeSite`: the code `emitProbeSite` writes for a window of a slice. It reaches the end of the site with the window register at
 the host pointer (`WinAt`), or the miss label. The block invariant, the guest registers, the meter and
 the sibling window register survive both ways.
-
-`sim_externalMiss`: a first window that missed its inline guard asks the ext-region stub and goes back into
-the slice, or on to the slice's cold replay.
 -/
 
 namespace Trjitt.Backend.X64WinProbeSite
@@ -28,7 +24,7 @@ open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64OpSimMem Trjitt.Backend.X64O
 open Trjitt.Backend.X64WinProbeLayout
 open Trjitt.Backend.X64CallKit (Item)
 open Trjitt.Backend.X64StoreFault (Is St Keep FastW fastW_above fastW_other MemFrame ActOk
-  ResolvesAt ProbeEntry ProbeRet probe_run external_run MissCode envOk_of_frame mapped_of_frame loaded_of_frame StackBelow
+  ResolvesAt ProbeEntry ProbeRet probe_run MissCode envOk_of_frame mapped_of_frame loaded_of_frame StackBelow
   stackBelow_push TablesHold.of_bytes TrampOk.of_eq CodeK)
 
 /-- What `emitProbeSite` appends, with `tid` the stub's id. -/
@@ -138,7 +134,7 @@ variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {
 structure ProbeBound (prof : Profile) (ver : Version) (env : HostEnv) (cb bs : CodeBuf)
     (offs : Array UInt32) (ptid tid miss res : UInt32) (g : WindowGuardPlan) : Prop where
   ext   : X64Ext (probeStub bs (winHostReg g.winSlot) (sib g.winSlot) (tblOf g.writable) g.span miss
-            res) cb
+            res g.writable) cb
   wf    : CodeBufFixupsWf bs
   tidLt : tid.toNat < offs.size
   tidAt : offs[tid.toNat]!.toNat = bs.bytes.size
@@ -186,13 +182,14 @@ theorem lookCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int3
   adj := hi _ _ c.adj
   hpop := hi _ _ c.hpop
 
-theorem probeCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int32} {span : UInt32}
+theorem probeCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int32} {wr : Bool} {span : UInt32}
     {T A B D F M : Nat} (hi : ∀ k bs, P k bs → Q k bs)
-    (c : X64StoreFault.ProbeCode P w o d span T A B D F M) :
-    X64StoreFault.ProbeCode Q w o d span T A B D F M where
+    (c : X64StoreFault.ProbeCode P w o d wr span T A B D F M) :
+    X64StoreFault.ProbeCode Q w o d wr span T A B D F M where
   look := lookCode_imp hi c.look
   htest := hi _ _ c.htest
   hret := hi _ _ c.hret
+  tries := c.tries.imp fun k bs h => hi _ _ h
   miss := missCode_imp hi c.miss
 
 theorem codeK_at {feat : Features} {s : State} {hp k : Nat} {img : ByteArray} {bs : List Byte}
@@ -376,7 +373,7 @@ theorem ProbeBound.stub {prof : Profile} (hP : ProbeBound prof ver env cb bs off
       (winHostReg g.winSlot) g.span.toNat g.writable := by
   intro HL m s hp top va hE hl hrip hw
   have hle : hp ≤ env.stack.len := by have := hE.below; have := hE.topIn; omega
-  obtain ⟨B, D, F, C⟩ := probeCode_final (offs := offs) (ptid := ptid) hP.wf wf hsize hP.ext hP.misLt
+  obtain ⟨B, D, F, C⟩ := probeCode_final (pair_slot hslot) (offs := offs) (ptid := ptid) hP.wf wf hsize hP.ext hP.misLt
     hP.misAt hP.resLt hP.resLe
   exact probe_run (pair_slot hslot) rfl hE h0 hlen hl
     (probeCode_imp (fun k bs h => codeK_at hE.env_ok hle hl hlen h) C) hP.code
@@ -385,8 +382,8 @@ theorem ProbeBound.stub {prof : Profile} (hP : ProbeBound prof ver env cb bs off
 theorem ProbeBound.tidLe {prof : Profile} (hP : ProbeBound prof ver env cb bs offs ptid tid miss res g) :
     offs[tid.toNat]!.toNat ≤ cb.bytes.size := by
   have h2 : X64DriverWalk.Grew bs (probeStub bs (winHostReg g.winSlot) (sib g.winSlot) (tblOf g.writable)
-      g.span miss res) := by
-    unfold probeStub missPart probeHead hitPart lookStub foundPart rowPart tagPart; infer_instance
+      g.span miss res g.writable) := by
+    unfold probeStub probeTry missPart probeHead hitPart lookStub foundPart rowPart tagPart; infer_instance
   have h3 := h2.le
   have h4 := hP.ext.bytes.1
   rw [hP.tidAt]
@@ -549,143 +546,11 @@ theorem sim_probeSite (hslot : g.winSlot = 0 ∨ g.winSlot = 1) (hr : g.baseReg.
   · exact hW4.keep (by rw [h5.gpr]) rfl (extMemLayoutEq_refl _)
   · rw [hx, ite_eq_left rfl, h5.gpr]
 
-/-! ## A missed first window -/
-
-/-- What stands at the miss label of `firstProbe`: the call of the ext-region stub, and the way back to
-    the slice when it finds the window. Behind it is the slice's cold replay. -/
-def externalSite (b : CodeBuf) (tid after : UInt32) : CodeBuf :=
-  emitJccRelaxFixup (emitCallFixup b tid) .ne after
-
-/-- The stub `tid` names is the ext-region stub of `g`, emitted at `bs`, and its resolver is at `res`. -/
-structure ExternalBound (prof : Profile) (ver : Version) (env : HostEnv) (cb bs : CodeBuf)
-    (offs : Array UInt32) (ptid tid res : UInt32) (g : WindowGuardPlan) : Prop where
-  ext   : X64Ext (missPart (emitPush64 bs (sib g.winSlot)) (winHostReg g.winSlot) (sib g.winSlot) g.span
-            res) cb
-  wf    : CodeBufFixupsWf bs
-  tidLt : tid.toNat < offs.size
-  tidAt : offs[tid.toNat]!.toNat = bs.bytes.size
-  tidIn : x64RemapOff cb offs offs[tid.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size
-  resLt : res.toNat < offs.size
-  resLe : offs[res.toNat]!.toNat ≤ cb.bytes.size
-  resIn : x64RemapOff cb offs offs[res.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size
-  code  : ResolvesAt prof ver env (finalizeX64CodeBuf cb offs ptid).1
-            (x64RemapOff cb offs offs[res.toNat]!.toNat) g.writable
-
-/-- What the driver writes for the stub key `.external`. -/
-theorem external_cb (es : EmitState) (slot : UInt8) (span res : UInt32) :
-    (resolveExternal (es.withCb fun b => emitPush64 b (sib slot)) (winHostReg slot) (sib slot) span
-      res).cb = missPart (emitPush64 es.cb (sib slot)) (winHostReg slot) (sib slot) span res := by
-  rcases es with ⟨tk, b⟩; rfl
-
-theorem ExternalBound.stub {prof : Profile} (hP : ExternalBound prof ver env cb bs offs ptid tid res g)
-    (hslot : g.winSlot = 0 ∨ g.winSlot = 1) (h0 : 0 < g.span.toNat) (wf : X64RelaxFixupsWf cb)
-    (hsize : cb.bytes.size < 2 ^ 31) (hlen : (finalizeX64CodeBuf cb offs ptid).1.size ≤ env.code.len) :
-    offs[tid.toNat]!.toNat ≤ cb.bytes.size ∧
-    StubAt prof ver cfg env (finalizeX64CodeBuf cb offs ptid).1 (x64RemapOff cb offs offs[tid.toNat]!.toNat)
-      (winHostReg g.winSlot) g.span.toNat g.writable := by
-  have g1 : X64DriverWalk.Grew bs (emitPush64 bs (sib g.winSlot)) := inferInstance
-  have g2 : X64DriverWalk.Grew (emitPush64 bs (sib g.winSlot)) (missPart (emitPush64 bs (sib g.winSlot))
-      (winHostReg g.winSlot) (sib g.winSlot) g.span res) := by unfold missPart; infer_instance
-  have l1 := g1.le
-  have l2 := g2.le
-  have h1 := hP.ext.bytes.1
-  have wp := (g1.ext (by omega) hP.wf).2
-  have xp := (g2.ext (by omega) wp).1.trans hP.ext
-  obtain ⟨hb, ho⟩ := lay_bytes offs ptid hP.wf wf (emitPush64_bytes bs (sib g.winSlot)) rfl xp
-  have hm := missCode_final (offs := offs) (ptid := ptid) wp wf hsize hP.ext hP.resLt hP.resLe
-  rw [ho] at hm
-  refine ⟨by rw [hP.tidAt]; omega, fun HL m s hp top va hE hl hrip hw => ?_⟩
-  have hle : hp ≤ env.stack.len := by have := hE.below; have := hE.topIn; omega
-  have at' := fun (k : Nat) (bs : List Byte) (h : At (finalizeX64CodeBuf cb offs ptid).1 k bs) =>
-    codeK_at (hp := hp) hE.env_ok hle hl hlen h
-  exact external_run (pair_slot hslot) hE h0 hlen hl (at' _ _ hb) (missCode_imp at' hm) hP.code
-    (hl _ hP.resIn).1 (by rw [← hP.tidAt]; exact hrip) hw
-
-/-- **A first window that missed the inline guard.** From the miss label, with the guest address in the
-    window register, the host is back in the slice with the window's host pointer, or at the slice's cold
-    replay with the block state as it was. -/
-theorem sim_externalMiss {after : UInt32} (hslot : g.winSlot = 0 ∨ g.winSlot = 1)
-    (h0 : 0 < g.span.toNat)
-    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hrel : X64Boundary ms.1 st n)
-    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
-    (hlen : (finalizeX64CodeBuf cb offs ptid).1.size ≤ env.code.len)
-    (ext : X64Ext (externalSite b tid after) cb)
-    (hP : ExternalBound a.profile ver env cb bs offs ptid tid res g)
-    (hid : after.toNat < offs.size) (hv : ValidX64TargetOff cb offs[after.toNat]!.toNat)
-    (hin : x64RemapOff cb offs offs[after.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size)
-    (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1
-      (x64RemapOff cb offs b.bytes.size) ms.1)
-    (hva : ms.1.cpu.gpr.get (winHostReg g.winSlot) =
-      (st.vm.getReg g.baseReg + sextInt64 g.minOff.toInt).toBitVec) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
-      MemInv ver cfg a.profile.feat env HL L top st mt.1 ∧ X64Boundary mt.1 st n ∧
-      Keep [rax, winHostReg g.winSlot] ms.1.cpu.gpr mt.1.cpu.gpr ∧
-      (∀ y, xmmLo mt.1 y = xmmLo ms.1 y) ∧
-      ((X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1
-          (x64RemapOff cb offs offs[after.toNat]!.toNat) mt.1 ∧
-        WinAt HL st mt.1 (winHostReg g.winSlot) g.baseReg g.minOff.toInt g.span.toNat g.writable) ∨
-       X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1
-          (x64RemapOff cb offs (externalSite b tid after).bytes.size) mt.1) := by
-  have hwin : winHostReg g.winSlot = rdx ∨ winHostReg g.winSlot = rcx := by
-    rcases hslot with h | h <;> rw [h]
-    · exact Or.inl rfl
-    · exact Or.inr rfl
-  unfold externalSite at ext ⊢
-  generalize hc2 : emitCallFixup b tid = c2 at ext ⊢
-  have ec : X64OpSimCall.Emits b c2 [.rel [0xE8#8] tid] := by
-    rw [← hc2]; exact X64OpSimCall.Emits.via rfl
-  have g2 : X64DriverWalk.Grew b c2 := by rw [← hc2]; infer_instance
-  have g3 : X64DriverWalk.Grew c2 (emitJccRelaxFixup c2 .ne after) := inferInstance
-  have hsz := ext.bytes.1
-  have l2 := g2.le; have l3 := g3.le
-  have w2 := (g2.ext (by omega) hw).2
-  have y2 := (g3.ext (by omega) w2).1.trans ext
-  have hJ := jccSite (offs := offs) (ptid := ptid) .ne w2 wf ext hid hv
-  have hc2in : x64RemapOff cb offs c2.bytes.size < (finalizeX64CodeBuf cb offs ptid).1.size := by
-    rcases hJ with ⟨-, -, -, hb⟩ | ⟨-, hb⟩ <;>
-      · have h1 := hb.1
-        rw [List.length_map] at h1
-        exact Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right (Nat.succ_pos _)) h1
-  obtain ⟨hle, hS⟩ := hP.stub (cfg := cfg) hslot h0 wf hsize hlen
-  obtain ⟨k3, m3, res', run3, hI3, hrel3, hat3, hk3, hv3, hgw, hzf, hwin'⟩ := call_stub
-    (va := st.vm.getReg g.baseReg + sextInt64 g.minOff.toInt) hwin hI hrel ec hw wf hsize y2 hlen hc2in
-    hP.tidLt hle hP.tidIn hS hat hva
-  have small : ∀ o, x64RemapOff cb offs o ≤ o := fun o => x64RemapOff_le_self _ _ _
-  have e1 := small (emitJccRelaxFixup c2 .ne after).bytes.size
-  have e2 := small offs[after.toNat]!.toNat
-  have e3 := hv.1
-  have hp3 := hI3.inv.proc
-  obtain ⟨m4, run4, h4'⟩ := a.of_execSteps (jcc_either_rel8_or_rel32_spec a.profile m3.1 env.code.base _ .ne
-    _ _ _ hat3.2 hat3.1 hrel3.1.1 (fun _ => (hat3.2 _ hin).1) (by omega) (by omega) hJ) m3.2
-  have h4 : StateAt m3.1 m4.1 (if ({ m3.1.cpu.rflags with rf := false } : Rflags).cond X64Cond.ne.code
-    then env.code.base.add (x64RemapOff cb offs offs[after.toNat]!.toNat) else env.code.base.add _)
-    m3.1.cpu.gpr := h4'
-  have hc : ({ m3.1.cpu.rflags with rf := false } : Rflags).cond X64Cond.ne.code = !(res' == 0) := by
-    rw [← hzf]; rfl
-  rw [hc] at h4
-  have hl4 := loadedX64_of_same_mem_pkru hat3.2 (by rw [h4.proc_eq]) h4.pkru_eq
-  refine ⟨_, m4, run3.trans run4, hI3.sameMem (by rw [h4.proc_eq]) h4.pkru_eq (by rw [h4.gprs_eq])
-    (by rw [h4.gprs_eq]) (h4.ac_eq.trans hp3.ac) (by rw [h4.df_eq]; exact hI3.df)
-    (by rw [h4.thread_eq]; exact hp3.shstk) rfl rfl rfl,
-    ⟨⟨h4.tf_false, hrel3.1.2.1, fun i => by rw [h4.gprs_eq]; exact hrel3.1.2.2 i⟩,
-      by rw [h4.gprs_eq]; exact hrel3.2⟩, by rw [h4.gprs_eq]; exact hk3,
-    fun y => by unfold xmmLo; rw [h4.vec_eq, hv3], ?_⟩
-  have hr := h4.rip_eq
-  by_cases hz : res' = 0
-  · rw [show (res' == 0) = true from beq_iff_eq.mpr hz] at hr
-    exact Or.inr ⟨hr, hl4⟩
-  · rw [show (res' == 0) = false from beq_eq_false_iff_ne.mpr hz] at hr
-    refine Or.inl ⟨⟨hr, hl4⟩, winPtr_nowrap hI3.mapped (hwin' hz), ?_⟩
-    rw [h4.gprs_eq, hgw]
-    exact hwin' hz
-
 end Site
 
 #trjitt_verify_axioms emitProbeSite_cb
 #trjitt_verify_axioms enter_stub
 #trjitt_verify_axioms call_stub
 #trjitt_verify_axioms sim_probeSite
-#trjitt_verify_axioms sim_externalMiss
-#trjitt_verify_axioms external_cb
 
 end Trjitt.Backend.X64WinProbeSite

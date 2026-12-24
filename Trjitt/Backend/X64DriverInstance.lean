@@ -271,10 +271,10 @@ instance costs_emitGuessSlot {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (dst src c
   exact costs_emitAlu64rr _ _ _ _ (h := costs_emitAlu32ri32 _ _ _ _ (h := costs_emitShift64imm _ _ _ _
     (h := costs_emitMov64rr _ _ _)))
 
-instance costs_emitGuessTry {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (wr : Bool) (span : UInt32)
-    [h : Costs b₀ b n] : Costs b₀ (emitGuessTry b wr span) (n + 512) := by
+instance costs_emitGuessTry {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (wr : Bool) (span : UInt32) (w o : X64Reg)
+    [h : Costs b₀ b n] : Costs b₀ (emitGuessTry b wr span w o) (n + 512) := by
   refine h.step ?_
-  have hc : Costs b (emitGuessTry b wr span) 512 := by
+  have hc : Costs b (emitGuessTry b wr span w o) 512 := by
     haveI : Costs b b 0 := ⟨Nat.le_refl _⟩
     unfold emitGuessTry
     cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
@@ -575,9 +575,7 @@ theorem fits : DriverFits ir plan := by
   exact fits_of_small ir plan h1 h2 a b c d e f g
 
 theorem block0 : clearAt ir (drvInp plan) 0 = 0 ∧
-    (LoopSuperblock.select? ir ((drvInp plan).block 0) (kindAt ir (drvInp plan) 0)
-      (if childOocAt ir (drvInp plan) 0 == 0xffffffff then none
-        else childAt (drvInp plan) 0)).isNone = true ∧
+    (LoopSuperblock.select? ir ((drvInp plan).block 0) (kindAt ir (drvInp plan) 0)).isNone = true ∧
     ((drvInp plan).block 0).slices.isEmpty = true ∧ machPlanEndsUnit ir plan 0 = false ∧
     machPlanEndsUnit ir plan 1 = false ∧
     ((drvInp plan).block 0).endPc.toNat = 3 := by decide +kernel

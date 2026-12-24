@@ -3,8 +3,7 @@ import Trjitt.Backend.X64WindowEdgeSim
 /-!
 # The guards of a slice on the host
 
-`ride_head`: in front of a guarded slice the host checks the windows, or takes their pointers back from vector registers. If the inline check
-of the first window fails, the resolver is asked. What follows, behind the guards or at the label of the replay, is up to the slice.
+`ride_head`: in front of a guarded slice the host checks the windows, or takes their pointers back from vector registers. What follows, behind the guards or at the label of the replay, is up to the slice.
 -/
 
 namespace Trjitt.Backend.X64ProgramSim
@@ -58,11 +57,11 @@ theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
   have A := after_of_rest hr (hw0.trans wT) ht
   have P := placed_block hF X.starts hi'
   have GS := P.good_at hw0 (wT.trans A.walk)
-  have GP := guard_place hF X.starts hi' sp0 sp1 hw0 GS A
+  have GP := guard_place hF X.starts hi' hw0 GS A
   have I := X.image
   have eimg := image_eq ir plan
   -- the states, and that each is in the final buffer
-  have wF : Walk (fixedIds ir (drvInp plan)) s (firstPart ir plan i s sl g0 g1).1 := by unfold firstPart; infer_instance
+  have wF : Walk (fixedIds ir (drvInp plan)) s (firstPart ir plan i s sl g0 g1) := by unfold firstPart; infer_instance
   have gT : Grew (edgePart ir plan i s sl g0 g1).cb (hot ir (drvInp plan) (i + 1)).1.cb := by
     have g := A.walk.cb; unfold guardOut at g; rw [pushColdDeopt_cb, markTargetHere_cb] at g; exact g
   have idB : (edgePart ir plan i s sl g0 g1).targetOffs.size ≤ (hot ir (drvInp plan) (i + 1)).1.targetOffs.size := by
@@ -80,7 +79,6 @@ theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
   have wGE : Walk (fixedIds ir (drvInp plan)) (guardsPart ir plan i s sl g0 g1) (edgePart ir plan i s sl g0 g1) :=
     (walk_bodyPart hw0 sl g0 g1).trans (walk_edgePart s sl g0 g1)
   have eA : (armed s).cb = s.cb := by rw [X64DriverWalk.allocTarget_cb, X64DriverWalk.allocTarget_cb]
-  obtain ⟨l1, l2, hl⟩ := List.append_of_mem (Array.mem_toList_iff.mpr GP.queued)
   -- behind the guards: the copies, and the body
   have rest : ∀ {k : Nat} {mt : X64Arch.MachineState} {HL : HostLayout} {x : EmitState}, StepN (arch.oracleMachine H) k m (mt, m.2) →
       guardsPart ir plan i s sl g0 g1 = saveWindows x (hintAt ir plan sl.startPc.toNat) → Walk (fixedIds ir (drvInp plan)) s x →
@@ -119,7 +117,7 @@ theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
   -- behind the first guard: the second, if there is one
   have next : ∀ {k : Nat} {mt : X64Arch.MachineState} {HL : HostLayout}, StepN (arch.oracleMachine H) k m (mt, m.2) →
       Inside arch a ir plan vmE HL st (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat)
-        (offAt ir plan (firstPart ir plan i s sl g0 g1).1) mt.1 →
+        (offAt ir plan (firstPart ir plan i s sl g0 g1)) mt.1 →
       Holds HL (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g0 st mt.1 →
       AllHold ir.cfg HL (certsAt ir plan sl.startPc.toNat) st mt.1 →
       Goal := fun {k mt HL} run hin hH hC => by
@@ -140,10 +138,10 @@ theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
         rcases List.mem_cons.mp hx with rfl | hx
         · exact ⟨hH.ptr.keep kr rfl (extMemLayoutEq_refl _), fun hq => by rw [kr, kx]; exact hH.home hq⟩
         · rw [Option.toList_some, List.mem_singleton] at hx; rw [hx]; exact hg
-      obtain ⟨x2, ex2⟩ : ∃ x2, x2 = secondOut (firstPart ir plan i s sl g0 g1).1 g1 (hintAt ir plan sl.startPc.toNat).second
+      obtain ⟨x2, ex2⟩ : ∃ x2, x2 = secondOut (firstPart ir plan i s sl g0 g1) g1 (hintAt ir plan sl.startPc.toNat).second
         (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 s.allocTarget.2 := ⟨_, rfl⟩
       have eg : guardsPart ir plan i s sl g0 g1 = saveWindows x2 (hintAt ir plan sl.startPc.toNat) := by rw [ex2]; rfl
-      have wx1 : Walk (fixedIds ir (drvInp plan)) (firstPart ir plan i s sl g0 g1).1 x2 := by rw [ex2]; infer_instance
+      have wx1 : Walk (fixedIds ir (drvInp plan)) (firstPart ir plan i s sl g0 g1) x2 := by rw [ex2]; infer_instance
       have wx2 : Walk (fixedIds ir (drvInp plan)) x2 (edgePart ir plan i s sl g0 g1) :=
         (by rw [eg]; infer_instance : Walk _ x2 (guardsPart ir plan i s sl g0 g1)).trans wGE
       obtain ⟨wfF, -⟩ := exts wF (wx1.trans wx2)
@@ -152,7 +150,7 @@ theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
       · obtain ⟨f1, f2⟩ := GP.second g hg1 hx
         obtain ⟨bs, ms', hbs, hB⟩ := compiled_probe hF arch.profile (env := oracleEnv a)
           (resolver_ok hF arch.profile (env := oracleEnv a) X.img f2) f1
-        have ep : x2 = emitProbeSite (firstPart ir plan i s sl g0 g1).1 g (spillOf (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g)
+        have ep : x2 = emitProbeSite (firstPart ir plan i s sl g0 g1) g (spillOf (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g)
             s.allocTarget.2 := by
           rw [ex2]
           generalize firstPart ir plan i s sl g0 g1 = f
@@ -169,7 +167,7 @@ theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
         · refine rest run2 eg (wF.trans wx1) ⟨u2, u3, v1⟩ (both (u4 _ ?_) (u5 _ fun _ => ?_) ⟨v2, v3⟩) (hold_past hC hsg u5) <;>
             rcases hs0 with e1 | e1 <;> rcases hsg with e2 | e2 <;> (try exact absurd (e1.trans e2.symm) hdiff) <;> rw [e1, e2] <;> decide
         · exact miss run2 ⟨u2, u3, v1⟩
-      · have ep : x2 = restoreWindow (firstPart ir plan i s sl g0 g1).1 g (hintAt ir plan sl.startPc.toNat).second
+      · have ep : x2 = restoreWindow (firstPart ir plan i s sl g0 g1) g (hintAt ir plan sl.startPc.toNat).second
             (spillOf (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g) s.allocTarget.2 := by
           rw [ex2]
           generalize firstPart ir plan i s sl g0 g1 = f
@@ -186,47 +184,27 @@ theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
   -- the first guard
   obtain ⟨HL, hM, hC⟩ := hK
   rw [C.pc] at hC
-  have wFB : Walk (fixedIds ir (drvInp plan)) (firstPart ir plan i s sl g0 g1).1 (edgePart ir plan i s sl g0 g1) := by
+  have wFB : Walk (fixedIds ir (drvInp plan)) (firstPart ir plan i s sl g0 g1) (edgePart ir plan i s sl g0 g1) := by
     exact (by unfold guardsPart; infer_instance : Walk _ _ (guardsPart ir plan i s sl g0 g1)).trans wGE
   obtain ⟨-, xF⟩ := exts wF wFB
   by_cases hx0 : (hintAt ir plan sl.startPc.toNat).first.xmm = 0
-  · have FP := GP.first hx0
-    have eF := congrArg Prod.fst FP.parts
-    dsimp only at eF
-    rw [eF] at xF next
-    obtain ⟨k1, mt1, r1, r2, r3, -, r5, -, r7⟩ := sim_firstProbe (a := arch) (miss := fpMiss (armed s))
-      (spill := spillOf (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g0) (b := s.cb)
-      hs0 (h.base g0 m0) sp0 sp1 hM C.rel GS.wf I.wf (by rw [← eA, ← fpEnd_cb]; exact xF) FP.miss.lt FP.miss.le I.buf
-      (by rw [eimg]; exact FP.miss.inside) (by rw [eimg]; exact C.at_)
-    rw [eimg, ← eA, ← fpEnd_cb] at r7
-    have run1 := X64Arch.stepN_oracle_of_machine arch H m.2 r1
-    have hC1 := hold_past hC hs0 r5
-    rcases r7 with ⟨v1, v2, v3⟩ | ⟨v1, v2⟩
-    · exact next run1 ⟨r2, r3, v1⟩ ⟨v2, v3⟩ hC1
-    · obtain ⟨bs, hbs, hB⟩ := compiled_external hF arch.profile (env := oracleEnv a)
-        (resolver_ok hF arch.profile (env := oracleEnv a) X.img FP.flag) FP.stub
-      have hx : (replayOf ir plan i s sl g0 g1).external = some (fpMiss (armed s), fpAfter (armed s), (fpStub (armed s) g0).2) := by
-        show (firstPart ir plan i s sl g0 g1).2 = _; rw [FP.parts]
-      obtain ⟨k2, mt2, u1, ux, u2⟩ := external_live X hl rfl hx hB hs0 sp0 FP.after.1 v2 ⟨r2, r3, v1⟩
-      have run2 := run1.trans (X64Arch.stepN_oracle_of_machine arch H m.2 u1)
-      rcases u2 with ⟨u2, u3⟩ | u2
-      · rw [FP.after.2] at u2
-        have wM : Walk (fixedIds ir (drvInp plan)) s (fpMark (armed s) g0) := inferInstance
-        have hSE := wFB.small hSB
-        rw [eF] at hSE
-        have gM : Grew (fpMark (armed s) g0).cb (fpEnd (armed s) g0 (spillOf (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g0)).cb ∧
-            (fpMark (armed s) g0).targetOffs.size ≤
-              (fpEnd (armed s) g0 (spillOf (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g0)).targetOffs.size := by
-          unfold fpEnd
-          split
-          · exact ⟨by rw [X64LayoutProofs.withCb_cb, markTargetHere_cb]; infer_instance, by rw [withCb_tasks, mark_size]; exact Nat.le_refl _⟩
-          · exact ⟨by rw [markTargetHere_cb]; exact .refl _, by rw [mark_size]; exact Nat.le_refl _⟩
-        have wfM := (wM.good ⟨Nat.lt_of_le_of_lt gM.2 hSE.1, Nat.lt_of_le_of_lt gM.1.le hSE.2⟩ GS).wf
-        obtain ⟨k3, mt3, x1, x2, x3, x4⟩ := spill_live X hs0 wfM xF u2 u3
-        exact next (run2.trans (X64Arch.stepN_oracle_of_machine arch H m.2 x1)) x2 x3
-          (hold_past (hold_past (spill := false) hC1 hs0 fun y _ => ux y) hs0 x4)
-      · exact miss run2 u2
-  · have eF : (firstPart ir plan i s sl g0 g1).1 = restoreWindow (armed s) g0 (hintAt ir plan sl.startPc.toNat).first
+  · obtain ⟨f1, f2⟩ := GP.first hx0
+    obtain ⟨bs, ms', hbs, hB⟩ := compiled_probe hF arch.profile (env := oracleEnv a)
+      (resolver_ok hF arch.profile (env := oracleEnv a) X.img f2) f1
+    have eF : firstPart ir plan i s sl g0 g1 = emitProbeSite (armed s) g0
+        (spillOf (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g0) s.allocTarget.2 := by
+      unfold firstPart firstOut; rw [ite_eq_left (beq_iff_eq.mpr hx0)]
+    have eq' := congrArg EmitState.cb eF
+    rw [emitProbeSite_cb] at eq'
+    obtain ⟨k1, mt1, u1, u2, u3, -, u5, u6⟩ := sim_probeSite (a := arch) (cfg := ir.cfg) (b := (armed s).cb) hs0 (h.base g0 m0) sp0 hM C.rel
+      (by rw [eA]; exact GS.wf) I.wf I.buf I.len (by rw [← eq']; exact xF) hB GP.dt.lt GP.dt.le (by rw [eimg]; exact GP.dt.inside)
+      (by rw [eimg, eA]; exact C.at_)
+    rw [eimg, ← eq'] at u6
+    have run1 := X64Arch.stepN_oracle_of_machine arch H m.2 u1
+    rcases u6 with ⟨v1, v2, v3⟩ | v1
+    · exact next run1 ⟨u2, u3, v1⟩ ⟨v2, v3⟩ (hold_past hC hs0 u5)
+    · exact miss run1 ⟨u2, u3, v1⟩
+  · have eF : (firstPart ir plan i s sl g0 g1) = restoreWindow (armed s) g0 (hintAt ir plan sl.startPc.toNat).first
         (spillOf (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g0) s.allocTarget.2 := by
       unfold firstPart firstOut; rw [ite_eq_right (by simpa using hx0)]
     rw [eF] at xF next

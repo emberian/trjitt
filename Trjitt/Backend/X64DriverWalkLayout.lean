@@ -119,7 +119,7 @@ macro "walk_tail" : tactic => `(tactic| (
       (repeat' split) <;> simp only [Id.run_pure, stepVal] <;> infer_instance
     -- hot blocks
     refine forIn_range_inv
-      (fun r : EmitState × Option UInt32 × Option MachBlock => Grew E₀ r.1.cb)
+      (fun r : EmitState × Option UInt32 => Grew E₀ r.1.cb)
       _ _ _ ?_ ?_
     rotate_left
     · intro i r hs
@@ -221,13 +221,12 @@ open Trjitt.Backend.Arm64SliceSim (ContPath)
 theorem coveredBlock_trace_compiled_wf (a : X64Arch) (base : Addr) (L : X64Site)
     (ir : PackedIrProg) (planE planC : MachPlan) (est : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan)
-    (nextBlock : Option MachBlock) {pcJ cuJ len : Nat} {off : Int16} (sys : SyscallHandler)
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16} (sys : SyscallHandler)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
     (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind (if childOoc == 0xffffffff then none else nextBlock) =
+      LoopSuperblock.select? ir blk kind =
         none)
     (hs : blk.slices.isEmpty = true)
     (hrun : Run (coveredIn planC) ir (blockEnv planE blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
@@ -235,8 +234,7 @@ theorem coveredBlock_trace_compiled_wf (a : X64Arch) (base : Addr) (L : X64Site)
     (hend : blk.endPc.toNat ≤ pcJ + 1) (hnumJ : pcJ < ir.numSlots)
     (hcostLo : len + 1 ≤ blk.blockMaxCu.toNat) (hcost31 : blk.blockMaxCu.toNat < 2 ^ 31)
     (hw : CodeBufFixupsWf est.cb)
-    (ext : X64Ext (emitX64Block ir planE est i blk next? (some ooc) kind body route childOoc xmm
-      nextBlock).cb (compileX64CodeBuf ir planC).1)
+    (ext : X64Ext (emitX64Block ir planE est i blk next? (some ooc) kind body route xmm).cb (compileX64CodeBuf ir planC).1)
     (hsize : (compileX64CodeBuf ir planC).1.bytes.size < 2 ^ 31)
     (himg : (compileX64 ir planC).code.size < 2 ^ 31)
     (hooc : ooc.toNat < (compileX64CodeBuf ir planC).2.size)
@@ -276,8 +274,7 @@ theorem coveredBlock_trace_compiled_wf (a : X64Arch) (base : Addr) (L : X64Site)
       Inv a.profile.feat L st' mt.1 → entry st' mt) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
       CfgTrace a.machine Bnd ir planC sys entry halt blk.blockMaxCu.toNat st mt :=
-  coveredBlock_trace_compiled a base L ir planE planC est i blk next? ooc kind body route childOoc
-    xmm nextBlock sys hin hord hs hrun hja hpcJ hend hnumJ hcostLo hcost31 hw
+  coveredBlock_trace_compiled a base L ir planE planC est i blk next? ooc kind body route xmm sys hin hord hs hrun hja hpcJ hend hnumJ hcostLo hcost31 hw
     (relaxWf_compileX64CodeBuf ir planC (Nat.lt_trans hsize (by decide))) ext hsize himg hooc hvooc
     hjooc htid hv hbound hj hpc hcold hfund hrel hat hI hentry
 

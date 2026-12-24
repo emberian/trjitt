@@ -72,16 +72,8 @@ def scan (ir : PackedIrProg) (kind : SliceKind) (allowMemory : Bool)
       else none
     else none
 
-/-- A conditional second block can be reached independently. The fast path
-    receives a private copy, leaving all canonical ingress checks intact. -/
-structure Plan where
-  first : Tail
-  second : Option Tail
-  unroll : Bool
-  deriving Inhabited
-
-def select? (ir : PackedIrProg) (b : MachBlock) (kind : SliceKind)
-    (_child : Option MachBlock) : Option Plan := do
+/-- The latch of a short plain block that branches to its own start. The emitter unrolls it. -/
+def select? (ir : PackedIrProg) (b : MachBlock) (kind : SliceKind) : Option Tail := do
   let start := b.startPc.toNat
   let stop := b.endPc.toNat
   let len := stop - start
@@ -96,7 +88,7 @@ def select? (ir : PackedIrProg) (b : MachBlock) (kind : SliceKind)
   guard (len ≤ 12 && b.slices.all (·.kind == .plain))
   let t ← scan ir kind false stop len start b.blockMaxCu.toNat
   guard (t.target == start)
-  return ⟨t, none, true⟩
+  return t
 
 /-- The exact slots traversed by a successful scan. -/
 inductive Visited (ir : PackedIrProg) (stop : Nat) : Nat → Nat → Prop

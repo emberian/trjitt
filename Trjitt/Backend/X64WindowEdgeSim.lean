@@ -492,10 +492,10 @@ theorem body_lands (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {i 
   have eG : guardOut ir plan i s sl g0 g1 = ((emitCoveredEdge ir (hotPlan (drvInp plan)) (emitX64SliceBody ir (hotPlan (drvInp plan))
       ((guardsPart ir plan i s sl g0 g1).markTargetHere id) sl.startPc.toNat (guardStop ir plan i g1 sl) ((drvInp plan).block i).blockMaxCu.toNat
       sl.cuConsumedBefore.toNat (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 false (drvXmm ir (drvInp plan)))
-      sl.endPc.toNat (slRoute ir plan i sl)).markTargetHere s.allocTarget.1.allocTarget.2).pushColdDeopt (replayOf ir plan i s sl g0 g1) := by
+      sl.endPc.toNat (slRoute ir plan i sl)).markTargetHere s.allocTarget.1.allocTarget.2).pushColdDeopt (replayOf ir plan i s sl g1) := by
     unfold guardOut edgePart bodyPart; rw [hSb]; rfl
   generalize guardsPart ir plan i s sl g0 g1 = q at *
-  generalize replayOf ir plan i s sl g0 g1 = d at eG
+  generalize replayOf ir plan i s sl g1 = d at eG
   have gE : Grew q.cb (guardOut ir plan i s sl g0 g1).cb := by
     rw [eG, pushColdDeopt_cb, markTargetHere_cb]
     have : Grew q.cb (q.markTargetHere id).cb := by rw [markTargetHere_cb]; exact .refl _

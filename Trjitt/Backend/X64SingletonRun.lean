@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64GuessTry
+import Trjitt.Backend.X64WinProbeSite
 
 /-!
 # The stub of a lone window access on x86-64, instruction by instruction
@@ -98,7 +98,7 @@ structure LoneCode (img : ByteArray) (off : UInt32 → Nat) (d : Int32) (wr : Bo
   look : LookCode (fun k bs => X64BytesAt img k (bs.map byteToU8)) rdx rcx d span A B D F M
   ret  : X64BytesAt img (F + (add64rm rdx rcx d).length + (Trjitt.Emit.X64Encoder.pop64 rcx).length)
            (Trjitt.Emit.X64Encoder.ret.map byteToU8)
-  tries : ItemsAt img off M (tryItems wr span)
+  tries : ItemsAt img off M (tryItems wr span rdx rcx)
   ask  : ItemsAt img off (M + tryEnd wr) (askItems span helper)
   je   : JccP (fun k bs => X64BytesAt img k (bs.map byteToU8))
            (M + tryEnd wr + X64CallKit.itemsLen (askItems span helper))
@@ -545,11 +545,11 @@ theorem lone_run {wr : Bool} {va : UInt64}
   rintro s1 (⟨ov, av, mem, cf, zf, h⟩ | ⟨av, res, mem, cf, zf, h, hW⟩)
   · obtain ⟨q, rfl⟩ : ∃ q, hp = q + 8 := ⟨hp - 8, by have := hE.room; omega⟩
     rw [Nat.add_sub_cancel] at h hal
-    have T := (tryCode_of_items C.tries).imp (Q := fun k bs => CodeK a.profile.feat ⟨s, FastW env (q + 8), env.stack⟩
+    have T := (tryCode_of_items hwo C.tries).imp (Q := fun k bs => CodeK a.profile.feat ⟨s, FastW env (q + 8), env.stack⟩
       (Addr.add (Addr.add env.code.base M) k) bs) (fun k bs h => by rw [addr_add_add]; exact code h)
-    refine X64Arch.OReach.trans (oreach_of_exec (try_run (HL := HL) henv (by omega) hE.ctx hE.ret hE.mapped
+    refine X64Arch.OReach.trans (oreach_of_exec (try_run (HL := HL) hwo henv (by omega) hE.ctx hE.ret hE.mapped
       (by rw [addr_add_add]; exact (hload _ hMend).1) T (by rw [addr_add_zero]; exact h))) ?_
-    rintro s2 (⟨av', res, cf', zf', ht, hf, hW⟩ | ⟨cx, av', cf', zf', h2⟩)
+    rintro s2 (⟨av', res, cf', ht, hf, hW⟩ | ⟨cx, av', cf', zf', h2⟩)
     · refine oreach_of_exec (ExecReach.refl ?_)
       refine .hit (after_of_fast hE hsv htr hload hlen (Nat.le_refl _) ht.tf ht.ac (ht.df.trans hE.df) ht.shstk
         (by rw [ht.gpr]; exact pr_sp hwo) ht.pkru (by rw [ht.mem]; exact hf) ht.vec) ht.rip ?_

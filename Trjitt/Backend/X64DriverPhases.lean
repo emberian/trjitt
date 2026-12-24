@@ -90,8 +90,8 @@ def routeAt (i : Nat) (s : EmitState) : Option (UInt32 × UInt32 × UInt32) :=
 /-- One iteration of the block loop. -/
 def hotNext (i : Nat) (r : EmitState × Option UInt32) : EmitState × Option UInt32 :=
   (emitX64Block ir (hotPlan inp) (blockIn ir inp i r.1) i (inp.block i) (nextPcAt inp i)
-    (oocTgtAt ir inp i) (kindAt ir inp i) r.2 (routeAt ir inp i r.1) (childOocAt ir inp i)
-    (drvXmm ir inp) (childAt inp i),
+    (oocTgtAt ir inp i) (kindAt ir inp i) r.2 (routeAt ir inp i r.1)
+    (drvXmm ir inp),
    (routeAt ir inp i r.1).map Prod.fst)
 
 /-- The state in front of block `i`, and the private label the previous block branches to. -/
@@ -105,18 +105,7 @@ def hot : Nat → EmitState × Option UInt32
 def deoptNext (t : ColdDeoptTask) (s0 : EmitState) : EmitState := Id.run do
   let plan := inp.info
   let mut s := s0
-  if t.loopOoc.isSome then
-    s := s.markTargetHere t.rejoinTgt
-    let pc := t.endPc.toNat
-    let op := ir.getSlot pc
-    s := emitX64Op ir plan s pc op op.maxCu 0 false false
-    let dest := resolveJumpTarget (drvTargets ir inp) t.blockEndPc.toNat
-    s := s.withCb fun b => emitJmpRelaxFixup b dest
-  if let some (miss, after, helper) := t.external then
-    s := s.markTargetHere miss
-    s := s.withCb fun b => emitJccRelaxFixup (emitCallFixup b helper) .ne after
   s := s.markTargetHere t.targetId
-  if let some ooc := t.loopOoc then s := debit s t.blockMaxCu ooc
   let sp := t.startPc.toNat
   let ep := t.endPc.toNat
   let (s0, poolOff, compact) := if linearDeoptEnd ir sp ep == ep then s.appendColdRun ir sp ep 0 else (s, 0, false)
@@ -161,10 +150,6 @@ def sharedNext (key : SharedStub) (tid : UInt32) (s : EmitState) : EmitState :=
   match key with
   | .singleton wr span => emitSingleton s wr span
   | .window slot wr span => emitProbe s slot wr span
-  | .external slot wr span =>
-    let other := if slot == 0 then x64Win1 else x64Win0
-    let resolver := if wr then (drvTargets ir inp).winExtStore else (drvTargets ir inp).winExtLoad
-    resolveExternal (s.withCb fun b => emitPush64 b other) (winHostReg slot) other span resolver
   | .direct callee =>
     s.withCb fun b =>
       let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
@@ -431,10 +416,6 @@ theorem forIn_hashMap_foldl {α β γ : Type} [BEq α] [Hashable α] (g : γ →
   rw [Std.HashMap.forIn_eq_forIn_toList]
   exact forIn_list_foldl g f hs _ _
 
-/-- The block the loop carries into iteration `i`. -/
-def blockOpt (inp : X64Stream.Input) (i : Nat) : Option MachBlock :=
-  if i < inp.headers.size then some (inp.block i) else none
-
 /-- **The phases compose to `layout 1`.** -/
 theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
     layout 1 ir inp =
@@ -455,16 +436,13 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
   -- hot blocks
   have h33 : st33 = sHot ir inp := by
     have key := forIn_range_states inp.headers.size
-      (fun i => ((hot ir inp i).1, (hot ir inp i).2, blockOpt inp i))
+      (fun i => ((hot ir inp i).1, (hot ir inp i).2))
     subst hinp
-    change (forIn [0:headers.size] (st34, none, if 0 < headers.size then some (getBlock 0) else none)
+    change (forIn [0:headers.size] (st34, none)
       _ : Id _).run.1 = _
     rw [h34]
     refine congrArg Prod.fst (key _ ?_)
     intro i hi
-    have hb : blockOpt ⟨plan, headers, callx, getBlock⟩ i = some (getBlock i) := by
-      simp only [blockOpt]; rw [ite_eq_left hi]
-    simp only [hb, Option.getD_some]
     cases hr : routedAt ir ⟨plan, headers, callx, getBlock⟩ i with
     | true =>
       have hr' : (edges[i]!.reuseNext && decide (i + 1 < n) && blockOocMap[i + 1]! != 4294967295) = true := hr
@@ -488,9 +466,7 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
     intro t s
     unfold deoptNext
     simp only [← hT]
-    cases h1 : t.loopOoc <;> cases h2 : t.external <;>
-      simp only [Option.isSome_none, Option.isSome_some, Bool.false_eq_true, ↓reduceIte] <;>
-      (split <;> first | rfl | (split <;> rfl))
+    split <;> first | rfl | (split <;> rfl)
   -- cold descriptors
   have h31 : st31 = oocState ir inp st32 numColdOoc := by
     subst hinp

@@ -264,8 +264,6 @@ instance big_emitX64SubSpanChunks {b₀ : CodeBuf} (chunks : List Int32) (b : Co
     Big b₀ (emitX64SubSpanChunks b chunks miss) := h.then (inferInstance : Grew b (emitX64SubSpanChunks b chunks miss))
 instance big_emitX64IndexedWinGuard {b₀ : CodeBuf} (b : CodeBuf) (g : WindowGuardPlan) (t : Int32) (miss : UInt32) (ic sp : Bool) [h : Big b₀ b] :
     Big b₀ (emitX64IndexedWinGuard b g t miss ic sp) := h.then (inferInstance : Grew b (emitX64IndexedWinGuard b g t miss ic sp))
-instance big_emitX64DeadSiblingGuard {b₀ : CodeBuf} (b : CodeBuf) (g : WindowGuardPlan) (tbl : Int32) (miss : UInt32) [h : Big b₀ b] :
-    Big b₀ (emitX64DeadSiblingGuard b g tbl miss) := h.then (inferInstance : Grew b (emitX64DeadSiblingGuard b g tbl miss))
 instance big_emitX64Alu64Imm {b₀ : CodeBuf} (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm : Int32) (z o : UInt32) [h : Big b₀ b] :
     Big b₀ (emitX64Alu64Imm ver b op dst imm z o).1 := h.then (inferInstance : Grew b (emitX64Alu64Imm ver b op dst imm z o).1)
 instance big_emitX64Alu64Reg {b₀ : CodeBuf} (b : CodeBuf) (op : AluOp) (dst src : Reg) (z o : UInt32) [h : Big b₀ b] :
@@ -330,9 +328,6 @@ instance big_movqFrom {b₀ : CodeBuf} (b : CodeBuf) (r : X64Reg) (x : UInt8) [g
   rcases b with ⟨bs, _, _⟩; show bs.size + 5 ≤ (pushMovq bs _ _ _).size; rw [pushMovq_size]; omega)
 instance big_ite {b₀ x y : CodeBuf} {c : Prop} [Decidable c] [h1 : Big b₀ x] [h2 : Big b₀ y] :
     Big b₀ (if c then x else y) := by split <;> assumption
-instance big_dead {b₀ : CodeBuf} (b : CodeBuf) (g : WindowGuardPlan) (tbl : Int32) (miss : UInt32) [Grew b₀ b] :
-    Big b₀ (emitX64DeadSiblingGuard b g tbl miss) := by unfold emitX64DeadSiblingGuard; dsimp only; infer_instance
 
-#trjitt_verify_axioms big_dead
 
 end Trjitt.Backend.X64DriverTotal

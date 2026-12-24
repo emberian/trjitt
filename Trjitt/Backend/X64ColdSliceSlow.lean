@@ -203,12 +203,12 @@ theorem slow_body (X : Setting arch a ir plan fast H) {S0 S1 : EmitState}
     · exact .inr ⟨code, vm, vm', mu, _, .later t1 u1, u0, t2.trans u2, u3⟩
 
 /-- **The code of a replay the stepper does not take**: the slice again without its guards, the repair and the jump back. -/
-theorem copy_split {l1 : List ColdDeoptTask} {d : ColdDeoptTask} (ho : d.loopOoc = none)
+theorem copy_split {l1 : List ColdDeoptTask} {d : ColdDeoptTask}
     (hno : linearDeoptEnd ir d.startPc.toNat d.endPc.toNat = d.endPc.toNat → runTakes ir d.startPc.toNat d.endPc.toNat 0 = false) :
     ∃ x : EmitState, x.cb = (entrySt ir plan l1 d).cb ∧ Walk (fixedIds ir (drvInp plan)) (entrySt ir plan l1 d) x ∧
       deoptNext ir (drvInp plan) d (deoptAt ir plan l1) = (repairReplay (goE ir (slowEnv ir plan d.endPc.toNat d.blockMaxCu.toNat) d.startPc.toNat
         d.cuConsumedBefore.toNat (d.endPc.toNat - d.startPc.toNat + 1) x.toEmitTasks x.cb) (hintOf ir plan d)).withCb fun b => emitJmpRelaxFixup b d.rejoinTgt := by
-  rw [deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1) ho]
+  rw [deoptNext_split ir (drvInp plan) d (deoptAt ir plan l1)]
   show ∃ x : EmitState, _ ∧ _ ∧ deoptTail ir (drvInp plan) d (entrySt ir plan l1 d) = _
   by_cases he : linearDeoptEnd ir d.startPc.toNat d.endPc.toNat = d.endPc.toNat
   · have hc : ((entrySt ir plan l1 d).appendColdRun ir d.startPc.toNat d.endPc.toNat 0).2.2 = false := by
@@ -231,7 +231,7 @@ theorem copy_split {l1 : List ColdDeoptTask} {d : ColdDeoptTask} (ho : d.loopOoc
 
 /-- **The unguarded copy of a slice**, from the label its guards branch to. -/
 theorem slice_slow (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
-    (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) (ho : d.loopOoc = none)
+    (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2)
     (hno : runTakes ir d.startPc.toNat d.endPc.toNat 0 = false)
     (hc : d.cuConsumedBefore.toNat + blockCuSum ir d.startPc.toNat d.endPc.toNat ≤ d.blockMaxCu.toNat) (hb : d.blockMaxCu.toNat < 2 ^ 31) {F : Nat}
     (hfit : ∀ f ∈ (hintOf ir plan d).repair, f.xmm.toNat < 16 ∧ frameFits F .b8 f.off = true) {gs : List WindowGuardPlan}
@@ -243,10 +243,10 @@ theorem slice_slow (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeoptTa
     (hL : LiveIn arch a ir plan vmE (finalAt ir plan d.targetId.toNat) t (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat) s) :
     X64Arch.OReach arch H s (SliceEnd arch a ir plan sys vmE (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) d t) := by
   have h := X.cov.fits
-  obtain ⟨P, lab, hT⟩ := task_placed h X.starts hl ho
+  obtain ⟨P, lab, hT⟩ := task_placed h X.starts hl
   have rej := task_rejoin h (d := d) (Array.mem_toList_iff.mp (by rw [hl]; exact List.mem_append_right _ List.mem_cons_self))
   -- the emission
-  obtain ⟨x, ecb, wx, eN⟩ := copy_split (ir := ir) (plan := plan) (l1 := l1) (d := d) ho fun _ => hno
+  obtain ⟨x, ecb, wx, eN⟩ := copy_split (ir := ir) (plan := plan) (l1 := l1) (d := d) fun _ => hno
   obtain ⟨y, hy⟩ : ∃ y, y = goE ir (slowEnv ir plan d.endPc.toNat d.blockMaxCu.toNat) d.startPc.toNat d.cuConsumedBefore.toNat
     (d.endPc.toNat - d.startPc.toNat + 1) x.toEmitTasks x.cb := ⟨_, rfl⟩
   rw [← hy] at eN

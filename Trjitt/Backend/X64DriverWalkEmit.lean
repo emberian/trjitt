@@ -308,18 +308,9 @@ instance grew_emitProbeSite {b₀ : CodeBuf} (st : EmitState) (g : WindowGuardPl
     (deopt : UInt32) [Grew b₀ st.cb] : Grew b₀ (emitProbeSite st g spill deopt).cb := by
   unfold emitProbeSite; dsimp only; infer_instance
 
-instance grew_resolveExternal {b₀ : CodeBuf} (st : EmitState) (w other : X64Reg)
-    (span resolver : UInt32) [Grew b₀ st.cb] :
-    Grew b₀ (resolveExternal st w other span resolver).cb := by
-  unfold resolveExternal; dsimp only; infer_instance
-
 instance grew_emitProbe {b₀ : CodeBuf} (st : EmitState) (slot : UInt8) (write : Bool)
     (span : UInt32) [Grew b₀ st.cb] : Grew b₀ (emitProbe st slot write span).cb := by
   unfold emitProbe; dsimp only; infer_instance
-
-instance grew_firstProbe {b₀ : CodeBuf} (st : EmitState) (g : WindowGuardPlan) (spill : Bool)
-    (deopt : UInt32) [Grew b₀ st.cb] : Grew b₀ (firstProbe st g spill deopt).1.cb := by
-  unfold firstProbe; dsimp only; infer_instance
 
 instance grew_emitCoveredEdge {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (pc : Nat) (route : Option (UInt32 × UInt32 × UInt32)) [Grew b₀ st.cb] :
@@ -373,29 +364,21 @@ instance grew_debit {b₀ : CodeBuf} (st : EmitState) (cost ooc : UInt32) [Grew 
     Grew b₀ (debit st cost ooc).cb := by
   unfold debit; infer_instance
 
-instance grew_loopGuards {b₀ : CodeBuf} (st : EmitState) (blk : MachBlock) (kind : SliceKind)
-    (ooc : UInt32) [Grew b₀ st.cb] : Grew b₀ (loopGuards st blk kind ooc).cb := by
-  unfold loopGuards
-  cases kind <;> dsimp only <;> infer_instance
-
 instance grew_emitIteration {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (blk : MachBlock) (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool))
     [Grew b₀ st.cb] : Grew b₀ (emitIteration ir plan st blk tail redirect).cb := by
   unfold emitIteration; dsimp only; infer_instance
 
 instance grew_emitLoop {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (kind : SliceKind) (loop : LoopSuperblock.Plan) (ooc : UInt32)
-    (child : Option (MachBlock × UInt32)) [Grew b₀ st.cb] :
-    Grew b₀ (emitLoop ir plan st blk kind loop ooc child).cb := by
+    (blk : MachBlock)
+    (tail : LoopSuperblock.Tail) (ooc : UInt32) [Grew b₀ st.cb] :
+    Grew b₀ (emitLoop ir plan st blk tail ooc).cb := by
   unfold emitLoop
-  rcases child with _ | ⟨c, cold⟩ <;> dsimp only <;> split <;> first
-    | infer_instance
-    | (generalize hX : List.foldl _ _ _ = X
-       have hG : Grew b₀ X.cb := by
-         rw [← hX]
-         exact grew_list_foldl _ (fun s a hs => by haveI := hs; (try dsimp only); infer_instance) _ _
-           inferInstance
-       infer_instance)
+  dsimp only
+  generalize hX : List.foldl _ _ _ = X
+  haveI : Grew b₀ X.cb := by
+    rw [← hX]; simp only [LoopSuperblock.copies, List.foldl]; infer_instance
+  infer_instance
 
 instance grew_emitOrdinaryBlock {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32) (kind : SliceKind)
@@ -416,28 +399,27 @@ instance grew_emitOrdinaryBlock {b₀ : CodeBuf} (ir : PackedIrProg) (plan : Mac
     superblock, with or without the jump to a non-adjacent successor. -/
 instance grew_emitX64Block {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (i : Nat) (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32)
-    (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock) [Grew b₀ st.cb] :
-    Grew b₀ (emitX64Block ir plan st i blk next? ooc? kind body route childOoc xmm nextBlock).cb := by
+    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (xmm : X64Xmm.Plan) [Grew b₀ st.cb] :
+    Grew b₀ (emitX64Block ir plan st i blk next? ooc? kind body route xmm).cb := by
   unfold emitX64Block
   dsimp only
   by_cases hin : ((X64Xmm.hint xmm blk.startPc.toNat).incoming == 0) = true
   · simp only [hin, ↓reduceIte]
     cases ooc? <;> dsimp only <;> first
       | infer_instance
-      | (generalize LoopSuperblock.select? ir blk kind _ = sel
+      | (generalize LoopSuperblock.select? ir blk kind = sel
          cases sel <;> dsimp only <;> infer_instance)
   · simp only [hin, Bool.false_eq_true, ↓reduceIte]
     cases ooc? <;> dsimp only <;> first
       | infer_instance
-      | (generalize LoopSuperblock.select? ir blk kind _ = sel
+      | (generalize LoopSuperblock.select? ir blk kind = sel
          cases sel <;> dsimp only <;> infer_instance)
 
 theorem grows_emitX64Block (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan)
-    (nextBlock : Option MachBlock) :
-    Grows fun st => emitX64Block ir plan st i blk next? ooc? kind body route childOoc xmm nextBlock :=
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
+    Grows fun st => emitX64Block ir plan st i blk next? ooc? kind body route xmm :=
   fun _ => inferInstance
 
 #trjitt_verify_axioms Grows.comp
@@ -450,7 +432,6 @@ theorem grows_emitX64Block (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (blk 
 #trjitt_verify_axioms grew_goE
 #trjitt_verify_axioms grows_emitX64SliceBody
 #trjitt_verify_axioms grew_emitProbe
-#trjitt_verify_axioms grew_firstProbe
 #trjitt_verify_axioms grew_emitSingleton
 #trjitt_verify_axioms grew_clearWindows
 #trjitt_verify_axioms grew_repairReplay

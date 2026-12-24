@@ -32,8 +32,7 @@ theorem planned_layout {ir : PackedIrProg} {G : Frag} (cfgS : CfgSummary) (hir :
     (hmeta : ∀ q op, G ir (blockEnv (hotPlan (drvInp (buildMachPlan ir cfgS))) ((drvInp (buildMachPlan ir cfgS)).block i) (drvXmm ir (drvInp (buildMachPlan ir cfgS)))) q op →
       op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
     (hslots : ir.numSlots < 2 ^ 23)
-    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i) (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
-      (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
+    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i) (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hs : ((drvInp (buildMachPlan ir cfgS)).block i).slices.isEmpty = true)
     (hal : Strides ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat)
     (hcov : ∀ q, Strides ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat q → q < (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat →
@@ -94,9 +93,7 @@ theorem compiled_block_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : 
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
     (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
-      (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
-        else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
+      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hs : ((drvInp (buildMachPlan ir cfgS)).block i).slices.isEmpty = true)
     (hnext : nextPcAt (drvInp (buildMachPlan ir cfgS)) i = some (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat →
       clearAt ir (drvInp (buildMachPlan ir cfgS)) (i + 1) = 0)

@@ -258,81 +258,9 @@ theorem behind_hold {i : Nat} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Opti
         rw [hx, ite_eq_left ⟨hne, rfl⟩]
         have := P.2; rw [e] at this; exact this
 
-/-- **The resolver is asked for the first window.** The host is behind the inline check with the window's pointer, or at the label
-    of the replay. -/
-theorem external_live (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask}
-    (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) (ho : d.loopOoc = none)
-    {miss after helper res : UInt32}
-    (hx : d.external = some (miss, after, helper)) {g : WindowGuardPlan} {bs : CodeBuf}
-    (hP : ExternalBound arch.profile ir.version (oracleEnv a) (compileX64CodeBuf ir plan).1 bs (compileX64CodeBuf ir plan).2
-      (mkFixedTargets ir.numSlots).pcTable helper res g)
-    (hslot : g.winSlot = 0 ∨ g.winSlot = 1) (h0 : 0 < g.span.toNat) (hafter : InImage ir plan after) 
-    {ms : X64Arch.MachineState}
-    (hva : ms.1.cpu.gpr.get (winHostReg g.winSlot) = (st.vm.getReg g.baseReg + sextInt64 g.minOff.toInt).toBitVec)
-    (hL : Inside arch a ir plan vmE HL st n (finalAt ir plan miss.toNat) ms.1) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧ (∀ y, xmmLo mt.1 y = xmmLo ms.1 y) ∧
-      ((Inside arch a ir plan vmE HL st n (finalAt ir plan after.toNat) mt.1 ∧
-          WinAt HL st mt.1 (winHostReg g.winSlot) g.baseReg g.minOff.toInt g.span.toNat g.writable) ∨
-        Inside arch a ir plan vmE HL st n (finalAt ir plan d.targetId.toNat) mt.1) := by
-  have h := X.cov.fits
-  have Y := task_entry h X.starts hl ho
-  obtain ⟨-, L, -, -, -, B, gU, hSd⟩ := compiled_deopt h hl ho
-  have L := L _ hx
-  have eH : (entrySt ir plan l1 d).cb = externalSite (deoptAt ir plan l1).cb helper after := by
-    unfold entrySt deoptHead
-    rw [markTargetHere_cb, hx]
-    dsimp only
-    rw [X64LayoutProofs.withCb_cb, markTargetHere_cb]
-    rfl
-  have eimg := image_eq ir plan
-  have em : finalAt ir plan miss.toNat = x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
-      (deoptAt ir plan l1).cb.bytes.size := by unfold finalAt; rw [L.offset]
-  obtain ⟨hI, h1, h2⟩ := hL
-  obtain ⟨k, mt, r1, r2, r3, -, r5, r6⟩ := sim_externalMiss (a := arch) (cfg := ir.cfg) (after := after) hslot h0 hI h1
-    gU.wf (wf_compiled h) h.bytes (by rw [eimg]; exact X.img) (by rw [← eH]; exact Y.1) hP hafter.lt (compiled_valid h _ hafter.lt)
-    (by rw [eimg]; exact hafter.inside) (by rw [eimg, ← em]; exact h2) hva
-  rw [eimg, ← eH, ← Y.2] at r6
-  exact ⟨k, mt, r1, r5, r6.imp (fun h => ⟨⟨r2, r3, h.1⟩, h.2⟩) fun h => ⟨r2, r3, h⟩⟩
-
-/-- **Behind the inline check** the window's pointer is copied to its vector register, if the slice asks for it. -/
-theorem spill_live (X : Setting arch a ir plan fast H) {s : EmitState} {g : WindowGuardPlan} {w0 w1 : Bool}
-    (hslot : g.winSlot = 0 ∨ g.winSlot = 1) (hw : CodeBufFixupsWf (fpMark s g).cb)
-    (ext : X64Ext (fpEnd s g (spillOf w0 w1 g)).cb (compileX64CodeBuf ir plan).1) {ms : X64Arch.MachineState}
-    (hL : Inside arch a ir plan vmE HL st n (offAt ir plan (fpMark s g)) ms.1)
-    (hW : WinAt HL st ms.1 (winHostReg g.winSlot) g.baseReg g.minOff.toInt g.span.toNat g.writable) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧
-      Inside arch a ir plan vmE HL st n (offAt ir plan (fpEnd s g (spillOf w0 w1 g))) mt.1 ∧ Holds HL w0 w1 g st mt.1 ∧
-      ∀ y, (spillOf w0 w1 g = true → y ≠ mirror g.winSlot) → xmmLo mt.1 y = xmmLo ms.1 y := by
-  cases hsp : spillOf w0 w1 g with
-  | false =>
-    refine ⟨0, ms, .zero _, ?_, ⟨hW, fun h => by rw [hsp] at h; cases h⟩, fun _ _ => rfl⟩
-    have e : (fpEnd s g false).cb = (fpMark s g).cb := by unfold fpEnd; exact markTargetHere_cb _ _
-    unfold offAt; rw [e]; exact hL
-  | true =>
-    rw [hsp] at ext
-    have e : (fpEnd s g true).cb = emitMovqXmmFromGpr (fpMark s g).cb (winSpillXmm g.winSlot) (winHostReg g.winSlot) := by
-      unfold fpEnd; simp only [↓reduceIte]; rw [X64LayoutProofs.withCb_cb, markTargetHere_cb]
-    rw [e] at ext
-    have hm : (winSpillXmm g.winSlot).toNat < 16 := by rcases hslot with h | h <;> rw [h] <;> decide
-    have hme : xreg (winSpillXmm g.winSlot) = mirror g.winSlot := by rcases hslot with h | h <;> rw [h] <;> rfl
-    obtain ⟨mt, r1, r2, r3, r4⟩ := copy_live X hm hw ext hL
-    rw [hme] at r4
-    refine ⟨1, mt, r1, by unfold offAt; rw [e]; exact r2, ⟨hW.keep (by rw [r3]) rfl (extMemLayoutEq_refl _), fun _ => ?_⟩, fun y hy => ?_⟩
-    · rw [r3, r4, ite_eq_left rfl]
-    · rw [r4, ite_eq_right (hy rfl)]
-
-theorem fpEnd_cb (s : EmitState) (g : WindowGuardPlan) (spill : Bool) : (fpEnd s g spill).cb = probeBuf s.cb g spill (fpMiss s) := by
-  have e : (fpStub s g).1.cb = s.cb := by
-    rw [X64DriverWalk.stubFor_cb, X64DriverWalk.allocTarget_cb, X64DriverWalk.allocTarget_cb]
-  unfold fpEnd fpMark probeBuf
-  cases spill <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
-    simp only [X64LayoutProofs.withCb_cb, markTargetHere_cb, e]
-
 #trjitt_verify_axioms mended_holds
 #trjitt_verify_axioms restore_live
 #trjitt_verify_axioms saves_live
 #trjitt_verify_axioms behind_hold
-#trjitt_verify_axioms external_live
-#trjitt_verify_axioms spill_live
 
 end Trjitt.Backend.X64ProgramSim

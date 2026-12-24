@@ -72,18 +72,12 @@ An isolated window access followed by ordinary operations rejoins the
 hot suffix immediately after the access. A miss no longer needs to replay
 that suffix or spill a pointer for its benefit.
 
-## Private loop entries
-
-A canonical PC always enters before the probes. A successful translation
-reaches a private label before CU metering. A miss first debits the scalar
-cost and takes the ordinary out-of-CU path on underflow. After successful
-cold replay the original latch targets the canonical PC. Only the checked
-path can return directly to the private label.
+## The unrolled loop
 
 Until 23 December 2026 a loop behind window checks, and one that returns
 through a short second block, had private entries of their own. The planner
 chose one of them once in 776 compiles of 388 mainnet programs, and no
-theorem covered them, so they are gone. Such a loop keeps the code of its
+theorem covered them, so they are gone, and so is their code. Such a loop keeps the code of its
 blocks. What is unrolled is one plain block without window checks. The
 scanner walks the actual operand strides, includes the destination of a
 fused branch, and rejects calls, memory helpers and variable-cost macros.
@@ -103,8 +97,7 @@ host step with a proof about the finalized bytes remains a separate obligation.
 Run `tests/run_lean.sh tests/LoopSuperblock.lean`
 for the shape and threshold checks (or compile `tests/LoopSuperblock.lean`
 with `leanc` against `libleansvm_jit` to scan full ELF corpora). Passing ELF
-paths prints planned window guards, four-copy superblock groups, checked loop
-headers, two-block paths, relaxed hot bytes (`full` finalized, `quick`
+paths prints planned window guards, four-copy superblock groups, relaxed hot bytes (`full` finalized, `quick`
 unrelaxed Pass-1), and total native bytes (`1,874/1,874` `cold_replay` boundary
 checks and `18/18` mainnet execution scenarios pass bit-exact in both `quick`
 and `full`):

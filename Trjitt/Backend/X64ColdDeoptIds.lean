@@ -25,9 +25,9 @@ set_option maxRecDepth 8192
 
 /-! ## Pending ids -/
 
-/-- The labels the cold phase binds for a task. The rejoin label of an ordinary slice is bound in the hot code. -/
+/-- The labels the cold phase binds for a task. The rejoin label is bound in the hot code. -/
 def taskIds (d : ColdDeoptTask) : List Nat :=
-  d.targetId.toNat :: ((d.external.map fun e => e.1.toNat).toList ++ if d.loopOoc.isSome then [d.rejoinTgt.toNat] else [])
+  [d.targetId.toNat]
 
 /-- An id a stub is waiting to be bound to. -/
 def StubId (t : EmitState) (i : Nat) : Prop :=
@@ -316,10 +316,6 @@ instance tidy_probeSite {s : EmitState} (st : EmitState) (g : WindowGuardPlan) (
     [h : Tidy s st] : Tidy s (emitProbeSite st g spill deopt) := by
   unfold emitProbeSite; dsimp only; infer_instance
 
-instance tidy_firstProbe {s : EmitState} (st : EmitState) (g : WindowGuardPlan) (spill : Bool) (deopt : UInt32)
-    [h : Tidy s st] : Tidy s (firstProbe st g spill deopt).1 := by
-  unfold firstProbe; dsimp only; infer_instance
-
 instance tidy_coveredEdge {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
     (route : Option (UInt32 × UInt32 × UInt32)) [h : Tidy s st] : Tidy s (emitCoveredEdge ir plan st pc route) := by
   unfold emitCoveredEdge
@@ -347,49 +343,9 @@ theorem alloc_num {s t : EmitState} (u : EmitState) (h : Tidy s u) (w : Tidy u.a
   rw [h1, Array.size_push] at z1
   rw [h3, h.targets, hs, alloc_id (by omega)]
 
-/-- The miss label of a first probe is an id it allocated. -/
-theorem firstProbe_num {s t : EmitState} (u : EmitState) (g : WindowGuardPlan) (spill : Bool) (deopt : UInt32) (h : Tidy s u)
-    (w : Tidy (firstProbe u g spill deopt).1 t) (hS : t.targetOffs.size < 2 ^ 32) (hs : s.targets.skip = 0) :
-    ∀ e, (firstProbe u g spill deopt).2 = some e → u.targetOffs.size ≤ e.1.toNat := by
-  unfold firstProbe at w ⊢
-  split
-  · intro e he; cases he
-  · rename_i hc
-    rw [ite_eq_right hc] at w
-    dsimp only at w ⊢
-    intro e he
-    cases he
-    exact Nat.le_of_eq (alloc_num u h (Tidy.trans (by infer_instance) w) hS hs).symm
-
-/-- The miss label of a first probe is free behind it. -/
-theorem firstProbe_free {s t : EmitState} (u : EmitState) (g : WindowGuardPlan) (spill : Bool) (deopt : UInt32) (h : Tidy s u)
-    (w : Tidy (firstProbe u g spill deopt).1 t) (hS : t.targetOffs.size < 2 ^ 32) (hs : s.targets.skip = 0) (T : Tame s) :
-    ∀ e, (firstProbe u g spill deopt).2 = some e → Free s t e.1.toNat := by
-  unfold firstProbe at w ⊢
-  split
-  · intro e he; cases he
-  · rename_i hc
-    rw [ite_eq_right hc] at w
-    dsimp only at w ⊢
-    intro e he
-    cases he
-    exact (free_alloc u h (Tidy.trans (by infer_instance) w) hS hs T).1
-
-/-- What is known of the miss label a task carries. -/
-class ExtNew (s u t : EmitState) (ext : Option (UInt32 × UInt32 × UInt32)) : Prop where
-  num  : t.targetOffs.size < 2 ^ 32 → s.targets.skip = 0 → ∀ e, ext = some e → u.targetOffs.size ≤ e.1.toNat
-  free : t.targetOffs.size < 2 ^ 32 → s.targets.skip = 0 → Tame s → ∀ e, ext = some e → Free s t e.1.toNat
-
-instance ExtNew.absent {s u t : EmitState} : ExtNew s u t none := ⟨fun _ _ _ h => (nomatch h), fun _ _ _ _ h => (nomatch h)⟩
-
-instance ExtNew.probe {s t : EmitState} (u : EmitState) (g : WindowGuardPlan) (spill : Bool) (deopt : UInt32) [h : Tidy s u]
-    [w : Tidy (firstProbe u g spill deopt).1 t] : ExtNew s u t (firstProbe u g spill deopt).2 :=
-  ⟨firstProbe_num u g spill deopt h w, firstProbe_free u g spill deopt h w⟩
-
-/-- Queueing a task whose target was allocated first, its rejoin label next and its miss label behind them. -/
+/-- Queueing a task whose target was allocated first, and its rejoin label next. -/
 theorem push_task {st t : EmitState} (d : ColdDeoptTask) (hd : d.targetId = st.allocTarget.2)
-    (hr : d.rejoinTgt = st.allocTarget.1.allocTarget.2) (w : Tidy st.allocTarget.1.allocTarget.1 t)
-    (he : ExtNew st st.allocTarget.1.allocTarget.1 t d.external) : Tidy st (t.pushColdDeopt d) := by
+    (hr : d.rejoinTgt = st.allocTarget.1.allocTarget.2) (w : Tidy st.allocTarget.1.allocTarget.1 t) : Tidy st (t.pushColdDeopt d) := by
   have w1 : Tidy st.allocTarget.1 t := Tidy.trans inferInstance w
   have w0 : Tidy st t := Tidy.trans inferInstance w1
   have z1 : st.allocTarget.1.targetOffs.size = st.targetOffs.size + 1 := by
@@ -406,47 +362,14 @@ theorem push_task {st t : EmitState} (d : ColdDeoptTask) (hd : d.targetId = st.a
     have f2 := (free_alloc (s := st) st.allocTarget.1 inferInstance w hS hs T).1
     rw [← hd] at f1
     rw [← hr] at f2
-    have k1 := he.num hS hs
-    have k2 := he.free hS hs T
     unfold taskIds
-    cases hx : d.external with
-    | none =>
-      cases d.loopOoc with
-      | none => simpa using f1
-      | some l =>
-        simp only [Option.map_none, Option.toList_none, Option.isSome_some, ↓reduceIte, List.nil_append, List.nodup_cons, List.mem_cons,
-          List.not_mem_nil, or_false, not_false_eq_true, List.nodup_nil, and_true, forall_eq_or_imp, forall_eq]
-        exact ⟨by omega, f1, f2⟩
-    | some e =>
-      have q1 := k1 e hx
-      have q2 := k2 e hx
-      cases d.loopOoc with
-      | none =>
-        simp only [Option.map_some, Option.toList_some, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, List.append_nil,
-          List.nodup_cons, List.mem_cons, List.not_mem_nil, or_false, not_false_eq_true, List.nodup_nil, and_true, forall_eq_or_imp, forall_eq]
-        exact ⟨by omega, f1, q2⟩
-      | some l =>
-        simp only [Option.map_some, Option.toList_some, Option.isSome_some, ↓reduceIte, List.cons_append, List.nil_append,
-          List.nodup_cons, List.mem_cons, List.not_mem_nil, or_false, not_or, not_false_eq_true, List.nodup_nil, and_true,
-          forall_eq_or_imp, forall_eq]
-        exact ⟨by omega, f1, q2, f2⟩
+    simpa using f1
   · obtain ⟨n1, n2⟩ := num hS hs
-    have k1 := he.num hS hs
-    unfold taskIds at hi
-    rw [List.mem_cons, List.mem_append] at hi
-    rcases hi with rfl | hi | hi
-    · omega
-    · cases hx : d.external with
-      | none => rw [hx] at hi; simp at hi
-      | some e => rw [hx] at hi; have := k1 e hx; simp at hi; omega
-    · split at hi
-      · rw [List.mem_singleton] at hi; omega
-      · cases hi
+    rw [List.mem_singleton.mp hi]; omega
 
-instance tidy_push {st t : EmitState} (a b c e f : UInt32) (ext : Option (UInt32 × UInt32 × UInt32)) (l : Option UInt32)
-    [w : Tidy st.allocTarget.1.allocTarget.1 t] [he : ExtNew st st.allocTarget.1.allocTarget.1 t ext] :
-    Tidy st (t.pushColdDeopt ⟨st.allocTarget.2, a, b, c, e, f, st.allocTarget.1.allocTarget.2, ext, l⟩) :=
-  push_task _ rfl rfl w he
+instance tidy_push {st t : EmitState} (a b c e f : UInt32) [w : Tidy st.allocTarget.1.allocTarget.1 t] :
+    Tidy st (t.pushColdDeopt ⟨st.allocTarget.2, a, b, c, e, f, st.allocTarget.1.allocTarget.2⟩) :=
+  push_task _ rfl rfl w
 
 /-! ## Slices, loops, blocks -/
 
@@ -459,17 +382,6 @@ theorem tidy_slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk :
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split
   all_goals (repeat' split) <;> infer_instance
 
-theorem tidy_loopGuards (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32) :
-    Tidy st (loopGuards st blk kind ooc) := by
-  unfold loopGuards
-  cases kind with
-  | plain => exact .refl st
-  | guarded1 a => dsimp only; infer_instance
-  | guarded2 a b => dsimp only; infer_instance
-
-instance tidy_guards {s : EmitState} (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32) [h : Tidy s st] :
-    Tidy s (loopGuards st blk kind ooc) := h.trans (tidy_loopGuards ..)
-
 instance tidy_debit {s : EmitState} (st : EmitState) (cost ooc : UInt32) [h : Tidy s st] : Tidy s (debit st cost ooc) := by
   unfold debit; infer_instance
 
@@ -478,12 +390,12 @@ instance tidy_iteration {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (s
     Tidy s (emitIteration ir plan st blk tail redirect) := by
   unfold emitIteration; dsimp only; infer_instance
 
-theorem tidy_loop_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (kind : SliceKind)
-    (loop : LoopSuperblock.Plan) (ooc : UInt32) (child : Option (MachBlock × UInt32)) :
-    Tidy st (emitLoop ir plan st blk kind loop ooc child) := by
+theorem tidy_loop_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
+    (tail : LoopSuperblock.Tail) (ooc : UInt32) :
+    Tidy st (emitLoop ir plan st blk tail ooc) := by
   unfold emitLoop
   simp only [LoopSuperblock.copies, List.foldl]
-  rcases child with _ | ⟨c, cold⟩ <;> dsimp only <;> split <;> infer_instance
+  infer_instance
 
 theorem tidy_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32)
     (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
@@ -517,8 +429,8 @@ theorem tidy_open (st : EmitState) (inc : UInt16) (pc : UInt32) : Tidy st (block
 
 theorem tidy_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock) :
-    Tidy st (emitX64Block ir plan st i blk next? ooc? kind body route childOoc xmm nextBlock) := by
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
+    Tidy st (emitX64Block ir plan st i blk next? ooc? kind body route xmm) := by
   rw [emitX64Block_split]
   refine (tidy_open st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc).trans ?_
   generalize blockOpen st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc = t

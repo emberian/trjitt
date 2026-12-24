@@ -332,7 +332,7 @@ def singletonHit (write : Bool) (span : UInt32) (miss : UInt32) (b : CodeBuf) : 
   emitRet (emitPop64 b rcx)
 
 def singletonMiss (write : Bool) (helper : UInt32) (span : UInt32) (fault : UInt32) (b : CodeBuf) : CodeBuf :=
-  let b := emitGuessTry b write span
+  let b := emitGuessTry b write span rdx rcx
   let b := emitPop64 b rcx
   let b := emitMovqXmmFromGpr b 6 rcx
   let b := emitShift32imm b .shr rcx 22

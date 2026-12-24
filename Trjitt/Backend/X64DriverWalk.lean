@@ -726,8 +726,8 @@ instance grew_emitCmp64rm {b₀ : CodeBuf} (b : CodeBuf) (dst base : X64Reg)
   h.pure (by rcases b with ⟨_, _, _⟩; rfl)
     (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitCmp64rm; x64_prefix)
 
-instance grew_emitGuessTry {b₀ : CodeBuf} (b : CodeBuf) (wr : Bool) (span : UInt32) [h : Grew b₀ b] :
-    Grew b₀ (emitGuessTry b wr span) := by
+instance grew_emitGuessTry {b₀ : CodeBuf} (b : CodeBuf) (wr : Bool) (span : UInt32) (w o : X64Reg) [h : Grew b₀ b] :
+    Grew b₀ (emitGuessTry b wr span w o) := by
   unfold emitGuessTry; cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
 
 instance grew_emitImm64Compact {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg)
@@ -902,10 +902,6 @@ instance grew_emitX64SubSpanChunks {b₀ : CodeBuf} (chunks : List Int32) (b : C
 instance grew_emitX64IndexedWinGuard {b₀ : CodeBuf} (b : CodeBuf) (g : WindowGuardPlan) (t : Int32) (miss : UInt32) (ic sp : Bool) [Grew b₀ b] :
     Grew b₀ (emitX64IndexedWinGuard b g t miss ic sp) := by
   unfold emitX64IndexedWinGuard; grew_auto
-
-instance grew_emitX64DeadSiblingGuard {b₀ : CodeBuf} (b : CodeBuf) (g : WindowGuardPlan) (tbl : Int32) (miss : UInt32) [Grew b₀ b] :
-    Grew b₀ (emitX64DeadSiblingGuard b g tbl miss) := by
-  unfold emitX64DeadSiblingGuard; grew_auto
 
 /-! ## Emitters returning a cursor with clobber bits -/
 

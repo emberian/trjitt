@@ -58,10 +58,6 @@ def faultPart (wr : Bool) : CodeBuf :=
 theorem askPart_emits : Emits b (askPart b span id) (askItems span id) := by
   unfold askPart askItems; exact Emits.via rfl
 
-theorem tryPart_emits (wr : Bool) : Emits b (emitGuessTry b wr span) (tryItems wr span) := by
-  cases wr <;> unfold emitGuessTry emitGuessSlot tryItems <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
-    exact Emits.via rfl
-
 theorem donePart_emits : Emits b (donePart b) doneItems := by unfold donePart doneItems; exact Emits.via rfl
 
 theorem faultPart_emits (wr : Bool) : Emits b (faultPart b span id wr) (faultItems wr span id) := by
@@ -75,7 +71,7 @@ def loneHit (b : CodeBuf) (wr : Bool) (span miss : UInt32) : CodeBuf :=
 
 /-- The stub up to the return with a translated pointer. -/
 def loneBack (b : CodeBuf) (wr : Bool) (span miss fault helper : UInt32) : CodeBuf :=
-  donePart (emitJccRelaxFixup (askPart (emitGuessTry (loneHit b wr span miss) wr span) span helper) .e fault)
+  donePart (emitJccRelaxFixup (askPart (emitGuessTry (loneHit b wr span miss) wr span rdx rcx) span helper) .e fault)
 
 /-- The whole stub: `miss` is bound at the end of `loneHit`, `fault` at the end of `loneBack`. -/
 def loneStub (b : CodeBuf) (wr : Bool) (span miss fault helper epi : UInt32) : CodeBuf :=
@@ -137,7 +133,7 @@ theorem loneCode_final {b cb : CodeBuf} {offs : Array UInt32} {ptid : UInt32} {w
   unfold loneStub loneBack loneHit at *
   generalize hb1 : lookStub b rdx rcx (tblOf wr) span miss = b1 at *
   generalize hb2 : emitRet b1 = b2 at *
-  generalize hbt : emitGuessTry b2 wr span = bt at *
+  generalize hbt : emitGuessTry b2 wr span rdx rcx = bt at *
   generalize hb3 : askPart bt span helper = b3 at *
   generalize hb4 : emitJccRelaxFixup b3 .e fault = b4 at *
   generalize hb5 : donePart b4 = b5 at *
@@ -168,11 +164,11 @@ theorem loneCode_final {b cb : CodeBuf} {offs : Array UInt32} {ptid : UInt32} {w
   rw [hb1] at hF
   have e2 : Emits b1 b2 [.ins Trjitt.Emit.X64Encoder.ret] := by rw [← hb2]; exact Emits.via rfl
   obtain ⟨i2, -⟩ := seg (offs := offs) (ptid := ptid) e2 w1 wf y2 (fun opc t h => by simp at h)
-  have et := tryPart_emits b2 span wr
+  have et := tryPart_emits b2 rdx rcx span (Or.inl ⟨rfl, rfl⟩) wr
   rw [hbt] at et
   obtain ⟨it, ot⟩ := seg (offs := offs) (ptid := ptid) et w2 wf yt (fun opc t h => by
     cases wr <;> simp [tryItems] at h)
-  rw [tryItems_len] at ot
+  rw [tryItems_len wr span (Or.inl ⟨rfl, rfl⟩)] at ot
   have e3 := askPart_emits bt span helper
   rw [hb3] at e3
   obtain ⟨i3, o3⟩ := seg (offs := offs) (ptid := ptid) e3 wt wf y3 (fun opc t h => by

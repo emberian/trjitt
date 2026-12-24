@@ -69,18 +69,9 @@ instance owes_probeSite {k : Nat} {s : EmitState} (st : EmitState) (g : WindowGu
     [h : Owes 4 s st] : Owes k s (emitProbeSite st g spill deopt) := by
   unfold emitProbeSite; dsimp only; infer_instance
 
-instance owes_resolve {k : Nat} {s : EmitState} (st : EmitState) (w other : X64Reg) (span resolver : UInt32)
-    [Owes k s st] : Owes k s (resolveExternal st w other span resolver) := by
-  unfold resolveExternal; dsimp only; infer_instance
-
 theorem owes_emitProbe (st : EmitState) (slot : UInt8) (write : Bool) (span : UInt32) :
     Owes 0 st (emitProbe st slot write span) := by
   unfold emitProbe; dsimp only; infer_instance
-
-instance owes_firstProbe {k : Nat} {s : EmitState} (st : EmitState) (g : WindowGuardPlan) (spill : Bool) (deopt : UInt32)
-    [h : Owes 2 s st] : Owes k s (firstProbe st g spill deopt).1 := by
-  haveI : Owes 4 s st := ⟨by have := h.le; omega⟩
-  unfold firstProbe; dsimp only; infer_instance
 
 theorem owes_covered (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
     (route : Option (UInt32 × UInt32 × UInt32)) : Owes 0 st (emitCoveredEdge ir plan st pc route) := by

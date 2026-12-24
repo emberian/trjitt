@@ -25,9 +25,12 @@ pruning. An unreachable one no longer forces a keep-all result.
 
 ## Guard placement
 
-The first x86 probe uses the free sibling as the entry pointer. Its
-comparison is unsigned and 64-bit, with the offset zero-extended **before**
-adding the span. A second probe preserves its live sibling. The ARM64
+On x86-64 every probe of a slice, the first and the second, is a call of a
+stub shared by all slices with the same slot, permission and span
+(`emitProbeSite`, `emitProbe`): 14 bytes at the site for offset 0. The stub keeps the
+sibling register. It looks in the table of flat regions, then tries the
+`ext_regions` entry that the guess table names for the page (`emitGuessTry`;
+with direct mapping every account is such an entry), and only then calls the resolver. The ARM64
 probe uses a scaled paired load and compares the signed remaining length
 against a zero-extended offset. Subtraction cannot overflow signed 64 bits
 because the table length is at most 2³² and the span is a 32-bit value.

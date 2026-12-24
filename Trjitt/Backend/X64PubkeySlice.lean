@@ -113,7 +113,7 @@ theorem tidy_pkTasks (s : EmitState) (pc bmax cu : Nat) : ∀ k, Tidy s (pkTasks
 /-- **The comparison again, with a check at each load.** The host stands at the label the slice's guards branch to. The guest takes the branch
     or not, and the host is at the label of the place it goes to or at the rejoin label; or a load faults and the host is back in the C caller. -/
 theorem pubkey_slow (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) {vm0 vmE : VmState}
-    {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask} (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) (ho : d.loopOoc = none)
+    {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask} (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2)
     (hend : d.endPc.toNat = d.startPc.toNat + 16) {g0 g1 : WindowGuardPlan} {r2 r3 : UInt8} {a0 a1 : UInt32}
     (hop : ir.getSlot d.startPc.toNat = .macroOp .pubkeyEqBranch 16 0 0 g0.winSlot g1.winSlot r2 r3 a0 a1)
     {ws ws' t t' : UInt8} {oA oB : Int16} {dA dB : UInt16} (hA : ir.getSlot (d.startPc.toNat + 3) = .fastWinLoad ws .b8 t g0.baseReg oA dA)
@@ -133,7 +133,7 @@ theorem pubkey_slow (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
       LiveIn arch a ir plan vmE (finalAt ir plan d.rejoinTgt.toNat) st' 0 mt.1.1) ∨
     Moves arch a ir plan fast H vm0 st m := by
   have h := X.cov.fits
-  obtain ⟨P, lab, hT⟩ := task_placed h X.starts hl ho
+  obtain ⟨P, lab, hT⟩ := task_placed h X.starts hl
   have hdm : d ∈ (sHot ir (drvInp plan)).coldDeopts := Array.mem_toList_iff.mp (by rw [hl]; exact List.mem_append_right _ List.mem_cons_self)
   have rej := task_rejoin h hdm
   have I := X.image
@@ -141,7 +141,7 @@ theorem pubkey_slow (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
   have hL0 := hL
   obtain ⟨hR, hAt, HL, hI⟩ := hL
   -- the emission
-  obtain ⟨x, ecb, wx, eN⟩ := copy_split (ir := ir) (plan := plan) (l1 := l1) (d := d) ho fun he => by
+  obtain ⟨x, ecb, wx, eN⟩ := copy_split (ir := ir) (plan := plan) (l1 := l1) (d := d) fun he => by
     unfold linearDeoptEnd at he
     rw [hop] at he
     have he : d.endPc.toNat - 1 = d.endPc.toNat := he
@@ -209,14 +209,11 @@ theorem pubkey_slow (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
   obtain ⟨id1, id2⟩ := fresh_stub Gx tN P.small.1
   have zH := tH.size
   rw [alloc_size] at zH
-  have lbl := task_label h hl ho LN WN (by
+  have lbl := task_label h hl LN WN (by
       rw [id1]
       have z1 := wx.size
       have z2 : (deoptAt ir plan l1).targetOffs.size ≤ (entrySt ir plan l1 d).targetOffs.size := by
-        rw [mark_size]; unfold deoptHead
-        cases d.external with
-        | none => exact Nat.le_refl _
-        | some e => dsimp only; rw [withCb_tasks, mark_size]; exact Nat.le_refl _
+        rw [mark_size]; exact Nat.le_refl _
       omega) (by omega) (by rw [WH.targets]; exact Gx.skip) (WH.cb.ext (Nat.lt_of_le_of_lt WN.le P.small.2) Gx.wf).2 id2
   -- the stubs of the loads
   have tS : ∀ j, j ≤ 8 → TasksLe (pkTasks x.allocTarget.1 st.vm.pc d.blockMaxCu.toNat d.cuConsumedBefore.toNat j) (sExit ir (drvInp plan)) := fun j hj => by
@@ -353,7 +350,7 @@ theorem ride_pubkey (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
   have m0 : g0 ∈ guardPair g0 (some g1) := List.mem_cons_self
   have m1 : g1 ∈ guardPair g0 (some g1) := List.mem_cons_of_mem _ List.mem_cons_self
   have GS := (placed_block hF X.starts hi').good_at hw0 ((walk_guardOut hw0 sl g0 (some g1)).trans A.walk)
-  have GP := guard_place hF X.starts hi' (h.span g0 m0).1 (h.span g0 m0).2 hw0 GS A
+  have GP := guard_place hF X.starts hi' hw0 GS A
   have eO : offAt ir plan (guardOut ir plan i s sl g0 (some g1)) = offAt ir plan (edgePart ir plan i s sl g0 (some g1)) := by
     unfold offAt guardOut; rw [pushColdDeopt_cb, markTargetHere_cb]
   rw [eO]
@@ -381,10 +378,10 @@ theorem ride_pubkey (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
   refine ride_head X hi h.toHeadOk hw0 hr ht C hK (fun {k mt HL} run hin => ?_) fun {k mt HL} run hin hH _ => ?_
   · -- a check failed for good
     obtain ⟨l1, l2, hl⟩ := List.append_of_mem (Array.mem_toList_iff.mpr GP.queued)
-    have estop : (replayOf ir plan i s sl g0 (some g1)).endPc.toNat = sl.startPc.toNat + 16 := by
+    have estop : (replayOf ir plan i s sl (some g1)).endPc.toNat = sl.startPc.toNat + 16 := by
       rw [← hstop]; exact toUInt32_toNat_of_lt (by show sl.endPc.toNat < _; have := X.cov.wf.numSlots_lt; omega)
     obtain ⟨hI, hR, hA0⟩ := hin
-    rcases pubkey_slow X hi (vm0 := vm0) (d := replayOf ir plan i s sl g0 (some g1)) (m := (mt, m.2)) hl rfl estop hop hA hB eA eB sA sB (h.base g0 m0) (h.base g1 m1)
+    rcases pubkey_slow X hi (vm0 := vm0) (d := replayOf ir plan i s sl (some g1)) (m := (mt, m.2)) hl estop hop hA hB eA eB sA sB (h.base g0 m0) (h.base g1 m1)
       h.bare hall hb h.repair hpc C.cold hd' hq hle G C.fund ⟨hR, hA0, HL, hI⟩ with ⟨st', mu, k', T, run', hg, G', hp, hc, h0, hL⟩ | hm
     · exact .inl (falls T (run.trans run') hg G' hp hc h0 (by rw [← GP.rejoin]; exact hL))
     · exact .inr (hm.trans run)

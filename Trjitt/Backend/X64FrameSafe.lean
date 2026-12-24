@@ -88,9 +88,7 @@ theorem pure_block_ooc_framed {a : X64Abi} {ir : PackedIrProg} {arch : X64Arch} 
     (hir : PackedIrWf ir) (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
     (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i)
-      (if childOocAt ir (drvInp (buildMachPlan ir cfgS)) i == 0xffffffff then none
-        else childAt (drvInp (buildMachPlan ir cfgS)) i) = none)
+      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hpure : isPureFixedSlotOocBlock ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat
       (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat = true)
     (hcost : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat =

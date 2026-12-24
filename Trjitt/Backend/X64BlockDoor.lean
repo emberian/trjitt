@@ -53,8 +53,7 @@ theorem walk_door (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) :
 
 /-- A block without a loop superblock is its door, the ordinary block, and a jump to the lexical successor if that is not next. -/
 theorem hot_door {i : Nat}
-    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-      (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none) :
+    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none) :
     let X := emitOrdinaryBlock ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) (oocTgtAt ir (drvInp plan) i)
       (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2 (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan))
     (hot ir (drvInp plan) (i + 1)).1 =
@@ -66,14 +65,12 @@ theorem hot_door {i : Nat}
   unfold hotNext
   dsimp only
   rw [emitX64Block_split]
-  change blockRest ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) _ _ _ _ _ _ _ _ _ = _
+  change blockRest ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) _ _ _ _ _ _ _ = _
   unfold blockRest
   have e : (if ((hot ir (drvInp plan) i).2.isSome || (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1).isSome) = true then X
       else match oocTgtAt ir (drvInp plan) i with
-        | some ooc => match LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-            (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) with
-          | some loop => emitLoop ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) (kindAt ir (drvInp plan) i) loop ooc
-              ((if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i).map (·, childOocAt ir (drvInp plan) i))
+        | some ooc => match LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) with
+          | some tail => emitLoop ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) tail ooc
           | none => X
         | none => X) = X := by
     split

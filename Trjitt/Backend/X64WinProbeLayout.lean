@@ -1,6 +1,7 @@
 import Trjitt.Backend.X64WinProbe
 import Trjitt.Backend.X64CallEmit
 import Trjitt.Backend.X64DriverWalk
+import Trjitt.Backend.X64GuessTry
 
 /-!
 # Where the instructions of the shared window probe stand
@@ -22,7 +23,7 @@ open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64
 open Trjitt.Backend.X64OpSimTrap Trjitt.Backend.X64OpSimCall
 open Trjitt.Backend.X64HostOracle
 open Trjitt.Backend.X64CallKit (Item itemsLen ItemsAt)
-open Trjitt.Backend.X64StoreFault (Pair LookCode ProbeCode MissCode ChunkCode JccP CodeK Act FastW fastW_other)
+open Trjitt.Backend.X64StoreFault (tryItems tryEnd tryItems_len tryCode_of_items Pair LookCode ProbeCode MissCode ChunkCode JccP CodeK Act FastW fastW_other)
 open Trjitt.Backend.X64DriverWalk (grew_emitX64SubSpanChunks)
 
 instance em_emitAdd64rm {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (d s : X64Reg) (o : Int32) :
@@ -83,7 +84,15 @@ def lookStub : CodeBuf :=
 /-- The stub up to the end of the table path. -/
 def probeHead : CodeBuf := hitPart (lookStub b w o d span miss) w
 
-def probeStub : CodeBuf := missPart (probeHead b w o d span miss) w o span res
+/-- The stub up to the call of the resolver: a window that is not in the table is tried against the guessed region entry. -/
+def probeTry (wr : Bool) : CodeBuf := emitGuessTry (probeHead b w o d span miss) wr span w o
+
+def probeStub (wr : Bool) : CodeBuf := missPart (probeTry b w o d span miss wr) w o span res
+
+set_option maxHeartbeats 1000000 in
+theorem tryPart_emits (hwo : Pair w o) (wr : Bool) : Emits b (emitGuessTry b wr span w o) (tryItems wr span w o) := by
+  rcases hwo with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> cases wr <;> unfold emitGuessTry emitGuessSlot tryItems <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+    exact Emits.via rfl
 
 end Pieces
 
@@ -98,9 +107,9 @@ def resolverId (t : FixedTargets) (wr : Bool) : UInt32 := if wr then t.winExtSto
 
 theorem emitProbe_cb (es : EmitState) (slot : UInt8) (wr : Bool) (span : UInt32) :
     (emitProbe es slot wr span).cb = probeStub es.cb (winHostReg slot) (sib slot) (tblOf wr) span
-      es.allocTarget.2 (resolverId es.targets wr) := by
+      es.allocTarget.2 (resolverId es.targets wr) wr := by
   rcases es with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
-  unfold emitProbe resolveExternal
+  unfold emitProbe
   dsimp only
   rw [X64LayoutProofs.withCb_cb, X64LayoutProofs.markTargetHere_cb, X64LayoutProofs.withCb_cb]
   rfl
@@ -301,13 +310,13 @@ theorem lookCode_final {w o : X64Reg} {d : Int32} {span miss : UInt32}
     Nat.add_assoc]
 
 /-- **The stub in the relaxed image.** -/
-theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
+theorem probeCode_final {w o : X64Reg} (hwo : Pair w o) {d : Int32} {span miss res : UInt32} {wr : Bool}
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
-    (ext : X64Ext (probeStub b w o d span miss res) cb)
+    (ext : X64Ext (probeStub b w o d span miss res wr) cb)
     (hid : miss.toNat < offs.size)
     (hmiss : offs[miss.toNat]!.toNat = (probeHead b w o d span miss).bytes.size)
     (hres : res.toNat < offs.size) (hresB : offs[res.toNat]!.toNat ≤ cb.bytes.size) :
-    ∃ B D F, ProbeCode (At (finalizeX64CodeBuf cb offs ptid).1) w o d span
+    ∃ B D F, ProbeCode (At (finalizeX64CodeBuf cb offs ptid).1) w o d wr span
       (x64RemapOff cb offs offs[res.toNat]!.toNat) (x64RemapOff cb offs b.bytes.size) B D F
       (x64RemapOff cb offs offs[miss.toNat]!.toNat) := by
   have hsz := ext.bytes.1
@@ -316,20 +325,29 @@ theorem probeCode_final {w o : X64Reg} {d : Int32} {span miss res : UInt32}
     unfold lookStub foundPart rowPart tagPart; infer_instance
   have g2 : X64DriverWalk.Grew (lookStub b w o d span miss) (probeHead b w o d span miss) := by
     unfold probeHead hitPart; infer_instance
-  have g3 : X64DriverWalk.Grew (probeHead b w o d span miss) (probeStub b w o d span miss res) := by
+  have gt : X64DriverWalk.Grew (probeHead b w o d span miss) (probeTry b w o d span miss wr) := by
+    unfold probeTry; infer_instance
+  have g3 : X64DriverWalk.Grew (probeTry b w o d span miss wr) (probeStub b w o d span miss res wr) := by
     unfold probeStub missPart; infer_instance
-  have l1 := g1.le; have l2 := g2.le; have l3 := g3.le
+  have l1 := g1.le; have l2 := g2.le; have lt := gt.le; have l3 := g3.le
   have w1 := (g1.ext (by omega) hw).2
   obtain ⟨x2, w2⟩ := g2.ext (by omega) w1
-  have y2 := (g3.ext (by omega) w2).1.trans ext
+  obtain ⟨xt, wt⟩ := gt.ext (by omega) w2
+  have yt := (g3.ext (by omega) wt).1.trans ext
+  have y2 := xt.trans yt
   have hv : ValidX64TargetOff cb offs[miss.toNat]!.toNat := by rw [hmiss]; exact valid_of_cursor w2 y2
   obtain ⟨B, D, F, L, hF⟩ := lookCode_final (offs := offs) (ptid := ptid) hw wf hsize (x2.trans y2) hid hv
   obtain ⟨i, -⟩ := seg (offs := offs) (ptid := ptid) (hitPart_emits (lookStub b w o d span miss) w) w1 wf y2
     (fun opc t h => by simp at h)
-  have hmc := missCode_final (offs := offs) (ptid := ptid) w2 wf hsize ext hres hresB
-  rw [← hmiss] at hmc
+  obtain ⟨it, ot⟩ := seg (offs := offs) (ptid := ptid) (tryPart_emits (probeHead b w o d span miss) w o span hwo wr) w2 wf yt
+    (fun opc t h => by cases wr <;> simp [tryItems] at h)
+  rw [tryItems_len wr span hwo] at ot
+  have hmc := missCode_final (offs := offs) (ptid := ptid) wt wf hsize ext hres hresB
+  unfold probeTry at hmc
+  rw [ot] at hmc
+  rw [← hmiss] at it hmc
   rw [hF] at i
-  exact ⟨B, D, F, L, i.1, i.2.1, hmc⟩
+  exact ⟨B, D, F, L, i.1, i.2.1, tryCode_of_items hwo it, hmc⟩
 
 end Final
 

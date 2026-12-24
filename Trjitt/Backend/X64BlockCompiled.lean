@@ -234,8 +234,7 @@ def blockTail (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (e : EmitState) : 
 theorem block_slots {G : Frag} {i pcE cuE len : Nat} {ooc : UInt32}
     (hG : EmittedByOp G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan))))
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
-    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-      (if childOocAt ir (drvInp plan) i == 0xffffffff then none else childAt (drvInp plan) i) = none)
+    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none)
     (hs : ((drvInp plan).block i).slices.isEmpty = true) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
     (hr : Run G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan)))
       ((drvInp plan).block i).startPc.toNat 0 pcE cuE len)

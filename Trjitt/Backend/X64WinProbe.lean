@@ -200,7 +200,7 @@ theorem probe_run {w o : X64Reg} {d : Int32} {span : UInt32} {T A B D F M : Nat}
     (hs0 : 0 < span.toNat) (hlen : img.size ≤ env.code.len)
     (hload : CodeBuf.LoadedX64 prof.feat s env.code.base img)
     (C : ProbeCode (fun k bs => CodeK prof.feat ⟨s, FastW env hp, env.stack⟩
-      (Addr.add env.code.base k) bs) w o d span T A B D F M)
+      (Addr.add env.code.base k) bs) w o d wr span T A B D F M)
     (hR : ResolvesAt prof ver env img T wr)
     (hT : Addr.canonical prof.feat.la57 (Addr.add env.code.base T) = true)
     (hrip : s.cpu.rip = Addr.add env.code.base A) (hw : s.cpu.gpr.get w = va.toBitVec) :
@@ -211,9 +211,18 @@ theorem probe_run {w o : X64Reg} {d : Int32} {span : UInt32} {T A B D F M : Nat}
   have htop := hE.topIn
   have hX : ActOk prof.feat ⟨s, FastW env hp, env.stack⟩ :=
     ⟨henv.stack_canon, henv.stack_read, henv.stack_write⟩
-  refine ExecReach.trans (lookup_run hwo hd hE hs0 C.look (C.miss.marg.canon (by show 0 < 3; decide)) hrip hw) ?_
+  refine ExecReach.trans (lookup_run hwo hd hE hs0 C.look (by have := C.tries.ctx0.canon (by rcases hwo with ⟨-, rfl⟩ | ⟨-, rfl⟩ <;> decide +kernel); rwa [Nat.add_zero] at this) hrip hw) ?_
   rintro s1 (⟨_, _, _, _, _, h⟩ | ⟨_, res, _, _, _, h, hW⟩)
-  · exact probe_miss hwo hE hs0 hlen hload C.miss hR hT h
+  · obtain ⟨q, rfl⟩ : ∃ q, hp = q + 8 := ⟨hp - 8, by have := hE.room; omega⟩
+    rw [Nat.add_sub_cancel] at h
+    have T := C.tries.imp (Q := fun k bs => CodeK prof.feat ⟨s, FastW env (q + 8), env.stack⟩
+      (Addr.add (Addr.add env.code.base M) k) bs) (fun k bs h => by rw [addr_add_add]; exact h)
+    refine ExecReach.trans (try_run (HL := HL) hwo henv (by omega) hE.ctx hE.ret hE.mapped
+      (by rw [addr_add_add]; exact C.miss.marg.canon (by show 0 < 3; decide)) T (by rw [addr_add_zero]; exact h)) ?_
+    rintro s2 (⟨av, res, cf', ht, hf, hW⟩ | ⟨cx, av, cf', zf', h2⟩)
+    · exact ExecReach.refl ⟨res, ⟨_, _, _, ht, pr_w hwo, pr_sp hwo, pr_keep hwo, hf⟩, fun _ => hW⟩
+    · rw [addr_add_add] at h2
+      exact probe_miss hwo hE hs0 hlen hload C.miss hR hT h2
   have st14 := K.test64rr h.is w w _ (h.code C.htest) rfl
   rw [pr_w hwo, BitVec.and_self] at st14
   refine ExecReach.trans (ExecReach.of_steps (Run.reg h st14 rfl)) fun s14 h14 => ?_
@@ -224,42 +233,9 @@ theorem probe_run {w o : X64Reg} {d : Int32} {span : UInt32} {T A B D F M : Nat}
   rw [pr_set_sp hwo] at h15
   exact ⟨res, ⟨_, _, _, h15, pr_w hwo, pr_sp hwo, pr_keep hwo, hf⟩, fun _ => hW⟩
 
-/-- **The stub of a missed first window**: save the sibling, then the miss path. -/
-theorem external_run {w o : X64Reg} {span : UInt32} {T A : Nat} {img : ByteArray} {va : UInt64}
-    {wr : Bool} (hwo : Pair w o) (hE : ProbeEntry ver cfg prof.feat env HL m s hp top)
-    (hs0 : 0 < span.toNat) (hlen : img.size ≤ env.code.len)
-    (hload : CodeBuf.LoadedX64 prof.feat s env.code.base img)
-    (hpush : CodeK prof.feat ⟨s, FastW env hp, env.stack⟩ (Addr.add env.code.base A)
-      (Trjitt.Emit.X64Encoder.push64 o))
-    (C : MissCode (fun k bs => CodeK prof.feat ⟨s, FastW env hp, env.stack⟩
-      (Addr.add env.code.base k) bs) w o span T (A + (Trjitt.Emit.X64Encoder.push64 o).length))
-    (hR : ResolvesAt prof ver env img T wr)
-    (hT : Addr.canonical prof.feat.la57 (Addr.add env.code.base T) = true)
-    (hrip : s.cpu.rip = Addr.add env.code.base A) (hw : s.cpu.gpr.get w = va.toBitVec) :
-    ExecReach prof s (fun s' => ∃ res, ProbeRet env hp w s res s' ∧
-      (res ≠ 0 → WinPtr HL m va.toNat span.toNat wr res)) := by
-  have henv := hE.env_ok
-  have hroom := hE.room
-  have hbel := hE.below
-  have htop := hE.topIn
-  have hX : ActOk prof.feat ⟨s, FastW env hp, env.stack⟩ :=
-    ⟨henv.stack_canon, henv.stack_read, henv.stack_write⟩
-  have h0 : Run ⟨s, FastW env hp, env.stack⟩ s ⟨Addr.add env.code.base A, s.cpu.gpr,
-      s.proc.mm.mem, s.cpu.vec, s.cpu.rflags.cf, s.cpu.rflags.zf⟩ (hp - 8 + 8) [] := by
-    refine ⟨⟨hrip, rfl, rfl, rfl, rfl, rfl, hE.tf, hE.ac, rfl, rfl, hE.shstk⟩,
-      MemFrame.refl henv.noalias, ?_, by show hp - 8 + 8 + 8 * 0 ≤ env.stack.len; omega,
-      fun i hi => absurd hi (by simp)⟩
-    rw [show hp - 8 + 8 = hp by omega]; exact hE.rsp
-  refine ExecReach.trans (ExecReach.of_steps (Run.push hX h0 o _ hpush
-    (fun i hi => Or.inl (stackBelow_push henv (by omega) (by omega) i hi)) rfl)) fun s1 h1 => ?_
-  dsimp only at h1
-  rw [pr_init hwo, hw] at h1
-  exact probe_miss hwo hE hs0 hlen hload C hR hT h1
-
 end Probe
 
 #trjitt_verify_axioms lookup_run
 #trjitt_verify_axioms probe_run
-#trjitt_verify_axioms external_run
 
 end Trjitt.Backend.X64StoreFault

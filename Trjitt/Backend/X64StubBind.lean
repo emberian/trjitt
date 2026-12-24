@@ -153,8 +153,7 @@ theorem shared_step (ir : PackedIrProg) (inp : X64Stream.Input) :
     unfold sharedNext
     cases kt.1 <;> dsimp only
     · unfold emitSingleton; dsimp only; infer_instance
-    · unfold emitProbe resolveExternal; dsimp only; infer_instance
-    · unfold resolveExternal; infer_instance
+    · unfold emitProbe; dsimp only; infer_instance
     · infer_instance
   grew := fun s kt => by
     unfold sharedNext

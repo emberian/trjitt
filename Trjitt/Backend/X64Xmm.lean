@@ -309,7 +309,7 @@ def Live.falls (ir : PackedIrProg) (L : Live) (e pc : UInt32) : Bool := !L.wins.
 
 /-- A block that shares a window check with a neighbour, or that is emitted unrolled. It has an entry contract of its own and takes no part. -/
 def apart (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) : Bool :=
-  edges[i]!.reuseNext || (0 < i && edges[i - 1]!.reuseNext) || (LoopSuperblock.select? ir blk edges[i]!.kind none).isSome
+  edges[i]!.reuseNext || (0 < i && edges[i - 1]!.reuseNext) || (LoopSuperblock.select? ir blk edges[i]!.kind).isSome
 
 /-- Over block `i`. `e` is where the block in front of it ends. -/
 def walkBlock (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) (r : Live × List Mark) :

@@ -132,41 +132,9 @@ instance walk_emitProbeSite {B : Nat} {s : EmitState} (st : EmitState) (g : Wind
 instance len_emitProbeSite {s : EmitState} (st : EmitState) (g : WindowGuardPlan) (spill : Bool) (deopt : UInt32) [h : Len s st] :
     Len s (emitProbeSite st g spill deopt) := h.walk (B := 0) inferInstance
 
-instance walk_resolveExternal {B : Nat} {s : EmitState} (st : EmitState) (w other : X64Reg)
-    (span resolver : UInt32) [Walk B s st] :
-    Walk B s (resolveExternal st w other span resolver) := by
-  unfold resolveExternal; dsimp only; infer_instance
-
 instance walk_emitProbe {B : Nat} {s : EmitState} (st : EmitState) (slot : UInt8) (write : Bool)
     (span : UInt32) [Walk B s st] : Walk B s (emitProbe st slot write span) := by
   unfold emitProbe; dsimp only; infer_instance
-
-instance walk_firstProbe {B : Nat} {s : EmitState} (st : EmitState) (g : WindowGuardPlan)
-    (spill : Bool) (deopt : UInt32) [Walk B s st] :
-    Walk B s (firstProbe st g spill deopt).1 := by
-  unfold firstProbe; dsimp only; infer_instance
-
-instance len_firstProbe {s : EmitState} (st : EmitState) (g : WindowGuardPlan) (spill : Bool) (deopt : UInt32) [h : Len s st] :
-    Len s ((firstProbe st g spill deopt).1) := h.walk (B := 0) inferInstance
-
-/-- The miss label a first probe hands to its deopt task is an id it allocated. -/
-theorem firstProbe_ext {B : Nat} {s : EmitState} (st : EmitState) (g : WindowGuardPlan)
-    (spill : Bool) (deopt : UInt32) [h : Walk B s st] :
-    DynExt B s (firstProbe st g spill deopt).1 (firstProbe st g spill deopt).2 := by
-  unfold firstProbe
-  split
-  · infer_instance
-  · dsimp only
-    refine ⟨fun hS hs x hx => ?_⟩
-    cases hx
-    refine Dyn.dyn (s := s) (tid := st.allocTarget.2) hS hs
-
-instance dynExt_firstProbe {B : Nat} {s t : EmitState} (st : EmitState) (g : WindowGuardPlan)
-    (spill : Bool) (deopt : UInt32) [h : Walk B s st]
-    [w : Len (firstProbe st g spill deopt).1 t] :
-    DynExt B s t (firstProbe st g spill deopt).2 where
-  dyn := fun hS hs x hx =>
-    ((firstProbe_ext (s := s) st g spill deopt).dyn (w.small hS) hs x hx).mono w.size
 
 instance walk_emitCoveredEdge {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (pc : Nat) (route : Option (UInt32 × UInt32 × UInt32)) [Walk B s st] :
@@ -248,15 +216,6 @@ instance walk_debit {B : Nat} {s : EmitState} (st : EmitState) (cost ooc : UInt3
 instance len_debit {s : EmitState} (st : EmitState) (cost ooc : UInt32) [h : Len s st] :
     Len s (debit st cost ooc) := h.walk (B := 0) inferInstance
 
-instance walk_loopGuards {B : Nat} {s : EmitState} (st : EmitState) (blk : MachBlock)
-    (kind : SliceKind) (ooc : UInt32) [Walk B s st] :
-    Walk B s (loopGuards st blk kind ooc) := by
-  unfold loopGuards
-  cases kind <;> dsimp only <;> infer_instance
-
-instance len_loopGuards {s : EmitState} (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32) [h : Len s st] :
-    Len s (loopGuards st blk kind ooc) := h.walk (B := 0) inferInstance
-
 instance walk_emitIteration {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (blk : MachBlock) (tail : LoopSuperblock.Tail)
     (redirect : Option (UInt32 × Bool)) [Walk B s st] :
@@ -268,13 +227,13 @@ instance len_emitIteration {s : EmitState} (st : EmitState) (ir : PackedIrProg) 
     Len s (emitIteration ir plan st blk tail redirect) := h.walk (B := 0) inferInstance
 
 instance walk_emitLoop {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (blk : MachBlock) (kind : SliceKind) (loop : LoopSuperblock.Plan)
-    (ooc : UInt32) (child : Option (MachBlock × UInt32)) [h : Walk B s st] :
-    Walk B s (emitLoop ir plan st blk kind loop ooc child) := by
+    (st : EmitState) (blk : MachBlock)
+    (tail : LoopSuperblock.Tail) (ooc : UInt32) [h : Walk B s st] :
+    Walk B s (emitLoop ir plan st blk tail ooc) := by
   refine h.trans ?_
   unfold emitLoop
   simp only [LoopSuperblock.copies, List.foldl]
-  rcases child with _ | ⟨c, cold⟩ <;> dsimp only <;> split <;> infer_instance
+  infer_instance
 
 theorem walk_emitOrdinaryBlock {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32) (kind : SliceKind)
@@ -319,15 +278,14 @@ def blockOpen (st : EmitState) (incoming : UInt16) (startPc : UInt32) : EmitStat
 /-- The part of a block after its label. -/
 def blockRest (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32)
-    (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock) : EmitState :=
+    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (xmm : X64Xmm.Plan) : EmitState :=
   let st :=
     if body.isSome || route.isSome then emitOrdinaryBlock ir plan st blk ooc? kind body route xmm
     else match ooc? with
       | some ooc =>
-        let child := if childOoc == 0xffffffff then none else nextBlock
-        match LoopSuperblock.select? ir blk kind child with
-        | some loop => emitLoop ir plan st blk kind loop ooc (child.map (·, childOoc))
+        match LoopSuperblock.select? ir blk kind with
+        | some tail => emitLoop ir plan st blk tail ooc
         | none => emitOrdinaryBlock ir plan st blk ooc? kind body route xmm
       | none => emitOrdinaryBlock ir plan st blk ooc? kind body route xmm
   if next? == some blk.endPc.toNat || blockEndsUnconditional ir blk then st
@@ -337,12 +295,12 @@ def blockRest (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 /-- `emitX64Block` is the label, the entry clear, and the rest. -/
 theorem emitX64Block_split (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat)
     (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32)
-    (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock) :
-    emitX64Block ir plan st i blk next? ooc? kind body route childOoc xmm nextBlock =
+    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (xmm : X64Xmm.Plan) :
+    emitX64Block ir plan st i blk next? ooc? kind body route xmm =
       blockRest ir plan
         (blockOpen st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc)
-        blk next? ooc? kind body route childOoc xmm nextBlock := by
+        blk next? ooc? kind body route xmm := by
   unfold emitX64Block blockRest blockOpen blockHead
   cases hin : ((X64Xmm.hint xmm blk.startPc.toNat).incoming == 0) <;> cases ooc? <;>
     simp only [hin, Bool.false_eq_true, ↓reduceIte] <;> rfl
@@ -354,9 +312,9 @@ theorem walk_blockHead {B : Nat} (st : EmitState) (inc : UInt16) :
 theorem walk_blockRest {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32)
     (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
-    (childOoc : UInt32) (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock) [h : Walk B s st]
+    (xmm : X64Xmm.Plan) [h : Walk B s st]
     (hb : BodyAt B s body) :
-    Walk B s (blockRest ir plan st blk next? ooc? kind body route childOoc xmm nextBlock) := by
+    Walk B s (blockRest ir plan st blk next? ooc? kind body route xmm) := by
   haveI ord := walk_emitOrdinaryBlock ir plan st blk ooc? kind body route xmm h hb
   unfold blockRest
   dsimp only
@@ -376,7 +334,6 @@ theorem walk_blockRest {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : Mac
 
 #trjitt_verify_axioms walk_emitX64Op
 #trjitt_verify_axioms walk_emitX64SliceBody
-#trjitt_verify_axioms walk_firstProbe
 #trjitt_verify_axioms walk_emitX64Slice
 #trjitt_verify_axioms walk_emitLoop
 #trjitt_verify_axioms walk_emitOrdinaryBlock

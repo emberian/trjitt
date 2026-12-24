@@ -36,10 +36,6 @@ instance leaves_probeSite (st : EmitState) (g : WindowGuardPlan) (spill : Bool) 
     [h : Leaves L s st] : Leaves L s (emitProbeSite st g spill deopt) := by
   unfold emitProbeSite; dsimp only; infer_instance
 
-instance leaves_firstProbe (st : EmitState) (g : WindowGuardPlan) (spill : Bool) (deopt : UInt32)
-    [h : Leaves L s st] : Leaves L s (firstProbe st g spill deopt).1 := by
-  unfold firstProbe; dsimp only; infer_instance
-
 instance leaves_coveredEdge (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
     (route : Option (UInt32 × UInt32 × UInt32)) [h : Leaves L s st] : Leaves L s (emitCoveredEdge ir plan st pc route) := by
   unfold emitCoveredEdge
@@ -69,28 +65,17 @@ theorem leaves_slice {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : 
     cases hx : ((X64Xmm.hint xmm sl.startPc.toNat).first.xmm == 0) <;>
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split <;> infer_instance
 
-theorem leaves_loopGuards {L : List Nat} (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32) :
-    Leaves L st (loopGuards st blk kind ooc) := by
-  unfold loopGuards
-  cases kind with
-  | plain => exact .refl L st
-  | guarded1 a => dsimp only; infer_instance
-  | guarded2 a b => dsimp only; infer_instance
-
-instance leaves_guards {L : List Nat} {s : EmitState} (st : EmitState) (blk : MachBlock) (kind : SliceKind) (ooc : UInt32)
-    [h : Leaves L s st] : Leaves L s (loopGuards st blk kind ooc) := h.trans (leaves_loopGuards ..)
-
 instance leaves_iteration {L : List Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (blk : MachBlock) (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool)) [Leaves L s st] :
     Leaves L s (emitIteration ir plan st blk tail redirect) := by
   unfold emitIteration; dsimp only; infer_instance
 
-theorem leaves_loop_block {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (kind : SliceKind)
-    (loop : LoopSuperblock.Plan) (ooc : UInt32) (child : Option (MachBlock × UInt32)) :
-    Leaves L st (emitLoop ir plan st blk kind loop ooc child) := by
+theorem leaves_loop_block {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
+    (tail : LoopSuperblock.Tail) (ooc : UInt32) :
+    Leaves L st (emitLoop ir plan st blk tail ooc) := by
   unfold emitLoop
   simp only [LoopSuperblock.copies, List.foldl]
-  rcases child with _ | ⟨c, cold⟩ <;> dsimp only <;> split <;> infer_instance
+  infer_instance
 
 theorem Binds.later {L : List Nat} {s u : EmitState} {id : UInt32} (h : ∀ t, Binds L s t id) (w : Leaves L s u)
     (hs : s.targets.skip = 0) (hid : id.toNat ∈ L ∨ u.targetOffs.size ≤ id.toNat) : ∀ t, Binds L u t id := fun _ => ⟨fun _ _ => hid⟩
@@ -129,9 +114,9 @@ theorem leaves_open {L : List Nat} (st : EmitState) (inc : UInt16) (pc : UInt32)
 
 theorem leaves_block {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (childOoc : UInt32) (xmm : X64Xmm.Plan) (nextBlock : Option MachBlock)
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan)
     (hp : blk.startPc.toNat ∈ L) (hb : ∀ id, body = some id → id.toNat ∈ L) :
-    Leaves L st (emitX64Block ir plan st i blk next? ooc? kind body route childOoc xmm nextBlock) := by
+    Leaves L st (emitX64Block ir plan st i blk next? ooc? kind body route xmm) := by
   rw [emitX64Block_split]
   refine (leaves_open st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc hp).trans ?_
   generalize blockOpen st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc = t
@@ -179,7 +164,7 @@ theorem leaves_hot {ir : PackedIrProg} {inp : X64Stream.Input} (hs : StartsWf ir
         · exact .refl _ _
       let L : List Nat := (inp.block (i + d)).startPc.toNat :: ((hot ir inp (i + d)).2.map UInt32.toNat).toList
       have w : Leaves L (blockIn ir inp (i + d) (hot ir inp (i + d)).1) (hot ir inp (i + d + 1)).1 :=
-        leaves_block _ _ _ (i + d) _ _ _ _ _ _ _ _ _ List.mem_cons_self fun id he => by
+        leaves_block _ _ _ (i + d) _ _ _ _ _ _ _ List.mem_cons_self fun id he => by
           simp only [L, he, Option.map_some, Option.toList_some, List.mem_cons, List.not_mem_nil, or_false, or_true]
       have W := (wI.mono (M := L) (fun _ h => absurd h List.not_mem_nil)).trans w
       have hn : x ∉ L := fun hm => by
@@ -215,17 +200,7 @@ theorem pending_lt {B : Nat} {s : EmitState} (G : Good B s) {i : Nat} (h : Pendi
   · exact (G.ids.fault f hf).2
   · exact (G.ids.exit f hf).2
   · exact (G.ids.shared k v hk).2
-  · obtain ⟨a1, a2, a3⟩ := G.ids.deopt d hd
-    unfold taskIds at hi
-    rw [List.mem_cons, List.mem_append] at hi
-    rcases hi with rfl | hi | hi
-    · exact a1.2
-    · cases hx : d.external with
-      | none => rw [hx] at hi; simp at hi
-      | some e => rw [hx] at hi; simp at hi; rw [hi]; exact (a3 e hx).2
-    · split at hi
-      · rw [List.mem_singleton] at hi; rw [hi]; exact a2.2
-      · cases hi
+  · rw [List.mem_singleton.mp hi]; exact (G.ids.deopt d hd).1.2
 
 theorem pending_alloc (s : EmitState) (i : Nat) : Pending s.allocTarget.1 i ↔ Pending s i := by
   obtain ⟨_, _, _, h4, h5, h6, h7, _⟩ := allocTarget_facts s

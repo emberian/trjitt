@@ -2,6 +2,7 @@ import Trjitt.MainnetBench
 import Trjitt.Decompile.Replay
 import Trjitt.Decompile.CheckedToken
 import Trjitt.Ir.SlotSpecialize
+import Trjitt.SlotSpecEnvelope
 
 /-!
 # Per-slot partial evaluation on the mainnet corpus (`trjitt slot-spec`)
@@ -19,6 +20,8 @@ For each program and call envelope this driver
    the two programs apart, otherwise the specialization proved nothing about that byte;
 5. times specialization, per-slot re-certification, native compilation and native execution;
 6. optionally writes the residual as a patch list plus hot-pc bitmap for the GPU pipeline.
+
+`--recorded <program.so> <file.env>...` runs recorded mainnet calls instead (`Trjitt.SlotSpecEnvelope`).
 -/
 
 namespace Trjitt.SlotSpecBench
@@ -271,8 +274,9 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
   let cuLimit : Int64 := 1400000
   let fuel : Nat := 1400016
   let cfg := benchCfg prog
-  let sys := solanaBuiltinSyscallHandler cfg
+  let sys := slotHandler cfg
   let M := builtinModel cfg
+  let far : UInt32 → Bool := fun _ => false
   let tag := s!"{file}/{env.label}"
   let mut out : Array String := #[]
   let mut ok := true
@@ -293,7 +297,7 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
   let senv1 : SlotEnv := { senv with maxForks := 0 }
   let irD := DirectEntries.specialize.run ir0
   let entry := template.pc
-  let genericReach := closureLoop ir0 (2 * ir0.numSlots + 2) (#[].push entry) (BitSet.empty ir0.numSlots)
+  let genericReach := closureLoop far ir0 (2 * ir0.numSlots + 2) (#[].push entry) (BitSet.empty ir0.numSlots)
   let (gSlots, gBlocks, _) := shape ir0 (fun pc => genericReach.test pc)
   let gCpi := countCpiSlots ir0 (fun pc => genericReach.test pc)
   out := out.push s!"{tag}: frozen input bytes {a.size - countMarked mask}/{a.size}; generic cone {gSlots} slots, {gBlocks} blocks, {gCpi} CPI call sites"
@@ -312,9 +316,8 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
     return out
   let live (r : SpecResult) (pc : Nat) : Bool := r.keep.test pc || r.path.test pc
   let (rSlots, rBlocks, _) := shape res.prog (live res)
-  let facts := residualFacts res 0
   out := out.push s!"{tag}: + forking (up to {forks} forks): {res.forks} forks, {res.joins} merges, {res.leaves.size} leaves, {res.steps} steps, residual {rSlots} slots ({pct (gSlots - rSlots) gSlots} pruned), {rBlocks} blocks; specialize {usOf specNs} us; mode {if res.callxFree then "call-free" else "indirect call kept"}; leaves: {leafSummary irD res.leaves}"
-  out := out.push s!"{tag}: facts: cpiFree={facts.cpiFree} syscallFree={facts.syscallFree} CPI call sites {gCpi} -> {countCpiSlots res.prog (live res)}; live syscalls: {", ".intercalate (facts.liveSyscalls.toList.map syscallName)}"
+  out := out.push s!"{tag}: facts: cpiFree={res.use.cpiFree} syscallFree={res.use.syscallFree} callees {if res.use.openCpi then "open" else toString res.use.callees.size} CPI call sites {gCpi} -> {countCpiSlots res.prog (live res)}; live syscalls: {", ".intercalate (res.use.hashes.toList.map syscallName)}"
   -- Snapshot resume.
   let (rs, rsNs) ← bestOf 3 (fun _ => specializeResume M senv irD) (fun r => r.steps + r.spec.prog.slots.size)
   let (qSlots, qBlocks, _) := shape rs.spec.prog (live rs.spec)
@@ -322,7 +325,7 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
   if h : 1 < env.calls.size then
     let b := env.calls[1]
     let senvB : SlotEnv := { senv with template := scenarioVm loaded prog b cuLimit }
-    let (okA, reNs) ← bestOf 5 (fun _ => recertify M senvB irD res.prog res.keep res.callxFree)
+    let (okA, reNs) ← bestOf 5 (fun _ => recertify M senvB irD res)
       (fun r => if r then 1 else 2)
     let (okR, rrNs) ← bestOf 5 (fun _ => recertifyResume M senvB irD rs)
       (fun r => match r with | some t => t.pc + 1 | none => 0)
@@ -395,7 +398,7 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
     let time (code : ByteArray) (st : VmState) := execNativeSvm code 0 st.regs st.cu
       st.mem.rodata.data st.mem.rodata.vaddr st.mem.stack.data st.mem.heap.data st.mem.input.data true iters
     let mut variants : Array (String × ByteArray × Bool) := #[]
-    if res.callxFree then
+    if res.certified then
       let (codeA, cNsA) ← bestOf 3 (fun _ => compileFull res.prog) (·.size)
       out := out.push s!"{tag}: native {bName} residual: code {codeO.size} -> {codeA.size} bytes, compile {msOf cNsO} -> {msOf cNsA} ms"
       variants := variants.push ("residual", codeA, false)
@@ -404,7 +407,7 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
       out := out.push s!"{tag}: native {bName} resume: code {codeO.size} -> {codeR.size} bytes, compile {msOf cNsO} -> {msOf cNsR} ms"
       variants := variants.push ("resume", codeR, true)
     if variants.isEmpty then
-      out := out.push s!"{tag}: native code not generated (residual keeps an indirect call)"
+      out := out.push s!"{tag}: native code not generated (not certified)"
     progress s!"[slot-spec] {tag}: native compiled"
     for (vname, code, isResume) in variants do
       let mut nativeOk := true
@@ -441,6 +444,8 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
   return out
 
 def main (args : List String) : IO UInt32 := do
+  if let "--recorded" :: elf :: files := args then
+    return ← Trjitt.SlotSpecEnvelope.report elf files 200000 16384
   let rec parse (as : List String) (dir : String) (only : List String) (dump : Option String)
       (iters forks : Nat) : String × List String × Option String × Nat × Nat :=
     match as with

@@ -3,7 +3,7 @@ import Trjitt.Ir.DirectEntries
 import Trjitt.Ir.SlotSpecCert
 import Trjitt.Ir.SlotSpecFacts
 import Trjitt.Ir.SlotSpecResume
-import Trjitt.Ir.SlotSpecSys
+import Trjitt.Ir.SlotSpecHost
 
 /-!
 # Assured per-slot partial evaluation (`Trjitt.Ir.SlotSpecialize`)
@@ -17,23 +17,29 @@ per call.
 `specialize env P` partially evaluates `P` on the template:
 
 1. it executes the template with marker tracking for as long as access addresses and faults
-   depend on frozen values only (`SlotSpec.cstepOp`), forking at branches on per-call data and
-   merging the paths where they meet again (`JoinExplore`);
-2. it computes the set of slots reachable from the end of that prefix;
-3. it writes a residual program of identical layout in which every slot reachable neither by
-   the prefix nor after it is an `exit` (and, on request, every conditional branch the prefix
+   depend on frozen values only (`SlotSpec.cstepOp`), through indirect calls whose target is known
+   and system calls the model answers, forking at branches on per-call data and merging the paths
+   where they meet again (`JoinExplore`);
+2. it computes the set of slots reachable from the end of that prefix. If an indirect call is among
+   them, so is every function whose address the program holds (`addressTaken`);
+3. a loop whose exit depends on per-call data is closed at its head: the state there is widened until
+   it covers the states that come around (`SlotSpec.Heads`);
+4. it writes a residual program of identical layout in which every slot reachable neither by
+   the prefix nor after it is an `exit` or a no-op (and, on request, every conditional branch the prefix
    always resolved the same way is an unconditional jump);
-4. it certifies the residual (`SlotSpec.Certified`, `SlotSpec.certPrefix`) and returns the
+5. it certifies the residual (`SlotSpec.Certified`, `SlotSpec.certPrefix`) and returns the
    original program if certification fails.
 
 Compute-unit accounting is preserved step for step: every rewritten slot is a single slot that
 debits exactly one unit and moves to the same pc as the instruction it replaces, so the two
 runs have identical states at every fuel, including every out-of-compute boundary.
 
-`specializeProg_sound` is the guarantee; when no indirect call is reachable after the prefix,
-`specializeProg_sound_callxFree` needs no premise beyond matching the environment. `recertify` re-validates an existing residual for a
-new template in time proportional to the prefix length, so one compiled residual serves every
-slot whose frozen image takes the same control path.
+`specializeProg_sound` is the guarantee. When no indirect call is reachable after the prefix it needs
+no premise beyond matching the environment (`specializeProg_sound_callxFree`); otherwise the premise
+is `CallsLand`: indirect calls enter functions whose address the program holds. `envelope_confined`
+bounds the system calls and the invoked programs of every matching call. `recertify` re-validates an
+existing residual for a new template in time proportional to the prefix length, so one compiled
+residual serves every slot whose frozen image takes the same control path.
 -/
 
 namespace Trjitt.Ir.SlotSpecialize
@@ -59,26 +65,46 @@ structure SlotEnv where
 def SlotEnv.Matches (env : SlotEnv) (st : VmState) : Prop :=
   PrefixRel env.marks st env.template
 
-/-- The original run never stops at pc `e` after its first step: no fuel bound and no
-    out-of-compute halt finds it there. For the entry pc this says the entrypoint is entered
-    once, by the host. -/
-def EntryOnce (P : PackedIrProg) (sys : SyscallHandler) (st : VmState) (e : Nat) : Prop :=
-  ∀ n vm, packedSemantics.runFuel P sys (n + 1) st = .halt .outOfCompute vm → vm.pc ≠ e
+/-- Every slot is a landing point: what the exploration uses to follow indirect calls. -/
+def everywhere (n : Nat) : BitSet := ⟨n, ⟨Array.replicate ((n + 7) / 8) 0xff⟩⟩
 
-/-! ## 2. Base program: indirect calls land only at `e` -/
+/-- `P` with landing points `L`. The landing set decides which indirect calls run in the packed
+    slots, not what a run computes (`DirectEntries.run_eq`). -/
+abbrev withLandings (P : PackedIrProg) (L : BitSet) : PackedIrProg := { P with leaders := L }
 
-/-- `P` with `e` as its only landing point for indirect calls. Every other indirect target is
-    executed from the raw text. -/
-def baseOf (P : PackedIrProg) (e : Nat) : PackedIrProg :=
-  { P with leaders := (BitSet.empty P.numSlots).set e }
+/-- Indirect calls of the run from `st` enter slots of `L` other than the entry pc of `P`: whenever
+    the run stands at an indirect call to a slot of the program, that slot is one of them. -/
+def CallsLand (P : PackedIrProg) (L : BitSet) (sys : SyscallHandler) (st : VmState) : Prop :=
+  ∀ n vm, packedSemantics.runFuel (withLandings P L) sys n st = .halt .outOfCompute vm →
+    vm.pc < P.numSlots → ∀ r, P.getSlot vm.pc = .callReg r → ¬ vm.getReg r < P.cfg.textVaddr →
+      callxTarget P (vm.getReg r) < P.numSlots →
+        L.test (callxTarget P (vm.getReg r)) = true ∧ callxTarget P (vm.getReg r) ≠ P.entryPc
 
-theorem baseOf_landing (P : PackedIrProg) (e x : Nat) (h : (baseOf P e).isLeader x = true) :
-    x = e := by
-  by_cases hx : x = e
-  · exact hx
-  · have h' : ((BitSet.empty P.numSlots).set e).test x = true := h
-    rw [BitSet.test_set_ne _ e x (fun hh => hx hh.symm), FastFrontend.bitSet_test_empty] at h'
-    cases h'
+/-! ## 2. Functions whose address the program holds (untrusted) -/
+
+/-- Mark the slot the address `v` names, when it is the first slot of an instruction. -/
+def markAddr (P : PackedIrProg) (v : UInt64) (L : BitSet) : BitSet :=
+  let d := v - P.cfg.textVaddr
+  if v ≥ P.cfg.textVaddr && d &&& 7 == 0 && (d >>> 3).toNat < P.numSlots &&
+      !(P.getSlot (d >>> 3).toNat == .empty) then L.set (d >>> 3).toNat
+  else L
+
+/-- Slots named by the constants of the text. -/
+def textAddrs (P : PackedIrProg) : Nat → BitSet → BitSet
+  | 0, L => L
+  | n + 1, L => textAddrs P n (match P.getSlot n with | .lddw _ v => markAddr P v L | _ => L)
+
+/-- Slots named by the 8-aligned words of a read-only region (tables of function pointers). -/
+def dataAddrs (P : PackedIrProg) (d : ByteArray) (o : Nat) : Nat → BitSet → BitSet
+  | 0, L => L
+  | n + 1, L =>
+    dataAddrs P d o n (if o + 8 * n + 8 ≤ d.size then markAddr P (readU64LE d (o + 8 * n)) L else L)
+
+/-- Functions whose address the program holds: in a constant of its text or in a word of its
+    read-only data. -/
+def addressTaken (P : PackedIrProg) (ro : MemRegion) : BitSet :=
+  dataAddrs P ro.data ((8 - (ro.vaddr &&& 7).toNat) % 8) (ro.data.size / 8 + 1)
+    (textAddrs P P.numSlots (BitSet.empty P.numSlots))
 
 /-! ## 3. Analysis (untrusted): prefix trace, kept set, residual slots -/
 
@@ -113,7 +139,24 @@ structure Acc where
   steps  : Nat
   forks  : Nat
   joins  : Nat
+  /-- Targets of the indirect calls the prefix followed. -/
+  targets : Array Nat := #[]
+  /-- Paths that end at a system call that stops the program. -/
+  stops  : Nat := 0
+  /-- Paths that end in a state a recorded loop head covers. -/
+  closed : Nat := 0
+  use    : SysUse := {}
+  heads  : Heads
   deriving Inhabited
+
+/-- Record what the certificate has to know about a step the evaluator took. -/
+@[inline] def Acc.noteOp (acc : Acc) (B : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) : Acc :=
+  match op with
+  | .callReg r =>
+    let tgt := callxTarget B (t.getReg r)
+    if acc.targets.contains tgt then acc else { acc with targets := acc.targets.push tgt }
+  | .callSyscall h => { acc with use := acc.use.note B.cfg h t T }
+  | _ => acc
 
 @[inline] def Acc.leaf (acc : Acc) (pc : Nat) (frames : Array CallFrame) : Acc :=
   { acc with
@@ -125,8 +168,10 @@ structure Acc where
     `SlotSpec.certStep` takes the same decisions while checking. -/
 def exploreStep (M : SysModel) (B : PackedIrProg) (x : PrefixState) (acc : Acc) :
     Except Unit (JoinExplore.Out PrefixState × Acc) :=
-  match x with
-  | ⟨t, T⟩ =>
+  match acc.heads.arrive x with
+  | none => .ok (.done, { acc with closed := acc.closed + 1 })
+  | some (⟨t, T⟩, heads) =>
+    let acc := { acc with heads }
     let pc := t.pc
     let fr := t.frames
     if ¬ pc < B.numSlots ∨ acc.budget = 0 then .ok (.done, acc.leaf pc fr)
@@ -139,14 +184,18 @@ def exploreStep (M : SysModel) (B : PackedIrProg) (x : PrefixState) (acc : Acc) 
           .ok (.two ⟨{ t with pc := jumpTargetPc pc off }, T⟩ ⟨{ t with pc := pc + 1 }, T⟩,
             { acc with path := acc.path.set pc, dec := acc.dec.set! pc 3, budget := acc.budget - 1,
                        forksLeft := acc.forksLeft - 1, steps := acc.steps + 1,
-                       forks := acc.forks + 1 })
+                       forks := acc.forks + 1, heads := acc.heads.note B op t false })
       | none =>
         let o := branchOutcome op t
+        let noted := acc.noteOp B op t T
+        if stopsAt M op then .ok (.done, { noted with path := noted.path.set pc, stops := noted.stops + 1 })
+        else
+        let heads := acc.heads.note B op t true
         match cstepOp M B op t T with
         | some (t', T') =>
           .ok (.one ⟨t', T'⟩,
-            { acc with path := acc.path.set pc, dec := mergeDec acc.dec pc o,
-                       budget := acc.budget - 1, steps := acc.steps + 1 })
+            { noted with path := noted.path.set pc, dec := mergeDec noted.dec pc o,
+                         budget := noted.budget - 1, steps := noted.steps + 1, heads })
         | none => .ok (.done, acc.leaf pc fr)
 
 def exploreMachine (M : SysModel) (B : PackedIrProg) : JoinExplore.Machine PrefixState Acc Unit :=
@@ -154,7 +203,7 @@ def exploreMachine (M : SysModel) (B : PackedIrProg) : JoinExplore.Machine Prefi
     joined := fun acc => { acc with joins := acc.joins + 1 } }
 
 /-- Worklist closure of the kept set under the static successors of `B`. -/
-def closureLoop (B : PackedIrProg) : Nat → Array Nat → BitSet → BitSet
+def closureLoop (stops : UInt32 → Bool) (B : PackedIrProg) : Nat → Array Nat → BitSet → BitSet
   | 0, _, seen => seen
   | fuel + 1, todo, seen =>
     if todo.isEmpty then seen
@@ -169,17 +218,17 @@ def closureLoop (B : PackedIrProg) : Nat → Array Nat → BitSet → BitSet
           | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off | .jcc32Imm _ _ off _ | .jcc32Reg _ _ _ off =>
             (todo.push (jumpTargetPc pc off)).push (pc + 1)
           | .callImm tgt => (todo.push tgt.toNat).push (pc + 1)
-          | .callReg _ | .exit | .empty => todo
+          | .exit | .empty => todo
+          | .callSyscall h => if stops h then todo else todo.push (pc + 1)
           | .lddw _ _ => todo.push (pc + 2)
           | _ => todo.push (pc + 1)
-        closureLoop B fuel todo seen
-      else closureLoop B fuel todo seen
+        closureLoop stops B fuel todo seen
+      else closureLoop stops B fuel todo seen
 
 /-- Residual slot for `pc`: kept slots and prefix slots unchanged (with `rewrite`, prefix-only
-    branches with one outcome become jumps); every other slot becomes `exit`. A matching call
-    never reaches such a slot, so its content is free; `exit` has no successor, which lets the
-    backends drop everything behind an untaken branch arm. -/
-def buildLoop (B : PackedIrProg) (S path : BitSet) (dec : ByteArray) (rewrite : Bool) :
+    branches with one outcome become jumps); every other slot becomes `fill`. A matching call never
+    reaches such a slot, so its content is free. -/
+def buildLoop (B : PackedIrProg) (S path : BitSet) (dec : ByteArray) (rewrite : Bool) (fill : IrOpView) :
     Nat → Nat → PackedIrProg → PackedIrProg
   | 0, _, R => R
   | n + 1, pc, R =>
@@ -196,19 +245,10 @@ def buildLoop (B : PackedIrProg) (S path : BitSet) (dec : ByteArray) (rewrite : 
       else
         match B.getSlot pc with
         | .empty | .lddw _ _ => R
-        | _ => R.setSlot pc .exit
-    buildLoop B S path dec rewrite n (pc + 1) R
+        | _ => R.setSlot pc fill
+    buildLoop B S path dec rewrite fill n (pc + 1) R
 
 /-! ## 4. Certification (trusted, proved) -/
-
-/-- Environment-independent checks on a candidate residual slot array `ns` and kept set `S`. -/
-def certifyStatic (B : PackedIrProg) (ns : ByteArray) (S : BitSet) : Bool :=
-  let R : PackedIrProg := { B with slots := ns }
-  decide (ns.size = B.slots.size) &&
-  (DirectEntries.scan B B.numSlots 0 (BitSet.empty B.numSlots)).isSome &&
-  allBelow (fun q => (R.getSlot q == .empty) == (B.getSlot q == .empty)) (B.slots.size / 16) &&
-  allBelow (fun pc => !S.test pc ||
-    (R.getSlotRaw pc == B.getSlotRaw pc && succsOk S B.numSlots pc (B.getSlot pc))) B.numSlots
 
 /-- No kept slot is an indirect call. -/
 def noKeptCallx (B : PackedIrProg) (S : BitSet) : Bool :=
@@ -221,6 +261,17 @@ theorem noKeptCallx_spec (B : PackedIrProg) (S : BitSet) (h : noKeptCallx B S = 
   have := allBelow_spec _ _ h pc hpc
   simp only [hS, Bool.not_true, Bool.false_or, hr] at this
   cases this
+
+/-- Environment-independent checks on a candidate residual slot array `ns` and kept set `S`. -/
+def certifyStatic (stops : UInt32 → Bool) (B : PackedIrProg) (ns : ByteArray) (S : BitSet) : Bool :=
+  let R : PackedIrProg := { B with slots := ns }
+  decide (ns.size = B.slots.size) &&
+  (DirectEntries.scan B B.numSlots 0 (BitSet.empty B.numSlots)).isSome &&
+  allBelow (fun q => (R.getSlot q == .empty) == (B.getSlot q == .empty)) (B.slots.size / 16) &&
+  allBelow (fun pc => !S.test pc ||
+    (R.getSlotRaw pc == B.getSlotRaw pc && succsOk stops S B.numSlots pc (B.getSlot pc))) B.numSlots &&
+  (noKeptCallx B S ||
+    allBelow (fun x => !B.isLeader x || x == B.entryPc || S.test x) B.numSlots)
 
 theorem getSlot_oob (p : PackedIrProg) (q : Nat) (h : ¬ 16 * q + 16 ≤ p.slots.size) :
     p.getSlot q = .empty := by
@@ -240,10 +291,10 @@ theorem scan_agrees (B : PackedIrProg)
   intro i hi
   exact DirectEntries.scan_ok B out _ _ _ hout i (by omega) (by omega)
 
-theorem certifyStatic_sound (B : PackedIrProg) (ns : ByteArray) (S : BitSet)
-    (h : certifyStatic B ns S = true) : Certified B { B with slots := ns } S := by
+theorem certifyStatic_sound (stops : UInt32 → Bool) (B : PackedIrProg) (ns : ByteArray) (S : BitSet)
+    (h : certifyStatic stops B ns S = true) : Certified stops B { B with slots := ns } S := by
   simp only [certifyStatic, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨hsz, hscan⟩, hemp⟩, hkept⟩ := h
+  obtain ⟨⟨⟨⟨hsz, hscan⟩, hemp⟩, hkept⟩, hcalls⟩ := h
   have hempS := allBelow_spec _ _ hemp
   have hkeptS := allBelow_spec _ _ hkept
   refine
@@ -251,7 +302,8 @@ theorem certifyStatic_sound (B : PackedIrProg) (ns : ByteArray) (S : BitSet)
       canon := ?_
       emp := ?_
       same := ?_
-      closed := ?_ }
+      closed := ?_
+      calls := ?_ }
   · intro pc hpc
     have hag := scan_agrees B hscan pc hpc
     unfold DirectEntries.agrees at hag
@@ -285,6 +337,18 @@ theorem certifyStatic_sound (B : PackedIrProg) (ns : ByteArray) (S : BitSet)
     have := hkeptS pc hpc
     simp only [hS, Bool.not_true, Bool.false_or, Bool.and_eq_true, beq_iff_eq] at this
     exact this.2
+  · intro pc hpc hS r hr x hx hl hne
+    rw [Bool.or_eq_true] at hcalls
+    rcases hcalls with hfree | hall
+    · exact absurd hr (noKeptCallx_spec B S hfree pc hpc hS r)
+    · have := allBelow_spec _ _ hall x hx
+      simp only [hl, Bool.not_true, Bool.false_or, Bool.or_eq_true, beq_iff_eq] at this
+      exact this.resolve_left hne
+
+theorem certifyStatic_agrees (stops : UInt32 → Bool) (B : PackedIrProg) (ns : ByteArray) (S : BitSet)
+    (h : certifyStatic stops B ns S = true) : ∀ i, i < B.numSlots → DirectEntries.agrees B i = true := by
+  simp only [certifyStatic, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact scan_agrees B h.1.1.1.2
 
 /-! ## 5. The specializer -/
 
@@ -292,10 +356,10 @@ theorem certifyStatic_sound (B : PackedIrProg) (ns : ByteArray) (S : BitSet)
 structure SpecResult where
   prog      : PackedIrProg
   certified : Bool
-  /-- No indirect call is reachable after the prefix. The residual then keeps the landing set
-      of the input and its guarantee has no premise on the run. Otherwise the residual lands
-      indirect calls only at the template pc and executes every other target from raw text. -/
+  /-- No indirect call is reachable after the prefix: the guarantee has no premise on the run. -/
   callxFree : Bool
+  /-- The system calls and invoked programs of every matching call (`envelope_confined`). -/
+  use       : SysUse
   /-- Template steps evaluated, over all paths of the prefix. -/
   steps     : Nat
   /-- Kept set: slots reachable after the prefix. -/
@@ -310,193 +374,222 @@ structure SpecResult where
   leaves    : Array Nat
   deriving Inhabited
 
-def specialize (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : SpecResult :=
-  let unspec : SpecResult := ⟨P, false, false, 0, BitSet.empty 0, BitSet.empty 0, 0, 0, #[]⟩
-  let lim : PrefixBudget := ⟨env.maxSteps, env.maxForks⟩
+/-- Certify the residual with landing points `L` and kept set `S`. -/
+def certifyAll (M : SysModel) (P : PackedIrProg) (L : BitSet) (ns : ByteArray) (S : BitSet) (u : SysUse)
+    (lim : PrefixLimits) (t : VmState) (T : Marks) : Bool :=
+  certifyStatic M.stops (withLandings P L) ns S && u.covers (withLandings P L) S &&
+  certPrefix M (u.obs P.cfg) (withLandings P L) { withLandings P L with slots := ns } S lim t T
+
+/-- An uncertified candidate: landing points, kept set, residual slots and system calls. -/
+structure Plan where
+  L   : BitSet
+  S   : BitSet
+  ns  : ByteArray
+  use : SysUse
+  acc : Acc
+
+/-- Explore the prefix and lay out the residual. If an indirect call stays reachable, every function
+    whose address the program holds is a landing point and is kept. -/
+def plan (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : Option Plan :=
   let start : Acc :=
     { path := BitSet.empty P.numSlots, dec := zeroByteArray P.numSlots, seeds := #[], leaves := #[],
-      budget := env.maxSteps, forksLeft := env.maxForks, steps := 0, forks := 0, joins := 0 }
-  match JoinExplore.explore (exploreMachine M P) prefixPolicy (prefixFuel env.maxSteps)
-      ⟨env.template, env.marks⟩ start with
-  | .error _ => unspec
+      heads := Heads.start (withLandings P (everywhere P.numSlots)), budget := env.maxSteps, forksLeft := env.maxForks, steps := 0, forks := 0, joins := 0 }
+  match JoinExplore.explore (exploreMachine M (withLandings P (everywhere P.numSlots))) prefixPolicy
+      (prefixFuel env.maxSteps) ⟨env.template, env.marks⟩ start with
+  | .error _ => none
   | .ok acc =>
-  let S := closureLoop P (2 * P.numSlots + acc.seeds.size + 1) acc.seeds (BitSet.empty P.numSlots)
-  let ns := (buildLoop P S acc.path acc.dec env.rewriteBranches P.numSlots 0 P).slots
-  if noKeptCallx P S then
-    if certifyStatic P ns S && certPrefix M P { P with slots := ns } S lim env.template env.marks
-    then ⟨{ P with slots := ns }, true, true, acc.steps, S, acc.path, acc.forks, acc.joins, acc.leaves⟩
-    else unspec
-  else
-    let B := baseOf P env.template.pc
-    if certifyStatic B ns S && certPrefix M B { B with slots := ns } S lim env.template env.marks
-    then ⟨{ B with slots := ns }, true, false, acc.steps, S, acc.path, acc.forks, acc.joins, acc.leaves⟩
+    let close (seeds : Array Nat) :=
+      closureLoop M.stops P (2 * P.numSlots + seeds.size + 1) seeds (BitSet.empty P.numSlots)
+    let near := acc.targets.push P.entryPc
+    let S0 := close acc.seeds
+    -- Without a kept indirect call the backends drop what the entry does not reach, and `exit` has no
+    -- successor. Otherwise they emit every block: a run of no-ops is one small block, not one a slot.
+    let free := noKeptCallx P S0
+    let fill : IrOpView := if free then .exit else .nop 1
+    let (L, S) :=
+      if free then (near.foldl BitSet.set (BitSet.empty P.numSlots), S0)
+      else
+        let L := near.foldl BitSet.set (addressTaken P env.template.mem.rodata)
+        (L, close (P.numSlots.fold (fun x _ a => if L.test x && x != P.entryPc then a.push x else a) acc.seeds))
+    some { L, S, acc, use := SysUse.keep P S P.numSlots acc.use,
+           ns := (buildLoop P S acc.path acc.dec env.rewriteBranches fill P.numSlots 0 P).slots }
+
+def specialize (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : SpecResult :=
+  let unspec : SpecResult :=
+    ⟨P, false, false, { openCpi := true }, 0, BitSet.empty 0, BitSet.empty 0, 0, 0, #[]⟩
+  match plan M env P with
+  | none => unspec
+  | some p =>
+    if certifyAll M P p.L p.ns p.S p.use ⟨env.maxSteps, env.maxForks⟩ env.template env.marks then
+      ⟨{ withLandings P p.L with slots := p.ns }, true, noKeptCallx P p.S, p.use, p.acc.steps, p.S,
+        p.acc.path, p.acc.forks, p.acc.joins, p.acc.leaves⟩
     else unspec
 
 /-- The residual program of `P` for the slot environment `env`. -/
 def specializeProg (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : PackedIrProg :=
   (specialize M env P).prog
 
-/-- Re-validate an existing residual `R` with kept set `S` for a new environment of the same
-    program: only the prefix is replayed. `callxFree` is the mode `R` was produced in. -/
-def recertify (M : SysModel) (env : SlotEnv) (P R : PackedIrProg) (S : BitSet) (callxFree : Bool) :
-    Bool :=
-  certPrefix M (if callxFree then P else baseOf P env.template.pc) R S ⟨env.maxSteps, env.maxForks⟩
-    env.template env.marks
+/-- Re-validate an existing specialization of `P` for a new environment of the same program: only the
+    prefix is replayed. -/
+def recertify (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (old : SpecResult) : Bool :=
+  certPrefix M (old.use.obs P.cfg) (withLandings P old.prog.leaders) old.prog old.keep
+    ⟨env.maxSteps, env.maxForks⟩ env.template env.marks
 
 /-! ## 6. Soundness -/
 
-/-- Residual with no kept indirect call: exchangeable for `P` on every matching state. -/
-theorem residual_sound_callxFree (M : SysModel) (P : PackedIrProg) (ns : ByteArray) (S : BitSet)
-    (hstatic : certifyStatic P ns S = true) (hfree : noKeptCallx P S = true)
-    (lim : PrefixBudget) (t : VmState) (T : Marks)
-    (hprefix : certPrefix M P { P with slots := ns } S lim t T = true)
+/-- What a certificate establishes, for every handler the model is sound for and every matching state:
+    the residual is exchangeable for `P`, and the outcome of `P` depends on the handler through the
+    calls `u` allows only. -/
+theorem certified_sound (M : SysModel) (P : PackedIrProg) (L : BitSet) (ns : ByteArray) (S : BitSet)
+    (u : SysUse) (hstatic : certifyStatic M.stops (withLandings P L) ns S = true)
+    (hcov : u.covers (withLandings P L) S = true) (lim : PrefixLimits) (t : VmState) (T : Marks)
+    (hprefix : certPrefix M (u.obs P.cfg) (withLandings P L) { withLandings P L with slots := ns } S
+      lim t T = true)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
-    (hm : PrefixRel T st t) (fuel : Nat) :
-    OutcomeObsEq (packedSemantics.runFuel { P with slots := ns } sys fuel st)
-      (packedSemantics.runFuel P sys fuel st) :=
-  certified_sim_warm M P _ S (certifyStatic_sound P ns S hstatic) (noKeptCallx_spec P S hfree)
-    sys hM hsys t T (certPrefix_pre M P _ S lim t T hprefix) st hm fuel
+    (hm : PrefixRel T st t) (hland : noKeptCallx P S = true ∨ CallsLand P L sys st) :
+    (∀ fuel, OutcomeObsEq
+      (packedSemantics.runFuel { withLandings P L with slots := ns } sys fuel st)
+      (packedSemantics.runFuel P sys fuel st)) ∧
+    ∀ sys' : SyscallHandler, (∀ h s, u.Allows P.cfg h s → sys' h s = sys h s) →
+      ∀ fuel, OutcomeObsEq (packedSemantics.runFuel P sys' fuel st) (packedSemantics.runFuel P sys fuel st) := by
+  have hc := certifyStatic_sound M.stops (withLandings P L) ns S hstatic
+  have hag := certifyStatic_agrees M.stops (withLandings P L) ns S hstatic
+  have hbase : ∀ (sy : SyscallHandler) f, OutcomeObsEq
+      (packedSemantics.runFuel (withLandings P L) sy f st) (packedSemantics.runFuel P sy f st) :=
+    fun sy f => DirectEntries.run_eq P sy L hag f st
+  obtain ⟨V, hpre, hV⟩ := certPrefix_pre M _ (withLandings P L) _ S lim t T hprefix
+  have hk : KeptCallsLand (withLandings P L) S sys { vm := st } := by
+    rcases hland with hfree | hl
+    · exact keptCallsLand_of_none (B := withLandings P L)
+        (fun pc hpc hS r => noKeptCallx_spec P S hfree pc hpc hS r) sys _
+    · exact fun n vm hr hlt _ r hop hlo hhi => hl n vm hr hlt r hop hlo hhi
+  refine ⟨fun fuel => OutcomeObsEq.trans
+    (certified_sim M _ (withLandings P L) _ S V hV hc sys hM hsys t T hpre st hm hk fuel) (hbase sys fuel),
+    fun sys' hsame fuel => ?_⟩
+  exact OutcomeObsEq.trans (OutcomeObsEq.symm (hbase sys' fuel)) (OutcomeObsEq.trans
+    (certified_confined M _ (withLandings P L) _ S V hV hc sys sys' hM hsys (u.Allows P.cfg)
+      (fun h s t T hr ho => u.obs_sound P.cfg h s t T hr ho)
+      (fun pc hpc hS h hop s => SysUse.covers_sound hcov P.cfg pc hpc hS h hop s) hsame t T hpre st hm
+      hk fuel) (hbase sys fuel))
 
-/-- Residual that lands indirect calls only at `e`: exchangeable for `P` on every matching
-    state whose run enters `e` once. -/
-theorem residual_sound (M : SysModel) (P : PackedIrProg) (e : Nat) (ns : ByteArray) (S : BitSet)
-    (hstatic : certifyStatic (baseOf P e) ns S = true)
-    (lim : PrefixBudget) (t : VmState) (T : Marks)
-    (hprefix : certPrefix M (baseOf P e) { baseOf P e with slots := ns } S lim t T = true)
-    (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
-    (hm : PrefixRel T st t) (honce : EntryOnce P sys st e) (fuel : Nat) :
-    OutcomeObsEq
-      (packedSemantics.runFuel { baseOf P e with slots := ns } sys fuel st)
-      (packedSemantics.runFuel P sys fuel st) := by
-  have hc := certifyStatic_sound (baseOf P e) ns S hstatic
-  have hagree : ∀ i < P.numSlots, DirectEntries.agrees P i = true := by
-    simp only [certifyStatic, Bool.and_eq_true, decide_eq_true_eq] at hstatic
-    exact scan_agrees (baseOf P e) hstatic.1.1.2
-  have hbase : ∀ f, OutcomeObsEq (packedSemantics.runFuel (baseOf P e) sys f st)
-      (packedSemantics.runFuel P sys f st) :=
-    fun f => DirectEntries.run_eq P sys _ hagree f st
-  have hnb : NeverBack (baseOf P e) sys { vm := st } e := by
-    intro n vm hrun
-    have hb := hbase (n + 1)
-    have hrun' : packedSemantics.runFuel (baseOf P e) sys (n + 1) st = .halt .outOfCompute vm := hrun
-    rw [hrun'] at hb
-    cases hp : packedSemantics.runFuel P sys (n + 1) st with
-    | cont s2 => rw [hp] at hb; exact False.elim hb
-    | halt c2 vm2 =>
-      rw [hp] at hb
-      obtain ⟨hcode, hpc, _⟩ := hb
-      subst hcode
-      rw [hpc]
-      exact honce n vm2 hp
-  exact OutcomeObsEq.trans
-    (certified_sim M (baseOf P e) _ S e hc (baseOf_landing P e) sys hM hsys t T
-      (certPrefix_pre M (baseOf P e) _ S lim t T hprefix) st hm hnb fuel)
-    (hbase fuel)
+/-- The premise on indirect calls: none is kept, or they enter landing points of the residual. -/
+def SpecResult.Lands (res : SpecResult) (P : PackedIrProg) (sys : SyscallHandler) (st : VmState) : Prop :=
+  res.callxFree = true ∨ CallsLand P res.prog.leaders sys st
 
-/-- **Soundness of per-slot partial evaluation.** For every state `st` matching the slot
-    environment whose run enters the template pc once, and every handler the syscall model is
-    sound for, the specialized program and the original program produce the same outcome at
-    every fuel: same halt code, pc, remaining compute units, call stack and memory, and the
-    same `r0` on success. -/
-theorem specializeProg_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
-    (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
-    (hm : env.Matches st) (honce : EntryOnce P sys st env.template.pc) (fuel : Nat) :
-    OutcomeObsEq (packedSemantics.runFuel (specializeProg M env P) sys fuel st)
-      (packedSemantics.runFuel P sys fuel st) := by
-  unfold specializeProg specialize
-  dsimp only
-  split
-  · exact OutcomeObsEq.refl _
-  split
-  · rename_i hfree
-    split
-    · rename_i hcert
-      simp only [Bool.and_eq_true] at hcert
-      exact residual_sound_callxFree M P _ _ hcert.1 hfree _ env.template env.marks hcert.2 sys
-        hM hsys st hm fuel
-    · exact OutcomeObsEq.refl _
-  · split
-    · rename_i hcert
-      simp only [Bool.and_eq_true] at hcert
-      exact residual_sound M P env.template.pc _ _ hcert.1 _ env.template env.marks hcert.2 sys
-        hM hsys st hm honce fuel
-    · exact OutcomeObsEq.refl _
-
-/-- What `callxFree = true` records about a specialization. -/
-theorem specialize_callxFree (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
-    (hfree : (specialize M env P).callxFree = true) :
-    (∀ i, i < P.numSlots → DirectEntries.agrees P i = true) ∧
-    ∀ (sys : SyscallHandler), M.Sound sys → SyscallPcWf sys → ∀ (st : VmState), env.Matches st →
-      ∀ fuel, OutcomeObsEq (packedSemantics.runFuel (specializeProg M env P) sys fuel st)
-        (packedSemantics.runFuel P sys fuel st) := by
-  unfold specializeProg
-  revert hfree
+/-- What `certified = true` records. -/
+theorem specialize_spec (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
+    (h : (specialize M env P).certified = true) :
+    ∃ L ns, (specialize M env P).prog = { withLandings P L with slots := ns } ∧
+      certifyStatic M.stops (withLandings P L) ns (specialize M env P).keep = true ∧
+      (specialize M env P).use.covers (withLandings P L) (specialize M env P).keep = true ∧
+      certPrefix M ((specialize M env P).use.obs P.cfg) (withLandings P L)
+        { withLandings P L with slots := ns } (specialize M env P).keep ⟨env.maxSteps, env.maxForks⟩
+        env.template env.marks = true ∧
+      (specialize M env P).callxFree = noKeptCallx P (specialize M env P).keep := by
+  revert h
   unfold specialize
   dsimp only
   split
-  · intro hf; exact absurd hf (by simp)
+  · intro h; cases h
   split
-  · rename_i hno
-    split
-    · rename_i hcert
-      intro _
-      simp only [Bool.and_eq_true] at hcert
-      refine ⟨?_, fun sys hM hsys st hm fuel =>
-        residual_sound_callxFree M P _ _ hcert.1 hno _ env.template env.marks hcert.2 sys hM
-          hsys st hm fuel⟩
-      have hst := hcert.1
-      simp only [certifyStatic, Bool.and_eq_true, decide_eq_true_eq] at hst
-      exact scan_agrees P hst.1.1.2
-    · intro hf; exact absurd hf (by simp)
-  · split
-    · intro hf; exact absurd hf (by simp)
-    · intro hf; exact absurd hf (by simp)
+  · rename_i hcert
+    intro _
+    simp only [certifyAll, Bool.and_eq_true] at hcert
+    exact ⟨_, _, rfl, hcert.1.1, hcert.1.2, hcert.2, rfl⟩
+  · intro h; cases h
 
-/-- When no indirect call is reachable after the prefix, the guarantee needs no premise on the
-    run: matching the environment is enough. -/
+theorem specialize_uncertified (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
+    (h : ¬ (specialize M env P).certified = true) : (specialize M env P).prog = P := by
+  revert h
+  unfold specialize
+  dsimp only
+  split
+  · intro _; rfl
+  split
+  · intro h; exact absurd rfl h
+  · intro _; rfl
+
+/-- **Soundness of per-slot partial evaluation.** For every state `st` matching the slot
+    environment and every handler the syscall model is sound for, the specialized program and the
+    original program produce the same outcome at every fuel: same halt code, pc, remaining compute
+    units, call stack and memory, and the same `r0` on success. If the residual keeps an indirect
+    call, indirect calls of the run must enter its landing points. -/
+theorem specializeProg_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
+    (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
+    (hm : env.Matches st) (hland : (specialize M env P).Lands P sys st) (fuel : Nat) :
+    OutcomeObsEq (packedSemantics.runFuel (specializeProg M env P) sys fuel st)
+      (packedSemantics.runFuel P sys fuel st) := by
+  unfold specializeProg
+  by_cases hcert : (specialize M env P).certified = true
+  · obtain ⟨L, ns, hprog, h1, h2, h3, h4⟩ := specialize_spec M env P hcert
+    unfold SpecResult.Lands at hland
+    rw [h4, hprog] at hland
+    rw [hprog]
+    exact (certified_sound M P L ns _ _ h1 h2 _ env.template env.marks h3 sys hM hsys st hm hland).1 fuel
+  · rw [specialize_uncertified M env P hcert]
+    exact OutcomeObsEq.refl _
+
+/-- When no indirect call is reachable after the prefix, matching the environment is enough. -/
 theorem specializeProg_sound_callxFree (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
     (hm : env.Matches st) (hfree : (specialize M env P).callxFree = true) (fuel : Nat) :
     OutcomeObsEq (packedSemantics.runFuel (specializeProg M env P) sys fuel st)
       (packedSemantics.runFuel P sys fuel st) :=
-  (specialize_callxFree M env P hfree).2 sys hM hsys st hm fuel
+  specializeProg_sound M env P sys hM hsys st hm (Or.inl hfree) fuel
 
-/-- Re-certification transfers the guarantee of a certified call-free residual to a new
-    environment. -/
-theorem recertify_sound_callxFree (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
-    (ns : ByteArray) (S : BitSet) (hstatic : certifyStatic P ns S = true)
-    (hfree : noKeptCallx P S = true)
-    (hre : recertify M env P { P with slots := ns } S true = true)
-    (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
-    (hm : env.Matches st) (fuel : Nat) :
-    OutcomeObsEq (packedSemantics.runFuel { P with slots := ns } sys fuel st)
-      (packedSemantics.runFuel P sys fuel st) :=
-  residual_sound_callxFree M P ns S hstatic hfree _ env.template env.marks hre sys hM hsys st
-    hm fuel
+/-- **The system calls of an envelope.** On every matching call the outcome of the *original*
+    program depends on the handler only through calls `(specialize M env P).use` allows: replacing the
+    handler by any other that agrees on those leaves it unchanged. With `use.cpiFree` the program is a
+    leaf; with `use.openCpi = false` it invokes no program outside `use.callees`. -/
+theorem envelope_confined (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
+    (hcert : (specialize M env P).certified = true) (sys sys' : SyscallHandler) (hM : M.Sound sys)
+    (hsys : SyscallPcWf sys) (st : VmState) (hm : env.Matches st)
+    (hland : (specialize M env P).Lands P sys st)
+    (hsame : ∀ h s, (specialize M env P).use.Allows P.cfg h s → sys' h s = sys h s) (fuel : Nat) :
+    OutcomeObsEq (packedSemantics.runFuel P sys' fuel st) (packedSemantics.runFuel P sys fuel st) := by
+  obtain ⟨L, ns, hprog, h1, h2, h3, h4⟩ := specialize_spec M env P hcert
+  unfold SpecResult.Lands at hland
+  rw [h4, hprog] at hland
+  exact (certified_sound M P L ns _ _ h1 h2 _ env.template env.marks h3 sys hM hsys st hm hland).2
+    sys' hsame fuel
 
-/-- Re-certification for a residual that lands indirect calls only at the template pc. -/
-theorem recertify_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (ns : ByteArray)
-    (S : BitSet)
-    (hstatic : certifyStatic (baseOf P env.template.pc) ns S = true)
-    (hre : recertify M env P { baseOf P env.template.pc with slots := ns } S false = true)
+/-- **A leaf envelope.** With `use.cpiFree` the outcome is independent of what a cross-program
+    invocation would do. -/
+theorem envelope_leaf (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
+    (hcert : (specialize M env P).certified = true) (hleaf : (specialize M env P).use.cpiFree = true)
+    (sys sys' : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
+    (hm : env.Matches st) (hland : (specialize M env P).Lands P sys st)
+    (hsame : ∀ h, isCpiHash h = false → sys' h = sys h) (fuel : Nat) :
+    OutcomeObsEq (packedSemantics.runFuel P sys' fuel st) (packedSemantics.runFuel P sys fuel st) :=
+  envelope_confined M env P hcert sys sys' hM hsys st hm hland
+    (fun h s ha => by rw [hsame h (SysUse.allows_not_cpi hleaf ha)]) fuel
+
+/-- Re-certification transfers both guarantees of a specialization to a new environment. -/
+theorem recertify_sound (M : SysModel) (env env' : SlotEnv) (P : PackedIrProg)
+    (hcert : (specialize M env P).certified = true)
+    (hre : recertify M env' P (specialize M env P) = true)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
-    (hm : env.Matches st) (honce : EntryOnce P sys st env.template.pc) (fuel : Nat) :
-    OutcomeObsEq
-      (packedSemantics.runFuel { baseOf P env.template.pc with slots := ns } sys fuel st)
-      (packedSemantics.runFuel P sys fuel st) :=
-  residual_sound M P env.template.pc ns S hstatic _ env.template env.marks hre sys hM hsys st
-    hm honce fuel
+    (hm : env'.Matches st) (hland : (specialize M env P).Lands P sys st) :
+    (∀ fuel, OutcomeObsEq (packedSemantics.runFuel (specializeProg M env P) sys fuel st)
+      (packedSemantics.runFuel P sys fuel st)) ∧
+    ∀ sys' : SyscallHandler, (∀ h s, (specialize M env P).use.Allows P.cfg h s → sys' h s = sys h s) →
+      ∀ fuel, OutcomeObsEq (packedSemantics.runFuel P sys' fuel st) (packedSemantics.runFuel P sys fuel st) := by
+  obtain ⟨L, ns, hprog, h1, h2, _, h4⟩ := specialize_spec M env P hcert
+  unfold recertify at hre
+  unfold SpecResult.Lands at hland
+  unfold specializeProg
+  rw [h4, hprog] at hland
+  rw [hprog] at hre ⊢
+  exact certified_sound M P L ns _ _ h1 h2 _ env'.template env'.marks hre sys hM hsys st hm hland
 
 /-- The specialized program keeps the layout of the original. -/
 theorem specializeProg_numSlots (M : SysModel) (env : SlotEnv) (P : PackedIrProg) :
     (specializeProg M env P).numSlots = P.numSlots := by
-  unfold specializeProg specialize
-  dsimp only
-  split
-  · rfl
-  split
-  · split <;> rfl
-  · split <;> rfl
+  unfold specializeProg
+  by_cases hcert : (specialize M env P).certified = true
+  · obtain ⟨L, ns, hprog, _⟩ := specialize_spec M env P hcert
+    rw [hprog]
+  · rw [specialize_uncertified M env P hcert]
 
 /-! ## 7. Snapshot resume -/
 
@@ -557,8 +650,7 @@ def specializeResume (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : ResumeS
   | none => ⟨false, 0, env.template, env.marks, default⟩
   | some (tj, Tj) =>
     let spec := specialize M (resumeEnv env tj Tj) (resumeBase P tj.pc)
-    ⟨spec.callxFree && decide (tj.regs.size ≤ 256) && (resumeBase P tj.pc).isLeader tj.pc,
-      j, tj, Tj, spec⟩
+    ⟨spec.certified && decide (tj.regs.size ≤ 256) && spec.prog.isLeader tj.pc, j, tj, Tj, spec⟩
 
 /-- Re-validate a resume specialization for a new frozen image: recompute the snapshot (`j`
     clean steps) and replay the residual's prefix from it. Returns the new snapshot. -/
@@ -568,8 +660,7 @@ def recertifyResume (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (old : Res
   | none => none
   | some (tj, Tj) =>
     if tj.pc = old.state.pc ∧ tj.regs.size ≤ 256 ∧
-        recertify M (resumeEnv env tj Tj) (resumeBase P tj.pc) old.spec.prog old.spec.keep
-          true = true
+        recertify M (resumeEnv env tj Tj) (resumeBase P tj.pc) old.spec = true
     then some tj else none
 
 theorem subOnes_pos (c : Int64) : ∀ (j k : Nat), (j : Int) ≤ c.toInt → k < j →
@@ -602,17 +693,21 @@ theorem budget_covers (c : Int64) (j : Nat) (h : (j : Int) ≤ c.toInt) :
 /-- **Snapshot resume, end to end.** Let `rs = specializeResume M env P` with `rs.ok`. For
     every call `st` matching the environment whose compute budget is at least `rs.steps`,
     entering the residual `rs.spec.prog` in `resumeState st rs.state rs.steps` gives, at every
-    fuel `n`, the outcome of the original program on `st` at fuel `rs.steps + n`. -/
+    fuel `n`, the outcome of the original program on `st` at fuel `rs.steps + n`. If the residual
+    keeps an indirect call, indirect calls after the skipped steps must enter its landing points. -/
 theorem specializeResume_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
     (hclean : env.marks.Clean) (hok : (specializeResume M env P).ok = true)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
     (hm : env.Matches st)
-    (hcu : ((specializeResume M env P).steps : Int) ≤ st.cu.toInt) (n : Nat) :
+    (hcu : ((specializeResume M env P).steps : Int) ≤ st.cu.toInt)
+    (hland : (specializeResume M env P).spec.Lands (resumeBase P (specializeResume M env P).state.pc)
+      sys (resumeState st (specializeResume M env P).state (specializeResume M env P).steps))
+    (n : Nat) :
     OutcomeObsEq
       (packedSemantics.runFuel (specializeResume M env P).spec.prog sys n
         (resumeState st (specializeResume M env P).state (specializeResume M env P).steps))
       (packedSemantics.runFuel P sys ((specializeResume M env P).steps + n) st) := by
-  revert hok hcu
+  revert hok hcu hland
   unfold specializeResume
   generalize cleanTrace M P env.maxSteps env.template env.marks 0 (0, env.template, env.marks) = tr
   obtain ⟨j, tb, Tb⟩ := tr
@@ -622,92 +717,30 @@ theorem specializeResume_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
   | some r =>
     obtain ⟨tj, Tj⟩ := r
     dsimp only
-    intro hok hcu
+    intro hok hcu hland
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
-    obtain ⟨⟨hfree, hsz⟩, _⟩ := hok
+    obtain ⟨⟨hcert, hsz⟩, _⟩ := hok
     obtain ⟨hmatch, hruns⟩ := snapshotResume_sound M P sys env.marks hclean j env.template tj Tj
       hrun hsz st hm (budget_covers st.cu j hcu)
-    obtain ⟨hag, hsound⟩ := specialize_callxFree M (resumeEnv env tj Tj) (resumeBase P tj.pc) hfree
-    have h1 := hsound sys hM hsys (resumeState st tj j) hmatch n
+    obtain ⟨L, ns, _, hst, _⟩ := specialize_spec M (resumeEnv env tj Tj) (resumeBase P tj.pc) hcert
+    have hag : ∀ i, i < P.numSlots → DirectEntries.agrees P i = true :=
+      fun i hi => certifyStatic_agrees M.stops (withLandings (resumeBase P tj.pc) L) ns _ hst i hi
+    have h1 := specializeProg_sound M (resumeEnv env tj Tj) (resumeBase P tj.pc) sys hM hsys
+      (resumeState st tj j) hmatch hland n
     have h2 := resumeBase_run P tj.pc hag sys n (resumeState st tj j)
     have h3 : packedSemantics.runFuel P sys n (resumeState st tj j) =
         packedSemantics.runFuel P sys (j + n) st := (hruns n).symm
     rw [← h3]
     exact OutcomeObsEq.trans h1 h2
 
-/-! ## 8. Envelope facts: which syscalls a call can still make -/
-
-/-- The cross-program invocation syscalls (`sol_invoke_signed_rust`, `sol_invoke_signed_c`). -/
-def isCpiHash (h : UInt32) : Bool := h == 0xd7449092 || h == 0xa22b9c85
-
-/-- **Handler independence of the original program on an envelope.** If the residual contains
-    no syscall from `D` and no indirect call (`factScan D`), then on every matching call the
-    *original* program's outcome does not depend on what the handlers for `D` do. `sys` and
-    `sys'` are any two handlers that agree outside `D`; the model must not answer hashes in
-    `D`. With `D = isCpiHash` this says: under this envelope the program is a leaf, it never
-    invokes another program. -/
-theorem envelope_independent (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (D : UInt32 → Bool)
-    (hfree : (specialize M env P).callxFree = true)
-    (hscan : factScan D (specializeProg M env P) = true)
-    (hMD : ∀ hash t T, D hash = true → M hash t T = none)
-    (sys sys' : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys)
-    (hsys' : SyscallPcWf sys') (hsame : ∀ h, D h = false → sys' h = sys h)
-    (st : VmState) (hm : env.Matches st) (fuel : Nat) :
-    OutcomeObsEq (packedSemantics.runFuel P sys' fuel st) (packedSemantics.runFuel P sys fuel st) := by
-  have hM' : M.Sound sys' := hM.agree D hMD hsame
-  have h1 := specializeProg_sound_callxFree M env P sys' hM' hsys' st hm hfree fuel
-  have h2 := syscall_independent D (specializeProg M env P) hscan sys sys' hsame fuel st
-  have h3 := specializeProg_sound_callxFree M env P sys hM hsys st hm hfree fuel
-  exact OutcomeObsEq.trans (OutcomeObsEq.symm h1) (OutcomeObsEq.trans h2 h3)
-
-theorem builtinModel_cpi_none (c : SyscallCfg) (hash : UInt32) (t : VmState) (T : Marks)
-    (hD : isCpiHash hash = true) : builtinModel c hash t T = none := by
-  have hh : hash = 0xd7449092 ∨ hash = 0xa22b9c85 := by
-    simpa [isCpiHash] using hD
-  rcases hh with rfl | rfl <;> rfl
-
-/-- Facts about one envelope computed from its residual. `cpiFree` and `syscallFree` are the
-    verified checks `factScan`; the rest is descriptive. -/
-structure ResidualFacts where
-  /-- No cross-program invocation and no indirect call remains: `envelope_independent`
-      applies with `D = isCpiHash`. -/
-  cpiFree      : Bool
-  /-- No syscall and no indirect call remains. -/
-  syscallFree  : Bool
-  /-- Template steps evaluated ahead of time (snapshot steps plus residual prefix). -/
-  prefixSteps  : Nat
-  /-- Distinct syscall hashes of live residual slots. -/
-  liveSyscalls : Array UInt32
-  deriving Inhabited
-
-def liveSyscallsLoop (R : PackedIrProg) (live : BitSet) : Nat → Array UInt32 → Array UInt32
-  | 0, acc => acc
-  | n + 1, acc =>
-    let acc :=
-      if live.test n then
-        match R.getSlot n with
-        | .callSyscall h => if acc.contains h then acc else acc.push h
-        | _ => acc
-      else acc
-    liveSyscallsLoop R live n acc
-
-def residualFacts (res : SpecResult) (skipped : Nat) : ResidualFacts :=
-  { cpiFree := res.callxFree && factScan isCpiHash res.prog
-    syscallFree := res.callxFree && factScan (fun _ => true) res.prog
-    prefixSteps := skipped + res.steps
-    liveSyscalls := liveSyscallsLoop res.prog res.keep res.prog.numSlots #[] }
-
 #trjitt_verify_axioms certifyStatic_sound
-#trjitt_verify_axioms residual_sound_callxFree
-#trjitt_verify_axioms residual_sound
+#trjitt_verify_axioms certified_sound
 #trjitt_verify_axioms specializeProg_sound
-#trjitt_verify_axioms specializeProg_sound_callxFree
-#trjitt_verify_axioms recertify_sound_callxFree
+#trjitt_verify_axioms envelope_confined
+#trjitt_verify_axioms envelope_leaf
 #trjitt_verify_axioms recertify_sound
 #trjitt_verify_axioms resumeBase_run
 #trjitt_verify_axioms budget_covers
 #trjitt_verify_axioms specializeResume_sound
-#trjitt_verify_axioms envelope_independent
-#trjitt_verify_axioms builtinModel_cpi_none
 
 end Trjitt.Ir.SlotSpecialize

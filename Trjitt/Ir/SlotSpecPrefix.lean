@@ -7,12 +7,16 @@ import Trjitt.Ir.SlotSpecMem
 
 `cstepOp` executes one canonical sBPF operation on the frozen *template* state while tracking
 which registers and memory bytes may differ in an actual call (`Marks`). It refuses to step
-(`none`) whenever the operation's control flow, access address or fault behaviour could depend
-on a marked value, at a syscall, at an indirect call and at program exit.
+(`none`) at a branch on a marked value, at a store through a marked address, at a syscall the model
+does not answer, at an indirect call whose target is marked or no landing point of the program, and
+at program exit. A division by a marked divisor and a load through a marked address give a marked
+result: an actual call may fault there, and then it stops the same way in every program that keeps
+the instruction (`mayStop`).
 
-`cstepOp_sound` is the non-interference theorem: every actual state related to the template by
-`PrefixRel` takes the same step in the real `stepOpView` semantics, lands on the same pc with
-the same call stack, and is again related to the stepped template.
+`cstepOp_sound` is the non-interference theorem: whenever an actual state related to the template
+by `PrefixRel` continues in the real `stepOpView` semantics, it lands on the same pc with the same
+call stack, and is again related to the stepped template. `cstepOp_plain` says that it does
+continue, except at a syscall or where `mayStop` holds.
 -/
 
 namespace Trjitt.Ir.SlotSpec
@@ -423,62 +427,81 @@ theorem alu_ni (eval : UInt64 → UInt64 → Option UInt64) (isMov total divOnly
     after the call, or `none` to end the prefix there. A model may be optimistic about
     conditions under which the real handler halts (compute budget, alignment, overlap): it is
     only consulted for runs in which the handler continues. -/
-abbrev SysModel := UInt32 → VmState → Marks → Option (VmState × Marks)
+structure SysModel where
+  step  : UInt32 → VmState → Marks → Option (VmState × Marks)
+  /-- Calls that never return to the program (`abort`, `sol_panic_`). -/
+  stops : UInt32 → Bool := fun _ => false
+
+instance : CoeFun SysModel (fun _ => UInt32 → VmState → Marks → Option (VmState × Marks)) := ⟨SysModel.step⟩
 
 /-- `M` is sound for the handler `sys`: whenever the handler continues from a state related
-    to the template, its result is related to the model's result. -/
-def SysModel.Sound (M : SysModel) (sys : SyscallHandler) : Prop :=
-  ∀ (h : UInt32) (s t : VmState) (T : Marks) (t' : VmState) (T' : Marks),
+    to the template, its result is related to the model's result; and the handler never continues
+    from a call `M` says stops the program. -/
+structure SysModel.Sound (M : SysModel) (sys : SyscallHandler) : Prop where
+  step : ∀ (h : UInt32) (s t : VmState) (T : Marks) (t' : VmState) (T' : Marks),
     PrefixRel T s t → M h t T = some (t', T') → ∀ s', sys h s = .cont s' → PrefixRel T' s' t'
+  halt : ∀ (h : UInt32) (s s' : VmState), M.stops h = true → sys h s ≠ .cont s'
 
 /-- The model that steps through no syscall. It is sound for every handler. -/
-def SysModel.stop : SysModel := fun _ _ _ => none
+def SysModel.stop : SysModel := { step := fun _ _ _ => none }
 
-theorem SysModel.stop_sound (sys : SyscallHandler) : SysModel.stop.Sound sys :=
-  fun _ _ _ _ _ _ _ h => by cases h
+theorem SysModel.stop_sound (sys : SyscallHandler) : SysModel.stop.Sound sys where
+  step := fun _ _ _ _ _ _ _ h => by cases h
+  halt := fun _ _ _ h => by cases h
 
 /-! ## 4. The concrete prefix step -/
 
-/-- One template step with marker propagation. `none` means "stop the prefix here". -/
+/-- An actual call may fault at this operation although the template does not, or the other way
+    round: a division whose divisor is marked, or a load through a marked address. -/
+def mayStop (T : Marks) : IrOpView → Bool
+  | .alu64Imm aop dst _ => (((!isMovOp aop) && T.reg dst) || false) && !(aluTotal64 aop || (isDivOp aop && !false))
+  | .alu64Reg aop dst src =>
+    (((!isMovOp aop) && T.reg dst) || T.reg src) && !(aluTotal64 aop || (isDivOp aop && !T.reg src))
+  | .alu32Imm aop dst _ => (((!isMovOp aop) && T.reg dst) || false) && !(aluTotal32 aop || (isDivOp aop && !false))
+  | .alu32Reg aop dst src =>
+    (((!isMovOp aop) && T.reg dst) || T.reg src) && !(aluTotal32 aop || (isDivOp aop && !T.reg src))
+  | .ldx _ _ src _ => T.reg src
+  | _ => false
+
+/-- Slot an indirect call through `v` enters. -/
+@[inline] def callxTarget (P : PackedIrProg) (v : UInt64) : Nat := (v - P.cfg.textVaddr).toNat / 8
+
+/-- One template step with marker propagation. `none` means "stop the prefix here". An indirect
+    call through a known value is followed when it lands on a landing point of `P`: the call then
+    stays in the packed slots. -/
 def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) :
     Option (VmState × Marks) :=
   match op with
   | .alu64Imm aop dst imm =>
     if dst.toNat < 11 then
       match evalAlu64 P.version aop true (t.getReg dst) (sext32To64 imm) with
-      | none => none
+      | none => if mayStop T (.alu64Imm aop dst imm) then some ({ t.setReg dst 0 with pc := t.pc + 1 }, T.setReg dst true) else none
       | some v =>
-        if ((((!(isMovOp aop)) && T.reg dst) || false) && !(aluTotal64 aop || (isDivOp aop && !false))) then none
-        else some ({ t.setReg dst v with pc := t.pc + 1 },
+        some ({ t.setReg dst v with pc := t.pc + 1 },
                    T.setReg dst (((!(isMovOp aop)) && T.reg dst) || false))
     else none
   | .alu64Reg aop dst src =>
     if dst.toNat < 11 then
       match evalAlu64 P.version aop false (t.getReg dst) (t.getReg src) with
-      | none => none
+      | none => if mayStop T (.alu64Reg aop dst src) then some ({ t.setReg dst 0 with pc := t.pc + 1 }, T.setReg dst true) else none
       | some v =>
-        if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) &&
-            !(aluTotal64 aop || (isDivOp aop && !T.reg src))) then none
-        else some ({ t.setReg dst v with pc := t.pc + 1 },
+        some ({ t.setReg dst v with pc := t.pc + 1 },
                    T.setReg dst (((!(isMovOp aop)) && T.reg dst) || T.reg src))
     else none
   | .alu32Imm aop dst imm =>
     if dst.toNat < 11 then
       match evalAlu32 P.version aop true (t.getReg dst) (sext32To64 imm) with
-      | none => none
+      | none => if mayStop T (.alu32Imm aop dst imm) then some ({ t.setReg dst 0 with pc := t.pc + 1 }, T.setReg dst true) else none
       | some v =>
-        if ((((!(isMovOp aop)) && T.reg dst) || false) && !(aluTotal32 aop || (isDivOp aop && !false))) then none
-        else some ({ t.setReg dst v with pc := t.pc + 1 },
+        some ({ t.setReg dst v with pc := t.pc + 1 },
                    T.setReg dst (((!(isMovOp aop)) && T.reg dst) || false))
     else none
   | .alu32Reg aop dst src =>
     if dst.toNat < 11 then
       match evalAlu32 P.version aop false (t.getReg dst) (t.getReg src) with
-      | none => none
+      | none => if mayStop T (.alu32Reg aop dst src) then some ({ t.setReg dst 0 with pc := t.pc + 1 }, T.setReg dst true) else none
       | some v =>
-        if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) &&
-            !(aluTotal32 aop || (isDivOp aop && !T.reg src))) then none
-        else some ({ t.setReg dst v with pc := t.pc + 1 },
+        some ({ t.setReg dst v with pc := t.pc + 1 },
                    T.setReg dst (((!(isMovOp aop)) && T.reg dst) || T.reg src))
     else none
   | .endian k dst =>
@@ -497,6 +520,8 @@ def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T :
       | some (rid, o) =>
         some ({ t.setReg dst (readRegionBytes (getRegion t.mem rid) w o) with pc := t.pc + 1 },
               T.setReg dst (anyMarked (T.region rid) o w))
+    else if dst.toNat < 11 ∧ mayStop T (.ldx w dst src off) = true then
+      some ({ t.setReg dst 0 with pc := t.pc + 1 }, T.setReg dst true)
     else none
   | .stx w dst src off =>
     if T.reg dst = false then
@@ -548,6 +573,18 @@ def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T :
                 frames := t.frames.push frame, pc := tgtU32.toNat },
             T.call)
     else none
+  | .callReg r =>
+    if t.frames.size + 1 ≥ P.cfg.maxCallDepth then none
+    else if T.reg r = false ∧ T.reg 10 = false ∧ ¬ t.getReg r < P.cfg.textVaddr ∧
+        ¬ callxTarget P (t.getReg r) ≥ P.numSlots ∧
+        P.isLeader (callxTarget P (t.getReg r)) = true then
+      let frame : CallFrame := {
+        savedR6 := t.getReg 6, savedR7 := t.getReg 7, savedR8 := t.getReg 8,
+        savedR9 := t.getReg 9, savedR10 := t.getReg 10, returnPc := t.pc + 1 }
+      some ({ t.setReg 10 (t.getReg 10 + callFrameBump P.version P.cfg) with
+                frames := t.frames.push frame, pc := callxTarget P (t.getReg r) },
+            T.call)
+    else none
   | .callSyscall h => M h { t with pc := t.pc + 1 } T
   | .exit =>
     if t.frames.size > 0 then
@@ -572,39 +609,33 @@ def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) 
     | .alu64Imm aop dst imm =>
       if dst.toNat < 11 then
         match evalAlu64 P.version aop true (regs[dst.toNat]!) (sext32To64 imm) with
-        | none => none
+        | none => if mayStop T (.alu64Imm aop dst imm) then some (⟨regs.set! dst.toNat 0, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩, T.setReg dst true) else none
         | some v =>
-          if ((((!(isMovOp aop)) && T.reg dst) || false) && !(aluTotal64 aop || (isDivOp aop && !false))) then none
-          else some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
+          some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
                      T.setReg dst (((!(isMovOp aop)) && T.reg dst) || false))
       else none
     | .alu64Reg aop dst src =>
       if dst.toNat < 11 then
         match evalAlu64 P.version aop false (regs[dst.toNat]!) (regs[src.toNat]!) with
-        | none => none
+        | none => if mayStop T (.alu64Reg aop dst src) then some (⟨regs.set! dst.toNat 0, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩, T.setReg dst true) else none
         | some v =>
-          if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) &&
-            !(aluTotal64 aop || (isDivOp aop && !T.reg src))) then none
-          else some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
+          some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
                      T.setReg dst (((!(isMovOp aop)) && T.reg dst) || T.reg src))
       else none
     | .alu32Imm aop dst imm =>
       if dst.toNat < 11 then
         match evalAlu32 P.version aop true (regs[dst.toNat]!) (sext32To64 imm) with
-        | none => none
+        | none => if mayStop T (.alu32Imm aop dst imm) then some (⟨regs.set! dst.toNat 0, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩, T.setReg dst true) else none
         | some v =>
-          if ((((!(isMovOp aop)) && T.reg dst) || false) && !(aluTotal32 aop || (isDivOp aop && !false))) then none
-          else some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
+          some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
                      T.setReg dst (((!(isMovOp aop)) && T.reg dst) || false))
       else none
     | .alu32Reg aop dst src =>
       if dst.toNat < 11 then
         match evalAlu32 P.version aop false (regs[dst.toNat]!) (regs[src.toNat]!) with
-        | none => none
+        | none => if mayStop T (.alu32Reg aop dst src) then some (⟨regs.set! dst.toNat 0, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩, T.setReg dst true) else none
         | some v =>
-          if ((((!(isMovOp aop)) && T.reg dst) || T.reg src) &&
-            !(aluTotal32 aop || (isDivOp aop && !T.reg src))) then none
-          else some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
+          some (⟨regs.set! dst.toNat v, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
                      T.setReg dst (((!(isMovOp aop)) && T.reg dst) || T.reg src))
       else none
     | .endian k dst =>
@@ -623,7 +654,9 @@ def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) 
         | some (rid, o) =>
           some (⟨regs.set! dst.toNat (readRegionBytes (getRegion mem rid) w o), pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
                 T.setReg dst (anyMarked (T.region rid) o w))
-      else none
+      else if dst.toNat < 11 ∧ mayStop T (.ldx w dst src off) = true then
+      some (⟨regs.set! dst.toNat 0, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩, T.setReg dst true)
+    else none
     | .stx w dst src off =>
       if T.reg dst = false then
         match locate P.cfg mem w.bytes (regs[dst.toNat]! + sextInt64 off.toInt) with
@@ -669,6 +702,20 @@ def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) 
           savedR10 := regs[(10 : Reg).toNat]!, returnPc := pc + 1 }
         some (⟨regs.set! (10 : Reg).toNat (regs[(10 : Reg).toNat]! + callFrameBump P.version P.cfg),
                 tgtU32.toNat, cu, frames.push frame, mem, fv, fl, fk, rd, rp⟩,
+              T.call)
+      else none
+    | .callReg r =>
+      if frames.size + 1 ≥ P.cfg.maxCallDepth then none
+      else if T.reg r = false ∧ T.reg 10 = false ∧ ¬ regs[r.toNat]! < P.cfg.textVaddr ∧
+          ¬ callxTarget P regs[r.toNat]! ≥ P.numSlots ∧
+          P.isLeader (callxTarget P regs[r.toNat]!) = true then
+        let tgt := callxTarget P regs[r.toNat]!
+        let frame : CallFrame := {
+          savedR6 := regs[(6 : Reg).toNat]!, savedR7 := regs[(7 : Reg).toNat]!,
+          savedR8 := regs[(8 : Reg).toNat]!, savedR9 := regs[(9 : Reg).toNat]!,
+          savedR10 := regs[(10 : Reg).toNat]!, returnPc := pc + 1 }
+        some (⟨regs.set! (10 : Reg).toNat (regs[(10 : Reg).toNat]! + callFrameBump P.version P.cfg),
+                tgt, cu, frames.push frame, mem, fv, fl, fk, rd, rp⟩,
               T.call)
       else none
     | .callSyscall h => M h ⟨regs, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩ T
@@ -789,11 +836,12 @@ theorem PrefixRel.exit_next {T : Marks} {vm1 t : VmState} (h : PrefixRel T vm1 t
     (fun _ => hb.r10)
   exact ⟨hb.ret, h.frames.pop, h10.regs.setFm _, h10.mem.setFm _⟩
 
-/-- **Non-interference of the prefix step.** If the template steps under `cstepOp`, every
-    related warm actual state takes a continuing `stepOpView` step to a related warm state. -/
+/-- **Non-interference of the prefix step.** If the template steps under `cstepOp` at an operation
+    that cannot stop an actual call alone, every related warm actual state takes a continuing
+    `stepOpView` step to a related warm state. -/
 theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (op : IrOpView)
     (s : PackedIrState) (t : VmState) (T : Marks) (t' : VmState) (T' : Marks)
-    (hrel : PrefixRel T s.vm t) (hns : ∀ hash, op ≠ .callSyscall hash)
+    (hrel : PrefixRel T s.vm t) (hns : ∀ hash, op ≠ .callSyscall hash) (hms : mayStop T op = false)
     (h : cstepOp M P op t T = some (t', T')) :
     ∃ s', stepOpView P sys op s false = .cont s' ∧ PrefixRel T' s'.vm t' ∧
       s'.coldMidBlock = false := by
@@ -804,11 +852,10 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     split at h
     · rename_i hd
       split at h
-      · cases h
+      · rw [hms] at h; cases h
       · rename_i v hT
-        split at h
-        · cases h
-        · rename_i hok
+        · have hok := hms
+          simp only [mayStop] at hok
           injection h with h; injection h with h1 h2; subst h1; subst h2
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu64 P.version aop true) (isMovOp aop)
             (aluTotal64 aop) (isDivOp aop)
@@ -829,11 +876,10 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     split at h
     · rename_i hd
       split at h
-      · cases h
+      · rw [hms] at h; cases h
       · rename_i v hT
-        split at h
-        · cases h
-        · rename_i hok
+        · have hok := hms
+          simp only [mayStop] at hok
           injection h with h; injection h with h1 h2; subst h1; subst h2
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu64 P.version aop false) (isMovOp aop)
             (aluTotal64 aop) (isDivOp aop)
@@ -855,11 +901,10 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     split at h
     · rename_i hd
       split at h
-      · cases h
+      · rw [hms] at h; cases h
       · rename_i v hT
-        split at h
-        · cases h
-        · rename_i hok
+        · have hok := hms
+          simp only [mayStop] at hok
           injection h with h; injection h with h1 h2; subst h1; subst h2
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu32 P.version aop true) (isMovOp aop)
             (aluTotal32 aop) (isDivOp aop)
@@ -880,11 +925,10 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     split at h
     · rename_i hd
       split at h
-      · cases h
+      · rw [hms] at h; cases h
       · rename_i v hT
-        split at h
-        · cases h
-        · rename_i hok
+        · have hok := hms
+          simp only [mayStop] at hok
           injection h with h; injection h with h1 h2; subst h1; subst h2
           obtain ⟨va, hva, hveq⟩ := alu_ni (evalAlu32 P.version aop false) (isMovOp aop)
             (aluTotal32 aop) (isDivOp aop)
@@ -937,7 +981,7 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
           rw [haddr]; exact hva
         simp only [stepOpView, hva']
         exact ⟨_, rfl, hrel.setReg_next dst hd va _ _ hveq _ _ _ (congrArg (· + 1) hpc), rfl⟩
-    · cases h
+    · rw [hms] at h; simp only [Bool.false_eq_true, and_false, ↓reduceIte] at h; cases h
   | stx w dst src off =>
     simp only [cstepOp] at h
     split at h
@@ -1047,6 +1091,24 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
           simp only [stepOpView, hno, hdepth', Bool.false_eq_true, ↓reduceIte]
           exact ⟨_, rfl, hrel1.call_next hg _ _ _ _ _ rfl (congrArg (· + 1) hpc), rfl⟩
         · cases h
+  | callReg r =>
+    simp only [cstepOp] at h
+    split at h
+    · cases h
+    · rename_i hdepth
+      split at h
+      · rename_i hg
+        obtain ⟨hr, hg10, hlo, hhi, hlead⟩ := hg
+        injection h with h; injection h with h1 h2; subst h1; subst h2
+        have hrel1 : PrefixRel T ({ s.vm with cu := s.vm.cu - 1 } : VmState) t :=
+          ⟨hrel.pc, hrel.frames, hrel.regs, hrel.mem⟩
+        have hdepth' : ¬ s.vm.frames.size + 1 ≥ P.cfg.maxCallDepth := by
+          rw [hrel.frames.size]; exact hdepth
+        have hv := hrel.getReg_eq r hr (s.vm.cu - 1)
+        simp only [callxTarget] at hhi hlead
+        simp only [stepOpView, hdepth', hv, hlo, hhi, hlead, ↓reduceIte, Bool.not_true]
+        exact ⟨_, rfl, hrel1.call_next hg10 _ _ _ _ _ rfl (congrArg (· + 1) hpc), rfl⟩
+      · cases h
   | exit =>
     simp only [cstepOp] at h
     split at h
@@ -1062,11 +1124,73 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
   | callSyscall hash => exact absurd rfl (hns hash)
   | _ => simp only [cstepOp] at h; cases h
 
-/-- **Non-interference of the prefix step, syscalls included.** If the template steps under
-    `cstepOp` and the syscall model is sound for the handler, every continuing `stepOpView`
-    step of a related warm actual state lands on a related warm state. A plain operation
-    always continues (`cstepOp_plain`); a syscall may halt in the actual run, in which case
-    there is nothing to relate. -/
+/-- A step that may stop the actual call: when it does not, the written register is marked and the
+    states stay related. -/
+theorem cstepOp_mayStop (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (op : IrOpView)
+    (s : PackedIrState) (t : VmState) (T : Marks) (t' : VmState) (T' : Marks)
+    (hrel : PrefixRel T s.vm t) (hms : mayStop T op = true)
+    (h : cstepOp M P op t T = some (t', T')) (s' : PackedIrState)
+    (hs' : stepOpView P sys op s false = .cont s') :
+    PrefixRel T' s'.vm t' ∧ s'.coldMidBlock = false := by
+  have hpc := hrel.pc
+  have fin : ∀ (dst : Reg) (hd : dst.toNat < 11) (va vt : UInt64) (x : Bool), x = true →
+      PrefixRel (T.setReg dst x)
+        { ({ s.vm with cu := s.vm.cu - 1 } : VmState).setReg dst va with pc := s.vm.pc + 1 }
+        { t.setReg dst vt with pc := t.pc + 1 } := fun dst hd va vt x hx =>
+    hrel.setReg_next dst hd va vt x (fun h0 => by rw [hx] at h0; cases h0) _ _ _ (congrArg (· + 1) hpc)
+  cases op with
+  | alu64Imm aop dst imm | alu32Imm aop dst imm =>
+    simp only [cstepOp] at h
+    simp only [stepOpView] at hs'
+    split at hs'
+    · cases hs'
+    injection hs' with hs'; subst hs'
+    have hx := (Bool.and_eq_true_iff.mp hms).1
+    split at h
+    rotate_left
+    · cases h
+    rename_i hd
+    split at h
+    · injection h with h; injection h with h1 h2; subst h1; subst h2
+      exact ⟨fin dst hd _ _ true rfl, rfl⟩
+    · injection h with h; injection h with h1 h2; subst h1; subst h2
+      exact ⟨fin dst hd _ _ _ hx, rfl⟩
+  | alu64Reg aop dst src | alu32Reg aop dst src =>
+    simp only [cstepOp] at h
+    simp only [stepOpView] at hs'
+    split at hs'
+    · cases hs'
+    injection hs' with hs'; subst hs'
+    have hx := (Bool.and_eq_true_iff.mp hms).1
+    split at h
+    rotate_left
+    · cases h
+    rename_i hd
+    split at h
+    · injection h with h; injection h with h1 h2; subst h1; subst h2
+      exact ⟨fin dst hd _ _ true rfl, rfl⟩
+    · injection h with h; injection h with h1 h2; subst h1; subst h2
+      exact ⟨fin dst hd _ _ _ hx, rfl⟩
+  | ldx w dst src off =>
+    simp only [cstepOp] at h
+    simp only [stepOpView] at hs'
+    split at hs'
+    · cases hs'
+    injection hs' with hs'; subst hs'
+    have hx : T.reg src = true := hms
+    split at h
+    · rename_i hg; rw [hx] at hg; cases hg.2
+    split at h
+    · rename_i hg
+      injection h with h; injection h with h1 h2; subst h1; subst h2
+      exact ⟨fin dst hg.1 _ _ true rfl, rfl⟩
+    · cases h
+  | _ => cases hms
+
+/-- **Non-interference of the prefix step.** If the template steps under `cstepOp` and the syscall
+    model is sound for the handler, every continuing `stepOpView` step of a related warm actual state
+    lands on a related warm state. The actual call may instead stop at a syscall or where `mayStop`
+    holds; then there is nothing to relate. -/
 theorem cstepOp_sound (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (hM : M.Sound sys)
     (op : IrOpView) (s : PackedIrState) (t : VmState) (T : Marks) (t' : VmState) (T' : Marks)
     (hrel : PrefixRel T s.vm t) (h : cstepOp M P op t T = some (t', T')) :
@@ -1081,11 +1205,14 @@ theorem cstepOp_sound (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     · rename_i vm' hsys
       injection hs' with hs'
       subst hs'
-      exact ⟨hM hash _ _ T t' T'
+      exact ⟨hM.step hash _ _ T t' T'
         (hrel.jump (s.vm.cu - 1) _ _ (congrArg (· + 1) hrel.pc)) h vm' hsys, rfl⟩
     · cases hs'
-  · obtain ⟨s0, hs0, hrel', hcold⟩ := cstepOp_plain M P sys op s t T t' T' hrel
-      (fun hash he => hsc ⟨hash, he⟩) h
+  cases hms : mayStop T op with
+  | true => exact cstepOp_mayStop M P sys op s t T t' T' hrel hms h s' hs'
+  | false =>
+    obtain ⟨s0, hs0, hrel', hcold⟩ := cstepOp_plain M P sys op s t T t' T' hrel
+      (fun hash he => hsc ⟨hash, he⟩) hms h
     rw [hs0] at hs'
     injection hs' with hs'
     subst hs'

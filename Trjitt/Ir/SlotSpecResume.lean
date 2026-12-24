@@ -37,6 +37,9 @@ theorem Marks.Clean.reg {T : Marks} (h : T.Clean) (r : Reg) : T.reg r = false :=
   show (T.regs.get! r.toNat != 0) = false
   rw [h.regs]; rfl
 
+theorem Marks.Clean.mayStop {T : Marks} (h : T.Clean) (op : IrOpView) : mayStop T op = false := by
+  cases op <;> simp only [SlotSpec.mayStop, h.reg, Bool.and_false, Bool.or_false, Bool.false_and]
+
 theorem Marks.Clean.setReg {T : Marks} (h : T.Clean) (r : Reg) : (T.setReg r false).Clean where
   regs := fun i => by
     show (T.regs.set! r.toNat (if false then 1 else 0)).get! i = 0
@@ -141,23 +144,19 @@ theorem cstepOp_clean (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmS
     simp only [cstepOp] at h
     split at h
     · split at h
-      · cases h
-      · split at h
-        · cases h
-        · injection h with h; injection h with h1 h2; subst h1; subst h2
-          simp only [hc.reg, Bool.and_false, Bool.or_false]
-          exact hc.setReg dst
+      · rw [hc.mayStop] at h; cases h
+      · injection h with h; injection h with h1 h2; subst h1; subst h2
+        simp only [hc.reg, Bool.and_false, Bool.or_false]
+        exact hc.setReg dst
     · cases h
   | alu64Reg aop dst src | alu32Reg aop dst src =>
     simp only [cstepOp] at h
     split at h
     · split at h
-      · cases h
-      · split at h
-        · cases h
-        · injection h with h; injection h with h1 h2; subst h1; subst h2
-          simp only [hc.reg, Bool.and_false, Bool.or_false]
-          exact hc.setReg dst
+      · rw [hc.mayStop] at h; cases h
+      · injection h with h; injection h with h1 h2; subst h1; subst h2
+        simp only [hc.reg, Bool.and_false, Bool.or_false]
+        exact hc.setReg dst
     · cases h
   | endian k dst =>
     simp only [cstepOp] at h
@@ -182,7 +181,7 @@ theorem cstepOp_clean (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmS
         simp only [cleanStep, plainOp, hl, Bool.true_and, Bool.not_eq_true'] at hcs
         rw [hcs]
         exact hc.setReg dst
-    · cases h
+    · rw [hc.mayStop] at h; simp only [Bool.false_eq_true, and_false, ↓reduceIte] at h; cases h
   | stx w dst src off =>
     simp only [cstepOp] at h
     split at h
@@ -502,7 +501,7 @@ theorem cleanStep_run (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     cases hplain
   have hrel0 : PrefixRel T ({ s with coldMidBlock := false } : PackedIrState).vm t := hinv.rel
   obtain ⟨s', hs', hrel', hw'⟩ := cstepOp_plain M P sys (P.getSlot t.pc)
-    { s with coldMidBlock := false } t T t' T' hrel0 hns hstep
+    { s with coldMidBlock := false } t T t' T' hrel0 hns (hinv.clean.mayStop _) hstep
   obtain ⟨f0, f1, f2, f3, f4, f5, fw⟩ := plainOp_frame P sys (P.getSlot t.pc)
     { s with coldMidBlock := false } s' hplain hs'
   obtain ⟨m1, m2, m3⟩ := cleanStep_mem M P sys (P.getSlot t.pc) { s with coldMidBlock := false }

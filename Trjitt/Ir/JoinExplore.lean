@@ -479,13 +479,14 @@ theorem shuffle_good {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (tb
     accumulator `r`) such that
     * a state is good when all its successors are, for every `r` above the step's accumulator;
     * two states are good when their join is.
-    If the exploration answers `r`, the explored state and every pending state are good. -/
-theorem run_good {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : α → α → Prop)
+    If the exploration answers `r`, the explored state and every pending state are good. A step may
+    use the goodness of its successors to show that it increases the accumulator, so `le a r` can
+    also say what is known about everything `r` collected after `a`. -/
+theorem run_good' {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : α → α → Prop)
     (Good : α → σ → Prop) (hrefl : ∀ a, le a a) (htrans : ∀ a b c, le a b → le b c → le a c)
     (hnote : ∀ a, le a (M.joined a))
-    (hmono : ∀ x a o a', M.step x a = .ok (o, a') → le a a')
     (hstep : ∀ x a o a', M.step x a = .ok (o, a') → ∀ r, le a' r → (∀ y ∈ o.succs, Good r y) →
-      Good r x)
+      le a r ∧ Good r x)
     (hjoin : ∀ x y z, M.join x y = some z → ∀ r, Good r z → Good r x ∧ Good r y) :
     ∀ (fuel : Nat) (tb : Tables) (x : σ) (pos : Pos) (meet : Bool) (work : List (Pending σ))
       (a r : α), run M pol fuel tb x pos meet work a = .ok r →
@@ -517,28 +518,29 @@ theorem run_good {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : �
       · rename_i a' hs
         split at h
         · injection h with h; subst h
-          exact ⟨hmono _ _ _ _ hs, hstep _ _ _ _ hs _ (hrefl _) (fun y hy => by cases hy),
-            fun p hp => by cases hp⟩
+          obtain ⟨g1, g2⟩ := hstep _ _ _ _ hs _ (hrefl _) (fun y hy => by cases hy)
+          exact ⟨g1, g2, fun p hp => by cases hp⟩
         · rename_i w ws
           have := ih _ _ _ _ _ _ _ h
-          refine ⟨htrans _ _ _ (hmono _ _ _ _ hs) this.1,
-            hstep _ _ _ _ hs _ this.1 (fun y hy => by cases hy), fun p hp => ?_⟩
+          obtain ⟨g1, g2⟩ := hstep _ _ _ _ hs _ this.1 (fun y hy => by cases hy)
+          refine ⟨g1, g2, fun p hp => ?_⟩
           rcases List.mem_cons.mp hp with hp | hp
           · subst hp; exact this.2.1
           · exact this.2.2 p hp
       · rename_i y a' hs
         have := ih _ _ _ _ _ _ _ h
-        refine ⟨htrans _ _ _ (hmono _ _ _ _ hs) this.1,
-          hstep _ _ _ _ hs _ this.1 (fun z hz => ?_), this.2.2⟩
-        rw [List.mem_singleton.mp hz]; exact this.2.1
+        obtain ⟨g1, g2⟩ := hstep _ _ _ _ hs _ this.1
+          (fun z hz => by rw [List.mem_singleton.mp hz]; exact this.2.1)
+        exact ⟨g1, g2, this.2.2⟩
       · rename_i y z a' hs
         have fin : le a' r → Good r y → Good r z → (∀ p ∈ work, Good r p.st) →
             le a r ∧ AllGood (Good r) x work := by
           intro h1 h2 h3 h4
-          refine ⟨htrans _ _ _ (hmono _ _ _ _ hs) h1, hstep _ _ _ _ hs _ h1 (fun v hv => ?_), h4⟩
-          rcases List.mem_cons.mp hv with hv | hv
-          · subst hv; exact h2
-          · rw [List.mem_singleton.mp hv]; exact h3
+          obtain ⟨g1, g2⟩ := hstep _ _ _ _ hs _ h1 (fun v hv => by
+            rcases List.mem_cons.mp hv with hv | hv
+            · subst hv; exact h2
+            · rw [List.mem_singleton.mp hv]; exact h3)
+          exact ⟨g1, g2, h4⟩
         split at h
         · split at h
           · have := ih _ _ _ _ _ _ _ h
@@ -554,6 +556,32 @@ theorem run_good {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : �
           exact fin this.1 this.2.1 (this.2.2 _ (mem_insert _ _ _ (Or.inl rfl)))
             (fun p hp => this.2.2 p (mem_insert _ _ _ (Or.inr hp)))
 
+/-- `run_good'` when steps increase the accumulator by themselves. -/
+theorem run_good {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : α → α → Prop)
+    (Good : α → σ → Prop) (hrefl : ∀ a, le a a) (htrans : ∀ a b c, le a b → le b c → le a c)
+    (hnote : ∀ a, le a (M.joined a))
+    (hmono : ∀ x a o a', M.step x a = .ok (o, a') → le a a')
+    (hstep : ∀ x a o a', M.step x a = .ok (o, a') → ∀ r, le a' r → (∀ y ∈ o.succs, Good r y) →
+      Good r x)
+    (hjoin : ∀ x y z, M.join x y = some z → ∀ r, Good r z → Good r x ∧ Good r y) :
+    ∀ (fuel : Nat) (tb : Tables) (x : σ) (pos : Pos) (meet : Bool) (work : List (Pending σ))
+      (a r : α), run M pol fuel tb x pos meet work a = .ok r →
+      le a r ∧ AllGood (Good r) x work :=
+  run_good' M pol le Good hrefl htrans hnote
+    (fun x a o a' hs r hr hg => ⟨htrans _ _ _ (hmono x a o a' hs) hr, hstep x a o a' hs r hr hg⟩) hjoin
+
+/-- `run_good'` for an exploration from one state. -/
+theorem explore_good' {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : α → α → Prop)
+    (Good : α → σ → Prop) (hrefl : ∀ a, le a a) (htrans : ∀ a b c, le a b → le b c → le a c)
+    (hnote : ∀ a, le a (M.joined a))
+    (hstep : ∀ x a o a', M.step x a = .ok (o, a') → ∀ r, le a' r → (∀ y ∈ o.succs, Good r y) →
+      le a r ∧ Good r x)
+    (hjoin : ∀ x y z, M.join x y = some z → ∀ r, Good r z → Good r x ∧ Good r y)
+    (fuel : Nat) (x : σ) (a r : α) (h : explore M pol fuel x a = .ok r) :
+    le a r ∧ Good r x :=
+  let g := run_good' M pol le Good hrefl htrans hnote hstep hjoin fuel _ _ _ _ _ _ _ h
+  ⟨g.1, g.2.1⟩
+
 /-- `run_good` for an exploration from one state. -/
 theorem explore_good {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : α → α → Prop)
     (Good : α → σ → Prop) (hrefl : ∀ a, le a a) (htrans : ∀ a b c, le a b → le b c → le a c)
@@ -568,7 +596,7 @@ theorem explore_good {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le
   ⟨g.1, g.2.1⟩
 
 #trjitt_verify_axioms shuffle_good
-#trjitt_verify_axioms run_good
+#trjitt_verify_axioms run_good'
 #trjitt_verify_axioms explore_good
 
 end Trjitt.Ir.JoinExplore

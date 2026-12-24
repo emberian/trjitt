@@ -465,9 +465,9 @@ typedef struct TrjittSlotSpecInfo {
  * and unmasked input bytes equal the template's, with the same region lengths and write
  * permissions and no external regions. `cu` is free. On such a context it produces the same
  * exit code, halt pc, remaining compute units, memory and `r0` as the unspecialized program
- * (`Trjitt.Ir.SlotSpecialize.specializeProg_sound`), provided the program never transfers
- * control back to `entry_pc`. Indirect calls leave the specialized code and are executed from
- * the original instructions.
+ * (`Trjitt.Ir.SlotSpecialize.specializeProg_sound`). If an indirect call stays reachable after the
+ * prefix, the unspecialized program is returned and `info->certified` is 0;
+ * `trjitt_host_specialize_slot` can use such a residual.
  *
  * `max_prefix_steps` bounds the ahead-of-time evaluation (0 selects 4096). Returns 0 and the
  * program in `*out`, or the status of `trjitt_host_compile_with_config`. */
@@ -515,7 +515,7 @@ typedef struct TrjittSlotResumeInfo {
  *
  * `info->cpi_free` is a property of the envelope, not of the program: when set, the outcome of
  * every matching call is independent of what a cross-program invocation would do
- * (`Trjitt.Ir.SlotSpecialize.envelope_independent`). A scheduler may treat the call as a leaf.
+ * (`Trjitt.Ir.SlotSpecialize.envelope_leaf`). A scheduler may treat the call as a leaf.
  *
  * Either snapshot pointer may be NULL when the corresponding length is 0. */
 int64_t trjitt_host_specialize_resume(const uint8_t *code, uint64_t code_len,
@@ -527,6 +527,74 @@ int64_t trjitt_host_specialize_resume(const uint8_t *code, uint64_t code_len,
                                       TrjittSlotResumeInfo *info,
                                       uint8_t *stack_snapshot, uint8_t *heap_snapshot,
                                       TrjittHostProgram **out);
+
+/* The host's system calls listed here behave as Agave's do when they return, with the sysvars of
+ * `TrjittSlotSpecConfig` (`Trjitt.Ir.SlotSpec.HostSyscalls`): the calls of
+ * `TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS`, the clock, rent, epoch schedule and last restart slot getters,
+ * `sol_get_sysvar`, `sol_sha256`, `sol_create_program_address`, `sol_try_find_program_address`,
+ * `sol_log_pubkey`, `sol_log_data`, `sol_get_stack_height`, `sol_set_return_data` and
+ * `sol_get_return_data`; and `abort` and `sol_panic_` do not return. What a call costs, and when it
+ * stops the program, is not constrained. */
+#define TRJITT_SLOT_SPEC_STD_SYSCALLS (1U << 1)
+/* Every indirect call of a matching call enters a function whose address the program holds, in a
+ * constant of its text or in an 8-byte word of its read-only data, or one the prefix called, and none
+ * enters `entry_pc` (`Trjitt.Ir.SlotSpecialize.CallsLand`). Compiled Rust and C programs satisfy this:
+ * they do not compute function addresses. With this flag a residual that keeps an indirect call is
+ * used; without it the unspecialized program is returned. */
+#define TRJITT_SLOT_SPEC_CALLS_LAND (1U << 2)
+
+/* Account data of one sysvar, as the runtime's sysvar cache serves it: clock 40 bytes, rent 17,
+ * epoch schedule 33, last restart slot 8. */
+typedef struct TrjittSlotSysvar {
+    uint8_t        id[32];
+    const uint8_t *data;
+    uint64_t       data_len;
+} TrjittSlotSysvar;
+
+typedef struct TrjittSlotSpecConfig {
+    uint32_t                struct_size;      /* sizeof(TrjittSlotSpecConfig) */
+    uint32_t                flags;            /* TRJITT_SLOT_SPEC_* */
+    uint32_t                max_prefix_steps; /* 0 selects 200000 */
+    uint32_t                max_forks;        /* 0 selects 16384 */
+    const TrjittSlotSysvar *sysvars;          /* the slot's sysvars; a sysvar not listed ends the prefix */
+    uint32_t                n_sysvars;
+    uint32_t                reserved;         /* 0 */
+    /* `input_len` bytes, non-zero where a cross-program invocation that returns may have changed the
+     * input: lamports, owner, data length, data and growth area of each writable account. In guest
+     * memory it may otherwise change only the data lengths in the account records the program passed
+     * (as Agave does when an account is resized), and it returns 0 (`Trjitt.Ir.SlotSpec.CpiFrame`).
+     * NULL: an invocation ends the prefix. */
+    const uint8_t          *cpi_write_mask;
+} TrjittSlotSpecConfig;
+
+#define TRJITT_SLOT_MAX_CALLEES 32U
+#define TRJITT_SLOT_MAX_SYSCALLS 64U
+
+/* What every matching call asks of the runtime. The outcome of the original program on a matching call
+ * depends on the host's system calls only through calls these facts allow
+ * (`Trjitt.Ir.SlotSpecialize.envelope_confined`). All zero when `info->ok` is 0. */
+typedef struct TrjittSlotFacts {
+    uint32_t kept_indirect_calls;  /* 1: the residual relies on TRJITT_SLOT_SPEC_CALLS_LAND */
+    uint32_t callees_known;        /* 1: `callees` lists every program a matching call can invoke */
+    uint32_t n_callees;
+    uint32_t syscalls_known;       /* 1: `syscalls` lists every system call a matching call can make */
+    uint32_t n_syscalls;
+    uint32_t reserved;
+    uint8_t  callees[TRJITT_SLOT_MAX_CALLEES][32];
+    uint32_t syscalls[TRJITT_SLOT_MAX_SYSCALLS];   /* Murmur3 hashes */
+} TrjittSlotFacts;
+
+/* As `trjitt_host_specialize_resume`, with the slot's sysvars, a model of invocations and the facts of
+ * the envelope. `facts` may be NULL. A matching call is entered as described there. */
+int64_t trjitt_host_specialize_slot(const uint8_t *code, uint64_t code_len,
+                                    uint64_t entry_pc, uint32_t sbpf_ver,
+                                    const TrjittHostConfig *cfg,
+                                    const TrjittNativeCtx *template_ctx,
+                                    const uint8_t *unknown_input_mask,
+                                    const TrjittSlotSpecConfig *spec,
+                                    TrjittSlotResumeInfo *info, TrjittSlotFacts *facts,
+                                    uint8_t *stack_snapshot, uint8_t *heap_snapshot,
+                                    TrjittHostProgram **out);
 
 /* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);

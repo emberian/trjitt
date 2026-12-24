@@ -132,8 +132,9 @@ at a fork).
 `explore` follows every path to a top-level `exit`, or to a host call that never returns,
 recording the most expensive path's compute cost and every located input access, those of
 modeled host calls included. The memory calls are stepped with the per-slot evaluator's
-proved models (`SlotSpec.builtinModel_sound`): a copy moves bytes and markers, a fill clears
-markers, a comparison over unknown bytes yields an unknown result. Loops
+proved models (`SlotSpec.memModel_sound`): a copy moves bytes and markers, a fill clears
+markers, and a comparison has a known result when known bytes settle it before the first unknown
+one, an unknown result otherwise. Loops
 are unrolled as far as their bounds are fixed by the shape, which is what makes an account loop
 over a fixed number of accounts, or a bump allocator, exact; there is no widening.
 

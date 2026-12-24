@@ -4,21 +4,20 @@ import Trjitt.Backend.BackwardBuf
 import Trjitt.Ir.SlotSpecPrefix
 
 /-!
-# Syscall models for the builtin handler (`Trjitt.Ir.SlotSpec`)
+# Models of the memory and logging syscalls (`Trjitt.Ir.SlotSpec`)
 
-`builtinModel c` lets the prefix evaluator step through the syscalls of
-`solanaBuiltinSyscallHandler c` whose effect is a function of tracked memory:
+`memModel c` lets the prefix evaluator step through the memory and logging syscalls of
+`solanaBuiltinSyscallHandler c`. `Trjitt.Ir.SlotSpecHost` adds the rest (`builtinModel`).
 
 * `sol_memcpy_`, `sol_memmove_`: the destination bytes become the source bytes and the
   destination marks become the source marks;
 * `sol_memset_`: the destination bytes become one value and are unmarked;
-* `sol_memcmp_`: when no compared byte is marked, the 4-byte result is the template's and is
-  unmarked;
-* `sol_log_`, `sol_log_64_`, `sol_log_compute_units_`: only `r0` changes;
-* `sol_get_clock_sysvar`, `sol_get_rent_sysvar`: the slot's sysvar bytes are written, unmarked.
+* `sol_memcmp_`: when the first difference comes before any marked byte, or no compared byte is
+  marked, the 4-byte result is the template's and is unmarked; otherwise it is marked;
+* `sol_log_`, `sol_log_64_`, `sol_log_compute_units_`: only `r0` changes.
 
 Pointers and lengths must be unmarked. The models ignore every condition under which the
-handler halts (compute budget, overlap, alignment, invalid UTF-8): `builtinModel_sound` only
+handler halts (compute budget, overlap, alignment, invalid UTF-8): `memModel_sound` only
 speaks about calls from which the handler continues, and a call that halts halts identically
 in the original and the residual program because the syscall slot itself is never rewritten.
 
@@ -98,6 +97,41 @@ theorem compareGo_congr (a1 a2 t1 t2 : ByteArray) : ∀ (rem i1 i2 : Nat),
         have e2 : i2 + (k + 1) = i2 + 1 + k := by omega
         rw [e1, e2] at hk1
         exact hk1)
+
+/-- The comparison is settled by unmarked bytes: walking both ranges, a difference comes before the
+    first marked byte, or no byte is marked. -/
+def cmpDecided (a1 a2 m1 m2 : ByteArray) (i1 i2 : Nat) : Nat → Bool
+  | 0 => true
+  | r + 1 =>
+    if m1.get! i1 != 0 || m2.get! i2 != 0 then false
+    else if a1.get! i1 != a2.get! i2 then true
+    else cmpDecided a1 a2 m1 m2 (i1 + 1) (i2 + 1) r
+
+theorem compareGo_decided (a1 a2 t1 t2 m1 m2 : ByteArray) : ∀ (rem i1 i2 : Nat),
+    (∀ k, k < rem → m1.get! (i1 + k) = 0 → a1.get! (i1 + k) = t1.get! (i1 + k)) →
+    (∀ k, k < rem → m2.get! (i2 + k) = 0 → a2.get! (i2 + k) = t2.get! (i2 + k)) →
+    cmpDecided t1 t2 m1 m2 i1 i2 rem = true →
+    compareBytesDiffAt.go a1 a2 i1 i2 rem = compareBytesDiffAt.go t1 t2 i1 i2 rem
+  | 0, _, _, _, _, _ => rfl
+  | r + 1, i1, i2, h1, h2, h => by
+    rw [cmpDecided] at h
+    split at h
+    · cases h
+    rename_i hm
+    simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not] at hm
+    have e1 := h1 0 (by omega) hm.1
+    have e2 := h2 0 (by omega) hm.2
+    simp only [Nat.add_zero] at e1 e2
+    simp only [compareBytesDiffAt.go, e1, e2]
+    split
+    · rfl
+    · rename_i hne
+      simp only [hne, Bool.false_eq_true, ↓reduceIte] at h
+      refine compareGo_decided a1 a2 t1 t2 m1 m2 r (i1 + 1) (i2 + 1) (fun k hk => ?_) (fun k hk => ?_) h
+      · have := h1 (k + 1) (by omega)
+        rwa [show i1 + (k + 1) = i1 + 1 + k by omega] at this
+      · have := h2 (k + 1) (by omega)
+        rwa [show i2 + (k + 1) = i2 + 1 + k by omega] at this
 
 /-- Whether any marker in `[off, off + n)` is set. -/
 def anyMarkedN (mk : ByteArray) (off : Nat) : Nat → Bool
@@ -584,7 +618,7 @@ def modelSet (c : SyscallCfg) (t : VmState) (T : Marks) : Option (VmState × Mar
 def cmpBytes (m : GuestMem) (r1 : MemRegionId) (o1 : Nat) (r2 : MemRegionId) (o2 n : Nat) : ByteArray :=
   le32Bytes (compareBytesDiffAt (getRegion m r1).data o1 (getRegion m r2).data o2 n).toUInt32
 
-/-- `sol_memcmp_` over unmarked bytes. -/
+/-- `sol_memcmp_`. The result is unmarked when unmarked bytes settle it. -/
 def modelCmp (c : SyscallCfg) (t : VmState) (T : Marks) : Option (VmState × Marks) :=
   if T.reg 1 = false ∧ T.reg 2 = false ∧ T.reg 3 = false ∧ T.reg 4 = false ∧
       (t.getReg 3 == 0) = false then
@@ -594,57 +628,31 @@ def modelCmp (c : SyscallCfg) (t : VmState) (T : Marks) : Option (VmState × Mar
       match locR c.vm t.mem (t.getReg 2) (t.getReg 3) with
       | none => none
       | some (r2, o2) =>
-        if anyMarkedN (T.region r1) o1 (t.getReg 3).toNat = false ∧
-           anyMarkedN (T.region r2) o2 (t.getReg 3).toNat = false then
-          match locateWrite c.vm t.mem (t.getReg 4) 4 with
-          | none => none
-          | some (d, od) =>
-            if (d.region t.mem).writable then
-              some (({ t with mem := copyData t.mem d od (cmpBytes t.mem r1 o1 r2 o2 (t.getReg 3).toNat) 0 4 }
-                      : VmState).setReg 0 0,
-                    (T.setDst d (fillBytes (T.dst d) od 4 0)).setReg 0 false)
-            else none
-        else none
-  else none
-
-/-- Memory and marks after a syscall wrote the fixed bytes `bs` at a located destination. -/
-def wroteFixed (t : VmState) (T : Marks) (dd : SliceDst) (od : Nat) (bs : ByteArray) (n : Nat) :
-    VmState × Marks :=
-  (({ t with mem := copyData t.mem dd od bs 0 n } : VmState).setReg 0 0,
-   (T.setDst dd (fillBytes (T.dst dd) od n 0)).setReg 0 false)
-
-/-- A typed sysvar getter (`sol_get_clock_sysvar`, `sol_get_rent_sysvar`) served from the slot's
-    table `c.sysvars`: the written bytes are the same for every call of the slot. -/
-def modelSysvar (c : SyscallCfg) (id : ByteArray) (size n : Nat) (t : VmState) (T : Marks) :
-    Option (VmState × Marks) :=
-  if T.reg 1 = false then
-    match c.sysvars.find id with
-    | none => none
-    | some d =>
-      if (d.size != size) = false ∧ ((d ++ zeroBytes (n - size)).size == 0) = false ∧
-          ¬ (d ++ zeroBytes (n - size)).size ≥ UInt64.size ∧
-          (UInt64.ofNat (d ++ zeroBytes (n - size)).size == 0) = false ∧
-          (UInt64.ofNat (d ++ zeroBytes (n - size)).size).toNat = (d ++ zeroBytes (n - size)).size then
-        match locateWrite c.vm t.mem (t.getReg 1) (UInt64.ofNat (d ++ zeroBytes (n - size)).size) with
+        match locateWrite c.vm t.mem (t.getReg 4) 4 with
         | none => none
-        | some (dd, od) =>
-          if (dd.region t.mem).writable then
-            some (wroteFixed t T dd od (d ++ zeroBytes (n - size))
-              (UInt64.ofNat (d ++ zeroBytes (n - size)).size).toNat)
+        | some (d, od) =>
+          if (d.region t.mem).writable then
+            some (({ t with mem := copyData t.mem d od (cmpBytes t.mem r1 o1 r2 o2 (t.getReg 3).toNat) 0 4 }
+                    : VmState).setReg 0 0,
+                  (T.setDst d (fillBytes (T.dst d) od 4
+                    (if cmpDecided (getRegion t.mem r1).data (getRegion t.mem r2).data (T.region r1)
+                      (T.region r2) o1 o2 (t.getReg 3).toNat then 0 else 1))).setReg 0 false)
           else none
-      else none
   else none
 
-/-- Syscall model of `solanaBuiltinSyscallHandler c`. -/
-def builtinModel (c : SyscallCfg) : SysModel := fun h t T =>
+/-- Model of the memory and logging syscalls of `solanaBuiltinSyscallHandler c`. -/
+def memStep (c : SyscallCfg) (h : UInt32) (t : VmState) (T : Marks) : Option (VmState × Marks) :=
   if h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMMOVE then modelCopy c t T
   else if h = SYS_SOL_MEMSET then modelSet c t T
   else if h = SYS_SOL_MEMCMP then modelCmp c t T
   else if h = SYS_SOL_LOG ∨ h = SYS_SOL_LOG_64 ∨ h = SYS_SOL_LOG_COMPUTE_UNITS then
     some (t.setReg 0 0, T.setReg 0 false)
-  else if h = SYS_SOL_GET_CLOCK_SYSVAR then modelSysvar c SYSVAR_CLOCK_ID 40 40 t T
-  else if h = SYS_SOL_GET_RENT_SYSVAR then modelSysvar c SYSVAR_RENT_ID 17 24 t T
   else none
+
+/-- The calls that never return: `abort` and `sol_panic_`. -/
+def stopsRun (h : UInt32) : Bool := h == SYS_ABORT || h == SYS_SOL_PANIC
+
+def memModel (c : SyscallCfg) : SysModel := { step := memStep c, stops := stopsRun }
 
 /-! ## 6. Soundness -/
 
@@ -835,10 +843,6 @@ theorem modelCmp_sound (c : SyscallCfg) (s t : VmState) (T : Marks) (t' : VmStat
   · cases hm
   rename_i r2 o2 hl2
   split at hm
-  rotate_left
-  · cases hm
-  rename_i hunm
-  split at hm
   · cases hm
   rename_i d od hlw
   split at hm
@@ -854,137 +858,75 @@ theorem modelCmp_sound (c : SyscallCfg) (s t : VmState) (T : Marks) (t' : VmStat
   have hb2 := locR_bound c.vm t.mem _ _ r2 o2 hl2
   obtain ⟨_, hag1⟩ := hrel.mem.srcAgree r1
   obtain ⟨_, hag2⟩ := hrel.mem.srcAgree r2
-  have hdiff : compareBytesDiffAt (getRegion s.mem r1).data o1 (getRegion s.mem r2).data o2
-        (t.getReg 3).toNat =
-      compareBytesDiffAt (getRegion t.mem r1).data o1 (getRegion t.mem r2).data o2
-        (t.getReg 3).toNat :=
-    compareGo_congr _ _ _ _ _ o1 o2 (fun k hk =>
-      ⟨hag1 (o1 + k) (by omega) (anyMarkedN_false _ _ _ hunm.1 k hk),
-       hag2 (o2 + k) (by omega) (anyMarkedN_false _ _ _ hunm.2 k hk)⟩)
-  rw [hdiff] at hw
   obtain ⟨hd, hbD⟩ := locateWrite_cases c.vm t.mem _ _ d od hrel.mem.extT hlw
   have hD := hrel.mem.dstRel d hd
   have hwA : (d.region s.mem).writable = true := hD.writable.trans hwr
   have hlwA : locateWrite c.vm s.mem (t.getReg 4) 4 = some (d, od) := by
     rw [hrel.mem.locateWrite_eq]; exact hlw
   unfold writeGuestSlice at hw
-  have h4a : ((le32Bytes (compareBytesDiffAt (getRegion t.mem r1).data o1 (getRegion t.mem r2).data o2
-      (t.getReg 3).toNat).toUInt32).size == 0) = false := rfl
-  have h4b : ¬ ((le32Bytes (compareBytesDiffAt (getRegion t.mem r1).data o1 (getRegion t.mem r2).data o2
-      (t.getReg 3).toNat).toUInt32).size ≥ UInt64.size) := by
-    rw [le32Bytes_size]; decide
+  have h4a : ∀ v, ((le32Bytes v).size == 0) = false := fun _ => rfl
+  have h4b : ∀ v, ¬ ((le32Bytes v).size ≥ UInt64.size) := fun v => by rw [le32Bytes_size]; decide
   simp only [h4a, Bool.false_eq_true, ↓reduceIte, h4b] at hw
-  have h4c : UInt64.ofNat (le32Bytes (compareBytesDiffAt (getRegion t.mem r1).data o1
-      (getRegion t.mem r2).data o2 (t.getReg 3).toNat).toUInt32).size = 4 := rfl
+  have h4c : ∀ v, UInt64.ofNat (le32Bytes v).size = 4 := fun _ => rfl
   rw [h4c, blitGuestSliceFrom_some c.vm s.mem _ _ _ 4 (by decide) d od hlwA hwA] at hw
   injection hw with hw; subst hw
   refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
   have hbD4 : od + 4 ≤ (d.region t.mem).data.size := hbD
-  exact hD.blit od 0 4 _ _ _ (Nat.le_refl 4) (Nat.le_refl 4) hbD4
-    (fillBytes_size _ _ _ _) (fun _ _ _ => rfl) (fun i _ hr' => fill_marks_out _ _ _ _ hr')
+  have hmkD : (T.dst d).size = (d.region t.mem).data.size := hD.mkSize
+  refine hD.blit od 0 4 _ _ _ (Nat.le_refl 4) (Nat.le_refl 4) hbD4
+    (fillBytes_size _ _ _ _) (fun k hk hmk => ?_) (fun i _ hr' => ?_)
+  · split at hmk
+    · rename_i hdec
+      have hdiff : compareBytesDiffAt (getRegion s.mem r1).data o1 (getRegion s.mem r2).data o2
+            (t.getReg 3).toNat =
+          compareBytesDiffAt (getRegion t.mem r1).data o1 (getRegion t.mem r2).data o2
+            (t.getReg 3).toNat :=
+        compareGo_decided _ _ _ _ _ _ _ o1 o2 (fun k hk hz => hag1 (o1 + k) (by omega) hz)
+          (fun k hk hz => hag2 (o2 + k) (by omega) hz) hdec
+      rw [hdiff]; rfl
+    · rw [fill_get!, ite_of_pos ⟨by omega, by omega, by rw [hmkD]; omega⟩] at hmk
+      exact absurd hmk (by decide)
+  · rw [fill_get!, ite_of_not (fun hh => hr' ⟨hh.1, hh.2.1⟩)]
 
-theorem typedSysvar_cont (c : SyscallCfg) (id : ByteArray) (size n : Nat) (cost : UInt64)
-    (s s' : VmState) (hs : typedSysvar c id size n cost s = .cont s') :
-    ∃ cu d mem', c.sysvars.find id = some d ∧ (d.size != size) = false ∧
-      writeGuestSlice c.vm s.mem (s.getReg 1) (d ++ zeroBytes (n - size)) = some mem' ∧
-      s' = ({ s with cu := cu, mem := mem' } : VmState).setReg 0 0 := by
-  unfold typedSysvar at hs
-  split at hs
-  · cases hs
-  · rename_i st1 hc
-    obtain ⟨cu, rfl⟩ := consumeCu_some hc
+/-- **The memory model is sound for the builtin handler.** -/
+theorem builtin_stops (c : SyscallCfg) (h : UInt32) (s s' : VmState) (hh : stopsRun h = true) :
+    solanaBuiltinSyscallHandler c h s ≠ .cont s' := by
+  simp only [stopsRun, Bool.or_eq_true, beq_iff_eq] at hh
+  intro hs
+  unfold solanaBuiltinSyscallHandler at hs
+  rcases hh with rfl | rfl
+  · simp only [beq_self_eq_true, ↓reduceIte] at hs
+    cases hs
+  · have a1 : (SYS_SOL_PANIC == SYS_ABORT) = false := by decide
+    simp only [a1, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte] at hs
     split at hs
     · cases hs
-    · split at hs
-      · cases hs
-      · rename_i d hf
-        split at hs
-        · cases hs
-        · rename_i hsz
-          obtain ⟨mem', hw, rfl⟩ := sysvarWrite_cont hs
-          exact ⟨cu, d, mem', hf, by simpa using hsz, hw, rfl⟩
+    · split at hs <;> cases hs
 
-theorem modelSysvar_sound (c : SyscallCfg) (id : ByteArray) (size n : Nat) (cost : UInt64)
-    (s t : VmState) (T : Marks) (t' : VmState) (T' : Marks) (hrel : PrefixRel T s t)
-    (hm : modelSysvar c id size n t T = some (t', T')) (s' : VmState)
-    (hs : typedSysvar c id size n cost s = .cont s') : PrefixRel T' s' t' := by
-  obtain ⟨cu, d, mem', hf, _, hw, rfl⟩ := typedSysvar_cont c id size n cost s s' hs
-  unfold modelSysvar at hm
-  split at hm
-  rotate_left
-  · cases hm
-  rename_i hm1
-  have e1 : s.getReg 1 = t.getReg 1 := hrel.regs.vals 1 hm1
-  rw [e1] at hw
-  rw [hf] at hm
-  dsimp only at hm
-  split at hm
-  rotate_left
-  · cases hm
-  rename_i hg
-  obtain ⟨_, h0, hbig, hz, hlen⟩ := hg
-  split at hm
-  · cases hm
-  rename_i dd od hlw
-  split at hm
-  rotate_left
-  · cases hm
-  rename_i hwr
-  injection hm with hm; injection hm with ha hb'; subst ha; subst hb'
-  obtain ⟨hd, hbD⟩ := locateWrite_cases c.vm t.mem _ _ dd od hrel.mem.extT hlw
-  have hD := hrel.mem.dstRel dd hd
-  have hwA : (dd.region s.mem).writable = true := hD.writable.trans hwr
-  have hlwA : locateWrite c.vm s.mem (t.getReg 1) (UInt64.ofNat (d ++ zeroBytes (n - size)).size) =
-      some (dd, od) := by rw [hrel.mem.locateWrite_eq]; exact hlw
-  unfold writeGuestSlice at hw
-  simp only [h0, Bool.false_eq_true, ↓reduceIte, hbig] at hw
-  rw [blitGuestSliceFrom_some c.vm s.mem _ _ _ _ hz dd od hlwA hwA] at hw
-  injection hw with hw; subst hw
-  refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice dd hd _ _ _ ?_)
-  exact hD.blit od 0 _ _ _ _ (by rw [hlen]; omega) (by rw [hlen]; omega) hbD
-    (fillBytes_size _ _ _ _) (fun _ _ _ => rfl) (fun i _ hr' => fill_marks_out _ _ _ _ hr')
-
-theorem builtin_clock_eq (c : SyscallCfg) (s : VmState) :
-    solanaBuiltinSyscallHandler c SYS_SOL_GET_CLOCK_SYSVAR s =
-      typedSysvar c SYSVAR_CLOCK_ID 40 40 140 s := rfl
-
-theorem builtin_rent_eq (c : SyscallCfg) (s : VmState) :
-    solanaBuiltinSyscallHandler c SYS_SOL_GET_RENT_SYSVAR s =
-      typedSysvar c SYSVAR_RENT_ID 17 24 124 s := rfl
-
-/-- **The builtin model is sound for the builtin handler.** -/
-theorem builtinModel_sound (c : SyscallCfg) :
-    (builtinModel c).Sound (solanaBuiltinSyscallHandler c) := by
+theorem memModel_sound (c : SyscallCfg) :
+    (memModel c).Sound (solanaBuiltinSyscallHandler c) := by
+  refine ⟨?_, fun h s s' hh => builtin_stops c h s s' hh⟩
   intro h s t T t' T' hrel hm s' hs
-  unfold builtinModel at hm
+  simp only [memModel] at hm
+  unfold memStep at hm
   split at hm
   · rename_i hh
     exact modelCopy_sound c h hh s t T t' T' hrel hm s' hs
-  · split at hm
-    · rename_i hh
-      subst hh
-      exact modelSet_sound c s t T t' T' hrel hm s' hs
-    · split at hm
-      · rename_i hh
-        subst hh
-        exact modelCmp_sound c s t T t' T' hrel hm s' hs
-      · split at hm
-        · rename_i hh
-          injection hm with hm; injection hm with ha hb; subst ha; subst hb
-          obtain ⟨cu, rfl⟩ := builtin_log_cont c h hh s s' hs
-          exact hrel.ret0 cu
-        · split at hm
-          · rename_i hh
-            subst hh
-            rw [builtin_clock_eq] at hs
-            exact modelSysvar_sound c _ _ _ _ s t T t' T' hrel hm s' hs
-          · split at hm
-            · rename_i hh
-              subst hh
-              rw [builtin_rent_eq] at hs
-              exact modelSysvar_sound c _ _ _ _ s t T t' T' hrel hm s' hs
-            · cases hm
+  split at hm
+  · rename_i hh
+    subst hh
+    exact modelSet_sound c s t T t' T' hrel hm s' hs
+  split at hm
+  · rename_i hh
+    subst hh
+    exact modelCmp_sound c s t T t' T' hrel hm s' hs
+  split at hm
+  · rename_i hh
+    injection hm with hm; injection hm with ha hb; subst ha; subst hb
+    obtain ⟨cu, rfl⟩ := builtin_log_cont c h hh s s' hs
+    exact hrel.ret0 cu
+  · cases hm
 
-#trjitt_verify_axioms builtinModel_sound
+#trjitt_verify_axioms memModel_sound
 
 end Trjitt.Ir.SlotSpec

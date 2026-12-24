@@ -1,144 +1,117 @@
 import Trjitt.AxiomGate
 import Trjitt.Ir.PassBase
 import Trjitt.Ir.SlotSpecCert
+import Trjitt.Ir.SlotSpecHost
 
 /-!
-# Handler independence of a residual (`Trjitt.Ir.SlotSpec`)
+# System calls of an envelope (`Trjitt.Ir.SlotSpec`)
 
-If no slot of a program is a syscall from a set `D` (for instance the two cross-program
-invocation syscalls) and no slot is an indirect call, then no run of that program ever calls
-a handler for a hash in `D`: replacing those handlers by anything leaves every outcome
-unchanged. For a pruned residual this is a fact about one call envelope that the whole
-program does not have, because the slots that could reach those syscalls were pruned.
+`SysUse` bounds what the calls of one envelope ask of the runtime: the system calls they can make
+and, unless `openCpi`, the programs they can invoke. The specializer collects it while it explores
+the prefix (`SysUse.note`), adds the calls of the kept set (`SysUse.keep`), and the certificate
+checks it (`SysUse.obs` along the prefix, `SysUse.covers` on the kept set).
+
+`SysUse.Allows` is what a call must satisfy to be inside the bound. `certified_confined`
+(`Trjitt.Ir.SlotSpecCert`) then says that the outcome of the *original* program depends on the
+handler through such calls only.
 -/
 
 namespace Trjitt.Ir.SlotSpec
 
-open Trjitt.Sbpf Trjitt.Backend
+open Trjitt.Sbpf Trjitt.Backend Trjitt.SvmSyscalls
 
-/-- Slots allowed in a program that is independent of the handlers for `D`: plain
-    instructions, direct calls, exit, no-ops, and syscalls outside `D`. No indirect call. -/
-def factOp (D : UInt32 → Bool) : IrOpView → Bool
-  | .empty | .alu64Imm _ _ _ | .alu64Reg _ _ _ | .alu32Imm _ _ _ | .alu32Reg _ _ _
-  | .endian _ _ | .lddw _ _ | .ldx _ _ _ _ | .stx _ _ _ _ | .stImm _ _ _ _ | .ja _
-  | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _
-  | .callImm _ | .exit | .nop _ => true
-  | .callSyscall h => !D h
-  | _ => false
+structure SysUse where
+  /-- Hashes of the system calls that can be made. -/
+  hashes  : Array UInt32 := #[]
+  /-- Program ids that can be invoked, when `openCpi` is clear. -/
+  callees : Array ByteArray := #[]
+  /-- Some invocation has a callee that is not known. -/
+  openCpi : Bool := false
+  deriving Inhabited
 
-/-- Every slot of `R` satisfies `factOp D`. -/
-def factScan (D : UInt32 → Bool) (R : PackedIrProg) : Bool :=
-  allBelow (fun pc => factOp D (R.getSlot pc)) R.numSlots
+namespace SysUse
 
-theorem factOp_sys (D : UInt32 → Bool) (R : PackedIrProg) (sys sys' : SyscallHandler)
-    (hsame : ∀ h, D h = false → sys' h = sys h) (op : IrOpView) (s : PackedIrState) (c : Bool)
-    (hop : factOp D op = true) :
-    stepOpView R sys' op s c = stepOpView R sys op s c := by
-  cases op <;> first
-    | rfl
-    | (simp only [factOp, Bool.not_eq_true'] at hop
-       simp only [stepOpView, hsame _ hop])
-    | (simp only [factOp] at hop; cases hop)
+/-- A call with hash `h` from state `s` is inside the bound. -/
+def Allows (u : SysUse) (cfg : AgaveConfig) (h : UInt32) (s : VmState) : Prop :=
+  h ∈ u.hashes ∧ (isCpiHash h = true → u.openCpi = false →
+    ∃ b ∈ u.callees, cpiCallee cfg h s = some b)
 
-theorem factOp_warm (D : UInt32 → Bool) (R : PackedIrProg) (sys : SyscallHandler)
-    (op : IrOpView) (s : PackedIrState) (hop : factOp D op = true) :
-    (∀ s', stepOpView R sys op s false = .cont s' → s'.coldMidBlock = false) ∧
-    (∀ e s' sv, stepOpView R sys op s false = .contSpan e s' sv → s'.coldMidBlock = false) := by
-  cases op <;> first
-    | (simp only [factOp, Bool.false_eq_true] at hop; done)
-    | (refine ⟨fun s' h => ?_, fun e s' sv h => ?_⟩ <;>
-        simp only [stepOpView, stepMacroFixed, stepMacroCond] at h <;>
-        (repeat' split at h) <;>
-        first
-          | (injection h with h; subst h; rfl)
-          | (injection h with h1 h2 h3; subst h2; rfl)
-          | cases h)
+/-- The check at a system call of the prefix. -/
+def obs (u : SysUse) (cfg : AgaveConfig) : SysObs := fun h t T =>
+  u.hashes.contains h && (!isCpiHash h || u.openCpi ||
+    match calleeKnown cfg h t T with
+    | some b => u.callees.contains b
+    | none => false)
 
-/-- Lockstep lifter for one program under two handlers. -/
-theorem runState_obsEq_of_stepRel2 {p : PackedIrProg} {sys' sys : SyscallHandler}
-    (Rel : PackedIrState → PackedIrState → Prop)
-    (hvm : ∀ st1 st2, Rel st1 st2 → st1.vm = st2.vm)
-    (hstep : ∀ st1 st2, Rel st1 st2 →
-      StepOutcomeRel Rel (stepPackedIr p sys' st1) (stepPackedIr p sys st2)) :
-    ∀ (fuel : Nat) (st1 st2 : PackedIrState), Rel st1 st2 →
-      OutcomeObsEq (packedSemantics.runState p sys' fuel st1)
-                   (packedSemantics.runState p sys fuel st2) := by
-  intro fuel
-  induction fuel using Nat.strongRecOn with
-  | ind fuel ih =>
-    intro st1 st2 hR
-    cases fuel with
-    | zero =>
-      simp only [PackedSemantics.runState]
-      rw [hvm st1 st2 hR]; exact OutcomeObsEq.refl _
-    | succ f =>
-      simp only [PackedSemantics.runState, packedSemantics]
-      have hs := hstep st1 st2 hR
-      cases h1 : stepPackedIr p sys' st1 <;> cases h2 : stepPackedIr p sys st2 <;>
-        rw [h1, h2] at hs
-      case cont.cont =>
-        exact ih f (Nat.lt_succ_self f) _ _ hs
-      case contSpan.contSpan =>
-        obtain ⟨rfl, hR', hsv⟩ := hs
-        dsimp only
-        split
-        · exact ih (f - _) (by omega) _ _ hR'
-        · rw [hsv (f + 1)]; exact OutcomeObsEq.refl _
-      case halt.halt =>
-        obtain ⟨rfl, rfl⟩ := hs
-        exact OutcomeObsEq.refl _
-      case haltSpan.haltSpan =>
-        obtain ⟨rfl, rfl, rfl, hsv⟩ := hs
-        dsimp only
-        split
-        · exact OutcomeObsEq.refl _
-        · rw [hsv (f + 1)]; exact OutcomeObsEq.refl _
-      all_goals exact False.elim hs
+theorem obs_sound (u : SysUse) (cfg : AgaveConfig) (h : UInt32) (s t : VmState) (T : Marks)
+    (hrel : PrefixRel T s t) (ho : u.obs cfg h t T = true) : u.Allows cfg h s := by
+  simp only [obs, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at ho
+  refine ⟨by simpa using ho.1, fun hc hopen => ?_⟩
+  rcases ho.2 with (h1 | h1) | h1
+  · rw [hc] at h1; cases h1
+  · rw [hopen] at h1; cases h1
+  · split at h1
+    · rename_i b hk
+      exact ⟨b, by simpa using h1, calleeKnown_sound hrel hk⟩
+    · cases h1
 
-/-- **Handler independence.** A program whose slots all satisfy `factOp D` produces the same
-    outcome under any two handlers that agree outside `D`. -/
-theorem syscall_independent (D : UInt32 → Bool) (R : PackedIrProg)
-    (hscan : factScan D R = true) (sys sys' : SyscallHandler)
-    (hsame : ∀ h, D h = false → sys' h = sys h) (fuel : Nat) (st : VmState) :
-    OutcomeObsEq (packedSemantics.runFuel R sys' fuel st) (packedSemantics.runFuel R sys fuel st) := by
-  have hall := allBelow_spec _ _ hscan
-  refine runState_obsEq_of_stepRel2 (fun s2 s1 => s2 = s1 ∧ s1.coldMidBlock = false)
-    (fun _ _ h => by rw [h.1]) ?_ fuel { vm := st } { vm := st } ⟨rfl, rfl⟩
-  intro s2 s1 ⟨heq, hw⟩
-  subst heq
-  by_cases hcu : s2.vm.cu ≤ 0
-  · simp only [stepPackedIr, hcu, ↓reduceIte]; exact ⟨rfl, rfl⟩
-  by_cases hlt : s2.vm.pc < R.numSlots
-  rotate_left
-  · simp only [stepPackedIr, hcu, Nat.le_of_not_gt hlt, ↓reduceIte]; exact ⟨rfl, rfl⟩
-  have hge : ¬ s2.vm.pc ≥ R.numSlots := Nat.not_le.mpr hlt
-  have hcoldb : (s2.coldMidBlock && !R.isLeader s2.vm.pc) = false := by rw [hw]; rfl
-  have h1 : ∀ sy : SyscallHandler, stepPackedIr R sy s2 =
-      stepOpView R sy (R.getSlot s2.vm.pc) { s2 with coldMidBlock := false } false := by
-    intro sy
-    simp only [stepPackedIr, hcu, hge, hcoldb, ↓reduceIte, Bool.false_eq_true]
-  have hop := hall s2.vm.pc hlt
-  rw [h1 sys', h1 sys, factOp_sys D R sys sys' hsame _ _ false hop]
-  obtain ⟨hc1, hc2⟩ := factOp_warm D R sys (R.getSlot s2.vm.pc) { s2 with coldMidBlock := false } hop
-  cases ho : stepOpView R sys (R.getSlot s2.vm.pc) { s2 with coldMidBlock := false } false with
-  | halt c vm => exact ⟨rfl, rfl⟩
-  | cont s' => exact ⟨rfl, hc1 s' ho⟩
-  | contSpan e s' sv => exact ⟨rfl, ⟨rfl, hc2 e s' sv ho⟩, fun _ => rfl⟩
-  | haltSpan e c vm sv => exact ⟨rfl, rfl, rfl, fun _ => rfl⟩
+/-- Every system call of the kept set is listed, and an invocation there makes the bound open. -/
+def covers (u : SysUse) (B : PackedIrProg) (S : BitSet) : Bool :=
+  allBelow (fun pc => !S.test pc ||
+    match B.getSlot pc with
+    | .callSyscall h => u.hashes.contains h && (!isCpiHash h || u.openCpi)
+    | _ => true) B.numSlots
 
-/-- A model that answers no hash in `D` is sound for every handler that agrees outside `D`
-    with one it is sound for. -/
-theorem SysModel.Sound.agree {M : SysModel} {sys sys' : SyscallHandler} (h : M.Sound sys)
-    (D : UInt32 → Bool) (hMD : ∀ hash t T, D hash = true → M hash t T = none)
-    (hsame : ∀ hash, D hash = false → sys' hash = sys hash) : M.Sound sys' := by
-  intro hash s t T t' T' hrel hm s' hs
-  cases hD : D hash with
-  | true => rw [hMD hash t T hD] at hm; cases hm
-  | false =>
-    rw [hsame hash hD] at hs
-    exact h hash s t T t' T' hrel hm s' hs
+theorem covers_sound {u : SysUse} {B : PackedIrProg} {S : BitSet} (h : u.covers B S = true)
+    (cfg : AgaveConfig) (pc : Nat) (hpc : pc < B.numSlots) (hS : S.test pc = true) (hash : UInt32)
+    (hop : B.getSlot pc = .callSyscall hash) (s : VmState) : u.Allows cfg hash s := by
+  have := allBelow_spec _ _ h pc hpc
+  simp only [hS, Bool.not_true, Bool.false_or, hop, Bool.and_eq_true, Bool.or_eq_true,
+    Bool.not_eq_true'] at this
+  refine ⟨by simpa using this.1, fun hc hopen => ?_⟩
+  rcases this.2 with h1 | h1
+  · rw [hc] at h1; cases h1
+  · rw [hopen] at h1; cases h1
 
-#trjitt_verify_axioms syscall_independent
-#trjitt_verify_axioms SysModel.Sound.agree
+def addHash (u : SysUse) (h : UInt32) : SysUse :=
+  if u.hashes.contains h then u else { u with hashes := u.hashes.push h }
+
+/-- Record a system call the prefix steps through. -/
+def note (u : SysUse) (cfg : AgaveConfig) (h : UInt32) (t : VmState) (T : Marks) : SysUse :=
+  let u := u.addHash h
+  if isCpiHash h then
+    match calleeKnown cfg h t T with
+    | some b => if u.callees.contains b then u else { u with callees := u.callees.push b }
+    | none => { u with openCpi := true }
+  else u
+
+/-- Record the system calls of the kept set. -/
+def keep (B : PackedIrProg) (S : BitSet) : Nat → SysUse → SysUse
+  | 0, u => u
+  | n + 1, u =>
+    keep B S n (if S.test n then
+      match B.getSlot n with
+      | .callSyscall h =>
+        let u := u.addHash h
+        if isCpiHash h then { u with openCpi := true } else u
+      | _ => u
+    else u)
+
+/-- No program can be invoked. -/
+def cpiFree (u : SysUse) : Bool := u.hashes.all fun h => !isCpiHash h
+
+/-- No system call can be made. -/
+def syscallFree (u : SysUse) : Bool := u.hashes.isEmpty
+
+theorem allows_not_cpi {u : SysUse} (h : u.cpiFree = true) {cfg : AgaveConfig} {hash : UInt32}
+    {s : VmState} (ha : u.Allows cfg hash s) : isCpiHash hash = false := by
+  unfold cpiFree at h
+  rw [Array.all_eq_true'] at h
+  simpa using h hash ha.1
+
+end SysUse
+
+#trjitt_verify_axioms SysUse.obs_sound
+#trjitt_verify_axioms SysUse.covers_sound
 
 end Trjitt.Ir.SlotSpec

@@ -984,7 +984,7 @@ theorem compileElfCAbi_ok_preserves_semantics
             (Sbpf.runFuel prog sys fuel st)) :=
   compileElfCAbiPreset_ok_preserves_semantics .full elf arch hslots hOk
 
-/-! ## Per-slot partial evaluation (`trjitt_host_specialize_for_slot`) -/
+/-! ## Per-slot partial evaluation (`trjitt_host_specialize_slot`) -/
 
 /-- Template state of a slot environment from host buffers. `regs` holds 11 little-endian
     words; bits 0, 1, 2 of `writable` are the stack, heap and input permissions. -/
@@ -1004,67 +1004,51 @@ private def countKept (bs : BitSet) : Nat → Nat → Nat
   | 0, acc => acc
   | n + 1, acc => countKept bs n (if bs.test n then acc + 1 else acc)
 
-/-- Verify and lift `code`, specialize it for the slot environment, run the full verified
-    pipeline on the residual and emit native code.
-    Result: `(#[certified, prefixSteps, keptSlots, pathSlots, numSlots], (status, code))`.
-    `mask` marks the per-call input bytes (non-zero = unknown) and must be as long as `input`. -/
-@[export trjitt_cabi_specialize_for_slot]
-def specializeForSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (regs rodata stack heap input mask : ByteArray) (rodataVaddr : UInt64) (writable : UInt8)
-    (maxSteps : UInt32) : Array UInt64 × (UInt64 × ByteArray) :=
-  let fail := fun (rc : Int64) => ((#[] : Array UInt64), (rc.toUInt64, ByteArray.empty))
-  match Version.ofFlags sbpfVer with
-  | none => fail (-2)
-  | some ver =>
-    if mask.size != input.size || regs.size != 88 then fail (-1)
+/-- The slot's sysvars from a host: entries of a 32-byte id, a little-endian `u64` length and that many
+    bytes of account data. A malformed tail is dropped. -/
+def parseSysvars (b : ByteArray) : Nat → Nat → SvmSyscalls.SysvarTable → SvmSyscalls.SysvarTable
+  | 0, _, acc => acc.reverse
+  | n + 1, o, acc =>
+    if o + 40 > b.size then acc.reverse
     else
-      let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-      match FastFrontend.verifyAndLiftPacked ver cfg code startPc.toNat with
-      | .error e => fail (verifyErrorToCode e)
-      | .ok ir0 =>
-        let env : Trjitt.Ir.SlotSpecialize.SlotEnv := {
-          template := slotTemplate startPc.toNat regs rodata stack heap input rodataVaddr writable
-          marks := { regs := zeroByteArray 16, stack := zeroByteArray stack.size,
-                     heap := zeroByteArray heap.size, input := mask }
-          maxSteps := maxSteps.toNat }
-        -- Reduce the landing set first, on the unmodified program where that pass applies:
-        -- the residual no longer agrees with its raw text, so the pass would skip it later
-        -- and the optimizer would treat every block start as an indirect landing.
-        let ir1 := DirectEntries.specialize.run ir0
-        let res := Trjitt.Ir.SlotSpecialize.specialize Trjitt.Ir.SlotSpec.SysModel.stop env ir1
-        -- Native code needs the standard landing set: use the residual only when it keeps no
-        -- indirect call, otherwise compile the unspecialized program.
-        let res := if res.callxFree then res else { res with prog := ir1, certified := false }
-        let irOpt := OptPreset.full.pass.run res.prog
-        let bytes := codeFor arch #[] irOpt
-          (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
-        let info : Array UInt64 := #[
-          (if res.certified then 1 else 0), res.steps.toUInt64,
-          (countKept res.keep ir0.numSlots 0).toUInt64, (countKept res.path ir0.numSlots 0).toUInt64,
-          ir0.numSlots.toUInt64]
-        if bytes.isEmpty then (info, (((-7 : Int64)).toUInt64, ByteArray.empty))
-        else (info, (0, bytes))
+      let len := (readU64LE b (o + 32)).toNat
+      if o + 40 + len > b.size then acc.reverse
+      else parseSysvars b n (o + 40 + len) ((b.extract o (o + 32), b.extract (o + 40) (o + 40 + len)) :: acc)
 
-/-- Snapshot-resume specialization (`trjitt_host_specialize_resume`). Bit 0 of `flags` says the
-    host's `sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_` and logging syscalls
-    behave as `solanaBuiltinSyscallHandler` does when they continue; the prefix then steps
-    through them. Result: `(info, (stack, heap), (status, code))` with
-    `info = #[ok, skippedSteps, resumePc, residualPrefixSteps, keptSlots, totalSlots, cpiFree,
-    syscallFree, r0 .. r10]`. When `ok = 0` the code is the unspecialized program entered at
-    `startPc` and the snapshot is the template's. -/
-@[export trjitt_cabi_specialize_resume]
-def specializeResumeCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
+/-- The system calls a host vouches for (`SlotSpec.HostSyscalls`): bit 0 of `flags` the memory and plain
+    logging calls, bit 1 every call `builtinModel` covers; invocations when it says what they write. -/
+def slotAllow (flags : UInt32) (cpi : Bool) (h : UInt32) : Bool :=
+  if Trjitt.Ir.SlotSpec.isCpiHash h then cpi
+  else (flags &&& 2 != 0 && Trjitt.Ir.SlotSpec.isStdCall h) ||
+    (flags &&& 1 != 0 && Trjitt.Ir.SlotSpec.isMemOrLog h)
+
+/-- Backing export of `trjitt_host_specialize_slot`, `trjitt_host_specialize_resume` and
+    `trjitt_host_specialize_for_slot`: verify and lift `code`, specialize it for the slot environment,
+    run the full verified pipeline on the residual and emit native code.
+
+    `mask` marks the per-call input bytes and is as long as `input`; `cpiMask` marks the bytes an
+    invocation may write (empty: an invocation ends the prefix). Bits of `flags`: 0 and 1 see
+    `slotAllow`; 2 the host vouches for `SlotSpecialize.CallsLand`, so a residual that keeps an
+    indirect call may be used; 3 skip the part that is the same for every matching call
+    (`specializeResume`).
+
+    Result: `(info, (stack, heap, callees), (status, code))` with `info = #[ok, skippedSteps, resumePc,
+    residualPrefixSteps, keptSlots, totalSlots, cpiFree, syscallFree, pathSlots, keptIndirectCalls,
+    openCpi, callees, syscalls, r0 .. r10, syscall hashes ..]`. When `ok = 0` the code is the
+    unspecialized program entered at `startPc`, the snapshot is the template's and no fact is given. -/
+@[export trjitt_cabi_specialize_slot]
+def specializeSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
     (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (regs rodata stack heap input mask : ByteArray) (rodataVaddr : UInt64) (writable : UInt8)
-    (maxSteps : UInt32) (flags : UInt32) :
-    Array UInt64 × (ByteArray × ByteArray) × (UInt64 × ByteArray) :=
+    (regs rodata stack heap input mask cpiMask sysvars : ByteArray) (rodataVaddr : UInt64)
+    (writable : UInt8) (maxSteps maxForks flags : UInt32) :
+    Array UInt64 × (ByteArray × ByteArray × ByteArray) × (UInt64 × ByteArray) :=
   let fail := fun (rc : Int64) =>
-    ((#[] : Array UInt64), (ByteArray.empty, ByteArray.empty), (rc.toUInt64, ByteArray.empty))
+    ((#[] : Array UInt64), (ByteArray.empty, ByteArray.empty, ByteArray.empty), (rc.toUInt64, ByteArray.empty))
   match Version.ofFlags sbpfVer with
   | none => fail (-2)
   | some ver =>
-    if mask.size != input.size || regs.size != 88 then fail (-1)
+    if mask.size != input.size || regs.size != 88 || !(cpiMask.isEmpty || cpiMask.size == input.size) then
+      fail (-1)
     else
       let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
       match FastFrontend.verifyAndLiftPacked ver cfg code startPc.toNat with
@@ -1076,28 +1060,37 @@ def specializeResumeCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32
           marks := { regs := zeroByteArray 16, stack := zeroByteArray stack.size,
                      heap := zeroByteArray heap.size, input := mask }
           maxSteps := maxSteps.toNat
-          maxForks := 1024 }
-        let M : Trjitt.Ir.SlotSpec.SysModel :=
-          if flags &&& 1 != 0 then Trjitt.Ir.SlotSpec.builtinModel { vm := cfg }
-          else Trjitt.Ir.SlotSpec.SysModel.stop
+          maxForks := maxForks.toNat }
+        let host : SvmSyscalls.SyscallCfg :=
+          { vm := cfg, sysvars := parseSysvars sysvars sysvars.size 0 [] }
+        let M := Trjitt.Ir.SlotSpec.SysModel.only (slotAllow flags (!cpiMask.isEmpty))
+          (Trjitt.Ir.SlotSpec.hostModel host cpiMask)
+        -- Reduce the landing set first, on the unmodified program where that pass applies.
         let ir1 := DirectEntries.specialize.run ir0
-        let rs := Trjitt.Ir.SlotSpecialize.specializeResume M env ir1
-        let prog := if rs.ok then rs.spec.prog else ir1
-        let snap := if rs.ok then rs.state else template
-        let facts := Trjitt.Ir.SlotSpecialize.residualFacts rs.spec rs.steps
+        let rs : Trjitt.Ir.SlotSpecialize.ResumeSpec :=
+          if flags &&& 8 != 0 then Trjitt.Ir.SlotSpecialize.specializeResume M env ir1
+          else
+            let spec := Trjitt.Ir.SlotSpecialize.specialize M env ir1
+            ⟨spec.certified, 0, template, env.marks, spec⟩
+        let spec := rs.spec
+        let ok := rs.ok && (spec.callxFree || flags &&& 4 != 0)
+        let prog := if ok then spec.prog else ir1
+        let snap := if ok then rs.state else template
         let irOpt := OptPreset.full.pass.run prog
         let bytes := codeFor arch #[] irOpt
           (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
-        let b (x : Bool) : UInt64 := if x then 1 else 0
+        let b (x : Bool) : UInt64 := if ok && x then 1 else 0
+        let n (x : Nat) : UInt64 := if ok then x.toUInt64 else 0
+        let use : Trjitt.Ir.SlotSpec.SysUse := if ok then spec.use else {}
         let info : Array UInt64 := #[
-          b rs.ok, (if rs.ok then rs.steps else 0).toUInt64, snap.pc.toUInt64,
-          (if rs.ok then rs.spec.steps else 0).toUInt64,
-          (countKept rs.spec.keep ir0.numSlots 0).toUInt64, ir0.numSlots.toUInt64,
-          b (rs.ok && facts.cpiFree), b (rs.ok && facts.syscallFree)] ++
-          (Array.range 11).map (fun i => snap.regs[i]!)
-        if bytes.isEmpty then
-          (info, (snap.mem.stack.data, snap.mem.heap.data), (((-7 : Int64)).toUInt64, ByteArray.empty))
-        else (info, (snap.mem.stack.data, snap.mem.heap.data), (0, bytes))
+          b true, n rs.steps, snap.pc.toUInt64, n spec.steps,
+          (countKept spec.keep ir0.numSlots 0).toUInt64, ir0.numSlots.toUInt64,
+          b use.cpiFree, b use.syscallFree, (countKept spec.path ir0.numSlots 0).toUInt64,
+          b (!spec.callxFree), b use.openCpi, use.callees.size.toUInt64, use.hashes.size.toUInt64] ++
+          (Array.range 11).map (fun i => snap.regs[i]!) ++ use.hashes.map (·.toUInt64)
+        let out := (snap.mem.stack.data, snap.mem.heap.data, use.callees.foldl (· ++ ·) ByteArray.empty)
+        if bytes.isEmpty then (info, out, (((-7 : Int64)).toUInt64, ByteArray.empty))
+        else (info, out, (0, bytes))
 
 /-! ## 8-lane AVX-512 lockstep backend (`Trjitt.Backend.X64Simd8Emit`) -/
 

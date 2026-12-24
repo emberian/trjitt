@@ -469,7 +469,7 @@ theorem astepInsn_sound (prog : VerifiedProgram) (sys : SyscallHandler) (A : ASt
                       VmState).cu.toInt = s.cu.toInt - 1 := hpred
                   rw [← this]; exact hcuE
                 refine ⟨?_, by omega, by omega, ?_⟩
-                · exact memModel_sound _ h _ { A.t with pc := A.t.pc + 1 } A.T t' T'
+                · exact (memModel_sound _).step h _ { A.t with pc := A.t.pc + 1 } A.T t' T'
                     (hrel.jump (s.cu - 1) (s.pc + 1) (A.t.pc + 1) (congrArg (· + 1) hpcT))
                     hmodel st' hb
                 · obtain ⟨st1, m', _, he, rfl⟩ := memCall_cont hb'

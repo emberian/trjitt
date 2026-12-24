@@ -6,23 +6,22 @@ input byte that is not per-call data (account count, keys, owners, flags, mint a
 headers, the instruction discriminator). `Trjitt.Ir.SlotSpecialize` partially evaluates a
 program on that frozen part and returns a *residual* program that is exchangeable for the
 original on every call that matches it. The exchange is a machine-checked theorem over the
-`PackedIr` semantics. It starts from the program; [dynamic trace synthesis](symbolic-pool-fission.md)
-starts from its runs.
+`PackedIr` semantics. The same certificate bounds the system calls a matching call can make and
+the programs it can invoke. It starts from the program;
+[dynamic trace synthesis](symbolic-pool-fission.md) starts from its runs.
 
-Status. Three things were added in the second pass and each moved a measured number:
+Status, on calls a validator executed in slot 482,653,434:
 
-| | Pass 1 | Pass 2 |
-|---|---|---|
-| Token-2022 `TransferChecked`, plain mint: reachable slots pruned | 0% | 98.3%, and the call is proved to make no CPI |
-| Anchor programs (synthetic input): reachable slots pruned | 0–0.3% | 92.9–98.6% |
-| SPL Token `TransferChecked`, native ns/call vs unspecialized | 1.15–1.30× slower | prune-only 0.99–1.00×; snapshot resume 1.24–1.27× faster |
+- Token-2022 transfers without an active hook, and most other recorded Token-2022 instructions, keep
+  about 2% of the reachable slots and are proved to invoke nothing.
+- A Token-2022 transfer with an active transfer hook keeps 34%, and the hook program is proved to be
+  the only program the call can invoke.
+- Raydium CPMM swaps keep 27%, with every invoked program resolved to SPL Token or Token-2022.
+- Most Whirlpool, DLMM, Pump and Pump AMM trades keep 10 to 38%. The set of programs they can invoke
+  stays open, except for three Pump sells.
+- Raydium CLMM and Meteora DAMM v2 swaps certify but prune nothing.
 
-A third pass merges prefix paths where they meet again. The Token-2022 `TransferFeeConfig`
-envelope goes from 47.6% to 96.8% of its reachable slots pruned, every path reaches program exit,
-no indirect call is kept and `cpiFree` holds.
-
-What is still not solved is listed under "What limits it today"; the largest item is resolving the
-callee of a transfer hook.
+"What limits it today" gives the reasons.
 
 ## The guarantee
 
@@ -48,126 +47,264 @@ bytes equal to the template wherever unmarked. Compute units are free.
 ```lean
 theorem specializeProg_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
-    (hm : env.Matches st) (honce : EntryOnce P sys st env.template.pc) (fuel : Nat) :
+    (hm : env.Matches st) (hland : (specialize M env P).Lands P sys st) (fuel : Nat) :
     OutcomeObsEq (packedSemantics.runFuel (specializeProg M env P) sys fuel st)
       (packedSemantics.runFuel P sys fuel st)
-
-theorem specializeProg_sound_callxFree ...   -- same conclusion; `honce` replaced by
-    (hfree : (specialize M env P).callxFree = true)
 
 theorem specializeResume_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
     (hclean : env.marks.Clean) (hok : (specializeResume M env P).ok = true)
     (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
     (hm : env.Matches st)
-    (hcu : ((specializeResume M env P).steps : Int) ≤ st.cu.toInt) (n : Nat) :
+    (hcu : ((specializeResume M env P).steps : Int) ≤ st.cu.toInt)
+    (hland : (specializeResume M env P).spec.Lands (resumeBase P (specializeResume M env P).state.pc)
+      sys (resumeState st (specializeResume M env P).state (specializeResume M env P).steps))
+    (n : Nat) :
     OutcomeObsEq
       (packedSemantics.runFuel (specializeResume M env P).spec.prog sys n
         (resumeState st (specializeResume M env P).state (specializeResume M env P).steps))
       (packedSemantics.runFuel P sys ((specializeResume M env P).steps + n) st)
 
-theorem envelope_independent (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (D : UInt32 → Bool)
-    (hfree : (specialize M env P).callxFree = true)
-    (hscan : factScan D (specializeProg M env P) = true)
-    (hMD : ∀ hash t T, D hash = true → M hash t T = none)
-    (sys sys' : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys)
-    (hsys' : SyscallPcWf sys') (hsame : ∀ h, D h = false → sys' h = sys h)
-    (st : VmState) (hm : env.Matches st) (fuel : Nat) :
+theorem envelope_confined (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
+    (hcert : (specialize M env P).certified = true) (sys sys' : SyscallHandler) (hM : M.Sound sys)
+    (hsys : SyscallPcWf sys) (st : VmState) (hm : env.Matches st)
+    (hland : (specialize M env P).Lands P sys st)
+    (hsame : ∀ h s, (specialize M env P).use.Allows P.cfg h s → sys' h s = sys h s) (fuel : Nat) :
+    OutcomeObsEq (packedSemantics.runFuel P sys' fuel st) (packedSemantics.runFuel P sys fuel st)
+
+theorem envelope_leaf (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
+    (hcert : (specialize M env P).certified = true) (hleaf : (specialize M env P).use.cpiFree = true)
+    (sys sys' : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
+    (hm : env.Matches st) (hland : (specialize M env P).Lands P sys st)
+    (hsame : ∀ h, isCpiHash h = false → sys' h = sys h) (fuel : Nat) :
     OutcomeObsEq (packedSemantics.runFuel P sys' fuel st) (packedSemantics.runFuel P sys fuel st)
 ```
 
 `OutcomeObsEq` at every fuel means the same halt code, halt pc, remaining compute units, call
 stack and memory, and the same `r0` on success, including wherever the fuel or the compute
-budget runs out. All four depend on `propext`, `Classical.choice` and `Quot.sound` only; the
-environment audit over the closure of these modules reports 30,034 declarations, 0 P0, 0
-warnings.
+budget runs out. The theorems depend on `propext`, `Classical.choice` and `Quot.sound` only.
 
-- `specializeProg_sound`: the residual equals the original on matching calls. If the residual
-  keeps an indirect call it lands indirect calls only at the template pc, and the theorem
-  assumes the run never returns there (`EntryOnce`); with no kept indirect call
-  (`callxFree`) matching the environment is the only premise.
+- `specializeProg_sound`: the residual equals the original on matching calls.
 - `specializeResume_sound`: a host may skip the first `steps` instructions of a matching call
-  entirely and enter the residual at a later pc from a stored snapshot. The budget premise is
-  one comparison (`cu ≥ steps`); a call with a smaller budget runs the ordinary program so
-  that running out inside the skipped part is reported at its instruction.
-- `envelope_independent`: a fact about the *original* program on one envelope. With
-  `D = isCpiHash` it says the outcome of every matching call is independent of what a
-  cross-program invocation would do: under this envelope the program is a leaf.
+  and enter the residual at a later pc from a stored snapshot. The budget premise is one comparison
+  (`cu ≥ steps`); a call with a smaller budget runs the ordinary program, so that running out inside
+  the skipped part is reported at its instruction.
+- `envelope_confined`: a fact about the *original* program on one envelope. `use` lists the hashes
+  of the system calls a matching call can make and, unless `use.openCpi`, the program ids it can
+  invoke. Two handlers that agree on those calls give the same outcome; nothing else is assumed about
+  the second one.
+- `envelope_leaf`: the case in which no invocation is listed. The outcome does not depend on what an
+  invocation would do, so a scheduler may treat the call as a leaf.
+- `recertify_sound` carries the exchange and the bound to a new environment for which `recertify`
+  accepted the existing residual.
 
-What is not proved: that a host context satisfies `Matches` (the host's obligation, stated in
-`include/trjitt_host.h`); that a host's syscall callback satisfies `M.Sound` (proved for
-`solanaBuiltinSyscallHandler`, see below); and nothing about the GPU pipeline, which consumes
-the residual as untrusted input and is checked by output parity.
+### Indirect calls
+
+```lean
+def SpecResult.Lands (res : SpecResult) (P : PackedIrProg) (sys : SyscallHandler) (st : VmState) : Prop :=
+  res.callxFree = true ∨ CallsLand P res.prog.leaders sys st
+
+def CallsLand (P : PackedIrProg) (L : BitSet) (sys : SyscallHandler) (st : VmState) : Prop :=
+  ∀ n vm, packedSemantics.runFuel (withLandings P L) sys n st = .halt .outOfCompute vm →
+    vm.pc < P.numSlots → ∀ r, P.getSlot vm.pc = .callReg r → ¬ vm.getReg r < P.cfg.textVaddr →
+      callxTarget P (vm.getReg r) < P.numSlots →
+        L.test (callxTarget P (vm.getReg r)) = true ∧ callxTarget P (vm.getReg r) ≠ P.entryPc
+```
+
+When no indirect call is reachable after the prefix (`callxFree`) matching the environment is the only
+premise. Otherwise every function whose address the program holds is kept and is a landing point, and
+the premise is `CallsLand`: whenever the run stands at an indirect call to a slot of the program, that
+slot is a landing point of the residual and not its entry.
+
+What is not proved: that a host context satisfies `Matches`, that a host's system calls meet
+`HostSyscalls` (below), and `CallsLand`. They are the host's obligations, stated in
+`include/trjitt_host.h`. Nothing is proved about the GPU pipeline, which consumes the residual as
+untrusted input and is checked by output parity.
 
 ## How it works
 
 1. **Prefix evaluation with marks.** `SlotSpec.cstepOp` executes the template one operation at
-   a time while propagating marks, and refuses to step when control flow, an access address
-   or fault behaviour could depend on a marked value. `cstepOp_sound` is the non-interference
-   theorem.
-2. **Syscall models.** A `SysModel` gives the effect of a syscall on the template and the
-   marks. `SysModel.Sound M sys` says: whenever the real handler continues from a state
-   related to the template, its result is related to the model's. A model may ignore every
-   condition under which the handler halts (budget, overlap, alignment), because a halting
-   call halts identically in the original and the residual. `builtinModel c` covers
-   `sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_` (over unmarked bytes), the three
-   logging syscalls, and `sol_get_clock_sysvar` / `sol_get_rent_sysvar` from the slot's sysvar
-   table; `builtinModel_sound` proves it against `solanaBuiltinSyscallHandler c`. A copy
-   carries the source marks to the destination, so per-call bytes can flow through `memcpy`
-   without stopping the prefix. Adding an intrinsic means writing its model and its `Sound`
-   proof; the certificate and the theorems above do not change.
-3. **Forking at per-call branches, merging where paths meet.** The relation between a call and
-   the template ignores marked values, so at a conditional branch on per-call data both arms can
-   be explored from the same template state with only the pc changed. This lets the evaluator run
-   past "is the amount zero" and similar checks to the frozen-data decisions behind them. Paths
-   are followed depth first while few are pending. From eight on they are ordered by program
-   position (`JoinExplore`: call sites, loop iterations, reverse postorder), so that all paths
-   into a point arrive before one leaves it, and paths waiting at one point are merged:
-   `joinState` marks everything that is marked in either state or differs between them, and
-   `joinState_sound` says the result covers every call either state covered. The order and the
-   choice of pairs are heuristics; `JoinExplore.run_good` holds for any. Saved call frames carry
-   marks too, so a call with per-call callee-saved registers no longer ends a path, and a division
-   by a known non-zero divisor no longer counts as a possible fault.
-4. **Kept set and residual.** The kept set is what is reachable from the leaves of the tree
-   (pc plus return addresses). The residual has the layout of the input; slots on the prefix
-   paths and in the kept set are unchanged, every other slot is `exit`. Branches are not
-   rewritten (rewriting broke compare-and-branch fusion; `rewriteBranches` turns it back on).
-5. **Certificate.** The analysis is untrusted. `certifyStatic` and `certPrefix` check its output
-   and the theorems are about what they accept; a rejected candidate returns the input
-   program.
-6. **Snapshot resume.** While the template has touched no per-call value, every matching call
-   is in exactly the template's state apart from its own input and budget.
-   `snapshotResume_sound` turns that into "skip those steps". The skipped part is the
-   syscall-free prefix that ends at call depth 0.
+   a time while propagating marks. It refuses to step at a store through a marked address, a branch on
+   a marked value (which forks, below), and a system call the model does not answer.
+   `cstepOp_sound` is the non-interference theorem: whenever an actual call continues, it stays
+   related to the stepped template.
+2. **Operations that may stop the actual call.** A division by a marked divisor and a load through a
+   marked address (`mayStop`) are stepped with a marked result. If the actual call faults there, it
+   faults identically in the original and the residual, because the slot is unchanged.
+3. **Indirect calls.** An indirect call through an unmarked register is followed. Its target becomes a
+   landing point of the residual, so the call stays in the packed slots; which slots are landing points
+   does not change what a run computes (`DirectEntries.run_eq`). A target that is marked ends the path.
+   If an indirect call stays reachable, `addressTaken` collects the functions named by a constant of
+   the text or by an 8-aligned word of the read-only data, and all of them are kept.
+4. **System call models.** A `SysModel` gives the effect of a call on the template and the marks.
+   `builtinModel c` covers the memory calls, logging, the clock, rent, epoch schedule and last restart
+   slot getters, `sol_get_sysvar`, `sol_sha256`, `sol_create_program_address`,
+   `sol_try_find_program_address`, `sol_get_stack_height` and return data. A sysvar comes from the
+   slot's table; one that is not in the table ends the path. A hash or an address derivation is
+   computed ahead of time when every byte it reads is unmarked, so the derived address and bump are
+   known values; otherwise the bytes it may write become marked. `sol_memcmp_` has a known result when
+   unmarked bytes settle it before the first marked one. A copy from an unknown source marks its
+   destination.
+5. **Calls that stop the program.** `abort` and `sol_panic_` never return, so a path ends there and
+   nothing after them is kept.
+6. **Invocations.** `hostModel c W` steps through a cross-program invocation: the input bytes `W`
+   marks become marked, `r0` is 0, and nothing else changes. The program id is read where the runtime
+   reads it (`cpiCallee`); if it is unmarked it joins the list of callees.
+7. **Forking and merging.** At a conditional branch on per-call data both arms are explored from the
+   same template state with only the pc changed. Paths are followed depth first while few are pending;
+   from eight on they are ordered by program position (`JoinExplore`) and paths waiting at one point
+   are merged. `joinState` marks everything that is marked in either state or differs between them. The
+   order and the choice of pairs are heuristics; `JoinExplore.run_good'` holds for any.
+8. **Loops.** A loop that a branch on per-call data leaves has no bound the evaluator knows. The state
+   at its head is recorded (`Heads`), widened by the states that come around, and a path ends when it
+   arrives in a state a recorded one `covers`. Loops with a known exit test are unrolled. In the
+   certificate this is `Pre.back`: the residual follows the base from every recorded head, so a run may
+   pass through the heads any number of times.
+9. **Kept set and residual.** The kept set is what is reachable from the ends of the paths (pc plus
+   return addresses). The residual has the layout of the input; slots on the prefix paths and in the
+   kept set are unchanged, every other slot is `exit`. Branches are not rewritten
+   (`rewriteBranches` turns that on).
+10. **Certificate.** The analysis is untrusted. `certifyStatic`, `SysUse.covers` and `certPrefix` check
+    its output, and the theorems are about what they accept; a rejected candidate returns the input
+    program.
+11. **Snapshot resume.** While the template has touched no per-call value, every matching call
+    is in exactly the template's state apart from its own input and budget.
+    `snapshotResume_sound` turns that into "skip those steps". The skipped part is the
+    prefix without system calls and indirect calls that ends at call depth 0.
 
 Every unchanged slot costs what it cost; nothing is re-attributed, so compute-unit accounting
 and every out-of-compute boundary are identical by construction of the lockstep proof.
 
+## What a host asserts about its system calls
+
+`hostModel_sound` proves the model sound for every handler that meets this contract:
+
+```lean
+structure HostSyscalls (c : SyscallCfg) (allow : UInt32 → Bool) (W : ByteArray) (sys : SyscallHandler) :
+    Prop where
+  std : ∀ h s s', allow h = true → isCpiHash h = false → sys h s = .cont s' →
+    ∃ cu rd rp r, slotHandler c h { s with cu := cu, returnData := rd, returnProgramId := rp } = .cont r ∧
+      r.pc = s'.pc ∧ r.frames = s'.frames ∧ r.regs = s'.regs ∧ r.mem = s'.mem
+  cpi : ∀ h s s', allow h = true → isCpiHash h = true → sys h s = .cont s' →
+    CpiFrame c.vm W h s s'
+  halt : ∀ h s s', allow h = true → stopsRun h = true → sys h s ≠ .cont s'
+```
+
+`allow` selects the calls the host vouches for. A call that returns has the effect of the reference
+handler on registers and memory; its cost and its stopping conditions are free, because a call that
+stops the program stops it identically in the original and the residual. `slotHandler c` is
+`solanaBuiltinSyscallHandler c` with the epoch schedule and last restart slot getters added.
+`CpiFrame` says that an invocation that returns leaves pc, call stack and `.rodata` alone, sets `r0` to 0,
+changes input bytes only where `W` is set, and changes nothing else in guest memory except the data
+lengths in the account records the program passed. The exception is what Agave does when an invocation
+resizes an account: it writes the new length into the caller's `AccountInfo`, which for a Rust program
+lies in the heap. An earlier version of the contract left it out, and the replay of two recorded calls
+exposed it; the replay now checks every recorded invocation against `CpiFrame`. The model also requires 32-byte
+digests (`Crypto.Sized`), which holds for the built-in hash. `slotHandler_hostSyscalls` shows that the
+reference handler meets the contract; every invocation stops the program there.
+
 ## Host C ABI
 
 ```c
-int64_t trjitt_host_specialize_for_slot(...);     /* residual entered at the ordinary entry */
-int64_t trjitt_host_specialize_resume(const uint8_t *code, uint64_t code_len,
+int64_t trjitt_host_specialize_slot(const uint8_t *code, uint64_t code_len,
         uint64_t entry_pc, uint32_t sbpf_ver, const TrjittHostConfig *cfg,
         const TrjittNativeCtx *template_ctx, const uint8_t *unknown_input_mask,
-        uint32_t max_prefix_steps, uint32_t flags, TrjittSlotResumeInfo *info,
+        const TrjittSlotSpecConfig *spec, TrjittSlotResumeInfo *info, TrjittSlotFacts *facts,
         uint8_t *stack_snapshot, uint8_t *heap_snapshot, TrjittHostProgram **out);
 ```
 
-`TrjittSlotResumeInfo` carries `ok`, `skipped_steps`, `resume_pc`, the snapshot registers and
-the envelope facts `cpi_free` and `syscall_free`. `TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS` asserts
-that the host's memory and logging syscalls have the standard effect when they return, which
-enables the syscall model. Native code is produced from a residual only when it keeps no
-indirect call; otherwise the unspecialized program is returned and `ok` is 0. The C path has
-no way to pass the slot's sysvar table yet, so the sysvar model is inactive there.
+`TrjittSlotSpecConfig` carries the flags, the step and fork limits (0 selects 200,000 and 16,384), the
+slot's sysvars as id and account data, and `cpi_write_mask`, the input bytes an invocation may change
+(NULL: an invocation ends the prefix).
+
+| Flag | The host asserts |
+|---|---|
+| `TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS` | the memory and plain logging calls have the standard effect |
+| `TRJITT_SLOT_SPEC_STD_SYSCALLS` | so does every call `builtinModel` covers, with the sysvars given |
+| `TRJITT_SLOT_SPEC_CALLS_LAND` | `CallsLand`; a residual that keeps an indirect call may then be used |
+
+`TrjittSlotResumeInfo` holds `ok`, `skipped_steps`, `resume_pc`, the snapshot registers, `cpi_free` and
+`syscall_free`. `TrjittSlotFacts` lists the callees (`callees_known`, up to 32) and the system call
+hashes (`syscalls_known`, up to 64), and says whether the residual relies on
+`TRJITT_SLOT_SPEC_CALLS_LAND` (`kept_indirect_calls`). When `ok` is 0 the unspecialized program is
+returned and the facts are zero.
+
+`trjitt_host_specialize_resume` and `trjitt_host_specialize_for_slot` are kept. They have no way to pass
+sysvars, an invocation mask or `CALLS_LAND`, so they return the unspecialized program when an indirect
+call stays reachable.
+
+Results of the new entry point in generated x86-64 code (`tests/slot_spec_conformance.c`):
+
+- The synthetic Token-2022 `TransferFeeConfig` envelope, which the older entry points refuse, returns
+  `ok = 1` with no invocation left: 1,550,422 bytes of code become 65,745. Eight calls and all 3,542
+  compute budgets from 0 to one past the full cost agree with the unspecialized program.
+- 71 recorded envelopes from all nine programs agree on every call and on up to about 1,500 budgets each,
+  with system calls served from the recording. ARM64 code was not run.
+- Code size of recorded calls, unspecialized to residual: Raydium CPMM swap 2.32 to 0.94 MB, Whirlpool
+  `swap_v2` 5.17 to 2.39 MB, DLMM `swap2` 6.23 to 2.91 MB, Pump `buy_exact_quote_in_v3` 6.72 to 2.04 MB,
+  Token-2022 with an active hook 1.55 to 0.83 MB. Raydium CLMM and DAMM v2 keep their size.
+
+A residual that keeps an indirect call fills pruned slots with no-ops, not with `exit`: the backends drop
+unreachable blocks only when no indirect call remains, and one `exit` block per slot made such residuals
+larger than the original program.
 
 ## Measurements
 
-x86-64 build host (i9-12900, loaded), `trjitt-slot-spec --iters 1000`. "Generic"
-is what is statically reachable from the entry. Slots are instruction slots. An input byte is
-unknown if it differs between two calls of the envelope, if a call writes it, or if it is a
-lamports field.
+### Recorded mainnet calls
 
-### Pruning
+The calls are those of nine programs in slot 482,653,434. Calls of one program with the same first
+eight instruction bytes, accounts, flags and layout form one envelope. An input byte is unknown if it is
+a lamports field, an instruction byte after the discriminator, or differs between two calls or was
+changed by one; the data lengths at entry are part of the layout and are frozen. Everything else, pool and token account data included, is frozen. Invocations may write
+the owner, lamports, data length, data and growth area of every writable account.
+
+There are 325 envelopes with 405 calls, and every one passes: the residual is certified, the original
+program replayed in the `PackedIr` semantics ends with the recorded status, compute units, `r0` and
+input, every invocation stays inside `CpiFrame`, and the residual gives the same outcome as the original.
+Invocations and return-data reads are answered from the recording, every other system call by
+`slotHandler`. Two Whirlpool liquidity envelopes take minutes to specialize.
+
+"Reachable" is what is reachable from the entry, plus every address-taken function when an indirect call
+is reachable. "Kept" is the median over the envelopes, or their range. "Callees" counts the envelopes in which every
+invoked program is known, those that invoke nothing included. "Time" is the range for one
+specialization in the compiled Lean driver on a loaded laptop, limits 200,000 steps and 16,384 forks.
+
+| Program, instruction | Envelopes / calls | Compute units | Reachable | Kept | Pruned | Invokes nothing | Callees known | Time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Token-2022 `TransferChecked`, no active hook | 95 / 96 | 1,411–4,224 | 64,164 | 1,392 | 97.6–98.1% | 95 | 95 | 28–43 ms |
+| Token-2022 `TransferChecked`, active hook | 1 / 1 | 28,165 | 64,164 | 21,699 | 66.2% | 0 | 1 | 120 ms |
+| Token-2022 tags 3, 6, 7, 18, 21, 22 | 30 / 43 | 734–3,626 | 64,164 | 751–1,344 | 97.9–98.8% | 30 | 30 | 27–57 ms |
+| Token-2022 tag 9 (`CloseAccount`) | 15 / 15 | 1,466–1,898 | 64,164 | 1,093 | 98.2–98.3% | 15 | 15 | 30–70 ms |
+| Associated token account, account exists | 26 / 30 | 4,338–10,357 | 11,212 | 1,132 | 89.7–90.6% | 26 | 26 | 7–13 ms |
+| Associated token account, creation | 61 / 63 | 13,405–22,413 | 11,212 | 8,487–8,578 | 23.5–24.3% | 0 | 0 | 0.4–2.3 s |
+| Raydium CPMM `swap_base_input` | 2 / 9 | 22,886–25,155 | 80,568 | 21,563 | 73.2–73.3% | 0 | 2 | 3.4–5.7 s |
+| Raydium CLMM, 4 instructions | 10 / 10 | 37,223–55,402 | 165,264 | 165,264 | 0% | 0 | 0 | 2.4–13.0 s |
+| Whirlpool `swap`, `swap_v2` | 8 / 10 | 15,265–50,307 | 168,395 | 50,453–62,757 | 62.7–70.0% | 0 | 0 | 6.5–24.3 s |
+| Whirlpool `collect_fees_v2` | 1 / 1 | 18,952 | 168,395 | 50,602 | 70.0% | 0 | 0 | 13.4 s |
+| Meteora DLMM `swap2` | 2 / 2 | 41,771–45,884 | 238,640 | 85,432 | 64.2% | 0 | 0 | 2.0–6.4 s |
+| Meteora DAMM v2 `swap`, `swap2` | 11 / 11 | 16,300–17,737 | 156,321 | 156,321 | 0% | 0 | 0 | 0.5–8.8 s |
+| Pump `sell_v3` | 3 / 3 | 45,535–50,318 | 217,728 | 22,259 | 89.8% | 0 | 3 | 4.4–5.9 s |
+| Pump `sell_v2`, `buy_exact_quote_in_v3` | 3 / 3 | 47,473–74,007 | 217,728 | 33,089–36,298 | 83.3–84.8% | 0 | 0 | 6.0–11.9 s |
+| Pump AMM, buy and sell instructions | 43 / 43 | 33,115–98,738 | 139,782 | 22,114–38,613 | 72.4–84.2% | 0 | 0 | 0.4–15.6 s |
+| Pump AMM `close_user_volume_accumulator` | 1 / 1 | 10,387 | 139,782 | 51,702 | 63.0% | 0 | 0 | 7.9 s |
+| Anchor event self-invocation, 4 programs | 11 / 62 | 81–2,197 | 139,782–238,640 | 81–716 | 99.6–99.9% | 11 | 11 | 32–75 ms |
+
+Reading it.
+
+- The hook envelope shows the address derivation at work: the extra-account-meta address is computed
+  during specialization, the comparison with the account key is settled, and the hook program is the only
+  callee.
+- In one CPMM envelope the callees are SPL Token and Token-2022, in the other SPL Token alone. In the `sell_v3` envelopes they are the
+  system program, one of the two token programs, and Pump itself.
+- An open callee set does not mean the callee is unknown on the executed path. It means an invocation
+  stays in the kept set, reached from some path that ended early.
+- The zero rows are certified and correct, but the residual is the whole program.
+- 303 of the 325 envelopes hold a single recorded call. Parity between calls that differ in amounts
+  rests on 22 envelopes with 102 calls.
+
+### Earlier corpus table
+
+Measured on the earlier version, which stopped at indirect calls, at sysvars not given and at address
+derivations. The six Anchor rows use a synthetic one-account input that the programs reject.
 
 | Program / envelope | Generic slots | Pass 1 | + syscall model | + forking | Paths end at | Indirect call kept | CPI call sites |
 |---|---:|---:|---:|---:|---|---|---:|
@@ -183,24 +320,11 @@ lamports field.
 | Lean Proof Market (synthetic) | 3,454 | 3,452 | | 56 (98.4%) | program exit | no | 5 → 0 |
 | Jupiter v6 (synthetic) | 246,185 | 48 | | 48 | program exit | no | 284 → 0 |
 
-Reading it.
 
-- The SPL Token and Token-2022 rows are real, successful transfers (76 to 3,269 compute
-  units). On the plain-mint Token-2022 envelope the whole remaining program is evaluated:
-  every path of the prefix ends at program exit, the single `sol_invoke_signed_rust` site
-  (the transfer-hook CPI) is pruned, and `cpiFree = true`, so `envelope_independent` applies.
-- On the `TransferHook` mint the CPI site stays live, which is the correct answer; the callee
-  is not resolved (see limits).
-- On the fee mint the prefix forks 88 times and merges 83 times in 4,893 template steps. With
-  64 forks and no merging it gave 27,200 steps, 65 leaves and a 32,506-slot residual. This is the
-  driver's result, with the slot's sysvars given. Through the C ABI this envelope still returns
-  `ok = 0`: the fee path calls `sol_get_clock_sysvar`, and the C path has no sysvar table.
-- The six Anchor rows use a synthetic one-account input that the programs reject. They show
-  that the evaluator now runs through the entrypoint's `memcpy`/`memcmp` calls; they are not
-  swap measurements. Four of them stop at an indirect call, so their residual is not
-  compiled natively and the "CPI call sites → 0" figure is not a leaf proof for them.
+### Native code (x86-64) and latency, earlier version
 
-### Native code (x86-64) and latency
+Measured before indirect calls, loop closure, invocations and the slot's sysvars were modelled.
+These numbers have not been repeated.
 
 | Envelope | Native bytes: original → residual → resume | Compile ms | `specialize` | `recertify` per slot | Snapshot skips |
 |---|---|---|---:|---:|---|
@@ -233,7 +357,9 @@ halt pc, input, stack and heap in native code on eight calls per envelope; and o
 envelope that flips a frozen instruction-data byte and confirms the original and the residual
 then differ.
 
-### GPU (Mesa RADV ACO, RX 6750 XT)
+### GPU (Mesa RADV ACO, RX 6750 XT), earlier version
+
+Measured with residuals of the earlier version; not repeated.
 
 The residual reaches the GPU transpiler (`gpu/aco_jit`) as two files written by
 `trjitt-slot-spec --dump`: `.trjspec` (a hot-pc bitmap: prefix paths plus kept set; no text
@@ -305,52 +431,72 @@ experiment, not a transpiler option.
 
 ## What limits it today
 
-1. **A merge can lose a value a later step needs.** Two paths that hold different known values
-   leave an unknown one; if it is then used as an address, the path ends there.
-2. **The `TransferHook` path stops at a PDA derivation**, short of the CPI, so the hook program id
-   is not resolved and no `(callee, readonly mask)` fact is exported for an active hook. This
-   needs a model of `sol_try_find_program_address` (item 5).
-3. **Snapshot resume covers only the syscall-free prefix at call depth 0** (3 steps on
-   programs built with the standard Rust entrypoint). Extending it through modelled syscalls
-   needs their exact compute-unit cost in the skipped total, and a native entry with a
-   non-empty call stack.
-4. **Residuals that keep an indirect call are not compiled natively**, and the native backend
-   still miscompiles a landing set that is only the entry pc (`lean_proof_market.so`
-   reproducer, reported).
-5. **No model yet for** `sol_sha256`, `sol_create_program_address`,
-   `sol_try_find_program_address`, `sol_get_sysvar`, `sol_log_pubkey`, return data.
-6. **Envelope facts exported today are `cpi_free` and `syscall_free`.** Static CPI targets,
-   read-only account masks and unobserved-balance masks are not computed.
-7. **The Anchor envelopes are synthetic.** Real swap inputs were not available to the driver.
-8. **`specialize` is linear in program size** (10–40 ms on 60k–250k slots), and `recertify`
-   replays the whole prefix: 47 ms on the fee mint against 6.9 ms before merging (loaded host), of
-   which most is comparing states. Prefixes with few forks do not pay for it (62 µs and 38 µs on SPL
-   Token `Transfer`, two runs on the same loaded host).
+1. **A store through an unknown address ends the path.** A value is either known or unknown. Many of
+   these addresses are small bounded offsets, for example a digit written into a buffer while a number is
+   formatted for a log. A domain of intervals on unknown values would accept them. Copies whose
+   destination or length is unknown (`717cc4a3` in the driver's output) end paths for the same reason.
+2. **The step budget.** With 200,000 steps many of the larger swaps still have paths that end only
+   because the budget is used up.
+3. **Software 128-bit division.** The compiler's division routine branches on every quotient bit of
+   per-call data. Its loops are closed by widening, but they take a large share of the steps.
+4. **Specialization takes seconds on swaps**, 0.3 to 24 s per envelope here, and two envelopes did not
+   finish in 80 s. That fits a residual reused across slots through `recertify`, which replays the whole
+   prefix, better than one built per slot. The cost of `recertify` on swaps has not been measured.
+5. **`CallsLand` is an assertion of the host.** It is not checked at run time. It holds for programs that
+   do not compute function addresses.
+6. **Flat input only.** A context with external regions (`ext_regions_count != 0`) is refused. A host that
+   maps account data directly has to build a flat template and run matching calls from a flat buffer.
+7. **Per-account facts come from another entry point.** `TrjittSlotFacts` has callees and system calls.
+   Never-written accounts, unobserved balances and write spans are computed only by
+   `trjitt_host_analyze_elf` ([static contract analysis](static-contract-analysis.md)).
+8. **Few calls per envelope.** Most recorded envelopes have one call, so the parity checks on swaps cover
+   few variations of amounts and pool states.
+9. **No native timing for swaps.** The latency tables above are from the earlier version and cover SPL
+   Token and Token-2022 only.
+10. **Snapshot resume covers only the prefix without system calls at call depth 0**, 3 steps on programs
+    built with the standard Rust entrypoint.
+11. **Not modelled:** `sol_keccak256`, `sol_blake3`, `sol_secp256k1_recover`, the curve and big-integer
+    calls, the epoch rewards and fees getters, `sol_get_processed_sibling_instruction` and
+    `sol_alloc_free_`. A path ends there.
 
 ## Reproduce
 
 ```sh
 lake build trjitt-slot-spec libleansvm_jit
+# synthetic envelopes on the corpus
 .lake/build/bin/trjitt-slot-spec --dir corpus/mainnet --iters 1000
 .lake/build/bin/trjitt-slot-spec --only spl_token_2022.so --dump out/   # .trjspec / .trjresume
+# recorded calls: RECORDS is a block in the block-replay format
+python3 -I scripts/slot-spec-envelopes/mkenv.py RECORDS envelopes/
+.lake/build/bin/trjitt-slot-spec --recorded RECORDS/elf/<program>.so envelopes/<file>.env ...
+# generated code, through the C ABI
 cc -std=c11 -O2 -Wall -Wextra -Iinclude tests/slot_spec_conformance.c -L.lake/build/lib \
    -Wl,-rpath,$PWD/.lake/build/lib -lleansvm_jit -o slot_spec_conformance && ./slot_spec_conformance
+./slot_spec_conformance --recorded RECORDS/elf/<program>.so envelopes/<file>.env ...
 ```
+
+`trjitt-slot-spec --recorded` prints one line per envelope: certified or not, calls that reproduce the
+recording, calls on which the residual agrees, reachable and kept slots, callees, and where the paths end.
+The conformance test does the same in generated code and sweeps the compute budgets of the first call.
 
 ## Files
 
 | File | Contents |
 |---|---|
 | `Trjitt/Ir/SlotSpecMem.lean` | `locate`, byte-level lemmas, `RegionRel` |
-| `Trjitt/Ir/SlotSpecPrefix.lean` | `Marks`, `PrefixRel`, `SysModel`, `cstepOp`, `cstepOp_sound` |
-| `Trjitt/Ir/SlotSpecSys.lean` | `builtinModel` and `builtinModel_sound` |
-| `Trjitt/Ir/JoinExplore.lean` | ordered worklist with merges, `run_good`, `explore_good` |
+| `Trjitt/Ir/SlotSpecPrefix.lean` | `Marks`, `PrefixRel`, `SysModel`, `mayStop`, `cstepOp`, `cstepOp_sound` |
+| `Trjitt/Ir/SlotSpecSys.lean` | `memModel`: memory and plain logging calls, `stopsRun` |
+| `Trjitt/Ir/SlotSpecHost.lean` | `builtinModel`, `hostModel`, `slotHandler`, `HostSyscalls`, `CpiFrame`, `cpiCallee` |
+| `Trjitt/Sha256Congr.lean` | SHA-256 depends on the bytes it is given only; digests have 32 bytes |
+| `Trjitt/Ir/JoinExplore.lean` | ordered worklist with merges, `run_good'`, `explore_good'` |
 | `Trjitt/Ir/SlotSpecJoin.lean` | `joinState`, `joinState_sound` |
-| `Trjitt/Ir/SlotSpecCert.lean` | `Certified`, `certPrefix`, `certified_sim`, `certified_sim_warm` |
-| `Trjitt/Ir/SlotSpecFacts.lean` | `factScan`, `syscall_independent` |
+| `Trjitt/Ir/SlotSpecCert.lean` | `Certified`, `Heads`, `covers`, `certPrefix`, `Pre`, `certified_sim`, `certified_confined` |
+| `Trjitt/Ir/SlotSpecFacts.lean` | `SysUse`: system calls and callees of an envelope |
 | `Trjitt/Ir/SlotSpecResume.lean` | `cleanRun`, `resumeState`, `snapshotResume_sound` |
-| `Trjitt/Ir/SlotSpecialize.lean` | `specialize`, `specializeResume`, `recertify`, the theorems above |
-| `Trjitt/SlotSpecBench.lean`, `Trjitt/SlotSpecMain.lean` | corpus driver |
+| `Trjitt/Ir/SlotSpecialize.lean` | `addressTaken`, `specialize`, `specializeResume`, `recertify`, the theorems above |
+| `Trjitt/SlotSpecEnvelope.lean` | recorded envelopes: file format, replay handler, report |
+| `Trjitt/SlotSpecBench.lean`, `Trjitt/SlotSpecMain.lean` | corpus driver, `--recorded` |
+| `scripts/slot-spec-envelopes/mkenv.py` | envelope files from a recorded block |
 | `Trjitt/CAbiExports.lean`, `ffi/lean_svm_jit_cabi.c`, `include/trjitt_host.h` | C ABI |
-| `tests/slot_spec_conformance.c` | C-ABI conformance and timing, three envelopes |
+| `tests/slot_spec_conformance.c` | C-ABI conformance and timing, three envelopes; `--recorded` |
 | `gpu/aco_jit/aco_runner.c` | `--spec-elf` / `--trjspec` bench mode, `--trjresume` included |

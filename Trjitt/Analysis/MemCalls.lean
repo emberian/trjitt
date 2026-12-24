@@ -12,8 +12,7 @@ analysis consumes:
 * `builtin_mem_eq`: such a call charges `memOpCuCost r3` and then applies `memEffect`, a
   function of the four argument registers and guest memory alone;
 * `memModel` / `memModel_sound`: the abstract successor (template and markers) of a call that
-  returns, built on `Trjitt.Ir.SlotSpec.builtinModel`; `sol_memcmp_` over marked bytes marks its
-  four result bytes;
+  returns, `Trjitt.Ir.SlotSpec.memModel` on the memory calls;
 * `memEffect_frame`: a call writes input bytes only inside `memWriteOf`;
 * `memEffect_setInput`: replacing input bytes outside `memReadsOf` changes nothing but the
   input bytes the call leaves behind, and those agree wherever the call wrote.
@@ -320,106 +319,18 @@ theorem memCall_halt_ne_ok {c : SyscallCfg} {h : UInt32} {st s' : VmState} {e : 
 
 /-! ## The abstract successor of a call that returns -/
 
-/-- `sol_memcmp_` over possibly marked bytes: the template's result, marked. -/
-def modelCmpMarked (c : SyscallCfg) (t : VmState) (T : Marks) : Option (VmState × Marks) :=
-  if T.reg 1 = false ∧ T.reg 2 = false ∧ T.reg 3 = false ∧ T.reg 4 = false ∧
-      (t.getReg 3 == 0) = false then
-    match locR c.vm t.mem (t.getReg 1) (t.getReg 3) with
-    | none => none
-    | some (r1, o1) =>
-      match locR c.vm t.mem (t.getReg 2) (t.getReg 3) with
-      | none => none
-      | some (r2, o2) =>
-        match locateWrite c.vm t.mem (t.getReg 4) 4 with
-        | none => none
-        | some (d, od) =>
-          if (d.region t.mem).writable then
-            some ((({ t with mem :=
-                      copyData t.mem d od (cmpBytes t.mem r1 o1 r2 o2 (t.getReg 3).toNat) 0 4 } :
-                    VmState)).setReg 0 0,
-                  (T.setDst d (fillBytes (T.dst d) od 4 1)).setReg 0 false)
-          else none
-  else none
-
-theorem modelCmpMarked_sound (c : SyscallCfg) (s t : VmState) (T : Marks) (t' : VmState)
-    (T' : Marks) (hrel : PrefixRel T s t) (hm : modelCmpMarked c t T = some (t', T'))
-    (s' : VmState) (hs : solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP s = .cont s') :
-    PrefixRel T' s' t' := by
-  obtain ⟨cu, b1, off1, b2, off2, mem', hr1, hr2, hw, rfl⟩ := builtin_cmp_cont c s s' hs
-  unfold modelCmpMarked at hm
-  split at hm
-  rotate_left
-  · cases hm
-  rename_i hg
-  obtain ⟨hm1, hm2, hm3, hm4, hz⟩ := hg
-  have e3 : s.getReg 3 = t.getReg 3 := hrel.regs.vals 3 hm3
-  have e4 : s.getReg 4 = t.getReg 4 := hrel.regs.vals 4 hm4
-  rw [e3, e4] at hw
-  split at hm
-  · cases hm
-  rename_i r1 o1 hl1
-  split at hm
-  · cases hm
-  rename_i r2 o2 hl2
-  split at hm
-  · cases hm
-  rename_i d od hlw
-  split at hm
-  rotate_left
-  · cases hm
-  rename_i hwr
-  injection hm with hm; injection hm with ha hb'; subst ha; subst hb'
-  obtain ⟨hd, hbD⟩ := locateWrite_cases c.vm t.mem _ _ d od hrel.mem.extT hlw
-  have hD := hrel.mem.dstRel d hd
-  have hwA : (d.region s.mem).writable = true := hD.writable.trans hwr
-  have hlwA : locateWrite c.vm s.mem (t.getReg 4) 4 = some (d, od) := by
-    rw [hrel.mem.locateWrite_eq]; exact hlw
-  unfold writeGuestSlice at hw
-  have h4a : ((le32Bytes (compareBytesDiffAt b1 off1 b2 off2
-      (t.getReg 3).toNat).toUInt32).size == 0) = false := rfl
-  have h4b : ¬ ((le32Bytes (compareBytesDiffAt b1 off1 b2 off2
-      (t.getReg 3).toNat).toUInt32).size ≥ UInt64.size) := by
-    rw [le32Bytes_size]; decide
-  simp only [h4a, Bool.false_eq_true, ↓reduceIte, h4b] at hw
-  have h4c : UInt64.ofNat (le32Bytes (compareBytesDiffAt b1 off1 b2 off2
-      (t.getReg 3).toNat).toUInt32).size = 4 := rfl
-  rw [h4c, blitGuestSliceFrom_some c.vm s.mem _ _ _ 4 (by decide) d od hlwA hwA] at hw
-  injection hw with hw; subst hw
-  refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
-  have hbD4 : od + 4 ≤ (d.region t.mem).data.size := hbD
-  have hmkD : (T.dst d).size = (d.region t.mem).data.size := hD.mkSize
-  refine hD.blit od 0 4 _ _ _ (Nat.le_refl 4) (Nat.le_refl 4) hbD4 (fillBytes_size _ _ _ _)
-    (fun k hk hmk => ?_) (fun i _ hr' => ?_)
-  · rw [fill_get!, ite_of_pos ⟨by omega, by omega, by rw [hmkD]; omega⟩] at hmk
-    exact absurd hmk (by decide)
-  · rw [fill_get!, ite_of_not (fun hh => hr' ⟨hh.1, hh.2.1⟩)]
-
-/-- The abstract successor of a memory call that returns: `builtinModel` of the slot
-    specializer, and for `sol_memcmp_` over marked bytes the template's result, marked. -/
-def memModel (c : SyscallCfg) : SysModel := fun h t T =>
-  if h = SYS_SOL_MEMCMP then
-    match modelCmp c t T with
-    | some r => some r
-    | none => modelCmpMarked c t T
-  else if isMemHash h = true then builtinModel c h t T
-  else none
+/-- The abstract successor of a memory call that returns: the slot specializer's model. -/
+def memModel (c : SyscallCfg) : SysModel where
+  step h t T := if isMemHash h = true then Ir.SlotSpec.memModel c h t T else none
 
 theorem memModel_sound (c : SyscallCfg) :
     (memModel c).Sound (solanaBuiltinSyscallHandler c) := by
+  refine ⟨?_, fun _ _ _ hh => by cases hh⟩
   intro h s t T t' T' hrel hm s' hs
-  unfold memModel at hm
+  simp only [memModel] at hm
   split at hm
-  · rename_i hh
-    subst hh
-    split at hm
-    · rename_i r heq
-      injection hm with hm
-      subst hm
-      exact modelCmp_sound c s t T _ _ hrel heq s' hs
-    · exact modelCmpMarked_sound c s t T t' T' hrel hm s' hs
-  · split at hm
-    · exact builtinModel_sound c h s t T t' T' hrel hm s' hs
-    · cases hm
+  · exact (Ir.SlotSpec.memModel_sound c).step h s t T t' T' hrel hm s' hs
+  · cases hm
 
 /-! ## Input bytes a call writes -/
 

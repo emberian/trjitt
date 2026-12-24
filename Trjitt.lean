@@ -13,6 +13,7 @@ import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.SbpfLeaders
 import Trjitt.SvmSyscalls
+import Trjitt.Sha256Congr
 import Trjitt.SolanaMemorySyscalls
 import Trjitt.SimdBatch
 import Trjitt.SimdContracts
@@ -590,10 +591,12 @@ import Trjitt.Ir.SlotSpecMem
 import Trjitt.Ir.SlotSpecPrefix
 import Trjitt.Ir.SlotSpecCert
 import Trjitt.Ir.SlotSpecSys
+import Trjitt.Ir.SlotSpecHost
 import Trjitt.Ir.SlotSpecFacts
 import Trjitt.Ir.SlotSpecResume
 import Trjitt.Ir.SlotSpecialize
 import Trjitt.SlotSpecBench
+import Trjitt.SlotSpecEnvelope
 import Trjitt.Gpu.Rdna2.Encode
 import Trjitt.Gpu.Rdna2.Limbs
 import Trjitt.Gpu.Rdna2.Normalize

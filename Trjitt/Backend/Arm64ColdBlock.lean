@@ -141,7 +141,7 @@ theorem ooc_chained {isl : UInt32} {t : ColdSt} {x : UInt32 × ColdOocBlockDesc}
 theorem chain_block (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : 1 < plan.blocks[i]!.blockMaxCu.toNat)
     (h2 : isPureSingleSlotBlock ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = false)
     (h : ¬ (X64ColdMacro.replays ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = true ∧ coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true)) :
-    BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
+    BrokeTo (Seen (Failed env sp ra)) ir plan H base sp ra fb i := by
   intro st m Gu A hcu
   have F := X.cov.fits
   have R := X.cov.reloc
@@ -199,7 +199,7 @@ theorem chain_block (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
     · exact h0
 
 /-- **Every underfunded block of a covered program.** -/
-theorem failed_block (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
+theorem failed_block (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) : BrokeTo (Seen (Failed env sp ra)) ir plan H base sp ra fb i := by
   have wf := X.cov.wf
   have hbd := X.cov.bounds hi
   by_cases h1 : plan.blocks[i]!.blockMaxCu.toNat = 1

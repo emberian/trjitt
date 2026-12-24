@@ -25,6 +25,8 @@ structure HostReads (a : X64Abi) (m : GuestMem) (t : State) : Prop where
   bytes   : ∀ rid i, i < (getRegion m rid).data.size →
               t.proc.mm.mem.readByte (Addr.add ((oracleEnv a).field64 t.proc.mm.mem (flatPtrOff rid)) i) = ((getRegion m rid).data.get! i).toBitVec
   count   : (oracleEnv a).field64 t.proc.mm.mem 0x110 = BitVec.ofNat 64 m.extRegions.size
+  /-- No length wraps, so what is read has one meaning. -/
+  fit     : (∀ rid, (getRegion m rid).data.size < 2 ^ 64) ∧ m.extRegions.size < 2 ^ 64 ∧ ∀ i, i < m.extRegions.size → (m.extRegions[i]!).data.size < 2 ^ 64
   /-- Account `i`, by entry `i` of the table: guest address, length, host pointer. -/
   account : ∀ i, i < m.extRegions.size → ∃ e : ExtEntry, e.At t.proc.mm.mem (Addr.add ((oracleEnv a).field64 t.proc.mm.mem 0x108) (32 * i)) ∧
               e.vmAddr = (m.extRegions[i]!).vaddr.toBitVec ∧ e.len = BitVec.ofNat 64 (m.extRegions[i]!).data.size ∧
@@ -62,8 +64,16 @@ theorem hostReads_of_mapped {ver : Version} {feat : Features} {a : X64Abi} {L : 
   have tab : ∀ i, i < m.extRegions.size → ∀ j, j < 32 →
       t.proc.mm.mem.readByte (L.extPtr.add (32 * i + j)) = s.proc.mm.mem.readByte (L.extPtr.add (32 * i + j)) := fun i hi j hj =>
     own ⟨L.extPtr, 32 * m.extRegions.size⟩ .table (32 * i + j) (show 32 * i + j < 32 * m.extRegions.size by omega)
-  constructor
-  · exact fun rid => (flat rid).2
+  have fit : (∀ rid, (getRegion m rid).data.size < 2 ^ 64) ∧ m.extRegions.size < 2 ^ 64 ∧ ∀ i, i < m.extRegions.size → (m.extRegions[i]!).data.size < 2 ^ 64 := by
+    refine ⟨fun rid => ?_, ?_, fun i hi => by rw [← (h.ext_rel i hi).len_eq (hf i hi)]; exact (L.ext i).len.isLt⟩
+    · by_cases hr : rid = .rodata
+      · subst hr; exact Nat.lt_of_le_of_lt h.rodata_size (by decide)
+      · exact Nat.lt_of_le_of_lt (h.flat_size rid hr) (by decide)
+    · have hc := h.owned_canon _ .table
+      unfold HostSpan.canonicalLa48 la48UserLimit at hc
+      dsimp only at hc
+      omega
+  refine ⟨fun rid => (flat rid).2, ?_, ?_, fit, ?_⟩
   · intro rid i hi
     rw [(flat rid).1]
     exact (own ⟨L.flatPtr rid, (getRegion m rid).data.size⟩ (.flat rid) i hi).trans (h.flat_sync rid i hi)

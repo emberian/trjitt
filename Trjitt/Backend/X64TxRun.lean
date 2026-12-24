@@ -66,7 +66,7 @@ def TxRunsMemAt (arch : X64Arch) (P : TxPlacement) (ver : Version) (img : ByteAr
     (vm : VmState) (code : ExitCode) (vmF : VmState) (pos : Nat) : Prop :=
   (∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧
     StepN (arch.oracleMachine (memoryHost ver arch.profile (oracleEnv P.toX64Abi) hsys)) k ((txEntry P img cow vm, pos), .of vm) m' ∧
-    ObservedMem P.toX64Abi code vmF m'.1.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
+    Observed P.toX64Abi code vmF m'.1.1 ∧ (code = .ok → X64ProgramMem.HostReads P.toX64Abi vmF.mem m'.1.1)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
 
 /-- `TxRunsMemAt` for the image of a plan, in the placement that serves every transaction. -/
 def TxRunsMem (arch : X64Arch) (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool)
@@ -83,8 +83,8 @@ theorem checked_tx_run_mem_at {ir : PackedIrProg} {plan : MachPlan} {fast : Bool
   have hA := txEntry_call (prof := arch.profile) S.mem hP hsize
   have X : Setting arch P.toX64Abi ir plan fast (memoryHost ir.version arch.profile (oracleEnv P.toX64Abi) hsys) :=
     ⟨hC.1, memoryHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits, fun h => absurd (hP.asks.symm.trans h) (by decide)⟩
-  exact program_run_mem X (brokes X hC.2) (ridesAll X (brokes X hC.2)) fuel (m := ((_, pos), .of vm)) S.entry
-    (fun h => S.stack (hC.1.fixed h).fixed) rfl hA hrun
+  exact Or.imp_left (fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩) (program_run_mem X (brokes X hC.2) (ridesAll X (brokes X hC.2)) fuel (m := ((_, pos), .of vm)) S.entry
+    (fun h => S.stack (hC.1.fixed h).fixed) rfl hA hrun)
 
 theorem checked_tx_run_mem {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     (hC : X64ProgramSim.Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i)

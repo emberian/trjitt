@@ -440,14 +440,14 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     (hA : AtMid arch a ir plan vmE st s) :
     arch.OReachSide H s (.of st.vm) (fun t g => match stepPackedIr ir sys st with
       | .cont st' => g = .of st'.vm ∧ TextStep ir plan st st' ∧ Followed arch a ir plan sys vmE st st' t
-      | .halt code vm => HaltRel a code vm t ∧ (code = .ok → X64ProgramMem.HostReads a vm.mem t)
+      | .halt code vm => HaltRel a code vm t ∧ (code = .ok → X64ProgramMem.HostReads a vm.mem t ∧ g = .of vm)
       | _ => False) := by
   have hin : Interior ir st := hA.1
   -- the steps `mid_step` covers
   have easy : Plain ir st.vm.pc → (∀ vm, stepPackedIr ir sys st ≠ .halt .ok vm) → (∀ st', stepPackedIr ir sys st = .cont st' → TextStep ir plan st st' ∧ HostSide.of st'.vm = .of st.vm) →
       arch.OReachSide H s (.of st.vm) (fun t g => match stepPackedIr ir sys st with
         | .cont st' => g = .of st'.vm ∧ TextStep ir plan st st' ∧ Followed arch a ir plan sys vmE st st' t
-        | .halt code vm => HaltRel a code vm t ∧ (code = .ok → X64ProgramMem.HostReads a vm.mem t)
+        | .halt code vm => HaltRel a code vm t ∧ (code = .ok → X64ProgramMem.HostReads a vm.mem t ∧ g = .of vm)
         | _ => False) := fun hp hno hk => by
     refine (X64ColdSim.mid_step X hp hc hA (.of st.vm)).mono fun t g ⟨hd, hg⟩ => ?_
     revert hd hk hno
@@ -518,7 +518,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     · have e1 : stepOpView ir sys (IrOpView.ofInsn .exit) st true = .halt .ok { st.vm with cu := st.vm.cu - 1 } := by
         simp only [IrOpView.ofInsn, stepOpView, h0, gt_iff_lt, Nat.lt_irrefl, ↓reduceIte]
       rw [e1]
-      exact X64Arch.OReachSide.refl ⟨ht.1, fun _ => ht.2⟩
+      exact X64Arch.OReachSide.refl ⟨ht.1, fun _ => ⟨ht.2, rfl⟩⟩
     · have e1 : stepOpView ir sys (IrOpView.ofInsn .exit) st true = .cont (PackedIrState.clearWins (returnedVm st st.vm.frames.back!)
           (!ir.isLeader st.vm.frames.back!.returnPc)) := by
         simp only [IrOpView.ofInsn, stepOpView, h0, ↓reduceIte, Bool.true_and]; rfl

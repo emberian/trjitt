@@ -128,7 +128,7 @@ theorem guards_kept (d : UInt32) : ∀ (l : List WindowGuardPlan) (t : SlotSt), 
 
 /-- **What the host does in front of a slice with checks.** -/
 theorem headed (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t : HotSt} {k : Nat} {st : PackedIrState} {m : ArmState × HostSide} (G : Guest ir sys st m.2)
-    (A : AtSlice ir plan env base sp ra fb isl i t k st m.1) (hc : checks ir plan i k ≠ []) : Headed (Failed env sp ra) ir plan H base sp ra fb isl i t k st m := by
+    (A : AtSlice ir plan env base sp ra fb isl i t k st m.1) (hc : checks ir plan i k ≠ []) : Headed (Seen (Failed env sp ra)) ir plan H base sp ra fb isl i t k st m := by
   have F := X.cov.fits
   have S := X.cov.shape A.lt A.idx
   have fit := X.cov.slices i A.lt k A.idx
@@ -219,7 +219,7 @@ theorem headed (X : Setting ir plan H base fb) {isl : Arm64Island} {i : Nat} {t 
     rw [e, Arm64Driver.small_id h2]
   -- the replay, from its stub
   have replay : ∀ {n : Nat} {s : ArmState}, StepN (oracleMachine H) n m (s, m.2) → Live ir plan env base sp ra fb st (left ir plan i (startAt ir plan i k)) (wordOf (fin ir plan).2 ((sliceIn ir plan isl.islandId i t k).offs.push 0).size.toUInt32) s →
-      Headed (Failed env sp ra) ir plan H base sp ra fb isl i t k st m := fun {n s} r0 L0 => by
+      Headed (Seen (Failed env sp ra)) ir plan H base sp ra fb isl i t k st m := fun {n s} r0 L0 => by
     have hd := (B.deopts _ (sd { targetId := ((sliceIn ir plan isl.islandId i t k).offs.push 0).size.toUInt32, slice := sliceAt ir plan i k, resumeTarget := (sliceIn ir plan isl.islandId i t k).offs.size.toUInt32, blockMaxCu := plan.blocks[i]!.blockMaxCu.toNat } (by
       unfold sliceOut; rw [show (sliceSlots ir plan isl.islandId i k (sliceIn ir plan isl.islandId i t k)).deopts = _ from qd, e0, (guards_kept _ _ _).2.2]
       exact Array.mem_toList_iff.mpr Array.mem_push_self))).1

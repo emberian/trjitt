@@ -3,7 +3,7 @@ import Trjitt.Backend.X64ColdPhases
 /-!
 # `DriverFits` for programs with cold runs
 
-`fits_of_cold`: a program without indirect calls, syscalls and window stubs fits, given the evaluated size of its hot code and
+`fits_of_cold`: a program without indirect calls and window stubs fits, given the evaluated size of its hot code and
 deopt slices and one check per out-of-compute descriptor (`descOk`). The kernel evaluates neither the pool nor the stepper: what
 descriptors, pool, stepper and helpers add is bounded in `X64ColdPhases`.
 -/
@@ -24,13 +24,54 @@ open Trjitt.Backend.X64ColdCompiled (bytes_size)
 set_option maxHeartbeats 2000000
 set_option maxRecDepth 8192
 
+/-! ## The entry of the runtime's callback -/
+
+local instance costs_pinFrame {b₀ b : CodeBuf} {n : Nat} (r : X64Reg) (k : Nat) [h : Costs b₀ b n] : Costs b₀ (emitX64PinFrame b r k) (n + 64) := by
+  unfold emitX64PinFrame; exact Costs.mono inferInstance (by omega)
+
+attribute [local instance] sameSize_patchI32
+
+local instance costs_withPush {b₀ b : CodeBuf} {n k : Nat} (f : ByteArray → ByteArray) [h : Costs b₀ b n] [hp : ByteCost b.bytes (f b.bytes) k] : Costs b₀ (b.withBytes f) (n + k) :=
+  ⟨by have := h.le; have := hp.le; show (f b.bytes).size ≤ _; omega⟩
+
+/-- The code in front of a syscall. -/
+theorem costs_syscallTramp (b : CodeBuf) (T : FixedTargets) : Costs b (emitX64SyscallTramp b T) 2048 := by
+  unfold emitX64SyscallTramp; dsimp only; exact Costs.mono inferInstance (by decide)
+
+theorem aimed_len (l s : UInt32) : ∀ is : List X64CallKit.Item, X64CallKit.itemsLen (is.map (X64MemRoutine.aimItem l s)) = X64CallKit.itemsLen is := by
+  intro is
+  induction is with
+  | nil => rfl
+  | cons i is ih =>
+    have e : (X64MemRoutine.aimItem l s i).len = i.len := by cases i <;> rfl
+    unfold X64CallKit.itemsLen at ih ⊢
+    rw [List.map_cons, List.map_cons, List.map_cons, List.sum_cons, List.sum_cons, e, ih]
+
+/-- The memory routine in front of it. -/
+theorem costs_syscallFront (cfg : AgaveConfig) (b : CodeBuf) (T : FixedTargets) : Costs b (emitSyscallFront cfg b T) 4096 := by
+  unfold emitSyscallFront
+  split
+  · exact ⟨Nat.le_add_right _ _⟩
+  · have h := (X64MemRoutine.front_emits b T.winExtLoad T.winExtStore).size
+    have h1 : X64CallKit.itemsLen (X64MemRoutine.frontItems T.winExtLoad T.winExtStore) ≤ 4096 := by
+      rw [← X64MemRoutine.frontCode_aim, aimed_len]; decide +kernel
+    exact ⟨by omega⟩
+
+theorem grown_syscall (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Grown 6144 st (syscallPhase ir inp st) := by
+  unfold syscallPhase
+  split
+  · refine (grown_label st _ (fun b => emitX64SyscallTramp (emitSyscallFront inp.info.cfg b (drvTargets ir inp)) (drvTargets ir inp)) ⟨?_⟩).1
+    have h1 := (costs_syscallFront inp.info.cfg st.cb (drvTargets ir inp)).le
+    have h2 := (costs_syscallTramp (emitSyscallFront inp.info.cfg st.cb (drvTargets ir inp)) (drvTargets ir inp)).le
+    omega
+  · exact (Grown.refl _).mono (by decide)
+
 /-! ## The program -/
 
 /-- **What has to be evaluated for a program with cold runs**: the state behind its hot code and deopt slices, and one check per
     descriptor. -/
 structure ColdFront (ir : PackedIrProg) (plan : MachPlan) : Prop where
-  noCallReg  : plan.hasCallReg = false
-  noSyscalls : plan.hasSyscalls = false
+  noCallReg : plan.hasCallReg = false
   code   : (sDeopt ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20
   shared : (sDeopt ir (drvInp plan)).sharedStubs.size ≤ 2 ^ 8
   exits  : (sDeopt ir (drvInp plan)).exitStubs.size ≤ 2 ^ 16
@@ -117,11 +158,9 @@ theorem size_of_cold : (compileX64CodeBuf ir plan).1.bytes.size < 2 ^ 27 := by
   have f1 : Grown 20480 (sRefresh ir (drvInp plan)) (sLoad ir (drvInp plan)) := by unfold sLoad; exact grown_load ..
   have g1 : Grown 20480 (sLoad ir (drvInp plan)) (sStore ir (drvInp plan)) := by unfold sStore; exact grown_store ..
   have k1 := ((((((F0.trans a1).trans b1).trans c1).trans d1).trans e1).trans f1).trans g1
-  have h1 : sSyscall ir (drvInp plan) = sStore ir (drvInp plan) := by
-    unfold sSyscall syscallPhase; rw [show (drvInp plan).info.hasSyscalls = false from F.noSyscalls]; rfl
+  have h1 : Grown 6144 (sStore ir (drvInp plan)) (sSyscall ir (drvInp plan)) := by unfold sSyscall; exact grown_syscall ..
   have h2 : Grown 24576 (sSyscall ir (drvInp plan)) (sExtLoad ir (drvInp plan)) := by unfold sExtLoad; exact grown_extLoad ..
   have h3 : Grown 24576 (sExtLoad ir (drvInp plan)) (sExtStore ir (drvInp plan)) := by unfold sExtStore; exact grown_extStore ..
-  rw [h1] at h2
   have r1 : Grown 1024 (sExtStore ir (drvInp plan)) (sRunEntry ir (drvInp plan)) := by unfold sRunEntry; exact grown_runEntry ..
   have r2 : sMidEntry ir (drvInp plan) = sRunEntry ir (drvInp plan) := by
     unfold sMidEntry midEntryPhase; rw [show (drvInp plan).info.hasCallReg = false from F.noCallReg]; rfl
@@ -142,7 +181,7 @@ theorem size_of_cold : (compileX64CodeBuf ir plan).1.bytes.size < 2 ^ 27 := by
     rw [hp]
   have t3 : sEnd ir (drvInp plan) = (sPool ir (drvInp plan)).markTargetHere (drvTargets ir (drvInp plan)).pcTable := by
     unfold sEnd pcTablePhase; dsimp only; rw [show (drvInp plan).info.hasCallReg = false from F.noCallReg]; rfl
-  have k2 := ((k1.trans h2).trans h3).trans r1
+  have k2 := (((k1.trans h1).trans h2).trans h3).trans r1
   have hd := k2.descs
   have hb := k2.cb
   have hc := F.code
@@ -159,7 +198,7 @@ theorem fits_of_cold : DriverFits ir plan := .of_bytes (Nat.lt_trans (size_of_co
 end
 
 /-- **The same from the state behind the hot code**: the queued replays are checked one by one. -/
-theorem front_of_hot {ir : PackedIrProg} {plan : MachPlan} (noCallReg : plan.hasCallReg = false) (noSyscalls : plan.hasSyscalls = false)
+theorem front_of_hot {ir : PackedIrProg} {plan : MachPlan} (noCallReg : plan.hasCallReg = false)
     (code : (sHot ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 19) (shared : (sHot ir (drvInp plan)).sharedStubs.size ≤ 2 ^ 8)
     (stubs : (sHot ir (drvInp plan)).exitStubs.size ≤ 2 ^ 16 ∧ (sHot ir (drvInp plan)).faultStubs.size ≤ 2 ^ 16 ∧
       (sHot ir (drvInp plan)).faultDescs.size ≤ 2 ^ 16)
@@ -174,9 +213,10 @@ theorem front_of_hot {ir : PackedIrProg} {plan : MachPlan} (noCallReg : plan.has
       sDeopt ir (drvInp plan) := by unfold sDeopt deoptPhase; rw [Array.foldl_toList]
   rw [e] at g1 g2 g3
   have hc := g1.cb
-  exact ⟨noCallReg, noSyscalls, by omega, by rw [g1.shared]; exact shared, by rw [g1.exits]; exact stubs.1, by rw [g1.faults]; exact stubs.2.1,
+  exact ⟨noCallReg, by omega, by rw [g1.shared]; exact shared, by rw [g1.exits]; exact stubs.1, by rw [g1.faults]; exact stubs.2.1,
     by rw [g1.descs]; exact stubs.2.2, by omega, by omega, takes, span, descs, slots⟩
 
+#trjitt_verify_axioms costs_syscallTramp
 #trjitt_verify_axioms front_of_hot
 #trjitt_verify_axioms size_of_cold
 #trjitt_verify_axioms fits_of_cold

@@ -31,8 +31,10 @@ structure SafeImage (ir : PackedIrProg) (art : CompiledArtifact) : Type where
     atCleanReturn s.abi m.1.1 ∧ (code ≠ .syscallAbort → readExitCode s.abi m.1.1 = code.toUInt32) ∧
     (code = .syscallAbort → readExitCode s.abi m.1.1 ≠ 0) ∧ readRemCu s.abi m.1.1 = vm.cu ∧
     readHaltPc s.abi m.1.1 = vm.pc.toUInt64 ∧ (code = .ok → readRetR0 s.abi m.1.1 = vm.getReg 0)
+  final : ∀ (s : Site) {sys : SyscallHandler} (host : Host s art ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
+    {vm : VmState} {m : HostedState}, (sim s host hsys).haltRel .ok vm m → X64ProgramMem.HostReads s.abi vm.mem m.1.1 ∧ m.2 = .of vm
 
 def SafeImage.ofAdequate {ir : PackedIrProg} {plan : MachPlan} (A : AdequateFor ir plan) : SafeImage ir (compileX64 ir plan) :=
-  ⟨A.sim, A.units, A.nonvacuous, A.accepts, A.loads, A.observes⟩
+  ⟨A.sim, A.units, A.nonvacuous, A.accepts, A.loads, A.observes, A.final⟩
 
 end Trjitt.Backend.X64Safe

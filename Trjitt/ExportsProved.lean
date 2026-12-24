@@ -8,7 +8,8 @@ import Trjitt.Backend.Arm64TargetCompile
 
 `registries_export` is about `trjitt_cabi_compile_code_with_registries_preset_workers`, which `trjitt_host_compile_with_registries` calls: the bytes it returns are an
 image of `compileFor`. `image_x64` and `image_arm64`: a run of such an image ends with what the bytecode interpreter computes, for every text, both pipelines and
-every version. There is no coverage check among the premises, and the number of threads does not matter.
+every version. There is no coverage check among the premises, and the number of threads does not matter. `image_x64_ends` and `image_arm64_ends` add what a
+program that ends with `ok` leaves behind: the memory the caller finds, accounts included, and the return data on the host's side.
 -/
 
 set_option autoImplicit false
@@ -18,6 +19,7 @@ namespace Trjitt.ExportsProved
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.CAbiExports
 open Trjitt.Backend.TargetCfgSim
 open Trjitt.EndToEnd (mkAgaveConfig_targetWf)
+open Trjitt.Backend.X64HostOracle (HostSide)
 
 /-- The guest result `vm` with exit code `code`, as the caller reads it from the context after a return. -/
 structure Reads (e : UInt32) (c : Int64) (h r : UInt64) (code : ExitCode) (vm : VmState) : Prop where
@@ -82,6 +84,13 @@ theorem Text.runs {sys : SyscallHandler} (hsys : TargetSyscallWf sys) {fuel : Na
   | cont _ => exact fun h => h.elim
   | halt c v => rintro ⟨rfl, hs⟩; exact ⟨v, rfl, hs⟩
 
+/-- It leaves the same return data. -/
+theorem Text.returns {sys : SyscallHandler} (hsys : TargetSyscallWf sys) (hq : SyscallsMetered sys) {fuel : Nat} {vm vmF v : VmState} (h : T.Starts vm)
+    (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt .ok vmF) (hv : packedSemantics.runFuel (T.ir o) sys fuel vm = .halt .ok v) : HostSide.of v = .of vmF := by
+  have e : packedSemantics.runFuel (liftVerifiedProgramWithRaw T.prog T.text) sys fuel vm = .halt .ok vmF :=
+    (verifyProgramWithConfig_liftWithRaw_eq_sbpf _ _ _ _ _ T.ok (by have := T.small; omega) sys fuel vm).trans hrun
+  exact HostSide.of_eq (ReturnData.same_side (fun s hs => o.pass.sound (liftVerifiedProgramWithRaw T.prog T.text) s hs fuel vm ⟨h.regs, h.pc, h.frames⟩) hsys.pcWf hq hv e)
+
 end
 
 theorem compileFor_x64 (order : Array UInt32) : compileFor 2 order = X64Safe.compileIn order := rfl
@@ -91,15 +100,17 @@ theorem compileFor_arm64 (order : Array UInt32) : compileFor 1 order = Arm64Targ
 abbrev planFor (ir : PackedIrProg) : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 
 /-- **x86-64.** A host that meets the contract calls the image on any state the program may start in. After some number of steps it is back behind the call and
-    reads what the interpreter computes. The other case is a step bound that ran out before the units did. `order` is any layout hint. -/
-theorem image_x64 (T : Text) (o : OptPreset) {order : Array UInt32} (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < 2 ^ 31)
+    reads what the interpreter computes. The other case is a step bound that ran out before the units did. `order` is any layout hint.
+    After `ok` the program's final memory is in the caller's hands, accounts included, and the return data on the host's side. -/
+theorem image_x64_ends (T : Text) (o : OptPreset) {order : Array UInt32} (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < 2 ^ 31)
     {s : X64AdequacyBundle.Site} {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
     (host : X64AdequacyBundle.Host s (compileFor 2 order (T.ir o) (planFor (T.ir o))) T.ver T.cfg sys)
     {fuel : Nat} {vm vmF : VmState} {code : ExitCode} {m : X64AdequacyBundle.HostedState} (hvm : T.Starts vm) (hm : X64AdequacyBundle.Entered host vm m)
     (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt code vmF) :
     (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ X64Adequacy.atCleanReturn s.abi m'.1.1 ∧
       Reads (X64Adequacy.readExitCode s.abi m'.1.1) (X64Adequacy.readRemCu s.abi m'.1.1) (X64Adequacy.readHaltPc s.abi m'.1.1)
-        (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
+        (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF ∧
+      (code = .ok → SyscallsMetered sys → X64ProgramMem.HostReads s.abi vmF.mem m'.1.1 ∧ m'.2 = .of vmF)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
   have A : X64Safe.SafeImage (T.ir o) (compileFor 2 order (T.ir o) (planFor (T.ir o))) := by
     rw [compileFor_x64] at hcode ⊢
     exact X64Safe.safeImage order (T.wf o) (T.canon o) hcode
@@ -113,18 +124,33 @@ theorem image_x64 (T : Text) (o : OptPreset) {order : Array UInt32} (hcode : 3 *
   intro host hm
   rcases packedSegmentSim_whole_run (A.sim s host hsys) fuel vm m (A.accepts s host hsys (T.entry_state o hvm) hm) hv with ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
   · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := A.observes s host hsys hh
-    exact .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs⟩
+    refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs, fun e hq => ?_⟩
+    subst e
+    obtain ⟨f1, f2⟩ := A.final s host hsys hh
+    exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (T.returns o hsys hq hvm hrun hv)⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
 
-/-- **ARM64**, the same. -/
-theorem image_arm64 (T : Text) (o : OptPreset) {order : Array UInt32} {s : Arm64AdequacyBundle.Arm64Site}
+/-- **x86-64**, what the caller reads in the context alone. -/
+theorem image_x64 (T : Text) (o : OptPreset) {order : Array UInt32} (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < 2 ^ 31)
+    {s : X64AdequacyBundle.Site} {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
+    (host : X64AdequacyBundle.Host s (compileFor 2 order (T.ir o) (planFor (T.ir o))) T.ver T.cfg sys)
+    {fuel : Nat} {vm vmF : VmState} {code : ExitCode} {m : X64AdequacyBundle.HostedState} (hvm : T.Starts vm) (hm : X64AdequacyBundle.Entered host vm m)
+    (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt code vmF) :
+    (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ X64Adequacy.atCleanReturn s.abi m'.1.1 ∧
+      Reads (X64Adequacy.readExitCode s.abi m'.1.1) (X64Adequacy.readRemCu s.abi m'.1.1) (X64Adequacy.readHaltPc s.abi m'.1.1)
+        (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
+  (image_x64_ends T o hcode hsys host hvm hm hrun).imp_left fun ⟨k, m', h1, h2, h3, h4, _⟩ => ⟨k, m', h1, h2, h3, h4⟩
+
+/-- **ARM64**, the same. A syscall that halts with `ok` would leave the memory open; `MemorySyscalls` has none. -/
+theorem image_arm64_ends (T : Text) (o : OptPreset) {order : Array UInt32} {s : Arm64AdequacyBundle.Arm64Site}
     (hcode : Arm64AdequacyBundle.codeFits s (compileFor 1 order (T.ir o) (planFor (T.ir o)))) {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
     (host : Arm64AdequacyBundle.Arm64Host s (compileFor 1 order (T.ir o) (planFor (T.ir o))) T.ver T.cfg sys)
     {fuel : Nat} {vm vmF : VmState} {code : ExitCode} {m : Arm64AdequacyBundle.ArmHostedState} (hvm : T.Starts vm) (hm : Arm64AdequacyBundle.Entered host vm m)
     (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt code vmF) :
     (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ Arm64AdequacyBundle.atCleanReturn s m' ∧
       Reads (Arm64AdequacyBundle.readExitCode s m') (Arm64AdequacyBundle.readRemCu s m') (Arm64AdequacyBundle.readHaltPc s m')
-        (Arm64AdequacyBundle.readRetR0 s m') code vmF) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
+        (Arm64AdequacyBundle.readRetR0 s m') code vmF ∧
+      (code = .ok → SyscallsMetered sys → SyscallsNotOk sys → Arm64ProgramSim.HostReads host.env vmF.mem m'.1 ∧ m'.2 = .of vmF)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
   rw [compileFor_arm64] at hcode
   have A := Arm64TargetCompile.pipeline_adequate T.hcfg T.ok T.small (some o) order (T.canon o).laid hcode
   obtain ⟨v, hv, obs⟩ := T.runs o hsys hvm hrun
@@ -134,8 +160,22 @@ theorem image_arm64 (T : Text) (o : OptPreset) {order : Array UInt32} {s : Arm64
   intro host hm
   rcases packedSegmentSim_whole_run (A.sim s host hsys) fuel vm m (A.accepts s host hsys (T.entry_state o hvm) hm) hv with ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
   · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := A.observes s host hsys hh
-    exact .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs⟩
+    refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs, fun e hq hn => ?_⟩
+    subst e
+    obtain ⟨f1, f2⟩ := A.final s host hsys hn hq hh
+    exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (T.returns o hsys hq hvm hrun hv)⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
+
+/-- **ARM64**, what the caller reads in the context alone. -/
+theorem image_arm64 (T : Text) (o : OptPreset) {order : Array UInt32} {s : Arm64AdequacyBundle.Arm64Site}
+    (hcode : Arm64AdequacyBundle.codeFits s (compileFor 1 order (T.ir o) (planFor (T.ir o)))) {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
+    (host : Arm64AdequacyBundle.Arm64Host s (compileFor 1 order (T.ir o) (planFor (T.ir o))) T.ver T.cfg sys)
+    {fuel : Nat} {vm vmF : VmState} {code : ExitCode} {m : Arm64AdequacyBundle.ArmHostedState} (hvm : T.Starts vm) (hm : Arm64AdequacyBundle.Entered host vm m)
+    (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt code vmF) :
+    (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ Arm64AdequacyBundle.atCleanReturn s m' ∧
+      Reads (Arm64AdequacyBundle.readExitCode s m') (Arm64AdequacyBundle.readRemCu s m') (Arm64AdequacyBundle.readHaltPc s m')
+        (Arm64AdequacyBundle.readRetR0 s m') code vmF) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
+  (image_arm64_ends T o hcode hsys host hvm hm hrun).imp_left fun ⟨k, m', h1, h2, h3, h4, _⟩ => ⟨k, m', h1, h2, h3, h4⟩
 
 /-! ## The export -/
 
@@ -165,6 +205,8 @@ theorem registries_export (hdepth : 0 < maxCallDepth.toNat) (hdepth' : maxCallDe
 
 end
 
+#trjitt_verify_axioms image_x64_ends
+#trjitt_verify_axioms image_arm64_ends
 #trjitt_verify_axioms image_x64
 #trjitt_verify_axioms image_arm64
 #trjitt_verify_axioms registries_export

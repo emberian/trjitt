@@ -4,6 +4,7 @@ import Trjitt.Backend.Arm64AdequacyBundle
 import Trjitt.Backend.RunTransfer
 import Trjitt.Backend.Arm64PlannedCover
 import Trjitt.Backend.TextImage
+import Trjitt.Ir.ReturnData
 import Trjitt.Backend.X64LiftedText
 
 /-!
@@ -27,6 +28,10 @@ open Trjitt.Backend.RunTransfer
 set_option autoImplicit false
 
 /-! ## 1. Planned programs -/
+
+theorem _root_.Trjitt.Backend.X64HostOracle.HostSide.of_eq {v w : VmState} (h : v.returnData = w.returnData ∧ v.returnProgramId = w.returnProgramId) :
+    X64HostOracle.HostSide.of v = .of w := by
+  unfold X64HostOracle.HostSide.of; rw [h.1, h.2]
 
 /-- The plan in the order of any hint. -/
 theorem planIn_laid (order : Array UInt32) {ir : PackedIrProg} (wf : TargetIrWf ir) : LaidPlanWf packedSemantics ir (planIn order ir) :=
@@ -127,6 +132,15 @@ structure AdequateImage (art : CompiledArtifact) (ver : Version) (cfg : AgaveCon
   /-- What the C caller finds: the results in the context, and after `ok` the guest's memory. -/
   holds : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys)
     {code : ExitCode} {vm : VmState} {m : ArmHostedState}, (sim s host hsys).haltRel code vm m → ObservedAs sys host.env (s.fb + 192#64) s.ra code vm m.1
+  /-- After `ok` the host's own side has the guest's return data. -/
+  side : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys), SyscallsNotOk sys → SyscallsMetered sys →
+    ∀ {vm : VmState} {m : ArmHostedState}, (sim s host hsys).haltRel .ok vm m → m.2 = .of vm
+
+/-- After `ok` the guest's final memory is in the caller's hands, and its return data on the host's side. -/
+theorem AdequateImage.final {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} {ir : PackedIrProg} (A : AdequateImage art ver cfg ir)
+    (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys) (hn : SyscallsNotOk sys) (hq : SyscallsMetered sys)
+    {vm : VmState} {m : ArmHostedState} (h : (A.sim s host hsys).haltRel .ok vm m) : HostReads host.env vm.mem m.1 ∧ m.2 = .of vm :=
+  ⟨(A.holds s host hsys h).2 hn rfl, A.side s host hsys hn hq h⟩
 
 /-- The results as the context's fields give them. -/
 theorem AdequateImage.observes {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} {ir : PackedIrProg} (A : AdequateImage art ver cfg ir)
@@ -136,7 +150,7 @@ theorem AdequateImage.observes {art : CompiledArtifact} {ver : Version} {cfg : A
     readHaltPc s m = vm.pc.toUInt64 ∧ (code = .ok → readRetR0 s m = vm.getReg 0) := observed_reads host.ctx (A.holds s host hsys h).1
 
 def ofFor {ir : PackedIrProg} {plan : MachPlan} (A : AdequateFor ir plan) : AdequateImage (compileArm64 ir plan) ir.version ir.cfg ir :=
-  ⟨fun s => A.sim s, fun s => A.units s, fun s => A.accepts s, fun s => A.loads s, fun s => A.holds s⟩
+  ⟨fun s => A.sim s, fun s => A.units s, fun s => A.accepts s, fun s => A.loads s, fun s => A.holds s, fun s _ host hsys hn _ => A.side s host hsys hn⟩
 
 /-- **The image of the program `ir` was made from is an image of `ir`.** -/
 def ofSource {ir b : PackedIrProg} (R : Source ir b) {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} (A : AdequateImage art ver cfg b) :
@@ -147,9 +161,11 @@ def ofSource {ir b : PackedIrProg} (R : Source ir b) {art : CompiledArtifact} {v
     have he : EntryState b vm := he.transport R.entry.symm
     ⟨vm, 0, he, A.accepts s host hsys he e, fun K => by rw [Nat.zero_add]⟩
   loads := fun s _ host hsys _ _ ⟨_, _, _, h, _⟩ => A.loads s host hsys h
-  holds := fun s _ host hsys _ _ _ ⟨_, h, o⟩ => by
+  holds := fun s _ host hsys _ _ _ ⟨_, h, o, _⟩ => by
     obtain ⟨-, o1, o2, -, o4, o3⟩ := o
     exact (A.holds s host hsys h).congr o1 o2 o4 o3
+  side := fun s _ host hsys hn hq _ _ ⟨_, h, _, fuel, vm0, he, r1, r2⟩ =>
+    (A.side s host hsys hn hq h).trans (X64HostOracle.HostSide.of_eq (ReturnData.same_side (fun sys hs => R.runs sys hs _ _ he) hsys.pcWf hq r1 r2)).symm
 
 /-- **What the compiler makes of a program is adequate**, if it compares no two keys at once and its branches reach, or if it comes from its text. -/
 def targetAdequate (order : Array UInt32) {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan)

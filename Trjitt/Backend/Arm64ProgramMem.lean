@@ -26,21 +26,24 @@ structure HostReads (env : HostEnv) (m : GuestMem) (t : ArmState) : Prop where
   bytes   : ∀ rid i, i < (getRegion m rid).data.size →
               t.mem (env.field64 t (flatPtrOff rid) + BitVec.ofNat 64 i) = ((getRegion m rid).data.get! i).toBitVec
   count   : env.field64 t 0x110 = BitVec.ofNat 64 m.extRegions.size
+  /-- No length wraps, so what is read has one meaning. -/
+  fit     : (∀ rid, (getRegion m rid).data.size < 2 ^ 64) ∧ m.extRegions.size < 2 ^ 64 ∧ ∀ i, i < m.extRegions.size → (m.extRegions[i]!).data.size < 2 ^ 64
   /-- Account `i`, by entry `i` of the table: guest address, length, host pointer. -/
   account : ∀ i, i < m.extRegions.size → ∃ e : ExtEntry, EntryAt e t (env.field64 t 0x108 + BitVec.ofNat 64 (32 * i)) ∧
               e.vmAddr = (m.extRegions[i]!).vaddr.toBitVec ∧ e.len = BitVec.ofNat 64 (m.extRegions[i]!).data.size ∧
               ∀ k, k < (m.extRegions[i]!).data.size → t.mem (e.hostPtr + BitVec.ofNat 64 k) = ((m.extRegions[i]!).data.get! k).toBitVec
 
-/-- What the C caller reads after a run: exit code, meter, halt pc, and after `ok` the result and the guest's memory. -/
-def ObservedMem (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (t : ArmState) : Prop :=
-  Observed env.ctx sp ra code vm t ∧ (code = .ok → HostReads env vm.mem t)
+/-- What the C caller reads after a run: exit code, meter, halt pc, and after `ok` the result, the guest's memory and, on the host's own
+    side, the return data. -/
+def ObservedMem (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (m : ArmState × HostSide) : Prop :=
+  Observed env.ctx sp ra code vm m.1 ∧ (code = .ok → HostReads env vm.mem m.1 ∧ m.2 = .of vm)
 
-/-- The same for any handler: the memory is the guest's if no system call ends the program with `ok`. -/
+/-- The context and the memory, for any handler: the memory is the guest's if no system call ends the program with `ok`. -/
 def ObservedAs (sys : SyscallHandler) (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (t : ArmState) : Prop :=
   Observed env.ctx sp ra code vm t ∧ (SyscallsNotOk sys → code = .ok → HostReads env vm.mem t)
 
 theorem ObservedAs.mem {sys : SyscallHandler} {env : HostEnv} {sp ra : BitVec 64} {code : ExitCode} {vm : VmState} {t : ArmState} (h : ObservedAs sys env sp ra code vm t)
-    (hsys : SyscallsNotOk sys) : ObservedMem env sp ra code vm t := ⟨h.1, h.2 hsys⟩
+    (hsys : SyscallsNotOk sys) : Observed env.ctx sp ra code vm t ∧ (code = .ok → HostReads env vm.mem t) := ⟨h.1, h.2 hsys⟩
 
 /-- What is observed of a guest state is observed of any with the same halt, meter, memory and result. -/
 theorem ObservedAs.congr {sys : SyscallHandler} {env : HostEnv} {sp ra : BitVec 64} {code : ExitCode} {vm vm' : VmState} {t : ArmState} (h : ObservedAs sys env sp ra code vm t)
@@ -91,8 +94,17 @@ theorem hostReads_of_mapped {ver : Version} {env : HostEnv} {L : HostLayout} {m 
     exact EndKept.byte (ctx := env.ctx) kept (by omega)
   have len : ∀ i, i < m.extRegions.size → (L.ext i).len = BitVec.ofNat 64 (m.extRegions[i]!).data.size := fun i hi => by
     rw [← (h.ext_rel i hi).len_eq (hf i hi), BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  have fit : (∀ rid, (getRegion m rid).data.size < 2 ^ 64) ∧ m.extRegions.size < 2 ^ 64 ∧ ∀ i, i < m.extRegions.size → (m.extRegions[i]!).data.size < 2 ^ 64 := by
+    refine ⟨fun rid => ?_, ?_, fun i hi => by rw [← (h.ext_rel i hi).len_eq (hf i hi)]; exact (L.ext i).len.isLt⟩
+    · by_cases hr : rid = .rodata
+      · subst hr; exact Nat.lt_of_le_of_lt h.rodata_size (by decide)
+      · exact Nat.lt_of_le_of_lt (h.flat_size rid hr) (by decide)
+    · have hc := h.owned_canon _ .table
+      unfold HostSpan.canonicalLa48 la48UserLimit at hc
+      dsimp only at hc
+      omega
   refine ⟨fun rid => (field _ (by cases rid <;> decide) (by cases rid <;> decide) (by cases rid <;> decide)).trans (h.flat_len rid), fun rid i hi => ?_,
-    (field _ (by decide) (by decide) (by decide)).trans h.ext_count, fun i hi => ⟨L.ext i, ?_, (h.ext_rel i hi).vaddr_eq, ?_, fun k hk => ?_⟩⟩
+    (field _ (by decide) (by decide) (by decide)).trans h.ext_count, fit, fun i hi => ⟨L.ext i, ?_, (h.ext_rel i hi).vaddr_eq, ?_, fun k hk => ?_⟩⟩
   · rw [field _ (by cases rid <;> decide) (by cases rid <;> decide) (by cases rid <;> decide), h.flat_ptr rid]
     exact (byte _ (.flat rid) i hi).trans (h.flat_sync rid i hi)
   · rw [field _ (by decide) (by decide) (by decide), h.ext_ptr]
@@ -119,13 +131,7 @@ theorem endsMem (hsys : SyscallsNotOk sys) : Ends (ObservedMem env sp ra) ir pla
   other := fun hs hz hx ho => ⟨ho, fun _ => by
     obtain ⟨h1, -, h2⟩ := stepPackedIr_ok hsys hz hs
     exact absurd (hx h2) (by omega)⟩
-  exit := fun hwf hm kept ho => ⟨ho, fun _ => hostReads_of_mapped hwf hm.mapped hm.fixed kept⟩
-
-theorem endsAs : Ends (ObservedAs sys env sp ra) ir plan env sys base sp ra fb where
-  observed := fun h => h.1
-  failed := fun hc ho => ⟨ho, fun _ e => absurd e hc⟩
-  other := fun hs hz hx ho => ⟨ho, fun hsys => ((endsMem (plan := plan) (base := base) (fb := fb) hsys).other hs hz hx ho).2⟩
-  exit := fun hwf hm kept ho => ⟨ho, fun hsys => ((endsMem (ir := ir) (plan := plan) (base := base) hsys).exit hwf hm kept ho).2⟩
+  exit := fun hwf hm kept ho => ⟨ho, fun _ => ⟨hostReads_of_mapped hwf hm.mapped hm.fixed kept, rfl⟩⟩
 
 /-- **Whole runs, with the final memory.** -/
 theorem covered_run_mem {H : HostCallContract ir.version env sys} (X : Setting ir plan H base fb) (hsys : SyscallsNotOk sys)
@@ -133,14 +139,13 @@ theorem covered_run_mem {H : HostCallContract ir.version env sys} (X : Setting i
     {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : 11 ≤ vm.regs.size) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
     (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
-    (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ ObservedMem env sp ra code vmF m'.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
+    (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ ObservedMem env sp ra code vmF m') ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
   covered_ends X (endsMem hsys) hcold fuel he hz hg hF hsp hat C hrun
 
 end
 
 #trjitt_verify_axioms hostReads_of_mapped
 #trjitt_verify_axioms endsMem
-#trjitt_verify_axioms endsAs
 #trjitt_verify_axioms covered_run_mem
 
 end Trjitt.Backend.Arm64ProgramSim

@@ -195,7 +195,7 @@ theorem Failed.alike {ctx : HostEnv} {code : ExitCode} {vm vm' : VmState} {t : A
 theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : 1 < plan.blocks[i]!.blockMaxCu.toNat)
     (h2 : isPureSingleSlotBlock ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = false)
     (hu : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → X64ColdMacro.ColdSlot ir pc)
-    (h0 : X64ColdMacro.replays ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = true) (ht : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
+    (h0 : X64ColdMacro.replays ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = true) (ht : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) : BrokeTo (Seen (Failed env sp ra)) ir plan H base sp ra fb i := by
   intro st m Gu A hcu
   have F := X.cov.fits
   have R := X.cov.reloc

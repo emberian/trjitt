@@ -51,7 +51,7 @@ export Trjitt.Backend.X64ProgramSim (Fated)
 
 section Sim
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64}
-  {O : ExitCode → VmState → ArmState → Prop}
+  {O : ExitCode → VmState → ArmState × HostSide → Prop}
 
 /-- The word block `i` starts at. -/
 abbrev blockWord (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Nat := wordOf (fin ir plan).2 i.toUInt32
@@ -75,6 +75,9 @@ structure Guest (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) 
   from' : ∃ vm0, EntryState ir vm0 ∧ (HasFrames ir → StackIn ir vm0) ∧ PackedReach ir sys { vm := vm0 } st ∧
     st.vm.mem.stack.data.size = vm0.mem.stack.data.size ∧ st.vm.mem.stack.writable = vm0.mem.stack.writable
 
+/-- What is seen in the machine state alone. -/
+abbrev Seen (O : ExitCode → VmState → ArmState → Prop) : ExitCode → VmState → ArmState × HostSide → Prop := fun code vm m => O code vm m.1
+
 /-- **Where a cold path hands on a guest that can still pay**: behind block `i`, or in front of its last slot. -/
 def Onward (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (i : Nat) (st : PackedIrState) (s : ArmState) : Prop :=
   (st.vm.pc = plan.blocks[i]!.endPc.toNat ∧ Live ir plan env base sp ra fb st 0 (wordOf (fin ir plan).2 (pcToBlk ir plan plan.blocks[i]!.endPc.toNat)) s) ∨
@@ -82,14 +85,14 @@ def Onward (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb 
 
 /-- **What an underfunded entry into block `i` does**: the guest halts somewhere in the block, out of compute
     or at a trap in front of that, and the host reports the same halt to the C caller. Or a cheap outcome of a macro leaves the guest enough to go on. -/
-def BrokeTo (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop :=
+def BrokeTo (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop :=
   ∀ (st : PackedIrState) (m : ArmState × HostSide), Guest ir sys st m.2 → AtBlock ir plan env base sp ra fb i st m.1 → st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat →
-    (∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t.1) ∨
+    (∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t) ∨
     ∃ c st1 k s1, GPath ir sys c st st1 ∧ Guest ir sys st1 m.2 ∧ StepN (oracleMachine H) k m (s1, m.2) ∧ Onward ir plan env base sp ra fb i st1 s1
 
-abbrev Broke (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop := BrokeTo (Observed env.ctx sp ra) ir plan H base sp ra fb i
+abbrev Broke (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop := BrokeTo (Seen (Observed env.ctx sp ra)) ir plan H base sp ra fb i
 
-theorem BrokeTo.mono {O' : ExitCode → VmState → ArmState → Prop} {H : HostCallContract ir.version env sys} {i : Nat} (h : BrokeTo O ir plan H base sp ra fb i)
+theorem BrokeTo.mono {O' : ExitCode → VmState → ArmState × HostSide → Prop} {H : HostCallContract ir.version env sys} {i : Nat} (h : BrokeTo O ir plan H base sp ra fb i)
     (hO : ∀ {code vm t}, O code vm t → O' code vm t) : BrokeTo O' ir plan H base sp ra fb i := fun st m G A hu => by
   rcases h st m G A hu with ⟨code, vm, h1, k, t, h2, h3, h4⟩ | h
   · exact .inl ⟨code, vm, h1, k, t, h2, h3, hO h4⟩
@@ -97,10 +100,10 @@ theorem BrokeTo.mono {O' : ExitCode → VmState → ArmState → Prop} {H : Host
 
 /-- **Where the host stands between two guest steps in the text**: in the stepper again, at a block's label, or on its way to the
     guest's halt. -/
-def Stands (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState)
+def Stands (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState)
     (m : ArmState × HostSide) : Prop :=
   W st m.1 ∨ (∃ i, AtBlock ir plan env base sp ra fb i st m.1) ∨
-    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t.1
+    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t
 
 /-- **In front of slice `k`** of block `i`, before its checks. -/
 structure AtSlice (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (k : Nat) (st : PackedIrState) (s : ArmState) : Prop where
@@ -114,17 +117,17 @@ structure AtSlice (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp
 
 /-- **What the host does with the checks of slice `k`**, without a step of the guest: it stands behind them with the windows held. Or it has replayed the slice and stands
     behind it, where the guest will arrive. Or the replay met the guest's halt and reports it. -/
-def Headed (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (k : Nat)
+def Headed (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (k : Nat)
     (st : PackedIrState) (m : ArmState × HostSide) : Prop :=
   ∃ n u, StepN (oracleMachine H) n m (u, m.2) ∧
     ((Live ir plan env base sp ra fb st (left ir plan i (startAt ir plan i k)) (word (sliceHead ir plan i k (sliceIn ir plan isl.islandId i t k))) u ∧ Held ir.version env (checks ir plan i k) st u) ∨
      (∃ c st1, GPath ir sys c st st1 ∧ Guest ir sys st1 m.2 ∧ st1.vm.pc = stopAt ir plan i k ∧ (left ir plan i (stopAt ir plan i k) : Int) ≤ st1.vm.cu.toInt ∧
         Live ir plan env base sp ra fb st1 (left ir plan i (stopAt ir plan i k)) (word (sliceIn ir plan isl.islandId i t (k + 1))) u) ∨
-     ∃ code vm, Fated ir sys code vm st ∧ ∃ n' v, 1 ≤ n' ∧ StepN (oracleMachine H) n' (u, m.2) v ∧ O code vm v.1)
+     ∃ code vm, Fated ir sys code vm st ∧ ∃ n' v, 1 ≤ n' ∧ StepN (oracleMachine H) n' (u, m.2) v ∧ O code vm v)
 
 /-- **What the cold stepper owes a program**: its underfunded blocks and, with `W` for the host in front of a word of the text, the way
     in from an indirect call, the way back into it from a callee, and one guest step. -/
-structure ColdTo (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) : Prop where
+structure ColdTo (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) : Prop where
   broke : ∀ i, i < plan.blocks.size → BrokeTo O ir plan H base sp ra fb i
   /-- The checks in front of a slice, with their miss stubs and the slice's replay. -/
   head  : ∀ {isl : Arm64Island} {i : Nat} {t : HotSt} {k : Nat} {st : PackedIrState} {m : ArmState × HostSide}, Guest ir sys st m.2 → AtSlice ir plan env base sp ra fb isl i t k st m.1 →
@@ -135,25 +138,25 @@ structure ColdTo (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIr
     (∃ (st' : PackedIrState) (k : Nat) (t : ArmState), stepPackedIr ir sys st = .cont st' ∧ StepN (oracleMachine H) k (s, .of st.vm) (t, .of st'.vm) ∧
       (st'.vm.mem.stack.data.size = st.vm.mem.stack.data.size ∧ st'.vm.mem.stack.writable = st.vm.mem.stack.writable) ∧ Stands O ir plan H base sp ra fb W st' (t, .of st'.vm)) ∨
     ∃ (code : ExitCode) (vm : VmState) (k : Nat) (m' : ArmState × HostSide), stepPackedIr ir sys st = .halt code vm ∧ 1 ≤ k ∧ StepN (oracleMachine H) k (s, .of st.vm) m' ∧
-      O code vm m'.1
+      O code vm m'
 
-abbrev Cold (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) : Prop := ColdTo (Observed env.ctx sp ra) ir plan H base sp ra fb W
+abbrev Cold (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) : Prop := ColdTo (Seen (Observed env.ctx sp ra)) ir plan H base sp ra fb W
 
 /-- **What the C caller is to see at the end** (`O`), from what it can read. `Observed` itself is an instance, and so is
     `Observed` with the guest's final memory (`Arm64ProgramMem`). An `ok` comes from an `exit` in the outermost
     activation, compiled or in the stepper, and there the host still holds the guest's memory. -/
-structure Ends (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) : Prop where
-  observed : ∀ {code vm t}, O code vm t → Observed env.ctx sp ra code vm t
-  failed   : ∀ {code vm t}, code ≠ .ok → Observed env.ctx sp ra code vm t → O code vm t
-  other    : ∀ {st vm t}, stepPackedIr ir sys st = .halt .ok vm → 11 ≤ st.vm.regs.size → (AtExit ir st → 0 < st.vm.frames.size) →
-               Observed env.ctx sp ra .ok vm t → O .ok vm t
+structure Ends (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) : Prop where
+  observed : ∀ {code vm m}, O code vm m → Observed env.ctx sp ra code vm m.1
+  failed   : ∀ {code vm m}, code ≠ .ok → Observed env.ctx sp ra code vm m.1 → O code vm m
+  other    : ∀ {st vm m}, stepPackedIr ir sys st = .halt .ok vm → 11 ≤ st.vm.regs.size → (AtExit ir st → 0 < st.vm.frames.size) →
+               Observed env.ctx sp ra .ok vm m.1 → O .ok vm m
   exit     : ∀ {st : PackedIrState} {L : X64HostOracle.HostLayout} {s t : ArmState}, EnvWf env → HostMem ir.version env L st.vm.mem fb.toNat s → Arm64FaultPath.EndKept env.ctx s.mem t →
-               Observed env.ctx sp ra .ok { st.vm with cu := st.vm.cu - 1 } t → O .ok { st.vm with cu := st.vm.cu - 1 } t
+               Observed env.ctx sp ra .ok { st.vm with cu := st.vm.cu - 1 } t → O .ok { st.vm with cu := st.vm.cu - 1 } (t, .of st.vm)
 
-theorem Ends.refl : Ends (Observed env.ctx sp ra) ir plan env sys base sp ra fb := ⟨id, fun _ h => h, fun _ _ _ h => h, fun _ _ _ h => h⟩
+theorem Ends.refl : Ends (Seen (Observed env.ctx sp ra)) ir plan env sys base sp ra fb := ⟨id, fun _ h => h, fun _ _ _ h => h, fun _ _ _ h => h⟩
 
-theorem Ends.halted (hO : Ends O ir plan env sys base sp ra fb) {st : PackedIrState} {code : ExitCode} {vm : VmState} {t : ArmState} (hs : stepPackedIr ir sys st = .halt code vm)
-    (hz : 11 ≤ st.vm.regs.size) (hx : code = .ok → AtExit ir st → 0 < st.vm.frames.size) (ho : Observed env.ctx sp ra code vm t) : O code vm t := by
+theorem Ends.halted (hO : Ends O ir plan env sys base sp ra fb) {st : PackedIrState} {code : ExitCode} {vm : VmState} {m : ArmState × HostSide} (hs : stepPackedIr ir sys st = .halt code vm)
+    (hz : 11 ≤ st.vm.regs.size) (hx : code = .ok → AtExit ir st → 0 < st.vm.frames.size) (ho : Observed env.ctx sp ra code vm m.1) : O code vm m := by
   by_cases e : code = .ok
   · subst e; exact hO.other hs hz (hx rfl) ho
   · exact hO.failed e ho
@@ -166,7 +169,7 @@ theorem past_not_ok {st : PackedIrState} {code : ExitCode} {vm : VmState} (h : i
   split at hs <;> cases hs
 
 /-- **The simulation relation.** -/
-inductive Rel (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) : PackedIrState → ArmState × HostSide → Prop
+inductive Rel (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) : PackedIrState → ArmState × HostSide → Prop
   /-- The C caller has just called the image. -/
   | start {st : PackedIrState} {m : ArmState × HostSide} (vm : VmState) (hst : st = { vm := vm }) (he : EntryState ir vm) (hz : 11 ≤ vm.regs.size) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
       (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) : Rel O ir plan H base sp ra fb W st m
@@ -182,13 +185,13 @@ inductive Rel (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrPro
   | text {st : PackedIrState} {m : ArmState × HostSide} (G : Guest ir sys st m.2) (h : W st m.1) : Rel O ir plan H base sp ra fb W st m
   /-- The guest cannot pay: the host waits for its halt. -/
   | broke {st : PackedIrState} {m : ArmState × HostSide} (code : ExitCode) (vm : VmState) (hd : Fated ir sys code vm st) (k : Nat) (t : ArmState × HostSide) (hk : 1 ≤ k)
-      (run : StepN (oracleMachine H) k m t) (ho : O code vm t.1) : Rel O ir plan H base sp ra fb W st m
+      (run : StepN (oracleMachine H) k m t) (ho : O code vm t) : Rel O ir plan H base sp ra fb W st m
 
 /-- One guest step matched by the host. -/
-def Moves (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState) (m : ArmState × HostSide) : Prop :=
+def Moves (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState) (m : ArmState × HostSide) : Prop :=
   (∃ (c : Nat) (st' : PackedIrState) (k : Nat) (m' : ArmState × HostSide), Took ir sys c st st' ∧ StepN (oracleMachine H) k m m' ∧ Rel O ir plan H base sp ra fb W st' m') ∨
   (∃ (code : ExitCode) (vm' : VmState) (k : Nat) (m' : ArmState × HostSide), HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧
-    O code vm' m'.1)
+    O code vm' m')
 
 variable {H : HostCallContract ir.version env sys} {W : PackedIrState → ArmState → Prop}
 
@@ -199,7 +202,7 @@ theorem Moves.trans {st : PackedIrState} {m m1 : ArmState × HostSide} {k : Nat}
   · exact .inr ⟨code, vm', _, m', h2, by omega, h.trans h4, h5⟩
 
 theorem broke_moves {st : PackedIrState} {m t : ArmState × HostSide} {code : ExitCode} {vm : VmState} {k : Nat} (hd : Fated ir sys code vm st) (hk : 1 ≤ k)
-    (run : StepN (oracleMachine H) k m t) (ho : O code vm t.1) : Moves O ir plan H base sp ra fb W st m := by
+    (run : StepN (oracleMachine H) k m t) (ho : O code vm t) : Moves O ir plan H base sp ra fb W st m := by
   cases hd with
   | now h => exact .inr ⟨_, _, k, t, h, hk, run, ho⟩
   | later h h' => exact .inl ⟨_, _, 0, m, h, .zero _, .broke code vm h' k t hk run ho⟩
@@ -405,10 +408,10 @@ theorem Rel.behind {st st' : PackedIrState} {m : ArmState × HostSide} {n : Nat}
   | step t _ ih => exact .ahead _ _ t (ih h)
 
 /-- The host stands where the guest's next step can be matched: in front of a slot, ahead of the guest, or on its way to the guest's halt. -/
-def Ready (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState) (m : ArmState × HostSide) : Prop :=
+def Ready (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (W : PackedIrState → ArmState → Prop) (st : PackedIrState) (m : ArmState × HostSide) : Prop :=
   (∃ isl i t si u, Guest ir sys st m.2 ∧ Front ir plan env base sp ra fb isl i t si u st m.1) ∨
   (∃ c st', Took ir sys c st st' ∧ Rel O ir plan H base sp ra fb W st' m) ∨
-  ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t.1
+  ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t
 
 theorem Ready.rel {st : PackedIrState} {m : ArmState × HostSide} (h : Ready O ir plan H base sp ra fb W st m) : Rel O ir plan H base sp ra fb W st m := by
   rcases h with ⟨isl, i, t, si, u, G, h⟩ | ⟨c, st', h, h'⟩ | ⟨code, vm, hd, k, t, hk, run, ho⟩
@@ -584,7 +587,7 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   · obtain ⟨hs, k, t', run, ho, kept⟩ := A.exit_ends X m.2 hex.1 hex.2
     obtain ⟨_, _, I, _⟩ := A.live.inv
     obtain ⟨_, -, hm⟩ := I.mapped
-    exact .inr ⟨_, _, _, _, .now hs, pos run ho, run, hO.exit X.wf hm kept ho⟩
+    exact .inr ⟨_, _, _, (t', m.2), .now hs, pos run ho, run, by rw [G.side]; exact hO.exit X.wf hm kept ho⟩
   have halts : ∀ {code : ExitCode} {vm : VmState} {k : Nat} {t' : ArmState} {g' : HostSide}, stepPackedIr ir sys st = .halt code vm →
       StepN (oracleMachine H) k m (t', g') → Observed env.ctx sp ra code vm t' → Moves O ir plan H base sp ra fb W st m := fun hs run ho =>
     .inr ⟨_, _, _, _, .now hs, pos run ho, run, hO.halted hs A.live.size (fun _ he => Nat.pos_of_ne_zero fun h0 => hex ⟨by
@@ -843,7 +846,7 @@ def coveredSim (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base
     PackedSegmentSimSpec (oracleMachine H) packedSemantics ir sys where
   endsUnit := fun _ => true
   entryRel := Rel O ir plan H base sp ra fb W
-  haltRel := fun code vm m => O code vm m.1
+  haltRel := fun code vm m => O code vm m
   step_valid := fun hv => stepPackedIr_preserves_valid ir sys hv
   unit_cont := fun st0 m st st' h _ hp _ hs => by
     have hs : stepPackedIr ir sys st0 = .cont st' := path_refl hp ▸ hs
@@ -875,7 +878,7 @@ def coveredSim (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base
 theorem covered_ends (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) (fuel : Nat) {vm vmF : VmState}
     {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : 11 ≤ vm.regs.size) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm) (hsp : r (.GPR 31#5) m.1 = sp)
     (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
-    (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ O code vmF m'.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
+    (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ O code vmF m') ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
   packedSegmentSim_whole_run (coveredSim X hO hcold) fuel vm m (Rel.start vm rfl he hz hg hF hsp hat C) hrun
 
 /-- **Whole runs.** A C call of a covered program's image returns with the exit code, meter, halt pc and result

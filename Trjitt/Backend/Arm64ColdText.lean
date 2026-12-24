@@ -29,7 +29,7 @@ set_option maxRecDepth 16384
 set_option autoImplicit false
 
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {H : HostCallContract ir.version env sys}
-  {O : ExitCode → VmState → ArmState → Prop}
+  {O : ExitCode → VmState → ArmState × X64HostOracle.HostSide → Prop}
 
 /-! ## Halts -/
 

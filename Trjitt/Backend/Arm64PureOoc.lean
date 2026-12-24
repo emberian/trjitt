@@ -298,7 +298,7 @@ theorem observed_ooc {ctx : BitVec 64} {vm vm' : VmState} {t : ArmState} (h : ha
 abbrev Failed (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (t : ArmState) : Prop := code ≠ .ok ∧ Observed env.ctx sp ra code vm t
 
 /-- **A block of cost one**: the guest is out of compute where it stands. -/
-theorem failed_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : plan.blocks[i]!.blockMaxCu.toNat = 1) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
+theorem failed_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : plan.blocks[i]!.blockMaxCu.toNat = 1) : BrokeTo (Seen (Failed env sp ra)) ir plan H base sp ra fb i := by
   intro st m _ A hu
   obtain ⟨isl, t, k, s', run, L, O⟩ := to_ooc X A hu
   obtain ⟨d1, d2, d3, -⟩ := X.cov.desc hi
@@ -336,7 +336,7 @@ structure PureBlock (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Prop where
 
 /-- **A pure block.** -/
 theorem failed_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (P : PureBlock ir plan i) (h2 : 1 < plan.blocks[i]!.blockMaxCu.toNat) :
-    BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
+    BrokeTo (Seen (Failed env sp ra)) ir plan H base sp ra fb i := by
   intro st m Gu A hu
   obtain ⟨isl, t, k, s', run, L, O⟩ := to_ooc X A hu
   obtain ⟨d1, d2, d3, -⟩ := X.cov.desc hi

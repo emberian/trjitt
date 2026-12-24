@@ -188,7 +188,7 @@ structure Called (s : Site) (ir : PackedIrProg) (plan : MachPlan) (st : PackedIr
 
 theorem called_halts (W : EmptyWf ir plan) {s : Site} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) {st : PackedIrState}
     {m : HostedState} (C : Called s ir plan st m) :
-    ∃ code vm k m', stepPackedIr ir sys st = .halt code vm ∧ 1 ≤ k ∧ StepN host.machine k m m' ∧ ObservedMem s.abi code vm m'.1.1 := by
+    ∃ code vm k m', stepPackedIr ir sys st = .halt code vm ∧ 1 ≤ k ∧ StepN host.machine k m m' ∧ ObservedMem s.abi code vm m' := by
   obtain ⟨k, t, run, hL⟩ := of_execReach s.arch (prologue_live (ret := RetAt ir plan s.abi.codeBase) (thunk := ThunkAt ir plan s.abi.codeBase)
     (fall := 0) W.fits W.canon.toMachPlanWf.cfg_eq C.call C.regs C.frames (.inl rfl)) m.1.2
   obtain ⟨code, vm, hs, hr⟩ := empty_run (sys := sys) (ms := t) (st := st) W.fits W.wf host.wf host.room host.fits W.empty C.pc
@@ -209,7 +209,7 @@ def emptySim (W : EmptyWf ir plan) {s : Site} (host : Host s (compileX64 ir plan
     PackedSegmentSimSpec host.machine packedSemantics ir sys where
   endsUnit := fun _ => true
   entryRel := Called s ir plan
-  haltRel := fun code vm m => ObservedMem s.abi code vm m.1.1
+  haltRel := fun code vm m => ObservedMem s.abi code vm m
   step_valid := fun hv => stepPackedIr_preserves_valid ir sys hv
   unit_cont := fun st0 m st st' h _ hp _ hs => by
     obtain ⟨_, _, _, _, hh, -⟩ := called_halts W host h
@@ -239,7 +239,8 @@ def emptyEntry_adequate (hir : TargetIrWf ir) (hcanon : LaidPlanWf packedSemanti
     units := fun _ _ _ _ _ => rfl
     accepts := fun _ _ _ _ _ _ he e => ⟨he.pc, he.regsWf, he.frames, rfl, e.call⟩
     loads := fun _ _ _ _ _ _ h => h.call.pre.env.loaded
-    observes := fun _ _ _ _ _ _ _ h => ⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩ }
+    observes := fun _ _ _ _ _ _ _ h => ⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩
+    final := fun _ _ _ _ _ _ h => h.2 rfl }
 
 end
 

@@ -309,12 +309,12 @@ theorem descs : (∀ j, j < 3 → descOk ir plan.coldOocDescs[j]! = true) ∧ de
 
 theorem front : ColdFront ir plan := by
   obtain ⟨w1, w2, e⟩ := hot_eq
-  obtain ⟨n, s, a, b, d, -, -⟩ := shape
+  obtain ⟨n, s, a, -, d, -, -⟩ := shape
   have h := hot_all w1 w2 table
   rw [← e] at h
   simp only [hotOk, Bool.and_eq_true, decide_eq_true_eq] at h
   obtain ⟨h1, h2, h3, h4, h5, h6, h8, h9⟩ := h
-  refine front_of_hot a b h1 ?_ ⟨h2, h3, h4⟩ ⟨h5, h6⟩ (by rw [e]; exact tasks_ok w1 w2 table) ⟨h8, h9⟩ (fun j hj => descs.1 j (by rw [← d]; exact hj)) descs.2 (by rw [d]; decide)
+  refine front_of_hot a h1 ?_ ⟨h2, h3, h4⟩ ⟨h5, h6⟩ (by rw [e]; exact tasks_ok w1 w2 table) ⟨h8, h9⟩ (fun j hj => descs.1 j (by rw [← d]; exact hj)) descs.2 (by rw [d]; decide)
     (by rw [n, s, d]; decide)
   rw [e, keeps]
   refine Nat.le_trans Std.HashMap.size_insert_le ?_

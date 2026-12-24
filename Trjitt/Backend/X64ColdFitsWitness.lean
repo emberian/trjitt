@@ -59,8 +59,8 @@ theorem front6 : descOk ir plan.coldOocDescs[0]! = true ∧ descSpan plan.coldOo
 theorem takes : runTakes ir 0 4 4 = true ∧ isPureFixedSlotOocBlock ir 0 4 = false := by decide +kernel
 
 theorem front : ColdFront ir plan := by
-  obtain ⟨n, -, -, -, s, a, b, -, -, -, -, -, -, d⟩ := shape
-  refine ⟨a, b, front1, front3, front4.1, front4.2.1, front4.2.2, front5.1, front5.2, fun j hj => ?_, front6.2,
+  obtain ⟨n, -, -, -, s, a, -, -, -, -, -, -, -, d⟩ := shape
+  refine ⟨a, front1, front3, front4.1, front4.2.1, front4.2.2, front5.1, front5.2, fun j hj => ?_, front6.2,
     by rw [d]; decide, by rw [n, s, d]; decide⟩
   rw [d] at hj
   obtain rfl : j = 0 := by omega

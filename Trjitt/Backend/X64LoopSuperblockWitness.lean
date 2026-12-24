@@ -53,7 +53,7 @@ theorem descs : plan.coldOocDescs.size = 2 ∧ descOk ir plan.coldOocDescs[0]! =
     descSpan plan.coldOocDescs plan.coldOocDescs.size ≤ 2 ^ 20 ∧ ir.numSlots + plan.blocks.size + plan.coldOocDescs.size < 2 ^ 30 := by decide +kernel
 
 /-- `front_of_hot` for a hot code that queues no replay, with nothing left to evaluate. -/
-theorem front_of_plain {ir : PackedIrProg} {plan : MachPlan} (h1 : plan.hasCallReg = false) (h2 : plan.hasSyscalls = false)
+theorem front_of_plain {ir : PackedIrProg} {plan : MachPlan} (h1 : plan.hasCallReg = false)
     (h3 : (sHot ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 19) (h4 : (sHot ir (drvInp plan)).sharedStubs.size ≤ 2 ^ 8)
     (h5 : (sHot ir (drvInp plan)).exitStubs.size ≤ 2 ^ 16 ∧ (sHot ir (drvInp plan)).faultStubs.size ≤ 2 ^ 16 ∧
       (sHot ir (drvInp plan)).faultDescs.size ≤ 2 ^ 16)
@@ -61,11 +61,11 @@ theorem front_of_plain {ir : PackedIrProg} {plan : MachPlan} (h1 : plan.hasCallR
     (h7 : (sHot ir (drvInp plan)).coldDeopts.toList = []) (h8 : ∀ j, j < plan.coldOocDescs.size → descOk ir plan.coldOocDescs[j]! = true)
     (h9 : descSpan plan.coldOocDescs plan.coldOocDescs.size ≤ 2 ^ 20) (h10 : plan.coldOocDescs.size ≤ 2 ^ 16)
     (h11 : ir.numSlots + plan.blocks.size + plan.coldOocDescs.size < 2 ^ 30) : ColdFront ir plan :=
-  front_of_hot h1 h2 h3 h4 h5 h6 (by rw [h7]; rfl) (by rw [h7]; decide) h8 h9 h10 h11
+  front_of_hot h1 h3 h4 h5 h6 (by rw [h7]; rfl) (by rw [h7]; decide) h8 h9 h10 h11
 
 theorem front : ColdFront ir plan := by
   obtain ⟨d1, d2, d3, d4, d5⟩ := descs
-  refine front_of_plain shape.2.2.2.2.2.1 shape.2.2.2.2.2.2 hot_code hot_shared hot_stubs hot_pool hot_tasks (fun j hj => ?_) d4 (by rw [d1]; decide) d5
+  refine front_of_plain shape.2.2.2.2.2.1 hot_code hot_shared hot_stubs hot_pool hot_tasks (fun j hj => ?_) d4 (by rw [d1]; decide) d5
   rw [d1] at hj
   rcases (by omega : j = 0 ∨ j = 1) with rfl | rfl
   · exact d2

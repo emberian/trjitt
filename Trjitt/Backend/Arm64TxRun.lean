@@ -423,12 +423,12 @@ structure TxBegins (ir : PackedIrProg) (vm : VmState) : Prop where
 
 /-- **The image runs as the guest does, and the accounts end as the guest left them**: called where the placement `P` has it, on the memory of a
     transaction, it returns to the C caller with the exit code, meter, halt pc and result of the guest's run, and after `ok` the guest's final
-    memory is in the caller's hands (`ObservedMem`). Or the step bound of `code`'s run ran out first. -/
+    memory is in the caller's hands (`HostReads`). Or the step bound of `code`'s run ran out first. -/
 def TxRunsMemAt (P : TxPlacement) (ver : Version) (img : ByteArray) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool) (ra : BitVec 64)
     (vm : VmState) (code : ExitCode) (vmF : VmState) : Prop :=
   ∃ hw : EnvWf (P.env img), (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧
     StepN (oracleMachine (memoryHost ver (P.env img) hw hsys)) k (txState P img ra cow vm, .of vm) m' ∧
-    ObservedMem (P.env img) (P.frame + 192#64) ra code vmF m'.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
+    Observed (P.env img).ctx (P.frame + 192#64) ra code vmF m'.1 ∧ (code = .ok → HostReads (P.env img) vmF.mem m'.1)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
 
 /-- `TxRunsMemAt` for the image of a plan, in the placement that serves every transaction. -/
 def TxRunsMem (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool) (ra : BitVec 64)
@@ -464,8 +464,8 @@ theorem whole_tx_run_mem_at {W : PackedIrState → ArmState → Prop} (hC : Cove
     {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf (compileArm64 ir plan).code ir.cfg vm.mem) (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys cow ra vm code vmF := by
   have C := txState_call (ra := ra) (cow := cow) S.mem hP
-  exact ⟨hP.env, covered_run_mem (sp := P.frame + 192#64) (ra := ra) (tx_setting hC hP hsys hwf hP.env) (memorySyscalls_notOk hsys) (cold hP.env) fuel
-    (m := (txState P _ ra cow vm, .of vm)) S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image]; exact tx_at hP) C hrun⟩
+  exact ⟨hP.env, Or.imp_left (fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩) (covered_run_mem (sp := P.frame + 192#64) (ra := ra) (tx_setting hC hP hsys hwf hP.env) (memorySyscalls_notOk hsys) (cold hP.env) fuel
+    (m := (txState P _ ra cow vm, .of vm)) S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image]; exact tx_at hP) C hrun)⟩
 
 /-- **Every checked program, on every transaction, in every placement**, with the final memory. -/
 theorem checked_tx_run_mem_at (hC : Covered ir plan)

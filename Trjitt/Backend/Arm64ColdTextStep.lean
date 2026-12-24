@@ -31,7 +31,7 @@ set_option maxRecDepth 16384
 set_option autoImplicit false
 
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {H : HostCallContract ir.version env sys}
-  {O : ExitCode → VmState → ArmState → Prop}
+  {O : ExitCode → VmState → ArmState × X64HostOracle.HostSide → Prop}
 
 theorem easy_text {i : Insn} {pc : Nat} (hw : textB ir plan pc i = true) (hs : Stays ir i) : Easy ir pc i := by
   cases i with
@@ -85,12 +85,12 @@ theorem stands_end (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
 /-! ## The step -/
 
 /-- **One guest step matched by the host**: on to where it stands for the next state, or back in the C caller with the guest's halt. -/
-def Moved (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState) : Prop :=
+def Moved (O : ExitCode → VmState → ArmState × X64HostOracle.HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState) : Prop :=
   (∃ (st' : PackedIrState) (k : Nat) (t : ArmState), stepPackedIr ir sys st = .cont st' ∧ StepN (oracleMachine H) k (s, .of st.vm) (t, .of st'.vm) ∧
     (st'.vm.mem.stack.data.size = st.vm.mem.stack.data.size ∧ st'.vm.mem.stack.writable = st.vm.mem.stack.writable) ∧
     Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st' (t, .of st'.vm)) ∨
   ∃ (code : ExitCode) (vm : VmState) (k : Nat) (m' : ArmState × HostSide), stepPackedIr ir sys st = .halt code vm ∧ 1 ≤ k ∧ StepN (oracleMachine H) k (s, .of st.vm) m' ∧
-    O code vm m'.1
+    O code vm m'
 
 /-- **One guest step in the program's text.** -/
 theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (TO : TextOk ir plan) {st : PackedIrState} {s : ArmState} (reach : Reach.Runs ir sys st) (h : InText ir plan env base sp ra fb st s) :

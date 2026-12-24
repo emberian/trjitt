@@ -119,11 +119,11 @@ def Linked (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (
 theorem linked_match (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir plan fast H) (hride : RidesAll arch a ir plan fast H)
     {st : PackedIrState} {m : HostedState} (h : Linked arch a ir plan fast H st m) :
     (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ Linked arch a ir plan fast H st' m') ∨
-    ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ ObservedMem a code vm' m'.1.1 := by
+    ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ ObservedMem a code vm' m' := by
   obtain ⟨h, hl⟩ := h
   have key : ∀ {vm0 : VmState}, Moves arch a ir plan fast H vm0 st m →
       (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ Linked arch a ir plan fast H st' m') ∨
-      ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ ObservedMem a code vm' m'.1.1 :=
+      ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ ObservedMem a code vm' m' :=
     fun {vm0} hm => by
       rcases hm with ⟨c, st', k, m', a', vmE, ⟨st1, n, t, p⟩, w2, w3, w4, w5, w6⟩ | ⟨code, vm, hd, k, t, hk, run, ho⟩
       · refine .inl ⟨c, st1, k, m', t, w2, .run a' vm0 vmE n st' w3 w4 p w5 w6, ?_⟩
@@ -145,7 +145,7 @@ def linkedSim (X : Setting arch a ir plan fast H) (hbroke : Brokes arch a ir pla
     PackedSegmentSimSpec (arch.oracleMachine H) packedSemantics ir sys where
   endsUnit := fun _ => true
   entryRel := Linked arch a ir plan fast H
-  haltRel := fun code vm m => ObservedMem a code vm m.1.1
+  haltRel := fun code vm m => ObservedMem a code vm m
   step_valid := fun hv => stepPackedIr_preserves_valid ir sys hv
   unit_cont := fun st0 m st st' h _ hp _ hs => by
     have hs : stepPackedIr ir sys st0 = .cont st' := path_refl hp ▸ hs
@@ -198,6 +198,9 @@ structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) : Type where
     atCleanReturn s.abi m.1.1 ∧ (code ≠ .syscallAbort → readExitCode s.abi m.1.1 = code.toUInt32) ∧
     (code = .syscallAbort → readExitCode s.abi m.1.1 ≠ 0) ∧ readRemCu s.abi m.1.1 = vm.cu ∧
     readHaltPc s.abi m.1.1 = vm.pc.toUInt64 ∧ (code = .ok → readRetR0 s.abi m.1.1 = vm.getReg 0)
+  /-- After `ok` the guest's final memory is in the caller's hands, and its return data on the host's side. -/
+  final : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
+    {vm : VmState} {m : HostedState}, (sim s host hsys).haltRel .ok vm m → X64ProgramMem.HostReads s.abi vm.mem m.1.1 ∧ m.2 = .of vm
 
 /-- The stack of the start states covers the configured frames. -/
 theorem stackOk_canonical {ver : Version} {cfg : AgaveConfig} (hG : cfg.enableStackFrameGaps = false) (hD : 0 < cfg.maxCallDepth)
@@ -259,7 +262,8 @@ def adequateFor {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
       host_entered hs hsz hsys hm hr C.1.wf.noGaps C.1.wf.callDepth_pos C.1.wf.callDepth_lt C.1.wf.frameSize_lt hS
     accepts := fun _ _ _ _ _ _ he e => ⟨.start _ rfl he (fun _ => e.stack) e.side e.call, e.loaded⟩
     loads := fun _ _ _ _ _ _ h => h.2
-    observes := fun _ _ _ _ _ _ _ h => ⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩ }
+    observes := fun _ _ _ _ _ _ _ h => ⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩
+    final := fun _ _ _ _ _ _ h => h.2 rfl }
 
 #trjitt_verify_axioms siteWf_inhabited
 #trjitt_verify_axioms linked_match

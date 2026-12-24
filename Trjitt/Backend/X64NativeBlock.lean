@@ -252,7 +252,7 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
     have hL : LiveIn arch a ir plan vmE (offAt ir plan (tick s st.vm.pc)) st 1 mt.1 := ⟨r2.rel, r2.at_, r2.inv.mem⟩
     rcases exit_run (sys := sys) (b0 := false) (b1 := false) (bmax := 1) (cu := 0) hF X.starts X.cov.wf X.abi X.room X.img (Nat.le_refl 1) (by decide) hop G.leaf h0 hlt hcold
       (w1.targets.trans P.targets) St.good.wf ext tk hL with ⟨g1, g2⟩ | ⟨g0, g1, g2⟩
-    · exact halts_of_exec (m := (mt, m.2)) X g1 hL (g2.mono fun _ ht => ⟨ht.1, fun _ => ht.2⟩)
+    · exact halts_of_exec (m := (mt, m.2)) X g1 hL (g2.mono fun _ ht => ⟨ht.1, fun _ => ht.2⟩) fun _ => G.side
     · obtain ⟨k, mu, r1, r2⟩ := of_execReach arch g2 mt.2
       have G' : Guest ir plan fast sys vm0 vmE { vm := returnedVm st st.vm.frames.back! } m.2 :=
         ⟨G.entry, G.cover, .cont G.reach g1, G.side, fun hc => by rw [G.leaf hc] at g0; exact absurd g0 (by decide), G.stack,

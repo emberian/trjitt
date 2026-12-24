@@ -576,6 +576,14 @@ import Trjitt.TestIsaSemantics
 import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd
 import Trjitt.ExportsProved
+import Trjitt.Ir.ReturnData
+import Trjitt.CpiSem
+import Trjitt.SolanaUnits
+import Trjitt.CpiNative
+import Trjitt.CpiSolana
+import Trjitt.CpiWitnessRun
+import Trjitt.CpiWitnessImages
+import Trjitt.CpiWitness
 import Trjitt.ExportsTransaction
 import Trjitt.TransactionWitness
 import Trjitt.TieredProtocol

@@ -129,14 +129,15 @@ def RunsAs (p b : PackedIrProg) (sys : SyscallHandler) : Prop := ∀ (fuel : Nat
 def Waits (S : PackedSegmentSimSpec M packedSemantics b sys) (p : PackedIrProg) (st : PackedIrState) (m : MState) : Prop :=
   ∃ vm n, EntryState b vm ∧ S.entryRel { vm := vm } m ∧ ∀ K, packedSemantics.runState p sys (n + K) { vm := vm } = packedSemantics.runState p sys K st
 
-/-- The host shows the halt of `b` that corresponds to this one. -/
-def Shows (S : PackedSegmentSimSpec M packedSemantics b sys) (code : ExitCode) (vm : VmState) (m : MState) : Prop :=
-  ∃ w, S.haltRel code w m ∧ OutcomeObsEq (.halt code vm) (.halt code w)
+/-- The host shows the halt of `b` that corresponds to this one: `p` and `b` were entered alike and ran on the same fuel. -/
+def Shows (S : PackedSegmentSimSpec M packedSemantics b sys) (p : PackedIrProg) (code : ExitCode) (vm : VmState) (m : MState) : Prop :=
+  ∃ w, S.haltRel code w m ∧ OutcomeObsEq (.halt code vm) (.halt code w) ∧ ∃ fuel vm0, EntryState b vm0 ∧
+    packedSemantics.runFuel p sys fuel vm0 = .halt code vm ∧ packedSemantics.runFuel b sys fuel vm0 = .halt code w
 
 /-- **When `p` halts, the host runs `b` to the same end.** -/
 theorem waits_halt (S : PackedSegmentSimSpec M packedSemantics b sys) (F : Flat b sys) (E : RunsAs p b sys) {st : PackedIrState} {m : MState}
     (h : Waits S p st m) {d : Nat} {code : ExitCode} {vm : VmState} (hh : ∀ K, packedSemantics.runState p sys (d + 1 + K) st = .halt code vm) :
-    ∃ k m', 1 ≤ k ∧ StepN M k m m' ∧ Shows S code vm m' := by
+    ∃ k m', 1 ≤ k ∧ StepN M k m m' ∧ Shows S p code vm m' := by
   obtain ⟨vm0, n, e, hS, hr⟩ := h
   have same : ∀ K, OutcomeObsEq (.halt code vm) (packedSemantics.runState b sys (n + (d + 1) + K) { vm := vm0 }) := fun K => by
     have := E (n + (d + 1 + K)) vm0 e
@@ -147,7 +148,8 @@ theorem waits_halt (S : PackedSegmentSimSpec M packedSemantics b sys) (F : Flat 
   · have o := same 0
     rw [hK _ (Nat.le_add_right _ _)] at o
     obtain rfl := o.1
-    exact ⟨k, m', a1, a2, w, a3, o⟩
+    refine ⟨k, m', a1, a2, w, a3, o, n + (d + 1), vm0, e, ?_, hK _ (Nat.le_refl _)⟩
+    exact (hr (d + 1)).trans (hh 0)
   · -- the guest of `b` still runs, but nothing changes any more
     have o0 := same 0
     have o1 := same 1
@@ -159,7 +161,9 @@ theorem waits_halt (S : PackedSegmentSimSpec M packedSemantics b sys) (F : Flat 
       rw [hs] at o1
       obtain rfl := o1.1
       obtain ⟨j, m', b1, b2, b3⟩ := S.unit_halt s0 m1 st' code w a2 a3 a4 hs
-      exact ⟨k + j, m', by omega, a1.trans b2, w, b3, o1⟩
+      refine ⟨k + j, m', by omega, a1.trans b2, w, b3, o1, n + (d + 1) + 1, vm0, e, ?_, ?_⟩
+      · rw [Nat.add_assoc]; exact (hr (d + 1 + 1)).trans (hh 1)
+      · exact (a6 1).trans (by rw [run_succ, hs])
     | cont st2 =>
       rw [hs] at o1 f
       dsimp only at o1
@@ -173,7 +177,7 @@ theorem waits_halt (S : PackedSegmentSimSpec M packedSemantics b sys) (F : Flat 
 def transfer (S : PackedSegmentSimSpec M packedSemantics b sys) (F : Flat b sys) (E : RunsAs p b sys) : PackedSegmentSimSpec M packedSemantics p sys where
   endsUnit := fun _ => true
   entryRel := Waits S p
-  haltRel := Shows S
+  haltRel := Shows S p
   step_valid := fun hv => stepPackedIr_preserves_valid p sys hv
   unit_cont := fun st0 m st st' h _ hp _ hs => by
     cases path_end hp

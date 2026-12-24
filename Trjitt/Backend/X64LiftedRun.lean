@@ -47,7 +47,8 @@ theorem empty_checked_tx_run_mem_at (W : EmptyWf ir plan)
   let host : Host ⟨arch, P.toX64Abi⟩ (compileX64 ir plan) ir.version ir.cfg sys :=
     ⟨memoryHost ir.version arch.profile (oracleEnv P.toX64Abi) hsys, memoryHost_serves _ _ _ hsys, hA.wf, hA.room, hA.pre.env.imgFits,
       fun h => absurd (hP.asks.symm.trans h) (by decide)⟩
-  exact packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨S.entry.pc, S.entry.regsWf, S.entry.frames, rfl, hA⟩ hrun
+  exact (packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨S.entry.pc, S.entry.regsWf, S.entry.frames, rfl, hA⟩ hrun).imp_left
+    fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩
 
 end
 

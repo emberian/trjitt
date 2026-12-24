@@ -21,7 +21,7 @@ open Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64DriverTotal
 set_option autoImplicit false
 
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {H : HostCallContract ir.version env sys}
-  {O : ExitCode → VmState → ArmState → Prop}
+  {O : ExitCode → VmState → ArmState × X64HostOracle.HostSide → Prop}
 
 /-! ## Indirect calls -/
 
@@ -67,7 +67,7 @@ theorem _root_.Trjitt.Backend.Arm64ProgramSim.Covered.text (C : Covered ir plan)
   subst e
   exact textOk_of_mid (X64PlannedCover.mid_of_planned C.wf flags C.start hc)
 
-theorem _root_.Trjitt.Backend.Arm64ProgramSim.Headed.mono {O' : ExitCode → VmState → ArmState → Prop} {isl : Arm64Island} {i : Nat} {t : Arm64Driver.HotSt} {k : Nat} {st : PackedIrState} {m : ArmState × X64HostOracle.HostSide}
+theorem _root_.Trjitt.Backend.Arm64ProgramSim.Headed.mono {O' : ExitCode → VmState → ArmState × X64HostOracle.HostSide → Prop} {isl : Arm64Island} {i : Nat} {t : Arm64Driver.HotSt} {k : Nat} {st : PackedIrState} {m : ArmState × X64HostOracle.HostSide}
     (h : Headed O' ir plan H base sp ra fb isl i t k st m) (hO : ∀ {code vm t}, O' code vm t → O code vm t) : Headed O ir plan H base sp ra fb isl i t k st m := by
   obtain ⟨n, u, run, h | h | ⟨code, vm, hd, n', v, h1, h2, h3⟩⟩ := h
   · exact ⟨n, u, run, .inl h⟩

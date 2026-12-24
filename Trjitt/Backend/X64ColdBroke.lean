@@ -131,7 +131,7 @@ theorem cold_block_ooc (h : DriverFits ir plan) (hserv : X64StoreFault.ServesFau
     (hu : st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat)
     (hL : Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE (x64FrameBias ir plan.cfg) ret thunk
       (finalAt ir plan (oocId ir (drvInp plan) j).toNat) st plan.blocks[i]!.blockMaxCu.toNat m.1.1) :
-    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, StepN (arch.oracleMachine H) k m t ∧ ObservedMem a code vm t.1.1 := by
+    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, StepN (arch.oracleMachine H) k m t ∧ ObservedMem a code vm t := by
   have hpos : 0 < plan.blocks[i]!.blockMaxCu.toNat := by
     rcases Nat.eq_zero_or_pos plan.blocks[i]!.blockMaxCu.toNat with h0 | h0
     · exact absurd (Or.inl (by show plan.blocks[i]!.blockMaxCu.toNat ≤ 1; omega)) hnp

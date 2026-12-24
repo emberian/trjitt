@@ -42,27 +42,33 @@ structure KindJob where
   /-- What calls into other programs may change. -/
   changes : Changes := everywhere
 
-/-- What is known of a run: what the host says, and the program's read-only data, which is the same for ever. -/
-def KindJob.known (J : KindJob) (P : Loaded) : Lims := { J.lims with facts := (P.roAt.toNat, P.ro) :: J.lims.facts }
-
 structure KeptKind (P : Loaded) (L : Lims) (W : Changes) where
   synth : Synth P.prog L (runtimeSpec W)
   /-- Runs that ended well, and their instructions. -/
   runs : Nat
   steps : Nat
 
-def keepKind (P : Loaded) (J : KindJob) : Except String (KeptKind P (J.known P) J.changes) :=
+/-- A kind, and what is known of its runs. -/
+structure Kept (P : Loaded) (W : Changes) where
+  lims : Lims
+  kind : KeptKind P lims W
+
+/-- What is known of a run: the program's read-only data, which is the same for ever, and of what the host promises that which some run read. -/
+def KindJob.known (J : KindJob) (P : Loaded) (seen : Seen) : Lims := { J.lims with facts := (P.roAt.toNat, P.ro) :: J.lims.facts.flatMap seen.read }
+
+def keepKind (P : Loaded) (J : KindJob) : Except String (Kept P J.changes) :=
   let sys := solanaBuiltinSyscallHandler { vm := P.prog.cfg, sysvars := J.sysvars }
   let (seen, good) := J.runs.foldl (init := (Seen.new P.prog, 0)) fun (s, good) l =>
     let (s', out) := trace P.prog sys l.units.toNat (l.state P.prog J.lims P.ro P.roAt) s l.calls
     match out with
     | .halt .ok _ => (s', good + 1)
     | _ => (s, good)
-  if good = 0 then .error "no run ends well without calling another program" else
-  match synthesize P.prog (J.known P) (runtimeSpec J.changes) seen true with
-  | .ok k => .ok ⟨k, good, seen.steps⟩
-  | .error e => match synthesize P.prog (J.known P) (runtimeSpec J.changes) seen false with
-    | .ok k => .ok ⟨k, good, seen.steps⟩
+  if good = 0 then .error "no run ends well" else
+  let L := J.known P seen
+  match synthesize P.prog L (runtimeSpec J.changes) seen true with
+  | .ok k => .ok ⟨L, k, good, seen.steps⟩
+  | .error e => match synthesize P.prog L (runtimeSpec J.changes) seen false with
+    | .ok k => .ok ⟨L, k, good, seen.steps⟩
     | .error e' => .error s!"{e}; with one copy of every function: {e'}"
 
 /-! ## As words -/
@@ -150,12 +156,15 @@ def Dirty.words (d : Dirty) : List UInt64 := d.stack :: d.heap :: d.lines.toList
 
 /-- 1; the version of the code; where it leaves the result and the units, and the journal's start and number of pairs; how many runs it was made from, their
 instructions, nodes, operations; the size of the code; the address and the size of the program's read-only data; 1 if the host keeps a copy of the accounts, and 2 if no region may end where another starts;
-what `r10` starts with; how many ranges of the stack are the code's own; `Dirty.words`; for each of the ranges its address and its length; the code; the data. -/
+what `r10` starts with; how many ranges of the stack are the code's own; `Dirty.words`; for each of the ranges its address and its length; the code; the data; how many facts the host has to compare, and for each its address, its length and its bytes. -/
 def KeptKind.words {P : Loaded} {L : Lims} {W : Changes} (k : KeptKind P L W) : ByteArray :=
   let ver : UInt64 := match k.synth.code.version with | .v0 => 0 | .v1 => 1 | .v2 => 2 | .v3 => 3
   let Y := k.synth.lay
   ([1, ver, Y.ret, Y.units, Y.jnl, Y.pairs.toUInt64, k.runs.toUInt64, k.steps.toUInt64, k.synth.nodes.toUInt64, k.synth.ops.toUInt64, k.synth.text.size.toUInt64, P.roAt, P.ro.size.toUInt64,
-    (if Y.free then 1 else 0) + (if L.solid then 2 else 0), Y.fp, Y.own.length.toUInt64] ++ (dirtyOf k.synth.code Y).words ++ Y.own.flatMap fun r => [r.1.toUInt64, (r.2 - r.1).toUInt64]).foldl pushW .empty ++ k.synth.text ++ P.ro
+    (if Y.free then 1 else 0) + (if L.solid then 2 else 0), Y.fp, Y.own.length.toUInt64] ++ (dirtyOf k.synth.code Y).words ++ Y.own.flatMap fun r => [r.1.toUInt64, (r.2 - r.1).toUInt64]).foldl pushW .empty ++ k.synth.text ++ P.ro ++
+    -- what the host compares; the program's own data is its own
+    let facts := L.facts.filter fun f => f.1 != P.roAt.toNat
+    facts.foldl (fun b f => pushW (pushW b f.1.toUInt64) f.2.size.toUInt64 ++ f.2) (pushW .empty facts.length.toUInt64)
 
 /-- `KeptKind.words`, or 0 and why there is none. -/
 @[export trjitt_cabi_keep_kind]
@@ -163,7 +172,7 @@ def keepKindCAbi (elf job : ByteArray) : ByteArray :=
   let r : Except String ByteArray := do
     let P ← loadElf elf
     let (J, _) ← rdJob.run { w := job }
-    return (← keepKind P J).words
+    return (← keepKind P J).kind.words
   match r with
   | .ok b => b
   | .error e => pushW .empty 0 ++ e.toUTF8

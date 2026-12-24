@@ -269,6 +269,20 @@ def follow (P : VerifiedProgram) (sys : SyscallHandler) : Nat → VmState → Se
       | .cont st' => follow P sys n st' (s.arrive pc st'.pc) calls
       | .halt c z => ({ s with steps := s.steps + 1, runs := s.runs + 1 }, .halt c z)
 
+/-- What of a fact some run read, word by word: what no run read is not worth comparing. -/
+def Seen.read (s : Seen) (f : Nat × ByteArray) : List (Nat × ByteArray) := Id.run do
+  let maps := s.looks :: s.past.map (·.2)
+  let stop := f.1 + f.2.size
+  let mut out := []
+  let mut from_ : Option Nat := none
+  for w in [f.1 / 8 : (stop + 7) / 8 + 1] do
+    let hit := 8 * w < stop && maps.any (·.contains w.toUInt64)
+    match from_, hit with
+    | none, true => from_ := some (max f.1 (8 * w))
+    | some a, false => out := (a, f.2.extract (a - f.1) (min stop (8 * w) - f.1)) :: out; from_ := none
+    | _, _ => pure ()
+  return out.reverse
+
 /-- One run from its start. -/
 def trace (P : VerifiedProgram) (sys : SyscallHandler) (n : Nat) (st : VmState) (s : Seen) (calls : List Callee := []) : Seen × StepOutcome :=
   follow P sys n st (s.start st.mem) calls

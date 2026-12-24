@@ -378,6 +378,30 @@ structure Starts (P : VerifiedProgram) (L : Lims) (p : VmState) : Prop where
   /-- The facts hold. -/
   facts : ∀ a, L.given a 1 = true → FirstAt L p.mem a
 
+/-- **What a host compares.** If every fact has its bytes in memory, the facts hold as `Starts` wants it. No fact is on the stack or the heap. -/
+theorem facts_held {m : GuestMem} (ho : ∀ f ∈ L.facts, ∀ i, i < f.2.size → L.own (f.1 + i) 1 = false)
+    (h : ∀ f ∈ L.facts, ∀ i, i < f.2.size → ∀ ix j, j < (regionAt m ix).data.size → (regionAt m ix).vaddr.toNat + j = f.1 + i → (regionAt m ix).data.get! j = f.2.get! i) :
+    ∀ a, L.given a 1 = true → FirstAt L m a := by
+  intro a hg ix j hj he
+  unfold Lims.given at hg
+  obtain ⟨g, hg1, hg2⟩ := List.any_eq_true.mp hg
+  rw [decide_eq_true_eq] at hg2
+  unfold Lims.byte
+  cases hf : L.facts.find? fun f => decide (f.1 ≤ a ∧ a < f.1 + f.2.size) with
+  | none =>
+    have := List.find?_eq_none.mp hf g hg1
+    simp only [decide_eq_true_eq] at this
+    omega
+  | some f =>
+    have hm := List.mem_of_find?_eq_some hf
+    have hp := List.find?_some hf
+    rw [decide_eq_true_eq] at hp
+    have e : f.1 + (a - f.1) = a := by omega
+    have hown := ho f hm (a - f.1) (by omega)
+    rw [e] at hown
+    rw [ite_eq_right (by rw [hown]; decide)]
+    exact h f hm (a - f.1) (by omega) ix j hj (by rw [e]; exact he)
+
 theorem starts_rel {p : VmState} (h : Starts P L p) : KRel L (startSt P L) #[p.regs[2]!, p.cu.toUInt64] p.mem p where
   pc := h.pc
   vars := rfl

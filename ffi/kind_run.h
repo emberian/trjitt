@@ -51,6 +51,8 @@ struct TrjittKind {
     uint64_t *reach;                    /* so far up the stack and the heap checked stores may go: these two rise when a run needs more */
     uint64_t lines[TRJITT_KIND_LINES / 64ULL];       /* `Dirty.lines`: of the stack, 64 bytes each */
     uint8_t *ro;                        /* the program's read-only data, relocated */
+    uint8_t *facts;                     /* what every run has to start with: for each fact its address, its length and its bytes */
+    uint64_t n_facts;
     uint64_t ro_len, ro_at;
 };
 
@@ -562,11 +564,27 @@ static void kind_clear(const TrjittKind *k, TrjittNativeCtx *c, const TrjittKind
 #endif
 }
 
+/* Does this run start with the facts that the kind was made for? What `facts_held` asks for (`Trjitt/Decompile/KindSound.lean`), and with it `Starts.facts`. */
+static int kind_facts(const TrjittKind *k, const TrjittNativeCtx *c) {
+    const uint8_t *p = k->facts;
+    uint64_t r = 0ULL, before = 0ULL, h[2];
+    for (uint64_t i = 0; i < k->n_facts; i++, p += h[1]) {
+        memcpy(h, p, sizeof(h));
+        p += sizeof(h);
+        if (h[0] < before) r = 0ULL;                    /* addresses rise, as a host names them */
+        before = h[0];
+        const uint8_t *m = kind_find(c, h[0], h[1], &r);
+        if (!m || memcmp(m, p, (size_t)h[1])) return 0;
+    }
+    return 1;
+}
+
 /* `walk`: of the accounts as they are now, or not looked at yet. */
 static int kind_exec(const TrjittKind *k, TrjittNativeCtx *c, uint32_t flags, KindWalk *walk) {
     if (!k || !c || c->cu < 0 || c->stack_ptr != c->stack_wptr || c->stack_len < TRJITT_KIND_STACK_LEN || c->stack_wlen < TRJITT_KIND_STACK_LEN ||
         !c->syscall_trampoline || (c->ext_regions_count == 0ULL && c->ext_regions_ptr != NULL)) return 0;
     if (k->solid && !kind_gaps(c)) return 0;
+    if (k->n_facts && !(flags & TRJITT_KIND_FACTS_HOLD) && !kind_facts(k, c)) return 0;
     KindBefore before;
     KindStore *store = NULL;
     uint64_t used = 0ULL, regs[11];
@@ -644,6 +662,7 @@ TRJITT_KIND_API void trjitt_kind_free(TrjittKind *k) {
     trjitt_host_free(k->code);
     trjitt_host_free(k->undo);
     free(k->ro);
+    free(k->facts);
     free(k->reach);
     free(k);
 }
@@ -717,6 +736,11 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
         if (k->jnl < TRJITT_KIND_STACK_AT || k->jnl_end > TRJITT_KIND_STACK_AT + TRJITT_KIND_STACK_LEN || k->jnl > k->jnl_end) rc = -10;
         k->ro = malloc((size_t)h[12] + 1U);
         if (k->ro) memcpy(k->ro, text + h[10], (size_t)h[12]);
+        const uint8_t *facts = text + h[10] + h[12];
+        const uint64_t n_facts = (uint64_t)(p + bytes - facts) - 8ULL;
+        memcpy(&k->n_facts, facts, 8U);
+        k->facts = malloc((size_t)n_facts + 1U);
+        if (k->facts) memcpy(k->facts, facts + 8, (size_t)n_facts); else rc = -10;
         if (rc == 0) rc = k->ro ? kind_code(k, text, h[10], (uint32_t)h[1], lean_sarray_cptr(u), (uint64_t)lean_sarray_size(u), dirty) : -10;
         if (rc == 0) k->stats[5] = trjitt_host_code_len(k->code);
     }

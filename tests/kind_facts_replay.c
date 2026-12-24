@@ -8,7 +8,7 @@
  * An envelope file (Trjitt/SlotSpecEnvelope.lean; scripts/slot-spec-envelopes writes them) has calls of one program with the same accounts. The bytes that its mask leaves are the
  * facts, and what its second mask names is what calls into other programs may change. For each file: a kind is made from up to three calls that ended well; the program's own image
  * must reproduce every recorded call; the kind must give the same result, units and input wherever it hits; after a miss the input must be as it was and the stack and the heap
- * zero. Then a control: a run whose units do not suffice must not hit. System calls are answered from the recording, by their name and the units that are left, for the kind makes fewer of them.
+ * zero. Then two controls: a run whose units do not suffice must not hit, and one that starts with another key in the first account must be refused, unless no run read it. System calls are answered from the recording, by their name and the units that are left, for the kind makes fewer of them.
  * It prints the time of both, the least of KIND_ROUNDS runs in turn (default 400), the answers of the recording included.
  * Fails if anything is wrong; a kind that is not made or misses is reported and counts as a failure only with --must-hit in front.
  *
@@ -234,7 +234,7 @@ static void envelope(const LoadedProgram *lp, const TrjittHostProgram *prog, con
     trjitt_kind_stats(kind, st);
     const char *rounds_ = getenv("KIND_ROUNDS");
     const int rounds = rounds_ ? atoi(rounds_) : 400;
-    uint64_t hits = 0, good = 0, wrong = 0, best[2] = { 0, 0 };
+    uint64_t hits = 0, good = 0, wrong = 0, best[3] = { 0, 0, 0 }, refused = 0;
     for (uint64_t i = 0; i < n_calls; i++) {
         const Call *k = &calls[i];
         TrjittNativeCtx c;
@@ -256,12 +256,35 @@ static void envelope(const LoadedProgram *lp, const TrjittHostProgram *prog, con
         /* one unit too few */
         const uint64_t used = k->cu - k->left;
         if (used && run(lp, prog, kind, k, used - 1U, regs, &m, flags, &c, &ns) == 1) { printf("%s: call %" PRIu64 ": a hit without the units\n", name, i); wrong++; }
-        uint64_t least[2] = { UINT64_MAX, UINT64_MAX };
-        for (int t = 0; t < rounds; t++) for (int s = 0; s < 2; s++) { (void)run(lp, prog, s ? kind : NULL, k, k->cu, regs, &m, flags, &c, &ns); if (ns < least[s]) least[s] = ns; }
-        best[0] += least[0]; best[1] += least[1];
+        /* a fact that does not hold: some byte of the first account's key */
+        if (m.input_len > 48U && !mask[16]) {
+            uint8_t *other = malloc(m.input_len);
+            if (!other) abort();
+            memcpy(other, k->input, m.input_len);
+            other[16] ^= 1U;
+            Call changed = *k;
+            changed.input = other;
+            const int h = run(lp, prog, kind, &changed, k->cu, regs, &m, flags, &c, &ns);
+            if (h == 1) {               /* no run read this byte: then the program has to give the same */
+                const uint64_t cu = (uint64_t)c.cu, r0 = c.regs[0];
+                uint8_t *left = malloc(m.input_len);
+                if (!left) abort();
+                memcpy(left, m.input, m.input_len);
+                if (!run(lp, prog, NULL, &changed, k->cu, regs, &m, flags, &c, &ns) || (uint64_t)c.cu != cu || c.regs[0] != r0 || memcmp(m.input, left, m.input_len)) {
+                    printf("%s: call %" PRIu64 ": a hit where a fact did not hold\n", name, i); wrong++;
+                }
+                free(left);
+            } else if (h != 0 || memcmp(m.input, other, m.input_len)) { printf("%s: call %" PRIu64 ": a refused run leaves something\n", name, i); wrong++; }
+            else refused++;
+            free(other);
+        }
+        uint64_t least[3] = { UINT64_MAX, UINT64_MAX, UINT64_MAX };
+        for (int t = 0; t < rounds; t++) for (int s = 0; s < 3; s++) { (void)run(lp, prog, s ? kind : NULL, k, k->cu, regs, &m, flags | (s == 2 ? TRJITT_KIND_FACTS_HOLD : 0U), &c, &ns); if (ns < least[s]) least[s] = ns; }
+        best[0] += least[0]; best[1] += least[1]; best[2] += least[2];
     }
     printf("%s: made in %.0f ms from %" PRIu64 " runs, nodes %" PRIu64 " ops %" PRIu64 " insns %" PRIu64 " bytes %" PRIu64 "; hits %" PRIu64 " of %" PRIu64 ", wrong %" PRIu64, name, ms, st[0], st[2], st[3], st[4], st[5], hits, good, wrong);
-    if (hits) printf("; ns %" PRIu64 " -> %" PRIu64 " (%.2f)", best[0] / hits, best[1] / hits, (double)best[1] / (double)best[0]);
+    if (hits) printf("; another key refused %" PRIu64 "; ns %" PRIu64 " -> %" PRIu64 " (%.2f), facts known to hold %" PRIu64 " (%.2f)", refused, best[0] / hits, best[1] / hits,
+        (double)best[1] / (double)best[0], best[2] / hits, (double)best[2] / (double)best[0]);
     printf("\n");
     failures += (int)wrong + (must_hit && hits < good);
     trjitt_kind_free(kind);

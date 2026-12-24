@@ -29,10 +29,10 @@ typedef struct TrjittKind TrjittKind;
  *   if the first word is 3, then as in 2, but behind every call into another program also the id of the program (32 bytes) that the return data is from
  *   when the call returns, the length of that data and its bytes; and behind all runs the number of facts, for each its address, its length and its bytes; and the number of
  *   ranges that calls into other programs may change, for each its address and its length.
- * A fact is a piece of memory that the host promises every run of the kind to start with, for as long as it uses the kind: bytes of an account that nobody has
- * changed since. The code does not look at them again: what the program works out from them is worked out now. The program's read-only data is a fact without
- * being named. The ranges are a promise as well: keys, flags and accounts that the instruction may not write can be left out, and what is known of them outlives
- * a call. Before version 3 a call into another program may change all of the input. Where a promise does not hold a hit can be wrong.
+ * A fact is a piece of memory that the runs of the kind start with, in one region: bytes of an account that nobody changes for a while. What the program works out from
+ * it is worked out now. `trjitt_kind_exec` compares the facts before a run (TRJITT_KIND_FACTS_HOLD). The program's read-only data is a fact without being named. The ranges
+ * are a promise of the host, and nobody compares them: keys, flags and accounts that the instruction may not write can be left out, and what is known of them outlives a call.
+ * Before version 3 a call into another program may change all of the input.
  * Bytes are filled up to words. A run starts as the runtime starts the program, with the input at 0x400000000.
  * 0: `*out` has the kind. 1: there is none, and `why` says why, if it is not NULL. -1: an argument is missing. -10: the runtime did not start, or the
  * code could not be mapped. It takes milliseconds, and some seconds where the runs are long; call it on a thread of its own. */
@@ -59,6 +59,9 @@ int trjitt_kind_exec(const TrjittKind *kind, TrjittNativeCtx *ctx);
  * kind's code runs, `ctx` has a region table of the library, and the callback finds the host's own in it. The 10,240 bytes behind each account's data are most of the input; they
  * need not be kept while they are zero, but are looked at. With TRJITT_KIND_EMPTY_ROOMS the host promises that they are zero, as the runtime writes them. */
 #define TRJITT_KIND_EMPTY_ROOMS (1U << 0)
+/* The facts that a kind was made for (jobs of version 3) are compared before every run, those that a run of the job read; where one does not hold the answer is 0. With this
+ * flag the host says that they hold: it has seen a run of this kind that was not refused, and no account of the facts has changed since. Where that is not so a hit can be wrong. */
+#define TRJITT_KIND_FACTS_HOLD (1U << 1)
 int trjitt_kind_exec_with(const TrjittKind *kind, TrjittNativeCtx *ctx, uint32_t flags);
 
 /* The runs it was made from, their instructions, the graph's nodes and operations, the instructions of the code, and the bytes of the image. */

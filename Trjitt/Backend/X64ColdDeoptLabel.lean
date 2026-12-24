@@ -63,6 +63,10 @@ variable {L : List Nat} {s : EmitState}
 instance (priority := low) leaves_code (t : EmitState) (f : CodeBuf → CodeBuf) [h : Leaves L s t] : Leaves L s (t.withCb f) := by
   rcases t with ⟨_, _⟩; exact h.grow (.inl rfl) rfl
 
+instance (priority := low) leaves_withTargets (t : EmitState) (f : CodeBuf → FixedTargets → CodeBuf) [h : Leaves L s t] :
+    Leaves L s (t.withTargets f) := by
+  rcases t with ⟨_, _⟩; exact h.grow (.inl rfl) rfl
+
 instance leaves_alloc (t : EmitState) [h : Leaves L s t] : Leaves L s t.allocTarget.1 :=
   h.grow (.inr (allocTarget_facts t).1) (allocTarget_facts t).2.1
 
@@ -252,6 +256,24 @@ theorem leaves_deoptNext (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDe
 
 /-! ## Later phases -/
 
+
+theorem leaves_rungAt_self {L : List Nat} (t : EmitState) (k pc : Nat) : Leaves L t (t.rungAt k pc) := by
+  unfold EmitState.rungAt; simp only [withTargets_eq]; infer_instance
+
+theorem leaves_rungs_self {L : List Nat} (t : EmitState) (f : Nat → Nat) : ∀ n, Leaves L t (t.rungs f n)
+  | 0 => .refl _ _
+  | n + 1 => (leaves_rungs_self t f n).trans (leaves_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
+
+theorem leaves_ladder_self {L : List Nat} (t : EmitState) (f : Nat → Nat) (n : Nat) : Leaves L t (t.ladder f n) := by
+  unfold EmitState.ladder
+  split
+  · rw [withTargets_eq]; infer_instance
+  · exact leaves_rungs_self t f n
+
+instance leaves_ladder {L : List Nat} {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Leaves L s t] : Leaves L s (t.ladder f n) := h.trans (leaves_ladder_self t f n)
+
+instance leaves_tick {L : List Nat} {s : EmitState} (t : EmitState) (pc : Nat) [h : Leaves L s t] : Leaves L s (t.tick pc) := by unfold EmitState.tick; infer_instance
+
 theorem leaves_coldGo {L : List Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
     ∀ (fuel pc : Nat) (st : EmitState), Leaves L s st → Leaves L s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)
   | 0, pc, st, h => by rw [emitX64ColdOocDesc.go]; exact h
@@ -304,6 +326,24 @@ theorem tidy_tail (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask
   unfold deoptNext
   simp only [Id.run_pure, Id.run_bind]
   (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
+
+
+theorem tidy_rungAt_self  (t : EmitState) (k pc : Nat) : Tidy t (t.rungAt k pc) := by
+  unfold EmitState.rungAt; simp only [withTargets_eq]; infer_instance
+
+theorem tidy_rungs_self  (t : EmitState) (f : Nat → Nat) : ∀ n, Tidy t (t.rungs f n)
+  | 0 => .refl _
+  | n + 1 => (tidy_rungs_self t f n).trans (tidy_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
+
+theorem tidy_ladder_self  (t : EmitState) (f : Nat → Nat) (n : Nat) : Tidy t (t.ladder f n) := by
+  unfold EmitState.ladder
+  split
+  · rw [withTargets_eq]; infer_instance
+  · exact tidy_rungs_self t f n
+
+instance tidy_ladder {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Tidy s t] : Tidy s (t.ladder f n) := h.trans (tidy_ladder_self t f n)
+
+instance tidy_tick {s : EmitState} (t : EmitState) (pc : Nat) [h : Tidy s t] : Tidy s (t.tick pc) := by unfold EmitState.tick; infer_instance
 
 theorem tidy_coldGo {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
     ∀ (fuel pc : Nat) (st : EmitState), Tidy s st → Tidy s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)

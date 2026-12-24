@@ -63,6 +63,10 @@ instance owes_big {k : Nat} {s : EmitState} (t : EmitState) (f : CodeBuf → Cod
     show tk.targetOffs.size + _ + _ ≤ _ + (f b).bytes.size + (tk.faultStubs.size + tk.exitStubs.size) + k
     dsimp only [pend] at *; omega⟩
 
+instance (priority := low) owes_withTargets {k : Nat} {s : EmitState} (t : EmitState) (f : CodeBuf → FixedTargets → CodeBuf)
+    [h : Owes k s t] [g : ∀ b T, Grew b (f b T)] : Owes k s (t.withTargets f) := by
+  rw [withTargets_eq]; infer_instance
+
 instance owes_alloc {k : Nat} {s : EmitState} (t : EmitState) [h : Owes k s t] : Owes (k + 1) s t.allocTarget.1 := by
   obtain ⟨h1, _, _, _, h5, h6, _⟩ := allocTarget_facts t
   exact h.quiet (by rw [h1, Array.size_push]; omega) (allocTarget_cb t) h5 h6

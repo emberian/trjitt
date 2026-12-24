@@ -173,7 +173,7 @@ theorem pair_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
   obtain ⟨k, mt, r1, r2⟩ := tick_run X hj w (by rw [← ht1]; exact U1) C
   rw [← ht1] at r2
   rcases r2 with ⟨h0, r2⟩ | ⟨h0, r2⟩
-  · exact .after r1 (.inr (spent_moves X hj (m := (_, m.2)) (Nat.le_of_lt hlt) r2 (.now (stepPackedIr_cu_le_zero ir sys st h0)) rfl rfl (BitVec.sub_zero _)))
+  · exact .after r1 (.inr (spent_moves X (m := (_, m.2)) (Nat.le_of_lt hlt) r2 (.now (stepPackedIr_cu_le_zero ir sys st h0)) rfl rfl (BitVec.sub_zero _)))
   refine .after r1 ?_
   have eqv := stepOpView_fusedCmpBranch_eq_pair ir sys st w32 isImm op cond d.val.toUInt8 src off x c hw (Nat.lt_of_lt_of_le (X64SymRun.fin_lt11 d) C.rel.1.2.1)
   have hot := packed_step ir sys hcold h0 hlt
@@ -199,7 +199,7 @@ theorem pair_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
     refine .after q1 ?_
     rcases q2 with ⟨h1, q2⟩ | ⟨h1, q2⟩
     · simp only [h1, ↓reduceIte] at hot
-      exact .inr (spent_moves X hj (m := (_, m.2)) (Nat.le_of_lt hlt2) q2 (.now hot) rfl hpc1 (BitVec.sub_zero _))
+      exact .inr (spent_moves X (m := (_, m.2)) (Nat.le_of_lt hlt2) q2 (.now hot) rfl hpc1 (BitVec.sub_zero _))
     simp only [h1, ↓reduceIte] at hot
     have hlt1 : st1.vm.pc < ir.numSlots := by rw [hpc1]; exact hlt2
     rw [← hpc1] at hB U

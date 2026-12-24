@@ -193,6 +193,10 @@ instance walk_withCb {B : Nat} {s : EmitState} (st : EmitState) (f : CodeBuf →
     [h : Walk B s st] [hf : ∀ b, Grew b (f b)] : Walk B s (st.withCb f) :=
   h.trans (Walk.of_cb (by rw [withCb_cb]; exact hf _) (withCb_tasks st f))
 
+instance walk_withTargets {B : Nat} {s : EmitState} (st : EmitState) (f : CodeBuf → FixedTargets → CodeBuf)
+    [h : Walk B s st] [hf : ∀ b t, Grew b (f b t)] : Walk B s (st.withTargets f) := by
+  rw [withTargets_eq]; infer_instance
+
 theorem set!_get!_ne {xs : Array UInt32} {i j : Nat} (v : UInt32) (h : i ≠ j) :
     (xs.set! i v)[j]! = xs[j]! := by
   simp [Array.set!_eq_setIfInBounds, Array.getElem!_eq_getD, Array.getD_eq_getD_getElem?,
@@ -265,6 +269,10 @@ instance len_mark {s : EmitState} (st : EmitState) (tid : UInt32) [h : Len s st]
 instance len_ite {s : EmitState} {c : Prop} [Decidable c] {x y : EmitState}
     [h1 : Len s x] [h2 : Len s y] : Len s (if c then x else y) := by
   split <;> assumption
+
+instance len_withTargets {s : EmitState} (st : EmitState) (f : CodeBuf → FixedTargets → CodeBuf) [h : Len s st]
+    [hf : ∀ b t, Grew b (f b t)] : Len s (st.withTargets f) :=
+  h.walk (B := 0) (walk_withTargets st f)
 
 /-- An id bound during emission, as an instance the walk can find: `B ≤ tid` in every state
     `t` reached from `s`. -/

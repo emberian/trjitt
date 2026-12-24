@@ -6,7 +6,7 @@ import Trjitt.Backend.X64GuardPlace
 # The meter code of the copy, in the compiled image
 
 `tick_run`, `ladder_run` and `forked_run` take the host through the pieces of `X64NativeEmit` where the compiled image has them: to the
-next piece, or to the trap stub of the slot at which the guest is out of compute (`Spent`). `spent_moves` goes from there to the C caller.
+next piece, or to the stub of the pure blocks, which reports the slot at which the guest is out of compute (`Spent`). `spent_moves` goes from there to the C caller.
 -/
 
 namespace Trjitt.Backend.X64Native
@@ -46,25 +46,19 @@ theorem steps_tick : Leaves L s (tick s pc) ∧ Tidy s (tick s pc) ∧ Walk B s 
 theorem steps_enter : Leaves L s (enter s pc) ∧ Tidy s (enter s pc) ∧ Walk B s (enter s pc) := by
   unfold enter; exact ⟨inferInstance, inferInstance, inferInstance⟩
 
-theorem steps_rung : Leaves L s (rungAt s k pc) ∧ Tidy s (rungAt s k pc) ∧ Walk B s (rungAt s k pc) := by
-  unfold rungAt; dsimp only; exact ⟨inferInstance, inferInstance, inferInstance⟩
+theorem steps_rung : Leaves L s (rungAt s k pc) ∧ Tidy s (rungAt s k pc) ∧ Walk B s (rungAt s k pc) :=
+  ⟨leaves_rungAt_self s k pc, tidy_rungAt_self s k pc, walk_rungAt_self s k pc⟩
 
-theorem steps_ladder (f : Nat → Nat) : ∀ n, Leaves L s (ladder s f n) ∧ Tidy s (ladder s f n) ∧ Walk B s (ladder s f n)
-  | 0 => ⟨.refl _ _, .refl _, .refl _ _⟩
-  | n + 1 =>
-    have h := steps_ladder f n
-    have r := steps_rung (L := L) (B := B) (ladder s f n) (f (n + 1)) (n + 1)
-    ⟨h.1.trans r.1, h.2.1.trans r.2.1, h.2.2.trans r.2.2⟩
+theorem steps_rungs (f : Nat → Nat) (n : Nat) : Leaves L s (s.rungs f n) ∧ Tidy s (s.rungs f n) ∧ Walk B s (s.rungs f n) :=
+  ⟨leaves_rungs_self s f n, tidy_rungs_self s f n, walk_rungs_self s f n⟩
+
+theorem steps_ladder (f : Nat → Nat) (n : Nat) : Leaves L s (ladder s f n) ∧ Tidy s (ladder s f n) ∧ Walk B s (ladder s f n) :=
+  ⟨leaves_ladder_self s f n, tidy_ladder_self s f n, walk_ladder_self s f n⟩
 
 end Pieces
 
 section Instances
 variable {L : List Nat} {B : Nat} {s0 : EmitState} (s : EmitState) (f : Nat → Nat) (n : Nat)
-
-instance leaves_ladder [h : Leaves L s0 s] : Leaves L s0 (ladder s f n) := h.trans (steps_ladder (B := 0) s f n).1
-instance tidy_ladder [h : Tidy s0 s] : Tidy s0 (ladder s f n) := h.trans (steps_ladder (L := []) (B := 0) s f n).2.1
-instance walk_ladder [h : Walk B s0 s] : Walk B s0 (ladder s f n) := h.trans (steps_ladder (L := []) s f n).2.2
-instance len_ladder [h : Len s0 s] : Len s0 (ladder s f n) := h.walk (steps_ladder (L := []) (B := 0) s f n).2.2
 
 theorem steps_forked (cmp : CodeBuf → CodeBuf) (hg : ∀ b, Grew b (cmp b)) (cc : X64Cond) (g : Bool → Nat → Nat) (ca ct : Nat) :
     Leaves [] s (forked s cmp cc g ca ct) ∧ Tidy s (forked s cmp cc g ca ct) ∧ Walk B s (forked s cmp cc g ca ct) := by
@@ -102,11 +96,53 @@ theorem recount {off n n' : Nat} {st st' : PackedIrState} {t : State} (C : Host 
   have hM := hI.sameMem (st' := st') rfl rfl rfl rfl hp.ac hI.df hp.shstk h2 h3 h10
   exact ⟨⟨x64SimRel_of_regs C.rel.1 h1, by rw [C.rel.2, h4]⟩, C.at_, ⟨HL, hM⟩, fun hf => framePos_of hI hM h10 (C.inv.frame hf)⟩
 
-/-- **The host stands at the trap stub of a guest out of compute at `q`** with `n` units outstanding. -/
-def Spent (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (vmE : VmState) (j q n : Nat)
+/-- Where the stub says a guest stops that goes on from `p` with `c` units, and what it says is left. -/
+def spentPc (p : Nat) (c : Int64) : Nat := if c ≤ 0 then p else p + c.toInt.toNat
+def spentCu (c : Int64) : Int64 := if c ≤ 0 then c else 0
+
+theorem spent_vm (vm : VmState) : oocVm vm = { vm with pc := spentPc vm.pc vm.cu, cu := spentCu vm.cu } := by
+  unfold oocVm spentPc spentCu; split <;> rfl
+
+/-- **The host stands at the stub of the pure blocks for a guest out of compute at `q`** with `n` units outstanding. -/
+def Spent (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (vmE : VmState) (q n : Nat)
     (st : PackedIrState) (t : State) : Prop :=
-  ∃ u : EmitState, TasksLe (u.allocFaultStub q.toUInt32 0 .outOfCompute).1 (copyS1 ir plan j) ∧
-    Host arch a ir plan fast vmE (finalAt ir plan (u.allocFaultStub q.toUInt32 0 .outOfCompute).2.toNat) n st t
+  ∃ (p r : Nat) (c : Int64), Host arch a ir plan fast vmE (finalAt ir plan (spentTarget (drvTargets ir (drvInp plan)) p.toUInt32).toNat) r st t ∧
+    ArgsIn p.toUInt32 t.cpu.gpr ∧ c.toBitVec = st.vm.cu.toBitVec - BitVec.ofNat 64 r ∧ spentPc p c = q ∧
+    (spentCu c).toBitVec = st.vm.cu.toBitVec - BitVec.ofNat 64 n
+
+theorem Spent.live {q n : Nat} {st : PackedIrState} {t : State} (h : Spent arch a ir plan fast vmE q n st t) :
+    ∃ off r, LiveIn arch a ir plan vmE off st r t := by
+  obtain ⟨p, r, c, C, -⟩ := h
+  exact ⟨_, r, C.rel, C.at_, C.inv.mem⟩
+
+/-- Only registers, memory, frames and the meter balance of the guest count. -/
+theorem Spent.recount {q n n' : Nat} {st st' : PackedIrState} {t : State} (h : Spent arch a ir plan fast vmE q n st t)
+    (h1 : st'.vm.regs = st.vm.regs) (h2 : st'.vm.mem = st.vm.mem) (h3 : st'.vm.frames = st.vm.frames)
+    (h4 : st'.vm.cu.toBitVec - BitVec.ofNat 64 n' = st.vm.cu.toBitVec - BitVec.ofNat 64 n) : Spent arch a ir plan fast vmE q n' st' t := by
+  obtain ⟨p, r, c, C, h5, h6, h7, h8⟩ := h
+  have e : st'.vm.cu.toBitVec - BitVec.ofNat 64 (st'.vm.cu.toBitVec - c.toBitVec).toNat = c.toBitVec := by
+    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    generalize st'.vm.cu.toBitVec = x; generalize c.toBitVec = y; bv_omega
+  exact ⟨p, _, c, X64Native.recount C h1 h2 h3 (e.trans h6), h5, e.symm, h7, h8.trans h4.symm⟩
+
+/-- At the stub, with `n` units outstanding of which none is missing: the guest stops at `p`, or `i` slots on if `i` units are left. -/
+theorem spent_none {p : Nat} {st : PackedIrState} {t : State} (h0 : st.vm.cu ≤ 0)
+    (C : Host arch a ir plan fast vmE (finalAt ir plan (spentTarget (drvTargets ir (drvInp plan)) p.toUInt32).toNat) 0 st t)
+    (h : ArgsIn p.toUInt32 t.cpu.gpr) : Spent arch a ir plan fast vmE p 0 st t :=
+  ⟨p, 0, st.vm.cu, C, h, (BitVec.sub_zero _).symm, by unfold spentPc; rw [ite_eq_left h0], by unfold spentCu; rw [ite_eq_left h0]; exact (BitVec.sub_zero _).symm⟩
+
+theorem spent_some {p i : Nat} {st : PackedIrState} {t : State} (h1 : 1 ≤ i) (hi : i < 2 ^ 31) (h0 : st.vm.cu.toInt = i)
+    (C : Host arch a ir plan fast vmE (finalAt ir plan (spentTarget (drvTargets ir (drvInp plan)) p.toUInt32).toNat) 0 st t)
+    (h : ArgsIn p.toUInt32 t.cpu.gpr) : Spent arch a ir plan fast vmE (p + i) i st t := by
+  have hc : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
+  exact ⟨p, 0, st.vm.cu, C, h, (BitVec.sub_zero _).symm, by unfold spentPc; rw [ite_eq_right hc, h0]; rfl,
+    by unfold spentCu; rw [ite_eq_right hc]; exact (rung_zero h0 hi).symm⟩
+
+/-- At the stub with an empty meter. -/
+theorem spent_empty {p i : Nat} {st : PackedIrState} {t : State} (hi : i < 2 ^ 31) (h0 : st.vm.cu.toInt = i)
+    (C : Host arch a ir plan fast vmE (finalAt ir plan (spentTarget (drvTargets ir (drvInp plan)) p.toUInt32).toNat) i st t)
+    (h : ArgsIn p.toUInt32 t.cpu.gpr) : Spent arch a ir plan fast vmE p i st t :=
+  ⟨p, i, 0, C, h, (rung_zero h0 hi).symm, rfl, (rung_zero h0 hi).symm⟩
 
 /-- The guest at `u` halts some steps on, and the host, live for `st`, reports it. -/
 theorem ends_of_run (X : Setting arch a ir plan fast H) {vmE vm : VmState} {off n k : Nat} {st u : PackedIrState}
@@ -122,27 +158,37 @@ theorem ends_of_run (X : Setting arch a ir plan fast H) {vmE vm : VmState} {off 
   | succ _ _ => omega
 
 /-- **From the stub to the C caller.** -/
-theorem spent_halts (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q n : Nat} {ms : X64Arch.MachineState}
-    {vm' : VmState} (hq : q ≤ ir.numSlots) (h : Spent arch a ir plan fast vmE j q n st ms.1)
+theorem spent_halts (X : Setting arch a ir plan fast H) {q n : Nat} {ms : X64Arch.MachineState}
+    {vm' : VmState} (hq : q ≤ ir.numSlots) (h : Spent arch a ir plan fast vmE q n st ms.1)
     (v1 : vm'.regs = st.vm.regs) (v2 : vm'.pc = q) (v3 : st.vm.cu.toBitVec - BitVec.ofNat 64 n = vm'.cu.toBitVec) :
     ∃ (mt : X64Arch.MachineState) (k : Nat), StepN arch.machine k ms mt ∧ HaltRel a .outOfCompute vm' mt.1 := by
-  obtain ⟨u, hu, C⟩ := h
-  have C' := recount (st' := { st with vm := { st.vm with cu := vm'.cu + 1 } }) (n' := 1) C rfl rfl rfl (by
-    rw [v3]
-    show (vm'.cu + 1).toBitVec - 1#64 = _
+  obtain ⟨p, r, c, C, h5, h6, h7, h8⟩ := h
+  have C' := recount (st' := { st with vm := { st.vm with cu := c + 1 } }) (n' := 1) C rfl rfl rfl (by
+    rw [← h6]
+    show (c + 1).toBitVec - 1#64 = _
     rw [Int64.toBitVec_add]; exact BitVec.add_sub_cancel _ _)
   obtain ⟨HL, hI⟩ := C'.inv.mem
-  exact trap_haltRel (st := { st with vm := { st.vm with cu := vm'.cu + 1 } }) (E := copyS1 ir plan j) (vm' := vm') X.cov.fits X.abi X.room X.img (copy_tasks hj) (refund := 0)
-    ⟨u, _, _, rfl, hu⟩ (by decide) (by decide) hq v1 v2 (by show vm'.cu = vm'.cu + 1 - 1; rw [Int64.add_sub_cancel]) C'.rel C'.at_ hI
+  obtain ⟨o, -, -, x⟩ := ((between_of_memInv (n := 0 + 1) X.abi hI C'.rel C'.at_).2).exitSite X.abi X.room X.img
+  have hp : p ≤ q := by rw [← h7]; unfold spentPc; split <;> omega
+  have hn : ir.numSlots < 2 ^ 32 := by have := fixedIds_lt X.cov.fits; unfold fixedIds at this; omega
+  obtain ⟨k, t, s1, s2⟩ := spent_edge X.cov.fits (vm := { vm' with pc := p, cu := c }) (pc := p.toUInt32) X.abi
+    (exitSite_congr x v1 (by show c = c + 1 - 1; rw [Int64.add_sub_cancel])) (by show p = _; exact (toUInt32_toNat_of_lt (by omega)).symm) C'.at_.1 h5.1 h5.2
+  refine ⟨t, k, s1, ?_⟩
+  have e : oocVm { vm' with pc := p, cu := c } = vm' := by
+    rw [spent_vm]
+    have e1 : spentCu c = vm'.cu := Int64.toBitVec_inj.mp (h8.trans v3)
+    show ({ vm' with pc := spentPc p c, cu := spentCu c } : VmState) = vm'
+    rw [h7, ← v2, e1]
+  rwa [e] at s2
 
 /-- So the guest that stands there is matched, and so is one at `u` that halts with the registers of `st`. -/
-theorem spent_moves (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q n : Nat} {m : X64Arch.MachineState × HostSide}
-    {vm' : VmState} {u : PackedIrState} (hq : q ≤ ir.numSlots) (h : Spent arch a ir plan fast vmE j q n st m.1.1) (hg : HaltsAt ir sys .outOfCompute vm' u)
+theorem spent_moves (X : Setting arch a ir plan fast H) {q n : Nat} {m : X64Arch.MachineState × HostSide}
+    {vm' : VmState} {u : PackedIrState} (hq : q ≤ ir.numSlots) (h : Spent arch a ir plan fast vmE q n st m.1.1) (hg : HaltsAt ir sys .outOfCompute vm' u)
     (v1 : vm'.regs = st.vm.regs) (v2 : vm'.pc = q) (v3 : st.vm.cu.toBitVec - BitVec.ofNat 64 n = vm'.cu.toBitVec) :
     Moves arch a ir plan fast H vm0 u m := by
-  obtain ⟨mt, k, r1, r2⟩ := spent_halts X hj hq h v1 v2 v3
-  obtain ⟨w, -, C⟩ := h
-  exact .inr (ends_of_run X (.now hg) (.refl _ _) (by decide) ⟨C.rel, C.at_, C.inv.mem⟩ (m' := (mt, m.2)) (X64Arch.stepN_oracle_of_machine arch H m.2 r1) r2)
+  obtain ⟨mt, k, r1, r2⟩ := spent_halts X hq h v1 v2 v3
+  obtain ⟨_, _, L⟩ := h.live
+  exact .inr (ends_of_run X (.now hg) (.refl _ _) (by decide) L (m' := (mt, m.2)) (X64Arch.stepN_oracle_of_machine arch H m.2 r1) r2)
 
 /-! ## The site of a state -/
 
@@ -166,6 +212,23 @@ theorem id_at (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.si
   obtain ⟨q1, q2⟩ := d3 _ h1 h3
   exact ⟨Nat.lt_of_lt_of_le h3 d1, q1, q2⟩
 
+/-- The stub's entries are in the image. -/
+theorem spent_id (X : Setting arch a ir plan fast H) (pc : UInt32) :
+    IdAt (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable (spentTarget (drvTargets ir (drvInp plan)) pc) := by
+  have hf := fixedIds_lt X.cov.fits
+  have L5 := compiled_oocPureShared X.cov.fits
+  have L6 := compiled_oocPureWide X.cov.fits
+  have e5 : (drvTargets ir (drvInp plan)).oocPureShared.toNat = ir.numSlots + 5 := fixed_toNat ir (drvInp plan) hf (by decide)
+  have e6 : (drvTargets ir (drvInp plan)).oocPureWide.toNat = ir.numSlots + 6 := fixed_toNat ir (drvInp plan) hf (by decide)
+  unfold spentTarget
+  split
+  · exact ⟨by rw [e5]; exact L5.lt, by rw [e5]; exact L5.valid.1, by rw [e5]; exact L5.inside⟩
+  · exact ⟨by rw [e6]; exact L6.lt, by rw [e6]; exact L6.valid.1, by rw [e6]; exact L6.inside⟩
+
+/-- Every state of the copy has the driver's targets. -/
+theorem copy_targets (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) : s.targets = drvTargets ir (drvInp plan) := by
+  rw [w.targets, markTargetHere_targets]; exact sOoc_targets ir (drvInp plan) j
+
 /-! ## The runs -/
 
 /-- **The door of a macro.** -/
@@ -173,28 +236,21 @@ theorem enter_run_vec (X : Setting arch a ir plan fast H) (hj : j < plan.coldOoc
     (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (enter s q))
     (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧
-      ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE j q 0 st mt.1) ∨
+      ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE q 0 st mt.1) ∨
         (¬ st.vm.cu ≤ 0 ∧ Host arch a ir plan fast vmE (offAt ir plan (enter s q)) 0 st mt.1)) := by
   obtain ⟨s1, s2, s3⟩ := steps_enter (L := L) (B := fixedIds ir (drvInp plan)) s q
   have G := site_of X hj w (U.back s1 s2 s3)
   have G' := site_of X hj (w.trans s3) U
-  have ecb : (enter s q).cb = door s.cb (s.allocFaultStub q.toUInt32 0 .outOfCompute).2 := by
-    unfold enter; rw [X64LayoutProofs.withCb_cb, X64DriverWalk.allocFaultStub_cb]
-  have z := G'.small.1
-  have zU := U.tidy.size
-  have ez : (enter s q).targetOffs.size = (s.allocFaultStub q.toUInt32 0 .outOfCompute).1.targetOffs.size := by unfold enter; rw [withCb_tasks]
-  obtain ⟨i1, i2⟩ := fault_id s q.toUInt32 0 .outOfCompute 0 0 G.good.skip (by rw [← ez]; exact z)
-  have hid := id_at X hj (id := (s.allocFaultStub q.toUInt32 0 .outOfCompute).2) (by rw [i1]; exact G.good.base) (by rw [i1]; omega)
+  have ecb : (enter s q).cb = emitSpentGate s.cb (drvTargets ir (drvInp plan)) q.toUInt32 := by
+    unfold enter; rw [withTargets_eq, X64LayoutProofs.withCb_cb, copy_targets w]
   have ext := G'.ext
   rw [ecb] at ext
-  obtain ⟨k, mt, r1, rv, r2⟩ := door_host_vec (a := arch) (offs := (compileX64CodeBuf ir plan).2) (tid := (mkFixedTargets ir.numSlots).pcTable)
-    (wf_compiled X.cov.fits) X.cov.fits.bytes G.good.wf hid ext C
+  obtain ⟨k, mt, r1, rv, ra, r2⟩ := spentGate_host (a := arch) (offs := (compileX64CodeBuf ir plan).2) (tid := (mkFixedTargets ir.numSlots).pcTable)
+    (wf_compiled X.cov.fits) X.cov.fits.bytes G.good.wf (spent_id X _) ext C
   refine ⟨k, mt, r1, rv, ?_⟩
   by_cases h0 : st.vm.cu ≤ 0
   · rw [ite_eq_left h0] at r2
-    refine .inl ⟨h0, s, ?_, r2⟩
-    refine TasksLe.trans ?_ U.walk.tasks
-    unfold enter; exact .of_eq (by rw [withCb_tasks]) (by rw [withCb_tasks]) (by rw [withCb_tasks]) (by rw [withCb_tasks]) (by rw [withCb_tasks])
+    exact .inl ⟨h0, spent_none h0 r2 ra⟩
   · rw [ite_eq_right h0] at r2
     exact .inr ⟨h0, by unfold offAt; rw [ecb]; exact r2⟩
 
@@ -202,7 +258,7 @@ theorem enter_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDesc
     (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (enter s q))
     (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧
-      ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE j q 0 st mt.1) ∨
+      ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE q 0 st mt.1) ∨
         (¬ st.vm.cu ≤ 0 ∧ Host arch a ir plan fast vmE (offAt ir plan (enter s q)) 0 st mt.1)) :=
   have ⟨k, mt, hs, _, C⟩ := enter_run_vec X hj w U C
   ⟨k, mt, hs, C⟩
@@ -212,7 +268,7 @@ theorem tick_run_vec (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocD
     (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (tick s q))
     (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧
-      ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE j q 0 st mt.1) ∨
+      ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE q 0 st mt.1) ∨
         (¬ st.vm.cu ≤ 0 ∧ Host arch a ir plan fast vmE (offAt ir plan (tick s q)) 1 st mt.1)) := by
   have et : tick s q = (enter s q).withCb fun b => pay b 1 := by
     rcases s with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
@@ -234,7 +290,7 @@ theorem tick_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs
     (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (tick s q))
     (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧
-      ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE j q 0 st mt.1) ∨
+      ((st.vm.cu ≤ 0 ∧ Spent arch a ir plan fast vmE q 0 st mt.1) ∨
         (¬ st.vm.cu ≤ 0 ∧ Host arch a ir plan fast vmE (offAt ir plan (tick s q)) 1 st mt.1)) :=
   have ⟨k, mt, hs, _, C⟩ := tick_run_vec X hj w U C
   ⟨k, mt, hs, C⟩
@@ -244,57 +300,53 @@ theorem rung_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs
     (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (rungAt s k q)) (hL : ∀ i ∈ L, i < s.targetOffs.size)
     (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
     ∃ (i : Nat) (mt : X64Arch.MachineState), StepN arch.machine i ms mt ∧
-      ((st.vm.cu.toInt = k ∧ Spent arch a ir plan fast vmE j q k st mt.1) ∨
+      ((st.vm.cu.toInt = k ∧ Spent arch a ir plan fast vmE q k st mt.1) ∨
         (st.vm.cu.toInt ≠ k ∧ Host arch a ir plan fast vmE (offAt ir plan (rungAt s k q)) 0 st mt.1)) := by
   obtain ⟨-, -, s3⟩ := steps_rung (L := L) (B := fixedIds ir (drvInp plan)) s q k
   have G := site_of X hj w (U.back (steps_rung (L := L) (B := 0) s q k).1 (steps_rung (L := L) (B := 0) s q k).2.1 s3)
   have G' := site_of X hj (w.trans s3) U
   -- the pieces of the rung
-  obtain ⟨u, hu⟩ : ∃ u, u = s.allocFaultStub q.toUInt32 0 .outOfCompute := ⟨_, rfl⟩
-  obtain ⟨x, hx⟩ : ∃ x, x = u.1.allocTarget.1.withCb fun b => rung b k u.2 u.1.allocTarget.2 := ⟨_, rfl⟩
-  have eR : rungAt s k q = x.markTargetHere u.1.allocTarget.2 := by rw [hx, hu]; rfl
-  have wu : Walk (fixedIds ir (drvInp plan)) s u.1 := by rw [hu]; infer_instance
-  have wx : ∀ B, Walk B u.1 x := fun B => by rw [hx]; infer_instance
-  have tx : Tidy u.1.allocTarget.1 (x.markTargetHere u.1.allocTarget.2) := by rw [hx]; infer_instance
+  obtain ⟨x, hx⟩ : ∃ x, x = s.allocTarget.1.withCb fun b => emitRung b (drvTargets ir (drvInp plan)) k q.toUInt32 s.allocTarget.2 := ⟨_, rfl⟩
+  have eR : rungAt s k q = x.markTargetHere s.allocTarget.2 := by
+    rw [hx, ← copy_targets (w.trans (inferInstance : Walk _ s s.allocTarget.1))]
+    show (s.allocTarget.1.withTargets fun b t => emitRung b t k q.toUInt32 s.allocTarget.2).markTargetHere s.allocTarget.2 = _
+    rw [withTargets_eq]
+  have wx : ∀ B, Walk B s.allocTarget.1 x := fun B => by rw [hx]; infer_instance
+  have tx : Tidy s.allocTarget.1 (x.markTargetHere s.allocTarget.2) := by rw [hx]; infer_instance
   rw [eR] at U G' ⊢
   have z' := G'.small.1
   have zU := U.tidy.size
   rw [mark_size] at z' zU
-  have zx : u.1.targetOffs.size + 1 ≤ x.targetOffs.size := by have := tx.size; rwa [mark_size, alloc_size] at this
-  obtain ⟨i1, i2⟩ := fault_id s q.toUInt32 0 .outOfCompute 0 0 G.good.skip (by rw [← hu]; omega)
-  rw [← hu] at i1 i2
+  have zx : s.targetOffs.size + 1 ≤ x.targetOffs.size := by have := tx.size; rwa [mark_size, alloc_size] at this
   have gx : Small x := by have := G'.small; unfold Small at this ⊢; rwa [mark_size, markTargetHere_cb] at this
-  have gu := wu.good ((wx (fixedIds ir (drvInp plan))).small gx) G.good
-  obtain ⟨n1, n2⟩ := fresh_stub gu tx (by rw [mark_size]; exact z')
-  have Gx := (wx (fixedIds ir (drvInp plan))).good gx gu
+  obtain ⟨n1, n2⟩ := fresh_stub G.good tx (by rw [mark_size]; exact z')
+  have Gx := ((inferInstance : Walk (fixedIds ir (drvInp plan)) s s.allocTarget.1).trans (wx _)).good gx G.good
   have hB := G.good.base
-  have ecb : x.cb = rung s.cb k u.2 u.1.allocTarget.2 := by
-    rw [hx, X64LayoutProofs.withCb_cb, X64DriverWalk.allocTarget_cb, hu, X64DriverWalk.allocFaultStub_cb]
+  have ecb : x.cb = emitRung s.cb (drvTargets ir (drvInp plan)) k q.toUInt32 s.allocTarget.2 := by
+    rw [hx, X64LayoutProofs.withCb_cb, X64DriverWalk.allocTarget_cb]
   have ext := G'.ext
   rw [markTargetHere_cb, ecb] at ext
   obtain ⟨i, mt, r1, r2⟩ := rung_host (a := arch) (offs := (compileX64CodeBuf ir plan).2) (tid := (mkFixedTargets ir.numSlots).pcTable)
-    (wf_compiled X.cov.fits) X.cov.fits.bytes G.good.wf hk (id_at X hj (by rw [i1]; exact hB) (by rw [i1]; omega))
+    (wf_compiled X.cov.fits) X.cov.fits.bytes G.good.wf hk (spent_id X _)
     (id_at X hj (by rw [n1]; omega) (by rw [n1]; omega)) ext C
-  refine ⟨i, mt, r1, r2.imp (fun ⟨e, r⟩ => ⟨e, s, ?_, by rw [← hu]; exact r⟩) fun ⟨e, r⟩ => ⟨e, ?_⟩⟩
-  · rw [← hu]
-    exact ((wx 0).tasks.trans (mark_tasksLe x _)).trans U.walk.tasks
-  · have hl := U.label X.cov.fits hj (by rw [n1]; omega) (by rw [n1]; omega) (fun hm => by have := hL _ hm; omega) Gx.skip Gx.wf n2
-    unfold offAt at hl ⊢
-    rw [markTargetHere_cb, ← hl]; exact r
+  refine ⟨i, mt, r1, r2.imp (fun ⟨e, ra, r⟩ => ⟨e, spent_empty hk e r ra⟩) fun ⟨e, r⟩ => ⟨e, ?_⟩⟩
+  have hl := U.label X.cov.fits hj (by rw [n1]; omega) (by rw [n1]; omega) (fun hm => by have := hL _ hm; omega) Gx.skip Gx.wf n2
+  unfold offAt at hl ⊢
+  rw [markTargetHere_cb, ← hl]; exact r
 
 /-- **The rungs.** The guest runs out at one of the slots `f 1 .. f n`, or the host is behind them all. -/
-theorem ladder_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {f : Nat → Nat} :
-    ∀ (n : Nat), n < 2 ^ 31 → Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s → Upto ir plan j L (ladder s f n) →
+theorem rungs_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {f : Nat → Nat} :
+    ∀ (n : Nat), n < 2 ^ 31 → Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s → Upto ir plan j L (s.rungs f n) →
     (∀ i ∈ L, i < s.targetOffs.size) → 0 < st.vm.cu.toInt → Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1 →
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧
-      ((∃ i, 1 ≤ i ∧ i ≤ n ∧ st.vm.cu.toInt = i ∧ Spent arch a ir plan fast vmE j (f i) i st mt.1) ∨
-        ((n : Int) < st.vm.cu.toInt ∧ Host arch a ir plan fast vmE (offAt ir plan (ladder s f n)) 0 st mt.1))
+      ((∃ i, 1 ≤ i ∧ i ≤ n ∧ st.vm.cu.toInt = i ∧ Spent arch a ir plan fast vmE (f i) i st mt.1) ∨
+        ((n : Int) < st.vm.cu.toInt ∧ Host arch a ir plan fast vmE (offAt ir plan (s.rungs f n)) 0 st mt.1))
   | 0, _, _, _, _, hcu, C => ⟨0, ms, .zero _, .inr ⟨hcu, C⟩⟩
   | n + 1, hn, w, U, hL, hcu, C => by
-    have U1 := U.back (steps_rung (L := L) (B := 0) (ladder s f n) (f (n + 1)) (n + 1)).1
-      (steps_rung (L := L) (B := 0) (ladder s f n) (f (n + 1)) (n + 1)).2.1 (steps_rung (L := L) (ladder s f n) (f (n + 1)) (n + 1)).2.2
-    obtain ⟨l1, -, l3⟩ := steps_ladder (L := L) (B := fixedIds ir (drvInp plan)) s f n
-    obtain ⟨k, mt, r1, r2⟩ := ladder_run X hj n (by omega) w U1 hL hcu C
+    have U1 := U.back (steps_rung (L := L) (B := 0) (s.rungs f n) (f (n + 1)) (n + 1)).1
+      (steps_rung (L := L) (B := 0) (s.rungs f n) (f (n + 1)) (n + 1)).2.1 (steps_rung (L := L) (s.rungs f n) (f (n + 1)) (n + 1)).2.2
+    obtain ⟨l1, -, l3⟩ := steps_rungs (L := L) (B := fixedIds ir (drvInp plan)) s f n
+    obtain ⟨k, mt, r1, r2⟩ := rungs_run X hj n (by omega) w U1 hL hcu C
     rcases r2 with ⟨i, h1, h2, h3, h4⟩ | ⟨h1, h2⟩
     · exact ⟨k, mt, r1, .inl ⟨i, h1, by omega, h3, h4⟩⟩
     obtain ⟨k', mu, t1, t2⟩ := rung_run X hj hn (w.trans l3) U (fun i hi => Nat.lt_of_lt_of_le (hL i hi) l1.size) h2
@@ -303,6 +355,49 @@ theorem ladder_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDes
     · exact .inl ⟨n + 1, by omega, Nat.le_refl _, e, t⟩
     · exact .inr ⟨by omega, t⟩
 
+theorem inRow_at {f : Nat → Nat} {n : Nat} (h : EmitState.inRow f n = true) : 0 < f 1 ∧ ∀ i, 1 ≤ i → i ≤ n → f i = f 1 - 1 + i := by
+  unfold EmitState.inRow at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range, beq_iff_eq] at h
+  obtain ⟨-, h1, h2⟩ := h
+  refine ⟨h1, fun i hi hn => ?_⟩
+  have := h2 (i - 1) (by omega)
+  rw [Nat.sub_add_cancel hi] at this
+  omega
+
+/-- **The stops of a macro.** The guest runs out at one of the slots `f 1 .. f n`, or it has more than `n` units and the host is behind the check. -/
+theorem ladder_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {f : Nat → Nat} (n : Nat) (hn : n + 1 < 2 ^ 31)
+    (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (ladder s f n))
+    (hL : ∀ i ∈ L, i < s.targetOffs.size) (hcu : 0 < st.vm.cu.toInt) (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧
+      ((∃ i, 1 ≤ i ∧ i ≤ n ∧ st.vm.cu.toInt = i ∧ Spent arch a ir plan fast vmE (f i) i st mt.1) ∨
+        ((n : Int) < st.vm.cu.toInt ∧ Host arch a ir plan fast vmE (offAt ir plan (ladder s f n)) 0 st mt.1)) := by
+  obtain ⟨s1, s2, s3⟩ := steps_ladder (L := L) (B := fixedIds ir (drvInp plan)) s f n
+  cases hr : EmitState.inRow f n with
+  | false =>
+    have e : ladder s f n = s.rungs f n := by unfold ladder EmitState.ladder; rw [hr]; rfl
+    rw [e] at U ⊢
+    exact rungs_run X hj n (by omega) w U hL hcu C
+  | true =>
+    obtain ⟨h1, h2⟩ := inRow_at hr
+    have G := site_of X hj w (U.back s1 s2 s3)
+    have G' := site_of X hj (w.trans s3) U
+    have ecb : (ladder s f n).cb = emitShortGate s.cb (drvTargets ir (drvInp plan)) (f 1 - 1).toUInt32 (n + 1) := by
+      unfold ladder EmitState.ladder
+      rw [hr, ite_eq_left rfl, withTargets_eq, X64LayoutProofs.withCb_cb, copy_targets w]
+    have ext := G'.ext
+    rw [ecb] at ext
+    obtain ⟨k, mt, r1, ra, r2⟩ := shortGate_host (a := arch) (offs := (compileX64CodeBuf ir plan).2) (tid := (mkFixedTargets ir.numSlots).pcTable)
+      hn (wf_compiled X.cov.fits) X.cov.fits.bytes G.good.wf (spent_id X _) ext C
+    refine ⟨k, mt, r1, ?_⟩
+    by_cases h0 : st.vm.cu.toInt < ((n + 1 : Nat) : Int)
+    · rw [ite_eq_left h0] at r2
+      obtain ⟨i, hi⟩ : ∃ i : Nat, st.vm.cu.toInt = i := ⟨st.vm.cu.toInt.toNat, by omega⟩
+      refine .inl ⟨i, by omega, by omega, hi, ?_⟩
+      rw [h2 i (by omega) (by omega)]
+      exact spent_some (by omega) (by omega) hi r2 ra
+    · rw [ite_eq_right h0] at r2
+      exact .inr ⟨by omega, by unfold offAt; rw [ecb]; exact r2⟩
+
 /-- **Both outcomes of a macro.** `tkn` is the verdict of its comparison. The guest runs out within the price of that outcome, or it can pay
     it and the host is behind the rungs. -/
 theorem forked_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {f : Bool → Nat → Nat} {ca ct : Nat} {cmp : CodeBuf → CodeBuf} {cc : X64Cond} {tkn : Bool} (h1 : 1 ≤ ca) (h2 : 1 ≤ ct) (h3 : ca < 2 ^ 31) (h4 : ct < 2 ^ 31)
@@ -310,7 +405,7 @@ theorem forked_run (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDes
     (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j [] (forked s cmp cc f ca ct))
     (hcu : 0 < st.vm.cu.toInt) (C : Host arch a ir plan fast vmE (offAt ir plan s) 0 st ms.1) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧
-      ((∃ i, 1 ≤ i ∧ i < (if tkn then ct else ca) ∧ st.vm.cu.toInt = i ∧ Spent arch a ir plan fast vmE j (f tkn i) i st mt.1) ∨
+      ((∃ i, 1 ≤ i ∧ i < (if tkn then ct else ca) ∧ st.vm.cu.toInt = i ∧ Spent arch a ir plan fast vmE (f tkn i) i st mt.1) ∨
         (((if tkn then ct else ca : Nat) : Int) ≤ st.vm.cu.toInt ∧ Host arch a ir plan fast vmE (offAt ir plan (forked s cmp cc f ca ct)) 0 st mt.1)) := by
   -- the states: both labels, the branch, the rungs of the failing outcome, the jump, the rungs of the other
   obtain ⟨t, ht⟩ : ∃ t, t = s.allocTarget := ⟨_, rfl⟩

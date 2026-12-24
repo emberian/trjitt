@@ -83,6 +83,14 @@ instance grew_withCb {b₀ : CodeBuf} (st : EmitState) (f : CodeBuf → CodeBuf)
     [h : Grew b₀ (f st.cb)] : Grew b₀ (st.withCb f).cb := by
   rw [withCb_cb]; exact h
 
+/-- `withTargets` is `withCb` with the targets of the state. -/
+theorem withTargets_eq (st : EmitState) (f : CodeBuf → FixedTargets → CodeBuf) : st.withTargets f = st.withCb fun b => f b st.targets := by
+  rcases st with ⟨_, _⟩; rfl
+
+instance grew_withTargets {b₀ : CodeBuf} (st : EmitState) (f : CodeBuf → FixedTargets → CodeBuf)
+    [h : Grew b₀ (f st.cb st.targets)] : Grew b₀ (st.withTargets f).cb := by
+  rw [withTargets_eq]; exact grew_withCb st _ (h := h)
+
 theorem setTargetOff_cb (st : EmitState) (tid : UInt32) (off : Nat) :
     (st.setTargetOff tid off).cb = st.cb := by
   rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
@@ -540,6 +548,22 @@ macro "grew_loops3 " b:term : tactic => `(tactic| first
      grew_loops2 $b))
 
 /-! ## The per-block out-of-compute stepper -/
+
+theorem grew_rungAt_self (t : EmitState) (k pc : Nat) : Grew t.cb (t.rungAt k pc).cb := by
+  unfold EmitState.rungAt; dsimp only; infer_instance
+
+theorem grew_rungs_self (t : EmitState) (f : Nat → Nat) : ∀ n, Grew t.cb (t.rungs f n).cb
+  | 0 => .refl _
+  | n + 1 => (grew_rungs_self t f n).trans (grew_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
+
+instance grew_ladder {b₀ : CodeBuf} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Grew b₀ t.cb] : Grew b₀ (t.ladder f n).cb := by
+  unfold EmitState.ladder
+  split
+  · infer_instance
+  · exact h.trans (grew_rungs_self t f n)
+
+instance grew_tick {b₀ : CodeBuf} (t : EmitState) (pc : Nat) [Grew b₀ t.cb] : Grew b₀ (t.tick pc).cb := by
+  unfold EmitState.tick; infer_instance
 
 theorem grew_coldOocGo {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat)
     (targets : FixedTargets) :

@@ -123,14 +123,14 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
     rw [Int64.le_iff_toInt_le] at h; have : ¬ st.vm.cu.toInt ≤ 0 := h; omega
   -- out of compute in front of the slot
   have dry : ∀ {mt : X64Arch.MachineState} {k : Nat} {e : EmitState} {pcN : Nat}, StepN arch.machine k m.1 mt → st.vm.cu ≤ 0 →
-      Spent arch a ir plan fast vmE j st.vm.pc 0 st mt.1 → Goes1 H plan fast vm0 vmE e pcN st m := fun r h0 h =>
-    .after r (.inr (spent_moves X hj (m := (_, m.2)) (Nat.le_of_lt hlt) h (.now (stepPackedIr_cu_le_zero ir sys st h0)) rfl rfl zero_sub))
+      Spent arch a ir plan fast vmE st.vm.pc 0 st mt.1 → Goes1 H plan fast vm0 vmE e pcN st m := fun r h0 h =>
+    .after r (.inr (spent_moves X (m := (_, m.2)) (Nat.le_of_lt hlt) h (.now (stepPackedIr_cu_le_zero ir sys st h0)) rfl rfl zero_sub))
   -- out of compute inside a macro
   have short : ∀ {mt : X64Arch.MachineState} {k cost i q : Nat} {f : Nat → Nat} {next : PackedIrState} {e : EmitState} {pcN : Nat}, StepN arch.machine k m.1 mt →
       1 ≤ i → i < cost → cost ≤ 256 → q ≤ ir.numSlots → st.vm.cu.toInt = i → f i = q →
       stepPackedIr ir sys st = stepMacroCond { st with coldMidBlock := false } cost f next →
-      Spent arch a ir plan fast vmE j q i st mt.1 → Goes1 H plan fast vm0 vmE e pcN st m := fun r h1 h2 h3 h4 h5 h6 h7 h =>
-    .after r (.inr (spent_moves X hj (m := (_, m.2)) h4 h (cond_short h1 h2 h5 h7) rfl h6 (rung_zero h5 (by omega))))
+      Spent arch a ir plan fast vmE q i st mt.1 → Goes1 H plan fast vm0 vmE e pcN st m := fun r h1 h2 h3 h4 h5 h6 h7 h =>
+    .after r (.inr (spent_moves X (m := (_, m.2)) h4 h (cond_short h1 h2 h5 h7) rfl h6 (rung_zero h5 (by omega))))
   -- a slot of one unit
   have unit : ir.getSlot st.vm.pc ≠ .empty → opCuMax (ir.getSlot st.vm.pc) = 1 → Local (ir.getSlot st.vm.pc) →
       (∀ {mt : X64Arch.MachineState}, ¬ st.vm.cu ≤ 0 → Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) (tick s st.vm.pc) →
@@ -201,7 +201,7 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
     have hsz : 11 ≤ st.vm.regs.size := C.rel.1.2.1
     rcases p2 with ⟨g0, p2⟩ | ⟨g0, p2⟩
     · obtain ⟨vm', q3, q4⟩ := pair_dry X G.cacheless hp hlt hcold hsz q1 g0
-      obtain ⟨mu, k3, q5, q6⟩ := spent_halts (vm' := st1.vm) X hj (Nat.le_of_lt lt2) p2 rfl C1.pc zero_sub
+      obtain ⟨mu, k3, q5, q6⟩ := spent_halts (vm' := st1.vm) X (Nat.le_of_lt lt2) p2 rfl C1.pc zero_sub
       exact ends q3 q4 (by decide) (run2.trans (X64Arch.stepN_oracle_of_machine arch H m.2 q5)) q6
     · have hp1 := C1.pc
       have E := op_end (m := (m2, m.2)) (st := st1) X hj hv1 (wx.trans o2.2.2) (by rw [hp1]; exact U3) rfl (by rw [hp1]; exact h2.copy2) (by rw [hp1]; exact lt2) C1.cold g0 p2
@@ -353,10 +353,9 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
           cases w32 <;> cases isImm <;>
             simp only [stepOpView, evalAlu32, evalAlu64, fusedWritesDst, h1', Bool.false_eq_true, ↓reduceIte] <;> exact ⟨_, rfl, rfl, rfl, rfl⟩
         obtain ⟨vm', g1, g2, g3, g4⟩ := hv
-        obtain ⟨u, hu, Cu⟩ := q2
-        have Cs := recount (st' := st) (n' := 1) Cu rfl rfl rfl (by
+        have Cs := q2.recount (st' := st) (n' := 1) rfl rfl rfl (by
           show st.vm.cu.toBitVec - _ = (st.vm.cu - 1).toBitVec - _; rw [zero_sub, Int64.toBitVec_sub]; rfl)
-        exact spent_moves X hj (m := (mu, m.2)) (by have := hBd.le; omega) ⟨u, hu, Cs⟩ (.now g1) g2 g3 (by rw [g4, Int64.toBitVec_sub]; rfl)
+        exact spent_moves X (m := (mu, m.2)) (by have := hBd.le; omega) Cs (.now g1) g2 g3 (by rw [g4, Int64.toBitVec_sub]; rfl)
       · have h1' : ¬ (st.vm.cu - 1) ≤ 0 := h1
         have hcu2 : (2 : Int) ≤ st.vm.cu.toInt := by
           rw [Int64.le_iff_toInt_le, hcu1] at h1'; have : ¬ (st.vm.cu.toInt - 1 ≤ 0) := h1'; omega
@@ -418,7 +417,7 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
         (∀ {m1 : X64Arch.MachineState}, ¬ st.vm.cu ≤ 0 → Upto ir plan j [] y → Host arch a ir plan fast vmE (offAt ir plan (enter s st.vm.pc)) 0 st m1.1 →
           ∃ (k' : Nat) (mt : X64Arch.MachineState), StepN arch.machine k' m1 mt ∧
             ((∃ i, 1 ≤ i ∧ i < RegMacro.price ct ca (RegMacro.verdict st.vm k r0 r1 r2 a0 a1) ∧ st.vm.cu.toInt = i ∧
-                Spent arch a ir plan fast vmE j (RegMacro.stopAt k (IrOpView.macroOp k sp ct ca r0 r1 r2 r3 a0 a1).slotSpan (decodeMacroCu ct) (RegMacro.nextJcc ir st.vm.pc)
+                Spent arch a ir plan fast vmE (RegMacro.stopAt k (IrOpView.macroOp k sp ct ca r0 r1 r2 r3 a0 a1).slotSpan (decodeMacroCu ct) (RegMacro.nextJcc ir st.vm.pc)
                   (RegMacro.verdict st.vm k r0 r1 r2 a0 a1) st.vm.pc i) i st mt.1) ∨
               (((RegMacro.price ct ca (RegMacro.verdict st.vm k r0 r1 r2 a0 a1) : Nat) : Int) ≤ st.vm.cu.toInt ∧ Host arch a ir plan fast vmE (offAt ir plan y) 0 st mt.1))) →
         Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) (slowOp ir (drvInp plan).info (y.withCb fun b => pay b (opCuMax (.macroOp k sp ct ca r0 r1 r2 r3 a0 a1))) st.vm.pc) ∧
@@ -500,7 +499,7 @@ theorem close_moves (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.si
   obtain ⟨k, mt, r1, r2⟩ := tick_run X hj w (U1.back o.1 o.2.1 o.2.2) C
   refine Moves.trans (m1 := (mt, m.2)) (X64Arch.stepN_oracle_of_machine arch H m.2 r1) ?_
   rcases r2 with ⟨h0, r2⟩ | ⟨h0, r2⟩
-  · exact spent_moves X hj (m := (mt, m.2)) (Nat.le_of_lt hlt) r2 (.now (stepPackedIr_cu_le_zero ir sys st h0)) rfl rfl zero_sub
+  · exact spent_moves X (m := (mt, m.2)) (Nat.le_of_lt hlt) r2 (.now (stepPackedIr_cu_le_zero ir sys st h0)) rfl rfl zero_sub
   have St := site_of X hj w1 (U1.back o.1 o.2.1 o.2.2)
   have ext := (site_of X hj (w1.trans o.2.2) U1).ext
   have hj' : j + 1 ≤ (drvInp plan).info.coldOocDescs.size := hj

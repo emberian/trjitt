@@ -474,19 +474,22 @@ structure StubAt (img : ByteArray) (off : UInt32 → Nat) (short wide epi : UInt
   wideIn : off wide < img.size
   epiIn  : off epi < img.size
 
-/-- **Descriptor, stub and epilogue.** From the descriptor of a pure block, with the block's
-    charge taken from the meter and more than was there, the host returns to the C caller with
-    the exit code, pc and meter of `oocVm`. -/
-theorem desc_haltRel {vm : VmState} {pc cost short wide epi : UInt32} {p kD : Nat}
-    {off : UInt32 → Nat} {bE : CodeBuf} (hwf : AbiWf a) (h0 : ExitSite prof a img vm cost.toNat p s0)
-    (hrip : s0.cpu.rip = a.codeBase.add kD) (hvpc : vm.pc = pc.toNat)
-    (hdesc : ItemsAt img off kD (descItems pc cost short wide))
+/-- What the two entries of the stub read: the packed pc and charge in `edx`, or the pc in `edx` and the charge in `rcx`. -/
+def EntryArgs (off : UInt32 → Nat) (pc cost short wide : UInt32) (k : Nat) (g : Gprs) : Prop :=
+  (k = off short ∧ (pc < 0x400000 ∧ cost < 1024) ∧ (g.get rdx).setWidth 32 = (packColdArgs pc cost).toBitVec) ∨
+    (k = off wide ∧ (g.get rdx).setWidth 32 = BitVec.ofNat 32 pc.toNat ∧ g.get rcx = BitVec.ofNat 64 cost.toNat)
+
+/-- **Stub and epilogue.** At either entry of the stub, with `cost` units taken from the meter and maybe more than was there, the host returns to
+    the C caller with the exit code, pc and meter of `oocVm`. -/
+theorem stub_haltRel {vm : VmState} {pc cost short wide epi : UInt32} {p k : Nat} {g : Gprs}
+    {off : UInt32 → Nat} {bE : CodeBuf} (hwf : AbiWf a) (h0 : ExitSite prof a img vm cost.toNat p s0) (hvpc : vm.pc = pc.toNat)
     (hstub : StubAt img off short wide epi)
-    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
-    ExecSteps prof 1 s0 (fun s1 => ExecReach prof s1 (HaltRel a .outOfCompute (oocVm vm))) := by
+    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) (h : CS a p p false s0 k g [] s)
+    (q1 : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i)) (q2 : g.get rsp = s0.cpu.gpr.get rsp)
+    (q3 : g.get r15 = s0.cpu.gpr.get r15) (hin : EntryArgs off pc cost short wide k g) :
+    ExecReach prof s (HaltRel a .outOfCompute (oocVm vm)) := by
   have hfit := h0.spFits
   have z : RunIn prof a img p s0 := ⟨hwf, h0.env, by omega⟩
-  have hs := CS.start (lo := p) (c := false) (F := []) z hrip (fun f hf => by cases hf)
   obtain ⟨hu, hb⟩ := itemsAt_append.mp hstub.code
   rw [← hstub.wideAt] at hb
   have hpc32 : pc.toNat < 2 ^ 32 := pc.toNat_lt
@@ -526,45 +529,64 @@ theorem desc_haltRel {vm : VmState} {pc cost short wide epi : UInt32} {p kD : Na
         (w _ (by omega) (by omega)).trans hsv.r13, (w _ (by omega) (by omega)).trans hsv.r12,
         (w _ (by omega) (by omega)).trans hsv.rbp, (w _ (by omega) (by omega)).trans hsv.rbx,
         (w _ (by omega) (by omega)).trans hsv.ret⟩ }
-  unfold descItems at hdesc
-  split at hdesc
+  rcases hin with ⟨rfl, hp, hd⟩ | ⟨rfl, hd, hc⟩
   · -- one packed immediate, unpacked by the shared entry
-    rename_i hp
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
-    obtain ⟨d1, d2, -⟩ := hdesc
     simp only [unpackItems, ItemsAt] at hu
     obtain ⟨u1, u2, u3, -⟩ := hu
     obtain ⟨m1, m2⟩ := unpack_packColdArgs pc cost hp.1 hp.2
-    refine (hs.mov32ri z rdx (packColdArgs pc cost) d1).mono fun s1 h1 => ?_
-    kit_norm at h1
-    krun h1.jmp z (off short) hstub.shortIn d2 => s2 h2
-    krun h2.mov32rr z rcx rdx u1 => s3 h3
+    krun h.mov32rr z rcx rdx u1 => s3 h3
     krun h3.shr32 z rcx 22 (by decide) (by decide) u2 => s4 h4
     krun h4.and32 z rdx 0x3fffff u3 => s5 h5
-    refine finish s5 _ (h5.cast ?_ rfl (fun _ hf => hf)) ?_ ?_ (fun i => ?_) rfl rfl
+    refine finish s5 _ (h5.cast ?_ rfl (fun _ hf => hf)) ?_ ?_ (fun i => ?_) q2 q3
     · rw [hstub.wideAt]
       simp [itemsLen, unpackItems, Item.len, Nat.add_assoc]
-    · change BitVec.setWidth 32 (BitVec.setWidth 64 (BitVec.setWidth 32
-        (BitVec.setWidth 64 (packColdArgs pc cost).toBitVec) &&& (0x3fffff : Int32).toBitVec)) = _
-      rw [setWidth_round, setWidth_round]
+    · change BitVec.setWidth 32 (BitVec.setWidth 64 (BitVec.setWidth 32 (g.get rdx) &&& (0x3fffff : Int32).toBitVec)) = _
+      rw [hd, setWidth_round]
       have e := congrArg UInt32.toBitVec m1
       rw [UInt32.toBitVec_and] at e
       exact e.trans (by rw [← zext32 pc, setWidth_round])
-    · change BitVec.setWidth 64 (BitVec.setWidth 32 (BitVec.setWidth 64 (BitVec.setWidth 32
-        (BitVec.setWidth 64 (packColdArgs pc cost).toBitVec))) >>> (22 : UInt8).toNat) = _
-      rw [setWidth_round, setWidth_round, ← u32_ext cost]
+    · change BitVec.setWidth 64 (BitVec.setWidth 32 (BitVec.setWidth 64 (BitVec.setWidth 32 (g.get rdx))) >>> (22 : UInt8).toNat) = _
+      rw [hd, setWidth_round, ← u32_ext cost]
       congr 1
       exact congrArg UInt32.toBitVec m2
-    · match i with
+    · rw [← q1 i]
+      match i with
       | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl
+  · exact finish s g h hd hc q1 q2 q3
+
+/-- **Descriptor, stub and epilogue.** From the descriptor of a pure block, with the block's
+    charge taken from the meter and more than was there, the host returns to the C caller with
+    the exit code, pc and meter of `oocVm`. -/
+theorem desc_haltRel {vm : VmState} {pc cost short wide epi : UInt32} {p kD : Nat}
+    {off : UInt32 → Nat} {bE : CodeBuf} (hwf : AbiWf a) (h0 : ExitSite prof a img vm cost.toNat p s0)
+    (hrip : s0.cpu.rip = a.codeBase.add kD) (hvpc : vm.pc = pc.toNat)
+    (hdesc : ItemsAt img off kD (descItems pc cost short wide))
+    (hstub : StubAt img off short wide epi)
+    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
+    ExecSteps prof 1 s0 (fun s1 => ExecReach prof s1 (HaltRel a .outOfCompute (oocVm vm))) := by
+  have hfit := h0.spFits
+  have z : RunIn prof a img p s0 := ⟨hwf, h0.env, by omega⟩
+  have hs := CS.start (lo := p) (c := false) (F := []) z hrip (fun f hf => by cases hf)
+  unfold descItems at hdesc
+  split at hdesc
+  · rename_i hp
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
+    obtain ⟨d1, d2, -⟩ := hdesc
+    refine (hs.mov32ri z rdx (packColdArgs pc cost) d1).mono fun s1 h1 => ?_
+    refine ExecReach.trans (ExecReach.of_steps (h1.jmp z (off short) hstub.shortIn d2)) ?_
+    intro s2 h2
+    exact stub_haltRel hwf h0 hvpc hstub hemE h2 (fun i => gprs_get_set_ne _ (Ne.symm (hostReg_ne_rdx i)) _) (gprs_get_set_ne _ (by decide) _)
+      (gprs_get_set_ne _ (by decide) _) (.inl ⟨rfl, hp, by rw [gprs_get_set_self]; exact setWidth_round _⟩)
   · obtain ⟨d1, d2, d3, -⟩ := hdesc
     refine (hs.mov32ri z rdx pc d1).mono fun s1 h1 => ?_
-    kit_norm at h1
-    krun h1.mov32ri z rcx cost d2 => s2 h2
-    krun h2.jmp z (off wide) hstub.wideIn d3 => s3 h3
-    refine finish s3 _ h3 (zext32 pc) (u32_ext cost) (fun i => ?_) rfl rfl
-    match i with
-    | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl
+    refine ExecReach.trans (ExecReach.of_steps (h1.mov32ri z rcx cost d2)) ?_
+    intro s2 h2
+    refine ExecReach.trans (ExecReach.of_steps (h2.jmp z (off wide) hstub.wideIn d3)) ?_
+    intro s3 h3
+    exact stub_haltRel hwf h0 hvpc hstub hemE h3
+      (fun i => (gprs_get_set_ne _ (Ne.symm (hostReg_ne_rcx i)) _).trans (gprs_get_set_ne _ (Ne.symm (hostReg_ne_rdx i)) _))
+      ((gprs_get_set_ne _ (by decide) _).trans (gprs_get_set_ne _ (by decide) _)) ((gprs_get_set_ne _ (by decide) _).trans (gprs_get_set_ne _ (by decide) _))
+      (.inr ⟨rfl, by rw [gprs_get_set_ne _ (by decide), gprs_get_set_self]; exact zext32 pc, by rw [gprs_get_set_self]; exact u32_ext cost⟩)
 
 end Run
 
@@ -717,6 +739,29 @@ theorem ooc_edge (h : DriverFits ir plan) {arch : X64Arch} {vmE : VmState} {cfg 
     (descAt_compiled h hj hp) (stubAt_compiled h) (epilogueAt_compiled h)) ms.2
   obtain ⟨k, t, hk, ht⟩ := of_execReach arch hrest m.2
   exact ⟨0 + 1 + k, t, by omega, hm.trans hk, ht⟩
+
+/-- **The stub, entered with nothing to refund.** The host stands at the entry for `pc` with the pc in `edx` and what is left of the meter in its
+    register: it returns to the C caller in `HaltRel` for a guest that goes on from `pc` for as long as its units last. -/
+theorem spent_edge (h : DriverFits ir plan) {arch : X64Arch} {vm : VmState} {pc : UInt32} {p : Nat} {ms : X64Arch.MachineState} (hwf : AbiWf a)
+    (x : ExitSite arch.profile a (compileX64 ir plan).code vm 0 p ms.1) (hvpc : vm.pc = pc.toNat)
+    (hrip : ms.1.cpu.rip = a.codeBase.add (finalAt ir plan (spentTarget (drvTargets ir (drvInp plan)) pc).toNat))
+    (hd : ms.1.cpu.gpr.get rdx = pc.toBitVec.setWidth 64) (hc : ¬ pc < 0x400000 → ms.1.cpu.gpr.get rcx = 0#64) :
+    ∃ k t, StepN arch.machine k ms t ∧ HaltRel a .outOfCompute (oocVm vm) t.1 := by
+  have hfit := x.spFits
+  have z : RunIn arch.profile a (compileX64 ir plan).code p ms.1 := ⟨hwf, x.env, by omega⟩
+  have hs := CS.start (lo := p) (c := false) (F := []) z hrip (fun f hf => by cases hf)
+  refine of_execReach arch (stub_haltRel (cost := 0) hwf x hvpc (stubAt_compiled h) (epilogueAt_compiled h) hs (fun _ => rfl) rfl rfl ?_) ms.2
+  unfold spentTarget
+  by_cases hp : pc < 0x400000
+  · refine .inl ⟨?_, ⟨hp, by decide⟩, ?_⟩
+    · rw [ite_eq_left hp, land_fixed h (by decide)]
+      show finalAt ir plan (ir.numSlots + 5).toUInt32.toNat = _
+      rw [fixed_toNat ir (drvInp plan) (fixedIds_lt h) (by decide)]
+    · rw [hd, setWidth_round]; unfold packColdArgs; simp
+  · refine .inr ⟨?_, by rw [hd]; exact zext32 pc, hc hp⟩
+    rw [ite_eq_right hp, land_fixed h (by decide)]
+    show finalAt ir plan (ir.numSlots + 6).toUInt32.toNat = _
+    rw [fixed_toNat ir (drvInp plan) (fixedIds_lt h) (by decide)]
 
 /-- The caller's view of a halt depends on the exit code, the pc and the meter only. -/
 theorem observed_of_same {vm vm' : VmState} {t : State}
@@ -906,6 +951,7 @@ end Header
 #trjitt_verify_axioms stubAt_compiled
 #trjitt_verify_axioms descAt_compiled
 #trjitt_verify_axioms ooc_edge
+#trjitt_verify_axioms spent_edge
 #trjitt_verify_axioms ooc_debit
 #trjitt_verify_axioms pure_desc_ooc
 #trjitt_verify_axioms pure_block_ooc

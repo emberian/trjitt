@@ -1067,6 +1067,20 @@ instance grew_emitColdTransfer {b₀ : CodeBuf} (b : CodeBuf) (pc cu short wide 
   unfold emitColdTransfer
   cases isCall <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
 
+instance grew_emitSpentArgs {b₀ : CodeBuf} (b : CodeBuf) (pc : UInt32) [Grew b₀ b] : Grew b₀ (emitSpentArgs b pc) := by
+  unfold emitSpentArgs; infer_instance
+
+instance grew_emitSpentGate {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) (pc : UInt32) [Grew b₀ b] : Grew b₀ (emitSpentGate b t pc) := by
+  unfold emitSpentGate; infer_instance
+
+instance grew_emitShortGate {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) (pc : UInt32) (n : Nat) [Grew b₀ b] :
+    Grew b₀ (emitShortGate b t pc n) := by
+  unfold emitShortGate; infer_instance
+
+instance grew_emitRung {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) (k : Nat) (pc next : UInt32) [Grew b₀ b] :
+    Grew b₀ (emitRung b t k pc next) := by
+  unfold emitRung; dsimp only; infer_instance
+
 /-- The `jle` over the partial-refund path is patched once the landing is known. -/
 instance grew_emitX64OocPureShared {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) [Grew b₀ b] :
     Grew b₀ (emitX64OocPureShared b t) := by

@@ -55,6 +55,10 @@ theorem Flags.same {s t u : EmitState} (h : Flags s t) (h1 : u.hasWinExtLoad = t
 instance (priority := low) flags_code {s : EmitState} (t : EmitState) (f : CodeBuf → CodeBuf) [h : Flags s t] : Flags s (t.withCb f) := by
   rcases t with ⟨_, _⟩; exact h.same rfl rfl
 
+instance (priority := low) flags_withTargets {s : EmitState} (t : EmitState) (f : CodeBuf → FixedTargets → CodeBuf) [h : Flags s t] :
+    Flags s (t.withTargets f) := by
+  rcases t with ⟨_, _⟩; exact h.same rfl rfl
+
 instance flags_alloc {s : EmitState} (t : EmitState) [h : Flags s t] : Flags s t.allocTarget.1 := by
   rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact h.same rfl rfl
 
@@ -334,6 +338,24 @@ theorem flags_deopt (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTa
   unfold deoptNext
   simp only [Id.run_pure, Id.run_bind]
   (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
+
+
+theorem flags_rungAt_self  (t : EmitState) (k pc : Nat) : Flags t (t.rungAt k pc) := by
+  unfold EmitState.rungAt; simp only [withTargets_eq]; infer_instance
+
+theorem flags_rungs_self  (t : EmitState) (f : Nat → Nat) : ∀ n, Flags t (t.rungs f n)
+  | 0 => .refl _
+  | n + 1 => (flags_rungs_self t f n).trans (flags_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
+
+theorem flags_ladder_self  (t : EmitState) (f : Nat → Nat) (n : Nat) : Flags t (t.ladder f n) := by
+  unfold EmitState.ladder
+  split
+  · rw [withTargets_eq]; infer_instance
+  · exact flags_rungs_self t f n
+
+instance flags_ladder {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Flags s t] : Flags s (t.ladder f n) := h.trans (flags_ladder_self t f n)
+
+instance flags_tick {s : EmitState} (t : EmitState) (pc : Nat) [h : Flags s t] : Flags s (t.tick pc) := by unfold EmitState.tick; infer_instance
 
 theorem flags_coldGo {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
     ∀ (fuel pc : Nat) (st : EmitState), Flags s st → Flags s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)

@@ -72,6 +72,27 @@ theorem walk_deoptPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (s
 
 /-! ## Out-of-compute descriptors -/
 
+theorem walk_rungAt_self {B : Nat} (t : EmitState) (k pc : Nat) : Walk B t (t.rungAt k pc) := by
+  unfold EmitState.rungAt; simp only [withTargets_eq]; infer_instance
+
+theorem walk_rungs_self {B : Nat} (t : EmitState) (f : Nat → Nat) : ∀ n, Walk B t (t.rungs f n)
+  | 0 => .refl _ _
+  | n + 1 => (walk_rungs_self t f n).trans (walk_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
+
+theorem walk_ladder_self {B : Nat} (t : EmitState) (f : Nat → Nat) (n : Nat) : Walk B t (t.ladder f n) := by
+  unfold EmitState.ladder
+  split
+  · rw [withTargets_eq]; infer_instance
+  · exact walk_rungs_self t f n
+
+instance walk_ladder {B : Nat} {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Walk B s t] : Walk B s (t.ladder f n) := h.trans (walk_ladder_self t f n)
+
+instance walk_tick {B : Nat} {s : EmitState} (t : EmitState) (pc : Nat) [h : Walk B s t] : Walk B s (t.tick pc) := by unfold EmitState.tick; infer_instance
+
+instance len_ladder {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Len s t] : Len s (t.ladder f n) :=
+  h.walk (B := 0) (walk_ladder_self t f n)
+
+
 theorem walk_coldOocGo {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
     (ePc : Nat) (targets : FixedTargets) :
     ∀ (fuel pc : Nat) (st : EmitState), Walk B s st →

@@ -103,6 +103,10 @@ theorem Tidy.stub {s t u : EmitState} (h : Tidy s t) (h1 : u.targetOffs.size = t
 instance (priority := low) tidy_code {s : EmitState} (t : EmitState) (f : CodeBuf → CodeBuf) [h : Tidy s t] : Tidy s (t.withCb f) := by
   rcases t with ⟨_, _⟩; exact h.quiet (Nat.le_refl _) rfl rfl rfl rfl rfl
 
+instance (priority := low) tidy_withTargets {s : EmitState} (t : EmitState) (f : CodeBuf → FixedTargets → CodeBuf) [h : Tidy s t] :
+    Tidy s (t.withTargets f) := by
+  rcases t with ⟨_, _⟩; exact h.quiet (Nat.le_refl _) rfl rfl rfl rfl rfl
+
 instance tidy_alloc {s : EmitState} (t : EmitState) [h : Tidy s t] : Tidy s t.allocTarget.1 := by
   obtain ⟨h1, h2, _, h4, h5, h6, h7, _⟩ := allocTarget_facts t
   exact h.quiet (by rw [h1, Array.size_push]; omega) h2 h5 h6 h7 h4

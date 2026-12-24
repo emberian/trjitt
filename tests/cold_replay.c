@@ -347,6 +347,22 @@ int main(void) {
         choose[4].op = 0x1d;
         CHECK(choose, 3, 8, side ? 23 : 7);
     }
+    /* A flag made by a move, a branch over one slot and a move costs two or
+     * three units, so the shared stepper cannot have its block. Stores, a
+     * load that may fault and a division stand around it, and a block has
+     * two of them: every slot of the copy is a place to run out. */
+    for (unsigned c = 0; c < 4; c++) {
+        static const uint8_t ops[] = {0x15, 0x55, 0x25, 0xa5};
+        const Insn flags[] = {
+            {0x7b, 0x21, 0, 0}, {0xb7, 4, 0, 1}, {ops[c], 2, 1, 23}, {0xb7, 4, 0, 0},
+            {0x7b, 0x41, 8, 0}, {0x79, 0x15, 16, 0}, {0x3f, 0x25, 0, 0},
+            {0xb7, 6, 0, 1}, {ops[c], 5, 1, 1}, {0xb7, 6, 0, 0},
+            {0x37, 5, 0, 10}, {0x7b, 0x61, 24, 0}, {0x0f, 0x64, 0, 0}, {0xbf, 0x40, 0, 0}, EXIT_INSN
+        };
+        static const uint64_t with[] = {0, 1, 22, 23, 24, UINT64_MAX};
+        for (unsigned v = 0; v < sizeof with / sizeof *with; v++)
+            for (unsigned n = 0; n <= 32; n += 8) CHECK(flags, 3, n, with[v]);
+    }
     /* Cross both the short refund and dictionary index limits. A short
      * input forces deopt, then the second store faults after the first. */
     Insn *longrun = calloc(65540, sizeof(Insn));

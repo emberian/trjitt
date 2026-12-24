@@ -69,8 +69,7 @@ def keyCopy (tl : UInt32) (s : EmitState) (pc : Nat) (a b : Sbpf.Reg) (oa ob : I
 section Go
 
 /-- The pieces as the emitter writes them. -/
-theorem tick_fold (s : EmitState) (q : Nat) : (s.allocFaultStub q.toUInt32 0 .outOfCompute).1.withCb (fun b => emitAlu64ri32 (emitJccFixup
-    (emitTest64rr b x64Cu x64Cu) .le (s.allocFaultStub q.toUInt32 0 .outOfCompute).2) .sub x64Cu 1) = tick s q := rfl
+theorem tick_fold (s : EmitState) (q : Nat) : s.tick q = tick s q := rfl
 
 theorem left_fold (tl : UInt32) (s : EmitState) (pc i : Nat) (r : Sbpf.Reg) (o : Int32) :
     ((tick s (pc + i)).allocFaultStub (pc + i).toUInt32 0 .accessViolation 8 faultKindLoadAv).1.withCb (fun b => emitMovqXmmFromGpr (emitMov64rm
@@ -107,8 +106,6 @@ theorem go_key (h : pc < e) {ws ws' r2 r3 wa wb ta tb : UInt8} {a0 a1 : UInt32} 
   rw [e]
   unfold keyCopy
   generalize keyRounds T.translateLoad s pc a b oa ob 4 = R
-  unfold tick
-  rw [withCb_withCb]
   rfl
 
 end Go
@@ -196,6 +193,11 @@ theorem host_less {off k n : Nat} {t : State} (C : Host arch a ir plan fast vmE 
     simp only [BitVec.toNat_sub, BitVec.toNat_ofNat]
     omega)
 
+theorem spent_less {q k : Nat} {t : State} (h : Spent arch a ir plan fast vmE q 0 (less st k) t) : Spent arch a ir plan fast vmE q k st t :=
+  h.recount rfl rfl rfl (by
+    show _ = (st.vm.cu - Int64.ofInt (k : Int)).toBitVec - _
+    rw [cu_less]; exact (BitVec.sub_zero _).symm)
+
 /-- The guest can pay `k` units, or none are asked. -/
 def Paid (st : PackedIrState) (k : Nat) : Prop := (k : Int) ≤ st.vm.cu.toInt ∨ k = 0
 
@@ -206,14 +208,14 @@ def Dry (st : PackedIrState) (k : Nat) : Prop := st.vm.cu.toInt = k ∨ (k = 0 �
 theorem key_tick (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) {q k : Nat} {ms : X64Arch.MachineState} (hk : Paid st k)
     (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j [] (tick s q)) (C : Host arch a ir plan fast vmE (offAt ir plan s) k st ms.1) :
     ∃ (n : Nat) (mt : X64Arch.MachineState), StepN arch.machine n ms mt ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧
-      ((Dry st k ∧ Spent arch a ir plan fast vmE j q k st mt.1) ∨
+      ((Dry st k ∧ Spent arch a ir plan fast vmE q k st mt.1) ∨
         ((k : Int) < st.vm.cu.toInt ∧ Host arch a ir plan fast vmE (offAt ir plan (tick s q)) (k + 1) st mt.1)) := by
   obtain ⟨n, mt, r1, rv, r2⟩ := tick_run_vec X hj w U (less_host (k := k) (n := 0) C)
   have e : (less st k).vm.cu.toInt = st.vm.cu.toInt - k := by
     rcases hk with hk | rfl
     · exact X64ColdMacro.cu_minus k hk
     · show (st.vm.cu - Int64.ofInt ((0 : Nat) : Int)).toInt = _; simp
-  refine ⟨n, mt, r1, rv, r2.imp (fun ⟨h0, u, hu, Cu⟩ => ⟨?_, u, hu, host_less (n := 0) Cu⟩) fun ⟨h0, r2⟩ => ⟨?_, host_less r2⟩⟩
+  refine ⟨n, mt, r1, rv, r2.imp (fun ⟨h0, S⟩ => ⟨?_, spent_less S⟩) fun ⟨h0, r2⟩ => ⟨?_, host_less r2⟩⟩
   · rw [Int64.le_iff_toInt_le, e, Int64.toInt_zero] at h0
     rcases hk with hk | rfl
     · exact .inl (by omega)
@@ -245,22 +247,22 @@ def KeyOk (ir : PackedIrProg) (st : PackedIrState) (ra rb : Sbpf.Reg) (oa ob : I
 /-- **Out of compute at slot `k`** of the comparison, over the words in front of it. -/
 theorem key_spent (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) (K : KeyAt ir st ra rb oa ob r2 a1) {k n : Nat} (h15 : k ≤ 15)
     (hcu : Dry st k) (ok : KeyOk ir st ra rb oa ob n) (front : ∀ i, i < 8 → pkIdx i < k → i < n)
-    (h : Spent arch a ir plan fast vmE j (st.vm.pc + k) k st m.1.1) : Moves arch a ir plan fast H vm0 st m := by
+    (h : Spent arch a ir plan fast vmE (st.vm.pc + k) k st m.1.1) : Moves arch a ir plan fast H vm0 st m := by
   have hroom := K.room
   by_cases h0 : st.vm.cu ≤ 0
   · obtain rfl : k = 0 := by
       rcases hcu with hcu | ⟨h, -⟩
       · rw [Int64.le_iff_toInt_le, Int64.toInt_zero] at h0; omega
       · exact h
-    exact spent_moves X hj (by omega) h (.now (stepPackedIr_cu_le_zero ir sys st h0)) rfl rfl (BitVec.sub_zero _)
+    exact spent_moves X (by omega) h (.now (stepPackedIr_cu_le_zero ir sys st h0)) rfl rfl (BitVec.sub_zero _)
   have hcu : st.vm.cu.toInt = k := hcu.resolve_right fun h => h0 h.2
-  obtain ⟨mt, n', r1, r2⟩ := spent_halts (vm' := { st.vm with cu := 0, pc := st.vm.pc + k }) X hj (by omega) h rfl rfl (rung_zero hcu (by omega))
-  obtain ⟨u, -, C⟩ := h
+  obtain ⟨mt, n', r1, r2⟩ := spent_halts (vm' := { st.vm with cu := 0, pc := st.vm.pc + k }) X (by omega) h rfl rfl (rung_zero hcu (by omega))
+  obtain ⟨_, _, L⟩ := h.live
   obtain ⟨ws, ws', r3, a0, hop⟩ := K.op
   obtain ⟨vm', g1, g2⟩ := guest_stops sys X.cov.wf.noGaps K.tail hop (by omega) K.cold h0 K.wins (fun _ => by omega) (code := .outOfCompute)
     (vm := { st.vm with cu := 0, pc := st.vm.pc + k }) (.inr ⟨fun i hi h => by rw [ok i (front i hi (by omega))]; simp, rfl, by
       show st.vm.pc + k = _; rw [hcu]; rfl, rfl⟩)
-  exact .inr (ends_of_run X (.now g1) g2 (by decide) ⟨C.rel, C.at_, C.inv.mem⟩ (m' := (mt, m.2)) (X64Arch.stepN_oracle_of_machine arch H m.2 r1) r2)
+  exact .inr (ends_of_run X (.now g1) g2 (by decide) L (m' := (mt, m.2)) (X64Arch.stepN_oracle_of_machine arch H m.2 r1) r2)
 
 /-- **Word `i` faults**, with the unit of its slot taken. -/
 theorem key_fault (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) (K : KeyAt ir st ra rb oa ob r2 a1) {i : Nat} (hi : i < 8)
@@ -370,7 +372,7 @@ theorem key_rest (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs
     ∃ (n : Nat) (mt : X64Arch.MachineState), StepN arch.machine n m.1 mt ∧ mt.1.cpu.vec = m.1.1.cpu.vec ∧ ((4 * (k + 1) - 1 : Nat) : Int) ≤ st.vm.cu.toInt ∧
       Host arch a ir plan fast vmE (offAt ir plan (keyRest s st.vm.pc k)) (4 * (k + 1) - 1) st mt.1 := by
   have out : ∀ {q : Nat} {ms : X64Arch.MachineState} {n : Nat}, q < 4 * k + 3 → StepN arch.machine n m.1 ms → Dry st q →
-      Spent arch a ir plan fast vmE j (st.vm.pc + q) q st ms.1 → Moves arch a ir plan fast H vm0 st m := fun {q ms n} hq run h0 h =>
+      Spent arch a ir plan fast vmE (st.vm.pc + q) q st ms.1 → Moves arch a ir plan fast H vm0 st m := fun {q ms n} hq run h0 h =>
     Moves.trans (m1 := (ms, m.2)) (X64Arch.stepN_oracle_of_machine arch H m.2 run)
       (key_spent (m := (ms, m.2)) X hj K (by omega) h0 ok (fun i hi h => idx_front k hk i hi (by omega)) h)
   cases k with

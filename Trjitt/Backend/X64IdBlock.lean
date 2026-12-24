@@ -125,6 +125,27 @@ theorem owes_deopt (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) 
   rw [← Array.foldl_toList]
   exact owes_foldl _ (fun u t => owes_deoptNext ir inp t u) _ _
 
+
+instance big_emitRung (b : CodeBuf) (t : FixedTargets) (k : Nat) (pc next : UInt32) : Big b (emitRung b t k pc next) := by
+  unfold emitRung; dsimp only; infer_instance
+
+theorem owes_rungAt_self  (t : EmitState) (k pc : Nat) : Owes 0 t (t.rungAt k pc) := by
+  unfold EmitState.rungAt; simp only [withTargets_eq]; infer_instance
+
+theorem owes_rungs_self  (t : EmitState) (f : Nat → Nat) : ∀ n, Owes 0 t (t.rungs f n)
+  | 0 => owes_refl 0 _
+  | n + 1 => (owes_rungs_self t f n).after (owes_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
+
+theorem owes_ladder_self  (t : EmitState) (f : Nat → Nat) (n : Nat) : Owes 0 t (t.ladder f n) := by
+  unfold EmitState.ladder
+  split
+  · rw [withTargets_eq]; infer_instance
+  · exact owes_rungs_self t f n
+
+instance owes_ladder {k : Nat} {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Owes k s t] : Owes k s (t.ladder f n) := h.after (owes_ladder_self t f n)
+
+instance owes_tick {k : Nat} {s : EmitState} (t : EmitState) (pc : Nat) [h : Owes k s t] : Owes k s (t.tick pc) := by unfold EmitState.tick; infer_instance
+
 theorem owes_coldGo {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
     ∀ (fuel pc : Nat) (st : EmitState), Owes 0 s st → Owes 0 s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)
   | 0, pc, st, h => by rw [emitX64ColdOocDesc.go]; exact h

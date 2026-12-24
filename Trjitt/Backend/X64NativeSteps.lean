@@ -8,7 +8,8 @@ import Trjitt.Backend.X64LazyMeterProofs
 # The meter code of a block written out slot by slot
 
 A block with a macro whose price depends on the data has a native copy for guests that cannot pay for it whole. In front of every slot the
-copy looks at the meter: `door` leaves to a trap stub when it is spent, `rung k` when exactly `k` units are left. The theorems run
+copy looks at the meter: `emitSpentGate` leaves to the stub of the pure blocks when it is spent, `emitShortGate` when fewer than `n` units are
+left, `emitRung` when exactly `k` are. The theorems run
 these pieces, and a comparison with its branch, from a state between slots: nothing but the meter, the flags and scratch registers changes.
 -/
 
@@ -40,20 +41,35 @@ def Decides (prof : Profile) (vm : VmState) (b b' : CodeBuf) (cc : X64Cond) (t :
 
 /-! ## The pieces -/
 
-/-- Leave to stub `id` when no unit is left. -/
-def door (b : CodeBuf) (id : UInt32) : CodeBuf := emitJccFixup (emitTest64rr b x64Cu x64Cu) .le id
-
 /-- Take `n` units. -/
 def pay (b : CodeBuf) (n : Nat) : CodeBuf := emitAlu64ri32 b .sub x64Cu (Int32.ofInt n)
 
-/-- Leave to stub `id` with an empty meter when exactly `k` units are left, else go on at `next`. -/
-def rung (b : CodeBuf) (k : Nat) (id next : UInt32) : CodeBuf :=
-  emitJmpFixup (emitAlu32rr (emitJccFixup (emitAlu64ri32 b .cmp x64Cu (Int32.ofInt k)) .ne next) .xor x64Cu x64Cu) id
-
-instance grew_door {b0 : CodeBuf} (b : CodeBuf) (id : UInt32) [Grew b0 b] : Grew b0 (door b id) := by unfold door; infer_instance
 instance grew_pay {b0 : CodeBuf} (b : CodeBuf) (n : Nat) [Grew b0 b] : Grew b0 (pay b n) := by unfold pay; infer_instance
-instance grew_rung {b0 : CodeBuf} (b : CodeBuf) (k : Nat) (id next : UInt32) [Grew b0 b] : Grew b0 (rung b k id next) := by
-  unfold rung; infer_instance
+
+/-- What the stub reads of a guest that stops at `pc` with nothing to refund. -/
+def ArgsIn (pc : UInt32) (g : Gprs) : Prop := g.get rdx = pc.toBitVec.setWidth 64 ∧ (¬ pc < 0x400000 → g.get rcx = 0#64)
+
+/-- The instructions that put it there. -/
+def argInsns (prof : Profile) (pc : UInt32) : List (RegInsn prof) := if pc < 0x400000 then [iMov32ri prof rdx pc] else [iMov32ri prof rdx pc, iMov32ri prof rcx 0]
+
+theorem args_emits {prof : Profile} (b : CodeBuf) (pc : UInt32) : Emits b (emitSpentArgs b pc) (argInsns prof pc) := by
+  unfold emitSpentArgs argInsns
+  split
+  · exact emits_mov32ri _ _ rdx pc
+  · exact .cons (emits_mov32ri _ _ rdx pc) (emits_mov32ri _ _ rcx 0)
+
+theorem args_run {prof : Profile} (pc : UInt32) (G : Gprs) : RegInsn.Pre (argInsns prof pc) G ∧ ArgsIn pc (RegInsn.run (argInsns prof pc) G) ∧
+    ∀ r, r ≠ rcx → r ≠ rdx → (RegInsn.run (argInsns prof pc) G).get r = G.get r := by
+  unfold argInsns ArgsIn
+  split
+  · rename_i h
+    refine ⟨⟨trivial, trivial⟩, ⟨?_, fun hn => absurd h hn⟩, fun r _ h2 => ?_⟩ <;> simp only [RegInsn.run, iMov32ri, RegInsn.set1]
+    · exact gprs_get_set_self _ _ _
+    · exact gprs_get_set_ne _ (Ne.symm h2) _
+  · refine ⟨⟨trivial, trivial, trivial⟩, ⟨?_, fun _ => ?_⟩, fun r h1 h2 => ?_⟩ <;> simp only [RegInsn.run, iMov32ri, RegInsn.set1]
+    · exact (gprs_get_set_ne _ (by decide) _).trans (gprs_get_set_self _ _ _)
+    · exact gprs_get_set_self _ _ _
+    · exact (gprs_get_set_ne _ (Ne.symm h1) _).trans (gprs_get_set_ne _ (Ne.symm h2) _)
 
 /-! ## Flags -/
 
@@ -71,27 +87,43 @@ theorem flag_left {prof : Profile} {G : Gprs} {x : BitVec 64} {k : Nat} (h : G.g
   rw [h2, hg, h, int32_ofNat_lt31_sext64 k hk]
   exact rflags_cond_ne_sub x (BitVec.ofNat 64 k) _
 
+theorem flag_short {prof : Profile} {G : Gprs} {x : Int64} {n : Nat} (h : G.get x64Cu = x.toBitVec) (hn : n < 2 ^ 31) :
+    FlagInsn prof (alu64ri32 .cmp x64Cu (Int32.ofInt n)) G .l (decide (x.toInt < n)) := fun s htf hg hb => by
+  refine (step_cmp64ri32 prof s x64Cu (Int32.ofInt n) htf hb).mono fun s' ⟨h1, h2⟩ => ⟨h1, ?_⟩
+  rw [h2, hg, h, int32_ofNat_lt31_sext64 n hn]
+  change (Rflags.arith _ _ _ _ _).cond 12 = _
+  rw [rflags_cond_l_sub (by omega), BitVec.toInt_ofNat', Int.bmod_eq_of_le (by omega) (by omega)]
+  rfl
+
 /-! ## The runs -/
 
 section Runs
 variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Arch} {L : X64Site} {top F n n' k off off' : Nat} {fast : Bool}
   {b cb : CodeBuf} {offs : Array UInt32} {tid id next : UInt32} {st : PackedIrState} {ms : X64Arch.MachineState}
 
-/-- What a run that writes only the meter register, `rax`, `rcx` and the flags leaves. It keeps the vector registers. -/
+/-- What a run that writes only the meter register, `rax`, `rcx`, `rdx` and the flags leaves. It keeps the vector registers. -/
+theorem host_of_run_all {img : ByteArray} {G : Gprs} (C : HostAt ver cfg a.profile.feat env L top fast F img off n st ms.1)
+    (r : Run a.profile env.code.base ms.1 k off' G) (hG : ∀ r, r ≠ x64Cu → r ≠ rax → r ≠ rcx → r ≠ rdx → G.get r = ms.1.cpu.gpr.get r)
+    (hcu : G.get x64Cu = st.vm.cu.toBitVec - BitVec.ofNat 64 n') :
+    ∃ mt, StepN a.machine k ms mt ∧ HostAt ver cfg a.profile.feat env L top fast F img off' n' st mt.1 ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧ mt.1.cpu.gpr = G := by
+  obtain ⟨mt, hs, h⟩ := a.of_execSteps r ms.2
+  obtain ⟨HL, hM⟩ := C.inv.mem
+  have key : ∀ r : X64Reg, (((regBit x64Cu.val ||| regBit rax.val ||| regBit rcx.val ||| regBit rdx.val ||| flagsBit) &&& regBit r.val) == 0) = true →
+      r ≠ x64Cu ∧ r ≠ rax ∧ r ≠ rcx ∧ r ≠ rdx := by decide
+  have hf : X64Frame a.profile.feat defaultZoneMap (regBit x64Cu.val ||| regBit rax.val ||| regBit rcx.val ||| regBit rdx.val ||| flagsBit) 0 ms.1 mt.1 :=
+    x64Frame_of_stateAt_mask h (fun r hr => hG r (key r hr).1 (key r hr).2.1 (key r hr).2.2.1 (key r hr).2.2.2) (by decide)
+  refine ⟨mt, hs, ⟨⟨⟨h.tf_false, C.rel.1.2.1, fun i => ?_⟩, by rw [h.gprs_eq]; exact hcu⟩,
+    ⟨h.rip_eq, loadedX64_of_same_mem_pkru C.at_.2 (by rw [h.proc_eq]) h.pkru_eq⟩,
+    ⟨HL, memInv_quiet (st' := st) ⟨quietFrame hf (by decide), rfl, rfl, rfl⟩ hM⟩, C.inv.frame⟩, h.vec_eq, h.gprs_eq⟩
+  rw [h.gprs_eq, hG _ (hostReg_ne_x64Cu i) (hostReg_ne_rax i) (hostReg_ne_rcx i) (hostReg_ne_rdx i)]
+  exact C.rel.1.2.2 i
+
 theorem host_of_run_vec {img : ByteArray} {G : Gprs} (C : HostAt ver cfg a.profile.feat env L top fast F img off n st ms.1)
     (r : Run a.profile env.code.base ms.1 k off' G) (hG : ∀ r, r ≠ x64Cu → r ≠ rax → r ≠ rcx → G.get r = ms.1.cpu.gpr.get r)
     (hcu : G.get x64Cu = st.vm.cu.toBitVec - BitVec.ofNat 64 n') :
-    ∃ mt, StepN a.machine k ms mt ∧ HostAt ver cfg a.profile.feat env L top fast F img off' n' st mt.1 ∧ mt.1.cpu.vec = ms.1.cpu.vec := by
-  obtain ⟨mt, hs, h⟩ := a.of_execSteps r ms.2
-  obtain ⟨HL, hM⟩ := C.inv.mem
-  have key : ∀ r : X64Reg, (((regBit x64Cu.val ||| regBit rax.val ||| regBit rcx.val ||| flagsBit) &&& regBit r.val) == 0) = true → r ≠ x64Cu ∧ r ≠ rax ∧ r ≠ rcx := by decide
-  have hf : X64Frame a.profile.feat defaultZoneMap (regBit x64Cu.val ||| regBit rax.val ||| regBit rcx.val ||| flagsBit) 0 ms.1 mt.1 :=
-    x64Frame_of_stateAt_mask h (fun r hr => hG r (key r hr).1 (key r hr).2.1 (key r hr).2.2) (by decide)
-  refine ⟨mt, hs, ⟨⟨⟨h.tf_false, C.rel.1.2.1, fun i => ?_⟩, by rw [h.gprs_eq]; exact hcu⟩,
-    ⟨h.rip_eq, loadedX64_of_same_mem_pkru C.at_.2 (by rw [h.proc_eq]) h.pkru_eq⟩,
-    ⟨HL, memInv_quiet (st' := st) ⟨quietFrame hf (by decide), rfl, rfl, rfl⟩ hM⟩, C.inv.frame⟩, h.vec_eq⟩
-  rw [h.gprs_eq, hG _ (hostReg_ne_x64Cu i) (hostReg_ne_rax i) (hostReg_ne_rcx i)]
-  exact C.rel.1.2.2 i
+    ∃ mt, StepN a.machine k ms mt ∧ HostAt ver cfg a.profile.feat env L top fast F img off' n' st mt.1 ∧ mt.1.cpu.vec = ms.1.cpu.vec :=
+  have ⟨mt, hs, C, hv, _⟩ := host_of_run_all C r (fun r h1 h2 h3 _ => hG r h1 h2 h3) hcu
+  ⟨mt, hs, C, hv⟩
 
 theorem host_of_run {img : ByteArray} {G : Gprs} (C : HostAt ver cfg a.profile.feat env L top fast F img off n st ms.1)
     (r : Run a.profile env.code.base ms.1 k off' G) (hG : ∀ r, r ≠ x64Cu → r ≠ rax → r ≠ rcx → G.get r = ms.1.cpu.gpr.get r)
@@ -102,38 +134,64 @@ theorem host_of_run {img : ByteArray} {G : Gprs} (C : HostAt ver cfg a.profile.f
 
 theorem small (o : Nat) : x64RemapOff cb offs o ≤ o := x64RemapOff_le_self _ _ _
 
-/-- **The door.** -/
-theorem door_host_vec (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (hw : CodeBufFixupsWf b) (hid : IdAt cb offs tid id)
-    (ext : X64Ext (door b id) cb)
+/-- **A gate**: the pc for the stub, a comparison `tb` with the meter that decides `cc`, and the branch to the stub. -/
+theorem gate_host {pc : UInt32} {cc : X64Cond} {tb : List Byte} {taken : Bool} {b' : CodeBuf}
+    (hflag : ∀ G : Gprs, G.get x64Cu = st.vm.cu.toBitVec → FlagInsn a.profile tb G cc taken)
+    (hb' : b'.bytes = CodeBuf.pushBytes (emitSpentArgs b pc).bytes (tb.map byteToU8)) (hf' : b'.fixups = (emitSpentArgs b pc).fixups)
+    (gb : Grew (emitSpentArgs b pc) b')
+    (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (hw : CodeBufFixupsWf b) (hid : IdAt cb offs tid id)
+    (ext : X64Ext (emitJccFixup b' cc id) cb)
     (C : HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) 0 st ms.1) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧ ArgsIn pc mt.1.cpu.gpr ∧
       HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
-        (if st.vm.cu ≤ 0 then x64RemapOff cb offs offs[id.toNat]!.toNat else x64RemapOff cb offs (door b id).bytes.size) 0 st mt.1 := by
+        (if taken then x64RemapOff cb offs offs[id.toNat]!.toNat else x64RemapOff cb offs (emitJccFixup b' cc id).bytes.size) 0 st mt.1 := by
   have hcu : ms.1.cpu.gpr.get x64Cu = st.vm.cu.toBitVec := by rw [C.rel.2]; exact BitVec.sub_zero _
   have hle := ext.bytes.1
-  obtain ⟨x1, w1⟩ := ext_of_jcc wf ext
-  have g1 : Grew b (emitTest64rr b x64Cu x64Cu) := inferInstance
-  have hw1 := (g1.ext (by have := x1.bytes.1; omega) hw).2
-  obtain ⟨hb, e1⟩ := lay_bytes offs tid hw wf (emitTest64rr_bytes b x64Cu x64Cu) rfl x1
+  obtain ⟨x1, -⟩ := ext_of_jcc wf ext
+  have h1 := x1.bytes.1
+  have gA : Grew b (emitSpentArgs b pc) := inferInstance
+  have l2 := gb.le
+  have hwA := (gA.ext (by omega) hw).2
+  have hw1 := (gb.ext (by omega) hwA).2
+  have x0 := (gb.ext (by omega) hwA).1.trans x1
+  have eA := args_emits (prof := a.profile) b pc
+  obtain ⟨hA, e0⟩ := lay_bytes offs tid hw wf eA.1 eA.2 x0
+  obtain ⟨hb, e1⟩ := lay_bytes offs tid hwA wf hb' hf' x1
   obtain ⟨hJ, e2⟩ := lay_jcc offs tid hw1 wf ext hid.lt hid.le
-  have r := (Run.start C.rel.1.1 C.at_.1).cmpJcc C.at_.2 (flag_spent (prof := a.profile) hcu) hb (by rw [← e1]; exact hJ) (fun _ => hid.inside)
-    (by have := small (cb := cb) (offs := offs) (emitJccFixup (emitTest64rr b x64Cu x64Cu) .le id).bytes.size; rw [e2] at this; unfold door at hle; omega)
+  obtain ⟨p1, p2, p3⟩ := args_run (prof := a.profile) pc ms.1.cpu.gpr
+  have hcu' := (p3 x64Cu (by decide) (by decide)).trans hcu
+  have r := (Run.start C.rel.1.1 C.at_.1).seq C.at_.2 (argInsns a.profile pc) hA p1
+  rw [← e0] at r
+  have r := r.cmpJcc C.at_.2 (hflag _ hcu') hb (by rw [← e1]; exact hJ) (fun _ => hid.inside)
+    (by have := small (cb := cb) (offs := offs) (emitJccFixup b' cc id).bytes.size; rw [e2] at this; omega)
     (by have := small (cb := cb) (offs := offs) offs[id.toNat]!.toNat; have := hid.le; omega)
   rw [← e2] at r
-  obtain ⟨mt, hs, h, hv⟩ := host_of_run_vec (n' := 0) C r (fun _ _ _ _ => rfl) (by rw [hcu]; exact (BitVec.sub_zero _).symm)
-  refine ⟨_, mt, hs, hv, ?_⟩
-  by_cases h0 : st.vm.cu ≤ 0
-  · rw [ite_eq_left h0]; rwa [ite_eq_left (by exact decide_eq_true h0)] at h
-  · rw [ite_eq_right h0]; rwa [ite_eq_right (by simpa using h0)] at h
+  obtain ⟨mt, hs, h, hv, hg⟩ := host_of_run_all (n' := 0) C r (fun r _ _ h1 h2 => p3 r h1 h2) (by rw [hcu']; exact (BitVec.sub_zero _).symm)
+  exact ⟨_, mt, hs, hv, by rw [hg]; exact p2, h⟩
 
-theorem door_host (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (hw : CodeBufFixupsWf b) (hid : IdAt cb offs tid id)
-    (ext : X64Ext (door b id) cb)
+/-- **The gate in front of a slot.** -/
+theorem spentGate_host {T : FixedTargets} {pc : UInt32} (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (hw : CodeBufFixupsWf b)
+    (hid : IdAt cb offs tid (spentTarget T pc)) (ext : X64Ext (emitSpentGate b T pc) cb)
     (C : HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) 0 st ms.1) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧ mt.1.cpu.vec = ms.1.cpu.vec ∧ ArgsIn pc mt.1.cpu.gpr ∧
       HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
-        (if st.vm.cu ≤ 0 then x64RemapOff cb offs offs[id.toNat]!.toNat else x64RemapOff cb offs (door b id).bytes.size) 0 st mt.1 :=
-  have ⟨k, mt, hs, _, C⟩ := door_host_vec wf hsize hw hid ext C
-  ⟨k, mt, hs, C⟩
+        (if st.vm.cu ≤ 0 then x64RemapOff cb offs offs[(spentTarget T pc).toNat]!.toNat else x64RemapOff cb offs (emitSpentGate b T pc).bytes.size) 0 st mt.1 := by
+  have h := gate_host (pc := pc) (cc := .le) (taken := decide (st.vm.cu ≤ 0)) (b' := emitTest64rr (emitSpentArgs b pc) x64Cu x64Cu)
+    (fun G hG => flag_spent hG) (emitTest64rr_bytes _ x64Cu x64Cu) rfl inferInstance wf hsize hw hid ext C
+  simp only [decide_eq_true_eq] at h
+  exact h
+
+/-- **The gate in front of `n` units.** -/
+theorem shortGate_host {T : FixedTargets} {pc : UInt32} (hn : n < 2 ^ 31) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (hw : CodeBufFixupsWf b)
+    (hid : IdAt cb offs tid (spentTarget T pc)) (ext : X64Ext (emitShortGate b T pc n) cb)
+    (C : HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) 0 st ms.1) :
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧ ArgsIn pc mt.1.cpu.gpr ∧
+      HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
+        (if st.vm.cu.toInt < n then x64RemapOff cb offs offs[(spentTarget T pc).toNat]!.toNat else x64RemapOff cb offs (emitShortGate b T pc n).bytes.size) 0 st mt.1 := by
+  obtain ⟨k, mt, h1, -, h2, h3⟩ := gate_host (pc := pc) (cc := .l) (taken := decide (st.vm.cu.toInt < n)) (b' := emitAlu64ri32 (emitSpentArgs b pc) .cmp x64Cu (Int32.ofInt n))
+    (fun G hG => flag_short hG hn) (emitAlu64ri32_bytes _ .cmp x64Cu (Int32.ofInt n)) rfl inferInstance wf hsize hw hid ext C
+  simp only [decide_eq_true_eq] at h3
+  exact ⟨k, mt, h1, h2, h3⟩
 
 /-- **The debit.** -/
 theorem pay_host_vec (wf : X64RelaxFixupsWf cb) (hw : CodeBufFixupsWf b) (hn : n < 2 ^ 31) (ext : X64Ext (pay b n) cb)
@@ -163,11 +221,11 @@ theorem pay_host (wf : X64RelaxFixupsWf cb) (hw : CodeBufFixupsWf b) (hn : n < 2
 
 /-- **A rung**: with `k` units or more left. -/
 theorem rung_host (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (hw : CodeBufFixupsWf b) (hk : k < 2 ^ 31)
-    (hid : IdAt cb offs tid id) (hnx : IdAt cb offs tid next) (ext : X64Ext (rung b k id next) cb)
+    {T : FixedTargets} {pc : UInt32} (hid : IdAt cb offs tid (spentTarget T pc)) (hnx : IdAt cb offs tid next) (ext : X64Ext (emitRung b T k pc next) cb)
     (C : HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) 0 st ms.1) :
     ∃ (j : Nat) (mt : X64Arch.MachineState), StepN a.machine j ms mt ∧
-      ((st.vm.cu.toInt = k ∧ HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
-          (x64RemapOff cb offs offs[id.toNat]!.toNat) k st mt.1) ∨
+      ((st.vm.cu.toInt = k ∧ ArgsIn pc mt.1.cpu.gpr ∧ HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
+          (x64RemapOff cb offs offs[(spentTarget T pc).toNat]!.toNat) k st mt.1) ∨
         (st.vm.cu.toInt ≠ k ∧ HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
           (x64RemapOff cb offs offs[next.toNat]!.toNat) 0 st mt.1)) := by
   have hcu : ms.1.cpu.gpr.get x64Cu = st.vm.cu.toBitVec := by rw [C.rel.2]; exact BitVec.sub_zero _
@@ -177,10 +235,12 @@ theorem rung_host (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (h
     · show st.vm.cu.toBitVec.toInt = k
       rw [h, BitVec.toInt_ofNat']; exact Int.bmod_eq_of_le (by omega) (by omega)
     · rw [BitVec.toInt_ofNat']; exact Eq.trans h (Int.bmod_eq_of_le (by omega) (by omega)).symm
-  unfold rung at ext
+  unfold emitRung at ext
+  generalize spentTarget T pc = id at ext hid ⊢
   generalize hb1 : emitAlu64ri32 b .cmp x64Cu (Int32.ofInt k) = b1 at ext
   generalize hb2 : emitJccFixup b1 .ne next = b2 at ext
-  generalize hb3 : emitAlu32rr b2 .xor x64Cu x64Cu = b3 at ext
+  dsimp only at ext
+  generalize hb3 : emitSpentArgs (emitAlu32rr b2 .xor x64Cu x64Cu) pc = b3 at ext
   have gJ : Grew b3 (emitJmpFixup b3 id) := inferInstance
   have g3 : Grew b2 b3 := by rw [← hb3]; infer_instance
   have g2 : Grew b1 b2 := by rw [← hb2]; infer_instance
@@ -202,25 +262,28 @@ theorem rung_host (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) (h
   rw [← e2, hval] at r
   by_cases h0 : st.vm.cu.toInt = k
   · rw [ite_eq_right (by simpa using h0)] at r
-    obtain ⟨hb', e3⟩ := lay_bytes offs tid hw2 wf (b' := b3) (by rw [← hb3]; exact emitAlu32rr_bytes b2 .xor x64Cu x64Cu) (by rw [← hb3]; rfl) x3
-    have r2 := r.seq C.at_.2 [iAlu32rr a.profile .xor (by decide) x64Cu x64Cu] (by simpa [RegInsn.bytes, iAlu32rr, RegInsn.set1] using hb') ⟨trivial, trivial⟩
-    have e4 : x64RemapOff cb offs b2.bytes.size + (RegInsn.bytes [iAlu32rr a.profile .xor (by decide) x64Cu x64Cu]).length =
-        x64RemapOff cb offs b3.bytes.size := by rw [e3]; simp [RegInsn.bytes, iAlu32rr, RegInsn.set1]
-    rw [e4] at r2
+    have eA : Emits b2 b3 (iAlu32rr a.profile .xor (by decide) x64Cu x64Cu :: argInsns a.profile pc) := by
+      rw [← hb3]; exact .cons (.one _ (emitAlu32rr_bytes b2 .xor x64Cu x64Cu) rfl) (args_emits _ pc)
+    obtain ⟨hb', e3⟩ := lay_bytes offs tid hw2 wf eA.1 eA.2 x3
+    obtain ⟨p1, p2, p3⟩ := args_run (prof := a.profile) pc (RegInsn.run [iAlu32rr a.profile .xor (by decide) x64Cu x64Cu] ms.1.cpu.gpr)
+    have r2 := r.seq C.at_.2 (iAlu32rr a.profile .xor (by decide) x64Cu x64Cu :: argInsns a.profile pc) hb' ⟨trivial, p1⟩
+    rw [← e3] at r2
     have r3 := run_jmp r2 C.at_.2 (lay_jmp hw3 wf ext hid.lt hid.le) hid.inside
       (by have := sm b3.bytes.size; have : (emitJmpFixup b3 id).bytes.size = b3.bytes.size + 5 := by
             rw [X64SlowSite.emitJmpFixup_eq]; exact CodeBuf.pushBytes_size _ _
           omega)
       (by have := sm offs[id.toNat]!.toNat; have := hid.le; omega)
-    obtain ⟨mt, hs, h⟩ := host_of_run (n' := k) C r3 (fun r hr _ _ => by
+    obtain ⟨mt, hs, h, -, hg⟩ := host_of_run_all (n' := k) C r3 (fun r hr _ h1 h2 => by
+        refine (p3 r h1 h2).trans ?_
         simp only [RegInsn.run, iAlu32rr, RegInsn.set1]; exact gprs_get_set_ne _ (Ne.symm hr) _) (by
+        refine (p3 x64Cu (by decide) (by decide)).trans ?_
         simp only [RegInsn.run, iAlu32rr, RegInsn.set1]
         rw [gprs_get_set_self]
         have e : st.vm.cu.toBitVec = BitVec.ofNat 64 k := by
           have := hval; rw [decide_eq_false (by simpa using h0)] at this; simpa using this
         rw [e, BitVec.sub_self]
         simp [evalX64Alu])
-    exact ⟨_, mt, hs, .inl ⟨h0, h⟩⟩
+    exact ⟨_, mt, hs, .inl ⟨h0, by rw [hg]; exact p2, h⟩⟩
   · rw [ite_eq_left (by simpa using h0)] at r
     obtain ⟨mt, hs, h⟩ := host_of_run (n' := 0) C r (fun _ _ _ _ => rfl) (by rw [hcu]; exact (BitVec.sub_zero _).symm)
     exact ⟨_, mt, hs, .inr ⟨h0, h⟩⟩
@@ -297,7 +360,8 @@ theorem split_host {b3 : CodeBuf} {cc : X64Cond} {tkn : Bool} (h : Decides a.pro
 
 end Runs
 
-#trjitt_verify_axioms door_host
+#trjitt_verify_axioms spentGate_host
+#trjitt_verify_axioms shortGate_host
 #trjitt_verify_axioms pay_host
 #trjitt_verify_axioms rung_host
 #trjitt_verify_axioms refund_host

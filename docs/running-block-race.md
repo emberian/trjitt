@@ -137,7 +137,7 @@ cd "$RACE/emberdancer" && ./convert.py ../blocks/SLOT data "$EMBER"
 `run.sh` has the settings of the first race built in. What you add at the end overrides them, so the script needs no change:
 
 ```bash
-S="EMBERDANCER_TOKEN_FASTPATH=1 EMBERDANCER_CONVEYOR=1"
+S="EMBERDANCER_TOKEN_FASTPATH=proved EMBERDANCER_CONVEYOR=1"               # =1 adds token code that is only tested, see below
 export TRJITT=/path/to/trjitt-runtime/lib/libleansvm_jit.so                # the script's variable, not the engine's
 ./run.sh data off $S EMBERDANCER_POOL_FISSION=0 judge=1                     # fills the store, checks every transaction
 ./run.sh data off $S EMBERDANCER_POOL_FISSION=0 from=FIRST_SLOT             # times, without synthesized traces
@@ -148,7 +148,8 @@ export TRJITT=/path/to/trjitt-runtime/lib/libleansvm_jit.so                # the
 
 | Setting | Meaning |
 | :--- | :--- |
-| `EMBERDANCER_TOKEN_FASTPATH=1` | Runs the usual instructions of the two token programs in C, with their exact compute units. Off by default in the harness; `token_cpi_fastpath` in the validator. |
+| `EMBERDANCER_TOKEN_FASTPATH=proved` | Runs SPL Token transfers by the account's owner without the virtual machine, by a kernel whose effect and compute units are proved in Lean against the program's bytecode. The validator's `token_cpi_fastpath = true`. Off by default. |
+| `EMBERDANCER_TOKEN_FASTPATH=1` | Also runs the usual other instructions of the two token programs, in C written by hand and compared with the programs by testing. The validator's `token_cpi_fastpath_unproved = true`. Name the value beside a number: **all our series below used `1`**, and emberdancer before `3289ff3` (23 December 2026, 20:24) charged wrong units in 13 of 25 cases built to break it, most of them instructions whose public keys agree in one 8-byte word. None occurs in the raced blocks: every receipt was compared, units included. |
 | `EMBERDANCER_CONVEYOR=1` | The default. With one worker it is not asked, so it makes no difference here. |
 | `EMBERDANCER_TOKEN_MEMO_BY_KIND` | Gone. It repaired a table in which the two token programs could evict each other. Since commit `32deaa0` they cannot. |
 | `EMBERDANCER_POOL_FISSION=1` | Dynamic trace synthesis: records how a kind of transaction on a long chain runs, has the trace proved, and runs later ones on it. Each new trace is also checked against the runtime. Measure with `0` and `1` and publish both. `run.sh` replays the window once before the clock starts (`warm=window`), so traces may be known already; say so beside the number. |
@@ -171,9 +172,10 @@ sudo "$(make --silent objdir)/unit-test/test_replay_multitile" \
     --pack /path/to/pack --shmem-path /path/to/tmpfs --work-dir /path/to/scratch \
     --slots 128 --execrp 8 --jit-tiles 3 --cached 1 --cpus 1,2,3,4,5,6,7,8,9,10,11,12,13,14 \
     --vm-mode tiered --jit-lib /path/to/trjitt-runtime/lib/libleansvm_jit.so \
-    --jit-store /path/to/jit.store --token-fastpath 1 --paths 0
+    --jit-store /path/to/jit.store --token-fastpath 2 --paths 0
 ```
 
+- `--token-fastpath 2` is `token_cpi_fastpath = true` in the validator's configuration, the transfers proved in Lean. `1` adds `token_cpi_fastpath_unproved = true`.
 - `--paths 1` is `kept_paths = true` in the validator's configuration and turns synthesized traces on; `--paths 0` is `false`.
 - The first run fills the store; time the second.
 - `/path/to/tmpfs` must be mounted with `huge=always` and contain an empty directory `.normal`. On 4 KiB pages the page faults alone cost several microseconds per transaction.
@@ -248,6 +250,7 @@ On the first replay Fang is 1.17 times as fast as emberdancer [1.12, 1.17].
 - **As raced, the two are level.** emberdancer was faster in 8 of 10 rounds, by 2%. On the first replay, which is what Fang gets, Fang is 1.04 times as fast and won every round.
 - **Inside programs Fang is still ahead**, 1.19 times as fast. emberdancer makes it up at the signatures (174 ms against 271) and in the work around programs (254 against 405).
 - Two first replays took 2.5 and 2.7 s, most of it outside programs. They are in the table. The machine was short of memory; we did not look further.
+- Agave was not in this series. In Agave the later compiler has not been raced with an order of its own.
 - Learning is work before the clock, as Fang's two learned files are.
 
 What to keep in mind:

@@ -4,7 +4,7 @@ Sealevel never runs two transactions concurrently if both mark the same account 
 
 **Result.** `fast_lane_sound` proves that a batch split into lanes produces the sequential bank and the sequential per-transaction outcomes when four conditions hold. Two of the conditions are checked by the executor itself: lock sets of different lanes overlap only on the shared accounts, and each lane execution leaves the zero-net accounts byte-identical. The third is a program property (the delta law on an accumulator account) and the fourth is a scan over the observed deltas. The Jupiter image does not enforce zero-net on its shared token accounts: the destination side is zero-net as an arithmetic identity, and the source side only when every swap leg consumes its whole request.
 
-**Benchmark.** 4,096 `shared_accounts_route` swaps over 64 pools, run by trjitt through the unmodified Jupiter v6, Whirlpool and SPL Token images, ended in a bank byte-identical to the serial schedule in every run. Account locks make the batch one chain. With the two program token accounts and the fee account exempted it is 64 chains. On three isolated cores the fast lane took 274.4 ms against 634.5 ms serial, 2.31 times faster with 3 workers. On eight cores shared with other jobs it was 4.03 times faster with 8 workers. No measurement was taken on an idle 8-core machine.
+**Benchmark.** 4,096 `shared_accounts_route` swaps over 64 pools, run by trjitt through the unmodified Jupiter v6, Whirlpool and SPL Token images, ended in a bank byte-identical to the serial schedule in every run. Account locks make the batch one chain. With the two program token accounts and the fee account exempted it is 64 chains. On three isolated cores the fast lane takes 145 ms against 361 ms serial, 2.49 times faster with 3 workers. Most of the gain since the first version (225 against 551 ms, 2.45 times, in the same series) is a host patch for Agave that speeds up both schedules. On eight cores shared with other jobs it was 3.3 to 3.5 times faster with 8 workers. No measurement was taken on an idle 8-core machine.
 
 ## Batch semantics
 
@@ -104,7 +104,17 @@ When a venue fills partially, the source account is not zero-net. It is then a s
 
 **Schedule.** Transactions on one pool form a chain and keep their order. Workers run chains on private copies of the bank. Before each transaction the two shared accounts and the fee account are reset to their batch-start bytes. Afterwards the worker compares the shared accounts with the snapshot and extracts the fee delta. A final pass checks the prefix sums in block order. A transaction that fails either check is run on the real bank, the speculative work behind it is discarded, and a new round starts after it.
 
-**Timing.** Median of 5 runs after one discarded pass, each from a fresh copy of the bank. The serial time covers execution only. The fast-lane time adds chain construction, worker start and join, validation, the prefix pass and the commit.
+**Timing.** Median of 5 runs after one discarded pass, each from a fresh copy of the bank. The serial time covers execution only. The fast-lane time adds chain construction, handing out the work, validation, the prefix pass and the commit.
+
+The current harness, 4,096 transactions, three isolated Zen 5 cores, every run byte-identical to the serial schedule ([how it got there and what is left](../scripts/algebraic-fastlane/results.md#why-it-is-not-linear)):
+
+| Build | Serial ms | 1 worker | 2 workers | 3 workers | Speedup at 3 |
+|---|---:|---:|---:|---:|---:|
+| First version | 551.3 | 574.9 | 347.0 | 224.8 | 2.45× |
+| with the [host patch](../adapters/agave-4.3-program-runtime.patch) | 365.3 | 397.4 | 216.1 | 159.3 | 2.29× |
+| and the current harness | 361.1 | 376.5 | 204.7 | 144.8 | 2.49× |
+
+The tables from here to the end of the section are older: the first version with an earlier library. They compare machines and batch sizes, and were not repeated.
 
 | Machine | Transactions | Serial ms | Workers | Fast lane ms | Speedup | Accounts differing | Outcomes differing |
 |---|---:|---:|---:|---:|---:|---:|---:|

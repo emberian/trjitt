@@ -6,7 +6,7 @@ What is proved about the code it generates, and what is only tested, is in the [
 
 ## 1. What to expect
 
-The gain depends on how much of the host's time is spent in programs. Look at what each clock includes:
+The gain depends on how much of the host's time is spent in programs. Look at what each clock includes. The rows are from 20 December 2026, the last one from 23 December (`d3955df`); the compiler has changed since:
 
 | Host and work | Stock | With `trjitt` | Gain | Clock |
 | :--- | ---: | ---: | ---: | :--- |
@@ -16,7 +16,7 @@ The gain depends on how much of the host's time is spent in programs. Look at wh
 | Agave `4.3.2` (LiteSVM `0.18.3`), the same slot, warm, one core | `124.66 ms` | `67.91 ms` (`full`), `69.50 ms` (`quick`), `82.09 ms` (`lazy`) | `1.84×`, `1.79×`, `1.52×` | executing the block |
 | Firedancer, blocks of 48 M compute units without conflicts | `14,558` / `69,279` TPS | `48,950` / `177,493` TPS (`quick`) | `3.36×` / `2.56×` | 1 / 8 workers |
 | Agave, the same blocks | `15,872` / `79,148` TPS | `32,675` / `153,937` TPS (`full`) | `2.06×` / `1.94×` | 1 / 8 workers |
-| Agave `4.5.1`, 128 blocks of the [block race](running-block-race.md) | `7,456 ms` | `4,751 ms` (`quick`), `4,547 ms` with a small host patch | `1.57×`, `1.65×` | transactions, one core |
+| Agave `4.5.1`, 128 blocks of the [block race](running-block-race.md) | `7,456 ms` | `4,751 ms` (`quick`), `4,547 ms` with the [host patch](#a-agave-and-jito) | `1.57×`, `1.65×` | transactions, one core |
 | Upgrade of `jupiter_v6.so` and its first transaction, LiteSVM | `9.99 ms` | `6.50 ms` (`lazy`) | `1.54×` | deploy, verify, compile, run |
 
 Sources: [whole blocks](mainnet-full-validator-bench.md), [block production, 27 slots and deployment](validator-prod-bench.md), [VM only](mainnet-block-bench.md).
@@ -80,6 +80,18 @@ Cargo ignores a patch whose version does not match, so take the adapter for your
    export TRJITT_OPT_PRESET=quick
    export TRJITT_THREADS=4
    ```
+4. Patch the host, too. After every VM run, inner calls included, Agave clears the whole stack (256 KiB in `4.5.x`, 512 KiB in `4.3.2`) and the whole heap, although most programs write a few KiB. The adapter knows how far a program got, and with this patch Agave asks:
+   ```bash
+   # in an Agave checkout: v4.5.x, or agave-4.3-program-runtime.patch for v4.3.x
+   git apply --directory=program-runtime /path/to/trjitt/adapters/agave-4.5-program-runtime.patch
+   ```
+   It was worth 5% of transaction time in the [block race](running-block-race.md#the-host-patch), and took a stream of 4,096 router swaps from 551 to 365 ms ([table](algebraic-fast-lane.md#benchmark)).
+5. Let it learn which blocks run. This is off unless you name a directory:
+   ```bash
+   export TRJITT_PROFILE_DIR=/var/lib/trjitt/profiles   # writable by the host only
+   export TRJITT_PROFILE_RUNS=128                       # once: the first 128 runs of each program are interpreted and recorded
+   ```
+   Start again without `TRJITT_PROFILE_RUNS`, and programs are compiled with the blocks that ran next to each other. In Agave, with an order taken from another engine's profile, this and the change to calls that came with it took 245 ms off some 2,500 ms inside programs; with an order the adapter learned itself it has not been timed. [What a profile can and cannot do](block-order.md).
 
 If the library is missing or does not fit, the adapter logs it once, and programs run on Agave's own compiler. So check that it is in use: `solana_sbpf::trjitt_jit::trjitt_runtime_status()` names the library that was loaded, and `runtime_stats()` counts runs and fallbacks. `./adapters/verify_adapters.sh` tests both adapters.
 

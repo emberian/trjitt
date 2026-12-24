@@ -49,7 +49,7 @@ core, every receipt right, medians of 3 processes with 3 passes each:
 By round -158, -111 and -122 ms inside programs. 90 of 565 programs had enough recorded runs to be laid
 out. The number of instructions is the same: what is saved is fetching them.
 
-In Agave with an order taken from another engine's profile, paired medians of 3 rounds: -83 ms for the
+In Agave with an order taken from another engine's profile (an order that the adapter learned itself has not been timed), paired medians of 3 rounds: -83 ms for the
 order and the shared bodies, -245 ms together with the blocks that end at calls.
 
 On ARM64 it is worth almost nothing on the machine at hand: an M2 has 192 KB of first-level instruction

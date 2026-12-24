@@ -70,20 +70,22 @@ Each of these was a real defect in shipped code generation. It was found while w
 
 ## How fast it is
 
-Every ratio names its baseline. Where another engine is faster, it is in the table.
+Every ratio names its baseline. Where another engine is faster, it is in the table. The compiler changes every day and these measurements do not, so each says when it was taken. On ARM64 only the two presets were timed, [against each other](docs/block-order.md); no other engine was.
 
 ### Inside Agave and Firedancer
 
+Measured on 20 December 2026. The x86-64 fixes of 22 December [above](#what-the-proofs-caught) are not in these figures, and some of them add checks to running code.
+
 - **Consensus.** 17 mainnet blocks (slot `482,653,434` and slots `482,658,242..482,658,257`) replay to their bank hashes in Firedancer with all four x86-64 presets. The serialized block effects equal those of Firedancer's interpreter byte for byte, and `9,791 / 9,791` transactions agree with Agave on status and compute units. [Report](docs/mainnet-full-validator-bench.md).
 - **One warm block** (slot `482,653,434`, 557 transactions, one Zen 5 core at `4.000 GHz`). In Agave execution goes from `124.66 ms` to `67.91 ms` with `full` (`1.84×`), or to `82.09 ms` with `lazy`, which holds `9.38 MB` of code where Agave holds `236.49 MB`. In Firedancer `quick` takes the time in the VM from `100.00 ms` to `38.36 ms` (`2.61×`) and the block from `155.85 ms` to `93.79 ms` (`1.66×`).
-- **Block production** (20 synthetic blocks of 48 M compute units, 1,000 transactions each that do not conflict). On 8 workers Firedancer goes from `69,279` to `177,493` transactions per second with `quick` (`2.56×`), Agave from `79,148` to `153,937` with `full` (`1.94×`). [Report](docs/validator-prod-bench.md).
+- **Block production** (20 synthetic blocks of 48 M compute units, 1,000 transactions each that do not conflict). On 8 workers Firedancer goes from `69,279` to `177,493` transactions per second with `quick` (`2.56×`), Agave from `79,148` to `153,937` with `full` (`1.94×`). These transactions compute a lot. On a stream of token payments the best preset gains 6% in Agave and 4% in Firedancer on 8 workers, and `quick` in Firedancer is slower than the interpreter (`268,005` against `294,614` per second). [Report, both streams](docs/validator-prod-bench.md).
 - **27 mainnet slots in a row, compiling on arrival**, one core. With `lazy` no slot takes 400 ms, and the process holds `617.7 MiB` against Agave's `1,323.0 MiB`. The lowest total in that run belongs to `lean-svm-jit`'s lazy mode (`1,339 ms`, against `2,219 ms` for `trjitt lazy` and `2,664 ms` for Agave). The eager presets compile too slowly to be used cold on one core.
 - **Cold catch-up.** Over 16 slots with an empty cache the stock engines were faster than every preset: compiling cost more than it saved. [Report](docs/mainnet-full-validator-bench.md).
 - **Deploying a program and running it once** (`jupiter_v6.so`, 2.89 MB, LiteSVM `0.18.3`): `6.50 ms` with `lazy`, `9.99 ms` in stock Agave.
 
 ### The virtual machine alone
 
-All 2,960 calls of slot `482,653,434`, 106 programs, warm, one Zen 5 core. `quick` retires `282.8 M` instructions, against `894.3 M` for Agave's compiler, `682.6 M` for Firedancer's interpreter and `329.1 M` for `lean-svm-jit`. In time it is `2.04×` as fast as Agave's compiler, `2.37×` as fast as Firedancer's interpreter and `1.17×` as fast as `lean-svm-jit`. [Report](docs/mainnet-block-bench.md), [table](#4-one-slot-vm-only-with-hardware-counters).
+All 2,960 calls of slot `482,653,434`, 106 programs, warm, one Zen 5 core, `trjitt` at `dc1e982` (20 December 2026). `quick` retires `282.8 M` instructions, against `894.3 M` for Agave's compiler, `682.6 M` for Firedancer's interpreter and `329.1 M` for `lean-svm-jit`. In time it is `2.04×` as fast as Agave's compiler, `2.37×` as fast as Firedancer's interpreter and `1.17×` as fast as `lean-svm-jit`. At `453871c`, two days later, it was `2.03×` as fast as Agave's compiler on five venues of the same slot ([below](#five-defi-venues-simulation-and-gpu-quotes)). [Report](docs/mainnet-block-bench.md), [table](#4-one-slot-vm-only-with-hardware-counters).
 
 ### In emberdancer
 
@@ -91,25 +93,28 @@ All 2,960 calls of slot `482,653,434`, 106 programs, warm, one Zen 5 core. `quic
 
 ### In the block race
 
-Bastian Milan's [block race](https://github.com/BastianMIllan/rattlesnake/tree/main/research/block-race) replays 128 consecutive mainnet blocks on one core and checks every bank hash. His own engine, Fang, won it. We repeated it on a Zen 5 core with current versions. Milliseconds compare within a series only.
+Bastian Milan's [block race](https://github.com/BastianMIllan/rattlesnake/tree/main/research/block-race) replays 128 consecutive mainnet blocks on one core and checks every bank hash. His own engine, Fang, won it. We repeated it on a Zen 5 core on 23 December 2026, in two series with different versions. The machine was slower in the second (Fang, the same binary, took `1,626 ms` in the first and `1,706 ms` in the second), so compare milliseconds within a series only.
 
-| Series of 23 December 2026 | Transactions | Inside programs |
+| | Transactions | Inside programs |
 | :--- | ---: | ---: |
-| *Compilers inside Agave* | | |
+| *First series: compilers inside Agave, `trjitt` `d3955df`* | | |
 | Agave `4.5.1` | `7,456 ms` | `5,210 ms` |
 | Agave with `trjitt quick` | `4,751 ms` | `2,633 ms` |
 | Agave with `trjitt quick` and our host patch | `4,547 ms` | `2,502 ms` |
 | Agave with Fang's compiler, as raced | `4,043 ms` | `2,046 ms` |
-| *Whole engines, with the learned block order* | | |
+| Fang, the whole engine, as raced | `1,626 ms` | `978 ms` |
+| *Second series: whole engines, `trjitt` `9978fbf` with the learned block order, emberdancer `96eff5e`* | | |
 | Fang, as raced | `1,706 ms` | `1,030 ms` |
 | emberdancer, window replayed once before the clock | `1,651 ms` | `1,223 ms` |
 | emberdancer, first replay of the window | `1,760 ms` | `1,290 ms` |
 
-The race lets emberdancer replay the window once before the clock starts. Agave and Fang do not get that. With this warm-up emberdancer and Fang are level: emberdancer is 2% faster. Without it Fang is `1.04×` as fast and won every round. Inside programs Fang is ahead either way, `1.19×` as fast as emberdancer with its warm-up. As a compiler inside Agave, Fang's is 11% faster than `trjitt`'s. [All rows, intervals and limits](docs/running-block-race.md#results-on-the-blocks-of-the-race), and [the first race](EXTERNAL_COLLABORATORS.md#5-contributors-external-benchmarks--acknowledgments).
+The race lets emberdancer replay the window once before the clock starts. Agave and Fang do not get that. With this warm-up emberdancer and Fang were level: emberdancer was 2% faster. Without it Fang was `1.04×` as fast and won every round. Inside programs Fang was ahead either way, `1.19×` as fast as emberdancer with its warm-up. As a compiler inside Agave, Fang's was 11% faster than `trjitt`'s at `d3955df`; `trjitt` with its later changes has not been raced there.
+
+Compiling is before the clock for everybody, and it is where `trjitt` pays: for the programs of this window, on three cores, it took 17 s with `quick` and 30 s with `full`, Fang 3.5 s and Agave 1.2 s. The window is 51 s of chain time. The block order is learned before the clock too, from the 64 blocks before the window, as Fang's two learned files are. And emberdancer ran the usual token instructions in C written by hand (`EMBERDANCER_TOKEN_FASTPATH=1`), not only the transfers proved in Lean that its validator runs with `token_cpi_fastpath = true`. [All rows, intervals and limits](docs/running-block-race.md#results-on-the-blocks-of-the-race), and [the first race](EXTERNAL_COLLABORATORS.md#5-contributors-external-benchmarks--acknowledgments).
 
 ### Five DeFi venues, simulation and GPU quotes
 
-- **Execution.** Pump.fun, PumpSwap, a proprietary AMM, Meteora, and Raydium CLMM with Orca Whirlpool make up `83.1%` of the compute units of slot `482,653,434`. `quick` runs their `2,407` calls in `39.30 ms` on one core, `2.03×` as fast as Agave's compiler (`79.70 ms`) and `2.47×` as fast as Firedancer's interpreter (`97.11 ms`). [Report](docs/mainnet-defi-5venue.md).
+- **Execution.** Pump.fun, PumpSwap, a proprietary AMM, Meteora, and Raydium CLMM with Orca Whirlpool make up `83.1%` of the compute units of slot `482,653,434`. At `453871c` (22 December 2026) `quick` runs their `2,407` calls in `39.30 ms` on one core, `2.03×` as fast as Agave's compiler (`79.70 ms`) and `2.47×` as fast as Firedancer's interpreter (`97.11 ms`). [Report](docs/mainnet-defi-5venue.md).
 - **Simulation.** The [engine](docs/provider-simulation-engine.md) reproduces `262 / 262` venue transactions that succeeded on chain, compute units and every account included. On one thread it is `2.7×` to `6.9×` as fast as stock LiteSVM `0.18.3`, which reproduces `258`. With 100 programs and 100,000 accounts the first quote on a new slot is ready after `0.56 ms`.
 - **GPU quotes.** [`libtrjitt_gpu_quote`](docs/gpu-quote-library.md) runs 16,384 variations of a call per batch, calls between programs included. Host to host on a Radeon RX 6750 XT, every receipt checked:
 

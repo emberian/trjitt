@@ -8,15 +8,18 @@ A transaction that pays into an account has the account locked for writing, so a
 to wait. It need not if the balance it finds there decides nothing: then a run on a higher balance is the same run, and
 leaves a balance that is higher by as much.
 
-`shiftTape t c` decides that for a tape `t` and a word `c` of the accounts' memory, the lamports of an account or the amount of a
-token account. It follows the word through the tape. A value is `same` in both runs, or `up`: larger by the difference in one of them.
-An `up` value may be added to and subtracted from, stored back to `c`, and compared where more of it cannot change
-the outcome; the sum of all lamports may have it on both sides. Anything else is refused.
+`shiftPass t c` decides that for a tape `t` and a word `c` of the accounts' memory, the lamports of an account or the amount of a
+token account. It follows the word through the tape. A value is `same` in both runs, or it moves: it is larger by the difference in one of them.
+Such a value may be added to and subtracted from, stored back to `c`, and compared where more of it cannot change
+the outcome; the sum of all lamports may have it on both sides. Anything else is refused. To be compared it must not wrap. That is known of
+the word as it was found (`init`), of whatever is equal to it, of the value the tape leaves in the word, and of what is left of such a
+value when no more is taken from it than there is (`fit`). The tape's own guards tell the last: `leqs`. What a value is follows
+from what it was computed from, not from the operation that wrote it.
 
 Programs ask whether an account has the lamports it needs to be free of rent, and take more compute units if not. So the word
-matters below the largest number it is compared with in this way, `floorOf t c`, and what is proved is for balances from there on.
+matters below the largest number it is compared with in this way, the pass's `floor`, and what is proved is for balances from there on.
 
-`accountRole` puts the words of an account together. What the answers mean is proved in `ShiftTapeSound.lean`.
+`accountRoles` sorts the stores of the tape by account and asks `shiftPass` about the words that are stored to. What the answers mean is proved in `ShiftTapeSound.lean`.
 -/
 
 namespace Trjitt.Decompile.FissionCert
@@ -25,6 +28,10 @@ open Sbpf
 inductive Dep where
   /-- The same in both runs. -/
   | same
+  /-- The word as it was found: larger by the difference, and below `2^64`. -/
+  | init
+  /-- Larger by the difference, and below `2^64`. -/
+  | fit
   /-- Larger by the difference, modulo `2^64`. -/
   | up
   /-- A condition that stays true, or stays false, when the word is larger. -/
@@ -33,16 +40,28 @@ inductive Dep where
   | any
   deriving DecidableEq, Repr, Inhabited
 
+/-- Larger by the difference. -/
+def Dep.moves : Dep → Bool
+  | .init | .fit | .up => true
+  | _ => false
+
+/-- Larger by the difference, and does not wrap. -/
+def Dep.fits : Dep → Bool
+  | .init | .fit => true
+  | _ => false
+
 /-- What the check knows after some operations. -/
 structure ShSt where
   deps : Array Dep
   /-- What a RANGE between constants let through: its lower end and its span. -/
   rngs : Array (Option (UInt64 × UInt64))
-  /-- How many `up` values each of the two sums has. -/
+  /-- How many values that move each of the two sums has. -/
   na : Nat := 0
   nb : Nat := 0
   /-- The value that is stored to the word last. -/
   put : Option Nat := none
+  /-- The largest constant that was asked to be at most the word as it was found. -/
+  floor : UInt64 := 0
   deriving Inhabited
 
 def ShSt.dep (s : ShSt) (a : Nat) : Dep := s.deps.getD a .same
@@ -59,62 +78,112 @@ def windowApart (a b at' w : Nat) (r : Option (UInt64 × UInt64)) : Bool :=
     o + span.toNat < 2 ^ 64 && (at' / 2 ^ 24 * 2 ^ 24 + o + span.toNat + w ≤ a || b ≤ at' / 2 ^ 24 * 2 ^ 24 + o)
   | none => false
 
+def constAt (t : FissionTape) (a : Nat) : Option UInt64 := if a < t.consts.size then some (t.consts.getD a 0) else none
+
+/-- `op` with the constant `k` on the right gives back what is on the left. -/
+def BinOp.idRight (op : BinOp) (k : UInt64) : Bool :=
+  match op with
+  | .add | .sub | .or | .xor | .shl | .shr => k == 0
+  | .mul => k == 1
+  | .and => k == 0xffffffffffffffff
+  | _ => false
+
+/-- `op` with the constant `k` on the left gives back what is on the right. -/
+def BinOp.idLeft (op : BinOp) (k : UInt64) : Bool :=
+  match op with
+  | .add | .or | .xor => k == 0
+  | .mul => k == 1
+  | .and => k == 0xffffffffffffffff
+  | _ => false
+
+/-! ## What the guards say -/
+
+/-- If operation `i` is a guard on a comparison: a value and one it is at most. -/
+def leOf (t : FissionTape) (i : Nat) : Option (Nat × Nat) :=
+  match t.ops[i]! with
+  | .guard g pol =>
+    if t.consts.size ≤ g ∧ g < t.consts.size + i then
+      let r : Option (Nat × Nat) := match t.ops[g - t.consts.size]! with
+        | .bin .leu a b => some (if pol then (a, b) else (b, a))
+        | .bin .ltu a b => some (if pol then (a, b) else (b, a))
+        | _ => none
+      match r with
+      | some (a, b) => if a < g ∧ b < g then some (a, b) else none
+      | none => none
+    else none
+  | _ => none
+
+/-- For each value the values that some guard of the tape says are at most it. -/
+def leqs (t : FissionTape) : Array (List Nat) :=
+  t.ops.size.fold (fun i _ L => match leOf t i with | some (a, b) => L.modify b (a :: ·) | none => L) (Array.replicate (t.consts.size + t.ops.size) [])
+
 section
-variable (t : FissionTape) (c : Nat) (p : Option Nat) (f : UInt64)
+variable (t : FissionTape) (L : Array (List Nat)) (c : Nat) (p : Option Nat)
 
-def constAt (a : Nat) : Option UInt64 := if a < t.consts.size then some (t.consts.getD a 0) else none
-
-/-- Value `a` is the word as it was found. -/
-def found (a : Nat) : Bool := t.consts.size ≤ a && t.ops[a - t.consts.size]! == .load .b8 c
-
-/-- Values that do not wrap when the word is larger: the word as it was found, and `p`, what is stored to it. -/
-def fits (a : Nat) : Bool := some a == p || found t c a
-
-/-- A constant that the word, as it was found, is known to reach. -/
-def reached (a b : Nat) : Bool := found t c b && match constAt t a with
-  | some k => k ≤ f
-  | none => false
+/-- The least the word has to be: for `a ≤ b` to come out the same, where `a` is a constant and `b` the word as it was found, and for `a - b`
+not to wrap, where they are the other way around. -/
+def reach (s : ShSt) (op : BinOp) (a b : Nat) : Option UInt64 :=
+  if op = .leu ∧ s.dep b = .init then constAt t a else if op = .sub ∧ s.dep a = .init then constAt t b else none
 
 def binDep (s : ShSt) (op : BinOp) (a b : Nat) : Dep :=
-  match op, s.dep a, s.dep b with
-  | _, .same, .same => .same
-  | .add, .up, .same | .add, .same, .up | .sub, .up, .same => .up
-  | .sub, .up, .up | .eq, .up, .up | .ne, .up, .up => .same
-  | .ltu, .up, .up | .leu, .up, .up => if fits t c p a && fits t c p b then .same else .any
-  | .ltu, .up, .same | .leu, .up, .same => if fits t c p a then .mono false else .any
-  | .leu, .same, .up => if reached t c f a b then .same else if fits t c p b then .mono true else .any
-  | .ltu, .same, .up => if fits t c p b then .mono true else .any
-  | .eq, .up, .same => if fits t c p a && constAt t b == some 0 then .mono false else .any
-  | .ne, .up, .same => if fits t c p a && constAt t b == some 0 then .mono true else .any
-  | _, _, _ => .any
+  if (constAt t b).any op.idRight then s.dep a
+  else if (constAt t a).any op.idLeft then s.dep b
+  else if s.dep a = .same ∧ s.dep b = .same then .same
+  else
+    let x := s.dep a
+    let y := s.dep b
+    match op with
+    | .add => if (x.moves ∧ y = .same) ∨ (x = .same ∧ y.moves) then .up else .any
+    | .sub => if x.fits ∧ y = .same ∧ ((reach t s op a b).isSome ∨ (L.getD a []).contains b) then .fit
+      else if x.moves ∧ y = .same then .up else if x.moves ∧ y.moves then .same else .any
+    | .eq =>
+      if x.moves ∧ y.moves then .same
+      else if constAt t b = some 0 then (match x with | .mono r => .mono !r | _ => if x.fits then .mono false else .any)
+      else .any
+    | .ne =>
+      if x.moves ∧ y.moves then .same
+      else if constAt t b = some 0 then (match x with | .mono r => .mono r | _ => if x.fits then .mono true else .any)
+      else .any
+    | .ltu | .leu =>
+      if x.fits ∧ y.fits then .same
+      else if x.fits ∧ y = .same then .mono false
+      else if x = .same ∧ y.fits then (if (reach t s op a b).isSome then .same else .mono true)
+      else .any
+    | _ => .any
 
+/-- The value with number `n` is stored to the word last, or is at most the one that is, so it does not wrap. -/
+def Dep.atPut (n : Nat) (d : Dep) : Dep := if d = .up ∧ p.any (fun q => n = q || (L.getD q []).contains n) then .fit else d
 
 /-- One operation. `none`: the word may matter. -/
 def shStep (s : ShSt) : FissionOp → Option ShSt
   | .nop => some (s.push .same)
   | .load w a =>
-    if away c a w.bytes.toNat then some (s.push .same) else if a = c ∧ w = .b8 then some (s.push .up) else some (s.push .any)
-  | .bin op a b => some (s.push (binDep t c p f s op a b))
+    if away c a w.bytes.toNat then some (s.push .same) else if a = c ∧ w = .b8 then some (s.push .init) else some (s.push .any)
+  | .bin op a b =>
+    -- both are computed before the push, so that it need not copy
+    let d := (binDep t L s op a b).atPut L p s.deps.size
+    let f := match reach t s op a b with
+      | some k => if s.floor ≤ k then k else s.floor
+      | none => s.floor
+    some ({ s with floor := f }.push d)
   | .un _ a => some (s.push (if s.dep a = .same then .same else .any))
   | .call i =>
     match t.calls[i]? with
     | none => none
     | some k => if k.regs.all (fun a => s.dep a = .same) && k.ins.all (fun q => s.dep q.2.2 = .same) then some (s.push .same) else none
   | .callout _ _ => some (s.push .same)
-  | .accz => some { s.push .same with na := 0, nb := 0 }
-  | .acca a => match s.dep a with
-    | .same => some (s.push .same)
-    | .up => if fits t c p a then some { s.push .same with na := s.na + 1 } else none
-    | _ => none
-  | .accb a => match s.dep a with
-    | .same => some (s.push .same)
-    | .up => if fits t c p a then some { s.push .same with nb := s.nb + 1 } else none
-    | _ => none
+  | .accz => some ({ s with na := 0, nb := 0 }.push .same)
+  | .acca a =>
+    if s.dep a = .same then some (s.push .same)
+    else if (s.dep a).fits then some ({ s with na := s.na + 1 }.push .same) else none
+  | .accb a =>
+    if s.dep a = .same then some (s.push .same)
+    else if (s.dep a).fits then some ({ s with nb := s.nb + 1 }.push .same) else none
   | .acceq => if s.na = s.nb then some (s.push .same) else none
-  | .guard a pol => if s.dep a = .same ∨ s.dep a = .mono pol ∨ (s.dep a = .up ∧ pol = true ∧ fits t c p a = true) then some (s.push .same) else none
+  | .guard a pol => if s.dep a = .same ∨ s.dep a = .mono pol ∨ (pol = true ∧ (s.dep a).fits = true) then some (s.push .same) else none
   | .store w a at' =>
     if away c at' w.bytes.toNat then (if s.dep a = .same then some (s.push .same) else none)
-    else if at' = c ∧ w = .b8 ∧ s.dep a = .up then some { s.push .same with put := some a } else none
+    else if at' = c ∧ w = .b8 ∧ (s.dep a).moves = true then some ({ s with put := some a }.push .same) else none
   | .out a _ => if s.dep a = .same then some (s.push .same) else none
   | .roload _ a _ => if s.dep a = .same then some (s.push .same) else none
   | .range a b k =>
@@ -126,45 +195,16 @@ def shStep (s : ShSt) : FissionOp → Option ShSt
   | .loadx w at' b => if s.dep b = .same && windowApart c (c + 8) at' w.bytes.toNat (s.rngs.getD b none) then some (s.push .same) else none
   | .storex w a b at' => if s.dep a = .same && s.dep b = .same && windowApart c (c + 8) at' w.bytes.toNat (s.rngs.getD b none) then some (s.push .same) else none
 
-def shRun : List FissionOp → ShSt → Option ShSt
-  | [], s => some s
-  | o :: l, s => (shStep t c p f s o).bind (shRun l)
-
 end
 
 def ShSt.start (t : FissionTape) : ShSt := { deps := t.consts.map fun _ => .same, rngs := t.consts.map fun _ => none }
 
-/-- The last value the tape stores to the whole word at `c`. -/
-def lastPut (t : FissionTape) (c : Nat) : Option Nat :=
-  t.ops.foldl (fun p o => match o with | .store .b8 a at' => if at' = c then some a else p | _ => p) none
-
-/-- The largest constant that is asked to be at most the word as it was found. -/
-def floorOf (t : FissionTape) (c : Nat) : UInt64 :=
-  t.ops.foldl (fun f o => match o with
-    | .bin .leu a b => if found t c b then match constAt t a with
-      | some k => if f ≤ k then k else f
-      | none => f
-      else f
-    | _ => f) 0
-
-/-- **The check**: the tape finds a balance at `c`, leaves it moved, and does nothing else that depends on it. -/
-def shiftTape (t : FissionTape) (c : Nat) : Bool :=
-  match shRun t c (lastPut t c) (floorOf t c) t.ops.toList (.start t) with
-  | some s => s.put == lastPut t c
-  | none => false
+/-- **The check**, for a tape whose last store to the word at `c` is of value `p` (`none`: it stores nothing there). `L` is `leqs t`. One pass over the operations. When it
+succeeds the tape finds a balance at `c`, leaves it moved, and does nothing else that depends on it, for balances from `floor` on. -/
+def shiftPass (t : FissionTape) (L : Array (List Nat)) (c : Nat) (p : Option Nat) : Option ShSt :=
+  (t.ops.foldlM (shStep t L c p) (.start t)).bind fun s => if s.put = p then some s else none
 
 /-! ## Accounts -/
-
-/-- The tape stores nothing to `[lo, hi)` but whole words at the addresses `but`. A window's bounds come from the RANGE it is entered through. -/
-def storesApart (t : FissionTape) (lo hi : Nat) (but : List Nat) : Bool :=
-  (List.range t.ops.size).all fun i => match t.ops[i]! with
-    | .store w _ at' => at' + w.bytes.toNat ≤ lo || hi ≤ at' || (decide (w = .b8) && but.contains at')
-    | .storex w _ b at' => t.consts.size ≤ b && b < t.consts.size + i && match t.ops[b - t.consts.size]! with
-      | .range _ l n => match constAt t l, constAt t n with
-        | some l, some n => windowApart lo hi at' w.bytes.toNat (some (l, n))
-        | _, _ => false
-      | _ => false
-    | _ => true
 
 /-- The lamports of account `u`, and the amount if it is a token account. -/
 def lamAt (u : Nat) : Nat := u * 2 ^ 24
@@ -186,21 +226,81 @@ inductive Role where
 def Role.code : Role → UInt8
   | .exclusive => 0 | .kept => 1 | .lamports => 2 | .amount => 3 | .both => 4
 
-def accountRole (t : FissionTape) (u : Nat) : Role :=
-  let lo := u * 2 ^ 24
-  let hi := lo + 2 ^ 24
-  if storesApart t lo hi [] then .kept
-  else if storesApart t lo hi [lamAt u] && shiftTape t (lamAt u) then .lamports
-  else if storesApart t lo hi [amtAt u] && shiftTape t (amtAt u) then .amount
-  else if storesApart t lo hi [lamAt u, amtAt u] && shiftTape t (lamAt u) && shiftTape t (amtAt u) then .both
-  else .exclusive
+/-- What the tape stores to one account. -/
+structure Touch where
+  /-- Something other than the lamports and the amount. -/
+  other : Bool := false
+  /-- The value stored to the lamports last. -/
+  lam : Option Nat := none
+  /-- The value stored to the amount last. -/
+  amt : Option Nat := none
+  deriving Inhabited
 
-/-- The words of account `u` that move. -/
-def Role.words (u : Nat) : Role → List Nat
+/-- The bounds of the RANGE that value `b` is of, if it comes before operation `i`. -/
+def rangeOf (t : FissionTape) (i b : Nat) : Option (UInt64 × UInt64) :=
+  if t.consts.size ≤ b ∧ b < t.consts.size + i then
+    match t.ops[b - t.consts.size]! with
+    | .range _ l n => match constAt t l, constAt t n with
+      | some l, some n => some (l, n)
+      | _, _ => none
+    | _ => none
+  else none
+
+/-- A window from `at'` stays inside the account it starts in. -/
+def windowIn (at' w : Nat) (r : Option (UInt64 × UInt64)) : Bool :=
+  match r with
+  | some (lo, span) => ((at' % 2 ^ 24).toUInt64 + lo).toNat + span.toNat + w ≤ 2 ^ 24
+  | none => false
+
+/-- Operation `i`, which is `o`. A store that may reach into another account counts against all of them. -/
+def touch (t : FissionTape) (i : Nat) (T : Array Touch) (o : FissionOp) : Array Touch :=
+  match o with
+  | .store w a at' =>
+    let u := at' / 2 ^ 24
+    if w = .b8 ∧ at' = lamAt u then T.modify u fun x => { x with lam := some a }
+    else if w = .b8 ∧ at' = amtAt u then T.modify u fun x => { x with amt := some a }
+    else if at' % 2 ^ 24 + w.bytes.toNat ≤ 2 ^ 24 then T.modify u fun x => { x with other := true }
+    else T.map fun x => { x with other := true }
+  | .storex w _ b at' =>
+    if windowIn at' w.bytes.toNat (rangeOf t i b) then T.modify (at' / 2 ^ 24) fun x => { x with other := true }
+    else T.map fun x => { x with other := true }
+  | _ => T
+
+/-- What the tape stores to each of `n` accounts: one pass for all of them. -/
+def touches (t : FissionTape) (n : Nat) : Array Touch :=
+  t.ops.size.fold (fun i _ T => touch t i T t.ops[i]!) (Array.replicate n {})
+
+/-- A role, and the least lamports and the least amount it holds for. -/
+structure RoleAt where
+  role : Role
+  lam : UInt64 := 0
+  amt : UInt64 := 0
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The words of account `u` that move, each with the least balance. -/
+def RoleAt.words (u : Nat) (r : RoleAt) : List (Nat × UInt64) :=
+  match r.role with
   | .exclusive | .kept => []
-  | .lamports => [lamAt u]
-  | .amount => [amtAt u]
-  | .both => [lamAt u, amtAt u]
+  | .lamports => [(lamAt u, r.lam)]
+  | .amount => [(amtAt u, r.amt)]
+  | .both => [(lamAt u, r.lam), (amtAt u, r.amt)]
+
+def roleOf (t : FissionTape) (L : Array (List Nat)) (u : Nat) (x : Touch) : RoleAt :=
+  if x.other then ⟨.exclusive, 0, 0⟩
+  else match x.lam, x.amt with
+    | none, none => ⟨.kept, 0, 0⟩
+    | some a, none => match shiftPass t L (lamAt u) (some a) with
+      | some s => ⟨.lamports, s.floor, 0⟩
+      | none => ⟨.exclusive, 0, 0⟩
+    | none, some b => match shiftPass t L (amtAt u) (some b) with
+      | some s => ⟨.amount, 0, s.floor⟩
+      | none => ⟨.exclusive, 0, 0⟩
+    | some a, some b => match shiftPass t L (lamAt u) (some a), shiftPass t L (amtAt u) (some b) with
+      | some s, some r => ⟨.both, s.floor, r.floor⟩
+      | _, _ => ⟨.exclusive, 0, 0⟩
+
+/-- The roles of the first `n` accounts. -/
+def accountRoles (t : FissionTape) (n : Nat) : Array RoleAt := (touches t n).mapIdx (roleOf t (leqs t))
 
 /-! ## For the C interface -/
 
@@ -208,10 +308,7 @@ def le64 (v : UInt64) : ByteArray := ⟨(Array.range 8).map (byteOf v)⟩
 
 /-- For each account of the transaction three words: its role, and the least lamports and the least amount the answer is for. -/
 def rolesOf (c : Cert) : ByteArray :=
-  (List.range c.shape.accts.size).foldl (init := .empty) fun out u =>
-    let r := accountRole c.tape u
-    out ++ le64 r.code.toUInt64 ++ le64 (if (r.words u).contains (lamAt u) then floorOf c.tape (lamAt u) else 0) ++
-      le64 (if (r.words u).contains (amtAt u) then floorOf c.tape (amtAt u) else 0)
+  (accountRoles c.tape c.shape.accts.size).foldl (init := .empty) fun out r => out ++ le64 r.role.code.toUInt64 ++ le64 r.lam ++ le64 r.amt
 
 /-- What `certifyWords` says of the certificate, and when it is accepted the roles. -/
 def accountRolesWords (Ps : Array Prog) (w : ByteArray) : ByteArray :=

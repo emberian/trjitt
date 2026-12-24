@@ -6,7 +6,8 @@
  *   account_roles_conformance ELF_DIR CERT... -- FIXTURE.bin...
  *
  * A CERT is a certificate as the recorder leaves it in TRJITT_FISSION_CERT_DUMP, a FIXTURE the captured transaction it was recorded
- * from. They belong together when they name the same accounts. The transaction is executed by the engine on its own accounts, and
+ * from. They belong together when they name the same accounts and end the same way: transactions on the same accounts can be on different
+ * paths, and a failing one keeps what another moves. The transaction is executed by the engine on its own accounts, and
  * again with more in one balance after the other:
  *   - a balance that moves: the same outcome and compute units, and the same accounts, but for as much more in that balance;
  *   - an account that is kept: as it was.
@@ -26,7 +27,7 @@
 static uint64_t rs = 1U;
 static uint64_t rnd(void) { uint64_t z = (rs += 0x9E3779B97F4A7C15ULL); z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL; return z ^ (z >> 31); }
 
-typedef struct Cert { const char *path; uint8_t keys[MAX_AC][32]; TrjittAccountRole role[MAX_AC]; uint32_t n; int used; } Cert;
+typedef struct Cert { const char *path; uint8_t keys[MAX_AC][32]; TrjittAccountRole role[MAX_AC]; uint32_t n; uint64_t result; } Cert;
 
 static uint8_t *slurp(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
@@ -60,6 +61,7 @@ static int read_cert(const char *path, Cert *c) {
     uint64_t *w = (uint64_t *)malloc((size_t)n_words * 8U);
     memcpy(w, b + o, (size_t)n_words * 8U);
     c->path = path;
+    c->result = w[3];
     c->n = (uint32_t)w[7];      /* after version, limit, heap, result and the 17 bytes of the rent sysvar */
     if (c->n > MAX_AC) return -1;
     for (uint32_t a = 0U; a < c->n; a++) memcpy(c->keys[a], &w[14U + 12U * a + 4U], 32U);
@@ -138,10 +140,6 @@ int main(int argc, char **argv) {
         TrjittSimLoadedFixture fix;
         if (trjitt_sim_load_live_fixture(argv[f], argv[1], LEAN_SVM_MODE_QUICK, &fix) != 0) { printf("cannot load %s\n", argv[f]); return 2; }
         const uint32_t n = fix.tx.static_accounts_len;
-        Cert *c = NULL;
-        for (uint32_t i = 0U; i < n_cert && !c; i++) if (cert[i].n == n && memcmp(cert[i].keys, fix.tx.static_accounts, (size_t)n * 32U) == 0) c = &cert[i];
-        if (!c) { trjitt_sim_loaded_fixture_free(&fix); continue; }
-        c->used = 1; pairs++;
         TrjittSimClock clock;
         { uint8_t h[64]; FILE *x = fopen(argv[f], "rb"); if (!x || fread(h, 1, 64, x) != 64U) return 2; fclose(x); memcpy(&clock, h + 20, 40U); }
         State s;
@@ -156,8 +154,13 @@ int main(int argc, char **argv) {
             s.len[a] = v.data_len; s.exec[a] = v.executable;
         }
         if (run(&fix, &clock, &s, &base) != 0) { printf("engine\n"); return 2; }
+        const Cert *c = NULL;
+        for (uint32_t i = 0U; i < n_cert && !c; i++) {
+            if (cert[i].n == n && memcmp(cert[i].keys, fix.tx.static_accounts, (size_t)n * 32U) == 0 && (cert[i].result == 0ULL) == (base.err.kind == 0)) c = &cert[i];
+        }
+        pairs += c != NULL;
         uint32_t q = 0U;
-        for (uint32_t a = 0U; a < n; a++) {
+        for (uint32_t a = 0U; c && a < n; a++) {
             if (!writable(&fix.tx, a)) continue;
             const TrjittSimAccountPost *post = base.post_accounts ? &base.post_accounts[q] : NULL;
             q++;

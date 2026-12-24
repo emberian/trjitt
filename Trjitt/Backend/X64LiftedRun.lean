@@ -6,7 +6,8 @@ import Trjitt.Backend.X64EmptyEntry
 # Every verified program, compiled without the optimizer
 
 `lifted_universal_run` and `lifted_universal_tx_run_mem`: the image `compileX64` writes for a verified program runs as the guest does, for
-every version and every entry. Nothing about the program is evaluated. The image has to be smaller than 2 GiB / 3.
+every version and every entry. `image_tx_run_mem_at` says it of every program the backend is given, optimized ones included, with the
+host's memory laid out in any way (`TxPlacement.Wf`). Nothing about the program is evaluated. The image has to be smaller than 2 GiB / 3.
 
 Programs of the versions with fixed frames may read the frame unchecked. The others move `r10` themselves, and their frame accesses are
 checked like any other. A program entered at the second slot of an `lddw` halts at once (`X64EmptyEntry`).
@@ -37,19 +38,37 @@ theorem empty_checked_run (W : EmptyWf ir plan) (hsize : (compileX64 ir plan).co
   exact (packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨he.pc, he.regsWf, he.frames, rfl, hA⟩ hrun).imp_left
     fun ⟨k, m', h1, h2, h3⟩ => ⟨k, m', h1, h2, h3.1⟩
 
-theorem empty_checked_tx_run_mem (W : EmptyWf ir plan) (hsize : (compileX64 ir plan).code.size < 2 ^ 31 - 4096) (F : StackFacts ir)
-    (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
-    (S : TxBegins ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
-    TxRunsMem arch ir plan hsys cow vm code vmF pos := by
-  obtain ⟨he, hm, -, -, -⟩ := S
-  obtain ⟨f2, -, -, -⟩ := F
-  have hA := txEntry_call (prof := arch.profile) (cfg := ir.cfg) (cow := cow) (by rw [f2]; decide) hm hsize
-  let host : Host ⟨arch, txAbi ir.cfg.maxCallDepth vm.mem.extRegions.size⟩ (compileX64 ir plan) ir.version ir.cfg sys :=
-    ⟨memoryHost ir.version arch.profile (oracleEnv (txAbi ir.cfg.maxCallDepth vm.mem.extRegions.size)) hsys, memoryHost_serves _ _ _ hsys,
-      hA.wf, hA.room, hA.pre.env.imgFits, fun h => nomatch h⟩
-  exact packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨he.pc, he.regsWf, he.frames, rfl, hA⟩ hrun
+theorem empty_checked_tx_run_mem_at (W : EmptyWf ir plan)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
+    (hP : P.Wf ir.cfg vm.mem cow) (hsize : (compileX64 ir plan).code.size < P.codeLen)
+    (S : TxStarts ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
+    TxRunsMemAt arch P ir.version (compileX64 ir plan).code hsys cow vm code vmF pos := by
+  have hA := txEntry_call (prof := arch.profile) S.mem hP hsize
+  let host : Host ⟨arch, P.toX64Abi⟩ (compileX64 ir plan) ir.version ir.cfg sys :=
+    ⟨memoryHost ir.version arch.profile (oracleEnv P.toX64Abi) hsys, memoryHost_serves _ _ _ hsys, hA.wf, hA.room, hA.pre.env.imgFits,
+      fun h => absurd (hP.asks.symm.trans h) (by decide)⟩
+  exact packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨S.entry.pc, S.entry.regsWf, S.entry.frames, rfl, hA⟩ hrun
 
 end
+
+/-! ## Every program the backend is given -/
+
+/-- **The image of a well-formed program runs as the program does**, on every transaction, in every placement, with its blocks in any order.
+    The version and the entry do not matter. -/
+theorem image_tx_run_mem_at {ir : PackedIrProg} (wf : TargetIrWf ir) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
+    (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
+    {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf ir.cfg vm.mem cow)
+    (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen) (S : TxStarts ir vm) (pos : Nat)
+    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
+    TxRunsMemAt arch P ir.version (compileX64 ir (planIn order ir)).code hsys cow vm code vmF pos := by
+  have canon : LaidPlanWf packedSemantics ir (planIn order ir) := buildMachPlan_laidWf ir wf.toPackedIrWf wf.numSlots_lt order
+  have fits : DriverFits ir (planIn order ir) := .of_planned_code _ _ wf.toPackedIrWf (by have := wf.slots_lt; omega) hcode
+  cases hentry : ir.getSlot ir.entryPc == .empty with
+  | false => exact checked_tx_run_mem_at (X64PlannedCover.covered_of_planned wf (buildBlockBoundsCfg_callFlagsWf ir) canon hentry fits) arch hsys hwf fuel hP hsize S pos hrun
+  | true => exact empty_checked_tx_run_mem_at ⟨wf, canon, fits, hentry⟩ arch hsys fuel hP hsize S pos hrun
+
+/-- An image whose branches reach fits `txPlacement`. -/
+theorem room_of {n : Nat} (h : 3 * n < 2 ^ 31) : n < 2 ^ 31 - 4096 := by omega
 
 /-! ## Verified programs -/
 
@@ -103,9 +122,10 @@ theorem lifted_universal_tx_run_mem (verified : verifyProgramWithConfig ver text
     (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
     TxRunsMem arch (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) hsys cow vm code vmF pos := by
-  cases hentry : (liftVerifiedProgramWithRaw prog text).getSlot (liftVerifiedProgramWithRaw prog text).entryPc == .empty with
-  | false => exact checked_tx_run_mem (lifted_covered verified hsz hentry hcode) (by omega) (lifted_stack verified) arch hsys hwf cow fuel S pos hrun
-  | true => exact empty_checked_tx_run_mem (lifted_empty verified hsz hentry hcode) (by omega) (lifted_stack verified) arch hsys cow fuel S pos hrun
+  have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
+  obtain ⟨f2, f3, -, -⟩ := lifted_stack verified
+  exact image_tx_run_mem_at wf #[] hcode arch hsys hwf fuel (txPlacement_wf wf.callDepth_lt S.mem cow) (room_of hcode)
+    (S.starts (by rw [show (liftVerifiedProgramWithRaw prog text).cfg = .forVersion ver from (verifyProgramWithConfig_raw_operandOk verified).2.1]; exact targetConfigWf_forVersion ver) (by rw [f2, f3]; decide)) pos hrun
 
 /-- **Every verified program without the optimizer is adequate.** -/
 def lifted_adequate (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23) {s : Site}
@@ -119,7 +139,8 @@ def lifted_adequate (verified : verifyProgramWithConfig ver text entry (.forVers
 end
 
 #trjitt_verify_axioms empty_checked_run
-#trjitt_verify_axioms empty_checked_tx_run_mem
+#trjitt_verify_axioms empty_checked_tx_run_mem_at
+#trjitt_verify_axioms image_tx_run_mem_at
 #trjitt_verify_axioms lifted_covered
 #trjitt_verify_axioms lifted_universal_run
 #trjitt_verify_axioms lifted_universal_tx_run_mem

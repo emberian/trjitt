@@ -41,7 +41,7 @@ theorem empty_step (he : (ir.getSlot ir.entryPc == .empty) = true) (wf : TargetI
 theorem empty_run (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) (wf : TargetIrWf ir) (planWf : MachPlanWf ir plan) (hw : EnvWf env)
     (he : (ir.getSlot ir.entryPc == .empty) = true) {vm : VmState} (S : EntryState ir vm) {m : ArmState × HostSide} (hsp : r (.GPR 31#5) m.1 = sp)
     (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) :
-    ∃ code vm', stepPackedIr ir sys { vm := vm } = .halt code vm' ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m (t, m.2) ∧ Observed env.ctx sp ra code vm' t := by
+    ∃ code vm', stepPackedIr ir sys { vm := vm } = .halt code vm' ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m (t, m.2) ∧ Observed env.ctx sp ra code vm' t ∧ code ≠ .ok := by
   obtain ⟨w, z, ext⟩ := F.prologue
   rw [planWf.version_eq, planWf.cfg_eq] at ext
   obtain ⟨k, t, L, run, rel, ha, I, C'⟩ := prologue_entry_linked (i := 0) R (stk ir plan base fun _ => false) plan.hasInternalCalls wf.noGaps C S.frames w z ext hat
@@ -67,21 +67,21 @@ theorem empty_run (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).
   rw [empty_step he wf S]
   by_cases hle : vm.cu ≤ 0
   · rw [ite_eq_left hle] at hh ⊢
-    exact ⟨_, _, rfl, _, u, Nat.le_trans (hk hh.2.2.1) (Nat.le_add_left _ _), go, .of_haltRel hh⟩
+    exact ⟨_, _, rfl, _, u, Nat.le_trans (hk hh.2.2.1) (Nat.le_add_left _ _), go, .of_haltRel hh, by decide⟩
   · rw [ite_eq_right hle, ite_eq_left he] at hh
     rw [ite_eq_right hle]
-    exact ⟨_, _, rfl, _, u, Nat.le_trans (hk hh.2.2.1) (Nat.le_add_left _ _), go, .of_haltRel hh⟩
+    exact ⟨_, _, rfl, _, u, Nat.le_trans (hk hh.2.2.1) (Nat.le_add_left _ _), go, .of_haltRel hh, by decide⟩
 
 /-- **The simulation of a program entered at an empty slot**, from the C call to the return. -/
 def emptySim (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) (wf : TargetIrWf ir) (planWf : MachPlanWf ir plan) (hw : EnvWf env)
     (he : (ir.getSlot ir.entryPc == .empty) = true) : PackedSegmentSimSpec (oracleMachine H) packedSemantics ir sys :=
   let entered := fun (st : PackedIrState) (m : ArmState × HostSide) => ∃ vm, st = { vm := vm } ∧ EntryState ir vm ∧ r (.GPR 31#5) m.1 = sp ∧ AtWord base (image ir plan) 0 m.1 ∧
     AbiCall ir.version env fb ra vm m.1
-  have halts : ∀ {st m}, entered st m → ∃ code vm', stepPackedIr ir sys st = .halt code vm' ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m (t, m.2) ∧ Observed env.ctx sp ra code vm' t :=
+  have halts : ∀ {st m}, entered st m → ∃ code vm', stepPackedIr ir sys st = .halt code vm' ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m (t, m.2) ∧ Observed env.ctx sp ra code vm' t ∧ code ≠ .ok :=
     fun ⟨_, e, S, h1, h2, h3⟩ => e ▸ empty_run F R wf planWf hw he S h1 h2 h3
   { endsUnit := fun _ => true
     entryRel := entered
-    haltRel := fun code vm m => Observed env.ctx sp ra code vm m.1
+    haltRel := fun code vm m => Observed env.ctx sp ra code vm m.1 ∧ code ≠ .ok
     step_valid := fun hv => stepPackedIr_preserves_valid ir sys hv
     unit_cont := fun st0 m st st' h _ hp _ hs => by
       have hs : stepPackedIr ir sys st0 = .cont st' := path_refl hp ▸ hs

@@ -1,6 +1,6 @@
 import Trjitt.TieredProtocol
 import Trjitt.ExportsProved
-import Trjitt.Backend.X64TxRun
+import Trjitt.ExportsTransaction
 
 /-!
 # A program whose code is replaced while it is in use
@@ -127,45 +127,20 @@ theorem Export.returns_arm64 {I : Source} {bytes : ByteArray} (h : Export I 1 by
 
 /-! ## Transactions: the final memory too -/
 
-open Trjitt.Backend.X64ProgramWitness Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64PlannerCover in
-/-- **An image of either pipeline with any layout hint, on a transaction**, for every version: the C caller finds the interpreter's result, and after
-    `ok` its final memory, the accounts included. -/
-theorem _root_.Trjitt.ExportsProved.Text.tx_runs (T : ExportsProved.Text) (o : OptPreset) (order : Array UInt32) (hcfg : T.cfg = .forVersion T.ver)
-    (entered : ((T.ir o).getSlot (T.ir o).entryPc == .empty) = false)
-    (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < 2 ^ 31) (arch : X64Arch) {sys : SyscallHandler}
-    (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (cow : Nat → Bool) {fuel : Nat} {vm vmF : VmState} {code : ExitCode}
-    (S : TxBegins (liftVerifiedProgramWithRaw T.prog T.text) vm) (pos : Nat) (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt code vmF) :
-    TxRunsMem arch (T.ir o) (planIn order (T.ir o)) hsys cow vm code vmF pos := by
-  obtain ⟨h1, h2, h3⟩ := T.header o
-  obtain ⟨hv, hc, -, -⟩ := verifyProgramWithConfig_raw_operandOk T.ok
-  have hcode' : 3 * (X64Emit.compileX64 (T.ir o) (planIn order (T.ir o))).code.size < 2 ^ 31 := by
-    rw [← X64Safe.compileIn_eq]; exact hcode
-  have small : (X64Emit.compileX64 (T.ir o) (planIn order (T.ir o))).code.size < 2 ^ 31 - 4096 := by omega
-  have W := X64Safe.canon_fits order (T.wf o) hcode'
-  have C := X64PlannedCover.covered_of_planned (T.wf o) (buildBlockBoundsCfg_callFlagsWf (T.ir o)) W.1 entered W.2
-  have F := stackFacts_forVersion (h2.trans hcfg) h1
-  obtain ⟨he, hm, hs, hw, hr⟩ := S
-  have start : T.Starts vm := ⟨he.regsWf, he.pc, he.frames⟩
-  have ev : (T.ir o).version = (liftVerifiedProgramWithRaw T.prog T.text).version := h1.trans hv.symm
-  have ec : (T.ir o).cfg = (liftVerifiedProgramWithRaw T.prog T.text).cfg := h2.trans hc.symm
-  have S' : TxBegins (T.ir o) vm := ⟨T.entry_state o start, by rw [ev]; exact hm, by rw [ec]; exact hs, hw, by rw [ec]; exact hr⟩
-  obtain ⟨v, hv, q1, q2, -, q4, q5⟩ := T.runs o hwf start hrun
-  exact TxRunsMem.congr (checked_tx_run_mem C small F arch hsys hwf cow fuel S' pos hv) q1.symm q2.symm q4.symm fun e => (q5 e).symm
-
-open Trjitt.Backend.X64ProgramWitness Trjitt.Backend.X64PlannerCover in
-/-- **A call of the image `bytes` on a transaction**: `TxRunsMem`, for every processor, whichever accounts are still copy-on-write. `entered`: the
-    pipeline left an instruction at the entry. -/
+open Trjitt.Backend.X64ProgramWitness in
+/-- **A call of the image `bytes` on a transaction**: `TxRunsMemAt`, for every processor, wherever the host keeps its memory and whichever accounts are still
+    copy-on-write. -/
 def ReturnsTx (T : ExportsProved.Text) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (bytes : ByteArray) (vm : VmState) : Prop :=
-  ∃ o order, (X64Emit.compileX64 (T.ir o) (planIn order (T.ir o))).code = bytes ∧
-    (((T.ir o).getSlot (T.ir o).entryPc == .empty) = false → TxBegins (liftVerifiedProgramWithRaw T.prog T.text) vm →
-      ∀ (arch : X64Arch) (cow : Nat → Bool) (pos fuel : Nat) (code : ExitCode) (vmF : VmState), Sbpf.runFuel T.prog sys fuel vm = .halt code vmF →
-        TxRunsMem arch (T.ir o) (planIn order (T.ir o)) hsys cow vm code vmF pos)
+  TxStarts (liftVerifiedProgramWithRaw T.prog T.text) vm →
+    ∀ (arch : X64Arch) (P : X64EntryLive.TxPlacement) (cow : Nat → Bool) (pos fuel : Nat) (code : ExitCode) (vmF : VmState),
+      P.Wf T.cfg vm.mem cow → bytes.size < P.codeLen → Sbpf.runFuel T.prog sys fuel vm = .halt code vmF →
+        TxRunsMemAt arch P T.ver bytes hsys cow vm code vmF pos
 
-theorem Export.returns_tx {I : Source} {bytes : ByteArray} (h : Export I 2 bytes) {T : ExportsProved.Text} (hT : I.Text T) (hcfg : T.cfg = .forVersion T.ver)
+theorem Export.returns_tx {I : Source} {bytes : ByteArray} (h : Export I 2 bytes) {T : ExportsProved.Text} (hT : I.Text T)
     (hsize : 3 * bytes.size < 2 ^ 31) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (vm : VmState) :
     ReturnsTx T hsys bytes vm := by
   obtain ⟨o, order, rfl⟩ := h.image hT
-  exact ⟨o, order, by rw [← X64Safe.compileIn_eq]; rfl, fun he S arch cow pos fuel code vmF hrun => T.tx_runs o order hcfg he hsize arch hsys hwf cow S pos hrun⟩
+  exact fun S arch _ _ pos _ _ _ hP hroom hrun => T.tx_runs o order hsys hwf hsize arch hP hroom S pos hrun
 
 /-! ## Every call, whatever the schedule -/
 
@@ -195,7 +170,7 @@ theorem tiered_schedule_sound_arm64 {I : Source} {T : ExportsProved.Text} (hT : 
   · exact Export.returns_arm64 (h.served hl) hT hsys vm
 
 /-- **x86-64, on transactions**, with the final memory of the accounts. -/
-theorem tiered_schedule_sound_tx {I : Source} {T : ExportsProved.Text} (hT : I.Text T) (hcfg : T.cfg = .forVersion T.ver) {sys : SyscallHandler}
+theorem tiered_schedule_sound_tx {I : Source} {T : ExportsProved.Text} (hT : I.Text T) {sys : SyscallHandler}
     (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) {s : State (Option ByteArray) VmState} (h : Reach (Version I 2) s) :
     (∀ t vm g bytes, s.who t = .running vm g → (s.gens g).code = some bytes → 3 * bytes.size < 2 ^ 31 →
       (s.gens g).unmaps = 0 ∧ (s.gens g).due = false ∧ ReturnsTx T hsys bytes vm) ∧
@@ -203,10 +178,9 @@ theorem tiered_schedule_sound_tx {I : Source} {T : ExportsProved.Text} (hT : I.T
   refine ⟨fun t vm g bytes ht hc hsize => ?_, fun vm bytes hl hsize => ?_⟩
   · obtain ⟨h1, h2, h3⟩ := h.runs_mapped ht
     rw [hc] at h3
-    exact ⟨h1, h2, Export.returns_tx h3 hT hcfg hsize hsys hwf vm⟩
-  · exact Export.returns_tx (h.served hl) hT hcfg hsize hsys hwf vm
+    exact ⟨h1, h2, Export.returns_tx h3 hT hsize hsys hwf vm⟩
+  · exact Export.returns_tx (h.served hl) hT hsize hsys hwf vm
 
-#trjitt_verify_axioms Trjitt.ExportsProved.Text.tx_runs
 #trjitt_verify_axioms tiered_schedule_sound_tx
 #trjitt_verify_axioms tiered_schedule_sound_x64
 #trjitt_verify_axioms tiered_schedule_sound_arm64

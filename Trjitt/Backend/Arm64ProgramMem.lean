@@ -35,6 +35,19 @@ structure HostReads (env : HostEnv) (m : GuestMem) (t : ArmState) : Prop where
 def ObservedMem (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (t : ArmState) : Prop :=
   Observed env.ctx sp ra code vm t ∧ (code = .ok → HostReads env vm.mem t)
 
+/-- The same for any handler: the memory is the guest's if no system call ends the program with `ok`. -/
+def ObservedAs (sys : SyscallHandler) (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (t : ArmState) : Prop :=
+  Observed env.ctx sp ra code vm t ∧ (SyscallsNotOk sys → code = .ok → HostReads env vm.mem t)
+
+theorem ObservedAs.mem {sys : SyscallHandler} {env : HostEnv} {sp ra : BitVec 64} {code : ExitCode} {vm : VmState} {t : ArmState} (h : ObservedAs sys env sp ra code vm t)
+    (hsys : SyscallsNotOk sys) : ObservedMem env sp ra code vm t := ⟨h.1, h.2 hsys⟩
+
+/-- What is observed of a guest state is observed of any with the same halt, meter, memory and result. -/
+theorem ObservedAs.congr {sys : SyscallHandler} {env : HostEnv} {sp ra : BitVec 64} {code : ExitCode} {vm vm' : VmState} {t : ArmState} (h : ObservedAs sys env sp ra code vm t)
+    (hpc : vm'.pc = vm.pc) (hcu : vm'.cu = vm.cu) (hm : vm'.mem = vm.mem) (hr : code = .ok → vm'.getReg 0 = vm.getReg 0) : ObservedAs sys env sp ra code vm' t :=
+  ⟨⟨h.1.err, h.1.pc, h.1.sp, h.1.exit, h.1.abort, by rw [hcu]; exact h.1.cu, by rw [hpc]; exact h.1.halt, fun e => by rw [hr e]; exact h.1.r0 e⟩,
+    fun hs e => by rw [hm]; exact h.2 hs e⟩
+
 /-- One byte of a kept range. -/
 theorem EndKept.byte {ctx : BitVec 64} {M : Memory} {t : ArmState} (h : EndKept ctx M t) {a : BitVec 64}
     (ha : a.toNat < ctx.toNat ∨ ctx.toNat + 200 ≤ a.toNat) : t.mem a = M a := by
@@ -108,6 +121,12 @@ theorem endsMem (hsys : SyscallsNotOk sys) : Ends (ObservedMem env sp ra) ir pla
     exact absurd (hx h2) (by omega)⟩
   exit := fun hwf hm kept ho => ⟨ho, fun _ => hostReads_of_mapped hwf hm.mapped hm.fixed kept⟩
 
+theorem endsAs : Ends (ObservedAs sys env sp ra) ir plan env sys base sp ra fb where
+  observed := fun h => h.1
+  failed := fun hc ho => ⟨ho, fun _ e => absurd e hc⟩
+  other := fun hs hz hx ho => ⟨ho, fun hsys => ((endsMem (plan := plan) (base := base) (fb := fb) hsys).other hs hz hx ho).2⟩
+  exit := fun hwf hm kept ho => ⟨ho, fun hsys => ((endsMem (ir := ir) (plan := plan) (base := base) hsys).exit hwf hm kept ho).2⟩
+
 /-- **Whole runs, with the final memory.** -/
 theorem covered_run_mem {H : HostCallContract ir.version env sys} (X : Setting ir plan H base fb) (hsys : SyscallsNotOk sys)
     (hcold : ColdTo (ObservedMem env sp ra) ir plan H base sp ra fb W) (fuel : Nat) {vm vmF : VmState}
@@ -121,6 +140,7 @@ end
 
 #trjitt_verify_axioms hostReads_of_mapped
 #trjitt_verify_axioms endsMem
+#trjitt_verify_axioms endsAs
 #trjitt_verify_axioms covered_run_mem
 
 end Trjitt.Backend.Arm64ProgramSim

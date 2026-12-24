@@ -1,11 +1,11 @@
-import Trjitt.Backend.X64TxRun
+import Trjitt.Backend.X64TxRunUniversal
 
 /-!
 # A compiled copy into a copy-on-write account
 
 `Copy.copy_run`: a program that copies eight bytes of the input into an account with `sol_memcpy_` and reads them back,
 compiled and run on x86-64. The account is still copy-on-write when the image is called. The kernel computes the
-guest's run; the only hypotheses left bound the size of the image, as for `witness_run`.
+guest's run; the only hypothesis left bounds the size of the image.
 -/
 
 namespace Trjitt.Backend.X64ProgramWitness
@@ -46,8 +46,6 @@ theorem verified : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) = .ok pr
 def ir : PackedIrProg := liftVerifiedProgramWithRaw prog text
 def plan : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 
-theorem entered : (ir.getSlot ir.entryPc == .empty) = false := by decide +kernel
-
 /-- Eight bytes of input, an account of eight zero bytes at `0x400002000`, a stack and an empty heap. -/
 def mem : GuestMem :=
   { canonicalStackGuestMem .v0 262144 with
@@ -84,6 +82,9 @@ theorem begins (cu : Int64) : TxBegins ir (start cu) := by
   · rw [hz]; decide +kernel
   · show (0x200001000 : UInt64) = _; decide +kernel
 
+theorem starts (cu : Int64) : TxStarts ir (start cu) :=
+  (begins cu).starts (by rw [show ir.cfg = .forVersion .v0 by decide +kernel]; exact targetConfigWf_forVersion .v0) (by decide +kernel)
+
 /-- The program returned the input's eight bytes as a word, for 17 units, and left them in the account. -/
 def Copied : StepOutcome → Bool
   | .halt .ok vm => vm.getReg 0 == 0x0807060504030201 && vm.cu == 983 && vm.mem.extRegions.size == 1 && vm.mem.extRegions[0]!.data.data == #[1, 2, 3, 4, 5, 6, 7, 8]
@@ -94,7 +95,7 @@ theorem guest_run : Copied (Sbpf.runFuel prog (solanaBuiltinSyscallHandler { vm 
 
 /-- **The image copies the input into the account**, which was copy-on-write, and returns what it reads there. The C caller finds the
     eight bytes behind the pointer the account table holds after the run. -/
-theorem copy_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32) (arch : X64Arch) (pos : Nat) :
+theorem copy_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (arch : X64Arch) (pos : Nat) :
     ∃ vmF : VmState, vmF.getReg 0 = 0x0807060504030201 ∧ vmF.cu = 983 ∧ vmF.mem.extRegions.size = 1 ∧
       vmF.mem.extRegions[0]!.data.data = #[1, 2, 3, 4, 5, 6, 7, 8] ∧
       TxRunsMem arch ir plan (solanaBuiltin_memorySyscalls { vm := .forVersion .v0 }) (fun _ => true) (start 1000) .ok vmF pos := by
@@ -106,7 +107,7 @@ theorem copy_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (
     cases code <;> first
       | cases g
       | (simp only [Copied, Bool.and_eq_true, beq_iff_eq] at g
-         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, solana_tx_run_mem verified (by decide +kernel) rfl rfl entered hcode hids arch _ _ 10 (begins 1000) pos h⟩)
+         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, solana_tx_run_mem verified (targetConfigWf_forVersion .v0) (by decide +kernel) rfl hcode arch _ _ 10 (starts 1000) pos h⟩)
 
 #trjitt_verify_axioms guest_run
 #trjitt_verify_axioms copy_run

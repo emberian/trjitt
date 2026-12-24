@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64TxRun
+import Trjitt.Backend.X64TxRunUniversal
 
 /-!
 # A compiled pair of stores into a copy-on-write account
@@ -8,7 +8,7 @@ import Trjitt.Backend.X64TxRun
 
 The full pipeline makes the two stores one `winStorePair64` behind a window check (`paired`). `pair_run`: compiled and run on x86-64 with `r1` at
 an account that is still copy-on-write, the image returns `ok`, and the C caller finds both words behind the pointer the account table holds
-after the run. The only hypotheses left bound the size of the image.
+after the run. The only hypothesis left bounds the size of the image.
 -/
 
 namespace Trjitt.Backend.X64ProgramWitness
@@ -49,8 +49,6 @@ def plan : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 /-- The two stores are one macro. -/
 theorem paired : ir.getSlot 3 = .macroOp .winStorePair64 2 2 2 0 2 3 0 0 0 := by decide +kernel
 
-theorem entered : (ir.getSlot ir.entryPc == .empty) = false := by decide +kernel
-
 /-- An account of sixteen zero bytes at `0x400002000`, a stack, an empty input and an empty heap. -/
 def mem : GuestMem :=
   { canonicalStackGuestMem .v0 262144 with
@@ -87,6 +85,9 @@ theorem begins (cu : Int64) : TxBegins (liftVerifiedProgramWithRaw prog text) (s
   · rw [hz]; decide +kernel
   · show (0x200001000 : UInt64) = _; decide +kernel
 
+theorem starts (cu : Int64) : TxStarts (liftVerifiedProgramWithRaw prog text) (start cu) :=
+  (begins cu).starts (by rw [show (liftVerifiedProgramWithRaw prog text).cfg = .forVersion .v0 by decide +kernel]; exact targetConfigWf_forVersion .v0) (by decide +kernel)
+
 /-- The program returned 0 for 6 units and left both words in the account. -/
 def Stored : StepOutcome → Bool
   | .halt .ok vm => vm.getReg 0 == 0 && vm.cu == 994 && vm.mem.extRegions.size == 1 &&
@@ -96,7 +97,7 @@ def Stored : StepOutcome → Bool
 theorem guest_run : Stored (Sbpf.runFuel prog (solanaBuiltinSyscallHandler { vm := .forVersion .v0 }) 10 (start 1000)) = true := by decide +kernel
 
 /-- **The image stores the pair into the account**, which was copy-on-write, and the C caller finds it there. -/
-theorem pair_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32) (arch : X64Arch) (pos : Nat) :
+theorem pair_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (arch : X64Arch) (pos : Nat) :
     ∃ vmF : VmState, vmF.getReg 0 = 0 ∧ vmF.cu = 994 ∧ vmF.mem.extRegions.size = 1 ∧
       vmF.mem.extRegions[0]!.data.data = #[1, 2, 3, 4, 5, 6, 7, 8, 7, 0, 0, 0, 0, 0, 0, 0] ∧
       TxRunsMem arch ir plan (solanaBuiltin_memorySyscalls { vm := .forVersion .v0 }) (fun _ => true) (start 1000) .ok vmF pos := by
@@ -108,7 +109,7 @@ theorem pair_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (
     cases code <;> first
       | cases g
       | (simp only [Stored, Bool.and_eq_true, beq_iff_eq] at g
-         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, full_solana_run_mem verified (by decide +kernel) rfl rfl rfl entered hcode hids arch _ _ 10 (begins 1000) pos h⟩)
+         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, full_solana_run_mem verified (targetConfigWf_forVersion .v0) (by decide +kernel) rfl hcode arch _ _ 10 (starts 1000) pos h⟩)
 
 /-! ## A pair the shared stepper does not serve
 
@@ -136,7 +137,6 @@ theorem unguarded : ir2.getSlot 0 = .macroOp .winStorePair64 2 2 2 0 2 3 0 0 0 �
 
 #trjitt_verify_axioms unguarded
 #trjitt_verify_axioms paired
-#trjitt_verify_axioms entered
 #trjitt_verify_axioms guest_run
 #trjitt_verify_axioms pair_run
 

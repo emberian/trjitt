@@ -316,6 +316,7 @@ import Trjitt.Backend.X64StoreCallback
 import Trjitt.Backend.X64ServingHost
 import Trjitt.Backend.X64OracleHost
 import Trjitt.Backend.X64TxHost
+import Trjitt.Backend.TxPlacement
 import Trjitt.Backend.X64TxEntry
 import Trjitt.Backend.X64OpSimMem
 import Trjitt.Backend.X64SlowSite
@@ -420,6 +421,7 @@ import Trjitt.Backend.Arm64SliceHead
 import Trjitt.Backend.Arm64ProgramMem
 import Trjitt.Backend.Arm64ProgramWitness
 import Trjitt.Backend.Arm64TxRun
+import Trjitt.Backend.Arm64TxRunUniversal
 import Trjitt.Backend.Arm64ColdAlu32
 import Trjitt.Backend.Arm64ColdWitness
 import Trjitt.Backend.Arm64ColdImage
@@ -504,6 +506,7 @@ import Trjitt.Backend.X64PlannedCover
 import Trjitt.VerifierPasses
 import Trjitt.Backend.X64LiftedText
 import Trjitt.Backend.X64LiftedRun
+import Trjitt.Backend.X64TxRunUniversal
 import Trjitt.Backend.X64LoopSuperblockWitness
 import Trjitt.Backend.X64AdequacyBundle
 import Trjitt.Backend.X64EmptyEntry
@@ -573,6 +576,8 @@ import Trjitt.TestIsaSemantics
 import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd
 import Trjitt.ExportsProved
+import Trjitt.ExportsTransaction
+import Trjitt.TransactionWitness
 import Trjitt.TieredProtocol
 import Trjitt.SkewSpan
 import Trjitt.TieredSound

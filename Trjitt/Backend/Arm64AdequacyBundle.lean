@@ -1,5 +1,6 @@
 import Trjitt.Backend.Arm64EmptyEntry
 import Trjitt.Backend.Arm64LiftedRun
+import Trjitt.Backend.Arm64ProgramMem
 import Trjitt.Backend.X64AdequacyBundle
 
 /-!
@@ -85,8 +86,8 @@ structure Entered (h : Arm64Host s art ver cfg sys) (vm : VmState) (m : ArmHoste
   call  : AbiCall ver h.env s.fb s.ra vm m.1
   at'   : AtWord s.base art.code 0 m.1
   side  : m.2 = .of vm
-  /-- The guest stack covers the configured frames, from the frame `r10` points to. -/
-  stack : StackOk ver cfg vm
+  /-- Where the version fixes the frames, the guest stack covers those configured, from the frame `r10` points to. -/
+  stack : ver.manualStackFrameBump = false → StackOk ver cfg vm
 
 end
 
@@ -106,11 +107,11 @@ variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHan
 
 /-- The simulation relation, at states with the image loaded. -/
 def Linked (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (st : PackedIrState) (m : ArmHostedState) : Prop :=
-  Rel (Observed env.ctx sp ra) ir plan H base sp ra fb (InText ir plan env base sp ra fb) st m ∧ CodeBuf.LoadedArm64 m.1 base (image ir plan)
+  Rel (ObservedAs sys env sp ra) ir plan H base sp ra fb (InText ir plan env base sp ra fb) st m ∧ CodeBuf.LoadedArm64 m.1 base (image ir plan)
 
 /-- The image is loaded at every state of the relation, or the host is on its way to the guest's halt. -/
-theorem _root_.Trjitt.Backend.Arm64ProgramSim.Rel.loaded {st : PackedIrState} {m : ArmHostedState} (h : Rel (Observed env.ctx sp ra) ir plan H base sp ra fb (InText ir plan env base sp ra fb) st m) :
-    CodeBuf.LoadedArm64 m.1 base (image ir plan) ∨ ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ Observed env.ctx sp ra code vm t.1 := by
+theorem _root_.Trjitt.Backend.Arm64ProgramSim.Rel.loaded {st : PackedIrState} {m : ArmHostedState} (h : Rel (ObservedAs sys env sp ra) ir plan H base sp ra fb (InText ir plan env base sp ra fb) st m) :
+    CodeBuf.LoadedArm64 m.1 base (image ir plan) ∨ ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ ObservedAs sys env sp ra code vm t.1 := by
   induction h with
   | start vm hst he hz hg hF hsp hat C => exact .inl hat.1
   | block i G h => exact .inl h.live.at'.1
@@ -123,12 +124,12 @@ theorem _root_.Trjitt.Backend.Arm64ProgramSim.Rel.loaded {st : PackedIrState} {m
   | broke code vm hd k t hk run ho => exact .inr ⟨code, vm, hd, k, t, hk, run, ho⟩
 
 /-- One guest step matched by the host, with the image loaded behind the match. A host on its way to the guest's halt waits. -/
-theorem linked_match (X : Setting ir plan H base fb) (hcold : Cold ir plan H base sp ra fb (InText ir plan env base sp ra fb)) {st : PackedIrState} {m : ArmHostedState}
+theorem linked_match (X : Setting ir plan H base fb) (hcold : ColdTo (ObservedAs sys env sp ra) ir plan H base sp ra fb (InText ir plan env base sp ra fb)) {st : PackedIrState} {m : ArmHostedState}
     (h : Linked ir plan H base sp ra fb st m) :
     (∃ c st' k m', Took ir sys c st st' ∧ StepN (oracleMachine H) k m m' ∧ Linked ir plan H base sp ra fb st' m') ∨
-    ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ Observed env.ctx sp ra code vm' m'.1 := by
+    ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ ObservedAs sys env sp ra code vm' m'.1 := by
   obtain ⟨h, hl⟩ := h
-  rcases rel_moves X .refl hcold h with ⟨c, st', k, m', took, run, R⟩ | hh
+  rcases rel_moves X endsAs hcold h with ⟨c, st', k, m', took, run, R⟩ | hh
   · rcases R.loaded with hl' | ⟨code, vm, hd, k', t, hk, run', ho⟩
     · exact .inl ⟨c, st', k, m', took, run, R, hl'⟩
     · exact .inl ⟨c, st', 0, m, took, .zero _, .broke code vm hd (k + k') t (by omega) (run.trans run') ho, hl⟩
@@ -181,10 +182,9 @@ structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) : Type where
     {m : ArmHostedState}, EntryState ir vm → Entered host vm m → (sim s host hsys).entryRel { vm := vm } m
   loads : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
     {st : PackedIrState} {m : ArmHostedState}, (sim s host hsys).entryRel st m → codeLoaded s m (compileArm64 ir plan)
-  observes : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
-    {code : ExitCode} {vm : VmState} {m : ArmHostedState}, (sim s host hsys).haltRel code vm m →
-    atCleanReturn s m ∧ (code ≠ .syscallAbort → readExitCode s m = code.toUInt32) ∧ (code = .syscallAbort → readExitCode s m ≠ 0) ∧ readRemCu s m = vm.cu ∧
-    readHaltPc s m = vm.pc.toUInt64 ∧ (code = .ok → readRetR0 s m = vm.getReg 0)
+  /-- What the C caller finds: the results in the context, and after `ok` the guest's memory. -/
+  holds : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
+    {code : ExitCode} {vm : VmState} {m : ArmHostedState}, (sim s host hsys).haltRel code vm m → ObservedAs sys host.env (s.fb + 192#64) s.ra code vm m.1
 
 /-- **The host exists**, for every register-only handler, and the caller can enter it. -/
 theorem host_entered {s : Arm64Site} (hs : Arm64SiteWf s) {art : CompiledArtifact} (hsz : art.code.size < 2 ^ 20) {ver : Version} {cfg : AgaveConfig}
@@ -202,7 +202,7 @@ theorem host_entered {s : Arm64Site} (hs : Arm64SiteWf s) {art : CompiledArtifac
   have hw : EnvWf (callEnv (2 ^ 31 - 1) art.code) := call_wf hd hi
   have C := callState_call (ra := ra) hd hi (Nat.le_trans hS (by decide)) hm
   refine ⟨⟨callEnv (2 ^ 31 - 1) art.code, registerHost ver _ hw hsys, registerHost_serves _ _ _ hsys, hw, rfl, call_image hi, C.room.2, ?_, show codeAt ≠ 0#64 by decide, show codeAt.toNat + 2 ^ 32 ≤ 2 ^ 64 by decide⟩,
-    (callState (2 ^ 31 - 1) art.code ra vm, .of vm), ⟨C, call_at hi, rfl, stackOk_canonical hG hD hF hS hm hr⟩⟩
+    (callState (2 ^ 31 - 1) art.code ra vm, .of vm), ⟨C, call_at hi, rfl, fun _ => stackOk_canonical hG hD hF hS hm hr⟩⟩
   rw [call_base hd]
   show nativeAt.toNat + 192 + 80 * cfg.maxCallDepth ≤ _
   omega
@@ -224,13 +224,13 @@ def adequateFor {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) : A
   have set : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys), TargetSyscallWf sys →
       Setting ir plan host.call s.base s.fb := fun s sys host hsys =>
     { cov := hC, serves := host.serves, img := hi ▸ host.img, wf := host.wf, room := host.room, deep := fun _ => host.deep, place := fun _ => host.place, sysWf := hsys }
-  { sim := fun s _ host hsys => simOf (Linked ir plan host.call s.base (s.fb + 192#64) s.ra s.fb) (fun code vm m => Observed host.env.ctx (s.fb + 192#64) s.ra code vm m.1)
-      (linked_match (set s host hsys) (cold_served (set s host hsys) .refl))
+  { sim := fun s _ host hsys => simOf (Linked ir plan host.call s.base (s.fb + 192#64) s.ra s.fb) (fun code vm m => ObservedAs _ host.env (s.fb + 192#64) s.ra code vm m.1)
+      (linked_match (set s host hsys) (cold_served (set s host hsys) endsAs))
     units := fun _ _ _ _ _ => rfl
     accepts := fun _ _ _ _ _ _ he e =>
-      ⟨.start _ rfl he he.regsWf e.side (fun _ => ⟨e.stack.writable, e.stack.covers⟩) e.call.sp (hi ▸ e.at') e.call, hi ▸ e.at'.1⟩
+      ⟨.start _ rfl he he.regsWf e.side (fun h => have k := e.stack (h.fixed hC.wf); ⟨k.writable, k.covers⟩) e.call.sp (hi ▸ e.at') e.call, hi ▸ e.at'.1⟩
     loads := fun _ _ _ _ _ _ h => by unfold codeLoaded; rw [hi]; exact h.2
-    observes := fun _ _ host _ _ _ _ h => observed_reads host.ctx h }
+    holds := fun _ _ _ _ _ _ _ h => h }
 
 /-- **Every program entered at an empty slot is adequate**, whatever its blocks are. -/
 def emptyAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (planWf : MachPlanWf ir plan) (he : (ir.getSlot ir.entryPc == .empty) = true)
@@ -243,7 +243,7 @@ def emptyAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (pl
     units := fun _ _ _ _ _ => rfl
     accepts := fun _ _ _ _ _ _ hs e => ⟨_, rfl, hs, e.call.sp, hi ▸ e.at', e.call⟩
     loads := fun _ _ _ _ _ _ ⟨_, _, _, _, hat, _⟩ => by unfold codeLoaded; rw [hi]; exact hat.1
-    observes := fun _ _ host _ _ _ _ h => observed_reads host.ctx h }
+    holds := fun _ _ _ _ _ _ _ h => ⟨h.1, fun _ e => absurd e h.2⟩ }
 
 /-- **Every verified program without the optimizer is adequate**, of every version and with every entry. -/
 def lifted_adequate {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}

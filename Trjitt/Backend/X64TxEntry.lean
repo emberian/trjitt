@@ -1,3 +1,4 @@
+import Trjitt.Backend.TxPlacement
 import Trjitt.Backend.X64AbiCall
 import Trjitt.Backend.X64TxHost
 
@@ -7,7 +8,9 @@ import Trjitt.Backend.X64TxHost
 `txEntry` is the state in which the C caller enters the image for guest memory with contents in all four
 regions and with further accounts (`GuestMem.extRegions`). Each account has an entry in the region table:
 read-only, writable, or writable and still copy-on-write, as `cow` says. Every account that is copy-on-write
-has spare memory. `txEntry_call`: it is an `AbiCall`, so the whole-program theorems apply to it.
+has spare memory. A `TxPlacement` says where everything lies, and `TxPlacement.Wf` asks little of it: spans in user space that do not
+overlap, an aligned image and stack. `txEntry_call`: it is an `AbiCall`, so the whole-program theorems apply to it.
+`txPlacement` is one such placement, for every transaction.
 -/
 
 namespace Trjitt.Backend.X64EntryLive
@@ -20,100 +23,134 @@ open Trjitt.Backend Trjitt.Backend.X64IsaLemmas Trjitt.Backend.TargetCfgSim
 open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64Adequacy Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64OpSimCall Trjitt.Backend.X64MemBetween
 
-/-! ## 1. The memory of a transaction -/
+/-! ## 1. Placements -/
 
-/-- **Guest memory as the C API takes it.** Accounts are sorted, apart from each other and from the flat regions, and
-    at most 4 GiB each. -/
-structure TxMem (ver : Version) (m : GuestMem) : Prop where
-  rodata : ver.lowerRodataVaddr = true → m.rodata.vaddr = 0
-  low    : m.rodata.vaddr.toNat + m.rodata.data.size ≤ 2 * 2 ^ 32
-  ro     : m.rodata.writable = false
-  stack  : m.stack.vaddr = 0x200000000
-  heap   : m.heap.vaddr = 0x300000000
-  input  : m.input.vaddr = 0x400000000
-  size   : ∀ rid, (getRegion m rid).data.size ≤ 2 ^ 32
-  count  : m.extRegions.size ≤ 2048
-  extLen : ∀ i, i < m.extRegions.size → (m.extRegions[i]!).data.size ≤ 2 ^ 32
-  sorted : ∀ i j, i < j → j < m.extRegions.size →
-    (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size ≤ (m.extRegions[j]!).vaddr.toNat
-  nowrap : ∀ i, i < m.extRegions.size → (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size ≤ 2 ^ 64
-  apart  : ∀ i, i < m.extRegions.size → ∀ rid, guestDisjoint (m.extRegions[i]!) (getRegion m rid)
+/-- **Where the host has everything**: the image, the context, the native stack, the flat regions and the table of accounts (`X64Abi`), each
+    account, and for each account that is still copy-on-write the memory its private copy will take. -/
+structure TxPlacement extends X64Abi where
+  account : Nat → Addr
+  spare   : Nat → Addr
 
-/-- `callAbi` with room for every region, and the region table of `n` accounts at `2^43`. -/
-def txAbi (D n : Nat) : X64Abi :=
-  { callAbi D with
-    heapPtr := BitVec.ofNat 64 (2 ^ 41), inputPtr := BitVec.ofNat 64 (2 ^ 42), extPtr := BitVec.ofNat 64 (2 ^ 43), extCount := n }
+def TxPlacement.places (P : TxPlacement) : TxPlaces where
+  flat := fun rid => match rid with
+    | .rodata => P.rodataPtr | .stack => P.stackPtr | .heap => P.heapPtr | .input => P.inputPtr
+  table := P.extPtr
+  account := P.account
 
-theorem txAbi_placed (D n : Nat) (l : RegionLens) (hD : D < 2 ^ 31) (h1 : l.rodata ≤ 2 ^ 32) (h2 : l.stack ≤ 2 ^ 32) (h3 : l.heap ≤ 2 ^ 32)
-    (h4 : l.input ≤ 2 ^ 32) : Placed (txAbi D n) l := by
-  have b0 : (txAbi D n).codeBase.toNat = 2 ^ 32 := rfl
-  have b1 : (txAbi D n).ctx.toNat = 2 ^ 33 := rfl
-  have b2 : (txAbi D n).stackBase.toNat = 2 ^ 34 := rfl
-  have b3 : (txAbi D n).rodataPtr.toNat = 2 ^ 39 := rfl
-  have b4 : (txAbi D n).stackPtr.toNat = 2 ^ 40 := rfl
-  have b5 : (txAbi D n).heapPtr.toNat = 2 ^ 41 := rfl
-  have b6 : (txAbi D n).inputPtr.toNat = 2 ^ 42 := rfl
-  have l0 : (txAbi D n).codeLen = 2 ^ 31 - 4096 := rfl
-  have l2 : (txAbi D n).stackDepth = 112 * D + 4088 := rfl
-  apply placed_of_ordered
-  · simp only [X64Abi.spans, X64Abi.codeSpan, X64Abi.ctxSpan, X64Abi.stackSpan, List.mem_cons, List.not_mem_nil, or_false,
-      forall_eq_or_imp, forall_eq, HostSpan.canonicalLa48, la48UserLimit, b0, b1, b2, b3, b4, b5, b6, l0, l2]
-    omega
-  · simp only [X64Abi.spans, X64Abi.codeSpan, X64Abi.ctxSpan, X64Abi.stackSpan, List.pairwise_cons, List.mem_cons, List.not_mem_nil,
-      or_false, forall_eq_or_imp, forall_eq, List.Pairwise.nil, false_implies, implies_true, and_true, b0, b1, b2, b3, b4, b5, b6, l0, l2]
-    omega
+/-- Account `i` is writable and still shared. -/
+def pending (m : GuestMem) (cow : Nat → Bool) (i : Nat) : Bool := (m.extRegions[i]!).writable && cow i
 
-theorem txAbi_wf (D n : Nat) (hD : D < 2 ^ 31) : AbiWf (txAbi D n) :=
-  let h := sizedAbi_wf D hD
-  ⟨h.codeAligned, h.codePages, h.codeReach, h.stackAligned, h.stackRoom, h.retCanon,
-    txAbi_placed D n .zero hD (Nat.zero_le _) (Nat.zero_le _) (Nat.zero_le _) (Nat.zero_le _)⟩
+def TxPlacement.spareSpan (P : TxPlacement) (m : GuestMem) (i : Nat) : HostSpan := ⟨P.spare i, (m.extRegions[i]!).data.size⟩
 
-/-- The table entry of account `i`. -/
-def txEntryOf (m : GuestMem) (cow : Nat → Bool) (i : Nat) : ExtEntry where
-  vmAddr := (m.extRegions[i]!).vaddr.toBitVec
-  len := BitVec.ofNat 64 (m.extRegions[i]!).data.size
-  hostPtr := BitVec.ofNat 64 (2 ^ 44 + i * 2 ^ 33)
-  flags := if (m.extRegions[i]!).writable then (if cow i then 2 else 1) else 0
+/-- Spare memory, for the accounts that need it. -/
+def TxPlacement.spares (P : TxPlacement) (m : GuestMem) (cow : Nat → Bool) : List HostSpan :=
+  ((List.range m.extRegions.size).filter (pending m cow)).map (P.spareSpan m)
 
-/-- Where the spare memory of account `i` is. -/
-def spareOf (m : GuestMem) (i : Nat) : HostSpan := ⟨BitVec.ofNat 64 (2 ^ 45 + i * 2 ^ 33), (m.extRegions[i]!).data.size⟩
+/-- Image, context and native stack. -/
+def TxPlacement.own (P : TxPlacement) : List HostSpan := [P.codeSpan, P.ctxSpan, P.stackSpan]
 
-def txLayout (D : Nat) (m : GuestMem) (cow : Nat → Bool) : HostLayout where
-  flatPtr := fun rid => match rid with
-    | .rodata => (txAbi D 0).rodataPtr | .stack => (txAbi D 0).stackPtr | .heap => (txAbi D 0).heapPtr | .input => (txAbi D 0).inputPtr
-  extPtr := BitVec.ofNat 64 (2 ^ 43)
-  ext := txEntryOf m cow
+/-- All the memory of the call. -/
+def TxPlacement.spans (P : TxPlacement) (m : GuestMem) (cow : Nat → Bool) : List HostSpan :=
+  P.own ++ ((owners m).map (P.places.span m) ++ P.spares m cow)
+
+/-- **A placement a host may choose** for guest memory `m` under the configuration `cfg`. -/
+structure TxPlacement.Wf (P : TxPlacement) (cfg : AgaveConfig) (m : GuestMem) (cow : Nat → Bool) : Prop where
+  /-- Everything is in user space, and nothing overlaps. -/
+  canon        : ∀ sp ∈ P.spans m cow, sp.canonicalLa48
+  apart        : (P.spans m cow).Pairwise HostSpan.disjoint
+  /-- Whole pages for the image, and every branch reaches. -/
+  codeAligned  : P.codeBase.toNat % 4096 = 0
+  codePages    : P.codeLen % 4096 = 0
+  codeReach    : P.codeLen < 2 ^ 31
+  /-- The stack is aligned as at a C call, and has room for every nested call. -/
+  stackAligned : (P.stackBase.toNat + P.stackDepth) % 16 = 8
+  room         : StackRoom P.toX64Abi cfg
+  retCanon     : P.retAddr.toNat < 2 ^ 47
+  /-- The entry point for system calls is outside the image. -/
+  tramp        : P.syscallTramp ≠ 0 ∧ P.syscallTramp.toNat + 1 < 2 ^ 47 ∧
+    ¬ (P.codeBase.toNat ≤ P.syscallTramp.toNat ∧ P.syscallTramp.toNat < P.codeBase.toNat + P.codeLen)
+  /-- What is not empty is not at address 0. -/
+  nonnull      : ∀ o ∈ owners m, (P.places.span m o).len ≠ 0 → (P.places.span m o).base ≠ 0
+  spareNe      : ∀ i, i < m.extRegions.size → pending m cow i = true → P.spare i ≠ 0
+  count        : P.extCount = m.extRegions.size
+  /-- The image asks the host for every system call. -/
+  asks         : P.answers = false
+
+section
+variable {P : TxPlacement} {cfg : AgaveConfig} {m : GuestMem} {cow : Nat → Bool}
+
+/-- The seven spans of `X64Abi` come first. -/
+theorem TxPlacement.spans_eq : P.spans m cow = P.toX64Abi.spans (.ofMem m) ++
+    (⟨P.extPtr, 32 * m.extRegions.size⟩ :: ((List.range m.extRegions.size).map .ext).map (P.places.span m) ++ P.spares m cow) := by
+  unfold TxPlacement.spans owners
+  simp only [List.map_cons, List.cons_append]
+  rfl
+
+theorem TxPlacement.Wf.pair (h : P.Wf cfg m cow) : (P.own.Pairwise HostSpan.disjoint) ∧ (((owners m).map (P.places.span m)).Pairwise HostSpan.disjoint) ∧
+    ((P.spares m cow).Pairwise HostSpan.disjoint) ∧ (∀ a ∈ (owners m).map (P.places.span m), ∀ b ∈ P.spares m cow, a.disjoint b) ∧
+    ∀ a ∈ P.own, ∀ b, b ∈ (owners m).map (P.places.span m) ∨ b ∈ P.spares m cow → a.disjoint b := by
+  obtain ⟨h1, h2, h3⟩ := List.pairwise_append.mp h.apart
+  obtain ⟨h4, h5, h6⟩ := List.pairwise_append.mp h2
+  exact ⟨h1, h4, h5, h6, fun a ha b hb => h3 a ha b (List.mem_append.mpr hb)⟩
+
+theorem TxPlacement.Wf.placed (h : P.Wf cfg m cow) : Placed P.toX64Abi (.ofMem m) := by
+  have hc := h.canon
+  have ha := h.apart
+  rw [TxPlacement.spans_eq] at hc ha
+  have hp := List.pairwise_iff_getElem.mp (List.pairwise_append.mp ha).1
+  refine ⟨fun i hi => hc _ (List.mem_append_left _ (List.getElem_mem hi)), fun i j hi hj hne => ?_⟩
+  rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
+  · exact hp i j hi hj hlt
+  · exact (hp j i hj hi hgt).symm
+
+/-- A placement that holds regions holds empty ones. -/
+theorem placed_zero {a : X64Abi} {l : RegionLens} (h : Placed a l) : Placed a .zero := by
+  have key : ∀ i (hi : i < 7), ((a.spans .zero)[i]'(by simpa using hi)).base = ((a.spans l)[i]'(by simpa using hi)).base ∧
+      ((a.spans .zero)[i]'(by simpa using hi)).len ≤ ((a.spans l)[i]'(by simpa using hi)).len := by
+    intro i hi
+    have hc : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 := by omega
+    rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> refine ⟨rfl, ?_⟩ <;> first | exact Nat.le_refl _ | exact Nat.zero_le _
+  refine ⟨fun i hi => ?_, fun i j hi hj hne => ?_⟩
+  · have hi' : i < 7 := by simpa using hi
+    have h1 := h.1 i (by simpa using hi')
+    obtain ⟨k1, k2⟩ := key i hi'
+    unfold HostSpan.canonicalLa48 at h1 ⊢
+    rw [k1]; omega
+  · have hi' : i < 7 := by simpa using hi
+    have hj' : j < 7 := by simpa using hj
+    have h1 := h.2 i j (by simpa using hi') (by simpa using hj') hne
+    obtain ⟨k1, k2⟩ := key i hi'
+    obtain ⟨k3, k4⟩ := key j hj'
+    unfold HostSpan.disjoint at h1 ⊢
+    rw [k1, k3]; omega
+
+theorem TxPlacement.Wf.abi (h : P.Wf cfg m cow) : AbiWf P.toX64Abi :=
+  ⟨h.codeAligned, h.codePages, h.codeReach, h.stackAligned, by have := h.room; unfold StackRoom at this; omega, h.retCanon, placed_zero h.placed⟩
+
+end
 
 /-! ## 2. The host's memory -/
 
-def entryWord (e : ExtEntry) (k : Nat) : BitVec 64 :=
-  if k = 0 then e.vmAddr else if k = 1 then e.len else if k = 2 then e.hostPtr else e.flags.setWidth 64
+/-- Every span with what it holds. Spare memory holds zeros. -/
+def TxPlacement.contents (P : TxPlacement) (img : ByteArray) (vm : VmState) (cow : Nat → Bool) : List (HostSpan × (Nat → Byte)) :=
+  [(P.codeSpan, fun i => (img.get! i).toBitVec), (P.ctxSpan, ctxByte P.toX64Abi vm), (P.stackSpan, stackByte P.toX64Abi)] ++
+    (P.places.contents vm.mem cow ++ (P.spares vm.mem cow).map fun sp => (sp, fun _ => 0))
 
-/-- The table, the accounts, and zeros in the spare memory. -/
-def arenaByte (m : GuestMem) (cow : Nat → Bool) (x : Nat) : Byte :=
-  if x < 2 ^ 44 then (entryWord (txEntryOf m cow ((x - 2 ^ 43) / 32)) ((x - 2 ^ 43) % 32 / 8) >>> (8 * ((x - 2 ^ 43) % 8))).setWidth 8
-  else if x < 2 ^ 45 then ((m.extRegions[(x - 2 ^ 44) / 2 ^ 33]!).data.get! ((x - 2 ^ 44) % 2 ^ 33)).toBitVec
-  else 0
+theorem TxPlacement.contents_spans (P : TxPlacement) (img : ByteArray) (vm : VmState) (cow : Nat → Bool) :
+    (P.contents img vm cow).map Prod.fst = P.spans vm.mem cow := by
+  simp [TxPlacement.contents, TxPlacement.spans, TxPlacement.own, TxPlaces.contents, Function.comp_def]
 
-def txByte (a : X64Abi) (img : ByteArray) (vm : VmState) (cow : Nat → Bool) (x : Addr) : Byte :=
-  if x.toNat < 2 ^ 43 then entryByte a img vm x else arenaByte vm.mem cow x.toNat
-
-/-- The table, every account and its spare memory. -/
-def extSpans (m : GuestMem) : List HostSpan :=
-  ⟨BitVec.ofNat 64 (2 ^ 43), 32 * m.extRegions.size⟩ :: ((List.range m.extRegions.size).map fun i => ⟨BitVec.ofNat 64 (2 ^ 44 + i * 2 ^ 33), (m.extRegions[i]!).data.size⟩) ++
-    (List.range m.extRegions.size).map (spareOf m)
-
-def txMem (a : X64Abi) (img : ByteArray) (vm : VmState) (cow : Nat → Bool) : ZellicX86.Memory where
-  map := mapOn ((a.spans (.ofMem vm.mem) ++ extSpans vm.mem).map pageRun) fun p =>
-    some (entryMapping (inPages (a.codeBase.toNat / 4096) (a.codeLen / 4096) p) p.toNat)
-  backings := fun i => .priv fun off => txByte a img vm cow (BitVec.ofNat 64 (i * 4096 + off.toNat))
+def txMem (P : TxPlacement) (img : ByteArray) (vm : VmState) (cow : Nat → Bool) : ZellicX86.Memory where
+  map := mapOn ((P.spans vm.mem cow).map pageRun) fun p =>
+    some (entryMapping (inPages (P.codeBase.toNat / 4096) (P.codeLen / 4096) p) p.toNat)
+  backings := fun i => .priv fun off => lookupByte (P.contents img vm cow) (BitVec.ofNat 64 (i * 4096 + off.toNat))
   files := { page := fun _ _ => 0#8, size := fun _ => 0, denyWrite := fun _ => false, regular := fun _ => false }
   growsDown := []
   fresh := 2 ^ 52
-  cover := (a.spans (.ofMem vm.mem) ++ extSpans vm.mem).map pageRun
+  cover := (P.spans vm.mem cow).map pageRun
   covers := mapOn_covers
 
-theorem txMem_noAlias (a : X64Abi) (img : ByteArray) (vm : VmState) (cow : Nat → Bool) : X86PrivNoAlias (txMem a img vm cow) := by
+theorem txMem_noAlias (P : TxPlacement) (img : ByteArray) (vm : VmState) (cow : Nat → Bool) : X86PrivNoAlias (txMem P img vm cow) := by
   refine ⟨fun p m _ => ⟨_, rfl⟩, fun p1 p2 m1 m2 h1 h2 hb => ?_⟩
   simp only [txMem, mapOn] at h1 h2
   split at h1
@@ -126,15 +163,18 @@ theorem txMem_noAlias (a : X64Abi) (img : ByteArray) (vm : VmState) (cow : Nat �
   · cases h1
 
 /-- **The state in which the C caller enters the image.** -/
-def txEntry (a : X64Abi) (img : ByteArray) (cow : Nat → Bool) (vm : VmState) : ZellicX86.State :=
-  (abiEntry a img 0 vm).withMem (txMem a img vm cow)
+def txEntry (P : TxPlacement) (img : ByteArray) (cow : Nat → Bool) (vm : VmState) : ZellicX86.State :=
+  (abiEntry P.toX64Abi img 0 vm).withMem (txMem P img vm cow)
+
+/-! ## 3. The call -/
 
 section
-variable {a : X64Abi} {img : ByteArray} {vm : VmState} {cow : Nat → Bool}
+variable {P : TxPlacement} {cfg : AgaveConfig} {img : ByteArray} {vm : VmState} {cow : Nat → Bool} {ver : Version}
 
-theorem tx_map {sp : HostSpan} (hmem : sp ∈ a.spans (.ofMem vm.mem) ++ extSpans vm.mem) (hcan : sp.canonicalLa48) {i : Nat} (hi : i < sp.len) :
-    (txMem a img vm cow).map (pageOf (Addr.add sp.base i)) =
-      some (entryMapping (inPages (a.codeBase.toNat / 4096) (a.codeLen / 4096) (pageOf (Addr.add sp.base i))) (pageOf (Addr.add sp.base i)).toNat) := by
+theorem tx_map (hP : P.Wf cfg vm.mem cow) {sp : HostSpan} (hmem : sp ∈ P.spans vm.mem cow) {i : Nat} (hi : i < sp.len) :
+    (txMem P img vm cow).map (pageOf (Addr.add sp.base i)) =
+      some (entryMapping (inPages (P.codeBase.toNat / 4096) (P.codeLen / 4096) (pageOf (Addr.add sp.base i))) (pageOf (Addr.add sp.base i)).toNat) := by
+  have hcan := hP.canon sp hmem
   unfold HostSpan.canonicalLa48 la48UserLimit at hcan
   simp only [txMem]
   unfold mapOn
@@ -145,250 +185,121 @@ theorem tx_map {sp : HostSpan} (hmem : sp ∈ a.spans (.ofMem vm.mem) ++ extSpan
   simp only [pageRun, hne, ↓reduceIte]
   omega
 
-theorem tx_read {x : Addr} {e : Bool} (h : (txMem a img vm cow).map (pageOf x) = some (entryMapping e (pageOf x).toNat)) :
-    (txMem a img vm cow).readByte x = txByte a img vm cow x := by
+/-- Every span holds its contents. -/
+theorem tx_byte (hP : P.Wf cfg vm.mem cow) {sp : HostSpan} {f : Nat → Byte} (h : (sp, f) ∈ P.contents img vm cow) {i : Nat} (hi : i < sp.len) :
+    (txMem P img vm cow).readByte (Addr.add sp.base i) = f i := by
+  have e := P.contents_spans img vm cow
+  have hm : sp ∈ P.spans vm.mem cow := e ▸ List.mem_map_of_mem (f := Prod.fst) h
   unfold Memory.readByte
-  rw [h]
-  show txByte a img vm cow (BitVec.ofNat 64 ((pageOf x).toNat * 4096 + (pageOffset x).toNat)) = _
+  rw [tx_map hP hm hi]
+  show lookupByte (P.contents img vm cow) (BitVec.ofNat 64 ((pageOf (Addr.add sp.base i)).toNat * 4096 + (pageOffset (Addr.add sp.base i)).toNat)) = _
   rw [addr_of_page]
+  exact lookupByte_of_mem (e ▸ hP.apart) h (hP.canon sp hm) hi
 
 /-- On the seven spans of `abiEntry` nothing changed. -/
-theorem tx_old {sp : HostSpan} (hmem : sp ∈ a.spans (.ofMem vm.mem)) (hcan : sp.canonicalLa48) (hlow : sp.base.toNat + sp.len ≤ 2 ^ 43) {i : Nat} (hi : i < sp.len) :
-    (∀ feat pk acc, (txMem a img vm cow).check feat pk acc (Addr.add sp.base i) = (entryMem a img vm).check feat pk acc (Addr.add sp.base i)) ∧
-      (txMem a img vm cow).readByte (Addr.add sp.base i) = (entryMem a img vm).readByte (Addr.add sp.base i) := by
-  have h1 := tx_map (img := img) (cow := cow) (List.mem_append_left _ hmem) hcan hi
-  have h2 := entryMem_map a img vm sp hmem hcan i hi
+theorem tx_old (hP : P.Wf cfg vm.mem cow) {k : Nat} (hk : k < 7) {i : Nat} (hi : i < ((P.toX64Abi.spans (.ofMem vm.mem))[k]'(by simpa using hk)).len) :
+    (∀ feat pk acc, (txMem P img vm cow).check feat pk acc (Addr.add ((P.toX64Abi.spans (.ofMem vm.mem))[k]'(by simpa using hk)).base i) =
+        (entryMem P.toX64Abi img vm).check feat pk acc (Addr.add ((P.toX64Abi.spans (.ofMem vm.mem))[k]'(by simpa using hk)).base i)) ∧
+      (txMem P img vm cow).readByte (Addr.add ((P.toX64Abi.spans (.ofMem vm.mem))[k]'(by simpa using hk)).base i) =
+        (entryMem P.toX64Abi img vm).readByte (Addr.add ((P.toX64Abi.spans (.ofMem vm.mem))[k]'(by simpa using hk)).base i) := by
+  have hmem : (P.toX64Abi.spans (.ofMem vm.mem))[k]'(by simpa using hk) ∈ P.toX64Abi.spans (.ofMem vm.mem) := List.getElem_mem _
+  have h1 := tx_map (img := img) hP (P.spans_eq ▸ List.mem_append_left _ hmem) hi
+  have h2 := entryMem_map P.toX64Abi img vm _ hmem (hP.placed.1 k (by simpa using hk)) i hi
   refine ⟨fun feat pk acc => by unfold Memory.check; rw [h1, h2]; rfl, ?_⟩
-  rw [tx_read h1, entryMem_readByte a img vm _ _ h2]
-  unfold txByte
-  rw [if_pos (by rw [addr_add_toNat _ _ (by omega)]; omega)]
+  rw [entryMem_readByte P.toX64Abi img vm _ _ h2, entryByte_span P.toX64Abi img vm hP.placed k hk i hi]
+  refine tx_byte hP ?_ hi
+  have e : ((P.toX64Abi.spans (.ofMem vm.mem))[k]'(by simpa using hk), ((entryContents P.toX64Abi img vm)[k]'(by rw [entryContents_length]; exact hk)).2) =
+      (entryContents P.toX64Abi img vm)[k]'(by rw [entryContents_length]; exact hk) := by
+    have hc : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 := by omega
+    rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  rw [e]
+  have key : ∃ rest, P.contents img vm cow = entryContents P.toX64Abi img vm ++ rest := ⟨_, rfl⟩
+  obtain ⟨rest, hr⟩ := key
+  exact hr ▸ List.mem_append_left _ (List.getElem_mem _)
 
-/-- An access to the table, an account or spare memory. -/
-theorem tx_new (hwf : AbiWf a) (hc : a.codeBase.toNat + a.codeLen ≤ 2 ^ 43) {sp : HostSpan} (hmem : sp ∈ extSpans vm.mem) (hcan : sp.canonicalLa48)
-    (hhigh : 2 ^ 43 ≤ sp.base.toNat) {i : Nat} (hi : i < sp.len) (feat : Features) :
-    (∀ acc, acc ≠ .fetch → Addr.canonical feat.la57 (Addr.add sp.base i) = true ∧ (txMem a img vm cow).check feat 0#32 acc (Addr.add sp.base i) = none) ∧
-      (txMem a img vm cow).readByte (Addr.add sp.base i) = arenaByte vm.mem cow (sp.base.toNat + i) := by
-  have h1 := tx_map (a := a) (img := img) (cow := cow) (List.mem_append_right _ hmem) hcan hi
-  have hd := inPages_data a hwf.codeAligned hwf.codePages sp (.inl (by show a.codeBase.toNat + a.codeLen ≤ _; omega)) hcan i hi
-  rw [hd] at h1
-  have hc' := hcan
-  unfold HostSpan.canonicalLa48 la48UserLimit at hc'
-  have e : (Addr.add sp.base i).toNat = sp.base.toNat + i := addr_add_toNat _ _ (by omega)
-  refine ⟨fun acc hacc => ⟨HostSpan.canonicalLa48_implies_x86_canonical hcan feat.la57 hi, ?_⟩, ?_⟩
-  · have hallow : (entryMapping false (pageOf (Addr.add sp.base i)).toNat).allows feat acc = true := by
-      cases acc <;> first | exact absurd rfl hacc | simp [Mapping.allows, entryMapping]
-    unfold Memory.check
-    rw [h1]
-    show (if feat.pku && pkeyDenies 0#32 0#4 acc then some AccessFault.pkey
-          else if !(entryMapping false _).allows feat acc then some AccessFault.protection else none) = none
-    rw [pkeyDenies_zero, hallow]
-    simp
-  · rw [tx_read h1]
-    unfold txByte
-    rw [if_neg (by omega), e]
+theorem TxPlacement.own_mem (P : TxPlacement) : (oracleEnv P.toX64Abi).ctxSpan ∈ P.own ∧ (oracleEnv P.toX64Abi).stack ∈ P.own ∧ (oracleEnv P.toX64Abi).code ∈ P.own :=
+  ⟨.tail _ (.head _), .tail _ (.tail _ (.head _)), .head _⟩
 
-end
-
-/-! ## 3. The call -/
-
-section
-variable {D : Nat} {img : ByteArray} {vm : VmState} {cow : Nat → Bool} {ver : Version}
-
-local notation "A" => txAbi D vm.mem.extRegions.size
-
-theorem tx_lens (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) : Placed A (.ofMem vm.mem) :=
-  txAbi_placed D _ _ hD (hm.size .rodata) (hm.size .stack) (hm.size .heap) (hm.size .input)
-
-theorem tx_low (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) {sp : HostSpan} (h : sp ∈ (A).spans (.ofMem vm.mem)) :
-    sp.canonicalLa48 ∧ sp.base.toNat + sp.len ≤ 2 ^ 43 := by
-  obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem h
-  refine ⟨(tx_lens hm hD).1 i hi, ?_⟩
-  have s1 : vm.mem.rodata.data.size ≤ 2 ^ 32 := hm.size .rodata
-  have s2 : vm.mem.stack.data.size ≤ 2 ^ 32 := hm.size .stack
-  have s3 : vm.mem.heap.data.size ≤ 2 ^ 32 := hm.size .heap
-  have s4 : vm.mem.input.data.size ≤ 2 ^ 32 := hm.size .input
-  have hi' : i < 7 := hi
-  have hc : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 := by omega
-  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  · show 2 ^ 32 + (2 ^ 31 - 4096) ≤ 2 ^ 43; omega
-  · show 2 ^ 33 + 2328 ≤ 2 ^ 43; omega
-  · show 2 ^ 34 + (112 * D + 4088 + 8) ≤ 2 ^ 43; omega
-  · show 2 ^ 39 + vm.mem.rodata.data.size ≤ 2 ^ 43; omega
-  · show 2 ^ 40 + vm.mem.stack.data.size ≤ 2 ^ 43; omega
-  · show 2 ^ 41 + vm.mem.heap.data.size ≤ 2 ^ 43; omega
-  · show 2 ^ 42 + vm.mem.input.data.size ≤ 2 ^ 43; omega
-
-theorem region_mem (a : X64Abi) (m : GuestMem) (rid : MemRegionId) : (a.arena m).regionSpan rid ∈ a.spans (.ofMem m) := by
-  cases rid
-  · exact .tail _ (.tail _ (.tail _ (.tail _ (.head _))))
-  · exact .tail _ (.tail _ (.tail _ (.tail _ (.tail _ (.tail _ (.head _))))))
-  · exact .tail _ (.tail _ (.tail _ (.tail _ (.tail _ (.head _)))))
-  · exact .tail _ (.tail _ (.tail _ (.head _)))
+/-- An access to guest data or to spare memory. -/
+theorem tx_data (hP : P.Wf cfg vm.mem cow) {sp : HostSpan} (h : sp ∈ (owners vm.mem).map (P.places.span vm.mem) ∨ sp ∈ P.spares vm.mem cow)
+    (feat : Features) {acc : Access} (hacc : acc ≠ .fetch) : X86SpanPerm feat (txEntry P img cow vm) sp acc := by
+  intro i hi
+  have hm : sp ∈ P.spans vm.mem cow := List.mem_append_right _ (List.mem_append.mpr h)
+  have hcan := hP.canon sp hm
+  have h1 := tx_map (img := img) hP hm hi
+  rw [inPages_data P.toX64Abi hP.codeAligned hP.codePages sp (hP.pair.2.2.2.2 _ (by simp [TxPlacement.own]) sp h) hcan i hi] at h1
+  refine ⟨HostSpan.canonicalLa48_implies_x86_canonical hcan feat.la57 hi, ?_⟩
+  have hallow : (entryMapping false (pageOf (Addr.add sp.base i)).toNat).allows feat acc = true := by
+    cases acc <;> first | exact absurd rfl hacc | simp [Mapping.allows, entryMapping]
+  show (txMem P img vm cow).check feat 0#32 acc _ = none
+  unfold Memory.check
+  rw [h1]
+  show (if feat.pku && pkeyDenies 0#32 0#4 acc then some AccessFault.pkey
+        else if !(entryMapping false _).allows feat acc then some AccessFault.protection else none) = none
+  rw [pkeyDenies_zero, hallow]
+  simp
 
 /-- An access of `abiEntry` to one of its spans works in `txEntry`. -/
-theorem tx_perm (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) {sp : HostSpan} (h : sp ∈ (A).spans (.ofMem vm.mem)) {feat : Features} {acc : Access}
-    (hp : X86SpanPerm feat (abiEntry A img 0 vm) sp acc) : X86SpanPerm feat (txEntry A img cow vm) sp acc := by
+theorem tx_perm (hP : P.Wf cfg vm.mem cow) {k : Nat} (hk : k < 7) {feat : Features} {acc : Access}
+    (hp : X86SpanPerm feat (abiEntry P.toX64Abi img 0 vm) ((P.toX64Abi.spans (.ofMem vm.mem))[k]'(by simpa using hk)) acc) :
+    X86SpanPerm feat (txEntry P img cow vm) ((P.toX64Abi.spans (.ofMem vm.mem))[k]'(by simpa using hk)) acc := by
   intro i hi
-  obtain ⟨h1, h2⟩ := tx_low hm hD h
   obtain ⟨h3, h4⟩ := hp i hi
-  exact ⟨h3, ((tx_old h h1 h2 hi).1 _ _ _).trans h4⟩
+  exact ⟨h3, ((tx_old hP hk hi).1 _ _ _).trans h4⟩
 
-theorem tx_same (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) {sp : HostSpan} (h : sp ∈ (A).spans (.ofMem vm.mem)) {i : Nat} (hi : i < sp.len) :
-    (txMem A img vm cow).readByte (Addr.add sp.base i) = (entryMem A img vm).readByte (Addr.add sp.base i) :=
-  (tx_old h (tx_low hm hD h).1 (tx_low hm hD h).2 hi).2
-
-theorem tx_pre (prof : Profile) (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) (hs : img.size < 2 ^ 31 - 4096) :
-    AbiEntryPre prof A img 0 vm (txEntry A img cow vm) := by
-  have h := abiEntry_pre prof A img 0 vm (txAbi_wf D _ hD) (tx_lens hm hD) hs
-  have m0 : (A).codeSpan ∈ (A).spans (.ofMem vm.mem) := by simp [X64Abi.spans]
-  have m1 : (A).ctxSpan ∈ (A).spans (.ofMem vm.mem) := by simp [X64Abi.spans]
-  have m2 : (A).stackSpan ∈ (A).spans (.ofMem vm.mem) := by simp [X64Abi.spans]
+theorem tx_pre (prof : Profile) (hP : P.Wf cfg vm.mem cow) (hs : img.size < P.codeLen) :
+    AbiEntryPre prof P.toX64Abi img 0 vm (txEntry P img cow vm) := by
+  have h := abiEntry_pre prof P.toX64Abi img 0 vm hP.abi hP.placed hs
   refine
-    { env := ⟨h.env.imgFits, fun i hi => ?_, txMem_noAlias _ _ _ _, tx_perm hm hD m1 h.env.ctxR, tx_perm hm hD m1 h.env.ctxW,
-        tx_perm hm hD m2 h.env.stackR, tx_perm hm hD m2 h.env.stackW, rfl, rfl, rfl⟩
+    { env := ⟨h.env.imgFits, fun i hi => ?_, txMem_noAlias _ _ _ _, tx_perm hP (k := 1) (by decide) h.env.ctxR, tx_perm hP (k := 1) (by decide) h.env.ctxW,
+        tx_perm hP (k := 2) (by decide) h.env.stackR, tx_perm hP (k := 2) (by decide) h.env.stackW, rfl, rfl, rfl⟩
       rip := rfl, rdi := rfl, rsp := rfl, ret := ?_, rbx := rfl, rbp := rfl, r12 := rfl, r13 := rfl, r14 := rfl, r15 := rfl
       ctx := ⟨fun k hk => ?_⟩ }
   · obtain ⟨h1, h2, h3⟩ := h.env.loaded i hi
-    have hi' : i < (A).codeSpan.len := Nat.lt_trans hi hs
-    obtain ⟨c1, c2⟩ := tx_low hm hD m0
-    exact ⟨h1, (congrArg Option.isNone ((tx_old m0 c1 c2 hi').1 _ _ _)).trans h2, (tx_same hm hD m0 hi').trans h3⟩
+    obtain ⟨c1, c2⟩ := tx_old (img := img) hP (k := 0) (by decide) (Nat.lt_trans hi hs)
+    exact ⟨h1, (congrArg Option.isNone (c1 _ _ _)).trans h2, c2.trans h3⟩
   · refine Eq.trans (load64_congr fun k hk => ?_) h.ret
-    show (txMem A img vm cow).readByte (((A).stackBase.add (A).stackDepth).add k) = (entryMem A img vm).readByte (((A).stackBase.add (A).stackDepth).add k)
+    show (txMem P img vm cow).readByte ((P.stackBase.add P.stackDepth).add k) = (entryMem P.toX64Abi img vm).readByte ((P.stackBase.add P.stackDepth).add k)
     rw [addr_add_add]
-    exact tx_same hm hD m2 (show (A).stackDepth + k < (A).stackDepth + 8 by omega)
+    exact (tx_old hP (k := 2) (by decide) (show P.stackDepth + k < P.stackDepth + 8 by omega)).2
   · refine Eq.trans (load64_congr fun j hj => ?_) (h.ctx.word k hk)
-    show (txMem A img vm cow).readByte (((A).ctx.add (8 * k)).add j) = (entryMem A img vm).readByte (((A).ctx.add (8 * k)).add j)
+    show (txMem P img vm cow).readByte ((P.ctx.add (8 * k)).add j) = (entryMem P.toX64Abi img vm).readByte ((P.ctx.add (8 * k)).add j)
     rw [addr_add_add]
-    exact tx_same hm hD m1 (show 8 * k + j < 2328 by omega)
+    exact (tx_old hP (k := 1) (by decide) (show 8 * k + j < 2328 by omega)).2
 
-theorem two_pow_toNat {x : Nat} (h : x < 2 ^ 47) : (BitVec.ofNat 64 x).toNat = x := by
-  rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
-
-/-- The bytes of a table entry. -/
-theorem table_byte (hm : TxMem ver vm.mem) {i : Nat} (hi : i < vm.mem.extRegions.size) {k : Nat} (hk : k < 32) :
-    arenaByte vm.mem cow (2 ^ 43 + (32 * i + k)) = (entryWord (txEntryOf vm.mem cow i) (k / 8) >>> (8 * (k % 8))).setWidth 8 := by
-  have hn := hm.count
-  unfold arenaByte
-  rw [if_pos (by omega)]
-  have e1 : (2 ^ 43 + (32 * i + k) - 2 ^ 43) / 32 = i := by omega
-  have e2 : (2 ^ 43 + (32 * i + k) - 2 ^ 43) % 32 = k := by omega
-  have e3 : (2 ^ 43 + (32 * i + k) - 2 ^ 43) % 8 = k % 8 := by omega
-  rw [e1, e2, e3]
-
-theorem account_byte (hm : TxMem ver vm.mem) {i : Nat} (hi : i < vm.mem.extRegions.size) {k : Nat} (hk : k < (vm.mem.extRegions[i]!).data.size) :
-    arenaByte vm.mem cow (2 ^ 44 + i * 2 ^ 33 + k) = ((vm.mem.extRegions[i]!).data.get! k).toBitVec := by
-  have hn := hm.count
-  have hl := hm.extLen i hi
-  unfold arenaByte
-  rw [if_neg (by omega), if_pos (by omega)]
-  have e1 : (2 ^ 44 + i * 2 ^ 33 + k - 2 ^ 44) / 2 ^ 33 = i := by omega
-  have e2 : (2 ^ 44 + i * 2 ^ 33 + k - 2 ^ 44) % 2 ^ 33 = k := by omega
-  rw [e1, e2]
-
-/-- The context, the native stack and the image lie below guest memory. -/
-theorem env_low {n : Nat} (hD : D < 2 ^ 31) :
-    (oracleEnv (txAbi D n)).ctxSpan.base.toNat + (oracleEnv (txAbi D n)).ctxSpan.len ≤ 2 ^ 39 ∧
-      (oracleEnv (txAbi D n)).stack.base.toNat + (oracleEnv (txAbi D n)).stack.len ≤ 2 ^ 39 ∧
-      (oracleEnv (txAbi D n)).code.base.toNat + (oracleEnv (txAbi D n)).code.len ≤ 2 ^ 39 := by
-  refine ⟨?_, ?_, ?_⟩
-  · show 2 ^ 33 + 2328 ≤ 2 ^ 39; omega
-  · show 2 ^ 34 + (112 * D + 4088 + 8) ≤ 2 ^ 39; omega
-  · show 2 ^ 32 + (2 ^ 31 - 4096) ≤ 2 ^ 39; omega
-
-/-- The spans above the seven, in order. -/
-theorem ext_span (hm : TxMem ver vm.mem) {sp : HostSpan} (h : sp ∈ extSpans vm.mem) : 2 ^ 43 ≤ sp.base.toNat ∧ sp.base.toNat + sp.len < 2 ^ 47 := by
-  have hn := hm.count
-  unfold extSpans at h
-  simp only [List.cons_append, List.mem_cons, List.mem_append, List.mem_map, List.mem_range] at h
-  rcases h with rfl | ⟨i, hi, rfl⟩ | ⟨i, hi, rfl⟩
-  · dsimp only; rw [two_pow_toNat (by omega)]; omega
-  · have := hm.extLen i hi
-    dsimp only; rw [two_pow_toNat (by omega)]; omega
-  · have := hm.extLen i hi
-    unfold spareOf
-    dsimp only; rw [two_pow_toNat (by omega)]; omega
+/-- What the owners hold. -/
+theorem tx_owner (hP : P.Wf cfg vm.mem cow) {o : Owner} (ho : o.Valid vm.mem) {i : Nat} (hi : i < (P.places.span vm.mem o).len) :
+    (txMem P img vm cow).readByte (Addr.add (P.places.span vm.mem o).base i) = P.places.byte vm.mem cow o i :=
+  tx_byte hP (List.mem_append_right _ (List.mem_append_left _ (List.mem_map_of_mem (f := fun o => (P.places.span vm.mem o, P.places.byte vm.mem cow o)) (mem_owners.mpr ho)))) hi
 
 /-- **Guest memory is mapped**, accounts included. -/
-theorem tx_mapped (prof : Profile) (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) :
-    GuestMapped ver prof.feat (oracleEnv A) (txLayout D vm.mem cow) vm.mem (txEntry A img cow vm) := by
-  have hwf := txAbi_wf D vm.mem.extRegions.size hD
-  have hpl := tx_lens hm hD
-  have hn := hm.count
-  have hreg := abiEntry_regions prof A img 0 vm hwf hpl hm.ro
-  obtain ⟨_, _, g3, _, _, g6, _, _, g9, _, _, g12⟩ := abiEntry_guestMem A img 0 vm hwf hpl hm.ro
-  have hctx := abiEntry_ctx A img 0 vm hwf hpl
-  have m1 : (A).ctxSpan ∈ (A).spans (.ofMem vm.mem) := by simp [X64Abi.spans]
-  have w : ∀ {k : Nat}, k < 35 → (oracleEnv A).field64 (txEntry A img cow vm).proc.mm.mem (8 * k) = ctxWord A vm k := by
+theorem tx_mapped (prof : Profile) (hm : TxMem ver vm.mem) (hP : P.Wf cfg vm.mem cow) :
+    GuestMapped ver prof.feat (oracleEnv P.toX64Abi) (P.places.layout vm.mem cow) vm.mem (txEntry P img cow vm) := by
+  have hctx := abiEntry_ctx P.toX64Abi img 0 vm hP.abi hP.placed
+  have w : ∀ {k : Nat}, k < 35 → (oracleEnv P.toX64Abi).field64 (txEntry P img cow vm).proc.mm.mem (8 * k) = ctxWord P.toX64Abi vm k := by
     intro k hk
     refine Eq.trans (load64_congr fun j hj => ?_) (hctx.word k hk)
-    show (txMem A img vm cow).readByte (((A).ctx.add (8 * k)).add j) = (entryMem A img vm).readByte (((A).ctx.add (8 * k)).add j)
+    show (txMem P img vm cow).readByte ((P.ctx.add (8 * k)).add j) = (entryMem P.toX64Abi img vm).readByte ((P.ctx.add (8 * k)).add j)
     rw [addr_add_add]
-    exact tx_same hm hD m1 (show 8 * k + j < 2328 by omega)
-  have hflat : ∀ rid, (⟨(txLayout D vm.mem cow).flatPtr rid, (getRegion vm.mem rid).data.size⟩ : HostSpan) = ((A).arena vm.mem).regionSpan rid := by
-    intro rid; cases rid <;> rfl
-  have mflat := region_mem A vm.mem
-  have bflat : ∀ rid, 2 ^ 39 ≤ ((txLayout D vm.mem cow).flatPtr rid).toNat ∧ ((txLayout D vm.mem cow).flatPtr rid).toNat + (getRegion vm.mem rid).data.size ≤ 2 ^ 43 := by
-    intro rid
-    refine ⟨?_, ?_⟩
-    · cases rid
-      · show 2 ^ 39 ≤ 2 ^ 40; omega
-      · show 2 ^ 39 ≤ 2 ^ 42; omega
-      · show 2 ^ 39 ≤ 2 ^ 41; omega
-      · show 2 ^ 39 ≤ 2 ^ 39; omega
-    have := (tx_low hm hD (mflat rid)).2
-    rw [← hflat] at this; exact this
-  have cc : (A).codeBase.toNat + (A).codeLen ≤ 2 ^ 43 := by show 2 ^ 32 + (2 ^ 31 - 4096) ≤ 2 ^ 43; omega
-  -- the table and the accounts
-  have ownExt : ∀ sp, (txLayout D vm.mem cow).Owns vm.mem sp → sp ∈ extSpans vm.mem ∨ ∃ rid, sp = ⟨(txLayout D vm.mem cow).flatPtr rid, (getRegion vm.mem rid).data.size⟩ := by
+    exact (tx_old hP (k := 1) (by decide) (show 8 * k + j < 2328 by omega)).2
+  have inOwn : ∀ {sp : HostSpan}, (P.places.layout vm.mem cow).Owns vm.mem sp → sp ∈ (owners vm.mem).map (P.places.span vm.mem) := by
     intro sp h
-    unfold extSpans
-    simp only [List.cons_append, List.mem_cons, List.mem_append, List.mem_map, List.mem_range]
-    cases h with
-    | flat rid => exact .inr ⟨rid, rfl⟩
-    | table => exact .inl (.inl rfl)
-    | ext i hi =>
-      refine .inl (.inr (.inl ⟨i, hi, ?_⟩))
-      have := hm.extLen i hi
-      show _ = (⟨BitVec.ofNat 64 (2 ^ 44 + i * 2 ^ 33), (BitVec.ofNat 64 _).toNat⟩ : HostSpan)
-      rw [two_pow_toNat (by omega)]
-  have can : ∀ sp, (txLayout D vm.mem cow).Owns vm.mem sp → 2 ^ 39 ≤ sp.base.toNat ∧ sp.base.toNat + sp.len < 2 ^ 47 := by
-    intro sp h
-    rcases ownExt sp h with h | ⟨rid, rfl⟩
-    · have := ext_span hm h; omega
-    · have := bflat rid; dsimp only; omega
-  have canon : ∀ sp, (txLayout D vm.mem cow).Owns vm.mem sp → sp.canonicalLa48 := by
-    intro sp h
-    have := can sp h
-    unfold HostSpan.canonicalLa48 la48UserLimit; omega
-  have elen : ∀ i, i < vm.mem.extRegions.size → ((txLayout D vm.mem cow).ext i).len.toNat = (vm.mem.extRegions[i]!).data.size := fun i hi => by
-    have := hm.extLen i hi
-    exact two_pow_toNat (by omega)
-  have new : ∀ sp, sp ∈ extSpans vm.mem → ∀ i, i < sp.len → (∀ acc, acc ≠ .fetch → Addr.canonical prof.feat.la57 (Addr.add sp.base i) = true ∧
-      (txMem A img vm cow).check prof.feat 0#32 acc (Addr.add sp.base i) = none) ∧ (txMem A img vm cow).readByte (Addr.add sp.base i) = arenaByte vm.mem cow (sp.base.toNat + i) := by
-    intro sp h i hi
-    have b := ext_span hm h
-    exact tx_new hwf cc h (by unfold HostSpan.canonicalLa48 la48UserLimit; omega) b.1 hi prof.feat
-  have tab : ∀ i, i < vm.mem.extRegions.size → ∀ k, k < 32 → (txMem A img vm cow).readByte (Addr.add (BitVec.ofNat 64 (2 ^ 43)) (32 * i + k)) =
-      (entryWord (txEntryOf vm.mem cow i) (k / 8) >>> (8 * (k % 8))).setWidth 8 := by
-    intro i hi k hk
-    refine ((new ⟨BitVec.ofNat 64 (2 ^ 43), 32 * vm.mem.extRegions.size⟩ (by unfold extSpans; exact List.mem_cons_self) (32 * i + k)
-      (by dsimp only; omega)).2).trans ?_
-    dsimp only
-    rw [two_pow_toNat (by omega)]
-    exact table_byte hm hi hk
-  have word : ∀ i, i < vm.mem.extRegions.size → ∀ q, q < 4 → load64 (txMem A img vm cow) ((Addr.add (BitVec.ofNat 64 (2 ^ 43)) (32 * i)).add (8 * q)) = entryWord (txEntryOf vm.mem cow i) q := by
+    obtain ⟨o, ho, rfl⟩ := hm.owner h
+    exact List.mem_map_of_mem ho
+  have can : ∀ {sp : HostSpan}, (P.places.layout vm.mem cow).Owns vm.mem sp → sp.canonicalLa48 := fun h =>
+    hP.canon _ (List.mem_append_right _ (List.mem_append_left _ (inOwn h)))
+  have tab : ∀ i, i < vm.mem.extRegions.size → ∀ k, k < 32 → (txMem P img vm cow).readByte (Addr.add P.extPtr (32 * i + k)) =
+      (entryWord (P.places.entry vm.mem cow i) (k / 8) >>> (8 * (k % 8))).setWidth 8 := fun i hi k hk =>
+    (tx_owner hP (o := .table) trivial (show 32 * i + k < 32 * vm.mem.extRegions.size by omega)).trans (TxPlaces.table_byte hk)
+  have word : ∀ i, i < vm.mem.extRegions.size → ∀ q, q < 4 → load64 (txMem P img vm cow) ((Addr.add P.extPtr (32 * i)).add (8 * q)) = entryWord (P.places.entry vm.mem cow i) q := by
     intro i hi q hq
     refine load64_of_bytes _ _ _ fun j hj => ?_
-    rw [addr_add_add, addr_add_add, show 32 * i + (8 * q + j) = 32 * i + (8 * q + j) from rfl, tab i hi (8 * q + j) (by omega)]
+    rw [addr_add_add, addr_add_add, tab i hi (8 * q + j) (by omega)]
     have e1 : (8 * q + j) / 8 = q := by omega
     have e2 : (8 * q + j) % 8 = j := by omega
     rw [e1, e2]
-  have inExt : ∀ i, i < vm.mem.extRegions.size → (⟨BitVec.ofNat 64 (2 ^ 44 + i * 2 ^ 33), (vm.mem.extRegions[i]!).data.size⟩ : HostSpan) ∈ extSpans vm.mem := by
-    intro i hi
-    unfold extSpans
-    simp only [List.cons_append, List.mem_cons, List.mem_append, List.mem_map, List.mem_range]
-    exact .inr (.inl ⟨i, hi, rfl⟩)
-  have base : ∀ i, i < vm.mem.extRegions.size → (((txLayout D vm.mem cow).ext i).hostPtr).toNat = 2 ^ 44 + i * 2 ^ 33 := fun i hi => two_pow_toNat (by omega)
+  have hdat : ∀ {o : Owner}, o.Valid vm.mem → ∀ {acc : Access}, acc ≠ .fetch → X86SpanPerm prof.feat (txEntry P img cow vm) (P.places.span vm.mem o) acc := fun ho _ hacc =>
+    tx_data hP (.inl (List.mem_map_of_mem (mem_owners.mpr ho))) _ hacc
   refine
     { flat_vaddr := fun rid hr => ?_
       flat_size := fun rid _ => hm.size rid
@@ -397,34 +308,34 @@ theorem tx_mapped (prof : Profile) (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) :
       rodata_nowrap := Nat.le_trans hm.low (by decide)
       rodata_low := hm.low
       rodata_size := hm.size .rodata
-      leave := fun e => answers_of_word (vm := vm) ((w (k := 24) (by decide)).symm.trans e)
       flat_ptr := fun rid => ?_
       flat_len := fun rid => ?_
       flat_wptr := fun rid hr => ?_
       flat_wlen := fun rid hr => ?_
-      flat_sync := fun rid i hi => ?_
-      flat_write := fun rid hw => ?_
-      ext_count := w (k := 34) (by decide)
+      flat_sync := fun rid i hi => tx_owner hP (o := .flat rid) trivial hi
+      flat_write := fun rid _ => hdat (o := .flat rid) trivial (by decide)
+      ext_count := (w (k := 34) (by decide)).trans (congrArg (BitVec.ofNat 64) hP.count)
       ext_ptr := w (k := 33) (by decide)
-      ext_ptr_ne := fun _ => show (BitVec.ofNat 64 (2 ^ 43)) ≠ 0 by decide
+      ext_ptr_ne := fun hn => hP.nonnull .table (mem_owners.mpr trivial) (show 32 * vm.mem.extRegions.size ≠ 0 by omega)
       ext_at := fun i hi => ?_
       ext_rel := fun i hi => ?_
       ext_sorted := hm.sorted
       ext_nowrap := hm.nowrap
       ext_flat_disj := hm.apart
-      owned_canon := canon
-      owned_read := fun sp h => ?_
+      leave := fun e => answers_of_word (vm := vm) ((w (k := 24) (by decide)).symm.trans e)
+      owned_canon := fun _ h => can h
+      owned_read := fun sp h => tx_data hP (.inl (inOwn h)) _ (by decide)
       owned_sep := fun sp h => ?_
-      owned_nonnull := fun sp h _ e => ?_
-      apart := ?_ }
+      owned_nonnull := fun sp h => ?_
+      apart := hm.apart_of hP.pair.2.1 }
   · cases rid with
     | rodata => exact absurd rfl hr
     | stack => exact hm.stack
     | heap => exact hm.heap
     | input => exact hm.input
   · by_cases hv : ver.lowerRodataVaddr = true
-    · rw [if_pos hv]; exact hm.rodata hv
-    · rw [if_neg hv]; exact w (k := 21) (by decide)
+    · rw [ite_eq_left hv]; exact hm.rodata hv
+    · rw [ite_eq_right hv]; exact w (k := 21) (by decide)
   · cases rid with
     | rodata => exact w (k := 13) (by decide)
     | stack => exact w (k := 15) (by decide)
@@ -445,26 +356,11 @@ theorem tx_mapped (prof : Profile) (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) :
     | stack => exact w (k := 26) (by decide)
     | heap => exact w (k := 28) (by decide)
     | input => exact w (k := 30) (by decide)
-  · have e := mflat rid
-    rw [← hflat] at e
-    refine (tx_same hm hD e hi).trans ?_
-    cases rid with
-    | rodata => exact g3 i hi
-    | stack => exact g6 i hi
-    | heap => exact g9 i hi
-    | input => exact g12 i hi
-  · rw [hflat]
-    refine tx_perm hm hD (mflat rid) (hreg.regionW rid ?_)
-    cases rid with
-    | rodata => exact absurd (hw.symm.trans hm.ro) (by decide)
-    | stack => exact hw
-    | heap => exact hw
-    | input => exact hw
   · have w0 := word i hi 0 (by decide)
     rw [show ∀ x : Addr, x.add (8 * 0) = x from fun x => BitVec.add_zero x] at w0
     refine ⟨w0, word i hi 1 (by decide), word i hi 2 (by decide), ?_⟩
-    show ofBytesLE 32 (readBytes (txMem A img vm cow) ((Addr.add (BitVec.ofNat 64 (2 ^ 43)) (32 * i)).add 24) 4) = _
-    have hb : readBytes (txMem A img vm cow) ((Addr.add (BitVec.ofNat 64 (2 ^ 43)) (32 * i)).add 24) 4 = toBytesLE (txEntryOf vm.mem cow i).flags 4 := by
+    show ofBytesLE 32 (readBytes (txMem P img vm cow) ((Addr.add P.extPtr (32 * i)).add 24) 4) = _
+    have hb : readBytes (txMem P img vm cow) ((Addr.add P.extPtr (32 * i)).add 24) 4 = toBytesLE (P.places.entry vm.mem cow i).flags 4 := by
       apply List.ext_getElem
       · simp [readBytes, byteAddrs, toBytesLE]
       · intro j h1 h2
@@ -474,7 +370,7 @@ theorem tx_mapped (prof : Profile) (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) :
         have e1 : (24 + j) / 8 = 3 := by omega
         have e2 : (24 + j) % 8 = j := by omega
         rw [e1, e2]
-        show (((txEntryOf vm.mem cow i).flags.setWidth 64) >>> (8 * j)).setWidth 8 = _
+        show (((P.places.entry vm.mem cow i).flags.setWidth 64) >>> (8 * j)).setWidth 8 = _
         apply BitVec.eq_of_getLsbD_eq
         intro b hb
         simp only [BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight]
@@ -482,149 +378,179 @@ theorem tx_mapped (prof : Profile) (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) :
         simp [this, hb]
     rw [hb]
     exact ofBytesLE_toBytesLE_32 _
-  · have hf : ((txLayout D vm.mem cow).ext i).flags = if (vm.mem.extRegions[i]!).writable then (if cow i then 2 else 1) else 0 := rfl
-    refine ⟨rfl, ?_, Nat.le_of_eq (elen i hi), fun _ => elen i hi, fun k hk => ?_, fun k h1 h2 => ?_, fun _ => ?_⟩
-    · rw [hf]
-      cases (vm.mem.extRegions[i]!).writable <;> cases cow i <;> decide
-    · rw [elen i hi] at hk
-      refine ((new _ (inExt i hi) k hk).2).trans ?_
-      dsimp only
-      rw [two_pow_toNat (by omega)]
-      exact account_byte hm hi hk
-    · rw [elen i hi] at h1; omega
-    · rw [elen i hi]
-      exact fun k hk => (new _ (inExt i hi) k hk).1 .write (by decide)
-  · rcases ownExt sp h with h | ⟨rid, rfl⟩
-    · exact fun k hk => (new sp h k hk).1 .read (by decide)
-    · rw [hflat]; exact tx_perm hm hD (mflat rid) (hreg.regionR rid)
-  · have b := (can sp h).1
-    obtain ⟨b1, b2, b3⟩ := env_low (n := vm.mem.extRegions.size) hD
-    exact ⟨.inr (by omega), .inr (by omega), .inr (by omega)⟩
-  · have := (can sp h).1
-    rw [e] at this
-    exact absurd this (by decide)
-  · have ht : ((txLayout D vm.mem cow).extPtr).toNat = 2 ^ 43 := two_pow_toNat (by omega)
-    have se : ∀ i, i < vm.mem.extRegions.size → (span (txLayout D vm.mem cow) vm.mem (.ext i)).base.toNat = 2 ^ 44 + i * 2 ^ 33 ∧
-        (span (txLayout D vm.mem cow) vm.mem (.ext i)).len ≤ 2 ^ 32 := fun i hi => ⟨base i hi, Nat.le_trans (Nat.le_of_eq (elen i hi)) (hm.extLen i hi)⟩
-    have st : (span (txLayout D vm.mem cow) vm.mem .table).base.toNat = 2 ^ 43 ∧ (span (txLayout D vm.mem cow) vm.mem .table).len ≤ 2 ^ 16 := ⟨ht, by
-      show 32 * vm.mem.extRegions.size ≤ _; omega⟩
-    have sf : ∀ rid, (span (txLayout D vm.mem cow) vm.mem (.flat rid)).base.toNat + (span (txLayout D vm.mem cow) vm.mem (.flat rid)).len ≤ 2 ^ 43 := fun rid => (bflat rid).2
-    intro o o' h h' hne
-    unfold HostSpan.disjoint
-    cases o with
-    | ext i =>
-      have a1 := se i h
-      cases o' with
-      | ext j =>
-        have a2 := se j h'
-        have : i ≠ j := fun e => hne (by rw [e])
-        omega
-      | table => omega
-      | flat r => have := sf r; omega
-    | table =>
-      cases o' with
-      | ext j => have a2 := se j h'; omega
-      | table => exact absurd rfl hne
-      | flat r => have := sf r; omega
-    | flat r =>
-      have a1 := sf r
-      cases o' with
-      | ext j => have a2 := se j h'; omega
-      | table => omega
-      | flat r' =>
-        have b1 : vm.mem.rodata.data.size ≤ 2 ^ 32 := hm.size .rodata
-        have b2 : vm.mem.stack.data.size ≤ 2 ^ 32 := hm.size .stack
-        have b3 : vm.mem.heap.data.size ≤ 2 ^ 32 := hm.size .heap
-        have b4 : vm.mem.input.data.size ≤ 2 ^ 32 := hm.size .input
-        cases r <;> cases r' <;> first
-          | exact absurd rfl hne
-          | (show 2 ^ 39 + vm.mem.rodata.data.size ≤ 2 ^ 40 ∨ _; omega)
-          | (show 2 ^ 39 + vm.mem.rodata.data.size ≤ 2 ^ 41 ∨ _; omega)
-          | (show 2 ^ 39 + vm.mem.rodata.data.size ≤ 2 ^ 42 ∨ _; omega)
-          | (show 2 ^ 40 + vm.mem.stack.data.size ≤ 2 ^ 41 ∨ _; omega)
-          | (show 2 ^ 40 + vm.mem.stack.data.size ≤ 2 ^ 42 ∨ _; omega)
-          | (show 2 ^ 41 + vm.mem.heap.data.size ≤ 2 ^ 42 ∨ _; omega)
-          | (show _ ∨ 2 ^ 39 + vm.mem.rodata.data.size ≤ 2 ^ 40; omega)
-          | (show _ ∨ 2 ^ 39 + vm.mem.rodata.data.size ≤ 2 ^ 41; omega)
-          | (show _ ∨ 2 ^ 39 + vm.mem.rodata.data.size ≤ 2 ^ 42; omega)
-          | (show _ ∨ 2 ^ 40 + vm.mem.stack.data.size ≤ 2 ^ 41; omega)
-          | (show _ ∨ 2 ^ 40 + vm.mem.stack.data.size ≤ 2 ^ 42; omega)
-          | (show _ ∨ 2 ^ 41 + vm.mem.heap.data.size ≤ 2 ^ 42; omega)
+  · have elen := hm.len_toNat (Q := P.places) (cow := cow) hi
+    refine ⟨rfl, (TxPlaces.flags i).1, Nat.le_of_eq elen, fun _ => elen, fun k hk => ?_, fun k h1 h2 => ?_, fun _ => ?_⟩
+    · exact tx_owner hP (o := .ext i) hi (Nat.lt_of_lt_of_eq hk elen)
+    · exact absurd h2 (Nat.not_lt.mpr (Nat.le_trans (Nat.le_of_eq elen.symm) h1))
+    · have := hdat (o := .ext i) hi (acc := .write) (by decide)
+      show X86SpanPerm prof.feat _ ⟨P.account i, ((P.places.entry vm.mem cow i).len).toNat⟩ .write
+      rw [elen]; exact this
+  · have sep := fun a (ha : a ∈ P.own) => (hP.pair.2.2.2.2 a ha sp (.inl (inOwn h))).symm
+    exact ⟨sep _ P.own_mem.1, sep _ P.own_mem.2.1, sep _ P.own_mem.2.2⟩
+  · obtain ⟨o, ho, rfl⟩ := hm.owner h
+    exact hP.nonnull o ho
 
 /-- Every account that is copy-on-write has memory to move to. -/
-theorem tx_room (prof : Profile) (hm : TxMem ver vm.mem) (hD : D < 2 ^ 31) :
-    (txLayout D vm.mem cow).Servable prof.feat (oracleEnv A) vm.mem (txEntry A img cow vm) := by
-  have hwf := txAbi_wf D vm.mem.extRegions.size hD
-  have hn := hm.count
-  have cc : (A).codeBase.toNat + (A).codeLen ≤ 2 ^ 43 := by show 2 ^ 32 + (2 ^ 31 - 4096) ≤ 2 ^ 43; omega
-  have sb : ∀ i, i < vm.mem.extRegions.size → (spareOf vm.mem i).base.toNat = 2 ^ 45 + i * 2 ^ 33 := fun i hi => two_pow_toNat (by omega)
-  have sm : ∀ i, i < vm.mem.extRegions.size → spareOf vm.mem i ∈ extSpans vm.mem := fun i hi => by
-    unfold extSpans
-    simp only [List.cons_append, List.mem_cons, List.mem_append, List.mem_map, List.mem_range]
-    exact .inr (.inr ⟨i, hi, rfl⟩)
-  have sl : ∀ i, (spareOf vm.mem i).len = (vm.mem.extRegions[i]!).data.size := fun _ => rfl
-  refine ⟨fun i hi => ?_, spareOf vm.mem, fun i hi _ => ?_, fun i j hi hj hne _ _ => ?_⟩
-  · show (if (vm.mem.extRegions[i]!).writable then (if cow i then (2 : BitVec 32) else 1) else 0) &&& 4 = 0
-    cases (vm.mem.extRegions[i]!).writable <;> cases cow i <;> decide
-  · have hl := hm.extLen i hi
-    have b := ext_span hm (sm i hi)
-    have hb := sb i hi
-    have hsl := sl i
-    have hcan : (spareOf vm.mem i).canonicalLa48 := by unfold HostSpan.canonicalLa48 la48UserLimit; omega
-    have per := fun acc (h : acc ≠ Access.fetch) k (hk : k < (spareOf vm.mem i).len) => (tx_new (img := img) (cow := cow) hwf cc (sm i hi) hcan b.1 hk prof.feat).1 acc h
-    obtain ⟨b1, b2, b3⟩ := env_low (n := vm.mem.extRegions.size) hD
-    refine ⟨?_, hcan, fun e => ?_, per .read (by decide), per .write (by decide), ⟨.inr (by omega), .inr (by omega), .inr (by omega)⟩, fun sp' ho => .inr ?_⟩
-    · show (vm.mem.extRegions[i]!).data.size = (BitVec.ofNat 64 _).toNat
-      rw [two_pow_toNat (by omega)]
-    · rw [e] at hb
-      have : (0 : Addr).toNat = 0 := rfl
-      omega
-    · rw [hb]
-      cases ho with
-      | flat rid =>
-        have hf : (⟨(txLayout D vm.mem cow).flatPtr rid, (getRegion vm.mem rid).data.size⟩ : HostSpan) ∈ (A).spans (.ofMem vm.mem) := by
-          have := region_mem A vm.mem rid
-          cases rid <;> exact this
-        have := (tx_low hm hD hf).2
-        omega
-      | table =>
-        show (BitVec.ofNat 64 (2 ^ 43)).toNat + 32 * vm.mem.extRegions.size ≤ _
-        rw [two_pow_toNat (by omega)]; omega
-      | ext j hj =>
-        have hl' := hm.extLen j hj
-        show (BitVec.ofNat 64 (2 ^ 44 + j * 2 ^ 33)).toNat + (BitVec.ofNat 64 (vm.mem.extRegions[j]!).data.size).toNat ≤ _
-        rw [two_pow_toNat (by omega), two_pow_toNat (by omega)]; omega
-  · have h1 := sb i hi
-    have h2 := sb j hj
-    have l1 := hm.extLen i hi
-    have l2 := hm.extLen j hj
-    have e1 := sl i
-    have e2 := sl j
-    unfold HostSpan.disjoint
-    omega
+theorem tx_room (prof : Profile) (hm : TxMem ver vm.mem) (hP : P.Wf cfg vm.mem cow) :
+    (P.places.layout vm.mem cow).Servable prof.feat (oracleEnv P.toX64Abi) vm.mem (txEntry P img cow vm) := by
+  have sm : ∀ i, i < vm.mem.extRegions.size → (P.places.entry vm.mem cow i).flags &&& 3 = 2 → P.spareSpan vm.mem i ∈ P.spares vm.mem cow := fun i hi hf =>
+    List.mem_map_of_mem (List.mem_filter.mpr ⟨List.mem_range.mpr hi, (TxPlaces.flags i).2.2.mp hf⟩)
+  obtain ⟨-, -, p3, p4, p5⟩ := hP.pair
+  refine ⟨fun i _ => (TxPlaces.flags i).2.1, P.spareSpan vm.mem, fun i hi hf => ?_, fun i j hi hj hne h1 h2 => ?_⟩
+  · have hs := sm i hi hf
+    have sep := fun a (ha : a ∈ P.own) => (p5 a ha _ (.inr hs)).symm
+    refine ⟨(hm.len_toNat (Q := P.places) (cow := cow) hi).symm, hP.canon _ (List.mem_append_right _ (List.mem_append_right _ hs)),
+      hP.spareNe i hi ((TxPlaces.flags i).2.2.mp hf), tx_data hP (.inr hs) _ (by decide), tx_data hP (.inr hs) _ (by decide),
+      ⟨sep _ P.own_mem.1, sep _ P.own_mem.2.1, sep _ P.own_mem.2.2⟩, fun sp' h => ?_⟩
+    obtain ⟨o, ho, rfl⟩ := hm.owner h
+    exact (p4 _ (List.mem_map_of_mem ho) _ hs).symm
+  · exact pairwise_apart (R := fun a b => (P.spareSpan vm.mem a).disjoint (P.spareSpan vm.mem b)) (fun _ _ h => h.symm) (List.pairwise_map.mp p3)
+      (List.mem_filter.mpr ⟨List.mem_range.mpr hi, (TxPlaces.flags i).2.2.mp h1⟩) (List.mem_filter.mpr ⟨List.mem_range.mpr hj, (TxPlaces.flags j).2.2.mp h2⟩) hne
 
-/-- **`txEntry` is a C call**, for every image shorter than 2 GiB and every configuration. -/
-theorem txEntry_call {prof : Profile} {cfg : AgaveConfig} (hD : cfg.maxCallDepth < 2 ^ 31) (hm : TxMem ver vm.mem) (hs : img.size < 2 ^ 31 - 4096) :
-    AbiCall prof (txAbi cfg.maxCallDepth vm.mem.extRegions.size) img ver cfg vm (txEntry (txAbi cfg.maxCallDepth vm.mem.extRegions.size) img cow vm) where
-  wf := txAbi_wf _ _ hD
-  room := by show 264 + 112 * cfg.maxCallDepth + 304 ≤ 112 * cfg.maxCallDepth + 4088; omega
-  pre := tx_pre prof hm hD hs
+/-- **`txEntry` is a C call**, in every placement, for every image shorter than the room for it. -/
+theorem txEntry_call {prof : Profile} (hm : TxMem ver vm.mem) (hP : P.Wf cfg vm.mem cow) (hs : img.size < P.codeLen) :
+    AbiCall prof P.toX64Abi img ver cfg vm (txEntry P img cow vm) where
+  wf := hP.abi
+  room := hP.room
+  pre := tx_pre prof hP hs
   df := rfl
-  codeR := tx_perm hm hD (by simp [X64Abi.spans]) (abiEntry_codeR prof.feat _ img 0 vm (txAbi_wf _ _ hD))
-  placed := tx_lens hm hD
-  memory := ⟨txLayout cfg.maxCallDepth vm.mem cow, ⟨rfl, rfl, rfl, rfl⟩, tx_mapped prof hm hD, tx_room prof hm hD⟩
+  codeR := tx_perm hP (k := 0) (by decide) (abiEntry_codeR prof.feat _ img 0 vm hP.abi)
+  placed := hP.placed
+  memory := ⟨P.places.layout vm.mem cow, ⟨rfl, rfl, rfl, rfl⟩, tx_mapped prof hm hP, tx_room prof hm hP⟩
   tramp := by
-    have e : (oracleEnv (txAbi cfg.maxCallDepth vm.mem.extRegions.size)).tramp (txEntry (txAbi cfg.maxCallDepth vm.mem.extRegions.size) img cow vm).proc.mm.mem = 0x500000#64 :=
-      (tx_pre (cow := cow) prof hm hD hs).ctx.word 22 (by decide)
-    refine ⟨by rw [e]; decide, by rw [e]; show Addr.canonical _ 0x500000#64 = true; cases prof.feat.la57 <;> decide, ?_⟩
+    have e : (oracleEnv P.toX64Abi).tramp (txEntry P img cow vm).proc.mm.mem = P.syscallTramp := (tx_pre prof hP hs).ctx.word 22 (by decide)
+    obtain ⟨h1, h2, h3⟩ := hP.tramp
+    refine ⟨by rw [e]; exact h1, ?_, by rw [e]; exact h3⟩
     rw [e]
-    show ¬ (2 ^ 32 ≤ 0x500000 ∧ _)
-    omega
+    have := HostSpan.canonicalLa48_implies_x86_canonical (sp := ⟨P.syscallTramp, 1⟩) h2 prof.feat.la57 (i := 0) Nat.zero_lt_one
+    rwa [show Addr.add P.syscallTramp 0 = P.syscallTramp from BitVec.add_zero _] at this
 
 end
+
+/-! ## 4. A placement for every transaction -/
+
+/-- `callAbi` with room for every region, the table of `n` accounts at `2^43`, and the accounts and their spare memory above. -/
+def txPlacement (D n : Nat) : TxPlacement :=
+  { callAbi D with
+    heapPtr := BitVec.ofNat 64 (2 ^ 41), inputPtr := BitVec.ofNat 64 (2 ^ 42), extPtr := BitVec.ofNat 64 (2 ^ 43), extCount := n
+    account := fun i => BitVec.ofNat 64 (2 ^ 44 + i * 2 ^ 33), spare := fun i => BitVec.ofNat 64 (2 ^ 45 + i * 2 ^ 33) }
+
+theorem txPlacement_wf {cfg : AgaveConfig} {ver : Version} {m : GuestMem} (hD : cfg.maxCallDepth < 2 ^ 31) (hm : TxMem ver m) (cow : Nat → Bool) :
+    (txPlacement cfg.maxCallDepth m.extRegions.size).Wf cfg m cow := by
+  have hn := hm.count
+  have s1 : m.rodata.data.size ≤ 2 ^ 32 := hm.size .rodata
+  have s2 : m.stack.data.size ≤ 2 ^ 32 := hm.size .stack
+  have s3 : m.heap.data.size ≤ 2 ^ 32 := hm.size .heap
+  have s4 : m.input.data.size ≤ 2 ^ 32 := hm.size .input
+  -- the spans in order: eight below `2^44`, the accounts below `2^45`, spare memory above
+  have low : ∀ sp ∈ (txPlacement cfg.maxCallDepth m.extRegions.size).toX64Abi.spans (.ofMem m) ++ [(⟨BitVec.ofNat 64 (2 ^ 43), 32 * m.extRegions.size⟩ : HostSpan)],
+      sp.base.toNat + sp.len ≤ 2 ^ 44 := by
+    simp only [X64Abi.spans, X64Abi.codeSpan, X64Abi.ctxSpan, X64Abi.stackSpan, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false,
+      forall_eq_or_imp, forall_eq]
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · show 2 ^ 32 + (2 ^ 31 - 4096) ≤ _; omega
+    · show 2 ^ 33 + 2328 ≤ _; omega
+    · show 2 ^ 34 + (112 * cfg.maxCallDepth + 4088 + 8) ≤ _; omega
+    · show 2 ^ 39 + m.rodata.data.size ≤ _; omega
+    · show 2 ^ 40 + m.stack.data.size ≤ _; omega
+    · show 2 ^ 41 + m.heap.data.size ≤ _; omega
+    · show 2 ^ 42 + m.input.data.size ≤ _; omega
+    · show 2 ^ 43 + 32 * m.extRegions.size ≤ _; omega
+  have lowp : ((txPlacement cfg.maxCallDepth m.extRegions.size).toX64Abi.spans (.ofMem m) ++ [(⟨BitVec.ofNat 64 (2 ^ 43), 32 * m.extRegions.size⟩ : HostSpan)]).Pairwise
+      fun (p q : HostSpan) => p.base.toNat + p.len ≤ q.base.toNat := by
+    have b0 : (txPlacement cfg.maxCallDepth m.extRegions.size).codeBase.toNat = 2 ^ 32 := rfl
+    have b1 : (txPlacement cfg.maxCallDepth m.extRegions.size).ctx.toNat = 2 ^ 33 := rfl
+    have b2 : (txPlacement cfg.maxCallDepth m.extRegions.size).stackBase.toNat = 2 ^ 34 := rfl
+    have b3 : (txPlacement cfg.maxCallDepth m.extRegions.size).rodataPtr.toNat = 2 ^ 39 := rfl
+    have b4 : (txPlacement cfg.maxCallDepth m.extRegions.size).stackPtr.toNat = 2 ^ 40 := rfl
+    have b5 : (txPlacement cfg.maxCallDepth m.extRegions.size).heapPtr.toNat = 2 ^ 41 := rfl
+    have b6 : (txPlacement cfg.maxCallDepth m.extRegions.size).inputPtr.toNat = 2 ^ 42 := rfl
+    have b7 : (BitVec.ofNat 64 (2 ^ 43)).toNat = 2 ^ 43 := rfl
+    have l0 : (txPlacement cfg.maxCallDepth m.extRegions.size).codeLen = 2 ^ 31 - 4096 := rfl
+    have l2 : (txPlacement cfg.maxCallDepth m.extRegions.size).stackDepth = 112 * cfg.maxCallDepth + 4088 := rfl
+    simp only [X64Abi.spans, X64Abi.codeSpan, X64Abi.ctxSpan, X64Abi.stackSpan, RegionLens.ofMem, List.cons_append, List.nil_append, List.pairwise_cons, List.mem_cons, List.not_mem_nil,
+      or_false, forall_eq_or_imp, forall_eq, List.Pairwise.nil, false_implies, implies_true, and_true, b0, b1, b2, b3, b4, b5, b6, b7, l0, l2]
+    omega
+  have ext : ∀ i, i < m.extRegions.size → ((txPlacement cfg.maxCallDepth m.extRegions.size).places.span m (.ext i)).base.toNat = 2 ^ 44 + i * 2 ^ 33 ∧
+      ((txPlacement cfg.maxCallDepth m.extRegions.size).places.span m (.ext i)).len ≤ 2 ^ 32 := fun i hi => ⟨two_pow_toNat (by omega), hm.extLen i hi⟩
+  have spr : ∀ i, i < m.extRegions.size → ((txPlacement cfg.maxCallDepth m.extRegions.size).spareSpan m i).base.toNat = 2 ^ 45 + i * 2 ^ 33 ∧
+      ((txPlacement cfg.maxCallDepth m.extRegions.size).spareSpan m i).len ≤ 2 ^ 32 := fun i hi => ⟨two_pow_toNat (by omega), hm.extLen i hi⟩
+  have eqs : (txPlacement cfg.maxCallDepth m.extRegions.size).spans m cow =
+      ((txPlacement cfg.maxCallDepth m.extRegions.size).toX64Abi.spans (.ofMem m) ++ [(⟨BitVec.ofNat 64 (2 ^ 43), 32 * m.extRegions.size⟩ : HostSpan)]) ++
+        (((List.range m.extRegions.size).map .ext).map ((txPlacement cfg.maxCallDepth m.extRegions.size).places.span m) ++
+          (txPlacement cfg.maxCallDepth m.extRegions.size).spares m cow) := by
+    rw [TxPlacement.spans_eq]; simp; rfl
+  have hr : (List.range m.extRegions.size).Pairwise (· < ·) := List.pairwise_lt_range
+  refine
+    { canon := ?_, apart := ?_, codeAligned := show 2 ^ 32 % 4096 = 0 by omega, codePages := show (2 ^ 31 - 4096) % 4096 = 0 by omega
+      codeReach := show 2 ^ 31 - 4096 < 2 ^ 31 by omega, stackAligned := show (2 ^ 34 + (112 * cfg.maxCallDepth + 4088)) % 16 = 8 by omega
+      room := show 264 + 112 * cfg.maxCallDepth + 304 ≤ 112 * cfg.maxCallDepth + 4088 by omega, retCanon := show 0x500000 < 2 ^ 47 by omega
+      tramp := ⟨show (0x500000#64 : BitVec 64) ≠ 0 by decide, show 0x500000 + 1 < 2 ^ 47 by omega, show ¬ (2 ^ 32 ≤ 0x500000 ∧ _) by omega⟩
+      nonnull := ?_, spareNe := ?_, count := rfl, asks := rfl }
+  · intro sp h
+    rw [eqs] at h
+    unfold HostSpan.canonicalLa48 la48UserLimit
+    rcases List.mem_append.mp h with h | h
+    · have := low sp h; omega
+    rcases List.mem_append.mp h with h | h
+    · obtain ⟨o, ho, rfl⟩ := List.mem_map.mp h
+      obtain ⟨i, hi, rfl⟩ := List.mem_map.mp ho
+      have hi := List.mem_range.mp hi
+      have := ext i hi; omega
+    · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp h
+      have hi := List.mem_range.mp (List.mem_filter.mp hi).1
+      have := spr i hi; omega
+  · rw [eqs]
+    refine List.pairwise_append.mpr ⟨lowp.imp fun h => .inl h, List.pairwise_append.mpr ⟨?_, ?_, ?_⟩, ?_⟩
+    · refine List.pairwise_map.mpr (List.pairwise_map.mpr (hr.imp_of_mem fun {i j} hi hj hij => .inl ?_))
+      have := ext i (List.mem_range.mp hi)
+      have := ext j (List.mem_range.mp hj)
+      omega
+    · refine List.pairwise_map.mpr ((hr.filter _).imp_of_mem fun {i j} hi hj hij => .inl ?_)
+      have := spr i (List.mem_range.mp (List.mem_filter.mp hi).1)
+      have := spr j (List.mem_range.mp (List.mem_filter.mp hj).1)
+      omega
+    · intro a ha b hb
+      obtain ⟨o, ho, rfl⟩ := List.mem_map.mp ha
+      obtain ⟨i, hi, rfl⟩ := List.mem_map.mp ho
+      obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hb
+      have := ext i (List.mem_range.mp hi)
+      have := spr j (List.mem_range.mp (List.mem_filter.mp hj).1)
+      have := List.mem_range.mp hi
+      exact .inl (by omega)
+    · intro a ha b hb
+      have := low a ha
+      refine .inl ?_
+      rcases List.mem_append.mp hb with hb | hb
+      · obtain ⟨o, ho, rfl⟩ := List.mem_map.mp hb
+        obtain ⟨i, hi, rfl⟩ := List.mem_map.mp ho
+        have := ext i (List.mem_range.mp hi); omega
+      · obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hb
+        have := spr j (List.mem_range.mp (List.mem_filter.mp hj).1); omega
+  · intro o ho _
+    cases o with
+    | flat rid =>
+      cases rid with
+      | rodata => show BitVec.ofNat 64 (2 ^ 39) ≠ 0; decide
+      | stack => show BitVec.ofNat 64 (2 ^ 40) ≠ 0; decide
+      | heap => show BitVec.ofNat 64 (2 ^ 41) ≠ 0; decide
+      | input => show BitVec.ofNat 64 (2 ^ 42) ≠ 0; decide
+    | table => show BitVec.ofNat 64 (2 ^ 43) ≠ 0; decide
+    | ext i =>
+      intro e
+      have := (ext i (mem_owners.mp ho)).1
+      rw [e] at this
+      have h0 : (0 : BitVec 64).toNat = 0 := rfl
+      omega
+  · intro i hi _ e
+    have := (spr i hi).1
+    rw [show ((txPlacement cfg.maxCallDepth m.extRegions.size).spareSpan m i).base = 0 from e] at this
+    have h0 : (0 : BitVec 64).toNat = 0 := rfl
+    omega
 
 #trjitt_verify_axioms tx_mapped
 #trjitt_verify_axioms tx_room
 #trjitt_verify_axioms txEntry_call
+#trjitt_verify_axioms txPlacement_wf
 
 end Trjitt.Backend.X64EntryLive

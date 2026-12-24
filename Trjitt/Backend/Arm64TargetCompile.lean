@@ -124,13 +124,19 @@ structure AdequateImage (art : CompiledArtifact) (ver : Version) (cfg : AgaveCon
     {m : ArmHostedState}, EntryState ir vm → Entered host vm m → (sim s host hsys).entryRel { vm := vm } m
   loads : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys)
     {st : PackedIrState} {m : ArmHostedState}, (sim s host hsys).entryRel st m → codeLoaded s m art
-  observes : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys)
-    {code : ExitCode} {vm : VmState} {m : ArmHostedState}, (sim s host hsys).haltRel code vm m →
+  /-- What the C caller finds: the results in the context, and after `ok` the guest's memory. -/
+  holds : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys)
+    {code : ExitCode} {vm : VmState} {m : ArmHostedState}, (sim s host hsys).haltRel code vm m → ObservedAs sys host.env (s.fb + 192#64) s.ra code vm m.1
+
+/-- The results as the context's fields give them. -/
+theorem AdequateImage.observes {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} {ir : PackedIrProg} (A : AdequateImage art ver cfg ir)
+    (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys)
+    {code : ExitCode} {vm : VmState} {m : ArmHostedState} (h : (A.sim s host hsys).haltRel code vm m) :
     atCleanReturn s m ∧ (code ≠ .syscallAbort → readExitCode s m = code.toUInt32) ∧ (code = .syscallAbort → readExitCode s m ≠ 0) ∧ readRemCu s m = vm.cu ∧
-    readHaltPc s m = vm.pc.toUInt64 ∧ (code = .ok → readRetR0 s m = vm.getReg 0)
+    readHaltPc s m = vm.pc.toUInt64 ∧ (code = .ok → readRetR0 s m = vm.getReg 0) := observed_reads host.ctx (A.holds s host hsys h).1
 
 def ofFor {ir : PackedIrProg} {plan : MachPlan} (A : AdequateFor ir plan) : AdequateImage (compileArm64 ir plan) ir.version ir.cfg ir :=
-  ⟨fun s => A.sim s, fun s => A.units s, fun s => A.accepts s, fun s => A.loads s, fun s => A.observes s⟩
+  ⟨fun s => A.sim s, fun s => A.units s, fun s => A.accepts s, fun s => A.loads s, fun s => A.holds s⟩
 
 /-- **The image of the program `ir` was made from is an image of `ir`.** -/
 def ofSource {ir b : PackedIrProg} (R : Source ir b) {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} (A : AdequateImage art ver cfg b) :
@@ -141,10 +147,9 @@ def ofSource {ir b : PackedIrProg} (R : Source ir b) {art : CompiledArtifact} {v
     have he : EntryState b vm := he.transport R.entry.symm
     ⟨vm, 0, he, A.accepts s host hsys he e, fun K => by rw [Nat.zero_add]⟩
   loads := fun s _ host hsys _ _ ⟨_, _, _, h, _⟩ => A.loads s host hsys h
-  observes := fun s _ host hsys _ _ _ ⟨_, h, o⟩ => by
-    obtain ⟨a1, a2, a3, a4, a5, a6⟩ := A.observes s host hsys h
-    obtain ⟨-, o1, o2, -, -, o3⟩ := o
-    exact ⟨a1, a2, a3, a4.trans o2.symm, by rw [o1]; exact a5, fun e => (a6 e).trans (o3 e).symm⟩
+  holds := fun s _ host hsys _ _ _ ⟨_, h, o⟩ => by
+    obtain ⟨-, o1, o2, -, o4, o3⟩ := o
+    exact (A.holds s host hsys h).congr o1 o2 o4 o3
 
 /-- **What the compiler makes of a program is adequate**, if it compares no two keys at once and its branches reach, or if it comes from its text. -/
 def targetAdequate (order : Array UInt32) {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan)

@@ -10,8 +10,6 @@ import Trjitt.Ir.TargetIrWfPasses
 `checked_run`: any covered program runs as the guest does, on a host that exists
 (`registerHost`), from a C call that exists (`callAbi_call`), for every register-only syscall handler.
 
-* `lifted_run`: the same for a verified program compiled without the optimizer, with everything else proved.
-* `quick_run`, `full_checked_run`: the same through the optimizer pipelines. The run is that of the program as verified.
 * `small_run`: the program of `X64DriverInstance`, `mov64 r0, 7; add64 r0, r1; ja +1; exit; exit`. Nothing is
   assumed.
 * `witness_run`: a function call, a store and a load in the callee's frame, a syscall and `exit`:
@@ -23,7 +21,7 @@ import Trjitt.Ir.TargetIrWfPasses
   Its two hypotheses say that the image is small. The emitter keys its shared stubs and cold words by a hash
   map, whose index is a machine word of unknown width, so the kernel cannot compute the size.
 
-Every meter is allowed. Low ones run through the cold stepper.
+Every meter is allowed. Low ones run through the cold stepper. `X64TxRunUniversal` has the statements about every verified program.
 -/
 
 namespace Trjitt.Backend.X64ProgramWitness
@@ -88,14 +86,6 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
         | (rw [h10, f5, hsz]; omega)
         | (rw [hsz]; decide)⟩) rfl hA hrun
 
-/-- The plan of a program with fixed frames, entered at an instruction, is covered. -/
-theorem planned {ir : PackedIrProg} (wf : TargetIrWf ir) {plan : MachPlan} (hp : plan = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir))
-    (hv : ir.version.manualStackFrameBump = false) (entered : (ir.getSlot ir.entryPc == .empty) = false) (fits : DriverFits ir plan) :
-    X64ProgramSim.Covered ir plan true ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i := by
-  subst hp
-  have := X64PlannedCover.covered_of_planned wf (buildBlockBoundsCfg_callFlagsWf ir) (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt).laid entered fits
-  rwa [show X64Safe.fastOf ir = true by show (!ir.version.manualStackFrameBump) = true; rw [hv]; rfl] at this
-
 /-- A lifted program keeps its frame accesses in the frame, unless its version moves the frame pointer by hand. -/
 theorem lifted_frameSafe {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {prog : VerifiedProgram}
     (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (wf : TargetIrWf (liftVerifiedProgramWithRaw prog text))
@@ -111,129 +101,6 @@ theorem lifted_frameSafe {ver : Version} {text : ByteArray} {entry : Nat} {cfg :
       rw [e1, h1, e2, h3]
       rw [e1, h1] at hd
       exact hraw q insn (by rw [← h3, ← e2]; exact hq) hd }
-
-/-- **A verified program without the optimizer**, entered at an instruction, whose image is small, runs as the guest does. -/
-theorem lifted_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
-    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
-    (hv : ver.manualStackFrameBump = false) {plan : MachPlan}
-    (hp : plan = buildMachPlan (liftVerifiedProgramWithRaw prog text) (FastFrontend.buildBlockBoundsCfg (liftVerifiedProgramWithRaw prog text)))
-    (entered : ((liftVerifiedProgramWithRaw prog text).getSlot (liftVerifiedProgramWithRaw prog text).entryPc == .empty) = false)
-    (hcode : 3 * (compileX64 (liftVerifiedProgramWithRaw prog text) plan).code.size < 2 ^ 31)
-    (hids : (compileX64CodeBuf (liftVerifiedProgramWithRaw prog text) plan).2.size < 2 ^ 32)
-    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
-    (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
-    (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
-    Runs arch (liftVerifiedProgramWithRaw prog text) plan hsys vm code vmF pos := by
-  have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
-  have canon : CanonicalPlanWf packedSemantics (liftVerifiedProgramWithRaw prog text) plan := by
-    rw [hp]; exact buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt
-  obtain ⟨h1, h2, -⟩ := verifyProgramWithConfig_raw_operandOk verified
-  have F : StackFacts (liftVerifiedProgramWithRaw prog text) := by
-    have e1 : (liftVerifiedProgramWithRaw prog text).cfg = .forVersion ver := h2
-    have e2 : (liftVerifiedProgramWithRaw prog text).version = ver := h1
-    exact stackFacts_forVersion e1 e2
-  exact checked_run (planned wf hp (by obtain ⟨h1, -⟩ := verifyProgramWithConfig_raw_operandOk verified; exact (congrArg _ h1).trans hv) entered (.of_code hcode hids)) (by omega) F arch hsys hwf
-    fuel S pos hrun
-
-/-- What the C caller sees depends on the exit code, the meter, the halt pc and, on success, `r0`. -/
-theorem runs_congr {arch : X64Arch} {ir : PackedIrProg} {plan : MachPlan} {sys : SyscallHandler} {hsys : RegisterSyscalls sys}
-    {vm vmF vmF' : VmState} {code : ExitCode} {pos : Nat} (h : Runs arch ir plan hsys vm code vmF pos) (hpc : vmF'.pc = vmF.pc)
-    (hcu : vmF'.cu = vmF.cu) (hr : code = .ok → vmF'.getReg 0 = vmF.getReg 0) : Runs arch ir plan hsys vm code vmF' pos := by
-  rcases h with ⟨k, m', h1, h2, h3⟩ | ⟨h1, h2⟩
-  · exact .inl ⟨k, m', h1, h2, h3.clean, h3.exit, h3.abort, by rw [hcu]; exact h3.cu, by rw [hpc]; exact h3.haltPc, fun e => by rw [hr e]; exact h3.r0 e⟩
-  · exact .inr ⟨h1, by rw [hcu]; exact h2⟩
-
-/-- What a covered optimized program brings to a run, for a pass that keeps the target contract, the program's header and its frame
-    accesses. -/
-theorem pass_covered (opt : VerifiedPackedPass packedSemantics.runFuel) {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
-    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog)
-    (hv : ver.manualStackFrameBump = false)
-    (wf : TargetIrWf (opt.run (liftVerifiedProgramWithRaw prog text)))
-    (safe : Trjitt.Ir.FrameSafe (opt.run (liftVerifiedProgramWithRaw prog text)))
-    (hver : (opt.run (liftVerifiedProgramWithRaw prog text)).version = (liftVerifiedProgramWithRaw prog text).version)
-    (hcfg : (opt.run (liftVerifiedProgramWithRaw prog text)).cfg = (liftVerifiedProgramWithRaw prog text).cfg) {plan : MachPlan}
-    (hp : plan = buildMachPlan (opt.run (liftVerifiedProgramWithRaw prog text))
-      (FastFrontend.buildBlockBoundsCfg (opt.run (liftVerifiedProgramWithRaw prog text))))
-    (entered : ((opt.run (liftVerifiedProgramWithRaw prog text)).getSlot (opt.run (liftVerifiedProgramWithRaw prog text)).entryPc == .empty) = false)
-    (hcode : 3 * (compileX64 (opt.run (liftVerifiedProgramWithRaw prog text)) plan).code.size < 2 ^ 31)
-    (hids : (compileX64CodeBuf (opt.run (liftVerifiedProgramWithRaw prog text)) plan).2.size < 2 ^ 32) :
-    (X64ProgramSim.Covered (opt.run (liftVerifiedProgramWithRaw prog text)) plan true ∧
-      ∀ i, i < plan.blocks.size → ColdOk (opt.run (liftVerifiedProgramWithRaw prog text)) plan i) ∧
-    StackFacts (opt.run (liftVerifiedProgramWithRaw prog text)) := by
-  have canon : CanonicalPlanWf packedSemantics (opt.run (liftVerifiedProgramWithRaw prog text)) plan := by
-    rw [hp]; exact buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt
-  obtain ⟨h1, h2, -⟩ := verifyProgramWithConfig_raw_operandOk verified
-  have e1 : (opt.run (liftVerifiedProgramWithRaw prog text)).cfg = .forVersion ver := hcfg.trans h2
-  have e2 : (opt.run (liftVerifiedProgramWithRaw prog text)).version = ver := hver.trans h1
-  refine ⟨planned wf hp (by rw [e2]; exact hv) entered (.of_code hcode hids), stackFacts_forVersion e1 e2⟩
-
-/-- **A verified program through an optimizer pass.** If its image is small, a C call of
-    the image returns what the run of the program as verified returns. The pass has to keep the target contract, the program's
-    header and its frame accesses. -/
-theorem pass_run (opt : VerifiedPackedPass packedSemantics.runFuel) {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
-    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
-    (hv : ver.manualStackFrameBump = false)
-    (wf : TargetIrWf (opt.run (liftVerifiedProgramWithRaw prog text)))
-    (safe : Trjitt.Ir.FrameSafe (opt.run (liftVerifiedProgramWithRaw prog text)))
-    (hver : (opt.run (liftVerifiedProgramWithRaw prog text)).version = (liftVerifiedProgramWithRaw prog text).version)
-    (hcfg : (opt.run (liftVerifiedProgramWithRaw prog text)).cfg = (liftVerifiedProgramWithRaw prog text).cfg) {plan : MachPlan}
-    (hp : plan = buildMachPlan (opt.run (liftVerifiedProgramWithRaw prog text))
-      (FastFrontend.buildBlockBoundsCfg (opt.run (liftVerifiedProgramWithRaw prog text))))
-    (entered : ((opt.run (liftVerifiedProgramWithRaw prog text)).getSlot (opt.run (liftVerifiedProgramWithRaw prog text)).entryPc == .empty) = false)
-    (hcode : 3 * (compileX64 (opt.run (liftVerifiedProgramWithRaw prog text)) plan).code.size < 2 ^ 31)
-    (hids : (compileX64CodeBuf (opt.run (liftVerifiedProgramWithRaw prog text)) plan).2.size < 2 ^ 32)
-    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
-    (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
-    (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
-    Runs arch (opt.run (liftVerifiedProgramWithRaw prog text)) plan hsys vm code vmF pos := by
-  obtain ⟨hC, F⟩ := pass_covered opt verified hv wf safe hver hcfg hp entered hcode hids
-  obtain ⟨he, hm, hr⟩ := S
-  have S' : Begins (opt.run (liftVerifiedProgramWithRaw prog text)) vm :=
-    ⟨⟨he.regsWf, he.pc.trans (opt.entryPc_eq _).symm, he.frames⟩, by rw [hver, hcfg]; exact hm, by rw [hcfg]; exact hr⟩
-  have hs := opt.sound (liftVerifiedProgramWithRaw prog text) sys hwf.pcWf fuel vm he
-  rw [hrun] at hs
-  revert hs
-  cases ho : packedSemantics.runFuel (opt.run (liftVerifiedProgramWithRaw prog text)) sys fuel vm with
-  | cont => intro hs; exact hs.elim
-  | halt code' vmF' =>
-    intro hs
-    obtain ⟨rfl, q1, q2, q3, q4, q5⟩ := hs
-    exact runs_congr (checked_run hC (by omega) F arch hsys hwf fuel S' pos ho) q1.symm q2.symm fun e => (q5 e).symm
-
-/-- **The Quick pipeline.** -/
-theorem quick_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
-    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
-    (hv : ver.manualStackFrameBump = false) {ir : PackedIrProg} (hir : ir = FusedPipeline.optimizePackedQuick.run (liftVerifiedProgramWithRaw prog text))
-    {plan : MachPlan} (hp : plan = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)) (entered : (ir.getSlot ir.entryPc == .empty) = false)
-    (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
-    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
-    (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
-    (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
-    Runs arch ir plan hsys vm code vmF pos := by
-  subst hir
-  have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
-  have hh := SameHeader.of_hdr (FusedPipeline.optimizePackedQuick_hdr (liftVerifiedProgramWithRaw prog text))
-  exact pass_run _ verified hsz hv (optimizePackedQuick_targetIrWf _ wf0 (fresh_lifted prog text)) (optimizedQuick_frameSafe verified hv) hh.1 hh.2.1 hp entered hcode hids
-    arch hsys hwf fuel S pos hrun
-
-/-- **The full pipeline**, for the programs whose blocks are all covered. -/
-theorem full_checked_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgram}
-    (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
-    (hv : ver.manualStackFrameBump = false) {ir : PackedIrProg}
-    (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text))
-    {plan : MachPlan} (hp : plan = buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)) (entered : (ir.getSlot ir.entryPc == .empty) = false)
-    (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)
-    (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
-    (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : Begins (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
-    (hrun : packedSemantics.runFuel (liftVerifiedProgramWithRaw prog text) sys fuel vm = .halt code vmF) :
-    Runs arch ir plan hsys vm code vmF pos := by
-  have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
-  have h1 := optimizePackedFusedFull_targetIrWf _ wf0 (fresh_lifted prog text)
-  have h2 := optimizedFull_frameSafe verified hv
-  obtain ⟨h3, h4, -⟩ := optimizePackedFusedFull_header (liftVerifiedProgramWithRaw prog text)
-  generalize FusedPipeline.optimizePackedFusedFull = opt at *
-  subst hir
-  exact pass_run opt verified hsz hv h1 h2 h3 h4 hp entered hcode hids arch hsys hwf fuel S pos hrun
 
 /-! ## A small program, nothing assumed -/
 
@@ -343,10 +210,6 @@ theorem charged_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids 
   witness_run hcode hids arch charge_register charge_wf fuel S pos hrun
 
 #trjitt_verify_axioms checked_run
-#trjitt_verify_axioms lifted_run
-#trjitt_verify_axioms pass_covered
-#trjitt_verify_axioms quick_run
-#trjitt_verify_axioms full_checked_run
 #trjitt_verify_axioms Small.small_run
 #trjitt_verify_axioms charged_run
 #trjitt_verify_axioms covered

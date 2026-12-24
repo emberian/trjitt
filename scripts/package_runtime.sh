@@ -57,6 +57,7 @@ cp -L "$SRC_LIB" "$MAIN_LIB"
 chmod 0755 "$MAIN_LIB"
 
 python3 - "$OS_NAME" "$ARCH_NAME" "$SRC_LIB" "$OUT_DIR" <<'PY'
+import ctypes
 import hashlib
 import json
 import os
@@ -320,10 +321,15 @@ for p in sorted(out_dir.rglob("*")):
             }
         )
 
+# What a host compares before it trusts its own copy of the structures: asked of the library, not written here.
+library = ctypes.CDLL(str(src_lib))
+for name in ("lean_svm_jit_abi_version", "trjitt_host_ctx_size"):
+    getattr(library, name).restype = ctypes.c_uint64
+
 manifest = {
     "bundle_format": 1,
-    "abi_version": "0x000100000000000f",
-    "ctx_size_bytes": 280,
+    "abi_version": f"0x{library.lean_svm_jit_abi_version():016x}",
+    "ctx_size_bytes": library.trjitt_host_ctx_size(),
     "target_triple": triple,
     "libc_baseline": libc_baseline,
     "exported_symbol_count": exported_symbols,

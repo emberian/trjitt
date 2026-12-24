@@ -32,15 +32,16 @@ assert lib.lean_svm_jit_compile_program(elf, len(elf), c.byref(handle)) == 0
 try:
     assert lib.lean_svm_jit_program_code_len(handle) > 0
     assert lib.lean_svm_jit_program_code_len(None) == 0
-    assert lib.trjitt_host_ctx_size() == 0x118
+    ctx_size = lib.trjitt_host_ctx_size()
+    assert ctx_size == 0x918
     output = word()
     extra = (word * 4)(4 * base + 4096, 8, c.addressof(output), 0)
     for writable in (1, 0):
-        ctx = (word * (0x118 // 8))()
+        ctx = (word * (ctx_size // 8))()
         ctx[1:5] = [base + 16, 0, 3, extra[0]]
         ctx[10:12] = [2 * base + 4096, 100]
         ctx[0xa8 // 8] = 123
-        ctx[0x108 // 8:] = [c.addressof(extra), 1]
+        ctx[0x108 // 8:0x118 // 8] = [c.addressof(extra), 1]
         extra[3] = writable
         output.value = 0
         status = lib.trjitt_host_exec_program(handle, ctx)

@@ -16,7 +16,7 @@
 //! - `TRJITT_PROFILE_DIR=DIR`: lay the code of a program out by the block profile DIR has of it.
 //!   `TRJITT_PROFILE_RUNS=n` makes these profiles: the first `n` runs of each program are
 //!   interpreted and recorded. Profiles never change a result.
-//! - `TRJITT_STATS=1`: count invocations in [`runtime_stats`]. Off by default, because the shared
+//! - `TRJITT_STATS=1`: count invocations in [`runtime_stats`]. Off by default, because the
 //!   counters cost a locked instruction per VM call; compile, fallback and size figures are always kept.
 //!
 //! Zero-panic guarantee: missing, unreadable, or ABI-incompatible `libleansvm_jit` libraries never
@@ -167,13 +167,46 @@ pub struct JitRuntimeStats {
 static TRJITT_COMPILES: AtomicU64 = AtomicU64::new(0);
 static AGAVE_COMPILES: AtomicU64 = AtomicU64::new(0);
 static COMPILE_ERRORS: AtomicU64 = AtomicU64::new(0);
-static TRJITT_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
-static AGAVE_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
-static INTERP_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static TRJITT_INVOCATIONS: Striped = Striped::new();
+static AGAVE_INVOCATIONS: Striped = Striped::new();
+static INTERP_FALLBACKS: Striped = Striped::new();
 static STOCK_JIT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
 static AGAVE_ACTIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static REGION_MEM_PROGRAMS: AtomicU64 = AtomicU64::new(0);
+
+/// A counter for what happens on every run: each thread adds to a cache line of its own (up to
+/// `STRIPES` threads), and whoever reads it adds them up.
+struct Striped([Stripe; STRIPES]);
+
+const STRIPES: usize = 64;
+
+/// Two lines wide, because x86-64 prefetches lines in pairs.
+#[repr(align(128))]
+struct Stripe(AtomicU64);
+
+impl Striped {
+    const fn new() -> Self {
+        Self([const { Stripe(AtomicU64::new(0)) }; STRIPES])
+    }
+
+    #[inline]
+    fn add_one(&self) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        thread_local! {
+            static MINE: usize = NEXT.fetch_add(1, Ordering::Relaxed) as usize % STRIPES;
+        }
+        self.0[MINE.with(|mine| *mine)].0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn sum(&self) -> u64 {
+        self.0.iter().map(|s| s.0.load(Ordering::Relaxed)).fold(0, u64::wrapping_add)
+    }
+
+    fn clear(&self) {
+        self.0.iter().for_each(|s| s.0.store(0, Ordering::Relaxed));
+    }
+}
 
 fn env_flag(name: &str, default: bool) -> bool {
     match std::env::var(name) {
@@ -210,13 +243,13 @@ pub(crate) fn record_agave_drop(code_bytes: usize) {
 #[allow(dead_code)]
 pub(crate) fn record_agave_invoke() {
     if counts_invocations() {
-        AGAVE_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+        AGAVE_INVOCATIONS.add_one();
     }
 }
 
 #[allow(dead_code)]
 pub(crate) fn record_interp_fallback() {
-    INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    INTERP_FALLBACKS.add_one();
 }
 
 #[allow(dead_code)]
@@ -228,10 +261,10 @@ pub fn reset_runtime_stats() {
     TRJITT_COMPILES.store(0, Ordering::Relaxed);
     AGAVE_COMPILES.store(0, Ordering::Relaxed);
     COMPILE_ERRORS.store(0, Ordering::Relaxed);
-    TRJITT_INVOCATIONS.store(0, Ordering::Relaxed);
-    AGAVE_INVOCATIONS.store(0, Ordering::Relaxed);
+    TRJITT_INVOCATIONS.clear();
+    AGAVE_INVOCATIONS.clear();
     REGION_MEM_PROGRAMS.store(0, Ordering::Relaxed);
-    INTERP_FALLBACKS.store(0, Ordering::Relaxed);
+    INTERP_FALLBACKS.clear();
     STOCK_JIT_FALLBACKS.store(0, Ordering::Relaxed);
     TOTAL_COMPILE_NS.store(0, Ordering::Relaxed);
 }
@@ -296,10 +329,10 @@ pub fn runtime_stats() -> JitRuntimeStats {
         agave_compiles: AGAVE_COMPILES.load(Ordering::Relaxed),
         compile_errors: COMPILE_ERRORS.load(Ordering::Relaxed),
         counts_invocations: counts_invocations(),
-        trjitt_invocations: TRJITT_INVOCATIONS.load(Ordering::Relaxed),
-        agave_invocations: AGAVE_INVOCATIONS.load(Ordering::Relaxed),
+        trjitt_invocations: TRJITT_INVOCATIONS.sum(),
+        agave_invocations: AGAVE_INVOCATIONS.sum(),
         region_mem_programs: REGION_MEM_PROGRAMS.load(Ordering::Relaxed),
-        interp_fallbacks: INTERP_FALLBACKS.load(Ordering::Relaxed),
+        interp_fallbacks: INTERP_FALLBACKS.sum(),
         stock_jit_fallbacks: STOCK_JIT_FALLBACKS.load(Ordering::Relaxed),
         promotions,
         total_compile_ns: TOTAL_COMPILE_NS.load(Ordering::Relaxed),
@@ -535,24 +568,31 @@ struct TrjittNativeCtx {
     fault_kind: u32,
     ext_regions_ptr: *const TrjittExtRegion,
     ext_regions_count: u64,
-    region_guess: [u32; REGION_GUESS_COUNT],
+    /// Never cleared: native code checks a guess before it uses it.
+    region_guess: std::mem::MaybeUninit<[u32; REGION_GUESS_COUNT]>,
 }
 
 /// `region_guess` of `include/trjitt_host.h`: which table entry to try first for a guest page.
-/// Native code checks a guess before it uses it.
 const REGION_GUESS_SHIFT: u32 = 13;
 const REGION_GUESS_COUNT: usize = 512;
+/// Pages of each entry that are filled in; native code finds the others when it first gets there.
+const REGION_GUESS_SEED: u64 = 2;
 
 /// As `trjitt_host_guess_regions`: where entries share a page, the one that starts there first is kept.
-fn guess_regions(guess: &mut [u32; REGION_GUESS_COUNT], table: &[TrjittExtRegion]) {
+fn guess_regions(
+    guess: &mut std::mem::MaybeUninit<[u32; REGION_GUESS_COUNT]>,
+    table: &[TrjittExtRegion],
+) {
+    let guess = guess.as_mut_ptr().cast::<u32>();
     for (i, r) in table.iter().enumerate().rev() {
         if r.len == 0 {
             continue;
         }
         let first = r.vm_addr >> REGION_GUESS_SHIFT;
         let last = (r.vm_addr + r.len - 1) >> REGION_GUESS_SHIFT;
-        for page in first..=last.min(first + REGION_GUESS_COUNT as u64 - 1) {
-            guess[page as usize % REGION_GUESS_COUNT] = i as u32;
+        for page in first..=last.min(first + REGION_GUESS_SEED - 1) {
+            // SAFETY: the index is below the length of the array.
+            unsafe { guess.add(page as usize % REGION_GUESS_COUNT).write(i as u32) };
         }
     }
 }
@@ -1778,7 +1818,7 @@ impl TrjittJitProgram {
                 fault_kind: FAULT_NONE,
                 ext_regions_ptr: std::ptr::null(),
                 ext_regions_count: 0,
-                region_guess: [0; REGION_GUESS_COUNT],
+                region_guess: std::mem::MaybeUninit::uninit(),
             },
             state: std::ptr::null_mut(),
             host_callback: std::ptr::null(),
@@ -1808,7 +1848,7 @@ impl TrjittJitProgram {
                 std::mem::size_of_val(ctx) as u64,
             )
         {
-            INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            INTERP_FALLBACKS.add_one();
             let registers = state.vm.registers;
             state
                 .vm
@@ -1849,7 +1889,7 @@ impl TrjittJitProgram {
             )
         };
         if !described {
-            INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            INTERP_FALLBACKS.add_one();
             let registers = state.vm.registers;
             state
                 .vm
@@ -1899,13 +1939,13 @@ impl TrjittJitProgram {
         let ctx = &invocation.native;
         let TrampolineState { vm, pending, .. } = state;
         if rc == -10 || rc == HOST_NOT_READY {
-            INTERP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            INTERP_FALLBACKS.add_one();
             let registers = vm.registers;
             vm.run_trjitt_interpreter_fallback(executable, registers, call_frames);
             return;
         }
         if counts_invocations() {
-            TRJITT_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+            TRJITT_INVOCATIONS.add_one();
         }
 
         vm.touched_memory.call_frames = false;

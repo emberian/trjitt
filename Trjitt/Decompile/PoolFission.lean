@@ -412,6 +412,69 @@ theorem post_at_sequential_state (t : τ) (before : List τ) (out : Out)
 
 end Exec
 
+/-! ## Failures that Phase 1 decides
+
+A transaction that fails over something of its own fails whatever the shared value is. Then its digest is answered before Phase 2, and
+all that Phase 2 has to ask is whether the digests are still valid: it does not reduce the digest, and does not run the transaction. -/
+
+section Decided
+variable {τ O A B D Out Δ : Type} (S : Sem τ O) (L : Acc A) (C : Acc B) (alg : DeltaAlg B Δ)
+  (F : Fission τ O A D Out Δ) (wfB : BankState → Bool) (okB : B → Δ → Bool) (bank0 : BankState)
+
+/-- `dec d` is an answer that Phase 1 has for the digest `d`. It is right for every shared value that is valid (`v`). -/
+def Decides (v : A → Bool) (dec : D → Option Out) : Prop :=
+  ∀ d out, dec d = some out → ∀ s, v s = true → F.reduce s d = .abort out
+
+/-- Phase 2 where Phase 1 has decided: a decided transaction leaves the hot buffer alone, as long as the buffer is valid. -/
+def phase2Decided (v : A → Bool) (dec : D → Option Out) : BankState → List (τ × D) → BankState × List (Slot O Out)
+  | g, [] => (g, [])
+  | g, td :: rest =>
+    match dec td.2, wfB g && v (L.get g) with
+    | some out, true => ((phase2Decided v dec g rest).1, .abort out :: (phase2Decided v dec g rest).2)
+    | _, _ =>
+      ((phase2Decided v dec (reduceStep S L C alg F wfB okB bank0 g td.1 td.2).1 rest).1,
+        (reduceStep S L C alg F wfB okB bank0 g td.1 td.2).2 :: (phase2Decided v dec (reduceStep S L C alg F wfB okB bank0 g td.1 td.2).1 rest).2)
+
+/-- **Skipping what Phase 1 has decided changes nothing.** -/
+theorem phase2Decided_eq {v : A → Bool} {dec : D → Option Out} (h : Decides F v dec) : ∀ (tds : List (τ × D)) (g : BankState),
+    phase2Decided S L C alg F wfB okB bank0 v dec g tds = phase2 S L C alg F wfB okB bank0 g tds := by
+  intro tds
+  induction tds with
+  | nil => intro g; rfl
+  | cons td rest ih =>
+    intro g
+    unfold phase2Decided phase2
+    split
+    · rename_i out hd hg
+      rw [Bool.and_eq_true] at hg
+      have e : reduceStep S L C alg F wfB okB bank0 g td.1 td.2 = (g, .abort out) := by
+        unfold reduceStep
+        simp only [hg.1, ↓reduceIte, h td.2 out hd _ hg.2]
+      rw [ih, e]
+    · rw [ih]
+
+/-- The split executor with a Phase 2 that skips. -/
+def fissionBatchExecDecided (v : A → Bool) (dec : D → Option Out) (txs : List τ) : BankState × List O :=
+  (fun k =>
+      if hot L C k then (phase2Decided S L C alg F wfB okB bank0 v dec bank0 (phase1 F bank0 txs)).1 k
+      else privAt S txs (phase3 F bank0 txs (phase2Decided S L C alg F wfB okB bank0 v dec bank0 (phase1 F bank0 txs)).2) bank0 k,
+    (phase3 F bank0 txs (phase2Decided S L C alg F wfB okB bank0 v dec bank0 (phase1 F bank0 txs)).2).map (·.2))
+
+theorem fissionBatchExecDecided_eq {v : A → Bool} {dec : D → Option Out} (h : Decides F v dec) (txs : List τ) :
+    fissionBatchExecDecided S L C alg F wfB okB bank0 v dec txs = fissionBatchExec S L C alg F wfB okB bank0 txs := by
+  unfold fissionBatchExecDecided fissionBatchExec
+  rw [phase2Decided_eq S L C alg F wfB okB bank0 h]
+
+/-- **A decided failure is the failure at its turn.** Whatever the transactions before `t` did to the shared accounts: if the digest is decided and
+the buffer valid, then executing `t` gives the outcome that Phase 1 has, and leaves the hot accounts as they were. -/
+theorem decided_abort {W : BankState → Prop} {v : A → Bool} {dec : D → Option Out} (h : Decides F v dec) {t : τ} (ht : TxFissionSpec S L C alg F W bank0 t) {out : Out}
+    (hd : dec (F.pre t bank0) = some out) {c : BankState} (hpriv : ∀ k, hot L C k = false → S.reads t k = true → c k = bank0 k) (hW : W c) (hv : v (L.get c) = true) :
+    (S.step c t).2 = (F.post t bank0 out).outcome ∧ ∀ k, hot L C k = true → (S.step c t).1 k = c k :=
+  have := ht.abort c out hpriv hW (h _ _ hd _ hv)
+  ⟨this.1, this.2.2⟩
+
+end Decided
+
 /-! ## The register loop -/
 
 /-- Phase 2 on the shared value alone: reduce digests in order until the first fallback.
@@ -718,6 +781,8 @@ theorem phase2_stretch_wrapping_sum {τ O A D Out : Type} (S : Sem τ O) (L : Ac
 #trjitt_verify_axioms reduceStep_sim
 #trjitt_verify_axioms fission_sim
 #trjitt_verify_axioms split_fission_batch_sound
+#trjitt_verify_axioms fissionBatchExecDecided_eq
+#trjitt_verify_axioms decided_abort
 #trjitt_verify_axioms pre_at_sequential_state
 #trjitt_verify_axioms post_at_sequential_state
 #trjitt_verify_axioms phase2_register_stretch

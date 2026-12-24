@@ -38,7 +38,7 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.LegacyRegistry.resolveLegacyCalls_size
 #trjitt_verify_axioms Trjitt.ExecSemHost.prepareSemProgCAbi_ok_iff
 #trjitt_verify_axioms Trjitt.ExecSemHost.runFuel_chunk_continue
-#trjitt_verify_axioms Trjitt.Lcnf.ParallelMoves.execMoves_spec
+#trjitt_verify_axioms Trjitt.Lcnf.ParallelMoves.schedule_spec
 #trjitt_verify_axioms Trjitt.Ir.IrOpView.decodeSlot_encodeSlot
 #trjitt_verify_axioms Trjitt.Ir.runPackedIrFuel_lift_eq_sbpf
 #trjitt_verify_axioms Trjitt.Ir.verifyProgram_liftWithRaw_eq_sbpf

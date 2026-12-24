@@ -82,7 +82,7 @@ def sliceW (w : Bool) (ir : PackedIrProg) (sl : MachSlice) : Bool :=
   let a := sl.startPc.toNat
   let z := sl.endPc.toNat
   if gs.isEmpty then walkAll ir (fun _ => slotB ir.cfg.stackFrameSize) z (z - a + 1) a
-  else walkAll ir (heldB ir.cfg.stackFrameSize gs z) z (z - a + 1) a && (gs.all (fun g => decide (g.baseReg.toNat < 11) && decide (0 < g.span.toNat)) &&
+  else walkAll ir (heldB ir gs z) z (z - a + 1) a && (gs.all (fun g => decide (g.baseReg.toNat < 11) && decide (0 < g.span.toNat)) &&
     ((match gs with | [g, h] => winRegOf g.winSlot != winRegOf h.winSlot | _ => true) && (coldTakes ir a z 0 && (linearDeoptEnd ir a z == z && wholeAllW w ir z (z - a) a))))
 
 def blockW (w : Bool) (ir : PackedIrProg) (plan : MachPlan) (edges : Array WindowEdges.Entry) (i : Nat) : Bool :=

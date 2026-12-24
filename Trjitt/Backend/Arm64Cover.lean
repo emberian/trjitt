@@ -35,9 +35,27 @@ def winB (g : WindowGuardPlan) : IrOpView → Bool
     ws == g.winSlot && base == g.baseReg && decide (g.minOff.toInt + (d.toNat : Int) = off.toInt) && decide (d.toNat + w.bytes.toNat ≤ g.span.toNat) && g.writable
   | _ => false
 
-/-- What stands behind the window checks `gs` of a slice: operations that neither trap nor transfer control nor move a region. -/
+/-- A load through the lookup helper. -/
+def loadSlot : IrOpView → Bool
+  | .ldx .. => true
+  | _ => false
+
+/-- What stands behind the window checks `gs` of a slice: operations that neither transfer control nor move a region. Loads and divisions may trap. -/
 def heldSlot (F : Nat) (gs : List WindowGuardPlan) (op : IrOpView) : Bool :=
-  aluSlot op || macroSlot op || frameSlot F op || gs.any fun g => winB g op
+  aluSlot op || macroSlot op || frameSlot F op || (gs.any fun g => winB g op) || divSlot op || loadSlot op
+
+/-- Slot `q` is a paired access inside one of the windows `gs`. The slot behind it holds the second half, which names the base register and the offset. -/
+def pairHeld (ir : PackedIrProg) (gs : List WindowGuardPlan) (q : Nat) : Bool :=
+  match ir.getSlot q with
+  | .macroOp .winLoadPair64 2 2 2 ws _ _ _ a _ => match ir.getSlot (q + 1) with
+    | .fastWinLoad _ .b8 _ base off _ => decide (a.toNat < 2 ^ 16) && gs.any fun g =>
+        g.winSlot == ws && (g.baseReg == base && (decide (g.minOff.toInt + (a.toNat : Int) + 8 = off.toInt) && decide (a.toNat + 16 ≤ g.span.toNat)))
+    | _ => false
+  | .macroOp .winStorePair64 2 2 2 ws _ _ _ a _ => match ir.getSlot (q + 1) with
+    | .fastWinStoreReg _ .b8 base _ off _ => decide (a.toNat < 2 ^ 16) && gs.any fun g => g.writable &&
+        (g.winSlot == ws && (g.baseReg == base && (decide (g.minOff.toInt + (a.toNat : Int) + 8 = off.toInt) && decide (a.toNat + 16 ≤ g.span.toNat))))
+    | _ => false
+  | _ => false
 
 end Trjitt.Backend.Arm64ProgramSim
 
@@ -73,8 +91,8 @@ def edgeSlice (plan : MachPlan) (edges : Array WindowEdges.Entry) (i k : Nat) : 
   if k == 0 then { plan.blocks[i]!.slices[k]! with kind := edges[i]!.kind } else plan.blocks[i]!.slices[k]!
 
 /-- A slot behind the checks `gs` of a slice that ends at `z`. -/
-def heldB (F : Nat) (gs : List WindowGuardPlan) (z q : Nat) (op : IrOpView) : Bool :=
-  heldSlot F gs op && (decide (z ≤ q + op.slotStride) || gs.all fun g => op.defRegMask &&& IrOpView.regBit g.baseReg == 0)
+def heldB (ir : PackedIrProg) (gs : List WindowGuardPlan) (z q : Nat) (op : IrOpView) : Bool :=
+  (heldSlot ir.cfg.stackFrameSize gs op || pairHeld ir gs q) && (decide (z ≤ q + op.slotStride) || gs.all fun g => op.defRegMask &&& IrOpView.regBit g.baseReg == 0)
 
 /-- A slice holds slots the simulation has. One with checks holds what may stand behind them, and the cold stepper can replay all of it. -/
 def sliceB (ir : PackedIrProg) (sl : MachSlice) : Bool :=
@@ -82,7 +100,7 @@ def sliceB (ir : PackedIrProg) (sl : MachSlice) : Bool :=
   let a := sl.startPc.toNat
   let z := sl.endPc.toNat
   if gs.isEmpty then walkAll ir (fun _ => slotB ir.cfg.stackFrameSize) z (z - a + 1) a
-  else walkAll ir (heldB ir.cfg.stackFrameSize gs z) z (z - a + 1) a && (gs.all (fun g => decide (g.baseReg.toNat < 11) && decide (0 < g.span.toNat)) &&
+  else walkAll ir (heldB ir gs z) z (z - a + 1) a && (gs.all (fun g => decide (g.baseReg.toNat < 11) && decide (0 < g.span.toNat)) &&
     ((match gs with | [g, h] => winRegOf g.winSlot != winRegOf h.winSlot | _ => true) && (coldTakes ir a z 0 && (linearDeoptEnd ir a z == z && wholeAll ir z (z - a) a))))
 
 /-- Each slice of block `i` passes. -/

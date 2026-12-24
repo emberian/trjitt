@@ -48,7 +48,7 @@ theorem slotB_sound {F : Nat} {op : IrOpView} (h : slotB F op = true) : SlotOk F
 
 /-! ## Blocks -/
 
-theorem heldB_sound {F : Nat} {gs : List WindowGuardPlan} {z q : Nat} {op : IrOpView} (h : heldB F gs z q op = true) : HeldOk F gs q z op := by
+theorem heldB_sound {ir : PackedIrProg} {gs : List WindowGuardPlan} {z q : Nat} {op : IrOpView} (h : heldB ir gs z q op = true) : HeldOk ir gs q z op := by
   simp only [heldB, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, List.all_eq_true, beq_iff_eq] at h
   exact ⟨h.1, fun hlt g hg => h.2.resolve_left (by omega) g hg⟩
 

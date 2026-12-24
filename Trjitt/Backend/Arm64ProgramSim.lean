@@ -1,5 +1,6 @@
 import Trjitt.Backend.Arm64Overrun
 import Trjitt.Backend.Arm64SharedEdge
+import Trjitt.Backend.Arm64PairMacro
 import Trjitt.Backend.X64ProgramSim
 import Trjitt.Backend.X64ReturnSites
 import Trjitt.Backend.X64FrameSafe
@@ -300,7 +301,7 @@ theorem Covered.meta (C : Covered ir plan) {i k q : Nat} (hi : i < plan.blocks.s
   have F := C.slices i hi k hk
   by_cases h : checks ir plan i k = []
   · exact (F.plain h q hs hlt).meta
-  · exact (heldSlot_meta (F.held h q hs hlt).slot).1
+  · exact (F.held h q hs hlt).meta
 
 /-- **At a place control goes to**: a block starts there, or it is the end of the program. -/
 theorem arrive (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) {st : PackedIrState} {m : ArmState × HostSide} (reach : st.vm.pc < ir.numSlots → Reach.Runs ir sys st)
@@ -507,11 +508,13 @@ theorem access_direct {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (ha 
   · have h := h2 hg
     unfold heldSlot at h
     simp only [Bool.or_eq_true, List.any_eq_true] at h
-    rcases h with ((h | h) | h) | h
+    rcases h with ((((h | h) | h) | h) | h) | h
     · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [aluSlot])
     · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [Arm64OpSimMacro.macroSlot])
     · exact .inl h
     · exact .inr h
+    · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [divSlot])
+    · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [loadSlot])
 
 /-- Only plain accesses share a word. -/
 theorem pair_access {fixed : Bool} {pc stop : Nat} {p : Pair64} (h : selectPair64 ir fixed pc stop (ir.getSlot pc) = some p) :
@@ -549,11 +552,11 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     obtain ⟨a1, a2, hs1, st1⟩ := pair_access two
     have str1 : Strides ir (startAt ir plan i si) (u.pc + 1) := str.trans (by have := Strides.step (ir := ir) (a := u.pc) (.refl _); rwa [st1] at this)
     have hne : ∀ {gs : List WindowGuardPlan} {w : WindowGuardPlan}, w ∈ gs → gs ≠ [] := fun h e => by rw [e] at h; cases h
-    obtain ⟨M1, M2, M3, M4, s1, s2, t', R⟩ := F.pair (K := u.pc + 2 < stopAt ir plan i si ∨ shares ir plan isl.islandId i si = true) X two G.valid (G.framePos X) (access_direct a1 (fun h => fit.plain h _ str F.inS) (fun h => (fit.held h _ str F.inS).slot))
-      (access_direct a2 (fun h => fit.plain h _ str1 hs1) (fun h => (fit.held h _ str1 hs1).slot))
+    obtain ⟨M1, M2, M3, M4, s1, s2, t', R⟩ := F.pair (K := u.pc + 2 < stopAt ir plan i si ∨ shares ir plan isl.islandId i si = true) X two G.valid (G.framePos X) (access_direct a1 (fun h => fit.plain h _ str F.inS) (fun h => (fit.held h _ str F.inS).alone a1))
+      (access_direct a2 (fun h => fit.plain h _ str1 hs1) (fun h => (fit.held h _ str1 hs1).alone a2))
       (fun g hg => (fit.held (hne hg) _ str F.inS).base (by rw [st1]; exact hs1) g hg)
       (fun h g hg => h.elim (fun h => (fit.held (hne hg) _ str1 hs1).base (by
-        have hm := (heldSlot_meta (fit.held (hne hg) _ str1 hs1).slot).1
+        have hm := (fit.held (hne hg) _ str1 hs1).meta
         have : (ir.getSlot (u.pc + 1)).slotStride = 1 := by revert a2; cases ir.getSlot (u.pc + 1) <;> first | exact fun h => absurd h Bool.false_ne_true | exact fun _ => rfl
         omega) g hg) (fun h => kept h _ str1.le hs1 g hg))
     have hbd := X.cov.bounds F.blk.lt
@@ -615,12 +618,25 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   have hns : ∀ h, ir.getSlot u.pc ≠ .callSyscall h := fun h e => hsc ⟨h, e⟩
   have G' : ∀ {c : Nat} {st' : PackedIrState}, ExtMemLayoutEq st.vm.mem st'.vm.mem → Took ir sys c st st' → Guest ir sys st' m.2 :=
     fun lay took => G.step hcu (A.num X) A.live.cold (by rw [A.pc]; exact hns) lay took
+  by_cases hpr : checks ir plan i si ≠ [] ∧ pairHeld ir (checks ir plan i si) u.pc = true
+  · obtain ⟨st', t', k, took, run, lay, pc, cu, live, keep⟩ := A.pair X G.cacheless F.held hpr.2
+    obtain ⟨-, p2, p3, p4, -⟩ := pairHeld_meta hpr.2
+    obtain ⟨-, -, e3, -⟩ := after_buf (isl := isl) F.inS two
+    rw [hm.1, p3] at e3
+    have I := F.blk.next X.cov.fits F.inS two hm
+    have hle : (after ir plan isl i si u).pc ≤ stopAt ir plan i si := by
+      rw [e3, ← p2]; exact strides_next (str.tail S.run (Nat.le_of_lt F.inS)) F.inS
+    have hfund := A.fund
+    rw [p2, ← e3] at live hfund
+    obtain ⟨k', m', r2, rel⟩ := after_moves (g := m.2) X hO hcold I hle (G' lay took) (pc.trans e3.symm) (by omega) live (fun hlt => keep
+      (hlt.elim (fun hlt => (fit.held hpr.1 _ str F.inS).base (by rw [p2, ← e3]; exact hlt)) (fun h => kept h _ str.le F.inS)))
+    exact .inl ⟨_, _, _, m', took, (stepN_oracle H m.2 run).trans r2, rel⟩
   have R : StepRes ir plan H base sp ra fb st m.2 m.1 (left ir plan i (u.pc + (ir.getSlot u.pc).slotStride) + (ir.getSlot u.pc).maxCu) (u.pc + (ir.getSlot u.pc).slotSpan) (word (after ir plan isl i si u)) := by
     by_cases hc : checks ir plan i si = []
     · exact A.step X m.2 (fit.plain hc _ str F.inS) hns (fun r h => by
         have h' : ir.getSlot st.vm.pc = .callReg r := by rw [A.pc]; exact h
         exact ⟨(X.cov.callx (A.num X) h').1, Reach.runs_callReg X.sysWf.pcWf G.reach (A.num X) h' _⟩) (G.framePos X)
-    · exact A.held X m.2 G.valid F.held (fit.held hc _ str F.inS).slot (G.framePos X)
+    · exact A.held X m.2 G.valid F.held ((fit.held hc _ str F.inS).slot.resolve_right fun h => hpr ⟨hc, h⟩) (G.framePos X)
   cases R with
   | on hc took run lay pc cu live win =>
     rename_i c k st' t'
@@ -637,7 +653,7 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       by_cases hc : checks ir plan i si = []
       · rw [hc]; exact fun _ h => absurd h List.not_mem_nil
       · have Hk := fit.held hc _ str F.inS
-        exact win _ Hk.slot F.held (hlt.elim (fun hlt => Hk.base (by rw [hm.2.1, ← e3]; exact hlt)) (fun h => kept h _ str.le F.inS)))
+        exact win _ (Hk.slot.resolve_right fun h => hpr ⟨hc, h⟩) F.held (hlt.elim (fun hlt => Hk.base (by rw [hm.2.1, ← e3]; exact hlt)) (fun h => kept h _ str.le F.inS)))
     exact .inl ⟨_, _, _, m', took, run.trans r2, rel⟩
   | jump hc took run lay ends lands inside live =>
     rw [A.pc] at hc ends lands

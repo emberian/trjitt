@@ -64,15 +64,15 @@ theorem SlotOk.meta {F : Nat} {op : IrOpView} (h : SlotOk F op) : opSlotStride o
     | (obtain ⟨a, b, c, d⟩ := bumpOf_meta h; rw [a, b, c, d]; exact ⟨rfl, rfl, Nat.le_refl 1⟩)
 
 /-- The slot at `q` of a slice with checks `gs` that ends at `stop`. All but the last leave the windows' base registers alone. -/
-structure HeldOk (F : Nat) (gs : List WindowGuardPlan) (q stop : Nat) (op : IrOpView) : Prop where
-  slot : heldSlot F gs op = true
+structure HeldOk (ir : PackedIrProg) (gs : List WindowGuardPlan) (q stop : Nat) (op : IrOpView) : Prop where
+  slot : heldSlot ir.cfg.stackFrameSize gs op = true ∨ pairHeld ir gs q = true
   base : q + op.slotStride < stop → ∀ g ∈ gs, op.defRegMask &&& IrOpView.regBit g.baseReg = 0
 
 theorem heldSlot_meta {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (h : heldSlot F gs op = true) :
     (opSlotStride op = op.slotSpan ∧ op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu) ∧ op.isBlockTerminator = false := by
   unfold heldSlot at h
   simp only [Bool.or_eq_true] at h
-  rcases h with ((h | h) | h) | h
+  rcases h with ((((h | h) | h) | h) | h) | h
   · exact ⟨SlotOk.meta (F := F) (.inl h), by cases op <;> simp only [aluSlot, Bool.false_eq_true] at h <;> rfl⟩
   · refine ⟨macroSlot_meta h, ?_⟩
     cases op <;> simp only [macroSlot, Bool.false_eq_true] at h
@@ -81,28 +81,61 @@ theorem heldSlot_meta {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (h :
   · exact ⟨SlotOk.meta (F := F) (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl h))))))))), by cases op <;> simp only [frameSlot, Bool.false_eq_true] at h <;> rfl⟩
   · obtain ⟨g, -, h⟩ := List.any_eq_true.mp h
     cases op <;> simp only [winB, Bool.false_eq_true] at h <;> exact ⟨⟨rfl, rfl, Nat.le_refl 1⟩, rfl⟩
+  · exact ⟨SlotOk.meta (F := F) (.inr (.inl h)), by cases op <;> simp only [divSlot, Bool.false_eq_true] at h <;> rfl⟩
+  · cases op <;> simp only [loadSlot, Bool.false_eq_true] at h
+    exact ⟨⟨rfl, rfl, Nat.le_refl 1⟩, rfl⟩
 
-theorem slow_not_held {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (h : memSlot op = true) : ¬ heldSlot F gs op = true := by
-  cases op <;> simp only [memSlot, Bool.false_eq_true] at h <;> simp [heldSlot, aluSlot, macroSlot, frameSlot, winB]
+/-- A paired access: two units, two slots, and no end of a block. -/
+theorem pairHeld_meta {ir : PackedIrProg} {gs : List WindowGuardPlan} {q : Nat} (h : pairHeld ir gs q = true) :
+    opSlotStride (ir.getSlot q) = 2 ∧ (ir.getSlot q).slotStride = 2 ∧ (ir.getSlot q).slotSpan = 2 ∧ (ir.getSlot q).maxCu = 2 ∧ (ir.getSlot q).isBlockTerminator = false := by
+  unfold pairHeld at h
+  split at h
+  · rename_i e; rw [e]; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+  · rename_i e; rw [e]; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+  · cases h
+
+theorem HeldOk.meta {ir : PackedIrProg} {gs : List WindowGuardPlan} {q stop : Nat} (h : HeldOk ir gs q stop (ir.getSlot q)) :
+    opSlotStride (ir.getSlot q) = (ir.getSlot q).slotSpan ∧ (ir.getSlot q).slotStride = (ir.getSlot q).slotSpan ∧ 1 ≤ (ir.getSlot q).maxCu := by
+  rcases h.slot with h | h
+  · exact (heldSlot_meta h).1
+  · obtain ⟨a, b, c, d, -⟩ := pairHeld_meta h
+    exact ⟨a.trans c.symm, b.trans c.symm, by omega⟩
+
+/-- A slot that is no macro is held alone. -/
+theorem HeldOk.alone {ir : PackedIrProg} {gs : List WindowGuardPlan} {q stop : Nat} (h : HeldOk ir gs q stop (ir.getSlot q))
+    (ha : (match ir.getSlot q with | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastWinLoad .. | .fastWinStoreReg .. => true | _ => false) = true) : heldSlot ir.cfg.stackFrameSize gs (ir.getSlot q) = true :=
+  h.slot.resolve_right fun hp => by
+    unfold pairHeld at hp
+    split at hp
+    · rename_i e; rw [e] at ha; cases ha
+    · rename_i e; rw [e] at ha; cases ha
+    · cases hp
+
+theorem store_not_held {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (h : memSlot op = true) (hl : loadSlot op = false) : ¬ heldSlot F gs op = true := by
+  cases op <;> simp only [memSlot, Bool.false_eq_true] at h <;>
+    (try (simp only [loadSlot, reduceCtorEq] at hl; done)) <;> simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot]
 
 theorem wide_not_held {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (h : wideSlot op = true) : ¬ heldSlot F gs op = true := by
   cases op <;> simp only [wideSlot, Bool.false_eq_true] at h
   rename_i kind _ _ _ _ _ _ _ _ _
-  cases kind <;> simp only [Bool.false_eq_true] at h <;> simp [heldSlot, aluSlot, macroSlot, frameSlot, winB]
+  cases kind <;> simp only [Bool.false_eq_true] at h <;> simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot]
 
 theorem bump_not_held {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} {d : Int32} (h : bumpOf op = some d) : ¬ heldSlot F gs op = true := by
   cases op <;> simp only [bumpOf, reduceCtorEq] at h
   · split at h
     · rename_i e
-      simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, e]
+      rw [Bool.and_eq_true, beq_iff_eq] at e
+      obtain ⟨rfl, e⟩ := e
+      rename_i a _
+      cases a <;> first | (cases e; done) | simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot, Arm64OpSimAlu.trapFree, e]
     · cases h
-  · simp [heldSlot, aluSlot, macroSlot, frameSlot, winB]
+  · simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot]
 
 /-- **What a slice of block `i` holds**: any covered slots if it has no checks, and else what may stand behind them, in a form the cold stepper can replay. -/
 structure SliceFit (ir : PackedIrProg) (plan : MachPlan) (i k : Nat) : Prop where
   plain  : checks ir plan i k = [] → ∀ q, Strides ir (startAt ir plan i k) q → q < stopAt ir plan i k → SlotOk ir.cfg.stackFrameSize (ir.getSlot q)
   held   : checks ir plan i k ≠ [] → ∀ q, Strides ir (startAt ir plan i k) q → q < stopAt ir plan i k →
-             HeldOk ir.cfg.stackFrameSize (checks ir plan i k) q (stopAt ir plan i k) (ir.getSlot q)
+             HeldOk ir (checks ir plan i k) q (stopAt ir plan i k) (ir.getSlot q)
   wf     : ∀ g ∈ checks ir plan i k, g.baseReg.toNat < 11 ∧ 0 < g.span.toNat
   apart  : ∀ g h, checks ir plan i k = [g, h] → winRegOf g.winSlot ≠ winRegOf h.winSlot
   replay : checks ir plan i k ≠ [] → ((ColdOp.ColdPool.init 0).appendRun ir (startAt ir plan i k) (stopAt ir plan i k) 0).2 = true ∧
@@ -446,7 +479,7 @@ theorem held_spares {F : Nat} {gs : List WindowGuardPlan} {c : Nat} {st st' : Pa
   simp only [Bool.or_eq_true] at hs
   have key : ∀ {d : Reg} {v : UInt64} (vm : VmState), d.toNat < 10 → IrOpView.regBit d &&& IrOpView.regBit r = 0 → (vm.setReg d v).getReg r = vm.getReg r := fun vm hd h =>
     vmState_getReg_setReg_ne vm _ _ _ (Ne.symm (X64BlockRun.regBit_ne (by omega) h))
-  rcases hs with ((hs | hs) | hs) | hs
+  rcases hs with ((((hs | hs) | hs) | hs) | hs) | hs
   · exact computed_spares (.inl hs) hw h hr
   · exact computed_spares (.inr hs) hw h hr
   · cases op <;> simp only [frameSlot, Bool.false_eq_true] at hs <;> simp only [IrOpView.defRegMask] at hr <;> rcases h with h | ⟨_, _, h⟩ <;> simp only [stepOpView] at h <;>
@@ -459,6 +492,20 @@ theorem held_spares {F : Nat} {gs : List WindowGuardPlan} {c : Nat} {st st' : Pa
       (repeat' split at h) <;> first
         | (cases h; done)
         | (cases h; rfl)
+        | (cases h; exact key _ (by simp only [IrOpView.operandOk, Bool.and_eq_true, wregOk, decide_eq_true_eq] at hw; omega) hr)
+  · have dst : ∀ {d : Reg} {a : AluOp} {c : Bool}, (!Arm64OpSimAlu.trapFree a) = true → (wregOk d || (d == 10 && a == .add && c)) = true → d.toNat < 10 := fun {d a c} h1 h2 => by
+      simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, wregOk, decide_eq_true_eq] at h2
+      rcases h2 with h2 | ⟨⟨-, e⟩, -⟩
+      · exact h2
+      · cases a <;> first | (cases e; done) | (cases h1; done)
+    cases op <;> simp only [divSlot, Bool.false_eq_true] at hs <;> simp only [IrOpView.defRegMask] at hr <;> rcases h with h | ⟨_, _, h⟩ <;> simp only [stepOpView] at h <;>
+      (repeat' split at h) <;> first
+        | (cases h; done)
+        | (cases h; exact key _ (by simp only [IrOpView.operandOk, Bool.and_eq_true, wregOk, decide_eq_true_eq] at hw; omega) hr)
+        | (cases h; exact key _ (dst hs hw) hr)
+  · cases op <;> simp only [loadSlot, Bool.false_eq_true] at hs <;> simp only [IrOpView.defRegMask] at hr <;> rcases h with h | ⟨_, _, h⟩ <;> simp only [stepOpView] at h <;>
+      (repeat' split at h) <;> first
+        | (cases h; done)
         | (cases h; exact key _ (by simp only [IrOpView.operandOk, Bool.and_eq_true, wregOk, decide_eq_true_eq] at hw; omega) hr)
 
 /-- Where a slot leaves the guest and the host. -/
@@ -842,6 +889,18 @@ theorem memSlot_meta {op : IrOpView} (h : memSlot op = true) (cu : Nat) : op.max
 theorem At.operand (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t si u st s n) :
     (ir.getSlot st.vm.pc).operandOk ir.version ir.numSlots st.vm.pc = true := X.cov.wf.operands _ (A.num X)
 
+/-- A load through the helper keeps every window whose base it does not write. -/
+theorem _root_.Trjitt.Backend.Arm64SlowMem.Held.loaded {gs : List WindowGuardPlan} {st' : PackedIrState} {t' : ArmState} {dst : Reg} (hd : dst.toNat < 10) (h : Held ir.version env gs st s) (hwf : EnvWf env)
+    (hq : SlowLoaded (gprOf dst) st s st' t') (hx : r (.GPR xCtx) s = env.ctx)
+    (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧ (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len)
+    (hb : ∀ g ∈ gs, st'.vm.getReg g.baseReg = st.vm.getReg g.baseReg) : Held ir.version env gs st' t' := by
+  intro g hg
+  obtain ⟨L, h1, h2⟩ := h g hg
+  obtain ⟨hk, hm, -, -⟩ := hq
+  refine ⟨L, by rw [hm]; exact mapped_below48 h1 hwf room (hx ▸ hk.mem), h2.keep ?_ (hb g hg) (by rw [hm]; exact extMemLayoutEq_refl _)⟩
+  obtain ⟨-, n1, n2, n4⟩ := winRegOf_facts g.winSlot
+  exact hk.gpr _ n1 n2 (by rcases winRegOf_cases g.winSlot with e | e <;> rw [e] <;> decide) fun e => n4 ⟨dst.toNat, by omega⟩ (Option.some.inj e).symm
+
 /-- **A load through the lookup helper.** -/
 theorem At.ldx (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t si u st s n) (g : HostSide) {w : MemWidth} {dst src : Reg} {off : Int16}
     (hop : ir.getSlot u.pc = .ldx w dst src off) :
@@ -869,7 +928,7 @@ theorem At.ldx (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
     rw [hc.1] at hf1
     have h8' : AtWord base (image ir plan) (word (after ir plan isl i si u)) t' := by rw [H'.next, hop, ← A.pc]; exact h8
     refine .on (c := 1) (by rw [A.pc]; exact Nat.le_of_eq hc.1.symm) (.inl ⟨h1, rfl⟩) (stepN_oracle H g h6) (lay_of_eq h9.2.1) (by rw [h2, A.pc, hc.2.1]) (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
-      fun gs hs _ _ => absurd hs (by rw [A.pc, hop]; exact slow_not_held rfl)
+      fun gs hs hW hb => hW.loaded hok.1 X.wf h9 A.live.ctx ⟨by omega, by omega⟩ fun g hg => A.spares X hs (.inl ⟨h1, rfl⟩) (hb g hg)
     rw [A.pc, hc.1]
     exact A.live.loaded hok.1 h9 h7 h8' h4 h5
   · have hl := A.live
@@ -878,7 +937,7 @@ theorem At.ldx (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
     exact A.halted X hs (stepN_oracle H g hk) (A.stub1 X hf hc.2.2) (hl.loadStop rfl rfl hpc kept) A.pc (by decide)
 
 /-- **A store through the lookup helper**, whose callback may privatize an account. -/
-theorem At.stored (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t si u st s n) (g : HostSide) (hop : memSlot (ir.getSlot u.pc) = true) {arena : NativeArena} {o : Nat → Bool}
+theorem At.stored (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t si u st s n) (g : HostSide) (hop : memSlot (ir.getSlot u.pc) = true) (hst : loadSlot (ir.getSlot u.pc) = false) {arena : NativeArena} {o : Nat → Bool}
     (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s) (F : FramesOk ir plan o st.vm.frames) {L : HostLayout}
     (hL : ∀ rid, L.flatPtr rid = arena.regionPtr rid) {w : MemWidth} {addr : UInt64} {q : Nat}
     (hq : q = word u + measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) u.pc (ir.getSlot u.pc))
@@ -895,7 +954,7 @@ theorem At.stored (X : Setting ir plan H base fb) (A : At ir plan env base sp ra
     rw [hc.1] at hf1
     have h8' : AtWord base (image ir plan) (word (after ir plan isl i si u)) t' := by rw [H'.next, ← hq]; exact h8
     refine .on (c := 1) (by rw [A.pc]; exact Nat.le_of_eq hc.1.symm) (.inl ⟨h1, rfl⟩) h6 h9.layout (by rw [h2, A.pc, hc.2.1]) (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
-      fun gs hs _ _ => absurd hs (by rw [A.pc]; exact slow_not_held hop)
+      fun gs hs _ _ => absurd hs (by rw [A.pc]; exact store_not_held hop hst)
     rw [A.pc, hc.1]
     exact hlive.stored I F X.room hL h9 h7 h8' h4 h5
   · exact A.halted X hs hk (A.stub1 X hl hc.2.2) (hlive.storeStop X.room rfl rfl hpc kept hM.ready) A.pc (by decide)
@@ -925,7 +984,7 @@ theorem At.mem (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
     have h := stx_slot_linked (n := n) (emv := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) X.cov.reloc H g P
       (by rw [A.pc]; exact ho) hok.1 hok.2 X.cov.wf.noGaps (A.funded (by omega)) (A.num X) A.live.cold rel A.blk.wf H'.size ext A.live.at'
     rw [← ho]
-    exact A.stored X g (by rw [ho]; rfl) I F hL (by rw [ho, A.pc]) (by rw [ho]; rfl) h
+    exact A.stored X g (by rw [ho]; rfl) (by rw [ho]; rfl) I F hL (by rw [ho, A.pc]) (by rw [ho]; rfl) h
   case stImm w dst off imm =>
     obtain ⟨L, hL, P⟩ := store I
     rw [A.pc, ho] at hok
@@ -934,7 +993,7 @@ theorem At.mem (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
     have h := stImm_slot_linked (n := n) (emv := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) X.cov.reloc H g P
       (by rw [A.pc]; exact ho) hok X.cov.wf.noGaps (A.funded (by omega)) (A.num X) A.live.cold rel A.blk.wf H'.size ext A.live.at'
     rw [← ho]
-    exact A.stored X g (by rw [ho]; rfl) I F hL (by rw [ho, A.pc]) (by rw [ho]; rfl) h
+    exact A.stored X g (by rw [ho]; rfl) (by rw [ho]; rfl) I F hL (by rw [ho, A.pc]) (by rw [ho]; rfl) h
 
 /-! ### Unchecked frame accesses -/
 
@@ -1070,12 +1129,16 @@ theorem At.held (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
   have h := hop
   unfold heldSlot at h
   simp only [Bool.or_eq_true] at h
-  rcases h with ((h | h) | h) | h
+  rcases h with ((((h | h) | h) | h) | h) | h
   · exact A.alu X g h
   · exact A.macro X g h
   · exact A.frame X g h (P ⟨u.pc, by rw [← A.pc]; exact A.num X, h⟩)
   · obtain ⟨w, hw, h⟩ := List.any_eq_true.mp h
     exact A.window X g V W hw h
+  · exact A.div X g h
+  · generalize ho : ir.getSlot u.pc = op at h
+    cases op <;> simp only [loadSlot, Bool.false_eq_true] at h
+    rw [← ho]; exact A.ldx X g ho
 
 /-! ### The end of a block -/
 

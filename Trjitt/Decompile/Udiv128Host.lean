@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
-import Trjitt.Decompile.Udiv128Cert
+import Trjitt.Decompile.Udiv128Vm
 
 /-!
 # The certifier for a host
@@ -21,8 +21,9 @@ def intrinsicAt (p : VerifiedProgram) (f : Nat) : Option Spec :=
   | none => none
   | some s => if certifyAt (withGaps p true) f = some s then some s else none
 
-theorem intrinsicAt_sound {p : VerifiedProgram} {f : Nat} {s : Spec} (h : intrinsicAt p f = some s) (g : Bool) (sys : SyscallHandler) :
-    Certified (withGaps p g) sys f s := by
+/-- The certificate holds on every machine that runs the program, with and without gaps between stack frames. -/
+theorem intrinsicAt_in {p : VerifiedProgram} {f : Nat} {s : Spec} (h : intrinsicAt p f = some s) (g : Bool) (W : World (withGaps p g)) :
+    CertIn W f s := by
   unfold intrinsicAt at h
   split at h
   · cases h
@@ -30,9 +31,12 @@ theorem intrinsicAt_sound {p : VerifiedProgram} {f : Nat} {s : Spec} (h : intrin
     split at h
     · rename_i hs; cases h
       cases g
-      · exact certifyAt_sound sys ht
-      · exact certifyAt_sound sys hs
+      · exact certifyAt_sound W ht
+      · exact certifyAt_sound W hs
     · cases h
+
+theorem intrinsicAt_sound {p : VerifiedProgram} {f : Nat} {s : Spec} (h : intrinsicAt p f = some s) (g : Bool) (sys : SyscallHandler) :
+    Certified (withGaps p g) sys f s := .of (intrinsicAt_in h g (vm _ sys))
 
 /-- All of a program's, by the same measure. -/
 def intrinsics (p : VerifiedProgram) : Specs :=
@@ -44,21 +48,21 @@ theorem intrinsics_sound {p : VerifiedProgram} {f : Nat} {s : Spec} (h : (f, s) 
   unfold intrinsics at h
   obtain ⟨h1, h2⟩ := List.mem_filter.mp h
   cases g
-  · exact scan_sound _ sys f s h1
-  · exact scan_sound _ sys f s (List.contains_iff_mem.mp h2)
+  · exact .of (scan_sound _ f s h1)
+  · exact .of (scan_sound _ f s (List.contains_iff_mem.mp h2))
 
 /-! ## The precondition is what a call finds -/
 
-variable {p : VerifiedProgram} {st : VmState} {d len : Nat}
+variable {p : VerifiedProgram} {sys : SyscallHandler} {st : VmState} {d len : Nat} {sp ret : UInt64}
 
 /-- A stack without gaps: `d + 1` frames up to `r10 + d * bump` lie in it, and the output in it below them. -/
-theorem Pre.contiguous (hg : p.cfg.enableStackFrameGaps = false) (size : st.regs.size = 11) (ext : st.mem.extRegions = #[])
+theorem Pre.contiguous (hg : p.cfg.enableStackFrameGaps = false) 
     (hw : st.mem.stack.writable = true) (hv : st.mem.stack.vaddr.toNat + st.mem.stack.data.size < 2 ^ 64)
-    (lo : st.mem.stack.vaddr.toNat + 4096 ≤ (st.getReg 10).toNat)
-    (hi : (st.getReg 10).toNat + d * (bump p).toNat ≤ st.mem.stack.vaddr.toNat + st.mem.stack.data.size)
+    (lo : st.mem.stack.vaddr.toNat + 4096 ≤ sp.toNat)
+    (hi : sp.toNat + d * (bump p).toNat ≤ st.mem.stack.vaddr.toNat + st.mem.stack.data.size)
     (room : st.frames.size + d < p.cfg.maxCallDepth)
-    (out : len = 0 ∨ st.mem.stack.vaddr.toNat ≤ (st.getReg 1).toNat ∧ (st.getReg 1).toNat + len + 4096 ≤ (st.getReg 10).toNat) :
-    Pre p d len st := by
+    (out : len = 0 ∨ st.mem.stack.vaddr.toNat ≤ ret.toNat ∧ ret.toNat + len + 4096 ≤ sp.toNat) :
+    Pre (vm p sys) d len st sp ret st.mem := by
   have at' : ∀ a : UInt64, st.mem.stack.vaddr.toNat ≤ a.toNat → a.toNat + 8 ≤ st.mem.stack.vaddr.toNat + st.mem.stack.data.size →
       (stackAt p.cfg st.mem a 8).isSome := by
     intro a h1 h2
@@ -68,12 +72,12 @@ theorem Pre.contiguous (hg : p.cfg.enableStackFrameGaps = false) (size : st.regs
     dsimp only
     rw [UInt64.toNat_sub_of_le _ _ hge, show (8 : UInt64).toNat = 8 from rfl, ite_eq_left (by omega)]
     rfl
-  have hr := (st.getReg 1).toNat_lt
-  refine ⟨size, ext, by omega, by omega, fun i hi' => ⟨hw, fun o ho => ?_⟩, room, by omega, fun o ho => ?_, ?_⟩
+  have hr := ret.toNat_lt
+  refine ⟨by omega, by omega, fun i hi' o ho => ⟨hw, ?_⟩, room, by omega, fun o ho _ => ?_, ?_⟩
   · have hm : i * (bump p).toNat ≤ d * (bump p).toNat := Nat.mul_le_mul_right _ hi'
-    have e : (st.getReg 10 + UInt64.ofNat (i * (bump p).toNat) - 4096 + UInt64.ofNat o).toNat =
-        (st.getReg 10).toNat + i * (bump p).toNat - 4096 + o := by
-      have e1 : (st.getReg 10 + UInt64.ofNat (i * (bump p).toNat)).toNat = (st.getReg 10).toNat + i * (bump p).toNat := by
+    have e : (sp + UInt64.ofNat (i * (bump p).toNat) - 4096 + UInt64.ofNat o).toNat =
+        sp.toNat + i * (bump p).toNat - 4096 + o := by
+      have e1 : (sp + UInt64.ofNat (i * (bump p).toNat)).toNat = sp.toNat + i * (bump p).toNat := by
         rw [UInt64.toNat_add, UInt64.toNat_ofNat_of_lt' (show _ < 2 ^ 64 by omega)]; omega
       rw [UInt64.toNat_add, UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, e1]; show 4096 ≤ _; omega), e1,
         UInt64.toNat_ofNat_of_lt' (show o < 2 ^ 64 by omega), show (4096 : UInt64).toNat = 4096 from rfl]
@@ -81,7 +85,7 @@ theorem Pre.contiguous (hg : p.cfg.enableStackFrameGaps = false) (size : st.regs
     exact at' _ (by omega) (by omega)
   · rcases out with h | h
     · omega
-    · have e : (st.getReg 1 + UInt64.ofNat o).toNat = (st.getReg 1).toNat + o := by
+    · have e : (ret + UInt64.ofNat o).toNat = ret.toNat + o := by
         rw [UInt64.toNat_add, UInt64.toNat_ofNat_of_lt' (show o < 2 ^ 64 by omega)]; omega
       exact stack_writable hw (at' _ (by omega) (by omega))
   · rcases out with h | h
@@ -90,12 +94,12 @@ theorem Pre.contiguous (hg : p.cfg.enableStackFrameGaps = false) (size : st.regs
 
 /-- A stack with gaps: frame `k` of 4096 bytes starts at `8192 * k`; the callee's is frame `k`, and the output lies in
 frame `j` before it. -/
-theorem Pre.gapped (hg : p.cfg.enableStackFrameGaps = true) (hf : p.cfg.stackFrameSize = 4096) (hb : (bump p).toNat = 8192) (size : st.regs.size = 11)
-    (ext : st.mem.extRegions = #[]) (hw : st.mem.stack.writable = true) {k : Nat} (hv : st.mem.stack.vaddr.toNat + 8192 * (k + d + 1) < 2 ^ 64)
-    (top : (st.getReg 10).toNat = st.mem.stack.vaddr.toNat + 8192 * k + 4096) (fit : 4096 * (k + d + 1) ≤ st.mem.stack.data.size)
+theorem Pre.gapped (hg : p.cfg.enableStackFrameGaps = true) (hf : p.cfg.stackFrameSize = 4096) (hb : (bump p).toNat = 8192)
+    (hw : st.mem.stack.writable = true) {k : Nat} (hv : st.mem.stack.vaddr.toNat + 8192 * (k + d + 1) < 2 ^ 64)
+    (top : sp.toNat = st.mem.stack.vaddr.toNat + 8192 * k + 4096) (fit : 4096 * (k + d + 1) ≤ st.mem.stack.data.size)
     (room : st.frames.size + d < p.cfg.maxCallDepth)
-    (out : len = 0 ∨ ∃ j x, j < k ∧ x + len ≤ 4096 ∧ (st.getReg 1).toNat = st.mem.stack.vaddr.toNat + 8192 * j + x) :
-    Pre p d len st := by
+    (out : len = 0 ∨ ∃ j x, j < k ∧ x + len ≤ 4096 ∧ ret.toNat = st.mem.stack.vaddr.toNat + 8192 * j + x) :
+    Pre (vm p sys) d len st sp ret st.mem := by
   have at' : ∀ (a : UInt64) (j x : Nat), a.toNat = st.mem.stack.vaddr.toNat + 8192 * j + x → x + 8 ≤ 4096 → j ≤ k + d →
       (stackAt p.cfg st.mem a 8).isSome := by
     intro a j x h1 h2 h3
@@ -109,11 +113,11 @@ theorem Pre.gapped (hg : p.cfg.enableStackFrameGaps = true) (hf : p.cfg.stackFra
       show 2 * j % 2 = 0 by omega, show 2 * j / 2 = j by omega]
     rw [ite_eq_right (by simp; omega), ite_eq_left (by omega)]
     rfl
-  have hr := (st.getReg 1).toNat_lt
-  refine ⟨size, ext, by omega, by rw [hb]; omega, fun i hi => ⟨hw, fun o ho => ?_⟩, room, by rcases out with h | ⟨j, x, h1, h2, h3⟩ <;> omega, fun o ho => ?_, ?_⟩
+  have hr := ret.toNat_lt
+  refine ⟨by omega, by rw [hb]; omega, fun i hi o ho => ⟨hw, ?_⟩, room, by rcases out with h | ⟨j, x, h1, h2, h3⟩ <;> omega, fun o ho _ => ?_, ?_⟩
   · refine at' _ (k + i) o ?_ ho (by omega)
     rw [hb]
-    have e1 : (st.getReg 10 + UInt64.ofNat (i * 8192)).toNat = (st.getReg 10).toNat + i * 8192 := by
+    have e1 : (sp + UInt64.ofNat (i * 8192)).toNat = sp.toNat + i * 8192 := by
       rw [UInt64.toNat_add, UInt64.toNat_ofNat_of_lt' (show _ < 2 ^ 64 by omega)]; omega
     rw [UInt64.toNat_add, UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, e1]; show 4096 ≤ _; omega), e1,
       UInt64.toNat_ofNat_of_lt' (show o < 2 ^ 64 by omega), show (4096 : UInt64).toNat = 4096 from rfl]
@@ -169,9 +173,6 @@ def record (b : ByteArray) (x : Nat × Spec) : ByteArray :=
   [x.1.toUInt64, x.2.kind.code, if x.2.regs then 1 else 0, x.2.depth.toUInt64, x.2.bound.toUInt64].foldl pushWord b
 
 def intrinsicsWords (p : VerifiedProgram) : ByteArray := (intrinsics p).foldl record .empty
-def intrinsicWords (p : VerifiedProgram) (f : UInt64) : ByteArray := match intrinsicAt p f.toNat with
-  | some s => record .empty (f.toNat, s)
-  | none => .empty
 
 #trjitt_verify_axioms intrinsicAt_sound
 #trjitt_verify_axioms intrinsics_sound

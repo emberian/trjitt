@@ -161,7 +161,7 @@ target trjitt_sim_engine.o pkg : FilePath := do
 def poolFissionO (pkg : Package) (stem : String) : FetchM (Job FilePath) := do
   let oFile := pkg.buildDir / "c" / (stem ++ ".o")
   let mut depJob ← inputTextFile <| pkg.dir / "sim" / (stem ++ ".c")
-  for hdr in #[pkg.dir / "sim" / "pool_fission.h", pkg.dir / "sim" / "pool_fission_internal.h",
+  for hdr in #[pkg.dir / "sim" / "pool_fission.h", pkg.dir / "sim" / "pool_fission_internal.h", pkg.dir / "sim" / "pool_fission_asm.h",
                pkg.dir / "sim" / "pool_fission_clmm.h", pkg.dir / "sim" / "pool_fission_clmm_batch.h",
                pkg.dir / "include" / "lean_svm_jit.h",
                pkg.dir / "include" / "trjitt_sim_engine.h", pkg.dir / "include" / "trjitt_simd_batch.h",
@@ -176,6 +176,7 @@ def poolFissionO (pkg : Package) (stem : String) : FetchM (Job FilePath) := do
 target pool_fission.o pkg : FilePath := poolFissionO pkg "pool_fission"
 target pool_fission_slice.o pkg : FilePath := poolFissionO pkg "pool_fission_slice"
 target pool_fission_jit.o pkg : FilePath := poolFissionO pkg "pool_fission_jit"
+target pool_fission_exact.o pkg : FilePath := poolFissionO pkg "pool_fission_exact"
 target pool_fission_pda.o pkg : FilePath := poolFissionO pkg "pool_fission_pda"
 target pool_fission_cert.o pkg : FilePath := poolFissionO pkg "pool_fission_cert"
 target pool_fission_memo.o pkg : FilePath := poolFissionO pkg "pool_fission_memo"
@@ -201,7 +202,7 @@ target libleansvm_jit pkg : Dynlib := do
       pure #[← trjitt_sim_engine.o.fetch, ← pool_fission.o.fetch, ← pool_fission_slice.o.fetch,
              ← pool_fission_jit.o.fetch, ← pool_fission_pda.o.fetch, ← pool_fission_cert.o.fetch,
              ← pool_fission_clmm.o.fetch, ← pool_fission_clmm_batch.o.fetch, ← pool_fission_memo.o.fetch,
-             ← pool_fission_proved.o.fetch]
+             ← pool_fission_proved.o.fetch, ← pool_fission_exact.o.fetch]
     else
       pure #[]
   let allowlistFile :=

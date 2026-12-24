@@ -230,8 +230,10 @@ typedef struct TrjittFissionOptions {
     uint32_t         summarize_guards;  /* a call that branches on shared values this often becomes one operation [3] */
     uint64_t         native_division;   /* 1: Phase 2 divides natively where a program calls Rust's `u128_div_rem` (r1 = pointer to
                                            quotient low, high, remainder low, high; r2:r3 dividend; r4:r5 divisor). A function is taken for
-                                           that only with a proof: `trjitt_certify_intrinsic` is asked once for each. The compute units
-                                           still come from re-running it, in Phase 3 [0: every summarized call is re-run] */
+                                           that only with a proof: `trjitt_certify_intrinsic_cost` is asked once for each. The proof gives the
+                                           compute units as well, as a function of the operands, so nothing is re-run
+                                           [0: every summarized call is re-run]. A path store does this for the tapes it runs
+                                           with unproved memos; its proved code runs the callee's functions */
     TrjittSimOptions sim;               /* fee and compute-unit settings of every transaction; collection flags are ignored */
     TrjittFissionExecute execute;       /* how to execute in full [the simulation engine] */
     void            *execute_user;

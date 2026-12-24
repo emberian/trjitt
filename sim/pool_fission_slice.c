@@ -1499,7 +1499,7 @@ static void fx_cand_pop(FxSlicer *S, FxFrame *F, uint64_t *r) {
             const uint64_t d = c->out[j].va - c->reg[0];
             if (c->out[j].width == 8U && d < 32ULL && (d & 7ULL) == 0ULL) seen |= 1U << (d >> 3);
         }
-        if (seen == 15U && fx_divides(F->fi->image, c->entry_pc)) k->intrinsic = TRJITT_FX_UDIVMOD128;
+        if (seen == 15U && fx_divides(F->fi->image, c->entry_pc, &k->exact)) k->intrinsic = TRJITT_FX_UDIVMOD128;
     }
     uint32_t callf = fx_node(S, TRJITT_FX_CALLF, 0U, fx_c(0), fx_c(0), ki, r[0]);
     /* what the callee stored in its own frames is not this run's value under other arguments */

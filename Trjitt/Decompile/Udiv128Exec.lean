@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.Udiv128Term
 import Trjitt.Decompile.Summary
+import Trjitt.Decompile.FissionTape
 
 /-!
 # Symbolic execution of one callee
@@ -27,6 +28,145 @@ def T.room : T → Nat → Nat
 /-- Terms are trees, and code that squares a register sixty times must not cost 2⁶⁰ steps to refuse. -/
 def T.small (t : T) : Bool := t.room 2000 != 0
 
+/-! ## What a run costs
+
+Most branches of these functions only decide whether one more instruction runs, and then the ways join. So the count of
+instructions is a constant, a sum of small terms that each depend on a condition (`Bits`), and what is left of real forks (`Way`). -/
+
+/-- A sum of terms: `ka` and the sum `a` where the condition holds, `kb` and the sum `b` where not. -/
+inductive Bits where
+  | nil
+  | ite (c : T) (ka : Nat) (a : Bits) (kb : Nat) (b : Bits) (rest : Bits)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- What the loop's variables stand for on arrival: the dividend that is left, the quotient so far, the leading zeros. -/
+structure Roles where
+  u : T × T
+  q : T × T
+  lu : T
+  deriving DecidableEq, Repr, Inhabited
+
+/-- How a run goes on: it returns, it comes back to the loop's head, it forks, or it enters a loop. -/
+inductive Way where
+  | done
+  | back (r : Roles)
+  | fork (c : T) (ka : Nat) (wa : Bits) (a : Way) (kb : Nat) (wb : Bits) (b : Way)
+  | loop (r : Roles) (k : Nat) (w : Bits) (body : Way)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- `k` instructions, those of `w`, and those of `way`. -/
+structure Cost where
+  k : Nat := 0
+  w : Bits := .nil
+  way : Way := .done
+  deriving DecidableEq, Repr, Inhabited
+
+def Bits.append : Bits → Bits → Bits
+  | .nil, v => v
+  | .ite c ka a kb b r, v => .ite c ka a kb b (r.append v)
+
+def Bits.len : Bits → Nat
+  | .nil => 0
+  | .ite _ _ _ _ _ r => r.len + 1
+
+def Bits.drop : Nat → Bits → Bits
+  | 0, w => w
+  | _ + 1, .nil => .nil
+  | n + 1, .ite _ _ _ _ _ r => r.drop n
+
+def Bits.take : Nat → Bits → Bits
+  | 0, _ => .nil
+  | _ + 1, .nil => .nil
+  | n + 1, .ite c ka a kb b r => .ite c ka a kb b (r.take n)
+
+/-- The longest common end of two sums that has at most `n` terms: its length. -/
+def common (a b : Bits) : Nat → Nat
+  | 0 => 0
+  | n + 1 => if n + 1 ≤ a.len ∧ n + 1 ≤ b.len ∧ a.drop (a.len - (n + 1)) = b.drop (b.len - (n + 1)) then n + 1 else common a b n
+
+/-- The cost of a fork: where both ways end alike, a term of the sum. -/
+def Cost.fork (c : T) (a b : Cost) : Cost :=
+  if a.way = b.way then
+    let n := common a.w b.w (min a.w.len b.w.len)
+    let k := min a.k b.k
+    let a' := a.w.take (a.w.len - n)
+    let b' := b.w.take (b.w.len - n)
+    let r := a.w.drop (a.w.len - n)
+    if a.k = b.k ∧ a' = .nil ∧ b' = .nil then { k, w := r, way := a.way }
+    else { k, w := .ite c (a.k - k) a' (b.k - k) b' r, way := a.way }
+  else
+    let k := min a.k b.k
+    { k, way := .fork c (a.k - k) a.w a.way (b.k - k) b.w b.way }
+
+/-- First `a`, then `b`: known where one of them has no forks left. -/
+def Cost.seq (a b : Cost) : Option Cost :=
+  if a.way = .done then some { k := a.k + b.k, w := a.w.append b.w, way := b.way }
+  else if b.w = .nil ∧ b.way = .done then some { a with k := a.k + b.k }
+  else none
+
+/-- A term with terms for the operands (the variables from 2 on), in normal form. -/
+def T.at (F : Facts) (x : List T) : T → T
+  | .k c => .k c
+  | .var i => (x[i - 2]?).getD (.k 0)
+  | .add c a t => mkAdd (mkScale c (a.at F x)) (t.at F x)
+  | .app f a b c d =>
+    let a := a.at F x
+    let b := b.at F x
+    match f with
+    | .low32 => mkLow32 F a
+    | .mul => mkMul a b
+    | .and => mkAnd F a b
+    | .shr => mkShr F a b
+    | .ltu => mkLtu F a b
+    | .eqz => mkEqz F a
+    | _ => .app f a b (c.at F x) (d.at F x)
+
+/-- The sum with terms for the operands: `(k, w)` for a constant and a sum. -/
+def Bits.at (F : Facts) (x : List T) : Bits → Nat × Bits
+  | .nil => (0, .nil)
+  | .ite c ka a kb b r =>
+    let r := r.at F x
+    let a := a.at F x
+    let b := b.at F x
+    match c.at F x with
+    | .k v => if v != 0 then (ka + a.1 + r.1, a.2.append r.2) else (kb + b.1 + r.1, b.2.append r.2)
+    | c => (r.1, .ite c (ka + a.1) a.2 (kb + b.1) b.2 r.2)
+
+/-- No variables but those from `lo` to `hi - 1`. -/
+def T.within (lo hi : Nat) : T → Bool
+  | .k _ => true
+  | .var i => decide (lo ≤ i ∧ i < hi)
+  | .app _ a b c d => a.within lo hi && b.within lo hi && c.within lo hi && d.within lo hi
+  | .add _ a t => a.within lo hi && t.within lo hi
+
+def Bits.within (lo hi : Nat) : Bits → Bool
+  | .nil => true
+  | .ite c _ a _ b r => c.within lo hi && a.within lo hi && b.within lo hi && r.within lo hi
+
+def Roles.within (lo hi : Nat) (r : Roles) : Bool :=
+  r.u.1.within lo hi && r.u.2.within lo hi && r.q.1.within lo hi && r.q.2.within lo hi && r.lu.within lo hi
+
+/-- In a loop there are the variables 6 to 10 besides. -/
+def Way.within (lo hi : Nat) : Way → Bool
+  | .done => true
+  | .back r => r.within lo hi
+  | .fork c _ wa a _ wb b => c.within lo hi && wa.within lo hi && a.within lo hi && wb.within lo hi && b.within lo hi
+  | .loop r _ w b => r.within lo hi && w.within lo 11 && b.within lo 11
+
+/-- No way comes back to a head outside its loop. -/
+def Way.inside : Way → Bool
+  | .done | .loop _ _ _ _ => true
+  | .back _ => false
+  | .fork _ _ _ a _ _ b => a.inside && b.inside
+
+/-- There is no loop in it. -/
+def Way.flat : Way → Bool
+  | .done | .back _ => true
+  | .loop _ _ _ _ => false
+  | .fork _ _ _ a _ _ b => a.flat && b.flat
+
+def Cost.within (lo hi : Nat) (c : Cost) : Bool := c.w.within lo hi && c.way.within lo hi
+
 /-- What a certified function computes. -/
 inductive Kind where
   | mul | shl | shr
@@ -36,12 +176,13 @@ inductive Kind where
 
 /-- `regs`: arguments from r1 on and results in r0 and r1; else r1 is the address for the results and the
 arguments start at r2. `depth`: how many frames below its own it uses. `bound`: the most instructions it
-takes. -/
+takes. `cost`: how many it takes, by its operands. -/
 structure Spec where
   kind : Kind
   regs : Bool
   depth : Nat
   bound : Nat
+  cost : Cost := {}
   deriving DecidableEq, Repr, Inhabited
 
 abbrev Specs := List (Nat × Spec)
@@ -56,6 +197,11 @@ abbrev A0 : T := .var 2
 abbrev A1 : T := .var 3
 abbrev B0 : T := .var 4
 abbrev B1 : T := .var 5
+
+/-- One past the last variable that a cost may depend on: a shift does not look at its fourth operand. -/
+def Kind.vars : Kind → Nat
+  | .shl | .shr => 5
+  | _ => 6
 
 /-- Bytes of output. -/
 def Kind.outLen : Kind → Nat
@@ -74,10 +220,10 @@ def Sy.reg (σ : Sy) (r : Nat) : Option T := (σ.regs[r]?).getD none
 def Sy.set (σ : Sy) (r : Nat) (t : Option T) : Sy := { σ with regs := σ.regs.set r t }
 def Sy.cell (σ : Sy) (c : Bool × Nat) : Option T := (σ.cells.find? fun x => decide (x.1 = c)).map (·.2)
 
-/-- The cell at an address, `n` bytes long, where `len` bytes of output are to be written. -/
+/-- The cell at an address, `n` bytes long, where `len` bytes of output are to be written, in words. -/
 def place (len n : Nat) (t : T) : Option (Bool × Nat) :=
   let go (r : Bool) (c : UInt64) : Option (Bool × Nat) :=
-    if r then if c.toNat + n ≤ len then some (true, c.toNat) else none
+    if r then if c.toNat + n ≤ len ∧ c.toNat % 8 = 0 then some (true, c.toNat) else none
     else if (c + 4096).toNat + n ≤ 4096 then some (false, (c + 4096).toNat) else none
   match t with
   | .var 1 => go true 0
@@ -210,7 +356,8 @@ inductive Out where
   | bad
   /-- A division by zero. -/
   | trap
-  | go (n : Nat) (σ : Sy)
+  /-- At most `n` instructions, which cost `c`. -/
+  | go (n : Nat) (c : Cost) (σ : Sy)
   | fork (c : T) (yes no : Sy)
 
 structure Env where
@@ -223,13 +370,27 @@ structure Env where
   /-- The function divides: the arguments' second pair is not zero. -/
   div : Bool
 
+/-- One instruction. -/
+def Cost.one : Cost := { k := 1 }
+
+/-- What a call of a specified function costs, itself included. A function that divides is called with the operands as they are. -/
+def callCost (F : Facts) (σ : Sy) (s : Spec) : Option Cost :=
+  if s.kind.divides then if s.cost.within 2 6 ∧ s.cost.way.inside then some { s.cost with k := s.cost.k + 1 } else none
+  else if s.cost.way = .done ∧ s.cost.within 2 s.kind.vars then (s.args σ).map fun x => let r := s.cost.w.at F x; { k := s.cost.k + r.1 + 1, w := r.2 }
+  else none
+
+/-- Taken, the branch at `pc` leaves out a division by what it found to be zero. A re-run stops there (`rexec`). -/
+def skips (p : VerifiedProgram) (pc : Nat) : Bool := match p.insns[pc]! with
+  | some (.jcc64Imm k d off imm) => FissionCert.skipsDivision p pc k d off imm
+  | _ => false
+
 def branch (σ : Sy) (off : Int16) : Option (T × Bool) → Out
   | none => .bad
   | some (c, pol) =>
     let t := { σ with pc := jumpTargetPc σ.pc off }
     let f := { σ with pc := σ.pc + 1 }
     match c with
-    | .k v => .go 1 (if (v != 0) = pol then t else f)
+    | .k v => .go 1 .one (if (v != 0) = pol then t else f)
     | c => if pol then .fork c t f else .fork c f t
 
 /-- The instruction divides by zero. -/
@@ -240,64 +401,77 @@ def execT (e : Env) (F : Facts) (σ : Sy) : Insn → Out
     if op = .sub ∧ e.p.version.swapSubImm ∨ (op = .div ∨ op = .mod) ∧ e.p.version.enablePqr then .bad else
     match (if op = .mov then some (.k 0) else σ.reg d.toNat) with
     | some a => match aluT e.div F op a (.k (sext32To64 imm)) with
-      | some v => .go 1 { σ.set d.toNat (some v) with pc := σ.pc + 1 }
+      | some v => .go 1 .one { σ.set d.toNat (some v) with pc := σ.pc + 1 }
       | none => .bad
     | none => .bad
   | .alu64Reg op d r =>
-    if op = .mov then .go 1 { σ.set d.toNat (σ.reg r.toNat) with pc := σ.pc + 1 } else
+    if op = .mov then .go 1 .one { σ.set d.toNat (σ.reg r.toNat) with pc := σ.pc + 1 } else
     match σ.reg d.toNat, σ.reg r.toNat with
     | some a, some b => if traps F op b then .trap else match aluT e.div F op a b with
-      | some v => .go 1 { σ.set d.toNat (some v) with pc := σ.pc + 1 }
+      | some v => .go 1 .one { σ.set d.toNat (some v) with pc := σ.pc + 1 }
       | none => .bad
     | _, _ => .bad
-  | .lddw d v => .go 1 { σ.set d.toNat (some (.k v)) with pc := σ.pc + 2 }
+  | .lddw d v => .go 1 .one { σ.set d.toNat (some (.k v)) with pc := σ.pc + 2 }
   | .ldx w d r off =>
     let c := (σ.reg r.toNat).bind fun a => place e.len 8 (mkAdd a (.k (off16 off)))
     match c.bind σ.cell with
     | some v => match w with
-      | .b8 => .go 1 { σ.set d.toNat (some v) with pc := σ.pc + 1 }
-      | .b4 => if c.any (!·.1) then .go 1 { σ.set d.toNat (some (mkLow32 F v)) with pc := σ.pc + 1 } else .bad
+      | .b8 => .go 1 .one { σ.set d.toNat (some v) with pc := σ.pc + 1 }
+      | .b4 => if c.any (!·.1) then .go 1 .one { σ.set d.toNat (some (mkLow32 F v)) with pc := σ.pc + 1 } else .bad
       | _ => .bad
     | none => .bad
   | .stx w d r off =>
     match w, (σ.reg d.toNat).bind fun a => place e.len 8 (mkAdd a (.k (off16 off))) with
     | .b8, some c => match σ.reg r.toNat with
-      | some v => .go 1 { σ.put c v with pc := σ.pc + 1 }
-      | none => .go 1 { σ.drop c 8 with pc := σ.pc + 1 }
+      | some v => .go 1 .one { σ.put c v with pc := σ.pc + 1 }
+      | none => .go 1 .one { σ.drop c 8 with pc := σ.pc + 1 }
     | _, _ => .bad
-  | .ja off => .go 1 { σ with pc := jumpTargetPc σ.pc off }
+  | .ja off => .go 1 .one { σ with pc := jumpTargetPc σ.pc off }
   | .jcc64Imm c d off imm => match σ.reg d.toNat with
-    | some a => branch σ off (condT e.div F c a (.k (sext32To64 imm)))
+    | some a =>
+      let q := condT e.div F c a (.k (sext32To64 imm))
+      if skips e.p σ.pc then match q with
+        | some (.k v, pol) => if (v != 0) = pol then .bad else .go 1 .one { σ with pc := σ.pc + 1 }
+        | _ => .bad
+      else branch σ off q
     | none => .bad
   | .jcc64Reg c d r off => match σ.reg d.toNat, σ.reg r.toNat with
     | some a, some b => branch σ off (condT e.div F c a b)
     | _, _ => .bad
   | .callImm f => match e.specs.lookup f with
     | some s => if e.depth ≤ s.depth ∨ (s.kind.divides && !e.div) = true ∨ f ≥ e.p.numSlots ∨ e.p.insns[f]!.isNone then .bad else
-      match callT F σ s with
-      | some τ => .go (s.bound + 1) τ
-      | none => .bad
+      match callT F σ s, callCost F σ s with
+      | some τ, some c => .go (s.bound + 1) c τ
+      | _, _ => .bad
     | none => .bad
   | _ => .bad
 
 /-! ## Every way through -/
 
-/-- `n`: instructions that may still be taken. -/
-def explore (e : Env) (head : Option Nat) (onExit onHead onTrap : Facts → Sy → Bool) : Nat → Bool → Nat → Facts → Sy → Bool
-  | 0, _, _, _, _ => false
+/-- The cost of every way from `σ` on, where each ends as it should. `n`: instructions that may still be taken. `onHead`: what
+follows an arrival at the marked place costs. -/
+def explore (e : Env) (head : Option Nat) (onExit : Facts → Sy → Bool) (onHead : Facts → Sy → Option Cost) (onTrap : Facts → Sy → Bool) :
+    Nat → Bool → Nat → Facts → Sy → Option Cost
+  | 0, _, _, _, _ => none
   | fuel + 1, start, n, F, σ =>
     if !start && head = some σ.pc then onHead F σ else
     if σ.pc < e.p.numSlots then
       match e.p.insns[σ.pc]! with
-      | some .exit => decide (1 ≤ n) && onExit F σ
+      | some .exit => if 1 ≤ n ∧ onExit F σ then some .one else none
       | some i => match execT e F σ i with
-        | .bad => false
-        | .trap => decide (1 ≤ n) && onTrap F σ
-        | .go m τ => decide (m ≤ n) && explore e head onExit onHead onTrap fuel false (n - m) F τ
-        | .fork c t f => decide (1 ≤ n) && explore e head onExit onHead onTrap fuel false (n - 1) ((c, true) :: F) t &&
-            explore e head onExit onHead onTrap fuel false (n - 1) ((c, false) :: F) f
-      | none => false
-    else false
+        | .bad => none
+        | .trap => if 1 ≤ n ∧ onTrap F σ then some .one else none
+        | .go m c τ => if m ≤ n then (explore e head onExit onHead onTrap fuel false (n - m) F τ).bind c.seq else none
+        | .fork c t f =>
+          if 1 ≤ n then
+            match explore e head onExit onHead onTrap fuel false (n - 1) ((c, true) :: F) t with
+            | none => none
+            | some a => match explore e head onExit onHead onTrap fuel false (n - 1) ((c, false) :: F) f with
+              | none => none
+              | some b => let r := Cost.fork c a b; some { r with k := r.k + 1 }
+          else none
+      | none => none
+    else none
 
 /-- The state at entry. -/
 def entry (s : Spec) (pc : Nat) : Sy :=
@@ -463,12 +637,6 @@ abbrev Q1 : T := .var 9
 abbrev LU : T := .var 10
 def loopView (_ : Facts) : Option View := some { u := (U0, U1), q := (Q0, Q1), lu := LU, first := false }
 
-/-- What the roles stand for on arrival, read off the terms of the arriving state. -/
-structure Roles where
-  u : P2
-  q : P2
-  lu : T
-
 def Roles.of (r : Roles) : T → T
   | .var 6 => r.u.1
   | .var 7 => r.u.2
@@ -509,24 +677,28 @@ def arrives (F : Facts) (Ld : T) (r : Roles) : Bool :=
   lzT F r.u.1 r.u.2 = some r.lu && mkLtu F r.lu Ld = .k 1 && decide (UB F r.lu ≤ 63)
 
 /-- The arrival after a step inside the loop, whose head has the state `H`. -/
-def divBack (H : Sy) (Ld : T) (F : Facts) (σ : Sy) : Bool :=
+def divBack (H : Sy) (Ld : T) (F : Facts) (σ : Sy) : Option Cost :=
   match loopView F with
-  | none => false
+  | none => none
   | some v => match stepA F D Ld v with
-    | none => false
+    | none => none
     | some (u, q) => match lzT F u.1 u.2 with
-      | none => false
-      | some lu => arrives F Ld { u, q, lu } && covers { u, q, lu } H σ
+      | none => none
+      | some lu => if arrives F Ld { u, q, lu } && covers { u, q, lu } H σ then some { way := .back { u, q, lu } } else none
 
 /-- The first arrival at the loop's head: one of the candidates `cands` covers it, and with that one the loop's
 body holds, for every arrival. `n`: instructions of one pass. -/
-def divEnter (e : Env) (s : Spec) (head n : Nat) (cands : Facts → T → T → Sy → List Sy) (F : Facts) (σ : Sy) : Bool :=
+def divEnter (e : Env) (s : Spec) (head n : Nat) (cands : Facts → T → T → Sy → List Sy) (F : Facts) (σ : Sy) : Option Cost :=
   match lzT F A0 A1, lzT F B0 B1 with
   | some lu, some Ld =>
     let r : Roles := { u := N, q := P2.nil, lu }
-    arrives F Ld r && Ld.under 6 && decide (32 ≤ LB F (mkSub Ld lu)) && (cands F lu Ld σ).any fun H =>
-      covers r H σ && explore e (some head) (divExit s loopView) (divBack H Ld) (fun _ _ => false) (n + 1) true n (loopFacts F Ld) H
-  | _, _ => false
+    if arrives F Ld r && Ld.under 6 && decide (32 ≤ LB F (mkSub Ld lu)) then (cands F lu Ld σ).findSome? fun H =>
+      if covers r H σ then
+        (explore e (some head) (divExit s loopView) (divBack H Ld) (fun _ _ => false) (n + 1) true n (loopFacts F Ld) H).bind fun c =>
+          if c.way.flat then some { way := .loop r c.k c.w c.way } else none
+      else none
+    else none
+  | _, _ => none
 
 /-- Candidates for the state at the head: a term that is the dividend's word or its leading zeros becomes the
 role, a zero may be a word of the quotient. -/

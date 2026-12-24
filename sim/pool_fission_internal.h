@@ -62,6 +62,30 @@ static inline int fx_skips_division(const TrjittSimdProgram *p, uint64_t pc) {
     return 0;
 }
 
+/* ---- the count of a certified division (`pool_fission_exact.c`) --------------------------------------------- */
+
+enum { EX_K = 0, EX_VAR = 1, EX_APP = 2, EX_ADD = 3 };
+/* `Fn.code` in `Trjitt/Decompile/Udiv128Code.lean`. */
+enum { EXF_LOW32 = 0, EXF_CLZ = 7, EXF_MUL = 8, EXF_MULHI = 9, EXF_DIVU = 10, EXF_OR = 11, EXF_AND = 12, EXF_XOR = 13, EXF_SHL = 14,
+       EXF_SHR = 15, EXF_LTU = 16, EXF_EQZ = 17, EXF_SHLLO = 18, EXF_SHLHI = 19, EXF_SHRLO = 20, EXF_SHRHI = 21 };
+#define EX_KNOWN (0x3FFF80U | 1U)
+#define EX_AT(w, lo) ((uint32_t)((w) >> (lo)) & 4095U)
+#define EX_KA(w)     (((w) >> 16) & 0xFFFFFFU)
+#define EX_KB(w)     ((w) >> 40)
+typedef struct FxExTerm { uint8_t tag, fn, inner; uint16_t a[4]; uint64_t k; } FxExTerm;    /* `inner`: it depends on a loop's variables */
+typedef struct FxExact {
+    uint32_t        n_terms, n_code;
+    FxExTerm       *t;
+    const uint64_t *code;       /* the constant, a sum, a way */
+} FxExact;
+/* NULL when the words are none that this file can evaluate. */
+FxExact *fx_exact_new(const uint64_t *words, uint32_t n);
+void     fx_exact_free(FxExact *x);
+/* Instructions for the dividend `v[0] + 2^64 v[1]` and the divisor `v[2] + 2^64 v[3]`, which is not zero. */
+uint64_t fx_exact_steps(const FxExact *x, const uint64_t v[4]);
+uint32_t fx_exact_bits_end(const FxExact *x, uint32_t at);
+uint32_t fx_exact_way_end(const FxExact *x, uint32_t at);
+
 /* A call the slicer recorded as one operation: the callee is re-run on the actual arguments. */
 #define FX_MAX_WIN 48U
 #define FX_CALL_MAX_IN  32U     /* of a callee at most FX_CAND_MAX_IN; words of seeds and program of a derivation */
@@ -80,6 +104,7 @@ typedef struct FxCall {
     uint64_t   r0;
     uint32_t   steps;
     uint32_t   intrinsic;       /* TRJITT_FX_UDIVMOD128: proved to be that (`fx_divides`); or 0 */
+    const FxExact *exact;       /* ... and how many instructions it takes; or NULL */
     uint8_t    elf_sha256[32];  /* of the callee's program */
     /* Not a callee but a program address derived from values (kept paths): FX_PDA_FIND or FX_PDA_CREATE. The
      * inputs are the words of the seeds, `seed_len` bytes of them, and the program's address after them; the
@@ -160,7 +185,7 @@ TrjittSimWorker *fx_slicer_worker(FxSlicer *s);
 void      fx_slicer_set_division(FxSlicer *s, int on);
 /* Whether the function at `entry_pc` is proved to be `u128_div_rem` (`TRJITT_FX_UDIVMOD128`), from any thread. The
  * checker is asked once for each function in the life of the process. */
-int       fx_divides(const TrjittSimProgram *program, uint64_t entry_pc);
+int       fx_divides(const TrjittSimProgram *program, uint64_t entry_pc, const FxExact **exact);
 
 /* Instruction-data bytes that are parameters: a LOAD node with `a == FX_PARAM_ACCT` reads
  * `aux` bytes at `x & 0xFFF` of the data of top-level instruction `x >> 12`. */
@@ -514,6 +539,8 @@ size_t     fx_code_bytes(const FxCode *c);
 FxTapeFn   fx_jit_tape(FxCode *c, const FxTapeX *t);
 /* `known[i]`: register r(i + 1) always holds `k->reg[i].val`. */
 FxCalleeFn fx_jit_callee(FxCode *c, const FxCall *k, const uint8_t known[5]);
+/* A division as native code: `out[i]` is the output cell of word `i` of quotient and remainder. It leaves `r0` alone. */
+FxCalleeFn fx_jit_exact(FxCode *c, const FxExact *x, const uint8_t out[4]);
 
 /* ---- kept paths as proved code (`pool_fission_proved.c`) ------------------------------------- */
 

@@ -31,7 +31,7 @@ import Trjitt.Analysis.CAbi
 import Trjitt.Decompile.ShiftTape
 import Trjitt.Decompile.TapeKeep
 import Trjitt.Decompile.TapeNative
-import Trjitt.Decompile.Udiv128Host
+import Trjitt.Decompile.Udiv128Code
 import Trjitt.Decompile.KindKeep
 import Trjitt.Decompile.TokenKernel
 
@@ -1166,14 +1166,15 @@ def lowerTapesCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words :
 @[export trjitt_cabi_certify_account_roles]
 def certifyAccountRolesCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words : ByteArray) : ByteArray :=
   Trjitt.Decompile.FissionCert.accountRolesWords programs words
-/-! ## 128-bit helpers (`Trjitt.Decompile.Udiv128Host`) -/
+/-! ## 128-bit helpers (`Trjitt.Decompile.Udiv128Host`, `Trjitt.Decompile.Udiv128Code`) -/
 
 /-- `trjitt_host_scan_intrinsics` backing export. What a record means is `intrinsics_sound`. -/
 @[export trjitt_cabi_scan_intrinsics]
 def scanIntrinsicsCAbi (program : Trjitt.Decompile.FissionCert.Prog) : ByteArray :=
   Trjitt.Decompile.Udiv128.intrinsicsWords program.p
 
-/-- `trjitt_certify_intrinsic` backing export. What a record means is `intrinsicAt_sound`. -/
+/-- `trjitt_certify_intrinsic` and `trjitt_certify_intrinsic_cost` backing export: a record, which means `intrinsicAt_sound`, and the words of its
+cost (`codeOf_sound`, `replay_intrinsic`). -/
 @[export trjitt_cabi_certify_intrinsic]
 def certifyIntrinsicCAbi (program : Trjitt.Decompile.FissionCert.Prog) (entry : UInt64) : ByteArray :=
   Trjitt.Decompile.Udiv128.intrinsicWords program.p entry

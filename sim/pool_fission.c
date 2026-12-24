@@ -289,6 +289,7 @@ typedef struct FxShapeCall {
     uint16_t   in[FX_CALL_MAX_IN];
     uint16_t   at;          /* op index of its CALLF */
     uint8_t    claimed;     /* a native evaluation stood for it: check that against its own code */
+    uint8_t    proved;      /* `native` divides, and has its count from the certificate (`fx_jit_exact`): there is nothing to check */
     FxCalleeFn native;
     uint64_t  *refuted;
 } FxShapeCall;
@@ -335,7 +336,7 @@ typedef struct FxThread {
     uint8_t   pad[64];
 } FxThread;
 
-typedef struct FxCalleeEnt { FxCall c; uint8_t known[5]; FxCalleeFn fn; struct FxCalleeEnt *next; } FxCalleeEnt;
+typedef struct FxCalleeEnt { FxCall c; uint8_t known[5], out[4], proved; FxCalleeFn fn; struct FxCalleeEnt *next; } FxCalleeEnt;
 
 struct TrjittFissionBatch {
     /* of the batch at hand: all of it is in the pools */
@@ -369,7 +370,7 @@ struct TrjittFissionBatch {
     uint32_t   n_shapes, cap_shapes;
     FxShape   *bucket[1024];
     FxCalleeEnt *callees;
-    int        no_intrinsics, reshape;
+    int        no_intrinsics, no_exact, reshape;
     uint64_t   refuted;
 
     /* items of the running jobs */
@@ -2345,7 +2346,7 @@ static int64_t fx_call_site_native(void *ctx, FxCallBlk *blk) {
 static int64_t fx_call_site_checked(void *ctx, FxCallBlk *blk) {
     FxShapeCall *sc = (FxShapeCall *)ctx;
     const int64_t st = fx_call_site(ctx, blk);
-    if (!sc->claimed || st < 0) return st;
+    if (!sc->claimed || sc->proved || st < 0) return st;
     uint64_t want[4], lo = UINT64_MAX;
     if ((blk->reg[3] | blk->reg[4]) == 0ULL) return -1;
     fx_udivmod128(blk->reg[1], blk->reg[2], blk->reg[3], blk->reg[4], want);
@@ -2356,8 +2357,45 @@ static int64_t fx_call_site_checked(void *ctx, FxCallBlk *blk) {
     return st;
 }
 
+/* TRJITT_FISSION_OWN_CODE in the environment: run every callee's own code, to compare the two. */
+static int fx_own_code(void) { return getenv("TRJITT_FISSION_OWN_CODE") != NULL; }
+
+/* The call is one that `replay_intrinsic` (`Trjitt/Decompile/Udiv128Code.lean`) speaks of (`Site`): a frame of 4,096 bytes and at most two
+ * more of its own, where stack is, and below them the four words of the result, which are the outputs. `out[i]`: the cell of word `i`. The
+ * callee's `r0` is not known, so nothing may read it. */
+static int fx_exact_site(const FxShape *s, const FxShapeCall *sc, uint8_t out[4]) {
+    const FxCall *k = &sc->c;
+    if (!k->exact || k->derive || k->n_in || k->n_out != 4U) return 0;
+    uint64_t lo = UINT64_MAX;
+    uint32_t seen = 0U;
+    for (uint32_t j = 0U; j < 4U; j++) if (k->out[j].va < lo) lo = k->out[j].va;
+    for (uint32_t j = 0U; j < 4U; j++) {
+        const uint64_t d = k->out[j].va - lo;
+        if (d >= 32ULL || (d & 7ULL) || k->out[j].width != 8U) return 0;
+        out[d >> 3] = (uint8_t)j; seen |= 1U << (d >> 3);
+    }
+    if (seen != 15U || lo < 0x200000000ULL || lo + 32ULL > k->own_lo || k->r10 != k->own_lo + 4096ULL || k->r10 + 2ULL * 8192ULL > 0x300000000ULL) return 0;
+    if (k->prog->enable_stack_frame_gaps && (k->own_lo - 0x200000000ULL) % 8192ULL) return 0;
+    if (sc->reg[0] >= s->n_params || s->varies[sc->reg[0]] || s->cval[sc->reg[0]] != lo) return 0;
+    const uint32_t self = s->n_params + sc->at;
+    for (uint32_t i = 0U; i < s->n_ops; i++) {
+        TrjittFissionOp o = s->ops[i];
+        if (o.op == TRJITT_FX_CALLOUT) continue;
+        uint16_t *f[4];
+        const int n = fx_op_refs(&o, f);
+        for (int j = 0; j < n; j++) if (*f[j] == self) return 0;
+        if (o.op != TRJITT_FX_CALLF) continue;
+        const FxShapeCall *q = &s->calls[o.imm];
+        for (uint32_t j = 0U; j < 5U; j++) if (q->reg[j] == self) return 0;
+        for (uint32_t j = 0U; j < q->c.n_in; j++) if (q->in[j] == self) return 0;
+    }
+    return 1;
+}
+
 static FxCalleeFn fx_callee_code(TrjittFissionBatch *b, const FxShape *s, FxShapeCall *sc) {
     FxCall c = sc->c;
+    uint8_t out[4];
+    const uint8_t exact = (uint8_t)(!b->no_exact && fx_exact_site(s, sc, out));
     uint8_t known[5];
     for (uint32_t j = 0U; j < 5U; j++) {
         known[j] = sc->reg[j] < s->n_params && !s->varies[sc->reg[j]];
@@ -2365,18 +2403,22 @@ static FxCalleeFn fx_callee_code(TrjittFissionBatch *b, const FxShape *s, FxShap
     }
     pthread_mutex_lock(&b->shape_mu);
     FxCalleeEnt *e = b->callees;
-    for (; e; e = e->next) if (memcmp(&e->c, &c, sizeof(c)) == 0 && memcmp(e->known, known, 5U) == 0) break;
+    if (exact) for (; e; e = e->next) { if (e->proved && e->c.exact == c.exact && memcmp(e->out, out, 4U) == 0) break; }
+    else for (; e; e = e->next) if (!e->proved && memcmp(&e->c, &c, sizeof(c)) == 0 && memcmp(e->known, known, 5U) == 0) break;
     if (!e) {
         e = (FxCalleeEnt *)fx_zalloc(&b->pool, sizeof(*e));
         if (e) {
             e->c = c; memcpy(e->known, known, 5U);
-            e->fn = fx_jit_callee(b->code, &c, known);
+            if (exact) { e->fn = fx_jit_exact(b->code, c.exact, out); e->proved = e->fn != NULL; memcpy(e->out, out, 4U); }
+            if (b->debug && e->proved) fprintf(stderr, "fission: the division at pc %llu is the machine's, with its proved count\n", (unsigned long long)c.entry_pc);
+            if (!e->fn) e->fn = fx_jit_callee(b->code, &c, known);
             if (e->fn) b->st.n_native++;
             else if (b->debug) fprintf(stderr, "fission: the callee at pc %llu stays interpreted\n", (unsigned long long)c.entry_pc);
             e->next = b->callees; b->callees = e;
         }
     }
     const FxCalleeFn fn = e ? e->fn : NULL;
+    sc->proved = e && e->proved;
     pthread_mutex_unlock(&b->shape_mu);
     return fn;
 }
@@ -4003,6 +4045,7 @@ TrjittFissionBatch *trjitt_fission_new(const TrjittSimSnapshot *snap, const Trji
     b->full_res = (TrjittSimResult *)calloc(1U, sizeof(TrjittSimResult));
     b->full_run = (TrjittFissionRun *)calloc(1U, sizeof(TrjittFissionRun));
     if (b->opt.native != 1U) b->code = fx_code_new();
+    b->no_exact = fx_own_code();
     if (!b->slicers || !b->threads || !b->th || !b->full_res || !b->full_run) { trjitt_fission_free(b); return NULL; }
     b->n_threads = b->opt.external_threads ? b->opt.threads : 1U;
     for (uint32_t t = 1U; t < b->opt.threads && !b->opt.external_threads; t++) {
@@ -5331,6 +5374,7 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
         fx_slicer_set_keep(s->slicer, 1);
         fx_slicer_set_rent(s->slicer, s->b.opt.keep_rent_exempt != 0U);
     } else if (fx_slicer_bind(s->slicer, snap) != 0) goto done;
+    fx_slicer_set_division(s->slicer, s->memos != 0);       /* proved code runs the callee's functions itself */
     const FxHotSet hs = { n_hot, (const uint8_t (*)[32])hot };
     if (fx_slicer_set_hot(s->slicer, &hs) != 0) goto done;
     const FxSym all = { pmask, sym };
@@ -5435,6 +5479,7 @@ static TrjittPathStore *fx_store_new(const TrjittSimOptions *sim, uint32_t keep_
     b->sim.collect_logs = 0U; b->sim.collect_inner_ixs = 0U; b->sim.collect_return_data = 0U;
     b->sim.requested_accounts = NULL; b->sim.requested_accounts_len = 0U;
     b->opt.keep_rent_exempt = keep_rent_exempt;
+    b->no_exact = fx_own_code();
     b->keep = 1;
     b->debug = getenv("TRJITT_FISSION_DEBUG") != NULL;
     if (r) {

@@ -3848,23 +3848,33 @@ TRJITT_CABI_API void trjitt_certify_program_free(TrjittCertProgram *program) {
 extern lean_object *trjitt_cabi_scan_intrinsics(lean_obj_arg program);
 extern lean_object *trjitt_cabi_certify_intrinsic(lean_obj_arg program, uint64_t entry_pc);
 
-/* Records of five words (`record` in `Trjitt/Decompile/Udiv128Host.lean`). Takes `words`. */
-static int32_t cabi_intrinsics(lean_object *words, TrjittIntrinsic *out, uint32_t cap) {
-    const uint32_t n = (uint32_t)(lean_sarray_size(words) / 40U);
-    for (uint32_t i = 0U; i < n && i < cap; i++) {
-        uint64_t w[5];
-        memcpy(w, lean_sarray_cptr(words) + 40U * (size_t)i, sizeof(w));
-        out[i] = (TrjittIntrinsic){w[0], (uint32_t)w[1], (uint32_t)w[2], (uint32_t)w[3], (uint32_t)w[4]};
+/* Record `i` of five words (`record` in `Trjitt/Decompile/Udiv128Host.lean`). */
+static TrjittIntrinsic cabi_intrinsic_at(lean_object *words, uint32_t i) {
+    uint64_t w[5];
+    memcpy(w, lean_sarray_cptr(words) + 40U * (size_t)i, sizeof(w));
+    return (TrjittIntrinsic){w[0], (uint32_t)w[1], (uint32_t)w[2], (uint32_t)w[3], (uint32_t)w[4]};
+}
+
+/* One record and the words of its cost (`intrinsicWords` in `Trjitt/Decompile/Udiv128Code.lean`). */
+TRJITT_CABI_API int32_t trjitt_certify_intrinsic_cost(TrjittCertProgram *program, uint64_t entry_pc, TrjittIntrinsic *out, uint64_t *words, uint32_t cap) {
+    if (program == NULL || out == NULL || (words == NULL && cap != 0U)) return -1;
+    if (!cabi_ensure_lean_thread()) return -10;
+    lean_inc((lean_object *)program);
+    lean_object *r = trjitt_cabi_certify_intrinsic((lean_object *)program, entry_pc);
+    const size_t size = lean_sarray_size(r);
+    int32_t n = -2;
+    if (size >= 40U) {
+        *out = cabi_intrinsic_at(r, 0U);
+        n = (int32_t)((size - 40U) / 8U);
+        if ((uint32_t)n <= cap && n > 0) memcpy(words, lean_sarray_cptr(r) + 40U, (size_t)n * 8U);
     }
-    lean_dec_ref(words);
-    return (int32_t)n;
+    lean_dec_ref(r);
+    return n;
 }
 
 TRJITT_CABI_API int32_t trjitt_certify_intrinsic(TrjittCertProgram *program, uint64_t entry_pc, TrjittIntrinsic *out) {
-    if (program == NULL || out == NULL) return -1;
-    if (!cabi_ensure_lean_thread()) return -10;
-    lean_inc((lean_object *)program);
-    return cabi_intrinsics(trjitt_cabi_certify_intrinsic((lean_object *)program, entry_pc), out, 1U);
+    const int32_t n = trjitt_certify_intrinsic_cost(program, entry_pc, out, NULL, 0U);
+    return n >= 0 ? 1 : n == -2 ? 0 : n;
 }
 
 TRJITT_CABI_API int32_t trjitt_host_scan_intrinsics(const uint8_t *elf, uint64_t elf_len, TrjittIntrinsic *out, uint32_t cap) {
@@ -3872,7 +3882,11 @@ TRJITT_CABI_API int32_t trjitt_host_scan_intrinsics(const uint8_t *elf, uint64_t
     if (!cabi_ensure_lean_thread()) return -10;
     TrjittCertProgram *p = trjitt_certify_program(elf, elf_len);
     if (p == NULL) return -1;
-    return cabi_intrinsics(trjitt_cabi_scan_intrinsics((lean_object *)p), out, cap);
+    lean_object *words = trjitt_cabi_scan_intrinsics((lean_object *)p);
+    const uint32_t n = (uint32_t)(lean_sarray_size(words) / 40U);
+    for (uint32_t i = 0U; i < n && i < cap; i++) out[i] = cabi_intrinsic_at(words, i);
+    lean_dec_ref(words);
+    return (int32_t)n;
 }
 
 TRJITT_CABI_API int32_t trjitt_certify_fission_tape(

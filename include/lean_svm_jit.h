@@ -205,7 +205,7 @@ int32_t trjitt_certify_account_roles(TrjittCertProgram *const *programs, uint32_
 /* A function of a program that is proved to compute one of these on 128-bit numbers, a = r2 + 2^64 r3 and
  * b = r4 + 2^64 r5 (`Trjitt/Decompile/Udiv128Host.lean`, `intrinsics_sound` and `intrinsicAt_sound`; `words_shl` and `words_shr` for
  * the shifts): called with b not zero where it
- * divides, it stores the result at r1, low word first, takes at most `max_insns` instructions and changes nothing but these
+ * divides, it stores the result at r1, low word first, takes at most `max_insns` instructions (`trjitt_certify_intrinsic_cost`: exactly how many) and changes nothing but these
  * bytes, its own stack frames and r0 to r5. The proof asks that `frames_below` more frames fit on the stack and that r1 names room
  * for the result in memory that can be written, outside these frames. It holds with and without gaps between stack frames.
  * The compiler's name, PCs, register use and stack layout do not matter. */
@@ -228,6 +228,11 @@ int32_t trjitt_host_scan_intrinsics(const uint8_t *elf, uint64_t elf_len, Trjitt
 /* The function at `entry_pc` alone, which is quicker. 1: proved, and `out` says what it is. 0: no proof. -1: an argument is
  * missing. -10: as above. */
 int32_t trjitt_certify_intrinsic(TrjittCertProgram *program, uint64_t entry_pc, TrjittIntrinsic *out);
+/* The same, and exactly how many instructions a call takes, its return included, as a function of the operands: words that
+ * `Trjitt/Decompile/Udiv128Code.lean` describes (`decode`, `Cost.steps`). For a division this is what a tape's re-run of the callee
+ * gives as well (`replay_intrinsic`), so a host that divides by itself needs no re-run. Returns the number of words, which can be more than
+ * `cap`: then none were written, and `out` is set all the same. -2: no proof. -1, -10: as above. */
+int32_t trjitt_certify_intrinsic_cost(TrjittCertProgram *program, uint64_t entry_pc, TrjittIntrinsic *out, uint64_t *words, uint32_t cap);
 
 /* Keeps the path of one run of a program that calls no other: records it, has it certified, and writes code for it
  * that is checked (`Trjitt/Decompile/TapeKeep.lean`). What the code is good for is `kept_sound`

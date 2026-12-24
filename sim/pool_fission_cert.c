@@ -220,13 +220,15 @@ int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const T
 
 /* ---- functions that divide ---- */
 
-/* One answer per function in the life of the process; the oldest make room. */
+/* One answer per function in the life of the process; the oldest make room. What a division costs is kept for good: call sites point to it. */
 #define FX_ASKED 1024U
-static struct { uint8_t sha[32]; uint64_t entry_pc; int divides; } fx_asked[FX_ASKED];
-static uint32_t fx_n_asked;
+static struct { uint8_t sha[32]; uint64_t entry_pc; int divides; const FxExact *exact; } fx_asked[FX_ASKED];
+static uint32_t fx_n_asked, fx_n_exact;
+#define FX_COST_WORDS 4096U
 static pthread_mutex_t fx_asked_mu = PTHREAD_MUTEX_INITIALIZER;
 
-int fx_divides(const TrjittSimProgram *program, uint64_t entry_pc) {
+int fx_divides(const TrjittSimProgram *program, uint64_t entry_pc, const FxExact **exact) {
+    *exact = NULL;
     const uint8_t *sha = NULL;
     uint64_t len = 0ULL;
     const uint8_t *elf = program ? trjitt_sim_program_elf(program, &len, &sha) : NULL;
@@ -236,17 +238,25 @@ int fx_divides(const TrjittSimProgram *program, uint64_t entry_pc) {
     for (uint32_t i = 0U; i < held; i++) {
         if (fx_asked[i].entry_pc != entry_pc || memcmp(fx_asked[i].sha, sha, 32U) != 0) continue;
         const int known = fx_asked[i].divides;
+        *exact = fx_asked[i].exact;
         pthread_mutex_unlock(&fx_asked_mu);
         return known;
     }
     /* the others wait: they are about to ask the same */
     TrjittIntrinsic f;
     TrjittCertProgram *p = trjitt_certify_program(elf, len);
-    const int yes = p && trjitt_certify_intrinsic(p, entry_pc, &f) == 1 && f.kind == TRJITT_INTRINSIC_DIVMOD128 && !f.in_registers;
+    uint64_t *words = (uint64_t *)malloc(FX_COST_WORDS * 8U);
+    const int32_t n = p ? trjitt_certify_intrinsic_cost(p, entry_pc, &f, words, words ? FX_COST_WORDS : 0U) : -1;
+    const int yes = n >= 0 && f.kind == TRJITT_INTRINSIC_DIVMOD128 && !f.in_registers;
     trjitt_certify_program_free(p);
+    if (yes && words && (uint32_t)n <= FX_COST_WORDS && f.max_insns <= 24000U && f.frames_below <= 2U && fx_n_exact < FX_ASKED) {
+        *exact = fx_exact_new(words, (uint32_t)n);
+        fx_n_exact += *exact != NULL;
+    }
+    free(words);
     const uint32_t at = fx_n_asked++ % FX_ASKED;
     memcpy(fx_asked[at].sha, sha, 32U);
-    fx_asked[at].entry_pc = entry_pc; fx_asked[at].divides = yes;
+    fx_asked[at].entry_pc = entry_pc; fx_asked[at].divides = yes; fx_asked[at].exact = *exact;
     pthread_mutex_unlock(&fx_asked_mu);
     return yes;
 }

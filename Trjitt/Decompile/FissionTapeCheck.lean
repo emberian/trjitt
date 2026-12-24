@@ -415,6 +415,7 @@ def certifyTM (Ps : Array Prog) (c : Cert) : TM Unit := do
   let (vals, X) ← envTM Ps c
   let ops := c.tape.ops.toList
   let (ok, τ) ← runAll X c.code 0 c.shape.ixs.toList { pc := 0, regs := #[], stk0 := 0 }
+  ensure (ok = decide (c.code = 0)) "an error was recorded, and there is none"
   let t ← table
   let some u := unitsAt ops none | fail "compute units"
   ensure (unitsOk c.tape t (trueGuards vals ops) τ (opnd vals u) c.limit c.limit = true) "compute units"

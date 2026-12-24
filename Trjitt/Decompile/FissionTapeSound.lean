@@ -557,7 +557,7 @@ end
 leave the accounts of `M'`; or one of them returns the error `code`, and nothing changes. `u` is what the
 transaction has then used of its limit. -/
 def Promise (base : Handlers) (Ps : Array Prog) (fuel : Nat) (c : Cert) (M M' : Mem) (u : UInt64) : Prop :=
-  (∃ Mf, runIxs c.shape M Ps base fuel 0 c.shape.ixs.toList (c.shape.start M) c.limit = some (.done Mf (c.limit - u.toNat)) ∧ SameAccts c.shape M M' Mf) ∨
+  (c.code = 0 ∧ ∃ Mf, runIxs c.shape M Ps base fuel 0 c.shape.ixs.toList (c.shape.start M) c.limit = some (.done Mf (c.limit - u.toNat)) ∧ SameAccts c.shape M M' Mf) ∨
     ((∃ k, runIxs c.shape M Ps base fuel 0 c.shape.ixs.toList (c.shape.start M) c.limit = some (.failed k c.code (c.limit - u.toNat))) ∧ M' = M ∧ c.code ≠ 0)
 
 /-- The windows see nothing that the shape knows. -/
@@ -697,7 +697,7 @@ theorem certifyFissionTape_both {Ps : Array Prog} {c : Cert} (hc : certifyFissio
     obtain ⟨okb, τ⟩ := r
     obtain ⟨-, hr⟩ := hr
     dsimp only at hr ⊢
-    refine Spec.bind Spec.table fun t1 ok1 => ?_
+    refine Spec.guard fun hcode => Spec.bind Spec.table fun t1 ok1 => ?_
     split
     · rename_i un hun
       obtain ⟨u1, u2⟩ := units_spec _ _ _ _ hrun hrefs (fun a ha => by cases ha) hun
@@ -718,7 +718,7 @@ theorem certifyFissionTape_both {Ps : Array Prog} {c : Cert} (hc : certifyFissio
         rcases hends with ⟨d1, Mf, d2, d3⟩ | ⟨d1, d4, k, d2⟩
         · replace d1 : okb = true := d1
           rw [if_pos d1]
-          refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (deadOf_spec hX _) fun dead hdead => Spec.bind Spec.table fun t2 ok2 => Spec.ensure fun hall => ⟨⟨by omega, b2⟩, fun _ => .inl ⟨Mf, d2, ?_⟩⟩
+          refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (deadOf_spec hX _) fun dead hdead => Spec.bind Spec.table fun t2 ok2 => Spec.ensure fun hall => ⟨⟨by omega, b2⟩, fun _ => .inl ⟨of_decide_eq_true (hcode.symm.trans d1), Mf, d2, ?_⟩⟩
           rw [st1, ← hXT]
           exact stores_same hX eM (by rw [hXT]; exact hshape) d3 ok2 hdead hm hall
         · replace d1 : okb = false := d1
@@ -767,7 +767,7 @@ theorem certified_agree {Ps : Array Prog} {a b : Cert} (ha : certifyFissionTape 
   rw [← hs, ← hl] at b2
   rw [← hl] at b1
   have units : ∀ {x y : UInt64}, ((a.limit : Int) - x.toNat = a.limit - y.toNat) → x = y := fun h => UInt64.toNat.inj (by omega)
-  rcases a2 with ⟨Ma, r1, s1⟩ | ⟨⟨k, r1⟩, c1, -⟩ <;> rcases b2 with ⟨Mb, r2, s2⟩ | ⟨⟨k', r2⟩, c2, -⟩ <;> rw [r1] at r2 <;> injection r2 with r2
+  rcases a2 with ⟨-, Ma, r1, s1⟩ | ⟨⟨k, r1⟩, c1, -⟩ <;> rcases b2 with ⟨-, Mb, r2, s2⟩ | ⟨⟨k', r2⟩, c2, -⟩ <;> rw [r1] at r2 <;> injection r2 with r2
   · injection r2 with e1 e2
     subst e1
     exact ⟨units e2, .inr ⟨Ma, s1, s2⟩⟩

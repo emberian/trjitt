@@ -290,6 +290,8 @@ Only a trace that was proved is stored; `TrjittPathStats.n_unproved` counts the 
 
 `tests/fission_cert_mutations.c` changes real certificates in one place: every changed store, constant and unit count is refused; a dropped guard is refused unless the theorem holds without it.
 
+The error a certificate names is checked as well: a trace that reports an error for a transaction that ends well is refused, and so is the opposite.
+
 Outside the theorem: that a transaction on a trace has its shape, which the store compares; what the runtime checks around programs (fee, rent, balances, who may write to an account); and the native code that `sim/pool_fission_jit.c` makes of a tape.
 
 ### Accounts that need no order

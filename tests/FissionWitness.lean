@@ -17,7 +17,8 @@ def main : IO UInt32 := do
   let mut bad : UInt32 := 0
   for (name, c, want) in [("recording at 10", certOf tape 6 #[] 0, true), ("recording at 3", certOf low 4 #[] 1, true),
       ("no guard", certOf noGuard 6 #[] 0, false), ("another store", certOf badStore 6 #[] 0, false), ("too wide a range", certOf badWindow 6 #[] 0, false),
-      ("other units", certOf tape 7 #[] 0, false), ("another result", certOf low 4 #[] 2, false)] do
+      ("other units", certOf tape 7 #[] 0, false), ("another result", certOf low 4 #[] 2, false),
+      ("an error where there is none", certOf tape 6 #[] 1, false), ("no error where there is one", certOf low 4 #[] 0, false)] do
     let got := certify? #[prog] c
     let ok := got.isOk == want
     IO.println s!"{if ok then "ok  " else "FAIL"} {name}: {match got with | .ok _ => "certified" | .error e => "refused, " ++ e}"

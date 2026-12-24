@@ -4,7 +4,7 @@
 
 `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` no longer have to leave compiled code.
 [`Arm64MemRoutine.lean`](../Trjitt/Backend/Arm64MemRoutine.lean) stands in front of the syscall helper of every image that
-has syscalls: 426 words, once, without relocations. It answers a call when
+has syscalls: 430 words, once, without relocations. It answers a call when
 
 * the host allows it for this run: `ctx->halt_pc` is `2^64 - 2` (`TRJITT_HOST_ANSWER_MEM`);
 * the charge is the base charge of 10 units (1 to 2,749 bytes) and the meter covers it;

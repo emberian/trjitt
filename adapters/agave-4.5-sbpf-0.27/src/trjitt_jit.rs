@@ -479,11 +479,19 @@ impl BlockProfile {
     /// Whether the next run is one to record.
     #[inline]
     fn wants_run(&self) -> bool {
-        self.runs_left.load(Ordering::Relaxed) != 0
-            && self
-                .runs_left
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
+        let mut left = self.runs_left.load(Ordering::Relaxed);
+        while left != 0 {
+            match self.runs_left.compare_exchange_weak(
+                left,
+                left - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
     }
 
     fn add(&self, kind: u32, starts: &[u32]) {

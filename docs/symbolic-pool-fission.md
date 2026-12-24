@@ -13,7 +13,7 @@ No program is named in either method. The swap arithmetic, the fee tiers and the
 
 | | Proved in Lean | Tested |
 | :--- | :--- | :--- |
-| Split execution | The three-phase method as a model (`split_fission_batch_sound`), and an extractor for programs without inner calls (`concolic_fission_extract_sound`) | The C engine, against execution in order |
+| Split execution | The three-phase method, for whole transactions with the calls between their programs, made from certified traces (`certified_cpi_batch_fission_sound`) | The C engine, against execution in order |
 | Synthesized traces | Every single trace, before it may run (`certifyFissionTape_sound`) | The recorder, the comparison of forms, the native code of whole-transaction traces |
 | A chain of transactions on private copies, committed once | That it is the chain in order (`window_serial`) | The C that takes the fee, compares shapes and copies accounts |
 | Code of a trace, for a program without inner calls | The code, for every trace (`kept_sound`) and as machine code (`image_x64`, `image_arm64`) | Gathering its inputs and writing its results |
@@ -59,9 +59,13 @@ The result is a **tape**: a list of operations on values, with guards, stores an
 
 **Checking members, parallel.** A transaction may use a recording only if every guard on its own bytes holds and every derivation is answered as the recording needs. The pre tapes of all recordings of a class are merged into one, which computes shared expressions once and leaves the set of recordings ruled out. Derivations are answered in bulk: when the address is known, hashing finds the bump that gives it, and what remains are claims "this hash is a curve point" and "this one is not". Those are settled for thousands of hashes at a time by the Legendre symbols of 64 random products; a wrong claim passes with probability 2^-64, and a wrong one is identified and its search repeated exactly (`sim/pool_fission_pda.c`).
 
-**More recordings.** The batch is walked in order on a copy of the shared bytes. Transactions that no recording holds for are told apart by the guards that fail, one of each kind is recorded on the bytes it saw, several side by side, and the walk goes on. A transaction is recorded only when, at the rate seen, about eight others like it are still to come. That is how a swap that fails its minimum output, or one in the next fee tier, gets a recording and not a full execution.
+**More recordings.** The batch is walked in order on a copy of the shared bytes. Transactions that no recording holds for are told apart by the guards that fail, one of each kind is recorded on the bytes it saw, several side by side, and the walk goes on. A transaction is recorded only when, at the rate seen, about eight others like it are still to come. That is how a swap that fails its minimum output, or one in the next fee tier, gets a recording and not a full execution. A round of recording as a whole has to be worth it too: at least 64 transactions like those it is for must still be to come.
 
-**Phase 2, one thread.** If the guards of a recording hold on the current shared bytes, its stores are applied. If none holds, the transaction is executed in full (`trjitt_sim_transaction_with_state`). When that changes a byte that folds took as constant, or the form of a shared account, transactions that name the account are executed in full from there on; the others are not affected.
+A class of fewer than eight members gets only the three recordings of its family that have held most often. Folding a recording for a class takes a fraction of a millisecond's work, however few the members are, and executing one transaction takes less than folding twenty. Two transactions that name an account of one of them are such a class each.
+
+**Failures that need no Phase 2, parallel.** What no recording holds for has to be executed, and mostly it fails. So the engine executes it here already, on all threads, with the bytes that recorded paths change taken out of the programs' memory (`trjitt_sim_transaction_blind`). A run that ends in an error and never missed one of these bytes ends like that at its turn, and all that Phase 2 does is take the fee. The same goes for a payer that cannot pay the fee. If a full execution in Phase 2 changes any other byte of a shared account, the results of transactions that name it are thrown away. This only helps with programs that look at a transaction's own accounts first. PumpSwap reads all of its accounts, the pool's vaults among them, before it checks any. So the engine tries 32 transactions and goes on only if enough of them come out decided. A message that names an account twice is refused without running anything, as in Agave (`AccountLoadedTwice`).
+
+**Phase 2, one thread.** If the guards of a recording hold on the current shared bytes, its stores are applied. If none holds, and Phase 1 has not decided it, the transaction is executed in full (`trjitt_sim_transaction_with_state`). When that changes a byte that folds took as constant, or the form of a shared account, transactions that name the account are executed in full from there on; the others are not affected.
 
 **Phase 3, parallel.** Own accounts take the recorded image with the member's own bytes and the computed ones filled in. Compute units are the recorded number corrected by what the callees, the choices and the bump searches cost on the actual values. A transaction that would run past its budget is sent back to Phase 2 for full execution.
 
@@ -75,8 +79,8 @@ The result is a **tape**: a list of operations on values, with guards, stores an
 |---|---:|---:|---:|---:|---:|---:|---:|
 | A user per transaction | 65,536 | 51,876 | 12,699 | 961 | 23 | 229,398 (15.7 MB of data) | 0 |
 | A user per transaction | 16,384 | 13,004 | 3,167 | 213 | 22 | 57,396 | 0 |
-| A user per transaction, who pays the fee | 16,384 | 12,216 | 2,974 | 1,194 | 1,188 | 73,779 | 0 |
-| A user per transaction, half of them attackers | 16,384 | 8,018 | 2,078 | 6,288 | 3,762 | 55,697 | 0 |
+| A user per transaction, who pays the fee | 16,384 | 12,216 | 2,974 | 1,194 | 23 | 73,779 | 0 |
+| A user per transaction, half of them attackers | 16,384 | 9,165 | 2,132 | 5,087 | 1,039 | 55,250 | 0 |
 | 64 wallets | 16,384 | 13,021 | 3,363 | 0 | 4 | 284 | 0 |
 | 16 wallets | 65,536 | 52,562 | 12,974 | 0 | 0 | 92 | 0 |
 | 16 wallets, fee payer runs dry | 65,536 | 40,103 | 16,040 | 9,393 | 15,536 | 92 | 0 |
@@ -84,11 +88,11 @@ The result is a **tape**: a list of operations on values, with guards, stores an
 
 "Differences" counts transactions whose error kind, instruction index, custom code, compute units or fee differ, plus accounts whose existence, owner, lamports, length or any data byte differ. Runs without the native-division table, with every tape interpreted, and with native code and interpreter side by side give the same zeros.
 
-**Attackers** name the wrong account or an account with the wrong contents: a token account of another owner or mint, an address that is not the derived one, the address of a lower bump, the pool's own vault as the user's account, a neighbour's account, a frozen one, one a byte short, one owned by the System program, the user itself as token account, a random bit flipped in the account or in the instruction, a user with next to no lamports, an amount of any magnitude. In the batch above 8,267 transactions do one of these; 4,902 of them still run on a recording, most often that of their own failure, and every outcome is the in-order one.
+**Attackers** name the wrong account or an account with the wrong contents: a token account of another owner or mint, an address that is not the derived one, the address of a lower bump, the pool's own vault as the user's account, a neighbour's account, a frozen one, one a byte short, one owned by the System program, the user itself as token account, a random bit flipped in the account or in the instruction, a user with next to no lamports, an amount of any magnitude, a message that names an address twice. In the batch above 8,325 transactions do one of these; 6,844 of them still run on a recording, most often that of their own failure, and every outcome is the in-order one.
 
-**Synthetic programs.** `tests/pool_fission_synthetic.c` asks what real swaps rarely do: a CPI on the account whose address the user's account data names, with and without a signer privilege; which of two addresses is lower; where a derived address that is nobody's account falls against a word every transaction rewrites; a hash of an address, which no recording can follow. 26,624 transactions, 0 differences.
+**Synthetic programs.** `tests/pool_fission_synthetic.c` asks what real swaps rarely do: a failure decided in Phase 1 that a later write to the shared account changes; a CPI on the account whose address the user's account data names, with and without a signer privilege; which of two addresses is lower; where a derived address that is nobody's account falls against a word every transaction rewrites; a hash of an address, which no recording can follow. 26,624 transactions, 0 differences.
 
-**The tests can fail.** Ten builds with one thing broken each (a division result, a comparison in the code generator, the address solver accepting any address or skipping its claims, a dropped guard, all guards dropped, bump costs or own bytes left out, a miscounted basic block, unguarded address comparisons) are each noticed by at least one run; the last only by the synthetic programs, which is why they exist. A table that wrongly claims a callee divides is noticed at run time: Phase 3 compares every native evaluation with the callee's own code, and the batch is reduced again without the table.
+**The tests can fail.** Ten builds with one thing broken each (a division result, a comparison in the code generator, the address solver accepting any address or skipping its claims, a dropped guard, all guards dropped, bump costs or own bytes left out, a miscounted basic block, unguarded address comparisons) are each noticed by at least one run; the last only by the synthetic programs, which is why they exist. So are six more, which break what Phase 1 decides: no bytes hidden, a run that missed one believed, a fee not taken from a shared payer or from the transaction's own, a later write not noticed, recordings admitted without their check. A table that wrongly claims a callee divides is noticed at run time: Phase 3 compares every native evaluation with the callee's own code, and the batch is reduced again without the table.
 
 `gpu/pool_fission/fission_ref.c` is a second implementation of the reduce tape's semantics with no part of the engine linked in. On a recorded batch of 16,384 transactions from 16 wallets (`FISSION_DUMP`) it agrees with the engine on every recording used, every shared word read and every final shared byte.
 
@@ -131,7 +135,16 @@ Each row is the second batch on an engine that is kept between batches (`trjitt_
 
 **Where the rest goes.** One core of the server spends per transaction 0.85 µs on grouping (reading the accounts), 0.8 µs on two address derivations, 0.6 µs on the merged pre tape and 0.3 µs on Phase 3. Those parts are parallel, though memory-bound, so they stop scaling before the threads run out. Recording is not: a batch of 65,536 needs 24 recordings of 0.8 ms in 6 rounds that wait for each other, plus the walk itself, 20 to 30 ms together. That is why 16 threads are not much faster than 8, and why a batch of 16,384 reaches lower rates than one of 65,536.
 
-**Attackers cost what they cost in order.** A transaction that names an account twice, or of which there are too few to record, is executed in full, at the in-order price of 60 to 90 µs, in the part that is serial. The attack batch above (16,384 transactions, half of them attackers) runs 2.5 times as fast as in order on 8 threads of the server; with one attacker in ten it is 6.9 times.
+**Attackers cost more than they pay for in work, but less than they did.** The same batches of 16,384 on the engine before and after commit `42cb29c`, medians of five runs on three isolated cores at 4 GHz (Ryzen AI 9 HX PRO 370), one thread each:
+
+| Attackers | In order | Before | | After | | Phase 1 | Phase 2 | Executed in full |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| none | 894 ms | 39.7 ms | 22.7× | 38.7 ms | 23.1× | 33.4 → 32.6 ms | 4.0 → 4.0 ms | 34 → 34 |
+| one in ten | 879 ms | 91.5 ms | 9.6× | 80.0 ms | 11.0× | 68.4 → 63.0 ms | 20.1 → 14.0 ms | 509 → 250 |
+| half | 781 ms | 343.7 ms | 2.3× | 174.8 ms | 4.5× | 274.5 → 118.0 ms | 65.4 → 53.8 ms | 1,711 → 1,039 |
+| half, each paying its own fee | 723 ms | 394.0 ms | 1.9× | 255.6 ms | 2.8× | 109.2 → 122.7 ms | 267.5 → 126.9 ms | 6,240 → 2,106 |
+
+Most of what half a batch of attackers cost was not the serial phase but folding: every recording for each of some 1,900 classes with one member. What is left is recording (39 ms), folding (69 ms) and the serial execution of what no recording holds for (50 ms). These fail in more ways than it pays to record: random amounts, random bytes in the instruction or the account. They cannot be decided ahead, because PumpSwap has copied the vaults' balances by then.
 
 ## Phase 2 on a GPU
 
@@ -313,8 +326,12 @@ Of 49 traces recorded from captured mainnet transactions 48 were certified; the 
 What this does not say:
 
 - **It is about a trace, not about a program.** A transaction that no certified trace holds for has no roles. So a scheduler that lets transactions pass each other has to find out while it executes them whether they were on such a trace, and must be able to run them again if not.
-- The runtime's own look at a balance, for the fee and for rent, is outside the theorem.
-- Nothing uses the roles yet. That the order of whole transactions does not matter is proved for batches in [`AlgebraicFastLane.lean`](../Trjitt/Decompile/AlgebraicFastLane.lean) from a law for each execution (`LawAt`). `certified_shift` has the content of that law, but on the traces' flat memory. The step between the two is not proved.
+- The runtime's own look at a balance for rent is outside the theorem.
+- Nothing uses the roles yet.
+
+**Whole batches.** `certified_shift_abelian_batch_sound` ([`ShiftBatchBridge.lean`](../Trjitt/Decompile/ShiftBatchBridge.lean)) says what the roles are good for. Take any set of balances, lamports and token amounts of any accounts, and any set of accounts that are only kept. Transactions that conflict on nothing else may run beside each other, each on the same starting balances (`base`), if each runs on a certified trace that only moves these balances. The bank is then the one of execution in order, with the sum of what each has moved, and so are all outcomes. The balances must stay at least `base` and within 64 bits in the order of the batch, and no such account may end without lamports. The fee is inside the theorem, so transactions of one payer are covered.
+
+One thing the roles do not say by themselves: an account that a trace *keeps* may still be read by it. If other transactions of the batch move its balance, this one has to pass the same check for it (`MovesOnly.moves`).
 
 ### From a trace to proved code
 
@@ -367,7 +384,18 @@ A third method starts from the program instead of its runs: `SlotSpecialize` rem
 
 A recording is the execution of one transaction with the shared bytes, the addresses and the varying words left as unknowns. Every place where an unknown could have changed what happened (a branch, a faulting division, an address, a length, a comparison of addresses, what a syscall or the engine did with it) is either followed as an expression, recorded as a derivation to be repeated, or pinned by a guard, or there is no recording. What is concrete is equal in every member of a family, because the grouping compares it. So for any member and any shared bytes on which guards and derivations hold, executing the transaction takes the same instructions, makes the same syscalls and CPIs with the same engine verdicts, and leaves what the expressions say. The fold replaces only reads of bytes nothing writes, and a full execution that changes one stops the use of the folds that relied on it. Two steps are probabilistic: hashes are taken to be free of collisions, as everywhere on chain, and a batch of curve-point claims passes with a wrong one with probability 2^-64.
 
-For split execution, Lean proves this argument about a model. `split_fission_batch_sound` ([`PoolFission.lean`](../Trjitt/Decompile/PoolFission.lean)): pre, reduce and post with fallback equal sequential execution whenever each transaction's reduce step is right. `concolic_fission_extract_sound` ([`PoolFissionSlice.lean`](../Trjitt/Decompile/PoolFissionSlice.lean)): for the extractor defined there over `Sbpf.runFuel`, a digest whose guards hold reproduces the run. That the C recorder is that extractor in general is not mechanized, and neither are its code generator and what it adds for a batch (families, folding, the bulk answers to derivations). Those rest on the argument above and on the tests.
+For split execution, Lean proves the method for whole transactions, on the bank:
+
+- `split_fission_batch_sound` ([`PoolFission.lean`](../Trjitt/Decompile/PoolFission.lean)): pre, reduce and post with fallback equal sequential execution whenever each transaction's three parts are right.
+- `cut_sound` ([`FissionCut.lean`](../Trjitt/Decompile/FissionCut.lean)): a trace's tape, with a label for each operation that says in which phase it runs. If the labels pass a check (`cutOk`), the three passes together are the tape. The first and the last pass see the transaction's own accounts only, the second the shared ones only.
+- `certified_cpi_batch_fission_sound` ([`CpiBatchFission.lean`](../Trjitt/Decompile/CpiBatchFission.lean)): so transactions of several instructions, whose programs call each other, the System program and the Token programs, may be executed in three phases, each on certified traces that were cut, for success or for failure. Bank and outcomes are those of execution in order. A transaction for which no trace holds is executed in full, in Phase 2. The fee is part of it, and the payer may be shared. The theorem holds for every runtime that does what the reference machine does, where that has an answer (`Runs`).
+- `certified_cpi_batch_decided_sound`: a failure that nothing shared has a part in is decided in Phase 1, and Phase 2 may skip it as long as the shared accounts keep their owners and lengths.
+
+The hypotheses are met by real traces. Of 39 certificates recorded from mainnet transactions of four venues, every one has a cut that passes the check when all accounts but the signers' are shared. With only the accounts shared that the trace writes, all but one do: that swap reads a byte of another account at a place that depends on the pool. In a cut PumpSwap trace of 6,776 operations 1,133 are left for Phase 2. (The engine folds what is constant in the batch, and is left with some 240.) `tests/CpiBatchFission.lean` runs both sides of the theorem on batches of a small program.
+
+Not proved is that the C engine computes this fission: its recorder, code generator, and what it adds for a batch (families, folding, the bulk answers to derivations, the runs with bytes hidden). Those rest on the argument above and on the tests. What the runtime checks around programs is outside, as for a [single trace](#the-certificate), and so is which instruction failed.
+
+An older theorem starts from programs and not from recordings. `concolic_fission_extract_sound` ([`PoolFissionSlice.lean`](../Trjitt/Decompile/PoolFissionSlice.lean)): for the extractor defined there over `Sbpf.runFuel`, a digest whose guards hold reproduces the run. It is for transactions of one instruction without inner calls.
 
 For synthesized traces the recorder does not matter, because each trace is certified.
 

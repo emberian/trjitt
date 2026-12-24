@@ -1716,7 +1716,8 @@ impl TrjittJitProgram {
         };
         if status != 0 || prog.is_null() {
             return Err(match status {
-                -7..=-2 => EbpfError::UnsupportedInstruction,
+                // -7 is no verdict on the program: there is no native code for it.
+                -6..=-2 => EbpfError::UnsupportedInstruction,
                 _ => EbpfError::JitNotCompiled,
             });
         }

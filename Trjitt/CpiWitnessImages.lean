@@ -6,7 +6,7 @@ import Trjitt.Backend.X64LoopSuperblockWitness
 /-!
 # The images of the two programs
 
-`small_x64`, `small_arm64`: they are small enough for every branch to reach its target. The kernel evaluates what the full pipeline makes of the programs and what the
+`small_x64`, `made_arm64`: the x86-64 images are small enough, and on ARM64 there are images. The kernel evaluates what the full pipeline makes of the programs and what the
 emitters keep of it.
 -/
 
@@ -100,35 +100,34 @@ theorem small_x64 (c : Bool) : 3 * ((programs c).image 2).code.size < 2 ^ 31 := 
 
 /-! ### Their sizes on ARM64 -/
 
-theorem caller_bytes : (Arm64Driver.fin callerIr (planFor callerIr)).1.bytes.size < 2 ^ 20 := by decide +kernel
+theorem caller_bytes : 0 < (Arm64Driver.fin callerIr (planFor callerIr)).1.bytes.size ∧ (Arm64Driver.fin callerIr (planFor callerIr)).1.bytes.size < 2 ^ 20 := by decide +kernel
 theorem caller_keys : Arm64TargetCompile.keyFree callerIr = true := by decide +kernel
 
-theorem callee_bytes : (Arm64Driver.fin calleeIr (planFor calleeIr)).1.bytes.size < 2 ^ 20 := by decide +kernel
+theorem callee_bytes : 0 < (Arm64Driver.fin calleeIr (planFor calleeIr)).1.bytes.size ∧ (Arm64Driver.fin calleeIr (planFor calleeIr)).1.bytes.size < 2 ^ 20 := by decide +kernel
 theorem callee_keys : Arm64TargetCompile.keyFree calleeIr = true := by decide +kernel
 
-/-- An image that is compiled as the optimizer left it, and small. Stated for any program, so that nobody compares two images by running the compiler. -/
-theorem fits_of_ir {T : Text} {ir : PackedIrProg} (e : T.ir .full = ir) (h1 : (Arm64Driver.fin ir (planFor ir)).1.bytes.size < 2 ^ 20)
-    (h2 : Arm64TargetCompile.keyFree ir = true) (s : Arm64AdequacyBundle.Arm64Site) :
-    Arm64AdequacyBundle.codeFits s ((⟨T, .full, #[]⟩ : CpiNative.Program).image 1) := by
+/-- A small program is compiled as the optimizer left it. Stated for any program, so that nobody compares two images by running the compiler. -/
+theorem made_of_ir {T : Text} {ir : PackedIrProg} (e : T.ir .full = ir)
+    (h1 : 0 < (Arm64Driver.fin ir (planFor ir)).1.bytes.size ∧ (Arm64Driver.fin ir (planFor ir)).1.bytes.size < 2 ^ 20) (h2 : Arm64TargetCompile.keyFree ir = true) :
+    ((⟨T, .full, #[]⟩ : CpiNative.Program).image 1).code.size ≠ 0 := by
   subst e
-  have hs : (Arm64Emit.compileArm64 (T.ir .full) (planFor (T.ir .full))).code.size < 2 ^ 20 := by
+  have hz : (Arm64Emit.compileArm64 (T.ir .full) (planFor (T.ir .full))).code.size = (Arm64Driver.fin (T.ir .full) (planFor (T.ir .full))).1.bytes.size := by
     rw [Arm64ProgramWitness.compiled_image]
     unfold Arm64Driver.image
-    rw [Arm64Emit.applyArm64Fixups_size]; exact h1
+    rw [Arm64Emit.applyArm64Fixups_size]
   have hf : (Arm64TargetCompile.keyFree (T.ir .full) && Arm64CoverCheck.outputB (T.ir .full) (planFor (T.ir .full))) = true := by
-    rw [h2, Arm64CoverCheck.outputB_of_small (T.wf .full) (T.canon .full).laid hs]; rfl
-  refine Arm64AdequacyBundle.codeFits_of_small _ _ ?_
-  show (compileFor 1 #[] (T.ir .full) (planFor (T.ir .full))).code.size < 2 ^ 20
+    rw [h2, Arm64CoverCheck.outputB_of_small (T.wf .full) (T.canon .full).laid (by rw [hz]; exact h1.2)]; rfl
+  show (compileFor 1 #[] (T.ir .full) (planFor (T.ir .full))).code.size ≠ 0
   rw [compileFor_arm64]
-  show (Arm64TargetCompile.compileLaid #[] (T.ir .full) (planFor (T.ir .full))).code.size < 2 ^ 20
-  rw [Arm64TargetCompile.compile_fast hf]; exact hs
+  show (Arm64TargetCompile.compileLaid #[] (T.ir .full) (planFor (T.ir .full))).code.size ≠ 0
+  rw [Arm64TargetCompile.compile_fast hf, hz]; exact Nat.ne_of_gt h1.1
 
-theorem small_arm64 (c : Bool) (s : Arm64AdequacyBundle.Arm64Site) : Arm64AdequacyBundle.codeFits s ((programs c).image 1) := by
+theorem made_arm64 (c : Bool) : ((programs c).image 1).code.size ≠ 0 := by
   cases c
-  · rw [programs_caller]; exact fits_of_ir caller_ir caller_bytes caller_keys s
-  · rw [programs_callee]; exact fits_of_ir callee_ir callee_bytes callee_keys s
+  · rw [programs_caller]; exact made_of_ir caller_ir caller_bytes caller_keys
+  · rw [programs_callee]; exact made_of_ir callee_ir callee_bytes callee_keys
 
 #trjitt_verify_axioms small_x64
-#trjitt_verify_axioms small_arm64
+#trjitt_verify_axioms made_arm64
 
 end Trjitt.CpiWitness

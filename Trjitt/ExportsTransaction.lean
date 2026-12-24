@@ -38,7 +38,7 @@ theorem Text.tx_runs (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o)
 
 /-- **ARM64**, the same. -/
 theorem Text.tx_runs_arm64 (ra : BitVec 64) {P : Arm64ProgramSim.TxPlacement}
-    (hcode : Arm64AdequacyBundle.codeFits (Arm64ProgramWitness.siteOf P ra) (compileFor 1 order (T.ir o) (planFor (T.ir o))))
+    (hcode : (compileFor 1 order (T.ir o) (planFor (T.ir o))).code.size ≠ 0)
     (hP : P.Wf (compileFor 1 order (T.ir o) (planFor (T.ir o))).code T.cfg vm.mem)
     (S : TxStarts (liftVerifiedProgramWithRaw T.prog T.text) vm) (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt code vmF) :
     Arm64ProgramWitness.TxRunsMemAt P T.ver (compileFor 1 order (T.ir o) (planFor (T.ir o))).code hsys cow ra vm code vmF := by

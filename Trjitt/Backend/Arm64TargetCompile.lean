@@ -13,6 +13,7 @@ import Trjitt.Backend.X64LiftedText
 `laidAdequate`: any well-formed program without a comparison of two keys at once, planned in the order of any hint, once its branches reach. No block of it is looked at.
 `compileArm64Target` compiles such a program as the optimizer left it. Any other is compiled from its text, without the optimizer. That the program came from its text is computed and not assumed: `recover`
 verifies the text again, and compares the program with what the pipelines make of it.
+If a branch does not reach there either, the compiler gives no image. So an image is adequate because it is there: `targetAdequate` asks for nothing else.
 `pipeline_adequate`: every verified text, of every version, without the optimizer or through either pipeline.
 -/
 
@@ -50,11 +51,6 @@ def laidAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (can
     have F := output_fits fits
     emptyAdequate wf canon.toMachPlanWf he ⟨Nat.lt_trans F.1 (by decide), F.2.1⟩ F.2.2
   else adequateFor (covered_of_laid wf canon (Bool.eq_false_iff.mpr he) nokey fits)
-
-/-- An unoptimized program has none. -/
-def plainAdequate {ir : PackedIrProg} (order : Array UInt32) (wf : TargetIrWf ir) (P : Plain ir) {s : Arm64Site} (hcode : codeFits s (compileArm64 ir (planIn order ir))) :
-    AdequateFor ir (planIn order ir) :=
-  laidAdequate wf (planIn_laid order wf) (plain_keyless P) (hcode.2.elim (outputB_of_small wf (planIn_laid order wf)) fun h => h _ _ rfl)
 
 /-! ## 2. Where a program came from -/
 
@@ -114,9 +110,37 @@ theorem recover_source {ir b : PackedIrProg} (wf : TargetIrWf ir) (h : recover i
 theorem compile_fast {order : Array UInt32} {ir : PackedIrProg} {plan : MachPlan} (h : (keyFree ir && outputB ir plan) = true) : compileLaid order ir plan = compileArm64 ir plan := by
   unfold compileLaid; rw [ite_eq_left h]
 
-theorem compile_source {order : Array UInt32} {ir b : PackedIrProg} {plan : MachPlan} (h : (keyFree ir && outputB ir plan) = false) (hr : recover ir = some b) :
-    compileLaid order ir plan = compileArm64 b (planIn order b) := by
-  unfold compileLaid; rw [ite_eq_right (by rw [h]; decide), hr]
+theorem compile_source {order : Array UInt32} {ir b : PackedIrProg} {plan : MachPlan} (h : (keyFree ir && outputB ir plan) = false) (hr : recover ir = some b)
+    (hb : outputB b (planIn order b) = true) : compileLaid order ir plan = compileArm64 b (planIn order b) := by
+  unfold compileLaid imageB; rw [ite_eq_right (by rw [h]; decide), hr]; dsimp only; rw [ite_eq_left hb]
+
+/-- An image comes from the program itself, or from its text, and its branches reach. -/
+theorem compiled_from {order : Array UInt32} {ir : PackedIrProg} {plan : MachPlan} (h : (keyFree ir && outputB ir plan) = false) (hcode : (compileLaid order ir plan).code.size ≠ 0) :
+    ∃ b, recover ir = some b ∧ outputB b (planIn order b) = true := by
+  unfold compileLaid imageB at hcode
+  rw [ite_eq_right (by rw [h]; decide)] at hcode
+  cases hr : recover ir with
+  | none => rw [hr] at hcode; exact absurd rfl hcode
+  | some b =>
+    rw [hr] at hcode
+    dsimp only at hcode
+    cases hb : outputB b (planIn order b) with
+    | true => exact ⟨b, rfl, hb⟩
+    | false => rw [ite_eq_right (by rw [hb]; decide)] at hcode; exact absurd rfl hcode
+
+/-- Whatever it answers is under 2 GiB. -/
+theorem target_small (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : (compileArm64Target order ir plan).code.size < 2 ^ 31 := by
+  unfold compileArm64Target
+  generalize X64Safe.laid order ir plan = p
+  unfold compileLaid imageB
+  have z : refused.code.size < 2 ^ 31 := by decide
+  split
+  · rename_i h; exact Arm64ProgramWitness.image_fits (Bool.and_eq_true_iff.mp h).2
+  · split
+    · split
+      · rename_i h; exact Arm64ProgramWitness.image_fits h
+      · exact z
+    · exact z
 
 /-! ## 4. The bundle, for an image -/
 
@@ -167,20 +191,19 @@ def ofSource {ir b : PackedIrProg} (R : Source ir b) {art : CompiledArtifact} {v
   side := fun s _ host hsys hn hq _ _ ⟨_, h, _, fuel, vm0, he, r1, r2⟩ =>
     (A.side s host hsys hn hq h).trans (X64HostOracle.HostSide.of_eq (ReturnData.same_side (fun sys hs => R.runs sys hs _ _ he) hsys.pcWf hq r1 r2)).symm
 
-/-- **What the compiler makes of a program is adequate**, if it compares no two keys at once and its branches reach, or if it comes from its text. -/
-def targetAdequate (order : Array UInt32) {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan)
-    (h : (keyFree ir && outputB ir plan) = true ∨ (recover ir).isSome = true) {s : Arm64Site} (hcode : codeFits s (compileLaid order ir plan)) :
+/-- **What the compiler makes of a program is adequate**, if it makes anything. -/
+def targetAdequate (order : Array UInt32) {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan) (hcode : (compileLaid order ir plan).code.size ≠ 0) :
     AdequateImage (compileLaid order ir plan) ir.version ir.cfg ir :=
   match hf : keyFree ir && outputB ir plan with
   | true => compile_fast (order := order) hf ▸ ofFor (laidAdequate wf canon (keyFree_sound (Bool.and_eq_true_iff.mp hf).1) (Bool.and_eq_true_iff.mp hf).2)
   | false =>
     match hr : recover ir with
-    | none => absurd h (by rw [hf, hr]; decide)
+    | none => absurd (compiled_from hf hcode) (by rw [hr]; rintro ⟨_, h, -⟩; cases h)
     | some b =>
       have R := recover_source wf hr
-      have e := compile_source (order := order) (plan := plan) (b := b) hf hr
-      have A := ofFor (plainAdequate order R.wf R.plain (e ▸ hcode))
-      e ▸ (ofSource R (R.version ▸ R.cfg ▸ A))
+      have hb : outputB b (planIn order b) = true := by obtain ⟨c, h, hc⟩ := compiled_from hf hcode; rw [hr] at h; cases h; exact hc
+      have A := ofFor (laidAdequate R.wf (planIn_laid order R.wf) (plain_keyless R.plain) hb)
+      compile_source (order := order) (plan := plan) (b := b) hf hr hb ▸ (ofSource R (R.version ▸ R.cfg ▸ A))
 
 /-! ## 5. Both pipelines -/
 
@@ -226,7 +249,7 @@ theorem recover_pipeline (h : verifyProgramWithConfig ver text entry cfg = .ok p
     block the optimizer makes, laid out in the order of any hint. No coverage check is left as a hypothesis. -/
 def pipeline_adequate (hcfg : TargetConfigWf cfg) (h : verifyProgramWithConfig ver text entry cfg = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
     (o : Option OptPreset) (order : Array UInt32) {plan : MachPlan} (canon : LaidPlanWf packedSemantics (runPreset o (liftVerifiedProgramWithRaw prog text)) plan)
-    {s : Arm64Site} (hcode : codeFits s (compileArm64Target order (runPreset o (liftVerifiedProgramWithRaw prog text)) plan)) :
+    (hcode : (compileArm64Target order (runPreset o (liftVerifiedProgramWithRaw prog text)) plan).code.size ≠ 0) :
     AdequateImage (compileArm64Target order (runPreset o (liftVerifiedProgramWithRaw prog text)) plan) (runPreset o (liftVerifiedProgramWithRaw prog text)).version
       (runPreset o (liftVerifiedProgramWithRaw prog text)).cfg (runPreset o (liftVerifiedProgramWithRaw prog text)) :=
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ h hsz
@@ -235,14 +258,14 @@ def pipeline_adequate (hcfg : TargetConfigWf cfg) (h : verifyProgramWithConfig v
     · exact wf0
     · exact optimizePackedFusedFull_targetIrWf _ wf0 (fresh_lifted prog text)
     · exact optimizePackedQuick_targetIrWf _ wf0 (fresh_lifted prog text)
-  targetAdequate order wf (laid_wf order wf canon) (.inr (by rw [recover_pipeline h o]; rfl)) hcode
+  targetAdequate order wf (laid_wf order wf canon) hcode
 
 end
 
 #trjitt_verify_axioms laidAdequate
-#trjitt_verify_axioms plainAdequate
 #trjitt_verify_axioms recover_source
 #trjitt_verify_axioms targetAdequate
+#trjitt_verify_axioms target_small
 #trjitt_verify_axioms recover_pipeline
 #trjitt_verify_axioms pipeline_adequate
 

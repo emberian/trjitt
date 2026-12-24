@@ -593,13 +593,18 @@ structure Setting (X : γ → Program) (K : Runtime γ) (R : Hosts X K) : Prop w
   runtime : K.Wf
   starts  : Starts X K
   serves  : ∀ d c env hw, Arm64SlowMem.ServesFaults (R d c env hw)
-  small   : ∀ c s, codeFits s ((X c).image 1)
+  made    : ∀ c, ((X c).image 1).code.size ≠ 0
+
+/-- Every ARM64 image is under 2 GiB. -/
+theorem image_small (p : Program) : (p.image 1).code.size < 2 ^ 31 := by
+  unfold Program.image
+  rw [compileFor_arm64]; exact Arm64TargetCompile.target_small _ _ _
 
 /-- **An image can be placed and called** on every state its program may begin on. -/
-theorem enter (p : Program) (small : (p.image 1).code.size < 2 ^ 31) {v : VmState} (B : Begins p.text v) :
+theorem enter (p : Program) {v : VmState} (B : Begins p.text v) :
     ∃ (s : Arm64Site) (env : HostEnv) (m : ArmHostedState), Called s env p v m := by
   have hd : p.text.cfg.maxCallDepth < 2 ^ 31 := p.text.hcfg.callDepth_lt
-  have W := Arm64ProgramSim.txPlacement_wf (img := (p.image 1).code) hd small B.mem
+  have W := Arm64ProgramSim.txPlacement_wf (img := (p.image 1).code) hd (image_small p) B.mem
   have A := Arm64ProgramSim.txState_call (ra := 0#64) (cow := fun _ => false) B.mem W
   have P : Placed ⟨codeAt, ctxAt, frameBase p.text.cfg.maxCallDepth, 0#64⟩ ((Arm64ProgramSim.txPlacement p.text.cfg.maxCallDepth).env (p.image 1).code) p :=
     { wf := W.env, ctx := rfl, img := W.image, room := W.room, deep := W.deep
@@ -617,7 +622,7 @@ theorem one {R : Hosts X K} (Z : Setting X K R) (d : Nat) (ih : ∀ e, d = e + 1
   obtain ⟨hq, hb, hn⟩ := cpi_units (P := progs X) Z.runtime d c
   let host : Arm64Host p ((X c).image 1) (X c).text.ver (X c).text.cfg (cpi (progs X) K d c) :=
     ⟨env, N, h1 (Z.serves d c env _), hm.placed.wf, hm.placed.ctx, hm.placed.img, hm.placed.room, hm.placed.deep, hm.placed.place⟩
-  rcases image_arm64_ends (X c).text (X c).opt (Z.small c p) (cpi_targetWf Z.runtime d c) host hvm ⟨hm.call, hm.at', hm.side, fun _ => hm.stack⟩ hrun with ⟨k, m', r1, r2, r3, r4, r5⟩ | ⟨h3, h4⟩
+  rcases image_arm64_ends (X c).text (X c).opt (Z.made c) (cpi_targetWf Z.runtime d c) host hvm ⟨hm.call, hm.at', hm.side, fun _ => hm.stack⟩ hrun with ⟨k, m', r1, r2, r3, r4, r5⟩ | ⟨h3, h4⟩
   · refine ⟨k, m', r1, StepN.mono (fun s t hs => ?_) r2, r3, r4, fun e => r5 e hq hn⟩
     rcases hs with hs | ⟨hs, hs'⟩
     · exact .inl hs
@@ -635,7 +640,7 @@ theorem right {R : Hosts X K} (Z : Setting X K R) : ∀ d, Right X K R d := by
 where
   go (d : Nat) (ih : ∀ e, d = e + 1 → Right X K R e) : Right X K R d := fun c v B => by
     obtain ⟨code, w, h1, -⟩ := run_enough (p := progs X c) (cpi_units (P := progs X) Z.runtime d c).1 (cpi_units (P := progs X) Z.runtime d c).2.1 (enough v) v (by unfold enough; omega)
-    obtain ⟨p, env, m0, C⟩ := enter (X c) (Z.small c ⟨0, 0, 0, 0⟩).1 B
+    obtain ⟨p, env, m0, C⟩ := enter (X c) B
     obtain ⟨k, m1, -, r1, r2, r3, r4⟩ := one Z d ih c B.start C (by unfold enough; omega) h1
     exact ⟨p, env, m0, m1, k, C, r1, r2, by rw [h1]; exact shown_of r3 r4⟩
 
@@ -663,7 +668,7 @@ theorem exported {workers : UInt32} {o : OptPreset} {code : ByteArray} {startPc 
       p.text.text = Trjitt.LegacyRegistry.resolveLegacyCalls p.text.ver syscallKeys funcKeysAndPcs code ∧
       (compileCodeWithRegistriesCAbiPresetWorkers workers o code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize 0 syscallKeys funcKeysAndPcs order).2 = (p.image arch).code := by
   obtain ⟨T, h1, -, h2, h3, h4⟩ := registries_export hdepth hdepth' hframe hslots hOk
-  exact ⟨⟨T, o, orderOf order⟩, rfl, rfl, h1, h2, h3, h4⟩
+  exact ⟨⟨T, o, orderOf order⟩, rfl, rfl, h1, h2, h3, h4.1⟩
 
 #trjitt_verify_axioms X64.Shown.unique
 #trjitt_verify_axioms X64.contract

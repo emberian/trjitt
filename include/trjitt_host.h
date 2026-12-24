@@ -294,8 +294,11 @@ uint64_t trjitt_host_ctx_size(void);
 /* Verify + optimize + compile `code` (`code_len` bytes, multiple of 8) entered at `entry_pc`
  * for sBPF version `sbpf_ver` (0..3) to host-native code using standard defaults.
  * Returns 0 and stores the program in `*out`, or a negative status:
- *   -1 bad arguments / unsupported host, -2..-7 verifier rejection (`lean_svm_jit_verify_sbpf`
- *   codes), -8 empty native output, -10 runtime / mapping failure. */
+ *   -1 bad arguments / unsupported host, -2..-6 verifier rejection (`lean_svm_jit_verify_sbpf`
+ *   codes), -7 no native code, -8 empty native output, -10 runtime / mapping failure.
+ * -7 says nothing against the program: it is valid and has to be interpreted. ARM64 answers so
+ * when a branch of the image would not reach its target, which takes a block of a megabyte of
+ * code or more. None of 388 mainnet programs has one. */
 int64_t trjitt_host_compile(const uint8_t *code, uint64_t code_len, uint64_t entry_pc,
                             uint32_t sbpf_ver, TrjittHostProgram **out);
 

@@ -435,7 +435,8 @@ theorem compileCodeWithConfigCAbiPresetWorkers_image {workers : UInt32} {preset 
       verifyProgramWithConfig ver code startPc.toNat (mkAgaveConfig textVaddr maxCallDepth stackFrameSize gaps) = .ok prog ∧
       let ir := preset.pass.run (liftVerifiedProgramWithRaw prog code)
       (compileCodeWithConfigCAbiPresetWorkers workers preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps order).2 =
-        (compileFor arch (orderOf order) ir (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir))).code := by
+        (compileFor arch (orderOf order) ir (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir))).code ∧
+      (compileFor arch (orderOf order) ir (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir))).code.size ≠ 0 := by
   unfold compileCodeWithConfigCAbiPresetWorkers at hOk ⊢
   cases hv : Version.ofFlags sbpfVer with
   | none => simp [hv] at hOk; exact absurd hOk (by decide)
@@ -451,7 +452,7 @@ theorem compileCodeWithConfigCAbiPresetWorkers_image {workers : UInt32} {preset 
       refine ⟨ver, prog, rfl, hp, ?_⟩
       split
       · rename_i he; rw [ite_eq_left he] at hOk; exact absurd hOk (by decide)
-      · rfl
+      · rename_i he; exact ⟨rfl, fun h => he (by simp [ByteArray.isEmpty, h])⟩
 
 #trjitt_verify_axioms compileCodeCAbiPresetWorkers_eq
 #trjitt_verify_axioms compileCodeWithConfigCAbiPresetWorkers_eq

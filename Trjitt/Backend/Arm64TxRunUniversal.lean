@@ -48,7 +48,7 @@ variable {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {p
 theorem target_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23)
     (o : Option OptPreset) (order : Array UInt32) {ir : PackedIrProg} (hir : ir = runPreset o (liftVerifiedProgramWithRaw prog text))
     {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (ra : BitVec 64) {P : TxPlacement} {cow : Nat → Bool}
-    (hcode : codeFits (siteOf P ra) (compileArm64Target order ir (planOf ir))) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
+    (hcode : (compileArm64Target order ir (planOf ir)).code.size ≠ 0) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (hP : P.Wf (compileArm64Target order ir (planOf ir)).code cfg vm.mem) (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm)
     (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
     TxRunsMemAt P ver (compileArm64Target order ir (planOf ir)).code hsys cow ra vm code vmF := by
@@ -92,7 +92,7 @@ theorem target_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry 
 /-- **A Solana program**, with every built-in syscall. -/
 theorem target_solana_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23)
     (o : Option OptPreset) (order : Array UInt32) {ir : PackedIrProg} (hir : ir = runPreset o (liftVerifiedProgramWithRaw prog text)) (c : SyscallCfg) (ra : BitVec 64) {P : TxPlacement} {cow : Nat → Bool}
-    (hcode : codeFits (siteOf P ra) (compileArm64Target order ir (planOf ir))) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
+    (hcode : (compileArm64Target order ir (planOf ir)).code.size ≠ 0) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (hP : P.Wf (compileArm64Target order ir (planOf ir)).code cfg vm.mem) (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
     TxRunsMemAt P ver (compileArm64Target order ir (planOf ir)).code (solanaBuiltin_memorySyscalls c) cow ra vm code vmF :=
@@ -101,10 +101,10 @@ theorem target_solana_run_mem_at (verified : verifyProgramWithConfig ver text en
 /-- The same in the placement that serves every transaction. -/
 theorem target_solana_run_mem (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23)
     (o : Option OptPreset) (order : Array UInt32) {ir : PackedIrProg} (hir : ir = runPreset o (liftVerifiedProgramWithRaw prog text)) (c : SyscallCfg) (ra : BitVec 64) (cow : Nat → Bool)
-    (hcode : codeFits (siteOf (txPlacement cfg.maxCallDepth) ra) (compileArm64Target order ir (planOf ir))) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
+    (hcode : (compileArm64Target order ir (planOf ir)).code.size ≠ 0) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
     TxRunsMemAt (txPlacement cfg.maxCallDepth) ver (compileArm64Target order ir (planOf ir)).code (solanaBuiltin_memorySyscalls c) cow ra vm code vmF :=
-  target_solana_run_mem_at verified hcfg hsz o order hir c ra hcode fuel (txPlacement_wf hcfg.callDepth_lt hcode.1 S.mem) S hrun
+  target_solana_run_mem_at verified hcfg hsz o order hir c ra hcode fuel (txPlacement_wf hcfg.callDepth_lt (Arm64TargetCompile.target_small _ _ _) S.mem) S hrun
 
 end
 

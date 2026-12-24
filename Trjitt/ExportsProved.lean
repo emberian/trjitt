@@ -141,9 +141,9 @@ theorem image_x64 (T : Text) (o : OptPreset) {order : Array UInt32} (hcode : 3 *
         (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
   (image_x64_ends T o hcode hsys host hvm hm hrun).imp_left fun ⟨k, m', h1, h2, h3, h4, _⟩ => ⟨k, m', h1, h2, h3, h4⟩
 
-/-- **ARM64**, the same. A syscall that halts with `ok` would leave the memory open; `MemorySyscalls` has none. -/
+/-- **ARM64**, the same. The compiler gives no image where a branch would not reach, and the C interface answers that with a status that is not 0. A syscall that halts with `ok` would leave the memory open; `MemorySyscalls` has none. -/
 theorem image_arm64_ends (T : Text) (o : OptPreset) {order : Array UInt32} {s : Arm64AdequacyBundle.Arm64Site}
-    (hcode : Arm64AdequacyBundle.codeFits s (compileFor 1 order (T.ir o) (planFor (T.ir o)))) {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
+    (hcode : (compileFor 1 order (T.ir o) (planFor (T.ir o))).code.size ≠ 0) {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
     (host : Arm64AdequacyBundle.Arm64Host s (compileFor 1 order (T.ir o) (planFor (T.ir o))) T.ver T.cfg sys)
     {fuel : Nat} {vm vmF : VmState} {code : ExitCode} {m : Arm64AdequacyBundle.ArmHostedState} (hvm : T.Starts vm) (hm : Arm64AdequacyBundle.Entered host vm m)
     (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt code vmF) :
@@ -168,7 +168,7 @@ theorem image_arm64_ends (T : Text) (o : OptPreset) {order : Array UInt32} {s : 
 
 /-- **ARM64**, what the caller reads in the context alone. -/
 theorem image_arm64 (T : Text) (o : OptPreset) {order : Array UInt32} {s : Arm64AdequacyBundle.Arm64Site}
-    (hcode : Arm64AdequacyBundle.codeFits s (compileFor 1 order (T.ir o) (planFor (T.ir o)))) {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
+    (hcode : (compileFor 1 order (T.ir o) (planFor (T.ir o))).code.size ≠ 0) {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
     (host : Arm64AdequacyBundle.Arm64Host s (compileFor 1 order (T.ir o) (planFor (T.ir o))) T.ver T.cfg sys)
     {fuel : Nat} {vm vmF : VmState} {code : ExitCode} {m : Arm64AdequacyBundle.ArmHostedState} (hvm : T.Starts vm) (hm : Arm64AdequacyBundle.Entered host vm m)
     (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt code vmF) :
@@ -183,7 +183,7 @@ section
 variable {workers : UInt32} {o : OptPreset} {code : ByteArray} {startPc : UInt64} {sbpfVer arch : UInt32} {textVaddr : UInt64}
   {maxCallDepth stackFrameSize : UInt32} {syscallKeys funcKeysAndPcs order : ByteArray}
 
-/-- **What a status of 0 means**: the text verifies once its calls are resolved, and the bytes are the image `compileFor` makes of the program a pipeline makes
+/-- **What a status of 0 means**: the text verifies once its calls are resolved, there are bytes, and they are the image `compileFor` makes of the program a pipeline makes
     of it, whatever the layout hint. `image_x64` and `image_arm64` say what running that image does. -/
 theorem registries_export (hdepth : 0 < maxCallDepth.toNat) (hdepth' : maxCallDepth.toNat < 2 ^ 31) (hframe : stackFrameSize.toNat < 2 ^ 31)
     (hslots : code.size / 8 < 2 ^ 23)
@@ -191,17 +191,18 @@ theorem registries_export (hdepth : 0 < maxCallDepth.toNat) (hdepth' : maxCallDe
     ∃ T : Text, Version.ofFlags sbpfVer = some T.ver ∧ T.cfg = mkAgaveConfig textVaddr maxCallDepth stackFrameSize 0 ∧ T.entry = startPc.toNat ∧
       T.text = Trjitt.LegacyRegistry.resolveLegacyCalls T.ver syscallKeys funcKeysAndPcs code ∧
       (compileCodeWithRegistriesCAbiPresetWorkers workers o code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize 0 syscallKeys funcKeysAndPcs order).2 =
-        (compileFor arch (orderOf order) (T.ir o) (planFor (T.ir o))).code := by
+        (compileFor arch (orderOf order) (T.ir o) (planFor (T.ir o))).code ∧
+      (compileFor arch (orderOf order) (T.ir o) (planFor (T.ir o))).code.size ≠ 0 := by
   unfold compileCodeWithRegistriesCAbiPresetWorkers at hOk ⊢
   cases hv : Version.ofFlags sbpfVer with
   | none => rw [hv] at hOk; exact absurd (show (-2 : Int64).toUInt64 = 0 from hOk) (by decide)
   | some ver =>
   rw [hv] at hOk
   dsimp only at hOk ⊢
-  obtain ⟨ver', prog, hv', hp, hb⟩ := compileCodeWithConfigCAbiPresetWorkers_image hOk
+  obtain ⟨ver', prog, hv', hp, hb, hz⟩ := compileCodeWithConfigCAbiPresetWorkers_image hOk
   obtain rfl : ver = ver' := Option.some.inj (hv.symm.trans hv')
   exact ⟨⟨ver, _, _, _, prog, hp, mkAgaveConfig_targetWf _ _ _ hdepth hdepth' hframe, by rw [Trjitt.LegacyRegistry.resolveLegacyCalls_size]; exact hslots⟩,
-    rfl, rfl, rfl, rfl, hb⟩
+    rfl, rfl, rfl, rfl, hb, hz⟩
 
 end
 

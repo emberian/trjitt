@@ -197,7 +197,7 @@ A count of blocks is a native evaluation of a check that is proved sound, not a 
 
 ## 4. Open work
 
-1. **ARM64: two cases without a proof.** A fused comparison of two public keys, whose cold path is known to be wrong. And the reach of conditional branches in an image over 1 MiB: an island's stubs are not counted in its budget, and the shared tables behind the code have no bound. Programs with either are compiled without the optimizer. With both closed, `recover` and the test of the output go.
+1. **ARM64: two cases without a proof.** A fused comparison of two public keys, whose cold path is known to be wrong. And the reach of conditional branches in an image over 1 MiB: an island's stubs are not counted in its budget, and a block longer than an island needs far branches to its stubs. Programs with either are compiled without the optimizer, and one with such a block is not compiled (`-7`). With both closed, `recover` and the test of the output go.
 2. **ARM64: an instance of `VerifiedTarget`** for arbitrary programs of the intermediate form. There is only the statement for every output of the pipelines.
 3. **`Lazy`, `Compact` and 8-lane code, end to end.** The last needs a machine model of AVX-512. ARM64 has no generator for `Lazy` or `Compact`.
 4. **Specialization on real DeFi traffic.** Synthesized traces for concentrated-liquidity swaps, and for transactions that create, resize or close accounts. Merged trace graphs across calls between programs, and a host that runs them. Slot sysvars and derived addresses in partial evaluation. How the methods relate: [README](README.md#specializing-defi-four-methods-and-how-they-fit-together).

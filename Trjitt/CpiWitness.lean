@@ -30,7 +30,7 @@ theorem call_x64 (arch : X64Arch) : ∃ (a : X64Adequacy.X64Abi) (m m' : X64Adeq
   exact ⟨a, m, m', k, .of vm, C, h1, h2, X64.shown_of h3 h4, hd⟩
 
 theorem setting_arm64 : Arm64.Setting programs runtime fun _ _ _ hw => Arm64SlowMem.memoryHost _ _ hw own_memory :=
-  ⟨runtime_wf, starts, fun _ _ _ _ => Arm64SlowMem.memoryHost_serves _ _ _ own_memory, small_arm64⟩
+  ⟨runtime_wf, starts, fun _ _ _ _ => Arm64SlowMem.memoryHost_serves _ _ _ own_memory, made_arm64⟩
 
 /-- **The same on ARM64.** -/
 theorem call_arm64 : ∃ (p : Arm64AdequacyBundle.Arm64Site) (env : Arm64HostOracle.HostEnv) (m m' : Arm64AdequacyBundle.ArmHostedState) (k : Nat) (l : Left),
@@ -38,10 +38,9 @@ theorem call_arm64 : ∃ (p : Arm64AdequacyBundle.Arm64Site) (env : Arm64HostOra
     StepN (Arm64.machine programs runtime (fun _ _ _ hw => Arm64SlowMem.memoryHost _ _ hw own_memory) 1 false env) k m m' ∧
     Arm64AdequacyBundle.atCleanReturn p m' ∧ Arm64.Shown p env m' (.ok l) ∧ Done 988 l := by
   obtain ⟨vm, hrun, hd⟩ := guest_run
-  obtain ⟨p, env, m, C⟩ := Arm64.enter (programs false) (small_arm64 false p0).1 (begins false (d := before) (cu := 2000) rfl)
+  obtain ⟨p, env, m, C⟩ := Arm64.enter (programs false) (begins false (d := before) (cu := 2000) rfl)
   obtain ⟨k, m', -, h1, h2, h3, h4⟩ := cpi_image_arm64 setting_arm64 1 false (begins false rfl).start C units hrun
   exact ⟨p, env, m, m', k, .of vm, C, h1, h2, Arm64.shown_of h3 h4, hd⟩
-where p0 : Arm64AdequacyBundle.Arm64Site := ⟨0, 0, 0, 0⟩
 
 #trjitt_verify_axioms guest_run
 #trjitt_verify_axioms no_deeper

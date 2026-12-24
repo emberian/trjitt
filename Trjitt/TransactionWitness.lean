@@ -108,7 +108,7 @@ theorem moved_run_x64 (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o
 
 /-- **On ARM64**, for every placement. -/
 theorem moved_run_arm64 (ra : BitVec 64) {P : Arm64ProgramSim.TxPlacement}
-    (hcode : Arm64AdequacyBundle.codeFits (Arm64ProgramWitness.siteOf P ra) (compileFor 1 order (T.ir o) (planFor (T.ir o))))
+    (hcode : (compileFor 1 order (T.ir o) (planFor (T.ir o))).code.size ≠ 0)
     (hP : P.Wf (compileFor 1 order (T.ir o) (planFor (T.ir o))).code T.cfg (start 1000).mem) :
     ∃ vmF : VmState, vmF.getReg 0 = 7 ∧ vmF.cu = 995 ∧ vmF.mem.extRegions.size = 1 ∧ vmF.mem.extRegions[0]!.data.data = Array.replicate 56 0 ++ #[7, 0, 0, 0, 0, 0, 0, 0] ∧
       Arm64ProgramWitness.TxRunsMemAt P .v1 (compileFor 1 order (T.ir o) (planFor (T.ir o))).code (solanaBuiltin_memorySyscalls { vm := .forVersion .v1 }) (fun _ => true) ra

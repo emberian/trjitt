@@ -81,11 +81,11 @@ theorem Source.Text.unique {I : Source} {T U : ExportsProved.Text} (h : I.Text T
 
 /-- Every exported image is `compileFor`'s, for the handle's one text. -/
 theorem Export.image {I : Source} {arch : UInt32} {bytes : ByteArray} (h : Export I arch bytes) {T : ExportsProved.Text} (hT : I.Text T) :
-    ∃ o order, (compileFor arch order (T.ir o) (planFor (T.ir o))).code = bytes := by
+    ∃ o order, (compileFor arch order (T.ir o) (planFor (T.ir o))).code = bytes ∧ bytes.size ≠ 0 := by
   obtain ⟨workers, o, order, hOk, rfl⟩ := h
-  obtain ⟨U, h1, h2, h3, h4, h5⟩ := registries_export I.depth_pos I.depth_lt I.frame_lt I.slots hOk
+  obtain ⟨U, h1, h2, h3, h4, h5, h6⟩ := registries_export I.depth_pos I.depth_lt I.frame_lt I.slots hOk
   obtain rfl := hT.unique ⟨h1, h2, h3, h4⟩
-  exact ⟨o, _, h5.symm⟩
+  exact ⟨o, _, h5.symm, by rw [h5]; exact h6⟩
 
 /-- A handle with an exported version has a text: it verified. -/
 theorem Export.text {I : Source} {arch : UInt32} {bytes : ByteArray} (h : Export I arch bytes) : ∃ T, I.Text T := by
@@ -108,8 +108,7 @@ def ReturnsX64 (T : ExportsProved.Text) (sys : SyscallHandler) (bytes : ByteArra
 /-- The same on ARM64. -/
 def ReturnsArm64 (T : ExportsProved.Text) (sys : SyscallHandler) (bytes : ByteArray) (vm : VmState) : Prop :=
   ∃ art : CompiledArtifact, art.code = bytes ∧
-    ∀ {s : Arm64AdequacyBundle.Arm64Site}, Arm64AdequacyBundle.codeFits s art →
-    ∀ (host : Arm64AdequacyBundle.Arm64Host s art T.ver T.cfg sys) {fuel : Nat} {vmF : VmState} {code : ExitCode}
+    ∀ {s : Arm64AdequacyBundle.Arm64Site} (host : Arm64AdequacyBundle.Arm64Host s art T.ver T.cfg sys) {fuel : Nat} {vmF : VmState} {code : ExitCode}
       {m : Arm64AdequacyBundle.ArmHostedState}, T.Starts vm → Arm64AdequacyBundle.Entered host vm m → Sbpf.runFuel T.prog sys fuel vm = .halt code vmF →
       (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ Arm64AdequacyBundle.atCleanReturn s m' ∧
         Reads (Arm64AdequacyBundle.readExitCode s m') (Arm64AdequacyBundle.readRemCu s m') (Arm64AdequacyBundle.readHaltPc s m')
@@ -117,13 +116,13 @@ def ReturnsArm64 (T : ExportsProved.Text) (sys : SyscallHandler) (bytes : ByteAr
 
 theorem Export.returns_x64 {I : Source} {bytes : ByteArray} (h : Export I 2 bytes) {T : ExportsProved.Text} (hT : I.Text T)
     (hsize : 3 * bytes.size < 2 ^ 31) {sys : SyscallHandler} (hsys : TargetSyscallWf sys) (vm : VmState) : ReturnsX64 T sys bytes vm := by
-  obtain ⟨o, order, rfl⟩ := h.image hT
+  obtain ⟨o, order, rfl, -⟩ := h.image hT
   exact ⟨_, rfl, fun host => fun hvm hm hrun => image_x64 T o hsize hsys host hvm hm hrun⟩
 
 theorem Export.returns_arm64 {I : Source} {bytes : ByteArray} (h : Export I 1 bytes) {T : ExportsProved.Text} (hT : I.Text T)
     {sys : SyscallHandler} (hsys : TargetSyscallWf sys) (vm : VmState) : ReturnsArm64 T sys bytes vm := by
-  obtain ⟨o, order, rfl⟩ := h.image hT
-  exact ⟨_, rfl, fun hfit host => fun hvm hm hrun => image_arm64 T o hfit hsys host hvm hm hrun⟩
+  obtain ⟨o, order, rfl, hsize⟩ := h.image hT
+  exact ⟨_, rfl, fun host => fun hvm hm hrun => image_arm64 T o hsize hsys host hvm hm hrun⟩
 
 /-! ## Transactions: the final memory too -/
 
@@ -139,7 +138,7 @@ def ReturnsTx (T : ExportsProved.Text) {sys : SyscallHandler} (hsys : MemorySysc
 theorem Export.returns_tx {I : Source} {bytes : ByteArray} (h : Export I 2 bytes) {T : ExportsProved.Text} (hT : I.Text T)
     (hsize : 3 * bytes.size < 2 ^ 31) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (vm : VmState) :
     ReturnsTx T hsys bytes vm := by
-  obtain ⟨o, order, rfl⟩ := h.image hT
+  obtain ⟨o, order, rfl, -⟩ := h.image hT
   exact fun S arch _ _ pos _ _ _ hP hroom hrun => T.tx_runs o order hsys hwf hsize arch hP hroom S pos hrun
 
 /-! ## Every call, whatever the schedule -/

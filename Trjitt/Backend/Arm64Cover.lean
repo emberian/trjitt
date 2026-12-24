@@ -116,13 +116,20 @@ def recover (ir : PackedIrProg) : Option PackedIrProg :=
 /-- The program compares no two keys at once (`pubkeyEqBranch`). -/
 def keyFree (ir : PackedIrProg) : Bool := rangeAll ir (fun op => !op.isKey) ir.numSlots 0
 
+/-- No image. The C interface answers it with a status that is not 0. -/
+def refused : CompiledArtifact := { code := ByteArray.empty, entryOffset := 0, pcOffsets := #[] }
+
+/-- The image of `ir`, if its branches reach their targets. -/
+def imageB (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact := if outputB ir plan then compileArm64 ir plan else refused
+
 /-- **The compiler.** Every program is compiled as the optimizer left it. Two things have no proof on this target: a comparison of two keys at once, and a branch the image is too large for. A program with one of
-    them is compiled from its text, without the optimizer. `plan` is laid out already; `order` is for the plan of that other program. -/
+    them is compiled from its text, without the optimizer. If a branch of that image does not reach either, there is no image: a block can be as long as the text, and then its stubs are too far away.
+    `plan` is laid out already; `order` is for the plan of that other program. -/
 def compileLaid (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
   if keyFree ir && outputB ir plan then compileArm64 ir plan else
     match recover ir with
-    | some b => compileArm64 b (planIn order b)
-    | none => compileArm64 ir plan
+    | some b => imageB b (planIn order b)
+    | none => refused
 
 /-- **The compiler**, with a hint of which blocks to place first. -/
 def compileArm64Target (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact := compileLaid order ir (X64Safe.laid order ir plan)

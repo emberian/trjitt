@@ -453,8 +453,8 @@ theorem solana_x64 (arch : X64Arch) (ok : ∀ i : Fin t.programs.size, t.program
   obtain ⟨k, m', -, h1, h2, h3, h4⟩ := cpi_image_x64 Z d c wf room fits (fun h => by rw [quiet] at h; cases h) B.start C hf hrun
   exact ⟨a, m, m', k, C, h1, h2, h3, h4⟩
 
-/-- **The same for ARM64.** `codeFits` holds of every image below 1 MiB. -/
-theorem solana_arm64 (ok : ∀ i : Fin t.programs.size, t.programs[i].Ok) (small : ∀ (i : Fin t.programs.size) s, Arm64AdequacyBundle.codeFits s (t.programs[i].program.image 1)) (d : Nat)
+/-- **The same for ARM64.** What is asked of an image is that the compiler gives one. -/
+theorem solana_arm64 (ok : ∀ i : Fin t.programs.size, t.programs[i].Ok) (made : ∀ i : Fin t.programs.size, (t.programs[i].program.image 1).code.size ≠ 0) (d : Nat)
     (c : Invocation t) {vm vmF : VmState} (B : Begins c.program.program.text vm) {fuel : Nat} (hf : vm.cu.toInt < fuel) {code : ExitCode}
     (hrun : runFuel c.program.program.text.prog (cpi (progs fun c : Invocation t => c.program.program) (runtime t) d c) fuel vm = .halt code vmF) :
     ∃ (p : Arm64AdequacyBundle.Arm64Site) (env : Arm64HostOracle.HostEnv) (m m' : Arm64AdequacyBundle.ArmHostedState) (k : Nat), Arm64.Called p env c.program.program vm m ∧
@@ -462,8 +462,8 @@ theorem solana_arm64 (ok : ∀ i : Fin t.programs.size, t.programs[i].Ok) (small
       Reads (Arm64AdequacyBundle.readExitCode p m') (Arm64AdequacyBundle.readRemCu p m') (Arm64AdequacyBundle.readHaltPc p m') (Arm64AdequacyBundle.readRetR0 p m') code vmF ∧
       (code = .ok → Arm64ProgramSim.HostReads env vmF.mem m'.1 ∧ m'.2 = .of vmF) := by
   have Z : Arm64.Setting (fun c : Invocation t => c.program.program) (runtime t) (hosts_arm64 t) :=
-    ⟨runtime_wf t, starts ok, fun _ c _ _ => Arm64SlowMem.memoryHost_serves _ _ _ (own_memory c), fun c => small c.index⟩
-  obtain ⟨p, env, m, C⟩ := Arm64.enter c.program.program (small c.index ⟨0, 0, 0, 0⟩).1 B
+    ⟨runtime_wf t, starts ok, fun _ c _ _ => Arm64SlowMem.memoryHost_serves _ _ _ (own_memory c), fun c => made c.index⟩
+  obtain ⟨p, env, m, C⟩ := Arm64.enter c.program.program B
   obtain ⟨k, m', -, h1, h2, h3, h4⟩ := cpi_image_arm64 Z d c B.start C hf hrun
   exact ⟨p, env, m, m', k, C, h1, h2, h3, h4⟩
 

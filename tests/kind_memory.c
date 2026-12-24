@@ -25,6 +25,10 @@ static lean_object *trjitt_mk_lean_byte_array(const uint8_t *p, size_t n) { (voi
 lean_object *trjitt_cabi_keep_kind(lean_obj_arg elf, lean_obj_arg job) { (void)elf; (void)job; return NULL; }    /* no kind is built here */
 lean_object *trjitt_cabi_undo_text(lean_obj_arg unit) { (void)unit; return NULL; }
 
+/* `Dirty.words` of a text (`Trjitt/Decompile/KindKeep.lean`): what the kind's builder computes for the code that it writes, here for code made up at random. */
+extern lean_object *trjitt_kind_dirty_of(lean_obj_arg text, lean_obj_arg lay);
+static lean_object *bytes_of(const void *p, size_t n) { lean_object *o = lean_alloc_sarray(1U, n, n); memcpy(lean_sarray_cptr(o), p, n); return o; }
+
 /* `undoText`, `Trjitt/Decompile/KindUndoText.lean` */
 static const uint8_t undo_text[] = {
     0x1d, 0x21, 8, 0, 0, 0, 0, 0,  0x07, 0x01, 0, 0, 0xf0, 0xff, 0xff, 0xff,  0x79, 0x13, 0, 0, 0, 0, 0, 0,  0x15, 0x03, 0xfc, 0xff, 0, 0, 0, 0,
@@ -107,8 +111,8 @@ static int64_t host(TrjittNativeCtx *c) {
                 e->host_ptr[o - data_at[i]] ^= 0x5A;
             }
         }
-        /* a new length: in front of the data, and in the caller's `AccountInfo` */
-        if (grows) { const uint64_t l = data_len[0] + 1; if ((p = at(INPUT_VA + data_at[0] - 8, 8))) memcpy(p, &l, 8); memcpy(heap + 64, &l, 8); memcpy(stack + 200000, &l, 8); }
+        /* a new length, of any of the accounts: in front of the data, and in the caller's `AccountInfo` */
+        if (grows) { const uint64_t g = a % ACCTS, l = data_len[g] + 1; if ((p = at(INPUT_VA + data_at[g] - 8, 8))) memcpy(p, &l, 8); memcpy(heap + 64, &l, 8); memcpy(stack + 200000, &l, 8); }
         break;
     default: abort();
     }
@@ -224,8 +228,9 @@ static void code(int copy) {
 }
 
 int main(int argc, char **argv) {
-    const long cases = argc > 1 ? atol(argv[1]) : 3000; const uint64_t s0 = argc > 2 ? strtoull(argv[2], NULL, 0) : 1; long hits = 0, misses = 0, calls = 0, wrong = 0, taken_back = 0, copies = 0, farther = 0;
+    const long cases = argc > 1 ? atol(argv[1]) : 3000; const uint64_t s0 = argc > 2 ? strtoull(argv[2], NULL, 0) : 1; long hits = 0, misses = 0, calls = 0, wrong = 0, taken_back = 0, copies = 0, farther = 0, limited = 0;
     static uint8_t now[INPUT_MOST];
+    { TrjittHostProgram *p = NULL; static const uint8_t leave[16] = { 0xb7, 0, 0, 0, 0, 0, 0, 0, 0x95 }; assert(trjitt_host_compile(leave, 16, 0, 0, &p) == 0); trjitt_host_free(p); }   /* the library starts Lean */
     for (long i = 0; i < cases; i++) {
         seed = mixed(s0 * 1000003ULL + (uint64_t)i) | 1ULL; for (int q = 0; q < 8; q++) (void)rnd(2);
         accounts();
@@ -233,7 +238,12 @@ int main(int argc, char **argv) {
         TrjittKind *k = calloc(1, sizeof *k);
         k->ret = RESULT; k->units = UNITS; k->jnl = STACK_VA; k->jnl_end = STACK_VA + 16 * JOURNAL; k->fp = STACK_VA + FP; k->copy = copy; k->n_own = 1; k->own[0] = 0; k->own[1] = UNITS + 16;
         k->ro = calloc(1, 1); k->ro_at = 1ULL << 32;
-        assert(kind_code(k, text, 8ULL * (uint64_t)n_insn, 0, undo_text, sizeof undo_text) == 0);
+        const uint64_t lay[7] = { k->fp, STACK_VA + UNITS, STACK_VA + RESULT, STACK_VA, JOURNAL, STACK_VA, UNITS + 16 };
+        lean_object *dirty = trjitt_kind_dirty_of(bytes_of(text, 8U * (size_t)n_insn), bytes_of(lay, sizeof lay));
+        assert(lean_sarray_size(dirty) == 16U + sizeof k->lines);
+        limited += ((const uint64_t *)(const void *)lean_sarray_cptr(dirty))[0] == 0U;
+        assert(kind_code(k, text, 8ULL * (uint64_t)n_insn, 0, undo_text, sizeof undo_text, lean_sarray_cptr(dirty)) == 0);
+        lean_dec_ref(dirty);
         TrjittNativeCtx c;
         const uint64_t leave = rnd(2) ? TRJITT_HOST_ANSWER_MEM : 5ULL;
         ready(&c, 0ULL); wrong_view = faults = inner_calls = 0; c.regs[3] = 100000; c.regs[10] = k->fp;
@@ -261,5 +271,6 @@ int main(int argc, char **argv) {
         trjitt_kind_free(k);
     }
     printf("%ld cases: %ld hits, %ld misses (%ld with changed accounts, %ld copies made by the host), %ld calls into other programs, %ld raised limits, host's view wrong in plain runs %d; WRONG %ld\n", cases, hits, misses, taken_back, copies, calls, farther, by_itself, wrong);
-    return wrong != 0 || by_itself != 0 || hits == 0 || misses == 0;
+    if (limited != cases) printf("%ld cases without limits\n", cases - limited);
+    return limited != cases || wrong != 0 || by_itself != 0 || hits == 0 || misses == 0;
 }

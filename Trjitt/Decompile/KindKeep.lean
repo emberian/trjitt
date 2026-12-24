@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindSynth
 import Trjitt.Decompile.KindUndoText
+import Trjitt.Decompile.KindDirty
+import Trjitt.Decompile.KindInput
 import Trjitt.ElfReloc
 
 /-!
@@ -123,14 +125,17 @@ def rdJob : RdM KindJob := do
 
 def pushW (b : ByteArray) (v : UInt64) : ByteArray := (List.range 8).foldl (fun b i => b.push (v >>> (8 * i).toUInt64).toUInt8) b
 
+/-- How far up the stack and the heap checked stores may go from the start, then the lines of the stack: 66 words. -/
+def Dirty.words (d : Dirty) : List UInt64 := d.stack :: d.heap :: d.lines.toList
+
 /-- 1; the version of the code; where it leaves the result and the units, and the journal's start and number of pairs; how many runs it was made from, their
 instructions, nodes, operations; the size of the code; the address and the size of the program's read-only data; 1 if the host keeps a copy of the accounts, and 2 if no region may end where another starts;
-how many ranges of the stack are the code's own, and for each its address and its length; the code; the data. -/
+what `r10` starts with; how many ranges of the stack are the code's own; `Dirty.words`; for each of the ranges its address and its length; the code; the data. -/
 def KeptKind.words {P : Loaded} {L : Lims} (k : KeptKind P L) : ByteArray :=
   let ver : UInt64 := match k.synth.code.version with | .v0 => 0 | .v1 => 1 | .v2 => 2 | .v3 => 3
   let Y := k.synth.lay
   ([1, ver, Y.ret, Y.units, Y.jnl, Y.pairs.toUInt64, k.runs.toUInt64, k.steps.toUInt64, k.synth.nodes.toUInt64, k.synth.ops.toUInt64, k.synth.text.size.toUInt64, P.roAt, P.ro.size.toUInt64,
-    (if Y.free then 1 else 0) + (if L.solid then 2 else 0), Y.fp, Y.own.length.toUInt64] ++ Y.own.flatMap fun r => [r.1.toUInt64, (r.2 - r.1).toUInt64]).foldl pushW .empty ++ k.synth.text ++ P.ro
+    (if Y.free then 1 else 0) + (if L.solid then 2 else 0), Y.fp, Y.own.length.toUInt64] ++ (dirtyOf k.synth.code Y).words ++ Y.own.flatMap fun r => [r.1.toUInt64, (r.2 - r.1).toUInt64]).foldl pushW .empty ++ k.synth.text ++ P.ro
 
 /-- `KeptKind.words`, or 0 and why there is none. -/
 @[export trjitt_cabi_keep_kind]
@@ -146,5 +151,13 @@ def keepKindCAbi (elf job : ByteArray) : ByteArray :=
 /-- The program that takes the accounts back (`KindUndo.lean`). -/
 @[export trjitt_cabi_undo_text]
 def undoTextCAbi (_ : Unit) : ByteArray := undoText
+
+/-- `Dirty.words` for a text that nobody synthesized: `tests/kind_memory.c` makes up its own. `lay`: `Lay.fp`, `units`, `ret`, `jnl`, `pairs`, and a range of the code's own words. -/
+@[export trjitt_kind_dirty_of]
+def dirtyCAbi (text lay : ByteArray) : ByteArray :=
+  let w := fun i => readU64LE lay (8 * i)
+  match verifyProgramWithConfig .v0 text 0 (codeConfig .v0) with
+  | .error _ => .empty
+  | .ok Q => (dirtyOf Q { fp := w 0, units := w 1, ret := w 2, jnl := w 3, pairs := (w 4).toNat, own := [((w 5).toNat, (w 6).toNat)] }).words.foldl pushW .empty
 
 end Trjitt.Decompile.Kind

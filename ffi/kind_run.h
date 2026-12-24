@@ -6,9 +6,10 @@
  * are read from their words. What the code does is proved, and what a program does that takes its journal back: `kept_kind_sound` (`Trjitt/Decompile/KindKept.lean`).
  * `kind_undo` is that program (`undoText`) written in C; with TRJITT_KIND_UNDO_IMAGE the proved one runs, and the replay compares the two.
  *
- * The code runs on the program's stack and heap, not only on its own words, and after a miss both have to be zero again. What it can have written (`KindDirty`):
- * the lines that its stores through `r10` name, which no other instruction uses; what lies below `stack_wlen` and `heap_wlen`, which every other store is checked
- * against, and which are lowered for the code; and what the system calls it made write (`builtinWrites`, `Trjitt/Decompile/KindHost.lean`).
+ * The code runs on the program's stack and heap, not only on its own words, and after a miss both have to be zero again. What it can have written is computed and proved
+ * in Lean (`kept_kind_clean`): the lines that its stores through `r10` name (`dirtyOf`, `Trjitt/Decompile/KindDirty.lean`); what lies below `stack_wlen` and `heap_wlen`,
+ * which every other store is checked against, and which are lowered for the code (`Limit`); and what the system calls it made write, which `trjitt_kind_call_effect` says in
+ * one word (`Trjitt/Decompile/KindEffect.lean`). Trusted here: machine code stops at those lengths, and `kind_clear` clears all of it.
  *
  * A program that calls others: the code keeps no journal then. Trusted here: all that may change of the accounts is kept before it does and put back after
  * anything but a hit (`KindBefore`). A large region is shown to the code as still to be copied when it is written, so that its first store calls back: what a run
@@ -32,6 +33,12 @@
 #define TRJITT_KIND_UNDO_IMAGE (1U << 31)               /* for tests: take the journal back with the proved program */
 #define TRJITT_KIND_LINES (TRJITT_KIND_STACK_LEN / 64ULL)
 
+/* Compiled from Lean: functions of words, which need no Lean thread and take no memory. What a system call does (`callEffect`, `Trjitt/Decompile/KindEffect.lean`), and
+ * where the next account of the input begins, 0: nowhere (`nextAccount`, `Trjitt/Decompile/KindInput.lean`). */
+extern uint64_t trjitt_kind_call_effect(uint32_t id);
+extern uint64_t trjitt_kind_next_account(uint64_t at, uint64_t mark, uint64_t len);
+enum { KIND_KNOWN = 1, KIND_QUIET = 2, KIND_INVOKES = 4 };      /* bits of an effect: what it writes is in the word; nothing is left outside of the guest's memory; it is a call into another program */
+
 struct TrjittKind {
     TrjittHostProgram *code, *undo;
     uint64_t ret, units;                /* offsets on the stack */
@@ -42,7 +49,7 @@ struct TrjittKind {
     uint64_t n_own, own[2U * TRJITT_KIND_OWN_MAX];   /* the code's own words: offsets on the stack and lengths */
     uint64_t stats[6];
     uint64_t *reach;                    /* so far up the stack and the heap checked stores may go: these two rise when a run needs more */
-    uint64_t lines[TRJITT_KIND_LINES / 64ULL];       /* of the stack, 64 bytes each, that stores through r10 may write, and the code's own words */
+    uint64_t lines[TRJITT_KIND_LINES / 64ULL];       /* `Dirty.lines`: of the stack, 64 bytes each */
     uint8_t *ro;                        /* the program's read-only data, relocated */
     uint64_t ro_len, ro_at;
 };
@@ -161,13 +168,16 @@ static void kind_walk(const TrjittNativeCtx *c, KindWalk *b) {
     if (n > TRJITT_KIND_ACCOUNTS_MAX) return;
     for (uint64_t i = 0; i < n; i++) {
         if (!(p = kind_find(c, a, 8ULL, &r))) return;
-        if (p[0] != 0xFFU) { a += 8ULL; continue; }
-        if (!(p = kind_find(c, a + 80ULL, 8ULL, &r))) return;
-        memcpy(&len, p, 8U);
-        if (len > (1ULL << 30)) return;
-        b->len_at[b->n_accounts] = a + 80ULL;
-        b->len[b->n_accounts++] = len;
-        a = ((a + 88ULL + len + TRJITT_KIND_ROOM + 7ULL) & ~7ULL) + 8ULL;
+        const uint64_t mark = p[0];
+        len = 0ULL;
+        if (mark == 0xFFU) {
+            if (!(p = kind_find(c, a + 80ULL, 8ULL, &r))) return;
+            memcpy(&len, p, 8U);
+        }
+        const uint64_t next = trjitt_kind_next_account(a, mark, len);
+        if (next == 0ULL) return;
+        if (mark == 0xFFU) { b->len_at[b->n_accounts] = a + 80ULL; b->len[b->n_accounts++] = len; }
+        a = next;
     }
     b->end = a;
     b->walked = 1;
@@ -312,68 +322,16 @@ static void kind_dirty(KindDirty *d, uint64_t len, uint64_t a, uint64_t n) {
     if (at < d->lo) d->lo = at;
     if (end > d->hi) d->hi = end;
 }
-/* Does the call leave nothing outside of the guest's memory? The ids are murmur3 of the names, as in `Trjitt/SvmSyscalls.lean`. */
-static int kind_pure(uint32_t id) {
-    switch (id) {
-    case 0x717cc4a3U: case 0x434371f8U: case 0x3770fb22U: case 0x5fdcde31U:     /* memcpy, memmove, memset, memcmp */
-    case 0xd56b5fe9U: case 0xbf7188f6U: case 0x13c1b505U:                       /* clock, rent, any sysvar */
-    case 0x11f49d86U: case 0x9377323cU: case 0x48504a38U:                       /* sha256, program addresses */
-    case 0x5d2245e4U: case 0x85532d94U: return 1;                              /* get_return_data, stack height */
-    default: return 0;
+/* What a system call with this effect writes: at most two ranges, addresses and lengths. -1: anything. */
+static int kind_writes(const TrjittNativeCtx *c, uint64_t effect, uint64_t w[4]) {
+    int n = 0;
+    if (!(effect & KIND_KNOWN)) return -1;
+    for (uint64_t e = effect >> 4; e & 7ULL; e >>= 12) {
+        const uint64_t len = (e >> 4) & 255ULL;
+        w[2 * n] = c->regs[e & 7ULL];
+        w[2 * n++ + 1] = e & 8ULL ? c->regs[len] : len;
     }
-}
-/* What a system call writes: at most two ranges (`builtinWrites`). -1: anything. */
-static int kind_writes(const TrjittNativeCtx *c, uint64_t w[4]) {
-    const uint64_t *r = c->regs;
-    w[2] = w[3] = 0ULL;
-    switch (c->syscall_id) {
-    case 0x207559bdU: case 0x5c2a3178U: case 0x52ba5096U: case 0x7ef088caU: case 0x7317b434U:   /* logs */
-    case 0xa226d3ebU: case 0x85532d94U: return 0;                                               /* set_return_data, stack height */
-    case 0x717cc4a3U: case 0x434371f8U: case 0x3770fb22U: w[0] = r[1]; w[1] = r[3]; return 1;   /* memcpy, memmove, memset */
-    case 0x5fdcde31U: w[0] = r[4]; w[1] = 4ULL; return 1;                                       /* memcmp */
-    case 0xbf7188f6U: w[0] = r[1]; w[1] = 24ULL; return 1;                                      /* rent */
-    case 0xd56b5fe9U: w[0] = r[1]; w[1] = 40ULL; return 1;                                      /* clock */
-    case 0x13c1b505U: w[0] = r[2]; w[1] = r[4]; return 1;                                       /* any sysvar */
-    case 0x11f49d86U: w[0] = r[3]; w[1] = 32ULL; return 1;                                      /* sha256 */
-    case 0x9377323cU: w[0] = r[4]; w[1] = 32ULL; return 1;                                      /* create_program_address */
-    case 0x48504a38U: w[0] = r[4]; w[1] = 32ULL; w[2] = r[5]; w[3] = 1ULL; return 2;            /* try_find_program_address */
-    case 0x5d2245e4U: w[0] = r[1]; w[1] = r[2]; w[2] = r[3]; w[3] = 32ULL; return 2;            /* get_return_data */
-    default: return -1;
-    }
-}
-static void kind_line_range(TrjittKind *k, uint64_t at, uint64_t n) {
-    for (uint64_t l = at / 64ULL; n && l <= (at + n - 1ULL) / 64ULL && l < TRJITT_KIND_LINES; l++) k->lines[l / 64ULL] |= 1ULL << (l % 64ULL);
-}
-/* The lines that stores through `r10` write. 0: `r10` is used for something else, or an instruction is of a form not known here. `*heap`: an address of the heap is
- * named, and there are stores through other registers. Such code writes the first word of the heap, which has the allocator's position. */
-static int kind_text_lines(TrjittKind *k, const uint8_t *text, uint64_t n, int *heap) {
-    int named = 0, stores = 0;
-    for (uint64_t i = 0; i + 8ULL <= n; i += 8ULL) {
-        const uint8_t op = text[i], kind = op & 7U, d = text[i + 1U] & 15U, s = text[i + 1U] >> 4;
-        if (op == 0x18U) {                                      /* lddw */
-            uint32_t high = 0U;
-            if (d == 10U || i + 16ULL > n) return 0;
-            memcpy(&high, text + i + 12U, 4U);
-            named |= high == 3U;
-            i += 8ULL;
-            continue;
-        }
-        const int mem = (op & 0xE0U) == 0x60U;
-        if (kind == 2U || kind == 3U) {                         /* st, stx */
-            if (!mem || (kind == 3U && s == 10U)) return 0;
-            if (d != 10U) { stores = 1; continue; }
-            int16_t off;
-            memcpy(&off, text + i + 2U, 2U);
-            static const uint8_t widths[4] = { 4U, 2U, 1U, 8U };
-            const uint64_t at = k->fp - TRJITT_KIND_STACK_AT + (uint64_t)(int64_t)off, width = widths[(op & 0x18U) >> 3];
-            if (at >= TRJITT_KIND_STACK_LEN || width > TRJITT_KIND_STACK_LEN - at) return 0;
-            kind_line_range(k, at, width);
-        } else if (kind == 1U) {                                /* ldx */
-            if (!mem || d == 10U) return 0;
-        } else if (d == 10U || (s == 10U && kind != 0U) || op == 0x8DU || (op == 0x85U && s == 1U)) return 0;   /* r10 elsewhere, or a frame of another call */
-    }
-    *heap = named && stores;
-    return 1;
+    return n;
 }
 static void kind_zero(uint8_t *p, uint64_t len, const KindDirty *d) {
     const uint64_t below = d->reach < len ? d->reach : len;
@@ -427,9 +385,6 @@ static void kind_hide(TrjittNativeCtx *c, const TrjittKindRun *run) {
     c->stack_wlen = run->stack_wlen; c->heap_wlen = run->heap_wlen;
     if (run->before) { c->ext_regions_ptr = run->regions; c->ext_regions_count = run->n_regions; c->input_wlen = run->input_wlen; }
 }
-
-/* sol_invoke_signed_c, sol_invoke_signed_rust (`invokes`, `Trjitt/Decompile/KindHost.lean`) */
-static int trjitt_kind_invokes(uint32_t id) { return id == 0xa22b9c85U || id == 0xd7449092U; }
 
 /* A call into another program, with zeros in the code's own words. Whatever it did that `innerSpec` does not allow stops the run. */
 static int64_t trjitt_kind_inner(TrjittNativeCtx *c, TrjittKindRun *run) {
@@ -488,7 +443,7 @@ static int64_t kind_metered(TrjittNativeCtx *c, TrjittKindRun *run, int invokes)
 
 static int64_t trjitt_kind_syscall(TrjittNativeCtx *c) {
     TrjittKindRun *run = trjitt_kind_now;           /* a call may run other kinds on this thread */
-    if (run->open) return c->fault_kind != TRJITT_FAULT_NONE ? run->host(c) : kind_metered(c, run, trjitt_kind_invokes(c->syscall_id));
+    if (run->open) return c->fault_kind != TRJITT_FAULT_NONE ? run->host(c) : kind_metered(c, run, (trjitt_kind_call_effect(c->syscall_id) & KIND_INVOKES) != 0U);
     KindBefore *b = run->before;
     int64_t rc = 0;
     const TrjittExtRegion *const table = c->ext_regions_ptr;
@@ -502,10 +457,11 @@ static int64_t trjitt_kind_syscall(TrjittNativeCtx *c) {
         if (!kind_show(c, run, lent != 0)) c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
         return rc;
     }
-    const int invokes = b && trjitt_kind_invokes(c->syscall_id);
+    const uint64_t effect = trjitt_kind_call_effect(c->syscall_id);
+    const int invokes = b && (effect & KIND_INVOKES);
     const uint32_t lent = b ? b->n_lent : 0U;
     uint64_t w[4];
-    const int n = kind_writes(c, w);
+    const int n = kind_writes(c, effect, w);
     int ok = 1;
     if (n < 0) {
         /* what it writes of the accounts begins where one of its arguments points; a called program changes lengths on the stack and the heap too */
@@ -517,7 +473,7 @@ static int64_t trjitt_kind_syscall(TrjittNativeCtx *c) {
         if (b && w[2 * i + 1]) ok = ok && kind_keep_at(c, t_kind_store, b, w[2 * i], w[2 * i + 1]);
     }
     if (!ok) { c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT; (void)kind_show(c, run, 1); return 0; }
-    if (!run->told) run->told = !kind_pure(c->syscall_id);
+    if (!run->told) run->told = !(effect & KIND_QUIET);
     rc = kind_metered(c, run, invokes);
     if (!kind_show(c, run, c->fault_kind == TRJITT_HOST_REGIONS_UNCHANGED)) c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
     /* unchanged for the host, but not for the code */
@@ -671,16 +627,11 @@ TRJITT_KIND_API void trjitt_kind_free(TrjittKind *k) {
 
 TRJITT_KIND_API void trjitt_kind_stats(const TrjittKind *k, uint64_t out[6]) { if (k && out) memcpy(out, k->stats, sizeof(k->stats)); }
 
-/* The images, and what of the stack and the heap the code may write. All else in `k` is there. */
-static int64_t kind_code(TrjittKind *k, const uint8_t *text, uint64_t n, uint32_t version, const uint8_t *undo, uint64_t n_undo) {
-    for (uint64_t i = 0; i < k->n_own; i++) kind_line_range(k, k->own[2U * i], k->own[2U * i + 1U]);
-    kind_line_range(k, k->jnl - TRJITT_KIND_STACK_AT, k->jnl_end - k->jnl);
-    kind_line_range(k, k->ret, 8ULL);
-    kind_line_range(k, k->units, 8ULL);
-    int heap = 1;
-    if (!kind_text_lines(k, text, n, &heap)) memset(k->lines, 0xFF, sizeof(k->lines));
-    if (!(k->reach = calloc(2U, sizeof(*k->reach)))) return -10;
-    if (heap) k->reach[1] = UINT64_MAX;
+/* The images, and what of the stack and the heap the code may write: `dirty` is `Dirty.words` (`Trjitt/Decompile/KindKeep.lean`). */
+static int64_t kind_code(TrjittKind *k, const uint8_t *text, uint64_t n, uint32_t version, const uint8_t *undo, uint64_t n_undo, const uint8_t *dirty) {
+    if (!(k->reach = malloc(2U * sizeof(*k->reach)))) return -10;
+    memcpy(k->reach, dirty, 16U);
+    memcpy(k->lines, dirty + 16, sizeof(k->lines));
     /* the memory layout of the program's version: read-only data at 0 from version 3 on */
     const TrjittHostConfig code_cfg = { .text_vaddr = version == 3U ? 0ULL : 0x100000000ULL, .max_call_depth = 64U, .stack_frame_size = 32768U };
     const TrjittHostConfig undo_cfg = { .text_vaddr = 0x100000000ULL, .max_call_depth = 64U };
@@ -701,7 +652,9 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
     const uint8_t *p = lean_sarray_cptr(r);
     const uint64_t bytes = (uint64_t)lean_sarray_size(r);
     /* 1; version; the result's word, the units' word; the journal and its pairs; runs, steps, nodes, operations; the size of the text; the address
-     * and the size of the read-only data; 1 if there has to be a copy, and 2 for `solid`; what r10 starts with; how many ranges are the code's own, their addresses and lengths; the text; the data */
+     * and the size of the read-only data; 1 if there has to be a copy, and 2 for `solid`; what r10 starts with; how many ranges are the code's own;
+     * `Dirty.words`; the ranges' addresses and lengths; the text; the data */
+    enum { DIRTY = 8U * (2U + TRJITT_KIND_LINES / 64U) };
     uint64_t h[16] = {0};
     memcpy(h, p, (size_t)(bytes < sizeof(h) ? bytes : sizeof(h)));
     if (h[0] != 1ULL) {
@@ -730,10 +683,10 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
         k->fp = h[14];
         k->n_own = h[15];
         uint64_t own = 0ULL;
-        const uint8_t *text = p + sizeof(h) + 16ULL * h[15];
+        const uint8_t *dirty = p + sizeof(h), *ranges = dirty + DIRTY, *text = ranges + 16ULL * h[15];
         if (h[15] > TRJITT_KIND_OWN_MAX) rc = -10;
         else for (uint64_t i = 0; i < h[15]; i++) {
-            memcpy(&k->own[2U * i], p + sizeof(h) + 16ULL * i, 16U);
+            memcpy(&k->own[2U * i], ranges + 16ULL * i, 16U);
             k->own[2U * i] -= TRJITT_KIND_STACK_AT;
             own += k->own[2U * i + 1U];
             if (own > TRJITT_KIND_OWN_BYTES || k->own[2U * i] + k->own[2U * i + 1U] > TRJITT_KIND_STACK_LEN) { rc = -10; break; }
@@ -741,7 +694,7 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
         if (k->jnl < TRJITT_KIND_STACK_AT || k->jnl_end > TRJITT_KIND_STACK_AT + TRJITT_KIND_STACK_LEN || k->jnl > k->jnl_end) rc = -10;
         k->ro = malloc((size_t)h[12] + 1U);
         if (k->ro) memcpy(k->ro, text + h[10], (size_t)h[12]);
-        if (rc == 0) rc = k->ro ? kind_code(k, text, h[10], (uint32_t)h[1], lean_sarray_cptr(u), (uint64_t)lean_sarray_size(u)) : -10;
+        if (rc == 0) rc = k->ro ? kind_code(k, text, h[10], (uint32_t)h[1], lean_sarray_cptr(u), (uint64_t)lean_sarray_size(u), dirty) : -10;
         if (rc == 0) k->stats[5] = trjitt_host_code_len(k->code);
     }
     lean_dec(u);

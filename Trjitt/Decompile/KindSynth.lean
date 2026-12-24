@@ -24,6 +24,7 @@ structure Synth (P : VerifiedProgram) (L : Lims) (S : CallSpec) where
   rounds : Nat × Nat
   why : Array String
   layOk : lay.wf L = true
+  flat : code.cfg.enableStackFrameGaps = false
   /-- **What it is worth.** On the memory that the program would start on: however a run of the code ends, its journal takes the accounts back (`undo_sound`). And if it
   ends with `r0 = 1`, the program ends well from the same start, with the value, the units, the return data and the accounts that the code leaves. -/
   sound : ∀ {sys : SyscallHandler}, Obeys sys S → ∀ {p q z : VmState} {n : Nat} {c : ExitCode}, Starts P L p → 0 ≤ p.cu.toInt → CodeStarts code lay p q → (n + 1) * nodeFuel < 2 ^ 62 →
@@ -61,7 +62,7 @@ def synthesize (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (ap
         | .error e => .error s!"verifier: {repr e}"
         | .ok Q =>
           if h : W.lay.wf L = true ∧ 0 < (B.graph K.extra K.ghost).nodes.size then
-            .ok { text, code := Q, lay := W.lay, nodes := B.whole.nodes.size, ops := B.ops, rounds := (B.rounds, W.rounds), why := B.why ++ W.why, layOk := h.1,
+            .ok { text, code := Q, lay := W.lay, nodes := B.whole.nodes.size, ops := B.ops, rounds := (B.rounds, W.rounds), why := B.why ++ W.why, layOk := h.1, flat := by rw [(verified_reads hQ).2.1]; rfl,
                   sound := fun hS _ _ _ _ _ hp hcu hq hn hrun =>
                     synthesized_sound hS (verified_reads hQ).1 (by rw [(verified_reads hQ).2.1]; rfl) h.1 (W.first h.2) (script_lies ha hQ)
                       (by rw [W.graph]; exact build_answers hg hS seen apart _ _ 40 120000 _ 0) hp hcu hq hn hrun }

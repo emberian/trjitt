@@ -82,6 +82,7 @@ static void live_unref(TrjittLive *v) {
 
 /* ---- what kind of call it is ---- */
 
+extern uint64_t trjitt_kind_key(uint64_t tag, uint64_t len, uint64_t accounts);        /* `callKey`, `Trjitt/Decompile/KindInput.lean`; never 0 */
 /* The first eight bytes of the instruction, how long it is, roughly, and how many accounts there are: code for one number of accounts misses on another. How long the
  * accounts' data are is left to the kinds: of 3,000 recorded runs a sixth fewer would find a key that has learned already. 0: not found. Nothing here is trusted: a
  * wrong key only makes a kind miss. A runtime that gives the address of the instruction in `r2` saves the walk; else `w` has it for the kind. */
@@ -101,9 +102,7 @@ static uint64_t live_key(const TrjittNativeCtx *c, uint32_t tag_bytes, KindWalk 
     memcpy(&len, p, 8U);
     if (!(p = kind_find(c, a, len, &r))) return 0ULL;
     memcpy(&tag, p, len < tag_bytes ? (size_t)len : tag_bytes);
-    const uint64_t size = len <= 8ULL ? len : 72ULL - (uint64_t)__builtin_clzll(len);
-    const uint64_t key = (tag ^ ((size + (n << 8)) * 0x9E3779B97F4A7C15ULL)) * 0xFF51AFD7ED558CCDULL;
-    return key ? key : 1ULL;
+    return trjitt_kind_key(tag, len, n);
 }
 
 static LiveKey *live_find(TrjittLive *v, uint64_t key) {
@@ -188,10 +187,11 @@ static void live_calls_add(LiveCalls *q, const TrjittNativeCtx *c, const LiveBef
 }
 static int64_t live_watch(TrjittNativeCtx *c) {
     const trjitt_host_syscall_cb_t host = t_live.host;
-    const uint32_t before = t_live.effects | (c->fault_kind == TRJITT_FAULT_NONE && !kind_pure(c->syscall_id));
+    const uint64_t effect = c->fault_kind == TRJITT_FAULT_NONE ? trjitt_kind_call_effect(c->syscall_id) : (uint64_t)KIND_QUIET;
+    const uint32_t before = t_live.effects | !(effect & KIND_QUIET);
     LiveCalls *q = t_live.calls;
     LiveBefore *b = NULL;
-    if (q && c->fault_kind == TRJITT_FAULT_NONE && trjitt_kind_invokes(c->syscall_id) && !(b = live_before(c))) q->lost = 1;
+    if (q && (effect & KIND_INVOKES) && !(b = live_before(c))) q->lost = 1;
     const int64_t r = host(c);
     if (b) { live_calls_add(q, c, b); live_before_free(b); }
     t_live.host = host;                 /* the call may have run another program */

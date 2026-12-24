@@ -36,8 +36,8 @@
  *
  * Nothing here names a program. A function a program calls with shared values and that
  * branches on them (128-bit division is the common one) is recorded as one operation and
- * re-run on the actual arguments; with `intrinsics` set, callees listed in a table pinned by the
- * SHA-256 of their program's ELF are evaluated natively instead.
+ * re-run on the actual arguments; with `native_division` set, callees that are proved to divide
+ * 128-bit numbers are evaluated natively instead.
  */
 #ifndef TRJITT_POOL_FISSION_H
 #define TRJITT_POOL_FISSION_H
@@ -190,24 +190,6 @@ typedef struct TrjittFissionTxResult {
     uint32_t     tag;           /* what `execute` said of this transaction, or of the one that stood for its path */
 } TrjittFissionTxResult;
 
-/* A callee that may be evaluated natively: `kind` is TRJITT_FX_UDIVMOD128 with the ABI Rust's
- * `u128_div_rem` has on sBPF (r1 = pointer to quotient low, high, remainder low, high; r2:r3
- * dividend; r4:r5 divisor). The table is data: an entry is a claim about one function of one ELF,
- * and `trjitt_fission_certify_intrinsic` is how a claim is tested before it is written down.
- * Native evaluation gives the values only; the compute units the callee takes are still found by
- * re-running it, in Phase 3. */
-typedef struct TrjittFissionIntrinsic {
-    uint8_t  elf_sha256[32];
-    uint64_t entry_pc;
-    uint32_t kind;
-    uint32_t pad;
-} TrjittFissionIntrinsic;
-
-typedef struct TrjittFissionIntrinsics {
-    const TrjittFissionIntrinsic *entries;
-    uint32_t                      count;
-} TrjittFissionIntrinsics;
-
 /* Full execution by the caller, for one that has a runtime of its own whose outcomes are the ones
  * that count (a validator). Transaction `tx` is to be run on the batch's snapshot with
  * `state[0 .. n_state - 1]` laid over it: every shared account the transaction names, as it is at
@@ -246,7 +228,10 @@ typedef struct TrjittFissionOptions {
     uint32_t         native;            /* 0: compile tapes to native code where there is a generator; 1: interpret them;
                                            2: run both and count disagreements (`native_mismatches`) */
     uint32_t         summarize_guards;  /* a call that branches on shared values this often becomes one operation [3] */
-    const TrjittFissionIntrinsics *intrinsics; /* callees to evaluate natively [none: every summarized call is re-run] */
+    uint64_t         native_division;   /* 1: Phase 2 divides natively where a program calls Rust's `u128_div_rem` (r1 = pointer to
+                                           quotient low, high, remainder low, high; r2:r3 dividend; r4:r5 divisor). A function is taken for
+                                           that only with a proof: `trjitt_certify_intrinsic` is asked once for each. The compute units
+                                           still come from re-running it, in Phase 3 [0: every summarized call is re-run] */
     TrjittSimOptions sim;               /* fee and compute-unit settings of every transaction; collection flags are ignored */
     TrjittFissionExecute execute;       /* how to execute in full [the simulation engine] */
     void            *execute_user;
@@ -276,7 +261,7 @@ typedef struct TrjittFissionStats {
     uint64_t insns, tainted_insns, sliced_frames, native_frames, summarized_calls;
     uint64_t fallback_ns;                              /* part of reduce_ns spent executing in full */
     uint64_t native_mismatches;                        /* with `native == 2`: tapes whose native code and interpretation disagreed */
-    uint64_t claims_refuted;                           /* native evaluations of an intrinsic that the callee's own code contradicted */
+    uint64_t claims_refuted;                           /* native divisions that the callee's own code contradicted: a mistake of this engine */
     uint64_t n_certified, certify_ns;                  /* transactions `execute` was asked to confirm */
     uint64_t n_contradicted;                           /* ... and those where it did not */
     uint64_t fold_invalidated;                         /* 1: a full execution changed a shared account in a way folds rely on not to happen; the
@@ -349,23 +334,15 @@ int trjitt_fission_reduce_external(TrjittFissionBatch *b, const uint8_t *arena, 
  * TRJITT_FISSION_MAX_LOADS). Not for use while a phase of the batch is running. */
 int trjitt_fission_eval(const TrjittFissionBatch *b, const TrjittPoolDigest *d, uint8_t *arena, uint64_t *out);
 
-/* Test the claim that the function at `entry_pc` of `elf` is `kind`: `vectors` argument pairs
- * (edge cases, then pseudo-random with every operand width) run through the function and through
- * native arithmetic. Returns the number of disagreements, or -1 when the function cannot be run
- * in isolation. 0 is evidence, not proof. */
-int64_t trjitt_fission_certify_intrinsic(const uint8_t *elf, uint64_t elf_len, uint64_t entry_pc,
-                                         uint32_t kind, uint64_t vectors);
-
-/* The functions an extracted batch recorded as one operation: where intrinsic claims come from. */
+/* The functions an extracted batch recorded as one operation. */
 typedef struct TrjittFissionCallee {
     uint8_t  elf_sha256[32];
     uint64_t entry_pc;
     uint64_t sites;             /* calls of it in the batch's shapes */
     uint32_t n_in, n_out;       /* memory words it reads from its caller, and stores to it */
+    uint32_t intrinsic, pad;    /* TRJITT_FX_UDIVMOD128: with `native_division`, proved to be that */
 } TrjittFissionCallee;
 uint32_t trjitt_fission_callees(const TrjittFissionBatch *b, TrjittFissionCallee *out, uint32_t cap);
-/* `trjitt_fission_certify_intrinsic` for callee `i` of that list, on the program the batch ran. */
-int64_t  trjitt_fission_certify_callee(const TrjittFissionBatch *b, uint32_t i, uint32_t kind, uint64_t vectors);
 
 /* ---- paths that are kept ------------------------------------------------------------------------
  *

@@ -79,7 +79,7 @@ typedef struct FxCall {
     FxCallCell out[FX_CALL_MAX_OUT];
     uint64_t   r0;
     uint32_t   steps;
-    uint32_t   intrinsic;       /* TRJITT_FX_* a certified table names for this callee, or 0 */
+    uint32_t   intrinsic;       /* TRJITT_FX_UDIVMOD128: proved to be that (`fx_divides`); or 0 */
     uint8_t    elf_sha256[32];  /* of the callee's program */
     /* Not a callee but a program address derived from values (kept paths): FX_PDA_FIND or FX_PDA_CREATE. The
      * inputs are the words of the seeds, `seed_len` bytes of them, and the program's address after them; the
@@ -153,8 +153,11 @@ int       fx_slicer_set_hot(FxSlicer *s, const FxHotSet *hot);     /* `hot->keys
 int       fx_slicer_bind(FxSlicer *s, const TrjittSimSnapshot *snap);
 void      fx_slicer_free(FxSlicer *s);
 TrjittSimWorker *fx_slicer_worker(FxSlicer *s);
-/* Certified intrinsics of the snapshot's programs (`pool_fission.c`). */
-void      fx_slicer_set_intrinsics(FxSlicer *s, const struct TrjittFissionIntrinsics *tab);
+/* Whether to ask of the callees it records if they divide (`fx_divides`). */
+void      fx_slicer_set_division(FxSlicer *s, int on);
+/* Whether the function at `entry_pc` is proved to be `u128_div_rem` (`TRJITT_FX_UDIVMOD128`), from any thread. The
+ * checker is asked once for each function in the life of the process. */
+int       fx_divides(const TrjittSimProgram *program, uint64_t entry_pc);
 
 /* Instruction-data bytes that are parameters: a LOAD node with `a == FX_PARAM_ACCT` reads
  * `aux` bytes at `x & 0xFFF` of the data of top-level instruction `x >> 12`. */

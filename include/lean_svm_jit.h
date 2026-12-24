@@ -195,6 +195,33 @@ int32_t trjitt_certify_account_roles(TrjittCertProgram *const *programs, uint32_
                                      const uint64_t *words, uint64_t n_words,
                                      TrjittAccountRole *roles, uint32_t n_roles);
 
+/* A function of a program that is proved to compute one of these on 128-bit numbers, a = r2 + 2^64 r3 and
+ * b = r4 + 2^64 r5 (`Trjitt/Decompile/Udiv128Host.lean`, `intrinsics_sound` and `intrinsicAt_sound`; `words_shl` and `words_shr` for
+ * the shifts): called with b not zero where it
+ * divides, it stores the result at r1, low word first, takes at most `max_insns` instructions and changes nothing but these
+ * bytes, its own stack frames and r0 to r5. The proof asks that `frames_below` more frames fit on the stack and that r1 names room
+ * for the result in memory that can be written, outside these frames. It holds with and without gaps between stack frames.
+ * The compiler's name, PCs, register use and stack layout do not matter. */
+#define TRJITT_INTRINSIC_MUL128    1U    /* a * b, modulo 2^128 (`__multi3`) */
+#define TRJITT_INTRINSIC_SHL128    2U    /* a << r4, for r4 < 128 (`__ashlti3`) */
+#define TRJITT_INTRINSIC_SHR128    3U    /* a >> r4, for r4 < 128 (`__lshrti3`) */
+#define TRJITT_INTRINSIC_DIVMOD128 4U    /* a / b, and a % b after it (`u128_div_rem`) */
+#define TRJITT_INTRINSIC_DIV128    5U    /* a / b (`__udivti3`) */
+#define TRJITT_INTRINSIC_MOD128    6U    /* a % b (`__umodti3`) */
+typedef struct TrjittIntrinsic {
+    uint64_t entry_pc;
+    uint32_t kind;          /* TRJITT_INTRINSIC_* */
+    uint32_t in_registers;  /* 1: a = r1 + 2^64 r2, b = r3 + 2^64 r4 (or the shift r3), result in r0 and r1 */
+    uint32_t frames_below;
+    uint32_t max_insns;
+} TrjittIntrinsic;
+/* All of a program's. Writes at most `cap` and returns how many there are; -1 when the ELF cannot be read, -10 when the
+ * Lean runtime did not start. It looks at every function the program calls. */
+int32_t trjitt_host_scan_intrinsics(const uint8_t *elf, uint64_t elf_len, TrjittIntrinsic *out, uint32_t cap);
+/* The function at `entry_pc` alone, which is quicker. 1: proved, and `out` says what it is. 0: no proof. -1: an argument is
+ * missing. -10: as above. */
+int32_t trjitt_certify_intrinsic(TrjittCertProgram *program, uint64_t entry_pc, TrjittIntrinsic *out);
+
 /* Keeps the path of one run of a program that calls no other: records it, has it certified, and writes code for it
  * that is checked (`Trjitt/Decompile/TapeKeep.lean`). What the code is good for is `kept_sound`
  * (`TapeKept.lean`). `job` is the run as `Record.rdJob` reads it (`FissionRecord.lean`): the units it may take, the

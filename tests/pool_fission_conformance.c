@@ -18,7 +18,7 @@
  *
  * Environment:
  *   FISSION_THREADS (1)   FISSION_CPUS (none: e.g. 1,2,3)   FISSION_PATHS (32)   FISSION_SEED (1)
- *   FISSION_INTRINSICS (0; 1: evaluate callees natively that pass FISSION_VECTORS (1000000) test vectors)
+ *   FISSION_INTRINSICS (0; 1: Phase 2 divides natively for callees that are proved to divide 128-bit numbers)
  *   FISSION_BUY_PCT (50)  FISSION_SNIPE_PCT (40)  FISSION_BROKE_PCT (3)  FISSION_FEE (1: charge fees)
  *   FISSION_WALLETS (0: a user per transaction; K: K wallets send all of them)
  *   FISSION_PAYER_SOL (the fee payer's balance; the captured one pays for 50,000 transactions)
@@ -28,7 +28,6 @@
  *                   2: all with the same balance)
  *   FISSION_WARM (0; K: the measured batch is the one after K others on the same engine, on cold caches)
  *   FISSION_NATIVE (0: native code; 1: interpret every tape; 2: run both and compare)
- *   FISSION_CLAIM_ANY (0; 1: with FISSION_INTRINSICS, claim callees that fail the test too)
  *   FISSION_MIN_MEMBERS (0: the engine's default; how many transactions a recorded path has to be good for)
  *   FISSION_CERTIFY (0; 1: full executions go through a caller's hook, which also confirms every recorded path once;
  *                   2: and every transaction on one)
@@ -1113,32 +1112,7 @@ int main(int argc, char **argv) {
     /* a reduce problem for another reducer should have a path for everything that can have one */
     fo.min_members = env_u("FISSION_MIN_MEMBERS", getenv("FISSION_DUMP") ? 1U : 0U);
     fo.sim = opts;
-    TrjittFissionIntrinsic itab[16];
-    TrjittFissionIntrinsics intr = { itab, 0U };
-    if (env_u("FISSION_INTRINSICS", 0U)) {
-        /* which callees does the slicer record as one operation, and which of them divide? */
-        TrjittFissionOptions so = fo;
-        so.threads = 1U; so.max_paths = 1U; so.min_members = 1U;
-        TrjittFissionBatch *sb = trjitt_fission_new(w.snap, w.sim_txs, n < 64U ? n : 64U, &so);
-        TrjittFissionCallee cl[16];
-        const uint64_t vectors = env_u("FISSION_VECTORS", 1000000U);
-        if (!sb || trjitt_fission_extract(sb) != 0) { fprintf(stderr, "sample extraction failed\n"); return 2; }
-        const uint32_t nc = trjitt_fission_callees(sb, cl, 16U);
-        for (uint32_t c = 0U; c < nc && c < 16U; c++) {
-            const uint64_t c0 = now_ns();
-            const int64_t bad = trjitt_fission_certify_callee(sb, c, TRJITT_FX_UDIVMOD128, vectors);
-            printf("callee pc %" PRIu64 " of ELF %02x%02x%02x%02x..: %" PRIu64 " sites, %u inputs, %u outputs; as 128-bit division with remainder: %" PRId64 " of %" PRIu64 " vectors disagree (%.1f s)\n",
-                   cl[c].entry_pc, cl[c].elf_sha256[0], cl[c].elf_sha256[1], cl[c].elf_sha256[2], cl[c].elf_sha256[3], cl[c].sites,
-                   cl[c].n_in, cl[c].n_out, bad, vectors, (double)(now_ns() - c0) / 1e9);
-            if (bad == 0 || (bad > 0 && env_u("FISSION_CLAIM_ANY", 0U))) {
-                memcpy(itab[intr.count].elf_sha256, cl[c].elf_sha256, 32U);
-                itab[intr.count].entry_pc = cl[c].entry_pc; itab[intr.count].kind = TRJITT_FX_UDIVMOD128; itab[intr.count].pad = 0U;
-                intr.count++;
-            }
-        }
-        trjitt_fission_free(sb);
-        fo.intrinsics = &intr;
-    }
+    fo.native_division = env_u("FISSION_INTRINSICS", 0U);
     static Host host;
     host.snap = w.snap; host.txs = given; host.sim = opts; host.doubt = (int)env_u("FISSION_DOUBT", 0U);
     fo.certify = env_u("FISSION_CERTIFY", 0U);
@@ -1296,6 +1270,13 @@ int main(int argc, char **argv) {
         }
         printf("  confirmed by the caller: %" PRIu64 " runs, %" PRIu64 " contradicted, %.3f ms; %" PRIu64 " calls in all; %zu results with a wrong tag\n", st.n_certified, st.n_contradicted, (double)st.certify_ns / 1e6, host.calls, bad_tag);
         if (host.doubt && !st.n_contradicted) { printf("  the denials went unnoticed\n"); bad_tag++; }
+    }
+    if (fo.native_division) {
+        TrjittFissionCallee cl[16];
+        const uint32_t nc = trjitt_fission_callees(b, cl, 16U);
+        for (uint32_t c = 0U; c < nc && c < 16U; c++)
+            printf("  callee at pc %" PRIu64 " of ELF %02x%02x%02x%02x..: %" PRIu64 " sites, %s\n", cl[c].entry_pc, cl[c].elf_sha256[0], cl[c].elf_sha256[1],
+                   cl[c].elf_sha256[2], cl[c].elf_sha256[3], cl[c].sites, cl[c].intrinsic ? "proved to divide 128-bit numbers" : "re-run");
     }
     if (st.native_mismatches) printf("  NATIVE CODE AND INTERPRETATION DISAGREED %" PRIu64 " times\n", st.native_mismatches);
     if (st.claims_refuted) printf("  %" PRIu64 " native evaluations of a callee were contradicted by its own code\n", st.claims_refuted);

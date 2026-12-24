@@ -247,7 +247,7 @@ struct FxSlicer {
     FxHotSet         hot;
     uint32_t        *hot_hash;      /* open addressing: hot index + 1 */
     uint32_t         hot_mask;
-    const TrjittFissionIntrinsics *intr;
+    int      division;          /* ask whether callees divide */
     uint64_t         epoch;
     uint32_t         summarize_guards;
     int              keep_rent;
@@ -1492,18 +1492,13 @@ static void fx_cand_pop(FxSlicer *S, FxFrame *F, uint64_t *r) {
         k->in[i].v.node = fx_entries_node(S, c->in[i].e, c->in[i].width, c->in[i].val);
         k->in[i].v.val  = c->in[i].val;
     }
-    if (S->intr && F->fi->elf_sha256) {
-        for (uint32_t i = 0U; i < S->intr->count; i++) {
-            const TrjittFissionIntrinsic *t = &S->intr->entries[i];
-            if (t->entry_pc != c->entry_pc || memcmp(t->elf_sha256, F->fi->elf_sha256, 32U) != 0) continue;
-            if (t->kind != TRJITT_FX_UDIVMOD128 || c->n_in != 0U || c->n_out != 4U || c->rs[0]) continue;
-            uint32_t seen = 0U;
-            for (uint32_t j = 0U; j < 4U; j++) {
-                const uint64_t d = c->out[j].va - c->reg[0];
-                if (c->out[j].width == 8U && d < 32ULL && (d & 7ULL) == 0ULL) seen |= 1U << (d >> 3);
-            }
-            if (seen == 15U) k->intrinsic = t->kind;
+    if (S->division && c->n_in == 0U && c->n_out == 4U && !c->rs[0]) {
+        uint32_t seen = 0U;
+        for (uint32_t j = 0U; j < 4U; j++) {
+            const uint64_t d = c->out[j].va - c->reg[0];
+            if (c->out[j].width == 8U && d < 32ULL && (d & 7ULL) == 0ULL) seen |= 1U << (d >> 3);
         }
+        if (seen == 15U && fx_divides(F->fi->image, c->entry_pc)) k->intrinsic = TRJITT_FX_UDIVMOD128;
     }
     uint32_t callf = fx_node(S, TRJITT_FX_CALLF, 0U, fx_c(0), fx_c(0), ki, r[0]);
     /* what the callee stored in its own frames is not this run's value under other arguments */
@@ -2761,7 +2756,7 @@ void fx_slicer_free(FxSlicer *S) {
 }
 
 TrjittSimWorker *fx_slicer_worker(FxSlicer *S) { return S->w; }
-void fx_slicer_set_intrinsics(FxSlicer *S, const struct TrjittFissionIntrinsics *tab) { S->intr = tab; }
+void fx_slicer_set_division(FxSlicer *S, int on) { S->division = on; }
 void fx_slicer_set_summarize(FxSlicer *S, uint32_t guards) { S->summarize_guards = guards ? guards : 3U; }
 void fx_slicer_set_rent(FxSlicer *S, int on) { S->keep_rent = on; }
 void fx_slicer_set_keep(FxSlicer *S, int on) { S->keep = on; }

@@ -5473,6 +5473,7 @@ static void sim_frame_info(const TrjittSimWorker *w, SimCallFrame *f, uint32_t i
                            TrjittSimFrameInfo *fi, TrjittSimFrameAcct *accts) {
     memset(fi, 0, sizeof(*fi));
     fi->elf_sha256     = f->prog ? f->prog->elf_sha256 : NULL;
+    fi->image          = f->prog;
     fi->cu_limit       = w->tx_cu_limit;
     fi->fee_lamports   = w->active_res ? w->active_res->fee_lamports : 0ULL;
     fi->depth          = f->depth;

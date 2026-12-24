@@ -2510,7 +2510,7 @@ static void fx_close(const FxShape *s, uint8_t *keep, const uint8_t *stop) {
 
 static int fx_build_shape(TrjittFissionBatch *b, FxShape *s) {
     const uint32_t np = s->n_params, nv = np + s->n_ops;
-    const int intr = b->opt.intrinsics != NULL && !b->no_intrinsics;
+    const int intr = b->opt.native_division != 0U && !b->no_intrinsics;
     s->built = 1U; s->reducible = 0U; s->has_pre = 0U; s->has_post = 0U;
     memset(&s->pub, 0, sizeof(s->pub));
     s->pub.hash = s->hash;
@@ -3726,7 +3726,7 @@ static void fx_job_setup(TrjittFissionBatch *b, uint32_t tid) {
         b->slicers[tid] = fx_slicer_new(b->snap);
         if (!th->v || !b->slicers[tid]) { th->failed = 1U; return; }
     } else if (fx_slicer_bind(b->slicers[tid], b->snap) != 0) { th->failed = 1U; return; }
-    fx_slicer_set_intrinsics(b->slicers[tid], b->opt.intrinsics);
+    fx_slicer_set_division(b->slicers[tid], b->opt.native_division != 0U);
     fx_slicer_set_summarize(b->slicers[tid], b->opt.summarize_guards);
     fx_slicer_set_rent(b->slicers[tid], b->opt.keep_rent_exempt != 0U);
     if (th->primed || b->n == 0U) return;
@@ -4079,57 +4079,7 @@ void trjitt_fission_dump_shape(const TrjittFissionBatch *b, uint32_t i, void *fi
     if (s->has_post) fx_dump_tape(f, "post", &s->post);
 }
 
-/* ---- testing an intrinsic claim -------------------------------------------------------------------------------- */
-
-static uint64_t fx_rng(uint64_t *s) {
-    uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-
-static int64_t fx_certify(const TrjittSimdProgram *prog, uint64_t entry_pc, uint64_t vectors) {
-    if (entry_pc >= prog->num_slots || prog->frame_bump == 0ULL || prog->stack_frame_size == 0U) return -1;
-    FxCall k;
-    memset(&k, 0, sizeof(k));
-    k.prog = prog; k.entry_pc = entry_pc;
-    k.r10 = 0x200000000ULL + 4ULL * prog->frame_bump + prog->stack_frame_size;
-    k.own_lo = k.r10 - prog->stack_frame_size;
-    const uint64_t sret = k.own_lo - prog->frame_bump + 64ULL;
-    k.n_out = 4U;
-    for (uint32_t j = 0U; j < 4U; j++) { k.out[j].va = sret + 8ULL * j; k.out[j].width = 8U; }
-    static const uint64_t edge[] = { 0ULL, 1ULL, 2ULL, 3ULL, 9ULL, 10ULL, 10000ULL, 0xFFFFFFFFULL, 0x100000000ULL, 0x100000001ULL,
-                                     0x7FFFFFFFFFFFFFFFULL, 0x8000000000000000ULL, 0xFFFFFFFFFFFFFFFEULL, UINT64_MAX };
-    const uint32_t ne = (uint32_t)(sizeof(edge) / sizeof(edge[0]));
-    uint64_t seed = 0x5EED5EEDULL ^ entry_pc;
-    int64_t bad = 0;
-    for (uint64_t t = 0ULL; t < vectors; t++) {
-        uint64_t a_lo, a_hi, b_lo, b_hi;
-        if (t < (uint64_t)ne * ne * ne * ne) {
-            a_lo = edge[t % ne]; a_hi = edge[(t / ne) % ne]; b_lo = edge[(t / ne / ne) % ne]; b_hi = edge[(t / ne / ne / ne) % ne];
-        } else {
-            /* every pair of operand widths, 1..128 bits */
-            const uint32_t wa = 1U + (uint32_t)(fx_rng(&seed) % 128ULL), wb = 1U + (uint32_t)(fx_rng(&seed) % 128ULL);
-            __uint128_t a = ((__uint128_t)fx_rng(&seed) << 64) | fx_rng(&seed), d = ((__uint128_t)fx_rng(&seed) << 64) | fx_rng(&seed);
-            a >>= (128U - wa); d >>= (128U - wb);
-            a_lo = (uint64_t)a; a_hi = (uint64_t)(a >> 64); b_lo = (uint64_t)d; b_hi = (uint64_t)(d >> 64);
-        }
-        if ((b_lo | b_hi) == 0ULL) continue;        /* the claim is for a divisor that is not zero */
-        const uint64_t reg[5] = { sret, a_lo, a_hi, b_lo, b_hi };
-        uint64_t got[4] = { 0 }, want[4], r0 = 0ULL;
-        fx_udivmod128(a_lo, a_hi, b_lo, b_hi, want);
-        if (fx_call_replay(&k, reg, NULL, &r0, got) < 0 || memcmp(got, want, sizeof(want)) != 0) bad++;
-    }
-    return bad;
-}
-
-int64_t trjitt_fission_certify_intrinsic(const uint8_t *elf, uint64_t elf_len, uint64_t entry_pc, uint32_t kind, uint64_t vectors) {
-    if (!elf || kind != TRJITT_FX_UDIVMOD128) return -1;
-    TrjittSimdProgram *prog = NULL;
-    if (trjitt_simd_compile_elf(elf, elf_len, NULL, &prog) != 0 || !prog) return -1;
-    const int64_t bad = fx_certify(prog, entry_pc, vectors);
-    trjitt_simd_free(prog);
-    return bad;
-}
+/* ---- the callees of a batch ------------------------------------------------------------------------------------- */
 
 static const FxCall *fx_callee(const TrjittFissionBatch *b, uint32_t want, TrjittFissionCallee *out, uint32_t cap, uint32_t *count) {
     uint32_t n = 0U;
@@ -4147,7 +4097,7 @@ static const FxCall *fx_callee(const TrjittFissionBatch *b, uint32_t want, Trjit
                 if (out && j < cap) {
                     memset(&out[j], 0, sizeof(out[j]));
                     memcpy(out[j].elf_sha256, k->elf_sha256, 32U);
-                    out[j].entry_pc = k->entry_pc; out[j].n_in = k->n_in; out[j].n_out = k->n_out;
+                    out[j].entry_pc = k->entry_pc; out[j].n_in = k->n_in; out[j].n_out = k->n_out; out[j].intrinsic = k->intrinsic;
                 }
             }
             if (out && j < cap) out[j].sites += s->members;
@@ -4163,12 +4113,6 @@ uint32_t trjitt_fission_callees(const TrjittFissionBatch *b, TrjittFissionCallee
     if (!b) return 0U;
     (void)fx_callee(b, UINT32_MAX, out, cap, &n);
     return n;
-}
-
-int64_t trjitt_fission_certify_callee(const TrjittFissionBatch *b, uint32_t i, uint32_t kind, uint64_t vectors) {
-    if (!b || kind != TRJITT_FX_UDIVMOD128) return -1;
-    const FxCall *k = fx_callee(b, i, NULL, 0U, NULL);
-    return k ? fx_certify(k->prog, k->entry_pc, vectors) : -1;
 }
 
 /* ---- paths that are kept --------------------------------------------------------------------------------------------- */

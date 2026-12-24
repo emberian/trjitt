@@ -25,6 +25,7 @@
  */
 #include "pool_fission_internal.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -202,4 +203,37 @@ int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const T
     }
     free(w.p);
     return rc;
+}
+
+/* ---- functions that divide ---- */
+
+/* One answer per function in the life of the process; the oldest make room. */
+#define FX_ASKED 1024U
+static struct { uint8_t sha[32]; uint64_t entry_pc; int divides; } fx_asked[FX_ASKED];
+static uint32_t fx_n_asked;
+static pthread_mutex_t fx_asked_mu = PTHREAD_MUTEX_INITIALIZER;
+
+int fx_divides(const TrjittSimProgram *program, uint64_t entry_pc) {
+    const uint8_t *sha = NULL;
+    uint64_t len = 0ULL;
+    const uint8_t *elf = program ? trjitt_sim_program_elf(program, &len, &sha) : NULL;
+    if (!elf || !sha) return 0;
+    pthread_mutex_lock(&fx_asked_mu);
+    const uint32_t held = (fx_n_asked < FX_ASKED) ? fx_n_asked : FX_ASKED;
+    for (uint32_t i = 0U; i < held; i++) {
+        if (fx_asked[i].entry_pc != entry_pc || memcmp(fx_asked[i].sha, sha, 32U) != 0) continue;
+        const int known = fx_asked[i].divides;
+        pthread_mutex_unlock(&fx_asked_mu);
+        return known;
+    }
+    /* the others wait: they are about to ask the same */
+    TrjittIntrinsic f;
+    TrjittCertProgram *p = trjitt_certify_program(elf, len);
+    const int yes = p && trjitt_certify_intrinsic(p, entry_pc, &f) == 1 && f.kind == TRJITT_INTRINSIC_DIVMOD128 && !f.in_registers;
+    trjitt_certify_program_free(p);
+    const uint32_t at = fx_n_asked++ % FX_ASKED;
+    memcpy(fx_asked[at].sha, sha, 32U);
+    fx_asked[at].entry_pc = entry_pc; fx_asked[at].divides = yes;
+    pthread_mutex_unlock(&fx_asked_mu);
+    return yes;
 }

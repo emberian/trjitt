@@ -155,13 +155,30 @@ These are rates for Phase 2 alone, on digests the CPU has already extracted, of 
 
 ## Calls evaluated natively
 
-A table can name a callee by the SHA-256 of its program's ELF and its entry point as 128-bit division with remainder (the ABI of Rust's `u128_div_rem` on sBPF); Phase 2 then divides natively. The claim is tested before use: `trjitt_fission_certify_callee` runs the function and native arithmetic on edge cases and on pseudo-random operands of every pair of bit widths.
+Programs divide 128-bit numbers with a function that Rust links into them, `u128_div_rem`, some 640 instructions of bit counting, estimates and corrections. With `native_division` set, Phase 2 divides natively where a program calls it. Which functions divide is neither a list nor a guess: the checker proves it from the program's code, the first time a batch records a call of the function (`trjitt_certify_intrinsic`), whatever program that is.
 
-| Program | Entry | Claim | Vectors | Disagreements |
-|---|---:|---|---:|---:|
-| PumpSwap AMM (`pAMMBay6oce…`, ELF SHA-256 `f805e0e4…`) | 144528 | 128-bit unsigned division with remainder | 1,000,000 | 0 |
+**The proof** (`Trjitt/Decompile/Udiv128*.lean`). The checker runs the function on symbolic operands along every way its branches can go. Values are kept in a normal form in which the machine's idioms have names: the count of leading zeros by smearing and adding bits, a carry found by comparing, a shift or a product across two words. It finds the loop, and works out which registers and stack slots hold the rest of the dividend, the quotient so far and the leading zeros. Then every return has to be one of the ways this algorithm can end, whose arithmetic is proved once. So the PCs, the registers, the stack slots and the order of the instructions do not matter. What a 1 means is `intrinsicAt_sound`: from every state at the function's entry, with a divisor that is not zero and room on the stack, the reference semantics return quotient and remainder within the stated number of instructions, and no byte changes but the result and the function's own stack frames. For a divisor of zero, `scanZero_sound` says what happens: the program stops with a division by zero, except that 0 / 0 returns 1, remainder 0.
 
-That is evidence from testing, not a proof that the function divides. It does not have to be relied on: Phase 3 runs the callee's own code, compiled to x86-64, for every call of every transaction, because compute units need its instruction count, and compares the results with what native division gives on the same operands. A disagreement withdraws the table and reduces the batch again. A zero divisor is a guard that fails.
+`trjitt_host_scan_intrinsics` does this for every function a program calls and also finds the 128-bit shifts, products, quotients and remainders. In programs deployed on mainnet (hashes in `corpus/mainnet.sha256`; the other four as deployed on 23 December 2026):
+
+| Program | Quotient and remainder at PC | Quotient or remainder alone | Product |
+|---|---:|---|---:|
+| PumpSwap | 144528 | 144519 | 145199 |
+| Pump.fun | 224885 | 224876 | 225556 |
+| Orca Whirlpool | 172973 | 172964 | 173766 |
+| Raydium AMM v4 | 32620 | 32611 | 33702 |
+| Raydium CLMM | 172298 | 172289 | 173557 |
+| Raydium CPMM | 83839 | 83830 | 84921 |
+| Meteora DLMM | 250318 | 250309, 251554 | 251563 |
+| Meteora DAMM v2 (sBPF v3) | 151423 | 152348 | 151348 |
+| Jupiter v6 (sBPF v3) | 263082 | 264188 | 262639 |
+| SPL Token-2022 | 63787 | 63778 | 66264 |
+
+SPL Token has the product (12751) and no division. The ten divisions are four different compilations of the same source. Of 280 mutants of them with one instruction changed, compared with an interpreter on some 500 operand pairs each, the checker accepted none that gives another result, and 14 that give the same. `tests/run_lean.sh tests/IntrinsicScan.lean ELF...` prints the table.
+
+The theorems are about sBPF v0 and v3, and a memory whose accounts are in the input region; a program of v1 or v2 is refused. One function takes about 0.3 to 0.6 s to prove, once in the life of the process, and loading the program 0.1 s more. A scan of a whole program takes 1 to 9 s. On a PumpSwap batch of 2,048 swaps Phase 2 takes 157 to 188 ns per transaction with native division and 359 to 430 ns without, three runs of each in turn on one thread of an i9-12900 whose other cores were busy (load 75).
+
+Phase 3 still runs the callee's own code for every call, because compute units need its instruction count, and compares the results. A disagreement would be a mistake of the engine; it makes the batch divide by the callee's code. A zero divisor is a guard that fails.
 
 ## Inside a validator
 

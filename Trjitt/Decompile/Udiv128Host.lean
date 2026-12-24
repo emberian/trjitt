@@ -126,6 +126,35 @@ theorem Pre.gapped (hg : p.cfg.enableStackFrameGaps = true) (hf : p.cfg.stackFra
     · exact .inl h
     · right; left; omega
 
+/-! ## The shifts are shifts -/
+
+/-- What `Kind.words` says of a shift by less than 128, as arithmetic. -/
+theorem words_shl (a b s z : UInt64) (hs : s.toNat < 128) :
+    Kind.words .shl a b s z = [lowW (nat2 a b * 2 ^ s.toNat), highW (nat2 a b * 2 ^ s.toNat)] := by
+  obtain ⟨h1, h2⟩ := words_eq (shl_nat2 a b s hs)
+  simp only [Kind.words, h1, h2]
+
+theorem words_shr (a b s z : UInt64) (hs : s.toNat < 128) :
+    Kind.words .shr a b s z = [lowW (nat2 a b / 2 ^ s.toNat), highW (nat2 a b / 2 ^ s.toNat)] := by
+  have lo : Fn.shrLo.eval a b s 0 = lowW (nat2 a b / 2 ^ s.toNat) := by
+    apply UInt64.toNat_inj.mp; rw [shrLo_toNat a b s hs, lowW_toNat]
+  have hi : Fn.shrHi.eval b s 0 0 = highW (nat2 a b / 2 ^ s.toNat) := by
+    apply UInt64.toNat_inj.mp
+    have hb := b.toNat_lt
+    have e : nat2 a b / 2 ^ s.toNat / 2 ^ 64 = b.toNat / 2 ^ s.toNat := by
+      rw [Nat.div_div_eq_div_mul, Nat.mul_comm, ← Nat.div_div_eq_div_mul]
+      congr 1
+      have := a.toNat_lt
+      unfold nat2; omega
+    have hlt : b.toNat / 2 ^ s.toNat < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hb
+    rw [highW_toNat, e, Nat.mod_eq_of_lt hlt]
+    simp only [Fn.eval, and64]
+    split
+    · rw [shr_toNat, Nat.mod_eq_of_lt (by omega)]
+    · rename_i h
+      rw [Nat.div_eq_of_lt (Nat.lt_of_lt_of_le hb (Nat.pow_le_pow_right (by decide) (by omega)))]; rfl
+  simp only [Kind.words, lo, hi]
+
 /-! ## As words -/
 
 def Kind.code : Kind → UInt64
@@ -146,6 +175,8 @@ def intrinsicWords (p : VerifiedProgram) (f : UInt64) : ByteArray := match intri
 
 #trjitt_verify_axioms intrinsicAt_sound
 #trjitt_verify_axioms intrinsics_sound
+#trjitt_verify_axioms words_shl
+#trjitt_verify_axioms words_shr
 #trjitt_verify_axioms Pre.contiguous
 #trjitt_verify_axioms Pre.gapped
 

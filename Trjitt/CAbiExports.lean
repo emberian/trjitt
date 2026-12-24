@@ -27,6 +27,7 @@ import Trjitt.Ir.SlotSpecialize
 import Trjitt.Analysis.CAbi
 import Trjitt.Decompile.ShiftTape
 import Trjitt.Decompile.TapeKeep
+import Trjitt.Decompile.Udiv128Host
 import Trjitt.Decompile.KindKeep
 
 /-!
@@ -1146,6 +1147,17 @@ def certifyFissionTapeCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) 
 @[export trjitt_cabi_certify_account_roles]
 def certifyAccountRolesCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words : ByteArray) : ByteArray :=
   Trjitt.Decompile.FissionCert.accountRolesWords programs words
+/-! ## 128-bit helpers (`Trjitt.Decompile.Udiv128Host`) -/
+
+/-- `trjitt_host_scan_intrinsics` backing export. What a record means is `intrinsics_sound`. -/
+@[export trjitt_cabi_scan_intrinsics]
+def scanIntrinsicsCAbi (program : Trjitt.Decompile.FissionCert.Prog) : ByteArray :=
+  Trjitt.Decompile.Udiv128.intrinsicsWords program.p
+
+/-- `trjitt_certify_intrinsic` backing export. What a record means is `intrinsicAt_sound`. -/
+@[export trjitt_cabi_certify_intrinsic]
+def certifyIntrinsicCAbi (program : Trjitt.Decompile.FissionCert.Prog) (entry : UInt64) : ByteArray :=
+  Trjitt.Decompile.Udiv128.intrinsicWords program.p entry
 
 #trjitt_verify_axioms verifyAndCompilePackedWithPreset_eq
 #trjitt_verify_axioms verifyAndCompilePackedWithWorkers_eq

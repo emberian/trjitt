@@ -628,6 +628,7 @@ typedef struct TrjittSimFrameInfo {
     uint32_t                  stack_dirty;
     uint32_t                  heap_dirty;
     uint8_t                   no_native;        /* TRJITT_SIM_MODE_INTERPRET: if `run` declines, the engine gives up */
+    const TrjittSimProgram   *image;            /* the program with its ELF (`trjitt_sim_program_elf`); NULL for a builtin */
 } TrjittSimFrameInfo;
 
 typedef struct TrjittSimExecHooks {

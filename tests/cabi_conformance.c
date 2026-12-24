@@ -1468,9 +1468,45 @@ static void test_certify_fission_tape(void) {
     printf("[certify] a tape is proved; without its guard, with another store, range or units it is refused PASS\n");
 }
 
+/* A 128-bit shift to the right, as compiler-builtins has it, and versions of it that shift wrongly. */
+static void test_intrinsics(void) {
+    SbpfWord prog[24] = {
+        sbpf(0x85, 0, 1, 0, 1),   sbpf(0x95, 0, 0, 0, 0),
+        sbpf(0xBF, 0, 1, 0, 0),   sbpf(0xBF, 1, 3, 0, 0),   sbpf(0x57, 1, 0, 0, 64), sbpf(0x55, 1, 0, 12, 0), sbpf(0x15, 3, 0, 15, 0),
+        sbpf(0xBF, 1, 3, 0, 0),   sbpf(0x57, 1, 0, 0, 63),  sbpf(0xBF, 4, 0, 0, 0),  sbpf(0x7F, 4, 1, 0, 0),  sbpf(0x87, 3, 0, 0, 0),
+        sbpf(0x57, 3, 0, 0, 63),  sbpf(0xBF, 0, 2, 0, 0),   sbpf(0x6F, 0, 3, 0, 0),  sbpf(0x4F, 0, 4, 0, 0),  sbpf(0x7F, 2, 1, 0, 0),
+        sbpf(0x05, 0, 0, 4, 0),   sbpf(0x57, 3, 0, 0, 63),  sbpf(0x7F, 2, 3, 0, 0),  sbpf(0xBF, 0, 2, 0, 0),  sbpf(0xB7, 2, 0, 0, 0),
+        sbpf(0xBF, 1, 2, 0, 0),   sbpf(0x95, 0, 0, 0, 0)};
+    const struct { const char *what; uint32_t at; SbpfWord w; int32_t want; } t[] = {
+        {"the shift", 0U, prog[0], 1}, {"no case for a shift by nothing", 6U, sbpf(0x15, 3, 0, 0, 0), 0}, {"the wrong half", 9U, sbpf(0xBF, 4, 2, 0, 0), 0},
+        {"a shift that is one off", 11U, sbpf(0x07, 3, 0, 0, 1), 0}, {"a high word left behind", 21U, sbpf(0xB7, 5, 0, 0, 0), 0}, {"a loop", 17U, sbpf(0x05, 0, 0, -1, 0), 0}};
+    for (size_t i = 0U; i < sizeof(t) / sizeof(t[0]); i++) {
+        const SbpfWord was = prog[t[i].at];
+        prog[t[i].at] = t[i].w;
+        size_t len = 0U;
+        uint8_t *elf = build_sbpf_elf(3U, (const uint8_t *)prog, sizeof(prog), NULL, 0U, 0ULL, &len);
+        prog[t[i].at] = was;
+        TrjittIntrinsic f = {0}, g = {0};
+        CHECK(trjitt_host_scan_intrinsics(elf, (uint64_t)len, &f, 1U) == t[i].want, t[i].what);
+        TrjittCertProgram *p = trjitt_certify_program(elf, (uint64_t)len);
+        CHECK(p != NULL && trjitt_certify_intrinsic(p, 2ULL, &g) == t[i].want, t[i].what);
+        if (t[i].want) {
+            CHECK(f.entry_pc == 2ULL && f.kind == TRJITT_INTRINSIC_SHR128 && f.in_registers == 1U && f.frames_below == 0U && f.max_insns >= 17U && f.max_insns <= 22U, "what it is");
+            CHECK(memcmp(&f, &g, sizeof(f)) == 0, "the same answer for the function alone");
+            CHECK(trjitt_host_scan_intrinsics(elf, (uint64_t)len, NULL, 0U) == 1, "how many there are");
+            CHECK(trjitt_certify_intrinsic(p, 0ULL, &g) == 0 && trjitt_certify_intrinsic(p, 1ULL << 40, &g) == 0, "a function that is something else, and none");
+        }
+        CHECK(trjitt_certify_intrinsic(NULL, 2ULL, &g) == -1 && trjitt_certify_intrinsic(p, 2ULL, NULL) == -1 && trjitt_host_scan_intrinsics(elf, 40U, &f, 1U) == -1, "missing arguments");
+        trjitt_certify_program_free(p);
+        free(elf);
+    }
+    printf("[intrinsics] a 128-bit shift is proved; five wrong ones are refused PASS\n");
+}
+
 int main(int argc, char **argv) {
     test_region_mem();
     test_certify_fission_tape();
+    test_intrinsics();
     test_abi_version_parse_and_verify();
     test_host_entry();
     test_frame_bounds();

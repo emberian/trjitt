@@ -18,7 +18,7 @@ native cold OOC clones and per-slice native cold deopt clones (`< 16 B/insn` bin
   so the shared native cold bytecode stepper has **zero** version branches at runtime!
 - Every block qualifying for `canUseColdLinearOoc` (`blockMaxCu == rawInsnCount > 1`, no internal
   control transfer before the final instruction) is guaranteed to halt with `outOfCompute` or an
-  earlier trap inside `[startPc, endPc)` — zero per-block native code duplication!
+  earlier trap inside `[startPc, endPc)`, so it needs no native copy. The other blocks are copied slot by slot.
 -/
 
 namespace Trjitt.Backend.ColdOp
@@ -446,7 +446,7 @@ def decodeColdIrSlot (ir : PackedIrProg) (pc : Nat) (allowPair : Bool) :
 /-- Check whether `ir.slots` in `[startPc, endPc)` form a linear block of `blockMaxCu` 1-CU ops
     where every op strictly before the final op is straight-line (`decodeColdIrSlot` succeeds).
     Whenever `old_cu < blockMaxCu`, the final op ALWAYS sees `cu ≤ 0` and halts with `outOfCompute`,
-    so the shared cold bytecode stepper is 100% exact with ZERO native block duplication! -/
+    so the shared stepper reports the halt exactly. Blocks that do not qualify are copied slot by slot. -/
 def canUseColdLinearOoc (ir : PackedIrProg) (startPc endPc blockMaxCu : Nat) : Bool :=
   if blockMaxCu ≤ 1 || startPc ≥ endPc then false
   else

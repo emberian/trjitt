@@ -128,7 +128,7 @@ theorem front_grown : Grown (2 ^ 24) (sDeopt ir (drvInp plan)) (sFault ir (drvIn
   obtain ⟨s1, s2⟩ : Grown (2 ^ 19) (sMid ir (drvInp plan)).1 (sShared ir (drvInp plan)) ∧
       (sShared ir (drvInp plan)).coldRawPool = (sMid ir (drvInp plan)).1.coldRawPool := by
     rw [shared_eq]
-    have h1 := grown_foldl (fun s (kt : SharedStub × UInt32) => sharedNext ir (drvInp plan) kt.1 kt.2 s) (fun s kt => grown_stub ir (drvInp plan) s kt.1 kt.2)
+    have h1 := grown_foldl (fun s (kt : SharedStub × UInt32) => sharedNext kt.1 kt.2 s) (fun s kt => grown_stub s kt.1 kt.2)
       (stubList (sMid ir (drvInp plan)).1) (sMid ir (drvInp plan)).1
     exact (pooled h1 (grown_pad _ _ _)).imp (fun h => h.mono (by omega)) id
   obtain ⟨e1, e2⟩ := grown_foldl (fun s e => exitNext ir (drvInp plan) e s) (fun s e => grown_exit ir (drvInp plan) s e)

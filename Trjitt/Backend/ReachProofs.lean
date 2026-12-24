@@ -290,26 +290,23 @@ private theorem directBounds_eq (p : PackedIrProg) :
 #trjitt_verify_axioms directBounds_eq
 #trjitt_verify_axioms runs_callReg
 
-/-- Every leader actually visited from an entry state is in the emitted
-    plan, including call targets, returns, fused branches and syscall resumes. -/
-theorem runs_direct_emitted {p : PackedIrProg} {sys : SyscallHandler}
-    (small : p.numSlots < 2 ^ 32) (hsys : SyscallPcWf sys)
-    {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots)
-    (lead : (directView p).isLeader s.vm.pc = true) (layout : CfgSummary) :
-    ∃ b ∈ (buildMachPlan p layout).blocks.toList,
-      b.startPc.toNat = s.vm.pc := by
+/-- Every leader the planner's walk marks starts a block of the plan. -/
+theorem kept_direct_emitted {p : PackedIrProg} (small : p.numSlots < 2 ^ 32) {q : Nat}
+    (hk0 : keep (mask p (buildBlockBoundsCfg p)) q = true) (lt : q < p.numSlots)
+    (lead : (directView p).isLeader q = true) (layout : CfgSummary) :
+    ∃ b ∈ (buildMachPlan p layout).blocks.toList, b.startPc.toNat = q := by
   let cfg := buildBlockBoundsCfg (directView p)
-  have hm : s.vm.pc.toUInt32 ∈ cfg.blockStart :=
+  have hm : q.toUInt32 ∈ cfg.blockStart :=
     leader_mem (directView p) _ lead p.numSlots 0 #[] #[] false false false (by omega) (.inl (Nat.zero_le _))
   obtain ⟨k, hk, he⟩ := Array.mem_iff_getElem.mp hm
-  have hs : cfg.blockStart[k]!.toNat = s.vm.pc := by
+  have hs : cfg.blockStart[k]!.toNat = q := by
     rw [getElem!_pos cfg.blockStart k hk, he]
     simp [Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_trans lt small)]
   obtain ⟨ha, hb, wf⟩ := buildBlockBoundsCfg_blocks_wf (directView p) small
   have hk' : k < cfg.numBlocks := by rw [← ha]; exact hk
   obtain ⟨hl, hu, _⟩ := wf k hk'
   have hk'' : k < min cfg.blockStart.size cfg.blockEnd.size := by rw [ha, hb, Nat.min_self]; exact hk'
-  have he : s.vm.pc < cfg.blockEnd[k]!.toNat := hs ▸ hl
+  have he : q < cfg.blockEnd[k]!.toNat := hs ▸ hl
   have hsEq : cfg.blockStart = (directBoundsLoop (directView p) p.numSlots 0 #[] #[]).1 :=
     congrArg Prod.fst (directBounds_eq (directView p) p.numSlots 0 #[] #[] false false false)
   have heEq : cfg.blockEnd = (directBoundsLoop (directView p) p.numSlots 0 #[] #[]).2 :=
@@ -323,8 +320,26 @@ theorem runs_direct_emitted {p : PackedIrProg} {sys : SyscallHandler}
   rw [← g2, hsEq, heEq] at he hu
   rw [hsEq, heEq] at n1 n2
   rw [hsEq] at hj
-  exact buildMachPlan_keeps p layout _ (runs_keep hsys run lt) lead j
+  exact buildMachPlan_keeps p layout _ hk0 lead j
     (Nat.lt_min.mpr ⟨Nat.lt_of_lt_of_eq hj n1.symm, Nat.lt_of_lt_of_eq hj n2.symm⟩) hs he hu
+
+/-- Every leader actually visited from an entry state is in the emitted
+    plan, including call targets, returns, fused branches and syscall resumes. -/
+theorem runs_direct_emitted {p : PackedIrProg} {sys : SyscallHandler}
+    (small : p.numSlots < 2 ^ 32) (hsys : SyscallPcWf sys)
+    {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots)
+    (lead : (directView p).isLeader s.vm.pc = true) (layout : CfgSummary) :
+    ∃ b ∈ (buildMachPlan p layout).blocks.toList,
+      b.startPc.toNat = s.vm.pc :=
+  kept_direct_emitted small (runs_keep hsys run lt) lt lead layout
+
+/-- The callee of a direct call the guest reaches is marked, whether or not the call depth lets the guest enter it. -/
+theorem runs_callee_keep {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys)
+    {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots) {t : UInt32} (hop : p.getSlot s.vm.pc = .callImm t)
+    (htn : t.toNat < p.numSlots) : keep (mask p (buildBlockBoundsCfg p)) t.toNat = true := by
+  refine (closed p (buildBlockBoundsCfg p)).2 _ lt (fun _ => runs_keep hsys run lt) _ ?_ htn
+  rw [hop]
+  simp [successors]
 
 theorem runs_emitted {p : PackedIrProg} {sys : SyscallHandler}
     (small : p.numSlots < 2 ^ 32) (hsys : SyscallPcWf sys)

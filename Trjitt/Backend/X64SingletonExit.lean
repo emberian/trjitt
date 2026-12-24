@@ -178,7 +178,7 @@ theorem compiled_lone (h : DriverFits ir plan) {wr : Bool} {span tid : UInt32}
   have hsz := U.size
   have gv := U.grew
   have keep := U.keep
-  have ev : sharedNext ir (drvInp plan) (.singleton wr span) tid u = emitSingleton (u.markTargetHere tid) wr span := rfl
+  have ev : sharedNext (.singleton wr span) tid u = emitSingleton (u.markTargetHere tid) wr span := rfl
   rw [ev] at L hsm hsz gv keep
   have hsk : (u.markTargetHere tid).targets.skip = 0 := by rw [markTargetHere_targets]; exact U.skip
   obtain ⟨em, ef, ez, om, of'⟩ := emitSingleton_offs (u.markTargetHere tid) wr span hsk hsm

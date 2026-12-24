@@ -130,7 +130,7 @@ theorem guard_place (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (h
   have n2 : s.allocTarget.1.allocTarget.2.toNat = s.targetOffs.size + 1 := by rw [b3, k1, alloc_id (by omega), z1]
   have hbase := G.base
   have eS0 : (est ir (drvInp plan) i).targetOffs.size ≤ s.targetOffs.size := by
-    have w1 : Walk (fixedIds ir (drvInp plan)) (est ir (drvInp plan) i) (labelSt ir (drvInp plan) i) := walk_blockHead _ _
+    have w1 : Walk (fixedIds ir (drvInp plan)) (est ir (drvInp plan) i) (labelSt ir (drvInp plan) i) := walk_labelSt ir _ i
     have := hw.size; rw [mark_size] at this; exact Nat.le_trans w1.size this
   have bodyLt : ∀ x ∈ bodyIds ir plan i, x < s.targetOffs.size := fun x hx => by
     unfold bodyIds at hx

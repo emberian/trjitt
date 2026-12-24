@@ -1,5 +1,5 @@
 import Trjitt.Backend.ParallelEmit
-import Trjitt.Backend.CalleeSaves
+import Trjitt.Backend.X64DirectPro
 import Trjitt.Backend.WindowEdges
 import Trjitt.Backend.X64Xmm
 import Trjitt.Backend.HostSim
@@ -22,7 +22,8 @@ import Trjitt.Backend.X64ColdStepper
 
 Ultra-compact (`< 18 B/insn`), single-source Zen 5 x86-64 machine-code generator operating directly
 on `PackedIrProg` + `MachPlan` into `FrameSpec.CodeBuf` (`0` `String` labels, `0` `HashMap String`,
-`0` intermediate `List Byte` block chains, `0` basic-block duplication):
+`0` intermediate `List Byte` block chains). Blocks that qualify (`canUseColdLinearOoc`) need no second native
+copy for a guest short of units; the others are copied slot by slot:
 
 1. **Zen 5 Register ABI & 16-Byte-Aligned Hardware RSB Frames:**
    - `r0..r9` in `rbx, rdi, rsi, r8..r14`; `rbp` = `x64FrameTop`; `r15` = `x64Cu`;
@@ -103,7 +104,12 @@ structure FixedTargets where
   refreshWinTables    : UInt32 := 0
   coldMidShared       : UInt32 := 0
   coldOocBase         : UInt32
+  directProMap        : Array UInt32 := #[]
   deriving Inhabited
+
+/-- Direct-call inline prologue target ID for guest PC `tgtPc`, or `0xFFFFFFFF` if none. -/
+@[inline] def FixedTargets.directProFor (t : FixedTargets) (tgtPc : Nat) : UInt32 :=
+  if h : tgtPc < t.directProMap.size then t.directProMap[tgtPc] else 0xFFFFFFFF
 
 @[inline] def targetIndex (t : FixedTargets) (id : Nat) : Nat :=
   if t.skip == 0 then id
@@ -174,12 +180,10 @@ structure ExitStubTask where
   cuRefund : UInt32
   deriving Inhabited
 
-/-- Each distinct guard and direct callee gets one shared body. The call
-    site supplies the effective address or fault PC and the return address. -/
+/-- Each distinct guard gets one shared body. The call site supplies the effective address and the fault PC. -/
 inductive SharedStub where
   | singleton (write : Bool) (span : UInt32)
   | window (slot : UInt8) (write : Bool) (span : UInt32)
-  | direct (callee : UInt32)
   deriving BEq, Hashable, Inhabited
 
 /-- Target bindings, shared stubs and cold work survive runs of ordinary ALU ops intact. -/
@@ -619,46 +623,59 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
     let bytes := patchRel32 bytes refreshPatch refreshOff
     patchRel32 bytes abortPatch abortLandOff
 
-/-! ## 3. Hardware RSB `CALL rel32` / `CALL rax` & `RET` Emitters -/
+/-! ## 3. Calls and returns -/
 
 /-- Compute per-call frame pointer increment (`0` for v1/v2 manual frames, `2*frameSize` if gaps, else `frameSize`). -/
 @[inline] def callFrameStep (ver : Version) (cfg : AgaveConfig) : Int32 :=
   x64CallFrameStep ver cfg
 
-/-- The host registers of the callee-saved guest registers in `m`, in the order a call pushes them: `r6..r9` and the
-    pinned frame pointer, which stands for `r10`. -/
-def savedRegs (m : UInt8) : List X64Reg :=
-  [(0, r11), (1, r12), (2, r13), (3, r14), (4, rbp)].filterMap fun x => if CalleeSaves.hit m x.1 then some x.2 else none
+/-- `exit` below the outermost frame: drop the callee's header, take back the caller's pinned frame pointer and
+    `r9..r6`, and return to the call site. The return address is the one the site's `CALL` pushed, so the
+    return predictor pairs them. -/
+def emitX64ExitPopRet (b : CodeBuf) : CodeBuf :=
+  let b := emitAlu64ri32 b .add rsp (calleeHeaderBytes + 16)
+  let b := emitPop64 b rbp
+  let b := emitPop64 b r14
+  let b := emitPop64 b r13
+  let b := emitPop64 b r12
+  let b := emitPop64 b r11
+  emitRet b
 
-def emitSaves (b : CodeBuf) (m : UInt8) : CodeBuf := (savedRegs m).foldl emitPush64 b
-
-def emitRestores (b : CodeBuf) (m : UInt8) : CodeBuf := (savedRegs m).reverse.foldl emitPop64 b
-
-/-- The callee's header, the word that aligns it, and the words of the registers a call does not save. -/
-def saveGap (m : UInt8) : Int32 := Int32.ofInt ((96 - 8 * (savedRegs m).length : Nat) : Int)
-
-/-- A direct call enters a shared thunk with its own return address and saves the registers in `m`.
-    The frame takes 112 bytes whatever it saves, so the callee enters with an aligned RSP and
-    the guest header lies where an indirect call puts it. -/
-def emitX64RsbCallSeq (ver : Version) (cfg : AgaveConfig) (m : UInt8) (b : CodeBuf)
-    (directTargetId : UInt32) : CodeBuf :=
+/-- The frame of a call, 112 bytes with the return address above it: the caller's `r6..r9` and pinned frame
+    pointer, then the callee's header, whose words come from the caller's header at `rsp + 112`. `rax` is the
+    caller's depth. `rsp` is 16-byte aligned behind it. -/
+def emitX64CalleeFrame (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) : CodeBuf :=
   let step := callFrameStep ver cfg
-  let b := emitSaves b m
-  -- From the caller's RSP: 8 (thunk IP), the saves, and the gap make 104.
-  let b := emitAlu64ri32 b .sub rsp (saveGap m)
-  let b := emitMov64rm b rcx rsp (104 + frameOffCtx)
-  let b := emitMov64mr b rsp 0 rcx
-  let b := emitMov64rm b rcx rsp (104 + frameOffEntryRsp)
-  let b := emitMov64mr b rsp 40 rcx
+  let b := emitPush64 b r11
+  let b := emitPush64 b r12
+  let b := emitPush64 b r13
+  let b := emitPush64 b r14
+  let b := emitPush64 b rbp
+  let b := emitAlu64ri32 b .sub rsp (calleeHeaderBytes + 16)
+  let b := emitMov64rm b rcx rsp (112 + frameOffCtx)
+  let b := emitMov64mr b rsp frameOffCtx rcx
+  let b := emitMov64rm b rcx rsp (112 + frameOffEntryRsp)
+  let b := emitMov64mr b rsp frameOffEntryRsp rcx
   let b := emitAlu64ri32 b .add rax 1
-  let b := emitMov64mr b rsp 32 rax
-  let b := emitMov64rm b rcx rsp (104 + frameOffGuestR10)
+  let b := emitMov64mr b rsp frameOffCallDepth rax
+  let b := emitMov64rm b rcx rsp (112 + frameOffGuestR10)
   let b := if step == 0 then b else emitAlu64ri32 b .add rcx step
-  let b := emitMov64mr b rsp 24 rcx
-  let b := if step == 0 then b else emitAlu64ri32 b .add rbp step
-  let b := emitCallFixup b directTargetId
-  let b := emitAlu64ri32 b .add rsp (saveGap m)
-  emitRestores b m
+  let b := emitMov64mr b rsp frameOffGuestR10 rcx
+  if step == 0 then b else emitAlu64ri32 b .add rbp step
+
+/-- The prologue of a direct callee, in front of the label of its first block, which it falls into. A direct
+    call enters here with its pc in `ecx`, for the fault path. -/
+def emitX64CalleePrologue (ver : Version) (cfg : AgaveConfig) (depthFault : UInt32)
+    (b : CodeBuf) : CodeBuf :=
+  let maxD := cfg.maxCallDepth - 1
+  let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
+  let b := emitAlu64ri32 b .cmp rax (Int32.ofInt maxD)
+  let b := emitJccFixup b .ae depthFault
+  emitX64CalleeFrame ver cfg b
+
+/-- The length of `emitX64CalleePrologue`: it holds no branch that relaxation shortens. -/
+def calleePrologueLen (ver : Version) (cfg : AgaveConfig) : Nat :=
+  (emitX64CalleePrologue ver cfg 0 (CodeBuf.emptyWithCapacity 0 0)).bytes.size
 
 /-! ## 4. Per-Op Zen 5 Emission (Shared by Hot Slices, Cold Deopts & Mid-Block `callx` Pads) -/
 
@@ -1029,16 +1046,16 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
       st.withCb fun b =>
         conditional (emitX64FusedAndTest b is32 isImm cond dst src aluImm cmpImm) cond tgtId exitRefund target
   | .callImm tgtPc =>
-    if tgtPc.toNat ≥ ir.numSlots || ir.getSlot tgtPc.toNat == .empty then
+    -- Every valid callee starts a planned block, so it has a prologue (`directProFor_valid`).
+    let pro := targets.directProFor tgtPc.toNat
+    if tgtPc.toNat ≥ ir.numSlots || ir.getSlot tgtPc.toNat == .empty || pro == 0xFFFFFFFF then
       let (st, invTgt) := st.allocFaultStub pcU32 trapRefund .invalidCallTarget 0 faultKindUnsupported
       st.withCb fun b => emitJmpFixup b invTgt
     else
-      let callTgt := resolveJumpTarget targets tgtPc.toNat
-      let (st, stub) := st.stubFor (.direct callTgt)
       st.withCb fun b =>
         let b := emitMov32ri b rcx pcU32
         let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
-        let b := emitCallFixup b stub
+        let b := emitCallFixup b pro
         if trapRefund == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt trapRefund)
   | .callReg reg =>
     -- Agave / `PackedSem` exact consensus order:
@@ -1088,7 +1105,7 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let b := emitTest64rr b rax rax
         let b := emitJccFixup b .e exitTopTgt
         let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
-        emitRet b
+        emitX64ExitPopRet b
   | .macroOp kind spanSlots cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 =>
     if forceSlowWin && kind == .winLoadPair64 then
       match ir.getSlot (pc + 1) with
@@ -1524,7 +1541,7 @@ def emitOrdinaryBlock (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx : Nat)
     (blk : MachBlock) (nextBlockStartPc? : Option Nat) (oocTgt? : Option UInt32)
     (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
-    (xmm : X64Xmm.Plan := #[]) : EmitState :=
+    (xmm : X64Xmm.Plan := #[]) (proId? : Option UInt32 := none) : EmitState :=
   let startPc := blk.startPc.toNat
   let incoming := (X64Xmm.hint xmm startPc).incoming
   -- Only physical fallthrough skips invalidation. The PC table, direct
@@ -1532,6 +1549,11 @@ def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx 
   let (st, direct) := if incoming == 0 then (st, none) else
     let (s, id) := st.allocTarget
     (s.withCb (fun b => emitJmpRelaxFixup b id), some id)
+  let st := match proId? with
+    | some pid =>
+      (st.markTargetHere pid).withCb fun b =>
+        emitX64CalleePrologue ir.version plan.cfg st.targets.directDepthFault b
+    | none => st
   let st := st.markTargetHere blk.startPc
   let st := st.withCb fun b => b.markPc startPc
   let st := match direct with
@@ -1890,26 +1912,30 @@ private def relocateFixupsLoop (src : FixupSlab) (base fixed : UInt32) (ids : Ar
     let newId := if id < fixed then id else ids[(id - fixed).toNat]!
     relocateFixupsLoop src base fixed ids rem (i + 1) (CodeBuf.pushFixup out (pos + base) newId k)
 
-private def linkBlockOffsLoop (startPcOf : Nat → Nat) (srcOffs : Array UInt32)
-    (firstPC : Nat) (shift : UInt32) :
+private def linkBlockOffsLoop (startPcOf : Nat → Nat) (proIdOf : Nat → Option UInt32)
+    (proLen : UInt32) (srcOffs : Array UInt32) (firstPC : Nat) (shift : UInt32) :
     Nat → Nat → Array UInt32 → Array UInt32 → Array UInt32 × Array UInt32
   | 0, _, offsets, pcs => (offsets, pcs)
   | rem + 1, i, offsets, pcs =>
     let pc := startPcOf i
     let off := srcOffs[pc - firstPC]! + shift
-    let offsets' := offsets.set! pc off
+    let offsets1 := offsets.set! pc off
+    let offsets' := match proIdOf i with
+      | some pid => offsets1.set! pid.toNat (off - proLen)
+      | none => offsets1
     let pcs' := if pc < pcs.size then pcs.set! pc off else pcs.push off
-    linkBlockOffsLoop startPcOf srcOffs firstPC shift rem (i + 1) offsets' pcs'
+    linkBlockOffsLoop startPcOf proIdOf proLen srcOffs firstPC shift rem (i + 1) offsets' pcs'
 
 /-- Replay stub insertions by local allocation order. Hash table iteration
 order later controls the physical placement of the shared bodies. -/
-private def linkHot (startPcOf : Nat → Nat) (fixed : Nat) (dst : EmitState) (base : Nat)
+private def linkHot (startPcOf : Nat → Nat) (proIdOf : Nat → Option UInt32) (proLen : UInt32)
+    (fixed : Nat) (dst : EmitState) (base : Nat)
     (part : ParallelEmit.Span × EmitState) : EmitState := Id.run do
   let (r,src) := part
   let shift := (base - 1).toUInt32
   let ⟨⟨tgts, offsets0, descs, faults0, exits0, deopts0, stubs0, pool, loads, stores⟩, cb⟩ := dst
   let (offsets1, pcs) :=
-    linkBlockOffsLoop startPcOf src.targetOffs src.targets.firstPC shift
+    linkBlockOffsLoop startPcOf proIdOf proLen src.targetOffs src.targets.firstPC shift
       (r.hi - r.lo) r.lo offsets0 cb.pcOffs
   let mut offsets := offsets1
   let mut stubs := stubs0
@@ -1962,7 +1988,7 @@ termination_by cs => cs.length
     and `X64Lazy.compactWithWorkers`, guaranteeing bit-exact output vs `workers = 1`. -/
 def parallelBlocks (numBlocks : Nat) (startPcOf : Nat → Nat) (workers fixed : Nat)
     (cut : Nat → Nat) (emit : EmitState → ParallelEmit.Span → EmitState)
-    (st : EmitState) : EmitState :=
+    (st : EmitState) (proIdOf : Nat → Option UInt32 := fun _ => none) (proLen : Nat := 0) : EmitState :=
   let effWorkers := min workers 8
   if effWorkers ≤ 1 || numBlocks < 512 then emit st ⟨0, numBlocks⟩ else
   let width := max 256 ((numBlocks + effWorkers - 1) / effWorkers)
@@ -1978,7 +2004,7 @@ def parallelBlocks (numBlocks : Nat) (startPcOf : Nat → Nat) (workers fixed : 
       let base := curBuf.size
       let bs := c.2.cb.bytes
       let nextBuf := if bs.size > 1 then bs.copySlice 1 curBuf base (bs.size - 1) false else curBuf
-      (nextBuf, linkHot startPcOf fixed curSt base c))
+      (nextBuf, linkHot startPcOf proIdOf proLen.toUInt32 fixed curSt base c))
     (buf, ⟨tasks, ⟨ByteArray.empty, pcs, fs⟩⟩)
   ⟨s.toEmitTasks, ⟨out, s.cb.pcOffs, s.cb.fixupData⟩⟩
 
@@ -2014,9 +2040,12 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
   let ⟨plan, headers, callx, getBlock⟩ := input
   let n := headers.size
   let numSlots := ir.numSlots
-  let targets := { mkFixedTargets numSlots with frameBias := x64FrameBias ir plan.cfg }
   let numColdOoc := plan.coldOocDescs.size
-  let initTargetsCount := numSlots + 20 + numColdOoc
+  let proBase := numSlots + 20 + numColdOoc
+  let (directProMap, numPros) := X64DirectPro.buildDirectProMap ir headers proBase
+  let targets := { mkFixedTargets numSlots with
+    frameBias := x64FrameBias ir plan.cfg, directProMap := directProMap }
+  let initTargetsCount := proBase + numPros
   -- Map `blockId -> oocTargetId` via dense `Array UInt32` (`0xFFFFFFFF` if none).
   let blockOocMap := Id.run do
     let mut arr := Array.replicate n (0xFFFFFFFF : UInt32)
@@ -2048,13 +2077,13 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     hasWinExtLoad  := answersMem plan.cfg plan.hasSyscalls
     hasWinExtStore := answersMem plan.cfg plan.hasSyscalls
   }
-  -- 1. Function prologue (falls straight into block 0 if block 0 starts at `entryPc`!).
+  -- 1. Function prologue (falls straight into block 0 if block 0 starts at `entryPc` and has no prologue of its own).
   let entryTgt := resolveJumpTarget targets plan.entryPc.toNat
   let fallthroughEntry :=
-    if n > 0 then headers[0]!.startPc == plan.entryPc else false
+    if n > 0 then headers[0]!.startPc == plan.entryPc && (X64DirectPro.proIdAt directProMap headers 0).isNone else false
   let st := initState.withCb (emitX64Entry ir targets entryTgt fallthroughEntry)
   let edges := streamEdges ir headers getBlock
-  let xmm := X64Xmm.plan ir n getBlock edges
+  let xmm := X64Xmm.plan ir n getBlock edges (fun pc => targets.directProFor pc != 0xFFFFFFFF)
   -- 2. Emit all hot `MachBlock`s in layout order.
   -- Do not hand the indirect-call table or cold descriptors to the task
   -- manager. Neither is read in hot emission.
@@ -2066,7 +2095,9 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     for i in [r.lo:r.hi] do
       let blk := getBlock i
       let nextStart? :=
-        if i + 1 < n then some headers[i + 1]!.startPc.toNat else none
+        if i + 1 < n && (X64DirectPro.proIdAt directProMap headers (i + 1)).isNone then
+          some headers[i + 1]!.startPc.toNat
+        else none
       let oocRaw : UInt32 := if blk.blockId.toNat < blockOocMap.size then blockOocMap[blk.blockId.toNat]! else 0xFFFFFFFF
       let oocTgt? := if oocRaw == 0xFFFFFFFF then none else some oocRaw
       let edge := edges[i]!
@@ -2076,12 +2107,14 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
         s := s'
         route := some (dest, headers[i+1]!.blockMaxCu, blockOocMap[i+1]!)
       let kind := if edge.reuseNext then edge.kind else WindowEdges.firstKind blk
-      s := emitX64Block ir plan s i blk nextStart? oocTgt? kind body route (xmm := xmm)
+      let proId? := X64DirectPro.proIdAt directProMap headers i
+      s := emitX64Block ir plan s i blk nextStart? oocTgt? kind body route (xmm := xmm) (proId? := proId?)
       body := route.map Prod.fst
     return s
   let cut := ParallelEmit.afterChain (fun i => edges[i]!.reuseNext) n
   let st := if workers ≤ 1 then emit st ⟨0, n⟩
             else parallelBlocks n (fun i => headers[i]!.startPc.toNat) workers initTargetsCount cut emit st
+              (fun i => X64DirectPro.proIdAt directProMap headers i) (calleePrologueLen ir.version plan.cfg)
   let hotEnd := st.cb.bytes.size.toUInt32
   -- 3. Deopt through the shared stepper for linear slices, native replay otherwise.
   let st := Id.run do
@@ -2129,25 +2162,17 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
          emptyOff, midOffs)
     else
       (st, 0, #[])
-  -- Finish collecting callees before emitting the shared bodies. On a
-  -- depth fault RCX still holds the guest call PC. Drop only the thunk IP.
+  -- The shared guard bodies, then the depth fault: RCX holds the pc of the call, and only its return address
+  -- is on the stack.
   let st := Id.run do
     let depthFault := targets.directDepthFault
     let mut s := st
-    let maxD := plan.cfg.maxCallDepth - 1
-    let saves := CalleeSaves.calleeSaves ir
     let stubs := stubList s
     for (key, tid) in stubs do
       s := s.markTargetHere tid
       match key with
       | .singleton wr span => s := emitSingleton s wr span
       | .window slot wr span => s := emitProbe s slot wr span
-      | .direct callee =>
-        s := s.withCb fun b =>
-          let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
-          let b := emitAlu64ri32 b .cmp rax (Int32.ofInt maxD)
-          let b := emitJccFixup b .ae depthFault
-          emitRet (emitX64RsbCallSeq ir.version plan.cfg (saves.saved ir callee.toNat) b callee)
     s := s.markTargetHere depthFault
     return s.withCb fun b =>
       let b := emitAlu64ri32 b .add rsp 8

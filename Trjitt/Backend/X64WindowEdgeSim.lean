@@ -455,9 +455,9 @@ theorem body_lands (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {i 
   have hSh : Small (hot ir (drvInp plan) (i + 1)).1 := small_hot h hi
   have P := placed_block h hs hi
   have GD := P.good_at wD (wT.trans A.walk)
-  have hid := (hot_ok ir (drvInp plan) i).body id hb (small_hot h (Nat.le_of_lt hi))
+  have hid := (hot_ok ir (drvInp plan) i).bodyPro id hb (small_hot h (Nat.le_of_lt hi))
   have wL : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1 (labelSt ir (drvInp plan) i) :=
-    (walk_blockIn ir _ _ i _).trans (walk_blockHead _ _)
+    (walk_blockIn ir _ _ i _).trans (walk_labelSt ir _ i)
   have zD : (hot ir (drvInp plan) i).1.targetOffs.size ≤ (blockDebit ir plan i ooc).targetOffs.size := by
     have := wD.size; rw [mark_size] at this; exact Nat.le_trans wL.size this
   -- nothing waits for the label
@@ -466,7 +466,7 @@ theorem body_lands (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {i 
       unfold est blockIn; split
       · exact tidy_alloc _
       · exact .refl _
-    have t2 : Tidy (est ir (drvInp plan) i) (doorSt ir (drvInp plan) i) := tidy_open _ _ _
+    have t2 : Tidy (est ir (drvInp plan) i) (doorSt ir (drvInp plan) i) := tidy_open ir _ _ _ _ _
     refine (t1.trans t2).trans ((inferInstance : Tidy _ (blockDebit ir plan i ooc)).trans ?_)
     exact tidy_guardOut _ _ _ _
   have free : ¬ Pending (guardOut ir plan i (blockDebit ir plan i ooc) sl g0 g1) id.toNat := fun hp => by

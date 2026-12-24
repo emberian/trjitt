@@ -48,25 +48,6 @@ theorem flag_entry_s {e : BitVec 32} (h : g.get rax = e.setWidth 64) : FlagInsn 
   rw [hf, BitVec.and_self, hG, h, BitVec.setWidth_setWidth_of_le _ (by decide), BitVec.setWidth_eq]
   simp [Rflags.cond, Rflags.arith, X64Cond.code]
 
-theorem _root_.Trjitt.Backend.X64CallKit.CS.jmpReg (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r : X64Reg) (tgt : Nat)
-    (hr : g.get r = a.codeBase.add tgt) (ht : tgt < img.size)
-    (hc : CodeBuf.SliceAt img k ((Trjitt.Emit.X64Encoder.jmpReg r).map byteToU8)) :
-    ExecSteps prof 1 s (CS a lo hi c s0 tgt g F) := by
-  have hb := h.code z hc
-  rw [← h.rip] at hb
-  have hg : s.cpu.gpr.get r = a.codeBase.add tgt := by rw [h.gpr, hr]
-  have hcan : Addr.canonical prof.feat.la57 (s.cpu.gpr.get r) = true := by rw [hg]; exact code_canon z ht
-  have key : ExecSteps prof 1 s (fun s' => StateAt s s' (s.cpu.gpr.get r) s.cpu.gpr) := by
-    refine ExecSteps.one_of_bytesAt h.tf hb (fun f => decode_jmpReg prof.feat f r) ?_
-    dsimp only [ZellicX86.exec, Sem.jmp, jumpTo]
-    trjitt_x86_req
-    simp only [BitVec.setWidth_eq, hcan, ↓reduceIte]
-    trjitt_x86_req
-    exact ⟨_, rfl, ⟨rfl, rfl, rfl, h.tf, rfl, rfl, rfl, rfl⟩⟩
-  refine key.mono fun s' hs => h.of_stateAt ?_
-  rw [hg, h.gpr] at hs
-  exact hs
-
 end
 
 /-! ## The code -/

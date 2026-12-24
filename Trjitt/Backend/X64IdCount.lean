@@ -32,9 +32,10 @@ section Count
 variable (ir : PackedIrProg) (inp : X64Stream.Input)
 
 /-- **The ids of a program are paid for by its bytes.** -/
-theorem ids_le : (sEnd ir inp).targetOffs.size ≤
-    fixedIds ir inp + inp.headers.size + (sEnd ir inp).cb.bytes.size + 400 := by
-  have h1 := ids_fault ir inp
+theorem ids_le (hfit : fixedIds ir inp + inp.headers.size < 0xFFFFFFFF) :
+    (sEnd ir inp).targetOffs.size ≤
+      fixedIds ir inp + inp.headers.size + (sEnd ir inp).cb.bytes.size + 400 := by
+  have h1 := ids_fault ir inp hfit
   have f1 := flat_front ir inp
   have k1 : (sCore ir inp).targets.skip = 0 := by
     rw [core_targets, f1.targets]; exact skip_fault ir inp
@@ -68,13 +69,13 @@ theorem DriverFits.of_bytes {ir : PackedIrProg} {plan : MachPlan}
     (hb : (compileX64CodeBuf ir plan).1.bytes.size < 2 ^ 31)
     (hn : ir.numSlots + plan.blocks.size + plan.coldOocDescs.size < 2 ^ 30) : DriverFits ir plan := by
   refine ⟨hb, ?_⟩
-  have h := ids_le ir (drvInp plan)
+  have e3 : (drvInp plan).headers.size = plan.blocks.size := MachPlanSliceProofs.ofPlan_headers_size plan
+  have e4 : fixedIds ir (drvInp plan) = ir.numSlots + 20 + plan.coldOocDescs.size := rfl
+  have h := ids_le ir (drvInp plan) (by omega)
   have e1 : (compileX64CodeBuf ir plan).2.size = (sEnd ir (drvInp plan)).targetOffs.size := by
     rw [compiled_offs]; exact (finalOffs_spec ir _ _).1
   have e2 : (sEnd ir (drvInp plan)).cb.bytes.size = (compileX64CodeBuf ir plan).1.bytes.size := by
     rw [(compiled_cb ir plan).1]
-  have e3 : (drvInp plan).headers.size = plan.blocks.size := MachPlanSliceProofs.ofPlan_headers_size plan
-  have e4 : fixedIds ir (drvInp plan) = ir.numSlots + 20 + plan.coldOocDescs.size := rfl
   rw [e1]
   omega
 

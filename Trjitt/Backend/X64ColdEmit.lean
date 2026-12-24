@@ -476,7 +476,7 @@ def exitCase (q : CodeBuf × Array UInt32) (bias : Nat) (top : UInt32) : CodeBuf
   let next := q.2.size.toUInt32
   let b := emitJccFixup (emitAlu32ri32 q.1 .cmp rax (Int32.ofInt coldOpcExit.toNat)) .ne next
   let b := emitJccFixup (emitTest64rr (emitMov64rm b rax rsp (frameOffCallDepth + 8)) rax rax) .e top
-  (emitRet (emitAlu64ri32 (emitX64ReloadGuestRegs bias b) .add rsp 8)).recordTarget (q.2.push 0) next
+  (emitX64ExitPopRet (emitAlu64ri32 (emitX64ReloadGuestRegs bias b) .add rsp 8)).recordTarget (q.2.push 0) next
 
 theorem exitCase_el {q : CodeBuf × Array UInt32} {xs : List L} {c : Nat} (h : EL n p q xs c) (bias : Nat)
     (top : UInt32) : EL n p (exitCase q bias top) (xs ++ exitCaseL n c bias top) (c + 1) := by
@@ -486,7 +486,7 @@ theorem exitCase_el {q : CodeBuf × Array UInt32} {xs : List L} {c : Nat} (h : E
   dsimp only
   rw [hs]
   haveI h1 := el_alloc h
-  exact (el_mark (inferInstance : EL n p (emitRet _, o.push 0) _ _) c).cast
+  exact (el_mark (inferInstance : EL n p (emitX64ExitPopRet _, o.push 0) _ _) c).cast
     (by simp only [exitCaseL, List.append_assoc, List.map_cons, List.map_nil, List.cons_append, List.nil_append]) rfl
 
 def cImm (bias : Nat) (mc : X64ColdMidConfig) (empty depth : UInt32) : Case :=

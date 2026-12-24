@@ -82,17 +82,17 @@ def emptyCb (ir : PackedIrProg) (inp : X64Stream.Input) : CodeBuf :=
       (if inp.info.hasCallReg then ir.numSlots * 4 else 0) + 6144)
     (fixupCap := inp.headers.size * (if inp.info.hasCallReg then 7 else 6) + 128)
 
-/-- Block 0 is the entry block, so the prologue falls into it. -/
-def fallsIn (inp : X64Stream.Input) : Bool :=
-  if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc else false
+/-- Block 0 is the entry block and no direct callee, so the image's prologue falls into it. -/
+def fallsIn (ir : PackedIrProg) (inp : X64Stream.Input) : Bool :=
+  if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc && (proIdAt ir inp 0).isNone else false
 
 theorem hotStart_cb (ir : PackedIrProg) (inp : X64Stream.Input) : (hotStart ir inp).cb =
-    emitX64Entry ir (drvTargets ir inp) (resolveJumpTarget (drvTargets ir inp) inp.info.entryPc.toNat) (fallsIn inp)
+    emitX64Entry ir (drvTargets ir inp) (resolveJumpTarget (drvTargets ir inp) inp.info.entryPc.toNat) (fallsIn ir inp)
       (emptyCb ir inp) := rfl
 
 /-- Where the prologue hands over: behind itself, or at the entry block's label. -/
 def entryAt (ir : PackedIrProg) (plan : MachPlan) : Nat :=
-  if fallsIn (drvInp plan) then
+  if fallsIn ir (drvInp plan) then
     x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (hotStart ir (drvInp plan)).cb.bytes.size
   else finalAt ir plan (jumpId ir plan.entryPc.toNat)
 
@@ -202,7 +202,7 @@ theorem compiled_head (h : DriverFits ir plan) :
 
 /-- **The way into a program entered at an operation**: the entry block follows the prologue, or a jump to its label does. -/
 theorem compiled_prologue (h : DriverFits ir plan) (he : (ir.getSlot ir.entryPc == .empty) = false)
-    (hin : fallsIn (drvInp plan) = false → entryAt ir plan < (compileX64 ir plan).code.size) :
+    (hin : fallsIn ir (drvInp plan) = false → entryAt ir plan < (compileX64 ir plan).code.size) :
     entryAt ir plan = headEnd ir plan ∨
       (X64RelaxedJmpAt (compileX64 ir plan).code (headEnd ir plan)
         (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (hotStart ir (drvInp plan)).cb.bytes.size)
@@ -212,13 +212,13 @@ theorem compiled_prologue (h : DriverFits ir plan) (he : (ir.getSlot ir.entryPc 
   have gE : Grew (hotStart ir (drvInp plan)).cb (sEnd ir (drvInp plan)).cb :=
     (frontW ir (drvInp plan)).cb.trans (grew_fault h)
   have hsE := h.small.2
-  have ecb : (hotStart ir (drvInp plan)).cb = if fallsIn (drvInp plan) then headCb ir (drvInp plan) else
+  have ecb : (hotStart ir (drvInp plan)).cb = if fallsIn ir (drvInp plan) then headCb ir (drvInp plan) else
       emitJmpRelaxFixup (headCb ir (drvInp plan)) (resolveJumpTarget (drvTargets ir (drvInp plan)) plan.entryPc.toNat) := by
     rw [hotStart_cb]; unfold emitX64Entry; rw [he]; rfl
   have wH := (g4.ext (by have := gE.le; omega) w3).2
   generalize headCb ir (drvInp plan) = b3 at *
   unfold entryAt
-  cases hf : fallsIn (drvInp plan) with
+  cases hf : fallsIn ir (drvInp plan) with
   | true =>
     left
     rw [ecb, hf]
@@ -296,7 +296,7 @@ theorem prologue_live {prof : Profile} {a : X64Abi} {vm : VmState} {s : State} {
 theorem compiled_entry_live {prof : Profile} {a : X64Abi} {vm : VmState} {s : State} {ret : Nat → Addr → Prop}
     {thunk : CallKind → Addr → Prop} (h : DriverFits ir plan) (he : (ir.getSlot ir.entryPc == .empty) = false) (hcfg : plan.cfg = ir.cfg)
     (C : AbiCall prof a (compileX64 ir plan).code ir.version ir.cfg vm s)
-    (hin : fallsIn (drvInp plan) = false → entryAt ir plan < (compileX64 ir plan).code.size)
+    (hin : fallsIn ir (drvInp plan) = false → entryAt ir plan < (compileX64 ir plan).code.size)
     (hregs : 11 ≤ vm.regs.size) (hfr : vm.frames = #[]) :
     ExecReach prof s (Live prof a (compileX64 ir plan).code ir.version ir.cfg vm (x64FrameBias ir plan.cfg) ret thunk
       (entryAt ir plan) { vm := vm } 0) :=
@@ -306,24 +306,26 @@ theorem compiled_entry_live {prof : Profile} {a : X64Abi} {vm : VmState} {s : St
 theorem entryAt_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (h0 : 0 < (drvInp plan).headers.size)
     (hclear : clearAt ir (drvInp plan) 0 = 0) (hpc : plan.entryPc.toNat < ir.numSlots) : entryAt ir plan = finalAt ir plan plan.entryPc.toNat := by
   unfold entryAt
-  cases hf : fallsIn (drvInp plan) with
+  cases hf : fallsIn ir (drvInp plan) with
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte]
     unfold jumpId; rw [ite_eq_left hpc]
   | true =>
     simp only [↓reduceIte]
     have L := compiled_block h hs h0
+    unfold fallsIn at hf
+    rw [ite_eq_left h0] at hf
+    have hsp := (Bool.and_eq_true_iff.mp hf).1
+    have hnp : proIdAt ir (drvInp plan) 0 = none := Option.isNone_iff_eq_none.mp (Bool.and_eq_true_iff.mp hf).2
     have e : ((drvInp plan).block 0).startPc = plan.entryPc := by
-      unfold fallsIn at hf
-      rw [ite_eq_left h0] at hf
       have hsz : 0 < plan.blocks.size := by rwa [Trjitt.Backend.MachPlanSliceProofs.ofPlan_headers_size] at h0
-      have hf' : (drvInp plan).headers[0]!.startPc = plan.entryPc := beq_iff_eq.mp hf
+      have hf' : (drvInp plan).headers[0]!.startPc = plan.entryPc := beq_iff_eq.mp hsp
       rw [Trjitt.Backend.MachPlanSliceProofs.ofPlan_block plan 0 hsz]
       refine Eq.trans ?_ hf'
       rw [getElem!_pos plan.blocks 0 hsz, getElem!_pos (drvInp plan).headers 0 h0]
       simp [drvInp, X64Stream.ofPlan, X64Stream.localBlock, X64Stream.header]
     unfold finalAt
-    rw [← e, L.offset, labelSt_eq _ _ hclear]
+    rw [← e, L.offset, labelSt_eq _ _ hclear hnp]
     unfold est blockIn
     split
     · rw [allocTarget_cb]; rfl

@@ -1,12 +1,13 @@
 import Trjitt.Backend.X64StubBind
+import Trjitt.Backend.X64WinProbeLayout
 
 /-!
-# The labels of the exit stubs, the direct-call thunks, the depth pad and the pc table
+# The labels of the exit stubs, the prologues of direct callees, the depth pad and the pc table
 
 In the image of a compiled program each pending exit stub's id is bound to that stub's code
 (`compiled_exitStub`), each shared stub's id to its code (`compiled_shared`, with the items of a
-direct-call thunk in `compiled_directThunk`), the depth fault to its pad (`compiled_depthPad`), and the
-pc table's id to the table (`compiled_pcTable`). `exitAt_of_alloc` and `thunkAt_of_stubFor` give the first
+prologue of a direct callee in `compiled_directPro`), the depth fault to its pad (`compiled_depthPad`), and the
+pc table's id to the table (`compiled_pcTable`). `exitAt_of_alloc` and `thunk_of_stubFor` give the first
 two for an `allocExitStub` and a `stubFor` anywhere in the emission.
 -/
 
@@ -20,6 +21,7 @@ open Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep Trjitt.Backend.X64SliceSim
 open Trjitt.Backend.X64BranchSites Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk
 open Trjitt.Backend.X64OpSimCall Trjitt.Backend.X64ColdOoc Trjitt.Backend.X64CallKit Trjitt.Backend.X64Rel
+open Trjitt.Backend.MachPlanSliceProofs (ofPlan_headers_size ofPlan_header ofPlan_block)
 
 variable {ir : PackedIrProg} {plan : MachPlan}
 
@@ -27,7 +29,7 @@ variable {ir : PackedIrProg} {plan : MachPlan}
 
 /-- The state behind the shared stubs, in front of the depth pad. -/
 def sStubs (ir : PackedIrProg) (inp : X64Stream.Input) : EmitState :=
-  (stubList (sMid ir inp).1).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) (sMid ir inp).1
+  (stubList (sMid ir inp).1).foldl (fun s kt => sharedNext kt.1 kt.2 s) (sMid ir inp).1
 
 theorem shared_eq (ir : PackedIrProg) (inp : X64Stream.Input) : sShared ir inp =
     ((sStubs ir inp).markTargetHere (drvTargets ir inp).directDepthFault).withCb fun b =>
@@ -58,7 +60,7 @@ theorem stub_stages (h : DriverFits ir plan) : StubStages ir plan := by
     walk_exitPhase _ ir _ _
   have w4 := pad_walk ir (drvInp plan) (fixedIds ir (drvInp plan))
   have w2 : Walk (fixedIds ir (drvInp plan)) (sMid ir (drvInp plan)).1 (sStubs ir (drvInp plan)) :=
-    walk_sharedStubs _ ir _ _
+    walk_sharedStubs _ _
   have w1 : Walk (fixedIds ir (drvInp plan)) (sOoc ir (drvInp plan) (drvInp plan).info.coldOocDescs.size)
       (sMid ir (drvInp plan)).1 := walk_midPhase _ ir _ _
   have hE := w6.small hF
@@ -184,24 +186,24 @@ theorem exitAt_of_alloc (h : DriverFits ir plan) (st : EmitState) (haltPc : UInt
 structure SharedAt (ir : PackedIrProg) (plan : MachPlan) (key : SharedStub) (tid : UInt32) (u : EmitState) :
     Prop where
   /-- The id is bound to the code `sharedNext` writes for its key. -/
-  label   : LabelAt ir plan tid.toNat u.cb (sharedNext ir (drvInp plan) key tid u).cb
+  label   : LabelAt ir plan tid.toNat u.cb (sharedNext key tid u).cb
   targets : u.targets = drvTargets ir (drvInp plan)
   skip    : u.targets.skip = 0
   tidLt   : tid.toNat < u.targetOffs.size
   base    : fixedIds ir (drvInp plan) ≤ u.targetOffs.size
-  small   : (sharedNext ir (drvInp plan) key tid u).targetOffs.size < 2 ^ 32
-  size    : (sharedNext ir (drvInp plan) key tid u).targetOffs.size ≤ (sFault ir (drvInp plan)).targetOffs.size
-  grew    : Grew (sharedNext ir (drvInp plan) key tid u).cb (sFault ir (drvInp plan)).cb
+  small   : (sharedNext key tid u).targetOffs.size < 2 ^ 32
+  size    : (sharedNext key tid u).targetOffs.size ≤ (sFault ir (drvInp plan)).targetOffs.size
+  grew    : Grew (sharedNext key tid u).cb (sFault ir (drvInp plan)).cb
   front   : Grew (sMid ir (drvInp plan)).1.cb u.cb
   /-- No later phase in front of the tail binds the ids the stub allocates. -/
-  keep    : ∀ i, u.targetOffs.size ≤ i → i < (sharedNext ir (drvInp plan) key tid u).targetOffs.size →
-    (sFault ir (drvInp plan)).targetOffs[i]! = (sharedNext ir (drvInp plan) key tid u).targetOffs[i]!
+  keep    : ∀ i, u.targetOffs.size ≤ i → i < (sharedNext key tid u).targetOffs.size →
+    (sFault ir (drvInp plan)).targetOffs[i]! = (sharedNext key tid u).targetOffs[i]!
 
 /-- **A shared stub in the compiled image**, with the state it was emitted in. -/
 theorem compiled_sharedAt (h : DriverFits ir plan) {key : SharedStub} {tid : UInt32}
     (hk : (sMid ir (drvInp plan)).1.sharedStubs[key]? = some tid) : ∃ u, SharedAt ir plan key tid u := by
   have S := stub_stages h
-  have H := shared_step ir (drvInp plan)
+  have H := shared_step
   have hm : (key, tid) ∈ stubList (sMid ir (drvInp plan)).1 := mem_stubList.mpr hk
   obtain ⟨l1, l2, hl⟩ := List.append_of_mem hm
   have hd := stubList_distinct (sMid ir (drvInp plan)).1
@@ -218,7 +220,7 @@ theorem compiled_sharedAt (h : DriverFits ir plan) {key : SharedStub} {tid : UIn
   have hid := S.mid.ids.shared key tid hk
   have hP := S.sStubs.1
   have eP : sStubs ir (drvInp plan) = (l1 ++ (key, tid) :: l2).foldl
-      (fun s kt => sharedNext ir (drvInp plan) kt.1 kt.2 s) (sMid ir (drvInp plan)).1 := by
+      (fun s kt => sharedNext kt.1 kt.2 s) (sMid ir (drvInp plan)).1 := by
     unfold sStubs; rw [hl]
   rw [eP] at hP
   obtain ⟨b1, g1, g2⟩ := H.stubs_bind (a := (key, tid)) _ hP S.mid.skip hid.2 hl2
@@ -231,10 +233,10 @@ theorem compiled_sharedAt (h : DriverFits ir plan) {key : SharedStub} {tid : UIn
   rw [List.foldl_append, List.foldl_cons] at hP1 eP
   have eT : (sMid ir (drvInp plan)).1.targets = drvTargets ir (drvInp plan) := 
     (walk_midPhase 0 ir (drvInp plan) _ : Walk 0 _ (sMid ir (drvInp plan)).1).targets.trans (sOoc_targets ir _ _)
-  generalize hu : l1.foldl (fun s kt => sharedNext ir (drvInp plan) kt.1 kt.2 s) (sMid ir (drvInp plan)).1 = u
+  generalize hu : l1.foldl (fun s kt => sharedNext kt.1 kt.2 s) (sMid ir (drvInp plan)).1 = u
     at b1 g1 g2 zu tu hP1 eP
   have zv := H.size u (key, tid)
-  obtain ⟨_, zv2, tv, _⟩ := H.fold_facts l2 (sharedNext ir (drvInp plan) key tid u)
+  obtain ⟨_, zv2, tv, _⟩ := H.fold_facts l2 (sharedNext key tid u)
   rw [← eP] at zv2
   -- the pad, the exit stubs and the trap stubs leave the id alone
   have hfi := fixedIds_lt h
@@ -265,7 +267,7 @@ theorem compiled_sharedAt (h : DriverFits ir plan) {key : SharedStub} {tid : UIn
     walk_faultPhase _ ir _ _
   have gP : Grew (sStubs ir (drvInp plan)).cb (sShared ir (drvInp plan)).cb := by
     have := wS.cb; rwa [markTargetHere_cb] at this
-  have gs : Grew u.cb (sharedNext ir (drvInp plan) key tid u).cb := H.grew u (key, tid)
+  have gs : Grew u.cb (sharedNext key tid u).cb := H.grew u (key, tid)
   have hwu := (g1.ext (Nat.lt_of_le_of_lt (gs.trans g2).le S.sStubs.2) S.mid.wf).2
   have gv := ((g2.trans gP).trans gE).trans wF.cb
   have hsu : u.targets.skip = 0 := by rw [tu]; exact S.mid.skip
@@ -281,7 +283,7 @@ theorem compiled_sharedAt (h : DriverFits ir plan) {key : SharedStub} {tid : UIn
     have iP : i < (sStubs ir (drvInp plan)).targetOffs.size := Nat.lt_of_lt_of_le h2 zv2
     have iS : i < (sShared ir (drvInp plan)).targetOffs.size := by rw [hsh, mark_size]; exact iP
     have k1 : (sStubs ir (drvInp plan)).targetOffs[i]! =
-        (sharedNext ir (drvInp plan) key tid u).targetOffs[i]! := by
+        (sharedNext key tid u).targetOffs[i]! := by
       rw [eP]
       refine H.fold_keep l2 _ (by rw [← eP]; exact S.sStubs.1) ?_ h2 fun b hb x => ?_
       · rw [(H.keeps u (key, tid)).targets, markTargetHere_targets]; exact hsu
@@ -304,39 +306,156 @@ theorem compiled_sharedAt (h : DriverFits ir plan) {key : SharedStub} {tid : UIn
 /-- **A shared stub in the compiled image**: its id is bound to the code `sharedNext` writes for its key. -/
 theorem compiled_shared (h : DriverFits ir plan) {key : SharedStub} {tid : UInt32}
     (hk : (sMid ir (drvInp plan)).1.sharedStubs[key]? = some tid) :
-    ∃ s, LabelAt ir plan tid.toNat s.cb (sharedNext ir (drvInp plan) key tid s).cb :=
+    ∃ s, LabelAt ir plan tid.toNat s.cb (sharedNext key tid s).cb :=
   let ⟨u, U⟩ := compiled_sharedAt h hk; ⟨u, U.label⟩
 
-/-- **The thunk of a direct callee**, as `callImm_called` and `callImm_depth_haltRel` read it: the call,
-    then the pop tail the callee returns to. -/
-theorem compiled_directThunk (h : DriverFits ir plan) {callee tid : UInt32} (back : Nat)
-    (hk : (sMid ir (drvInp plan)).1.sharedStubs[SharedStub.direct callee]? = some tid)
-    (hc : callee.toNat < (compileX64CodeBuf ir plan).2.size) :
-    ItemsAt (compileX64 ir plan).code (land ir plan) (land ir plan tid)
-      (thunkItems ((CalleeSaves.calleeSaves ir).saved ir callee.toNat) (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int)) (X64ColdStepper.x64CallFrameStep ir.version plan.cfg)
-        (ir.numSlots + 15).toUInt32 callee ++ popItems (.direct ((CalleeSaves.calleeSaves ir).saved ir callee.toNat) back)) ∧
-    land ir plan tid < (compileX64 ir plan).code.size := by
-  obtain ⟨s, L⟩ := compiled_shared h hk
-  have E := directThunk_emits s.cb ir.version plan.cfg ((CalleeSaves.calleeSaves ir).saved ir callee.toNat) back (ir.numSlots + 15).toUInt32 callee
-  have hcb : (sharedNext ir (drvInp plan) (.direct callee) tid s).cb =
-      directThunkCode ir.version plan.cfg ((CalleeSaves.calleeSaves ir).saved ir callee.toNat) (ir.numSlots + 15).toUInt32 callee s.cb := by
-    unfold sharedNext
-    dsimp only
-    rw [X64LayoutProofs.withCb_cb, markTargetHere_cb]
+/-- **The prologue of a direct callee in the compiled image**: its id is bound to `proItems`, and behind them
+    is the label of the callee's first block. -/
+theorem compiled_directPro (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
+    {i : Nat} {pid : UInt32}
+    (hi : i < (drvInp plan).headers.size)
+    (hp : proIdAt ir (drvInp plan) i = some pid)
+    (hclear : clearAt ir (drvInp plan) i = 0) :
+    ItemsAt (compileX64 ir plan).code (land ir plan) (land ir plan pid)
+      (proItems (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int))
+        (X64ColdStepper.x64CallFrameStep ir.version plan.cfg) (ir.numSlots + 15).toUInt32) ∧
+    land ir plan pid < (compileX64 ir plan).code.size ∧
+    land ir plan pid + itemsLen (proItems (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int))
+      (X64ColdStepper.x64CallFrameStep ir.version plan.cfg) (ir.numSlots + 15).toUInt32) =
+      finalAt ir plan ((drvInp plan).block i).startPc.toNat ∧
+    pid.toNat < (compileX64CodeBuf ir plan).2.size ∧
+    (compileX64CodeBuf ir plan).2[pid.toNat]!.toNat ≤ (compileX64CodeBuf ir plan).1.bytes.size := by
+  have hS := small_of_reach (tail_all h).reach h.small
+  have hproFit : fixedIds ir (drvInp plan) + (drvPro ir (drvInp plan)).2 < 2 ^ 32 := by
+    have h1 := (hotStart_ok ir (drvInp plan)).proBase
+    have h2 := (frontW ir (drvInp plan)).size
+    have h3 := hS.1
+    unfold proBound at h1
+    omega
+  have hok := X64DirectPro.buildDirectProMap_ok ir (drvInp plan).headers (fixedIds ir (drvInp plan)) hproFit
+  have hpidRange := proId_range ir (drvInp plan) hproFit hp
+  have key : ∀ st : EmitState, blockHead ir (hotPlan (drvInp plan)) st 0 (some pid) =
+      (st.markTargetHere pid).withCb fun b =>
+        emitX64CalleePrologue ir.version (hotPlan (drvInp plan)).cfg st.targets.directDepthFault b := fun _ => rfl
+  have hlab : labelSt ir (drvInp plan) i =
+      ((est ir (drvInp plan) i).markTargetHere pid).withCb fun b =>
+        emitX64CalleePrologue ir.version (hotPlan (drvInp plan)).cfg
+          (est ir (drvInp plan) i).targets.directDepthFault b := by
+    unfold labelSt
+    rw [hclear, hp]
+    exact key _
+  have hT_est : (est ir (drvInp plan) i).targets = drvTargets ir (drvInp plan) :=
+    (walk_blockIn ir (drvInp plan) 0 i _).targets.trans (hot_ok ir (drvInp plan) i).targets
+  have hlab_cb : (labelSt ir (drvInp plan) i).cb =
+      emitX64CalleePrologue ir.version plan.cfg (ir.numSlots + 15).toUInt32 (est ir (drvInp plan) i).cb := by
+    rw [hlab, X64LayoutProofs.withCb_cb, markTargetHere_cb, hT_est]
     rfl
-  rw [hcb] at L
-  refine ⟨Emits.at_label h L E fun opc t ht => ?_, L.inside⟩
-  have e : t = (ir.numSlots + 15).toUInt32 ∨ t = callee := by
-    unfold thunkItems thunkGuard pushItems thunkHead popItems popTail optIns at ht
-    split at ht <;>
-      simp only [List.cons_append, List.nil_append, List.mem_cons, List.mem_append, List.mem_map, List.not_mem_nil, or_false, reduceCtorEq,
-        and_false, exists_false, false_or, Item.rel.injEq, List.map_cons, List.map_nil] at ht <;>
-      (rcases ht with ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> simp)
-  rcases e with rfl | rfl
-  · exact (fixedId_lt h (by decide)).2
-  · exact hc
+  -- Walk from `hotStart` to `est i` and from `est i.markTargetHere pid` to `sFault` at `B := proBound`
+  have wPre : WalkM (proBound ir (drvInp plan)) (fun _ => True) (hotStart ir (drvInp plan)) (est ir (drvInp plan) i) := by
+    have h0 := hotW_pro ir (drvInp plan) 0 i
+    rw [Nat.zero_add] at h0
+    exact (h0.trans (walk_blockIn ir (drvInp plan) _ i _).toM).mono fun _ _ => trivial
+  have wPro : Walk (proBound ir (drvInp plan)) ((est ir (drvInp plan) i).markTargetHere pid) (labelSt ir (drvInp plan) i) := by
+    rw [hlab]; infer_instance
+  have wBlk : WalkM (proBound ir (drvInp plan)) (· = ((drvInp plan).block i).startPc.toNat)
+      (labelSt ir (drvInp plan) i) (hot ir (drvInp plan) (i + 1)).1 :=
+    (walkM_label (B := proBound ir (drvInp plan)) _ _).trans
+      (walk_block_pro ir (drvInp plan) i (hot_ok ir (drvInp plan) i)).toM
+  have wHotRest := hotW_pro ir (drvInp plan) (i + 1) ((drvInp plan).headers.size - (i + 1))
+  rw [Nat.add_sub_cancel' hi] at wHotRest
+  have wDeopt : Walk (proBound ir (drvInp plan)) (sHot ir (drvInp plan)) (sDeopt ir (drvInp plan)) :=
+    walk_deoptPhase (proBound ir (drvInp plan)) ir (drvInp plan) _
+  have wOoc := oocW_pro ir (drvInp plan) 0 (drvInp plan).info.coldOocDescs.size
+  rw [Nat.zero_add] at wOoc
+  have wTail := restW_pro ir (drvInp plan)
+  have hPost : WalkM (proBound ir (drvInp plan)) (fun t => t ≠ pid.toNat)
+      ((est ir (drvInp plan) i).markTargetHere pid) (sFault ir (drvInp plan)) := by
+    have hfi := fixedIds_lt h
+    have h1 : WalkM (proBound ir (drvInp plan)) (fun t => t ≠ pid.toNat)
+        ((est ir (drvInp plan) i).markTargetHere pid) (hot ir (drvInp plan) (i + 1)).1 :=
+      (wPro.toM.trans wBlk).mono fun t ht => by
+        have := hs.lt i hi; rw [ht]; unfold fixedIds at hpidRange; omega
+    have h2 : WalkM (proBound ir (drvInp plan)) (fun t => t ≠ pid.toNat)
+        (hot ir (drvInp plan) (i + 1)).1 (sHot ir (drvInp plan)) :=
+      wHotRest.mono fun t ⟨k, hk1, hk2, htk⟩ => by
+        rcases htk with rfl | ⟨pid', hpk, rfl⟩
+        · have := hs.lt k hk2; unfold fixedIds at hpidRange; omega
+        · intro heq
+          have hpidEq : pid' = pid := UInt32.toNat_inj.mp heq
+          subst hpidEq
+          obtain ⟨g1, g2, g3⟩ := proIdAt_some ir (drvInp plan) hp
+          obtain ⟨g4, -, g5⟩ := proIdAt_some ir (drvInp plan) hpk
+          have hsz : (drvPro ir (drvInp plan)).1.size = ir.numSlots := hok.1
+          have hEqPc : (drvInp plan).headers[i]!.startPc.toNat = (drvInp plan).headers[k]!.startPc.toNat :=
+            hok.2.2.2.1 _ _ (hsz ▸ g1) (hsz ▸ g4) (fun e => g2 (g3.symm.trans e)) (g3.trans g5.symm)
+          have hk' : k < plan.blocks.size := by rw [← ofPlan_headers_size]; exact hk2
+          have hi' : i < plan.blocks.size := by rw [← ofPlan_headers_size]; exact hi
+          have hBlkEq : ((drvInp plan).block i).startPc = ((drvInp plan).block k).startPc := by
+            apply UInt32.toNat_inj.mp
+            rw [ofPlan_block plan i hi', ofPlan_block plan k hk']
+            rw [ofPlan_header plan i hi', ofPlan_header plan k hk'] at hEqPc
+            exact hEqPc
+          have := hs.inj i k hi hk2 hBlkEq
+          omega
+    have h3 : WalkM (proBound ir (drvInp plan)) (fun t => t ≠ pid.toNat)
+        (sDeopt ir (drvInp plan)) (sOoc ir (drvInp plan) (drvInp plan).info.coldOocDescs.size) :=
+      wOoc.mono fun t ⟨k, _, hk2, ht⟩ => by
+        rw [ht]
+        have := oocId_toNat ir (drvInp plan) hfi hk2
+        unfold fixedIds at hpidRange; omega
+    have h4 : WalkM (proBound ir (drvInp plan)) (fun t => t ≠ pid.toNat)
+        (sOoc ir (drvInp plan) (drvInp plan).info.coldOocDescs.size) (sFault ir (drvInp plan)) :=
+      wTail.mono fun t ht => by
+        have h15 : (drvTargets ir (drvInp plan)).directDepthFault.toNat = ir.numSlots + 15 :=
+          fixed_toNat ir (drvInp plan) hfi (k := 15) (by decide)
+        rw [ht, h15]
+        unfold fixedIds at hpidRange; omega
+    exact (((h1.trans h2).trans wDeopt.toM).trans h3).trans h4
+  have hSm : Small ((est ir (drvInp plan) i).markTargetHere pid) := hPost.small hS
+  have hSe : Small (est ir (drvInp plan) i) := small_mark hSm
+  have hG0 : Good (proBound ir (drvInp plan)) (hotStart ir (drvInp plan)) :=
+    hotStart_good_pro ir (drvInp plan) (wPre.small hSe)
+  have hGe : Good (proBound ir (drvInp plan)) (est ir (drvInp plan) i) := wPre.good hSe hG0
+  have hGm : Good (proBound ir (drvInp plan)) ((est ir (drvInp plan) i).markTargetHere pid) :=
+    hGe.mark hSe.2 pid
+  have hoff : (sFault ir (drvInp plan)).targetOffs[pid.toNat]! = (est ir (drvInp plan) i).cb.bytes.size.toUInt32 := by
+    rw [hPost.keep hS hGm pid.toNat hpidRange.2 (fun he => he rfl)]
+    exact mark_get hGe.skip (Nat.lt_of_lt_of_le hpidRange.2 hGe.base)
+  have gF : Grew (labelSt ir (drvInp plan) i).cb (sFault ir (drvInp plan)).cb := by
+    exact (((wBlk.cb.trans wHotRest.cb).trans wDeopt.cb).trans wOoc.cb).trans wTail.cb
+  have gP : Grew (est ir (drvInp plan) i).cb (labelSt ir (drvInp plan) i).cb := by
+    have := wPro.cb; rwa [markTargetHere_cb] at this
+  have L : LabelAt ir plan pid.toNat (est ir (drvInp plan) i).cb (labelSt ir (drvInp plan) i).cb :=
+    label_front h hGe.wf gP gF
+      (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le hpidRange.2 hGe.base) (by rw [← mark_size _ pid]; exact hPost.size))
+      (by unfold fixedIds at hpidRange; omega) (dyn_not_tail hpidRange.1) hoff
+  have E : Emits (est ir (drvInp plan) i).cb (labelSt ir (drvInp plan) i).cb
+      (proItems (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int))
+        (X64ColdStepper.x64CallFrameStep ir.version plan.cfg) (ir.numSlots + 15).toUInt32) := by
+    rw [hlab_cb]
+    exact calleePrologue_emits _ ir.version plan.cfg (ir.numSlots + 15).toUInt32
+  have h15 : (ir.numSlots + 15).toUInt32.toNat < (compileX64CodeBuf ir plan).2.size ∧
+      (compileX64CodeBuf ir plan).2[(ir.numSlots + 15).toUInt32.toNat]!.toNat ≤
+        (compileX64CodeBuf ir plan).1.bytes.size :=
+    ⟨(fixedId_lt h (by decide)).2, (compiled_valid h _ (fixedId_lt h (by decide)).2).1⟩
+  obtain ⟨I, eO⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2)
+    (ptid := (mkFixedTargets ir.numSlots).pcTable) E L.wf (wf_compiled h) L.ext (fun opc x hx => by
+      have : x = (ir.numSlots + 15).toUInt32 := by
+        unfold proItems thunkGuard pushItems proHead optIns at hx
+        split at hx <;>
+          simp only [List.cons_append, List.nil_append, List.mem_cons, List.mem_append, List.mem_map,
+            List.not_mem_nil, or_false, reduceCtorEq, and_false, exists_false, false_or, Item.rel.injEq,
+            List.map_cons, List.map_nil] at hx <;> exact hx.2
+      rw [this]; exact h15)
+  have hLandPid : land ir plan pid = x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
+      (est ir (drvInp plan) i).cb.bytes.size := by
+    unfold land landing; rw [L.offset]
+  have hBlkOff : x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
+      (labelSt ir (drvInp plan) i).cb.bytes.size = finalAt ir plan ((drvInp plan).block i).startPc.toNat := by
+    unfold finalAt; rw [(compiled_block h hs hi).offset]
+  refine ⟨by rw [hLandPid]; exact I, L.inside, by rw [hLandPid, ← eO, hBlkOff], L.lt, L.valid.1⟩
 
-/-- A call site anywhere in the emission: the id `stubFor` gave it is the one the thunk is bound to. -/
+/-- A call site anywhere in the emission: the id `stubFor` gave it is the one the shared body is bound to. -/
 theorem thunk_of_stubFor (st : EmitState) (key : SharedStub)
     (hle : TasksLe (st.stubFor key).1 (sMid ir (drvInp plan)).1) :
     (sMid ir (drvInp plan)).1.sharedStubs[key]? = some (st.stubFor key).2 := by
@@ -349,7 +468,7 @@ theorem thunk_of_stubFor (st : EmitState) (key : SharedStub)
 
 /-! ## The depth pad -/
 
-/-- **The pad a thunk goes to when the call depth is used up** (`numSlots + 15`). -/
+/-- **The pad a prologue goes to when the call depth is used up** (`numSlots + 15`). -/
 theorem compiled_depthPad (h : DriverFits ir plan) :
     ItemsAt (compileX64 ir plan).code (land ir plan) (land ir plan (ir.numSlots + 15).toUInt32)
       (depthFaultItems (ir.numSlots + 0).toUInt32) ∧
@@ -386,7 +505,7 @@ theorem compiled_depthPad (h : DriverFits ir plan) :
 #trjitt_verify_axioms exitAt_of_alloc
 #trjitt_verify_axioms compiled_sharedAt
 #trjitt_verify_axioms compiled_shared
-#trjitt_verify_axioms compiled_directThunk
+#trjitt_verify_axioms compiled_directPro
 #trjitt_verify_axioms thunk_of_stubFor
 #trjitt_verify_axioms compiled_depthPad
 

@@ -215,21 +215,21 @@ theorem lookup_run (z : RunIn prof a img hi s0) (hR : X86SpanPerm prof.feat s0 a
 /-- Bytes of the cold half of the dispatch. -/
 def coldHalfLen : Nat :=
   (alu32ri32 .and rax 0x3FFFFFFF).length + (shift64imm .shl rax 3).length +
-    (mov64mr rsp 8 rax).length + (mov64mr rsp 16 rdx).length + 7
+    (mov64mr rsp 16 rax).length + (mov64mr rsp 24 rdx).length + 7
 
 /-- The dispatch on the table entry in `eax`: a negative entry is a leader's displacement from
     the table; any other is a word offset for the shared cold entry, which gets it and the slot
-    in the callee header. -/
+    in the callee header. The return address is in the frame already, so it jumps. -/
 def dispatchItems (coldMid : UInt32) : List Item :=
   [.ins (test32rr rax rax), .ins (jccRel8 .ns (Int8.ofInt ((8 : Nat) : Int))),
    .ins (movsxd rdx rax), .ins (alu64rr .add rdx rcx),
    .ins (jmpRel8 (Int8.ofInt (coldHalfLen : Int))), .ins (alu32ri32 .and rax 0x3FFFFFFF),
-   .ins (shift64imm .shl rax 3), .ins (mov64mr rsp 8 rax), .ins (mov64mr rsp 16 rdx),
-   .rel [0x48#8, 0x8D#8, 0x15#8] coldMid, .ins (Trjitt.Emit.X64Encoder.callReg rdx)]
+   .ins (shift64imm .shl rax 3), .ins (mov64mr rsp 16 rax), .ins (mov64mr rsp 24 rdx),
+   .rel [0x48#8, 0x8D#8, 0x15#8] coldMid, .ins (Trjitt.Emit.X64Encoder.jmpReg rdx)]
 
 theorem dispatchItems_len (coldMid : UInt32) :
     itemsLen (dispatchItems coldMid) = (test32rr rax rax).length + 2 + 8 + coldHalfLen +
-      (Trjitt.Emit.X64Encoder.callReg rdx).length := by
+      (Trjitt.Emit.X64Encoder.jmpReg rdx).length := by
   have h1 : (jccRel8 .ns (Int8.ofInt ((8 : Nat) : Int))).length = 2 := rfl
   have h2 : (jmpRel8 (Int8.ofInt (coldHalfLen : Int))).length = 2 := rfl
   have h3 : (movsxd rdx rax).length = 3 := rfl
@@ -242,22 +242,17 @@ theorem dispatchItems_len (coldMid : UInt32) :
 
 /-- **Dispatch to a leader**: the entry is the leader's displacement from the table. -/
 theorem dispatchHot_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s)
-    {coldMid : UInt32} {T K q : Nat} {e : BitVec 32}
+    {coldMid : UInt32} {T K : Nat} {e : BitVec 32}
     (hcode : ItemsAt img off k (dispatchItems coldMid)) (hK : K < img.size)
     (hrax : g.rax = e.setWidth 64) (hrcx : g.rcx = a.codeBase.add T)
-    (hneg : e.msb = true) (he : e.signExtend 64 + a.codeBase.add T = a.codeBase.add K)
-    (hsp : g.rsp = a.stackBase.add (q + 8)) (hlo : lo ≤ q) (ho : q + 8 ≤ hi)
-    (hcl : Clear 8 (.stk q) F) :
-    ExecReach prof s (CS a lo hi c s0 K
-      { g with rdx := a.codeBase.add K, rsp := a.stackBase.add q }
-      (.w64 (.stk q) (a.codeBase.add (k + itemsLen (dispatchItems coldMid))) :: F)) := by
-  have hlen := dispatchItems_len coldMid
+    (hneg : e.msb = true) (he : e.signExtend 64 + a.codeBase.add T = a.codeBase.add K) :
+    ExecReach prof s (CS a lo hi c s0 K { g with rdx := a.codeBase.add K } F) := by
   have hj1 : (jccRel8 .ns (Int8.ofInt ((8 : Nat) : Int))).length = 2 := rfl
   have hj2 : (jmpRel8 (Int8.ofInt (coldHalfLen : Int))).length = 2 := rfl
   simp only [dispatchItems, ItemsAt] at hcode
   obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, -⟩ := hcode
   have hend := c11.1
-  have hcr : 0 < (Trjitt.Emit.X64Encoder.callReg rdx).length := by decide
+  have hjr : 0 < (Trjitt.Emit.X64Encoder.jmpReg rdx).length := by decide
   rw [List.length_map] at hend
   have e32 : (e.setWidth 64).setWidth 32 = e := by
     apply BitVec.eq_of_toNat_eq
@@ -268,30 +263,24 @@ theorem dispatchHot_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F 
       k + (test32rr rax rax).length + (jccRel8 .ns (Int8.ofInt ((8 : Nat) : Int))).length +
         (movsxd rdx rax).length + (alu64rr .add rdx rcx).length +
         (jmpRel8 (Int8.ofInt (coldHalfLen : Int))).length + (alu32ri32 .and rax 0x3FFFFFFF).length +
-        (shift64imm .shl rax 3).length + (mov64mr rsp 8 rax).length + (mov64mr rsp 16 rdx).length +
+        (shift64imm .shl rax 3).length + (mov64mr rsp 16 rax).length + (mov64mr rsp 24 rdx).length +
         3 + 4 := by
     have h3 : (movsxd rdx rax).length = 3 := rfl
     have h4 : (alu64rr .add rdx rcx).length = 3 := rfl
     rw [hj1, hj2, h3, h4]; unfold coldHalfLen; omega
-  have hk' : k + (test32rr rax rax).length + 2 + 3 + 3 + 2 + coldHalfLen +
-      (Trjitt.Emit.X64Encoder.callReg rdx).length = k + itemsLen (dispatchItems coldMid) := by
-    rw [hlen]; omega
   have c11' : CodeBuf.SliceAt img (k + (test32rr rax rax).length + 2 + 3 + 3 + 2 + coldHalfLen)
-      ((Trjitt.Emit.X64Encoder.callReg rdx).map byteToU8) := by rw [hk]; exact c11
+      ((Trjitt.Emit.X64Encoder.jmpReg rdx).map byteToU8) := by rw [hk]; exact c11
   have hsz : k + (test32rr rax rax).length + 2 + 3 + 3 + 2 + coldHalfLen < img.size := by
-    rw [hk]; exact Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right hcr) hend
+    rw [hk]; exact Nat.lt_of_lt_of_le (Nat.lt_add_of_pos_right hjr) hend
   kruns ExecReach.of_steps (h.testJns8_neg z rax 8 (by decide) (by omega) c1 c2
     (by show ((g.rax).setWidth 32).msb = true; rw [hrax, e32]; exact hneg)) => s1 h1
   krun h1.movsxd z rdx rax c3 => s2 h2
   krun h2.addrr z rdx rcx c4 => s3 h3
   krun h3.jmp8 z coldHalfLen (by decide) (by exact hsz) c5 => s4 h4
   rw [hrax, e32, hrcx, he] at h4
-  krun h4.callReg z rdx K q rfl hsp hlo ho hcl hK c11' => s5 h5
-  refine ExecReach.refl (h5.cast rfl ?_ ?_)
-  · rw [← hrax, ← hrcx]
-  · intro f hf
-    rw [← hk'] at hf
-    exact hf
+  krun h4.jmpReg z rdx K rfl hK c11' => s5 h5
+  refine ExecReach.refl (h5.cast rfl ?_ (fun _ hf => hf))
+  rw [← hrax, ← hrcx]
 
 /-- **Dispatch to the shared cold entry**: the pool byte offset and the slot are in the callee's
     header at `[rsp+16]` and `[rsp+24]`. -/
@@ -299,15 +288,12 @@ theorem dispatchCold_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F
     {coldMid : UInt32} {q : Nat} {e : BitVec 32}
     (hcode : ItemsAt img off k (dispatchItems coldMid)) (hK : off coldMid < img.size)
     (hrax : g.rax = e.setWidth 64) (hpos : ¬ e.msb = true)
-    (hsp : g.rsp = a.stackBase.add (q + 8)) (hlo : lo ≤ q) (ho : q + 32 ≤ hi)
-    (hcl : Clear 8 (.stk q) F) (hcl1 : Clear 8 (.stk (q + 16)) F) (hcl2 : Clear 8 (.stk (q + 24)) F) :
+    (hsp : g.rsp = a.stackBase.add q) (hlo : lo ≤ q) (ho : q + 32 ≤ hi)
+    (hcl1 : Clear 8 (.stk (q + 16)) F) (hcl2 : Clear 8 (.stk (q + 24)) F) :
     ExecReach prof s (CS a lo hi c s0 (off coldMid)
-      { g with rax := ((e &&& 0x3FFFFFFF#32).setWidth 64) <<< 3, rdx := a.codeBase.add (off coldMid),
-               rsp := a.stackBase.add q }
-      (.w64 (.stk q) (a.codeBase.add (k + itemsLen (dispatchItems coldMid))) ::
-        .w64 (.stk (q + 24)) g.rdx ::
+      { g with rax := ((e &&& 0x3FFFFFFF#32).setWidth 64) <<< 3, rdx := a.codeBase.add (off coldMid) }
+      (.w64 (.stk (q + 24)) g.rdx ::
         .w64 (.stk (q + 16)) (((e &&& 0x3FFFFFFF#32).setWidth 64) <<< 3) :: F)) := by
-  have hlen := dispatchItems_len coldMid
   have hz := z.hi
   have hj1 : (jccRel8 .ns (Int8.ofInt ((8 : Nat) : Int))).length = 2 := rfl
   have hj2 : (jmpRel8 (Int8.ofInt (coldHalfLen : Int))).length = 2 := rfl
@@ -338,93 +324,131 @@ theorem dispatchCold_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F
   have em : ((g.rax.setWidth 32 &&& (0x3FFFFFFF : Int32).toBitVec).setWidth 64) =
       (e &&& 0x3FFFFFFF#32).setWidth 64 := by rw [hrax, e32]; rfl
   rw [em] at h3'
-  krun h3'.store z rsp 8 rax (.stk (q + 16)) (show q + 16 + 8 ≤ _ by omega) ⟨by omega, by omega⟩
-    hcl1 (ea_stk (d := 8) hsp (by decide +kernel) (by omega)) c8 => s4 h4'
-  krun h4'.store z rsp 16 rdx (.stk (q + 24)) (show q + 24 + 8 ≤ _ by omega) ⟨by omega, by omega⟩
-    (clear_ss hcl2 (by omega)) (ea_stk (d := 16) hsp (by decide +kernel) (by omega)) c9 => s5 h5
+  krun h3'.store z rsp 16 rax (.stk (q + 16)) (show q + 16 + 8 ≤ _ by omega) ⟨by omega, by omega⟩
+    hcl1 (ea_stk (d := 16) hsp (by decide +kernel) (by omega)) c8 => s4 h4'
+  krun h4'.store z rsp 24 rdx (.stk (q + 24)) (show q + 24 + 8 ≤ _ by omega) ⟨by omega, by omega⟩
+    (clear_ss hcl2 (by omega)) (ea_stk (d := 24) hsp (by decide +kernel) (by omega)) c9 => s5 h5
   krun h5.leaRip z rdx (Or.inl rfl) (off coldMid) hK c10 => s6 h6''
-  krun h6''.callReg z rdx (off coldMid) q rfl hsp hlo (by omega)
-    (clear_ss (clear_ss hcl (by omega)) (by omega)) hK c11 => s7 h7
-  refine ExecReach.refl (h7.cast rfl rfl ?_)
-  have hk' : k + itemsLen (dispatchItems coldMid) =
-      k + (test32rr rax rax).length + (jccRel8 .ns (Int8.ofInt ((8 : Nat) : Int))).length +
-        (movsxd rdx rax).length + (alu64rr .add rdx rcx).length +
-        (jmpRel8 (Int8.ofInt (coldHalfLen : Int))).length + (alu32ri32 .and rax 0x3FFFFFFF).length +
-        (shift64imm .shl rax 3).length + (mov64mr rsp 8 rax).length + (mov64mr rsp 16 rdx).length +
-        7 + (Trjitt.Emit.X64Encoder.callReg rdx).length := by
-    rw [hlen, hj1, hj2, h3, h4]; unfold coldHalfLen; omega
-  rw [hk']
-  exact fun _ hf => hf
+  krun h6''.jmpReg z rdx (off coldMid) rfl hK c11 => s7 h7
+  exact ExecReach.refl h7
 
-/-- The frame an indirect call builds before the lookup. -/
-def indirectHead : List Item :=
-  [.ins (Trjitt.Emit.X64Encoder.push64 r11), .ins (Trjitt.Emit.X64Encoder.push64 r12),
+/-- The frame an indirect call builds before the lookup. It pushes its own return address, at `[q+104]`. -/
+def indirectHead (step : Int32) : List Item :=
+  [.ins (leaRipRel rcx (rsbAfterDisp step)), .ins (Trjitt.Emit.X64Encoder.push64 rcx),
+   .ins (Trjitt.Emit.X64Encoder.push64 r11), .ins (Trjitt.Emit.X64Encoder.push64 r12),
    .ins (Trjitt.Emit.X64Encoder.push64 r13), .ins (Trjitt.Emit.X64Encoder.push64 r14),
-   .ins (Trjitt.Emit.X64Encoder.push64 rbp), .ins (alu64ri32 .sub rsp 48),
-   .ins (mov64rm rcx rsp 96), .ins (mov64mr rsp 0 rcx),
-   .ins (mov64rm rcx rsp 136), .ins (mov64mr rsp 40 rcx),
-   .ins (alu64ri32 .add rax 1), .ins (mov64mr rsp 32 rax), .ins (mov64rm rcx rsp 120)]
+   .ins (Trjitt.Emit.X64Encoder.push64 rbp), .ins (alu64ri32 .sub rsp (calleeHeaderBytes + 16)),
+   .ins (mov64rm rcx rsp (112 + frameOffCtx)), .ins (mov64mr rsp frameOffCtx rcx),
+   .ins (mov64rm rcx rsp (112 + frameOffEntryRsp)), .ins (mov64mr rsp frameOffEntryRsp rcx),
+   .ins (alu64ri32 .add rax 1), .ins (mov64mr rsp frameOffCallDepth rax),
+   .ins (mov64rm rcx rsp (112 + frameOffGuestR10))]
 
 def indirectFrameItems (step : Int32) : List Item :=
-  indirectHead ++ (optIns (step == 0) (alu64ri32 .add rcx step) ++
-    (.ins (mov64mr rsp 24 rcx) :: optIns (step == 0) (alu64ri32 .add rbp step)))
+  indirectHead step ++ (optIns (step == 0) (alu64ri32 .add rcx step) ++
+    (.ins (mov64mr rsp frameOffGuestR10 rcx) :: optIns (step == 0) (alu64ri32 .add rbp step)))
 
-/-- The callee's frame before its return address is pushed. -/
-def indirectFrame (g : Gprs) (q : Nat) (ctx depth r10 entry step : BitVec 64) : List Fact :=
+/-- The exact natural value of `rsbAfterDisp step`. -/
+def rsbAfterDispNat (step : Int32) : Nat :=
+  if step == 0 then 159
+  else if -128 ≤ step.toInt && step.toInt ≤ 127 then 167
+  else 173
+
+theorem rsbAfterDisp_sext (step : Int32) :
+    (rsbAfterDisp step).toBitVec.signExtend 64 = BitVec.ofNat 64 (rsbAfterDispNat step) := by
+  unfold rsbAfterDisp rsbAfterDispNat
+  split
+  · decide +kernel
+  · split
+    · decide +kernel
+    · decide +kernel
+
+theorem rsbAfterDisp_eq (step : Int32) (table coldMid : UInt32) :
+    7 + rsbAfterDispNat step =
+      itemsLen (indirectFrameItems step) + itemsLen (lookupItems table) + itemsLen (dispatchItems coldMid) := by
+  have hlk : itemsLen (lookupItems table) = 59 := rfl
+  have hdp : itemsLen (dispatchItems coldMid) = 41 := rfl
+  have hhd : itemsLen (indirectHead step) = 61 := rfl
+  have hadd : ∀ r : X64Reg, r = rcx ∨ r = rbp →
+      (alu64ri32 .add r step).length = if -128 ≤ step.toInt && step.toInt ≤ 127 then 4 else 7 := by
+    rintro r (rfl | rfl) <;>
+      simp only [alu64ri32, fitsInt8, Bool.and_eq_true, decide_eq_true_eq] <;> split <;> rfl
+  have hlen : itemsLen (indirectFrameItems step) = 61 + (itemsLen (optIns (step == 0) (alu64ri32 .add rcx step)) +
+      (5 + itemsLen (optIns (step == 0) (alu64ri32 .add rbp step)))) := by
+    unfold indirectFrameItems
+    rw [itemsLen_append, itemsLen_append, itemsLen_cons, hhd]; rfl
+  rw [hlen, hlk, hdp]
+  unfold rsbAfterDispNat
+  by_cases h0 : (step == 0) = true
+  · simp only [h0, ↓reduceIte, optIns]; rfl
+  · have o : ∀ bs, itemsLen (optIns (step == 0) bs) = bs.length := fun bs => by simp [optIns, h0, itemsLen, Item.len]
+    rw [o, o, hadd rcx (.inl rfl), hadd rbp (.inr rfl)]
+    simp only [h0, Bool.false_eq_true, ↓reduceIte]
+    split <;> omega
+
+/-- The callee's frame, its return address at `[q+104]` included. -/
+def indirectFrame (a : X64Abi) (g : Gprs) (q kRet : Nat) (ctx depth r10 entry step : BitVec 64) : List Fact :=
   [.w64 (.stk (q + 8)) ctx, .w64 (.stk (q + 32)) (r10 + step), .w64 (.stk (q + 40)) (depth + 1#64),
-   .w64 (.stk (q + 48)) entry, .w64 (.stk (q + 56)) g.rbp, .w64 (.stk (q + 64)) g.r14,
-   .w64 (.stk (q + 72)) g.r13, .w64 (.stk (q + 80)) g.r12, .w64 (.stk (q + 88)) g.r11]
+   .w64 (.stk (q + 48)) entry, .w64 (.stk (q + 64)) g.rbp, .w64 (.stk (q + 72)) g.r14,
+   .w64 (.stk (q + 80)) g.r13, .w64 (.stk (q + 88)) g.r12, .w64 (.stk (q + 96)) g.r11,
+   .w64 (.stk (q + 104)) (a.codeBase.add kRet)]
 
-theorem indirectFrame_run {q : Nat} (z : RunIn prof a img (q + 96) s0) {step : Int32}
-    {ctx depth r10v entry : BitVec 64}
-    (h : CS a q (q + 96) c s0 k g (callerHeader (q + 96) ctx depth r10v entry) s)
+theorem indirectFrame_run {q : Nat} (z : RunIn prof a img (q + 112) s0) {step : Int32}
+    {ctx depth r10v entry : BitVec 64} (hlo : lo ≤ q)
+    (h : CS a lo (q + 112) c s0 k g (callerHeader (q + 112) ctx depth r10v entry) s)
     (hcode : ItemsAt img off k (indirectFrameItems step))
-    (hrax : g.rax = depth) (hsp : g.rsp = a.stackBase.add (q + 96)) :
-    ExecReach prof s (CS a q (q + 96) c s0 (k + itemsLen (indirectFrameItems step))
+    (hrax : g.rax = depth) (hsp : g.rsp = a.stackBase.add (q + 112)) :
+    ExecReach prof s (CS a lo (q + 112) c s0 (k + itemsLen (indirectFrameItems step))
       { g with
         rax := depth + 1#64, rcx := r10v + step.toBitVec.signExtend 64
-        rbp := g.rbp + step.toBitVec.signExtend 64, rsp := a.stackBase.add (q + 8) }
-      (indirectFrame g q ctx depth r10v entry (step.toBitVec.signExtend 64))) := by
+        rbp := g.rbp + step.toBitVec.signExtend 64, rsp := a.stackBase.add q }
+      (indirectFrame a g q (k + 7 + rsbAfterDispNat step) ctx depth r10v entry (step.toBitVec.signExtend 64))) := by
   have hz := z.hi
   obtain ⟨hhead, htail⟩ := itemsAt_append.mp hcode
   obtain ⟨hstep1, d17, hstep2⟩ := itemsAt_append.mp htail
   simp only [indirectHead, ItemsAt] at hhead
-  obtain ⟨t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, -⟩ := hhead
+  obtain ⟨t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, -⟩ := hhead
+  have hlea : a.codeBase.add (k + 7) + (rsbAfterDisp step).toBitVec.signExtend 64 =
+      a.codeBase.add (k + 7 + rsbAfterDispNat step) := by
+    rw [rsbAfterDisp_sext]; exact addr_add_add _ _ _
+  have hleaLen : (leaRipRel rcx (rsbAfterDisp step)).length = 7 := rfl
+  rw [hleaLen] at t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t16
   unfold callerHeader at h
-  krun h.push z r11 (q + 88) hsp (by omega) (by omega) (by kclear) t4 => s6 h6
-  krun h6.push z r12 (q + 80) rfl (by omega) (by omega) (by kclear) t5 => s7 h7
-  krun h7.push z r13 (q + 72) rfl (by omega) (by omega) (by kclear) t6 => s8 h8
-  krun h8.push z r14 (q + 64) rfl (by omega) (by omega) (by kclear) t7 => s9 h9
-  krun h9.push z rbp (q + 56) rfl (by omega) (by omega) (by kclear) t8 => s10 h10
-  krun h10.subri z rsp 48 t9 => s11 h11
-  have e48 : (48 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 48 := by decide +kernel
-  have esp : a.stackBase.add (q + 56) - (48 : Int32).toBitVec.signExtend 64 =
-      a.stackBase.add (q + 8) := by
-    rw [e48, addr_add_sub _ _ _ (by omega)]
+  krun h.leaRipDisp z rcx (Or.inr rfl) (rsbAfterDisp step) (k + 7 + rsbAfterDispNat step) hlea t2 => s4 h4
+  krun h4.push z rcx (q + 104) hsp (by omega) (by omega) (by kclear) t3 => s5 h5
+  krun h5.push z r11 (q + 96) rfl (by omega) (by omega) (by kclear) t4 => s6 h6
+  krun h6.push z r12 (q + 88) rfl (by omega) (by omega) (by kclear) t5 => s7 h7
+  krun h7.push z r13 (q + 80) rfl (by omega) (by omega) (by kclear) t6 => s8 h8
+  krun h8.push z r14 (q + 72) rfl (by omega) (by omega) (by kclear) t7 => s9 h9
+  krun h9.push z rbp (q + 64) rfl (by omega) (by omega) (by kclear) t8 => s10 h10
+  krun h10.subri z rsp (calleeHeaderBytes + 16) t9 => s11 h11
+  have e64 : (calleeHeaderBytes + 16 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 64 := by decide +kernel
+  have esp : a.stackBase.add (q + 64) - (calleeHeaderBytes + 16 : Int32).toBitVec.signExtend 64 =
+      a.stackBase.add q := by
+    rw [e64, addr_add_sub _ _ _ (by omega)]
     exact congrArg _ (by omega)
   rw [esp] at h11
-  krun h11.load z rcx rsp 96 (.stk (q + 96 + 8)) ctx (by kmem) (eas 96) t10 => s12 h12
-  krun h12.store z rsp 0 rcx (.stk (q + 8)) (show q + 8 + 8 ≤ _ by omega)
-    ⟨by omega, by omega⟩ (by kclear) (eas 0) t11 => s13 h13
-  krun h13.load z rcx rsp 136 (.stk (q + 96 + 48)) entry (by kmem) (eas 136) t12 => s14 h14
-  krun h14.store z rsp 40 rcx (.stk (q + 48)) (show q + 48 + 8 ≤ _ by omega)
-    ⟨by omega, by omega⟩ (by kclear) (eas 40) t13 => s15 h15
+  krun h11.load z rcx rsp (112 + frameOffCtx) (.stk (q + 112 + 8)) ctx (by kmem) (eas 120) t10 => s12 h12
+  krun h12.store z rsp frameOffCtx rcx (.stk (q + 8)) (show q + 8 + 8 ≤ _ by omega)
+    ⟨by omega, by omega⟩ (by kclear) (eas 8) t11 => s13 h13
+  krun h13.load z rcx rsp (112 + frameOffEntryRsp) (.stk (q + 112 + 48)) entry (by kmem) (eas 160) t12 => s14 h14
+  krun h14.store z rsp frameOffEntryRsp rcx (.stk (q + 48)) (show q + 48 + 8 ≤ _ by omega)
+    ⟨by omega, by omega⟩ (by kclear) (eas 48) t13 => s15 h15
   krun h15.addri z rax 1 t14 => s16 h16
-  krun h16.store z rsp 32 rax (.stk (q + 40)) (show q + 40 + 8 ≤ _ by omega)
-    ⟨by omega, by omega⟩ (by kclear) (eas 32) t15 => s17 h17
-  krun h17.load z rcx rsp 120 (.stk (q + 96 + 32)) r10v (by kmem) (eas 120) t16 => s18 h18
-  replace h18 := h18.cast (k' := k + itemsLen indirectHead)
+  krun h16.store z rsp frameOffCallDepth rax (.stk (q + 40)) (show q + 40 + 8 ≤ _ by omega)
+    ⟨by omega, by omega⟩ (by kclear) (eas 40) t15 => s17 h17
+  krun h17.load z rcx rsp (112 + frameOffGuestR10) (.stk (q + 112 + 32)) r10v (by kmem) (eas 144) t16 => s18 h18
+  replace h18 := h18.cast (k' := k + itemsLen (indirectHead step))
     (by unfold indirectHead; klen) rfl (fun _ hf => hf)
   kruns h18.optAdd z _ rcx step (optStep_zero step) hstep1 => s19 h19
-  krun h19.store z rsp 24 rcx (.stk (q + 32)) (show q + 32 + 8 ≤ _ by omega)
-    ⟨by omega, by omega⟩ (by kclear) (eas 24) d17 => s20 h20
+  krun h19.store z rsp frameOffGuestR10 rcx (.stk (q + 32)) (show q + 32 + 8 ≤ _ by omega)
+    ⟨by omega, by omega⟩ (by kclear) (eas 32) d17 => s20 h20
   kruns h20.optAdd z _ rbp step (optStep_zero step) hstep2 => s21 h21
   have e1 : (1 : Int32).toBitVec.signExtend 64 = 1#64 := by decide +kernel
   rw [e1, hrax] at h21
   refine ExecReach.refl (h21.cast (by unfold indirectFrameItems; klen) rfl ?_)
   intro f hf
   simp only [indirectFrame, List.mem_cons, List.not_mem_nil, or_false] at hf
-  rcases hf with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> kmem
+  rcases hf with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> kmem
 
 /-! ## `callReg`: checks -/
 

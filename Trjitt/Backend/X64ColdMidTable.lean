@@ -90,7 +90,7 @@ variable (h : DriverFits ir plan)
 include h
 
 theorem mid_pool : PoolLe (sMid ir (drvInp plan)).1.coldRawPool (endPool ir plan) := by
-  have w2 : Walk 0 (sMid ir (drvInp plan)).1 (sStubs ir (drvInp plan)) := walk_sharedStubs _ ir _ _
+  have w2 : Walk 0 (sMid ir (drvInp plan)).1 (sStubs ir (drvInp plan)) := walk_sharedStubs _ _
   have w4 := pad_walk ir (drvInp plan) 0
   have w5 : Walk 0 (sShared ir (drvInp plan)) (sExit ir (drvInp plan)) := walk_exitPhase _ ir _ _
   have w6 : Walk 0 (sExit ir (drvInp plan)) (sFault ir (drvInp plan)) := walk_faultPhase _ ir _ _

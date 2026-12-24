@@ -20,7 +20,7 @@ open Trjitt.Backend.X64DriverWalk Trjitt.Backend.CodeSep
 
 /-- The state in front of the debit of block `i`. -/
 def doorSt (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) : EmitState :=
-  blockOpen (est ir inp i) (clearAt ir inp i) (inp.block i).startPc
+  blockOpen ir (hotPlan inp) (est ir inp i) (clearAt ir inp i) (inp.block i).startPc (proIdAt ir inp i)
 
 section
 variable {ir : PackedIrProg} {plan : MachPlan}
@@ -46,7 +46,7 @@ theorem walk_door (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) :
       rw [mark_size]
       unfold labelSt blockHead
       simp only [hc, Bool.false_eq_true, ↓reduceIte]
-      rw [withCb_tasks, alloc_size]; omega
+      cases proIdAt ir inp i <;> simp only [withCb_tasks, mark_size, alloc_size] <;> omega
     haveI := hd.all
     change Walk _ _ ((clearWindows (((labelSt ir inp i).markTargetHere _).withCb _) _).markTargetHere _)
     infer_instance
@@ -56,7 +56,7 @@ theorem hot_door {i : Nat} :
     let X := emitOrdinaryBlock ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) (oocTgtAt ir (drvInp plan) i)
       (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2 (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan))
     (hot ir (drvInp plan) (i + 1)).1 =
-      if (nextPcAt (drvInp plan) i == some ((drvInp plan).block i).endPc.toNat || blockEndsUnconditional ir ((drvInp plan).block i)) = true
+      if (nextPcAt ir (drvInp plan) i == some ((drvInp plan).block i).endPc.toNat || blockEndsUnconditional ir ((drvInp plan).block i)) = true
       then X else X.withCb fun b => emitLocalBranch b none (resolveJumpTarget X.targets ((drvInp plan).block i).endPc.toNat)
         (boundOffset X (resolveJumpTarget X.targets ((drvInp plan).block i).endPc.toNat)) := by
   intro X
@@ -87,7 +87,7 @@ theorem door_good (h : DriverFits ir plan) {i : Nat} (hi : i < (drvInp plan).hea
     (g : Walk (fixedIds ir (drvInp plan)) (doorSt ir (drvInp plan) i) (hot ir (drvInp plan) (i + 1)).1) :
     Good (fixedIds ir (drvInp plan)) (doorSt ir (drvInp plan) i) := by
   have hw1 : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1 (labelSt ir (drvInp plan) i) :=
-    (walk_blockIn ir _ _ i _).trans (walk_blockHead _ _)
+    (walk_blockIn ir _ _ i _).trans (walk_labelSt ir _ i)
   have hS := small_hot h (i := i + 1) hi
   have hSd := g.small hS
   have hSm := (walk_door ir (drvInp plan) i).small hSd

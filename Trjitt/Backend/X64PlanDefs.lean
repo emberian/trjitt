@@ -32,8 +32,21 @@ open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs
 
 variable (ir : PackedIrProg) (inp : X64Stream.Input)
 
+/-- The ids of the prologues of direct callees, and their number. -/
+def drvPro : Array UInt32 × Nat :=
+  X64DirectPro.buildDirectProMap ir inp.headers (ir.numSlots + 20 + inp.info.coldOocDescs.size)
+
 def drvTargets : FixedTargets :=
-  { mkFixedTargets ir.numSlots with frameBias := x64FrameBias ir inp.info.cfg }
+  { mkFixedTargets ir.numSlots with
+    frameBias := x64FrameBias ir inp.info.cfg
+    directProMap := (drvPro ir inp).1 }
+
+/-- Inline callee prologue target id of block `i`, if block `i` is a direct-call target. -/
+def proIdAt (i : Nat) : Option UInt32 :=
+  X64DirectPro.proIdAt (drvPro ir inp).1 inp.headers i
+
+/-- Whether slot `pc` has a prologue in front of it. -/
+def drvHasPro : Nat → Bool := fun pc => (drvTargets ir inp).directProFor pc != 0xFFFFFFFF
 
 /-- The out-of-compute target of each block id, `0xFFFFFFFF` when it has no descriptor. -/
 def oocMap : Array UInt32 := Id.run do
@@ -46,7 +59,7 @@ def oocMap : Array UInt32 := Id.run do
 
 abbrev drvEdges := streamEdges ir inp.headers inp.block
 
-abbrev drvXmm : X64Xmm.Plan := X64Xmm.plan ir inp.headers.size inp.block (drvEdges ir inp)
+abbrev drvXmm : X64Xmm.Plan := X64Xmm.plan ir inp.headers.size inp.block (drvEdges ir inp) (drvHasPro ir inp)
 
 /-- Block `i` hands a private body label to block `i + 1`. -/
 def routedAt (i : Nat) : Bool :=
@@ -114,6 +127,7 @@ def mended (h : X64Xmm.Hint) : Cert → Bool
 /-- The certificates in front of slot `pc`: what of the vector registers is read further on. -/
 def certsAt (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : List Cert :=
   X64Xmm.certs ir (drvInp plan).headers.size (drvInp plan).block (drvEdges ir (drvInp plan)) pc
+    (drvHasPro ir (drvInp plan))
 
 end Trjitt.Backend.X64BlockRun
 

@@ -445,6 +445,7 @@ theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hclear : clearAt ir (drvInp (buildMachPlan ir cfg)) i = 0)
+    (hpro : proIdAt ir (drvInp (buildMachPlan ir cfg)) i = none)
     (hs : ((drvInp (buildMachPlan ir cfg)).block i).slices.isEmpty = true)
     (hrun : Run (coveredIn (buildMachPlan ir cfg)) ir
       (blockEnv (hotPlan (drvInp (buildMachPlan ir cfg)))
@@ -485,7 +486,7 @@ theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
   obtain ⟨j, hj, hooc, _⟩ := planned_ooc ir cfg hir h hi (by omega)
   have LB := compiled_block h hsw hi'
   have LO := compiled_ooc h (i := j) hj
-  have hl := labelSt_eq ir (drvInp (buildMachPlan ir cfg)) hclear
+  have hl := labelSt_eq ir (drvInp (buildMachPlan ir cfg)) hclear hpro
   rw [hl] at LB
   have hT : ((est ir (drvInp (buildMachPlan ir cfg)) i).markTargetHere
       ((drvInp (buildMachPlan ir cfg)).block i).startPc).targets =
@@ -500,19 +501,19 @@ theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
   rw [← getElem!_pos _ i hi] at hcov
   have hext : X64Ext (emitX64Block ir (hotPlan (drvInp (buildMachPlan ir cfg)))
       (est ir (drvInp (buildMachPlan ir cfg)) i) i ((drvInp (buildMachPlan ir cfg)).block i)
-      (nextPcAt (drvInp (buildMachPlan ir cfg)) i)
+      (nextPcAt ir (drvInp (buildMachPlan ir cfg)) i)
       (some (oocId ir (drvInp (buildMachPlan ir cfg)) j))
       (kindAt ir (drvInp (buildMachPlan ir cfg)) i) (hot ir (drvInp (buildMachPlan ir cfg)) i).2
       (routeAt ir (drvInp (buildMachPlan ir cfg)) i (hot ir (drvInp (buildMachPlan ir cfg)) i).1)
       (drvXmm ir (drvInp (buildMachPlan ir cfg)))).cb
       (compileX64CodeBuf ir (buildMachPlan ir cfg)).1 := by
-    rw [← hooc]; exact LB.ext
+    rw [← hooc, ← hpro]; exact LB.ext
   rw [← eS] at hrun hpc hat
   rw [← eE] at hpcJ hend
   rw [← eC] at hcostLo hcost31 hfund ⊢
   refine coveredBlock_trace_compiled_wf a base L ir (hotPlan (drvInp (buildMachPlan ir cfg)))
     (buildMachPlan ir cfg) (est ir (drvInp (buildMachPlan ir cfg)) i) i
-    ((drvInp (buildMachPlan ir cfg)).block i) (nextPcAt (drvInp (buildMachPlan ir cfg)) i)
+    ((drvInp (buildMachPlan ir cfg)).block i) (nextPcAt ir (drvInp (buildMachPlan ir cfg)) i)
     (oocId ir (drvInp (buildMachPlan ir cfg)) j) (kindAt ir (drvInp (buildMachPlan ir cfg)) i)
     (hot ir (drvInp (buildMachPlan ir cfg)) i).2
     (routeAt ir (drvInp (buildMachPlan ir cfg)) i (hot ir (drvInp (buildMachPlan ir cfg)) i).1)

@@ -179,7 +179,8 @@ theorem aims_mid {m bias : Nat} {mc : X64ColdMidConfig} {t f dc hot top em dp in
       unfold callSysItems; aim
     · exact aims_nil
   · unfold callRegItems; aim
-  · unfold exitCaseL; aim
+  · have hp : Aims P exitPopRetItems := by unfold exitPopRetItems; aim
+    unfold exitCaseL; aim
 
 end
 

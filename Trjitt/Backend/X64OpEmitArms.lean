@@ -77,24 +77,22 @@ variable {ir : PackedIrProg} {plan : MachPlan} {st : EmitState} {pc bmax cuB : N
 
 /-- **The `callImm` arm.** -/
 theorem callImm_emits {t : UInt32}
-    (hvalid : (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty) = false) :
+    (hvalid : (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty || st.targets.directProFor t.toNat == 0xFFFFFFFF) = false) :
     Emits st.cb (emitX64Op ir plan st pc (.callImm t) bmax cuB w0 w1 slow redirect).cb
-      (callSiteItems pc.toUInt32 (refundOf bmax cuB)
-        (st.stubFor (.direct (resolveJumpTarget st.targets t.toNat))).2 ++
+      (callSiteItems pc.toUInt32 (refundOf bmax cuB) (st.targets.directProFor t.toNat) ++
         callBackItems (refundOf bmax cuB)) := by
   let R := refundOf bmax cuB
-  let sf := st.stubFor (.direct (resolveJumpTarget st.targets t.toNat))
   let site : CodeBuf → CodeBuf := fun b =>
     emitCallFixup (if R == 0 then emitMov32ri b rcx pc.toUInt32
-      else emitAlu64ri32 (emitMov32ri b rcx pc.toUInt32) .add x64Cu (Int32.ofInt R)) sf.2
+      else emitAlu64ri32 (emitMov32ri b rcx pc.toUInt32) .add x64Cu (Int32.ofInt R)) (st.targets.directProFor t.toNat)
   have e : emitX64Op ir plan st pc (.callImm t) bmax cuB w0 w1 slow redirect =
-      sf.1.withCb fun b =>
+      st.withCb fun b =>
         if R == 0 then site b else emitAlu64ri32 (site b) .sub x64Cu (Int32.ofInt R) := by
-    show (if (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty) = true then _
+    show (if (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty || st.targets.directProFor t.toNat == 0xFFFFFFFF) = true then _
       else _) = _
     rw [hvalid]
     rfl
-  rw [e, withCb_cb, stubFor_cb]
+  rw [e, withCb_cb]
   exact (callSite_emits st.cb pc.toUInt32 _ R).trans (callBack_emits _ R)
 
 /-- **The `callImm` arm at an invalid target**: one jump to a fault stub. -/
@@ -107,7 +105,7 @@ theorem callImm_invalid_emits {t : UInt32}
     faultKindUnsupported
   have e : emitX64Op ir plan st pc (.callImm t) bmax cuB w0 w1 slow redirect =
       s1.1.withCb fun b => emitJmpFixup b s1.2 := by
-    show (if (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty) = true then _
+    show (if (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty || st.targets.directProFor t.toNat == 0xFFFFFFFF) = true then _
       else _) = _
     rw [hbad]
     rfl
@@ -206,7 +204,7 @@ theorem exit_emits (hcalls : plan.hasInternalCalls = true) :
   let sx := st.allocExitStub pc.toUInt32 R
   have e : emitX64Op ir plan st pc .exit bmax cuB w0 w1 slow redirect =
       sx.1.withCb fun b =>
-        emitRet (if R == 0
+        emitX64ExitPopRet (if R == 0
           then emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax rax) .e sx.2
           else emitAlu64ri32 (emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth)
             rax rax) .e sx.2) .add x64Cu (Int32.ofInt R)) := by

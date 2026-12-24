@@ -288,7 +288,7 @@ attribute [local instance] costs_chunks
 
 /-- One shared stub, whatever it is for. -/
 theorem grown_stub (key : SharedStub) (tid : UInt32) :
-    Grown 1536 st (sharedNext ir inp key tid st) ∧ (sharedNext ir inp key tid st).coldRawPool = st.coldRawPool := by
+    Grown 1536 st (sharedNext key tid st) ∧ (sharedNext key tid st).coldRawPool = st.coldRawPool := by
   unfold sharedNext
   have hm : Grown 0 st (st.markTargetHere tid) ∧ (st.markTargetHere tid).coldRawPool = st.coldRawPool :=
     ⟨grown_mark st tid, (mark_tasks st tid).2.2.2.2.2⟩
@@ -306,12 +306,6 @@ theorem grown_stub (key : SharedStub) (tid : UInt32) :
     dsimp only
     exact (pooled (pooled hm (grown_alloc s)) (pooled (grown_codeP _ _ (Costs.mono (m := 384) inferInstance (by decide)))
       (grown_label _ _ _ (Costs.mono (m := 768) inferInstance (by decide))))).imp (fun h => h.mono (by decide)) id
-  | direct callee =>
-    refine (pooled hm (grown_codeP _ _ (c := 640) (.mk ?_))).imp (fun h => h.mono (by decide)) id
-    unfold emitX64RsbCallSeq
-    dsimp only
-    cases hz : callFrameStep ir.version inp.info.cfg == 0 <;>
-      simp only [Bool.false_eq_true, ↓reduceIte] <;> exact (Costs.mono (m := 640) inferInstance (by decide)).le
 
 local instance sameSize_patchI32 {x y : ByteArray} (k : Nat) (v : Int32) [h : SameSize x y] : SameSize x (CodeBuf.patchI32LE y k v) :=
   ⟨by unfold CodeBuf.patchI32LE; rw [CodeBuf.patchU32LE_size]; exact h.eq⟩

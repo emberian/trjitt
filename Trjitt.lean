@@ -198,6 +198,7 @@ import Trjitt.Backend.MachPlanBounds
 import Trjitt.Backend.MachPlanSliceProofs
 import Trjitt.Backend.SlotSimSpec
 import Trjitt.Backend.X64Adequacy
+import Trjitt.Backend.X64DirectPro
 import Trjitt.Backend.X64BranchSites
 import Trjitt.Backend.X64DriverWalk
 import Trjitt.Backend.X64DriverWalkEmit

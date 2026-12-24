@@ -78,6 +78,8 @@ instance en_emitLea64Sib (b : CodeBuf) (d s i : X64Reg) (k : Fin 4) (o : Int32) 
     EN b (emitLea64Sib b d s i k o) [.ins (lea64Sib d s i k o)] := ⟨ins_emits (emitLea64Sib_bytes b d s i k o) (by rcases b with ⟨_, _, _⟩; rfl)⟩
 instance en_emitRet (b : CodeBuf)  :
     EN b (emitRet b) [.ins (Trjitt.Emit.X64Encoder.ret)] := ⟨ins_emits (emitRet_bytes b) (by rcases b with ⟨_, _, _⟩; rfl)⟩
+instance en_emitX64ExitPopRet (b : CodeBuf) :
+    EN b (emitX64ExitPopRet b) exitPopRetItems := ⟨exitPopRet_emits b⟩
 instance en_emitMovsxd (b : CodeBuf) (r s : X64Reg) :
     EN b (emitMovsxd b r s) [.ins (movsxd r s)] := ⟨ins_emits (emitMovsxd_bytes b r s) (by rcases b with ⟨_, _, _⟩; rfl)⟩
 instance en_emitMov32rm (b : CodeBuf) (d s : X64Reg) (o : Int32) :
@@ -489,11 +491,11 @@ def callRegItems (bias : Nat) (mc : X64ColdMidConfig) (depth inv : UInt32) : Lis
    .ins (lea64Disp rdx rsi 1), .ins (mov64mr rsp (frameOffWin0Spill + 8) rdx),
    .ins (mov64mr rsp (frameOffWin1Spill + 8) rax)] ++ reloadItems bias ++ [.ins (alu64ri32 .add rsp 8)]
 
-/-- `exit`: at depth 0 the run is over, else the reloaded state returns to its caller. -/
+/-- `exit`: at depth 0 the run is over, else the reloaded state unwinds 112B and returns to its caller. -/
 def exitCaseL (n c bias : Nat) (top : UInt32) : List L :=
   [.al, .i (.ins (alu32ri32 .cmp rax (Int32.ofInt coldOpcExit.toNat))), .i (jc .ne (lid n c)),
    .i (.ins (mov64rm rax rsp (frameOffCallDepth + 8))), .i (.ins (test64rr rax rax)), .i (jc .e top)] ++
-  (reloadItems bias).map .i ++ [.i (.ins (alu64ri32 .add rsp 8)), .i (.ins Trjitt.Emit.X64Encoder.ret), .lab c]
+  (reloadItems bias).map .i ++ [.i (.ins (alu64ri32 .add rsp 8))] ++ exitPopRetItems.map .i ++ [.lab c]
 
 def sysN (mc : X64ColdMidConfig) : Nat := if mc.hasSyscalls then 1 else 0
 

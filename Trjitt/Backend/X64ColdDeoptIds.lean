@@ -411,18 +411,19 @@ theorem tidy_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (bl
     · infer_instance
     · exact fold _ (by infer_instance)
 
-theorem tidy_open (st : EmitState) (inc : UInt16) (pc : UInt32) : Tidy st (blockOpen st inc pc) := by
+theorem tidy_open (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (inc : UInt16) (pc : UInt32)
+    (proId? : Option UInt32) : Tidy st (blockOpen ir plan st inc pc proId?) := by
   unfold blockOpen blockHead
   dsimp only
-  split <;> infer_instance
+  cases proId? <;> split <;> infer_instance
 
 theorem tidy_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
-    Tidy st (emitX64Block ir plan st i blk next? ooc? kind body route xmm) := by
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
+    Tidy st (emitX64Block ir plan st i blk next? ooc? kind body route xmm proId?) := by
   rw [emitX64Block_split]
-  refine (tidy_open st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc).trans ?_
-  generalize blockOpen st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc = t
+  refine (tidy_open ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId?).trans ?_
+  generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? = t
   have ord := tidy_ordinary ir plan t blk ooc? kind body route xmm
   unfold blockRest
   dsimp only

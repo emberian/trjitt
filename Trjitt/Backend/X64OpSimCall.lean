@@ -90,7 +90,7 @@ variable {arch : X64Arch} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : 
 theorem exit_slot {kX refund : Nat} {s0 : State} {pc32 exitTop epi : UInt32} {bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vmE.mem))
     (himg : img.size ≤ a.codeLen) (hrefund : refund < 2 ^ 31)
-    (hsites : RetSites a img off ret thunk) (hleft : st.vm.frames.size > 0 → LeftAlone thunk st.vm)
+    (hsites : RetSites a img off ret thunk)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .exit) (hpc32 : st.vm.pc = pc32.toNat)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kX st (refund + 1) s0)
@@ -111,10 +111,10 @@ theorem exit_slot {kX refund : Nat} {s0 : State} {pc32 exitTop epi : UInt32} {bE
   · exact Or.inl ⟨h0, guest_exit_top hcu hpc hcold hop h0, exit_top_haltRel hwf hroom himg hrefund hpc32
       h h0 hcode hstub htop hepi hemE⟩
   · exact Or.inr ⟨h0, guest_exit_nested hcu hpc hcold hop h0,
-      exit_returns hwf hroom hpl himg hrefund hsites h h0 (hleft h0) hcode htop⟩
+      exit_returns hwf hroom hpl himg hrefund hsites h h0 hcode htop⟩
 
 /-- **`callImm` to a valid target, total over every call depth.** -/
-theorem callImm_slot {m : UInt8} {kS refund : Nat} {s0 : State} {t pc32 stub fault callee epi : UInt32}
+theorem callImm_slot {kS refund : Nat} {s0 : State} {t pc32 stub fault epi : UInt32}
     {bE : CodeBuf} (hwf : AbiWf a) (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vmE.mem))
     (himg : img.size ≤ a.codeLen) (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
     (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
@@ -124,16 +124,15 @@ theorem callImm_slot {m : UInt8} {kS refund : Nat} {s0 : State} {t pc32 stub fau
     (htgt : (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty) = false)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hsite : ItemsAt img off kS (callSiteItems pc32 refund stub))
-    (hthunk : ItemsAt img off (off stub) (thunkItems m
-      (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault callee))
+    (hpro : ItemsAt img off (off stub) (proItems
+      (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault))
     (hpad : ItemsAt img off (off fault) (depthFaultItems epi))
-    (hstub : off stub < img.size) (hfault : off fault < img.size) (hcallee : off callee < img.size)
+    (hstub : off stub < img.size) (hfault : off fault < img.size)
     (hepi : off epi < img.size)
     (hret : ret (st.vm.pc + 1)
       (a.codeBase.add (kS + itemsLen (callSiteItems pc32 refund stub))))
-    (hth : thunk (.direct m (st.vm.pc + 1)) (a.codeBase.add (off stub + itemsLen (thunkItems m
-      (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg)
-      fault callee))))
+    (hth : thunk .direct
+      (a.codeBase.add (kS + itemsLen (callSiteItems pc32 refund stub))))
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
     (st.vm.frames.size + 1 ≥ cfg.maxCallDepth ∧
       stepPackedIr ir sys st = .halt .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } ∧
@@ -142,16 +141,17 @@ theorem callImm_slot {m : UInt8} {kS refund : Nat} {s0 : State} {t pc32 stub fau
     (¬ st.vm.frames.size + 1 ≥ cfg.maxCallDepth ∧
       stepPackedIr ir sys st = .cont (PackedIrState.clearWins (calledVm ir st t.toNat)) ∧
       ExecReach arch.profile s0 (fun s =>
-        Between arch.profile a img ver cfg vmE bias ret thunk (off callee)
+        Between arch.profile a img ver cfg vmE bias ret thunk (off stub + itemsLen (proItems
+          (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault))
           { vm := calledVm ir st t.toNat } 0 s ∧
         ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ p + 264 ≤ a.stackDepth ∧ Wrote (Zone a 0 p false) s0 s)) := by
   by_cases hd : st.vm.frames.size + 1 ≥ cfg.maxCallDepth
   · exact Or.inl ⟨hd, guest_callImm_depth hcu hpc hcold hop htgt (by rw [hcfg]; exact hd),
-      callImm_depth_haltRel hwf hroom himg hmax hrefund hpc32 h hd hsite hthunk hpad hstub hfault hepi
+      callImm_depth_haltRel hwf hroom himg hmax hrefund hpc32 h hd hsite hpro hpad hstub hfault hepi
         hemE⟩
   · exact Or.inr ⟨hd, guest_callImm hcu hpc hcold hop htgt (by rw [hcfg]; exact hd),
-      callImm_called hwf hroom hpl himg hcfg hver hmax hfs hrefund h hd hsite hthunk hstub hfault
-        hcallee hret hth⟩
+      callImm_called hwf hroom hpl himg hcfg hver hmax hfs hrefund h hd hsite hpro hstub hfault
+        hret hth⟩
 
 /-- **`callImm` to an invalid target**: the guest halts `invalidCallTarget`, and one jump puts the
     host at the exit site of the slot's fault stub, where `faultStub_haltRel` starts. -/

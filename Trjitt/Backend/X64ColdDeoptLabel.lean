@@ -415,7 +415,7 @@ theorem stubId_dyn {B : Nat} {t : EmitState} (g : Good B t) {i : Nat} (hi : Stub
 theorem stubs_keep {i : Nat} (hB : fixedIds ir (drvInp plan) ≤ i) (hi : i < (sMid ir (drvInp plan)).1.targetOffs.size)
     (hn : ¬ StubId (sMid ir (drvInp plan)).1 i) : (sFault ir (drvInp plan)).targetOffs[i]! = (sMid ir (drvInp plan)).1.targetOffs[i]! := by
   have S := stub_stages h
-  have H := shared_step ir (drvInp plan)
+  have H := shared_step
   have X := exit_step ir (drvInp plan)
   obtain ⟨_, zP, _, exP, faP, _⟩ := H.fold_facts (stubList (sMid ir (drvInp plan)).1) (sMid ir (drvInp plan)).1
   have k0 := H.fold_keep (i := i) (stubList (sMid ir (drvInp plan)).1) (sMid ir (drvInp plan)).1 S.sStubs.1 S.mid.skip hi

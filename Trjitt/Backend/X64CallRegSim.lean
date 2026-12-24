@@ -161,7 +161,8 @@ theorem stub_haltRel (h : DriverFits ir plan) (hwf : AbiWf a) {id hp hi idx : UI
     (by rw [land_fixed h (by decide)]; exact (compiled_faultShared h).inside) T.table (epi_inside h) (epilogueAt_compiled h)
 
 /-- **An indirect call at the end of its block**, at every call depth and for every target. -/
-theorem callReg_run {s : EmitState} {ms : X64Arch.MachineState} (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (hcfg : plan.cfg = ir.cfg)
+theorem callReg_run {s : EmitState} {ms : X64Arch.MachineState} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
+    (hcr : plan.hasCallReg = true) (hcfg : plan.cfg = ir.cfg)
     (hnum : plan.numSlots.toNat = ir.numSlots) (hir : TargetIrWf ir) (X : Stepper arch ir plan H) (hwf : AbiWf a) (hroom : StackRoom a ir.cfg)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) {r : Sbpf.Reg} {cu bmax : Nat} (hlast : cu + 1 = bmax)
     (hop : ir.getSlot st.vm.pc = .callReg r)
@@ -254,9 +255,14 @@ theorem callReg_run {s : EmitState} {ms : X64Arch.MachineState} (h : DriverFits 
     have hhi : (st.vm.getReg r - ir.cfg.textVaddr).toNat / 8 < ir.numSlots := by omega
     refine ⟨_, hhi, guest_callReg hcu hpc hcold hop b1 b2 b3, ?_⟩
     obtain ⟨e, h1, h2, h3⟩ := landing (vmE := vmE) h hcr X himg hhi
+    obtain ⟨eR, RR, hre⟩ := hret
+    have hre' : a.codeBase.add (offAt ir plan s + itemsLen (callRegHead (Int32.ofInt ((ir.cfg.maxCallDepth - 1 : Nat) : Int))
+        (x64CallFrameStep ir.version ir.cfg) r ir.cfg.textVaddr ir.numSlots.toUInt64 0 depth inv (ir.numSlots + 7).toUInt32
+        (ir.numSlots + 19).toUInt32)) = a.codeBase.add (offAt ir plan eR) := by
+      simpa only [popTail, List.flatten_nil, List.length_nil, Nat.add_zero] using hre
     refine ExecReach.trans (callReg_live (refund := 0) hwf hroom himg rfl rfl hir.callDepth_lt (by rw [hir.noGaps]; exact hir.frameSize_lt) (by decide) hn hr hL b1 b2 rfl hhi I1
-      h1 h2 T1.inside T2.inside X.tabIn (by show land ir plan (ir.numSlots + 19).toUInt32 < _; rw [e19]; exact (compiled_coldMid h hcr).1.inside) hret
-      ⟨_, rfl, popItems_inside I2, I2, fun hx => (by cases hx), fun _ _ e => nomatch e⟩) fun t ht => h3 rfl ht
+      h1 h2 T1.inside T2.inside X.tabIn (by show land ir plan (ir.numSlots + 19).toUInt32 < _; rw [e19]; exact (compiled_coldMid h hcr).1.inside) ⟨eR, RR, hre⟩
+      ⟨offAt ir plan eR, hre', RR.inside h hs, trivial, fun hx => (by cases hx)⟩) fun t ht => h3 rfl ht
 
 /-! ## 4. One guest step in the program's text -/
 
@@ -289,9 +295,14 @@ theorem call_out_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
   obtain ⟨c0, c1, c2, D⟩ := compiled_disp h hcr.1
   obtain ⟨e, h1, h2, h3⟩ := landing (vmE := vmE) h hcr.1 X himg hhi
   have e19 : land ir plan (ir.numSlots + 19).toUInt32 = finalAt ir plan (ir.numSlots + 19) := land_fixed h (by decide)
+  have hpopIn : midPop ir plan < (compileX64 ir plan).code.size := by
+    have h1 := D.reload.1.1
+    simp only [popTail, List.flatten_nil, List.length_nil, Nat.add_zero, List.length_map] at h1
+    have h0 : 0 < (mov64rm rdx rsp frameOffWin0Spill).length := by decide
+    unfold midPop; omega
   refine ExecReach.trans (X64ColdSim.call_out (ir := ir) D rfl hcfg hwf hroom himg rfl rfl (by rw [hir.noGaps]; exact hir.frameSize_lt) X.small ho.1 hdepth hhi
     ho.2.1 ho.2.2 h1 h2 X.tabIn (by show land ir plan (ir.numSlots + 19).toUInt32 < _; rw [e19]; exact (compiled_coldMid h hcr.1).1.inside)
-    ⟨_, rfl, popItems_inside D.pop, D.pop, fun _ => ⟨hcr, rfl⟩, fun _ _ e => nomatch e⟩) fun u hu => h3 rfl hu
+    ⟨_, rfl, hpopIn, D.pop, fun _ => ⟨hcr, rfl⟩⟩) fun u hu => h3 rfl hu
 
 /-- The return slot of a call record starts a block or lies behind the last slot. -/
 def BackOk (ir : PackedIrProg) (plan : MachPlan) (f : CallFrame) : Prop :=
@@ -437,7 +448,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     (hs : StartsWf ir (drvInp plan)) (X : Stepper arch ir plan H) (hwf : AbiWf a) (hroom : StackRoom a ir.cfg)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hkeeps : plan.hasSyscalls = true → SyscallKeeps sys)
     (hmem : a.answers = true → AnswersMem sys ir.cfg) (hback : ∀ f ∈ st.vm.frames, BackOk ir plan f)
-    (hleft : st.vm.frames.size > 0 → LeftAlone (ThunkAt ir plan a.codeBase) st.vm) (hc : st.coldMidBlock = true) {s : State}
+    (hc : st.coldMidBlock = true) {s : State}
     (hA : AtMid arch a ir plan vmE st s) :
     arch.OReachSide H s (.of st.vm) (fun t g => match stepPackedIr ir sys st with
       | .cont st' => g = .of st'.vm ∧ TextStep ir plan st st' ∧ Followed arch a ir plan sys vmE st st' t
@@ -513,7 +524,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     have hW := hT.word
     rw [show encodeColdMidInsn ir.version ir.numSlots (fun q => q < ir.numSlots && ir.getSlot q == .empty) .exit = (packColdWord coldOpcExit 0 0 0 0, none) from rfl,
       Trjitt.Backend.ColdOp.unpack_packColdWord _ _ _ _ _ X64ColdSim.zero16 X64ColdSim.zero16] at hW
-    refine (lift (X64ColdSim.exit_mid X.image X.halts X.cases hroom himg hsites hleft rfl hcu hW hw)).trans fun t g ⟨ht, hg⟩ => ?_
+    refine (lift (X64ColdSim.exit_mid X.image X.halts X.cases hroom himg hsites rfl hcu hW hw)).trans fun t g ⟨ht, hg⟩ => ?_
     subst hg
     rcases ht with ⟨h0, ht⟩ | ⟨h0, kR, hB, hL⟩
     · have e1 : stepOpView ir sys (IrOpView.ofInsn .exit) st true = .halt .ok { st.vm with cu := st.vm.cu - 1 } := by

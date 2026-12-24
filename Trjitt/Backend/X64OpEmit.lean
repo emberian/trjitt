@@ -162,21 +162,23 @@ instance em_lookup {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (t : UInt3
     Em b (lookupCallPc b1 r t) (xs ++ lookupItems t r) := ⟨h.out.trans (lookup_emits b1 t r)⟩
 
 def ixFrame (step : Int32) (b : CodeBuf) : CodeBuf :=
+  let b := emitLeaRipRel b rcx (rsbAfterDisp step)
+  let b := emitPush64 b rcx
   let b := emitPush64 b r11
   let b := emitPush64 b r12
   let b := emitPush64 b r13
   let b := emitPush64 b r14
   let b := emitPush64 b rbp
-  let b := emitAlu64ri32 b .sub rsp calleeHeaderBytes
-  let b := emitMov64rm b rcx rsp 96
-  let b := emitMov64mr b rsp 0 rcx
-  let b := emitMov64rm b rcx rsp 136
-  let b := emitMov64mr b rsp 40 rcx
+  let b := emitAlu64ri32 b .sub rsp (calleeHeaderBytes + 16)
+  let b := emitMov64rm b rcx rsp (112 + frameOffCtx)
+  let b := emitMov64mr b rsp frameOffCtx rcx
+  let b := emitMov64rm b rcx rsp (112 + frameOffEntryRsp)
+  let b := emitMov64mr b rsp frameOffEntryRsp rcx
   let b := emitAlu64ri32 b .add rax 1
-  let b := emitMov64mr b rsp 32 rax
-  let b := emitMov64rm b rcx rsp 120
+  let b := emitMov64mr b rsp frameOffCallDepth rax
+  let b := emitMov64rm b rcx rsp (112 + frameOffGuestR10)
   let b := if step == 0 then b else emitAlu64ri32 b .add rcx step
-  let b := emitMov64mr b rsp 24 rcx
+  let b := emitMov64mr b rsp frameOffGuestR10 rcx
   if step == 0 then b else emitAlu64ri32 b .add rbp step
 
 def ixHot (b : CodeBuf) : CodeBuf := emitAlu64rr (emitMovsxd b rdx rax) .add rdx rcx
@@ -184,18 +186,11 @@ def ixHot (b : CodeBuf) : CodeBuf := emitAlu64rr (emitMovsxd b rdx rax) .add rdx
 def ixCold (cold : UInt32) (b : CodeBuf) : CodeBuf :=
   let b := emitAlu32ri32 b .and rax 0x3FFFFFFF
   let b := emitShift64imm b .shl rax 3
-  let b := emitMov64mr b rsp 8 rax
-  let b := emitMov64mr b rsp 16 rdx
+  let b := emitMov64mr b rsp 16 rax
+  let b := emitMov64mr b rsp 24 rdx
   emitLeaRipFixup b rdx cold
 
-def ixReturn (b : CodeBuf) : CodeBuf :=
-  let b := emitCallReg b rdx
-  let b := emitAlu64ri32 b .add rsp calleeHeaderBytes
-  let b := emitPop64 b rbp
-  let b := emitPop64 b r14
-  let b := emitPop64 b r13
-  let b := emitPop64 b r12
-  emitPop64 b r11
+def ixReturn (b : CodeBuf) : CodeBuf := emitJmpReg b rdx
 
 theorem rsbPcTable_eq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (table cold : UInt32) :
     emitX64RsbCallPcTableSeq ver cfg b table cold =
@@ -216,8 +211,8 @@ theorem ixFrame_emits (b : CodeBuf) (step : Int32) :
 def hotItems : List Item := [.ins (movsxd rdx rax), .ins (alu64rr .add rdx rcx)]
 
 def coldItems (cold : UInt32) : List Item :=
-  [.ins (alu32ri32 .and rax 0x3FFFFFFF), .ins (shift64imm .shl rax 3), .ins (mov64mr rsp 8 rax),
-   .ins (mov64mr rsp 16 rdx), .rel [0x48#8, 0x8D#8, 0x15#8] cold]
+  [.ins (alu32ri32 .and rax 0x3FFFFFFF), .ins (shift64imm .shl rax 3), .ins (mov64mr rsp 16 rax),
+   .ins (mov64mr rsp 24 rdx), .rel [0x48#8, 0x8D#8, 0x15#8] cold]
 
 theorem test32_emits (c : CodeBuf) : Emits c (emitTest32rr c rax rax) [.ins (test32rr rax rax)] := by
   apply Emits.via; eitems
@@ -229,13 +224,13 @@ theorem ixCold_emits (cold : UInt32) (c : CodeBuf) : Emits c (ixCold cold c) (co
   unfold ixCold; dsimp only; apply Emits.via; unfold coldItems; eitems
 
 theorem ixReturn_emits (c : CodeBuf) : Emits c (ixReturn c)
-    (.ins (Trjitt.Emit.X64Encoder.callReg rdx) :: popItems .indirect) := by
-  unfold ixReturn; dsimp only; apply Emits.via; unfold popItems popTail; eitems
+    (.ins (Trjitt.Emit.X64Encoder.jmpReg rdx) :: popItems .indirect) := by
+  unfold ixReturn; apply Emits.via; unfold popItems popTail; eitems
 
 theorem dispatchItems_split (cold : UInt32) : dispatchItems cold =
     .ins (test32rr rax rax) :: .ins [0x79#8, BitVec.ofNat 8 (Int8.ofInt ((8 : Nat) : Int)).toUInt8.toNat] ::
       (hotItems ++ .ins [0xEB#8, BitVec.ofNat 8 (Int8.ofInt (coldHalfLen : Int)).toUInt8.toNat] ::
-        (coldItems cold ++ [.ins (Trjitt.Emit.X64Encoder.callReg rdx)])) := by
+        (coldItems cold ++ [.ins (Trjitt.Emit.X64Encoder.jmpReg rdx)])) := by
   unfold dispatchItems hotItems coldItems
   simp only [List.cons_append, List.nil_append]
   rfl

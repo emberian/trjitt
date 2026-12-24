@@ -751,9 +751,13 @@ instance appends_emitX64FaultShared {P : UInt32 → Prop} {b₀ : CodeBuf} (b : 
     Appends P b₀ (emitX64FaultShared b t) := by
   unfold emitX64FaultShared; dsimp only; infer_instance
 
-instance appends_emitX64RsbCallSeq {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (m : UInt8) (b : CodeBuf)
-    (id : UInt32) [Appends AnyId b₀ b] : Appends AnyId b₀ (emitX64RsbCallSeq ver cfg m b id) := by
-  unfold emitX64RsbCallSeq emitSaves emitRestores; dsimp only; infer_instance
+instance appends_emitX64ExitPopRet {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)
+    [Appends P b₀ b] : Appends P b₀ (emitX64ExitPopRet b) := by
+  unfold emitX64ExitPopRet; dsimp only; infer_instance
+
+instance appends_emitX64CalleeFrame {P : UInt32 → Prop} {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
+    [Appends P b₀ b] : Appends P b₀ (emitX64CalleeFrame ver cfg b) := by
+  unfold emitX64CalleeFrame; dsimp only; infer_instance
 
 instance appends_emitX64InitRegionSlot {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)
     (tblOff : Int32) (tag : Nat) (ctxBase : X64Reg) (p l : Int32) (chk : Bool) (tblBase : X64Reg)
@@ -865,7 +869,7 @@ theorem appends_emitOp (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (p
 #trjitt_verify_axioms appends_emitMov64rmSib
 #trjitt_verify_axioms appends_emitX64Prologue
 #trjitt_verify_axioms appends_emitX64InitRegionTables
-#trjitt_verify_axioms appends_emitX64RsbCallSeq
+#trjitt_verify_axioms appends_emitX64CalleeFrame
 #trjitt_verify_axioms appends_resolver
 #trjitt_verify_axioms appends_callThunk
 #trjitt_verify_axioms appends_emitRunProbe

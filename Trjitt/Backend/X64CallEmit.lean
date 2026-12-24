@@ -70,6 +70,20 @@ instance em_emitLea64Sib {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (d s
     Em b (emitLea64Sib b1 d s i k o) (xs ++ [.ins (lea64Sib d s i k o)]) := ⟨h.out.ins (emitLea64Sib_bytes b1 d s i k o) rfl⟩
 instance em_emitCallReg {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r : X64Reg) :
     Em b (emitCallReg b1 r) (xs ++ [.ins (Trjitt.Emit.X64Encoder.callReg r)]) := ⟨h.out.ins (emitCallReg_bytes b1 r) rfl⟩
+theorem emitJmpReg_bytes' (b : CodeBuf) (tgt : X64Reg) :
+    (emitJmpReg b tgt).bytes = CodeBuf.pushBytes b.bytes ((Trjitt.Emit.X64Encoder.jmpReg tgt).map byteToU8) := by
+  simp only [emitJmpReg, Trjitt.Emit.X64Encoder.jmpReg, pushRexOpt_eq, ← pushByteList_eq_pushBytes,
+    pushByteList_append, pushByteList, byteToU8]; rfl
+
+theorem emitLeaRipRel_bytes (b : CodeBuf) (dst : X64Reg) (disp : Int32) :
+    (emitLeaRipRel b dst disp).bytes = CodeBuf.pushBytes b.bytes ((leaRipRel dst disp).map byteToU8) := by
+  simp only [emitLeaRipRel, leaRipRel, pushLe32i_eq, ← pushByteList_eq_pushBytes,
+    pushByteList_append, pushByteList, byteToU8, CodeBuf.pushTriple]; rfl
+
+instance em_emitJmpReg {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r : X64Reg) :
+    Em b (emitJmpReg b1 r) (xs ++ [.ins (Trjitt.Emit.X64Encoder.jmpReg r)]) := ⟨h.out.ins (emitJmpReg_bytes' b1 r) rfl⟩
+instance em_emitLeaRipRel {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r : X64Reg) (d : Int32) :
+    Em b (emitLeaRipRel b1 r d) (xs ++ [.ins (leaRipRel r d)]) := ⟨h.out.ins (emitLeaRipRel_bytes b1 r d) rfl⟩
 instance em_emitRet {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] :
     Em b (emitRet b1) (xs ++ [.ins (Trjitt.Emit.X64Encoder.ret)]) := ⟨h.out.ins (emitRet_bytes b1) rfl⟩
 instance em_emitMovsxd {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r s : X64Reg) :
@@ -112,20 +126,6 @@ instance em_leaRcx {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (t : UInt3
     Em b (emitLeaRipFixup b1 rcx t) (xs ++ [.rel [0x48#8, 0x8D#8, 0x0D#8] t]) :=
   ⟨Emits.rel (bo := ((b1.emitU8 0x48).emitU8 0x8D).emitU8 0x0D) h.out rfl rfl⟩
 
-theorem em_foldl {b : CodeBuf} (f : CodeBuf → X64Reg → CodeBuf) (e : X64Reg → List Byte) (H : ∀ (c : CodeBuf) (xs : List Item) (r : X64Reg), Emits b c xs →
-    Emits b (f c r) (xs ++ [.ins (e r)])) : ∀ (l : List X64Reg) (c : CodeBuf) (xs : List Item), Emits b c xs → Emits b (l.foldl f c) (xs ++ l.map fun r => .ins (e r))
-  | [], _, _, h => by simpa using h
-  | r :: l, c, xs, h => by
-    have := em_foldl f e H l _ _ (H c xs r h)
-    simpa using this
-
-instance em_emitSaves {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (m : UInt8) :
-    Em b (emitSaves b1 m) (xs ++ (savedRegs m).map fun r => .ins (Trjitt.Emit.X64Encoder.push64 r)) :=
-  ⟨em_foldl _ _ (fun c _ r h => h.ins (emitPush64_bytes c r) rfl) _ _ _ h.out⟩
-instance em_emitRestores {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (m : UInt8) :
-    Em b (emitRestores b1 m) (xs ++ (savedRegs m).reverse.map fun r => .ins (Trjitt.Emit.X64Encoder.pop64 r)) :=
-  ⟨em_foldl _ _ (fun c _ r h => h.ins (emitPop64_bytes c r) rfl) _ _ _ h.out⟩
-
 /-- Close `_ = is` for a list built one item at a time. -/
 macro "eitems" : tactic => `(tactic|
   (simp only [List.append_assoc, List.cons_append, List.nil_append, List.append_nil] <;> rfl))
@@ -145,25 +145,17 @@ theorem callBack_emits (b : CodeBuf) (refund : Nat) :
       (callBackItems refund) :=
   Emits.opt (Emits.refl b) _ (emitAlu64ri32_bytes _ _ _ _) rfl
 
-/-- The shared thunk of a direct callee, as the driver writes it for `SharedStub.direct`. -/
-def directThunkCode (ver : Version) (cfg : AgaveConfig) (m : UInt8) (fault callee : UInt32) (b : CodeBuf) :
-    CodeBuf :=
-  let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
-  let b := emitAlu64ri32 b .cmp rax (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int))
-  let b := emitJccFixup b .ae fault
-  emitRet (emitX64RsbCallSeq ver cfg m b callee)
-
-theorem directThunk_emits (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (m : UInt8) (back : Nat) (fault callee : UInt32) :
-    Emits b (directThunkCode ver cfg m fault callee b)
-      (thunkItems m (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault
-        callee ++ popItems (.direct m back)) := by
-  unfold directThunkCode emitX64RsbCallSeq callFrameStep
+/-- The prologue of a direct callee, as items. -/
+theorem calleePrologue_emits (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (fault : UInt32) :
+    Emits b (emitX64CalleePrologue ver cfg fault b)
+      (proItems (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault) := by
+  unfold emitX64CalleePrologue emitX64CalleeFrame callFrameStep
   dsimp only
   generalize x64CallFrameStep ver cfg = step
   generalize Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int) = maxD
   apply Emits.via
-  unfold thunkItems thunkGuard pushItems thunkHead popItems popTail
-  simp only [List.map_cons, List.map_append, List.map_map, List.map_nil, List.append_assoc, List.cons_append, List.nil_append, List.append_nil]
+  unfold proItems thunkGuard pushItems proHead
+  simp only [List.map_cons, List.map_nil, List.append_assoc, List.cons_append, List.nil_append, List.append_nil]
   rfl
 
 theorem depthPad_emits (b : CodeBuf) (epi : UInt32) :
@@ -176,14 +168,24 @@ theorem depthPad_emits (b : CodeBuf) (epi : UInt32) :
 
 /-! ### `exit` -/
 
+theorem exitPopRet_emits (b : CodeBuf) :
+    Emits b (emitX64ExitPopRet b) exitPopRetItems := by
+  unfold emitX64ExitPopRet
+  dsimp only
+  apply Emits.via
+  unfold exitPopRetItems
+  eitems
+
 theorem exitNested_emits (b : CodeBuf) (exitTop : UInt32) (refund : Nat) :
-    Emits b (emitRet (if refund == 0
+    Emits b (emitX64ExitPopRet (if refund == 0
         then emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax rax) .e exitTop
         else emitAlu64ri32 (emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax
           rax) .e exitTop) .add x64Cu (Int32.ofInt refund)))
       (exitNestedItems refund exitTop) := by
+  unfold emitX64ExitPopRet
+  dsimp only
   apply Emits.via
-  unfold exitNestedItems
+  unfold exitNestedItems exitPopRetItems
   eitems
 
 theorem ofUInt32_toUInt32 (n : Nat) :
@@ -252,7 +254,7 @@ theorem faultDesc_bytes (b : CodeBuf) (d : FaultDesc) :
 
 #trjitt_verify_axioms callSite_emits
 #trjitt_verify_axioms callBack_emits
-#trjitt_verify_axioms directThunk_emits
+#trjitt_verify_axioms calleePrologue_emits
 #trjitt_verify_axioms depthPad_emits
 #trjitt_verify_axioms exitNested_emits
 #trjitt_verify_axioms ofUInt32_toUInt32

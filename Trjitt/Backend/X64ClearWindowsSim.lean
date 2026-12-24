@@ -68,7 +68,7 @@ theorem door_of_label (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) 
     unfold clearIn
     rw [withCb_tasks, markTargetHere_targets]
     have w1 : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1 (labelSt ir (drvInp plan) i) :=
-      (walk_blockIn ir _ _ i _).trans (walk_blockHead _ _)
+      (walk_blockIn ir _ _ i _).trans (walk_labelSt ir _ i)
     rw [w1.targets, (hot_ok ir _ i).targets]
   obtain ⟨k, mt, r1, ⟨q1, q2, q3⟩, W⟩ := sim_repairReplay (F := 0) (a := a) (cfg := cfg) (ptid := (mkFixedTargets ir.numSlots).pcTable)
     (offs := (compileX64CodeBuf ir plan).2) (clearIn ir (drvInp plan) i) hint eT hg (fun h => absurd rfl h) hb (fun f hf => by cases hf)
@@ -83,6 +83,7 @@ theorem door_of_label (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) 
 
 /-- **From the block in front.** -/
 theorem door_of_front (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hi : i < (drvInp plan).headers.size)
+    (hpro : proIdAt ir (drvInp plan) i = none)
     (A : After ir plan i (doorSt ir (drvInp plan) i))
     (H : Stands ver cfg env HL L top n a ir plan st
       (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (est ir (drvInp plan) i).cb.bytes.size) ms.1) :
@@ -90,7 +91,7 @@ theorem door_of_front (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) 
       ∀ y, xmmLo mt.1 y = xmmLo ms.1 y := by
   by_cases hc : clearAt ir (drvInp plan) i = 0
   · refine ⟨0, ms, .zero _, ?_, fun y => rfl⟩
-    unfold doorAt; rw [door_cb ir (drvInp plan) hc, labelSt_eq ir (drvInp plan) hc]; exact H
+    unfold doorAt; rw [door_cb ir (drvInp plan) hc, labelSt_eq ir (drvInp plan) hc hpro]; exact H
   have LB := compiled_block h hs hi
   have G := door_good h hi A.walk
   have hok := hot_ok ir (drvInp plan) i
@@ -103,10 +104,12 @@ theorem door_of_front (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) 
   have eD : doorSt ir (drvInp plan) i = x.markTargetHere id := by rw [door_eq hc, hX, hid]
   have eL : (labelSt ir (drvInp plan) i).cb = emitJmpRelaxFixup (est ir (drvInp plan) i).cb id := by
     unfold labelSt blockHead
+    rw [hpro]
     simp only [hc', Bool.false_eq_true, ↓reduceIte]
     rw [X64LayoutProofs.withCb_cb, allocTarget_cb, hid]
   have eS : (labelSt ir (drvInp plan) i).targetOffs.size = (est ir (drvInp plan) i).targetOffs.size + 1 := by
     unfold labelSt blockHead
+    rw [hpro]
     simp only [hc', Bool.false_eq_true, ↓reduceIte]
     rw [withCb_tasks, alloc_size]
   have ex : x.targetOffs.size = (est ir (drvInp plan) i).targetOffs.size + 1 := by
@@ -121,6 +124,7 @@ theorem door_of_front (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) 
   have tX : Tidy (est ir (drvInp plan) i).allocTarget.1 (x.markTargetHere id) := by
     rw [← hX]
     unfold clearIn labelSt blockHead
+    rw [hpro]
     simp only [hc', Bool.false_eq_true, ↓reduceIte]
     infer_instance
   have GE : Good (fixedIds ir (drvInp plan)) (est ir (drvInp plan) i) :=

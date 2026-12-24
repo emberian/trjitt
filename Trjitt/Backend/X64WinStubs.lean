@@ -132,7 +132,7 @@ theorem compiled_probe (h : DriverFits ir plan) (prof : Profile) {env : HostEnv}
   have hsz := U.size
   have gv := U.grew
   have keep := U.keep
-  have ev : sharedNext ir (drvInp plan) (.window g.winSlot g.writable g.span) tid u =
+  have ev : sharedNext (.window g.winSlot g.writable g.span) tid u =
       emitProbe (u.markTargetHere tid) g.winSlot g.writable g.span := rfl
   rw [ev] at L hsm hsz gv keep
   have hsk : (u.markTargetHere tid).targets.skip = 0 := by rw [markTargetHere_targets]; exact U.skip

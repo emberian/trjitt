@@ -214,7 +214,7 @@ def rtSteps : List (UInt32 × (EmitState → EmitState)) :=
    (rtT.oocPureWide, fun st => st.withCb fun b =>
       let b := emitMov64rm b rax rsp frameOffCallDepth
       let b := emitJccFixup (emitTest64rr b rax rax) .e rtT.epilogueCommon
-      emitRet b),
+      emitX64ExitPopRet b),
    (rtT.directDepthFault, fun st => st.withCb fun b =>
       let b := emitAlu64ri32 b .add rsp 8
       emitJmpFixup (emitMov32ri b rax ExitCode.callDepthExceeded.toUInt32) rtT.epilogueCommon),
@@ -299,7 +299,7 @@ def callThunkMain (ir : PackedIrProg) (indirect : Bool) (dest : UInt32) (invalid
     let b := emitAlu64rr b .cmp rdx rax
     let b := emitJccFixup b .ae invalid
     emitMov64rm b rax rsp (frameOffCallDepth + 8)
-  emitRet (emitX64RsbCallSeq ir.version ir.cfg CalleeSaves.full b dest)
+  emitJmpFixup (emitX64CalleeFrame ir.version ir.cfg b) dest
 
 def callThunkInvalid (b : CodeBuf) : CodeBuf :=
   let b := emitAlu64ri32 b .add rsp 8

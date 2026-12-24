@@ -477,7 +477,7 @@ theorem hotStart_pos (ir : PackedIrProg) (inp : X64Stream.Input) :
     0 < (hotStart ir inp).cb.bytes.size := by
   have hg : ∀ b : CodeBuf, Grew (emitPush64 b rbx) (emitX64Entry ir (drvTargets ir inp)
       (resolveJumpTarget (drvTargets ir inp) inp.info.entryPc.toNat)
-      (if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc else false) b) := by
+      (if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc && (proIdAt ir inp 0).isNone else false) b) := by
     intro b; unfold emitX64Entry emitX64EmptyEntry emitX64Prologue; dsimp only; split <;> infer_instance
   refine Nat.lt_of_lt_of_le ?_ (hg _).le
   change 0 < (ByteArray.push _ _).size
@@ -495,7 +495,7 @@ theorem block_bound (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {i
     (hot ir (drvInp plan) (i + 1)).1.targetOffs[((drvInp plan).block i).startPc.toNat]! =
       (labelSt ir (drvInp plan) i).cb.bytes.size.toUInt32 := by
   have w1 : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1
-      (labelSt ir (drvInp plan) i) := (walk_blockIn ir _ _ i _).trans (walk_blockHead _ _)
+      (labelSt ir (drvInp plan) i) := (walk_blockIn ir _ _ i _).trans (walk_labelSt ir _ i)
   have w2 := walk_block ir (drvInp plan) i (hot_ok ir _ i)
   have hS := small_hot h (i := i + 1) hi
   have hSm := w2.small hS
@@ -538,7 +538,7 @@ theorem compiled_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
     LabelAt ir plan ((drvInp plan).block i).startPc.toNat (labelSt ir (drvInp plan) i).cb
       (hot ir (drvInp plan) (i + 1)).1.cb := by
   have w1 : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1
-      (labelSt ir (drvInp plan) i) := (walk_blockIn ir _ _ i _).trans (walk_blockHead _ _)
+      (labelSt ir (drvInp plan) i) := (walk_blockIn ir _ _ i _).trans (walk_labelSt ir _ i)
   have w2 := walk_block ir (drvInp plan) i (hot_ok ir _ i)
   have hS := small_hot h (i := i + 1) hi
   have g := w1.good (small_mark (w2.small hS)) (good_hot h (Nat.le_of_lt hi))
@@ -575,8 +575,8 @@ theorem compiled_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
 
 theorem hotStart_get (ir : PackedIrProg) (inp : X64Stream.Input) (t : Nat) :
     (hotStart ir inp).targetOffs[t]! = 0 := by
-  change (Array.replicate (fixedIds ir inp) (0 : UInt32))[t]! = 0
-  by_cases h : t < fixedIds ir inp
+  change (Array.replicate (proBound ir inp) (0 : UInt32))[t]! = 0
+  by_cases h : t < proBound ir inp
   · rw [getElem!_pos _ t (by rw [Array.size_replicate]; exact h), Array.getElem_replicate]
   · rw [getElem!_neg _ t (by rw [Array.size_replicate]; exact h)]; rfl
 
@@ -637,7 +637,7 @@ theorem compiled_bound (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
       ((labelSt ir (drvInp plan) i).markTargetHere
         ((drvInp plan).block i).startPc).targetOffs[jumpId ir tgt]! := by
   have w1 : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1
-      (labelSt ir (drvInp plan) i) := (walk_blockIn ir _ _ i _).trans (walk_blockHead _ _)
+      (labelSt ir (drvInp plan) i) := (walk_blockIn ir _ _ i _).trans (walk_labelSt ir _ i)
   have w2 := walk_block ir (drvInp plan) i (hot_ok ir _ i)
   have hSm := w2.small (small_hot h (i := i + 1) hi)
   have hSl := small_mark hSm

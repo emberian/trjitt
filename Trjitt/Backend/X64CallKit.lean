@@ -83,6 +83,20 @@ theorem leaRip (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst : X
     rw [← hkt]
     simp [hsext, rcx]
 
+/-- `JMP r64` to an image offset. -/
+theorem jmpReg (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (r : X64Reg) (kt : Nat)
+    (hr : g.get r = Addr.add e kt) (hcan : Addr.canonical prof.feat.la57 (Addr.add e kt) = true)
+    (hc : BytesAt prof.feat s (Addr.add e k) (Trjitt.Emit.X64Encoder.jmpReg r)) :
+    ExecSteps prof 1 s (fun s' => Is pk df s' ⟨Addr.add e kt, g, mem, vec, cf, zf⟩) := by
+  kit_open h
+  rw [← hrip] at hc
+  refine ExecSteps.one_of_bytesAt htf hc (fun f => decode_jmpReg prof.feat f r) ?_
+  dsimp only [exec, Sem.jmp, jumpTo]
+  trjitt_x86_req
+  simp only [BitVec.setWidth_eq, hr, hcan, ↓reduceIte]
+  trjitt_x86_req
+  exact ⟨_, rfl, ⟨(BitVec.setWidth_eq _).trans hr, rfl, rfl, rfl, rfl, rfl, by simp [htf], by simp [hac], rfl, rfl, hss⟩⟩
+
 /-- `MOVZX r32, word [base + disp]`. -/
 theorem movzx16rm (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst base : X64Reg)
     (disp : Int32) (sp : HostSpan) (off : Nat)
@@ -808,6 +822,15 @@ theorem CS.leaRip (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (ds
     (rel_exact z (by have := hc.1; rw [List.length_map] at this; exact this) ht)).mono
       fun _ h' => ⟨_, _, _, h'⟩
 
+/-- `lea rdx/rcx, [rip + disp]` with a fixed displacement. -/
+theorem CS.leaRipDisp (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (dst : X64Reg)
+    (hd : dst = rdx ∨ dst = rcx) (disp : Int32) (kt : Nat)
+    (hkt : a.codeBase.add (k + 7) + disp.toBitVec.signExtend 64 = a.codeBase.add kt)
+    (hc : CodeBuf.SliceAt img k ((leaRipRel dst disp).map byteToU8)) :
+    ExecSteps prof 1 s (CS a lo hi c s0 (k + 7) (g.set dst (a.codeBase.add kt)) F) :=
+  h.reg fun _ _ _ _ is => (KY.leaRip is dst hd disp kt (h.code z hc) hkt).mono
+    fun _ h' => ⟨_, _, _, h'⟩
+
 theorem CS.leaSib (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (dst base idx : X64Reg)
     (sc : Fin 4) (disp : Int32) (hi' : idx ≠ rsp)
     (hc : CodeBuf.SliceAt img k ((lea64Sib dst base idx sc disp).map byteToU8)) :
@@ -1233,6 +1256,14 @@ theorem CS.callReg (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r
     (show o + 8 ≤ a.stackDepth + 8 by omega) hsp (by rw [hr]; exact code_canon z ht) rfl
   rw [hr] at this
   exact this
+
+/-- `jmp r64` to an image offset. -/
+theorem CS.jmpReg (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r : X64Reg)
+    (tgt : Nat) (hr : g.get r = a.codeBase.add tgt) (ht : tgt < img.size)
+    (hc : CodeBuf.SliceAt img k ((Trjitt.Emit.X64Encoder.jmpReg r).map byteToU8)) :
+    ExecSteps prof 1 s (CS a lo hi c s0 tgt g F) :=
+  h.reg fun _ _ _ _ is => (KY.jmpReg is r tgt hr (code_canon z ht) (h.code z hc)).mono
+    fun _ h' => ⟨_, _, _, h'⟩
 
 /-- The instruction `emitImm64Compact` picks for `v`. -/
 def immInsn (dst : X64Reg) (v : UInt64) : List Byte :=

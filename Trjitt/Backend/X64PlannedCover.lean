@@ -457,7 +457,7 @@ theorem laid (wf : TargetIrWf ir) (F : HeadsWf ir) : X64Xmm.Laid ir (drvInp (bui
 
 /-- What the vector plan says of block `i`. -/
 theorem view (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buildMachPlan ir cfg).blocks.size) :
-    X64Xmm.BlockView ir (Kept ir) (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) (hintAt ir (buildMachPlan ir cfg)) (certsAt ir (buildMachPlan ir cfg)) :=
+    X64Xmm.BlockView ir (Kept ir) (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) (hintAt ir (buildMachPlan ir cfg)) (certsAt ir (buildMachPlan ir cfg)) (drvHasPro ir (drvInp (buildMachPlan ir cfg))) :=
   X64Xmm.plan_view (laid wf F) (fun _ _ _ hq h => kept_of wf hq h) (by rw [show (drvInp (buildMachPlan ir cfg)).headers.size = _ from ofPlan_headers_size _]; exact hi)
 
 /-- A block the vector plan leaves out: it hands checks on, or takes them. -/
@@ -888,16 +888,28 @@ theorem covered_of_planned (wf : TargetIrWf ir) (flags : CallFlagsWf ir { cfg wi
   have F := wf.heads entry
   have hsz : (drvInp (buildMachPlan ir cfg)).headers.size = (buildMachPlan ir cfg).blocks.size := ofPlan_headers_size _
   have key := fun i hi => block_ok (cfg := cfg) wf F (i := i) hi
-  refine ⟨⟨wf, canon, entry, fits, ?_, fun h => wf.frameSafe (by simpa using h), fun i hi => (key i hi).1, fun hc => ?_⟩, fun i hi => (key i hi).2⟩
+  refine ⟨⟨wf, canon, entry, fits, ?_, fun i hi hp => ?_, fun h => wf.frameSafe (by simpa using h), fun i hi => (key i hi).1, fun hc => ?_⟩, fun i hi => (key i hi).2⟩
   · by_cases h0 : 0 < (buildMachPlan ir cfg).blocks.size
     · exact (view (cfg := cfg) wf F h0).front rfl
     · have : (buildMachPlan ir cfg).blocks.size = 0 := by omega
       unfold clearAt
-      have hp := X64Xmm.plan_hint (ir := ir) (drvInp (buildMachPlan ir cfg)).headers.size (drvInp (buildMachPlan ir cfg)).block (drvEdges ir (drvInp (buildMachPlan ir cfg)))
-      show (X64Xmm.hint (X64Xmm.plan _ _ _ _) _).incoming = 0
+      have hp := X64Xmm.plan_hint (ir := ir) (drvInp (buildMachPlan ir cfg)).headers.size (drvInp (buildMachPlan ir cfg)).block (drvEdges ir (drvInp (buildMachPlan ir cfg))) (drvHasPro ir (drvInp (buildMachPlan ir cfg)))
+      show (X64Xmm.hint (X64Xmm.plan _ _ _ _ _) _).incoming = 0
       by_cases hk : ((drvInp (buildMachPlan ir cfg)).block 0).startPc.toNat < ir.numSlots
       · rw [hp.1 _ hk, hsz, this]; rfl
       · rw [hp.2 _ (by omega)]
+  · apply (view (cfg := cfg) wf F hi).pro0
+    unfold drvHasPro FixedTargets.directProFor drvTargets
+    dsimp only
+    have hsp : ((drvInp (buildMachPlan ir cfg)).block i).startPc.toNat =
+        ((drvInp (buildMachPlan ir cfg)).headers[i]!).startPc.toNat := by
+      rw [ofPlan_block _ i hi, ofPlan_header _ i hi]; rfl
+    rw [hsp]
+    obtain ⟨pid, hp⟩ := Option.ne_none_iff_exists'.mp hp
+    obtain ⟨h1, h2, h3⟩ := X64DriverTotal.proIdAt_some ir _ hp
+    have e := getElem!_pos (drvPro ir (drvInp (buildMachPlan ir cfg))).1 ((drvInp (buildMachPlan ir cfg)).headers[i]!).startPc.toNat h1
+    rw [dif_pos h1, ← e, h3]
+    exact bne_iff_ne.mpr h2
   · exact mid_of_planned wf flags entry hc
 
 end Planned

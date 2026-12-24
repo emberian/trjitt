@@ -18,14 +18,14 @@ open Trjitt.Ir Trjitt.Sbpf Trjitt.Backend.X64BlockRun Trjitt.Backend.Reach
 /-- What the forward pass meets, in order. -/
 inductive Item
   | cut
-  | door (pc : Nat) (e start : UInt32)
+  | door (pc : Nat) (e start : UInt32) (pro : Bool := false)
   | head (blk : MachBlock) (sl : MachSlice)
   | slot (pc : Nat) (op : IrOpView)
   | done (sl : MachSlice)
 
 def Item.step (ir : PackedIrProg) (L : Live) : Item → Live × Option Mark
   | .cut => ({ L with wins := [], copies := [] }, none)
-  | .door pc e start => (L.door (L.falls ir e start), some (.door pc))
+  | .door pc e start pro => (L.door (L.falls ir e start (fun _ => pro)), some (.door pc))
   | .head blk sl => L.head ir blk sl
   | .slot pc op => L.slot pc op
   | .done sl => ({ L with slice := L.slice + 1 }, if sl.kind == .plain then none else some (.done sl.startPc.toNat))
@@ -33,13 +33,13 @@ def Item.step (ir : PackedIrProg) (L : Live) : Item → Live × Option Mark
 /-- The slot an item stands in front of. -/
 def Item.at? : Item → Option Nat
   | .cut | .done _ => none
-  | .door pc _ _ | .slot pc _ => some pc
+  | .door pc _ _ _ | .slot pc _ => some pc
   | .head _ sl => some sl.startPc.toNat
 
 /-- The slot its mark speaks of. -/
 def Item.pc? : Item → Option Nat
   | .cut => none
-  | .door pc _ _ | .slot pc _ => some pc
+  | .door pc _ _ _ | .slot pc _ => some pc
   | .head _ sl | .done sl => some sl.startPc.toNat
 
 def needOf (cs : List Cert) : Option Mark → List Cert
@@ -271,17 +271,20 @@ def sliceItems (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) : List Ite
   .head blk sl :: (slotItems ir sl.endPc.toNat (sl.endPc.toNat - sl.startPc.toNat) sl.startPc.toNat ++ [.done sl])
 
 /-- Block `i`, behind a block that ends at `e`. -/
-def blockItems (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) : List Item :=
-  if apart edges i then [.cut] else .door blk.startPc.toNat e blk.startPc :: (slicesOf blk).flatMap (sliceItems ir blk)
+def blockItems (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32)
+    (hasPro : Nat → Bool := fun _ => false) : List Item :=
+  if apart edges i then [.cut]
+  else .door blk.startPc.toNat e blk.startPc (hasPro blk.startPc.toNat) :: (slicesOf blk).flatMap (sliceItems ir blk)
 
 /-- Where the block in front of block `i` ends. -/
 def endBefore (getBlock : Nat → MachBlock) : Nat → UInt32
   | 0 => 0xffffffff
   | i + 1 => (getBlock i).endPc
 
-def itemsFrom (ir : PackedIrProg) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) : Nat → Nat → List Item
+def itemsFrom (ir : PackedIrProg) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry)
+    (hasPro : Nat → Bool := fun _ => false) : Nat → Nat → List Item
   | 0, _ => []
-  | k + 1, i => blockItems ir edges i (getBlock i) (endBefore getBlock i) ++ itemsFrom ir getBlock edges k (i + 1)
+  | k + 1, i => blockItems ir edges i (getBlock i) (endBefore getBlock i) hasPro ++ itemsFrom ir getBlock edges hasPro k (i + 1)
 
 theorem walkSlots_eq (stop : Nat) : ∀ (k pc : Nat) (L : Live) (ms : List Mark), walkSlots ir stop k pc L ms = runs ir (L, ms) (slotItems ir stop k pc)
   | 0, _, _, _ => rfl
@@ -306,27 +309,32 @@ theorem walkSlice_eq (blk : MachBlock) (r : Live × List Mark) (sl : MachSlice) 
   show _ = emit (_, if _ then _ else _) q.2
   split <;> rfl
 
-theorem walkBlock_eq (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) (r : Live × List Mark) :
-    walkBlock ir edges i blk e r = runs ir r (blockItems ir edges i blk e) := by
+theorem walkBlock_eq (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) (r : Live × List Mark)
+    (hasPro : Nat → Bool := fun _ => false) :
+    walkBlock ir edges i blk e r hasPro = runs ir r (blockItems ir edges i blk e hasPro) := by
   unfold walkBlock blockItems
   split
   · rfl
   · show _ = runs ir (r.1.door _, _) _
-    generalize (r.1.door (r.1.falls ir e blk.startPc), Mark.door blk.startPc.toNat :: r.2) = q
+    have hf : r.1.falls ir e blk.startPc hasPro = r.1.falls ir e blk.startPc (fun _ => hasPro blk.startPc.toNat) := rfl
+    rw [hf]
+    generalize (r.1.door (r.1.falls ir e blk.startPc (fun _ => hasPro blk.startPc.toNat)), Mark.door blk.startPc.toNat :: r.2) = q
     induction slicesOf blk generalizing q with
     | nil => rfl
     | cons sl l ih => rw [List.foldl_cons, ih, walkSlice_eq, List.flatMap_cons, runs_append]
 
-theorem walk_eq (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) : ∀ (k i : Nat) (r : Live × List Mark),
-    walk ir getBlock edges k i (endBefore getBlock i) r = runs ir r (itemsFrom ir getBlock edges k i)
+theorem walk_eq (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry)
+    (hasPro : Nat → Bool := fun _ => false) : ∀ (k i : Nat) (r : Live × List Mark),
+    walk ir getBlock edges hasPro k i (endBefore getBlock i) r = runs ir r (itemsFrom ir getBlock edges hasPro k i)
   | 0, _, _ => rfl
   | k + 1, i, r => by
-    show walk ir getBlock edges k (i + 1) (endBefore getBlock (i + 1)) _ = runs ir r (_ ++ _)
-    rw [walk_eq getBlock edges k, walkBlock_eq, runs_append]
+    show walk ir getBlock edges hasPro k (i + 1) (endBefore getBlock (i + 1)) _ = runs ir r (_ ++ _)
+    rw [walk_eq getBlock edges hasPro k, walkBlock_eq (hasPro := hasPro), runs_append]
 
 /-- What is needed in front of slot `k`, of what is kept in vector registers. -/
-def certs (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) (k : Nat) : List Cert :=
-  certsOf ir k (itemsFrom ir getBlock edges n 0) {} []
+def certs (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) (k : Nat)
+    (hasPro : Nat → Bool := fun _ => false) : List Cert :=
+  certsOf ir k (itemsFrom ir getBlock edges hasPro n 0) {} []
 
 theorem hint_empty (n k : Nat) : hint (Array.replicate n {}) k = {} := by
   unfold hint
@@ -337,13 +345,14 @@ theorem hint_empty (n k : Nat) : hint (Array.replicate n {}) k = {} := by
 theorem hint_out {p : Plan} {k : Nat} (h : p.size ≤ k) : hint p k = {} := by unfold hint; rw [dif_neg (by omega)]
 
 /-- **The plan is what the marks say.** -/
-theorem plan_hint (n : Nat) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) :
-    (∀ k, k < ir.numSlots → hint (plan ir n getBlock edges) k = tellAt ir k (itemsFrom ir getBlock edges n 0) {} [] {}) ∧
-      ∀ k, ir.numSlots ≤ k → hint (plan ir n getBlock edges) k = {} := by
-  obtain ⟨P', h1, h2, h3⟩ := back_runs (ir := ir) (itemsFrom ir getBlock edges n 0) {} [] [] (Array.replicate ir.numSlots {})
-  have e : plan ir n getBlock edges = P' := by
+theorem plan_hint (n : Nat) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry)
+    (hasPro : Nat → Bool := fun _ => false) :
+    (∀ k, k < ir.numSlots → hint (plan ir n getBlock edges hasPro) k = tellAt ir k (itemsFrom ir getBlock edges hasPro n 0) {} [] {}) ∧
+      ∀ k, ir.numSlots ≤ k → hint (plan ir n getBlock edges hasPro) k = {} := by
+  obtain ⟨P', h1, h2, h3⟩ := back_runs (ir := ir) (itemsFrom ir getBlock edges hasPro n 0) {} [] [] (Array.replicate ir.numSlots {})
+  have e : plan ir n getBlock edges hasPro = P' := by
     unfold plan
-    rw [show (0xffffffff : UInt32) = endBefore getBlock 0 from rfl, walk_eq, h3]; rfl
+    rw [show (0xffffffff : UInt32) = endBefore getBlock 0 from rfl, walk_eq (hasPro := hasPro), h3]; rfl
   rw [Array.size_replicate] at h1 h2
   rw [e]
   exact ⟨fun k hk => by rw [h2 k hk, hint_empty], fun k hk => hint_out (by omega)⟩
@@ -1463,16 +1472,18 @@ structure Laid (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) : Pr
   kinds : ∀ i, i < n → ∀ sl ∈ slicesOf (getBlock i), KindFits sl.kind
   apart : ∀ i j, i < n → j < n → i ≠ j → (getBlock i).endPc.toNat ≤ (getBlock j).startPc.toNat ∨ (getBlock j).endPc.toNat ≤ (getBlock i).startPc.toNat
 
-theorem itemsFrom_add (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) : ∀ (a b i : Nat),
-    itemsFrom ir getBlock edges (a + b) i = itemsFrom ir getBlock edges a i ++ itemsFrom ir getBlock edges b (i + a)
+theorem itemsFrom_add (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry)
+    (hasPro : Nat → Bool := fun _ => false) : ∀ (a b i : Nat),
+    itemsFrom ir getBlock edges hasPro (a + b) i = itemsFrom ir getBlock edges hasPro a i ++ itemsFrom ir getBlock edges hasPro b (i + a)
   | 0, b, i => by rw [Nat.zero_add]; rfl
   | a + 1, b, i => by
     rw [show a + 1 + b = (a + b) + 1 by omega]
-    show _ ++ itemsFrom ir getBlock edges (a + b) (i + 1) = (_ ++ itemsFrom ir getBlock edges a (i + 1)) ++ _
-    rw [itemsFrom_add getBlock edges a b (i + 1), List.append_assoc, show i + 1 + a = i + (a + 1) by omega]
+    show _ ++ itemsFrom ir getBlock edges hasPro (a + b) (i + 1) = (_ ++ itemsFrom ir getBlock edges hasPro a (i + 1)) ++ _
+    rw [itemsFrom_add getBlock edges hasPro a b (i + 1), List.append_assoc, show i + 1 + a = i + (a + 1) by omega]
 
-theorem mem_itemsFrom {getBlock : Nat → MachBlock} {edges : Array WindowEdges.Entry} {it : Item} : ∀ {k i : Nat}, it ∈ itemsFrom ir getBlock edges k i →
-    ∃ j, i ≤ j ∧ j < i + k ∧ it ∈ blockItems ir edges j (getBlock j) (endBefore getBlock j)
+theorem mem_itemsFrom {getBlock : Nat → MachBlock} {edges : Array WindowEdges.Entry}
+    {hasPro : Nat → Bool} {it : Item} : ∀ {k i : Nat}, it ∈ itemsFrom ir getBlock edges hasPro k i →
+    ∃ j, i ≤ j ∧ j < i + k ∧ it ∈ blockItems ir edges j (getBlock j) (endBefore getBlock j) hasPro
   | 0, _, h => by cases h
   | k + 1, i, h => by
     rcases List.mem_append.mp h with h | h
@@ -1481,7 +1492,8 @@ theorem mem_itemsFrom {getBlock : Nat → MachBlock} {edges : Array WindowEdges.
       exact ⟨j, by omega, by omega, h3⟩
 
 /-- **What the plan says of the program**, for block `i`. `H` is the plan and `K` the certificates. -/
-structure BlockView (ir : PackedIrProg) (P : Int16 → Prop) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (H : Nat → Hint) (K : Nat → List Cert) : Prop where
+structure BlockView (ir : PackedIrProg) (P : Int16 → Prop) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (H : Nat → Hint) (K : Nat → List Cert)
+    (hasPro : Nat → Bool := fun _ => false) : Prop where
   /-- One with an entry of its own takes no part. -/
   out    : apart edges i = true → (∀ q, blk.startPc.toNat ≤ q → q < blk.endPc.toNat → H q = {} ∧ K q = []) ∧ K blk.endPc.toNat = []
   slices : apart edges i = false → ∀ sl ∈ slicesOf blk, SliceView ir P blk sl H K
@@ -1492,8 +1504,10 @@ structure BlockView (ir : PackedIrProg) (P : Int16 → Prop) (edges : Array Wind
   back   : returnsTo ir blk.startPc.toNat = true → K blk.startPc.toNat = []
   /-- Nothing comes in front of the first block. -/
   front  : i = 0 → (H blk.startPc.toNat).incoming = 0
+  /-- Nothing falls into a block with a prologue in front of it. -/
+  pro0   : hasPro blk.startPc.toNat = true → (H blk.startPc.toNat).incoming = 0
 
-theorem tellAt_incoming {k : Nat} {h : Hint} : ∀ {its : List Item}, (∀ it ∈ its, ∀ e f, it ≠ .door k e f) → ∀ (L : Live) (D : List Cert), (tellAt ir k its L D h).incoming = h.incoming
+theorem tellAt_incoming {k : Nat} {h : Hint} : ∀ {its : List Item}, (∀ it ∈ its, ∀ e f p, it ≠ .door k e f p) → ∀ (L : Live) (D : List Cert), (tellAt ir k its L D h).incoming = h.incoming
   | [], _, _, _ => rfl
   | it :: r, hn, L, D => by
     show (tellOf _ k (tellAt ir k r _ D h) _).incoming = _
@@ -1508,7 +1522,7 @@ theorem tellAt_incoming {k : Nat} {h : Hint} : ∀ {its : List Item}, (∀ it �
         rw [hc.1] at hp
         cases it with
         | cut => cases hp
-        | door pc e f => exact absurd (by rw [Option.some.inj hp]) (hn _ List.mem_cons_self e f)
+        | door pc e f p => exact absurd (by rw [Option.some.inj hp]) (hn _ List.mem_cons_self e f p)
         | done sl =>
           simp only [Item.step] at hm
           split at hm <;> cases hm; rfl
@@ -1528,11 +1542,12 @@ theorem tellAt_incoming {k : Nat} {h : Hint} : ∀ {its : List Item}, (∀ it �
       · rfl
 
 /-- **The vector plan of a program**, whatever the order of its blocks. -/
-theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array WindowEdges.Entry} (Y : Laid ir n getBlock)
+theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array WindowEdges.Entry}
+    {hasPro : Nat → Bool} (Y : Laid ir n getBlock)
     (hP : ∀ q src off, q < ir.numSlots → ir.getSlot q = .fastFrameStoreReg .b8 src off → P off) {i : Nat} (hi : i < n) :
-    BlockView ir P edges i (getBlock i) (hint (plan ir n getBlock edges)) (certs ir n getBlock edges) := by
+    BlockView ir P edges i (getBlock i) (hint (plan ir n getBlock edges hasPro)) (certs ir n getBlock edges · hasPro) hasPro := by
   -- the items of a block speak of its slots
-  have here : ∀ {j}, j < n → ∀ {it}, it ∈ blockItems ir edges j (getBlock j) (endBefore getBlock j) → ∀ {q}, (it.pc? = some q ∨ it.at? = some q) →
+  have here : ∀ {j}, j < n → ∀ {it}, it ∈ blockItems ir edges j (getBlock j) (endBefore getBlock j) hasPro → ∀ {q}, (it.pc? = some q ∨ it.at? = some q) →
       (getBlock j).startPc.toNat ≤ q ∧ q < (getBlock j).endPc.toNat := fun {j} hj {it} hit {q} hq => by
     unfold blockItems at hit
     split at hit
@@ -1542,7 +1557,7 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
         have : (getBlock j).startPc.toNat = q := hq.elim Option.some.inj Option.some.inj
         omega
       · exact row_items (Y.row j hj) hit hq
-  have good : ∀ {k j}, j + k ≤ n → ∀ it ∈ itemsFrom ir getBlock edges k j, it.Good P := fun {k j} hk it hit => by
+  have good : ∀ {k j}, j + k ≤ n → ∀ it ∈ itemsFrom ir getBlock edges hasPro k j, it.Good P := fun {k j} hk it hit => by
     obtain ⟨m, h1, h2, h3⟩ := mem_itemsFrom hit
     have hm : m < n := by omega
     have hle := Y.le m hm
@@ -1559,46 +1574,46 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
             exact fun src off e => hP q src off (by have := row_items (Y.row m hm) h3 (.inl rfl); omega) e
           · rw [List.mem_singleton.mp h6]; trivial
   -- the program around block `j`
-  let Lj := fun j => after ir (itemsFrom ir getBlock edges j 0) {}
-  let Dj := fun j => need ir (itemsFrom ir getBlock edges (n - j) j) (Lj j) []
+  let Lj := fun j => after ir (itemsFrom ir getBlock edges hasPro j 0) {}
+  let Dj := fun j => need ir (itemsFrom ir getBlock edges hasPro (n - j) j) (Lj j) []
   have okL : ∀ j, j ≤ n → Ok P (Lj j) := fun j hj => (need_sub (good (by omega)) ok_init).1
   have subD : ∀ j, j ≤ n → ∀ c ∈ Dj j, c ∈ (Lj j).avail := fun j hj => (need_sub (good (by omega)) (okL j hj)).2 [] fun _ h => by cases h
-  have cut : ∀ j, j < n → itemsFrom ir getBlock edges n 0 = itemsFrom ir getBlock edges j 0 ++ (blockItems ir edges j (getBlock j) (endBefore getBlock j) ++ itemsFrom ir getBlock edges (n - (j + 1)) (j + 1)) := fun j hj => by
-    have := itemsFrom_add (ir := ir) getBlock edges j ((n - (j + 1)) + 1) 0
+  have cut : ∀ j, j < n → itemsFrom ir getBlock edges hasPro n 0 = itemsFrom ir getBlock edges hasPro j 0 ++ (blockItems ir edges j (getBlock j) (endBefore getBlock j) hasPro ++ itemsFrom ir getBlock edges hasPro (n - (j + 1)) (j + 1)) := fun j hj => by
+    have := itemsFrom_add (ir := ir) getBlock edges hasPro j ((n - (j + 1)) + 1) 0
     rw [show j + (n - (j + 1) + 1) = n by omega, Nat.zero_add] at this
     exact this
-  have nextL : ∀ j, j < n → after ir (blockItems ir edges j (getBlock j) (endBefore getBlock j)) (Lj j) = Lj (j + 1) := fun j hj => by
-    show _ = after ir (itemsFrom ir getBlock edges (j + 1) 0) {}
-    rw [itemsFrom_add getBlock edges j 1 0, after_append, Nat.zero_add]
-    show _ = after ir (blockItems ir edges j (getBlock j) (endBefore getBlock j) ++ []) _
+  have nextL : ∀ j, j < n → after ir (blockItems ir edges j (getBlock j) (endBefore getBlock j) hasPro) (Lj j) = Lj (j + 1) := fun j hj => by
+    show _ = after ir (itemsFrom ir getBlock edges hasPro (j + 1) 0) {}
+    rw [itemsFrom_add getBlock edges hasPro j 1 0, after_append, Nat.zero_add]
+    show _ = after ir (blockItems ir edges j (getBlock j) (endBefore getBlock j) hasPro ++ []) _
     rw [List.append_nil]
-  have stepD : ∀ j, j < n → Dj j = need ir (blockItems ir edges j (getBlock j) (endBefore getBlock j)) (Lj j) (Dj (j + 1)) := fun j hj => by
-    show need ir (itemsFrom ir getBlock edges (n - j) j) (Lj j) [] = _
+  have stepD : ∀ j, j < n → Dj j = need ir (blockItems ir edges j (getBlock j) (endBefore getBlock j) hasPro) (Lj j) (Dj (j + 1)) := fun j hj => by
+    show need ir (itemsFrom ir getBlock edges hasPro (n - j) j) (Lj j) [] = _
     rw [show n - j = (n - (j + 1)) + 1 by omega]
-    show need ir (_ ++ itemsFrom ir getBlock edges (n - (j + 1)) (j + 1)) (Lj j) [] = _
+    show need ir (_ ++ itemsFrom ir getBlock edges hasPro (n - (j + 1)) (j + 1)) (Lj j) [] = _
     rw [need_append, nextL j hj]
   have other : ∀ {a b q : Nat}, a < n → b < n → a ≠ b → (getBlock a).startPc.toNat ≤ q → q < (getBlock a).endPc.toNat → (getBlock b).startPc.toNat ≤ q → ¬ q < (getBlock b).endPc.toNat :=
     fun ha hb hne h1 h2 h3 h4 => by have := Y.apart _ _ ha hb hne; omega
-  have before : ∀ {j q}, j < n → (getBlock j).startPc.toNat ≤ q → q < (getBlock j).endPc.toNat → ∀ it ∈ itemsFrom ir getBlock edges j 0, ¬ (it.pc? = some q ∨ it.at? = some q) := fun {j q} hj h1 h2 it hit h => by
+  have before : ∀ {j q}, j < n → (getBlock j).startPc.toNat ≤ q → q < (getBlock j).endPc.toNat → ∀ it ∈ itemsFrom ir getBlock edges hasPro j 0, ¬ (it.pc? = some q ∨ it.at? = some q) := fun {j q} hj h1 h2 it hit h => by
     obtain ⟨m, -, h3, h4⟩ := mem_itemsFrom hit
     have := here (by omega) h4 h
     exact other hj (by omega) (by omega) h1 h2 this.1 this.2
-  have behind : ∀ {j q}, j < n → (getBlock j).startPc.toNat ≤ q → q < (getBlock j).endPc.toNat → ∀ it ∈ itemsFrom ir getBlock edges (n - (j + 1)) (j + 1), ¬ (it.pc? = some q ∨ it.at? = some q) := fun {j q} hj h1 h2 it hit h => by
+  have behind : ∀ {j q}, j < n → (getBlock j).startPc.toNat ≤ q → q < (getBlock j).endPc.toNat → ∀ it ∈ itemsFrom ir getBlock edges hasPro (n - (j + 1)) (j + 1), ¬ (it.pc? = some q ∨ it.at? = some q) := fun {j q} hj h1 h2 it hit h => by
     obtain ⟨m, h5, h3, h4⟩ := mem_itemsFrom hit
     have := here (by omega) h4 h
     exact other hj (by omega) (by omega) h1 h2 this.1 this.2
   -- the plan and the certificates at the slots of a block
   have atH : ∀ {j q}, j < n → (getBlock j).startPc.toNat ≤ q → q < (getBlock j).endPc.toNat →
-      hint (plan ir n getBlock edges) q = tellAt ir q (blockItems ir edges j (getBlock j) (endBefore getBlock j)) (Lj j) (Dj (j + 1)) {} := fun {j q} hj h1 h2 => by
-    rw [(plan_hint n getBlock edges).1 q (by have := Y.le j hj; omega), cut j hj, tellAt_append, tellAt_none fun it hi h => before hj h1 h2 it hi (.inl h), tellAt_append,
-      tellAt_none (its := itemsFrom ir getBlock edges (n - (j + 1)) (j + 1)) fun it hi h => behind hj h1 h2 it hi (.inl h), nextL j hj]
+      hint (plan ir n getBlock edges hasPro) q = tellAt ir q (blockItems ir edges j (getBlock j) (endBefore getBlock j) hasPro) (Lj j) (Dj (j + 1)) {} := fun {j q} hj h1 h2 => by
+    rw [(plan_hint n getBlock edges hasPro).1 q (by have := Y.le j hj; omega), cut j hj, tellAt_append, tellAt_none fun it hi h => before hj h1 h2 it hi (.inl h), tellAt_append,
+      tellAt_none (its := itemsFrom ir getBlock edges hasPro (n - (j + 1)) (j + 1)) fun it hi h => behind hj h1 h2 it hi (.inl h), nextL j hj]
   have atK : ∀ {j q}, j < n → (getBlock j).startPc.toNat ≤ q → q < (getBlock j).endPc.toNat →
-      certs ir n getBlock edges q = certsOf ir q (blockItems ir edges j (getBlock j) (endBefore getBlock j)) (Lj j) (Dj (j + 1)) := fun {j q} hj h1 h2 => by
+      certs ir n getBlock edges q hasPro = certsOf ir q (blockItems ir edges j (getBlock j) (endBefore getBlock j) hasPro) (Lj j) (Dj (j + 1)) := fun {j q} hj h1 h2 => by
     unfold certs
     rw [cut j hj, certsOf_right _ fun it hi h => before hj h1 h2 it hi (.inr h), certsOf_left _ fun it hi h => behind hj h1 h2 it hi (.inr h), nextL j hj]
   -- a block nothing falls into asks for nothing
-  have noFall : ∀ j, j < n → ¬ apart edges j = true → (Lj j).falls ir (endBefore getBlock j) (getBlock j).startPc = false → Dj j = [] := fun j hj ha hf => by
-    have hb : blockItems ir edges j (getBlock j) (endBefore getBlock j) = .door (getBlock j).startPc.toNat (endBefore getBlock j) (getBlock j).startPc :: (slicesOf (getBlock j)).flatMap (sliceItems ir (getBlock j)) := by
+  have noFall : ∀ j, j < n → ¬ apart edges j = true → (Lj j).falls ir (endBefore getBlock j) (getBlock j).startPc hasPro = false → Dj j = [] := fun j hj ha hf => by
+    have hb : blockItems ir edges j (getBlock j) (endBefore getBlock j) hasPro = .door (getBlock j).startPc.toNat (endBefore getBlock j) (getBlock j).startPc (hasPro (getBlock j).startPc.toNat) :: (slicesOf (getBlock j)).flatMap (sliceItems ir (getBlock j)) := by
       unfold blockItems; rw [ite_eq_right ha]
     refine List.eq_nil_iff_forall_not_mem.mpr fun c hc' => ?_
     rw [stepD j hj, hb] at hc'
@@ -1606,16 +1621,17 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
     rw [show n - j = (n - (j + 1)) + 1 by omega] at G
     have G1 : ∀ it ∈ (slicesOf (getBlock j)).flatMap (sliceItems ir (getBlock j)), it.Good P := fun it hit => G it (List.mem_append_left _ (by
       unfold blockItems; rw [ite_eq_right ha]; exact List.mem_cons_of_mem _ hit))
-    obtain ⟨o1, -⟩ := item_sub (ir := ir) (okL j (by omega)) (it := .door (getBlock j).startPc.toNat (endBefore getBlock j) (getBlock j).startPc) trivial
+    obtain ⟨o1, -⟩ := item_sub (ir := ir) (okL j (by omega)) (it := .door (getBlock j).startPc.toNat (endBefore getBlock j) (getBlock j).startPc (hasPro (getBlock j).startPc.toNat)) trivial
     have s := (need_sub (ir := ir) G1 o1).2 (Dj (j + 1)) (by
       have := subD (j + 1) (by omega)
       rw [← nextL j hj, hb] at this; exact this) c hc'
     rcases mem_avail.mp s with ⟨w, hw, -⟩ | ⟨f, hx, -⟩
-    · change w ∈ (if (Lj j).falls ir (endBefore getBlock j) (getBlock j).startPc then _ else _) at hw
-      rw [hf] at hw; cases hw
+    · change w ∈ (if (Lj j).falls ir (endBefore getBlock j) (getBlock j).startPc (fun _ => hasPro (getBlock j).startPc.toNat) then _ else _) at hw
+      have hf' : (Lj j).falls ir (endBefore getBlock j) (getBlock j).startPc (fun _ => hasPro (getBlock j).startPc.toNat) = false := hf
+      rw [hf'] at hw; cases hw
     · cases hx
   -- behind a block, what is needed there
-  have atEnd : ∀ c ∈ certs ir n getBlock edges (getBlock i).endPc.toNat, c ∈ Dj (i + 1) := fun c hc => by
+  have atEnd : ∀ c ∈ certs ir n getBlock edges (getBlock i).endPc.toNat hasPro, c ∈ Dj (i + 1) := fun c hc => by
     have hlti := Y.lt i hi
     by_cases hj : ∃ j, j < n ∧ (getBlock j).startPc.toNat = (getBlock i).endPc.toNat
     · obtain ⟨j, hj, e⟩ := hj
@@ -1625,12 +1641,12 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
       · unfold blockItems at hc
         rw [ite_eq_left ha] at hc
         rw [certsOf_none (by intro it hi h; rw [List.mem_singleton.mp hi] at h; cases h)] at hc; cases hc
-      · have hb : blockItems ir edges j (getBlock j) (endBefore getBlock j) = .door (getBlock j).startPc.toNat (endBefore getBlock j) (getBlock j).startPc :: (slicesOf (getBlock j)).flatMap (sliceItems ir (getBlock j)) := by
+      · have hb : blockItems ir edges j (getBlock j) (endBefore getBlock j) hasPro = .door (getBlock j).startPc.toNat (endBefore getBlock j) (getBlock j).startPc (hasPro (getBlock j).startPc.toNat) :: (slicesOf (getBlock j)).flatMap (sliceItems ir (getBlock j)) := by
           unfold blockItems; rw [ite_eq_right ha]
         have hc' : c ∈ Dj j := by
           rw [stepD j hj]
           rw [hb, certsOf_here rfl] at hc; rw [hb]; exact hc
-        cases hf : (Lj j).falls ir (endBefore getBlock j) (getBlock j).startPc with
+        cases hf : (Lj j).falls ir (endBefore getBlock j) (getBlock j).startPc hasPro with
         | true =>
           have hf : (endBefore getBlock j == (getBlock j).startPc) = true := by
             unfold Live.falls at hf; simp only [Bool.and_eq_true] at hf; exact hf.2.1
@@ -1659,28 +1675,29 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
       cases hc
   have hlti := Y.lt i hi
   by_cases ha : apart edges i = true
-  · have hb : blockItems ir edges i (getBlock i) (endBefore getBlock i) = [.cut] := by unfold blockItems; rw [ite_eq_left ha]
-    have h0 : ∀ q, (getBlock i).startPc.toNat ≤ q → q < (getBlock i).endPc.toNat → hint (plan ir n getBlock edges) q = {} ∧ certs ir n getBlock edges q = [] := fun q h1 h2 => by
+  · have hb : blockItems ir edges i (getBlock i) (endBefore getBlock i) hasPro = [.cut] := by unfold blockItems; rw [ite_eq_left ha]
+    have h0 : ∀ q, (getBlock i).startPc.toNat ≤ q → q < (getBlock i).endPc.toNat → hint (plan ir n getBlock edges hasPro) q = {} ∧ certs ir n getBlock edges q hasPro = [] := fun q h1 h2 => by
       rw [atH hi h1 h2, atK hi h1 h2, hb]; exact ⟨rfl, rfl⟩
-    refine ⟨fun _ => ⟨h0, ?_⟩, fun h => (by rw [ha] at h; cases h), ⟨[], fun c hc => ?_, ?_, fun _ h => by cases h⟩, fun _ => (h0 _ (Nat.le_refl _) hlti).2, fun _ => ?_⟩
+    refine ⟨fun _ => ⟨h0, ?_⟩, fun h => (by rw [ha] at h; cases h), ⟨[], fun c hc => ?_, ?_, fun _ h => by cases h⟩, fun _ => (h0 _ (Nat.le_refl _) hlti).2, fun _ => ?_, fun _ => ?_⟩
     · refine List.eq_nil_iff_forall_not_mem.mpr fun c hc => ?_
       have := subD (i + 1) (by omega) c (atEnd c hc)
       rw [← nextL i hi, hb] at this; cases this
     · rw [(h0 _ (Nat.le_refl _) hlti).2] at hc; exact hc
     · rw [(h0 _ (Nat.le_refl _) hlti).1]; rfl
     · rw [(h0 _ (Nat.le_refl _) hlti).1]
-  · have hb : blockItems ir edges i (getBlock i) (endBefore getBlock i) = .door (getBlock i).startPc.toNat (endBefore getBlock i) (getBlock i).startPc :: (slicesOf (getBlock i)).flatMap (sliceItems ir (getBlock i)) := by
+    · rw [(h0 _ (Nat.le_refl _) hlti).1]
+  · have hb : blockItems ir edges i (getBlock i) (endBefore getBlock i) hasPro = .door (getBlock i).startPc.toNat (endBefore getBlock i) (getBlock i).startPc (hasPro (getBlock i).startPc.toNat) :: (slicesOf (getBlock i)).flatMap (sliceItems ir (getBlock i)) := by
       unfold blockItems; rw [ite_eq_right ha]
-    obtain ⟨o1, -⟩ := item_sub (ir := ir) (okL i (by omega)) (it := .door (getBlock i).startPc.toNat (endBefore getBlock i) (getBlock i).startPc) trivial
+    obtain ⟨o1, -⟩ := item_sub (ir := ir) (okL i (by omega)) (it := .door (getBlock i).startPc.toNat (endBefore getBlock i) (getBlock i).startPc (hasPro (getBlock i).startPc.toNat)) trivial
     have R := Y.row i hi
-    have noDoor : ∀ it ∈ (slicesOf (getBlock i)).flatMap (sliceItems ir (getBlock i)), ∀ x f, it ≠ .door (getBlock i).startPc.toNat x f := fun it hit x f e => by
+    have noDoor : ∀ it ∈ (slicesOf (getBlock i)).flatMap (sliceItems ir (getBlock i)), ∀ x f p, it ≠ .door (getBlock i).startPc.toNat x f p := fun it hit x f p e => by
       obtain ⟨sl, -, h5⟩ := List.mem_flatMap.mp hit
       rcases List.mem_cons.mp h5 with h6 | h6
       · rw [e] at h6; cases h6
       · rcases List.mem_append.mp h6 with h6 | h6
         · obtain ⟨q, h7, -, -⟩ := mem_slots h6; rw [e] at h7; cases h7
         · rw [e] at h6; cases List.mem_singleton.mp h6
-    obtain ⟨s1, s2, s3⟩ := slices_view (H := hint (plan ir n getBlock edges)) (K := certs ir n getBlock edges) (P := P) (blk := getBlock i) R (fun q s o hq => hP q s o (by have := Y.le i hi; omega)) (Y.kinds i hi) o1
+    obtain ⟨s1, s2, s3⟩ := slices_view (H := hint (plan ir n getBlock edges hasPro)) (K := fun q => certs ir n getBlock edges q hasPro) (P := P) (blk := getBlock i) R (fun q s o hq => hP q s o (by have := Y.le i hi; omega)) (Y.kinds i hi) o1
       (D := Dj (i + 1)) (by
         have := subD (i + 1) (by omega)
         rw [← nextL i hi, hb] at this; exact this)
@@ -1691,32 +1708,34 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
           show Same (if _ then _ else _) _
           split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
         · by_cases e : (getBlock i).startPc.toNat = q
-          · rw [certsOf_here (it := .door (getBlock i).startPc.toNat _ _) (congrArg some e)]
+          · rw [certsOf_here (it := .door (getBlock i).startPc.toNat _ _ _) (congrArg some e)]
             show need ir _ _ _ = _
             obtain ⟨sl, l', el, e1⟩ := R.first hlti
             rw [el, List.flatMap_cons]
             exact (certsOf_here (it := .head (getBlock i) sl) (congrArg some (e1.trans e)) _ _ _).symm
-          · exact certsOf_skip (it := .door (getBlock i).startPc.toNat _ _) (fun h => e (Option.some.inj h)) _ _ _) atEnd
-    have hinc : (hint (plan ir n getBlock edges) (getBlock i).startPc.toNat).incoming =
-        maskOf (need ir ((slicesOf (getBlock i)).flatMap (sliceItems ir (getBlock i))) ((Lj i).door ((Lj i).falls ir (endBefore getBlock i) (getBlock i).startPc)) (Dj (i + 1))) := by
+          · exact certsOf_skip (it := .door (getBlock i).startPc.toNat _ _ _) (fun h => e (Option.some.inj h)) _ _ _) atEnd
+    have hinc : (hint (plan ir n getBlock edges hasPro) (getBlock i).startPc.toNat).incoming =
+        maskOf (need ir ((slicesOf (getBlock i)).flatMap (sliceItems ir (getBlock i))) ((Lj i).door ((Lj i).falls ir (endBefore getBlock i) (getBlock i).startPc hasPro)) (Dj (i + 1))) := by
       rw [atH hi (Nat.le_refl _) hlti, hb]
       show (if _ then _ else _ : Hint).incoming = _
       split
       · rfl
       · rename_i h
         rw [tellAt_incoming noDoor]
-        have : need ir ((slicesOf (getBlock i)).flatMap (sliceItems ir (getBlock i))) ((Lj i).door ((Lj i).falls ir (endBefore getBlock i) (getBlock i).startPc)) (Dj (i + 1)) = [] := by
-          generalize hd : need ir _ ((Lj i).door _) _ = D
+        have hfEq : (Lj i).falls ir (endBefore getBlock i) (getBlock i).startPc (fun _ => hasPro (getBlock i).startPc.toNat) =
+            (Lj i).falls ir (endBefore getBlock i) (getBlock i).startPc hasPro := rfl
+        have : need ir ((slicesOf (getBlock i)).flatMap (sliceItems ir (getBlock i))) ((Lj i).door ((Lj i).falls ir (endBefore getBlock i) (getBlock i).startPc hasPro)) (Dj (i + 1)) = [] := by
+          generalize hd : need ir _ ((Lj i).door ((Lj i).falls ir (endBefore getBlock i) (getBlock i).startPc hasPro)) _ = D
           cases D with
           | nil => rfl
-          | cons c l => exact absurd ⟨rfl, by show ((need ir _ ((Lj i).door _) _).isEmpty && _) = false; rw [hd]; rfl⟩ h
+          | cons c l => exact absurd ⟨rfl, by show ((need ir _ ((Lj i).door _) _).isEmpty && _) = false; rw [hfEq, hd]; rfl⟩ h
         rw [this]; rfl
-    refine ⟨fun h => absurd h ha, fun _ => s3, ⟨_, s2, hinc, fun c hc => ?_⟩, fun hr => ?_, fun h0 => ?_⟩
+    refine ⟨fun h => absurd h ha, fun _ => s3, ⟨_, s2, hinc, fun c hc => ?_⟩, fun hr => ?_, fun h0 => ?_, fun hp => ?_⟩
     · rcases mem_avail.mp (s1 c hc) with ⟨w, hw, rfl⟩ | ⟨f, hf, -⟩
       · exact ⟨_, _, _, _, _, rfl, o1.wins w hw⟩
       · cases hf
-    · have hf : (Lj i).falls ir (endBefore getBlock i) (getBlock i).startPc = false := by
-        unfold Live.falls; rw [hr, Bool.not_true, Bool.and_false, Bool.and_false]
+    · have hf : (Lj i).falls ir (endBefore getBlock i) (getBlock i).startPc hasPro = false := by
+        unfold Live.falls; rw [hr, Bool.not_true, Bool.false_and, Bool.and_false, Bool.and_false]
       refine List.eq_nil_iff_forall_not_mem.mpr fun c hc => ?_
       have := s2 c hc
       have e := noFall i hi ha hf
@@ -1727,6 +1746,12 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
       rw [hinc]
       have e := noFall 0 hi ha rfl
       rw [stepD 0 hi, hb] at e
+      exact (congrArg maskOf e : _)
+    · rw [hinc]
+      have hf : (Lj i).falls ir (endBefore getBlock i) (getBlock i).startPc hasPro = false := by
+        unfold Live.falls; rw [hp, Bool.not_true, Bool.and_false, Bool.and_false, Bool.and_false]
+      have e := noFall i hi ha hf
+      rw [stepD i hi, hb] at e
       exact (congrArg maskOf e : _)
 
 #trjitt_verify_axioms plan_hint
@@ -1739,7 +1764,9 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
 #trjitt_verify_axioms plan_view
 
 /-- Behind the last slot nothing is needed. -/
-theorem certs_out {n : Nat} {getBlock : Nat → MachBlock} {edges : Array WindowEdges.Entry} (Y : Laid ir n getBlock) {k : Nat} (hk : ir.numSlots ≤ k) : certs ir n getBlock edges k = [] := by
+theorem certs_out {n : Nat} {getBlock : Nat → MachBlock} {edges : Array WindowEdges.Entry}
+    {hasPro : Nat → Bool} (Y : Laid ir n getBlock) {k : Nat} (hk : ir.numSlots ≤ k) :
+    certs ir n getBlock edges k hasPro = [] := by
   unfold certs
   refine certsOf_none (fun it hit h => ?_) _ _
   obtain ⟨m, -, h1, h2⟩ := mem_itemsFrom hit

@@ -195,7 +195,7 @@ theorem route_id (h : DriverFits ir plan) (hi : i < (drvInp plan).headers.size) 
 /-- **A label bound in the block lands where it was bound**: `x` is the state it is bound in, `s'` a later state in which nothing
     is waiting for it, and what follows `x` rebinds only the labels in `L` and, behind `s'`, those in `M`. -/
 theorem label_lands' (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hi : i < (drvInp plan).headers.size)
-    {x s' : EmitState} {id : UInt32} {L M : List Nat} (hB : fixedIds ir (drvInp plan) ≤ id.toNat)
+    {x s' : EmitState} {id : UInt32} {L M : List Nat} (hB : proBound ir (drvInp plan) ≤ id.toNat)
     (hn : ∀ r, (hot ir (drvInp plan) (i + 1)).2 = some r → r.toNat ≠ id.toNat)
     (hid : id.toNat < x.targetOffs.size) (hsk : x.targets.skip = 0) (hw : CodeBufFixupsWf x.cb) (hL : id.toNat ∉ L) (hM : id.toNat ∉ M)
     (hl : Leaves L (x.markTargetHere id) s') (hg : Grew x.cb s'.cb) (hp : ¬ Pending s' id.toNat)
@@ -203,6 +203,7 @@ theorem label_lands' (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (
     (Aw : Walk (fixedIds ir (drvInp plan)) s' (hot ir (drvInp plan) (i + 1)).1) :
     id.toNat < (compileX64CodeBuf ir plan).2.size ∧ finalAt ir plan id.toNat = offAt ir plan x ∧
       finalAt ir plan id.toNat < (compileX64 ir plan).code.size := by
+  have hBf : fixedIds ir (drvInp plan) ≤ id.toNat := by unfold proBound at hB; omega
   have hSh : Small (sHot ir (drvInp plan)) := small_hot h (Nat.le_refl _)
   have hS1 : Small (hot ir (drvInp plan) (i + 1)).1 := small_hot h hi
   have l1 : Leaves (L ++ M) _ _ := (hl.mono fun _ h => List.mem_append_left _ h).trans (Al.mono fun _ h => List.mem_append_right _ h)
@@ -214,16 +215,16 @@ theorem label_lands' (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (
   have hsk1 : (hot ir (drvInp plan) (i + 1)).1.targets.skip = 0 := (good_hot h hi).skip
   have t1 := At.trans (steps_hot .refl (fun h h' => h.trans h') ir (drvInp plan) (tidy_next ir (drvInp plan)) hi)
   have hsk' : s'.targets.skip = 0 := by rw [hl.targets, markTargetHere_targets]; exact hsk
-  have k2 := leaves_hot hs hi hSh.1 hsk1 id.toNat (by unfold fixedIds at hB; omega) z1 hn
+  have k2 := leaves_hot hs hi hSh.1 hsk1 id.toNat hB z1 hn
   have z2 : id.toNat < s'.targetOffs.size := by have := hl.size; rw [mark_size] at this; omega
   have hpH : ¬ Pending (sHot ir (drvInp plan)) id.toNat := fun hq => by
     rcases t1.pend hSh.1 hsk' _ hq with hq | hq
     · exact hp hq
     · omega
   have z3 : id.toNat < (sHot ir (drvInp plan)).targetOffs.size := Nat.lt_of_lt_of_le z2 t1.size
-  obtain ⟨f1, f2⟩ := free_keep h hB z3 hpH
+  obtain ⟨f1, f2⟩ := free_keep h hBf z3 hpH
   have L1 := label_front h hw (hg.trans Aw.cb) (hot_to_fault ir plan (i := i + 1) hi).1 f1
-    (by unfold fixedIds at hB; omega) (dyn_not_tail hB) (by rw [f2, k2, k1])
+    (by unfold fixedIds at hBf; omega) (dyn_not_tail hBf) (by rw [f2, k2, k1])
   exact ⟨L1.lt, by unfold finalAt offAt; rw [L1.offset], L1.inside⟩
 
 /-- The same for a label the block allocated itself. -/
@@ -235,7 +236,7 @@ theorem label_lands (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (h
       finalAt ir plan id.toNat < (compileX64 ir plan).code.size := by
   have w : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1 (est ir (drvInp plan) i) := walk_blockIn ir _ _ i _
   have hz := w.size
-  refine label_lands' h hs hi (Nat.le_trans (hot_ok ir (drvInp plan) i).base (Nat.le_trans hz hB)) (fun r e => ?_) hid hsk hw hL
+  refine label_lands' h hs hi (Nat.le_trans (hot_ok ir (drvInp plan) i).proBase (Nat.le_trans hz hB)) (fun r e => ?_) hid hsk hw hL
     (fun hm => ?_) hl hg hp A.leaves A.tidy A.walk
   · obtain ⟨e1, e2⟩ := route_id h hi e
     rw [e2, alloc_size] at hB; omega

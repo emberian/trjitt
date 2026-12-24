@@ -29,7 +29,6 @@ open Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.X64Encoder
 open Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.X64IsaLemmas
-open Trjitt.Backend.X64Emit (savedRegs saveGap)
 open Trjitt.Backend.X64Adequacy (load64 load64_congr)
 open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (wrote charged)
@@ -75,43 +74,28 @@ theorem boundary_charged {s t : ZellicX86.State} {st : PackedIrState} {n next : 
 
 /-! ## Host state outside the boundary -/
 
-/-- How the frame of an internal call was pushed. A direct call goes through its callee's shared
-    thunk, which leaves two return addresses. `callReg` calls out of the slot itself. `mid` is
-    the call sequence of the cold stepper, which keeps the guest return pc in the caller's
-    header at `[rsp+16]`. -/
+/-- Who pushed the frame of an internal call: the callee's prologue, the slot of a `callReg`, or the shared
+    stepper, which keeps the guest return pc in the caller's header at `[rsp+16]`. The frame is the same. -/
 inductive CallKind where
-  /-- It saved the registers `saves` and returns to guest slot `back`. -/
-  | direct (saves : UInt8) (back : Nat)
+  | direct
   | indirect
   | mid
   deriving DecidableEq, Repr
 
-/-- Bytes of host stack between the caller's `rsp` and the callee's. -/
+/-- Bytes of host stack between the caller's `rsp` and the callee's. Uniform 112 B for all call kinds. -/
 def CallKind.bytes : CallKind → Nat
-  | .direct .. => 112
-  | .indirect => 96
-  | .mid => 96
+  | _ => 112
 
-/-- The registers the call pushed, in that order. -/
+/-- The registers the call pushed, in that order. Uniform `[r11..rbp]` so `EXIT` unwinds directly. -/
 def CallKind.saves : CallKind → List X64Reg
-  | .direct m _ => savedRegs m
   | _ => [r11, r12, r13, r14, rbp]
 
-/-- Offset from the callee's `rsp` of the word above them. -/
+/-- Offset from the callee's `rsp` of the word above the saved registers (`[rsp+104]` = return IP). -/
 def CallKind.top : CallKind → Nat
-  | .direct .. => 104
-  | _ => 96
-
-theorem savedRegs_spec (m : UInt8) : (savedRegs m).length ≤ 5 ∧ Trjitt.Emit.X64Encoder.rsp ∉ savedRegs m := by
-  unfold savedRegs
-  simp only [List.filterMap_cons, List.filterMap_nil]
-  cases CalleeSaves.hit m 0 <;> cases CalleeSaves.hit m 1 <;> cases CalleeSaves.hit m 2 <;> cases CalleeSaves.hit m 3 <;>
-    cases CalleeSaves.hit m 4 <;> decide
+  | _ => 104
 
 theorem CallKind.saves_length (k : CallKind) : k.saves.length ≤ 5 := by
-  cases k with
-  | direct m _ => exact (savedRegs_spec m).1
-  | _ => decide
+  cases k <;> exact Nat.le_refl 5
 
 theorem CallKind.top_eq (k : CallKind) : (k.top = 104 ∨ k.top = 96) ∧ k.top ≤ k.bytes := by
   cases k <;> simp [CallKind.top, CallKind.bytes]
@@ -120,11 +104,9 @@ theorem CallKind.bytes_le (k : CallKind) : k.bytes ≤ 112 := by cases k <;> sim
 
 theorem CallKind.le_bytes (k : CallKind) : 96 ≤ k.bytes := by cases k <;> simp [CallKind.bytes]
 
-/-- The instructions the callee's `ret` returns to: drop the callee header and restore the
-    caller's `rbp` and `r6..r9`. The thunk then returns to the call site. -/
+/-- What a call site runs once its callee returned to give the registers back: nothing, `exit` has done it. -/
 def popTail : CallKind → List (List Byte)
-  | .direct m _ => alu64ri32 .add rsp (saveGap m) :: ((savedRegs m).reverse.map pop64 ++ [ret])
-  | _ => [alu64ri32 .add rsp 48, pop64 rbp, pop64 r14, pop64 r13, pop64 r12, pop64 r11]
+  | _ => []
 
 /-- Where one activation of a compiled image lives. `entryRsp` is `rsp` after the prologue.
     `ret pc x`: at host address `x` the caller goes on once a callee whose guest return pc is
@@ -158,11 +140,9 @@ structure X64Header (m : ZellicX86.Memory) (p ctx : Addr) (r10 : UInt64) (depth 
   depth : load64 m (p.add 40) = BitVec.ofNat 64 depth
   entry : load64 m (p.add 48) = entryRsp
 
-/-- Where the caller goes on after the callee at `p` returned. -/
-def CallKind.resume (k : CallKind) (m : ZellicX86.Memory) (p : Addr) : Addr :=
-  match k with
-  | .direct .. => load64 m (p.add 104)
-  | k => (load64 m p).add (popTail k).flatten.length
+/-- Where the caller goes on after the callee at `p` returned (`[p+104]` for all call kinds). -/
+def CallKind.resume (_k : CallKind) (m : ZellicX86.Memory) (p : Addr) : Addr :=
+  load64 m (p.add 104)
 
 /-- What host register `r` held in the caller of the guest frame `cf`: `r6..r9`, or the pinned frame pointer. -/
 def savedVal (L : X64Site) (cf : CallFrame) (r : X64Reg) : BitVec 64 :=
@@ -172,17 +152,16 @@ def savedVal (L : X64Site) (cf : CallFrame) (r : X64Reg) : BitVec 64 :=
   else if r = r14 then cf.savedR9.toBitVec
   else x64HostFrameTop L.arena L.bias cf.savedR10
 
-/-- What a call of kind `k` left above the callee's `rsp = p` for the guest frame `cf`: the
-    callee's return address, the registers of the caller it saved, and the address the caller
-    goes on at. What it did not save, the callee leaves alone (`CalleeSaves.kept_of_runs`). -/
+/-- What a call of kind `k` left above the callee's `rsp = p` for the guest frame `cf`:
+    the return IP at `[p+104]`, the five saved registers at `[p+64..96]`, and for `.mid`, the
+    guest return pc in the caller's header at `[p+128]`. -/
 structure X64Saved (L : X64Site) (m : ZellicX86.Memory) (k : CallKind) (p : Addr)
     (cf : CallFrame) : Prop where
-  thunk : L.thunk k (load64 m p)
+  thunk : L.thunk k (load64 m (p.add 104))
   regs  : ∀ i r, k.saves[i]? = some r → load64 m (p.add (k.top - 8 * (i + 1))) = savedVal L cf r
   /-- A call out of the middle of a block goes on in the shared stepper, whatever the slot. -/
   site  : k ≠ .mid → L.ret cf.returnPc (k.resume m p)
-  mid   : k = .mid → load64 m (p.add 112) = BitVec.ofNat 64 cf.returnPc
-  back  : ∀ s q, k = .direct s q → q = cf.returnPc
+  mid   : k = .mid → load64 m (p.add 128) = BitVec.ofNat 64 cf.returnPc
 
 /-- **The host call stack.** `FramesMapped L m frames p r10`: with `rsp = p` and current guest
     frame pointer `r10`, memory `m` holds the activation the prologue built at `L.entryRsp`
@@ -250,18 +229,15 @@ theorem X64Header.congr {m m' : ZellicX86.Memory} {p ctx : Addr} {r10 : UInt64} 
   exact ⟨(w _ (by omega) (by omega)).trans h.ctx, (w _ (by omega) (by omega)).trans h.r10,
     (w _ (by omega) (by omega)).trans h.depth, (w _ (by omega) (by omega)).trans h.entry⟩
 
-/-- A call record that has all five registers. -/
-theorem X64Saved.of_all {L : X64Site} {m : ZellicX86.Memory} {k : CallKind} {p : Addr} {cf : CallFrame} (hk : ∀ s q, k ≠ .direct s q)
-    (thunk : L.thunk k (load64 m p)) (top : load64 m (p.add 56) = x64HostFrameTop L.arena L.bias cf.savedR10)
-    (r9 : load64 m (p.add 64) = cf.savedR9.toBitVec) (r8 : load64 m (p.add 72) = cf.savedR8.toBitVec)
-    (r7 : load64 m (p.add 80) = cf.savedR7.toBitVec) (r6 : load64 m (p.add 88) = cf.savedR6.toBitVec)
-    (site : k ≠ .mid → L.ret cf.returnPc (k.resume m p)) (mid : k = .mid → load64 m (p.add 112) = BitVec.ofNat 64 cf.returnPc) :
+/-- A call record that has all five registers at `[p+64..96]` and return IP at `[p+104]`. -/
+theorem X64Saved.of_all {L : X64Site} {m : ZellicX86.Memory} {k : CallKind} {p : Addr} {cf : CallFrame}
+    (thunk : L.thunk k (load64 m (p.add 104))) (top : load64 m (p.add 64) = x64HostFrameTop L.arena L.bias cf.savedR10)
+    (r9 : load64 m (p.add 72) = cf.savedR9.toBitVec) (r8 : load64 m (p.add 80) = cf.savedR8.toBitVec)
+    (r7 : load64 m (p.add 88) = cf.savedR7.toBitVec) (r6 : load64 m (p.add 96) = cf.savedR6.toBitVec)
+    (site : k ≠ .mid → L.ret cf.returnPc (k.resume m p)) (mid : k = .mid → load64 m (p.add 128) = BitVec.ofNat 64 cf.returnPc) :
     X64Saved L m k p cf := by
-  refine ⟨thunk, fun i r h => ?_, site, mid, fun s q e => absurd e (hk s q)⟩
-  have e1 : k.saves = [r11, r12, r13, r14, rbp] ∧ k.top = 96 := by
-    cases k with
-    | direct s q => exact absurd rfl (hk s q)
-    | _ => exact ⟨rfl, rfl⟩
+  refine ⟨thunk, fun i r h => ?_, site, mid⟩
+  have e1 : k.saves = [r11, r12, r13, r14, rbp] ∧ k.top = 104 := by cases k <;> exact ⟨rfl, rfl⟩
   rw [e1.1] at h
   rw [e1.2]
   match i, h with
@@ -272,28 +248,25 @@ theorem X64Saved.of_all {L : X64Site} {m : ZellicX86.Memory} {k : CallKind} {p :
   | 4, h => injection h with h; subst h; exact top
   | n + 5, h => exact nomatch h
 
-/-- The call record reads the callee's return address and words of `[p+40, p+120)`. -/
+/-- The call record reads words of `[p+40, p+136)`. -/
 theorem X64Saved.of_words {L : X64Site} {m m' : ZellicX86.Memory} {k : CallKind} {p : Addr}
-    {cf : CallFrame} (h : X64Saved L m k p cf) (w0 : load64 m' p = load64 m p)
-    (w : ∀ o, 40 ≤ o → o + 8 ≤ 120 → load64 m' (p.add o) = load64 m (p.add o)) : X64Saved L m' k p cf := by
-  have hres : k.resume m' p = k.resume m p := by
-    cases k
-    · exact w 104 (by omega) (by omega)
-    · exact congrArg (fun x => Addr.add x _) w0
-    · exact congrArg (fun x => Addr.add x _) w0
-  refine ⟨by rw [w0]; exact h.thunk, fun i r hr => ?_, by rw [hres]; exact h.site,
-    fun hm => (w _ (by omega) (by omega)).trans (h.mid hm), h.back⟩
+    {cf : CallFrame} (h : X64Saved L m k p cf) (_w0 : load64 m' p = load64 m p)
+    (w : ∀ o, 40 ≤ o → o + 8 ≤ 136 → load64 m' (p.add o) = load64 m (p.add o)) : X64Saved L m' k p cf := by
+  have h104 : load64 m' (p.add 104) = load64 m (p.add 104) := w 104 (by omega) (by omega)
+  have hres : k.resume m' p = k.resume m p := h104
+  refine ⟨by rw [h104]; exact h.thunk, fun i r hr => ?_, by rw [hres]; exact h.site,
+    fun hm => (w _ (by omega) (by omega)).trans (h.mid hm)⟩
   have h1 := k.saves_length
   have h2 := (List.getElem?_eq_some_iff.mp hr).1
   have h3 := k.top_eq.1
   exact (w _ (by omega) (by omega)).trans (h.regs i r hr)
 
-/-- The call record reads bytes `[p, p+120)`. -/
+/-- The call record reads bytes `[p, p+136)`. -/
 theorem X64Saved.congr {L : X64Site} {m m' : ZellicX86.Memory} {k : CallKind} {p : Addr}
     {cf : CallFrame} (h : X64Saved L m k p cf)
-    (hs : ∀ i, i < 120 → m'.readByte (p.add i) = m.readByte (p.add i)) :
+    (hs : ∀ i, i < 136 → m'.readByte (p.add i) = m.readByte (p.add i)) :
     X64Saved L m' k p cf := by
-  have w : ∀ o, o + 8 ≤ 120 → load64 m' (p.add o) = load64 m (p.add o) := by
+  have w : ∀ o, o + 8 ≤ 136 → load64 m' (p.add o) = load64 m (p.add o) := by
     intro o h2
     refine load64_congr fun i hi => ?_
     rw [addr_add_add]
@@ -340,7 +313,7 @@ theorem FramesMapped.rearena {L : X64Site} {A : NativeArena} {m : ZellicX86.Memo
   induction h with
   | entry h => exact .entry (hctx ▸ h)
   | push k _ h saved ih =>
-    refine .push k ih (hctx ▸ h) ⟨saved.thunk, fun i r hr => (saved.regs i r hr).trans ?_, saved.site, saved.mid, saved.back⟩
+    refine .push k ih (hctx ▸ h) ⟨saved.thunk, fun i r hr => (saved.regs i r hr).trans ?_, saved.site, saved.mid⟩
     simp only [savedVal, x64HostFrameTop, hst]
 
 /-- The region pointers and lengths of `TrjittNativeCtx` (`+0x68..+0xA0`) and its store views

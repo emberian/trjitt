@@ -264,18 +264,19 @@ theorem flags_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (b
     · infer_instance
     · exact fold _ (by infer_instance)
 
-theorem flags_open (st : EmitState) (inc : UInt16) (pc : UInt32) : Flags st (blockOpen st inc pc) := by
+theorem flags_open (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (inc : UInt16) (pc : UInt32)
+    (proId? : Option UInt32) : Flags st (blockOpen ir plan st inc pc proId?) := by
   unfold blockOpen blockHead
   dsimp only
-  split <;> infer_instance
+  cases proId? <;> dsimp only <;> (split <;> infer_instance)
 
 theorem flags_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
-    Flags st (emitX64Block ir plan st i blk next? ooc? kind body route xmm) := by
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
+    Flags st (emitX64Block ir plan st i blk next? ooc? kind body route xmm proId?) := by
   rw [emitX64Block_split]
-  refine (flags_open st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc).trans ?_
-  generalize blockOpen st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc = t
+  refine (flags_open ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId?).trans ?_
+  generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? = t
   have ord := flags_ordinary ir plan t blk ooc? kind body route xmm
   unfold blockRest
   dsimp only
@@ -382,13 +383,12 @@ theorem flags_mid (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact Flags.same (.refl _) rfl rfl
   · exact .refl st
 
-theorem flags_shared (ir : PackedIrProg) (inp : X64Stream.Input) (key : SharedStub) (tid : UInt32) (st : EmitState) :
-    Flags st (sharedNext ir inp key tid st) := by
+theorem flags_shared (key : SharedStub) (tid : UInt32) (st : EmitState) :
+    Flags st (sharedNext key tid st) := by
   unfold sharedNext
   cases key with
   | singleton wr span => unfold emitSingleton; dsimp only; infer_instance
   | window slot wr span => unfold emitProbe; dsimp only; infer_instance
-  | direct callee => dsimp only; infer_instance
 
 /-- **From behind a block to where the resolvers are emitted no flag goes down.** -/
 theorem flags_tail (ir : PackedIrProg) (inp : X64Stream.Input) {i : Nat} (hi : i ≤ inp.headers.size) :
@@ -411,7 +411,7 @@ theorem flags_tail (ir : PackedIrProg) (inp : X64Stream.Input) {i : Nat} (hi : i
   have h4 : Flags (sOoc ir inp inp.info.coldOocDescs.size) (sMid ir inp).1 := flags_mid ..
   have h5 : Flags (sMid ir inp).1 (sShared ir inp) := by
     unfold sShared sharedPhase
-    haveI := flags_foldl (fun s (kt : SharedStub × UInt32) => sharedNext ir inp kt.1 kt.2 s) (fun t a => flags_shared ir inp a.1 a.2 t)
+    haveI := flags_foldl (fun s (kt : SharedStub × UInt32) => sharedNext kt.1 kt.2 s) (fun t a => flags_shared a.1 a.2 t)
       (stubList (sMid ir inp).1) (sMid ir inp).1
     infer_instance
   have h6 : Flags (sShared ir inp) (sExit ir inp) := by

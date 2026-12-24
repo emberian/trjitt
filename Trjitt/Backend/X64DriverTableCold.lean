@@ -160,19 +160,19 @@ theorem walk_midPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st 
       fun _ _ _ _ => rfl, ⟨List.prefix_refl _, List.prefix_refl _, List.prefix_refl _, fun _ _ h => h, ColdOp.poolLe_addMid _ ir _ _⟩⟩
   · exact Walk.refl B st
 
-theorem walk_sharedNext {B : Nat} {s : EmitState} (ir : PackedIrProg) (inp : X64Stream.Input)
+theorem walk_sharedNext {B : Nat} {s : EmitState}
     (key : SharedStub) (tid : UInt32) (st : EmitState) [h : Walk B s st] (hd : DynAt B s tid) :
-    Walk B s (sharedNext ir inp key tid st) := by
+    Walk B s (sharedNext key tid st) := by
   haveI := hd.all
   unfold sharedNext
   cases key <;> dsimp only <;> infer_instance
 
 /-- The shared stubs, up to the depth-fault label. -/
-theorem walk_sharedStubs (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
-    Walk B st ((stubList st).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) st) := by
+theorem walk_sharedStubs (B : Nat) (st : EmitState) :
+    Walk B st ((stubList st).foldl (fun s kt => sharedNext kt.1 kt.2 s) st) := by
   refine walk_list_foldl_mem _ _ (fun u kt hkt hu => ?_) _ (Walk.refl B st)
   haveI := hu
-  exact walk_sharedNext ir inp kt.1 kt.2 u ⟨fun _ hg =>
+  exact walk_sharedNext kt.1 kt.2 u ⟨fun _ hg =>
     hg.ids.shared kt.1 kt.2 (mem_stubList.mp hkt)⟩
 
 theorem walk_exitPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :

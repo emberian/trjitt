@@ -383,23 +383,24 @@ instance grew_emitOrdinaryBlock {b₀ : CodeBuf} (ir : PackedIrProg) (plan : Mac
 
 /-! ## One hot block -/
 
-/-- `emitX64Block` on every path: with or without an incoming vector clear, with or
-    without the jump to a non-adjacent successor. -/
+/-- `emitX64Block` on every path: with or without a prologue for direct calls, with or without an incoming
+    vector clear, with or without the jump to a non-adjacent successor. -/
 instance grew_emitX64Block {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (i : Nat) (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
     (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
-    (xmm : X64Xmm.Plan) [Grew b₀ st.cb] :
-    Grew b₀ (emitX64Block ir plan st i blk next? ooc? kind body route xmm).cb := by
+    (xmm : X64Xmm.Plan) (proId? : Option UInt32) [Grew b₀ st.cb] :
+    Grew b₀ (emitX64Block ir plan st i blk next? ooc? kind body route xmm proId?).cb := by
   unfold emitX64Block
   dsimp only
-  by_cases hin : ((X64Xmm.hint xmm blk.startPc.toNat).incoming == 0) = true
-  · simp only [hin, ↓reduceIte]; infer_instance
-  · simp only [hin, Bool.false_eq_true, ↓reduceIte]; infer_instance
+  cases proId? <;> dsimp only <;> (
+    by_cases hin : ((X64Xmm.hint xmm blk.startPc.toNat).incoming == 0) = true
+    · simp only [hin, ↓reduceIte]; infer_instance
+    · simp only [hin, Bool.false_eq_true, ↓reduceIte]; infer_instance)
 
 theorem grows_emitX64Block (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
-    Grows fun st => emitX64Block ir plan st i blk next? ooc? kind body route xmm :=
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
+    Grows fun st => emitX64Block ir plan st i blk next? ooc? kind body route xmm proId? :=
   fun _ => inferInstance
 
 #trjitt_verify_axioms Grows.comp

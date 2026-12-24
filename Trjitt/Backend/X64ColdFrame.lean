@@ -52,7 +52,7 @@ theorem framesMapped_rehead {L : X64Site} {m m' : ZellicX86.Memory} {frames : Ar
         rw [BitVec.le_def, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega),
         BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
     generalize hq : p - BitVec.ofNat 64 k.bytes = q at *
-    have hs' : ∀ o, 40 ≤ o → o + 8 ≤ 120 → load64 m' (q.add o) = load64 m (q.add o) := fun o h1 h2 =>
+    have hs' : ∀ o, 40 ≤ o → o + 8 ≤ 136 → load64 m' (q.add o) = load64 m (q.add o) := fun o h1 h2 =>
       load64_congr fun i hi => by
         rw [addr_add_add]
         exact hs _ (by rw [at_ _ _ (by omega)]; omega) (by rw [at_ _ _ (by omega)]; omega)

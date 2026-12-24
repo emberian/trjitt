@@ -71,7 +71,7 @@ def ooc (i : Nat) : UInt32 := oocId ir inp i
 
 /-- Behind the debit of block `i`, emitted from `x`. -/
 def debitOf (i : Nat) (x : EmitState) : EmitState :=
-  (blockOpen (blockIn ir inp i x) (clearAt ir inp i) (inp.block i).startPc).withCb fun b =>
+  (blockOpen ir (hotPlan inp) (blockIn ir inp i x) (clearAt ir inp i) (inp.block i).startPc (proIdAt ir inp i)).withCb fun b =>
     emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 (inp.block i).blockMaxCu)) .l (ooc i)
 
 /-- The state a guarded slice asks for its stub in. -/

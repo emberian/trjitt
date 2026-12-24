@@ -305,23 +305,26 @@ def returnsTo (ir : PackedIrProg) (pc : Nat) : Bool :=
     | _ => false
 
 /-- Whether the pointers of `L` live on in the block at `pc`. `e` is where the block in front of it ends. -/
-def Live.falls (ir : PackedIrProg) (L : Live) (e pc : UInt32) : Bool := !L.wins.isEmpty && (e == pc && !returnsTo ir pc.toNat)
+def Live.falls (ir : PackedIrProg) (L : Live) (e pc : UInt32) (hasPro : Nat → Bool := fun _ => false) : Bool :=
+  !L.wins.isEmpty && (e == pc && (!returnsTo ir pc.toNat && !hasPro pc.toNat))
 
 /-- A block that shares a window check with a neighbour. It has an entry contract of its own and takes no part. -/
 def apart (edges : Array WindowEdges.Entry) (i : Nat) : Bool :=
   edges[i]!.reuseNext || (0 < i && edges[i - 1]!.reuseNext)
 
 /-- Over block `i`. `e` is where the block in front of it ends. -/
-def walkBlock (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) (r : Live × List Mark) :
+def walkBlock (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) (r : Live × List Mark)
+    (hasPro : Nat → Bool := fun _ => false) :
     Live × List Mark :=
   if apart edges i then ({ r.1 with wins := [], copies := [] }, r.2) else
-    (slicesOf blk).foldl (walkSlice ir blk) (r.1.door (r.1.falls ir e blk.startPc), .door blk.startPc.toNat :: r.2)
+    (slicesOf blk).foldl (walkSlice ir blk) (r.1.door (r.1.falls ir e blk.startPc hasPro), .door blk.startPc.toNat :: r.2)
 
-def walk (ir : PackedIrProg) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) : Nat → Nat → UInt32 → Live × List Mark → Live × List Mark
+def walk (ir : PackedIrProg) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry)
+    (hasPro : Nat → Bool := fun _ => false) : Nat → Nat → UInt32 → Live × List Mark → Live × List Mark
   | 0, _, _, r => r
   | k + 1, i, e, r =>
     let blk := getBlock i
-    walk ir getBlock edges k (i + 1) blk.endPc (walkBlock ir edges i blk e r)
+    walk ir getBlock edges hasPro k (i + 1) blk.endPc (walkBlock ir edges i blk e r hasPro)
 
 /-! ## Backward -/
 
@@ -375,7 +378,8 @@ def back (r : List Cert × Plan) (m : Mark) : List Cert × Plan :=
   if r.1.isEmpty && m.idle then r else (m.need r.1, r.2.modify m.pc fun h => m.tell r.1 h)
 
 /-- **The vector plan.** -/
-def plan (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) : Plan :=
-  ((walk ir getBlock edges n 0 0xffffffff ({}, [])).2.foldl back ([], Array.replicate ir.numSlots {})).2
+def plan (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry)
+    (hasPro : Nat → Bool := fun _ => false) : Plan :=
+  ((walk ir getBlock edges hasPro n 0 0xffffffff ({}, [])).2.foldl back ([], Array.replicate ir.numSlots {})).2
 
 end Trjitt.Backend.X64Xmm

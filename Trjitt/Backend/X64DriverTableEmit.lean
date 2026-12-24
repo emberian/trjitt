@@ -238,14 +238,21 @@ theorem walk_emitOrdinaryBlock {B : Nat} {s : EmitState} (ir : PackedIrProg) (pl
 /-! ## One hot block -/
 
 /-- The state in front of a block's label: with vector state to clear on entry, the jump over
-    the clear is in front of it. -/
-def blockHead (st : EmitState) (incoming : UInt16) : EmitState :=
-  if incoming == 0 then st else
+    the clear is in front of it; the prologue of a direct callee is in front of it too. -/
+def blockHead (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (incoming : UInt16) (proId? : Option UInt32) : EmitState :=
+  let st := if incoming == 0 then st else
     st.allocTarget.1.withCb fun b => emitJmpRelaxFixup b st.allocTarget.2
+  match proId? with
+  | some pid =>
+    (st.markTargetHere pid).withCb fun b =>
+      emitX64CalleePrologue ir.version plan.cfg st.targets.directDepthFault b
+  | none => st
 
 /-- The state behind the block's label and its entry clear. -/
-def blockOpen (st : EmitState) (incoming : UInt16) (startPc : UInt32) : EmitState :=
-  let s := ((blockHead st incoming).markTargetHere startPc).withCb fun b => b.markPc startPc.toNat
+def blockOpen (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (incoming : UInt16) (startPc : UInt32) (proId? : Option UInt32) : EmitState :=
+  let s := ((blockHead ir plan st incoming proId?).markTargetHere startPc).withCb fun b => b.markPc startPc.toNat
   if incoming == 0 then s
   else (clearWindows s incoming).markTargetHere st.allocTarget.2
 
@@ -263,18 +270,31 @@ def blockRest (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 theorem emitX64Block_split (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat)
     (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
     (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
-    (xmm : X64Xmm.Plan) :
-    emitX64Block ir plan st i blk next? ooc? kind body route xmm =
+    (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
+    emitX64Block ir plan st i blk next? ooc? kind body route xmm proId? =
       blockRest ir plan
-        (blockOpen st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc)
+        (blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId?)
         blk next? ooc? kind body route xmm := by
   unfold emitX64Block blockRest blockOpen blockHead
-  cases hin : ((X64Xmm.hint xmm blk.startPc.toNat).incoming == 0) <;> cases ooc? <;>
+  cases proId? <;> cases hin : ((X64Xmm.hint xmm blk.startPc.toNat).incoming == 0) <;> cases ooc? <;>
     simp only [hin, Bool.false_eq_true, ↓reduceIte] <;> rfl
 
-theorem walk_blockHead {B : Nat} (st : EmitState) (inc : UInt16) :
-    Walk B st (blockHead st inc) := by
-  unfold blockHead; infer_instance
+theorem walk_blockHead {B : Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (inc : UInt16) (proId? : Option UInt32)
+    (hpro : ∀ pid, proId? = some pid → DynAt B st pid) :
+    Walk B st (blockHead ir plan st inc proId?) := by
+  unfold blockHead
+  dsimp only
+  cases proId? with
+  | none => dsimp only; infer_instance
+  | some pid =>
+    haveI := (hpro pid rfl).all
+    dsimp only
+    cases inc == 0 with
+    | true => simp only [↓reduceIte]; infer_instance
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      infer_instance
 
 theorem walk_blockRest {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32)

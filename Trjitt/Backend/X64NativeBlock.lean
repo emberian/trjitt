@@ -251,7 +251,7 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
     rw [ee] at ext tk
     have hL : LiveIn arch a ir plan vmE (offAt ir plan (tick s st.vm.pc)) st 1 mt.1 := ⟨r2.rel, r2.at_, r2.inv.mem⟩
     rcases exit_run (sys := sys) (b0 := false) (b1 := false) (bmax := 1) (cu := 0) hF X.starts X.cov.wf X.abi X.room X.img (Nat.le_refl 1) (by decide) hop G.leaf
-      (leftAlone X.cov.wf X.sysWf (runs_of_reach G.entry G.reach)) h0 hlt hcold
+      h0 hlt hcold
       (w1.targets.trans P.targets) St.good.wf ext tk hL with ⟨g1, g2⟩ | ⟨g0, g1, g2⟩
     · exact halts_of_exec (m := (mt, m.2)) X g1 hL (g2.mono fun _ ht => ⟨ht.1, fun _ => ht.2⟩) fun _ => G.side
     · obtain ⟨k, mu, r1, r2⟩ := of_execReach arch g2 mt.2
@@ -537,7 +537,7 @@ theorem close_moves (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.si
     | call t =>
       have hv : (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty) = true := Bool.not_eq_false _ ▸ hop
       refine trap (vm' := { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN }) ?_ ?_ ⟨rfl, rfl, rfl⟩
-      · unfold slotOut; rw [hop']; unfold emitX64Op; simp only [hv, ↓reduceIte]
+      · unfold slotOut; rw [hop']; unfold emitX64Op; simp only [hv, Bool.true_or, ↓reduceIte]
       · rw [hg]; simp only [stepOpView, hv, ↓reduceIte]
     | syscall | callReg => exact absurd trivial hop
 

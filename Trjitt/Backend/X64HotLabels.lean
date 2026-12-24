@@ -94,35 +94,52 @@ theorem leaves_ordinary {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st
     · infer_instance
     · exact fold _ (by infer_instance)
 
-theorem leaves_open {L : List Nat} (st : EmitState) (inc : UInt16) (pc : UInt32) (hp : pc.toNat ∈ L) : Leaves L st (blockOpen st inc pc) := by
+theorem leaves_open {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (inc : UInt16) (pc : UInt32) (proId? : Option UInt32)
+    (hp : pc.toNat ∈ L) (hpro : ∀ pid, proId? = some pid → pid.toNat ∈ L) :
+    Leaves L st (blockOpen ir plan st inc pc proId?) := by
   haveI : ∀ t, Binds L st t pc := fun _ => ⟨fun _ _ => .inl hp⟩
   unfold blockOpen blockHead
   dsimp only
-  split <;> infer_instance
+  cases proId? with
+  | none =>
+    dsimp only
+    split <;> infer_instance
+  | some pid =>
+    haveI : ∀ t, Binds L st t pid := fun _ => ⟨fun _ _ => .inl (hpro pid rfl)⟩
+    dsimp only
+    split <;> infer_instance
 
 theorem leaves_block {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan)
-    (hp : blk.startPc.toNat ∈ L) (hb : ∀ id, body = some id → id.toNat ∈ L) :
-    Leaves L st (emitX64Block ir plan st i blk next? ooc? kind body route xmm) := by
+    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (proId? : Option UInt32)
+    (hp : blk.startPc.toNat ∈ L) (hb : ∀ id, body = some id → id.toNat ∈ L)
+    (hpro : ∀ pid, proId? = some pid → pid.toNat ∈ L) :
+    Leaves L st (emitX64Block ir plan st i blk next? ooc? kind body route xmm proId?) := by
   rw [emitX64Block_split]
-  refine (leaves_open st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc hp).trans ?_
-  generalize blockOpen st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc = t
+  refine (leaves_open ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? hp hpro).trans ?_
+  generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? = t
   have ord := leaves_ordinary (L := L) ir plan t blk ooc? kind body route xmm hb
   unfold blockRest
   dsimp only
   haveI := ord
   infer_instance
 
-/-- **The blocks from `i` on rebind only guest pcs** and the private label block `i` takes from the block in front of it. -/
+/-- **The blocks from `i` on rebind only guest pcs, inline prologue ids** and the private label block `i` takes from the block in front of it. -/
 theorem leaves_hot {ir : PackedIrProg} {inp : X64Stream.Input} (hs : StartsWf ir inp) {i : Nat} (hi : i ≤ inp.headers.size)
     (hS : (sHot ir inp).targetOffs.size < 2 ^ 32) (hk : (hot ir inp i).1.targets.skip = 0) :
-    ∀ x, ir.numSlots ≤ x → x < (hot ir inp i).1.targetOffs.size → (∀ id, (hot ir inp i).2 = some id → id.toNat ≠ x) →
+    ∀ x, proBound ir inp ≤ x → x < (hot ir inp i).1.targetOffs.size → (∀ id, (hot ir inp i).2 = some id → id.toNat ≠ x) →
       (sHot ir inp).targetOffs[x]! = (hot ir inp i).1.targetOffs[x]! := by
   have size : ∀ d, i + d ≤ inp.headers.size → (hot ir inp (i + d)).1.targetOffs.size ≤ (sHot ir inp).targetOffs.size := fun d hd => by
     have := (hotW ir inp (i + d) (inp.headers.size - (i + d))).size
     rw [Nat.add_sub_cancel' hd] at this; exact this
-  have key : ∀ d, i + d ≤ inp.headers.size → ∀ x, ir.numSlots ≤ x → x < (hot ir inp i).1.targetOffs.size →
+  have hproFit : fixedIds ir inp + (drvPro ir inp).2 < 2 ^ 32 := by
+    have h0 := (hotStart_ok ir inp).proBase
+    have h1 := (hotW ir inp 0 inp.headers.size).size
+    rw [Nat.zero_add] at h1
+    change (hotStart ir inp).targetOffs.size ≤ _ at h1
+    unfold sHot at hS; unfold proBound at h0; omega
+  have key : ∀ d, i + d ≤ inp.headers.size → ∀ x, proBound ir inp ≤ x → x < (hot ir inp i).1.targetOffs.size →
       (∀ id, (hot ir inp i).2 = some id → id.toNat ≠ x) →
       (hot ir inp (i + d)).1.targetOffs[x]! = (hot ir inp i).1.targetOffs[x]! ∧
       (hot ir inp i).1.targetOffs.size ≤ (hot ir inp (i + d)).1.targetOffs.size ∧ (hot ir inp (i + d)).1.targets.skip = 0 ∧
@@ -139,17 +156,28 @@ theorem leaves_hot {ir : PackedIrProg} {inp : X64Stream.Input} (hs : StartsWf ir
         unfold blockIn; split
         · infer_instance
         · exact .refl _ _
-      let L : List Nat := (inp.block (i + d)).startPc.toNat :: ((hot ir inp (i + d)).2.map UInt32.toNat).toList
+      let L : List Nat := (inp.block (i + d)).startPc.toNat ::
+        ((hot ir inp (i + d)).2.map UInt32.toNat).toList ++ ((proIdAt ir inp (i + d)).map UInt32.toNat).toList
       have w : Leaves L (blockIn ir inp (i + d) (hot ir inp (i + d)).1) (hot ir inp (i + d + 1)).1 :=
-        leaves_block _ _ _ (i + d) _ _ _ _ _ _ _ List.mem_cons_self fun id he => by
-          simp only [L, he, Option.map_some, Option.toList_some, List.mem_cons, List.not_mem_nil, or_false, or_true]
+        leaves_block _ _ _ (i + d) _ _ _ _ _ _ _ (proIdAt ir inp (i + d)) List.mem_cons_self
+          (fun id he => by
+            simp only [L, he, Option.map_some, Option.toList_some, List.cons_append, List.mem_cons, List.mem_append, List.nil_append, or_true, true_or])
+          (fun pid hp => by
+            simp only [L, hp, Option.map_some, Option.toList_some, List.cons_append, List.mem_cons, List.mem_append, List.not_mem_nil, or_true, true_or])
       have W := (wI.mono (M := L) (fun _ h => absurd h List.not_mem_nil)).trans w
       have hn : x ∉ L := fun hm => by
-        rcases List.mem_cons.mp hm with rfl | hm
-        · have := hs.lt (i + d) hj; omega
+        simp only [L, List.cons_append, List.mem_cons, List.mem_append] at hm
+        rcases hm with rfl | hm | hm
+        · have := hs.lt (i + d) hj; unfold proBound fixedIds at hx; omega
         · cases hb : (hot ir inp (i + d)).2 with
           | none => rw [hb] at hm; simp at hm
           | some id => rw [hb] at hm; have := e4 id hb; simp at hm; omega
+        · cases hp : proIdAt ir inp (i + d) with
+          | none => rw [hp] at hm; simp at hm
+          | some pid =>
+            rw [hp] at hm; simp at hm; subst hm
+            have hrg := proId_range ir inp hproFit hp
+            omega
       refine ⟨(W.keep (by show (hot ir inp (i + (d + 1))).1.targetOffs.size < _; omega) e3 x (by omega) hn).trans e1,
         Nat.le_trans e2 W.size, by rw [show i + (d + 1) = i + d + 1 from rfl, W.targets]; exact e3, fun id he => ?_⟩
       change (routeAt ir inp (i + d) (hot ir inp (i + d)).1).map Prod.fst = some id at he

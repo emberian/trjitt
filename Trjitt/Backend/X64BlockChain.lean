@@ -57,7 +57,7 @@ theorem body_at {s : EmitState} (w : Walk (fixedIds ir (drvInp plan)) (blockS0 i
   unfold slBody at hid
   split at hid
   · have w1 : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1 (labelSt ir (drvInp plan) i) :=
-      (walk_blockIn ir _ _ i _).trans (walk_blockHead _ _)
+      (walk_blockIn ir _ _ i _).trans (walk_labelSt ir _ i)
     have hz := w.size
     rw [mark_size] at hz
     exact ((hot_ok ir (drvInp plan) i).body id hid (w1.small (small_mark (w.small hS)))).mono (Nat.le_trans w1.size hz)

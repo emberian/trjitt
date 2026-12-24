@@ -3,7 +3,7 @@ import Trjitt.Backend.X64CallKit
 /-!
 # Pushing and popping a list of registers
 
-A direct call saves the registers its callee writes, so the pushes of its thunk and the pops of its tail are lists.
+The pushes of a call and the pops of `exit`, as lists.
 `pushes_run` and `pops_run` run them.
 -/
 

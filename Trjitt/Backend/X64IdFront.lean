@@ -77,12 +77,22 @@ theorem faultNext_pay (s : EmitState) (f : FaultStubTask) :
   exact Nat.le_trans (by omega) this.le
 
 /-- The pending stubs pay with their code. -/
-theorem ids_fault : (sFault ir inp).targetOffs.size ≤
-    fixedIds ir inp + inp.headers.size + (sFault ir inp).cb.bytes.size := by
-  have h := (owes_front ir inp).le
-  have h0 : (hotStart ir inp).targetOffs.size = fixedIds ir inp := by
-    unfold hotStart
-    change (Array.replicate (fixedIds ir inp) (0 : UInt32)).size = _; exact Array.size_replicate
+theorem ids_fault (hfit : fixedIds ir inp + inp.headers.size < 0xFFFFFFFF) :
+    (sFault ir inp).targetOffs.size ≤
+      fixedIds ir inp + inp.headers.size + (sFault ir inp).cb.bytes.size := by
+  have h1 := owes_hot_pro ir inp inp.headers.size
+  have h2 : Owes 0 (sHot ir inp) (sShared ir inp) := by
+    have a : Owes 0 (sHot ir inp) (sDeopt ir inp) := by unfold sDeopt; exact owes_deopt ir inp _
+    have b : Owes 0 (sDeopt ir inp) (sOoc ir inp inp.info.coldOocDescs.size) := by unfold sOoc; exact owes_ooc ir inp _ _
+    have c : Owes 0 (sOoc ir inp inp.info.coldOocDescs.size) (sMid ir inp).1 := by unfold sMid; exact owes_mid ir inp _
+    have d : Owes 0 (sMid ir inp).1 (sShared ir inp) := by unfold sShared; exact owes_shared ir inp _
+    exact ((a.after b).after c).after d
+  have h2l := h2.le
+  have hcnt : (drvPro ir inp).2 ≤ X64DirectPro.countProIds (drvPro ir inp).1 inp.headers inp.headers.size := X64DirectPro.buildDirectProMap_count_le ir inp.headers (fixedIds ir inp) hfit
+  have h0 : (hotStart ir inp).targetOffs.size = fixedIds ir inp + (drvPro ir inp).2 := by
+    unfold hotStart proBound
+    change (Array.replicate (fixedIds ir inp + (drvPro ir inp).2) (0 : UInt32)).size = _
+    exact Array.size_replicate
   have eX : sExit ir inp = (sShared ir inp).exitStubs.toList.foldl (fun s e => exitNext ir inp e s) (sShared ir inp) := by
     unfold sExit exitPhase; rw [Array.foldl_toList]
   have eF : sFault ir inp = (sExit ir inp).faultStubs.toList.foldl (fun s f => faultNext ir inp f s) (sExit ir inp) := by
@@ -96,7 +106,8 @@ theorem ids_fault : (sFault ir inp).targetOffs.size ≤
   rw [hf] at f2
   rw [Array.length_toList] at x2 f2
   have hp : pend (hotStart ir inp) = 0 := by unfold hotStart; rfl
-  unfold pend at h hp
+  unfold sHot at h2l
+  unfold pend at h1 h2l hp
   omega
 
 end Front

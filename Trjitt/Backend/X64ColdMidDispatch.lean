@@ -162,29 +162,30 @@ theorem call_out {ir : PackedIrProg} {n tgt K : Nat} {epi c0 c1 c2 : UInt32} {mc
   have hroom' := hroom
   unfold StackRoom at hroom'
   have hm : 112 * (st.vm.frames.size + 1) ≤ 112 * mc.cfg.maxCallDepth := Nat.mul_le_mul_left _ (by omega)
-  obtain ⟨q, rfl⟩ : ∃ q, p = q + 96 := ⟨p - 96, by omega⟩
-  have z : RunIn arch.profile a img (q + 96) s0 := ⟨hwf, hB.env himg, by omega⟩
+  obtain ⟨q, rfl⟩ : ∃ q, p = q + 112 := ⟨p - 112, by omega⟩
+  have hq8 : 8 ≤ q := by omega
+  have z : RunIn arch.profile a img (q + 112) s0 := ⟨hwf, hB.env himg, by omega⟩
   rw [hsp, addr_add_add] at h16 h24
-  have hF : Held a s0.proc.mm.mem (.w64 (.stk (q + 120)) (BitVec.ofNat 64 tgt) ::
-      callerHeader (q + 96) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase) := by
+  have hF : Held a s0.proc.mm.mem (.w64 (.stk (q + 136)) (BitVec.ofNat 64 tgt) ::
+      callerHeader (q + 112) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase) := by
     intro f hf
     rcases List.mem_cons.mp hf with rfl | hf
-    · exact ⟨show q + 120 + 8 ≤ _ by omega, h24⟩
+    · exact ⟨show q + 136 + 8 ≤ _ by omega, h24⟩
     · exact hH f hf
-  have h0 := CS.start (lo := q) (c := false) z hB.rip hF
+  have h0 := CS.start (lo := q - 8) (c := false) z hB.rip hF
   obtain ⟨c1, c2⟩ := itemsAt_append.mp D.call
   obtain ⟨d1, d2, -⟩ := c1
-  krun h0.load z rdx rsp frameOffWin1Spill (.stk (q + 120)) _ List.mem_cons_self
+  krun h0.load z rdx rsp frameOffWin1Spill (.stk (q + 136)) _ List.mem_cons_self
     (by rw [hsp]; exact addr_add_add _ _ _) d1 => s1 h1
-  krun h1.load z rax rsp frameOffCallDepth (.stk (q + 96 + 40)) (BitVec.ofNat 64 st.vm.frames.size) (by unfold callerHeader; kmem)
+  krun h1.load z rax rsp frameOffCallDepth (.stk (q + 112 + 40)) (BitVec.ofNat 64 st.vm.frames.size) (by unfold callerHeader; kmem)
     (by show s0.cpu.gpr.rsp + _ = _
         rw [show s0.cpu.gpr.rsp = _ from hsp]; exact addr_add_add _ _ _) d2 => s2 h2
   have h2' := h2.cast (k' := off (lid n 20) + itemsLen outHead)
-    (F' := callerHeader (q + 96) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase)
+    (F' := callerHeader (q + 112) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase)
     (by simp [outHead, itemsLen, Item.len, Nat.add_assoc]) rfl fun _ hf => List.mem_cons_of_mem _ hf
   have epop : off (lid n 20) + itemsLen outHead + itemsLen (callTailItems (x64CallFrameStep mc.ver mc.cfg) mc.pcTableTgt mc.coldMidTgt) = popAt off n mc := by
     unfold popAt; rw [itemsLen_append]; omega
-  refine (callTail_called (kd := .mid) (refund := 0) (K := K) (.inr rfl) hwf hroom (h.placed hwf) himg hcfg hver hfs hslots hB hdepth hhi hsp hp1 h2'
+  refine (callTail_called (kd := .mid) (refund := 0) (K := K) (.inr rfl) hwf hroom (h.placed hwf) himg hcfg hver hfs hslots hB hdepth hhi hsp hq8 hp1 h2'
     (fun i => by
       match i with
       | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl)

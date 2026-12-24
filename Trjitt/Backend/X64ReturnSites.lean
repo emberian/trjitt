@@ -12,8 +12,8 @@ import Trjitt.Backend.X64ColdMidCompiled
 # The calls, returns and syscalls of a compiled program
 
 A call, a syscall and `exit` end their block, so no debit is outstanding behind them, and a callee returns
-to the code behind the last slot of the caller's block. `RetAt` names those addresses and `ThunkAt` the pop
-tails in front of them. `call_run`, `exit_run` and `syscall_run` take such a slot of a compiled program from
+to the code behind the last slot of the caller's block. `RetAt` names those addresses, `ThunkAt` the one
+behind the call the shared stepper makes. `call_run`, `exit_run` and `syscall_run` take such a slot of a compiled program from
 the state between slots to the state between slots, or to the C caller.
 -/
 
@@ -193,12 +193,10 @@ def RetAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (pc : Nat) (x : Ad
 def midPop (ir : PackedIrProg) (plan : MachPlan) : Nat :=
   X64ColdSim.popAt (land ir plan) (X64ColdCompiled.coreN ir plan) (X64ColdCompiled.midCfg ir plan)
 
-/-- **Where a pop tail of kind `kd` stands.** There is one for calls out of the middle of a block, and the one a direct call
-    returns to restores what `CalleeSaves` says of its callee. -/
+/-- **Where a call of kind `kd` returns to.** The callee's `exit` has taken the frame off. -/
 def ThunkAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (kd : CallKind) (x : Addr) : Prop :=
   ∃ kT, x = base.add kT ∧ kT < (compileX64 ir plan).code.size ∧
-    ItemsAt (compileX64 ir plan).code (land ir plan) kT (popItems kd) ∧ (kd = .mid → CallxLive ir plan ∧ kT = midPop ir plan) ∧
-    ∀ m back, kd = .direct m back → ∃ t, ir.getSlot (back - 1) = .callImm t ∧ m = (CalleeSaves.calleeSaves ir).saved ir t.toNat
+    ItemsAt (compileX64 ir plan).code (land ir plan) kT (popItems kd) ∧ (kd = .mid → CallxLive ir plan ∧ kT = midPop ir plan)
 
 section Compiled
 
@@ -221,17 +219,6 @@ theorem retSites (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (a : 
   tail := fun _ _ ⟨kT, h1, h2, h3, _⟩ => ⟨kT, h1, h2, h3⟩
   site := fun _ _ ⟨e, R, hx⟩ => ⟨offAt ir plan e, hx, R.inside h hs⟩
 
-theorem popItems_inside {img : ByteArray} {off : UInt32 → Nat} {kd : CallKind} {k : Nat}
-    (h : ItemsAt img off k (popItems kd)) : k < img.size := by
-  have h1 : ∃ bs : List Byte, 0 < bs.length ∧ CodeBuf.SliceAt img k (bs.map byteToU8) := by
-    cases kd with
-    | direct m q => unfold popItems popTail at h; exact ⟨_, (by unfold alu64ri32; split <;> exact Nat.succ_pos _), h.1⟩
-    | _ => unfold popItems popTail at h; exact ⟨_, by decide, h.1⟩
-  obtain ⟨bs, h0, h1⟩ := h1
-  have := h1.1
-  rw [List.length_map] at this
-  omega
-
 theorem hot_tasks_mid (ir : PackedIrProg) (p : MachPlan) {i : Nat} (hi : i < (drvInp p).headers.size) :
     TasksLe (hot ir (drvInp p) (i + 1)).1 (sMid ir (drvInp p)).1 := by
   have h1 := (hotW ir (drvInp p) (i + 1) ((drvInp p).headers.size - (i + 1))).tasks
@@ -242,7 +229,7 @@ theorem hot_tasks_mid (ir : PackedIrProg) (p : MachPlan) {i : Nat} (hi : i < (dr
 
 theorem mid_tasks_shared (ir : PackedIrProg) (inp : X64Stream.Input) :
     TasksLe (sMid ir inp).1 (sShared ir inp) := by
-  have h1 := (walk_sharedStubs 0 ir inp (sMid ir inp).1).tasks
+  have h1 := (walk_sharedStubs 0 (sMid ir inp).1).tasks
   have h2 := (walkM_label (B := fixedIds ir inp) (sStubs ir inp) (drvTargets ir inp).directDepthFault).tasks
   have h3 : Walk 0 ((sStubs ir inp).markTargetHere (drvTargets ir inp).directDepthFault) (sShared ir inp) := by
     rw [shared_eq]; infer_instance
@@ -273,20 +260,45 @@ theorem cameBack_of {kR : Nat} {t : State} (h : Back a (RetAt ir plan a.codeBase
   · obtain ⟨e, R, r2⟩ := h
     exact .inl ⟨e, R, l1, ⟨by rw [g1]; exact r2, g2⟩, l3⟩
   · obtain ⟨kT', h1, h4⟩ := h4
-    obtain ⟨hcr, hk⟩ := h4.2.2.1 rfl
+    obtain ⟨hcr, hk⟩ := h4.2.2 rfl
     refine .inr ⟨hcr, ⟨l1, ⟨?_, g2⟩, l3⟩, h6⟩
     rw [g1, h5, ← addr_add_add, h1, hk, addr_add_add]
 
-/-- **What a thunk of the image did not save is untouched when its callee returns.** -/
-theorem leftAlone (hir : TargetIrWf ir) (hsys : TargetSyscallWf sys) (hr : Reach.Runs ir sys st) (hf : st.vm.frames.size > 0) :
-    LeftAlone (ThunkAt ir plan a.codeBase) st.vm := fun _ _ ⟨_, _, _, _, _, h⟩ _ hk hm => by
-  obtain ⟨t, ht, rfl⟩ := h _ _ rfl
-  exact CalleeSaves.kept_of_runs hir.numSlots_lt hsys hr hf ht hk hm
+/-- **Every direct callee has a prologue**: it starts a block of the plan, and the prologue of that block is what a call of it goes to. -/
+theorem directProFor_valid (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {pc : Nat} {t : UInt32} (hpc : pc < ir.numSlots)
+    (hop : ir.getSlot pc = .callImm t) (htn : t.toNat < ir.numSlots) (hne : (ir.getSlot t.toNat == .empty) = false)
+    (hb : ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = t.toNat) :
+    ((drvTargets ir (drvInp plan)).directProFor t.toNat == 0xFFFFFFFF) = false ∧
+      ∃ i, i < (drvInp plan).headers.size ∧ ((drvInp plan).block i).startPc.toNat = t.toNat ∧
+        proIdAt ir (drvInp plan) i = some ((drvTargets ir (drvInp plan)).directProFor t.toNat) := by
+  obtain ⟨i, hi, hst⟩ := hb
+  have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
+  have hsp : (drvInp plan).headers[i]!.startPc.toNat = t.toNat := by rw [ofPlan_header plan i hi]; exact hst
+  have hfit : fixedIds ir (drvInp plan) + (drvPro ir (drvInp plan)).2 < 2 ^ 32 := by
+    have h1 := (hotStart_ok ir (drvInp plan)).proBase
+    have h2 := (frontW ir (drvInp plan)).size
+    have h3 := (small_of_reach (tail_all h).reach h.small).1
+    unfold proBound at h1
+    omega
+  have hok := X64DirectPro.buildDirectProMap_ok ir (drvInp plan).headers (fixedIds ir (drvInp plan)) hfit
+  obtain ⟨p, h1, h2, -, h3⟩ := hok.2.2.2.2 pc i t hpc hop htn hne hi' hsp
+  have hsz : (drvPro ir (drvInp plan)).1.size = ir.numSlots := hok.1
+  have hdp : (drvTargets ir (drvInp plan)).directProFor t.toNat = p := by
+    unfold FixedTargets.directProFor drvTargets
+    dsimp only
+    rw [dif_pos (by rw [hsz]; exact htn), ← getElem!_pos _ _ (by rw [hsz]; exact htn)]
+    exact h2
+  have hpne : p ≠ 0xFFFFFFFF := (proIdAt_some ir (drvInp plan) h1).2.1
+  refine ⟨by rw [hdp]; exact beq_eq_false_iff_ne.mpr hpne, i, hi', by rw [ofPlan_block plan i hi]; exact hst, ?_⟩
+  rw [hdp]; exact h1
 
 /-- **A direct call at the end of its block.** `hret` says that the code behind it is a return address. -/
-theorem call_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir)
+theorem call_run {t : UInt32} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
+    (hpro0 : ∀ i, i < (drvInp plan).headers.size → proIdAt ir (drvInp plan) i ≠ none → clearAt ir (drvInp plan) i = 0)
+    (hblk : ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = t.toNat)
+    (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir)
     (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
-    {t : UInt32} {cu bmax : Nat} (hlast : cu + 1 = bmax)
+    {cu bmax : Nat} (hlast : cu + 1 = bmax)
     (hop : ir.getSlot st.vm.pc = .callImm t)
     (hok : (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty) = false)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -305,55 +317,39 @@ theorem call_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : Targ
   have htn : t.toNat < ir.numSlots := by
     have := (Bool.or_eq_false_iff.mp hok).1; simpa using this
   have hrf : bmax - min bmax (cu + 1) = 0 := by omega
-  have eT : (resolveJumpTarget s.targets t.toNat).toNat = t.toNat := by
-    rw [jumpId_eq h hT]; exact ite_eq_left htn
-  have eS : slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s =
-      (s.stubFor (.direct (resolveJumpTarget s.targets t.toNat))).1.withCb fun b =>
-        emitCallFixup (emitMov32ri b rcx st.vm.pc.toUInt32)
-          (s.stubFor (.direct (resolveJumpTarget s.targets t.toNat))).2 := by
-    unfold slotOut
-    rw [hop]
-    unfold emitX64Op
-    simp only [hok, hrf, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
-  rw [eS] at ext htk hret
-  generalize hct : resolveJumpTarget s.targets t.toNat = callee at eT ext htk hret
-  have hstub := thunk_of_stubFor (ir := ir) (plan := plan) s (.direct callee) 
-    ((inferInstance : Walk 0 _ (EmitState.withCb _ _)).tasks.trans htk)
-  rw [offAt, X64LayoutProofs.withCb_cb, X64DriverWalk.stubFor_cb] at hret
-  rw [X64LayoutProofs.withCb_cb, X64DriverWalk.stubFor_cb] at ext
-  generalize (s.stubFor (.direct callee)).2 = tid at hstub ext hret
-  have hcl : callee.toNat < (compileX64CodeBuf ir plan).2.size := by
-    have := (compiled_jump h t.toNat).1; rw [jumpId, ite_eq_left htn] at this; rw [eT]; exact this
-  have hci : land ir plan callee < (compileX64 ir plan).code.size := by
-    have := (compiled_jump h t.toNat).2.2; rw [jumpId, ite_eq_left htn] at this
-    show x64RemapOff _ _ _ < _; rw [eT]; exact this
-  obtain ⟨T1, T2⟩ := compiled_directThunk h (st.vm.pc + 1) hstub hcl
-  rw [hcfg] at T1
-  obtain ⟨t1, t2⟩ := itemsAt_append.mp T1
+  have hne : (ir.getSlot t.toNat == .empty) = false := (Bool.or_eq_false_iff.mp hok).2
   obtain ⟨D1, D2⟩ := compiled_depthPad h
-  have E := callSite_emits s.cb st.vm.pc.toUInt32 tid 0
-  simp only [beq_self_eq_true, ↓reduceIte] at E
-  have hts : tid.toNat < (compileX64CodeBuf ir plan).2.size ∧
-      (compileX64CodeBuf ir plan).2[tid.toNat]!.toNat ≤ (compileX64CodeBuf ir plan).1.bytes.size := by
-    obtain ⟨u, L⟩ := compiled_shared h hstub
-    exact ⟨L.lt, L.valid.1⟩
-  obtain ⟨I, eO⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2) (ptid := (mkFixedTargets ir.numSlots).pcTable)
-    E hw (wf_compiled h) ext (fun opc x hx => by
-      have : x = tid := by
-        simp only [callSiteItems, optIns, beq_self_eq_true, ↓reduceIte, List.nil_append, List.mem_cons, reduceCtorEq,
-          List.not_mem_nil, or_false, false_or, Item.rel.injEq] at hx
-        exact hx.2
-      rw [this]; exact hts)
-  rw [eO] at hret
   have hepi : land ir plan (ir.numSlots + 0).toUInt32 < (compileX64 ir plan).code.size := by
     rw [land_fixed h (by decide)]; exact (compiled_epilogue h).inside
-  have key := callImm_live (sys := sys) (refund := 0) hwf hroom himg rfl rfl hir.callDepth_lt
+  obtain ⟨hpr, idx, hidx, hsp, hpid⟩ := directProFor_valid h hs hpc hop htn hne hblk
+  rw [← hT] at hpr hpid
+  have eS : slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s =
+      s.withCb fun b => emitCallFixup (emitMov32ri b rcx st.vm.pc.toUInt32) (s.targets.directProFor t.toNat) := by
+    unfold slotOut; rw [hop]; unfold emitX64Op
+    simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+  rw [eS] at ext hret
+  rw [offAt, X64LayoutProofs.withCb_cb] at hret
+  rw [X64LayoutProofs.withCb_cb] at ext
+  obtain ⟨hproI, hpidIn, hfall, hpidLt, hpidVal⟩ := compiled_directPro h hs hidx hpid (hpro0 idx hidx (by rw [hpid]; simp))
+  rw [hcfg] at hproI hfall
+  rw [hsp] at hfall
+  generalize s.targets.directProFor t.toNat = pid at ext hret hproI hpidIn hfall hpidLt hpidVal
+  have E := callSite_emits s.cb st.vm.pc.toUInt32 pid 0
+  simp only [beq_self_eq_true, ↓reduceIte] at E
+  obtain ⟨I, eO⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2)
+    (ptid := (mkFixedTargets ir.numSlots).pcTable) E hw (wf_compiled h) ext (fun opc x hx => by
+      have : x = pid := by
+        simp only [callSiteItems, optIns, beq_self_eq_true, ↓reduceIte, List.nil_append, List.mem_cons,
+          reduceCtorEq, List.not_mem_nil, or_false, false_or, Item.rel.injEq] at hx
+        exact hx.2
+      rw [this]; exact ⟨hpidLt, hpidVal⟩)
+  rw [eO] at hret
+  obtain ⟨eR, RR, hre⟩ := hret
+  rw [← hfall]
+  exact callImm_live (sys := sys) (refund := 0) hwf hroom himg rfl rfl hir.callDepth_lt
     (by rw [hir.noGaps]; exact hir.frameSize_lt) (by decide) hcu hpc hcold hop
-    (toUInt32_toNat_of_lt (by omega)).symm hok hL I t1 D1 T2 D2 hci hepi hret
-    ⟨_, rfl, popItems_inside t2, t2, fun hx => (by cases hx), fun _ _ e => (by cases e; exact ⟨t, hop, by rw [eT]⟩)⟩ (epilogueAt_compiled h)
-  have eF : finalAt ir plan t.toNat = land ir plan callee := by unfold land landing finalAt; rw [eT]
-  rw [eF]
-  exact key
+    (toUInt32_toNat_of_lt (by omega)).symm hok hL I hproI D1 hpidIn D2 hepi
+    ⟨eR, RR, hre⟩ ⟨offAt ir plan eR, hre, RR.inside h hs, trivial, fun hx => (by cases hx)⟩ (epilogueAt_compiled h)
 
 theorem epi_inside (h : DriverFits ir plan) :
     land ir plan (ir.numSlots + 0).toUInt32 < (compileX64 ir plan).code.size := by
@@ -370,7 +366,7 @@ theorem fixed_target (h : DriverFits ir plan) {k : Nat} (hk : k ≤ 18) :
 theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir : TargetIrWf ir)
     (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
     {cu bmax : Nat} (hlt : cu + 1 ≤ bmax) (hb : bmax < 2 ^ 31) (hop : ir.getSlot st.vm.pc = .exit)
-    (hleaf : plan.hasInternalCalls = false → st.vm.frames = #[]) (hleft : st.vm.frames.size > 0 → LeftAlone (ThunkAt ir plan a.codeBase) st.vm)
+    (hleaf : plan.hasInternalCalls = false → st.vm.frames = #[])
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hT : s.targets = drvTargets ir (drvInp plan)) (hw : CodeBufFixupsWf s.cb)
     (ext : X64Ext (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s).cb (compileX64CodeBuf ir plan).1)
@@ -446,12 +442,12 @@ theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir 
     have I := E.link (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable hw ext
       (wf_compiled h) (fun opc t ht => by
         have e' : t = tid := by
-          unfold exitNestedItems optIns at ht
+          unfold exitNestedItems exitPopRetItems optIns at ht
           split at ht <;>
             simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq,
               false_or, Item.rel.injEq] at ht <;> exact ht.2
         rw [e']; exact hid)
-    rcases exit_live (sys := sys) hwf hroom himg (by omega) (retSites h hs a) hleft hcu hpc hcold hop hpc32 hL I X1 X2
+    rcases exit_live (sys := sys) hwf hroom himg (by omega) (retSites h hs a) hcu hpc hcold hop hpc32 hL I X1 X2
       (epi_inside h) (epilogueAt_compiled h) with ⟨-, h1, h2⟩ | ⟨h0, h1, h2⟩
     · exact .inl ⟨h1, h2⟩
     · refine .inr ⟨h0, h1, h2.mono ?_⟩

@@ -196,31 +196,43 @@ def lookupCallPc (b : CodeBuf) (pc : X64Reg) (table : UInt32) : CodeBuf :=
   let b := b.withBytes fun bytes => bytes.set! skip delta
   emitPop64 b r11
 
-/-- Emit caller-side uniform 96-byte RSB call frame setup and PC dispatch.
+/-- Exact byte displacement from the end of `lea rcx, [rip + disp32]` to the instruction
+    immediately after `emitX64RsbCallPcTableSeq` (`jmp rdx`). Zero relaxable fixups appear inside
+    the sequence, so this displacement is completely fixed by `step`. -/
+@[inline] def rsbAfterDisp (step : Int32) : Int32 :=
+  if step == 0 then 159
+  else if -128 ≤ step.toInt && step.toInt ≤ 127 then 167
+  else 173
+
+/-- Emit caller-side uniform 112-byte RSB call frame setup and PC dispatch ; the callee's `exit` takes the frame off.
     - Entry: `rax = old_depth` (depth check already passed!), `rdx = tgtPc` (`0 ≤ tgtPc < numSlots`),
       guest regs live, `rsp ≡ 0 mod 16`.
+    - Pushes the return IP (`after`) above `r11..rbp` + 64-byte header so `EXIT` unwinds identically
+      for direct, indirect (`callReg`) and mid-block calls.
     - Positive `.pc_table[tgtPc]` (`0x40000000 ||| wordOff`) routes through `coldMidShared` passing
       `poolByteOff` and `tgtPc` in the callee's `[callee_rsp + 16/24]` slots (`0` interior code/fixups!).
     - Negative `.pc_table[tgtPc]` jumps directly to the hot `.directLeader` `MachBlock`. -/
 def emitX64RsbCallPcTableSeq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
     (pcTableTgt coldMidSharedTgt : UInt32) : CodeBuf :=
   let step := x64CallFrameStep ver cfg
+  let b := emitLeaRipRel b rcx (rsbAfterDisp step)
+  let b := emitPush64 b rcx
   let b := emitPush64 b r11
   let b := emitPush64 b r12
   let b := emitPush64 b r13
   let b := emitPush64 b r14
   let b := emitPush64 b rbp
-  let b := emitAlu64ri32 b .sub rsp calleeHeaderBytes
-  -- Caller header sits at `rsp + 88`; `rdx` (`tgtPc`) is untouched across frame setup!
-  let b := emitMov64rm b rcx rsp 96
-  let b := emitMov64mr b rsp 0 rcx
-  let b := emitMov64rm b rcx rsp 136
-  let b := emitMov64mr b rsp 40 rcx
+  let b := emitAlu64ri32 b .sub rsp (calleeHeaderBytes + 16)
+  -- Caller frame sits at `rsp + 112` (8 retIp + 40 saves + 64 header = 112 B, `rsp ≡ 0 mod 16`).
+  let b := emitMov64rm b rcx rsp (112 + frameOffCtx)
+  let b := emitMov64mr b rsp frameOffCtx rcx
+  let b := emitMov64rm b rcx rsp (112 + frameOffEntryRsp)
+  let b := emitMov64mr b rsp frameOffEntryRsp rcx
   let b := emitAlu64ri32 b .add rax 1
-  let b := emitMov64mr b rsp 32 rax
-  let b := emitMov64rm b rcx rsp 120
+  let b := emitMov64mr b rsp frameOffCallDepth rax
+  let b := emitMov64rm b rcx rsp (112 + frameOffGuestR10)
   let b := if step == 0 then b else emitAlu64ri32 b .add rcx step
-  let b := emitMov64mr b rsp 24 rcx
+  let b := emitMov64mr b rsp frameOffGuestR10 rcx
   let b := if step == 0 then b else emitAlu64ri32 b .add rbp step
   -- Resolve `.pc_table[rdx]`: negative = `.directLeader` hot block, positive = tagged `ColdOp64` mid-block/empty!
   let b := lookupCallPc b rdx pcTableTgt
@@ -236,8 +248,8 @@ def emitX64RsbCallPcTableSeq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
   let coldOff := b.bytes.size
   let b := emitAlu32ri32 b .and rax 0x3FFFFFFF
   let b := emitShift64imm b .shl rax 3
-  let b := emitMov64mr b rsp 8 rax
-  let b := emitMov64mr b rsp 16 rdx
+  let b := emitMov64mr b rsp 16 rax
+  let b := emitMov64mr b rsp 24 rdx
   let b := emitLeaRipFixup b rdx coldMidSharedTgt
   let callOff := b.bytes.size
   let jnsDelta : Int := (coldOff : Int) - ((jnsOff + 2 : Nat) : Int)
@@ -245,14 +257,7 @@ def emitX64RsbCallPcTableSeq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
   let b := b.withBytes fun bytes0 =>
     let bytes1 := bytes0.set! (jnsOff + 1) (Int8.ofInt jnsDelta).toUInt8
     bytes1.set! (jmpOff + 1) (Int8.ofInt jmpDelta).toUInt8
-  -- Native hardware `CALL rdx`!
-  let b := emitCallReg b rdx
-  let b := emitAlu64ri32 b .add rsp calleeHeaderBytes
-  let b := emitPop64 b rbp
-  let b := emitPop64 b r14
-  let b := emitPop64 b r13
-  let b := emitPop64 b r12
-  emitPop64 b r11
+  emitJmpReg b rdx
 
 /-- Both entries receive EAX = stream offset. OOC arrives by JMP and
     restores the entry debit. Deopt arrives by CALL and keeps a refund. -/
@@ -658,6 +663,12 @@ def emitX64ColdMidCases (bias : Nat) (st : CodeBuf × Array UInt32) (mc : X64Col
   let b := emitJccFixup b .e lblMidExitTop
   let b := emitX64ReloadGuestRegs bias b
   let b := emitAlu64ri32 b .add rsp 8
+  let b := emitAlu64ri32 b .add rsp (calleeHeaderBytes + 16)
+  let b := emitPop64 b rbp
+  let b := emitPop64 b r14
+  let b := emitPop64 b r13
+  let b := emitPop64 b r12
+  let b := emitPop64 b r11
   let b := emitRet b
   b.recordTarget o nextExit
 

@@ -6,7 +6,7 @@ import Trjitt.Backend.X64CallSaves
 `Between` is the state between two slots with everything a call or a return needs: the
 block-boundary relation (whose `FramesMapped` is the host call stack), the loaded image, the C
 caller's saved registers, the window tables, and a bound on the guest call depth. A direct call
-goes through its site and the callee's shared thunk (`callImm_called`).
+goes through its site and the callee's prologue (`callImm_called`).
 -/
 
 namespace Trjitt.Backend.X64OpSimCall
@@ -75,26 +75,25 @@ def callSiteItems (pc32 : UInt32) (refund : Nat) (stub : UInt32) : List Item :=
 def callBackItems (refund : Nat) : List Item :=
   optIns (refund == 0) (alu64ri32 .sub x64Cu (Int32.ofInt refund))
 
-/-- The thunk before its pushes: call depth against the limit. -/
+/-- The prologue before its pushes: call depth against the limit. -/
 def thunkGuard (maxD : Int32) (fault : UInt32) : List Item :=
   [.ins (mov64rm rax rsp 48), .ins (alu64ri32 .cmp rax maxD), .rel [0x0F#8, 0x83#8] fault]
 
-/-- The saves, as items. -/
-def pushItems (m : UInt8) : List Item := (savedRegs m).map fun r => .ins (Trjitt.Emit.X64Encoder.push64 r)
+/-- The saves of a call, as items. -/
+def pushItems : List Item := ([r11, r12, r13, r14, rbp] : List X64Reg).map fun r => .ins (Trjitt.Emit.X64Encoder.push64 r)
 
-/-- The callee's header up to its `r10`. -/
-def thunkHead (m : UInt8) : List Item :=
-  [.ins (alu64ri32 .sub rsp (saveGap m)),
-   .ins (mov64rm rcx rsp 112), .ins (mov64mr rsp 0 rcx),
-   .ins (mov64rm rcx rsp 152), .ins (mov64mr rsp 40 rcx),
-   .ins (alu64ri32 .add rax 1), .ins (mov64mr rsp 32 rax),
-   .ins (mov64rm rcx rsp 136)]
+/-- The callee's header: room for it, then `ctx`, `entry`, `depth + 1` and `r10` from the caller's. -/
+def proHead : List Item :=
+  [.ins (alu64ri32 .sub rsp (calleeHeaderBytes + 16)),
+   .ins (mov64rm rcx rsp (112 + frameOffCtx)), .ins (mov64mr rsp frameOffCtx rcx),
+   .ins (mov64rm rcx rsp (112 + frameOffEntryRsp)), .ins (mov64mr rsp frameOffEntryRsp rcx),
+   .ins (alu64ri32 .add rax 1), .ins (mov64mr rsp frameOffCallDepth rax),
+   .ins (mov64rm rcx rsp (112 + frameOffGuestR10))]
 
-/-- The shared thunk of a callee before its `call`; it saves the registers in `m`. -/
-def thunkItems (m : UInt8) (maxD step : Int32) (fault callee : UInt32) : List Item :=
-  thunkGuard maxD fault ++ (pushItems m ++ (thunkHead m ++ (optIns (step == 0) (alu64ri32 .add rcx step) ++
-    (.ins (mov64mr rsp 24 rcx) ::
-      (optIns (step == 0) (alu64ri32 .add rbp step) ++ [.rel [0xE8#8] callee])))))
+/-- The prologue of a direct callee: `emitX64CalleePrologue`. -/
+def proItems (maxD step : Int32) (fault : UInt32) : List Item :=
+  thunkGuard maxD fault ++ (pushItems ++ (proHead ++ (optIns (step == 0) (alu64ri32 .add rcx step) ++
+    (.ins (mov64mr rsp frameOffGuestR10 rcx) :: optIns (step == 0) (alu64ri32 .add rbp step)))))
 
 theorem optRefund_zero (refund : Nat) (h : (refund == 0) = true) :
     (Int32.ofInt (refund : Int)).toBitVec.signExtend 64 = 0#64 := by
@@ -115,64 +114,57 @@ def calleeGprs (a : X64Abi) (g : Gprs) (q : Nat) (depth r10 step refund : BitVec
     r15 := g.r15 + refund
     rsp := a.stackBase.add q }
 
-/-- What a direct call leaves at the callee's `rsp = stackBase + q`, below the registers it saved. -/
-def directHead (a : X64Abi) (q kRet kSite : Nat) (ctx depth r10 entry step : BitVec 64) :
+/-- What a direct call leaves at the callee's `rsp = stackBase + q`, below the saved registers. -/
+def directHead (a : X64Abi) (q kSite : Nat) (ctx depth r10 entry step : BitVec 64) :
     List Fact :=
-  [.w64 (.stk q) (a.codeBase.add kRet), .w64 (.stk (q + 8)) ctx, .w64 (.stk (q + 32)) (r10 + step),
+  [.w64 (.stk (q + 8)) ctx, .w64 (.stk (q + 32)) (r10 + step),
    .w64 (.stk (q + 40)) (depth + 1#64), .w64 (.stk (q + 48)) entry,
    .w64 (.stk (q + 104)) (a.codeBase.add kSite)]
 
-/-- The registers of the caller, saved from the top. -/
-def directFrame (a : X64Abi) (m : UInt8) (g : Gprs) (q kRet kSite : Nat) (ctx depth r10 entry step : BitVec 64) :
+/-- The registers of the caller, saved from the top (`[q+64..96]` = `rbp..r11`, `[q+104]` = `kSite`). -/
+def directFrame (a : X64Abi) (g : Gprs) (q kSite : Nat) (ctx depth r10 entry step : BitVec 64) :
     List Fact :=
-  directHead a q kRet kSite ctx depth r10 entry step ++ savedFacts g.get (q + 104) (savedRegs m)
+  directHead a q kSite ctx depth r10 entry step ++ savedFacts g.get (q + 104) [r11, r12, r13, r14, rbp]
 
 /-- The caller's header at `rsp = stackBase + p`. -/
 def callerHeader (p : Nat) (ctx depth r10 entry : BitVec 64) : List Fact :=
   [.w64 (.stk (p + 8)) ctx, .w64 (.stk (p + 32)) r10, .w64 (.stk (p + 40)) depth,
    .w64 (.stk (p + 48)) entry]
 
-theorem saveGap_sext (m : UInt8) : (saveGap m).toBitVec.signExtend 64 = BitVec.ofNat 64 (96 - 8 * (savedRegs m).length) :=
-  sext_ofInt_nat _ (by omega)
-
 /-- `kclear` in front of a list whose words are all known to lie higher. -/
 macro "kclearP " h:term : tactic =>
   `(tactic| (repeat (first | refine clear_ss ?_ ?_ | exact $h _ (by omega))
              all_goals omega))
 
-/-- **A direct call runs to the callee's first instruction**: site, shared thunk, frame. -/
-theorem callDirect_run {prof : Profile} {a : X64Abi} {img : ByteArray} {q : Nat} {s0 : State} {m : UInt8}
-    {off : UInt32 → Nat} {kS : Nat} {pc32 stub fault callee : UInt32} {refund : Nat}
+/-- **A direct call runs through the callee's prologue** and stands behind it, at the callee's first block. -/
+theorem callDirect_run {prof : Profile} {a : X64Abi} {img : ByteArray} {q : Nat} {s0 : State}
+    {off : UInt32 → Nat} {kS : Nat} {pc32 stub fault : UInt32} {refund : Nat}
     {maxD step : Int32} {ctx depth r10v entry : BitVec 64}
     (z : RunIn prof a img (q + 112) s0) (hrip : s0.cpu.rip = a.codeBase.add kS)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 112))
     (hH : Held a s0.proc.mm.mem (callerHeader (q + 112) ctx depth r10v entry))
     (hsite : ItemsAt img off kS (callSiteItems pc32 refund stub))
-    (hthunk : ItemsAt img off (off stub) (thunkItems m maxD step fault callee))
-    (hstub : off stub < img.size) (hfault : off fault < img.size) (hcallee : off callee < img.size)
+    (hpro : ItemsAt img off (off stub) (proItems maxD step fault))
+    (hstub : off stub < img.size) (hfault : off fault < img.size)
     (hd : depth.toNat < (maxD.toBitVec.signExtend 64).toNat) :
-    ExecReach prof s0 (CS a q (q + 112) false s0 (off callee)
+    ExecReach prof s0 (CS a q (q + 112) false s0 (off stub + itemsLen (proItems maxD step fault))
       (calleeGprs a s0.cpu.gpr q depth r10v (step.toBitVec.signExtend 64)
         ((Int32.ofInt refund).toBitVec.signExtend 64))
-      (directFrame a m s0.cpu.gpr q (off stub + itemsLen (thunkItems m maxD step fault callee))
+      (directFrame a s0.cpu.gpr q
         (kS + itemsLen (callSiteItems pc32 refund stub)) ctx depth r10v entry
         (step.toBitVec.signExtend 64))) := by
-  obtain ⟨hl5, hnsp⟩ := savedRegs_spec m
-  have hge := saveGap_sext m
   unfold callerHeader at hH
   have h0 := CS.start (lo := q) (c := false) z hrip hH
   obtain ⟨c1, hsite⟩ := hsite
   obtain ⟨c2, c3⟩ := itemsAt_append.mp hsite
   obtain ⟨c3, -⟩ := c3
-  obtain ⟨hguard, htail⟩ := itemsAt_append.mp hthunk
+  obtain ⟨hguard, htail⟩ := itemsAt_append.mp hpro
   obtain ⟨hpush, htail⟩ := itemsAt_append.mp htail
   obtain ⟨hhead, htail⟩ := itemsAt_append.mp htail
-  obtain ⟨hstep1, d17, htail⟩ := itemsAt_append.mp htail |>.imp_right id
-  obtain ⟨hstep2, hcall⟩ := itemsAt_append.mp htail
-  obtain ⟨dcall, -⟩ := hcall
+  obtain ⟨hstep1, d17, hstep2⟩ := itemsAt_append.mp htail
   simp only [thunkGuard, ItemsAt] at hguard
   obtain ⟨t1, t2, t3, -⟩ := hguard
-  simp only [thunkHead, ItemsAt] at hhead
+  simp only [proHead, ItemsAt] at hhead
   obtain ⟨t9, t10, t11, t12, t13, t14, t15, t16, -⟩ := hhead
   have hsp' : s0.cpu.gpr.rsp = a.stackBase.add (q + 112) := hsp
   krun h0.mov32ri z rcx pc32 c1 => s1 h1
@@ -183,15 +175,14 @@ theorem callDirect_run {prof : Profile} {a : X64Abi} {img : ByteArray} {q : Nat}
     (eas 48) t1 => s4 h4
   kruns ExecReach.of_steps (h4.cmpJae_f z rax maxD (off fault) hfault t2 t3 hd) => s5 h5
   replace h5 := h5.cast (k' := off stub + itemsLen (thunkGuard maxD fault)) (by unfold thunkGuard; klen) rfl (fun _ hf => hf)
-  kruns pushes_run z s0.cpu.gpr.get (savedRegs m) (q + 104) _ _ _ _ h5 (fun r hr => ⟨fun e => hnsp (e ▸ hr), by
-      revert hr; unfold savedRegs
-      simp only [List.mem_filterMap, List.mem_cons, List.not_mem_nil, or_false]
-      rintro ⟨x, rfl | rfl | rfl | rfl | rfl, hx⟩ <;> (split at hx <;> first | (injection hx with hx; subst hx; rfl) | cases hx)⟩)
-    rfl (by omega) (by omega) (fun x hx => by kclear) hpush => s8 h8
-  -- the saved words come last from here on, so that the lists of the later steps stay explicit
-  have hP : ∀ x, x + 8 ≤ q + 64 → Clear 8 (.stk x) (savedFacts s0.cpu.gpr.get (q + 104) (savedRegs m)) := fun x hx =>
-    savedFacts_clear _ _ _ (by omega)
-  generalize hPe : savedFacts s0.cpu.gpr.get (q + 104) (savedRegs m) = P at h8 hP
+  unfold pushItems at hpush
+  kruns pushes_run z s0.cpu.gpr.get [r11, r12, r13, r14, rbp] (q + 104) _ _ _ _ h5 (fun r hr => by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
+      rcases hr with rfl | rfl | rfl | rfl | rfl <;> exact ⟨by decide, rfl⟩)
+    rfl (by simp only [List.length_cons, List.length_nil]; omega) (by omega) (fun x hx => by kclear) hpush => s8 h8
+  have hP : ∀ x, x + 8 ≤ q + 64 → Clear 8 (.stk x) (savedFacts s0.cpu.gpr.get (q + 104) [r11, r12, r13, r14, rbp]) := fun x hx =>
+    savedFacts_clear _ _ _ (by simp only [List.length_cons, List.length_nil]; omega)
+  generalize hPe : savedFacts s0.cpu.gpr.get (q + 104) [r11, r12, r13, r14, rbp] = P at h8 hP
   replace h8 := h8.cast rfl rfl (F' := .w64 (.stk (q + 104)) (a.codeBase.add (kS + itemsLen (callSiteItems pc32 refund stub))) ::
       .w64 (.stk (q + 120)) ctx :: .w64 (.stk (q + 144)) r10v :: .w64 (.stk (q + 152)) depth :: .w64 (.stk (q + 160)) entry :: P) (by
     have k1 : kS + itemsLen (callSiteItems pc32 refund stub) = kS + (mov32ri rcx pc32).length +
@@ -207,49 +198,44 @@ theorem callDirect_run {prof : Profile} {a : X64Abi} {img : ByteArray} {q : Nat}
     · exact .inr (.inr (.inr (.inr (.inl h))))
     · exact .inr (.inr (.inr (.inr (.inr (.inl h)))))
     · exact .inl h)
-  krun h8.subri z rsp (saveGap m) t9 => s11 h11
-  have esp : a.stackBase.add (q + 104 - 8 * (savedRegs m).length) - (saveGap m).toBitVec.signExtend 64 =
-      a.stackBase.add (q + 8) := by
-    rw [hge, addr_add_sub _ _ _ (by omega)]
-    exact congrArg _ (by omega)
+  krun h8.subri z rsp (calleeHeaderBytes + 16) t9 => s11 h11
+  have e64 : (calleeHeaderBytes + 16 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 64 := by decide +kernel
+  have esp : a.stackBase.add (q + 104 - 8 * [r11, r12, r13, r14, rbp].length) - (calleeHeaderBytes + 16 : Int32).toBitVec.signExtend 64 =
+      a.stackBase.add q := by
+    rw [e64, addr_add_sub _ _ _ (by simp only [List.length_cons, List.length_nil]; omega)]
+    exact congrArg _ (by simp only [List.length_cons, List.length_nil]; omega)
   rw [esp] at h11
-  krun h11.load z rcx rsp 112 (.stk (q + 120)) ctx (by kmem)
-    (eas 112) t10 => s12 h12
-  krun h12.store z rsp 0 rcx (.stk (q + 8)) (show q + 8 + 8 ≤ _ by have := z.hi; omega)
-    ⟨by omega, by omega⟩ (by kclearP hP) (eas 0) t11 => s13 h13
-  krun h13.load z rcx rsp 152 (.stk (q + 160)) entry (by kmem)
-    (eas 152) t12 => s14 h14
-  krun h14.store z rsp 40 rcx (.stk (q + 48)) (show q + 48 + 8 ≤ _ by have := z.hi; omega)
-    ⟨by omega, by omega⟩ (by kclearP hP) (eas 40) t13 => s15 h15
+  krun h11.load z rcx rsp (112 + frameOffCtx) (.stk (q + 120)) ctx (by kmem)
+    (eas 120) t10 => s12 h12
+  krun h12.store z rsp frameOffCtx rcx (.stk (q + 8)) (show q + 8 + 8 ≤ _ by have := z.hi; omega)
+    ⟨by omega, by omega⟩ (by kclearP hP) (eas 8) t11 => s13 h13
+  krun h13.load z rcx rsp (112 + frameOffEntryRsp) (.stk (q + 160)) entry (by kmem)
+    (eas 160) t12 => s14 h14
+  krun h14.store z rsp frameOffEntryRsp rcx (.stk (q + 48)) (show q + 48 + 8 ≤ _ by have := z.hi; omega)
+    ⟨by omega, by omega⟩ (by kclearP hP) (eas 48) t13 => s15 h15
   krun h15.addri z rax 1 t14 => s16 h16
-  krun h16.store z rsp 32 rax (.stk (q + 40)) (show q + 40 + 8 ≤ _ by have := z.hi; omega)
-    ⟨by omega, by omega⟩ (by kclearP hP) (eas 32) t15 => s17 h17
-  krun h17.load z rcx rsp 136 (.stk (q + 144)) r10v (by kmem)
-    (eas 136) t16 => s18 h18
-  replace h18 := h18.cast (k' := off stub + itemsLen (thunkGuard maxD fault) + itemsLen (pushItems m) + itemsLen (thunkHead m))
-    (by unfold thunkHead pushItems; klen) rfl (fun _ hf => hf)
+  krun h16.store z rsp frameOffCallDepth rax (.stk (q + 40)) (show q + 40 + 8 ≤ _ by have := z.hi; omega)
+    ⟨by omega, by omega⟩ (by kclearP hP) (eas 40) t15 => s17 h17
+  krun h17.load z rcx rsp (112 + frameOffGuestR10) (.stk (q + 144)) r10v (by kmem)
+    (eas 144) t16 => s18 h18
+  replace h18 := h18.cast (k' := off stub + itemsLen (thunkGuard maxD fault) + itemsLen pushItems + itemsLen proHead)
+    (by unfold proHead pushItems; klen) rfl (fun _ hf => hf)
   kruns h18.optAdd z _ rcx step (optStep_zero step) hstep1 => s19 h19
-  krun h19.store z rsp 24 rcx (.stk (q + 32)) (show q + 32 + 8 ≤ _ by have := z.hi; omega)
-    ⟨by omega, by omega⟩ (by kclearP hP) (eas 24) d17 => s20 h20
+  krun h19.store z rsp frameOffGuestR10 rcx (.stk (q + 32)) (show q + 32 + 8 ≤ _ by have := z.hi; omega)
+    ⟨by omega, by omega⟩ (by kclearP hP) (eas 32) d17 => s20 h20
   kruns h20.optAdd z _ rbp step (optStep_zero step) hstep2 => s21 h21
-  krun h21.call z (off callee) q rfl (by omega) (by omega) (by kclearP hP) hcallee dcall => s22 h22
-  refine ExecReach.refl (h22.cast rfl ?_ ?_)
+  refine ExecReach.refl (h21.cast ?_ ?_ ?_)
+  · unfold proItems; klen
   · unfold calleeGprs
     have e1 : (1 : Int32).toBitVec.signExtend 64 = 1#64 := by decide +kernel
     rw [e1]
-  · have k2 : off stub + itemsLen (thunkItems m maxD step fault callee) =
-        off stub + itemsLen (thunkGuard maxD fault) + itemsLen (pushItems m) + itemsLen (thunkHead m) +
-          itemsLen (optIns (step == 0) (alu64ri32 .add rcx step)) + (mov64mr rsp 24 rcx).length +
-          itemsLen (optIns (step == 0) (alu64ri32 .add rbp step)) + 5 := by
-      unfold thunkItems; klen
-    rw [k2]
-    intro f hf
+  · intro f hf
     unfold directFrame directHead at hf
     rw [hPe] at hf
     rcases List.mem_append.mp hf with hf | hf
     · simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl | rfl | rfl | rfl | rfl <;> kmem
-    · iterate 10 apply List.mem_cons_of_mem
+      rcases hf with rfl | rfl | rfl | rfl | rfl <;> kmem
+    · iterate 9 apply List.mem_cons_of_mem
       exact hf
 
 /-! ## The state between two slots, with everything a call or a return needs -/
@@ -459,14 +445,14 @@ theorem hostFrameTop_add (A : NativeArena) (bias : Nat) (r10 d : UInt64) :
 /-- **The callee is entered.** A run from a call slot that wrote only the new frame, left guest
     `r0..r9` alone, gave the refund back and moved `rbp` with `r10`, and whose frame is a header
     and a call record, stands between slots at the callee's first slot, one frame deeper. -/
-theorem Between.called {ir : PackedIrProg} {kd : CallKind} {q kS kT tgt refund : Nat} {s0 : State}
+theorem Between.called {ir : PackedIrProg} {kd : CallKind} {lo q kS kT tgt refund : Nat} {s0 : State}
     {g : Gprs} {F : List Fact} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
     (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + kd.bytes))
     (hq : q + kd.bytes + 264 ≤ a.stackDepth)
     (hdepth : st.vm.frames.size + 1 < cfg.maxCallDepth)
-    (hc : CS a q (q + kd.bytes) false s0 kT g F s)
+    (hc : CS a lo (q + kd.bytes) false s0 kT g F s)
     (hregs : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i))
     (hcu : g.get x64Cu = s0.cpu.gpr.get x64Cu + BitVec.ofNat 64 refund)
     (hrbp : g.get x64FrameTop =
@@ -546,23 +532,22 @@ theorem ofNat_succ64 (n : Nat) : BitVec.ofNat 64 n + 1#64 = BitVec.ofNat 64 (n +
   rw [BitVec.ofNat_add]
 
 /-- A saved register holds what the guest's call record says, or the pinned frame pointer. -/
-theorem savedVal_guest (h : Between prof a img ver cfg vmE bias ret thunk k st n s) {m : UInt8} {r : X64Reg} (hr : r ∈ savedRegs m) :
+theorem savedVal_guest (h : Between prof a img ver cfg vmE bias ret thunk k st n s) {r : X64Reg} (hr : r ∈ [r11, r12, r13, r14, rbp]) :
     s.cpu.gpr.get r = savedVal (a.site vmE bias ret thunk) (guestFrame st) r := by
   have hi : X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames (st.vm.getReg 10) s := h.rel.2
   have hg := h.rel.1.1.2.2
-  revert hr; unfold savedRegs
-  simp only [List.mem_filterMap, List.mem_cons, List.not_mem_nil, or_false]
-  rintro ⟨x, rfl | rfl | rfl | rfl | rfl, hx⟩ <;> (split at hx <;> first | (injection hx with hx; subst hx) | cases hx)
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
+  rcases hr with rfl | rfl | rfl | rfl | rfl
   · exact hg ⟨6, by decide⟩
   · exact hg ⟨7, by decide⟩
   · exact hg ⟨8, by decide⟩
   · exact hg ⟨9, by decide⟩
   · exact hi.top
 
-/-- **`callImm`, call depth in range.** From between slots at a direct call, the site and the
-    callee's shared thunk run to the callee's first slot, one guest frame deeper. -/
-theorem callImm_called {ir : PackedIrProg} {m : UInt8} {off : UInt32 → Nat} {kS tgt refund : Nat} {s0 : State}
-    {pc32 stub fault callee : UInt32} (hwf : AbiWf a) (hroom : StackRoom a cfg)
+/-- **`callImm`, call depth in range.** From between slots at a direct call, the site and the callee's prologue
+    run to the callee's first slot, one guest frame deeper. -/
+theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {kS tgt refund : Nat} {s0 : State}
+    {pc32 stub fault : UInt32} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
     (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
     (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
@@ -570,16 +555,16 @@ theorem callImm_called {ir : PackedIrProg} {m : UInt8} {off : UInt32 → Nat} {k
     (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hdepth : ¬ st.vm.frames.size + 1 ≥ cfg.maxCallDepth)
     (hsite : ItemsAt img off kS (callSiteItems pc32 refund stub))
-    (hthunk : ItemsAt img off (off stub) (thunkItems m
-      (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault callee))
-    (hstub : off stub < img.size) (hfault : off fault < img.size) (hcallee : off callee < img.size)
+    (hpro : ItemsAt img off (off stub) (proItems
+      (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault))
+    (hstub : off stub < img.size) (hfault : off fault < img.size)
     (hret : ret (st.vm.pc + 1)
       (a.codeBase.add (kS + itemsLen (callSiteItems pc32 refund stub))))
-    (hth : thunk (.direct m (st.vm.pc + 1)) (a.codeBase.add (off stub + itemsLen (thunkItems m
-      (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg)
-      fault callee)))) :
+    (hth : thunk .direct
+      (a.codeBase.add (kS + itemsLen (callSiteItems pc32 refund stub)))) :
     ExecReach prof s0 (fun s =>
-      Between prof a img ver cfg vmE bias ret thunk (off callee) { vm := calledVm ir st tgt } 0 s ∧
+      Between prof a img ver cfg vmE bias ret thunk (off stub + itemsLen (proItems
+        (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault)) { vm := calledVm ir st tgt } 0 s ∧
       ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ p + 264 ≤ a.stackDepth ∧ Wrote (Zone a 0 p false) s0 s) := by
   obtain ⟨p, hsp, hp1, hp2, hH⟩ := h.sp hwf hroom
   have hroom' := hroom
@@ -589,26 +574,23 @@ theorem callImm_called {ir : PackedIrProg} {m : UInt8} {off : UInt32 → Nat} {k
   obtain ⟨q, rfl⟩ : ∃ q, p = q + 112 := ⟨p - 112, by omega⟩
   have z : RunIn prof a img (q + 112) s0 := ⟨hwf, h.env himg, by omega⟩
   have hsize : st.vm.frames.size < 2 ^ 64 := by omega
-  refine ExecReach.mono (callDirect_run z h.rip hsp hH hsite hthunk hstub hfault hcallee (by
+  refine ExecReach.mono (callDirect_run z h.rip hsp hH hsite hpro hstub hfault (by
     rw [maxDepth_sext _ hmax, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hsize]; omega)) fun s hc => ?_
   rw [callStep_sext ver cfg hfs, sext_ofInt_nat refund hrefund] at hc
-  have hF : ∀ o v, Fact.w64 (.stk o) v ∈ directFrame a m s0.cpu.gpr q _ _ a.ctx
+  have hF : ∀ o v, Fact.w64 (.stk o) v ∈ directFrame a s0.cpu.gpr q _ a.ctx
       (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase
       (callFrameBump ver cfg).toBitVec → load64 s.proc.mm.mem (a.stackBase.add o) = v :=
     fun o v hm => (hc.held _ hm).2
-  have hF' : ∀ d v, Fact.w64 (.stk (q + d)) v ∈ directFrame a m s0.cpu.gpr q _ _ a.ctx
+  have hF' : ∀ d v, Fact.w64 (.stk (q + d)) v ∈ directFrame a s0.cpu.gpr q _ a.ctx
       (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase
       (callFrameBump ver cfg).toBitVec →
       load64 s.proc.mm.mem ((a.stackBase.add q).add d) = v := fun d v hm => by
     rw [addr_add_add]; exact hF _ _ hm
-  have hr := h.rel.1.1.2.2
-  have hi : X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
-    (st.vm.getReg 10) s0 := h.rel.2
-  have head : ∀ {x y f}, f ∈ directHead a q x y a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase
-      (callFrameBump ver cfg).toBitVec → f ∈ directFrame a m s0.cpu.gpr q x y a.ctx (BitVec.ofNat 64 st.vm.frames.size)
+  have head : ∀ {y f}, f ∈ directHead a q y a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase
+      (callFrameBump ver cfg).toBitVec → f ∈ directFrame a s0.cpu.gpr q y a.ctx (BitVec.ofNat 64 st.vm.frames.size)
         (st.vm.getReg 10).toBitVec a.frameBase (callFrameBump ver cfg).toBitVec := fun h => List.mem_append_left _ h
   unfold directHead at head
-  refine ⟨h.called (kd := .direct m (st.vm.pc + 1)) (q := q) (refund := refund) hwf hroom hpl himg hsp
+  refine ⟨h.called (kd := .direct) (q := q) (refund := refund) hwf hroom hpl himg hsp
     (by show q + 112 + 264 ≤ _; omega) (by omega) hc (fun i => ?_) rfl ?_ rfl ?_ ?_, q + 112, hsp, hp1,
     hc.wrote.mono fun x hx => ?_⟩
   · match i with
@@ -617,17 +599,15 @@ theorem callImm_called {ir : PackedIrProg} {m : UInt8} {off : UInt32 → Nat} {k
   · rw [hcfg, hver]
     exact ⟨hF' 8 _ (head (by kmem)), (hF' 32 _ (head (by kmem))).trans UInt64.toBitVec_add.symm,
       (hF' 40 _ (head (by kmem))).trans (ofNat_succ64 _), hF' 48 _ (head (by kmem))⟩
-  · have h0 : load64 s.proc.mm.mem (a.stackBase.add q) = _ := hF q _ (head (by kmem))
-    refine ⟨by rw [h0]; exact hth, fun i r hi' => ?_, fun _ => ?_, fun hx => (by cases hx), fun _ _ e => (by cases e; rfl)⟩
-    · have hlen := (savedRegs_spec m).1
-      have hlt := (List.getElem?_eq_some_iff.mp hi').1
-      have hm' := savedFacts_mem s0.cpu.gpr.get (savedRegs m) (q + 104) i r hi'
-      have h5 : i < 5 := Nat.lt_of_lt_of_le hlt hlen
+  · have h104 : load64 s.proc.mm.mem ((a.stackBase.add q).add 104) = _ := hF' 104 _ (head (by kmem))
+    refine ⟨by rw [h104]; exact hth, fun i r hi' => ?_, fun _ => ?_, fun hx => (by cases hx)⟩
+    · have hlt := (List.getElem?_eq_some_iff.mp hi').1
+      have hm' := savedFacts_mem s0.cpu.gpr.get [r11, r12, r13, r14, rbp] (q + 104) i r hi'
       show load64 s.proc.mm.mem ((a.stackBase.add q).add (104 - 8 * (i + 1))) = _
-      rw [addr_add_add, show q + (104 - 8 * (i + 1)) = q + 104 - 8 * (i + 1) by omega, hF _ _ (List.mem_append_right _ hm')]
+      rw [addr_add_add, show q + (104 - 8 * (i + 1)) = q + 104 - 8 * (i + 1) by have h5 := CallKind.saves_length .direct; omega, hF _ _ (List.mem_append_right _ hm')]
       exact savedVal_guest h (List.mem_of_getElem? hi')
     · show ret _ (load64 s.proc.mm.mem ((a.stackBase.add q).add 104))
-      rw [hF' 104 _ (head (by kmem))]; exact hret
+      rw [h104]; exact hret
   · rcases hx with hx | hx
     · exact Or.inl ⟨by omega, hx.2⟩
     · exact Or.inr hx

@@ -92,7 +92,7 @@ theorem compiled_block_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : 
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
     (hclear : clearAt ir (drvInp (buildMachPlan ir cfgS)) i = 0)
     (hs : ((drvInp (buildMachPlan ir cfgS)).block i).slices.isEmpty = true)
-    (hnext : nextPcAt (drvInp (buildMachPlan ir cfgS)) i = some (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat →
+    (hnext : nextPcAt ir (drvInp (buildMachPlan ir cfgS)) i = some (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat →
       clearAt ir (drvInp (buildMachPlan ir cfgS)) (i + 1) = 0)
     (hal : Strides ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat)
     (hcov : ∀ q, Strides ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat q →

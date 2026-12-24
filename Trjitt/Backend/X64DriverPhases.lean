@@ -42,6 +42,9 @@ variable (ir : PackedIrProg) (inp : X64Stream.Input)
 /-- The number of ids the driver reserves: guest pcs, shared helpers, cold descriptors. -/
 def fixedIds : Nat := ir.numSlots + 20 + inp.info.coldOocDescs.size
 
+/-- Upper bound of reserved + inline-callee-prologue ids. -/
+def proBound : Nat := fixedIds ir inp + (drvPro ir inp).2
+
 /-- The state behind the prologue, in front of block 0. -/
 def hotStart : EmitState :=
   let tableBytes := if inp.info.hasCallReg then ir.numSlots * 4 else 0
@@ -51,7 +54,7 @@ def hotStart : EmitState :=
       (byteCap := ir.numSlots * 20 + inp.headers.size * 48 + tableBytes + 6144)
       (fixupCap := inp.headers.size * fixupsPerBlock + 128)
     targets      := drvTargets ir inp
-    targetOffs   := Array.replicate (fixedIds ir inp) 0
+    targetOffs   := Array.replicate (proBound ir inp) 0
     coldRawPool  := ColdPool.init ir.numSlots
     faultDescs   := #[]
     faultStubs   := #[]
@@ -61,14 +64,15 @@ def hotStart : EmitState :=
     hasWinExtStore := answersMem inp.info.cfg inp.info.hasSyscalls
   }
   init.withCb (emitX64Entry ir (drvTargets ir inp) (resolveJumpTarget (drvTargets ir inp) inp.info.entryPc.toNat)
-    (if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc else false))
+    (if inp.headers.size > 0 then inp.headers[0]!.startPc == inp.info.entryPc && (proIdAt ir inp 0).isNone else false))
 
 /-- The plan hot emission sees: descriptors and tables stripped. -/
 def hotPlan : MachPlan :=
   { inp.info with coldOocDescs := #[], faultDescs := #[], callxTable := #[] }
 
 def nextPcAt (i : Nat) : Option Nat :=
-  if i + 1 < inp.headers.size then some inp.headers[i + 1]!.startPc.toNat else none
+  if i + 1 < inp.headers.size && (proIdAt ir inp (i + 1)).isNone then
+    some inp.headers[i + 1]!.startPc.toNat else none
 
 def oocRawAt (i : Nat) : UInt32 :=
   if (inp.block i).blockId.toNat < (oocMap ir inp).size then
@@ -89,9 +93,9 @@ def routeAt (i : Nat) (s : EmitState) : Option (UInt32 × UInt32 × UInt32) :=
 
 /-- One iteration of the block loop. -/
 def hotNext (i : Nat) (r : EmitState × Option UInt32) : EmitState × Option UInt32 :=
-  (emitX64Block ir (hotPlan inp) (blockIn ir inp i r.1) i (inp.block i) (nextPcAt inp i)
+  (emitX64Block ir (hotPlan inp) (blockIn ir inp i r.1) i (inp.block i) (nextPcAt ir inp i)
     (oocTgtAt ir inp i) (kindAt ir inp i) r.2 (routeAt ir inp i r.1)
-    (drvXmm ir inp),
+    (drvXmm ir inp) (proIdAt ir inp i),
    (routeAt ir inp i r.1).map Prod.fst)
 
 /-- The state in front of block `i`, and the private label the previous block branches to. -/
@@ -150,15 +154,9 @@ def sharedNext (key : SharedStub) (tid : UInt32) (s : EmitState) : EmitState :=
   match key with
   | .singleton wr span => emitSingleton s wr span
   | .window slot wr span => emitProbe s slot wr span
-  | .direct callee =>
-    s.withCb fun b =>
-      let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
-      let b := emitAlu64ri32 b .cmp rax (Int32.ofInt (inp.info.cfg.maxCallDepth - 1 : Nat))
-      let b := emitJccFixup b .ae (drvTargets ir inp).directDepthFault
-      emitRet (emitX64RsbCallSeq ir.version inp.info.cfg ((CalleeSaves.calleeSaves ir).saved ir callee.toNat) b callee)
 
 def sharedPhase (st : EmitState) : EmitState :=
-  let s := (stubList st).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) st
+  let s := (stubList st).foldl (fun s kt => sharedNext kt.1 kt.2 s) st
   (s.markTargetHere (drvTargets ir inp).directDepthFault).withCb fun b =>
     let b := emitAlu64ri32 b .add rsp 8
     let b := emitMov32ri b rax ExitCode.callDepthExceeded.toUInt32
@@ -424,9 +422,9 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
   rcases inp with ⟨plan, headers, callx, getBlock⟩
   unfold layout
   dsimp (config := {zeta := false}) only
-  extract_lets n numSlots src targets numColdOoc initTargetsCount arr blockOocMap tableBytes
+  extract_lets n numSlots numColdOoc proBase src targets initTargetsCount arr blockOocMap tableBytes
     fixupsPerBlock initCb initState entryTgt fallthroughEntry st34 edges xmm hotP planP body route
-    emit cut st33 hotEnd s3 tasks st32 s2 st31 depthFault s1 maxD saves stubs st30 s0 exitStubs st29 st28
+    emit cut st33 hotEnd s3 tasks st32 s2 st31 depthFault s1 stubs st30 s0 exitStubs st29 st28
     st27 st26 st25 st24 st23 st22 st21 st20 st19 st18 st17 st16 st15 s14 st14 s13 st13 s12 st12
     runs st11 st10 st9 st8 s7 st7 midCfg s6 st6 st5 faultDescs st4 st3 pool st2 st1 groups tail st0
     offs1 overrun offs
@@ -478,7 +476,7 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
     change Id.run _ = _
     simp only [Id.run_bind, Id.run_pure]
     rw [forIn_list_foldl
-      (fun s kt => sharedNext ir ⟨plan, headers, callx, getBlock⟩ kt.1 kt.2 s) _ ?_ stubs s1]
+      (fun s kt => sharedNext kt.1 kt.2 s) _ ?_ stubs s1]
     · rfl
     rintro ⟨key, tid⟩ s
     cases key <;> rfl

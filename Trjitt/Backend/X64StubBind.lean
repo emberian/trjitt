@@ -147,14 +147,13 @@ theorem fault_step (ir : PackedIrProg) (inp : X64Stream.Input) :
   keeps := fun s f => by unfold faultNext; infer_instance
   grew := fun s f => by unfold faultNext; dsimp only; infer_instance
 
-theorem shared_step (ir : PackedIrProg) (inp : X64Stream.Input) :
-    StubStep (α := SharedStub × UInt32) Prod.snd (fun s kt => sharedNext ir inp kt.1 kt.2 s) where
+theorem shared_step :
+    StubStep (α := SharedStub × UInt32) Prod.snd (fun s kt => sharedNext kt.1 kt.2 s) where
   keeps := fun s kt => by
     unfold sharedNext
     cases kt.1 <;> dsimp only
     · unfold emitSingleton; dsimp only; infer_instance
     · unfold emitProbe; dsimp only; infer_instance
-    · infer_instance
   grew := fun s kt => by
     unfold sharedNext
     cases kt.1 <;> dsimp only <;> infer_instance

@@ -192,7 +192,7 @@ theorem placed_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {
       (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan)
       (blockS0 ir plan i) (hot ir (drvInp plan) (i + 1)).1 := by
   have hw1 : Walk (fixedIds ir (drvInp plan)) (hot ir (drvInp plan) i).1 (labelSt ir (drvInp plan) i) :=
-    (walk_blockIn ir _ _ i _).trans (walk_blockHead _ _)
+    (walk_blockIn ir _ _ i _).trans (walk_labelSt ir _ i)
   have hw2 := walk_block ir (drvInp plan) i (hot_ok ir _ i)
   have hS := small_hot h (i := i + 1) hi
   have hSm := hw2.small hS
@@ -222,7 +222,7 @@ instance walk_debitOf (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (ooc : UIn
 
 /-- What follows the slots of block `i`: nothing, or a jump to the lexical successor. -/
 def blockTail (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (e : EmitState) : EmitState :=
-  if (nextPcAt (drvInp plan) i == some ((drvInp plan).block i).endPc.toNat ||
+  if (nextPcAt ir (drvInp plan) i == some ((drvInp plan).block i).endPc.toNat ||
       blockEndsUnconditional ir ((drvInp plan).block i)) = true then e
   else e.withCb fun b => emitLocalBranch b none
     (resolveJumpTarget e.targets ((drvInp plan).block i).endPc.toNat)

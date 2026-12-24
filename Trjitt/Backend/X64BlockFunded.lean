@@ -37,7 +37,8 @@ theorem tail_front {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64A
       st ms.1) :
     ∃ mt k, StepN a.machine k ms mt ∧ (HostAt ver cfg a.profile.feat env L top fast F (compileX64 ir p).code
       (finalAt ir p (jumpId ir ((drvInp p).block i).endPc.toNat)) 0 st mt.1 ∨
-      (mt = ms ∧ (i + 1 < (drvInp p).headers.size ∧ ((drvInp p).block (i + 1)).startPc.toNat = ((drvInp p).block i).endPc.toNat) ∧
+      (mt = ms ∧ (i + 1 < (drvInp p).headers.size ∧ ((drvInp p).block (i + 1)).startPc.toNat = ((drvInp p).block i).endPc.toNat ∧
+        proIdAt ir (drvInp p) (i + 1) = none) ∧
         HostAt ver cfg a.profile.feat env L top fast F (compileX64 ir p).code (x64RemapOff (compileX64CodeBuf ir p).1
           (compileX64CodeBuf ir p).2 (est ir (drvInp p) (i + 1)).cb.bytes.size) 0 st mt.1)) := by
   have P := placed_block h hsw hi
@@ -51,7 +52,9 @@ theorem tail_front {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64A
     have hnx' := hnx
     unfold nextPcAt at hnx'
     split at hnx'
-    · rename_i hk
+    · rename_i hcond
+      have hk : i + 1 < (drvInp p).headers.size := of_decide_eq_true (Bool.and_eq_true_iff.mp hcond).1
+      have hnp : proIdAt ir (drvInp p) (i + 1) = none := Option.isNone_iff_eq_none.mp (Bool.and_eq_true_iff.mp hcond).2
       have hk' : i + 1 < p.blocks.size := by rw [← ofPlan_headers_size]; exact hk
       have hstart : ((drvInp p).block (i + 1)).startPc.toNat = ((drvInp p).block i).endPc.toNat := by
         have h1 := Option.some.inj hnx'
@@ -62,7 +65,7 @@ theorem tail_front {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64A
         split
         · rw [allocTarget_cb, htail]
         · rw [htail]
-      exact ⟨ms, 0, .zero _, .inr ⟨rfl, ⟨hk, hstart⟩, by rw [hcb]; exact C⟩⟩
+      exact ⟨ms, 0, .zero _, .inr ⟨rfl, ⟨hk, hstart, hnp⟩, by rw [hcb]; exact C⟩⟩
     · cases hnx'
   · have hT := P.target w0 wt ((drvInp p).block i).endPc.toNat
     have hext := P.ext
@@ -78,7 +81,7 @@ theorem tail_front {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64A
 theorem tail_run {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Arch} {L : X64Site} {top F : Nat}
     {fast : Bool} {ir : PackedIrProg} {p : MachPlan} (h : DriverFits ir p) (hsw : StartsWf ir (drvInp p)) {i : Nat}
     (hi : i < (drvInp p).headers.size) {e : EmitState}
-    (hnext : nextPcAt (drvInp p) i = some ((drvInp p).block i).endPc.toNat → clearAt ir (drvInp p) (i + 1) = 0)
+    (hnext : nextPcAt ir (drvInp p) i = some ((drvInp p).block i).endPc.toNat → clearAt ir (drvInp p) (i + 1) = 0)
     (hfall : blockEndsUnconditional ir ((drvInp p).block i) = false)
     (w0 : Walk (fixedIds ir (drvInp p)) (blockS0 ir p i) e)
     (htail : (hot ir (drvInp p) (i + 1)).1 = blockTail ir p i e) {st : PackedIrState} {ms : X64Arch.MachineState}
@@ -87,20 +90,22 @@ theorem tail_run {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Arc
       st ms.1) :
     ∃ mt k, StepN a.machine k ms mt ∧ HostAt ver cfg a.profile.feat env L top fast F (compileX64 ir p).code
       (finalAt ir p (jumpId ir ((drvInp p).block i).endPc.toNat)) 0 st mt.1 := by
-  obtain ⟨mt, k, s1, C1 | ⟨-, ⟨hk, hstart⟩, C1⟩⟩ := tail_front h hsw hi hfall w0 htail C
+  obtain ⟨mt, k, s1, C1 | ⟨-, ⟨hk, hstart, hnp⟩, C1⟩⟩ := tail_front h hsw hi hfall w0 htail C
   · exact ⟨mt, k, s1, C1⟩
   · refine ⟨mt, k, s1, ?_⟩
     have hlt := hsw.lt (i + 1) hk
     rw [hstart] at hlt
-    have hnx : nextPcAt (drvInp p) i = some ((drvInp p).block i).endPc.toNat := by
+    have hnx : nextPcAt ir (drvInp p) i = some ((drvInp p).block i).endPc.toNat := by
       unfold nextPcAt
-      rw [ite_eq_left hk, ← hstart]
+      have hcond : (decide (i + 1 < (drvInp p).headers.size) && (proIdAt ir (drvInp p) (i + 1)).isNone) = true := by
+        rw [hnp]; simp [hk]
+      rw [ite_eq_left hcond, ← hstart]
       have hk' : i + 1 < p.blocks.size := by rw [← ofPlan_headers_size]; exact hk
       rw [ofPlan_header p (i + 1) hk', ofPlan_block p (i + 1) hk']; rfl
     have ej : jumpId ir ((drvInp p).block i).endPc.toNat = ((drvInp p).block i).endPc.toNat := by
       unfold jumpId; exact ite_eq_left hlt
     have L1 := compiled_block h hsw hk
-    rw [hstart, labelSt_eq ir (drvInp p) (hnext hnx)] at L1
+    rw [hstart, labelSt_eq ir (drvInp p) (hnext hnx) hnp] at L1
     rw [ej]; unfold finalAt; rw [L1.offset]; exact C1
 
 /-! ## From label to label -/
@@ -164,7 +169,7 @@ theorem funded_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallH
     {H : HostCallContract ver a.profile env sys} {L : X64Site} {top F : Nat} {fast : Bool} {ir : PackedIrProg}
     {p : MachPlan} (h : DriverFits ir p) (hsw : StartsWf ir (drvInp p)) {i : Nat}
     (hi : i < (drvInp p).headers.size)
-    (hnext : nextPcAt (drvInp p) i = some ((drvInp p).block i).endPc.toNat → clearAt ir (drvInp p) (i + 1) = 0)
+    (hnext : nextPcAt ir (drvInp p) i = some ((drvInp p).block i).endPc.toNat → clearAt ir (drvInp p) (i + 1) = 0)
     (X : BlockCtx ver ir L (drvTargets ir (drvInp p)) ((drvInp p).block i).blockMaxCu.toNat)
     (I : ImageOk a H ir.cfg (compileX64CodeBuf ir p).1 (compileX64CodeBuf ir p).2
       (mkFixedTargets ir.numSlots).pcTable (drvTargets ir (drvInp p)) (fixedIds ir (drvInp p)) (dynEnd ir p))

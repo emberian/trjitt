@@ -16,7 +16,7 @@ open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.X64SliceSim
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64RunSlots Trjitt.Backend.X64OpSimAluAll
 open Trjitt.Backend.MachPlanSliceProofs
 
-theorem next0 : nextPcAt (drvInp plan) 0 ≠ some 3 := by decide +kernel
+theorem next0 : nextPcAt ir (drvInp plan) 0 ≠ some 3 := by decide +kernel
 
 theorem strides0 : Strides ir 0 3 := by
   obtain ⟨_, _, _, _, _, _, _, h0, h1, h2⟩ := shape
@@ -36,13 +36,13 @@ theorem covered0 {F : Nat} (xmm : X64Xmm.Plan) (q : Nat) (hq : q < 3) : BlockOp 
 theorem ready0 :
     DriverFits ir plan ∧ clearAt ir (drvInp plan) 0 = 0 ∧
     ((drvInp plan).block 0).slices.isEmpty = true ∧
-    (nextPcAt (drvInp plan) 0 = some plan.blocks[0]!.endPc.toNat → clearAt ir (drvInp plan) 1 = 0) ∧
+    (nextPcAt ir (drvInp plan) 0 = some plan.blocks[0]!.endPc.toNat → clearAt ir (drvInp plan) 1 = 0) ∧
     Strides ir plan.blocks[0]!.startPc.toNat plan.blocks[0]!.endPc.toNat ∧
     (∀ q, Strides ir plan.blocks[0]!.startPc.toNat q → q < plan.blocks[0]!.endPc.toNat →
       BlockOp false 0 (drvXmm ir (drvInp plan)) q (ir.getSlot q)) ∧
     plan.blocks[0]!.blockMaxCu.toNat = 3 := by
   obtain ⟨_, s0, e0, c0, _⟩ := shape
-  obtain ⟨b1, b3, _⟩ := block0
+  obtain ⟨b1, _, b3, _⟩ := block0
   rw [s0, e0]
   exact ⟨fits, b1, b3, fun h => absurd h next0, strides0,
     fun q _ hq => covered0 _ q hq, c0⟩

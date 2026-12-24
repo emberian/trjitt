@@ -649,7 +649,7 @@ def rtExits : EmitState :=
   let st := (st.markTargetHere rtT.oocPureWide).withCb fun b =>
     let b := emitMov64rm b rax rsp frameOffCallDepth
     let b := emitJccFixup (emitTest64rr b rax rax) .e rtT.epilogueCommon
-    emitRet b
+    emitX64ExitPopRet b
   let st := (st.markTargetHere rtT.directDepthFault).withCb fun b =>
     let b := emitAlu64ri32 b .add rsp 8
     emitJmpFixup (emitMov32ri b rax ExitCode.callDepthExceeded.toUInt32) rtT.epilogueCommon

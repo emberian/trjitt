@@ -10,6 +10,9 @@
 
 enum { LIVE_LEARN = 0, LIVE_BUILD, LIVE_TRIAL, LIVE_ON, LIVE_OFF };
 enum { LIVE_TRIAL_RUNS = 64, LIVE_RUNS_MAX = 8, LIVE_KINDS_MAX = 1024, LIVE_SAMPLED = 16, LIVE_WINDOW = 256 };
+#ifndef LIVE_FASTER
+#define LIVE_FASTER 97ULL                          /* a kind may take so many hundredths of the image's time; a test takes any */
+#endif
 #define LIVE_WORKER_STACK ((size_t)512U << 20)   /* the builder recurses along the program's ways; pages are taken when they are touched */
 
 typedef struct { uint8_t *bytes; uint64_t n_bytes; uint64_t r2, units, input_len, heap_len, n_ext; } LiveRun; /* `bytes`: the run's words of the job */
@@ -46,7 +49,15 @@ static struct { pthread_mutex_t lock; pthread_cond_t work, idle; LiveJob *first,
 
 static _Thread_local struct { trjitt_host_syscall_cb_t host; uint32_t effects; uint32_t tick; } t_live;
 
-static uint64_t live_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec; }
+static uint64_t live_now(void) {
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);     /* CLOCK_MONOTONIC counts microseconds there */
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
+#endif
+}
 #define LIVE_GET(p) __atomic_load_n(&(p), __ATOMIC_ACQUIRE)
 #define LIVE_SET(p, v) __atomic_store_n(&(p), (v), __ATOMIC_RELEASE)
 #define LIVE_ADD(p, v) __atomic_fetch_add(&(p), (v), __ATOMIC_ACQ_REL)
@@ -70,7 +81,7 @@ static void live_unref(TrjittLive *v) {
 /* ---- what kind of call it is ---- */
 
 /* The first eight bytes of the instruction and how long it is, roughly. 0: not found. Nothing here is trusted: a wrong key only makes a kind miss. */
-static uint64_t live_key(const TrjittNativeCtx *c) {
+static uint64_t live_key(const TrjittNativeCtx *c, uint32_t tag_bytes) {
     const uint8_t *p = c->input_ptr;
     const uint64_t n = c->input_len;
     uint64_t at = c->regs[2] - 0x400000000ULL, len = 0ULL;
@@ -96,7 +107,7 @@ static uint64_t live_key(const TrjittNativeCtx *c) {
     }
     if (len > n - at) return 0ULL;
     uint64_t tag = 0ULL;
-    memcpy(&tag, p + at, len < 8ULL ? (size_t)len : 8U);
+    memcpy(&tag, p + at, len < tag_bytes ? (size_t)len : tag_bytes);
     const uint64_t size = len <= 8ULL ? len : 72ULL - (uint64_t)__builtin_clzll(len);
     const uint64_t key = (tag ^ (size * 0x9E3779B97F4A7C15ULL)) * 0xFF51AFD7ED558CCDULL;
     return key ? key : 1ULL;
@@ -338,7 +349,7 @@ static void live_decide(LiveKey *k) {
         for (int i = 0; i < LIVE_TRIAL_RUNS * 3 / 4; i++) sum[s] += t[i];
         LIVE_SET(k->trial_ns[s], (uint32_t)(sum[s] / (LIVE_TRIAL_RUNS * 3 / 4)));
     }
-    const int faster = sum[1] * 100ULL < sum[0] * 97ULL;
+    const int faster = sum[1] * 100ULL < sum[0] * LIVE_FASTER;
     if (!faster) LIVE_SET(k->reason, (uint32_t)TRJITT_KINDS_SLOWER);
     LIVE_SET(k->misses, 0U); LIVE_SET(k->calls, 0U);
     uint32_t from = LIVE_TRIAL, idle = 0U;
@@ -350,7 +361,7 @@ static void live_decide(LiveKey *k) {
 static int64_t live_exec(const TrjittHostProgram *prog, TrjittLive *v, TrjittNativeCtx *c) {
     LiveKey *k = NULL;
     const uint32_t sampled = (++t_live.tick % LIVE_SAMPLED) == 0U;
-    if (live_suits(c)) { const uint64_t key = live_key(c); if (key) k = live_find(v, key); }
+    if (live_suits(c)) { const uint64_t key = live_key(c, v->cfg.tag_bytes); if (key) k = live_find(v, key); }
     const uint32_t state = k ? LIVE_GET(k->state) : LIVE_OFF;
     if (state == LIVE_ON) {
         const int r = live_try(v, k, c);
@@ -399,6 +410,7 @@ TRJITT_KIND_API int trjitt_host_enable_kinds(TrjittHostProgram *prog, const Trji
     TrjittKindsConfig f = *cfg;
     if (f.max_kinds == 0U) f.max_kinds = 32U;
     if (f.max_kinds > LIVE_KINDS_MAX) f.max_kinds = LIVE_KINDS_MAX;
+    if (f.tag_bytes == 0U || f.tag_bytes > 8U) f.tag_bytes = 8U;
     if (f.learn_runs == 0U) f.learn_runs = 3U;
     if (f.learn_runs > LIVE_RUNS_MAX) f.learn_runs = LIVE_RUNS_MAX;
     if (f.max_relearn == 0U) f.max_relearn = 3U;

@@ -46,7 +46,7 @@ void trjitt_kind_free(TrjittKind *kind);
 
 /* ---- kinds that a program makes for itself ----
  *
- * After `trjitt_host_enable_kinds`, `trjitt_host_exec` looks at the first eight bytes of the instruction and its length. The first runs of each such key are
+ * After `trjitt_host_enable_kinds`, `trjitt_host_exec` looks at the first eight bytes of the instruction (`tag_bytes`) and its length. The first runs of each such key are
  * copied before they run; a thread of the library makes a kind of them; then the kind is timed against the program's own image on 64 calls each, misses
  * included, and used only if it is at least 3% faster. If more than a quarter of the calls miss later, it is timed again. A few runs that missed make a better kind.
  * What a call returns does not depend on any of this, but for `halt_pc`, which a hit leaves unspecified.
@@ -71,6 +71,7 @@ typedef struct TrjittKindsConfig {
     void (*rollback)(TrjittNativeCtx *ctx, void *mark);
     /* 0 takes the default. */
     uint32_t max_kinds;                 /* keys; further ones run the image. 32, at most 1024 */
+    uint32_t tag_bytes;                 /* of the instruction that name a kind: 8, at most 8. 1 for a program whose arguments begin behind one byte */
     uint32_t learn_runs;                /* 3, at most 8 */
     uint32_t max_relearn;               /* 3, at most 7; UINT32_MAX: never */
     uint64_t max_run_bytes;             /* of one copied run: 256 KiB. A key with a longer one is given up */

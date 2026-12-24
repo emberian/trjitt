@@ -17,7 +17,12 @@
 enum { LEARN = 3, STACK = 262144, SLACK = 10240 };
 typedef struct { uint8_t pid[32], rent[24], tag[8]; uint8_t *in; uint64_t n, r2, units, heap; int kind; } Run;
 
-static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e9 + (double)t.tv_nsec; }
+#ifdef __APPLE__
+#define FINE CLOCK_UPTIME_RAW   /* CLOCK_MONOTONIC counts microseconds there */
+#else
+#define FINE CLOCK_MONOTONIC
+#endif
+static double now(void) { struct timespec t; clock_gettime(FINE, &t); return (double)t.tv_sec * 1e9 + (double)t.tv_nsec; }
 static uint8_t *slurp(const char *p, uint64_t *n) {
     FILE *f = fopen(p, "rb"); if (!f) return NULL;
     fseek(f, 0, SEEK_END); const long z = ftell(f); rewind(f);
@@ -65,7 +70,7 @@ static int load(Run *r, const char *path) {
 }
 
 /* ---- the machine ---- */
-static uint8_t *stack, *heap, rent[24]; static uint64_t heap_len; static long calls, stop_at = -1;
+static _Thread_local uint8_t *stack, *heap, rent[24]; static _Thread_local uint64_t heap_len; static _Thread_local long calls, stop_at = -1;
 /* Read-only data is the image's own: the context has it while the image runs. */
 static uint8_t *at(const TrjittNativeCtx *c, uint64_t a, uint64_t n, int w) {
     uint64_t o = a & 0xffffffffULL;
@@ -117,7 +122,7 @@ static int64_t answer(TrjittNativeCtx *c) {
     }
     c->regs[0] = r; trjitt_host_regions_unchanged(c); return 0;
 }
-static uint8_t *buf; static uint64_t buf_len;
+static _Thread_local uint8_t *buf; static _Thread_local uint64_t buf_len;
 static void ready(TrjittNativeCtx *c, const Run *r, const uint8_t *in) {
     if (buf_len < r->n) { free(buf); buf_len = (r->n + 8191U) & ~4095ULL; buf = aligned_alloc(4096U, buf_len); }
     memcpy(buf, in, r->n); memset(stack, 0, STACK); memset(heap, 0, r->heap); heap_len = r->heap; memcpy(rent, r->rent, 24U); calls = 0;

@@ -158,7 +158,7 @@ theorem ooc {arch : X64Arch} {a : X64Abi} {vmE : VmState} {acfg : AgaveConfig} {
       ∃ k t, 1 ≤ k ∧ StepN arch.machine k ms t ∧
         X64WholeSim.Observed a .outOfCompute vm t.1 := by
   obtain ⟨s1, s2, s3, s4, s5, _, _, o0, o1, o2⟩ := shape
-  obtain ⟨b1, b2, _, _, _, _⟩ := block0
+  obtain ⟨b1, _, _, _, _⟩ := block0
   have hslot : ∀ pc, pc + 1 < 3 → pc = 0 ∨ pc = 1 := fun pc h => by omega
   have hz : 0 < (drvInp plan).headers.size := by
     rw [MachPlanSliceProofs.ofPlan_headers_size, s1]; decide
@@ -169,7 +169,7 @@ theorem ooc {arch : X64Arch} {a : X64Abi} {vmE : VmState} {acfg : AgaveConfig} {
     rwa [hs0] at this
   rw [← hd] at hb
   have h := pure_block_ooc (arch := arch) (a := a) cfg wf fits (i := 0)
-    (by change 0 < plan.blocks.size; rw [s1]; decide) (Option.isNone_iff_eq_none.mp b2)
+    (by change 0 < plan.blocks.size; rw [s1]; decide)
     (by
       change isPureFixedSlotOocBlock ir plan.blocks[0]!.startPc.toNat
         plan.blocks[0]!.endPc.toNat = true

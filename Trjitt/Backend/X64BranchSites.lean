@@ -17,7 +17,7 @@ before relaxation is the right one after it.
 `X64RelaxedJccAt` fact of each shape with the landing offset identified as the remapped offset
 of the bound target. `jmpSite_local` is the case split `emitLocalBranch` makes, and
 `sim_ja_emitted`, `sim_header_emitted` and `sim_block_emitted` are `sim_ja`, `sim_header` and
-`sim_block` at the calls `emitX64SliceBody` and `debit` make, with no site hypothesis.
+`sim_block` at the calls `emitX64SliceBody` and the block header make, with no site hypothesis.
 -/
 
 namespace Trjitt.Backend.X64BranchSites
@@ -970,7 +970,7 @@ theorem sim_ja_emitted (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Arra
   exact Nat.lt_of_le_of_lt (x64RemapOff_le_self _ _ _) (by omega)
 
 /-- **The block debit from the production call, with no site hypothesis**: `sim_header` at
-    `debit`'s emission, the out-of-compute landing identified as the remapped offset bound to
+    the header's emission, the out-of-compute landing identified as the remapped offset bound to
     the block's out-of-compute id. -/
 theorem sim_header_emitted (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
     {ptid ooc : UInt32} {st : PackedIrState} {ms : X64Arch.MachineState}

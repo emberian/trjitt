@@ -5,7 +5,6 @@ import Trjitt.Backend.PlanFlow
 import Trjitt.Backend.X64WholeSim
 import Trjitt.Ir.OkHalt
 import Trjitt.Backend.X64ClearWindowsSim
-import Trjitt.Backend.X64LoopSuperblockSim
 import Trjitt.Backend.X64ColdPath
 import Trjitt.Backend.X64RegMacro
 import Trjitt.Backend.X64NativeSteps
@@ -17,8 +16,7 @@ import Trjitt.Backend.X64NativeSteps
 syscall and store-fault callbacks, from the C call to the return to the C caller. It holds for `Covered`
 programs: arithmetic, memory, branches, direct and indirect calls at any depth, syscalls and `exit`. An indirect call may go to
 any slot: away from block starts the host runs the program's own text on the shared stepper (`Here.mid`). A block may be one plain slice
-or a chain of plain slices, slices that begin with their only window access, and slices behind window guards. A short loop of plain slots
-onto itself may be emitted unrolled (`spin_moves`). Loops behind window guards are left out.
+or a chain of plain slices, slices that begin with their only window access, and slices behind window guards.
 
 The shape of the blocks is not assumed. That a block is a whole number of operations, that a transfer of
 control ends it, and that control goes to block starts all come from `HeadsWf` (`PlanFlow`).
@@ -122,21 +120,8 @@ theorem slotQ_emitted {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {env :
 def IsStart (plan : MachPlan) (pc : Nat) : Prop :=
   ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = pc
 
-/-- **A block that may be emitted unrolled**: it starts with a plain slice and shares no window check, and no vector register is
-    claimed at its start or behind it. -/
-structure SpinOk (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) : Prop where
-  kind  : kindAt ir (drvInp plan) i = .plain
-  body  : (hot ir (drvInp plan) i).2 = none
-  route : routedAt ir (drvInp plan) i = false
-  slots : ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat →
-    SlotOk fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) q (ir.getSlot q)
-  head  : certsAt ir plan plan.blocks[i]!.startPc.toNat = []
-  tail  : certsAt ir plan plan.blocks[i]!.endPc.toNat = []
-
 /-- **A covered block.** -/
 structure BlockOk (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) : Prop where
-  /-- It is emitted slot by slot, or it is an unrolled loop of plain slots. -/
-  loop    : loopOf ir plan i = none ∨ SpinOk ir plan fast i
   /-- It is one plain slice, or a chain of plain, lone-access and guarded ones. -/
   body    : (((drvInp plan).block i).slices.isEmpty = true ∧
       ∀ q, Strides ir plan.blocks[i]!.startPc.toNat q → q < plan.blocks[i]!.endPc.toNat →
@@ -592,8 +577,8 @@ theorem Setting.debit_lt (X : Setting arch a ir plan fast H) {i : Nat} (hi : i <
     ((drvInp plan).block i).blockMaxCu.toNat < 2 ^ 31 := by
   rw [← (X.start_eq hi).2.2]; exact (X.cost_pos hi).2.1
 
-/-- What block `i` emits behind its debit, if it is not unrolled. -/
-theorem Setting.layout (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) (hloop : loopOf ir plan i = none) :
+/-- What block `i` emits behind its debit. -/
+theorem Setting.layout (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) :
     ∃ (j : Nat) (e : EmitState), (j < plan.coldOocDescs.size ∧ plan.coldOocDescs[j]! = X64Stream.header plan.blocks[i]!) ∧
       Rest ir plan fast i (blockDebit ir plan i (oocId ir (drvInp plan) j)) ((drvInp plan).block i).startPc.toNat 0 e ∧
       (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e ∧
@@ -616,49 +601,17 @@ theorem Setting.layout (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < p
                                       have := hcv.2.1; have := X.cov.wf.slots_lt; omega)).symm
     rw [eS, eE] at S hslots cost
     rw [eC] at cost
-    obtain ⟨e, h1, h2⟩ := plain_chain (by rw [← eE]; exact hcv.2.1) (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) hoj hloop hp c0 S cost hslots
+    obtain ⟨e, h1, h2⟩ := plain_chain (by rw [← eE]; exact hcv.2.1) (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) hoj hp c0 S cost hslots
     exact ⟨j', e, hj', h1, h2, by rw [← eS, ← eE]; exact hcv.1, c31⟩
   · rw [eC] at c0 c31
     obtain ⟨h1, h2⟩ := block_chain (by rw [← eE]; exact hcv.2.1)
-      (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) hoj hloop hp c0 hl
+      (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) hoj hp c0 hl
     exact ⟨j', _, hj', h1, h2, by rw [← eS, ← eE]; exact hcv.1, c31⟩
-
-/-- An unrolled loop's slots, as its copies take them. -/
-theorem SlotOk.loop {xmm : X64Xmm.Plan} {F q : Nat} {op : IrOpView} (h : SlotOk fast F xmm q op)
-    (hl : LoopSuperblock.supported false op = true ∨ ∃ d, LoopSuperblock.dest? q op = some d) : LoopSlot fast F #[] q op := by
-  cases h with
-  | op h => exact .inl h.bare
-  | nop c => exact .inr ⟨c, rfl⟩
-  | regs h => cases h; rcases hl with h | ⟨_, h⟩ <;> cases h
-  | _ => rcases hl with h | ⟨_, h⟩ <;> cases h
-
-/-- **A selected loop**, with its cold descriptor. -/
-theorem Setting.spin (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) (hloop : loopOf ir plan i ≠ none) :
-    SpinOk ir plan fast i ∧ ∃ (t : LoopSuperblock.Tail) (j : Nat), (j < plan.coldOocDescs.size ∧ plan.coldOocDescs[j]! = X64Stream.header plan.blocks[i]!) ∧
-      SpinBlock ir plan fast i t (oocId ir (drvInp plan) j) := by
-  have S := (X.cov.blocks i hi).loop.resolve_left hloop
-  obtain ⟨eS, eE, eC⟩ := X.start_eq hi
-  obtain ⟨c0, -, j, hj, hoj⟩ := X.cost_pos hi
-  refine ⟨S, ?_⟩
-  cases hsel : loopOf ir plan i with
-  | none => exact absurd hsel hloop
-  | some p =>
-    have hsel' := hsel
-    unfold loopOf at hsel'
-    rw [S.kind] at hsel'
-    obtain ⟨h1, h2, -⟩ := LoopSuperblock.select_spec hsel'
-    exact ⟨p, j, hj, h1.inside, h1.small, by rw [← eC]; exact c0, h1.chain, h2,
-      fun q hq hlt => (S.slots q (by rw [eS]; exact hq) (by rw [eE]; exact hlt)).loop (chain_ops h1.chain hq hlt),
-      hot_loop hsel S.kind hoj S.body S.route⟩
 
 /-- What follows the door of a block. -/
 theorem Setting.behind_door (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) :
     After ir plan i (doorSt ir (drvInp plan) i) := by
-  by_cases hloop : loopOf ir plan i = none
-  case neg =>
-    obtain ⟨-, t, j, -, S⟩ := X.spin hi hloop
-    exact after_loop S.tail
-  obtain ⟨j, e, -, h1, h2, -, -⟩ := X.layout hi hloop
+  obtain ⟨j, e, -, h1, h2, -, -⟩ := X.layout hi
   have A := after_of_rest h1 inferInstance h2
   exact ⟨(inferInstance : Leaves (bodyIds ir plan i) _ (blockDebit ir plan i _)).trans A.leaves, (inferInstance : Tidy _ (blockDebit ir plan i _)).trans A.tidy,
     (inferInstance : Flags _ (blockDebit ir plan i _)).trans A.flags, (inferInstance : Walk _ _ (blockDebit ir plan i _)).trans A.walk⟩
@@ -1649,77 +1602,6 @@ theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan) 
       · exact .inl ⟨c, st'', k', m', a', vmE', w1, w2, Moved.trans (.inr ⟨HL', rfl⟩) w3, w4⟩
       · exact .inr (Ends.unmoved w)
 
-/-- Operations of an unrolled loop stay in their activation. -/
-theorem loop_local {op : IrOpView} (h : LoopOp op) : Local op := by
-  rcases h with h | ⟨_, _, h⟩ <;> cases op <;> first | (cases h; done) | exact ⟨by simp, by simp, by simp, by simp⟩
-
-theorem Guest.path {vm0 vmE : VmState} {st st' : PackedIrState} {g : HostSide} {n : Nat} (G : Guest ir plan fast sys vm0 vmE st g)
-    (p : LPath ir sys n st st') : Guest ir plan fast sys vm0 vmE st' g := by
-  induction p with
-  | refl => exact G
-  | step hcu hpc hcold hop t _ _ _ ih => exact ih (G.step hcu hpc hcold (loop_local hop) t)
-
-theorem _root_.Trjitt.Backend.X64BlockRun.LPath.gpath {n : Nat} {st st' : PackedIrState} (p : LPath ir sys n st st') : GPath ir sys n st st' := by
-  induction p with
-  | refl => exact .refl _
-  | step _ _ _ _ t _ _ _ ih => exact .step t ih
-
-theorem _root_.Trjitt.Backend.X64BlockRun.LPath.goes {n : Nat} {st st' : PackedIrState} (p : LPath ir sys n st st') (h0 : 0 < n) :
-    ∃ c, Goes ir sys c st st' := by
-  cases p with
-  | refl => omega
-  | step _ _ _ _ t _ _ r => exact ⟨_, _, _, t, r.gpath⟩
-
-theorem _root_.Trjitt.Backend.X64BlockRun.LPath.fated {n : Nat} {st st' : PackedIrState} {code : ExitCode} {vm : VmState}
-    (p : LPath ir sys n st st') (h : Fated ir sys code vm st') : Fated ir sys code vm st := by
-  induction p with
-  | refl => exact h
-  | step _ _ _ _ t _ _ _ ih => exact .later t (ih h)
-
-/-- **At the door of an unrolled loop**: up to four rounds later the host is at the door again, or behind the block, or the guest
-    halts, out of compute at the start of a round or in the middle of the block it cannot pay for. -/
-theorem spin_moves (X : Setting arch a ir plan fast H) (hbroke : ∀ i, i < plan.blocks.size → Broke arch a ir plan fast H i)
-    {vm0 vmE : VmState} {i : Nat} {st : PackedIrState} {m : X64Arch.MachineState × HostSide} (G : Guest ir plan fast sys vm0 vmE st m.2)
-    (hi : i < plan.blocks.size) (hloop : loopOf ir plan i ≠ none) (hpc : st.vm.pc = plan.blocks[i]!.startPc.toNat) (hcold : st.coldMidBlock = false)
-    (hL : LiveIn arch a ir plan vmE (doorAt ir plan i) st 0 m.1.1) : Moves arch a ir plan fast H vm0 st m := by
-  have h := X.cov.fits
-  obtain ⟨eS, eE, eC⟩ := X.start_eq hi
-  have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
-  obtain ⟨S, t, j, ⟨hj, hd⟩, B⟩ := X.spin hi hloop
-  obtain ⟨n, k, st', mt, p, r, q⟩ := loop_run (H := H) (m := m) h X.starts hi' hj X.image (X.ctx vmE (X.debit_lt hi)) B
-    ⟨hpc.trans (congrArg UInt32.toNat eS), hcold, hL.1, hL.2.1, hL.2.2, fun hq => G.framePos X hL hq⟩
-  have G' := G.path p
-  rcases q with ⟨h0, C⟩ | ⟨h0, C⟩ | ⟨h1, hu, C⟩ | ⟨hop, hc0, hh⟩
-  · obtain ⟨c, hg⟩ := p.goes h0
-    have hL' : LiveIn arch a ir plan vmE (doorAt ir plan i) st' 0 mt.1 := ⟨C.host.rel, C.host.at_, C.host.inv.mem⟩
-    have hp : st'.vm.pc = plan.blocks[i]!.startPc.toNat := C.pc.trans (congrArg UInt32.toNat eS.symm)
-    exact .inl ⟨c, st', k, (mt, m.2), a, vmE, hg, r, .inl rfl, X.abi, G', .block i hi hp C.cold hL' (.none hL' (by rw [hp]; exact S.head))⟩
-  · obtain ⟨c, hg⟩ := p.goes h0
-    have hL' : LiveIn arch a ir plan vmE _ st' 0 mt.1 := ⟨C.host.rel, C.host.at_, C.host.inv.mem⟩
-    obtain ⟨w1, -, -⟩ := chain_walk B.chain
-    obtain ⟨t1, t2, -⟩ := B.chain.tail_end
-    have hp := (ir.getSlot t.pc).slotStride_pos
-    have hall : ∀ q, Strides ir ((drvInp plan).block i).startPc.toNat q → q ≤ t.pc → (ir.getSlot q).slotStride = (ir.getSlot q).slotSpan :=
-      fun q hq hle => ((X.cov.blocks i hi).ops q (by rw [eS]; exact hq) (by rw [eE]; omega)).1
-    refine behind_moves X (m' := (mt, m.2)) ⟨hi', (walk_door ir (drvInp plan) i).trans walk_loopEnd, B.tail, falls_not_unconditional ?_⟩ hg r G' C.pc
-      (fun _ => C.cold) hL' (.none hL' (by rw [C.pc, ← eE]; exact S.tail))
-    rw [go_last _ w1 (by omega) (by rw [← hall _ w1 (Nat.le_refl _)]; omega) hall (Nat.lt_succ_self _)]
-    revert t2
-    cases ir.getSlot t.pc <;> first | exact fun _ => trivial | exact fun h => nomatch h
-  · rw [← eC] at hu
-    exact Moves.path p.gpath (.zero _) (hbroke i hi vm0 vmE st' m (mt, m.2) k (by omega) r G'
-      ⟨hi, C.pc.trans (congrArg UInt32.toNat eS.symm), C.cold, G'.valid, G'.cacheless, C.host.inv.frame, j, hj, hd, by rw [eC]; exact C.host.rel, C.host.at_, C.host.inv.mem⟩ hu)
-  · obtain ⟨code, vm', mt', k', r1, r2, r3⟩ := runHalt_haltRel h X.abi X.room X.img (hot_tasks_exit ir _ hi') hh
-    have hq := loop_local hop
-    have run := r.trans r2
-    have pos : ∀ {K : Nat} {m' : X64Arch.MachineState × HostSide}, StepN (arch.oracleMachine H) K m m' → HaltRel a code vm' m'.1.1 → 1 ≤ K := by
-      intro K m' run hr
-      cases run with
-      | zero => exact absurd hr (live_not_halted X.abi X.room hL)
-      | succ _ _ => omega
-    exact .inr ⟨code, vm', p.fated (.now (.now r1)), _, _, pos run r3, run,
-      .failed (stepPackedIr_slot_not_ok hc0 hq.2.2.2 hq.2.1 r1) (.of_haltRel r3)⟩
-
 /-- **At a block's door.** -/
 theorem block_moves (X : Setting arch a ir plan fast H)
     (hbroke : ∀ i, i < plan.blocks.size → Broke arch a ir plan fast H i)
@@ -1731,9 +1613,7 @@ theorem block_moves (X : Setting arch a ir plan fast H)
   have h := X.cov.fits
   obtain ⟨eS, eE, eC⟩ := X.start_eq hi
   have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
-  by_cases hloop : loopOf ir plan i = none
-  case neg => exact spin_moves X hbroke G hi hloop hpc hcold hL
-  obtain ⟨j, e, ⟨hj, hd⟩, hsl, htail, hse, hb⟩ := X.layout hi hloop
+  obtain ⟨j, e, ⟨hj, hd⟩, hsl, htail, hse, hb⟩ := X.layout hi
   have wt : Walk (fixedIds ir (drvInp plan)) e
       (hot ir (drvInp plan) (i + 1)).1 := by rw [htail]; unfold blockTail; infer_instance
   obtain ⟨m0, r0, I0, hc, C0⟩ := debit_run (fast := fast) (F := ir.cfg.stackFrameSize) h X.starts hi' hj hb ((hsl.walk inferInstance).trans wt)
@@ -1942,8 +1822,6 @@ theorem broke_pure (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.
 
 end Sim
 
-#trjitt_verify_axioms Setting.spin
-#trjitt_verify_axioms spin_moves
 #trjitt_verify_axioms broke_pure
 #trjitt_verify_axioms mid_moves
 #trjitt_verify_axioms programSim

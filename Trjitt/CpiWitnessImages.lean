@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.CpiWitnessRun
 import Trjitt.Backend.X64ColdFits
-import Trjitt.Backend.X64LoopSuperblockWitness
+import Trjitt.Backend.X64LoopWitness
 
 /-!
 # The images of the two programs

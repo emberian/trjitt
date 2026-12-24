@@ -1,6 +1,5 @@
 import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64XmmProofs
-import Trjitt.Backend.LoopSuperblockProofs
 import Trjitt.Backend.MachPlanSliceProofs
 
 /-!
@@ -99,7 +98,7 @@ set_option maxHeartbeats 1000000 in
 theorem keptOp_macro (ir : PackedIrProg) (off : Int16) (st : PackedIrState)
     (hst : st.coldMidBlock = false) (kind : MacroKind) (sp ct ca r0 r1 r2 r3 : UInt8)
     (a0 a1 : UInt32)
-    (hw : (LoopSuperblock.written (.macroOp kind sp ct ca r0 r1 r2 r3 a0 a1) &&&
+    (hw : (IrOpView.defRegMask (.macroOp kind sp ct ca r0 r1 r2 r3 a0 a1) &&&
       IrOpView.regBit 10 == 0) = true)
     (hne : kind ≠ .winStorePair64) :
     OutKeeps ir.cfg off st.vm (stepMacroOp ir st kind sp ct ca r0 r1 r2 r3 a0 a1) := by
@@ -203,7 +202,7 @@ theorem keptOp_step (ir : PackedIrProg) (sys : SyscallHandler) (off : Int16) (op
         cases hf : fusedWritesDst a
         · rfl
         · have hne : dst ≠ 10 :=
-            ne10_of_mask (by simpa [LoopSuperblock.written, IrOpView.defRegMask, hf] using hw)
+            ne10_of_mask (by simpa [IrOpView.defRegMask, hf] using hw)
           exact vmState_getReg_setReg_ne _ dst 10 _ (Ne.symm hne)
   case fastFrameStoreReg w src o =>
     simp only [stepOpView]; split

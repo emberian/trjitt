@@ -2,7 +2,7 @@ import Trjitt.Backend.ParallelEmit
 import Trjitt.Backend.CalleeSaves
 import Trjitt.Backend.WindowEdges
 import Trjitt.Backend.X64Xmm
-import Trjitt.Backend.LoopSuperblock
+import Trjitt.Backend.HostSim
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
@@ -1496,42 +1496,6 @@ def blockEndsUnconditional (ir : PackedIrProg) (blk : MachBlock) : Bool :=
   | .ja _ | .exit => true
   | _ => false
 
-/-- The OOC descriptors expect a negative remainder. Use the ordinary
-    scalar debit both below the four-trip threshold and on a probe miss. -/
-def debit (st : EmitState) (cost ooc : UInt32) : EmitState :=
-  st.withCb fun b => emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)) .l ooc
-
-/-- Shared by the four hot copies and the scalar remainder. Retain the
-    existing ALU/flags lowering even for an inverted fused latch. -/
-def emitIteration (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool)) :
-    EmitState :=
-  let cost := blk.blockMaxCu.toNat
-  let st := emitX64SliceBody ir plan st blk.startPc.toNat tail.pc cost 0 false false false
-  let op := ir.getSlot tail.pc
-  emitX64Op ir plan st tail.pc op cost (cost - op.maxCu) false false false redirect
-
-/-- Only the canonical label is a PC-table target. Checked back edges
-    re-enter before the debit. -/
-def emitLoop (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (tail : LoopSuperblock.Tail) (ooc : UInt32) : EmitState :=
-  let (st, back) := st.allocTarget
-  let st := st.markTargetHere back
-  let cost := blk.blockMaxCu
-  let (st, scalar) := st.allocTarget
-  let (st, finish) := st.allocTarget
-  let st := st.withCb fun b =>
-    let b := emitAlu64ri32 b .cmp x64Cu (Int32.ofUInt32 (LoopSuperblock.threshold cost))
-    emitJccRelaxFixup b .l scalar
-  let st := LoopSuperblock.copies.foldl (fun s inverted =>
-    let s := s.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)
-    let dest := if inverted then finish else back
-    emitIteration ir plan s blk tail (some (dest, inverted))) st
-  let st := st.withCb fun b => emitJmpRelaxFixup b finish
-  let st := debit (st.markTargetHere scalar) cost ooc
-  let st := emitIteration ir plan st blk tail (some (scalar, false))
-  st.markTargetHere finish
-
 def emitOrdinaryBlock (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (blk : MachBlock) (oocTgt? : Option UInt32) (kind : SliceKind)
     (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) : EmitState :=
@@ -1573,14 +1537,7 @@ def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx 
   let st := match direct with
     | some id => (clearWindows st incoming).markTargetHere id
     | none => st
-  let ordinary (_ : Unit) := emitOrdinaryBlock ir plan st blk oocTgt? kind body route xmm
-  let st :=
-    if body.isSome || route.isSome then ordinary ()
-    else if let some ooc := oocTgt? then
-      match LoopSuperblock.select? ir blk kind with
-      | some tail => emitLoop ir plan st blk tail ooc
-      | none => ordinary ()
-    else ordinary ()
+  let st := emitOrdinaryBlock ir plan st blk oocTgt? kind body route xmm
   -- Fallthrough handling: if next block in layout isn't `blk.endPc` and block didn't end with `ja`/`exit`, emit `JMP`.
   let endPc := blk.endPc.toNat
   if nextBlockStartPc? == some endPc || blockEndsUnconditional ir blk then st

@@ -207,21 +207,18 @@ theorem list2 : (inp.block 2).slices.isEmpty = true := by kernel_rfl
 /-- What ties a block to its emission. -/
 def blockFacts (i : Nat) : Bool :=
   decide ((inp.block i).endPc.toNat ≤ ir.numSlots) && (oocTgtAt ir inp i == some (ooc i) &&
-    ((LoopSuperblock.select? ir (inp.block i) (kindAt ir inp i)).isNone &&
-    (!(inp.block i).slices.isEmpty && decide (0 < (inp.block i).blockMaxCu.toNat))))
+    (!(inp.block i).slices.isEmpty && decide (0 < (inp.block i).blockMaxCu.toNat)))
 
 theorem facts : blockFacts 0 = true ∧ blockFacts 1 = true := by decide +kernel
 
-theorem facts2 : 0 < (inp.block 2).blockMaxCu.toNat ∧ oocTgtAt ir inp 2 = some (ooc 2) ∧
-    (LoopSuperblock.select? ir (inp.block 2) (kindAt ir inp 2)).isNone = true := by
+theorem facts2 : 0 < (inp.block 2).blockMaxCu.toNat ∧ oocTgtAt ir inp 2 = some (ooc 2) := by
   decide +kernel
 
 theorem block_eq {i : Nat} (hi : i < plan.blocks.size) (h : blockFacts i = true) : (hot ir inp (i + 1)).1 =
     blockTail ir plan i ((inp.block i).slices.toList.foldl (emitSl ir plan i) (debitOf i (hot ir inp i).1)) := by
-  simp only [blockFacts, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.isNone_iff_eq_none, Bool.not_eq_true'] at h
-  obtain ⟨h1, h2, h3, h4, h5⟩ := h
-  have h3' : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none := by simpa using h3
-  exact (block_chain h1 (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) h2 h3' h4 h5
+  simp only [blockFacts, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true'] at h
+  obtain ⟨h1, h2, h4, h5⟩ := h
+  exact (block_chain h1 (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) h2 h4 h5
     (slices_ok hi h4)).2
 
 /-- A plain slice binds no label and goes nowhere of its own. -/
@@ -245,7 +242,7 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
   obtain ⟨p1, p3, p5, p6⟩ := parts0
   obtain ⟨q1, q3, q5, q6⟩ := parts1
   obtain ⟨f0, f1⟩ := facts
-  obtain ⟨c2, o2, d2⟩ := facts2
+  obtain ⟨c2, o2⟩ := facts2
   obtain ⟨r0, r1, -⟩ := shares
   have n0 : 0 < plan.blocks.size := by rw [shape.2.1]; decide
   have n1 : 1 < plan.blocks.size := by rw [shape.2.1]; decide
@@ -271,7 +268,7 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
   refine ⟨w1, w2, ?_⟩
   have e : inp.headers.size = 3 := by rw [ofPlan_headers_size]; exact shape.2.1
   unfold sHot
-  rw [e, hot_door (Option.isNone_iff_eq_none.mp d2), o2, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ list2 c2]
+  rw [e, hot_door, o2, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ list2 c2]
   unfold X3
   rw [← h2]
   rfl

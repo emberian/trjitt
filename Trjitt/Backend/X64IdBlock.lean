@@ -23,23 +23,6 @@ set_option maxHeartbeats 2000000
 set_option maxRecDepth 8192
 set_option linter.unusedSimpArgs false
 
-/-! ## Loops -/
-
-instance owes_debit {k : Nat} {s : EmitState} (st : EmitState) (cost ooc : UInt32) [h : Owes 5 s st] :
-    Owes k s (debit st cost ooc) := by unfold debit; infer_instance
-
-instance owes_iteration {k : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool)) [Owes k s st] :
-    Owes k s (emitIteration ir plan st blk tail redirect) := by
-  unfold emitIteration; dsimp only; infer_instance
-
-theorem owes_loop_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
-    (tail : LoopSuperblock.Tail) (ooc : UInt32) :
-    Owes 0 st (emitLoop ir plan st blk tail ooc) := by
-  unfold emitLoop
-  simp only [LoopSuperblock.copies, List.foldl]
-  infer_instance
-
 /-! ## Blocks -/
 
 theorem owes_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32)
@@ -82,18 +65,7 @@ theorem owes_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : N
   have ord := owes_ordinary ir plan t blk ooc? kind body route xmm
   unfold blockRest
   dsimp only
-  generalize hX : (if (body.isSome || route.isSome) = true then _ else _ : EmitState) = X
-  haveI : Owes 0 t X := by
-    rw [← hX]
-    split
-    · exact ord
-    · cases ooc? with
-      | none => exact ord
-      | some ooc =>
-        dsimp only
-        split
-        · exact owes_loop_block ..
-        · exact ord
+  haveI := ord
   infer_instance
 
 /-- The hot loop: one id for each block at most. -/

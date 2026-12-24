@@ -272,7 +272,7 @@ def sliceItems (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) : List Ite
 
 /-- Block `i`, behind a block that ends at `e`. -/
 def blockItems (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) : List Item :=
-  if apart ir edges i blk then [.cut] else .door blk.startPc.toNat e blk.startPc :: (slicesOf blk).flatMap (sliceItems ir blk)
+  if apart edges i then [.cut] else .door blk.startPc.toNat e blk.startPc :: (slicesOf blk).flatMap (sliceItems ir blk)
 
 /-- Where the block in front of block `i` ends. -/
 def endBefore (getBlock : Nat → MachBlock) : Nat → UInt32
@@ -1483,8 +1483,8 @@ theorem mem_itemsFrom {getBlock : Nat → MachBlock} {edges : Array WindowEdges.
 /-- **What the plan says of the program**, for block `i`. `H` is the plan and `K` the certificates. -/
 structure BlockView (ir : PackedIrProg) (P : Int16 → Prop) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (H : Nat → Hint) (K : Nat → List Cert) : Prop where
   /-- One with an entry of its own takes no part. -/
-  out    : apart ir edges i blk = true → (∀ q, blk.startPc.toNat ≤ q → q < blk.endPc.toNat → H q = {} ∧ K q = []) ∧ K blk.endPc.toNat = []
-  slices : apart ir edges i blk = false → ∀ sl ∈ slicesOf blk, SliceView ir P blk sl H K
+  out    : apart edges i = true → (∀ q, blk.startPc.toNat ≤ q → q < blk.endPc.toNat → H q = {} ∧ K q = []) ∧ K blk.endPc.toNat = []
+  slices : apart edges i = false → ∀ sl ∈ slicesOf blk, SliceView ir P blk sl H K
   /-- At its label only pointers count, and it clears their registers. -/
   door   : ∃ D : List Cert, (∀ c ∈ K blk.startPc.toNat, c ∈ D) ∧ (H blk.startPc.toNat).incoming = maskOf D ∧
     ∀ c ∈ D, ∃ x b m s w, c = .win x b m s w ∧ 7 ≤ x.toNat ∧ x.toNat ≤ 12
@@ -1597,7 +1597,7 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
     unfold certs
     rw [cut j hj, certsOf_right _ fun it hi h => before hj h1 h2 it hi (.inr h), certsOf_left _ fun it hi h => behind hj h1 h2 it hi (.inr h), nextL j hj]
   -- a block nothing falls into asks for nothing
-  have noFall : ∀ j, j < n → ¬ apart ir edges j (getBlock j) = true → (Lj j).falls ir (endBefore getBlock j) (getBlock j).startPc = false → Dj j = [] := fun j hj ha hf => by
+  have noFall : ∀ j, j < n → ¬ apart edges j = true → (Lj j).falls ir (endBefore getBlock j) (getBlock j).startPc = false → Dj j = [] := fun j hj ha hf => by
     have hb : blockItems ir edges j (getBlock j) (endBefore getBlock j) = .door (getBlock j).startPc.toNat (endBefore getBlock j) (getBlock j).startPc :: (slicesOf (getBlock j)).flatMap (sliceItems ir (getBlock j)) := by
       unfold blockItems; rw [ite_eq_right ha]
     refine List.eq_nil_iff_forall_not_mem.mpr fun c hc' => ?_
@@ -1621,7 +1621,7 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
     · obtain ⟨j, hj, e⟩ := hj
       have hltj := Y.lt j hj
       rw [← e, atK hj (Nat.le_refl _) hltj] at hc
-      by_cases ha : apart ir edges j (getBlock j) = true
+      by_cases ha : apart edges j = true
       · unfold blockItems at hc
         rw [ite_eq_left ha] at hc
         rw [certsOf_none (by intro it hi h; rw [List.mem_singleton.mp hi] at h; cases h)] at hc; cases hc
@@ -1658,7 +1658,7 @@ theorem plan_view {n : Nat} {getBlock : Nat → MachBlock} {edges : Array Window
           exact hj ⟨m, by omega, by omega⟩] at hc
       cases hc
   have hlti := Y.lt i hi
-  by_cases ha : apart ir edges i (getBlock i) = true
+  by_cases ha : apart edges i = true
   · have hb : blockItems ir edges i (getBlock i) (endBefore getBlock i) = [.cut] := by unfold blockItems; rw [ite_eq_left ha]
     have h0 : ∀ q, (getBlock i).startPc.toNat ≤ q → q < (getBlock i).endPc.toNat → hint (plan ir n getBlock edges) q = {} ∧ certs ir n getBlock edges q = [] := fun q h1 h2 => by
       rw [atH hi h1 h2, atK hi h1 h2, hb]; exact ⟨rfl, rfl⟩

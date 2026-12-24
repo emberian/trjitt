@@ -746,7 +746,6 @@ theorem plain_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
     (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
-    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none)
     (hs : ((drvInp plan).block i).slices.isEmpty = true) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
     (hS : Strides ir ((drvInp plan).block i).startPc.toNat ((drvInp plan).block i).endPc.toNat)
     (hC : blockCuSum ir ((drvInp plan).block i).startPc.toNat ((drvInp plan).block i).endPc.toNat = ((drvInp plan).block i).blockMaxCu.toNat)
@@ -757,7 +756,7 @@ theorem plain_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
   have c := body_chain hn (Nat.le_refl _) (hG _) hmeta _ _ 0 (Nat.lt_succ_self _) hS h (blockDebit ir plan i ooc)
   rw [Nat.zero_add, hC] at c
   refine ⟨_, c, ?_⟩
-  rw [hot_door hord, hooc, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs hcost]
+  rw [hot_door, hooc, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs hcost]
   rfl
 
 /-- **The slices of a block are a chain behind its debit**, and `blockTail` closes the block. -/
@@ -765,7 +764,6 @@ theorem block_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
     (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
-    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none)
     (hs : ((drvInp plan).block i).slices.isEmpty = false) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
     (h : SlicesOk ir plan i fast Q ((drvInp plan).block i).slices.toList ((drvInp plan).block i).startPc.toNat 0) :
     Chain ir plan i fast Q (blockDebit ir plan i ooc) ((drvInp plan).block i).startPc.toNat 0
@@ -782,7 +780,7 @@ theorem block_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
     simp only [hs, gt_iff_lt, hcost, ↓reduceIte, Bool.false_eq_true]
     rw [← Array.foldl_toList]
     rfl
-  rw [hot_door hord, hooc, hb]
+  rw [hot_door, hooc, hb]
   rfl
 
 end Layout

@@ -198,9 +198,6 @@ instance leaves_body {L : List Nat} {s : EmitState} (ir : PackedIrProg) (plan : 
   rw [emitX64SliceBody_eq]
   exact h.trans (leaves_goE L ir ⟨plan, ePc, bMax, w0, w1, slow, xmm⟩ _ _ _ _ _)
 
-instance leaves_debit {L : List Nat} {s : EmitState} (st : EmitState) (cost ooc : UInt32) [h : Leaves L s st] : Leaves L s (debit st cost ooc) := by
-  unfold debit; infer_instance
-
 instance leaves_clear {L : List Nat} {s : EmitState} (st : EmitState) (mask : UInt16) [h : Leaves L s st] : Leaves L s (clearWindows st mask) :=
   h.of_tasks (clearWindows_tasks st mask)
 

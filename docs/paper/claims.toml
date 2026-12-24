@@ -363,7 +363,7 @@ file = "Trjitt/Backend/X64PairWitness.lean"
 contains = ["hcode", "TxRunsMem"]
 [[decl]]
 name = "spin_loop_run"
-file = "Trjitt/Backend/X64LoopSuperblockWitness.lean"
+file = "Trjitt/Backend/X64LoopWitness.lean"
 contains = ["n ≠ 0"]
 [[decl]]
 name = "pipeline_adequate"

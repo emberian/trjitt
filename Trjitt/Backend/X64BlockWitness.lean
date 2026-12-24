@@ -35,7 +35,6 @@ theorem covered0 {F : Nat} (xmm : X64Xmm.Plan) (q : Nat) (hq : q < 3) : BlockOp 
 /-- **Every planner-side hypothesis of `compiled_block_run` at once**, for block 0. -/
 theorem ready0 :
     DriverFits ir plan ∧ clearAt ir (drvInp plan) 0 = 0 ∧
-    LoopSuperblock.select? ir ((drvInp plan).block 0) (kindAt ir (drvInp plan) 0) = none ∧
     ((drvInp plan).block 0).slices.isEmpty = true ∧
     (nextPcAt (drvInp plan) 0 = some plan.blocks[0]!.endPc.toNat → clearAt ir (drvInp plan) 1 = 0) ∧
     Strides ir plan.blocks[0]!.startPc.toNat plan.blocks[0]!.endPc.toNat ∧
@@ -43,9 +42,9 @@ theorem ready0 :
       BlockOp false 0 (drvXmm ir (drvInp plan)) q (ir.getSlot q)) ∧
     plan.blocks[0]!.blockMaxCu.toNat = 3 := by
   obtain ⟨_, s0, e0, c0, _⟩ := shape
-  obtain ⟨b1, b2, b3, _⟩ := block0
+  obtain ⟨b1, b3, _⟩ := block0
   rw [s0, e0]
-  exact ⟨fits, b1, Option.isNone_iff_eq_none.mp b2, b3, fun h => absurd h next0, strides0,
+  exact ⟨fits, b1, b3, fun h => absurd h next0, strides0,
     fun q _ hq => covered0 _ q hq, c0⟩
 
 #trjitt_verify_axioms ready0

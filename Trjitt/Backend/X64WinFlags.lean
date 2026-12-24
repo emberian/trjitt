@@ -239,21 +239,6 @@ theorem flags_slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk 
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split
   all_goals (repeat' split) <;> infer_instance
 
-instance flags_debit {s : EmitState} (st : EmitState) (cost ooc : UInt32) [h : Flags s st] : Flags s (debit st cost ooc) := by
-  unfold debit; infer_instance
-
-instance flags_iteration {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool)) [Flags s st] :
-    Flags s (emitIteration ir plan st blk tail redirect) := by
-  unfold emitIteration; dsimp only; infer_instance
-
-theorem flags_loop_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
-    (tail : LoopSuperblock.Tail) (ooc : UInt32) :
-    Flags st (emitLoop ir plan st blk tail ooc) := by
-  unfold emitLoop
-  simp only [LoopSuperblock.copies, List.foldl]
-  infer_instance
-
 theorem flags_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32)
     (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
     Flags st (emitOrdinaryBlock ir plan st blk ooc? kind body route xmm) := by
@@ -294,18 +279,7 @@ theorem flags_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : 
   have ord := flags_ordinary ir plan t blk ooc? kind body route xmm
   unfold blockRest
   dsimp only
-  generalize hX : (if (body.isSome || route.isSome) = true then _ else _ : EmitState) = X
-  haveI : Flags t X := by
-    rw [← hX]
-    split
-    · exact ord
-    · cases ooc? with
-      | none => exact ord
-      | some ooc =>
-        dsimp only
-        split
-        · exact flags_loop_block ..
-        · exact ord
+  haveI := ord
   infer_instance
 
 theorem flags_next (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) : Flags (hot ir inp i).1 (hot ir inp (i + 1)).1 := by

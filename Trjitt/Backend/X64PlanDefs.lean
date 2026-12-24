@@ -168,10 +168,6 @@ namespace Trjitt.Backend.X64ProgramSim
 
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke Trjitt.Backend.RegMacro
 
-/-- The block's loop, if the emitter selects one. -/
-abbrev loopOf (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Option LoopSuperblock.Tail :=
-  LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i)
-
 end Trjitt.Backend.X64ProgramSim
 
 

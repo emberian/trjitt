@@ -434,7 +434,7 @@ def finalAt (ir : PackedIrProg) (plan : MachPlan) (tid : Nat) : Nat :=
 /-- **A funded entry into a covered block of a planned program.** `coveredBlock_trace_compiled_wf`
     at the driver's own state, kind, routes and target ids for block `i`. Control starts at the
     offset the final table binds to the block's pc and ends at the one it binds to the jump's
-    target. What remains are facts about the block (no vector state to clear, no loop selected,
+    target. What remains are facts about the block (no vector state to clear,
     covered slots ending in `ja`) and the size of the program. -/
 theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf ir)
@@ -445,8 +445,6 @@ theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hclear : clearAt ir (drvInp (buildMachPlan ir cfg)) i = 0)
-    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfg)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfg)) i) = none)
     (hs : ((drvInp (buildMachPlan ir cfg)).block i).slices.isEmpty = true)
     (hrun : Run (coveredIn (buildMachPlan ir cfg)) ir
       (blockEnv (hotPlan (drvInp (buildMachPlan ir cfg)))
@@ -518,7 +516,7 @@ theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     (oocId ir (drvInp (buildMachPlan ir cfg)) j) (kindAt ir (drvInp (buildMachPlan ir cfg)) i)
     (hot ir (drvInp (buildMachPlan ir cfg)) i).2
     (routeAt ir (drvInp (buildMachPlan ir cfg)) i (hot ir (drvInp (buildMachPlan ir cfg)) i).1)
-    (drvXmm ir (drvInp (buildMachPlan ir cfg))) sys hclear (fun _ => hord) hs hrun hja hpcJ hend
+    (drvXmm ir (drvInp (buildMachPlan ir cfg))) sys hclear hs hrun hja hpcJ hend
     (by rw [eE] at hpcJ; omega) hcostLo hcost31 LB.wf hext h.bytes h.image LO.lt LO.valid LO.inside
     (by rw [hId]; exact hJ.1) (by rw [hId]; exact hJ.2.1) ?_ (by rw [hId]; exact hJ.2.2)
     hpc hcold hfund hrel (by rw [← LB.offset]; exact hat) hI (by rw [hId]; exact hentry)

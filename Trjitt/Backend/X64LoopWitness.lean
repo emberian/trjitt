@@ -2,10 +2,10 @@ import Trjitt.Backend.X64LiftedRun
 import Trjitt.Backend.X64ColdFits
 
 /-!
-# A compiled loop that is emitted unrolled
+# A compiled loop
 
-`Spin.spin_loop_run`: `add64 r1, -1; jne r1, 0, 0; exit`, a verified program whose first block `compileX64` emits as four copies behind
-one check of the meter and a copy that pays for itself. For every nonzero counter and every meter from 0 up the image returns what the guest computes:
+`Spin.spin_loop_run`: `add64 r1, -1; jne r1, 0, 0; exit`, a verified program whose first block
+branches back to itself. For every nonzero counter and every meter from 0 up the image returns what the guest computes:
 success with `2 n + 1` units used, or out of compute with an empty meter. Nothing is assumed about the size of the image.
 -/
 
@@ -34,9 +34,6 @@ theorem verified : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) = .ok pr
 
 def ir : PackedIrProg := liftVerifiedProgramWithRaw prog text
 abbrev plan : MachPlan := planOf ir
-
-/-- The emitter unrolls the first block. -/
-theorem selected : (loopOf ir plan 0).isSome = true := by decide +kernel
 
 theorem shape : ir.getSlot 0 = .alu64Imm .add 1 (-1) ∧ ir.getSlot 1 = .jcc64Imm .ne 1 (-2) 0 ∧ ir.getSlot 2 = .exit ∧ ir.numSlots = 3 ∧
     ir.entryPc = 0 ∧ plan.hasCallReg = false ∧ plan.hasSyscalls = false := by decide +kernel
@@ -96,12 +93,33 @@ theorem covered : X64ProgramSim.Covered ir (planOf ir) true ∧ ∀ i, i < (plan
 
 /-! ## The guest -/
 
+theorem cu_sub_toInt (cu : Int64) (k : Nat) (fund : (k : Int) ≤ cu.toInt) :
+    (cu - Int64.ofInt k).toInt = cu.toInt - k := by
+  have hi := cu.toInt_lt
+  have lo := cu.le_toInt
+  rw [Int64.toInt_sub, Int64.toInt_ofInt_of_le (by omega) (by omega)]
+  exact Int.bmod_eq_of_le (by omega) (by omega)
+
+theorem cu_pos {cu : Int64} (fund : 1 ≤ cu.toInt) : ¬ cu ≤ 0 := by
+  intro le
+  have := Int64.le_iff_toInt_le.mp le
+  rw [Int64.toInt_zero] at this
+  omega
+
+theorem step_hot {ir : PackedIrProg} {sys : SyscallHandler} {s : PackedIrState}
+    (fund : 1 ≤ s.vm.cu.toInt) (inb : s.vm.pc < ir.numSlots) (hot : s.coldMidBlock = false) :
+    stepPackedIr ir sys s =
+      stepOpView ir sys (ir.getSlot s.vm.pc) { s with coldMidBlock := false } false := by
+  unfold stepPackedIr
+  rw [ite_eq_right (cu_pos fund), ite_eq_right (Nat.not_le.mpr inb), hot]
+  rfl
+
 /-- `add64 r1, -1`. -/
 theorem step_add (sys : SyscallHandler) {vm : VmState} (hw : RegsWf vm) (hpc : vm.pc = 0) (hcu : 1 ≤ vm.cu.toInt) :
     ∃ vm' : VmState, stepPackedIr ir sys { vm := vm } = .cont { vm := vm' } ∧ RegsWf vm' ∧ vm'.pc = 1 ∧ vm'.frames = vm.frames ∧
       vm'.cu = vm.cu - 1 ∧ vm'.getReg 1 = vm.getReg 1 - 1 := by
   obtain ⟨s0, -, -, hN, -⟩ := shape
-  have e := LoopSuperblock.step_hot (ir := ir) (sys := sys) (s := { vm := vm }) hcu (by show vm.pc < _; omega) rfl
+  have e := step_hot (ir := ir) (sys := sys) (s := { vm := vm }) hcu (by show vm.pc < _; omega) rfl
   rw [show ir.getSlot ({ vm := vm } : PackedIrState).vm.pc = .alu64Imm .add 1 (-1) from by show ir.getSlot vm.pc = _; rw [hpc]; exact s0] at e
   simp only [stepOpView, evalAlu64] at e
   refine ⟨_, e, ?_, by show vm.pc + 1 = 1; rw [hpc], rfl, rfl, ?_⟩
@@ -116,7 +134,7 @@ theorem step_add (sys : SyscallHandler) {vm : VmState} (hw : RegsWf vm) (hpc : v
 theorem step_jne (sys : SyscallHandler) {vm : VmState} (hpc : vm.pc = 1) (hcu : 1 ≤ vm.cu.toInt) :
     stepPackedIr ir sys { vm := vm } = .cont { vm := { vm with cu := vm.cu - 1, pc := if vm.getReg 1 ≠ 0 then 0 else 2 } } := by
   obtain ⟨-, s1, -, hN, -⟩ := shape
-  have e := LoopSuperblock.step_hot (ir := ir) (sys := sys) (s := { vm := vm }) hcu (by show vm.pc < _; omega) rfl
+  have e := step_hot (ir := ir) (sys := sys) (s := { vm := vm }) hcu (by show vm.pc < _; omega) rfl
   rw [show ir.getSlot ({ vm := vm } : PackedIrState).vm.pc = .jcc64Imm .ne 1 (-2) 0 from by show ir.getSlot vm.pc = _; rw [hpc]; exact s1] at e
   have hj : evalJcc64 .ne (vm.getReg 1) (sext32To64 0) = decide (vm.getReg 1 ≠ 0) := by
     rw [show sext32To64 0 = (0 : UInt64) by decide]
@@ -132,7 +150,7 @@ theorem step_jne (sys : SyscallHandler) {vm : VmState} (hpc : vm.pc = 1) (hcu : 
 theorem step_exit (sys : SyscallHandler) {vm : VmState} (hpc : vm.pc = 2) (hcu : 1 ≤ vm.cu.toInt) (hf : vm.frames = #[]) :
     stepPackedIr ir sys { vm := vm } = .halt .ok { vm with cu := vm.cu - 1 } := by
   obtain ⟨-, -, s2, hN, -⟩ := shape
-  have e := LoopSuperblock.step_hot (ir := ir) (sys := sys) (s := { vm := vm }) hcu (by show vm.pc < _; omega) rfl
+  have e := step_hot (ir := ir) (sys := sys) (s := { vm := vm }) hcu (by show vm.pc < _; omega) rfl
   rw [show ir.getSlot ({ vm := vm } : PackedIrState).vm.pc = .exit from by show ir.getSlot vm.pc = _; rw [hpc]; exact s2] at e
   refine e.trans ?_
   simp only [stepOpView, hf]
@@ -150,7 +168,7 @@ theorem guest_run (sys : SyscallHandler) : ∀ (n : Nat), 1 ≤ n → ∀ (cu : 
     runState_cu_le_zero ir sys _ (by rw [Int64.le_iff_toInt_le, h]; exact Int.le_refl _) 0
   have done : ∀ {st : PackedIrState} {code : ExitCode} {v : VmState}, stepPackedIr ir sys st = .halt code v → packedSemantics.runState ir sys 1 st = .halt code v :=
     fun h => by rw [PackedSemantics.runState]; simp only [packedSemantics, h]
-  have less : ∀ {c : Int64}, 1 ≤ c.toInt → (c - 1).toInt = c.toInt - 1 := fun {c} h => LoopSuperblock.cu_sub_toInt c 1 h
+  have less : ∀ {c : Int64}, 1 ≤ c.toInt → (c - 1).toInt = c.toInt - 1 := fun {c} h => cu_sub_toInt c 1 h
   intro n
   induction n with
   | zero => intro h; omega
@@ -198,7 +216,7 @@ theorem begins (n : UInt64) (cu : Int64) : Begins ir (start n cu) := by
     rw [show ir.version = .v0 by decide +kernel, show ir.cfg.maxCallDepth * ir.cfg.stackFrameSize = 262144 by decide +kernel]
   · show (0x200001000 : UInt64) = _; decide +kernel
 
-/-- **The unrolled loop runs as the guest does, for every nonzero counter `n` and every meter `cu` from 0 up.** With `2 n + 1` units or more the image
+/-- **The loop runs as the guest does, for every nonzero counter `n` and every meter `cu` from 0 up.** With `2 n + 1` units or more the image
     returns success and that many units less, whether the guest came through the four copies or the single one. With fewer it returns
     out of compute with an empty meter, wherever in a round the meter ran out. The host always gets back to the C caller. -/
 theorem spin_loop_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (n : UInt64) (hn : n ≠ 0)
@@ -224,7 +242,6 @@ theorem spin_loop_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSy
     · rw [hc] at b; cases b
     · exact hp (by rw [Int64.le_iff_toInt_le, c]; exact Int.le_refl _)
 
-#trjitt_verify_axioms selected
 #trjitt_verify_axioms guest_run
 #trjitt_verify_axioms spin_loop_run
 

@@ -606,7 +606,6 @@ theorem fits : DriverFits ir plan := by
   exact fits_of_small ir plan h1 h2 a b c d e f g
 
 theorem block0 : clearAt ir (drvInp plan) 0 = 0 ∧
-    (LoopSuperblock.select? ir ((drvInp plan).block 0) (kindAt ir (drvInp plan) 0)).isNone = true ∧
     ((drvInp plan).block 0).slices.isEmpty = true ∧ machPlanEndsUnit ir plan 0 = false ∧
     machPlanEndsUnit ir plan 1 = false ∧
     ((drvInp plan).block 0).endPc.toNat = 3 := by decide +kernel
@@ -634,7 +633,7 @@ theorem trace (a : X64Arch) (base : Addr) (L : X64Site) (sys : SyscallHandler)
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
       CfgTraceSim.CfgTrace a.machine Bnd ir plan sys entry halt 3 st mt := by
   obtain ⟨s1, s2, s3, s4, s5, _, _, o0, o1, o2⟩ := shape
-  obtain ⟨b1, b2, b3, e0, e1, e2⟩ := block0
+  obtain ⟨b1, b3, e0, e1, e2⟩ := block0
   have hid : jumpId ir 4 = 4 := by unfold jumpId; rw [s5]; rfl
   have run1 : Run (coveredIn plan) ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block 0)
       (drvXmm ir (drvInp plan))) 1 1 2 2 1 := by
@@ -657,7 +656,7 @@ theorem trace (a : X64Arch) (base : Addr) (L : X64Site) (sys : SyscallHandler)
   have h := coveredBlock_compiled a base L ir cfg wf fits (i := 0) (by
       change 0 < plan.blocks.size; rw [s1]; decide)
     (pcJ := 2) (cuJ := 2) (len := 2) (off := 1) sys (entry := entry) (halt := halt) (st := st)
-    (ms := ms) b1 (Option.isNone_iff_eq_none.mp b2) b3
+    (ms := ms) b1 b3
     (by change Run _ _ _ plan.blocks[0]!.startPc.toNat 0 2 2 2; rw [s2]; exact run0) o2
     (by change 2 < plan.blocks[0]!.endPc.toNat; rw [s3]; decide)
     (by change plan.blocks[0]!.endPc.toNat ≤ 3; rw [s3]; decide)

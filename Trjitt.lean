@@ -194,8 +194,6 @@ import Trjitt.Ir.LowerWf
 import Trjitt.Backend.LowerSim
 import Trjitt.Backend.MachPlanKinds
 import Trjitt.Backend.CfgTraceSim
-import Trjitt.Backend.LoopSuperblockInstance
-import Trjitt.Backend.LoopSuperblockProofs
 import Trjitt.Backend.MachPlanBounds
 import Trjitt.Backend.MachPlanSliceProofs
 import Trjitt.Backend.SlotSimSpec
@@ -273,10 +271,6 @@ import Trjitt.Backend.X64FusedTest
 import Trjitt.Backend.X64HostOracle
 import Trjitt.Backend.X64IrWf
 import Trjitt.Backend.X64LayoutProofs
-import Trjitt.Backend.X64LoopGuardSim
-import Trjitt.Backend.X64LoopSuperblockLayout
-import Trjitt.Backend.X64LoopSuperblockStep
-import Trjitt.Backend.X64LoopSuperblockSim
 import Trjitt.Backend.X64OpSim
 import Trjitt.Backend.X64OpSimAlu32
 import Trjitt.Backend.X64OpSimCall
@@ -515,7 +509,7 @@ import Trjitt.VerifierPasses
 import Trjitt.Backend.X64LiftedText
 import Trjitt.Backend.X64LiftedRun
 import Trjitt.Backend.X64TxRunUniversal
-import Trjitt.Backend.X64LoopSuperblockWitness
+import Trjitt.Backend.X64LoopWitness
 import Trjitt.Backend.X64AdequacyBundle
 import Trjitt.Backend.X64EmptyEntry
 import Trjitt.Backend.X64MacroTotal

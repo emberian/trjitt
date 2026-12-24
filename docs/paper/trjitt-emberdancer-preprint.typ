@@ -496,7 +496,7 @@ The idioms cover several slots, and a branch into the middle of one would find i
   [`xmm13` – `xmm15`], [copies of stack slots],
   table.hline())) <regs>
 
-*Loops.* A hot loop of a single block is emitted as four copies behind one check that the meter covers all four, plus a copy that pays for itself. #decl("spin_loop_run") proves one such loop right for every counter and every meter, as machine code.
+*Loops.* A loop has the code of its blocks. #decl("spin_loop_run") proves one loop right for every counter and every meter, as machine code.
 
 *Branch ranges.* x86-64 branches have a short and a long form, and choosing them is a fixpoint computation, since shortening one branch can bring another into range. ARMv8-A conditional branches reach 1~MiB, less than the size of some mainnet programs, so its code is laid out in islands of at most 640~KiB, each with its own cold code.
 

@@ -8,7 +8,7 @@ import Trjitt.Backend.ColdPoolDict
 id below `B`. The cursor grew (`Grew`), the target table did not shrink, the fixed ids are the
 same, a well-formed table (`Good B`) stays well formed, and every entry below `B` is unchanged.
 `B` is the number of ids the driver allocates up front: guest pcs, shared helpers and
-out-of-compute descriptors. Everything an op, a slice or a loop superblock binds is an id it
+out-of-compute descriptors. Everything an op or a slice binds is an id it
 allocated itself, so a whole hot block binds one id below `B`: its own start pc.
 
 A target id is stored in 32 bits, so the law is stated for states below 4 Gi ids and 4 GiB of

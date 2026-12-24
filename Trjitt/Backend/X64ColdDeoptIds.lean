@@ -386,21 +386,6 @@ theorem tidy_slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk :
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split
   all_goals (repeat' split) <;> infer_instance
 
-instance tidy_debit {s : EmitState} (st : EmitState) (cost ooc : UInt32) [h : Tidy s st] : Tidy s (debit st cost ooc) := by
-  unfold debit; infer_instance
-
-instance tidy_iteration {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool)) [Tidy s st] :
-    Tidy s (emitIteration ir plan st blk tail redirect) := by
-  unfold emitIteration; dsimp only; infer_instance
-
-theorem tidy_loop_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
-    (tail : LoopSuperblock.Tail) (ooc : UInt32) :
-    Tidy st (emitLoop ir plan st blk tail ooc) := by
-  unfold emitLoop
-  simp only [LoopSuperblock.copies, List.foldl]
-  infer_instance
-
 theorem tidy_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32)
     (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
     Tidy st (emitOrdinaryBlock ir plan st blk ooc? kind body route xmm) := by
@@ -441,18 +426,7 @@ theorem tidy_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : N
   have ord := tidy_ordinary ir plan t blk ooc? kind body route xmm
   unfold blockRest
   dsimp only
-  generalize hX : (if (body.isSome || route.isSome) = true then _ else _ : EmitState) = X
-  haveI : Tidy t X := by
-    rw [← hX]
-    split
-    · exact ord
-    · cases ooc? with
-      | none => exact ord
-      | some ooc =>
-        dsimp only
-        split
-        · exact tidy_loop_block ..
-        · exact ord
+  haveI := ord
   infer_instance
 
 theorem tidy_hot (ir : PackedIrProg) (inp : X64Stream.Input) : ∀ i, Tidy (hotStart ir inp) (hot ir inp i).1

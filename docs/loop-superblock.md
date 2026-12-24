@@ -72,46 +72,17 @@ An isolated window access followed by ordinary operations rejoins the
 hot suffix immediately after the access. A miss no longer needs to replay
 that suffix or spill a pointer for its benefit.
 
-## The unrolled loop
+## Loops are ordinary blocks
 
-Until 23 December 2026 a loop behind window checks, and one that returns
-through a short second block, had private entries of their own. The planner
-chose one of them once in 776 compiles of 388 mainnet programs, and no
-theorem covered them, so they are gone, and so is their code. Such a loop keeps the code of its
-blocks. What is unrolled is one plain block without window checks. The
-scanner walks the actual operand strides, includes the destination of a
-fused branch, and rejects calls, memory helpers and variable-cost macros.
+Until 24 December 2026 the x86-64 emitter wrote a loop of one short plain
+block as four copies behind one check of the meter, plus a copy that paid for
+itself. Eight mainnet programs held 13 such loops between them. Over the 192
+raced blocks the copies made up 14 KB of 1,165 MB of images, and without them
+the replay took no more cycles (two rounds of three passes: 6.99 and 6.96
+against 6.94 and 6.87 billion). So they are gone, with the 3,000 lines that
+proved them. A loop has the code of its blocks: its last branch goes to the
+label of the first. [`spin_loop_run`](../Trjitt/Backend/X64LoopWitness.lean) proves
+one such image right for every counter and every meter.
 
-Single-block loops up to 12 slots compare signed remaining CU with four
-times the exact block cost. The first three latches branch out on the
-inverse condition. The fourth can return to the batch comparison. Each
-copy subtracts only the cost of the trip it executes. Below threshold a
-scalar loop retains the usual debit and underflow branch on every trip.
-
-`LoopSuperblock.four_trips` composes the per-copy simulation obligations
-with `StepN.trans` and the packed fuel equations. `TargetCfgSim.checked_backedge`
-transports the window invariant under the per-operation register and memory
-layout frame conditions. These are composition lemmas. Instantiating every
-host step with a proof about the finalized bytes remains a separate obligation.
-
-Run `tests/run_lean.sh tests/LoopSuperblock.lean`
-for the shape and threshold checks (or compile `tests/LoopSuperblock.lean`
-with `leanc` against `libleansvm_jit` to scan full ELF corpora). Passing ELF
-paths prints planned window guards, four-copy superblock groups, relaxed hot bytes (`full` finalized, `quick`
-unrelaxed Pass-1), and total native bytes (`1,874/1,874` `cold_replay` boundary
-checks and `18/18` mainnet execution scenarios pass bit-exact in both `quick`
-and `full`):
-
-| ELF | Guards (`quick` → `full`) | 4× loop batches | Hot bytes (`quick` → `full`) | Total bytes (`quick` / `full`) |
-|---|---:|---:|---:|---:|
-| `jupiter_v6.so` | 21,832 → 21,815 (−17) | 12 | 3,062,725 → 3,039,174 | 6,400,503 / 7,217,532 |
-| `meteora_dlmm.so` | 21,626 → 21,279 (−347) | 0 | 3,037,459 → 3,029,225 | 6,228,322 / 7,537,459 |
-| `pump_fun.so` | 20,123 → 19,530 (−593) | 0 | 2,754,585 → 2,718,122 | 5,696,311 / 7,840,818 |
-| `orca_whirlpool.so` | 15,183 → 14,743 (−440) | 0 | 2,137,277 → 2,099,586 | 4,444,702 / 6,061,153 |
-| `raydium_cpmm.so` | 8,734 → 8,569 (−165) | 0 | 1,104,866 → 1,096,333 | 2,312,379 / 2,828,239 |
-| `spl_token_2022.so` | 5,400 → 5,395 (−5) | 1 | 816,968 → 825,153 | 1,784,896 / 1,909,680 |
-| `spl_token.so` | 2,352 → 2,352 (0) | 0 | 220,100 → 215,649 | 472,472 / 477,434 |
-| `lean_proof_market.so` | 270 → 270 (0) | 0 | 42,518 → 40,985 | 91,944 / 97,345 |
-
-The cold replay test compares the two execution modes at all CU boundaries
-through two full batches, including short exits, a fault and a moving base.
+`tests/cold_replay.c` compares the two execution modes at all budget boundaries,
+including short exits, a fault and a moving base.

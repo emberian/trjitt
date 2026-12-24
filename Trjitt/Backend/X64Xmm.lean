@@ -1,5 +1,5 @@
 import Trjitt.Backend.WindowEdges
-import Trjitt.Backend.LoopSuperblock
+import Trjitt.Backend.HostSim
 
 /-! # What the x86-64 emitter keeps in vector registers
 
@@ -84,7 +84,7 @@ def disjoint (off : Int16) (width : MemWidth) (off' : Int16) : Bool :=
 
 /-- The operations a copy of the 8-byte slot `r10 + off` survives. -/
 def keptOp (off : Int16) (op : IrOpView) : Bool :=
-  LoopSuperblock.written op &&& IrOpView.regBit 10 == 0 &&
+  op.defRegMask &&& IrOpView.regBit 10 == 0 &&
   match op with
   | .stx .. | .stImm .. | .callImm .. | .callReg .. | .callSyscall .. | .exit | .ja .. => false
   | .fastWinStoreReg .. | .fastWinStoreImm .. | .macroOp .winStorePair64 .. => false
@@ -307,14 +307,14 @@ def returnsTo (ir : PackedIrProg) (pc : Nat) : Bool :=
 /-- Whether the pointers of `L` live on in the block at `pc`. `e` is where the block in front of it ends. -/
 def Live.falls (ir : PackedIrProg) (L : Live) (e pc : UInt32) : Bool := !L.wins.isEmpty && (e == pc && !returnsTo ir pc.toNat)
 
-/-- A block that shares a window check with a neighbour, or that is emitted unrolled. It has an entry contract of its own and takes no part. -/
-def apart (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) : Bool :=
-  edges[i]!.reuseNext || (0 < i && edges[i - 1]!.reuseNext) || (LoopSuperblock.select? ir blk edges[i]!.kind).isSome
+/-- A block that shares a window check with a neighbour. It has an entry contract of its own and takes no part. -/
+def apart (edges : Array WindowEdges.Entry) (i : Nat) : Bool :=
+  edges[i]!.reuseNext || (0 < i && edges[i - 1]!.reuseNext)
 
 /-- Over block `i`. `e` is where the block in front of it ends. -/
 def walkBlock (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) (r : Live × List Mark) :
     Live × List Mark :=
-  if apart ir edges i blk then ({ r.1 with wins := [], copies := [] }, r.2) else
+  if apart edges i then ({ r.1 with wins := [], copies := [] }, r.2) else
     (slicesOf blk).foldl (walkSlice ir blk) (r.1.door (r.1.falls ir e blk.startPc), .door blk.startPc.toNat :: r.2)
 
 def walk (ir : PackedIrProg) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry) : Nat → Nat → UInt32 → Live × List Mark → Live × List Mark

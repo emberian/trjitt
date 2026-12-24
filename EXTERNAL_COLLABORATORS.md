@@ -85,7 +85,7 @@ For Agave, Firedancer, and any host that maps accounts itself and answers system
 
 | Flag | x86-64 | ARM64 |
 | :--- | :--- | :--- |
-| `0`, `full` (default) | All optimizer passes, all 19 fused idioms, short plain loops unrolled 4×, short branches | The same passes, without the vector-register cache |
+| `0`, `full` (default) | All optimizer passes, all 19 fused idioms, short branches | The same passes, without the vector-register cache |
 | `TRJITT_HOST_FLAG_QUICK` (`1 << 1`) | One optimizer pass; about as fast as `full` on mixed mainnet blocks | The same |
 | `TRJITT_HOST_FLAG_TIERED` (`1 << 2`) | Starts as `lazy`; in the background `quick` after `TRJITT_TIER1_CALLS` calls (2) and `full` after `TRJITT_TIER2_CALLS` (64) | Starts as `quick`, then `full` |
 | `TRJITT_HOST_FLAG_LAZY` (`1 << 3`) | Scans the text once (`1.9 ms` for `jupiter_v6.so`) and compiles regions of up to 24 blocks when they first run | Compiles with `full` |

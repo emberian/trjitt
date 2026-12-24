@@ -10,7 +10,7 @@ the `Laid` chain `sim_run` and `trace_run` consume, with `CodeBufFixupsWf` at ev
 (`laid_run`).
 
 `emitX64Block_ordinary` and `emitOrdinaryBlock_empty` reduce `emitX64Block` on a block with no
-incoming vector state, no loop selection and no explicit slices to the header mark, the
+incoming vector state and no explicit slices to the header mark, the
 debit, and one slice body. `block_layout` places the header, the debit, the body and the final
 `ja` of such a block in every buffer extending the block's emission, and `block_trace` is the
 simulation of a funded entry into it: from the block-entry boundary at the header the host
@@ -422,17 +422,14 @@ theorem boundOffset_markTargetHere (st : EmitState) (tid : UInt32)
 
 /-! ## An ordinary block -/
 
-/-- **`emitX64Block` on the ordinary path.** With no incoming vector state to clear and no
-    loop selected, the block is the header mark, `emitOrdinaryBlock`, and a jump to the lexical
+/-- **`emitX64Block` on the ordinary path.** With no incoming vector state to
+    clear, the block is the header mark, `emitOrdinaryBlock`, and a jump to the lexical
     successor unless the successor follows or the block ends in `ja` or `exit`. -/
 theorem emitX64Block_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat)
     (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
     (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
     (xmm : X64Xmm.Plan)
-    (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hord : ∀ ooc, ooc? = some ooc → (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind =
-        none) :
+    (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0) :
     emitX64Block ir plan st i blk next? ooc? kind body route xmm =
       (if (next? == some blk.endPc.toNat || blockEndsUnconditional ir blk) = true then
         emitOrdinaryBlock ir plan
@@ -452,16 +449,7 @@ theorem emitX64Block_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitSt
               (resolveJumpTarget (emitOrdinaryBlock ir plan
                 ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat)
                 blk ooc? kind body route xmm).targets blk.endPc.toNat))) := by
-  cases hbr : (body.isSome || route.isSome) with
-  | true =>
-    simp only [emitX64Block, hin, hbr, beq_self_eq_true, ↓reduceIte]
-  | false =>
-    cases ooc? with
-    | none =>
-      simp only [emitX64Block, hin, hbr, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]
-    | some ooc =>
-      have hsel := hord ooc rfl hbr
-      simp only [emitX64Block, hin, hbr, hsel, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]
+  simp only [emitX64Block, hin, beq_self_eq_true, ↓reduceIte]
 
 /-- **`emitOrdinaryBlock` on a block with a debit and no explicit slices**: the debit, then
     one slice body over the whole block. -/
@@ -505,7 +493,7 @@ abbrev jaState (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : Mac
     (st.markTargetHere blk.startPc).toEmitTasks (debitBuf st blk ooc)
 
 /-- **Layout of an ordinary block.** For a block with a debit, no explicit slices, no incoming
-    vector state and no loop selection, whose slots are `len` slots of a cursor-extending
+    vector state, whose slots are `len` slots of a cursor-extending
     fragment followed by a final `ja`: `emitX64Block` only appends to the cursor, and when its
     result stays below 4 GiB and the cursor was well formed, the result extends the cursor and
     is well formed, the header cursor and the cursor in front of the `ja` are well formed, the
@@ -517,9 +505,6 @@ theorem block_layout {frag : Frag} (hg : FragGrows frag) (ir : PackedIrProg) (pl
     (xmm : X64Xmm.Plan)
     {pcJ cuJ len : Nat} {off : Int16}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind =
-        none)
     (hs : blk.slices.isEmpty = true) (hcost : 0 < blk.blockMaxCu.toNat)
     (hrun : Run frag ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
@@ -571,7 +556,7 @@ theorem block_layout {frag : Frag} (hg : FragGrows frag) (ir : PackedIrProg) (pl
     rw [emitOrdinaryBlock_empty ir plan _ blk ooc kind body route xmm hs hcost, withCb_cb,
       withCb_tasks, markTargetHere_cb, hfuel, hgo]
     exact go_last ir (blockEnv plan blk xmm) pcJ cuJ _ _ _ hpcJ (by rw [hja]; exact hend)
-  have hR := emitX64Block_ordinary ir plan st i blk next? (some ooc) kind body route xmm hin (fun _ _ hbr => hord hbr)
+  have hR := emitX64Block_ordinary ir plan st i blk next? (some ooc) kind body route xmm hin
   rw [hS] at hR
   generalize emitX64Block ir plan st i blk next? (some ooc) kind body route xmm = R at hR ⊢
   generalize hrJ : sliceOp ir (blockEnv plan blk xmm) pcJ cuJ
@@ -646,9 +631,6 @@ theorem block_trace (a : X64Arch) {E : Effect} {I : PackedIrState → ZellicX86.
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind =
-        none)
     (hs : blk.slices.isEmpty = true)
     (hrun : Run frag ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hmid : ∀ q, frag ir (blockEnv plan blk xmm) q (ir.getSlot q) →
@@ -693,7 +675,7 @@ theorem block_trace (a : X64Arch) {E : Effect} {I : PackedIrState → ZellicX86.
       I st' mt.1 → entry st' mt) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
       CfgTrace a.machine Bnd ir planC sys entry halt blk.blockMaxCu.toNat st mt := by
-  obtain ⟨_, hcondR⟩ := block_layout hg ir plan est i blk next? ooc kind body route xmm hin hord hs (by omega) hrun hja hpcJ hend hw
+  obtain ⟨_, hcondR⟩ := block_layout hg ir plan est i blk next? ooc kind body route xmm hin hs (by omega) hrun hja hpcJ hend hw
   obtain ⟨_, _, hwH, hwJ, hextD, hextJ, hlaid⟩ := hcondR (by have := ext.bytes.1; omega)
   have hcuJ : cuJ = len := by have := Run.cu_eq hu hrun; omega
   have hJt := run_quiet hq hrun (est.markTargetHere blk.startPc).toEmitTasks
@@ -744,9 +726,6 @@ theorem coveredBlock_trace (a : X64Arch) (base : Addr) (L : X64Site)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind =
-        none)
     (hs : blk.slices.isEmpty = true)
     (hrun : Run (coveredIn planC) ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
@@ -796,7 +775,7 @@ theorem coveredBlock_trace (a : X64Arch) (base : Addr) (L : X64Site)
     (fragGrows_covered.mono (fun _ _ _ _ h => h.1))
     (fragQuiet_covered.mono (fun _ _ _ _ h => h.1))
     (fragUnit_covered.mono (fun _ _ _ _ h => h.1))
-    ir plan planC est i blk next? ooc kind body route xmm sys hin hord hs hrun
+    ir plan planC est i blk next? ooc kind body route xmm sys hin hs hrun
     (fun _ h => h.2) hja hpcJ hend hnumJ hcostLo hcost31 hw wf ext hsize himg hooc hvooc hjooc
     htid hv hbound hj hpc hcold hfund hrel hat hI hentry
 
@@ -887,9 +866,6 @@ theorem coveredBlock_trace_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind =
-        none)
     (hs : blk.slices.isEmpty = true)
     (hrun : Run (coveredIn planC) ir (blockEnv planE blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
@@ -937,7 +913,7 @@ theorem coveredBlock_trace_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
       CfgTrace a.machine Bnd ir planC sys entry halt blk.blockMaxCu.toNat st mt :=
   coveredBlock_trace a base L ir planE planC est i blk next? ooc kind body route xmm (cb := (compileX64CodeBuf ir planC).1) (offs := (compileX64CodeBuf ir planC).2)
-    (ptid := (mkFixedTargets ir.numSlots).pcTable) sys hin hord hs hrun hja hpcJ hend hnumJ
+    (ptid := (mkFixedTargets ir.numSlots).pcTable) sys hin hs hrun hja hpcJ hend hnumJ
     hcostLo hcost31 hw wf ext hsize himg hooc hvooc hjooc htid hv hbound hj hpc hcold hfund hrel
     hat hI hentry
 
@@ -1148,9 +1124,6 @@ theorem block_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
     (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
     (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind =
-        none)
     (hs : blk.slices.isEmpty = true) (hcost : 0 < blk.blockMaxCu.toNat)
     (hrun : Run frag ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
@@ -1185,7 +1158,7 @@ theorem block_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
     rw [emitOrdinaryBlock_empty ir plan _ blk ooc kind body route xmm hs hcost, withCb_cb,
       withCb_tasks, markTargetHere_cb, hfuel, hgo]
     exact go_last ir (blockEnv plan blk xmm) pcJ cuJ _ _ _ hpcJ (by rw [hja]; exact hend)
-  have hR := emitX64Block_ordinary ir plan st i blk next? (some ooc) kind body route xmm hin (fun _ _ hbr => hord hbr)
+  have hR := emitX64Block_ordinary ir plan st i blk next? (some ooc) kind body route xmm hin
   rw [hS] at hR
   generalize emitX64Block ir plan st i blk next? (some ooc) kind body route xmm = R at hR hsize ⊢
   generalize sliceOp ir (blockEnv plan blk xmm) pcJ cuJ

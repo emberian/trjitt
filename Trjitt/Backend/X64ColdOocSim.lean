@@ -777,11 +777,10 @@ open Trjitt.Backend.X64DriverWalk
 
 /-- The debit of a block, behind its door, is in front of the rest of the block. -/
 theorem grew_door_debit {plan : MachPlan} {i : Nat} {ooc : UInt32} (hpos : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
-    (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
-    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none) :
+    (hooc : oocTgtAt ir (drvInp plan) i = some ooc) :
     Grew (emitJccRelaxFixup (emitAlu64ri32 (doorSt ir (drvInp plan) i).cb .sub x64Cu
       (Int32.ofUInt32 ((drvInp plan).block i).blockMaxCu)) .l ooc) (hot ir (drvInp plan) (i + 1)).1.cb := by
-  rw [hot_door hord, hooc]
+  rw [hot_door, hooc]
   generalize doorSt ir (drvInp plan) i = st
   have hO : Grew (emitJccRelaxFixup (emitAlu64ri32 st.cb .sub x64Cu (Int32.ofUInt32 ((drvInp plan).block i).blockMaxCu)) .l ooc)
       (emitOrdinaryBlock ir (hotPlan (drvInp plan)) st ((drvInp plan).block i) (some ooc) (kindAt ir (drvInp plan) i)
@@ -829,8 +828,6 @@ theorem between_of_frame {prof : Profile} {img : ByteArray} {ver : Version} {cfg
 theorem ooc_debit {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hpos : 0 < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
     (hc31 : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat < 2 ^ 31)
     {vmE : VmState} {cfg : AgaveConfig} {bias : Nat} {ret : Nat → Addr → Prop}
@@ -857,7 +854,7 @@ theorem ooc_debit {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
       (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu := by rw [hblk]; rfl
   have LB := compiled_block h (planned_starts ir cfgS hir hn) hi'
   have LO := compiled_ooc h (i := j) hj
-  have hG := grew_door_debit (ir := ir) (plan := buildMachPlan ir cfgS) (i := i) (by rw [eC]; exact hpos) hooc hord
+  have hG := grew_door_debit (ir := ir) (plan := buildMachPlan ir cfgS) (i := i) (by rw [eC]; exact hpos) hooc
   rw [eC] at hG
   have h32 : (hot ir (drvInp (buildMachPlan ir cfgS)) (i + 1)).1.cb.bytes.size < 2 ^ 32 :=
     Nat.lt_of_le_of_lt LB.ext.bytes.1 (Nat.lt_trans h.bytes (by decide))
@@ -882,8 +879,6 @@ theorem ooc_debit {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
 theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hdesc : PureDesc ir (X64Stream.header (buildMachPlan ir cfgS).blocks[i]!))
     (hpos : 0 < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
     (hc31 : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat < 2 ^ 31)
@@ -896,7 +891,7 @@ theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (hb : Between arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version cfg vmE
       bias ret thunk (doorAt ir (buildMachPlan ir cfgS) i) st 0 ms.1) :
     ∃ k t, 1 ≤ k ∧ StepN arch.machine k ms t ∧ HaltRel a .outOfCompute (oocVm st.vm) t.1 := by
-  obtain ⟨j, mt, hj, eD, hsteps, hfr, hbd, hat⟩ := ooc_debit cfgS hir h hi hord hpos hc31 hunder hb
+  obtain ⟨j, mt, hj, eD, hsteps, hfr, hbd, hat⟩ := ooc_debit cfgS hir h hi hpos hc31 hunder hb
   obtain ⟨k, t, hk, hst, hh⟩ := ooc_edge (plan := buildMachPlan ir cfgS) h (arch := arch)
     (st := st) (ms := mt) (j := j) hwf hroom himg hj (by rw [eD]; exact hdesc)
     (by rw [eD]; exact hpc) (by rw [eD]; exact hpos)
@@ -912,8 +907,6 @@ theorem pure_desc_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
 theorem pure_block_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir)
     (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hpure : isPureFixedSlotOocBlock ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat
       (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat = true)
     (hcost : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat =
@@ -943,7 +936,7 @@ theorem pure_block_ooc {arch : X64Arch} (cfgS : CfgSummary) (hir : PackedIrWf ir
   -- the guest
   obtain ⟨vm, hd, hvp, hvc⟩ := pure_doomed sys hcov.2.1 st.vm.cu.toInt.toNat st rfl hcold
     (by omega) (fun pc h1 h2 => hinner pc (by omega) h2) hframe
-  obtain ⟨k, t, hk, hst, hh⟩ := pure_desc_ooc cfgS hir h hi hord (.inr hpure) hpos hc31 hwf hroom himg hpc hunder hb
+  obtain ⟨k, t, hk, hst, hh⟩ := pure_desc_ooc cfgS hir h hi (.inr hpure) hpos hc31 hwf hroom himg hpc hunder hb
   exact ⟨vm, hd, k, t, hk, hst, observed_of_same hh hvp hvc⟩
 
 end Header

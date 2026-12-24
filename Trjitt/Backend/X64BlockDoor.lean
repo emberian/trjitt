@@ -51,9 +51,8 @@ theorem walk_door (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) :
     change Walk _ _ ((clearWindows (((labelSt ir inp i).markTargetHere _).withCb _) _).markTargetHere _)
     infer_instance
 
-/-- A block without a loop superblock is its door, the ordinary block, and a jump to the lexical successor if that is not next. -/
-theorem hot_door {i : Nat}
-    (hord : LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) = none) :
+/-- A block is its door, the ordinary block, and a jump to the lexical successor if that is not next. -/
+theorem hot_door {i : Nat} :
     let X := emitOrdinaryBlock ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) (oocTgtAt ir (drvInp plan) i)
       (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2 (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan))
     (hot ir (drvInp plan) (i + 1)).1 =
@@ -67,20 +66,7 @@ theorem hot_door {i : Nat}
   rw [emitX64Block_split]
   change blockRest ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) _ _ _ _ _ _ _ = _
   unfold blockRest
-  have e : (if ((hot ir (drvInp plan) i).2.isSome || (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1).isSome) = true then X
-      else match oocTgtAt ir (drvInp plan) i with
-        | some ooc => match LoopSuperblock.select? ir ((drvInp plan).block i) (kindAt ir (drvInp plan) i) with
-          | some tail => emitLoop ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) tail ooc
-          | none => X
-        | none => X) = X := by
-    split
-    · rfl
-    · split
-      · rw [hord]
-      · rfl
-  exact congrArg (fun X : EmitState => if (nextPcAt (drvInp plan) i == some ((drvInp plan).block i).endPc.toNat ||
-    blockEndsUnconditional ir ((drvInp plan).block i)) = true then X else X.withCb fun b => emitLocalBranch b none
-      (resolveJumpTarget X.targets ((drvInp plan).block i).endPc.toNat) (boundOffset X (resolveJumpTarget X.targets ((drvInp plan).block i).endPc.toNat))) e
+  rfl
 
 theorem door_cb (ir : PackedIrProg) (inp : X64Stream.Input) {i : Nat} (h : clearAt ir inp i = 0) :
     (doorSt ir inp i).cb.bytes = (labelSt ir inp i).cb.bytes := by

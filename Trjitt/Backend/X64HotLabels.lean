@@ -65,18 +65,6 @@ theorem leaves_slice {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : 
     cases hx : ((X64Xmm.hint xmm sl.startPc.toNat).first.xmm == 0) <;>
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split <;> infer_instance
 
-instance leaves_iteration {L : List Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool)) [Leaves L s st] :
-    Leaves L s (emitIteration ir plan st blk tail redirect) := by
-  unfold emitIteration; dsimp only; infer_instance
-
-theorem leaves_loop_block {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
-    (tail : LoopSuperblock.Tail) (ooc : UInt32) :
-    Leaves L st (emitLoop ir plan st blk tail ooc) := by
-  unfold emitLoop
-  simp only [LoopSuperblock.copies, List.foldl]
-  infer_instance
-
 theorem Binds.later {L : List Nat} {s u : EmitState} {id : UInt32} (h : ∀ t, Binds L s t id) (w : Leaves L s u)
     (hs : s.targets.skip = 0) (hid : id.toNat ∈ L ∨ u.targetOffs.size ≤ id.toNat) : ∀ t, Binds L u t id := fun _ => ⟨fun _ _ => hid⟩
 
@@ -123,18 +111,7 @@ theorem leaves_block {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : 
   have ord := leaves_ordinary (L := L) ir plan t blk ooc? kind body route xmm hb
   unfold blockRest
   dsimp only
-  generalize hX : (if (body.isSome || route.isSome) = true then _ else _ : EmitState) = X
-  haveI : Leaves L t X := by
-    rw [← hX]
-    split
-    · exact ord
-    · cases ooc? with
-      | none => exact ord
-      | some ooc =>
-        dsimp only
-        split
-        · exact leaves_loop_block ..
-        · exact ord
+  haveI := ord
   infer_instance
 
 /-- **The blocks from `i` on rebind only guest pcs** and the private label block `i` takes from the block in front of it. -/

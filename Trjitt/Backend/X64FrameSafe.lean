@@ -87,8 +87,6 @@ theorem frameSafe_of_runInv {ver : Version} {cfg : AgaveConfig} {feat : ZellicX8
 theorem pure_block_ooc_framed {a : X64Abi} {ir : PackedIrProg} {arch : X64Arch} (cfgS : CfgSummary)
     (hir : PackedIrWf ir) (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
     (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hord : LoopSuperblock.select? ir ((drvInp (buildMachPlan ir cfgS)).block i)
-      (kindAt ir (drvInp (buildMachPlan ir cfgS)) i) = none)
     (hpure : isPureFixedSlotOocBlock ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat
       (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat = true)
     (hcost : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat =
@@ -112,7 +110,7 @@ theorem pure_block_ooc_framed {a : X64Abi} {ir : PackedIrProg} {arch : X64Arch} 
   have hf := fixedIds_lt h
   have hcov := (buildMachPlan_wf ir cfgS hir (by unfold fixedIds at hf; omega)).blocks_cov _ (Array.getElem_mem_toList hi)
   rw [← getElem!_pos _ i hi] at hcov
-  exact pure_block_ooc cfgS hir h hi hord hpure hcost hinner hc31 sys hwf hroom himg hpc hcold hunder
+  exact pure_block_ooc cfgS hir h hi hpure hcost hinner hc31 sys hwf hroom himg hpc hcold hunder
     (frameSafe_of_pos hp hg hv hF (by omega)) hb
 
 #trjitt_verify_axioms framePos_of_reach

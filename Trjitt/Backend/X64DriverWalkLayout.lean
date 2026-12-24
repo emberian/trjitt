@@ -225,9 +225,6 @@ theorem coveredBlock_trace_compiled_wf (a : X64Arch) (base : Addr) (L : X64Site)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hord : (body.isSome || route.isSome) = false →
-      LoopSuperblock.select? ir blk kind =
-        none)
     (hs : blk.slices.isEmpty = true)
     (hrun : Run (coveredIn planC) ir (blockEnv planE blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
@@ -274,7 +271,7 @@ theorem coveredBlock_trace_compiled_wf (a : X64Arch) (base : Addr) (L : X64Site)
       Inv a.profile.feat L st' mt.1 → entry st' mt) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
       CfgTrace a.machine Bnd ir planC sys entry halt blk.blockMaxCu.toNat st mt :=
-  coveredBlock_trace_compiled a base L ir planE planC est i blk next? ooc kind body route xmm sys hin hord hs hrun hja hpcJ hend hnumJ hcostLo hcost31 hw
+  coveredBlock_trace_compiled a base L ir planE planC est i blk next? ooc kind body route xmm sys hin hs hrun hja hpcJ hend hnumJ hcostLo hcost31 hw
     (relaxWf_compileX64CodeBuf ir planC (Nat.lt_trans hsize (by decide))) ext hsize himg hooc hvooc
     hjooc htid hv hbound hj hpc hcold hfund hrel hat hI hentry
 

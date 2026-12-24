@@ -1,5 +1,4 @@
 import Trjitt.Backend.X64PlannedSlots
-import Trjitt.Backend.X64LoopSuperblockStep
 import Trjitt.Ir.TargetIrWfPasses
 
 /-!
@@ -461,12 +460,11 @@ theorem view (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buildMac
     X64Xmm.BlockView ir (Kept ir) (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) (hintAt ir (buildMachPlan ir cfg)) (certsAt ir (buildMachPlan ir cfg)) :=
   X64Xmm.plan_view (laid wf F) (fun _ _ _ hq h => kept_of wf hq h) (by rw [show (drvInp (buildMachPlan ir cfg)).headers.size = _ from ofPlan_headers_size _]; exact hi)
 
-/-- A block the vector plan leaves out: it hands checks on, or takes them, or is a loop the emitter unrolls. -/
-theorem apart_iff {plan : MachPlan} {i : Nat} : X64Xmm.apart ir (drvEdges ir (drvInp plan)) i ((drvInp plan).block i) = true ↔
-    (drvEdges ir (drvInp plan))[i]!.reuseNext = true ∨ (0 < i ∧ (drvEdges ir (drvInp plan))[i - 1]!.reuseNext = true) ∨
-      (LoopSuperblock.select? ir ((drvInp plan).block i) (drvEdges ir (drvInp plan))[i]!.kind).isSome = true := by
+/-- A block the vector plan leaves out: it hands checks on, or takes them. -/
+theorem apart_iff {plan : MachPlan} {i : Nat} : X64Xmm.apart (drvEdges ir (drvInp plan)) i = true ↔
+    (drvEdges ir (drvInp plan))[i]!.reuseNext = true ∨ (0 < i ∧ (drvEdges ir (drvInp plan))[i - 1]!.reuseNext = true) := by
   unfold X64Xmm.apart
-  rw [Bool.or_eq_true, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, or_assoc]
+  rw [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
 
 /-- Its first slice has the kind the table of edges says. -/
 theorem kind_at {plan : MachPlan} {i : Nat} (h : (drvEdges ir (drvInp plan))[i]!.reuseNext = false) : kindAt ir (drvInp plan) i = WindowEdges.firstKind ((drvInp plan).block i) := by
@@ -556,7 +554,7 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
   have fk : opensB (buildMachPlan ir cfg) i (X64Stream.localSlice sl) = true → WindowEdges.firstKind ((drvInp (buildMachPlan ir cfg)).block i) = (X64Stream.localSlice sl).kind := fun h => by
     unfold WindowEdges.firstKind; rw [hne, ex, first h]; rfl
   -- the slots of a slice left out
-  have quiet : X64Xmm.apart ir (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) = true → ∀ q, (buildMachPlan ir cfg).blocks[i]!.startPc.toNat ≤ q → q ≤ (buildMachPlan ir cfg).blocks[i]!.endPc.toNat →
+  have quiet : X64Xmm.apart (drvEdges ir (drvInp (buildMachPlan ir cfg))) i = true → ∀ q, (buildMachPlan ir cfg).blocks[i]!.startPc.toNat ≤ q → q ≤ (buildMachPlan ir cfg).blocks[i]!.endPc.toNat →
       (q < (buildMachPlan ir cfg).blocks[i]!.endPc.toNat → hintAt ir (buildMachPlan ir cfg) q = {}) ∧ certsAt ir (buildMachPlan ir cfg) q = [] := fun ha q h1 h2 => by
     obtain ⟨o1, o2⟩ := V.out ha
     rw [eS, eE] at o1
@@ -569,9 +567,9 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
   have hAlt := A.lt
   have hAnum := A.num
   -- what the vector plan says of the slice behind the guards of kind `k`
-  have rule : ∀ k : SliceKind, k ≠ .plain → (X64Xmm.apart ir (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) = false → k = (X64Stream.localSlice sl).kind) →
+  have rule : ∀ k : SliceKind, k ≠ .plain → (X64Xmm.apart (drvEdges ir (drvInp (buildMachPlan ir cfg))) i = false → k = (X64Stream.localSlice sl).kind) →
       ∃ D E, SliceRule ir (Kept ir) ((drvInp (buildMachPlan ir cfg)).block i) { X64Stream.localSlice sl with kind := k } (hintAt ir (buildMachPlan ir cfg)) (certsAt ir (buildMachPlan ir cfg)) D E := fun k hk h => by
-    cases ha : X64Xmm.apart ir (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) with
+    cases ha : X64Xmm.apart (drvEdges ir (drvInp (buildMachPlan ir cfg))) i with
     | true =>
       refine ⟨[], [], quiet_slice (sl := { X64Stream.localSlice sl with kind := k }) (fun q h1 h2 => ?_) A.lt A.walk (quiet ha _ (by show _ ≤ sl.endPc.toNat; omega) A.le).2⟩
       change sl.startPc.toNat ≤ q at h1; change q < sl.endPc.toNat at h2
@@ -618,7 +616,7 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
     have hq : q < ir.numSlots := by omega
     have hkey : (ir.getSlot q).isKey = false := PlannedIr.plain_no_key wf head hq h1 o2
     have R : ∃ D' : List Cert, SlotRule (Kept ir) (ir.getSlot q) (hintAt ir (buildMachPlan ir cfg) q).frame (certsAt ir (buildMachPlan ir cfg) q) D' ∧ ∀ c ∈ certsAt ir (buildMachPlan ir cfg) (q + (ir.getSlot q).slotStride), c ∈ D' := by
-      cases ha : X64Xmm.apart ir (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) with
+      cases ha : X64Xmm.apart (drvEdges ir (drvInp (buildMachPlan ir cfg))) i with
       | true =>
         have hq' := h1.le
         have hend := strides_first (h1.tail A.walk (Nat.le_of_lt h2)) h2
@@ -713,7 +711,7 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
     -- certificates of a block another one jumps into
     have bare : ∀ gs, slBody ir (buildMachPlan ir cfg) i (X64Stream.localSlice sl) ≠ none → innerCerts ir (buildMachPlan ir cfg) (X64Stream.localSlice sl) gs (X64Stream.localSlice sl).startPc.toNat = [] := fun gs h => by
       obtain ⟨-, h1, h2⟩ := opensBody h
-      have := quiet (apart_iff.mpr (.inr (.inl ⟨h1, h2⟩))) sl.startPc.toNat (by omega) (by omega)
+      have := quiet (apart_iff.mpr (.inr ⟨h1, h2⟩)) sl.startPc.toNat (by omega) (by omega)
       unfold innerCerts
       rw [ite_eq_left rfl]
       change behindGuards (hintAt ir (buildMachPlan ir cfg) sl.startPc.toNat) gs (certsAt ir (buildMachPlan ir cfg) sl.startPc.toNat) = []
@@ -810,52 +808,7 @@ theorem block_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
   have eb := ofPlan_block (buildMachPlan ir cfg) i hi
   have eS : ((drvInp (buildMachPlan ir cfg)).block i).startPc = (buildMachPlan ir cfg).blocks[i]!.startPc := by rw [show (drvInp (buildMachPlan ir cfg)).block i = _ from eb]; rfl
   have eE : ((drvInp (buildMachPlan ir cfg)).block i).endPc = (buildMachPlan ir cfg).blocks[i]!.endPc := by rw [show (drvInp (buildMachPlan ir cfg)).block i = _ from eb]; rfl
-  refine ⟨⟨?_, ?_, fun c hc => ?_, fun q h1 h2 => ⟨span_of wf (by omega), fun hf w dst off e => ?_⟩⟩, X64MacroTotal.coldOk_of_targetIrWf wf hle str⟩
-  · -- a loop the emitter unrolls
-    cases hl : loopOf ir (buildMachPlan ir cfg) i with
-    | none => exact .inl rfl
-    | some p =>
-      right
-      obtain ⟨sel, -, hg⟩ := LoopSuperblock.select_spec hl
-      have hkp : kindAt ir (drvInp (buildMachPlan ir cfg)) i = .plain := by
-        cases hk : kindAt ir (drvInp (buildMachPlan ir cfg)) i with
-        | plain => rfl
-        | guarded1 => rw [hk] at hg; cases hg
-        | guarded2 => rw [hk] at hg; cases hg
-      have hr : (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.reuseNext = false := Bool.eq_false_iff.mpr fun h => by
-        have : kindAt ir (drvInp (buildMachPlan ir cfg)) i = (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.kind := by unfold kindAt; rw [h]; rfl
-        exact (eligible_ok (edges_spec _ _ h).2.ok).1 (this.symm.trans hkp)
-      have hin : ¬ (0 < i ∧ (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i - 1]!.reuseNext = true) := fun ⟨h0, h⟩ => by
-        have Ed := (edges_spec _ _ h).2
-        have := kind_taken Ed
-        rw [show i - 1 + 1 = i by omega] at this Ed
-        exact (eligible_ok Ed.okReq).1 (this.symm.trans hkp)
-      have hkE : (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.kind = .plain := by
-        rcases (edges_all ir (drvInp (buildMachPlan ir cfg)) i).2 hr with h | h
-        · exact h
-        · rw [h, ← kind_at hr]; exact hkp
-      have ha : X64Xmm.apart ir (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) = true := by
-        refine apart_iff.mpr (.inr (.inr ?_))
-        rw [hkE, ← hkp]
-        exact Option.isSome_iff_exists.mpr ⟨p, hl⟩
-      obtain ⟨o1, o2⟩ := V.out ha
-      rw [eS, eE] at o1
-      rw [eE] at o2
-      have chain := sel.chain
-      rw [eS, eE, hg] at chain
-      refine ⟨hkp, hot_none (Bool.eq_false_iff.mpr fun h => hin (takes_reuse h)), Bool.eq_false_iff.mpr fun h => (by have := routed_reuse h; rw [hr] at this; cases this),
-        fun q h1 h2 => ?_, (o1 _ (Nat.le_refl _) B.lt).2, o2⟩
-      have plainOp : (ir.getSlot q).isAccess = false ∧ (ir.getSlot q).isKey = false := by
-        have := chain_ops chain h1 h2
-        revert this
-        cases ir.getSlot q with
-        | macroOp k => rintro (h | ⟨_, h⟩) <;> cases h
-        | checkedWindow | fastWinLoad | fastWinStoreReg | fastWinStoreImm => rintro (h | ⟨_, h⟩) <;> cases h
-        | _ => exact fun _ => ⟨rfl, rfl⟩
-      refine plain_slot wf (by omega) plainOp.1 plainOp.2 ?_
-      have h0 : (X64Xmm.hint (drvXmm ir (drvInp (buildMachPlan ir cfg))) q).frame = 0 := by
-        rw [show X64Xmm.hint (drvXmm ir (drvInp (buildMachPlan ir cfg))) q = _ from (o1 q h1.le h2).1]
-      unfold FrameHome; split <;> first | exact h0 | trivial
+  refine ⟨⟨?_, fun c hc => ?_, fun q h1 h2 => ⟨span_of wf (by omega), fun hf w dst off e => ?_⟩⟩, X64MacroTotal.coldOk_of_targetIrWf wf hle str⟩
   · -- its slices
     cases hne : ((drvInp (buildMachPlan ir cfg)).block i).slices.isEmpty with
     | false => exact .inr ⟨rfl, slices_partition_of_plan ir cfg wf F hi hne fun sl hsl => slice_ok wf F hi hne hsl⟩
@@ -877,7 +830,7 @@ theorem block_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
         | plain hk head ops =>
           obtain ⟨o1, o2⟩ := ops q h4 h5
           exact ⟨no_access wf hq o1, PlannedIr.plain_no_key wf head hq h4 o2⟩
-      cases ha : X64Xmm.apart ir (drvEdges ir (drvInp (buildMachPlan ir cfg))) i ((drvInp (buildMachPlan ir cfg)).block i) with
+      cases ha : X64Xmm.apart (drvEdges ir (drvInp (buildMachPlan ir cfg))) i with
       | true =>
         obtain ⟨o1, o2⟩ := V.out ha
         rw [eS, eE] at o1

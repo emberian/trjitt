@@ -512,7 +512,7 @@ ARMv8-A). It leaves every other call to the host. The host allows this run by ru
 require trusting compiled code, so tactics turn fixed-width arithmetic into linear arithmetic over natural numbers, whose proofs the
 kernel checks. For small programs the kernel evaluates the compiler and nothing is left to assume: \decl{windowed\_run} is an optimized
 program of seven instructions with a shared check, \decl{pair\_run} stores two words into a copy-on-write account, and
-\decl{spin\_loop\_run} is an unrolled loop, right for every counter and every meter.
+\decl{spin\_loop\_run} is a loop, right for every counter and every meter.
 
 \subsection{Anatomy of the defects}\label{app:defects}
 

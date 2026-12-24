@@ -1,7 +1,7 @@
 import Trjitt.Backend.PlanDefs
 import Trjitt.Backend.WindowCap
 import Trjitt.Backend.WindowEdges
-import Trjitt.Backend.LoopSuperblock
+import Trjitt.Backend.HostSim
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
@@ -1242,109 +1242,6 @@ theorem planned_fallthrough {MState : Type} {arena : NativeArena} {ir : PackedIr
 #trjitt_verify_axioms normal_cont
 #trjitt_verify_axioms cleanLoads_preserve
 #trjitt_verify_axioms covered_fallthrough
-
-/-- The native batch debits each executed copy separately. An early exit
-    is any prefix, including zero copies, and has no outstanding refund. -/
-def loopDebit (cu : Int64) (cost : UInt32) : Nat → Int64
-  | 0 => cu
-  | n+1 => loopDebit cu cost n - Int64.ofInt cost.toNat
-
-theorem loopDebit_exact (cu : Int64) (cost : UInt32) (small : cost ≤ 0x1fffffff)
-    (fast : (LoopSuperblock.threshold cost).toNat ≤ cu.toInt)
-    (n : Nat) (bound : n ≤ LoopSuperblock.copies.length) :
-    (loopDebit cu cost n).toInt = cu.toInt - (n * cost.toNat : Nat) ∧
-    0 ≤ (loopDebit cu cost n).toInt := by
-  rw [(LoopSuperblock.threshold_exact cost small).1] at fast
-  induction n with
-  | zero =>
-    simp only [loopDebit, Nat.zero_mul, Int.ofNat_zero, Int.sub_zero]
-    exact ⟨trivial, Int.le_trans (Int.natCast_nonneg _) fast⟩
-  | succ n ih =>
-    have prev := (ih (by omega)).1
-    have total := Nat.mul_le_mul_right cost.toNat bound
-    rw [Nat.succ_mul] at total ⊢
-    simp only [loopDebit, int64_sub_nat_toInt_exact _ _ (show (cost.toNat : Int) ≤
-      (loopDebit cu cost n).toInt by omega)]
-    omega
-
-#trjitt_verify_axioms loopDebit_exact
-
-/-- A loop may mutate memory contents. Keeping the mapping, the guest
-    base register and the corresponding native register is sufficient. -/
-private theorem retainChecked {arena : NativeArena} {s t : VmState}
-    {g : WindowGuardPlan} {before after : BitVec 64}
-    (layout : MemLayoutEq s.mem t.mem)
-    (base : t.getReg g.baseReg = s.getReg g.baseReg) (host : after = before)
-    (valid : CheckedWinPtrValid arena s g before) : CheckedWinPtrValid arena t g after := by
-  obtain ⟨rid, pos, hp, hv, bound⟩ := valid
-  refine ⟨rid, pos, host.trans hp, ?_, ?_⟩
-  · rw [base]
-    exact winValid_of_memLayoutEq hv base layout
-  · have sz : (getRegion s.mem rid).data.size = (getRegion t.mem rid).data.size := by
-      rcases layout with ⟨_, a, _, _, b, _, _, c, _, _, d, _⟩
-      cases rid
-      · exact a
-      · exact b
-      · exact c
-      · exact d
-    rw [← sz]
-    exact bound
-
-/-- Frame facts required of a native instruction simulation. The host
-    register indexed by a *different* slot may be scratch. -/
-structure LoopFrame (op : IrOpView) (s t : VmState) (before after : UInt8 → BitVec 64) : Prop where
-  layout : MemLayoutEq s.mem t.mem
-  guest : ∀ r : Reg, r.toNat < 10 →
-    (LoopSuperblock.written op &&& IrOpView.regBit r) = 0 → t.getReg r = s.getReg r
-  host : ∀ w : UInt8, w.toNat < 2 →
-    (if w = 0 then op.clobbersX64Rdx else op.clobbersX64Rcx) = false → after w = before w
-
-private theorem keepChecked {arena : NativeArena} {s t : VmState} {op : IrOpView}
-    {before after : UInt8 → BitVec 64} {g : WindowGuardPlan}
-    (safe : LoopSuperblock.keeps op g = true) (frame : LoopFrame op s t before after)
-    (valid : CheckedWinPtrValid arena s g (before g.winSlot)) :
-    CheckedWinPtrValid arena t g (after g.winSlot) := by
-  simp only [LoopSuperblock.keeps, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq,
-    decide_eq_true_eq] at safe
-  obtain ⟨⟨⟨⟨reg, slot⟩, _⟩, mask⟩, live⟩ := safe
-  exact retainChecked frame.layout (frame.guest _ reg mask) (frame.host _ slot live) valid
-
-/-- Each segment of the return path is scanned independently. The second
-    block, if present, uses the same window requirements as the header. -/
-inductive LoopPath (ir : PackedIrProg) (kind : SliceKind) :
-    VmState → (UInt8 → BitVec 64) → VmState → (UInt8 → BitVec 64) → Prop
-  | nil (s ptr) : LoopPath ir kind s ptr s ptr
-  | next {s t u ptr mid out mem stop n pc cu tail} :
-      LoopSuperblock.scan ir kind mem stop n pc cu = some tail →
-      LoopSuperblock.Visited ir stop pc s.pc →
-      LoopFrame (ir.getSlot s.pc) s t ptr mid →
-      LoopPath ir kind t mid u out → LoopPath ir kind s ptr u out
-
-theorem loopPath_preserves {arena : NativeArena} {ir : PackedIrProg} {kind : SliceKind}
-    {s t : VmState} {p q : UInt8 → BitVec 64}
-    (path : LoopPath ir kind s p t q) (valid : HoldsWindows arena s p kind) :
-    HoldsWindows arena t q kind := by
-  induction path with
-  | nil => exact valid
-  | next scan visit frame _ ih =>
-    apply ih
-    have safe := LoopSuperblock.scan_preserves scan visit
-    cases kind <;> simp only [LoopSuperblock.preserves, HoldsWindows, Bool.and_eq_true] at safe valid ⊢
-    · exact keepChecked safe frame valid
-    · exact ⟨keepChecked safe.1.2 frame valid.1, keepChecked safe.2 frame valid.2⟩
-
-theorem checked_backedge {σ : Type} {arena : NativeArena} {ir : PackedIrProg}
-    {kind : SliceKind} {canonical body : PackedIrState → σ → Prop}
-    {regs : σ → UInt8 → BitVec 64} {s t : PackedIrState} {a b : σ}
-    (valid : HoldsWindows arena s.vm (regs a) kind)
-    (path : LoopPath ir kind s.vm (regs a) t.vm (regs b))
-    (atBody : body t b) : WindowEntryRel canonical body arena regs kind t b :=
-  .inr ⟨atBody, loopPath_preserves path valid⟩
-
-#trjitt_verify_axioms retainChecked
-#trjitt_verify_axioms keepChecked
-#trjitt_verify_axioms loopPath_preserves
-#trjitt_verify_axioms checked_backedge
 
 /-- Fast-path entry condition for `MachPlanTargetSimSpec`:
     not in cold mid-block `callx` mode, positioned at a planned `MachBlock` leader `blk`, and

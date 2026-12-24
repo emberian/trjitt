@@ -3,8 +3,8 @@ import Trjitt.Backend.X64DriverTable
 /-!
 # Hot emission binds only its own ids
 
-`Walk` for every emitter of a hot block: ops, the slice loop, window probes, slices, the loop
-superblock and the block body. A block binds one id below `B`, its start pc
+`Walk` for every emitter of a hot block: ops, the slice loop, window probes, slices
+and the block body. A block binds one id below `B`, its start pc
 (`walk_emitX64Block`), and leaves every other fixed entry of the target table alone.
 -/
 
@@ -209,32 +209,6 @@ theorem walk_emitX64Slice {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : 
     cases hx : ((X64Xmm.hint xmm sl.startPc.toNat).first.xmm == 0) <;>
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split <;> infer_instance
 
-instance walk_debit {B : Nat} {s : EmitState} (st : EmitState) (cost ooc : UInt32)
-    [Walk B s st] : Walk B s (debit st cost ooc) := by
-  unfold debit; infer_instance
-
-instance len_debit {s : EmitState} (st : EmitState) (cost ooc : UInt32) [h : Len s st] :
-    Len s (debit st cost ooc) := h.walk (B := 0) inferInstance
-
-instance walk_emitIteration {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (blk : MachBlock) (tail : LoopSuperblock.Tail)
-    (redirect : Option (UInt32 × Bool)) [Walk B s st] :
-    Walk B s (emitIteration ir plan st blk tail redirect) := by
-  unfold emitIteration; dsimp only; infer_instance
-
-instance len_emitIteration {s : EmitState} (st : EmitState) (ir : PackedIrProg) (plan : MachPlan) (blk : MachBlock)
-    (tail : LoopSuperblock.Tail) (redirect : Option (UInt32 × Bool)) [h : Len s st] :
-    Len s (emitIteration ir plan st blk tail redirect) := h.walk (B := 0) inferInstance
-
-instance walk_emitLoop {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (blk : MachBlock)
-    (tail : LoopSuperblock.Tail) (ooc : UInt32) [h : Walk B s st] :
-    Walk B s (emitLoop ir plan st blk tail ooc) := by
-  refine h.trans ?_
-  unfold emitLoop
-  simp only [LoopSuperblock.copies, List.foldl]
-  infer_instance
-
 theorem walk_emitOrdinaryBlock {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32) (kind : SliceKind)
     (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan)
@@ -280,14 +254,7 @@ def blockRest (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
     (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
     (xmm : X64Xmm.Plan) : EmitState :=
-  let st :=
-    if body.isSome || route.isSome then emitOrdinaryBlock ir plan st blk ooc? kind body route xmm
-    else match ooc? with
-      | some ooc =>
-        match LoopSuperblock.select? ir blk kind with
-        | some tail => emitLoop ir plan st blk tail ooc
-        | none => emitOrdinaryBlock ir plan st blk ooc? kind body route xmm
-      | none => emitOrdinaryBlock ir plan st blk ooc? kind body route xmm
+  let st := emitOrdinaryBlock ir plan st blk ooc? kind body route xmm
   if next? == some blk.endPc.toNat || blockEndsUnconditional ir blk then st
   else st.withCb fun b => emitLocalBranch b none (resolveJumpTarget st.targets blk.endPc.toNat)
     (boundOffset st (resolveJumpTarget st.targets blk.endPc.toNat))
@@ -318,24 +285,12 @@ theorem walk_blockRest {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : Mac
   haveI ord := walk_emitOrdinaryBlock ir plan st blk ooc? kind body route xmm h hb
   unfold blockRest
   dsimp only
-  generalize hX : (if (body.isSome || route.isSome) = true then _ else _ : EmitState) = X
-  haveI : Walk B s X := by
-    rw [← hX]
-    split
-    · exact ord
-    · cases ooc? with
-      | none => exact ord
-      | some ooc =>
-        dsimp only
-        split
-        · infer_instance
-        · exact ord
+  haveI := ord
   infer_instance
 
 #trjitt_verify_axioms walk_emitX64Op
 #trjitt_verify_axioms walk_emitX64SliceBody
 #trjitt_verify_axioms walk_emitX64Slice
-#trjitt_verify_axioms walk_emitLoop
 #trjitt_verify_axioms walk_emitOrdinaryBlock
 #trjitt_verify_axioms emitX64Block_split
 #trjitt_verify_axioms walk_blockRest

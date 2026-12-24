@@ -5,7 +5,7 @@ paper = "main.tex"
 
 [repo.trjitt]
 path = "."
-rev = "5dd0de4"
+rev = "b7b757c"
 [repo.batch]
 path = "."
 rev = "a4337be"
@@ -112,7 +112,27 @@ contains = ["compileFor 1 order", "P.Wf", "TxStarts", "TxRunsMemAt P T.ver"]
 [[decl]]
 name = "TxPlacement.Wf"
 file = "Trjitt/Backend/X64TxEntry.lean"
+contains = ["extends P.Lies cfg m", "TableOk (P.places.layout m) m"]
+[[decl]]
+name = "TxPlacement.Lies"
+file = "Trjitt/Backend/X64TxEntry.lean"
 contains = ["sp.canonicalLa48", "Pairwise HostSpan.disjoint", "StackRoom P.toX64Abi cfg"]
+[[decl]]
+name = "emberdancer_runs"
+file = "Trjitt/HostRuns.lean"
+contains = ["Built P.places (emberdancer vm.mem bounded mark growable) vm.mem", "P.Lies T.cfg vm.mem", "TxRunsMemAt arch P T.ver"]
+[[decl]]
+name = "agave_runs"
+file = "Trjitt/HostRuns.lean"
+contains = ["Built P.places (agave tracked inputGrows own growable) vm.mem", "TxRunsMemAt arch P T.ver"]
+[[decl]]
+name = "tableB_sound"
+file = "Trjitt/Backend/RegionTableCheck.lean"
+contains = ["tableB S L = true", "TableOk L m ∧ Regions m"]
+[[source]]
+file = "README.md"
+match = ["In a replay of 16 mainnet blocks all 87,814 tables passed", "noticed each of 283,572 errors", "accounts were made longer 34 times, always in a `sol_memset_`"]
+text = ["it accepted all 87,814 tables", "all of 283,572 errors", "accounts were made longer 34 times"]
 [[decl]]
 name = "host_table"
 file = "Trjitt/HostGlue.lean"
@@ -325,8 +345,8 @@ text = ["8.2", "5.9", "21.8", "15.5", "23.7"]
 [[count]]
 files = ["Trjitt/*.lean"]
 what = "files"
-expect = 1011
-text = ["has 1,011 Lean files"]
+expect = 1013
+text = ["has 1,013 Lean files"]
 [[count]]
 files = ["Trjitt/Backend/*.lean"]
 what = "files"

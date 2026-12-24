@@ -153,6 +153,8 @@ structure Near where
   stop : Nat
   /-- Needed at any rate. -/
   pinned : List Nat := []
+  /-- Words that nothing may be put aside in, whatever they hold. -/
+  held : List Nat := []
   consts : Consts := {}
 
 def Near.next (N : Near) (i : Nat) : Option Nat :=
@@ -200,7 +202,7 @@ def Near.free (N : Near) (ws : Array (Option Vl)) (pool : Nat) (taken : Nat → 
   | none => (List.range 64).findSome? fun i => let k := max 2 ws.size + i; if k < pool && !taken k then some k else none
 
 def freeWord (N : Near) : LM Nat := do
-  match N.free (← get).lo.words E.pool.size with
+  match N.free (← get).lo.words E.pool.size (N.held.contains ·) with
   | some j => return j
   | none => throw "no word is free"
 
@@ -286,7 +288,7 @@ def place_ (N : Near) (keep : List Nat) (r : Nat) (x : Vl) : LM Unit := do
       | some _ => emitI (.alu64Reg .mov r.toUInt8 s.toUInt8); setR r l.regs[s]!
       | none => emitI (.lddw r.toUInt8 (offset l.regs[s]!)); emitI (.alu64Reg .add r.toUInt8 s.toUInt8); setR r (some x)
     | none =>
-      let some k := l.inWord x | throw "a value is lost"
+      let some k := l.inWord x | throw s!"{reprStr x} is lost, wanted in r{r}"
       emitI (.ldx .b8 r.toUInt8 10 (← wordOffset E k)); setR r l.words[k]!
   let d := offset (← get).lo.regs[r]!
   if d != 0 then addTo E N keep r d
@@ -541,26 +543,28 @@ def moveTo (N : Near) (e : Entry) (args : Array Vl) : LM Unit := do
   let wantW := e.words.map fun x => (x.1, x.2.sub args)
   let wantR := (List.range 10).filterMap fun r => (e.regs[r]!).map fun x => (r, x.sub args)
   let vars := (wantW.map (·.2) ++ wantR.map (·.2)).flatMap Vl.vars
-  let rec words : List (Nat × Vl) → LM Unit
-    | [] => return
-    | (k, x) :: rest => do
+  let rec words : List Nat → List (Nat × Vl) → LM Unit
+    | _, [] => return
+    | done, (k, x) :: rest => do
+      let N' := { N with pinned := vars, held := k :: done }
       if ((← get).lo.words.getD k none) != some x then
-        -- what is there now may be needed
-        let left := (rest.map (·.2) ++ wantR.map (·.2)).flatMap Vl.vars
+        -- what is there now may be needed, by `x` itself too: into a register with it, and from here on the word is no place to find it
+        let left := (x :: rest.map (·.2) ++ wantR.map (·.2)).flatMap Vl.vars
         let l := (← get).lo
         if let some (.v i c) := l.words.getD k none then
-          if left.contains i && (l.inReg (.v i c)).isNone then
-            let r ← grab E { N with pinned := vars } []
+          if left.contains i && (l.inReg (.v i c)).isNone && (l.inWord (.v i c) (· == k)).isNone then
+            let r ← grab E N' []
             emitI (.ldx .b8 r.toUInt8 10 (← wordOffset E k)); setR r (some (.v i c))
-        let N' := { N with pinned := vars }
+        setW k none
         match x with
         | .k c => match immOf c with
           | some i => emitI (.stImm .b8 10 (← wordOffset E k) i)
           | none => let r ← regOf E N' [] x; emitI (.stx .b8 10 r.toUInt8 (← wordOffset E k))
         | _ => let r ← regOf E N' [] x; emitI (.stx .b8 10 r.toUInt8 (← wordOffset E k))
         setW k (some x)
-      words rest
-  words wantW
+      words (k :: done) rest
+  words [] wantW
+  let held := wantW.map (·.1)
   -- registers: one whose content nobody else needs first
   let rec regs : Nat → List (Nat × Vl) → LM Unit
     | 0, _ => throw "moves"
@@ -577,12 +581,12 @@ def moveTo (N : Near) (e : Entry) (args : Array Vl) : LM Unit := do
       | some (r, x) =>
         match x with
         | .k c => loadConst r c
-        | _ => place_ E { N with pinned := vars } (wantR.map (·.1)) r x
+        | _ => place_ E { N with pinned := vars, held } (wantR.map (·.1)) r x
         regs f todo
       | none =>
         -- a ring: put one aside
         let (r, _) := todo.head!
-        let k ← freeWord E { N with pinned := vars }
+        let k ← freeWord E { N with pinned := vars, held }
         emitI (.stx .b8 10 r.toUInt8 (← wordOffset E k)); setW k l.regs[r]!
         regs f todo
   regs 64 wantR
@@ -707,8 +711,8 @@ def lowHead (N : Near) (node : Nat) : GTree → LM Unit
       if later.contains i then
         let l := (← get).lo
         if (l.inReg (.v i c)).isNone && (l.inWord (.v i c) (· == 0)).isNone then
-          let r ← someReg E N2 ((List.range k).map (· + 1)) (.v i c)
-          let _ := r
+          -- not in `r0`, where the answer of the call will be
+          let _ ← someReg E N2 (List.range (k + 1)) (.v i c)
     pen .call
     setW 0 (some (.v (n + 1) 0))
 /-- **What to write next**, from the notes `s` and the rest `t` of the tree. -/

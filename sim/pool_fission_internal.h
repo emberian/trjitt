@@ -285,13 +285,13 @@ void      fx_slicer_set_keep(FxSlicer *s, int on);
 /* Have a tape checked against the programs it stands for (`pool_fission_cert.c`): 1 when the checker
  * proved it, 0 when it did not, below 0 when it could not read the certificate or (FX_CERT_OUTSIDE) was
  * not asked: a program ran as native code, or the engine took a fee. `sym` names the instruction data that
- * varies and the accounts whose address does. */
+ * varies and the accounts whose address does. With a 1, `foot` is what `trjitt_certify_footprint` said, in memory of `malloc`. */
 #define FX_CERT_OUTSIDE (-100)
 typedef struct FxTapeX FxTapeX;
 typedef struct FxProver FxProver;      /* the programs that the checker has loaded; for one thread */
 FxProver *fx_prover_new(void);
 void      fx_prover_free(FxProver *v);
-int32_t   fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym);
+int32_t   fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym, uint64_t **foot, uint64_t *n_foot);
 
 /* Re-run a recorded call on actual arguments. Returns the instructions it executed (what it
  * costs in compute units) with the results, or -1 when the run leaves what was recorded (another
@@ -553,6 +553,27 @@ uint64_t  *fx_lower_paths(FxProver *v, const FxTapeX *const *x, const uint8_t (*
 const FxProved *fx_proved_load(FxCode *code, uint64_t *w, uint64_t n, const FxTapeX *const *x, uint32_t n_x, const uint64_t len[FX_SLOTS], uint32_t *joined, void *(*take)(void *user, size_t n), void *user);
 /* 1 when a path held. `left[0]`: its units, `left[1]`: which one; behind them its log, as `x->log` of its tape says. `say`: how it ended, if none did. */
 int        fx_proved_run(const FxProved *p, const FxSlots *slots, uint64_t *left, int say);
+
+/* ---- results that wait (`pool_fission_take.c`) ------------------------------------------------ */
+
+/* What a path reads of accounts, from `trjitt_certify_footprint`. The needs of the words that move are about values of the tape, which the code of a path does not leave: `op` computes
+ * them again from the accounts, by the few operations they take. */
+typedef struct FxFootRead { uint32_t off, len; uint8_t slot; } FxFootRead;         /* side by side in the order of their addresses */
+typedef struct FxFootMove { uint32_t off; uint8_t slot, fixed; } FxFootMove;       /* `fixed`: only while it is made: it is read like any other, since a need is about a value that `op` cannot give */
+typedef struct FxFootOp { uint64_t imm; uint16_t a, b; uint8_t op, aux; } FxFootOp;
+typedef struct FxFootNeed { uint16_t y, x, move; uint8_t kind; } FxFootNeed;       /* 0: a range, 1: a side of 0, 2: a side of `x` */
+typedef struct FxFootAdjust { uint32_t at; uint16_t move; } FxFootAdjust;          /* the 8 bytes at `at` of the log move with a word */
+typedef struct FxFoot {
+    uint64_t whole[2];
+    uint32_t n_read, n_move, n_op, n_need, n_adjust, read_bytes;
+    const FxFootRead *read; const FxFootMove *move; const FxFootOp *op; const FxFootNeed *need; const FxFootAdjust *adjust;
+} FxFoot;
+#define FX_FOOT_OPS 2048U
+/* `fixed`: accounts that are part of the structure. NULL when there is no footprint, or no room. */
+const FxFoot *fx_foot_new(const uint64_t *w, uint64_t n, const FxTapeX *x, const uint64_t len[FX_SLOTS], const uint64_t fixed[2], void *(*take)(void *user, size_t n), void *user);
+/* Writes down a run that held: what it read (`slots`, on which nothing has been stored) and its log. `from`: the position in the transaction of each of the `n_ac` accounts, or
+ * NULL. 0 when it takes more than `room` bytes. */
+int        fx_receipt(const FxFoot *f, const FxLog *log, const uint64_t *left, const FxSlots *slots, const TrjittPathAccount *ac, uint32_t n_ac, const uint8_t *from, TrjittPathReceipt *r, size_t room);
 
 /* The interpreter of the same tapes; `v` has room for every value. */
 int64_t    fx_tape_run(const FxTapeX *t, void *mem, const uint64_t *params, uint64_t *out, uint64_t *v);

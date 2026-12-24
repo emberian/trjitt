@@ -143,7 +143,7 @@ static void put_tape(FxWords *w, const FxTapeX *x, FxElves *e, const uint8_t *co
     for (uint32_t i = 0U; i < n_ro; i++) put(w, number(e, ro[i], ac, n_ac));
 }
 
-int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym) {
+int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym, uint64_t **foot, uint64_t *n_foot) {
     const FxCertRun *c = rp->cert;
     const uint32_t n_ac = tx->static_accounts_len, n_sig = tx->num_required_signatures;
     if (!c || c->bad || !c->n_progs || x->n_params || rp->fee) return FX_CERT_OUTSIDE;
@@ -207,7 +207,13 @@ int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const T
         const uint64_t since = v->clock;
         uint32_t n = 0U;
         while (n < e.n && (ps[n] = loaded(v, e.elf[n], e.len[n], e.sha[n], since)) != NULL) n++;
-        if (n == e.n) rc = trjitt_certify_fission_tape(ps, n, w.p, w.n);
+        if (n == e.n) {
+            const uint64_t cap = 6ULL + 8ULL * x->n_ops;       /* the most that an operation adds: a comparison, two needs */
+            uint64_t *f = (uint64_t *)malloc((size_t)cap * 8U);
+            const int64_t got = f ? trjitt_certify_footprint(ps, n, w.p, w.n, f, cap) : -1;
+            rc = got > 0 ? 1 : (int32_t)got;
+            if (got > 0 && (uint64_t)got <= cap) { *foot = f; *n_foot = (uint64_t)got; } else free(f);
+        }
         if (dir) {
             const int stem = (int)(strrchr(name, '.') - name);
             snprintf(to, sizeof(to), "%.*s%s", stem, name, (rc == 1) ? ".cert" : ".refused.cert");

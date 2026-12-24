@@ -362,6 +362,21 @@ What this does not say:
 
 One thing the roles do not say by themselves: an account that a trace *keeps* may still be read by it. If other transactions of the batch move its balance, this one has to pass the same check for it (`MovesOnly.moves`).
 
+### Results that wait
+
+A host may run a transaction before its turn, on accounts that others can still change. At its turn the result is good if the accounts are what the run found. To compare whole accounts asks too much: a pool that somebody traded with is another account, although this transaction read other words of it, and one payer's balance is lower by a fee after each of his transactions.
+
+A trace says exactly what it read. `trjitt_path_run_receipt` runs a kept trace, changes nothing, and writes a *receipt*: what it read, and what it would store. At the transaction's turn `trjitt_path_take` compares the receipt with the accounts as they are, and stores. Accounts whose version the host knows to be the same need not be compared.
+
+- **Reads.** Words that the trace loads have to be the same. So have accounts that it reads at computed places, as wholes.
+- **Words that move.** A word that the trace only adds to, takes from, compares and stores may have more or less in it: lamports, a token amount, any counter of a program. `footprint` ([`PathTake.lean`](../Trjitt/Decompile/PathTake.lean)) finds these words. How much more or less is known once the trace has run: every value that depends on the word has to stay in range and on its side of what it is compared with. The receipt has the least and the most for each word. A check that was answered with no gives a most, one that was answered with yes gives a least. Where the trace stores a value that moves, as much more or less is stored.
+
+`take_sound` ([`PathTakeSound.lean`](../Trjitt/Decompile/PathTakeSound.lean)): if the accounts agree in this sense, the trace holds on them as well, takes the same compute units, and leaves just what the receipt stores. `certified_take` says it of the programs.
+
+The roles above are said of a trace once and for all, for balances that grow. A receipt is about one run and works in both directions.
+
+Outside the theorem: the C that computes the room again from the accounts and the log, compares and stores ([`pool_fission_take.c`](../sim/pool_fission_take.c)). A word whose room depends on what a callee returned, and that cannot be found from what the trace stored, is read like any other. The host sees to the clock and the limit of compute units, which have to be the same, and to fee, rent and status cache at the turn. `tests/path_take_conformance.c` changes the accounts under a receipt and compares what is taken with execution in full; as a control it takes some unseen, which has to go wrong.
+
 ### From a trace to proved code
 
 A trace that is certified is compiled by the library's own compiler, like any program, and what runs is proved to do what the trace says. That holds for traces of whole transactions, with all the calls between their programs, for traces of single calls, and for several traces of one form joined into one; on x86-64 and on ARM64.
@@ -528,7 +543,7 @@ cc -std=gnu17 -O3 -pthread -Iinclude -Isim -Itests tests/clmm_batch_conformance.
 
 ```
 cc -std=gnu17 -O3 -march=native -pthread -Iinclude -Isim \
-   tests/pool_fission_conformance.c sim/pool_fission.c sim/pool_fission_slice.c sim/pool_fission_jit.c sim/pool_fission_proved.c \
+   tests/pool_fission_conformance.c sim/pool_fission.c sim/pool_fission_slice.c sim/pool_fission_jit.c sim/pool_fission_proved.c sim/pool_fission_take.c \
    sim/pool_fission_pda.c sim/pool_fission_cert.c sim/trjitt_sim_engine.c \
    -L.lake/build/lib -lleansvm_jit -lm -o pool_fission_conformance
 FISSION_INTRINSICS=1 FISSION_THREADS=8 ./pool_fission_conformance ELF_DIR SELL.bin BUY.bin 65536

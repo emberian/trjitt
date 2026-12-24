@@ -541,6 +541,44 @@ int  trjitt_path_run_call(TrjittPathStore *s, const TrjittSimTx *tx, const Trjit
 int  trjitt_path_try_call(TrjittPathStore *s, uint32_t path, const TrjittSimTx *tx, const TrjittPathAccount *accts,
                           const TrjittSimClock *clock, TrjittPathCall *call, TrjittPathOutcome *out);
 
+/* ---- results that wait ----
+ *
+ * A transaction can run before its turn, on accounts that others may still change. `trjitt_path_run_receipt` is `trjitt_path_run` for that: it changes nothing, and
+ * writes down what the path read and what it would store. When it is the transaction's turn, `trjitt_path_take` compares, and stores.
+ *
+ * A receipt stands if the accounts are what the path read of them: the same bytes at the places it loads from, whatever else has changed. And a word that the
+ * path only adds to, takes from and compares may have more or less in it, as long as every comparison comes out as it did: lamports, the amount of a token account, a program's own
+ * counter. The path would have done the same and left as much more or less. That is `take_sound` (`Trjitt/Decompile/PathTakeSound.lean`), and `certified_take` says it of the programs. The footprint is computed by Lean from the
+ * tape that was certified, when the path is recorded. That this file compares and stores what those say is tested (`tests/path_take_conformance.c`).
+ *
+ * What the caller has to see to: it is the same transaction, with the same limit of compute units, and the clock is the same. An account whose version
+ * he knows to be the same he need not have compared. Programs, and accounts the path reads at computed places (`whole`), have to be such. What he checks around a
+ * transaction (fee, rent, balances) he checks at its turn as for a path that runs then.
+ *
+ * A receipt is one piece of memory without pointers. */
+typedef struct TrjittPathForm { uint64_t data_len; uint8_t owner[32]; uint32_t account, executable; } TrjittPathForm;
+/* `len` bytes at `offset` of the data, or the lamports (TRJITT_PATH_LAMPORTS, `len` 8). `at`: where the receipt has them. */
+typedef struct TrjittPathBytes { uint64_t offset; uint32_t account, len, at, pad; } TrjittPathBytes;
+/* A word that moves: what was found, and the least and the most there may be. */
+typedef struct TrjittPathMove { uint64_t offset, found, least, most; uint32_t account, pad; } TrjittPathMove;
+/* The 8 bytes at `at` of the receipt, among those to be stored, have as much more or less in them as there is in word `move`. */
+typedef struct TrjittPathAdjust { uint32_t at, move; } TrjittPathAdjust;
+typedef struct TrjittPathReceipt {
+    TrjittPathOutcome out;
+    uint64_t whole[2];              /* accounts, by position, that have to be of the same version */
+    uint32_t size;                  /* bytes, all in all; 0: it was taken */
+    uint32_t n_form, n_read, n_move, n_store, n_adjust;
+    uint32_t form, read, move, store, adjust;       /* where those are: arrays of TrjittPathForm, ..Bytes, ..Move, ..Bytes, ..Adjust */
+    uint32_t pad;
+} TrjittPathReceipt;
+/* `r`: `room` bytes, on a multiple of 8. 0 when no path holds, or the receipt has no room. Not for calls. */
+int  trjitt_path_run_receipt(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts, const TrjittSimClock *clock, TrjittPathReceipt *r, size_t room);
+/* Is it still so, and if it is, store. `same`: accounts, by position in the transaction, that are of the version the path ran on. Of these `accts` need only have `lamports` and `data`
+ * for `write` to be NULL, and nothing if it is not. `write` as in `TrjittPathCall`. 1: stored, `r->out` is the outcome, and the receipt is used up. 0: nothing was changed,
+ * and `why` (or NULL) is the account that is not as it was. */
+int  trjitt_path_take(TrjittPathReceipt *r, const uint64_t same[2], const TrjittPathAccount *accts,
+                      void (*write)(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len), void *user, uint32_t *why);
+
 /* Record the path `tx` takes on `snap`, which holds `accts` as they are, their programs and the
  * clock. Returns the path's number, or the negated reason (TRJITT_FISSION_BAIL_* or
  * TRJITT_PATH_BAIL_*) for which there is none. Nothing is changed. */

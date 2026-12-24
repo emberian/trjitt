@@ -128,6 +128,7 @@ add kind_memory "" kind_memory
 only '[ -d "${TEST_ELF:-}" ] && [ -n "${TEST_POOL:-}" ]' "needs TEST_ELF and TEST_POOL" c pool_fission_conformance "$FISSION" "${TEST_ELF:-}" ${TEST_POOL:-}
 only "$captured" "$nocaptured" add path_store_conformance "" all_traces      # with fission_cert_mutations and account_roles_conformance
 only "$captured" "$nocaptured" add shared_path_store "" shared_store
+only "$captured" "$nocaptured" c path_take_conformance "$FISSION" "${TEST_ELF:-}" 200 "${TEST_FIXTURES:-/none}"/*/*.bin
 only "$captured" "$nocaptured" c call_path_conformance "$FISSION" "${TEST_ELF:-}" 2 "${TEST_FIXTURES:-/none}"/*/*.bin
 only '[ -f "${TEST_CLMM:-}" ]' "needs TEST_CLMM" c clmm_batch_conformance "sim/pool_fission_clmm_batch.c sim/pool_fission_clmm.c sim/pool_fission_pda.c sim/trjitt_sim_engine.c" "${TEST_CLMM:-}" 256
 for t in keep_run_replay kind_run_replay kind_live_replay; do

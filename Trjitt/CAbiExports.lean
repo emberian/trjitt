@@ -35,6 +35,7 @@ import Trjitt.Decompile.TapeNative
 import Trjitt.Decompile.Udiv128Code
 import Trjitt.Decompile.KindKeep
 import Trjitt.Decompile.TokenKernel
+import Trjitt.Decompile.PathTake
 
 /-!
 # Verified Lean 4 C ABI Exports (`Trjitt.CAbiExports`)
@@ -1189,6 +1190,13 @@ def lowerTapesCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words :
 @[export trjitt_cabi_certify_account_roles]
 def certifyAccountRolesCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words : ByteArray) : ByteArray :=
   Trjitt.Decompile.FissionCert.accountRolesWords programs words
+
+/-- `trjitt_certify_footprint` backing export: what an accepted tape reads, and which words it follows. What that is good for is `take_sound` and
+    `certified_take` (`Trjitt/Decompile/PathTakeSound.lean`). -/
+@[export trjitt_cabi_certify_footprint]
+def certifyFootprintCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words : ByteArray) : ByteArray :=
+  Trjitt.Decompile.FissionCert.footprintWords programs words
+
 /-! ## 128-bit helpers (`Trjitt.Decompile.Udiv128Host`, `Trjitt.Decompile.Udiv128Code`) -/
 
 /-- `trjitt_host_scan_intrinsics` backing export. What a record means is `intrinsics_sound`. -/

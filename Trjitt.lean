@@ -626,6 +626,8 @@ import Trjitt.Decompile.PoolFissionGpu
 import Trjitt.Decompile.PoolFissionWitness
 import Trjitt.Decompile.FissionTapeWitness
 import Trjitt.Decompile.ShiftCert
+import Trjitt.Decompile.PathTake
+import Trjitt.Decompile.PathTakeSound
 import Trjitt.Decompile.CpiBatchFission
 import Trjitt.Decompile.ShiftBatchBridge
 import Trjitt.Decompile.FissionTreeWitness

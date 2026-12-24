@@ -4368,6 +4368,7 @@ typedef struct FxKept {
     uint8_t      ret_program[32];
     const FxMemoPlan *memo;     /* how to run it with a memo, or NULL */
     const FxProved *code;       /* its proved code */
+    const FxFoot *foot;         /* what it reads, or NULL: it gives no receipts */
     const uint8_t (*ro)[32];    /* the hashes of the programs whose data it reads */
     const struct FxTree *tree;  /* it and paths of its structure that were published before it, as one; or NULL */
     const struct FxTree *joined;    /* the same as proved code */
@@ -4630,7 +4631,7 @@ static void fx_kept_outcome(const TrjittPathStore *s, uint32_t pi, const FxNorm 
 }
 
 /* Run path `pi` on a transaction of its structure. */
-typedef struct FxWith { TrjittPathMemo *memo; TrjittPathStamp *stamps; TrjittPathCall *call; } FxWith;
+typedef struct FxWith { TrjittPathMemo *memo; TrjittPathStamp *stamps; TrjittPathCall *call; TrjittPathReceipt *receipt; size_t room; } FxWith;
 /* Path or tree `m` with a memo, if it can be and there is one: 1, 0, or -1 when it has to be run without. */
 static int fx_with_memo(const FxMemoPlan *m, const FxWith *with, const FxNorm *z, const FxSlots *slots, uint64_t *left) {
     if (!m || !with->memo) return -1;
@@ -4665,6 +4666,14 @@ static void fx_store(const FxLog *l, uint64_t leaf, const uint64_t *left, const 
     }
 }
 
+/* What the proved code of a path left goes to the accounts, or into a receipt. 0 when that has no room. */
+static int fx_leave(const FxKept *p, const uint64_t *left, const FxSlots *slots, const FxNorm *z, const FxWith *with) {
+    if (with->receipt) return p->foot && fx_receipt(p->foot, p->x.log, left, slots, z->ac, z->tx->static_accounts_len, z->tx == &z->own ? z->from : NULL, with->receipt, with->room);
+    fx_store(p->x.log, 0U, left, z, with);
+    fx_unstamp(with, z, p);
+    return 1;
+}
+
 /* What a call returned, and how many calls it made. */
 static void fx_returned(const FxKept *p, const FxEnv *env, const FxWith *with) {
     TrjittPathCall *c = with->call;
@@ -4692,8 +4701,7 @@ static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, F
     if (by_memo == 0) return 0;
     if (by_memo > 0) { fx_store(p->memo->log, 0U, left, z, with); fx_kept_outcome(s, pi, z, left[0], out); fx_returned(p, env, with); return 1; }
     if (!fx_proved_run(p->code, slots, left, s->b.debug != 0)) { if (s->b.debug) fx_kept_where(p, pi, slots); return 0; }
-    fx_store(p->x.log, 0U, left, z, with);
-    fx_unstamp(with, z, p);
+    if (!fx_leave(p, left, slots, z, with)) return 0;
     fx_kept_outcome(s, pi, z, left[0], out);
     fx_returned(p, env, with);
     return 1;
@@ -4728,8 +4736,7 @@ static int fx_proved_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTr
     uint64_t left[t->words];
     if (!fx_proved_run(t->code, slots, left, 0)) return 0;
     const FxKept *p = &s->kept[t->path[left[1]]];
-    fx_store(p->x.log, 0U, left, z, with);
-    fx_unstamp(with, z, p);
+    if (!fx_leave(p, left, slots, z, with)) return 0;
     fx_kept_outcome(s, t->path[left[1]], z, left[0], out);
     fx_returned(p, env, with);
     return 1;
@@ -4739,6 +4746,7 @@ static inline int fx_tree_has(const FxTree *t, uint32_t path) {
     return 0;
 }
 
+static int fx_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, FxWith with, TrjittPathOutcome *out);
 int trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathOutcome *out) {
     return trjitt_path_run_memo(s, tx, ac, NULL, clock, NULL, out);
 }
@@ -4746,9 +4754,19 @@ int trjitt_path_run_memo(TrjittPathStore *s, const TrjittSimTx *tx, const Trjitt
     return trjitt_path_run_call(s, tx, ac, stamps, clock, memo, NULL, out);
 }
 int trjitt_path_run_call(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, TrjittPathStamp *stamps, const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathCall *call, TrjittPathOutcome *out) {
-    const FxWith with = { s && s->memos ? memo : NULL, stamps, call };
+    const FxWith with = { s && s->memos ? memo : NULL, stamps, call, NULL, 0U };
+    return fx_path_run(s, tx, ac, clock, with, out);
+}
+int trjitt_path_run_receipt(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathReceipt *r, size_t room) {
+    const FxWith with = { NULL, NULL, NULL, r, room };
+    TrjittPathOutcome out;
+    if (!r || room < sizeof(*r) || !fx_path_run(s, tx, ac, clock, with, &out)) return 0;
+    r->out = out;
+    return 1;
+}
+static int fx_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, const FxWith with, TrjittPathOutcome *out) {
     FxNorm z;
-    if (!tx || !TRJITT_SIM_HOST_CALL_OF(tx->host_rules) != !call) return 0;
+    if (!tx || !TRJITT_SIM_HOST_CALL_OF(tx->host_rules) != !with.call) return 0;
     if (!s || !tx || !ac || !clock || !out || !fx_norm(tx, ac, &z, 0)) return 0;
     FxStripe *st = fx_stripe(s);
     fx_count(&st->n_run, 1U);
@@ -4793,7 +4811,7 @@ int trjitt_path_try_call(TrjittPathStore *s, uint32_t path, const TrjittSimTx *t
     FxEnv env;
     env.clock = *clock;
     fx_slots(&z, &env, &slots);
-    const FxWith without = { NULL, NULL, call };
+    const FxWith without = { NULL, NULL, call, NULL, 0U };
     return fx_kept_run(s, path, &z, &env, &slots, &without, out);
 }
 
@@ -5426,7 +5444,15 @@ int64_t trjitt_path_record(TrjittPathStore *s, const TrjittSimSnapshot *snap, co
     if (why) goto done;
     /* only a path that is proved to do what the programs do is kept */
     const uint64_t t1 = fx_now();
-    if (fx_cert_path(s->prover, &rp, &p->x, tx, ac, &all) != 1) why = TRJITT_PATH_BAIL_UNPROVED;
+    uint64_t *foot = NULL, n_foot = 0ULL;
+    if (fx_cert_path(s->prover, &rp, &p->x, tx, ac, &all, &foot, &n_foot) != 1) why = TRJITT_PATH_BAIL_UNPROVED;
+    else {
+        uint64_t len[FX_SLOTS], whole[2] = { 0ULL, 0ULL };
+        fx_slot_lens(tx, ac, len);
+        for (uint32_t a = 0U; a < n; a++) whole[a >> 6] |= (uint64_t)(fixed[a] != 0U) << (a & 63U);
+        p->foot = fx_foot_new(foot, n_foot, &p->x, len, whole, fx_plan_take, &s->b.pool);
+    }
+    free(foot);
     cert_ns = fx_now() - t1;
     if (why) goto done;
     /* and only one with code that is proved to do what the path does */
@@ -5545,7 +5571,8 @@ void trjitt_path_stats(TrjittPathStore *s, TrjittPathStats *out) {
 }
 
 uint64_t trjitt_path_abi(void) {
-    uint64_t h = 6ULL;      /* version */
+    uint64_t h = 7ULL;      /* version */
+    h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathReceipt));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathCall));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathAccount));
     h = TRJITT_FISSION_ABI_STEP(h, sizeof(TrjittPathOutcome));

@@ -202,6 +202,15 @@ int32_t trjitt_certify_account_roles(TrjittCertProgram *const *programs, uint32_
                                      const uint64_t *words, uint64_t n_words,
                                      TrjittAccountRole *roles, uint32_t n_roles);
 
+/* As `trjitt_certify_fission_tape`, and what an accepted tape reads (`footprint`, `Trjitt/Decompile/PathTake.lean`; `take_sound` and `certified_take`,
+ * `PathTakeSound.lean`): when all of it is as it was, and the words that move are in their room, the transaction does the same, and stores the same, but for as much more or less
+ * in values that move as there is in their word. 0: refused. Above 0: how many words there are to say (`out` has them if `cap` suffices): 1; the numbers of reads, of accounts read as
+ * wholes, of words that move, of needs and of stores; then the reads as (address, width); the accounts; the words that move, as addresses; the needs as (address of the word, value y, 0: y
+ * stays in range, 1: and on its side of 0, 2 + x: and on its side of value x), values numbered as in the tape; and for each store of the tape 0, or 1 + the address of the word its
+ * value moves with. An address is the account's position * 2^24 + the offset, 0 for the lamports and 8 for the first byte of the data. A single 0: accepted, but there is no
+ * footprint. Below 0: as above. */
+int64_t trjitt_certify_footprint(TrjittCertProgram *const *programs, uint32_t n_programs, const uint64_t *words, uint64_t n_words, uint64_t *out, uint64_t cap);
+
 /* A function of a program that is proved to compute one of these on 128-bit numbers, a = r2 + 2^64 r3 and
  * b = r4 + 2^64 r5 (`Trjitt/Decompile/Udiv128Host.lean`, `intrinsics_sound` and `intrinsicAt_sound`; `words_shl` and `words_shr` for
  * the shifts): called with b not zero where it

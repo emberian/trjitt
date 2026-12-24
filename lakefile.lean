@@ -183,6 +183,7 @@ target pool_fission_pda.o pkg : FilePath := poolFissionO pkg "pool_fission_pda"
 target pool_fission_cert.o pkg : FilePath := poolFissionO pkg "pool_fission_cert"
 target pool_fission_memo.o pkg : FilePath := poolFissionO pkg "pool_fission_memo"
 target pool_fission_proved.o pkg : FilePath := poolFissionO pkg "pool_fission_proved"
+target pool_fission_take.o pkg : FilePath := poolFissionO pkg "pool_fission_take"
 target pool_fission_clmm.o pkg : FilePath := poolFissionO pkg "pool_fission_clmm"
 target pool_fission_clmm_batch.o pkg : FilePath := poolFissionO pkg "pool_fission_clmm_batch"
 
@@ -204,7 +205,7 @@ target libleansvm_jit pkg : Dynlib := do
       pure #[← trjitt_sim_engine.o.fetch, ← pool_fission.o.fetch, ← pool_fission_slice.o.fetch,
              ← pool_fission_jit.o.fetch, ← pool_fission_pda.o.fetch, ← pool_fission_cert.o.fetch,
              ← pool_fission_clmm.o.fetch, ← pool_fission_clmm_batch.o.fetch, ← pool_fission_memo.o.fetch,
-             ← pool_fission_proved.o.fetch, ← pool_fission_exact.o.fetch]
+             ← pool_fission_proved.o.fetch, ← pool_fission_take.o.fetch, ← pool_fission_exact.o.fetch]
     else
       pure #[]
   let allowlistFile :=

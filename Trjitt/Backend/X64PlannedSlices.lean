@@ -11,34 +11,13 @@ stepper replays (`replays_whole`), and what the emitter's scan of a slice sees (
 
 namespace Trjitt.Backend.X64PlannedSlices
 
+open Trjitt.Backend.PlannedIr (chain_ranges)
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.PlanFlow Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.Reach
 open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64Emit Trjitt.Backend.X64PlannerCover Trjitt.Backend.ColdOp
 open Trjitt.Backend.MachPlanWindowProofs (branches)
 
 /-! ## 1. Order and ranges -/
-
-/-- The slices of a block, in the ranges the walk goes over. -/
-theorem chain_ranges {ir : PackedIrProg} {endPc : UInt32} : ∀ {cur : Nat} {cu : UInt32} {l : List MachSlice}, SliceChain ir endPc.toNat endPc cur cu l →
-    Strides ir cur endPc.toNat → ∀ sl ∈ l, cur ≤ sl.startPc.toNat ∧ sl.startPc.toNat < sl.endPc.toNat ∧ sl.endPc.toNat ≤ endPc.toNat ∧
-      Strides ir cur sl.startPc.toNat ∧ Strides ir sl.startPc.toNat sl.endPc.toNat := by
-  intro cur cu l h
-  induction h with
-  | nil => intro _ sl h; cases h
-  | @cons cur j n cu sl rest hcur hj hrun hs he hcb hn hk hrest ih =>
-    intro hstr
-    have hj' := hrun.end_le hstr
-    have hend : sl.endPc.toNat = j := by
-      rw [he]
-      by_cases hlt : j < endPc.toNat
-      · exact sliceEnd_toNat_lt hlt
-      · rw [sliceEnd_ge (by omega)]; omega
-    have hstart : sl.startPc.toNat = cur := by rw [hs]; exact toNat_toUInt32_of_lt hcur
-    intro x hx
-    rcases List.mem_cons.mp hx with rfl | hx
-    · exact ⟨by omega, by omega, by omega, by rw [hstart]; exact .refl _, by rw [hstart, hend]; exact hrun.strides⟩
-    · obtain ⟨h1, h2, h3, h4, h5⟩ := ih (by rw [hend]; exact hrun.strides.tail hstr hj') x hx
-      exact ⟨by omega, h2, h3, hrun.strides.trans (hend ▸ h4), h5⟩
 
 /-- They follow one another. -/
 theorem chain_order {ir : PackedIrProg} {endPc : UInt32} : ∀ {cur : Nat} {cu : UInt32} {l : List MachSlice}, SliceChain ir endPc.toNat endPc cur cu l →

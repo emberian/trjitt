@@ -10,6 +10,7 @@ import Trjitt.Ir.TargetIrWfPasses
 
 namespace Trjitt.Backend.X64PlannedCover
 
+open Trjitt.Backend.PlannedIr (chain_ranges win_slot reg_lt span_ok width_pos access_of_info no_access cover_direct key_slot)
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.PlanFlow Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.Reach
 open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64Emit Trjitt.Backend.X64EmitOps Trjitt.Backend.FrameGuest Trjitt.Backend.X64ReturnSites
@@ -22,22 +23,6 @@ open Trjitt.Backend.X64Safe (fastOf)
 variable {ir : PackedIrProg}
 
 /-! ## 1. What the slicer puts into a guarded slice -/
-
-theorem win_slot {w : UInt8} (h : winSlotOk w = true) : w = 0 ∨ w = 1 := by
-  have h : w.toNat < 2 := by simpa [winSlotOk] using h
-  rcases (by omega : w.toNat = 0 ∨ w.toNat = 1) with h | h
-  · exact .inl (UInt8.toNat_inj.mp h)
-  · exact .inr (UInt8.toNat_inj.mp h)
-
-theorem reg_lt {r : Reg} (h : rregOk r = true) : r.toNat < 11 := by simpa [rregOk] using h
-
-theorem span_ok {d b : Nat} (hd : d < 65536) (hb : 0 < b ∧ b ≤ 32) : 0 < ((d + b).toUInt32).toNat ∧ ((d + b).toUInt32).toNat < 2 ^ 31 := by
-  have : ((d + b).toUInt32).toNat = d + b := by
-    change (d + b) % 4294967296 = _
-    exact Nat.mod_eq_of_lt (by omega)
-  omega
-
-theorem width_pos (w : MemWidth) : 0 < w.bytes.toNat ∧ w.bytes.toNat ≤ 32 := by cases w <;> decide
 
 /-- What the planner reads of a window access. -/
 theorem access_info (wf : TargetIrWf ir) {q : Nat} (hq : q < ir.numSlots) (ha : (ir.getSlot q).isAccess = true) :
@@ -73,14 +58,6 @@ theorem access_info (wf : TargetIrWf ir) {q : Nat} (hq : q < ir.numSlots) (ha : 
       simp only [IrOpView.operandOk, macroOperandOk, Bool.and_eq_true] at hw
       exact ⟨_, winInfo_storePair hop h1, win_slot hw.1.1.1.1.1, reg_lt hb, span_ok (UInt16.toNat_lt _) (by decide), fun _ => rfl, rfl, rfl⟩
   | _ => cases ha
-
-theorem access_of_info {q : Nat} {x : Access} (h : winInfo ir q = some x) : (ir.getSlot q).isAccess = true := by
-  cases ha : (ir.getSlot q).isAccess with
-  | true => rfl
-  | false => rw [(noAccess_of ha).2] at h; cases h
-
-theorem no_access (wf : TargetIrWf ir) {q : Nat} (hq : q < ir.numSlots) (h : winInfo ir q = none) : (ir.getSlot q).isAccess = false :=
-  Bool.eq_false_iff.mpr fun ha => by obtain ⟨x, hx, -⟩ := access_info wf hq ha; rw [h] at hx; cases hx
 
 theorem kind_list (k : SliceKind) : guardsOfKind k = (guardsOf k).map ofPlan := by cases k <;> rfl
 
@@ -392,11 +369,6 @@ structure SliceAt (ir : PackedIrProg) (cfg : CfgSummary) (i : Nat) (sl : MachSli
   num   : sl.endPc.toNat ≤ ir.numSlots
   from_ : Strides ir (buildMachPlan ir cfg).blocks[i]!.startPc.toNat sl.startPc.toNat
 
-theorem cover_direct {s e : Nat} {gs : List Access} (C : Cover (directView ir) s e gs) : Cover ir s e gs := fun j x h1 h2 h3 => by
-  have to : ∀ {a b}, Strides ir a b → Strides (directView ir) a b := fun h => MachPlanSliceProofs.Strides.congr (ir := directView ir) (ir' := ir) (fun _ => rfl) h
-  obtain ⟨g, hg, hi, hf⟩ := C j x (to h1) h2 h3
-  exact ⟨g, hg, hi, fun i h4 h5 => hf i (to h4) h5⟩
-
 theorem covered_direct {sl : MachSlice} (C : MachPlanWindowProofs.Covered (directView ir) sl) : MachPlanWindowProofs.Covered ir sl := by
   unfold MachPlanWindowProofs.Covered at C ⊢
   split <;> rename_i h <;> rw [h] at C
@@ -430,29 +402,6 @@ theorem SliceAt.held (wf : TargetIrWf ir) {i : Nat} {sl : MachSlice} (A : SliceA
     (M : Made ir sl.startPc.toNat sl.endPc.toNat (guardsOfKind sl.kind)) : Held ir (X64Stream.localSlice sl) (X64Stream.localSlice sl).kind := by
   have := held_of wf A.lt A.num (local_guards sl) A.cover hk head M
   exact ⟨this.ops, this.access, this.head, this.bases, this.good, this.differ, this.writes⟩
-
-/-- A slice made for a comparison is one. -/
-theorem key_slot (wf : TargetIrWf ir) {q : Nat} (hq : q < ir.numSlots) {id : UInt32} {k : SliceKind} (h : pubkeySliceRaw? ir q id (rawLoAt ir q) = some k) :
-    ∃ wa wb r2 r3 a0 a1 a b w3 t3 oa da w1 t1 ob db, ir.getSlot q = .macroOp .pubkeyEqBranch 16 0 0 wa wb r2 r3 a0 a1 ∧ ir.getSlot (q + 3) = .fastWinLoad w3 .b8 t3 a oa da ∧
-      ir.getSlot (q + 1) = .fastWinLoad w1 .b8 t1 b ob db ∧ wa ≠ wb ∧
-      k = .guarded2 (spanGuard id wa false a oa 8 a0.toUInt16 32) (spanGuard id wb false b ob 0 (a0 >>> 16).toUInt16 32) := by
-  have T := wf.tails q hq
-  have hk : (ir.getSlot q).isKey = true := by
-    unfold pubkeySliceRaw? at h
-    split at h
-    · rename_i hc
-      rw [Bool.and_eq_true, decide_eq_true_eq] at hc
-      show (IrOpView.decodeSlot (ir.getSlotRaw q).1 _).isKey = true
-      rw [← rawLoAt_eq, decodeSlot_macro _ _ hc.1, kind_pubkey hc.2]; rfl
-    · cases h
-  generalize hop : ir.getSlot q = op at hk T
-  cases op with
-  | macroOp k' sp ct ca wa wb r2 r3 a0 a1 =>
-    cases k' <;> first | (cases hk; done) | skip
-    obtain ⟨⟨rfl, rfl, rfl, hne⟩, a, b, tA, tB, x, y, tA', oa, ob, da, db, e1, -, e3, -⟩ := T
-    rw [pubkey_guards (id := id) hop e3 e1] at h
-    exact ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl, e3, e1, hne, (Option.some.inj h).symm⟩
-  | _ => cases hk
 
 /-- The slices of the layout are those of the plan, or stand for plain ones. -/
 theorem laid (wf : TargetIrWf ir) (F : HeadsWf ir) : X64Xmm.Laid ir (drvInp (buildMachPlan ir cfg)).headers.size (drvInp (buildMachPlan ir cfg)).block := by

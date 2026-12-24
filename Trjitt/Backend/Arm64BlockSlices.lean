@@ -113,7 +113,7 @@ theorem slice_shape {i k : Nat} (S : BlockSlices ir plan.blocks[i]!) (hs : Strid
   have hlt := F.start_lt
   have hsp := X64BlockRun.blockCuSum_split hs F.before.strides (Nat.le_of_lt hlt)
   have hM := plan.blocks[i]!.blockMaxCu.toNat_lt
-  have hcu : (sliceAt ir plan i k).cuConsumedBefore.toNat = N := by rw [e3, F.cuBefore]; exact X64PlannerCover.toUInt32_small (by omega)
+  have hcu : (sliceAt ir plan i k).cuConsumedBefore.toNat = N := by rw [e3, F.cuBefore]; exact PlannedIr.toUInt32_small (by omega)
   have cu : (sliceAt ir plan i k).cuConsumedBefore.toNat + blockCuSum ir (startAt ir plan i k) plan.blocks[i]!.endPc.toNat = plan.blocks[i]!.blockMaxCu.toNat := by
     rw [hcu, startAt, e1]; omega
   have hj := F.run.end_le (F.before.strides.tail hs (Nat.le_of_lt hlt))

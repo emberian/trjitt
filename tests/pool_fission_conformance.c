@@ -258,12 +258,13 @@ typedef enum Attack {
     ATTACK_POOR_USER,           /* the user holds next to nothing */
     ATTACK_SWAP_BYTE,           /* a random byte of the swap instruction is another */
     ATTACK_AMOUNT,              /* an amount of any magnitude */
+    ATTACK_TWICE,               /* a message that names the user's address twice, which no validator takes */
     ATTACK_COUNT
 } Attack;
 static const char *const ATTACK_NAME[ATTACK_COUNT] = { "honest", "token account of another owner", "token account of another mint",
     "address not derived", "address of a lower bump", "pool vault as token account", "a neighbour's token account", "frozen token account",
     "token account a byte short", "token account owned by System", "user as token account",
-    "random byte of token account", "user without lamports", "random byte of the swap", "amount of any size" };
+    "random byte of token account", "user without lamports", "random byte of the swap", "amount of any size", "an account named twice" };
 
 typedef struct World {
     TrjittSimSnapshot *snap;
@@ -281,6 +282,28 @@ static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8U); return 
 static void clone_rekeyed(uint8_t *dst, const uint8_t *src, size_t len, const uint8_t from[32], const uint8_t to[32]) {
     memcpy(dst, src, len);
     for (size_t i = 0U; i + 32U <= len; i++) if (memcmp(src + i, from, 32U) == 0) { memcpy(dst + i, to, 32U); i += 31U; }
+}
+
+/* The account at position `p` has the address of another one: write the message as a wallet would, which has every
+ * account once and names it from two places of an instruction. `p` is writable and no signer. */
+static void name_once(Tx *t, uint32_t p) {
+    TrjittSimTx *tx = &t->tx;
+    const uint32_t n = tx->static_accounts_len;
+    uint32_t same = 0U;
+    while (same < n && (same == p || memcmp(t->keys[same], t->keys[p], 32U) != 0)) same++;
+    if (same == n) return;
+    size_t refs = 0U;
+    for (uint32_t k = 0U; k < tx->instructions_len; k++) refs += t->ixs[k].accounts_len;
+    uint8_t *at = (uint8_t *)malloc(refs + 1U);
+    if (!at) abort();
+    for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+        TrjittSimCompiledIx *c = &t->ixs[k];
+        for (uint32_t q = 0U; q < c->accounts_len; q++) { const uint32_t a = c->accounts[q] == p ? same : c->accounts[q]; at[q] = (uint8_t)(a - (a > p)); }
+        c->program_id_index = (uint8_t)(c->program_id_index - (c->program_id_index > p));
+        c->accounts = at; at += c->accounts_len;
+    }
+    memmove(t->keys[p], t->keys[p + 1U], (size_t)(n - p - 1U) * 32U);
+    tx->static_accounts_len = (uint8_t)(n - 1U);
 }
 
 /* `wallets == 0`: every transaction has a user of its own. Otherwise that many wallets send all
@@ -446,6 +469,8 @@ static int world_build(World *w, const Template *sell, const Template *buy, size
         t->tx = *src;
         t->tx.static_accounts = (const uint8_t (*)[32])t->keys;
         t->tx.instructions = t->ixs;
+        if (t->attack == ATTACK_TWICE) memcpy(t->keys[tp->user_base], user, 32U);
+        else if (t->attack == ATTACK_POOL_VAULT || t->attack == ATTACK_USER_IS_BASE) name_once(t, tp->user_base);
         t->tx.signatures = NULL; t->tx.signatures_len = 0U; t->tx.message_bytes = NULL; t->tx.message_bytes_len = 0U;
     }
     w->snap = trjitt_sim_snapshot_derive_delta(buy->fix.snapshot, ch, n_ch);
@@ -1013,7 +1038,7 @@ int main(int argc, char **argv) {
         for (size_t i = 0U; i < n; i++) {
             Tx *t = &w.txs[i];
             n_buy += t->is_buy; n_broke += t->broke;
-            if (t->broke || (rng() % 100ULL) >= snipe_pct) continue;
+            if (t->broke || (rng() % 100ULL) >= snipe_pct || w.sim_txs[i].static_accounts_len != (t->is_buy ? &buy : &sell)->fix.tx.static_accounts_len) continue;
             const uint64_t out = quote_out(wk, &w, i, t->is_buy ? &buy : &sell, &opts);
             if (!out) continue;
             put64(t->swap_data + 16U, out);
@@ -1045,7 +1070,7 @@ int main(int argc, char **argv) {
         if (!v0) return 2;
         for (size_t i = 0U; i < n; i++) {
             v0[i] = w.sim_txs[i];
-            if (sm64(&attack_state) % 100ULL < env_u("FISSION_V0", 0U) && message_v0(&w.sim_txs[i], w.txs[i].is_buy ? &buy : &sell, alt, table, &n_table, &v0[i]) != 0) { fprintf(stderr, "cannot write a v0 message\n"); return 2; }
+            if (sm64(&attack_state) % 100ULL < env_u("FISSION_V0", 0U) && v0[i].static_accounts_len == (w.txs[i].is_buy ? &buy : &sell)->fix.tx.static_accounts_len && message_v0(&w.sim_txs[i], w.txs[i].is_buy ? &buy : &sell, alt, table, &n_table, &v0[i]) != 0) { fprintf(stderr, "cannot write a v0 message\n"); return 2; }
         }
         TrjittSimSnapshot *with = trjitt_sim_snapshot_derive_delta(w.snap, NULL, 0U);
         if (!with || trjitt_sim_snapshot_add_alt(with, alt, (const uint8_t (*)[32])table, n_table) != 0 || trjitt_sim_snapshot_seal(with) != 0) { fprintf(stderr, "cannot add the lookup table\n"); return 2; }
@@ -1248,8 +1273,8 @@ int main(int argc, char **argv) {
            (double)(f2 - f1) * fo.threads / 1e3 / (double)n);
     printf("           %" PRIu64 " transactions sliced: %" PRIu64 " instructions, %.1f%% on symbolic values; %" PRIu64 " address derivations checked; %" PRIu64 " tapes and callees native, %" PRIu64 " bytes\n",
            st.n_slices, st.insns, st.insns ? 100.0 * (double)st.tainted_insns / (double)st.insns : 0.0, st.n_derivations, st.n_native, st.code_bytes);
-    printf("  phase 2  %9.3f ms on one thread: %" PRIu64 " on their first path, %" PRIu64 " on another recorded path, %" PRIu64 " independent of shared bytes, %" PRIu64 " executed in full (%.3f ms)\n",
-           (double)reduce_total / 1e6, st.n_path0, st.n_alt, st.n_noop, st.n_fallback, (double)st.fallback_ns / 1e6);
+    printf("  phase 2  %9.3f ms on one thread: %" PRIu64 " on their first path, %" PRIu64 " on another recorded path, %" PRIu64 " independent of shared bytes, %" PRIu64 " settled in phase 1 (%.3f ms there), %" PRIu64 " executed in full (%.3f ms)\n",
+           (double)reduce_total / 1e6, st.n_path0, st.n_alt, st.n_noop, st.n_settled, (double)st.settle_ns / 1e6, st.n_fallback, (double)st.fallback_ns / 1e6);
     {
         const uint64_t taped = st.n_path0 + st.n_alt;
         const double tape_ns = (double)(st.reduce_ns - st.fallback_ns);

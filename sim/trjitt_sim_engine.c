@@ -1947,6 +1947,11 @@ struct TrjittSimWorker {
     /* Pre-allocated CPI frame stack (depths 1..9 => zero malloc during CPI!) */
     SimCallFrame    frames[TRJITT_SIM_MAX_CPI_DEPTH];
 
+    /* `trjitt_sim_transaction_blind`: what is hidden, by position in the transaction */
+    const TrjittSimHole *holes;
+    uint32_t             n_holes;
+    uint32_t             saw_hole;   /* an access found no memory, or a builtin looked at an account with a hole */
+
     TrjittSimExecHooks hooks;        /* all NULL unless `trjitt_sim_worker_set_exec_hooks` */
     TrjittSimFrameAcct (*hook_accts)[TRJITT_SIM_MAX_IX_ACCOUNTS]; /* one table per depth, with hooks */
 };
@@ -2566,6 +2571,55 @@ static inline void sim_expose_regions(SimCallFrame *f) {
 static int sim_patch_dirty_line_region(TrjittSimWorker *w, SimCallFrame *f, const SimIxAcctSlot *s,
                                        uint32_t slot_idx, uint32_t line_idx, uint8_t *line_ptr);
 
+/* The holes of the account in slot `s`, or 0. */
+static uint32_t sim_slot_holes(const TrjittSimWorker *w, const SimIxAcctSlot *s, const TrjittSimHole **first) {
+    uint32_t lo = 0U, n = 0U;
+    while (lo < w->n_holes && w->holes[lo].account < s->tx_acct_idx) lo++;
+    while (lo + n < w->n_holes && w->holes[lo + n].account == s->tx_acct_idx) n++;
+    *first = w->holes + lo;
+    return n;
+}
+
+/* Take `[lo, hi)` out of the frame's region table. */
+static int sim_cut_region(TrjittSimWorker *w, SimCallFrame *f, uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return 0;
+    if (lo - 0x400000000ULL < f->flat_len) f->flat_len = lo - 0x400000000ULL;
+    for (uint32_t k = 0U; k < f->ext_reg_count; k++) {
+        TrjittExtRegion *r = &f->ext_regs[k];
+        const uint64_t a = r->vm_addr, e = a + r->len;
+        if (e <= lo) continue;
+        if (a >= hi) break;
+        if (a < lo && e > hi) {
+            if (f->ext_reg_count == SIM_MAX_EXT_REGS) { w->overlay_full = 1U; return -1; }
+            memmove(r + 1, r, (size_t)(f->ext_reg_count - k) * sizeof(*r));
+            f->ext_reg_count++;
+            r[0].len = lo - a;
+            r[1].vm_addr = hi; r[1].len = e - hi; r[1].host_ptr += hi - a;
+            break;
+        }
+        if (a < lo) r->len = lo - a;
+        else if (e > hi) { r->vm_addr = hi; r->len = e - hi; r->host_ptr += hi - a; }
+        else {
+            memmove(r, r + 1, (size_t)(f->ext_reg_count - k - 1U) * sizeof(*r));
+            f->ext_reg_count--; k--;
+        }
+    }
+    return 0;
+}
+static int sim_cut_holes(TrjittSimWorker *w, SimCallFrame *f) {
+    for (uint32_t i = 0U; i < f->n_accts; i++) {
+        const SimIxAcctSlot *s = &f->accts[i];
+        const TrjittSimHole *h;
+        if (s->is_dup) continue;
+        for (uint32_t n = sim_slot_holes(w, s, &h); n; n--, h++) {
+            const uint64_t from = h->off, to = from + h->len;
+            if (from < 8ULL && sim_cut_region(w, f, s->vm_base + 72ULL + from, s->vm_base + 72ULL + (to < 8ULL ? to : 8ULL)) != 0) return -1;
+            if (to > 8ULL && sim_cut_region(w, f, s->payload_va + (from > 8ULL ? from - 8ULL : 0ULL), s->payload_va + to - 8ULL) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
 /* Rebuild `frame->ext_regs[]` sorted by `vm_addr`, merging adjacent contiguous host spans
  * so native x86-64 JIT (`X64EmitOps.lean`) and `AVX-512 SIMD-8` see minimal, contiguous
  * zero-copy `TRJITT_EXT_REGION_COW` & `TRJITT_EXT_REGION_WRITABLE` regions! */
@@ -2670,6 +2724,7 @@ static int sim_rebuild_frame_ext_regions(TrjittSimWorker *w, SimCallFrame *f) {
     if (f->flat_len == 0ULL) f->flat_len = f->trailer_va + f->trailer_len - 0x400000000ULL;
 
     f->ext_reg_count = cnt;
+    if (w->n_holes && sim_cut_holes(w, f) != 0) return -1;
     sim_expose_regions(f);
     return 0;
 }
@@ -2764,6 +2819,12 @@ static int sim_check_cow_write_perm(TrjittSimWorker *w, SimCallFrame *f, SimIxAc
     return 1;
 }
 
+/* An access found no memory at an address of the input: it may have been a hole. */
+static const TrjittExtRegion *sim_no_region(const SimCallFrame *f) {
+    ((TrjittSimWorker *)f->host.host_data)->saw_hole = 1U;
+    return NULL;
+}
+
 /* The region of `f->ext_regs` that holds `va`, or NULL. */
 static inline const TrjittExtRegion *sim_region_at(const SimCallFrame *f, uint64_t va) {
     uint32_t lo = 0U, hi = f->ext_reg_count;
@@ -2772,9 +2833,9 @@ static inline const TrjittExtRegion *sim_region_at(const SimCallFrame *f, uint64
         if (f->ext_regs[mid].vm_addr <= va) lo = mid + 1U;
         else hi = mid;
     }
-    if (lo == 0U) return NULL;
+    if (lo == 0U) return sim_no_region(f);
     const TrjittExtRegion *r = &f->ext_regs[lo - 1U];
-    return (va - r->vm_addr < r->len) ? r : NULL;
+    return (va - r->vm_addr < r->len) ? r : sim_no_region(f);
 }
 
 /* Host address of `[va, va + len)` when one contiguous host span backs all of it, else NULL.
@@ -2805,6 +2866,8 @@ static uint8_t *sim_vm_span(const SimCallFrame *f, uint64_t va, size_t len, int 
  * a clean line of a mapped account, which is copied to the overlay, or the closed growth window
  * of a staged one, which opens. Returns 0 when the store can be retried. */
 static int sim_handle_cow_fault(TrjittSimWorker *w, SimCallFrame *f, uint64_t va, uint32_t width) {
+    /* With holes a store may be to one: it has no memory then, and gets none. */
+    if (w->n_holes && (!sim_region_at(f, va) || !sim_region_at(f, va + (width ? width - 1U : 0U)))) return -1;
     for (uint32_t i = 0U; i < f->n_accts; i++) {
         SimIxAcctSlot *s = &f->accts[i];
         if (s->is_dup) continue;
@@ -3083,6 +3146,10 @@ static int sim_verify_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
 
         int reassigned = (memcmp(hdr + 40U, s->snap_owner, 32U) != 0);
         uint64_t new_len = sim_rd64_le(hdr + 80U);
+        if (w->n_holes && (reassigned || new_len != s->snap_len)) {
+            const TrjittSimHole *h;
+            if (sim_slot_holes(w, s, &h)) w->saw_hole = 1U;     /* its bytes are looked at below */
+        }
 
         if (new_len > TRJITT_SIM_MAX_ACCOUNT_BYTES ||
             (f->prog && new_len > s->entry_len + TRJITT_SIM_MAX_DATA_GROWTH)) {
@@ -3402,6 +3469,10 @@ static int sim_exec_system_program(TrjittSimWorker *w, SimCallFrame *f,
         return -1;
     }
     w->tx_cu_remaining -= 150;
+    for (uint32_t i = 0U; w->n_holes && i < f->n_accts; i++) {
+        const TrjittSimHole *h;
+        if (!f->accts[i].is_dup && sim_slot_holes(w, &f->accts[i], &h)) w->saw_hole = 1U;
+    }
 
     if (len < 4U) {
         w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA;
@@ -5407,6 +5478,7 @@ static void sim_log_consumed_and_return(TrjittSimWorker *w, const SimCallFrame *
 static int sim_finish_sbpf_frame(TrjittSimWorker *w, SimCallFrame *f, int64_t entry_cu, const char *pid_b58) {
     TrjittNativeCtx *c = &f->host.native;
     w->tx_cu_remaining = c->cu;
+    if (c->exit_code == TRJITT_HOST_EXIT_ACCESS_VIOL) w->saw_hole = 1U;
     uint64_t consumed = (entry_cu > c->cu) ? (uint64_t)(entry_cu - c->cu) : 0ULL;
 
     if (c->exit_code != 0U || c->regs[0] != 0ULL) {
@@ -5774,12 +5846,26 @@ TRJITT_SIM_API void trjitt_sim_tx_resolve_free(TrjittSimTx *out) {
     memset(out, 0, sizeof(*out));
 }
 
+/* Does the message name an account twice, itself or through a lookup table? */
+static int sim_names_twice(const SimParsedTx *pt) {
+    uint64_t seen[16] = { 0 };          /* by ten bits of the address: most messages are done with that */
+    for (uint32_t i = 0U; i < pt->n_accts; i++) {
+        const uint32_t h = sim_rd32_le(pt->keys[i]) & 1023U;
+        if ((seen[h >> 6] >> (h & 63U)) & 1ULL) {
+            for (uint32_t j = 0U; j < i; j++) if (memcmp(pt->keys[j], pt->keys[i], 32U) == 0) return 1;
+        }
+        seen[h >> 6] |= 1ULL << (h & 63U);
+    }
+    return 0;
+}
+
 /* Validate a message against `snap` and resolve it into `pt`: the header, the lookup tables, every
  * instruction's program, account indices and data length, and the ComputeBudget instructions.
  * Returns 0, or -1 with the transaction's error in `*err`; nothing has been executed then. */
 static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, const SimIxPatch *patch,
                         uint32_t default_cu_limit, SimParsedTx *pt, TrjittSimErr *err) {
     if (sim_parse_accounts(snap, tx, pt, err) != 0) return -1;
+    if (sim_names_twice(pt)) SIM_REJECT(TRJITT_SIM_ERR_ACCOUNT_LOADED_TWICE, 0U);
     const uint32_t n = pt->n_accts;
     for (uint32_t i = 0U; i < n; i++) {
         int32_t sidx = sim_snap_lookup_acct(snap, pt->keys[i]);
@@ -6105,6 +6191,22 @@ TRJITT_SIM_API int trjitt_sim_transaction(TrjittSimWorker *w,
     return sim_run_tx_on_epoch(w, tx, opts, 0, out_res);
 }
 
+TRJITT_SIM_API int trjitt_sim_transaction_blind(TrjittSimWorker *w,
+                                                const TrjittSimTx *tx,
+                                                const TrjittSimOptions *opts,
+                                                const TrjittSimHole *holes,
+                                                size_t n_holes,
+                                                TrjittSimResult *out_res,
+                                                int *saw) {
+    if (!w || !w->snap || !w->snap->sealed || !tx || !out_res || !saw || (n_holes > 0U && !holes) || n_holes > SIM_MAX_EXT_REGS) return -1;
+    trjitt_sim_worker_reset(w);
+    w->holes = holes; w->n_holes = (uint32_t)n_holes; w->saw_hole = 0U;
+    const int rc = sim_run_tx_on_epoch(w, tx, opts, 0, out_res);
+    *saw = w->saw_hole != 0U;
+    w->holes = NULL; w->n_holes = 0U;
+    return rc;
+}
+
 /* Make `u` what the current epoch reads for its account. */
 static int sim_overlay_account(TrjittSimWorker *w, const TrjittSimAccountUpdate *u) {
     static const uint8_t zero_owner[32] = { 0 };
@@ -6303,6 +6405,8 @@ TRJITT_SIM_API size_t trjitt_sim_format_rpc_json(const TrjittSimSnapshot *snap,
         sim_json_printf(&jb, "\"TrjittOverlayCapacity\"");
     } else if (res->err.kind == TRJITT_SIM_ERR_ENGINE) {
         sim_json_printf(&jb, "\"TrjittEngineUnavailable\"");
+    } else if (res->err.kind == TRJITT_SIM_ERR_ACCOUNT_LOADED_TWICE) {
+        sim_json_printf(&jb, "\"AccountLoadedTwice\"");
     } else if (res->err.kind >= 10U) {
         sim_json_printf(&jb, "{\"InstructionError\":[%u,\"%s\"]}",
                         res->err.ix_index, sim_ix_err_name(res->err.kind));

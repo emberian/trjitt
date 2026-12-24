@@ -127,7 +127,9 @@ typedef enum TrjittSimErrKind {
     TRJITT_SIM_IX_ERR_ARITHMETIC_OVERFLOW       = 48,
     TRJITT_SIM_IX_ERR_IMMUTABLE                 = 49,
     TRJITT_SIM_IX_ERR_INCORRECT_AUTHORITY       = 50,
-    TRJITT_SIM_IX_ERR_INVALID_ERROR             = 51
+    TRJITT_SIM_IX_ERR_INVALID_ERROR             = 51,
+    /* Not an instruction's error: the message names an account twice. Nothing ran and no fee was taken. */
+    TRJITT_SIM_ERR_ACCOUNT_LOADED_TWICE         = 52
 } TrjittSimErrKind;
 
 typedef struct TrjittSimErr {
@@ -590,6 +592,22 @@ int trjitt_sim_transaction_with_state(TrjittSimWorker *worker,
                                       const TrjittSimAccountUpdate *state,
                                       size_t n_state,
                                       TrjittSimResult *out_res);
+
+/* Bytes of a transaction's account that it is not to see: `len` from `off` on, counting the eight bytes of the lamports
+ * and then the data. `account` is a position among the transaction's accounts. */
+typedef struct TrjittSimHole { uint32_t account, off, len; } TrjittSimHole;
+
+/* `trjitt_sim_transaction` with those bytes taken out of every program's memory, for all that the transaction runs. The
+ * holes come in ascending order and do not overlap. `*saw` is 0 when nothing, no program, syscall or builtin, read, wrote
+ * or missed a byte of a hole; then the transaction does the same whatever these bytes are, as long as it can pay its fee.
+ * When it is 1 the result means nothing. */
+int trjitt_sim_transaction_blind(TrjittSimWorker *worker,
+                                 const TrjittSimTx *tx,
+                                 const TrjittSimOptions *opts,
+                                 const TrjittSimHole *holes,
+                                 size_t n_holes,
+                                 TrjittSimResult *out_res,
+                                 int *saw);
 
 /* Executor hooks: another way to run a call frame than the worker's native code, with the
  * engine's accounts, syscalls, CPI and account rules unchanged around it. */

@@ -112,6 +112,7 @@ static void put(Book *b, const uint8_t *key, const uint8_t *owner, uint64_t lamp
 static Book book_new(size_t n) { Book b = { NULL, 0U, 1024U }; while (b.cap < n * 4U) b.cap *= 2U; b.r = (Rec *)calloc(b.cap, sizeof(Rec)); return b; }
 static void book_free(Book *b) { for (size_t k = 0U; k < b->cap; k++) free(b->r[k].data); free(b->r); }
 
+static uint64_t settled;       /* transactions the last batch decided in Phase 1 */
 static size_t compare(const char *name, const TrjittSimSnapshot *snap, const TrjittSimTx *txs, size_t n, uint32_t threads, uint32_t native, uint32_t min_members) {
     TrjittSimOptions o;
     memset(&o, 0, sizeof(o));
@@ -182,8 +183,9 @@ static size_t compare(const char *name, const TrjittSimSnapshot *snap, const Trj
         }
     }
     bad += bad_acct + (s.native_mismatches != 0ULL);
-    printf("%-34s %zu transactions, %zu succeed, %zu outcomes; %" PRIu64 " families, %" PRIu64 " sliced, %" PRIu64 " on a recorded path, %" PRIu64 " in full; %zu differ\n",
-           name, n, ok, kinds, s.n_families, s.n_slices, s.n_path0 + s.n_alt + s.n_noop, s.n_fallback, bad);
+    settled = s.n_settled;
+    printf("%-34s %zu transactions, %zu succeed, %zu outcomes; %" PRIu64 " families, %" PRIu64 " sliced, %" PRIu64 " on a recorded path, %" PRIu64 " settled ahead, %" PRIu64 " in full; %zu differ\n",
+           name, n, ok, kinds, s.n_families, s.n_slices, s.n_path0 + s.n_alt + s.n_noop, s.n_settled, s.n_fallback, bad);
     trjitt_fission_free(b);
     book_free(&seq); book_free(&fis);
     free(err); free(units);
@@ -288,6 +290,50 @@ static size_t scenario_text(size_t n, uint32_t threads, uint32_t native) {
     return bad;
 }
 
+/* Most add to a word of the shared account. A quarter fail, with one error or another as a second word of it says,
+ * and there are too few of them to be recorded: they are executed ahead, and see that word, which no recorded path
+ * changes. One transaction in the middle does change it. The failures after it have to be the other ones. */
+static size_t scenario_later(size_t n, uint32_t threads, uint32_t native) {
+    static const uint64_t lens[2] = { 64ULL, 64ULL };
+    const Key prog = key_fill(0x62), pool = rnd_key(), payer = rnd_key();
+    TrjittSimSnapshot *snap = trjitt_sim_snapshot_new(1000U, 1150U);
+    const uint64_t own_va = acct_va(lens, 0U) + A_DATA, pool_va = acct_va(lens, 1U) + A_DATA;
+    Asm a;
+    memset(&a, 0, sizeof(a));
+    li(&a, 6, own_va); li(&a, 7, pool_va);
+    op(&a, 0x79, 9, 6, 0, 0);
+    op(&a, 0x15, 9, 0, 7, 1); op(&a, 0x15, 9, 0, 10, 2);                /* jeq r9, 1; jeq r9, 2 */
+    op(&a, 0x79, 8, 6, 8, 0); add_mem(&a, 7, 0, 8); op(&a, 0xb7, 0, 0, 0, 0); op(&a, 0x95, 0, 0, 0, 0);
+    op(&a, 0xb7, 1, 0, 0, 1); op(&a, 0x7b, 7, 1, 40, 0); op(&a, 0xb7, 0, 0, 0, 0); op(&a, 0x95, 0, 0, 0, 0);
+    op(&a, 0x79, 1, 7, 40, 0); op(&a, 0xb7, 0, 0, 0, 7); op(&a, 0x15, 1, 0, 1, 0); op(&a, 0xb7, 0, 0, 0, 8); op(&a, 0x95, 0, 0, 0, 0);
+    size_t len;
+    uint8_t *elf = build_v3_elf(a.b, a.n, &len);
+    assert(trjitt_sim_snapshot_add_program(snap, prog.b, elf, len, LEAN_SVM_MODE_QUICK) == 0);
+    uint8_t zero[64] = { 0 };
+    add_acct(snap, pool, prog, 5000000ULL, zero, sizeof(zero));
+    add_acct(snap, payer, SYSTEM_ID, 1000000000000ULL, NULL, 0U);
+    TTx *t = (TTx *)calloc(n, sizeof(TTx));
+    TrjittSimTx *txs = (TrjittSimTx *)calloc(n, sizeof(*txs));
+    for (size_t i = 0U; i < n; i++) {
+        const Key own = rnd_key();
+        uint8_t d[64] = { 0 };
+        wr64(d, i == n / 2U ? 1ULL : (i && rnd() % 4ULL == 0ULL) ? 2ULL : 0ULL);
+        wr64(d + 8, rnd() % 1000000ULL);
+        add_acct(snap, own, prog, 3000000ULL, d, sizeof(d));
+        TIx *ix = (TIx *)calloc(1U, sizeof(TIx));
+        ix->prog = prog;
+        ix_acct(ix, own, KF_W); ix_acct(ix, pool, KF_W);
+        compile_tx(&t[i], payer, ix, 1U);
+        txs[i] = t[i].tx;
+    }
+    assert(trjitt_sim_snapshot_seal(snap) == 0);
+    size_t bad = compare("failures that a later write changes", snap, txs, n, threads, native, (uint32_t)(n / 2U));
+    if (n >= 256U && settled == 0ULL) { printf("    none was settled: this says nothing\n"); bad++; }
+    trjitt_sim_snapshot_free(snap);
+    free(t); free(txs); free(elf);
+    return bad;
+}
+
 /* The script program calls itself on the account whose address the data of the user's own account
  * `x` names: one of the user's two others, the shared one, the program, or none. */
 static size_t scenario_named(size_t n, int signer, uint32_t threads, uint32_t native) {
@@ -368,6 +414,7 @@ int main(int argc, char **argv) {
         bad += scenario_orders(n, 0, threads, native);
         bad += scenario_orders(n / 4U, 1, threads, native);
         bad += scenario_text(n, threads, native);
+        bad += scenario_later(n, threads, native);
         bad += scenario_named(n, 0, threads, native);
         bad += scenario_named(n, 1, threads, native);
     }

@@ -249,6 +249,8 @@ typedef struct TrjittFissionStats {
                                                           paths, its program addresses, and generating code */
     uint64_t n_rounds, n_refolds;                      /* rounds of recording; those in which more shared bytes became variable */
     uint64_t n_path0, n_alt, n_noop, n_fallback;       /* how transactions were decided in Phase 2 */
+    uint64_t n_settled, settle_ns;                     /* ... and in Phase 1: failures that nothing the batch changes has a part in, and
+                                                          the time for finding them */
     uint64_t n_bail[TRJITT_FISSION_BAIL_COUNT];        /* transactions without a recorded path, by reason */
     uint64_t n_digests, n_shapes;
     uint64_t n_families;                               /* sets of transactions of one structure, which share recorded paths */

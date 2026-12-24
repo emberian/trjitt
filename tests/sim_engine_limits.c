@@ -50,7 +50,7 @@ static void test_hostile_messages(void) {
     uint32_t cases = 0U;
 
     enum { OK_BASE, HEAP_ALL_ONES, HEAP_SMALL, HEAP_BIG, HEAP_ODD, HEAP_OK, LONG_DATA, TOO_LONG_DATA,
-           MANY_ACCTS, ACCT_INDEX, PROG_INDEX, NULL_DATA, MANY_IXS, N_CASES };
+           MANY_ACCTS, ACCT_INDEX, PROG_INDEX, NULL_DATA, MANY_IXS, NAMED_TWICE, N_CASES };
     for (int c = 0; c < N_CASES; c++) {
         memset(ix, 0, sizeof(ix));
         ix[0].prog = P;
@@ -89,6 +89,7 @@ static void test_hostile_messages(void) {
             case MANY_IXS:      /* 40 instructions: more than Gear 2 once copied onto its stack */
                 for (uint32_t k = 1U; k < 40U; k++) t.ixs[k] = t.ixs[0];
                 t.tx.instructions_len = 40U; want = TRJITT_SIM_OK; want_ix = 0U; break;
+            case NAMED_TWICE:   memcpy(t.keys[t.idx[0][0]], PAYER.b, 32U); want = TRJITT_SIM_ERR_ACCOUNT_LOADED_TWICE; want_ix = 0U; break;
             default: break;
         }
         for (uint32_t g = 0U; g < 3U; g++) {
@@ -123,6 +124,44 @@ static void test_hostile_messages(void) {
     printf("  [OK] %u quotes of transactions with out-of-range fields: same error from every gear\n", cases);
     trjitt_sim_engine_free(eng);
     trjitt_sim_snapshot_free(snap);
+}
+
+/* ---- bytes a transaction is not to see ---- */
+static void test_holes(uint64_t a_len) {
+    TrjittSimSnapshot *snap = base_snapshot(a_len);
+    static TIx ix[1];
+    static TTx t;
+    Script sc = { .len = 0U };
+    add_script(&sc, a_len);                 /* reads and writes A.data[0..8) */
+    memset(ix, 0, sizeof(ix));
+    ix[0].prog = P;
+    ix_acct(&ix[0], A, KF_W);
+    ix_script(&ix[0], &sc);
+    compile_tx(&t, PAYER, ix, 1U);
+    const uint32_t a = t.idx[0][0];
+    static const struct { uint32_t off, len; int saw; } CASE[] = {
+        { 8U, 8U, 1 }, { 8U, 1U, 1 }, { 15U, 1U, 1 }, { 4U, 8U, 1 },    /* any byte of the word */
+        { 16U, 1U, 0 }, { 0U, 8U, 0 }, { 24U, 16U, 0 },                 /* others */
+    };
+    TrjittSimWorker *w = trjitt_sim_worker_new(snap);
+    static TrjittSimResult r, q;
+    assert(trjitt_sim_transaction(w, &t.tx, NULL, &q) == 0 && q.err.kind == TRJITT_SIM_OK);
+    for (size_t c = 0U; c < sizeof(CASE) / sizeof(CASE[0]); c++) {
+        const TrjittSimHole h = { a, CASE[c].off, CASE[c].len };
+        int saw = -1;
+        assert(trjitt_sim_transaction_blind(w, &t.tx, NULL, &h, 1U, &r, &saw) == 0);
+        if (saw != CASE[c].saw || (!saw && (r.err.kind != TRJITT_SIM_OK || r.units_consumed != q.units_consumed))) {
+            fprintf(stderr, "hole of %u bytes at %u: saw %d, error %u, %llu units\n", CASE[c].len, CASE[c].off, saw, r.err.kind, (unsigned long long)r.units_consumed);
+            abort();
+        }
+        trjitt_sim_result_clear(&r);
+    }
+    /* and none is left behind */
+    assert(trjitt_sim_transaction(w, &t.tx, NULL, &r) == 0 && r.err.kind == TRJITT_SIM_OK && r.units_consumed == q.units_consumed);
+    trjitt_sim_result_clear(&r); trjitt_sim_result_clear(&q);
+    trjitt_sim_worker_free(w);
+    trjitt_sim_snapshot_free(snap);
+    printf("  [OK] a transaction misses the bytes it reads and no others (account of %llu bytes)\n", (unsigned long long)a_len);
 }
 
 /* ---- 2. patches that do not fit: an error for that quote, the right value for the others ---- */
@@ -511,6 +550,7 @@ int main(int argc, char **argv) {
     const char *only = (argc > 2) ? argv[2] : "";   /* messages, windows or pool */
     if (!*only || strcmp(only, "messages") == 0) {
         test_hostile_messages();
+        test_holes(64U); test_holes(40000U);
         test_patches();
         test_overlay_overflow();
     }

@@ -149,7 +149,7 @@ export TRJITT=/path/to/trjitt-runtime/lib/libleansvm_jit.so                # the
 | Setting | Meaning |
 | :--- | :--- |
 | `EMBERDANCER_TOKEN_FASTPATH=proved` | Runs SPL Token transfers by the account's owner without the virtual machine, by a kernel whose effect and compute units are proved in Lean against the program's bytecode. The validator's `token_cpi_fastpath = true`. Off by default. |
-| `EMBERDANCER_TOKEN_FASTPATH=1` | Also runs the usual other instructions of the two token programs, in C written by hand and compared with the programs by testing. The validator's `token_cpi_fastpath_unproved = true`. Name the value beside a number: **all our series below used `1`**, and emberdancer before `3289ff3` (23 December 2026, 20:24) charged wrong units in 13 of 25 cases built to break it, most of them instructions whose public keys agree in one 8-byte word. None occurs in the raced blocks: every receipt was compared, units included. |
+| `EMBERDANCER_TOKEN_FASTPATH=1` | Also runs the usual other instructions of the two token programs, in C written by hand and compared with the programs by testing. The validator's `token_cpi_fastpath_unproved = true`. Name the value beside a number: **all our series below but the last used `1`**, and emberdancer before `3289ff3` (23 December 2026, 20:24) charged wrong units in 13 of 25 cases built to break it, most of them instructions whose public keys agree in one 8-byte word. None occurs in the raced blocks: every receipt was compared, units included. |
 | `EMBERDANCER_CONVEYOR=1` | The default. With one worker it is not asked, so it makes no difference here. |
 | `EMBERDANCER_TOKEN_MEMO_BY_KIND` | Gone. It repaired a table in which the two token programs could evict each other. Since commit `32deaa0` they cannot. |
 | `EMBERDANCER_POOL_FISSION=1` | Dynamic trace synthesis: records how a kind of transaction on a long chain runs, has the trace proved, and runs later ones on it. Each new trace is also checked against the runtime. Measure with `0` and `1` and publish both. `run.sh` replays the window once before the clock starts (`warm=window`), so traces may be known already; say so beside the number. |
@@ -214,7 +214,7 @@ All 170 timed runs of the three series were right: 192 bank hashes in each. In a
 - **Fang is the fastest.** It runs the transactions 1.10 times as fast as emberdancer [1.10, 1.14]. In the first race that was 1.29 [1.21, 1.42], on another processor. Without signature checks it is 1.19, inside programs 1.41. emberdancer is ahead in 6 of the 128 blocks.
 - **Fang's compiler alone is faster than `trjitt`** by 11% with the host changes that each brings and by 11% with none.
 - **`trjitt quick` and `full` are level** here, and the host patch is worth 5%.
-- **Synthesized traces do nothing on these blocks.** 6 to 11 of the 28,868 transactions ran on one. 10 to 16 traces were recorded per run and 1 to 3 of them proved. Nearly all of their gain elsewhere comes from one market maker, and no transaction of these blocks names its program. In the row with only proved traces, 0 to 5 transactions did. Since commit `f5e8d1e` the library stores no others, so that row is what it did from then on, and the setting that chose it (`TRJITT_FISSION_STRICT_LEAN_CERT`) is gone. These rows are from before `a3b3b99`, since when a trace holds for other users too; the race has not been run again. In [`block-race-runs.csv`](block-race-runs.csv) the rows are called `kept-paths`, the earlier name.
+- **Synthesized traces do nothing on these blocks.** 6 to 11 of the 28,868 transactions ran on one. 10 to 16 traces were recorded per run and 1 to 3 of them proved. Nearly all of their gain elsewhere comes from one market maker, and no transaction of these blocks names its program. In the row with only proved traces, 0 to 5 transactions did. Since commit `f5e8d1e` the library stores no others, so that row is what it did from then on, and the setting that chose it (`TRJITT_FISSION_STRICT_LEAN_CERT`) is gone. These rows are from before `a3b3b99`, since when a trace holds for other users too. In a run of the same 192 blocks after that, whole-transaction traces carried 423 of 47,120 transactions, so the reason is these blocks and not the users. In [`block-race-runs.csv`](block-race-runs.csv) the rows are called `kept-paths`, the earlier name.
 
 **With Fang's proof.** Since 22 December Fang has a [checker](https://github.com/BastianMIllan/rattlesnake/tree/main/fang), proved in [Rattle](https://github.com/anthropics/rattle), that reads the machine code of each program before it may run. It belongs to a newer engine than the raced one. 10 rounds, a series of its own:
 
@@ -252,6 +252,21 @@ On the first replay Fang is 1.17 times as fast as emberdancer [1.12, 1.17].
 - Two first replays took 2.5 and 2.7 s, most of it outside programs. They are in the table. The machine was short of memory; we did not look further.
 - Agave was not in this series. In Agave the later compiler has not been raced with an order of its own.
 - Learning is work before the clock, as Fang's two learned files are.
+
+**With only the token code that is proved.** On 24 December 2026: `trjitt` `a79c341`, emberdancer `483c194`, no synthesized traces, the order learned on the same 64 blocks. Half of the runs have `EMBERDANCER_TOKEN_FASTPATH=proved`, what a validator gets with `token_cpi_fastpath = true`, and half have `1`, as in every series before. 10 rounds:
+
+| Contestant | Transactions | Min | Quartiles | vs. Fang | Without signatures | Inside programs | Instructions | Cycles |
+| :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| Fang, as raced | 1,707 ms | 1,660 | 1,678–1,728 | 1.00× | 1,440 ms | 1,026 ms | 10.7 G | 6.65 G |
+| emberdancer, window replayed once before | 1,751 ms | 1,587 | 1,631–1,796 | 0.99× [0.95, 1.04] | 1,578 ms | 1,281 ms | 10.2 G | 6.44 G |
+| the same, only proved token code | 1,796 ms | 1,665 | 1,683–1,866 | 0.96× [0.91, 1.00] | 1,623 ms | 1,341 ms | 10.8 G | 6.61 G |
+| emberdancer, first replay of the window | 2,162 ms | 1,678 | 1,709–2,456 | 0.81× [0.68, 0.98] | 1,990 ms | 1,361 ms | 10.8 G | 6.68 G |
+| the same, only proved token code | 1,786 ms | 1,742 | 1,782–1,957 | 0.94× [0.84, 0.96] | 1,619 ms | 1,312 ms | 11.3 G | 6.92 G |
+
+- **With the warm-up the two are still level**, and emberdancer is not ahead: it won 4 of 10 rounds with all token code and 3 with the proved code. On the first replay Fang won 9 and 10. Inside programs Fang won every round, 1.24 times as fast.
+- **The proved token code alone costs** 5.2% more instructions and 3.2% more cycles than with the rest in C, in every round. In time that is 3%, and 2 of 10 rounds went the other way.
+- **This was a noisy series**, taken while the processor's other cores were busy (load 60). emberdancer's times spread far more than its cycles do. Seven of the 20 first replays took 2.1 to 2.6 s and one 3.6 s, with about the same user cycles as the others: the time went into the kernel or into waiting, and we have not found out for what. So the 2,162 ms are no measure of the C token code.
+- In cycles emberdancer needs 4% fewer than Fang with all token code and 1% fewer with the proved code. The changes to the compiler since the series before save 4% of the instructions and 1% of the cycles, and no time that these rounds can show.
 
 What to keep in mind:
 

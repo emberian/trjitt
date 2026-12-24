@@ -94,7 +94,7 @@ All 2,960 calls of slot `482,653,434`, 106 programs, warm, one Zen 5 core, `trji
 
 ### In the block race
 
-Bastian Milan's [block race](https://github.com/BastianMIllan/rattlesnake/tree/main/research/block-race) replays 128 consecutive mainnet blocks on one core and checks every bank hash. His own engine, Fang, won it. We repeated it on a Zen 5 core on 23 December 2026, in two series with different versions. The machine was slower in the second (Fang, the same binary, took `1,626 ms` in the first and `1,706 ms` in the second), so compare milliseconds within a series only.
+Bastian Milan's [block race](https://github.com/BastianMIllan/rattlesnake/tree/main/research/block-race) replays 128 consecutive mainnet blocks on one core and checks every bank hash. His own engine, Fang, won it. We repeated it on a Zen 5 core on 23 and 24 December 2026, in series with different versions. The machine is not equally fast in all of them (Fang, the same binary, took `1,626 ms` in the first and `1,707 ms` in the last), so compare milliseconds within a series only.
 
 | | Transactions | Inside programs |
 | :--- | ---: | ---: |
@@ -104,14 +104,15 @@ Bastian Milan's [block race](https://github.com/BastianMIllan/rattlesnake/tree/m
 | Agave with `trjitt quick` and our host patch | `4,547 ms` | `2,502 ms` |
 | Agave with Fang's compiler, as raced | `4,043 ms` | `2,046 ms` |
 | Fang, the whole engine, as raced | `1,626 ms` | `978 ms` |
-| *Second series: whole engines, `trjitt` `9978fbf` with the learned block order, emberdancer `96eff5e`* | | |
-| Fang, as raced | `1,706 ms` | `1,030 ms` |
-| emberdancer, window replayed once before the clock | `1,651 ms` | `1,223 ms` |
-| emberdancer, first replay of the window | `1,760 ms` | `1,290 ms` |
+| *Last series: whole engines with the learned block order, `trjitt` `a79c341`, emberdancer `483c194`* | | |
+| Fang, as raced | `1,707 ms` | `1,026 ms` |
+| emberdancer, window replayed once before the clock | `1,751 ms` | `1,281 ms` |
+| the same, with only the token code proved in Lean | `1,796 ms` | `1,341 ms` |
+| the same, first replay of the window | `1,786 ms` | `1,312 ms` |
 
-The race lets emberdancer replay the window once before the clock starts. Agave and Fang do not get that. With this warm-up emberdancer and Fang were level: emberdancer was 2% faster. Without it Fang was `1.04×` as fast and won every round. Inside programs Fang was ahead either way, `1.19×` as fast as emberdancer with its warm-up. As a compiler inside Agave, Fang's was 11% faster than `trjitt`'s at `d3955df`; `trjitt` with its later changes has not been raced there.
+The race lets emberdancer replay the window once before the clock starts. Agave and Fang do not get that. With this warm-up the two are about level: Fang was ahead in 6 of 10 rounds, and in a series the day before emberdancer was ahead in 8. On a first replay Fang is faster, `1.06×` here, in every round. Inside programs Fang is `1.24×` as fast. As a compiler inside Agave, Fang's was 11% faster than `trjitt`'s at `d3955df`; `trjitt` with its later changes has not been raced there.
 
-Compiling is before the clock for everybody, and it is where `trjitt` pays: for the programs of this window, on three cores, it took 17 s with `quick` and 30 s with `full`, Fang 3.5 s and Agave 1.2 s. The window is 51 s of chain time. The block order is learned before the clock too, from the 64 blocks before the window, as Fang's two learned files are. And emberdancer ran the usual token instructions in C written by hand (`EMBERDANCER_TOKEN_FASTPATH=1`), not only the transfers proved in Lean that its validator runs with `token_cpi_fastpath = true`. [All rows, intervals and limits](docs/running-block-race.md#results-on-the-blocks-of-the-race), and [the first race](EXTERNAL_COLLABORATORS.md#5-contributors-external-benchmarks--acknowledgments).
+Compiling is before the clock for everybody, and it is where `trjitt` pays: for the programs of this window, on three cores, it took 17 s with `quick` and 30 s with `full`, Fang 3.5 s and Agave 1.2 s. The window is 51 s of chain time. The block order is learned before the clock too, from the 64 blocks before the window, as Fang's two learned files are. Where the table does not say otherwise, emberdancer ran the usual token instructions in C written by hand (`EMBERDANCER_TOKEN_FASTPATH=1`), not only the transfers proved in Lean that its validator runs with `token_cpi_fastpath = true`. [All rows, intervals and limits](docs/running-block-race.md#results-on-the-blocks-of-the-race), and [the first race](EXTERNAL_COLLABORATORS.md#5-contributors-external-benchmarks--acknowledgments).
 
 ### Five DeFi venues, simulation and GPU quotes
 

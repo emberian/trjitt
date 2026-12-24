@@ -67,6 +67,19 @@ static const uint8_t SIM_SYSVAR_EPOCH_SCHED_ID[32] = {
     0x54,0xf7,0x94,0x2e,0x60,0x59,0x1e,0x3f,0x50,0x87,0x19,0xa8,0x05,0x00,0x00,0x00
 };
 
+/* `sol_get_sysvar` reads these three from Agave's cache, and no snapshot has them. */
+static const uint8_t SIM_SYSVARS_WITHOUT_SOURCE[3][32] = {
+    { /* SysvarEpochRewards1111111111111111111111111 */
+    0x06,0xa7,0xd5,0x17,0x18,0xdc,0x3f,0xee,0x02,0xa5,0x58,0xbf,0x83,0xce,0x66,0xe1,
+    0x44,0x42,0x2a,0x1c,0x34,0x95,0x0b,0x27,0xc1,0x86,0x9b,0x5a,0x9c,0x00,0x00,0x00 },
+    { /* SysvarS1otHashes111111111111111111111111111 */
+    0x06,0xa7,0xd5,0x17,0x19,0x2f,0x0a,0xaf,0xc6,0xf2,0x65,0xe3,0xfb,0x77,0xcc,0x7a,
+    0xda,0x82,0xc5,0x29,0xd0,0xbe,0x3b,0x13,0x6e,0x2d,0x00,0x55,0x20,0x00,0x00,0x00 },
+    { /* SysvarStakeHistory1111111111111111111111111 */
+    0x06,0xa7,0xd5,0x17,0x19,0x35,0x84,0xd0,0xfe,0xed,0x9b,0xb3,0x43,0x1d,0x13,0x20,
+    0x6b,0xe5,0x44,0x28,0x1b,0x57,0xb8,0x56,0x6c,0xc5,0x37,0x5f,0xf4,0x00,0x00,0x00 },
+};
+
 /* Canonical Murmur3-32 Solana syscall hashes */
 #define SIM_SYS_ABORT                 0xb6fc1a11U
 #define SIM_SYS_PANIC                 0x686093bbU
@@ -3110,6 +3123,23 @@ static int sim_exec_frame(TrjittSimWorker *w,
                           const uint8_t *ix_data,
                           uint32_t ix_len);
 
+/* The transaction asks for something that a validator does and this engine does not: a syscall, a
+ * builtin program, more bytes than a buffer holds. What it would do on chain is not known here, so
+ * the simulation ends in `TRJITT_SIM_ERR_ENGINE`, which is no transaction outcome, and never in an
+ * instruction error. Returns -1. */
+static int sim_beyond_engine(TrjittSimWorker *w) {
+    w->engine_fail    = 1U;
+    w->pending_ix_err = TRJITT_SIM_ERR_ENGINE;
+    return -1;
+}
+
+/* The same inside a syscall. The run stops. */
+static int sim_syscall_beyond(TrjittSimWorker *w, TrjittNativeCtx *c) {
+    c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+    (void)sim_beyond_engine(w);
+    return 1;
+}
+
 /* What `sim_verify_frame_changes` and the commits below enforce on account lengths (Agave 4.3,
  * `solana-transaction-context` and `serialization.rs`):
  *   - no account is ever longer than 10 MiB (`InvalidRealloc`);
@@ -3495,6 +3525,8 @@ static int sim_exec_system_program(TrjittSimWorker *w, SimCallFrame *f,
         w->commit_rc = sim_commit_frame_changes(w, f);
         return 0;
     }
+    /* The rest of the nonce instructions, and 13, which SIMD-0312 adds. */
+    if ((op >= 5U && op <= 7U) || op == 12U || op == 13U) return sim_beyond_engine(w);
     if (!is_assign && !is_allocate && op != 2U) {
         w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA;
         return -1;
@@ -3868,6 +3900,8 @@ static int sim_handle_cpi(TrjittSimWorker *w, SimCallFrame *f, TrjittNativeCtx *
         }
     }
 
+    /* Agave takes up to 10 KiB of data here. */
+    if (metas_n <= TRJITT_SIM_MAX_IX_ACCOUNTS && data_len > 1024ULL && data_len <= 10240ULL) return sim_syscall_beyond(w, c);
     if (metas_n > TRJITT_SIM_MAX_IX_ACCOUNTS || data_len > 1024ULL) {
         c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
         w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA;
@@ -4135,14 +4169,6 @@ static inline void sim_count_small_mem(SimCallFrame *f, uint64_t n) {
 }
 
 /* Syscall and store-fault handler behind `TrjittNativeCtx.syscall_trampoline`. */
-/* Ristretto (curve 1) is not implemented: the simulation ends without an outcome rather than with
- * a made-up one. */
-static int64_t sim_curve_unsupported(TrjittSimWorker *w, TrjittNativeCtx *c) {
-    w->engine_fail    = 1U;
-    c->exit_code      = TRJITT_HOST_EXIT_SYSCALL_ABORT;
-    w->pending_ix_err = TRJITT_SIM_ERR_ENGINE;
-    return 1;
-}
 
 static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
     TrjittSimWorker *w = (TrjittSimWorker *)trjitt_host_ctx_data(c);
@@ -4167,7 +4193,6 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
         case SIM_SYS_MEMCPY:
         case SIM_SYS_MEMMOVE: {
             uint64_t dst = c->regs[1], src = c->regs[2], n = c->regs[3];
-            if (n > 262144ULL) { c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL; return 1; }
             uint64_t cost = (n / 250ULL > 10ULL) ? (n / 250ULL) : 10ULL;
             if (c->cu < (int64_t)cost) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
             c->cu -= (int64_t)cost;
@@ -4182,8 +4207,10 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                 memmove(dp, sp, (size_t)n);
             } else if (n > 0ULL) {
                 uint8_t stack_tmp[2048];
+                /* What is readable is there, so `n` is no longer than the guest's memory. */
+                if (!sim_vm_check_readable(w, f, src, (size_t)n)) { c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL; return 1; }
                 uint8_t *tmp = (n <= sizeof(stack_tmp)) ? stack_tmp : (uint8_t *)malloc((size_t)n);
-                if (!tmp) { c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT; return 1; }
+                if (!tmp) return sim_syscall_beyond(w, c);
                 int ok = sim_vm_read(w, f, src, tmp, (size_t)n) &&
                          sim_vm_write(w, f, tmp, dst, (size_t)n, &regions_mutated);
                 if (tmp != stack_tmp) free(tmp);
@@ -4196,7 +4223,6 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
 
         case SIM_SYS_MEMSET: {
             uint64_t dst = c->regs[1], val = c->regs[2], n = c->regs[3];
-            if (n > 262144ULL) { c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL; return 1; }
             uint64_t cost = (n / 250ULL > 10ULL) ? (n / 250ULL) : 10ULL;
             if (c->cu < (int64_t)cost) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
             c->cu -= (int64_t)cost;
@@ -4224,7 +4250,6 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
 
         case SIM_SYS_MEMCMP: {
             uint64_t s1 = c->regs[1], s2 = c->regs[2], n = c->regs[3], res_va = c->regs[4];
-            if (n > 262144ULL) { c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL; return 1; }
             uint64_t cost = (n / 250ULL > 10ULL) ? (n / 250ULL) : 10ULL;
             if (c->cu < (int64_t)cost) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
             c->cu -= (int64_t)cost;
@@ -4292,9 +4317,9 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
         case SIM_SYS_LOG: {
             uint64_t msg_va = c->regs[1], len = c->regs[2];
             uint64_t cost = (len > 100ULL) ? len : 100ULL;
-            if (c->cu < (int64_t)cost) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
+            if (c->cu < 0 || (uint64_t)c->cu < cost) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
             c->cu -= (int64_t)cost;
-            if (len > 262144ULL || !sim_vm_check_readable(w, f, msg_va, (size_t)len)) {
+            if (!sim_vm_check_readable(w, f, msg_va, (size_t)len)) {
                 c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                 return 1;
             }
@@ -4369,7 +4394,7 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                 uint8_t sl[16];
                 (void)sim_vm_read(w, f, arr_va + i * 16ULL, sl, 16U);
                 uint64_t ptr = sim_rd64_le(sl), sz = sim_rd64_le(sl + 8U);
-                if (sz > 262144ULL || !sim_vm_check_readable(w, f, ptr, (size_t)sz)) {
+                if (!sim_vm_check_readable(w, f, ptr, (size_t)sz)) {
                     c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                     return 1;
                 }
@@ -4420,7 +4445,6 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
 
         case SIM_SYS_GET_SYSVAR: {
             uint64_t id_va = c->regs[1], dst_va = c->regs[2], off = c->regs[3], len = c->regs[4];
-            if (len > 262144ULL) { c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL; return 1; }
             uint64_t extra = (len / 250ULL > 10ULL) ? (len / 250ULL) : 10ULL;
             if (c->cu < (int64_t)(100ULL + extra)) {
                 c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1;
@@ -4444,6 +4468,9 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
             } else if (memcmp(sys_pk, SIM_SYSVAR_EPOCH_SCHED_ID, 32U) == 0) {
                 raw = w->snap->sysvar_epoch_raw; raw_len = 33ULL;
             } else {
+                for (uint32_t k = 0U; k < 3U; k++) {
+                    if (memcmp(sys_pk, SIM_SYSVARS_WITHOUT_SOURCE[k], 32U) == 0) return sim_syscall_beyond(w, c);
+                }
                 c->regs[0] = 2ULL; /* Sysvar not found */
                 trjitt_host_regions_unchanged(c);
                 return 0;
@@ -4534,7 +4561,7 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                 uint8_t sl[16];
                 (void)sim_vm_read(w, f, arr_va + i * 16ULL, sl, 16U);
                 uint64_t ptr = sim_rd64_le(sl), sz = sim_rd64_le(sl + 8U);
-                if (sz > 262144ULL || !sim_vm_check_readable(w, f, ptr, (size_t)sz)) {
+                if (!sim_vm_check_readable(w, f, ptr, (size_t)sz)) {
                     free(b3_cat);
                     c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                     return 1;
@@ -4682,7 +4709,7 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
 
         case SIM_SYS_CURVE_VALIDATE: {
             uint8_t point[32];
-            if (c->regs[1] != 0ULL) return sim_curve_unsupported(w, c);
+            if (c->regs[1] != 0ULL) return sim_syscall_beyond(w, c);
             if (c->cu < 159) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
             c->cu -= 159;
             if (!sim_vm_read(w, f, c->regs[2], point, 32U)) {
@@ -4702,7 +4729,7 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                 w->pending_ix_err = TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE;
                 return 1;
             }
-            if (curve != 0ULL) return sim_curve_unsupported(w, c);
+            if (curve != 0ULL) return sim_syscall_beyond(w, c);
             const int64_t cost = 2273 + 758 * (int64_t)(n > 0ULL ? n - 1ULL : 0ULL);
             if (c->cu < cost) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1; }
             c->cu -= cost;
@@ -4742,10 +4769,12 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
 
         case SIM_SYS_ABORT:
         case SIM_SYS_PANIC:
-        default:
             c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
             w->pending_ix_err = TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE;
             return 1;
+
+        default:
+            return sim_syscall_beyond(w, c);
     }
 }
 
@@ -4829,8 +4858,8 @@ static int sim_prepare_frame(TrjittSimWorker *w,
                              const uint8_t *ix_data,
                              uint32_t ix_len,
                              SimCallFrame **out_frame) {
-    if (depth < 1U || depth > TRJITT_SIM_MAX_CPI_DEPTH || n_accts > TRJITT_SIM_MAX_IX_ACCOUNTS ||
-        ix_len > SIM_MAX_IX_DATA) {
+    if (ix_len > SIM_MAX_IX_DATA) return sim_beyond_engine(w);
+    if (depth < 1U || depth > TRJITT_SIM_MAX_CPI_DEPTH || n_accts > TRJITT_SIM_MAX_IX_ACCOUNTS) {
         w->pending_ix_err = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA;
         return -1;
     }
@@ -5692,12 +5721,10 @@ static int sim_exec_frame(TrjittSimWorker *w,
         return rc;
     }
 
+    /* A builtin or precompile that the engine lacks, or a program that the snapshot was not given */
+    if (!f->prog) return sim_beyond_engine(w);
+
     /* sBPF Program via `trjitt` native machine code */
-    if (!f->prog) {
-        w->pending_ix_err = TRJITT_SIM_IX_ERR_UNSUPPORTED_PROGRAM;
-        if (w->collect_logs) sim_log_program_failure(w, pid_b58, NULL);
-        return -1;
-    }
 
     int64_t entry_cu = w->tx_cu_remaining;
     const SimUndoMark   entry_mark = sim_undo_mark(w);
@@ -5787,9 +5814,9 @@ static int sim_parse_accounts(const TrjittSimSnapshot *snap, const TrjittSimTx *
             const uint32_t count   = writable ? lu->writable_count   : lu->readonly_count;
             if (count > 0U && !indexes) SIM_REJECT(TRJITT_SIM_ERR_INVALID_PARAMS, 0U);
             for (uint32_t k = 0U; k < count; k++) {
-                if (indexes[k] >= alt->addr_count || n >= TRJITT_SIM_MAX_TX_ACCOUNTS) {
-                    SIM_REJECT(TRJITT_SIM_ERR_ADDRESS_LOOKUP_INVALID_INDEX, 0U);
-                }
+                if (indexes[k] >= alt->addr_count) SIM_REJECT(TRJITT_SIM_ERR_ADDRESS_LOOKUP_INVALID_INDEX, 0U);
+                /* As with too many static accounts. No validator locks more than 128 either. */
+                if (n >= TRJITT_SIM_MAX_TX_ACCOUNTS) SIM_REJECT(TRJITT_SIM_ERR_INVALID_PARAMS, 0U);
                 memcpy(pt->keys[n], alt->addresses[indexes[k]], 32U);
                 pt->sig[n] = 0U;
                 pt->wr[n]  = (uint8_t)writable;
@@ -5897,7 +5924,7 @@ static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, co
             SIM_REJECT(TRJITT_SIM_ERR_INVALID_PARAMS, ix);
         }
         if (ci->accounts_len > TRJITT_SIM_MAX_IX_ACCOUNTS) SIM_REJECT(TRJITT_SIM_IX_ERR_INVALID_ARGUMENT, ix);
-        if (ci->data_len > SIM_MAX_IX_DATA) SIM_REJECT(TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA, ix);
+        if (ci->data_len > SIM_MAX_IX_DATA) SIM_REJECT(TRJITT_SIM_ERR_ENGINE, ix);   /* more than a frame has room for */
         for (uint32_t k = 0U; k < ci->accounts_len; k++) {
             if (ci->accounts[k] >= n) SIM_REJECT(TRJITT_SIM_IX_ERR_NOT_ENOUGH_ACCOUNT_KEYS, ix);
         }

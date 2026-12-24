@@ -362,13 +362,24 @@ Before, the rotation was slower than LiteSVM (2,588 /s against 3,076 /s).
   search. 33 scattered updates cost 4 us for 682 compute units.
 - **An account over 128 KiB rules out inline memory calls** for the whole frame, since native
   code serves them only when there is no region table.
-- **Bounds.** 128 accounts per transaction, 255 per instruction, instruction data up to 1,536
-  bytes (1,024 for a CPI), `sol_memcpy`-family lengths up to 256 KiB, 4,096 dirty lines (256 KiB of distinct
+- **Bounds.** 128 accounts per transaction and 255 per instruction, as on chain; instruction data up to 1,536
+  bytes (1,024 for a CPI, where Agave takes 10 KiB), 4,096 dirty lines (256 KiB of distinct
   writes) and 768 touched accounts per epoch, 512 mapped regions per call frame. An overlay bound
-  yields `TRJITT_SIM_ERR_OVERLAY_CAPACITY` (the simulation is rolled back; route it elsewhere);
-  the other bounds fail the transaction with an instruction error a validator would not give.
-- **Semantics that differ from Agave:** a caller must be lamport-balanced at every CPI, not
-  only at the end of its instruction; a write to a read-only staged account is reported when the
+  yields `TRJITT_SIM_ERR_OVERLAY_CAPACITY` (the simulation is rolled back; route it elsewhere), and longer instruction
+  data `TRJITT_SIM_ERR_ENGINE`. Neither is a transaction outcome.
+- **What it lacks ends in `TRJITT_SIM_ERR_ENGINE`** and never in an instruction error, so a request that fails there may well
+  succeed on chain: ask a simulator that has it. These are
+  - system calls: `sol_secp256k1_recover`, `sol_poseidon`, `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`,
+    `sol_big_mod_exp`, `sol_curve_group_op`, `sol_curve_decompress`, `sol_curve_pairing_map`,
+    `sol_remaining_compute_units`, `sol_get_epoch_rewards_sysvar`,
+    `sol_get_epoch_stake`, `sol_get_fees_sysvar`, `sol_get_processed_sibling_instruction`, the Ristretto forms of
+    `sol_curve_validate_point` and `sol_curve_multiscalar_mul`, any that Solana adds, and `sol_get_sysvar` for the
+    epoch rewards, slot hashes and stake history;
+  - builtin programs and precompiles other than System and ComputeBudget, and every program that the snapshot was not given;
+  - System instructions 5, 6, 7 and 12 (withdraw from, initialize, authorize and upgrade a nonce account) and 13.
+
+  `tests/sim_engine_limits.c` asks for one of each kind on every gear.
+- **Semantics that differ from Agave:** a write to a read-only staged account is reported when the
   frame is checked (next CPI or return), not at the store; v0 stack frames are contiguous (no
   guard gaps), so stack addresses differ from Agave's; dynamic-frame programs (sBPF v1, v2) have
   their whole 256 KiB stack cleared per call.
@@ -378,14 +389,8 @@ Before, the rotation was slower than LiteSVM (2,588 /s against 3,076 /s).
   closing one larger than 256 KiB exceeds the overlay.
 - **`trjitt_sim_snapshot_add_program` hashes the ELF** even when the store has the program. Hold
   the program (`trjitt_sim_program_store_get`) and add it by reference to avoid that.
-- **Ristretto curve syscalls are not implemented.** A program that uses one ends the simulation with
-  `TRJITT_SIM_ERR_ENGINE`, which is not a transaction outcome. The Edwards forms of
-  `sol_curve_validate_point` and `sol_curve_multiscalar_mul` are there. Any other syscall the engine
-  lacks still fails the program, as an unknown syscall would.
 - **`sol_get_last_restart_slot` reads the sysvar's account** and returns 0 when the snapshot does
   not hold it.
-- **System instructions 5, 6, 7 and 12** (withdraw from, initialize, authorize and upgrade a nonce
-  account) are rejected.
 - **A GPU batch is one transaction.** Different transactions in one batch are not mixed on the GPU.
   Under Gear 3 the CPU pool waits while the GPU runs; the hybrid gear uses both.
 - `lean_svm_jit_run_elf` (the drop-in entry point of `include/lean_svm_jit.h`, not used by this

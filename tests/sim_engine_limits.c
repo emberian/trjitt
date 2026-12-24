@@ -78,7 +78,8 @@ static void test_hostile_messages(void) {
             /* 1,100 bytes used to overrun a 1,024-byte lane buffer; it is a legal length. */
             case LONG_DATA:     t.ixs[0].data = long_data; t.ixs[0].data_len = 1100U;
                                 want = TRJITT_SIM_OK; want_ix = 0U; break;
-            case TOO_LONG_DATA: t.ixs[0].data = long_data; t.ixs[0].data_len = 4096U; want_ix = 0U; break;
+            case TOO_LONG_DATA: t.ixs[0].data = long_data; t.ixs[0].data_len = 4096U;
+                                want = TRJITT_SIM_ERR_ENGINE; want_ix = 0U; break;
             case MANY_ACCTS:    t.ixs[0].accounts = many; t.ixs[0].accounts_len = TRJITT_SIM_MAX_IX_ACCOUNTS + 1U;
                                 want = TRJITT_SIM_IX_ERR_INVALID_ARGUMENT; want_ix = 0U; break;
             case ACCT_INDEX:    many[0] = 0xF0U; t.ixs[0].accounts = many; t.ixs[0].accounts_len = 1U;
@@ -122,6 +123,121 @@ static void test_hostile_messages(void) {
         trjitt_sim_worker_free(w);
     }
     printf("  [OK] %u quotes of transactions with out-of-range fields: same error from every gear\n", cases);
+    trjitt_sim_engine_free(eng);
+    trjitt_sim_snapshot_free(snap);
+}
+
+/* ---- what a validator has and the engine does not ----
+ * A transaction that asks for it must end in TRJITT_SIM_ERR_ENGINE, on every gear: an instruction
+ * error would say that it fails on chain, and here nobody knows. The controls ask for what both
+ * have, or neither. */
+#define CODE_SYSCALL(hash) { I(0x85, 0, 0, 0, hash), I(0xb7, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0) }
+/* sol_get_sysvar(instruction data, r10 - 8, 0, 8), and what it returned */
+static const uint8_t CODE_SYSVAR[] = {
+    I(0xbf, 1, 2, 0, 0), I(0xbf, 2, 10, 0, 0), I(0x07, 2, 0, 0, -8), I(0xb7, 3, 0, 0, 0), I(0xb7, 4, 0, 0, 8),
+    I(0x85, 0, 0, 0, 0x13c1b505), I(0x95, 0, 0, 0, 0) };
+/* sol_memcmp_ of the first account's data with itself, as many bytes as the instruction data says, and the answer */
+static const uint8_t CODE_MEMCMP[] = {
+    I(0x79, 3, 2, 0, 0), I(0x07, 1, 0, 0, 96), I(0xbf, 2, 1, 0, 0), I(0xbf, 4, 10, 0, 0), I(0x07, 4, 0, 0, -8),
+    I(0x85, 0, 0, 0, 0x5fdcde31), I(0x61, 0, 10, -8, 0), I(0x95, 0, 0, 0, 0) };
+
+static void test_beyond_engine(void) {
+    static const uint8_t recover[] = CODE_SYSCALL(0x17e40350), abort_[] = CODE_SYSCALL(0xb6fc1a11);
+    static const struct { const uint8_t *code; size_t len; } CODE[4] = {
+        { recover, sizeof(recover) }, { abort_, sizeof(abort_) }, { CODE_SYSVAR, sizeof(CODE_SYSVAR) }, { CODE_MEMCMP, sizeof(CODE_MEMCMP) } };
+    static const uint8_t SLOT_HASHES[32] = {
+        0x06, 0xa7, 0xd5, 0x17, 0x19, 0x2f, 0x0a, 0xaf, 0xc6, 0xf2, 0x65, 0xe3, 0xfb, 0x77, 0xcc, 0x7a,
+        0xda, 0x82, 0xc5, 0x29, 0xd0, 0xbe, 0x3b, 0x13, 0x6e, 0x2d, 0x00, 0x55, 0x20, 0x00, 0x00, 0x00 };
+    const uint64_t len = 300000U;           /* more than 256 KiB */
+    TrjittSimSnapshot *snap = trjitt_sim_snapshot_new(1000U, 1150U);
+    Key prog[4];
+    for (uint32_t k = 0U; k < 4U; k++) {
+        size_t n = 0U;
+        uint8_t *elf = build_v3_elf(CODE[k].code, CODE[k].len, &n);
+        prog[k] = key_num(0x61U, k);
+        assert(trjitt_sim_snapshot_add_program(snap, prog[k].b, elf, n, LEAN_SVM_MODE_QUICK) == 0);
+        free(elf);
+    }
+    assert(trjitt_sim_snapshot_add_program(snap, P.b, g_elf, g_elf_len, LEAN_SVM_MODE_QUICK) == 0);
+    uint8_t *d = (uint8_t *)calloc(1, len);
+    add_acct(snap, PAYER, SYSTEM_ID, 1000U * SOL, NULL, 0U);
+    add_acct(snap, A, P, SOL, d, len);
+    free(d);
+    assert(trjitt_sim_snapshot_seal(snap) == 0);
+    TrjittSimEngine *eng = trjitt_sim_engine_new(snap, 2U);
+
+    enum { RECOVER, SYSVAR, NONCE_5, NONCE_6, NONCE_7, NONCE_12, SYSTEM_13, NO_PROGRAM, CPI_DATA, LONG_FILL,
+           ABORT, SYSVAR_UNKNOWN, SYSTEM_14, LONG_COMPARE, COMPARE_PAST_END, N_CASES };
+    for (int c = 0; c < N_CASES; c++) {
+        static TIx ix[1];
+        static TTx t;
+        uint32_t want = TRJITT_SIM_ERR_ENGINE;
+        memset(ix, 0, sizeof(ix));
+        ix_acct(&ix[0], A, KF_W);
+        ix[0].data_len = 32U;
+        switch (c) {
+            case RECOVER:          ix[0].prog = prog[0]; break;
+            case SYSVAR:           ix[0].prog = prog[2]; memcpy(ix[0].data, SLOT_HASHES, 32U); break;
+            case NONCE_5: case NONCE_6: case NONCE_7:
+                                   ix[0].prog = SYSTEM_ID; wr32(ix[0].data, 5U + (uint32_t)(c - NONCE_5)); break;
+            case NONCE_12:         ix[0].prog = SYSTEM_ID; wr32(ix[0].data, 12U); break;
+            case SYSTEM_13:        ix[0].prog = SYSTEM_ID; wr32(ix[0].data, 13U); break;
+            case NO_PROGRAM:       ix[0].prog = key_fill(0x77); break;
+            case CPI_DATA: {       /* 1,025 bytes of instruction data, for the program itself */
+                const uint64_t lens[2] = { len, 0U }, heap = 0x300000000ULL;
+                const uint64_t p_va = acct_va(lens, 1U);
+                Script s = { .len = 0U };
+                uint8_t call[48];
+                memset(call, 0, sizeof(call));
+                wr64(call, p_va + 8U); wr64(call + 8, heap); wr64(call + 24, heap + 1024U); wr64(call + 32, 1025U);
+                s_copy(&s, heap, call, sizeof(call));
+                s_op(&s, 3U, heap, heap); s_end(&s);
+                ix[0].prog = P; ix_acct(&ix[0], P, 0U); ix_script(&ix[0], &s);
+                break;
+            }
+            case LONG_FILL: {      /* legal, and more than the overlay holds */
+                const uint64_t lens[1] = { len };
+                Script s = { .len = 0U };
+                s_memset(&s, acct_va(lens, 0U) + A_DATA, 1U, len); s_end(&s);
+                ix[0].prog = P; ix_script(&ix[0], &s);
+                want = TRJITT_SIM_ERR_OVERLAY_CAPACITY;
+                break;
+            }
+            case ABORT:            ix[0].prog = prog[1]; want = TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE; break;
+            case SYSVAR_UNKNOWN:   ix[0].prog = prog[2]; memset(ix[0].data, 0x99, 32U); want = TRJITT_SIM_IX_ERR_CUSTOM; break;
+            case SYSTEM_14:        ix[0].prog = SYSTEM_ID; wr32(ix[0].data, 14U); want = TRJITT_SIM_IX_ERR_INVALID_INSTRUCTION_DATA; break;
+            case LONG_COMPARE:     ix[0].prog = prog[3]; wr64(ix[0].data, len); want = TRJITT_SIM_OK; break;
+            case COMPARE_PAST_END: ix[0].prog = prog[3]; wr64(ix[0].data, 2000000U);
+                                   want = TRJITT_SIM_IX_ERR_PROGRAM_FAILED_TO_COMPLETE; break;
+            default: break;
+        }
+        compile_tx(&t, PAYER, ix, 1U);
+        for (uint32_t g = 0U; g < 3U; g++) {
+            TrjittSimQuotePatch q[9];
+            TrjittSimQuoteOut   o[9];
+            memset(q, 0, sizeof(q));
+            for (uint32_t k = 0U; k < 9U; k++) q[k].probe_src_acct = q[k].probe_dst_acct = 0xFFU;
+            assert(trjitt_sim_quote_batch(eng, &t.tx, q, 9U, GEARS[g], o, NULL) == 0);
+            for (uint32_t k = 0U; k < 9U; k++) {
+                if (o[k].err.kind != want) fprintf(stderr, "beyond the engine, case %d gear %u quote %u: err %u, want %u\n", c, GEARS[g], k, o[k].err.kind, want);
+                assert(o[k].err.kind == want);
+            }
+        }
+        static TrjittSimResult r;
+        TrjittSimWorker *w = trjitt_sim_worker_new(snap);
+        assert(trjitt_sim_transaction(w, &t.tx, NULL, &r) == 0);
+        if (r.err.kind != want) fprintf(stderr, "beyond the engine, case %d: err %u, want %u\n", c, r.err.kind, want);
+        assert(r.err.kind == want);
+        trjitt_sim_result_clear(&r);
+        /* It leaves nothing behind: the next transaction of the worker has an outcome again. */
+        memset(ix, 0, sizeof(ix));
+        ix[0].prog = COMPUTE_BUDGET; ix[0].data[0] = 2U; wr32(ix[0].data + 1, 1000U); ix[0].data_len = 5U;
+        compile_tx(&t, PAYER, ix, 1U);
+        assert(trjitt_sim_transaction(w, &t.tx, NULL, &r) == 0 && r.err.kind == TRJITT_SIM_OK);
+        trjitt_sim_result_clear(&r);
+        trjitt_sim_worker_free(w);
+    }
+    printf("  [OK] what the engine lacks is the engine's error, on every gear; %d controls keep their outcome\n", N_CASES - ABORT);
     trjitt_sim_engine_free(eng);
     trjitt_sim_snapshot_free(snap);
 }
@@ -550,6 +666,7 @@ int main(int argc, char **argv) {
     const char *only = (argc > 2) ? argv[2] : "";   /* messages, windows or pool */
     if (!*only || strcmp(only, "messages") == 0) {
         test_hostile_messages();
+        test_beyond_engine();
         test_holes(64U); test_holes(40000U);
         test_patches();
         test_overlay_overflow();

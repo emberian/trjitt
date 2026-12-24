@@ -29,9 +29,11 @@
  *        - Gear 3: a Vulkan GPU, for bulk sweeps, when `trjitt_sim_engine_enable_gpu` finds one.
  *          Quotes it cannot decide exactly are finished by Gear 2.
  *
- * Bounds: 64 accounts per transaction, 48 per instruction, CPI
+ * Bounds: 128 accounts per transaction, 255 per instruction, CPI
  * depth 9, 1,536 bytes of instruction data (1,024 for a CPI), 4,096 dirty lines and 768 touched
- * accounts per epoch. Exceeding an overlay bound yields `TRJITT_SIM_ERR_OVERLAY_CAPACITY`.
+ * accounts per epoch. Exceeding an overlay bound yields `TRJITT_SIM_ERR_OVERLAY_CAPACITY`, and
+ * needing more instruction data, or anything else a validator has and this engine lacks,
+ * `TRJITT_SIM_ERR_ENGINE`. Neither says anything about the transaction.
  */
 #ifndef TRJITT_SIM_ENGINE_H
 #define TRJITT_SIM_ENGINE_H
@@ -110,8 +112,11 @@ typedef enum TrjittSimErrKind {
     TRJITT_SIM_ERR_OVERLAY_CAPACITY             = 35,
     TRJITT_SIM_IX_ERR_INVALID_REALLOC           = 36, /* an account grew by more than 10 KiB in one
                                                          instruction, or past 10 MiB */
-    /* Not a transaction outcome either: native code could not be run (the JIT had no memory for
-     * it). Nothing the request did caused it and nothing was kept; it can be sent again. */
+    /* Not a transaction outcome either, and nothing was kept. Either the transaction asked for what
+     * this engine does not have and a validator does: a syscall, a builtin program or precompile, a
+     * program that is not in the snapshot, more than 1,536 bytes of instruction data (1,024 in a
+     * CPI); ask a simulator that has it. Or native code could not be run (the JIT had no memory
+     * for it); then the request can be sent again. */
     TRJITT_SIM_ERR_ENGINE                       = 37,
     /* Errors only a program's own return value names (`ProgramError`) */
     TRJITT_SIM_IX_ERR_ACCOUNT_BORROW_FAILED     = 38,

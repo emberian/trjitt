@@ -353,13 +353,24 @@ def stepLimit : Nat := 1400000
 def ixCells (i : Nat) (x : Ix) : List Cell :=
   (List.range x.data.size).map fun j => if x.vary.any fun v => v.1 ≤ j ∧ j < v.1 + v.2 then .src (ixAt i + j) else .k (x.data.get! j)
 
+/-- What `Shape.keep` does with the return data. -/
+def keepX (X : XEnv) (τ : XSt) : TM XSt :=
+  match X.T.ret with
+  | none => pure τ
+  | some (n, p) =>
+    match τ.ret with
+    | some cs => do
+      ensure (n ≤ 1024 ∧ cs.length = n ∧ τ.retPid = p) "return data"
+      setAcct X τ retAt cs
+    | none => fail "return data not known"
+
 /-- The instructions from the `i`-th on, from where the last one left the accounts. `false`: the last one
 returned the error `code`. -/
 def runAll (X : XEnv) (code : UInt64) : Nat → List Ix → XSt → TM (Bool × XSt)
   | _, [], τ => pure (true, τ)
   | i, x :: xs, τ => do
-    let r ← program X stepLimit 9 (some (X.T.top i)) (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map X.T.useOf) (ixCells i x) τ
-    if r.1 = 0 then runAll X code (i + 1) xs r.2
+    let r ← program X stepLimit (10 - X.T.depth) (some (X.T.top i)) (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map X.T.useOf) (ixCells i x) τ
+    if r.1 = 0 then runAll X code (i + 1) xs (← keepX X r.2)
     else do
       ensure (r.1 = code) s!"result {r.1} of instruction {i}, recorded {code}"
       return (false, r.2)
@@ -499,10 +510,15 @@ def rdIx : RM Ix := do
 
 def parse (w : ByteArray) : Except String Cert := (·.1) <$> (go.run { w })
 where go : RM Cert := do
-  unless (← rd) = 3 do throw "version"
+  unless (← rd) = 4 do throw "version"
   let limit ← rdN
   let heap ← rdN
   let code ← rd
+  let depth ← rdN
+  unless 1 ≤ depth ∧ depth ≤ 9 do throw "depth"
+  let rets ← rd
+  let retLen ← rdN
+  let retPid ← rdBytes 32
   let rentVar ← rdBytes 17
   let na ← rdN
   let ni ← rdN
@@ -547,7 +563,7 @@ where go : RM Cert := do
     let outs ← many nout do return (← rd, ← rdW)
     return { prog, entry, r10, ownLo, regs, ins, outs, derive }
   let ros ← many nro rdN
-  return { tape := { consts, ops, calls, ros }, shape := { accts, ixs, heap, rentVar }, wins, limit, code }
+  return { tape := { consts, ops, calls, ros }, shape := { accts, ixs, heap, rentVar, depth, ret := if rets = 0 then none else some (retLen, if retLen = 0 then .empty else retPid) }, wins, limit, code }
 
 /-- A program from its ELF file, as the compiler's C interface loads it. -/
 def progOf (elf : ByteArray) : Except String Prog :=

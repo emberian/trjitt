@@ -1407,8 +1407,8 @@ static void test_region_mem(void) {
 /* `limit`: the tape compares its units (constant 2) with the limit in its memory, after the clock. */
 static uint32_t certify_words(uint64_t w[FX_WORDS], const uint64_t (*ops)[2], uint32_t n_ops, uint64_t units, int limit) {
     uint32_t n = 0U;
-    const uint64_t head[14] = {3U, 1000U, 0U, 0U, 0U, 0U, 0U, 2U, 1U, 0U, 3U, n_ops + (limit ? 3U : 0U), 0U, 0U};  /* two accounts, one instruction, three constants */
-    for (uint32_t i = 0U; i < 14U; i++) w[n++] = head[i];
+    const uint64_t head[21] = {4U, 1000U, 0U, 0U, 1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 2U, 1U, 0U, 3U, n_ops + (limit ? 3U : 0U), 0U, 0U};  /* two accounts, one instruction, three constants */
+    for (uint32_t i = 0U; i < 21U; i++) w[n++] = head[i];
     const uint64_t accts[2][4] = {{1U | 2U | 16U, 0U, 0U, 0U}, {1U | 4U | 8U, UINT64_MAX, 8U, 0U}};    /* the program; a signer's, writable */
     for (uint32_t a = 0U; a < 2U; a++) {
         for (uint32_t i = 0U; i < 4U; i++) w[n++] = accts[a][i];

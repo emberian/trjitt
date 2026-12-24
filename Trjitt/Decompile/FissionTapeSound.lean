@@ -33,6 +33,23 @@ theorem ixCells_ok {T : FissionCert.Shape} {i : Nat} {x : Ix} (hx : T.ixs[i]? = 
   · exact ⟨rfl, trivial⟩
   · exact ⟨rfl, trivial⟩
 
+theorem keepX_spec (hX : XOk E X δ) (τ : XSt) : Spec E (keepX X τ) fun τ' => charge E τ' = charge E τ ∧
+    ∀ Mc rt, AcctRel E X τ.fixed τ.moved Mc → RetVal E X.wins τ rt → ∃ M', X.T.keep Mc rt = some M' ∧ AcctRel E X τ'.fixed τ'.moved M' := by
+  unfold keepX FissionCert.Shape.keep
+  cases X.T.ret with
+  | none => exact Spec.pure ⟨rfl, fun Mc rt hA _ => ⟨Mc, rfl, hA⟩⟩
+  | some q =>
+    obtain ⟨n, p⟩ := q
+    dsimp only
+    split
+    · rename_i cs hcs
+      refine Spec.guard fun hg t a t' e ok => ⟨(setAcct_only _ _ _ t a t' e ok).charge, fun Mc rt hA hR => ?_⟩
+      obtain ⟨r1, r2, r3⟩ := hR cs hcs
+      refine ⟨putRet Mc rt.1, if_pos ⟨hg.1, by rw [r1, hg.2.1], by rw [r3, hg.2.2]⟩, ?_⟩
+      have := (setAcct_spec hX hA retAt cs (b := fun i => rt.1.get! i) r2 t a t' e ok).2
+      rwa [← r1] at this
+    · exact Spec.fail
+
 /-- **The instructions, one after the other.** -/
 theorem runAll_spec (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps = X.Ps) (hD : Distinct X.T E.M) (h0 : c0 < 2 ^ 40) {base : Handlers}
     (hB : ∀ P ∈ X.Ps, ∀ n, BaseOk X.T E.M P (base P n)) {n : Nat} (hn : c0 ≤ n) (code : UInt64) :
@@ -47,21 +64,25 @@ theorem runAll_spec (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps = X.Ps) (hD 
     intro i τ hx
     unfold runAll
     have hxi : X.T.ixs[i]? = some x := by have := hx 0; simpa using this.symm
-    have hrun : Spec E (program X stepLimit 9 (some (X.T.top i)) (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map X.T.useOf) (ixCells i x) τ) fun r =>
+    have hrun : Spec E (program X stepLimit (10 - X.T.depth) (some (X.T.top i)) (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map X.T.useOf) (ixCells i x) τ) fun r =>
         charge E τ ≤ charge E r.2 ∧ ((charge E r.2 : Int) ≤ c0 → ∀ Mc, AcctRel E X τ.fixed τ.moved Mc →
           Ends E X c0 false (fun _ => 2 ^ 24 - 8) (x.accts.toList.map X.T.useOf) Mc
-            (runProgram X.T E.M X.Ps base n 9 (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map X.T.useOf) (X.T.top i) (X.T.ixByte E.M i) (ixCells i x).length Mc (c0 - charge E τ)) r) :=
+            (runProgram X.T E.M X.Ps base n (10 - X.T.depth) (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map X.T.useOf) (X.T.top i) (X.T.ixByte E.M i) (ixCells i x).length Mc (c0 - charge E τ)) r) :=
       fun t a t' e ok => ⟨program_grows _ _ _ _ _ _ _ t a t' e ok, fun hc Mc hA =>
-        program_spec hX hC hP hD h0 hB hn 9 (some (X.T.top i)) _ _ _ _ τ Mc (X.T.top i) (X.T.ixByte E.M i) (.inl rfl) (ixCells_ok hxi) hA t a t' e ok hc⟩
-    refine Spec.bind hrun fun r hr => Spec.ite (fun hz => ?_) fun hz => Spec.guard fun hcode => Spec.pure ⟨hr.1, fun hc Mc hA => .inr ⟨rfl, by rw [← hcode]; exact hz, i, ?_⟩⟩
-    · refine (ih (i + 1) r.2 fun j => by have := hx (j + 1); rw [List.getElem?_cons_succ] at this; rw [this]; congr 1; omega).mono fun q hq => ⟨by omega, fun hc Mc hA => ?_⟩
-      obtain ⟨M', rt, e1, e2, -, -⟩ := (hr.2 (by omega) Mc hA).1 hz
-      have hstep : runIxs X.T E.M X.Ps base n i (x :: xs) Mc (c0 - charge E τ) = runIxs X.T E.M X.Ps base n (i + 1) xs M' (c0 - charge E r.2) := by
+        program_spec hX hC hP hD h0 hB hn (10 - X.T.depth) (some (X.T.top i)) _ _ _ _ τ Mc (X.T.top i) (X.T.ixByte E.M i) (.inl rfl) (ixCells_ok hxi) hA t a t' e ok hc⟩
+    refine Spec.bind hrun fun r hr => Spec.ite (fun hz => Spec.bind (keepX_spec hX r.2) fun τ2 hk => ?_) fun hz => Spec.guard fun hcode => Spec.pure ⟨hr.1, fun hc Mc hA => .inr ⟨rfl, by rw [← hcode]; exact hz, i, ?_⟩⟩
+    · obtain ⟨hk1, hk2⟩ := hk
+      refine (ih (i + 1) τ2 fun j => by have := hx (j + 1); rw [List.getElem?_cons_succ] at this; rw [this]; congr 1; omega).mono fun q hq => ⟨by omega, fun hc Mc hA => ?_⟩
+      obtain ⟨M1, rt, e1, e2, e3, -⟩ := (hr.2 (by omega) Mc hA).1 hz
+      obtain ⟨M', k1, k2⟩ := hk2 M1 rt e2 e3
+      have hstep : runIxs X.T E.M X.Ps base n i (x :: xs) Mc (c0 - charge E τ) = runIxs X.T E.M X.Ps base n (i + 1) xs M' (c0 - charge E τ2) := by
         rw [runIxs]
         rw [show (ixCells i x).length = x.data.size by simp [ixCells]] at e1
         rw [e1]
+        dsimp only
+        rw [k1, hk1]
       rw [hstep]
-      exact hq.2 hc M' e2
+      exact hq.2 hc M' k2
     · have e1 := (hr.2 hc Mc hA).2 hz
       rw [runIxs]
       rw [show (ixCells i x).length = x.data.size by simp [ixCells]] at e1
@@ -398,6 +419,20 @@ theorem deadOf_spec (hX : XOk E X δ) {τ : XSt} : ∀ ts : List Nat, Spec E (de
       · exact hl u hu
     · rw [if_neg hv]; exact Spec.pure hl
 
+theorem deadOf_mem {τ : XSt} : ∀ ts : List Nat, Spec E (deadOf X τ ts) fun l => ∀ u ∈ l, u ∈ ts := by
+  intro ts
+  induction ts with
+  | nil => exact Spec.pure fun u hu => hu
+  | cons u0 ts ih =>
+    unfold deadOf
+    refine Spec.bind ih fun l hl => Spec.ite (fun _ => Spec.bind Spec.trivial fun x _ => Spec.bind Spec.trivial fun tb _ => Spec.pure ?_) fun _ => Spec.pure fun u hu => List.mem_cons_of_mem _ (hl u hu)
+    split
+    · intro u hu
+      rcases List.mem_cons.mp hu with rfl | hu
+      · exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (hl u hu)
+    · exact fun u hu => List.mem_cons_of_mem _ (hl u hu)
+
 theorem readM_ext {A B : Mem} {a : Nat} (h : ∀ i, i < 8 → A (a + i) = B (a + i)) : readM A a .b8 = readM B a .b8 :=
   wordIs_eq (readM_is A a .b8) fun i hi => (h i hi).symm
 
@@ -432,10 +467,14 @@ def SameAccts (T : FissionCert.Shape) (M A B : Mem) : Prop :=
   ∀ u, u < T.accts.size → lamOf A u = lamOf B u ∧ (lamOf B u ≠ 0 →
     (∀ j, j < 40 → B (metaAt u + j) = T.start M (metaAt u + j)) ∧ ∀ o, o < (T.acct u).dlen → A (u * 2 ^ 24 + 8 + o) = B (u * 2 ^ 24 + 8 + o))
 
+/-- The return data that `A` and `B` hold is the same. -/
+def SameRet (A B : Mem) : Prop := ∀ i, i < 1024 → A (retAt + i) = B (retAt + i)
+
 theorem stores_same (hX : XOk E X δ) (hM : E.M = M) (hT : shapeOk X.T = true) {τ : XSt} {Mf : Mem} (hA : AcctRel E X τ.fixed τ.moved Mf) {ss : List StoreAt} {dead : List Nat} {t : Tab} (ok : Ok E t)
     (hdead : ∀ u ∈ dead, (∀ i, i < 8 → τ.fixed[u * 2 ^ 24 + i]? = some (.k 0)) ∧ readM E.M (u * 2 ^ 24) .b8 = 0)
-    (hm : ∀ s ∈ ss, Matches E X Mf τ s) (hall : allStored X t dead ss τ = true) :
-    SameAccts X.T M (applyStores M (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse) Mf := by
+    (hin : ∀ u ∈ dead, u < X.T.accts.size) (hm : ∀ s ∈ ss, Matches E X Mf τ s) (hall : allStored X t dead ss τ = true) :
+    SameAccts X.T M (applyStores M (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse) Mf ∧
+      SameRet (applyStores M (ss.map fun q => (q.addr E X, q.w, q.x.val E)).reverse) Mf := by
   unfold allStored at hall
   rw [Bool.and_eq_true, Bool.and_eq_true, Std.HashMap.all_eq_true_iff_forall_mem_getElem, Std.HashMap.all_eq_true_iff_forall_mem_getElem] at hall
   obtain ⟨⟨c1, c2⟩, -⟩ := hall
@@ -491,6 +530,18 @@ theorem stores_same (hX : XOk E X δ) (hM : E.M = M) (hT : shapeOk X.T = true) {
   unfold shapeOk at hT
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hT
   obtain ⟨hn, hd⟩ := hT
+  refine ⟨?_, fun i hi => ?_⟩
+  case refine_2 =>
+    have e1 : (retAt + i) / 2 ^ 24 = 127 := by unfold retAt; omega
+    have hk : X.T.known (retAt + i) = none := by
+      unfold FissionCert.Shape.known
+      simp only [e1]
+      rw [if_neg (by omega), if_neg (by omega)]
+    refine at_a _ hk fun c hc => ?_
+    rcases leftOk_data hk e1 (by omega) (left _ _ hc) with q | q | q
+    · exact .inl q
+    · exact .inr q
+    · exact absurd (hin _ q) (by omega)
   intro u hu
   have hdl : (X.T.acct u).dlen + 8 ≤ 2 ^ 24 := by
     have := Array.all_eq_true.mp hd u hu
@@ -559,6 +610,15 @@ transaction has then used of its limit. -/
 def Promise (base : Handlers) (Ps : Array Prog) (fuel : Nat) (c : Cert) (M M' : Mem) (u : UInt64) : Prop :=
   (c.code = 0 ∧ ∃ Mf, runIxs c.shape M Ps base fuel 0 c.shape.ixs.toList (c.shape.start M) c.limit = some (.done Mf (c.limit - u.toNat)) ∧ SameAccts c.shape M M' Mf) ∨
     ((∃ k, runIxs c.shape M Ps base fuel 0 c.shape.ixs.toList (c.shape.start M) c.limit = some (.failed k c.code (c.limit - u.toNat))) ∧ M' = M ∧ c.code ≠ 0)
+
+/-- `Promise`, and that the bytes at `retAt` are the programs' too: what the last instruction returned, when the shape wants it
+(`Shape.keep`). -/
+def PromiseRet (base : Handlers) (Ps : Array Prog) (fuel : Nat) (c : Cert) (M M' : Mem) (u : UInt64) : Prop :=
+  (c.code = 0 ∧ ∃ Mf, runIxs c.shape M Ps base fuel 0 c.shape.ixs.toList (c.shape.start M) c.limit = some (.done Mf (c.limit - u.toNat)) ∧ SameAccts c.shape M M' Mf ∧ SameRet M' Mf) ∨
+    ((∃ k, runIxs c.shape M Ps base fuel 0 c.shape.ixs.toList (c.shape.start M) c.limit = some (.failed k c.code (c.limit - u.toNat))) ∧ M' = M ∧ c.code ≠ 0)
+
+theorem PromiseRet.promise {base : Handlers} {Ps : Array Prog} {fuel : Nat} {c : Cert} {M M' : Mem} {u : UInt64} (h : PromiseRet base Ps fuel c M M' u) : Promise base Ps fuel c M M' u :=
+  h.imp (fun ⟨h0, Mf, h1, h2, _⟩ => ⟨h0, Mf, h1, h2⟩) id
 
 /-- The windows see nothing that the shape knows. -/
 theorem winsKnown_ok {T : FissionCert.Shape} {ws : Array Win} (h : winsKnown T ws = true) {w a : Nat} (hw : w < ws.size) (hf : ws[w]!.fixedAt = false) (h1 : ws[w]!.zlo ≤ a) (h2 : a < ws[w]!.zhi) :
@@ -661,7 +721,7 @@ theorem envTM_spec {E : World} {Ps : Array Prog} {c : Cert} {M : Mem} {fin : TSt
 as many as the tape takes does what the tape does. -/
 theorem certifyFissionTape_both {Ps : Array Prog} {c : Cert} (hc : certifyFissionTape Ps c = true) {base : Handlers} {M M' : Mem} {u : UInt64}
     (hS : ∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) (hD : Distinct c.shape M) (ht : evalTape Ps c.tape M = some (M', u)) {L fuel : Nat} (hL : L < 2 ^ 40) (hfuel : L ≤ fuel) :
-    (u.toNat ≤ c.limit ∧ c.limit < 2 ^ 40) ∧ (u.toNat ≤ L → Promise base Ps fuel { c with limit := L } M M' u) := by
+    (u.toNat ≤ c.limit ∧ c.limit < 2 ^ 40) ∧ (u.toNat ≤ L → PromiseRet base Ps fuel { c with limit := L } M M' u) := by
   unfold evalTape at ht
   rw [Option.map_eq_some_iff] at ht
   obtain ⟨fin, hrun, he⟩ := ht
@@ -714,13 +774,14 @@ theorem certifyFissionTape_both {Ps : Array Prog} {c : Cert} (hc : certifyFissio
         refine Spec.bind (Spec.except fun ss hss => hss) fun ss hss => ?_
         obtain ⟨st1, st2⟩ := stores_spec hX.wins (fun k hk => by rw [vc k hk, eT]) _ _ _ hrun (by simp; omega) hrefs hss
         simp only [List.append_nil] at st1
-        unfold finish Promise
+        unfold finish PromiseRet
         rcases hends with ⟨d1, Mf, d2, d3⟩ | ⟨d1, d4, k, d2⟩
         · replace d1 : okb = true := d1
           rw [if_pos d1]
-          refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (deadOf_spec hX _) fun dead hdead => Spec.bind Spec.table fun t2 ok2 => Spec.ensure fun hall => ⟨⟨by omega, b2⟩, fun _ => .inl ⟨of_decide_eq_true (hcode.symm.trans d1), Mf, d2, ?_⟩⟩
+          refine Spec.bind (storesMatch_spec hX d3 ss st2) fun _ hm => Spec.bind (P := fun l => (∀ u ∈ l, (∀ i, i < 8 → τ.fixed[u * 2 ^ 24 + i]? = some (.k 0)) ∧ readM E.M (u * 2 ^ 24) .b8 = 0) ∧ ∀ u ∈ l, u < X.T.accts.size)
+              (fun t a t' e ok => ⟨deadOf_spec hX _ t a t' e ok, fun u hu => List.mem_range.mp (deadOf_mem _ t a t' e ok u hu)⟩) fun dead hdead => Spec.bind Spec.table fun t2 ok2 => Spec.ensure fun hall => ⟨⟨by omega, b2⟩, fun _ => .inl ⟨of_decide_eq_true (hcode.symm.trans d1), Mf, d2, ?_⟩⟩
           rw [st1, ← hXT]
-          exact stores_same hX eM (by rw [hXT]; exact hshape) d3 ok2 hdead hm hall
+          exact stores_same hX eM (by rw [hXT]; exact hshape) d3 ok2 hdead.1 hdead.2 hm hall
         · replace d1 : okb = false := d1
           rw [if_neg (by rw [d1]; decide)]
           refine Spec.ensure fun hemp => ⟨⟨by omega, b2⟩, fun _ => .inr ⟨⟨k, d2⟩, ?_, d4⟩⟩
@@ -743,7 +804,7 @@ certificate does not matter: a transaction with `L` compute units runs as the ta
 at most `L`. -/
 theorem certifyFissionTape_budget {Ps : Array Prog} {c : Cert} (hc : certifyFissionTape Ps c = true) {base : Handlers} {M M' : Mem} {u : UInt64}
     (hS : ∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n)) (hD : Distinct c.shape M) (ht : evalTape Ps c.tape M = some (M', u)) {L fuel : Nat} (hu : u.toNat ≤ L) (hL : L < 2 ^ 40) (hfuel : L ≤ fuel) :
-    Promise base Ps fuel { c with limit := L } M M' u := (certifyFissionTape_both hc hS hD ht hL hfuel).2 hu
+    Promise base Ps fuel { c with limit := L } M M' u := ((certifyFissionTape_both hc hS hD ht hL hfuel).2 hu).promise
 
 /-- **A certified tape does what the transaction does.** On every state of the accounts where its guards hold,
 with system calls that keep their contracts (`BaseOk`) and accounts of different addresses, the transaction of

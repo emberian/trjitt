@@ -196,6 +196,11 @@ typedef struct TrjittSimCompiledIx {
  * it carries its limits and its fee in the header. */
 #define TRJITT_SIM_HOST_LIMITS 1U       /* `cu_limit` and `heap_bytes` are the limits */
 #define TRJITT_SIM_HOST_FEE    2U       /* the fee payer has paid already: nothing is charged or reported */
+/* The message is no transaction but one instruction out of one, with whatever it calls: a program that is entered at
+ * stack height `h` (1 for a transaction's own instruction, up to TRJITT_SIM_MAX_CPI_DEPTH), on accounts as they are then and
+ * with the rights they have there. For one signature or more. */
+#define TRJITT_SIM_HOST_CALL(h) ((uint32_t)(h) << 8)
+#define TRJITT_SIM_HOST_CALL_OF(rules) ((uint32_t)(rules) >> 8 & 15U)      /* 0: a transaction */
 
 typedef struct TrjittSimTx {
     /* Static message header */

@@ -23,6 +23,7 @@ theorem Ag.ite {E : World} {α : Type} {c : Prop} [Decidable c] {x y : TM α} {x
 
 structure LookOk (E : World) (C : Look TM) (R : Look Option) : Prop where
   slice : ∀ p n, Ag E (C.slice p n) (R.slice p n)
+  records : ∀ sz keep p n, Ag E (C.records sz keep p n) (R.records sz keep p n)
   acct : ∀ p, Ag E (C.acct p) (R.acct p)
   signers : ∀ self S n, Ag E (C.signers self S n) (R.signers self S n)
   signed : ∀ self S n t, Ag E (C.signed self S n t) (R.signed self S n t)
@@ -80,7 +81,7 @@ theorem parseCall_ag (T : FissionCert.Shape) (L : Lay) (rust : Bool) (r1 r2 r3 r
   | some self =>
     refine Ag.bind (h.slice _ _) fun S => Ag.bind (h.signers _ _ _) fun _ => Ag.bind (h.slice _ _) fun hd => ?_
     dsimp only
-    exact Ag.bind (req_ag h _ _) fun _ => Ag.bind (h.slice _ _) fun I => Ag.bind (h.acct _) fun pid => Ag.bind (req_ag h _ _) fun _ =>
+    exact Ag.bind (req_ag h _ _) fun _ => Ag.bind (h.records _ _ _ _) fun I => Ag.bind (h.acct _) fun pid => Ag.bind (req_ag h _ _) fun _ =>
       Ag.bind (metasOf_ag h _ _ _ _ _ _ _ _ _ _ _ _) fun l => Ag.pure _
 
 end parse
@@ -175,6 +176,47 @@ theorem slice_is (hF : FOk F) (h : Shaped F s.mem) (hn : s.regs.size = 11) {p n 
   unfold readGuestSlice
   rw [h1]
   simp [hz]
+
+theorem knownRecords_spec (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s) (sz keep : Nat) (p n : UInt64) :
+    Spec E (knownRecords F τ sz keep p n) fun bs => (readGuestSlice F.P.p.cfg s.mem p n).map (dropPad sz keep) = some ⟨bs.toArray⟩ := by
+  unfold knownRecords
+  split
+  · rename_i hz
+    subst hz
+    exact Spec.pure (by simp [readGuestSlice, resolveReadSlice, dropPad])
+  · rename_i hz
+    split
+    · rename_i r o hr
+      obtain ⟨hfit, b, hb, hs, hg⟩ := slice_is hF h.shape h.nregs hr hz
+      obtain ⟨Mc, m⟩ := h.mem
+      refine Spec.bind (Spec.except (P := fun cs => readCells F τ (.flat r o) 0 n.toNat = .ok cs) fun cs hcs => hcs) fun cs hcs => ?_
+      obtain ⟨g1, g2⟩ := readCells_sound (len := n.toNat) (wr := false) hX m h.shape.roBytes (show PlaceAt F E n.toNat false r o (.flat r o) from ⟨rfl, rfl⟩) hfit _ 0 cs (by omega) hcs
+      refine Spec.bind (concCells_spec hX (A := fun i => if i % sz < keep then b.get! i else 0) (n.toNat + 1) 0 _ fun i hi => ?_) fun ks hk => ?_
+      · have hi' : i < cs.length := by simpa using hi
+        simp only [List.getElem_mapIdx, Nat.zero_add]
+        split
+        · have := g2 i hi'
+          rw [hg i (by omega)]
+          simpa [bytesOf] using this
+        · exact ⟨rfl, trivial⟩
+      · split
+        · rename_i bs hbs
+          obtain ⟨b1, b2⟩ := constBytes_spec ks bs hbs
+          have hl : ks.length = n.toNat := by rw [hk.1, List.length_mapIdx, g1]
+          refine Spec.pure ?_
+          rw [hb, Option.map_some]
+          congr 1
+          refine bytes_ext (by show ((Array.range b.size).map _).size = bs.toArray.size; simp [hs, b1, hl]) fun i hi => ?_
+          have hi1 : i < b.size := by
+            have : (dropPad sz keep b).size = b.size := by show ((Array.range b.size).map _).size = _; simp
+            omega
+          have hi2 : i < ks.length := by rw [hl, ← hs]; exact hi1
+          have := (hk.2 i hi2).1
+          rw [b2 i hi2] at this
+          rw [list_get!, Contract.get!_eq]
+          simpa [dropPad, hi1, Cell.Is] using this
+        · exact Spec.fail
+    · exact Spec.fail
 
 theorem whoseKey_ag (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s) (hD : Distinct F.X.T E.M) (ts : List Nat) (p : UInt64) :
     Ag E (whoseKey F τ ts p) ((readGuestSlice F.P.p.cfg s.mem p 32).bind (findKey F.X.T E.M ts)) := by
@@ -296,6 +338,7 @@ theorem signersX_spec (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s) (se
 theorem checkLook_ok (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s) (hD : Distinct F.X.T E.M) (L : Lay) {Mc : Mem} (hA : AcctRel E F.X τ.fixed τ.moved Mc) :
     LookOk E (checkLook F L τ) (machineLook F.X.T E.M L F.P.p.cfg Mc s.mem) where
   slice p n := Spec.bind (knownSlice_spec hX hF h p n) fun b hb => Spec.pure hb.2
+  records sz keep p n := Spec.bind (knownRecords_spec hX hF h sz keep p n) fun b hb => Spec.pure hb
   acct p := whoseKey_ag hX hF h hD _ p
   signers self S n := Spec.bind (signersX_spec hX hF h self S n 0) fun l hl => Spec.pure (by obtain ⟨hs, e, -⟩ := hl; simp only [machineLook, e, Option.map_some])
   signed self S n t := Spec.bind (signersX_spec hX hF h self S n 0) fun l hl => by

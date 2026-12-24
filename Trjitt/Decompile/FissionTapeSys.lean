@@ -69,6 +69,8 @@ structure SysFor (F : FEnv) (M : Mem) (sys : SyscallHandler) : Prop where
   self : ∀ t t', sys SYS_SOL_SET_RETURN_DATA t = .cont t' → t'.returnProgramId = F.self
   get : GetOk F.P.p.cfg sys
   sha : ShaOk F.P.p.cfg sys
+  height : ∀ t : VmState, (100 : Int) ≤ t.cu.toInt → ∃ t', sys SYS_SOL_GET_STACK_HEIGHT t = .cont t' ∧
+    t' = { t with regs := t.regs.set! 0 F.height.toUInt64, cu := t'.cu } ∧ t'.cu.toInt = t.cu.toInt - 100
 
 section
 variable {E : World} {F : FEnv} {δ : Nat → Int} {c0 : Int} {τ τ' : XSt} {s s' : VmState} {sys : SyscallHandler}

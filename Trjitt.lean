@@ -598,6 +598,7 @@ import Trjitt.Decompile.KindLower
 import Trjitt.Decompile.KindKept
 import Trjitt.Decompile.FissionMerge
 import Trjitt.Decompile.FissionBudget
+import Trjitt.Decompile.FissionInvoke
 import Trjitt.Decompile.Udiv128Host
 import Trjitt.Decompile.PathWindow
 import Trjitt.Decompile.TapeMachine

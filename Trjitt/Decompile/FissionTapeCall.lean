@@ -350,6 +350,7 @@ structure CRel (C : CalleeEnv) (S : Stand → Prop) (iv : Array UInt64) (sm : Vm
     WordIs v (fun j => bytesOf s.mem g (o + j)) C.spec.outs[i]!.2.bytes.toNat
   same : ∀ g j, (g = .stack ∧ C.own ≤ j) ∨ (∃ i o, i < C.spec.outs.size ∧ r.out[i]! ≠ none ∧ cellAt C C.spec.outs[i]! = some (g, o) ∧ o ≤ j ∧
       j < o + C.spec.outs[i]!.2.bytes.toNat) ∨ bytesOf s.mem g j = bytesOf sm.mem g j
+  rd : s.returnData = sm.returnData ∧ s.returnProgramId = sm.returnProgramId
 
 section
 variable {C : CalleeEnv} {S : Stand → Prop} {iv : Array UInt64} {sm : VmState} {f0 : CallFrame} {A : Abs} {r : RSt} {s : VmState}
@@ -417,6 +418,7 @@ theorem CRel.set (h : CRel C S iv sm f0 A r s) (x : Reg) {a : AV} {v u : UInt64}
   outn := h.outn
   outs := h.outs
   same := h.same
+  rd := h.rd
 
 theorem CRel.jump (h : CRel C S iv sm f0 A r s) {pc : Nat} (hs : Within S (r.frames.size, pc, A)) :
     CRel C S iv sm f0 A (r.go pc) { s with cu := s.cu - 1, pc := pc } :=
@@ -845,7 +847,7 @@ theorem CRel.storeOut (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {
     have := cellsApart_spec (hC.apart k i hk q1 hki) hg' g1
     rwa [q2] at this
   exact {
-    pc := rfl, rn := h.rn, sn := h.sn, an := h.an, regs := h.regs, stand := hs, nframes := h.nframes, outer := h.outer
+    pc := rfl, rn := h.rn, sn := h.sn, an := h.an, regs := h.regs, stand := hs, nframes := h.nframes, outer := h.outer, rd := h.rd
     mine := h.mine, frames := h.frames, calls := h.calls, shape := e2, consts := h.consts
     outn := by simp [RSt.go, h.outn]
     own := fun n b hb => by
@@ -961,7 +963,7 @@ theorem CRel.store (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {va 
         cases ha
         refine ⟨m', e1, ?_⟩
         exact {
-          pc := rfl, rn := h.rn, sn := h.sn, an := h.an, regs := h.regs, stand := hs, nframes := h.nframes, outer := h.outer
+          pc := rfl, rn := h.rn, sn := h.sn, an := h.an, regs := h.regs, stand := hs, nframes := h.nframes, outer := h.outer, rd := h.rd
           mine := h.mine, frames := h.frames, calls := h.calls, shape := e2, outn := h.outn
           consts := by
             have old : ∀ q ∈ A.c.filter (fun q => !overlaps va w.bytes.toNat q.1), q.1.toNat + 8 ≤ 0x300000000 ∧
@@ -1212,6 +1214,7 @@ theorem CRel.call (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys 
           rfl
         · exact {
             pc := rfl
+            rd := h.rd
             rn := by simp [RSt.set, h.rn]
             sn := by simp [h.sn]
             an := rfl
@@ -1301,6 +1304,7 @@ theorem CRel.ret (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys :
     refine ⟨A.back q ks, _, exit_step ⟨hlt, hi⟩ (by rw [h.nframes]; omega) hpos g hg1, ?_, rfl⟩
     exact {
       pc := k1
+      rd := h.rd
       rn := by simp [retRegs, h.rn]
       sn := by simp [retRegs, h.sn]
       an := rfl
@@ -1690,7 +1694,7 @@ caller's saved registers back, and every other byte below the callee's frames as
 theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs} {r : RSt} {s : VmState} (h : CRel C S iv sm f0 A r s)
     {k : Nat} {t : RSt} (hr : rrun C.F.P C.spec iv replayLimit 0 r = some (k, t)) (hcu : (k : Int) ≤ s.cu.toInt) :
     ∃ s', (∀ n, runFuel C.F.P.p sys (k + n) s = runFuel C.F.P.p sys n s') ∧ s'.cu.toInt = s.cu.toInt - k ∧
-      s'.pc = f0.returnPc ∧ s'.frames.size = C.depth ∧ (∀ i, i < C.depth → s'.frames[i]! = sm.frames[i]!) ∧
+      s'.pc = f0.returnPc ∧ (s'.returnData = sm.returnData ∧ s'.returnProgramId = sm.returnProgramId) ∧ s'.frames.size = C.depth ∧ (∀ i, i < C.depth → s'.frames[i]! = sm.frames[i]!) ∧
       s'.regs.size = 11 ∧ (C.quiet = false → s'.regs[0]! = t.regs[0]!) ∧ s'.regs[6]! = f0.savedR6 ∧ s'.regs[7]! = f0.savedR7 ∧ s'.regs[8]! = f0.savedR8 ∧
       s'.regs[9]! = f0.savedR9 ∧ s'.regs[10]! = f0.savedR10 ∧ Shaped C.F s'.mem ∧ t.out.size = C.spec.outs.size ∧
       (∀ i, i < C.spec.outs.size → ∃ v, t.out[i]! = some v ∧ ∀ g o, cellAt C C.spec.outs[i]! = some (g, o) →
@@ -1727,7 +1731,7 @@ theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs}
         obtain ⟨v0, v6, v7, v8, v9, v10⟩ := retRegs_vals s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10 g2.sn
         have vs : (retRegs s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10).size = 11 := by simp [retRegs, g2.sn]
         generalize retRegs s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10 = R at hstep v0 v6 v7 v8 v9 v10 vs
-        refine ⟨{ s1 with cu := s1.cu - 1, frames := s1.frames.pop, pc := f0.returnPc, regs := R }, fun n => ?_, ?_, rfl, by show (s1.frames.pop).size = _; rw [Array.size_pop, hsz]; rfl, fun i hi' => ?_, vs, fun hq => v0.trans (e0 hq), v6, v7, v8, v9, v10, g2.shape, g2.outn, fun i hi' => ?_, fun g j => ?_⟩
+        refine ⟨{ s1 with cu := s1.cu - 1, frames := s1.frames.pop, pc := f0.returnPc, regs := R }, fun n => ?_, ?_, rfl, g2.rd, by show (s1.frames.pop).size = _; rw [Array.size_pop, hsz]; rfl, fun i hi' => ?_, vs, fun hq => v0.trans (e0 hq), v6, v7, v8, v9, v10, g2.shape, g2.outn, fun i hi' => ?_, fun g j => ?_⟩
         · rw [g1 n, Nat.add_comm, runFuel, hstep]
         · show (s1.cu - 1).toInt = _
           rw [Sym.cu_pred hpos, g3]; omega

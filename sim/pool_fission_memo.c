@@ -462,6 +462,7 @@ static const FxMemoPlan *plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, v
         for (uint32_t i = 0U; i < n; i++) {
             const TrjittFissionOp *o = &x->ops[i];
             if ((o->op != TRJITT_FX_STORE && o->op != TRJITT_FX_STOREX) || !(tmp.way[l] >> k->seg[i] & 1ULL)) continue;
+            if (o->imm >> 24 >= FX_SLOT_KEYS) continue;      /* return data is no account's */
             const uint32_t off = o->imm & 0xFFFFFFU;
             const uint64_t words = o->op == TRJITT_FX_STOREX ? UINT64_MAX : 1ULL << (off / 8U & 63U) | 1ULL << ((off + o->aux - 1U) / 8U & 63U);
             uint32_t j = tmp.leaf[l].wrote;

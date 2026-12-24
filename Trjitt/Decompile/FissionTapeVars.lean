@@ -356,6 +356,20 @@ theorem sysLogData_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys)
   have hmem : t'.mem = s.mem := by rw [heq]; rfl
   exact sys_sim h2 (by omega) (by rw [hmem]; exact heq) hcu (by rw [hmem]; exact h.shape) (same_refl _) (by rw [hmem]; exact memRel_charged h2)
 
+/-! ## How deep in calls the program is -/
+
+theorem sysHeight_spec (hS : SysFor F E.M sys) (h : Sim F E c0 τ s) (hi : At F s (.callSyscall SYS_SOL_GET_STACK_HEIGHT)) :
+    Spec E (pure (sysHeight F τ) : TM XSt) fun τ' => (charge E τ' : Int) ≤ c0 → Goes F E sys c0 τ τ' s := by
+  refine Spec.pure fun hc => ?_
+  have hch : charge E (sysHeight F τ) = charge E τ + 1 + 100 := charge_sys (same_refl _)
+  rw [hch] at hc
+  obtain ⟨hpos, hroom, -⟩ := room h hc
+  obtain ⟨t', hcall, heq, hcu⟩ := hS.height (Contract.args s) hroom
+  refine Goes.call hi hpos hcall ?_ (by rw [hch]; omega)
+  have hmem : t'.mem = s.mem := by rw [heq]; rfl
+  exact sys_simR h (by omega) (v := F.height.toUInt64) (by rw [heq]) hcu (by rw [hmem]; exact h.shape) (same_refl _) (by rw [hmem]; exact memRel_charged h)
+    (rt := τ.ret) (rp := τ.retPid) (by rw [heq]; exact fun cs hc => h.ret cs hc)
+
 /-! ## All of them -/
 
 theorem sysCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h : Sim F E c0 τ s) {k : UInt32}
@@ -375,7 +389,8 @@ theorem sysCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h
     Spec.ite (fun e => by subst e; exact sysSetRet_spec hX hF hS h hi) fun _ =>
     Spec.ite (fun e => by subst e; exact sysGetRet_spec hX hF hS h hi) fun _ =>
     Spec.ite (fun e => by subst e; exact sysLogData_spec hX hF hS h hi) fun _ =>
-    Spec.ite (fun e => by subst e; exact sysSha_spec hX hF hS h hi) fun _ => Spec.fail
+    Spec.ite (fun e => by subst e; exact sysSha_spec hX hF hS h hi) fun _ =>
+    Spec.ite (fun e => by subst e; exact sysHeight_spec hS h hi) fun _ => Spec.fail
 
 end
 

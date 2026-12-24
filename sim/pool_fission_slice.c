@@ -278,6 +278,7 @@ struct FxSlicer {
     uint32_t bail;
     uint32_t fee_done;
     uint64_t cu_limit;
+    uint32_t root;          /* stack height of the message's own instructions */
     uint32_t skip_node;     /* sum, over branches recorded as choices, of the instructions each skipped */
     uint64_t skip_rec;      /* that sum on this run */
     uint64_t insns, tainted, sliced_frames, native_frames, summarized;
@@ -2522,7 +2523,7 @@ static FxFrame *fx_frame(FxSlicer *S, uint32_t depth) {
 
 /* Can anything this frame sees depend on shared bytes? */
 static inline const uint8_t *fx_pmask(const FxSlicer *S, const TrjittSimFrameInfo *fi) {
-    return (S->pmask && fi->depth == 1U && fi->outer_ix_index < S->tx->instructions_len) ? S->pmask[fi->outer_ix_index] : NULL;
+    return (S->pmask && fi->depth == S->root && fi->outer_ix_index < S->tx->instructions_len) ? S->pmask[fi->outer_ix_index] : NULL;
 }
 
 static int fx_frame_tainted(FxSlicer *S, const TrjittSimFrameInfo *fi) {
@@ -2563,11 +2564,11 @@ static int fx_hook_run(void *user, TrjittSimFrameInfo *fi) {
     F->stack_hi = 0U; F->heap_hi = 0U;
     F->heap.n = (uint32_t)((fi->ctx->heap_len < FX_HEAP_BYTES) ? fi->ctx->heap_len : FX_HEAP_BYTES);
     F->ix.n = (fi->ix_len < FX_IX_BYTES) ? fi->ix_len : FX_IX_BYTES;
-    if (S->pend_ix_any && fi->depth > 1U) {
+    if (S->pend_ix_any && fi->depth > S->root) {
         for (uint32_t k = 0U; k < S->pend_ix_len && k < F->ix.n; k++) if (S->pend_ix[k]) sh_put(&F->ix, k, S->pend_ix[k]);
     }
     S->pend_ix_any = 0U;
-    if (fi->depth == 1U) {
+    if (fi->depth == S->root) {
         S->ret_len = 0U; S->ret_any = 0U;
         const uint8_t *pm = fx_pmask(S, fi);
         if (pm) for (uint32_t k = 0U; k < F->ix.n; k++) if (pm[k]) sh_put(&F->ix, k, SH_SRC(FX_PARAM_ACCT, (fi->outer_ix_index << 12) | k));
@@ -2849,6 +2850,23 @@ static void fx_collect_acct(FxSlicer *S, uint32_t tx_idx, const TrjittSimAccount
     }
 }
 
+/* What a call leaves for its caller to read, as stores to `FxEnv.ret`. */
+static void fx_collect_return(FxSlicer *S, const TrjittSimResult *res, FxRawPath *out) {
+    const uint32_t len = res->return_data.present ? res->return_data.len : 0U;
+    if (!len) return;
+    if (len != S->ret_len) { fx_bail(S, TRJITT_FISSION_BAIL_ENGINE); return; }
+    out->ret_len = len;
+    memcpy(out->ret_program, res->return_data.program_id, 32U);
+    for (uint32_t j = 0U; j < len;) {
+        const uint32_t m = (len - j >= 8U) ? 8U : (len - j >= 4U) ? 4U : (len - j >= 2U) ? 2U : 1U;
+        uint64_t v = 0ULL;
+        memcpy(&v, res->return_data.data + j, m);
+        const FxOpnd o = { S->ret_any ? fx_entries_node(S, S->ret_sh + j, m, v) : 0U, v };
+        fx_sink(S, 1U, FX_SLOT_CLOCK, (uint32_t)offsetof(FxEnv, ret) - 8U + j, m, o);       /* a sink's offsets are those of account data */
+        j += m;
+    }
+}
+
 /* Every balance the path computes has to stay at or above the rent-exempt minimum: then the account
  * is rent exempt after the transaction whatever it was before. Balances that are not computed are
  * the same in every transaction on the path. */
@@ -2892,6 +2910,8 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
         memcpy(S->cert.rent_sysvar + 8, &rent.exemption_threshold, 8U);
         S->cert.rent_sysvar[16] = rent.burn_percent;
     }
+    const uint32_t call = TRJITT_SIM_HOST_CALL_OF(tx->host_rules);
+    S->root = call ? call : 1U;
     S->insns = 0ULL; S->tainted = 0ULL; S->sliced_frames = 0ULL; S->native_frames = 0ULL; S->summarized = 0ULL;
     S->tx = tx;
     memset(S->memo, 0, 4096U * 4U);
@@ -2901,7 +2921,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     if (sym && tx->static_accounts_len > FX_PDA_ACCT) S->bail = TRJITT_FISSION_BAIL_TAPE;
 
     TrjittSimOptions o = *opts;
-    o.collect_logs = 0U; o.collect_inner_ixs = 0U; o.collect_return_data = 0U;
+    o.collect_logs = 0U; o.collect_inner_ixs = call != 0U; o.collect_return_data = call != 0U;
     o.requested_accounts = req; o.requested_accounts_len = n_req;
     if (trjitt_sim_transaction_with_state(S->w, tx, &o, state, n_state, &S->res) != 0) return -1;
 
@@ -2943,6 +2963,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
                 }
                 fx_collect_acct(S, i, post);
             }
+            if (call && !S->bail) fx_collect_return(S, res, out);
         }
         /* the fee is kept whether the instructions succeed or not */
         if (payer_sym && res->fee_lamports > 0ULL) {
@@ -2963,7 +2984,8 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
         }
     }
 
-    if (S->keep_rent && !S->bail && executed) fx_guard_rent(S, tx, res);
+    /* an account that is not rent exempt in the middle of a transaction may be at its end */
+    if (S->keep_rent && !call && !S->bail && executed) fx_guard_rent(S, tx, res);
     fx_win_finish(S);
 
     for (uint32_t w = 0U; w < S->n_win; w++) {
@@ -2990,6 +3012,7 @@ int fx_slice_tx(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimOptions *opts
     out->res = res;
     out->insns = S->insns; out->tainted_insns = S->tainted;
     out->n_win = S->n_win;
+    out->n_inner = res->inner_ix_count;
     out->native_frames = S->native_frames; out->sliced_frames = S->sliced_frames;
     return 0;
 }

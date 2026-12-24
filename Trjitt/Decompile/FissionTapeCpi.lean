@@ -295,22 +295,44 @@ theorem sysOkOn_congr {keys : List UInt32} {cfg : AgaveConfig} {sv : SysvarTable
   logPubkey hk := by rw [e _ hk]; exact h.logPubkey hk
   logData hk := by rw [e _ hk]; exact h.logData hk
 
-theorem withCalls_other (T : FissionCert.Shape) (K : Mem) (L : Lay) (g : Frame) (cfg : AgaveConfig) (M0 : Mem) (base : SyscallHandler) (run : Call → ByteArray → Mem → Int → Option Ended)
-    (k : UInt32) (s : VmState) (h1 : ¬ (k = INVOKE_RUST ∨ k = INVOKE_C)) (h2 : k ≠ SYS_SOL_SET_RETURN_DATA) : withCalls T K L g cfg M0 base run k s = base k s := by
+theorem withCalls_other (T : FissionCert.Shape) (K : Mem) (L : Lay) (g : Frame) (cfg : AgaveConfig) (M0 : Mem) (n : Nat) (base : SyscallHandler) (run : Call → ByteArray → Mem → Int → Option Ended)
+    (k : UInt32) (s : VmState) (h1 : ¬ (k = INVOKE_RUST ∨ k = INVOKE_C)) (h2 : k ≠ SYS_SOL_SET_RETURN_DATA) (h3 : k ≠ SYS_SOL_GET_STACK_HEIGHT) : withCalls T K L g cfg M0 n base run k s = base k s := by
   delta withCalls
-  rewrite [if_neg h1, if_neg h2]
+  rewrite [if_neg h1, if_neg h2, if_neg h3]
   exact Eq.refl _
 
-theorem withCalls_set (T : FissionCert.Shape) (K : Mem) (L : Lay) (g : Frame) (cfg : AgaveConfig) (M0 : Mem) (base : SyscallHandler) (run : Call → ByteArray → Mem → Int → Option Ended)
-    (s : VmState) : withCalls T K L g cfg M0 base run SYS_SOL_SET_RETURN_DATA s =
+theorem withCalls_set (T : FissionCert.Shape) (K : Mem) (L : Lay) (g : Frame) (cfg : AgaveConfig) (M0 : Mem) (n : Nat) (base : SyscallHandler) (run : Call → ByteArray → Mem → Int → Option Ended)
+    (s : VmState) : withCalls T K L g cfg M0 n base run SYS_SOL_SET_RETURN_DATA s =
       match base SYS_SOL_SET_RETURN_DATA s with | .cont s' => .cont { s' with returnProgramId := (T.acct L.pid).key.getD .empty } | o => o := by
   delta withCalls
   rewrite [if_neg (by decide), if_pos (Eq.refl _)]
   exact Eq.refl _
 
+theorem withCalls_height (T : FissionCert.Shape) (K : Mem) (L : Lay) (g : Frame) (cfg : AgaveConfig) (M0 : Mem) (n : Nat) (base : SyscallHandler) (run : Call → ByteArray → Mem → Int → Option Ended)
+    (s : VmState) (h : (100 : Int) ≤ s.cu.toInt) : withCalls T K L g cfg M0 n base run SYS_SOL_GET_STACK_HEIGHT s =
+      .cont { s with regs := s.regs.set! 0 n.toUInt64, cu := Int64.ofInt (s.cu.toInt - 100) } := by
+  delta withCalls
+  rewrite [if_neg (by decide), if_neg (by decide), if_pos (Eq.refl _), if_neg (by omega)]
+  exact Eq.refl _
+
+/-- The model's `sol_get_stack_height` is the one of the runtime's own handler for that depth. -/
+theorem withCalls_height_builtin (T : FissionCert.Shape) (K : Mem) (L : Lay) (g : Frame) (M0 : Mem) (base : SyscallHandler) (run : Call → ByteArray → Mem → Int → Option Ended) (c : SyscallCfg)
+    (hal : c.checkAligned = true) (s : VmState) (hs : Contract.Clean s) (h : (100 : Int) ≤ s.cu.toInt) :
+    ∃ t t', withCalls T K L g c.vm M0 c.stackHeight base run SYS_SOL_GET_STACK_HEIGHT s = .cont t ∧ solanaBuiltinSyscallHandler c SYS_SOL_GET_STACK_HEIGHT s = .cont t' ∧
+      t.regs = t'.regs ∧ t.mem = t'.mem ∧ t.cu.toInt = t'.cu.toInt := by
+  have hc := (Sym.sys_ok_builtin c hal).stackHeight (by decide) s hs h
+  obtain ⟨t', e, h1, h2⟩ := hc
+  refine ⟨_, t', withCalls_height T K L g c.vm M0 c.stackHeight base run s h, e, by rw [h1], by rw [h1], ?_⟩
+  rw [h2]
+  have := s.cu.toInt_lt
+  show (Int64.ofInt (s.cu.toInt - 100)).toInt = _
+  rw [Int64.toInt_ofInt, Int.bmod_def, show ((Int64.size : Nat) : Int) = 2 ^ 64 from rfl]
+  split <;> omega
+
 theorem sysFor_of {base w : SyscallHandler} (hB : BaseOk F.X.T E.M F.P base) (keys : ∀ k ∈ sysKeys, w k = base k)
     (setEq : ∀ s, w SYS_SOL_SET_RETURN_DATA s = match base SYS_SOL_SET_RETURN_DATA s with | .cont s' => .cont { s' with returnProgramId := F.self } | o => o)
-    (getEq : w SYS_SOL_GET_RETURN_DATA = base SYS_SOL_GET_RETURN_DATA) (shaEq : w SYS_SOL_SHA256 = base SYS_SOL_SHA256) : SysFor F E.M w := by
+    (getEq : w SYS_SOL_GET_RETURN_DATA = base SYS_SOL_GET_RETURN_DATA) (shaEq : w SYS_SOL_SHA256 = base SYS_SOL_SHA256)
+    (hgt : ∀ s : VmState, (100 : Int) ≤ s.cu.toInt → w SYS_SOL_GET_STACK_HEIGHT s = .cont { s with regs := s.regs.set! 0 F.height.toUInt64, cu := Int64.ofInt (s.cu.toInt - 100) }) : SysFor F E.M w := by
   obtain ⟨sv, hok, hr, hc⟩ := hB.ok
   exact {
     ok := ⟨sv, sysOkOn_congr hok keys, hc⟩
@@ -331,26 +353,34 @@ theorem sysFor_of {base w : SyscallHandler} (hB : BaseOk F.X.T E.M F.P base) (ke
     sha := by
       unfold ShaOk
       rw [shaEq]
-      exact hB.sha }
+      exact hB.sha
+    height := fun t h => by
+      refine ⟨_, hgt t h, rfl, ?_⟩
+      have := t.cu.toInt_lt
+      show (Int64.ofInt (t.cu.toInt - 100)).toInt = _
+      rw [Int64.toInt_ofInt, Int.bmod_def, show ((Int64.size : Nat) : Int) = 2 ^ 64 from rfl]
+      split <;> omega }
 
-theorem sysKeys_plain : ∀ k ∈ sysKeys, k ≠ INVOKE_RUST ∧ k ≠ INVOKE_C ∧ k ≠ SYS_SOL_SET_RETURN_DATA := fun k hk => by
-  have : (sysKeys.all fun k => k != INVOKE_RUST && k != INVOKE_C && k != SYS_SOL_SET_RETURN_DATA) = true := by decide +kernel
+theorem sysKeys_plain : ∀ k ∈ sysKeys, k ≠ INVOKE_RUST ∧ k ≠ INVOKE_C ∧ k ≠ SYS_SOL_SET_RETURN_DATA ∧ k ≠ SYS_SOL_GET_STACK_HEIGHT := fun k hk => by
+  have : (sysKeys.all fun k => k != INVOKE_RUST && k != INVOKE_C && k != SYS_SOL_SET_RETURN_DATA && k != SYS_SOL_GET_STACK_HEIGHT) = true := by decide +kernel
   simpa [and_assoc] using List.all_eq_true.mp this k hk
 
-theorem sysFor_withCalls {T : FissionCert.Shape} {K : Mem} {L : Lay} {g : Frame} {M0 : Mem} {base : SyscallHandler} {run : Call → ByteArray → Mem → Int → Option Ended}
-    (hB : BaseOk F.X.T E.M F.P base) (hself : F.self = (T.acct L.pid).key.getD .empty) : SysFor F E.M (withCalls T K L g F.P.p.cfg M0 base run) := by
-  have h1 := withCalls_other T K L g F.P.p.cfg M0 base run
-  have h2 := withCalls_set T K L g F.P.p.cfg M0 base run
-  generalize withCalls T K L g F.P.p.cfg M0 base run = w at h1 h2 ⊢
+theorem sysFor_withCalls {T : FissionCert.Shape} {K : Mem} {L : Lay} {g : Frame} {M0 : Mem} {n : Nat} {base : SyscallHandler} {run : Call → ByteArray → Mem → Int → Option Ended}
+    (hB : BaseOk F.X.T E.M F.P base) (hself : F.self = (T.acct L.pid).key.getD .empty) (hn : F.height = n) : SysFor F E.M (withCalls T K L g F.P.p.cfg M0 n base run) := by
+  have h1 := withCalls_other T K L g F.P.p.cfg M0 n base run
+  have h3 := withCalls_height T K L g F.P.p.cfg M0 n base run
+  have h2 := withCalls_set T K L g F.P.p.cfg M0 n base run
+  generalize withCalls T K L g F.P.p.cfg M0 n base run = w at h1 h2 h3 ⊢
   rewrite [← hself] at h2
-  refine sysFor_of hB (fun k hk => ?_) h2 ?_ ?_
+  rewrite [← hn] at h3
+  refine sysFor_of hB (fun k hk => ?_) h2 ?_ ?_ h3
   · funext s
     have := sysKeys_plain k hk
-    exact h1 k s (fun e => e.elim this.1 this.2.1) this.2.2
+    exact h1 k s (fun e => e.elim this.1 this.2.1) this.2.2.1 this.2.2.2
   · funext s
-    exact h1 _ s (by decide) (by decide)
+    exact h1 _ s (by decide) (by decide) (by decide)
   · funext s
-    exact h1 _ s (by decide) (by decide)
+    exact h1 _ s (by decide) (by decide) (by decide)
 
 end
 

@@ -137,6 +137,9 @@ typedef struct FxRawPath {
     /* statistics */
     uint64_t        insns, tainted_insns, native_frames, sliced_frames;
     uint32_t        n_win;
+    uint32_t        n_inner;    /* calls that a call (TRJITT_SIM_HOST_CALL) made, at any depth */
+    uint32_t        ret_len;    /* what it returned: stores to FxEnv.ret */
+    uint8_t         ret_program[32];
     const FxCertRun *cert;
 } FxRawPath;
 
@@ -371,7 +374,13 @@ typedef struct FxTapeCall {
  * the outcome (`fx_norm_units`), so a tree of several paths finds them by it: `by[0]` for success, `by[1 + i]`
  * for an error of instruction i. */
 #define FX_NORM_IXS    64U      /* instructions of a transaction on a kept path */
-typedef struct FxEnv { TrjittSimClock clock; uint64_t cu_limit, by[1U + FX_NORM_IXS]; } FxEnv;
+typedef struct FxEnv {
+    TrjittSimClock clock;
+    uint64_t       cu_limit, by[1U + FX_NORM_IXS];
+    uint8_t        pad[1024U - sizeof(TrjittSimClock) - 8U * (2U + FX_NORM_IXS)];
+    uint8_t        ret[TRJITT_SIM_MAX_RETURN_DATA];     /* what a call returned (`retAt`, `Trjitt/Decompile/FissionTx.lean`) */
+} FxEnv;
+_Static_assert(offsetof(FxEnv, ret) == 1024U, "retAt");
 #define FX_AT_LIMIT    FX_AT(FX_SLOT_CLOCK, offsetof(FxEnv, cu_limit))
 #define FX_AT_BY(k)    FX_AT(FX_SLOT_CLOCK, offsetof(FxEnv, by) + 8U * (k))
 #define FX_MAX_STORES  2048U    /* per tape */

@@ -1448,15 +1448,20 @@ TRJITT_SIM_API int trjitt_sim_load_live_fixture(const char *fixture_bin_path,
     if (!snap) { free(buf); return -1; }
     (void)trjitt_sim_snapshot_set_clock(snap, &clk);
 
-    /* Copy exact Rent (17B) & EpochSchedule (33B) raw bytes from fixture sysvar block */
-    memcpy(snap->sysvar_rent_raw, buf + 68, 17U);
-    memset(snap->sysvar_rent_padded, 0, 24U);
-    memcpy(snap->sysvar_rent_padded, buf + 68, 17U);
-
-    memcpy(snap->sysvar_epoch_raw, buf + 116, 33U);
-    memset(snap->sysvar_epoch_padded, 0, 40U);
-    memcpy(snap->sysvar_epoch_padded + 0,  buf + 116,      17U);
-    memcpy(snap->sysvar_epoch_padded + 24, buf + 116 + 17, 16U);
+    /* Rent (17 bytes) and epoch schedule (33) of the fixture's sysvar block, as values: the raw bytes are made
+     * from them again whenever a sysvar is set, in snapshots derived from this one too */
+    TrjittSimRent rent;
+    rent.lamports_per_byte_year = sim_rd64_le(buf + 68);
+    memcpy(&rent.exemption_threshold, buf + 76, 8U);
+    rent.burn_percent           = buf[84];
+    TrjittSimEpochSchedule es;
+    es.slots_per_epoch             = sim_rd64_le(buf + 116);
+    es.leader_schedule_slot_offset = sim_rd64_le(buf + 124);
+    es.warmup                      = buf[132];
+    es.first_normal_epoch          = sim_rd64_le(buf + 133);
+    es.first_normal_slot           = sim_rd64_le(buf + 141);
+    (void)trjitt_sim_snapshot_set_rent(snap, &rent);
+    (void)trjitt_sim_snapshot_set_epoch_schedule(snap, &es);
 
     /* Load all referenced sBPF ELFs (`<elf_dir_path>/<base58>.so`) */
     for (uint32_t p = 0U; p < n_progs; p++) {
@@ -1880,6 +1885,7 @@ typedef struct SimParsedTx {
     uint32_t n_sigs;
     uint32_t heap_bytes;                    /* 32..256 KiB in 1 KiB steps */
     uint32_t cu_limit;                      /* at most 1,400,000 */
+    uint32_t root_depth;                    /* stack height of the instructions: 1, but for a TRJITT_SIM_HOST_CALL */
     uint64_t cu_price_micro;
     uint8_t  keys[TRJITT_SIM_MAX_TX_ACCOUNTS][32];
     uint32_t snap_ids[TRJITT_SIM_MAX_TX_ACCOUNTS]; /* snapshot account, or SIM_COW_NONE */
@@ -1916,6 +1922,7 @@ struct TrjittSimWorker {
 
     /* Active transaction execution state */
     uint32_t        cur_depth;       /* 0 when outside VM, 1..9 inside VM/CPI */
+    uint32_t        root_depth;      /* of the message's own instructions */
     uint32_t        is_simd_mode;    /* 1 when running inside `trjitt_simd_exec_batch` */
     uint32_t        tx_heap_size;
     int64_t         tx_cu_remaining;
@@ -3276,7 +3283,7 @@ static int sim_commit_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
         memcpy(s->snap_owner, new_ow, 32U);
 
         /* Propagate child mutations back into parent CPI frame (`accounts.glsl:120-137`!) */
-        if (f->depth > 1U) {
+        if (f->depth > w->root_depth) {
             SimCallFrame *pf = &w->frames[f->depth - 2U];
             for (uint32_t p = 0U; p < pf->n_accts; p++) {
                 SimIxAcctSlot *ps = &pf->accts[p];
@@ -3319,7 +3326,7 @@ static int sim_commit_frame_changes(TrjittSimWorker *w, SimCallFrame *f) {
     }
     if (rc != 0) return -1;
     /* The child may have dirtied lines of accounts the parent maps: one rebuild covers all. */
-    if (f->depth > 1U) (void)sim_rebuild_frame_ext_regions(w, &w->frames[f->depth - 2U]);
+    if (f->depth > w->root_depth) (void)sim_rebuild_frame_ext_regions(w, &w->frames[f->depth - 2U]);
     return 0;
 }
 
@@ -5873,6 +5880,11 @@ static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, co
     }
 
     /* Instructions */
+    pt->root_depth     = 1U;
+    if (TRJITT_SIM_HOST_CALL_OF(tx->host_rules)) {
+        pt->root_depth = TRJITT_SIM_HOST_CALL_OF(tx->host_rules);
+        if (pt->root_depth > TRJITT_SIM_MAX_CPI_DEPTH || tx->instructions_len != 1U) SIM_REJECT(TRJITT_SIM_ERR_INVALID_PARAMS, 0U);
+    }
     pt->heap_bytes     = 32768U;
     pt->cu_price_micro = 0ULL;
     uint32_t cu_limit = 0U, non_cb_ixs = 0U;
@@ -5931,6 +5943,7 @@ static int sim_parse_tx(const TrjittSimSnapshot *snap, const TrjittSimTx *tx, co
 /* The worker state every execution of a parsed transaction starts from. */
 static void sim_begin_tx(TrjittSimWorker *w, const SimParsedTx *pt, TrjittSimResult *res) {
     w->active_res          = res;
+    w->root_depth          = pt->root_depth;
     w->log_buf_used        = 0U;
     w->tx_heap_size        = pt->heap_bytes;
     w->tx_cu_limit         = pt->cu_limit;
@@ -6048,7 +6061,7 @@ static int sim_exec_parsed(TrjittSimWorker *w,
         out_res->return_data.present = 0U;
         out_res->return_data.len     = 0U;
 
-        int rc = sim_exec_frame(w, 1U, ix, pt->keys[ci->program_id_index],
+        int rc = sim_exec_frame(w, pt->root_depth, ix, pt->keys[ci->program_id_index],
                                 ci->accounts_len, ix_aids, ci->accounts, ix_sig, ix_wr,
                                 NULL, NULL, ci->data, ci->data_len);
         if (rc != 0) {
@@ -6740,7 +6753,7 @@ static void sim_run_gear1_simd_chunk(TrjittSimEngine *eng,
     TrjittSimResult  lane_res[8];
     uint8_t          patched_data[8][SIM_MAX_IX_DATA];
 
-    int fits = sim_gear1_workers(eng, tid, chunk_n, lanes_w) == 0;
+    int fits = pt->root_depth == 1U && sim_gear1_workers(eng, tid, chunk_n, lanes_w) == 0;
     for (uint32_t l = 0U; l < chunk_n && fits; l++) {
         SimIxPatch ip;
         fits = sim_apply_quote_patch(btx, pt->n_accts, &eng->job_patches[base_idx + l],

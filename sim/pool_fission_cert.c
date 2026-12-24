@@ -7,7 +7,8 @@
  * and accepts only a tape that does what they do, on every state the tape's guards let through.
  *
  * The certificate is a sequence of 64-bit words, bytes padded to words:
- *   version, compute-unit limit, heap size, result of the last instruction, the rent sysvar's
+ *   version, compute-unit limit, heap size, result of the last instruction, stack height of the
+ *   instructions, whether the return data is stored, its length, its program (32 bytes), the rent sysvar's
  *   17 bytes, accounts, instructions,
  *   windows, constants, operations, calls, programs with data
  *   per account      flags (1 the address is fixed, 2 executable, 4 signer, 8 writable, 16 a program
@@ -128,9 +129,11 @@ int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const T
     FxElves e = { .n = 0U };
     uint32_t n_ro = 0U;
     for (uint32_t i = 0U; i < x->n_ops; i++) if (x->ops[i].op == TRJITT_FX_ROLOAD && x->ops[i].imm >= n_ro) n_ro = x->ops[i].imm + 1U;
-    const uint64_t first[4] = { 3ULL, rp->cu_limit, c->heap, c->r0 };
+    const uint32_t call = TRJITT_SIM_HOST_CALL_OF(tx->host_rules);
+    const uint64_t first[7] = { 4ULL, rp->cu_limit, c->heap, c->r0, call ? call : 1ULL, call != 0U, rp->ret_len };
     const uint64_t head[7] = { n_ac, tx->instructions_len, c->n_wins, x->n_consts, x->n_ops, x->n_calls, n_ro };
-    for (uint32_t i = 0U; i < 4U; i++) put(&w, first[i]);
+    for (uint32_t i = 0U; i < 7U; i++) put(&w, first[i]);
+    put_bytes(&w, rp->ret_program, 32U);
     put_bytes(&w, c->rent_sysvar, 17U);
     for (uint32_t i = 0U; i < 7U; i++) put(&w, head[i]);
     for (uint32_t a = 0U; a < n_ac; a++) {

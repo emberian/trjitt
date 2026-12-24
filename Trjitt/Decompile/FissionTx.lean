@@ -57,9 +57,15 @@ structure Shape where
   heap : Nat
   /-- The rent sysvar. -/
   rentVar : ByteArray
+  /-- How deep in calls the instructions are: 1 for those of a transaction, more for one that a program called. -/
+  depth : Nat := 1
+  /-- Where it matters what an instruction returns: how many bytes, and of which program. They are left at `retAt`. -/
+  ret : Option (Nat × ByteArray) := none
   deriving Inhabited
 
 def keyAt (t : Nat) : Nat := 126 * 2 ^ 24 + 32 * t
+/-- Where return data goes that somebody will read: behind the clock and the limits (`FX_AT_RET`). -/
+def retAt : Nat := 127 * 2 ^ 24 + 1024
 def ixAt (i : Nat) : Nat := (128 + i) * 2 ^ 24
 def metaAt (t : Nat) : Nat := 192 * 2 ^ 24 + 40 * t
 
@@ -193,15 +199,19 @@ def Lay.withData (L : Lay) (d : ByteArray) : Frame := { L.frame with base := bli
 /-! ## What a call asks for -/
 
 /-- Reading the caller's memory: `n` bytes at an address; which of its accounts has the address that
-lies at `a`; whether the seeds that `n` descriptors describe all give the program `self` an address, and whether one of
+lies at `a`; `n` bytes of records of `sz` bytes each, of which only the first `keep` are asked for; whether the seeds that `n` descriptors describe all give the program `self` an address, and whether one of
 these is an account's; how long an account's data is now. `no` is a call that fails, or is not modelled. -/
 structure Look (m : Type → Type) where
   slice : UInt64 → UInt64 → m ByteArray
+  records : Nat → Nat → UInt64 → UInt64 → m ByteArray
   acct : UInt64 → m Nat
   signers : ByteArray → ByteArray → Nat → m Unit
   signed : ByteArray → ByteArray → Nat → Nat → m Bool
   len : Nat → m Nat
   no : ∀ {α : Type}, String → m α
+
+/-- Records of `sz` bytes without what follows their first `keep`: padding, which a program may leave as it was. -/
+def dropPad (sz keep : Nat) (b : ByteArray) : ByteArray := ⟨(Array.range b.size).map fun j => if j % sz < keep then b.get! j else 0⟩
 
 /-- An inner call. `back`: where the caller's own length of an account is, to be set after it. -/
 structure Call where
@@ -299,7 +309,7 @@ def parseCall (T : Shape) (L : Lay) (rust : Bool) (r1 r2 r3 r4 r5 : UInt64) : m 
   let (kp, mAt, mN, dAt, dN) := if rust then (r1 + 48, u64 h 0, u64 h 16, u64 h 24, u64 h 40)
     else (u64 h 0, u64 h 8, u64 h 16, u64 h 24, u64 h 32)
   req K (mN ≤ 64 ∧ dN ≤ 1024) "instruction"
-  let I ← K.slice r2 (r3 * (if rust then 48 else 56))
+  let I ← K.records (if rust then 48 else 56) 40 r2 (r3 * (if rust then 48 else 56))
   let pid ← K.acct kp
   req K (T.acct pid).exec "program"
   let l ← metasOf K L rust I r3.toNat r2 mAt self S r5.toNat mN.toNat 0 []
@@ -375,6 +385,7 @@ def findKey (T : Shape) (M : Mem) (ts : List Nat) (b : ByteArray) : Option Nat :
 /-- The caller's memory as the machine reads it. `K` has the transaction's addresses. -/
 def machineLook (T : Shape) (K : Mem) (L : Lay) (cfg : AgaveConfig) (M : Mem) (g : GuestMem) : Look Option where
   slice p n := readGuestSlice cfg g p n
+  records sz keep p n := (readGuestSlice cfg g p n).map (dropPad sz keep)
   acct p := (readGuestSlice cfg g p 32).bind (findKey T K (L.slots.toList.map (·.use.t)))
   signers self S n := (signersOf (readGuestSlice cfg g) self S n 0).map fun _ => ()
   signed self S n t := (signersOf (readGuestSlice cfg g) self S n 0).map fun l => l.any fun b => (List.range 32).all fun j => keyOf T K t j = b.get! j
@@ -402,9 +413,9 @@ def giveBack (F : Frame) (cfg : AgaveConfig) (M : Mem) (back : List (Nat × UInt
     | none => g.input.data.get! j.val⟩ } }
   back.foldlM (fun g (t, p) => writeGuestSlice cfg g p (put64 (zeroByteArray 8) 0 (lenOf M t).toUInt64)) g
 
-/-- The system calls of a program entered with `L`, in the frame `F`, on the accounts `M0`: `base`, and inner calls, which
-`run` runs. -/
-def withCalls (T : Shape) (K : Mem) (L : Lay) (F : Frame) (cfg : AgaveConfig) (M0 : Mem) (base : SyscallHandler)
+/-- The system calls of a program entered with `L`, in the frame `F`, on the accounts `M0`, `depth` deep in calls: `base`, inner
+calls, which `run` runs, and `sol_get_stack_height`, which gives the depth for 100 units. -/
+def withCalls (T : Shape) (K : Mem) (L : Lay) (F : Frame) (cfg : AgaveConfig) (M0 : Mem) (depth : Nat) (base : SyscallHandler)
     (run : Call → ByteArray → Mem → Int → Option Ended) : SyscallHandler := fun h s =>
   if h = INVOKE_RUST ∨ h = INVOKE_C then
     let M := F.back M0 s.mem.input.data
@@ -427,6 +438,8 @@ def withCalls (T : Shape) (K : Mem) (L : Lay) (F : Frame) (cfg : AgaveConfig) (M
     match base h s with
     | .cont s' => .cont { s' with returnProgramId := (T.acct L.pid).key.getD .empty }
     | o => o
+  else if h = SYS_SOL_GET_STACK_HEIGHT then
+    if s.cu.toInt < 100 then .halt .outOfCompute s else .cont { s with regs := s.regs.set! 0 depth.toUInt64, cu := Int64.ofInt (s.cu.toInt - 100) }
   else base h s
 
 /-- The handler for a program at a depth of calls, 1 for the transaction's own. -/
@@ -451,7 +464,7 @@ def runProgram (T : Shape) (K : Mem) (Ps : Array Prog) (base : Handlers) (fuel :
     | some P, left + 1 =>
       let L := layOut T (lenOf M) lim uses pid i P.p.version n
       let F := mk L
-      let sys := withCalls T K L F P.p.cfg M (base P (9 - left)) fun c d M cu =>
+      let sys := withCalls T K L F P.p.cfg M (9 - left) (base P (9 - left)) fun c d M cu =>
         runProgram T K Ps base fuel left L.roomOf c.pid c.uses (·.withData d) d.get! d.size M cu
       match runFuel P.p sys fuel (F.entry P M (Int64.ofInt cu)) with
       | .halt .ok s =>
@@ -473,12 +486,24 @@ def Shape.top (T : Shape) (i : Nat) (L : Lay) : Frame :=
 
 def Shape.useOf (T : Shape) (t : Nat) : Use := ⟨t, (T.acct t).signer, (T.acct t).writable⟩
 
-/-- **The transaction's instructions from the `i`-th on.** -/
+/-- The return data `r` in the memory `M`, for whoever called. -/
+def putRet (M : Mem) (r : ByteArray) : Mem := fun a => if retAt ≤ a ∧ a < retAt + r.size then r.get! (a - retAt) else M a
+
+/-- The memory after an instruction that returned `r`: with what the shape says is wanted of it. `none`: it is not as the shape says. -/
+def Shape.keep (T : Shape) (M : Mem) (r : ByteArray × ByteArray) : Option Mem :=
+  match T.ret with
+  | none => some M
+  | some (n, p) => if n ≤ 1024 ∧ r.1.size = n ∧ r.2 = p then some (putRet M r.1) else none
+
+/-- **The transaction's instructions from the `i`-th on**, or the one that a program at depth `T.depth - 1` calls. -/
 def runIxs (T : Shape) (K : Mem) (Ps : Array Prog) (base : Handlers) (fuel : Nat) : Nat → List Ix → Mem → Int → Option Result
   | _, [], M, cu => some (.done M cu)
   | i, x :: xs, M, cu =>
-    match runProgram T K Ps base fuel 9 (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map T.useOf) (T.top i) (T.ixByte K i) x.data.size M cu with
-    | some (.ok M cu _) => runIxs T K Ps base fuel (i + 1) xs M cu
+    match runProgram T K Ps base fuel (10 - T.depth) (fun _ => 2 ^ 24 - 8) x.pid (x.accts.toList.map T.useOf) (T.top i) (T.ixByte K i) x.data.size M cu with
+    | some (.ok M cu r) =>
+      match T.keep M r with
+      | some M => runIxs T K Ps base fuel (i + 1) xs M cu
+      | none => none
     | some (.err r0 cu) => some (.failed i r0 cu)
     | none => none
 

@@ -269,6 +269,20 @@ Together 478 of 510 runs, where before it was none, and no run differs from exec
 
 Not recorded: a transaction that creates, resizes or closes an account, and what a batch cannot record either.
 
+### Traces of single calls
+
+Most transactions that trade are not like any other as a whole: a router's route over three markets, with whatever stands before and after it, is new every time. Its parts are not. So a trace can also be of one instruction, a transaction's own or one that a program calls, together with everything it calls in turn. `TRJITT_SIM_HOST_CALL(h)` among a message's rules says that it is one, entered at stack height `h`; it is recorded, certified, published and looked up like a transaction, and `trjitt_path_run_call` runs it. A swap that a router calls then runs on its trace whatever the rest of the route is.
+
+Three things are different from a transaction:
+
+- **The height.** `sol_get_stack_height` gives a program its depth, and programs act on it: the CPI guard of Token-2022 refuses some transfers only when another program asks for them. The height is part of the structure and of the certificate, and the checker follows the system call, so a trace made at one height is never used at another.
+- **Return data.** The caller can read what a call returned. The tape stores it like the bytes of an account, and the checker compares it: length, content, and which program set it.
+- **The number of calls.** A transaction may have 64 instructions, inner ones included. A trace knows how many calls it makes, and does not hold where there is no room for them.
+
+`certifySubtrace_sound` ([`FissionInvoke.lean`](../Trjitt/Decompile/FissionInvoke.lean)) is the theorem: where the guards of a certified tape of one instruction hold, the program, entered at that height with any budget that covers the tape's units, ends with the tape's accounts, units and return data, or with the recorded error. Outside of it are the runtime's own rules for a call, which the host checks as it does for every other: what rights a caller may pass on, that no program below is on the stack already, how deep calls go, and the balances after it.
+
+`tests/call_path_conformance.c` takes captured transactions apart into the calls they make, at the height and with the units each has there, and executes every call in full as well. On 54 transactions of four venues with 442 calls to programs that somebody signs for, 236 ran on a trace that another call or transaction had left, all outcomes, units, return data and accounts were equal, and the calls at height 1, one after the other, took the units the transactions took. Not recorded were 82 calls that create or close an account, and one whose branch the checker cannot decide.
+
 ### Guards that need not run again
 
 Most guards of a trace ask the same of the same words in every run: that an account is a mint, whose vault it is, that a pool names these addresses. With a memo (`trjitt_path_run_memo`, [`pool_fission_memo.c`](../sim/pool_fission_memo.c)) the engine keeps those words from the last run that held. While the words of an account are unchanged, the guards that depend on them are skipped as one block, and addresses derived from them are not derived again. What the trace itself writes, the clock and the limit of compute units are never in the memo, and an account whose guards cost no more than the comparison is left out.

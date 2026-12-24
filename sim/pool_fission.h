@@ -433,6 +433,7 @@ typedef struct TrjittPathStats {
 #define TRJITT_PATH_BAIL_FULL    102U   /* the store has no room: start another */
 #define TRJITT_PATH_BAIL_UNPROVED 103U  /* the tape was not proved to do what the programs do */
 #define TRJITT_PATH_BAIL_LIMIT   104U   /* the transaction runs out of compute units before its programs end */
+#define TRJITT_PATH_BAIL_CALL    105U   /* a call that ends in an error which is not a program's own, or makes too many calls */
 
 /* `sim`: fee and compute-unit settings, as in `TrjittFissionOptions`. A transaction with TRJITT_SIM_HOST_*
  * rules is of another structure than one without. With both rules the fee is not in the accounts: they are
@@ -490,6 +491,38 @@ void             trjitt_path_memo_stats(const TrjittPathMemo *m, TrjittPathMemoS
 /* `trjitt_path_run` with a memo, and with a stamp for each account or NULL. Without a memo it is `trjitt_path_run`. */
 int  trjitt_path_run_memo(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts, TrjittPathStamp *stamps,
                           const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathOutcome *out);
+
+/* ---- one call and what is below it ----
+ *
+ * A message with TRJITT_SIM_HOST_CALL(h) among its `host_rules` is one instruction, a transaction's own (`h` = 1) or a program that
+ * another one calls (`h` > 1), together with everything it calls in turn. It has both other TRJITT_SIM_HOST_* rules too, its `cu_limit` is what
+ * is left for it, its accounts are the instruction's (each once, the signers first, as they are at that moment) and its program, with the
+ * rights they have in the instruction. It is recorded, published and run like a transaction, and is never of one structure with one, or with a
+ * call at another height: `sol_get_stack_height` gives the programs their own (`certifySubtrace_sound`,
+ * `Trjitt/Decompile/FissionInvoke.lean`). So a swap that a router calls runs on a path whatever the route and the rest of the transaction are.
+ *
+ * Paths end in success or in an error of a program (TRJITT_SIM_IX_ERR_CUSTOM). A path writes return data like an account. The host
+ * checks, as for any call, before: that the caller may give these rights, that no program below is one that is on the stack already (but for
+ * one that calls itself), how deep calls may go; and after: the balances. `room` is how many more instructions the transaction may
+ * have; a path with more calls than that does not hold.
+ *
+ * To look a call up takes its accounts' addresses, owners and lengths, and of those that are programs the lamports and the first 64 bytes. So
+ * a host that has to copy the rest gives `ready`: it is called when there are paths for the structure, before one runs, and may put
+ * other `mem` pointers into the `accts` it passed (which it then has to be able to write to). 0 from it: no path is run. */
+typedef struct TrjittPathCall {
+    int    (*ready)(void *user);    /* in: or NULL */
+    void    *user;
+    uint32_t room;                  /* in: calls it may make */
+    uint32_t n_calls;               /* out: calls it made, at any depth, itself not counted */
+    uint32_t ret_len, pad;          /* what it returned; 0: nothing */
+    uint8_t  ret_program[32];
+    uint8_t  ret[TRJITT_SIM_MAX_RETURN_DATA];
+} TrjittPathCall;
+/* `trjitt_path_run_memo` and `trjitt_path_try` for a call, whose `tx` those two do not take. */
+int  trjitt_path_run_call(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts, TrjittPathStamp *stamps,
+                          const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathCall *call, TrjittPathOutcome *out);
+int  trjitt_path_try_call(TrjittPathStore *s, uint32_t path, const TrjittSimTx *tx, const TrjittPathAccount *accts,
+                          const TrjittSimClock *clock, TrjittPathCall *call, TrjittPathOutcome *out);
 
 /* Record the path `tx` takes on `snap`, which holds `accts` as they are, their programs and the
  * clock. Returns the path's number, or the negated reason (TRJITT_FISSION_BAIL_* or

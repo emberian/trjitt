@@ -27,12 +27,12 @@ def Follows (E : World) (X : XEnv) (c0 : Int) (run : Runner) (lim : Nat → Nat)
 section
 variable {E : World} {F : FEnv} {δ : Nat → Int} {c0 : Int} {τ : XSt} {s : VmState}
 
-theorem withCalls_call {T : FissionCert.Shape} {K : Mem} {L : Lay} {g : Frame} {cfg : AgaveConfig} {M0 : Mem} {base : SyscallHandler} {run : Call → ByteArray → Mem → Int → Option Ended}
+theorem withCalls_call {T : FissionCert.Shape} {K : Mem} {L : Lay} {g : Frame} {cfg : AgaveConfig} {M0 : Mem} {n : Nat} {base : SyscallHandler} {run : Call → ByteArray → Mem → Int → Option Ended}
     {k : UInt32} (hk : k = INVOKE_RUST ∨ k = INVOKE_C) {c : Call} {d : ByteArray} {M' : Mem} {cu : Int} {ret : ByteArray × ByteArray} {m' : GuestMem}
     (hp : parseCall (machineLook T K L cfg (g.back M0 s.mem.input.data) s.mem) T L (k = INVOKE_RUST) (s.getReg 1) (s.getReg 2) (s.getReg 3) (s.getReg 4) (s.getReg 5) = some c)
     (hd : readGuestSlice cfg s.mem c.data c.dataLen = some d) (hc : ¬ s.cu.toInt < c.cost)
     (hr : run c d (g.back M0 s.mem.input.data) (s.cu.toInt - c.cost) = some (.ok M' cu ret)) (hg : giveBack g cfg M' c.back s.mem = some m') :
-    withCalls T K L g cfg M0 base run k s = .cont { s with regs := s.regs.set! 0 0, cu := Int64.ofInt cu, mem := m', returnData := ret.1, returnProgramId := ret.2 } := by
+    withCalls T K L g cfg M0 n base run k s = .cont { s with regs := s.regs.set! 0 0, cu := Int64.ofInt cu, mem := m', returnData := ret.1, returnProgramId := ret.2 } := by
   delta withCalls
   rewrite [if_pos hk]
   dsimp only
@@ -45,12 +45,12 @@ theorem withCalls_call {T : FissionCert.Shape} {K : Mem} {L : Lay} {g : Frame} {
   rewrite [hg]
   exact Eq.refl _
 
-theorem withCalls_err {T : FissionCert.Shape} {K : Mem} {L : Lay} {g : Frame} {cfg : AgaveConfig} {M0 : Mem} {base : SyscallHandler} {run : Call → ByteArray → Mem → Int → Option Ended}
+theorem withCalls_err {T : FissionCert.Shape} {K : Mem} {L : Lay} {g : Frame} {cfg : AgaveConfig} {M0 : Mem} {n : Nat} {base : SyscallHandler} {run : Call → ByteArray → Mem → Int → Option Ended}
     {k : UInt32} (hk : k = INVOKE_RUST ∨ k = INVOKE_C) {s : VmState} {c : Call} {d : ByteArray} {r0 : UInt64} {cu : Int}
     (h1 : parseCall (machineLook T K L cfg (g.back M0 s.mem.input.data) s.mem) T L (k = INVOKE_RUST) (s.getReg 1) (s.getReg 2) (s.getReg 3) (s.getReg 4) (s.getReg 5) = some c)
     (h2 : readGuestSlice cfg s.mem c.data c.dataLen = some d) (h3 : (c.cost : Int) ≤ s.cu.toInt)
     (h4 : run c d (g.back M0 s.mem.input.data) (s.cu.toInt - c.cost) = some (.err r0 cu)) :
-    withCalls T K L g cfg M0 base run k s = .halt .ok { s with regs := s.regs.set! 0 r0, cu := Int64.ofInt cu } := by
+    withCalls T K L g cfg M0 n base run k s = .halt .ok { s with regs := s.regs.set! 0 r0, cu := Int64.ofInt cu } := by
   delta withCalls
   rewrite [if_pos hk]
   dsimp only
@@ -134,10 +134,10 @@ theorem giveBackX_charge (τ0 : XSt) : ∀ (l : List (Nat × UInt64)) (τ : XSt)
       simp only [charge, sr.used, sr.hops, sr.calls]
     · exact Spec.fail
 
-theorem cpiX_spec (hX : XOk E F.X δ) (hF : FOk F) (hD : Distinct F.X.T E.M) (h0 : c0 < 2 ^ 40) {L : Lay} {g : Frame} (hgs : g.spans = F.f.spans) {base : SyscallHandler}
+theorem cpiX_spec (hX : XOk E F.X δ) (hF : FOk F) (hD : Distinct F.X.T E.M) (h0 : c0 < 2 ^ 40) {L : Lay} {g : Frame} (hgs : g.spans = F.f.spans) {n : Nat} {base : SyscallHandler}
     {run : Runner} {mrun : Call → ByteArray → Mem → Int → Option Ended} (hrun : ∀ c : Call, Follows E F.X c0 run L.roomOf c.pid c.uses (mrun c))
     (h : Sim F E c0 τ s) {k : UInt32} (hi : At F s (.callSyscall k)) (hk : k = INVOKE_RUST ∨ k = INVOKE_C) :
-    Spec E (cpiX F L run τ (k = INVOKE_RUST)) (Lands F E (withCalls F.X.T E.M L g F.P.p.cfg E.M1 base mrun) c0 τ s) := by
+    Spec E (cpiX F L run τ (k = INVOKE_RUST)) (Lands F E (withCalls F.X.T E.M L g F.P.p.cfg E.M1 n base mrun) c0 τ s) := by
   unfold cpiX
   refine Spec.bind (pin_spec hX h 1) fun a ha => Spec.bind (pin_spec hX ha.2.1 2) fun b hb => Spec.bind (pin_spec hX hb.2.1 3) fun c hc =>
     Spec.bind (pin_spec hX hc.2.1 4) fun d hd => Spec.bind (pin_spec hX hd.2.1 5) fun e he => ?_
@@ -158,7 +158,7 @@ theorem cpiX_spec (hX : XOk E F.X δ) (hF : FOk F) (hD : Distinct F.X.T E.M) (h0
     have htick := h.tick (by omega)
     have hcu := h.cu
     have hacu : (Contract.args s).cu.toInt = s.cu.toInt - 1 := htick.2
-    have hcall := withCalls_err (T := F.X.T) (K := E.M) (L := L) (g := g) (cfg := F.P.p.cfg) (M0 := E.M1) (base := base) (run := mrun) hk (s := Contract.args s) (c := q) (d := dB) (r0 := r.1) (cu := c0 - charge E r.2)
+    have hcall := withCalls_err (T := F.X.T) (K := E.M) (L := L) (g := g) (cfg := F.P.p.cfg) (M0 := E.M1) (n := n) (base := base) (run := mrun) hk (s := Contract.args s) (c := q) (d := dB) (r0 := r.1) (cu := c0 - charge E r.2)
       (by
         rw [show (Contract.args s).mem = s.mem from rfl, hback]
         rw [show (Contract.args s).getReg 1 = a.1 from ha.1, show (Contract.args s).getReg 2 = b.1 from hb.1, show (Contract.args s).getReg 3 = c.1 from hc.1,
@@ -246,7 +246,7 @@ theorem cpiX_spec (hX : XOk E F.X δ) (hF : FOk F) (hD : Distinct F.X.T E.M) (h0
 theorem runProgram_prog {T : FissionCert.Shape} {K : Mem} {Ps : Array Prog} {base : Handlers} {fuel left : Nat} {lim : Nat → Nat} {pid : Nat} {uses : List Use} {mk : Lay → Frame} {d : Nat → UInt8} {n : Nat}
     {M : Mem} {cu : Int} {i : Nat} {P : Prog} (h1 : (T.acct pid).prog = some i) (h2 : Ps[i]? = some P) {L : Lay} (hL : layOut T (lenOf M) lim uses pid i P.p.version n = L) :
     runProgram T K Ps base fuel (left + 1) lim pid uses mk d n M cu =
-      match runFuel P.p (withCalls T K L (mk L) P.p.cfg M (base P (9 - left)) fun c d M cu => runProgram T K Ps base fuel left L.roomOf c.pid c.uses (·.withData d) d.get! d.size M cu)
+      match runFuel P.p (withCalls T K L (mk L) P.p.cfg M (9 - left) (base P (9 - left)) fun c d M cu => runProgram T K Ps base fuel left L.roomOf c.pid c.uses (·.withData d) d.get! d.size M cu)
         fuel ((mk L).entry P M (Int64.ofInt cu)) with
       | .halt .ok s =>
         if s.getReg 0 = 0 then (settle L ((mk L).back M s.mem.input.data)).map fun M => .ok M s.cu.toInt (s.returnData, s.returnProgramId)
@@ -513,14 +513,14 @@ theorem program_spec {X : XEnv} (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps 
         have hcu : (Int64.ofInt (c0 - charge E τ)).toInt = c0 - charge E τ := by
           rw [Int64.toInt_ofInt, Int.bmod_def, show ((Int64.size : Nat) : Int) = 2 ^ 64 from rfl]
           split <;> omega
-        generalize hF0 : ({ X := X, P := P, pi := i, f := f, cx := ctxOf P f, cpi := fun _ _ => fail "no calls", self := (X.T.acct pid).key.getD .empty } : FEnv) = F0
+        generalize hF0 : ({ X := X, P := P, pi := i, f := f, cx := ctxOf P f, cpi := fun _ _ => fail "no calls", self := (X.T.acct pid).key.getD .empty, height := 9 - left } : FEnv) = F0
         have a1 : F0.X = X := by rw [← hF0]
         have a2 : F0.P = P := by rw [← hF0]
         have a3 : F0.f = f := by rw [← hF0]
         have a4 : F0.cx = ctxOf P f := by rw [← hF0]
         have a5 : F0.pi = i := by rw [← hF0]
         have a6 : F0.self = (X.T.acct pid).key.getD .empty := by rw [← hF0]
-        generalize hF : ({ X := X, P := P, pi := i, f := f, cx := ctxOf P f, cpi := cpiX F0 L (program X fuel left none), self := (X.T.acct pid).key.getD .empty } : FEnv) = F
+        generalize hF : ({ X := X, P := P, pi := i, f := f, cx := ctxOf P f, cpi := cpiX F0 L (program X fuel left none), self := (X.T.acct pid).key.getD .empty, height := 9 - left } : FEnv) = F
         have b1 : F.X = X := by rw [← hF]
         have b2 : F.P = P := by rw [← hF]
         have b3 : F.f = f := by rw [← hF]
@@ -528,11 +528,12 @@ theorem program_spec {X : XEnv} (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps 
         have b5 : F.pi = i := by rw [← hF]
         have b6 : F.self = (X.T.acct pid).key.getD .empty := by rw [← hF]
         have b7 : F.cpi = cpiX F0 L (program X fuel left none) := by rw [← hF]
+        have b8 : F.height = 9 - left := by rw [← hF]
         clear hF hF0
         have hPm : P ∈ X.Ps := Array.mem_of_getElem? hPs
         have fok0 : FOk F0 := ⟨by rw [a4, a2, a3], by rw [a3]; exact hfok, by rw [a1, a3]; exact hfwin⟩
         have fok : FOk F := ⟨by rw [b4, b2, b3], by rw [b3]; exact hfok, by rw [b1, b3]; exact hfwin⟩
-        generalize hsys : (withCalls X.T E.M L (mk L) P.p.cfg Mc (base P (9 - left)) fun c d M cu => runProgram X.T E.M X.Ps base n left L.roomOf c.pid c.uses (·.withData d) d.get! d.size M cu) = sys
+        generalize hsys : (withCalls X.T E.M L (mk L) P.p.cfg Mc (9 - left) (base P (9 - left)) fun c d M cu => runProgram X.T E.M X.Ps base n left L.roomOf c.pid c.uses (·.withData d) d.get! d.size M cu) = sys
         have H : Hyp F (E.at Mc) δ sys c0 := {
           xok := by rw [b1]; exact at_xok hX
           fok := fok
@@ -562,14 +563,14 @@ theorem program_spec {X : XEnv} (hX : XOk E X δ) (hC : CallsOk E X) (hP : E.Ps 
                 rw [hs1]; exact e1
               · obtain ⟨q1, q2, q3⟩ := e3 cs hcs
                 exact ⟨q1, fun j hj => at_good.mpr (q2 j hj), q3⟩
-            have := cpiX_spec (F := F0) (E := E.at Mc) (c0 := c0) (by rw [a1]; exact at_xok hX) fok0 (by rw [a1]; exact hD) h0 (L := L) (g := mk L) (by rw [a3]; exact g1) (base := base P (9 - left)) hfol
+            have := cpiX_spec (F := F0) (E := E.at Mc) (c0 := c0) (by rw [a1]; exact at_xok hX) fok0 (by rw [a1]; exact hD) h0 (L := L) (g := mk L) (by rw [a3]; exact g1) (n := 9 - left) (base := base P (9 - left)) hfol
               (hs.cast (by rw [a1, b1]) (by rw [a2, b2]) (by rw [a3, b3])) (k := k) ⟨by rw [a2, ← b2]; exact hi.lt, by rw [a2, ← b2]; exact hi.insn⟩ hk
             rw [a1, a2] at this
             rw [← hsys]
             exact this.mono fun n h => h.cast (by rw [a1, b1]) (by rw [a2, b2]) (by rw [a3, b3])
           sys := by
             rw [← hsys, ← b2]
-            exact sysFor_withCalls (by rw [b1, b2]; exact hB P hPm _) (by rw [b6, hpid]) }
+            exact sysFor_withCalls (by rw [b1, b2]; exact hB P hPm _) (by rw [b6, hpid]) b8 }
         have hent := entry_sim (F := F) (E := E) (τ := τ) (c0 := c0) (Mc := Mc) (g := mk L) (pad := pad) fok (by rw [b3]; exact g1) (by rw [b3]; exact g2) (by rw [b3]; exact g3) (by rw [b3]; exact g4) (by rw [b3]; exact g5)
           (by rw [b3, b1]; exact g6) (by rw [b1]; exact hA) hcu
         rw [b2, b3] at hent

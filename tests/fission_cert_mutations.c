@@ -37,11 +37,11 @@ typedef struct { uint64_t *w; uint64_t n, consts, n_consts, ops, n_ops, calls, n
 
 /* Where the constants and operations are. */
 static void find(Cert *c) {
-    uint64_t at = 14U + 12U * c->w[7];
-    for (uint64_t k = 0U; k < c->w[8]; k++) at += 4U + (c->w[at + 1U] + 7U) / 8U + (c->w[at + 2U] + 7U) / 8U + 2U * c->w[at + 3U];
-    at += c->w[9] * 6U;
-    c->consts = at; c->n_consts = c->w[10]; c->ops = at + c->n_consts; c->n_ops = c->w[11];
-    c->calls = c->ops + 2U * c->n_ops; c->n_calls = c->w[12];
+    uint64_t at = 21U + 12U * c->w[14];
+    for (uint64_t k = 0U; k < c->w[15]; k++) at += 4U + (c->w[at + 1U] + 7U) / 8U + (c->w[at + 2U] + 7U) / 8U + 2U * c->w[at + 3U];
+    at += c->w[16] * 6U;
+    c->consts = at; c->n_consts = c->w[17]; c->ops = at + c->n_consts; c->n_ops = c->w[18];
+    c->calls = c->ops + 2U * c->n_ops; c->n_calls = c->w[19];
 }
 
 /* The guard on the limit: its operand is a LEU whose right side is the LOAD of the word after the clock. */
@@ -60,7 +60,7 @@ static int64_t limit_guard(const Cert *c) {
 /* A store of 0 to the lamports of an account without data. */
 static int of_no_account(const Cert *c, uint64_t i) {
     const uint64_t *o = &c->w[c->ops + 2U * i], slot = o[1] >> 56, off = (o[1] >> 32) & 0xFFFFFFU, v = (o[0] >> 16) & 0xFFFFU;
-    return (o[0] & 255U) == STORE && off == 0U && slot < c->w[7] && c->w[14U + 12U * slot + 2U] == 0U && v < c->n_consts && c->w[c->consts + v] == 0U;
+    return (o[0] & 255U) == STORE && off == 0U && slot < c->w[14] && c->w[21U + 12U * slot + 2U] == 0U && v < c->n_consts && c->w[c->consts + v] == 0U;
 }
 
 /* A word of a derivation: which one it is, how many seed bytes, or an operand. Its index in `w`, or -1. */

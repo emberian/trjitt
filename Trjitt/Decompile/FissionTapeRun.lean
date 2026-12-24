@@ -112,7 +112,8 @@ theorem sysCall_keeps (k : UInt32) : Spec E (sysCall F τ k) fun τ' => Keeps τ
   delta sysCall
   refine Spec.ite (fun _ => copy true) fun _ => Spec.ite (fun _ => copy false) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ =>
     Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ =>
-    Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.fail
+    Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ => Spec.ite (fun _ => ?_) fun _ =>
+    Spec.ite (fun _ => ?_) fun _ => Spec.fail
   · unfold sysSet
     refine Spec.bind (pin_keeps 3) fun q h => ?_
     dsimp only
@@ -214,6 +215,7 @@ theorem sysCall_keeps (k : UInt32) : Spec E (sysCall F τ k) fun τ' => Keeps τ
   · unfold sysSha
     exact Spec.bind (pin_keeps 1) fun q1 h1 => Spec.bind (pin_keeps 2) fun q2 h2 => Spec.bind (pin_keeps 3) fun q3 h3 => Spec.guard fun _ =>
       Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => (hashTo_keeps _ _ _ _).mono fun _ h => ((h1.trans h2).trans h3).trans h
+  · exact Spec.pure ((charged_keeps _).trans (put_keeps _ _))
 
 theorem putOuts_keeps (j at' : Nat) : ∀ (l : List Nat) (τ : XSt), Spec E (applyCall.putOuts j F at' l τ) fun τ' => Keeps τ τ' := by
   intro l
@@ -550,7 +552,7 @@ theorem Goes.trans {τ1 τ2 : XSt} {s1 : VmState} {k : Nat} (h : ∀ fuel, runFu
 
 theorem applyCall_charge {c : CanonCall} {τ1 : XSt} {own : Nat} {r0 k : Atom} {rs : Array (Option Atom)} {pc : Nat}
     (h : SameRest { τ with stack := τ.stack.filter fun o _ => o < own, stk0 := min τ.stk0 own } τ1) (hu : τ1.used = τ.used) :
-    charge E { τ1 with regs := rs, pc := pc, used := τ1.used + 1, calls := k :: τ1.calls, ret := none } = charge E τ + 1 + (k.val E).toNat := by
+    charge E { τ1 with regs := rs, pc := pc, used := τ1.used + 1, calls := k :: τ1.calls } = charge E τ + 1 + (k.val E).toNat := by
   have h1 := h.hops
   have h2 := h.calls
   simp only at h1 h2
@@ -586,6 +588,7 @@ structure Called (F : FEnv) (E : World) (c : CanonCall) (own : Nat) (quiet : Boo
   same : ∀ g q, (g = .stack ∧ own ≤ q) ∨ (∃ i o, i < c.spec.outs.size ∧
       Sym.storeRegion F.cx c.spec.outs[i]!.1 c.spec.outs[i]!.2.bytes = some (g, o) ∧ o ≤ q ∧ q < o + c.spec.outs[i]!.2.bytes.toNat) ∨
     bytesOf s2.mem g q = bytesOf s.mem g q
+  rd : s2.returnData = s.returnData ∧ s2.returnProgramId = s.returnProgramId
 
 theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : Nat} {quiet fine : Bool} (hi : At F s (.callImm tgt))
     (ht : tgt < F.P.p.numSlots ∧ F.P.p.insns[tgt]!.isNone = false) (hd : τ.frames.size + 1 < F.P.p.cfg.maxCallDepth) {r10 : UInt64}
@@ -714,8 +717,9 @@ theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : N
       have hi2 : i < c.spec.outs.size := hi'
       rw [getElem!_pos _ i (by simpa using hi2)] at hv
       simp at hv
-    same := fun g q => .inr (.inr rfl) }
-  obtain ⟨s2, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15, q16⟩ := callee_sound (sys := sys) hC' hrel hrun (by
+    same := fun g q => .inr (.inr rfl)
+    rd := ⟨rfl, rfl⟩ }
+  obtain ⟨s2, q1, q2, q3, qr, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15, q16⟩ := callee_sound (sys := sys) hC' hrel hrun (by
     show _ ≤ (s.cu - 1).toInt; rw [ht1.2]; omega)
   have run2 : ∀ fuel, runFuel F.P.p sys (k' + 1 + fuel) s = runFuel F.P.p sys fuel s2 := fun fuel => by
     rw [show k' + 1 + fuel = (k' + fuel) + 1 by omega, runFuel, hstep]
@@ -724,6 +728,7 @@ theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : N
   exact {
     cu := by rw [q2]; show (s.cu - 1).toInt - _ = _; rw [ht1.2]
     pc := q3
+    rd := qr
     nframes := by rw [q4]; exact h.nframes.symm
     frames := fun i hi' => q5 i (by show i < τ.frames.size; rw [← h.nframes]; exact hi')
     nregs := q6
@@ -756,8 +761,8 @@ theorem called_sim (h : Sim F E c0 τ s) {c : CanonCall} {own k' : Nat} {quiet :
     (s' : SameRest { τ with stack := τ.stack.filter fun o _ => o < own, stk0 := min τ.stk0 own } τ1) (m' : MemRel F E τ1 (bytesOf s2.mem) Mc)
     {a0 ak : Atom} (ha0 : a0.val E = E.T.getD c.at' 0) (hak : (ak.val E).toNat = k') {rs : Array (Option Atom)} (hrs : rs.size = 11)
     (hget : ∀ i, i < 11 → rs.getD i none = if i = 0 then (if quiet then none else some a0) else if i < 6 then none else τ.regs.getD i none) :
-    charge E { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls, ret := none } = charge E τ + 1 + k' ∧
-    Sim F E c0 { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls, ret := none } s2 := by
+    charge E { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls } = charge E τ + 1 + k' ∧
+    Sim F E c0 { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls } s2 := by
   have hcharge := applyCall_charge (E := E) (c := c) (r0 := a0) (k := ak) (rs := rs) (pc := τ1.pc + 1) s' s'.used
   rw [hak] at hcharge
   have sframes : τ1.frames = τ.frames := s'.frames
@@ -795,7 +800,13 @@ theorem called_sim (h : Sim F E c0 τ s) {c : CanonCall} {own k' : Nat} {quiet :
     cu := by rw [hq.cu, hcharge]; omega
     shape := hq.shape
     mem := ⟨Mc, m'.stack, m'.heap, m'.pad, m'.input, m'.acct, m'.out⟩
-    ret := fun cs hc => by cases hc }
+    ret := fun cs hc => by
+      have e1 : τ1.ret = τ.ret := s'.ret.1
+      have e2 : τ1.retPid = τ.retPid := s'.ret.2
+      have hc : τ1.ret = some cs := hc
+      show _ ∧ _ ∧ s2.returnProgramId = τ1.retPid
+      rw [hq.rd.1, hq.rd.2, e2]
+      exact h.ret cs (e1 ▸ hc) }
 
 theorem applyCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hC : CallsOk E F.X) (hPs : F.X.Ps[F.pi]? = some F.P) (h : Sim F E c0 τ s)
     {tgt j : Nat} (hi : At F s (.callImm tgt)) (ht : tgt < F.P.p.numSlots ∧ F.P.p.insns[tgt]!.isNone = false)

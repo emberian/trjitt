@@ -378,6 +378,8 @@ structure FEnv where
   cpi : XSt → Bool → TM Next
   /-- The program's address. -/
   self : ByteArray
+  /-- How deep in calls it is. -/
+  height : Nat := 1
 
 def XSt.reg (τ : XSt) (r : Reg) : TM Atom :=
   match τ.regs.getD r.toNat none with
@@ -1144,7 +1146,7 @@ def applyCall (F : FEnv) (τ : XSt) (j : Nat) : TM XSt := do
   let r0 ← node (.raw c.at')
   let k ← node (.raw (c.at' + 1 + c.spec.outs.size))
   let rs := (List.range 6).foldl (fun a i => a.set! i none) τ.regs
-  return { τ with regs := rs.set! 0 (if quiet then none else some r0), pc := τ.pc + 1, used := τ.used + 1, calls := k :: τ.calls, ret := none }
+  return { τ with regs := rs.set! 0 (if quiet then none else some r0), pc := τ.pc + 1, used := τ.used + 1, calls := k :: τ.calls }
 where
   /-- The callee's results, in its caller's cells. -/
   putOuts (F : FEnv) (at' : Nat) : List Nat → XSt → TM XSt
@@ -1327,6 +1329,18 @@ def knownSlice (F : FEnv) (τ : XSt) (ptr len : UInt64) : TM (List UInt8) :=
   if len = 0 then pure [] else
     match Sym.readRegion F.cx ptr len with
     | some (r, o) => knownBytes F τ (.flat r o) len.toNat
+    | none => fail s!"fault at {τ.pc}: slice {ptr}"
+
+/-- A slice of records of `sz` bytes, without what follows their first `keep` (`dropPad`): nothing has to be known of that. -/
+def knownRecords (F : FEnv) (τ : XSt) (sz keep : Nat) (ptr len : UInt64) : TM (List UInt8) :=
+  if len = 0 then pure [] else
+    match Sym.readRegion F.cx ptr len with
+    | some (r, o) => do
+      let cs ← ofExcept (readCells F τ (.flat r o) 0 len.toNat)
+      let ks ← concCells F (len.toNat + 1) (cs.mapIdx fun j c => if j % sz < keep then c else .k 0)
+      match constBytes ks with
+      | some bs => pure bs
+      | none => fail "bytes not known"
     | none => fail s!"fault at {τ.pc}: slice {ptr}"
 
 /-- The `n` descriptors at `sp`. -/
@@ -1617,6 +1631,9 @@ def enter (τ : XSt) (r10 : Atom) (tgt : Nat) : XSt :=
   { τ.put 10 r10 with
     used := τ.used + 1, frames := τ.frames.push ⟨g 6, g 7, g 8, g 9, g 10, τ.pc + 1⟩, pc := tgt }
 
+/-- `sol_get_stack_height`. -/
+def sysHeight (F : FEnv) (τ : XSt) : XSt := (τ.charged 100).put 0 (.k F.height.toUInt64)
+
 def sysCall (F : FEnv) (τ : XSt) (h : UInt32) : TM XSt :=
   if h = SYS_SOL_MEMCPY then sysCopy F true τ
   else if h = SYS_SOL_MEMMOVE then sysCopy F false τ
@@ -1633,6 +1650,7 @@ def sysCall (F : FEnv) (τ : XSt) (h : UInt32) : TM XSt :=
   else if h = SYS_SOL_GET_RETURN_DATA then sysGetRet F τ
   else if h = SYS_SOL_LOG_DATA then sysLogData F τ
   else if h = SYS_SOL_SHA256 then sysSha F τ
+  else if h = SYS_SOL_GET_STACK_HEIGHT then pure (sysHeight F τ)
   else fail s!"system call {h} at {τ.pc}"
 
 def callee (F : FEnv) (τ : XSt) (r10 : Atom) (tgt : Nat) : TM (Option Nat) :=

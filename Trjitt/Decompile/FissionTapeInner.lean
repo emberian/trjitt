@@ -123,6 +123,7 @@ def someKey (X : XEnv) (t : Nat) : List (List Cell) → TM Bool
 
 def checkLook (F : FEnv) (L : Lay) (τ : XSt) : Look TM where
   slice p n := do return ⟨(← knownSlice F τ p n).toArray⟩
+  records sz keep p n := do return ⟨(← knownRecords F τ sz keep p n).toArray⟩
   acct p := whoseKey F τ (L.slots.toList.map (·.use.t)) p
   signers self S n := do let _ ← signersX F τ self S n 0
   signed self S n t := do someKey F.X t (← signersX F τ self S n 0)
@@ -318,7 +319,7 @@ def program (X : XEnv) (fuel : Nat) : Nat → Option (Lay → Frame) → Runner
         let L := layOut X.T (lenIn ls) lim uses pid i P.p.version ds.length
         let f := frameFor top L
         ensure (frameOk X f top.isNone lim uses ∧ L.dataOff + ds.length ≤ f.base.size) "frame layout"
-        let F0 : FEnv := { X := X, P := P, pi := i, f := f, cx := ctxOf P f, cpi := fun _ _ => fail "no calls", self := (X.T.acct pid).key.getD .empty }
+        let F0 : FEnv := { X := X, P := P, pi := i, f := f, cx := ctxOf P f, cpi := fun _ _ => fail "no calls", self := (X.T.acct pid).key.getD .empty, height := 9 - left }
         let F : FEnv := { F0 with cpi := cpiX F0 L (program X fuel left none) }
         let t ← run F fuel { τ with
           pc := P.p.entryPc, regs := f.regs.map (some ∘ .k), frames := #[], stack := {}, stk0 := f.stack, heap := {}, ret := some [], retPid := .empty

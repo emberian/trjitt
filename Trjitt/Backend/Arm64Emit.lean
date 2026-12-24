@@ -672,6 +672,36 @@ def measureSlotRangeWords (ir : PackedIrProg) (env : EmitEnv) (pc endPc : Nat) :
   else 0
 termination_by endPc - pc
 
+/-- `n` more than `measureSlotRangeWords`. The compiled code is a loop: a block can be as long as the text, and a stack that grows with it runs out. -/
+def measureSlotRangeFrom (ir : PackedIrProg) (env : EmitEnv) (pc endPc n : Nat) : Nat :=
+  if h : pc < endPc then
+    let op := ir.getSlot pc
+    let stride := opSlotStride op
+    have : endPc - (pc + stride) < endPc - pc := by have := opSlotStride_pos op; omega
+    match selectPair64 ir (fixedFrame4K env.ver env.cfg) pc endPc op with
+    | some _ => measureSlotRangeFrom ir env (pc + 2) endPc (n + 1)
+    | none => measureSlotRangeFrom ir env (pc + stride) endPc (n + measureOpWords env pc op)
+  else n
+termination_by endPc - pc
+
+theorem measureSlotRangeFrom_eq (ir : PackedIrProg) (env : EmitEnv) (pc endPc n : Nat) : measureSlotRangeFrom ir env pc endPc n = n + measureSlotRangeWords ir env pc endPc := by
+  rw [measureSlotRangeFrom, measureSlotRangeWords]
+  split
+  · dsimp only
+    have := opSlotStride_pos (ir.getSlot pc)
+    split
+    · rw [measureSlotRangeFrom_eq, Nat.add_assoc]
+    · rw [measureSlotRangeFrom_eq, Nat.add_assoc]
+  · rfl
+termination_by endPc - pc
+decreasing_by all_goals omega
+
+def measureSlotRangeLoop (ir : PackedIrProg) (env : EmitEnv) (pc endPc : Nat) : Nat := measureSlotRangeFrom ir env pc endPc 0
+
+@[csimp] theorem measureSlotRangeWords_eq_loop : @measureSlotRangeWords = @measureSlotRangeLoop := by
+  funext ir env pc endPc
+  rw [measureSlotRangeLoop, measureSlotRangeFrom_eq, Nat.zero_add]
+
 /-- Single-source emission loop over slot range `[pc, endPc)` directly into `CodeBuf`. -/
 def emitSlotRangeToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) (pc endPc : Nat) : CodeBuf :=
   if h : pc < endPc then
@@ -765,6 +795,20 @@ def emitSharedEdgeToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView)
 def measureSlicesWords (ir : PackedIrProg) (env : EmitEnv) : List MachSlice → Nat
   | [] => 0
   | sl :: rest => measureSliceWords ir env sl + measureSlicesWords ir env rest
+
+def measureSlicesFrom (ir : PackedIrProg) (env : EmitEnv) : List MachSlice → Nat → Nat
+  | [], n => n
+  | sl :: rest, n => measureSlicesFrom ir env rest (n + measureSliceWords ir env sl)
+
+theorem measureSlicesFrom_eq (ir : PackedIrProg) (env : EmitEnv) : ∀ (l : List MachSlice) (n : Nat), measureSlicesFrom ir env l n = n + measureSlicesWords ir env l
+  | [], _ => rfl
+  | sl :: rest, n => by rw [measureSlicesFrom, measureSlicesFrom_eq ir env rest, measureSlicesWords, Nat.add_assoc]
+
+def measureSlicesLoop (ir : PackedIrProg) (env : EmitEnv) (l : List MachSlice) : Nat := measureSlicesFrom ir env l 0
+
+@[csimp] theorem measureSlicesWords_eq_loop : @measureSlicesWords = @measureSlicesLoop := by
+  funext ir env l
+  rw [measureSlicesLoop, measureSlicesFrom_eq, Nat.zero_add]
 
 def emitSlicesToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) : List MachSlice → CodeBuf
   | [] => b

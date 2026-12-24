@@ -68,6 +68,7 @@ static void put_back(const Call *k) {
 }
 static TrjittNativeCtx *context(const Call *k, int mapped, int leaf) {
     const Run *r = k->r; TrjittNativeCtx *c = &hc.native; heap_len = r->heap; memcpy(rent, r->rent, 24U); calls = 0;
+    vm.level = 0; vm.lv[0].pid = r->pid; vm.ret_n = 0U;     /* return data names the program that set it */
     memset(&hc, 0, offsetof(TrjittNativeCtx, region_guess)); memset((char *)&hc + sizeof(TrjittNativeCtx), 0, sizeof(hc) - sizeof(TrjittNativeCtx));
     c->regs[1] = 0x400000000ULL; c->regs[2] = r->r2; c->regs[10] = 0x200001000ULL; c->cu = (int64_t)r->units;
     c->stack_ptr = c->stack_wptr = stack; c->stack_len = c->stack_wlen = STACK; c->heap_ptr = c->heap_wptr = heap; c->heap_len = c->heap_wlen = heap_len;

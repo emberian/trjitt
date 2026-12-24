@@ -238,6 +238,28 @@ Together 478 of 510 runs, where before it was none, and no run differs from exec
 
 Not recorded: a transaction that creates, resizes or closes an account, and what a batch cannot record either.
 
+### Guards that need not run again
+
+Most guards of a trace ask the same of the same words in every run: that an account is a mint, whose vault it is, that a pool names these addresses. With a memo (`trjitt_path_run_memo`, [`pool_fission_memo.c`](../sim/pool_fission_memo.c)) the engine keeps those words from the last run that held. While the words of an account are unchanged, the guards that depend on them are skipped as one block, and addresses derived from them are not derived again. What the trace itself writes, the clock and the limit of compute units are never in the memo, and an account whose guards cost no more than the comparison is left out.
+
+The words themselves are compared, so the caller promises nothing, and it does not matter which fork an account is from. A caller that has names for the states of its accounts can pass stamps instead (`TrjittPathStamp`). They are trusted, and gain little.
+
+[`GuardMemo.lean`](../Trjitt/Decompile/GuardMemo.lean) proves that a run which leaves out what an earlier run found gives what the whole run gives (`memoRun_eq`), so a certified trace still does what the programs do (`guardSplit_memo_sound`). That the generated blocks leave out just that is not proved; the generator is C. Blocks are written for x86-64 only.
+
+Nanoseconds per transaction, lookup included, on one isolated Zen 5 core at 4 GHz (23 December 2026, the best of many short stretches, traces not certified in this run):
+
+| Case | without | with a memo | with stamps |
+|---|---:|---:|---:|
+| PumpSwap, repeated, 3 transactions | 491 to 631 | 372 to 496 | 362 to 496 |
+| Meteora, repeated, 1 transaction | 573 | 448 | 442 |
+| Concentrated liquidity, repeated, 3 transactions | 483 to 592 | 382 to 426 | 379 to 422 |
+| Prop AMM, repeated, 8 transactions | 1,325 to 1,374 | 1,173 to 1,219 | 1,234 to 1,278 |
+| PumpSwap, two users in turn, 3 short traces | 511 to 624 | 502 to 618 | |
+| PumpSwap, two users in turn, 4 long traces | 1,962 to 2,141 | 1,151 to 1,227 | |
+| Prop AMM, two users in turn, 8 transactions | 1,326 to 1,385 | 1,159 to 1,210 | |
+
+A transaction that no trace holds for finds that out later with a memo, in the worst case measured 1.2 microseconds later; executing it in full takes hundreds. A trace takes about twice the memory for code.
+
 ### The certificate
 
 The recorder is C and not proved. What it records is checked. Once it has a tape, `trjitt_path_record` hands it to `trjitt_certify_fission_tape`, with the ELF files of the programs and the *shape* of the transaction: its accounts (address where it is fixed, owner, length, rights), its instructions, and which of their bytes vary. The checker runs the whole transaction symbolically on the tape's own values. It lays out each program's input itself, follows the calls programs make to each other to any depth, the System program's transfers and account creations inside them, return data, address derivation, sysvars and logs. It accepts only if the tape's guards decide every branch, address and division, and its stores, result and units are the transaction's. The recorder's hints are not trusted.

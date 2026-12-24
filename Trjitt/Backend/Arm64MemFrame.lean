@@ -98,11 +98,11 @@ theorem push_run {k : Nat} (o : At base k z t) (hc : Sub k [(push' 30#5 13#5 (Bi
 
 /-- **One slice.** Either nothing serves it, or `xTmp1` is its host address. -/
 theorem find_run {k n : Nat} (wr : Bool) {rv : BitVec 5} (o : At base k z t) (I : In ver env L m F z0 z t) (hrv : rv ≠ 31#5) (hrv' : rv ∉ ([13#5, 14#5, 15#5, 16#5, 17#5, 30#5, 31#5] : List (BitVec 5)))
-    (h1 : Sub k [(movR 13#5 rv ⟨by decide, hrv⟩).op]) (h2 : Sub (k + 1) [encodeBl (dist 26 (k + 1) (lk wr))]) (h3 : Sub (k + 2) [encodeCbz64 13#5 (dist 19 (k + 2) 238)]) (hk : k + 2 < 426)
+    (h1 : Sub k [(movR 13#5 rv ⟨by decide, hrv⟩).op]) (h2 : Sub (k + 1) [encodeBl (dist 26 (k + 1) (lk wr))]) (h3 : Sub (k + 2) [encodeCbz64 13#5 (dist 19 (k + 2) 238)]) (hk : k + 2 < 430)
     {va : UInt64} (hv : z0.G rv = va.toBitVec) (hn : (z0.G 4#5).toNat = n) (h0 : 0 < n) (hlt : n < 4096) (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
     Go t (fun u => ∃ z', In ver env L m F z0 z' u ∧ ((At base 238 z' u) ∨ (At base (k + 3) z' u ∧ WinPtr L m va.toNat n wr (z'.G 13#5) ∧ z'.G 16#5 = z.G 16#5))) := by
   refine Go.trans (o.code [movR 13#5 rv ⟨by decide, hrv⟩] h1 ⟨trivial, trivial⟩) fun t1 o1 => ?_
-  refine Go.trans (At.bl o1 (j := lk wr) h2 ⟨by show k + 1 < 426; omega, by cases wr <;> decide⟩) fun t2 o2 => ?_
+  refine Go.trans (At.bl o1 (j := lk wr) h2 ⟨by show k + 1 < 430; omega, by cases wr <;> decide⟩) fun t2 o2 => ?_
   have o2 : At base (lk wr) ⟨up (up z.G 13#5 (z.G rv)) 30#5 (base.at (k + 2)), z.F, z.M⟩ t2 := o2
   generalize hz2 : (⟨up (up z.G 13#5 (z.G rv)) 30#5 (base.at (k + 2)), z.F, z.M⟩ : Sy) = z2 at o2
   have hG : z2.G = up (up z.G 13#5 (z.G rv)) 30#5 (base.at (k + 2)) := by rw [← hz2]
@@ -151,12 +151,12 @@ theorem pop_run {k : Nat} (o : At base k z t) (hc : Sub k [(pop' 30#5 13#5 2#7).
 
 /-- The routine refused: the host is behind it with the registers it came with. -/
 def Refused (env : HostEnv) (base : Site) (z0 : Sy) (u : ArmState) : Prop :=
-  ∃ z', At base 426 z' u ∧ Same [14#5, 15#5, 16#5, 17#5] z0.G z'.G ∧ Quiet48 env z0 z'.M
+  ∃ z', At base 430 z' u ∧ Same [14#5, 15#5, 16#5, 17#5] z0.G z'.G ∧ Quiet48 env z0 z'.M
 
 /-- **The way out without an answer.** -/
 theorem miss_run (o : At base 238 z t) (I : In ver env L m F z0 z t) : Go t (Refused env base z0) := by
   refine Go.trans (pop_run o (by decide +kernel) I.ready.align I.sp I.saved) fun t1 ⟨z1, o1, hM, h30, h13, h31, s1⟩ => ?_
-  refine Go.mono (At.b o1 (j := 426) (by decide +kernel)) fun u o2 => ⟨z1, o2, fun rn hn => ?_, by rw [hM]; exact I.mem⟩
+  refine Go.mono (At.b o1 (j := 430) (by decide +kernel)) fun u o2 => ⟨z1, o2, fun rn hn => ?_, by rw [hM]; exact I.mem⟩
   by_cases e1 : rn = 13#5
   · subst e1; exact h13
   by_cases e2 : rn = 30#5

@@ -62,7 +62,7 @@ abbrev lclob : List (BitVec 5) := [13#5, 14#5, 15#5, 17#5]
 
 /-- The first word of the routine for slices to write, or to read; and the one behind its search. -/
 def lk (wr : Bool) : Nat := if wr then 329 else 240
-def lkEnd (wr : Bool) : Nat := if wr then 424 else 327
+def lkEnd (wr : Bool) : Nat := if wr then 428 else 327
 def tbl (wr : Bool) : BitVec 7 := if wr then 10#7 else 0#7
 
 /-- What it leaves in `xTmp1`. -/

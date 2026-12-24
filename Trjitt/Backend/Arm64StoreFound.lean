@@ -63,7 +63,7 @@ inductive WritesTo (L : HostLayout) (m : GuestMem) (v : UInt64) (w : MemWidth) (
 /-- **The store search decides the guest's store.** -/
 theorem store_found (hm : GuestMapped ver env L m s) (w : MemWidth) (v : UInt64) :
     match storeAll [viewOf L m .stack, viewOf L m .input, viewOf L m .heap]
-        (rawFrom L m.extRegions.size 0) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) with
+        (rawTable L m.extRegions.size) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) with
     | .hit h => WritesTo L m v w h
     | .refuse => ∀ (cfg : AgaveConfig) (x : UInt64), cfg.enableStackFrameGaps = false →
         m.storeWithCfg cfg w v x = none
@@ -95,10 +95,10 @@ theorem store_found (hm : GuestMapped ver env L m s) (w : MemWidth) (v : UInt64)
   by_cases s3 : InRegion (viewOf L m .heap).vm (viewOf L m .heap).len v.toBitVec (BitVec.ofNat 64 w.bytes.toNat)
   · simp only [List.find?_cons, s1, s2, s3, decide_true, decide_false]; exact flat .heap (by decide) s3
   simp only [List.find?_cons, List.find?_nil, s1, s2, s3, decide_false]
-  cases hf : storeFind v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) (rawFrom L m.extRegions.size 0) with
+  cases hf : storeFind v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) (rawTable L m.extRegions.size) with
   | cow => trivial
   | hit h =>
-    obtain ⟨i, hi, hw, hfl, _, hlen, hin, hh⟩ := find_hit hm m.extRegions.size 0 (by omega) (by omega) hf
+    obtain ⟨i, hi, hw, hfl, _, hlen, hin, hh⟩ := find_hit hm hf
     rw [hn] at hin hlen
     exact .ext i hi hw hfl hlen hin hh (fun cfg x hc => by rw [store_ext hg hc hi x hin, ite_eq_left hw])
   | refuse =>

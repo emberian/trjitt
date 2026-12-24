@@ -74,7 +74,7 @@ theorem Entry.move {t' : ArmState} {z' : Sy} (E : Entry ver env L c vm F n z t) 
     r4 := (hs _ (by decide)).trans E.r4 }
 
 /-- Nothing was touched yet. -/
-theorem refuse_now {z' : Sy} {u : ArmState} (o : At base 426 z' u) (hs : Same [14#5, 15#5, 16#5, 17#5] z0.G z'.G) (hM : z'.M = z0.M) : Refused env base z0 u :=
+theorem refuse_now {z' : Sy} {u : ArmState} (o : At base 430 z' u) (hs : Same [14#5, 15#5, 16#5, 17#5] z0.G z'.G) (hM : z'.M = z0.M) : Refused env base z0 u :=
   ⟨z', o, hs, fun a _ _ => congrFun hM a⟩
 
 /-- A slice that is found does not wrap. -/

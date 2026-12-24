@@ -781,7 +781,7 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img
     have sp := same 31#5 (by decide)
     have wu := (hw u ou.at'.1).append.2
     rw [memWords_length] at wu
-    obtain ⟨k2, t, g', r2, T⟩ := trampolineHelper H base (j + 426) F fixed u (vm := vm) (hash := hash) ou.at'.2 ou.err (CheckSPAlignment_of_r_sp_eq sp hsp) wu hwf
+    obtain ⟨k2, t, g', r2, T⟩ := trampolineHelper H base (j + 430) F fixed u (vm := vm) (hash := hash) ou.at'.2 ou.err (CheckSPAlignment_of_r_sp_eq sp hsp) wu hwf
       (hm.frame (fun o ho a h1 h2 => quiet a (by have hd := (hm.owned_sep o ho).2; unfold HostSpan.disjoint at hd; omega)
           (by have hd := (hm.owned_sep o ho).1; unfold HostSpan.disjoint HostEnv.ctxSpan at hd; dsimp only at hd; unfold Hint; omega))
         (fun i hi => quiet _ (by rw [hwf.ctx_add (by omega)]; omega) (by unfold Hint; rw [hwf.ctx_add (by omega)]; omega)))

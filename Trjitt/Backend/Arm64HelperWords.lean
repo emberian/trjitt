@@ -31,7 +31,7 @@ theorem loadWords_emitted (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (hg 
 
 theorem storeWords_emitted (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
     emitSlowMemHelperToBuf b ver cfg true = b.emitArm64Words (storeHelperWords ver) := by
-  unfold emitSlowMemHelperToBuf storeHelperWords storeEnterWords guardWords storeLookupWords probeWords storeTableWords storeLoopWords storeMissWords
+  unfold emitSlowMemHelperToBuf storeHelperWords storeEnterWords guardWords storeLookupWords probeWords storeTableWords storeSearchWords storeEntryWords storeMissWords
     storeLeaveWords cowWords cowHeadWords saveWords restoreWords cowTailWords tailWords
   simp only [hg, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_true, List.cons_append, List.nil_append, List.append_assoc, CodeBuf.emitArm64Words,
     emitWords_append, tableFill_emitted _ ver cfg hg]

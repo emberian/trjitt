@@ -52,7 +52,7 @@ def stageWords (k q : Nat) (n : BitVec 12) (l : List I) (last : List (BitVec 32)
 
 theorem stage_run {n : BitVec 12} (hc : ∀ {r G M} (v : BitVec 64), Inv r G M → Inv r (up G xTmp2 v) M)
     (hb : ∀ {r z}, Inv (r + n.toNat) z.G z.M → pre l z ∧ Inv r (exec l z).G (exec l z).M ∧ (exec l z).G xTmp2 = z.G xTmp2) (hq : l.length = q)
-    {last : List (BitVec 32)} (o : At base k z t) (hs : Sub k (stageWords k q n l last)) (hk : k + q + 3 + last.length ≤ 426)
+    {last : List (BitVec 32)} (o : At base k z t) (hs : Sub k (stageWords k q n l last)) (hk : k + q + 3 + last.length ≤ 430)
     (hr : z.G xTmp2 = BitVec.ofNat 64 r) (hr' : r < 4096) (I0 : Inv r z.G z.M) :
     Go t (fun u => ∃ z' , Inv (if r < n.toNat then r else r - n.toNat) z'.G z'.M ∧ z'.G xTmp2 = BitVec.ofNat 64 (if r < n.toNat then r else r - n.toNat) ∧
       At base (if r < n.toNat then k + q + 3 + last.length else k + q + 3) z' u) := by
@@ -63,7 +63,7 @@ theorem stage_run {n : BitVec 12} (hc : ∀ {r G M} (v : BitVec 64), Inv r G M �
   have cc : (exec [cmpI xTmp2 n] z).F Cond.cc = some (decide (r < n.toNat)) := by
     refine (cc_of _ _).trans ?_
     rw [hr, nat64 hr', imm_toNat]
-  refine Go.trans (At.bc o1 (j := k + l.length + 3 + last.length) s1.tail cc ⟨by show k + 1 < 426; omega, hk⟩) fun u2 o2 => ?_
+  refine Go.trans (At.bc o1 (j := k + l.length + 3 + last.length) s1.tail cc ⟨by show k + 1 < 430; omega, hk⟩) fun u2 o2 => ?_
   by_cases h : r < n.toNat
   · simp only [h, decide_true, ↓reduceIte] at o2 ⊢
     exact Go.refl ⟨exec [cmpI xTmp2 n] z, I0, hr, o2⟩
@@ -75,7 +75,7 @@ theorem stage_run {n : BitVec 12} (hc : ∀ {r G M} (v : BitVec 64), Inv r G M �
 
 /-- A loop of rounds of `w` bytes. -/
 theorem loop_run {l16 : List I} {w : BitVec 12} (hw : 0 < w.toNat) (hc : ∀ {r G M} (v : BitVec 64), Inv r G M → Inv r (up G xTmp2 v) M)
-    (hb : ∀ {r z}, Inv (r + w.toNat) z.G z.M → pre l16 z ∧ Inv r (exec l16 z).G (exec l16 z).M ∧ (exec l16 z).G xTmp2 = z.G xTmp2) (hq : l16.length = q) (hk : k + q + 4 ≤ 426)
+    (hb : ∀ {r z}, Inv (r + w.toNat) z.G z.M → pre l16 z ∧ Inv r (exec l16 z).G (exec l16 z).M ∧ (exec l16 z).G xTmp2 = z.G xTmp2) (hq : l16.length = q) (hk : k + q + 4 ≤ 430)
     (hs : Sub k (stageWords k q w l16 [encodeB (dist 26 (k + q + 3) k)])) : ∀ (r : Nat) {z : Sy} {t : ArmState}, At base k z t →
     z.G xTmp2 = BitVec.ofNat 64 r → r < 4096 → Inv r z.G z.M →
     Go t (fun u => ∃ z' r', At base (k + q + 4) z' u ∧ r' < w.toNat ∧ z'.G xTmp2 = BitVec.ofNat 64 r' ∧ Inv r' z'.G z'.M) := by
@@ -100,7 +100,7 @@ theorem loop_run {l16 : List I} {w : BitVec 12} (hw : 0 < w.toNat) (hc : ∀ {r 
 structure Laid (k q16 q : Nat) (l16 : List I) (one : MemWidth → List I) : Prop where
   len16 : l16.length = q16
   len   : ∀ w, (one w).length = q
-  fits  : k + q16 + 4 + 4 * (q + 3) ≤ 426
+  fits  : k + q16 + 4 + 4 * (q + 3) ≤ 430
   pair  : Sub k (stageWords k q16 16#12 l16 [encodeB (dist 26 (k + q16 + 3) k)])
   b8    : Sub (k + q16 + 4) (stageWords (k + q16 + 4) q 8#12 (one .b8) [])
   b4    : Sub (k + q16 + 4 + (q + 3)) (stageWords (k + q16 + 4 + (q + 3)) q 4#12 (one .b4) [])
@@ -112,7 +112,7 @@ theorem rounds_run {q16 : Nat} {l16 : List I} {one : MemWidth → List I} (K : K
     (hr : z.G xTmp2 = BitVec.ofNat 64 r) (hr' : r < 4096) (I0 : Inv r z.G z.M) :
     Go t (fun u => ∃ z', At base (k + q16 + 4 + 4 * (q + 3)) z' u ∧ Inv 0 z'.G z'.M) := by
   have fits := L.fits
-  have one : ∀ {k' r' : Nat} (w : MemWidth) (n : BitVec 12) {z : Sy} {t : ArmState}, n.toNat = w.bytes.toNat → k' + q + 3 ≤ 426 → Sub k' (stageWords k' q n (one w) []) →
+  have one : ∀ {k' r' : Nat} (w : MemWidth) (n : BitVec 12) {z : Sy} {t : ArmState}, n.toNat = w.bytes.toNat → k' + q + 3 ≤ 430 → Sub k' (stageWords k' q n (one w) []) →
       At base k' z t → z.G xTmp2 = BitVec.ofNat 64 r' → r' < 2 * n.toNat → r' < 4096 → Inv r' z.G z.M →
       Go t (fun u => ∃ z' r'', At base (k' + (q + 3)) z' u ∧ r'' < n.toNat ∧ z'.G xTmp2 = BitVec.ofNat 64 r'' ∧ Inv r'' z'.G z'.M) := by
     intro k' r' w n z t hn hk hs o hr h2 h3 i0
@@ -156,7 +156,7 @@ theorem body_append {a b : Nat} {l l' : List I} (h : ∀ {r z}, Inv (r + a) z.G 
 def four (l : List I) : List I := l ++ (l ++ (l ++ l))
 
 /-- **All rounds, the long ones first.** -/
-theorem long_run {q16 q64 : Nat} {l16 : List I} {one : MemWidth → List I} (K : Keeps Inv l16 one) (h64 : (four l16).length = q64) (hk : k + q64 + 4 ≤ 426)
+theorem long_run {q16 q64 : Nat} {l16 : List I} {one : MemWidth → List I} (K : Keeps Inv l16 one) (h64 : (four l16).length = q64) (hk : k + q64 + 4 ≤ 430)
     (hs : Sub k (stageWords k q64 64#12 (four l16) [encodeB (dist 26 (k + q64 + 3) k)])) (L : Laid (k + q64 + 4) q16 q l16 one) (o : At base k z t)
     (hr : z.G xTmp2 = BitVec.ofNat 64 r) (hr' : r < 4096) (I0 : Inv r z.G z.M) :
     Go t (fun u => ∃ z', At base (k + q64 + 4 + q16 + 4 + 4 * (q + 3)) z' u ∧ Inv 0 z'.G z'.M) := by

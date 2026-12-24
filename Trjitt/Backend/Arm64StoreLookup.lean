@@ -5,7 +5,7 @@ import Trjitt.Backend.Arm64Lookup
 # The address lookup of the ARM64 store helper
 
 `storeLookup` runs words 9 to 71 of the store helper, the point the copy-on-write callback retries
-from: the writable views of stack, input and heap, then the ext-region walk.
+from: the writable views of stack, input and heap, then the search of the ext-region table.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
@@ -20,13 +20,12 @@ open Trjitt.Backend.Arm64HostOracle (add_toNat read_congr)
 
 /-- Load the table bounds; an empty table refuses the store. -/
 def storeTableWords : List (BitVec 32) :=
-  [encodeLdp64Signed xCallDepth xFrameTop xCtx 33#7, encodeCbz64 xFrameTop 32#19,
-   encodeAddReg64 xFrameTop xCallDepth xFrameTop 0#2 5#6]
+  [encodeLdp64Signed xCallDepth xFrameTop xCtx 33#7, encodeCbz64 xFrameTop 32#19]
 
 /-- Words 9 to 71 of the store helper without stack-frame gaps. -/
 def storeLookupWords : List (BitVec 32) :=
   probeWords 2#16 25#7 60 ++ (probeWords 4#16 29#7 50 ++ (probeWords 3#16 27#7 40 ++
-    (storeTableWords ++ storeLoopWords)))
+    (storeTableWords ++ (storeSearchWords ++ storeEntryWords))))
 
 /-- What the store lookup reads: the store views of the flat regions (length 0 when the region is
     read-only) and the ext-region table with flags. -/
@@ -41,6 +40,7 @@ structure StoreTables (s : ArmState) (stack input heap : Entry) (tab : BitVec 64
   table_at  : read_mem_bytes 16 (r (.GPR xCtx) s + 0x108#64) s =
                 (BitVec.ofNat 64 es.length ++ tab).cast (by decide)
   table_len : tab.toNat + 32 * es.length < 2 ^ 64
+  sorted    : ∀ j k (hj : j < es.length) (hk : k < es.length), j ≤ k → es[j].vm.toNat ≤ es[k].vm.toNat
   entries   : ∀ k (hk : k < es.length), StoreEntryIs s (tab + BitVec.ofNat 64 (32 * k))
                 es[k].vm es[k].len es[k].host es[k].flags
 
@@ -49,7 +49,7 @@ theorem StoreTables.keep {s t : ArmState} {st inp hp : Entry} {tab : BitVec 64}
     (hx : r (.GPR xCtx) t = r (.GPR xCtx) s) : StoreTables t st inp hp tab es := by
   have rd : ∀ n a, n < 2 ^ 64 → read_mem_bytes n a t = read_mem_bytes n a s :=
     fun n a hn => read_congr hn (fun k _ => congrFun hm _)
-  refine ⟨h.stack_vm, h.input_vm, h.heap_vm, ?_, ?_, ?_, ?_, h.table_len, fun k hk =>
+  refine ⟨h.stack_vm, h.input_vm, h.heap_vm, ?_, ?_, ?_, ?_, h.table_len, h.sorted, fun k hk =>
     ⟨⟨(rd _ _ (by decide)).trans (h.entries k hk).pair, (rd _ _ (by decide)).trans (h.entries k hk).host⟩,
       (rd _ _ (by decide)).trans (h.entries k hk).flags⟩⟩
   all_goals rw [hx, rd _ _ (by decide)]
@@ -95,20 +95,19 @@ theorem Ended.probe {base : BitVec 64} {i j d : Nat} {s : ArmState} {e : Entry} 
     have c' : Cur base restMask s (i + 10) t := c.widen (by decide)
     exact (rest t c').after c'
 
-/-- The table walk from its setup words. -/
+/-- **The table search from its setup words**, for a sorted table of any length. Entries may overlap. -/
 theorem storeTable (base : BitVec 64) (i : Nat) (es : List StoreEntry) (tab : BitVec 64) (s : ArmState)
     (hpc : r .PC s = wordAddr base i) (herr : r .ERR s = .None)
-    (hws : HasWords base i s (storeTableWords ++ storeLoopWords))
+    (hws : HasWords base i s (storeTableWords ++ (storeSearchWords ++ storeEntryWords)))
     (hlen : tab.toNat + 32 * es.length < 2 ^ 64)
     (hb : read_mem_bytes 16 (r (.GPR xCtx) s + 0x108#64) s =
       (BitVec.ofNat 64 es.length ++ tab).cast (by decide))
+    (hsort : ∀ j k (hj : j < es.length) (hk : k < es.length), j ≤ k → es[j].vm.toNat ≤ es[k].vm.toNat)
     (hes : ∀ k (hk : k < es.length), StoreEntryIs s (tab + BitVec.ofNat 64 (32 * k))
       es[k].vm es[k].len es[k].host es[k].flags) :
-    match storeFind (r (.GPR xWin0) s) (r (.GPR xWin1) s) es with
-    | .hit h => ∃ t, Cur base restMask s (i + 40) t ∧ r (.GPR xTmp1) t = h
-    | .cow => ∃ t, Cur base restMask s (i + 44) t
-    | .refuse => ∃ t, Cur base restMask s (i + 33) t := by
+    StoreDone base restMask (i + 12) s (storeFind (r (.GPR xWin0) s) (r (.GPR xWin1) s) es) := by
   obtain ⟨hw, hl⟩ := hws.append
+  obtain ⟨hl, he⟩ := hl.append
   obtain ⟨s1, c1, g1, _, p1, l1⟩ := (Cur.start hpc herr).step (j := i + 1)
     (stepSpec_ldp64Signed _ (wordAddr base i) xCallDepth xFrameTop xCtx 33#7 (by decide) (by decide) (by decide))
     ⟨hpc, hw 0 (by decide), fun h => absurd h (by decide)⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
@@ -123,36 +122,36 @@ theorem storeTable (base : BitVec 64) (i : Nat) (es : List StoreEntry) (tab : Bi
       rw [Nat.mod_eq_of_lt (by omega)] at h
       exact List.eq_nil_of_length_eq_zero (by simpa using h)
     subst this
-    obtain ⟨s2, c2, _⟩ := c1.step (j := i + 33) b1 ⟨c1.pc, c1.fetch (hw 1 (by decide))⟩ (fun u hu => by
+    obtain ⟨s2, c2, _⟩ := c1.step (j := i + 12 + 21) b1 ⟨c1.pc, c1.fetch (hw 1 (by decide))⟩ (fun u hu => by
       rw [hu, l1', ite_eq_left hz]; exact branch19 base (i + 1) 32 (by decide))
     exact ⟨s2, c2.widen (by decide)⟩
+  have h0 : 0 < es.length := Nat.pos_of_ne_zero fun h => hz (by rw [h])
   obtain ⟨s2, c2, g2, _⟩ := c1.step (j := i + 2) b1 ⟨c1.pc, c1.fetch (hw 1 (by decide))⟩ (fun u hu => by
     rw [hu, l1', ite_eq_right hz]; exact wordAddr_succ _ _)
-  obtain ⟨s3, c3, g3, _, e3⟩ := c2.step (j := i + 3)
-    (stepSpec_addReg64Lsl _ (wordAddr base (i + 2)) xFrameTop xCallDepth xFrameTop 5#6
-      (by decide) (by decide) (by decide))
-    ⟨c2.pc, c2.fetch (hw 2 (by decide))⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
-  rw [g2.gpr _ (by decide), g2.gpr _ (by decide), p1', l1'] at e3
-  have x3 : r (.GPR xCallDepth) s3 = tab :=
-    (g3.gpr _ (by decide)).trans ((g2.gpr _ (by decide)).trans p1')
-  have m3 : s3.mem = s.mem := c3.frame.mem_eq_of_pure
-  have h := storeWalk base (i + 3) es s3 c3.pc c3.frame.err (hl.keep c3)
-    (by
-      rw [e3, x3, BitVec.toNat_add, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
-        show (5#6 : BitVec 6).toNat = 5 from rfl, Nat.shiftLeft_eq]
-      omega)
-    (fun k hk => by
-      rw [x3]
-      exact ⟨⟨(read_congr (by decide) (fun j _ => congrFun m3 _)).trans (hes k hk).pair,
-        (read_congr (by decide) (fun j _ => congrFun m3 _)).trans (hes k hk).host⟩,
-        (read_congr (by decide) (fun j _ => congrFun m3 _)).trans (hes k hk).flags⟩)
-  rw [c3.frame.gpr xWin0 (by decide), c3.frame.gpr xWin1 (by decide)] at h
-  have c3' : Cur base restMask s (i + 3) s3 := c3.widen (by decide)
+  have c2 : Cur base restMask s (i + 2) s2 := c2.widen (by decide)
+  let key : Nat → BitVec 64 := fun k => if h : k < es.length then es[k].vm else 0#64
+  have hkey : ∀ k (h : k < es.length), key k = es[k].vm := fun k h => dite_eq_left h
+  have keys : Keys s tab es.length key :=
+    ⟨fun k hk => (read16_split' (hes k hk).pair).trans (hkey k hk).symm, fun j k hjk hk => by
+      rw [hkey j (by omega), hkey k hk]; exact hsort j k (by omega) hk hjk, by omega⟩
+  obtain ⟨t, k, ct, ⟨hk, e1, e2⟩, xt⟩ := storeSearch base (i + 2) c2.pc c2.frame.err (hl.keep c2)
+    (keys.keep c2.frame.mem_eq_of_pure) h0 ((g2.gpr _ (by decide)).trans p1') ((g2.gpr _ (by decide)).trans l1')
+  have ct : Cur base restMask s (i + 12) t := c2.then ct
+  have mt : t.mem = s.mem := ct.frame.mem_eq_of_pure
+  rw [c2.frame.gpr xWin0 (by decide)] at e1 e2
+  rw [hkey k hk] at e1
+  have h := storeEntry base (i + 12) t ct.pc ct.frame.err (HasWords.keep he ct) (e := es[k]) (by
+    rw [xt]
+    exact ⟨⟨(read_congr (by decide) (fun j _ => congrFun mt _)).trans (hes k hk).pair,
+      (read_congr (by decide) (fun j _ => congrFun mt _)).trans (hes k hk).host⟩,
+      (read_congr (by decide) (fun j _ => congrFun mt _)).trans (hes k hk).flags⟩)
+  rw [ct.frame.gpr xWin0 (by decide), ct.frame.gpr xWin1 (by decide)] at h
+  rw [storeFind_at hk e1 fun j hj hkj => by have := e2 j hkj hj; rwa [hkey j hj] at this]
   revert h
-  cases storeFind (r (.GPR xWin0) s) (r (.GPR xWin1) s) es with
-  | hit h0 => rintro ⟨u, cu, hu⟩; exact ⟨u, c3'.then (cu.widen (by decide)), hu⟩
-  | cow => rintro ⟨u, cu⟩; exact ⟨u, c3'.then (cu.widen (by decide))⟩
-  | refuse => rintro ⟨u, cu⟩; exact ⟨u, c3'.then (cu.widen (by decide))⟩
+  cases es[k].find (r (.GPR xWin0) s) (r (.GPR xWin1) s) with
+  | hit h0 => rintro ⟨u, cu, hu⟩; exact ⟨u, ct.then (cu.widen (by decide)), hu⟩
+  | cow => rintro ⟨u, cu⟩; exact ⟨u, ct.then (cu.widen (by decide))⟩
+  | refuse => rintro ⟨u, cu⟩; exact ⟨u, ct.then (cu.widen (by decide))⟩
 
 /-- **The store lookup.** -/
 theorem storeLookup (base : BitVec 64) (j : Nat) (s : ArmState)
@@ -189,7 +188,7 @@ theorem storeLookup (base : BitVec 64) (j : Nat) (s : ArmState)
     rwa [v2, n2] at h
   have k3 := k2.then k3
   obtain ⟨v3, n3, h3⟩ := at0 k3
-  have h := storeTable base (j + 30) es tab t3 k3.pc k3.frame.err (w4.keep k3) h3.table_len h3.table_at h3.entries
+  have h := storeTable base (j + 30) es tab t3 k3.pc k3.frame.err (w4.keep k3) h3.table_len h3.table_at h3.sorted h3.entries
   rw [v3, n3] at h
   exact h
 

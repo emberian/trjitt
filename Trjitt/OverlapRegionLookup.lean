@@ -1,5 +1,6 @@
 import Trjitt.Backend.X64TablePick
-import Trjitt.Backend.Arm64ExtWalk
+import Trjitt.Backend.Arm64ExtFastSim
+import Trjitt.Backend.Arm64StoreLookup
 
 /-!
 # Region lookup when table entries overlap
@@ -17,12 +18,14 @@ piece would be an access violation, and the pieces overlap:
 one account, all of an account's entries translating an address alike. `glue` is the table the host
 builds, piece by piece, and `glue_coherent` shows it is one.
 
-Which entry serves an access depends on the lookup: the x86-64 search takes the last entry that
-starts at or below the address, its fast path first tries the entry of the previous access, and the
-ARM64 helper walks to the first entry that holds the access. Soundness is therefore stated for every
-entry that holds the access, and `x64_pick` and `arm64_load` instantiate it. Only the x86-64 search
-also gets a store to marked chunks through (`last_direct`); `first_match_refuses_marked` shows that
-the ARM64 store walk does not, so a host must not split accounts there.
+Which entry serves an access depends on the lookup. Both targets try a guessed entry first, and then
+search for the last entry that starts at or below the address. The ARM64 load helper behind the search
+walks to the first entry that holds the access. Soundness is therefore stated for every entry that
+holds the access, and `x64_pick`, `arm64_load` and `arm64_overlap_load_last` instantiate it.
+
+A store to marked chunks must also get through. The last entry at or below the address is the direct one
+(`last_direct`), and `arm64_overlap_store_last_direct` is that for the words of the ARM64 store helper.
+`first_match_refuses_marked` shows why a store must not take the first entry that holds it.
 -/
 
 namespace Trjitt.OverlapRegionLookup
@@ -341,6 +344,135 @@ theorem arm64_load (h : CoherentOverlappingTable accts t) (hA : A ∈ accts) {v 
     have hs := List.find?_some hf
     have hh : Holds e v.toNat n.toNat := inRegion_iff.mp (of_decide_eq_true hs)
     exact ⟨_, rfl, overlap_lookup_load_sound h hA he hk hin hh⟩
+
+/-- A table entry as the ARM64 store helper reads it. -/
+def armStoreEntry (e : ExtEntry) : StoreEntry := { armEntry e with flags := e.flags }
+
+theorem sorted_le (h : CoherentOverlappingTable accts t) {j k : Nat} (hj : j < t.length) (hk : k < t.length) (hjk : j ≤ k) :
+    t[j].vmAddr.toNat ≤ t[k].vmAddr.toNat := by
+  rcases Nat.eq_or_lt_of_le hjk with rfl | hlt
+  · exact Nat.le_refl _
+  · exact (List.pairwise_iff_getElem.mp h.sorted j k hj hk hlt).1
+
+/-- Some entry starts at or below an access inside an account. -/
+theorem exists_below (h : CoherentOverlappingTable accts t) (hA : A ∈ accts) (hk : 0 < k) (hin : A.Inside a k) :
+    ∃ e ∈ t, e.vmAddr.toNat ≤ a := by
+  obtain ⟨h1, h2⟩ := hin
+  obtain ⟨e0, he0, hv0, _⟩ := h.head A hA (by unfold Account.stop at h2; omega)
+  exact ⟨e0, he0, by omega⟩
+
+/-- The store helper decides by the last entry that starts at or below the address. -/
+theorem storeFind_last (h : CoherentOverlappingTable accts t) {v n : BitVec 64} {i : Nat} (hl : LastAt t v.toNat i) :
+    ∃ hi : i < t.length, storeFind v n (t.map armStoreEntry) = (armStoreEntry t[i]).find v n := by
+  obtain ⟨hi, h1, h2⟩ := hl
+  refine ⟨hi, ?_⟩
+  rw [storeFind_at (k := i) (by simpa using hi) (.inr (by rw [List.getElem_map]; exact h1)) fun j hj hij => by
+    rw [List.getElem_map]; exact h2 j (by simpa using hj) hij]
+  simp
+
+section
+open Trjitt.Tactics.LnsymSim Trjitt.Tactics.FrameSpec Trjitt.Emit.Arm64Encoder Trjitt.Emit.MemAndCallSim
+open Trjitt.Emit.Arm64BranchFrames Trjitt.Backend.Arm64IsaLemmas
+
+/-- The table part of the ARM64 store helper at word `i`, entered at `s` with the address in `xWin0`, the width in `xWin1` and the
+    table `t` in memory. It leaves at word `i + 40` with the host address in `xTmp1`, at `i + 44` for the host call, and at `i + 33`
+    to refuse the store. -/
+structure ArmStore (base : BitVec 64) (i : Nat) (s : ArmState) (t : List ExtEntry) (tab : BitVec 64) : Prop where
+  pc    : r .PC s = wordAddr base i
+  err   : r .ERR s = .None
+  words : HasWords base i s (storeTableWords ++ (storeSearchWords ++ storeEntryWords))
+  small : tab.toNat + 32 * t.length < 2 ^ 64
+  table : read_mem_bytes 16 (r (.GPR xCtx) s + 0x108#64) s = (BitVec.ofNat 64 t.length ++ tab).cast (by decide)
+  entry : ∀ k (hk : k < t.length), StoreEntryIs s (tab + BitVec.ofNat 64 (32 * k)) t[k].vmAddr t[k].len t[k].hostPtr t[k].flags
+
+variable {base : BitVec 64} {i : Nat} {s : ArmState} {tab : BitVec 64}
+
+/-- The helper runs to the exit of the last entry that starts at or below the address, and that entry holds the store. -/
+theorem arm64_store_run (S : ArmStore base i s t tab) (h : CoherentOverlappingTable accts t) (hA : A ∈ accts)
+    (hk : 0 < (r (.GPR xWin1) s).toNat) (hk8 : (r (.GPR xWin1) s).toNat ≤ 8)
+    (hin : A.Inside (r (.GPR xWin0) s).toNat (r (.GPR xWin1) s).toNat) :
+    ∃ k, LastAt t (r (.GPR xWin0) s).toNat k ∧ ∃ hk : k < t.length, Holds t[k] (r (.GPR xWin0) s).toNat (r (.GPR xWin1) s).toNat ∧
+      StoreDone base restMask (i + 12) s ((armStoreEntry t[k]).find (r (.GPR xWin0) s) (r (.GPR xWin1) s)) := by
+  obtain ⟨k, hl⟩ := lastAt_exists (exists_below h hA hk hin)
+  obtain ⟨hi, hh⟩ := last_holds h hA hk hk8 hin hl
+  obtain ⟨_, hf⟩ := storeFind_last h (n := r (.GPR xWin1) s) hl
+  have run := storeTable base i (t.map armStoreEntry) tab s S.pc S.err S.words (by simpa using S.small)
+    (by simpa using S.table) (fun j k hj hk hjk => by
+      simp only [List.getElem_map]; exact sorted_le h (by simpa using hj) (by simpa using hk) hjk)
+    (fun k hk => by simp only [List.getElem_map]; exact S.entry k (by simpa using hk))
+  rw [hf] at run
+  exact ⟨k, hl, hi, hh, run⟩
+
+/-- **A direct store on ARM64**: where the last entry at or below the address takes stores directly, the helper leaves with the
+    account's own host address. -/
+theorem arm64_store_direct (S : ArmStore base i s t tab) (h : CoherentOverlappingTable accts t) (hA : A ∈ accts)
+    (hk : 0 < (r (.GPR xWin1) s).toNat) (hk8 : (r (.GPR xWin1) s).toNat ≤ 8)
+    (hin : A.Inside (r (.GPR xWin0) s).toNat (r (.GPR xWin1) s).toNat)
+    (hd : ∀ k, LastAt t (r (.GPR xWin0) s).toNat k → ∃ hk : k < t.length, Direct t[k]) :
+    ∃ u, Cur base restMask s (i + 40) u ∧ r (.GPR xTmp1) u = A.host + (r (.GPR xWin0) s - A.base) := by
+  obtain ⟨k, hl, hi, hh, run⟩ := arm64_store_run S h hA hk hk8 hin
+  obtain ⟨_, hd⟩ := hd k hl
+  unfold StoreEntry.find at run
+  rw [ite_eq_right (show ¬ (r (.GPR xWin0) s).toNat < (armStoreEntry t[k]).vm.toNat from Nat.not_lt.mpr hh.1),
+      ite_eq_left (show InRegion (armStoreEntry t[k]).vm (armStoreEntry t[k]).len _ _ from inRegion_iff.mpr hh), ite_eq_left (show (armStoreEntry t[k]).flags &&& 3 = 1 from hd)] at run
+  obtain ⟨u, cu, hu⟩ := run
+  exact ⟨u, cu, hu.trans (overlap_lookup_load_sound h hA (List.getElem_mem hi) hk hin hh)⟩
+
+/-- **A store is never refused on ARM64.** For a store of up to 8 bytes inside a writable account the helper either leaves with the
+    account's own host address, and then every byte is in a marked chunk, or it calls the host. -/
+theorem arm64_overlap_store (S : ArmStore base i s t tab) (h : CoherentOverlappingTable accts t) (hA : A ∈ accts)
+    (hw : A.writable = true) (hk : 0 < (r (.GPR xWin1) s).toNat) (hk8 : (r (.GPR xWin1) s).toNat ≤ 8)
+    (hin : A.Inside (r (.GPR xWin0) s).toNat (r (.GPR xWin1) s).toNat) :
+    (∃ u, Cur base restMask s (i + 40) u ∧ r (.GPR xTmp1) u = A.host + (r (.GPR xWin0) s - A.base) ∧
+      ∀ b, (r (.GPR xWin0) s).toNat ≤ b → b < (r (.GPR xWin0) s).toNat + (r (.GPR xWin1) s).toNat → A.MarkedAt b) ∨
+    ∃ u, Cur base restMask s (i + 44) u := by
+  obtain ⟨k, hl, hi, hh, run⟩ := arm64_store_run S h hA hk hk8 hin
+  have hm := List.getElem_mem hi
+  by_cases hd : Direct t[k]
+  · have only : ∀ j, LastAt t (r (.GPR xWin0) s).toNat j → ∃ hj : j < t.length, Direct t[j] := fun j hj => by
+      have : j = k := by
+        rcases Nat.lt_trichotomy j k with hlt | he | hgt
+        · have := hj.2.2 k hi hlt; have := hl.2.1; omega
+        · exact he
+        · have := hl.2.2 j hj.1 hgt; have := hj.2.1; omega
+      subst this; exact ⟨hi, hd⟩
+    obtain ⟨u, cu, hu⟩ := arm64_store_direct S h hA hk hk8 hin only
+    exact .inl ⟨u, cu, hu, overlap_lookup_store_marks_all_chunks h hA hm hin hh hd⟩
+  · have ht : (armStoreEntry t[k]).flags &&& 3 = 2 := (pieceOf_of_holds h hA hm hk hin hh).traps hd hw
+    unfold StoreEntry.find at run
+    rw [ite_eq_right (show ¬ (r (.GPR xWin0) s).toNat < (armStoreEntry t[k]).vm.toNat from Nat.not_lt.mpr hh.1),
+      ite_eq_left (show InRegion (armStoreEntry t[k]).vm (armStoreEntry t[k]).len _ _ from inRegion_iff.mpr hh),
+      ite_eq_right (show ¬ (armStoreEntry t[k]).flags &&& 3 = 1 from hd), ite_eq_left ht] at run
+    exact .inr run
+
+/-- **The search of the ARM64 fast path on an overlapping table**, for loads and stores: it ends at the last entry that starts at or
+    below the address. That entry holds an access of up to 8 bytes inside an account and gives the account's own host address. -/
+theorem arm64_overlap_load_last (h : CoherentOverlappingTable accts t) (hA : A ∈ accts) (hpc : r .PC s = wordAddr base i)
+    (herr : r .ERR s = .None) (hw : HasWords base i s searchLoop) (hN : t.length < 2 ^ 64)
+    (hes : ∀ k (hk : k < t.length), read_mem_bytes 8 (r (.GPR xTmp3) s + BitVec.ofNat 64 (32 * k)) s = t[k].vmAddr)
+    (hlo : r (.GPR xCallDepth) s = 0#64) (hsz : r (.GPR xFrameTop) s = BitVec.ofNat 64 t.length)
+    {n : Nat} (hk : 0 < n) (hk8 : n ≤ 8) (hin : A.Inside (r (.GPR xTmp1) s).toNat n) :
+    ∃ u k, Cur base fastMask s (i + 10) u ∧ r (.GPR xCallDepth) u = BitVec.ofNat 64 k ∧ LastAt t (r (.GPR xTmp1) s).toNat k ∧
+      ∃ hk : k < t.length, Holds t[k] (r (.GPR xTmp1) s).toNat n ∧
+        t[k].hostPtr + (r (.GPR xTmp1) s - t[k].vmAddr) = A.host + (r (.GPR xTmp1) s - A.base) := by
+  obtain ⟨e, he, hev⟩ := exists_below h hA hk hin
+  obtain ⟨x, hx, rfl⟩ := List.getElem_of_mem he
+  obtain ⟨u, k, cu, hkN, h19, _, _, hend⟩ := search base i t.length hN t.length 0 s hpc herr hw (by omega) (by omega)
+    (hlo.trans (by decide)) hsz
+  let key : Nat → BitVec 64 := fun k => if h : k < t.length then t[k].vmAddr else 0#64
+  have hkey : ∀ k (h : k < t.length), key k = t[k].vmAddr := fun k h => dite_eq_left h
+  obtain ⟨_, e1, e2⟩ := hend key ⟨fun k hk => (hes k hk).trans (hkey k hk).symm, fun j k hjk hk => by
+    rw [hkey j (by omega), hkey k hk]; exact sorted_le h (by omega) hk hjk, hN⟩ (.inl rfl) (fun j h1 h2 => by omega)
+  have hl : LastAt t (r (.GPR xTmp1) s).toNat k := by
+    refine ⟨hkN, ?_, fun j hj hkj => by have := e2 j hkj hj; rwa [hkey j hj] at this⟩
+    rcases e1 with rfl | e1
+    · exact Nat.le_trans (sorted_le h hkN hx (Nat.zero_le _)) hev
+    · rwa [hkey k hkN] at e1
+  obtain ⟨hi, hh⟩ := last_holds h hA hk hk8 hin hl
+  refine ⟨u, k, cu, h19, hl, hi, hh, ?_⟩
+  exact overlap_lookup_load_sound h hA (List.getElem_mem hi) hk hin hh
+
+end
 
 end Arm64
 
@@ -696,7 +828,7 @@ theorem glue_coherent (hok : ∀ A ∈ accts, A.Ok)
       refine ⟨_, mem_glue.mpr ⟨B, hB, q, hq, rfl⟩, ?_, ?_⟩ <;> rw [h.entry_vm hq] <;> omega
 
 /-- **A store to marked chunks goes through.** Where the 8 bytes from the address on are marked, or
-    those of them the account has, the x86-64 search ends at a direct entry. The host marks 7 bytes
+    those of them the account has, the search of either target ends at a direct entry. The host marks 7 bytes
     past a store that trapped, so the store does not trap again. -/
 theorem last_direct (hok : ∀ A ∈ accts, A.Ok)
     (hap : accts.Pairwise fun A B => A.stop ≤ B.base.toNat) (hA : A ∈ accts) (hk : 0 < k)
@@ -740,6 +872,21 @@ theorem last_direct (hok : ∀ A ∈ accts, A.Ok)
     · rfl
     · have := hs y x hy hx hxy; omega
   exact direct_entry.mpr (hpq ▸ hqd)
+
+/-- **A store to marked chunks goes through on ARM64**: on the host's table the store helper leaves with the account's own host address
+    and does not call the host. -/
+theorem arm64_overlap_store_last_direct (hok : ∀ A ∈ accts, A.Ok)
+    (hap : accts.Pairwise fun A B => A.stop ≤ B.base.toNat) (hA : A ∈ accts) {base tab : BitVec 64} {i : Nat} {s : ArmState}
+    (S : ArmStore base i s (glue accts) tab)
+    (hk : 0 < (r (.GPR Trjitt.Backend.Arm64IsaLemmas.xWin1) s).toNat) (hk8 : (r (.GPR Trjitt.Backend.Arm64IsaLemmas.xWin1) s).toNat ≤ 8)
+    (hin : A.Inside (r (.GPR Trjitt.Backend.Arm64IsaLemmas.xWin0) s).toNat (r (.GPR Trjitt.Backend.Arm64IsaLemmas.xWin1) s).toNat)
+    (hm : ∀ b, (r (.GPR Trjitt.Backend.Arm64IsaLemmas.xWin0) s).toNat ≤ b → b ≤ (r (.GPR Trjitt.Backend.Arm64IsaLemmas.xWin0) s).toNat + 7 →
+      b < A.stop → A.MarkedAt b) :
+    ∃ u, Trjitt.Backend.Arm64SlowMem.Cur base Trjitt.Backend.Arm64SlowMem.restMask s (i + 40) u ∧
+      r (.GPR Trjitt.Backend.Arm64IsaLemmas.xTmp1) u = A.host + (r (.GPR Trjitt.Backend.Arm64IsaLemmas.xWin0) s - A.base) :=
+  arm64_store_direct S (glue_coherent hok hap) hA hk hk8 hin fun k hl => by
+    obtain ⟨hi, _, hd⟩ := last_direct hok hap hA hk hk8 hin hm hl
+    exact ⟨hi, hd⟩
 
 /-! ## What goes wrong otherwise -/
 
@@ -797,9 +944,19 @@ theorem tooth_trapping_piece_stops :
       ⟨0x400001000#64, 4096#64, 0x10001000#64, 1#32⟩, ⟨0x400001ff9#64, 4103#64, 0x10001ff9#64, 2#32⟩]
     (demo 1).Inside 0x400000ffc 8 ∧ ∀ e ∈ t, ¬ Holds e 0x400000ffc 8 := by decide
 
-/-- **The first entry that holds a store can trap although its chunk is marked.** The ARM64 store
-    helper takes that entry, asks the host, finds it again and reports an access violation. The last
-    entry that starts at or below the address is direct. -/
+/-- A store to the last 7 bytes of a marked run calls the host although its chunk is marked: the last entry at or below offset 8186
+    is the trapping one from 8185 on. The host marks the 7 bytes after the store too, so the next chunk, and then the store is direct. -/
+theorem run_end_traps_once :
+    LastAt (glue [demo 1]) 0x400001ffa 2 ∧ (demo 1).MarkedAt 0x400001ffa ∧ (∃ e, (glue [demo 1])[2]? = some e ∧ Traps e) ∧
+      glue [{ demo 1 with marked := fun x => x == 1 || x == 2 }] =
+        [⟨0x400000000#64, 12288#64, 0x10000000#64, 2#32⟩, ⟨0x400001000#64, 8192#64, 0x10001000#64, 1#32⟩] := by
+  rw [glue_demo1]
+  refine ⟨⟨by decide, by decide, fun j hj h0 => ?_⟩, by decide, ⟨_, rfl, by decide⟩, by decide +kernel⟩
+  simp only [List.length_cons, List.length_nil] at hj; omega
+
+/-- **The first entry that holds a store can trap although its chunk is marked.** A helper that takes that
+    entry asks the host, finds it again and reports an access violation. The last entry that starts at or
+    below the address is direct, which is why both targets search for that one. -/
 theorem first_match_refuses_marked :
     (∃ e, (glue [demo 1]).find? (fun e => decide (Holds e 0x400001000 8)) = some e ∧ Traps e) ∧
     (∃ e ∈ glue [demo 1], Holds e 0x400001000 8 ∧ Direct e) ∧
@@ -816,6 +973,10 @@ theorem first_match_refuses_marked :
 #trjitt_verify_axioms last_holds
 #trjitt_verify_axioms x64_pick
 #trjitt_verify_axioms arm64_load
+#trjitt_verify_axioms arm64_overlap_load_last
+#trjitt_verify_axioms arm64_overlap_store
+#trjitt_verify_axioms arm64_overlap_store_last_direct
+#trjitt_verify_axioms run_end_traps_once
 #trjitt_verify_axioms glue_coherent
 #trjitt_verify_axioms last_direct
 #trjitt_verify_axioms tooth_run_past_its_end

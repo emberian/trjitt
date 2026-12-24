@@ -83,7 +83,7 @@ theorem compare_op (o : At base 138 z t) (E : Entry ver env L c vm F n z t) : Go
   refine Go.trans (o.code [ubfx 14#5 5#5 32 32, cmpI 14#5 2#12] (by decide +kernel) ⟨trivial, trivial, trivial⟩) fun t1 o1 => ?_
   have f1 : (exec [ubfx 14#5 5#5 32 32, cmpI 14#5 2#12] z).F Cond.ne = some (BitVec.ofNat 64 ((vm.getReg 4).toNat / 2 ^ 32) != zeroExtend 64 2#12) := by
     rw [← h4, ← high32]; rfl
-  refine Go.trans (At.bc o1 (j := 426) (by decide +kernel) f1) fun t2 o2 => ?_
+  refine Go.trans (At.bc o1 (j := 430) (by decide +kernel) f1) fun t2 o2 => ?_
   have s1 : Same [14#5, 15#5] z.G (exec [ubfx 14#5 5#5 32 32, cmpI 14#5 2#12] z).G := (Same.refl _ _).up (rd := 14#5) (by decide) _
   by_cases hb : BitVec.ofNat 64 ((vm.getReg 4).toNat / 2 ^ 32) = zeroExtend 64 2#12
   rotate_left
@@ -97,7 +97,7 @@ theorem compare_op (o : At base 138 z t) (E : Entry ver env L c vm F n z t) : Go
   have M1 : z1.M = z.M := by rw [← hz1]; rfl
   refine Go.trans (o2.code [ubfx 14#5 5#5 0 2] (by decide +kernel) ⟨trivial, trivial⟩) fun t3 o3 => ?_
   have s2 : Same [14#5, 15#5] z.G (exec [ubfx 14#5 5#5 0 2] z1).G := s1.up (rd := 14#5) (by decide) _
-  refine Go.trans (At.bnz o3 (d := 14#5) (j := 426) (by decide +kernel)) fun t4 o4 => ?_
+  refine Go.trans (At.bnz o3 (d := 14#5) (j := 430) (by decide +kernel)) fun t4 o4 => ?_
   have g14 : (exec [ubfx 14#5 5#5 0 2] z1).G 14#5 = BitVec.ofNat 64 ((vm.getReg 4).toNat % 4) := by
     rw [← h4, ← s1 5#5 (by decide)]; exact (up_self z1.G 14#5 _).trans (low2 _)
   by_cases ha : BitVec.ofNat 64 ((vm.getReg 4).toNat % 4) = 0#64
@@ -124,7 +124,7 @@ theorem compare_op (o : At base 138 z t) (E : Entry ver env L c vm F n z t) : Go
   have f3 : z3.F Cond.cc = some (decide ((mkRegionTableEntry ver c.vm (arenaFor default L) vm.mem true 2).effLen.toNat < (vm.getReg 4).toNat % 2 ^ 32 + 4)) := by
     have : z3.F Cond.cc = some (decide ((z3.G 15#5).toNat < (z3.G 14#5).toNat)) := by rw [← hz3]; exact cc_of _ _
     rw [this, g14', g15]; rfl
-  refine Go.trans (At.bc o5 (j := 426) (by decide +kernel) f3) fun t6 o6 => ?_
+  refine Go.trans (At.bc o5 (j := 430) (by decide +kernel) f3) fun t6 o6 => ?_
   by_cases hl : (mkRegionTableEntry ver c.vm (arenaFor default L) vm.mem true 2).effLen.toNat < (vm.getReg 4).toNat % 2 ^ 32 + 4
   · rw [decide_eq_true hl] at o6
     exact Go.refl (.inl (refuse_now o6 (s3.mono (by decide)) M3))
@@ -226,7 +226,7 @@ theorem mem_run (o : At base 0 z t) (R : Ready ver env L vm.mem F z t) (hM : t.m
     show some (!decide (setWidth 64 (Memory.read_bytes 8 (z.G 0#5 + BitVec.ofNat 64 0xC0) z.M) = 0xFFFFFFFFFFFFFFFE#64)) = _
     rw [BitVec.setWidth_eq, R.ctx]
   have s1 : Same [14#5, 15#5] z.G (exec [ldr 14#5 0#5 .b8 24#12, cmn2 14#5] z).G := (Same.refl _ _).up (rd := 14#5) (by decide) _
-  refine Go.trans (At.bc o1 (j := 426) (by decide +kernel) f1) fun t2 o2 => ?_
+  refine Go.trans (At.bc o1 (j := 430) (by decide +kernel) f1) fun t2 o2 => ?_
   by_cases hl : Memory.read_bytes 8 (env.ctx + BitVec.ofNat 64 0xC0) z.M = memLeaveWord
   rotate_left
   · rw [decide_eq_false hl] at o2
@@ -239,7 +239,7 @@ theorem mem_run (o : At base 0 z t) (R : Ready ver env L vm.mem F z t) (hM : t.m
   have f3 : (exec [cmpI 12#5 10#12] z1).F Cond.cc = some (decide (vm.cu.toUInt64.toNat < 10)) := by
     refine (cc_of _ _).trans ?_
     rw [s1 12#5 (by decide), h12, imm_toNat]; rfl
-  refine Go.trans (At.bc o3 (j := 426) (by decide +kernel) f3) fun t4 o4 => ?_
+  refine Go.trans (At.bc o3 (j := 430) (by decide +kernel) f3) fun t4 o4 => ?_
   by_cases hc : vm.cu.toUInt64.toNat < 10
   · rw [decide_eq_true hc] at o4
     exact Go.refl (.inl (refuse_now o4 (s1.mono (by decide)) M1))
@@ -252,7 +252,7 @@ theorem mem_run (o : At base 0 z t) (R : Ready ver env L vm.mem F z t) (hM : t.m
   have f5 : z2.F Cond.cs = some (decide (2749 ≤ ((vm.getReg 3).toBitVec - 1#64).toNat)) := by
     have : z2.F Cond.cs = some (decide ((zeroExtend 64 2749#12).toNat ≤ (z1.G 4#5 - zeroExtend 64 1#12).toNat)) := by rw [← hz2]; exact cs_of _ _
     rw [this, s1 4#5 (by decide), h3, imm_toNat]; rfl
-  refine Go.trans (At.bc o5 (j := 426) (by decide +kernel) f5) fun t6 o6 => ?_
+  refine Go.trans (At.bc o5 (j := 430) (by decide +kernel) f5) fun t6 o6 => ?_
   by_cases hn : 2749 ≤ ((vm.getReg 3).toBitVec - 1#64).toNat
   · rw [decide_eq_true hn] at o6
     exact Go.refl (.inl (refuse_now o6 (s2.mono (by decide)) M2))
@@ -297,15 +297,15 @@ theorem mem_run (o : At base 0 z t) (R : Ready ver env L vm.mem F z t) (hM : t.m
   have s6' := s5'.trans (s6.mono (by decide))
   have M6' : z6.M = z.M := M6.trans M5'
   rw [s5' 13#5 (by decide)] at e6
-  refine Go.trans (At.bc o13 (j := 426) (by decide +kernel) e6) fun t14 o14 => ?_
+  refine Go.trans (At.bc o13 (j := 430) (by decide +kernel) e6) fun t14 o14 => ?_
   by_cases c4 : z.G 13#5 = SYS_SOL_MEMCPY.toBitVec.setWidth 64
   rotate_left
   · rw [bne_iff_ne.mpr c4] at o14
     exact Go.refl (.inl (refuse_now o14 (s6'.mono (by decide)) M6'))
   rw [bne_eq_false_iff_eq.mpr c4] at o14
   -- `sol_memcpy_` may not overlap
-  have half : ∀ {k : Nat} {a b : BitVec 5} {x y : UInt64} {z' : Sy} {t' : ArmState} (ha : R2 14#5 a b), Sub k ([subR 14#5 a b ha, cmpR 14#5 4#5].map I.op) → Sub (k + 2) [encodeBcond Cond.cc (dist 19 (k + 2) 426)] →
-      k + 2 < 426 → At base k z' t' → Same [14#5, 15#5] z.G z'.G → z'.M = z.M → a ∉ ([14#5, 15#5] : List (BitVec 5)) → b ∉ ([14#5, 15#5] : List (BitVec 5)) → z.G a = x.toBitVec → z.G b = y.toBitVec →
+  have half : ∀ {k : Nat} {a b : BitVec 5} {x y : UInt64} {z' : Sy} {t' : ArmState} (ha : R2 14#5 a b), Sub k ([subR 14#5 a b ha, cmpR 14#5 4#5].map I.op) → Sub (k + 2) [encodeBcond Cond.cc (dist 19 (k + 2) 430)] →
+      k + 2 < 430 → At base k z' t' → Same [14#5, 15#5] z.G z'.G → z'.M = z.M → a ∉ ([14#5, 15#5] : List (BitVec 5)) → b ∉ ([14#5, 15#5] : List (BitVec 5)) → z.G a = x.toBitVec → z.G b = y.toBitVec →
       Go t' (fun u => Refused env base z u ∨ ∃ z'', At base (k + 3) z'' u ∧ Same [14#5, 15#5] z.G z''.G ∧ z''.M = z.M ∧ (vm.getReg 3).toNat ≤ (x - y).toNat) := by
     intro k a b x y z' t' ha w1 w2 hk o s M na nb hx hy
     refine Go.trans (o.code [subR 14#5 a b ha, cmpR 14#5 4#5] w1 ⟨trivial, trivial, trivial⟩) fun v1 q1 => ?_
@@ -314,7 +314,7 @@ theorem mem_run (o : At base 0 z t) (R : Ready ver env L vm.mem F z t) (hM : t.m
       show some (decide ((up z'.G 14#5 (z'.G a - z'.G b) 14#5).toNat < (z'.G 4#5).toNat)) = _
       rw [up_self, s a na, s b nb, hx, hy, s 4#5 (by decide), n3]; rfl
     have s' : Same [14#5, 15#5] z.G (exec [subR 14#5 a b ha, cmpR 14#5 4#5] z').G := s.up (rd := 14#5) (by decide) _
-    refine Go.mono (At.bc q1 (j := 426) w2 f ⟨hk, by decide⟩) fun v2 q2 => ?_
+    refine Go.mono (At.bc q1 (j := 430) w2 f ⟨hk, by decide⟩) fun v2 q2 => ?_
     by_cases hlt : (x - y).toNat < (vm.getReg 3).toNat
     · rw [decide_eq_true hlt] at q2
       exact .inl (refuse_now q2 (s'.mono (by decide)) M)

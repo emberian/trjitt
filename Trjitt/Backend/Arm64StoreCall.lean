@@ -164,7 +164,7 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
   have search : ∀ {L' : HostLayout} {u : ArmState}, Live ver env L L' m F v s u → r .PC u = wordAddr base (j + 9) →
       r (.GPR xWin1) u = BitVec.ofNat 64 w.bytes.toNat →
       Ended base (j + 9) u (storeAll [viewOf L' m .stack, viewOf L' m .input, viewOf L' m .heap]
-        (rawFrom L' m.extRegions.size 0) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat)) := by
+        (rawTable L' m.extRegions.size) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat)) := by
     intro L' u h hp hnu
     have h1 := storeLookup base (j + 9) u hp h.inside.err (fun k hk => fetch_prog h.inside.program (wl k hk))
       (storeTables_of_mapped h.mapped (h.inside.ctx.trans hx))
@@ -174,7 +174,7 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
   have run1 := r0.trans rg
   revert found h1
   cases hs : storeAll [viewOf L m .stack, viewOf L m .input, viewOf L m .heap]
-      (rawFrom L m.extRegions.size 0) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) with
+      (rawTable L m.extRegions.size) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) with
   | hit h0 =>
     rintro found ⟨u, cu, hu⟩
     obtain ⟨kl, rl⟩ := cu.run

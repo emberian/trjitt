@@ -26,7 +26,7 @@ open Trjitt.Backend.Arm64HostOracle (add_toNat)
 /-- Every word of the routine. -/
 def memWords (fixed : Bool) : List (BitVec 32) := words0 ++ topWord fixed :: (words1 ++ (fastWords false ++ (words2 ++ (fastWords true ++ words3))))
 
-theorem memWords_length (fixed : Bool) : (memWords fixed).length = 426 := by cases fixed <;> decide +kernel
+theorem memWords_length (fixed : Bool) : (memWords fixed).length = 430 := by cases fixed <;> decide +kernel
 
 theorem words_append (b : CodeBuf) (l l' : List (BitVec 32)) :
     b.emitArm64Words (l ++ l') = (b.emitArm64Words l).emitArm64Words l' := by
@@ -120,40 +120,40 @@ theorem At.code (l : List I) : ∀ {k : Nat} {z : Sy} {t : ArmState}, At base k 
 theorem At.one (o : At base k z t) (x : I) (h : (memWords base.fixed)[k]? = some x.op) (hp : x.P z) : Go t (At base (k + 1) (x.f z)) :=
   .one (x.ok o (fetch_mem o.at'.1 h) hp)
 
-theorem dist19 {k j : Nat} (h : k < 426 ∧ j ≤ 426) : base.at k + BitVec.signExtend 64 (dist 19 k j ++ 0b00#2) = base.at j :=
+theorem dist19 {k j : Nat} (h : k < 430 ∧ j ≤ 430) : base.at k + BitVec.signExtend 64 (dist 19 k j ++ 0b00#2) = base.at j :=
   by
   have := Arm64CoreSpecs.wordAddr_add_imm19 base.B (base.J + k) (base.J + j) (by omega) (by omega)
   rwa [show ((base.J + j : Nat) : Int) - ((base.J + k : Nat) : Int) = (j : Int) - k by omega] at this
 
-theorem dist26 {k j : Nat} (h : k < 426 ∧ j ≤ 426) : base.at k + BitVec.signExtend 64 (dist 26 k j ++ 0b00#2) = base.at j :=
+theorem dist26 {k j : Nat} (h : k < 430 ∧ j ≤ 430) : base.at k + BitVec.signExtend 64 (dist 26 k j ++ 0b00#2) = base.at j :=
   by
   have := Arm64CoreSpecs.wordAddr_add_imm26 base.B (base.J + k) (base.J + j) (by omega) (by omega)
   rwa [show ((base.J + j : Nat) : Int) - ((base.J + k : Nat) : Int) = (j : Int) - k by omega] at this
 
 /-- A conditional branch. -/
 theorem At.bc (o : At base k z t) {j : Nat} {c : BitVec 4} (h : Sub k [encodeBcond c (dist 19 k j)]) {b : Bool} (hb : z.F c = some b)
-    (hj : k < 426 ∧ j ≤ 426 := by decide) : Go t (At base (if b then j else k + 1) z) :=
+    (hj : k < 430 ∧ j ≤ 430 := by decide) : Go t (At base (if b then j else k + 1) z) :=
   o.jump (f := fun s => if ConditionHolds c s then base.J + j else base.J + k + 1) (stepSpec_bcond defaultZoneMap (base.at k) c (dist 19 k j) |>.conseq (fun _ h => h)
     (fun s t _ _ _ h => by rw [h]; split <;> first | exact dist19 hj | exact wordAddr_succ _ _)) rfl
     ⟨o.at'.2, fetch_mem o.at'.1 (h.one _)⟩ (by rw [o.flg c b hb]; cases b <;> rfl)
 
 theorem At.bz (o : At base k z t) {j : Nat} {d : BitVec 5} (h : Sub k [encodeCbz64 d (dist 19 k j)]) (hd : d ≠ 31#5 := by decide)
-    (hj : k < 426 ∧ j ≤ 426 := by decide) : Go t (At base (if z.G d = 0#64 then j else k + 1) z) :=
+    (hj : k < 430 ∧ j ≤ 430 := by decide) : Go t (At base (if z.G d = 0#64 then j else k + 1) z) :=
   o.jump (f := fun s => if r (.GPR d) s = 0#64 then base.J + j else base.J + k + 1) (stepSpec_cbz64 defaultZoneMap (base.at k) d (dist 19 k j) hd |>.conseq (fun _ h => h)
     (fun s t _ _ _ h => by rw [h]; split <;> first | exact dist19 hj | exact wordAddr_succ _ _)) rfl
     ⟨o.at'.2, fetch_mem o.at'.1 (h.one _)⟩ (by rw [o.gpr]; split <;> rfl)
 
 theorem At.bnz (o : At base k z t) {j : Nat} {d : BitVec 5} (h : Sub k [encodeCbnz64 d (dist 19 k j)]) (hd : d ≠ 31#5 := by decide)
-    (hj : k < 426 ∧ j ≤ 426 := by decide) : Go t (At base (if z.G d ≠ 0#64 then j else k + 1) z) :=
+    (hj : k < 430 ∧ j ≤ 430 := by decide) : Go t (At base (if z.G d ≠ 0#64 then j else k + 1) z) :=
   o.jump (f := fun s => if r (.GPR d) s ≠ 0#64 then base.J + j else base.J + k + 1) (stepSpec_cbnz64 defaultZoneMap (base.at k) d (dist 19 k j) hd |>.conseq (fun _ h => h)
     (fun s t _ _ _ h => by rw [h]; split <;> first | exact dist19 hj | exact wordAddr_succ _ _)) rfl
     ⟨o.at'.2, fetch_mem o.at'.1 (h.one _)⟩ (by rw [o.gpr]; split <;> rfl)
 
-theorem At.b (o : At base k z t) {j : Nat} (h : Sub k [encodeB (dist 26 k j)]) (hj : k < 426 ∧ j ≤ 426 := by decide) : Go t (At base j z) :=
+theorem At.b (o : At base k z t) {j : Nat} (h : Sub k [encodeB (dist 26 k j)]) (hj : k < 430 ∧ j ≤ 430 := by decide) : Go t (At base j z) :=
   o.jump (f := fun _ => base.J + j) (stepSpec_b defaultZoneMap (base.at k) (dist 26 k j) |>.conseq (fun _ h => h)
     (fun s t _ _ _ h => by rw [h]; exact dist26 hj)) rfl ⟨o.at'.2, fetch_mem o.at'.1 (h.one _)⟩ rfl
 
-theorem At.bl (o : At base k z t) {j : Nat} (h : Sub k [encodeBl (dist 26 k j)]) (hj : k < 426 ∧ j ≤ 426 := by decide) :
+theorem At.bl (o : At base k z t) {j : Nat} (h : Sub k [encodeBl (dist 26 k j)]) (hj : k < 430 ∧ j ≤ 430 := by decide) :
     Go t (At base j ⟨up z.G 30#5 (base.at (k + 1)), z.F, z.M⟩) := by
   obtain ⟨a, p, v⟩ := (stepSpec_bl defaultZoneMap (base.at k) (dist 26 k j)).sound t o.err ⟨o.at'.2, fetch_mem o.at'.1 (h.one _)⟩
   have run := stepN_arm64HostMachine_of_runSteps 1 t

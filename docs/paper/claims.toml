@@ -16,6 +16,10 @@ rev = "9de28ef"
 [repo.regions]
 path = "."
 rev = "b8bef81"
+# the machine code of traces, likewise
+[repo.tapes]
+path = "."
+rev = "0d4f81f"
 
 # Numbers that are not findings.
 [allow]
@@ -387,6 +391,21 @@ contains = ["Direct e", "A.MarkedAt b"]
 name = "last_holds"
 file = "Trjitt/OverlapRegionLookup.lean"
 contains = ["LastAt t a i", "k ≤ 8"]
+[[decl]]
+name = "x64_paths_run"
+repo = "tapes"
+file = "Trjitt/Decompile/TapeRun.lean"
+contains = ["Compiled Ps D paths text prog C", "TxRunsMemAt arch P .v0", "Follows Ps paths C M code vmF"]
+[[decl]]
+name = "arm64_paths_run"
+repo = "tapes"
+file = "Trjitt/Decompile/TapeMachine.lean"
+contains = ["compileArm64Target #[]", "TxRunsMemAt P .v0", "Follows Ps paths C M code vmF"]
+[[decl]]
+name = "path_does_what_programs_do"
+repo = "tapes"
+file = "Trjitt/Decompile/TapeRun.lean"
+contains = ["certifyFissionTape Ps c = true", "Promise base Ps k c M"]
 [[decl]]
 name = "last_direct"
 file = "Trjitt/OverlapRegionLookup.lean"

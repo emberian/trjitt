@@ -975,7 +975,7 @@ Verifier, optimizers, \code{Quick} and \code{Full} for both targets & theorems o
 \code{Lazy}, \code{Compact}, the eight-lane runtime & compared with the interpreter and recordings & wrong result or memory corruption \\
 Replacing a program's code while it runs (\code{Tiered}) & a model of the protocol is proved; the C code is tested & a call into unmapped memory \\
 C runtime and glue: pages, stacks, region tables, code cache & tests, a check build, a race test; model of the region table proved & wrong result or memory corruption \\
-Synthesized traces: comparison of forms, native code & tests; the runtime confirms each trace and repeats one run in 1,024. The tape itself is proved & wrong bank hash \\
+Synthesized traces: comparison of forms, passing accounts and results & tests; the runtime confirms each trace and repeats one run in 1,024. The tape and its machine code are proved & wrong bank hash \\
 Engine for split execution & a model is proved; the C code is tested & wrong bank hash \\
 SPL Token transfers executed directly & \decl{transfer\_instr}, \decl{checked\_instr}; loading and storing the words is tested & wrong bank hash \\
 Other token instructions in C, off unless asked for & randomized runs, replay & wrong bank hash \\

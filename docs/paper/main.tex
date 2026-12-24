@@ -555,11 +555,13 @@ If the checker accepts a trace, then on every state of the accounts on which its
 run on the reference machine to their ends, use the units of the trace and leave its accounts, or one of them returns the recorded
 error (\decl{certifyFissionTape\_sound}). The same holds for every larger limit (\decl{certifyFissionTape\_budget}), for the words
 that the C code passes (\decl{certifyWords\_sound}), and for a run that leaves out guards whose words are unchanged
-(\decl{guardSplit\_memo\_sound}). For one run of a program that calls no other, written as sBPF and compiled, the machine code is
-covered as well (\decl{kept\_sound} with Result~\ref{res:image}).
+(\decl{guardSplit\_memo\_sound}). The machine code is covered as well: a trace, or several joined into one, is written as sBPF, a second
+proved checker accepts that program only if every way through it is one of the traces, and its image, called with the accounts,
+ends with a trace's number only if that trace holds, with the trace's stores and units in its frame
+(\decl{x64\_paths\_run}, \decl{arm64\_paths\_run}, \decl{path\_does\_what\_programs\_do}; \decl{kept\_sound} for one run of one program).
 \rpart{Assumes.} System calls keep their contracts, proved for the built-in ones, and no two accounts have one address.
 \rpart{Does not cover.} That a given transaction has the form of the certificate, what the runtime does around programs, and the
-machine code that a C generator writes for traces of whole transactions.
+C code that puts the accounts' words before the image and stores its results. A trace for which there is no such program is not used.
 \end{res}
 
 \begin{res}[balances that only move]\label{res:shift}
@@ -645,7 +647,7 @@ Final bytes of accounts & Lean~4 & Result~\ref{res:tx} \\
 Programs calling programs & Lean~4, model & Result~\ref{res:calls} \\
 Protocol of code replacement & Lean~4, model & Result~\ref{res:tiered} \\
 Traces of transactions & Per product & Result~\ref{res:trace} \\
-Native code of whole traces & Tested & Section~\ref{sec:traces} \\
+Native code of whole traces & Per product & Result~\ref{res:trace} \\
 Graph code & Lean~4 & Result~\ref{res:graph} \\
 Split execution & Lean~4, model & Results~\ref{res:split}, \ref{res:clmm} \\
 Native 128-bit division & Per product & Result~\ref{res:div} \\
@@ -883,7 +885,7 @@ repository, so others need a capture of their own to repeat it. No comparison co
 boundaries, voting or block production, and neither system has voted on mainnet.
 
 \para{Versions.} The text describes \code{trjitt} at \code{721b759} and \code{emberdancer} at \code{9de28ef}, and the search of the region table
-(Appendix~\ref{app:overlap}) at \code{b8bef81} and \code{b49613f}. Measurements are from the
+(Appendix~\ref{app:overlap}) at \code{b8bef81} and \code{b49613f}, and the machine code of traces (Result~\ref{res:trace}) at \code{0d4f81f}. Measurements are from the
 versions named in the reports they are quoted from; the replay of Table~\ref{replay} is older than the measures of
 Sections~\ref{users} and~\ref{token}.
 

@@ -522,7 +522,23 @@ private being read through the pointer that the region table holds at the end (\
 regions, tables and accounts in user space in which nothing overlaps (\decl{TxPlacement.Wf}); it is otherwise free, and
 \decl{txPlacement\_wf} gives one for every transaction. In versions 0 and 3 the guest's stack covers its frames. Programs of the
 other versions may start with any stack and any \code{r10}.
-\rpart{Does not cover.} Calls into other programs.
+\rpart{Does not cover.} Calls into other programs, which are the subject of Result~\ref{res:calls}.
+\end{res}
+
+\begin{res}[programs that call programs]\label{res:calls}
+Let the machine of Result~\ref{res:image} have one more transition: a system call that calls a program is a run of that program's
+image on a machine of the same kind, whose own calls go one level less deep, and what the runtime reads at the end of that run
+decides how the caller goes on. Then the caller's image ends as the reference interpreter does when it runs the callees too
+(\decl{cpi}): with the same exit code, units, halt position and result, and after success with the same memory, accounts
+included, and the same return data (\decl{cpi\_image\_x64}, \decl{cpi\_image\_arm64}). This holds to every depth, for the images that
+the library returns (\decl{exported}), and for the rules of \code{sol\_invoke\_signed}: rights, signer seeds, reentrancy, charges and the
+layout of the callee's input (\decl{solana\_x64}, \decl{solana\_arm64}). For a small caller and callee the kernel checks every premise
+(\decl{call\_x64}, \decl{call\_arm64}).
+\rpart{Assumes.} What the runtime does between two programs, as a specification in Lean; a call that it does not model is
+refused.
+\rpart{Does not cover.} That the C runtime meets this specification, which is tested, and that a process keeps caller and callee
+apart: here every image runs in an address space of its own, and a called one leaves its memory system calls to
+the host. As in Result~\ref{res:image} the statement is that such a run exists, since a host may have choices.
 \end{res}
 
 \begin{res}[replacing code]\label{res:tiered}
@@ -626,6 +642,7 @@ Optimizer, both pipelines & Lean~4 & Result~\ref{res:image} \\
 x86-64 images & Lean~4 & Results~\ref{res:image}, \ref{res:cover} \\
 ARMv8-A images & Lean~4, check & Results~\ref{res:image}, \ref{res:cover} \\
 Final bytes of accounts & Lean~4 & Result~\ref{res:tx} \\
+Programs calling programs & Lean~4, model & Result~\ref{res:calls} \\
 Protocol of code replacement & Lean~4, model & Result~\ref{res:tiered} \\
 Traces of transactions & Per product & Result~\ref{res:trace} \\
 Native code of whole traces & Tested & Section~\ref{sec:traces} \\
@@ -865,7 +882,7 @@ read-copy-update are known, and are used here in a new setting.
 repository, so others need a capture of their own to repeat it. No comparison covers forks beyond one rejected block, epoch
 boundaries, voting or block production, and neither system has voted on mainnet.
 
-\para{Versions.} The text describes \code{trjitt} at \code{a7c5c56} and \code{emberdancer} at \code{9de28ef}. Measurements are from the
+\para{Versions.} The text describes \code{trjitt} at \code{721b759} and \code{emberdancer} at \code{9de28ef}. Measurements are from the
 versions named in the reports they are quoted from; the replay of Table~\ref{replay} is older than the measures of
 Sections~\ref{users} and~\ref{token}.
 

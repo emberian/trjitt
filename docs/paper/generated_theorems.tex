@@ -1,11 +1,12 @@
 % Written by ExtractTheorems.lean from the compiled library. Do not edit.
-% source Trjitt/ExportsProved.lean 31e32fe4ed360346ce62abc7a1fed909fba017a5
+% source Trjitt/ExportsProved.lean af19701f9f58b4b1d0978716e6599abbaec9aedb
 % source Trjitt/Backend/X64PlannedCover.lean 8bfe3f8a162a90e16230cd2026e71686628b4fde
 % source Trjitt/Backend/BlockOrder.lean 491d7d1dd8e3d35551ed5ba0d5c27b1bd10d3c4c
 % source Trjitt/Ir/FrameBounds.lean 59b337eb80b622d617f63fce15b1d54f1348ec32
 % source Trjitt/OverlapRegionLookup.lean f98e94ae48f5e7453f3579718f868cdf3b133dca
 % source Trjitt/Ir/FusedPipeline.lean 654151c19b762608fa95217c924e73f58ab44d7a
 % source Trjitt/ExportsTransaction.lean fb02b4afd94e298acd0921abfe3ef5ace588aca1
+% source Trjitt/CpiNative.lean f2ebc256b062440a90aac39776a587b9ad21f63c
 % source Trjitt/TieredSound.lean f28cadd91ee0824a7788252131e7cd215de08a57
 % source Trjitt/Decompile/FissionTapeSound.lean cab643985596d07ddce0a13c3296cd46c1212865
 % source Trjitt/Decompile/GuardMemo.lean 1b59b18353e0247f52988c725bf730e8edaaffb5
@@ -235,6 +236,68 @@ theorem\ Trjitt.ExportsProved.Text.tx\_runs\ (T\ :\ Text)\ (o\ :\ OptPreset)\\
 \ \ TxRunsMemAt\ arch\ P\ T.ver\\
 \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o))).code\\
 \ \ \ \ hsys\ cow\ vm\ code\ vmF\ pos
+\end{leanbox}}
+% declaration cpi_image_x64 Trjitt/CpiNative.lean
+\newcommand{\LeanCpiX}{\begin{leanbox}
+theorem\ Trjitt.CpiNative.cpi\_image\_x64\ \{\ensuremath{\gamma}\ :\ Type\}\ \{arch\ :\ X64Arch\}\\
+\ \ \{X\ :\ \ensuremath{\gamma}\ \ensuremath{\to}\ CpiNative.Program\}\ \{K\ :\ Runtime\ \ensuremath{\gamma}\}\\
+\ \ \{R\ :\ X64.Hosts\ arch\ X\ K\}\ (Z\ :\ X64.Setting\ arch\ X\ K\ R)\\
+\ \ (d\ :\ Nat)\ (c\ :\ \ensuremath{\gamma})\ \{a\ :\ X64Adequacy.X64Abi\}\\
+\ \ (wf\ :\ X64Adequacy.AbiWf\ a)\\
+\ \ (room\ :\ X64OpSimCall.StackRoom\ a\ (X\ c).text.cfg)\\
+\ \ (fits\ :\ ((X\ c).image\ 2).code.size\ \ensuremath{\le}\ a.codeLen)\\
+\ \ (mem\ :\\
+\ \ \ \ a.answers\ =\ true\ \ensuremath{\to}\\
+\ \ \ \ \ \ X64OpSimCall.AnswersMem\ (cpi\ (progs\ X)\ K\ d\ c)\\
+\ \ \ \ \ \ \ \ (X\ c).text.cfg)\\
+\ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
+\ \ \{m\ :\ X64AdequacyBundle.HostedState\}\\
+\ \ (hvm\ :\ (X\ c).text.Starts\ vm)\\
+\ \ (hm\ :\ X64.Called\ arch\ a\ (X\ c)\ vm\ m)\\
+\ \ (hf\ :\ vm.cu.toInt\ \ensuremath{<}\ \ensuremath{\uparrow}fuel)\\
+\ \ (hrun\ :\\
+\ \ \ \ runFuel\ (X\ c).text.prog\ (cpi\ (progs\ X)\ K\ d\ c)\ fuel\ vm\ =\\
+\ \ \ \ \ \ StepOutcome.halt\ code\ vmF)\ :\\
+\ \ \ensuremath{\exists}\ k\ m\textquotesingle{},\\
+\ \ \ \ 1\ \ensuremath{\le}\ k\ \ensuremath{\land}\\
+\ \ \ \ \ \ StepN\ (X64.machine\ arch\ X\ K\ R\ d\ c\ a)\ k\ m\ m\textquotesingle{}\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ X64Adequacy.atCleanReturn\ a\ m\textquotesingle{}.fst.fst\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ Reads\ (X64Adequacy.readExitCode\ a\ m\textquotesingle{}.fst.fst)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readRemCu\ a\ m\textquotesingle{}.fst.fst)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readHaltPc\ a\ m\textquotesingle{}.fst.fst)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readRetR0\ a\ m\textquotesingle{}.fst.fst)\ code\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ (code\ =\ ExitCode.ok\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ X64ProgramMem.HostReads\ a\ vmF.mem\ m\textquotesingle{}.fst.fst\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.snd\ =\ X64HostOracle.HostSide.of\ vmF)
+\end{leanbox}}
+% declaration cpi_image_arm64 Trjitt/CpiNative.lean
+\newcommand{\LeanCpiArm}{\begin{leanbox}
+theorem\ Trjitt.CpiNative.cpi\_image\_arm64\ \{\ensuremath{\gamma}\ :\ Type\}\\
+\ \ \{X\ :\ \ensuremath{\gamma}\ \ensuremath{\to}\ CpiNative.Program\}\ \{K\ :\ Runtime\ \ensuremath{\gamma}\}\\
+\ \ \{R\ :\ Arm64.Hosts\ X\ K\}\ (Z\ :\ Arm64.Setting\ X\ K\ R)\ (d\ :\ Nat)\\
+\ \ (c\ :\ \ensuremath{\gamma})\ \{p\ :\ Arm64AdequacyBundle.Arm64Site\}\\
+\ \ \{env\ :\ Arm64HostOracle.HostEnv\}\ \{fuel\ :\ Nat\}\\
+\ \ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
+\ \ \{m\ :\ Arm64AdequacyBundle.ArmHostedState\}\\
+\ \ (hvm\ :\ (X\ c).text.Starts\ vm)\\
+\ \ (hm\ :\ Arm64.Called\ p\ env\ (X\ c)\ vm\ m)\\
+\ \ (hf\ :\ vm.cu.toInt\ \ensuremath{<}\ \ensuremath{\uparrow}fuel)\\
+\ \ (hrun\ :\\
+\ \ \ \ runFuel\ (X\ c).text.prog\ (cpi\ (progs\ X)\ K\ d\ c)\ fuel\ vm\ =\\
+\ \ \ \ \ \ StepOutcome.halt\ code\ vmF)\ :\\
+\ \ \ensuremath{\exists}\ k\ m\textquotesingle{},\\
+\ \ \ \ 1\ \ensuremath{\le}\ k\ \ensuremath{\land}\\
+\ \ \ \ \ \ StepN\ (Arm64.machine\ X\ K\ R\ d\ c\ env)\ k\ m\ m\textquotesingle{}\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ Arm64AdequacyBundle.atCleanReturn\ p\ m\textquotesingle{}\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ Reads\ (Arm64AdequacyBundle.readExitCode\ p\ m\textquotesingle{})\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (Arm64AdequacyBundle.readRemCu\ p\ m\textquotesingle{})\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (Arm64AdequacyBundle.readHaltPc\ p\ m\textquotesingle{})\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (Arm64AdequacyBundle.readRetR0\ p\ m\textquotesingle{})\ code\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ (code\ =\ ExitCode.ok\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Arm64ProgramSim.HostReads\ env\ vmF.mem\ m\textquotesingle{}.fst\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.snd\ =\ X64HostOracle.HostSide.of\ vmF)
 \end{leanbox}}
 % declaration tiered_schedule_sound_x64 Trjitt/TieredSound.lean
 \newcommand{\LeanTieredX}{\begin{leanbox}
@@ -604,6 +667,8 @@ theorem\ Trjitt.Backend.Simd8Select.native\_run\_sound\\
 \decl{glue\_coherent} & \srcfile{Trjitt/OverlapRegionLookup.lean} \\
 \decl{optimizePackedFusedFull\_run\_eq} & \srcfile{Trjitt/Ir/FusedPipeline.lean} \\
 \decl{tx\_runs} & \srcfile{Trjitt/ExportsTransaction.lean} \\
+\decl{cpi\_image\_x64} & \srcfile{Trjitt/CpiNative.lean} \\
+\decl{cpi\_image\_arm64} & \srcfile{Trjitt/CpiNative.lean} \\
 \decl{tiered\_schedule\_sound\_x64} & \srcfile{Trjitt/TieredSound.lean} \\
 \decl{certifyFissionTape\_sound} & \srcfile{Trjitt/Decompile/FissionTapeSound.lean} \\
 \decl{certifyFissionTape\_budget} & \srcfile{Trjitt/Decompile/FissionTapeSound.lean} \\

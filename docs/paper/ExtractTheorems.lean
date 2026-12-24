@@ -32,6 +32,8 @@ def targets : Array (String × Name × Name × List Name) :=
     ("GlueCoherent", `Trjitt.OverlapRegionLookup, `Trjitt.OverlapRegionLookup.glue_coherent, ir ++ [`Trjitt.OverlapRegionLookup]),
     ("FullPasses", `Trjitt.Ir.FusedPipeline, `Trjitt.Ir.FusedPipeline.optimizePackedFusedFull_run_eq, ir ++ [`Trjitt.Ir.FusedPipeline]),
     ("TxRuns", `Trjitt.ExportsTransaction, `Trjitt.ExportsProved.Text.tx_runs, exp ++ [`Trjitt.Backend.X64ProgramWitness, `Trjitt.Backend.X64EntryLive, `Trjitt.ExportsProved.Text]),
+    ("CpiX", `Trjitt.CpiNative, `Trjitt.CpiNative.cpi_image_x64, exp ++ [`Trjitt.Cpi, `Trjitt.CpiNative]),
+    ("CpiArm", `Trjitt.CpiNative, `Trjitt.CpiNative.cpi_image_arm64, exp ++ [`Trjitt.Cpi, `Trjitt.CpiNative]),
     ("TieredX", `Trjitt.TieredSound, `Trjitt.Tiered.tiered_schedule_sound_x64, exp ++ [`Trjitt.Tiered]),
     ("TapeSound", `Trjitt.Decompile.FissionTapeSound, `Trjitt.Decompile.FissionCert.certifyFissionTape_sound, tape),
     ("TapeBudget", `Trjitt.Decompile.FissionTapeSound, `Trjitt.Decompile.FissionCert.certifyFissionTape_budget, tape),
@@ -62,7 +64,7 @@ def texChar : Char → String
   | '↔' => "\\ensuremath{\\leftrightarrow}" | '∧' => "\\ensuremath{\\land}" | '∨' => "\\ensuremath{\\lor}" | '¬' => "\\ensuremath{\\neg}"
   | '≠' => "\\ensuremath{\\neq}" | '≤' => "\\ensuremath{\\le}" | '≥' => "\\ensuremath{\\ge}" | '∈' => "\\ensuremath{\\in}" | '×' => "\\ensuremath{\\times}"
   | '∘' => "\\ensuremath{\\circ}" | '⟨' => "\\ensuremath{\\langle}" | '⟩' => "\\ensuremath{\\rangle}" | '·' => "\\ensuremath{\\cdot}" | '∣' => "\\ensuremath{\\mid}"
-  | 'α' => "\\ensuremath{\\alpha}" | 'β' => "\\ensuremath{\\beta}" | 'δ' => "\\ensuremath{\\delta}" | 'Δ' => "\\ensuremath{\\Delta}" | 'τ' => "\\ensuremath{\\tau}"
+  | 'α' => "\\ensuremath{\\alpha}" | 'β' => "\\ensuremath{\\beta}" | 'γ' => "\\ensuremath{\\gamma}" | 'δ' => "\\ensuremath{\\delta}" | 'Δ' => "\\ensuremath{\\Delta}" | 'τ' => "\\ensuremath{\\tau}"
   | 'ρ' => "\\ensuremath{\\rho}" | 'σ' => "\\ensuremath{\\sigma}" | 'Φ' => "\\ensuremath{\\Phi}" | 'ℕ' => "\\ensuremath{\\mathbb{N}}"
   | '₀' => "\\ensuremath{{}_0}" | '₁' => "\\ensuremath{{}_1}" | '₂' => "\\ensuremath{{}_2}" | '✝' => ""
   | '↑' => "\\ensuremath{\\uparrow}" | '∉' => "\\ensuremath{\\notin}" | '∅' => "\\ensuremath{\\emptyset}" | 'ₓ' => "\\ensuremath{{}_x}"

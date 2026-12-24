@@ -5,7 +5,7 @@ paper = "main.tex"
 
 [repo.trjitt]
 path = "."
-rev = "a7c5c56"
+rev = "721b759"
 [repo.batch]
 path = "."
 rev = "a4337be"
@@ -15,6 +15,7 @@ rev = "9de28ef"
 
 # Numbers that are not findings.
 [allow]
+"721" = "part of a commit hash"
 "64" = "word size, instruction names"
 "400" = "slot time of Solana, in ms"
 "16" = "bytes of an instruction record; width of a field; bugs found by Jitterbug, from its abstract"
@@ -275,8 +276,8 @@ text = ["8.2", "5.9", "21.8", "15.5", "23.7"]
 [[count]]
 files = ["Trjitt/*.lean"]
 what = "files"
-expect = 941
-text = ["has 941 Lean files"]
+expect = 949
+text = ["has 949 Lean files"]
 [[count]]
 files = ["Trjitt/Backend/*.lean"]
 what = "files"
@@ -306,7 +307,7 @@ text = ["10.8"]
 [[decl]]
 name = "TxRunsMemAt"
 file = "Trjitt/Backend/X64TxRun.lean"
-contains = ["1 ≤ k", "ObservedMem P.toX64Abi code vmF", "code = .outOfCompute ∧ ¬ vmF.cu ≤ 0", "memoryHost"]
+contains = ["1 ≤ k", "X64ProgramMem.HostReads P.toX64Abi vmF.mem", "code = .outOfCompute ∧ ¬ vmF.cu ≤ 0", "memoryHost"]
 [[decl]]
 name = "windowed_run"
 file = "Trjitt/Backend/X64WindowWitness.lean"
@@ -514,6 +515,38 @@ contains = ["< 2 ^ 31", "Sbpf.runFuel T.prog sys fuel vm = .halt code vmF", "{or
 name = "image_arm64"
 file = "Trjitt/ExportsProved.lean"
 contains = ["codeFits s", "Sbpf.runFuel T.prog sys fuel vm = .halt code vmF"]
+[[decl]]
+name = "cpi"
+file = "Trjitt/CpiSem.lean"
+contains = ["K.settle c h vm c' (.of (runFuel (P c') (cpi P K d c') (enough v) v))"]
+[[decl]]
+name = "cpi_image_x64"
+file = "Trjitt/CpiNative.lean"
+contains = ["cpi (progs X) K d c", "StepN (X64.machine arch X K R d c a) k m m'", "X64ProgramMem.HostReads a vmF.mem"]
+[[decl]]
+name = "cpi_image_arm64"
+file = "Trjitt/CpiNative.lean"
+contains = ["cpi (progs X) K d c", "StepN (Arm64.machine X K R d c env) k m m'"]
+[[decl]]
+name = "exported"
+file = "Trjitt/CpiNative.lean"
+contains = ["(p.image arch).code"]
+[[decl]]
+name = "solana_x64"
+file = "Trjitt/CpiSolana.lean"
+contains = ["t.programs[i].Ok", "(runtime t) d c"]
+[[decl]]
+name = "solana_arm64"
+file = "Trjitt/CpiSolana.lean"
+contains = ["t.programs[i].Ok"]
+[[decl]]
+name = "call_x64"
+file = "Trjitt/CpiWitness.lean"
+contains = ["X64.Shown a m' (.ok l)"]
+[[decl]]
+name = "call_arm64"
+file = "Trjitt/CpiWitness.lean"
+contains = ["Arm64.Shown p env m' (.ok l)"]
 [[decl]]
 name = "Text"
 file = "Trjitt/ExportsProved.lean"

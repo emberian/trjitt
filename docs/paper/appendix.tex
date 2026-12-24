@@ -52,6 +52,19 @@ says which writable accounts are still shared, and \code{P} where the host keeps
 \LeanTxRuns
 \end{athm}
 
+\begin{athm}[\decl{cpi\_image\_x64}]\label{thm:cpix}
+\code{X} gives the program of each invocation, \code{K} is the runtime's part of a call and \code{R} a host for the other system calls of
+each invocation; \code{Z} says that they keep their laws and that the images are small enough. Calls go at most \code{d} deep. In
+\code{machine} a system call that calls a program is a run of the callee's image, and in \code{cpi} a run of the interpreter. There is no
+alternative for a step bound, since \code{fuel} exceeds the units.
+\LeanCpiX
+\end{athm}
+
+\begin{athm}[\decl{cpi\_image\_arm64}]\label{thm:cpiarm}
+The same on LNSym's model of ARMv8-A.
+\LeanCpiArm
+\end{athm}
+
 \begin{athm}[\decl{tiered\_schedule\_sound\_x64}]\label{thm:tiered}
 \code{s} is any state of the protocol of Section~\ref{tiered}. The first part is about threads that are running a version, the second
 about calls that have returned.
@@ -493,7 +506,7 @@ zero.
 \para{Memory calls in machine code.} A routine that answers short copies, fills and comparisons inside the x86-64 image exists with its
 proofs (\decl{copy\_whole}, \decl{set\_whole}, \decl{cmp\_whole}). The emitter does not place it in images at the commit described here.
 
-\para{Proof engineering.} The development has 941 Lean files, and 582 of them belong to the backends. A verified SAT procedure would
+\para{Proof engineering.} The development has 949 Lean files, and 582 of them belong to the backends. A verified SAT procedure would
 require trusting compiled code, so tactics turn fixed-width arithmetic into linear arithmetic over natural numbers, whose proofs the
 kernel checks. For small programs the kernel evaluates the compiler and nothing is left to assume: \decl{windowed\_run} is an optimized
 program of seven instructions with a shared check, \decl{pair\_run} stores two words into a copy-on-write account, and

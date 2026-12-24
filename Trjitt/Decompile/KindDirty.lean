@@ -257,8 +257,8 @@ theorem plain_parts {C : CallSpec} (hC : C.plain) {h : UInt32} {r : Array UInt64
     refine ⟨q, hq, ?_⟩
     have := List.all_eq_true.mp (hC h ps hw) q hq
     cases q with
-    | slices r l => cases this
-    | beyond lo => rw [has_beyond] at hx ⊢; exact hx
+    | slices r l | invoke r => cases this
+    | place lo n => rw [has_place] at hx ⊢; exact hx
     | _ => exact hx
 
 /-- The code's own words stay, and nothing else is hidden. -/

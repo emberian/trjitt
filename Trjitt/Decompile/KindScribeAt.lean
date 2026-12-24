@@ -117,7 +117,7 @@ theorem stepLoad_on (L : Lims) (w : MemWidth) (d : Reg) (a : Option Vl) (t : GTr
   split
   · rfl
   · rename_i a
-    rw [show (σ.on p).find a w = σ.find a w from rfl, show (σ.on p).blank L a w = σ.blank L a w from rfl]
+    rw [show (σ.on p).find a w = σ.find a w from rfl, show (σ.on p).first L a w = σ.first L a w from rfl]
     split
     · rfl
     · split

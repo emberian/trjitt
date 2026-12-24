@@ -341,4 +341,42 @@ def Moved (f : MemFn) (p : VmState) (m : GuestMem) : Prop :=
       p.regs[4]!.toNat % 4 = 0 ∧ (∃ r o, (r = .stack ∨ r = .heap) ∧ place p.mem p.regs[4]! 4 = some (.flat r, o) ∧ (regionAt p.mem (.flat r)).vaddr.toNat % 4 = 0) ∧
       p.mem.store .b4 p.regs[4]! 0 = some m
 
+/-! ## A store that was left out, made up for -/
+
+theorem pay_same (σ : KSt) (w : MemWidth) (a : Vl) : (σ.pay w a).n = σ.n ∧ (σ.pay w a).units = σ.units := by unfold KSt.pay; split <;> exact ⟨rfl, rfl⟩
+
+/-- The graph stores what the program's memory has there already. -/
+theorem KRel.pay {L : Lims} {σ : KSt} {ρ : Vals} {m m' : GuestMem} {p : VmState} (hr : KRel L σ ρ m p) {w : MemWidth} {a x : Vl} (ho : σ.owes L w a x = true)
+    (hs : m.store w (a.ev ρ) (x.ev ρ) = some m') : KRel L (σ.pay w a) ρ m' p := by
+  unfold KSt.owes at ho
+  rw [Bool.and_eq_true, beq_iff_eq] at ho
+  obtain ⟨ho, hf⟩ := ho
+  cases a with
+  | v i c => cases ho
+  | k c =>
+  obtain ⟨-, hl⟩ := find_sound hr.cells hf
+  change p.mem.load w c = some (x.ev ρ) at hl
+  change m.store w c (x.ev ρ) = some m' at hs
+  have hself := load_after_self hs
+  rw [and_top_of_le (load_le hl)] at hself
+  have hrest : MemRel (fun y => c.toNat ≤ y ∧ y < c.toNat + w.bytes.toNat) m' m := (MemRel.refl _ m).store_left hs fun i hi => ⟨by omega, by omega⟩
+  have hlay : SameLay p.mem m' := hr.mem.lay.trans (store_lay hs).symm
+  refine { hr with mem := ⟨hlay, fun ix i hi hn => ?_⟩, own := fun y hy => hr.own y (in_cut hy).1 }
+  by_cases hin : c.toNat ≤ (regionAt p.mem ix).vaddr.toNat + i ∧ (regionAt p.mem ix).vaddr.toNat + i < c.toNat + w.bytes.toNat
+  · have hl' := hl
+    rw [load_place, Option.map_eq_some_iff] at hl'
+    obtain ⟨⟨jx, o⟩, hp, -⟩ := hl'
+    obtain ⟨g1, g2, -⟩ := place_spec hp
+    have hix : ix = jx := Classical.byContradiction fun hne =>
+      hr.world.apart ix jx i ((regionAt p.mem ix).vaddr.toNat + i - (regionAt p.mem jx).vaddr.toNat) hne hi (by omega) (by omega)
+    subst hix
+    have e1 := word_bytes hl hp (i := i - o) (by omega)
+    have e2 := word_bytes hself (by rw [← place_same hlay]; exact hp) (i := i - o) (by omega)
+    rw [show o + (i - o) = i by omega] at e1 e2
+    rw [e1, e2]
+  · have e := hr.mem.lay.reg ix
+    have e' := hlay.reg ix
+    rw [hrest.byte ix i (by rw [← e'.2.1]; exact hi) (by rw [← e'.1]; exact hin)]
+    exact hr.mem.byte ix i hi fun hst => hn (cut_in hst (by omega))
+
 end Trjitt.Decompile.Kind

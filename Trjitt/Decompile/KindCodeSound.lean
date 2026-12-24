@@ -326,11 +326,10 @@ theorem code_starts {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = true) (
     | 10, _ => rw [r10]; exact .const _ _
     | n + 11, h => omega
   · rw [h.mem]
-    refine hp.zero a ?_
     simp only [codeStart, List.mem_cons, List.not_mem_nil, or_false] at hs
     rcases hs with rfl | rfl
-    · exact .inl ⟨h1, h2⟩
-    · exact .inr ⟨h1, h2⟩
+    · exact .of_zero (.inl ⟨h1, h2⟩) (hp.zero a (.inl ⟨h1, h2⟩))
+    · exact .of_zero (.inr ⟨h1, h2⟩) (hp.zero a (.inr ⟨h1, h2⟩))
 
 /-- What the program's end and the code's end have in common. -/
 structure SameEnd (Y : Lay) (y z : VmState) : Prop where

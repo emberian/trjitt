@@ -663,6 +663,13 @@ theorem in_cut {l h : Nat} {z : List (Nat × Nat)} {a : Nat} (H : InStale (cutRa
   · dsimp only at h1 h2; exact ⟨⟨t, ht, by omega, by omega⟩, .inl (by omega)⟩
   · dsimp only at h1 h2; exact ⟨⟨t, ht, by omega, by omega⟩, .inr (by omega)⟩
 
+theorem cut_in {l h : Nat} {z : List (Nat × Nat)} {a : Nat} (H : InStale z a) (ha : a < l ∨ h ≤ a) : InStale (cutRange l h z) a := by
+  obtain ⟨s, hs, h1, h2⟩ := H
+  unfold cutRange
+  rcases ha with ha | ha
+  · refine ⟨(s.1, min s.2 l), List.mem_flatMap.mpr ⟨s, hs, List.mem_filter.mpr ⟨by simp, by simp; omega⟩⟩, h1, by dsimp only; omega⟩
+  · refine ⟨(max s.1 h, s.2), List.mem_flatMap.mpr ⟨s, hs, List.mem_filter.mpr ⟨by simp, by simp; omega⟩⟩, by dsimp only; omega, h2⟩
+
 /-- A store leaves what is zero elsewhere. -/
 theorem zero_after {m m' : GuestMem} {w : MemWidth} {b v : UInt64} (hs : m.store w b v = some m') {a : Nat} (hz : ZeroAt m a) (ha : a < b.toNat ∨ b.toNat + w.bytes.toNat ≤ a) :
     ZeroAt m' a := by
@@ -672,15 +679,23 @@ theorem zero_after {m m' : GuestMem} {w : MemWidth} {b v : UInt64} (hs : m.store
   have e := h0.lay.reg ix
   exact hz ix i (by rw [← e.2.1]; exact hi) (by rw [← e.1]; exact he)
 
-theorem cutZero_sound {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {m m' : GuestMem} {w : MemWidth} {a : Vl} {v : UInt64} (hz : ∀ x, InStale σ.zero x → ZeroAt m x)
-    (hs : m.store w (a.ev ρ) v = some m') : ∀ x, InStale (σ.cutZero w a) x → ZeroAt m' x := by
+theorem first_after {L : Lims} {m m' : GuestMem} {w : MemWidth} {b v : UInt64} (hs : m.store w b v = some m') {a : Nat} (hz : FirstAt L m a) (ha : a < b.toNat ∨ b.toNat + w.bytes.toNat ≤ a) :
+    FirstAt L m' a := by
+  have h0 : MemRel (fun x => b.toNat ≤ x ∧ x < b.toNat + w.bytes.toNat) m' m := (MemRel.refl _ m).store_left hs (fun i hi => ⟨by omega, by omega⟩)
+  intro ix i hi he
+  rw [h0.byte ix i hi (by rw [he]; omega)]
+  have e := h0.lay.reg ix
+  exact hz ix i (by rw [← e.2.1]; exact hi) (by rw [← e.1]; exact he)
+
+theorem cutZero_sound {L : Lims} {σ : KSt} {ρ : Vals} (hb : ∀ b ∈ σ.bnds, BndIs ρ b) {m m' : GuestMem} {w : MemWidth} {a : Vl} {v : UInt64} (hz : ∀ x, InStale σ.zero x → FirstAt L m x)
+    (hs : m.store w (a.ev ρ) v = some m') : ∀ x, InStale (σ.cutZero w a) x → FirstAt L m' x := by
   intro x hx
   unfold KSt.cutZero at hx
   split at hx
   · rename_i l h hsp
     obtain ⟨h1, h2⟩ := in_cut hx
     have := span_sound hb hsp
-    exact zero_after hs (hz x h1) (by omega)
+    exact first_after hs (hz x h1) (by omega)
   · obtain ⟨s, hs, _⟩ := hx; cases hs
 
 theorem writable_own {L : Lims} {m : GuestMem} (hW : World L m) {c v : UInt64} {w : MemWidth} (h : L.own c.toNat w.bytes.toNat = true) :
@@ -751,16 +766,56 @@ theorem load_blank {L : Lims} {m : GuestMem} (hW : World L m) {c : UInt64} {w : 
     simp
   · simp [hb]
 
-theorem blank_sound {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRel L σ ρ m p) {a : Vl} {w : MemWidth} (h : σ.blank L a w = true) :
-    p.mem.load w (a.ev ρ) = some 0 := by
-  unfold KSt.blank at h
+/-- A word of the facts, as long as nothing was written there. -/
+theorem load_given {L : Lims} {m : GuestMem} (hW : World L m) {c : UInt64} {w : MemWidth} (hg : L.given c.toNat w.bytes.toNat = true)
+    (hz : ∀ i, i < w.bytes.toNat → FirstAt L m (c.toNat + i)) : m.load w c = some (L.word c.toNat w) := by
+  obtain ⟨y, hy⟩ := Option.isSome_iff_exists.mp (hW.given w c hg)
+  have hy' := hy
+  rw [load_place, Option.map_eq_some_iff] at hy'
+  obtain ⟨⟨ix, o⟩, hp, -⟩ := hy'
+  obtain ⟨h1, h2, -⟩ := place_spec hp
+  rw [load_place, hp]
+  simp only [Option.map_some, Option.some.injEq]
+  rw [readRegion_data]
+  have key : ∀ (d : ByteArray) (o : Nat), readRegionBytes ⟨0, d, false⟩ w o = readInput d w o := by intro d o; cases w <;> rfl
+  unfold Lims.word
+  rw [key, key]
+  apply Sym.u64_ext
+  intro k hk
+  rw [Sym.readInput_bit, Sym.readInput_bit]
+  unfold Sym.byteBit
+  by_cases hb : k < 8 * w.bytes.toNat
+  · have hj : k / 8 < w.bytes.toNat := by omega
+    rw [hz (k / 8) hj ix (o + k / 8) (by omega) (by omega)]
+    have : (ByteArray.mk ((List.range w.bytes.toNat).map fun i => L.byte (c.toNat + i)).toArray).get! (0 + k / 8) = L.byte (c.toNat + k / 8) := by
+      show ((List.range w.bytes.toNat).map fun i => L.byte (c.toNat + i)).toArray[0 + k / 8]! = _
+      rw [getElem!_pos _ _ (by simpa using hj)]; simp
+    rw [this]
+  · simp [hb]
+
+theorem first_sound {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRel L σ ρ m p) {a : Vl} {w : MemWidth} {z : UInt64} (h : σ.first L a w = some z) :
+    p.mem.load w (a.ev ρ) = some z := by
+  unfold KSt.first at h
   split at h
   · rename_i c
-    rw [Bool.and_eq_true, List.any_eq_true] at h
-    obtain ⟨ho, s, hs, hc⟩ := h
-    rw [decide_eq_true_eq] at hc
-    show p.mem.load w c = some 0
-    exact load_blank hr.world ho fun i hi => hr.zero _ ⟨s, hs, by omega, by omega⟩
+    split at h
+    · rename_i hc
+      rw [List.any_eq_true] at hc
+      obtain ⟨s, hs, hc⟩ := hc
+      rw [decide_eq_true_eq] at hc
+      have hz : ∀ i, i < w.bytes.toNat → FirstAt L p.mem (c.toNat + i) := fun i hi => hr.zero _ ⟨s, hs, by omega, by omega⟩
+      show p.mem.load w c = some z
+      split at h
+      · rename_i ho
+        cases h
+        refine load_blank hr.world ho fun i hi => (hz i hi).zero ?_
+        unfold Lims.own at ho; unfold OwnAddr
+        simp only [Bool.or_eq_true, decide_eq_true_eq] at ho
+        omega
+      · split at h
+        · rename_i hg; cases h; exact load_given hr.world hg hz
+        · cases h
+    · cases h
   · cases h
 
 theorem Lims.own_sub {L : Lims} {l n c k : Nat} (h : L.own l n = true) (h1 : l ≤ c) (h2 : c + k ≤ l + n) : L.own c k = true := by
@@ -935,11 +990,11 @@ theorem stepLoad_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth} 
     rw [(ha a rfl).2]
     exact ⟨_, h2, hr.setReg (by omega) (fun w hw => by cases hw; exact ⟨h1, rfl⟩)⟩
   · split at hs
-    · rename_i hbl
+    · rename_i z hbl
       cases hs
       refine .inr ⟨ρ, rfl, hn, rfl, .refl ρ, fun p x ha hr => ?_⟩
       rw [(ha a rfl).2]
-      exact ⟨0, blank_sound hr hbl, hr.setReg (by omega) (fun w hw => by cases hw; exact ⟨rfl, rfl⟩)⟩
+      exact ⟨z, first_sound hr hbl, hr.setReg (by omega) (fun w hw => by cases hw; exact ⟨rfl, rfl⟩)⟩
     dsimp only at hs
     have part : (match σ.around a w with
         | some (x, n, i) => match stepPart σ w d x n i t with | some q => some q | none => some (σ.set d none, t)
@@ -1086,7 +1141,7 @@ theorem KRel.spill {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState
   have hw := width_pos w
   obtain ⟨q, hq⟩ := writable_own (v := v) (w := w) hr.world (Lims.own_sub ho g1 (by omega))
   refine ⟨q, hq, fun cells hc => ?_⟩
-  have hz : ∀ b, InStale (σ.cutZero w a) b → ZeroAt q b := cutZero_sound hr.bnds hr.zero hq
+  have hz : ∀ b, InStale (σ.cutZero w a) b → FirstAt L q b := cutZero_sound hr.bnds hr.zero hq
   exact { hr with
     cells := hc
     mem := (hr.mem.mono fun b hb => spill_sub (l := l) (h := h + w.bytes.toNat) (.inl hb)).store_left hq fun i hi => spill_sub (.inr ⟨by omega, by omega⟩)
@@ -1136,7 +1191,7 @@ theorem stepStore_sound {L : Lims} {ver : Version} {σ σ' : KSt} {w : MemWidth}
         have a2 := (ha a rfl).2; have x2 := (hx x' rfl).2
         rw [← a2, ← x2] at hm
         obtain ⟨q, hq, hM⟩ := hr.mem.store_both hr.world.apart hm
-        have hz : ∀ b, InStale (σ.cutZero w a) b → ZeroAt q b := cutZero_sound hr.bnds hr.zero (v := z) (by rw [← a2]; exact hq)
+        have hz : ∀ b, InStale (σ.cutZero w a) b → FirstAt L q b := cutZero_sound hr.bnds hr.zero (v := z) (by rw [← a2]; exact hq)
         exact ⟨q, hq, { hr with cells := put_cells ha hx hr hq, mem := hM.mono fun _ h => h.1, world := hr.world.same (store_lay hq), zero := hz }⟩
       · exact dropStore_sound hs
     · exact dropStore_sound hs

@@ -164,9 +164,12 @@ def Part.has (regs : Array UInt64) (m : GuestMem) : Part → Nat → Prop
   | .table r l, a => regs[r.toNat]!.toNat ≤ a ∧ a < regs[r.toNat]!.toNat + 16 * regs[l.toNat]!.toNat
   | .slices r l, a => ∃ i p n, i < regs[l.toNat]!.toNat ∧ m.load .b8 (regs[r.toNat]! + (16 * i).toUInt64) = some p ∧ m.load .b8 (regs[r.toNat]! + (16 * i + 8).toUInt64) = some n ∧
       p.toNat ≤ a ∧ a < p.toNat + n.toNat
-  | .beyond lo, a => lo.toNat ≤ a ∧ a < 2 ^ 64
+  | .place lo n, a => lo.toNat ≤ a ∧ a < lo.toNat + n
+  | .invoke rust, a => match (invokeRd rust regs[1]! regs[2]! regs[3]! regs[4]! regs[5]!).run (m.load .b8 ·) with
+    | some l => ∃ s ∈ l, s.1.toNat ≤ a ∧ a < s.1.toNat + s.2
+    | none => True
 
-theorem has_beyond (regs : Array UInt64) (m : GuestMem) (lo : UInt64) (a : Nat) : (Part.beyond lo).has regs m a = (lo.toNat ≤ a ∧ a < 2 ^ 64) := by unfold Part.has; rfl
+theorem has_place (regs : Array UInt64) (m : GuestMem) (lo : UInt64) (n a : Nat) : (Part.place lo n).has regs m a = (lo.toNat ≤ a ∧ a < lo.toNat + n) := by unfold Part.has; rfl
 
 def InParts (regs : Array UInt64) (m : GuestMem) : Option (List Part) → Nat → Prop
   | none, _ => True
@@ -185,11 +188,31 @@ structure Obeys (sys : SyscallHandler) (C : CallSpec) : Prop where
   halts : ∀ h (p q : VmState) (c : ExitCode), p.regs.size = 11 → sys h p = .halt c q → c ≠ .ok ∧ MemRel (InParts p.regs p.mem (C.writes h)) q.mem p.mem
   /-- Nothing that is read-only changes, whether the program goes on or stops: the journal could not put it back. A call that may look at anything, into another
   program, is free of this. An account in a region of its own is read-only for a program that does not own it, and its owner changes it when it is called. -/
-  fixed : ∀ h, (C.reads h).isSome = true → ∀ (p q : VmState), p.regs.size = 11 → (sys h p = .cont q ∨ ∃ c, sys h p = .halt c q) → ∀ ix, (regionAt p.mem ix).writable = false →
+  fixed : ∀ h, (C.reads h).isSome = true → C.veil h = false → ∀ (p q : VmState), p.regs.size = 11 → (sys h p = .cont q ∨ ∃ c, sys h p = .halt c q) → ∀ ix, (regionAt p.mem ix).writable = false →
     (regionAt q.mem ix).data = (regionAt p.mem ix).data
   /-- A call that only moves or compares bytes takes ten units for up to 2048 of them, and does that. -/
   direct : ∀ h f, C.direct h = some f → ∀ (p : VmState) (m : GuestMem), p.regs.size = 11 → 0 < p.regs[3]!.toNat → p.regs[3]!.toNat ≤ 2048 → 10 ≤ p.cu.toInt → Moved f p m →
     sys h p = .cont { p.setReg 0 0 with mem := m, cu := p.cu - 10 }
+
+/-- Who keeps the promise keeps the wider one. -/
+theorem Obeys.wide {sys : SyscallHandler} {C : CallSpec} (h : Obeys sys C) : Obeys sys C.wide where
+  same i p q q' S h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 := by
+    refine h.same i p q q' S h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 (fun a ha => ?_) h12
+    have := h11 a ha
+    unfold CallSpec.wide at this
+    dsimp only at this
+    split at this
+    · exact (this trivial).elim
+    · exact this
+  units := h.units
+  halts := h.halts
+  fixed i hr _ := by
+    unfold CallSpec.wide at hr
+    dsimp only at hr
+    split at hr
+    · cases hr
+    · rename_i hv; exact h.fixed i hr (Bool.eq_false_iff.mpr hv)
+  direct := h.direct
 
 /-! ## A call -/
 
@@ -212,6 +235,23 @@ theorem mapM_mem {α β : Type} {f : α → Option β} : ∀ {l : List α} {r : 
     · exact ⟨b, List.mem_cons_self, hb⟩
     · obtain ⟨y, hy, hf⟩ := mapM_mem hr' x hx
       exact ⟨y, List.mem_cons_of_mem _ hy, hf⟩
+
+/-- What is read does not change when more is known. -/
+theorem Rd.run_mono {f g : UInt64 → Option UInt64} (h : ∀ a v, f a = some v → g a = some v) : ∀ (t : Rd) (l : List (UInt64 × Nat)), t.run f = some l → t.run g = some l
+  | .stop, l, e => e
+  | .take a n k, l, e => by
+    simp only [Rd.run, Option.map_eq_some_iff] at e ⊢
+    obtain ⟨l', e, rfl⟩ := e
+    exact ⟨l', Rd.run_mono h k l' e, rfl⟩
+  | .look a k, l, e => by
+    unfold Rd.run at e ⊢
+    split at e
+    · rename_i v hv
+      rw [h a v hv]
+      simp only [Option.map_eq_some_iff] at e ⊢
+      obtain ⟨l', e, rfl⟩ := e
+      exact ⟨l', Rd.run_mono h (k v) l' e, rfl⟩
+    · cases e
 
 /-- The addresses of a part are in the ranges the certificate's state gives for it. -/
 theorem part_sound {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRel L σ ρ m p) {q : Part} {l : List (Vl × Nat)} (h : σ.part q = some l) :
@@ -259,12 +299,29 @@ theorem part_sound {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRe
         exact ⟨s, hs, by rw [← g1]; omega⟩
       · cases h
     · cases h
-  | beyond lo =>
+  | place lo n =>
     simp only [Option.some.injEq] at h
     subst h
-    have := lo.toNat_lt
     simp only [Part.has] at hx
-    exact ⟨_, List.mem_singleton_self _, hx.1, by simp only [Vl.ev]; omega⟩
+    exact ⟨_, List.mem_singleton_self _, hx⟩
+  | invoke rust =>
+    simp only at h
+    split at h
+    · rename_i r1 r2 r3 r4 r5 e1 e2 e3 e4 e5
+      rw [Option.map_eq_some_iff] at h
+      obtain ⟨l', h, rfl⟩ := h
+      have g := Rd.run_mono (g := (p.mem.load .b8 ·)) (fun a v hv => by
+        split at hv
+        · rename_i v' hf
+          cases hv
+          exact (find_sound hr.cells hf).2
+        · cases hv) _ _ h
+      have c1 := (hr.reg' 1 _ e1).2; have c2 := (hr.reg' 2 _ e2).2; have c3 := (hr.reg' 3 _ e3).2; have c4 := (hr.reg' 4 _ e4).2; have c5 := (hr.reg' 5 _ e5).2
+      change p.regs[1]! = r1 at c1; change p.regs[2]! = r2 at c2; change p.regs[3]! = r3 at c3; change p.regs[4]! = r4 at c4; change p.regs[5]! = r5 at c5
+      simp only [Part.has, c1, c2, c3, c4, c5, g] at hx
+      obtain ⟨s, hs, hx⟩ := hx
+      exact ⟨_, List.mem_map.mpr ⟨s, hs, rfl⟩, hx⟩
+    · cases h
 
 theorem Part.mem_all (q : Part) : q ∈ q.all := by cases q <;> simp [Part.all]
 
@@ -390,7 +447,7 @@ theorem spoil_list {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState} (hr : KRe
 
 /-- What is known after a call that writes only `ps`. -/
 theorem spoil_sound {σ : KSt} {ρ : Vals} {m m' : GuestMem} {p : VmState} (hr : KRel L σ ρ m p) {ps : Option (List Part)} (hm : MemRel (InParts p.regs p.mem ps) m' p.mem) :
-    SameBut σ (σ.spoil ps) ∧ (∀ c ∈ (σ.spoil ps).cells, CellIs ρ m' c) ∧ ∀ a, InStale (σ.spoil ps).zero a → ZeroAt m' a := by
+    SameBut σ (σ.spoil ps) ∧ (∀ c ∈ (σ.spoil ps).cells, CellIs ρ m' c) ∧ ∀ a, InStale (σ.spoil ps).zero a → FirstAt L m' a := by
   cases ps with
   | none => exact ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl⟩, fun c hc => (nomatch hc), fun a ⟨s, hs, _⟩ => (nomatch hs)⟩
   | some ps =>

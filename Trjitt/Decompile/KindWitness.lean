@@ -64,6 +64,16 @@ def blankProg : VerifiedProgram := (verifyProgramWithConfig .v0 blankText 0 (.fo
 def blankCert (r : UInt64) : KCert := { graph := ⟨#[.done (.k r) (.v 1 (0 - 2))]⟩, states := #[startSt blankProg lims], fuel := 4 }
 theorem blank_accepted : certifyKind blankProg lims spec (blankCert 0) = true ∧ certifyKind blankProg lims spec (blankCert 1) = false := by decide +kernel
 
+/-- What a fact is worth: `ldxdw r0, [r1+8]; exit`, where every run finds 42 in the word at `r1 + 8`. The answer needs no load; another answer is refused, and so is this one where
+nobody promised the fact. -/
+def factText : ByteArray := ⟨#[0x79, 0x10, 0x08, 0, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0]⟩
+theorem factOk : (verifyProgramWithConfig .v0 factText 0 (.forVersion .v0)).toOption.isSome = true := by decide +kernel
+def factProg : VerifiedProgram := (verifyProgramWithConfig .v0 factText 0 (.forVersion .v0)).toOption.get factOk
+def told : Lims := { lims with facts := [(0x400000008, ⟨#[42, 0, 0, 0, 0, 0, 0, 0]⟩)] }
+def factCert (L : Lims) (r : UInt64) : KCert := { graph := ⟨#[.done (.k r) (.v 1 (0 - 2))]⟩, states := #[startSt factProg L], fuel := 4 }
+theorem fact_accepted : certifyKind factProg told spec (factCert told 42) = true ∧ certifyKind factProg told spec (factCert told 41) = false ∧
+    certifyKind factProg lims spec (factCert lims 42) = false := by decide +kernel
+
 /-! ## A run -/
 
 def bytes (n : Nat) : ByteArray := ⟨Array.replicate n 0⟩
@@ -135,7 +145,7 @@ theorem host_obeys : Obeys host spec where
       exact ⟨by decide, .refl _ _⟩
     · cases hq; exact ⟨by decide, .refl _ _⟩
   fixed := by
-    intro h _ p q _ hq ix hx
+    intro h _ _ p q _ hq ix hx
     unfold host at hq
     split at hq
     · split at hq
@@ -164,7 +174,7 @@ theorem starts : Starts prog lims vm where
     | n + 10, _, h => omega, rfl⟩
   frames := rfl
   world := by
-    refine ⟨?_, ?_, ⟨rfl, by simp [lims, vm, mem, bytes, ByteArray.size], rfl⟩, ⟨rfl, Nat.zero_le _, rfl⟩, rfl, fun h => absurd h (by decide)⟩
+    refine ⟨?_, ?_, ⟨rfl, by simp [lims, vm, mem, bytes, ByteArray.size], rfl⟩, ⟨rfl, Nat.zero_le _, rfl⟩, rfl, fun _ _ h => (nomatch h), fun h => absurd h (by decide)⟩
     all_goals obtain ⟨s1, s2, s3, s4, a1, a2, a3, a4⟩ := sizes
     rotate_left
     · intro ix
@@ -181,6 +191,7 @@ theorem starts : Starts prog lims vm where
     | flat r => cases jx with
       | ext n => rw [none_ext] at hj; omega
       | flat s => cases r <;> cases s <;> first | exact absurd rfl e | (simp only [regionAt, getRegion, mem, s1, s2, s3, s4, a1, a2, a4] at *; omega)
+  facts := fun _ h => nomatch h
   zero := by
     obtain ⟨s1, s2, s3, s4, a1, a2, a3, a4⟩ := sizes
     intro a ha ix i hi he

@@ -39,10 +39,12 @@ inductive Advice where
   | ask (w32 : Bool) (c : JmpCond) (a b : Vl) (yes no : Bool)
   /-- A word that the program does not load. -/
   | peek (w : MemWidth) (a : Vl)
-  /-- Here another tree begins. -/
-  | edge
+  /-- A word that the program has stored before. -/
+  | pay (w : MemWidth) (a x : Vl)
+  /-- Here another tree begins. `visit`: a name for this place on the way. -/
+  | edge (visit : Nat)
   | done (r0 units : Vl)
-  | call (h : UInt32) (regs : Array Vl) (units : Vl)
+  | call (h : UInt32) (regs : Array Vl) (units : Vl) (visit : Nat)
   /-- Look at what would come from another state; the tree is a miss. -/
   | pretend (τ : KSt)
   | stop
@@ -86,9 +88,10 @@ def weave : Nat → KSt → β → α → BTree × α
         (.br w32 c x z r.1 s.1, s.2)
       else (.miss, g)
     | (.peek w a, b, g) => if a.ok σ.n && σ.fresh a w.bytes.toNat then let r := weave n (σ.peek w a) b.1 g; (.op (.load w a) r.1, r.2) else (.miss, g)
-    | (.edge, _, g) => (.edge σ, g)
+    | (.pay w a x, b, g) => if σ.owes L w a x then let r := weave n (σ.pay w a) b.1 g; (.op (.store w a x) r.1, r.2) else (.miss, g)
+    | (.edge v, _, g) => (.edge { σ with visit := v }, g)
     | (.done r u, _, g) => (match kstep P L σ (.done r u) with | some .halt => .done r u | _ => .miss, g)
-    | (.call h regs u, _, g) => (if callFits P C σ h regs u then .call h regs u (σ.after C h) else .miss, g)
+    | (.call h regs u v, _, g) => (if callFits P C σ h regs u then .call h regs u { σ.after C h with visit := v } else .miss, g)
     | (.pretend τ, b, g) => (.miss, (weave n τ b.1 g).2)
     | (.stop, _, g) => (.miss, g)
 termination_by n => n
@@ -205,6 +208,10 @@ theorem weave_tracks (A : Array KSt) (tgt : KSt → Nat × Array Vl) : ∀ (n : 
         rw [Bool.and_eq_true] at ha
         exact .peek ha.1 ha.2 (weave_tracks A tgt n _ _ _)
       · exact .miss
+    · split
+      · rename_i ha
+        exact .pay ha (weave_tracks A tgt n _ _ _)
+      · exact .miss
     · simp only [BTree.link]
       split
       · rename_i ha; obtain ⟨τ, h1, h2⟩ := arrive_ok ha; exact .jump h1 h2
@@ -272,9 +279,10 @@ theorem start_fit (P : VerifiedProgram) (L : Lims) : (startSt P L).fit L = true 
   simp [KSt.fit, KSt.wf, startSt, startRegs, optOk, Vl.ok]
 
 theorem start_entails (P : VerifiedProgram) (L : Lims) : entails (startSt P L) (startSt P L) #[.v 0 0, .v 1 0] = true := by
-  simp only [entails, startSt, Bool.and_eq_true, beq_self_eq_true, List.all_nil, List.zip_nil_left, List.all_cons, List.any_cons, List.any_nil, Bool.or_false, and_true, true_and]
+  simp only [entails, startSt, Bool.and_eq_true, beq_self_eq_true, List.all_nil, List.zip_nil_left, List.any_nil, and_true, true_and]
   refine ⟨⟨⟨⟨⟨rfl, by simp [Vl.ok]⟩, by decide⟩, by decide⟩, by decide⟩, ?_⟩
-  simp
+  rw [List.all_eq_true]
+  exact fun s hs => List.any_eq_true.mpr ⟨s, hs, by simp⟩
 
 theorem state_wf {n : Nat} (w : Woven P L C n) : w.state.wf L = true ∧ w.state.units.isSome = true := by
   have key : ∀ {τ : KSt}, τ.fit L = true → τ.wf L = true ∧ τ.units.isSome = true := fun h => by simpa [KSt.fit] using h

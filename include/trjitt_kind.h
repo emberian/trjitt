@@ -26,6 +26,12 @@ typedef struct TrjittKind TrjittKind;
  *   length, whether it may be written, and its bytes;
  *   if the first word is 2, for every run then the number of calls into other programs, and for each what it returned, the units that were left, the number of
  *   ranges it changed, and for each of them its address, its length and its bytes.
+ *   if the first word is 3, then as in 2, and behind all runs the number of facts, for each its address, its length and its bytes; and the number of
+ *   ranges that calls into other programs may change, for each its address and its length.
+ * A fact is a piece of memory that the host promises every run of the kind to start with, for as long as it uses the kind: bytes of an account that nobody has
+ * changed since. The code does not look at them again: what the program works out from them is worked out now. The program's read-only data is a fact without
+ * being named. The ranges are a promise as well: keys, flags and accounts that the instruction may not write can be left out, and what is known of them outlives
+ * a call. Before version 3 a call into another program may change all of the input. Where a promise does not hold a hit can be wrong.
  * Bytes are filled up to words. A run starts as the runtime starts the program, with the input at 0x400000000.
  * 0: `*out` has the kind. 1: there is none, and `why` says why, if it is not NULL. -1: an argument is missing. -10: the runtime did not start, or the
  * code could not be mapped. It takes milliseconds, and some seconds where the runs are long; call it on a thread of its own. */

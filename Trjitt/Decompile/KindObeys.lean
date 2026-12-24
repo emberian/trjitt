@@ -683,7 +683,7 @@ theorem obeys_of {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false) {C : 
     rw [e] at k
     exact ⟨k.1, k.2.rel⟩
   case fixed =>
-    intro h _ p q hp e
+    intro h _ _ p q hp e
     have k := alone h p hp
     rcases e with e | ⟨x, e⟩ <;> rw [e] at k
     · exact k.1.wrote.fixed

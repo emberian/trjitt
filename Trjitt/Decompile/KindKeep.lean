@@ -39,14 +39,19 @@ structure KindJob where
   lims : Lims
   sysvars : SysvarTable
   runs : Array Launch
+  /-- What calls into other programs may change. -/
+  changes : Changes := everywhere
 
-structure KeptKind (P : Loaded) (L : Lims) where
-  synth : Synth P.prog L runtimeSpec
+/-- What is known of a run: what the host says, and the program's read-only data, which is the same for ever. -/
+def KindJob.known (J : KindJob) (P : Loaded) : Lims := { J.lims with facts := (P.roAt.toNat, P.ro) :: J.lims.facts }
+
+structure KeptKind (P : Loaded) (L : Lims) (W : Changes) where
+  synth : Synth P.prog L (runtimeSpec W)
   /-- Runs that ended well, and their instructions. -/
   runs : Nat
   steps : Nat
 
-def keepKind (P : Loaded) (J : KindJob) : Except String (KeptKind P J.lims) :=
+def keepKind (P : Loaded) (J : KindJob) : Except String (KeptKind P (J.known P) J.changes) :=
   let sys := solanaBuiltinSyscallHandler { vm := P.prog.cfg, sysvars := J.sysvars }
   let (seen, good) := J.runs.foldl (init := (Seen.new P.prog, 0)) fun (s, good) l =>
     let (s', out) := trace P.prog sys l.units.toNat (l.state P.prog J.lims P.ro P.roAt) s l.calls
@@ -54,19 +59,19 @@ def keepKind (P : Loaded) (J : KindJob) : Except String (KeptKind P J.lims) :=
     | .halt .ok _ => (s', good + 1)
     | _ => (s, good)
   if good = 0 then .error "no run ends well without calling another program" else
-  match synthesize P.prog J.lims runtimeSpec seen true with
+  match synthesize P.prog (J.known P) (runtimeSpec J.changes) seen true with
   | .ok k => .ok ⟨k, good, seen.steps⟩
-  | .error e => match synthesize P.prog J.lims runtimeSpec seen false with
+  | .error e => match synthesize P.prog (J.known P) (runtimeSpec J.changes) seen false with
     | .ok k => .ok ⟨k, good, seen.steps⟩
     | .error e' => .error s!"{e}; with one copy of every function: {e'}"
 
 /-! ## As words -/
 
-structure Rd where
+structure Words where
   w : ByteArray
   i : Nat := 0
 
-abbrev RdM := StateT Rd (Except String)
+abbrev RdM := StateT Words (Except String)
 
 def rdWord : RdM UInt64 := do
   let r ← get
@@ -82,10 +87,11 @@ def rdBytes (n : Nat) : RdM ByteArray := do
 
 /-- 1; the sizes of the stack and the heap; how many sysvars and how many runs. A sysvar: its key, its length, its bytes. A run: `r2`, the units, how
 many further regions; the length of the input, its bytes; for a region its address, its length, whether it may be written, its bytes. In version 2 then the number of calls into other programs, and
-for each what it returned, the units that were left, the number of changed ranges, and for each of them its address, its length and its bytes. -/
+for each what it returned, the units that were left, the number of changed ranges, and for each of them its address, its length and its bytes. In version 3 behind all runs also the
+number of facts, for each its address, its length and its bytes; and the number of ranges that calls into other programs may change, for each its address and its length. -/
 def rdJob : RdM KindJob := do
   let version ← rdWord
-  unless version = 1 || version = 2 do throw "version of the job"
+  unless 1 ≤ version && version ≤ 3 do throw "version of the job"
   let stack := (← rdWord).toNat
   let heap := (← rdWord).toNat
   let nv := (← rdWord).toNat
@@ -110,7 +116,7 @@ def rdJob : RdM KindJob := do
       exts := exts.push { vaddr, writable, data := ← rdBytes len : MemRegion }
     -- what the programs did that it called
     let mut calls := []
-    if version = 2 then
+    if version ≥ 2 then
       for _ in List.range (← rdWord).toNat do
         let r0 ← rdWord
         let left ← rdWord
@@ -121,7 +127,18 @@ def rdJob : RdM KindJob := do
           patches := (a, ← rdBytes n) :: patches
         calls := { r0, units := left, patches := patches.reverse : Callee } :: calls
     runs := runs.push { input, r2, units, exts, calls := calls.reverse : Launch }
-  return { lims := { stack, heap, solid := runs.all (·.gaps) }, sysvars, runs }
+  let mut facts := []
+  let mut changes := everywhere
+  if version = 3 then
+    for _ in List.range (← rdWord).toNat do
+      let a ← rdWord
+      let n := (← rdWord).toNat
+      facts := (a.toNat, ← rdBytes n) :: facts
+    changes := []
+    for _ in List.range (← rdWord).toNat do
+      let a ← rdWord
+      changes := (a, (← rdWord).toNat) :: changes
+  return { lims := { stack, heap, solid := runs.all (·.gaps) }, sysvars, runs, changes := changes.reverse }
 
 def pushW (b : ByteArray) (v : UInt64) : ByteArray := (List.range 8).foldl (fun b i => b.push (v >>> (8 * i).toUInt64).toUInt8) b
 
@@ -131,7 +148,7 @@ def Dirty.words (d : Dirty) : List UInt64 := d.stack :: d.heap :: d.lines.toList
 /-- 1; the version of the code; where it leaves the result and the units, and the journal's start and number of pairs; how many runs it was made from, their
 instructions, nodes, operations; the size of the code; the address and the size of the program's read-only data; 1 if the host keeps a copy of the accounts, and 2 if no region may end where another starts;
 what `r10` starts with; how many ranges of the stack are the code's own; `Dirty.words`; for each of the ranges its address and its length; the code; the data. -/
-def KeptKind.words {P : Loaded} {L : Lims} (k : KeptKind P L) : ByteArray :=
+def KeptKind.words {P : Loaded} {L : Lims} {W : Changes} (k : KeptKind P L W) : ByteArray :=
   let ver : UInt64 := match k.synth.code.version with | .v0 => 0 | .v1 => 1 | .v2 => 2 | .v3 => 3
   let Y := k.synth.lay
   ([1, ver, Y.ret, Y.units, Y.jnl, Y.pairs.toUInt64, k.runs.toUInt64, k.steps.toUInt64, k.synth.nodes.toUInt64, k.synth.ops.toUInt64, k.synth.text.size.toUInt64, P.roAt, P.ro.size.toUInt64,

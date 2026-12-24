@@ -50,10 +50,12 @@ structure KSt where
   /-- Address ranges where the program has stored and the graph has not. -/
   stale : List (Nat × Nat)
   bnds : List Bnd
-  /-- Address ranges of the stack and the heap that are still zero. -/
+  /-- Address ranges that are still as the run found them: of the stack and the heap, which are zero, and of the facts. -/
   zero : List (Nat × Nat)
   /-- Variables so far. -/
   n : Nat
+  /-- How often a way was here before, for whoever builds a graph. It says nothing of the program. -/
+  visit : Nat := 0
   deriving Repr, Inhabited
 
 def KSt.reg (σ : KSt) (r : Reg) : Option Vl := σ.regs.getD r.toNat none
@@ -139,10 +141,24 @@ structure Lims where
   heap : Nat
   /-- No region ends where another starts: words that lie side by side are then in one. -/
   solid : Bool := false
+  /-- Facts: pieces of the memory as every run finds it that the graph is for, by their address. Who starts a run answers for them (`Starts`). -/
+  facts : List (Nat × ByteArray) := []
 
 /-- `[c, c + w)` is stack or heap. -/
 def Lims.own (L : Lims) (c w : Nat) : Bool :=
   decide (0x200000000 ≤ c ∧ c + w ≤ 0x200000000 + L.stack) || decide (0x300000000 ≤ c ∧ c + w ≤ 0x300000000 + L.heap)
+
+/-- `[c, c + n)` is in one of the facts. -/
+def Lims.given (L : Lims) (c n : Nat) : Bool := L.facts.any fun f => decide (f.1 ≤ c ∧ c + n ≤ f.1 + f.2.size)
+
+/-- The byte that a run finds at an address: the stack and the heap are zero, and of the rest the facts tell. -/
+def Lims.byte (L : Lims) (a : Nat) : UInt8 :=
+  if L.own a 1 then 0 else match L.facts.find? fun f => decide (f.1 ≤ a ∧ a < f.1 + f.2.size) with
+    | some f => f.2.get! (a - f.1)
+    | none => 0
+
+/-- `w` bytes that a run finds, as a number. -/
+def Lims.word (L : Lims) (c : Nat) (w : MemWidth) : UInt64 := readRegionBytes ⟨0, ⟨((List.range w.bytes.toNat).map fun i => L.byte (c + i)).toArray⟩, false⟩ w 0
 
 def offV (off : Int16) : UInt64 := Int64.toUInt64 (Int64.ofInt off.toInt)
 
@@ -234,11 +250,13 @@ def stepAlu (ver : Version) (σ : KSt) (w32 imm : Bool) (op : AluOp) (d : Reg) (
       | _ => σ.mild ver w32 imm op d a b t
   | _, _ => σ.lose op d t
 
-/-- A word that nothing has written yet. -/
-def KSt.blank (L : Lims) (σ : KSt) (a : Vl) (w : MemWidth) : Bool :=
+/-- A word that nothing has written yet: what a run finds there, if that is known. -/
+def KSt.first (L : Lims) (σ : KSt) (a : Vl) (w : MemWidth) : Option UInt64 :=
   match a with
-  | .k c => L.own c.toNat w.bytes.toNat && σ.zero.any fun s => decide (s.1 ≤ c.toNat ∧ c.toNat + w.bytes.toNat ≤ s.2)
-  | .v _ _ => false
+  | .k c => if σ.zero.any fun s => decide (s.1 ≤ c.toNat ∧ c.toNat + w.bytes.toNat ≤ s.2) then
+      if L.own c.toNat w.bytes.toNat then some 0 else if L.given c.toNat w.bytes.toNat then some (L.word c.toNat w) else none
+    else none
+  | .v _ _ => none
 
 /-- How far `a` is behind `b`, when both have the same variable. -/
 def Vl.behind : Vl → Vl → Option UInt64
@@ -276,7 +294,9 @@ def stepLoad (L : Lims) (σ : KSt) (w : MemWidth) (d : Reg) (a : Option Vl) (t :
     match σ.find a w with
     | some x => some (σ.set d (some x), t)
     | none =>
-      if σ.blank L a w then some (σ.set d (some (.k 0)), t) else
+      match σ.first L a w with
+      | some c => some (σ.set d (some (.k c)), t)
+      | none =>
       let part := match σ.around a w with
         | some (x, n, i) => match stepPart σ w d x n i t with
           | some q => some q
@@ -497,6 +517,38 @@ def entails (σ τ : KSt) (args : Array Vl) : Bool :=
 
 /-! ## System calls -/
 
+/-- What somebody reads, step by step: `n` bytes that nobody looks at here, or a word on which the rest depends. -/
+inductive Rd where
+  | stop
+  | take (a : UInt64) (n : Nat) (k : Rd)
+  | look (a : UInt64) (k : UInt64 → Rd)
+
+/-- All that is read, where every word that is looked at is known (`ld`). -/
+def Rd.run (ld : UInt64 → Option UInt64) : Rd → Option (List (UInt64 × Nat))
+  | .stop => some []
+  | .take a n k => (k.run ld).map ((a, n) :: ·)
+  | .look a k => match ld a with
+    | some v => ((k v).run ld).map ((a, 8) :: ·)
+    | none => none
+
+/-- `f 0`, `f 1` and so on, `n` times. -/
+def Rd.each (f : Nat → Rd → Rd) (n : Nat) (k : Rd) : Rd := (List.range n).foldr f k
+
+/-- **A call into another program**, as the runtime reads it from `r1` to `r5`: the instruction, its accounts and its data, the records of the accounts, and the seeds of the signers.
+`rust`: `sol_invoke_signed_rust`, else `sol_invoke_signed_c`. What the accounts themselves hold is not the stack's or the heap's. -/
+def invokeRd (rust : Bool) (r1 r2 r3 r4 r5 : UInt64) : Rd :=
+  let seeds : Rd := .take r4 (16 * r5.toNat) <| .each (fun i k => .look (r4 + (16 * i).toUInt64) fun s => .look (r4 + (16 * i + 8).toUInt64) fun n =>
+    .each (fun j k => .look (s + (16 * j).toUInt64) fun a => .look (s + (16 * j + 8).toUInt64) fun l => .take a l.toNat k) (min 16 n.toNat) k) (min 16 r5.toNat) .stop
+  if rust then
+    .take r1 80 <| .look r1 fun ma => .look (r1 + 16) fun mn => .look (r1 + 24) fun da => .look (r1 + 40) fun dn => .take ma (34 * mn.toNat) <| .take da dn.toNat <|
+      .each (fun i k => let q := r2 + (48 * i).toUInt64
+        .take q 48 <| .look q fun key => .look (q + 8) fun lam => .look (q + 16) fun dat => .look (q + 24) fun own => .take key 32 <| .take lam 32 <| .take dat 40 <| .take own 32 k) (min 255 r3.toNat) seeds
+  else
+    .take r1 40 <| .look r1 fun pid => .look (r1 + 8) fun ma => .look (r1 + 16) fun mn => .look (r1 + 24) fun da => .look (r1 + 32) fun dn => .take pid 32 <| .take da dn.toNat <|
+      .each (fun i k => .take (ma + (16 * i).toUInt64) 16 <| .look (ma + (16 * i).toUInt64) fun key => .take key 32 k) (min 255 mn.toNat) <|
+      .each (fun i k => let q := r2 + (56 * i).toUInt64
+        .take q 56 <| .look q fun key => .look (q + 8) fun lam => .look (q + 32) fun own => .take key 32 <| .take lam 8 <| .take own 32 k) (min 255 r3.toNat) seeds
+
 /-- Memory a call reads or writes. -/
 inductive Part where
   /-- `n` bytes at the address in `r`. -/
@@ -507,8 +559,10 @@ inductive Part where
   | table (r cnt : Reg)
   /-- The bytes that such a table names. -/
   | slices (r cnt : Reg)
-  /-- Anything from this address on. -/
-  | beyond (lo : UInt64)
+  /-- `n` bytes from this address on. -/
+  | place (lo : UInt64) (n : Nat)
+  /-- What the runtime reads for a call into another program (`invokeRd`). -/
+  | invoke (rust : Bool)
   deriving DecidableEq, Repr
 
 /-- What each system call reads and writes at most (`none`: anything), and how many of `r1` to `r5` it looks at. -/
@@ -522,6 +576,11 @@ structure CallSpec where
   args : UInt32 → Nat
   /-- The calls that only move or compare bytes: a graph may do these itself. -/
   direct : UInt32 → Option MemFn := fun _ => none
+  /-- Calls that code of a graph takes for calls that may look at anything (`wide`): the host hides the code's own words from them, and has a copy of the accounts. -/
+  veil : UInt32 → Bool := fun _ => false
+
+/-- What is promised to the code of a graph. -/
+def CallSpec.wide (C : CallSpec) : CallSpec := { C with reads := fun h => if C.veil h then none else C.reads h, veil := fun _ => false }
 
 /-- An address and at most how many bytes, where they are known. -/
 def KSt.range (σ : KSt) (a n : Option Vl) : Option (Vl × Nat) :=
@@ -538,7 +597,11 @@ def KSt.part (σ : KSt) : Part → Option (List (Vl × Nat))
     | some a, some (.k n) => if n ≤ 64 then (List.range n.toNat).mapM fun i =>
         σ.range (σ.find (a.plus (16 * i).toUInt64) .b8) (σ.find (a.plus (16 * i + 8).toUInt64) .b8) else none
     | _, _ => none
-  | .beyond lo => some [(.k lo, 2 ^ 64 - lo.toNat)]
+  | .place lo n => some [(.k lo, n)]
+  | .invoke rust => match σ.reg 1, σ.reg 2, σ.reg 3, σ.reg 4, σ.reg 5 with
+    | some (.k r1), some (.k r2), some (.k r3), some (.k r4), some (.k r5) =>
+      ((invokeRd rust r1 r2 r3 r4 r5).run fun a => match σ.find (.k a) .b8 with | some (.k v) => some v | _ => none).map (·.map fun s => (.k s.1, s.2))
+    | _, _, _, _, _ => none
 
 /-- A part, and the table that names it. -/
 def Part.all : Part → List Part
@@ -587,6 +650,15 @@ def callOk (P : VerifiedProgram) (C : CallSpec) (A : Array KSt) (σ : KSt) (t : 
 /-- The graph loads a word that the program does not. -/
 def KSt.peek (σ : KSt) (w : MemWidth) (a : Vl) : KSt := { σ with n := σ.n + 1, cells := ⟨a, w, .v σ.n 0⟩ :: σ.cells }
 
+/-- The graph stores a word of the stack or the heap that the program has stored before. -/
+def KSt.owes (L : Lims) (σ : KSt) (w : MemWidth) (a x : Vl) : Bool :=
+  (match a with | .k c => L.own c.toNat w.bytes.toNat | .v .. => false) && σ.find a w == some x
+
+def KSt.pay (σ : KSt) (w : MemWidth) (a : Vl) : KSt :=
+  match a with
+  | .k c => { σ with stale := cutRange c.toNat (c.toNat + w.bytes.toNat) σ.stale }
+  | .v .. => σ
+
 /-- Follow the program from `σ` along the tree. The fuel counts instructions and checks. -/
 def chk (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt) : Nat → KSt → GTree → Bool
   | 0, _, _ => false
@@ -606,6 +678,7 @@ def chk (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt) : Nat �
         | none => match t with
           | .br w32 c a b yes no => a.ok σ.n && b.ok σ.n && chk P L C A n (σ.side w32 c a b true) yes && chk P L C A n (σ.side w32 c a b false) no
           | .op (.load w a) t => a.ok σ.n && σ.fresh a w.bytes.toNat && chk P L C A n (σ.peek w a) t
+          | .op (.store w a x) t => σ.owes L w a x && chk P L C A n (σ.pay w a) t
           | _ => false
 
 /-- A value that is known is made of the parameters. -/
@@ -628,7 +701,7 @@ def startRegs : Array (Option Vl) :=
 
 def startSt (P : VerifiedProgram) (L : Lims) : KSt :=
   { pc := P.entryPc, regs := startRegs, frames := [], units := some (.v 1 0), cells := [], stale := [], bnds := [], n := 2,
-    zero := [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)] }
+    zero := (0x200000000, 0x200000000 + L.stack) :: (0x300000000, 0x300000000 + L.heap) :: L.facts.map fun f => (f.1, f.1 + f.2.size) }
 
 /-- **The check.** Node 0 is where the program starts. -/
 def certifyKind (P : VerifiedProgram) (L : Lims) (S : CallSpec) (C : KCert) : Bool :=

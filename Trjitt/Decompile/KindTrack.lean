@@ -34,6 +34,8 @@ inductive Tracks (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt)
       Tracks P L C A (n + 1) σ (.br w32 c a b yes no)
   /-- A word that the program does not load. -/
   | peek {n σ w a t} : a.ok σ.n = true → σ.fresh a w.bytes.toNat = true → Tracks P L C A n (σ.peek w a) t → Tracks P L C A (n + 1) σ (.op (.load w a) t)
+  /-- A word that the program has stored and the graph has not. -/
+  | pay {n σ w a x t} : σ.owes L w a x = true → Tracks P L C A n (σ.pay w a) t → Tracks P L C A (n + 1) σ (.op (.store w a x) t)
   /-- A call that moves or compares bytes, done word by word. -/
   | bytes {n σ ps last σ' os t} : direct P L C σ ps last = some (σ', os) → Tracks P L C A n σ' t → Tracks P L C A (n + charge) σ (wrap os t)
   /-- One instruction with the operations `os`, whatever comes behind them. -/
@@ -63,6 +65,8 @@ theorem chk_tracks {P : VerifiedProgram} {L : Lims} {C : CallSpec} {A : Array KS
             exact .ask h.1.1.1 h.1.1.2 (chk_tracks n _ _ h.1.2) (chk_tracks n _ _ h.2)
           · simp only [Bool.and_eq_true] at h
             exact .peek h.1.1 h.1.2 (chk_tracks n _ _ h.2)
+          · simp only [Bool.and_eq_true] at h
+            exact .pay h.1 (chk_tracks n _ _ h.2)
           · cases h
 
 /-! ## Only the first operations count -/
@@ -196,7 +200,7 @@ theorem front_load (L : Lims) (w : MemWidth) (d : Reg) (a : Option Vl) : Front �
     · exact front_id rfl
     · split
       · exact front_id rfl
-      · rename_i a' _ _ _
+      · rename_i a' _ _ _ _
         have part : Front σ.n fun t => match σ.around a' w with
             | some (x, n, i) => match stepPart σ w d x n i t with
               | some q => some q

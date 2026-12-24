@@ -41,10 +41,15 @@ structure Seen where
   fixed : Std.HashMap UInt64 (UInt64 × MemWidth × UInt64) := {}
   /-- Loads that found something else in such a word: the program had written there. -/
   moved : Std.HashMap Nat Unit := {}
-  /-- What comparisons of bytes gave: 1 the same, 2 not. -/
-  same : Std.HashMap Nat UInt8 := {}
-  /-- How many bytes a call moved or compared, where it was always the same number. -/
-  lens : Std.HashMap Nat (Option UInt64) := {}
+  /-- What comparisons of bytes gave: 1 the same, 2 not. By the instruction and by who was waiting (`chainKey`): a program has one function that makes the call, and
+  what its callers compare has nothing in common. -/
+  same : Std.HashMap (Nat × UInt64) UInt8 := {}
+  /-- How many bytes a call moved or compared, where it was always the same number; by the same. -/
+  lens : Std.HashMap (Nat × UInt64) (Option UInt64) := {}
+  /-- Which sides of a branch were taken (2 and 4, as in `flags`); by the same. -/
+  sides : Std.HashMap (Nat × UInt64) UInt8 := {}
+  /-- How often an instruction was reached; by the same. -/
+  comes : Std.HashMap (Nat × UInt64) Nat := {}
   /-- How often a call was among its own callers at most, by the instruction behind it. -/
   again : Std.HashMap Nat Nat := {}
   /-- In this run: the step at which an instruction was reached first, and at which a word of eight bytes was read last. -/
@@ -52,8 +57,15 @@ structure Seen where
   looks : Std.HashMap UInt64 Nat := {}
   /-- The same of the runs before. -/
   past : List (Std.HashMap Nat Nat × Std.HashMap UInt64 Nat) := []
+  /-- Words that the runtime followed for a call into another program, by the call, who was waiting, and their address: the values they had. Below 6: a register. -/
+  led : Std.HashMap (Nat × UInt64 × UInt64) (Array UInt64) := {}
   steps : Nat := 0
   deriving Inhabited
+
+/-- The callers that are waiting, innermost first, as one number; 0 stands for all chains. -/
+def chainKey (rets : List UInt64) : UInt64 := (rets.foldl (fun h r => (h ^^^ r) * 0x100000001b3) 0xcbf29ce484222325) ||| 1
+
+def chainOf (st : VmState) : UInt64 := chainKey (st.frames.toList.reverse.map (·.returnPc.toUInt64))
 
 /-- `n` bytes at `a` are read. -/
 def Seen.look (s : Seen) (a : UInt64) (n : Nat) : Seen :=
@@ -132,7 +144,7 @@ def Seen.call (s : Seen) (st : VmState) (h : UInt32) : Seen :=
   ((builtinSpec.reads h).getD [] ++ (builtinSpec.writes h).getD []).foldl (init := s) fun s q => match q with
     | .fixed r _ => s.give st.pc r.toNat (st.getReg r) 0
     | .upTo r l | .table r l => (s.give st.pc r.toNat (st.getReg r) 0).give st.pc l.toNat 0 (st.getReg l)
-    | .beyond _ => s
+    | .place .. | .invoke _ => s
     | .slices r l => (List.range (min 64 (st.getReg l).toNat)).foldl (init := s) fun s i =>
         match st.mem.load .b8 (st.getReg r + (16 * i).toUInt64), st.mem.load .b8 (st.getReg r + (16 * i + 8).toUInt64) with
         | some a, some n => s.give st.pc (8 + i) a n
@@ -144,7 +156,7 @@ def Seen.reads (s : Seen) (st : VmState) (h : UInt32) : Seen :=
     | .fixed r n => s.look (st.getReg r) n
     | .upTo r l => s.look (st.getReg r) (st.getReg l).toNat
     | .table r l => s.look (st.getReg r) (16 * min 64 (st.getReg l).toNat)
-    | .beyond _ => s
+    | .place .. | .invoke _ => s
     | .slices r l => (List.range (min 64 (st.getReg l).toNat)).foldl (init := s) fun s i =>
         match st.mem.load .b8 (st.getReg r + (16 * i).toUInt64), st.mem.load .b8 (st.getReg r + (16 * i + 8).toUInt64) with
         | some a, some n => s.look a n.toNat
@@ -153,20 +165,43 @@ def Seen.reads (s : Seen) (st : VmState) (h : UInt32) : Seen :=
 /-- Whether the bytes that are compared are the same. -/
 def Seen.compare (s : Seen) (st : VmState) : Seen :=
   let eq := (List.range (st.getReg 3).toNat).all fun i => st.mem.load .b1 (st.getReg 1 + i.toUInt64) == st.mem.load .b1 (st.getReg 2 + i.toUInt64)
-  { s with same := s.same.insert st.pc (s.same.getD st.pc 0 ||| if eq then 1 else 2) }
+  let put (m : Std.HashMap (Nat × UInt64) UInt8) (k : Nat × UInt64) := m.insert k (m.getD k 0 ||| if eq then 1 else 2)
+  { s with same := put (put s.same (st.pc, 0)) (st.pc, chainOf st) }
 
 /-- The length that a call which moves or compares bytes is given. -/
 def Seen.long (s : Seen) (st : VmState) : Seen :=
   let n := st.getReg 3
-  match s.lens[st.pc]? with
-  | none => { s with lens := s.lens.insert st.pc (some n) }
-  | some (some k) => if k = n then s else { s with lens := s.lens.insert st.pc none }
-  | some none => s
+  let put (m : Std.HashMap (Nat × UInt64) (Option UInt64)) (k : Nat × UInt64) := match m[k]? with
+    | none => m.insert k (some n)
+    | some (some j) => if j = n then m else m.insert k none
+    | some none => m
+  { s with lens := put (put s.lens (st.pc, 0)) (st.pc, chainOf st) }
+
+/-- The words that are looked at, and what they hold. -/
+def Rd.looks (ld : UInt64 → Option UInt64) : Rd → List (UInt64 × UInt64)
+  | .stop => []
+  | .take _ _ k => k.looks ld
+  | .look a k => match ld a with
+    | some v => (a, v) :: (k v).looks ld
+    | none => []
+
+/-- A call into another program. -/
+def Seen.lead (s : Seen) (st : VmState) (h : UInt32) : Seen :=
+  if !invokes.contains h then s else
+  let words := (invokeRd (h == 0xd7449092) (st.getReg 1) (st.getReg 2) (st.getReg 3) (st.getReg 4) (st.getReg 5)).looks (st.mem.load .b8 ·)
+  let regs := [1, 2, 3, 4, 5].map fun i => (i.toUInt64, st.getReg i.toUInt8)
+  let chain := chainOf st
+  (regs ++ words).foldl (init := s) fun s (a, v) =>
+    let l := s.led.getD (st.pc, chain, a) #[]
+    if l.contains v then s else { s with led := s.led.insert (st.pc, chain, a) (l.push v) }
 
 /-- What the instruction at `st.pc` is about to do. -/
 def Seen.watch (s : Seen) (P : VerifiedProgram) (st : VmState) : Seen :=
   let pc := st.pc
-  let mark (s : Seen) (b : UInt8) : Seen := { s with flags := s.flags.set! pc (s.flags.get! pc ||| b) }
+  let site := (pc, chainOf st)
+  let s := { s with comes := s.comes.insert site (s.comes.getD site 0 + 1) }
+  let mark (s : Seen) (b : UInt8) : Seen :=
+    { s with flags := s.flags.set! pc (s.flags.get! pc ||| b), sides := s.sides.insert site (s.sides.getD site 0 ||| b) }
   let area (s : Seen) (r : Reg) (off : Int16) : Seen :=
     let a := st.getReg r + offV off
     let s := s.touch (pc, accessKey) a
@@ -187,7 +222,7 @@ def Seen.watch (s : Seen) (P : VerifiedProgram) (st : VmState) : Seen :=
   | some (.callImm _) => s.enter st (pc + 1)
   -- the smaller operand of an addition: is it an index?
   | some (.alu64Reg .add d r) => s.give pc 0 0 (min (st.getReg d) (st.getReg r))
-  | some (.callSyscall h) => let s := (s.call st h).reads st h; let s := if (builtinDirect h).isSome then s.long st else s; let s := if builtinDirect h == some .compare then s.compare st else s; if s.calls.contains h then s else { s with calls := h :: s.calls }
+  | some (.callSyscall h) => let s := ((s.call st h).reads st h).lead st h; let s := if (builtinDirect h).isSome then s.long st else s; let s := if builtinDirect h == some .compare then s.compare st else s; if s.calls.contains h then s else { s with calls := h :: s.calls }
   | some .exit => if st.frames.size > 0 then s.goto pc st.frames.back!.returnPc.toUInt64 else s
   | _ => s
 

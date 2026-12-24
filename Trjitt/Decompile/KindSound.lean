@@ -237,6 +237,13 @@ theorem tracks_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} (h
       show p.mem.load w (a.ev (ρ.push x)) = some ((Vl.v σ.n 0).ev (ρ.push x))
       rw [Vl.ev_push ha, hr.mem.load w _ (fresh_sound hr.bnds hf), hx, ← hn, Vl.ev_new]
     · exact (hr.cells c hc).push x
+  | @pay n σ w a x t ho _ ih =>
+    intro ρ m res v ht hn hv hu
+    simp only [gtree, gop, Option.bind_eq_some_iff, Option.map_eq_some_iff] at ht
+    obtain ⟨_, ⟨m', hm, rfl⟩, ht⟩ := ht
+    obtain ⟨e1, e2⟩ := pay_same σ w a
+    obtain ⟨k, h1, h2, h3⟩ := ih ht (by rw [e1]; exact hn) (by rw [e2]; exact hv) hu
+    exact ⟨k, by omega, h2, fun p hr hcu => h3 p (hr.pay ho hm) hcu⟩
   | @ask n σ w32 c a b yes no ha hb _ _ ih₁ ih₂ =>
     intro ρ m res v ht hn hv hu
     have half : ∀ (s : Bool) (t' : GTree), jccV w32 c (a.ev ρ) (b.ev ρ) = s → gtree P.version t' ρ m = some res → (∀ {ρ : Vals} {m : GuestMem} {res : Res} {v : Vl}, gtree P.version t' ρ m = some res →
@@ -368,6 +375,8 @@ structure Starts (P : VerifiedProgram) (L : Lims) (p : VmState) : Prop where
   world : World L p.mem
   /-- The stack and the heap are zero. -/
   zero : ∀ a, OwnAddr L a → ZeroAt p.mem a
+  /-- The facts hold. -/
+  facts : ∀ a, L.given a 1 = true → FirstAt L p.mem a
 
 theorem starts_rel {p : VmState} (h : Starts P L p) : KRel L (startSt P L) #[p.regs[2]!, p.cu.toUInt64] p.mem p where
   pc := h.pc
@@ -400,11 +409,14 @@ theorem starts_rel {p : VmState} (h : Starts P L p) : KRel L (startSt P L) #[p.r
   world := h.world
   own := fun a ⟨s, hs, _⟩ => by cases hs
   zero := fun a ⟨s, hs, h1, h2⟩ => by
-    refine h.zero a ?_
-    simp only [startSt, List.mem_cons, List.not_mem_nil, or_false] at hs
-    rcases hs with rfl | rfl
-    · exact .inl ⟨h1, h2⟩
-    · exact .inr ⟨h1, h2⟩
+    simp only [startSt, List.mem_cons, List.mem_map] at hs
+    rcases hs with rfl | rfl | ⟨f, hf, rfl⟩
+    · exact .of_zero (.inl ⟨h1, h2⟩) (h.zero a (.inl ⟨h1, h2⟩))
+    · exact .of_zero (.inr ⟨h1, h2⟩) (h.zero a (.inr ⟨h1, h2⟩))
+    · refine h.facts a ?_
+      unfold Lims.given
+      rw [List.any_eq_true]
+      exact ⟨f, hf, by rw [decide_eq_true_eq]; dsimp only at h1 h2; omega⟩
 
 /-- The accounts as the program leaves them: every region but the stack and the heap has the same bytes. -/
 def SameAccounts (p g : GuestMem) : Prop :=

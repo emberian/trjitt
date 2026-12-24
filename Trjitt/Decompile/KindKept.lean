@@ -18,34 +18,34 @@ open Sbpf SvmSyscalls
 
 /-- **What synthesized code is worth.** `p`: how the runtime starts the program; `q`: how the host starts the code, on the same memory. `inner`: what the host does for
 calls into other programs, and what it promises of that. -/
-theorem kept_kind_sound {P : Loaded} {L : Lims} (k : KeptKind P L) (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false)
-    (hd : ∀ m, (c.crypto.sha256 m).size ≤ 32) {inner : SyscallHandler} (hi : Obeys inner innerSpec) {p q z : VmState} (hp : Starts P.prog L p) (hcu : 0 ≤ p.cu.toInt)
+theorem kept_kind_sound {P : Loaded} {L : Lims} {W : Changes} (k : KeptKind P L W) (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false)
+    (hd : ∀ m, (c.crypto.sha256 m).size ≤ 32) {inner : SyscallHandler} (hi : Obeys inner (innerSpec W)) {p q z : VmState} (hp : Starts P.prog L p) (hcu : 0 ≤ p.cu.toInt)
     (hq : CodeStarts k.synth.code k.synth.lay p q) {n : Nat} {e : ExitCode} (hn : (n + 1) * nodeFuel < 2 ^ 62)
-    (hrun : runFuel k.synth.code (metered (veiled (withInner (solanaBuiltinSyscallHandler c) inner invokes) runtimeSpec k.synth.lay) k.synth.lay.units) n q = .halt e z) :
+    (hrun : runFuel k.synth.code (metered (veiled (withInner (solanaBuiltinSyscallHandler c) inner invokes) (runtimeSpec W).wide k.synth.lay) k.synth.lay.units) n q = .halt e z) :
     (e = .ok → z.getReg 0 = 1 →
       ∃ f y, (∀ g, runFuel P.prog (withInner (solanaBuiltinSyscallHandler c) inner invokes) (f + g) p = .halt .ok y) ∧ SameEnd k.synth.lay y z) ∧
       (k.synth.lay.free = false → ∀ (sys : SyscallHandler) (u : VmState), UndoStarts k.synth.lay z.mem u →
         ∃ f w, (∀ g, runFuel undoProg sys (f + g) u = .halt .ok w) ∧ SameAccounts w.mem p.mem) := by
-  obtain ⟨g1, g2⟩ := k.synth.sound (with_calls_obeys (builtin_obeys c hg hd) hi invokes) hp hcu hq hn hrun
+  obtain ⟨g1, g2⟩ := k.synth.sound (with_calls_obeys (builtin_obeys c hg hd) hi rfl invokes) hp hcu hq hn hrun
   exact ⟨g2, fun hf sys u hu => undo_sound k.synth.layOk g1.1 hf g1 hu⟩
 
 /-- **What the host has to clear.** The host lets checked stores go only so far up the stack and the heap (`R`, at least as far as `dirtyOf` starts with). The code run like that
 is worth the same: `kept_kind_sound` for it. And however it ends, a byte of the stack or the heap that lies past `R`, in no line of `dirtyOf`, and where no system call of the run
 writes, is still zero. What the calls write the host reads off `callEffect` (`callEffect_writes`). -/
-theorem kept_kind_clean {P : Loaded} {L : Lims} (k : KeptKind P L) (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false)
-    (hd : ∀ m, (c.crypto.sha256 m).size ≤ 32) {inner : SyscallHandler} (hi : Obeys inner innerSpec) {p q z : VmState} (hp : Starts P.prog L p) (hcu : 0 ≤ p.cu.toInt)
+theorem kept_kind_clean {P : Loaded} {L : Lims} {W : Changes} (k : KeptKind P L W) (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false)
+    (hd : ∀ m, (c.crypto.sha256 m).size ≤ 32) {inner : SyscallHandler} (hi : Obeys inner (innerSpec W)) {p q z : VmState} (hp : Starts P.prog L p) (hcu : 0 ≤ p.cu.toInt)
     (hq : CodeStarts k.synth.code k.synth.lay p q) {R : Limit} (h1 : (dirtyOf k.synth.code k.synth.lay).stack.toNat ≤ R.stack) (h2 : (dirtyOf k.synth.code k.synth.lay).heap.toNat ≤ R.heap)
     {n : Nat} {e : ExitCode} (hn : (n + 1) * nodeFuel < 2 ^ 62)
-    (hrun : runUnder k.synth.code (metered (veiled (withInner (solanaBuiltinSyscallHandler c) inner invokes) runtimeSpec k.synth.lay) k.synth.lay.units) R n q = .halt e z) :
+    (hrun : runUnder k.synth.code (metered (veiled (withInner (solanaBuiltinSyscallHandler c) inner invokes) (runtimeSpec W).wide k.synth.lay) k.synth.lay.units) R n q = .halt e z) :
     (e = .ok → z.getReg 0 = 1 →
       ∃ f y, (∀ g, runFuel P.prog (withInner (solanaBuiltinSyscallHandler c) inner invokes) (f + g) p = .halt .ok y) ∧ SameEnd k.synth.lay y z) ∧
       (k.synth.lay.free = false → ∀ (sys : SyscallHandler) (u : VmState), UndoStarts k.synth.lay z.mem u →
         ∃ f w, (∀ g, runFuel undoProg sys (f + g) u = .halt .ok w) ∧ SameAccounts w.mem p.mem) ∧
       ∀ x, OwnAddr L x → ¬ R.under x → ¬ (dirtyOf k.synth.code k.synth.lay).has x →
-        ¬ callWrites k.synth.code (metered (veiled (withInner (solanaBuiltinSyscallHandler c) inner invokes) runtimeSpec k.synth.lay) k.synth.lay.units) R runtimeSpec n q x → ZeroAt z.mem x := by
+        ¬ callWrites k.synth.code (metered (veiled (withInner (solanaBuiltinSyscallHandler c) inner invokes) (runtimeSpec W).wide k.synth.lay) k.synth.lay.units) R (runtimeSpec W).wide n q x → ZeroAt z.mem x := by
   obtain ⟨m, e', hm, hr, he⟩ := runUnder_run hrun
   obtain ⟨g1, g2⟩ := kept_kind_sound k c hg hd hi hp hcu hq (n := m) (Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ (by omega)) hn) hr
-  have w := dirty_sound k.synth.flat (with_calls_obeys (builtin_obeys c hg hd) hi invokes) writes_plain h1 h2 (by rw [hq.mem]; exact hp.world.apart) (by rw [hq.mem]; exact hp.world.fits)
+  have w := dirty_sound k.synth.flat (with_calls_obeys (builtin_obeys c hg hd) hi rfl invokes).wide (writes_plain W) h1 h2 (by rw [hq.mem]; exact hp.world.apart) (by rw [hq.mem]; exact hp.world.fits)
     hq.size hq.regs.2.2.2 hq.frames hrun
   refine ⟨fun h => g1 (he h), g2, fun x hx a b d ix i hl hv => ?_⟩
   rw [w.byte ix i hl (by rw [hv]; exact fun h => h.elim a fun h => h.elim b d), hq.mem]

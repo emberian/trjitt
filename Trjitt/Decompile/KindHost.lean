@@ -52,23 +52,35 @@ def builtinDirect (h : UInt32) : Option MemFn :=
   if h == SYS_SOL_MEMCPY then some .copy else if h == SYS_SOL_MEMMOVE then some .move else if h == SYS_SOL_MEMSET then some .set else if h == SYS_SOL_MEMCMP then some .compare else none
 
 /-- What the runtime's built-in system calls read and write at most. -/
-def builtinSpec : CallSpec := ⟨builtinReads, builtinWrites, builtinArgs, builtinDirect⟩
+def builtinSpec : CallSpec := ⟨builtinReads, builtinWrites, builtinArgs, builtinDirect, fun _ => false⟩
 
-/-- With calls into other programs. Such a call may look at anything, and it changes no more than the caller's input and accounts: a program that is called
-cannot reach the caller's stack or heap. That a host keeps to this (`Obeys`) is for the host to promise. -/
-def withCalls (C : CallSpec) (calls : List UInt32) : CallSpec where
-  reads h := if calls.contains h then none else C.reads h
-  writes h := if calls.contains h then some [.beyond 0x400000000] else C.writes h
+/-- Memory that calls into other programs may change: pieces, by their address. -/
+abbrev Changes := List (UInt64 × Nat)
+
+/-- The input and all behind it. -/
+def everywhere : Changes := [(0x400000000, 2 ^ 64 - 0x400000000)]
+
+def Changes.parts (W : Changes) : List Part := W.map fun s => .place s.1 s.2
+
+/-- What a call into another program depends on: what describes it (`invokeRd`), and the input and all behind it, which the called program may read. -/
+def callReads (h : UInt32) : List Part := [.invoke (h == 0xd7449092), .place 0x400000000 (2 ^ 64 - 0x400000000)]
+
+/-- With calls into other programs. Such a call reads what describes it (`invokeRd`) and the caller's input and accounts, and it changes no more than `W`: a program that is
+called cannot reach the caller's stack or heap, and of the accounts only what the caller may let it write. That a host keeps to this (`Obeys`) is for the host to promise. -/
+def withCalls (C : CallSpec) (calls : List UInt32) (W : Changes := everywhere) : CallSpec where
+  reads h := if calls.contains h then some (callReads h) else C.reads h
+  writes h := if calls.contains h then some W.parts else C.writes h
   args h := if calls.contains h then 5 else C.args h
   direct h := if calls.contains h then none else C.direct h
+  veil h := calls.contains h
 
-/-- What a call into another program may do: look at anything, change the input and the accounts. -/
-def innerSpec : CallSpec := { reads := fun _ => none, writes := fun _ => some [.beyond 0x400000000], args := fun _ => 5 }
+/-- What a call into another program may do: read what describes the call, change `W`. -/
+def innerSpec (W : Changes := everywhere) : CallSpec := { veil := fun _ => true, reads := fun h => some (callReads h), writes := fun _ => some W.parts, args := fun _ => 5 }
 
 /-- `sol_invoke_signed_c` and `sol_invoke_signed_rust`. -/
 def invokes : List UInt32 := [0xa22b9c85, 0xd7449092]
 
 /-- The runtime's system calls and calls into other programs. -/
-def runtimeSpec : CallSpec := withCalls builtinSpec invokes
+def runtimeSpec (W : Changes := everywhere) : CallSpec := withCalls builtinSpec invokes W
 
 end Trjitt.Decompile.Kind

@@ -42,7 +42,8 @@ theorem parts_back {S : Nat → Prop} {a b : GuestMem} {r r' : Array UInt64} {n 
     simp only [Part.args, Bool.and_eq_true, decide_eq_true_eq] at ha
     simp only [Part.has] at hh ⊢
     rw [hr _ ha.1.1.1.1.1 ha.1.1.1.1.2 ha.1.1.1.2, hr _ ha.1.1.2 ha.1.2 ha.2]; exact hh
-  | beyond lo => rw [has_beyond] at hh ⊢; exact hh
+  | place lo n => rw [has_place] at hh ⊢; exact hh
+  | invoke rust => cases ha
   | slices i l =>
     simp only [Part.args, Bool.and_eq_true, decide_eq_true_eq] at ha
     simp only [Part.has] at hh ⊢
@@ -223,7 +224,8 @@ theorem plain_has {q : Part} (hp : q.plain = true) {n : Nat} (ha : q.args n = tr
     simp only [Part.has]
     rw [hr _ ha.1.1.1.1.1 ha.1.1.1.1.2 ha.1.1.1.2, hr _ ha.1.1.2 ha.1.2 ha.2]
   | slices i l => cases hp
-  | beyond lo => rw [has_beyond, has_beyond]
+  | invoke rust => cases hp
+  | place lo n => rw [has_place, has_place]
 
 theorem zero_same {S : Nat → Prop} {a b : GuestMem} (h : MemRel S a b) {x : Nat} (hs : ¬ S x) (hz : ZeroAt b x) : ZeroAt a x := by
   intro ix i hi he
@@ -369,8 +371,8 @@ theorem qready_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Val
     | some ps =>
       rw [hrd] at h8
       dsimp only at h8
-      rw [Bool.and_eq_true] at h8
-      obtain ⟨h8, h9⟩ := h8
+      rw [Bool.and_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at h8
+      obtain ⟨⟨h8, h9⟩, h10⟩ := h8
       have e : veiled sys C Y h { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } = sys h { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } := by
         unfold veiled; rw [hrd]; rfl
       rw [e]
@@ -380,7 +382,7 @@ theorem qready_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Val
         by_cases hf : Y.free = true
         · exact .inl hf
         obtain ⟨es, hJ, ht, hl⟩ := hr.jnl.resolve_left hf
-        refine .inr ⟨es, hJ.change hY hh (fun x hx => ?_) (hC.fixed h (by rw [hrd]; rfl) { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } z K.psz (.inr ⟨c, hs⟩))⟩
+        refine .inr ⟨es, hJ.change hY hh (fun x hx => ?_) (hC.fixed h (by rw [hrd]; rfl) h10 { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } z K.psz (.inr ⟨c, hs⟩))⟩
         rw [hws] at hx
         obtain ⟨p, hp, hx⟩ := hx
         obtain ⟨t, ht', a1, a2⟩ := (wr ws hws p hp).2 x hx
@@ -395,7 +397,7 @@ theorem qready_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Val
           exact short_sound K (Bool.and_eq_true _ _ ▸ h9 _ hx).2
         obtain ⟨gg, n1, n2, n3, -, n5, -, -, n8, n9, n10, n11⟩ := hC.same h G { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } g (InStale s.st.stale) f1 K.psz hreg f2
           (by rw [f2]; exact hcu) f4 f5 (by rw [f3]; exact K.world.apart.same K.mem.lay) (by rw [f3]; exact K.world.fits.same K.mem.lay) (by rw [f3]; exact K.mem.symm) (by rw [f3]; exact hread) hs
-        refine ⟨gg, n1, ⟨k2, n3.symm, k4, n5.symm, k7, ⟨n8.symm, n9.symm⟩, n10.symm, k11, fun _ => hC.fixed h (by rw [hrd]; rfl) { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } g K.psz (.inl hs), fun hf hz a ha => ?_⟩, k6⟩
+        refine ⟨gg, n1, ⟨k2, n3.symm, k4, n5.symm, k7, ⟨n8.symm, n9.symm⟩, n10.symm, k11, fun _ => hC.fixed h (by rw [hrd]; rfl) h10 { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } g K.psz (.inl hs), fun hf hz a ha => ?_⟩, k6⟩
         rw [f3] at n11
         exact zero_same n11 (fun hw => hO hf a (parts hf _ _ hreg a hw) ha) (hz a ha)
   cases hs : veiled sys C Y h { q with cu := (u.ev ρ).toInt64, pc := s.st.pc + 1 } with

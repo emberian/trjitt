@@ -219,12 +219,13 @@ def QSt.after (Y : Lay) (s : QSt) (C : CallSpec) (h : UInt32) : QSt :=
 /-- The part is given by the first `n` arguments of the call. -/
 def Part.args (n : Nat) : Part → Bool
   | .fixed r _ => 1 ≤ r.toNat && r.toNat ≤ 5 && r.toNat ≤ n
-  | .beyond _ => true
+  | .place .. => true
+  | .invoke _ => false
   | .upTo r l | .table r l | .slices r l => 1 ≤ r.toNat && r.toNat ≤ 5 && r.toNat ≤ n && 1 ≤ l.toNat && l.toNat ≤ 5 && l.toNat ≤ n
 
 /-- Which bytes these are does not depend on the memory. -/
 def Part.plain : Part → Bool
-  | .slices .. => false
+  | .slices .. | .invoke _ => false
   | _ => true
 
 /-- A table does not go past the last address. -/
@@ -243,7 +244,7 @@ def qfits (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (h : UInt32) (regs : Arr
       (List.range 5).all (fun i => decide (C.args h ≤ i) || σ.regs.getD (i + 1) none == some (regs.getD i (.k 0))) && σ.find (.k Y.units) .b8 == some u &&
       σ.stale.any (fun r => decide (r.1 ≤ Y.units.toNat ∧ Y.units.toNat + 8 ≤ r.2)) && s.clear Y (.k Y.units) 8 &&
       (match C.reads h with
-        | some ps => σ.readable (some ps) && ps.all fun q => q.args (C.args h) && σ.short q
+        | some ps => σ.readable (some ps) && (ps.all fun q => q.args (C.args h) && σ.short q) && !C.veil h
         -- it may look at anything: then only the code's own words may differ
         | none => Y.free && σ.stale.all fun r => Y.own.any fun o => decide (o.1 ≤ r.1 ∧ r.2 ≤ o.2)) &&
       (match C.writes h with

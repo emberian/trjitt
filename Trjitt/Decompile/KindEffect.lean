@@ -66,14 +66,16 @@ theorem unknown_call {h : UInt32} (hn : h ∉ knownCalls) : callEffect h = 0 ∧
 
 /-- **The word says what the call writes**: what `runtimeSpec` says, which `builtin_obeys` proves of the runtime's calls. What a call into another program writes
 is not on the caller's stack or heap by what a host promises, but the host does not count on that: the word says that it may be anything. -/
-theorem callEffect_writes (h : UInt32) : effectWrites (callEffect h) = if invokes.contains h then none else runtimeSpec.writes h := by
+theorem callEffect_writes (W : Changes) (h : UInt32) : effectWrites (callEffect h) = if invokes.contains h then none else (runtimeSpec W).writes h := by
+  have own : (if invokes.contains h then none else (runtimeSpec W).writes h) = if invokes.contains h then none else builtinWrites h := by
+    cases hc : invokes.contains h <;> simp only [runtimeSpec, withCalls, builtinSpec, hc, Bool.false_eq_true, ↓reduceIte]
+  rw [own]
   by_cases hk : h ∈ knownCalls
-  · have : (knownCalls.all fun h => decide (effectWrites (callEffect h) = if invokes.contains h then none else runtimeSpec.writes h)) = true := by decide +kernel
+  · have : (knownCalls.all fun h => decide (effectWrites (callEffect h) = if invokes.contains h then none else builtinWrites h)) = true := by decide +kernel
     exact of_decide_eq_true (List.all_eq_true.mp this h hk)
   · obtain ⟨a, b, -, d⟩ := unknown_call hk
-    rw [a, d]
-    show none = runtimeSpec.writes h
-    simp only [runtimeSpec, withCalls, builtinSpec, d, b, Bool.false_eq_true, ↓reduceIte]
+    rw [a, d, b]
+    rfl
 
 /-- **And whether it is quiet**: it is known what it writes, and it does not print, set return data, stop the program or call another one. -/
 theorem callEffect_quiet (h : UInt32) : (callEffect h &&& 2 != 0) = ((builtinWrites h).isSome && !loud h) := by
@@ -92,14 +94,20 @@ theorem callEffect_invokes (h : UInt32) : (callEffect h &&& 4 != 0) = invokes.co
     rw [a, d]; rfl
 
 /-- What a call writes does not depend on the memory. -/
-theorem writes_plain (h : UInt32) (ps : List Part) (hw : runtimeSpec.writes h = some ps) : ps.all Part.plain = true := by
+theorem writes_plain (W : Changes) (h : UInt32) (ps : List Part) (hw : (runtimeSpec W).writes h = some ps) : ps.all Part.plain = true := by
+  simp only [runtimeSpec, withCalls, builtinSpec] at hw
+  split at hw
+  · cases hw
+    rw [List.all_eq_true]
+    intro q hq
+    obtain ⟨s, -, rfl⟩ := List.mem_map.mp hq
+    rfl
   by_cases hk : h ∈ knownCalls
-  · have : (knownCalls.all fun h => ((runtimeSpec.writes h).getD []).all Part.plain) = true := by decide +kernel
+  · have : (knownCalls.all fun h => ((builtinWrites h).getD []).all Part.plain) = true := by decide +kernel
     have := List.all_eq_true.mp this h hk
     rw [hw] at this; exact this
-  · obtain ⟨-, b, -, d⟩ := unknown_call hk
-    simp only [runtimeSpec, withCalls, builtinSpec, d, b, Bool.false_eq_true, ↓reduceIte] at hw
-    cases hw
+  · obtain ⟨-, b, -, -⟩ := unknown_call hk
+    rw [b] at hw; cases hw
 
 /-! ## Quiet calls -/
 

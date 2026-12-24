@@ -75,13 +75,18 @@ structure World (L : Lims) (m : GuestMem) : Prop where
   stack : m.stack.vaddr = 0x200000000 ∧ L.stack ≤ m.stack.data.size ∧ m.stack.writable = true
   heap  : m.heap.vaddr = 0x300000000 ∧ L.heap ≤ m.heap.data.size ∧ m.heap.writable = true
   image : m.rodata.writable = false
+  /-- The facts are where they are said to be, each in one region. -/
+  given : ∀ (w : MemWidth) (c : UInt64), L.given c.toNat w.bytes.toNat = true → (m.load w c).isSome = true
   solid : L.solid = true → Solid m
 
 theorem World.same {L : Lims} {m m' : GuestMem} (h : World L m) (hl : SameLay m' m) : World L m' := by
   have e1 := hl.reg (.flat .stack); have e2 := hl.reg (.flat .heap); have e3 := hl.reg (.flat .rodata)
   simp only [regionAt, getRegion] at e1 e2 e3
   exact ⟨h.apart.same hl.symm, h.fits.same hl.symm, ⟨e1.1.trans h.stack.1, by rw [e1.2.1]; exact h.stack.2.1, e1.2.2.trans h.stack.2.2⟩,
-    ⟨e2.1.trans h.heap.1, by rw [e2.2.1]; exact h.heap.2.1, e2.2.2.trans h.heap.2.2⟩, e3.2.2.trans h.image, fun hs => (h.solid hs).same hl.symm⟩
+    ⟨e2.1.trans h.heap.1, by rw [e2.2.1]; exact h.heap.2.1, e2.2.2.trans h.heap.2.2⟩, e3.2.2.trans h.image, fun w c hc => by
+      have := h.given w c hc
+      rw [load_place, Option.isSome_map] at this ⊢
+      rw [place_same hl]; exact this, fun hs => (h.solid hs).same hl.symm⟩
 
 structure CellIs (ρ : Vals) (m : GuestMem) (c : Cell) : Prop where
   a : c.a.ok ρ.size = true
@@ -105,6 +110,20 @@ def OwnAddr (L : Lims) (a : Nat) : Prop := (0x200000000 ≤ a ∧ a < 0x20000000
 /-- The byte at the guest address `a` is zero, in whatever region it is. -/
 def ZeroAt (m : GuestMem) (a : Nat) : Prop := ∀ ix i, i < (regionAt m ix).data.size → (regionAt m ix).vaddr.toNat + i = a → (regionAt m ix).data.get! i = 0
 
+/-- The byte at the guest address `a` is what a run finds there. -/
+def FirstAt (L : Lims) (m : GuestMem) (a : Nat) : Prop := ∀ ix i, i < (regionAt m ix).data.size → (regionAt m ix).vaddr.toNat + i = a → (regionAt m ix).data.get! i = L.byte a
+
+theorem Lims.byte_own {L : Lims} {a : Nat} (h : OwnAddr L a) : L.byte a = 0 := by
+  have : L.own a 1 = true := by
+    unfold Lims.own OwnAddr at *
+    simp only [Bool.or_eq_true, decide_eq_true_eq]
+    omega
+  unfold Lims.byte
+  rw [ite_eq_left this]
+
+theorem FirstAt.of_zero {L : Lims} {m : GuestMem} {a : Nat} (ho : OwnAddr L a) (h : ZeroAt m a) : FirstAt L m a := fun ix i h1 h2 => by rw [Lims.byte_own ho]; exact h ix i h1 h2
+theorem FirstAt.zero {L : Lims} {m : GuestMem} {a : Nat} (ho : OwnAddr L a) (h : FirstAt L m a) : ZeroAt m a := fun ix i h1 h2 => by rw [← Lims.byte_own ho]; exact h ix i h1 h2
+
 /-- **What a certificate's state says.** -/
 structure KRel (L : Lims) (σ : KSt) (ρ : Vals) (m : GuestMem) (p : VmState) : Prop where
   pc : p.pc = σ.pc
@@ -120,7 +139,7 @@ structure KRel (L : Lims) (σ : KSt) (ρ : Vals) (m : GuestMem) (p : VmState) : 
   world : World L p.mem
   /-- What the graph left out is the stack's and the heap's. -/
   own : ∀ a, InStale σ.stale a → OwnAddr L a
-  zero : ∀ a, InStale σ.zero a → ZeroAt p.mem a
+  zero : ∀ a, InStale σ.zero a → FirstAt L p.mem a
 
 section
 variable {L : Lims} {σ : KSt} {ρ : Vals} {m : GuestMem} {p : VmState}

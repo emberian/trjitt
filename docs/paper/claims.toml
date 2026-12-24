@@ -264,6 +264,11 @@ commit = "9de28ef"
 match = ["57,685 of 169,870 token calls run directly", "An answer takes 19 ns"]
 text = ["57,685 of 169,870 token calls take this path", "19 ns an answer"]
 [[source]]
+repo = "trjitt"
+commit = "c37bfea"
+match = ["The branch was lost, and the words overwrote temporaries"]
+text = ["loses the branch behind it, and overwrites temporaries | ARMv8-A | c37bfea"]
+[[source]]
 repo = "emberdancer"
 commit = "3289ff3"
 match = ["by 1 to 6, for keys that agree with another key in one of their four words", "Found with 25 classes of instruction built for it, 13 of which differed"]

@@ -595,10 +595,13 @@ See Section~\ref{sec:defects}. Frame accesses are now lowered for versions 0 and
 that no unchecked access is left in programs of the others. The entry points refuse to run unless the stack holds every frame the program
 can reach.
 
-\para{10. Metering of a replayed key comparison.} On ARMv8-A the replay of a key comparison checks the meter for the whole idiom before it loads, while the
-guest alternates between paying and loading. A program that can pay for the first load, and faults on it, should report an access
-violation; this code reports that units ran out. The check of Section~\ref{coverage-check} refuses every block that needs it. A check whose
-acceptance is proved sound does not have to know what is wrong with what it refuses.
+\para{10. A replayed key comparison.} \code{Full} fuses the sixteen instructions of a key comparison into one operation that writes no
+register, because nothing reads the temporaries behind it. On ARMv8-A the replay ran the first fifteen of them when a window check in
+front of the comparison had failed, and went on behind the sixteenth: a taken branch was lost, and the temporaries were overwritten. An
+older form checked the meter for the whole idiom before it loaded, while the guest alternates between paying and loading. No program ran
+this code, since one with such a comparison was refused and compiled from its text without the optimizer. A check whose acceptance is
+proved sound does not have to know what is wrong with what it refuses. But one planted comparison made a program slow. The replay now makes the
+eight loads itself, in the order of the instructions, and writes no register of the guest. Both paths are proved, and the exception is gone.
 
 \para{11. Keys that agree in one word.} Differences appeared in closing an account and burning, when the owner shares a word with the
 system program or the incinerator; in Token-2022 transfers, burns and initializations, when a permanent delegate has a word of zeros; and in

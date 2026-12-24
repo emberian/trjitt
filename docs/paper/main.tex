@@ -701,7 +701,7 @@ while hand-written code for token transfers was being replaced by proved code.}\
 8 & A call into the second half of a wide load cut its block in two, and a successful program reported an overrun & both & \code{9600b15}, \code{9222cee} \\
 9 & Unchecked accesses through \code{r10} could leave the guest stack in programs that move \code{r10} themselves (versions 1 and 2) & both & \code{e2fef64} \\
 \midrule
-10 & An idiom that compares two keys, replayed for lack of units, reports the wrong halt & ARMv8-A & refused by the check \\
+10 & The replay of an idiom that compares two keys loses the branch behind it, and overwrites temporaries & ARMv8-A & \code{c37bfea} \\
 11 & Token instructions written in C charged wrong units for keys that agree in one of their four words & all & \code{3289ff3} \\
 \bottomrule
 \end{tabularx}

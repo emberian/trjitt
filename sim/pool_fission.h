@@ -487,6 +487,31 @@ void             trjitt_path_attach(const void **calls);
 int  trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts,
                      const TrjittSimClock *clock, TrjittPathOutcome *out);
 
+/* ---- guards that hold as long as nothing they read changes ----
+ *
+ * Whoever runs paths can keep a memo, for one thread. It has, for the paths that held last, the words that
+ * their guards read: of accounts, addresses and instruction data, and what addresses were derived from them. While
+ * those are the same, the guards are not evaluated and the addresses not derived (`memoRun_eq`,
+ * `Trjitt/Decompile/GuardMemo.lean`). This asks nothing of the caller, on whatever fork the accounts are: the words
+ * themselves are compared.
+ *
+ * With a stamp for an account not even that. `version` names a state of an account, its address, owner, lamports and data:
+ * two accounts, or one at two times or on two forks, may have the same version only if they are the same. A slot
+ * number is no such name, nor a count of writes that two forks both go on from. 0: not known. `dirty`: what may have been
+ * written since; bit `i % 64` for the 8 bytes at `8 * i` of `TrjittPathAccount.mem` (so bit 0 for the lamports). A path that holds adds what it
+ * writes, or sets `version` to 0. Whatever else changes an account has to do the same, and a new version starts with `dirty` 0. */
+typedef struct TrjittPathMemo TrjittPathMemo;
+typedef struct TrjittPathStamp { uint64_t version, dirty; } TrjittPathStamp;
+typedef struct TrjittPathMemoStats { uint64_t n_run, n_known, n_part; } TrjittPathMemoStats;    /* runs with a memo that held or not; those that held with all the words
+                                                                                                    as before, and with some of them */
+/* The memory is the caller's, on a multiple of 64 bytes, and may be used with any stores; 64 entries are half a megabyte. */
+size_t           trjitt_path_memo_footprint(uint32_t entries);
+TrjittPathMemo  *trjitt_path_memo_init(void *mem, size_t size);
+void             trjitt_path_memo_stats(const TrjittPathMemo *m, TrjittPathMemoStats *out);
+/* `trjitt_path_run` with a memo, and with a stamp for each account or NULL. Without a memo it is `trjitt_path_run`. */
+int  trjitt_path_run_memo(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts, TrjittPathStamp *stamps,
+                          const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathOutcome *out);
+
 /* Record the path `tx` takes on `snap`, which holds `accts` as they are, their programs and the
  * clock. Returns the path's number, or the negated reason (TRJITT_FISSION_BAIL_* or
  * TRJITT_PATH_BAIL_*) for which there is none. Nothing is changed. */

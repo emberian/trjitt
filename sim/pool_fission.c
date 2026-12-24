@@ -4183,6 +4183,7 @@ typedef struct FxKept {
     uint64_t     fee, wrote[2];
     uint32_t     tag, kin;
     uint8_t      state;         /* 0 recorded, 1 published, 2 dropped */
+    const FxMemoPlan *memo;     /* how to run it with a memo, or NULL */
     const struct FxTree *tree;  /* it and paths of its structure that were published before it, as one; or NULL */
 } FxKept;
 
@@ -4191,9 +4192,7 @@ typedef struct FxKept {
 #define FX_KIN_CHUNKS 1024U
 #define FX_SHARED_KIN 2048U             /* structures of a store in shared memory, */
 #define FX_PATH_ROOM  (4U << 20)        /* and what has to be left of either memory to record another path */
-/* Paths of one structure whose beginnings they share: code that goes through these once. */
-#define FX_TREE_PATHS 8U
-typedef struct FxTree { FxTapeFn fn; uint32_t n, path[FX_TREE_PATHS]; } FxTree;
+typedef struct FxTree { FxTapeFn fn; const FxMemoPlan *memo; uint32_t n, path[FX_TREE_PATHS]; } FxTree;
 
 /* A structure. All of it but `path`, `tree`, `first` and `n_path` is as it was before anybody could see it. */
 typedef struct FxKin {
@@ -4425,12 +4424,30 @@ static void fx_kept_outcome(const TrjittPathStore *s, uint32_t pi, const FxNorm 
 }
 
 /* Run path `pi` on a transaction of its structure. */
-static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, FxEnv *env, uint8_t **slots, TrjittPathOutcome *out) {
+typedef struct FxWith { TrjittPathMemo *memo; TrjittPathStamp *stamps; } FxWith;
+/* Path or tree `m` with a memo, if it can be and there is one: 1, 0, or -1 when it has to be run without. */
+static int fx_with_memo(const FxMemoPlan *m, const FxWith *with, const FxNorm *z, uint8_t **slots, uint64_t *left) {
+    if (!m || !with->memo) return -1;
+    return fx_memo_run(m, with->memo, slots, with->stamps, z->tx == &z->own ? z->from : NULL, left);
+}
+/* A path held that did not say which words it wrote. */
+static void fx_unstamp(const FxWith *with, const FxNorm *z, const FxKept *p) {
+    if (with->stamps) for (uint32_t w = 0U; w < 2U; w++) for (uint64_t m = p->wrote[w]; m; m &= m - 1ULL) {
+        const uint32_t a = w * 64U + (uint32_t)__builtin_ctzll(m);
+        with->stamps[z->tx == &z->own ? z->from[a] : a].version = 0ULL;
+    }
+}
+
+static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, FxEnv *env, uint8_t **slots, const FxWith *with, TrjittPathOutcome *out) {
     const FxKept *p = &s->kept[pi];
     const uint64_t limit = fx_limit_for(s, p->kin, z), budget = fx_norm_units(z, &p->err);
     if (limit < budget) return 0;
     env->cu_limit = limit - budget;
-    uint64_t units = 0ULL;
+    uint64_t left[2] = { 0ULL, 0ULL };
+    const int by_memo = fx_with_memo(p->memo, with, z, slots, left);
+    if (by_memo == 0) return 0;
+    uint64_t units = left[0];
+    if (by_memo > 0) { fx_kept_outcome(s, pi, z, units, out); return 1; }
     if (p->x.fn) { if (!p->x.fn(slots, NULL, &units)) { if (s->b.debug) fx_kept_where(p, pi, slots); return 0; } }
     else {
         /* interpreted: only in a store that is one process's own */
@@ -4441,12 +4458,13 @@ static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, F
         if (v != few) free(v);
         if (!held) return 0;
     }
+    fx_unstamp(with, z, p);
     fx_kept_outcome(s, pi, z, units, out);
     return 1;
 }
 
 /* Run the paths of a tree. */
-static int fx_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTree *t, const FxNorm *z, FxEnv *env, uint8_t **slots, TrjittPathOutcome *out) {
+static int fx_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTree *t, const FxNorm *z, FxEnv *env, uint8_t **slots, const FxWith *with, TrjittPathOutcome *out) {
     const uint64_t limit = fx_limit_for(s, kin, z);
     uint64_t left[2] = { 0ULL, 0ULL };
     for (uint32_t k = 0U; k <= z->tx->instructions_len; k++) {
@@ -4454,7 +4472,9 @@ static int fx_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTree *t, 
         const uint64_t budget = fx_norm_units(z, &e);
         env->by[k] = limit > budget ? limit - budget : 0ULL;
     }
-    if (!t->fn(slots, NULL, left)) return 0;
+    const int by_memo = fx_with_memo(t->memo, with, z, slots, left);
+    if (by_memo == 0 || (by_memo < 0 && !t->fn(slots, NULL, left))) return 0;
+    if (by_memo < 0) fx_unstamp(with, z, &s->kept[t->path[left[1]]]);
     fx_kept_outcome(s, t->path[left[1]], z, left[0], out);
     return 1;
 }
@@ -4464,6 +4484,10 @@ static inline int fx_tree_has(const FxTree *t, uint32_t path) {
 }
 
 int trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathOutcome *out) {
+    return trjitt_path_run_memo(s, tx, ac, NULL, clock, NULL, out);
+}
+int trjitt_path_run_memo(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, TrjittPathStamp *stamps, const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathOutcome *out) {
+    const FxWith with = { memo, stamps };
     FxNorm z;
     if (!s || !tx || !ac || !clock || !out || !fx_norm(tx, ac, &z)) return 0;
     FxStripe *st = fx_stripe(s);
@@ -4480,7 +4504,7 @@ int trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathA
     const uint32_t first = __atomic_load_n(&k->first, __ATOMIC_RELAXED);
     uint32_t tried = 0U;
     int held = 0;
-    if (tree) { tried++; held = fx_tree_run(s, ki, tree, &z, &env, slots, out); }
+    if (tree) { tried++; held = fx_tree_run(s, ki, tree, &z, &env, slots, &with, out); }
     for (uint32_t i = 0U; i <= FX_KIN_PATHS && !held; i++) {
         /* the one that held last, then the others */
         const uint32_t at = i ? i - 1U : first;
@@ -4488,7 +4512,7 @@ int trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathA
         const uint32_t pi = __atomic_load_n(&k->path[at], __ATOMIC_ACQUIRE);
         if (!pi || __atomic_load_n(&s->kept[pi - 1U].state, __ATOMIC_ACQUIRE) != 1U || fx_tree_has(tree, pi - 1U)) continue;
         tried++;
-        held = fx_kept_run(s, pi - 1U, &z, &env, slots, out);
+        held = fx_kept_run(s, pi - 1U, &z, &env, slots, &with, out);
         if (held && at != first) __atomic_store_n(&k->first, at, __ATOMIC_RELAXED);
     }
     fx_count(&st->n_tried, tried);
@@ -4504,7 +4528,8 @@ int trjitt_path_try(TrjittPathStore *s, uint32_t path, const TrjittSimTx *tx, co
     FxEnv env;
     env.clock = *clock;
     fx_slots(&z, &env, slots);
-    return fx_kept_run(s, path, &z, &env, slots, out);
+    const FxWith without = { NULL, NULL };
+    return fx_kept_run(s, path, &z, &env, slots, &without, out);
 }
 
 /* The two below: with `mu` held. */
@@ -4591,6 +4616,8 @@ static uint32_t fx_kin_new(TrjittPathStore *s, uint64_t h, const TrjittSimTx *tx
     return s->n_kin++;
 }
 
+static void *fx_plan_take(void *pool, size_t n) { return fx_zalloc((FxPool *)pool, n); }
+
 /* The tape of a sliced transaction. 0, or why there is none. */
 static uint32_t fx_keep_tape(TrjittPathStore *s, const FxRec *rec, FxKept *p, const FxShape **shape) {
     TrjittFissionBatch *b = &s->b;
@@ -4621,6 +4648,8 @@ static uint32_t fx_keep_tape(TrjittPathStore *s, const FxRec *rec, FxKept *p, co
     }
     if (b->code) p->x.fn = fx_jit_tape(b->code, &p->x);
     if (s->shared && !p->x.fn) { why = TRJITT_FISSION_BAIL_TAPE; goto done; }
+    if (p->x.fn) p->memo = fx_memo_plan(b->code, &p->x, 0U, fx_plan_take, &b->pool);
+    if (b->debug && p->memo) fprintf(stderr, "fission: with a memo: %u of %u guards and calls can be left out, on %u words of %u units; %u values kept\n", p->memo->n_skip, p->memo->n_guards, p->memo->n_pieces, p->memo->n_units, p->memo->n_saved);
     why = 0U;
 done:
     free(t); free(fv); free(ones); free(none); free(idx);
@@ -4951,7 +4980,7 @@ static const FxTree *fx_tree_of(TrjittPathStore *s, uint32_t pi) {
     x.call = s->kept[pi].x.call;
     const FxTapeFn fn = fx_jit_tape(b->code, &x);
     FxTree *r = fn ? (FxTree *)fx_zalloc(&b->pool, sizeof(FxTree)) : NULL;
-    if (r) { r->fn = fn; r->n = t.n_leaf; memcpy(r->path, t.path, sizeof(r->path)); tree = r; }
+    if (r) { r->fn = fn; r->memo = fx_memo_plan(b->code, &x, t.n_leaf, fx_plan_take, &b->pool); r->n = t.n_leaf; memcpy(r->path, t.path, sizeof(r->path)); tree = r; }
     if (b->debug) fprintf(stderr, "fission: a tree of %u of %u paths: %u operations of %u, %u forks%s\n", t.n_leaf, n, t.n, total, t.n_fork, fn ? "" : ", no code");
 done:
     free(t.ops); free(t.consts); free(t.calls); free(t.cse); free(t.log); free(maps); free(on); free(has); free(waits);

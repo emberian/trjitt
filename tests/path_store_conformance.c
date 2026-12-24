@@ -30,6 +30,10 @@
  *                 path holds for. A user whose limit is one unit less than the transaction takes, and one who names an
  *                 address derived with a lower bump, are among them. One store for all fixtures.
  *                 PATHS_ORDER=1 leaves the messages as they are but for the addresses)
+ *   PATHS_MEMO (0; 1: every run is made twice, on a copy without and then with a memo (`trjitt_path_run_memo`), which has to
+ *                 make no difference; 2: with stamps for the accounts too, some of which are only marked dirty where they changed; 3: with stamps
+ *                 that do not say when an account has changed, which the test has to notice)
+ *   PATHS_ENTRIES (4; how many entries the memo has)
  *   PATHS_UNPROVED (0; paths that may be given up because the certificate checker does not accept them, reason 103)
  */
 #define _GNU_SOURCE
@@ -132,6 +136,77 @@ static void add_stats(TrjittPathStats *sum, TrjittPathStore *ps) {
     trjitt_path_stats(ps, &s);
     sum->n_recorded += s.n_recorded; sum->n_given_up += s.n_given_up; sum->n_unproved += s.n_unproved;
     sum->record_ns += s.record_ns; sum->certify_ns += s.certify_ns; sum->ops += s.ops; sum->windows += s.windows;
+}
+
+/* ---- with a memo ---- */
+/* The accounts as they were seen last, by address, and what they are called. */
+typedef struct Named { uint8_t key[32], owner[32], *mem; uint64_t len; TrjittPathStamp s; } Named;
+static Named named[4096];
+static uint64_t next_version = 1ULL, memo_bad;
+static uint32_t memo_mode;
+static TrjittPathMemo *memo;
+static uint64_t env_n(const char *name, uint64_t d) { const char *v = getenv(name); return v ? strtoull(v, NULL, 10) : d; }
+static Named *named_at(const uint8_t key[32]) {
+    uint32_t h = 0U;
+    for (uint32_t k = 0U; k < 32U; k++) h = h * 31U + key[k];
+    for (uint32_t i = 0U; i < 4096U; i++) { Named *q = &named[(h + i) & 4095U]; if (!q->mem || memcmp(q->key, key, 32U) == 0) return q; }
+    printf("too many accounts\n"); exit(2);
+}
+static void named_keep(Named *q, const uint8_t key[32], const TrjittPathAccount *a) {
+    memcpy(q->key, key, 32U); memcpy(q->owner, a->owner, 32U);
+    q->mem = (uint8_t *)realloc(q->mem, 8U + (size_t)a->data_len); q->len = a->data_len;
+    memcpy(q->mem, a->mem, 8U + (size_t)a->data_len);
+}
+static uint64_t differing(const uint8_t *x, const uint8_t *y, uint64_t n) { uint64_t m = 0ULL; for (uint64_t i = 0ULL; i < n; i++) if (x[i] != y[i]) m |= 1ULL << (i / 8U & 63U); return m; }
+
+static int path_run(TrjittPathStore *ps, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathOutcome *out) {
+    static void *mem;
+    if (!mem) {
+        memo_mode = (uint32_t)env_n("PATHS_MEMO", 0U);
+        const size_t size = trjitt_path_memo_footprint((uint32_t)env_n("PATHS_ENTRIES", 4U));
+        if (posix_memalign(&mem, 64U, size) != 0) exit(2);
+        memo = trjitt_path_memo_init(mem, size);
+    }
+    if (!memo_mode) return trjitt_path_run(ps, tx, ac, clock, out);
+    const uint32_t n = tx->static_accounts_len;
+    TrjittPathAccount cp[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    TrjittPathStamp st[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    for (uint32_t a = 0U; a < n; a++) {
+        cp[a] = ac[a]; cp[a].mem = (uint8_t *)malloc(8U + (size_t)ac[a].data_len);
+        memcpy(cp[a].mem, ac[a].mem, 8U + (size_t)ac[a].data_len);
+        Named *q = named_at(tx->static_accounts[a]);
+        const int same_form = q->mem && q->len == ac[a].data_len && memcmp(q->owner, ac[a].owner, 32U) == 0;
+        const uint64_t d = same_form ? differing(q->mem, ac[a].mem, 8U + q->len) : UINT64_MAX;
+        if (memo_mode < 3U || !q->s.version) {
+            if (!same_form || !q->s.version || (d && (next_version & 1U))) q->s = (TrjittPathStamp){ next_version++, 0ULL };
+            else { q->s.dirty |= d; next_version += d != 0ULL; }
+        }
+        named_keep(q, tx->static_accounts[a], &ac[a]);
+        st[a] = q->s;
+    }
+    TrjittPathOutcome want;
+    memset(&want, 0, sizeof(want)); memset(out, 0, sizeof(*out));
+    const int h = trjitt_path_run(ps, tx, cp, clock, &want), g = trjitt_path_run_memo(ps, tx, ac, memo_mode > 1U ? st : NULL, clock, memo, out);
+    int differs = h != g || (h && (memcmp(&want.err, &out->err, sizeof(want.err)) != 0 || want.units_consumed != out->units_consumed || want.wrote[0] != out->wrote[0] || want.wrote[1] != out->wrote[1]));
+    for (uint32_t a = 0U; a < n; a++) {
+        Named *q = named_at(tx->static_accounts[a]);
+        if (memcmp(cp[a].mem, ac[a].mem, 8U + (size_t)ac[a].data_len) != 0) differs = 1;
+        /* what the stamps say of what the path wrote */
+        if (memo_mode > 1U && st[a].version && (st[a].version != q->s.version || (differing(q->mem, ac[a].mem, 8U + q->len) & ~st[a].dirty))) differs = 1;
+        q->s = st[a];
+        named_keep(q, tx->static_accounts[a], &ac[a]);
+        free(cp[a].mem);
+    }
+    if (differs) { memo_bad++; if (memo_bad < 10U) printf("with a memo: another result (%d, %d)\n", h, g); }
+    return g;
+}
+/* the end of a test: did a memo ever make a difference? */
+static uint64_t memo_verdict(void) {
+    if (!memo_mode) return 0ULL;
+    TrjittPathMemoStats m;
+    trjitt_path_memo_stats(memo, &m);
+    printf("memo: %" PRIu64 " runs, %" PRIu64 " with all words as before, %" PRIu64 " with some; %" PRIu64 " differ from a run without\n", m.n_run, m.n_known, m.n_part, memo_bad);
+    return memo_bad;
 }
 
 /* ---- other users ---------------------------------------------------------------------------------------- */
@@ -312,7 +387,7 @@ static int run_users(TrjittPathStore *ps, const TrjittSimLoadedFixture *fix, con
         }
         if (w == 0U) units = res.units_consumed;
         TrjittPathOutcome out;
-        int h = trjitt_path_run(ps, path_tx, rac, clock, &out);
+        int h = path_run(ps, path_tx, rac, clock, &out);
         if (low) { u->low++; u->low_held += (uint64_t)h; }
         else if (spoof) { u->spoof++; u->spoof_held += (uint64_t)h; u->spoof_same += res.err.kind == TRJITT_SIM_OK; }
         else {
@@ -324,7 +399,7 @@ static int run_users(TrjittPathStore *ps, const TrjittSimLoadedFixture *fix, con
                 else {
                     u->recorded++;
                     trjitt_path_publish(ps, (uint32_t)id, 0U);
-                    h = trjitt_path_run(ps, path_tx, rac, clock, &out);
+                    h = path_run(ps, path_tx, rac, clock, &out);
                     if (!h) { u->bad++; printf("%s user %u: the path just recorded does not hold\n", name, w); }
                 }
             }
@@ -510,7 +585,7 @@ int main(int argc, char **argv) {
             TrjittPathOutcome out;
             int is_new = 0;
             t0 = now_ns();
-            int h = trjitt_path_run(ps, &tx, cp, &clock, &out);
+            int h = path_run(ps, &tx, cp, &clock, &out);
             if (h) path_ns += now_ns() - t0;
             runs++;
             if (h) { held++; held_changed += (uint64_t)changed; failed_held += res.err.kind != TRJITT_SIM_OK; }
@@ -536,7 +611,7 @@ int main(int argc, char **argv) {
                 else {
                     fresh++; is_new = 1;
                     trjitt_path_publish(ps, (uint32_t)id, 7U);
-                    h = trjitt_path_run(ps, &tx, cp, &clock, &out);
+                    h = path_run(ps, &tx, cp, &clock, &out);
                     if (!h && shared) { trjitt_path_drop(ps, (uint32_t)id); uncovered++; }     /* a callee did what its native code leaves to an interpreter */
                     else if (!h || out.path != (uint32_t)id) { bad++; printf("%s run %u: the path just recorded does not hold\n", argv[f], r); }
                 }
@@ -573,13 +648,29 @@ int main(int argc, char **argv) {
             TrjittPathOutcome out;
             uint64_t ok = 0ULL, sum = 0ULL;
             for (uint32_t a = 0U; a < n; a++) memcpy(cp[a].mem, ac[a].mem, 8U + (size_t)ac[a].data_len);
-            const uint64_t t0 = now_ns();
-            for (uint32_t i = 0U; i < spin; i++) { ok += (uint64_t)trjitt_path_run(ps, &tx, cp, &clock, &out); sum += out.units_consumed; }
-            printf("%u runs in a row, %" PRIu64 " on a path: %.3f us each (%" PRIu64 " units)\n", spin, ok, (double)(now_ns() - t0) / 1e3 / (double)spin, sum / spin);
+            static void *mem;
+            if (!mem && posix_memalign(&mem, 64U, trjitt_path_memo_footprint(64U)) != 0) return 2;
+            TrjittPathStamp stamps[TRJITT_SIM_MAX_TX_ACCOUNTS];
+            for (uint32_t a = 0U; a < n; a++) stamps[a] = (TrjittPathStamp){ 1ULL + a, 0ULL };
+            uint64_t best[3] = { UINT64_MAX, UINT64_MAX, UINT64_MAX };
+            /* in turn, the best of many short stretches: other work on the machine only ever adds */
+            for (uint32_t q = 0U; q < 60U; q++) {
+                const uint32_t k = q % 3U;
+                TrjittPathMemo *m = k ? trjitt_path_memo_init(mem, trjitt_path_memo_footprint(64U)) : NULL;
+                for (uint32_t a = 0U; a < n; a++) { memcpy(cp[a].mem, ac[a].mem, 8U + (size_t)ac[a].data_len); stamps[a].dirty = 0ULL; }
+                (void)trjitt_path_run_memo(ps, &tx, cp, k == 2U ? stamps : NULL, &clock, m, &out);
+                const uint64_t t0 = now_ns();
+                for (uint32_t i = 0U; i < spin / 60U; i++) { ok += (uint64_t)trjitt_path_run_memo(ps, &tx, cp, k == 2U ? stamps : NULL, &clock, m, &out); sum += out.units_consumed; }
+                const uint64_t t = now_ns() - t0;
+                if (t < best[k]) best[k] = t;
+            }
+            const double per = 1.0 / (double)(spin / 60U);
+            printf("%u runs in a row, %" PRIu64 " on a path: %.0f ns each, %.0f with a memo, %.0f with stamps\n", spin / 60U * 60U, ok, (double)best[0] * per, (double)best[1] * per, (double)best[2] * per);
         }
         /* the store's paths name this fixture's programs: it stays */
     }
     add_stats(&s, ps);
+    bad += memo_verdict(); us.bad += memo_mode ? memo_bad : 0ULL;
     if (users) {
         printf("%" PRIu64 " transactions, each from %u users: %" PRIu64 " runs by another user than the first (%" PRIu64 " succeed), %" PRIu64 " on a kept path (%" PRIu64 " succeed); %" PRIu64 " paths recorded, all of %" PRIu64 " transactions' users on them; %" PRIu64 " derived addresses, %" PRIu64 " v0 messages",
                us.fixtures, users, us.runs, us.ok, us.held, us.held_ok, us.recorded, us.all_held, us.derived, us.v0);

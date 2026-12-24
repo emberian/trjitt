@@ -376,8 +376,13 @@ typedef struct FxEnv { TrjittSimClock clock; uint64_t cu_limit, by[1U + FX_NORM_
 /* Operations of a tree of paths, for the code generator only. FORK: go on when (a != 0) == aux, else at the ELSE
  * with the same `imm`. END: a path ends, `imm` is its number in the tree, left in word 1 of `out`. After an END
  * comes the ELSE of the last FORK whose other side is still to come. */
-enum { FX_OP_FORK = TRJITT_FX_OP_COUNT, FX_OP_ELSE, FX_OP_END };
+enum { FX_OP_FORK = TRJITT_FX_OP_COUNT, FX_OP_ELSE, FX_OP_END,
+/* And of one with a memo (`pool_fission_memo.c`), whose entry is where parameters are otherwise. SAME: find the units
+ * whose words are those of the entry. SEG: segment `imm` begins; if the entry does not speak for it, no unit is known.
+ * SKIP: go on at the next JOIN if every unit of set `imm` is known. SAVE: `a` into value `imm` of the entry; SAVED: that value. */
+       FX_OP_SAME, FX_OP_SEG, FX_OP_SKIP, FX_OP_JOIN, FX_OP_SAVE, FX_OP_SAVED };
 #define FX_TREE_FORKS 64U
+#define FX_TREE_PATHS 8U        /* paths of one structure whose beginnings they share: code that goes through these once */
 #define FX_TREE_OPS   40000U
 
 /* Runs a tape. Returns 1 when every guard held (its STOREs are applied), else 0 (none is). */
@@ -395,7 +400,38 @@ struct FxTapeX {
     FxTapeFn               fn;          /* its native code, or NULL */
     uint32_t               runs;        /* interpreted runs so far: when to compile */
     const uint16_t        *takes;       /* pre and post tapes: which of the path's own words each parameter is */
+    const struct FxMemoPlan *memo;      /* with a memo: its units */
 };
+
+/* ---- guards that need not be evaluated again (`pool_fission_memo.c`) ------------------------ */
+
+#define FX_MEMO_UNITS 64U
+#define FX_MEMO_WORDS 952U      /* that an entry holds */
+/* What is read of one account and its address (`acct`), or one word of instruction data (`acct` 255). */
+typedef struct FxMemoUnit { uint64_t words; uint16_t piece, n_pieces; uint8_t acct; } FxMemoUnit;     /* `words`: as in `TrjittPathStamp` */
+typedef struct FxMemoPiece { uint32_t off; uint8_t slot, w; } FxMemoPiece;
+typedef struct FxMemoWrote { uint64_t words; uint8_t acct; } FxMemoWrote;
+typedef struct FxMemoPlan {
+    FxTapeFn    fn;             /* takes the entry for its parameters */
+    uint64_t    made;           /* when: another plan may come to lie here, in a store that takes this one's memory */
+    uint32_t    n_units, n_pieces, n_saved, n_sets;
+    uint32_t    n_guards, n_skip;
+    uint8_t     anchor;         /* the account whose address finds the entry, or 255 */
+    FxMemoUnit  unit[FX_MEMO_UNITS];
+    const FxMemoPiece *piece;
+    const FxMemoWrote *wrote;
+    const uint64_t    *set;     /* for the generator */
+    uint64_t    way[FX_TREE_PATHS];     /* per path: the segments on the way to it */
+    struct { uint16_t wrote, n_wrote; } leaf[FX_TREE_PATHS];
+} FxMemoPlan;
+typedef struct FxMemoEntry {
+    const FxMemoPlan *plan;     /* whose entry it is, or NULL */
+    uint64_t made, unknown, compare, stale, held, pad[2];
+    uint64_t version[FX_MEMO_UNITS];
+    uint64_t data[FX_MEMO_WORDS];       /* the pieces, then the values of calls */
+} FxMemoEntry;
+_Static_assert(sizeof(FxMemoEntry) == 8192U, "FX_MEMO_ENTRY");
+int fx_memo_run(const FxMemoPlan *p, TrjittPathMemo *m, uint8_t **slots, TrjittPathStamp *stamps, const uint8_t *from, uint64_t *left);
 
 /* Memory handed out once and never taken back. */
 typedef struct FxArena { uint8_t *p; size_t used, cap; } FxArena;
@@ -412,6 +448,7 @@ enum { FX_FN_OP_SLOW, FX_FN_DIV_SLOW, FX_FN_CALL, FX_FN_COUNT };
 void       fx_code_calls(const void **table);       /* fills in all but FX_FN_CALL */
 
 typedef struct FxCode FxCode;
+const FxMemoPlan *fx_memo_plan(FxCode *code, const FxTapeX *x, uint32_t n_leaf, void *(*take)(void *user, size_t n), void *user);
 FxCode    *fx_code_new(void);           /* NULL where there is no code generator */
 /* Code goes to `w`, which is `x` where it runs, and names nothing that only this process has: it
  * calls through `calls`, and read-only data of programs is copied to `data` first. */

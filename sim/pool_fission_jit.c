@@ -337,6 +337,7 @@ typedef struct FxGen {
     /* a FORK: where its other side is jumped to from, and what was where */
     struct { size_t from; int8_t *reg; int32_t *slot; uint32_t *use_at; int32_t holds[16]; } fork[FX_TREE_FORKS];
     size_t    end[FX_TREE_FORKS + 1U]; uint32_t n_end;
+    size_t    skip;             /* where the block being written is jumped over from */
 } FxGen;
 
 static inline uint32_t g_left(const FxGen *g, uint32_t v) { return g->use_end[v] - g->use_at[v]; }
@@ -447,7 +448,8 @@ static int g_operands(const FxTapeX *t, const TrjittFissionOp *o, uint32_t u[5U 
     int n = 0;
     switch (o->op) {
         case TRJITT_FX_LOAD: case TRJITT_FX_NOP: case TRJITT_FX_PART: case TRJITT_FX_CALLOUT:
-        case TRJITT_FX_ACCZ: case TRJITT_FX_ACCEQ: case FX_OP_ELSE: case FX_OP_END: return 0;
+        case TRJITT_FX_ACCZ: case TRJITT_FX_ACCEQ: case FX_OP_ELSE: case FX_OP_END:
+        case FX_OP_SAME: case FX_OP_SEG: case FX_OP_SKIP: case FX_OP_JOIN: case FX_OP_SAVED: return 0;
         case TRJITT_FX_UDIVMOD128: u[n++] = o->a; u[n++] = o->b; u[n++] = o->c; u[n++] = o->d; return n;
         case TRJITT_FX_RANGE: u[n++] = o->a; u[n++] = o->b; u[n++] = o->c; return n;
         case TRJITT_FX_LOADX: u[n++] = o->b; return n;
@@ -507,6 +509,62 @@ static void g_end(FxGen *g, const TrjittFissionOp *o) {
     g->end[g->n_end++] = a_jmp(&g->a);
 }
 
+/* ---- a tape with a memo: the entry is in rsi ---- */
+
+#define ENTRY(field) ((int32_t)offsetof(FxMemoEntry, field))
+/* test dword [rsi + at + 4 * high], mask */
+static void g_test_units(FxGen *g, int32_t at, uint32_t mask) { a_op(&g->a, 0, 0, 0, 0, 0xF7U, 0U, x_mem(RSI, at)); a_32(&g->a, mask); }
+static void g_same(FxGen *g) {
+    FxAsm *a = &g->a;
+    const FxMemoPlan *p = g->t->memo;
+    for (uint32_t u = 0U; u < p->n_units; u++) {
+        const FxMemoUnit *q = &p->unit[u];
+        const int32_t half = (int32_t)(4U * (u >> 5));
+        g_test_units(g, ENTRY(compare) + half, 1U << (u & 31U));
+        const size_t next = a_jcc(a, CC_E);
+        uint32_t slot = UINT32_MAX;
+        a_movi(a, RDX, 0ULL);
+        for (uint32_t i = q->piece, end = i + q->n_pieces; i < end; i++) {
+            const FxMemoPiece *c = &p->piece[i];
+            if (c->slot != slot) { slot = c->slot; a_mov(a, RAX, x_mem(RDI, (int32_t)(slot * 8U))); }
+            const FxX m = x_mem(RAX, (int32_t)c->off);
+            if (c->w == 8U) a_mov(a, RCX, m);
+            else if (c->w == 4U) a_mov32(a, RCX, m);
+            else a_op(a, 0, 0, 0, 1, c->w == 2U ? 0xB7U : 0xB6U, RCX, m);
+            a_op(a, 0, 1, 0, 0, 0x33U, RCX, x_mem(RSI, ENTRY(data) + 8 * (int32_t)i));
+            a_op(a, 0, 1, 0, 0, 0x0BU, RDX, x_reg(RCX));
+        }
+        a_test(a, 1, RDX, RDX);
+        const size_t differs = a_jcc(a, CC_NE);
+        a_op(a, 0, 0, 0, 0, 0x81U, X_AND, x_mem(RSI, ENTRY(unknown) + half)); a_32(a, ~(1U << (u & 31U)));
+        a_here(a, next); a_here(a, differs);
+    }
+    a_mov(a, RAX, x_mem(RSI, ENTRY(unknown)));
+    a_store(a, x_mem(RSI, ENTRY(stale)), RAX);
+}
+static void g_seg(FxGen *g, uint32_t s) {
+    g_test_units(g, ENTRY(held) + (int32_t)(4U * (s >> 5)), 1U << (s & 31U));
+    const size_t held = a_jcc(&g->a, CC_NE);
+    a_op(&g->a, 0, 1, 0, 0, 0xC7U, 0U, x_mem(RSI, ENTRY(unknown))); a_32(&g->a, 0xFFFFFFFFU);
+    a_here(&g->a, held);
+}
+/* Whether a block runs or not, every value of the rest is in its stack slot after it, and none in a register. */
+static void g_skip(FxGen *g, uint32_t s) {
+    for (uint32_t i = 0U; i < 9U; i++) g_spill(g, FX_POOL[i]);
+    const uint64_t set = g->t->memo->set[s];
+    const uint32_t lo = (uint32_t)set, hi = (uint32_t)(set >> 32);
+    size_t runs = 0U;
+    if (lo) g_test_units(g, ENTRY(unknown), lo);
+    if (lo && hi) runs = a_jcc(&g->a, CC_NE);
+    if (hi) g_test_units(g, ENTRY(unknown) + 4, hi);
+    g->skip = a_jcc(&g->a, CC_E);
+    if (runs) a_here(&g->a, runs);
+}
+static void g_join(FxGen *g) {
+    for (uint32_t i = 0U; i < 9U; i++) if (g->holds[FX_POOL[i]]) { g->a.bad = 1; return; }      /* a value of the block that somebody still wants */
+    a_here(&g->a, g->skip);
+}
+
 static void g_op(FxGen *g, uint32_t i) {
     FxAsm *a = &g->a;
     const FxTapeX *t = g->t;
@@ -518,6 +576,24 @@ static void g_op(FxGen *g, uint32_t i) {
         case FX_OP_FORK: g_fork(g, o); return;
         case FX_OP_ELSE: g_else(g, o); return;
         case FX_OP_END:  g_end(g, o); return;
+        case FX_OP_SAME: g_same(g); return;
+        case FX_OP_SEG:  g_seg(g, o->imm); return;
+        case FX_OP_SKIP: g_skip(g, o->imm); return;
+        case FX_OP_JOIN: g_join(g); return;
+        case FX_OP_SAVE: {
+            FxX x = g_x(g, o->a);
+            if (x.kind != X_REG) { a_mov(a, RAX, x); x = x_reg(RAX); }
+            a_store(a, x_mem(RSI, ENTRY(data) + 8 * (int32_t)(t->memo->n_pieces + o->imm)), x.r);
+            g_used(g, o->a);
+            return;
+        }
+        case FX_OP_SAVED: {
+            if (dead) return;
+            const uint8_t d = g_take(g, 0U);
+            a_mov(a, d, x_mem(RSI, ENTRY(data) + 8 * (int32_t)(t->memo->n_pieces + o->imm)));
+            g_bind(g, self, d);
+            return;
+        }
 
         case TRJITT_FX_LOAD: {
             if (t->kind == FX_TAPE_POST) {

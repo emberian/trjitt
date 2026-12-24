@@ -176,6 +176,7 @@ target pool_fission_slice.o pkg : FilePath := poolFissionO pkg "pool_fission_sli
 target pool_fission_jit.o pkg : FilePath := poolFissionO pkg "pool_fission_jit"
 target pool_fission_pda.o pkg : FilePath := poolFissionO pkg "pool_fission_pda"
 target pool_fission_cert.o pkg : FilePath := poolFissionO pkg "pool_fission_cert"
+target pool_fission_memo.o pkg : FilePath := poolFissionO pkg "pool_fission_memo"
 target pool_fission_clmm.o pkg : FilePath := poolFissionO pkg "pool_fission_clmm"
 
 /-- Drop-in `include/lean_svm_jit.h` C ABI shared library (`libleansvm_jit.{dylib,so}`)
@@ -195,7 +196,7 @@ target libleansvm_jit pkg : Dynlib := do
     if ← (pkg.dir / "sim" / "trjitt_sim_engine.c").pathExists then
       pure #[← trjitt_sim_engine.o.fetch, ← pool_fission.o.fetch, ← pool_fission_slice.o.fetch,
              ← pool_fission_jit.o.fetch, ← pool_fission_pda.o.fetch, ← pool_fission_cert.o.fetch,
-             ← pool_fission_clmm.o.fetch]
+             ← pool_fission_clmm.o.fetch, ← pool_fission_memo.o.fetch]
     else
       pure #[]
   let allowlistFile :=

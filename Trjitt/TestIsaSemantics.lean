@@ -7,6 +7,8 @@ import Trjitt.SbpfSem
 import Trjitt.Emit.Arm64Encoder
 import Trjitt.Backend.Arm64EmitCore
 import Trjitt.Backend.Arm64ExtStepper
+import Trjitt.Backend.Arm64HostOracle
+import Trjitt.Backend.Arm64Select
 import Trjitt.Emit.X64Encoder
 import Trjitt.Emit.ConstDiv
 import Trjitt.NativeExec
@@ -28,6 +30,8 @@ live hardware silicon via `Trjitt.NativeExec`:
   * `UMULH` high-64-bit product (`ConstDiv` magic constants!), `UDIV`/`SDIV` (incl. div-by-0
     and `INT_MIN / -1` non-trapping ARMv8 semantics), `MADD`/`MSUB`,
   * Endian byte-swaps (`REV16`, `REV32`, `REV64`),
+  * what this repository adds to LNSym: `UDIV`, `SDIV`, `MSUB`, `UMULH`, `SMULH`, `CSINC`, `LDRH`/`STRH`, `LDUR`/`STUR`, `CMP` with
+    `UXTW`, `TBZ`/`TBNZ`, `BLR` and `BR` (`stepi_arm64_ext`, `RegBranch`),
   * Little-endian 1/2/4/8-byte loads/stores + unscaled `LDUR`/`STUR` + 128-bit `LDP`/`STP`
     signed-offset / pre-indexed / post-indexed pairs + nested `BL`/`RET`.
 - **x86-64 suite (100+ deterministic edge-case & PRNG-fuzzed micro-programs):**
@@ -267,11 +271,39 @@ private def readArm64MemU64LE (s : ArmState) (addr : BitVec 64) : UInt64 :=
     - `.lnsym`: 100% unmodified upstream `LNSym` (`Arm.Exec.run`)
     - `.arm64Ext`: `trjitt`'s full verified ARMv8-A stepper (`Arm64ExtStepper.stepi_arm64_ext`:
       `LNSym` + `UDIV`/`SDIV`/`MSUB`/`UMULH` + `LDRH`/`STRH` + `CSINC`/`CSET` + `SMULH` +
-      GPR `LDUR`/`STUR`). -/
+      GPR `LDUR`/`STUR` + `CMP` with `UXTW` + `TBZ`/`TBNZ` on bit 0), and `BLR`/`BR` as `RegBranch` has them. -/
 private inductive Arm64EvalMode where
   | lnsym
   | arm64Ext
   deriving DecidableEq
+
+/-- `RegBranch` as a function: `BLR Xn` and `BR Xn`, which LNSym decodes and does not run. -/
+def regBranchStep (s : ArmState) : Option ArmState :=
+  match r .ERR s, fetch_inst (r .PC s) s with
+  | .None, some i =>
+    let rn := i.extractLsb' 5 5
+    if rn = 31#5 then none
+    else if i = encodeBlr rn then some (w .PC (r (.GPR rn) s) (w (.GPR 30#5) (r .PC s + 4#64) s))
+    else if i = encodeBr rn then some (w .PC (r (.GPR rn) s) s)
+    else none
+  | _, _ => none
+
+/-- What the tests run is a step of the machine that `image_arm64` is about. -/
+theorem regBranchStep_sound {s t : ArmState} (h : regBranchStep s = some t) : Trjitt.Backend.Arm64HostOracle.RegBranch s t := by
+  unfold regBranchStep at h
+  split at h
+  · rename_i i he hf
+    refine ⟨he, i.extractLsb' 5 5, ?_⟩
+    dsimp only at h
+    split at h
+    · cases h
+    · rename_i hn
+      split at h
+      · rename_i hb; cases h; exact ⟨hn, .inl ⟨hf.trans (congrArg some hb), rfl⟩⟩
+      · split at h
+        · rename_i hb; cases h; exact ⟨hn, .inr ⟨hf.trans (congrArg some hb), rfl⟩⟩
+        · cases h
+  · cases h
 
 /-- Execute an ARM64 word array through unmodified `LNSym` (`Arm.Exec.run`) or
     `Arm64ExtStepper.stepi_arm64_ext`, stopping at `arm64RetAddr`. -/
@@ -303,7 +335,7 @@ private def evalArm64Formal (words : Array (BitVec 32)) (initRegs : Array UInt64
       return .ok (outRegs, outMem)
     s := match mode with
       | .lnsym => run 1 s
-      | .arm64Ext => stepi_arm64_ext s
+      | .arm64Ext => (regBranchStep s).getD (stepi_arm64_ext s)
   return .error s!"ARM64 formal evaluator exceeded {maxSteps} steps (stuck at pc={u64Hex (r .PC s).toNat.toUInt64})"
 
 private structure Arm64Case where
@@ -720,6 +752,53 @@ private def arm64EdgeCases : Array Arm64Case := Id.run do
     initRegs := padRegs11 #[10, 10, 0x1234, u64Max, u64Max, 1, poison, poison, poison, poison]
     expect := [(6, 1), (7, 0), (8, 0x1234), (9, 0), (0, 1), (1, 1)]
   }
+
+  -- The forms that neither LNSym's decoder nor its stepper knows: `CMP Xn, Wm, UXTW`, `TBZ`/`TBNZ` on bit 0, `BLR` and `BR`
+  for (ptag, a, b) in cmpPairs ++ #[("hi_differs", 5, 0xDEADBEEF_00000005), ("hi_only", 0x1_00000005, 0xDEADBEEF_00000005)] do
+    let low := b &&& 0xFFFFFFFF
+    let mut body : Array (BitVec 32) := #[encodeMovz64 8#5 0#16 0#2, encodeMovz64 10#5 1#16 0#2, encodeMovz64 11#5 0#16 0#2]
+    let mut expMask : UInt64 := 0
+    for idx in [0:condTable.size] do
+      let (_, cc, fn) := condTable[idx]!
+      if fn a low then expMask := expMask ||| (1 <<< idx.toUInt64)
+      body := body ++ #[encodeCmpUxtw 1#5 2#5, encodeCsel64 12#5 10#5 11#5 cc, encodeOrrReg64 8#5 8#5 12#5 0#2 (BitVec.ofNat 6 idx)]
+    cs := cs.push {
+      name := s!"arm64_cmp_uxtw_{ptag}", mode := .arm64Ext, body := body, initRegs := padRegs11 #[a, b], expect := [(6, expMask)] }
+  for (ptag, v) in #[("zero", (0 : UInt64)), ("one", 1), ("bit32", 0x1_00000000), ("even", 0xFFFFFFFF_FFFFFFFE), ("odd", 0x7FFFFFFF_00000001)] do
+    cs := cs.push {
+      name := s!"arm64_tbz_tbnz_{ptag}", mode := .arm64Ext
+      body := #[
+        encodeMovz64 8#5 0#16 0#2,
+        encodeTestBit0 false 1#5 (BitVec.ofInt 14 2), encodeAddImm64 8#5 8#5 1#12,  -- TBZ skips the +1
+        encodeTestBit0 true 1#5 (BitVec.ofInt 14 2), encodeAddImm64 8#5 8#5 2#12,   -- TBNZ skips the +2
+        -- backwards: twice round, by the low bit of a counter
+        encodeMovz64 9#5 2#16 0#2,
+        encodeAddImm64 8#5 8#5 16#12, encodeSubImm64 9#5 9#5 1#12, encodeTestBit0 true 9#5 (BitVec.ofInt 14 (-2))]
+      initRegs := padRegs11 #[v], expect := [(6, 32 + if v &&& 1 == 0 then 2 else 1)] }
+  cs := cs.push {
+    name := "arm64_blr_br", mode := .arm64Ext
+    body := #[
+      encodeBl (BitVec.ofInt 26 1),            --  0: x30 = the address of 1
+      encodeAddImm64 12#5 30#5 24#12,          --  1: x12 = the address of 7
+      encodeMovz64 8#5 0#16 0#2,
+      encodeBlr 12#5,                          --  3: to 7, x30 = the address of 4
+      encodeAddImm64 8#5 8#5 4#12,             --  4: 7 returns here
+      encodeAddImm64 12#5 12#5 12#12,          --  5: x12 = the address of 10
+      encodeBr 12#5,                           --  6: to 10, x30 stays
+      encodeAddImm64 8#5 8#5 1#12,             --  7
+      encodeSubReg64 9#5 12#5 30#5,            --  8: 7 - 4 instructions
+      encodeRet 30#5,
+      encodeSubReg64 10#5 12#5 30#5,           -- 10: 10 - 4 instructions
+      encodeBl (BitVec.ofInt 26 1),            -- 11: x30 = the address of 12
+      encodeAddImm64 30#5 30#5 16#12,          -- 12: x30 = the address of 16
+      encodeBlr 30#5,                          -- 13: reads x30 before it writes it
+      encodeB (BitVec.ofInt 26 4),             -- 14: 16 returns here; to 18
+      encodeAddImm64 8#5 8#5 100#12,           -- 15: nobody comes here
+      encodeAddImm64 8#5 8#5 32#12,            -- 16
+      encodeRet 30#5,
+      encodeAddImm64 8#5 8#5 64#12]            -- 18
+    initRegs := padRegs11 #[]
+    expect := [(6, 1 + 4 + 32 + 64), (7, 12), (8, 24)] }
 
   -- (F) Endian byte-swaps (`REV16`, `REV32`, `REV64`) (4 cases)
   cs := cs.push {
@@ -1626,5 +1705,6 @@ theorem padRegs11_size (rs : Array UInt64) :
 
 #trjitt_verify_axioms wrapArm64Body_size
 #trjitt_verify_axioms padRegs11_size
+#trjitt_verify_axioms regBranchStep_sound
 
 end Trjitt.TestIsaSemantics

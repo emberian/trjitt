@@ -2145,11 +2145,11 @@ LEAN_EXPORT lean_obj_res trjitt_fill_bytes(
     uint8_t val
 ) {
     size_t sz = lean_sarray_size(dst);
-    if (!lean_is_scalar(off_obj) || !lean_is_scalar(len_obj)) {
+    if (!lean_is_scalar(off_obj)) {
         return dst;
     }
     size_t off = lean_unbox(off_obj);
-    size_t len = lean_unbox(len_obj);
+    size_t len = lean_is_scalar(len_obj) ? lean_unbox(len_obj) : SIZE_MAX; /* 2^63 and more: to the end */
     if (len == 0 || off >= sz) {
         return dst;
     }

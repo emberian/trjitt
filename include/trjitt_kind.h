@@ -36,7 +36,9 @@ typedef struct TrjittKind TrjittKind;
  * Before version 3 a call into another program may change all of the input.
  * Bytes are filled up to words. A run starts as the runtime starts the program, with the input at 0x400000000.
  * 0: `*out` has the kind. 1: there is none, and `why` says why, if it is not NULL. -1: an argument is missing. -10: the runtime did not start, or the
- * code could not be mapped. It takes milliseconds, and some seconds where the runs are long; call it on a thread of its own. */
+ * code could not be mapped. It takes milliseconds, and some seconds where the runs are long; call it on a thread of its own.
+ * Nothing limits it: for long runs whose accounts have different sizes it can take minutes and more than 10 GB, and mostly makes no kind then. Give it runs of one layout, or a process with
+ * a limit of its own. */
 int64_t trjitt_kind_build(const uint8_t *elf, uint64_t elf_len, const uint64_t *job, uint64_t n_job, TrjittKind **out, char *why, uint64_t n_why);
 
 /* Runs the kind in place of the program. `ctx` is set up as for the program's own image: registers, units, regions, callback, a zeroed stack of 262144

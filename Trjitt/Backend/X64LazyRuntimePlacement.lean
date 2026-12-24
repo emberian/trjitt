@@ -957,7 +957,7 @@ theorem runtime_exit_loaded {base : Addr} (hi : ImgOk ir owner callback table ba
     exact img_jcc_stage hi feat 9 (by rw [rtSteps_length]; decide) i1 i2
   · rw [Nat.add_sub_cancel' hle, ← s1, oocPureWideEmit_eq]
     exact img_emitted hi i2 h2 ((inferInstance : Appends (fun _ => False) _ _).fixups_eq)
-      (emitRet_bytes _)
+      (emitX64ExitPopRet_bytes _)
 
 /-- `overrunStub` at any checkpoint of the trace. -/
 theorem img_overrun {base : Addr} (hi : ImgOk ir owner callback table base) (feat : Features)

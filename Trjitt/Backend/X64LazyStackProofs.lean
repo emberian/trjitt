@@ -512,14 +512,28 @@ theorem emitOp_exit_cb (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (p
 def oocPureWideEmit (ep : UInt32) : CodeBuf → CodeBuf := fun b =>
   let b := emitMov64rm b rax rsp frameOffCallDepth
   let b := emitJccFixup (emitTest64rr b rax rax) .e ep
-  emitRet b
+  emitX64ExitPopRet b
 
 /-- Its fixup-free head: `mov rax, [rsp + frameOffCallDepth]; test rax, rax`. -/
 def oocPureWideHead (b : CodeBuf) : CodeBuf :=
   emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax rax
 
 theorem oocPureWideEmit_eq (ep : UInt32) (b : CodeBuf) :
-    oocPureWideEmit ep b = emitRet (emitJccFixup (oocPureWideHead b) .e ep) := rfl
+    oocPureWideEmit ep b = emitX64ExitPopRet (emitJccFixup (oocPureWideHead b) .e ep) := rfl
+
+/-- What takes a call's frame off: the callee's header and the padding, the five saved registers, and the return. -/
+def exitPopRetBytes : List Byte :=
+  alu64ri32 .add rsp (calleeHeaderBytes + 16) ++ (Trjitt.Emit.X64Encoder.pop64 rbp ++
+    (Trjitt.Emit.X64Encoder.pop64 r14 ++ (Trjitt.Emit.X64Encoder.pop64 r13 ++
+      (Trjitt.Emit.X64Encoder.pop64 r12 ++ (Trjitt.Emit.X64Encoder.pop64 r11 ++ ret)))))
+
+theorem emitX64ExitPopRet_bytes (b : CodeBuf) :
+    (emitX64ExitPopRet b).bytes = CodeBuf.pushBytes b.bytes (exitPopRetBytes.map byteToU8) := by
+  unfold emitX64ExitPopRet
+  dsimp only
+  rw [emitRet_bytes, emitPop64_bytes, emitPop64_bytes, emitPop64_bytes, emitPop64_bytes, emitPop64_bytes,
+    emitAlu64ri32_bytes]
+  simp only [exitPopRetBytes, CodeBuf.pushBytes_append, List.map_append]
 
 theorem oocPureWideHead_bytes (b : CodeBuf) :
     (oocPureWideHead b).bytes = CodeBuf.pushBytes b.bytes
@@ -528,7 +542,7 @@ theorem oocPureWideHead_bytes (b : CodeBuf) :
   rw [emitTest64rr_bytes, emitMov64rm_bytes]
   simp only [CodeBuf.pushBytes_append, List.map_append]
 
-/-- Placement of `oocPureWide`: head, linked `je epilogueCommon`, `ret`. -/
+/-- Placement of `oocPureWide`: head, linked `je epilogueCommon`, and what takes the frame off and returns. -/
 structure OocPureWideLoaded (buf : ByteArray) (base : Addr) (feat : Features)
     (b : CodeBuf) (ep : UInt32) (off jccLen epOff : Nat) : Prop where
   head : EmittedAt b (oocPureWideHead b) buf off
@@ -590,30 +604,45 @@ theorem oocPureWide_top (prof : Profile) (s : State) (code sp : HostSpan)
     simpa only [he, ↓reduceIte] using h3
   exact (h2.trans h3').gpr_eq (by rw [h2.gpr, hdepth])
 
-/-- **Nested `exit`.** With a nonzero call depth, `oocPureWide` returns to the address on top
-    of the stack (the caller's `callThunk` continuation). -/
+/-- One `pop` of a run of them: `s` is the state in front of the run, `G` its registers but for `rsp`. -/
+private theorem pop_next (prof : Profile) {s t : State} {code sp : HostSpan} {buf : ByteArray} {spOff o k n : Nat}
+    {G : Gprs} {r : X64Reg} {rest : List Byte} (hctx : StackCtx prof.feat s code sp buf spOff) (hr : rsp ≠ r)
+    (hk : k + 8 ≤ sp.len) (h : RegStep s t (Addr.add code.base o) (G.set rsp (Addr.add sp.base k)))
+    (hn : (Trjitt.Emit.X64Encoder.pop64 r).length = n)
+    (hB : BytesAt prof.feat s (Addr.add code.base o) (Trjitt.Emit.X64Encoder.pop64 r ++ rest)) :
+    ExecSteps prof 1 t (fun t' => RegStep s t' (Addr.add code.base (o + n))
+      ((G.set r (ZellicX86.ofBytesLE 64 (readBytes s.proc.mm.mem (Addr.add sp.base k) 8))).set rsp
+        (Addr.add sp.base (k + 8)))) := by
+  refine (rstep_pop64 prof t r sp k h.tf (by rw [h.ac]; exact hctx.ac) (h.spanPerm hctx.permR) hk
+    (by rw [h.gpr, gprs_get_set_self]) (by rw [h.rip]; exact h.bytesAt hB.append_left)).mono fun t' h' => ?_
+  exact ((h.trans h').rip_eq (by rw [h.rip, addr_add_add, hn])).gpr_eq
+    (by rw [h.gpr, h.proc, gprs_set_set_self, gprs_set_set_comm _ hr])
+
+/-- **Nested `exit`.** With a nonzero call depth, `oocPureWide` takes the 112 bytes of the call's frame off the stack:
+    the saved registers are back, and control is at the return address the call left. -/
 theorem oocPureWide_nested (prof : Profile) (s : State) (code sp : HostSpan)
     (buf : ByteArray) (b : CodeBuf) (ep : UInt32) (off jccLen epOff spOff : Nat)
-    (hctx : StackCtx prof.feat s code sp buf spOff) (hin : spOff + 48 ≤ sp.len)
+    (hctx : StackCtx prof.feat s code sp buf spOff) (hin : spOff + 112 ≤ sp.len)
     (hL : OocPureWideLoaded buf code.base prof.feat b ep off jccLen epOff)
     (hrip : s.cpu.rip = Addr.add code.base off)
     (hdepth : ZellicX86.ofBytesLE 64
       (readBytes s.proc.mm.mem (Addr.add sp.base (spOff + 40)) 8) ≠ 0#64)
     (hret : Addr.canonical prof.feat.la57
-      (ZellicX86.ofBytesLE 64 (readBytes s.proc.mm.mem (Addr.add sp.base spOff) 8)) = true) :
-    ExecSteps prof 4 s (fun s' =>
-      RegStep s s' (ZellicX86.ofBytesLE 64 (readBytes s.proc.mm.mem (Addr.add sp.base spOff) 8))
-        ((s.cpu.gpr.set rax
-          (ZellicX86.ofBytesLE 64 (readBytes s.proc.mm.mem (Addr.add sp.base (spOff + 40)) 8))).set
-            rsp (Addr.add sp.base (spOff + 8)))) := by
+      (ZellicX86.ofBytesLE 64 (readBytes s.proc.mm.mem (Addr.add sp.base (spOff + 104)) 8)) = true) :
+    let word := fun k => ZellicX86.ofBytesLE 64 (readBytes s.proc.mm.mem (Addr.add sp.base (spOff + k)) 8)
+    ExecSteps prof 10 s (fun s' =>
+      RegStep s s' (word 104)
+        (((((((s.cpu.gpr.set rax (word 40)).set rbp (word 64)).set r14 (word 72)).set r13 (word 80)).set r12
+          (word 88)).set r11 (word 96)).set rsp (Addr.add sp.base (spOff + 112)))) := by
+  intro word
   obtain ⟨hBr, -⟩ := hL.ret.to_bytesAt hctx.loaded
-    (emitRet_bytes (emitJccFixup (oocPureWideHead b) .e ep))
-  refine ExecSteps.trans (n1 := 2) (n2 := 2)
-    (oocPureWide_head prof s code sp buf b ep off jccLen epOff spOff hctx hin hL hrip)
+    (emitX64ExitPopRet_bytes (emitJccFixup (oocPureWideHead b) .e ep))
+  refine ExecSteps.trans (n1 := 2) (n2 := 8)
+    (oocPureWide_head prof s code sp buf b ep off jccLen epOff spOff hctx (by omega) hL hrip)
     fun s2 ⟨h2, hcond⟩ => ?_
   have he : ({ s2.cpu.rflags with rf := false } : Rflags).cond X64Cond.e.code = false := by
     rw [hcond]; exact beq_eq_false_iff_ne.mpr hdepth
-  refine ExecSteps.trans (n1 := 1) (n2 := 1)
+  refine ExecSteps.trans (n1 := 1) (n2 := 7)
     (rstep_jccResolved prof s2 buf code.base _ jccLen epOff .e (h2.loaded hctx.loaded) h2.tf
       h2.rip hL.jcc) fun s3 h3 => ?_
   have h3' : RegStep s2 s3
@@ -621,12 +650,42 @@ theorem oocPureWide_nested (prof : Profile) (s : State) (code sp : HostSpan)
       s2.cpu.gpr := by
     simpa only [he, Bool.false_eq_true, ↓reduceIte] using h3
   have h13 := h2.trans h3'
+  generalize off + ((oocPureWideHead b).bytes.size - b.bytes.size) + jccLen = o at h13 hBr
   have hrsp3 : s3.cpu.gpr.get rsp = Addr.add sp.base spOff := by
     rw [h13.gpr, h2.gpr, gprs_get_set_ne _ (by decide)]; exact hctx.rspAt
-  have hctx3 := hctx.regStep h13 (by rw [← h13.gpr]; exact hrsp3) hctx.spHi
-  refine (rstep_ret prof s3 sp spOff h13.tf hctx3.ac hctx3.shstk hctx3.permR (by omega) hrsp3
-    (by rw [h13.proc]; exact hret) (by rw [h13.rip]; exact h13.bytesAt hBr)).mono fun s4 h4 => ?_
-  exact ((h13.trans h4).rip_eq (by rw [h13.proc])).gpr_eq (by rw [h13.gpr, h2.gpr])
+  have hlen : (alu64ri32 .add rsp (calleeHeaderBytes + 16)).length = 4 := by decide
+  have hd : (calleeHeaderBytes + 16 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 64 := by decide
+  unfold exitPopRetBytes at hBr
+  refine ExecSteps.trans (n1 := 1) (n2 := 6)
+    (rstep_alu64ri32 prof s3 .add (by decide) rsp _ h13.tf (by rw [h13.rip]; exact h13.bytesAt hBr.append_left))
+    fun s4 h4 => ?_
+  have h14 : RegStep s s4 (Addr.add code.base (o + 4))
+      ((s.cpu.gpr.set rax (word 40)).set rsp (Addr.add sp.base (spOff + 64))) :=
+    ((h13.trans h4).rip_eq (by rw [h13.rip, addr_add_add, hlen])).gpr_eq (by
+      rw [hrsp3, hd, h13.gpr, h2.gpr]
+      show (Gprs.set _ rsp (Addr.add sp.base spOff + BitVec.ofNat 64 64)) = _
+      rw [addr_add_bv])
+  have hB1 := hBr.next hlen
+  refine ExecSteps.trans (n1 := 1) (n2 := 5)
+    (pop_next prof hctx (by decide) (by omega) h14 (n := 1) (by decide) hB1) fun s5 h5 => ?_
+  have hB2 := hB1.next (n := 1) (by decide)
+  refine ExecSteps.trans (n1 := 1) (n2 := 4)
+    (pop_next prof hctx (by decide) (by omega) h5 (n := 2) (by decide) hB2) fun s6 h6 => ?_
+  have hB3 := hB2.next (n := 2) (by decide)
+  refine ExecSteps.trans (n1 := 1) (n2 := 3)
+    (pop_next prof hctx (by decide) (by omega) h6 (n := 2) (by decide) hB3) fun s7 h7 => ?_
+  have hB4 := hB3.next (n := 2) (by decide)
+  refine ExecSteps.trans (n1 := 1) (n2 := 2)
+    (pop_next prof hctx (by decide) (by omega) h7 (n := 2) (by decide) hB4) fun s8 h8 => ?_
+  have hB5 := hB4.next (n := 2) (by decide)
+  refine ExecSteps.trans (n1 := 1) (n2 := 1)
+    (pop_next prof hctx (by decide) (by omega) h8 (n := 2) (by decide) hB5) fun s9 h9 => ?_
+  have hB6 := hB5.next (n := 2) (by decide)
+  refine (rstep_ret prof s9 sp (spOff + 104) h9.tf (by rw [h9.ac]; exact hctx.ac)
+    (by rw [h9.thread]; exact hctx.shstk) (h9.spanPerm hctx.permR) (by omega)
+    (by rw [h9.gpr, gprs_get_set_self]) (by rw [h9.proc]; exact hret)
+    (by rw [h9.rip]; exact h9.bytesAt hB6)).mono fun s10 h10 => ?_
+  exact ((h9.trans h10).rip_eq (by rw [h9.proc])).gpr_eq (by rw [h9.gpr, gprs_set_set_self])
 
 /-- **`exit` at call depth 0, from the block.** `mov ecx, pc; jmp oocPureWide` then the helper:
     control reaches `epilogueCommon` with the halting pc in `ecx` and `rax = 0`. -/

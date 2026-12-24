@@ -1397,6 +1397,15 @@ def emitArm64InitRegionTables (b : CodeBuf) (ver : Version) (cfg : AgaveConfig)
   let b := emitArm64InitRegionSlot b wrTblOff 3 27#7 false tblBase      -- heap  wptr/wlen (+0xD8/+0xE0)
   emitArm64InitRegionSlot b wrTblOff 4 29#7 false tblBase               -- input wptr/wlen (+0xE8/+0xF0)
 
+/-- The words of `emitArm64InitRegionTables`: 5 for an entry, 2 more for a tag above 0, 4 more for the check of the read-only address, 1 for an empty entry. -/
+def measureArm64InitRegionTablesWords (ver : Version) (cfg : AgaveConfig) : Nat :=
+  (if ver.lowerRodataVaddr then 6 else 12) + (if cfg.enableStackFrameGaps then 1 else 7) + 14 + 2 + (if cfg.enableStackFrameGaps then 1 else 7) + 14
+
+theorem emitArm64InitRegionTables_size (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (x y : Nat) (r : BitVec 5) :
+    (emitArm64InitRegionTables b ver cfg x y r).bytes.size = b.bytes.size + 4 * measureArm64InitRegionTablesWords ver cfg := by
+  unfold emitArm64InitRegionTables measureArm64InitRegionTablesWords emitArm64InitRegionSlot
+  cases ver.lowerRodataVaddr <;> cases cfg.enableStackFrameGaps <;> simp
+
 /-- Exact closed-form word count for subtracting `span` from `xTmp3` and setting NZCV flags. -/
 @[inline] def measureArm64SubSpanWords (span : UInt32) : Nat :=
   let n := span.toNat

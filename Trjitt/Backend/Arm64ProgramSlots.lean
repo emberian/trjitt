@@ -167,7 +167,7 @@ structure TableOk (ir : PackedIrProg) (plan : MachPlan) : Prop where
     follows from `TargetIrWf.heads`. -/
 structure Covered (ir : PackedIrProg) (plan : MachPlan) : Prop where
   wf     : TargetIrWf ir
-  canon  : CanonicalPlanWf packedSemantics ir plan
+  canon  : LaidPlanWf packedSemantics ir plan
   /-- The program is not entered in the second slot of an `lddw`, where it would trap at once. -/
   start  : (ir.getSlot ir.entryPc == .empty) = false
   fits   : Fits ir plan
@@ -185,7 +185,7 @@ variable {ir : PackedIrProg} {plan : MachPlan}
 
 theorem Covered.planWf (C : Covered ir plan) : MachPlanWf ir plan := C.canon.toMachPlanWf
 
-theorem Covered.plan_eq (C : Covered ir plan) : ∃ cfgS, CallFlagsWf ir cfgS ∧ plan = buildMachPlan ir cfgS := C.canon.canonical_eq
+theorem Covered.plan_eq (C : Covered ir plan) : ∃ cfgS, CallFlagsWf ir { cfgS with rpoOrder := #[] } ∧ plan = buildMachPlan ir cfgS := C.canon.laid_eq
 
 theorem Covered.heads (C : Covered ir plan) : HeadsWf ir := C.wf.heads C.start
 

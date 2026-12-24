@@ -328,7 +328,10 @@ def blockHead (bi : Nat) (t : HotSt) : SlotSt where
 def blockSlots (isl : UInt32) (bi : Nat) (t : HotSt) : SlotSt :=
   loop (sliceNext ir plan isl bi) 0 (plan.blocks[bi]!.slices.size - 0) (blockHead plan bi t)
 
-/-- The jump at the end of an island. -/
+/-- Whether the word behind block `bi` is not the start of the block it falls into: the island ends there, or the plan goes on elsewhere. -/
+def leaves (stop bi : Nat) : Bool := bi + 1 == stop || plan.blocks[bi+1]!.startPc != plan.blocks[bi]!.endPc
+
+/-- The jump behind a block whose successor is not the next one. -/
 def islandJump (last : Bool) (bi : Nat) (b : CodeBuf) : CodeBuf :=
   if last then
     if plan.blocks[bi]!.endPc.toNat ≥ ir.numSlots then emitBToTarget b (fid plan 6)
@@ -336,7 +339,7 @@ def islandJump (last : Bool) (bi : Nat) (b : CodeBuf) : CodeBuf :=
   else b
 
 def blockNext (isl : UInt32) (stop : Nat) (bi : Nat) (t : HotSt) : HotSt where
-  buf := islandJump ir plan (bi + 1 == stop) bi (blockSlots ir plan isl bi t).buf
+  buf := islandJump ir plan (leaves plan stop bi) bi (blockSlots ir plan isl bi t).buf
   offs := (blockSlots ir plan isl bi t).offs
   ooc := if plan.blocks[bi]!.blockMaxCu > 0 then t.ooc.push ((t.offs.set! bi t.buf.bytes.size.toUInt32).size.toUInt32, descOf plan bi) else t.ooc
   faults := (blockSlots ir plan isl bi t).faults
@@ -703,8 +706,8 @@ theorem body_phases (ir : PackedIrProg) (plan : MachPlan) :
     intro bi t h1 h2
     dsimp only [hotView]
     rw [forIn_loop sliceView (sliceNext ir plan isl.islandId bi) (blockHead plan bi t) ?_ ?_]
-    · unfold blockNext islandJump
-      by_cases h1 : plan.blocks[bi]!.blockMaxCu > 0 <;> by_cases h2 : (bi + 1 == isl.endBlk) = true <;>
+    · unfold blockNext islandJump leaves
+      by_cases h1 : plan.blocks[bi]!.blockMaxCu > 0 <;> by_cases h2 : (bi + 1 == isl.endBlk || plan.blocks[bi+1]!.startPc != plan.blocks[bi]!.endPc) = true <;>
         by_cases h3 : plan.blocks[bi]!.endPc.toNat ≥ ir.numSlots <;> simp only [h1, h2, h3, ite_true, ite_false, nSlots] <;> rfl
     · rfl
     intro k u _ hk

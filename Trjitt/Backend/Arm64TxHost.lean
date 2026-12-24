@@ -510,7 +510,11 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
           refine ⟨?_, fun vm3 h3' => ?_⟩
           · unfold SyscallResult
             rw [hv]
-            exact ⟨h2, holds_of_agree h3 r1 r2, L1, mapped_same h6 r3, fun _ i hi => h7 i (by rw [r3.ext]; exact hi), by rw [h5, hp]⟩
+            refine ⟨h2, holds_of_agree h3 r1 r2, L1, mapped_same h6 r3, fun _ i hi => h7 i (by rw [r3.ext]; exact hi), by rw [h5, hp], fun _ => ⟨by rw [h5, hp], fun rid => ?_⟩⟩
+            have w := hsys.writes hash vm he.regs
+            rw [hv] at w
+            have w := w.flat rid
+            exact ⟨w.vaddr, w.size, w.writable⟩
           · rw [hv] at h3'
             cases h3'
             unfold HostSide.of

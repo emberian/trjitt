@@ -262,16 +262,12 @@ uint64_t trjitt_host_embed_ctx_size(void);
 /* Optional one-call hint for a successful, ordinary syscall. Call only if
  * all guest mappings (including backing addresses, lengths and permissions)
  * are unchanged. Guest data may change. Never use for fault/COW callbacks.
- * x64 clears fault_kind before dispatch and consumes this reserved value
- * before resuming. All other values request the usual conservative refresh.
+ * Compiled code clears fault_kind before dispatch and consumes this reserved
+ * value before resuming. All other values request the usual conservative refresh.
  * Neither the callback result nor the context layout changes. */
 #define TRJITT_HOST_REGIONS_UNCHANGED 0x80000000U
 static inline void trjitt_host_regions_unchanged(TrjittNativeCtx *ctx) {
-#if defined(__x86_64__) || defined(_M_X64)
     ctx->fault_kind = TRJITT_HOST_REGIONS_UNCHANGED;
-#else
-    (void)ctx;
-#endif
 }
 
 /* Opaque compiled program. */

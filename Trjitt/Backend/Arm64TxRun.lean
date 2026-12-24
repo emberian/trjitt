@@ -484,7 +484,7 @@ theorem lifted_tx_run_mem {ver : Version} {text : ByteArray} {entry : Nat} {prog
   have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   have canon : CanonicalPlanWf packedSemantics (liftVerifiedProgramWithRaw prog text) plan := by
     rw [hp]; exact buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt
-  have hC := covered_of_check wf canon (fun h => X64ProgramWitness.lifted_frameSafe verified wf ((verifyProgramWithConfig_raw_operandOk verified).1 ▸ h.fixed wf)) checked
+  have hC := covered_of_check wf canon.laid (fun h => X64ProgramWitness.lifted_frameSafe verified wf ((verifyProgramWithConfig_raw_operandOk verified).1 ▸ h.fixed wf)) checked
   exact checked_tx_run_mem hC served (image_fits hC checked) _ (solanaBuiltin_targetWf c) ra cow fuel S hF
     ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry (.forVersion ver) prog verified (by omega) _ fuel vm).trans hrun)
 
@@ -539,7 +539,7 @@ theorem pass_tx_run_mem (opt : VerifiedPackedPass packedSemantics.runFuel) (wf :
     TxRunsMem (opt.run (liftVerifiedProgramWithRaw prog text)) plan hsys cow ra vm code vmF := by
   have canon : CanonicalPlanWf packedSemantics (opt.run (liftVerifiedProgramWithRaw prog text)) plan := by
     rw [hp]; exact buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt
-  have hC := covered_of_check wf canon (fun h => safe ((hver.trans (verifyProgramWithConfig_raw_operandOk verified).1) ▸ h.fixed wf)) checked
+  have hC := covered_of_check wf canon.laid (fun h => safe ((hver.trans (verifyProgramWithConfig_raw_operandOk verified).1) ▸ h.fixed wf)) checked
   obtain ⟨he, hm⟩ := S
   have S' : TxBegins (opt.run (liftVerifiedProgramWithRaw prog text)) vm := ⟨⟨he.regsWf, he.pc.trans (opt.entryPc_eq _).symm, he.frames⟩, by rw [hver]; exact hm⟩
   have hF' : StackIn (opt.run (liftVerifiedProgramWithRaw prog text)) vm := ⟨hF.writable, by rw [hver, hcfg]; exact hF.covers⟩

@@ -338,15 +338,22 @@ structure SyscallEntry (ver : Version) (env : HostEnv) (L : HostLayout) (vm : Vm
   fixed  : L.Fixed vm.mem
 
 /-- State after the callback for guest syscall `hash`: the context holds `sys hash vm`. ARM64
-    code rebuilds its region tables after every syscall, so the other regions may move. The guest
-    stack stays where it is: every active call frame saves a host pointer into it. -/
+    code rebuilds its region tables after a syscall, so the other regions may move, unless the host left
+    the hint `TRJITT_HOST_REGIONS_UNCHANGED` (`0x80000000`) in `fault_kind`: it promises that the flat
+    regions are where they were. The guest stack always stays: every active call frame saves a host
+    pointer into it. -/
 def SyscallResult (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout)
     (vm : VmState) (hash : UInt32) (t : ArmState) : Prop :=
   match sys hash vm with
   | .cont vm' =>
     env.exitCode t = 0 ∧ CtxHolds env vm' t ∧
     ∃ L' : HostLayout, GuestMapped ver env L' vm'.mem t ∧ (L.Fixed vm.mem → L'.Fixed vm'.mem) ∧
-      L'.flatPtr .stack = L.flatPtr .stack
+      L'.flatPtr .stack = L.flatPtr .stack ∧
+      (env.faultKind t = 0x80000000#32 →
+        L'.flatPtr = L.flatPtr ∧
+        ∀ rid, (getRegion vm'.mem rid).vaddr = (getRegion vm.mem rid).vaddr ∧
+               (getRegion vm'.mem rid).data.size = (getRegion vm.mem rid).data.size ∧
+               (getRegion vm'.mem rid).writable = (getRegion vm.mem rid).writable)
   | .halt code vm' =>
     env.exitCode t ≠ 0 ∧ (code ≠ .syscallAbort → env.exitCode t = code.toUInt32.toBitVec) ∧
     CtxHolds env vm' t ∧ ∃ L' : HostLayout, GuestMapped ver env L' vm'.mem t

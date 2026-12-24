@@ -17,7 +17,7 @@ open Trjitt.Backend.TargetCfgSim Trjitt.Tactics.FrameSpec
 open Trjitt.Backend.FrameGuest (frameFits)
 open Trjitt.Backend.X64CoverCheck (walkAll rangeAll wholeAll coldAll)
 open Trjitt.Backend.X64ColdBroke (coldTakes)
-open Trjitt.Backend.X64PlannerCover (planOf)
+open Trjitt.Backend.X64PlannerCover (planIn)
 
 namespace Trjitt.Backend.Arm64ProgramSim
 
@@ -216,17 +216,20 @@ def writeRejected (ir : PackedIrProg) (plan : MachPlan) : PackedIrProg :=
   let bad := rejectedBlocks ir plan
   lowerIr ir true fun pc => bad.any fun i => decide (plan.blocks[i]!.startPc.toNat ≤ pc) && decide (pc < plan.blocks[i]!.endPc.toNat)
 
-/-- `ir` with memory operations written out until it is covered, in at most `n` rounds. -/
-def written : Nat → PackedIrProg → Option PackedIrProg
+/-- `ir` with memory operations written out until it is covered, in at most `n` rounds. The plans have the blocks that start at the slots `order` first. -/
+def written (order : Array UInt32) : Nat → PackedIrProg → Option PackedIrProg
   | 0, _ => none
-  | n + 1, ir => if fastB ir (planOf ir) then some ir else written n (writeRejected ir (planOf ir))
+  | n + 1, ir => if fastB ir (planIn order ir) then some ir else written order n (writeRejected ir (planIn order ir))
 
 /-- **The compiler.** A program that passes the check keeps the bytes of `compileArm64`. In any other the rejected blocks are written out, and if that does
-    not help the text it came from is compiled without the optimizer. -/
-def compileArm64Target (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
+    not help the text it came from is compiled without the optimizer. `plan` is laid out already; `order` is for the plans of those other programs. -/
+def compileLaid (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
   if fastB ir plan then compileArm64 ir plan else
-    match (written 4 (writeRejected ir plan)).or (recover ir) with
-    | some b => compileArm64 b (planOf b)
+    match (written order 4 (writeRejected ir plan)).or (recover ir) with
+    | some b => compileArm64 b (planIn order b)
     | none => compileArm64 ir plan
+
+/-- **The compiler**, with a hint of which blocks to place first. -/
+def compileArm64Target (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact := compileLaid order ir (X64Safe.laid order ir plan)
 
 end Trjitt.Backend.Arm64TargetCompile

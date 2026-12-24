@@ -2,16 +2,17 @@
 
 A run of a large program uses a few hundred of its blocks, spread over all of its code. Compiled in
 the program's own order, those blocks share cache lines and pages with code that does not run. So the
-x86-64 compiler takes a hint: the instruction numbers of the blocks to place first
+compilers take a hint: the instruction numbers of the blocks to place first
 (`TrjittHostConfig.order` in `include/trjitt_host.h`).
 
 ## What is proved
 
 The hint is data nobody has to trust. `BlockOrder.arrange_spec`: whatever the hint holds, every block
 of the program is in the plan exactly once. The emitter joins blocks in any order, so nothing about
-machine code had to be proved again. `ExportsProved.image_x64` holds for every hint: a run of the image
-ends with what the interpreter computes. Numbers that start no block, come twice or lie outside the
-program do no harm. ARM64 code stays in program order, and so do `LAZY` fragments.
+machine code had to be proved again on x86-64. On ARM64 a block falls into the next one only if that is
+where it goes on, and jumps otherwise. `ExportsProved.image_x64` and `image_arm64` hold for every hint: a
+run of the image ends with what the interpreter computes. Numbers that start no block, come twice or lie
+outside the program do no harm. `LAZY` fragments stay in program order.
 
 Two more changes keep code that runs together close together, and need no hint. The bodies that blocks
 share (memory checks, calls) are laid out in the order in which the code first asks for them. A call
@@ -50,6 +51,10 @@ out. The number of instructions is the same: what is saved is fetching them.
 
 In Agave with an order taken from another engine's profile, paired medians of 3 rounds: -83 ms for the
 order and the shared bodies, -245 ms together with the blocks that end at calls.
+
+On ARM64 it is not worth much on the machine at hand: an M2 has 192 KB of first-level instruction cache,
+a Zen 5 core 32 KB. `tests/mainnet_run_bench.c` runs recorded mainnet calls in shuffled order and prints
+time, instructions and cycles for Quick, Full and Full with a learned order.
 
 `tests/block_profile.c` checks the orders of small profiles worked out by hand and damaged profiles.
 `tests/block_order.c` runs one program under useless and hostile hints, for every budget up to its end.

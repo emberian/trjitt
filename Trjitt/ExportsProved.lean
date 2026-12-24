@@ -85,7 +85,7 @@ theorem Text.runs {sys : SyscallHandler} (hsys : TargetSyscallWf sys) {fuel : Na
 end
 
 theorem compileFor_x64 (order : Array UInt32) : compileFor 2 order = X64Safe.compileIn order := rfl
-theorem compileFor_arm64 (order : Array UInt32) : compileFor 1 order = Arm64TargetCompile.compileArm64Target := rfl
+theorem compileFor_arm64 (order : Array UInt32) : compileFor 1 order = Arm64TargetCompile.compileArm64Target order := rfl
 
 /-- The plan of a program, as both backends are given it. -/
 abbrev planFor (ir : PackedIrProg) : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
@@ -126,7 +126,7 @@ theorem image_arm64 (T : Text) (o : OptPreset) {order : Array UInt32} {s : Arm64
       Reads (Arm64AdequacyBundle.readExitCode s m') (Arm64AdequacyBundle.readRemCu s m') (Arm64AdequacyBundle.readHaltPc s m')
         (Arm64AdequacyBundle.readRetR0 s m') code vmF) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
   rw [compileFor_arm64] at hcode
-  have A := Arm64TargetCompile.pipeline_adequate T.hcfg T.ok T.small (some o) (T.canon o) hcode
+  have A := Arm64TargetCompile.pipeline_adequate T.hcfg T.ok T.small (some o) order (T.canon o).laid hcode
   obtain ⟨v, hv, obs⟩ := T.runs o hsys hvm hrun
   obtain ⟨h1, h2, -⟩ := T.header o
   revert hm; revert host

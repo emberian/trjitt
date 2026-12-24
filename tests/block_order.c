@@ -62,10 +62,8 @@ int main(void) {
         /* an empty hint is no hint */
         for (int h = 1; h <= H; h++) if (!hint[h - 1].starts || !hint[h - 1].count)
             CHECK(trjitt_host_code_len(p[h]) == trjitt_host_code_len(p[0]) && !memcmp(trjitt_host_code_ptr(p[h]), trjitt_host_code_ptr(p[0]), trjitt_host_code_len(p[0])));
-#if defined(__x86_64__)
         /* and one that turns the program around is taken */
         CHECK(trjitt_host_code_len(p[3]) != trjitt_host_code_len(p[0]) || memcmp(trjitt_host_code_ptr(p[3]), trjitt_host_code_ptr(p[0]), trjitt_host_code_len(p[0])));
-#endif
         int ended = 0, stopped = 0;
         for (uint64_t arg = 0; arg < 6; arg++) for (uint64_t units = 0; units < 100; units++) {
             End a = run(p[0], arg, units);

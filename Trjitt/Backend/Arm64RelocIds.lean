@@ -317,22 +317,50 @@ theorem islands_ids (hB : plan.blocks.size < 2 ^ 32) : ∀ {l : List Arm64Island
     show (l.foldl _ (islandNext ir plan t y)).offs.size ≤ _
     omega
 
-/-- The blocks do not overlap. -/
-theorem lens_le (hnat : cfg.rpoOrder = #[]) (hn : ir.numSlots < 2 ^ 32) (hir : PackedIrWf ir) : ∀ n, n < plan.blocks.size → lens plan 0 (n + 1) ≤ plan.blocks[n]!.endPc.toNat := by
-  intro n
-  induction n with
-  | zero =>
-    intro _
-    show len plan 0 + 0 ≤ _
-    unfold len; omega
-  | succ n ih =>
-    intro h
-    have h1 := ih (by omega)
-    have h2 := buildMachPlan_blocks_ordered ir cfg hnat hn (show n < n + 1 by omega) (by rw [← hp]; exact h)
-    rw [← hp] at h2
-    have h3 := len_pos hp h
-    rw [lens_add 0 (n + 1) 1, show lens plan (0 + (n + 1)) 1 = len plan (n + 1) by simp [lens]]
-    unfold len at h3 ⊢; omega
+/-- The slots of the blocks `0 .. n`, block after block. -/
+def slotsOf (plan : MachPlan) : Nat → List Nat
+  | 0 => []
+  | n + 1 => slotsOf plan n ++ List.range' plan.blocks[n]!.startPc.toNat (len plan n)
+
+omit hp in
+theorem slotsOf_length : ∀ n, (slotsOf plan n).length = lens plan 0 n
+  | 0 => rfl
+  | n + 1 => by
+    rw [slotsOf, List.length_append, slotsOf_length n, List.length_range', lens_add 0 n 1, Nat.zero_add]
+    simp [lens]
+
+omit hp in
+theorem mem_slotsOf {x : Nat} : ∀ {n : Nat}, x ∈ slotsOf plan n → ∃ k, k < n ∧ plan.blocks[k]!.startPc.toNat ≤ x ∧ x < plan.blocks[k]!.endPc.toNat
+  | 0, h => by cases h
+  | n + 1, h => by
+    rcases List.mem_append.mp h with h | h
+    · obtain ⟨k, hk, h⟩ := mem_slotsOf h; exact ⟨k, by omega, h⟩
+    · have := List.mem_range'_1.mp h
+      unfold len at this
+      exact ⟨n, by omega, by omega, by omega⟩
+
+/-- **The blocks do not overlap**, in whatever order they are laid out: together they have no more slots than the program. -/
+theorem lens_le (hn : ir.numSlots < 2 ^ 32) (hir : PackedIrWf ir) : lens plan 0 plan.blocks.size ≤ ir.numSlots := by
+  have cov : ∀ k, k < plan.blocks.size → plan.blocks[k]!.endPc.toNat ≤ ir.numSlots := fun k hk =>
+    ((buildMachPlan_wf ir cfg hir hn).blocks_cov _ (block_mem hp hk)).2.1
+  have dis : ∀ {i j : Nat}, i ≠ j → i < plan.blocks.size → j < plan.blocks.size →
+      plan.blocks[i]!.endPc.toNat ≤ plan.blocks[j]!.startPc.toNat ∨ plan.blocks[j]!.endPc.toNat ≤ plan.blocks[i]!.startPc.toNat := by
+    subst hp; exact fun h hi hj => buildMachPlan_blocks_disjoint ir cfg hn h hi hj
+  have nodup : ∀ n, n ≤ plan.blocks.size → (slotsOf plan n).Nodup := by
+    intro n
+    induction n with
+    | zero => exact fun _ => List.nodup_nil
+    | succ n ih =>
+      intro h
+      refine List.nodup_append.mpr ⟨ih (by omega), List.nodup_range', fun a ha b hb e => ?_⟩
+      obtain ⟨k, hk, h1, h2⟩ := mem_slotsOf ha
+      have h3 := List.mem_range'_1.mp hb
+      unfold len at h3
+      rcases dis (show k ≠ n by omega) (by omega) (by omega) with d | d <;> omega
+  rw [← slotsOf_length]
+  exact BlockOrder.length_le_of_lt _ _ (nodup _ (Nat.le_refl _)) fun x hx => by
+    obtain ⟨k, hk, -, h⟩ := mem_slotsOf hx
+    exact Nat.lt_of_lt_of_le h (cov k hk)
 
 /-! ## The tail -/
 
@@ -438,19 +466,14 @@ theorem finish_ids (t : ColdSt) : (finish ir plan t).2.size ≤ t.offs.size + 20
   exact Nat.le_refl _
 
 /-- **The size of the code decides `Fits`.** -/
-theorem fits_of_code {cfg : CfgSummary} (hnat : cfg.rpoOrder = #[]) (hwf : TargetIrWf ir) (hp : plan = buildMachPlan ir cfg) (h : (fin ir plan).1.bytes.size < 2 ^ 32) : Fits ir plan := by
+theorem fits_of_code {cfg : CfgSummary} (hwf : TargetIrWf ir) (hp : plan = buildMachPlan ir cfg) (h : (fin ir plan).1.bytes.size < 2 ^ 32) : Fits ir plan := by
   refine ⟨h, ?_⟩
   have hn := hwf.slots_lt
   have hn' : ir.numSlots < 2 ^ 32 := hwf.numSlots_lt
   have hb : plan.blocks.size ≤ ir.numSlots ∧ lens plan 0 plan.blocks.size ≤ ir.numSlots := by
-    by_cases h0 : plan.blocks.size = 0
-    · rw [h0]; exact ⟨Nat.zero_le _, Nat.zero_le _⟩
-    · have w := (buildMachPlan_wf ir cfg hwf.toPackedIrWf hn').blocks_cov _ (block_mem hp (show plan.blocks.size - 1 < plan.blocks.size by omega))
-      have a := lens_le hp hnat hn' hwf.toPackedIrWf (plan.blocks.size - 1) (by omega)
-      have b := X64DriverTotal.planned_index_le ir cfg hwf.toPackedIrWf hn'
-      rw [← hp] at b
-      rw [show plan.blocks.size - 1 + 1 = plan.blocks.size by omega] at a
-      omega
+    have b := X64DriverTotal.planned_index_le ir cfg hwf.toPackedIrWf hn'
+    rw [← hp] at b
+    exact ⟨b, lens_le hp hn' hwf.toPackedIrWf⟩
   have c := islands_ids hp (by omega) (parts_chain ir plan (baseEnv ir plan)) (Nat.le_refl _) (start ir plan)
   rw [Array.foldl_toList, show (start ir plan).offs.size = plan.blocks.size + 29 + plan.blocks.size from Array.size_replicate, Nat.sub_zero] at c
   have c : (cold ir plan).offs.size ≤ _ := c
@@ -459,9 +482,9 @@ theorem fits_of_code {cfg : CfgSummary} (hnat : cfg.rpoOrder = #[]) (hwf : Targe
   omega
 
 /-- **No branch of a planned program is truncated**, when its code is smaller than 1 MiB. -/
-theorem relocOk_of_planned {cfg : CfgSummary} (hnat : cfg.rpoOrder = #[]) (hwf : TargetIrWf ir) (hp : plan = buildMachPlan ir cfg) (h : (fin ir plan).1.bytes.size < 2 ^ 20) :
+theorem relocOk_of_planned {cfg : CfgSummary} (hwf : TargetIrWf ir) (hp : plan = buildMachPlan ir cfg) (h : (fin ir plan).1.bytes.size < 2 ^ 20) :
     relocOk (fin ir plan).1 (fin ir plan).2 = true :=
-  relocOk_of_code_small (fits_of_code hnat hwf hp (Nat.lt_trans h (by decide))) h
+  relocOk_of_code_small (fits_of_code hwf hp (Nat.lt_trans h (by decide))) h
 
 end Phases
 

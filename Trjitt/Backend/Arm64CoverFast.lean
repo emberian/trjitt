@@ -14,7 +14,7 @@ open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Backend.Arm64Emit Trjitt.Backen
 open Trjitt.Backend.X64CoverCheck (walkAll wholeAll)
 open Trjitt.Backend.X64ColdBroke (coldTakes)
 open Trjitt.Backend.X64ColdMacro
-open Trjitt.Backend.X64PlannerCover (planOf)
+open Trjitt.Backend.X64PlannerCover (planIn)
 
 namespace Trjitt.Backend.Arm64TargetCompile
 
@@ -157,41 +157,41 @@ theorem tryCode_eq (ir : PackedIrProg) (plan : MachPlan) :
   dsimp only
   cases planOk ir plan (rejectedBlocks ir plan) <;> cases outputOk ir plan (compileArm64Body ir plan) <;> rfl
 
-def writtenCode : Nat → PackedIrProg → Option ByteArray
+def writtenCode (order : Array UInt32) : Nat → PackedIrProg → Option ByteArray
   | 0, _ => none
-  | n + 1, ir => let plan := planOf ir; match tryCode ir plan with
+  | n + 1, ir => let plan := planIn order ir; match tryCode ir plan with
     | .ok code => some code
-    | .error bad => writtenCode n (writeBad ir plan bad)
+    | .error bad => writtenCode order n (writeBad ir plan bad)
 
-theorem writtenCode_eq : ∀ n ir, writtenCode n ir = (written n ir).map fun q => (compileArm64 q (planOf q)).code
+theorem writtenCode_eq (order : Array UInt32) : ∀ n ir, writtenCode order n ir = (written order n ir).map fun q => (compileArm64 q (planIn order q)).code
   | 0, _ => rfl
   | n + 1, ir => by
     unfold writtenCode written
     dsimp only
     rw [tryCode_eq]
-    cases fastB ir (planOf ir) with
+    cases fastB ir (planIn order ir) with
     | true => rfl
-    | false => exact writtenCode_eq n _
+    | false => exact writtenCode_eq order n _
 
-/-- `compileArm64Target`, without the maps nobody asked for. -/
-def targetBytes (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
+/-- `compileLaid`, without the maps nobody asked for. -/
+def targetBytes (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
   match tryCode ir plan with
   | .ok code => code
-  | .error bad => match writtenCode 4 (writeBad ir plan bad) with
+  | .error bad => match writtenCode order 4 (writeBad ir plan bad) with
     | some code => code
     | none => match recover ir with
-      | some b => FastFinalize.compileArm64BytesFast b (planOf b)
+      | some b => FastFinalize.compileArm64BytesFast b (planIn order b)
       | none => FastFinalize.compileArm64BytesFast ir plan
 
-theorem targetBytes_eq (ir : PackedIrProg) (plan : MachPlan) : targetBytes ir plan = (compileArm64Target ir plan).code := by
-  unfold targetBytes compileArm64Target
+theorem targetBytes_eq (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : targetBytes order ir plan = (compileLaid order ir plan).code := by
+  unfold targetBytes compileLaid
   rw [tryCode_eq]
   cases fastB ir plan with
   | true => rfl
   | false =>
-    show (match writtenCode 4 (writeRejected ir plan) with | some code => code | none => _) = _
+    show (match writtenCode order 4 (writeRejected ir plan) with | some code => code | none => _) = _
     rw [writtenCode_eq]
-    cases written 4 (writeRejected ir plan) with
+    cases written order 4 (writeRejected ir plan) with
     | some q => rfl
     | none => cases recover ir <;> exact (FastFinalize.compileArm64Bytes_eq_fast _ _).symm
 

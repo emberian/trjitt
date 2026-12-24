@@ -157,9 +157,10 @@ def registerHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : Regist
           refine ⟨?_, fun vm3 h3 => ?_⟩
           · unfold SyscallResult
             rw [hv]
-            refine ⟨answer_exit hw, holds_of_agree (answer_holds hw) hs.1 hs.2, L, ?_, ?_, rfl⟩
+            refine ⟨answer_exit hw, holds_of_agree (answer_holds hw) hs.1 hs.2, L, ?_, ?_, rfl, fun _ => ⟨rfl, fun _ => ?_⟩⟩
             · rw [hq.1]; exact answer_mapped hw he.mapped
             · rw [hq.1]; exact id
+            · rw [hq.1]; exact ⟨rfl, rfl, rfl⟩
           · rw [hv] at h3
             injection h3 with h3
             subst h3

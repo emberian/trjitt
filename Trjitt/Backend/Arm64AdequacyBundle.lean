@@ -263,7 +263,7 @@ def lifted_adequate {ver : Version} {text : ByteArray} {entry : Nat} {prog : Ver
     emptyAdequate wf canon.toMachPlanWf he F.1 F.2
   else
     have h := lifted_checks verified hsz (show arm64FitsB _ = true by unfold arm64FitsB; rw [Bool.eq_false_iff.mpr he, hfits]; rfl)
-    adequateFor (covered_of_check wf canon (fun hF => lifted_frameSafe verified wf ((verifyProgramWithConfig_raw_operandOk verified).1 ▸ hF.fixed wf)) h.1) h.2
+    adequateFor (covered_of_check wf canon.laid (fun hF => lifted_frameSafe verified wf ((verifyProgramWithConfig_raw_operandOk verified).1 ▸ hF.fixed wf)) h.1) h.2
 
 #trjitt_verify_axioms lifted_adequate
 #trjitt_verify_axioms siteWf_inhabited

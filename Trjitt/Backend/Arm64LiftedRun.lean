@@ -91,7 +91,7 @@ theorem lifted_run {ver : Version} {text : ByteArray} {entry : Nat} {prog : Veri
   have f5 : maxFrameIdx (liftVerifiedProgramWithRaw prog text).cfg = 63 := by rw [e1]; rfl
   have h10 : (vm.getReg 10).toNat = 0x200001000 := by rw [r10, f3]; decide
   have hst : vm.mem.stack.data.size = 262144 := by rw [S.mem, canonicalStackGuestMem_stack_size, f2, f3]
-  have hC := covered_of_check wf canon (fun h => lifted_frameSafe verified wf (fixed h)) checked
+  have hC := covered_of_check wf canon.laid (fun h => lifted_frameSafe verified wf (fixed h)) checked
   refine checked_run hC served (image_fits hC checked) (by rw [f2, f3]; decide) hsys hwf fuel ra S (fun h => ⟨by rw [S.mem]; rfl, ?_⟩) hrun
   have eb : FrameGuest.stackBase.toNat = 0x200000000 := by decide
   constructor <;> rw [eb] <;> first

@@ -200,7 +200,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
   have mem3 : ∀ a : BitVec 64, a.toNat < (r (.GPR 31#5) s).toNat - 16 ∨ (r (.GPR 31#5) s).toNat ≤ a.toNat →
       t3.mem a = s.mem a := fun a ha =>
     (congrFun mm3 a).trans ((congrFun m1 a).trans (mem_write16_other _ _ _ _ (by omega) (by omega)))
-  obtain ⟨L, hp, hL, hg, _, htr⟩ := I.mapped
+  obtain ⟨L, hp, hL, hg, htab, htr⟩ := I.mapped
   have hg3 : GuestMapped ir.version env L (syscallVm st).mem t3 := by
     refine hg.frame (fun sp hsp a h1 h2 => mem3 a ?_) (fun j hj => mem3 _ ?_)
     · have hd := (hg.owned_sep sp hsp).2
@@ -219,6 +219,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
   obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base jh fb.toNat fixed t3 p3 f3.err a3
     (fun k hk => fetch_prog pr3 (hh k hk)) I.site.wf hg3 hL hsize
     (htr.congr I.site.wf (fun x hx => mem3 x (by have := I.site.wf.ready_apart hx; omega)))
+    (htab.congr (fun x h1 _ => mem3 x (.inr (by omega))))
     ((o3 _ (by decide) (by decide) (by decide)).trans hx)
     (congrArg BitVec.toNat ((o3 _ (by decide) (by decide) (by decide)).trans I.inv.fp))
     (by rw [sp3, n16]; omega) (by rw [sp3, n16]; omega) htp guest3
@@ -295,7 +296,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
   cases hs : sys hash (syscallVm st) with
   | cont vm' =>
     rw [hs] at hres guest
-    obtain ⟨hec, hholds, L', hmap, hfix, hstk⟩ := hres
+    obtain ⟨hec, hholds, L', hmap, hfix, hstk, -⟩ := hres
     obtain ⟨hwf', hpc', hfr⟩ := hsys.pcWf hash (syscallVm st) vm' hsize hs
     have hg' : g' = .of vm' := hside vm' hs
     subst hg'
@@ -305,7 +306,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     refine ⟨guest, hpc', hwf', _, t6, L', run, boundary (pc' := vm'.pc) hholds, ⟨loaded6, p6'⟩, hstk', ?_, hfr, fun x h1 h2 => above6 x (by omega) h2 (.inr h1)⟩
     refine memInv_rehost (st' := PackedIrState.clearWins vm' false) I
       ⟨hfix hL, hmap.frame (fun _ _ a _ _ => congrFun m6 a) (fun _ _ => congrFun m6 _),
-        (B.tables hmap).congr (fun x _ _ => congrFun m6 x), B.ready.congr I.site.wf (fun x _ => congrFun m6 x)⟩
+        (B.tables hec hmap).congr (fun x _ _ => congrFun m6 x), B.ready.congr I.site.wf (fun x _ => congrFun m6 x)⟩
       hstk' hfr above6 keep6 ?_
     rw [o6 _ (by decide) (by decide), B.top, show env.field64 t4 0x78 = L'.flatPtr .stack from hmap.flat_ptr .stack,
       show env.field64 t4 80 = (vm'.regs[10]!).toBitVec from hholds.1 10 (by decide)]

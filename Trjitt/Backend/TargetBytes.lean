@@ -15,12 +15,11 @@ set_option autoImplicit false
 namespace Trjitt.Backend
 
 open Trjitt.Sbpf Trjitt.Ir
-open Trjitt.Backend.X64PlannerCover (planIn)
+open Trjitt.Backend.X64PlannerCover (planOf planIn)
 
-/-- The compiler for host architecture `arch`: `1` is ARMv8-A, `2` is x86-64. `order` holds start slots of blocks to place first; ARMv8-A keeps the
-    program's own order. -/
+/-- The compiler for host architecture `arch`: `1` is ARMv8-A, `2` is x86-64. `order` holds start slots of blocks to place first. -/
 def compileFor (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
-  if arch == 1 then Arm64TargetCompile.compileArm64Target ir plan
+  if arch == 1 then Arm64TargetCompile.compileArm64Target order ir plan
   else if arch == 2 then X64Safe.compileIn order ir plan
   else { code := ByteArray.empty, entryOffset := 0, pcOffsets := #[] }
 
@@ -33,17 +32,23 @@ theorem code_x64 (order : Array UInt32) (ir : PackedIrProg) :
   show (X64Safe.compileIn order ir _).code = _
   rw [X64Safe.compileIn_eq]; exact compileX64_code ir _
 
+theorem code_arm64 (order : Array UInt32) (ir : PackedIrProg) :
+    (compileFor 1 order ir (planOf ir)).code = Arm64TargetCompile.targetBytes order ir (planIn order ir) := by
+  show (Arm64TargetCompile.compileArm64Target order ir _).code = _
+  unfold Arm64TargetCompile.compileArm64Target
+  rw [X64Safe.laid_eq]; exact (Arm64TargetCompile.targetBytes_eq _ _ _).symm
+
 /-- The machine code alone. -/
 def codeFor (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray := (compileFor arch order ir plan).code
 
 def codeForFast (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan) : ByteArray :=
-  if arch == 1 then Arm64TargetCompile.targetBytes ir plan else if arch == 2 then FastFinalize.compileX64BytesFast ir (X64Safe.laid order ir plan) else ByteArray.empty
+  if arch == 1 then Arm64TargetCompile.targetBytes order ir (X64Safe.laid order ir plan) else if arch == 2 then FastFinalize.compileX64BytesFast ir (X64Safe.laid order ir plan) else ByteArray.empty
 
 @[csimp] theorem codeFor_eq_fast : @codeFor = @codeForFast := by
   funext arch order ir plan
   unfold codeFor compileFor codeForFast
   split
-  · exact (Arm64TargetCompile.targetBytes_eq _ _).symm
+  · exact (Arm64TargetCompile.targetBytes_eq _ _ _).symm
   · split
     · unfold X64Safe.compileIn; exact compileX64_code _ _
     · rfl
@@ -53,8 +58,10 @@ def imageFor (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : Op
     Except VerifyError ByteArray := do
   let ir := preset.pass.run (← FastFrontend.verifyAndLiftPacked ver cfg code entryPc)
   let bounds := FastFrontend.buildBlockBoundsCfg ir
-  if arch == 2 then return FastFinalize.compileX64BytesFast ir (buildMachPlanWithWorkers workers ir { bounds with rpoOrder := order })
-  return codeFor arch order ir (buildMachPlanWithWorkers workers ir bounds)
+  let plan := buildMachPlanWithWorkers workers ir { bounds with rpoOrder := order }
+  if arch == 2 then return FastFinalize.compileX64BytesFast ir plan
+  if arch == 1 then return Arm64TargetCompile.targetBytes order ir plan
+  return ByteArray.empty
 
 /-- **What a host gets is the image the target theorems speak of**, for every number of threads. -/
 theorem imageFor_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) :
@@ -64,12 +71,20 @@ theorem imageFor_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) (pres
   cases FastFrontend.verifyAndLiftPacked ver cfg code entryPc with
   | error e => rfl
   | ok p =>
-    show (if arch == 2 then _ else _) = _
+    show (if arch == 2 then _ else if arch == 1 then _ else _) = _
     split
     · rename_i h
       obtain rfl : arch = 2 := by simpa using h
       exact congrArg Except.ok (code_x64 order (preset.pass.run p)).symm
-    · rfl
+    split
+    · rename_i h
+      obtain rfl : arch = 1 := by simpa using h
+      exact congrArg Except.ok (code_arm64 order (preset.pass.run p)).symm
+    · rename_i h2 h1
+      show _ = Except.ok (compileFor arch order _ _).code
+      unfold compileFor
+      rw [ite_eq_right h1, ite_eq_right h2]
+      rfl
 
 #trjitt_verify_axioms codeFor_eq_fast
 #trjitt_verify_axioms imageFor_eq

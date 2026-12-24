@@ -43,7 +43,7 @@ theorem targetWf : TargetIrWf ir :=
 theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
 
 theorem covered (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) : Covered ir plan :=
-  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (fun h => absurd h frameless) (by decide +kernel)
+  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (fun h => absurd h frameless) (by decide +kernel)
     (by unfold outputOk; rw [reloc]; decide +kernel)
 
 theorem served : stepperB ir plan = true := by decide +kernel
@@ -82,7 +82,7 @@ theorem targetWf : TargetIrWf ir :=
 theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
 
 theorem covered (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) : Covered ir plan :=
-  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (fun h => absurd h frameless) (by decide +kernel)
+  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (fun h => absurd h frameless) (by decide +kernel)
     (by unfold outputOk; rw [reloc]; decide +kernel)
 
 theorem served : stepperB ir plan = true := by decide +kernel

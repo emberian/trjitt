@@ -318,7 +318,7 @@ theorem arrive (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base
     cases hk with
     | zero => exact absurd (.of_haltRel hh) (live_not_halted L)
     | succ _ _ => omega
-  · obtain ⟨j, hj, e1, e2⟩ := pcToBlk_spec (ir := ir) (by have := X.cov.fits.blocks; omega) hlt (reached_block X.cov.canon.laid X.sysWf.pcWf (reach hlt) hlt hl)
+  · obtain ⟨j, hj, e1, e2⟩ := pcToBlk_spec (ir := ir) (by have := X.cov.fits.blocks; omega) hlt (reached_block X.cov.canon X.sysWf.pcWf (reach hlt) hlt hl)
     rw [e2] at L
     exact .inr (.inl ⟨j, hj, e1.symm, L⟩)
 
@@ -346,7 +346,7 @@ theorem last_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   have wfu := gu.wf small B.wf
   have hB := X.cov.fits.blocks
   have hz : u.buf.bytes.size = 4 * word u := by unfold word; omega
-  have hbuf : (blockNext ir plan isl.islandId isl.endBlk i t).buf = islandJump ir plan (i + 1 == isl.endBlk) i u.buf := by rw [← hu]; rfl
+  have hbuf : (blockNext ir plan isl.islandId isl.endBlk i t).buf = islandJump ir plan (leaves plan isl.endBlk i) i u.buf := by rw [← hu]; rfl
   have hbd := X.cov.leads hi
   have hl : st.vm.pc = ir.numSlots ∨ st.vm.pc < ir.numSlots ∧ hotLeader ir st.vm.pc := by
     rw [hpc]
@@ -357,8 +357,8 @@ theorem last_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       · exact .inl he
       · exact .inr ⟨by omega, h⟩
   rw [hbuf] at ext
-  by_cases hlast : (i + 1 == isl.endBlk) = true
-  · have ej : islandJump ir plan (i + 1 == isl.endBlk) i u.buf = emitBToTarget u.buf (pcToBlk ir plan plan.blocks[i]!.endPc.toNat) := by
+  by_cases hlast : leaves plan isl.endBlk i = true
+  · have ej : islandJump ir plan (leaves plan isl.endBlk i) i u.buf = emitBToTarget u.buf (pcToBlk ir plan plan.blocks[i]!.endPc.toNat) := by
       unfold islandJump
       rw [ite_eq_left hlast]
       split
@@ -372,35 +372,19 @@ theorem last_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     have q : Quiet st m.1 st s' := ⟨quietFrame hf (keeps_zero (fun _ => True)).2.2 rfl, rfl, rfl, rfl⟩
     have L' := L.quiet q (boundary_same L.rel hf) (j := wordOf (fin ir plan).2 (pcToBlk ir plan st.vm.pc)) (by rw [hpc]; exact ha) rfl L.cold
     exact ⟨k, s', stepN_oracle H m.2 hk, arrive X hO (m := (s', m.2)) reach hl L'⟩
-  · have hin : i + 1 < isl.endBlk := by
+  · have hlast' := Bool.eq_false_iff.mpr hlast
+    simp only [leaves, Bool.or_eq_false_iff, beq_eq_false_iff_ne, bne_eq_false_iff_eq] at hlast'
+    have hin : i + 1 < isl.endBlk := by
       have := B.inside
-      have : i + 1 ≠ isl.endBlk := fun e => hlast (beq_iff_eq.mpr e)
+      have := hlast'.1
       omega
     have hj1 : i + 1 < plan.blocks.size := Nat.lt_of_lt_of_le hin B.stop
-    have hbuf' : islandJump ir plan (i + 1 == isl.endBlk) i u.buf = u.buf := by unfold islandJump; exact ite_eq_right hlast
+    have hbuf' : islandJump ir plan (leaves plan isl.endBlk i) i u.buf = u.buf := by unfold islandJump; exact ite_eq_right hlast
     have e := B.next hin
     rw [hbuf, hbuf'] at e
     have hw : u.buf.bytes.size = 4 * blockWord ir plan (i + 1) :=
       word_of_offset al (by rw [small_id (by omega)]; exact e) (by have := ext.bytesPrefix.1; rwa [hbuf'] at this) X.cov.fits.code
-    -- the next planned block starts where this one ends
-    have hs : plan.blocks[i + 1]!.startPc.toNat = plan.blocks[i]!.endPc.toNat := by
-      obtain ⟨cfgS, F, hp⟩ := X.cov.plan_eq
-      have dis : ∀ {a b : Nat}, a < b → b < plan.blocks.size → plan.blocks[a]!.endPc.toNat ≤ plan.blocks[b]!.startPc.toNat := fun h1 h2 => by
-        subst hp; exact buildMachPlan_blocks_ordered ir cfgS F.rpoOrder_empty X.cov.wf.numSlots_lt h1 h2
-      have h1 := dis (show i < i + 1 by omega) hj1
-      have h2 := X.cov.bounds hj1
-      rcases hl with h | ⟨hlt, hl⟩
-      · omega
-      · obtain ⟨j, hj, ej⟩ := reached_block X.cov.canon.laid X.sysWf.pcWf (reach hlt) hlt hl
-        rcases Nat.lt_trichotomy j (i + 1) with h | h | h
-        · have h3 := X.cov.bounds hi
-          have h4 := X.cov.bounds hj
-          rcases Nat.lt_or_ge j i with h' | h'
-          · have := dis h' hi; omega
-          · have : j = i := by omega
-            subst this; omega
-        · subst h; omega
-        · have := dis h hj; omega
+    have hs : plan.blocks[i + 1]!.startPc.toNat = plan.blocks[i]!.endPc.toNat := congrArg _ hlast'.2
     refine ⟨0, m.1, .zero _, .inr (.inl ⟨i + 1, hj1, by rw [hpc, hs], ?_⟩)⟩
     rw [show blockWord ir plan (i + 1) = word u by omega]
     exact L

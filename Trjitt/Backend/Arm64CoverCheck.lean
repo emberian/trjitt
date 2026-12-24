@@ -80,13 +80,13 @@ theorem sliceB_sound {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) 
       exact bne_iff_ne.mp h3
     · exact wholeAll_sound wf.toPackedIrWf wf.operands hz _ _ h6 q a (by show q < startAt ir plan i k + (stopAt ir plan i k - startAt ir plan i k); omega) b
 
-theorem planB_slices {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan) (h : planB ir plan = true) :
+theorem planB_slices {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan) (h : planB ir plan = true) :
     ∀ i, i < plan.blocks.size → ∀ k, k < plan.blocks[i]!.slices.size → SliceFit ir plan i k := fun i hi k hk => by
   simp only [planB, blockB, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.not_eq_true'] at h
   have hb := canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
   rw [← getElem!_pos _ i hi] at hb
   refine sliceB_sound wf ?_ (h.2 i hi k hk)
-  obtain ⟨cfgS, -, hp⟩ := canon.canonical_eq
+  obtain ⟨cfgS, -, hp⟩ := canon.laid_eq
   have hm := Array.getElem_mem_toList hi
   rw [← getElem!_pos _ i hi] at hm
   have S : BlockSlices ir plan.blocks[i]! := by subst hp; exact buildMachPlan_blockSlices ir cfgS _ hm
@@ -106,7 +106,7 @@ theorem output_eq (ir : PackedIrProg) (plan : MachPlan) : outputB ir plan = outp
   unfold outputB
   rw [body_phases]
 
-theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan)
+theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan)
     (frames : HasFrames ir → Trjitt.Ir.FrameSafe ir) (hp : planB ir plan = true) (ho : outputOk ir plan (fin ir plan) = true) : Covered ir plan := by
   have Fs := planB_slices wf canon hp
   simp only [planB, outputOk, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true', Bool.or_eq_true] at hp ho
@@ -122,7 +122,7 @@ theorem covered_of_output {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf
     entry := ⟨_, h8, h9, by unfold entryTgt; rw [ite_eq_right (by rw [h1]; decide), ite_eq_left h8]; exact (UInt32.ofNat_toNat ..).symm⟩ }
 
 /-- **A program that passes the check is covered.** -/
-theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan)
+theorem covered_of_check {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan)
     (frames : HasFrames ir → Trjitt.Ir.FrameSafe ir) (h : arm64CoverB ir plan = true) : Covered ir plan := by
   simp only [arm64CoverB, Bool.and_eq_true] at h
   exact covered_of_output wf canon frames h.1 (output_eq ir plan ▸ h.2)

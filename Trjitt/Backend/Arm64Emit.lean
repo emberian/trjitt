@@ -1123,8 +1123,15 @@ def emitSyscallHelperToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) : C
   let b14 := b13.emitArm64Word (encodeStp64Pre xCtx 30#5 31#5 (BitVec.ofInt 7 (-2)))
   let b15 := b14.emitArm64Word (encodeBlr xTmp2)
   let b16 := b15.emitArm64Word (encodeLdp64Post xCtx 30#5 31#5 2#7)
-  -- Refresh `[x29 + 0..160)` indexed region tables in case syscall mutated memory regions!
-  let b16a := emitArm64InitRegionTables b16 ver cfg arm64RoWinTblOff arm64WrWinTblOff
+  -- The region tables stand if the host left `TRJITT_HOST_REGIONS_UNCHANGED` in `fault_kind`. Take the hint out and go on behind the rebuild.
+  let h1 := b16.emitArm64Word (encodeLdr32 xTmp1 xCtx 65#12)
+  let h2 := h1.emitArm64Word (encodeMovz64 xTmp2 0x8000#16 1#2)
+  let h3 := h2.emitArm64Word (encodeCmpReg64 xTmp1 xTmp2)
+  let h4 := h3.emitArm64Word (encodeBcond Cond.ne 3#19)
+  let h5 := h4.emitArm64Word (encodeStr32 31#5 xCtx 65#12)
+  let h6 := h5.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (measureArm64InitRegionTablesWords ver cfg + 1))))
+  -- Any other value: the syscall may have moved regions.
+  let b16a := emitArm64InitRegionTables h6 ver cfg arm64RoWinTblOff arm64WrWinTblOff
   -- Reload `r0..r10`, `xCu`, and recompute `xFrameTop`
   let b17 := b16a.emitArm64Word (encodeLdp64Signed (gprOf 0)  (gprOf 1)  xCtx 0#7)
   let b18 := b17.emitArm64Word (encodeLdp64Signed (gprOf 2)  (gprOf 3)  xCtx 2#7)
@@ -2129,10 +2136,9 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
           -- Mark resume point immediately after slice
           (buf, targetOffs) := buf.recordTarget targetOffs resumeTgt
           if si == 0 then targetOffs := targetOffs.set! (nBlks + 29 + bi) body
-        -- If this block is the last block of an island and falls through to the next island's first block,
-        -- emit 1-word `B nextBlock` (or `B epOverrun` if falling off end of `.text`!)
+        -- The next block of the plan starts elsewhere, or behind this island's stubs: jump to the one this block falls into.
         let fallPc := blk.endPc.toNat
-        if bi + 1 == isl.endBlk then
+        if bi + 1 == isl.endBlk || plan.blocks[bi+1]!.startPc != blk.endPc then
           if fallPc ≥ nSlots then
             buf := emitBToTarget buf epOverrunId
           else

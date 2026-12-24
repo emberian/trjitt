@@ -394,7 +394,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     have help := X.cov.fits.syscallHelper (base := base) (by rw [hv.2]; exact hwf.noGaps) hsc A.on.at'.1
     rw [hv.1] at help
     obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base (fidWord ir plan 10) fb.toNat (fixedFrame4K ir.version plan.cfg) u A.on.at'.2 A.on.err
-      (align_of A.on (by rw [show Sy.G _ 31#5 = _ from A.sp]; exact g0.align16)) help X.wf A.held.host.mapped A.held.host.fixed hz A.held.host.ready
+      (align_of A.on (by rw [show Sy.G _ 31#5 = _ from A.sp]; exact g0.align16)) help X.wf A.held.host.mapped A.held.host.fixed hz A.held.host.ready A.held.host.tables
       ((A.on.gpr _).trans A.ctx) (congrArg BitVec.toNat ((A.on.gpr _).trans A.fb)) (by rw [u31, lines.sp16]; omega) (by rw [u31, lines.sp16]; omega) (by omega)
       (fun k => (A.on.gpr _).trans ((A.regs k.val k.isLt).trans (by
         unfold regOf; rfl))) ((A.on.gpr _).trans A.cu) (by
@@ -432,7 +432,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     cases hans : sys hash (syscallVm st) with
     | cont vm' =>
       rw [hans] at res es
-      obtain ⟨hec, hholds, L', hmap, hfix, hstk⟩ := res
+      obtain ⟨hec, hholds, L', hmap, hfix, hstk, -⟩ := res
       obtain ⟨hwf', hpc', hfr⟩ := X.sysWf.pcWf hash (syscallVm st) vm' hz hans
       have hpc' : vm'.pc = st.vm.pc + 1 := hpc'
       have hg' : g' = .of vm' := side vm' hans
@@ -442,7 +442,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       have old5 : ∀ rn, rn ∉ ([13#5, 14#5, 30#5, 31#5] : List (BitVec 5)) → r (.GPR rn) t5 = r (.GPR rn) t4 := fun rn h => (on5.gpr rn).trans (s5 rn h)
       let st' : PackedIrState := PackedIrState.clearWins vm' (!ir.isLeader vm'.pc)
       have I' : MemInv ir.version (arenaOf arena0 L' st'.vm.mem) env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o0) st' t5 := by
-        refine memInv_rehost (st' := st') I0 ⟨hfix A.held.host.fixed, hmap.frame (fun _ _ a _ _ => congrFun m5 a) (fun _ _ => congrFun m5 _), (B.tables hmap).congr (fun x _ _ => congrFun m5 x), B.ready.congr X.wf (fun x _ => congrFun m5 x)⟩
+        refine memInv_rehost (st' := st') I0 ⟨hfix A.held.host.fixed, hmap.frame (fun _ _ a _ _ => congrFun m5 a) (fun _ _ => congrFun m5 _), (B.tables hec hmap).congr (fun x _ _ => congrFun m5 x), B.ready.congr X.wf (fun x _ => congrFun m5 x)⟩
           (hstk.trans es0.symm) (hfr.trans ef0.symm) (fun x h1 h2 h3 => (congrFun m5 x).trans ((above5 x (by rw [← e31]; exact h1) h2 h3).trans (congrFun em0 x).symm)) ?_ ?_
         · intro rn hrn
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hrn

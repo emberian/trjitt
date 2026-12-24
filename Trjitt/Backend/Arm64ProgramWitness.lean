@@ -86,7 +86,7 @@ theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
 
 /-- **The program is covered.** -/
 theorem covered : Covered ir plan :=
-  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (fun h => absurd h frameless) (by decide +kernel)
+  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (fun h => absurd h frameless) (by decide +kernel)
     (by unfold outputOk; rw [reloc]; decide +kernel)
 
 /-- No block needs the cold stepper, and no call is indirect. -/
@@ -108,7 +108,7 @@ theorem targetWf : TargetIrWf ir :=
 theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
 
 theorem covered : Covered ir plan :=
-  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt) (fun h => absurd h frameless) (by decide +kernel)
+  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (fun h => absurd h frameless) (by decide +kernel)
     (by unfold outputOk; rw [reloc]; decide +kernel)
 
 theorem served : stepperB ir plan = true := by decide +kernel

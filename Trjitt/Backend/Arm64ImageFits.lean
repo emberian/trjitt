@@ -34,12 +34,12 @@ theorem find_entry (bs : Array MachBlock) (e : Nat) : ∀ (n i : Nat), (∃ j, i
 variable {ir : PackedIrProg} {plan : MachPlan}
 
 /-- **The entry block starts at the entry.** -/
-theorem planned_entry (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan) (hb : plan.blocks.size < 2 ^ 32) :
+theorem planned_entry (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan) (hb : plan.blocks.size < 2 ^ 32) :
     plan.entryBlockId.toNat < plan.blocks.size ∧ plan.blocks[plan.entryBlockId.toNat]!.startPc.toNat = ir.entryPc := by
   let vm : VmState := { (default : VmState) with regs := Array.replicate 11 0, pc := ir.entryPc, frames := #[] }
   have S : EntryState ir vm := ⟨by show 11 ≤ (Array.replicate 11 (0 : UInt64)).size; simp, rfl, rfl⟩
-  obtain ⟨i, hi, hs⟩ := reached_block canon.laid defaultSyscallHandler_pcWf (.entry S) wf.toPackedIrWf.entryLt (Reach.directView_keeps ir _ wf.toPackedIrWf.entryLead)
-  obtain ⟨cfgS, -, rfl⟩ := canon.canonical_eq
+  obtain ⟨i, hi, hs⟩ := reached_block canon defaultSyscallHandler_pcWf (.entry S) wf.toPackedIrWf.entryLt (Reach.directView_keeps ir _ wf.toPackedIrWf.entryLead)
+  obtain ⟨cfgS, -, rfl⟩ := canon.laid_eq
   obtain ⟨j, j1, j2, j3⟩ := find_entry (buildMachPlan ir cfgS).blocks ir.entryPc (buildMachPlan ir cfgS).blocks.size 0 ⟨i, Nat.zero_le _, by omega, hs⟩
   have e : (buildMachPlan ir cfgS).entryBlockId = j.toUInt32 := j3
   rw [e, small_id (by omega)]
@@ -52,16 +52,16 @@ theorem code_size : (compileArm64 ir plan).code.size = (fin ir plan).1.bytes.siz
   exact applyArm64Fixups_size _ _
 
 /-- **An image below 1 MiB passes.** -/
-theorem outputB_of_small (wf : TargetIrWf ir) (canon : CanonicalPlanWf packedSemantics ir plan) (h : (compileArm64 ir plan).code.size < 2 ^ 20) :
+theorem outputB_of_small (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan) (h : (compileArm64 ir plan).code.size < 2 ^ 20) :
     outputB ir plan = true := by
   rw [code_size] at h
-  obtain ⟨cfgS, C, hp⟩ := canon.canonical_eq
-  have F := fits_of_code C.rpoOrder_empty wf hp (Nat.lt_trans h (by decide))
+  obtain ⟨cfgS, C, hp⟩ := canon.laid_eq
+  have F := fits_of_code wf hp (Nat.lt_trans h (by decide))
   obtain ⟨e1, e2⟩ := planned_entry wf canon (by have := F.blocks; omega)
   unfold outputB
   rw [body_phases]
   simp only [outputOk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
-  exact ⟨⟨⟨⟨Nat.lt_trans h (by decide), F.ids⟩, relocOk_of_planned C.rpoOrder_empty wf hp h⟩, e1⟩, e2⟩
+  exact ⟨⟨⟨⟨Nat.lt_trans h (by decide), F.ids⟩, relocOk_of_planned wf hp h⟩, e1⟩, e2⟩
 
 #trjitt_verify_axioms planned_entry
 #trjitt_verify_axioms outputB_of_small

@@ -127,10 +127,12 @@ def negate : JmpCond → Option JmpCond
 def swapped : JmpCond → JmpCond
   | .gt => .lt | .lt => .gt | .ge => .le | .le => .ge | .sgt => .slt | .slt => .sgt | .sge => .sle | .sle => .sge | c => c
 
-/-- A conditional jump: its condition, what it compares and where it goes. -/
-def jumpOf (σ : KSt) : Insn → Option (JmpCond × Option Vl × Option Vl × Nat)
-  | .jcc64Imm c d off imm => some (c, σ.reg d, some (.k (sext32To64 imm)), jumpTargetPc σ.pc off)
-  | .jcc64Reg c d s off => some (c, σ.reg d, σ.reg s, jumpTargetPc σ.pc off)
+/-- A conditional jump: whether it looks at 32 bits only, its condition, what it compares and where it goes. -/
+def jumpOf (σ : KSt) : Insn → Option (Bool × JmpCond × Option Vl × Option Vl × Nat)
+  | .jcc64Imm c d off imm => some (false, c, σ.reg d, some (.k (sext32To64 imm)), jumpTargetPc σ.pc off)
+  | .jcc64Reg c d s off => some (false, c, σ.reg d, σ.reg s, jumpTargetPc σ.pc off)
+  | .jcc32Imm c d off imm => some (true, c, σ.reg d, some (.k (sext32To64 imm)), jumpTargetPc σ.pc off)
+  | .jcc32Reg c d s off => some (true, c, σ.reg d, σ.reg s, jumpTargetPc σ.pc off)
   | _ => none
 
 /-- `if c a b` in the code asks what `if c' a' b'` asks in the graph; `false`: the other way round. -/
@@ -140,17 +142,20 @@ def asks (c : JmpCond) (a b : Vl) (c' : JmpCond) (a' b' : Vl) : Option Bool :=
     | some d => if (d = c' ∧ a = a' ∧ b = b') ∨ (swapped d = c' ∧ a = b' ∧ b = a') then some false else none
     | none => none
 
+/-- The same for a question of a width. -/
+def asksIn (w : Bool) (c : JmpCond) (a b : Vl) (w' : Bool) (c' : JmpCond) (a' b' : Vl) : Option Bool := if w = w' then asks c a b c' a' b' else none
+
 /-- A jump that `kstep` does not know: the graph's branch in other words, or one that gives up on one side. -/
 def qjump (Q : VerifiedProgram) (s : QSt) (t : GTree) : Option QNext :=
   if s.st.pc ≥ Q.numSlots then none else
   match (Q.insns[s.st.pc]!).bind (jumpOf s.st) with
-  | some (c, some a, some b, taken) =>
+  | some (w, c, some a, some b, taken) =>
     let nx := s.st.pc + 1
-    let yes := (s.st.side false c a b true).next taken
-    let no := (s.st.side false c a b false).next nx
+    let yes := (s.st.side w c a b true).next taken
+    let no := (s.st.side w c a b false).next nx
     match t with
-    | .br false c' a' b' y n =>
-      match asks c a b c' a' b' with
+    | .br w' c' a' b' y n =>
+      match asksIn w c a b w' c' a' b' with
       | some true => some (.two { s with st := yes } y { s with st := no } n)
       | some false => some (.two { s with st := yes } n { s with st := no } y)
       | none => one s t taken nx yes no

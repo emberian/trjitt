@@ -59,7 +59,7 @@ def qplain (s : QSt) (i : Insn) (t : GTree) : Option (QSt × GTree) :=
     | some _ => none
 
 /-- One side of a jump. -/
-def QSt.side (s : QSt) (c : JmpCond) (a b : Vl) (yes : Bool) : QSt := { s with st := (s.st.side false c a b yes).next 0 }
+def QSt.side (s : QSt) (w : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : QSt := { s with st := (s.st.side w c a b yes).next 0 }
 
 variable {α β : Type} (adv : QSt → GTree → β → α → List Pen × (β × β) × α)
 
@@ -83,16 +83,16 @@ def scribe : Nat → List Pen → QSt → GTree → β × β → α → CTree ×
     | .op o t => if idle L o then scribe n l { s with st := { s.st with n := s.st.n + 1 } } t b g else (.miss, g)
     | _ => (.miss, g)
   | n + 1, .jump i :: l, s, t, b, g => match jumpOf s.st i with
-    | some (c, some a₁, some a₂, _) =>
+    | some (w, c, some a₁, some a₂, _) =>
       let own := match t with
-        | .br false c' a' b' y m => (asks c a₁ a₂ c' a' b').map fun r => if r then (y, m) else (m, y)
+        | .br w' c' a' b' y m => (asksIn w c a₁ a₂ w' c' a' b').map fun r => if r then (y, m) else (m, y)
         | _ => none
       match own with
       | some (y, m) =>
-        let r := scribe n l (s.side c a₁ a₂ false) m (b.1, b.1) g
-        let q := scribe n l (s.side c a₁ a₂ true) y (b.2, b.2) r.2
+        let r := scribe n l (s.side w c a₁ a₂ false) m (b.1, b.1) g
+        let q := scribe n l (s.side w c a₁ a₂ true) y (b.2, b.2) r.2
         (.fork i q.1 r.1, q.2)
-      | none => let r := scribe n l (s.side c a₁ a₂ false) t b g; (.fork i .miss r.1, r.2)
+      | none => let r := scribe n l (s.side w c a₁ a₂ false) t b g; (.fork i .miss r.1, r.2)
     | _ => (.miss, g)
   | n + 1, .call :: l, s, t, b, g => match t with
     | .call h regs u j args => if qfits L C Y s h regs u then let r := scribe n l (s.after Y C h) (.jump j args) b g; (.call h r.1, r.2) else (.miss, g)
@@ -108,6 +108,8 @@ end
 def jumpLike : Insn → Insn → Option Int16
   | .jcc64Imm c d _ v, .jcc64Imm c' d' o v' => if c = c' ∧ d = d' ∧ v = v' then some o else none
   | .jcc64Reg c d s _, .jcc64Reg c' d' s' o => if c = c' ∧ d = d' ∧ s = s' then some o else none
+  | .jcc32Imm c d _ v, .jcc32Imm c' d' o v' => if c = c' ∧ d = d' ∧ v = v' then some o else none
+  | .jcc32Reg c d s _, .jcc32Reg c' d' s' o => if c = c' ∧ d = d' ∧ s = s' then some o else none
   | _, _ => none
 
 /-- With the notes of all nodes known: a jump to a node that asks for more than is known here is none. And where an instruction is none of this version's the code
@@ -238,10 +240,11 @@ theorem qpair_on {s s' : QSt} {a b c : Insn} (h : qpair L Y s a b c = some s') {
     · cases h
   · cases h
 
-theorem side_on (σ : KSt) (p : Nat) (c : JmpCond) (a b : Vl) (yes : Bool) : (σ.on p).side false c a b yes = (σ.side false c a b yes).on p := by
+theorem side_on (σ : KSt) (p : Nat) (w : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) : (σ.on p).side w c a b yes = (σ.side w c a b yes).on p := by
   have eq : (σ.on p).equal a b = (σ.equal a b).on p := by unfold KSt.equal; split <;> rfl
   unfold KSt.side
-  simp only [Bool.false_eq_true, ↓reduceIte]
+  split
+  · rfl
   split <;> first
     | exact eq
     | exact under_on ..
@@ -293,17 +296,19 @@ theorem qentails_on (s r : QSt) (args : Array Vl) (p : Nat) : qentails Y (s.on p
   rw [show ((s.on p).st.pc == (r.on p).st.pc) = true from beq_self_eq_true p, show ((s.on 0).st.pc == (r.on 0).st.pc) = true from rfl]
   rfl
 
-theorem jumpLike_on {i i' : Insn} {o : Int16} (h : jumpLike i i' = some o) (σ : KSt) (p : Nat) {c : JmpCond} {a b : Option Vl} {q : Nat} (hj : jumpOf σ i = some (c, a, b, q)) :
-    jumpOf (σ.on p) i' = some (c, a, b, jumpTargetPc p o) := by
+theorem jumpLike_on {i i' : Insn} {o : Int16} (h : jumpLike i i' = some o) (σ : KSt) (p : Nat) {w : Bool} {c : JmpCond} {a b : Option Vl} {q : Nat} (hj : jumpOf σ i = some (w, c, a, b, q)) :
+    jumpOf (σ.on p) i' = some (w, c, a, b, jumpTargetPc p o) := by
   unfold jumpLike at h
-  split at h
-  · split at h
-    · rename_i hc; obtain ⟨rfl, rfl, rfl⟩ := hc; cases h; simp only [jumpOf, Option.some.injEq, Prod.mk.injEq] at hj ⊢; obtain ⟨rfl, rfl, rfl, -⟩ := hj; exact ⟨rfl, rfl, rfl, rfl⟩
-    · cases h
-  · split at h
-    · rename_i hc; obtain ⟨rfl, rfl, rfl⟩ := hc; cases h; simp only [jumpOf, Option.some.injEq, Prod.mk.injEq] at hj ⊢; obtain ⟨rfl, rfl, rfl, -⟩ := hj; exact ⟨rfl, rfl, rfl, rfl⟩
-    · cases h
-  · cases h
+  split at h <;> first
+    | (split at h
+       · rename_i hc
+         obtain ⟨rfl, rfl, rfl⟩ := hc
+         cases h
+         simp only [jumpOf, Option.some.injEq, Prod.mk.injEq] at hj ⊢
+         obtain ⟨rfl, rfl, rfl, rfl, -⟩ := hj
+         exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+       · cases h)
+    | cases h
 
 theorem leads_step {s : QSt} {p q : Nat} (h : leads Q p = some q) (t : GTree) (ha : s.st.apartFrom Y t = true) : qstep Q L Y (s.on p) t = some (.one ({ s with st := s.st.next 0 }.on q) t) := by
   unfold leads at h
@@ -328,7 +333,7 @@ variable {A : Array QSt}
 theorem miss_tracks {at_ : Array Nat} {mv : Bool} {p : Nat} (h : placed Q at_ .miss mv p = true) (s : QSt) (hf : s.st.frames = []) (t : GTree) : QTracks Q L C Y A mv (s.on p) t :=
   .lost h (by rw [show (s.on p).st.frames = s.st.frames from rfl, hf]; rfl)
 
-theorem side_frames (s : QSt) (c : JmpCond) (a b : Vl) (yes : Bool) (hf : s.st.frames = []) : (s.side c a b yes).st.frames = [] := by
+theorem side_frames (s : QSt) (w : Bool) (c : JmpCond) (a b : Vl) (yes : Bool) (hf : s.st.frames = []) : (s.side w c a b yes).st.frames = [] := by
   have b' : ∀ (σ : KSt) (a : Vl) (lo hi : UInt64), (σ.bound a lo hi).frames = σ.frames := fun σ a lo hi => by
     unfold KSt.bound; split
     · rfl
@@ -353,9 +358,10 @@ theorem side_frames (s : QSt) (c : JmpCond) (a b : Vl) (yes : Bool) (hf : s.st.f
     unfold KSt.equal; split
     · simp [KSt.learn, hf]
     · exact hf
-  show (s.st.side false c a b yes).frames = []
+  show (s.st.side w c a b yes).frames = []
   unfold KSt.side
-  simp only [Bool.false_eq_true, ↓reduceIte]
+  split
+  · exact hf
   split
   all_goals first
     | exact e
@@ -456,11 +462,11 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
     | jump i => -- a jump
       unfold scribe at h
       split at h
-      · rename_i c a b q hj
-        have hs : ∀ yes, (s.side c a b yes).st.frames = [] := fun yes => side_frames s c a b yes hf
+      · rename_i w c a b q hj
+        have hs : ∀ yes, (s.side w c a b yes).st.frames = [] := fun yes => side_frames s w c a b yes hf
         dsimp only at h
         -- the jump in the program
-        have key : ∀ {y m : CTree}, placed Q at_ (.fork i y m) mv p = true → ∃ i' o, p < Q.numSlots ∧ Q.insns[p]! = some i' ∧ jumpOf (s.on p).st i' = some (c, some a, some b, jumpTargetPc p o) ∧
+        have key : ∀ {y m : CTree}, placed Q at_ (.fork i y m) mv p = true → ∃ i' o, p < Q.numSlots ∧ Q.insns[p]! = some i' ∧ jumpOf (s.on p).st i' = some (w, c, some a, some b, jumpTargetPc p o) ∧
             placed Q at_ y true (jumpTargetPc p o) = true ∧ placed Q at_ m true (p + 1) = true := by
           intro y m h
           simp only [placed, Bool.and_eq_true, decide_eq_true_eq] at h
@@ -472,9 +478,9 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
             rw [Bool.and_eq_true] at h2
             exact ⟨i', o, h1, hi, jumpLike_on ho s.st p hj, h2.1, h2.2⟩
           · cases h2
-        have es : ∀ yes q, { (s.on p) with st := ((s.on p).st.side false c a b yes).next q } = (s.side c a b yes).on q := fun yes q => by
+        have es : ∀ yes q, { (s.on p) with st := ((s.on p).st.side w c a b yes).next q } = (s.side w c a b yes).on q := fun yes q => by
           show { s with st := _ } = _
-          rw [show (s.on p).st.side false c a b yes = (s.st.side false c a b yes).on p from side_on ..]; rfl
+          rw [show (s.on p).st.side w c a b yes = (s.st.side w c a b yes).on p from side_on ..]; rfl
         split at h
         · -- the graph's branch
           rename_i y m ho
@@ -484,10 +490,10 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
           · exact miss_tracks h s hf _
           obtain ⟨i', o, h1, h2, h3, h4, h5⟩ := key h
           split at ho
-          · rename_i c' a' b' y' m'
+          · rename_i w' c' a' b' y' m'
             rw [Option.map_eq_some_iff] at ho
             obtain ⟨r, hr, ho⟩ := ho
-            have hq : qjump Q (s.on p) (.br false c' a' b' y' m') = some (.two ((s.side c a b true).on (jumpTargetPc p o)) y ((s.side c a b false).on (p + 1)) m) := by
+            have hq : qjump Q (s.on p) (.br w' c' a' b' y' m') = some (.two ((s.side w c a b true).on (jumpTargetPc p o)) y ((s.side w c a b false).on (p + 1)) m) := by
               unfold qjump
               rw [ite_eq_right (show ¬ (s.on p).st.pc ≥ Q.numSlots from by show ¬ p ≥ _; omega), show (s.on p).st.pc = p from rfl, h2, Option.bind_some, h3]
               dsimp only
@@ -502,22 +508,19 @@ theorem scribe_tracks {α β : Type} {adv : QSt → GTree → β → α → List
           rotate_left
           · exact miss_tracks h s hf _
           obtain ⟨i', o, h1, h2, h3, h4, h5⟩ := key h
-          have hq : qjump Q (s.on p) t = some (.one ((s.side c a b false).on (p + 1)) t) := by
-            have one : qjump.one Q (s.on p) t (jumpTargetPc p o) (p + 1) (((s.on p).st.side false c a b true).next (jumpTargetPc p o)) (((s.on p).st.side false c a b false).next (p + 1)) =
-                some (.one ((s.side c a b false).on (p + 1)) t) := by
+          have hq : qjump Q (s.on p) t = some (.one ((s.side w c a b false).on (p + 1)) t) := by
+            have one : qjump.one Q (s.on p) t (jumpTargetPc p o) (p + 1) (((s.on p).st.side w c a b true).next (jumpTargetPc p o)) (((s.on p).st.side w c a b false).next (p + 1)) =
+                some (.one ((s.side w c a b false).on (p + 1)) t) := by
               unfold qjump.one
               rw [show (s.on p).st.frames = [] from hf, ite_eq_right (by simp), ite_eq_left (show missAt Q (jumpTargetPc p o) = true from h4), es]
             unfold qjump
             rw [ite_eq_right (show ¬ (s.on p).st.pc ≥ Q.numSlots from by show ¬ p ≥ _; omega), show (s.on p).st.pc = p from rfl, h2, Option.bind_some, h3]
             dsimp only
             cases t with
-            | br w c' a' b' y' m' =>
-              cases w with
-              | false =>
-                dsimp only at ho ⊢
-                rw [Option.map_eq_none_iff] at ho
-                rw [ho]; exact one
-              | true => exact one
+            | br w' c' a' b' y' m' =>
+              dsimp only at ho ⊢
+              rw [Option.map_eq_none_iff] at ho
+              rw [ho]; exact one
             | _ => exact one
           exact .one (.inr hq) (ih _ _ _ _ _ _ _ (hs false) h5)
       · exact miss_tracks h s hf _

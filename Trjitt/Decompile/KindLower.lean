@@ -360,15 +360,16 @@ def address (N : Near) (keep : List Nat) (a : Vl) : LM (Nat × Int16) := do
 
 /-! ## Operations -/
 
-/-- `if c a b` somewhere else, with a constant on the right. -/
-def jumpIf (N : Near) (c : JmpCond) (a b : Vl) : LM Unit := do
+/-- `if c a b` somewhere else, with a constant on the right. `w32`: it looks at 32 bits only. -/
+def jumpIf (N : Near) (c : JmpCond) (a b : Vl) (w32 : Bool := false) : LM Unit := do
   let (c, a, b) := match a, b with | .k _, .v .. => (swapped c, b, a) | _, _ => (c, a, b)
   let r ← regOf E N [] a
+  let other : LM Unit := do let s ← regOf E N [r] b; pen (.jump (if w32 then .jcc32Reg c r.toUInt8 s.toUInt8 0 else .jcc64Reg c r.toUInt8 s.toUInt8 0))
   match b with
   | .k x => match immOf x with
-    | some i => pen (.jump (.jcc64Imm c r.toUInt8 0 i))
-    | none => let s ← regOf E N [r] b; pen (.jump (.jcc64Reg c r.toUInt8 s.toUInt8 0))
-  | _ => let s ← regOf E N [r] b; pen (.jump (.jcc64Reg c r.toUInt8 s.toUInt8 0))
+    | some i => pen (.jump (if w32 then .jcc32Imm c r.toUInt8 0 i else .jcc64Imm c r.toUInt8 0 i))
+    | none => other
+  | _ => other
 
 def modSt (f : KSt → KSt) : LM Unit := modLo fun l => { l with st := { l.st with st := f l.st.st } }
 
@@ -630,10 +631,9 @@ def lowHead (N : Near) (node : Nat) : GTree → LM Unit
   | .op o _ => lowOp E N o
   | .miss => return
   | .br w32 c a b _ m => do
-    if w32 then throw "a 32-bit branch"
     match m, negate c with
-    | .miss, some d => jumpIf E N d a b
-    | _, _ => jumpIf E N c a b
+    | .miss, some d => jumpIf E N d a b w32
+    | _, _ => jumpIf E N c a b w32
   | .jump j args => do lowJump E { N with pinned := (← get).lo.st.top.vars ++ args.toList.flatMap Vl.vars } node j args
   | .done r u => do
     if !(match (← get).lo.st.st.span u with | some (_, h) => decide (h < 2 ^ 63) | none => false) then

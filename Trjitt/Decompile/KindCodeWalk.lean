@@ -66,43 +66,83 @@ theorem asks_sound {c c' : JmpCond} {a b a' b' : Vl} {r : Bool} (h : asks c a b 
       · cases h
     · cases h
 
-theorem step_jump {i : Insn} {q : VmState} {σ : KSt} {ρ : Vals} {m : GuestMem} (hr : KRel L σ ρ m q) (hc : 0 < q.cu) (hlt : ¬ σ.pc ≥ Q.numSlots) (hi : Q.insns[σ.pc]! = some i) {c : JmpCond}
-    {a b : Vl} {taken : Nat} (h : jumpOf σ i = some (c, some a, some b, taken)) :
-    (a.ok ρ.size = true ∧ b.ok ρ.size = true) ∧ stepInsn Q sys q = .cont { q with cu := q.cu - 1, pc := if evalJcc64 c (a.ev ρ) (b.ev ρ) then taken else σ.pc + 1 } := by
+theorem neg_jcc32 {c d : JmpCond} (h : negate c = some d) (x y : UInt64) : evalJcc32 d x y = !evalJcc32 c x y := by
+  have u : ∀ x y : UInt32, decide (x ≤ y) = !decide (x > y) := fun x y => by
+    rw [Bool.eq_iff_iff]; simp [UInt32.not_lt]
+  have s : ∀ x y : Int32, decide (x ≤ y) = !decide (x > y) := fun x y => by
+    rw [Bool.eq_iff_iff]; simp [Int32.not_lt]
+  cases c <;> cases h <;> simp only [evalJcc32, bne, Bool.not_not, u, s, ge_iff_le, gt_iff_lt]
+
+theorem swap_jcc32 (c : JmpCond) (x y : UInt64) : evalJcc32 (swapped c) y x = evalJcc32 c x y := by
+  cases c <;> simp only [evalJcc32, swapped, ge_iff_le, gt_iff_lt, UInt32.and_comm, bne, BEq.comm]
+
+theorem asksIn_sound {w w' : Bool} {c c' : JmpCond} {a b a' b' : Vl} {r : Bool} (h : asksIn w c a b w' c' a' b' = some r) (ρ : Vals) :
+    jccV w' c' (a'.ev ρ) (b'.ev ρ) = (jccV w c (a.ev ρ) (b.ev ρ) == r) := by
+  unfold asksIn at h
+  split at h
+  rotate_left
+  · cases h
+  rename_i hw; subst hw
+  cases w with
+  | false => exact asks_sound h ρ
+  | true =>
+    show evalJcc32 _ _ _ = (evalJcc32 _ _ _ == r)
+    unfold asks at h
+    split at h
+    · rename_i hc
+      cases h
+      rcases hc with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+      · simp
+      · rw [swap_jcc32]; simp
+    · split at h
+      · rename_i d hd
+        split at h
+        · rename_i hc
+          cases h
+          rcases hc with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+          · rw [neg_jcc32 hd]; simp
+          · rw [swap_jcc32, neg_jcc32 hd]; simp
+        · cases h
+      · cases h
+
+theorem step_jump {i : Insn} {q : VmState} {σ : KSt} {ρ : Vals} {m : GuestMem} (hr : KRel L σ ρ m q) (hc : 0 < q.cu) (hlt : ¬ σ.pc ≥ Q.numSlots) (hi : Q.insns[σ.pc]! = some i) {w : Bool} {c : JmpCond}
+    {a b : Vl} {taken : Nat} (h : jumpOf σ i = some (w, c, some a, some b, taken)) :
+    (a.ok ρ.size = true ∧ b.ok ρ.size = true) ∧ stepInsn Q sys q = .cont { q with cu := q.cu - 1, pc := if jccV w c (a.ev ρ) (b.ev ρ) then taken else σ.pc + 1 } := by
   cases i <;> simp only [jumpOf, Option.some.injEq, Prod.mk.injEq, reduceCtorEq] at h
   all_goals
-    obtain ⟨rfl, ha, hb, rfl⟩ := h
+    obtain ⟨rfl, rfl, ha, hb, rfl⟩ := h
     obtain ⟨a1, a2⟩ := hr.reg' _ _ ha
-  · cases hb
-    refine ⟨⟨a1, rfl⟩, ?_⟩
-    unfold stepInsn
-    rw [ite_eq_right (not_le_zero hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
-    dsimp only [VmState.getReg] at a2 ⊢
-    rw [a2]; rfl
-  · obtain ⟨b1, b2⟩ := hr.reg' _ _ hb
-    refine ⟨⟨a1, b1⟩, ?_⟩
-    unfold stepInsn
-    rw [ite_eq_right (not_le_zero hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
-    dsimp only [VmState.getReg] at a2 b2 ⊢
-    rw [a2, b2]; rfl
+    first
+    | (cases hb
+       refine ⟨⟨a1, rfl⟩, ?_⟩
+       unfold stepInsn
+       rw [ite_eq_right (not_le_zero hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
+       dsimp only [VmState.getReg] at a2 ⊢
+       rw [a2]; rfl)
+    | (obtain ⟨b1, b2⟩ := hr.reg' _ _ hb
+       refine ⟨⟨a1, b1⟩, ?_⟩
+       unfold stepInsn
+       rw [ite_eq_right (not_le_zero hc), ite_eq_right (by rw [hr.pc]; exact hlt), hr.pc, hi]
+       dsimp only [VmState.getReg] at a2 b2 ⊢
+       rw [a2, b2]; rfl)
 
 theorem qjump_sound {s : QSt} {t : GTree} {nx : QNext} {ρ : Vals} {m : GuestMem} {q : VmState} (h : qjump Q s t = some nx) (hn : ρ.size = s.st.n) (hr : QRel L Y m₀ s ρ m q) (hc : 0 < q.cu)
     (hlt : ¬ s.st.pc ≥ Q.numSlots) : Adv Q sys L Y m₀ t ρ m q nx := by
   unfold qjump at h
   rw [ite_eq_right hlt] at h
   split at h
-  · rename_i c a b taken hj
+  · rename_i w c a b taken hj
     rw [Option.bind_eq_some_iff] at hj
     obtain ⟨i, hi, hj⟩ := hj
     obtain ⟨ha, hstep⟩ := step_jump (sys := sys) hr.rel hc hlt hi hj
-    have go : ∀ (yes : Bool) (pc : Nat) (t' : GTree), evalJcc64 c (a.ev ρ) (b.ev ρ) = yes → (if yes then taken else s.st.pc + 1) = pc → gtree Q.version t ρ m = gtree Q.version t' ρ m →
-        Goes Q sys L Y m₀ t ρ m q { s with st := (s.st.side false c a b yes).next pc } t' := by
+    have go : ∀ (yes : Bool) (pc : Nat) (t' : GTree), jccV w c (a.ev ρ) (b.ev ρ) = yes → (if yes then taken else s.st.pc + 1) = pc → gtree Q.version t ρ m = gtree Q.version t' ρ m →
+        Goes Q sys L Y m₀ t ρ m q { s with st := (s.st.side w c a b yes).next pc } t' := by
       intro yes pc t' he hpc ht
-      refine ⟨_, ρ, m, hstep, ⟨rfl, rfl⟩, ht, hn.trans (side_n s.st false c a b yes).symm, ?_⟩
-      have := (hr.rel.side (w32 := false) ha.1 ha.2 he).next pc
+      refine ⟨_, ρ, m, hstep, ⟨rfl, rfl⟩, ht, hn.trans (side_n s.st w c a b yes).symm, ?_⟩
+      have := (hr.rel.side (w32 := w) ha.1 ha.2 he).next pc
       rw [he, hpc]
       exact hr.keep (.refl ρ) this rfl hr.blank
-    have single : qjump.one Q s t taken (s.st.pc + 1) ((s.st.side false c a b true).next taken) ((s.st.side false c a b false).next (s.st.pc + 1)) = some nx → Adv Q sys L Y m₀ t ρ m q nx := by
+    have single : qjump.one Q s t taken (s.st.pc + 1) ((s.st.side w c a b true).next taken) ((s.st.side w c a b false).next (s.st.pc + 1)) = some nx → Adv Q sys L Y m₀ t ρ m q nx := by
       intro h
       unfold qjump.one at h
       split at h
@@ -112,32 +152,32 @@ theorem qjump_sound {s : QSt} {t : GTree} {nx : QNext} {ρ : Vals} {m : GuestMem
       split at h
       · rename_i hm
         cases h
-        cases he : evalJcc64 c (a.ev ρ) (b.ev ρ) with
+        cases he : jccV w c (a.ev ρ) (b.ev ρ) with
         | false => exact .inr (.inr (go false _ t he rfl rfl))
         | true => exact .inr (.inl ⟨_, hstep, rfl, by rw [he]; exact hm, hf, hr.rel.psz⟩)
       · split at h
         · rename_i hm
           cases h
-          cases he : evalJcc64 c (a.ev ρ) (b.ev ρ) with
+          cases he : jccV w c (a.ev ρ) (b.ev ρ) with
           | true => exact .inr (.inr (go true _ t he rfl rfl))
           | false => exact .inr (.inl ⟨_, hstep, rfl, by rw [he]; exact hm, hf, hr.rel.psz⟩)
         · cases h
     dsimp only at h
     split at h
-    · rename_i c' a' b' y n
+    · rename_i w' c' a' b' y n
       split at h
       · rename_i hk
-        have hk := asks_sound hk ρ
+        have hk := asksIn_sound hk ρ
         cases h
-        cases he : evalJcc64 c (a.ev ρ) (b.ev ρ) with
-        | true => exact .inl (go true _ y he rfl (by simp [gtree, jccV, hk, he]))
-        | false => exact .inr (go false _ n he rfl (by simp [gtree, jccV, hk, he]))
+        cases he : jccV w c (a.ev ρ) (b.ev ρ) with
+        | true => exact .inl (go true _ y he rfl (by simp [gtree, hk, he]))
+        | false => exact .inr (go false _ n he rfl (by simp [gtree, hk, he]))
       · rename_i hk
-        have hk := asks_sound hk ρ
+        have hk := asksIn_sound hk ρ
         cases h
-        cases he : evalJcc64 c (a.ev ρ) (b.ev ρ) with
-        | true => exact .inl (go true _ n he rfl (by simp [gtree, jccV, hk, he]))
-        | false => exact .inr (go false _ y he rfl (by simp [gtree, jccV, hk, he]))
+        cases he : jccV w c (a.ev ρ) (b.ev ρ) with
+        | true => exact .inl (go true _ n he rfl (by simp [gtree, hk, he]))
+        | false => exact .inr (go false _ y he rfl (by simp [gtree, hk, he]))
       · exact single h
     · exact single h
   · cases h

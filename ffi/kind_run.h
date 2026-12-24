@@ -194,7 +194,8 @@ static int kind_keep_input(const TrjittNativeCtx *c, KindStore *s, KindBefore *b
     return kind_keep(s, b, KIND_INPUT, in, from, n - from);
 }
 /* Keep a region, once, before anything in it changes: before the store or the system call that does it, or before a call into another program, which may own an account
- * that this program may not write. A region that begins where an account's data ends begins with the room. */
+ * that this program may not write. A region that begins where an account's data ends begins with the room: it is
+ * not kept if the host says that it is empty. To find out costs more than to keep it. */
 static int kind_keep_region(const TrjittNativeCtx *c, KindStore *s, KindBefore *b, uint32_t i) {
     KindRegion *g = kind_region(s, b) + i;
     if (g->done) return 1;
@@ -202,11 +203,11 @@ static int kind_keep_region(const TrjittNativeCtx *c, KindStore *s, KindBefore *
     if (g->lent) { g->lent = 0U; b->n_lent--; kind_table(s, b)[i].flags = TRJITT_EXT_REGION_WRITABLE; }
     const TrjittExtRegion *e = &c->ext_regions_ptr[i];
     uint64_t from = 0ULL;
-    if (e->len > TRJITT_KIND_ROOM) {
+    if (b->empty && e->len > TRJITT_KIND_ROOM) {
         const KindWalk *w = b->walk;
         uint32_t lo = 0U, hi = w->n_accounts;           /* the last account whose length lies before the region */
         while (lo < hi) { const uint32_t m = (lo + hi) / 2U; if (w->len_at[m] < e->vm_addr) lo = m + 1U; else hi = m; }
-        if (lo && w->len_at[lo - 1U] + 8ULL + w->len[lo - 1U] == e->vm_addr && (b->empty || kind_all_zero(e->host_ptr, TRJITT_KIND_ROOM))) {
+        if (lo && w->len_at[lo - 1U] + 8ULL + w->len[lo - 1U] == e->vm_addr) {
             kind_keep_zero(s, b, i, 0ULL, TRJITT_KIND_ROOM);
             from = TRJITT_KIND_ROOM;
         }

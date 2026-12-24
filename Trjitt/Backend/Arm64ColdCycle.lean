@@ -18,7 +18,7 @@ open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.A
 open Trjitt.Backend.Arm64Driver (ImageAt)
 open Trjitt.Backend.Arm64MemCallProofs (AtWord)
 open Trjitt.Backend.X64HostOracle (HostLayout HostSide)
-open Trjitt.Backend.X64ColdSim (ColdTok nopTok nop_view StreamAt runToks Straightened upd RefAt WordAt TokAt rhsOf regOf regOf_upd RegsIn aluEval AluFields tag64 tag32 endTag ldxTag stTag zero16 fields_alu64Imm fields_alu64Reg fields_alu32Imm
+open Trjitt.Backend.X64ColdSim (ColdTok nopTok nop_view StreamAt runToks runToks_ran Straightened upd RefAt WordAt TokAt rhsOf regOf regOf_upd RegsIn aluEval AluFields tag64 tag32 endTag ldxTag stTag zero16 fields_alu64Imm fields_alu64Reg fields_alu32Imm
   fields_alu32Reg fields_lddw fields_endian fields_ldx fields_stx fields_stImm coldAddr)
 open Trjitt.Backend.Arm64OpSimAlu (zext32_sext)
 open Trjitt.Backend.Arm64ByteOrder (rev16_low rev32_eq rev64_eq)
@@ -126,66 +126,126 @@ theorem to_word (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Gro
   refine (fetch_run I g0.wf Hd.image C.fetch C.word hr on h1).mono fun u ⟨G', hu, e1, e15, hs⟩ => ?_
   exact ⟨G', hu.weak (fun _ => rfl) hu.mem.symm (fun _ _ h => h), L.same hs (by decide), e1, e15, Hd.congr g0 hu.mem⟩
 
-/-- **Out of the loop**: out of compute, or at the end mark of a block's run. -/
+/-- The byte at the head of a word, as the loop reads it. -/
+theorem head_byte (I : ImageAt env base img) (g0 : Ground env sp fb) {q : Nat} {op : UInt8} (hop : CodeBuf.SliceAt img q [op]) (Hd : Held ver env sp fb lr HL m R E t) :
+    Memory.read_bytes 1 (base + BitVec.ofNat 64 q) t.mem = op.toBitVec := read_image I g0.wf Hd.image (n := 1) (by decide) (by
+  rw [show (ZellicX86.toBytesLE op.toBitVec 1).map Trjitt.Emit.X64Encoder.byteToU8 = [op] from congrArg (fun x => [x]) (UInt8.eq_of_toBitVec_eq (by
+    show (op.toBitVec >>> (8 * 0)).setWidth 8 = _
+    simp))]
+  exact hop)
+
+/-- **Out of the loop**, out of compute. -/
 theorem leave_loop (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) {q : Nat} {op : UInt8} (hop : CodeBuf.SliceAt img q [op]) (hmd : md ≠ 1#64) {v : Int64}
-    (hstop : v ≤ 0 ∨ op = 0 ∧ md = 0#64) (h : AtWordLabel ver env sp fb lr dep E base img HL m R pc md rf v.toBitVec rd q (T (lid n 25)) t) :
+    (hv : v ≤ 0) (h : AtWordLabel ver env sp fb lr dep E base img HL m R pc md rf v.toBitVec rd q (T (lid n 25)) t) :
     Go t (Cold ver env sp fb lr dep E base img HL m R pc md rf v.toBitVec rd (T (lid n 10))) := by
   obtain ⟨G, on, L, h1, h15, Hd⟩ := h
-  have hb : Memory.read_bytes 1 (base + BitVec.ofNat 64 q) t.mem = op.toBitVec := read_image I g0.wf Hd.image (n := 1) (by decide) (by
-    rw [show (ZellicX86.toBytesLE op.toBitVec 1).map Trjitt.Emit.X64Encoder.byteToU8 = [op] from congrArg (fun x => [x]) (UInt8.eq_of_toBitVec_eq (by
-      show (op.toBitVec >>> (8 * 0)).setWidth 8 = _
-      simp))]
-    exact hop)
-  refine (meter_run C.meter on h15 hb (by rw [show (Sy.G _ 3#5) = _ from L.md]; exact hmd) L.cu).mono fun u ⟨G1, _, hu⟩ => ?_
-  have fin : On base img (T (lid n 10)) ⟨G1, noF, t.mem⟩ u ∧ Same [5#5] G G1 → Cold ver env sp fb lr dep E base img HL m R pc md rf v.toBitVec rd (T (lid n 10)) u := fun ⟨hu, hs⟩ =>
-    ⟨G1, hu.weak (fun _ => rfl) hu.mem.symm (fun _ _ h => h), L.same hs (by decide), (hs _ (by decide)).trans h1, Hd.congr g0 hu.mem⟩
-  by_cases hv : v ≤ 0
-  · rw [ite_eq_left hv] at hu; exact fin hu
-  · obtain ⟨h0, h3⟩ := hstop.resolve_left hv
-    rw [ite_eq_right hv, ite_eq_left h0, ite_eq_right (fun h => h.2 (by rw [show (Sy.G _ 3#5) = _ from L.md]; exact h3))] at hu
-    exact fin hu
+  refine (meter_run C.meter on h15 (head_byte I g0 hop Hd) (by rw [show (Sy.G _ 3#5) = _ from L.md]; exact hmd) L.cu).mono fun u ⟨G1, _, hu⟩ => ?_
+  rw [ite_eq_left hv] at hu
+  obtain ⟨hu, hs⟩ := hu
+  exact ⟨G1, hu.weak (fun _ => rfl) hu.mem.symm (fun _ _ h => h), L.same hs (by decide), (hs _ (by decide)).trans h1, Hd.congr g0 hu.mem⟩
+
+/-- **Out of the loop** at the end mark of a metered run, with units left: back to the caller. -/
+theorem end_loop (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) {q : Nat} (hop : CodeBuf.SliceAt img q [0]) {v : Int64} (hv : ¬ v ≤ 0)
+    (h : AtWordLabel ver env sp fb lr dep E base img HL m R pc 0#64 rf v.toBitVec rd q (T (lid n 25)) t) :
+    Go t (Cold ver env sp fb lr dep E base img HL m R pc 0#64 rf v.toBitVec rd (T (lid n 9))) := by
+  obtain ⟨G, on, L, h1, h15, Hd⟩ := h
+  refine (meter_run C.meter on h15 (head_byte I g0 hop Hd) (by rw [show (Sy.G _ 3#5) = _ from L.md]; decide) L.cu).mono fun u ⟨G1, _, hu⟩ => ?_
+  rw [ite_eq_right hv, ite_eq_left rfl, ite_eq_right (fun h => h.2 (by rw [show (Sy.G _ 3#5) = _ from L.md]))] at hu
+  obtain ⟨hu, hs⟩ := hu
+  exact ⟨G1, hu.weak (fun _ => rfl) hu.mem.symm (fun _ _ h => h), L.same hs (by decide), (hs _ (by decide)).trans h1, Hd.congr g0 hu.mem⟩
+
+/-- Where a metered run over the words of a block is behind them: back at its caller if units are left, or at the guest's halt. -/
+def Metered (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (HL : HostLayout) (rf : BitVec 64) :
+    PackedStepOutcome → ArmState → Prop
+  | .cont st', t => ∃ HL' rd', HL'.flatPtr = HL.flatPtr ∧ Cold ver env sp fb lr dep E base img HL' st'.vm.mem (regOf st'.vm) st'.vm.pc 0#64 rf st'.vm.cu.toBitVec rd' (T (lid n (if st'.vm.cu ≤ 0 then 10 else 9))) t
+  | .halt code vm, t => ∃ HL' m' rd' j, HaltLabel code j ∧ Cold ver env sp fb lr dep E base img HL' m' (regOf vm) vm.pc 0#64 rf vm.cu.toBitVec rd' (T (lid n j)) t
+  | _, _ => False
 
 /-- **A cold run** of a block's words: it ends where the guest's run over them does. -/
 theorem cold_run (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {prog : PackedIrProg}
     (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {toks : List Token} {rp : Nat} (hS : StreamAt img (4 * T P.pool) toks rp) :
     ∀ {st : PackedIrState} {HL : HostLayout} {t : ArmState}, (∀ t ∈ toks, ColdTok ver t) → 11 ≤ st.vm.regs.size →
     Cold ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc 0#64 rf st.vm.cu.toBitVec (base + BitVec.ofNat 64 rp) (T (lid n 0)) t →
-    OGo H g t (fun t' => ∃ code vm HL' m' rd' j, replay prog sys toks st = .halt code vm ∧ HaltLabel code j ∧
-      Cold ver env sp fb lr dep E base img HL' m' (regOf vm) vm.pc 0#64 rf vm.cu.toBitVec rd' (T (lid n j)) t') := by
+    OGo H g t (Metered ver env sp fb lr dep E base img T n HL rf (runToks prog sys toks st)) := by
   induction hS with
   | @stop rp rp' hr h0 =>
     intro st HL t _ _ h
-    refine (Go.trans (to_word C I g0 hr h) fun u hu => leave_loop C I g0 (op := 0) h0 (by decide) (.inr ⟨rfl, rfl⟩) hu).lift.mono fun u hu => ?_
-    exact ⟨_, _, HL, _, _, 10, rfl, .inl ⟨rfl, rfl⟩, hu⟩
+    by_cases hz : st.vm.cu ≤ 0
+    · refine (Go.trans (to_word C I g0 hr h) fun u hu => leave_loop C I g0 (op := 0) h0 (by decide) hz hu).lift.mono fun u hu => ⟨HL, base + BitVec.ofNat 64 rp', rfl, by rw [ite_eq_left hz]; exact hu⟩
+    · refine (Go.trans (to_word C I g0 hr h) fun u hu => end_loop C I g0 h0 hz hu).lift.mono fun u hu => ⟨HL, base + BitVec.ofNat 64 rp', rfl, by rw [ite_eq_right hz]; exact hu⟩
   | @next tok rest rp i rp' hr hT _ ih =>
     intro st HL t htoks hsz h
     have ht := htoks tok List.mem_cons_self
     refine OGo.trans (to_word C I g0 hr h).lift fun u hu => ?_
     by_cases hz : st.vm.cu ≤ 0
-    · have hrun : replay prog sys (tok :: rest) st = .halt .outOfCompute st.vm := by simp only [replay, stepToken, hz, ↓reduceIte]
-      exact (leave_loop C I g0 hT.word.opc (by decide) (.inl hz) hu).lift.mono fun u2 hu2 => ⟨_, _, HL, _, _, 10, hrun, .inl ⟨rfl, rfl⟩, hu2⟩
+    · have hrun : runToks prog sys (tok :: rest) st = .halt .outOfCompute st.vm := by simp only [runToks, stepToken, hz, ↓reduceIte]
+      rw [hrun]
+      exact (leave_loop C I g0 hT.word.opc (by decide) hz hu).lift.mono fun u2 hu2 => ⟨HL, _, _, 10, .inl ⟨rfl, rfl⟩, hu2⟩
     refine OGo.trans (word_run hs C I g0 Hp hver hgap ht hsz (by decide) hT hz false hu) fun u2 h2 => ?_
     have hg := Trjitt.Backend.X64ColdSim.ColdTok.step (p := prog) (hver ▸ ht) sys st
     cases ho : stepToken prog sys tok st false with
     | cont st' =>
       rw [ho] at h2 hg
-      obtain ⟨HL1, -, h2⟩ := h2
+      obtain ⟨HL1, eL, h2⟩ := h2
       obtain ⟨-, -, g2, -, -, -⟩ : _ ∧ Straightened st st' := hg
-      have hrun : replay prog sys (tok :: rest) st = replay prog sys rest st' := by simp only [replay, ho]
+      have hrun : runToks prog sys (tok :: rest) st = runToks prog sys rest st' := by simp only [runToks, ho]
       rw [hrun]
       refine OGo.trans (again_run C.next g0 h2).lift fun u3 h3 => ?_
       rw [ite_eq_right (fun h => absurd h.2 (by decide))] at h3
-      exact ih (fun t ht => htoks t (List.mem_cons_of_mem _ ht)) (by rw [g2]; exact hsz) h3
+      refine (ih (fun t ht => htoks t (List.mem_cons_of_mem _ ht)) (by rw [g2]; exact hsz) h3).mono fun u5 h5 => ?_
+      revert h5
+      cases runToks prog sys rest st' with
+      | cont st2 => rintro ⟨HL2, rd2, a, b⟩; exact ⟨HL2, rd2, a.trans eL, b⟩
+      | halt => exact id
+      | contSpan => exact id
+      | haltSpan => exact id
     | halt code vm =>
       rw [ho] at h2
       obtain ⟨e1, e2, e3, HL', j, hj, h2⟩ := h2
-      have hrun : replay prog sys (tok :: rest) st = .halt code vm := by simp only [replay, ho]
-      refine ⟨0, u2, .zero _, code, vm, HL', st.vm.mem, base + BitVec.ofNat 64 rp', j, hrun, ?_, ?_⟩
+      have hrun : runToks prog sys (tok :: rest) st = .halt code vm := by simp only [runToks, ho]
+      rw [hrun]
+      refine ⟨0, u2, .zero _, HL', st.vm.mem, base + BitVec.ofNat 64 rp', j, ?_, ?_⟩
       · rcases hj with ⟨a, b⟩ | ⟨a, b⟩
         · exact .inr (.inl ⟨a, b⟩)
         · exact .inr (.inr ⟨a, b⟩)
       · rw [show regOf vm = regOf st.vm from by unfold regOf; rw [e1], e2]; exact h2
     | _ => rw [ho] at hg; exact hg.elim
+
+/-- `replay` halts behind the last word where `runToks` goes on, and is `runToks` otherwise. -/
+theorem replay_runToks {prog : PackedIrProg} : ∀ (toks : List Token) (st : PackedIrState),
+    (∀ st', runToks prog sys toks st = .cont st' → replay prog sys toks st = .halt .outOfCompute st'.vm) ∧
+    ∀ code vm, runToks prog sys toks st = .halt code vm → replay prog sys toks st = .halt code vm
+  | [], st => ⟨fun st' h => by cases h; rfl, fun _ _ h => by cases h⟩
+  | tok :: rest, st => by
+    simp only [replay, runToks]
+    cases stepToken prog sys tok st false with
+    | cont s => exact replay_runToks rest s
+    | halt c v => exact ⟨fun _ h => (by cases h), fun _ _ h => (by cases h; rfl)⟩
+    | contSpan => exact ⟨fun _ h => (by cases h), fun _ _ h => (by cases h)⟩
+    | haltSpan => exact ⟨fun _ h => (by cases h), fun _ _ h => (by cases h)⟩
+
+/-- **A guest that cannot pay for all of the words** halts among them or behind the last. -/
+theorem cold_halts (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {prog : PackedIrProg}
+    (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {toks : List Token} {rp : Nat} (hS : StreamAt img (4 * T P.pool) toks rp)
+    {st : PackedIrState} {HL : HostLayout} {t : ArmState} (htoks : ∀ t ∈ toks, ColdTok ver t) (hsz : 11 ≤ st.vm.regs.size) (hfew : st.vm.cu.toInt ≤ toks.length)
+    (h : Cold ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc 0#64 rf st.vm.cu.toBitVec (base + BitVec.ofNat 64 rp) (T (lid n 0)) t) :
+    OGo H g t (fun t' => ∃ code vm HL' m' rd' j, replay prog sys toks st = .halt code vm ∧ HaltLabel code j ∧
+      Cold ver env sp fb lr dep E base img HL' m' (regOf vm) vm.pc 0#64 rf vm.cu.toBitVec rd' (T (lid n j)) t') := by
+  refine (cold_run hs C I g0 Hp hver hgap hS htoks hsz h).mono fun u hu => ?_
+  have e := replay_runToks (sys := sys) (prog := prog) toks st
+  cases hr : runToks prog sys toks st with
+  | cont st' =>
+    rw [hr] at hu
+    obtain ⟨HL', rd', -, hu⟩ := hu
+    have hcu := (runToks_ran sys (by rw [hver]; exact htoks) hr).cu
+    rw [ite_eq_left (by rw [Int64.le_iff_toInt_le, Int64.toInt_zero]; omega)] at hu
+    exact ⟨_, _, HL', _, rd', 10, e.1 _ hr, .inl ⟨rfl, rfl⟩, hu⟩
+  | halt code vm =>
+    rw [hr] at hu
+    obtain ⟨HL', m', rd', j, hj, hu⟩ := hu
+    exact ⟨_, _, HL', m', rd', j, e.2 _ _ hr, hj, hu⟩
+  | contSpan => rw [hr] at hu; exact hu.elim
+  | haltSpan => rw [hr] at hu; exact hu.elim
 
 end
 

@@ -40,19 +40,13 @@ These theorems are about the bytes the production emitters write, run from the C
 - **Every unoptimized program.** [`lifted_universal_tx_run_mem`](Trjitt/Backend/X64LiftedRun.lean) evaluates no check at all, for every version and every entry the verifier accepts. v1 and v2 programs may move `r10` out of the stack and make system calls there. Short loops that the x86-64 emitter unrolls are included ([`spin_loop_run`](Trjitt/Backend/X64LoopSuperblockWitness.lean)).
 - **Nothing left to assume, for a small program.** [`windowed_run`](Trjitt/Backend/X64WindowWitness.lean) takes a seven-slot program and proves its image right for every meter and every register value; the kernel evaluates the compiler. [`pair_run`](Trjitt/Backend/X64PairWitness.lean) follows an optimized program that stores two words into a copy-on-write account, up to the caller who finds them there.
 
-### On ARM64 there is still a check at compile time
+### No block is checked at compile time
 
-On x86-64 the planner makes only what the simulation proof covers. [`covered_of_planned`](Trjitt/Backend/X64PlannedCover.lean) says so of every program in the contract, with its blocks laid out in any order, so nothing is checked when a program is compiled. On ARM64 the proof covers most of what the optimizers write and not all of it, and the compiler evaluates a proved check on each block of an optimized program (`fastB`). A program that passes is compiled as it is. In any other, the memory operations of the rejected blocks are written out as plain checked accesses, the rest stays optimized, and the check runs again. A proof carries the simulation back to the optimized program ([`Arm64TargetCompile`](Trjitt/Backend/Arm64TargetCompile.lean)).
+The planner makes only what the simulation proofs cover. `covered_of_planned` ([x86-64](Trjitt/Backend/X64PlannedCover.lean), [ARM64](Trjitt/Backend/Arm64PlannedCover.lean)) says so of the programs in the contract, with their blocks laid out in any order, so the compilers look at no block to decide whether the proof applies.
 
-Blocks of mainnet's SPL Token the proof covers today:
+ARM64 leaves out two cases, and [`compileArm64Target`](Trjitt/Backend/Arm64Cover.lean) tests for them. One is a comparison of two public keys that `Full` fused into one operation. The other is an image over 1 MiB with a conditional branch that does not reach its target. Such a program is compiled from its text, without the optimizer, and the theorem covers that image. Neither case occurs in 388 mainnet programs, `Quick` or `Full`: no fused comparison, and every branch reaches, in images of up to 23 MB. That is a count by the compiled compiler, not a theorem.
 
-| Compiled as | x86-64 | ARM64 |
-| :--- | :---: | :---: |
-| Unoptimized | `3,546 / 3,546` | `3,546 / 3,546` |
-| `Quick` (`optimizePackedQuick`) | `3,546 / 3,546` | `3,546 / 3,546` |
-| `Full` (`optimizePackedFusedFull`) | `3,644 / 3,644` | `3,474 / 3,644` |
-
-These counts are native evaluations of a check that is proved sound. They are not themselves kernel theorems. For a program that passes whole, `quick_solana_run_mem` and `full_solana_run_mem` add the transaction and its final memory to the statement; programs with `callx` are included on both targets.
+For a program that is not one of these, `quick_solana_run_mem` and `full_solana_run_mem` add the transaction and its final memory to the statement; programs with `callx` are included on both targets.
 
 ### What the proofs caught
 
@@ -314,13 +308,12 @@ Slot `482,653,434`, 106 programs, warm, one Zen 5 core at `4.000 GHz` ([docs/mai
 
 ### What is open
 
-1. **ARM64 without a check.** On x86-64 every planned program is proved to be covered. On ARM64 the compiler still checks, and writes out the blocks it cannot cover.
-2. **ARM64, `Full`.** `170` of SPL Token's `3,644` blocks are compiled with their memory operations written out: `115` hand their windows to the next block, `43` hold a paired load behind a window check, and `12` replay a slice in a native copy. Unrolled loops are not covered on ARM64.
-3. **An instance of `VerifiedTarget` on ARM64** for arbitrary programs of the intermediate form. The pipelines' outputs have the statement. `EndToEnd.lean` takes the instance as a parameter.
-4. **The edges of the contract.** [`X64ContractGaps`](Trjitt/Backend/X64ContractGaps.lean) has a witness for each clause: handlers that change `r10` while halting, programs whose `callx` returns to no block start, and a call depth of zero are outside. The verifier and both pipelines establish the clauses on programs.
-5. **`Lazy`, `Compact` and the 8-lane compiler, end to end.** They are tested against the interpreter and mainnet recordings. `Compact` needs `Lazy` for this: a block that the remaining units do not cover runs in a fragment that the host compiles then, one instruction at a time, in memory outside the image.
-6. **Calls into other programs**, in the theorems about native code. The checker of synthesized traces does follow them, on the reference semantics.
-7. **Everything around the generated code** is trusted and tested, not proved: the C runtime (`ffi/*.c`: pages, threads, system-call trampolines), the engines in `sim/`, the Rust adapters, the GLSL in `gpu/`, Mesa and the GPU drivers. The host contracts in Lean are shown to be satisfiable by model hosts, not by the C code.
+1. **ARM64, two cases.** A fused comparison of two public keys has no proof on ARM64, and its cold path is known to be wrong. That conditional branches reach in an image over 1 MiB is tested for each image and not proved. A program with either is compiled without the optimizer.
+2. **An instance of `VerifiedTarget` on ARM64** for arbitrary programs of the intermediate form. The pipelines' outputs have the statement. `EndToEnd.lean` takes the instance as a parameter.
+3. **The edges of the contract.** [`X64ContractGaps`](Trjitt/Backend/X64ContractGaps.lean) has a witness for each clause: handlers that change `r10` while halting, programs whose `callx` returns to no block start, and a call depth of zero are outside. The verifier and both pipelines establish the clauses on programs.
+4. **`Lazy`, `Compact` and the 8-lane compiler, end to end.** They are tested against the interpreter and mainnet recordings. `Compact` needs `Lazy` for this: a block that the remaining units do not cover runs in a fragment that the host compiles then, one instruction at a time, in memory outside the image.
+5. **Calls into other programs**, in the theorems about native code. The checker of synthesized traces does follow them, on the reference semantics.
+6. **Everything around the generated code** is trusted and tested, not proved: the C runtime (`ffi/*.c`: pages, threads, system-call trampolines), the engines in `sim/`, the Rust adapters, the GLSL in `gpu/`, Mesa and the GPU drivers. The host contracts in Lean are shown to be satisfiable by model hosts, not by the C code.
 
 ---
 

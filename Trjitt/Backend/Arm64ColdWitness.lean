@@ -15,7 +15,7 @@ namespace Trjitt.Backend.Arm64ProgramWitness
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation Trjitt.Backend.TargetCfgSim
 open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64CoverCheck
-open Trjitt.Backend.Arm64Cold (stepperB coldB)
+open Trjitt.Backend.Arm64PlannedCover (covered_of_laid keyFree_sound)
 
 namespace ColdDiv
 
@@ -35,7 +35,7 @@ theorem shape : plan.blocks.map (fun b => (b.startPc, b.endPc, b.blockMaxCu)) = 
 theorem output_size : (fin ir plan).1.bytes.size < 2 ^ 20 := by decide +kernel
 
 /-- No stub serves the block: its underfunded entry needs the stepper, and the image holds it. -/
-theorem needs_stepper : brokeB ir plan 0 = false ∧ coldB ir plan 0 = true ∧ (cold ir plan).stepN = 1 := by decide +kernel
+theorem needs_stepper : (cold ir plan).stepN = 1 := by decide +kernel
 
 theorem targetWf : TargetIrWf ir :=
   verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v0) _ verified (by decide +kernel)
@@ -43,15 +43,13 @@ theorem targetWf : TargetIrWf ir :=
 theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
 
 theorem covered (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) : Covered ir plan :=
-  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (fun h => absurd h frameless) (by decide +kernel)
-    (by unfold outputOk; rw [reloc]; decide +kernel)
-
-theorem served : stepperB ir plan = true := by decide +kernel
+  covered_of_laid targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (by decide +kernel) (keyFree_sound (by decide +kernel))
+    (by rw [output_eq]; unfold outputOk; rw [reloc]; decide +kernel)
 
 /-- **The compiled division runs as the guest does**, for every meter and every value of `r0..r9`. -/
 theorem div_run (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run (covered reloc) served (image_small output_size) (by decide +kernel) hsys hwf
+  checked_run (covered reloc) (image_small output_size) (by decide +kernel) hsys hwf
     fuel ra S (fun h => absurd h frameless) hrun
 
 end ColdDiv
@@ -74,7 +72,7 @@ theorem shape : plan.blocks.map (fun b => (b.startPc, b.endPc, b.blockMaxCu)) = 
 theorem output_size : (fin ir plan).1.bytes.size < 2 ^ 20 := by decide +kernel
 
 /-- No stub serves the block: its underfunded entry needs the stepper, and the image holds it. -/
-theorem needs_stepper : brokeB ir plan 0 = false ∧ coldB ir plan 0 = true ∧ (cold ir plan).stepN = 1 := by decide +kernel
+theorem needs_stepper : (cold ir plan).stepN = 1 := by decide +kernel
 
 theorem targetWf : TargetIrWf ir :=
   verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v0) _ verified (by decide +kernel)
@@ -82,15 +80,13 @@ theorem targetWf : TargetIrWf ir :=
 theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
 
 theorem covered (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) : Covered ir plan :=
-  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (fun h => absurd h frameless) (by decide +kernel)
-    (by unfold outputOk; rw [reloc]; decide +kernel)
-
-theorem served : stepperB ir plan = true := by decide +kernel
+  covered_of_laid targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (by decide +kernel) (keyFree_sound (by decide +kernel))
+    (by rw [output_eq]; unfold outputOk; rw [reloc]; decide +kernel)
 
 /-- **The compiled store runs as the guest does**, for every meter and every value of `r0..r9`. -/
 theorem store_run (reloc : relocOk (fin ir plan).1 (fin ir plan).2 = true) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run (covered reloc) served (image_small output_size) (by decide +kernel) hsys hwf
+  checked_run (covered reloc) (image_small output_size) (by decide +kernel) hsys hwf
     fuel ra S (fun h => absurd h frameless) hrun
 
 end ColdStore

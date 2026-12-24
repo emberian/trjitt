@@ -19,7 +19,6 @@ open_private Trjitt.Backend.Arm64ColdStepper.emitArm64ColdCase Trjitt.Backend.Ar
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu64Cases Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu32Cases
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdMemAndEndianCases Trjitt.Backend.Arm64ColdStepper.emitArm64RefreshFrameTop
   from Trjitt.Backend.Arm64ColdStepper
-open_private Trjitt.Backend.Arm64Emit.emitColdSlowOpToBuf from Trjitt.Backend.Arm64Emit
 
 set_option synthInstance.maxSize 4000000
 set_option synthInstance.maxHeartbeats 2000000
@@ -142,12 +141,28 @@ end Inst
 
 /-! ## Cold blocks and stubs -/
 
+theorem grew_rungs : ∀ (l : List (Nat × Nat)) (b : CodeBuf), Grew b (emitRungsToBuf b l)
+  | [], b => .refl b
+  | _ :: l, b => Grew.trans (by infer_instance) (grew_rungs l _)
+
 section Cold
 variable {a b : CodeBuf} [g : Grew a b]
 include g
 
-instance (ir : PackedIrProg) (e : EmitEnv) (pc : Nat) (op : IrOpView) : Grew a (emitColdSlowOpToBuf b ir e pc op) := by
-  unfold emitColdSlowOpToBuf; grow
+instance (l : List (Nat × Nat)) : Grew a (emitRungsToBuf b l) := g.trans (grew_rungs l b)
+instance (l : List (Nat × Nat)) (t : UInt32) : Grew a (emitSettleToBuf b l t) := by unfold emitSettleToBuf; grow
+instance (ct ca : Nat) (l : List (Nat × Nat)) (t : UInt32) : Grew a (emitPriceToBuf b ct ca l t) := by unfold emitPriceToBuf; grow
+instance (c pc : Nat) (t : UInt32) : Grew a (emitPaidToBuf b c pc t) := by unfold emitPaidToBuf; grow
+instance (pc : Nat) (t : UInt32) : Grew a (emitDoorToBuf b pc t) := by unfold emitDoorToBuf; grow
+instance (pc : Nat) (t : UInt32) : Grew a (emitEmptyToBuf b pc t) := by unfold emitEmptyToBuf; grow
+instance (op : IrOpView) (pc : Nat) (t inv last : UInt32) : Grew a (emitLastToBuf b op pc t inv last) := by unfold emitLastToBuf; split <;> infer_instance
+instance (c : Nat) : Grew a (emitRefundToBuf b c) := by unfold emitRefundToBuf; grow
+instance (i t : UInt32) : Grew a (emitArm64CompactDeoptStub b i t) := by unfold emitArm64CompactDeoptStub; grow
+instance (ir : PackedIrProg) (e : EmitEnv) (pc : Nat) (op : IrOpView) : Grew a (emitMeteredToBuf b ir e pc op) := by
+  unfold emitMeteredToBuf
+  cases op
+  case macroOp => dsimp only; split <;> infer_instance
+  all_goals infer_instance
 
 end Cold
 
@@ -157,46 +172,6 @@ theorem grew_foldl {α : Type} {a : CodeBuf} (f : CodeBuf → α → CodeBuf) (h
   | nil => exact fun _ h => h
   | cons x l ih => exact fun b hb => ih _ (hb.trans (h b x))
 
-instance grew_range {a b : CodeBuf} [g : Grew a b] {f : Nat → CodeBuf → CodeBuf} [h : ∀ k b, Grew b (f k b)] (n m : Nat) :
-    Grew a (Id.run (forIn [n : m] b fun k s => pure (.yield (f k s)))) := by
-  rw [Std.Legacy.Range.forIn_eq_forIn_range']
-  generalize List.range' _ _ _ = l
-  induction l generalizing b with
-  | nil => exact g
-  | cons x l ih => rw [List.forIn_cons]; exact ih (g := g.trans (h x b))
-
-theorem grew_replay (ir : PackedIrProg) (e : EmitEnv) (stop : Nat) :
-    ∀ (fuel : Nat) (b : CodeBuf) (pc : Nat), Grew b (emitColdOocBlockToBuf.replay ir e stop b pc fuel) := by
-  intro fuel
-  induction fuel with
-  | zero => intro b pc; unfold emitColdOocBlockToBuf.replay; infer_instance
-  | succ n ih =>
-    intro b pc
-    unfold emitColdOocBlockToBuf.replay
-    dsimp only
-    split
-    · infer_instance
-    split
-    · infer_instance
-    split
-    · exact Grew.trans inferInstance (ih _ _)
-    split
-    · exact Grew.trans inferInstance (ih _ _)
-    · split
-      · exact Grew.trans inferInstance (ih _ _)
-      · infer_instance
-    · split
-      · exact Grew.trans inferInstance (ih _ _)
-      · infer_instance
-    · refine Grew.trans ?_ (ih _ _)
-      simp only [bind_pure]
-      have key : ∀ x y w, Grew x y → Grew x (emitColdSlowOpToBuf (y.emitArm64Word w) ir e pc (ir.getSlot pc)) :=
-        fun _ _ _ _ => inferInstance
-      refine key _ _ _ ?_
-      split <;> repeat' (first | infer_instance | split)
-    · infer_instance
-
-#trjitt_verify_axioms grew_replay
-#trjitt_verify_axioms grew_range
+#trjitt_verify_axioms grew_rungs
 
 end Trjitt.Backend.Arm64Driver

@@ -778,12 +778,12 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
   let buf := buf.emitArm64Word (encCmpImm64 xCu 0#12)
   let buf := emitBcondToTarget buf Cond.le lblHaltOoc true
   let buf := emitCbnzToTarget buf 5#5 lblSubCuDecode true
-  -- `rawOpc == 0` (`END`) and `xCu > 0`:
+  -- `rawOpc == 0` (`END`) and `xCu > 0`: a metered run goes back to its caller with the units that are left.
   let buf :=
     match midCfg? with
-    | none => emitBToTarget buf lblHaltOoc
+    | none => emitBToTarget buf lblDeoptDone
     | some _ =>
-      let b1 := emitCbzToTarget buf 3#5 lblHaltOoc true
+      let b1 := emitCbzToTarget buf 3#5 lblDeoptDone true
       emitBToTarget b1 lblMidJumpPc
   let o := o.set! lblSubCuDecode.toNat buf.bytes.size.toUInt32
   let buf := buf.emitArm64Word (encodeSubImm64 xCu xCu 1#12)

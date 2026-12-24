@@ -141,9 +141,9 @@ theorem replay_run (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageA
     | contSpan => rw [ho] at hg; exact hg.elim
     | haltSpan => rw [ho] at hg; exact hg.elim
 
-/-- **Back to the caller of a replay**, with the guest in its registers and the frame pointer of its `r10`. -/
-theorem replay_back (N : HaltAt base img T n P) (g0 : Ground env sp fb) {j : Nat} (hlr : lr = wordAddr base j)
-    (h : Cold ver env sp fb lr dep E base img HL m R pc 1#64 rf mc rd (T (lid n 9)) t) :
+/-- **Back to the caller of a run**, with the guest in its registers and the frame pointer of its `r10`. -/
+theorem replay_back (N : HaltAt base img T n P) (g0 : Ground env sp fb) {j : Nat} {md : BitVec 64} (hlr : lr = wordAddr base j)
+    (h : Cold ver env sp fb lr dep E base img HL m R pc md rf mc rd (T (lid n 9)) t) :
     Go t (fun u => ∃ G', On base img j ⟨G', noF, u.mem⟩ u ∧ Outside ver env sp fb lr dep E HL m R mc G' u ∧ G' 20#5 = topOf HL P.fixed (R 10)) := by
   obtain ⟨k, C⟩ := N.back
   unfold backL at C

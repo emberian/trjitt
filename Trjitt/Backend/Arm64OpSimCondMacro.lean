@@ -76,61 +76,33 @@ theorem refund_eq {cT cA : UInt8} (h1 : cT ≠ 0) (h2 : cA ≠ 0) (t : Bool) :
 def ShortStep (base : BitVec 64) (img : ByteArray) (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) (s : ArmState) (M n next j : Nat) : Prop :=
   ∃ c, c ≤ M ∧ SpanStep Quiet base img ir sys st s c n next j
 
-/-- **Every macro of the list**, wherever its words sit in the relocated image. -/
-theorem sim_condMacro (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
-    {st : PackedIrState} {s : ArmState} (hwf : OperandWf ir) (hm : condSlot (ir.getSlot st.vm.pc) = true) (hsize : 11 ≤ st.vm.regs.size)
-    (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
-    (hfund : (((ir.getSlot st.vm.pc).maxCu : Nat) : Int) ≤ st.vm.cu.toInt) (hrel : Boundary s st (n + (ir.getSlot st.vm.pc).maxCu))
-    (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b env st.vm.pc (ir.getSlot st.vm.pc)) cb)
+/-- What the words of a selecting macro leave: the selected value in its register, and on the meter what the prices `cT` and `cA` in those words give back for the
+    outcome `taken`. These are the prices of the emitted words, which need not be the guest's. -/
+structure CondRan (base : BitVec 64) (img : ByteArray) (vm : VmState) (s : ArmState) (kind : MacroKind) (cT cA r0 r1 r2 r3 : UInt8) (a0 a1 : UInt32) (j : Nat) (v : UInt64) (taken : Bool) (m : UInt32)
+    (t : ArmState) : Prop where
+  dst    : r0.toNat < 10
+  prices : cT ≠ 0 ∧ cA ≠ 0
+  guest  : MacroCond vm kind r1 r2 r3 a0 a1 v taken
+  free   : Scratch m
+  keeps  : ∀ j, j < 11 → j ≠ r0.toNat → Spares m (sbpfGpr j)
+  frame  : Arm64Frame defaultZoneMap m 0 s t
+  at'    : AtWord base img j t
+  value  : r (.GPR (gprOf r0)) t = v.toBitVec
+  cu     : r (.GPR xCu) t = r (.GPR xCu) s + expectedCuRefund taken cT cA
+
+/-- **The words of a selecting macro**, wherever they sit in the relocated image, whatever the meter holds. -/
+theorem condMacro_run (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i n pc : Nat} {st : PackedIrState} {s : ArmState} {kind : MacroKind} {span cT cA r0 r1 r2 r3 : UInt8}
+    {a0 a1 : UInt32} (hok : macroOperandOk kind cT cA r0 r1 r2 r3 a0 = true) (hm : condSlot (.macroOp kind span cT cA r0 r1 r2 r3 a0 a1) = true) (hrel : Boundary s st n)
+    (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b env pc (.macroOp kind span cT cA r0 r1 r2 r3 a0 a1)) cb)
     (hat : AtWord base (applyArm64Fixups cb offs) i s) :
-    ShortStep base (applyArm64Fixups cb offs) ir sys st s (ir.getSlot st.vm.pc).maxCu n (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)
-      (i + measureOpWords env st.vm.pc (ir.getSlot st.vm.pc)) := by
-  have hok := hwf _ hpc
-  generalize hop : ir.getSlot st.vm.pc = op at hm hok hfund hrel ext ⊢
-  have hcu : ¬ st.vm.cu ≤ 0 := by
-    have := (condSlot_meta hm).2.2
-    rw [Int64.le_iff_toInt_le]
-    show ¬ st.vm.cu.toInt ≤ 0
-    omega
-  cases op with
-  | macroOp kind span cT cA r0 r1 r2 r3 a0 a1 =>
-    simp only [IrOpView.operandOk, Bool.and_eq_true] at hok
-    obtain ⟨⟨hok, -⟩, -⟩ := hok
-    -- from the host's result to the slot
+    ∃ v taken m t, StepN arm64HostMachine (measureOpWords env pc (.macroOp kind span cT cA r0 r1 r2 r3 a0 a1)) s t ∧
+      CondRan base (applyArm64Fixups cb offs) st.vm s kind cT cA r0 r1 r2 r3 a0 a1 (i + measureOpWords env pc (.macroOp kind span cT cA r0 r1 r2 r3 a0 a1)) v taken m t := by
     have finish : ∀ {v : UInt64} {taken : Bool} {m : UInt32} {W : Nat}, r0.toNat < 10 → cT ≠ 0 → cA ≠ 0 → MacroCond st.vm kind r1 r2 r3 a0 a1 v taken →
         Scratch m → (∀ j, j < 11 → j ≠ r0.toNat → Spares m (sbpfGpr j)) →
         (∃ t, StepN arm64HostMachine W s t ∧ Arm64Frame defaultZoneMap m 0 s t ∧ AtWord base (applyArm64Fixups cb offs) (i + W) t ∧
           r (.GPR (gprOf r0)) t = v.toBitVec ∧ r (.GPR xCu) t = r (.GPR xCu) s + expectedCuRefund taken cT cA) →
-        ShortStep base (applyArm64Fixups cb offs) ir sys st s (IrOpView.macroOp kind span cT cA r0 r1 r2 r3 a0 a1).maxCu n
-          (st.vm.pc + (IrOpView.macroOp kind span cT cA r0 r1 r2 r3 a0 a1).slotSpan) (i + W) := by
-      intro v taken m W h0 n1 n2 hmc hsc hsp ⟨t, run, hf, ht, hv, hc⟩
-      have hle := macroCost_le cT cA taken
-      have hfund : ((max (decodeMacroCu cT) (decodeMacroCu cA) : Nat) : Int) ≤ st.vm.cu.toInt := hfund
-      have hrel : Boundary s st (n + max (decodeMacroCu cT) (decodeMacroCu cA)) := hrel
-      refine ⟨_, hle, wroteSpan st r0 v (st.vm.pc + (if span == 0 then 1 else span.toNat)) (if taken then decodeMacroCu cT else decodeMacroCu cA), t, W,
-        guest_macroCond hmc hcu hpc hcold hop (by omega), rfl, rfl, by simp [wroteSpan, PackedIrState.setReg, VmState.setReg], rfl, run, ?_, ht, quietFrame hf hsc rfl, rfl, rfl,
-        vmState_getReg_setReg_ne _ r0 10 v (fun h => by rw [← h] at h0; exact absurd h0 (by decide))⟩
-      refine ⟨hf.err, ?_, fun k => ?_⟩
-      · rw [hc, hrel.2.1, refund_eq n1 n2 taken]
-        exact cu_refund_span st.vm.cu n _ _ hle
-      · by_cases hk : k.val = r0.toNat
-        · have hreg : k.val.toUInt8 = r0 := by
-            apply UInt8.toNat_inj.mp
-            show (UInt8.ofNat k.val).toNat = r0.toNat
-            rw [UInt8.toNat_ofNat', hk]
-            exact Nat.mod_eq_of_lt (by omega)
-          have e : (wroteSpan st r0 v (st.vm.pc + (if span == 0 then 1 else span.toNat)) (if taken then decodeMacroCu cT else decodeMacroCu cA)).vm.getReg k.val.toUInt8 = v := by
-            rw [hreg]; exact vmState_getReg_setReg_self _ r0 v (by show r0.toNat < st.vm.regs.size; omega)
-          rw [e, hk]; exact hv
-        · have hne : k.val.toUInt8 ≠ r0 := fun h => hk (by
-            rw [← h]
-            show k.val = (UInt8.ofNat k.val).toNat
-            rw [UInt8.toNat_ofNat']
-            exact (Nat.mod_eq_of_lt (by omega)).symm)
-          have e : (wroteSpan st r0 v (st.vm.pc + (if span == 0 then 1 else span.toNat)) (if taken then decodeMacroCu cT else decodeMacroCu cA)).vm.getReg k.val.toUInt8 =
-              st.vm.getReg k.val.toUInt8 := vmState_getReg_setReg_ne _ r0 _ v hne
-          rw [e, hf.gpr _ (hsp k.val k.isLt hk)]
-          exact hrel.2.2 k
+        ∃ v taken m t, StepN arm64HostMachine W s t ∧ CondRan base (applyArm64Fixups cb offs) st.vm s kind cT cA r0 r1 r2 r3 a0 a1 (i + W) v taken m t :=
+      fun h0 n1 n2 hmc hsc hsp ⟨t, run, hf, ht, hv, hc⟩ => ⟨_, _, _, t, run, h0, ⟨n1, n2⟩, hmc, hsc, hsp, hf, ht, hv, hc⟩
     have run : ∀ {W : Nat} {m : UInt32} {P : ArmState → ArmState → Prop},
         Arm64StepSpec stepi_arm64_ext defaultZoneMap W m 0 (fun s => CodeBuf.LoadedArm64 s base (applyArm64Fixups cb offs) ∧ r .PC s = wordAddr base i) P →
         ∃ t, StepN arm64HostMachine W s t ∧ Arm64Frame defaultZoneMap m 0 s t ∧ P s t := fun h => by
@@ -255,8 +227,68 @@ theorem sim_condMacro (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} 
         · rw [if_neg h, if_neg (show ¬ (st.vm.getReg r2).toBitVec < (st.vm.getReg r1).toBitVec from h)]
       · rw [h8, boundaryReg hrel hok.1.2, boundaryReg hrel hok.2]
         rfl
+    all_goals exact absurd hm (by simp only [condSlot, Bool.false_eq_true, not_false_eq_true])
+
+/-- **Every macro of the list**, wherever its words sit in the relocated image. -/
+theorem sim_condMacro (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {st : PackedIrState} {s : ArmState} (hwf : OperandWf ir) (hm : condSlot (ir.getSlot st.vm.pc) = true) (hsize : 11 ≤ st.vm.regs.size)
+    (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hfund : (((ir.getSlot st.vm.pc).maxCu : Nat) : Int) ≤ st.vm.cu.toInt) (hrel : Boundary s st (n + (ir.getSlot st.vm.pc).maxCu))
+    (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b env st.vm.pc (ir.getSlot st.vm.pc)) cb)
+    (hat : AtWord base (applyArm64Fixups cb offs) i s) :
+    ShortStep base (applyArm64Fixups cb offs) ir sys st s (ir.getSlot st.vm.pc).maxCu n (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)
+      (i + measureOpWords env st.vm.pc (ir.getSlot st.vm.pc)) := by
+  have hok := hwf _ hpc
+  generalize hop : ir.getSlot st.vm.pc = op at hm hok hfund hrel ext ⊢
+  have hcu : ¬ st.vm.cu ≤ 0 := by
+    have := (condSlot_meta hm).2.2
+    rw [Int64.le_iff_toInt_le]
+    show ¬ st.vm.cu.toInt ≤ 0
+    omega
+  cases op with
+  | macroOp kind span cT cA r0 r1 r2 r3 a0 a1 =>
+    simp only [IrOpView.operandOk, Bool.and_eq_true] at hok
+    obtain ⟨⟨hok, -⟩, -⟩ := hok
+    -- from the host's result to the slot
+    have finish : ∀ {v : UInt64} {taken : Bool} {m : UInt32} {W : Nat}, r0.toNat < 10 → cT ≠ 0 → cA ≠ 0 → MacroCond st.vm kind r1 r2 r3 a0 a1 v taken →
+        Scratch m → (∀ j, j < 11 → j ≠ r0.toNat → Spares m (sbpfGpr j)) →
+        (∃ t, StepN arm64HostMachine W s t ∧ Arm64Frame defaultZoneMap m 0 s t ∧ AtWord base (applyArm64Fixups cb offs) (i + W) t ∧
+          r (.GPR (gprOf r0)) t = v.toBitVec ∧ r (.GPR xCu) t = r (.GPR xCu) s + expectedCuRefund taken cT cA) →
+        ShortStep base (applyArm64Fixups cb offs) ir sys st s (IrOpView.macroOp kind span cT cA r0 r1 r2 r3 a0 a1).maxCu n
+          (st.vm.pc + (IrOpView.macroOp kind span cT cA r0 r1 r2 r3 a0 a1).slotSpan) (i + W) := by
+      intro v taken m W h0 n1 n2 hmc hsc hsp ⟨t, run, hf, ht, hv, hc⟩
+      have hle := macroCost_le cT cA taken
+      have hfund : ((max (decodeMacroCu cT) (decodeMacroCu cA) : Nat) : Int) ≤ st.vm.cu.toInt := hfund
+      have hrel : Boundary s st (n + max (decodeMacroCu cT) (decodeMacroCu cA)) := hrel
+      refine ⟨_, hle, wroteSpan st r0 v (st.vm.pc + (if span == 0 then 1 else span.toNat)) (if taken then decodeMacroCu cT else decodeMacroCu cA), t, W,
+        guest_macroCond hmc hcu hpc hcold hop (by omega), rfl, rfl, by simp [wroteSpan, PackedIrState.setReg, VmState.setReg], rfl, run, ?_, ht, quietFrame hf hsc rfl, rfl, rfl,
+        vmState_getReg_setReg_ne _ r0 10 v (fun h => by rw [← h] at h0; exact absurd h0 (by decide))⟩
+      refine ⟨hf.err, ?_, fun k => ?_⟩
+      · rw [hc, hrel.2.1, refund_eq n1 n2 taken]
+        exact cu_refund_span st.vm.cu n _ _ hle
+      · by_cases hk : k.val = r0.toNat
+        · have hreg : k.val.toUInt8 = r0 := by
+            apply UInt8.toNat_inj.mp
+            show (UInt8.ofNat k.val).toNat = r0.toNat
+            rw [UInt8.toNat_ofNat', hk]
+            exact Nat.mod_eq_of_lt (by omega)
+          have e : (wroteSpan st r0 v (st.vm.pc + (if span == 0 then 1 else span.toNat)) (if taken then decodeMacroCu cT else decodeMacroCu cA)).vm.getReg k.val.toUInt8 = v := by
+            rw [hreg]; exact vmState_getReg_setReg_self _ r0 v (by show r0.toNat < st.vm.regs.size; omega)
+          rw [e, hk]; exact hv
+        · have hne : k.val.toUInt8 ≠ r0 := fun h => hk (by
+            rw [← h]
+            show k.val = (UInt8.ofNat k.val).toNat
+            rw [UInt8.toNat_ofNat']
+            exact (Nat.mod_eq_of_lt (by omega)).symm)
+          have e : (wroteSpan st r0 v (st.vm.pc + (if span == 0 then 1 else span.toNat)) (if taken then decodeMacroCu cT else decodeMacroCu cA)).vm.getReg k.val.toUInt8 =
+              st.vm.getReg k.val.toUInt8 := vmState_getReg_setReg_ne _ r0 _ v hne
+          rw [e, hf.gpr _ (hsp k.val k.isLt hk)]
+          exact hrel.2.2 k
+    obtain ⟨v, taken, m, t, run, R⟩ := condMacro_run base hok hm hrel hw hsz ext hat
+    exact finish R.dst R.prices.1 R.prices.2 R.guest R.free R.keeps ⟨t, run, R.frame, R.at', R.value, R.cu⟩
   | _ => simp only [condSlot, Bool.false_eq_true] at hm
 
+#trjitt_verify_axioms condMacro_run
 #trjitt_verify_axioms sim_condMacro
 
 end Trjitt.Backend.Arm64OpSimMacro

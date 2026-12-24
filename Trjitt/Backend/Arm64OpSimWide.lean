@@ -147,6 +147,81 @@ theorem add_carry (a b : UInt64) : (a + b ≥ b) ↔ ¬ 2 ^ 64 ≤ a.toBitVec.to
   have h2 := b.toNat_lt
   omega
 
+/-- What a 128-bit macro writes, and whether its low half passes without a carry or borrow. -/
+inductive WideVal (vm : VmState) : MacroKind → UInt8 → UInt8 → UInt8 → UInt8 → UInt64 → UInt64 → Bool → Prop
+  | add (r0 r1 r2 r3 : UInt8) : WideVal vm .u128Add r0 r1 r2 r3 (vm.getReg r0 + vm.getReg r2)
+      (vm.getReg r1 + vm.getReg r3 + if decide (vm.getReg r0 + vm.getReg r2 ≥ vm.getReg r2) then 0 else 1) (decide (vm.getReg r0 + vm.getReg r2 ≥ vm.getReg r2))
+  | sub (r0 r1 r2 r3 : UInt8) : WideVal vm .u128Sub r0 r1 r2 r3 (vm.getReg r0 - vm.getReg r2)
+      (vm.getReg r1 - vm.getReg r3 - if decide (vm.getReg r0 ≥ vm.getReg r2) then 0 else 1) (decide (vm.getReg r0 ≥ vm.getReg r2))
+
+/-- The footprint of a 128-bit macro's words. -/
+abbrev wideMask (r0 r1 : UInt8) : UInt32 := ((regBit xTmp1.toNat ||| regBit (gprOf r0).toNat ||| flagsBit ||| regBit (gprOf r1).toNat) ||| (regBit xCu.toNat ||| regBit xTmp2.toNat))
+
+/-- What the words of a 128-bit macro leave. The prices are those in the words, which need not be the guest's. -/
+structure WideRan (base : BitVec 64) (img : ByteArray) (vm : VmState) (s : ArmState) (kind : MacroKind) (cT cA r0 r1 r2 r3 : UInt8) (j : Nat) (x y : UInt64) (taken : Bool) (t : ArmState) : Prop where
+  dst    : r0.toNat < 10 ∧ r1.toNat < 10 ∧ r0 ≠ r1
+  prices : cT ≠ 0 ∧ cA ≠ 0
+  guest  : WideVal vm kind r0 r1 r2 r3 x y taken
+  frame  : Arm64Frame defaultZoneMap (wideMask r0 r1) 0 s t
+  at'    : AtWord base img j t
+  low    : r (.GPR (gprOf r0)) t = x.toBitVec
+  high   : r (.GPR (gprOf r1)) t = y.toBitVec
+  cu     : r (.GPR xCu) t = r (.GPR xCu) s + expectedCuRefund taken cT cA
+
+/-- **The words of a 128-bit macro**, wherever they sit in the relocated image, whatever the meter holds. -/
+theorem wideMacro_run (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i n pc : Nat} {st : PackedIrState} {s : ArmState} {kind : MacroKind}
+    {span cT cA r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32} (hok : macroOperandOk kind cT cA r0 r1 r2 r3 a0 = true) (hm : wideSlot (.macroOp kind span cT cA r0 r1 r2 r3 a0 a1) = true) (hrel : Boundary s st n)
+    (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i) (ext : CodeBufExtends (emitOpToBuf b env pc (.macroOp kind span cT cA r0 r1 r2 r3 a0 a1)) cb)
+    (hat : AtWord base (applyArm64Fixups cb offs) i s) :
+    ∃ x y taken t, StepN arm64HostMachine (measureOpWords env pc (.macroOp kind span cT cA r0 r1 r2 r3 a0 a1)) s t ∧
+      WideRan base (applyArm64Fixups cb offs) st.vm s kind cT cA r0 r1 r2 r3 (i + measureOpWords env pc (.macroOp kind span cT cA r0 r1 r2 r3 a0 a1)) x y taken t := by
+    have run : ∀ {W : Nat} {m : UInt32} {P : ArmState → ArmState → Prop},
+        Arm64StepSpec stepi_arm64_ext defaultZoneMap W m 0 (fun s => CodeBuf.LoadedArm64 s base (applyArm64Fixups cb offs) ∧ r .PC s = wordAddr base i) P →
+        ∃ t, StepN arm64HostMachine W s t ∧ Arm64Frame defaultZoneMap m 0 s t ∧ P s t := fun h => by
+      obtain ⟨hf, hp⟩ := h.sound s hrel.1 hat
+      exact ⟨_, stepN_arm64HostMachine_of_runSteps _ s, hf, hp⟩
+    cases kind <;> simp only [wideSlot, Bool.false_eq_true] at hm
+    case u128Add =>
+      simp only [macroOperandOk, wregOk, rregOk, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hok hm
+      obtain ⟨⟨⟨⟨h0, h1⟩, hne⟩, h2⟩, h3⟩ := hok
+      have ap : Appends fun b => emitMacroToBuf b .u128Add cT cA r0 r1 r2 r3 a0 a1 0 true := by
+        unfold emitMacroToBuf
+        exact (Appends.ite (((Appends.id.word _).word _).word _) ((Appends.id.word _).word _)).comp (appends_cu Cond.cc cT cA)
+      obtain ⟨b0, z1, z2⟩ := ap.rebase (offs := offs) hw hsz ext
+      obtain ⟨t, h4, h5, h6, h7, h8, h9, h10⟩ := run (emitMacroToBuf_u128Add_spec defaultZoneMap base _ b0 i cT cA r0 r1 r2 r3 a0 a1 0 true (by omega) (by omega) h2 h3 hne z1 z2)
+      have e0 := boundaryReg hrel (show r0.toNat < 11 by omega)
+      have e1 := boundaryReg hrel (show r1.toNat < 11 by omega)
+      have e2 := boundaryReg hrel h2
+      have e3 := boundaryReg hrel h3
+      rw [e0, e2] at h8 h10
+      rw [e0, e1, e2, e3] at h9
+      refine ⟨_, _, _, t, h4, ⟨h0, h1, hne⟩, ⟨hm.1, hm.2⟩, .add _ _ _ _, h5, ⟨h6, h7⟩, h8, ?_, ?_⟩
+      · rw [h9]
+        by_cases hc : st.vm.getReg r0 + st.vm.getReg r2 ≥ st.vm.getReg r2
+        · rw [if_neg ((add_carry _ _).mp hc), decide_eq_true hc]; rfl
+        · rw [if_pos (Decidable.not_not.mp fun h => hc ((add_carry _ _).mpr h)), decide_eq_false hc]; rfl
+      · rw [h10, decide_eq_decide.mpr (add_carry (st.vm.getReg r0) (st.vm.getReg r2))]
+    case u128Sub =>
+      simp only [macroOperandOk, wregOk, rregOk, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hok hm
+      obtain ⟨⟨⟨⟨h0, h1⟩, hne⟩, h2⟩, h3⟩ := hok
+      have ap : Appends fun b => emitMacroToBuf b .u128Sub cT cA r0 r1 r2 r3 a0 a1 0 true := by
+        unfold emitMacroToBuf
+        exact (Appends.ite (((Appends.id.word _).word _).word _) ((Appends.id.word _).word _)).comp (appends_cu Cond.cs cT cA)
+      obtain ⟨b0, z1, z2⟩ := ap.rebase (offs := offs) hw hsz ext
+      obtain ⟨t, h4, h5, h6, h7, h8, h9, h10⟩ := run (emitMacroToBuf_u128Sub_spec defaultZoneMap base _ b0 i cT cA r0 r1 r2 r3 a0 a1 0 true (by omega) (by omega) h2 h3 hne z1 z2)
+      have e0 := boundaryReg hrel (show r0.toNat < 11 by omega)
+      have e1 := boundaryReg hrel (show r1.toNat < 11 by omega)
+      have e2 := boundaryReg hrel h2
+      have e3 := boundaryReg hrel h3
+      rw [e0, e2] at h8 h10
+      rw [e0, e1, e2, e3] at h9
+      refine ⟨_, _, _, t, h4, ⟨h0, h1, hne⟩, ⟨hm.1, hm.2⟩, .sub _ _ _ _, h5, ⟨h6, h7⟩, h8, ?_, h10⟩
+      rw [h9]
+      by_cases hc : st.vm.getReg r0 ≥ st.vm.getReg r2
+      · rw [if_pos (show (st.vm.getReg r2).toBitVec.toNat ≤ (st.vm.getReg r0).toBitVec.toNat from hc), decide_eq_true hc]; rfl
+      · rw [if_neg (show ¬ (st.vm.getReg r2).toBitVec.toNat ≤ (st.vm.getReg r0).toBitVec.toNat from hc), decide_eq_false hc]; rfl
+    all_goals exact absurd hm (by simp only [wideSlot, Bool.false_eq_true, not_false_eq_true])
+
 /-- **The 128-bit macros**, wherever their words sit in the relocated image. -/
 theorem sim_wideMacro (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {s : ArmState} (hwf : OperandWf ir) (hm : wideSlot (ir.getSlot st.vm.pc) = true) (hsize : 11 ≤ st.vm.regs.size)
@@ -168,55 +243,15 @@ theorem sim_wideMacro (base : BitVec 64) {b cb : CodeBuf} {offs : Array UInt32} 
     simp only [IrOpView.operandOk, Bool.and_eq_true] at hok
     obtain ⟨⟨hok, -⟩, -⟩ := hok
     have hfund : ((max (decodeMacroCu cT) (decodeMacroCu cA) : Nat) : Int) ≤ st.vm.cu.toInt := hfund
-    have run : ∀ {W : Nat} {m : UInt32} {P : ArmState → ArmState → Prop},
-        Arm64StepSpec stepi_arm64_ext defaultZoneMap W m 0 (fun s => CodeBuf.LoadedArm64 s base (applyArm64Fixups cb offs) ∧ r .PC s = wordAddr base i) P →
-        ∃ t, StepN arm64HostMachine W s t ∧ Arm64Frame defaultZoneMap m 0 s t ∧ P s t := fun h => by
-      obtain ⟨hf, hp⟩ := h.sound s hrel.1 hat
-      exact ⟨_, stepN_arm64HostMachine_of_runSteps _ s, hf, hp⟩
-    cases kind <;> simp only [wideSlot, Bool.false_eq_true] at hm
-    case u128Add =>
-      simp only [macroOperandOk, wregOk, rregOk, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hok hm
-      obtain ⟨⟨⟨⟨h0, h1⟩, hne⟩, h2⟩, h3⟩ := hok
-      have ap : Appends fun b => emitMacroToBuf b .u128Add cT cA r0 r1 r2 r3 a0 a1 0 true := by
-        unfold emitMacroToBuf
-        exact (Appends.ite (((Appends.id.word _).word _).word _) ((Appends.id.word _).word _)).comp (appends_cu Cond.cc cT cA)
-      obtain ⟨b0, z1, z2⟩ := ap.rebase (offs := offs) hw hsz ext
-      obtain ⟨t, h4, h5, h6, h7, h8, h9, h10⟩ := run (emitMacroToBuf_u128Add_spec defaultZoneMap base _ b0 i cT cA r0 r1 r2 r3 a0 a1 0 true (by omega) (by omega) h2 h3 hne z1 z2)
-      have e0 := boundaryReg hrel (show r0.toNat < 11 by omega)
-      have e1 := boundaryReg hrel (show r1.toNat < 11 by omega)
-      have e2 := boundaryReg hrel h2
-      have e3 := boundaryReg hrel h3
-      rw [e0, e2] at h8 h10
-      rw [e0, e1, e2, e3] at h9
-      have hle := macroCost_le cT cA (decide (st.vm.getReg r0 + st.vm.getReg r2 ≥ st.vm.getReg r2))
-      refine wide_finish hsize hrel h0 h1 hne hm.1 hm.2 (guest_wideAdd hcu hpc hcold hop rfl (by omega)) h4 h5 ⟨h6, h7⟩ h8 ?_ ?_
-      · rw [h9]
-        by_cases hc : st.vm.getReg r0 + st.vm.getReg r2 ≥ st.vm.getReg r2
-        · rw [if_neg ((add_carry _ _).mp hc), decide_eq_true hc]; rfl
-        · rw [if_pos (Decidable.not_not.mp fun h => hc ((add_carry _ _).mpr h)), decide_eq_false hc]; rfl
-      · rw [h10, decide_eq_decide.mpr (add_carry (st.vm.getReg r0) (st.vm.getReg r2))]
-    case u128Sub =>
-      simp only [macroOperandOk, wregOk, rregOk, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hok hm
-      obtain ⟨⟨⟨⟨h0, h1⟩, hne⟩, h2⟩, h3⟩ := hok
-      have ap : Appends fun b => emitMacroToBuf b .u128Sub cT cA r0 r1 r2 r3 a0 a1 0 true := by
-        unfold emitMacroToBuf
-        exact (Appends.ite (((Appends.id.word _).word _).word _) ((Appends.id.word _).word _)).comp (appends_cu Cond.cs cT cA)
-      obtain ⟨b0, z1, z2⟩ := ap.rebase (offs := offs) hw hsz ext
-      obtain ⟨t, h4, h5, h6, h7, h8, h9, h10⟩ := run (emitMacroToBuf_u128Sub_spec defaultZoneMap base _ b0 i cT cA r0 r1 r2 r3 a0 a1 0 true (by omega) (by omega) h2 h3 hne z1 z2)
-      have e0 := boundaryReg hrel (show r0.toNat < 11 by omega)
-      have e1 := boundaryReg hrel (show r1.toNat < 11 by omega)
-      have e2 := boundaryReg hrel h2
-      have e3 := boundaryReg hrel h3
-      rw [e0, e2] at h8 h10
-      rw [e0, e1, e2, e3] at h9
-      have hle := macroCost_le cT cA (decide (st.vm.getReg r0 ≥ st.vm.getReg r2))
-      refine wide_finish hsize hrel h0 h1 hne hm.1 hm.2 (guest_wideSub hcu hpc hcold hop rfl (by omega)) h4 h5 ⟨h6, h7⟩ h8 ?_ h10
-      rw [h9]
-      by_cases hc : st.vm.getReg r0 ≥ st.vm.getReg r2
-      · rw [if_pos (show (st.vm.getReg r2).toBitVec.toNat ≤ (st.vm.getReg r0).toBitVec.toNat from hc), decide_eq_true hc]; rfl
-      · rw [if_neg (show ¬ (st.vm.getReg r2).toBitVec.toNat ≤ (st.vm.getReg r0).toBitVec.toNat from hc), decide_eq_false hc]; rfl
+    obtain ⟨x, y, taken, t, run, R⟩ := wideMacro_run base hok hm hrel hw hsz ext hat
+    have hle := macroCost_le cT cA taken
+    obtain ⟨⟨h0, h1, hne⟩, ⟨n1, n2⟩, g, f, a, e0, e1, c⟩ := R
+    cases g with
+    | add => exact wide_finish hsize hrel h0 h1 hne n1 n2 (guest_wideAdd hcu hpc hcold hop rfl (by omega)) run f a e0 e1 c
+    | sub => exact wide_finish hsize hrel h0 h1 hne n1 n2 (guest_wideSub hcu hpc hcold hop rfl (by omega)) run f a e0 e1 c
   | _ => simp only [wideSlot, Bool.false_eq_true] at hm
 
+#trjitt_verify_axioms wideMacro_run
 #trjitt_verify_axioms sim_wideMacro
 
 end Trjitt.Backend.Arm64OpSimMacro

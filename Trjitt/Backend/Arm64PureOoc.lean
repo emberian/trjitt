@@ -285,7 +285,7 @@ theorem to_ooc (X : Setting ir plan H base fb) {i : Nat} {st : PackedIrState} {s
   exact ⟨isl.islandId, t, k, s', run, L, B.ooc pos⟩
 
 theorem Covered.desc (C : Covered ir plan) {i : Nat} (hi : i < plan.blocks.size) :
-    (descOf plan i).startPc = plan.blocks[i]!.startPc ∧ (descOf plan i).endPc = plan.blocks[i]!.endPc ∧ (descOf plan i).blockMaxCu = plan.blocks[i]!.blockMaxCu := by
+    (descOf plan i).startPc = plan.blocks[i]!.startPc ∧ (descOf plan i).endPc = plan.blocks[i]!.endPc ∧ (descOf plan i).blockMaxCu = plan.blocks[i]!.blockMaxCu ∧ (descOf plan i).blockId = i.toUInt32 := by
   obtain ⟨cfgS, -, h⟩ := C.plan_eq
   exact descOf_spec h (by have := C.fits.blocks; omega) hi
 
@@ -301,7 +301,7 @@ abbrev Failed (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmStat
 theorem failed_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : plan.blocks[i]!.blockMaxCu.toNat = 1) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
   intro st m _ A hu
   obtain ⟨isl, t, k, s', run, L, O⟩ := to_ooc X A hu
-  obtain ⟨d1, d2, d3⟩ := X.cov.desc hi
+  obtain ⟨d1, d2, d3, -⟩ := X.cov.desc hi
   have hle : st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show st.vm.cu.toInt ≤ 0; omega
   have hn := X.cov.bounds hi
   have hlt := X.cov.wf.numSlots_lt
@@ -314,7 +314,7 @@ theorem failed_unit (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
   have St : Stopped ir plan env base sp ra fb st.vm 1 (oocWord ir plan t) s' := ⟨h1 ▸ L.rel, L.at', L.ctx, L.fp, L.ready, L.caller⟩
   rw [← hpc] at S
   obtain ⟨k2, u, r2, hh⟩ := St.halts X.wf (by decide) (by decide) (by omega) E S
-  refine ⟨_, st.vm, .now (.now (stepPackedIr_cu_le_zero ir sys st hle)), _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r2), by decide, Observed.of_haltRel hh⟩
+  refine .inl ⟨_, st.vm, .now (.now (stepPackedIr_cu_le_zero ir sys st hle)), _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r2), by decide, Observed.of_haltRel hh⟩
   have hO := Observed.of_haltRel hh
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := run.trans r2
@@ -339,7 +339,7 @@ theorem failed_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
     BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
   intro st m Gu A hu
   obtain ⟨isl, t, k, s', run, L, O⟩ := to_ooc X A hu
-  obtain ⟨d1, d2, d3⟩ := X.cov.desc hi
+  obtain ⟨d1, d2, d3, -⟩ := X.cov.desc hi
   have hn := X.cov.bounds hi
   have hlt := X.cov.wf.numSlots_lt
   have hpc := A.pc
@@ -408,7 +408,7 @@ theorem failed_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
           rw [hz1, BitVec.add_assoc, show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, ← BitVec.ofNat_add, Nat.add_assoc], r2, u32])
     (by rw [hA', hcode]; dsimp only; omega) (by rw [hA', hcode]; dsimp only; omega)
   have hO := observed_ooc hh e1 e2
-  refine ⟨_, vm, X64ProgramSim.Fated.of_doomed hd, _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r3), by decide, hO⟩
+  refine .inl ⟨_, vm, X64ProgramSim.Fated.of_doomed hd, _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r3), by decide, hO⟩
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := run.trans r3
     rw [h0] at this

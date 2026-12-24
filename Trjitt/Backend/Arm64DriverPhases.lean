@@ -174,9 +174,9 @@ def oocMap : Array UInt32 :=
     0 (plan.coldOocDescs.size - 0) (Array.replicate plan.blocks.size 0xFFFFFFFF)
 
 def descOf (bi : Nat) : ColdOocBlockDesc :=
-  if bi < (oocMap plan).size && (oocMap plan)[bi]! != 0xFFFFFFFF then plan.coldOocDescs[(oocMap plan)[bi]!.toNat]!
+  { (if bi < (oocMap plan).size && (oocMap plan)[bi]! != 0xFFFFFFFF then plan.coldOocDescs[(oocMap plan)[bi]!.toNat]!
   else { blockId := plan.blocks[bi]!.blockId, startPc := plan.blocks[bi]!.startPc, endPc := plan.blocks[bi]!.endPc,
-         blockMaxCu := plan.blocks[bi]!.blockMaxCu }
+         blockMaxCu := plan.blocks[bi]!.blockMaxCu }) with blockId := bi.toUInt32 }
 
 abbrev parts : Array Arm64Island × Array UInt32 × Array Nat := partitionIslands ir plan (baseEnv ir plan)
 
@@ -212,6 +212,8 @@ structure SlotSt where
   /-- A window check for loads, or for stores, was emitted: the program needs that resolver. -/
   ld : Bool
   wr : Bool
+  /-- The word in front of the last operation emitted so far. -/
+  last : UInt32
 
 /-- What a trap of the slot has used of the block's debit: a fused branch traps in its first half. -/
 def trapUsed (op : IrOpView) (cu : Nat) : Nat :=
@@ -234,13 +236,15 @@ def slotNext (isl : UInt32) (bi stop : Nat) (_ : Nat) (t : SlotSt) : SlotSt :=
         offs := (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.1
         faults := (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.2
         pc := t.pc + 2
-        cu := t.cu + machOpMaxCu (ir.getSlot t.pc) + 1 }
+        cu := t.cu + machOpMaxCu (ir.getSlot t.pc) + 1
+        last := t.buf.bytes.size.toUInt32 }
     | none => { t with
         buf := emitOpToBuf t.buf (slotEnv ir plan isl bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).1) t.pc (ir.getSlot t.pc)
         offs := (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.1
         faults := (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.2
         pc := t.pc + opSlotStride (ir.getSlot t.pc)
-        cu := t.cu + machOpMaxCu (ir.getSlot t.pc) }
+        cu := t.cu + machOpMaxCu (ir.getSlot t.pc)
+        last := t.buf.bytes.size.toUInt32 }
   else t
 
 /-! ## Slices -/
@@ -277,6 +281,9 @@ def sliceSlots (isl : UInt32) (bi k : Nat) (t : SlotSt) : SlotSt :=
 
 /-- The id of the word behind the checks of block `bi`'s first slice, where the block in front may enter it. -/
 def bodyAt (bi : Nat) : Nat := plan.blocks.size + 29 + bi
+
+/-- The id of the word in front of block `bi`'s last operation, where a cold path that can pay for it goes on. -/
+def lastAt (bi : Nat) : Nat := plan.blocks.size + 29 + plan.blocks.size + bi
 
 /-- Slice `k` of block `bi` hands its windows on to the next block. -/
 def shares (isl : UInt32) (bi k : Nat) : Bool :=
@@ -323,6 +330,7 @@ def blockHead (bi : Nat) (t : HotSt) : SlotSt where
   deopts := t.deopts
   ld := t.ld
   wr := t.wr
+  last := (emitBlockHeaderToBuf t.buf plan.blocks[bi]!.blockMaxCu (t.offs.set! bi t.buf.bytes.size.toUInt32).size.toUInt32).bytes.size.toUInt32
 
 /-- Behind the last slice of block `bi`. -/
 def blockSlots (isl : UInt32) (bi : Nat) (t : HotSt) : SlotSt :=
@@ -340,7 +348,7 @@ def islandJump (last : Bool) (bi : Nat) (b : CodeBuf) : CodeBuf :=
 
 def blockNext (isl : UInt32) (stop : Nat) (bi : Nat) (t : HotSt) : HotSt where
   buf := islandJump ir plan (leaves plan stop bi) bi (blockSlots ir plan isl bi t).buf
-  offs := (blockSlots ir plan isl bi t).offs
+  offs := (blockSlots ir plan isl bi t).offs.set! (lastAt plan bi) (blockSlots ir plan isl bi t).last
   ooc := if plan.blocks[bi]!.blockMaxCu > 0 then t.ooc.push ((t.offs.set! bi t.buf.bytes.size.toUInt32).size.toUInt32, descOf plan bi) else t.ooc
   faults := (blockSlots ir plan isl bi t).faults
   misses := (blockSlots ir plan isl bi t).misses
@@ -381,15 +389,14 @@ def oocNext (isl : UInt32) (t : ColdSt) (x : UInt32 × ColdOocBlockDesc) : ColdS
     { t with offs, buf := emitArm64CompactIdxJump t.buf t.pureN (fid plan 19)
              pure := pushTableU32LE (pushTableU32LE t.pure x.2.startPc) x.2.blockMaxCu, pureN := t.pureN + 1 }
   else
-    let r := t.pool.appendAt ir sp ep mcu
+    let r := if X64ColdMacro.replays ir sp ep then t.pool.appendAt ir sp ep mcu else (t.pool, 0, false)
     if r.2.2 then
       { t with offs, pool := r.1, buf := emitArm64CompactIdxJump t.buf t.stepN (fid plan 21)
                step := pushTableU32LE (pushTableU32LE (pushTableU32LE t.step r.2.1) x.2.startPc) x.2.blockMaxCu, stepN := t.stepN + 1 }
     else
-      let c := allocColdFaults ir (coldEnv ir plan isl) sp ep 0 offs
-      let f := emitFaultStubs (coldEnv ir plan isl) (fid plan 17) c.2.2
-        (emitColdOocBlockToBuf t.buf ir ((coldEnv ir plan isl).withTraps sp c.1) x.2) c.2.1 t.table t.count
-      { t with offs := f.2.1, pool := r.1, buf := f.1, table := f.2.2.1, count := f.2.2.2 }
+      let c := chainOoc ir (coldEnv ir plan isl) (fid plan 21) (pcToBlk ir plan ep) (lastAt plan x.2.blockId.toNat).toUInt32 ep (ep - sp + 1) sp
+        ⟨emitRefundToBuf t.buf mcu, r.1, t.step, t.stepN⟩
+      { t with offs, pool := c.pool, buf := c.buf, step := c.table, stepN := c.count }
 
 /-- The miss stub of a window check: ask the resolver for the mapped accounts, then on behind the check or to the
     slice's cold replay. -/
@@ -405,19 +412,8 @@ def deoptNext (isl : UInt32) (t : ColdSt) (x : QueuedDeoptSlice) : ColdSt :=
   let offs := t.offs.set! x.targetId.toNat t.buf.bytes.size.toUInt32
   let sp := x.slice.startPc.toNat
   let ep := x.slice.endPc.toNat
-  let stop := linearDeoptEnd ir sp ep
-  let r := t.pool.appendAt ir sp stop 0
-  if r.2.2 then
-    let b := emitArm64CompactDeoptStub t.buf t.deoptN (fid plan 23)
-    let b := if stop < ep then emitOpToBuf b (coldEnv ir plan isl) stop (ir.getSlot stop) else b
-    { t with offs, pool := r.1, buf := emitBToTarget b x.resumeTarget, deoptN := t.deoptN + 1
-             deopt := pushTableU32LE (pushTableU32LE (pushTableU32LE t.deopt r.2.1) x.slice.startPc)
-               (if x.blockMaxCu ≥ x.slice.cuConsumedBefore.toNat then UInt32.ofNat (x.blockMaxCu - x.slice.cuConsumedBefore.toNat) else 0) }
-  else
-    let c := allocColdFaults ir (coldEnv ir plan isl) sp ep (x.blockMaxCu - x.slice.cuConsumedBefore.toNat) offs
-    let f := emitFaultStubs (coldEnv ir plan isl) (fid plan 17) c.2.2
-      (emitColdDeoptSliceToBuf t.buf ir ((coldEnv ir plan isl).withTraps sp c.1) x.slice x.resumeTarget) c.2.1 t.table t.count
-    { t with offs := f.2.1, pool := r.1, buf := f.1, table := f.2.2.1, count := f.2.2.2 }
+  let c := chainReplay ir (coldEnv ir plan isl) (fid plan 23) x.resumeTarget ep (ep - sp + 1) sp (x.blockMaxCu - x.slice.cuConsumedBefore.toNat) ⟨t.buf, t.pool, t.deopt, t.deoptN⟩
+  { t with offs, pool := c.pool, buf := c.buf, deopt := c.table, deoptN := c.count }
 
 /-- One island: its blocks, their fault stubs, out-of-compute stubs, miss stubs and cold replays. -/
 def islandNext (t : ColdSt) (isl : Arm64Island) : ColdSt :=
@@ -437,7 +433,7 @@ def entryTgt : UInt32 :=
 
 /-- Behind the prologue. -/
 def start : ColdSt where
-  offs := Array.replicate (plan.blocks.size + 29 + plan.blocks.size) 0
+  offs := Array.replicate (plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size) 0
   buf := emitPrologueToBuf (buf0 ir plan) plan.version plan.cfg plan.hasInternalCalls (entryTgt ir plan)
   table := ByteArray.emptyWithCapacity 512
   count := 0
@@ -575,8 +571,8 @@ abbrev hotView (t : HotSt) : CodeBuf × Array UInt32 × Bool × Bool ×
   (t.buf, t.offs, t.ld, t.wr, t.ooc, t.faults, t.misses, t.deopts)
 
 abbrev sliceView (t : SlotSt) : CodeBuf × Array UInt32 × Bool × Bool ×
-    Array QueuedFaultStub × Array QueuedWinMiss × Array QueuedDeoptSlice :=
-  (t.buf, t.offs, t.ld, t.wr, t.faults, t.misses, t.deopts)
+    Array QueuedFaultStub × Array QueuedWinMiss × Array QueuedDeoptSlice × UInt32 :=
+  (t.buf, t.offs, t.ld, t.wr, t.faults, t.misses, t.deopts, t.last)
 
 /-- No slot's words name the slice's cold replay. -/
 theorem emitOp_cold (b : CodeBuf) (e : EmitEnv) (f : UInt32 → UInt32) (pc : Nat) (op : IrOpView) :
@@ -631,7 +627,7 @@ theorem slots_rest {ir : PackedIrProg} {plan : MachPlan} (isl : UInt32) (bi stop
       · exact ⟨rfl, rfl, rfl, rfl⟩
     exact ⟨h.1.trans e.1, h.2.1.trans e.2.1, h.2.2.1.trans e.2.2.1, h.2.2.2.trans e.2.2.2⟩
 
-abbrev slotView (t : SlotSt) : CodeBuf × Array UInt32 × Array QueuedFaultStub × Nat × Nat := (t.buf, t.offs, t.faults, t.pc, t.cu)
+abbrev slotView (t : SlotSt) : CodeBuf × Array UInt32 × Array QueuedFaultStub × UInt32 × Nat × Nat := (t.buf, t.offs, t.faults, t.last, t.pc, t.cu)
 
 abbrev oocView (t : ColdSt) := (t.offs, t.buf, t.table, t.count, t.pure, t.pureN, t.step, t.stepN, t.pool)
 
@@ -640,25 +636,21 @@ abbrev coldView (t : ColdSt) :=
 
 abbrev missView (t : ColdSt) := (t.offs, t.buf)
 
-abbrev deoptView (t : ColdSt) := (t.offs, t.buf, t.table, t.count, t.deopt, t.deoptN, t.pool)
+abbrev deoptView (t : ColdSt) := (t.offs, t.buf, t.deopt, t.deoptN, t.pool)
 
 /-- Which parts of the cold state the stubs leave alone. -/
 theorem ooc_rest {ir : PackedIrProg} {plan : MachPlan} (isl : UInt32) (t : ColdSt) (x : UInt32 × ColdOocBlockDesc) :
     (oocNext ir plan isl t x).deopt = t.deopt ∧ (oocNext ir plan isl t x).deoptN = t.deoptN ∧ (oocNext ir plan isl t x).ld = t.ld ∧ (oocNext ir plan isl t x).wr = t.wr := by
   unfold oocNext
   dsimp only
-  split
-  · exact ⟨rfl, rfl, rfl, rfl⟩
-  split
-  · exact ⟨rfl, rfl, rfl, rfl⟩
-  split <;> exact ⟨rfl, rfl, rfl, rfl⟩
+  (repeat' split) <;> exact ⟨rfl, rfl, rfl, rfl⟩
 
 theorem deopt_rest {ir : PackedIrProg} {plan : MachPlan} (isl : UInt32) (t : ColdSt) (x : QueuedDeoptSlice) :
     (deoptNext ir plan isl t x).pure = t.pure ∧ (deoptNext ir plan isl t x).pureN = t.pureN ∧ (deoptNext ir plan isl t x).step = t.step ∧
-    (deoptNext ir plan isl t x).stepN = t.stepN ∧ (deoptNext ir plan isl t x).ld = t.ld ∧ (deoptNext ir plan isl t x).wr = t.wr := by
+    (deoptNext ir plan isl t x).stepN = t.stepN ∧ (deoptNext ir plan isl t x).ld = t.ld ∧ (deoptNext ir plan isl t x).wr = t.wr ∧
+    (deoptNext ir plan isl t x).table = t.table ∧ (deoptNext ir plan isl t x).count = t.count := by
   unfold deoptNext
-  dsimp only
-  split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- A projection every step keeps, the fold keeps. -/
 theorem fold_keeps {α σ β : Type} (f : σ → β) {g : σ → α → σ} (h : ∀ s x, f (g s x) = f s) : ∀ (l : Array α) (s : σ), f (l.foldl g s) = f s := by
@@ -682,7 +674,7 @@ theorem body_phases (ir : PackedIrProg) (plan : MachPlan) :
     compileArm64Body ir plan = finish ir plan (cold ir plan) := by
   unfold compileArm64Body compileArm64BodyWithWorkers
   dsimp (config := {zeta := false}) only
-  extract_lets nBlks nSlots arr0 pcArr epBase epOk epOoc epDiv epAv epCallDepth epInvalid epOverrun epSys hLoad hStore hSys hCallee hCallx pcTable epCommon hWinL hWinS hFault tFault hPure tPure hOoc tOoc hDeopt tDeopt hStep tPool hMid hResolve dynBase pcTo benv
+  extract_lets nBlks nSlots arr0 pcArr epBase epOk epOoc epDiv epAv epCallDepth epInvalid epOverrun epSys hLoad hStore hSys hCallee hCallx pcTable epCommon hWinL hWinS hFault tFault hPure tPure hOoc tOoc hDeopt tDeopt hStep tPool hMid hResolve lastBase dynBase pcTo benv
     arr1 oocArr offs0 alloc bufI gl tb0 fc0 op0 pool0 entry bufP edges oocs0 fs0 wm0 ds0 dt0 gs1 emitHot mid0 jp0 midCfg
   have hpc : pcArr = pcMap ir plan := by
     exact congrArg Id.run (forIn_loop (abs := id) _ _ rfl (fun i t _ _ => by dsimp only [id]; split <;> rfl))
@@ -712,8 +704,8 @@ theorem body_phases (ir : PackedIrProg) (plan : MachPlan) :
     intro k u _ hk
     dsimp only [sliceView]
     -- the slots of a slice, from any point
-    have slots : ∀ (v : SlotSt) (stop n : Nat) (cold : UInt32) (f : Nat → CodeBuf × Array UInt32 × Array QueuedFaultStub × Nat × Nat →
-          Id (ForInStep (CodeBuf × Array UInt32 × Array QueuedFaultStub × Nat × Nat))),
+    have slots : ∀ (v : SlotSt) (stop n : Nat) (cold : UInt32) (f : Nat → CodeBuf × Array UInt32 × Array QueuedFaultStub × UInt32 × Nat × Nat →
+          Id (ForInStep (CodeBuf × Array UInt32 × Array QueuedFaultStub × UInt32 × Nat × Nat))),
         (∀ x w, f x (slotView w) = pure (.yield (slotView (slotNext ir plan isl.islandId bi stop x w)))) →
         (forIn (IdxRange.mk 0 n) (slotView v) f : Id _) = pure (slotView (loop (slotNext ir plan isl.islandId bi stop) 0 (n - 0) v)) :=
       fun v stop n cold f h => forIn_loop slotView _ v rfl fun i w _ _ => h i w
@@ -737,10 +729,10 @@ theorem body_phases (ir : PackedIrProg) (plan : MachPlan) :
     have one : ∀ (cold : UInt32) (stop x : Nat) (w : SlotSt), (if w.pc < stop then
         match selectPair64 ir (fixedFrame4K plan.version plan.cfg) w.pc stop (ir.getSlot w.pc) with
         | some pair => (pure (ForInStep.yield (w.buf.emitArm64Word pair.word, (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat w).2.1,
-            (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat w).2.2, w.pc + 2, w.cu + machOpMaxCu (ir.getSlot w.pc) + 1)) : Id _)
+            (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat w).2.2, w.buf.bytes.size.toUInt32, w.pc + 2, w.cu + machOpMaxCu (ir.getSlot w.pc) + 1)) : Id _)
         | none => pure (ForInStep.yield (emitOpToBuf w.buf { slotEnv ir plan isl.islandId bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat w).1 with
             coldDeoptOf := fun _ => cold } w.pc (ir.getSlot w.pc), (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat w).2.1,
-            (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat w).2.2, w.pc + opSlotStride (ir.getSlot w.pc), w.cu + machOpMaxCu (ir.getSlot w.pc)))
+            (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat w).2.2, w.buf.bytes.size.toUInt32, w.pc + opSlotStride (ir.getSlot w.pc), w.cu + machOpMaxCu (ir.getSlot w.pc)))
         else pure (ForInStep.yield (slotView w))) = pure (.yield (slotView (slotNext ir plan isl.islandId bi stop x w))) := by
       intro cold stop x w
       unfold slotNext
@@ -789,7 +781,7 @@ theorem body_phases (ir : PackedIrProg) (plan : MachPlan) :
             (emitArm64IndexedWinGuard u.buf g t ((u.offs.push 0).push 0).size.toUInt32 true).bytes.size.toUInt32).set!
             (((((u.offs.push 0).push 0).push 0).push 0).push 0).size.toUInt32.toNat
             (emitArm64IndexedWinGuard (emitArm64IndexedWinGuard u.buf g t ((u.offs.push 0).push 0).size.toUInt32 true) h v
-              ((((u.offs.push 0).push 0).push 0).push 0).size.toUInt32 true).bytes.size.toUInt32, u.faults, a.toNat, c.toNat) : CodeBuf × Array UInt32 × Array QueuedFaultStub × Nat × Nat) =
+              ((((u.offs.push 0).push 0).push 0).push 0).size.toUInt32 true).bytes.size.toUInt32, u.faults, u.last, a.toNat, c.toNat) : CodeBuf × Array UInt32 × Array QueuedFaultStub × UInt32 × Nat × Nat) =
           slotView (guardAt v (u.offs.push 0).size.toUInt32 (guardAt t (u.offs.push 0).size.toUInt32 (checksFrom plan bi ⟨a, b, c, d, .guarded2 g h⟩ u) g) h) := by
         intro t v
         have hi : ∀ o : Array UInt32, o.size.toUInt32.toNat ≤ o.size := fun o => Nat.mod_le _ _
@@ -836,7 +828,7 @@ theorem body_phases (ir : PackedIrProg) (plan : MachPlan) :
             | exact (ite_eq_right (Bool.eq_false_iff.mp hs)).trans rfl
             | exact absurd hs Bool.false_ne_true
   -- islands
-  have hw : ∀ isl : Arm64Island, isl.endBlk ≤ plan.blocks.size → ∀ (w : Nat) b o, w = 0 → parallelIsland (nBlks + 29) dynBase w isl (emitHot isl) b o =
+  have hw : ∀ isl : Arm64Island, isl.endBlk ≤ plan.blocks.size → ∀ (w : Nat) b o, w = 0 → parallelIsland (nBlks + 29) lastBase dynBase w isl (emitHot isl) b o =
       IslandHot.mk (hot ir plan isl b o).buf (hot ir plan isl b o).offs (hot ir plan isl b o).ooc (hot ir plan isl b o).faults (hot ir plan isl b o).misses (hot ir plan isl b o).deopts (hot ir plan isl b o).ld (hot ir plan isl b o).wr := by
     intro isl h w b o h0
     subst h0
@@ -975,22 +967,19 @@ theorem body_phases (ir : PackedIrProg) (plan : MachPlan) :
       clear r0
       generalize Array.foldl (missNext plan) q (hot ir plan isl t.buf t.offs).misses = r at *
       simp only [pure_bind]
-      rw [forIn_array deoptView (deoptNext ir plan isl.islandId) r (by dsimp only [deoptView]; rw [r1, r2, r3, r4, r5, q1, q2]) ?_]
+      rw [forIn_array deoptView (deoptNext ir plan isl.islandId) r (by dsimp only [deoptView]; rw [r3, r4, r5, q1, q2]) ?_]
       · have p0 : ∀ {β : Type} (f : ColdSt → β) (_ : ∀ s x, f (deoptNext ir plan isl.islandId s x) = f s), f (Array.foldl (deoptNext ir plan isl.islandId) r (hot ir plan isl t.buf t.offs).deopts) = f r := fun f hf => fold_keeps f hf _ _
         have p1 := p0 (·.pure) (fun s x => (deopt_rest _ s x).1)
         have p2 := p0 (·.pureN) (fun s x => (deopt_rest _ s x).2.1)
         have p3 := p0 (·.step) (fun s x => (deopt_rest _ s x).2.2.1)
         have p4 := p0 (·.stepN) (fun s x => (deopt_rest _ s x).2.2.2.1)
         have p5 := p0 (·.ld) (fun s x => (deopt_rest _ s x).2.2.2.2.1)
-        have p6 := p0 (·.wr) (fun s x => (deopt_rest _ s x).2.2.2.2.2)
+        have p6 := p0 (·.wr) (fun s x => (deopt_rest _ s x).2.2.2.2.2.1)
+        have p7 := p0 (·.table) (fun s x => (deopt_rest _ s x).2.2.2.2.2.2.1)
+        have p8 := p0 (·.count) (fun s x => (deopt_rest _ s x).2.2.2.2.2.2.2)
         simp only [pure_bind, deoptView, coldView]
-        rw [p1, p2, p3, p4, p5, p6, r6, r7, r8, r9, r10, r11, q3, q4]
-      · intro x _ u
-        unfold deoptNext
-        dsimp only [deoptView]
-        split
-        · split <;> rfl
-        · rfl
+        rw [p1, p2, p3, p4, p5, p6, p7, p8, r1, r2, r6, r7, r8, r9, r10, r11, q3, q4]
+      · intro x _ u; rfl
     · rfl
     · intro x _ u
       unfold oocNext
@@ -999,9 +988,9 @@ theorem body_phases (ir : PackedIrProg) (plan : MachPlan) :
       · rfl
       split
       · rfl
-      split
-      · rfl
-      · rfl
+      cases X64ColdMacro.replays ir x.2.startPc.toNat x.2.endPc.toNat with
+      | true => simp only [ite_true]; split <;> rfl
+      | false => rfl
 
 #trjitt_verify_axioms body_phases
 

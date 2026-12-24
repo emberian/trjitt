@@ -1,3 +1,4 @@
+import Trjitt.Backend.MacroStop
 import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64SymSelect
 import Trjitt.Backend.X64SymWide
@@ -50,22 +51,6 @@ def price (ct ca : UInt8) (t : Bool) : Nat := if t then decodeMacroCu ct else de
 
 theorem price_pos (ct ca : UInt8) (t : Bool) : 1 ≤ price ct ca t := macroCost_pos ct ca t
 theorem price_le (ct ca : UInt8) (t : Bool) : price ct ca t ≤ max (decodeMacroCu ct) (decodeMacroCu ca) := macroCost_le ct ca t
-
-/-- The instruction behind slot `pc` is a comparison of two registers. -/
-def nextJcc (ir : PackedIrProg) (pc : Nat) : Bool := match ir.getSlot (pc + 1) with
-  | .jcc64Reg _ _ _ _ => true
-  | _ => false
-
-/-- Where the guest stands when `i` units take it into a macro at `pc`. -/
-def stopAt (k : MacroKind) (span ct : Nat) (jcc t : Bool) (pc i : Nat) : Nat := match k with
-  | .csel64 | .boolCset64 | .uMin64 | .uMax64 => if span == 4 && t then pc + 3 else pc + i
-  | .satSub64 => if span == 4 && ct == 2 && t then pc + 3 else pc + i
-  | .u128Add => if jcc && t && i == 2 then pc + 3 else pc + i
-  | .u128Sub => match t, jcc with
-    | true, true => if i == 2 then pc + 3 else pc + i
-    | true, false => if i == 1 then pc + 2 else if i == 2 then pc + 3 else pc + i
-    | false, _ => pc + i
-  | _ => pc + i
 
 /-- A guest that cannot pay stops inside the macro, or right behind it. -/
 theorem stopAt_le {k : MacroKind} {span ct : Nat} {jcc t : Bool} {pc i : Nat} (h : i < span) : stopAt k span ct jcc t pc i ≤ pc + span := by

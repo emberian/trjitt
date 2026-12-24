@@ -92,6 +92,30 @@ theorem even_appendAt {p : ColdOp.ColdPool} (h : Even p) (ir : PackedIrProg) (sp
   rw [ColdOp.appendAt_eq]
   exact even_go _ _ _ _ _ _ _ h
 
+theorem even_chainOoc (ir : PackedIrProg) (e : EmitEnv) (h next last : UInt32) (stop : Nat) : ∀ (fuel pc : Nat) (t : ChainSt), Even t.pool → Even (chainOoc ir e h next last stop fuel pc t).pool
+  | 0, _, _, hp => hp
+  | fuel + 1, pc, t, hp => by
+    unfold chainOoc
+    dsimp only
+    split
+    · split
+      · exact hp
+      · split
+        · exact even_chainOoc ir e h next last stop fuel _ _ (even_appendAt hp _ _ _ _)
+        · exact even_chainOoc ir e h next last stop fuel _ _ hp
+    · exact hp
+
+theorem even_chainReplay (ir : PackedIrProg) (e : EmitEnv) (h r : UInt32) (stop : Nat) : ∀ (fuel pc owed : Nat) (t : ChainSt), Even t.pool → Even (chainReplay ir e h r stop fuel pc owed t).pool
+  | 0, _, _, _, hp => hp
+  | fuel + 1, pc, owed, t, hp => by
+    unfold chainReplay
+    dsimp only
+    split
+    · split
+      · exact even_chainReplay ir e h r stop fuel _ _ _ (even_appendAt hp _ _ _ _)
+      · exact even_chainReplay ir e h r stop fuel _ _ _ hp
+    · exact hp
+
 theorem even_addMid {p : ColdOp.ColdPool} (h : Even p) (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) : Even (p.addMidEntriesBy ir count mid).1 := by
   unfold ColdOp.ColdPool.addMidEntriesBy
   exact even_midGo _ _ _ _ _ _ _ _ _ _ _ (even_intern h _ _)
@@ -116,13 +140,19 @@ theorem even_cold : Even (cold ir plan).pool := by
       · exact hs
       split
       · exact hs
-      split <;> exact even_appendAt hs _ _ _ _) _ _ a1
+      have hq : Even (if X64ColdMacro.replays ir x.2.startPc.toNat x.2.endPc.toNat then s.pool.appendAt ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat else (s.pool, 0, false)).1 := by
+        split
+        · exact even_appendAt hs _ _ _ _
+        · exact hs
+      generalize (if X64ColdMacro.replays ir x.2.startPc.toNat x.2.endPc.toNat then s.pool.appendAt ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat else (s.pool, 0, false)) = q at hq ⊢
+      split
+      · exact hq
+      · exact even_chainOoc _ _ _ _ _ _ _ _ _ hq) _ _ a1
     have a3 : Even (behindMisses ir plan s x).pool := even_fold (g := missNext plan) (fun _ _ h => h) _ (behindOoc ir plan s x) a2
     rw [islandNext_eq]
     exact even_fold (fun s x hs => by
       unfold deoptNext
-      dsimp only
-      split <;> exact even_appendAt hs _ _ _ _) _ _ a3
+      exact even_chainReplay _ _ _ _ _ _ _ _ _ hs) _ _ a3
   · show Even (ColdOp.ColdPool.init ir.numSlots)
     exact ⟨(ColdOp.dict_init ir.numSlots).align, rfl⟩
 
@@ -310,7 +340,8 @@ include F
 theorem Fits.mid {l1 l2 : List Arm64Island} {y : Arm64Island} (h : (parts ir plan).1.toList = l1 ++ y :: l2) :
     Mid ir plan (l1.foldl (islandNext ir plan) (start ir plan)) y ∧ y.startBlk ≤ y.endBlk ∧ y.endBlk ≤ plan.blocks.size ∧
     ∀ i, y.startBlk ≤ i → i < y.endBlk → Goes i (islandNext ir plan (l1.foldl (islandNext ir plan) (start ir plan)) y) (cold ir plan) ∧
-      Goes (bodyAt plan i) (islandNext ir plan (l1.foldl (islandNext ir plan) (start ir plan)) y) (cold ir plan) := by
+      Goes (bodyAt plan i) (islandNext ir plan (l1.foldl (islandNext ir plan) (start ir plan)) y) (cold ir plan) ∧
+      Goes (lastAt plan i) (islandNext ir plan (l1.foldl (islandNext ir plan) (start ir plan)) y) (cold ir plan) := by
   have hB := F.base
   have hc := parts_chain ir plan (baseEnv ir plan)
   rw [h] at hc
@@ -332,16 +363,18 @@ theorem Fits.mid {l1 l2 : List Arm64Island} {y : Arm64Island} (h : (parts ir pla
   have e2 := Nat.lt_of_le_of_lt b2.keeps.buf.le e1
   have e3 := Nat.lt_of_le_of_lt b3.keeps.buf.le e2
   have gs : Good s := a3.good e3 (start_good ir plan (Nat.lt_of_le_of_lt a3.keeps.buf.le e3))
-  have lo : plan.blocks.size + 29 + plan.blocks.size ≤ s.offs.size := by
+  have lo : plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size ≤ s.offs.size := by
     have := a3.keeps.offs.size
-    rwa [show (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size from Array.size_replicate] at this
+    rwa [show (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size from Array.size_replicate] at this
   have hsz : s.offs.size ≤ (islandNext ir plan s y).offs.size := Nat.le_trans b3.keeps.offs.size b2.keeps.offs.size
   exact ⟨⟨gs, lo, fun X h1 h2 => a4 X (apart_big plan h1 (Nat.le_refl _)) (.inl h2), b3.good e2 gs, e1, Nat.lt_of_le_of_lt b2.keeps.offs.size (Nat.lt_of_le_of_lt b1.keeps.offs.size hids)⟩, c2, hend,
-    fun i _ h2 => ⟨a4 i (apart_id plan (.inl h2) (by omega)) (.inl (by omega)), a4 _ (apart_body plan (.inl h2) (Nat.le_refl _)) (.inl (by unfold bodyAt; omega))⟩⟩
+    fun i _ h2 => ⟨a4 i (apart_id plan (.inl h2) (by omega)) (.inl (by omega)), a4 _ (apart_body plan (.inl h2) (Nat.le_refl _) (by omega)) (.inl (by unfold bodyAt; omega)),
+      a4 _ (apart_last plan (.inl h2) (Nat.le_refl _)) (.inl (by unfold lastAt; omega))⟩⟩
 
 /-- **A `TBZ` site is close to its target.** -/
 theorem near_ok {s : ColdSt} {y : Arm64Island} (hy : y ∈ (parts ir plan).1.toList) (M : Mid ir plan s y) (h2 : y.endBlk ≤ plan.blocks.size)
-    (hg : ∀ i, y.startBlk ≤ i → i < y.endBlk → Goes i (islandNext ir plan s y) (cold ir plan) ∧ Goes (bodyAt plan i) (islandNext ir plan s y) (cold ir plan)) {i : Nat} (a1 : y.startBlk ≤ i) (a2 : i < y.endBlk) (f : Fixup)
+    (hg : ∀ i, y.startBlk ≤ i → i < y.endBlk → Goes i (islandNext ir plan s y) (cold ir plan) ∧ Goes (bodyAt plan i) (islandNext ir plan s y) (cold ir plan) ∧
+      Goes (lastAt plan i) (islandNext ir plan s y) (cold ir plan)) {i : Nat} (a1 : y.startBlk ≤ i) (a2 : i < y.endBlk) (f : Fixup)
     (p1 : (inIsland (ir := ir) (plan := plan) s y i).buf.bytes.size ≤ f.1.toNat) (p2 : f.1.toNat + 4 ≤ (inIsland (ir := ir) (plan := plan) s y (i + 1)).buf.bytes.size)
     (n1 : nearIn ir plan y.islandId f.2.1 = true) (n2 : (slotEnv ir plan y.islandId i (baseEnv ir plan).sharedTraps).bitNear f.2.1 = true) : Close (fin ir plan).2 f := by
   have hB := F.base
@@ -354,7 +387,7 @@ theorem near_ok {s : ColdSt} {y : Arm64Island} (hy : y ∈ (parts ir plan).1.toL
   have n3 : (nearIn ir plan y.islandId f.2.1 && decide ((parts ir plan).2.2[max i f.2.1.toNat + 1]! - (parts ir plan).2.2[min i f.2.1.toNat]! < 8192)) = true := n2
   rw [Bool.and_eq_true, decide_eq_true_eq] at n3
   have n3 := n3.2
-  obtain ⟨-, -, -, v, ex, -⟩ := F.inIsland M u1 u2 h2 (hg _ u1 u2).1 (hg _ u1 u2).2
+  obtain ⟨-, -, -, v, ex, -⟩ := F.inIsland M u1 u2 h2 (hg _ u1 u2).1 (hg _ u1 u2).2.1 (hg _ u1 u2).2.2
   unfold Close
   generalize f.2.1.toNat = u at *
   let pos : Nat → Nat := fun k => (inIsland (ir := ir) (plan := plan) s y k).buf.bytes.size
@@ -374,7 +407,7 @@ theorem near_ok {s : ColdSt} {y : Arm64Island} (hy : y ∈ (parts ir plan).1.toL
     rw [show hi + 1 - y.startBlk = (lo - y.startBlk) + (hi - lo + 1) by omega, loop_split, show y.startBlk + (lo - y.startBlk) = lo by omega]
   have mono : ∀ lo hi, y.startBlk ≤ lo → lo ≤ hi → hi ≤ y.endBlk → pos lo ≤ pos hi := by
     intro lo hi h1 h3 h4
-    have := (keeps_hot ir plan (X := plan.blocks.size + 29 + plan.blocks.size) y.islandId y.endBlk (hi - lo) lo (inIsland (ir := ir) (plan := plan) s y lo) (apart_big plan (Nat.le_refl _) (by omega))).buf.le
+    have := (keeps_hot ir plan (X := plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size) y.islandId y.endBlk (hi - lo) lo (inIsland (ir := ir) (plan := plan) s y lo) (apart_big plan (Nat.le_refl _) (by omega))).buf.le
     refine Nat.le_trans this (Nat.le_of_eq ?_)
     show _ = (inIsland (ir := ir) (plan := plan) s y hi).buf.bytes.size
     unfold inIsland
@@ -425,8 +458,8 @@ theorem run_fin : Run No No (Close (fin ir plan).2) (cur (start ir plan)) (fin i
   have r1 : Run (Fx plan) _ (Close (fin ir plan).2) (cur (start ir plan)) (cur (cold ir plan)) := r1
   have b0 : Big plan (cur (cold ir plan)) := by
     have := r1.tab
-    rw [show (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size from Array.size_replicate] at this
-    exact Nat.le_trans (Nat.le_add_right _ _) this
+    rw [show (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size from Array.size_replicate] at this
+    exact Nat.le_trans (Nat.le_trans (Nat.le_add_right _ _) (Nat.le_add_right _ _)) this
   have r2 : Tail plan (fun u => ∃ k ∈ ([1, 2, 3, 4, 5, 7] : List UInt32), u = fid plan k) (Close (fin ir plan).2) (cur (cold ir plan)) (fin ir plan) := by
     unfold fin finish
     have j := fun {q : Cur} (h : Big plan q) => fid_jmp hB h
@@ -523,10 +556,10 @@ theorem relocOk_of_code_small (F : Fits ir plan) (h : (fin ir plan).1.bytes.size
   have wf := R.buf.wf F.code gs.wf
   have al := R.buf.al ha
   have zero : ∀ i : Nat, (cur (start ir plan)).2[i]! = 0 := fun i => by
-    show (Array.replicate (plan.blocks.size + 29 + plan.blocks.size) (0 : UInt32))[i]! = 0
-    by_cases hi : i < plan.blocks.size + 29 + plan.blocks.size
+    show (Array.replicate (plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size) (0 : UInt32))[i]! = 0
+    by_cases hi : i < plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size
     · rw [getElem!_pos _ _ (by rw [Array.size_replicate]; exact hi), Array.getElem_replicate]
-    · simp only [getElem!_def, Array.getElem?_eq_none (show (Array.replicate (plan.blocks.size + 29 + plan.blocks.size) (0 : UInt32)).size ≤ i by rw [Array.size_replicate]; omega)]; rfl
+    · simp only [getElem!_def, Array.getElem?_eq_none (show (Array.replicate (plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size) (0 : UInt32)).size ≤ i by rw [Array.size_replicate]; omega)]; rfl
   -- every id is unbound, or bound behind the prologue
   have tab : ∀ i : Nat, (fin ir plan).2[i]! = 0 ∨ Off (cur (start ir plan)).1.bytes.size (fin ir plan).1.bytes.size (fin ir plan).2[i]! := fun i => by
     have := (R.off hs ha (by omega) i).1
@@ -555,9 +588,9 @@ theorem relocOk_of_code_small (F : Fits ir plan) (h : (fin ir plan).1.bytes.size
   simp only [relocOk, Bool.and_eq_true, decide_eq_true_eq]
   refine ⟨⟨F.code, chained_of_wf wf.inBounds wf.sorted⟩, List.all_eq_true.mpr fun f hf => ?_⟩
   obtain ⟨t1, t2⟩ := tab4 f.2.1.toNat
-  have hz : plan.blocks.size + 29 + plan.blocks.size ≤ (fin ir plan).2.size := by
+  have hz : plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size ≤ (fin ir plan).2.size := by
     have := R.tab
-    rwa [show (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size from Array.size_replicate] at this
+    rwa [show (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size from Array.size_replicate] at this
   -- a `B`, a `BL` or an `ADR` reaches the whole image
   have far : f.1.toNat % 4 = 0 → f.1.toNat + 4 ≤ (fin ir plan).1.bytes.size → f.2.1.toNat < (fin ir plan).2.size → (f.2.2 = 0 ∨ f.2.2 = 1 ∨ f.2.2 = 5) → reaches (fin ir plan).2 f = true := by
     intro b1 b2 b3 k

@@ -1,12 +1,13 @@
 import Trjitt.Backend.Arm64AbiCall
 import Trjitt.Backend.Arm64OracleHost
 import Trjitt.Backend.Arm64WitnessCalls
-import Trjitt.Backend.Arm64ColdCheck
+import Trjitt.Backend.Arm64ColdServed
+import Trjitt.Backend.Arm64PlannedCover
 
 /-!
 # Compiled ARM64 programs on an existing host
 
-`checked_run`: any covered program that `stepperB` accepts, indirect calls included, runs as the guest does, on a host
+`checked_run`: any covered program, indirect calls included, runs as the guest does, on a host
 that exists (`registerHost`), from a C call that exists (`callState_call`), for every register-only syscall
 handler.
 
@@ -23,7 +24,8 @@ open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64BranchFrames
 open Trjitt.Backend Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation
 open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64CoverCheck
-open Trjitt.Backend.Arm64Cold (stepperB cold_of_check)
+open Trjitt.Backend.Arm64Cold (cold_served)
+open Trjitt.Backend.Arm64PlannedCover (covered_of_laid keyFree_sound)
 open Trjitt.Backend.Arm64MemCallProofs (AtWord)
 open Trjitt.Backend.X64HostOracle (HostSide)
 
@@ -52,7 +54,7 @@ def Runs (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : Re
     Observed ctxAt (frameBase D + 192#64) ra code vmF m'.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
 
 /-- **Every checked program with a small image.** -/
-theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (hB : stepperB ir plan = true)
+theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan)
     (hs : (compileArm64 ir plan).code.size < 2 ^ 31) (hD : ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 32)
     {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm) (hF : HasFrames ir → StackIn ir vm)
@@ -68,7 +70,7 @@ theorem checked_run {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan)
       deep := fun _ => by rw [call_base hd]; show nativeAt.toNat + 192 + 80 * D ≤ _; omega
       place := fun _ => ⟨by decide, by decide⟩
       sysWf := hwf }
-  exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X (cold_of_check X .refl hB) fuel (m := (callState D img ra vm, .of vm))
+  exact covered_whole_run (sp := frameBase D + 192#64) (ra := ra) X (cold_served X .refl) fuel (m := (callState D img ra vm, .of vm))
     S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image]; exact call_at hs) C hrun
 
 theorem image_small {ir : PackedIrProg} {plan : MachPlan} (h : (fin ir plan).1.bytes.size < 2 ^ 20) : (compileArm64 ir plan).code.size < 2 ^ 31 := by
@@ -86,16 +88,13 @@ theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
 
 /-- **The program is covered.** -/
 theorem covered : Covered ir plan :=
-  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (fun h => absurd h frameless) (by decide +kernel)
-    (by unfold outputOk; rw [reloc]; decide +kernel)
-
-/-- No block needs the cold stepper, and no call is indirect. -/
-theorem served : stepperB ir plan = true := by decide +kernel
+  covered_of_laid targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (by decide +kernel) (keyFree_sound (by decide +kernel))
+    (by rw [output_eq]; unfold outputOk; rw [reloc]; decide +kernel)
 
 /-- **The compiled program runs as the guest does**, for every meter and every value of `r0..r9`. -/
 theorem arm64_witness_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState}
     {code : ExitCode} (S : Begins ir vm) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run covered served (image_small output_size) (by decide +kernel) hsys hwf
+  checked_run covered (image_small output_size) (by decide +kernel) hsys hwf
     fuel ra S (fun h => absurd h frameless) hrun
 
 /-! ## Calls and a syscall -/
@@ -108,16 +107,14 @@ theorem targetWf : TargetIrWf ir :=
 theorem frameless : ¬ HasFrames ir := framelessB_sound (by decide +kernel)
 
 theorem covered : Covered ir plan :=
-  covered_of_output targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (fun h => absurd h frameless) (by decide +kernel)
-    (by unfold outputOk; rw [reloc]; decide +kernel)
-
-theorem served : stepperB ir plan = true := by decide +kernel
+  covered_of_laid targetWf (buildMachPlan_canonicalWf ir targetWf.toPackedIrWf targetWf.numSlots_lt).laid (by decide +kernel) (keyFree_sound (by decide +kernel))
+    (by rw [output_eq]; unfold outputOk; rw [reloc]; decide +kernel)
 
 /-- **Nested calls, a store, a syscall and `exit`, compiled and run.** -/
 theorem arm64_calls_run {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) (ra : BitVec 64) {vm vmF : VmState} {code : ExitCode} (S : Begins ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs ir plan hsys ra vm code vmF :=
-  checked_run covered served (image_small output_size) (by decide +kernel) hsys hwf fuel ra S (fun h => absurd h frameless) hrun
+  checked_run covered (image_small output_size) (by decide +kernel) hsys hwf fuel ra S (fun h => absurd h frameless) hrun
 
 /-- `arm64_calls_run` with a handler that charges one unit and goes on: no hypothesis is left but the start state
     and the guest's run. -/

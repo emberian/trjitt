@@ -109,7 +109,7 @@ theorem planned_descs_le (ir : PackedIrProg) (cfg : CfgSummary) :
 /-- **The descriptor behind a block's out-of-compute stub** has the block's bounds and cost. -/
 theorem descOf_spec {cfgS : CfgSummary} (hp : plan = buildMachPlan ir cfgS) (hB : plan.blocks.size < 2 ^ 32) {i : Nat} (hi : i < plan.blocks.size) :
     (descOf plan i).startPc = plan.blocks[i]!.startPc ∧ (descOf plan i).endPc = plan.blocks[i]!.endPc ∧
-    (descOf plan i).blockMaxCu = plan.blocks[i]!.blockMaxCu := by
+    (descOf plan i).blockMaxCu = plan.blocks[i]!.blockMaxCu ∧ (descOf plan i).blockId = i.toUInt32 := by
   have D := X64DriverTotal.planned_descs ir cfgS
   rw [← hp] at D
   have key := loop_ind (b := plan.coldOocDescs.size) (fun _ (arr : Array UInt32) => arr.size = plan.blocks.size ∧ ∀ k, k < plan.blocks.size →
@@ -137,14 +137,15 @@ theorem descOf_spec {cfgS : CfgSummary} (hp : plan = buildMachPlan ir cfgS) (hB 
     ⟨Array.size_replicate, fun k hk => .inl (by simp [hk])⟩
   obtain ⟨h1, h2⟩ := key
   unfold descOf
+  dsimp only
   split
   · rename_i h
     simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq] at h
     rcases h2 i hi with h' | h'
     · exact absurd h' h.2
     · have h' : plan.coldOocDescs[(oocMap plan)[i]!.toNat]! = X64Stream.header plan.blocks[i]! := h'
-      rw [h']; exact ⟨rfl, rfl, rfl⟩
-  · exact ⟨rfl, rfl, rfl⟩
+      rw [h']; exact ⟨rfl, rfl, rfl, rfl⟩
+  · exact ⟨rfl, rfl, rfl, rfl⟩
 
 #trjitt_verify_axioms pcToBlk_spec
 #trjitt_verify_axioms descOf_spec

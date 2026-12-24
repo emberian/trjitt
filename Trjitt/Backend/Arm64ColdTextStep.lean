@@ -131,7 +131,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     fun hs hc ⟨k, t, run, ho⟩ => fin hs (fun e => absurd e hc) ⟨k, (t, .of st.vm), stepN_oracle H _ run, ho⟩
   by_cases hcu : st.vm.cu ≤ 0
   · refine fin1 (stepPackedIr_cu_le_zero ir sys st hcu) (by decide) ?_
-    refine Go.trans (leave_loop C X.img g0 tok.word.opc (by decide) (.inl hcu) hw) fun u hu => Go.trans (halt_run halts g0 (code := .outOfCompute) (vm := st.vm) (.inl ⟨rfl, rfl⟩) (fun _ => by decide) (paid_other (by decide)).symm hu) fun u2 h2 =>
+    refine Go.trans (leave_loop C X.img g0 tok.word.opc (by decide) hcu hw) fun u hu => Go.trans (halt_run halts g0 (code := .outOfCompute) (vm := st.vm) (.inl ⟨rfl, rfl⟩) (fun _ => by decide) (paid_other (by decide)).symm hu) fun u2 h2 =>
       Setting.leave X X.cov.fits.epilogue.2.1 Rt.caller g0 (k := 1) h2
   -- the decoded word
   have decode : ∀ {f : Fields}, WordAt (image ir plan) q f → f.opc ≠ 0 → f.dst.toNat < 11 → (((f.opc &&& coldFlagReg) == 0) = false → f.src.toNat < 11) →

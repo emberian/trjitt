@@ -122,8 +122,8 @@ theorem free_big (S : List UInt32) : Free plan (2 ^ 32) S := fun k _ h => by hav
 theorem Fits.tail0 : InTail (plan := plan) (cur (cold ir plan)) := by
   refine ⟨F.coldGood.wf, F.coldGood.al, ?_⟩
   have h := (cold_goes ir plan (by have := F.base; omega)).keeps.offs.size
-  rw [show (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size from Array.size_replicate] at h
-  exact Nat.le_trans (Nat.le_add_right _ _) h
+  rw [show (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size from Array.size_replicate] at h
+  exact Nat.le_trans (Nat.le_trans (Nat.le_add_right _ _) (Nat.le_add_right _ _)) h
 
 theorem Fits.tailEp : InTail (plan := plan) (tEp ir plan) :=
   F.tail0.next (keeps_epilogues ir plan (free_big _) _) (Nat.lt_of_le_of_lt (F.fromEp (free_big _)).le F.code)

@@ -49,7 +49,7 @@ def fetchL : List L :=
 /-- The meter and the end mark. -/
 def meterL : List L :=
   [.lab 25] ++ ws [ldr 5#5 15#5 .b1 0#12, cmpI 3#5 1#12] ++ [bc Cond.eq (l 2)] ++ ws [cmpI 12#5 0#12] ++ [bc Cond.le (l 10), cnz 5#5 (l 1)] ++
-    (if P.mid.isSome then [cz 3#5 (l 10), bTo (l 15)] else [bTo (l 10)]) ++ [.lab 1] ++ ws [subI 12#5 12#5 1#12] ++ [bTo (l 3), .lab 2, cz 5#5 (l 9)] ++ ws [subI 4#5 4#5 1#12]
+    (if P.mid.isSome then [cz 3#5 (l 9), bTo (l 15)] else [bTo (l 9)]) ++ [.lab 1] ++ ws [subI 12#5 12#5 1#12] ++ [bTo (l 3), .lab 2, cz 5#5 (l 9)] ++ ws [subI 4#5 4#5 1#12]
 
 /-- The word's fields and operands. -/
 def decodeL : List L :=

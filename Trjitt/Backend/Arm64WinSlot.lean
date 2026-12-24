@@ -236,6 +236,23 @@ theorem computed_spares {op : IrOpView} (hcls : aluSlot op = true ∨ Arm64OpSim
               | (rw [fixed h]; exact key _ hw0 hr)
               | (rcases h with h | ⟨_, _, h⟩ <;> exact absurd h (by simp)))
 
+/-- So does a selecting macro, whatever it selects. -/
+theorem cond_spares {op : IrOpView} (hc : Arm64OpSimMacro.condSlot op = true) (hw : op.operandOk ir.version ir.numSlots st.vm.pc = true)
+    (h : stepOpView ir sys op st false = .cont st' ∨ ∃ d sh, stepOpView ir sys op st false = .contSpan d st' sh) {r : Reg} (hr : op.defRegMask &&& IrOpView.regBit r = 0) :
+    st'.vm.getReg r = st.vm.getReg r := by
+  have key : ∀ {d : Reg} {v : UInt64} (vm : VmState), d.toNat < 10 → IrOpView.regBit d &&& IrOpView.regBit r = 0 → (vm.setReg d v).getReg r = vm.getReg r := fun vm hd h =>
+    vmState_getReg_setReg_ne vm _ _ _ (Ne.symm (X64BlockRun.regBit_ne (by omega) h))
+  have cond : ∀ {n : Nat} {f : Nat → Nat} {t : PackedIrState}, (stepMacroCond st n f t = .cont st' ∨ ∃ d sh, stepMacroCond st n f t = .contSpan d st' sh) → st' = t := by
+    intro n f t h
+    unfold stepMacroCond at h
+    rcases h with h | ⟨_, _, h⟩ <;> dsimp only at h <;> (repeat' split at h) <;> cases h <;> rfl
+  cases op <;> simp only [Arm64OpSimMacro.condSlot, Bool.false_eq_true] at hc
+  rename_i kind sp cT cA r0 r1 r2 r3 a0 a1
+  have hw0 : r0.toNat < 10 := by
+    cases kind <;> simp only [Bool.false_eq_true] at hc <;> simp only [IrOpView.operandOk, macroOperandOk, Bool.and_eq_true, wregOk, decide_eq_true_eq] at hw <;> omega
+  cases kind <;> simp only [Bool.false_eq_true] at hc <;> simp only [IrOpView.defRegMask] at hr <;> simp only [stepOpView, stepMacroOp] at h <;>
+    (rw [cond h]; exact key _ hw0 hr)
+
 end Spares
 
 /-! ## The slots -/

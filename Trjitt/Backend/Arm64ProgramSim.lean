@@ -75,18 +75,25 @@ structure Guest (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) 
   from' : ∃ vm0, EntryState ir vm0 ∧ (HasFrames ir → StackIn ir vm0) ∧ PackedReach ir sys { vm := vm0 } st ∧
     st.vm.mem.stack.data.size = vm0.mem.stack.data.size ∧ st.vm.mem.stack.writable = vm0.mem.stack.writable
 
+/-- **Where a cold path hands on a guest that can still pay**: behind block `i`, or in front of its last slot. -/
+def Onward (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (i : Nat) (st : PackedIrState) (s : ArmState) : Prop :=
+  (st.vm.pc = plan.blocks[i]!.endPc.toNat ∧ Live ir plan env base sp ra fb st 0 (wordOf (fin ir plan).2 (pcToBlk ir plan plan.blocks[i]!.endPc.toNat)) s) ∨
+    ∃ isl t si u, Front ir plan env base sp ra fb isl i t si u st s
+
 /-- **What an underfunded entry into block `i` does**: the guest halts somewhere in the block, out of compute
-    or at a trap in front of that, and the host reports the same halt to the C caller. -/
+    or at a trap in front of that, and the host reports the same halt to the C caller. Or a cheap outcome of a macro leaves the guest enough to go on. -/
 def BrokeTo (O : ExitCode → VmState → ArmState → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop :=
   ∀ (st : PackedIrState) (m : ArmState × HostSide), Guest ir sys st m.2 → AtBlock ir plan env base sp ra fb i st m.1 → st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat →
-    ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t.1
+    (∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t.1) ∨
+    ∃ c st1 k s1, GPath ir sys c st st1 ∧ Guest ir sys st1 m.2 ∧ StepN (oracleMachine H) k m (s1, m.2) ∧ Onward ir plan env base sp ra fb i st1 s1
 
 abbrev Broke (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (i : Nat) : Prop := BrokeTo (Observed env.ctx sp ra) ir plan H base sp ra fb i
 
 theorem BrokeTo.mono {O' : ExitCode → VmState → ArmState → Prop} {H : HostCallContract ir.version env sys} {i : Nat} (h : BrokeTo O ir plan H base sp ra fb i)
     (hO : ∀ {code vm t}, O code vm t → O' code vm t) : BrokeTo O' ir plan H base sp ra fb i := fun st m G A hu => by
-  obtain ⟨code, vm, h1, k, t, h2, h3, h4⟩ := h st m G A hu
-  exact ⟨code, vm, h1, k, t, h2, h3, hO h4⟩
+  rcases h st m G A hu with ⟨code, vm, h1, k, t, h2, h3, h4⟩ | h
+  · exact .inl ⟨code, vm, h1, k, t, h2, h3, hO h4⟩
+  · exact .inr h
 
 /-- **Where the host stands between two guest steps in the text**: in the stepper again, at a block's label, or on its way to the
     guest's halt. -/
@@ -492,13 +499,14 @@ theorem access_direct {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (ha 
   · have h := h2 hg
     unfold heldSlot at h
     simp only [Bool.or_eq_true, List.any_eq_true] at h
-    rcases h with ((((h | h) | h) | h) | h) | h
+    rcases h with (((((h | h) | h) | h) | h) | h) | h
     · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [aluSlot])
     · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [Arm64OpSimMacro.macroSlot])
     · exact .inl h
     · exact .inr h
     · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [divSlot])
     · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [loadSlot])
+    · cases op <;> simp only [Bool.false_eq_true] at ha <;> exact absurd h (by simp [Arm64OpSimMacro.condSlot])
 
 /-- Only plain accesses share a word. -/
 theorem pair_access {fixed : Bool} {pc stop : Nat} {p : Pair64} (h : selectPair64 ir fixed pc stop (ir.getSlot pc) = some p) :
@@ -758,8 +766,24 @@ theorem Ready.moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
 theorem block_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcold : ColdTo O ir plan H base sp ra fb W) {i : Nat} {st : PackedIrState}
     {m : ArmState × HostSide} (G : Guest ir sys st m.2) (A : AtBlock ir plan env base sp ra fb i st m.1) : Moves O ir plan H base sp ra fb W st m := by
   by_cases hu : st.vm.cu.toInt < plan.blocks[i]!.blockMaxCu.toNat
-  · obtain ⟨_, vm, hd, k, t, hk, run, ho⟩ := hcold.broke i A.lt st m G A hu
-    exact broke_moves hd hk run ho
+  · rcases hcold.broke i A.lt st m G A hu with ⟨_, vm, hd, k, t, hk, run, ho⟩ | ⟨c, st1, k, s1, p, G1, run, h⟩
+    · exact broke_moves hd hk run ho
+    have B := X.cov.leads A.lt
+    cases p with
+    | refl =>
+      rcases h with ⟨e, -⟩ | ⟨isl, t, si, u, F⟩
+      · exact absurd (A.pc.symm.trans e) (Nat.ne_of_lt B.lt)
+      · exact (slot_moves (m := (s1, m.2)) X hO hcold G1 F).trans run
+    | step took p =>
+      refine .inl ⟨_, _, k, (s1, m.2), took, run, .behind p ?_⟩
+      rcases h with ⟨e, L⟩ | ⟨isl, t, si, u, F⟩
+      · refine (arrive (W := W) X hO (m := (s1, m.2)) (fun _ => G1.reach) ?_ (by rw [e]; exact L)).rel G1
+        have hle := B.le
+        rw [e]
+        rcases Nat.lt_or_eq_of_le hle with hlt | he
+        · exact .inr ⟨hlt, B.stop.resolve_left (Nat.ne_of_lt hlt)⟩
+        · exact .inl he
+      · exact .slot isl i t si u G1 F
   · have B := Arm64ProgramSim.Fits.pick X.cov.fits A.lt
     generalize hq : pickAt ir plan i = q at B
     obtain ⟨isl, t⟩ := q

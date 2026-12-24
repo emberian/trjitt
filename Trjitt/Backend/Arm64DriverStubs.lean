@@ -265,65 +265,73 @@ theorem allocFaults_extends (l : List (TrapSite × ExitCode × UInt32 × UInt32)
   have := List.mem_range'_1.mp hk
   exact ⟨k, this.1, by omega, e.symm⟩
 
-theorem coldFaults_extends (ir : PackedIrProg) (e : EmitEnv) (stop charged : Nat) :
-    ∀ (fuel pc used : Nat) (ts : Array TrapTargets) (o : Array UInt32) (q : Array QueuedFaultStub),
-      Extends o q (allocColdFaults.go ir e stop charged pc used fuel ts o q).2 := by
-  intro fuel
-  induction fuel with
-  | zero => intro pc used ts o q; exact .refl _ _
-  | succ n ih =>
-    intro pc used ts o q
-    unfold allocColdFaults.go
+/-! ## Chains of runs -/
+
+/-- What a chain keeps: code and pool grow, the table keeps its entries, and every entry has its stub. -/
+structure Chains (t u : ChainSt) : Prop where
+  buf   : Grew t.buf u.buf
+  pool  : ColdOp.PoolLe t.pool u.pool
+  table : CodeBuf.IsPrefix t.table u.table
+  count : u.buf.bytes.size < 2 ^ 32 → 8 * t.count.toNat ≤ t.buf.bytes.size →
+    ∃ k, u.count.toNat = t.count.toNat + k ∧ u.table.size = t.table.size + 12 * k ∧ t.buf.bytes.size + 8 * k ≤ u.buf.bytes.size
+
+theorem Chains.refl (t : ChainSt) : Chains t t := ⟨.refl _, .refl _, .refl _, fun _ _ => ⟨0, rfl, rfl, Nat.le_refl _⟩⟩
+
+theorem Chains.trans {t u v : ChainSt} (h1 : Chains t u) (h2 : Chains u v) : Chains t v :=
+  ⟨h1.buf.trans h2.buf, h1.pool.trans h2.pool, h1.table.trans h2.table, fun hs hc => by
+    obtain ⟨k, a, b, c⟩ := h1.count (Nat.lt_of_le_of_lt h2.buf.le hs) hc
+    obtain ⟨l, a', b', c'⟩ := h2.count hs (by omega)
+    exact ⟨k + l, by omega, by omega, by omega⟩⟩
+
+theorem Chains.code (t : ChainSt) {b : CodeBuf} (g : Grew t.buf b) : Chains t { t with buf := b } := ⟨g, .refl _, .refl _, fun _ _ => ⟨0, rfl, rfl, g.le⟩⟩
+
+theorem deoptStub_grows (b : CodeBuf) (i t : UInt32) :
+    Grew b (emitArm64CompactDeoptStub b i t) ∧ b.bytes.size + 8 ≤ (emitArm64CompactDeoptStub b i t).bytes.size := by
+  refine ⟨inferInstance, ?_⟩
+  unfold emitArm64CompactDeoptStub
+  simp only [emitArm64Word_size, emitBlToTarget, emitFixupWord_size]
+  have : Grew (b.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))) (emitMovImm64ToBuf (b.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))) xTmp1 i.toUInt64) := inferInstance
+  have := this.le
+  rw [emitArm64Word_size] at this
+  omega
+
+theorem chains_run (ir : PackedIrProg) (h : UInt32) (t : ChainSt) (pc stop r : Nat) : Chains t (chainRun ir h t pc stop r) := by
+  have hp := ColdOp.poolLe_appendRun t.pool ir pc stop 0
+  obtain ⟨g1, g2⟩ := deoptStub_grows t.buf t.count h
+  refine ⟨g1, hp, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), fun hs hc => ⟨1, ?_, ?_, by show t.buf.bytes.size + 8 * 1 ≤ (emitArm64CompactDeoptStub t.buf t.count h).bytes.size; omega⟩⟩
+  · have hs : (emitArm64CompactDeoptStub t.buf t.count h).bytes.size < 2 ^ 32 := hs
+    exact next_count (n := (emitArm64CompactDeoptStub t.buf t.count h).bytes.size) (m := 0) (by omega) hs
+  · show (pushTableU32LE (pushTableU32LE (pushTableU32LE t.table _) _) _).size = _
+    rw [word_size, word_size, word_size]
+
+theorem chains_ooc (ir : PackedIrProg) (e : EmitEnv) (h next last : UInt32) (stop : Nat) : ∀ (fuel pc : Nat) (t : ChainSt), Chains t (chainOoc ir e h next last stop fuel pc t)
+  | 0, _, t => .code t inferInstance
+  | fuel + 1, pc, t => by
+    unfold chainOoc
+    dsimp only
     split
-    · exact .refl _ _
-    · exact Extends.trans (allocFaults_extends _ _ _ _ _ _) (ih _ _ _ _ _)
+    · split
+      · exact .code t inferInstance
+      · split
+        · exact (chains_run ir h t _ _ _).trans (chains_ooc ir e h next last stop fuel _ _)
+        · exact Chains.trans (.code t inferInstance) (chains_ooc ir e h next last stop fuel _ _)
+    · exact .code t inferInstance
+
+theorem chains_replay (ir : PackedIrProg) (e : EmitEnv) (h r : UInt32) (stop : Nat) : ∀ (fuel pc owed : Nat) (t : ChainSt), Chains t (chainReplay ir e h r stop fuel pc owed t)
+  | 0, _, _, t => .code t inferInstance
+  | fuel + 1, pc, owed, t => by
+    unfold chainReplay
+    dsimp only
+    split
+    · split
+      · exact (chains_run ir h t _ _ _).trans (chains_replay ir e h r stop fuel _ _ _)
+      · exact Chains.trans (.code t inferInstance) (chains_replay ir e h r stop fuel _ _ _)
+    · exact .code t inferInstance
 
 /-! ## One out-of-compute stub -/
 
-theorem grew_ooc (b : CodeBuf) (ir : PackedIrProg) (e : EmitEnv) (d : ColdOocBlockDesc) : Grew b (emitColdOocBlockToBuf b ir e d) := by
-  unfold emitColdOocBlockToBuf
-  dsimp only
-  split
-  · infer_instance
-  split
-  · infer_instance
-  · exact Grew.trans (by infer_instance) (grew_replay ir e _ _ _ _)
-
 section Phases
 variable (ir : PackedIrProg) (plan : MachPlan)
-
-/-- A native replay with fault stubs of its own, behind the binding of its id. -/
-theorem goes_native (isl : UInt32) {X : Nat} {t : ColdSt} {o : Array UInt32} (o1 : KeepsO X t.offs o) {c : Array TrapTargets × Array UInt32 × Array QueuedFaultStub}
-    (hE : Extends o #[] c.2) {b : CodeBuf} (gb : Grew t.buf b) {pool : ColdOp.ColdPool} (hp : ColdOp.PoolLe t.pool pool) :
-    let f := emitFaultStubs (coldEnv ir plan isl) (fid plan 17) c.2.2 b c.2.1 t.table t.count
-    Goes X t { t with offs := f.2.1, pool := pool, buf := f.1, table := f.2.2.1, count := f.2.2.2 } := by
-  obtain ⟨k, new, e1, e2⟩ := hE
-  have e1 : c.2.2.toList = new := e1
-  let s1 : ColdSt := { t with offs := c.2.1, buf := b, pool := pool }
-  have key : ∀ Y, (∀ y ∈ new, y.targetId.toNat ≠ Y) → Goes Y s1 (new.foldl (faultStep ir plan isl) s1) := fun Y hY =>
-    goes_fold (id := fun y => y.targetId.toNat) new (fun s y _ h => goes_fault ir plan isl Y s y h) hY s1
-  dsimp only
-  rw [faultStubs_eq, e1]
-  have es := faultStep_fold ir plan isl new s1
-  dsimp only at es
-  obtain ⟨Y, hY⟩ : ∃ Y, ∀ y ∈ new, y.targetId.toNat ≠ Y := by
-    refine ⟨2 ^ 32, fun y _ h => ?_⟩
-    have := y.targetId.toNat_lt; omega
-  have g0 := key Y hY
-  rw [es] at g0
-  refine ⟨⟨id, id⟩, ⟨gb.trans g0.keeps.buf, Nat.le_trans (o1.trans (k X)).size g0.keeps.offs.size, fun hs hx => ?_⟩, g0.table, g0.pure, g0.step, hp.trans g0.pool, g0.deopt, fun hs g => g0.good hs ?_⟩
-  · have hz := g0.keeps.offs.size
-    have hz' := (k X).size
-    have hz'' := o1.size
-    have hx' : X < t.offs.size := hx
-    have g1 := key X (fun y hy => by
-      obtain ⟨n, a, b, h⟩ := e2 y hy
-      rw [h, small_id (Nat.lt_trans b (Nat.lt_of_le_of_lt hz hs))]
-      omega)
-    rw [es] at g1
-    exact ((o1.trans (k X)).trans g1.keeps.offs).keep hs hx
-  · have h1 : s1.buf.bytes.size < 2 ^ 32 := Nat.lt_of_le_of_lt g0.keeps.buf.le hs
-    exact ⟨gb.wf h1 g.wf, gb.al g.al, g.table, g.pure, Nat.le_trans g.room gb.le, g.steps, g.replays, fun hz => hp.dict hz (g.dict (Nat.lt_of_le_of_lt hp.words.1 hz))⟩
 
 theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlockDesc) (hX : x.1.toNat ≠ X) :
     Goes X t (oocNext ir plan isl t x) := by
@@ -352,10 +360,14 @@ theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlo
       rw [word_size, word_size, next_count (m := 0) (by omega) hs']; omega
     · show t.table.size + (pushTableU32LE (pushTableU32LE t.pure _) _).size + 8 * t.stepN.toNat + 8 * t.deoptN.toNat ≤ (emitArm64CompactIdxJump t.buf t.pureN (fid plan 19)).bytes.size
       rw [word_size, word_size]; omega
+  have hp : ColdOp.PoolLe t.pool (if X64ColdMacro.replays ir x.2.startPc.toNat x.2.endPc.toNat then t.pool.appendAt ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat else (t.pool, 0, false)).1 := by
+    split
+    · exact ColdOp.poolLe_appendRun t.pool ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat
+    · exact .refl _
+  generalize (if X64ColdMacro.replays ir x.2.startPc.toNat x.2.endPc.toNat then t.pool.appendAt ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat else (t.pool, 0, false)) = q at hp ⊢
   split
   · -- a run of the shared stepper
     obtain ⟨g1, g2⟩ := idxJump_grows t.buf t.stepN (fid plan 21)
-    have hp := ColdOp.poolLe_appendRun t.pool ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat
     refine ⟨⟨id, id⟩, ⟨g1, o1⟩, .refl _, .refl _, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), hp, .refl _, fun hs g => ?_⟩
     have := g.room; have hst := g.steps
     have hs' : (emitArm64CompactIdxJump t.buf t.stepN (fid plan 21)).bytes.size < 2 ^ 32 := hs
@@ -365,9 +377,23 @@ theorem goes_ooc (isl : UInt32) (X : Nat) (t : ColdSt) (x : UInt32 × ColdOocBlo
       rw [hn]; omega
     · show (pushTableU32LE (pushTableU32LE (pushTableU32LE t.step _) _) _).size = 12 * (t.stepN + 1).toNat
       rw [word_size, word_size, word_size, hn]; omega
-  · -- a native replay, with stubs of its own
-    exact goes_native ir plan isl (c := allocColdFaults ir (coldEnv ir plan isl) x.2.startPc.toNat x.2.endPc.toNat 0 (t.offs.set! x.1.toNat t.buf.bytes.size.toUInt32))
-      o1 (coldFaults_extends _ _ _ _ _ _ _ _ _ _) (grew_ooc _ _ _ _) (ColdOp.poolLe_appendRun t.pool ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat)
+  · -- a chain of runs
+    have hC := chains_ooc ir (coldEnv ir plan isl) (fid plan 21) (pcToBlk ir plan x.2.endPc.toNat) (lastAt plan x.2.blockId.toNat).toUInt32 x.2.endPc.toNat (x.2.endPc.toNat - x.2.startPc.toNat + 1)
+      x.2.startPc.toNat ⟨emitRefundToBuf t.buf x.2.blockMaxCu.toNat, q.1, t.step, t.stepN⟩
+    revert hC
+    generalize chainOoc ir _ _ _ _ _ _ _ _ = u
+    intro hC
+    have g0 : Grew t.buf (emitRefundToBuf t.buf x.2.blockMaxCu.toNat) := inferInstance
+    refine ⟨⟨id, id⟩, ⟨g0.trans hC.buf, o1⟩, .refl _, .refl _, hC.table, hp.trans hC.pool, .refl _, fun hs g => ?_⟩
+    have := g.room; have hst := g.steps; have := g0.le
+    obtain ⟨k, c1, c2, c3⟩ := hC.count hs (by show 8 * t.stepN.toNat ≤ (emitRefundToBuf t.buf x.2.blockMaxCu.toNat).bytes.size; omega)
+    dsimp only at c1 c2 c3 hs
+    refine ⟨(g0.trans hC.buf).wf hs g.wf, (g0.trans hC.buf).al g.al, g.table, g.pure, ?_, ?_, g.replays,
+      fun hz => (hp.trans hC.pool).dict hz (g.dict (Nat.lt_of_le_of_lt (hp.trans hC.pool).words.1 hz))⟩
+    · show t.table.size + t.pure.size + 8 * u.count.toNat + 8 * t.deoptN.toNat ≤ u.buf.bytes.size
+      omega
+    · show u.table.size = 12 * u.count.toNat
+      omega
 
 /-! ## The stubs of the window checks -/
 
@@ -377,53 +403,24 @@ theorem goes_miss (X : Nat) (t : ColdSt) (x : QueuedWinMiss) (hX : x.targetId.to
   exact ⟨⟨id, id⟩, ⟨g1, (KeepsO.refl _ _).set _ hX⟩, .refl _, .refl _, .refl _, .refl _, .refl _,
     fun hs g => ⟨g1.wf hs g.wf, g1.al g.al, g.table, g.pure, Nat.le_trans g.room g1.le, g.steps, g.replays, g.dict⟩⟩
 
-theorem deoptStub_grows (b : CodeBuf) (i t : UInt32) :
-    Grew b (emitArm64CompactDeoptStub b i t) ∧ b.bytes.size + 8 ≤ (emitArm64CompactDeoptStub b i t).bytes.size := by
-  refine ⟨by unfold emitArm64CompactDeoptStub; infer_instance, ?_⟩
-  unfold emitArm64CompactDeoptStub
-  simp only [emitArm64Word_size, emitBlToTarget, emitFixupWord_size]
-  have : Grew (b.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))) (emitMovImm64ToBuf (b.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))) xTmp1 i.toUInt64) := inferInstance
-  have := this.le
-  rw [emitArm64Word_size] at this
-  omega
-
-theorem grew_deoptGo (ir : PackedIrProg) (e : EmitEnv) (sl : MachSlice) (r : UInt32) :
-    ∀ (fuel : Nat) (b : CodeBuf) (pc : Nat), Grew b (emitColdDeoptSliceToBuf.go ir e sl r b pc fuel) := by
-  intro fuel
-  induction fuel with
-  | zero => intro b pc; unfold emitColdDeoptSliceToBuf.go; infer_instance
-  | succ n ih =>
-    intro b pc
-    unfold emitColdDeoptSliceToBuf.go
-    dsimp only
-    split
-    · infer_instance
-    · exact Grew.trans (by infer_instance) (ih _ _)
-
 theorem goes_deopt (isl : UInt32) (X : Nat) (t : ColdSt) (x : QueuedDeoptSlice) (hX : x.targetId.toNat ≠ X) : Goes X t (deoptNext ir plan isl t x) := by
   have o1 : KeepsO X t.offs (t.offs.set! x.targetId.toNat t.buf.bytes.size.toUInt32) := (KeepsO.refl _ _).set _ hX
-  have hp := ColdOp.poolLe_appendRun t.pool ir x.slice.startPc.toNat (linearDeoptEnd ir x.slice.startPc.toNat x.slice.endPc.toNat) 0
+  have hC := chains_replay ir (coldEnv ir plan isl) (fid plan 23) x.resumeTarget x.slice.endPc.toNat (x.slice.endPc.toNat - x.slice.startPc.toNat + 1) x.slice.startPc.toNat
+    (x.blockMaxCu - x.slice.cuConsumedBefore.toNat) ⟨t.buf, t.pool, t.deopt, t.deoptN⟩
   unfold deoptNext
   dsimp only
-  split
-  · obtain ⟨g1, g2⟩ := deoptStub_grows t.buf t.deoptN (fid plan 23)
-    have g3 : Grew (emitArm64CompactDeoptStub t.buf t.deoptN (fid plan 23)) (emitBToTarget (if linearDeoptEnd ir x.slice.startPc.toNat x.slice.endPc.toNat < x.slice.endPc.toNat then
-        emitOpToBuf (emitArm64CompactDeoptStub t.buf t.deoptN (fid plan 23)) (coldEnv ir plan isl) (linearDeoptEnd ir x.slice.startPc.toNat x.slice.endPc.toNat)
-          (ir.getSlot (linearDeoptEnd ir x.slice.startPc.toNat x.slice.endPc.toNat)) else emitArm64CompactDeoptStub t.buf t.deoptN (fid plan 23)) x.resumeTarget) := by infer_instance
-    have g4 := g1.trans g3
-    have hle := g3.le
-    refine ⟨⟨id, id⟩, ⟨g4, o1⟩, .refl _, .refl _, .refl _, hp, ((word_prefix _ _).trans (word_prefix _ _)).trans (word_prefix _ _), fun hs g => ?_⟩
-    have := g.room; have hst := g.replays
-    dsimp only at hs
-    have hn : (t.deoptN + 1).toNat = t.deoptN.toNat + 1 := next_count (m := 0) (by omega) hs
-    refine ⟨g4.wf hs g.wf, g4.al g.al, g.table, g.pure, ?_, g.steps, ?_, fun hz => hp.dict hz (g.dict (Nat.lt_of_le_of_lt hp.words.1 hz))⟩
-    · show t.table.size + t.pure.size + 8 * t.stepN.toNat + 8 * (t.deoptN + 1).toNat ≤ _
-      rw [hn]; dsimp only; omega
-    · show (pushTableU32LE (pushTableU32LE (pushTableU32LE t.deopt _) _) _).size = 12 * (t.deoptN + 1).toNat
-      rw [word_size, word_size, word_size, hn]; omega
-  · exact goes_native ir plan isl (c := allocColdFaults ir (coldEnv ir plan isl) x.slice.startPc.toNat x.slice.endPc.toNat (x.blockMaxCu - x.slice.cuConsumedBefore.toNat)
-        (t.offs.set! x.targetId.toNat t.buf.bytes.size.toUInt32)) o1 (coldFaults_extends _ _ _ _ _ _ _ _ _ _)
-      (b := emitColdDeoptSliceToBuf t.buf ir _ x.slice x.resumeTarget) (grew_deoptGo _ _ _ _ _ _ _) hp
+  revert hC
+  generalize chainReplay ir _ _ _ _ _ _ _ _ = u
+  intro hC
+  refine ⟨⟨id, id⟩, ⟨hC.buf, o1⟩, .refl _, .refl _, .refl _, hC.pool, hC.table, fun hs g => ?_⟩
+  have := g.room; have hst := g.replays
+  obtain ⟨k, c1, c2, c3⟩ := hC.count hs (by show 8 * t.deoptN.toNat ≤ t.buf.bytes.size; omega)
+  dsimp only at c1 c2 c3 hs
+  refine ⟨hC.buf.wf hs g.wf, hC.buf.al g.al, g.table, g.pure, ?_, g.steps, ?_, fun hz => hC.pool.dict hz (g.dict (Nat.lt_of_le_of_lt hC.pool.words.1 hz))⟩
+  · show t.table.size + t.pure.size + 8 * t.stepN.toNat + 8 * u.count.toNat ≤ u.buf.bytes.size
+    omega
+  · show u.table.size = 12 * u.count.toNat
+    omega
 
 end Phases
 
@@ -545,7 +542,7 @@ theorem block_queue (isl : UInt32) (stop bi : Nat) {lo : Nat} (t : HotSt) (h : Q
     show ((t.offs.set! bi _).push 0).size = _
     rw [Array.size_push, set_size]
   have hz2 := key.size
-  have e : (blockNext ir plan isl stop bi t).offs.size = (blockSlots ir plan isl bi t).offs.size := rfl
+  have e : (blockNext ir plan isl stop bi t).offs.size = (blockSlots ir plan isl bi t).offs.size := set_size _ _ _
   refine ⟨by omega, fun hs => ?_⟩
   rw [e] at hs ⊢
   have h3 := h2 (by omega)

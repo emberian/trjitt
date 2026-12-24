@@ -72,7 +72,7 @@ theorem heldSlot_meta {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (h :
     (opSlotStride op = op.slotSpan ∧ op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu) ∧ op.isBlockTerminator = false := by
   unfold heldSlot at h
   simp only [Bool.or_eq_true] at h
-  rcases h with ((((h | h) | h) | h) | h) | h
+  rcases h with (((((h | h) | h) | h) | h) | h) | h
   · exact ⟨SlotOk.meta (F := F) (.inl h), by cases op <;> simp only [aluSlot, Bool.false_eq_true] at h <;> rfl⟩
   · refine ⟨macroSlot_meta h, ?_⟩
     cases op <;> simp only [macroSlot, Bool.false_eq_true] at h
@@ -84,6 +84,9 @@ theorem heldSlot_meta {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (h :
   · exact ⟨SlotOk.meta (F := F) (.inr (.inl h)), by cases op <;> simp only [divSlot, Bool.false_eq_true] at h <;> rfl⟩
   · cases op <;> simp only [loadSlot, Bool.false_eq_true] at h
     exact ⟨⟨rfl, rfl, Nat.le_refl 1⟩, rfl⟩
+  · refine ⟨condSlot_meta h, ?_⟩
+    cases op <;> simp only [condSlot, Bool.false_eq_true] at h
+    rename_i kind _ _ _ _ _ _ _ _ _; cases kind <;> simp only [Bool.false_eq_true] at h <;> rfl
 
 /-- A paired access: two units, two slots, and no end of a block. -/
 theorem pairHeld_meta {ir : PackedIrProg} {gs : List WindowGuardPlan} {q : Nat} (h : pairHeld ir gs q = true) :
@@ -113,12 +116,12 @@ theorem HeldOk.alone {ir : PackedIrProg} {gs : List WindowGuardPlan} {q stop : N
 
 theorem store_not_held {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (h : memSlot op = true) (hl : loadSlot op = false) : ¬ heldSlot F gs op = true := by
   cases op <;> simp only [memSlot, Bool.false_eq_true] at h <;>
-    (try (simp only [loadSlot, reduceCtorEq] at hl; done)) <;> simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot]
+    (try (simp only [loadSlot, reduceCtorEq] at hl; done)) <;> simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot, condSlot]
 
 theorem wide_not_held {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} (h : wideSlot op = true) : ¬ heldSlot F gs op = true := by
   cases op <;> simp only [wideSlot, Bool.false_eq_true] at h
   rename_i kind _ _ _ _ _ _ _ _ _
-  cases kind <;> simp only [Bool.false_eq_true] at h <;> simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot]
+  cases kind <;> simp only [Bool.false_eq_true] at h <;> simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot, condSlot]
 
 theorem bump_not_held {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} {d : Int32} (h : bumpOf op = some d) : ¬ heldSlot F gs op = true := by
   cases op <;> simp only [bumpOf, reduceCtorEq] at h
@@ -127,20 +130,17 @@ theorem bump_not_held {F : Nat} {gs : List WindowGuardPlan} {op : IrOpView} {d :
       rw [Bool.and_eq_true, beq_iff_eq] at e
       obtain ⟨rfl, e⟩ := e
       rename_i a _
-      cases a <;> first | (cases e; done) | simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot, Arm64OpSimAlu.trapFree, e]
+      cases a <;> first | (cases e; done) | simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot, condSlot, Arm64OpSimAlu.trapFree, e]
     · cases h
-  · simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot]
+  · simp [heldSlot, aluSlot, macroSlot, frameSlot, winB, divSlot, loadSlot, condSlot]
 
-/-- **What a slice of block `i` holds**: any covered slots if it has no checks, and else what may stand behind them, in a form the cold stepper can replay. -/
+/-- **What a slice of block `i` holds**: any covered slots if it has no checks, and else what may stand behind them. -/
 structure SliceFit (ir : PackedIrProg) (plan : MachPlan) (i k : Nat) : Prop where
   plain  : checks ir plan i k = [] → ∀ q, Strides ir (startAt ir plan i k) q → q < stopAt ir plan i k → SlotOk ir.cfg.stackFrameSize (ir.getSlot q)
   held   : checks ir plan i k ≠ [] → ∀ q, Strides ir (startAt ir plan i k) q → q < stopAt ir plan i k →
              HeldOk ir (checks ir plan i k) q (stopAt ir plan i k) (ir.getSlot q)
   wf     : ∀ g ∈ checks ir plan i k, g.baseReg.toNat < 11 ∧ 0 < g.span.toNat
   apart  : ∀ g h, checks ir plan i k = [g, h] → winRegOf g.winSlot ≠ winRegOf h.winSlot
-  replay : checks ir plan i k ≠ [] → ((ColdOp.ColdPool.init 0).appendRun ir (startAt ir plan i k) (stopAt ir plan i k) 0).2 = true ∧
-             linearDeoptEnd ir (startAt ir plan i k) (stopAt ir plan i k) = stopAt ir plan i k ∧
-             ∀ q, startAt ir plan i k ≤ q → q < stopAt ir plan i k → X64ColdSlice.Whole ir (stopAt ir plan i k) q
 
 /-- Some block starts at `pc`. -/
 def IsStart (plan : MachPlan) (pc : Nat) : Prop := ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = pc
@@ -479,7 +479,7 @@ theorem held_spares {F : Nat} {gs : List WindowGuardPlan} {c : Nat} {st st' : Pa
   simp only [Bool.or_eq_true] at hs
   have key : ∀ {d : Reg} {v : UInt64} (vm : VmState), d.toNat < 10 → IrOpView.regBit d &&& IrOpView.regBit r = 0 → (vm.setReg d v).getReg r = vm.getReg r := fun vm hd h =>
     vmState_getReg_setReg_ne vm _ _ _ (Ne.symm (X64BlockRun.regBit_ne (by omega) h))
-  rcases hs with ((((hs | hs) | hs) | hs) | hs) | hs
+  rcases hs with (((((hs | hs) | hs) | hs) | hs) | hs) | hs
   · exact computed_spares (.inl hs) hw h hr
   · exact computed_spares (.inr hs) hw h hr
   · cases op <;> simp only [frameSlot, Bool.false_eq_true] at hs <;> simp only [IrOpView.defRegMask] at hr <;> rcases h with h | ⟨_, _, h⟩ <;> simp only [stepOpView] at h <;>
@@ -507,6 +507,7 @@ theorem held_spares {F : Nat} {gs : List WindowGuardPlan} {c : Nat} {st st' : Pa
       (repeat' split at h) <;> first
         | (cases h; done)
         | (cases h; exact key _ (by simp only [IrOpView.operandOk, Bool.and_eq_true, wregOk, decide_eq_true_eq] at hw; omega) hr)
+  · exact cond_spares hs hw h hr
 
 /-- Where a slot leaves the guest and the host. -/
 inductive StepRes (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64)
@@ -1129,7 +1130,7 @@ theorem At.held (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
   have h := hop
   unfold heldSlot at h
   simp only [Bool.or_eq_true] at h
-  rcases h with ((((h | h) | h) | h) | h) | h
+  rcases h with (((((h | h) | h) | h) | h) | h) | h
   · exact A.alu X g h
   · exact A.macro X g h
   · exact A.frame X g h (P ⟨u.pc, by rw [← A.pc]; exact A.num X, h⟩)
@@ -1139,6 +1140,7 @@ theorem At.held (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
   · generalize ho : ir.getSlot u.pc = op at h
     cases op <;> simp only [loadSlot, Bool.false_eq_true] at h
     rw [← ho]; exact A.ldx X g ho
+  · exact A.condMacro X g h
 
 /-! ### The end of a block -/
 
@@ -1375,7 +1377,7 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
       have hids : bid.toNat < (fin ir plan).2.size := by
         have := (cold_goes ir plan (by omega)).keeps.offs.size
         have := (finish_le ir plan (cold ir plan)).2
-        have e0 : (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size := Array.size_replicate
+        have e0 : (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size := Array.size_replicate
         have : (cur (start ir plan)).2.size ≤ (cur (cold ir plan)).2.size := by assumption
         have h5 : (cur (cold ir plan)).2.size ≤ (fin ir plan).2.size := by assumption
         omega

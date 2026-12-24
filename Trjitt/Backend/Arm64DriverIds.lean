@@ -182,31 +182,80 @@ theorem keeps_slices {X : Nat} (isl : UInt32) (bi : Nat) (n k : Nat) (t : SlotSt
   | zero => exact .refl _ _
   | succ n ih => exact (keeps_slice ir plan isl bi k t hX).trans (ih _ _ (fun h => absurd h (Nat.succ_ne_zero _)))
 
-omit ir in
-/-- `X` is neither the label of a block from `lo` to `hi` nor the word behind its checks. -/
-def Apart (X lo hi : Nat) : Prop := ∀ i, lo ≤ i → i < hi → i ≠ X ∧ bodyAt plan i ≠ X
+/-- The word in front of the last operation lies behind `a`. -/
+def LastIn (a : Nat) (t : SlotSt) : Prop := ∃ m, t.last = m.toUInt32 ∧ a ≤ m ∧ m ≤ t.buf.bytes.size ∧ (a % 4 = 0 → m % 4 = 0 ∧ t.buf.bytes.size % 4 = 0)
+
+theorem LastIn.grow {a : Nat} {t u : SlotSt} (h : LastIn a t) (e : u.last = t.last) (g : Grew t.buf u.buf) : LastIn a u := by
+  obtain ⟨m, h1, h2, h3, h4⟩ := h
+  exact ⟨m, e.trans h1, h2, Nat.le_trans h3 g.le, fun ha => ⟨(h4 ha).1, g.al (h4 ha).2⟩⟩
+
+theorem last_slot (isl : UInt32) (bi stop k : Nat) {a : Nat} (t : SlotSt) (h : LastIn a t) : LastIn a (slotNext ir plan isl bi stop k t) := by
+  obtain ⟨m, h1, h2, h3, h4⟩ := h
+  unfold slotNext
+  split
+  · split
+    · rename_i pair _
+      have g : Grew t.buf (t.buf.emitArm64Word pair.word) := inferInstance
+      exact ⟨_, rfl, Nat.le_trans h2 h3, g.le, fun ha => ⟨(h4 ha).2, g.al (h4 ha).2⟩⟩
+    · have g : Grew t.buf (emitOpToBuf t.buf (slotEnv ir plan isl bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).1) t.pc (ir.getSlot t.pc)) := inferInstance
+      exact ⟨_, rfl, Nat.le_trans h2 h3, g.le, fun ha => ⟨(h4 ha).2, g.al (h4 ha).2⟩⟩
+  · exact ⟨m, h1, h2, h3, h4⟩
+
+theorem last_slots (isl : UInt32) (bi stop : Nat) {a : Nat} : ∀ (n k : Nat) (t : SlotSt), LastIn a t → LastIn a (loop (slotNext ir plan isl bi stop) k n t)
+  | 0, _, _, h => h
+  | n + 1, k, t, h => last_slots isl bi stop n (k + 1) _ (last_slot ir plan isl bi stop k t h)
+
+omit ir plan in
+theorem guards_last (d : UInt32) : ∀ (l : List WindowGuardPlan) (t : SlotSt), (l.foldl (guardNext d) t).last = t.last
+  | [], _ => rfl
+  | g :: l, t => guards_last d l (guardNext d t g)
+
+theorem last_slice (isl : UInt32) (bi k : Nat) {a : Nat} (t : SlotSt) (h : LastIn a t) : LastIn a (sliceNext ir plan isl bi k t) := by
+  have h0 : LastIn a (sliceHead ir plan bi k t) := h.grow (by
+    unfold sliceHead; dsimp only; split
+    · rfl
+    · rw [guards_last]) (keeps_sliceHead ir plan 0 bi k t).buf
+  have h1 : LastIn a (sliceSlots ir plan isl bi k t) := last_slots ir plan isl bi _ _ _ _ h0
+  exact h1.grow (by show (sliceEdge ir plan isl bi k _).last = _; unfold sliceEdge; split <;> rfl) (edge_rest ir plan isl bi k _).1
+
+/-- **The label of a block's last operation lies in the block.** -/
+theorem last_block (isl : UInt32) (bi : Nat) (t : HotSt) : LastIn (blockHead plan bi t).buf.bytes.size (blockSlots ir plan isl bi t) := by
+  have key : ∀ (n k : Nat) (u : SlotSt), LastIn (blockHead plan bi t).buf.bytes.size u → LastIn (blockHead plan bi t).buf.bytes.size (loop (sliceNext ir plan isl bi) k n u) := by
+    intro n
+    induction n with
+    | zero => exact fun _ _ h => h
+    | succ n ih => exact fun k u h => ih (k + 1) _ (last_slice ir plan isl bi k u h)
+  exact key _ _ _ ⟨_, rfl, Nat.le_refl _, Nat.le_refl _, fun h => ⟨h, h⟩⟩
 
 omit ir in
-theorem apart_big {X lo hi : Nat} (h : plan.blocks.size + 29 + plan.blocks.size ≤ X) (hh : hi ≤ plan.blocks.size) : Apart plan X lo hi := fun i h1 h2 => by
-  unfold bodyAt; omega
+/-- `X` is none of the three ids of a block from `lo` to `hi`: its label, the word behind its checks, the word in front of its last operation. -/
+def Apart (X lo hi : Nat) : Prop := ∀ i, lo ≤ i → i < hi → i ≠ X ∧ bodyAt plan i ≠ X ∧ lastAt plan i ≠ X
 
 omit ir in
-theorem apart_id {X lo hi : Nat} (h : X < lo ∨ hi ≤ X) (hX : X < plan.blocks.size) : Apart plan X lo hi := fun i h1 h2 => by unfold bodyAt; omega
+theorem apart_big {X lo hi : Nat} (h : plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size ≤ X) (hh : hi ≤ plan.blocks.size) : Apart plan X lo hi := fun i h1 h2 => by
+  unfold bodyAt lastAt; omega
 
 omit ir in
-theorem apart_body {j lo hi : Nat} (h : j < lo ∨ hi ≤ j) (hh : hi ≤ plan.blocks.size) : Apart plan (bodyAt plan j) lo hi := fun i h1 h2 => by unfold bodyAt; omega
+theorem apart_id {X lo hi : Nat} (h : X < lo ∨ hi ≤ X) (hX : X < plan.blocks.size) : Apart plan X lo hi := fun i h1 h2 => by unfold bodyAt lastAt; omega
 
 omit ir in
-theorem apart_max {i : Nat} (h : plan.blocks.size + 29 + plan.blocks.size < 2 ^ 32) (hi : i < plan.blocks.size) : i ≠ 2 ^ 32 ∧ bodyAt plan i ≠ 2 ^ 32 := by
-  unfold bodyAt; omega
+theorem apart_body {j lo hi : Nat} (h : j < lo ∨ hi ≤ j) (hh : hi ≤ plan.blocks.size) (hj : j < plan.blocks.size) : Apart plan (bodyAt plan j) lo hi := fun i h1 h2 => by unfold bodyAt lastAt; omega
 
-/-- Block `bi` binds its own two ids and fresh ones. -/
-theorem keeps_block {X : Nat} (isl : UInt32) (stop bi : Nat) (t : HotSt) (hX : bi ≠ X ∧ bodyAt plan bi ≠ X) :
+omit ir in
+theorem apart_last {j lo hi : Nat} (h : j < lo ∨ hi ≤ j) (hh : hi ≤ plan.blocks.size) : Apart plan (lastAt plan j) lo hi := fun i h1 h2 => by unfold bodyAt lastAt; omega
+
+omit ir in
+theorem apart_max {i : Nat} (h : plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size < 2 ^ 32) (hi : i < plan.blocks.size) :
+    i ≠ 2 ^ 32 ∧ bodyAt plan i ≠ 2 ^ 32 ∧ lastAt plan i ≠ 2 ^ 32 := by
+  unfold bodyAt lastAt; omega
+
+/-- Block `bi` binds its own three ids and fresh ones. -/
+theorem keeps_block {X : Nat} (isl : UInt32) (stop bi : Nat) (t : HotSt) (hX : bi ≠ X ∧ bodyAt plan bi ≠ X ∧ lastAt plan bi ≠ X) :
     Keeps X (t.buf, t.offs) ((blockNext ir plan isl stop bi t).buf, (blockNext ir plan isl stop bi t).offs) := by
-  have hs := keeps_slices ir plan isl bi (plan.blocks[bi]!.slices.size - 0) 0 (blockHead plan bi t) (fun _ => hX.2)
+  have hs := keeps_slices ir plan isl bi (plan.blocks[bi]!.slices.size - 0) 0 (blockHead plan bi t) (fun _ => hX.2.1)
   have h0 : KeepsO X t.offs (blockHead plan bi t).offs := .push (h := (KeepsO.refl X t.offs).set _ hX.1) _
   have h1 : Grew t.buf (blockHead plan bi t).buf := by unfold blockHead; infer_instance
-  refine ⟨h1.trans (hs.buf.trans ?_), h0.trans hs.offs⟩
+  refine ⟨h1.trans (hs.buf.trans ?_), (h0.trans hs.offs).set _ hX.2.2⟩
   show Grew (blockSlots ir plan isl bi t).buf (islandJump _ _ _ _ _)
   unfold islandJump; infer_instance
 

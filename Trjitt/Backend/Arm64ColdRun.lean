@@ -170,7 +170,7 @@ theorem meter_run {k : Nat} (C : LAt base img T n k (meterL (lid n) P)) (h : On 
     (hop : Memory.read_bytes 1 a z.M = op.toBitVec) (hmd : z.G 3#5 ≠ 1#64) {v : Int64} (hv : z.G 12#5 = v.toBitVec) :
     Go t (fun t' => ∃ G', G' 5#5 = op.toBitVec.setWidth 64 ∧
       if v ≤ 0 then On base img (T (lid n 10)) ⟨G', noF, z.M⟩ t' ∧ Same [5#5] z.G G' else
-      if op = 0 then On base img (if P.mid.isSome ∧ z.G 3#5 ≠ 0#64 then T (lid n 15) else T (lid n 10)) ⟨G', noF, z.M⟩ t' ∧ Same [5#5] z.G G' else
+      if op = 0 then On base img (if P.mid.isSome ∧ z.G 3#5 ≠ 0#64 then T (lid n 15) else T (lid n 9)) ⟨G', noF, z.M⟩ t' ∧ Same [5#5] z.G G' else
       On base img (T (lid n 3)) ⟨G', noF, z.M⟩ t' ∧ G' 12#5 = v.toBitVec - 1#64 ∧ Same [5#5, 12#5] z.G G') := by
   pieces [meterL] at C
   obtain ⟨-, c1, c2, c3, c4, c5, c6, c7, c8, -⟩ := C

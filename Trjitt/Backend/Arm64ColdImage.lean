@@ -232,7 +232,7 @@ theorem Setting.leader (X : Setting ir plan H base fb) (hcr : CallxLive ir plan)
   have hB := X.cov.fits.base
   have hids : bid.toNat < (fin ir plan).2.size := by
     have := (cold_goes ir plan (by omega)).keeps.offs.size
-    have e0 : (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size := Array.size_replicate
+    have e0 : (cur (start ir plan)).2.size = plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size := Array.size_replicate
     have : (cur (start ir plan)).2.size ≤ (cur (cold ir plan)).2.size := by assumption
     have h5 : (cur (cold ir plan)).2.size ≤ (fin ir plan).2.size := (finish_le ir plan (cold ir plan)).2
     omega

@@ -18,7 +18,6 @@ open_private Trjitt.Backend.Arm64ColdStepper.emitArm64ColdCase Trjitt.Backend.Ar
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdMemAndEndianCases Trjitt.Backend.Arm64ColdStepper.emitArm64RefreshFrameTop
   Trjitt.Backend.Arm64ColdStepper.emitArm64MidCallPush
   from Trjitt.Backend.Arm64ColdStepper
-open_private Trjitt.Backend.Arm64Emit.emitColdSlowOpToBuf from Trjitt.Backend.Arm64Emit
 
 set_option synthInstance.maxSize 4000000
 set_option synthInstance.maxHeartbeats 2000000
@@ -260,74 +259,64 @@ instance (e : EmitEnv) (pc : Nat) (op : IrOpView) [EnvOk C N e] [hT : BitOk T e]
     · em
   all_goals em
 
-instance (ir : PackedIrProg) (e : EmitEnv) (pc : Nat) (op : IrOpView) [EnvOk C N e] [BitOk T e] : Em C T N a (emitColdSlowOpToBuf b ir e pc op) := by
-  unfold emitColdSlowOpToBuf; em
-
-instance em_range {f : Nat → CodeBuf → CodeBuf} [h : ∀ k b, Em C T N b (f k b)] (n m : Nat) :
-    Em C T N a (Id.run (forIn [n : m] b fun k s => pure (.yield (f k s)))) := by
-  rw [Std.Legacy.Range.forIn_eq_forIn_range']
-  generalize List.range' _ _ _ = l
-  induction l generalizing b with
-  | nil => exact g
-  | cons x l ih => rw [List.forIn_cons]; exact ih (g := g.trans (h x b))
 end Inst
 
 section Cold
-variable {C T : UInt32 → Prop} {N : Nat} (ir : PackedIrProg) (e : EmitEnv) [EnvOk C N e] [BitOk T e]
+variable {C T : UInt32 → Prop} {N : Nat}
 
-theorem em_replay (stop : Nat) : ∀ (fuel : Nat) (b : CodeBuf) (pc : Nat), Em C T N b (emitColdOocBlockToBuf.replay ir e stop b pc fuel) := by
-  intro fuel
-  induction fuel with
-  | zero => intro b pc; unfold emitColdOocBlockToBuf.replay; infer_instance
-  | succ n ih =>
-    intro b pc
-    unfold emitColdOocBlockToBuf.replay
+theorem em_rungs : ∀ (l : List (Nat × Nat)) (b : CodeBuf), Em C T N b (emitRungsToBuf b l)
+  | [], b => .refl b
+  | _ :: l, b => Em.trans (by infer_instance) (em_rungs l _)
+
+section
+variable {a b : CodeBuf} [g : Em C T N a b]
+include g
+instance (l : List (Nat × Nat)) : Em C T N a (emitRungsToBuf b l) := g.trans (em_rungs l b)
+instance (l : List (Nat × Nat)) (t : UInt32) [Jmp C N t] : Em C T N a (emitSettleToBuf b l t) := by unfold emitSettleToBuf; em
+instance (x y : Nat) (l : List (Nat × Nat)) (t : UInt32) [Jmp C N t] : Em C T N a (emitPriceToBuf b x y l t) := by unfold emitPriceToBuf; em
+instance (c pc : Nat) (t : UInt32) [Jmp C N t] : Em C T N a (emitPaidToBuf b c pc t) := by unfold emitPaidToBuf; em
+instance (pc : Nat) (t : UInt32) [Jmp C N t] : Em C T N a (emitDoorToBuf b pc t) := by unfold emitDoorToBuf; em
+instance (pc : Nat) (t : UInt32) [Jmp C N t] : Em C T N a (emitEmptyToBuf b pc t) := by unfold emitEmptyToBuf; em
+instance (op : IrOpView) (pc : Nat) (t inv last : UInt32) [Jmp C N t] [Jmp C N inv] [Jmp C N last] : Em C T N a (emitLastToBuf b op pc t inv last) := by unfold emitLastToBuf; split <;> infer_instance
+instance (c : Nat) : Em C T N a (emitRefundToBuf b c) := by unfold emitRefundToBuf; em
+instance (ir : PackedIrProg) (e : EmitEnv) (pc : Nat) (op : IrOpView) [EnvOk C N e] [BitOk T e] : Em C T N a (emitMeteredToBuf b ir e pc op) := by
+  unfold emitMeteredToBuf
+  cases op
+  case macroOp => dsimp only; split <;> infer_instance
+  all_goals infer_instance
+end
+
+variable (ir : PackedIrProg) (e : EmitEnv) [EnvOk C N e] [BitOk T e]
+
+theorem em_run (h : UInt32) [Jmp C N h] (t : ChainSt) (pc stop r : Nat) : Em C T N t.buf (chainRun ir h t pc stop r).buf :=
+  (inferInstance : Em C T N t.buf (emitArm64CompactDeoptStub t.buf t.count h))
+
+theorem em_chainOoc (h next last : UInt32) [Jmp C N h] [Jmp C N next] [Jmp C N last] (stop : Nat) : ∀ (fuel pc : Nat) (t : ChainSt), Em C T N t.buf (chainOoc ir e h next last stop fuel pc t).buf
+  | 0, _, t => (inferInstance : Em C T N t.buf (emitBToTarget t.buf next))
+  | fuel + 1, pc, t => by
+    unfold chainOoc
     dsimp only
     split
-    · infer_instance
-    split
-    · infer_instance
-    split
-    · exact Em.trans inferInstance (ih _ _)
-    split
-    · exact Em.trans inferInstance (ih _ _)
     · split
-      · exact Em.trans inferInstance (ih _ _)
-      · infer_instance
-    · split
-      · exact Em.trans inferInstance (ih _ _)
-      · infer_instance
-    · refine Em.trans ?_ (ih _ _)
-      simp only [bind_pure]
-      have key : ∀ x y w, Em C T N x y → Em C T N x (emitColdSlowOpToBuf (y.emitArm64Word w) ir e pc (ir.getSlot pc)) :=
-        fun _ _ _ _ => inferInstance
-      refine key _ _ _ ?_
-      split <;> repeat' (first | infer_instance | split)
-    · infer_instance
+      · exact (inferInstance : Em C T N t.buf (emitLastToBuf (emitDoorToBuf t.buf pc e.epOoc) (ir.getSlot pc) pc e.epOoc e.epInvalidCall last))
+      · split
+        · exact (em_run ir h t _ _ _).trans (em_chainOoc h next last stop fuel _ _)
+        · exact Em.trans (inferInstance : Em C T N t.buf (emitMeteredToBuf (emitDoorToBuf t.buf pc e.epOoc) ir e pc (ir.getSlot pc))) (em_chainOoc h next last stop fuel _ { t with buf := emitMeteredToBuf (emitDoorToBuf t.buf pc e.epOoc) ir e pc (ir.getSlot pc) })
+    · exact (inferInstance : Em C T N t.buf (emitBToTarget t.buf next))
 
-theorem em_ooc (b : CodeBuf) (d : ColdOocBlockDesc) : Em C T N b (emitColdOocBlockToBuf b ir e d) := by
-  unfold emitColdOocBlockToBuf
-  dsimp only
-  split
-  · infer_instance
-  split
-  · infer_instance
-  · exact Em.trans (by infer_instance) (em_replay ir e _ _ _ _)
-
-theorem em_deoptGo (sl : MachSlice) (r : UInt32) [Jmp C N r] : ∀ (fuel : Nat) (b : CodeBuf) (pc : Nat), Em C T N b (emitColdDeoptSliceToBuf.go ir e sl r b pc fuel) := by
-  intro fuel
-  induction fuel with
-  | zero => intro b pc; unfold emitColdDeoptSliceToBuf.go; infer_instance
-  | succ n ih =>
-    intro b pc
-    unfold emitColdDeoptSliceToBuf.go
+theorem em_chainReplay (h r : UInt32) [Jmp C N h] [Jmp C N r] (stop : Nat) : ∀ (fuel pc owed : Nat) (t : ChainSt), Em C T N t.buf (chainReplay ir e h r stop fuel pc owed t).buf
+  | 0, _, _, t => (inferInstance : Em C T N t.buf (emitBToTarget t.buf r))
+  | fuel + 1, pc, owed, t => by
+    unfold chainReplay
     dsimp only
     split
-    · infer_instance
-    · exact Em.trans (by infer_instance) (ih _ _)
+    · split
+      · exact (em_run ir h t _ _ _).trans (em_chainReplay h r stop fuel _ _ _)
+      · exact Em.trans (inferInstance : Em C T N t.buf (emitOpToBuf t.buf e pc (ir.getSlot pc))) (em_chainReplay h r stop fuel _ _ { t with buf := emitOpToBuf t.buf e pc (ir.getSlot pc) })
+    · exact (inferInstance : Em C T N t.buf (emitBToTarget t.buf r))
 end Cold
 
-#trjitt_verify_axioms em_ooc
-#trjitt_verify_axioms em_deoptGo
+#trjitt_verify_axioms em_chainOoc
+#trjitt_verify_axioms em_chainReplay
 
 end Trjitt.Backend.Arm64Driver

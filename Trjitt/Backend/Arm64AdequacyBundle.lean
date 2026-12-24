@@ -21,8 +21,8 @@ open Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend Trjitt.Backend.Arm64Emit Trjitt.Backend.TargetCfgSim Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation
 open Trjitt.Backend.Arm64MemCallProofs (AtWord)
 open Trjitt.Backend.Arm64ProgramSim Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64CoverCheck
-open Trjitt.Backend.Arm64Cold (stepperB cold_of_check InText)
-open Trjitt.Backend.Arm64ProgramWitness (compiled_image lifted_checks arm64FitsB lifted_fits)
+open Trjitt.Backend.Arm64Cold (cold_served InText)
+open Trjitt.Backend.Arm64ProgramWitness (compiled_image lifted_covered arm64FitsB lifted_fits)
 open Trjitt.Backend.Arm64Call (AbiCall)
 open Trjitt.Backend.X64ProgramWitness (lifted_frameSafe)
 open Trjitt.Backend.X64HostOracle (HostSide)
@@ -219,13 +219,13 @@ theorem observed_reads {s : Arm64Site} {env : HostEnv} (hc : env.ctx = s.ctx) {c
   · unfold readRetR0; rw [h.r0 e]
 
 /-- **Every covered program is adequate.** -/
-def adequateFor {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) (hB : stepperB ir plan = true) : AdequateFor ir plan :=
+def adequateFor {ir : PackedIrProg} {plan : MachPlan} (hC : Covered ir plan) : AdequateFor ir plan :=
   have hi : (compileArm64 ir plan).code = image ir plan := compiled_image
   have set : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys), TargetSyscallWf sys →
       Setting ir plan host.call s.base s.fb := fun s sys host hsys =>
     { cov := hC, serves := host.serves, img := hi ▸ host.img, wf := host.wf, room := host.room, deep := fun _ => host.deep, place := fun _ => host.place, sysWf := hsys }
   { sim := fun s _ host hsys => simOf (Linked ir plan host.call s.base (s.fb + 192#64) s.ra s.fb) (fun code vm m => Observed host.env.ctx (s.fb + 192#64) s.ra code vm m.1)
-      (linked_match (set s host hsys) (cold_of_check (set s host hsys) .refl hB))
+      (linked_match (set s host hsys) (cold_served (set s host hsys) .refl))
     units := fun _ _ _ _ _ => rfl
     accepts := fun _ _ _ _ _ _ he e =>
       ⟨.start _ rfl he he.regsWf e.side (fun _ => ⟨e.stack.writable, e.stack.covers⟩) e.call.sp (hi ▸ e.at') e.call, hi ▸ e.at'.1⟩
@@ -262,8 +262,7 @@ def lifted_adequate {ver : Version} {text : ByteArray} {entry : Nat} {prog : Ver
       exact ⟨⟨Nat.lt_trans hfits.1.1.1.1 (by decide), hfits.1.1.1.2⟩, hfits.1.1.2⟩
     emptyAdequate wf canon.toMachPlanWf he F.1 F.2
   else
-    have h := lifted_checks verified hsz (show arm64FitsB _ = true by unfold arm64FitsB; rw [Bool.eq_false_iff.mpr he, hfits]; rfl)
-    adequateFor (covered_of_check wf canon.laid (fun hF => lifted_frameSafe verified wf ((verifyProgramWithConfig_raw_operandOk verified).1 ▸ hF.fixed wf)) h.1) h.2
+    adequateFor (lifted_covered verified hsz (show arm64FitsB _ = true by unfold arm64FitsB; rw [Bool.eq_false_iff.mpr he, hfits]; rfl))
 
 #trjitt_verify_axioms lifted_adequate
 #trjitt_verify_axioms siteWf_inhabited

@@ -97,13 +97,13 @@ theorem midPool_le (ir : PackedIrProg) (plan : MachPlan) : PoolLe (cold ir plan)
 
 /-- What the descriptor of a block writes when the shared stepper serves it. -/
 theorem ooc_cold {isl : UInt32} {t : ColdSt} {x : UInt32 × ColdOocBlockDesc} (h1 : ¬ x.2.blockMaxCu.toNat ≤ 1) (h2 : isPureSingleSlotBlock ir x.2.startPc.toNat x.2.endPc.toNat = false)
-    (h3 : (t.pool.appendRun ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat).2 = true) :
+    (h0 : X64ColdMacro.replays ir x.2.startPc.toNat x.2.endPc.toNat = true) (h3 : (t.pool.appendRun ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat).2 = true) :
     (oocNext ir plan isl t x).buf = emitArm64CompactIdxJump t.buf t.stepN (fid plan 21) ∧
     (oocNext ir plan isl t x).step = pushTableU32LE (pushTableU32LE (pushTableU32LE t.step t.pool.refs.size.toUInt32) x.2.startPc) x.2.blockMaxCu ∧
     (oocNext ir plan isl t x).pool = (t.pool.appendRun ir x.2.startPc.toNat x.2.endPc.toNat x.2.blockMaxCu.toNat).1 := by
   unfold oocNext
   dsimp only
-  rw [ite_eq_right h1, ite_eq_right (by rw [h2]; decide), appendAt_eq]
+  rw [ite_eq_right h1, ite_eq_right (by rw [h2]; decide), ite_eq_left h0, appendAt_eq]
   dsimp only
   rw [ite_eq_left h3]
   exact ⟨rfl, rfl, rfl⟩
@@ -195,20 +195,20 @@ theorem Failed.alike {ctx : HostEnv} {code : ExitCode} {vm vm' : VmState} {t : A
 theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (h1 : 1 < plan.blocks[i]!.blockMaxCu.toNat)
     (h2 : isPureSingleSlotBlock ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = false)
     (hu : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat → X64ColdMacro.ColdSlot ir pc)
-    (ht : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
+    (h0 : X64ColdMacro.replays ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat = true) (ht : coldTakes ir plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat plan.blocks[i]!.blockMaxCu.toNat = true) : BrokeTo (Failed env sp ra) ir plan H base sp ra fb i := by
   intro st m Gu A hcu
   have F := X.cov.fits
   have R := X.cov.reloc
   have hW := X.cov.wf
   obtain ⟨isl, t, k, s', run, L, O⟩ := to_ooc X A hcu
-  obtain ⟨d1, d2, d3⟩ := X.cov.desc hi
+  obtain ⟨d1, d2, d3, -⟩ := X.cov.desc hi
   have hbd := X.cov.bounds hi
   have hlt := X.cov.wf.numSlots_lt
   have hpc := A.pc
   obtain ⟨cs, G, o1, x1, -, -, ps, pl, -⟩ := O
   have hok := takes_any cs.pool ht
   obtain ⟨e1, e2, e3⟩ := ooc_cold (plan := plan) (isl := isl) (t := cs) (x := (t.offs.size.toUInt32, descOf plan i)) (by dsimp only; rw [d3]; omega) (by dsimp only; rw [d1, d2]; exact h2)
-    (by dsimp only; rw [d1, d2, d3]; exact hok)
+    (by dsimp only; rw [d1, d2]; exact h0) (by dsimp only; rw [d1, d2, d3]; exact hok)
   dsimp only at e1 e2 e3 x1 ps pl
   rw [d1, d2, d3] at e3
   rw [d1, d3] at e2
@@ -274,8 +274,8 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
   have hcold : ∀ t ∈ toks, X64ColdSim.ColdTok ir.version t := X64ColdCompiled.path_toks hW.toPackedIrWf hW.operands hq hu
   have go : OGo H m.2 s' (fun u => ∃ code vm, replay ir sys toks st = .halt code vm ∧ Failed env sp ra code vm u) := by
     refine OGo.trans start.lift fun u hu => ?_
-    refine OGo.trans (cold_run X.serves core X.img g0 (Setting.helps X) rfl hW.noGaps (rp := 4 * fidWord ir plan 26 + ((thePool ir plan).words.size + cs.pool.refs.size))
-      (by rw [← Nat.add_assoc]; exact stream) hcold L.size hu) fun u2 ⟨code, vm, HL', m', rd', j, hr, hj, hc⟩ => ?_
+    refine OGo.trans (cold_halts X.serves core X.img g0 (Setting.helps X) rfl hW.noGaps (rp := 4 * fidWord ir plan 26 + ((thePool ir plan).words.size + cs.pool.refs.size))
+      (by rw [← Nat.add_assoc]; exact stream) hcold L.size (by omega) hu) fun u2 ⟨code, vm, HL', m', rd', j, hr, hj, hc⟩ => ?_
     refine OGo.trans (halt_run halts g0 hj (fun _ => by decide) (paid_other (by decide)).symm hc).lift fun u3 h3 => ?_
     have hcode : code = .outOfCompute ∨ code = .divByZeroOrOverflow ∨ code = .accessViolation := by
       rcases hj with ⟨a, -⟩ | ⟨a, -⟩ | ⟨a, -⟩
@@ -286,7 +286,7 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
     exact (show Go u3 _ from ⟨n', u4, r4, code, vm, hr, by rcases hcode with rfl | rfl | rfl <;> decide, ho⟩).lift
   obtain ⟨k2, u, r2', code, vm, hr, ho⟩ := go
   obtain ⟨vm', hd, al⟩ := X64ColdBroke.fated_of_replay hW.operands hW.noGaps _ (Nat.le_refl _) hq hu ⟨rfl, L.cold, L.cold⟩ hpc (by omega) (by have := L.size; omega) Gu.valid Gu.cacheless hr
-  refine ⟨code, vm', hd, k + k2, (u, m.2), ?_, (stepN_oracle H m.2 run).trans r2', Failed.alike ho al⟩
+  refine .inl ⟨code, vm', hd, k + k2, (u, m.2), ?_, (stepN_oracle H m.2 run).trans r2', Failed.alike ho al⟩
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := (stepN_oracle H m.2 run).trans r2'
     rw [h0] at this

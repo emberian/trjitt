@@ -30,31 +30,6 @@ theorem slotFaults_le (f : UInt32 → Bool) (c : Bool) (op : IrOpView) : (slotFa
 theorem allocFaults_ids (l : List (TrapSite × ExitCode × UInt32 × UInt32)) (pc cu : Nat) (t : TrapTargets) (o : Array UInt32) (q : Array QueuedFaultStub) :
     (allocFaults l pc cu t o q).2.1.size = o.size + l.length := (allocFaults_spec l pc cu t o q).1
 
-theorem coldFaults_ids (ir : PackedIrProg) (e : EmitEnv) (stop ch : Nat) : ∀ (fuel pc used : Nat) (ts : Array TrapTargets) (o : Array UInt32) (q : Array QueuedFaultStub),
-    (allocColdFaults.go ir e stop ch pc used fuel ts o q).2.1.size ≤ o.size + 2 * fuel := by
-  intro fuel
-  induction fuel with
-  | zero => exact fun _ _ _ _ _ => Nat.le_refl _
-  | succ n ih =>
-    intro pc used ts o q
-    unfold allocColdFaults.go
-    split
-    · exact Nat.le_add_right _ _
-    · refine Nat.le_trans (ih _ _ _ _ _) ?_
-      rw [allocFaults_ids]
-      have := slotFaults_le e.isInvalidCallImm true (ir.getSlot pc)
-      omega
-
-/-- What the cold replays of the queued slices may allocate. -/
-def owedD (l : List QueuedDeoptSlice) : Nat := (l.map fun x => 2 * (x.slice.endPc.toNat - x.slice.startPc.toNat)).sum
-def owedO (l : List (UInt32 × ColdOocBlockDesc)) : Nat := (l.map fun x => 2 * (x.2.endPc.toNat - x.2.startPc.toNat)).sum
-
-theorem owedD_push (d : Array QueuedDeoptSlice) (x : QueuedDeoptSlice) : owedD (d.push x).toList = owedD d.toList + 2 * (x.slice.endPc.toNat - x.slice.startPc.toNat) := by
-  simp [owedD]
-
-theorem owedO_push (d : Array (UInt32 × ColdOocBlockDesc)) (x : UInt32 × ColdOocBlockDesc) : owedO (d.push x).toList = owedO d.toList + 2 * (x.2.endPc.toNat - x.2.startPc.toNat) := by
-  simp [owedO]
-
 section Phases
 variable (ir : PackedIrProg) (plan : MachPlan)
 
@@ -87,15 +62,13 @@ theorem guards_ids (d : UInt32) (l : List WindowGuardPlan) : ∀ t : SlotSt, (l.
     rw [z] at h1
     exact ⟨h1.trans (by rw [List.length_cons]; omega), h2⟩
 
-theorem head_ids (bi k : Nat) (t : SlotSt) : (sliceHead ir plan bi k t).offs.size + owedD (sliceHead ir plan bi k t).deopts.toList ≤
-    t.offs.size + owedD t.deopts.toList + 6 + 2 * ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat) := by
+theorem head_ids (bi k : Nat) (t : SlotSt) : (sliceHead ir plan bi k t).offs.size ≤ t.offs.size + 6 := by
   cases h : (guardsOf (sliceAt ir plan bi k).kind).isEmpty
-  · rw [sliceHead_checks rfl h, (guards_ids _ _ _).1, (guards_ids _ _ _).2]
+  · rw [sliceHead_checks rfl h, (guards_ids _ _ _).1]
     have hl : (guardsOf (sliceAt ir plan bi k).kind).length ≤ 2 := by cases (sliceAt ir plan bi k).kind <;> simp [guardsOf]
     unfold checksFrom
     dsimp only
-    rw [Array.size_push, Array.size_push, owedD_push]
-    dsimp only
+    rw [Array.size_push, Array.size_push]
     omega
   · unfold sliceHead
     dsimp only
@@ -107,16 +80,14 @@ theorem sliceAt_bounds (bi k : Nat) : (sliceAt ir plan bi k).startPc = plan.bloc
   unfold sliceAt
   split <;> exact ⟨rfl, rfl⟩
 
-theorem slice_ids (isl : UInt32) (bi k : Nat) (t : SlotSt) : (sliceNext ir plan isl bi k t).offs.size + owedD (sliceNext ir plan isl bi k t).deopts.toList ≤
-    t.offs.size + owedD t.deopts.toList + 6 + 4 * (plan.blocks[bi]!.slices[k]!.endPc.toNat - plan.blocks[bi]!.slices[k]!.startPc.toNat) := by
+theorem slice_ids (isl : UInt32) (bi k : Nat) (t : SlotSt) : (sliceNext ir plan isl bi k t).offs.size ≤
+    t.offs.size + 6 + 2 * (plan.blocks[bi]!.slices[k]!.endPc.toNat - plan.blocks[bi]!.slices[k]!.startPc.toNat) := by
   have h1 := slots_ids ir plan isl bi (sliceAt ir plan bi k).endPc.toNat ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 (sliceHead ir plan bi k t)
   have h2 := head_ids ir plan bi k t
-  have h3 := (slots_rest (ir := ir) (plan := plan) isl bi (sliceAt ir plan bi k).endPc.toNat ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 (sliceHead ir plan bi k t)).2.1
   have z : (sliceNext ir plan isl bi k t).offs.size = (sliceSlots ir plan isl bi k t).offs.size := (bindBody_size _ _ _ _ _).trans (set_size _ _ _)
-  have z2 : (sliceNext ir plan isl bi k t).deopts = (sliceHead ir plan bi k t).deopts := (edge_rest ir plan isl bi k _).2.2.2.2.1.trans h3
   have h1 : (sliceSlots ir plan isl bi k t).offs.size ≤ _ := h1
-  rw [z, z2]
-  rw [(sliceAt_bounds ir plan bi k).1, (sliceAt_bounds ir plan bi k).2] at h1 h2
+  rw [z]
+  rw [(sliceAt_bounds ir plan bi k).1, (sliceAt_bounds ir plan bi k).2] at h1
   omega
 
 /-! ## Blocks -/
@@ -135,8 +106,8 @@ theorem len_pos {i : Nat} (hi : i < plan.blocks.size) : 0 < len plan i := by
   unfold len; omega
 
 theorem slices_ids (isl : UInt32) {bi : Nat} (hb : bi < plan.blocks.size) : ∀ (n k : Nat) (t : SlotSt), k + (n + 1) = plan.blocks[bi]!.slices.size →
-    (loop (sliceNext ir plan isl bi) k (n + 1) t).offs.size + owedD (loop (sliceNext ir plan isl bi) k (n + 1) t).deopts.toList ≤
-      t.offs.size + owedD t.deopts.toList + 10 * (plan.blocks[bi]!.endPc.toNat - plan.blocks[bi]!.slices[k]!.startPc.toNat) := by
+    (loop (sliceNext ir plan isl bi) k (n + 1) t).offs.size ≤
+      t.offs.size + 8 * (plan.blocks[bi]!.endPc.toNat - plan.blocks[bi]!.slices[k]!.startPc.toNat) := by
   have S := buildMachPlan_blockSlices ir cfg _ (block_mem hp hb)
   have pos : ∀ k, k < plan.blocks[bi]!.slices.size → plan.blocks[bi]!.slices[k]!.startPc.toNat < plan.blocks[bi]!.slices[k]!.endPc.toNat := fun k hk => by
     obtain ⟨j, N, m, f⟩ := S.slice k hk
@@ -155,7 +126,7 @@ theorem slices_ids (isl : UInt32) {bi : Nat} (hb : bi < plan.blocks.size) : ∀ 
     rw [show plan.blocks[bi]!.slices.size - 1 = k by omega] at e
     have := pos k (by omega)
     rw [e] at h this
-    show (sliceNext ir plan isl bi k t).offs.size + owedD (sliceNext ir plan isl bi k t).deopts.toList ≤ _
+    show (sliceNext ir plan isl bi k t).offs.size ≤ _
     omega
   | succ n ih =>
     intro k t hk
@@ -166,35 +137,21 @@ theorem slices_ids (isl : UInt32) {bi : Nat} (hb : bi < plan.blocks.size) : ∀ 
     obtain ⟨_, _, _, f⟩ := S.slice (k + 1) (by omega)
     have := f.start_lt
     have e := congrArg UInt32.toNat e
-    show (loop (sliceNext ir plan isl bi) (k + 1) (n + 1) (sliceNext ir plan isl bi k t)).offs.size + owedD (loop (sliceNext ir plan isl bi) (k + 1) (n + 1) (sliceNext ir plan isl bi k t)).deopts.toList ≤ _
+    show (loop (sliceNext ir plan isl bi) (k + 1) (n + 1) (sliceNext ir plan isl bi k t)).offs.size ≤ _
     omega
 
-/-- The ids of an island so far, and those its footer may still take. -/
-def all (t : HotSt) : Nat := t.offs.size + owedD t.deopts.toList + owedO t.ooc.toList
-
-theorem block_ids (hB : plan.blocks.size < 2 ^ 32) (isl : UInt32) (stop : Nat) {bi : Nat} (hb : bi < plan.blocks.size) (t : HotSt) :
-    all (blockNext ir plan isl stop bi t) ≤ all t + 13 * len plan bi := by
+theorem block_ids (isl : UInt32) (stop : Nat) {bi : Nat} (hb : bi < plan.blocks.size) (t : HotSt) :
+    (blockNext ir plan isl stop bi t).offs.size ≤ t.offs.size + 9 * len plan bi := by
   have S := buildMachPlan_blockSlices ir cfg _ (block_mem hp hb)
   have hl := len_pos hp hb
   have hs := S.size_pos
   have h := slices_ids hp isl hb (plan.blocks[bi]!.slices.size - 1) 0 (blockHead plan bi t) (by omega)
   rw [show plan.blocks[bi]!.slices.size - 1 + 1 = plan.blocks[bi]!.slices.size - 0 by omega, S.first] at h
-  have h : (blockNext ir plan isl stop bi t).offs.size + owedD (blockNext ir plan isl stop bi t).deopts.toList ≤ _ := h
+  have e : (blockNext ir plan isl stop bi t).offs.size = (blockSlots ir plan isl bi t).offs.size := set_size _ _ _
+  have h : (blockSlots ir plan isl bi t).offs.size ≤ (blockHead plan bi t).offs.size + 8 * len plan bi := h
   have z : (blockHead plan bi t).offs.size = t.offs.size + 1 := by
     show ((t.offs.set! bi _).push 0).size = _
     rw [Array.size_push, set_size]
-  rw [z] at h
-  have o : owedO (blockNext ir plan isl stop bi t).ooc.toList ≤ owedO t.ooc.toList + 2 * len plan bi := by
-    unfold blockNext
-    dsimp only
-    split
-    · rw [owedO_push]
-      dsimp only
-      rw [(descOf_spec hp hB hb).1, (descOf_spec hp hB hb).2.1]
-      exact Nat.le_refl _
-    · exact Nat.le_add_right _ _
-  have h : _ ≤ t.offs.size + 1 + owedD t.deopts.toList + 10 * len plan bi := h
-  unfold all
   omega
 
 /-- The slots of `n` blocks from `lo` on. -/
@@ -205,17 +162,17 @@ theorem lens_add (lo n m : Nat) : lens plan lo (n + m) = lens plan lo n + lens p
   unfold lens
   rw [← List.range'_append_1, List.map_append, List.sum_append]
 
-theorem hot_ids (hB : plan.blocks.size < 2 ^ 32) (isl : UInt32) (stop : Nat) : ∀ (n lo : Nat) (t : HotSt), lo + n ≤ plan.blocks.size →
-    all (loop (blockNext ir plan isl stop) lo n t) ≤ all t + 13 * lens plan lo n := by
+theorem hot_ids (isl : UInt32) (stop : Nat) : ∀ (n lo : Nat) (t : HotSt), lo + n ≤ plan.blocks.size →
+    (loop (blockNext ir plan isl stop) lo n t).offs.size ≤ t.offs.size + 9 * lens plan lo n := by
   intro n
   induction n with
   | zero => exact fun _ _ _ => Nat.le_add_right _ _
   | succ n ih =>
     intro lo t h
-    have h1 := block_ids hp hB isl stop (show lo < plan.blocks.size by omega) t
+    have h1 := block_ids hp isl stop (show lo < plan.blocks.size by omega) t
     have h2 := ih (lo + 1) (blockNext ir plan isl stop lo t) (by omega)
     have e : lens plan lo (n + 1) = len plan lo + lens plan (lo + 1) n := by unfold lens; rw [List.range'_succ, List.map_cons, List.sum_cons]
-    show all (loop (blockNext ir plan isl stop) (lo + 1) n (blockNext ir plan isl stop lo t)) ≤ _
+    show (loop (blockNext ir plan isl stop) (lo + 1) n (blockNext ir plan isl stop lo t)).offs.size ≤ _
     omega
 
 /-! ## Footers -/
@@ -232,57 +189,21 @@ theorem faults_ids (isl : UInt32) (l : List QueuedFaultStub) : ∀ t : ColdSt, (
     split <;> exact set_size _ _ _
 
 omit hp in
-theorem native_ids (isl : UInt32) (sp ep ch : Nat) (o : Array UInt32) (b : CodeBuf) (t : ByteArray) (c : UInt32) :
-    (emitFaultStubs (coldEnv ir plan isl) (fid plan 17) (allocColdFaults ir (coldEnv ir plan isl) sp ep ch o).2.2 b (allocColdFaults ir (coldEnv ir plan isl) sp ep ch o).2.1 t c).2.1.size ≤ o.size + 2 * (ep - sp) := by
-  have h := coldFaults_ids ir (coldEnv ir plan isl) ep ch (ep - sp) sp 0 #[] o #[]
-  let s : ColdSt := { start ir plan with offs := (allocColdFaults ir (coldEnv ir plan isl) sp ep ch o).2.1, buf := b, table := t, count := c }
-  have e := faultStep_fold ir plan isl (allocColdFaults ir (coldEnv ir plan isl) sp ep ch o).2.2.toList s
-  have e2 := faults_ids (ir := ir) (plan := plan) isl (allocColdFaults ir (coldEnv ir plan isl) sp ep ch o).2.2.toList s
-  rw [e] at e2
-  rw [faultStubs_eq]
-  exact Nat.le_trans (Nat.le_of_eq e2) h
-
-omit hp in
-theorem oocs_ids (isl : UInt32) (l : List (UInt32 × ColdOocBlockDesc)) : ∀ t : ColdSt, (l.foldl (oocNext ir plan isl) t).offs.size ≤ t.offs.size + owedO l := by
+theorem oocs_ids (isl : UInt32) (l : List (UInt32 × ColdOocBlockDesc)) : ∀ t : ColdSt, (l.foldl (oocNext ir plan isl) t).offs.size = t.offs.size := by
   induction l with
-  | nil => exact fun _ => Nat.le_refl _
+  | nil => exact fun _ => rfl
   | cons x l ih =>
     intro t
-    have h : (oocNext ir plan isl t x).offs.size ≤ t.offs.size + 2 * (x.2.endPc.toNat - x.2.startPc.toNat) := by
-      have z := set_size t.offs x.1.toNat t.buf.bytes.size.toUInt32
-      unfold oocNext
-      dsimp only
-      split
-      · dsimp only; omega
-      split
-      · dsimp only; omega
-      split
-      · dsimp only; omega
-      · refine Nat.le_trans (native_ids isl _ _ _ _ _ _ _) ?_
-        rw [z]; exact Nat.le_refl _
-    have := ih (oocNext ir plan isl t x)
-    have e : owedO (x :: l) = 2 * (x.2.endPc.toNat - x.2.startPc.toNat) + owedO l := by simp [owedO]
-    show (l.foldl _ (oocNext ir plan isl t x)).offs.size ≤ _
-    omega
+    refine (ih _).trans ?_
+    unfold oocNext
+    dsimp only
+    (repeat' split) <;> exact set_size _ _ _
 
 omit hp in
-theorem deopts_ids (isl : UInt32) (l : List QueuedDeoptSlice) : ∀ t : ColdSt, (l.foldl (deoptNext ir plan isl) t).offs.size ≤ t.offs.size + owedD l := by
+theorem deopts_ids (isl : UInt32) (l : List QueuedDeoptSlice) : ∀ t : ColdSt, (l.foldl (deoptNext ir plan isl) t).offs.size = t.offs.size := by
   induction l with
-  | nil => exact fun _ => Nat.le_refl _
-  | cons x l ih =>
-    intro t
-    have h : (deoptNext ir plan isl t x).offs.size ≤ t.offs.size + 2 * (x.slice.endPc.toNat - x.slice.startPc.toNat) := by
-      have z := set_size t.offs x.targetId.toNat t.buf.bytes.size.toUInt32
-      unfold deoptNext
-      dsimp only
-      split
-      · dsimp only; omega
-      · refine Nat.le_trans (native_ids isl _ _ _ _ _ _ _) ?_
-        rw [z]; exact Nat.le_refl _
-    have := ih (deoptNext ir plan isl t x)
-    have e : owedD (x :: l) = 2 * (x.slice.endPc.toNat - x.slice.startPc.toNat) + owedD l := by simp [owedD]
-    show (l.foldl _ (deoptNext ir plan isl t x)).offs.size ≤ _
-    omega
+  | nil => exact fun _ => rfl
+  | cons x l ih => exact fun t => (ih _).trans (set_size _ _ _)
 
 omit hp in
 theorem misses_ids (l : List QueuedWinMiss) : ∀ t : ColdSt, (l.foldl (missNext plan) t).offs.size = t.offs.size := by
@@ -290,26 +211,25 @@ theorem misses_ids (l : List QueuedWinMiss) : ∀ t : ColdSt, (l.foldl (missNext
   | nil => exact fun _ => rfl
   | cons x l ih => exact fun t => (ih _).trans (set_size _ _ _)
 
-theorem island_ids (hB : plan.blocks.size < 2 ^ 32) (t : ColdSt) (y : Arm64Island) (h1 : y.startBlk ≤ y.endBlk) (h2 : y.endBlk ≤ plan.blocks.size) :
-    (islandNext ir plan t y).offs.size ≤ t.offs.size + 13 * lens plan y.startBlk (y.endBlk - y.startBlk) := by
-  have h : all (hot ir plan y t.buf t.offs) ≤ t.offs.size + 0 + 0 + _ := hot_ids hp hB y.islandId y.endBlk (y.endBlk - y.startBlk) y.startBlk ⟨t.buf, t.offs, #[], #[], #[], #[], false, false⟩ (by omega)
-  unfold all at h
+theorem island_ids (t : ColdSt) (y : Arm64Island) (h1 : y.startBlk ≤ y.endBlk) (h2 : y.endBlk ≤ plan.blocks.size) :
+    (islandNext ir plan t y).offs.size ≤ t.offs.size + 9 * lens plan y.startBlk (y.endBlk - y.startBlk) := by
+  have h : (hot ir plan y t.buf t.offs).offs.size ≤ t.offs.size + _ := hot_ids hp y.islandId y.endBlk (y.endBlk - y.startBlk) y.startBlk ⟨t.buf, t.offs, #[], #[], #[], #[], false, false⟩ (by omega)
   rw [islandNext_eq]
   have a1 := deopts_ids (ir := ir) (plan := plan) y.islandId (hot ir plan y t.buf t.offs).deopts.toList (behindMisses ir plan t y)
   have a2 : (behindMisses ir plan t y).offs.size = _ := misses_ids (hot ir plan y t.buf t.offs).misses.toList (behindOoc ir plan t y)
-  have a3 : (behindOoc ir plan t y).offs.size ≤ _ := oocs_ids (ir := ir) (plan := plan) y.islandId (hot ir plan y t.buf t.offs).ooc.toList (behindFaults ir plan t y)
+  have a3 : (behindOoc ir plan t y).offs.size = _ := oocs_ids (ir := ir) (plan := plan) y.islandId (hot ir plan y t.buf t.offs).ooc.toList (behindFaults ir plan t y)
   have a4 : (behindFaults ir plan t y).offs.size = (hot ir plan y t.buf t.offs).offs.size := faults_ids (ir := ir) (plan := plan) y.islandId (hot ir plan y t.buf t.offs).faults.toList (footer ir plan t y)
   omega
 
-theorem islands_ids (hB : plan.blocks.size < 2 ^ 32) : ∀ {l : List Arm64Island} {a b : Nat}, Chain a l b → b ≤ plan.blocks.size → ∀ t : ColdSt,
-    (l.foldl (islandNext ir plan) t).offs.size ≤ t.offs.size + 13 * lens plan a (b - a) := by
+theorem islands_ids : ∀ {l : List Arm64Island} {a b : Nat}, Chain a l b → b ≤ plan.blocks.size → ∀ t : ColdSt,
+    (l.foldl (islandNext ir plan) t).offs.size ≤ t.offs.size + 9 * lens plan a (b - a) := by
   intro l a b h
   induction h with
   | nil => exact fun _ _ => Nat.le_add_right _ _
   | @cons a b y l h1 h2 h3 ih =>
     intro hb t
     have hl := h3.le.1
-    have r1 := island_ids hp hB t y (by omega) (by omega)
+    have r1 := island_ids hp t y (by omega) (by omega)
     have r2 := ih hb (islandNext ir plan t y)
     have e := lens_add (plan := plan) a (y.endBlk - a) (b - y.endBlk)
     rw [show y.endBlk - a + (b - y.endBlk) = b - a by omega, show a + (y.endBlk - a) = y.endBlk by omega] at e
@@ -474,8 +394,8 @@ theorem fits_of_code {cfg : CfgSummary} (hwf : TargetIrWf ir) (hp : plan = build
     have b := X64DriverTotal.planned_index_le ir cfg hwf.toPackedIrWf hn'
     rw [← hp] at b
     exact ⟨b, lens_le hp hn' hwf.toPackedIrWf⟩
-  have c := islands_ids hp (by omega) (parts_chain ir plan (baseEnv ir plan)) (Nat.le_refl _) (start ir plan)
-  rw [Array.foldl_toList, show (start ir plan).offs.size = plan.blocks.size + 29 + plan.blocks.size from Array.size_replicate, Nat.sub_zero] at c
+  have c := islands_ids hp (parts_chain ir plan (baseEnv ir plan)) (Nat.le_refl _) (start ir plan)
+  rw [Array.foldl_toList, show (start ir plan).offs.size = plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size from Array.size_replicate, Nat.sub_zero] at c
   have c : (cold ir plan).offs.size ≤ _ := c
   have d := finish_ids (ir := ir) (plan := plan) (cold ir plan)
   show (finish ir plan (cold ir plan)).2.size < 2 ^ 32

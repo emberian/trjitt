@@ -7,6 +7,7 @@
  * on input with a bit changed: whenever it does not hit, every byte of the input must be as before.
  * With KIND_CALLS in the environment calls into other programs are answered by a stand-in: it takes 1,000 units and adds one to the lamports of the first account. The
  * programs then go their way with that, in both images, and their kinds are made and compared like the others.
+ * Times, cycles and instructions are the least of 40 calls for each run, then the mean over the runs that hit.
  * The system calls here have no clock: a program that reads it sees zeros, in both images. */
 #include "lean_svm_jit.h"
 #include "trjitt_kind.h"
@@ -15,6 +16,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+#ifdef __linux__
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 enum { LEARN = 3, STACK = 262144, SLACK = 10240 };
 typedef struct { uint8_t pid[32], rent[24], tag[8]; uint8_t *in; uint64_t n, r2, units, heap; int kind; } Run;
@@ -25,6 +37,33 @@ typedef struct { uint8_t pid[32], rent[24], tag[8]; uint8_t *in; uint64_t n, r2,
 #define FINE CLOCK_MONOTONIC
 #endif
 static double now(void) { struct timespec t; clock_gettime(FINE, &t); return (double)t.tv_sec * 1e9 + (double)t.tv_nsec; }
+/* Nanoseconds, cycles and instructions of this process. On a loaded machine only the last two can be compared. Zeros where the system does not count them. */
+typedef struct { double ns, cycles, insns; } Cost;
+static Cost cost_now(void) {
+    Cost c = {0};
+#ifdef __APPLE__
+    struct rusage_info_v4 r;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r) == 0) { c.cycles = (double)r.ri_cycles; c.insns = (double)r.ri_instructions; }
+#elif defined(__linux__)
+    static int fd = -2;
+    if (fd == -2) {
+        struct perf_event_attr a = { .type = PERF_TYPE_HARDWARE, .size = sizeof(a), .config = PERF_COUNT_HW_CPU_CYCLES, .exclude_kernel = 1, .exclude_hv = 1, .read_format = PERF_FORMAT_GROUP };
+        fd = (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0UL);
+        a.config = PERF_COUNT_HW_INSTRUCTIONS;
+        if (fd >= 0) (void)syscall(SYS_perf_event_open, &a, 0, -1, fd, 0UL);
+    }
+    uint64_t v[3] = {0};
+    if (fd >= 0 && read(fd, v, sizeof(v)) == (ssize_t)sizeof(v)) { c.cycles = (double)v[1]; c.insns = (double)v[2]; }
+#endif
+    c.ns = now(); return c;
+}
+/* The least of what was seen of each. */
+static void cost_least(Cost *m, Cost a, Cost b) {
+    const double n = b.ns - a.ns, c = b.cycles - a.cycles, i = b.insns - a.insns;
+    if (n < m->ns) m->ns = n;
+    if (c < m->cycles) m->cycles = c;
+    if (i < m->insns) m->insns = i;
+}
 static uint8_t *slurp(const char *p, uint64_t *n) {
     FILE *f = fopen(p, "rb"); if (!f) return NULL;
     fseek(f, 0, SEEK_END); const long z = ftell(f); rewind(f);
@@ -154,7 +193,7 @@ static TrjittKind *learn(const LeanSvmCompiledProgram *prog, const Run *const *r
     free(j); return k;
 }
 
-typedef struct { long hits, runs, wrong, cut, kept_back; double prog, kind; long timed; } Sum;
+typedef struct { long hits, runs, wrong, cut, kept_back; Cost prog, kind; long timed; } Sum;
 /* One run on the kind. 1: a hit, and the program's own image agrees. 0: no hit, nothing changed. -1: wrong. */
 static int once(const TrjittKind *k, const LeanSvmCompiledProgram *prog, const Run *r, const uint8_t *in, long cut, long *n_calls) {
     TrjittNativeCtx c, d; static uint8_t *mine; static uint64_t mine_len;
@@ -172,13 +211,16 @@ static int once(const TrjittKind *k, const LeanSvmCompiledProgram *prog, const R
     (void)trjitt_host_exec_program((const struct LeanSvmCompiledProgram *)prog, &d);
     return d.exit_code == TRJITT_HOST_EXIT_OK && d.regs[0] == r0 && d.cu == cu && !memcmp(mine, buf, r->n) ? 1 : -1;
 }
+static void add(Cost *s, Cost x, Cost none) { s->ns += x.ns; s->cycles += x.cycles - none.cycles; s->insns += x.insns - none.insns; }
+/* The two in turn, 40 times; the least of each counts, less what the counting costs. */
 static void measure(const TrjittKind *k, const LeanSvmCompiledProgram *prog, const Run *r, Sum *s) {
-    TrjittNativeCtx c; double a = 0, b = 0;
-    for (int i = 0; i < 20; i++) {
-        ready(&c, r, r->in); double t = now(); (void)trjitt_kind_exec(k, &c); a += now() - t;
-        ready(&c, r, r->in); t = now(); (void)trjitt_host_exec_program((const struct LeanSvmCompiledProgram *)prog, &c); b += now() - t;
+    TrjittNativeCtx c; Cost a = {1e18, 1e18, 1e18}, b = a, none = a, t;
+    for (int i = 0; i < 40; i++) {
+        t = cost_now(); cost_least(&none, t, cost_now());
+        ready(&c, r, r->in); t = cost_now(); (void)trjitt_kind_exec(k, &c); cost_least(&a, t, cost_now());
+        ready(&c, r, r->in); t = cost_now(); (void)trjitt_host_exec_program((const struct LeanSvmCompiledProgram *)prog, &c); cost_least(&b, t, cost_now());
     }
-    s->kind += a / 20.0; s->prog += b / 20.0; s->timed++;
+    add(&s->kind, a, none); add(&s->prog, b, none); s->timed++;
 }
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "kind_run_replay ELF_DIR RUN_FILE...\n"); return 2; }
@@ -212,13 +254,13 @@ int main(int argc, char **argv) {
             }
             free(in);
         }
-        uint64_t st[6]; trjitt_kind_stats(k, st);
-        printf("%.8s %02x%02x runs %d: %llu steps, %llu nodes, %llu operations, %llu instructions, %llu bytes, %.0f ms; hits %ld of %ld, WRONG %ld; cut %ld, not hit on changed input %ld; %.0f -> %.0f ns\n", hex, R[i].tag[0], R[i].tag[1], n,
+        uint64_t st[6]; trjitt_kind_stats(k, st); const double t = (double)(s.timed ? s.timed : 1); const Cost zero = {0};
+        printf("%.8s %02x%02x runs %d: %llu steps, %llu nodes, %llu operations, %llu instructions, %llu bytes, %.0f ms; hits %ld of %ld, WRONG %ld; cut %ld, not hit on changed input %ld; %.0f -> %.0f ns, %.0f -> %.0f cycles, %.0f -> %.0f instructions\n", hex, R[i].tag[0], R[i].tag[1], n,
                (unsigned long long)(st[1] / (st[0] ? st[0] : 1U)), (unsigned long long)st[2], (unsigned long long)st[3], (unsigned long long)st[4], (unsigned long long)st[5], ms, s.hits, s.runs, s.wrong, s.cut, s.kept_back,
-               s.prog / (double)(s.timed ? s.timed : 1), s.kind / (double)(s.timed ? s.timed : 1));
-        all.hits += s.hits; all.runs += s.runs; all.wrong += s.wrong; all.cut += s.cut; all.kept_back += s.kept_back; all.prog += s.prog; all.kind += s.kind;
+               s.prog.ns / t, s.kind.ns / t, s.prog.cycles / t, s.kind.cycles / t, s.prog.insns / t, s.kind.insns / t);
+        all.hits += s.hits; all.runs += s.runs; all.wrong += s.wrong; all.cut += s.cut; all.kept_back += s.kept_back; add(&all.prog, s.prog, zero); add(&all.kind, s.kind, zero);
         trjitt_kind_free(k); lean_svm_jit_free_program(prog); free(elf);
     }
-    printf("kinds %d of %d; hits %ld of %ld, WRONG %ld; cut short %ld, no hit on changed input %ld; %.0f -> %.0f us on hits\n", built, kinds, all.hits, all.runs, all.wrong, all.cut, all.kept_back, all.prog / 1e3, all.kind / 1e3);
+    printf("kinds %d of %d; hits %ld of %ld, WRONG %ld; cut short %ld, no hit on changed input %ld; on hits %.0f -> %.0f us, %.0f -> %.0f thousand cycles, %.0f -> %.0f thousand instructions\n", built, kinds, all.hits, all.runs, all.wrong, all.cut, all.kept_back, all.prog.ns / 1e3, all.kind.ns / 1e3, all.prog.cycles / 1e3, all.kind.cycles / 1e3, all.prog.insns / 1e3, all.kind.insns / 1e3);
     return all.wrong != 0 || all.hits == 0;
 }

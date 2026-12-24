@@ -36,6 +36,11 @@ structure Seen where
   /-- The system calls that were made. -/
   calls : List UInt32 := []
   runs : Nat := 0
+  /-- Words that the layout of the input depends on and the first bytes of the instruction, by the address of each of their bytes: where the word starts, its width, and
+  its value, where all runs had the same. -/
+  fixed : Std.HashMap UInt64 (UInt64 × MemWidth × UInt64) := {}
+  /-- Loads that found something else in such a word: the program had written there. -/
+  moved : Std.HashMap Nat Unit := {}
   steps : Nat := 0
   deriving Inhabited
 
@@ -66,6 +71,26 @@ def Seen.touch (s : Seen) (k : Nat × Nat) (a : UInt64) : Seen :=
 
 def accessKey : Nat := 1000
 
+/-- The words that say where things are in the input (`serialize_parameters`): the number of accounts, for each account the marker of a repeated one with its flags and the
+length of its data, the length of the instruction; and the first bytes of the instruction, which say what it is. -/
+def layoutWords (m : GuestMem) : List (UInt64 × MemWidth) := Id.run do
+  let at_ (o : Nat) : UInt64 := 0x400000000 + o.toUInt64
+  let get (o : Nat) : Nat := ((m.load .b8 (at_ o)).getD 0).toNat
+  let mut out := [(at_ 0, MemWidth.b8)]
+  let mut p := 8
+  for _ in List.range (min 256 (get 0)) do
+    if (m.load .b1 (at_ p)).getD 0 != 0xff then out := (at_ p, .b1) :: out; p := p + 8
+    else out := (at_ (p + 80), .b8) :: (at_ p, .b4) :: out; p := (p + 88 + get (p + 80) + 10240 + 7) / 8 * 8 + 8
+  out := (at_ p, .b8) :: out
+  return if get p ≥ 8 then (at_ (p + 8), .b8) :: out else if get p ≥ 1 then (at_ (p + 8), .b1) :: out else out
+
+/-- A run starts on this memory. -/
+def Seen.start (s : Seen) (m : GuestMem) : Seen :=
+  let now := (layoutWords m).foldl (init := ({} : Std.HashMap UInt64 (UInt64 × MemWidth × UInt64))) fun t (a, w) => match m.load w a with
+    | some x => (List.range w.bytes.toNat).foldl (fun t i => t.insert (a + i.toUInt64) (a, w, x)) t
+    | none => t
+  { s with fixed := if s.steps = 0 then now else s.fixed.filter fun a q => now[a]? == some q }
+
 def Seen.give (s : Seen) (pc i : Nat) (a n : UInt64) : Seen :=
   let (r, m) := s.given.getD (pc, i) (0, 0)
   let s := s.touch (pc, i) a
@@ -91,7 +116,13 @@ def Seen.watch (s : Seen) (P : VerifiedProgram) (st : VmState) : Seen :=
     let s := s.touch (pc, accessKey) a
     { s with area := s.area.set! pc (s.area.get! pc ||| regionBit a) }
   match P.insns[pc]! with
-  | some (.ldx _ _ r off) | some (.stx _ r _ off) | some (.stImm _ r off _) => area s r off
+  | some (.ldx _ _ r off) =>
+    let s := area s r off
+    let a := st.getReg r + offV off
+    match s.fixed[a]? with
+    | some (c, w, x) => if st.mem.load w c == some x then s else { s with moved := s.moved.insert pc () }
+    | none => s
+  | some (.stx _ r _ off) | some (.stImm _ r off _) => area s r off
   | some (.jcc64Imm c d _ imm) => mark s (if evalJcc64 c (st.getReg d) (sext32To64 imm) then 2 else 4)
   | some (.jcc64Reg c d r _) => mark s (if evalJcc64 c (st.getReg d) (st.getReg r) then 2 else 4)
   | some (.jcc32Imm c d _ imm) => mark s (if evalJcc32 c (st.getReg d) (sext32To64 imm) then 2 else 4)
@@ -123,7 +154,7 @@ def Callee.answer (c : Callee) (st : VmState) : Option VmState :=
   mem.map fun mem => { st.setReg 0 c.r0 with mem, cu := c.units.toInt64, pc := st.pc + 1 }
 
 /-- Follow one run to its end. `calls`: what the programs did that it called, in order. -/
-def trace (P : VerifiedProgram) (sys : SyscallHandler) : Nat → VmState → Seen → (calls : List Callee := []) → Seen × StepOutcome
+def follow (P : VerifiedProgram) (sys : SyscallHandler) : Nat → VmState → Seen → (calls : List Callee := []) → Seen × StepOutcome
   | 0, st, s, _ => (s, .halt .outOfCompute st)
   | n + 1, st, s, calls =>
     if st.pc ≥ P.numSlots then (s, .halt .executionOverrun st) else
@@ -133,10 +164,14 @@ def trace (P : VerifiedProgram) (sys : SyscallHandler) : Nat → VmState → See
       | some (.callSyscall h), c :: rest => if invokes.contains h then (c.answer st).map (·, rest) else none
       | _, _ => none
     match inner with
-    | some (st', rest) => trace P sys n st' (s.arrive pc st'.pc) rest
+    | some (st', rest) => follow P sys n st' (s.arrive pc st'.pc) rest
     | none => match stepInsn P sys st with
-      | .cont st' => trace P sys n st' (s.arrive pc st'.pc) calls
+      | .cont st' => follow P sys n st' (s.arrive pc st'.pc) calls
       | .halt c z => ({ s with steps := s.steps + 1, runs := s.runs + 1 }, .halt c z)
+
+/-- One run from its start. -/
+def trace (P : VerifiedProgram) (sys : SyscallHandler) (n : Nat) (st : VmState) (s : Seen) (calls : List Callee := []) : Seen × StepOutcome :=
+  follow P sys n st (s.start st.mem) calls
 
 /-- How the runtime starts a program: `input` at `0x400000000`, `r2`, the units, and further regions. -/
 structure Launch where

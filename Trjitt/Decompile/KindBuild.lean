@@ -50,6 +50,8 @@ structure Way where
   split : Bool := false
   /-- Questions asked at this instruction. -/
   asks : Nat := 0
+  /-- Both sides of a branch are followed since the node: the ways may meet again. -/
+  forked : Bool := false
   deriving Inhabited
 
 abbrev BM := StateM BLog
@@ -58,6 +60,10 @@ abbrev Say := Advice × (Way × Way)
 
 /-- Instructions in all ways through one node, at most. -/
 def nodeSteps : Nat := 6000
+
+/-- As long as no branch goes both ways, so many instructions of a node are followed past places that are reached from elsewhere too: a loop with a known number of rounds is
+written out, and what is known in one round is not lost to the others. -/
+def unroll : Nat := 2500
 
 section
 variable (E : BEnv)
@@ -120,24 +126,25 @@ def partOps (σ : KSt) (x : Vl) (w : MemWidth) (n i : Nat) : List GOp :=
 def unitsAt (σ : KSt) : Vl := (σ.units.getD (.k 0)).plus (0 - 1)
 
 /-- Is the address in one of these regions? The way that runs took most is asked for first. -/
-def askArea (split : Bool) (asks : Nat) : List (JmpCond × Vl × UInt64) → BM Say
+def askArea (forked split : Bool) (asks : Nat) : List (JmpCond × Vl × UInt64) → BM Say
   | [] => return (.stop, ({}, {}))
   | (c, a, n) :: rest =>
     let split := split || !rest.isEmpty
-    say (.ask false c a (.k n) (!rest.isEmpty) true) { areas := rest, split, asks := asks + 1 } { split, asks := asks + 1 }
+    say (.ask false c a (.k n) (!rest.isEmpty) true) { areas := rest, split, asks := asks + 1, forked := forked || !rest.isEmpty } { split, asks := asks + 1, forked := forked || !rest.isEmpty }
 
 /-- What to do at the instruction that `σ` is at. -/
 def advise (σ : KSt) (b : Way) : BM Say := do
-    if !b.areas.isEmpty then return ← askArea b.split b.asks b.areas
+    let b0 := b
+    if !b.areas.isEmpty then return ← askArea b.forked b.split b.asks b.areas
     let pc := σ.pc
-    if !b.here && (E.seen.has pc 8 || (b.split && (← get).steps > 300)) then return ← say .edge {} {}
+    if !b.here && ((E.seen.has pc 8 && (b.forked || (← get).steps > unroll)) || (b.split && (← get).steps > 300)) then return ← say .edge {} {}
     modify fun g => { g with steps := g.steps + 1 }
     if b.asks > 12 then return ← giveUp s!"{pc}: questions without an end"
     if (← get).steps > nodeSteps then return ← giveUp s!"{pc}: a node without an end"
     let some i := E.P.insns[pc]! | giveUp s!"{pc}: no instruction"
     let nx := pc + i.slots
-    let on : Way := { here := false, split := b.split }
-    let asked : Way := { split := b.split, asks := b.asks + 1 }
+    let on : Way := { here := false, split := b.split, forked := b.forked }
+    let asked : Way := { split := b.split, asks := b.asks + 1, forked := b.forked }
     let go (os : List GOp) : BM Say := say (.ops os) on on
     -- a range without a number in it: no run comes this way
     let empty (a : Vl) : Bool := match σ.span a with | some (l, h) => l > h | none => false
@@ -147,7 +154,7 @@ def advise (σ : KSt) (b : Way) : BM Say := do
       if empty a || rs.isEmpty then return ← say .stop {} {}
       for (l, n) in rs do roam l.toNat (l.toNat + n.toNat + 1)
       -- not below the input, as a signed number: that is an upper bound as well
-      askArea b.split b.asks (rs.map fun (lo, n) => if lo = 0x400000000 then (.slt, a, lo) else outside σ a lo n)
+      askArea b.forked b.split b.asks (rs.map fun (lo, n) => if lo = 0x400000000 then (.slt, a, lo) else outside σ a lo n)
     let guard (a : Vl) : BM Say := within a (areas E (pc, accessKey) (E.seen.area.get! pc))
     let alu (w32 imm : Bool) (op : AluOp) (d : Reg) (b : Option Vl) : BM Say :=
       match (if op = .mov then some (Vl.k 0) else σ.reg d), b with
@@ -187,11 +194,13 @@ def advise (σ : KSt) (b : Way) : BM Say := do
             | none => giveUp s!"{pc}: store of an unknown value"
     let branch (w32 : Bool) (c : JmpCond) (a b : Option Vl) : BM Say := match a, b with
       | some (.k _), some (.k _) => go []
-      | some a, some b => say (.branch w32 c a b (E.seen.has pc 2) (E.seen.has pc 4)) on on
+      | some a, some b =>
+        let both := E.seen.has pc 2 && E.seen.has pc 4
+        say (.branch w32 c a b (E.seen.has pc 2) (E.seen.has pc 4)) { on with forked := b0.forked || both } { on with forked := b0.forked || both }
       | _, _ => giveUp s!"{pc}: branch on an unknown value"
     -- one of the values that were seen
     let oneOf (x : Vl) : BM Say := match (E.seen.goes.getD pc #[]).find? fun c => !b.past.contains c with
-      | some c => say (.ask false .eq x (.k c) true true) {} { b with past := c :: b.past }
+      | some c => say (.ask false .eq x (.k c) true true) { forked := true } { b with past := c :: b.past, forked := true }
       | none => say .stop {} {}
     match i with
     | .alu64Imm op d imm => alu false true op d (some (.k (sext32To64 imm)))
@@ -208,7 +217,11 @@ def advise (σ : KSt) (b : Way) : BM Say := do
         if (σ.find a w).isSome || σ.blank E.L a w then go [] else
         match σ.around a w with
         | some (x, n, i) => go (partOps σ x w n i)
-        | none => match σ.close a with
+        | none =>
+        -- a word that says where things are in the input: with its value, what is behind it has a constant address
+        let word := match a with | .k c => (if E.seen.moved.contains pc then none else E.seen.fixed[c]?).filter fun q => c + w.bytes - q.1 ≤ q.2.1.bytes && σ.fresh (.k q.1) q.2.1.bytes.toNat && (σ.find (.k q.1) q.2.1).isNone | .v .. => none
+        if let some (c, w', x) := word then say (.peek w' (.k c)) { b with areas := [(.ne, .v σ.n 0, x)] } {} else
+        match σ.close a with
           | none => guard a
           | some (l, h) => do
             if edge l h w then return ← tighten a l w

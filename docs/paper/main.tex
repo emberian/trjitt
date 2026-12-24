@@ -516,10 +516,12 @@ program.
 Instantiate the host with a model of a transaction: the four standard regions with arbitrary contents, up to 2,048 mapped
 accounts, each read-only, writable or still shared, and Solana's built-in system calls. Then in addition to
 Result~\ref{res:image}, after success the caller finds the guest's final bytes in every region and every account, an account made
-private being read through the pointer that the region table holds at the end (\decl{tx\_runs} for x86-64, any version, pipeline
-and layout; \decl{full\_solana\_run\_mem} for each target).
-\rpart{Assumes.} Execution starts on top of the first stack frame, and one fixed placement of image, stack and tables in host
-memory. On ARMv8-A, that the check accepts the program as a whole.
+private being read through the pointer that the region table holds at the end (\decl{tx\_runs},
+\decl{tx\_runs\_arm64}).
+\rpart{Assumes.} What Result~\ref{res:image} assumes of text, image and configuration. A placement of image, context, native stack,
+regions, tables and accounts in user space in which nothing overlaps (\decl{TxPlacement.Wf}); it is otherwise free, and
+\decl{txPlacement\_wf} gives one for every transaction. In versions 0 and 3 the guest's stack covers its frames. Programs of the
+other versions may start with any stack and any \code{r10}.
 \rpart{Does not cover.} Calls into other programs.
 \end{res}
 
@@ -863,7 +865,7 @@ read-copy-update are known, and are used here in a new setting.
 repository, so others need a capture of their own to repeat it. No comparison covers forks beyond one rejected block, epoch
 boundaries, voting or block production, and neither system has voted on mainnet.
 
-\para{Versions.} The text describes \code{trjitt} at \code{608c698} and \code{emberdancer} at \code{9de28ef}. Measurements are from the
+\para{Versions.} The text describes \code{trjitt} at \code{a7c5c56} and \code{emberdancer} at \code{9de28ef}. Measurements are from the
 versions named in the reports they are quoted from; the replay of Table~\ref{replay} is older than the measures of
 Sections~\ref{users} and~\ref{token}.
 

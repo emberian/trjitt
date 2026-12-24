@@ -31,7 +31,7 @@ def targets : Array (String × Name × Name × List Name) :=
     ("FrameAccess", `Trjitt.Ir.FrameBounds, `Trjitt.Ir.frameAccess_in_stack, ir),
     ("GlueCoherent", `Trjitt.OverlapRegionLookup, `Trjitt.OverlapRegionLookup.glue_coherent, ir ++ [`Trjitt.OverlapRegionLookup]),
     ("FullPasses", `Trjitt.Ir.FusedPipeline, `Trjitt.Ir.FusedPipeline.optimizePackedFusedFull_run_eq, ir ++ [`Trjitt.Ir.FusedPipeline]),
-    ("TxRuns", `Trjitt.TieredSound, `Trjitt.ExportsProved.Text.tx_runs, exp ++ [`Trjitt.Backend.X64TxRun, `Trjitt.ExportsProved.Text]),
+    ("TxRuns", `Trjitt.ExportsTransaction, `Trjitt.ExportsProved.Text.tx_runs, exp ++ [`Trjitt.Backend.X64ProgramWitness, `Trjitt.Backend.X64EntryLive, `Trjitt.ExportsProved.Text]),
     ("TieredX", `Trjitt.TieredSound, `Trjitt.Tiered.tiered_schedule_sound_x64, exp ++ [`Trjitt.Tiered]),
     ("TapeSound", `Trjitt.Decompile.FissionTapeSound, `Trjitt.Decompile.FissionCert.certifyFissionTape_sound, tape),
     ("TapeBudget", `Trjitt.Decompile.FissionTapeSound, `Trjitt.Decompile.FissionCert.certifyFissionTape_budget, tape),

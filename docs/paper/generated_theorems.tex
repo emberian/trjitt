@@ -1,14 +1,15 @@
 % Written by ExtractTheorems.lean from the compiled library. Do not edit.
 % source Trjitt/ExportsProved.lean 31e32fe4ed360346ce62abc7a1fed909fba017a5
-% source Trjitt/Backend/X64PlannedCover.lean 707654ff9db41140f5b47fd8a60bb66c6f2041e2
+% source Trjitt/Backend/X64PlannedCover.lean 8bfe3f8a162a90e16230cd2026e71686628b4fde
 % source Trjitt/Backend/BlockOrder.lean 491d7d1dd8e3d35551ed5ba0d5c27b1bd10d3c4c
 % source Trjitt/Ir/FrameBounds.lean 59b337eb80b622d617f63fce15b1d54f1348ec32
 % source Trjitt/OverlapRegionLookup.lean f98e94ae48f5e7453f3579718f868cdf3b133dca
 % source Trjitt/Ir/FusedPipeline.lean 654151c19b762608fa95217c924e73f58ab44d7a
-% source Trjitt/TieredSound.lean e366154fc2232e878e62f979158935b98654f1b9
-% source Trjitt/Decompile/FissionTapeSound.lean acb2919cc0800ab910b8faa29380371197dfec45
+% source Trjitt/ExportsTransaction.lean fb02b4afd94e298acd0921abfe3ef5ace588aca1
+% source Trjitt/TieredSound.lean f28cadd91ee0824a7788252131e7cd215de08a57
+% source Trjitt/Decompile/FissionTapeSound.lean cab643985596d07ddce0a13c3296cd46c1212865
 % source Trjitt/Decompile/GuardMemo.lean 1b59b18353e0247f52988c725bf730e8edaaffb5
-% source Trjitt/Decompile/ShiftCert.lean 40f697dd3679d4177435d3860ba631232fce02d0
+% source Trjitt/Decompile/ShiftCert.lean 05cedd10bf63ecfdf1845a95dce1899d49bf0cdf
 % source Trjitt/Decompile/TapeKept.lean 7d2c7e8547114960463fca8209951b295d381f35
 % source Trjitt/Decompile/KindSynth.lean 4c805a7446d49737cffe7bdb42b1f17fa7b5a3bc
 % source Trjitt/Decompile/KindWritten.lean 725a8c8c6d950cfcd65ba62a0a3be62aea2b0ef9
@@ -16,7 +17,7 @@
 % source Trjitt/Decompile/KindUndo.lean 182e4b5b930cf0e27ae8339325007fc019d981e2
 % source Trjitt/Decompile/KindObeys.lean 3bcf121f472661d44bec0a874bb55382a9d59a89
 % source Trjitt/Ir/SlotSpecialize.lean 149d7e3d016f3b776b65234f1cf5b45507891a09
-% source Trjitt/Decompile/PoolFission.lean 76ad996f82ebf79c43632dc4f8b75f18a32625db
+% source Trjitt/Decompile/PoolFission.lean 9352a525f5ddd9f1efd3f137a82f822c317f7f98
 % source Trjitt/PoolFissionClmm.lean 0d03ce409b390122b9c439b7b39cb615aa69d4e7
 % source Trjitt/Decompile/Udiv128Host.lean df17ffe317a83d8a612bbbc7fe28bfd9250354bb
 % source Trjitt/Decompile/VerifiedTokenFastPath.lean b92c1fda16261056c49cedd11f65111cedfb74ba
@@ -207,33 +208,33 @@ theorem\ Trjitt.Ir.FusedPipeline.optimizePackedFusedFull\_run\_eq\\
 \ \ \ \ \ \ \ \ \ \ \ \ (optimizePackedQuick.run\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (DirectEntries.specialize.run\ p)))))
 \end{leanbox}}
-% declaration tx_runs Trjitt/TieredSound.lean
+% declaration tx_runs Trjitt/ExportsTransaction.lean
 \newcommand{\LeanTxRuns}{\begin{leanbox}
 theorem\ Trjitt.ExportsProved.Text.tx\_runs\ (T\ :\ Text)\ (o\ :\ OptPreset)\\
-\ \ (order\ :\ Array\ UInt32)\\
-\ \ (hcfg\ :\ T.cfg\ =\ AgaveConfig.forVersion\ T.ver)\\
-\ \ (entered\ :\\
-\ \ \ \ ((T.ir\ o).getSlot\ (T.ir\ o).entryPc\ ==\ IrOpView.empty)\ =\\
-\ \ \ \ \ \ false)\\
+\ \ (order\ :\ Array\ UInt32)\ \{sys\ :\ SyscallHandler\}\\
+\ \ (hsys\ :\ MemorySyscalls\ sys)\ (hwf\ :\ TargetSyscallWf\ sys)\\
+\ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
+\ \ \{cow\ :\ Nat\ \ensuremath{\to}\ Bool\}\\
 \ \ (hcode\ :\\
 \ \ \ \ 3\ *\\
 \ \ \ \ \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code.size\ \ensuremath{<}\\
 \ \ \ \ \ \ 2\ \textasciicircum{}\ 31)\\
-\ \ (arch\ :\ X64Arch)\ \{sys\ :\ SyscallHandler\}\\
-\ \ (hsys\ :\ MemorySyscalls\ sys)\ (hwf\ :\ TargetSyscallWf\ sys)\\
-\ \ (cow\ :\ Nat\ \ensuremath{\to}\ Bool)\ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\\
-\ \ \{code\ :\ ExitCode\}\\
+\ \ (arch\ :\ X64Arch)\ \{P\ :\ TxPlacement\}\\
+\ \ (hP\ :\ P.Wf\ T.cfg\ vm.mem\ cow)\\
+\ \ (hsize\ :\\
+\ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\\
+\ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code.size\ \ensuremath{<}\\
+\ \ \ \ \ \ P.codeLen)\\
 \ \ (S\ :\\
-\ \ \ \ X64ProgramWitness.TxBegins\\
-\ \ \ \ \ \ (liftVerifiedProgramWithRaw\ T.prog\ T.text)\ vm)\\
+\ \ \ \ TxStarts\ (liftVerifiedProgramWithRaw\ T.prog\ T.text)\ vm)\\
 \ \ (pos\ :\ Nat)\\
 \ \ (hrun\ :\\
 \ \ \ \ runFuel\ T.prog\ sys\ fuel\ vm\ =\\
 \ \ \ \ \ \ StepOutcome.halt\ code\ vmF)\ :\\
-\ \ X64ProgramWitness.TxRunsMem\ arch\ (T.ir\ o)\\
-\ \ \ \ (X64PlannerCover.planIn\ order\ (T.ir\ o))\ hsys\ cow\ vm\ code\\
-\ \ \ \ vmF\ pos
+\ \ TxRunsMemAt\ arch\ P\ T.ver\\
+\ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o))).code\\
+\ \ \ \ hsys\ cow\ vm\ code\ vmF\ pos
 \end{leanbox}}
 % declaration tiered_schedule_sound_x64 Trjitt/TieredSound.lean
 \newcommand{\LeanTieredX}{\begin{leanbox}
@@ -310,8 +311,8 @@ theorem\ Trjitt.Decompile.FissionCert.certified\_shift\\
 \ \ (h\ :\ certifyWords\ Ps\ w\ =\ 1)\ :\\
 \ \ \ensuremath{\exists}\ c,\\
 \ \ \ \ parse\ w\ =\ Except.ok\ c\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
-\ \ \ \ \ \ \ \ shiftTape\ c.tape\ b\ =\ true\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat)\ (f\ :\ UInt64),\\
+\ \ \ \ \ \ \ \ Moves\ c.tape\ b\ f\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ b\ +\ 8\ \ensuremath{\le}\ 126\ *\ 2\ \textasciicircum{}\ 24\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (base\ :\ Handlers)\ (M\ M\textquotesingle{}\ :\ Mem)\ (u\ d\ :\ UInt64),\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (P\ :\ Prog),\\
@@ -320,8 +321,7 @@ theorem\ Trjitt.Decompile.FissionCert.certified\_shift\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BaseOk\ c.shape\ M\ P\ (base\ P\ n))\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Distinct\ c.shape\ M\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ evalTape\ Ps\ c.tape\ M\ =\ some\ (M\textquotesingle{},\ u)\ \ensuremath{\to}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ floorOf\ c.tape\ b\ \ensuremath{\le}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ readM\ M\ b\ MemWidth.b8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ f\ \ensuremath{\le}\ readM\ M\ b\ MemWidth.b8\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (readM\ M\ b\ MemWidth.b8).toNat\ +\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ d.toNat\ \ensuremath{<}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ 64\ \ensuremath{\to}\\
@@ -603,7 +603,7 @@ theorem\ Trjitt.Backend.Simd8Select.native\_run\_sound\\
 \decl{frameAccess\_in\_stack} & \srcfile{Trjitt/Ir/FrameBounds.lean} \\
 \decl{glue\_coherent} & \srcfile{Trjitt/OverlapRegionLookup.lean} \\
 \decl{optimizePackedFusedFull\_run\_eq} & \srcfile{Trjitt/Ir/FusedPipeline.lean} \\
-\decl{tx\_runs} & \srcfile{Trjitt/TieredSound.lean} \\
+\decl{tx\_runs} & \srcfile{Trjitt/ExportsTransaction.lean} \\
 \decl{tiered\_schedule\_sound\_x64} & \srcfile{Trjitt/TieredSound.lean} \\
 \decl{certifyFissionTape\_sound} & \srcfile{Trjitt/Decompile/FissionTapeSound.lean} \\
 \decl{certifyFissionTape\_budget} & \srcfile{Trjitt/Decompile/FissionTapeSound.lean} \\

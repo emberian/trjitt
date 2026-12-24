@@ -47,8 +47,8 @@ The stages of \code{Full}. The first separates blocks that only indirect calls c
 \end{athm}
 
 \begin{athm}[\decl{tx\_runs}]\label{thm:txruns}
-On a transaction, \decl{TxRunsMem} adds to Theorem~\ref{thm:x64} that after success the caller finds the guest's final memory. \code{cow}
-says which writable accounts are still shared.
+On a transaction, \decl{TxRunsMemAt} adds to Theorem~\ref{thm:x64} that after success the caller finds the guest's final memory. \code{cow}
+says which writable accounts are still shared, and \code{P} where the host keeps image, stack, regions and accounts.
 \LeanTxRuns
 \end{athm}
 
@@ -85,7 +85,7 @@ has found them to hold.
 \end{athm}
 
 \begin{athm}[\decl{certified\_shift}]\label{thm:shift}
-\code{shiftTape} decides whether the balance at \code{b} only moves, and \code{bump} adds \code{d} to it.
+\code{Moves} says that the trace only moves the balance at \code{b}, for balances from \code{f} on, and \code{bump} adds \code{d} to it.
 \LeanShift
 \end{athm}
 
@@ -493,7 +493,7 @@ zero.
 \para{Memory calls in machine code.} A routine that answers short copies, fills and comparisons inside the x86-64 image exists with its
 proofs (\decl{copy\_whole}, \decl{set\_whole}, \decl{cmp\_whole}). The emitter does not place it in images at the commit described here.
 
-\para{Proof engineering.} The development has 890 Lean files, and 545 of them belong to the backends. A verified SAT procedure would
+\para{Proof engineering.} The development has 941 Lean files, and 582 of them belong to the backends. A verified SAT procedure would
 require trusting compiled code, so tactics turn fixed-width arithmetic into linear arithmetic over natural numbers, whose proofs the
 kernel checks. For small programs the kernel evaluates the compiler and nothing is left to assume: \decl{windowed\_run} is an optimized
 program of seven instructions with a shared check, \decl{pair\_run} stores two words into a copy-on-write account, and

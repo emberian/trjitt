@@ -5,7 +5,7 @@ paper = "main.tex"
 
 [repo.trjitt]
 path = "."
-rev = "608c698"
+rev = "a7c5c56"
 [repo.batch]
 path = "."
 rev = "a4337be"
@@ -33,7 +33,6 @@ rev = "9de28ef"
 "10" = "number of a defect; also claimed below"
 "11" = "number of a defect"
 "12" = "also claimed below"
-"608" = "part of a commit hash"
 "3289" = "part of a commit hash"
 "2026" = "year"
 "0009" = "ORCID"
@@ -48,7 +47,7 @@ file = "Trjitt/Decompile/ShiftTapeSound.lean"
 [[decl]]
 name = "certified_shift"
 file = "Trjitt/Decompile/ShiftCert.lean"
-contains = ["certifyWords Ps w = 1", "shiftTape c.tape b = true", "bump M b d"]
+contains = ["certifyWords Ps w = 1", "Moves c.tape b f", "bump M b d"]
 [[decl]]
 name = "certifyFissionTape_budget"
 file = "Trjitt/Decompile/FissionTapeSound.lean"
@@ -99,8 +98,20 @@ file = "Trjitt/TieredSound.lean"
 contains = ["Reach (Version I 1) s", "ReturnsArm64"]
 [[decl]]
 name = "tx_runs"
-file = "Trjitt/TieredSound.lean"
-contains = ["order : Array UInt32", "T.cfg = .forVersion T.ver", "TxBegins", "TxRunsMem"]
+file = "Trjitt/ExportsTransaction.lean"
+contains = ["compileFor 2 order", "P.Wf T.cfg vm.mem cow", "TxStarts", "TxRunsMemAt arch P T.ver"]
+[[decl]]
+name = "tx_runs_arm64"
+file = "Trjitt/ExportsTransaction.lean"
+contains = ["compileFor 1 order", "P.Wf", "TxStarts", "TxRunsMemAt P T.ver"]
+[[decl]]
+name = "TxPlacement.Wf"
+file = "Trjitt/Backend/X64TxEntry.lean"
+contains = ["sp.canonicalLa48", "Pairwise HostSpan.disjoint", "StackRoom P.toX64Abi cfg"]
+[[decl]]
+name = "txPlacement_wf"
+file = "Trjitt/Backend/X64TxEntry.lean"
+contains = ["TxMem ver m", ".Wf cfg m cow"]
 [[source]]
 repo = "here"
 file = "evidence/withdraw.txt"
@@ -264,13 +275,13 @@ text = ["8.2", "5.9", "21.8", "15.5", "23.7"]
 [[count]]
 files = ["Trjitt/*.lean"]
 what = "files"
-expect = 890
-text = ["has 890 Lean files"]
+expect = 941
+text = ["has 941 Lean files"]
 [[count]]
 files = ["Trjitt/Backend/*.lean"]
 what = "files"
-expect = 545
-text = ["545 of them belong to the backends"]
+expect = 582
+text = ["582 of them belong to the backends"]
 [[derived]]
 expr = "96 + 8 + 10240 + 8 + 8"
 format = "d"
@@ -293,13 +304,9 @@ value = "10.8"
 text = ["10.8"]
 # ---------------------------------------------------------------- from the previous version
 [[decl]]
-name = "full_solana_run_mem"
+name = "TxRunsMemAt"
 file = "Trjitt/Backend/X64TxRun.lean"
-contains = ["ver.manualStackFrameBump = false", "optimizePackedFusedFull.run", "3 * (compileX64 ir plan).code.size < 2 ^ 31", "solanaBuiltinSyscallHandler c", "TxRunsMem arch ir plan"]
-[[decl]]
-name = "TxRunsMem"
-file = "Trjitt/Backend/X64TxRun.lean"
-contains = ["1 ≤ k", "ObservedMem a code vmF", "code = .outOfCompute ∧ ¬ vmF.cu ≤ 0", "memoryHost"]
+contains = ["1 ≤ k", "ObservedMem P.toX64Abi code vmF", "code = .outOfCompute ∧ ¬ vmF.cu ≤ 0", "memoryHost"]
 [[decl]]
 name = "windowed_run"
 file = "Trjitt/Backend/X64WindowWitness.lean"
@@ -307,7 +314,7 @@ contains = ["packedSemantics.runFuel ir sys fuel vm = .halt code vmF"]
 [[decl]]
 name = "pair_run"
 file = "Trjitt/Backend/X64PairWitness.lean"
-contains = ["hcode", "hids", "TxRunsMem"]
+contains = ["hcode", "TxRunsMem"]
 [[decl]]
 name = "spin_loop_run"
 file = "Trjitt/Backend/X64LoopSuperblockWitness.lean"

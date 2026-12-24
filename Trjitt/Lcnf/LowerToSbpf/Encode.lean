@@ -13,7 +13,6 @@ state its length and that the v3 decoder reads back every instruction satisfying
 namespace Trjitt.Lcnf
 
 open Trjitt.Sbpf
-open Trjitt.Lcnf.ParallelMoves
 
 /-! ### 10.5. Verified Raw-Bytecode Serializer (`encodeProgramText`) -/
 

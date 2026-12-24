@@ -1,4 +1,4 @@
-import Trjitt.Lcnf.LowerToSbpf.Sound
+import Trjitt.Lcnf.LowerToSbpf.Function
 import Trjitt.Lcnf.LowerToSbpf.Encode
 
 /-!
@@ -6,13 +6,14 @@ import Trjitt.Lcnf.LowerToSbpf.Encode
 
 `solanaVaultFun` (a deposit or withdrawal on a balance, with a `.zero` parameter, the linear memory
 token, `casesTag`, `assertGuard` and a join point with mixed quantities) and `countdownLoopFun`
-(a Fibonacci loop whose step swaps two registers), with checks on concrete inputs.
+(a Fibonacci loop whose step swaps two registers), with checks on concrete inputs. `twelveAliveFun`
+keeps twelve loaded values alive at once, more than there are registers, so that some live in the stack
+frame.
 -/
 
 namespace Trjitt.Lcnf
 
 open Trjitt.Sbpf
-open Trjitt.Lcnf.ParallelMoves
 
 /-- A deposit or withdrawal on a balance held at `[r1]`.
     Parameters: `0` (`.zero`, an erased proof), `1` (`.one`, the memory token), `2` (`.many`, `r1`,
@@ -80,7 +81,7 @@ example :
     loop on 10 to `fib 10 = 55`. -/
 example :
     (∃ sbpfProg, compileLcnfToSbpf solanaVaultFun = .ok sbpfProg ∧
-      ∃ steps : Nat, steps ≤ 32 * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (st0 : VmState),
+      ∃ steps : Nat, steps ≤ (32 + 1) * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (st0 : VmState),
         steps ≤ sbpfFuel → (steps : Int) ≤ st0.cu.toInt →
         st0.pc = sbpfProg.entryPc → st0.frames = #[] → 11 ≤ st0.regs.size →
         st0.mem = mkVaultMem 1000 →
@@ -107,16 +108,58 @@ example :
     [0x400000000, 0, 250] (mkVaultMem 1000) 1250 (mkVaultMem 1250) hevDep
   refine ⟨⟨pV, hpV, steps, hstepsLe, fun sf st0 hf hcu hpc hfr hsz hmem hr1 hr2 hr3 => ?_⟩,
     by rfl, by rfl, by rfl⟩
-  refine hOpt sf st0 hf hcu hpc hfr hsz hmem fun i hi => ?_
+  have hw : frameWords solanaVaultFun = 0 := frameWords_eq_zero (by decide +kernel)
+  rw [hw] at hOpt
+  refine hOpt sf st0 hf hcu hpc hfr hsz (frameReady_zero st0) hmem fun i hi => ?_
   match i with
   | 0 => exact hr1
   | 1 => exact hr2
   | 2 => exact hr3
 
--- The encoded text of both programs passes `Sbpf.verifyProgram .v3`, which decodes the
+/-- Loads twelve words of the input, then folds them from the last to the first, so that all twelve
+    are alive together: `acc := acc * 31 + w[i]`. -/
+def twelveAliveFun : LcnfFun where
+  name := "twelve_alive"
+  params := [⟨0, .one⟩, ⟨1, .many⟩]
+  body := loads 12
+where
+  loads : Nat → LcnfCode
+    | 0 => folds 12 (.litU64 7)
+    | n + 1 =>
+      .letMemLoad ⟨100 + n, .many⟩ ⟨200 + n, .one⟩ .b8 (.var 1) (Int16.ofNat (8 * n))
+        (.var (if n = 11 then 0 else 201 + n)) (loads n)
+  folds : Nat → LcnfArg → LcnfCode
+    | 0, acc => .ret acc (.var 200)
+    | n + 1, acc =>
+      .letVal ⟨300 + n, .many⟩ (.primOp .mul64 acc (.litU64 31))
+        (.letVal ⟨400 + n, .many⟩ (.primOp .add64 (.var (300 + n)) (.var (100 + n)))
+          (folds n (.var (400 + n))))
+
+-- It compiles, keeps words in the frame, and the run from a start state with a stack returns what the
+-- evaluation returns on the memory without these words, which it leaves unchanged.
+#guard
+  let bytes := (List.range 96).foldl (fun (b : ByteArray) i => b.push (UInt8.ofNat (i * 37 + 11)))
+    ByteArray.empty
+  let m : GuestMem :=
+    { rodata := ⟨0, ByteArray.empty, false⟩, stack := ⟨0x200000000, ⟨Array.replicate 4096 0⟩, true⟩
+      heap := ⟨0x300000000, ByteArray.empty, true⟩, input := ⟨0x400000000, bytes, true⟩ }
+  let k := frameWords twelveAliveFun
+  match compileLcnfToSbpf twelveAliveFun with
+  | .error _ => false
+  | .ok p =>
+    let st : VmState := { regs := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, entryFp], pc := p.entryPc,
+                          cu := 1000, frames := #[], mem := m }
+    0 < k && k ≤ 6 &&
+    match evalLcnfFun 100 twelveAliveFun [0x400000000] (frameMask k m),
+        runFuel p defaultSyscallHandler 1000 st with
+    | .ok v _, .halt c st' => c == ExitCode.ok && st'.getReg 0 == v &&
+        (frameMask k st'.mem).stack.data == (frameMask k m).stack.data
+    | _, _ => false
+
+-- The encoded text of the programs passes `Sbpf.verifyProgram .v3`, which decodes the
 -- instructions the compiler produced.
 #guard
-  [solanaVaultFun, countdownLoopFun].all fun f =>
+  [solanaVaultFun, countdownLoopFun, twelveAliveFun].all fun f =>
     match compileLcnfToSbpf f with
     | .ok prog =>
       match Sbpf.verifyProgram .v3 (encodeProgramText prog) 0 with

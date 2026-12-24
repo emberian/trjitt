@@ -1,4 +1,4 @@
-import Trjitt.Lcnf.LowerToSbpf
+import Trjitt.Lcnf.LinearExec
 import Trjitt.ElfWrite
 import Trjitt.MainnetInputs
 
@@ -15,14 +15,14 @@ chain.
 * `SameCode p q` holds when `p` and `q` agree on the four fields `stepInsn`
   reads (`insns`, `numSlots`, `version`, `cfg`); `runFuel_congr` shows that
   such programs run identically. `sameCodeB` decides it.
-* `compileToElf f` compiles `f`, writes the ELF with `writeElf` (bytecode from
-  `encodeProgramText`, no read-only data), runs `parseElf` and
+* `compileToElf f rodata` compiles `f`, writes the ELF with `writeElf` (bytecode from
+  `encodeProgramText`, read-only data `rodata`, which a program reads at the addresses from `0` on), runs `parseElf` and
   `verifyProgramWithConfig` on those bytes, and returns `.ok` only when the
-  loaded program has the compiler's entry and `sameCodeB` holds against the
-  compiler's program. Because the definition performs these checks, the
+  loaded program has the compiler's entry, `sameCodeB` holds against the
+  compiler's program and the loaded read-only data is `rodata`. Because the definition performs these checks, the
   theorems below need no proof that every compiler output loads; a function
   whose output does not load gets an error from `compileToElf`.
-* `compileToElf_sound`: for `compileToElf f = .ok out`, the bytes `out.elf`
+* `compileToElf_sound`: for `compileToElf f rodata = .ok out`, the bytes `out.elf`
   load to `out.image` and verify to `out.prog`, and every image and program
   trjitt's loader and verifier produce from `out.elf` refine `f`
   (`LcnfRefines`, the conclusion of `compileLcnfToSbpf_sound_outcome`).
@@ -31,9 +31,9 @@ chain.
   `compileToElf_scenario` to `MainnetBench.scenarioVm`, the state that
   `SolanaLift.Refine.start_rel` relates to the runtime model's initial state.
 
-The step count in every run statement is bounded by `fuel * prog.numSlots`, where `fuel`
+The step count in every run statement is bounded by `(fuel + 1) * prog.numSlots`, where `fuel`
 is the evaluation fuel of the source: each evaluation step runs at most the program's slot
-count of instructions. `compileToElf_start` states the on-chain form: with at least that
+count of instructions, and so do the parameter moves at entry. `compileToElf_start` states the on-chain form: with at least that
 many compute units the run halts as the outcome says and consumes at most that many
 (`runFuel_cu`: a step consumes at most one unit). When the compiled program's control-flow
 graph has no cycle, `stepBound` computes a tighter bound, the longest path from the entry,
@@ -92,65 +92,53 @@ theorem runFuel_congr {p q : VerifiedProgram} (h : SameCode p q) :
 
 /-- `prog` runs `f`: for every terminating evaluation of `f` (outcome `res`, neither
     `.outOfFuel` nor `.typeError`) there is a step count `steps` such that from every state at
-    `prog.entryPc` with no call frames, at least 11 registers, memory `mem0`, the arguments in
-    `r1, r2, ...` and at least `steps` compute units, `runFuel prog defaultSyscallHandler` with
+    `prog.entryPc` with no call frames, at least 11 registers, the stack the program needs
+    (`FrameReady`), memory `mem0` outside the `frameWords f` words it keeps in the frame, the
+    arguments in `r1, r2, ...` and at least `steps` compute units, `runFuel prog defaultSyscallHandler` with
     at least `steps` fuel halts with `outcomeExitCode res` in a state `OutcomeMatch` relates to
     `res`: `.ok v mem'` and `.abort code mem'` exit `.ok` with `r0` equal to `v` or `code` and
-    memory `mem'`; `.trap c` exits with `c`. The step count is at most
-    `fuel * prog.numSlots`. This is the conclusion of `compileLcnfToSbpf_sound_outcome`. -/
+    memory `mem'` outside these words; `.trap c` exits with `c` (an access fault only for a program
+    without such words, `AccessOk`). The step count is at most `(fuel + 1) * prog.numSlots`. This is the conclusion of `compileLcnfToSbpf_sound_outcome`. -/
 def LcnfRefines (f : LcnfFun) (prog : VerifiedProgram) : Prop :=
   ∀ (fuel : Nat) (argVals : List UInt64) (mem0 : GuestMem) (zeroEnv : Nat → Option LcnfVal)
     (res : LcnfOutcome),
     evalLcnfFunWithGhost fuel f argVals mem0 zeroEnv = res →
-    res ≠ .outOfFuel → res ≠ .typeError →
-    ∃ steps : Nat, steps ≤ fuel * prog.numSlots ∧ ∀ (sbpfFuel : Nat) (st0 : VmState),
+    res ≠ .outOfFuel → res ≠ .typeError → AccessOk (frameWords f) res →
+    ∃ steps : Nat, steps ≤ (fuel + 1) * prog.numSlots ∧ ∀ (sbpfFuel : Nat) (st0 : VmState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ st0.cu.toInt →
       st0.pc = prog.entryPc →
       st0.frames = #[] →
       11 ≤ st0.regs.size →
-      st0.mem = mem0 →
+      FrameReady (frameWords f) st0 →
+      frameMask (frameWords f) st0.mem = mem0 →
       (∀ i (hi : i < argVals.length), st0.getReg (UInt8.ofNat (1 + i)) = argVals[i]) →
       ∃ st' : VmState,
         runFuel prog defaultSyscallHandler sbpfFuel st0 = .halt (outcomeExitCode res) st' ∧
-        OutcomeMatch res (outcomeExitCode res) st'
+        OutcomeMatch (frameWords f) res (outcomeExitCode res) st'
 
 theorem compileLcnfToSbpf_refines {f : LcnfFun} {prog : VerifiedProgram}
     (h : compileLcnfToSbpf f = .ok prog) : LcnfRefines f prog :=
-  fun fuel argVals mem0 zeroEnv res heval hno hnt =>
-    compileLcnfToSbpf_sound_outcome f prog h fuel argVals mem0 zeroEnv res heval hno hnt
+  fun fuel argVals mem0 zeroEnv res heval hno hnt hav =>
+    compileLcnfToSbpf_sound_outcome f prog h fuel argVals mem0 zeroEnv res heval hno hnt hav
 
 /-- Refinement passes to a program with the same code and the same entry. -/
 theorem LcnfRefines.of_sameCode {f : LcnfFun} {p q : VerifiedProgram} (hp : LcnfRefines f p)
     (hsame : SameCode q p) (hentry : q.entryPc = p.entryPc) : LcnfRefines f q := by
-  intro fuel argVals mem0 zeroEnv res heval hno hnt
-  obtain ⟨steps, hle, hrun⟩ := hp fuel argVals mem0 zeroEnv res heval hno hnt
-  refine ⟨steps, hsame.2.1 ▸ hle, fun sbpfFuel st0 hf hcu hpc hfr hsz hmem hargs => ?_⟩
+  intro fuel argVals mem0 zeroEnv res heval hno hnt hav
+  obtain ⟨steps, hle, hrun⟩ := hp fuel argVals mem0 zeroEnv res heval hno hnt hav
+  refine ⟨steps, hsame.2.1 ▸ hle, fun sbpfFuel st0 hf hcu hpc hfr hsz hrdy hmem hargs => ?_⟩
   rw [runFuel_congr hsame]
-  exact hrun sbpfFuel st0 hf hcu (hpc.trans hentry) hfr hsz hmem hargs
+  exact hrun sbpfFuel st0 hf hcu (hpc.trans hentry) hfr hsz hrdy hmem hargs
 
 /-- A program the compiler returns has at most 32767 slots (the compiler refuses a larger one,
     so that every branch offset fits 16 bits). -/
 theorem compileLcnfToSbpf_numSlots {f : LcnfFun} {prog : VerifiedProgram}
     (h : compileLcnfToSbpf f = .ok prog) : prog.numSlots ≤ 32767 := by
-  unfold compileLcnfToSbpf at h
-  cases hck : checkQttLinearFun f with
-  | false => simp [hck, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-  | true =>
-    simp only [hck, Bool.not_true, Bool.false_eq_true, ↓reduceIte, bind, Except.bind] at h
-    by_cases hlen : (manyParamIds f.params).length > 6
-    · simp [hlen, throw, throwThe, MonadExceptOf.throw] at h
-    · simp only [hlen, ↓reduceIte] at h
-      cases hcBody : compileCode (initParamRegMapAux 1 (manyParamIds f.params)) [] none 0 f.body with
-      | error _ => simp [hcBody] at h
-      | ok insns =>
-        simp only [hcBody] at h
-        by_cases hsz : slotsLen insns > 32767
-        · simp [hsz, throw, throwThe, MonadExceptOf.throw] at h
-        · simp only [hsz, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at h
-          subst h
-          show (flattenInsns insns).size ≤ 32767
-          rw [flattenInsns_size]; omega
+  obtain ⟨pl, code, -, -, hwith, rfl⟩ := compileLcnfToSbpf_spec h
+  show (flattenInsns code).size ≤ 32767
+  rw [flattenInsns_size]
+  exact (compileWith_spec hwith).2.2.1
 
 /-! ### Compiling to an ELF -/
 
@@ -167,17 +155,18 @@ inductive ElfCompileError where
   | compile (e : CompileError)
   | load (e : VerifyError)
   | verify (e : VerifyError)
-  /-- The loaded program's entry or code differs from the compiler's program. -/
+  /-- The loaded program's entry, code or read-only data differs from what was written. -/
   | mismatch
   deriving Repr
 
-/-- Compile `f`, write the ELF, and load and verify the written bytes the way the runtime does;
-    `.ok` only when the loaded program has the compiler's entry and code. -/
-def compileToElf (f : LcnfFun) : Except ElfCompileError CompiledElf :=
+/-- Compile `f`, write the ELF with the read-only data `rodata`, and load and verify the written bytes the way the runtime does;
+    `.ok` only when the loaded program has the compiler's entry and code and the image that
+    read-only data, below the stack. -/
+def compileToElf (f : LcnfFun) (rodata : ByteArray := ByteArray.empty) : Except ElfCompileError CompiledElf :=
   match compileLcnfToSbpf f with
   | .error e => .error (.compile e)
   | .ok compiled =>
-    let elf := writeElf compiled.version (encodeProgramText compiled) ByteArray.empty
+    let elf := writeElf compiled.version (encodeProgramText compiled) rodata
       compiled.entryPc
     match parseElf elf with
     | .error e => .error (.load e)
@@ -186,19 +175,22 @@ def compileToElf (f : LcnfFun) : Except ElfCompileError CompiledElf :=
           (AgaveConfig.forElf image) with
       | .error e => .error (.verify e)
       | .ok prog =>
-        if decide (prog.entryPc = compiled.entryPc) && sameCodeB prog compiled then
+        if decide (prog.entryPc = compiled.entryPc) && sameCodeB prog compiled &&
+            decide (image.rodata.data = rodata.data) && decide (rodata.size ≤ 0x200000000) then
           .ok { elf, image, prog, compiled }
         else .error .mismatch
 
 /-- What `compileToElf` checked, as equations. -/
-theorem compileToElf_spec {f : LcnfFun} {out : CompiledElf} (h : compileToElf f = .ok out) :
+theorem compileToElf_spec {f : LcnfFun} {rodata : ByteArray} {out : CompiledElf}
+    (h : compileToElf f rodata = .ok out) :
     compileLcnfToSbpf f = .ok out.compiled ∧
-    out.elf = writeElf out.compiled.version (encodeProgramText out.compiled) ByteArray.empty
+    out.elf = writeElf out.compiled.version (encodeProgramText out.compiled) rodata
       out.compiled.entryPc ∧
     parseElf out.elf = .ok out.image ∧
     verifyProgramWithConfig out.image.version out.image.text out.image.entryPc
       (AgaveConfig.forElf out.image) = .ok out.prog ∧
-    out.prog.entryPc = out.compiled.entryPc ∧ SameCode out.prog out.compiled := by
+    out.prog.entryPc = out.compiled.entryPc ∧ SameCode out.prog out.compiled ∧
+    out.image.rodata = rodata ∧ rodata.size ≤ 0x200000000 := by
   unfold compileToElf at h
   split at h
   · cases h
@@ -214,15 +206,16 @@ theorem compileToElf_spec {f : LcnfFun} {out : CompiledElf} (h : compileToElf f 
         · rename_i hchk
           obtain rfl := (Except.ok.inj h).symm
           simp only [Bool.and_eq_true, decide_eq_true_eq] at hchk
-          exact ⟨hc, rfl, hp, hv, hchk.1, sameCodeB_sound hchk.2⟩
+          exact ⟨hc, rfl, hp, hv, hchk.1.1.1, sameCodeB_sound hchk.1.1.2, ByteArray.ext hchk.1.2, hchk.2⟩
         · cases h
 
-/-- **Soundness of the deployed bytes.** If `compileToElf f = .ok out`, then trjitt's loader
+/-- **Soundness of the deployed bytes.** If `compileToElf f rodata = .ok out`, then trjitt's loader
     accepts `out.elf` with image `out.image`, the verifier under the runtime's configuration
     accepts that image with program `out.prog`, and every image and program the loader and
     verifier produce from `out.elf` run `f` in the sense of `LcnfRefines`. The only hypothesis
-    is the equation `compileToElf f = .ok out`, which the emitter `trjitt-compile` computes. -/
-theorem compileToElf_sound (f : LcnfFun) (out : CompiledElf) (h : compileToElf f = .ok out) :
+    is the equation `compileToElf f rodata = .ok out`, which the emitter `trjitt-compile` computes. -/
+theorem compileToElf_sound (f : LcnfFun) {rodata : ByteArray} (out : CompiledElf)
+    (h : compileToElf f rodata = .ok out) :
     parseElf out.elf = .ok out.image ∧
     verifyProgramWithConfig out.image.version out.image.text out.image.entryPc
       (AgaveConfig.forElf out.image) = .ok out.prog ∧
@@ -230,7 +223,7 @@ theorem compileToElf_sound (f : LcnfFun) (out : CompiledElf) (h : compileToElf f
       verifyProgramWithConfig image.version image.text image.entryPc
         (AgaveConfig.forElf image) = .ok prog →
       LcnfRefines f prog := by
-  obtain ⟨hc, -, hp, hv, hentry, hsame⟩ := compileToElf_spec h
+  obtain ⟨hc, -, hp, hv, hentry, hsame, -⟩ := compileToElf_spec h
   refine ⟨hp, hv, fun image prog hp' hv' => ?_⟩
   have himg : image = out.image := Except.ok.inj (hp'.symm.trans hp)
   subst himg
@@ -241,9 +234,10 @@ theorem compileToElf_sound (f : LcnfFun) (out : CompiledElf) (h : compileToElf f
 #trjitt_verify_axioms Trjitt.Lcnf.compileToElf_sound
 
 /-- The program loaded from a compiled ELF has at most 32767 slots. -/
-theorem compileToElf_numSlots {f : LcnfFun} {out : CompiledElf} (h : compileToElf f = .ok out) :
+theorem compileToElf_numSlots {f : LcnfFun} {rodata : ByteArray} {out : CompiledElf}
+    (h : compileToElf f rodata = .ok out) :
     out.prog.numSlots ≤ 32767 := by
-  obtain ⟨hc, -, -, -, -, hsame⟩ := compileToElf_spec h
+  obtain ⟨hc, -, -, -, -, hsame, -⟩ := compileToElf_spec h
   rw [hsame.2.1]
   exact compileLcnfToSbpf_numSlots hc
 
@@ -342,38 +336,42 @@ theorem evalLcnfFunWithGhost_ne_trap_outOfCompute (fuel : Nat) (f : LcnfFun)
 
 /-- **A one-argument function from the runtime's start state.** The runtime calls a program
     with `r1 = 0x400000000` (the address of the serialized input), no call frames and the
-    input in guest memory. If `compileToElf f = .ok out` and `f` applied to `0x400000000` and
+    input in guest memory. If `compileToElf f rodata = .ok out` and `f` applied to `0x400000000` and
     `mem0` evaluates with `fuel` to `res` (not `.outOfFuel` or `.typeError`), let
-    `B = fuel * out.prog.numSlots`. From every state at `out.prog.entryPc` with no frames, 11
-    registers, `r1 = 0x400000000`, memory `mem0` and at least `B` compute units, the run with
+    `B = (fuel + 1) * out.prog.numSlots`. From every state at `out.prog.entryPc` with no frames, 11
+    registers, `r1 = 0x400000000`, the stack the program needs, memory `mem0` outside the words it
+    keeps in the frame and at least `B` compute units, the run with
     any fuel from `B` on halts as `res` says, having consumed at most `B` compute units:
     `.ok v mem'` and `.abort code mem'` exit `.ok` with `r0` equal to `v` or `code` and memory
     `mem'` (on Solana a nonzero `r0` is the program's error code), and `.trap c` exits with
     `c`. The hypotheses on `st0` are the facts about the start state `MainnetBench.scenarioVm`
     provides (`compileToElf_scenario`). -/
-theorem compileToElf_start (f : LcnfFun) (out : CompiledElf) (h : compileToElf f = .ok out)
+theorem compileToElf_start (f : LcnfFun) {rodata : ByteArray} (out : CompiledElf)
+    (h : compileToElf f rodata = .ok out)
     (fuel : Nat) (mem0 : GuestMem) (zeroEnv : Nat → Option LcnfVal) (res : LcnfOutcome)
     (heval : evalLcnfFunWithGhost fuel f [0x400000000] mem0 zeroEnv = res)
-    (hno : res ≠ .outOfFuel) (hnt : res ≠ .typeError) (st0 : VmState)
+    (hno : res ≠ .outOfFuel) (hnt : res ≠ .typeError) (hav : AccessOk (frameWords f) res)
+    (st0 : VmState)
     (hpc : st0.pc = out.prog.entryPc) (hfr : st0.frames = #[]) (hsz : 11 ≤ st0.regs.size)
-    (hr1 : st0.getReg 1 = 0x400000000) (hmem : st0.mem = mem0)
-    (hcu : ((fuel * out.prog.numSlots : Nat) : Int) ≤ st0.cu.toInt)
-    (sbpfFuel : Nat) (hfuel : fuel * out.prog.numSlots ≤ sbpfFuel) :
+    (hr1 : st0.getReg 1 = 0x400000000) (hrdy : FrameReady (frameWords f) st0)
+    (hmem : frameMask (frameWords f) st0.mem = mem0)
+    (hcu : (((fuel + 1) * out.prog.numSlots : Nat) : Int) ≤ st0.cu.toInt)
+    (sbpfFuel : Nat) (hfuel : (fuel + 1) * out.prog.numSlots ≤ sbpfFuel) :
     ∃ st' : VmState,
       runFuel out.prog defaultSyscallHandler sbpfFuel st0 = .halt (outcomeExitCode res) st' ∧
-      OutcomeMatch res (outcomeExitCode res) st' ∧
-      st0.cu.toInt - (fuel * out.prog.numSlots : Nat) ≤ st'.cu.toInt := by
+      OutcomeMatch (frameWords f) res (outcomeExitCode res) st' ∧
+      st0.cu.toInt - ((fuel + 1) * out.prog.numSlots : Nat) ≤ st'.cu.toInt := by
   obtain ⟨hp, hv, hrefine⟩ := compileToElf_sound f out h
   obtain ⟨steps, hle, hrun⟩ := hrefine out.image out.prog hp hv fuel [0x400000000] mem0 zeroEnv
-    res heval hno hnt
+    res heval hno hnt hav
   have hargs : ∀ i (hi : i < [(0x400000000 : UInt64)].length),
       st0.getReg (UInt8.ofNat (1 + i)) = [(0x400000000 : UInt64)][i] := by
     intro i hi
     obtain rfl : i = 0 := by simpa using hi
     exact hr1
   obtain ⟨st', hrunB, hmatch⟩ :=
-    hrun (fuel * out.prog.numSlots) st0 hle (by omega) hpc hfr hsz hmem hargs
-  have hcuB := runFuel_cu out.prog (fuel * out.prog.numSlots) st0
+    hrun ((fuel + 1) * out.prog.numSlots) st0 hle (by omega) hpc hfr hsz hrdy hmem hargs
+  have hcuB := runFuel_cu out.prog ((fuel + 1) * out.prog.numSlots) st0
   rw [hrunB] at hcuB
   have hnotOoc : outcomeExitCode res ≠ .outOfCompute := by
     have hne := evalLcnfFunWithGhost_ne_trap_outOfCompute fuel f [0x400000000] mem0 zeroEnv
@@ -386,33 +384,82 @@ theorem compileToElf_start (f : LcnfFun) (out : CompiledElf) (h : compileToElf f
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileToElf_start
 
+private theorem verifyProgramWithConfig_version {ver : Version} {text : ByteArray} {entry : Nat}
+    {cfg : AgaveConfig} {prog : VerifiedProgram}
+    (h : verifyProgramWithConfig ver text entry cfg = .ok prog) : prog.version = ver := by
+  unfold verifyProgramWithConfig at h
+  dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  repeat (split at h; · cases h)
+  cases h
+  rfl
+
+/-- The start state has the stack a compiled program needs: the read-only data ends below it, heap and
+    input start above it. -/
+theorem frameReady_scenario {f : LcnfFun} {rodata : ByteArray} {out : CompiledElf}
+    (h : compileToElf f rodata = .ok out) (input : ByteArray) (cu : Int64) (r2 : UInt64) (k : Nat) :
+    FrameReady k (MainnetBench.scenarioVm out.image out.prog input cu r2) := by
+  obtain ⟨hc, -, -, hv, -, hsame, hro, hsz⟩ := compileToElf_spec h
+  obtain ⟨pl, code, -, -, -, hcode⟩ := compileLcnfToSbpf_spec hc
+  have hver : out.image.version = .v3 := by
+    have h1 : out.prog.version = .v3 := by rw [hsame.2.2.1, hcode]; rfl
+    rw [← h1]
+    exact (verifyProgramWithConfig_version hv).symm
+  have h2 : (0x200000000 : UInt64).toNat = 0x200000000 := by decide
+  have h3 : (0x300000000 : UInt64).toNat = 0x300000000 := by decide
+  have h4 : (0x400000000 : UInt64).toNat = 0x400000000 := by decide
+  have hstack : 4096 ≤ (MainnetBench.scenarioVm out.image out.prog input cu r2).mem.stack.data.size ∧
+      (MainnetBench.scenarioVm out.image out.prog input cu r2).mem.stack.data.size ≤ 0x100000000 := by
+    show 4096 ≤ (Sbpf.zeroByteArray _).size ∧ (Sbpf.zeroByteArray _).size ≤ _
+    rw [Sbpf.zeroByteArray, ElfReloc.zeroByteArray_size]
+    split
+    · omega
+    · split <;> omega
+  refine .inr ⟨⟨rfl, hstack.1, rfl, .of_le ?_, .of_le ?_, .of_ge ?_, fun i hi => ?_⟩, ?_⟩
+  · show (0x200000000 : UInt64).toNat + _ ≤ (0x400000000 : UInt64).toNat
+    omega
+  · show (0x200000000 : UInt64).toNat + _ ≤ (0x300000000 : UInt64).toNat
+    omega
+  · show (if out.image.version.lowerRodataVaddr then (0 : UInt64) else out.image.rodataVaddr).toNat +
+      out.image.rodata.size ≤ (0x200000000 : UInt64).toNat
+    rw [hver, hro, h2]
+    show (0 : UInt64).toNat + rodata.size ≤ 0x200000000
+    simpa using hsz
+  · exact absurd hi (Nat.not_lt_zero i)
+  · show (if out.image.version.manualStackFrameBump then _ else (0x200000000 + 4096 : UInt64)) = entryFp
+    rw [hver]
+    rfl
+
+#trjitt_verify_axioms Trjitt.Lcnf.frameReady_scenario
+
 /-- `compileToElf_start` at `MainnetBench.scenarioVm out.image out.prog input cu r2`: the
     state `SolanaLift.Refine.start_rel` relates to the runtime model's initial state, with
     serialized input `input`, `cu` compute units and `r2` the instruction-data address. The
-    memory `f` is evaluated on is that state's memory: the read-only data, a zero stack and
-    heap, and `input` at `0x400000000`. -/
-theorem compileToElf_scenario (f : LcnfFun) (out : CompiledElf) (h : compileToElf f = .ok out)
+    memory `f` is evaluated on is that state's memory: `rodata` from address `0` on, a zero stack
+    (without the words the program keeps there) and heap, and `input` at `0x400000000`. -/
+theorem compileToElf_scenario (f : LcnfFun) {rodata : ByteArray} (out : CompiledElf)
+    (h : compileToElf f rodata = .ok out)
     (input : ByteArray) (cu : Int64) (r2 : UInt64)
     (fuel : Nat) (zeroEnv : Nat → Option LcnfVal) (res : LcnfOutcome)
     (heval : evalLcnfFunWithGhost fuel f [0x400000000]
-      (MainnetBench.scenarioVm out.image out.prog input cu r2).mem zeroEnv = res)
-    (hno : res ≠ .outOfFuel) (hnt : res ≠ .typeError)
-    (hcu : ((fuel * out.prog.numSlots : Nat) : Int) ≤ cu.toInt)
-    (sbpfFuel : Nat) (hfuel : fuel * out.prog.numSlots ≤ sbpfFuel) :
+      (frameMask (frameWords f) (MainnetBench.scenarioVm out.image out.prog input cu r2).mem)
+      zeroEnv = res)
+    (hno : res ≠ .outOfFuel) (hnt : res ≠ .typeError) (hav : AccessOk (frameWords f) res)
+    (hcu : (((fuel + 1) * out.prog.numSlots : Nat) : Int) ≤ cu.toInt)
+    (sbpfFuel : Nat) (hfuel : (fuel + 1) * out.prog.numSlots ≤ sbpfFuel) :
     ∃ st' : VmState,
       runFuel out.prog defaultSyscallHandler sbpfFuel
           (MainnetBench.scenarioVm out.image out.prog input cu r2) =
         .halt (outcomeExitCode res) st' ∧
-      OutcomeMatch res (outcomeExitCode res) st' ∧
-      cu.toInt - (fuel * out.prog.numSlots : Nat) ≤ st'.cu.toInt :=
-  compileToElf_start f out h fuel _ zeroEnv res heval hno hnt _ rfl rfl
-    (by simp [MainnetBench.scenarioVm]) rfl rfl hcu sbpfFuel hfuel
+      OutcomeMatch (frameWords f) res (outcomeExitCode res) st' ∧
+      cu.toInt - ((fuel + 1) * out.prog.numSlots : Nat) ≤ st'.cu.toInt :=
+  compileToElf_start f out h fuel _ zeroEnv res heval hno hnt hav _ rfl rfl
+    (by simp [MainnetBench.scenarioVm]) rfl (frameReady_scenario h input cu r2 _) rfl hcu sbpfFuel hfuel
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileToElf_scenario
 
 /-! ### A step bound from the control-flow graph
 
-`compileToElf_start` bounds the run by `fuel * numSlots`. When the compiled program's
+`compileToElf_start` bounds the run by `(fuel + 1) * numSlots`. When the compiled program's
 control-flow graph has no cycle (the compiler emits backward jumps only for `jpLoop` and for
 jumps to join points, which are never jumped to twice), a run from a state with no frames
 visits each instruction at most once, and the longest path from the entry bounds it.
@@ -563,9 +610,9 @@ theorem runFuel_cu_shift (prog : VerifiedProgram) :
       exact runFuel_cu_shift prog n s (c - 1) (by omega)
         (by rw [int64_toInt_sub_one hp2]; omega)
 
-theorem OutcomeMatch.of_setCu {res : LcnfOutcome} {code : ExitCode} {s t : VmState}
-    (h : { s with cu := 0 } = { t with cu := 0 }) (hm : OutcomeMatch res code s) :
-    OutcomeMatch res code t := by
+theorem OutcomeMatch.of_setCu {k : Nat} {res : LcnfOutcome} {code : ExitCode} {s t : VmState}
+    (h : { s with cu := 0 } = { t with cu := 0 }) (hm : OutcomeMatch k res code s) :
+    OutcomeMatch k res code t := by
   have hregs : s.regs = t.regs := by simpa using congrArg VmState.regs h
   have hmem : s.mem = t.mem := by simpa using congrArg VmState.mem h
   cases res <;> simp_all [OutcomeMatch, VmState.getReg]
@@ -575,23 +622,25 @@ theorem OutcomeMatch.of_setCu {res : LcnfOutcome} {code : ExitCode} {s t : VmSta
 
 /-- **The run of the deployed program within `stepBound` compute units.** As
     `compileToElf_start`, with the bound `B` that `stepBound out.prog` computes from the
-    control-flow graph in place of `fuel * out.prog.numSlots`: from every start state with at
+    control-flow graph in place of `(fuel + 1) * out.prog.numSlots`: from every start state with at
     least `B` compute units, the run with any fuel from `B` halts as `res` says, having
-    consumed at most `B` units. `hcap : fuel * out.prog.numSlots < 2 ^ 63` is arithmetic on
+    consumed at most `B` units. `hcap : (fuel + 1) * out.prog.numSlots < 2 ^ 63` is arithmetic on
     the source fuel and the program size, discharged by the caller (it lets the proof compare
     the run with one that has `2 ^ 63 - 1` compute units). -/
-theorem compileToElf_start_stepBound (f : LcnfFun) (out : CompiledElf)
-    (h : compileToElf f = .ok out) (B : Nat) (hB : stepBound out.prog = some B)
-    (fuel : Nat) (hcap : fuel * out.prog.numSlots < 2 ^ 63)
+theorem compileToElf_start_stepBound (f : LcnfFun) {rodata : ByteArray} (out : CompiledElf)
+    (h : compileToElf f rodata = .ok out) (B : Nat) (hB : stepBound out.prog = some B)
+    (fuel : Nat) (hcap : (fuel + 1) * out.prog.numSlots < 2 ^ 63)
     (mem0 : GuestMem) (zeroEnv : Nat → Option LcnfVal) (res : LcnfOutcome)
     (heval : evalLcnfFunWithGhost fuel f [0x400000000] mem0 zeroEnv = res)
-    (hno : res ≠ .outOfFuel) (hnt : res ≠ .typeError) (st0 : VmState)
+    (hno : res ≠ .outOfFuel) (hnt : res ≠ .typeError) (hav : AccessOk (frameWords f) res)
+    (st0 : VmState)
     (hpc : st0.pc = out.prog.entryPc) (hfr : st0.frames = #[]) (hsz : 11 ≤ st0.regs.size)
-    (hr1 : st0.getReg 1 = 0x400000000) (hmem : st0.mem = mem0)
+    (hr1 : st0.getReg 1 = 0x400000000) (hrdy : FrameReady (frameWords f) st0)
+    (hmem : frameMask (frameWords f) st0.mem = mem0)
     (hcu : (B : Int) ≤ st0.cu.toInt) (sbpfFuel : Nat) (hfuel : B ≤ sbpfFuel) :
     ∃ st' : VmState,
       runFuel out.prog defaultSyscallHandler sbpfFuel st0 = .halt (outcomeExitCode res) st' ∧
-      OutcomeMatch res (outcomeExitCode res) st' ∧
+      OutcomeMatch (frameWords f) res (outcomeExitCode res) st' ∧
       st0.cu.toInt - B ≤ st'.cu.toInt := by
   unfold stepBound at hB
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hB
@@ -601,7 +650,7 @@ theorem compileToElf_start_stepBound (f : LcnfFun) (out : CompiledElf)
     obtain rfl := (Option.some.inj hB).symm
     obtain ⟨hp, hv, hrefine⟩ := compileToElf_sound f out h
     obtain ⟨steps, hle, hrun⟩ := hrefine out.image out.prog hp hv fuel [0x400000000] mem0 zeroEnv
-      res heval hno hnt
+      res heval hno hnt hav
     have hargs : ∀ (s : VmState), s.getReg 1 = 0x400000000 → ∀ i (hi : i < [(0x400000000 : UInt64)].length),
         s.getReg (UInt8.ofNat (1 + i)) = [(0x400000000 : UInt64)][i] := by
       intro s hs i hi
@@ -615,7 +664,7 @@ theorem compileToElf_start_stepBound (f : LcnfFun) (out : CompiledElf)
     obtain ⟨c1, s1, hrun1⟩ := runFuel_rank out.prog _ hok _ st1 hfr (hpc ▸ hentry) hrk
     obtain ⟨c0, s0, hrun0⟩ := runFuel_rank out.prog _ hok _ st0 hfr (hpc ▸ hentry) hrk
     obtain ⟨s', hrunS, hmatch⟩ := hrun (max steps ((computeRanks out.prog)[out.prog.entryPc]! + 1))
-      st1 (Nat.le_max_left _ _) (by show (steps : Int) ≤ C.toInt; rw [hC]; omega) hpc hfr hsz hmem (hargs st1 hr1)
+      st1 (Nat.le_max_left _ _) (by show (steps : Int) ≤ C.toInt; rw [hC]; omega) hpc hfr hsz hrdy hmem (hargs st1 hr1)
     rw [hrun1 _ (Nat.le_max_right _ _)] at hrunS
     obtain ⟨rfl, rfl⟩ : c1 = outcomeExitCode res ∧ s1 = s' := by
       cases hrunS; exact ⟨rfl, rfl⟩

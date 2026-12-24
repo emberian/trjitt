@@ -43,6 +43,10 @@ set_option autoImplicit false
     least fuel that suffices; any larger one gives the same outcome). -/
 def wethFuel : Nat := 256
 
+/-- The variables of `wethTransfer` fit in registers: nothing is kept in the stack frame. -/
+theorem wethTransfer_frameWords : frameWords wethTransferLcnf = 0 :=
+  frameWords_eq_zero (by decide +kernel)
+
 theorem wethElf_runs (out : CompiledElf) (h : compileToElf wethTransferLcnf = .ok out)
     (B : Nat) (hB : stepBound out.prog = some B)
     (st0 : VmState) (hpc : st0.pc = out.prog.entryPc) (hfr : st0.frames = #[])
@@ -58,19 +62,24 @@ theorem wethElf_runs (out : CompiledElf) (h : compileToElf wethTransferLcnf = .o
   have hev : evalLcnfFunWithGhost wethFuel wethTransferLcnf [0x400000000] st0.mem
       (fun _ => some .erased) = wethTransfer 0x400000000 st0.mem :=
     wethTransferLcnf_eq_lean_def 0x400000000 st0.mem wethFuel (by decide)
-  have hcap : wethFuel * out.prog.numSlots < 2 ^ 63 := by
+  have hcap : (wethFuel + 1) * out.prog.numSlots < 2 ^ 63 := by
     have := compileToElf_numSlots h
     unfold wethFuel; omega
+  have hw := wethTransfer_frameWords
   obtain ⟨hacc, hrej⟩ := wethTransfer_spec hin hd
   by_cases a : Accepts st0.mem.input.data
   · obtain ⟨st', hrun, hm, hleft⟩ := compileToElf_start_stepBound wethTransferLcnf out h B hB
-      wethFuel hcap st0.mem _ _ (hev.trans (hacc a)) (by nofun) (by nofun) st0 hpc hfr hsz hr1 rfl
+      wethFuel hcap st0.mem _ _ (hev.trans (hacc a)) (by nofun) (by nofun) (by nofun) st0 hpc hfr hsz hr1
+      (by rw [hw]; exact frameReady_zero st0) (by rw [hw]; rfl)
       hcu sbpfFuel hfuel
+    rw [hw] at hm
     exact ⟨st', hrun, hleft, .inl ⟨a, hm.2.1, hm.2.2⟩⟩
   · obtain ⟨code, hcode, e⟩ := hrej a
     obtain ⟨st', hrun, hm, hleft⟩ := compileToElf_start_stepBound wethTransferLcnf out h B hB
-      wethFuel hcap st0.mem _ _ (hev.trans e) (by nofun) (by nofun) st0 hpc hfr hsz hr1 rfl
+      wethFuel hcap st0.mem _ _ (hev.trans e) (by nofun) (by nofun) (by nofun) st0 hpc hfr hsz hr1
+      (by rw [hw]; exact frameReady_zero st0) (by rw [hw]; rfl)
       hcu sbpfFuel hfuel
+    rw [hw] at hm
     exact ⟨st', hrun, hleft, .inr ⟨a, by rw [hm.2.1]; exact hcode, hm.2.2⟩⟩
 
 #trjitt_verify_axioms wethElf_runs

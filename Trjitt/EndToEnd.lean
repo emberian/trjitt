@@ -436,13 +436,14 @@ theorem lcnf_compile_verifiedTarget_e2e_sound_with_pass
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
-    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+    ∃ steps : Nat, steps ≤ (fuel + 1) * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ vm0.cu.toInt →
       vm0.pc = sbpfProg.entryPc →
       vm0.frames = #[] →
       RegsWf vm0 →
-      vm0.mem = mem0 →
+      FrameReady (frameWords f) vm0 →
+      frameMask (frameWords f) vm0.mem = mem0 →
       (∀ i (hi : i < argVals.length), vm0.getReg (UInt8.ofNat (1 + i)) = argVals[i]) →
       spec.entryRel { vm := vm0 } ms0 →
       ∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
@@ -450,12 +451,12 @@ theorem lcnf_compile_verifiedTarget_e2e_sound_with_pass
         StepN (vt.hostMachine host) k ms0 ms' ∧
         spec.haltRel .ok vmOpt ms' ∧
         vmOpt.getReg 0 = retVal ∧
-        vmOpt.mem = mem' := by
+        frameMask (frameWords f) vmOpt.mem = mem' := by
   intro ir0 irOpt plan hprops hirOpt hplanWf host hfit spec
   obtain ⟨steps, hstepsLe, hsbpfAll⟩ := compileLcnfToSbpf_sound f sbpfProg hcomp fuel argVals mem0 retVal mem' heval
-  refine ⟨steps, hstepsLe, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs hentryHost => ?_⟩
+  refine ⟨steps, hstepsLe, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hready hmem0 hargs hentryHost => ?_⟩
   obtain ⟨vmSbpf, hsbpf, hr0Sbpf, hmemSbpf⟩ :=
-    hsbpfAll sbpfFuel vm0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs
+    hsbpfAll sbpfFuel vm0 hfuel hcu hpc0 hfr0 hregs hready hmem0 hargs
   have hlift : packedSemantics.runFuel ir0 defaultSyscallHandler sbpfFuel vm0 = .halt .ok vmSbpf := by
     rw [runPackedIrFuel_lift_eq_sbpf_noCallReg sbpfProg hprops.2.1 hprops.2.2 defaultSyscallHandler sbpfFuel vm0]
     exact hsbpf
@@ -481,7 +482,7 @@ theorem lcnf_compile_verifiedTarget_e2e_sound_with_pass
     rcases PackedSegmentSimSpec.dichotomy spec sbpfFuel { vm := vm0 } { vm := vm0 } ms0
         hentryHost hv0 (.refl _) (hcuAll { vm := vm0 } hv0) hcuAll hoptRun with
       ⟨k, ms', hk, hsteps, hhalt⟩ | ⟨hco, _⟩
-    · exact ⟨k, ms', vmOpt, hk, hsteps, hhalt, (hr0Opt rfl).trans hr0Sbpf, hmemOpt.trans hmemSbpf⟩
+    · exact ⟨k, ms', vmOpt, hk, hsteps, hhalt, (hr0Opt rfl).trans hr0Sbpf, by rw [hmemOpt]; exact hmemSbpf⟩
     · cases hco
 
 /-- **Quantitative LCNF Early-Abort → Native `VerifiedTarget` End-to-End Theorem.** -/
@@ -505,13 +506,14 @@ theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
-    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+    ∃ steps : Nat, steps ≤ (fuel + 1) * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ vm0.cu.toInt →
       vm0.pc = sbpfProg.entryPc →
       vm0.frames = #[] →
       RegsWf vm0 →
-      vm0.mem = mem0 →
+      FrameReady (frameWords f) vm0 →
+      frameMask (frameWords f) vm0.mem = mem0 →
       (∀ i (hi : i < argVals.length), vm0.getReg (UInt8.ofNat (1 + i)) = argVals[i]) →
       spec.entryRel { vm := vm0 } ms0 →
       ∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
@@ -519,12 +521,12 @@ theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
         StepN (vt.hostMachine host) k ms0 ms' ∧
         spec.haltRel .ok vmOpt ms' ∧
         vmOpt.getReg 0 = errCode ∧
-        vmOpt.mem = mem' := by
+        frameMask (frameWords f) vmOpt.mem = mem' := by
   intro ir0 irOpt plan hprops hirOpt hplanWf host hfit spec
   obtain ⟨steps, hstepsLe, hsbpfAll⟩ := compileLcnfToSbpf_abort_sound f sbpfProg hcomp fuel argVals mem0 errCode mem' heval
-  refine ⟨steps, hstepsLe, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs hentryHost => ?_⟩
+  refine ⟨steps, hstepsLe, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hready hmem0 hargs hentryHost => ?_⟩
   obtain ⟨vmSbpf, hsbpf, hr0Sbpf, hmemSbpf⟩ :=
-    hsbpfAll sbpfFuel vm0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs
+    hsbpfAll sbpfFuel vm0 hfuel hcu hpc0 hfr0 hregs hready hmem0 hargs
   have hlift : packedSemantics.runFuel ir0 defaultSyscallHandler sbpfFuel vm0 = .halt .ok vmSbpf := by
     rw [runPackedIrFuel_lift_eq_sbpf_noCallReg sbpfProg hprops.2.1 hprops.2.2 defaultSyscallHandler sbpfFuel vm0]
     exact hsbpf
@@ -548,7 +550,7 @@ theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
     rcases PackedSegmentSimSpec.dichotomy spec sbpfFuel { vm := vm0 } { vm := vm0 } ms0
         hentryHost hv0 (.refl _) (hcuAll { vm := vm0 } hv0) hcuAll hoptRun with
       ⟨k, ms', hk, hsteps, hhalt⟩ | ⟨hco, _⟩
-    · exact ⟨k, ms', vmOpt, hk, hsteps, hhalt, (hr0Opt rfl).trans hr0Sbpf, hmemOpt.trans hmemSbpf⟩
+    · exact ⟨k, ms', vmOpt, hk, hsteps, hhalt, (hr0Opt rfl).trans hr0Sbpf, by rw [hmemOpt]; exact hmemSbpf⟩
     · cases hco
 
 /-- **Quantitative LCNF Trap → Native `VerifiedTarget` End-to-End Theorem.** -/
@@ -561,7 +563,8 @@ theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
     (hcomp : compileLcnfToSbpf f = .ok sbpfProg)
     (fuel : Nat) (argVals : List UInt64) (mem0 : GuestMem)
     (tc : ExitCode) (hne : tc ≠ .outOfCompute)
-    (heval : evalLcnfFun fuel f argVals mem0 = .trap tc) :
+    (heval : evalLcnfFun fuel f argVals mem0 = .trap tc)
+    (hav : AccessOk (frameWords f) (.trap tc)) :
     let ir0 := liftVerifiedProgram sbpfProg
     let irOpt := opt.run ir0
     let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
@@ -572,13 +575,14 @@ theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
-    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+    ∃ steps : Nat, steps ≤ (fuel + 1) * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ vm0.cu.toInt →
       vm0.pc = sbpfProg.entryPc →
       vm0.frames = #[] →
       RegsWf vm0 →
-      vm0.mem = mem0 →
+      FrameReady (frameWords f) vm0 →
+      frameMask (frameWords f) vm0.mem = mem0 →
       (∀ i (hi : i < argVals.length), vm0.getReg (UInt8.ofNat (1 + i)) = argVals[i]) →
       spec.entryRel { vm := vm0 } ms0 →
       ∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
@@ -586,9 +590,9 @@ theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
         StepN (vt.hostMachine host) k ms0 ms' ∧
         spec.haltRel tc vmOpt ms' := by
   intro ir0 irOpt plan hprops hirOpt hplanWf host hfit spec
-  obtain ⟨steps, hstepsLe, hsbpfAll⟩ := compileLcnfToSbpf_trap_sound f sbpfProg hcomp fuel argVals mem0 tc heval
-  refine ⟨steps, hstepsLe, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs hentryHost => ?_⟩
-  obtain ⟨vmSbpf, hsbpf⟩ := hsbpfAll sbpfFuel vm0 hfuel hcu hpc0 hfr0 hregs hmem0 hargs
+  obtain ⟨steps, hstepsLe, hsbpfAll⟩ := compileLcnfToSbpf_trap_sound f sbpfProg hcomp fuel argVals mem0 tc heval hav
+  refine ⟨steps, hstepsLe, fun sbpfFuel vm0 ms0 hfuel hcu hpc0 hfr0 hregs hready hmem0 hargs hentryHost => ?_⟩
+  obtain ⟨vmSbpf, hsbpf⟩ := hsbpfAll sbpfFuel vm0 hfuel hcu hpc0 hfr0 hregs hready hmem0 hargs
   have hlift : packedSemantics.runFuel ir0 defaultSyscallHandler sbpfFuel vm0 = .halt tc vmSbpf := by
     rw [runPackedIrFuel_lift_eq_sbpf_noCallReg sbpfProg hprops.2.1 hprops.2.2 defaultSyscallHandler sbpfFuel vm0]
     exact hsbpf
@@ -644,13 +648,14 @@ theorem cic_fun_compile_verifiedTarget_e2e_sound_with_pass
     ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
       (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
     let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
-    ∃ steps : Nat, steps ≤ fuel * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+    ∃ steps : Nat, steps ≤ (fuel + 1) * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
       steps ≤ sbpfFuel →
       (steps : Int) ≤ vm0.cu.toInt →
       vm0.pc = sbpfProg.entryPc →
       vm0.frames = #[] →
       RegsWf vm0 →
-      vm0.mem = mem0 →
+      FrameReady (frameWords f) vm0 →
+      frameMask (frameWords f) vm0.mem = mem0 →
       (∀ i (hi : i < argVals.length), vm0.getReg (UInt8.ofNat (1 + i)) = argVals[i]) →
       spec.entryRel { vm := vm0 } ms0 →
       ∃ (k : Nat) (ms' : MState) (vmOpt : VmState),
@@ -658,7 +663,7 @@ theorem cic_fun_compile_verifiedTarget_e2e_sound_with_pass
         StepN (vt.hostMachine host) k ms0 ms' ∧
         spec.haltRel .ok vmOpt ms' ∧
         vmOpt.getReg 0 = retVal ∧
-        vmOpt.mem = mem' := by
+        frameMask (frameWords f) vmOpt.mem = mem' := by
   have hck : checkQttLinearFun f = true := lowerCicFun_checkQttLinear name params tokId body f hlow hty
   have herase : compileLcnfToSbpf (eraseZeroQtyFun f) = .ok sbpfProg := by
     rw [compileLcnfToSbpf_zero_erasure f hck, hcomp]
@@ -806,7 +811,7 @@ theorem nonvacuity_lcnf_e2e_witness
       ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
         (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
       let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
-      ∃ steps : Nat, steps ≤ 16 * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+      ∃ steps : Nat, steps ≤ (16 + 1) * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
         steps ≤ sbpfFuel →
         (steps : Int) ≤ vm0.cu.toInt →
         vm0.pc = sbpfProg.entryPc →
@@ -834,7 +839,9 @@ theorem nonvacuity_lcnf_e2e_witness
     lcnf_compile_verifiedTarget_e2e_sound_with_pass opt hoptIr arch nonVacLcnfAdd7Fun sbpfProg hcomp
       16 [35] nonVacSbpfVm0.mem 42 nonVacSbpfVm0.mem heval host hfit
   refine ⟨steps, hstepsLe, fun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs hmem hr1 hentryHost => ?_⟩
-  exact hRun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs hmem
+  have hw : frameWords nonVacLcnfAdd7Fun = 0 := frameWords_eq_zero (by decide +kernel)
+  rw [hw] at hRun
+  exact hRun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs (frameReady_zero vm0) hmem
     (fun i hi => by
       have hi0 : i = 0 := by simp at hi; omega
       subst hi0; exact hr1)
@@ -866,7 +873,7 @@ theorem nonvacuity_cic_vault_e2e_witness
       ∀ (host : vt.Host arch (vt.compile arch irOpt plan) irOpt.version irOpt.cfg defaultSyscallHandler)
         (hfit : vt.codeFits arch (vt.compile arch irOpt plan)),
       let spec := vt.compile_sim arch irOpt plan defaultSyscallHandler host hirOpt hplanWf defaultSyscallHandler_targetWf hfit
-      ∃ steps : Nat, steps ≤ 64 * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
+      ∃ steps : Nat, steps ≤ (64 + 1) * sbpfProg.numSlots ∧ ∀ (sbpfFuel : Nat) (vm0 : VmState) (ms0 : MState),
         steps ≤ sbpfFuel →
         (steps : Int) ≤ vm0.cu.toInt →
         vm0.pc = sbpfProg.entryPc →
@@ -896,7 +903,9 @@ theorem nonvacuity_cic_vault_e2e_witness
       64 [0x400000000, 250, 500] mem0 1250 mem1 hlcnf host hfit
   refine ⟨steps, hstepsLe,
     fun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs hmem hr1 hr2 hr3 hentryHost => ?_⟩
-  exact hRun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs hmem
+  have hw : frameWords cicVaultDepositFun = 0 := frameWords_eq_zero (by decide +kernel)
+  rw [hw] at hRun
+  exact hRun sbpfFuel vm0 ms0 hf hcu hpc hfr hregs (frameReady_zero vm0) hmem
     (fun i hi => by
       simp only [List.length_cons, List.length_nil] at hi
       match i with

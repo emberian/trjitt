@@ -91,10 +91,11 @@ def outcomeName : LcnfOutcome → String
 
 /-- Whether a halted run matches an outcome as `OutcomeMatch` states it, comparing the
     writable regions' bytes for memory. -/
-def outcomeMatchB (res : LcnfOutcome) (code : ExitCode) (st : VmState) : Bool :=
+def outcomeMatchB (k : Nat) (res : LcnfOutcome) (code : ExitCode) (st : VmState) : Bool :=
+  let mem := frameMask k st.mem
   let memEq (m : GuestMem) : Bool :=
-    st.mem.input.data == m.input.data && st.mem.stack.data == m.stack.data &&
-      st.mem.heap.data == m.heap.data
+    mem.input.data == m.input.data && mem.stack.data == m.stack.data &&
+      mem.heap.data == m.heap.data
   match res with
   | .ok v m => code == .ok && st.getReg 0 == v && memEq m
   | .abort c m => code == .ok && st.getReg 0 == c && memEq m
@@ -111,7 +112,7 @@ def compileCmd (name path : String) : IO UInt32 := do
       | some b => s!"{b}"
       | none => "none"
     IO.FS.writeFile (path ++ ".stepbound") (bound ++ "\n")
-    IO.println s!"{name}: {out.elf.size} bytes, {out.prog.numSlots} slots, entry {out.prog.entryPc}, stepBound {bound} -> {path}, {path}.stepbound"
+    IO.println s!"{name}: {out.elf.size} bytes, {out.prog.numSlots} slots, {frameWords f} frame words, entry {out.prog.entryPc}, stepBound {bound} -> {path}, {path}.stepbound"
     pure 0
 
 /-- Load `elf`, run it from `MainnetBench.scenarioVm` on `input` with `cuLimit` compute units, and
@@ -137,8 +138,9 @@ def runElf (label : String) (f? : Option LcnfFun) (weth : Bool) (elf input : Byt
   if weth then
     IO.println s!"  holder balance {readU256 st'.mem.input.data 10464}, recipient balance {readU256 st'.mem.input.data 20864}"
   if let some f := f? then
-    let res := evalLcnfFun 100000 f [0x400000000] st0.mem
-    IO.println s!"  evalLcnfFun: {outcomeName res}; run matches it: {outcomeMatchB res code st'}"
+    let k := frameWords f
+    let res := evalLcnfFun 100000 f [0x400000000] (frameMask k st0.mem)
+    IO.println s!"  evalLcnfFun: {outcomeName res}; run matches it: {outcomeMatchB k res code st'}"
 
 def runCmd (name elfPath inputPath : String) (cuLimit : Nat) : IO UInt32 := do
   let f? := programs.lookup name

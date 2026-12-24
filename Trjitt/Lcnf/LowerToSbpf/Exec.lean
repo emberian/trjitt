@@ -5,9 +5,10 @@ import Trjitt.Lcnf.LowerToSbpf.Compile
 
 `CodeAt prog pc code` says `code` sits in `prog` at `pc`. `ExecSteps` runs straight-line code for
 a fixed number of steps to a state satisfying a predicate; `ReachesHalt` runs to a halt.
-`stepInsn_at` unfolds one step. The lemmas here run `emitLoadU64`, `emitLoadArg` and the
-parallel moves `emitArgParallelMoves` (the bridge from `Trjitt.Lcnf.ParallelMoves` to
-`Sbpf.runFuel`).
+`stepInsn_at` unfolds one step. `locVal st l` is the content of location `l`, a register or a word of
+the stack frame, and `Kept k D st st'` says that a run changed no location but those of `D` and
+nothing the source program can see. The lemmas here run the emitters, down to the parallel moves of
+jumps (`emitArgMoves`, over `Trjitt.Lcnf.ParallelMoves`).
 -/
 
 namespace Trjitt.Lcnf
@@ -167,11 +168,6 @@ theorem CodeAt.singleton {prog : VerifiedProgram} {pc0 : Nat} {i : Insn}
 @[simp] theorem length_emitLoadU64 (dst : Reg) (v : UInt64) : (emitLoadU64 dst v).length = 1 := by
   unfold emitLoadU64
   by_cases h : sext32To64 (Int32.ofUInt32 v.toUInt32) == v <;> simp [h]
-
-@[simp] theorem length_emitPostFix : ∀ pf : List (Reg × PostFixOp), (emitPostFix pf).length = pf.length
-  | [] => rfl
-  | (_, .copyFrom _) :: rest => by simp [emitPostFix, length_emitPostFix rest]
-  | (_, .loadImm _) :: rest => by simp [emitPostFix, length_emitPostFix rest]; omega
 
 theorem length_le_slotsLen : ∀ l : List Insn, l.length ≤ slotsLen l
   | [] => Nat.le_refl 0
@@ -407,16 +403,101 @@ theorem exec_emitLoadU64 {prog : VerifiedProgram} {st : VmState}
     · exact vmState_getReg_setReg_self _ dst v hdst
     · intro r hr; exact vmState_getReg_setReg_ne _ dst r v hr
 
-/-- Register-file agreement between imperative scalar environment `impEnv`, `regMap`, and `VmState`. -/
+/-! ### 7. Locations -/
+
+/-- The content of a location. -/
+def locVal (st : VmState) (l : Nat) : UInt64 :=
+  if l < 10 then st.getReg (locReg l) else slotVal st.mem (l - 10)
+
+theorem locVal_reg {st : VmState} {l : Nat} (h : l < 10) : locVal st l = st.getReg (locReg l) := by
+  simp [locVal, h]
+
+theorem locVal_word {st : VmState} {l : Nat} (h : ¬ l < 10) :
+    locVal st l = slotVal st.mem (l - 10) := by
+  simp [locVal, h]
+
+theorem locReg_toNat {l : Nat} (h : l < 10) : (locReg l).toNat = l :=
+  uint8_ofNat_toNat_lt (by omega)
+
+theorem locReg_ne {l : Nat} {r : Reg} (h : l < 10) (hr : r.toNat ≠ l) : locReg l ≠ r :=
+  fun he => hr (by rw [← he, locReg_toNat h])
+
+theorem locOk_iff {k : Nat} {l : Nat} : locOk k l = true ↔ l < 8 ∨ (10 ≤ l ∧ l < 10 + k) := by
+  simp [locOk]
+
+/-- What a compiled function needs of the machine: eleven registers and, when it keeps `k ≠ 0` words
+    in the frame, the frame of the runtime with `r10` at its end. -/
+structure Ready (k : Nat) (st : VmState) : Prop where
+  size : 11 ≤ st.regs.size
+  mem : FrameOk k st.mem
+  fp : k = 0 ∨ st.getReg 10 = entryFp
+
+/-- From `st` to `st'` nothing changed that the source program can see, and no location but those
+    of `D`. -/
+structure Kept (k : Nat) (D : List Nat) (st st' : VmState) : Prop where
+  mask : frameMask k st'.mem = frameMask k st.mem
+  mem : FrameOk k st.mem → FrameOk k st'.mem
+  fp : st'.getReg 10 = st.getReg 10
+  locs : ∀ l, locOk k l = true → l ∉ D → locVal st' l = locVal st l
+
+theorem Kept.ready {k : Nat} {D : List Nat} {st st' : VmState} (h : Kept k D st st')
+    (hs : st'.regs.size = st.regs.size) (hr : Ready k st) : Ready k st' :=
+  ⟨by rw [hs]; exact hr.size, h.mem hr.mem, by rw [h.fp]; exact hr.fp⟩
+
+theorem Kept.trans {k : Nat} {D D' : List Nat} {a b c : VmState} (h1 : Kept k D a b)
+    (h2 : Kept k D' b c) (hs : ∀ l ∈ D', l ∈ D) : Kept k D a c :=
+  ⟨h2.mask.trans h1.mask, fun h => h2.mem (h1.mem h), h2.fp.trans h1.fp, fun l hl hn =>
+    (h2.locs l hl fun hm => hn (hs l hm)).trans (h1.locs l hl hn)⟩
+
+theorem Kept.mono {k : Nat} {D D' : List Nat} {a b : VmState} (h : Kept k D a b)
+    (hs : ∀ l ∈ D, l ∈ D') : Kept k D' a b :=
+  ⟨h.mask, h.mem, h.fp, fun l hl hn => h.locs l hl fun hm => hn (hs l hm)⟩
+
+/-- A run that changed only the scratch registers. -/
+theorem Kept.of_scratch {k : Nat} {st st' : VmState} (hm : st'.mem = st.mem)
+    (hr : ∀ r : Reg, r ≠ 8 → r ≠ 9 → st'.getReg r = st.getReg r) : Kept k [] st st' := by
+  refine ⟨by rw [hm], fun h => by rw [hm]; exact h, hr 10 (by decide) (by decide), fun l hl _ => ?_⟩
+  by_cases h10 : l < 10
+  · rw [locVal_reg h10, locVal_reg h10]
+    have h8 : l < 8 := by rcases locOk_iff.mp hl with h | h <;> omega
+    exact hr _ (locReg_ne h10 (by simp; omega)) (locReg_ne h10 (by simp; omega))
+  · rw [locVal_word h10, locVal_word h10, hm]
+
+/-- A run that changed the scratch registers and `dstReg l`. -/
+theorem Kept.of_dst {k : Nat} {l : Nat} {st st' : VmState} (hl : locOk k l = true)
+    (hm : st'.mem = st.mem)
+    (hr : ∀ r : Reg, r ≠ 8 → r ≠ 9 → r ≠ dstReg l → st'.getReg r = st.getReg r) :
+    Kept k [l] st st' := by
+  have hd10 : (10 : Reg) ≠ dstReg l := by
+    unfold dstReg
+    split
+    · rename_i h; exact (locReg_ne h (by simp; omega)).symm
+    · decide
+  refine ⟨by rw [hm], fun h => by rw [hm]; exact h, hr 10 (by decide) (by decide) hd10,
+    fun x hx hn => ?_⟩
+  by_cases h10 : x < 10
+  · rw [locVal_reg h10, locVal_reg h10]
+    have h8 : x < 8 := by rcases locOk_iff.mp hx with h | h <;> omega
+    refine hr _ (locReg_ne h10 (by simp; omega)) (locReg_ne h10 (by simp; omega)) ?_
+    unfold dstReg
+    split
+    · rename_i h
+      refine locReg_ne h10 ?_
+      rw [locReg_toNat h]
+      exact fun he => hn (by simp [he])
+    · exact locReg_ne h10 (by simp; omega)
+  · rw [locVal_word h10, locVal_word h10, hm]
+
+/-- Agreement between the imperative scalar environment, the location map and the machine. -/
 def RegsAgree (impEnv : ImpEnv) (regMap : RegMap) (vm : VmState) : Prop :=
-  ∀ id r, regMapLookup regMap id = some r →
-    ∃ v, impEnv id = some v ∧ vm.getReg r = v
+  ∀ id l, regMapLookup regMap id = some l →
+    ∃ v, impEnv id = some v ∧ locVal vm l = v
 
-/-- Every register bound in `regMap` lies in `r0..r6`. -/
-def RegMapWf (regMap : RegMap) : Prop :=
-  ∀ p ∈ regMap, p.2.toNat < 7
+/-- Every location bound in `regMap` is valid. -/
+def RegMapWf (k : Nat) (regMap : RegMap) : Prop :=
+  ∀ p ∈ regMap, locOk k p.2 = true
 
-theorem regMapLookup_mem {m : RegMap} {id : Nat} {r : Reg}
+theorem regMapLookup_mem {m : RegMap} {id : Nat} {r : Nat}
     (h : regMapLookup m id = some r) : (id, r) ∈ m := by
   unfold regMapLookup at h
   cases hf : m.find? (fun p => p.1 == id) with
@@ -427,11 +508,7 @@ theorem regMapLookup_mem {m : RegMap} {id : Nat} {r : Reg}
     have hp1 : p.1 = id := by simpa using List.find?_some hf
     cases p; simp only at hp1 h; subst hp1; subst h; exact hmem
 
-theorem regMapLookup_lt7 {m : RegMap} (hwf : RegMapWf m) {id : Nat} {r : Reg}
-    (h : regMapLookup m id = some r) : r.toNat < 7 :=
-  hwf (id, r) (regMapLookup_mem h)
-
-theorem regMapLookup_filter_key (m : RegMap) (pred : Nat → Bool) (id : Nat) (r : Reg)
+theorem regMapLookup_filter_key (m : RegMap) (pred : Nat → Bool) (id : Nat) (r : Nat)
     (h : regMapLookup (m.filter (fun p => pred p.1)) id = some r) :
     pred id = true ∧ regMapLookup m id = some r := by
   induction m with
@@ -463,59 +540,34 @@ theorem regMapLookup_filter_key (m : RegMap) (pred : Nat → Bool) (id : Nat) (r
         simp only [hmatch]
         exact ⟨hpId, htl⟩
 
-theorem regMapLookup_cons_ne {id k : Nat} {r : Reg} {m : RegMap} (hne : id ≠ k) :
+theorem regMapLookup_cons_ne {id k : Nat} {r : Nat} {m : RegMap} (hne : id ≠ k) :
     regMapLookup ((k, r) :: m) id = regMapLookup m id := by
   have hbeq : (k == id) = false := beq_eq_false_iff_ne.mpr (Ne.symm hne)
   simp [regMapLookup, hbeq]
 
-theorem exec_emitLoadArg {prog : VerifiedProgram} {st : VmState}
-    {impEnv : ImpEnv} {regMap : RegMap} {dst : Reg} {a : LcnfArg} {insns : List Insn} {v : UInt64}
-    (hagree : RegsAgree impEnv regMap st)
-    (heval : evalImpArg impEnv a = some v)
-    (hemit : emitLoadArg dst regMap a = .ok insns)
-    (hcode : CodeAt prog st.pc insns)
-    (hdst : dst.toNat < st.regs.size) :
-    ExecSteps prog insns.length st (fun st' =>
-      st'.pc = st.pc + slotsLen insns ∧
-      st'.mem = st.mem ∧
-      st'.getReg dst = v ∧
-      ∀ r, r ≠ dst → st'.getReg r = st.getReg r) := by
-  cases a with
-  | var id =>
-    simp only [emitLoadArg] at hemit
-    cases hlu : regMapLookup regMap id with
-    | none => simp [hlu] at hemit
-    | some r =>
-      simp only [hlu] at hemit
-      obtain ⟨v', hv', hreg⟩ := hagree id r hlu
-      simp only [evalImpArg] at heval
-      rw [hv', Option.some.injEq] at heval
-      subst heval
-      by_cases hrd : r = dst
-      · subst hrd
-        simp only [beq_self_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hemit
-        subst hemit
-        exact ExecSteps.refl prog st ⟨by simp, rfl, hreg, fun _ _ => rfl⟩
-      · have hbeq : (r == dst) = false := beq_eq_false_iff_ne.mpr hrd
-        simp only [hbeq, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hemit
-        subst hemit
-        obtain ⟨_, hpc, hinsn⟩ := CodeAt.singleton hcode
-        refine ExecSteps.step1 hpc hinsn (st' := { (({ st with cu := st.cu - 1 } : VmState).setReg dst (st.getReg r)) with pc := st.pc + 1 }) ?_
-        intro hcu
-        have hs := stepInsn_at hcu hpc hinsn
-        simp only [evalAlu64] at hs
-        refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, rfl, rfl, ?_, ?_⟩
-        · rw [← hreg]; exact vmState_getReg_setReg_self _ dst _ hdst
-        · intro r' hr'; exact vmState_getReg_setReg_ne _ dst r' _ hr'
-  | litU64 u =>
-    simp only [emitLoadArg, pure, Except.pure, Except.ok.injEq] at hemit
-    simp only [evalImpArg, Option.some.injEq] at heval
-    subst hemit; subst heval
-    have hlen1 : (emitLoadU64 dst u).length = 1 := by
-      exact emitLoadU64_length _ _
-    rw [hlen1]
-    exact exec_emitLoadU64 hcode hdst
-  | erased => simp [emitLoadArg] at hemit
+
+theorem regMapLookup_ok {k : Nat} {m : RegMap} (hwf : RegMapWf k m) {id : Nat} {l : Nat}
+    (h : regMapLookup m id = some l) : locOk k l = true :=
+  hwf (id, l) (regMapLookup_mem h)
+
+/-- A variable argument has its value in its location. -/
+theorem RegsAgree.var {impEnv : ImpEnv} {regMap : RegMap} {st : VmState} {id : Nat} {l : Nat}
+    {v : UInt64} (h : RegsAgree impEnv regMap st) (hl : regMapLookup regMap id = some l)
+    (hv : evalImpArg impEnv (.var id) = some v) : locVal st l = v := by
+  obtain ⟨v', h1, h2⟩ := h id l hl
+  simp only [evalImpArg] at hv
+  rw [h1, Option.some.injEq] at hv
+  exact h2.trans hv
+
+theorem RegsAgree.kept {k : Nat} {D : List Nat} {impEnv : ImpEnv} {regMap : RegMap}
+    {st st' : VmState} (h : RegsAgree impEnv regMap st) (hwf : RegMapWf k regMap)
+    (hk : Kept k D st st') (hd : ∀ p ∈ regMap, p.2 ∉ D) : RegsAgree impEnv regMap st' :=
+  fun id l hl => by
+    obtain ⟨v, h1, h2⟩ := h id l hl
+    have hm := regMapLookup_mem hl
+    exact ⟨v, h1, (hk.locs l (hwf _ hm) (hd _ hm)).trans h2⟩
+
+/-! ### 8. Instructions -/
 
 /-- One step of an instruction that writes `v` into `d` and moves to `p`. -/
 theorem ExecSteps.step_setReg {prog : VerifiedProgram} {st : VmState} {insn : Insn}
@@ -636,58 +688,6 @@ theorem exec_aluInsn_none {prog : VerifiedProgram} {st : VmState} {w : AluWidth}
     simp only [AluWidth.insn, hev']
     exact ⟨_, rfl, trivial⟩
 
-/-- Running the instructions of `argReg scratch regMap a` leaves the value of `a` in the
-    returned register and changes no register but `scratch`. -/
-theorem exec_argReg {prog : VerifiedProgram} {st : VmState}
-    {impEnv : ImpEnv} {regMap : RegMap} {scratch : Reg} {a : LcnfArg}
-    {pre : List Insn} {r : Reg} {v : UInt64}
-    (hagree : RegsAgree impEnv regMap st)
-    (heval : evalImpArg impEnv a = some v)
-    (hemit : argReg scratch regMap a = .ok (pre, r))
-    (hcode : CodeAt prog st.pc pre)
-    (hsc : scratch.toNat < st.regs.size) :
-    ExecSteps prog pre.length st (fun st' =>
-      st'.pc = st.pc + slotsLen pre ∧ st'.mem = st.mem ∧ st'.getReg r = v ∧
-      ∀ x, x ≠ scratch → st'.getReg x = st.getReg x) := by
-  cases a with
-  | var id =>
-    simp only [argReg] at hemit
-    cases hlu : regMapLookup regMap id with
-    | none => simp [hlu, throw, throwThe, MonadExceptOf.throw] at hemit
-    | some r' =>
-      simp only [hlu, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
-      obtain ⟨rfl, rfl⟩ := hemit
-      obtain ⟨v', hv', hreg⟩ := hagree id r' hlu
-      simp only [evalImpArg] at heval
-      rw [hv', Option.some.injEq] at heval
-      subst heval
-      exact ExecSteps.refl prog st ⟨by simp, rfl, hreg, fun _ _ => rfl⟩
-  | litU64 u =>
-    simp only [argReg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
-    obtain ⟨rfl, rfl⟩ := hemit
-    simp only [evalImpArg, Option.some.injEq] at heval
-    subst heval
-    rw [emitLoadU64_length]
-    exact exec_emitLoadU64 hcode hsc
-  | erased => simp [argReg, throw, throwThe, MonadExceptOf.throw] at hemit
-
-/-- The register `argReg scratch regMap a` returns is `scratch` or a register of `regMap`. -/
-theorem argReg_reg {scratch : Reg} {regMap : RegMap} {a : LcnfArg} {pre : List Insn} {r : Reg}
-    (hwf : RegMapWf regMap) (hemit : argReg scratch regMap a = .ok (pre, r)) :
-    r = scratch ∨ (r.toNat < 7 ∧ pre = []) := by
-  cases a with
-  | var id =>
-    simp only [argReg] at hemit
-    cases hlu : regMapLookup regMap id with
-    | none => simp [hlu, throw, throwThe, MonadExceptOf.throw] at hemit
-    | some r' =>
-      simp only [hlu, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
-      obtain ⟨rfl, rfl⟩ := hemit
-      exact Or.inr ⟨regMapLookup_lt7 hwf hlu, rfl⟩
-  | litU64 u =>
-    simp only [argReg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
-    exact Or.inl hemit.2.symm
-  | erased => simp [argReg, throw, throwThe, MonadExceptOf.throw] at hemit
 
 /-- The value a compare reads for its right operand. -/
 def CmpSrc.val (st : VmState) : CmpSrc → UInt64
@@ -710,1082 +710,632 @@ theorem exec_jccInsn {prog : VerifiedProgram} {st : VmState} {cond : JmpCond} {r
   rw [stepInsn_at hcu hpc hinsn, ← jumpTargetPc_fwd_of_checked (pc := st.pc) hoff]
   cases src <;> rfl
 
-theorem allocFreeReg_spec {used : List Reg} {r : Reg} (h : allocFreeReg used = some r) :
-    r.toNat < 7 ∧ r ∉ used := by
-  unfold allocFreeReg at h
-  have hmem := List.mem_of_find?_eq_some h
-  have hpred := List.find?_some h
-  simp only [Bool.not_eq_true'] at hpred
-  have hnot : r ∉ used := by
-    intro hm
-    have hc : used.contains r = true := List.elem_iff.mpr hm
-    rw [hc] at hpred; cases hpred
-  have hlt : r.toNat < 7 := by
-    simp only [userRegs, List.mem_cons, List.not_mem_nil, or_false] at hmem
-    rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-  exact ⟨hlt, hnot⟩
 
-theorem allocFreeRegs_spec :
-    ∀ {k : Nat} {used : List Reg} {rs : List Reg},
-      allocFreeRegs k used = some rs →
-      rs.length = k ∧
-      (∀ r ∈ rs, r.toNat < 7 ∧ r ∉ used) ∧
-      noDupNat (rs.map (·.toNat)) = true
-  | 0, _, _, h => by
-    simp only [allocFreeRegs, Option.some.injEq] at h
-    subst h
-    exact ⟨rfl, (fun _ hm => by cases hm), rfl⟩
-  | k + 1, used, rs, h => by
-    simp only [allocFreeRegs, bind, Option.bind] at h
-    cases hr : allocFreeReg used with
-    | none => simp [hr] at h
-    | some r =>
-      simp only [hr] at h
-      cases hrs : allocFreeRegs k (r :: used) with
-      | none => simp [hrs] at h
-      | some rest =>
-        simp only [hrs, pure, Option.some.injEq] at h
-        subst h
-        obtain ⟨hrLt, hrNotUsed⟩ := allocFreeReg_spec hr
-        obtain ⟨hlen, hall, hnd⟩ := allocFreeRegs_spec hrs
-        refine ⟨by simp [hlen], ?_, ?_⟩
-        · intro x hx
-          rcases List.mem_cons.mp hx with rfl | hx'
-          · exact ⟨hrLt, hrNotUsed⟩
-          · obtain ⟨hxLt, hxNot⟩ := hall x hx'
-            exact ⟨hxLt, fun hm => hxNot (List.mem_cons_of_mem r hm)⟩
-        · simp only [List.map_cons, noDupNat, Bool.and_eq_true, Bool.not_eq_true',
-            list_contains_false_iff]
-          refine ⟨?_, hnd⟩
-          intro hm
-          rcases List.mem_map.mp hm with ⟨x, hx, hxeq⟩
-          have hxEqR : x = r := UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hxeq)
-          subst hxEqR
-          exact (hall x hx).2 (List.mem_cons_self ..)
+/-- The ALU instruction `d := d op imm` when it computes `v`. -/
+theorem exec_immInsn {prog : VerifiedProgram} {st : VmState} {w : AluWidth} {aop : AluOp}
+    {d : Reg} {i : Int32} {v : UInt64}
+    (hcode : CodeAt prog st.pc [w.immInsn aop d i]) (hd : d.toNat < st.regs.size)
+    (hev : w.evalImm aop (st.getReg d) i = some v) :
+    ExecSteps prog 1 st (fun st' => st'.pc = st.pc + 1 ∧ st'.mem = st.mem ∧
+      st'.getReg d = v ∧ ∀ r, r ≠ d → st'.getReg r = st.getReg r) := by
+  obtain ⟨hver, hpc, hinsn⟩ := CodeAt.singleton hcode
+  refine ExecSteps.step_setReg hpc hinsn hd fun hcu => ?_
+  rw [stepInsn_at hcu hpc hinsn]
+  cases w with
+  | w64 =>
+    have hev' : evalAlu64 prog.version aop true (({ st with cu := st.cu - 1 } : VmState).getReg d)
+        (sext32To64 i) = some v := by rw [hver]; exact hev
+    simp only [AluWidth.immInsn, hev', Insn.slots]
+  | w32 =>
+    have hev' : evalAlu32 prog.version aop true (({ st with cu := st.cu - 1 } : VmState).getReg d)
+        (sext32To64 i) = some v := by rw [hver]; exact hev
+    simp only [AluWidth.immInsn, hev', Insn.slots]
 
-/-! ### 7. Bridge from `Trjitt.Lcnf.ParallelMoves` to `Sbpf.runFuel` -/
+/-- A load that succeeds. -/
+theorem exec_ldx {prog : VerifiedProgram} {st : VmState} {w : MemWidth} {d s : Reg} {off : Int16}
+    {v : UInt64} (hcode : CodeAt prog st.pc [.ldx w d s off]) (hd : d.toNat < st.regs.size)
+    (hld : st.mem.load w (effMemAddr (st.getReg s) off) = some v) :
+    ExecSteps prog 1 st (fun st' => st'.pc = st.pc + 1 ∧ st'.mem = st.mem ∧
+      st'.getReg d = v ∧ ∀ r, r ≠ d → st'.getReg r = st.getReg r) := by
+  obtain ⟨_, hpc, hinsn⟩ := CodeAt.singleton hcode
+  refine ExecSteps.step_setReg hpc hinsn hd fun hcu => ?_
+  have hs := stepInsn_at hcu hpc hinsn
+  simp only [GuestMem.loadWithCfg, CodeAt.noGaps hcode, Bool.not_false, ↓reduceIte] at hs
+  rw [hs]
+  have hld' : ({ st with cu := st.cu - 1 } : VmState).mem.load w
+      (({ st with cu := st.cu - 1 } : VmState).getReg s + Int64.toUInt64 (Int64.ofInt off.toInt)) =
+      some v := hld
+  simp only [hld', Insn.slots]
 
-/-- Projection of registers `r0..r9` of `VmState` into `ParallelMoves.SlotEnv`. -/
-def vmToSlotEnv (vm : VmState) : SlotEnv :=
-  fun k => if k < 10 then some (vm.getReg (UInt8.ofNat k)) else none
+/-- A load that faults. -/
+theorem exec_ldx_none {prog : VerifiedProgram} {st : VmState} {w : MemWidth} {d s : Reg}
+    {off : Int16} (hcode : CodeAt prog st.pc [.ldx w d s off])
+    (hld : st.mem.load w (effMemAddr (st.getReg s) off) = none) :
+    ReachesHalt prog 1 st .accessViolation (fun _ => True) := by
+  obtain ⟨_, hpc, hinsn⟩ := CodeAt.singleton hcode
+  refine ReachesHalt.step1 fun hcu => ?_
+  have hs := stepInsn_at hcu hpc hinsn
+  simp only [GuestMem.loadWithCfg, CodeAt.noGaps hcode, Bool.not_false, ↓reduceIte] at hs
+  rw [hs]
+  have hld' : ({ st with cu := st.cu - 1 } : VmState).mem.load w
+      (({ st with cu := st.cu - 1 } : VmState).getReg s + Int64.toUInt64 (Int64.ofInt off.toInt)) =
+      none := hld
+  simp only [hld']
+  exact ⟨_, rfl, trivial⟩
 
-private def PMOpsBounded (st : PMState) : Prop :=
-  (∀ j (hj : j < st.curSrc.size), st.curSrc[j] < st.curTop) ∧
-  (∀ i (hi : i < st.ops.size),
-    match st.ops[i] with | .mov d s => d < st.curTop ∧ s < st.curTop)
+/-- What a store instruction writes: a register or an immediate. -/
+def storeInsn (w : MemWidth) (a : Reg) (off : Int16) : CmpSrc → Insn
+  | .reg r => .stx w a r off
+  | .imm i => .stImm w a off i
 
-private theorem drainChain_opsBounded (fromSlot n : Nat) :
-    ∀ (fuel j : Nat) (st : PMState),
-      fromSlot + st.curSrc.size ≤ st.curTop →
-      PMOpsBounded st →
-      let st' := drainChain fromSlot n fuel j st
-      st'.curTop = st.curTop ∧ st'.curSrc.size = st.curSrc.size ∧ PMOpsBounded st' := by
-  intro fuel
-  induction fuel with
-  | zero => intro _ st _ hb; exact ⟨rfl, rfl, hb⟩
-  | succ f ih =>
-    intro j st htop hb
-    unfold drainChain
-    dsimp only
-    split
-    · rename_i hj
-      split
-      · exact ⟨rfl, rfl, hb⟩
-      · have hdLt : fromSlot + j < st.curTop := by omega
-        have hsLt : st.curSrc[j]'hj < st.curTop := hb.1 j hj
-        have hcur1 : ∀ m (hm : m < (st.curSrc.set j (fromSlot + j) hj).size),
-            (st.curSrc.set j (fromSlot + j) hj)[m]'hm < st.curTop := by
-          intro m hm
-          by_cases hmj : m = j
-          · subst hmj; rw [Array.getElem_set_self]; exact hdLt
-          · rw [Array.getElem_set_ne hj (by rw [Array.size_set] at hm; exact hm) (Ne.symm hmj)]
-            exact hb.1 m (by rw [Array.size_set] at hm; exact hm)
-        have hops1 : ∀ i (hi : i < (st.ops.push (.mov (fromSlot + j) (st.curSrc[j]'hj))).size),
-            match (st.ops.push (.mov (fromSlot + j) (st.curSrc[j]'hj)))[i]'hi with
-            | .mov d s => d < st.curTop ∧ s < st.curTop := by
-          intro i hi
-          rw [Array.size_push] at hi
-          by_cases hlt : i < st.ops.size
-          · rw [Array.getElem_push_lt hlt]; exact hb.2 i hlt
-          · have heq : i = st.ops.size := by omega
-            subst heq; rw [Array.getElem_push_eq]; exact ⟨hdLt, hsLt⟩
-        split
-        · have hsub := ih (st.curSrc[j]'hj - fromSlot)
-            { st with curSrc := st.curSrc.set j (fromSlot + j) hj,
-                      byArr := st.byArr.setIfInBounds (st.curSrc[j]'hj - fromSlot) n,
-                      ops := st.ops.push (.mov (fromSlot + j) (st.curSrc[j]'hj)) }
-            (by simpa [Array.size_set] using htop) ⟨hcur1, hops1⟩
-          simpa [Array.size_set] using hsub
-        · exact ⟨rfl, by simp, hcur1, hops1⟩
-    · exact ⟨rfl, rfl, hb⟩
+/-- A store that succeeds. -/
+theorem exec_store {prog : VerifiedProgram} {st : VmState} {w : MemWidth} {a : Reg} {off : Int16}
+    {src : CmpSrc} {m' : GuestMem} (hcode : CodeAt prog st.pc [storeInsn w a off src])
+    (hst : st.mem.store w (effMemAddr (st.getReg a) off) (src.val st) = some m') :
+    ExecSteps prog 1 st (fun st' => st'.pc = st.pc + 1 ∧ st'.mem = m' ∧
+      ∀ r, st'.getReg r = st.getReg r) := by
+  obtain ⟨_, hpc, hinsn⟩ := CodeAt.singleton hcode
+  refine ExecSteps.step1 hpc hinsn
+    (st' := { st with cu := st.cu - 1, mem := m', pc := st.pc + 1 }) fun hcu => ?_
+  refine ⟨?_, rfl, rfl, rfl, rfl, rfl, fun _ => rfl⟩
+  have hs := stepInsn_at hcu hpc hinsn
+  cases src with
+  | reg r =>
+    simp only [storeInsn, GuestMem.storeWithCfg, CodeAt.noGaps hcode, Bool.not_false, ↓reduceIte] at hs
+    rw [hs]
+    have hst' : ({ st with cu := st.cu - 1 } : VmState).mem.store w
+        (({ st with cu := st.cu - 1 } : VmState).getReg a + Int64.toUInt64 (Int64.ofInt off.toInt))
+        (({ st with cu := st.cu - 1 } : VmState).getReg r) = some m' := hst
+    simp only [hst', Insn.slots]
+  | imm i =>
+    simp only [storeInsn, GuestMem.storeWithCfg, CodeAt.noGaps hcode, Bool.not_false, ↓reduceIte] at hs
+    rw [hs]
+    have hst' : ({ st with cu := st.cu - 1 } : VmState).mem.store w
+        (({ st with cu := st.cu - 1 } : VmState).getReg a + Int64.toUInt64 (Int64.ofInt off.toInt))
+        (sext32To64 i) = some m' := hst
+    simp only [hst', Insn.slots]
 
-private theorem phase1Aux_opsBounded (fromSlot n : Nat) :
-    ∀ (k : Nat) (st : PMState),
-      fromSlot + st.curSrc.size ≤ st.curTop →
-      PMOpsBounded st →
-      let st' := phase1Aux fromSlot n k st
-      st'.curTop = st.curTop ∧ st'.curSrc.size = st.curSrc.size ∧ PMOpsBounded st' := by
-  intro k
-  induction k with
-  | zero => intro st _ hb; exact ⟨rfl, rfl, hb⟩
-  | succ k ih =>
-    intro st htop hb
-    obtain ⟨ht1, hs1, hb1⟩ := ih st htop hb
-    unfold phase1Aux
-    generalize hst1 : phase1Aux fromSlot n k st = st1 at ht1 hs1 hb1 ⊢
-    dsimp only
-    split
-    · split
-      · obtain ⟨ht2, hs2, hb2⟩ := drainChain_opsBounded fromSlot n n k st1 (by omega) hb1
-        exact ⟨ht2.trans ht1, hs2.trans hs1, hb2⟩
-      · exact ⟨ht1, hs1, hb1⟩
-    · exact ⟨ht1, hs1, hb1⟩
+/-- A store that faults. -/
+theorem exec_store_none {prog : VerifiedProgram} {st : VmState} {w : MemWidth} {a : Reg}
+    {off : Int16} {src : CmpSrc} (hcode : CodeAt prog st.pc [storeInsn w a off src])
+    (hst : st.mem.store w (effMemAddr (st.getReg a) off) (src.val st) = none) :
+    ReachesHalt prog 1 st .accessViolation (fun _ => True) := by
+  obtain ⟨_, hpc, hinsn⟩ := CodeAt.singleton hcode
+  refine ReachesHalt.step1 fun hcu => ?_
+  have hs := stepInsn_at hcu hpc hinsn
+  cases src with
+  | reg r =>
+    simp only [storeInsn, GuestMem.storeWithCfg, CodeAt.noGaps hcode, Bool.not_false, ↓reduceIte] at hs
+    rw [hs]
+    have hst' : ({ st with cu := st.cu - 1 } : VmState).mem.store w
+        (({ st with cu := st.cu - 1 } : VmState).getReg a + Int64.toUInt64 (Int64.ofInt off.toInt))
+        (({ st with cu := st.cu - 1 } : VmState).getReg r) = none := hst
+    simp only [hst']
+    exact ⟨_, rfl, trivial⟩
+  | imm i =>
+    simp only [storeInsn, GuestMem.storeWithCfg, CodeAt.noGaps hcode, Bool.not_false, ↓reduceIte] at hs
+    rw [hs]
+    have hst' : ({ st with cu := st.cu - 1 } : VmState).mem.store w
+        (({ st with cu := st.cu - 1 } : VmState).getReg a + Int64.toUInt64 (Int64.ofInt off.toInt))
+        (sext32To64 i) = none := hst
+    simp only [hst']
+    exact ⟨_, rfl, trivial⟩
 
-private theorem drainChain_byArr_size (fromSlot n : Nat) :
-    ∀ (fuel' j' : Nat) (s0 : PMState),
-      (drainChain fromSlot n fuel' j' s0).byArr.size = s0.byArr.size
-  | 0, _, _ => rfl
-  | ff + 1, j', s0 => by
-    unfold drainChain; dsimp only
-    split
-    · split
-      · rfl
-      · split
-        · rw [drainChain_byArr_size fromSlot n ff]; simp [Array.size_setIfInBounds]
-        · rfl
-    · rfl
+/-! ### 9. Frame words, operands and constants -/
 
-private theorem phase2Aux_opsBounded (fromSlot n : Nat) :
-    ∀ (k : Nat) (st : PMState),
-      st.byArr.size = st.curSrc.size →
-      fromSlot + st.curSrc.size ≤ st.curTop →
-      PMOpsBounded st →
-      let st' := phase2Aux fromSlot n k st
-      st.curTop ≤ st'.curTop ∧ st'.curSrc.size = st.curSrc.size ∧
-        st'.byArr.size = st.byArr.size ∧ PMOpsBounded st' := by
-  intro k
-  induction k with
-  | zero => intro st _ _ hb; exact ⟨Nat.le_refl _, rfl, rfl, hb⟩
-  | succ k ih =>
-    intro st hby htop hb
-    obtain ⟨ht1, hs1, hby1, hb1⟩ := ih st hby htop hb
-    unfold phase2Aux
-    generalize hst1 : phase2Aux fromSlot n k st = st1 at ht1 hs1 hby1 hb1 ⊢
-    by_cases hk : k < st1.byArr.size
-    · simp only [hk, ↓reduceDIte]
-      by_cases hr : st1.byArr[k]'hk < n
-      · simp only [hr, ↓reduceIte]
-        let tmp := st1.curTop
-        have hcurMid : ∀ m (hm : m < (st1.curSrc.setIfInBounds (st1.byArr[k]'hk) tmp).size),
-            (st1.curSrc.setIfInBounds (st1.byArr[k]'hk) tmp)[m]'hm < tmp + 1 := by
-          intro m hm
-          have hm0 : m < st1.curSrc.size := by simpa [Array.size_setIfInBounds] using hm
-          by_cases hrin : st1.byArr[k]'hk < st1.curSrc.size
-          · simp only [Array.setIfInBounds, hrin, ↓reduceDIte]
-            by_cases hmr : m = st1.byArr[k]'hk
-            · subst hmr; rw [Array.getElem_set_self]; omega
-            · rw [Array.getElem_set_ne hrin hm0 (Ne.symm hmr)]
-              have := hb1.1 m hm0; omega
-          · simp only [Array.setIfInBounds, hrin, ↓reduceDIte]
-            have := hb1.1 m hm0; omega
-        have hopsMid : ∀ i (hi : i < (st1.ops.push (.mov tmp (fromSlot + k))).size),
-            match (st1.ops.push (.mov tmp (fromSlot + k)))[i]'hi with
-            | .mov d s => d < tmp + 1 ∧ s < tmp + 1 := by
-          intro i hi
-          rw [Array.size_push] at hi
-          by_cases hlt : i < st1.ops.size
-          · rw [Array.getElem_push_lt hlt]
-            cases hop : st1.ops[i]'hlt with
-            | mov d s =>
-              have hds := hb1.2 i hlt
-              rw [hop] at hds
-              exact ⟨Nat.lt_succ_of_lt hds.1, Nat.lt_succ_of_lt hds.2⟩
-          · have heq : i = st1.ops.size := by omega
-            subst heq; rw [Array.getElem_push_eq]
-            exact ⟨Nat.lt_succ_self _, by show fromSlot + k < st1.curTop + 1; omega⟩
-        let stMid : PMState :=
-          { curSrc := st1.curSrc.setIfInBounds (st1.byArr[k]'hk) tmp
-            byArr := st1.byArr.set k n hk
-            curTop := tmp + 1
-            ops := st1.ops.push (.mov tmp (fromSlot + k)) }
-        obtain ⟨ht2, hs2, hb2⟩ := drainChain_opsBounded fromSlot n n k stMid
-          (by simp only [stMid, Array.size_setIfInBounds]; omega) ⟨hcurMid, hopsMid⟩
-        have hby2 : (drainChain fromSlot n n k stMid).byArr.size = st.byArr.size := by
-          rw [drainChain_byArr_size]; simp [stMid, hby1]
-        exact ⟨by dsimp only [stMid, tmp] at ht2; omega,
-               by simp only [stMid, Array.size_setIfInBounds] at hs2; exact hs2.trans hs1,
-               hby2, hb2⟩
-      · simp only [hr, ↓reduceIte]
-        obtain ⟨ht2, hs2, hb2⟩ := drainChain_opsBounded fromSlot n n k st1 (by omega) hb1
-        exact ⟨by omega, hs2.trans hs1, by rw [drainChain_byArr_size]; exact hby1, hb2⟩
-    · simp only [hk, ↓reduceDIte]
-      exact ⟨ht1, hs1, hby1, hb1⟩
+private theorem word_addr {k : Nat} {st : VmState} {l : Nat} (hr : Ready k st)
+    (hl : locOk k l = true) (h10 : ¬ l < 10) :
+    l - 10 < k ∧ effMemAddr (st.getReg 10) (slotOff (l - 10)) = slotAddr (l - 10) := by
+  have hlt : l - 10 < k := by rcases locOk_iff.mp hl with h | h <;> omega
+  refine ⟨hlt, ?_⟩
+  rcases hr.fp with h0 | hfp
+  · omega
+  · unfold effMemAddr
+    rw [hfp]
+    refine slotAddr_eq _ ?_
+    rcases hr.mem with h0 | ⟨h, _⟩ <;> omega
 
-private theorem initByAux_size (fromSlot : Nat) (src : Array Nat) :
-    ∀ k arr, (initByAux fromSlot src k arr).size = arr.size
-  | 0, _ => rfl
-  | k + 1, arr => by
-    unfold initByAux; dsimp only
-    split
-    · split
-      · simp [Array.size_setIfInBounds, initByAux_size fromSlot src k arr]
-      · exact initByAux_size fromSlot src k arr
-    · exact initByAux_size fromSlot src k arr
+theorem exec_frameLoad {prog : VerifiedProgram} {k : Nat} {st : VmState} {d : Reg} {l : Nat}
+    (hr : Ready k st) (hl : locOk k l = true) (h10 : ¬ l < 10) (hd : d.toNat < 10)
+    (hcode : CodeAt prog st.pc [frameLoad d l]) :
+    ExecSteps prog 1 st (fun st' => st'.pc = st.pc + 1 ∧ st'.mem = st.mem ∧
+      st'.getReg d = locVal st l ∧ ∀ r, r ≠ d → st'.getReg r = st.getReg r) := by
+  obtain ⟨hlt, ha⟩ := word_addr hr hl h10
+  refine exec_ldx hcode (by have := hr.size; omega) ?_
+  rw [ha, locVal_word h10]
+  exact load_slot hr.mem hlt
 
-private theorem emitParallelMoves_ops_lt {fromSlot top : Nat} {src : Array Nat}
-    (htop : fromSlot + src.size ≤ top)
-    (hsrc : ∀ j (hj : j < src.size), src[j] < top) :
-    let (ops, newTop) := emitParallelMoves fromSlot top src
-    ∀ op ∈ ops.toList, match op with | .mov d s => d < newTop ∧ s < newTop := by
-  dsimp only [emitParallelMoves]
-  let st0 : PMState := { curSrc := src, byArr := initBy fromSlot src, curTop := top, ops := #[] }
-  have hb0 : PMOpsBounded st0 := ⟨hsrc, fun _ hi => absurd hi (Nat.not_lt_zero _)⟩
-  have hby0 : st0.byArr.size = st0.curSrc.size := by
-    simp [st0, initBy, initByAux_size]
-  have hby1_size : ∀ (k : Nat) (s0 : PMState),
-      (phase1Aux fromSlot src.size k s0).byArr.size = s0.byArr.size := by
-    intro k; induction k with
-    | zero => intros; rfl
-    | succ kk ihk =>
-      intro s0; unfold phase1Aux
-      by_cases hk : kk < (phase1Aux fromSlot src.size kk s0).byArr.size
-      · simp only [hk, ↓reduceDIte]
-        by_cases hbe : ((phase1Aux fromSlot src.size kk s0).byArr[kk]'hk == src.size) = true
-        · simp only [hbe, ↓reduceIte]; rw [drainChain_byArr_size]; exact ihk s0
-        · simp only [hbe, ↓reduceIte]; exact ihk s0
-      · simp only [hk, ↓reduceDIte]; exact ihk s0
-  obtain ⟨ht1, hs1, hb1⟩ := phase1Aux_opsBounded fromSlot src.size src.size st0 htop hb0
-  obtain ⟨_, _, _, hb2⟩ := phase2Aux_opsBounded fromSlot src.size src.size
-    (phase1Aux fromSlot src.size src.size st0)
-    (by rw [hby1_size, hs1, hby0]) (by rw [ht1, hs1]; exact htop) hb1
-  intro op hop
-  obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hop)
-  exact hb2.2 i hi
+/-- Storing into a frame word changes that word and nothing else. -/
+theorem exec_wordStore {prog : VerifiedProgram} {k : Nat} {st : VmState} {l : Nat} {src : CmpSrc}
+    (hr : Ready k st) (hl : locOk k l = true) (h10 : ¬ l < 10)
+    (hcode : CodeAt prog st.pc [storeInsn .b8 10 (slotOff (l - 10)) src]) :
+    ExecSteps prog 1 st (fun st' => st'.pc = st.pc + 1 ∧ Kept k [l] st st' ∧
+      locVal st' l = src.val st ∧ ∀ r, st'.getReg r = st.getReg r) := by
+  obtain ⟨hlt, ha⟩ := word_addr hr hl h10
+  obtain ⟨m', h1, h2, h3, h4, h5⟩ := store_slot hr.mem hlt (src.val st)
+  refine ExecSteps.weaken (exec_store hcode (by rw [ha]; exact h1)) fun st' hP => ?_
+  obtain ⟨hpc, hm, hreg⟩ := hP
+  refine ⟨hpc, ⟨by rw [hm]; exact h2, fun _ => by rw [hm]; exact h3, hreg 10, fun x hx hn => ?_⟩,
+    by rw [locVal_word h10, hm]; exact h4, hreg⟩
+  by_cases hx10 : x < 10
+  · rw [locVal_reg hx10, locVal_reg hx10]; exact hreg _
+  · rw [locVal_word hx10, locVal_word hx10, hm]
+    have hxl : x ≠ l := fun he => hn (by simp [he])
+    exact h5 (x - 10) (by rcases locOk_iff.mp hx with h | h <;> omega) (by omega)
 
-/-- Execute a list of `ParallelMoves.MoveOp` (with all slots `< 10`) as sBPF `alu64Reg .mov`
-    instructions, proving exact agreement with `ParallelMoves.execMoves`! -/
-private theorem exec_moveOps_list {prog : VerifiedProgram} :
-    ∀ (ops : List MoveOp) (st : VmState),
-      11 ≤ st.regs.size →
-      (∀ op ∈ ops, match op with | .mov d s => d < 10 ∧ s < 10) →
-      CodeAt prog st.pc (ops.map moveOpToSbpf) →
-      ExecSteps prog ops.length st (fun st' =>
-        st'.pc = st.pc + ops.length ∧
-        st'.mem = st.mem ∧
-        st'.getReg 10 = st.getReg 10 ∧
-        vmToSlotEnv st' = ops.foldl (fun acc op => execMovOp op acc) (vmToSlotEnv st))
-  | [], st, _, _, _ => by
-    exact ExecSteps.refl prog st ⟨by simp, rfl, rfl, rfl⟩
-  | op :: rest, st, hsz, hlt, hcode => by
-    cases op with
-    | mov d s =>
-      have hds := hlt (.mov d s) (List.mem_cons_self ..)
-      have hd10 : d < 10 := hds.1
-      have hs10 : s < 10 := hds.2
-      simp only [List.map_cons, moveOpToSbpf] at hcode
-      obtain ⟨_, hpc, hinsn, hrestCode⟩ := CodeAt.head hcode
-      let dstR : Reg := UInt8.ofNat d
-      let srcR : Reg := UInt8.ofNat s
-      have hdNat : dstR.toNat = d := by
-        dsimp only [dstR]; exact uint8_ofNat_toNat_lt (Nat.lt_trans hd10 (by decide))
-      have hsNat : srcR.toNat = s := by
-        dsimp only [srcR]; exact uint8_ofNat_toNat_lt (Nat.lt_trans hs10 (by decide))
-      have hstep1 : ExecSteps prog 1 st (fun st1 =>
-          st1.pc = st.pc + 1 ∧
-          st1.mem = st.mem ∧
-          st1.getReg 10 = st.getReg 10 ∧
-          vmToSlotEnv st1 = execMovOp (.mov d s) (vmToSlotEnv st)) := by
-        refine ExecSteps.step1 hpc hinsn
-          (st' := { (({ st with cu := st.cu - 1 } : VmState).setReg dstR (st.getReg srcR)) with pc := st.pc + 1 }) ?_
-        intro hcu
-        have hs := stepInsn_at hcu hpc hinsn
-        simp only [evalAlu64] at hs
-        refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, rfl, rfl, ?_, ?_⟩
-        · have hne10 : (10 : Reg) ≠ dstR := fun h => by
-            have := congrArg UInt8.toNat h
-            rw [reg10_toNat, hdNat] at this; exact absurd this.symm (Nat.ne_of_lt hd10)
-          exact vmState_getReg_setReg_ne _ dstR 10 _ hne10
-        · funext k
-          unfold vmToSlotEnv execMovOp
-          by_cases hkd : k = d
-          · subst hkd
-            have hk10 : k < 10 := hd10
-            simp only [hk10, hs10, ↓reduceIte, beq_self_eq_true, Option.some.injEq]
-            exact vmState_getReg_setReg_self ({ st with cu := st.cu - 1 }) dstR _ (by simp [hdNat]; omega)
-          · have hbeq : (k == d) = false := beq_eq_false_iff_ne.mpr hkd
-            simp only [hbeq, Bool.false_eq_true, ↓reduceIte]
-            by_cases hk10 : k < 10
-            · simp only [hk10, ↓reduceIte, Option.some.injEq]
-              have hne : UInt8.ofNat k ≠ dstR := fun h => by
-                have := congrArg UInt8.toNat h
-                rw [uint8_ofNat_toNat_lt (by omega), hdNat] at this
-                exact hkd this
-              exact vmState_getReg_setReg_ne ({ st with cu := st.cu - 1 }) dstR (UInt8.ofNat k) _ hne
-            · simp [hk10]
-      rw [List.length_cons, Nat.add_comm]
-      refine ExecSteps.trans hstep1 fun st1 hP1 hsz1 _ => ?_
-      obtain ⟨hpc1, hmem1, hr10_1, hslot1⟩ := hP1
-      have hcodeRest : CodeAt prog st1.pc (rest.map moveOpToSbpf) := by
-        rw [hpc1]; exact hrestCode
-      have hsub := exec_moveOps_list rest st1 (by omega)
-        (fun o ho => hlt o (List.mem_cons_of_mem _ ho)) hcodeRest
-      refine ExecSteps.weaken hsub fun st2 hP2 => ?_
-      obtain ⟨hpc2, hmem2, hr10_2, hslot2⟩ := hP2
-      exact ⟨by omega, hmem2.trans hmem1, hr10_2.trans hr10_1,
-        by simp only [List.foldl_cons]; rw [hslot2, hslot1]⟩
+theorem slotsLen_loadLoc (d : Reg) (l : Nat) : slotsLen (loadLoc d l) = (loadLoc d l).length := by
+  unfold loadLoc frameLoad; split <;> (try split) <;> rfl
 
-private theorem slotsLen_map_moveOpToSbpf (ops : List MoveOp) :
-    slotsLen (ops.map moveOpToSbpf) = ops.length := by
-  induction ops with
-  | nil => rfl
-  | cons o os ih =>
-    cases o; simp [moveOpToSbpf, Insn.slots, ih, Nat.add_comm]
+theorem exec_loadLoc {prog : VerifiedProgram} {k : Nat} {st : VmState} {d : Reg} {l : Nat}
+    (hr : Ready k st) (hl : locOk k l = true ∨ l < 10) (hd : d.toNat < 10)
+    (hcode : CodeAt prog st.pc (loadLoc d l)) :
+    ExecSteps prog (loadLoc d l).length st (fun st' =>
+      st'.pc = st.pc + slotsLen (loadLoc d l) ∧ st'.mem = st.mem ∧
+      st'.getReg d = locVal st l ∧ ∀ r, r ≠ d → st'.getReg r = st.getReg r) := by
+  have hsz := hr.size
+  unfold loadLoc at hcode ⊢
+  by_cases h10 : l < 10
+  · simp only [h10, ↓reduceIte] at hcode ⊢
+    by_cases he : (locReg l == d) = true
+    · have he' : locReg l = d := beq_iff_eq.mp he
+      simp only [he, ↓reduceIte]
+      exact ExecSteps.refl prog st ⟨rfl, rfl, by rw [locVal_reg h10, he'], fun _ _ => rfl⟩
+    · simp only [he, Bool.false_eq_true, ↓reduceIte] at hcode ⊢
+      rw [locVal_reg h10]
+      exact exec_mov hcode (by omega)
+  · simp only [h10, ↓reduceIte] at hcode ⊢
+    exact exec_frameLoad hr (hl.resolve_right h10) h10 hd hcode
 
-/-- Invariant satisfied by `planArgMoves` output `(prim, pf)`. -/
-private theorem planArgMoves_spec {regMap : RegMap} (hwf : RegMapWf regMap) :
-    ∀ (pairs : List (Reg × LcnfArg)) (seen : List (Nat × Reg))
-      (prim : List (Reg × Nat)) (pf : List (Reg × PostFixOp)),
-      noDupNat (pairs.map (fun p => p.1.toNat)) = true →
-      (∀ p ∈ pairs, p.1.toNat < 7) →
-      (∀ s ∈ seen, s.1 < 7 ∧ s.2.toNat < 7 ∧ s.2.toNat ∉ pairs.map (fun p => p.1.toNat)) →
-      noDupNat (seen.map Prod.fst) = true →
-      planArgMoves regMap pairs seen = .ok (prim, pf) →
-      -- (1) All dsts in prim & pf belong to pairs.map Prod.fst, are disjoint, and nodup
-      (∀ x ∈ prim, x.1 ∈ pairs.map Prod.fst ∧ x.1.toNat < 7 ∧ x.2 < 7 ∧ x.2 ∉ seen.map Prod.fst) ∧
-      (∀ x ∈ pf, x.1 ∈ pairs.map Prod.fst ∧ x.1.toNat < 7) ∧
-      noDupNat (prim.map (fun x => x.1.toNat)) = true ∧
-      noDupNat (prim.map Prod.snd) = true ∧
-      noDupNat (pf.map (fun x => x.1.toNat)) = true ∧
-      (∀ d1 d2, d1 ∈ prim.map Prod.fst → d2 ∈ pf.map Prod.fst → d1 ≠ d2) ∧
-      -- (2) Every `(d, a) ∈ pairs` is accounted for in either `prim` or `pf`!
-      (∀ p ∈ pairs,
-        match p.2 with
-        | .var id =>
-          ∃ r, regMapLookup regMap id = some r ∧
-            (((p.1, r.toNat) ∈ prim) ∨
-             (∃ d0, (p.1, .copyFrom d0) ∈ pf ∧
-               ((r.toNat, d0) ∈ seen ∨ (d0, r.toNat) ∈ prim)))
-        | .litU64 v => (p.1, .loadImm v) ∈ pf
-        | .erased => False) ∧
-      -- (3) Every `(d, .copyFrom d0) ∈ pf` has `d0` either in `seen` or in `prim` (hence `d0 ∉ pf.map Prod.fst`)!
-      (∀ d d0, (d, .copyFrom d0) ∈ pf →
-        ∃ s < 7, ((s, d0) ∈ seen ∨ (d0, s) ∈ prim) ∧ d0.toNat < 7 ∧ d0 ∉ pf.map Prod.fst) := by
-  intro pairs
-  induction pairs with
-  | nil =>
-    intro seen prim pf _ _ _ _ hplan
-    simp only [planArgMoves, Except.ok.injEq, Prod.mk.injEq] at hplan
-    obtain ⟨rfl, rfl⟩ := hplan
-    exact ⟨(fun _ h => by cases h), (fun _ h => by cases h), rfl, rfl, rfl,
-      (fun _ _ h => by cases h), (fun _ h => by cases h), (fun _ _ h => by cases h)⟩
-  | cons hd rest ih =>
-    intro seen prim pf hndDst hdstLt hseen hndSeen hplan
-    obtain ⟨dst, arg⟩ := hd
-    simp only [List.map_cons] at hndDst
-    obtain ⟨hdstNotInRest, hndRest⟩ := not_mem_of_noDupNat_cons hndDst
-    have hdstLt7 : dst.toNat < 7 := hdstLt (dst, arg) (List.mem_cons_self ..)
-    have hrestLt7 : ∀ p ∈ rest, p.1.toNat < 7 := fun p hp => hdstLt p (List.mem_cons_of_mem _ hp)
-    have hseenRest : ∀ s ∈ seen, s.1 < 7 ∧ s.2.toNat < 7 ∧ s.2.toNat ∉ rest.map (fun p => p.1.toNat) :=
-      fun s hs => let ⟨h1, h2, h3⟩ := hseen s hs; ⟨h1, h2, fun hm => h3 (List.mem_cons_of_mem _ hm)⟩
-    have hdstNotInRestFst : dst ∉ rest.map Prod.fst := fun hm => by
-      rcases List.mem_map.mp hm with ⟨p, hp, hpeq⟩
-      exact hdstNotInRest (List.mem_map.mpr ⟨p, hp, congrArg UInt8.toNat hpeq⟩)
-    cases arg with
-    | erased => simp [planArgMoves] at hplan
-    | litU64 v =>
-      simp only [planArgMoves, bind, Except.bind] at hplan
-      cases hrec : planArgMoves regMap rest seen with
-      | error _ => simp [hrec] at hplan
-      | ok res =>
-        obtain ⟨prim', pf'⟩ := res
-        simp only [hrec, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hplan
-        obtain ⟨rfl, rfl⟩ := hplan
-        obtain ⟨hp1, hpf1, hndP1, hndP2, hndPf, hdisj, hcov, hcopy⟩ :=
-          ih seen prim' pf' hndRest hrestLt7 hseenRest hndSeen hrec
-        refine ⟨?_, ?_, hndP1, hndP2, ?_, ?_, ?_, ?_⟩
-        · intro x hx; obtain ⟨hm, h1, h2, h3⟩ := hp1 x hx
-          exact ⟨List.mem_cons_of_mem _ hm, h1, h2, h3⟩
-        · intro x hx
-          rcases List.mem_cons.mp hx with rfl | hx'
-          · exact ⟨List.mem_cons_self .., hdstLt7⟩
-          · obtain ⟨hm, h1⟩ := hpf1 x hx'; exact ⟨List.mem_cons_of_mem _ hm, h1⟩
-        · simp only [List.map_cons, noDupNat, Bool.and_eq_true, Bool.not_eq_true',
-            list_contains_false_iff]
-          refine ⟨fun hm => ?_, hndPf⟩
-          rcases List.mem_map.mp hm with ⟨x, hx, hxeq⟩
-          have hxEq : x.1 = dst := UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hxeq)
-          exact hdstNotInRestFst (hxEq ▸ (hpf1 x hx).1)
-        · intro d1 d2 hd1 hd2 heq
-          subst heq
-          rcases List.mem_cons.mp hd2 with rfl | hd2'
-          · rcases List.mem_map.mp hd1 with ⟨x, hx, rfl⟩
-            exact hdstNotInRestFst (hp1 x hx).1
-          · exact hdisj d1 d1 hd1 hd2' rfl
-        · intro p hp
-          rcases List.mem_cons.mp hp with rfl | hp'
-          · exact List.mem_cons_self ..
-          · have hc := hcov p hp'
-            cases hp2 : p.2 with
-            | erased => simp [hp2] at hc
-            | litU64 u => simp only [hp2] at hc; exact List.mem_cons_of_mem _ hc
-            | var id =>
-              simp only [hp2] at hc
-              obtain ⟨r, hr, hor⟩ := hc
-              refine ⟨r, hr, ?_⟩
-              rcases hor with hL | ⟨d0, hM, hS⟩
-              · exact Or.inl hL
-              · exact Or.inr ⟨d0, List.mem_cons_of_mem _ hM, hS⟩
-        · intro d d0 hmem
-          rcases List.mem_cons.mp hmem with hEq | hmem'
-          · cases hEq
-          · obtain ⟨s, hsLt, hS, hd0Lt, hd0NotPf⟩ := hcopy d d0 hmem'
-            refine ⟨s, hsLt, hS, hd0Lt, fun hm => ?_⟩
-            rcases List.mem_cons.mp hm with rfl | hm'
-            · rcases hS with hInSeen | hInPrim
-              · exact (hseen (s, d0) hInSeen).2.2 (List.mem_cons_self ..)
-              · exact hdstNotInRestFst (hp1 (d0, s) hInPrim).1
-            · exact hd0NotPf hm'
-    | var id =>
-      simp only [planArgMoves] at hplan
-      cases hlu : regMapLookup regMap id with
-      | none => simp [hlu] at hplan
-      | some srcReg =>
-        simp only [hlu] at hplan
-        have hsrcLt7 : srcReg.toNat < 7 := regMapLookup_lt7 hwf hlu
-        cases hfind : seen.find? (fun p => p.1 == srcReg.toNat) with
-        | some pair =>
-          obtain ⟨s0, primDst⟩ := pair
-          simp only [hfind, bind, Except.bind] at hplan
-          cases hrec : planArgMoves regMap rest seen with
-          | error _ => simp [hrec] at hplan
-          | ok res =>
-            obtain ⟨prim', pf'⟩ := res
-            simp only [hrec, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hplan
-            obtain ⟨rfl, rfl⟩ := hplan
-            have hmemSeen : (s0, primDst) ∈ seen := List.mem_of_find?_eq_some hfind
-            have hs0Eq : s0 = srcReg.toNat := by simpa using List.find?_some hfind
-            subst hs0Eq
-            obtain ⟨hp1, hpf1, hndP1, hndP2, hndPf, hdisj, hcov, hcopy⟩ :=
-              ih seen prim' pf' hndRest hrestLt7 hseenRest hndSeen hrec
-            have hpdNotPf' : primDst ∉ pf'.map Prod.fst := fun hm => by
-              rcases List.mem_map.mp hm with ⟨x, hx, hxeq⟩
-              have hmRest := (hpf1 x hx).1
-              rw [hxeq] at hmRest
-              rcases List.mem_map.mp hmRest with ⟨q, hq, hqeq⟩
-              exact (hseenRest (srcReg.toNat, primDst) hmemSeen).2.2
-                (List.mem_map.mpr ⟨q, hq, congrArg UInt8.toNat hqeq⟩)
-            have hpdNeDst : primDst ≠ dst := fun heq => by
-              subst heq
-              exact (hseen (srcReg.toNat, primDst) hmemSeen).2.2 (List.mem_cons_self ..)
-            refine ⟨?_, ?_, hndP1, hndP2, ?_, ?_, ?_, ?_⟩
-            · intro x hx; obtain ⟨hm, h1, h2, h3⟩ := hp1 x hx
-              exact ⟨List.mem_cons_of_mem _ hm, h1, h2, h3⟩
-            · intro x hx
-              rcases List.mem_cons.mp hx with rfl | hx'
-              · exact ⟨List.mem_cons_self .., hdstLt7⟩
-              · obtain ⟨hm, h1⟩ := hpf1 x hx'; exact ⟨List.mem_cons_of_mem _ hm, h1⟩
-            · simp only [List.map_cons, noDupNat, Bool.and_eq_true, Bool.not_eq_true',
-                list_contains_false_iff]
-              refine ⟨fun hm => ?_, hndPf⟩
-              rcases List.mem_map.mp hm with ⟨x, hx, hxeq⟩
-              have hxEq : x.1 = dst := UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hxeq)
-              exact hdstNotInRestFst (hxEq ▸ (hpf1 x hx).1)
-            · intro d1 d2 hd1 hd2 heq
-              subst heq
-              rcases List.mem_cons.mp hd2 with rfl | hd2'
-              · rcases List.mem_map.mp hd1 with ⟨x, hx, rfl⟩
-                exact hdstNotInRestFst (hp1 x hx).1
-              · exact hdisj d1 d1 hd1 hd2' rfl
-            · intro p hp
-              rcases List.mem_cons.mp hp with rfl | hp'
-              · exact ⟨srcReg, hlu, Or.inr ⟨primDst, List.mem_cons_self .., Or.inl hmemSeen⟩⟩
-              · have hc := hcov p hp'
-                cases hp2 : p.2 with
-                | erased => simp [hp2] at hc
-                | litU64 u => simp only [hp2] at hc; exact List.mem_cons_of_mem _ hc
-                | var id' =>
-                  simp only [hp2] at hc
-                  obtain ⟨r, hr, hor⟩ := hc
-                  refine ⟨r, hr, ?_⟩
-                  rcases hor with hL | ⟨d0, hM, hS⟩
-                  · exact Or.inl hL
-                  · exact Or.inr ⟨d0, List.mem_cons_of_mem _ hM, hS⟩
-            · intro d d0 hmem
-              rcases List.mem_cons.mp hmem with hEq | hmem'
-              · injection hEq with h1 h2; injection h2 with h2; subst h1; subst h2
-                exact ⟨srcReg.toNat, hsrcLt7, Or.inl hmemSeen, (hseen _ hmemSeen).2.1,
-                  fun hm => by rcases List.mem_cons.mp hm with hEq' | hm'; exact hpdNeDst hEq'; exact hpdNotPf' hm'⟩
-              · obtain ⟨s, hsLt, hS, hd0Lt, hd0NotPf⟩ := hcopy d d0 hmem'
-                refine ⟨s, hsLt, hS, hd0Lt, fun hm => ?_⟩
-                rcases List.mem_cons.mp hm with rfl | hm'
-                · rcases hS with hInSeen | hInPrim
-                  · exact (hseen (s, d0) hInSeen).2.2 (List.mem_cons_self ..)
-                  · exact hdstNotInRestFst (hp1 (d0, s) hInPrim).1
-                · exact hd0NotPf hm'
-        | none =>
-          simp only [hfind, bind, Except.bind] at hplan
-          have hsrcNotSeen : srcReg.toNat ∉ seen.map Prod.fst := by
-            intro hm
-            rcases List.mem_map.mp hm with ⟨p, hp, hpeq⟩
-            have hfalse := List.find?_eq_none.mp hfind p hp
-            simp [hpeq] at hfalse
-          have hseen' : ∀ s ∈ (srcReg.toNat, dst) :: seen,
-              s.1 < 7 ∧ s.2.toNat < 7 ∧ s.2.toNat ∉ rest.map (fun p => p.1.toNat) := by
-            intro s hs
-            rcases List.mem_cons.mp hs with rfl | hs'
-            · exact ⟨hsrcLt7, hdstLt7, hdstNotInRest⟩
-            · exact hseenRest s hs'
-          have hndSeen' : noDupNat (((srcReg.toNat, dst) :: seen).map Prod.fst) = true := by
-            simp only [List.map_cons, noDupNat, Bool.and_eq_true, Bool.not_eq_true',
-              list_contains_false_iff]
-            exact ⟨hsrcNotSeen, hndSeen⟩
-          cases hrec : planArgMoves regMap rest ((srcReg.toNat, dst) :: seen) with
-          | error _ => simp [hrec] at hplan
-          | ok res =>
-            obtain ⟨prim', pf'⟩ := res
-            simp only [hrec, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hplan
-            obtain ⟨rfl, rfl⟩ := hplan
-            obtain ⟨hp1, hpf1, hndP1, hndP2, hndPf, hdisj, hcov, hcopy⟩ :=
-              ih ((srcReg.toNat, dst) :: seen) prim' pf' hndRest hrestLt7 hseen' hndSeen' hrec
-            refine ⟨?_, ?_, ?_, ?_, hndPf, ?_, ?_, ?_⟩
-            · intro x hx
-              rcases List.mem_cons.mp hx with rfl | hx'
-              · exact ⟨List.mem_cons_self .., hdstLt7, hsrcLt7, hsrcNotSeen⟩
-              · obtain ⟨hm, h1, h2, h3⟩ := hp1 x hx'
-                exact ⟨List.mem_cons_of_mem _ hm, h1, h2, fun hs => h3 (List.mem_cons_of_mem _ hs)⟩
-            · intro x hx
-              obtain ⟨hm, h1⟩ := hpf1 x hx
-              exact ⟨List.mem_cons_of_mem _ hm, h1⟩
-            · simp only [List.map_cons, noDupNat, Bool.and_eq_true, Bool.not_eq_true',
-                list_contains_false_iff]
-              refine ⟨fun hm => ?_, hndP1⟩
-              rcases List.mem_map.mp hm with ⟨x, hx, hxeq⟩
-              have hxEq : x.1 = dst := UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hxeq)
-              exact hdstNotInRestFst (hxEq ▸ (hp1 x hx).1)
-            · simp only [List.map_cons, noDupNat, Bool.and_eq_true, Bool.not_eq_true',
-                list_contains_false_iff]
-              refine ⟨fun hm => ?_, hndP2⟩
-              rcases List.mem_map.mp hm with ⟨x, hx, hxeq⟩
-              exact (hp1 x hx).2.2.2 (hxeq ▸ List.mem_cons_self ..)
-            · intro d1 d2 hd1 hd2 heq
-              subst heq
-              rcases List.mem_cons.mp hd1 with rfl | hd1'
-              · rcases List.mem_map.mp hd2 with ⟨x, hx, rfl⟩
-                exact hdstNotInRestFst (hpf1 x hx).1
-              · exact hdisj d1 d1 hd1' hd2 rfl
-            · intro p hp
-              rcases List.mem_cons.mp hp with rfl | hp'
-              · exact ⟨srcReg, hlu, Or.inl (List.mem_cons_self ..)⟩
-              · have hc := hcov p hp'
-                cases hp2 : p.2 with
-                | erased => simp [hp2] at hc
-                | litU64 u => simp only [hp2] at hc; exact hc
-                | var id' =>
-                  simp only [hp2] at hc
-                  obtain ⟨r, hr, hor⟩ := hc
-                  refine ⟨r, hr, ?_⟩
-                  rcases hor with hL | ⟨d0, hM, hS⟩
-                  · exact Or.inl (List.mem_cons_of_mem _ hL)
-                  · rcases hS with hInSeen' | hInPrim'
-                    · rcases List.mem_cons.mp hInSeen' with hEq' | hInSeen0
-                      · injection hEq' with hsEq hdEq; subst hdEq; rw [hsEq]
-                        exact Or.inr ⟨d0, hM, Or.inr (List.mem_cons_self ..)⟩
-                      · exact Or.inr ⟨d0, hM, Or.inl hInSeen0⟩
-                    · exact Or.inr ⟨d0, hM, Or.inr (List.mem_cons_of_mem _ hInPrim')⟩
-            · intro d d0 hmem
-              obtain ⟨s, hsLt, hS, hd0Lt, hd0NotPf⟩ := hcopy d d0 hmem
-              rcases hS with hInSeen' | hInPrim'
-              · rcases List.mem_cons.mp hInSeen' with hEq' | hInSeen0
-                · injection hEq' with hsEq hdEq; subst hsEq; subst hdEq
-                  exact ⟨srcReg.toNat, hsLt, Or.inr (List.mem_cons_self ..), hd0Lt, hd0NotPf⟩
-                · exact ⟨s, hsLt, Or.inl hInSeen0, hd0Lt, hd0NotPf⟩
-              · exact ⟨s, hsLt, Or.inr (List.mem_cons_of_mem _ hInPrim'), hd0Lt, hd0NotPf⟩
-
-private theorem buildFullSrc_size (prim : List (Reg × Nat)) :
-    (buildFullSrc prim).size = 7 := rfl
-
-private theorem buildFullSrc_getElem (prim : List (Reg × Nat)) (j : Nat)
-    (hj : j < (buildFullSrc prim).size) :
-    (buildFullSrc prim)[j]'hj =
-      match prim.find? (fun p => p.1.toNat == j) with
-      | some (_, s) => s
-      | none        => j := by
-  unfold buildFullSrc
-  rcases j with _ | _ | _ | _ | _ | _ | _ | j'
-  · rfl
-  · rfl
-  · rfl
-  · rfl
-  · rfl
-  · rfl
-  · rfl
-  · simp only [buildFullSrc_size] at hj; omega
-
-private theorem buildFullSrc_lt (prim : List (Reg × Nat))
-    (hsrc : ∀ x ∈ prim, x.2 < 7) (j : Nat) (hj : j < (buildFullSrc prim).size) :
-    (buildFullSrc prim)[j]'hj < 7 := by
-  rw [buildFullSrc_getElem]
-  cases hf : prim.find? (fun p => p.1.toNat == j) with
-  | none =>
-    rw [buildFullSrc_size] at hj; exact hj
-  | some p =>
-    exact hsrc p (List.mem_of_find?_eq_some hf)
-
-private theorem buildFullSrc_at_mem {prim : List (Reg × Nat)}
-    (hndDst : noDupNat (prim.map (fun x => x.1.toNat)) = true)
-    {d : Reg} {s : Nat} (hmem : (d, s) ∈ prim) (hd : d.toNat < 7) :
-    (buildFullSrc prim)[d.toNat]'(by rw [buildFullSrc_size]; exact hd) = s := by
-  rw [buildFullSrc_getElem]
-  have hfind : prim.find? (fun p => p.1.toNat == d.toNat) = some (d, s) := by
-    induction prim with
-    | nil => cases hmem
-    | cons a rest ih =>
-      simp only [List.map_cons] at hndDst
-      obtain ⟨hnot, hnd'⟩ := not_mem_of_noDupNat_cons hndDst
-      simp only [List.find?]
-      rcases List.mem_cons.mp hmem with rfl | hm'
-      · simp
-      · have hne : a.1.toNat ≠ d.toNat := fun heq =>
-          hnot (List.mem_map.mpr ⟨(d, s), hm', heq.symm⟩)
-        simp [beq_eq_false_iff_ne.mpr hne, ih hnd' hm']
-  rw [hfind]
-
-private theorem buildFullSrc_at_not_mem {prim : List (Reg × Nat)}
-    {j : Nat} (hj : j < 7) (hnot : ∀ x ∈ prim, x.1.toNat ≠ j) :
-    (buildFullSrc prim)[j]'(by rw [buildFullSrc_size]; exact hj) = j := by
-  rw [buildFullSrc_getElem]
-  have hnone : prim.find? (fun p => p.1.toNat == j) = none :=
-    List.find?_eq_none.mpr fun x hx => by simp [hnot x hx]
-  rw [hnone]
-
-private theorem buildFullSrc_nonFixedDistinct {prim : List (Reg × Nat)}
-    (hndSrc : noDupNat (prim.map Prod.snd) = true) :
-    NonFixedDistinctInDest 0 (buildFullSrc prim) := by
-  intro i j hi hj hij hni hnj _ _
-  simp only [buildFullSrc_getElem, Nat.zero_add] at hni hnj ⊢
-  cases hfi : prim.find? (fun p => p.1.toNat == i) with
-  | none => simp [hfi] at hni
-  | some pi =>
-    cases hfj : prim.find? (fun p => p.1.toNat == j) with
-    | none => simp [hfj] at hnj
-    | some pj =>
-      simp only [hfi, hfj]
-      have hmi := List.mem_of_find?_eq_some hfi
-      have hmj := List.mem_of_find?_eq_some hfj
-      have hpi : pi.1.toNat = i := by simpa using List.find?_some hfi
-      have hpj : pj.1.toNat = j := by simpa using List.find?_some hfj
-      have hnePair : pi ≠ pj := fun heq => hij (by rw [← hpi, ← hpj, heq])
-      -- Since `prim.map Prod.snd` is nodup and `pi ≠ pj`, wait: could `pi.2 = pj.2`?
-      -- Prove by induction on `prim`: nodup on `Prod.snd` implies `pi ∈ prim → pj ∈ prim → pi.2 = pj.2 → pi = pj`!
-      have hinj : ∀ (xs : List (Reg × Nat)), noDupNat (xs.map Prod.snd) = true →
-          ∀ a ∈ xs, ∀ b ∈ xs, a.2 = b.2 → a = b := by
-        intro xs; induction xs with
-        | nil => intro _ _ ha; cases ha
-        | cons x rest ihr =>
-          intro hnd a ha b hb heq
-          simp only [List.map_cons] at hnd
-          obtain ⟨hnot, hnd'⟩ := not_mem_of_noDupNat_cons hnd
-          rcases List.mem_cons.mp ha with rfl | ha' <;> rcases List.mem_cons.mp hb with rfl | hb'
-          · rfl
-          · exfalso; exact hnot (List.mem_map.mpr ⟨b, hb', heq.symm⟩)
-          · exfalso; exact hnot (List.mem_map.mpr ⟨a, ha', heq⟩)
-          · exact ihr hnd' a ha' b hb' heq
-      intro hEqSnd
-      exact hnePair (hinj prim hndSrc pi hmi pj hmj hEqSnd)
-
-/-- Execute `emitPostFix pf` in exact `pf.length` steps, proving each `(d, op) ∈ pf` gets its
-    exact value while all registers outside `pf.map Prod.fst` are preserved! -/
-private theorem exec_emitPostFix {prog : VerifiedProgram} :
-    ∀ (pf : List (Reg × PostFixOp)) (st : VmState),
-      11 ≤ st.regs.size →
-      (∀ x ∈ pf, x.1.toNat < 7) →
-      noDupNat (pf.map (fun x => x.1.toNat)) = true →
-      (∀ d d0, (d, .copyFrom d0) ∈ pf → d0 ∉ pf.map Prod.fst) →
-      CodeAt prog st.pc (emitPostFix pf) →
-      ExecSteps prog pf.length st (fun st' =>
-        st'.pc = st.pc + slotsLen (emitPostFix pf) ∧
-        st'.mem = st.mem ∧
-        (∀ r, r ∉ pf.map Prod.fst → st'.getReg r = st.getReg r) ∧
-        (∀ d d0, (d, .copyFrom d0) ∈ pf → st'.getReg d = st.getReg d0) ∧
-        (∀ d v, (d, .loadImm v) ∈ pf → st'.getReg d = v))
-  | [], st, _, _, _, _, _ =>
-    ExecSteps.refl prog st ⟨by simp [emitPostFix], rfl, (fun _ _ => rfl), (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
-  | (dst, op) :: rest, st, hsz, hlt, hnd, hdisj, hcode => by
-    simp only [List.map_cons] at hnd
-    obtain ⟨hdstNotInRest, hndRest⟩ := not_mem_of_noDupNat_cons hnd
-    have hdstLt : dst.toNat < 7 := hlt (dst, op) (List.mem_cons_self ..)
-    have hdstNotRestFst : dst ∉ rest.map Prod.fst := fun hm => by
-      rcases List.mem_map.mp hm with ⟨x, hx, hxeq⟩
-      exact hdstNotInRest (List.mem_map.mpr ⟨x, hx, congrArg UInt8.toNat hxeq⟩)
-    have hrestLt : ∀ x ∈ rest, x.1.toNat < 7 := fun x hx => hlt x (List.mem_cons_of_mem _ hx)
-    have hdisjRest : ∀ d d0, (d, .copyFrom d0) ∈ rest → d0 ∉ rest.map Prod.fst :=
-      fun d d0 hm hm2 => hdisj d d0 (List.mem_cons_of_mem _ hm) (List.mem_cons_of_mem _ hm2)
-    have hdisjDstRest : ∀ d d0, (d, .copyFrom d0) ∈ rest → d0 ≠ dst :=
-      fun d d0 hm heq => hdisj d d0 (List.mem_cons_of_mem _ hm) (heq ▸ List.mem_cons_self ..)
-    cases op with
-    | copyFrom src =>
-      simp only [emitPostFix] at hcode ⊢
-      obtain ⟨_, hpc, hinsn, hrestCode⟩ := CodeAt.head hcode
-      have hstep1 : ExecSteps prog 1 st (fun st1 =>
-          st1.pc = st.pc + 1 ∧ st1.mem = st.mem ∧
-          st1.getReg dst = st.getReg src ∧
-          ∀ r, r ≠ dst → st1.getReg r = st.getReg r) := by
-        refine ExecSteps.step1 hpc hinsn
-          (st' := { (({ st with cu := st.cu - 1 } : VmState).setReg dst (st.getReg src)) with pc := st.pc + 1 }) ?_
-        intro hcu
-        have hs := stepInsn_at hcu hpc hinsn
-        simp only [evalAlu64] at hs
-        refine ⟨hs, rfl, by simp [VmState.setReg, array_set_bang_size], rfl, rfl, rfl,
-          vmState_getReg_setReg_self _ dst _ (by simp; omega), fun r hr => vmState_getReg_setReg_ne _ dst r _ hr⟩
-      rw [List.length_cons, Nat.add_comm]
-      refine ExecSteps.trans hstep1 fun st1 hP1 hsz1 _ => ?_
-      obtain ⟨hpc1, hmem1, hdst1, hoth1⟩ := hP1
-      have hcodeRest : CodeAt prog st1.pc (emitPostFix rest) := by
-        rw [hpc1]; exact hrestCode
-      have hsub := exec_emitPostFix rest st1 (by omega) hrestLt hndRest hdisjRest hcodeRest
-      refine ExecSteps.weaken hsub fun st2 hP2 => ?_
-      obtain ⟨hpc2, hmem2, hpres2, hcp2, hld2⟩ := hP2
-      refine ⟨by simp [Insn.slots]; omega, hmem2.trans hmem1, ?_, ?_, ?_⟩
-      · intro r hr
-        have hrNe : r ≠ dst := fun heq => hr (heq ▸ List.mem_cons_self ..)
-        have hrNotRest : r ∉ rest.map Prod.fst := fun hm => hr (List.mem_cons_of_mem _ hm)
-        exact (hpres2 r hrNotRest).trans (hoth1 r hrNe)
-      · intro d d0 hmem
-        rcases List.mem_cons.mp hmem with hEq | hmem'
-        · injection hEq with h1 h2; injection h2 with h2; subst h1; subst h2
-          exact (hpres2 d hdstNotRestFst).trans hdst1
-        · exact (hcp2 d d0 hmem').trans (hoth1 d0 (hdisjDstRest d d0 hmem'))
-      · intro d v hmem
-        rcases List.mem_cons.mp hmem with hEq | hmem'
-        · cases hEq
-        · exact hld2 d v hmem'
-    | loadImm v =>
-      simp only [emitPostFix] at hcode ⊢
-      obtain ⟨hheadCode, hrestCode⟩ := CodeAt.split_append hcode
-      have hstep1 := exec_emitLoadU64 hheadCode (by omega)
-      rw [List.length_cons, Nat.add_comm]
-      refine ExecSteps.trans hstep1 fun st1 hP1 hsz1 _ => ?_
-      obtain ⟨hpc1, hmem1, hdst1, hoth1⟩ := hP1
-      have hcodeRest : CodeAt prog st1.pc (emitPostFix rest) := by
-        rw [hpc1]; exact hrestCode
-      have hsub := exec_emitPostFix rest st1 (by omega) hrestLt hndRest hdisjRest hcodeRest
-      refine ExecSteps.weaken hsub fun st2 hP2 => ?_
-      obtain ⟨hpc2, hmem2, hpres2, hcp2, hld2⟩ := hP2
-      refine ⟨by rw [slotsLen_append]; omega, hmem2.trans hmem1, ?_, ?_, ?_⟩
-      · intro r hr
-        have hrNe : r ≠ dst := fun heq => hr (heq ▸ List.mem_cons_self ..)
-        have hrNotRest : r ∉ rest.map Prod.fst := fun hm => hr (List.mem_cons_of_mem _ hm)
-        exact (hpres2 r hrNotRest).trans (hoth1 r hrNe)
-      · intro d d0 hmem
-        rcases List.mem_cons.mp hmem with hEq | hmem'
-        · cases hEq
-        · exact (hcp2 d d0 hmem').trans (hoth1 d0 (hdisjDstRest d d0 hmem'))
-      · intro d u hmem
-        rcases List.mem_cons.mp hmem with hEq | hmem'
-        · injection hEq with h1 h2; injection h2 with h2; subst h1; subst h2
-          exact (hpres2 d hdstNotRestFst).trans hdst1
-        · exact hld2 d u hmem'
-
-/-- The instructions of a parallel move: moves and constant loads between `r0..r9`. -/
-inductive MoveInsn : Insn → Prop
-  | mov {d s : Reg} (hd : d.toNat < 10) (hs : s.toNat < 10) : MoveInsn (.alu64Reg .mov d s)
-  | imm {d : Reg} (v : Int32) (hd : d.toNat < 10) : MoveInsn (.alu64Imm .mov d v)
-  | lddw {d : Reg} (v : UInt64) (hd : d.toNat < 10) : MoveInsn (.lddw d v)
-
-theorem emitLoadU64_moveInsn {dst : Reg} (v : UInt64) (hd : dst.toNat < 10) :
-    ∀ i ∈ emitLoadU64 dst v, MoveInsn i := by
-  intro i hi
-  unfold emitLoadU64 at hi
-  dsimp only at hi
-  split at hi <;> (simp only [List.mem_singleton] at hi; subst hi)
-  · exact .imm _ hd
-  · exact .lddw _ hd
-
-private theorem emitPostFix_moveInsn :
-    ∀ pf : List (Reg × PostFixOp),
-      (∀ x ∈ pf, x.1.toNat < 7 ∧ ∀ s, x.2 = .copyFrom s → s.toNat < 7) →
-      ∀ i ∈ emitPostFix pf, MoveInsn i
-  | [], _, _, hi => by cases hi
-  | (dst, .copyFrom src) :: rest, h, i, hi => by
-    have h0 := h _ (List.mem_cons_self ..)
-    rcases List.mem_cons.mp hi with rfl | hi
-    · exact .mov (Nat.lt_trans h0.1 (by decide)) (Nat.lt_trans (h0.2 src rfl) (by decide))
-    · exact emitPostFix_moveInsn rest (fun x hx => h x (List.mem_cons_of_mem _ hx)) i hi
-  | (dst, .loadImm v) :: rest, h, i, hi => by
-    have h0 := h _ (List.mem_cons_self ..)
-    rcases List.mem_append.mp hi with hi | hi
-    · exact emitLoadU64_moveInsn v (Nat.lt_trans h0.1 (by decide)) i hi
-    · exact emitPostFix_moveInsn rest (fun x hx => h x (List.mem_cons_of_mem _ hx)) i hi
-
-theorem emitArgParallelMoves_moveInsn {regMap : RegMap} {dstRegs : List Reg}
-    {manyArgs : List LcnfArg} {insns : List Insn}
-    (hwf : RegMapWf regMap)
-    (hndDst : noDupNat (dstRegs.map (·.toNat)) = true)
-    (hdstLt : ∀ r ∈ dstRegs, r.toNat < 7)
-    (hemit : emitArgParallelMoves regMap dstRegs manyArgs = .ok insns) :
-    ∀ i ∈ insns, MoveInsn i := by
-  unfold emitArgParallelMoves at hemit
-  cases hlen : (dstRegs.length != manyArgs.length) with
-  | true =>
-    simp [hlen, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hemit
-  | false =>
-    simp only [hlen, Bool.false_eq_true, ↓reduceIte, bind, Except.bind] at hemit
-    have hlenEq : dstRegs.length = manyArgs.length := by
-      simp only [bne_eq_false_iff_eq] at hlen; exact hlen
-    cases hplan : planArgMoves regMap (dstRegs.zip manyArgs) [] with
-    | error _ => simp [hplan] at hemit
-    | ok pair =>
-      obtain ⟨prim, pf⟩ := pair
-      simp only [hplan, pure, Except.pure, Except.ok.injEq] at hemit
-      let fullSrc := buildFullSrc prim
-      have hzipFst : (dstRegs.zip manyArgs).map Prod.fst = dstRegs :=
-        List.map_fst_zip (Nat.le_of_eq hlenEq)
-      have hndZip : noDupNat ((dstRegs.zip manyArgs).map (fun p => p.1.toNat)) = true := by
-        have hmap : (dstRegs.zip manyArgs).map (fun p => p.1.toNat) =
-            ((dstRegs.zip manyArgs).map Prod.fst).map (·.toNat) := by
-          simp [List.map_map, Function.comp_def]
-        rw [hmap, hzipFst]; exact hndDst
-      have hzipLt : ∀ p ∈ dstRegs.zip manyArgs, p.1.toNat < 7 := fun p hp =>
-        hdstLt p.1 (hzipFst ▸ List.mem_map_of_mem hp)
-      obtain ⟨hp1, hpf1, _, hndP2, _, _, _, hcopy⟩ :=
-        planArgMoves_spec hwf (dstRegs.zip manyArgs) [] prim pf hndZip hzipLt
-          (fun _ h => by cases h) rfl hplan
-      have hfullSz : fullSrc.size = 7 := buildFullSrc_size prim
-      have hfullLt : ∀ j (hj : j < fullSrc.size), fullSrc[j]'hj < 7 :=
-        buildFullSrc_lt prim (fun x hx => (hp1 x hx).2.2.1)
-      have hfullDist : NonFixedDistinctInDest 0 fullSrc :=
-        buildFullSrc_nonFixedDistinct hndP2
-      have hpmOpsLt := emitParallelMoves_ops_lt (fromSlot := 0) (top := 7) (src := fullSrc)
-        (by rw [hfullSz]; omega) hfullLt
-      generalize hpmEq : emitParallelMoves 0 7 fullSrc = pmRes at hpmOpsLt hemit
-      obtain ⟨pmOps, pmTop⟩ := pmRes
-      dsimp only at hpmOpsLt hemit
-      have hpmSpec' : ∀ σ,
-          (∀ j (hj : j < fullSrc.size), execMoves pmOps σ (0 + j) = σ fullSrc[j]) ∧
-          pmTop ≤ 7 + fullSrc.size / 2 := by
-        intro σ
-        have hsp := execMoves_spec_nonFixed 0 7 fullSrc σ (by rw [hfullSz]; omega) hfullLt hfullDist
-        rw [hpmEq] at hsp
-        have hsp' :
-            (∀ i (hi : i < fullSrc.size), execMoves pmOps σ (0 + i) = σ fullSrc[i]) ∧
-            (∀ s, (s < 0 ∨ (0 + fullSrc.size ≤ s ∧ s < 7) ∨ pmTop ≤ s) → execMoves pmOps σ s = σ s) ∧
-            7 ≤ pmTop ∧
-            pmTop ≤ 7 + fullSrc.size / 2 ∧
-            pmOps.size ≤ 3 * fullSrc.size / 2 ∧
-            pmOps.size ≤ 2 * fullSrc.size ∧
-            ((∀ j (hj : j < fullSrc.size), fullSrc[j] ≠ 0 + j → (σ fullSrc[j]).isSome = true) →
-              MovesDefined pmOps σ) := hsp
-        exact ⟨hsp'.1, hsp'.2.2.2.1⟩
-      have hnewTopLe : pmTop ≤ 10 := by
-        have h1 := (hpmSpec' (fun _ => none)).2
-        rw [hfullSz] at h1; omega
-      have hopsLt10 : ∀ op ∈ pmOps.toList, match op with | .mov d s => d < 10 ∧ s < 10 := by
-        intro op hop
-        have hlt := hpmOpsLt op hop
-        cases op with
-        | mov d s =>
-          dsimp only at hlt
-          exact ⟨Nat.lt_of_lt_of_le hlt.1 hnewTopLe, Nat.lt_of_lt_of_le hlt.2 hnewTopLe⟩
+theorem exec_emitLoadArg {prog : VerifiedProgram} {k : Nat} {st : VmState}
+    {impEnv : ImpEnv} {regMap : RegMap} {dst : Reg} {a : LcnfArg} {insns : List Insn} {v : UInt64}
+    (hr : Ready k st) (hwf : RegMapWf k regMap)
+    (hagree : RegsAgree impEnv regMap st)
+    (heval : evalImpArg impEnv a = some v)
+    (hemit : emitLoadArg dst regMap a = .ok insns)
+    (hcode : CodeAt prog st.pc insns)
+    (hdst : dst.toNat < 10) :
+    ExecSteps prog insns.length st (fun st' =>
+      st'.pc = st.pc + slotsLen insns ∧
+      st'.mem = st.mem ∧
+      st'.getReg dst = v ∧
+      ∀ r, r ≠ dst → st'.getReg r = st.getReg r) := by
+  have hsz := hr.size
+  cases a with
+  | var id =>
+    simp only [emitLoadArg] at hemit
+    cases hlu : regMapLookup regMap id with
+    | none => simp [hlu, throw, throwThe, MonadExceptOf.throw] at hemit
+    | some l =>
+      simp only [hlu, pure, Except.pure, Except.ok.injEq] at hemit
       subst hemit
-      intro i hi
-      rcases List.mem_append.mp hi with hi | hi
-      · obtain ⟨op, hop, rfl⟩ := List.mem_map.mp hi
-        have h := hopsLt10 op hop
-        cases op with
-        | mov d s =>
-          exact .mov (by rw [uint8_ofNat_toNat_lt (Nat.lt_trans h.1 (by decide))]; exact h.1)
-            (by rw [uint8_ofNat_toNat_lt (Nat.lt_trans h.2 (by decide))]; exact h.2)
-      · refine emitPostFix_moveInsn pf (fun x hx => ⟨(hpf1 x hx).2, fun s hs => ?_⟩) i hi
-        obtain ⟨d, o⟩ := x
-        dsimp only at hs
-        subst hs
-        obtain ⟨_, _, _, h7, _⟩ := hcopy _ _ hx
-        exact h7
+      rw [← hagree.var hlu heval]
+      exact exec_loadLoc hr (.inl (regMapLookup_ok hwf hlu)) hdst hcode
+  | litU64 u =>
+    simp only [emitLoadArg, pure, Except.pure, Except.ok.injEq] at hemit
+    simp only [evalImpArg, Option.some.injEq] at heval
+    subst hemit; subst heval
+    rw [emitLoadU64_length]
+    exact exec_emitLoadU64 hcode (by omega)
+  | erased => simp [emitLoadArg, throw, throwThe, MonadExceptOf.throw] at hemit
 
-/-- **Master Parallel Argument Assignment Soundness (`exec_emitArgParallelMoves`):**
-    Powered directly by `Trjitt.Lcnf.ParallelMoves.execMoves_spec_nonFixed`!
-    For ANY `regMap`, ANY pairwise-distinct destination registers `dstRegs ⊆ {0..6}`,
-    and ANY `manyArgs` (arbitrary cycles, duplicates, 64-bit literals):
-    1. Every `(dst_i, arg_i)` pair ends with `st'.getReg dst_i = evalImpArg impEnv arg_i`,
-    2. Every register `r < 7` NOT in `dstRegs` (e.g. lexically captured outer vars!) AND `r10`
-       are 100% preserved (`st'.getReg r = st.getReg r`), and
-    3. `st'.mem = st.mem` and `st'.pc = st.pc + slotsLen insns`! -/
-theorem exec_emitArgParallelMoves {prog : VerifiedProgram}
-    {impEnv : ImpEnv} {regMap : RegMap} {dstRegs : List Reg} {manyArgs : List LcnfArg}
-    {insns : List Insn}
-    (hwf : RegMapWf regMap)
-    (hndDst : noDupNat (dstRegs.map (·.toNat)) = true)
-    (hdstLt : ∀ r ∈ dstRegs, r.toNat < 7)
-    (hemit : emitArgParallelMoves regMap dstRegs manyArgs = .ok insns) :
-    ∃ k, k ≤ insns.length ∧ ∀ (st : VmState),
-      11 ≤ st.regs.size →
-      RegsAgree impEnv regMap st →
-      CodeAt prog st.pc insns →
-      ExecSteps prog k st (fun st' =>
-        st'.pc = st.pc + slotsLen insns ∧
-        st'.mem = st.mem ∧
-        st'.getReg 10 = st.getReg 10 ∧
-        (∀ r, r.toNat < 7 → r ∉ dstRegs → st'.getReg r = st.getReg r) ∧
-        (∀ d a, (d, a) ∈ dstRegs.zip manyArgs →
-          ∀ v, evalImpArg impEnv a = some v → st'.getReg d = v)) := by
-  unfold emitArgParallelMoves at hemit
-  cases hlen : (dstRegs.length != manyArgs.length) with
-  | true =>
-    simp [hlen, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hemit
+/-- Running the instructions of `argReg scratch regMap a` leaves the value of `a` in the
+    returned register and changes no register but `scratch`. -/
+theorem exec_argReg {prog : VerifiedProgram} {k : Nat} {st : VmState}
+    {impEnv : ImpEnv} {regMap : RegMap} {scratch : Reg} {a : LcnfArg}
+    {pre : List Insn} {r : Reg} {v : UInt64}
+    (hr : Ready k st) (hwf : RegMapWf k regMap)
+    (hagree : RegsAgree impEnv regMap st)
+    (heval : evalImpArg impEnv a = some v)
+    (hemit : argReg scratch regMap a = .ok (pre, r))
+    (hcode : CodeAt prog st.pc pre)
+    (hsc : scratch.toNat < 10) :
+    ExecSteps prog pre.length st (fun st' =>
+      st'.pc = st.pc + slotsLen pre ∧ st'.mem = st.mem ∧ st'.getReg r = v ∧
+      ∀ x, x ≠ scratch → st'.getReg x = st.getReg x) := by
+  have hsz := hr.size
+  cases a with
+  | var id =>
+    simp only [argReg] at hemit
+    cases hlu : regMapLookup regMap id with
+    | none => simp [hlu, throw, throwThe, MonadExceptOf.throw] at hemit
+    | some l =>
+      simp only [hlu, pure, Except.pure, Except.ok.injEq] at hemit
+      have hv := hagree.var hlu heval
+      by_cases h10 : l < 10
+      · simp only [h10, ↓reduceIte, Prod.mk.injEq] at hemit
+        obtain ⟨rfl, rfl⟩ := hemit
+        exact ExecSteps.refl prog st ⟨by simp, rfl, by rw [← locVal_reg h10]; exact hv, fun _ _ => rfl⟩
+      · simp only [h10, ↓reduceIte, Prod.mk.injEq] at hemit
+        obtain ⟨rfl, rfl⟩ := hemit
+        rw [← hv]
+        exact exec_frameLoad hr (regMapLookup_ok hwf hlu) h10 hsc hcode
+  | litU64 u =>
+    simp only [argReg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+    obtain ⟨rfl, rfl⟩ := hemit
+    simp only [evalImpArg, Option.some.injEq] at heval
+    subst heval
+    rw [emitLoadU64_length]
+    exact exec_emitLoadU64 hcode (by omega)
+  | erased => simp [argReg, throw, throwThe, MonadExceptOf.throw] at hemit
+
+/-- The register `argReg scratch regMap a` returns is `scratch`, or one of `r0..r7` that holds the
+    value of `a` without an instruction. -/
+theorem argReg_reg {k : Nat} {scratch : Reg} {regMap : RegMap} {a : LcnfArg} {pre : List Insn}
+    {r : Reg} (hwf : RegMapWf k regMap) (hemit : argReg scratch regMap a = .ok (pre, r)) :
+    r = scratch ∨ (r.toNat < 8 ∧ pre = [] ∧ ∀ (impEnv : ImpEnv) (st : VmState) (v : UInt64),
+      RegsAgree impEnv regMap st → evalImpArg impEnv a = some v → st.getReg r = v) := by
+  cases a with
+  | var id =>
+    simp only [argReg] at hemit
+    cases hlu : regMapLookup regMap id with
+    | none => simp [hlu, throw, throwThe, MonadExceptOf.throw] at hemit
+    | some l =>
+      simp only [hlu, pure, Except.pure, Except.ok.injEq] at hemit
+      by_cases h10 : l < 10
+      · simp only [h10, ↓reduceIte, Prod.mk.injEq] at hemit
+        obtain ⟨rfl, rfl⟩ := hemit
+        refine .inr ⟨?_, rfl, fun impEnv st v ha hv => ?_⟩
+        · rw [locReg_toNat h10]
+          rcases locOk_iff.mp (regMapLookup_ok hwf hlu) with h | h <;> omega
+        · rw [← locVal_reg h10]; exact ha.var hlu hv
+      · simp only [h10, ↓reduceIte, Prod.mk.injEq] at hemit
+        exact .inl hemit.2.symm
+  | litU64 u =>
+    simp only [argReg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+    exact Or.inl hemit.2.symm
+  | erased => simp [argReg, throw, throwThe, MonadExceptOf.throw] at hemit
+
+theorem imm32?_val {v : UInt64} {i : Int32} (h : imm32? v = some i) : sext32To64 i = v := by
+  unfold imm32? at h
+  dsimp only at h
+  split at h
+  · rename_i hs; cases h; exact beq_iff_eq.mp hs
+  · cases h
+
+theorem dstReg_lt (l : Nat) : (dstReg l).toNat < 10 := by
+  unfold dstReg
+  split
+  · rename_i h; rw [locReg_toNat h]; exact h
+  · decide
+
+/-- `writeBack l` moves the value from `dstReg l` to `l`. -/
+theorem exec_writeBack {prog : VerifiedProgram} {k : Nat} {st : VmState} {l : Nat}
+    (hr : Ready k st) (hl : locOk k l = true) (hcode : CodeAt prog st.pc (writeBack l)) :
+    ExecSteps prog (writeBack l).length st (fun st' =>
+      st'.pc = st.pc + slotsLen (writeBack l) ∧ Kept k [l] st st' ∧
+      locVal st' l = st.getReg (dstReg l)) := by
+  unfold writeBack dstReg at *
+  by_cases h10 : l < 10
+  · simp only [h10, ↓reduceIte] at hcode ⊢
+    exact ExecSteps.refl prog st ⟨rfl, ⟨rfl, id, rfl, fun _ _ _ => rfl⟩, locVal_reg h10⟩
+  · simp only [h10, ↓reduceIte] at hcode ⊢
+    exact ExecSteps.weaken (exec_wordStore (src := .reg 8) hr hl h10 hcode) fun st' hP =>
+      ⟨hP.1, hP.2.1, hP.2.2.1⟩
+
+/-- `emitConst l v` puts `v` into `l`. -/
+theorem exec_emitConst {prog : VerifiedProgram} {k : Nat} {st : VmState} {l : Nat} {v : UInt64}
+    (hr : Ready k st) (hl : locOk k l = true) (hcode : CodeAt prog st.pc (emitConst l v)) :
+    ExecSteps prog (emitConst l v).length st (fun st' =>
+      st'.pc = st.pc + slotsLen (emitConst l v) ∧ Kept k [l] st st' ∧ locVal st' l = v) := by
+  have hsz := hr.size
+  unfold emitConst at *
+  by_cases h10 : l < 10
+  · simp only [h10, ↓reduceIte] at hcode ⊢
+    rw [emitLoadU64_length]
+    refine ExecSteps.weaken (exec_emitLoadU64 hcode (by rw [locReg_toNat h10]; omega)) fun st' hP => ?_
+    refine ⟨hP.1, Kept.of_dst hl hP.2.1 fun r _ _ hr => hP.2.2.2 r ?_, by rw [locVal_reg h10]; exact hP.2.2.1⟩
+    simpa [dstReg, h10] using hr
+  · simp only [h10, ↓reduceIte] at hcode ⊢
+    cases hi : imm32? v with
+    | some i =>
+      simp only [hi] at hcode ⊢
+      refine ExecSteps.weaken (exec_wordStore (src := .imm i) hr hl h10 hcode) fun st' hP =>
+        ⟨hP.1, hP.2.1, hP.2.2.1.trans (imm32?_val hi)⟩
+    | none =>
+      simp only [hi] at hcode ⊢
+      obtain ⟨hc1, hc2⟩ := CodeAt.split_append (a := [.lddw 9 v]) (b := [frameStore l 9]) hcode
+      obtain ⟨_, hpc, hinsn⟩ := CodeAt.singleton hc1
+      have h1 : ExecSteps prog 1 st (fun st1 => st1.pc = st.pc + 2 ∧ st1.mem = st.mem ∧
+          st1.getReg 9 = v ∧ ∀ r, r ≠ 9 → st1.getReg r = st.getReg r) :=
+        ExecSteps.step_setReg hpc hinsn (by simp; omega) fun hcu => by
+          rw [stepInsn_at hcu hpc hinsn]; rfl
+      refine ExecSteps.trans (k2 := 1) h1 fun st1 hP1 hsz1 _ => ?_
+      obtain ⟨hpc1, hm1, h91, ho1⟩ := hP1
+      have hk1 : Kept k [] st st1 := Kept.of_scratch hm1 fun r _ h9 => ho1 r h9
+      refine ExecSteps.weaken (exec_wordStore (src := .reg 9) (hk1.ready hsz1 hr) hl h10
+        (by rw [hpc1]; exact hc2)) fun st2 hP2 => ?_
+      exact ⟨by rw [hP2.1, hpc1]; rfl, (hk1.mono nofun).trans hP2.2.1 fun _ h => h,
+        hP2.2.2.1.trans h91⟩
+
+/-! ### 10. Allocation -/
+
+theorem allocLoc_spec {pl : AllocPlan} {jpMap : JpMap} {used : List Nat} {x : Nat}
+    {near avoid : List Nat} {l : Nat} (h : allocLoc pl jpMap used x near avoid = some l) :
+    locOk pl.frame l = true ∧ l ∉ used := by
+  have := List.find?_some h
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at this
+  exact ⟨this.1, list_contains_false_iff.mp this.2⟩
+
+theorem allocLocs_spec {pl : AllocPlan} {jpMap : JpMap} :
+    ∀ {xs : List (Nat × List Nat)} {used ls : List Nat}, allocLocs pl jpMap xs used = some ls →
+      ls.length = xs.length ∧ (∀ l ∈ ls, locOk pl.frame l = true ∧ l ∉ used) ∧ ls.Nodup
+  | [], _, _, h => by
+    simp only [allocLocs, Option.some.injEq] at h; subst h
+    exact ⟨rfl, nofun, List.nodup_nil⟩
+  | (x, near) :: rest, used, ls, h => by
+    simp only [allocLocs, bind, Option.bind] at h
+    cases hl : allocLoc pl jpMap used x near [] with
+    | none => simp [hl] at h
+    | some l =>
+      simp only [hl] at h
+      cases hr : allocLocs pl jpMap rest (l :: used) with
+      | none => simp [hr] at h
+      | some rs =>
+        simp only [hr, pure, Option.some.injEq] at h
+        subst h
+        obtain ⟨h1, h2⟩ := allocLoc_spec hl
+        obtain ⟨h3, h4, h5⟩ := allocLocs_spec hr
+        refine ⟨by simp [h3], fun y hy => ?_, List.nodup_cons.mpr
+          ⟨fun hm => (h4 l hm).2 (List.mem_cons_self ..), h5⟩⟩
+        rcases List.mem_cons.mp hy with rfl | hy
+        · exact ⟨h1, h2⟩
+        · exact ⟨(h4 y hy).1, fun hm => (h4 y hy).2 (List.mem_cons_of_mem _ hm)⟩
+
+/-! ### 11. Parallel moves -/
+
+/-- The effect of one move on every location and on the temporary `r8`. -/
+private theorem exec_moveInsns {prog : VerifiedProgram} {k : Nat} {st : VmState} {d s : Nat}
+    (hr : Ready k st) (hd : locOk k d = true ∨ d = 8) (hs : locOk k s = true ∨ s = 8)
+    (hcode : CodeAt prog st.pc (moveInsns (.mov d s))) :
+    ExecSteps prog (moveInsns (.mov d s)).length st (fun st' =>
+      st'.pc = st.pc + slotsLen (moveInsns (.mov d s)) ∧ Kept k [d] st st' ∧
+      ∀ l, (locOk k l = true ∨ l = 8) → locVal st' l = execMove (locVal st) (.mov d s) l) := by
+  have hs' : locOk k s = true ∨ s < 10 := hs.imp id fun h => by omega
+  have hmain : ExecSteps prog (moveInsns (.mov d s)).length st (fun st' =>
+      st'.pc = st.pc + slotsLen (moveInsns (.mov d s)) ∧ Kept k [d] st st' ∧
+      locVal st' d = locVal st s ∧ (d ≠ 8 → st'.getReg 8 = st.getReg 8)) := by
+    unfold moveInsns at hcode ⊢
+    dsimp only at hcode ⊢
+    by_cases hd10 : d < 10
+    · simp only [hd10, ↓reduceIte] at hcode ⊢
+      refine ExecSteps.weaken (exec_loadLoc hr hs' (by rw [locReg_toNat hd10]; exact hd10) hcode)
+        fun st' hP => ?_
+      obtain ⟨h1, h2, h3, h4⟩ := hP
+      refine ⟨h1, ?_, by rw [locVal_reg hd10]; exact h3,
+        fun h8 => h4 8 (locReg_ne hd10 (by simp; omega)).symm⟩
+      rcases hd with hd | rfl
+      · exact Kept.of_dst hd h2 fun r _ _ hne => h4 r (by simpa [dstReg, hd10] using hne)
+      · exact (Kept.of_scratch h2 fun r h8 _ => h4 r h8).mono nofun
+    · have hdk : locOk k d = true := hd.resolve_right (by omega)
+      simp only [hd10, ↓reduceIte] at hcode ⊢
+      by_cases hs10 : s < 10
+      · simp only [hs10, ↓reduceIte] at hcode ⊢
+        refine ExecSteps.weaken (exec_wordStore (src := .reg (locReg s)) hr hdk hd10 hcode)
+          fun st' hP => ⟨hP.1, hP.2.1, ?_, fun _ => hP.2.2.2 8⟩
+        rw [locVal_reg hs10]; exact hP.2.2.1
+      · simp only [hs10, ↓reduceIte] at hcode ⊢
+        obtain ⟨hc1, hc2⟩ := CodeAt.split_append (a := [frameLoad 9 s]) (b := [frameStore d 9]) hcode
+        refine ExecSteps.trans (k1 := 1) (k2 := 1)
+          (exec_frameLoad hr (hs'.resolve_right hs10) hs10 (by decide) hc1) fun st1 hP1 hsz1 _ => ?_
+        obtain ⟨hpc1, hm1, h91, ho1⟩ := hP1
+        have hk1 : Kept k [] st st1 := Kept.of_scratch hm1 fun r _ h9 => ho1 r h9
+        refine ExecSteps.weaken (exec_wordStore (src := .reg 9) (hk1.ready hsz1 hr) hdk hd10
+          (by rw [hpc1]; exact hc2)) fun st2 hP2 => ?_
+        exact ⟨by rw [hP2.1, hpc1]; rfl, (hk1.mono nofun).trans hP2.2.1 fun _ h => h,
+          hP2.2.2.1.trans h91, fun _ => (hP2.2.2.2 8).trans (ho1 8 (by decide))⟩
+  refine ExecSteps.weaken hmain fun st' hP => ⟨hP.1, hP.2.1, fun l hl => ?_⟩
+  obtain ⟨_, hk, hv, h8⟩ := hP
+  unfold execMove
+  by_cases he : l = d
+  · rw [he]; simpa using hv
+  · simp only [he, ↓reduceIte]
+    rcases hl with hl | rfl
+    · exact hk.locs l hl (by simpa using he)
+    · rw [locVal_reg (by omega), locVal_reg (by omega)]
+      exact h8 (fun h => he h.symm)
+
+private theorem exec_moves {prog : VerifiedProgram} {k : Nat} {D : List Nat} :
+    ∀ (ops : List MoveOp) (st : VmState), Ready k st →
+      (∀ d s, MoveOp.mov d s ∈ ops →
+        ((locOk k d = true ∧ d ∈ D) ∨ d = 8) ∧ (locOk k s = true ∨ s = 8)) →
+      CodeAt prog st.pc (ops.flatMap moveInsns) →
+      ExecSteps prog (ops.flatMap moveInsns).length st (fun st' =>
+        st'.pc = st.pc + slotsLen (ops.flatMap moveInsns) ∧ Kept k (8 :: D) st st' ∧
+        ∀ l, (locOk k l = true ∨ l = 8) → locVal st' l = execMoves ops (locVal st) l)
+  | [], st, _, _, _ => ExecSteps.refl prog st ⟨rfl, ⟨rfl, id, rfl, fun _ _ _ => rfl⟩, fun _ _ => rfl⟩
+  | .mov d s :: ops, st, hr, hops, hcode => by
+    simp only [List.flatMap_cons] at hcode ⊢
+    obtain ⟨hc1, hc2⟩ := CodeAt.split_append hcode
+    obtain ⟨hd, hs⟩ := hops d s (List.mem_cons_self ..)
+    rw [List.length_append]
+    refine ExecSteps.trans (exec_moveInsns hr (hd.imp And.left id) hs hc1) fun st1 hP1 hsz1 _ => ?_
+    obtain ⟨hpc1, hk1, hv1⟩ := hP1
+    refine ExecSteps.weaken (exec_moves ops st1 (hk1.ready hsz1 hr)
+      (fun d s hm => hops d s (List.mem_cons_of_mem _ hm)) (by rw [hpc1]; exact hc2)) fun st2 hP2 => ?_
+    obtain ⟨hpc2, hk2, hv2⟩ := hP2
+    refine ⟨by rw [hpc2, hpc1, slotsLen_append, Nat.add_assoc], (hk1.mono fun l hl => ?_).trans hk2
+      fun _ h => h, fun l hl => ?_⟩
+    · simp only [List.mem_singleton] at hl; subst hl
+      rcases hd with h | rfl
+      · exact List.mem_cons_of_mem _ h.2
+      · exact List.mem_cons_self ..
+    · rw [hv2 l hl]
+      -- the remaining moves read only valid locations, where the two environments agree
+      have key : ∀ (ops : List MoveOp) (σ τ : Nat → UInt64),
+          (∀ d s, MoveOp.mov d s ∈ ops → (locOk k s = true ∨ s = 8)) →
+          (∀ l, (locOk k l = true ∨ l = 8) → σ l = τ l) →
+          ∀ l, (locOk k l = true ∨ l = 8) → execMoves ops σ l = execMoves ops τ l := by
+        intro ops
+        induction ops with
+        | nil => intro σ τ _ h l hl; exact h l hl
+        | cons op ops ih =>
+          intro σ τ hsrc h l hl
+          obtain ⟨d, s⟩ := op
+          refine ih _ _ (fun d s hm => hsrc d s (List.mem_cons_of_mem _ hm)) (fun x hx => ?_) l hl
+          unfold execMove
+          dsimp only
+          split
+          · exact h s (hsrc d s (List.mem_cons_self ..))
+          · exact h x hx
+      exact key ops _ _ (fun d s hm => (hops d s (List.mem_cons_of_mem _ hm)).2) hv1 l hl
+
+private theorem exec_consts {prog : VerifiedProgram} {k : Nat} {D : List Nat} :
+    ∀ (cs : List (Nat × UInt64)) (st : VmState), Ready k st →
+      (∀ c ∈ cs, locOk k c.1 = true ∧ c.1 ∈ D) → (cs.map Prod.fst).Nodup →
+      CodeAt prog st.pc (cs.flatMap fun c => emitConst c.1 c.2) →
+      ExecSteps prog (cs.flatMap fun c => emitConst c.1 c.2).length st (fun st' =>
+        st'.pc = st.pc + slotsLen (cs.flatMap fun c => emitConst c.1 c.2) ∧ Kept k D st st' ∧
+        (∀ l, locOk k l = true → l ∉ cs.map Prod.fst → locVal st' l = locVal st l) ∧
+        ∀ c ∈ cs, locVal st' c.1 = c.2)
+  | [], st, _, _, _, _ =>
+    ExecSteps.refl prog st ⟨rfl, ⟨rfl, id, rfl, fun _ _ _ => rfl⟩, fun _ _ _ => rfl, nofun⟩
+  | (d, v) :: cs, st, hr, hcs, hnd, hcode => by
+    simp only [List.flatMap_cons] at hcode ⊢
+    simp only [List.map_cons, List.nodup_cons] at hnd
+    obtain ⟨hc1, hc2⟩ := CodeAt.split_append hcode
+    obtain ⟨hd, hdD⟩ := hcs (d, v) (List.mem_cons_self ..)
+    rw [List.length_append]
+    refine ExecSteps.trans (exec_emitConst hr hd hc1) fun st1 hP1 hsz1 _ => ?_
+    obtain ⟨hpc1, hk1, hv1⟩ := hP1
+    refine ExecSteps.weaken (exec_consts cs st1 (hk1.ready hsz1 hr)
+      (fun c hc => hcs c (List.mem_cons_of_mem _ hc)) hnd.2 (by rw [hpc1]; exact hc2)) fun st2 hP2 => ?_
+    obtain ⟨hpc2, hk2, ho2, hv2⟩ := hP2
+    refine ⟨by rw [hpc2, hpc1, slotsLen_append, Nat.add_assoc],
+      (hk1.mono fun l hl => by simp only [List.mem_singleton] at hl; subst hl; exact hdD).trans hk2
+        fun _ h => h, fun l hl hn => ?_, fun c hc => ?_⟩
+    · simp only [List.map_cons, List.mem_cons, not_or] at hn
+      exact (ho2 l hl hn.2).trans (hk1.locs l hl (by simpa using hn.1))
+    · rcases List.mem_cons.mp hc with rfl | hc
+      · exact (ho2 _ hd hnd.1).trans hv1
+      · exact hv2 c hc
+
+/-- What `splitArgs` returns: every pair is a move from the location of its variable or a
+    constant, and the destinations of moves and constants are those of the pairs, each once. -/
+private theorem splitArgs_spec {k : Nat} {regMap : RegMap} (hwf : RegMapWf k regMap) :
+    ∀ {xs : List (Nat × LcnfArg)} {ps : List (Nat × Nat)} {cs : List (Nat × UInt64)},
+      splitArgs regMap xs = .ok (ps, cs) → (xs.map Prod.fst).Nodup →
+      (∀ p ∈ ps, p.1 ∈ xs.map Prod.fst ∧ locOk k p.2 = true) ∧
+      (∀ c ∈ cs, c.1 ∈ xs.map Prod.fst) ∧
+      (ps.map Prod.fst).Nodup ∧ (cs.map Prod.fst).Nodup ∧
+      (∀ p ∈ ps, p.1 ∉ cs.map Prod.fst) ∧
+      ∀ d a, (d, a) ∈ xs →
+        (∃ id s, a = .var id ∧ regMapLookup regMap id = some s ∧ (d, s) ∈ ps) ∨
+        (∃ v, a = .litU64 v ∧ (d, v) ∈ cs)
+  | [], ps, cs, h, _ => by
+    simp only [splitArgs, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    simp
+  | (d, a) :: rest, ps, cs, h, hnd => by
+    simp only [splitArgs, bind, Except.bind] at h
+    simp only [List.map_cons, List.nodup_cons] at hnd
+    cases hr : splitArgs regMap rest with
+    | error _ => simp [hr] at h
+    | ok q =>
+      obtain ⟨ps', cs'⟩ := q
+      simp only [hr] at h
+      obtain ⟨h1, h2, h3, h4, h5, h6⟩ := splitArgs_spec hwf hr hnd.2
+      have hdp : d ∉ ps'.map Prod.fst := fun hm => by
+        obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hm; exact hnd.1 (h1 p hp).1
+      have hdc : d ∉ cs'.map Prod.fst := fun hm => by
+        obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hm; exact hnd.1 (h2 p hp)
+      cases a with
+      | erased => simp [throw, throwThe, MonadExceptOf.throw] at h
+      | var id =>
+        simp only at h
+        cases hlu : regMapLookup regMap id with
+        | none => simp [hlu, throw, throwThe, MonadExceptOf.throw] at h
+        | some s =>
+          simp only [hlu, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, rfl⟩ := h
+          refine ⟨fun p hp => ?_, fun c hc => List.mem_cons_of_mem _ (h2 c hc),
+            List.nodup_cons.mpr ⟨hdp, h3⟩, h4, fun p hp => ?_, fun d' a' hm => ?_⟩
+          · rcases List.mem_cons.mp hp with rfl | hp
+            · exact ⟨List.mem_cons_self .., regMapLookup_ok hwf hlu⟩
+            · exact ⟨List.mem_cons_of_mem _ (h1 p hp).1, (h1 p hp).2⟩
+          · rcases List.mem_cons.mp hp with rfl | hp
+            · exact hdc
+            · exact h5 p hp
+          · rcases List.mem_cons.mp hm with he | hm
+            · cases he; exact .inl ⟨id, s, rfl, hlu, List.mem_cons_self ..⟩
+            · rcases h6 d' a' hm with ⟨i, s', e, hl, hp⟩ | hc
+              · exact .inl ⟨i, s', e, hl, List.mem_cons_of_mem _ hp⟩
+              · exact .inr hc
+      | litU64 v =>
+        simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        refine ⟨fun p hp => ⟨List.mem_cons_of_mem _ (h1 p hp).1, (h1 p hp).2⟩, fun c hc => ?_, h3,
+          List.nodup_cons.mpr ⟨hdc, h4⟩, fun p hp hm => ?_, fun d' a' hm => ?_⟩
+        · rcases List.mem_cons.mp hc with rfl | hc
+          · exact List.mem_cons_self ..
+          · exact List.mem_cons_of_mem _ (h2 c hc)
+        · rcases List.mem_cons.mp hm with he | hm
+          · exact hdp (List.mem_map.mpr ⟨p, hp, he⟩)
+          · exact h5 p hp hm
+        · rcases List.mem_cons.mp hm with he | hm
+          · cases he; exact .inr ⟨v, rfl, List.mem_cons_self ..⟩
+          · rcases h6 d' a' hm with hp | ⟨w, e, hc⟩
+            · exact .inl hp
+            · exact .inr ⟨w, e, List.mem_cons_of_mem _ hc⟩
+
+/-- **The simultaneous assignment of arguments to locations.** For distinct valid destinations and
+    any arguments (cycles, one source for several destinations, constants), every destination ends with
+    the value of its argument and no other location changes. -/
+theorem exec_emitArgMoves {prog : VerifiedProgram} {k : Nat}
+    {impEnv : ImpEnv} {regMap : RegMap} {dsts : List Nat} {args : List LcnfArg}
+    {insns : List Insn} (hwf : RegMapWf k regMap) (hnd : dsts.Nodup)
+    (hok : ∀ l ∈ dsts, locOk k l = true)
+    (hemit : emitArgMoves regMap dsts args = .ok insns) (st : VmState) (hr : Ready k st)
+    (hagree : RegsAgree impEnv regMap st) (hcode : CodeAt prog st.pc insns) :
+    ExecSteps prog insns.length st (fun st' =>
+      st'.pc = st.pc + slotsLen insns ∧ Kept k dsts st st' ∧
+      ∀ d a, (d, a) ∈ dsts.zip args → ∀ v, evalImpArg impEnv a = some v → locVal st' d = v) := by
+  simp only [emitArgMoves, bind, Except.bind] at hemit
+  cases hlen : (dsts.length != args.length) with
+  | true => simp [hlen, throw, throwThe, MonadExceptOf.throw] at hemit
   | false =>
-    simp only [hlen, Bool.false_eq_true, ↓reduceIte, bind, Except.bind] at hemit
-    have hlenEq : dstRegs.length = manyArgs.length := by
-      simp only [bne_eq_false_iff_eq] at hlen; exact hlen
-    cases hplan : planArgMoves regMap (dstRegs.zip manyArgs) [] with
-    | error _ => simp [hplan] at hemit
-    | ok pair =>
-      obtain ⟨prim, pf⟩ := pair
-      simp only [hplan, pure, Except.pure, Except.ok.injEq] at hemit
-      let fullSrc := buildFullSrc prim
-      have hzipFst : (dstRegs.zip manyArgs).map Prod.fst = dstRegs :=
-        List.map_fst_zip (Nat.le_of_eq hlenEq)
-      have hndZip : noDupNat ((dstRegs.zip manyArgs).map (fun p => p.1.toNat)) = true := by
-        have hmap : (dstRegs.zip manyArgs).map (fun p => p.1.toNat) =
-            ((dstRegs.zip manyArgs).map Prod.fst).map (·.toNat) := by
-          simp [List.map_map, Function.comp_def]
-        rw [hmap, hzipFst]; exact hndDst
-      have hzipLt : ∀ p ∈ dstRegs.zip manyArgs, p.1.toNat < 7 := fun p hp =>
-        hdstLt p.1 (hzipFst ▸ List.mem_map_of_mem hp)
-      obtain ⟨hp1, hpf1, hndP1, hndP2, hndPf, hdisj, hcov, hcopy⟩ :=
-        planArgMoves_spec hwf (dstRegs.zip manyArgs) [] prim pf hndZip hzipLt
-          (fun _ h => by cases h) rfl hplan
-      have hfullSz : fullSrc.size = 7 := buildFullSrc_size prim
-      have hfullLt : ∀ j (hj : j < fullSrc.size), fullSrc[j]'hj < 7 :=
-        buildFullSrc_lt prim (fun x hx => (hp1 x hx).2.2.1)
-      have hfullDist : NonFixedDistinctInDest 0 fullSrc :=
-        buildFullSrc_nonFixedDistinct hndP2
-      have hpmOpsLt := emitParallelMoves_ops_lt (fromSlot := 0) (top := 7) (src := fullSrc)
-        (by rw [hfullSz]; omega) hfullLt
-      generalize hpmEq : emitParallelMoves 0 7 fullSrc = pmRes at hpmOpsLt hemit
-      obtain ⟨pmOps, pmTop⟩ := pmRes
-      dsimp only at hpmOpsLt hemit
-      have hpmSpec' : ∀ σ,
-          (∀ j (hj : j < fullSrc.size), execMoves pmOps σ (0 + j) = σ fullSrc[j]) ∧
-          pmTop ≤ 7 + fullSrc.size / 2 := by
-        intro σ
-        have hsp := execMoves_spec_nonFixed 0 7 fullSrc σ (by rw [hfullSz]; omega) hfullLt hfullDist
-        rw [hpmEq] at hsp
-        have hsp' :
-            (∀ i (hi : i < fullSrc.size), execMoves pmOps σ (0 + i) = σ fullSrc[i]) ∧
-            (∀ s, (s < 0 ∨ (0 + fullSrc.size ≤ s ∧ s < 7) ∨ pmTop ≤ s) → execMoves pmOps σ s = σ s) ∧
-            7 ≤ pmTop ∧
-            pmTop ≤ 7 + fullSrc.size / 2 ∧
-            pmOps.size ≤ 3 * fullSrc.size / 2 ∧
-            pmOps.size ≤ 2 * fullSrc.size ∧
-            ((∀ j (hj : j < fullSrc.size), fullSrc[j] ≠ 0 + j → (σ fullSrc[j]).isSome = true) →
-              MovesDefined pmOps σ) := hsp
-        exact ⟨hsp'.1, hsp'.2.2.2.1⟩
-      have hnewTopLe : pmTop ≤ 10 := by
-        have h1 := (hpmSpec' (fun _ => none)).2
-        rw [hfullSz] at h1; omega
-      have hopsLt10 : ∀ op ∈ pmOps.toList, match op with | .mov d s => d < 10 ∧ s < 10 := by
-        intro op hop
-        have hlt := hpmOpsLt op hop
-        cases op with
-        | mov d s =>
-          dsimp only at hlt
-          exact ⟨Nat.lt_of_lt_of_le hlt.1 hnewTopLe, Nat.lt_of_lt_of_le hlt.2 hnewTopLe⟩
-      refine ⟨pmOps.toList.length + pf.length, by rw [← hemit]; simp, fun st hsz hagree hcode => ?_⟩
-      rw [← hemit] at hcode ⊢
-      obtain ⟨hpmCode, hpfCode⟩ := CodeAt.split_append hcode
-      have hpmSpec := hpmSpec' (vmToSlotEnv st)
-      have hstepPm := exec_moveOps_list pmOps.toList st hsz hopsLt10 hpmCode
-      have hfoldEq : ∀ (ops : Array MoveOp) (σ : SlotEnv),
-          ops.toList.foldl (fun acc op => execMovOp op acc) σ = execMoves ops σ := by
-        intro ops σ; simp [execMoves, Array.foldl_toList]
-      have hpfDisj : ∀ d d0, (d, .copyFrom d0) ∈ pf → d0 ∉ pf.map Prod.fst :=
-        fun d d0 hm => let ⟨_, _, _, _, hnot⟩ := hcopy d d0 hm; hnot
-      refine ExecSteps.trans hstepPm fun st1 hP1 hsz1 _ => ?_
-      obtain ⟨hpc1, hmem1, hr10_1, hslot1⟩ := hP1
-      rw [hfoldEq] at hslot1
-      have hpmSlots : slotsLen (pmOps.toList.map moveOpToSbpf) = pmOps.toList.length :=
-        slotsLen_map_moveOpToSbpf pmOps.toList
-      have hcodePf : CodeAt prog st1.pc (emitPostFix pf) := by
-        rw [hpc1, ← hpmSlots]; exact hpfCode
-      have hstepPf := exec_emitPostFix pf st1 (by omega)
-        (fun x hx => (hpf1 x hx).2) hndPf hpfDisj hcodePf
-      -- Extract st1 register values from `execMoves_spec_nonFixed`!
-      have hst1_reg : ∀ (r : Reg) (hr : r.toNat < 7),
-          st1.getReg r = st.getReg (UInt8.ofNat (fullSrc[r.toNat]'(by rw [hfullSz]; exact hr))) := by
-        intro r hr
-        have hslotAt : vmToSlotEnv st1 r.toNat = execMoves pmOps (vmToSlotEnv st) r.toNat :=
-          congrFun hslot1 r.toNat
-        have hass := hpmSpec.1 r.toNat (by rw [hfullSz]; exact hr)
-        simp only [Nat.zero_add] at hass
-        rw [hass] at hslotAt
-        have hsrcLt10 : fullSrc[r.toNat]'(by rw [hfullSz]; exact hr) < 10 := by
-          have := hfullLt r.toNat (by rw [hfullSz]; exact hr); omega
-        unfold vmToSlotEnv at hslotAt
-        simp only [show r.toNat < 10 by omega, hsrcLt10, ↓reduceIte, Option.some.injEq] at hslotAt
-        have hofR : UInt8.ofNat r.toNat = r := UInt8.eq_of_toBitVec_eq (by simp)
-        rw [hofR] at hslotAt
-        exact hslotAt
-      refine ExecSteps.weaken hstepPf fun st2 hP2 => ?_
-      obtain ⟨hpc2, hmem2, hpres2, hcp2, hld2⟩ := hP2
-      refine ⟨by rw [slotsLen_append, hpmSlots]; omega, hmem2.trans hmem1, ?_, ?_, ?_⟩
-      · have h10NotPf : (10 : Reg) ∉ pf.map Prod.fst := fun hm => by
-          rcases List.mem_map.mp hm with ⟨x, hx, hxeq⟩
-          have := (hpf1 x hx).2
-          rw [hxeq] at this; exact absurd this (by decide)
-        exact (hpres2 10 h10NotPf).trans hr10_1
-      · intro r hrLt hrNotDst
-        have hrNotPf : r ∉ pf.map Prod.fst := fun hm => by
-          rcases List.mem_map.mp hm with ⟨x, hx, hxeq⟩
-          have hxIn := (hpf1 x hx).1
-          rw [hzipFst, hxeq] at hxIn
-          exact hrNotDst hxIn
-        have hrNotPrim : ∀ x ∈ prim, x.1.toNat ≠ r.toNat := fun x hx heq => by
-          have hxEq : x.1 = r := UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq heq)
-          have hxIn := (hp1 x hx).1
-          rw [hzipFst, hxEq] at hxIn
-          exact hrNotDst hxIn
-        have h1 := hpres2 r hrNotPf
-        have h2 := hst1_reg r hrLt
-        have h3 := buildFullSrc_at_not_mem hrLt hrNotPrim
-        rw [h3] at h2
-        have hofR : UInt8.ofNat r.toNat = r := UInt8.eq_of_toBitVec_eq (by simp)
-        rw [hofR] at h2
-        exact h1.trans h2
-      · intro d a hmemZip v hevalA
-        have hc := hcov (d, a) hmemZip
-        have hdLt : d.toNat < 7 := hzipLt (d, a) hmemZip
-        cases a with
-        | erased => simp at hc
-        | litU64 u =>
-          simp only [evalImpArg, Option.some.injEq] at hevalA
-          subst hevalA
-          exact hld2 d u hc
-        | var id =>
-          simp only [evalImpArg] at hevalA
-          obtain ⟨srcReg, hlu, hor⟩ := hc
-          obtain ⟨v', hv', hregS⟩ := hagree id srcReg hlu
-          rw [hv', Option.some.injEq] at hevalA
-          subst hevalA
-          rcases hor with hInPrim | ⟨d0, hInPf, hS⟩
-          · have hdNotPf : d ∉ pf.map Prod.fst := fun hm =>
-              hdisj d d (List.mem_map.mpr ⟨(d, srcReg.toNat), hInPrim, rfl⟩) hm rfl
-            have h1 := hpres2 d hdNotPf
-            have h2 := hst1_reg d hdLt
-            have h3 := buildFullSrc_at_mem hndP1 hInPrim hdLt
-            rw [h3] at h2
-            have hofS : UInt8.ofNat srcReg.toNat = srcReg := UInt8.eq_of_toBitVec_eq (by simp)
-            rw [hofS] at h2
-            exact (h1.trans h2).trans hregS
-          · rcases hS with hEmpty | hInPrim0
-            · cases hEmpty
-            · have hd0Lt : d0.toNat < 7 := (hp1 (d0, srcReg.toNat) hInPrim0).2.1
-              have h1 := hcp2 d d0 hInPf
-              have h2 := hst1_reg d0 hd0Lt
-              have h3 := buildFullSrc_at_mem hndP1 hInPrim0 hd0Lt
-              rw [h3] at h2
-              have hofS : UInt8.ofNat srcReg.toNat = srcReg := UInt8.eq_of_toBitVec_eq (by simp)
-              rw [hofS] at h2
-              exact (h1.trans h2).trans hregS
-
+    simp only [hlen, Bool.false_eq_true, ↓reduceIte] at hemit
+    cases hsp : splitArgs regMap (dsts.zip args) with
+    | error _ => simp [hsp] at hemit
+    | ok q =>
+      obtain ⟨ps, cs⟩ := q
+      simp only [hsp] at hemit
+      have hfst : (dsts.zip args).map Prod.fst = dsts :=
+        List.map_fst_zip (by simp only [bne_eq_false_iff_eq] at hlen; omega)
+      obtain ⟨h1, h2, h3, h4, h5, h6⟩ := splitArgs_spec hwf hsp (by rw [hfst]; exact hnd)
+      rw [hfst] at h1 h2
+      have h8 : (8 : Nat) ∉ ps.map Prod.fst := fun hm => by
+        obtain ⟨p, hp, he⟩ := List.mem_map.mp hm
+        have := locOk_iff.mp (hok _ (h1 p hp).1)
+        omega
+      cases hsch : schedule 8 ps with
+      | none => simp [hsch, throw, throwThe, MonadExceptOf.throw] at hemit
+      | some ops =>
+        simp only [hsch, pure, Except.pure, Except.ok.injEq] at hemit
+        subst hemit
+        obtain ⟨hc1, hc2⟩ := CodeAt.split_append hcode
+        rw [List.length_append]
+        refine ExecSteps.trans (exec_moves (D := dsts) ops st hr (fun d s hm => ?_) hc1)
+          fun st1 hP1 hsz1 _ => ?_
+        · exact schedule_mem (fun d => (locOk k d = true ∧ d ∈ dsts) ∨ d = 8)
+            (fun s => locOk k s = true ∨ s = 8) (fun _ h => h.imp And.left id) (.inr rfl)
+            (fun p hp => ⟨.inl ⟨hok _ (h1 p hp).1, (h1 p hp).1⟩, .inl (h1 p hp).2⟩) hsch hm
+        obtain ⟨hpc1, hk1, hv1⟩ := hP1
+        have hk1' : Kept k dsts st st1 := ⟨hk1.mask, hk1.mem, hk1.fp, fun l hl hn =>
+          hk1.locs l hl fun hm => by
+            rcases List.mem_cons.mp hm with rfl | hm
+            · have := locOk_iff.mp hl; omega
+            · exact hn hm⟩
+        obtain ⟨hsd, hso⟩ := schedule_spec h3 h8 hsch (locVal st)
+        refine ExecSteps.weaken (exec_consts (D := dsts) cs st1 (hk1.ready hsz1 hr)
+          (fun c hc => ⟨hok _ (h2 c hc), h2 c hc⟩) h4 (by rw [hpc1]; exact hc2)) fun st2 hP2 => ?_
+        obtain ⟨hpc2, hk2, ho2, hv2⟩ := hP2
+        refine ⟨by rw [hpc2, hpc1, slotsLen_append, Nat.add_assoc], hk1'.trans hk2 fun _ h => h,
+          fun d a hm v hv => ?_⟩
+        have hd : locOk k d = true := hok d (List.of_mem_zip hm).1
+        rcases h6 d a hm with ⟨id, s, rfl, hlu, hp⟩ | ⟨w, rfl, hc⟩
+        · rw [ho2 d hd (h5 _ hp), hv1 d (.inl hd), hsd _ hp]
+          exact hagree.var hlu hv
+        · simp only [evalImpArg, Option.some.injEq] at hv
+          exact (hv2 _ hc).trans hv
 
 end Trjitt.Lcnf

@@ -1,4 +1,4 @@
-import Trjitt.Lcnf.LowerToSbpf.Compile
+import Trjitt.Lcnf.LowerToSbpf.Function
 
 /-!
 # Erasing `.zero` binders does not change the bytecode
@@ -11,7 +11,6 @@ function itself.
 namespace Trjitt.Lcnf
 
 open Trjitt.Sbpf
-open Trjitt.Lcnf.ParallelMoves
 
 /-! ### 10. Zero-Cost QTT Erasure Bytecode Identity (`compileLcnfToSbpf_zero_erasure`) -/
 
@@ -390,111 +389,108 @@ theorem hasJoinArms_eraseZero :
 termination_by structural _ arms => arms
 end
 
+private theorem paramHome_zeroMatch {jpM₁ jpM₂ : JpMap} {sigs : List JpSig}
+    (hm : jpMapZeroMatch jpM₁ jpM₂ sigs) (p : Nat) : paramHome jpM₂ p = paramHome jpM₁ p := by
+  obtain ⟨rfl, _⟩ := hm
+  unfold paramHome
+  induction jpM₁ generalizing sigs with
+  | nil => rfl
+  | cons c cs ih => simp only [List.map_cons, List.findSome?_cons, manyParamIds_nonZeroParams] at ih ⊢
+                    simp only [List.findSome?_map, Function.comp_def, manyParamIds_nonZeroParams]
+
+private theorem allocLoc_zeroMatch {jpM₁ jpM₂ : JpMap} {sigs : List JpSig}
+    (hm : jpMapZeroMatch jpM₁ jpM₂ sigs) (pl : AllocPlan) :
+    allocLoc pl jpM₂ = allocLoc pl jpM₁ := by
+  have hh : paramHome jpM₂ = paramHome jpM₁ := funext (paramHome_zeroMatch hm)
+  have hr : jpM₂.flatMap (·.paramRegs) = jpM₁.flatMap (·.paramRegs) := by
+    obtain ⟨rfl, _⟩ := hm
+    simp [List.flatMap_map]
+  funext used x near avoid
+  unfold allocLoc candidates wanted
+  rw [hh, hr]
+
+private theorem allocLocs_zeroMatch {jpM₁ jpM₂ : JpMap} {sigs : List JpSig}
+    (hm : jpMapZeroMatch jpM₁ jpM₂ sigs) (pl : AllocPlan) :
+    ∀ xs used, allocLocs pl jpM₂ xs used = allocLocs pl jpM₁ xs used
+  | [], _ => rfl
+  | (x, near) :: rest, used => by
+    simp only [allocLocs, allocLoc_zeroMatch hm, allocLocs_zeroMatch hm pl rest]
+
+private theorem placeLet_zeroMatch {jpM₁ jpM₂ : JpMap} {sigs : List JpSig}
+    (hm : jpMapZeroMatch jpM₁ jpM₂ sigs) (pl : AllocPlan) :
+    placeLet pl jpM₂ = placeLet pl jpM₁ := by
+  funext regMap used x rhs
+  unfold placeLet
+  rw [allocLoc_zeroMatch hm]
+
+private theorem placeLoad_zeroMatch {jpM₁ jpM₂ : JpMap} {sigs : List JpSig}
+    (hm : jpMapZeroMatch jpM₁ jpM₂ sigs) (pl : AllocPlan) :
+    placeLoad pl jpM₂ = placeLoad pl jpM₁ := by
+  funext regMap used x w addr off
+  unfold placeLoad
+  rw [allocLoc_zeroMatch hm]
+
 mutual
 /-- Every `.zero` binder, parameter, and argument emits literally 0 sBPF instructions! -/
 theorem compileCode_zero_erasure :
-    ∀ (c : LcnfCode) (manyVars : List Nat) (liveTok : Nat) (sigs : List JpSig)
+    ∀ (c : LcnfCode) (pl : AllocPlan) (manyVars : List Nat) (liveTok : Nat) (sigs : List JpSig)
       (regMap : RegMap) (jpM₁ jpM₂ : JpMap) (pc : Nat) (fall : Option Nat),
       checkQttLinearCode manyVars liveTok sigs c = true →
       jpMapZeroMatch jpM₁ jpM₂ sigs →
-      compileCode regMap jpM₂ fall pc (eraseZeroQtyCode (jpSigsToQtys sigs) c) =
-        compileCode regMap jpM₁ fall pc c
-  | .letVal p rhs body, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
+      compileCode pl regMap jpM₂ fall pc (eraseZeroQtyCode (jpSigsToQtys sigs) c) =
+        compileCode pl regMap jpM₁ fall pc c
+  | .letVal p rhs body, pl, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
     simp only [checkQttLinearCode] at hck
     cases hq : p.qty with
     | zero =>
       simp only [hq, Bool.and_eq_true] at hck
       simp [eraseZeroQtyCode, compileCode, hq,
-        compileCode_zero_erasure body manyVars liveTok sigs regMap jpM₁ jpM₂ pc fall hck.2 hm]
+        compileCode_zero_erasure body pl manyVars liveTok sigs regMap jpM₁ jpM₂ pc fall hck.2 hm]
     | one =>
       cases rhs with
       | arg a =>
         simp only [hq, Bool.and_eq_true] at hck
         simp [eraseZeroQtyCode, compileCode, hq,
-          compileCode_zero_erasure body manyVars p.id sigs regMap jpM₁ jpM₂ pc fall hck.2 hm]
+          compileCode_zero_erasure body pl manyVars p.id sigs regMap jpM₁ jpM₂ pc fall hck.2 hm]
       | _ => simp [hq] at hck
     | many =>
       simp only [hq, Bool.and_eq_true] at hck
       simp only [eraseZeroQtyCode, compileCode, hq, beq_iff_eq, reduceCtorEq, ↓reduceIte, bind, Except.bind]
       rw [liveManyVars_eraseZero _ _ _ (jpMapToParams_zeroMatch hm) body,
-          jpMapProtectedRegs_zeroMatch hm]
-      cases allocFreeReg _ with
-      | none => rfl
-      | some dst =>
+          jpMapProtectedRegs_zeroMatch hm, placeLet_zeroMatch hm]
+      cases placeLet pl jpM₁ _ _ _ _ with
+      | error _ => rfl
+      | ok q =>
         dsimp only
-        cases emitManyRhs regMap dst rhs with
-        | error _ => rfl
-        | ok rhsInsns =>
-          dsimp only
-          rw [compileCode_zero_erasure body (p.id :: manyVars) liveTok sigs _ jpM₁ jpM₂ _ fall hck.2 hm]
-  | .letMemLoad vp tp w addr off tokIn body, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
+        rw [compileCode_zero_erasure body pl (p.id :: manyVars) liveTok sigs _ jpM₁ jpM₂ _ fall hck.2 hm]
+  | .letMemLoad vp tp w addr off tokIn body, pl, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
     simp only [checkQttLinearCode, Bool.and_eq_true] at hck
     simp only [eraseZeroQtyCode, compileCode, bind, Except.bind, pure, Except.pure]
     cases (vp.qty != .many || tp.qty != .one)
     · simp only [Bool.false_eq_true, ↓reduceIte]
       rw [liveManyVars_eraseZero _ _ _ (jpMapToParams_zeroMatch hm) body,
-          jpMapProtectedRegs_zeroMatch hm]
-      cases allocFreeReg _ with
-      | none => rfl
-      | some dst =>
+          jpMapProtectedRegs_zeroMatch hm, placeLoad_zeroMatch hm]
+      cases placeLoad pl jpM₁ _ _ _ _ _ _ with
+      | error _ => rfl
+      | ok q =>
         dsimp only
-        cases addr with
-        | var aId =>
-          dsimp only
-          cases regMapLookup regMap aId with
-          | none => rfl
-          | some _ =>
-            dsimp only
-            rw [compileCode_zero_erasure body (vp.id :: manyVars) tp.id sigs _ jpM₁ jpM₂ _ fall hck.2 hm]
-        | litU64 _ =>
-          dsimp only
-          rw [compileCode_zero_erasure body (vp.id :: manyVars) tp.id sigs _ jpM₁ jpM₂ _ fall hck.2 hm]
-        | erased => rfl
+        rw [compileCode_zero_erasure body pl (vp.id :: manyVars) tp.id sigs _ jpM₁ jpM₂ _ fall hck.2 hm]
     · rfl
-  | .letMemStore tp w addr off val tokIn body, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
+  | .letMemStore tp w addr off val tokIn body, pl, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
     simp only [checkQttLinearCode, Bool.and_eq_true] at hck
     simp only [eraseZeroQtyCode, compileCode, bind, Except.bind, pure, Except.pure]
     cases (tp.qty != .one)
     · simp only [Bool.false_eq_true, ↓reduceIte]
-      cases addr with
-      | var aId =>
+      cases emitStore regMap w addr off val with
+      | error _ => rfl
+      | ok _ =>
         dsimp only
-        cases regMapLookup regMap aId with
-        | none => rfl
-        | some _ =>
-          dsimp only
-          cases val with
-          | var vId =>
-            dsimp only
-            cases regMapLookup regMap vId with
-            | none => rfl
-            | some _ =>
-              dsimp only
-              rw [compileCode_zero_erasure body manyVars tp.id sigs _ jpM₁ jpM₂ _ fall hck.2 hm]
-          | litU64 _ =>
-            dsimp only
-            rw [compileCode_zero_erasure body manyVars tp.id sigs _ jpM₁ jpM₂ _ fall hck.2 hm]
-          | erased => rfl
-      | litU64 _ =>
-        dsimp only
-        cases val with
-        | var vId =>
-          dsimp only
-          cases regMapLookup regMap vId with
-          | none => rfl
-          | some _ =>
-            dsimp only
-            rw [compileCode_zero_erasure body manyVars tp.id sigs _ jpM₁ jpM₂ _ fall hck.2 hm]
-        | litU64 _ =>
-          dsimp only
-          rw [compileCode_zero_erasure body manyVars tp.id sigs _ jpM₁ jpM₂ _ fall hck.2 hm]
-        | erased => rfl
-      | erased => rfl
+        rw [compileCode_zero_erasure body pl manyVars tp.id sigs _ jpM₁ jpM₂ _ fall hck.2 hm]
     · rfl
-  | .assertGuard cond l r errCode tok body, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
+  | .assertGuard cond l r errCode tok body, pl, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
     simp only [checkQttLinearCode, Bool.and_eq_true] at hck
     simp only [eraseZeroQtyCode, compileCode, bind, Except.bind]
-    cases emitCmpOperands regMap l r with
+    cases emitCond regMap cond l r with
     | error _ => rfl
     | ok _ =>
       dsimp only
@@ -502,8 +498,8 @@ theorem compileCode_zero_erasure :
       | error _ => rfl
       | ok _ =>
         dsimp only
-        rw [compileCode_zero_erasure body manyVars liveTok sigs regMap jpM₁ jpM₂ _ fall hck.2 hm]
-  | .jpDecl jpId params jpBody body, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
+        rw [compileCode_zero_erasure body pl manyVars liveTok sigs regMap jpM₁ jpM₂ _ fall hck.2 hm]
+  | .jpDecl jpId params jpBody body, pl, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
     simp only [checkQttLinearCode] at hck
     cases hjp : checkJpParams manyVars params with
     | none => simp [hjp] at hck
@@ -512,35 +508,35 @@ theorem compileCode_zero_erasure :
       simp only [eraseZeroQtyCode, compileCode, bind, Except.bind]
       rw [manyParamIds_nonZeroParams,
           liveManyVars_eraseZero _ _ _ (jpMapToParams_zeroMatch hm) jpBody,
-          jpMapProtectedRegs_zeroMatch hm]
-      cases allocFreeRegs _ _ with
+          jpMapProtectedRegs_zeroMatch hm, allocLocs_zeroMatch hm]
+      cases allocLocs pl jpM₁ _ _ with
       | none => rfl
       | some paramRegs =>
         dsimp only
         let capMap := regMap.filter (fun p => (removeVars (manyParamIds params) (liveManyVars (jpMapToParams jpM₁) jpBody)).contains p.1)
         have hqEq : jpSigsToQtys ({ jpId, params, manyVars } :: sigs) =
             (jpId, params.map (·.qty)) :: jpSigsToQtys sigs := rfl
-        have hrec : ∀ t fl p, compileCode regMap
+        have hrec : ∀ t fl p, compileCode pl regMap
             ({ jpId, targetPc := t, params := nonZeroParams params, paramRegs, capturedMap := capMap } :: jpM₂)
             fl p (eraseZeroQtyCode ((jpId, params.map (·.qty)) :: jpSigsToQtys sigs) body) =
-            compileCode regMap ({ jpId, targetPc := t, params, paramRegs, capturedMap := capMap } :: jpM₁)
+            compileCode pl regMap ({ jpId, targetPc := t, params, paramRegs, capturedMap := capMap } :: jpM₁)
             fl p body := fun t fl p => by
           have hm' : jpMapZeroMatch
               ({ jpId, targetPc := t, params, paramRegs, capturedMap := capMap } :: jpM₁)
               ({ jpId, targetPc := t, params := nonZeroParams params, paramRegs, capturedMap := capMap } :: jpM₂)
               ({ jpId, params, manyVars } :: sigs) := by
             obtain ⟨rfl, hs⟩ := hm; exact ⟨rfl, by simp [hs]⟩
-          have h := compileCode_zero_erasure body manyVars liveTok ({ jpId, params, manyVars } :: sigs)
+          have h := compileCode_zero_erasure body pl manyVars liveTok ({ jpId, params, manyVars } :: sigs)
             regMap _ _ p fl hck.2 hm'
           rw [hqEq] at h; exact h
-        have hjpRec : ∀ fl p, compileCode ((manyParamIds params).zip paramRegs ++ capMap) jpM₂ fl p
+        have hjpRec : ∀ fl p, compileCode pl ((manyParamIds params).zip paramRegs ++ capMap) jpM₂ fl p
             (eraseZeroQtyCode (jpSigsToQtys sigs) jpBody) =
-            compileCode ((manyParamIds params).zip paramRegs ++ capMap) jpM₁ fl p jpBody :=
-          fun fl p => compileCode_zero_erasure jpBody (manyParamIds params ++ manyVars) tokP sigs _
+            compileCode pl ((manyParamIds params).zip paramRegs ++ capMap) jpM₁ fl p jpBody :=
+          fun fl p => compileCode_zero_erasure jpBody pl (manyParamIds params ++ manyVars) tokP sigs _
             jpM₁ jpM₂ p fl hck.1 hm
         dsimp only [capMap] at hrec hjpRec
         simp only [hrec, hjpRec, hasJoin_eraseZero]
-  | .jpLoop jpId params initArgs loopBody, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
+  | .jpLoop jpId params initArgs loopBody, pl, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
     simp only [checkQttLinearCode] at hck
     cases hjp : checkJpParams manyVars params with
     | none => simp [hjp] at hck
@@ -555,12 +551,16 @@ theorem compileCode_zero_erasure :
       rw [manyParamIds_nonZeroParams,
           liveManyVars_eraseZero _ _ _ hmP loopBody,
           jpMapProtectedRegs_zeroMatch hm,
-          selectManyArgs_dropZeroQtyArgs]
-      cases allocFreeRegs _ _ with
+          selectManyArgs_dropZeroQtyArgs, allocLocs_zeroMatch hm]
+      cases allocLocs pl jpM₁ _ _ with
       | none => rfl
       | some paramRegs =>
         dsimp only
-        cases emitArgParallelMoves regMap paramRegs (selectManyArgs params initArgs) with
+        cases (paramRegs.length != (manyParamIds params).length) with
+        | true => rfl
+        | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        cases emitArgMoves regMap paramRegs (selectManyArgs params initArgs) with
         | error _ => rfl
         | ok initInsns =>
           dsimp only
@@ -570,14 +570,14 @@ theorem compileCode_zero_erasure :
               ({ jpId, targetPc := pc + slotsLen initInsns, params := nonZeroParams params, paramRegs, capturedMap := capMap } :: jpM₂)
               ({ jpId, params, manyVars } :: sigs) := by
             obtain ⟨rfl, hs⟩ := hm; exact ⟨rfl, by simp [hs]⟩
-          have hrec := compileCode_zero_erasure loopBody (manyParamIds params ++ manyVars) tokP
+          have hrec := compileCode_zero_erasure loopBody pl (manyParamIds params ++ manyVars) tokP
                 ({ jpId, params, manyVars } :: sigs) ((manyParamIds params).zip paramRegs ++ capMap)
                 _ _ (pc + slotsLen initInsns) (fallUnder jpId fall) hck.2 hm'
           have hqEq : jpSigsToQtys ({ jpId, params, manyVars } :: sigs) =
               (jpId, params.map (·.qty)) :: jpSigsToQtys sigs := rfl
           rw [hqEq] at hrec; dsimp only [capMap] at hrec
           rw [hrec]
-  | .jmp jpId args, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
+  | .jmp jpId args, pl, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
     simp only [checkQttLinearCode] at hck
     have hfind := find_jpMapZeroMatch hm jpId
     cases hf1 : jpM₁.find? (fun j => j.jpId == jpId) with
@@ -595,15 +595,15 @@ theorem compileCode_zero_erasure :
       simp only [eraseZeroQtyCode, find_jpSigsToQtys_eq, hfsig, Option.map_some, hsigP,
         compileCode, hf1, hf2, hlen, hlen2, bne_self_eq_false, ↓reduceIte,
         selectManyArgs_dropZeroQtyArgs]
-  | .ifCond cond l r t f, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
+  | .ifCond cond l r t f, pl, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
     simp only [checkQttLinearCode, Bool.and_eq_true] at hck
     simp only [eraseZeroQtyCode, compileCode, bind, Except.bind]
-    cases emitCmpOperands regMap l r with
+    cases emitCond regMap cond l r with
     | error _ => rfl
     | ok _ =>
       dsimp only
-      rw [compileCode_zero_erasure f manyVars liveTok sigs regMap jpM₁ jpM₂ _ none hck.2 hm]
-      cases compileCode regMap jpM₁ none _ f with
+      rw [compileCode_zero_erasure f pl manyVars liveTok sigs regMap jpM₁ jpM₂ _ none hck.2 hm]
+      cases compileCode pl regMap jpM₁ none _ f with
       | error _ => rfl
       | ok _ =>
         dsimp only
@@ -611,38 +611,38 @@ theorem compileCode_zero_erasure :
         | error _ => rfl
         | ok _ =>
           dsimp only
-          rw [compileCode_zero_erasure t manyVars liveTok sigs regMap jpM₁ jpM₂ _ fall hck.1.2 hm]
-  | .casesTag scrut arms defArm, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
+          rw [compileCode_zero_erasure t pl manyVars liveTok sigs regMap jpM₁ jpM₂ _ fall hck.1.2 hm]
+  | .casesTag scrut arms defArm, pl, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, fall, hck, hm => by
     simp only [checkQttLinearCode, Bool.and_eq_true] at hck
     simp only [eraseZeroQtyCode, compileCode, bind, Except.bind]
-    cases emitLoadArg 8 regMap scrut with
+    cases argReg 8 regMap scrut with
     | error _ => rfl
     | ok _ =>
       dsimp only
       rw [casesHeaderSlots_eraseZero,
-          compileCode_zero_erasure defArm manyVars liveTok sigs regMap jpM₁ jpM₂ _ none hck.2 hm]
-      cases compileCode regMap jpM₁ none _ defArm with
+          compileCode_zero_erasure defArm pl manyVars liveTok sigs regMap jpM₁ jpM₂ _ none hck.2 hm]
+      cases compileCode pl regMap jpM₁ none _ defArm with
       | error _ => rfl
       | ok defInsns =>
         dsimp only
-        rw [compileCasesArms_zero_erasure arms manyVars liveTok sigs regMap jpM₁ jpM₂ _ defInsns hck.1.2 hm]
-  | .abortWith _ _, _, _, _, _, _, _, _, _, _, _ => rfl
-  | .ret _ _, _, _, _, _, _, _, _, _, _, _ => rfl
+        rw [compileCasesArms_zero_erasure arms pl manyVars liveTok sigs regMap jpM₁ jpM₂ _ _ defInsns hck.1.2 hm]
+  | .abortWith _ _, _, _, _, _, _, _, _, _, _, _, _ => rfl
+  | .ret _ _, _, _, _, _, _, _, _, _, _, _, _ => rfl
 termination_by structural c => c
 
 theorem compileCasesArms_zero_erasure :
-    ∀ (arms : List (UInt64 × LcnfCode)) (manyVars : List Nat) (liveTok : Nat) (sigs : List JpSig)
-      (regMap : RegMap) (jpM₁ jpM₂ : JpMap) (pc : Nat) (defInsns : List Insn),
+    ∀ (arms : List (UInt64 × LcnfCode)) (pl : AllocPlan) (manyVars : List Nat) (liveTok : Nat) (sigs : List JpSig)
+      (regMap : RegMap) (jpM₁ jpM₂ : JpMap) (rS : Reg) (pc : Nat) (defInsns : List Insn),
       checkQttLinearArms manyVars liveTok sigs arms = true →
       jpMapZeroMatch jpM₁ jpM₂ sigs →
-      compileCasesArms regMap jpM₂ pc defInsns (eraseZeroQtyArms (jpSigsToQtys sigs) arms) =
-        compileCasesArms regMap jpM₁ pc defInsns arms
-  | [], _, _, _, _, _, _, _, _, _, _ => rfl
-  | (tagVal, armCode) :: rest, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, pc, defInsns, hckArms, hm => by
+      compileCasesArms pl regMap jpM₂ rS pc defInsns (eraseZeroQtyArms (jpSigsToQtys sigs) arms) =
+        compileCasesArms pl regMap jpM₁ rS pc defInsns arms
+  | [], _, _, _, _, _, _, _, _, _, _, _, _ => rfl
+  | (tagVal, armCode) :: rest, pl, manyVars, liveTok, sigs, regMap, jpM₁, jpM₂, rS, pc, defInsns, hckArms, hm => by
     simp only [checkQttLinearArms, Bool.and_eq_true] at hckArms
     simp only [eraseZeroQtyArms, compileCasesArms, bind, Except.bind]
-    rw [compileCasesArms_zero_erasure rest manyVars liveTok sigs regMap jpM₁ jpM₂ _ defInsns hckArms.2 hm]
-    cases compileCasesArms regMap jpM₁ _ defInsns rest with
+    rw [compileCasesArms_zero_erasure rest pl manyVars liveTok sigs regMap jpM₁ jpM₂ rS _ defInsns hckArms.2 hm]
+    cases compileCasesArms pl regMap jpM₁ rS _ defInsns rest with
     | error _ => rfl
     | ok _ =>
       dsimp only
@@ -650,16 +650,15 @@ theorem compileCasesArms_zero_erasure :
       | error _ => rfl
       | ok _ =>
         dsimp only
-        rw [compileCode_zero_erasure armCode manyVars liveTok sigs regMap jpM₁ jpM₂ _ none hckArms.1 hm]
+        rw [compileCode_zero_erasure armCode pl manyVars liveTok sigs regMap jpM₁ jpM₂ _ none hckArms.1 hm]
 termination_by structural arms => arms
 end
 
-/-- **Universal Zero-Cost QTT Erasure Bytecode Theorem (`compileLcnfToSbpf_zero_erasure`):**
-    For ALL QTT-valid `f : LcnfFun`, erasing all `.zero`-quantity proof/type/ghost parameters,
-    let-bindings, and join-point arguments produces the **EXACT SAME** compiled sBPF program
-    (0 instructions and 0 registers spent on `.zero` terms)! -/
-theorem compileLcnfToSbpf_zero_erasure (f : LcnfFun) (hck : checkQttLinearFun f = true) :
-    compileLcnfToSbpf (eraseZeroQtyFun f) = compileLcnfToSbpf f := by
+/-! ### The plan does not see `.zero` parts either -/
+
+/-- For every plan, the code of a checked function is that of the function without `.zero` parts. -/
+theorem compileWith_zero_erasure (pl : AllocPlan) (f : LcnfFun) (hck : checkQttLinearFun f = true) :
+    compileWith pl (eraseZeroQtyFun f) = compileWith pl f := by
   have hckE := checkQttLinearFun_eraseZero f hck
   have hckOrig : checkQttLinearFun f = true := hck
   unfold checkQttLinearFun at hck
@@ -671,14 +670,102 @@ theorem compileLcnfToSbpf_zero_erasure (f : LcnfFun) (hck : checkQttLinearFun f 
     | none => simp [hu] at hck
     | some tokId =>
       simp only [hu] at hck
-      unfold compileLcnfToSbpf
+      unfold compileWith
       rw [hckE, hckOrig]
       simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, eraseZeroQtyFun,
         manyParamIds_nonZeroParams]
-      have hcodeEq := compileCode_zero_erasure f.body (manyParamIds f.params) tokId []
-        (initParamRegMapAux 1 (manyParamIds f.params)) [] [] 0 none hck ⟨rfl, rfl⟩
+      have hcodeEq := fun m pc => compileCode_zero_erasure f.body pl (manyParamIds f.params) tokId []
+        m [] [] pc none hck ⟨rfl, rfl⟩
       simp only [jpSigsToQtys, List.map_nil] at hcodeEq
-      rw [hcodeEq]
+      simp only [hcodeEq]
+
+theorem nonZeroParams_idem (ps : List LcnfParam) :
+    nonZeroParams (nonZeroParams ps) = nonZeroParams ps := by
+  simp [nonZeroParams, List.filter_filter]
+
+private theorem dropZeroQtyArgs_twice : ∀ (qs : List LcnfQty) (as : List LcnfArg),
+    dropZeroQtyArgs (qs.filter (· != .zero)) (dropZeroQtyArgs qs as) = dropZeroQtyArgs qs as
+  | [], _ => rfl
+  | q :: qs, [] => by
+    simp only [dropZeroQtyArgs]
+    cases (q :: qs).filter (· != .zero) <;> rfl
+  | q :: qs, a :: as => by
+    cases hq : (q == LcnfQty.zero) with
+    | true =>
+      have hn : (q != LcnfQty.zero) = false := by simp [bne, hq]
+      simp only [dropZeroQtyArgs, hq, ↓reduceIte, List.filter_cons, hn, Bool.false_eq_true]
+      exact dropZeroQtyArgs_twice qs as
+    | false =>
+      have hn : (q != LcnfQty.zero) = true := by simp [bne, hq]
+      simp only [dropZeroQtyArgs, hq, ↓reduceIte, List.filter_cons, hn, Bool.false_eq_true]
+      rw [dropZeroQtyArgs_twice qs as]
+
+/-- The quantities left in scope after erasing under `q`. -/
+private def leftQtys (q : List (Nat × List LcnfQty)) : List (Nat × List LcnfQty) :=
+  q.map fun p => (p.1, p.2.filter (· != .zero))
+
+private theorem leftQtys_cons (q : List (Nat × List LcnfQty)) (j : Nat) (ps : List LcnfParam) :
+    leftQtys ((j, ps.map (·.qty)) :: q) = (j, (nonZeroParams ps).map (·.qty)) :: leftQtys q := by
+  simp only [leftQtys, List.map_cons, nonZeroParams, List.filter_map, Function.comp_def]
+
+private theorem leftQtys_find (q : List (Nat × List LcnfQty)) (j : Nat) :
+    (leftQtys q).find? (fun p => p.1 == j) =
+      (q.find? fun p => p.1 == j).map fun p => (p.1, p.2.filter (· != .zero)) := by
+  simp only [leftQtys, List.find?_map, Function.comp_def]
+
+mutual
+private theorem eraseZeroQtyCode_twice : ∀ (q : List (Nat × List LcnfQty)) (c : LcnfCode),
+    eraseZeroQtyCode (leftQtys q) (eraseZeroQtyCode q c) = eraseZeroQtyCode q c
+  | q, .letVal p rhs body => by
+    cases hq : (p.qty == LcnfQty.zero) with
+    | true => simp only [eraseZeroQtyCode, hq, ↓reduceIte, eraseZeroQtyCode_twice q body]
+    | false =>
+      simp only [eraseZeroQtyCode, hq, ↓reduceIte, Bool.false_eq_true, eraseZeroQtyCode_twice q body]
+  | q, .letMemLoad _ _ _ _ _ _ body => by simp only [eraseZeroQtyCode, eraseZeroQtyCode_twice q body]
+  | q, .letMemStore _ _ _ _ _ _ body => by simp only [eraseZeroQtyCode, eraseZeroQtyCode_twice q body]
+  | q, .assertGuard _ _ _ _ _ body => by simp only [eraseZeroQtyCode, eraseZeroQtyCode_twice q body]
+  | q, .jpDecl j ps jpBody body => by
+    simp only [eraseZeroQtyCode, nonZeroParams_idem, eraseZeroQtyCode_twice q jpBody,
+      ← leftQtys_cons, eraseZeroQtyCode_twice _ body]
+  | q, .jpLoop j ps args body => by
+    have h : (nonZeroParams ps).map (·.qty) = (ps.map (·.qty)).filter (· != .zero) := by
+      simp only [nonZeroParams, List.filter_map, Function.comp_def]
+    simp only [eraseZeroQtyCode, nonZeroParams_idem, ← leftQtys_cons, eraseZeroQtyCode_twice _ body]
+    rw [h, dropZeroQtyArgs_twice]
+  | q, .jmp j args => by
+    cases hf : q.find? (fun p => p.1 == j) with
+    | none => simp only [eraseZeroQtyCode, hf, leftQtys_find, Option.map_none]
+    | some p =>
+      simp only [eraseZeroQtyCode, hf, leftQtys_find, Option.map_some, dropZeroQtyArgs_twice]
+  | q, .ifCond _ _ _ t e => by
+    simp only [eraseZeroQtyCode, eraseZeroQtyCode_twice q t, eraseZeroQtyCode_twice q e]
+  | q, .casesTag _ arms d => by
+    simp only [eraseZeroQtyCode, eraseZeroQtyArms_twice q arms, eraseZeroQtyCode_twice q d]
+  | _, .abortWith .. => rfl
+  | _, .ret .. => rfl
+termination_by structural _ c => c
+
+private theorem eraseZeroQtyArms_twice : ∀ (q : List (Nat × List LcnfQty))
+    (arms : List (UInt64 × LcnfCode)),
+    eraseZeroQtyArms (leftQtys q) (eraseZeroQtyArms q arms) = eraseZeroQtyArms q arms
+  | _, [] => rfl
+  | q, (_, a) :: rest => by
+    simp only [eraseZeroQtyArms, eraseZeroQtyCode_twice q a, eraseZeroQtyArms_twice q rest]
+termination_by structural _ arms => arms
+end
+
+theorem eraseZeroQtyFun_idem (f : LcnfFun) : eraseZeroQtyFun (eraseZeroQtyFun f) = eraseZeroQtyFun f := by
+  simp only [eraseZeroQtyFun, nonZeroParams_idem]
+  exact congrArg _ (eraseZeroQtyCode_twice [] f.body)
+
+/-- **Universal Zero-Cost QTT Erasure Bytecode Theorem (`compileLcnfToSbpf_zero_erasure`):**
+    For ALL QTT-valid `f : LcnfFun`, erasing all `.zero`-quantity proof/type/ghost parameters,
+    let-bindings, and join-point arguments produces the **EXACT SAME** compiled sBPF program
+    (0 instructions, 0 registers and 0 frame words spent on `.zero` terms)! -/
+theorem compileLcnfToSbpf_zero_erasure (f : LcnfFun) (hck : checkQttLinearFun f = true) :
+    compileLcnfToSbpf (eraseZeroQtyFun f) = compileLcnfToSbpf f := by
+  unfold compileLcnfToSbpf compileAlloc
+  simp only [compileWith_zero_erasure _ f hck, eraseZeroQtyFun_idem]
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileLcnfToSbpf_zero_erasure
 

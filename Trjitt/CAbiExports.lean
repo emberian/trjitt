@@ -29,6 +29,7 @@ import Trjitt.Decompile.ShiftTape
 import Trjitt.Decompile.TapeKeep
 import Trjitt.Decompile.Udiv128Host
 import Trjitt.Decompile.KindKeep
+import Trjitt.Decompile.TokenKernel
 
 /-!
 # Verified Lean 4 C ABI Exports (`Trjitt.CAbiExports`)

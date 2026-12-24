@@ -3939,3 +3939,13 @@ static int64_t cabi_exec_image(const TrjittHostProgram *prog, TrjittNativeCtx *c
 #define LIVE_OF(prog) ((prog)->live)
 #define LIVE_OF_ELF(prog) ((prog)->live)
 #include "kind_live.h"
+
+/* SPL Token transfers without the VM (`Trjitt/Decompile/TokenKernel.lean`) */
+#define TRJITT_TOKEN_KERNEL_EXTERN
+#include "../include/trjitt_token.h"
+
+TRJITT_CABI_API uint64_t trjitt_token_transfer(
+    const TrjittTokenAccount *accounts, uint32_t n_accounts, const uint8_t *ix_data, uint64_t ix_len
+) {
+    return trjitt_token_answer(accounts, n_accounts, ix_data, ix_len);
+}

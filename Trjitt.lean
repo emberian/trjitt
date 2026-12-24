@@ -547,6 +547,7 @@ import Trjitt.CAbiExports
 import Trjitt.Decompile.SymPlan
 import Trjitt.Decompile.Witness
 import Trjitt.Decompile.Token2022Static
+import Trjitt.Decompile.VerifiedTokenFastPath
 import Trjitt.Decompile.Token2022FullSpec
 import Trjitt.Decompile.Token2022Examples
 import Trjitt.Decompile.Token2022Replay

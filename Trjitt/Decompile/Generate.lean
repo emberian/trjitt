@@ -360,7 +360,7 @@ def spillList (ws : List (UInt64 × Term)) : CommandElabM Term := do
   let items ← ws.toArray.mapM fun (k, v) => do `(($(← slotKey k), $v))
   `([$items,*])
 
-/-- For the supported one-slot, PC-independent instructions only.
+/-- For the supported PC-independent instructions only; `lddw` takes both of its slots.
 The proof checks the full decoder at the original PC as well. -/
 def single (bytes : ByteArray) : Insn :=
   match decodeAt .v0 bytes 0 with
@@ -373,7 +373,12 @@ elab "#decompile " name:ident " from "
   for span in spans.getElems do
     let pc := span.raw[0].isNatLit?.get!
     let b ← fromHex span.raw[1].isStrLit?.get!
-    for k in [:b.size / 8] do slots := slots.push (pc + k, b.extract (8*k) (8*k+8))
+    let mut k := 0
+    while k < b.size / 8 do
+      -- `lddw` is one step over two slots; a trace that shows only the first one is refused below.
+      let n := if b.get! (8*k) == 0x18 then 2 else 1
+      slots := slots.push (pc + k, b.extract (8*k) (8*(k+n)))
+      k := k + n
   if slots.isEmpty then throwError "empty path"
   let codeName := mkIdent (name.getId.appendAfter "Code")
   let guardName := mkIdent (name.getId.appendAfter "Guard")
@@ -396,11 +401,17 @@ elab "#decompile " name:ident " from "
     let raw ← `(ByteArray.mk #[$bs,*])
     let .ok insn := decodeAt .v0 bytes 0 | throwError "invalid slot at {pc}"
     let s ← snapshot pc regs buf
-    let eq ← `(readRawWord text $(lit pc) = some (word $raw))
-    facts := facts.push eq
-    let hw ← project (← `(hc)) k
-    let fetch ← `(show Fetch p $(lit pc) (single $raw) from
-      hd.fetch $hw (by decide) (by unfold decodeAtWithMode; rw [($hw)]; rfl))
+    let hw ← project (← `(hc)) facts.size
+    facts := facts.push (← `(readRawWord text $(lit pc) = some (word $raw)))
+    let fetch ← if bytes.size == 16 then do
+        let hw2 ← project (← `(hc)) facts.size
+        let hi := (bs.extract 8 16)
+        facts := facts.push (← `(readRawWord text $(lit (pc + 1)) = some (word (ByteArray.mk #[$hi,*]))))
+        `(show Fetch p $(lit pc) (single $raw) from
+          hd.fetch $hw (by decide) (by unfold decodeAtWithMode; rw [($hw), ($hw2)]; rfl))
+      else
+        `(show Fetch p $(lit pc) (single $raw) from
+          hd.fetch $hw (by decide) (by unfold decodeAtWithMode; rw [($hw)]; rfl))
     let last := k + 1 == slots.size
     let next := if last then pc else slots[k+1]!.1
     let mut edge ← `(True)
@@ -418,6 +429,12 @@ elab "#decompile " name:ident " from "
       let y ← alu op regs[d.toNat]! regs[r.toNat]!
       regs := regs.set! d.toNat y
       edge ← `(aluR (s := $s) (v := $y) $fetch rfl)
+    | .lddw d v =>
+      regs := regs.set! d.toNat (lit v.toNat)
+      edge ← `(wide (s := $s) $fetch)
+    | .ja off =>
+      unless next == jumpTargetPc pc off do throwError "invalid jump at {pc}"
+      edge ← `(jump (s := $s) $fetch)
     | .ldx w d _ off | .stx w d _ off =>
       let ptr := match insn with
         | .ldx _ _ r _ | .stx _ r .. => regs[r.toNat]!
@@ -508,7 +525,7 @@ elab "#decompile " name:ident " from "
         | _ => edge ← `(branchR (s := $s) (taken := $taken) $fetch $proof)
     | _ => throwError "unsupported instruction at {pc}: {repr insn}"
     if last then throwError "expected a final exit"
-    unless insn.isBlockTerminator || pc + 1 == next do throwError "invalid successor of {pc}"
+    unless insn.isBlockTerminator || pc + bytes.size / 8 == next do throwError "invalid successor of {pc}"
     let t ← snapshot next regs buf
     edges := edges.push (edge, frame, s, t)
   let final ← snapshot slots.back!.1 regs buf

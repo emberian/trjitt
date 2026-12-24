@@ -6,6 +6,7 @@
 | :--- | :--- | :--- | :--- |
 | SPL Token `Transfer` | The outcome: success with both balances, or one of eight errors | Every three-account input of the stated layout, with at least 168 instructions and 268 units | [`TransferPaths`](../Trjitt/Decompile/TransferPaths.lean) |
 | SPL Token `TransferChecked` | Both balances, every other byte unchanged, exact units | Transfers by the owner, for any length of the owner's data but 355 | [`Checked`](../Trjitt/Decompile/Checked.lean) |
+| SPL Token `Transfer` and `TransferChecked`, on accounts | The accounts after the instruction and the exact units, from the accounts before it | Transfers by the owner: with or without a delegate, native accounts, amounts of zero | [`VerifiedTokenFastPath`](../Trjitt/Decompile/VerifiedTokenFastPath.lean) |
 | Token-2022 `TransferChecked`, no fee | The same, with exact steps and units | Accounts of 165 or 170 bytes; a mint with a permanent delegate | [`Token2022Static`](../Trjitt/Decompile/Token2022Static.lean) |
 | Token-2022 with a transfer fee | The fee, both balances and the amount withheld | One layout of the accounts, every amount and every rate up to 10,000 basis points; the scan for the extension on any layout | [`Token2022FullSpec`](../Trjitt/Decompile/Token2022FullSpec.lean) |
 | A vault of 56 instructions (sBPF v3) | Result, cost and writes, as a decision tree over the input | Every input, with at least 47 units | [`V3`](../Trjitt/Decompile/V3.lean) |
@@ -115,6 +116,35 @@ theorem CheckedCertificate.scenario (c : CheckedCertificate elf)
 It writes the two balances and one stack slot, which `pokes` accounts for, and never the mint. [`CheckedInput.guard`](../Trjitt/Decompile/CheckedInput.lean) gives the premise: four different accounts of the right lengths, initialized and of one mint, equal decimals, the owner's signature, no delegate, no native account, a positive amount and enough funds. `CheckedInput.balances`, `transferChecked_untouched` and `transferChecked_conserves` have the effects. A transfer to oneself is written differently in the input and takes another way.
 
 Closed examples ([`Witness`](../Trjitt/Decompile/Witness.lean), `CheckedWitness`) show that the premises can be met.
+
+### Transfers without the VM
+
+A runtime that sees a transfer can move the tokens itself. It then has to agree with the program in every case it takes, down to the last unit. [`TokenKernel`](../Trjitt/Decompile/TokenKernel.lean) decides this: a function of some forty words of the accounts that returns the units of the instruction, or 0 to leave it to the VM. What an answer means is a theorem about transactions, not about buffers:
+
+```lean
+theorem transfer_instr {elf : ByteArray} (c : Certificate elf) {env : Env} {P : Program}
+    (dep : Deployed c env P) (R : Real [S, D, A]) (hS : S.2.owner = splTokenProgramId)
+    (hD : D.2.owner = splTokenProgramId) (hi : ix.size < 2 ^ 64) {cu : Int64} {keys : List Pubkey}
+    (h : transferAnswer tx S D A ix ≠ 0) (fuel : (transferAnswer tx S D A ix).toNat ≤ env.fuel)
+    (budget : ((transferAnswer tx S D A ix).toNat : Int) ≤ cu.toInt) :
+    runInstr env tx cu ⟨splTokenProgramId, keys, ix⟩ [S, D, A] =
+      .ok ([(S.1, debited S.2 (readU64LE ix 1)),
+            (D.1, credited D.2 (S.2.data.get! 109 == 1) (readU64LE ix 1)), A],
+          cu - Int64.ofInt (transferAnswer tx S D A ix).toNat)
+```
+
+`runInstr` serializes the accounts, runs the program with `Sbpf.runFuel`, reads the accounts back and makes the checks of the runtime. `Deployed` says that the program is the certified one, `Real` that no two accounts are the same and that keys have 32 bytes. `checked_instr` is the same for TransferChecked, and `transfer_exec` and `checked_exec` say it of the bank.
+
+The proof has three parts. [`TransferOwner`](../Trjitt/Decompile/TransferOwner.lean) and [`CheckedOwner`](../Trjitt/Decompile/CheckedOwner.lean) decompile the ten paths that `Transfer` and `Checked` leave: a delegate that did not sign, native accounts, an amount of zero. [`RoundTrip`](../Trjitt/Decompile/RoundTrip.lean) shows for any program that an account comes out of the input buffer as it went in, unless a store touched its record. [`TokenGuards`](../Trjitt/Decompile/TokenGuards.lean) derives the premises of the twelve paths from the answer. `Witness.answers` has accounts for each path.
+
+| | plain | delegate | native | both | zero | zero, delegate |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Transfer` | 76 | 78 | 83 | 85 | 94 | 96 |
+| `TransferChecked` | 105 | 107 | 112 | 114 | 122 | 124 |
+
+[`trjitt_token.h`](../include/trjitt_token.h) is the function for C. It loads the words and calls the kernel as Lean compiled it, in 19 ns; the library exports it as `trjitt_token_transfer`. The loads are not proved. [`token_fast_path.c`](../tests/token_fast_path.c) runs random instructions on the compiled program and compares accounts and units for every answer.
+
+Transfers by a delegate or a multisig, to oneself, with an authority that is one of the token accounts, and everything else about tokens run in the VM.
 
 ## Token-2022
 

@@ -52,7 +52,7 @@ Transactions on the same lane keep their order. Nothing here reorders two swaps 
 
 The delta law is proved here for the fee payer only. `execTx_unnamed` gives a second unconditional case for zero-net: an account that is write-locked but named by no instruction is unchanged. `LensLocal.of_unread` is the corresponding case for lenses.
 
-For token programs the law is a statement about `execTx`, while the repository's bytecode theorems about SPL Token and Token-2022 transfers are statements about the VM's input buffer. Connecting them needs a round-trip theorem for the serializer and the account read-back, which is not proved. The benchmark below is the evidence for the token case.
+For token programs the law is a statement about `execTx`, while bytecode theorems are statements about the VM's input buffer. [`RoundTrip`](../Trjitt/Decompile/RoundTrip.lean) connects them: `serialize_readAccount` says that every account of an instruction that names none twice comes out of the buffer as it went in. With it, [`transfer_exec` and `checked_exec`](decompile.md#transfers-without-the-vm) state SPL Token transfers by the owner as steps of the bank: the answer does not depend on the balance of the destination, which gains the amount modulo `2^64`. The delta law for whole transactions with such transfers, and Token-2022, are not derived yet. The benchmark below is the evidence for the token case.
 
 A concrete interpreter run was not checked in the kernel. Evaluating the serializer on one account with its 10,240-byte growth region exhausted the kernel's memory.
 

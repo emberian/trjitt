@@ -692,6 +692,12 @@ const uint8_t *trjitt_host_simd8_rodata(const TrjittSimd8Program *prog, uint64_t
                                         uint64_t *out_vaddr);
 void           trjitt_host_free_simd8(TrjittSimd8Program *prog);
 
+/* SPL Token transfers without the VM: `trjitt_token_answer` of include/trjitt_token.h, which says
+ * what an answer means and what the caller answers for. */
+struct TrjittTokenAccount;
+uint64_t trjitt_token_transfer(const struct TrjittTokenAccount *accounts, uint32_t n_accounts,
+                               const uint8_t *ix_data, uint64_t ix_len);
+
 #ifdef __cplusplus
 }
 #endif

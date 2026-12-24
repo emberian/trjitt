@@ -11,6 +11,7 @@
     trjitt_keep_run;
     trjitt_kind_*;
     trjitt_profile_*;
+    trjitt_token_transfer;
   local:
     *;
 };

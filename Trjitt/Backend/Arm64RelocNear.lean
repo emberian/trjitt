@@ -14,8 +14,8 @@ namespace Trjitt.Backend.Arm64Driver
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.TargetCfgSim
 open_private Trjitt.Backend.Arm64Emit.IdxRange.mk Trjitt.Backend.Arm64Emit.IdxRange from Trjitt.Backend.Arm64Emit
-open_private Trjitt.Backend.WindowEdges.fill Trjitt.Backend.WindowEdges.candidate Trjitt.Backend.WindowEdges.eligible Trjitt.Backend.WindowEdges.small
-  Trjitt.Backend.WindowEdges.widen from Trjitt.Backend.WindowEdges
+open_private Trjitt.Backend.WindowEdges.fill from Trjitt.Backend.WindowEdges
+open Trjitt.Backend.WindowEdges (candidate eligible small widen)
 
 /-! ## Slots -/
 

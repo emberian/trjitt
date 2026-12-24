@@ -6,6 +6,9 @@ paper = "main.tex"
 [repo.trjitt]
 path = "."
 rev = "608c698"
+[repo.batch]
+path = "."
+rev = "a4337be"
 [repo.emberdancer]
 path = "../emberdancer"
 rev = "9de28ef"
@@ -442,9 +445,20 @@ name = "split_fission_batch_sound"
 file = "Trjitt/Decompile/PoolFission.lean"
 contains = ["seqExec S bank0 txs = fissionBatchExec", "TxFissionSpec", "Pairwise", "S.writes a k = true → S.reads b k = true → hot L C k = true"]
 [[decl]]
-name = "concolic_split_execution_sound"
-file = "Trjitt/Decompile/PoolFissionSlice.lean"
-contains = ["seqBatchExec env bank0 txs = fissionBatchExec"]
+name = "cut_sound"
+repo = "batch"
+file = "Trjitt/Decompile/FissionCut.lean"
+contains = ["cutOk t lab hot = true", "Parts hot M M0 M1", "evalTape Ps t M = some (M', Q.units)", "M' j = applyStores M1 R.stores j", "M' j = applyStores M0 Q.stores j"]
+[[decl]]
+name = "certified_cpi_batch_fission_sound"
+repo = "batch"
+file = "Trjitt/Decompile/CpiBatchFission.lean"
+contains = ["Runs E S", "a.locks k = true → b.names k = true → hotK k = true", "CutsOk E hotK cuts t", "seqExec S b0 txs", "fissionBatchExec S (sharedLens hotK)"]
+[[decl]]
+name = "certified_shift_abelian_batch_sound"
+repo = "batch"
+file = "Trjitt/Decompile/ShiftBatchBridge.lean"
+contains = ["Runs E S", "Held E W Z", "PrefixOk (above W base)", "seqExec S bank0 (sched.map (·.2)) = fastLaneExec S (ledger W) (above W base) Z bank0 base sched"]
 [[decl]]
 name = "kernel_sound"
 file = "Trjitt/PoolFissionClmm.lean"

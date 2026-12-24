@@ -358,9 +358,11 @@ account is from. A repeated PumpSwap swap takes 372 to 496~ns with the memo and 
 Two transactions that pay into one account both lock it for writing, but neither needs to see what the other did. A trace shows
 this without knowledge of the program: it may add to a balance, subtract from it, store it back, and compare it where more of
 it cannot change the outcome. The pool's balance in the example is of this kind. \decl{certified\_shift} shows that with $d$
-more in such a balance the programs, inner calls included, do the same for the same units and leave $d$ more. For batches,
-\decl{fast\_lane\_sound} shows that transactions whose shared accounts are only moved, or restored, can run in parallel lanes and give the
-sequential state; on 4,096 swaps through 64 pools that share their fee and vault accounts, three cores take 144.8~ms where one
+more in such a balance the programs, inner calls included, do the same for the same units and leave $d$ more. So whole
+transactions on such traces can run in parallel lanes, and give the sequential state once what they moved is added up, if they
+share only balances that all of them move and accounts that none writes (\decl{certified\_shift\_abelian\_batch\_sound}). The fee is included, so
+one payer may pay for all. Accounts that are written and
+restored are covered as well if the executor compares their bytes afterwards (\decl{fast\_lane\_sound}). With that check, on 4,096 swaps through 64 pools that share their fee and vault accounts, three cores take 144.8~ms where one
 takes 361.1.
 
 \subsection{Merging traces into graphs}\label{graphs}
@@ -565,11 +567,12 @@ processor, but not composed. What called programs did outside of the caller's me
 
 \begin{res}[split execution]\label{res:split}
 If each accepted digest leaves what sequential execution of its transaction would leave, a batch executed in three phases gives
-the sequential state and outcomes (\decl{split\_fission\_batch\_sound}). For digests extracted by a symbolic executor in Lean the
-premise holds for any deployed programs (\decl{concolic\_split\_execution\_sound}).
+the sequential state and outcomes (\decl{split\_fission\_batch\_sound}). The premise holds for whole transactions, with all calls
+between programs, on accepted traces that are cut in three (\decl{certified\_cpi\_batch\_fission\_sound}). A cut labels each operation with
+its phase, and a check on the labels ensures that the passes together are the trace (\decl{cut\_sound}).
 \rpart{Assumes.} A transaction reads what an earlier one of the batch wrote only within the shared state.
-\rpart{Does not cover.} That the C engine is an instance of the model. The second statement treats transactions of one instruction
-without calls into other programs.
+\rpart{Does not cover.} That the C engine computes such a cut. What the runtime checks around programs, and which instruction of a
+failing transaction failed.
 \end{res}
 
 \begin{res}[128-bit division]\label{res:div}

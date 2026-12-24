@@ -179,7 +179,22 @@ budget tried from `min_units` on agrees with the unspecialized program, and no r
 | Whirlpool | 6.88 → 6.54 (any trader) | 6.92 → 6.63 | 6.79 → 7.33 |
 | Associated token account, creation | 1.83 → 1.50 | 1.96 → 1.29 | 1.92 → 1.33 |
 
-On x86-64 the same calls and budgets agree as well; there is no timing from a quiet machine yet.
+On x86-64 the same calls and budgets agree as well. µs inside the program on an isolated Zen 5 core at 4.0 GHz, 2026-12-24, best of 400 in turn with the unspecialized program, whose time in the run with
+phases stands first:
+
+| Call | Original | One wallet, `SKIP_SYSCALLS` | One wallet, phases | Any trader, `SKIP_SYSCALLS` | Any trader, phases |
+|---|---:|---:|---:|---:|---:|
+| Pump `buy_exact_quote_in_v3` | 15.96 | 10.61 | 9.82 | 11.08 | 10.29 |
+| Pump AMM | 21.84 | 19.95 | 19.93 | 20.31 | 19.01 |
+| Raydium CPMM | 10.07 | 4.42 | 4.47 | 5.15 | 5.32 |
+| Raydium CLMM | 14.67 | 14.89 | 13.35 | 13.89 | 13.85 |
+| Meteora DAMM v2 | 5.76 | 5.38 | 4.11 | 5.29 | 4.11 |
+| Meteora DLMM | 16.84 | 14.92 | 15.57 | 15.51 | 14.51 |
+| Whirlpool | 9.76 | 9.51 | 10.17 | 9.48 | 9.20 |
+| Associated token account, creation | 2.60 | 2.27 | 1.81 | 2.09 | 1.97 |
+
+So phases are worth asking for on DAMM v2, CLMM for one wallet, Pump and account creation. Elsewhere they are within a few percent of the prefix alone, for one wallet on DLMM and Whirlpool on the wrong side of it: a host
+should time both. Whirlpool with its two flags frozen (below) takes 7.67 with the prefix alone and 7.81 with phases.
 
 A host can freeze the one-byte flags of the instruction data and keep an envelope for each value. Whirlpool's `swap_v2` branches on two of them early: with both frozen the residual starts behind 6,822 units
 instead of 1,892 and executes 16,383 instructions instead of 17,201, for any trader.

@@ -26,6 +26,7 @@ import Trjitt.Backend.X64Lazy
 import Trjitt.Backend.ArenaFinalize
 import Trjitt.Backend.X64Simd8Emit
 import Trjitt.Ir.SlotSpecialize
+import Trjitt.Ir.SlotSpecBehind
 import Trjitt.Analysis.CAbi
 import Trjitt.Decompile.ShiftTape
 import Trjitt.Decompile.TapeKeep
@@ -1032,11 +1033,13 @@ def slotAllow (flags : UInt32) (cpi : Bool) (h : UInt32) : Bool :=
     invocation may write (empty: an invocation ends the prefix). Bits of `flags`: 0 and 1 see
     `slotAllow`; 2 the host vouches for `SlotSpecialize.CallsLand`, so a residual that keeps an
     indirect call may be used; 3 skip the part that is the same for every matching call
-    (`specializeResume`).
+    (`specializeResume`); 4 with its calls and system calls, which the host lets the reference handler
+    stand for (`SlotSpec.Exact`, `specializeBehind`).
 
     Result: `(info, (stack, heap, callees), (status, code))` with `info = #[ok, skippedSteps, resumePc,
     residualPrefixSteps, keptSlots, totalSlots, cpiFree, syscallFree, pathSlots, keptIndirectCalls,
-    openCpi, callees, syscalls, r0 .. r10, syscall hashes ..]`. When `ok = 0` the code is the
+    openCpi, callees, syscalls, r0 .. r10, syscall hashes .., least budget, skipped system calls]`; the skipped log
+    lines follow the callees. When `ok = 0` the code is the
     unspecialized program entered at `startPc`, the snapshot is the template's and no fact is given. -/
 @[export trjitt_cabi_specialize_slot]
 def specializeSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
@@ -1069,11 +1072,23 @@ def specializeSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) 
           (Trjitt.Ir.SlotSpec.hostModel host cpiMask)
         -- Reduce the landing set first, on the unmodified program where that pass applies.
         let ir1 := DirectEntries.specialize.run ir0
-        let rs : Trjitt.Ir.SlotSpecialize.ResumeSpec :=
-          if flags &&& 8 != 0 then Trjitt.Ir.SlotSpecialize.specializeResume M env ir1
-          else
-            let spec := Trjitt.Ir.SlotSpecialize.specialize M env ir1
-            ⟨spec.certified, 0, template, env.marks, spec⟩
+        let allow := slotAllow flags false
+        -- `(least budget, skipped system calls, skipped log)` go with the first of the three.
+        let behind := if flags &&& 16 == 0 then none
+          else (Trjitt.Ir.SlotSpecialize.specializeBehind host allow M env ir1).filter fun r => r.extra < r.steps
+        let (rs, least, calls, log) : Trjitt.Ir.SlotSpecialize.ResumeSpec × Nat × Nat × ByteArray :=
+          match behind with
+          | some r =>
+            let (log, calls) := Trjitt.Ir.SlotSpecialize.skippedCalls host allow M (Trjitt.Ir.SlotSpecialize.openBase ir1) r.steps
+              ⟨template, env.marks, .start template env.marks, 0⟩ (ByteArray.empty, 0)
+            (⟨r.ok, r.debit, r.state, env.marks, r.spec⟩, r.needs, calls, log)
+          | none =>
+            if flags &&& 8 != 0 then
+              let r := Trjitt.Ir.SlotSpecialize.specializeResume M env ir1
+              (r, r.steps, 0, ByteArray.empty)
+            else
+              let spec := Trjitt.Ir.SlotSpecialize.specialize M env ir1
+              (⟨spec.certified, 0, template, env.marks, spec⟩, 0, 0, ByteArray.empty)
         let spec := rs.spec
         let ok := rs.ok && (spec.callxFree || flags &&& 4 != 0)
         let prog := if ok then spec.prog else ir1
@@ -1089,8 +1104,8 @@ def specializeSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) 
           (countKept spec.keep ir0.numSlots 0).toUInt64, ir0.numSlots.toUInt64,
           b use.cpiFree, b use.syscallFree, (countKept spec.path ir0.numSlots 0).toUInt64,
           b (!spec.callxFree), b use.openCpi, use.callees.size.toUInt64, use.hashes.size.toUInt64] ++
-          (Array.range 11).map (fun i => snap.regs[i]!) ++ use.hashes.map (·.toUInt64)
-        let out := (snap.mem.stack.data, snap.mem.heap.data, use.callees.foldl (· ++ ·) ByteArray.empty)
+          (Array.range 11).map (fun i => snap.regs[i]!) ++ use.hashes.map (·.toUInt64) ++ #[n least, n calls]
+        let out := (snap.mem.stack.data, snap.mem.heap.data, use.callees.foldl (· ++ ·) ByteArray.empty ++ (if ok then log else ByteArray.empty))
         if bytes.isEmpty then (info, out, (((-7 : Int64)).toUInt64, ByteArray.empty))
         else (info, out, (0, bytes))
 

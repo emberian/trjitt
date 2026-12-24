@@ -3295,9 +3295,10 @@ static int64_t cabi_specialize(
     lean_object *stk     = lean_ctor_get(snaps, 0);
     lean_object *hp      = lean_ctor_get(lean_ctor_get(snaps, 1), 0);
     lean_object *callees = lean_ctor_get(lean_ctor_get(snaps, 1), 1);
+    int log_fits = 1;
 #define CABI_STAT(i) lean_unbox_uint64(lean_array_get_core(stats, (i)))
-    int snap_ok = lean_array_size(stats) >= 24U &&
-                  lean_array_size(stats) == 24U + (size_t)CABI_STAT(12) &&
+    int snap_ok = lean_array_size(stats) >= 26U &&
+                  lean_array_size(stats) == 26U + (size_t)CABI_STAT(12) &&
                   lean_sarray_size(stk) == (size_t)t->stack_len &&
                   lean_sarray_size(hp) == (size_t)t->heap_len;
     if (snap_ok) {
@@ -3315,10 +3316,19 @@ static int64_t cabi_specialize(
             uint64_t n_callees = CABI_STAT(11), n_syscalls = CABI_STAT(12);
             facts->kept_indirect_calls = (uint32_t)CABI_STAT(9);
             facts->callees_known = CABI_STAT(10) == 0ULL && n_callees <= TRJITT_SLOT_MAX_CALLEES &&
-                                   lean_sarray_size(callees) == 32U * (size_t)n_callees;
+                                   lean_sarray_size(callees) >= 32U * (size_t)n_callees;
             if (facts->callees_known) {
                 facts->n_callees = (uint32_t)n_callees;
                 memcpy(facts->callees, lean_sarray_cptr(callees), 32U * (size_t)n_callees);
+            }
+            /* The log follows all callees, also when there are too many to list. */
+            const size_t log_len = lean_sarray_size(callees) - 32U * (size_t)n_callees;
+            facts->min_units = (uint32_t)CABI_STAT(24 + (size_t)n_syscalls);
+            facts->n_skipped_syscalls = (uint32_t)CABI_STAT(25 + (size_t)n_syscalls);
+            log_fits = log_len <= sizeof(facts->skipped_log);
+            if (log_fits) {
+                facts->skipped_log_len = (uint32_t)log_len;
+                memcpy(facts->skipped_log, lean_sarray_cptr(callees) + 32U * (size_t)n_callees, log_len);
             }
             facts->syscalls_known = n_syscalls <= TRJITT_SLOT_MAX_SYSCALLS;
             if (facts->syscalls_known) {
@@ -3336,6 +3346,12 @@ static int64_t cabi_specialize(
     lean_dec_ref(res);
     int64_t rc = -10;
     CabiCodeObj *obj = NULL;
+    if (!log_fits) {
+        /* More than the host can be told: the call keeps its system calls. */
+        lean_dec_ref(pair);
+        return cabi_specialize(code, code_len, entry_pc, sbpf_ver, cfg, t, unknown_input_mask, spec, flags & ~TRJITT_SLOT_SPEC_SKIP_SYSCALLS,
+                               info, facts, path_slots, stack_snapshot, heap_snapshot, out);
+    }
     if (!snap_ok) {
         rc = (int64_t)lean_unbox_uint64(lean_ctor_get(pair, 0));
         lean_dec_ref(pair);
@@ -3383,9 +3399,9 @@ TRJITT_CABI_API int64_t trjitt_host_specialize_slot(
     uint8_t *stack_snapshot, uint8_t *heap_snapshot, TrjittHostProgram **out
 ) {
     const uint32_t known = TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS | TRJITT_SLOT_SPEC_STD_SYSCALLS |
-                           TRJITT_SLOT_SPEC_CALLS_LAND;
+                           TRJITT_SLOT_SPEC_CALLS_LAND | TRJITT_SLOT_SPEC_SKIP_SYSCALLS;
     if (spec == NULL || spec->struct_size != sizeof(*spec) || (spec->flags & ~known) != 0U ||
-        spec->reserved != 0U || t == NULL || (t->stack_len != 0ULL && stack_snapshot == NULL) ||
+        spec->reserved != 0U || t == NULL || ((spec->flags & TRJITT_SLOT_SPEC_SKIP_SYSCALLS) != 0U && facts == NULL) || (t->stack_len != 0ULL && stack_snapshot == NULL) ||
         (t->heap_len != 0ULL && heap_snapshot == NULL)) {
         if (out != NULL) *out = NULL;
         return -1;

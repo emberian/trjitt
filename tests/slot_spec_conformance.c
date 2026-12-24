@@ -1399,7 +1399,7 @@ static int64_t recorded_cb(TrjittNativeCtx *c) {
     return 0;
 }
 
-typedef struct RecOut { int64_t rc, cu; uint32_t exit_code; uint64_t r0, halt_pc; uint64_t mem; int diverged; } RecOut;
+typedef struct RecOut { int64_t rc, cu; uint32_t exit_code; uint64_t r0, halt_pc; uint64_t mem; int diverged; uint64_t ns; } RecOut;   /* ns is not compared */
 
 static uint64_t mix(uint64_t h, const uint8_t *p, size_t n) {
     for (; n >= 8; p += 8, n -= 8) { h = (h ^ rd_u64(p)) * 0x9E3779B97F4A7C15ULL; h ^= h >> 29; }
@@ -1407,12 +1407,12 @@ static uint64_t mix(uint64_t h, const uint8_t *p, size_t n) {
     return h;
 }
 
-/* Run call `k` from its own input: at the entry, or from a snapshot. */
+/* Run call `k` from its own input: at the entry, or from a snapshot, behind its first `first` system calls. */
 static RecOut run_recorded_call(const LoadedProgram *lp, const TrjittHostProgram *prog, const RecCall *k,
                                 const uint8_t *input, const uint64_t regs[11], const uint8_t *stack,
-                                const uint8_t *heap, int64_t cu, RecBufs *w) {
+                                const uint8_t *heap, int64_t cu, uint32_t first, RecBufs *w) {
     TrjittNativeCtx ctx;
-    RecEnv env = { .call = k };
+    RecEnv env = { .call = k, .next = first };
     memset(&ctx, 0, sizeof(ctx));
     memcpy(w->input, input, w->input_len);
     if (stack) memcpy(w->stack, stack, w->stack_len); else memset(w->stack, 0, w->stack_len);
@@ -1427,7 +1427,9 @@ static RecOut run_recorded_call(const LoadedProgram *lp, const TrjittHostProgram
     ctx.user_data = &env;
     RecOut o;
     memset(&o, 0, sizeof(o));
+    const uint64_t t0 = now_ns();
     o.rc = trjitt_host_exec(prog, &ctx);
+    o.ns = now_ns() - t0;
     o.cu = ctx.cu; o.exit_code = ctx.exit_code; o.halt_pc = ctx.halt_pc;
     o.r0 = ctx.exit_code == TRJITT_HOST_EXIT_OK ? ctx.regs[0] : 0U;
     o.mem = mix(mix(mix(1, w->input, w->input_len), w->stack, w->stack_len), w->heap, w->heap_len);
@@ -1440,7 +1442,7 @@ static int same_out(const RecOut *a, const RecOut *b) {
            a->halt_pc == b->halt_pc && a->mem == b->mem && a->diverged == b->diverged;
 }
 
-static void run_recorded(const LoadedProgram *lp, const char *path) {
+static void run_recorded(const LoadedProgram *lp, const char *path, uint32_t extra_flags) {
     int failures_before = g_failures;
     uint64_t len = 0;
     uint8_t *file = read_entire_file(path, &len);
@@ -1493,6 +1495,7 @@ static void run_recorded(const LoadedProgram *lp, const char *path) {
     TrjittSlotResumeInfo info;
     TrjittSlotFacts facts;
     memset(&info, 0, sizeof(info));
+    memset(&facts, 0, sizeof(facts));
     double ms = 0.0;
     if (rc == 0) {
         TrjittNativeCtx t;
@@ -1505,36 +1508,43 @@ static void run_recorded(const LoadedProgram *lp, const char *path) {
         t.heap_ptr = w.heap; t.heap_len = t.heap_wlen = w.heap_len;
         t.input_ptr = w.input; t.input_len = t.input_wlen = w.input_len;
         const TrjittSlotSpecConfig sc = {
-            .struct_size = sizeof(sc), .flags = TRJITT_SLOT_SPEC_STD_SYSCALLS | TRJITT_SLOT_SPEC_CALLS_LAND,
+            .struct_size = sizeof(sc), .flags = TRJITT_SLOT_SPEC_STD_SYSCALLS | TRJITT_SLOT_SPEC_CALLS_LAND | extra_flags,
             .sysvars = sv, .n_sysvars = n_sv, .cpi_write_mask = cpi_mask };
         uint64_t t0 = now_ns();
         rc = trjitt_host_specialize_slot(lp->text, lp->text_len, lp->entry_pc, lp->sbpf_ver, &cfg, &t, mask,
                                          &sc, &info, &facts, ss, hs, &residual);
         ms = (double)(now_ns() - t0) / 1e6;
     }
+    const uint32_t sc_flags = TRJITT_SLOT_SPEC_STD_SYSCALLS | TRJITT_SLOT_SPEC_CALLS_LAND | extra_flags;
     const char *name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
     if (rc != 0) {
         fail("%s: compile or specialize rc=%" PRId64, name, rc);
     } else {
         const uint64_t *er = info.ok ? info.regs : regs;
         const uint8_t *es = info.ok ? ss : NULL, *eh = info.ok ? hs : NULL;
-        int64_t skip = info.ok ? (int64_t)info.skipped_steps : 0;
+        int64_t skip = info.ok ? (int64_t)info.skipped_steps : 0, least = info.ok ? (int64_t)facts.min_units : 0;
+        const uint32_t first = facts.n_skipped_syscalls;
+        if (least < skip) fail("%s: min_units %" PRId64 " below skipped_steps", name, least);
         uint32_t replayed = 0, same = 0;
         for (uint32_t i = 0; i < n_calls; i++) {
             const RecCall *k = &calls[i];
-            RecOut g = run_recorded_call(lp, generic, k, k->input, regs, NULL, NULL, k->cu, &w);
+            RecOut g = run_recorded_call(lp, generic, k, k->input, regs, NULL, NULL, k->cu, 0U, &w);
             replayed += !g.diverged && g.cu == k->left && (g.exit_code == TRJITT_HOST_EXIT_OK) == (k->status == 0U) &&
                         (k->status != 0U || (g.r0 == k->r0 && memcmp(w.input, k->final, w.input_len) == 0));
-            RecOut r = run_recorded_call(lp, residual, k, k->input, er, es, eh, k->cu - skip, &w);
+            RecOut r = run_recorded_call(lp, residual, k, k->input, er, es, eh, k->cu - skip, first, &w);
             same += (uint32_t)same_out(&g, &r);
         }
         if (replayed != n_calls) fail("%s: generic program reproduces %u of %u recorded calls", name, replayed, n_calls);
         if (same != n_calls) fail("%s: residual agrees with the generic program on %u of %u calls", name, same, n_calls);
         int64_t used = calls[0].cu - calls[0].left, step = used / 1500 + 1;
         uint32_t budgets = 0, budgets_ok = 0;
-        for (int64_t b = skip; b <= used + 1; b = (b < used - 2 && b + step > used - 2) ? used - 2 : (b >= used - 2 ? b + 1 : b + step)) {
-            RecOut g = run_recorded_call(lp, generic, &calls[0], calls[0].input, regs, NULL, NULL, b, &w);
-            RecOut r = run_recorded_call(lp, residual, &calls[0], calls[0].input, er, es, eh, b - skip, &w);
+        for (int64_t b = least; b <= used + 1; b = (b < used - 2 && b + step > used - 2) ? used - 2 : (b >= used - 2 ? b + 1 : b + step)) {
+            RecOut g = run_recorded_call(lp, generic, &calls[0], calls[0].input, regs, NULL, NULL, b, 0U, &w);
+            RecOut r = run_recorded_call(lp, residual, &calls[0], calls[0].input, er, es, eh, b - skip, first, &w);
+            if (!same_out(&g, &r) && budgets == budgets_ok) {
+                fprintf(stderr, "  %s: first difference at budget %" PRId64 ": exit %u/%u cu %" PRId64 "/%" PRId64 " pc %" PRIu64 "/%" PRIu64 " r0 %" PRIu64 "/%" PRIu64 " memory %s\n",
+                        name, b, g.exit_code, r.exit_code, g.cu, r.cu, g.halt_pc, r.halt_pc, g.r0, r.r0, g.mem == r.mem ? "same" : "differs");
+            }
             budgets++;
             budgets_ok += (uint32_t)same_out(&g, &r);
         }
@@ -1546,18 +1556,31 @@ static void run_recorded(const LoadedProgram *lp, const char *path) {
             uint8_t *bad = (uint8_t *)xmalloc(w.input_len);
             memcpy(bad, calls[0].input, w.input_len);
             bad[ix] ^= 0x40U;
-            RecOut g = run_recorded_call(lp, generic, &calls[0], bad, regs, NULL, NULL, calls[0].cu, &w);
-            RecOut r = run_recorded_call(lp, residual, &calls[0], bad, er, es, eh, calls[0].cu - skip, &w);
+            RecOut g = run_recorded_call(lp, generic, &calls[0], bad, regs, NULL, NULL, calls[0].cu, 0U, &w);
+            RecOut r = run_recorded_call(lp, residual, &calls[0], bad, er, es, eh, calls[0].cu - skip, first, &w);
             control = !same_out(&g, &r);
             free(bad);
         }
-        printf("%s: ok=%u calls=%u replayed=%u same=%u budgets=%u/%u control=%s cu=%" PRId64 " skipped=%u"
+        /* Time inside the program, system calls answered from the recording: best of 400, the two in turn. */
+        uint64_t best_g = UINT64_MAX, best_r = UINT64_MAX;
+        for (int i = 0; i < 400; i++) {
+            RecOut g = run_recorded_call(lp, generic, &calls[0], calls[0].input, regs, NULL, NULL, calls[0].cu, 0U, &w);
+            RecOut r = run_recorded_call(lp, residual, &calls[0], calls[0].input, er, es, eh, calls[0].cu - skip, first, &w);
+            if (g.ns < best_g) best_g = g.ns;
+            if (r.ns < best_r) best_r = r.ns;
+        }
+        /* What of the snapshot a host has to copy over zeroed buffers: 64-byte lines that are not zero. */
+        uint32_t lines = 0;
+        for (size_t i = 0; es && i < w.stack_len; i += 64U) for (size_t j = i; j < i + 64U && j < w.stack_len; j++) if (es[j]) { lines++; break; }
+        for (size_t i = 0; eh && i < w.heap_len; i += 64U) for (size_t j = i; j < i + 64U && j < w.heap_len; j++) if (eh[j]) { lines++; break; }
+        printf("%s: flags=0x%x ok=%u calls=%u replayed=%u same=%u budgets=%u/%u control=%s cu=%" PRId64 " skipped=%u"
                " kept=%u of %u cpi_free=%u callees_known=%u n_callees=%u n_syscalls=%u kept_callx=%u"
-               " code=%" PRIu64 "->%" PRIu64 " ms=%.0f\n",
-               name, info.ok, n_calls, replayed, same, budgets_ok, budgets,
+               " code=%" PRIu64 "->%" PRIu64 " ms=%.0f min_units=%u skipped_syscalls=%u skipped_log=%u snapshot_lines=%u ns=%" PRIu64 "->%" PRIu64 "\n",
+               name, (unsigned)sc_flags, info.ok, n_calls, replayed, same, budgets_ok, budgets,
                control < 0 ? "-" : control ? "differs" : "agrees", used, info.skipped_steps, info.kept_slots,
                info.total_slots, info.cpi_free, facts.callees_known, facts.n_callees, facts.n_syscalls,
-               facts.kept_indirect_calls, trjitt_host_code_len(generic), trjitt_host_code_len(residual), ms);
+               facts.kept_indirect_calls, trjitt_host_code_len(generic), trjitt_host_code_len(residual), ms, facts.min_units,
+               facts.n_skipped_syscalls, facts.skipped_log_len, lines, best_g, best_r);
     }
     if (g_failures != failures_before) printf("%s: FAIL\n", name);
     trjitt_host_free(generic);
@@ -1575,7 +1598,10 @@ int main(int argc, char **argv) {
         const char *err = elf ? load_program(elf, elf_len, &lp) : "cannot read the file";
         if (err != NULL) fail("loading %s: %s", argv[2], err);
         else {
-            for (int i = 3; i < argc; i++) run_recorded(&lp, argv[i]);
+            for (int i = 3; i < argc; i++) {
+                run_recorded(&lp, argv[i], 0U);
+                run_recorded(&lp, argv[i], TRJITT_SLOT_SPEC_SKIP_SYSCALLS);
+            }
             free_program(&lp);
         }
         free(elf);

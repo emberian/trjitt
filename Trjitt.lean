@@ -636,6 +636,10 @@ import Trjitt.Ir.SlotSpecHost
 import Trjitt.Ir.SlotSpecFacts
 import Trjitt.Ir.SlotSpecResume
 import Trjitt.Ir.SlotSpecialize
+import Trjitt.Ir.SlotSpecCopy
+import Trjitt.Ir.SlotSpecSkip
+import Trjitt.Ir.SlotSpecReentry
+import Trjitt.Ir.SlotSpecBehind
 import Trjitt.SlotSpecBench
 import Trjitt.SlotSpecEnvelope
 import Trjitt.Gpu.Rdna2.Encode

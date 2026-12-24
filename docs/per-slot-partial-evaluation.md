@@ -97,6 +97,37 @@ budget runs out. The theorems depend on `propext`, `Classical.choice` and `Quot.
 - `recertify_sound` carries the exchange and the bound to a new environment for which `recertify`
   accepted the existing residual.
 
+### Starting behind the prefix
+
+`specializeResume` can skip only instructions that make no call and read no unknown byte. Rust programs pass that point within the first few
+hundred instructions, or within three. `specializeBehind` ([`SlotSpecBehind.lean`](../Trjitt/Ir/SlotSpecBehind.lean)) skips everything up to the first operation that depends on a
+per-call value, wherever it is: inside nested or indirect calls, and behind writes to the input and system calls.
+
+```lean
+theorem specializeBehind_sound (h : specializeBehind c allow M env P = some r)
+    (hM : M.Sound sys) (hX : Exact c allow sys) (hsys : SyscallPcWf sys) (hm : env.Matches st)
+    (hcu : (r.needs : Int) ≤ st.cu.toInt) (hd : cu.toInt = st.cu.toInt - r.debit)
+    (hland : r.spec.callxFree = true ∨ ∀ s, (∀ f, packedSemantics.runFuel (openBase P) sys (r.steps + f) st =
+        packedSemantics.runFuel (openBase P) sys f s) →
+      CallsLand { P with entryPc := r.state.pc } r.spec.prog.leaders sys s) (f : Nat) :
+    OutcomeObsEq (packedSemantics.runFuel r.spec.prog sys (r.extra + f) (reentryState st r.state cu))
+      (packedSemantics.runFuel P sys (r.steps + f) st)
+```
+
+- **Unknown bytes on the way.** Up to that operation a program only moves its per-call data. `Prov` keeps for each byte of registers, stack, heap, input and saved
+  registers which input byte it is a copy of (`Copy.step`, `skipRun_run`).
+- **System calls on the way.** `sysSkip_sound`: the memory calls, `sol_log_` of ASCII text, the clock, rent, epoch schedule and last restart slot getters and both address
+  derivations go the same way for every matching call and cost the same. The premise `Exact` says that the host's calls do what the reference handler does, for its
+  price. It is stronger than `HostSyscalls`, which leaves the price open.
+- **Getting back in.** A host cannot put a call inside nested calls. The residual therefore begins with instructions of its own, in slots it does not reach otherwise: they load the call's own bytes to where
+  the prefix would have copied them, set the saved registers and make the calls anew, from the slots of the original calls. This code is not trusted: it is run on the snapshot with the same `skipRun`, and
+  `agree` compares the two states (`agree_sound`).
+- **The budget.** The skipped part costs `needs` units and the entry code gives some back, so the host debits `debit = needs - (units of the entry code)`. A call with fewer than `needs` units runs the original
+  program.
+- **The log** is not part of the state the theorems are about. `skippedCalls` collects the skipped messages and the host writes them.
+
+If the code finds no place, because the original call sites stay reachable or nothing was pruned, earlier places are tried, and then `specializeResume`.
+
 ### Indirect calls
 
 ```lean
@@ -221,6 +252,7 @@ slot's sysvars as id and account data, and `cpi_write_mask`, the input bytes an 
 | `TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS` | the memory and plain logging calls have the standard effect |
 | `TRJITT_SLOT_SPEC_STD_SYSCALLS` | so does every call `builtinModel` covers, with the sysvars given |
 | `TRJITT_SLOT_SPEC_CALLS_LAND` | `CallsLand`; a residual that keeps an indirect call may then be used |
+| `TRJITT_SLOT_SPEC_SKIP_SYSCALLS` | `Exact`: the calls `sysSkip` covers also cost what Agave charges. The residual starts behind the prefix (`specializeBehind`) |
 
 `TrjittSlotResumeInfo` holds `ok`, `skipped_steps`, `resume_pc`, the snapshot registers, `cpi_free` and
 `syscall_free`. `TrjittSlotFacts` lists the callees (`callees_known`, up to 32) and the system call
@@ -300,6 +332,30 @@ Reading it.
 - The zero rows are certified and correct, but the residual is the whole program.
 - 303 of the 325 envelopes hold a single recorded call. Parity between calls that differ in amounts
   rests on 22 envelopes with 102 calls.
+
+### Starting behind the prefix, in generated code
+
+`tests/slot_spec_conformance.c --recorded`, x86-64, with `TRJITT_SLOT_SPEC_SKIP_SYSCALLS`: 75 envelopes of the nine programs. All 155 calls agree with the unspecialized program, and so do all 70,520 budgets tried from
+`min_units` on. "Units skipped" is `min_units`. "Time" is inside the program only, best of 400 runs in turn with the unspecialized program, on a machine busy with other work: read it as
+a ratio. System calls are answered from the recording, so what the skipped ones would cost a host is not in it.
+
+| Call | Units | Units skipped | System calls skipped | Time, original → residual |
+|---|---:|---:|---:|---:|
+| Raydium CPMM `swap_base_input` | 22,886 | 15,771 | 53 | 18.6 → 7.2 µs |
+| Raydium CPMM `swap_base_input` | 25,155 | 15,456 | 50 | 11.0 → 5.0 µs |
+| Pump `buy_exact_quote_in_v3` | 74,007 | 16,605 | 66 | 28.6 → 17.9 µs |
+| Meteora DLMM `swap2` | 45,884 | 5,837 | 20 | 29.9 → 26.0 µs |
+| Pump AMM swaps (4) | 51,087–74,989 | 15,241–19,430 | 73–88 | 15.7–33.2 → 10.7–22.8 µs |
+| Whirlpool, 9 envelopes | 16,915–50,307 | 187–2,857 | 0–2 | median 4% less |
+| Associated token account, creation | 14,913 | 4,650 | 2 | 3.3 → 2.6 µs |
+| Associated token account, account exists | 4,338 | 4,337 | 8 | 2,435 → 60 ns |
+| Token-2022 `TransferChecked` | 3,064 | 844 | 4 | 1,743 → 1,213 ns |
+| Anchor event self-invocation, Pump | 2,197 | 2,196 | 3 | 350 → 50 ns |
+| Raydium CLMM, Meteora DAMM v2 | 16,414–55,402 | 3–270 | 0 | unchanged |
+
+The entry code is 101 instructions for the first row, 188 for the Pump buy and 22 for the existing token account. A host also copies the snapshot: 190 64-byte lines that are not zero for the Pump buy, 111 for the first
+row, over stack and heap it has zeroed anyway. The nearer the first per-call decision is to the start of a program, the less there is to gain: Whirlpool asks after a flag in the
+instruction data at instruction 1,782 of a swap that takes 34,609 units. A host that freezes such a flag, with one envelope for each value, moves the start behind it.
 
 ### Earlier corpus table
 
@@ -451,10 +507,11 @@ experiment, not a transpiler option.
    `trjitt_host_analyze_elf` ([static contract analysis](static-contract-analysis.md)).
 8. **Few calls per envelope.** Most recorded envelopes have one call, so the parity checks on swaps cover
    few variations of amounts and pool states.
-9. **No native timing for swaps.** The latency tables above are from the earlier version and cover SPL
-   Token and Token-2022 only.
-10. **Snapshot resume covers only the prefix without system calls at call depth 0**, 3 steps on programs
-    built with the standard Rust entrypoint.
+9. **The residual can start behind the prefix only where something is pruned.** Its entry code needs slots that nobody reaches, and the calls it makes anew need theirs. In Raydium CLMM and
+   Meteora DAMM v2 every slot stays reachable, so these programs start at the beginning as before. The prefix also ends at the first computation on a per-call value; nothing is computed ahead for
+   either arm of a branch on one.
+10. **`specializeResume` covers only the prefix without system calls at call depth 0**, 3 steps on programs
+    built with the standard Rust entrypoint. It remains for hosts whose system calls charge other prices than Agave's.
 11. **Not modelled:** `sol_keccak256`, `sol_blake3`, `sol_secp256k1_recover`, the curve and big-integer
     calls, the epoch rewards and fees getters, `sol_get_processed_sibling_instruction` and
     `sol_alloc_free_`. A path ends there.
@@ -493,6 +550,10 @@ The conformance test does the same in generated code and sweeps the compute budg
 | `Trjitt/Ir/SlotSpecCert.lean` | `Certified`, `Heads`, `covers`, `certPrefix`, `Pre`, `certified_sim`, `certified_confined` |
 | `Trjitt/Ir/SlotSpecFacts.lean` | `SysUse`: system calls and callees of an envelope |
 | `Trjitt/Ir/SlotSpecResume.lean` | `cleanRun`, `resumeState`, `snapshotResume_sound` |
+| `Trjitt/Ir/SlotSpecCopy.lean` | `Prov`, `Copy`: which input byte an unknown byte is a copy of; `Copy.step` |
+| `Trjitt/Ir/SlotSpecSkip.lean` | `sysSkip_sound`: system calls that go the same way for every matching call |
+| `Trjitt/Ir/SlotSpecReentry.lean` | `skipRun`, `agree`, `reentry_run` |
+| `Trjitt/Ir/SlotSpecBehind.lean` | `specializeBehind`: where to start, the entry code, `specializeBehind_sound` |
 | `Trjitt/Ir/SlotSpecialize.lean` | `addressTaken`, `specialize`, `specializeResume`, `recertify`, the theorems above |
 | `Trjitt/SlotSpecEnvelope.lean` | recorded envelopes: file format, replay handler, report |
 | `Trjitt/SlotSpecBench.lean`, `Trjitt/SlotSpecMain.lean` | corpus driver, `--recorded` |

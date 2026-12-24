@@ -557,6 +557,17 @@ int64_t trjitt_host_specialize_resume(const uint8_t *code, uint64_t code_len,
  * they do not compute function addresses. With this flag a residual that keeps an indirect call is
  * used; without it the unspecialized program is returned. */
 #define TRJITT_SLOT_SPEC_CALLS_LAND (1U << 2)
+/* The residual starts at the first operation that depends on a per-call value, wherever that is: behind nested and
+ * indirect calls, writes to the input, and system calls, which are not made again
+ * (`Trjitt.Ir.SlotSpecialize.specializeBehind_sound`). The host asserts for the memory calls, `sol_log_`, the clock, rent,
+ * epoch schedule and last restart slot getters and the two address derivations, as far as the other flags let the evaluator step through them,
+ * that they do exactly what Agave's do, for its price (`Trjitt.Ir.SlotSpec.Exact`), on an input buffer that is 16-aligned on the host.
+ *
+ * `facts` must be given, and two things change for a call:
+ *   - it runs the unspecialized program when its `cu` is below `facts->min_units`, which is more than `info->skipped_steps`;
+ *   - before entering, the host logs `facts->skipped_log`. The proof is about registers, memory and compute units; it does not speak of the log.
+ * Where no such start is found the program is as without this flag; `min_units` is then `skipped_steps`. */
+#define TRJITT_SLOT_SPEC_SKIP_SYSCALLS (1U << 4)
 
 /* Account data of one sysvar, as the runtime's sysvar cache serves it: clock 40 bytes, rent 17,
  * epoch schedule 33, last restart slot 8. */
@@ -584,6 +595,7 @@ typedef struct TrjittSlotSpecConfig {
 
 #define TRJITT_SLOT_MAX_CALLEES 32U
 #define TRJITT_SLOT_MAX_SYSCALLS 64U
+#define TRJITT_SLOT_MAX_LOG 2048U
 
 /* What every matching call asks of the runtime. The outcome of the original program on a matching call
  * depends on the host's system calls only through calls these facts allow
@@ -594,9 +606,14 @@ typedef struct TrjittSlotFacts {
     uint32_t n_callees;
     uint32_t syscalls_known;       /* 1: `syscalls` lists every system call a matching call can make */
     uint32_t n_syscalls;
-    uint32_t reserved;
+    uint32_t min_units;            /* a call with a smaller `cu` runs the unspecialized program */
     uint8_t  callees[TRJITT_SLOT_MAX_CALLEES][32];
     uint32_t syscalls[TRJITT_SLOT_MAX_SYSCALLS];   /* Murmur3 hashes */
+    /* With TRJITT_SLOT_SPEC_SKIP_SYSCALLS: how many system calls are not made, and the messages of the `sol_log_` among
+     * them, in order: a little-endian 32-bit length and the bytes of each. */
+    uint32_t n_skipped_syscalls;
+    uint32_t skipped_log_len;
+    uint8_t  skipped_log[TRJITT_SLOT_MAX_LOG];
 } TrjittSlotFacts;
 
 /* As `trjitt_host_specialize_resume`, with the slot's sysvars, a model of invocations and the facts of

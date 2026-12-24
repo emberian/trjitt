@@ -62,6 +62,7 @@ def bl(x): return P('<Q',len(x))+x
 if __name__=='__main__':
     rec,out=sys.argv[1:3]; os.makedirs(out,exist_ok=True)
     G=collections.OrderedDict(); sysv={}
+    default=dict(rent=bytes([0x98,0x0d]+[0]*13+[0x40,0x32]))   # clock, epoch schedule and restart slot: zeros
     names={0xd56b5fe9:('clock',40),0xbf7188f6:('rent',17),0x23a29a61:('epoch',40),0x188a0031:('restart',8)}
     for l in open(rec+'/order.txt'):
         prog,path=l.split()
@@ -69,16 +70,17 @@ if __name__=='__main__':
         r=parse(f'{rec}/{path}')
         for e in r['ev']:
             if e[0] in names and not e[5]:
-                nm,sz=names[e[0]]; d=bytearray(sz); k=0
+                # an edit lists only bytes that changed: a buffer that held `Rent::default()` shows no edit where the sysvar has
+                # the default. So a byte is taken from any call that shows it, and is the default when none does.
+                nm,sz=names[e[0]]; d=sysv.setdefault(nm,{})
                 for ad,v in e[6]:
                     for j,x in enumerate(v):
-                        if 0<=ad+j-e[1][0]<sz: d[ad+j-e[1][0]]=x; k+=1
-                if k>sysv.get(nm,(0,))[0]: sysv[nm]=(k,bytes(d))
+                        if 0<=ad+j-e[1][0]<sz: assert d.setdefault(ad+j-e[1][0],x)==x,('sysvar changes',nm)
         a,ix,il=accts(r['buf'])
         k=(prog,r['buf'][ix:ix+min(8,il)],il,len(r['buf']),r['stack'],r['heap'],tuple(x[:3]+(r['buf'][x[0]+8:x[0]+40] if x[1]==255 else b'',x[3]) for x in a))
         G.setdefault(k,[]).append((path,r,a,ix,il))
-    sysv={k:v[1] for k,v in sysv.items()}; print({k:v.hex() for k,v in sysv.items()})
-    rent=sysv.get('rent') or bytes([0x98,0x0d]+[0]*13+[0x40,0x32]); ids=dict(clock='06a7d51718c774c928566398691d5eb68b5eb8a39b4b6d5c73555b2100000000',rent='06a7d517192c5c51218cc94c3d4af17f58daee089ba1fd44e3dbd98a00000000')
+    sysv={k:bytes(v.get(i,default.get(k,bytes(99))[i]) for i in range({n:z for n,z in names.values()}[k])) for k,v in sysv.items()}; print({k:v.hex() for k,v in sysv.items()})
+    rent=sysv.get('rent') or default['rent']; ids=dict(clock='06a7d51718c774c928566398691d5eb68b5eb8a39b4b6d5c73555b2100000000',rent='06a7d517192c5c51218cc94c3d4af17f58daee089ba1fd44e3dbd98a00000000')
     tab=[(ids['rent'],rent)]+([(ids['clock'],sysv['clock'])] if 'clock' in sysv else [])
     idx=open(out+'/index.tsv','w'); num=collections.Counter()
     for k,g in sorted(G.items(),key=lambda x:-len(x[1])):

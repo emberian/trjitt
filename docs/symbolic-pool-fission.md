@@ -15,12 +15,13 @@ No program is named in either method. The swap arithmetic, the fee tiers and the
 | :--- | :--- | :--- |
 | Split execution | The three-phase method as a model (`split_fission_batch_sound`), and an extractor for programs without inner calls (`concolic_fission_extract_sound`) | The C engine, against execution in order |
 | Synthesized traces | Every single trace, before it may run (`certifyFissionTape_sound`) | The recorder, the comparison of forms, the native code of whole-transaction traces |
+| A chain of transactions on private copies, committed once | That it is the chain in order (`window_serial`) | The C that takes the fee, compares shapes and copies accounts |
 | Code of a trace, for a program without inner calls | The code, for every trace (`kept_sound`) and as machine code (`image_x64`, `image_arm64`) | Gathering its inputs and writing its results |
 | Merged trace graphs | Every graph and all code that is synthesized, without a check when it is made, and taking a run back (`kept_kind_sound`) | Setting up a run and reading its result (`ffi/kind_run.h`) |
 
 - [Recording](#recording)
 - [Split execution of a batch](#split-execution-of-a-batch), [checks](#what-it-was-checked-against), [cost](#what-it-costs), [on a GPU](#phase-2-on-a-gpu), [in a validator](#inside-a-validator)
-- [Synthesized traces](#synthesized-traces), [other users](#a-trace-holds-for-other-users), [the certificate](#the-certificate), [their code](#from-a-trace-to-proved-code)
+- [Synthesized traces](#synthesized-traces), [other users](#a-trace-holds-for-other-users), [the certificate](#the-certificate), [their code](#from-a-trace-to-proved-code), [chains](#many-transactions-one-commit)
 - [Merged trace graphs](#merged-trace-graphs)
 - [Why it is sound](#why-it-is-sound)
 - [Concentrated liquidity](#concentrated-liquidity)
@@ -320,6 +321,17 @@ For one run of a program that calls no other, that last gap is closed. `trjitt_k
 The sBPF program goes through the library's compiler like any other. [`ExportsProved.lean`](../Trjitt/ExportsProved.lean) covers that part: `registries_export` says that the C interface returns an image of the compiler that the theorems are about, and `image_x64` and `image_arm64` that running it gives what the interpreter computes. `kept_sound` ([`TapeKept.lean`](../Trjitt/Decompile/TapeKept.lean)) says the rest: if the code ends with 1 on other accounts of the same shape, the program, started with any budget above the trace's own and at any depth of calls, runs to the accounts and the units that the code's results give, or fails with the error it names. `kept_returns` adds the return data.
 
 Traces of one program that share a beginning can be merged into a tree, which is certified leaf by leaf (`certifyFissionTree_sound`). Runs with inner calls are not covered, and no host calls `trjitt_keep_run` yet.
+
+### Many transactions, one commit
+
+A host that runs a chain of dependent transactions need not write anything back between them. It copies an account when the first transaction of the chain names it, runs one after the other on the copies, each on a trace if one holds and in full if not, and commits the copies once. [`PathWindow.lean`](../Trjitt/Decompile/PathWindow.lean) proves that this is the chain in order:
+
+- `Member.onPath_reference`: where the guards of a certified trace hold, the transaction's instructions on the reference machine come to the same accounts, units and error.
+- `window_serial`: a chain on copies, committed once, leaves the accounts, units and errors that every transaction leaves when it is run in full and committed before the next, and it stops where that would. Any mixture of traces and full runs is covered.
+
+It is one theorem about all chains of certified traces, so there is nothing to check when a chain is put together. What the host has to do is written down in `Member.Ok` and `Tx.Ok`: compare the shape, with the accounts as the last transaction left them, take the fee first and keep it whatever happens, and give the trace the clock and the limit the transaction has. **An account without lamports is gone.** The next transaction must find it without owner and data. With `keep_rent_exempt` no trace holds that would leave one, and the host has nothing to do.
+
+What a trace computes is its tape here. For whole transactions with inner calls the code comes from the C generator `sim/pool_fission_jit.c`, and the theorem holds as far as that code does what its tape says.
 
 ## Merged trace graphs
 

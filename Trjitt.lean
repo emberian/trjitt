@@ -541,6 +541,7 @@ import Trjitt.Examples.SolanaVault
 import Trjitt.EndToEnd
 import Trjitt.ExportsProved
 import Trjitt.TieredProtocol
+import Trjitt.SkewSpan
 import Trjitt.TieredSound
 import Trjitt.Backend.X64LazyExports
 import Trjitt.Backend.TargetBytes
@@ -582,6 +583,7 @@ import Trjitt.Decompile.KindKept
 import Trjitt.Decompile.FissionMerge
 import Trjitt.Decompile.FissionBudget
 import Trjitt.Decompile.Udiv128Host
+import Trjitt.Decompile.PathWindow
 import Trjitt.Decompile.TapeMachine
 import Trjitt.Decompile.TapeKept
 import Trjitt.PoolFissionClmm

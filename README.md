@@ -62,7 +62,7 @@ Each of these was a real defect in shipped code generation. It was found while w
 | Macro fusion could swallow a branch target in a program without `callx` | both | `ba3f6b9` |
 | An underfunded block that took the cheaper `csel` path reported out-of-compute with units left | ARM64 | `2091496` |
 | Faults in the native cold replay skipped `halt_pc` and could jump to an unrelated address in images over 1 MiB | ARM64 | `2091496` |
-| A block longer than a branch reaches was compiled with its branches cut short: it ignored its meter and its faults. Found when the premise about branches was tried out | ARM64 | `721b759` |
+| A block longer than a branch reaches was compiled with its branches cut short: it ignored its meter and its faults. Found when the premise about branches was tried out | ARM64 | `e0fee5c` |
 | A call into the second slot of an `lddw` cut its block in half: `executionOverrun` for a program that returns `ok` | both | `9600b15`, `9222cee` |
 | Unchecked `r10` accesses could leave the guest stack in v1/v2 programs that move `r10` themselves | both | `e2fef64` |
 

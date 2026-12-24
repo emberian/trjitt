@@ -124,7 +124,7 @@ Five decisions shaped the work. We state them here because most of the later sec
 \node[cell,fill=tested,minimum width=7.85cm,minimum height=0.62cm,text width=7.60cm] at (3.92,-3.13) {C runtime: pages, threads, system calls, region tables};
 \node[cell,fill=tested,minimum width=7.85cm,minimum height=0.62cm,text width=7.60cm] at (11.88,-3.13) {\code{Lazy} and \code{Compact} as wholes; the C of \code{Tiered}};
 \node[cell,fill=tested,minimum width=7.85cm,minimum height=0.62cm,text width=7.60cm] at (3.92,-3.85) {Recorder, batch engine and their code generator in C};
-\node[cell,fill=tested,minimum width=7.85cm,minimum height=0.62cm,text width=7.60cm] at (11.88,-3.85) {Token programs in C, caches of hashes, keys and addresses};
+\node[cell,fill=tested,minimum width=7.85cm,minimum height=0.62cm,text width=7.60cm] at (11.88,-3.85) {Other token instructions in C, caches of hashes, keys and addresses};
 \node[cell,fill=trusted,minimum width=7.85cm,minimum height=0.62cm,text width=7.60cm] at (3.92,-4.57) {Lean kernel; Lean\textquotesingle{}s compiler to C};
 \node[cell,fill=trusted,minimum width=7.85cm,minimum height=0.62cm,text width=7.60cm] at (11.88,-4.57) {The two machine models; the hardware};
 \node[cell,fill=trusted,minimum width=15.80cm,minimum height=0.62cm,text width=15.55cm] at (7.90,-5.29) {Firedancer; reference semantics of sBPF, which agrees with Solana\textquotesingle{}s runtime by test};
@@ -1283,7 +1283,9 @@ Burn: pause switch, permanent delegate, CPI guard & 68, 80, 86 \\
 \end{tabular}
 \end{table}
 
-Instructions that would fail go to the bytecode, and so do extensions that are switched on, such as a transfer hook with a program or a paused mint. This is a hand-written second implementation, and so a risk of its own: if it differs from the bytecode in any case it accepts, validators that use it leave the chain. It was compared with the bytecode in 204,000 randomized runs, of which it took 133,089 itself, half of them with made-up lists of extensions, and on every token call of the 200 slots.
+Instructions that would fail go to the bytecode, and so do extensions that are switched on, such as a transfer hook with a program or a paused mint. This is a hand-written second implementation, and so a risk of its own: if it differs from the bytecode in any case it accepts, validators that use it leave the chain. It was compared with the bytecode in 204,000 randomized runs, of which it took 133,089 itself, half of them with made-up lists of extensions, and on every token call of the 200 slots. That was not enough. The programs compare addresses word by word and stop early, so an address that shares one word with another costs different units, and the random addresses never did. Thirteen of 25 classes of instruction built for this differed, by a few units each, among them closing an account whose owner was chosen for the purpose. Such instructions now go to the bytecode.
+
+For SPL Token transfers signed by the owner there is no second implementation any more. A function of some forty words of the accounts, written in Lean, answers with the units of the instruction or declines. \decl{transfer\_instr} and \decl{checked\_instr} say what an answer means: serializing the accounts, running the deployed bytecode on the reference semantics and reading the accounts back gives exactly the accounts with the amount moved, and spends exactly these units. The function reaches the validator as the C that Lean's compiler makes of it. A validator can be told to execute nothing else directly, and that is what its setting for token instructions does by default. Token-2022 is not covered: the metadata of its mints has any length, and the theorems we have are for fixed layouts.
 
 \subsection{What we dropped}\label{dropped}
 
@@ -1615,7 +1617,8 @@ Replacing a program's code while it runs (\code{Tiered}) & a model of the protoc
 C runtime and glue: pages, stacks, region tables, code cache & tests, a check build, a race test; model of the region table proved & wrong result or memory corruption \\
 Synthesized traces: comparison of forms, native code & tests; the runtime confirms each trace and repeats one run in 1,024. The tape itself is proved & wrong bank hash \\
 Engine for split execution & a model is proved; the C code is tested & wrong bank hash \\
-Token programs in C & randomized runs, replay & wrong bank hash \\
+SPL Token transfers executed directly & \decl{transfer\_instr}, \decl{checked\_instr}; loading and storing the words is tested & wrong bank hash \\
+Other token instructions in C, off unless asked for & randomized runs, replay & wrong bank hash \\
 Caches of hashes, signer tables, addresses & tests; a wrong account hash shows at the next bank hash & wrong bank hash, or a bad signature accepted \\
 The store of compiled code & file permissions & control of the validator \\
 Firedancer & trusted & --- \\
@@ -1625,7 +1628,7 @@ Firedancer & trusted & --- \\
 
 Table~\ref{trust} sets out the base on which the system stands. We add some remarks.
 
-\para{A wrong bank hash is a stop, not a theft.} If any of these components makes a validator compute another hash than the rest of the network, that validator stops following the chain. If many validators ran the same faulty component, they would fork together. The value of a proof is highest where many run the same code. In our system it covers the compiler and the tapes of synthesized traces, but not the token programs in C, and not the engine for batches.
+\para{A wrong bank hash is a stop, not a theft.} If any of these components makes a validator compute another hash than the rest of the network, that validator stops following the chain. If many validators ran the same faulty component, they would fork together. The value of a proof is highest where many run the same code. In our system it covers the compiler, the tapes of synthesized traces and direct SPL Token transfers, but not the other token instructions in C, and not the engine for batches.
 
 \para{Attackers.} Programs and transactions are chosen by strangers. The verifier and compiler must be right for every program, which is what the theorems say. The cost of compilation is exposed as well: \code{Full} takes a quarter of a second for the market maker's program. It runs in tiles of its own, so a slow compilation delays native code for others but not execution. In the block-wide engine a fraction of hostile transactions removes most of the speedup, as measured above. Synthesized traces limit the exposure by recording only what repeats.
 

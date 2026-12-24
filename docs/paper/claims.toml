@@ -10,6 +10,10 @@ rev = "060392e"
 path = "../emberdancer"
 rev = "dce5682"
 
+[repo.token]
+path = "."
+rev = "6e8c083"
+
 # Numbers that are not findings.
 [allow]
 "64" = "word size, instruction names"
@@ -244,6 +248,16 @@ contains = ["certifyFissionTape Ps c = true", "BaseOk c.shape M P (base P n)", "
 name = "certifyWords_sound"
 file = "Trjitt/Decompile/FissionTapeSound.lean"
 contains = ["certifyWords Ps w = 1", "u.toNat ≤ L"]
+[[decl]]
+name = "transfer_instr"
+repo = "token"
+file = "Trjitt/Decompile/VerifiedTokenFastPath.lean"
+contains = ["transferAnswer tx S D A ix ≠ 0", "debited S.2 (readU64LE ix 1)", "cu - Int64.ofInt (transferAnswer tx S D A ix).toNat"]
+[[decl]]
+name = "checked_instr"
+repo = "token"
+file = "Trjitt/Decompile/VerifiedTokenFastPath.lean"
+contains = ["checkedAnswer tx S M D A ix ≠ 0", "debited S.2 (readU64LE ix 1)", "cu - Int64.ofInt (checkedAnswer tx S M D A ix).toNat"]
 [[decl]]
 name = "clmm_split_batch_sound"
 file = "Trjitt/PoolFissionClmm.lean"

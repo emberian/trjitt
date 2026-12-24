@@ -524,6 +524,7 @@ typedef struct CabiLazy {
 } CabiLazy;
 
 extern lean_obj_res trjitt_lazy_prepare(lean_obj_arg, uint8_t, uint64_t, uint32_t);
+extern lean_obj_res trjitt_lazy_prepare_config(lean_obj_arg, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, uint8_t);
 extern lean_obj_res trjitt_lazy_prepare_host(
     lean_obj_arg, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, uint8_t,
     lean_obj_arg, lean_obj_arg
@@ -1872,7 +1873,12 @@ static int64_t lazy_prepare(
 ) {
     lean_object *r;
     if (in.order) lean_dec_ref(in.order); /* fragments are compiled as they run: nothing to order */
-    if (!in.elf && (in.syscalls != NULL || in.functions != NULL || in.configured)) {
+    if (!in.elf && in.configured && in.syscalls == NULL && in.functions == NULL) {
+        r = trjitt_lazy_prepare_config(
+            in.bytes, in.entry_pc, in.sbpf_ver,
+            in.cfg.text_vaddr, in.cfg.max_call_depth, in.cfg.stack_frame_size,
+            !!in.cfg.enable_stack_frame_gaps);
+    } else if (!in.elf && (in.syscalls != NULL || in.functions != NULL)) {
         lean_object *sys_ba = in.syscalls ? in.syscalls : lean_alloc_sarray(1, 0, 0);
         lean_object *fn_ba  = in.functions ? in.functions : lean_alloc_sarray(1, 0, 0);
         r = trjitt_lazy_prepare_host(

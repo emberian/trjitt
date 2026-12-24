@@ -62,9 +62,6 @@ The original exports select full optimization, preserving their signatures.
 Single-source frontend invariant: `verifyAndCompilePackedWithPreset` routes through the proved
 `verifyProgramWithConfig` + `liftVerifiedProgramWithRaw` path (`verifyProgramWithConfig_liftWithRaw_eq_sbpf`),
 eliminating any unproved verifier twin between C-ABI compilation and `Sbpf.runFuel` consensus semantics.
-
-Strictly `[propext, Classical.choice, Quot.sound]`; ZERO `sorry`, ZERO `bv_decide`,
-ZERO `native_decide`.
 -/
 
 namespace Trjitt.CAbiExports
@@ -383,28 +380,39 @@ def compileCodeWithRegistriesCAbiPresetWorkers (workers : UInt32) (preset : OptP
     compileCodeWithConfigCAbiPresetWorkers workers preset resolved startPc sbpfVer arch
       textVaddr maxCallDepth stackFrameSize enableStackFrameGaps order
 
-/-- Host-configurable dual-registry `Lazy`/`Compact` preparation (`trjitt_host_compile_with_registries`
-    with `TRJITT_HOST_FLAG_LAZY` / `TRJITT_HOST_FLAG_COMPACT`), resolving `v0..v2` calls via
-    `Trjitt.LegacyRegistry.resolveLegacyCalls` and honoring explicit `AgaveConfig`. -/
+/-- What `Lazy` and `Compact` start from: the text `text`, whose calls are resolved, verified under the host's configuration. -/
+def prepareLazyText (ver : Version) (text : ByteArray) (startPc textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) :
+    Array UInt64 × PackedIrProg × ByteArray :=
+  let fail := fun (rc : Int64) => (#[rc.toUInt64], (default : PackedIrProg), ByteArray.empty)
+  match X64Lazy.verify ver (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps) text startPc.toNat with
+  | .error e => fail (verifyErrorToCode e)
+  | .ok ir =>
+    if ir.numSlots >= 0xffffff00 then fail (-8)
+    else (#[0, versionToUInt64 ver, startPc, 0, ir.numSlots.toUInt64,
+        (Trjitt.FrameUse.frameUse ver text).toUInt64],
+      ir, ByteArray.empty)
+
+/-- `trjitt_host_compile_with_config` for `Lazy`, `Compact` and the first version of `Tiered`. The calls of this text are resolved already, as for
+    `compileCodeWithConfigCAbiPresetWorkers`: looking them up again, in tables the host did not give, would make system calls of them. -/
+@[export trjitt_lazy_prepare_config]
+def prepareLazyConfig (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) :
+    Array UInt64 × PackedIrProg × ByteArray :=
+  match Version.ofFlags sbpfVer with
+  | none => (#[((-2 : Int64)).toUInt64], default, ByteArray.empty)
+  | some ver => prepareLazyText ver code startPc textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+
+/-- `trjitt_host_compile_with_registries` for the same modes: the calls of `v0..v2` are resolved by `Trjitt.LegacyRegistry.resolveLegacyCalls` first. -/
 @[export trjitt_lazy_prepare_host]
 def prepareLazyHost
     (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
     (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
     (syscallKeys funcKeysAndPcs : ByteArray) :
     Array UInt64 × PackedIrProg × ByteArray :=
-  let fail := fun (rc : Int64) => (#[rc.toUInt64], (default : PackedIrProg), ByteArray.empty)
   match Version.ofFlags sbpfVer with
-  | none => fail (-2)
-  | some ver =>
-    let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
-    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    match X64Lazy.verify ver cfg resolved startPc.toNat with
-    | .error e => fail (verifyErrorToCode e)
-    | .ok ir =>
-      if ir.numSlots >= 0xffffff00 then fail (-8)
-      else (#[0, versionToUInt64 ver, startPc, 0, ir.numSlots.toUInt64,
-          (Trjitt.FrameUse.frameUse ver resolved).toUInt64],
-        ir, ByteArray.empty)
+  | none => (#[((-2 : Int64)).toUInt64], default, ByteArray.empty)
+  | some ver => prepareLazyText ver (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc
+      textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
 
 /-- **The exports the C interface calls are the ones the theorems below speak of**, for every number of threads. -/
 theorem compileCodeCAbiPresetWorkers_eq (workers : UInt32) : compileCodeCAbiPresetWorkers workers = compileCodeCAbiPreset := by

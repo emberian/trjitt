@@ -305,7 +305,9 @@ int64_t trjitt_host_compile(const uint8_t *code, uint64_t code_len, uint64_t ent
                             uint32_t sbpf_ver, TrjittHostProgram **out);
 
 /* Verify + optimize + compile `code` with explicit `TrjittHostConfig` parameters
- * (`cfg == NULL` selects standard defaults). */
+ * (`cfg == NULL` selects standard defaults). In every mode the calls of `code` are taken as they
+ * stand: `src = 1` is a relative call into this text, `src = 0` a system call by its number. Text
+ * straight from a v0..v2 ELF names functions by hash and wants `trjitt_host_compile_with_registries`. */
 int64_t trjitt_host_compile_with_config(const uint8_t *code, uint64_t code_len,
                                         uint64_t entry_pc, uint32_t sbpf_ver,
                                         const TrjittHostConfig *cfg,

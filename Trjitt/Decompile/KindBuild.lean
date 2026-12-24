@@ -431,7 +431,10 @@ def advise (σ : KSt) (b : Way) : BM Say := do
         if own a n then ps else (ps.zip xs).foldl (init := (([] : List Piece), a)) (fun (l, a) (q, x) => (l ++ [{ q with put := [.store q.w a x] }], a.plus q.w.bytes)) |>.1
       if let (some f, some a, some b, some (.k n)) := (E.S.direct h, σ.reg 1, σ.reg 2, σ.reg 3) then
         let n := n.toNat
-        if 0 < n && n ≤ 1024 && mine a && (own a n || n ≤ 64) then match f, b with
+        -- A copy that the graph writes out word by word: into an account every word is saved for the journal first, which costs more than the call from 64 bytes
+        -- on; into the stack or the heap a word is one or two instructions, and the call that is gone would have ended the tree
+        let short := match σ.span a with | some (l, _) => if l / 2 ^ 32 = 2 || l / 2 ^ 32 = 3 then 256 else 64 | none => 64
+        if 0 < n && n ≤ 1024 && mine a && (own a n || n ≤ short) then match f, b with
           | .set, .k x =>
             let ps := setPlan n a n
             let ps := puts a (ps.map fun q => .k (fill x.toUInt8 q.w)) n ps

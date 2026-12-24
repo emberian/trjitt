@@ -644,6 +644,8 @@ import Trjitt.Decompile.FissionBudget
 import Trjitt.Decompile.FissionInvoke
 import Trjitt.Decompile.Udiv128Host
 import Trjitt.Decompile.PathWindow
+import Trjitt.Decompile.EarlyRun
+import Trjitt.Decompile.EarlyHost
 import Trjitt.Decompile.TapeRun
 import Trjitt.Decompile.TapeMachine
 import Trjitt.Decompile.TapeKept
@@ -692,3 +694,7 @@ import Trjitt.Gpu.Rdna2Emit
 import Trjitt.Analysis.EntryPrecond
 import Trjitt.Analysis.CAbi
 import Trjitt.Analysis.SysInstance
+import Trjitt.RunReads
+import Trjitt.InnerReads
+import Trjitt.CallReads
+import Trjitt.CallReadsWitness

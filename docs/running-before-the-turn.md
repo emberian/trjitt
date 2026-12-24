@@ -1,0 +1,57 @@
+# Running before the turn
+
+Most of a block is one long chain of transactions that wait for each other because they lock the same accounts, and most links of the chain carry nothing: the earlier transaction failed, or it changed nothing that the later one reads. A host with idle processors can run a transaction before its turn, on the accounts as it finds them, keep the result, and take it at the turn if it still holds. This page says what is proved about that, and what is left to the host.
+
+## The schedule
+
+[`EarlyRun.lean`](../Trjitt/Decompile/EarlyRun.lean). A run is a tree of questions to the accounts (`Look`): what is in this place, is there at least so much in this balance, add this to that balance. What a run *saw* is the list of its questions with the answers.
+
+- `Look.run_stands`: where the accounts of the turn give the same answers, the run comes to the same.
+- `block_serial`: a block in which every transaction, in order, runs at its turn or has a result taken that stands, gives what its transactions give one after the other. Nothing is asked of the accounts that an early run saw. They may be a mixture that was never the state of anything, so a host may copy them one by one while others write.
+- `stands_iff`: what has to be kept and compared is the places that were read, and for every balance a floor and a ceiling.
+- `path_take`: the same for a run on a kept trace, by its [receipt](symbolic-pool-fission.md#results-that-wait).
+
+What was refused or charged for the block as a whole, such as a message that came before in it, is asked at the turn (`gate`).
+
+Three ways to do it that look right and are not, each with its counterexample:
+
+| | |
+| :--- | :--- |
+| `floor_fails` | A result is kept with the least balance at which it holds, and taken when there is at least that much. A run that failed for lack of money must not be taken once there is enough. Every question answered no gives a ceiling. |
+| `image_loses` | Accounts are compared by what the run read, and the image of the whole account is written. What others changed elsewhere in the account is lost. |
+| `diff_loses` | Only what differs from before the run is written. A store of the value that was already there makes no difference, and still has to replace what is there now. |
+
+A host that marks what a run reads therefore marks what it stores to as well, writes the marked places and no others (`marked_commit`), and keeps their bytes from before the run, for the run writes to its copy.
+
+## What a run reads
+
+[`RunReads.lean`](../Trjitt/RunReads.lean). `run_reads` is about `Sbpf.runFuel`, the reference semantics. If two states are alike but for bytes in memory, and have the same byte at every place that the first run loads from, the runs end alike: the same registers, compute units and exit, the same bytes where the first run stored, and every other byte as it was. Any larger set of places will do, so a host may mark pieces.
+
+System calls stand behind a promise, `SysLike`: given the same bytes at the places that a call reads, it does the same. For the built-in calls it is proved ([`CallReads.lean`](../Trjitt/CallReads.lean), `builtin_like`), with this list of what each reads. It is the list that a host has to mark:
+
+| Call | Reads |
+| :--- | :--- |
+| `sol_memcpy_`, `sol_memmove_` | The source. A copy is a read, also of bytes that nobody looks at later. |
+| `sol_memcmp_` | Both operands, whole |
+| `sol_log_`, `sol_set_return_data` | The text or data |
+| `sol_log_data` | The list of slices |
+| `sol_sha256` | The list of slices and all that they point to |
+| `sol_create_program_address`, `sol_try_find_program_address` | The list of seeds, the seeds, the program's address |
+| `sol_get_sysvar` | The sysvar's address |
+| `sol_memset_`, `sol_get_return_data`, `sol_get_clock_sysvar`, `sol_get_rent_sysvar`, `sol_panic_`, the other logging calls | Nothing |
+
+For a call into another program ([`InnerReads.lean`](../Trjitt/InnerReads.lean), `run_reads_inner`), at any depth: what the runtime reads of the caller to start the program and to finish the call, and every byte that the called program reads, at the place in the caller that it came from. A byte that is only copied for the called program is not read. The accounts of the runtime may be others at the turn than they were early (`RuntimeLike`).
+
+Every handler keeps the promise if its calls count as reading everything (`coarse_like`, `coarse_runtime`).
+
+## What the host owes
+
+[`EarlyHost.lean`](../Trjitt/Decompile/EarlyHost.lean) has it as two structures, one for a host that compares versions of whole accounts (`VersionTurn`) and one for a host that compares marked places (`MarkTurn`). `course_serial`: a host that keeps them gives the block's result. The fields are what no theorem here can show of C code:
+
+- **Names.** The same name of a version means the same account, in all of its bytes. That there is no account is a name as well. A name does not come back while a result has it.
+- **Inputs.** All that a run reads is an account that it names, or fixed for the block. The accounts named are more than those of the message: the program data of every program is one.
+- **The run** ends, and changes only its own memory, on accounts that never were together as well.
+- **Marks.** Every place that is read or stored to is marked, in native code, in the interpreter, in system calls, and in the runtime around the program. What the runtime reads and does not mark counts as the whole account.
+- **The turn.** From the comparison to the commit nobody else changes the accounts. The status cache and the block's limits are asked then, and not when the transaction ran early.
+
+Not stated here: that transactions with a lock in common have their turns in the order of the block, and that a runtime's calls between programs, with marks finer than whole accounts, keep `RuntimeLike`.

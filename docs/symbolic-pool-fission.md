@@ -371,7 +371,7 @@ A trace says exactly what it read. `trjitt_path_run_receipt` runs a kept trace, 
 - **Reads.** Words that the trace loads have to be the same. So have accounts that it reads at computed places, as wholes.
 - **Words that move.** A word that the trace only adds to, takes from, compares and stores may have more or less in it: lamports, a token amount, any counter of a program. `footprint` ([`PathTake.lean`](../Trjitt/Decompile/PathTake.lean)) finds these words. How much more or less is known once the trace has run: every value that depends on the word has to stay in range and on its side of what it is compared with. The receipt has the least and the most for each word. A check that was answered with no gives a most, one that was answered with yes gives a least. Where the trace stores a value that moves, as much more or less is stored.
 
-`take_sound` ([`PathTakeSound.lean`](../Trjitt/Decompile/PathTakeSound.lean)): if the accounts agree in this sense, the trace holds on them as well, takes the same compute units, and leaves just what the receipt stores. `certified_take` says it of the programs.
+`take_sound` ([`PathTakeSound.lean`](../Trjitt/Decompile/PathTakeSound.lean)): if the accounts agree in this sense, the trace holds on them as well, takes the same compute units, and leaves just what the receipt stores. `certified_take` says it of the programs. How such results, and those of runs without a trace, make up a block in order is on a page of its own: [running before the turn](running-before-the-turn.md).
 
 The roles above are said of a trace once and for all, for balances that grow. A receipt is about one run and works in both directions.
 

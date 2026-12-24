@@ -29,12 +29,14 @@ be written out and read back, so what was learned survives a restart (`ffi/block
 
 * The Agave adapters read profiles from `TRJITT_PROFILE_DIR` when they compile, and make them with
   `TRJITT_PROFILE_RUNS=n`: the first `n` runs of each program are interpreted.
-* emberdancer samples one call in 64 until a program has its first layout, compiles it again after 32
-  and after 128 recorded runs, and keeps profiles in the same file as the compiled code.
+* emberdancer records the first 64 calls that are interpreted because a program is not compiled yet, and
+  lays its first native code out by them. A program compiled after fewer than 16 is compiled once more:
+  when it has run 2,000 units per instruction, one call in 16 is interpreted until there are 32. Profiles
+  are kept in the same file as the compiled code.
 
-Calls that are interpreted because a program is not compiled yet are not recorded. To learn from a set
-of blocks before a timed run, replay them once so that everything is compiled, then again with every
-call sampled (`EMBERDANCER_JIT_SAMPLE=1`), then time with sampling off.
+To learn from a set of blocks before a timed run, replay them with a file for the compiled code. Programs
+that got too few calls while they waited are laid out in that replay or a later one, when they have run
+enough (`EMBERDANCER_JIT_SAMPLE=1` interprets every call from then on until there are 32).
 
 ## What it is worth
 

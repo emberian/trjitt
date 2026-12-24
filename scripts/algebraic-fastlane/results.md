@@ -58,8 +58,24 @@ one (speed-ups 1.8 to 3.2× and 3.3 to 3.5×); under that load they show a direc
 Raw logs: [logs/a-isolated-zen5-before-after](logs/a-isolated-zen5-before-after). The library was `libleansvm_jit.so`
 sha256 `e971a41512f1…`: the Lean objects of `668d812` with the C files of `4f90c48`.
 
-**Everything below was measured with the first version**, with an older library. The stock JIT and the
-1,024-transaction batch have not been timed with this one; the negative controls were repeated on 1,024 transactions, with the same counts.
+### Both backends, both batch sizes
+
+A later series with `run.sh` on the same three cores (1-minute load 62 to 68, medians of 5):
+
+| Batch | Backend | Serial ms | 1 worker | 2 workers | 3 workers | Speedup at 3 |
+|---|---|---:|---:|---:|---:|---:|
+| 4,096 | trjitt | 365.7 (346.0 to 437.5) | 363.7 | 196.0 | 140.7 | 2.60× |
+| 4,096 | stock Agave JIT | 859.9 | 873.0 | 470.7 | 338.1 | 2.54× |
+| 1,024 | trjitt | 86.4 | 87.7 | 47.3 | 34.3 | 2.52× |
+| 1,024 | stock Agave JIT | 219.7 | 217.2 | 117.0 | 85.3 | 2.58× |
+
+The trjitt serial runs of the first row scatter, so its ratio is good to about 0.15. Against independent processes, which
+reached 2.77× (32,141 TPS) in this series, three workers are again at 91%. The stock JIT does not report what a program
+wrote, so the host patch changes nothing for it and Agave clears everything: part of the distance between the two backends is
+that, not the code they generate. All four negative controls passed with the counts given below. Raw logs:
+[logs/a-isolated-zen5-matrix](logs/a-isolated-zen5-matrix).
+
+**Everything below was measured with the first version** and an older library.
 
 ## What was measured
 

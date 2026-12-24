@@ -118,7 +118,9 @@ private def discover : IO (Array Name) := do
   for file in ← (root / "Trjitt").walkDir do
     if file.extension == some "olean" then
       let parts := (file.withExtension "").components.drop root.components.length
-      modules := modules.push (parts.foldl Name.str .anonymous)
+      -- A tree that was built before keeps the compiled form of a module whose source is gone.
+      if ← ((System.mkFilePath parts).withExtension "lean").pathExists then
+        modules := modules.push (parts.foldl Name.str .anonymous)
   if modules.all (· == `Trjitt.EnvAudit) then
     throw <| IO.userError "No compiled project modules found. Build Trjitt first."
   return modules.qsort Name.lt

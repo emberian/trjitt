@@ -172,12 +172,22 @@ def patch_elf64_runpath(elf_path: Path, new_runpath: str) -> None:
 
 
 def require_declared_symbols(exported: set[str]) -> None:
-    """Every function a shipped header declares must be exported by the shipped library."""
+    """Every function a shipped header declares to a host must be exported by the shipped library."""
     missing = set()
     for header in sorted((out_dir / "include").glob("*.h")):
-        text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", header.read_text(), flags=re.S)
-        text = re.sub(r"^\s*#.*(?:\\\n.*)*$", " ", text, flags=re.M)
-        text = re.sub(r"static inline[^{;]*\{.*?\n\}", " ", text, flags=re.S)
+        # What the host's compiler sees, with the bodies of inline functions emptied.
+        seen = subprocess.check_output(
+            [os.environ.get("CC", "cc"), "-E", "-P", "-I", str(out_dir / "include"), "-x", "c", str(header)], text=True
+        )
+        kept, depth = [], 0
+        for c in seen:
+            if c == "}":
+                depth -= 1
+            if depth == 0:
+                kept.append(c)
+            if c == "{":
+                depth += 1
+        text = "".join(kept)
         for m in re.finditer(r"\b((?:lean_svm_jit|litesvm|trjitt)_\w+)\s*\([^;{}]*\)\s*;", text):
             if m.group(1) not in exported:
                 missing.add(f"{header.name}: {m.group(1)}")

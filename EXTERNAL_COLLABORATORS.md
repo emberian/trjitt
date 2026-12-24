@@ -172,7 +172,7 @@ The Vulkan runners pick a device by capability, not by name: `shaderInt64`, the 
 
 ## 3. Map of the proofs
 
-The last complete audit, at `a1babea` (23 December 2026), covered `829` modules, `133,329` declarations and `90,431` theorems. It found no axiom beyond Lean's three standard ones. What the audit checks is in the [README](README.md#the-audit).
+The last complete audit, at `c9ab7f2` (24 December 2026), covered `890` modules, `144,297` declarations and `96,494` theorems. It found no axiom beyond Lean's three standard ones. What the audit checks is in the [README](README.md#the-audit).
 
 | Part | State | Where, and what it says |
 | :--- | :--- | :--- |

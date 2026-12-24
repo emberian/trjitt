@@ -1,5 +1,7 @@
 import Trjitt.Backend.Arm64Cover
 import Trjitt.Backend.FastFinalize
+import Trjitt.Backend.Arm64FastFinalize
+import Trjitt.Backend.Arm64FastFinalize
 
 /-!
 # The ARM64 checks, as the compiler runs them

@@ -1,3 +1,4 @@
+import Trjitt.Backend.GuestStep
 import Trjitt.Backend.Arm64MemCallProofs
 
 /-!
@@ -25,36 +26,6 @@ open Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.Arm64ProofBase
 open Trjitt.Backend.Arm64MemCallProofs
 open Trjitt.Backend.TargetCfgSim
-
-/-- The state after a fast-path slot that charges one CU, writes `dst` and falls through. -/
-def afterWrite (st : PackedIrState) (dst : Reg) (v : UInt64) : PackedIrState :=
-  PackedIrState.setReg
-    { st with vm := { st.vm with cu := st.vm.cu - 1 }, coldMidBlock := false } dst v (st.vm.pc + 1)
-
-/-- A register-register 64-bit ALU slot that does not trap continues with the result in `dst`. -/
-theorem stepPackedIr_alu64Reg {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
-    {aop : AluOp} {dst src : Reg} {v : UInt64}
-    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
-    (hop : ir.getSlot st.vm.pc = .alu64Reg aop dst src)
-    (hv : evalAlu64 ir.version aop false (st.vm.getReg dst) (st.vm.getReg src) = some v) :
-    stepPackedIr ir sys st = .cont (afterWrite st dst v) := by
-  have hv' : evalAlu64 ir.version aop false
-      (VmState.getReg { st.vm with cu := st.vm.cu - 1 } dst)
-      (VmState.getReg { st.vm with cu := st.vm.cu - 1 } src) = some v := hv
-  unfold stepPackedIr
-  rw [ite_eq_right hcu, ite_eq_right (Nat.not_le.mpr hpc), hcold, Bool.false_and,
-    ite_eq_right (by decide), hop]
-  simp only [stepOpView, hv', IrOpView.slotSpan, Bool.false_and]
-  rfl
-
-/-- One CU of the pre-deducted block debit has been consumed. -/
-theorem cu_refund_step (cu : Int64) (n : Nat) :
-    cu.toBitVec - BitVec.ofNat 64 (n + 1) = (cu - 1).toBitVec - BitVec.ofNat 64 n := by
-  have h1 : (cu - 1).toBitVec = cu.toBitVec - 1#64 := rfl
-  rw [h1]
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.toNat_sub, BitVec.toNat_ofNat]
-  omega
 
 /-- A word without a relocation is fetched from the final image wherever it was emitted. -/
 theorem fetch_emitted_word {b cb : CodeBuf} {offs : Array UInt32} {base : BitVec 64} {i : Nat}

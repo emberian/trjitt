@@ -1,7 +1,7 @@
 import Trjitt.Backend.X64VerifiedTarget
 import Trjitt.Backend.X64MemCallProofs
 import Trjitt.Backend.X64Adequacy
-import Trjitt.Backend.Arm64SliceSim
+import Trjitt.Backend.GuestStep
 
 /-!
 # The x86-64 block-boundary relation

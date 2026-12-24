@@ -13,6 +13,8 @@ import Trjitt.Backend.X64Emit
 import Trjitt.NativeExec
 import Trjitt.Ir.FusedPipeline
 import Trjitt.Backend.FastFinalize
+import Trjitt.Backend.Arm64FastFinalize
+import Trjitt.Backend.Arm64FastFinalize
 import Trjitt.CAbiExports
 
 /-!

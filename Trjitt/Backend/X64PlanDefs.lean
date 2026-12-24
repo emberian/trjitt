@@ -1,7 +1,4 @@
-import Trjitt.Ir.LowerMem
-import Trjitt.Ir.TargetIrWf
-import Trjitt.Ir.FastFrontend
-import Trjitt.Backend.ColdStepperProofs
+import Trjitt.Backend.PlanDefs
 import Trjitt.Backend.X64Emit
 import Trjitt.Backend.X64XmmCerts
 
@@ -16,12 +13,6 @@ set_option autoImplicit false
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.X64EmitOps Trjitt.Backend.ColdOp
 
-namespace Trjitt.Backend.TargetCfgSim
-
-/-- Canonical 4-byte fixup record stored in `CodeBuf.fixups`: `(patchByteOff, targetId, kind)`. -/
-abbrev Fixup := UInt32 × UInt32 × UInt8
-
-end Trjitt.Backend.TargetCfgSim
 
 namespace Trjitt.Backend.X64XmmProofs
 
@@ -86,80 +77,8 @@ abbrev drvInp : X64Stream.Input := X64Stream.ofPlan plan
 
 end Trjitt.Backend.X64DriverTotal
 
-namespace Trjitt.Backend
-
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal
-
-/-- **An indirect call can run**: the program has one, and the planner's walk from the entry met it. When all are dead code the planner
-    prunes, and the call table has no entry for the blocks it drops. -/
-def CallxLive (ir : PackedIrProg) (plan : MachPlan) : Prop :=
-  plan.hasCallReg = true ∧ Reach.mask ir (FastFrontend.buildBlockBoundsCfg ir) = none
-
-instance (ir : PackedIrProg) (plan : MachPlan) : Decidable (CallxLive ir plan) := inferInstanceAs (Decidable (_ ∧ _))
-
-end Trjitt.Backend
-
-namespace Trjitt.Backend.FrameGuest
-
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal
-
-/-- The access at displacement `off` of width `mw` lies in the frame below `r10`. This is the
-    condition under which the optimizer selects a fast-frame op on versions with fixed frames. -/
-def frameFits (F : Nat) (mw : MemWidth) (off : Int16) : Bool :=
-  decide (-(F : Int) ≤ off.toInt) && decide (off.toInt + mw.bytes.toNat ≤ 0)
-
-end Trjitt.Backend.FrameGuest
-
-namespace Trjitt.Backend.X64ColdMacro
-
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest
-
-/-- `Windowless`. -/
-def windowlessB (p : PackedIrProg) : Bool :=
-  (List.range p.numSlots).all fun q => match p.getSlot q with
-    | .checkedWindow .. => false
-    | _ => true
 
 
-/-- The two loads of a `winLoadPair64` in a program that caches no window. The first must not write the base of the second. -/
-def pairInsns (p : PackedIrProg) (pc : Nat) : Option (Insn × Insn) :=
-  match p.getSlot pc with
-  | .macroOp .winLoadPair64 2 2 2 _ r1 r2 _ _ _ => match p.getSlot (pc + 1) with
-    | .fastWinLoad _ .b8 t base off _ =>
-      if t == r2 && (r1 != base && (decide ((Int16.ofInt (off.toInt - 8)).toInt = off.toInt - 8) && windowlessB p)) then
-        some (.ldx .b8 r1 base (Int16.ofInt (off.toInt - 8)), .ldx .b8 r2 base off) else none
-    | _ => none
-  | _ => none
-
-/-- Their words. -/
-def pairToks (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
-  match pairInsns p pc with
-  | some (i, j) => [i, j].mapM (encodeColdInsn p.version)
-  | none => none
-
-/-- The two stores of a `winStorePair64` in a program that caches no window. -/
-def storePairInsns (p : PackedIrProg) (pc : Nat) : Option (Insn × Insn) :=
-  match p.getSlot pc with
-  | .macroOp .winStorePair64 2 2 2 _ r1 r2 _ _ _ => match p.getSlot (pc + 1) with
-    | .fastWinStoreReg _ .b8 base t off _ =>
-      if t == r2 && (decide ((Int16.ofInt (off.toInt - 8)).toInt = off.toInt - 8) && windowlessB p) then
-        some (.stx .b8 base r1 (Int16.ofInt (off.toInt - 8)), .stx .b8 base r2 off) else none
-    | _ => none
-  | _ => none
-
-/-- Their words. -/
-def storePairToks (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
-  match storePairInsns p pc with
-  | some (i, j) => [i, j].mapM (encodeColdInsn p.version)
-  | none => none
-
-/-- Whether slot `pc` is such a pair. -/
-def pairAtB (p : PackedIrProg) (pc : Nat) : Bool := (pairInsns p pc).isSome || (storePairInsns p pc).isSome
-
-/-- The words of a macro. -/
-def macroToks (p : PackedIrProg) (pc : Nat) : Option (List Token) := (fixedToks p pc).or ((pairToks p pc).or (storePairToks p pc))
-
-end Trjitt.Backend.X64ColdMacro
 
 namespace Trjitt.Backend.X64ColdRepair
 
@@ -199,9 +118,6 @@ def mended (h : X64Xmm.Hint) : Cert → Bool
   | .win x .. => cleared h.invalidate [7, 8, 9, 10, 11, 12] (xreg x) && h.repair.all fun f => xreg f.xmm != xreg x
   | .slot x off => h.repair.foldl (fun v f => if xreg x = xreg f.xmm then some f.off else v) none == some off
 
-/-- An unsigned division by a constant other than zero, which cannot trap. -/
-def udivOk (a : AluOp) (imm : Int32) : Bool := (a == .div || a == .mod) && imm != 0
-
 /-- The certificates in front of slot `pc`: what of the vector registers is read further on. -/
 def certsAt (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : List Cert :=
   X64Xmm.certs ir (drvInp plan).headers.size (drvInp plan).block (drvEdges ir (drvInp plan)) pc
@@ -232,9 +148,6 @@ namespace Trjitt.Backend.X64ColdBroke
 
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites
 
-/-- The pool takes the instructions of `[s, e)` as the run of a block that charges `cost`. -/
-def coldTakes (ir : PackedIrProg) (s e cost : Nat) : Bool := ((ColdPool.init 0).appendRun ir s e cost).2
-
 /-- The emitter's test. -/
 def runTakes (ir : PackedIrProg) (s e cost : Nat) : Bool := X64ColdMacro.replays ir s e && coldTakes ir s e cost
 
@@ -250,38 +163,13 @@ variable (ir : PackedIrProg) (plan : MachPlan) (i : Nat)
 def slKind (sl : MachSlice) : SliceKind :=
   if sl.startPc == ((drvInp plan).block i).startPc then kindAt ir (drvInp plan) i else sl.kind
 
-/-- The guards of a slice kind. -/
-def guardsOf : SliceKind → List WindowGuardPlan
-  | .plain => []
-  | .guarded1 g => [g]
-  | .guarded2 g h => [g, h]
-
 /-- Whether the emitter keeps the window of guard `g` in a vector register over the slice `sl`. -/
 def spills (sl : MachSlice) (g : WindowGuardPlan) : Bool :=
   g.clobbersHostReg || (if g.winSlot == 0 then (sliceClobbersWinRegs ir sl.startPc.toNat sl.endPc.toNat).1
     else (sliceClobbersWinRegs ir sl.startPc.toNat sl.endPc.toNat).2)
 
-/-- The guards of a slice. -/
-abbrev guardPair (g0 : WindowGuardPlan) (g1 : Option WindowGuardPlan) : List WindowGuardPlan := g0 :: g1.toList
-
 end Trjitt.Backend.X64BlockRun
 
-namespace Trjitt.Backend.RegMacro
-
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdMacro Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke
-
-/-- What the code of a macro asks of its constants. -/
-def constOk (k : MacroKind) (a0 a1 : UInt32) : Bool := match k with
-  | .rot64Imm => decide (1 ≤ a0.toNat) && decide (a0.toNat < 64)
-  | .rot32Imm => decide (1 ≤ a0.toNat) && decide (a0.toNat < 32)
-  | .sextShift64 => a0 == 8 || a0 == 16 || a0 == 32
-  | .ubfx64 => decide (a0.toNat < 64) && (decide (0 < a1.toNat) && decide (a1.toNat < 64))
-  | .shiftAdd64 => decide (a0.toNat < 64)
-  | .constUdiv64 | .constUdiv32 => a1 != 0
-  | .pubkeyEqBranch | .winLoadPair64 | .winStorePair64 => false
-  | _ => true
-
-end Trjitt.Backend.RegMacro
 
 namespace Trjitt.Backend.X64ProgramSim
 
@@ -294,45 +182,4 @@ abbrev loopOf (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Option LoopSuper
 
 end Trjitt.Backend.X64ProgramSim
 
-namespace Trjitt.Backend.X64ColdMacro
 
-open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64DriverTotal Trjitt.Backend.FrameGuest Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64BlockRun Trjitt.Backend.X64BlockRun.Cert Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64ColdBroke Trjitt.Backend.RegMacro Trjitt.Backend.X64ProgramSim
-
-/-- The register slot 0 of a comparison loads: of the two that slot 2 names, the one slot 1 does not load. -/
-abbrev firstTemp (x y tB : Reg) : Reg := if x == tB then y else x
-
-/-- `TailOk` of a pubkey comparison at `pc`. -/
-def pkTailB (p : PackedIrProg) (pc : Nat) : Bool :=
-  match p.getSlot (pc + 1), p.getSlot (pc + 2), p.getSlot (pc + 3) with
-  | .fastWinLoad _ .b8 tB b ob _, .alu64Reg .xor x y, .fastWinLoad _ .b8 _ a oa _ =>
-    firstTemp x y tB != a && (firstTemp x y tB != b && (decide (-32760 ≤ oa.toInt) &&
-      (List.range 15).all fun k => pkSlotOk a b (oa.toInt - 8) ob.toInt (k + 1) (p.getSlot (pc + (k + 1)))))
-  | _, _, _ => false
-
-/-- The words of the `n` slots from `pc` on, if each has one. -/
-def wordsFrom (p : PackedIrProg) : Nat → Nat → Option (List Token)
-  | _, 0 => some []
-  | pc, n + 1 => match decodeColdIrSlot p pc false with
-    | .ok (1, some t) => (wordsFrom p (pc + 1) n).map (t :: ·)
-    | _ => none
-
-/-- The words of a pubkey comparison in a program that caches no window. -/
-def pubkeyToks (p : PackedIrProg) (pc : Nat) : Option (List Token) :=
-  match p.getSlot pc with
-  | .macroOp .pubkeyEqBranch 16 0 0 _ _ _ _ _ _ => if pkTailB p pc && windowlessB p then wordsFrom p pc 15 else none
-  | _ => none
-
-end Trjitt.Backend.X64ColdMacro
-
-namespace Trjitt.Backend.X64PlannerCover
-
-/-- The plan of the production compiler. -/
-abbrev planOf (ir : PackedIrProg) : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
-
-/-- The same plan with the blocks that start at the slots `order` first. `order` is a hint from a profile of what ran, or empty. -/
-abbrev planIn (order : Array UInt32) (ir : PackedIrProg) : MachPlan :=
-  buildMachPlan ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order }
-
-theorem planIn_empty (ir : PackedIrProg) : planIn #[] ir = planOf ir := rfl
-
-end Trjitt.Backend.X64PlannerCover

@@ -1,5 +1,6 @@
 import Trjitt.Backend.X64Machine
-import Trjitt.Backend.Arm64MemCallProofs
+import Trjitt.Backend.WitnessProgram
+import Trjitt.Backend.X64CodeSep
 import Trjitt.Backend.TargetCfgSim
 
 /-! # Execution of the finalized x64 image in ZellicX86 -/

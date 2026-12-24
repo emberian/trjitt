@@ -1,3 +1,5 @@
+import Trjitt.Backend.X64CodeSep
+import Trjitt.Backend.X64Fixups
 import Trjitt.Backend.TargetCfgSim
 import Trjitt.Backend.CodeSep
 import Trjitt.Emit.X64Stepper

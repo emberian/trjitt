@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64Fixups
 import Trjitt.Backend.X64LazyAppends
 
 /-!

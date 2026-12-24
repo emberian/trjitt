@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64ColdProg
-import Trjitt.Backend.IndexedWinGuard
+import Trjitt.Backend.X64IndexedWinGuard
 import Trjitt.Backend.X64OpSimDivMacro
 import Trjitt.Backend.X64LazyResolverProofs
 

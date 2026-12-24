@@ -1,5 +1,5 @@
 import Trjitt.AxiomGate
-import Trjitt.Backend.IndexedWinGuard
+import Trjitt.Backend.X64IndexedWinGuard
 import Trjitt.Backend.TargetCfgSim
 import Trjitt.Backend.X64Lazy
 

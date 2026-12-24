@@ -1,3 +1,4 @@
+import Trjitt.Backend.JumpPc
 import Trjitt.Backend.ParallelEmit
 import Trjitt.Backend.WindowEdges
 import Trjitt.AxiomGate
@@ -94,10 +95,6 @@ structure EmitEnv where
   useWinExt         : Bool := false
   useIndexedWin     : Bool := false
   isInvalidCallImm  : UInt32 → Bool := fun _ => false
-
-/-- Compute guest jump target PC `((pc : Int) + 1 + off.toInt).toNat`. -/
-@[inline] def jumpPcOf (pc : Nat) (off : Int16) : Nat :=
-  ((pc : Int) + 1 + off.toInt).toNat
 
 /-- Compute `pubkeyEqBranch` target PC `((pc : Int) + spanSlots + branchOff.toInt).toNat`
     (pinned ABI: `= pc_last + 1 + branchOff`). -/

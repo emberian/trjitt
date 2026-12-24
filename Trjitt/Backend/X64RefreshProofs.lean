@@ -1,7 +1,8 @@
+import Trjitt.Backend.X64CodeSep
 import Trjitt.Backend.X64RoundTrip
 import Trjitt.Backend.X64StoreFaultKit
 import Trjitt.Backend.X64Rel
-import Trjitt.Backend.IndexedWinGuard
+import Trjitt.Backend.X64IndexedWinGuard
 import Trjitt.Backend.CodeSep
 
 /-!

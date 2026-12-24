@@ -13,7 +13,6 @@ namespace Trjitt.Backend.ColdOp
 
 open BitVec ZellicX86 Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.X64IsaLemmas
-open Trjitt.Backend.X64CodeBuf
 open Trjitt.Tactics.FrameSpec Trjitt.Emit.X64Encoder Trjitt.Backend.CodeSep Trjitt.Backend.TargetCfgSim
 
 set_option maxHeartbeats 1000000

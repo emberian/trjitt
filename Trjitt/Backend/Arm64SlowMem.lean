@@ -1,5 +1,5 @@
 import Trjitt.Backend.Arm64HostOracle
-import Trjitt.Backend.IndexedWinGuard
+import Trjitt.Backend.Arm64IndexedWinGuard
 import Trjitt.Backend.Arm64CoreSpecs
 
 /-!

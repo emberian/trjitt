@@ -1,3 +1,4 @@
+import Trjitt.Backend.EmittedAt
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
@@ -49,16 +50,6 @@ open Trjitt.Backend.X64Emit
 /-! ## Section 1: Single-Source `EmittedAt`, Fixup Resolution, & Atomic `X64StepSpec` Builders -/
 
 section CodeBufAndFixups
-
-/-- Single-source code placement predicate: the exact bytes appended by transforming `b` into `b'`
-    reside verbatim at byte offset `off` inside the host image `buf`. Works identically before
-    fixup resolution (`IsPrefix`), after `applyX64Rel32Fixups`, and at remapped offsets after
-    `finalizeX64CodeBuf` `rel8` branch relaxation. -/
-def EmittedAt (b b' : CodeBuf) (buf : ByteArray) (off : Nat) : Prop :=
-  b.bytes.size ≤ b'.bytes.size ∧
-  off + (b'.bytes.size - b.bytes.size) ≤ buf.size ∧
-  ∀ i, i < b'.bytes.size - b.bytes.size →
-    buf.get! (off + i) = b'.bytes.get! (b.bytes.size + i)
 
 theorem EmittedAt.of_isPrefix {b b' : CodeBuf} {buf : ByteArray}
     (hle : b.bytes.size ≤ b'.bytes.size)
@@ -1256,19 +1247,6 @@ theorem bv_mul64_hi_toNat (a b : BitVec 64) :
   have hq : a.toNat * b.toNat / 2 ^ 64 < 2 ^ 64 :=
     Nat.div_lt_of_lt_mul (by simpa [show (2 ^ 64 : Nat) * 2 ^ 64 = 2 ^ 128 by decide] using hprod)
   rw [Nat.mod_eq_of_lt hprod, Nat.mod_eq_of_lt hq]
-
-theorem emittedAt_split {b b1 b2 : CodeBuf} {buf : ByteArray} {off : Nat}
-    (hle1 : b.bytes.size ≤ b1.bytes.size)
-    (hpre12 : CodeBuf.IsPrefix b1.bytes b2.bytes)
-    (hem : EmittedAt b b2 buf off) :
-    EmittedAt b b1 buf off ∧ EmittedAt b1 b2 buf (off + (b1.bytes.size - b.bytes.size)) := by
-  have hle2 : b1.bytes.size ≤ b2.bytes.size := hpre12.1
-  refine ⟨⟨hle1, by have := hem.2.1; omega, fun i hi => ?_⟩,
-          ⟨hle2, by have := hem.2.1; omega, fun i hi => ?_⟩⟩
-  · rw [hem.2.2 i (by omega), hpre12.2 (b.bytes.size + i) (by omega)]
-  · have hidx : off + (b1.bytes.size - b.bytes.size) + i = off + ((b1.bytes.size - b.bytes.size) + i) := by omega
-    have hidx2 : b.bytes.size + ((b1.bytes.size - b.bytes.size) + i) = b1.bytes.size + i := by omega
-    rw [hidx, hem.2.2 _ (by omega), hidx2]
 
 theorem isPrefix_emitImm64Compact (b : CodeBuf) (dst : X64Reg) (v : UInt64) :
     CodeBuf.IsPrefix b.bytes (emitImm64Compact b dst v).bytes := by

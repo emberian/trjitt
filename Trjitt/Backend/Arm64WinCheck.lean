@@ -1,6 +1,6 @@
 import Trjitt.Backend.Arm64WinResolver
 import Trjitt.Backend.Arm64StoreHelper
-import Trjitt.Backend.IndexedWinGuard
+import Trjitt.Backend.Arm64IndexedWinGuard
 
 /-!
 # The tables the inline window check reads, on ARM64

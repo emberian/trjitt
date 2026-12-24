@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64TranslateSpec
-import Trjitt.Backend.IndexedWinGuard
+import Trjitt.Backend.X64IndexedWinGuard
 
 /-!
 # The ext-region fast path in front of the translation helpers

@@ -1,7 +1,7 @@
 import Trjitt.Backend.SlotSimSpec
 import Trjitt.Backend.CfgTraceSim
 import Trjitt.Backend.X64Emit
-import Trjitt.Backend.Arm64SliceSim
+import Trjitt.Backend.GuestStep
 
 /-!
 # Underfunded blocks on the guest side

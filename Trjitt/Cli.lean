@@ -3,6 +3,8 @@ import Trjitt.MainnetBench
 import Trjitt.SlotSpecBench
 import Trjitt.TestIsaSemantics
 import Trjitt.Backend.FastFinalize
+import Trjitt.Backend.Arm64FastFinalize
+import Trjitt.Backend.Arm64FastFinalize
 
 open Trjitt.Sbpf
 open Trjitt.SvmSyscalls

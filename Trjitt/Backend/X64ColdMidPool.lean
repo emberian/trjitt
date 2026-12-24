@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64CodeBuf
 import Trjitt.Backend.X64ColdDecodeLocal
 import Trjitt.ArenaSlabs
 

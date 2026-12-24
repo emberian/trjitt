@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64PlanDefs
+import Trjitt.Backend.PlanDefs
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.ReachProofs
 

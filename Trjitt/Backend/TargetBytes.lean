@@ -1,6 +1,8 @@
 import Trjitt.Backend.X64Cover
 import Trjitt.Backend.Arm64CoverFast
 import Trjitt.Backend.FastFinalize
+import Trjitt.Backend.Arm64FastFinalize
+import Trjitt.Backend.Arm64FastFinalize
 
 /-!
 # The bytes of the proved compilers

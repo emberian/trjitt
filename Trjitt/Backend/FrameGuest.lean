@@ -1,5 +1,5 @@
-import Trjitt.Backend.X64PlanDefs
-import Trjitt.Backend.Arm64SliceSim
+import Trjitt.Backend.PlanDefs
+import Trjitt.Backend.GuestStep
 
 /-!
 # Guest semantics of the frame family

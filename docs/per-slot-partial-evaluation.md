@@ -137,7 +137,8 @@ to do.
 - **Phases.** Where a stretch begins that goes the same way for every call, the residual jumps to a stub: it writes the memory and registers the stretch leaves behind, copies the per-call bytes, and
   charges the units of the stretch with no-ops of one unit, which compile to nothing (the backends are not right for one of several units in a block that cannot be paid for). No phase leaves out a
   message of the program. The check runs both from the same abstract state and compares (`glue_sound`).
-- **Copies.** What is known differs from one call of a function to the next. The residual is the original program, unchanged, with copies of functions behind it, one for each call on the way of the template.
+- **Copies.** What is known differs from one call of a function to the next. The residual is the original program with copies of functions behind it, one for each call on the way of the template; what no
+  call reaches is blank.
   A map `φ` takes each slot of a copy to where it came from.
 - **Bail-outs.** Before the program has invoked another one, a path that leads nowhere may end in the system call `SYS_BAIL`. The host then undoes the writes of the call and runs the original program. So a
   single path that cannot be followed no longer keeps the whole program, which is why Raydium CLMM and Meteora DAMM v2 gain here and gained nothing before.
@@ -147,20 +148,41 @@ the other (or the residual gives up), but not at the same instruction and not wi
 only: it has made none. `slotHandler_phaseHost` shows that the reference handler meets what the theorems ask of a host. The same as before is not proved: that a host's context matches the environment, and where
 kept indirect calls land.
 
-For one wallet each, as elsewhere on this page. Instructions the `PackedIr` semantics execute on the first recorded call of each envelope (system calls answered from the recording; every recorded call ends as in the original program):
+Instructions the `PackedIr` semantics execute on the first recorded call, no-ops not counted, for one wallet, and in the last columns for any trader (`mkenv.py --any-user`): the same call, with the bytes that
+belong to the signers unknown. System calls are answered from the recording, and every recorded call ends as in the original program.
 
-| Call | Original | `specializeBehind` | With phases | System calls | Address derivations |
-|---|---:|---:|---:|---:|---:|
-| Pump `buy_exact_quote_in_v3` | 29,402 | 16,824 | 14,700 | 200 → 92 | 13 → 1 |
-| Pump AMM, 92,992 units | 40,633 | 33,942 | 22,399 | 319 → 178 | 10 → 2 |
-| Raydium CPMM `swap_base_input` | 17,030 | 6,598 | 4,910 | 80 → 23 | 1 → 0 |
-| Raydium CLMM | 37,713 | 37,713 | 28,655 | 108 → 65 | 3 → 1 |
-| Meteora DAMM v2 | 10,891 | 10,891 | 8,265 | 25 → 16 | 0 |
-| Whirlpool `swap_v2` | 21,455 | 19,753 | 17,179 | 161 → 96 | 2 → 1 |
-| Meteora DLMM `swap2` | 35,246 | 29,817 | 29,396 | 88 → 66 | 0 |
+| Call | Original | `specializeBehind` | Phases | System calls | Address derivations | Any trader | Derivations |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Pump `buy_exact_quote_in_v3` | 29,403 | 16,824 | 14,683 | 200 → 92 | 13 → 1 | 15,463 | 13 → 3 |
+| Pump AMM, 92,992 units | 40,634 | 33,942 | 22,281 | 319 → 178 | 10 → 2 | 22,601 | 10 → 3 |
+| Raydium CPMM `swap_base_input` | 17,031 | 6,598 | 4,895 | 80 → 23 | 1 → 0 | 10,573 | 1 → 1 |
+| Raydium CLMM | 37,714 | 37,714 | 28,640 | 108 → 66 | 3 → 2 | 32,652 | 3 → 3 |
+| Meteora DAMM v2 | 10,892 | 10,892 | 8,272 | 25 → 16 | 0 | 8,293 | 0 |
+| Whirlpool `swap_v2` | 21,456 | 19,754 | 17,169 | 161 → 96 | 2 → 1 | 17,201 | 2 → 1 |
+| Meteora DLMM `swap2` | 35,247 | 29,818 | 29,391 | 88 → 66 | 0 | 26,750 | 0 |
+| Associated token account, creation | 7,100 | 5,592 | 4,836 | 10 → 8 | 1 → 0 | 4,985 | 1 → 1 |
 
-The `specializeBehind` column is the original less the skipped steps plus the entry code; CLMM and DAMM v2 find no room for entry code there. DLMM hardly gains: a store through an unknown index ends the
-analysis at step 13,237. Planning takes 4 to 150 s an envelope on a loaded laptop, one Pump AMM envelope more than 400 s: far too long for one slot.
+The `specializeBehind` column is the original less the skipped steps plus the entry code, for one wallet; CLMM and DAMM v2 find no room for entry code there. Derivations that are no longer made are not in the
+timings below, where the recording answers them for nothing.
+
+ARM64 machine code, `tests/slot_spec_conformance.c --recorded` on a busy M-series Mac, µs inside the program, best of 400 in turn with the unspecialized program; read each pair as a ratio. Every call and every
+budget tried from `min_units` on agrees with the unspecialized program, and no recorded call was given up.
+
+| Call | One wallet, original → `SKIP_SYSCALLS` | original → phases | Any trader, original → phases |
+|---|---:|---:|---:|
+| Pump `buy_exact_quote_in_v3` | 9.38 → 5.96 | 8.92 → 5.46 | 8.46 → 5.50 |
+| Pump AMM | 12.38 → 11.54 | 12.67 → 10.38 | 12.79 → 10.38 |
+| Raydium CPMM | 9.42 → 4.04 | 9.71 → 4.13 | 9.83 → 5.17 |
+| Raydium CLMM | no gain | 9.75 → 8.33 | 9.75 → 9.21 |
+| Meteora DAMM v2 | no gain | 4.17 → 2.21 | 3.92 → 2.08 |
+| Meteora DLMM | 10.67 → 9.63 (any trader) | 11.17 → 10.04 | 10.50 → 7.92 |
+| Whirlpool | 6.88 → 6.54 (any trader) | 6.92 → 6.63 | 6.79 → 7.33 |
+| Associated token account, creation | 1.83 → 1.50 | 1.96 → 1.29 | 1.92 → 1.33 |
+
+What holds it back. Memory has to end up exactly as the original leaves it, dead stack included, so a stub writes about a fifth as many instructions as its stretch had. Stretches between two branches on per-call
+data are often shorter than 32 steps, and those are left alone. DLMM ends at step 13,237, at a store through an unknown index: if every such store could be followed, DLMM would come to about 19,900
+instructions and DAMM v2 to 5,900, and Pump, Whirlpool and CLMM would hardly change (tried without proof). Images grow by the copies. Planning takes 1 to 60 s an envelope on a loaded laptop, far too long for one
+slot, so a residual has to serve a pool for longer.
 
 ### Indirect calls
 

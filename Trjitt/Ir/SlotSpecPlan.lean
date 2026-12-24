@@ -272,8 +272,8 @@ def hops : Nat → Pen → Nat → Option Pen
     match p.jump to with
     | some q => some q
     | none =>
-      let mid := if to > p.pos then p.pos + 31000 else p.pos - 31000
-      (p.seek 1700 mid).bind fun q => (p.jump q).bind fun p => hops n { p with pos := q } to
+      let mid := if to > p.pos then p.pos + 16000 else p.pos - 31000
+      (p.seek 16000 mid).bind fun q => (p.jump q).bind fun p => hops n { p with pos := q } to
 
 /-- How many jumps `hops` takes from `pos`. -/
 def hopLen (p : Pen) (to : Nat) : Nat → Nat → Option Nat
@@ -281,7 +281,7 @@ def hopLen (p : Pen) (to : Nat) : Nat → Nat → Option Nat
   | n + 1, pos =>
     let off : Int := (to : Int) - (pos + 1)
     if -32768 ≤ off && off < 32768 then some 1
-    else (p.seek 1700 (if to > pos then pos + 31000 else pos - 31000)).bind fun q => (hopLen p to n q).map (· + 1)
+    else (p.seek 16000 (if to > pos then pos + 16000 else pos - 31000)).bind fun q => (hopLen p to n q).map (· + 1)
 
 /-- No-ops of one unit until the stub that began at the count `n0` has taken `k` units, the way to `to` included. -/
 def pay (to k n0 : Nat) : Nat → Pen → Option Pen
@@ -291,14 +291,19 @@ def pay (to k n0 : Nat) : Nat → Pen → Option Pen
     | none => none
     | some h =>
       let used := p.n - n0 + 1 + h
-      if used = k then some p else if used > k then none else (p.write (.nop 1)).bind (pay to k n0 n)
+      if used = k then some p else if used > k then none
+      -- a long row leaves two slots free now and then, for the jump back to land on
+      else if used % 12000 == 11999 && p.good (p.pos + 3) then (p.jump (p.pos + 3)).bind fun q => pay to k n0 n { q with pos := p.pos + 3 }
+      else (p.write (.nop 1)).bind (pay to k n0 n)
 
 /-- The stub of a phase from `pc` to `to` that costs `k`: the pen, and the steps the residual takes. Its units are paid with no-ops of one unit each, which compile to nothing.
 The backends are not right for a no-op of several units in a block that cannot be paid for. -/
 def writeStub (p : Pen) (pc to k : Nat) (ops : Array IrOpView) : Option (Pen × Nat × Nat) := do
-  if k > 24000 then none
+  if k > 60000 then none
   let n0 := p.n
-  let q ← p.start (max pc 1001)
+  -- the stubs of a copy lie behind it, as far away as a jump goes
+  let at' ← p.seek 32500 (pc + 1)
+  let q := { p with pos := at' }
   let entry := q.pos
   let q ← q.writes ops
   let q ← pay to k n0 (k + 1) q
@@ -457,7 +462,7 @@ def makeCopies (P : PackedIrProg) (o : Own) (limit : Nat) : Copies := Id.run do
     let x := insts[j]!
     insts := insts.set! j { x with at' := pos }
     for p in [x.lo:x.hi] do tab := tab.push p
-    let room := 3 * x.work + 1000
+    let room := 3 * x.work + (if x.work > 2000 then 12000 else 1000)
     for _ in [0:room] do tab := tab.push n
     pens := pens.push (pos + (x.hi - x.lo), room)
     pos := pos + (x.hi - x.lo) + room

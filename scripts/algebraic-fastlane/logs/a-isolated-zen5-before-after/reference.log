@@ -1,5 +1,5 @@
 # bench.date=2026-12-23T20:02:43-05:00
-# bench.host=persvati kernel=7.0.0-48-generic
+# bench.host=zen5-bench kernel=7.0.0-48-generic
 # bench.cpu=AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M
 # bench.mode=on since=2026-12-23T20:02:40-05:00 freq_pin_mhz=4000 cpus=1-3 partition=member boot_isolated=1-3,13-15 nohz_full=1-3 idle_siblings=13-15 housekeeping=4-11,16-23
 # bench.cpufreq=driver:amd-pstate-epp gov:performance epp:performance min:4000 max:4000 boost:1 ppd:performance platform:performance

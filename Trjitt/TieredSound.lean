@@ -132,14 +132,14 @@ open Trjitt.Backend.X64ProgramWitness in
 def ReturnsTx (T : ExportsProved.Text) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (bytes : ByteArray) (vm : VmState) : Prop :=
   TxStarts (liftVerifiedProgramWithRaw T.prog T.text) vm →
     ∀ (arch : X64Arch) (P : X64EntryLive.TxPlacement) (cow : Nat → Bool) (pos fuel : Nat) (code : ExitCode) (vmF : VmState),
-      P.Wf T.cfg vm.mem cow → bytes.size < P.codeLen → Sbpf.runFuel T.prog sys fuel vm = .halt code vmF →
+      P.Wf T.cfg vm.mem cow → (P.answers = true → X64OpSimCall.AnswersMem sys T.cfg) → bytes.size < P.codeLen → Sbpf.runFuel T.prog sys fuel vm = .halt code vmF →
         TxRunsMemAt arch P T.ver bytes hsys cow vm code vmF pos
 
 theorem Export.returns_tx {I : Source} {bytes : ByteArray} (h : Export I 2 bytes) {T : ExportsProved.Text} (hT : I.Text T)
     (hsize : 3 * bytes.size < 2 ^ 31) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (vm : VmState) :
     ReturnsTx T hsys bytes vm := by
   obtain ⟨o, order, rfl, -⟩ := h.image hT
-  exact fun S arch _ _ pos _ _ _ hP hroom hrun => T.tx_runs o order hsys hwf hsize arch hP hroom S pos hrun
+  exact fun S arch _ _ pos _ _ _ hP hmem hroom hrun => T.tx_runs o order hsys hwf hsize arch hP hmem hroom S pos hrun
 
 /-! ## Every call, whatever the schedule -/
 

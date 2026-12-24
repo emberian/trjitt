@@ -45,12 +45,14 @@ structure TxPlacement where
   frame     : BitVec 64
   tramp     : BitVec 64
   places    : TxPlaces
+  /-- The image may answer memory system calls itself. -/
+  answers   : Bool
 
 /-- The bytes of an image at `base`, and zero elsewhere. -/
 def imageFrom (base : BitVec 64) (img : ByteArray) : Memory := fun x =>
   if base.toNat ≤ x.toNat ∧ x.toNat < base.toNat + img.size then (img.get! (x.toNat - base.toNat)).toBitVec else 0#8
 
-def TxPlacement.env (P : TxPlacement) (img : ByteArray) : HostEnv := ⟨P.ctx, ⟨P.code, img.size⟩, ⟨P.native, P.nativeLen⟩, imageFrom P.code img, false⟩
+def TxPlacement.env (P : TxPlacement) (img : ByteArray) : HostEnv := ⟨P.ctx, ⟨P.code, img.size⟩, ⟨P.native, P.nativeLen⟩, imageFrom P.code img, P.answers⟩
 
 /-- Context, native stack and image. -/
 def TxPlacement.own (P : TxPlacement) (img : ByteArray) : List HostSpan := [⟨P.ctx, 0x918⟩, ⟨P.native, P.nativeLen⟩, ⟨P.code, img.size⟩]
@@ -108,7 +110,7 @@ theorem TxPlacement.contents_spans (P : TxPlacement) (img : ByteArray) (m : Gues
   simp [TxPlacement.contents, TxPlacement.spans, TxPlacement.own, TxPlaces.contents, Function.comp_def]
 
 /-- The 35 words of the context. -/
-def txWord (Q : TxPlaces) (tramp : BitVec 64) (vm : VmState) (k : Nat) : BitVec 64 :=
+def txWord (Q : TxPlaces) (tramp : BitVec 64) (answers : Bool) (vm : VmState) (k : Nat) : BitVec 64 :=
   if k < 12 then contextWord vm k
   else if k = 13 then Q.flat .rodata
   else if k = 14 then BitVec.ofNat 64 vm.mem.rodata.data.size
@@ -120,6 +122,7 @@ def txWord (Q : TxPlaces) (tramp : BitVec 64) (vm : VmState) (k : Nat) : BitVec 
   else if k = 20 then BitVec.ofNat 64 vm.mem.input.data.size
   else if k = 21 then vm.mem.rodata.vaddr.toBitVec
   else if k = 22 then tramp
+  else if k = 24 then (if answers then memLeaveWord else 0#64)
   else if k = 25 then Q.flat .stack
   else if k = 26 then BitVec.ofNat 64 (if vm.mem.stack.writable then vm.mem.stack.data.size else 0)
   else if k = 27 then Q.flat .heap
@@ -130,6 +133,11 @@ def txWord (Q : TxPlaces) (tramp : BitVec 64) (vm : VmState) (k : Nat) : BitVec 
   else if k = 34 then BitVec.ofNat 64 vm.mem.extRegions.size
   else 0#64
 
+theorem leave_word {Q : TxPlaces} {tramp : BitVec 64} {answers : Bool} {vm : VmState} (h : txWord Q tramp answers vm 24 = memLeaveWord) : answers = true := by
+  cases answers with
+  | true => rfl
+  | false => exact absurd (show (0#64 : BitVec 64) = memLeaveWord from h) (by decide)
+
 /-- The registers and memory of the caller, before it fills the context. -/
 def txBase (P : TxPlacement) (img : ByteArray) (ra : BitVec 64) (cow : Nat → Bool) (vm : VmState) : ArmState :=
   w .PC P.code (w (.GPR 31#5) (P.frame + 192#64) (w (.GPR 30#5) ra (w (.GPR xCtx) P.ctx
@@ -137,7 +145,7 @@ def txBase (P : TxPlacement) (img : ByteArray) (ra : BitVec 64) (cow : Nat → B
 
 /-- **The state in which the C caller enters the image.** -/
 def txState (P : TxPlacement) (img : ByteArray) (ra : BitVec 64) (cow : Nat → Bool) (vm : VmState) : ArmState :=
-  writeWords P.ctx (txWord P.places P.tramp vm) 35 (txBase P img ra cow vm)
+  writeWords P.ctx (txWord P.places P.tramp P.answers vm) 35 (txBase P img ra cow vm)
 
 section
 variable {P : TxPlacement} {img : ByteArray} {cfg : AgaveConfig} {ra : BitVec 64} {vm : VmState} {cow : Nat → Bool} {ver : Version}
@@ -151,8 +159,8 @@ theorem tx_mem (hP : P.Wf img cfg vm.mem) {x : BitVec 64} (h : x.toNat < P.ctx.t
   rw [writeWords_other _ _ _ _ (by omega) (by omega)]
   simp only [txBase, ArmState.mem_w_eq_mem, set_program]
 
-theorem tx_field (hP : P.Wf img cfg vm.mem) {k : Nat} (hk : k < 35) : (P.env img).field64 (txState P img ra cow vm) (8 * k) = txWord P.places P.tramp vm k :=
-  read_writeWords P.ctx (txWord P.places P.tramp vm) 35 k _ hk (by have := tx_ctx hP; omega)
+theorem tx_field (hP : P.Wf img cfg vm.mem) {k : Nat} (hk : k < 35) : (P.env img).field64 (txState P img ra cow vm) (8 * k) = txWord P.places P.tramp P.answers vm k :=
+  read_writeWords P.ctx (txWord P.places P.tramp P.answers vm) 35 k _ hk (by have := tx_ctx hP; omega)
 
 theorem tx_at (hP : P.Wf img cfg vm.mem) : AtWord P.code img 0 (txState P img ra cow vm) := by
   have c := hP.env.code_canon
@@ -218,7 +226,7 @@ theorem tx_mapped (hm : TxMem ver vm.mem) (hP : P.Wf img cfg vm.mem) :
   refine
     { flat_vaddr := fun rid hr => ?_, flat_size := fun rid _ => hm.size rid, rodata_vaddr := ?_, rodata_ro := hm.ro
       rodata_nowrap := Nat.le_trans hm.low (by decide), rodata_low := hm.low, rodata_size := hm.size .rodata
-      leave := fun h => absurd (Eq.trans (show (0#64 : BitVec 64) = _ from rfl) ((w (k := 24) (by decide)).symm.trans h)) (show ¬ (0#64 = memLeaveWord) by decide)
+      leave := fun h => leave_word ((w (k := 24) (by decide)).symm.trans h)
       flat_ptr := fun rid => ?_, flat_len := fun rid => ?_, flat_wptr := fun rid hr => ?_, flat_wlen := fun rid hr => ?_
       flat_sync := fun rid i hi => tx_owner hP (o := .flat rid) trivial hi, ext_count := w (k := 34) (by decide), ext_ptr := w (k := 33) (by decide)
       ext_ptr_ne := fun hn => hP.nonnull .table (mem_owners.mpr trivial) (show 32 * vm.mem.extRegions.size ≠ 0 by omega)
@@ -325,6 +333,7 @@ def txPlacement (D : Nat) : TxPlacement where
   places := spreadPlaces fun
     | .rodata => BitVec.ofNat 64 (2 ^ 41) | .stack => BitVec.ofNat 64 (2 ^ 42)
     | .heap => BitVec.ofNat 64 (5 * 2 ^ 40) | .input => BitVec.ofNat 64 (6 * 2 ^ 40)
+  answers := false
 
 theorem txPlacement_wf {img : ByteArray} {cfg : AgaveConfig} {ver : Version} {m : GuestMem} (hD : cfg.maxCallDepth < 2 ^ 31) (hs : img.size < 2 ^ 31) (hm : TxMem ver m) :
     (txPlacement cfg.maxCallDepth).Wf img cfg m := by
@@ -399,6 +408,14 @@ theorem txPlacement_wf {img : ByteArray} {cfg : AgaveConfig} {ver : Version} {m 
     show _ = 0
     omega
 
+/-- Whether the image may answer memory system calls itself changes nothing about a placement. -/
+theorem TxPlacement.Wf.answering {P : TxPlacement} {img : ByteArray} {cfg : AgaveConfig} {m : GuestMem} (h : P.Wf img cfg m) (b : Bool) :
+    TxPlacement.Wf { P with answers := b } img cfg m :=
+  ⟨h.canon, h.apart, h.codeNe, h.nonnull, h.align, h.deep, h.room, h.tramp⟩
+
+/-- In `txPlacement` the image asks the host for every system call. -/
+theorem txPlacement_asks {D : Nat} {p : Prop} (h : (txPlacement D).answers = true) : p := Bool.noConfusion (show false = true from h)
+
 #trjitt_verify_axioms tx_mapped
 #trjitt_verify_axioms txState_call
 #trjitt_verify_axioms txPlacement_wf
@@ -424,17 +441,18 @@ structure TxBegins (ir : PackedIrProg) (vm : VmState) : Prop where
 
 /-- **The image runs as the guest does, and the accounts end as the guest left them**: called where the placement `P` has it, on the memory of a
     transaction, it returns to the C caller with the exit code, meter, halt pc and result of the guest's run, and after `ok` the guest's final
-    memory is in the caller's hands (`HostReads`). Or the step bound of `code`'s run ran out first. -/
-def TxRunsMemAt (P : TxPlacement) (ver : Version) (img : ByteArray) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool) (ra : BitVec 64)
+    memory is in the caller's hands (`HostReads`). Where the image may answer memory system calls itself (`P.answers`), the handler has to answer them as the
+    built-in one does. Or the step bound of `code`'s run ran out first. -/
+def TxRunsMemAt (P : TxPlacement) (ver : Version) (img : ByteArray) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hmem : P.answers = true → MemSyscalls.BuiltinMem sys) (cow : Nat → Bool) (ra : BitVec 64)
     (vm : VmState) (code : ExitCode) (vmF : VmState) : Prop :=
   ∃ hw : EnvWf (P.env img), (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧
-    StepN (oracleMachine (memoryHost ver (P.env img) hw hsys)) k (txState P img ra cow vm, .of vm) m' ∧
+    StepN (oracleMachine (memoryHost ver (P.env img) hw hsys hmem)) k (txState P img ra cow vm, .of vm) m' ∧
     Observed (P.env img).ctx (P.frame + 192#64) ra code vmF m'.1 ∧ (code = .ok → HostReads (P.env img) vmF.mem m'.1)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
 
 /-- `TxRunsMemAt` for the image of a plan, in the placement that serves every transaction. -/
 def TxRunsMem (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool) (ra : BitVec 64)
     (vm : VmState) (code : ExitCode) (vmF : VmState) : Prop :=
-  TxRunsMemAt (txPlacement ir.cfg.maxCallDepth) ir.version (compileArm64 ir plan).code hsys cow ra vm code vmF
+  TxRunsMemAt (txPlacement ir.cfg.maxCallDepth) ir.version (compileArm64 ir plan).code hsys txPlacement_asks cow ra vm code vmF
 
 variable {ir : PackedIrProg} {plan : MachPlan}
 
@@ -445,10 +463,10 @@ theorem memorySyscalls_notOk {sys : SyscallHandler} (hsys : MemorySyscalls sys) 
   exact q.1 rfl
 
 /-- What the whole-program theorems ask of a placement. -/
-theorem tx_setting {P : TxPlacement} {m : GuestMem} (hC : Covered ir plan) (hP : P.Wf (compileArm64 ir plan).code ir.cfg m) {sys : SyscallHandler} (hsys : MemorySyscalls sys)
+theorem tx_setting {P : TxPlacement} {m : GuestMem} (hC : Covered ir plan) (hP : P.Wf (compileArm64 ir plan).code ir.cfg m) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hmem : P.answers = true → MemSyscalls.BuiltinMem sys)
     (hwf : TargetSyscallWf sys) (hw : EnvWf (P.env (compileArm64 ir plan).code)) :
-    Setting ir plan (memoryHost ir.version (P.env (compileArm64 ir plan).code) hw hsys) P.code P.frame :=
-  { cov := hC, serves := memoryHost_serves _ _ _ hsys, img := by rw [← compiled_image]; exact hP.image, wf := hw, room := hP.room
+    Setting ir plan (memoryHost ir.version (P.env (compileArm64 ir plan).code) hw hsys hmem) P.code P.frame :=
+  { cov := hC, serves := memoryHost_serves _ _ _ hsys hmem, img := by rw [← compiled_image]; exact hP.image, wf := hw, room := hP.room
     deep := fun _ => hP.deep
     place := fun _ => ⟨hP.codeNe, by
       have c := hw.code_canon
@@ -459,30 +477,30 @@ theorem tx_setting {P : TxPlacement} {m : GuestMem} (hC : Covered ir plan) (hP :
 
 /-- **Every covered program, on every transaction, in every placement**, with the final memory, once its cold paths are served. -/
 theorem whole_tx_run_mem_at {W : PackedIrState → ArmState → Prop} (hC : Covered ir plan)
-    {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (ra : BitVec 64) {P : TxPlacement}
+    {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (ra : BitVec 64) {P : TxPlacement} (hmem : P.answers = true → MemSyscalls.BuiltinMem sys)
     (cold : ∀ hw : EnvWf (P.env (compileArm64 ir plan).code),
-      ColdTo (ObservedMem (P.env (compileArm64 ir plan).code) (P.frame + 192#64) ra) ir plan (memoryHost ir.version _ hw hsys) P.code (P.frame + 192#64) ra P.frame W)
+      ColdTo (ObservedMem (P.env (compileArm64 ir plan).code) (P.frame + 192#64) ra) ir plan (memoryHost ir.version _ hw hsys hmem) P.code (P.frame + 192#64) ra P.frame W)
     {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf (compileArm64 ir plan).code ir.cfg vm.mem) (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
-    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys cow ra vm code vmF := by
+    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys hmem cow ra vm code vmF := by
   have C := txState_call (ra := ra) (cow := cow) S.mem hP
-  exact ⟨hP.env, Or.imp_left (fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩) (covered_run_mem (sp := P.frame + 192#64) (ra := ra) (tx_setting hC hP hsys hwf hP.env) (memorySyscalls_notOk hsys) (cold hP.env) fuel
+  exact ⟨hP.env, Or.imp_left (fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩) (covered_run_mem (sp := P.frame + 192#64) (ra := ra) (tx_setting hC hP hsys hmem hwf hP.env) (memorySyscalls_notOk hsys) (cold hP.env) fuel
     (m := (txState P _ ra cow vm, .of vm)) S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image]; exact tx_at hP) C hrun)⟩
 
 /-- **Every checked program, on every transaction, in every placement**, with the final memory. -/
 theorem checked_tx_run_mem_at (hC : Covered ir plan)
     {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    (ra : BitVec 64) {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf (compileArm64 ir plan).code ir.cfg vm.mem)
+    (ra : BitVec 64) {P : TxPlacement} (hmem : P.answers = true → MemSyscalls.BuiltinMem sys) {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf (compileArm64 ir plan).code ir.cfg vm.mem)
     (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
-    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys cow ra vm code vmF :=
-  whole_tx_run_mem_at (W := Arm64Cold.InText ir plan (P.env (compileArm64 ir plan).code) P.code (P.frame + 192#64) ra P.frame) hC hsys hwf ra
-    (fun hw => cold_served (tx_setting hC hP hsys hwf hw) (endsMem (memorySyscalls_notOk hsys))) fuel hP S hF hrun
+    (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys hmem cow ra vm code vmF :=
+  whole_tx_run_mem_at (W := Arm64Cold.InText ir plan (P.env (compileArm64 ir plan).code) P.code (P.frame + 192#64) ra P.frame) hC hsys hwf ra hmem
+    (fun hw => cold_served (tx_setting hC hP hsys hmem hwf hw) (endsMem (memorySyscalls_notOk hsys))) fuel hP S hF hrun
 
 /-- **Every checked program with a small image, on every transaction**, with the final memory. -/
 theorem checked_tx_run_mem (hC : Covered ir plan)
     (hs : (compileArm64 ir plan).code.size < 2 ^ 31) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
     (ra : BitVec 64) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMem ir plan hsys cow ra vm code vmF :=
-  checked_tx_run_mem_at hC hsys hwf ra fuel (txPlacement_wf hC.wf.callDepth_lt hs S.mem) S hF hrun
+  checked_tx_run_mem_at hC hsys hwf ra txPlacement_asks fuel (txPlacement_wf hC.wf.callDepth_lt hs S.mem) S hF hrun
 
 /-- **A checked program with the built-in Solana syscalls**, with the final memory, for every configuration of them. -/
 theorem solana_tx_run_mem (hC : Covered ir plan)
@@ -505,9 +523,9 @@ theorem lifted_universal_tx_run_mem {ver : Version} {text : ByteArray} {entry : 
     ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry (.forVersion ver) prog verified (by omega) _ fuel vm).trans hrun)
 
 /-- What an optimizer pass keeps of a run is all of it that the caller sees. -/
-theorem TxRunsMemAt.congr {P : TxPlacement} {ver : Version} {img : ByteArray} {sys : SyscallHandler} {hsys : MemorySyscalls sys} {cow : Nat → Bool} {ra : BitVec 64} {vm vmF vmF' : VmState} {code : ExitCode}
-    (h : TxRunsMemAt P ver img hsys cow ra vm code vmF) (hpc : vmF'.pc = vmF.pc) (hcu : vmF'.cu = vmF.cu) (hm : vmF'.mem = vmF.mem) (hr : code = .ok → vmF'.getReg 0 = vmF.getReg 0) :
-    TxRunsMemAt P ver img hsys cow ra vm code vmF' := by
+theorem TxRunsMemAt.congr {P : TxPlacement} {ver : Version} {img : ByteArray} {sys : SyscallHandler} {hsys : MemorySyscalls sys} {hmem : P.answers = true → MemSyscalls.BuiltinMem sys} {cow : Nat → Bool} {ra : BitVec 64} {vm vmF vmF' : VmState} {code : ExitCode}
+    (h : TxRunsMemAt P ver img hsys hmem cow ra vm code vmF) (hpc : vmF'.pc = vmF.pc) (hcu : vmF'.cu = vmF.cu) (hm : vmF'.mem = vmF.mem) (hr : code = .ok → vmF'.getReg 0 = vmF.getReg 0) :
+    TxRunsMemAt P ver img hsys hmem cow ra vm code vmF' := by
   obtain ⟨hw, ⟨k, m', h1, h2, h3, h4⟩ | ⟨h1, h2⟩⟩ := h
   · exact ⟨hw, .inl ⟨k, m', h1, h2, ⟨h3.err, h3.pc, h3.sp, h3.exit, h3.abort, by rw [hcu]; exact h3.cu, by rw [hpc]; exact h3.halt, fun e => by rw [hr e]; exact h3.r0 e⟩, fun e => by rw [hm]; exact h4 e⟩⟩
   · exact ⟨hw, .inr ⟨h1, by rw [hcu]; exact h2⟩⟩

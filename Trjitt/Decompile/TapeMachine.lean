@@ -20,14 +20,15 @@ variable {Ps : Array Prog} {D : Dag} {paths : Array Path} {text : ByteArray} {pr
 
 /-- **Kept paths on ARM64**, for the image of either pipeline, called wherever the placement `P` has it. -/
 theorem arm64_paths_run (H : Compiled Ps D paths text prog C) (o : OptPreset) (hcode : (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code.size ≠ 0)
-    (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hD : C.acts.derives = true → Derives sys) (ra : BitVec 64) {P : Arm64ProgramSim.TxPlacement} {cow : Nat → Bool}
+    (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hD : C.acts.derives = true → Derives sys) (ra : BitVec 64) {P : Arm64ProgramSim.TxPlacement}
+    (hmem : P.answers = true → MemSyscalls.BuiltinMem sys) {cow : Nat → Bool}
     (hP : P.Wf (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code (.forVersion .v0) vm.mem) (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm)
     (hG : Given Ps prog C M vm) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
-    Arm64ProgramWitness.TxRunsMemAt P .v0 (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code hsys cow ra vm code vmF ∧ Follows Ps paths C M code vmF := by
+    Arm64ProgramWitness.TxRunsMemAt P .v0 (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code hsys hmem cow ra vm code vmF ∧ Follows Ps paths C M code vmF := by
   refine ⟨?_, compiled_follows H hD S hG hrun⟩
   have T := H.starts S
   generalize e : irOf o prog text = ir at hcode hP ⊢
-  exact Arm64ProgramWitness.target_tx_run_mem_at H.verified (targetConfigWf_forVersion .v0) H.small (some o) #[] e.symm hsys hwf ra hcode fuel hP T hrun
+  exact Arm64ProgramWitness.target_tx_run_mem_at H.verified (targetConfigWf_forVersion .v0) H.small (some o) #[] e.symm hsys hwf ra hmem hcode fuel hP T hrun
 
 /-- What `nativeOf` gives for x86-64 is the image of `x64_paths_run`. -/
 theorem native_x64 {o : OptPreset} {b : ByteArray} (h : nativeOf o 2 prog text = .ok b) :

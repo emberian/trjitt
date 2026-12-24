@@ -40,13 +40,12 @@ theorem empty_checked_run (W : EmptyWf ir plan) (hsize : (compileX64 ir plan).co
 
 theorem empty_checked_tx_run_mem_at (W : EmptyWf ir plan)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
-    (hP : P.Wf ir.cfg vm.mem cow) (hsize : (compileX64 ir plan).code.size < P.codeLen)
+    (hP : P.Wf ir.cfg vm.mem cow) (hmem : P.answers = true → AnswersMem sys ir.cfg) (hsize : (compileX64 ir plan).code.size < P.codeLen)
     (S : TxStarts ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     TxRunsMemAt arch P ir.version (compileX64 ir plan).code hsys cow vm code vmF pos := by
   have hA := txEntry_call (prof := arch.profile) S.mem hP hsize
   let host : Host ⟨arch, P.toX64Abi⟩ (compileX64 ir plan) ir.version ir.cfg sys :=
-    ⟨memoryHost ir.version arch.profile (oracleEnv P.toX64Abi) hsys, memoryHost_serves _ _ _ hsys, hA.wf, hA.room, hA.pre.env.imgFits,
-      fun h => absurd (hP.asks.symm.trans h) (by decide)⟩
+    ⟨memoryHost ir.version arch.profile (oracleEnv P.toX64Abi) hsys, memoryHost_serves _ _ _ hsys, hA.wf, hA.room, hA.pre.env.imgFits, hmem⟩
   exact (packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨S.entry.pc, S.entry.regsWf, S.entry.frames, rfl, hA⟩ hrun).imp_left
     fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩
 
@@ -59,14 +58,14 @@ end
 theorem image_tx_run_mem_at {ir : PackedIrProg} (wf : TargetIrWf ir) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
     {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf ir.cfg vm.mem cow)
-    (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen) (S : TxStarts ir vm) (pos : Nat)
+    (hmem : P.answers = true → AnswersMem sys ir.cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen) (S : TxStarts ir vm) (pos : Nat)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     TxRunsMemAt arch P ir.version (compileX64 ir (planIn order ir)).code hsys cow vm code vmF pos := by
   have canon : LaidPlanWf packedSemantics ir (planIn order ir) := buildMachPlan_laidWf ir wf.toPackedIrWf wf.numSlots_lt order
   have fits : DriverFits ir (planIn order ir) := .of_planned_code _ _ wf.toPackedIrWf (by have := wf.slots_lt; omega) hcode
   cases hentry : ir.getSlot ir.entryPc == .empty with
-  | false => exact checked_tx_run_mem_at (X64PlannedCover.covered_of_planned wf (buildBlockBoundsCfg_callFlagsWf ir) canon hentry fits) arch hsys hwf fuel hP hsize S pos hrun
-  | true => exact empty_checked_tx_run_mem_at ⟨wf, canon, fits, hentry⟩ arch hsys fuel hP hsize S pos hrun
+  | false => exact checked_tx_run_mem_at (X64PlannedCover.covered_of_planned wf (buildBlockBoundsCfg_callFlagsWf ir) canon hentry fits) arch hsys hwf fuel hP hmem hsize S pos hrun
+  | true => exact empty_checked_tx_run_mem_at ⟨wf, canon, fits, hentry⟩ arch hsys fuel hP hmem hsize S pos hrun
 
 /-- An image whose branches reach fits `txPlacement`. -/
 theorem room_of {n : Nat} (h : 3 * n < 2 ^ 31) : n < 2 ^ 31 - 4096 := by omega
@@ -125,7 +124,7 @@ theorem lifted_universal_tx_run_mem (verified : verifyProgramWithConfig ver text
     TxRunsMem arch (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) hsys cow vm code vmF pos := by
   have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   obtain ⟨f2, f3, -, -⟩ := lifted_stack verified
-  exact image_tx_run_mem_at wf #[] hcode arch hsys hwf fuel (txPlacement_wf wf.callDepth_lt S.mem cow) (room_of hcode)
+  exact image_tx_run_mem_at wf #[] hcode arch hsys hwf fuel (txPlacement_wf wf.callDepth_lt S.mem cow) txPlacement_asks (room_of hcode)
     (S.starts (by rw [show (liftVerifiedProgramWithRaw prog text).cfg = .forVersion ver from (verifyProgramWithConfig_raw_operandOk verified).2.1]; exact targetConfigWf_forVersion ver) (by rw [f2, f3]; decide)) pos hrun
 
 /-- **Every verified program without the optimizer is adequate.** -/

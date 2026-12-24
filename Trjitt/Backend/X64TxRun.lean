@@ -6,7 +6,8 @@ import Trjitt.Backend.X64ProgramWitness
 
 `checked_tx_run_mem_at`: a covered program runs as the guest does on memory with contents: a read-only
 image, a heap, an input buffer and mapped accounts, some of them copy-on-write (`TxMem`), wherever the host keeps it (`TxPlacement.Wf`).
-The syscalls may write that memory (`MemorySyscalls`). The host exists (`memoryHost`), and so does the C call (`txEntry_call`).
+The syscalls may write that memory (`MemorySyscalls`), and where the placement lets the image answer the memory system calls itself,
+they answer those as the built-in ones do (`AnswersMem`). The host exists (`memoryHost`), and so does the C call (`txEntry_call`).
 After `ok` the C caller finds the guest's final memory, the accounts included (`X64ProgramMem.HostReads`).
 `TxRunsMem` is the statement for the placement `txPlacement`, which serves every transaction.
 
@@ -77,12 +78,12 @@ def TxRunsMem (arch : X64Arch) (ir : PackedIrProg) (plan : MachPlan) {sys : Sysc
 theorem checked_tx_run_mem_at {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     (hC : X64ProgramSim.Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
-    {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf ir.cfg vm.mem cow) (hsize : (compileX64 ir plan).code.size < P.codeLen)
+    {P : TxPlacement} {cow : Nat → Bool} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf ir.cfg vm.mem cow) (hmem : P.answers = true → AnswersMem sys ir.cfg) (hsize : (compileX64 ir plan).code.size < P.codeLen)
     (S : TxStarts ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     TxRunsMemAt arch P ir.version (compileX64 ir plan).code hsys cow vm code vmF pos := by
   have hA := txEntry_call (prof := arch.profile) S.mem hP hsize
   have X : Setting arch P.toX64Abi ir plan fast (memoryHost ir.version arch.profile (oracleEnv P.toX64Abi) hsys) :=
-    ⟨hC.1, memoryHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits, fun h => absurd (hP.asks.symm.trans h) (by decide)⟩
+    ⟨hC.1, memoryHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits, hmem⟩
   exact Or.imp_left (fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩) (program_run_mem X (brokes X hC.2) (ridesAll X (brokes X hC.2)) fuel (m := ((_, pos), .of vm)) S.entry
     (fun h => S.stack (hC.1.fixed h).fixed) rfl hA hrun)
 
@@ -93,7 +94,7 @@ theorem checked_tx_run_mem {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (S : TxStarts ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     TxRunsMem arch ir plan hsys cow vm code vmF pos :=
-  checked_tx_run_mem_at hC arch hsys hwf fuel (txPlacement_wf hC.1.wf.callDepth_lt S.mem cow) hsize S pos hrun
+  checked_tx_run_mem_at hC arch hsys hwf fuel (txPlacement_wf hC.1.wf.callDepth_lt S.mem cow) txPlacement_asks hsize S pos hrun
 
 /-- What an optimizer pass keeps of a run is all of it that the caller sees. -/
 theorem TxRunsMemAt.congr {arch : X64Arch} {P : TxPlacement} {ver : Version} {img : ByteArray} {sys : SyscallHandler} {hsys : MemorySyscalls sys} {cow : Nat → Bool}

@@ -73,8 +73,6 @@ structure TxPlacement.Wf (P : TxPlacement) (cfg : AgaveConfig) (m : GuestMem) (c
   nonnull      : ∀ o ∈ owners m, (P.places.span m o).len ≠ 0 → (P.places.span m o).base ≠ 0
   spareNe      : ∀ i, i < m.extRegions.size → pending m cow i = true → P.spare i ≠ 0
   count        : P.extCount = m.extRegions.size
-  /-- The image asks the host for every system call. -/
-  asks         : P.answers = false
 
 section
 variable {P : TxPlacement} {cfg : AgaveConfig} {m : GuestMem} {cow : Nat → Bool}
@@ -486,7 +484,7 @@ theorem txPlacement_wf {cfg : AgaveConfig} {ver : Version} {m : GuestMem} (hD : 
       codeReach := show 2 ^ 31 - 4096 < 2 ^ 31 by omega, stackAligned := show (2 ^ 34 + (112 * cfg.maxCallDepth + 4088)) % 16 = 8 by omega
       room := show 264 + 112 * cfg.maxCallDepth + 304 ≤ 112 * cfg.maxCallDepth + 4088 by omega, retCanon := show 0x500000 < 2 ^ 47 by omega
       tramp := ⟨show (0x500000#64 : BitVec 64) ≠ 0 by decide, show 0x500000 + 1 < 2 ^ 47 by omega, show ¬ (2 ^ 32 ≤ 0x500000 ∧ _) by omega⟩
-      nonnull := ?_, spareNe := ?_, count := rfl, asks := rfl }
+      nonnull := ?_, spareNe := ?_, count := rfl }
   · intro sp h
     rw [eqs] at h
     unfold HostSpan.canonicalLa48 la48UserLimit
@@ -547,6 +545,14 @@ theorem txPlacement_wf {cfg : AgaveConfig} {ver : Version} {m : GuestMem} (hD : 
     rw [show ((txPlacement cfg.maxCallDepth m.extRegions.size).spareSpan m i).base = 0 from e] at this
     have h0 : (0 : BitVec 64).toNat = 0 := rfl
     omega
+
+/-- Whether the image may answer memory system calls itself changes nothing about a placement. -/
+theorem TxPlacement.Wf.answering {P : TxPlacement} {cfg : AgaveConfig} {m : GuestMem} {cow : Nat → Bool} (h : P.Wf cfg m cow) (b : Bool) :
+    TxPlacement.Wf { P with answers := b } cfg m cow :=
+  ⟨h.canon, h.apart, h.codeAligned, h.codePages, h.codeReach, h.stackAligned, h.room, h.retCanon, h.tramp, h.nonnull, h.spareNe, h.count⟩
+
+/-- In `txPlacement` the image asks the host for every system call. -/
+theorem txPlacement_asks {D n : Nat} {p : Prop} (h : (txPlacement D n).answers = true) : p := Bool.noConfusion (show false = true from h)
 
 #trjitt_verify_axioms tx_mapped
 #trjitt_verify_axioms tx_room

@@ -26,7 +26,7 @@ The same on LNSym's model of ARMv8-A.
 \end{athm}
 
 \begin{athm}[\decl{covered\_of\_planned}]\label{thm:covered}
-\code{Covered} is the premise of the x86-64 simulation, and \code{ColdOk} its part for blocks that the guest cannot pay for.
+The theorem for x86-64. \code{Covered} is the premise of the simulation, and \code{ColdOk} its part for blocks that the guest cannot pay for.
 \LeanCovered
 \end{athm}
 
@@ -503,10 +503,11 @@ wrong without them. \decl{scribble\_excluded}, \decl{gapped\_excluded} and \decl
 aborts and changes \code{r10} on the way, a program whose indirect call returns to a position that starts no block, and a call depth of
 zero.
 
-\para{Memory calls in machine code.} A routine that answers short copies, fills and comparisons inside the x86-64 image exists with its
-proofs (\decl{copy\_whole}, \decl{set\_whole}, \decl{cmp\_whole}). The emitter does not place it in images at the commit described here.
+\para{Memory calls in machine code.} On both targets an image answers the calls that copy, fill and compare memory itself, if they cost the
+base charge and each slice lies in one region (\decl{copy\_whole}, \decl{set\_whole}, \decl{cmp\_whole} on x86-64, \decl{mem\_run} on
+ARMv8-A). It leaves every other call to the host. The host allows this run by run.
 
-\para{Proof engineering.} The development has 949 Lean files, and 582 of them belong to the backends. A verified SAT procedure would
+\para{Proof engineering.} The development has 1,003 Lean files, and 607 of them belong to the backends. A verified SAT procedure would
 require trusting compiled code, so tactics turn fixed-width arithmetic into linear arithmetic over natural numbers, whose proofs the
 kernel checks. For small programs the kernel evaluates the compiler and nothing is left to assume: \decl{windowed\_run} is an optimized
 program of seven instructions with a shared check, \decl{pair\_run} stores two words into a copy-on-write account, and
@@ -595,7 +596,13 @@ See Section~\ref{sec:defects}. Frame accesses are now lowered for versions 0 and
 that no unchecked access is left in programs of the others. The entry points refuse to run unless the stack holds every frame the program
 can reach.
 
-\para{10. A replayed key comparison.} \code{Full} fuses the sixteen instructions of a key comparison into one operation that writes no
+\para{10. A branch that does not reach.} A conditional branch of ARMv8-A holds its distance in 19 bits. A block may be as long as the text,
+and its stubs stand behind the code. The compiler noticed such an image and compiled the text again without the optimizer, but did not look
+at the second image, whose branches did not reach either. With 5 units a block of 400,000 instructions ran to its end and answered that all
+was well, with $-399{,}995$ units left. Such a text fits into an account. The theorem on images had a premise that branches reach; no host
+could have checked it, and trying to do so showed the defect. The compiler gives no image now, and the premise is gone.
+
+\para{11. A replayed key comparison.} \code{Full} fuses the sixteen instructions of a key comparison into one operation that writes no
 register, because nothing reads the temporaries behind it. On ARMv8-A the replay ran the first fifteen of them when a window check in
 front of the comparison had failed, and went on behind the sixteenth: a taken branch was lost, and the temporaries were overwritten. An
 older form checked the meter for the whole idiom before it loaded, while the guest alternates between paying and loading. No program ran
@@ -603,7 +610,7 @@ this code, since one with such a comparison was refused and compiled from its te
 proved sound does not have to know what is wrong with what it refuses. But one planted comparison made a program slow. The replay now makes the
 eight loads itself, in the order of the instructions, and writes no register of the guest. Both paths are proved, and the exception is gone.
 
-\para{11. Keys that agree in one word.} Differences appeared in closing an account and burning, when the owner shares a word with the
+\para{12. Keys that agree in one word.} Differences appeared in closing an account and burning, when the owner shares a word with the
 system program or the incinerator; in Token-2022 transfers, burns and initializations, when a permanent delegate has a word of zeros; and in
 initialization, when the rent threshold is not the usual one. The guard that repaired the C code is ``equal, or no word in common''. A
 first repair compared only the first word, and the fuzzer, taught to make such keys, found it wrong as well, because one program starts with
@@ -957,8 +964,9 @@ not get; it is 2\%, and Fang won two of the ten rounds. On a first replay Fang i
 1.19 times as fast, and \code{emberdancer} makes that up at the signatures, 174~ms against 271, and in the work around programs, 254 against 405.
 
 What holds compiled programs back is fetching code: in a profile of the generated code alone, before blocks were placed by a learned order,
-\code{trjitt} lost 88\% and Fang about 90\% of their issue slots to instruction fetch. Synthesized traces did nothing in this race, because at the
-time a trace held for one user only. Fang's checker accepted all 622 programs in 208 blocks for which Fang writes code, and running with it or
+\code{trjitt} lost 88\% and Fang about 90\% of their issue slots to instruction fetch. Synthesized traces did nothing in this race: 6 to 11 of
+28,868 transactions ran on one. The market maker whose updates carry their gain elsewhere does not appear in these blocks. At the time a trace also held
+for one user only. Fang's checker accepted all 622 programs in 208 blocks for which Fang writes code, and running with it or
 without makes no difference that 10 rounds can show.
 
 \subsection{Trusted and tested components}\label{app:trust}
@@ -971,8 +979,10 @@ without makes no difference that 10 rounds can show.
 Component & Basis & If it is wrong \\
 \midrule
 Lean's kernel, three standard axioms & trusted; small and widely used & all theorems are void \\
-LNSym, Zellic's x86-64 model & trusted; written by others, unchanged here & machine-code theorems may not describe hardware \\
+Zellic's x86-64 model, LNSym for ARMv8-A & trusted; written by others, unchanged here & machine-code theorems may not describe hardware \\
+Our additions to LNSym (Section~\ref{sec:simulation}) & trusted; run against a processor on edge cases and random values & an error in the emitter may be hidden by the same error in the model \\
 Lean's compiler to C, the C compiler & trusted & the library may differ from the proved functions \\
+13 C functions on byte arrays that replace Lean ones & compared with the Lean code on all small arrays and offsets & the library may differ from the proved functions \\
 Reference semantics of sBPF & compared with Agave and Firedancer by replay and fuzzing & proved code is faithfully different from the chain \\
 Verifier, optimizers, \code{Quick} and \code{Full} for both targets & theorems of Section~\ref{sec:proved} & --- \\
 \code{Lazy}, \code{Compact}, the eight-lane runtime & compared with the interpreter and recordings & wrong result or memory corruption \\
@@ -992,4 +1002,5 @@ Firedancer & trusted & --- \\
 Table~\ref{trust} lists the components with the basis for relying on each. The proofs do not look at timing, and an on-chain program has no
 secrets to protect; the account data that it could observe through a side channel is public. The cost of compilation is exposed to
 attackers, since \code{Full} takes a quarter of a second for the market maker's program. It runs in tiles of its own, so a slow compilation
-delays native code for others but not execution.
+delays native code for others but not execution. A compilation that dies is another matter: if a program could exhaust the compiler's
+memory or crash it, its tile would end, and with it the validator. We know of no such program, and nothing yet guards against one.

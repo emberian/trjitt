@@ -12,11 +12,16 @@ script checks that (main.tex is read with its appendix and the words of its figu
 * decl      every declaration the paper names (`\\decl{...}`, `#decl("...")`) is declared in the stated file, and that its source
             contains the hypotheses and conclusions the paper mentions;
 * source    every quoted figure or fact occurs in the stated file, or in the message of the stated commit, in the stated words;
+* commit    a quoted commit message comes with `still = {file, match}`, words of a file of the pinned commit that show that what the
+            message speaks of is there, or with `past = "..."`, which says why the paper may quote it all the same: a dated
+            measurement, or an event such as a defect. A message stays true of its own commit for ever, so without this a paper
+            could go on describing code that is gone;
 * count     every count is what counting gives;
 * derived   every ratio or percentage follows from its inputs;
 * numbers   every number in the paper, except single digits, belongs to one of the claims above or to the short list of
             exceptions with a reason, and no claim is left that the paper does not make;
 * paths     every file the paper names exists;
+* abstract  the abstract in hexagon_meta.json is the paper's;
 * extracted the statements in generated_theorems.tex were taken from the sources of the pinned commit, and all are used;
 * pdf       the PDF is what the source compiles to, and neither it nor any file here contains a home directory or
             a word of the --deny list.
@@ -25,7 +30,7 @@ A figure found in a report shows that the paper quotes it correctly. It does not
 source is under `evidence/` are records of runs that this script does not repeat either. That a declaration exists does
 not show that it is proved: building the library and its axiom gates do that.
 """
-import argparse, fnmatch, functools, pathlib, re, shutil, subprocess, sys, tempfile, tomllib
+import argparse, fnmatch, functools, json, pathlib, re, shutil, subprocess, sys, tempfile, tomllib
 
 HERE = pathlib.Path(__file__).resolve().parent
 KIND = r"(?:theorem|lemma|def|abbrev|structure|inductive|class|instance)"
@@ -208,6 +213,13 @@ def check_paper(a, claims_file):
         c.setdefault("file", "the message of " + c.get("commit", ""))
         check("source", text is not None, f"cannot read {c['file']}")
         have = flat(re.sub(r"[`*]", "", text or ""))
+        if "commit" in c:
+            still, past = c.get("still"), c.get("past")
+            check("commit", bool(still) != bool(past), f"{c['file']} is quoted; say with `still` or `past` that this describes the pinned commit")
+            if still:
+                there = repos[c.get("repo", home)].read(still["file"])
+                check("commit", there is not None and still["match"] in there,
+                      f"{c['file']} is quoted, but {still['file']} of the pinned commit does not contain {still['match']!r}")
         for m in c["match"]:
             check("source", flat(re.sub(r"[`*]", "", m)) in have, f"{c['file']} does not say {m!r}")
             covered |= numbers(m) if c.get("all_numbers") else set()
@@ -262,6 +274,13 @@ def check_paper(a, claims_file):
     for name in sorted(set(re.findall(r"`([\w/.-]+/[\w.-]+\.(?:lean|py|md|c|h|comp|spv|json|als|toml|log))`", named))):
         check("paths", any(name in r.files for r in repos.values()) or (HERE / name).exists() or (root / name).exists(),
               f"no file {name}")
+
+    # The abstract that is submitted beside the paper.
+    meta = HERE / "hexagon_meta.json"
+    if tex and meta.exists():
+        abstract = re.search(r"\\textbf\{Abstract\.\}\\quad(.*?)\\par\}", typ.read_text(), re.S)
+        check("abstract", abstract is not None and plain(abstract[1]) == json.loads(meta.read_text())["abstract"],
+              "hexagon_meta.json has another abstract than the paper")
 
     # Statements printed from the compiled library.
     if tex:

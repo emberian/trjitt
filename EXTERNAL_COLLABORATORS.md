@@ -267,7 +267,7 @@ Pinned revisions and licenses are in [`NOTICE`](NOTICE).
   | | `trjitt` | Fang |
   | :--- | :--- | :--- |
   | What is proved | the compiler; optimized plans pass a proved check per program | a checker that reads the finished code of each program |
-  | Machine model | Zellic's x86-64 and LNSym's ARMv8-A, written by others | Rattle's x86-64 |
+  | Machine model | Zellic's x86-64, written by others; LNSym's ARMv8-A, also from outside, with a dozen instructions of ours | Rattle's x86-64 |
   | Targets | x86-64, ARMv8-A | x86-64 |
   | When units run out | fails as the specification does | may run on for some instructions, then fails with the same error |
   | Not proved | C and Rust runtime, syscalls | Rust runtime, syscalls, signature checks, account loading |

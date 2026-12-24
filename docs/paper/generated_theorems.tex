@@ -1,22 +1,22 @@
 % Written by ExtractTheorems.lean from the compiled library. Do not edit.
-% source Trjitt/ExportsProved.lean af19701f9f58b4b1d0978716e6599abbaec9aedb
-% source Trjitt/Backend/X64PlannedCover.lean 8bfe3f8a162a90e16230cd2026e71686628b4fde
+% source Trjitt/ExportsProved.lean 9d105c2a037f7e002f49aae6016047d5a170affd
+% source Trjitt/Backend/X64PlannedCover.lean 7affb9f9baff66f6d575239cbc32c7a212ed55f6
 % source Trjitt/Backend/BlockOrder.lean 491d7d1dd8e3d35551ed5ba0d5c27b1bd10d3c4c
 % source Trjitt/Ir/FrameBounds.lean 59b337eb80b622d617f63fce15b1d54f1348ec32
-% source Trjitt/OverlapRegionLookup.lean f98e94ae48f5e7453f3579718f868cdf3b133dca
+% source Trjitt/OverlapRegionLookup.lean ea44b5538422e6bf088763550decc47aa8505b2e
 % source Trjitt/Ir/FusedPipeline.lean 654151c19b762608fa95217c924e73f58ab44d7a
-% source Trjitt/ExportsTransaction.lean fb02b4afd94e298acd0921abfe3ef5ace588aca1
-% source Trjitt/CpiNative.lean f2ebc256b062440a90aac39776a587b9ad21f63c
-% source Trjitt/TieredSound.lean f28cadd91ee0824a7788252131e7cd215de08a57
+% source Trjitt/ExportsTransaction.lean 958957d5b46405e23b8087f8a07ccd5604fa8e7e
+% source Trjitt/CpiNative.lean a1014291804af78d104787c56f13afd2fc2ef239
+% source Trjitt/TieredSound.lean 0fdb207754bf36d5c52be2a74c967ef74cccb115
 % source Trjitt/Decompile/FissionTapeSound.lean cab643985596d07ddce0a13c3296cd46c1212865
 % source Trjitt/Decompile/GuardMemo.lean 1b59b18353e0247f52988c725bf730e8edaaffb5
 % source Trjitt/Decompile/ShiftCert.lean 05cedd10bf63ecfdf1845a95dce1899d49bf0cdf
-% source Trjitt/Decompile/TapeKept.lean 7d2c7e8547114960463fca8209951b295d381f35
-% source Trjitt/Decompile/KindSynth.lean 4c805a7446d49737cffe7bdb42b1f17fa7b5a3bc
+% source Trjitt/Decompile/TapeKept.lean 22831df7112f2fea3265454b711eccfc62a09e69
+% source Trjitt/Decompile/KindSynth.lean e5f44712c2b96780cf77028c52912dcbc49b917a
 % source Trjitt/Decompile/KindWritten.lean 725a8c8c6d950cfcd65ba62a0a3be62aea2b0ef9
-% source Trjitt/Decompile/KindKept.lean f3dd3b1abd639c04fd76ed11cdbb1a4bbeeda94a
+% source Trjitt/Decompile/KindKept.lean c2436f03aaf98399fd86078ec7b051107359a7ab
 % source Trjitt/Decompile/KindUndo.lean 182e4b5b930cf0e27ae8339325007fc019d981e2
-% source Trjitt/Decompile/KindObeys.lean 3bcf121f472661d44bec0a874bb55382a9d59a89
+% source Trjitt/Decompile/KindObeys.lean cf200b330cb0246afa908b2de1eb1c278bf31d5e
 % source Trjitt/Ir/SlotSpecialize.lean 149d7e3d016f3b776b65234f1cf5b45507891a09
 % source Trjitt/Decompile/PoolFission.lean 9352a525f5ddd9f1efd3f137a82f822c317f7f98
 % source Trjitt/PoolFissionClmm.lean 0d03ce409b390122b9c439b7b39cb615aa69d4e7
@@ -50,11 +50,14 @@ theorem\ Trjitt.ExportsProved.registries\_export\ \{workers\ :\ UInt32\}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ LegacyRegistry.resolveLegacyCalls\ T.ver\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ syscallKeys\ funcKeysAndPcs\ code\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ (compileCodeWithRegistriesCAbiPresetWorkers\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ workers\ o\ code\ startPc\ sbpfVer\ arch\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ textVaddr\ maxCallDepth\ stackFrameSize\ 0\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ syscallKeys\ funcKeysAndPcs\ order).snd\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ workers\ o\ code\ startPc\ sbpfVer\ arch\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ textVaddr\ maxCallDepth\ stackFrameSize\ 0\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ syscallKeys\ funcKeysAndPcs\ order).snd\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (compileFor\ arch\ (orderOf\ order)\ (T.ir\ o)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (compileFor\ arch\ (orderOf\ order)\ (T.ir\ o)\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code.size\ \ensuremath{\neq}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 0
 \end{leanbox}}
 % declaration image_x64 Trjitt/ExportsProved.lean
 \newcommand{\LeanImageX}{\begin{leanbox}
@@ -94,8 +97,9 @@ theorem\ Trjitt.ExportsProved.image\_x64\ (T\ :\ Text)\ (o\ :\ OptPreset)\\
 theorem\ Trjitt.ExportsProved.image\_arm64\ (T\ :\ Text)\ (o\ :\ OptPreset)\\
 \ \ \{order\ :\ Array\ UInt32\}\ \{s\ :\ Arm64AdequacyBundle.Arm64Site\}\\
 \ \ (hcode\ :\\
-\ \ \ \ Arm64AdequacyBundle.codeFits\ s\\
-\ \ \ \ \ \ (compileFor\ 1\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o))))\\
+\ \ \ \ (compileFor\ 1\ order\ (T.ir\ o)\\
+\ \ \ \ \ \ \ \ \ \ \ \ (planFor\ (T.ir\ o))).code.size\ \ensuremath{\neq}\\
+\ \ \ \ \ \ 0)\\
 \ \ \{sys\ :\ SyscallHandler\}\ (hsys\ :\ TargetSyscallWf\ sys)\\
 \ \ (host\ :\\
 \ \ \ \ Arm64AdequacyBundle.Arm64Host\ s\\
@@ -280,6 +284,12 @@ theorem\ Trjitt.CpiNative.cpi\_image\_arm64\ \{\ensuremath{\gamma}\ :\ Type\}\\
 \ \ \{env\ :\ Arm64HostOracle.HostEnv\}\ \{fuel\ :\ Nat\}\\
 \ \ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
 \ \ \{m\ :\ Arm64AdequacyBundle.ArmHostedState\}\\
+\ \ (mem\ :\\
+\ \ \ \ env.answers\ =\ true\ \ensuremath{\to}\\
+\ \ \ \ \ \ MemSyscalls.BuiltinMem\ (K.base\ d\ c)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (hash\ :\ UInt32),\\
+\ \ \ \ \ \ \ \ \ \ hash\ \ensuremath{\in}\ MemSyscalls.memHashes\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ K.calls\ hash\ =\ false)\\
 \ \ (hvm\ :\ (X\ c).text.Starts\ vm)\\
 \ \ (hm\ :\ Arm64.Called\ p\ env\ (X\ c)\ vm\ m)\\
 \ \ (hf\ :\ vm.cu.toInt\ \ensuremath{<}\ \ensuremath{\uparrow}fuel)\\
@@ -425,18 +435,22 @@ theorem\ Trjitt.Decompile.TapeCode.kept\_sound\ \{P\ :\ Prog\}\\
 \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (n\ :\ Nat),\ BaseOk\ k.cert.shape\ M\ Q\ (base\ Q\ n))\\
 \ \ (hD\ :\ Distinct\ k.cert.shape\ M)\\
 \ \ (hf\ :\\
-\ \ \ \ TapeCode.Follows\ \#[P]\ k.cert.tape\ k.code\ M\ ExitCode.ok\\
-\ \ \ \ \ \ vmF)\\
+\ \ \ \ TapeCode.Follows\ \#[P]\ k.paths\ k.code\ M\ ExitCode.ok\ vmF)\\
 \ \ (h0\ :\ vmF.getReg\ 0\ =\ 1)\ \{L\ :\ Nat\}\ (hL\ :\ k.cert.limit\ \ensuremath{\le}\ L)\\
 \ \ (hL\textquotesingle{}\ :\ L\ \ensuremath{<}\ 2\ \textasciicircum{}\ 40)\ \{n\ :\ Nat\}\ (hn\ :\ L\ \ensuremath{\le}\ n)\ :\\
-\ \ (Src.read\ vmF.mem.stack.data\ k.code.units).toNat\ \ensuremath{\le}\ L\ \ensuremath{\land}\\
+\ \ (Src.read\ (stk\ vmF)\ k.code.base\\
+\ \ \ \ \ \ \ \ \ \ k.code.leaves[0]!.units).toNat\ \ensuremath{\le}\\
+\ \ \ \ \ \ L\ \ensuremath{\land}\\
 \ \ \ \ Promise\ base\ \#[P]\ n\\
 \ \ \ \ \ \ (have\ \_\_src\ :=\ k.cert;\\
 \ \ \ \ \ \ \{\ tape\ :=\ \_\_src.tape,\ shape\ :=\ \_\_src.shape,\\
 \ \ \ \ \ \ \ \ wins\ :=\ \_\_src.wins,\ limit\ :=\ L,\\
 \ \ \ \ \ \ \ \ code\ :=\ \_\_src.code\ \})\\
-\ \ \ \ \ \ M\ (applyStores\ M\ (k.code.writes\ vmF.mem.stack.data))\\
-\ \ \ \ \ \ (Src.read\ vmF.mem.stack.data\ k.code.units)
+\ \ \ \ \ \ M\\
+\ \ \ \ \ \ (applyStores\ M\\
+\ \ \ \ \ \ \ \ (k.code.leaves[0]!.writes\ (stk\ vmF)\ k.code.base))\\
+\ \ \ \ \ \ (Src.read\ (stk\ vmF)\ k.code.base\\
+\ \ \ \ \ \ \ \ k.code.leaves[0]!.units)
 \end{leanbox}}
 % declaration script_lies Trjitt/Decompile/KindSynth.lean
 \newcommand{\LeanScriptLies}{\begin{leanbox}

@@ -1,0 +1,5 @@
+Trjitt/EnvAudit.lean, as of 8d5dc97, run on the compiled library of c37bfea (a complete build, module by module) on 24 December 2026,
+with README.md, main.tex and appendix.tex beside it. The 36 findings called P0 mark two type classes without a global instance; README,
+"The audit", explains them. The two warnings are unused premises of hashTo_spec and loop_sound.
+
+Checked 154093 declarations across 994 Trjitt modules: 101885 theorems (2639 of them results whose premises were checked), 44087 safe definitions, 36 P0, 2 warnings.

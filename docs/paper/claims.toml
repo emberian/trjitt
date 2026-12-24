@@ -5,25 +5,20 @@ paper = "main.tex"
 
 [repo.trjitt]
 path = "."
-rev = "721b759"
+rev = "c37bfea"
 [repo.batch]
 path = "."
 rev = "a4337be"
 [repo.emberdancer]
 path = "../emberdancer"
 rev = "9de28ef"
-# the search of the region table on ARMv8-A, which is newer than the rest
-[repo.regions]
+# documents that were corrected after the commit that the paper describes
+[repo.later]
 path = "."
-rev = "b8bef81"
-# the machine code of traces, likewise
-[repo.tapes]
-path = "."
-rev = "0d4f81f"
+rev = "cb3fd1e"
 
 # Numbers that are not findings.
 [allow]
-"721" = "part of a commit hash"
 "64" = "word size, instruction names"
 "400" = "slot time of Solana, in ms"
 "16" = "bytes of an instruction record; width of a field; bugs found by Jitterbug, from its abstract"
@@ -41,6 +36,7 @@ rev = "0d4f81f"
 "128" = "word size; also a chain's length, claimed below"
 "10" = "number of a defect; also claimed below"
 "11" = "number of a defect"
+"13" = "also claimed below"
 "12" = "also claimed below"
 "3289" = "part of a commit hash"
 "2026" = "year"
@@ -214,11 +210,8 @@ file = "docs/block-order.md"
 match = ["| blocks in program order | 1,328 ms |", "| order learned on the 64 blocks before | 1,214 ms |", "The number of instructions is the same"]
 text = ["from 1,328 to 1,214 ms, with the number of instructions unchanged"]
 [[source]]
-commit = "c1dc56a"
-match = ["With the windows handed on to the next block (0b3d618) the check refuses 31 of the 3,488 blocks of mainnet's SPL Token under Full, where it was 189, and none under Quick. All 31 hold a conditional macro whose two ways differ in cost"]
-text = ["of the 3,488 blocks of mainnet's SPL Token the check refuses 31 under Full, where it was 189, and none under Quick", "All 31 hold a conditional idiom whose two ways differ in cost"]
-[[source]]
 commit = "f5238f6"
+still = { file = "Trjitt/Backend/Arm64ColdStepper.lean", match = "def emitArm64GuessTry" }
 match = ["21 instructions instead of 33"]
 text = ["takes 21 instructions instead of 33"]
 [[source]]
@@ -240,14 +233,17 @@ match = ["none 39.7 ms, 22.7x 38.7 ms, 23.1x", "10% 91.5 ms, 9.6x 80.0 ms, 11.0x
 text = ["none | 39.7 | 38.7 | 23.1×", "one in ten | 91.5 | 80.0 | 11.0×", "half | 343.7 | 174.8 | 4.5×"]
 [[source]]
 commit = "42cb29c"
+past = "a measurement of 23 December 2026, before and after that commit"
 match = ["with half of them attacks 343.7 ms are now 174.8", "A class of fewer than eight now gets the three recordings that held most often"]
 text = ["the engine took 343.7 ms", "brings it to 174.8"]
 [[source]]
 commit = "e4f7b09"
+past = "a count of 23 December 2026 on recorded calls"
 match = ["the programs' images 193 thousand, kinds before this work 264 thousand, now 178 thousand", "Kinds of more than 360 steps are all below their programs, from 0.35 to 0.98 of the instructions"]
 text = ["takes 178 thousand machine instructions where the programs' own images take 193 thousand", "Kinds of more than 360 guest instructions need 0.35 to 0.98 of the instructions"]
 [[source]]
 commit = "e27449b"
+past = "a run of 23 December 2026 on recorded calls"
 match = ["39 kinds, 131 of 147 hits, 0 wrong, 2,559 inner calls"]
 text = ["131 of 147 runs hit, with 2,559 inner calls"]
 [[source]]
@@ -255,22 +251,45 @@ file = "docs/symbolic-pool-fission.md"
 match = ["28 of 37 kinds got code that hit on runs it had not seen: 69 of the 90 kept back, and none was wrong", "took 2.9 ms in the middle case", "161 ms for the largest"]
 text = ["28 of 37 kinds of call got code that hit on runs it had not seen, and 69 of the 90 runs kept back hit", "took 2.9 ms in the middle case and 161 ms for the largest"]
 [[source]]
-file = "README.md"
-match = ["at a1babea (23 December 2026), covered 829 modules, 133,329 declarations, 90,431 theorems", "It found no axiom beyond the three, one unused premise"]
-text = ["90,431 theorems in 829 modules"]
+repo = "here"
+file = "evidence/audit.txt"
+match = ["run on the compiled library of c37bfea", "154093 declarations across 994 Trjitt modules: 101885 theorems (2639 of them results whose premises were checked)", "2 warnings"]
+text = ["At commit c37bfea it covered 101,885 theorems, 2,639 of them results, in 994 modules"]
 [[source]]
 repo = "emberdancer"
 commit = "9de28ef"
+past = "a count over the 200 slots, and a timing, at the pinned commit itself"
 match = ["57,685 of 169,870 token calls run directly", "An answer takes 19 ns"]
 text = ["57,685 of 169,870 token calls take this path", "19 ns an answer"]
 [[source]]
 repo = "trjitt"
 commit = "c37bfea"
+past = "a defect and its repair"
 match = ["The branch was lost, and the words overwrote temporaries"]
 text = ["loses the branch behind it, and overwrites temporaries | ARMv8-A | c37bfea"]
 [[source]]
+commit = "e0fee5c"
+past = "a defect and its repair"
+match = ["they were cut to 19 bits. With 5 units, a block of 400,000 instructions ran to its end and answered ok with -399,995 units", "Such a text fits into an account"]
+text = ["holds its distance in 19 bits", "With 5 units a block of 400,000 instructions ran to its end", "with -399,995 units left"]
+[[source]]
+file = "docs/running-block-race.md"
+match = ["6 to 11 of the 28,868 transactions ran on one", "no transaction of these blocks names its program"]
+text = ["6 to 11 of 28,868 transactions ran on one"]
+[[source]]
+repo = "later"
+file = "README.md"
+match = ["It does not occur in 388 mainnet programs, Quick or Full"]
+text = ["This does not occur in 388 mainnet programs"]
+[[source]]
+repo = "later"
+file = "README.md"
+match = ["13 C functions on byte arrays that replace Lean ones", "accounts that can grow, and images that answer memory system calls themselves", "Proof became the condition for using one a day later (f5e8d1e), and the replay has not been timed since"]
+text = ["except for 13 small functions on byte arrays", "a proof has been the condition for using one since f5e8d1e"]
+[[source]]
 repo = "emberdancer"
 commit = "3289ff3"
+past = "a defect and its repair"
 match = ["by 1 to 6, for keys that agree with another key in one of their four words", "Found with 25 classes of instruction built for it, 13 of which differed"]
 text = ["Of 25 classes of instruction built for it 13 differed, by 1 to 6 units in most"]
 [[source]]
@@ -289,13 +308,13 @@ text = ["8.2", "5.9", "21.8", "15.5", "23.7"]
 [[count]]
 files = ["Trjitt/*.lean"]
 what = "files"
-expect = 949
-text = ["has 949 Lean files"]
+expect = 1003
+text = ["has 1,003 Lean files"]
 [[count]]
 files = ["Trjitt/Backend/*.lean"]
 what = "files"
-expect = 582
-text = ["582 of them belong to the backends"]
+expect = 607
+text = ["607 of them belong to the backends"]
 [[derived]]
 expr = "96 + 8 + 10240 + 8 + 8"
 format = "d"
@@ -398,17 +417,14 @@ file = "Trjitt/OverlapRegionLookup.lean"
 contains = ["LastAt t a i", "k ≤ 8"]
 [[decl]]
 name = "x64_paths_run"
-repo = "tapes"
 file = "Trjitt/Decompile/TapeRun.lean"
 contains = ["Compiled Ps D paths text prog C", "TxRunsMemAt arch P .v0", "Follows Ps paths C M code vmF"]
 [[decl]]
 name = "arm64_paths_run"
-repo = "tapes"
 file = "Trjitt/Decompile/TapeMachine.lean"
 contains = ["compileArm64Target #[]", "TxRunsMemAt P .v0", "Follows Ps paths C M code vmF"]
 [[decl]]
 name = "path_does_what_programs_do"
-repo = "tapes"
 file = "Trjitt/Decompile/TapeRun.lean"
 contains = ["certifyFissionTape Ps c = true", "Promise base Ps k c M"]
 [[decl]]
@@ -417,12 +433,10 @@ file = "Trjitt/OverlapRegionLookup.lean"
 contains = ["Direct (glue accts)[i]"]
 [[decl]]
 name = "arm64_overlap_store_last_direct"
-repo = "regions"
 file = "Trjitt/OverlapRegionLookup.lean"
 contains = ["ArmStore base i s (glue accts) tab", "A.host + (r (.GPR Trjitt.Backend.Arm64IsaLemmas.xWin0) s - A.base)"]
 [[decl]]
 name = "run_end_traps_once"
-repo = "regions"
 file = "Trjitt/OverlapRegionLookup.lean"
 contains = ["(demo 1).MarkedAt 0x400001ffa", "Traps e"]
 [[decl]]
@@ -552,7 +566,7 @@ contains = ["< 2 ^ 31", "Sbpf.runFuel T.prog sys fuel vm = .halt code vmF", "{or
 [[decl]]
 name = "image_arm64"
 file = "Trjitt/ExportsProved.lean"
-contains = ["codeFits s", "Sbpf.runFuel T.prog sys fuel vm = .halt code vmF"]
+contains = ["(planFor (T.ir o))).code.size ≠ 0", "Sbpf.runFuel T.prog sys fuel vm = .halt code vmF"]
 [[decl]]
 name = "cpi"
 file = "Trjitt/CpiSem.lean"
@@ -1569,8 +1583,8 @@ value = "2.03"
 text = ["2.03×"]
 [[source]]
 file = "README.md"
-match = ["a text of fewer than 2^23 slots (64 MiB), an image under 2 GiB / 3 (on ARM64: one whose branches reach, which any image under 1 MiB does)"]
-text = ["smaller than 2 GiB/3", "any image under 1 MiB satisfies"]
+match = ["a text of fewer than 2^23 slots (64 MiB), on x86-64 an image under 2 GiB / 3"]
+text = ["smaller than 2 GiB/3"]
 [[source]]
 file = "EXTERNAL_COLLABORATORS.md"
 match = ["uint32_t region_guess[512]", "one word per 8 KiB page", "Any content is safe, garbage and stale entries included, and the proofs assume nothing about it"]
@@ -1672,3 +1686,20 @@ expr = "23.7 + 7.2 + 7.8 + 1.4 + 15.2 + 38.4"
 format = ".1f"
 value = "93.7"
 text = ["93.7"]
+
+# ---------------------------------------------------------------- the machine models, coverage on ARMv8-A, memory calls
+[[decl]]
+name = "stepi_arm64_ext"
+file = "Trjitt/Backend/Arm64ExtStepper.lean"
+contains = ["exec_inst_arm64_ext ai s", "TBZ/TBNZ"]
+[[decl]]
+name = "stepi_arm64_ext_eq_lnsym"
+file = "Trjitt/Backend/Arm64ExtStepper.lean"
+contains = ["stepi_arm64_ext s = stepi s"]
+[[decl]]
+name = "RegBranch"
+file = "Trjitt/Backend/Arm64HostOracle.lean"
+contains = ["encodeBlr rn", "encodeBr rn"]
+[[decl]]
+name = "mem_run"
+file = "Trjitt/Backend/Arm64MemFront.lean"

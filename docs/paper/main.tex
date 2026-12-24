@@ -86,14 +86,14 @@
 Validators of the Solana blockchain must execute the same programs to the same bits, metered cost included, so a compiler
 error in one of them separates it from the network. We present Trjitt, an optimizing just-in-time compiler from sBPF
 bytecode to x86-64 and ARMv8-A written in Lean~4, and Emberdancer, a fork of the Firedancer validator that runs it inside
-the validator's sandbox. We prove in Lean, on machine models written by others, that every image returned by the compiler's
-two optimizing modes ends as the reference interpreter does, with the same exit code, remaining compute units, halt position
-and result, for every program that the bytecode verifier accepts; on x86-64 no check remains at compile time. The proofs
-exposed nine defects in shipped code generation. We then compile recorded transactions, with their calls between programs,
+the validator's sandbox. We prove in Lean, on published models of the two processors, one of which we had to extend, that every
+image returned by the compiler's two optimizing modes ends as the reference interpreter does, with the same exit code, remaining
+compute units, halt position and result, for every program that the bytecode verifier accepts. The proofs
+exposed ten defects in shipped code generation. We then compile recorded transactions, with their calls between programs,
 into code that serves later transactions of any user, each recording accepted by a proved checker, and we prove that token
 transfers executed without the virtual machine agree with the deployed bytecode. Emberdancer replays 200 consecutive mainnet
-slots in 2.35~s on eight execution processes, against 10.94~s for unmodified Firedancer, and reproduces every signed bank
-hash.\par}
+slots on eight execution processes in 4.31~s with nothing compiled beforehand and in 3.38~s from stored code, against 10.94~s for
+unmodified Firedancer, and reproduces every signed bank hash.\par}
 \vspace{2.5ex}
 }]
 
@@ -281,27 +281,32 @@ state: regions, image, context and native stack do not overlap, the table in mem
 window is the host address of its base for the span that was checked. A store through a pointer, or by the host, has to keep
 all of it true.
 
-We use two machine models from outside and do not edit them, LNSym~\cite{lnsym} for ARMv8-A and Zellic's~\cite{zellic} for
+We use two machine models from outside and do not edit their files, LNSym~\cite{lnsym} for ARMv8-A and Zellic's~\cite{zellic} for
 x86-64. An author who writes both an encoder and the model it is checked against can make the same mistake twice, and the proof
-goes through. Both models fetch and decode bytes, so the theorems cover instruction encoding, branch displacements and layout.
+goes through. For x86-64 nobody here wrote both. For ARMv8-A we partly did: LNSym has no meaning for some of the instructions that
+the compiler emits, and we wrote it, on LNSym's own state. These are \code{UDIV}, \code{SDIV}, \code{MSUB}, \code{UMULH},
+\code{SMULH}, \code{CSINC}, \code{LDRH}, \code{STRH}, \code{LDUR}, \code{STUR}, a comparison with a zero-extended word, a branch on
+bit~0 (\decl{stepi\_arm64\_ext}), and the register branches \code{BLR} and \code{BR} (\decl{RegBranch}), without which no image could
+call its host. On every other instruction the machine is LNSym's (\decl{stepi\_arm64\_ext\_eq\_lnsym}). A test runs all of ours on a
+processor and in the model and compares registers and memory. LNSym also has no page permissions.
+Both models fetch and decode bytes, so the theorems cover instruction encoding, branch displacements and layout.
 
 \subsection{Coverage of plans}\label{coverage-check}
 
 The planner and the emitters have many cases, and the simulation is proved for the cases it covers. One can evaluate at compile
-time whether a plan stays within them, in the tradition of translation validation~\cite{pnueli98}, or prove it once.
+time whether a plan stays within them, in the tradition of translation validation~\cite{pnueli98}, or prove it once. We did the
+first and then the second.
 
-\para{x86-64: a theorem.} \decl{covered\_of\_planned} shows that whatever the planner makes, in any order of the blocks, is
+\decl{covered\_of\_planned} shows for each target that whatever the planner makes, in any order of the blocks, is
 covered. The compiler that the theorems speak about is then the plain composition of planner and emitter. An earlier version
 evaluated a proved check on every block, which took about as long as planning and emission. Replacing it by the theorem took
 changes to the compiler, mainly in how values are kept in vector registers: that plan is now made by a pass forward, for what
 each register would hold, and a pass back, for what of it is read again, and the backward result is the certificate that the
 simulation needs in front of each operation.
 
-\para{ARMv8-A: a check.} The compiler for this target still evaluates one. A program that passes is compiled as it is. In any other the memory accesses of the refused blocks are written out as plain checked accesses and the
-check runs again; if that does not help, the program is compiled from its original text without the optimizer. The simulation
-now follows windows from one block into the next, and it covers loads, divisions and paired accesses behind a check, so of the
-3,488 blocks of mainnet's SPL Token the check refuses 31 under \code{Full}, where it was 189, and none under \code{Quick}. All
-31 hold a conditional idiom whose two ways differ in cost.
+On ARMv8-A one test of the finished image is left, and it is not about coverage. A conditional branch reaches 1~MiB, and a block can
+be as long as the text. If a branch does not reach its target the compiler returns no image, the call says so, and the host interprets
+the program. This does not occur in 388 mainnet programs.
 
 \section{Synthesizing code from recorded transactions}\label{sec:traces}
 
@@ -491,22 +496,23 @@ Appendix~\ref{app:statements} prints the full statements from the compiled libra
 \begin{res}[compiled images]\label{res:image}
 Let the exported compile function return status~0 for a program in \code{Quick} or \code{Full} mode, with any number of threads
 and any layout hint. Then the bytecode verifier accepts the program under the given configuration, and the bytes returned are
-those of the compiler of Section~\ref{sec:compiler} (\decl{registries\_export}). When a caller runs this image and the reference
+those of the compiler of Section~\ref{sec:compiler}, of which there is at least one (\decl{registries\_export}). When a caller runs this image and the reference
 interpreter halts from the same start, then after some number of machine steps the image has returned with the protected
 registers restored, and the caller reads the guest's exit code, remaining units, halt position and, on success, result
 (\decl{image\_x64}, \decl{image\_arm64}). This holds for all four bytecode versions and every entry point.
 \rpart{Assumes.} A text of fewer than $2^{23}$ instructions, a call depth of at least one and no gaps between stack frames; an
-image smaller than 2~GiB/3 on x86-64, and one whose branches reach on ARMv8-A, which any image under 1~MiB satisfies; a host
-that meets the contract of Section~\ref{sec:host}; Zellic's and LNSym's models of the processors.
-\rpart{Does not cover.} Runs that the interpreter's own step bound ends while units are left, which cannot occur with more steps
+image smaller than 2~GiB/3 on x86-64; a host
+that meets the contract of Section~\ref{sec:host}; Zellic's model of x86-64, and LNSym's of ARMv8-A with our additions.
+\rpart{Does not cover.} Runs on an account that can grow: both hosts mark such an account in the region table, so that a store
+behind its end calls them, and the theorem asks for a table without this mark. Runs that the interpreter's own step bound ends while units are left, which cannot occur with more steps
 than units. Instruction timing, speculation, and the modes \code{Lazy} and \code{Compact} as whole programs.
 \end{res}
 
 \begin{res}[coverage and layout]\label{res:cover}
 Every plan that the planner makes of a well-formed intermediate program, in any order of its blocks, is within the cases that
-the x86-64 simulation covers (\decl{covered\_of\_planned}), and a layout hint, whatever it holds, permutes the blocks
-(\decl{arrange\_spec}). On ARMv8-A the compiler with its check and its fallbacks is right for every verified text
-(\decl{pipeline\_adequate}).
+the simulation covers, on x86-64 and on ARMv8-A (\decl{covered\_of\_planned}, one theorem of this name for each), and a layout
+hint, whatever it holds, permutes the blocks (\decl{arrange\_spec}). For ARMv8-A \decl{pipeline\_adequate} draws the conclusion for
+every verified text.
 \rpart{Assumes.} The clauses of \decl{TargetIrWf} (Table~\ref{irwf}), proved for the output of both pipelines on every verified
 program.
 \rpart{Does not cover.} Intermediate programs that no pipeline writes and that violate a clause.
@@ -522,7 +528,9 @@ private being read through the pointer that the region table holds at the end (\
 regions, tables and accounts in user space in which nothing overlaps (\decl{TxPlacement.Wf}); it is otherwise free, and
 \decl{txPlacement\_wf} gives one for every transaction. In versions 0 and 3 the guest's stack covers its frames. Programs of the
 other versions may start with any stack and any \code{r10}.
-\rpart{Does not cover.} Calls into other programs, which are the subject of Result~\ref{res:calls}.
+\rpart{Does not cover.} Calls into other programs, which are the subject of Result~\ref{res:calls}. Images that answer memory system
+calls themselves: here the host answers every system call, while both of our hosts let the image answer short copies, fills and
+comparisons, as Result~\ref{res:image} allows. Accounts that can grow, as there.
 \end{res}
 
 \begin{res}[programs that call programs]\label{res:calls}
@@ -591,7 +599,8 @@ the sequential state and outcomes (\decl{split\_fission\_batch\_sound}). The pre
 between programs, on accepted traces that are cut in three (\decl{certified\_cpi\_batch\_fission\_sound}). A cut labels each operation with
 its phase, and a check on the labels ensures that the passes together are the trace (\decl{cut\_sound}).
 \rpart{Assumes.} A transaction reads what an earlier one of the batch wrote only within the shared state.
-\rpart{Does not cover.} That the C engine computes such a cut. What the runtime checks around programs, and which instruction of a
+\rpart{Does not cover.} The C engine. It does not compute labels or ask for the check on them, so a cut that it makes is tested and
+not certified; with its option \code{certify} it runs the first transaction on each trace through the runtime and compares. What the runtime checks around programs, and which instruction of a
 failing transaction failed.
 \end{res}
 
@@ -629,7 +638,8 @@ state (\decl{specializeProg\_sound}), and makes no system call and invokes no pr
 asynchronous memory model (\decl{compileSbpfToRdna2\_sound}).
 \rpart{Assumes.} For (ii), that indirect calls enter address-taken functions if any remain, and system calls as modelled.
 For~(iii), our own models of the vector operations and of the GPU's memory pipeline.
-\rpart{Does not cover.} That the C code builds the table of~(i), and the execution of the bytes of the AVX-512 code.
+\rpart{Does not cover.} That the C code builds the table of~(i), and compiled programs on such a table: the results on images ask for a
+table without overlaps, and (i) speaks of single accesses. The execution of the bytes of the AVX-512 code.
 \end{res}
 
 \begin{table}[t]
@@ -642,7 +652,7 @@ Claim & Status & Where \\
 \midrule
 Optimizer, both pipelines & Lean~4 & Result~\ref{res:image} \\
 x86-64 images & Lean~4 & Results~\ref{res:image}, \ref{res:cover} \\
-ARMv8-A images & Lean~4, check & Results~\ref{res:image}, \ref{res:cover} \\
+ARMv8-A images & Lean~4 & Results~\ref{res:image}, \ref{res:cover} \\
 Final bytes of accounts & Lean~4 & Result~\ref{res:tx} \\
 Programs calling programs & Lean~4, model & Result~\ref{res:calls} \\
 Protocol of code replacement & Lean~4, model & Result~\ref{res:tiered} \\
@@ -659,10 +669,12 @@ C runtime, batch engine, caches & Tested & Table~\ref{trust} \\
 
 \para{Binding between models and code.}\label{binding} The following connects the theorems to what runs.
 \begin{itemize}
-\item \emph{The compiler} is the Lean function that the theorems name, compiled to C by Lean. The C entry point passes its
+\item \emph{The compiler} is the Lean function that the theorems name, compiled to C by Lean, except for 13 small functions on byte
+  arrays: they read, write and append integers and fill ranges, and hand-written C takes the place of the Lean code that the proofs
+  see. A test compares the two on all small arrays and offsets. The C entry point passes its
   arguments to the exported function of Result~\ref{res:image}.
 \item \emph{The machine models} are copies of two upstream repositories, compared file by file with the pinned upstream commits: no
-  file differs.
+  file differs. What we add to LNSym (Section~\ref{sec:simulation}) stands in files of ours.
 \item \emph{The reference semantics} is compared with Agave and Firedancer by replay and fuzzing. On the 200 slots every signed
   bank hash is reproduced.
 \item \emph{The host contract} is met by a host constructed in Lean. That the C runtime meets it is tested, with native code running
@@ -671,20 +683,21 @@ C runtime, batch engine, caches & Tested & Table~\ref{trust} \\
   recorded from. One run in 1,024 is repeated by the runtime.
 \item \emph{The batch engine} is compared with in-order execution on batches of up to 65,536 swaps, half of them attacks in some,
   in outcome, units, fee and every account byte. Ten builds with one part broken each were all noticed.
-\item \emph{The audit.} A tool walks every declaration of the compiled library and looks for foreign axioms, unused premises,
-  premises that are \code{False}, and conclusions that repeat a premise. Its last run on a complete build, at commit
-  \code{a1babea}, covered 90,431 theorems in 829 modules and found no foreign axiom and one unused premise. For the main theorems
-  a program, host and state that satisfy the premises are constructed.
+\item \emph{The audit.} A tool walks every declaration of the compiled library and looks for foreign axioms. In the results, which are
+  the theorems named in this paper or marked as such by their names, it also looks for unused premises, for a premise that is the
+  constant \code{False}, and for conclusions that repeat a premise. At commit \code{c37bfea} it covered 101,885 theorems, 2,639 of them
+  results, in 994 modules, and found no foreign axiom and two unused premises. It cannot see that premises contradict each other. For
+  the main theorems a program, host and state that satisfy the premises are constructed.
 \end{itemize}
 
 \section{Defects found by the proofs}\label{sec:defects}
 
 Before it was proved, the compiler had been fuzzed against the interpreter and had replayed mainnet blocks with correct bank
-hashes. The proofs found nine defects in shipped code generation (Table~\ref{defecttable}). Appendix~\ref{app:defects} goes through
+hashes. The proofs found ten defects in shipped code generation (Table~\ref{defecttable}). Appendix~\ref{app:defects} goes through
 them; here we describe two of them, and one in code that the proofs replaced.
 
 \begin{table*}[t]
-\caption{Defects in shipped code. 1 to 9 were found while proving the code generators, 10 in review of the same code, and 11
+\caption{Defects in shipped code. 1 to 10 were found while proving the code generators, 11 in review of the same code, and 12
 while hand-written code for token transfers was being replaced by proved code.}\label{defecttable}
 \centering\footnotesize\setlength{\tabcolsep}{4pt}
 \begin{tabularx}{\textwidth}{@{}r>{\RR}Xll@{}}
@@ -700,9 +713,10 @@ while hand-written code for token transfers was being replaced by proved code.}\
 7 & Faults in one cold path left out the halt position, and could jump to an unrelated address in images over 1~MiB & ARMv8-A & \code{2091496} \\
 8 & A call into the second half of a wide load cut its block in two, and a successful program reported an overrun & both & \code{9600b15}, \code{9222cee} \\
 9 & Unchecked accesses through \code{r10} could leave the guest stack in programs that move \code{r10} themselves (versions 1 and 2) & both & \code{e2fef64} \\
+10 & In an image over 1~MiB a branch that did not reach its stub was cut short, so a block of such a size ignored its meter and its faults & ARMv8-A & \code{e0fee5c} \\
 \midrule
-10 & The replay of an idiom that compares two keys loses the branch behind it, and overwrites temporaries & ARMv8-A & \code{c37bfea} \\
-11 & Token instructions written in C charged wrong units for keys that agree in one of their four words & all & \code{3289ff3} \\
+11 & The replay of an idiom that compares two keys loses the branch behind it, and overwrites temporaries & ARMv8-A & \code{c37bfea} \\
+12 & Token instructions written in C charged wrong units for keys that agree in one of their four words & all & \code{3289ff3} \\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -719,7 +733,7 @@ displacement of a frame access but restarted the count in every block, so a loop
 looked harmless in each block, and after enough rounds an access without a check wrote host memory below the stack. The induction
 behind \decl{frameAccess\_in\_stack} fails at the first instruction that writes \code{r10}.
 
-\para{Costs of key comparison (11).} Before Section~\ref{token} the validator executed token instructions with C code written by
+\para{Costs of key comparison (12).} Before Section~\ref{token} the validator executed token instructions with C code written by
 hand. In 204,000 randomized runs it had never differed from the bytecode. The token programs compare 32-byte keys word by word and
 stop early, so a key that agrees with another in one word costs other units than an equal or an unrelated one, and random keys never
 agree in one word. A proof has to say what every comparison costs and so meets the case. Of 25 classes of instruction built for
@@ -730,14 +744,16 @@ and a program can store what is left of its units, so anyone could have separate
 that moves, a narrow field and a large block. The number of combinations grows faster than anyone writes tests, and most need several
 coincidences at once. A proof passes through all of them, because the induction does not close otherwise. It is a poor judge of
 importance: an escape from the stack and 16 missing bits look alike, as a goal that does not close. Such a goal can be closed by
-adding a premise, and what turns it into a bug report is the question whether a program can violate that premise. Four of the nine lie
+adding a premise, and what turns it into a bug report is the question whether a program can violate that premise. Four of the ten lie
 in code that runs rarely, replays and refunds, which deserves tests of its own, such as running small programs with every budget.
 
 \section{Evaluation}\label{sec:eval}
 
 \begin{table*}[t]
-\caption{Seconds to replay 200 mainnet slots (80.0~s of chain time): median and range of 5 runs, and speedup against unmodified
-Firedancer with as many execution tiles. The three right columns also use three compiler tiles on cores of their own.}\label{replay}
+\caption{Seconds to replay 200 mainnet slots (80.0~s of chain time) at \code{2838408}: median and range of 5 runs, and speedup against
+unmodified Firedancer with as many execution tiles. The three right columns also use three compiler tiles on cores of their own, and the
+last two run code that an earlier replay of the same slots had stored. The traces of the last column had been compared with
+executions and not proved.}\label{replay}
 \centering\small
 \begin{tabular}{@{}rrrrr@{}}
 \toprule
@@ -753,8 +769,14 @@ Tiles & Firedancer & First boot & Stored code & and traces \\
 \para{Replay.} The workload is the 200 slots of Section~\ref{sec:workload}, replayed through the validator's own tiles, each in its
 sandbox, on a 16-vCPU AMD EPYC Genoa server. The clock covers parsing, signatures, scheduling, execution, commit and hashing, up to
 the last bank hash; accounts start in memory. The baseline is the commit \code{dc59571} of Firedancer on which the fork is based.
-With everything on, eight tiles replay the 200 slots in 2.35~s (Table~\ref{replay}), 4.66 times as fast as upstream on eight and
+With nothing compiled beforehand eight tiles replay the 200 slots in 4.31~s, 2.5 times as fast as upstream on eight (Table~\ref{replay}).
+With everything on and the code of an earlier replay in store they take 2.35~s, 4.66 times as fast as upstream on eight and
 12.1 times as fast as upstream on one. That is 58,300 transactions per second and 34 times the speed at which the chain produced them.
+
+Two parts of that configuration have changed since. The series ran traces that had not been proved; a proof has been the condition for using
+one since \code{f5e8d1e}. And it ran the usual token instructions in the C code whose costs were wrong for crafted keys
+(Section~\ref{sec:defects}); the documented setting now runs the proved transfers alone, about a third of the calls. No bank hash was
+wrong in any run. The replay has not been timed again with these changes, so none of its rows is the speed of the present version.
 
 \begin{figure}[t]
 \centering
@@ -764,8 +786,7 @@ With everything on, eight tiles replay the 200 slots in 2.35~s (Table~\ref{repla
 
 Upstream gains 3\% from going from four tiles to eight, since two thirds of its tile time is waiting (Figure~\ref{fig:time}). Faster
 programs shorten the chains, and the waiting falls from 288.4 to 38.4~ms per slot. Synthesized traces cut the time by another 30\%, and
-nearly all of that comes from the one market maker; a workload without such a participant would be close to the column before. The
-traces of this series were recorded before they held for other users. Appendix~\ref{app:replay} adds the parts one at a time.
+nearly all of that comes from the one market maker; a workload without such a participant would be close to the column before. Appendix~\ref{app:replay} adds the parts one at a time.
 
 \begin{table}[t]
 \caption{Recorded calls of five venues, one Zen~5 core, warm. Medians of 24 passes. The last row translates the recorded runs to C and
@@ -861,7 +882,7 @@ kernel modules add native operations, each proved equal to a sequence of eBPF in
 and here the compiler finds the idiom in deployed bytecode and preserves its faults and its metering.
 
 \para{Verified compilers in general.} CompCert~\cite{compcert} and CakeML~\cite{cakeml} prove their compilers for all source programs,
-as we do on x86-64; on ARMv8-A a proved check of each program remains, in the tradition of translation validation~\cite{pnueli98}.
+and so do we.
 Barrière et al.\ verify a JIT with speculation on top of CompCert~\cite{barriere}, and SafeJIT~\cite{safejit} proves a
 speculating JavaScript engine never to crash, down to its executable, garbage collector and parser included. Ours says less about the
 runtime and more about the result. Fang~\cite{blockrace} leaves its compiler unproved and checks its output for each program, on
@@ -884,12 +905,14 @@ read-copy-update are known, and are used here in a new setting.
 repository, so others need a capture of their own to repeat it. No comparison covers forks beyond one rejected block, epoch
 boundaries, voting or block production, and neither system has voted on mainnet.
 
-\para{Versions.} The text describes \code{trjitt} at \code{721b759} and \code{emberdancer} at \code{9de28ef}, and the search of the region table
-(Appendix~\ref{app:overlap}) at \code{b8bef81} and \code{b49613f}, and the machine code of traces (Result~\ref{res:trace}) at \code{0d4f81f}. Measurements are from the
+\para{Versions.} The text describes \code{trjitt} at \code{c37bfea} and \code{emberdancer} at \code{9de28ef}, and the use of the search
+of the region table (Appendix~\ref{app:overlap}) at \code{b49613f}. Measurements are from the
 versions named in the reports they are quoted from; the replay of Table~\ref{replay} is older than the measures of
-Sections~\ref{users} and~\ref{token}.
+Sections~\ref{users} and~\ref{token}. Native code, traces and direct token transfers are options of the validator: as it comes, it
+interprets.
 
-\para{Trusted base.} A user relies on Lean's kernel and its compiler to C, the C compiler, two machine models, Firedancer, and the tested C
+\para{Trusted base.} A user relies on Lean's kernel and its compiler to C, 13 C functions in the place of Lean ones, the C compiler, two
+machine models and our additions to one of them, Firedancer, and the tested C
 runtime (Table~\ref{trust}). A wrong bank hash stops a validator from following the chain; if many ran the same faulty component they
 would fork together. The store of compiled code is executable, so whoever can write it controls the validator.
 

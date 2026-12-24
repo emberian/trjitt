@@ -475,7 +475,6 @@ import Trjitt.Backend.X64CallImage
 import Trjitt.Backend.X64DriverStubs
 import Trjitt.Backend.X64RunSlots
 import Trjitt.Backend.X64CompiledHelpers
-import Trjitt.Backend.X64WinTableWords
 import Trjitt.Backend.X64MemBetween
 import Trjitt.Backend.X64SingletonExit
 import Trjitt.Backend.X64EntryLive

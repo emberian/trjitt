@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64Sym
 import Trjitt.Backend.Arm64ReturnSites
 import Trjitt.Backend.Arm64OracleHost
 
@@ -170,13 +171,6 @@ theorem boundary_kept {st : PackedIrState} {vm : VmState} {n : Nat} {s t : ArmSt
     rw [hg _ a b c d, h.2.2 i]
     unfold VmState.getReg
     rw [hr]
-
-theorem atWord_kept {img : ByteArray} {i q : Nat} {s t : ArmState} (h : AtWord base img i s) (hp : t.program = s.program) (hpc : r .PC t = wordAddr base q) :
-    AtWord base img q t := by
-  refine ⟨fun k hk => ?_, hpc⟩
-  have := h.1 k hk
-  unfold fetch_inst at this ⊢
-  rw [hp]; exact this
 
 /-- A load that faulted. -/
 theorem Live.loadStop {st : PackedIrState} {vm : VmState} {n i q : Nat} {s t : ArmState} (h : Live ir plan env base sp ra fb st (n + 1) i s)

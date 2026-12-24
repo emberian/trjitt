@@ -116,6 +116,7 @@ theorem mapped_of_write {o₀ : Owner} (hm : GuestMapped ver env L m s) (hwf : E
       flat_wlen := fun rid hr => by
         rw [hf _ (by cases rid <;> decide), (hflatL rid).2.1, (hflatL rid).2.2]
         exact hm.flat_wlen rid hr
+      leave := fun e => hm.leave ((hf _ (by decide)).symm.trans e)
       flat_sync := ?_
       ext_count := by rw [hf _ (by decide), hextSz]; exact hm.ext_count
       ext_ptr := (hf _ (by decide)).trans hm.ext_ptr

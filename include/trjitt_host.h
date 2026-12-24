@@ -196,12 +196,14 @@ static inline void trjitt_host_guess_regions(TrjittNativeCtx *ctx) {
 }
 
 /* In `halt_pc` when native code starts: the image may answer `sol_memcpy_`, `sol_memmove_`,
- * `sol_memset_` and `sol_memcmp_` itself, without the callback. It does so on x86-64 (not in LAZY
- * fragments) when every slice lies inside one region with the access the call needs, no entry it
+ * `sol_memset_` and `sol_memcmp_` itself, without the callback. It does so on x86-64 and ARM64 (not in
+ * LAZY fragments) when every slice lies inside one region with the access the call needs, no entry it
  * writes to is pending copy-on-write, the operands of a copy do not overlap and the charge is the base
  * charge of 10 units; every other call reaches the callback as before. Proved: with this value the
  * image ends as the interpreter does if the callback would have answered those calls as the
- * built-in handler does (`X64OpSimCall.front_run`, `HostEnv.answers`).
+ * built-in handler does (`X64OpSimCall.front_run`, `Arm64SlowMem.syscallHelper`, `HostEnv.answers`).
+ * ARM64 also answers a `sol_memmove_` whose operands overlap, and wants the result of `sol_memcmp_` on
+ * the stack at a multiple of four.
  *
  * So set it only if the callback has the standard hashes and prices (10 units, 250 bytes a unit) and
  * needs no notice of these calls. Set it before every run: a halt overwrites it. Any other value,

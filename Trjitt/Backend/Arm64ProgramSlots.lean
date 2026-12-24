@@ -1607,8 +1607,9 @@ theorem At.syscall (X : Setting ir plan H base fb) (A : At ir plan env base sp r
   have rel := A.live.rel
   rw [hc.1] at rel
   obtain ⟨arena, o, I, F⟩ := A.live.inv
-  have help := X.cov.fits.syscallHelper (base := base) (by rw [(vers X).2]; exact X.cov.wf.noGaps) (X.cov.syscalls hpc hop') A.live.at'.1
-  rw [(vers X).1] at help
+  have help : ∀ s' : ArmState, CodeBuf.LoadedArm64 s' base (image ir plan) → HasWords base (fidWord ir plan 10) s' (syscallWords ir.version (fixedFrame4K ir.version plan.cfg)) := fun s' hl => by
+    have h := X.cov.fits.syscallHelper (base := base) (by rw [(vers X).2]; exact X.cov.wf.noGaps) (X.cov.syscalls hpc hop') hl
+    rw [(vers X).1] at h; exact h
   have hf : slotFaults (baseEnv ir plan).isInvalidCallImm false (ir.getSlot u.pc) = [(.sysAbort, .syscallAbort, faultKindNone, 0)] := by rw [hop]; rfl
   have O := syscall_slot_linked (emv := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) X.cov.reloc H hop' X.sysWf A.live.size hcu hpc
     A.live.cold rel A.blk.wf H'.size ext A.live.at' (by rw [← (vers X).1]; rw [← (vers X).1] at help; exact help) I

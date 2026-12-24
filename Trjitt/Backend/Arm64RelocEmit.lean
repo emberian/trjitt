@@ -138,6 +138,11 @@ instance {C T : UInt32 → Prop} {N : Nat} {a b c : CodeBuf} {p : Prop} [Decidab
 /-- Find the aims of an unfolded emitter: inference, or a case split first. -/
 macro "em" : tactic => `(tactic| ((try dsimp only); repeat' (first | infer_instance | split)))
 
+theorem em_arm64Words {C T : UInt32 → Prop} {N : Nat} (l : List (BitVec 32)) : ∀ b : CodeBuf, Em C T N b (b.emitArm64Words l) := by
+  induction l with
+  | nil => intro b; exact .refl b
+  | cons w l ih => intro b; exact (em_word b w).trans (ih _)
+
 section Inst
 variable {C T : UInt32 → Prop} {N : Nat} {a b : CodeBuf} [g : Em C T N a b]
 include g
@@ -207,8 +212,10 @@ instance (e : UInt32) (c : ExitCode) [Jmp C N e] : Em C T N a (emitEpEntry e b c
 instance (e o : UInt32) (pc : Nat) (z : Bool) [Jmp C N e] [Cnd C N o] : Em C T N a (emitStopEntry b e o pc z) := by unfold emitStopEntry; em
 instance : Em C T N a (emitCommonEpilogueToBuf b) := by unfold emitCommonEpilogueToBuf; em
 instance (v : Version) (c : AgaveConfig) (w : Bool) : Em C T N a (emitSlowMemHelperToBuf b v c w) := by unfold emitSlowMemHelperToBuf; em
-instance (v : Version) (c : AgaveConfig) : Em C T N a (emitSyscallHelperToBuf b v c) := by unfold emitSyscallHelperToBuf; em
 instance (w : Bool) : Em C T N a (emitArm64ExtFast b w) := by unfold emitArm64ExtFast emitArm64ExtSearch emitArm64GuessTry; em
+instance (l : List (BitVec 32)) : Em C T N a (b.emitArm64Words l) := g.trans (em_arm64Words l b)
+instance (f : Bool) : Em C T N a (Arm64MemRoutine.emitMemFront b f) := by unfold Arm64MemRoutine.emitMemFront; em
+instance (v : Version) (c : AgaveConfig) : Em C T N a (emitSyscallHelperToBuf b v c) := by unfold emitSyscallHelperToBuf; em
 instance (i t : UInt32) [Jmp C N t] : Em C T N a (emitArm64CompactIdxJump b i t) := by unfold emitArm64CompactIdxJump; em
 instance (i t : UInt32) [Jmp C N i] [Jmp C N t] : Em C T N a (emitArm64FaultTableHelper b i t) := by unfold emitArm64FaultTableHelper; em
 instance (i t : UInt32) [Jmp C N i] [Jmp C N t] : Em C T N a (emitArm64OocPureHelper b i t) := by unfold emitArm64OocPureHelper; em

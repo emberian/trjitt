@@ -424,6 +424,7 @@ import Trjitt.Backend.Arm64TxRun
 import Trjitt.Backend.Arm64TxRunUniversal
 import Trjitt.Backend.Arm64ColdAlu32
 import Trjitt.Backend.Arm64ColdWitness
+import Trjitt.Backend.Arm64MemWitness
 import Trjitt.Backend.Arm64ColdImage
 import Trjitt.Backend.Arm64ColdJump
 import Trjitt.Backend.Arm64ColdBranch

@@ -74,7 +74,7 @@ export TRJITT_OPT_PRESET=full     # or quick
 | `SBPF_JIT_BACKEND` | `agave` (default): the stock JIT of the same crate. `trjitt`. `interpreter`. `trjitt-sem`: the Lean semantics, very slow, for checking. |
 | `TRJITT_OPT_PRESET` | `full` (default) or `quick` for replay with everything compiled before the clock. `quick` compiles almost twice as fast. `lazy`, `compact` and `tiered` are for compiling inside the clock. |
 | `TRJITT_THREADS` | Threads per compilation. Set it to the cores you allow. |
-| `TRJITT_REGION_MEM=0` | Sends every memory syscall to Agave. On by default: the compiled program (on x86-64) or the library answers `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` as soon as Agave has charged a program its usual price once. |
+| `TRJITT_REGION_MEM=0` | Sends every memory syscall to Agave. On by default: the compiled program or the library answers `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` as soon as Agave has charged a program its usual price once. |
 | `TRJITT_PROFILE_DIR=DIR` | Lays programs out by the [block profiles](block-order.md) in `DIR`. `TRJITT_PROFILE_RUNS=n` makes them from the first `n` runs of each program, which are interpreted. |
 | `TRJITT_TRACK_MEMORY=0` | Switches off what the host patch uses. |
 | `TRJITT_STATS=1` | Counts VM runs. A locked instruction per run, so not while you measure. |

@@ -47,22 +47,6 @@ theorem read_image {env : HostEnv} {base : BitVec 64} {img : ByteArray} {M : Mem
   show ((v >>> (8 * (j / 8))).setWidth 8).getLsbD (j % 8) = _
   rw [BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight, decide_eq_true (by omega), Bool.true_and, Nat.div_add_mod]
 
-/-- What a run keeps: every register outside `S`. -/
-def Same (S : List (BitVec 5)) (G G' : Regs) : Prop := ∀ rn, rn ∉ S → G' rn = G rn
-
-theorem Same.trans {S : List (BitVec 5)} {G G' G'' : Regs} (h : Same S G G') (h' : Same S G' G'') : Same S G G'' :=
-  fun rn hn => (h' rn hn).trans (h rn hn)
-
-theorem Same.mono {S S' : List (BitVec 5)} {G G' : Regs} (h : Same S G G') (hs : ∀ x ∈ S, x ∈ S') : Same S' G G' := fun rn hn => h rn fun hm => hn (hs rn hm)
-
-theorem Same.refl (S : List (BitVec 5)) (G : Regs) : Same S G G := fun _ _ => rfl
-
-theorem Same.up {S : List (BitVec 5)} {G G' : Regs} (h : Same S G G') {rd : BitVec 5} (hd : rd ∈ S) (v : BitVec 64) : Same S G (up G' rd v) := fun rn hn => by
-  rw [up_ne _ _ (fun e => hn (by rw [e]; exact hd))]; exact h rn hn
-
-/-- Close a `Same` goal over a run's register writes. -/
-macro "same" : tactic => `(tactic| (repeat' (first | exact Same.refl _ _ | (refine Same.up ?_ (by decide) _))))
-
 theorem jcc_ne (a b : BitVec 64) : evalJcc64 .ne (.ofBitVec a) (.ofBitVec b) = !decide (a = b) := by
   show (UInt64.ofBitVec a != UInt64.ofBitVec b) = _
   by_cases h : a = b

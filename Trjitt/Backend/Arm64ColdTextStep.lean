@@ -391,13 +391,21 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     have g2 := g0.le
     have g3 := g0.hi
     have u31 : r (.GPR 31#5) u = sps - 16#64 := (A.on.gpr _).trans A.sp
-    have help := X.cov.fits.syscallHelper (base := base) (by rw [hv.2]; exact hwf.noGaps) hsc A.on.at'.1
-    rw [hv.1] at help
-    obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base (fidWord ir plan 10) fb.toNat (fixedFrame4K ir.version plan.cfg) u A.on.at'.2 A.on.err
-      (align_of A.on (by rw [show Sy.G _ 31#5 = _ from A.sp]; exact g0.align16)) help X.wf A.held.host.mapped A.held.host.fixed hz A.held.host.ready A.held.host.tables
+    have help : ∀ s' : ArmState, CodeBuf.LoadedArm64 s' base (image ir plan) → HasWords base (fidWord ir plan 10) s' (syscallWords ir.version (fixedFrame4K ir.version plan.cfg)) := fun s' hl => by
+      have h := X.cov.fits.syscallHelper (base := base) (by rw [hv.2]; exact hwf.noGaps) hsc hl
+      rw [hv.1] at h; exact h
+    have cu0 : 0 ≤ (syscallVm st).cu.toInt := by
+      show 0 ≤ (st.vm.cu - 1).toInt
+      have h1 : 0 < st.vm.cu.toInt := Int64.lt_iff_toInt_lt.mp (Int64.not_le.mp hcu)
+      have h2 := st.vm.cu.toInt_lt
+      have e1 : (1 : Int64).toInt = 1 := by decide
+      rw [Int64.toInt_sub, e1, Int.bmod_eq_of_le (by omega) (by omega)]
+      omega
+    obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base (image ir plan) (fidWord ir plan 10) fb.toNat (fixedFrame4K ir.version plan.cfg) u A.on.at'.2 A.on.err
+      (align_of A.on (by rw [show Sy.G _ 31#5 = _ from A.sp]; exact g0.align16)) A.on.at'.1 help X.wf A.held.host.mapped A.held.host.tables A.held.host.fixed hz A.held.host.ready
       ((A.on.gpr _).trans A.ctx) (congrArg BitVec.toNat ((A.on.gpr _).trans A.fb)) (by rw [u31, lines.sp16]; omega) (by rw [u31, lines.sp16]; omega) (by omega)
       (fun k => (A.on.gpr _).trans ((A.regs k.val k.isLt).trans (by
-        unfold regOf; rfl))) ((A.on.gpr _).trans A.cu) (by
+        unfold regOf; rfl))) ((A.on.gpr _).trans A.cu) cu0 (by
         rw [show r (.GPR xTmp1) u = _ from (A.on.gpr _).trans A.hash]
         apply BitVec.eq_of_toNat_eq
         have := hash.toBitVec.isLt
@@ -407,22 +415,20 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     have pair : Memory.read_bytes 16 (sps - 16#64) t4.mem = two lr (BitVec.ofNat 64 st.vm.pc) := by
       refine (read_keep (by decide) (by omega) fun x a b => ?_).trans A.pair
       exact B.above x (by rw [u31]; exact a) (by omega) (.inl (by omega))
-    have on4 := On.start B.err (⟨loadedArm64_of_program_eq A.on.at'.1 B.prog, by rw [B.pc, A.on.gpr]; exact A.ret⟩ : AtWord base (image ir plan) ks t4)
+    have on4 := On.start B.err (⟨B.loaded, by rw [B.pc, A.on.gpr]; exact A.ret⟩ : AtWord base (image ir plan) ks t4)
     obtain ⟨k5, t5, r5, G5, s5, l5, e5, q5⟩ := sys_back g0 A.code on4 t31 pair
-    have code4 : r (.GPR 13#5) t4 = BitVec.setWidth 64 (env.exitCode t4) := B.code
-    have res := B.result
-    have side := B.side
-    unfold SyscallResult at res
+    have res := B.done
+    unfold SysEnd at res
     have es : stepOpView ir sys (IrOpView.ofInsn (.callSyscall hash)) st true = (match sys hash (syscallVm st) with
         | .cont vm' => .cont (PackedIrState.clearWins vm' (!ir.isLeader vm'.pc))
         | .halt c vm' => .halt c { vm' with pc := st.vm.pc }) := by
       simp only [IrOpView.ofInsn, stepOpView, Bool.true_and]; rfl
     have key : ∀ k : Fin 11, sbpfGpr k.val ∉ ([13#5, 14#5, 30#5, 31#5] : List (BitVec 5)) ∧ k.val.toUInt8.toNat = k.val := by decide
     -- the registers and the meter behind the helper
-    have rel5 : ∀ {G' : Regs} {j : Nat} {u5 : ArmState} {vm' : VmState} {pc' : Nat}, On base (image ir plan) j ⟨G', noF, t4.mem⟩ u5 → Same [13#5, 14#5, 30#5, 31#5] (here t4).G G' → CtxHolds env vm' t4 →
+    have rel5 : ∀ {G' : Regs} {j : Nat} {u5 : ArmState} {vm' : VmState} {pc' : Nat}, On base (image ir plan) j ⟨G', noF, t4.mem⟩ u5 → Same [13#5, 14#5, 30#5, 31#5] (here t4).G G' → GuestIn vm' t4 →
         Boundary u5 { vm := { vm' with pc := pc' } } 0 := by
       intro G' j u5 vm' pc' on5 s5 hc
-      refine ⟨on5.err, (on5.gpr _).trans ((s5 _ (by decide)).trans (B.cu.trans (hc.2.trans (BitVec.sub_zero _).symm))), fun k => (on5.gpr _).trans ((s5 _ (key k).1).trans ((B.regs k).trans ((hc.1 k.val k.isLt).trans ?_)))⟩
+      refine ⟨on5.err, (on5.gpr _).trans ((s5 _ (by decide)).trans (hc.2.trans (BitVec.sub_zero _).symm)), fun k => (on5.gpr _).trans ((s5 _ (key k).1).trans ((hc.1 k).trans ?_))⟩
       show _ = (VmState.getReg { vm' with pc := pc' } k.val.toUInt8).toBitVec
       unfold VmState.getReg
       rw [(key k).2]
@@ -432,17 +438,16 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     cases hans : sys hash (syscallVm st) with
     | cont vm' =>
       rw [hans] at res es
-      obtain ⟨hec, hholds, L', hmap, hfix, hstk, -⟩ := res
+      obtain ⟨hec, hholds, hg', L', hmap, hfix, hstk, htabs, htop⟩ := res
       obtain ⟨hwf', hpc', hfr⟩ := X.sysWf.pcWf hash (syscallVm st) vm' hz hans
       have hpc' : vm'.pc = st.vm.pc + 1 := hpc'
-      have hg' : g' = .of vm' := side vm' hans
       subst hg'
-      obtain ⟨hz13, h13, on5⟩ := (q5.resolve_right fun h => h.1 (code4.trans (by rw [hec]; rfl)))
+      obtain ⟨hz13, h13, on5⟩ := (q5.resolve_right fun h => h.1 hec)
       have m5 : t5.mem = t4.mem := on5.mem
       have old5 : ∀ rn, rn ∉ ([13#5, 14#5, 30#5, 31#5] : List (BitVec 5)) → r (.GPR rn) t5 = r (.GPR rn) t4 := fun rn h => (on5.gpr rn).trans (s5 rn h)
       let st' : PackedIrState := PackedIrState.clearWins vm' (!ir.isLeader vm'.pc)
       have I' : MemInv ir.version (arenaOf arena0 L' st'.vm.mem) env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o0) st' t5 := by
-        refine memInv_rehost (st' := st') I0 ⟨hfix A.held.host.fixed, hmap.frame (fun _ _ a _ _ => congrFun m5 a) (fun _ _ => congrFun m5 _), (B.tables hec hmap).congr (fun x _ _ => congrFun m5 x), B.ready.congr X.wf (fun x _ => congrFun m5 x)⟩
+        refine memInv_rehost (st' := st') I0 ⟨hfix A.held.host.fixed, hmap.frame (fun _ _ a _ _ => congrFun m5 a) (fun _ _ => congrFun m5 _), htabs.congr (fun x _ _ => congrFun m5 x), B.ready.congr X.wf (fun x _ => congrFun m5 x)⟩
           (hstk.trans es0.symm) (hfr.trans ef0.symm) (fun x h1 h2 h3 => (congrFun m5 x).trans ((above5 x (by rw [← e31]; exact h1) h2 h3).trans (congrFun em0 x).symm)) ?_ ?_
         · intro rn hrn
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hrn
@@ -452,7 +457,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
           · exact (old5 _ (by decide)).trans ((B.gpr _ (by simp)).trans ((A.on.gpr _).trans (A.fb.trans I0.inv.fp.symm)))
           · exact (on5.gpr _).trans (l5.trans e30.symm)
           · exact (on5.gpr _).trans (e5.trans e31.symm)
-        · rw [old5 _ (by decide), B.top, show env.field64 t4 0x78 = L'.flatPtr .stack from hmap.flat_ptr .stack, show env.field64 t4 80 = (vm'.regs[10]!).toBitVec from hholds.1 10 (by decide), hv.1]
+        · rw [old5 _ (by decide), htop, hv.1]
           rfl
       have place : st'.vm.pc ≤ ir.numSlots ∧ (st'.vm.pc < ir.numSlots → ir.isLeader st'.vm.pc = true) := by
         show vm'.pc ≤ _ ∧ (vm'.pc < _ → ir.isLeader vm'.pc = true)
@@ -462,8 +467,8 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       exact .inl ⟨st', _, t6, hstep.trans es, (((stepN_oracle H _ run).trans r4).trans (stepN_oracle H _ r5)).trans r6, (X.sysWf.stack hans).2, S⟩
     | halt code vm' =>
       rw [hans] at res es
-      obtain ⟨hec, hcode, hholds, _⟩ := res
-      obtain ⟨hz13, h14, on5⟩ := (q5.resolve_left fun h => hec (zext32_eq_zero.mp ((show r (.GPR 13#5) t4 = _ from code4).symm.trans h.1)))
+      obtain ⟨hx13, hec, hcode, hholds⟩ := res
+      obtain ⟨hz13, h14, on5⟩ := (q5.resolve_left fun h => hec (zext32_eq_zero.mp ((show r (.GPR 13#5) t4 = _ from hx13).symm.trans h.1)))
       refine fin (hstep.trans es) (fun _ ha => by
         simp only [AtExit, hcold, hl, hd, Bool.not_false, Bool.and_self, ↓reduceIte] at ha
         cases ha) ?_

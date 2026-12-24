@@ -72,7 +72,7 @@ theorem syscall_slot_linked (R : relocOk cb offs = true) (H : HostCallContract i
     (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : Boundary s st 1) (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.callSyscall hash)) cb) (hat : AtWord base img i s)
-    (hh : HasWords base (wordOf offs emv.helperSyscall) s (syscallWords ir.version fixed))
+    (hh : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HasWords base (wordOf offs emv.helperSyscall) s (syscallWords ir.version fixed))
     (I : MemInv ir.version arena env fixed calls fb ret st s) :
     SyscallOutcome H base img ir arena fixed calls fb ret st s hash
       (i + measureOpWords emv st.vm.pc (.callSyscall hash)) (wordOf offs (emv.syscallAbortOf st.vm.pc)) := by

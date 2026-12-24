@@ -182,6 +182,7 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
     refine
       { hm with
         rodata_vaddr := ?_
+        leave := fun e => hm.leave ((field 8 0xC0 (by decide)).symm.trans e)
         flat_ptr := fun rid => (field 8 _ (by cases rid <;> decide)).trans (hm.flat_ptr rid)
         flat_len := fun rid => (field 8 _ (by cases rid <;> decide)).trans (hm.flat_len rid)
         flat_wptr := fun rid hr => (field 8 _ (by cases rid <;> decide)).trans (hm.flat_wptr rid hr)
@@ -311,22 +312,24 @@ theorem takes_transfer {v v' : UInt64} {width width' c : Nat} {cu cu' : BitVec 6
   exact ⟨⟨by rw [e2]; exact ht.lt, by rw [ec]; exact ht.write, by rw [ec]; exact ht.lo, by rw [ec]; exact ht.hi⟩, e1, ec⟩
 
 /-- **A host that serves every fault it can and refuses the rest**, for the default syscall handler. -/
-def servingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) : HostCallContract ver env defaultSyscallHandler where
+def servingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler) :
+    HostCallContract ver env defaultSyscallHandler where
+  mem := hmem
   call s g t g' := g' = g ∧
     ((∃ L m v width cu c, FaultEntry ver env L m v width cu s ∧ Takes L m v width c ∧
         t = servedState env L.extPtr c (L.ext c).flags s) ∨
-      (¬ CanTake ver env s ∧ (refusingHost ver env hw).call s g t g'))
+      (¬ CanTake ver env s ∧ (refusingHost ver env hw hmem).call s g t g'))
   canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestExtStoreOk m v width → CanTake ver env s
   aapcs := by
     rintro s g t g' ⟨_, ⟨L, m, v, width, cu, c, he, ht, rfl⟩ | ⟨_, h⟩⟩
     · exact served_aapcs hw he ht
-    · exact (refusingHost ver env hw).aapcs h
+    · exact (refusingHost ver env hw hmem).aapcs h
   fault_sound := by
     rintro s g t g' L m v width cu ⟨hg, ⟨L1, m1, v1, w1, cu1, c, he1, ht1, rfl⟩ | ⟨_, h⟩⟩ he
     · obtain ⟨ht, e1, e2⟩ := takes_transfer he1 ht1 he
       rw [← e1, ← e2]
       exact ⟨(served_result hw he ht).1, hg⟩
-    · exact (refusingHost ver env hw).fault_sound h he
+    · exact (refusingHost ver env hw hmem).fault_sound h he
   fault_live := by
     rintro s g t g' L m v width cu ⟨hg, ⟨L1, m1, v1, w1, cu1, c, he1, ht1, rfl⟩ | ⟨hno, _⟩⟩ he hok hs
     · obtain ⟨ht, e1, e2⟩ := takes_transfer he1 ht1 he
@@ -337,27 +340,28 @@ def servingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) : HostCallContr
     rintro s t g' L vm hash ⟨hg, ⟨L1, m1, v1, w1, cu1, c, he1, _⟩ | ⟨_, h⟩⟩ he
     · have := he1.kind.symm.trans he.kind
       exact absurd this (by decide)
-    · exact (refusingHost ver env hw).sys_sound h he
+    · exact (refusingHost ver env hw hmem).sys_sound h he
   returns := by
     intro s g h
     by_cases hc : CanTake ver env s
     · obtain ⟨L, m, v, width, cu, c, he, ht⟩ := hc
       exact ⟨_, g, rfl, .inl ⟨L, m, v, width, cu, c, he, ht, rfl⟩⟩
-    · obtain ⟨t, g', h⟩ := (refusingHost ver env hw).returns h
+    · obtain ⟨t, g', h⟩ := (refusingHost ver env hw hmem).returns h
       have hg : g' = g := h.2.2
       exact ⟨t, g', hg, .inr ⟨hc, h⟩⟩
 
 /-- **The contract and the promise the store slots ask for are met together.** -/
-theorem servingHost_serves (ver : Version) (env : HostEnv) (hw : EnvWf env) : ServesFaults (servingHost ver env hw) := by
+theorem servingHost_serves (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler) :
+    ServesFaults (servingHost ver env hw hmem) := by
   intro L m v width cu u hL he L' m' v' width' cu' he' hok
   obtain ⟨_, e2, e3⟩ := table_unique he.mapped he'.mapped
   obtain ⟨c, hc⟩ := takes_of_ok he'.mapped (fun i hi => by rw [e3 i (by omega)]; exact hL i (by omega)) hok
   exact ⟨L', m', v', width', cu', c, he', hc⟩
 
 /-- A call at a fault the guest accepts returns with exit code 0. -/
-theorem servingHost_live {hw : EnvWf env} {v : UInt64} {width : Nat} {cu : BitVec 64} (hL : L.Fixed m)
+theorem servingHost_live {hw : EnvWf env} {hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler} {v : UInt64} {width : Nat} {cu : BitVec 64} (hL : L.Fixed m)
     (he : FaultEntry ver env L m v width cu s) (hok : GuestExtStoreOk m v width) (g : HostSide) :
-    ∃ t, (servingHost ver env hw).call s g t g ∧ env.exitCode t = 0 := by
+    ∃ t, (servingHost ver env hw hmem).call s g t g ∧ env.exitCode t = 0 := by
   obtain ⟨c, hc⟩ := takes_of_ok he.mapped hL hok
   exact ⟨_, ⟨rfl, .inl ⟨L, m, v, width, cu, c, he, hc, rfl⟩⟩, (served_result hw he hc).2⟩
 

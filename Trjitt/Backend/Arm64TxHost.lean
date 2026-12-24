@@ -122,6 +122,7 @@ theorem mapped_same (h : GuestMapped ver env L m s) (e : SameMem m n) : GuestMap
       rodata_nowrap := by rw [← e.rodata]; exact h.rodata_nowrap
       rodata_low := by rw [← e.rodata]; exact h.rodata_low
       rodata_size := by rw [← e.rodata]; exact h.rodata_size
+      leave := h.leave
       flat_ptr := h.flat_ptr
       flat_len := fun rid => by rw [hd rid]; exact h.flat_len rid
       flat_wptr := h.flat_wptr
@@ -357,6 +358,7 @@ theorem after_mapped (hwf : EnvWf env) {t : ArmState} (ht : t.mem = afterMem L m
       rodata_nowrap := by rw [hw.rodata]; exact hm.rodata_nowrap
       rodata_low := by rw [hw.rodata]; exact hm.rodata_low
       rodata_size := by rw [hw.rodata]; exact hm.rodata_size
+      leave := fun e => hm.leave ((fld _ (by decide)).symm.trans e)
       flat_ptr := fun rid => (fld _ (by cases rid <;> decide)).trans (hm.flat_ptr rid)
       flat_len := fun rid => by rw [(hw.flat rid).size]; exact (fld _ (by cases rid <;> decide)).trans (hm.flat_len rid)
       flat_wptr := fun rid hr => (fld _ (by cases rid <;> decide)).trans (hm.flat_wptr rid hr)
@@ -467,7 +469,9 @@ theorem answer_exists (hwf : EnvWf env) {hash : UInt32} {vm vm' : VmState} (he :
   · exact h.congr hwf fun x hx => off fun sp hsp => he.mapped.ready_apart hx hsp
 
 /-- **A host for every handler that writes guest memory.** -/
-def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemorySyscalls sys) : HostCallContract ver env sys where
+def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemorySyscalls sys)
+    (hmem : env.answers = true → MemSyscalls.BuiltinMem sys := by exact fun h => (Bool.false_ne_true h).elim) : HostCallContract ver env sys where
+  mem := hmem
   call s g t g' := AapcsReturn env s t ∧
     (∀ L m v width cu, FaultEntry ver env L m v width cu s → FaultResult ver env L m v width cu s t ∧ g' = g) ∧
     (∀ L vm hash, SyscallEntry ver env L vm hash s → g = .of vm → SyscallResult ver env sys L vm hash t ∧ SideResult sys vm hash g') ∧
@@ -483,7 +487,7 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
       fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
     rcases h with ⟨L0, m0, v0, w0, cu0, he0⟩ | ⟨L0, vm0, hash0, he0, hg⟩
     · -- a store fault is served as for any other handler
-      obtain ⟨t, g', h1, h2, -, h4⟩ := (registerHost ver env hwf defaultSyscallHandler_registerSyscalls).returns (s := s) (g := g) (.inl ⟨L0, m0, v0, w0, cu0, he0⟩)
+      obtain ⟨t, g', h1, h2, -, h4⟩ := registerCall_returns hwf defaultSyscallHandler_registerSyscalls (s := s) (g := g) (.inl ⟨L0, m0, v0, w0, cu0, he0⟩)
       exact ⟨t, g', h1, h2, fun _ _ _ he _ => split he0 he, h4⟩
     · have nofault : ¬ CanTake ver env s := fun ⟨_, _, _, _, _, _, he, _⟩ => split he he0
       -- every guest this state may stand for gets the same answer
@@ -536,8 +540,9 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
           rw [hv]
           exact ⟨by rw [h2]; exact exitCode_ne_zero hne, fun _ => h2, holds_of_agree h3 r1 r2, L1, mapped_same h6 r3⟩
 
-theorem memoryHost_serves (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemorySyscalls sys) : ServesFaults (memoryHost ver env hwf hsys) :=
-  registerHost_serves ver env hwf defaultSyscallHandler_registerSyscalls
+theorem memoryHost_serves (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemorySyscalls sys)
+    (hmem : env.answers = true → MemSyscalls.BuiltinMem sys := by exact fun h => (Bool.false_ne_true h).elim) : ServesFaults (memoryHost ver env hwf hsys hmem) :=
+  takes_served
 
 #trjitt_verify_axioms sameMem_of_mapped
 #trjitt_verify_axioms after_mapped

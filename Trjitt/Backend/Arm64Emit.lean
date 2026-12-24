@@ -12,6 +12,7 @@ import Trjitt.Backend.ColdOp
 import Trjitt.Backend.MacroStop
 import Trjitt.Backend.X64Replay
 import Trjitt.Backend.Arm64ColdStepper
+import Trjitt.Backend.Arm64MemRoutine
 
 /-!
 # Single-Pass Closed-Form `CodeBuf` ARMv8-A Compiler (`Trjitt.Backend.Arm64Emit`)
@@ -1130,10 +1131,12 @@ def emitSlowMemHelperToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (is
 
 /-- Emit shared register-aware syscall helper (`helperSyscall`).
     - Input: `xTmp1 = syscall hash`.
+    - `emitMemFront` answers memory syscalls in the image where the host allows it; what it refuses goes on here.
     - Saves `r0..r10` & `xCu` into `TrjittNativeCtx`, writes `syscall_id` (`+0x64`) and `exit_code := 0` (`+0x60`),
       invokes `ctx->syscall_trampoline(ctx)` (`+0xB0`), reloads `r0..r10`, `xCu`, `xFrameTop`, and returns
       `xTmp1 = ctx->exit_code` via `RET`! -/
 def emitSyscallHelperToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) : CodeBuf :=
+  let b := Arm64MemRoutine.emitMemFront b (fixedFrame4K ver cfg)
   -- Opt-in native leaf. x13 retains the hash on a miss (C=0).
   let b := b.emitArm64Word (encodeLdr64 xTmp2 xCtx 33#12)
   let b := b.emitArm64Word (encodeAddsImm64 31#5 xTmp2 1#12)

@@ -46,9 +46,15 @@ static uint8_t *at(TrjittNativeCtx *c, uint64_t va, uint64_t n, int store) {
 
 static int direct(TrjittNativeCtx *c, uint32_t id, const uint64_t *r) { /* what the image promises to answer */
     uint64_t n = r[3];
+#if defined(__aarch64__)
+    const uint64_t least = 1U; /* bytes a compare or a fill needs */
+    if (id == MEMMOVE && n && n < 2750U && c->cu >= 10 && at(c, r[1], n, 1) && at(c, r[2], n, 0)) return 1; /* overlapping, too */
+#else
+    const uint64_t least = 8U;
+#endif
     if (n == 0U || n >= 2750U || c->cu < 10) return 0;
-    if (id == MEMCMP) return n >= 8U && (r[4] >> 32) == 2U && (r[4] & 3U) == 0U && at(c, r[4], 4U, 1) && at(c, r[1], n, 0) && at(c, r[2], n, 0);
-    if (id == MEMSET) return n >= 8U && at(c, r[1], n, 1);
+    if (id == MEMCMP) return n >= least && (r[4] >> 32) == 2U && (r[4] & 3U) == 0U && at(c, r[4], 4U, 1) && at(c, r[1], n, 0) && at(c, r[2], n, 0);
+    if (id == MEMSET) return n >= least && at(c, r[1], n, 1);
     return at(c, r[1], n, 1) && at(c, r[2], n, 0) && (r[1] >= r[2] ? r[1] - r[2] : r[2] - r[1]) >= n;
 }
 

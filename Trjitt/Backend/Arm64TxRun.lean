@@ -50,7 +50,7 @@ structure TxPlacement where
 def imageFrom (base : BitVec 64) (img : ByteArray) : Memory := fun x =>
   if base.toNat ≤ x.toNat ∧ x.toNat < base.toNat + img.size then (img.get! (x.toNat - base.toNat)).toBitVec else 0#8
 
-def TxPlacement.env (P : TxPlacement) (img : ByteArray) : HostEnv := ⟨P.ctx, ⟨P.code, img.size⟩, ⟨P.native, P.nativeLen⟩, imageFrom P.code img⟩
+def TxPlacement.env (P : TxPlacement) (img : ByteArray) : HostEnv := ⟨P.ctx, ⟨P.code, img.size⟩, ⟨P.native, P.nativeLen⟩, imageFrom P.code img, false⟩
 
 /-- Context, native stack and image. -/
 def TxPlacement.own (P : TxPlacement) (img : ByteArray) : List HostSpan := [⟨P.ctx, 0x918⟩, ⟨P.native, P.nativeLen⟩, ⟨P.code, img.size⟩]
@@ -218,6 +218,7 @@ theorem tx_mapped (hm : TxMem ver vm.mem) (hP : P.Wf img cfg vm.mem) :
   refine
     { flat_vaddr := fun rid hr => ?_, flat_size := fun rid _ => hm.size rid, rodata_vaddr := ?_, rodata_ro := hm.ro
       rodata_nowrap := Nat.le_trans hm.low (by decide), rodata_low := hm.low, rodata_size := hm.size .rodata
+      leave := fun h => absurd (Eq.trans (show (0#64 : BitVec 64) = _ from rfl) ((w (k := 24) (by decide)).symm.trans h)) (show ¬ (0#64 = memLeaveWord) by decide)
       flat_ptr := fun rid => ?_, flat_len := fun rid => ?_, flat_wptr := fun rid hr => ?_, flat_wlen := fun rid hr => ?_
       flat_sync := fun rid i hi => tx_owner hP (o := .flat rid) trivial hi, ext_count := w (k := 34) (by decide), ext_ptr := w (k := 33) (by decide)
       ext_ptr_ne := fun hn => hP.nonnull .table (mem_owners.mpr trivial) (show 32 * vm.mem.extRegions.size ≠ 0 by omega)

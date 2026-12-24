@@ -111,88 +111,101 @@ theorem holds_of_agree {vm1 vm2 : VmState} (h : CtxHolds env vm1 s) (hr : ∀ i,
     (hc : vm1.cu = vm2.cu) : CtxHolds env vm2 s :=
   ⟨fun i hi => by rw [← hr i hi]; exact h.1 i hi, by rw [← hc]; exact h.2⟩
 
-/-- **A host for every register-only handler.** -/
-def registerHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : RegisterSyscalls sys) : HostCallContract ver env sys where
-  call s g t g' := AapcsReturn env s t ∧
+/-- What one call of such a host does: a fault is served or refused, a syscall gets the handler's answer. -/
+abbrev RegisterCall (ver : Version) (env : HostEnv) (sys : SyscallHandler) (s : ArmState) (g : HostSide) (t : ArmState) (g' : HostSide) : Prop :=
+  AapcsReturn env s t ∧
     (∀ L m v width cu, FaultEntry ver env L m v width cu s → FaultResult ver env L m v width cu s t ∧ g' = g) ∧
     (∀ L vm hash, SyscallEntry ver env L vm hash s → g = .of vm → SyscallResult ver env sys L vm hash t ∧ SideResult sys vm hash g') ∧
     (CanTake ver env s → env.exitCode t = 0)
+
+theorem registerCall_returns (hw : EnvWf env) (hsys : RegisterSyscalls sys) : ∀ {s : ArmState} {g : HostSide},
+    ((∃ L m vaddr width cu, FaultEntry ver env L m vaddr width cu s) ∨ (∃ L vm hash, SyscallEntry ver env L vm hash s ∧ g = .of vm)) → ∃ t g', RegisterCall ver env sys s g t g' := by
+  intro s g h
+  -- a state is a fault or a syscall, not both
+  have split : ∀ {L m v width cu L' vm hash} {P : Prop}, FaultEntry ver env L m v width cu s →
+      SyscallEntry ver env L' vm hash s → P := fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
+  by_cases hc : CanTake ver env s
+  · obtain ⟨L, m, v, width, cu, c, he, ht⟩ := id hc
+    refine ⟨_, g, served_aapcs hw he ht, fun L' m' v' width' cu' he' => ?_, fun _ _ _ he' _ => split he he', fun _ => (served_result hw he ht).2⟩
+    obtain ⟨ht', e1, e2⟩ := takes_transfer he ht he'
+    rw [← e1, ← e2]
+    exact ⟨(served_result hw he' ht').1, rfl⟩
+  rcases h with ⟨L0, m0, v0, w0, cu0, he0⟩ | ⟨L0, vm0, hash0, he0, hg⟩
+  · refine ⟨refuseState env s, g, refuse_aapcs hw he0.abi, fun L m v width cu he => ?_, fun _ _ _ he' _ => split he0 he', fun h => absurd h hc⟩
+    refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw s (.inl (by omega)), L, rfl, refuse_mapped hw he.mapped, id, fun h0 => ?_⟩, rfl⟩
+    rw [refuse_exit hw] at h0
+    exact absurd h0 (by decide)
+  · -- every guest this entry state may stand for gets the same answer
+    have same : ∀ {L vm hash}, SyscallEntry ver env L vm hash s → SameAnswer (sys hash0 vm0) (sys hash vm) := fun he => by
+      obtain ⟨hr, hcu⟩ := holds_agree he0.holds he.holds
+      rw [← UInt32.toBitVec_inj.mp (he0.id.symm.trans he.id)]
+      exact hsys.visible hash0 vm0 _ hr hcu
+    cases ho : sys hash0 vm0 with
+    | cont vm' =>
+      refine ⟨answerState env vm' 0 s, g, answer_aapcs hw he0.abi, fun _ _ _ _ _ he => split he he0, fun L vm hash he hg' => ?_,
+        fun h => absurd h hc⟩
+      have hs := same he
+      have hq := hsys.quiet hash vm
+      rw [ho] at hs
+      cases hv : sys hash vm with
+      | halt c vm2 => rw [hv] at hs; exact hs.elim
+      | cont vm2 =>
+        rw [hv] at hs hq
+        refine ⟨?_, fun vm3 h3 => ?_⟩
+        · unfold SyscallResult
+          rw [hv]
+          refine ⟨answer_exit hw, holds_of_agree (answer_holds hw) hs.1 hs.2, L, ?_, ?_, rfl, fun _ => ⟨rfl, fun _ => ?_⟩⟩
+          · rw [hq.1]; exact answer_mapped hw he.mapped
+          · rw [hq.1]; exact id
+          · rw [hq.1]; exact ⟨rfl, rfl, rfl⟩
+        · rw [hv] at h3
+          injection h3 with h3
+          subst h3
+          rw [hg']
+          unfold HostSide.of
+          rw [hq.2.1, hq.2.2]
+    | halt c vm' =>
+      refine ⟨answerState env vm' c.toUInt32.toBitVec s, g, answer_aapcs hw he0.abi, fun _ _ _ _ _ he => split he he0,
+        fun L vm hash he _ => ?_, fun h => absurd h hc⟩
+      have hs := same he
+      have hq := hsys.quiet hash vm
+      rw [ho] at hs
+      cases hv : sys hash vm with
+      | cont vm2 => rw [hv] at hs; exact hs.elim
+      | halt c2 vm2 =>
+        rw [hv] at hs hq
+        obtain ⟨rfl, hr, hcu⟩ := hs
+        refine ⟨?_, fun vm3 h3 => by rw [hv] at h3; cases h3⟩
+        unfold SyscallResult
+        rw [hv]
+        have hx : env.exitCode (answerState env vm' c.toUInt32.toBitVec s) = c.toUInt32.toBitVec := answer_exit hw
+        refine ⟨by rw [hx]; exact exitCode_ne_zero hq.1, fun _ => hx, holds_of_agree (answer_holds hw) hr hcu, L, ?_⟩
+        rw [hq.2]
+        exact answer_mapped hw he.mapped
+
+/-- A store in a guest without growing regions can be served. -/
+theorem takes_served : ∀ (L : HostLayout) (m : GuestMem) (v : UInt64) (width : Nat) (cu : BitVec 64) (u : ArmState), L.Fixed m → FaultEntry ver env L m v width cu u →
+    ∀ L m v width cu, FaultEntry ver env L m v width cu u → GuestExtStoreOk m v width → CanTake ver env u := by
+  intro L m v width cu u hL he L' m' v' width' cu' he' hok
+  obtain ⟨_, e2, e3⟩ := table_unique he.mapped he'.mapped
+  obtain ⟨c, hc⟩ := takes_of_ok he'.mapped (fun i hi => by rw [e3 i (by omega)]; exact hL i (by omega)) hok
+  exact ⟨L', m', v', width', cu', c, he', hc⟩
+
+/-- **A host for every register-only handler.** -/
+def registerHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : RegisterSyscalls sys)
+    (hmem : env.answers = true → MemSyscalls.BuiltinMem sys := by exact fun h => (Bool.false_ne_true h).elim) : HostCallContract ver env sys where
+  call := RegisterCall ver env sys
+  mem := hmem
   canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestExtStoreOk m v width → CanTake ver env s
   aapcs h := h.1
   fault_sound h he := h.2.1 _ _ _ _ _ he
   fault_live h he hok hs := h.2.2.2 (hs _ _ _ _ _ he hok)
   sys_sound h he := h.2.2.1 _ _ _ he rfl
-  returns := by
-    intro s g h
-    -- a state is a fault or a syscall, not both
-    have split : ∀ {L m v width cu L' vm hash} {P : Prop}, FaultEntry ver env L m v width cu s →
-        SyscallEntry ver env L' vm hash s → P := fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
-    by_cases hc : CanTake ver env s
-    · obtain ⟨L, m, v, width, cu, c, he, ht⟩ := id hc
-      refine ⟨_, g, served_aapcs hw he ht, fun L' m' v' width' cu' he' => ?_, fun _ _ _ he' _ => split he he', fun _ => (served_result hw he ht).2⟩
-      obtain ⟨ht', e1, e2⟩ := takes_transfer he ht he'
-      rw [← e1, ← e2]
-      exact ⟨(served_result hw he' ht').1, rfl⟩
-    rcases h with ⟨L0, m0, v0, w0, cu0, he0⟩ | ⟨L0, vm0, hash0, he0, hg⟩
-    · refine ⟨refuseState env s, g, refuse_aapcs hw he0.abi, fun L m v width cu he => ?_, fun _ _ _ he' _ => split he0 he', fun h => absurd h hc⟩
-      refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw s (.inl (by omega)), L, rfl, refuse_mapped hw he.mapped, id, fun h0 => ?_⟩, rfl⟩
-      rw [refuse_exit hw] at h0
-      exact absurd h0 (by decide)
-    · -- every guest this entry state may stand for gets the same answer
-      have same : ∀ {L vm hash}, SyscallEntry ver env L vm hash s → SameAnswer (sys hash0 vm0) (sys hash vm) := fun he => by
-        obtain ⟨hr, hcu⟩ := holds_agree he0.holds he.holds
-        rw [← UInt32.toBitVec_inj.mp (he0.id.symm.trans he.id)]
-        exact hsys.visible hash0 vm0 _ hr hcu
-      cases ho : sys hash0 vm0 with
-      | cont vm' =>
-        refine ⟨answerState env vm' 0 s, g, answer_aapcs hw he0.abi, fun _ _ _ _ _ he => split he he0, fun L vm hash he hg' => ?_,
-          fun h => absurd h hc⟩
-        have hs := same he
-        have hq := hsys.quiet hash vm
-        rw [ho] at hs
-        cases hv : sys hash vm with
-        | halt c vm2 => rw [hv] at hs; exact hs.elim
-        | cont vm2 =>
-          rw [hv] at hs hq
-          refine ⟨?_, fun vm3 h3 => ?_⟩
-          · unfold SyscallResult
-            rw [hv]
-            refine ⟨answer_exit hw, holds_of_agree (answer_holds hw) hs.1 hs.2, L, ?_, ?_, rfl, fun _ => ⟨rfl, fun _ => ?_⟩⟩
-            · rw [hq.1]; exact answer_mapped hw he.mapped
-            · rw [hq.1]; exact id
-            · rw [hq.1]; exact ⟨rfl, rfl, rfl⟩
-          · rw [hv] at h3
-            injection h3 with h3
-            subst h3
-            rw [hg']
-            unfold HostSide.of
-            rw [hq.2.1, hq.2.2]
-      | halt c vm' =>
-        refine ⟨answerState env vm' c.toUInt32.toBitVec s, g, answer_aapcs hw he0.abi, fun _ _ _ _ _ he => split he he0,
-          fun L vm hash he _ => ?_, fun h => absurd h hc⟩
-        have hs := same he
-        have hq := hsys.quiet hash vm
-        rw [ho] at hs
-        cases hv : sys hash vm with
-        | cont vm2 => rw [hv] at hs; exact hs.elim
-        | halt c2 vm2 =>
-          rw [hv] at hs hq
-          obtain ⟨rfl, hr, hcu⟩ := hs
-          refine ⟨?_, fun vm3 h3 => by rw [hv] at h3; cases h3⟩
-          unfold SyscallResult
-          rw [hv]
-          have hx : env.exitCode (answerState env vm' c.toUInt32.toBitVec s) = c.toUInt32.toBitVec := answer_exit hw
-          refine ⟨by rw [hx]; exact exitCode_ne_zero hq.1, fun _ => hx, holds_of_agree (answer_holds hw) hr hcu, L, ?_⟩
-          rw [hq.2]
-          exact answer_mapped hw he.mapped
+  returns := registerCall_returns hw hsys
 
 /-- It keeps the promise the store slots ask for. -/
-theorem registerHost_serves (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : RegisterSyscalls sys) :
-    ServesFaults (registerHost ver env hw hsys) := by
-  intro L m v width cu u hL he L' m' v' width' cu' he' hok
-  obtain ⟨_, e2, e3⟩ := table_unique he.mapped he'.mapped
-  obtain ⟨c, hc⟩ := takes_of_ok he'.mapped (fun i hi => by rw [e3 i (by omega)]; exact hL i (by omega)) hok
-  exact ⟨L', m', v', width', cu', c, he', hc⟩
+theorem registerHost_serves (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : RegisterSyscalls sys)
+    (hmem : env.answers = true → MemSyscalls.BuiltinMem sys := by exact fun h => (Bool.false_ne_true h).elim) : ServesFaults (registerHost ver env hw hsys hmem) := takes_served
 
 /-- A handler that continues: it charges one unit. -/
 def chargeOne : SyscallHandler := fun _ vm => .cont { vm with cu := vm.cu - 1 }

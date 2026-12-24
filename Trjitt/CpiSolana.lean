@@ -435,7 +435,7 @@ theorem starts (h : ∀ i : Fin t.programs.size, t.programs[i].Ok) : Starts (fun
 
 /-- The runtime's own syscalls and store faults on x86-64, by a host that exists. -/
 abbrev hosts_x64 (arch : X64Arch) (t : Transaction) : X64.Hosts arch (fun c : Invocation t => c.program.program) (runtime t) := fun _ c _ => X64HostOracle.memoryHost _ _ _ (own_memory c)
-abbrev hosts_arm64 (t : Transaction) : Arm64.Hosts (fun c : Invocation t => c.program.program) (runtime t) := fun _ c _ hw => Arm64SlowMem.memoryHost _ _ hw (own_memory c)
+abbrev hosts_arm64 (t : Transaction) : Arm64.Hosts (fun c : Invocation t => c.program.program) (runtime t) := fun _ c _ hw hb => Arm64SlowMem.memoryHost _ _ hw (own_memory c) hb
 
 /-- **A Solana program and the programs it calls, compiled for x86-64.** What is asked of the programs is that they are deployed as Solana does and that every image is below
     715 MB. An invocation that begins in state `vm` on `fuel - 1` units at most, with calls at most `d` deep, ends in native code as on the reference interpreter. Solana allows
@@ -462,9 +462,9 @@ theorem solana_arm64 (ok : ∀ i : Fin t.programs.size, t.programs[i].Ok) (made 
       Reads (Arm64AdequacyBundle.readExitCode p m') (Arm64AdequacyBundle.readRemCu p m') (Arm64AdequacyBundle.readHaltPc p m') (Arm64AdequacyBundle.readRetR0 p m') code vmF ∧
       (code = .ok → Arm64ProgramSim.HostReads env vmF.mem m'.1 ∧ m'.2 = .of vmF) := by
   have Z : Arm64.Setting (fun c : Invocation t => c.program.program) (runtime t) (hosts_arm64 t) :=
-    ⟨runtime_wf t, starts ok, fun _ c _ _ => Arm64SlowMem.memoryHost_serves _ _ _ (own_memory c), fun c => made c.index⟩
-  obtain ⟨p, env, m, C⟩ := Arm64.enter c.program.program B
-  obtain ⟨k, m', -, h1, h2, h3, h4⟩ := cpi_image_arm64 Z d c B.start C hf hrun
+    ⟨runtime_wf t, starts ok, fun _ c _ _ hb => Arm64SlowMem.memoryHost_serves _ _ _ (own_memory c) hb, fun c => made c.index⟩
+  obtain ⟨p, env, m, quiet, C⟩ := Arm64.enter c.program.program B
+  obtain ⟨k, m', -, h1, h2, h3, h4⟩ := cpi_image_arm64 Z d c (fun h => by rw [quiet] at h; cases h) B.start C hf hrun
   exact ⟨p, env, m, m', k, C, h1, h2, h3, h4⟩
 
 #trjitt_verify_axioms runtime_wf

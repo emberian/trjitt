@@ -412,8 +412,9 @@ structure Called (s : Arm64Site) (env : HostEnv) (p : Program) (vm : VmState) (m
 section
 variable {γ : Type} (X : γ → Program) (K : Runtime γ)
 
-/-- The runtime's own syscalls and store faults: for every invocation and placement a host that meets the contract. -/
-abbrev Hosts : Type := ∀ (d : Nat) (c : γ) (env : HostEnv), EnvWf env → HostCallContract (X c).text.ver env (K.base d c)
+/-- The runtime's own syscalls and store faults: for every invocation and placement a host that meets the contract. Where it lets an image answer memory
+    syscalls itself (`answers`), its own have to be the built-in ones. -/
+abbrev Hosts : Type := ∀ (d : Nat) (c : γ) (env : HostEnv), EnvWf env → (env.answers = true → MemSyscalls.BuiltinMem (K.base d c)) → HostCallContract (X c).text.ver env (K.base d c)
 
 /-- The callback is for a syscall that calls a program. -/
 def Invokes (env : HostEnv) (s : ArmState) : Prop := env.faultKind s = 0 ∧ K.calls (.ofBitVec (env.syscallId s)) = true
@@ -430,10 +431,10 @@ def Gives (c : γ) (env : HostEnv) (L : HostLayout) (vm : VmState) (h : UInt32) 
     program is answered by what a run of that program's image leaves in the machine it ran on. -/
 def answers (R : Hosts X K) : Nat → γ → HostEnv → ArmState → HostSide → ArmState → HostSide → Prop
   | 0, c, env => fun s g t g' =>
-    (¬ Invokes K env s → ∃ hw, (R 0 c env hw).call s g t g') ∧
+    (¬ Invokes K env s → ∃ hw hb, (R 0 c env hw hb).call s g t g') ∧
     (Invokes K env s → ∃ L vm h, SyscallEntry (X c).text.ver env L vm h s ∧ g = .of vm ∧ Gives X c env L vm h (.halt .syscallAbort vm) s t g')
   | d + 1, c, env => fun s g t g' =>
-    (¬ Invokes K env s → ∃ hw, (R (d + 1) c env hw).call s g t g') ∧
+    (¬ Invokes K env s → ∃ hw hb, (R (d + 1) c env hw hb).call s g t g') ∧
     (Invokes K env s → ∃ L vm h, SyscallEntry (X c).text.ver env L vm h s ∧ g = .of vm ∧
       match K.ask c h vm with
       | .refuse cu => Gives X c env L vm h (.halt .syscallAbort { vm with cu := cu }) s t g'
@@ -528,43 +529,46 @@ def Right (X : γ → Program) (K : Runtime γ) (R : Hosts X K) (d : Nat) : Prop
     StepN (machine X K R d c env) k m0 m1 ∧ atCleanReturn p m1 ∧ Shown p env m1 (.of (runFuel (progs X c) (cpi (progs X) K d c) (enough v) v))
 
 /-- The runtime can give every outcome of a syscall of `cpi`. -/
-abbrev giver (W : K.Wf) (d : Nat) (c : γ) {env : HostEnv} (hw : EnvWf env) : HostCallContract (X c).text.ver env (cpi (progs X) K d c) :=
-  Arm64SlowMem.memoryHost (X c).text.ver env hw (cpi_memory W d c)
+abbrev giver (W : K.Wf) (d : Nat) (c : γ) {env : HostEnv} (hw : EnvWf env)
+    (hm : env.answers = true → MemSyscalls.BuiltinMem (cpi (progs X) K d c)) : HostCallContract (X c).text.ver env (cpi (progs X) K d c) :=
+  Arm64SlowMem.memoryHost (X c).text.ver env hw (cpi_memory W d c) hm
 
 /-- **The runtime that runs images meets the contract** that code compiled against `cpi` was proved with. -/
-theorem contract (W : K.Wf) (S : Starts X K) {R : Hosts X K} (d : Nat) (ih : ∀ e, d = e + 1 → Right X K R e) (c : γ) (env : HostEnv) (hw : EnvWf env) :
+theorem contract (W : K.Wf) (S : Starts X K) {R : Hosts X K} (d : Nat) (ih : ∀ e, d = e + 1 → Right X K R e) (c : γ) (env : HostEnv) (hw : EnvWf env)
+    (hb : env.answers = true → MemSyscalls.BuiltinMem (K.base d c)) (hm : env.answers = true → MemSyscalls.BuiltinMem (cpi (progs X) K d c)) :
     ∃ N : HostCallContract (X c).text.ver env (cpi (progs X) K d c),
-      (Arm64SlowMem.ServesFaults (R d c env hw) → Arm64SlowMem.ServesFaults N) ∧ ∀ s g t g', N.call s g t g' → answers X K R d c env s g t g' := by
-  have own : ∀ {s g t g'}, answers X K R d c env s g t g' → ¬ Invokes K env s → (R d c env hw).call s g t g' := fun h hi => by
-    cases d <;> (unfold answers at h; exact (h.1 hi).2)
-  have mine : ∀ {s g t g'}, ¬ Invokes K env s → (R d c env hw).call s g t g' → answers X K R d c env s g t g' := fun h h1 => by
-    cases d <;> (unfold answers; exact ⟨fun _ => ⟨hw, h1⟩, fun h2 => absurd h2 h⟩)
+      (Arm64SlowMem.ServesFaults (R d c env hw hb) → Arm64SlowMem.ServesFaults N) ∧ ∀ s g t g', N.call s g t g' → answers X K R d c env s g t g' := by
+  have own : ∀ {s g t g'}, answers X K R d c env s g t g' → ¬ Invokes K env s → (R d c env hw hb).call s g t g' := fun h hi => by
+    cases d <;> (unfold answers at h; exact (h.1 hi).2.2)
+  have mine : ∀ {s g t g'}, ¬ Invokes K env s → (R d c env hw hb).call s g t g' → answers X K R d c env s g t g' := fun h h1 => by
+    cases d <;> (unfold answers; exact ⟨fun _ => ⟨hw, hb, h1⟩, fun h2 => absurd h2 h⟩)
   refine ⟨{
-    call := fun s g t g' => answers X K R d c env s g t g' ∧ (Invokes K env s → (giver (X := X) W d c hw).call s g t g')
-    canServe := (R d c env hw).canServe
+    mem := hm
+    call := fun s g t g' => answers X K R d c env s g t g' ∧ (Invokes K env s → (giver (X := X) W d c hw hm).call s g t g')
+    canServe := (R d c env hw hb).canServe
     aapcs := fun {s g t g'} h => by
       by_cases hi : Invokes K env s
-      · exact (giver (X := X) W d c hw).aapcs (h.2 hi)
-      · exact (R d c env hw).aapcs (own h.1 hi)
-    fault_sound := fun h he => (R d c env hw).fault_sound (own h.1 (not_invokes he)) he
-    fault_live := fun h he => (R d c env hw).fault_live (own h.1 (not_invokes he)) he
+      · exact (giver (X := X) W d c hw hm).aapcs (h.2 hi)
+      · exact (R d c env hw hb).aapcs (own h.1 hi)
+    fault_sound := fun h he => (R d c env hw hb).fault_sound (own h.1 (not_invokes he)) he
+    fault_live := fun h he => (R d c env hw hb).fault_live (own h.1 (not_invokes he)) he
     sys_sound := fun {s t g' L vm hash} h he => by
       by_cases hi : Invokes K env s
-      · exact (giver (X := X) W d c hw).sys_sound (h.2 hi) he
-      · refine result_congr (cpi_base ?_).symm ((R d c env hw).sys_sound (own h.1 hi) he)
+      · exact (giver (X := X) W d c hw hm).sys_sound (h.2 hi) he
+      · refine result_congr (cpi_base ?_).symm ((R d c env hw hb).sys_sound (own h.1 hi) he)
         exact Bool.eq_false_iff.mpr fun e => hi ((invokes_iff he).mpr e)
     returns := fun {s g} h => ?_ }, id, fun _ _ _ _ h => h.1⟩
   rcases h with ⟨L, m, v, w, cu, he⟩ | ⟨L, vm, hash, he, rfl⟩
-  · obtain ⟨t, g', h⟩ := (R d c env hw).returns (.inl ⟨L, m, v, w, cu, he⟩)
+  · obtain ⟨t, g', h⟩ := (R d c env hw hb).returns (.inl ⟨L, m, v, w, cu, he⟩)
     exact ⟨t, g', mine (not_invokes he) h, fun hi => absurd hi (not_invokes he)⟩
   by_cases hi : Invokes K env s
   case neg =>
-    obtain ⟨t, g', h⟩ := (R d c env hw).returns (.inr ⟨L, vm, hash, he, rfl⟩)
+    obtain ⟨t, g', h⟩ := (R d c env hw hb).returns (.inr ⟨L, vm, hash, he, rfl⟩)
     exact ⟨t, g', mine hi h, fun h => absurd h hi⟩
   have hc := (invokes_iff he).mp hi
-  obtain ⟨t, g', h1⟩ := (giver (X := X) W d c hw).returns (.inr ⟨L, vm, hash, he, rfl⟩)
+  obtain ⟨t, g', h1⟩ := (giver (X := X) W d c hw hm).returns (.inr ⟨L, vm, hash, he, rfl⟩)
   have h2 : Gives X c env L vm hash (cpi (progs X) K d c hash vm) s t g' :=
-    ⟨(giver (X := X) W d c hw).aapcs h1, result_congr rfl ((giver (X := X) W d c hw).sys_sound h1 he)⟩
+    ⟨(giver (X := X) W d c hw hm).aapcs h1, result_congr rfl ((giver (X := X) W d c hw hm).sys_sound h1 he)⟩
   refine ⟨t, g', ?_, fun _ => h1⟩
   cases d with
   | zero =>
@@ -588,11 +592,17 @@ theorem StepN.mono {M M' : HostMachine ArmHostedState} (h : ∀ s t, M.step s t 
   | zero => exact .zero _
   | succ h1 _ ih => exact .succ (h _ _ h1) ih
 
+/-- The syscalls of an invocation answer memory calls as the built-in ones do if the runtime's own do and none of these is a call into a program. -/
+theorem builtin_mem {d : Nat} {c : γ} (h : ∀ hash ∈ MemSyscalls.memHashes, K.calls hash = false) (own : MemSyscalls.BuiltinMem (K.base d c)) :
+    MemSyscalls.BuiltinMem (cpi (progs X) K d c) := by
+  obtain ⟨cfg, h0, sc, h1, h2⟩ := own
+  exact ⟨cfg, h0, sc, h1, fun hash hm vm => (cpi_base (h hash hm)).trans (h2 hash hm vm)⟩
+
 /-- What the images and the runtime have to be. -/
 structure Setting (X : γ → Program) (K : Runtime γ) (R : Hosts X K) : Prop where
   runtime : K.Wf
   starts  : Starts X K
-  serves  : ∀ d c env hw, Arm64SlowMem.ServesFaults (R d c env hw)
+  serves  : ∀ d c env hw hb, Arm64SlowMem.ServesFaults (R d c env hw hb)
   made    : ∀ c, ((X c).image 1).code.size ≠ 0
 
 /-- Every ARM64 image is under 2 GiB. -/
@@ -602,26 +612,27 @@ theorem image_small (p : Program) : (p.image 1).code.size < 2 ^ 31 := by
 
 /-- **An image can be placed and called** on every state its program may begin on. -/
 theorem enter (p : Program) {v : VmState} (B : Begins p.text v) :
-    ∃ (s : Arm64Site) (env : HostEnv) (m : ArmHostedState), Called s env p v m := by
+    ∃ (s : Arm64Site) (env : HostEnv) (m : ArmHostedState), env.answers = false ∧ Called s env p v m := by
   have hd : p.text.cfg.maxCallDepth < 2 ^ 31 := p.text.hcfg.callDepth_lt
   have W := Arm64ProgramSim.txPlacement_wf (img := (p.image 1).code) hd (image_small p) B.mem
   have A := Arm64ProgramSim.txState_call (ra := 0#64) (cow := fun _ => false) B.mem W
   have P : Placed ⟨codeAt, ctxAt, frameBase p.text.cfg.maxCallDepth, 0#64⟩ ((Arm64ProgramSim.txPlacement p.text.cfg.maxCallDepth).env (p.image 1).code) p :=
     { wf := W.env, ctx := rfl, img := W.image, room := W.room, deep := W.deep
       place := ⟨show codeAt ≠ 0#64 by decide, show codeAt.toNat + 2 ^ 32 ≤ 2 ^ 64 by decide⟩ }
-  exact ⟨_, _, (Arm64ProgramSim.txState (Arm64ProgramSim.txPlacement p.text.cfg.maxCallDepth) (p.image 1).code 0#64 (fun _ => false) v, .of v), P, A, Arm64ProgramSim.tx_at W, rfl, B.stack⟩
+  exact ⟨_, _, (Arm64ProgramSim.txState (Arm64ProgramSim.txPlacement p.text.cfg.maxCallDepth) (p.image 1).code 0#64 (fun _ => false) v, .of v), rfl, P, A, Arm64ProgramSim.tx_at W, rfl, B.stack⟩
 
 /-- One image, once the calls it makes run right. -/
 theorem one {R : Hosts X K} (Z : Setting X K R) (d : Nat) (ih : ∀ e, d = e + 1 → Right X K R e) (c : γ) {p : Arm64Site} {env : HostEnv}
     {fuel : Nat} {vm vmF : VmState} {code : ExitCode} {m : ArmHostedState}
+    (mem : env.answers = true → MemSyscalls.BuiltinMem (K.base d c) ∧ ∀ hash ∈ MemSyscalls.memHashes, K.calls hash = false)
     (hvm : (X c).text.Starts vm) (hm : Called p env (X c) vm m) (hf : vm.cu.toInt < fuel) (hrun : runFuel (progs X c) (cpi (progs X) K d c) fuel vm = .halt code vmF) :
     ∃ k m', 1 ≤ k ∧ StepN (machine X K R d c env) k m m' ∧ atCleanReturn p m' ∧
       ExportsProved.Reads (readExitCode p m') (readRemCu p m') (readHaltPc p m') (readRetR0 p m') code vmF ∧
       (code = .ok → Arm64ProgramSim.HostReads env vmF.mem m'.1 ∧ m'.2 = .of vmF) := by
-  obtain ⟨N, h1, h2⟩ := contract Z.runtime Z.starts d ih c env hm.placed.wf
+  obtain ⟨N, h1, h2⟩ := contract Z.runtime Z.starts d ih c env hm.placed.wf (fun h => (mem h).1) fun h => builtin_mem (mem h).2 (mem h).1
   obtain ⟨hq, hb, hn⟩ := cpi_units (P := progs X) Z.runtime d c
   let host : Arm64Host p ((X c).image 1) (X c).text.ver (X c).text.cfg (cpi (progs X) K d c) :=
-    ⟨env, N, h1 (Z.serves d c env _), hm.placed.wf, hm.placed.ctx, hm.placed.img, hm.placed.room, hm.placed.deep, hm.placed.place⟩
+    ⟨env, N, h1 (Z.serves d c env _ _), hm.placed.wf, hm.placed.ctx, hm.placed.img, hm.placed.room, hm.placed.deep, hm.placed.place⟩
   rcases image_arm64_ends (X c).text (X c).opt (Z.made c) (cpi_targetWf Z.runtime d c) host hvm ⟨hm.call, hm.at', hm.side, fun _ => hm.stack⟩ hrun with ⟨k, m', r1, r2, r3, r4, r5⟩ | ⟨h3, h4⟩
   · refine ⟨k, m', r1, StepN.mono (fun s t hs => ?_) r2, r3, r4, fun e => r5 e hq hn⟩
     rcases hs with hs | ⟨hs, hs'⟩
@@ -640,23 +651,25 @@ theorem right {R : Hosts X K} (Z : Setting X K R) : ∀ d, Right X K R d := by
 where
   go (d : Nat) (ih : ∀ e, d = e + 1 → Right X K R e) : Right X K R d := fun c v B => by
     obtain ⟨code, w, h1, -⟩ := run_enough (p := progs X c) (cpi_units (P := progs X) Z.runtime d c).1 (cpi_units (P := progs X) Z.runtime d c).2.1 (enough v) v (by unfold enough; omega)
-    obtain ⟨p, env, m0, C⟩ := enter (X c) B
-    obtain ⟨k, m1, -, r1, r2, r3, r4⟩ := one Z d ih c B.start C (by unfold enough; omega) h1
+    obtain ⟨p, env, m0, quiet, C⟩ := enter (X c) B
+    obtain ⟨k, m1, -, r1, r2, r3, r4⟩ := one Z d ih c (fun h => by rw [quiet] at h; cases h) B.start C (by unfold enough; omega) h1
     exact ⟨p, env, m0, m1, k, C, r1, r2, by rw [h1]; exact shown_of r3 r4⟩
 
 end
 
 end Arm64
 
-/-- **Programs that call programs, ARM64**, the same: `p` is the placement of the image and `env` that of the context and the native stack. -/
+/-- **Programs that call programs, ARM64**, the same: `p` is the placement of the image and `env` that of the context and the native stack. Where the runtime
+    lets the image answer memory syscalls itself (`answers`), its own have to be the built-in ones and none of them a call into a program (`mem`). -/
 theorem cpi_image_arm64 {γ : Type} {X : γ → Program} {K : Runtime γ} {R : Arm64.Hosts X K} (Z : Arm64.Setting X K R) (d : Nat) (c : γ)
     {p : Arm64AdequacyBundle.Arm64Site} {env : Arm64HostOracle.HostEnv} {fuel : Nat} {vm vmF : VmState} {code : ExitCode} {m : Arm64AdequacyBundle.ArmHostedState}
+    (mem : env.answers = true → MemSyscalls.BuiltinMem (K.base d c) ∧ ∀ hash ∈ MemSyscalls.memHashes, K.calls hash = false)
     (hvm : (X c).text.Starts vm) (hm : Arm64.Called p env (X c) vm m) (hf : vm.cu.toInt < fuel)
     (hrun : runFuel (X c).text.prog (cpi (progs X) K d c) fuel vm = .halt code vmF) :
     ∃ k m', 1 ≤ k ∧ StepN (Arm64.machine X K R d c env) k m m' ∧ Arm64AdequacyBundle.atCleanReturn p m' ∧
       Reads (Arm64AdequacyBundle.readExitCode p m') (Arm64AdequacyBundle.readRemCu p m') (Arm64AdequacyBundle.readHaltPc p m') (Arm64AdequacyBundle.readRetR0 p m') code vmF ∧
       (code = .ok → Arm64ProgramSim.HostReads env vmF.mem m'.1 ∧ m'.2 = .of vmF) :=
-  Arm64.one Z d (fun e _ => Arm64.right Z e) c hvm hm hf hrun
+  Arm64.one Z d (fun e _ => Arm64.right Z e) c mem hvm hm hf hrun
 
 /-- **The images are the ones the C interface returns.** When `trjitt_host_compile_with_registries` answers with status 0, its bytes are the image of a `Program`: of the text
     with its calls resolved, for the pipeline and the layout hint of the request. -/
@@ -676,6 +689,7 @@ theorem exported {workers : UInt32} {o : OptPreset} {code : ByteArray} {startPc 
 #trjitt_verify_axioms Arm64.contract
 #trjitt_verify_axioms X64.enter
 #trjitt_verify_axioms Arm64.enter
+#trjitt_verify_axioms Arm64.builtin_mem
 #trjitt_verify_axioms cpi_image_x64
 #trjitt_verify_axioms cpi_image_arm64
 #trjitt_verify_axioms exported

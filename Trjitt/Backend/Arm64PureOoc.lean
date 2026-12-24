@@ -1,4 +1,5 @@
 import Trjitt.Backend.Arm64ProgramSim
+import Trjitt.Backend.Arm64Sym
 import Trjitt.Backend.X64ColdOoc
 
 /-!
@@ -44,17 +45,6 @@ theorem word_cselLeft0 {rd rm : BitVec 5} (c : BitVec 4) (h1 : rd ≠ 31#5) (h2 
   rw [heq, hstep]
   refine ⟨arm64Frame_w_gpr_w_pc _ rd h1 _ _ herr, ?_, r_of_w_same⟩
   rw [r_of_w_different (fun h => StateField.noConfusion h), r_of_w_same]
-
-theorem conditionHolds_congr {s t : ArmState} (h : ∀ f, read_flag f t = read_flag f s) (c : BitVec 4) : ConditionHolds c t = ConditionHolds c s := by
-  unfold ConditionHolds
-  simp only [h]
-
-/-- A register write keeps the flags. -/
-theorem flags_word {rd : BitVec 5} (h31 : rd ≠ 31#5) {s t : ArmState} (h : Arm64Frame defaultZoneMap (regBit rd.toNat) 0 s t) (c : BitVec 4) :
-    ConditionHolds c t = ConditionHolds c s := by
-  have key : ∀ rd : BitVec 5, rd ≠ 31#5 → ((regBit rd.toNat &&& flagsBit) == 0) = true := by decide
-  obtain ⟨a, b, d, e⟩ := h.flags (key rd h31)
-  exact conditionHolds_congr (fun f => by cases f <;> assumption) c
 
 theorem flags_store {base : BitVec 64} {img : ByteArray} {b : CodeBuf} {i : Nat} {s : ArmState} {cb : CodeBuf} {offs : Array UInt32} (himg : img = applyArm64Fixups cb offs)
     (h : Here base img b i s) {rt rn : BitVec 5} (imm : BitVec 12) (h1 : rt ≠ 31#5) (h2 : rn ≠ 31#5) (ext : CodeBufExtends (b.emitArm64Word (encodeStr64 rt rn imm)) cb) :

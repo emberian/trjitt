@@ -153,6 +153,7 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
   refine
     { flat_vaddr := fun rid hr => ?_, flat_size := fun rid hr => ?_, rodata_vaddr := ?_, rodata_ro := by rw [hm]; rfl
       rodata_nowrap := ?_, rodata_low := ?_, rodata_size := by rw [hm]; exact Nat.zero_le _
+      leave := fun h => absurd (Eq.trans (show (0#64 : BitVec 64) = _ from rfl) ((w (k := 24) (by decide)).symm.trans h)) (show ¬ (0#64 = memLeaveWord) by decide)
       flat_ptr := fun rid => ?_, flat_len := fun rid => ?_, flat_wptr := fun rid hr => ?_, flat_wlen := fun rid hr => ?_
       flat_sync := fun rid i hi => ?_, ext_count := ?_, ext_ptr := w (k := 33) (by decide), ext_ptr_ne := fun h => absurd hext h
       ext_at := fun i hi => absurd hi (hn i), ext_rel := fun i hi => absurd hi (hn i), ext_sorted := fun _ j _ hj => absurd hj (hn j)

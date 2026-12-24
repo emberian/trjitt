@@ -143,7 +143,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     (Lh : Link cb offs emv.helperSyscall i (measureOpWords emv st.vm.pc (.callSyscall hash)) jh 25)
     (Lt : Link cb offs (emv.syscallAbortOf st.vm.pc) i (measureOpWords emv st.vm.pc (.callSyscall hash)) jt 18)
     -- the shared helper is where its target resolves to
-    (hh : HasWords base jh s (syscallWords ir.version fixed)) (I : MemInv ir.version arena env fixed calls fb ret st s) :
+    (hh : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HasWords base jh s (syscallWords ir.version fixed)) (I : MemInv ir.version arena env fixed calls fb ret st s) :
     SyscallOutcome H base img ir arena fixed calls fb ret st s hash
       (i + measureOpWords emv st.vm.pc (.callSyscall hash)) jt := by
   have small := Lh.small
@@ -216,14 +216,20 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     rw [o3 _ n1 n2 n3, hrel.2.2 k]
     unfold VmState.getReg
     rw [n4]; rfl
-  obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base jh fb.toNat fixed t3 p3 f3.err a3
-    (fun k hk => fetch_prog pr3 (hh k hk)) I.site.wf hg3 hL hsize
+  have cu0 : 0 ≤ (syscallVm st).cu.toInt := by
+    show 0 ≤ (st.vm.cu - 1).toInt
+    have h1 : 0 < st.vm.cu.toInt := Int64.lt_iff_toInt_lt.mp (Int64.not_le.mp hcu)
+    have h2 := st.vm.cu.toInt_lt
+    have e1 : (1 : Int64).toInt = 1 := by decide
+    rw [Int64.toInt_sub, e1, Int.bmod_eq_of_le (by omega) (by omega)]
+    omega
+  obtain ⟨k4, t4, g', r4, B⟩ := syscallHelper (vm := syscallVm st) (hash := hash) H base img jh fb.toNat fixed t3 p3 f3.err a3
+    (loadedArm64_of_program_eq hat.1 pr3) hh I.site.wf hg3 (htab.congr (fun x h1 h2 => mem3 x (.inr (by omega)))) hL hsize
     (htr.congr I.site.wf (fun x hx => mem3 x (by have := I.site.wf.ready_apart hx; omega)))
-    (htab.congr (fun x h1 _ => mem3 x (.inr (by omega))))
     ((o3 _ (by decide) (by decide) (by decide)).trans hx)
     (congrArg BitVec.toNat ((o3 _ (by decide) (by decide) (by decide)).trans I.inv.fp))
     (by rw [sp3, n16]; omega) (by rw [sp3, n16]; omega) htp guest3
-    (by rw [o3 _ (by decide) (by decide) (by decide), hrel.2.1]; exact cu_refund_step st.vm.cu 0 |>.trans (BitVec.sub_zero _))
+    (by rw [o3 _ (by decide) (by decide) (by decide), hrel.2.1]; exact cu_refund_step st.vm.cu 0 |>.trans (BitVec.sub_zero _)) cu0
     (by
       rw [f3.gpr _ (by decide), v2]
       apply BitVec.eq_of_toNat_eq
@@ -231,9 +237,8 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
       have h2 : hash.toUInt64.toBitVec.toNat = hash.toNat := UInt32.toNat_toUInt64 hash
       rw [BitVec.toNat_setWidth, h2]
       exact Nat.mod_eq_of_lt h1)
-  have pr4 : t4.program = s.program := B.prog.trans pr3
   have sp4 : r (.GPR 31#5) t4 = r (.GPR 31#5) s - 16#64 := B.sp.trans sp3
-  have loaded4 := loadedArm64_of_program_eq (s' := t4) hat.1 pr4
+  have loaded4 := B.loaded
   have pc4 : r .PC t4 = wordAddr base (i + 1 + M + 1) := by rw [B.pc, l3]
   -- the link register back
   obtain ⟨t5, r5, p5, e5, g5, m5, sp5, l5, o5⟩ := popzr (a := 30#5) (by decide)
@@ -247,7 +252,7 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     exact pair_lo _ _
   have wf4 : CodeBufFixupsWf b4 := hb4 ▸ (hb3 ▸ h2.here.wf.emitFixupWord _ _ _ s3.fits : CodeBufFixupsWf b3).emitArm64Word _
   have h5 : Here base img b4 (i + 1 + M + 2) t5 := ⟨e5, wf4, z4, loadedArm64_of_program_eq loaded4 g5, p5⟩
-  have code5 : r (.GPR xTmp1) t5 = BitVec.setWidth 64 (env.exitCode t4) := (o5 _ (by decide) (by decide)).trans B.code
+  have code5 : r (.GPR xTmp1) t5 = r (.GPR xTmp1) t4 := o5 _ (by decide) (by decide)
   -- the branch on the exit code
   have s6 := Lt.site h5 (by omega) (by omega) (by omega)
   obtain ⟨f6, p6⟩ := (Arm64CoreSpecs.stepSpec_cbnz64_patched defaultZoneMap base xTmp1 (by decide) (i + 1 + M + 2) jt s6.lo s6.hi).sound t5 e5
@@ -257,7 +262,6 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
   rw [code5] at p6
   have all6 : ∀ rn, r (.GPR rn) t6 = r (.GPR rn) t5 := fun rn => f6.gpr rn (by simp)
   have m6 : t6.mem = t4.mem := f6.mem_eq_of_pure.trans m5
-  have fld : ∀ o, env.field64 t6 o = env.field64 t4 o := fun o => read_mem_bytes_of_mem_eq m6 _ _
   have ec6 : env.exitCode t6 = env.exitCode t4 := read_mem_bytes_of_mem_eq m6 _ _
   have loaded6 := loadedArm64_of_program_eq h5.at'.1 f6.prog
   have o6 : ∀ rn, rn ≠ 31#5 → rn ≠ 30#5 → r (.GPR rn) t6 = r (.GPR rn) t4 := fun rn n1 n2 => (all6 rn).trans (o5 rn n1 n2)
@@ -277,28 +281,26 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
   have run := ((stepN_oracle H (.of st.vm) (((StepN.succ r1 (.zero _)).trans rr2).trans r3)).trans r4).trans
     (stepN_oracle H g' ((StepN.succ r5 (.zero _)).trans r6))
   have guest := guest_syscall (sys := sys) hop hcu hpc hcold
-  have boundary : ∀ {vm' : VmState} {pc' : Nat}, CtxHolds env vm' t4 →
+  have boundary : ∀ {vm' : VmState} {pc' : Nat}, GuestIn vm' t4 →
       Boundary t6 { vm := { vm' with pc := pc' } } 0 := by
     intro vm' pc' hc
     refine ⟨f6.err, ?_, fun k => ?_⟩
-    · rw [o6 _ (by decide) (by decide), B.cu]
+    · rw [o6 _ (by decide) (by decide)]
       exact hc.2.trans (BitVec.sub_zero _).symm
     · have ne : ∀ k : Fin 11, sbpfGpr k.val ≠ 31#5 ∧ sbpfGpr k.val ≠ 30#5 ∧ k.val.toUInt8.toNat = k.val := by decide
       obtain ⟨n1, n2, n3⟩ := ne k
-      rw [o6 _ n1 n2, B.regs k, hc.1 k.val k.isLt]
+      rw [o6 _ n1 n2, hc.1 k]
       show _ = (VmState.getReg { vm' with pc := pc' } k.val.toUInt8).toBitVec
       unfold VmState.getReg
       rw [n3]
-  have hres := B.result
-  have hside := B.side
-  unfold SyscallResult at hres
+  have hres := B.done
+  unfold SysEnd at hres
   unfold SyscallOutcome
   cases hs : sys hash (syscallVm st) with
   | cont vm' =>
     rw [hs] at hres guest
-    obtain ⟨hec, hholds, L', hmap, hfix, hstk, -⟩ := hres
+    obtain ⟨hec, hholds, hg', L', hmap, hfix, hstk, htabs, htop⟩ := hres
     obtain ⟨hwf', hpc', hfr⟩ := hsys.pcWf hash (syscallVm st) vm' hsize hs
-    have hg' : g' = .of vm' := hside vm' hs
     subst hg'
     have hstk' : L'.flatPtr .stack = arena.stackPtr := hstk.trans (hp .stack)
     have p6' : r .PC t6 = wordAddr base (i + (M + 4)) := by
@@ -306,19 +308,18 @@ theorem syscall_slot (H : HostCallContract ir.version env sys) {hash : UInt32}
     refine ⟨guest, hpc', hwf', _, t6, L', run, boundary (pc' := vm'.pc) hholds, ⟨loaded6, p6'⟩, hstk', ?_, hfr, fun x h1 h2 => above6 x (by omega) h2 (.inr h1)⟩
     refine memInv_rehost (st' := PackedIrState.clearWins vm' false) I
       ⟨hfix hL, hmap.frame (fun _ _ a _ _ => congrFun m6 a) (fun _ _ => congrFun m6 _),
-        (B.tables hec hmap).congr (fun x _ _ => congrFun m6 x), B.ready.congr I.site.wf (fun x _ => congrFun m6 x)⟩
+        htabs.congr (fun x _ _ => congrFun m6 x), B.ready.congr I.site.wf (fun x _ => congrFun m6 x)⟩
       hstk' hfr above6 keep6 ?_
-    rw [o6 _ (by decide) (by decide), B.top, show env.field64 t4 0x78 = L'.flatPtr .stack from hmap.flat_ptr .stack,
-      show env.field64 t4 80 = (vm'.regs[10]!).toBitVec from hholds.1 10 (by decide)]
+    rw [o6 _ (by decide) (by decide), htop]
     rfl
   | halt code vm' =>
     rw [hs] at hres guest
-    obtain ⟨hec, hcode, hholds, _⟩ := hres
+    obtain ⟨hx13, hec, hcode, hholds⟩ := hres
     refine ⟨guest, _, t6, g', run, boundary hholds, ⟨loaded6, ?_⟩, (keep6 _ (by simp)).trans hx,
       (keep6 _ (by simp)).trans I.inv.fp, by rw [ec6]; exact hec, fun hc => ec6.trans (hcode hc),
       B.ready.congr I.site.wf (fun x _ => congrFun m6 x),
       fun x h1 h2 => above6 x (by omega) h2 (.inr h1)⟩
-    rw [p6, ite_eq_left (fun h => hec (zext32_eq_zero.mp h))]
+    rw [p6, hx13, ite_eq_left (fun h => hec (zext32_eq_zero.mp h))]
 
 /-! ## An aborted syscall, up to the C caller -/
 

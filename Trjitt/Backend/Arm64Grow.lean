@@ -73,6 +73,11 @@ instance {a b c : CodeBuf} {p : Prop} [Decidable p] [h1 : Grew a b] [h2 : Grew a
 /-- Find the growth of an unfolded emitter: inference, or a case split first. -/
 macro "grow" : tactic => `(tactic| ((try dsimp only); repeat' (first | infer_instance | split)))
 
+theorem grew_arm64Words (l : List (BitVec 32)) : ∀ b : CodeBuf, Grew b (b.emitArm64Words l) := by
+  induction l with
+  | nil => intro b; exact .refl b
+  | cons w l ih => intro b; exact (grew_word b w).trans (ih _)
+
 section Inst
 variable {a b : CodeBuf} [g : Grew a b]
 include g
@@ -123,9 +128,11 @@ instance (e : UInt32) (c : ExitCode) : Grew a (emitEpEntry e b c) := by unfold e
 instance (e o : UInt32) (pc : Nat) (z : Bool) : Grew a (emitStopEntry b e o pc z) := by unfold emitStopEntry; grow
 instance : Grew a (emitCommonEpilogueToBuf b) := by unfold emitCommonEpilogueToBuf; grow
 instance (v : Version) (c : AgaveConfig) (w : Bool) : Grew a (emitSlowMemHelperToBuf b v c w) := by unfold emitSlowMemHelperToBuf; grow
+instance (w : Bool) : Grew a (emitArm64ExtFast b w) := by unfold emitArm64ExtFast emitArm64ExtSearch emitArm64GuessTry; grow
+instance (l : List (BitVec 32)) : Grew a (b.emitArm64Words l) := g.trans (grew_arm64Words l b)
+instance (f : Bool) : Grew a (Arm64MemRoutine.emitMemFront b f) := by unfold Arm64MemRoutine.emitMemFront; grow
 instance (v : Version) (c : AgaveConfig) : Grew a (emitSyscallHelperToBuf b v c) := by unfold emitSyscallHelperToBuf; grow
 instance (e : EmitEnv) (h r : Nat) (c : ExitCode) (k l : UInt32) : Grew a (emitFaultStubToBuf b e h r c k l) := by unfold emitFaultStubToBuf; grow
-instance (w : Bool) : Grew a (emitArm64ExtFast b w) := by unfold emitArm64ExtFast emitArm64ExtSearch emitArm64GuessTry; grow
 instance (i t : UInt32) : Grew a (emitArm64CompactIdxJump b i t) := by unfold emitArm64CompactIdxJump; grow
 instance (i t : UInt32) : Grew a (emitArm64FaultTableHelper b i t) := by unfold emitArm64FaultTableHelper; grow
 instance (i t : UInt32) : Grew a (emitArm64OocPureHelper b i t) := by unfold emitArm64OocPureHelper; grow

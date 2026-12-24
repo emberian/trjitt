@@ -1,3 +1,5 @@
+import Trjitt.Backend.Arm64Sym
+import Trjitt.Backend.Arm64MemFront
 import Trjitt.Backend.Arm64Reload
 
 /-!
@@ -10,7 +12,7 @@ it over the oracle machine: the state at the callee's first instruction is a `Sy
 contract says what comes back, and the caller finds the context's guest in the registers and the exit
 code in `xTmp1`.
 
-The first eleven words are an opt-in native leaf for the memory syscalls. It is taken only when the
+`syscallHelper` is the whole: `Arm64MemRoutine` stands in front and may answer a memory call itself. Behind it, eleven words are an opt-in native leaf for the memory syscalls. It is taken only when the
 ext-region table pointer is all ones, which no `GuestMapped` state allows.
 -/
 
@@ -58,13 +60,16 @@ def unchangedWords (ver : Version) : List (BitVec 32) :=
   [encodeLdr32 xTmp1 xCtx 65#12, encodeMovz64 xTmp2 0x8000#16 1#2, encodeCmpReg64 xTmp1 xTmp2, encodeBcond Cond.ne 3#19,
    encodeStr32 31#5 xCtx 65#12, encodeB (BitVec.ofInt 26 (Int.ofNat ((tableFillWords ver).length + 1)))]
 
-def syscallWords (ver : Version) (fixed : Bool) : List (BitVec 32) :=
+/-- The call of the host, with the native leaf in front. -/
+def helperWords (ver : Version) (fixed : Bool) : List (BitVec 32) :=
   leafWords ++ (syncWords ++ (trampWords ++ (callWords ++ ((unchangedWords ver ++ refillWords ver fixed) ++
     [encodeLdr32 xTmp1 xCtx 24#12, encodeRet 30#5]))))
 
 theorem fill_length (ver : Version) (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
     measureArm64InitRegionTablesWords ver cfg = (tableFillWords ver).length := by
   unfold measureArm64InitRegionTablesWords; rw [hg]; cases ver <;> rfl
+
+def syscallWords (ver : Version) (fixed : Bool) : List (BitVec 32) := Arm64MemRoutine.memWords fixed ++ helperWords ver fixed
 
 theorem emitWords_append (b : CodeBuf) (l l' : List (BitVec 32)) :
     b.emitArm64Words (l ++ l') = (b.emitArm64Words l).emitArm64Words l' := by
@@ -81,21 +86,12 @@ theorem tableFill_emitted (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (hg 
 /-- They are the words the emitter writes. -/
 theorem syscallWords_emitted (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
     emitSyscallHelperToBuf b ver cfg = b.emitArm64Words (syscallWords ver (fixedFrame4K ver cfg)) := by
-  unfold emitSyscallHelperToBuf syscallWords refillWords unchangedWords
+  unfold emitSyscallHelperToBuf syscallWords helperWords refillWords unchangedWords
+  rw [Arm64MemRoutine.emitMemFront_eq]
   simp only [tableFill_emitted _ ver cfg hg, fill_length ver cfg hg, emitWords_append]
   cases fixedFrame4K ver cfg <;> rfl
 
 /-! ## The guest in the context -/
-
-/-- `STP Xa, Xb, [Xn, #8*imm]`. -/
-theorem stpAt {base : BitVec 64} {i : Nat} {s : ArmState} {a b rn : BitVec 5} (imm : BitVec 7) (ha : a ≠ 31#5) (hb : b ≠ 31#5)
-    (hn : rn ≠ 31#5) (hpc : r .PC s = wordAddr base i) (herr : r .ERR s = .None)
-    (hf : fetch_inst (wordAddr base i) s = some (encodeStp64Signed a b rn imm)) :
-    ∃ t, Wrote base i s (r (.GPR rn) s + (BitVec.signExtend 64 imm <<< 3)) 16 (pairOf s a b) t := by
-  refine Wrote.of_eq herr ?_
-  rw [stepi_ext_eq_stepi_of_decode herr hpc hf (decode_encodeStp64Signed a b rn imm)
-    ⟨trivial, trivial⟩ (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)]
-  exact Trjitt.Emit.MemAndCallSim.stepi_encodeStp64Signed s _ a b rn imm ha hb (fun h => absurd h hn) herr hpc hf
 
 /-- The bytes the sync writes. -/
 def SyncArea (C a : Nat) : Prop := (C ≤ a ∧ a < C + 0x68) ∨ (C + 0x104 ≤ a ∧ a < C + 0x108)
@@ -380,8 +376,8 @@ theorem resume (hwf : EnvWf env) (base : BitVec 64) (i F : Nat) (fixed : Bool) (
       h.regs, h.cu, by rw [h.top, f4], fun _ _ _ hm => regionTables_of_fields hm (W := fun o => env.field64 t4 o) (fun o _ => (f4 o).symm) h.cells,
       fun x h1 _ => (h.mem x h1).trans (congrFun m4 x), .inl fk⟩
 
-/-- What the caller of the helper finds, for a call entered at `s` with the guest `vm`. -/
-structure SysBack (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout) (vm : VmState) (hash : UInt32)
+/-- What a call of the host leaves, for a call entered at `s` with the guest `vm`. -/
+structure TrampBack (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout) (vm : VmState) (hash : UInt32)
     (F : Nat) (fixed : Bool) (s t : ArmState) (g' : HostSide) : Prop where
   pc     : r .PC t = r (.GPR 30#5) s
   err    : r .ERR t = .None
@@ -401,16 +397,16 @@ structure SysBack (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : Ho
   above  : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len →
              (x.toNat < F ∨ F + 160 ≤ x.toNat) → t.mem x = s.mem x
 
-/-- **The syscall helper.** -/
-theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (j F : Nat) (fixed : Bool) (s : ArmState)
+/-- **The helper behind the memory routine.** -/
+theorem trampolineHelper (H : HostCallContract ver env sys) (base : BitVec 64) (j F : Nat) (fixed : Bool) (s : ArmState)
     {vm : VmState} {hash : UInt32} (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None) (hsp : CheckSPAlignment s)
-    (hw : HasWords base j s (syscallWords ver fixed)) (hwf : EnvWf env) (hm : GuestMapped ver env L vm.mem s)
+    (hw : HasWords base j s (helperWords ver fixed)) (hwf : EnvWf env) (hm : GuestMapped ver env L vm.mem s)
     (hL : L.Fixed vm.mem) (hrw : RegsWf vm) (htr : HostReady env s) (htab : RegionTables ver L vm.mem F s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
     (hlo : env.stack.base.toNat + 16 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
     (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
     (hregs : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (vm.regs[k.val]!).toBitVec) (hcu : r (.GPR xCu) s = vm.cu.toBitVec)
     (hid : BitVec.setWidth 32 (r (.GPR xTmp1) s) = hash.toBitVec) :
-    ∃ k t g', StepN (oracleMachine H) k (s, .of vm) (t, g') ∧ SysBack ver env sys L vm hash F fixed s t g' := by
+    ∃ k t g', StepN (oracleMachine H) k (s, .of vm) (t, g') ∧ TrampBack ver env sys L vm hash F fixed s t g' := by
   have hcc := hwf.ctx_canon
   have hsc := hwf.stack_canon
   have hcs := hwf.ctx_stack
@@ -690,7 +686,159 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (j F
 
 #trjitt_verify_axioms RegionTables.same
 #trjitt_verify_axioms resume
+/-! ## The memory routine in front -/
+
+/-- The registers hold the guest `vm`. -/
+def GuestIn (vm : VmState) (t : ArmState) : Prop := (∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) t = (vm.regs[k.val]!).toBitVec) ∧ r (.GPR xCu) t = vm.cu.toBitVec
+
+/-- **What the helper hands back**: the handler's answer in the registers and in the regions, wherever it was worked out. -/
+def SysEnd (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout) (vm : VmState) (hash : UInt32) (F : Nat) (fixed : Bool) (t : ArmState) (g' : HostSide) : Prop :=
+  match sys hash vm with
+  | .cont vm' =>
+    r (.GPR xTmp1) t = 0#64 ∧ GuestIn vm' t ∧ g' = .of vm' ∧
+    ∃ L' : HostLayout, GuestMapped ver env L' vm'.mem t ∧ (L.Fixed vm.mem → L'.Fixed vm'.mem) ∧ L'.flatPtr .stack = L.flatPtr .stack ∧ RegionTables ver L' vm'.mem F t ∧
+      r (.GPR xFrameTop) t = L'.flatPtr .stack + ((vm'.regs[10]!).toBitVec - 0x200000000#64) - (if fixed then 4096#64 else 0#64)
+  | .halt code vm' =>
+    r (.GPR xTmp1) t = BitVec.setWidth 64 (env.exitCode t) ∧ env.exitCode t ≠ 0 ∧ (code ≠ .syscallAbort → env.exitCode t = code.toUInt32.toBitVec) ∧ GuestIn vm' t
+
+/-- What the caller of the helper finds, for a call entered at `s` with the guest `vm`. -/
+structure SysBack (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout) (vm : VmState) (hash : UInt32)
+    (F : Nat) (fixed : Bool) (base : BitVec 64) (img : ByteArray) (s t : ArmState) (g' : HostSide) : Prop where
+  pc     : r .PC t = r (.GPR 30#5) s
+  err    : r .ERR t = .None
+  loaded : CodeBuf.LoadedArm64 t base img
+  sp     : r (.GPR 31#5) t = r (.GPR 31#5) s
+  gpr    : ∀ rn ∈ ([xCtx, xCallDepth, 29#5, 30#5] : List (BitVec 5)), r (.GPR rn) t = r (.GPR rn) s
+  done   : SysEnd ver env sys L vm hash F fixed t g'
+  ready  : HostReady env t
+  /-- The native stack from the caller's stack pointer up, except the region tables. -/
+  above  : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len →
+             (x.toNat < F ∨ F + 160 ≤ x.toNat) → t.mem x = s.mem x
+
+/-- The host's answer in the context is what the reload leaves in the registers. -/
+theorem TrampBack.done {F : Nat} {fixed : Bool} {s t : ArmState} {g' : HostSide} {vm : VmState} {hash : UInt32} (T : TrampBack ver env sys L vm hash F fixed s t g') :
+    SysEnd ver env sys L vm hash F fixed t g' := by
+  have res := T.result
+  have side := T.side
+  have code := T.code
+  unfold SyscallResult at res
+  unfold SysEnd
+  have guest : ∀ {vm' : VmState}, CtxHolds env vm' t → GuestIn vm' t := fun h => ⟨fun k => (T.regs k).trans (h.1 k.val k.isLt), T.cu.trans h.2⟩
+  cases hs : sys hash vm with
+  | cont vm' =>
+    rw [hs] at res
+    obtain ⟨h0, hh, L', hm, hf, hp, _⟩ := res
+    refine ⟨by rw [code, h0]; rfl, guest hh, side vm' hs, L', hm, hf, hp, T.tables h0 hm, ?_⟩
+    rw [T.top, show env.field64 t 0x78 = L'.flatPtr .stack from hm.flat_ptr .stack, show env.field64 t 80 = (vm'.regs[10]!).toBitVec from hh.1 10 (by decide)]
+  | halt c vm' =>
+    rw [hs] at res
+    obtain ⟨h0, hc, hh, _⟩ := res
+    exact ⟨code, h0, hc, guest hh⟩
+
+theorem regs_zero (xs : Array UInt64) {j : Nat} (h : j ≠ 0) : (xs.set! 0 0)[j]! = xs[j]! := by
+  rw [Array.set!_eq_setIfInBounds]
+  simp [getElem!_def, Array.getElem?_setIfInBounds, Ne.symm h]
+
+open Trjitt.Backend.Arm64MemRoutine in
+/-- **The syscall helper.** Either the routine in front answers the call as the handler does, or the host does. -/
+theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img : ByteArray) (j F : Nat) (fixed : Bool) (s : ArmState)
+    {vm : VmState} {hash : UInt32} (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None) (hsp : CheckSPAlignment s) (hl : CodeBuf.LoadedArm64 s base img)
+    (hw : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HasWords base j s (syscallWords ver fixed)) (hwf : EnvWf env) (hm : GuestMapped ver env L vm.mem s) (htab : RegionTables ver L vm.mem F s)
+    (hL : L.Fixed vm.mem) (hrw : RegsWf vm) (htr : HostReady env s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
+    (hlo : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
+    (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
+    (hregs : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (vm.regs[k.val]!).toBitVec) (hcu : r (.GPR xCu) s = vm.cu.toBitVec) (h0 : 0 ≤ vm.cu.toInt)
+    (hid : BitVec.setWidth 32 (r (.GPR xTmp1) s) = hash.toBitVec) :
+    ∃ k t g', StepN (oracleMachine H) k (s, .of vm) (t, g') ∧ SysBack ver env sys L vm hash F fixed base img s t g' := by
+  have hsc := hwf.stack_canon
+  have hcs := hwf.ctx_stack
+  unfold HostSpan.canonicalLa48 la48UserLimit at hsc
+  unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
+  dsimp only at hcs
+  let S : Site := ⟨base, img, j, fixed, fun s h => (hw s h).append.1⟩
+  have al : Aligned (r (.GPR 31#5) s) 4 := by simpa only [CheckSPAlignment, read_gpr, BitVec.setWidth_eq] using hsp
+  have o : At S 0 (Arm64Cold.here s) s := Arm64Cold.On.start herr ⟨hl, hpc⟩
+  have R : Ready ver env L vm.mem F (Arm64Cold.here s) s := ⟨hm, htab, hwf, hx, by
+    show r (.GPR 29#5) s = _
+    rw [← hF, BitVec.ofNat_toNat, BitVec.setWidth_eq], al, show env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧ _ from ⟨by omega, hSF, hhi⟩⟩
+  -- the handler the routine is measured by
+  obtain ⟨c, hg, hc⟩ : ∃ c : SvmSyscalls.SyscallCfg, c.vm.enableStackFrameGaps = false ∧
+      (env.answers = true → ∀ hash ∈ MemSyscalls.memHashes, ∀ vm, sys hash vm = SvmSyscalls.solanaBuiltinSyscallHandler c hash vm) := by
+    by_cases ha : env.answers = true
+    · obtain ⟨cfg, hg, c, rfl, h⟩ := H.mem ha
+      exact ⟨c, hg, fun _ => h⟩
+    · exact ⟨{ vm := { (default : AgaveConfig) with enableStackFrameGaps := false } }, rfl, fun h => absurd h ha⟩
+  have arg : ∀ k : Fin 11, k.val.toUInt8.toNat = k.val := by decide
+  have reg : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (vm.getReg k.val.toUInt8).toBitVec := fun k => by
+    rw [hregs k]; unfold VmState.getReg; rw [arg k]
+  obtain ⟨k1, u, run, out⟩ := mem_run (c := c) (vm := vm) (hash := hash) (F := F) o R rfl hlo hg (reg 1) (reg 2) (reg 3) (reg 4) hcu hid h0
+  have lift := stepN_oracle H (.of vm) run
+  rcases out with ⟨z', ou, sm, qu⟩ | ⟨leave, hmem, m', hh, A⟩
+  · -- refused: the helper from the word behind the routine
+    have same : ∀ rn, rn ∉ ([14#5, 15#5, 16#5, 17#5] : List (BitVec 5)) → r (.GPR rn) u = r (.GPR rn) s := fun rn h => (ou.gpr rn).trans (sm rn h)
+    have quiet : ∀ a : BitVec 64, ¬ ((r (.GPR 31#5) s).toNat - 48 ≤ a.toNat ∧ a.toNat < (r (.GPR 31#5) s).toNat) → ¬ Hint env.ctx a → u.mem a = s.mem a := fun a h1 h2 =>
+      (congrFun ou.mem a).trans (qu a h1 h2)
+    have sp := same 31#5 (by decide)
+    have wu := (hw u ou.at'.1).append.2
+    rw [memWords_length] at wu
+    obtain ⟨k2, t, g', r2, T⟩ := trampolineHelper H base (j + 426) F fixed u (vm := vm) (hash := hash) ou.at'.2 ou.err (CheckSPAlignment_of_r_sp_eq sp hsp) wu hwf
+      (hm.frame (fun o ho a h1 h2 => quiet a (by have hd := (hm.owned_sep o ho).2; unfold HostSpan.disjoint at hd; omega)
+          (by have hd := (hm.owned_sep o ho).1; unfold HostSpan.disjoint HostEnv.ctxSpan at hd; dsimp only at hd; unfold Hint; omega))
+        (fun i hi => quiet _ (by rw [hwf.ctx_add (by omega)]; omega) (by unfold Hint; rw [hwf.ctx_add (by omega)]; omega)))
+      hL hrw (htr.congr hwf (fun x hx => by
+        have h1 := hwf.ready_apart hx
+        have h2 := hwf.ctx_code
+        unfold ReadyByte at hx
+        unfold HostSpan.disjoint HostEnv.ctxSpan at h2
+        dsimp only at h2
+        exact quiet x (by omega) (by unfold Hint; omega)))
+      (htab.congr (fun x h1 h2 => quiet x (by omega) (by unfold Hint; omega)))
+      ((same _ (by decide)).trans hx) (by rw [same _ (by decide)]; exact hF) (by rw [sp]; omega) (by rw [sp]; exact hSF) hhi
+      (fun k => (same _ (by revert k; decide)).trans (hregs k)) ((same _ (by decide)).trans hcu) (by rw [same _ (by decide)]; exact hid)
+    refine ⟨_, t, g', lift.trans r2, T.pc.trans (same _ (by decide)), T.err, loadedArm64_of_program_eq ou.at'.1 T.prog, T.sp.trans sp, fun rn hrn => (T.gpr rn hrn).trans (same rn ?_), T.done, T.ready,
+      fun x h1 h2 h3 => (T.above x (by rw [sp]; exact h1) h2 h3).trans (quiet x (by omega) (by unfold Hint; omega))⟩
+    revert hrn
+    simp only [List.mem_cons, List.not_mem_nil, or_false]
+    rintro (rfl | rfl | rfl | rfl) <;> decide
+  · -- answered
+    have ans : env.answers = true := hm.leave ((Arm64Walk.read_state _ _ _).trans leave)
+    have hsys := (hc ans hash hmem vm).trans hh
+    have off : ∀ {x : BitVec 64}, ReadyByte env x → u.mem x = s.mem x := fun {x} hx => by
+      have h1 := hwf.ready_apart hx
+      have h2 := hwf.ctx_code
+      have h3 := fun sp ho => hm.ready_apart hx (sp := sp) ho
+      unfold ReadyByte at hx
+      unfold HostSpan.disjoint HostEnv.ctxSpan at h2
+      dsimp only at h2
+      exact A.mem x (by show ¬ ((r (.GPR 31#5) s).toNat - 48 ≤ x.toNat ∧ x.toNat < (r (.GPR 31#5) s).toNat); omega) (by unfold Hint; omega) h3
+    have stk : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → u.mem x = s.mem x := fun x h1 h2 =>
+      A.mem x (by show ¬ (_ ∧ x.toNat < (r (.GPR 31#5) s).toNat); omega) (by unfold Hint; omega) (fun sp ho => by have hd := (hm.owned_sep sp ho).2; unfold HostSpan.disjoint at hd; omega)
+    refine ⟨_, u, .of vm, lift, A.pc, A.err, A.loaded, A.gpr _ (by decide), fun rn hrn => A.gpr rn ?_, ?_, htr.congr hwf (fun x hx => off hx), fun x h1 h2 _ => stk x h1 h2⟩
+    · revert hrn
+      simp only [List.mem_cons, List.not_mem_nil, or_false]
+      rintro (rfl | rfl | rfl | rfl) <;> decide
+    · unfold SysEnd
+      rw [hsys]
+      have hz : 11 ≤ vm.regs.size := hrw
+      refine ⟨A.code, ⟨fun k => ?_, A.cu.trans ?_⟩, rfl, L, A.mapped, A.fixed, rfl, (htab.congr (fun x h1 h2 => stk x (by omega) (by omega))).relayout rfl A.layout, ?_⟩
+      · by_cases e : k = 0
+        · subst e
+          refine A.r0.trans ?_
+          show _ = ((vm.regs.set! 0 0)[0]!).toBitVec
+          rw [getElem!_pos _ 0 (by simp [Array.set!_eq_setIfInBounds]; omega)]
+          simp [Array.set!_eq_setIfInBounds]
+        · have ne : ∀ k : Fin 11, k ≠ 0 → sbpfGpr k.val ∉ ([1#5, 12#5, 13#5, 14#5, 15#5, 16#5, 17#5, 20#5] : List (BitVec 5)) := by decide
+          refine (A.gpr _ (ne k e)).trans ((hregs k).trans ?_)
+          show _ = ((vm.regs.set! 0 0)[k.val]!).toBitVec
+          rw [regs_zero _ (fun h => e (Fin.ext h))]
+      · show r (.GPR xCu) s - 10#64 = (vm.cu - 10).toBitVec
+        rw [hcu]; rfl
+      · refine A.top.trans ?_
+        show L.flatPtr .stack + (r (.GPR 11#5) s - _) - _ = L.flatPtr .stack + (((vm.regs.set! 0 0)[10]!).toBitVec - _) - _
+        rw [regs_zero _ (by decide), show (vm.regs[10]!).toBitVec = r (.GPR 11#5) s from (hregs 10).symm]
+
 #trjitt_verify_axioms syscallWords_emitted
+#trjitt_verify_axioms trampolineHelper
 #trjitt_verify_axioms sync
 #trjitt_verify_axioms syscallResult_frame
 #trjitt_verify_axioms syscallHelper

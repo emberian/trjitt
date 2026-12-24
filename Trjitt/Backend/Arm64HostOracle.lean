@@ -1,5 +1,6 @@
 import Trjitt.Backend.Arm64Adequacy
 import Trjitt.Backend.X64HostOracle
+import Trjitt.Backend.MemSyscalls
 
 /-!
 # Host-call contract for the ARM64 backend
@@ -66,6 +67,10 @@ theorem mem_write4_other (a x : BitVec 64) (v : BitVec 32) (s : ArmState) (ha : 
 
 /-! ## 2. The native context -/
 
+/-- What `ctx.halt_pc` holds at entry when the image may answer memory system calls itself (`TRJITT_HOST_ANSWER_MEM`). No pc is that
+    large, and hosts that know nothing of it leave zero, the pc of the last halt or `2 ^ 64 - 1` there. -/
+abbrev memLeaveWord : BitVec 64 := 0xFFFFFFFFFFFFFFFE#64
+
 /-- The context every callback receives, the address range of the image, and the native stack. `image` is
     what a load finds in the image: compiled code reads its fault table and pc table from there. -/
 structure HostEnv where
@@ -73,6 +78,8 @@ structure HostEnv where
   code  : HostSpan
   stack : HostSpan
   image : Memory
+  /-- The host's callback answers the memory system calls as the built-in handler does, so the image may answer them itself. -/
+  answers : Bool := false
 
 /-- `TrjittNativeCtx` is `0x918` bytes. -/
 def HostEnv.ctxSpan (env : HostEnv) : HostSpan := ⟨env.ctx, 0x918⟩
@@ -141,6 +148,9 @@ structure GuestMapped (ver : Version) (env : HostEnv) (L : HostLayout) (m : Gues
   flat_wlen     : ∀ rid, rid ≠ .rodata → env.field64 s (flatWlenOff rid) =
                     BitVec.ofNat 64
                       (if (getRegion m rid).writable then (getRegion m rid).data.size else 0)
+  /-- `ctx.halt_pc` (`+0xC0`), which emitted code writes only when it halts, asks for such answers only where the host would
+      give them. -/
+  leave         : env.field64 s 0xC0 = memLeaveWord → env.answers = true
   flat_sync     : ∀ rid i, i < (getRegion m rid).data.size →
                     s.mem (L.flatPtr rid + BitVec.ofNat 64 i) =
                       ((getRegion m rid).data.get! i).toBitVec
@@ -201,6 +211,7 @@ theorem GuestMapped.frame {ver : Version} {env : HostEnv} {L : HostLayout} {m : 
       flat_len := fun rid => (hf _ (by cases rid <;> decide)).trans (h.flat_len rid)
       flat_wptr := fun rid hr => (hf _ (by cases rid <;> decide)).trans (h.flat_wptr rid hr)
       flat_wlen := fun rid hr => (hf _ (by cases rid <;> decide)).trans (h.flat_wlen rid hr)
+      leave := fun e => h.leave ((hf _ (by decide)).symm.trans e)
       flat_sync := fun rid i hi => (ho _ (.flat rid) i hi).trans (h.flat_sync rid i hi)
       ext_count := (hf _ (by decide)).trans h.ext_count
       ext_ptr := (hf _ (by decide)).trans h.ext_ptr
@@ -362,6 +373,8 @@ def SyscallResult (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : Ho
     state at the callee's first instruction to those after its `RET`. -/
 structure HostCallContract (ver : Version) (env : HostEnv) (sys : SyscallHandler) where
   call : ArmState → HostSide → ArmState → HostSide → Prop
+  /-- A host that lets the image answer memory system calls has the built-in answers to them. -/
+  mem : env.answers = true → MemSyscalls.BuiltinMem sys
   /-- Fault states the host promises to serve. -/
   canServe : ArmState → Prop
   aapcs : ∀ {s g t g'}, call s g t g' → AapcsReturn env s t
@@ -445,8 +458,9 @@ theorem refuse_aapcs {env : HostEnv} (hw : EnvWf env) {s : ArmState} (habi : Cal
 
 /-- A host for the default syscall handler: it refuses every fault, aborts every syscall, and
     returns from every call. -/
-def refusingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) :
+def refusingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler) :
     HostCallContract ver env defaultSyscallHandler where
+  mem := hmem
   call s g t g' := CallAbi env s ∧ t = refuseState env s ∧ g' = g
   canServe _ := False
   aapcs := fun ⟨habi, ht, _⟩ => ht ▸ refuse_aapcs hw habi

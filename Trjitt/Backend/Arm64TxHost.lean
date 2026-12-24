@@ -16,28 +16,17 @@ open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.LnsymSim
 open Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout HostSide SideResult GuestExtStoreOk Owner Apart span guestDisjoint OneTable owns_of_valid)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide SideResult GuestStoreOk Owner Apart span guestDisjoint OneTable owns_of_valid)
 
 variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L L' : HostLayout} {m m' n : GuestMem} {s : ArmState}
 
 /-! ## 1. What a host state says about the guest -/
 
-theorem flat_le (h : GuestMapped ver env L m s) (rid : MemRegionId) : (getRegion m rid).data.size ≤ 2 ^ 32 := by
-  by_cases hr : rid = .rodata
-  · subst hr; exact h.rodata_size
-  · exact h.flat_size rid hr
-
 /-- A host state determines the guest memory up to the access right of empty regions. -/
 theorem sameMem_of_mapped (h : GuestMapped ver env L m s) (h' : GuestMapped ver env L' m' s) :
     SameMem m m' ∧ L'.flatPtr = L.flatPtr := by
-  obtain ⟨-, hn, hx⟩ := table_unique h h'
+  obtain ⟨hl, o, -, hrw⟩ := flat_unique h h'
   have hp : L'.flatPtr = L.flatPtr := funext fun rid => (h'.flat_ptr rid).symm.trans (h.flat_ptr rid)
-  have hl : ∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size := fun rid => by
-    have e := congrArg BitVec.toNat ((h'.flat_len rid).symm.trans (h.flat_len rid))
-    have b := flat_le h rid
-    have b' := flat_le h' rid
-    simp only [BitVec.toNat_ofNat] at e
-    omega
   have bytes : ∀ {x y : ByteArray}, y.size = x.size → (∀ i, i < x.size → (x.get! i).toBitVec = (y.get! i).toBitVec) → x = y := by
     intro x y hs hb
     refine ByteArray.ext (Array.ext hs.symm fun i h1 h2 => ?_)
@@ -53,15 +42,7 @@ theorem sameMem_of_mapped (h : GuestMapped ver env L m s) (h' : GuestMapped ver 
   have flat : ∀ rid, rid ≠ .rodata → SameRegion (getRegion m rid) (getRegion m' rid) := by
     intro rid hr
     refine ⟨(h.flat_vaddr rid hr).trans (h'.flat_vaddr rid hr).symm, data rid, fun hz => ?_⟩
-    have b := h.flat_size rid hr
-    have e := (h.flat_wlen rid hr).symm.trans (h'.flat_wlen rid hr)
-    rw [hl rid] at e
-    cases hw : (getRegion m rid).writable <;> cases hw' : (getRegion m' rid).writable <;> first
-      | rfl
-      | (rw [hw, hw'] at e
-         have e := congrArg BitVec.toNat e
-         simp at e
-         omega)
+    exact (hrw rid hr hz).symm
   refine ⟨⟨?_, flat .stack (by decide), flat .heap (by decide), flat .input (by decide), ?_⟩, hp⟩
   · have ev : m.rodata.vaddr = m'.rodata.vaddr := by
       have h1 := h.rodata_vaddr
@@ -74,8 +55,7 @@ theorem sameMem_of_mapped (h : GuestMapped ver env L m s) (h' : GuestMapped ver 
     cases hx : m.rodata; cases hy : m'.rodata
     rw [hx, hy] at ev ed ew
     cases ev; cases ed; cases ew; rfl
-  · have o : OneTable L m L' m' := ⟨h.ext_ok, h'.ext_ok, GuestMapped.regions h, GuestMapped.regions h', hn, hx, fun rid _ => hl rid⟩
-    refine Array.ext o.size.symm fun i h1 h2 => ?_
+  · refine Array.ext o.size.symm fun i h1 h2 => ?_
     obtain ⟨ev, ez, ew, ep⟩ := o.same h1
     have r := fun k => h.ext_sync i k h1
     have r' := fun k => h'.ext_sync i k h2
@@ -122,11 +102,7 @@ theorem mapped_same (h : GuestMapped ver env L m s) (e : SameMem m n) : GuestMap
       flat_ptr := h.flat_ptr
       flat_len := fun rid => by rw [hd rid]; exact h.flat_len rid
       flat_wptr := h.flat_wptr
-      flat_wlen := fun rid hr => by
-        rw [h.flat_wlen rid hr, hd rid]
-        by_cases hz : (getRegion m rid).data.size = 0
-        · rw [hz]; simp
-        · rw [(e.region rid).writable hz]
+      flat_wlen := h.flat_wlen
       flat_sync := fun rid i hi => by
         have hi' : i < (getRegion m rid).data.size := by rw [← hd rid]; exact hi
         rw [hd rid]; exact h.flat_sync rid i hi'
@@ -303,8 +279,7 @@ theorem after_mapped (hwf : EnvWf env) {t : ArmState} (ht : t.mem = afterMem L m
       flat_ptr := fun rid => (fld _ (by cases rid <;> decide)).trans (hm.flat_ptr rid)
       flat_len := fun rid => by rw [(hw.flat rid).size]; exact (fld _ (by cases rid <;> decide)).trans (hm.flat_len rid)
       flat_wptr := fun rid hr => (fld _ (by cases rid <;> decide)).trans (hm.flat_wptr rid hr)
-      flat_wlen := fun rid hr => by
-        rw [(hw.flat rid).size, (hw.flat rid).writable]; exact (fld _ (by cases rid <;> decide)).trans (hm.flat_wlen rid hr)
+      flat_wlen := fun rid hr => (fld _ (by cases rid <;> decide)).trans (hm.flat_wlen rid hr)
       flat_sync := fun rid k hk => by
         have hk' : k < (getRegion m rid).data.size := by rw [← (hw.flat rid).size]; exact hk
         rw [ht]
@@ -356,7 +331,7 @@ theorem r_with_mem (f : StateField) (mem : Memory) (s : ArmState) : r f { s with
 
 /-- **A host answers with any guest the syscall may leave.** -/
 theorem answer_exists (hwf : EnvWf env) {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver env L vm hash s) (hw : MemWrites vm.mem vm'.mem) (code : BitVec 32) :
-    ∃ t L1, AapcsReturn env s t ∧ env.exitCode t = code ∧ CtxHolds env vm' t ∧ L1.flatPtr = L.flatPtr ∧ GuestMapped ver env L1 vm'.mem t := by
+    ∃ t L1, AapcsReturn env s t ∧ env.exitCode t = code ∧ CtxHolds env vm' t ∧ L1.flatPtr = L.flatPtr ∧ L1.opened = L.opened ∧ GuestMapped ver env L1 vm'.mem t := by
   let q : ArmState := { s with mem := afterMem L vm.mem vm'.mem s.mem }
   have hr : ∀ f, r f q = r f s := fun f => r_with_mem f _ s
   have hq := after_mapped he.mapped hw hwf (t := q) rfl
@@ -365,7 +340,7 @@ theorem answer_exists (hwf : EnvWf env) {hash : UInt32} {vm vm' : VmState} (he :
   have off : ∀ {x : BitVec 64}, (∀ sp, L.Owns vm.mem sp → x.toNat < sp.base.toNat ∨ sp.base.toNat + sp.len ≤ x.toNat) → q.mem x = s.mem x :=
     fun h => after_other h
   refine ⟨_, L, ⟨a.pc.trans (hr _), a.sp.trans (hr _), fun i h1 h2 => (a.saved i h1 h2).trans (hr _), a.err, a.program, fun x h1 h2 => ?_, fun h => a.ready ?_⟩,
-    answer_exit hwf, answer_holds hwf, rfl, answer_mapped hwf hq⟩
+    answer_exit hwf, answer_holds hwf, rfl, rfl, answer_mapped hwf hq⟩
   · refine (a.frames x (by rw [hr]; exact h1) h2).trans (off fun sp hsp => ?_)
     have := (he.mapped.owned_sep sp hsp).2
     have := he.abi.sp_in
@@ -381,7 +356,7 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
     (∀ L m v width cu, FaultEntry ver env L m v width cu s → FaultResult ver env L m v width cu s t ∧ g' = g) ∧
     (∀ L vm hash, SyscallEntry ver env L vm hash s → g = .of vm → SyscallResult ver env sys L vm hash t ∧ SideResult sys vm hash g') ∧
     (CanTake ver env s → env.exitCode t = 0)
-  canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestExtStoreOk m v width → CanTake ver env s
+  canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestStoreOk m v width → CanTake ver env s
   aapcs h := h.1
   fault_sound h he := h.2.1 _ _ _ _ _ he
   fault_live h he hok hs := h.2.2.2 (hs _ _ _ _ _ he hok)
@@ -394,22 +369,22 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
     · -- a store fault is served as for any other handler
       obtain ⟨t, g', h1, h2, -, h4⟩ := registerCall_returns hwf defaultSyscallHandler_registerSyscalls (s := s) (g := g) (.inl ⟨L0, m0, v0, w0, cu0, he0⟩)
       exact ⟨t, g', h1, h2, fun _ _ _ he _ => split he0 he, h4⟩
-    · have nofault : ¬ CanTake ver env s := fun ⟨_, _, _, _, _, _, he, _⟩ => split he he0
+    · have nofault : ¬ CanTake ver env s := fun ⟨_, h⟩ => let ⟨_, _, _, _, _, he⟩ := h.fault; split he he0
       -- every guest this state may stand for gets the same answer
       have same : ∀ {L vm hash}, SyscallEntry ver env L vm hash s → g = .of vm →
-          SameReply (sys hash0 vm0) (sys hash vm) ∧ L.flatPtr = L0.flatPtr := fun he hg' => by
+          SameReply (sys hash0 vm0) (sys hash vm) ∧ L.flatPtr = L0.flatPtr ∧ L.opened = L0.opened := fun he hg' => by
         obtain ⟨hr, hc⟩ := holds_agree he0.holds he.holds
         rw [← UInt32.toBitVec_inj.mp (he0.id.symm.trans he.id)]
         obtain ⟨hm, hp⟩ := sameMem_of_mapped he0.mapped he.mapped
         have hs := hg.symm.trans hg'
-        exact ⟨hsys.visible hash0 vm0 _ he0.regs he.regs ⟨hr, hc, hm⟩ (congrArg HostSide.returnData hs) (congrArg HostSide.returnProgramId hs), hp⟩
+        exact ⟨hsys.visible hash0 vm0 _ he0.regs he.regs ⟨hr, hc, hm⟩ (congrArg HostSide.returnData hs) (congrArg HostSide.returnProgramId hs), hp, (flat_unique he0.mapped he.mapped).2.2.1⟩
       have w0 := hsys.writes hash0 vm0 he0.regs
       cases ho : sys hash0 vm0 with
       | cont vm' =>
         rw [ho] at w0
-        obtain ⟨t, L1, h1, h2, h3, h5, h6⟩ := answer_exists hwf he0 (vm' := vm') w0 0
+        obtain ⟨t, L1, h1, h2, h3, h5, h5', h6⟩ := answer_exists hwf he0 (vm' := vm') w0 0
         refine ⟨t, .of vm', h1, fun _ _ _ _ _ he => split he he0, fun L vm hash he hg' => ?_, fun h => absurd h nofault⟩
-        obtain ⟨hs, hp⟩ := same he hg'
+        obtain ⟨hs, hp, ho'⟩ := same he hg'
         rw [ho] at hs
         cases hv : sys hash vm with
         | halt c vm2 => rw [hv] at hs; exact hs.elim
@@ -419,7 +394,7 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
           refine ⟨?_, fun vm3 h3' => ?_⟩
           · unfold SyscallResult
             rw [hv]
-            refine ⟨h2, holds_of_agree h3 r1 r2, L1, mapped_same h6 r3, by rw [h5, hp], fun _ => ⟨by rw [h5, hp], fun rid => ?_⟩⟩
+            refine ⟨h2, holds_of_agree h3 r1 r2, L1, mapped_same h6 r3, by rw [h5, hp], fun _ => ⟨by rw [h5, hp], by rw [h5', ho'], fun rid => ?_⟩⟩
             have w := hsys.writes hash vm he.regs
             rw [hv] at w
             have w := w.flat rid
@@ -431,7 +406,7 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
       | halt c vm' =>
         rw [ho] at w0
         obtain ⟨hne, w0⟩ := w0
-        obtain ⟨t, L1, h1, h2, h3, h5, h6⟩ := answer_exists hwf he0 (vm' := vm') w0 c.toUInt32.toBitVec
+        obtain ⟨t, L1, h1, h2, h3, h5, -, h6⟩ := answer_exists hwf he0 (vm' := vm') w0 c.toUInt32.toBitVec
         refine ⟨t, g, h1, fun _ _ _ _ _ he => split he he0, fun L vm hash he hg' => ?_, fun h => absurd h nofault⟩
         obtain ⟨hs, -⟩ := same he hg'
         rw [ho] at hs

@@ -1,6 +1,6 @@
 import Trjitt.Backend.X64MemFront
 import Trjitt.Backend.X64SyscallFar
-import Trjitt.Backend.X64WinTableWords
+import Trjitt.Backend.X64StoreCallback
 
 /-!
 # A memory call without the host, between slots
@@ -88,22 +88,7 @@ theorem probeEntry_of_arrival (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : 
   unfold callerHeader at fact
   have he := c.env z
   have hgT := mapped_wrote hwf (by omega) henv hw hgm
-  have htab : WinTables a ver cfg st.vm sT.proc.mm.mem := by
-    have h0 : WinTables a ver cfg st.vm s0.proc.mm.mem := by
-      obtain ⟨g1, _, _, g4, g5, _, g7, g8, _, g10, g11, _⟩ := hi.gmem
-      refine winTables_congr h.tables ⟨rfl, rfl⟩ ⟨rfl, rfl, rfl, rfl⟩ (fun rid => ?_) (Or.inr h.rodata)
-      cases rid with
-      | rodata => exact ⟨g1, fun hn => absurd rfl hn⟩
-      | stack => exact ⟨g4, fun _ => g5⟩
-      | heap => exact ⟨g7, fun _ => g8⟩
-      | input => exact ⟨g10, fun _ => g11⟩
-    have tz : ∀ o, 56 ≤ o → o + 8 ≤ 216 → load64 sT.proc.mm.mem (a.frameBase.add o) = load64 s0.proc.mm.mem (a.frameBase.add o) := by
-      intro o h5 h6
-      have e : a.frameBase.add o = a.stackBase.add (a.stackDepth - 264 + o) := addr_add_add _ _ _
-      rw [e]
-      exact zone_stack hwf hw (by omega) (by omega)
-    exact ⟨fun tag ht => by rw [tz _ (by omega) (by omega), tz _ (by omega) (by omega)]; exact h0.ro tag ht,
-      fun tag ht => by rw [tz _ (by omega) (by omega), tz _ (by omega) (by omega)]; exact h0.wr tag ht⟩
+  have htab : WinTables a ver cfg sT.proc.mm.mem := winTables_of_zone hwf (by omega) hw h.tables
   exact {
     tf := he.tf, ac := he.ac, df := c.df.trans h.df, shstk := he.shstk
     rsp := A.rsp
@@ -117,10 +102,7 @@ theorem probeEntry_of_arrival (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : 
       exact code_canon z hkR
     env_ok := envOk_of_hostEnv hwf he
     mapped := hgT
-    tables := fun j hj => by
-      rw [show X64Adequacy.tblWords ver cfg (fun k => (oracleEnv a).field64 sT.proc.mm.mem (8 * k)) j = _ from
-        congrFun (X64MemBetween.tblWords_of_mapped (cfg := cfg) hHL hgT) j]
-      exact X64MemBetween.tbl_of_winTables hwf htab j hj }
+    tables := fun j hj => htab j hj }
 
 theorem kept_reg : ∀ i : Fin 10, i.val ≠ 0 → hostReg i ∉ [rax, rcx, rdx, rbx, rsp, r15] := by decide
 theorem kept_no : ∀ i : Fin 10, i.val ≠ 0 → i.val.toUInt8 ≠ (0 : Sbpf.Reg) := by decide
@@ -136,12 +118,12 @@ theorem served_done {c : SyscallCfg} {refund : Nat} (hwf : AbiWf a) (hroom : Sta
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) (hP : q + 24 + 264 ≤ a.stackDepth) {k : Nat} (A : Arrived a hash st q k kR s0 sT)
-    (hsys : sys hash (syscallVm st) = solanaBuiltinSyscallHandler c hash (syscallVm st))
+    (hsys : ∀ vm', solanaBuiltinSyscallHandler c hash (syscallVm st) = .cont vm' → sys hash (syscallVm st) = .cont vm')
     (S : Served arch.profile ver (oracleEnv a) HL c hash (syscallVm st) sT (q + 16) s) :
     SyscallDone arch a img ver cfg bias ret thunk HL st kR (sys hash (syscallVm st)) s0 s (.of st.vm) := by
   obtain ⟨-, m', sC, D, nD, va, hH, hm', hEC, hmC, wD, frC, hpk, g', mem, vec, cf, zf, is, fr, hv, kg, sp', b0, cu'⟩ := S
   have hinv := solanaBuiltin_invariants _ _ _ _ hH
-  rw [hH] at hsys
+  replace hsys := hsys _ hH
   rw [hsys]
   obtain ⟨k1, -, k3, k4, k5⟩ := hkeeps.cont (vm := syscallVm st) h.rel.1.1.2.1 hsys
   have hst := hwf.stack_lt
@@ -258,15 +240,7 @@ theorem served_done {c : SyscallCfg} {refund : Nat} (hwf : AbiWf a) (hroom : Sta
   · -- the window tables
     have tz : ∀ o, 56 ≤ o → o + 8 ≤ 216 → load64 s.proc.mm.mem (a.frameBase.add o) = load64 s0.proc.mm.mem (a.frameBase.add o) := fun o h5 h6 => by
       refine load64_congr fun i hi' => above _ ?_ ?_ <;> (rw [show a.frameBase.add o = a.stackBase.add (a.stackDepth - 264 + o) from addr_add_add _ _ _, addr_add_add, addr_add_toNat _ _ (by omega)]; omega)
-    have h1 : WinTables a ver cfg vmE s.proc.mm.mem := ⟨fun tag ht => by rw [tz _ (by omega) (by omega), tz _ (by omega) (by omega)]; exact h.tables.ro tag ht,
-      fun tag ht => by rw [tz _ (by omega) (by omega), tz _ (by omega) (by omega)]; exact h.tables.wr tag ht⟩
-    obtain ⟨g1, _, _, g4, g5, _, g7, g8, _, g10, g11, _⟩ := hi.gmem
-    refine winTables_congr h1 ⟨rfl, rfl⟩ hHL (fun rid => ?_) (Or.inr (k5.trans h.rodata))
-    cases rid with
-    | rodata => exact ⟨z4.symm.trans g1, fun hn => absurd rfl hn⟩
-    | stack => exact ⟨z1.symm.trans g4, fun _ => w1.symm.trans g5⟩
-    | heap => exact ⟨z3.symm.trans g7, fun _ => w3.symm.trans g8⟩
-    | input => exact ⟨z2.symm.trans g10, fun _ => w2.symm.trans g11⟩
+    exact h.tables.congr tz fun k hk => by unfold RegionWord at hk; exact hCtx _ (by omega) (by omega)
   · rw [hspS, hsp]
     refine load64_congr fun i hi' => above _ ?_ ?_ <;> (rw [addr_add_add, addr_add_add, addr_add_toNat _ _ (by omega)]; omega)
 

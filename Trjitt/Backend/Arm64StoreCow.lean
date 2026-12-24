@@ -20,7 +20,7 @@ open Trjitt.Emit.Arm64BranchFrames
 open Trjitt.Backend.Arm64IsaLemmas Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.Arm64ProofBase
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout HostSide GuestExtStoreOk)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide GuestStoreOk)
 
 /-- Words 83 to 86: at most two attempts, and only with a trampoline. -/
 def cowHeadWords : List (BitVec 32) :=
@@ -96,7 +96,7 @@ inductive CowResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestM
   /-- The host refused: at the failure exit. -/
   | refused (kept : CowKept env s S F v t) (pc : r .PC t = wordAddr base (i - 11))
       (code : env.exitCode t ≠ 0)
-      (mapped : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t)
+      (mapped : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ L'.opened = L.opened ∧ GuestMapped ver env L' m t)
       (tables : ∀ x : BitVec 64, F ≤ x.toNat → x.toNat < F + 160 → t.mem x = s.mem x)
   /-- The host served the store: back at the lookup, with a table entry that takes it. -/
   | served (kept : CowKept env s S F v t) (pc : r .PC t = wordAddr base (i - 74))
@@ -182,7 +182,7 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
     (hwd : 1 ≤ width ∧ width ≤ 8)
     (hv : r (.GPR xWin0) s = v.toBitVec) (hn : r (.GPR xWin1) s = BitVec.ofNat 64 width) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ CowResult ver env L m base i s S F v width t ∧
-      (GuestExtStoreOk m v width → (∀ cu u, FaultEntry ver env L m v width cu u → H.canServe u) →
+      (GuestStoreOk m v width → (∀ cu u, FaultEntry ver env L m v width cu u → H.canServe u) →
         r .PC t = wordAddr base (i - 74)) := by
   obtain ⟨w0, hw⟩ := hw.append
   obtain ⟨w1, hw⟩ := hw.append
@@ -243,7 +243,7 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
       exact (hxg rn hmk).trans ((gu1 rn).trans ((rs.high rn (by omega) h2).trans ((back.saved rn h1 h2).trans (old rn hmk))))
     · exact (hxm a h3).trans ((congrFun mu1 a).trans ((back.above a h1 h2).trans (congrFun m1 a)))
   obtain ⟨_, hres⟩ := back.result
-  obtain ⟨L', hfp, hmap, hser⟩ := hres.remap
+  obtain ⟨L', hfp, hmap, hser, hshut⟩ := hres.remap
   have hmu1 : GuestMapped ver env L' m u1 := hmap.frame (fun _ _ a _ _ => congrFun mu1 a) (fun _ _ => congrFun mu1 _)
   have w0u : r (.GPR xWin0) u1 = v.toBitVec := (gu1 _).trans rs.addr
   obtain ⟨n1, rr1⟩ := c1.run
@@ -286,7 +286,7 @@ theorem cowBlock {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : Hos
   · -- refused
     have pc1 : r .PC u1 = wordAddr base (i - 11) := by rw [c4.pc, ite_eq_right h0]
     refine ⟨_, u1, runU, .refused (kept1 g4.err rfl (fun _ _ => rfl) rfl w0u (fun _ _ => rfl)) pc1 ?_
-      ⟨L', hfp, hmu1⟩ (fun x h1 h2 => ?_), fun hok hs => absurd (live hok (fun u hu => hs _ u hu)) h0⟩
+      ⟨L', hfp, hshut h0, hmu1⟩ (fun x h1 h2 => ?_), fun hok hs => absurd (live hok (fun u hu => hs _ u hu)) h0⟩
     · have : env.exitCode u1 = env.exitCode t2 := read_congr (by decide) (fun _ _ => congrFun mu1 _)
       rw [this]; exact h0
     · exact (congrFun mu1 x).trans ((back.above x (by omega) (by omega)).trans (congrFun m1 x))

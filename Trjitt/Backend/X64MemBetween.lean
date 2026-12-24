@@ -1,4 +1,3 @@
-import Trjitt.Backend.X64WinTableWords
 import Trjitt.Backend.X64RunSlots
 import Trjitt.Backend.X64OpSimCall
 import Trjitt.Backend.X64CallImage
@@ -109,15 +108,6 @@ theorem memInv_of_between (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.
   have h16 := framesMapped_aligned hi.frames (show 112 * st.vm.frames.size ≤ a.frameBase.toNat by omega)
   have h16' : (s.cpu.gpr.get rsp).toNat % 16 = a.frameBase.toNat % 16 := h16
   rw [hp, addr_add_toNat _ _ (by omega), hfb] at h16'
-  -- the tables speak of `vmE`, whose regions are those of `st`
-  have htab : WinTables a ver cfg st.vm s.proc.mm.mem := by
-    obtain ⟨g1, _, _, g4, g5, _, g7, g8, _, g10, g11, _⟩ := hi.gmem
-    refine winTables_congr h.tables ⟨rfl, rfl⟩ ⟨rfl, rfl, rfl, rfl⟩ (fun rid => ?_) (Or.inr h.rodata)
-    cases rid with
-    | rodata => exact ⟨g1, fun hn => absurd rfl hn⟩
-    | stack => exact ⟨g4, fun _ => g5⟩
-    | heap => exact ⟨g7, fun _ => g8⟩
-    | input => exact ⟨g10, fun _ => g11⟩
   refine
     { inv := hi
       ctx := rfl
@@ -140,13 +130,11 @@ theorem memInv_of_between (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.
         | input => exact l4
       serv := hsv
       mapped := hgm
-      tables := fun j hj => ?_
+      tables := fun j hj => h.tables j hj
       tramp := htr
       saved := (callerWords_iff hwf).mp h.saved
       codeR := h.codeR
       calls := hd }
-  rw [tblWords_of_mapped hL hgm]
-  exact tbl_of_winTables hwf htab j hj
 
 /-- **The memory invariant is a state between slots**: the C caller's saved registers, the window
     tables and the call stack are all there. -/
@@ -159,13 +147,9 @@ theorem between_of_memInv (hwf : AbiWf a)
     have hf := hI.flat
     exact ⟨congrFun hf .rodata, congrFun hf .stack, congrFun hf .heap, congrFun hf .input⟩
   have hs : a.site st.vm bias ret thunk = a.site vmE bias ret thunk := site_eq hi.gmem rfl
-  refine ⟨hL, ⟨hrel, ?_⟩, hat.1, hat.2, (callerWords_iff hwf).mpr hI.saved, winTables_of_tbl hwf ?_, hI.calls, hI.df,
+  refine ⟨hL, ⟨hrel, ?_⟩, hat.1, hat.2, (callerWords_iff hwf).mpr hI.saved, fun j hj => hI.tables j hj, hI.calls, hI.df,
     hI.codeR, rfl⟩
-  · rw [hs]; exact hi
-  · intro j hj
-    have h1 := hI.tables j hj
-    rw [tblWords_of_mapped hL hI.mapped] at h1
-    exact h1
+  rw [hs]; exact hi
 
 /-- A layout that agrees with the placement moves nothing. -/
 theorem movedAbi_self (hL : LayoutOf a HL) : movedAbi a HL = a := by
@@ -472,7 +456,6 @@ theorem compiled_run {H : HostCallContract ir.version arch.profile (oracleEnv a)
 
 end Halt
 
-#trjitt_verify_axioms tbl_of_winTables
 #trjitt_verify_axioms memInv_of_between
 #trjitt_verify_axioms between_of_memInv
 #trjitt_verify_axioms Live.of_wrote

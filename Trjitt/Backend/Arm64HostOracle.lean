@@ -20,7 +20,7 @@ namespace Trjitt.Backend.Arm64HostOracle
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.X64HostOracle (ExtEntry HostLayout TableOk Owner Apart span guestDisjoint
-  flatPtrOff flatLenOff flatWptrOff flatWlenOff flatBase GuestExtStoreOk HostSide SideResult)
+  flatPtrOff flatLenOff flatWptrOff flatWlenOff flatBase GuestStoreOk HostSide SideResult)
 open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.Arm64ExtStepper Trjitt.Emit.Arm64Encoder
 
 /-! ## 1. Memory reads -/
@@ -136,8 +136,7 @@ structure GuestMapped (ver : Version) (env : HostEnv) (L : HostLayout) (m : Gues
   flat_len      : ∀ rid, env.field64 s (flatLenOff rid) = BitVec.ofNat 64 (getRegion m rid).data.size
   flat_wptr     : ∀ rid, rid ≠ .rodata → env.field64 s (flatWptrOff rid) = L.flatPtr rid
   flat_wlen     : ∀ rid, rid ≠ .rodata → env.field64 s (flatWlenOff rid) =
-                    BitVec.ofNat 64
-                      (if (getRegion m rid).writable then (getRegion m rid).data.size else 0)
+                    BitVec.ofNat 64 (L.opened rid)
   /-- `ctx.halt_pc` (`+0xC0`), which emitted code writes only when it halts, asks for such answers only where the host would
       give them. -/
   leave         : env.field64 s 0xC0 = memLeaveWord → env.answers = true
@@ -311,7 +310,7 @@ structure FaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : Guest
 def RegsHeld (env : HostEnv) (s t : ArmState) : Prop :=
   ∀ x : BitVec 64, env.ctx.toNat ≤ x.toNat → x.toNat < env.ctx.toNat + 0x58 → t.mem x = s.mem x
 
-/-- State after a `FAULT_STORE_AV` callback returned. On success the retried store hits. -/
+/-- State after a `FAULT_STORE_AV` callback returned. On success the retried store hits; a call that reports failure opens nothing. -/
 structure FaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : ArmState) : Prop where
   cu    : env.cu t = cu
@@ -319,7 +318,8 @@ structure FaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : Gues
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t ∧
             (env.exitCode t = 0 →
               L'.StoreHit vaddr width ∧ env.faultVaddr t = 0 ∧ env.faultLen t = 0 ∧
-              env.faultKind t = 0)
+              env.faultKind t = 0) ∧
+            (env.exitCode t ≠ 0 → L'.opened = L.opened)
 
 /-- `ctx.regs[0..10]` and `ctx.cu` hold the registers and meter of `vm`. -/
 def CtxHolds (env : HostEnv) (vm : VmState) (s : ArmState) : Prop :=
@@ -339,7 +339,7 @@ structure SyscallEntry (ver : Version) (env : HostEnv) (L : HostLayout) (vm : Vm
 /-- State after the callback for guest syscall `hash`: the context holds `sys hash vm`. ARM64
     code rebuilds its region tables after a syscall, so the other regions may move, unless the host left
     the hint `TRJITT_HOST_REGIONS_UNCHANGED` (`0x80000000`) in `fault_kind`: it promises that the flat
-    regions are where they were. The guest stack always stays: every active call frame saves a host
+    regions are where they were and open as far. The guest stack always stays: every active call frame saves a host
     pointer into it. -/
 def SyscallResult (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout)
     (vm : VmState) (hash : UInt32) (t : ArmState) : Prop :=
@@ -349,7 +349,7 @@ def SyscallResult (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : Ho
     ∃ L' : HostLayout, GuestMapped ver env L' vm'.mem t ∧
       L'.flatPtr .stack = L.flatPtr .stack ∧
       (env.faultKind t = 0x80000000#32 →
-        L'.flatPtr = L.flatPtr ∧
+        L'.flatPtr = L.flatPtr ∧ L'.opened = L.opened ∧
         ∀ rid, (getRegion vm'.mem rid).vaddr = (getRegion vm.mem rid).vaddr ∧
                (getRegion vm'.mem rid).data.size = (getRegion vm.mem rid).data.size ∧
                (getRegion vm'.mem rid).writable = (getRegion vm.mem rid).writable)
@@ -361,7 +361,7 @@ def SyscallResult (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : Ho
     state at the callee's first instruction to those after its `RET`. -/
 structure HostCallContract (ver : Version) (env : HostEnv) (sys : SyscallHandler) where
   call : ArmState → HostSide → ArmState → HostSide → Prop
-  /-- A host that lets the image answer memory system calls has the built-in answers to them. -/
+  /-- A host that lets the image answer memory system calls goes on as the built-in handler does where that one goes on. -/
   mem : env.answers = true → MemSyscalls.BuiltinMem sys
   /-- Fault states the host promises to serve. -/
   canServe : ArmState → Prop
@@ -370,7 +370,7 @@ structure HostCallContract (ver : Version) (env : HostEnv) (sys : SyscallHandler
     FaultEntry ver env L m vaddr width cu s →
     FaultResult ver env L m vaddr width cu s t ∧ g' = g
   fault_live : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
-    FaultEntry ver env L m vaddr width cu s → GuestExtStoreOk m vaddr width → canServe s →
+    FaultEntry ver env L m vaddr width cu s → GuestStoreOk m vaddr width → canServe s →
     env.exitCode t = 0
   sys_sound : ∀ {s t g' L vm hash}, call s (.of vm) t g' →
     SyscallEntry ver env L vm hash s →
@@ -455,7 +455,7 @@ def refusingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.an
   fault_sound := fun ⟨_, ht, hg⟩ he => by
     subst ht
     refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw _ (.inl (by omega)), _, rfl, refuse_mapped hw he.mapped,
-      fun h0 => ?_⟩, hg⟩
+      fun h0 => ?_, fun _ => rfl⟩, hg⟩
     rw [refuse_exit hw] at h0
     exact absurd h0 (by decide)
   fault_live := fun _ _ _ h => h.elim

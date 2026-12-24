@@ -54,7 +54,7 @@ def witMem : GuestMem :=
     heap := ⟨0x300000000, ⟨(List.replicate 16 (0 : UInt8)).toArray⟩, true⟩ }
 
 def witLayout : HostLayout :=
-  ⟨fun rid => match rid with | .heap => 0x400800 | _ => 0, fun _ => 0, 0, 0, fun _ => ⟨0, 0, 0, 0⟩, fun _ => .table⟩
+  ⟨fun rid => match rid with | .heap => 0x400800 | _ => 0, fun rid => match rid with | .heap => 16 | _ => 0, fun _ => 0, 0, 0, fun _ => ⟨0, 0, 0, 0⟩, fun _ => .table⟩
 
 def witSt : PackedIrState :=
   { vm := { regs := #[0, 0, 0x300000000, 0, 0, 0, 0, 0, 0, 0, 0x200000000], pc := 0, cu := 5,
@@ -118,7 +118,7 @@ theorem wit_mapped : GuestMapped .v3 X64Machine.zellicBaseProfile.feat witEnv wi
       ext_ptr := by decide +kernel
       ext_ptr_ne := fun h => absurd rfl h
       ext_at := fun i hi => absurd hi (Nat.not_lt_zero i)
-      ext_ok := .empty rfl rfl
+      ext_ok := .empty rfl rfl fun rid => by cases rid <;> decide +kernel
       ext_write := fun i hi => absurd hi (Nat.not_lt_zero i)
       ext_sync := wit_noExt
       ext_sorted := fun _ j _ hj => absurd hj (Nat.not_lt_zero j)

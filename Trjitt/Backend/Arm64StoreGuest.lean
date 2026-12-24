@@ -5,7 +5,7 @@ import Trjitt.Backend.Arm64GuestTables
 # The store search against the guest's ext regions
 
 `find_hit`: a hit names a writable region that holds the store, and the host address of its first
-byte. `find_refuse`: a store the guest accepts into an ext region is never refused. Both hold for
+byte. `find_refuse`: a store the guest accepts and no open view takes is never refused. Both hold for
 every table, `COW` and `GROWABLE` entries included.
 -/
 
@@ -14,7 +14,7 @@ namespace Trjitt.Backend.Arm64SlowMem
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout GuestExtStoreOk Candidate)
+open Trjitt.Backend.X64HostOracle (HostLayout GuestStoreOk Candidate regionOf)
 open Trjitt.Backend.X64StoreFaultGuest (Within)
 
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
@@ -128,16 +128,25 @@ theorem find_at {v : UInt64} (n : BitVec 64) {c : Nat} (hc : Candidate L v c) :
     rw [rawTable_length] at hj
     rw [rawTable_get]; exact hc.last j hij hj, rawTable_get]
 
-/-- **A store the guest accepts is never refused.** -/
+/-- **A store the guest accepts and that is not open is never refused.** -/
 theorem find_refuse (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64} (hn : 1 ≤ n.toNat) (h8 : n.toNat ≤ 8)
-    (hf : storeFind v.toBitVec n (rawTable L L.count) = .refuse) :
-    ¬ GuestExtStoreOk m v n.toNat := by
-  rintro ⟨i, hi, hwr, h1, h2⟩
-  obtain ⟨c, hc, hh, he⟩ := hm.ext_ok.covers i hi v n.toNat hn h8 h1 (by omega)
+    (hno : ¬ L.Open v n.toNat) (hf : storeFind v.toBitVec n (rawTable L L.count) = .refuse) :
+    ¬ GuestStoreOk m v n.toNat := by
+  intro hok
+  -- the region that takes the store is in the table there
+  have key : ∃ c, Candidate L v c ∧ (regionOf m (L.home c)).writable = true ∧ v.toNat + n.toNat ≤ (L.ext c).vmAddr.toNat + (L.ext c).len.toNat := by
+    rcases hok with ⟨rid, hr, hw, h1, h2⟩ | ⟨i, hi, hw, h1, h2⟩
+    · have hv := hm.flat_vaddr rid hr
+      have hlt : L.opened rid < (getRegion m rid).data.size :=
+        Nat.lt_of_not_le fun hle => hno ⟨rid, hr, by rw [← hv]; exact h1, by rw [← hv]; omega⟩
+      obtain ⟨c, hc, hh, he⟩ := hm.ext_ok.shut rid hr hw hlt v n.toNat hn h8 h1 (by omega)
+      exact ⟨c, hc, by rw [hh]; exact hw, he⟩
+    · obtain ⟨c, hc, hh, he⟩ := hm.ext_ok.covers i hi v n.toNat hn h8 h1 (by omega)
+      exact ⟨c, hc, by rw [hh]; exact hw, he⟩
+  obtain ⟨c, hc, hwr, he⟩ := key
   have hle := hc.le
   rw [find_at n hc] at hf
   have hw := (hm.ext_ok.piece c hc.lt).writable_iff
-  rw [hh] at hw
   revert hf
   unfold StoreEntry.find
   have a1 : ¬ v.toBitVec.toNat < (rawEntry L c).vm.toNat := by
@@ -150,10 +159,10 @@ theorem find_refuse (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64
   · have p2 : (rawEntry L c).flags &&& 3 = 2 := (hw.mp hwr).resolve_left p1
     rw [ite_eq_right p1, ite_eq_left p2]; exact fun h => nomatch h
 
-/-- **After a served callback the search hits.** `StoreHit` is what the host contract promises. -/
+/-- **After a served callback the search hits**, or the store is open. `StoreHit` is what the host contract promises. -/
 theorem find_of_storeHit {v : UInt64} {n : BitVec 64}
-    (hs : L.StoreHit v n.toNat) : ∃ h, storeFind v.toBitVec n (rawTable L L.count) = .hit h := by
-  obtain ⟨c, hc, hfl, h2⟩ := hs
+    (hs : L.StoreHit v n.toNat) (hno : ¬ L.Open v n.toNat) : ∃ h, storeFind v.toBitVec n (rawTable L L.count) = .hit h := by
+  obtain ⟨c, hc, hfl, h2⟩ := hs.resolve_left hno
   rw [find_at n hc]
   unfold StoreEntry.find
   have a1 : ¬ v.toBitVec.toNat < (rawEntry L c).vm.toNat := Nat.not_lt.mpr hc.le

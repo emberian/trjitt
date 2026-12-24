@@ -816,8 +816,7 @@ theorem between_of_frame {prof : Profile} {img : ByteArray} {ver : Version} {cfg
     loaded := hat.2
     saved := ⟨(w _).trans hs.r15, (w _).trans hs.r14, (w _).trans hs.r13, (w _).trans hs.r12,
       (w _).trans hs.rbp, (w _).trans hs.rbx, (w _).trans hs.ret⟩
-    tables := ⟨fun tag ht => by rw [w, w]; exact h.tables.ro tag ht,
-      fun tag ht => by rw [w, w]; exact h.tables.wr tag ht⟩
+    tables := h.tables.congr (fun _ _ _ => w _) fun _ _ => w _
     depth := h.depth
     df := hf.df.trans h.df
     codeR := hf.spanPerm h.codeR

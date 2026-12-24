@@ -72,9 +72,7 @@ theorem stack_len (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top) :
   split
   · exact Nat.zero_le _
   · rw [show env.field64 s0.proc.mm.mem 0xD0 = _ from hw]
-    refine Nat.le_trans (X64OpSimWinGuard.effLen_le _) ?_
-    show (if m.stack.writable then m.stack.data.size else 0) ≤ _
-    split <;> omega
+    exact Nat.le_trans (X64OpSimWinGuard.effLen_le _) (hE.mapped.ext_ok.opened_le .stack)
 
 theorem cmp_whole (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top) {a b c : UInt64}
     (ha : s0.cpu.gpr.get rdi = a.toBitVec) (hb : s0.cpu.gpr.get rsi = b.toBitVec) (hc : s0.cpu.gpr.get r9 = c.toBitVec)

@@ -3,8 +3,8 @@ import Trjitt.Backend.Arm64StoreCall
 /-!
 # A host that serves ARM64 store faults
 
-`servingHost` privatizes a pending copy-on-write entry in place: it marks the entry writable, clears
-the fault fields and returns. It meets `HostCallContract` and `ServesFaults`, so the store helper's
+`servingHost` privatizes a pending copy-on-write entry in place, or opens a flat region that was open in part: it marks the entry
+writable or writes the length of the store view, clears the fault fields and returns. It meets `HostCallContract` and `ServesFaults`, so the store helper's
 theorems have an instance in which the callback path is taken and succeeds.
 -/
 
@@ -13,7 +13,8 @@ namespace Trjitt.Backend.Arm64SlowMem
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim Trjitt.Backend.Arm64IsaLemmas
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout HostSide GuestExtStoreOk ExtEntry Owner Apart span TableOk Candidate)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide GuestStoreOk GuestExtStoreOk ExtEntry Owner Apart span TableOk Candidate
+  OneTable openAll openAll_owns openAll_table flatPtrOff flatLenOff flatWptrOff flatWlenOff)
 
 variable {ver : Version} {env : HostEnv} {L L' : HostLayout} {m m' : GuestMem} {s : ArmState}
 
@@ -68,6 +69,39 @@ theorem table_unique (h : GuestMapped ver env L m s) (h' : GuestMapped ver env L
   simp only at h1 h2 h3 h4
   subst h1 h2 h3 h4
   rfl
+
+theorem flat_le (h : GuestMapped ver env L m s) (rid : MemRegionId) : (getRegion m rid).data.size ≤ 2 ^ 32 := by
+  by_cases hr : rid = .rodata
+  · subst hr; exact h.rodata_size
+  · exact h.flat_size rid hr
+
+/-- Two guests of one state have flat regions of the same sizes, open as far, and with the same access rights where they have bytes. -/
+theorem flat_unique (h : GuestMapped ver env L m s) (h' : GuestMapped ver env L' m' s) :
+    (∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size) ∧ OneTable L m L' m' ∧ L'.opened = L.opened ∧
+      (∀ rid, rid ≠ .rodata → (getRegion m rid).data.size ≠ 0 → (getRegion m' rid).writable = (getRegion m rid).writable) := by
+  obtain ⟨-, hn, hx⟩ := table_unique h h'
+  have hl : ∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size := fun rid => by
+    have e := congrArg BitVec.toNat ((h'.flat_len rid).symm.trans (h.flat_len rid))
+    have b := flat_le h rid
+    have b' := flat_le h' rid
+    simp only [BitVec.toNat_ofNat] at e
+    omega
+  have o : OneTable L m L' m' := ⟨h.ext_ok, h'.ext_ok, GuestMapped.regions h, GuestMapped.regions h', hn, hx, fun rid _ => hl rid⟩
+  have hop : L'.opened = L.opened := by
+    funext rid
+    by_cases hr : rid = .rodata
+    · subst hr
+      have b := h.ext_ok.opened .rodata
+      have b' := h'.ext_ok.opened .rodata
+      rw [show (getRegion m .rodata).writable = false from h.rodata_ro] at b
+      rw [show (getRegion m' .rodata).writable = false from h'.rodata_ro] at b'
+      exact (Nat.le_zero.mp b').trans (Nat.le_zero.mp b).symm
+    have e := congrArg BitVec.toNat ((h'.flat_wlen rid hr).symm.trans (h.flat_wlen rid hr))
+    have b := Nat.le_trans (h.ext_ok.opened_le rid) (flat_le h rid)
+    have b' := Nat.le_trans (h'.ext_ok.opened_le rid) (flat_le h' rid)
+    simp only [BitVec.toNat_ofNat] at e
+    omega
+  exact ⟨hl, o, hop, fun rid hr hz => o.flat_rw hr (congrFun hop rid) hz⟩
 
 /-- The state after serving: entry `c` of the table at `tab`, whose flags were `f`, is private, the
     fault fields are zero, and the processor is back at the caller. -/
@@ -125,7 +159,10 @@ theorem owned_owns {c : Nat} {sp : HostSpan} (h : (owned L c).Owns m sp) : L.Own
 theorem owned_table {c : Nat} (T : TableOk L m) (hw : (L.ext c).flags &&& 3 = 1 ∨ (L.ext c).flags &&& 3 = 2) : TableOk (owned L c) m := by
   have o := owned_ext L c
   refine ⟨T.home, fun k hk => ?_, fun j k h1 h2 => by rw [(o j).1, (o k).1]; exact T.mono j k h1 h2, fun i hi a n h1 h2 h3 h4 => ?_, T.seen, T.order,
-    fun k hk => by rw [(o k).2.1]; exact T.full k hk⟩
+    fun k hk => by rw [(o k).2.1]; exact T.full k hk, T.opened, fun rid hr hw h a n h1 h2 h3 h4 => ?_⟩
+  rotate_right
+  · obtain ⟨k, hc, h5, h6⟩ := T.shut rid hr hw h a n h1 h2 h3 h4
+    exact ⟨k, ⟨hc.lt, by rw [(o k).1]; exact hc.le, fun x h7 h8 => by rw [(o x).1]; exact hc.last x h7 h8⟩, h5, by rw [(o k).1, (o k).2.1]; exact h6⟩
   · have p := T.piece k hk
     refine ⟨by rw [(o k).1]; exact p.lo, by rw [(o k).1, (o k).2.1]; exact p.hi, by rw [(o k).1, (o k).2.2.1]; exact p.host, ?_⟩
     rw [(o k).2.2.2]
@@ -238,7 +275,7 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
         cases o <;> rfl
       intro o o' h1 h2 h3
       rw [hs, hs]; exact hm.apart o o' h1 h2 h3
-  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega), owned L c, rfl, hmap, fun _ => ⟨?_, ?_, ?_, ?_⟩⟩,
+  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega), owned L c, rfl, hmap, fun _ => ⟨.inr ?_, ?_, ?_, ?_⟩, fun _ => rfl⟩,
     (field 4 0x60 (by decide)).trans he.exit0⟩
   · obtain ⟨o1, o2, _, o4⟩ := owned_ext L c c
     exact ⟨c, ⟨hlt, by rw [o1]; exact ht.cand.le, fun x h1 h2 => by rw [(owned_ext L c x).1]; exact ht.cand.last x h1 h2⟩,
@@ -280,10 +317,6 @@ theorem served_aapcs (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec
   · unfold servedState; rw [r_of_w_different (by decide)]; simp only [r_of_write_mem_bytes]; exact he.abi.err
   · unfold servedState; simp only [w_program, write_mem_bytes_program]
 
-/-- A fault this host can serve. -/
-def CanTake (ver : Version) (env : HostEnv) (s : ArmState) : Prop :=
-  ∃ L m v width cu c, FaultEntry ver env L m v width cu s ∧ Takes L v width c
-
 /-- What one state says about its fault does not depend on the layout it is read with. -/
 theorem takes_transfer {v v' : UInt64} {width width' c : Nat} {cu cu' : BitVec 64}
     (h : FaultEntry ver env L m v width cu s) (ht : Takes L v width c)
@@ -301,60 +334,263 @@ theorem takes_transfer {v v' : UInt64} {width width' c : Nat} {cu cu' : BitVec 6
   subst ev ew
   exact ⟨⟨ht.cand.of_eq e2 e3, by rw [ec]; exact ht.write, by rw [ec]; exact ht.hi⟩, e1, ec⟩
 
+/-! ## Opening a flat region -/
+
+/-- The state after opening: the store view of `rid` is `n` bytes long, the fault fields are zero, and the processor is back at the caller. -/
+def openedState (env : HostEnv) (rid : MemRegionId) (n : Nat) (s : ArmState) : ArmState :=
+  w .PC (r (.GPR 30#5) s)
+    (write_mem_bytes 8 (BitVec.ofNat 64 (env.ctx.toNat + flatWlenOff rid)) (BitVec.ofNat 64 n)
+      (write_mem_bytes 4 (BitVec.ofNat 64 (env.ctx.toNat + 0x104)) 0#32
+        (write_mem_bytes 4 (BitVec.ofNat 64 (env.ctx.toNat + 0x100)) 0#32
+          (write_mem_bytes 8 (BitVec.ofNat 64 (env.ctx.toNat + 0xF8)) 0#64 s))))
+
+/-- The bytes opening writes. -/
+def OpenedArea (C o a : Nat) : Prop := (C + 0xF8 ≤ a ∧ a < C + 0x108) ∨ (C + o ≤ a ∧ a < C + o + 8)
+
+theorem wlenOff_in {rid : MemRegionId} (hr : rid ≠ .rodata) : 0xD0 ≤ flatWlenOff rid ∧ flatWlenOff rid + 8 ≤ 0xF8 := by
+  cases rid <;> first | exact absurd rfl hr | decide
+
+theorem opened_mem (hC : env.ctx.toNat + 0x118 ≤ 2 ^ 64) {rid : MemRegionId} (hr : rid ≠ .rodata) (n : Nat) :
+    Cells (openedState env rid n s)
+        [⟨BitVec.ofNat 64 (env.ctx.toNat + flatWlenOff rid), env.ctx.toNat + flatWlenOff rid, 8, BitVec.ofNat 64 n⟩,
+         ⟨BitVec.ofNat 64 (env.ctx.toNat + 0x104), env.ctx.toNat + 0x104, 4, 0#32⟩,
+         ⟨BitVec.ofNat 64 (env.ctx.toNat + 0x100), env.ctx.toNat + 0x100, 4, 0#32⟩,
+         ⟨BitVec.ofNat 64 (env.ctx.toNat + 0xF8), env.ctx.toNat + 0xF8, 8, 0#64⟩] ∧
+      ∀ x : BitVec 64, ¬ OpenedArea env.ctx.toNat (flatWlenOff rid) x.toNat → (openedState env rid n s).mem x = s.mem x := by
+  have ho := wlenOff_in hr
+  obtain ⟨l1, m1⟩ := Track.store (P := OpenedArea env.ctx.toNat (flatWlenOff rid)) (Cells.nil s) (fun _ _ => rfl)
+    (t := write_mem_bytes 8 (BitVec.ofNat 64 (env.ctx.toNat + 0xF8)) 0#64 s) rfl (env.ctx.toNat + 0xF8) rfl
+    (by omega) (by simp) (fun x h1 h2 => .inl (by omega))
+  obtain ⟨l2, m2⟩ := Track.store l1 m1 (t := write_mem_bytes 4 (BitVec.ofNat 64 (env.ctx.toNat + 0x100)) 0#32 _) rfl
+    (env.ctx.toNat + 0x100) rfl (by omega) (by simp <;> omega) (fun x h1 h2 => .inl (by omega))
+  obtain ⟨l3, m3⟩ := Track.store l2 m2 (t := write_mem_bytes 4 (BitVec.ofNat 64 (env.ctx.toNat + 0x104)) 0#32 _) rfl
+    (env.ctx.toNat + 0x104) rfl (by omega) (by simp <;> omega) (fun x h1 h2 => .inl (by omega))
+  obtain ⟨l4, m4⟩ := Track.store l3 m3
+    (t := write_mem_bytes 8 (BitVec.ofNat 64 (env.ctx.toNat + flatWlenOff rid)) (BitVec.ofNat 64 n) _) rfl
+    (env.ctx.toNat + flatWlenOff rid) rfl (by omega) (by simp <;> omega) (fun x h1 h2 => .inr (by omega))
+  have e : (openedState env rid n s).mem = _ := ArmState.mem_w_eq_mem _ _ _
+  exact ⟨l4.keep e, fun x hx => (congrFun e x).trans (m4 x hx)⟩
+
+/-- **Opening is sound**, for a store that the region takes. -/
+theorem opened_result (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} {rid : MemRegionId} {n : Nat}
+    (he : FaultEntry ver env L m v width cu s) (hr : rid ≠ .rodata) (hw : (getRegion m rid).writable = true) (hn : n = (getRegion m rid).data.size)
+    (h1 : (getRegion m rid).vaddr.toNat ≤ v.toNat) (h2 : v.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size) :
+    FaultResult ver env L m v width cu s (openedState env rid n s) ∧ env.exitCode (openedState env rid n s) = 0 := by
+  have hm := he.mapped
+  have hcc := hwf.ctx_canon
+  have ho := wlenOff_in hr
+  unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at hcc
+  dsimp only at hcc
+  obtain ⟨cells, mem⟩ := opened_mem (s := s) (env := env) (by omega) hr n
+  generalize openedState env rid n s = t at cells mem ⊢
+  have ctxAt : ∀ d, env.ctx + BitVec.ofNat 64 d = BitVec.ofNat 64 (env.ctx.toNat + d) := fun d => by
+    rw [BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  have field : ∀ (k off : Nat), off + k ≤ flatWlenOff rid ∨ (flatWlenOff rid + 8 ≤ off ∧ off + k ≤ 0xF8) ∨ (0x108 ≤ off ∧ off + k ≤ 0x118) →
+      read_mem_bytes k (env.ctx + BitVec.ofNat 64 off) t = read_mem_bytes k (env.ctx + BitVec.ofNat 64 off) s :=
+    fun k off h => read_congr (by omega) (fun j hj => by
+      rw [BitVec.add_assoc, ← BitVec.ofNat_add]
+      exact mem _ (by unfold OpenedArea; rw [hwf.ctx_add (by omega)]; omega))
+  have data : ∀ sp, L.Owns m sp → ∀ k, k < sp.len → t.mem (sp.base + BitVec.ofNat 64 k) = s.mem (sp.base + BitVec.ofNat 64 k) := by
+    intro sp hsp k hk
+    have hs := (hm.owned_sep sp hsp).1
+    have hc := hm.owned_canon sp hsp
+    unfold HostSpan.canonicalLa48 la48UserLimit at hc
+    unfold HostSpan.disjoint HostEnv.ctxSpan at hs
+    dsimp only at hs
+    exact mem _ (by unfold OpenedArea; rw [add_toNat (by omega)]; omega)
+  have tabRead : ∀ i j k, i < L.count → j + k ≤ 32 →
+      read_mem_bytes k (L.extPtr + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 j) t =
+        read_mem_bytes k (L.extPtr + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 j) s := by
+    intro i j k hi hj
+    refine read_congr (by omega) (fun x hx => ?_)
+    rw [BitVec.add_assoc, BitVec.add_assoc, ← BitVec.ofNat_add, ← BitVec.ofNat_add]
+    exact data _ .table _ (show 32 * i + (j + x) < 32 * L.count by omega)
+  have hmap : GuestMapped ver env (openAll L rid n) m t := by
+    refine
+      { hm with
+        rodata_vaddr := ?_
+        leave := fun e => hm.leave ((field 8 0xC0 (by omega)).symm.trans e)
+        flat_ptr := fun r => (field 8 _ (by have : flatPtrOff r + 8 ≤ 0xD0 := by cases r <;> decide
+                                            omega)).trans (hm.flat_ptr r)
+        flat_len := fun r => (field 8 _ (by have : flatLenOff r + 8 ≤ 0xD0 := by cases r <;> decide
+                                            omega)).trans (hm.flat_len r)
+        flat_wptr := fun r hr' => (field 8 _ (by cases r <;> cases rid <;> first | exact absurd rfl hr' | exact absurd rfl hr | decide)).trans (hm.flat_wptr r hr')
+        flat_wlen := fun r hr' => ?_
+        flat_sync := fun r k hk => (data _ (.flat r) k hk).trans (hm.flat_sync r k hk)
+        ext_count := (field 8 0x110 (by omega)).trans hm.ext_count
+        ext_ptr := (field 8 0x108 (by omega)).trans hm.ext_ptr
+        ext_at := fun i hi => ?_
+        ext_ok := openAll_table hm.ext_ok hr hw hn
+        ext_sync := fun i k hi hk => (data _ (.ext i hi) k hk).trans (hm.ext_sync i k hi hk)
+        owned_canon := fun sp h => hm.owned_canon sp (openAll_owns h)
+        owned_sep := fun sp h => hm.owned_sep sp (openAll_owns h)
+        owned_code := fun sp h => hm.owned_code sp (openAll_owns h)
+        owned_nonnull := fun sp h => hm.owned_nonnull sp (openAll_owns h)
+        apart := ?_ }
+    · have h0 := hm.rodata_vaddr
+      split
+      · rename_i hv; simpa [hv] using h0
+      · rename_i hv
+        rw [show env.field64 t 0xA8 = env.field64 s 0xA8 from field 8 0xA8 (by omega)]
+        simpa [hv] using h0
+    · show _ = BitVec.ofNat 64 (if r = rid then n else L.opened r)
+      split
+      · next e =>
+        subst e
+        show read_mem_bytes 8 (env.ctx + BitVec.ofNat 64 (flatWlenOff r)) t = _
+        rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + flatWlenOff r) (List.mem_cons_self ..)
+      · next e =>
+        refine (field 8 _ ?_).trans (hm.flat_wlen r hr')
+        cases r <;> cases rid <;> first | exact absurd rfl hr' | exact absurd rfl hr | exact absurd rfl e | decide
+    · obtain ⟨a1, a2, a3, a4⟩ := hm.ext_at i hi
+      have h0 := tabRead i 0 8 hi (by omega)
+      simp only [BitVec.add_zero] at h0
+      exact ⟨h0.trans a1, (tabRead i 8 8 hi (by omega)).trans a2, (tabRead i 16 8 hi (by omega)).trans a3, (tabRead i 24 4 hi (by omega)).trans a4⟩
+    · have hs : ∀ o, span (openAll L rid n) m o = span L m o := by
+        intro o
+        cases o <;> rfl
+      intro o o' h1 h2 h3
+      rw [hs, hs]; exact hm.apart o o' h1 h2 h3
+  have hx : env.exitCode t = 0 := (field 4 0x60 (by omega)).trans he.exit0
+  have hv := hm.flat_vaddr rid hr
+  refine ⟨⟨(field 8 0x58 (by omega)).trans he.cu, fun x h1 h2 => mem x (by unfold OpenedArea; omega), openAll L rid n, rfl, hmap,
+    fun _ => ⟨.inl ⟨rid, hr, by rw [← hv]; exact h1, ?_⟩, ?_, ?_, ?_⟩, fun h => absurd hx h⟩, hx⟩
+  · show _ ≤ (if rid = rid then n else _)
+    rw [ite_eq_left rfl, ← hv, hn]; exact h2
+  · show read_mem_bytes 8 _ t = _
+    rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0xF8) (by simp)
+  · show read_mem_bytes 4 _ t = _
+    rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0x100) (by simp)
+  · show read_mem_bytes 4 _ t = _
+    rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0x104) (by simp)
+
+/-- The return conditions of the opening call. -/
+theorem opened_aapcs (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} {rid : MemRegionId} (n : Nat)
+    (he : FaultEntry ver env L m v width cu s) (hr : rid ≠ .rodata) : AapcsReturn env s (openedState env rid n s) := by
+  have hcc := hwf.ctx_canon
+  have hcs := hwf.ctx_stack
+  have ho := wlenOff_in hr
+  unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at hcc
+  unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
+  dsimp only at hcc hcs
+  have hsp := he.abi.sp_in
+  obtain ⟨_, mem⟩ := opened_mem (s := s) (env := env) (by omega) hr n
+  refine ⟨?_, ?_, fun i _ _ => ?_, ?_, ?_, fun a h1 h2 => mem a (by unfold OpenedArea; omega),
+    fun h => h.congr hwf (fun x hx => mem x (by
+      have h1 := hwf.ready_apart hx
+      unfold OpenedArea
+      unfold ReadyByte at hx
+      have h3 := hwf.ctx_code
+      unfold HostSpan.disjoint HostEnv.ctxSpan at h3
+      dsimp only at h3
+      omega))⟩
+  · unfold openedState; rw [r_of_w_same]
+  · unfold openedState; rw [r_of_w_different (by decide)]; simp only [r_of_write_mem_bytes]
+  · unfold openedState; rw [r_of_w_different (by simp)]; simp only [r_of_write_mem_bytes]
+  · unfold openedState; rw [r_of_w_different (by decide)]; simp only [r_of_write_mem_bytes]; exact he.abi.err
+  · unfold openedState; simp only [w_program, write_mem_bytes_program]
+
+/-! ## Serving -/
+
+/-- `t` is what this host makes of a fault at `s` that it can serve. -/
+inductive Serves (ver : Version) (env : HostEnv) (s t : ArmState) : Prop
+  /-- An entry of the table holds the store: it is private from now on. -/
+  | take (L : HostLayout) (m : GuestMem) (v : UInt64) (width : Nat) (cu : BitVec 64) (c : Nat) (entry : FaultEntry ver env L m v width cu s)
+      (takes : Takes L v width c) (eq : t = servedState env L.extPtr c (L.ext c).flags s)
+  /-- A flat region holds the store: all of it is open from now on. -/
+  | opens (L : HostLayout) (m : GuestMem) (v : UInt64) (width : Nat) (cu : BitVec 64) (rid : MemRegionId) (entry : FaultEntry ver env L m v width cu s)
+      (flat : rid ≠ .rodata) (write : (getRegion m rid).writable = true) (lo : (getRegion m rid).vaddr.toNat ≤ v.toNat)
+      (hi : v.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size) (eq : t = openedState env rid (getRegion m rid).data.size s)
+
+/-- A fault this host can serve. -/
+def CanTake (ver : Version) (env : HostEnv) (s : ArmState) : Prop := ∃ t, Serves ver env s t
+
+theorem Serves.fault {t : ArmState} (h : Serves ver env s t) : ∃ L m v width cu, FaultEntry ver env L m v width cu s := by
+  cases h with
+  | take L m v width cu c he => exact ⟨L, m, v, width, cu, he⟩
+  | opens L m v width cu rid he => exact ⟨L, m, v, width, cu, he⟩
+
+theorem Serves.aapcs {t : ArmState} (h : Serves ver env s t) (hwf : EnvWf env) : AapcsReturn env s t := by
+  cases h with
+  | take L m v width cu c he ht e => rw [e]; exact served_aapcs hwf he ht
+  | opens L m v width cu rid he hr _ _ _ e => rw [e]; exact opened_aapcs hwf _ he hr
+
+/-- **Serving is a right answer to every fault that the state may stand for.** -/
+theorem Serves.result {t : ArmState} (h : Serves ver env s t) (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} (he : FaultEntry ver env L m v width cu s) :
+    FaultResult ver env L m v width cu s t ∧ env.exitCode t = 0 := by
+  cases h with
+  | take L1 m1 v1 w1 cu1 c he1 ht1 e =>
+    obtain ⟨ht, e1, e2⟩ := takes_transfer he1 ht1 he
+    rw [e, ← e1, ← e2]
+    exact served_result hwf he ht
+  | opens L1 m1 v1 w1 cu1 rid he1 hr hw h1 h2 e =>
+    obtain ⟨hl, -, -, hrw⟩ := flat_unique he1.mapped he.mapped
+    have ev : v = v1 := UInt64.toBitVec_inj.mp (he.fvaddr.symm.trans he1.fvaddr)
+    have ew : width = w1 := by
+      have := congrArg BitVec.toNat (he.flen.symm.trans he1.flen)
+      have h1 := he.width_le
+      have h2 := he1.width_le
+      simp only [BitVec.toNat_ofNat] at this
+      omega
+    have hp := he1.width_pos
+    have va : (getRegion m rid).vaddr = (getRegion m1 rid).vaddr := (he.mapped.flat_vaddr rid hr).trans (he1.mapped.flat_vaddr rid hr).symm
+    subst ev ew
+    rw [e]
+    exact opened_result hwf he hr ((hrw rid hr (by omega)).trans hw) (hl rid).symm (by rw [va]; exact h1) (by rw [va, hl rid]; exact h2)
+
+/-- **A store the guest accepts can be served.** -/
+theorem canTake_of_ok {v : UInt64} {width : Nat} {cu : BitVec 64} (he : FaultEntry ver env L m v width cu s) (hok : GuestStoreOk m v width) : CanTake ver env s := by
+  rcases hok with ⟨rid, hr, hw, h1, h2⟩ | hext
+  · exact ⟨_, .opens L m v width cu rid he hr hw h1 h2 rfl⟩
+  · obtain ⟨c, hc⟩ := takes_of_ok he.mapped he.width_pos he.width_le hext
+    exact ⟨_, .take L m v width cu c he hc rfl⟩
+
 /-- **A host that serves every fault it can and refuses the rest**, for the default syscall handler. -/
 def servingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler) :
     HostCallContract ver env defaultSyscallHandler where
   mem := hmem
-  call s g t g' := g' = g ∧
-    ((∃ L m v width cu c, FaultEntry ver env L m v width cu s ∧ Takes L v width c ∧
-        t = servedState env L.extPtr c (L.ext c).flags s) ∨
-      (¬ CanTake ver env s ∧ (refusingHost ver env hw hmem).call s g t g'))
-  canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestExtStoreOk m v width → CanTake ver env s
+  call s g t g' := g' = g ∧ (Serves ver env s t ∨ (¬ CanTake ver env s ∧ (refusingHost ver env hw hmem).call s g t g'))
+  canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestStoreOk m v width → CanTake ver env s
   aapcs := by
-    rintro s g t g' ⟨_, ⟨L, m, v, width, cu, c, he, ht, rfl⟩ | ⟨_, h⟩⟩
-    · exact served_aapcs hw he ht
+    rintro s g t g' ⟨_, h | ⟨_, h⟩⟩
+    · exact h.aapcs hw
     · exact (refusingHost ver env hw hmem).aapcs h
   fault_sound := by
-    rintro s g t g' L m v width cu ⟨hg, ⟨L1, m1, v1, w1, cu1, c, he1, ht1, rfl⟩ | ⟨_, h⟩⟩ he
-    · obtain ⟨ht, e1, e2⟩ := takes_transfer he1 ht1 he
-      rw [← e1, ← e2]
-      exact ⟨(served_result hw he ht).1, hg⟩
+    rintro s g t g' L m v width cu ⟨hg, h | ⟨_, h⟩⟩ he
+    · exact ⟨(h.result hw he).1, hg⟩
     · exact (refusingHost ver env hw hmem).fault_sound h he
   fault_live := by
-    rintro s g t g' L m v width cu ⟨hg, ⟨L1, m1, v1, w1, cu1, c, he1, ht1, rfl⟩ | ⟨hno, _⟩⟩ he hok hs
-    · obtain ⟨ht, e1, e2⟩ := takes_transfer he1 ht1 he
-      rw [← e1, ← e2]
-      exact (served_result hw he ht).2
+    rintro s g t g' L m v width cu ⟨hg, h | ⟨hno, _⟩⟩ he hok hs
+    · exact (h.result hw he).2
     · exact absurd (hs _ _ _ _ _ he hok) hno
   sys_sound := by
-    rintro s t g' L vm hash ⟨hg, ⟨L1, m1, v1, w1, cu1, c, he1, _⟩ | ⟨_, h⟩⟩ he
-    · have := he1.kind.symm.trans he.kind
-      exact absurd this (by decide)
+    rintro s t g' L vm hash ⟨hg, h | ⟨_, h⟩⟩ he
+    · obtain ⟨_, _, _, _, _, he1⟩ := h.fault
+      exact absurd (he1.kind.symm.trans he.kind) (by decide)
     · exact (refusingHost ver env hw hmem).sys_sound h he
   returns := by
     intro s g h
     by_cases hc : CanTake ver env s
-    · obtain ⟨L, m, v, width, cu, c, he, ht⟩ := hc
-      exact ⟨_, g, rfl, .inl ⟨L, m, v, width, cu, c, he, ht, rfl⟩⟩
+    · obtain ⟨t, ht⟩ := hc
+      exact ⟨t, g, rfl, .inl ht⟩
     · obtain ⟨t, g', h⟩ := (refusingHost ver env hw hmem).returns h
       have hg : g' = g := h.2.2
       exact ⟨t, g', hg, .inr ⟨hc, h⟩⟩
 
 /-- **The contract and the promise the store slots ask for are met together.** -/
 theorem servingHost_serves (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler) :
-    ServesFaults (servingHost ver env hw hmem) := by
-  intro L m v width cu u _ L' m' v' width' cu' he' hok
-  obtain ⟨c, hc⟩ := takes_of_ok he'.mapped he'.width_pos he'.width_le hok
-  exact ⟨L', m', v', width', cu', c, he', hc⟩
+    ServesFaults (servingHost ver env hw hmem) :=
+  fun _ _ _ _ _ _ _ _ _ _ _ _ he hok => canTake_of_ok he hok
 
 /-- A call at a fault the guest accepts returns with exit code 0. -/
 theorem servingHost_live {hw : EnvWf env} {hmem : env.answers = true → MemSyscalls.BuiltinMem defaultSyscallHandler} {v : UInt64} {width : Nat} {cu : BitVec 64}
-    (he : FaultEntry ver env L m v width cu s) (hok : GuestExtStoreOk m v width) (g : HostSide) :
+    (he : FaultEntry ver env L m v width cu s) (hok : GuestStoreOk m v width) (g : HostSide) :
     ∃ t, (servingHost ver env hw hmem).call s g t g ∧ env.exitCode t = 0 := by
-  obtain ⟨c, hc⟩ := takes_of_ok he.mapped he.width_pos he.width_le hok
-  exact ⟨_, ⟨rfl, .inl ⟨L, m, v, width, cu, c, he, hc, rfl⟩⟩, (served_result hw he hc).2⟩
+  obtain ⟨t, ht⟩ := canTake_of_ok he hok
+  exact ⟨t, ⟨rfl, .inl ht⟩, (ht.result hw he).2⟩
 
 #trjitt_verify_axioms served_result
+#trjitt_verify_axioms opened_result
 #trjitt_verify_axioms servingHost
 #trjitt_verify_axioms servingHost_serves
 #trjitt_verify_axioms servingHost_live

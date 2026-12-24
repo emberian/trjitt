@@ -302,9 +302,7 @@ theorem store_none (hm : GuestMapped ver feat env L m s)
 theorem store_isSome_iff (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) (w : MemWidth) (addr v : UInt64) :
     (m.storeWithCfg cfg w addr v).isSome = true ↔
-      ((∃ rid, rid ≠ .rodata ∧ (getRegion m rid).writable = true ∧
-          Within (getRegion m rid) addr w.bytes.toNat) ∨
-        GuestExtStoreOk m addr w.bytes.toNat) := by
+      GuestStoreOk m addr w.bytes.toNat := by
   constructor
   · intro h
     by_cases hf : ∃ rid, rid ≠ .rodata ∧ Within (getRegion m rid) addr w.bytes.toNat
@@ -422,6 +420,27 @@ theorem candidate_holds (hm : GuestMapped ver feat env L m s) {addr : UInt64} {l
   obtain ⟨c, hc, hh, he⟩ := hm.ext_ok.covers i hi addr len h1 h8 a1 (by omega)
   exact ⟨c, hc, hh, by have := hc.le; omega⟩
 
+/-- **Nor for a flat region behind its open part.** -/
+theorem flat_holds (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len : Nat} (h1 : 1 ≤ len) (h8 : len ≤ 8) {rid : MemRegionId}
+    (hr : rid ≠ .rodata) (hw : (getRegion m rid).writable = true) (h : Within (getRegion m rid) addr len) (hno : ¬ L.Open addr len) :
+    ∃ c, Candidate L addr c ∧ L.home c = .flat rid ∧ addr.toNat - (L.ext c).vmAddr.toNat + len ≤ (L.ext c).len.toNat := by
+  obtain ⟨a1, a2⟩ := h
+  have hlt : L.opened rid < (getRegion m rid).data.size := by
+    refine Nat.lt_of_not_le fun hle => hno ⟨rid, hr, ?_, ?_⟩
+    · rw [← hm.flat_vaddr rid hr]; exact a1
+    · rw [← hm.flat_vaddr rid hr]; omega
+  obtain ⟨c, hc, hh, he⟩ := hm.ext_ok.shut rid hr hw hlt addr len h1 h8 a1 (by omega)
+  exact ⟨c, hc, hh, by have := hc.le; omega⟩
+
+/-- An open store is in a flat region that may be written. -/
+theorem open_within (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len : Nat} (h1 : 1 ≤ len) {rid : MemRegionId} (hr : rid ≠ .rodata)
+    (h2 : (flatBase rid).toNat ≤ addr.toNat) (h3 : addr.toNat - (flatBase rid).toNat + len ≤ L.opened rid) :
+    (getRegion m rid).writable = true ∧ Within (getRegion m rid) addr len := by
+  have h4 := hm.ext_ok.opened_le rid
+  refine ⟨hm.ext_ok.opened_rw (by omega), ?_, ?_⟩
+  · rw [hm.flat_vaddr rid hr]; exact h2
+  · rw [hm.flat_vaddr rid hr]; omega
+
 /-- Bytes inside an entry are inside the region it shows. -/
 theorem entry_within (hm : GuestMapped ver feat env L m s) {addr : UInt64} {c len : Nat} (hc : c < L.count)
     (hle : (L.ext c).vmAddr.toNat ≤ addr.toNat) (hb : addr.toNat - (L.ext c).vmAddr.toNat + len ≤ (L.ext c).len.toNat) :
@@ -472,45 +491,48 @@ theorem candidate_readonly (hm : GuestMapped ver feat env L m s)
   rw [store_shown hm hcfg (hm.ext_ok.home c hc.lt) v (candidate_within_host hm hc hb), hw]
   rfl
 
-/-- Past the end of the candidate, after the flat tries missed: the guest store fails, whatever the entry's flags say. -/
+/-- Past the end of the candidate, for a store that is not open: the guest store fails, whatever the entry's flags say. -/
 theorem candidate_oob (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} {c : Nat}
     (hc : Candidate L addr c) (v : UInt64)
-    (hflat : ∀ rid, rid ≠ .rodata → Within (getRegion m rid) addr w.bytes.toNat →
-      (getRegion m rid).writable = false)
+    (hno : ¬ L.Open addr w.bytes.toNat)
     (hnb : (L.ext c).len.toNat < addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat) :
     m.storeWithCfg cfg w addr v = none := by
-  apply store_none hm hcfg v hflat
+  refine store_none hm hcfg v (fun rid hr hin => Bool.eq_false_iff.mpr fun hw => ?_) ?_
+  · obtain ⟨c', hc', -, hb⟩ := flat_holds hm (memWidth_bytes_pos w) (memWidth_bytes_le w) hr hw hin hno
+    rw [← hc.unique hc'] at hb
+    omega
   intro i hi hin
   obtain ⟨c', hc', -, hb⟩ := candidate_holds hm (memWidth_bytes_pos w) (memWidth_bytes_le w) hi hin
   rw [← hc.unique hc'] at hb
   omega
 
-/-- No entry starts at or below `addr` (an empty table included), after the flat tries missed:
+/-- No entry starts at or below `addr` (an empty table included), for a store that is not open:
     the guest store fails. -/
 theorem no_candidate_none (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} (v : UInt64)
-    (hflat : ∀ rid, rid ≠ .rodata → Within (getRegion m rid) addr w.bytes.toNat →
-      (getRegion m rid).writable = false)
+    (hno : ¬ L.Open addr w.bytes.toNat)
     (hnc : ∀ j, j < L.count → addr.toNat < (L.ext j).vmAddr.toNat) :
     m.storeWithCfg cfg w addr v = none := by
-  apply store_none hm hcfg v hflat
+  refine store_none hm hcfg v (fun rid hr hin => Bool.eq_false_iff.mpr fun hw => ?_) ?_
+  · obtain ⟨c, hc, -⟩ := flat_holds hm (memWidth_bytes_pos w) (memWidth_bytes_le w) hr hw hin hno
+    have := hnc c hc.lt
+    have := hc.le
+    omega
   intro i hi hin
   obtain ⟨c, hc, -⟩ := candidate_holds hm (memWidth_bytes_pos w) (memWidth_bytes_le w) hi hin
   have := hnc c hc.lt
   have := hc.le
   omega
 
-/-- After a successful fault callback the guest store succeeds, in the entry the retry finds. -/
+/-- After a successful fault callback the guest store succeeds. -/
 theorem storeHit_store (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} (v : UInt64)
-    (h : L.StoreHit addr w.bytes.toNat) :
-    ∃ c, Candidate L addr c ∧ (L.ext c).flags &&& 3 = 1 ∧
-      addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat ≤ (L.ext c).len.toNat ∧
-      m.storeWithCfg cfg w addr v =
-        some (writeOwner m (L.home c) (addr.toNat - (regionOf m (L.home c)).vaddr.toNat) w v) := by
-  obtain ⟨c, hc, hf, hb⟩ := h
-  exact ⟨c, hc, hf, hb, candidate_writable hm hcfg hc v hb (Or.inl hf)⟩
+    (h : L.StoreHit addr w.bytes.toNat) : (m.storeWithCfg cfg w addr v).isSome = true := by
+  rcases h with ⟨rid, hr, h1, h2⟩ | ⟨c, hc, hf, hb⟩
+  · obtain ⟨hw, hin⟩ := open_within hm (memWidth_bytes_pos w) hr h1 h2
+    exact (store_isSome_iff hm hcfg w addr v).mpr (.inl ⟨rid, hr, hw, hin⟩)
+  · rw [candidate_writable hm hcfg hc v hb (Or.inl hf)]; rfl
 
 end Mapped
 
@@ -522,6 +544,7 @@ end Mapped
 #trjitt_verify_axioms store_isSome_iff
 #trjitt_verify_axioms store_wrap
 #trjitt_verify_axioms candidate_holds
+#trjitt_verify_axioms flat_holds
 #trjitt_verify_axioms candidate_writable
 #trjitt_verify_axioms candidate_readonly
 #trjitt_verify_axioms candidate_oob
@@ -851,7 +874,7 @@ theorem guestMapped_of_write {o₀ : Owner} {off : Nat} {bs : List Byte}
         rw [hf _ (by cases rid <;> decide), (hflatL rid).2.1]; exact hm.flat_len rid
       flat_wptr := fun rid hr => (hf _ (by cases rid <;> decide)).trans (hm.flat_wptr rid hr)
       flat_wlen := fun rid hr => by
-        rw [hf _ (by cases rid <;> decide), (hflatL rid).2.1, (hflatL rid).2.2]
+        rw [hf _ (by cases rid <;> decide)]
         exact hm.flat_wlen rid hr
       flat_sync := ?_
       flat_write := fun rid hwr => by

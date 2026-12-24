@@ -264,7 +264,7 @@ theorem store_to_cow
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hK : CowCodeP (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hneed : NeedsHost L m vaddr width) :
+    (hneed : NeedsHost L vaddr width) :
     ExecReach prof s (fun s' => ∃ r10v r11v r12v r13v r14v mem' cf' zf',
       Run ⟨s, StackBelow env (lo + 40), env.stack⟩ s'
         ⟨Addr.add (Addr.add env.code.base off) 445,
@@ -347,7 +347,7 @@ theorem cow_null
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hK : CowCodeP (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hneed : NeedsHost L m vaddr width)
+    (hneed : NeedsHost L vaddr width)
     (htr : env.tramp s.proc.mm.mem = 0) :
     ExecReach prof s (Exit env (lo + 40) s 0) := by
   have henv := hE.env
@@ -722,7 +722,7 @@ theorem cow_reach {lo hi : Nat} (hlo : hi = lo + 40)
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hK : CowCodeP (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hneed : NeedsHost L m vaddr width)
+    (hneed : NeedsHost L vaddr width)
     (hne : env.tramp s.proc.mm.mem ≠ 0) :
     ExecReach prof s (fun s1 => ∃ g mem cf zf,
       Run ⟨s, StackBelow env hi, env.stack⟩ s1
@@ -757,7 +757,7 @@ theorem cow_enter
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hK : CowCodeP (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hneed : NeedsHost L m vaddr width) :
+    (hneed : NeedsHost L vaddr width) :
     ExecReach prof s (fun s1 => ∃ g mem cf zf,
       Run ⟨s, CallbackW env (q + 120), env.stack⟩ s1
         ⟨env.tramp s.proc.mm.mem, g, mem, s.cpu.vec, cf, zf⟩ q
@@ -808,7 +808,7 @@ theorem cow_to_callee
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hK : CowCodeP (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hneed : NeedsHost L m vaddr width) (hw8 : width ≤ 8) :
+    (hneed : NeedsHost L vaddr width) (hw8 : width ≤ 8) :
     ExecReach prof s (fun s1 =>
       FaultEntry ver prof.feat env L m vaddr width (s.cpu.gpr.get r15) s1 ∧ AtCallback env s1 ∧
       AtCallee env q (Addr.add (Addr.add env.code.base off) 527) s s1) := by
@@ -1529,12 +1529,13 @@ end After
 
 /-! ## 7. The window tables across the helper -/
 
-/-- One guest memory mapped with its flat regions in the same place gives the region fields the
+/-- Two guest memories mapped with flat regions of the same sizes, in the same place and open as far, give the region fields the
     window tables are built from the same values. -/
 theorem tblWords_mapped {ver : Version} {feat : Features} {cfg : AgaveConfig} {env : HostEnv}
-    {L L' : HostLayout} {m : GuestMem} {s s' : State}
-    (hm : GuestMapped ver feat env L m s) (hm' : GuestMapped ver feat env L' m s')
-    (hflat : L'.flatPtr = L.flatPtr) :
+    {L L' : HostLayout} {m m' : GuestMem} {s s' : State}
+    (hm : GuestMapped ver feat env L m s) (hm' : GuestMapped ver feat env L' m' s')
+    (hflat : L'.flatPtr = L.flatPtr) (hopen : L'.opened = L.opened)
+    (hsz : ∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size) (hrv : m'.rodata.vaddr = m.rodata.vaddr) :
     X64Adequacy.tblWords ver cfg (fun k => env.field64 s'.proc.mm.mem (8 * k)) =
       X64Adequacy.tblWords ver cfg (fun k => env.field64 s.proc.mm.mem (8 * k)) := by
   have hp : ∀ rid, env.field64 s'.proc.mm.mem (flatPtrOff rid) =
@@ -1542,13 +1543,13 @@ theorem tblWords_mapped {ver : Version} {feat : Features} {cfg : AgaveConfig} {e
     rw [hm'.flat_ptr, hm.flat_ptr, hflat]
   have hl : ∀ rid, env.field64 s'.proc.mm.mem (flatLenOff rid) =
       env.field64 s.proc.mm.mem (flatLenOff rid) := fun rid => by
-    rw [hm'.flat_len, hm.flat_len]
+    rw [hm'.flat_len, hm.flat_len, hsz]
   have hwp : ∀ rid, rid ≠ .rodata → env.field64 s'.proc.mm.mem (flatWptrOff rid) =
       env.field64 s.proc.mm.mem (flatWptrOff rid) := fun rid h => by
     rw [hm'.flat_wptr rid h, hm.flat_wptr rid h, hflat]
   have hwl : ∀ rid, rid ≠ .rodata → env.field64 s'.proc.mm.mem (flatWlenOff rid) =
       env.field64 s.proc.mm.mem (flatWlenOff rid) := fun rid h => by
-    rw [hm'.flat_wlen rid h, hm.flat_wlen rid h]
+    rw [hm'.flat_wlen rid h, hm.flat_wlen rid h, hopen]
   refine tblWords_congr ver cfg ?_ ?_
   · intro k hk
     have hc : k = 13 ∨ k = 14 ∨ k = 15 ∨ k = 16 ∨ k = 17 ∨ k = 18 ∨ k = 19 ∨ k = 20 ∨ k = 25 ∨
@@ -1573,19 +1574,7 @@ theorem tblWords_mapped {ver : Version} {feat : Features} {cfg : AgaveConfig} {e
     have h2 := hm'.rodata_vaddr
     rw [hv] at h1 h2
     simp only [Bool.false_eq_true, ↓reduceIte] at h1 h2
-    exact h2.trans h1.symm
-
-theorem readByte_of_rd64 {mem mem' : ZellicX86.Memory} {a : Addr} (h : rd64 mem' a = rd64 mem a)
-    {i : Nat} (hi : i < 8) : mem'.readByte (Addr.add a i) = mem.readByte (Addr.add a i) := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro j hj
-  have hb := congrArg (fun x => x.getLsbD (8 * i + j)) h
-  have hd : (8 * i + j) / 8 = i := by omega
-  have hr : (8 * i + j) % 8 = j := by omega
-  simp only [rd64] at hb
-  rw [zellicX86_ofBytesLE_getLsbD 64 _ _ (by omega),
-    zellicX86_ofBytesLE_getLsbD 64 _ _ (by omega)] at hb
-  simpa [readBytes, byteAddrs, hd, hr, hi] using hb
+    exact h2.trans ((congrArg UInt64.toBitVec hrv).trans h1.symm)
 
 section Tables
 
@@ -1595,43 +1584,22 @@ variable {ver : Version} {feat : Features} {cfg : AgaveConfig} {env : HostEnv}
 /-- Tables that were right and are untouched stay right. -/
 theorem TablesHold.of_bytes (henv : EnvOk feat env s) (hroom : top + 272 ≤ env.stack.len)
     (hm : GuestMapped ver feat env L m s) (hm' : GuestMapped ver feat env L' m s')
-    (hflat : L'.flatPtr = L.flatPtr)
+    (hflat : L'.flatPtr = L.flatPtr) (hopen : L'.opened = L.opened)
     (hb : ∀ a, TableBytes env top a → s'.proc.mm.mem.readByte a = s.proc.mm.mem.readByte a)
     (h : TablesHold ver cfg env top s.proc.mm.mem) :
     TablesHold ver cfg env top s'.proc.mm.mem := by
   intro j hj
-  rw [tblWords_mapped hm hm' hflat]
+  rw [tblWords_mapped hm hm' hflat hopen (fun _ => rfl) rfl]
   refine Eq.trans (rd64_congr fun i hi => hb _ ?_) (h j hj)
   rw [addr_add_add]
   unfold TableBytes
   rw [span_add_toNat henv.stack_canon (by omega)]
   omega
 
-/-- Two tables that are both right for one guest memory are the same bytes. -/
-theorem TablesHold.bytes_eq (henv : EnvOk feat env s) (hroom : top + 272 ≤ env.stack.len)
-    (hm : GuestMapped ver feat env L m s) (hm' : GuestMapped ver feat env L' m s')
-    (hflat : L'.flatPtr = L.flatPtr)
-    (h : TablesHold ver cfg env top s.proc.mm.mem)
-    (h' : TablesHold ver cfg env top s'.proc.mm.mem) :
-    ∀ a, TableBytes env top a → s'.proc.mm.mem.readByte a = s.proc.mm.mem.readByte a := by
-  intro a ha
-  unfold TableBytes at ha
-  obtain ⟨n, hn⟩ : ∃ n, a.toNat = env.stack.base.toNat + top + 56 + n :=
-    ⟨a.toNat - (env.stack.base.toNat + top + 56), by omega⟩
-  have hj : n / 8 < 20 := by omega
-  have e : a = Addr.add (Addr.add env.stack.base (top + (56 + 8 * (n / 8)))) (n % 8) := by
-    apply BitVec.eq_of_toNat_eq
-    rw [addr_add_add, span_add_toNat henv.stack_canon (by omega)]
-    omega
-  rw [e]
-  refine readByte_of_rd64 ?_ (Nat.mod_lt _ (by decide))
-  rw [h' _ hj, h _ hj, tblWords_mapped hm hm' hflat]
-
 end Tables
 
 #trjitt_verify_axioms tblWords_mapped
 #trjitt_verify_axioms TablesHold.of_bytes
-#trjitt_verify_axioms TablesHold.bytes_eq
 
 /-! ## 8. The whole store helper -/
 
@@ -1720,9 +1688,9 @@ theorem mapped_of_stackFrame {W : Addr → Prop} (hm : GuestMapped ver prof.feat
 
 /-- After a served fault the store no longer needs the host. -/
 theorem not_needsHost_of_storeHit {addr : UInt64} (hm : GuestMapped ver prof.feat env L m s)
-    (hw : 1 ≤ width) (h : L.StoreHit addr width) : ¬ NeedsHost L m addr width := by
-  rintro ⟨_, _, c', hc', hwhy⟩
-  obtain ⟨c, hc, hfl, hbd⟩ := h
+    (hw : 1 ≤ width) (h : L.StoreHit addr width) : ¬ NeedsHost L addr width := by
+  rintro ⟨_, hno, c', hc', hwhy⟩
+  obtain ⟨c, hc, hfl, hbd⟩ := h.resolve_left hno
   have e : c = c' := hc.unique hc'
   subst e
   rcases hwhy with ⟨_, h2⟩ | ⟨h1, _⟩
@@ -1738,8 +1706,7 @@ end Whole
     layout in force at the return. A store that needs the host makes one call of the trampoline;
     if the host serves it, the window tables are refreshed and one retry hits.
 
-    `TablesHold` is kept, and the table bytes are then the ones the helper was entered with: a
-    fault callback leaves the flat regions where they are. -/
+    `TablesHold` is kept: the tables are those of the context at the return, whatever the host opened. -/
 theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : HostLayout)
     (m : GuestMem) (s : State) (buf : ByteArray) (bRef : Trjitt.Tactics.FrameSpec.CodeBuf)
@@ -1761,10 +1728,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
     X64Arch.OReach a H s (fun s' => ∃ L' res,
       Returned a.profile.feat env hi top s res s' ∧
       StoreTranslated ver a.profile.feat cfg env L L' m w addr v res s s' ∧
-      (TablesHold ver cfg env top s.proc.mm.mem →
-        TablesHold ver cfg env top s'.proc.mm.mem ∧
-        ∀ b, TableBytes env top b →
-          s'.proc.mm.mem.readByte b = s.proc.mm.mem.readByte b)) := by
+      (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem)) := by
   have hbelow := hR.below
   have hroom := hR.room
   have henv := hE.env
@@ -1772,7 +1736,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
       X64Arch.OReach a H s0 P := fun h g pos => by
     obtain ⟨k, t, hs, hp⟩ := X64Adequacy.X64Arch.of_execReach a h pos
     exact ⟨k, (t, g), X64Arch.stepN_oracle_of_machine a H g hs, hp, rfl⟩
-  by_cases hneed : NeedsHost L m addr w.bytes.toNat
+  by_cases hneed : NeedsHost L addr w.bytes.toNat
   · obtain ⟨q, rfl⟩ : ∃ q, hi = q + 120 := ⟨hi - 120, by have := hE.room; omega⟩
     have htop := hE.top
     have hstkT : ∀ b, StackBelow env (q + 24) b ∨ TableBytes env top b →
@@ -1789,14 +1753,14 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
     refine X64Arch.OReach.trans (X64Arch.OReach.call (H := H)
       (P := fun t => SysVReturn a.profile.feat env s1 t ∧
         FaultResult ver a.profile.feat env L m addr w.bytes.toNat (s.cpu.gpr.get r15) s1 t ∧
-        (GuestExtStoreOk m addr w.bytes.toNat → env.exitCode t.proc.mm.mem = 0)) hAt (fun g => ?_)) ?_
+        (GuestStoreOk m addr w.bytes.toNat → env.exitCode t.proc.mm.mem = 0)) hAt (fun g => ?_)) ?_
     · obtain ⟨t, g', ht⟩ := H.returns (g := g) (Or.inl ⟨L, m, addr, w.bytes.toNat, _, hF⟩)
       obtain ⟨hr, hg⟩ := H.fault_sound ht hF
       subst hg
       exact ⟨t, ht, H.sysv ht, hr, fun hok => H.fault_live ht hF hok (hS hF hserv1 hok)⟩
     rintro t ⟨hV, hFR, hlive⟩
     have henvt := hV.env_ok hF.env_ok
-    obtain ⟨hcu, hregs, L', hflat, hmt, hsv, hserved⟩ := hFR
+    obtain ⟨hcu, hregs, L', hflat, hmt, hsv, hserved, hshut⟩ := hFR
     have hkeep : RegsKept env s.proc.mm.mem t.proc.mm.mem :=
       (regsKept_of_read henv fun a h1 h2 => hA.frame.read a fun hb => by
         have hd := henv.ctx_stack
@@ -1820,25 +1784,19 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
         (not_needsHost_of_storeHit hm4 (X64StoreFaultGuest.memWidth_bytes_pos w) hhit))) ?_
       rintro s5 ⟨res, hx, htr⟩
       have hT5 : TablesHold ver cfg env top s5.proc.mm.mem :=
-        hT4.of_bytes hr.env_ok hroom hm4 htr.mapped rfl fun b hb =>
+        hT4.of_bytes hr.env_ok hroom hm4 htr.mapped rfl rfl fun b hb =>
           (exit_frame hx).2.2.2 b (by unfold StackBelow; unfold TableBytes at hb; omega)
       exact ⟨L', res, hr.returned hE hbelow hroom (hkeep.trans (regsKept_of_stack henvt fun a ha =>
           hf4.read a fun hb => ha (hstkT a hb))) hx, ⟨hflat, fun _ => (hservt.frame
           hpk4 hf4.check (fun _ => rfl) rfl).frame (exit_frame hx).1 (exit_frame hx).2.1
           (fun _ => rfl) rfl, htr⟩,
-        fun hT => ⟨hT5, hT.bytes_eq henv hroom hm htr.mapped hflat hT5⟩⟩
+        fun _ => hT5⟩
     · -- refused: only a store the guest rejects is refused
       have hguest : m.storeWithCfg cfg w addr v = none := by
         cases hg : m.storeWithCfg cfg w addr v with
         | none => rfl
         | some m' =>
-          have hwb : UInt64.ofNat w.bytes.toNat = w.bytes := by cases w <;> rfl
-          rcases (X64StoreFaultGuest.store_isSome_iff hm hcfg w addr v).mp (by rw [hg]; rfl) with
-            ⟨rid, hrid, hwr, hin⟩ | hok
-          · have hno := hneed.2.1 rid hrid hwr
-            rw [hwb] at hno
-            exact absurd hin (X64StoreFaultGuest.offsetOf_eq_none_iff.mp hno)
-          · exact absurd (hlive hok) hec
+          exact absurd (hlive ((X64StoreFaultGuest.store_isSome_iff hm hcfg w addr v).mp (by rw [hg]; rfl))) hec
       refine X64Arch.OReach.mono (lift (cow_failed (top := top) hload hlen hat hE hA hV henvt hcu
         hkeep hec)) ?_
       rintro s5 ⟨hret, hpk5, hf5⟩
@@ -1851,7 +1809,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
           ((callee_frames hE hA hV).2 b (by omega) h2.2)
       exact ⟨L', 0, hret, ⟨hflat, fun _ => hservt.frame hpk5 hf5.check (fun _ => rfl) rfl, ⟨hret.env_ok, hm5, fun _ => rfl,
         fun m' h => (by rw [hguest] at h; cases h), fun h => absurd rfl h⟩⟩,
-        fun hT => ⟨hT.of_bytes henv hroom hm hm5 hflat hbytes, hbytes⟩⟩
+        fun hT => hT.of_bytes henv hroom hm hm5 hflat (hshut hec) hbytes⟩
   · refine X64Arch.OReach.mono (lift (store_translate_loaded a.profile ver cfg env L m s buf off hi
       disp w addr v hcfg hload hlen hat hE hrip hrax hm hneed)) ?_
     rintro s5 ⟨res, hx, htr⟩
@@ -1860,7 +1818,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
       (exit_frame hx).2.2.2 b (by unfold StackBelow; unfold TableBytes at hb; omega)
     exact ⟨L, res, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx, ⟨rfl, fun h => h.frame
       (exit_frame hx).1 (exit_frame hx).2.1 (fun _ => rfl) rfl, htr⟩,
-      fun hT => ⟨hT.of_bytes henv hroom hm htr.mapped rfl hbytes, hbytes⟩⟩
+      fun hT => hT.of_bytes henv hroom hm htr.mapped rfl rfl hbytes⟩
 
 #trjitt_verify_axioms not_needsHost_of_storeHit
 #trjitt_verify_axioms store_translate_host

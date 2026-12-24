@@ -26,6 +26,8 @@ structure Agree (L : HostLayout) (m : GuestMem) (L' : HostLayout) (m' : GuestMem
   ext     : ∀ k, k < L.count → L'.ext k = L.ext k
   home    : ∀ k, k < L.count → L'.home k = L.home k
   flat    : ∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size
+  opened  : L'.opened = L.opened
+  rw      : ∀ rid, rid ≠ .rodata → (getRegion m rid).data.size ≠ 0 → (getRegion m' rid).writable = (getRegion m rid).writable
   acct    : ∀ i, i < m.extRegions.size → (m'.extRegions[i]!).vaddr = (m.extRegions[i]!).vaddr ∧
               (m'.extRegions[i]!).data.size = (m.extRegions[i]!).data.size ∧
               (m'.extRegions[i]!).writable = (m.extRegions[i]!).writable ∧ L'.acct i = L.acct i
@@ -73,7 +75,23 @@ theorem agree_of_mapped {ver : Version} {feat : Features} {env : HostEnv} {L L' 
     rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at e
     exact e
   have o : OneTable L m L' m' := ⟨h.ext_ok, h'.ext_ok, X64StoreFaultGuest.regions_of_mapped h, X64StoreFaultGuest.regions_of_mapped h', hn, he, fun rid _ => hfl rid⟩
-  exact ⟨funext fun rid => (h'.flat_ptr rid).symm.trans (h.flat_ptr rid), hp, hn, o.size, he, o.home, hfl, fun _ hi => o.same hi⟩
+  have hop : L'.opened = L.opened := by
+    funext rid
+    by_cases hr : rid = .rodata
+    · subst hr
+      have b := h.ext_ok.opened .rodata
+      have b' := h'.ext_ok.opened .rodata
+      rw [show (getRegion m .rodata).writable = false from h.rodata_ro] at b
+      rw [show (getRegion m' .rodata).writable = false from h'.rodata_ro] at b'
+      exact (Nat.le_zero.mp b').trans (Nat.le_zero.mp b).symm
+    have e := congrArg BitVec.toNat ((h'.flat_wlen rid hr).symm.trans (h.flat_wlen rid hr))
+    have b := Nat.le_trans (h.ext_ok.opened_le rid) (flat_size_le h rid)
+    have b' := Nat.le_trans (h'.ext_ok.opened_le rid) (flat_size_le h' rid)
+    simp only [BitVec.toNat_ofNat] at e
+    rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at e
+    exact e
+  exact ⟨funext fun rid => (h'.flat_ptr rid).symm.trans (h.flat_ptr rid), hp, hn, o.size, he, o.home, hfl, hop,
+    fun rid hr hz => o.flat_rw hr (congrFun hop rid) hz, fun _ hi => o.same hi⟩
 
 theorem Agree.owns {L L' : HostLayout} {m m' : GuestMem} (h : Agree L m L' m') {sp : HostSpan}
     (ho : L'.Owns m' sp) : L.Owns m sp := by
@@ -341,7 +359,10 @@ variable {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m :
 theorem moved_table (T : TableOk L m) (hwr : (m.extRegions[i]!).writable = true) (base : Addr) : TableOk (moveAcct L i base) m := by
   have sh := moveAcct_shape L i base
   refine ⟨T.home, fun k hk => ?_, fun j k h1 h2 => by rw [(sh j).1, (sh k).1]; exact T.mono j k h1 h2, fun j hj a n h1 h2 h3 h4 => ?_, T.seen, T.order,
-    fun k hk => by rw [(sh k).2]; exact T.full k hk⟩
+    fun k hk => by rw [(sh k).2]; exact T.full k hk, T.opened, fun rid hr hw h a n h1 h2 h3 h4 => ?_⟩
+  rotate_right
+  · obtain ⟨k, c, h5, h6⟩ := T.shut rid hr hw h a n h1 h2 h3 h4
+    exact ⟨k, ⟨c.lt, by rw [(sh k).1]; exact c.le, fun x h7 h8 => by rw [(sh x).1]; exact c.last x h7 h8⟩, h5, by rw [(sh k).1, (sh k).2]; exact h6⟩
   · have p := T.piece k hk
     show Piece (regionOf m (L.home k)) ((moveAcct L i base).base (L.home k)) _
     by_cases h : L.home k = .ext i
@@ -651,10 +672,11 @@ theorem done_fields (henv : EnvOk feat env s) (h : SameMap s.proc.mm.mem mem) :
   · exact (congrArg (ofBytesLE 32) (hz 8 4 (by decide))).trans (by decide)
   · exact (congrArg (ofBytesLE 32) (hz 12 4 (by decide))).trans (by decide)
 
-/-- The host changed nothing of the context, the native stack or the code image. -/
+/-- The host changed nothing of the context, how far stores are open excepted, of the native stack or of the code image. -/
 structure Quiet (env : HostEnv) (s : State) (mem : ZellicX86.Memory) : Prop where
   same  : SameMap s.proc.mm.mem mem
   ctx   : ∀ a : Addr, env.ctx.toNat ≤ a.toNat → a.toNat < env.ctx.toNat + 0x918 →
+            ¬ (env.ctx.toNat + 0xD0 ≤ a.toNat ∧ a.toNat < env.ctx.toNat + 0xF8) →
             mem.readByte a = s.proc.mm.mem.readByte a
   stack : ∀ a : Addr, env.stack.base.toNat ≤ a.toNat →
             a.toNat < env.stack.base.toNat + env.stack.len →
@@ -664,15 +686,15 @@ structure Quiet (env : HostEnv) (s : State) (mem : ZellicX86.Memory) : Prop wher
             mem.readByte a = s.proc.mm.mem.readByte a
 
 theorem done_ctxByte (henv : EnvOk feat env s) (h : Quiet env s mem) (o : Nat)
-    (ho : o < 0xF8 ∨ (0x108 ≤ o ∧ o < 0x118)) :
+    (ho : o < 0xD0 ∨ (0x108 ≤ o ∧ o < 0x118)) :
     (doneState env s mem).proc.mm.mem.readByte (env.ctx.add o) =
       s.proc.mm.mem.readByte (env.ctx.add o) := by
   have hc := ctx_top henv
   have hn : (env.ctx.add o).toNat = env.ctx.toNat + o := add_toNat (by omega)
-  exact (done_readByte henv h.same _ (by omega)).trans (h.ctx _ (by omega) (by omega))
+  exact (done_readByte henv h.same _ (by omega)).trans (h.ctx _ (by omega) (by omega) (by omega))
 
 theorem done_field64 (henv : EnvOk feat env s) (h : Quiet env s mem) (o : Nat)
-    (ho : o + 8 ≤ 0xF8) :
+    (ho : o + 8 ≤ 0xD0) :
     env.field64 (doneState env s mem).proc.mm.mem o = env.field64 s.proc.mm.mem o := by
   apply rd64_congr
   intro k hk
@@ -727,7 +749,136 @@ theorem done_mapped {ver : Version} {L : HostLayout} {m : GuestMem} (henv : EnvO
 
 end Done
 
-/-! ## 5. The served fault -/
+/-! ## 5. Opening a flat region -/
+
+/-- The length of the store view of `rid`, written to the context. -/
+def openMem (env : HostEnv) (rid : MemRegionId) (n : Nat) (mem : ZellicX86.Memory) : ZellicX86.Memory :=
+  writeBytes mem (env.ctx.add (flatWlenOff rid)) (toBytesLE (BitVec.ofNat 64 n) 8)
+
+section Open
+
+variable {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : State} {rid : MemRegionId} {n : Nat}
+
+theorem wlenOff_in (hr : rid ≠ .rodata) : 0xD0 ≤ flatWlenOff rid ∧ flatWlenOff rid + 8 ≤ 0xF8 := by
+  cases rid <;> first | exact absurd rfl hr | decide
+
+theorem openMem_other (henv : EnvOk feat env s) (hr : rid ≠ .rodata) {a : Addr}
+    (h : ¬ (env.ctx.toNat + flatWlenOff rid ≤ a.toNat ∧ a.toNat < env.ctx.toNat + flatWlenOff rid + 8)) :
+    (openMem env rid n s.proc.mm.mem).readByte a = s.proc.mm.mem.readByte a := by
+  have ho := wlenOff_in hr
+  have hc := ctx_top henv
+  have hat : (env.ctx.add (flatWlenOff rid)).toNat = env.ctx.toNat + flatWlenOff rid := add_toNat (by omega)
+  have hlen : (toBytesLE (BitVec.ofNat 64 n) 8).length = 8 := zellicX86_toBytesLE_length _ _
+  exact write_other henv.noalias (by rw [hlen]; omega) (by rw [hlen, hat]; exact h)
+
+theorem open_quiet (henv : EnvOk feat env s) (hr : rid ≠ .rodata) (n : Nat) : Quiet env s (openMem env rid n s.proc.mm.mem) := by
+  have ho := wlenOff_in hr
+  have hs := henv.ctx_stack
+  have hc := henv.ctx_code
+  unfold HostSpan.disjoint HostEnv.ctxSpan at hs hc
+  dsimp only at hs hc
+  exact ⟨(SameMap.refl henv.noalias).write _ _, fun a _ _ h => openMem_other henv hr (by omega), fun a _ _ => openMem_other henv hr (by omega),
+    fun a _ _ => openMem_other henv hr (by omega)⟩
+
+/-- What is open does not matter for the accounts. -/
+theorem openAll_servable (h : L.Servable feat env m s) : (openAll L rid n).Servable feat env m s := by
+  obtain ⟨spare, h1, h2⟩ := h
+  refine ⟨spare, fun i hi hp => ?_, fun i j hi hj hne hp hq => h2 i j hi hj hne hp hq⟩
+  obtain ⟨a1, a2, a3, a4, a5, a6, a7⟩ := h1 i hi hp
+  exact ⟨a1, a2, a3, a4, a5, a6, fun sp ho => a7 sp (openAll_owns ho)⟩
+
+/-- **The guest memory is still mapped** after the host opened a region that may be written. -/
+theorem open_mapped (hm : GuestMapped ver feat env L m s) (henv : EnvOk feat env s) (hr : rid ≠ .rodata) (hw : (getRegion m rid).writable = true)
+    (hn : n = (getRegion m rid).data.size) :
+    GuestMapped ver feat env (openAll L rid n) m (s.withMem (openMem env rid n s.proc.mm.mem)) := by
+  have ho := wlenOff_in hr
+  have hc := ctx_top henv
+  have hq := open_quiet henv hr n
+  have hchk := hq.same.check
+  have hpk : (s.withMem (openMem env rid n s.proc.mm.mem)).cpu.pkru = s.cpu.pkru := rfl
+  have fld : ∀ o, o + 8 ≤ flatWlenOff rid ∨ (flatWlenOff rid + 8 ≤ o ∧ o + 8 ≤ 0x918) →
+      env.field64 (openMem env rid n s.proc.mm.mem) o = env.field64 s.proc.mm.mem o := by
+    intro o h
+    refine rd64_congr fun k hk => ?_
+    rw [addr_add_add]
+    have e : (env.ctx.add (o + k)).toNat = env.ctx.toNat + (o + k) := add_toNat (by omega)
+    exact openMem_other henv hr (by rw [e]; omega)
+  have new : env.field64 (openMem env rid n s.proc.mm.mem) (flatWlenOff rid) = BitVec.ofNat 64 n := by
+    have hat : (env.ctx.add (flatWlenOff rid)).toNat = env.ctx.toNat + flatWlenOff rid := add_toNat (by omega)
+    unfold HostEnv.field64 rd64 openMem
+    rw [readBytes_writeBytes_self _ _ _ (zellicX86_toBytesLE_length _ _) henv.noalias (by rw [hat]; omega) (fun k hk => by
+      rw [addr_add_add]
+      exact x86_mapped_of_check_none (henv.ctx_write (flatWlenOff rid + k) (by show flatWlenOff rid + k < 0x918; omega)).2)]
+    exact zellicX86_ofBytesLE_toBytesLE_64 _
+  have hown : ∀ sp, L.Owns m sp → ∀ k, k < sp.len →
+      (openMem env rid n s.proc.mm.mem).readByte (Addr.add sp.base k) = s.proc.mm.mem.readByte (Addr.add sp.base k) := by
+    intro sp h k hk
+    have e := span_add_toNat (hm.owned_canon sp h) (Nat.le_of_lt hk)
+    have hd := (hm.owned_sep sp h).1
+    unfold HostSpan.disjoint HostEnv.ctxSpan at hd
+    dsimp only at hd
+    exact openMem_other henv hr (by omega)
+  have htab : ∀ i, i < L.count → ∀ j, j < 32 → (openMem env rid n s.proc.mm.mem).readByte (L.extPtr.add (32 * i + j)) =
+      s.proc.mm.mem.readByte (L.extPtr.add (32 * i + j)) := fun i hi j hj => hown _ .table (32 * i + j) (by show 32 * i + j < 32 * L.count; omega)
+  have hsp : ∀ o, span (openAll L rid n) m o = span L m o := fun o => by cases o <;> rfl
+  exact
+    { flat_vaddr := hm.flat_vaddr
+      flat_size := hm.flat_size
+      rodata_vaddr := by
+        have h0 := hm.rodata_vaddr
+        by_cases hv : ver.lowerRodataVaddr = true
+        · rw [ite_eq_left hv] at h0 ⊢; exact h0
+        · rw [ite_eq_right hv] at h0 ⊢; exact (fld 0xA8 (by omega)).trans h0
+      rodata_ro := hm.rodata_ro
+      rodata_nowrap := hm.rodata_nowrap
+      rodata_low := hm.rodata_low
+      rodata_size := hm.rodata_size
+      leave := fun e => hm.leave ((fld 0xC0 (by omega)).symm.trans e)
+      flat_ptr := fun r => (fld _ (by have : flatPtrOff r + 8 ≤ 0xD0 := by cases r <;> decide
+                                      omega)).trans (hm.flat_ptr r)
+      flat_len := fun r => (fld _ (by have : flatLenOff r + 8 ≤ 0xD0 := by cases r <;> decide
+                                      omega)).trans (hm.flat_len r)
+      flat_wptr := fun r hr' => (fld _ (by cases r <;> cases rid <;> first | exact absurd rfl hr' | exact absurd rfl hr | decide)).trans (hm.flat_wptr r hr')
+      flat_wlen := fun r hr' => by
+        show _ = BitVec.ofNat 64 (if r = rid then n else L.opened r)
+        split
+        · next e => subst e; exact new
+        · next e =>
+          refine (fld _ ?_).trans (hm.flat_wlen r hr')
+          cases r <;> cases rid <;> first | exact absurd rfl hr' | exact absurd rfl hr | exact absurd rfl e | decide
+      flat_sync := fun r k hk => (hown _ (.flat r) k hk).trans (hm.flat_sync r k hk)
+      flat_write := fun r h => spanPerm_frame hpk hchk (hm.flat_write r h)
+      ext_count := (fld 0x110 (by omega)).trans hm.ext_count
+      ext_ptr := (fld 0x108 (by omega)).trans hm.ext_ptr
+      ext_ptr_ne := hm.ext_ptr_ne
+      ext_at := fun i hi => by
+        obtain ⟨h1, h2, h3, h4⟩ := hm.ext_at i hi
+        refine ⟨?_, ?_, ?_, ?_⟩
+        · refine Eq.trans (rd64_congr fun k hk => ?_) h1
+          rw [addr_add_add]; exact htab i hi k (by omega)
+        · refine Eq.trans (rd64_congr fun k hk => ?_) h2
+          rw [addr_add_add, addr_add_add]; exact htab i hi (8 + k) (by omega)
+        · refine Eq.trans (rd64_congr fun k hk => ?_) h3
+          rw [addr_add_add, addr_add_add]; exact htab i hi (16 + k) (by omega)
+        · refine Eq.trans (rd32_congr fun k hk => ?_) h4
+          rw [addr_add_add, addr_add_add]; exact htab i hi (24 + k) (by omega)
+      ext_ok := openAll_table hm.ext_ok hr hw hn
+      ext_write := fun k hk h => spanPerm_frame hpk hchk (hm.ext_write k hk h)
+      ext_sync := fun i hi k hk => (hown _ (.ext i hi) k hk).trans (hm.ext_sync i hi k hk)
+      ext_sorted := hm.ext_sorted
+      ext_nowrap := hm.ext_nowrap
+      ext_flat_disj := hm.ext_flat_disj
+      owned_canon := fun sp h => hm.owned_canon sp (openAll_owns h)
+      owned_read := fun sp h => spanPerm_frame hpk hchk (hm.owned_read sp (openAll_owns h))
+      owned_sep := fun sp h => hm.owned_sep sp (openAll_owns h)
+      owned_nonnull := fun sp h => hm.owned_nonnull sp (openAll_owns h)
+      apart := fun o o' h1 h2 hne => by rw [hsp, hsp]; exact hm.apart o o' h1 h2 hne }
+
+end Open
+
+#trjitt_verify_axioms open_mapped
+
+/-! ## 6. The served fault -/
 
 section Serve
 
@@ -744,7 +895,7 @@ theorem moved_quiet {L : HostLayout} {m : GuestMem} {i : Nat} {sp : HostSpan}
   unfold HostEnv.ctxSpan at t1 u1
   dsimp only at t1 t2 t3 u1 u2 u3
   have hlen := hsp.len
-  exact ⟨hmv.same, fun a _ _ => hmv.other a (by omega) (fun _ _ _ => by omega),
+  exact ⟨hmv.same, fun a _ _ _ => hmv.other a (by omega) (fun _ _ _ => by omega),
     fun a _ _ => hmv.other a (by omega) (fun _ _ _ => by omega),
     fun a _ _ => hmv.other a (by omega) (fun _ _ _ => by omega)⟩
 
@@ -777,15 +928,12 @@ theorem direct_of_not_pending {L : HostLayout} {m : GuestMem} (hm : GuestMapped 
     that is a correct result for every guest memory mapped at the same state. -/
 theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Nat} {cu : BitVec 64}
     (he : FaultEntry ver feat env L m vaddr width cu s)
-    (hs : L.Servable feat env m s) (hok : GuestExtStoreOk m vaddr width) :
+    (hs : L.Servable feat env m s) (hok : GuestStoreOk m vaddr width) :
     ∃ t, SysVReturn feat env s t ∧ env.exitCode t.proc.mm.mem = 0 ∧
       ∀ L' m' vaddr' width' cu', FaultEntry ver feat env L' m' vaddr' width' cu' s →
         FaultResult ver feat env L' m' vaddr' width' cu' s t := by
   have henv := he.env_ok
   have hm := he.mapped
-  obtain ⟨spare, hs1, hs2⟩ := hs
-  obtain ⟨i, hi, hwr, hlo, hhi⟩ := hok
-  obtain ⟨c, hc, hh, hb⟩ := X64StoreFaultGuest.candidate_holds hm he.width_pos he.width_le hi ⟨hlo, hhi⟩
   have hargs : ∀ {L' m' vaddr' width' cu'}, FaultEntry ver feat env L' m' vaddr' width' cu' s →
       vaddr' = vaddr ∧ width' = width ∧ cu' = cu := by
     intro L' m' vaddr' width' cu' he'
@@ -794,6 +942,24 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
     simp only [BitVec.toNat_ofNat] at e
     rw [Nat.mod_eq_of_lt (by have := he'.width_le; omega), Nat.mod_eq_of_lt (by have := he.width_le; omega)] at e
     exact e
+  rcases hok with ⟨rid, hr, hw, h1, h2⟩ | ⟨i, hi, hwr, hlo, hhi⟩
+  · -- a store behind the open part of a flat region: open all of it
+    have hq := open_quiet henv hr (getRegion m rid).data.size
+    refine ⟨doneState env s _, done_sysv henv he.abi hq, (done_exitCode henv hq).trans he.exit0, ?_⟩
+    intro L' m' vaddr' width' cu' he'
+    obtain ⟨rfl, rfl, rfl⟩ := hargs he'
+    have ha := agree_of_mapped hm he'.mapped
+    have hz : (getRegion m rid).data.size ≠ 0 := by have := he.width_pos; omega
+    refine ⟨(done_field64 henv hq 0x58 (by decide)).trans he'.cu, fun i hi => done_field64 henv hq (8 * i) (by omega),
+      openAll L' rid (getRegion m rid).data.size, rfl,
+      done_mapped henv hq.same (open_mapped he'.mapped henv hr ((ha.rw rid hr hz).trans hw) (ha.flat rid).symm),
+      fun h => (openAll_servable h).frame rfl (done_same hq.same).check (fun _ => rfl) rfl,
+      fun _ => ⟨.inl ⟨rid, hr, ?_, ?_⟩, done_fields henv hq.same⟩,
+      fun h => absurd ((done_exitCode henv hq).trans he.exit0) h⟩
+    · rw [← hm.flat_vaddr rid hr]; exact h1
+    · rw [← hm.flat_vaddr rid hr]; show _ ≤ (if rid = rid then _ else _); rw [ite_eq_left rfl]; exact h2
+  obtain ⟨spare, hs1, hs2⟩ := hs
+  obtain ⟨c, hc, hh, hb⟩ := X64StoreFaultGuest.candidate_holds hm he.width_pos he.width_le hi ⟨hlo, hhi⟩
   by_cases hpen : L.Pending i
   · have hsp := hs1 i hi hpen
     have hmv := spare_moved hm henv hsp
@@ -828,7 +994,8 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
     refine ⟨(done_field64 henv hq 0x58 (by decide)).trans he'.cu,
       fun i hi => done_field64 henv hq (8 * i) (by omega),
       moveAcct L' i (spare i).base, rfl, ?_, fun _ => ?_,
-      fun _ => ⟨⟨c, ⟨hc'.lt, by rw [(sh c).1]; exact hc'.le, fun x h1 h2 => by rw [(sh x).1]; exact hc'.last x h1 h2⟩, ?_, ?_⟩, done_fields henv hq.same⟩⟩
+      fun _ => ⟨.inr ⟨c, ⟨hc'.lt, by rw [(sh c).1]; exact hc'.le, fun x h1 h2 => by rw [(sh x).1]; exact hc'.last x h1 h2⟩, ?_, ?_⟩, done_fields henv hq.same⟩,
+      fun _ => rfl⟩
     · exact done_mapped henv hq.same
         (moved_mapped he'.mapped henv hi' (e3.trans hwr) (hsp' i hi' hpen') hmv')
     · refine moved_servable hi' hpen' hsp' ?_ rfl (done_same hq.same).check
@@ -838,7 +1005,7 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
       exact writableFlags_low _
     · rw [(sh c).1, (sh c).2, ha.ext c hc.lt]; exact hb
   · have hq : Quiet env s s.proc.mm.mem :=
-      ⟨.refl henv.noalias, fun _ _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl⟩
+      ⟨.refl henv.noalias, fun _ _ _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl⟩
     refine ⟨doneState env s s.proc.mm.mem, done_sysv henv he.abi hq,
       (done_exitCode henv hq).trans he.exit0, ?_⟩
     intro L' m' vaddr' width' cu' he'
@@ -848,7 +1015,7 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
       fun i hi => done_field64 henv hq (8 * i) (by omega), L', rfl,
       done_mapped henv hq.same he'.mapped,
       fun h => h.frame rfl (done_same hq.same).check (fun _ => rfl) rfl,
-      fun _ => ⟨⟨c, hc.of_eq ha.count ha.ext, ?_⟩, done_fields henv hq.same⟩⟩
+      fun _ => ⟨.inr ⟨c, hc.of_eq ha.count ha.ext, ?_⟩, done_fields henv hq.same⟩, fun _ => rfl⟩
     rw [ha.ext c hc.lt]
     exact ⟨direct_of_not_pending hm hwr hpen hc.lt hh, hb⟩
 
@@ -856,12 +1023,12 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
 
 end Serve
 
-/-! ## 6. The host -/
+/-! ## 7. The host -/
 
 /-- A state with a store fault the guest semantics accepts and spare memory to serve it. -/
 def CanServe (ver : Version) (feat : Features) (env : HostEnv) (s : State) : Prop :=
   ∃ L m vaddr width cu, FaultEntry ver feat env L m vaddr width cu s ∧
-    L.Servable feat env m s ∧ GuestExtStoreOk m vaddr width
+    L.Servable feat env m s ∧ GuestStoreOk m vaddr width
 
 /-- A host for the default syscall handler that serves every store fault it has the memory for.
     It refuses the other faults and aborts every syscall, and returns from every call. -/
@@ -892,7 +1059,7 @@ theorem servingHost_serves (ver : Version) (prof : Profile) (env : HostEnv) :
 #trjitt_verify_axioms servingHost
 #trjitt_verify_axioms servingHost_serves
 
-/-! ## 7. A concrete fault to serve
+/-! ## 8. A concrete fault to serve
 
 One guest account of eight bytes at `0x500000000`, pending copy-on-write. Host page `0x400` holds
 the one-entry table, the entry's bytes at `+0x40` and spare memory at `+0x80`. -/
@@ -916,7 +1083,7 @@ def faultGuest : GuestMem :=
     extRegions := #[⟨0x500000000, ⟨#[1, 2, 3, 4, 5, 6, 7, 8]⟩, true⟩] }
 
 def faultLayout : HostLayout :=
-  ⟨fun _ => 0, fun _ => 0x400040, 0x400000, 1, fun _ => ⟨0x500000000, 8, 0x400040, 2⟩, fun _ => .ext 0⟩
+  ⟨fun _ => 0, fun _ => 0, fun _ => 0x400040, 0x400000, 1, fun _ => ⟨0x500000000, 8, 0x400040, 2⟩, fun _ => .ext 0⟩
 
 def faultState : State :=
   let s := X64Machine.loadImage ByteArray.empty faultCtx faultPage
@@ -985,7 +1152,8 @@ theorem fault_mapped : GuestMapped .v3 X64Machine.zellicBaseProfile.feat faultEn
     have hv : (faultGuest.extRegions[0]!).vaddr.toNat = 0x500000000 := by decide +kernel
     have hz : (faultGuest.extRegions[0]!).data.size = 8 := by decide +kernel
     refine ⟨fun k hk => ⟨show 0 < faultGuest.extRegions.size by decide, by simp [faultLayout], by simp [faultLayout]⟩, fun k hk => ?_, fun j k _ _ => Nat.le_refl _,
-      fault_ext fun a n h1 h2 h3 h4 => ?_, fault_ext ⟨0, by decide, rfl⟩, fun j k i i' h1 h2 _ _ => absurd (one h2) (by omega), fun k hk => .inl (by show 0 < (8 : BitVec 64).toNat; decide)⟩
+      fault_ext fun a n h1 h2 h3 h4 => ?_, fault_ext ⟨0, by decide, rfl⟩, fun j k i i' h1 h2 _ _ => absurd (one h2) (by omega), fun k hk => .inl (by show 0 < (8 : BitVec 64).toNat; decide),
+      fun _ => Nat.zero_le _, fun rid _ _ h => absurd h (by cases rid <;> decide +kernel)⟩
     · show Piece (faultGuest.extRegions[0]!) 0x400040 ⟨0x500000000, 8, 0x400040, 2⟩
       exact ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
     · rw [hv] at h3 h4; rw [hz] at h4
@@ -1044,10 +1212,10 @@ theorem fault_entry : FaultEntry .v3 X64Machine.zellicBaseProfile.feat faultEnv 
 theorem fault_state_exists : ∃ (env : HostEnv) (L : HostLayout) (m : GuestMem) (vaddr : UInt64)
     (width : Nat) (cu : BitVec 64) (s : State),
     FaultEntry .v3 X64Machine.zellicBaseProfile.feat env L m vaddr width cu s ∧
-    L.Servable X64Machine.zellicBaseProfile.feat env m s ∧ GuestExtStoreOk m vaddr width ∧
+    L.Servable X64Machine.zellicBaseProfile.feat env m s ∧ GuestStoreOk m vaddr width ∧
     m.extRegions.size = 1 ∧ L.Pending 0 :=
   ⟨faultEnv, faultLayout, faultGuest, 0x500000000, 8, 0, faultState, fault_entry, fault_servable,
-    ⟨0, by decide, rfl, by decide +kernel, by decide +kernel⟩, rfl, ⟨0, by decide, rfl, by decide⟩⟩
+    .inr ⟨0, by decide, rfl, by decide +kernel, by decide +kernel⟩, rfl, ⟨0, by decide, rfl, by decide⟩⟩
 
 #trjitt_verify_axioms fault_state_exists
 

@@ -14,31 +14,41 @@ namespace Trjitt.Backend.Arm64SlowMem
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim Trjitt.Backend.Arm64IsaLemmas
 open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.GuestStore
-open Trjitt.Backend.X64HostOracle (HostLayout GuestExtStoreOk flatPtrOff regionOf)
+open Trjitt.Backend.X64HostOracle (HostLayout flatPtrOff regionOf)
 open Trjitt.Backend.X64StoreFaultGuest (Within)
 
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
 
-/-- The store view of a flat region: its real length if writable, else 0. -/
+/-- The store view of a flat region: the part of it that is open. -/
 def viewOf (L : HostLayout) (m : GuestMem) (rid : MemRegionId) : Entry :=
   ⟨(getRegion m rid).vaddr.toBitVec,
-    BitVec.ofNat 64 (if (getRegion m rid).writable then (getRegion m rid).data.size else 0), L.flatPtr rid⟩
+    BitVec.ofNat 64 (L.opened rid), L.flatPtr rid⟩
 
 theorem inView_iff (hm : GuestMapped ver env L m s) {rid : MemRegionId} (hr : rid ≠ .rodata)
-    {v : UInt64} {n : BitVec 64} (hn : 1 ≤ n.toNat) :
+    {v : UInt64} {n : BitVec 64} :
     InRegion (viewOf L m rid).vm (viewOf L m rid).len v.toBitVec n ↔
-      (getRegion m rid).writable = true ∧ Within (getRegion m rid) v n.toNat := by
-  have hs := hm.flat_size rid hr
+      (getRegion m rid).vaddr.toNat ≤ v.toNat ∧ v.toNat - (getRegion m rid).vaddr.toNat + n.toNat ≤ L.opened rid := by
+  have hs := Nat.le_trans (hm.ext_ok.opened_le rid) (hm.flat_size rid hr)
   have e1 : (getRegion m rid).vaddr.toBitVec.toNat = (getRegion m rid).vaddr.toNat := rfl
   have e2 : v.toBitVec.toNat = v.toNat := rfl
   rw [inRegion_nat]
-  unfold viewOf Within
-  cases hw : (getRegion m rid).writable
-  · simp only [Bool.false_eq_true, ↓reduceIte, false_and, iff_false, BitVec.toNat_ofNat, e1, e2]
-    omega
-  · have hmod : (getRegion m rid).data.size % 2 ^ 64 = (getRegion m rid).data.size :=
-      Nat.mod_eq_of_lt (by omega)
-    simp only [↓reduceIte, true_and, BitVec.toNat_ofNat, e1, e2, hmod]
+  unfold viewOf
+  have hmod : L.opened rid % 2 ^ 64 = L.opened rid := Nat.mod_eq_of_lt (by omega)
+  simp only [BitVec.toNat_ofNat, e1, e2, hmod]
+
+/-- Bytes in a view are bytes of a region that may be written. -/
+theorem inView_within (hm : GuestMapped ver env L m s) {rid : MemRegionId} (hr : rid ≠ .rodata)
+    {v : UInt64} {n : BitVec 64} (hn : 1 ≤ n.toNat) (h : InRegion (viewOf L m rid).vm (viewOf L m rid).len v.toBitVec n) :
+    (getRegion m rid).writable = true ∧ Within (getRegion m rid) v n.toNat := by
+  obtain ⟨h1, h2⟩ := (inView_iff hm hr).mp h
+  have h3 := hm.ext_ok.opened_le rid
+  exact ⟨hm.ext_ok.opened_rw (by omega), h1, by omega⟩
+
+/-- An open store is in a view. -/
+theorem view_of_open (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64} (h : L.Open v n.toNat) :
+    ∃ rid, rid ≠ .rodata ∧ InRegion (viewOf L m rid).vm (viewOf L m rid).len v.toBitVec n := by
+  obtain ⟨rid, hr, h1, h2⟩ := h
+  exact ⟨rid, hr, (inView_iff hm hr).mpr (by rw [hm.flat_vaddr rid hr]; exact ⟨h1, h2⟩)⟩
 
 /-- The guest region a hit writes, and what the guest's memory becomes. -/
 inductive WritesTo (L : HostLayout) (m : GuestMem) (v : UInt64) (w : MemWidth) (h : BitVec 64) : Prop
@@ -100,7 +110,7 @@ theorem store_found (hm : GuestMapped ver env L m s) (w : MemWidth) (v : UInt64)
       InRegion (viewOf L m rid).vm (viewOf L m rid).len v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) →
       WritesTo L m v w ((viewOf L m rid).host + (v.toBitVec - (viewOf L m rid).vm)) := by
     intro rid hr hin
-    obtain ⟨hw, hwi⟩ := (inView_iff hm hr hpos).mp hin
+    obtain ⟨hw, hwi⟩ := inView_within hm hr hpos hin
     rw [hn] at hwi
     refine .flat rid hr hw hwi ?_ (fun cfg x hc => by rw [store_flat hg hc hr x hwi, ite_eq_left hw])
     refine congrArg (L.flatPtr rid + ·) (BitVec.eq_of_toNat_eq ?_)
@@ -127,21 +137,21 @@ theorem store_found (hm : GuestMapped ver env L m s) (w : MemWidth) (v : UInt64)
     exact .entry hm hk hfl hle hlen
   | refuse =>
     intro cfg x hc
-    have hno := find_refuse hm hpos (by rw [hn]; exact X64StoreFaultGuest.memWidth_bytes_le w) hf
+    have hshut : ¬ L.Open v (BitVec.ofNat 64 w.bytes.toNat).toNat := fun ho => by
+      obtain ⟨rid, hr, hv⟩ := view_of_open hm ho
+      cases rid with
+      | rodata => exact absurd rfl hr
+      | stack => exact absurd hv s1
+      | input => exact absurd hv s2
+      | heap => exact absurd hv s3
+    have hno := find_refuse hm hpos (by rw [hn]; exact X64StoreFaultGuest.memWidth_bytes_le w) hshut hf
     rw [hn] at hno
     have hsome := store_isSome_iff hg hc w v x
     cases hst : m.storeWithCfg cfg w v x with
     | none => rfl
     | some m' =>
       rw [hst] at hsome
-      rcases hsome.mp rfl with ⟨rid, hr, hw, hin⟩ | hext
-      · have hv := (inView_iff hm hr hpos).mpr ⟨hw, by rw [hn]; exact hin⟩
-        cases rid with
-        | rodata => exact absurd rfl hr
-        | stack => exact absurd hv s1
-        | input => exact absurd hv s2
-        | heap => exact absurd hv s3
-      · exact absurd hext hno
+      exact absurd (hsome.mp rfl) hno
 
 #trjitt_verify_axioms store_found
 

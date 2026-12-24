@@ -37,15 +37,7 @@ theorem sameMem_of_mapped {ver : Version} {feat : Features} {env : HostEnv} {L L
   have flat : ∀ rid, rid ≠ .rodata → SameRegion (getRegion m rid) (getRegion m' rid) := by
     intro rid hr
     refine ⟨(h.flat_vaddr rid hr).trans (h'.flat_vaddr rid hr).symm, data rid, fun hz => ?_⟩
-    have b := h.flat_size rid hr
-    have e := (h.flat_wlen rid hr).symm.trans (h'.flat_wlen rid hr)
-    rw [ag.flat rid] at e
-    cases hw : (getRegion m rid).writable <;> cases hw' : (getRegion m' rid).writable <;> first
-      | rfl
-      | (rw [hw, hw'] at e
-         have e := congrArg BitVec.toNat e
-         simp at e
-         omega)
+    exact (ag.rw rid hr hz).symm
   refine ⟨?_, flat .stack (by decide), flat .heap (by decide), flat .input (by decide), ?_⟩
   · have ev : m.rodata.vaddr = m'.rodata.vaddr := by
       have h1 := h.rodata_vaddr
@@ -106,11 +98,7 @@ theorem GuestMapped.same {ver : Version} {feat : Features} {env : HostEnv} {L : 
       flat_ptr := h.flat_ptr
       flat_len := fun rid => by rw [hd rid]; exact h.flat_len rid
       flat_wptr := h.flat_wptr
-      flat_wlen := fun rid hr => by
-        rw [h.flat_wlen rid hr, hd rid]
-        by_cases hz : (getRegion m rid).data.size = 0
-        · rw [hz]; simp
-        · rw [(e.region rid).writable hz]
+      flat_wlen := h.flat_wlen
       flat_sync := fun rid => fun i hi => by
         have hi' : i < (getRegion m rid).data.size := by rw [← hd rid]; exact hi
         rw [hd rid]; exact h.flat_sync rid i hi'
@@ -144,14 +132,14 @@ section
 variable {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m m' : GuestMem} {s : State}
 
 theorem _root_.Trjitt.Backend.X64ServingHost.Quiet.refl (h : EnvOk feat env s) : Quiet env s s.proc.mm.mem :=
-  ⟨.refl h.noalias, fun _ _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl⟩
+  ⟨.refl h.noalias, fun _ _ _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl⟩
 
 theorem _root_.Trjitt.Backend.X64ServingHost.SameMap.trans {a b c : ZellicX86.Memory} (h : SameMap a b) (k : SameMap b c) : SameMap a c :=
   ⟨fun f p acc x => (k.check f p acc x).trans (h.check f p acc x), k.map.trans h.map, k.noalias⟩
 
 theorem _root_.Trjitt.Backend.X64ServingHost.Quiet.trans {a b : ZellicX86.Memory} (h : Quiet env s a) (k : Quiet env (s.withMem a) b) :
     Quiet env s b :=
-  ⟨h.same.trans k.same, fun x h1 h2 => (k.ctx x h1 h2).trans (h.ctx x h1 h2), fun x h1 h2 => (k.stack x h1 h2).trans (h.stack x h1 h2),
+  ⟨h.same.trans k.same, fun x h1 h2 h3 => (k.ctx x h1 h2 h3).trans (h.ctx x h1 h2 h3), fun x h1 h2 => (k.stack x h1 h2).trans (h.stack x h1 h2),
     fun x h1 h2 => (k.code x h1 h2).trans (h.code x h1 h2)⟩
 
 /-- The first `k` accounts are private wherever `P` asks for it; everything else is as in `s`. -/
@@ -298,7 +286,7 @@ theorem written_mapped (henv : EnvOk feat env s) (hm : GuestMapped ver feat env 
     dsimp only at this
     omega
   have quiet : Quiet env s (putAll s.proc.mm.mem l) := by
-    refine ⟨same, ctx, fun a h1 h2 => off a fun o ho => ?_, fun a h1 h2 => off a fun o ho => ?_⟩
+    refine ⟨same, fun a h1 h2 _ => ctx a h1 h2, fun a h1 h2 => off a fun o ho => ?_, fun a h1 h2 => off a fun o ho => ?_⟩
     · have := (hm.owned_sep _ (own (newBytes_span hw ho).1)).2.1
       unfold HostSpan.disjoint at this
       omega
@@ -359,8 +347,7 @@ theorem written_mapped (henv : EnvOk feat env s) (hm : GuestMapped ver feat env 
       flat_ptr := fun rid => (fld _ (by cases rid <;> decide)).trans (hm.flat_ptr rid)
       flat_len := fun rid => by rw [(hw.flat rid).size]; exact (fld _ (by cases rid <;> decide)).trans (hm.flat_len rid)
       flat_wptr := fun rid hr => (fld _ (by cases rid <;> decide)).trans (hm.flat_wptr rid hr)
-      flat_wlen := fun rid hr => by
-        rw [(hw.flat rid).size, (hw.flat rid).writable]; exact (fld _ (by cases rid <;> decide)).trans (hm.flat_wlen rid hr)
+      flat_wlen := fun rid hr => (fld _ (by cases rid <;> decide)).trans (hm.flat_wlen rid hr)
       flat_sync := fun rid k hk => by
         have hk' : k < (getRegion m rid).data.size := by rw [← (hw.flat rid).size]; exact hk
         by_cases hin : Owner.flat rid ∈ writtenOwners L m
@@ -447,7 +434,7 @@ theorem sysv_of_quiet {mem : ZellicX86.Memory} {t : State} (henv : EnvOk feat en
         have e : env.tramp (s.withMem mem).proc.mm.mem = env.tramp s.proc.mm.mem := rd64_congr fun k hk => by
           rw [addr_add_add]
           have e : (env.ctx.add (0xB0 + k)).toNat = env.ctx.toNat + (0xB0 + k) := add_toNat (by omega)
-          exact q.ctx _ (by omega) (by omega)
+          exact q.ctx _ (by omega) (by omega) (by omega)
         exact ⟨by rw [e]; exact hr.ne, by rw [e]; exact hr.canon, by rw [e]; exact hr.out⟩) }
 
 /-- **A host answers with any guest the syscall may leave**, for every guest the entry state may stand for. -/
@@ -467,7 +454,7 @@ theorem answer_exists {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver 
     answerState_mapped henv2 hm2, ?_⟩
   · rw [addr_add_add]
     have e : (env.ctx.add (0x104 + k)).toNat = env.ctx.toNat + (0x104 + k) := add_toNat (by omega)
-    exact q.ctx _ (by omega) (by omega)
+    exact q.ctx _ (by omega) (by omega) (by omega)
   · refine p.room.frame rfl (fun f pk a x => ?_) (fun rid => (hw.flat rid).size) hw.count (fun i hi => (hw.ext i hi).size)
     exact (answerState_check henv2 f pk a x).trans (q2.same.check f pk a x)
 

@@ -44,9 +44,11 @@ structure Show where
   len   : Nat
   flags : BitVec 32
 
-/-- Host addresses of the flat regions, of the region table and of each account, and the entries of the table. -/
+/-- Host addresses of the flat regions, of the region table and of each account, and the entries of the table. Stores to a flat region go
+    straight to the part below `opened`, if the region may be written. -/
 structure TxPlaces where
   flat    : MemRegionId → Addr
+  opened  : MemRegionId → Nat
   table   : Addr
   account : Nat → Addr
   count   : Nat
@@ -67,7 +69,8 @@ def entry (Q : TxPlaces) (m : GuestMem) (k : Nat) : ExtEntry where
   hostPtr := (Q.base (Q.shows k).home).add (Q.shows k).off
   flags := (Q.shows k).flags
 
-def layout (Q : TxPlaces) (m : GuestMem) : HostLayout := ⟨Q.flat, Q.account, Q.table, Q.count, Q.entry m, fun k => (Q.shows k).home⟩
+def layout (Q : TxPlaces) (m : GuestMem) : HostLayout :=
+  ⟨Q.flat, fun rid => openLen (getRegion m rid) (Q.opened rid), Q.account, Q.table, Q.count, Q.entry m, fun k => (Q.shows k).home⟩
 
 /-- The span of a region, of the table or of an account. -/
 def span (Q : TxPlaces) (m : GuestMem) : Owner → HostSpan
@@ -186,8 +189,8 @@ theorem whole_flags (cow : Nat → Bool) (i : Nat) :
   dsimp only
   cases (m.extRegions[i]!).writable <;> cases cow i <;> decide
 
-/-- **It serves every guest.** -/
-theorem whole_table (hm : TxMem ver m) (cow : Nat → Bool) (hc : Q.count = m.extRegions.size) (hs : ∀ i, i < m.extRegions.size → Q.shows i = wholeShow m cow i) :
+/-- **It serves every guest** whose flat regions are open. -/
+theorem whole_table (hm : TxMem ver m) (cow : Nat → Bool) (ho : ∀ rid, 2 ^ 32 ≤ Q.opened rid) (hc : Q.count = m.extRegions.size) (hs : ∀ i, i < m.extRegions.size → Q.shows i = wholeShow m cow i) :
     TableOk (Q.layout m) m := by
   have hv : ∀ i, i < m.extRegions.size → ((Q.layout m).ext i).vmAddr.toNat = (m.extRegions[i]!).vaddr.toNat := fun i hi => by
     show ((regionOf m (Q.shows i).home).vaddr.toBitVec + BitVec.ofNat 64 (Q.shows i).off).toNat = _
@@ -202,7 +205,10 @@ theorem whole_table (hm : TxMem ver m) (cow : Nat → Bool) (hc : Q.count = m.ex
   have hh : ∀ i, i < m.extRegions.size → (Q.layout m).home i = .ext i := fun i hi => congrArg Show.home (hs i hi)
   have ct : (Q.layout m).count = m.extRegions.size := hc
   refine ⟨fun k hk => ?_, fun k hk => ?_, fun j k h1 h2 => ?_, fun i hi a n h1 h2 h3 h4 => ?_, fun i hi => ⟨i, by rw [ct]; exact hi, hh i hi⟩,
-    fun j k i i' h1 h2 h3 h4 => ?_, fun k hk => ?_⟩
+    fun j k i i' h1 h2 h3 h4 => ?_, fun k hk => ?_, fun rid => openLen_le _ _, fun rid _ hw h => ?_⟩
+  rotate_right
+  · have e : (Q.layout m).opened rid = _ := openLen_all (Nat.le_trans (hm.size rid) (ho rid))
+    rw [e, hw] at h; exact absurd h (Nat.lt_irrefl _)
   · rw [ct] at hk; rw [hh k hk]; exact ⟨hk, by simp, by simp⟩
   · rw [ct] at hk
     rw [hh k hk]
@@ -242,7 +248,7 @@ theorem two_pow_toNat {x : Nat} (h : x < 2 ^ 47) : (BitVec.ofNat 64 x).toNat = x
 
 /-- A table at `2^43` with an entry for each account, and accounts 8 GiB apart from `2^44`. -/
 def spreadPlaces (flat : MemRegionId → Addr) (m : GuestMem) (cow : Nat → Bool) : TxPlaces :=
-  ⟨flat, BitVec.ofNat 64 (2 ^ 43), fun i => BitVec.ofNat 64 (2 ^ 44 + i * 2 ^ 33), m.extRegions.size, wholeShow m cow⟩
+  ⟨flat, fun _ => 2 ^ 32, BitVec.ofNat 64 (2 ^ 43), fun i => BitVec.ofNat 64 (2 ^ 44 + i * 2 ^ 33), m.extRegions.size, wholeShow m cow⟩
 
 #trjitt_verify_axioms lookupByte_of_mem
 #trjitt_verify_axioms TxPlaces.apart_of

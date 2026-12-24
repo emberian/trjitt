@@ -151,9 +151,13 @@ deriving DecidableEq
 
 /-- Where the host keeps guest memory: one buffer per flat region and per account, and the ext-region
     table. An entry of the table shows a piece of a region, `home k` says of which. Accounts may be shown in
-    several pieces, pieces may overlap, and the table may list a flat region too. -/
+    several pieces, pieces may overlap, and the table may list a flat region too.
+
+    Stores go straight to the first `opened rid` bytes of a flat region: a host that wants to know how far a
+    program wrote opens less than the region, and lists the region in the table. -/
 structure HostLayout where
   flatPtr : MemRegionId → Addr
+  opened  : MemRegionId → Nat
   acct    : Nat → Addr
   extPtr  : Addr
   count   : Nat
@@ -252,7 +256,10 @@ theorem Candidate.unique {L : HostLayout} {a : UInt64} {c c' : Nat} (h : Candida
     The last three clauses let the host read the guest's regions off the table: every account is listed, in the
     order of the accounts, and an entry without bytes stands for an account without bytes. Two accounts that
     touch cannot be taken for one in two pieces, since an access across the border lies in an entry only in the
-    second case (`TableOk.home_eq`). -/
+    second case (`TableOk.home_eq`).
+
+    `opened` and `shut` are about the flat regions: nothing is open that the guest may not write, and a region that is
+    not open to its end is in the table as an account is, so that a store behind the open part asks the host. -/
 structure TableOk (L : HostLayout) (m : GuestMem) : Prop where
   home   : ∀ k, k < L.count → (L.home k).Valid m ∧ L.home k ≠ .table ∧ L.home k ≠ .flat .rodata
   piece  : ∀ k, k < L.count → Piece (regionOf m (L.home k)) (L.base (L.home k)) (L.ext k)
@@ -266,6 +273,11 @@ structure TableOk (L : HostLayout) (m : GuestMem) : Prop where
              i < i' ∨ (i = i' ∧ (m.extRegions[i]!).data.size ≠ 0)
   full   : ∀ k, k < L.count → 0 < (L.ext k).len.toNat ∨
              ∃ i, L.home k = .ext i ∧ (m.extRegions[i]!).data.size = 0
+  opened : ∀ rid, L.opened rid ≤ if (getRegion m rid).writable then (getRegion m rid).data.size else 0
+  shut   : ∀ rid, rid ≠ .rodata → (getRegion m rid).writable = true → L.opened rid < (getRegion m rid).data.size →
+             ∀ (a : UInt64) (n : Nat), 1 ≤ n → n ≤ 8 → (getRegion m rid).vaddr.toNat ≤ a.toNat →
+             a.toNat + n ≤ (getRegion m rid).vaddr.toNat + (getRegion m rid).data.size →
+             ∃ k, Candidate L a k ∧ L.home k = .flat rid ∧ a.toNat + n ≤ (L.ext k).vmAddr.toNat + (L.ext k).len.toNat
 
 /-- The bytes of host memory that `GuestMapped` reads: the owned spans, and the region fields
     (`+0x68 .. +0xF8`) and ext-table fields (`+0x108 .. +0x118`) of the context. -/
@@ -292,8 +304,7 @@ structure GuestMapped (ver : Version) (feat : Features) (env : HostEnv) (L : Hos
   flat_wptr     : ∀ rid, rid ≠ .rodata →
                     env.field64 s.proc.mm.mem (flatWptrOff rid) = L.flatPtr rid
   flat_wlen     : ∀ rid, rid ≠ .rodata → env.field64 s.proc.mm.mem (flatWlenOff rid) =
-                    BitVec.ofNat 64
-                      (if (getRegion m rid).writable then (getRegion m rid).data.size else 0)
+                    BitVec.ofNat 64 (L.opened rid)
   /-- `ctx.halt_pc` (`+0xC0`), which emitted code writes only when it halts, asks for such answers only where the host
       would give them. -/
   leave         : env.field64 s.proc.mm.mem 0xC0 = memLeaveWord → env.answers = true
@@ -485,10 +496,20 @@ def GuestExtStoreOk (m : GuestMem) (vaddr : UInt64) (width : Nat) : Prop :=
     (m.extRegions[i]!).vaddr.toNat ≤ vaddr.toNat ∧
     vaddr.toNat - (m.extRegions[i]!).vaddr.toNat + width ≤ (m.extRegions[i]!).data.size
 
-/-- The entry the search finds for `vaddr` holds the `width` bytes there and is writable and not `COW`:
-    the native store path translates them without asking the host. -/
+/-- The guest semantics accepts a `width`-byte store at `vaddr`. -/
+def GuestStoreOk (m : GuestMem) (vaddr : UInt64) (width : Nat) : Prop :=
+  (∃ rid, rid ≠ .rodata ∧ (getRegion m rid).writable = true ∧ (getRegion m rid).vaddr.toNat ≤ vaddr.toNat ∧
+    vaddr.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size) ∨
+  GuestExtStoreOk m vaddr width
+
+/-- The `width` bytes at `vaddr` lie in the open part of a flat region. -/
+def HostLayout.Open (L : HostLayout) (vaddr : UInt64) (width : Nat) : Prop :=
+  ∃ rid, rid ≠ .rodata ∧ (flatBase rid).toNat ≤ vaddr.toNat ∧ vaddr.toNat - (flatBase rid).toNat + width ≤ L.opened rid
+
+/-- The native store path translates the `width` bytes at `vaddr` without asking the host: they are open, or the entry
+    the search finds for `vaddr` holds them and is writable and not `COW`. -/
 def HostLayout.StoreHit (L : HostLayout) (vaddr : UInt64) (width : Nat) : Prop :=
-  ∃ k, Candidate L vaddr k ∧ (L.ext k).flags &&& 3 = 1 ∧
+  L.Open vaddr width ∨ ∃ k, Candidate L vaddr k ∧ (L.ext k).flags &&& 3 = 1 ∧
     vaddr.toNat - (L.ext k).vmAddr.toNat + width ≤ (L.ext k).len.toNat
 
 /-- A store to account `i` may still have to ask the host. -/
@@ -585,10 +606,10 @@ structure FaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : Host
 
     `ctx.regs` and `ctx.cu` are unchanged (the cold stepper keeps the guest registers in the
     context while it calls the store helper) and the same guest memory is still mapped, with the flat regions where
-    they were. If the callback reports success (`ctx.exit_code = 0`) the faulting bytes now lie in
-    the entry the search finds for them, which is writable and not `COW` (accounts and the table may have
+    they were. If the callback reports success (`ctx.exit_code = 0`) the faulting bytes now lie in the open part of a
+    flat region, or in the entry the search finds for them, which is writable and not `COW` (accounts and the table may have
     moved, and the table may show other pieces), and `fault_vaddr`, `fault_len`, `fault_kind` are zero again. Success therefore makes
-    the retried store hit. Spare memory for every pending entry before the call leaves spare
+    the retried store hit. A call that reports failure opens nothing. Spare memory for every pending entry before the call leaves spare
     memory for every entry still pending after it. -/
 structure FaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : State) : Prop where
@@ -598,7 +619,8 @@ structure FaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : Hos
             (L.Servable feat env m s → L'.Servable feat env m t) ∧
             (env.exitCode t.proc.mm.mem = 0 →
               L'.StoreHit vaddr width ∧ env.faultVaddr t.proc.mm.mem = 0 ∧
-              env.faultLen t.proc.mm.mem = 0 ∧ env.faultKind t.proc.mm.mem = 0)
+              env.faultLen t.proc.mm.mem = 0 ∧ env.faultKind t.proc.mm.mem = 0) ∧
+            (env.exitCode t.proc.mm.mem ≠ 0 → L'.opened = L.opened)
 
 /-- `ctx.regs[0..10]` and `ctx.cu` hold the registers and meter of `vm`. -/
 def CtxHolds (env : HostEnv) (vm : VmState) (mem : ZellicX86.Memory) : Prop :=
@@ -626,7 +648,8 @@ structure SyscallEntry (ver : Version) (feat : Features) (env : HostEnv) (L : Ho
     `sys hash vm`.
 
     `.cont vm'` leaves `exit_code = 0`. `fault_kind` is then `0`, or the hint
-    `TRJITT_HOST_REGIONS_UNCHANGED` (`0x80000000`), which promises the flat regions did not move.
+    `TRJITT_HOST_REGIONS_UNCHANGED` (`0x80000000`), which promises that the flat regions did not move and are
+    open as far as before.
     `.halt code vm'` is signalled by a non-zero `exit_code`, equal to `code` unless
     `code = .syscallAbort`. No `exit_code` can signal `.halt .ok`.
 
@@ -643,7 +666,7 @@ def SyscallResult (ver : Version) (feat : Features) (env : HostEnv) (sys : Sysca
       (L.Servable feat env vm.mem s → L'.Servable feat env vm'.mem t) ∧
       L'.flatPtr .stack = L.flatPtr .stack ∧
       (env.faultKind t.proc.mm.mem = 0x80000000 →
-        L'.flatPtr = L.flatPtr ∧
+        L'.flatPtr = L.flatPtr ∧ L'.opened = L.opened ∧
         ∀ rid, (getRegion vm'.mem rid).data.size = (getRegion vm.mem rid).data.size ∧
                (getRegion vm'.mem rid).writable = (getRegion vm.mem rid).writable)
   | .halt code vm' =>
@@ -681,7 +704,7 @@ structure HostCallContract (ver : Version) (prof : Profile) (env : HostEnv)
   /-- A store the guest semantics accepts is not refused. -/
   fault_live : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     FaultEntry ver prof.feat env L m vaddr width cu s →
-    GuestExtStoreOk m vaddr width → canServe s →
+    GuestStoreOk m vaddr width → canServe s →
     env.exitCode t.proc.mm.mem = 0
   sys_sound : ∀ {s t g' L vm hash}, call s (.of vm) t g' →
     SyscallEntry ver prof.feat env L vm hash s →
@@ -858,11 +881,12 @@ def refusingHost (ver : Version) (prof : Profile) (env : HostEnv) :
     refine ⟨refuseState env s, g, refuseState_sysv henv habi, ?_, ?_⟩
     · intro L m vaddr width cu he
       refine ⟨⟨?_, fun i hi => refuseState_field64 henv (8 * i) (by omega), L, rfl, refuseState_mapped henv he.mapped,
-        fun h => h.frame rfl (refuseState_check henv) (fun _ => rfl) rfl, ?_⟩, rfl⟩
+        fun h => h.frame rfl (refuseState_check henv) (fun _ => rfl) rfl, ?_, ?_⟩, rfl⟩
       · exact (refuseState_field64 henv 0x58 (by decide)).trans he.cu
       · intro h0
         rw [hexit] at h0
         exact absurd h0 (by decide)
+      · exact fun _ => rfl
     · intro L vm hash he _
       refine ⟨?_, fun _ h => nomatch h⟩
       show SyscallResult ver prof.feat env defaultSyscallHandler L vm hash s (refuseState env s)

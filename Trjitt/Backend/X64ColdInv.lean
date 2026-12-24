@@ -104,7 +104,7 @@ theorem ColdMem.of_wrote (P : ColdPlace a p) (he : HostEnv prof a img s) (h : Co
     rw [addr_add_toNat _ _ (by omega)] at hx
     omega
   refine ⟨hm, h.serv.frame hw.pkru hw.frame.check (fun _ => rfl) rfl, ?_, ?_⟩
-  · refine TablesHold.of_bytes ho (by show a.stackDepth - 264 + 272 ≤ a.stackDepth + 8; omega) h.mapped hm rfl
+  · refine TablesHold.of_bytes ho (by show a.stackDepth - 264 + 272 ≤ a.stackDepth + 8; omega) h.mapped hm rfl rfl
       (fun x hx => hw.frame.read x fun hz => ?_) h.tables
     have hx' : a.stackBase.toNat + (a.stackDepth - 264) + 56 ≤ x.toNat := hx.1
     have hx2 : x.toNat < a.stackBase.toNat + (a.stackDepth - 264) + 216 := hx.2

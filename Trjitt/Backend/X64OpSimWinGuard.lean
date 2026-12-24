@@ -144,30 +144,18 @@ theorem table_hit (hm : GuestMapped ver feat env HL st.vm.mem s) {tag lo span : 
       (getRegion st.vm.mem rid).data.size ≤ 2 ^ 32 →
       (getRegion st.vm.mem rid).vaddr.toNat = tag * 2 ^ 32 →
       (wr = true → rid ≠ .rodata) →
-      E = effLenWord (BitVec.ofNat 64 (if wr = true then
-        (if (getRegion st.vm.mem rid).writable = true then (getRegion st.vm.mem rid).data.size
-          else 0) else (getRegion st.vm.mem rid).data.size)) →
+      E = effLenWord (BitVec.ofNat 64 (if wr = true then HL.opened rid else (getRegion st.vm.mem rid).data.size)) →
       lo + span ≤ E.toNat → A = slotAdj tag (HL.flatPtr rid) →
       WinPtr HL st.vm.mem (tag * 2 ^ 32 + lo) span wr
         (BitVec.ofNat 64 (tag * 2 ^ 32 + lo) + A) := by
     intro rid E A hz hv _ hE hl hA
     subst hE
-    have hle := effLen_le (if wr = true then
-      (if (getRegion st.vm.mem rid).writable = true then (getRegion st.vm.mem rid).data.size
-        else 0) else (getRegion st.vm.mem rid).data.size)
+    have hle := effLen_le (if wr = true then HL.opened rid else (getRegion st.vm.mem rid).data.size)
     cases wr with
     | false => exact winPtr_of_region ht hv (Nat.le_trans hl hle) (fun h => nomatch h) hA
     | true =>
-      cases hw : (getRegion st.vm.mem rid).writable with
-      | true =>
-        rw [hw] at hle
-        rw [hw] at hl
-        exact winPtr_of_region ht hv (Nat.le_trans hl hle) (fun _ => hw) hA
-      | false =>
-        rw [hw] at hle hl
-        have h1 := Nat.le_trans hl hle
-        simp at h1
-        omega
+      have h1 : lo + span ≤ HL.opened rid := Nat.le_trans hl hle
+      exact winPtr_of_region ht hv (Nat.le_trans h1 (hm.ext_ok.opened_le rid)) (fun _ => hm.ext_ok.opened_rw (by omega)) hA
   have hcases : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   cases wr <;> cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
     rcases hcases with rfl | rfl | rfl | rfl | rfl <;>

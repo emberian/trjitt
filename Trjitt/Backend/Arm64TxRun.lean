@@ -30,7 +30,7 @@ open Trjitt.Emit.Arm64BranchFrames Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64MemCallProofs Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64HostOracle
 open Trjitt.Backend.Arm64Call Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Adequacy
 open Trjitt.Backend.X64HostOracle (HostLayout HostSide ExtEntry Owner)
-open Trjitt.Backend.X64Adequacy (lookupByte)
+open Trjitt.Backend.X64Adequacy (lookupByte openLen)
 open Trjitt.Backend.Arm64IsaLemmas (xCtx)
 
 /-! ## 1. Placements -/
@@ -60,8 +60,8 @@ def TxPlacement.own (P : TxPlacement) (img : ByteArray) : List HostSpan := [⟨P
 /-- All the memory of the call. -/
 def TxPlacement.spans (P : TxPlacement) (img : ByteArray) (m : GuestMem) : List HostSpan := P.own img ++ (owners m).map (P.places.span m)
 
-/-- **A placement a host may choose** for the image `img` and guest memory `m` under the configuration `cfg`. -/
-structure TxPlacement.Wf (P : TxPlacement) (img : ByteArray) (cfg : AgaveConfig) (m : GuestMem) : Prop where
+/-- Where the memory of the call lies, whatever the region table shows. -/
+structure TxPlacement.Lies (P : TxPlacement) (img : ByteArray) (cfg : AgaveConfig) (m : GuestMem) : Prop where
   /-- Everything is in user space, and nothing overlaps. -/
   canon   : ∀ sp ∈ P.spans img m, sp.canonicalLa48
   apart   : (P.spans img m).Pairwise HostSpan.disjoint
@@ -72,10 +72,13 @@ structure TxPlacement.Wf (P : TxPlacement) (img : ByteArray) (cfg : AgaveConfig)
   align   : Aligned P.frame 4
   deep    : P.native.toNat + 192 + 80 * cfg.maxCallDepth ≤ P.frame.toNat
   room    : P.frame.toNat + 192 ≤ P.native.toNat + P.nativeLen
-  /-- The region table shows the accounts, whole or in pieces. -/
-  table   : X64HostOracle.TableOk (P.places.layout m) m
   /-- The entry point for system calls is outside the image. -/
   tramp   : P.tramp ≠ 0#64 ∧ ¬ (P.code.toNat ≤ P.tramp.toNat ∧ P.tramp.toNat < P.code.toNat + img.size)
+
+/-- **A placement a host may choose** for the image `img` and guest memory `m` under the configuration `cfg`. -/
+structure TxPlacement.Wf (P : TxPlacement) (img : ByteArray) (cfg : AgaveConfig) (m : GuestMem) : Prop extends P.Lies img cfg m where
+  /-- The region table shows the accounts, whole or in pieces, and what is not open of the flat regions. -/
+  table   : X64HostOracle.TableOk (P.places.layout m) m
 
 section
 variable {P : TxPlacement} {img : ByteArray} {cfg : AgaveConfig} {m : GuestMem}
@@ -126,11 +129,11 @@ def txWord (Q : TxPlaces) (tramp : BitVec 64) (answers : Bool) (vm : VmState) (k
   else if k = 22 then tramp
   else if k = 24 then (if answers then memLeaveWord else 0#64)
   else if k = 25 then Q.flat .stack
-  else if k = 26 then BitVec.ofNat 64 (if vm.mem.stack.writable then vm.mem.stack.data.size else 0)
+  else if k = 26 then BitVec.ofNat 64 (openLen vm.mem.stack (Q.opened .stack))
   else if k = 27 then Q.flat .heap
-  else if k = 28 then BitVec.ofNat 64 (if vm.mem.heap.writable then vm.mem.heap.data.size else 0)
+  else if k = 28 then BitVec.ofNat 64 (openLen vm.mem.heap (Q.opened .heap))
   else if k = 29 then Q.flat .input
-  else if k = 30 then BitVec.ofNat 64 (if vm.mem.input.writable then vm.mem.input.data.size else 0)
+  else if k = 30 then BitVec.ofNat 64 (openLen vm.mem.input (Q.opened .input))
   else if k = 33 then Q.table
   else if k = 34 then BitVec.ofNat 64 Q.count
   else 0#64
@@ -368,7 +371,7 @@ theorem txPlacement_wf {img : ByteArray} {cfg : AgaveConfig} {ver : Version} {m 
     | table => omega
     | ext i => have := ext i (mem_owners.mp ho); have : i < m.extRegions.size := mem_owners.mp ho; omega
   refine
-    { canon := ?_, apart := ?_, codeNe := show codeAt ≠ 0#64 by decide, nonnull := fun o ho _ e => ?_, align := ?_, deep := by omega, room := by omega, table := whole_table hm cow rfl fun _ _ => rfl
+    { canon := ?_, apart := ?_, codeNe := show codeAt ≠ 0#64 by decide, nonnull := fun o ho _ e => ?_, align := ?_, deep := by omega, room := by omega, table := whole_table hm cow (fun _ => Nat.le_refl _) rfl fun _ _ => rfl
       tramp := ⟨show (0x500000#64 : BitVec 64) ≠ 0#64 by decide, show ¬ (0x100000000 ≤ 0x500000 ∧ _) by omega⟩ }
   · intro sp h
     unfold HostSpan.canonicalLa48 la48UserLimit
@@ -411,7 +414,7 @@ theorem txPlacement_wf {img : ByteArray} {cfg : AgaveConfig} {ver : Version} {m 
 /-- Whether the image may answer memory system calls itself changes nothing about a placement. -/
 theorem TxPlacement.Wf.answering {P : TxPlacement} {img : ByteArray} {cfg : AgaveConfig} {m : GuestMem} (h : P.Wf img cfg m) (b : Bool) :
     TxPlacement.Wf { P with answers := b } img cfg m :=
-  ⟨h.canon, h.apart, h.codeNe, h.nonnull, h.align, h.deep, h.room, h.table, h.tramp⟩
+  ⟨⟨h.canon, h.apart, h.codeNe, h.nonnull, h.align, h.deep, h.room, h.tramp⟩, h.table⟩
 
 /-- In `txPlacement` the image asks the host for every system call. -/
 theorem txPlacement_asks {D : Nat} {m : GuestMem} {cow : Nat → Bool} {p : Prop} (h : (txPlacement D m cow).answers = true) : p := Bool.noConfusion (show false = true from h)

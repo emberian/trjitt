@@ -37,11 +37,11 @@ theorem split16 (a : BitVec 64) (M : Memory) : Memory.read_bytes 16 a M = two (M
     rw [BitVec.add_assoc, show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, ← BitVec.ofNat_add, show 8 + (j - 64) / 8 = j / 8 by omega, show (j - 64) % 8 = j % 8 by omega]
     simp
 
-/-- The stack's entry of the table for stores. -/
+/-- The stack's entry of the table for stores: at most the stack. -/
 theorem stack_entry (R : Ready ver env L m F z t) (hM : t.mem = z.M) (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
     ((mkRegionTableEntry ver cfg (arenaFor default L) m true 2).effLen ≠ 0 →
       Memory.read_bytes 8 (z.G 29#5 + BitVec.ofNat 64 112) z.M = (mkRegionTableEntry ver cfg (arenaFor default L) m true 2).adjBase) ∧
-    Memory.read_bytes 8 (z.G 29#5 + BitVec.ofNat 64 120) z.M = (mkRegionTableEntry ver cfg (arenaFor default L) m true 2).effLen.toBitVec := by
+    (Memory.read_bytes 8 (z.G 29#5 + BitVec.ofNat 64 120) z.M).toNat ≤ (mkRegionTableEntry ver cfg (arenaFor default L) m true 2).effLen.toNat := by
   -- a state whose `x29` is the table's address
   let s : ArmState := w (.GPR 29#5) (BitVec.ofNat 64 F) t
   have hs : s.mem = t.mem := by simp only [s, ArmState.mem_w_eq_mem]
@@ -56,7 +56,8 @@ theorem stack_entry (R : Ready ver env L m F z t) (hM : t.mem = z.M) (cfg : Agav
   obtain ⟨T1, T2⟩ := T
   refine ⟨fun h => ?_, ?_⟩
   · exact (pair_lo _ _).symm.trans (T1 h)
-  · refine Eq.trans ?_ ((pair_hi _ _).symm.trans T2)
+  · refine Nat.le_trans (Nat.le_of_eq (congrArg BitVec.toNat ?_)) T2
+    refine Eq.trans ?_ (pair_hi _ _).symm
     rw [BitVec.add_assoc]; rfl
 
 theorem stack_limit (hz : m.stack.data.size ≤ 2 ^ 32) (cfg : AgaveConfig) (a : NativeArena) : (mkRegionTableEntry ver cfg a m true 2).effLen.toNat ≤ m.stack.data.size := by
@@ -116,16 +117,17 @@ theorem compare_op (o : At base 138 z t) (E : Entry ver env L c vm F n z t) : Go
     rw [← hz3]; exact ((s2.up (rd := 14#5) (by decide) _).up (rd := 14#5) (by decide) _).up (rd := 15#5) (by decide) _
   have M3 : z3.M = z.M := by rw [← hz3]; exact M2
   obtain ⟨-, lim⟩ := stack_entry E.ready E.mem c.vm E.gaps
-  have g15 : z3.G 15#5 = (mkRegionTableEntry ver c.vm (arenaFor default L) vm.mem true 2).effLen.toBitVec := by
-    rw [← hz3, ← lim, ← M2, ← s2 29#5 (by decide)]; exact BitVec.setWidth_eq _
+  generalize hw : Memory.read_bytes 8 (z.G 29#5 + BitVec.ofNat 64 120) z.M = word at lim
+  have g15 : z3.G 15#5 = word := by
+    rw [← hz3, ← hw, ← M2, ← s2 29#5 (by decide)]; exact BitVec.setWidth_eq _
   have g14' : (z3.G 14#5).toNat = (vm.getReg 4).toNat % 2 ^ 32 + 4 := by
     have e : z3.G 14#5 = (evalUbfx64 (.ofBitVec (z2.G 5#5)) 0 32).toBitVec + zeroExtend 64 4#12 := by rw [← hz3]; rfl
     rw [e, low32, s2 5#5 (by decide), h4, BitVec.toNat_add, imm_toNat, BitVec.toNat_ofNat, show (4#12 : BitVec 12).toNat = 4 from rfl]; omega
-  have f3 : z3.F Cond.cc = some (decide ((mkRegionTableEntry ver c.vm (arenaFor default L) vm.mem true 2).effLen.toNat < (vm.getReg 4).toNat % 2 ^ 32 + 4)) := by
+  have f3 : z3.F Cond.cc = some (decide (word.toNat < (vm.getReg 4).toNat % 2 ^ 32 + 4)) := by
     have : z3.F Cond.cc = some (decide ((z3.G 15#5).toNat < (z3.G 14#5).toNat)) := by rw [← hz3]; exact cc_of _ _
-    rw [this, g14', g15]; rfl
+    rw [this, g14', g15]
   refine Go.trans (At.bc o5 (j := 430) (by decide +kernel) f3) fun t6 o6 => ?_
-  by_cases hl : (mkRegionTableEntry ver c.vm (arenaFor default L) vm.mem true 2).effLen.toNat < (vm.getReg 4).toNat % 2 ^ 32 + 4
+  by_cases hl : word.toNat < (vm.getReg 4).toNat % 2 ^ 32 + 4
   · rw [decide_eq_true hl] at o6
     exact Go.refl (.inl (refuse_now o6 (s3.mono (by decide)) M3))
   rw [decide_eq_false hl] at o6
@@ -160,7 +162,7 @@ theorem compare_op (o : At base 138 z t) (E : Entry ver env L c vm F n z t) : Go
   have g5 : y6.G 5#5 = BitVec.ofNat 64 (vm.getReg 4).toNat := by
     rw [I6.same _ (by decide), E'.r4]; apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt lt4]; rfl
   have w4 : WinPtr L vm.mem (vm.getReg 4).toNat 4 true (A + BitVec.ofNat 64 (vm.getReg 4).toNat) :=
-    entry_win (ver := ver) (cfg := c.vm) (a := arenaFor default L) (m := vm.mem) (arenaFor_ptr default L) lt4 (by omega) (by decide) (by rw [band]; exact adj) (lim := (mkRegionTableEntry ver c.vm (arenaFor default L) vm.mem true 2).effLen.toBitVec) (by rw [band])
+    entry_win (ver := ver) (cfg := c.vm) (a := arenaFor default L) (m := vm.mem) (arenaFor_ptr default L) lt4 (by omega) (by decide) (by rw [band]; exact adj) (lim := word) (by rw [band]; exact lim)
       (Nat.not_lt.mp hl)
   have hm6 := I6.ready.mapped
   obtain ⟨d, off, W, hwr, hoff, hv, hp, hfit⟩ := write_slice (len := 4) hm6 E.gaps w4 (by decide) rfl

@@ -82,9 +82,7 @@ theorem hostParts_of_mapped {L : HostLayout} {m : GuestMem} {s : State}
   · exact ⟨(h.flat_ptr .rodata).trans l1, h.flat_len .rodata, (h.flat_ptr .stack).trans l2,
       h.flat_len .stack, (h.flat_ptr .heap).trans l3, h.flat_len .heap,
       (h.flat_ptr .input).trans l4, h.flat_len .input,
-      (h.flat_wptr .stack (by decide)).trans l2, h.flat_wlen .stack (by decide),
-      (h.flat_wptr .heap (by decide)).trans l3, h.flat_wlen .heap (by decide),
-      (h.flat_wptr .input (by decide)).trans l4, h.flat_wlen .input (by decide)⟩
+      (h.flat_wptr .stack (by decide)).trans l2, (h.flat_wptr .heap (by decide)).trans l3, (h.flat_wptr .input (by decide)).trans l4⟩
   · refine ⟨fun rid => ?_, fun rid hw => ?_, he.stackR, he.stackW, he.ctxR, he.ctxW⟩
     · have hr := h.owned_read _ (.flat rid)
       rw [e rid] at hr
@@ -167,74 +165,6 @@ theorem movedAbi_wf {L : HostLayout} {m : GuestMem} {s : State} (hwf : AbiWf a)
     placed := placed_mono (placed_of_mapped hwf h) (Nat.zero_le _) (Nat.zero_le _) (Nat.zero_le _)
       (Nat.zero_le _) }
 
-/-- A guest state whose rodata address is the context's word, for versions whose lookup ignores
-    that word. -/
-def withRodata (vm : VmState) (v : UInt64) : VmState :=
-  { vm with mem := { vm.mem with rodata := { vm.mem.rodata with vaddr := v } } }
-
-theorem regionCtx_of_mapped {L : HostLayout} {vm : VmState} {s : State}
-    (h : GuestMapped ver prof.feat (oracleEnv a) L vm.mem s) :
-    RegionCtx (movedAbi a L)
-      (withRodata vm (UInt64.ofBitVec (load64 s.proc.mm.mem (a.ctx.add (8 * 21))))) s.proc.mm.mem := by
-  refine ⟨fun k hk => ?_⟩
-  unfold RegionWord at hk
-  have hk' : k = 13 ∨ k = 14 ∨ k = 15 ∨ k = 16 ∨ k = 17 ∨ k = 18 ∨ k = 19 ∨ k = 20 ∨ k = 21 ∨ k = 25 ∨
-      k = 26 ∨ k = 27 ∨ k = 28 ∨ k = 29 ∨ k = 30 := by omega
-  rcases hk' with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  · exact h.flat_ptr .rodata
-  · exact h.flat_len .rodata
-  · exact h.flat_ptr .stack
-  · exact h.flat_len .stack
-  · exact h.flat_ptr .heap
-  · exact h.flat_len .heap
-  · exact h.flat_ptr .input
-  · exact h.flat_len .input
-  · rfl
-  · exact h.flat_wptr .stack (by decide)
-  · exact h.flat_wlen .stack (by decide)
-  · exact h.flat_wptr .heap (by decide)
-  · exact h.flat_wlen .heap (by decide)
-  · exact h.flat_wptr .input (by decide)
-  · exact h.flat_wlen .input (by decide)
-
-/-- The window tables depend on the guest state through region sizes, permissions and, for
-    versions that check it, the rodata address. -/
-theorem winTables_congr {b : X64Abi} {cfg : AgaveConfig} {vm vm' : VmState}
-    {m : ZellicX86.Memory} (h : WinTables a ver cfg vm m)
-    (hs : b.stackBase = a.stackBase ∧ b.stackDepth = a.stackDepth)
-    (hp : b.rodataPtr = a.rodataPtr ∧ b.stackPtr = a.stackPtr ∧ b.heapPtr = a.heapPtr ∧
-      b.inputPtr = a.inputPtr)
-    (hsz : ∀ rid, (getRegion vm'.mem rid).data.size = (getRegion vm.mem rid).data.size ∧
-      (rid ≠ .rodata → (getRegion vm'.mem rid).writable = (getRegion vm.mem rid).writable))
-    (hrv : ver.lowerRodataVaddr = true ∨ vm'.mem.rodata.vaddr = vm.mem.rodata.vaddr) :
-    WinTables b ver cfg vm' m := by
-  obtain ⟨p1, p2, p3, p4⟩ := hp
-  have z1 : vm'.mem.rodata.data.size = vm.mem.rodata.data.size := (hsz .rodata).1
-  have z2 : vm'.mem.stack.data.size = vm.mem.stack.data.size := (hsz .stack).1
-  have z3 : vm'.mem.heap.data.size = vm.mem.heap.data.size := (hsz .heap).1
-  have z4 : vm'.mem.input.data.size = vm.mem.input.data.size := (hsz .input).1
-  have w2 : vm'.mem.stack.writable = vm.mem.stack.writable := (hsz .stack).2 (by decide)
-  have w3 : vm'.mem.heap.writable = vm.mem.heap.writable := (hsz .heap).2 (by decide)
-  have w4 : vm'.mem.input.writable = vm.mem.input.writable := (hsz .input).2 (by decide)
-  have hf : b.frameBase = a.frameBase := by unfold X64Abi.frameBase; rw [hs.1, hs.2]
-  have hro : ∀ tag, roEntry b ver cfg vm' tag = roEntry a ver cfg vm tag := by
-    intro tag
-    unfold roEntry
-    rw [p1, p2, p3, p4, z1, z2, z3, z4]
-    rcases hrv with hl | hv
-    · have e : ∀ l x y, slotEff tag (!ver.lowerRodataVaddr) l x =
-          slotEff tag (!ver.lowerRodataVaddr) l y := by
-        intro l x y; unfold slotEff; rw [hl]; simp
-      rw [e _ vm'.mem.rodata.vaddr.toBitVec vm.mem.rodata.vaddr.toBitVec]
-    · rw [hv]
-  have hwr : ∀ tag, wrEntry b cfg vm' tag = wrEntry a cfg vm tag := by
-    intro tag
-    unfold wrEntry
-    rw [p2, p3, p4, z2, z3, z4, w2, w3, w4]
-  refine ⟨fun tag ht => ?_, fun tag ht => ?_⟩
-  · rw [hf, hro]; exact h.ro tag ht
-  · rw [hf, hwr]; exact h.wr tag ht
-
 /-- Every call record is a multiple of 16 bytes, so `rsp` keeps the alignment of the entry
     frame. -/
 theorem framesMapped_aligned {L : X64Site} {m : ZellicX86.Memory} {fs : Array CallFrame} {p : Addr}
@@ -260,8 +190,6 @@ end
 #trjitt_verify_axioms hostParts_of_mapped
 #trjitt_verify_axioms placed_of_mapped
 #trjitt_verify_axioms movedAbi_wf
-#trjitt_verify_axioms regionCtx_of_mapped
-#trjitt_verify_axioms winTables_congr
 #trjitt_verify_axioms framesMapped_aligned
 
 end Trjitt.Backend.X64OpSimCall

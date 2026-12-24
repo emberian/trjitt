@@ -21,7 +21,7 @@ open Trjitt.Backend.Arm64IsaLemmas Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64
 open Trjitt.Backend.Arm64ProofBase
 open Trjitt.Backend.Arm64HostOracle
 open Trjitt.Backend.GuestStore
-open Trjitt.Backend.X64HostOracle (HostLayout HostSide GuestExtStoreOk flatPtrOff flatLenOff flatWptrOff flatWlenOff)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide flatPtrOff flatLenOff flatWptrOff flatWlenOff)
 open Trjitt.Backend.X64StoreFaultGuest (Within)
 
 variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : HostLayout} {m : GuestMem} {s : ArmState}
@@ -76,7 +76,7 @@ structure CtxWords (ver : Version) (L : HostLayout) (m : GuestMem) (W : Nat → 
   len    : ∀ rid, W (flatLenOff rid) = BitVec.ofNat 64 (getRegion m rid).data.size
   wptr   : ∀ rid, rid ≠ .rodata → W (flatWptrOff rid) = L.flatPtr rid
   wlen   : ∀ rid, rid ≠ .rodata → W (flatWlenOff rid) =
-             BitVec.ofNat 64 (if (getRegion m rid).writable then (getRegion m rid).data.size else 0)
+             BitVec.ofNat 64 (L.opened rid)
   rodata : ver.lowerRodataVaddr = false → W 0xA8 = m.rodata.vaddr.toBitVec
 
 /-- Both region tables at `F` describe the flat regions of `m` under `L`. -/
@@ -111,9 +111,9 @@ theorem RegionTables.congr {F : Nat} {t : ArmState} (h : RegionTables ver L m F 
   have ha : (c.a + BitVec.ofNat 64 k).toNat = c.a.toNat + k := add_toNat (by omega)
   exact hmem _ (by omega) (by omega)
 
-/-- The tables depend on the flat regions' pointers, sizes and access only. -/
+/-- The tables depend on the flat regions' pointers and sizes and on how far they are open. -/
 theorem RegionTables.relayout {L' : HostLayout} {m' : GuestMem} {F : Nat} (h : RegionTables ver L m F s)
-    (hp : L'.flatPtr = L.flatPtr)
+    (hp : L'.flatPtr = L.flatPtr) (ho : L'.opened = L.opened)
     (hl : ∀ rid, (getRegion m' rid).vaddr = (getRegion m rid).vaddr ∧
       (getRegion m' rid).data.size = (getRegion m rid).data.size ∧
       (getRegion m' rid).writable = (getRegion m rid).writable) : RegionTables ver L' m' F s := by
@@ -122,30 +122,11 @@ theorem RegionTables.relayout {L' : HostLayout} {m' : GuestMem} {F : Nat} (h : R
   · rw [hp]; exact hW.ptr rid
   · rw [(hl rid).2.1]; exact hW.len rid
   · rw [hp]; exact hW.wptr rid hr
-  · rw [(hl rid).2.1, (hl rid).2.2]; exact hW.wlen rid hr
+  · rw [ho]; exact hW.wlen rid hr
   · have e : m'.rodata.vaddr = m.rodata.vaddr := (hl .rodata).1
     rw [e]; exact hW.rodata hv
 
-/-! ## The guest side of the three ways out -/
-
-/-- A store no flat view serves can only succeed in an ext region. -/
-theorem ext_of_miss (hm : GuestMapped ver env L m s) {w : MemWidth} {v x : UInt64} {cfg : AgaveConfig}
-    (hg : cfg.enableStackFrameGaps = false)
-    (hmiss : serve [viewOf L m .stack, viewOf L m .input, viewOf L m .heap] v.toBitVec
-      (BitVec.ofNat 64 w.bytes.toNat) = none)
-    (hs : (m.storeWithCfg cfg w v x).isSome = true) : GuestExtStoreOk m v w.bytes.toNat := by
-  have hn : (BitVec.ofNat 64 w.bytes.toNat).toNat = w.bytes.toNat := width_toNat w
-  have hpos : 1 ≤ (BitVec.ofNat 64 w.bytes.toNat).toNat := by rw [hn]; exact (memWidth_bytes_pos w).1
-  refine ((store_isSome_iff (GuestMapped.regions hm) hg w v x).mp hs).resolve_left ?_
-  rintro ⟨rid, hr, hw, hin⟩
-  have hv := (inView_iff hm hr hpos).mpr ⟨hw, by rw [hn]; exact hin⟩
-  unfold serve at hmiss
-  rw [List.find?_eq_none] at hmiss
-  cases rid with
-  | rodata => exact absurd rfl hr
-  | stack => exact hmiss (viewOf L m .stack) (by simp) (decide_eq_true hv)
-  | input => exact hmiss (viewOf L m .input) (by simp) (decide_eq_true hv)
-  | heap => exact hmiss (viewOf L m .heap) (by simp) (decide_eq_true hv)
+/-! ## The guest side of the two ways out -/
 
 /-- A store whose last byte wraps around the address space is refused by the guest. -/
 theorem store_wrap (hm : GuestMapped ver env L m s) {w : MemWidth} {v : UInt64}
@@ -187,15 +168,23 @@ theorem writesTo_ne_zero (hm : GuestMapped ver env L m s) {v : UInt64} {w : MemW
     rw [hh]; have := hin.2
     exact key _ _ (.ext i hi) (by show _ < (m.extRegions[i]!).data.size; omega)
 
-/-- With an entry that takes the store directly, the search hits. -/
-theorem storeAll_of_storeHit {v : UInt64} {w : MemWidth}
-    (hs : L.StoreHit v w.bytes.toNat) (l : List Entry) :
-    ∃ h, storeAll l (rawTable L L.count) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) = .hit h := by
+/-- With an open view or an entry that takes the store directly, the search hits. -/
+theorem storeAll_of_storeHit (hm : GuestMapped ver env L m s) {v : UInt64} {w : MemWidth} (hs : L.StoreHit v w.bytes.toNat) :
+    ∃ h, storeAll [viewOf L m .stack, viewOf L m .input, viewOf L m .heap] (rawTable L L.count) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) = .hit h := by
   have hn : (BitVec.ofNat 64 w.bytes.toNat).toNat = w.bytes.toNat := width_toNat w
   unfold storeAll
-  cases serve l v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) with
+  cases hv : serve [viewOf L m .stack, viewOf L m .input, viewOf L m .heap] v.toBitVec (BitVec.ofNat 64 w.bytes.toNat) with
   | some e => exact ⟨_, rfl⟩
-  | none => exact find_of_storeHit (by rw [hn]; exact hs)
+  | none =>
+    refine find_of_storeHit (by rw [hn]; exact hs) fun ho => ?_
+    obtain ⟨rid, hr, hin⟩ := view_of_open hm ho
+    unfold serve at hv
+    rw [List.find?_eq_none] at hv
+    cases rid with
+    | rodata => exact absurd rfl hr
+    | stack => exact hv (viewOf L m .stack) (by simp) (decide_eq_true hin)
+    | input => exact hv (viewOf L m .input) (by simp) (decide_eq_true hin)
+    | heap => exact hv (viewOf L m .heap) (by simp) (decide_eq_true hin)
 
 /-! ## The words -/
 
@@ -440,7 +429,6 @@ theorem storeLeave (base : BitVec 64) (i F : Nat) {s u : ArmState} (h : InStore 
 #trjitt_verify_axioms storeLeave
 #trjitt_verify_axioms storeTables_of_mapped
 #trjitt_verify_axioms regionTables_of_fields
-#trjitt_verify_axioms ext_of_miss
 #trjitt_verify_axioms store_wrap
 #trjitt_verify_axioms writesTo_ne_zero
 

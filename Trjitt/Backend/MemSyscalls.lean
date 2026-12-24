@@ -20,15 +20,16 @@ abbrev Byte := BitVec 8
 /-- The hashes a routine in the image may answer. -/
 def memHashes : List UInt32 := [SYS_SOL_MEMCPY, SYS_SOL_MEMCMP, SYS_SOL_MEMSET, SYS_SOL_MEMMOVE]
 
-/-- The handler answers the memory system calls as the built-in one does. -/
+/-- Where the built-in handler goes on after a memory system call, this one goes on in the same way. What it does where the built-in one
+    stops is its own affair: a host may make an account longer when a call writes past its end. -/
 def AnswersMem (sys : SyscallHandler) (cfg : AgaveConfig) : Prop :=
-  ∃ c : SyscallCfg, c.vm = cfg ∧ ∀ hash ∈ memHashes, ∀ vm, sys hash vm = solanaBuiltinSyscallHandler c hash vm
+  ∃ c : SyscallCfg, c.vm = cfg ∧ ∀ hash ∈ memHashes, ∀ vm vm', solanaBuiltinSyscallHandler c hash vm = .cont vm' → sys hash vm = .cont vm'
 
 /-- The handler answers them as the built-in one does for a guest without stack-frame gaps. -/
 def BuiltinMem (sys : SyscallHandler) : Prop := ∃ cfg : AgaveConfig, cfg.enableStackFrameGaps = false ∧ AnswersMem sys cfg
 
 /-- The built-in handler is one. -/
-theorem builtin_answers (c : SyscallCfg) : AnswersMem (solanaBuiltinSyscallHandler c) c.vm := ⟨c, rfl, fun _ _ _ => rfl⟩
+theorem builtin_answers (c : SyscallCfg) : AnswersMem (solanaBuiltinSyscallHandler c) c.vm := ⟨c, rfl, fun _ _ _ _ h => h⟩
 
 /-- What a compare of `n` bytes gives. -/
 def Diff (a b : Nat → Byte) (n : Nat) (r : BitVec 32) : Prop :=

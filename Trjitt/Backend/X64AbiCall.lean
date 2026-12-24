@@ -31,9 +31,10 @@ structure PlainMem (ver : Version) (m : GuestMem) : Prop where
   noExt  : m.extRegions = #[]
 
 /-- The layout of a placement without mapped accounts. -/
-def plainLayout (a : X64Abi) : HostLayout where
+def plainLayout (a : X64Abi) (m : GuestMem) : HostLayout where
   flatPtr := fun rid => match rid with
     | .rodata => a.rodataPtr | .stack => a.stackPtr | .heap => a.heapPtr | .input => a.inputPtr
+  opened := fun rid => openLen (getRegion m rid) (a.opened rid)
   acct := fun _ => 0
   extPtr := 0
   count := 0
@@ -48,20 +49,20 @@ theorem ctx_field {prof : Profile} {a : X64Abi} {img : ByteArray} {off : Nat} {v
 theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vm.mem)) (hm : PlainMem ver vm.mem)
     (hsz : img.size < a.codeLen)
-    (hptr : ∀ rid, (plainLayout a).flatPtr rid ≠ 0)
+    (hptr : ∀ rid, (plainLayout a vm.mem).flatPtr rid ≠ 0)
     (ht : a.syscallTramp ≠ 0) (hc : ∀ la57, Addr.canonical la57 a.syscallTramp = true)
     (ho : ¬ (a.codeBase.toNat ≤ a.syscallTramp.toNat ∧ a.syscallTramp.toNat < a.codeBase.toNat + a.codeLen))
-    (hx : a.extPtr = 0) (hn0 : a.extCount = 0) :
+    (hx : a.extPtr = 0) (hn0 : a.extCount = 0) (hop : ∀ rid, (getRegion vm.mem rid).data.size ≤ a.opened rid) :
     AbiCall prof a img ver cfg vm (abiEntry a img 0 vm) := by
   have hpre := abiEntry_pre prof a img 0 vm hwf hpl hsz
   have hreg := abiEntry_regions prof a img 0 vm hwf hpl hm.ro
   have hg := abiEntry_guestMem a img 0 vm hwf hpl hm.ro
   obtain ⟨_, _, g3, _, _, g6, _, _, g9, _, _, g12⟩ := hg
   have hn : ∀ i, ¬ i < vm.mem.extRegions.size := by rw [hm.noExt]; intro i; simp
-  have hspan : ∀ rid, (⟨(plainLayout a).flatPtr rid, (getRegion vm.mem rid).data.size⟩ : HostSpan) =
+  have hspan : ∀ rid, (⟨(plainLayout a vm.mem).flatPtr rid, (getRegion vm.mem rid).data.size⟩ : HostSpan) =
       (a.arena vm.mem).regionSpan rid := by intro rid; cases rid <;> rfl
-  have hown : ∀ {P : HostSpan → Prop}, (∀ rid, P ⟨(plainLayout a).flatPtr rid, (getRegion vm.mem rid).data.size⟩) →
-      P ⟨0, 0⟩ → ∀ sp, (plainLayout a).Owns vm.mem sp → P sp := by
+  have hown : ∀ {P : HostSpan → Prop}, (∀ rid, P ⟨(plainLayout a vm.mem).flatPtr rid, (getRegion vm.mem rid).data.size⟩) →
+      P ⟨0, 0⟩ → ∀ sp, (plainLayout a vm.mem).Owns vm.mem sp → P sp := by
     intro P h1 h2 sp h
     cases h with
     | flat rid => exact h1 rid
@@ -69,7 +70,7 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
     | ext i h => exact absurd h (hn i)
   have hidx : ∀ rid : MemRegionId, ∃ i : Nat, 3 ≤ i ∧ ∃ hi : i < 7,
       (a.spans (.ofMem vm.mem))[i]'(by simpa using hi) =
-        ⟨(plainLayout a).flatPtr rid, (getRegion vm.mem rid).data.size⟩ ∧
+        ⟨(plainLayout a vm.mem).flatPtr rid, (getRegion vm.mem rid).data.size⟩ ∧
       i = (match rid with | .rodata => 3 | .stack => 4 | .heap => 5 | .input => 6) := by
     intro rid
     cases rid with
@@ -77,16 +78,16 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
     | stack => exact ⟨4, by decide, by decide, rfl, rfl⟩
     | heap => exact ⟨5, by decide, by decide, rfl, rfl⟩
     | input => exact ⟨6, by decide, by decide, rfl, rfl⟩
-  have hcanon : ∀ rid, HostSpan.canonicalLa48 ⟨(plainLayout a).flatPtr rid, (getRegion vm.mem rid).data.size⟩ := by
+  have hcanon : ∀ rid, HostSpan.canonicalLa48 ⟨(plainLayout a vm.mem).flatPtr rid, (getRegion vm.mem rid).data.size⟩ := by
     intro rid
     obtain ⟨i, -, hi, e, -⟩ := hidx rid
     rw [← e]; exact hpl.1 i (by simpa using hi)
   have hsep : ∀ rid (j : Nat) (hj : j < 3), HostSpan.disjoint
-      ⟨(plainLayout a).flatPtr rid, (getRegion vm.mem rid).data.size⟩ ((a.spans (.ofMem vm.mem))[j]'(by simp; omega)) := by
+      ⟨(plainLayout a vm.mem).flatPtr rid, (getRegion vm.mem rid).data.size⟩ ((a.spans (.ofMem vm.mem))[j]'(by simp; omega)) := by
     intro rid j hj
     obtain ⟨i, h3, hi, e, -⟩ := hidx rid
     rw [← e]; exact hpl.2 i j (by simpa using hi) (by simp; omega) (by omega)
-  have hsync : ∀ rid, X86RegionBytesSynced ((plainLayout a).flatPtr rid) (getRegion vm.mem rid)
+  have hsync : ∀ rid, X86RegionBytesSynced ((plainLayout a vm.mem).flatPtr rid) (getRegion vm.mem rid)
       (abiEntry a img 0 vm).proc.mm.mem := by
     intro rid
     cases rid with
@@ -96,7 +97,7 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
     | input => exact g12
   have w := fun {k : Nat} (hk : k < 35) => ctx_field hpre hk
   have hz : ∀ (p : HostSpan), HostSpan.disjoint ⟨0, 0⟩ p := fun p => Or.inl (Nat.zero_le _)
-  have hL : LayoutOf a (plainLayout a) := ⟨rfl, rfl, rfl, rfl⟩
+  have hL : LayoutOf a (plainLayout a vm.mem) := ⟨rfl, rfl, rfl, rfl⟩
   have hbase : ∀ rid, rid ≠ .rodata → (getRegion vm.mem rid).vaddr = flatBase rid := by
     intro rid hr
     cases rid with
@@ -110,7 +111,7 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
   refine
     { wf := hwf, room := hroom, pre := hpre, df := abiEntry_df a img 0 vm, codeR := abiEntry_codeR prof.feat a img 0 vm hwf
       placed := hpl
-      memory := ⟨plainLayout a, hL, ?_, ⟨fun _ => ⟨0, 0⟩, fun i hi => absurd hi (hn i),
+      memory := ⟨plainLayout a vm.mem, hL, ?_, ⟨fun _ => ⟨0, 0⟩, fun i hi => absurd hi (hn i),
         fun i _ hi => absurd hi (hn i)⟩⟩
       tramp := ?_ }
   · exact
@@ -162,7 +163,7 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
         ext_ptr := (w (k := 33) (by decide)).trans hx
         ext_ptr_ne := fun h => absurd rfl h
         ext_at := fun i hi => absurd hi (Nat.not_lt_zero i)
-        ext_ok := .empty rfl (by rw [hm.noExt]; rfl)
+        ext_ok := .empty rfl (by rw [hm.noExt]; rfl) fun rid => openLen_all (hop rid)
         ext_write := fun i hi => absurd hi (Nat.not_lt_zero i)
         ext_sync := fun i hi => absurd hi (hn i)
         ext_sorted := fun _ j _ hj => absurd hj (hn j)
@@ -177,7 +178,7 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
         owned_nonnull := hown (P := fun sp => sp.len ≠ 0 → sp.base ≠ 0) (fun rid _ => hptr rid) (fun h => absurd rfl h)
         apart := by
           have hv : ∀ i, ¬ (Owner.ext i).Valid vm.mem := hn
-          have ht : span (plainLayout a) vm.mem .table = ⟨0, 0⟩ := rfl
+          have ht : span (plainLayout a vm.mem) vm.mem .table = ⟨0, 0⟩ := rfl
           intro o o' h h' hne
           cases o with
           | ext i => exact absurd h (hv i)
@@ -189,7 +190,7 @@ theorem abiCall_of_placed {prof : Profile} {a : X64Abi} {img : ByteArray} {ver :
             | flat r' =>
               obtain ⟨i, -, hi, e, ei⟩ := hidx r
               obtain ⟨j, -, hj, e', ej⟩ := hidx r'
-              show HostSpan.disjoint ⟨(plainLayout a).flatPtr r, _⟩ ⟨(plainLayout a).flatPtr r', _⟩
+              show HostSpan.disjoint ⟨(plainLayout a vm.mem).flatPtr r, _⟩ ⟨(plainLayout a vm.mem).flatPtr r', _⟩
               rw [← e, ← e']
               refine hpl.2 i j (by simpa using hi) (by simpa using hj) fun hij => hne ?_
               subst hij
@@ -220,7 +221,7 @@ theorem callAbi_call {prof : Profile} {img : ByteArray} {ver : Version} {cfg : A
     unfold RegionLens.ofMem; rw [hst, hm]; rfl
   refine abiCall_of_placed (callAbi_wf _ hD) ?_ (by rw [hlens]; exact callAbi_placed _ S hD (by omega)) ?_ hsz ?_
     (show (0x500000#64 : BitVec 64) ≠ 0 by decide)
-    (fun la57 => show Addr.canonical la57 0x500000#64 = true by cases la57 <;> decide) ?_ rfl rfl
+    (fun la57 => show Addr.canonical la57 0x500000#64 = true by cases la57 <;> decide) ?_ rfl rfl fun rid => ?_
   · show 264 + 112 * cfg.maxCallDepth + 304 ≤ 112 * cfg.maxCallDepth + 4088; omega
   · refine ⟨by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, fun rid => ?_, by rw [hm]; rfl⟩
     cases rid with
@@ -236,6 +237,12 @@ theorem callAbi_call {prof : Profile} {img : ByteArray} {ver : Version} {cfg : A
     | input => show BitVec.ofNat 64 (2 ^ 46) ≠ 0; decide
   · show ¬ (2 ^ 32 ≤ 0x500000 ∧ _)
     omega
+  · show _ ≤ 2 ^ 32
+    cases rid with
+    | stack => show vm.mem.stack.data.size ≤ _; omega
+    | rodata => rw [hm]; exact Nat.zero_le _
+    | heap => rw [hm]; exact Nat.zero_le _
+    | input => rw [hm]; exact Nat.zero_le _
 
 #trjitt_verify_axioms abiCall_of_placed
 #trjitt_verify_axioms callAbi_call

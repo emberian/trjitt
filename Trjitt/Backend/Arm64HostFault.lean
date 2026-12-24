@@ -18,7 +18,7 @@ open Trjitt.Emit.Arm64BranchFrames
 open Trjitt.Backend.Arm64IsaLemmas Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.Arm64ProofBase
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout HostSide GuestExtStoreOk)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide GuestStoreOk)
 
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {sys : SyscallHandler}
 
@@ -79,7 +79,7 @@ theorem hostFault (H : HostCallContract ver env sys) (base : BitVec 64) (i : Nat
     (ht2 : r (.GPR xTmp2) s = env.tramp s) (hwd : 1 ≤ width ∧ width ≤ 8)
     (hv : r (.GPR xWin0) s = v.toBitVec) (hn : r (.GPR xWin1) s = BitVec.ofNat 64 width) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Back ver env L m base i s v width S t ∧
-      (GuestExtStoreOk m v width → (∀ u, FaultEntry ver env L m v width (r (.GPR xCu) s) u → H.canServe u) →
+      (GuestStoreOk m v width → (∀ u, FaultEntry ver env L m v width (r (.GPR xCu) s) u → H.canServe u) →
         env.exitCode t = 0) := by
   have hcs := hwf.ctx_stack
   have hcc := hwf.ctx_canon

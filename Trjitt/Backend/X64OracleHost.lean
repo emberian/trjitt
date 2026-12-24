@@ -240,7 +240,7 @@ def registerHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : Syscall
         refine ⟨⟨(refuseState_field64 henv 0x58 (by decide)).trans he.cu,
           fun i hi => refuseState_field64 henv (8 * i) (by omega), L, rfl,
           refuseState_mapped henv he.mapped,
-          fun h => h.frame rfl (refuseState_check henv) (fun _ => rfl) rfl, fun h0 => ?_⟩, rfl⟩
+          fun h => h.frame rfl (refuseState_check henv) (fun _ => rfl) rfl, fun h0 => ?_, fun _ => rfl⟩, rfl⟩
         rw [hexit] at h0
         exact absurd h0 (by decide)
       · intro L vm hash he _
@@ -270,7 +270,7 @@ def registerHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : Syscall
           · unfold SyscallResult
             rw [hv]
             refine ⟨answerState_exitCode henv, (answerState_holds henv).of_agree hs.1 hs.2,
-              .inl ((answerState_faultKind henv).trans he.kind), L, ?_, ?_, rfl, fun _ => ⟨rfl, ?_⟩⟩
+              .inl ((answerState_faultKind henv).trans he.kind), L, ?_, ?_, rfl, fun _ => ⟨rfl, rfl, ?_⟩⟩
             · rw [hq.1]; exact answerState_mapped henv he.mapped
             · rw [hq.1]
               exact fun h => h.frame rfl (answerState_check henv) (fun _ => rfl) rfl

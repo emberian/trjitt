@@ -11,7 +11,7 @@ only, for instance all of Solana's built-in ones (`solanaBuiltin_memorySyscalls`
 stack and heap once more (`TableOk`). After a
 successful exit the caller finds the final bytes of every region and account. The text is any the verifier accepts, of any version, the pipeline either one, and the
 host keeps its memory where it likes, as long as nothing overlaps (`TxPlacement.Wf`). The host and the call are constructed, not assumed.
-The host may let the image answer the memory system calls itself (`P.answers`); the handler then has to answer them as the built-in one does (`hmem`).
+The host may let the image answer the memory system calls itself (`P.answers`); the handler then has to go on as the built-in one does, wherever that one goes on (`hmem`).
 -/
 
 set_option autoImplicit false

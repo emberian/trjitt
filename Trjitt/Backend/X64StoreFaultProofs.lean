@@ -563,23 +563,13 @@ theorem ofNat_beq_false {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (h : a �
   rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat] at this
   omega
 
-/-- What `GuestMapped` says about a writable flat region that contains the access. -/
+/-- What `GuestMapped` says about the open part of a flat region that holds the access. -/
 theorem flat_facts {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout}
     {m : GuestMem} {s : State} (hm : GuestMapped ver feat env L m s) {rid : MemRegionId}
-    (hrid : rid ≠ .rodata) (hw : (getRegion m rid).writable = true)
-    {vaddr : UInt64} {width o : Nat} (hw2 : width < 2 ^ 32)
-    (ho : (getRegion m rid).offsetOf vaddr (UInt64.ofNat width) = some o) :
-    rd64 s.proc.mm.mem (Addr.add env.ctx (flatWlenOff rid)) =
-      BitVec.ofNat 64 (getRegion m rid).data.size ∧
-    rd64 s.proc.mm.mem (Addr.add env.ctx (flatWptrOff rid)) = L.flatPtr rid ∧
-    vaddr.toNat = (flatBase rid).toNat + o ∧ o + width ≤ (getRegion m rid).data.size ∧
-    (getRegion m rid).data.size ≤ 2 ^ 32 := by
-  obtain ⟨hle, hoeq, hbound⟩ := offsetOf_some ho
-  rw [hm.flat_vaddr rid hrid] at hle hoeq
-  rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)] at hbound
-  have hlen := hm.flat_wlen rid hrid
-  rw [hw] at hlen
-  exact ⟨hlen, hm.flat_wptr rid hrid, by omega, hbound, hm.flat_size rid hrid⟩
+    (hrid : rid ≠ .rodata) :
+    rd64 s.proc.mm.mem (Addr.add env.ctx (flatWlenOff rid)) = BitVec.ofNat 64 (L.opened rid) ∧
+    rd64 s.proc.mm.mem (Addr.add env.ctx (flatWptrOff rid)) = L.flatPtr rid ∧ L.opened rid ≤ 2 ^ 32 :=
+  ⟨hm.flat_wlen rid hrid, hm.flat_wptr rid hrid, Nat.le_trans (hm.ext_ok.opened_le rid) (hm.flat_size rid hrid)⟩
 
 /-- The bounds test of a region attempt passes for an in-bounds access. -/
 theorem flat_bounds {o width size : Nat} (hb : o + width ≤ size) (hsz : size ≤ 2 ^ 32) :
@@ -602,8 +592,8 @@ theorem exit_of_region_hit {env : HostEnv} {s s' : State} {lo : Nat} {res : BitV
   refine ⟨_, _, _, _, his, rfl, rfl, ?_, hf⟩
   kit_keep
 
-/-- Item 2. A store into a writable flat region (stack, input or heap) that the guest
-    semantics places at offset `o` of the region returns the host pointer `flatPtr rid + o`. -/
+/-- Item 2. A store into the open part of a flat region (stack, input or heap), at offset `o` of the region, returns the
+    host pointer `flatPtr rid + o`. -/
 theorem flat_hit (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (s : State) (off hi width : Nat) (vaddr : UInt64) (rid : MemRegionId) (o : Nat)
     (hE : Entry prof.feat env s hi width)
@@ -611,8 +601,7 @@ theorem flat_hit (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayou
     (hrax : s.cpu.gpr.get rax = vaddr.toBitVec)
     (hC : FlatCode (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hrid : rid ≠ .rodata) (hw : (getRegion m rid).writable = true)
-    (ho : (getRegion m rid).offsetOf vaddr (UInt64.ofNat width) = some o) :
+    (hrid : rid ≠ .rodata) (hv : vaddr.toNat = (flatBase rid).toNat + o) (hb : o + width ≤ L.opened rid) :
     ExecReach prof s (Exit env hi s (L.flatPtr rid + BitVec.ofNat 64 o)) := by
   obtain ⟨lo, rfl⟩ : ∃ lo, hi = lo + 16 := ⟨hi - 16, by have := hE.room; omega⟩
   have henv := hE.env
@@ -621,7 +610,7 @@ theorem flat_hit (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayou
   have hw2 := hE.wlt
   have C := hC.imp (codeK_of_insnAt (hi := lo + 16) henv (by omega))
   have F := regionFrame_of_entry hE
-  obtain ⟨hwl, hwp, hv, hb, hsz⟩ := flat_facts hm hrid hw hw2 ho
+  obtain ⟨hwl, hwp, hsz⟩ := flat_facts hm hrid
   have hrcx : s.cpu.gpr.get rcx = BitVec.ofNat 64 width := hE.rcx
   have hretK := stackBelow_above henv (Nat.le_refl (lo + 16))
     (show lo + 16 + 8 ≤ env.stack.len by omega)
@@ -1512,12 +1501,6 @@ theorem StoreCode.imp {P Q : Nat → List Byte → Prop} (h : ∀ k bs, P k bs �
     (c : StoreCode P) : StoreCode Q :=
   ⟨c.flat.imp h, c.ext.imp h⟩
 
-/-- No flat region accepts the store: the guest semantics finds the bytes in none of the
-    writable ones among stack, input and heap. -/
-def FlatMiss (m : GuestMem) (vaddr : UInt64) (width : Nat) : Prop :=
-  ∀ rid, rid ≠ .rodata → (getRegion m rid).writable = true →
-    (getRegion m rid).offsetOf vaddr (UInt64.ofNat width) = none
-
 theorem offsetOf_of_bounds {r : MemRegion} {vaddr len : UInt64}
     (hle : r.vaddr.toNat ≤ vaddr.toNat)
     (hb : vaddr.toNat - r.vaddr.toNat + len.toNat ≤ r.data.size) :
@@ -1552,30 +1535,25 @@ theorem region_miss {prof : Profile} {X : Act} {s : State} {e : Addr} {k0 : Nat}
       (region_tag_miss P F C h (beq_eq_false_iff_ne.mpr htag) hnext)
 
 /-- The bounds test of a region attempt fails when the guest region does not take the bytes. -/
-theorem flat_miss_arith {va : BitVec 64} {t width size : Nat} {wr : Bool}
+theorem flat_miss_arith {va : BitVec 64} {t width size : Nat}
     (hsz : size ≤ 2 ^ 32) (hw1 : 1 ≤ width) (hw2 : width < 2 ^ 32) (ht : t < 2 ^ 32)
     (htag : va >>> 32 = BitVec.ofNat 64 t)
-    (hno : wr = true → ¬ (t * 2 ^ 32 ≤ va.toNat ∧ va.toNat - t * 2 ^ 32 + width ≤ size)) :
-    (BitVec.ofNat 64 (if wr then size else 0)).toNat < (BitVec.ofNat 64 width).toNat ∨
-    (BitVec.ofNat 64 (if wr then size else 0) - BitVec.ofNat 64 width).toNat <
+    (hno : ¬ (t * 2 ^ 32 ≤ va.toNat ∧ va.toNat - t * 2 ^ 32 + width ≤ size)) :
+    (BitVec.ofNat 64 size).toNat < (BitVec.ofNat 64 width).toNat ∨
+    (BitVec.ofNat 64 size - BitVec.ofNat 64 width).toNat <
       ((va.setWidth 32).setWidth 64).toNat := by
   have hq := congrArg BitVec.toNat htag
   rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat] at hq
   have hva := va.isLt
   rw [BitVec.toNat_sub, BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_setWidth,
     BitVec.toNat_setWidth]
-  cases wr with
-  | false => simp only [Bool.false_eq_true, ↓reduceIte]; omega
-  | true =>
-    have hno' := hno rfl
-    simp only [↓reduceIte]
-    omega
+  omega
 
-/-- What `GuestMapped` and `FlatMiss` give the bounds test of the attempt on flat region `rid`
+/-- What `GuestMapped` gives a store that is not open: the bounds test of the attempt on flat region `rid`
     with tag `t`. -/
 theorem flat_region_miss {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout}
     {m : GuestMem} {s : State} (hm : GuestMapped ver feat env L m s) {vaddr : UInt64}
-    {width : Nat} (hw1 : 1 ≤ width) (hw2 : width < 2 ^ 32) (hflat : FlatMiss m vaddr width)
+    {width : Nat} (hw1 : 1 ≤ width) (hw2 : width < 2 ^ 32) (hflat : ¬ L.Open vaddr width)
     (rid : MemRegionId) (hrid : rid ≠ .rodata) {t : Nat} (ht : t < 2 ^ 32)
     (hbase : (flatBase rid).toNat = t * 2 ^ 32)
     (htag : vaddr.toBitVec >>> 32 = BitVec.ofNat 64 t) :
@@ -1583,18 +1561,12 @@ theorem flat_region_miss {ver : Version} {feat : Features} {env : HostEnv} {L : 
         (BitVec.ofNat 64 width).toNat ∨
     (rd64 s.proc.mm.mem (Addr.add env.ctx (flatWlenOff rid)) - BitVec.ofNat 64 width).toNat <
       ((vaddr.toBitVec.setWidth 32).setWidth 64).toNat := by
-  have hlen : rd64 s.proc.mm.mem (Addr.add env.ctx (flatWlenOff rid)) = BitVec.ofNat 64
-      (if (getRegion m rid).writable then (getRegion m rid).data.size else 0) :=
-    hm.flat_wlen rid hrid
+  obtain ⟨hlen, -, hsz⟩ := flat_facts hm hrid
   rw [hlen]
-  refine flat_miss_arith (hm.flat_size rid hrid) hw1 hw2 ht htag ?_
-  intro hw ⟨hle, hb⟩
-  have hv := hm.flat_vaddr rid hrid
-  have hsome := offsetOf_of_bounds (r := getRegion m rid) (vaddr := vaddr)
-    (len := UInt64.ofNat width) (by rw [hv, hbase]; exact hle)
-    (by rw [hv, hbase, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]; exact hb)
-  rw [hflat rid hrid hw] at hsome
-  cases hsome
+  refine flat_miss_arith hsz hw1 hw2 ht htag ?_
+  rintro ⟨hle, hb⟩
+  rw [← hbase] at hle hb
+  exact hflat ⟨rid, hrid, hle, hb⟩
 
 /-- From the entry, past the wrap guard and the three flat regions, to the first of the four
     extra pushes. -/
@@ -1607,7 +1579,7 @@ theorem store_to_ext {prof : Profile} {ver : Version} {env : HostEnv} {L : HostL
       (Addr.add (Addr.add env.code.base off) k) bs))
     (hm : GuestMapped ver prof.feat env L m s)
     (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
-    (hflat : FlatMiss m vaddr width)
+    (hflat : ¬ L.Open vaddr width)
     (hnext : Addr.canonical prof.feat.la57 (Addr.add (Addr.add env.code.base off) 221) = true) :
     ExecReach prof s (fun s' => ∃ mem' cf' zf',
       Run ⟨s, StackBelow env (lo + 40), env.stack⟩ s'
@@ -1722,7 +1694,7 @@ theorem store_to_located {i : Nat}
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
     (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
-    (hflat : FlatMiss m vaddr width)
+    (hflat : ¬ L.Open vaddr width)
     (hcand : Candidate L vaddr i) :
     ExecReach prof s (fun s' => ∃ r10v r14v mem' cf' zf',
       Run ⟨s, StackBelow env (lo + 40), env.stack⟩ s'
@@ -1782,7 +1754,7 @@ theorem ext_hit (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
     (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
-    (hflat : FlatMiss m vaddr width)
+    (hflat : ¬ L.Open vaddr width)
     (hcand : Candidate L vaddr i)
     (hfl : (L.ext i).flags &&& 3 = 1)
     (hbd : vaddr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat) :
@@ -1819,7 +1791,7 @@ theorem ext_fail_readonly (prof : Profile) (ver : Version) (env : HostEnv) (L : 
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
     (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
-    (hflat : FlatMiss m vaddr width)
+    (hflat : ¬ L.Open vaddr width)
     (hcand : Candidate L vaddr i)
     (hbd : vaddr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat)
     (hfl1 : (L.ext i).flags &&& 3 ≠ 1) (hfl2 : (L.ext i).flags &&& 3 ≠ 2) :
@@ -1853,7 +1825,7 @@ theorem ext_fail_oob (prof : Profile) (ver : Version) (env : HostEnv) (L : HostL
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
     (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
-    (hflat : FlatMiss m vaddr width)
+    (hflat : ¬ L.Open vaddr width)
     (hcand : Candidate L vaddr i)
     (hbd : ¬ vaddr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat)
     (hfl : (L.ext i).flags &&& 6 = 0) :
@@ -1887,7 +1859,7 @@ theorem ext_fail_none (prof : Profile) (ver : Version) (env : HostEnv) (L : Host
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
     (hnowrap : vaddr.toNat + (width - 1) < 2 ^ 64)
-    (hflat : FlatMiss m vaddr width)
+    (hflat : ¬ L.Open vaddr width)
     (hnone : ∀ j, j < L.count → vaddr.toNat < (L.ext j).vmAddr.toNat) :
     ExecReach prof s (Exit env hi s 0) := by
   obtain ⟨lo, rfl⟩ : ∃ lo, hi = lo + 40 := ⟨hi - 40, by have := hE.room; omega⟩
@@ -2007,11 +1979,11 @@ structure Translated (ver : Version) (feat : Features) (cfg : AgaveConfig) (env 
   /-- The result is the place of these bytes, in a region stores go straight to. -/
   place  : res ≠ 0 → X64OpSimMem.WinPtr L m addr.toNat w.bytes.toNat true res
 
-/-- The store takes the helper's host-callback path: no flat region accepts it, and the table
+/-- The store takes the helper's host-callback path: it is not open, and the table
     entry the search stops at either holds the bytes and is copy-on-write, or does not hold them
     and is copy-on-write or growable. -/
-def NeedsHost (L : HostLayout) (m : GuestMem) (addr : UInt64) (width : Nat) : Prop :=
-  addr.toNat + (width - 1) < 2 ^ 64 ∧ FlatMiss m addr width ∧
+def NeedsHost (L : HostLayout) (addr : UInt64) (width : Nat) : Prop :=
+  addr.toNat + (width - 1) < 2 ^ 64 ∧ ¬ L.Open addr width ∧
   ∃ c, Candidate L addr c ∧
     ((addr.toNat - (L.ext c).vmAddr.toNat + width ≤ (L.ext c).len.toNat ∧
         (L.ext c).flags &&& 3 = 2) ∨
@@ -2166,41 +2138,24 @@ theorem store_translate (prof : Profile) (ver : Version) (cfg : AgaveConfig) (en
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hquiet : ¬ NeedsHost L m addr w.bytes.toNat) :
+    (hquiet : ¬ NeedsHost L addr w.bytes.toNat) :
     ExecReach prof s (fun s' => ∃ res, Exit env hi s res s' ∧
       Translated ver prof.feat cfg env L m w addr v res s') := by
   have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
-  have hwb : UInt64.ofNat w.bytes.toNat = w.bytes := by cases w <;> rfl
   by_cases hwrap : 2 ^ 64 ≤ addr.toNat + (w.bytes.toNat - 1)
   · refine (ExecReach.of_steps (wrap_guard prof env s off hi _ hE hrip hC.flat.wrap
       (by rw [hrax]; exact hwrap))).mono ?_
     intro s' hx
     exact ⟨0, hx, translated_none hE hm hx (X64StoreFaultGuest.store_wrap hm hcfg v hwrap)⟩
   have hnowrap : addr.toNat + (w.bytes.toNat - 1) < 2 ^ 64 := by omega
-  by_cases hfl : ∃ rid, rid ≠ MemRegionId.rodata ∧ (getRegion m rid).writable = true ∧
-      X64StoreFaultGuest.Within (getRegion m rid) addr w.bytes.toNat
-  · obtain ⟨rid, hrid, hw, hin⟩ := hfl
-    have ho : (getRegion m rid).offsetOf addr (UInt64.ofNat w.bytes.toNat) =
-        some (addr.toNat - (getRegion m rid).vaddr.toNat) := by
-      rw [hwb]; exact X64StoreFaultGuest.offsetOf_eq_some_iff.mpr ⟨hin, rfl⟩
-    refine (flat_hit prof ver env L m s off hi _ addr rid _ hE hrip hrax hC.flat hm hrid hw
-      ho).mono ?_
+  by_cases hflat : L.Open addr w.bytes.toNat
+  · obtain ⟨rid, hrid, h1, h2⟩ := hflat
+    obtain ⟨hw, hin⟩ := X64StoreFaultGuest.open_within hm hpos hrid h1 h2
+    have hv := hm.flat_vaddr rid hrid
+    refine (flat_hit prof ver env L m s off hi _ addr rid (addr.toNat - (getRegion m rid).vaddr.toNat) hE hrip hrax hC.flat hm hrid
+      (by rw [hv]; omega) (by rw [hv]; exact h2)).mono ?_
     intro s' hx
     exact ⟨_, hx, translated_flat hE hm hcfg hrid hw hin hx⟩
-  have hflatG : ∀ rid, rid ≠ MemRegionId.rodata →
-      X64StoreFaultGuest.Within (getRegion m rid) addr w.bytes.toNat →
-      (getRegion m rid).writable = false := by
-    intro rid hrid hin
-    cases hwr : (getRegion m rid).writable with
-    | false => rfl
-    | true => exact absurd ⟨rid, hrid, hwr, hin⟩ hfl
-  have hflat : FlatMiss m addr w.bytes.toNat := by
-    intro rid hrid hwr
-    rw [hwb]
-    refine X64StoreFaultGuest.offsetOf_eq_none_iff.mpr (fun hin => ?_)
-    have := hflatG rid hrid hin
-    rw [hwr] at this
-    cases this
   have hbs := X64StoreFaultGuest.bsRun_search (key := fun i => (L.ext i).vmAddr.toNat)
     (x := addr.toNat) (n := L.count) (ext_mono hm)
   obtain ⟨lo, hlo_le, hcount⟩ : ∃ lo, lo ≤ L.count ∧
@@ -2213,7 +2168,7 @@ theorem store_translate (prof : Profile) (ver : Version) (cfg : AgaveConfig) (en
       hnone).mono ?_
     intro s' hx
     exact ⟨0, hx, translated_none hE hm hx
-      (X64StoreFaultGuest.no_candidate_none hm hcfg v hflatG hnone)⟩
+      (X64StoreFaultGuest.no_candidate_none hm hcfg v hflat hnone)⟩
   obtain ⟨c, hc⟩ : ∃ c, Candidate L addr c :=
     ⟨_, X64StoreFaultGuest.candidate_of_count hlo_le hcount (by omega)⟩
   by_cases hbd : addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat ≤ (L.ext c).len.toNat
@@ -2235,7 +2190,7 @@ theorem store_translate (prof : Profile) (ver : Version) (cfg : AgaveConfig) (en
       hbd h6).mono ?_
     intro s' hx
     exact ⟨0, hx, translated_none hE hm hx
-      (X64StoreFaultGuest.candidate_oob hm hcfg hc v hflatG (by omega))⟩
+      (X64StoreFaultGuest.candidate_oob hm hcfg hc v hflat (by omega))⟩
 
 /-- `store_translate` for the production store helper loaded at offset `off` of the image. -/
 theorem store_translate_loaded (prof : Profile) (ver : Version) (cfg : AgaveConfig)
@@ -2249,7 +2204,7 @@ theorem store_translate_loaded (prof : Profile) (ver : Version) (cfg : AgaveConf
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
     (hm : GuestMapped ver prof.feat env L m s)
-    (hquiet : ¬ NeedsHost L m addr w.bytes.toNat) :
+    (hquiet : ¬ NeedsHost L addr w.bytes.toNat) :
     ExecReach prof s (fun s' => ∃ res, Exit env hi s res s' ∧
       Translated ver prof.feat cfg env L m w addr v res s') :=
   store_translate prof ver cfg env L m s off hi w addr v hcfg hE hrip hrax

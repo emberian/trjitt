@@ -260,7 +260,7 @@ theorem load_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List By
     A.raxV A.loaded A.mapped) ?_
   rintro s' ⟨res, R, hvec, hchk, LT⟩
   have htab : TablesHold ver cfg env top s'.proc.mm.mem :=
-    TablesHold.of_bytes hI.env_ok hI.topIn hI.mapped LT.mapped rfl (fun x hx => by
+    TablesHold.of_bytes hI.env_ok hI.topIn hI.mapped LT.mapped rfl rfl (fun x hx => by
       unfold TableBytes at hx
       exact (R.frames x (by omega) (by omega) (by unfold TableBytes; omega)).trans
         (A.frame.read x (by unfold StackBelow; omega))) hI.tables
@@ -308,7 +308,7 @@ theorem store_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List B
   refine X64Arch.OReach.trans (oreach_of_exec (site_call (st := st) hsrc hI hrel hhi hroom hle hat.1
     hat.2 P.len P.size P.tIn P.site)) fun s1 A => ?_
   have tab1 : TablesHold ver cfg env top s1.proc.mm.mem :=
-    TablesHold.of_bytes hI.env_ok hI.topIn hI.mapped A.mapped rfl (fun x hx => by
+    TablesHold.of_bytes hI.env_ok hI.topIn hI.mapped A.mapped rfl rfl (fun x hx => by
       unfold TableBytes at hx
       exact A.frame.read x (by unfold StackBelow; omega)) hI.tables
   refine X64Arch.OReach.mono (hT HL st.vm.mem s1 (hi - 16) top w _ v A.entry

@@ -318,7 +318,7 @@ theorem FramesMapped.rearena {L : X64Site} {A : NativeArena} {m : ZellicX86.Memo
 
 /-- The region pointers and lengths of `TrjittNativeCtx` (`+0x68..+0xA0`) and its store views
     (`+0xC8..+0xF0`), read by the address-translation helpers and the window-table refresh.
-    A store view's length is `0` for a region that is not writable. -/
+    How far the store views go is the host's business (`HostLayout.opened`). -/
 structure X64CtxMeta (arena : NativeArena) (s : ZellicX86.State) : Prop where
   rodataPtr : load64 s.proc.mm.mem (arena.ctxBase.add 0x68) = arena.rodataPtr
   rodataLen : load64 s.proc.mm.mem (arena.ctxBase.add 0x70) = BitVec.ofNat 64 arena.rodataLen
@@ -329,14 +329,8 @@ structure X64CtxMeta (arena : NativeArena) (s : ZellicX86.State) : Prop where
   inputPtr  : load64 s.proc.mm.mem (arena.ctxBase.add 0x98) = arena.inputPtr
   inputLen  : load64 s.proc.mm.mem (arena.ctxBase.add 0xA0) = BitVec.ofNat 64 arena.inputLen
   stackWptr : load64 s.proc.mm.mem (arena.ctxBase.add 0xC8) = arena.stackPtr
-  stackWlen : load64 s.proc.mm.mem (arena.ctxBase.add 0xD0) =
-                BitVec.ofNat 64 (arena.regionWriteLen .stack)
   heapWptr  : load64 s.proc.mm.mem (arena.ctxBase.add 0xD8) = arena.heapPtr
-  heapWlen  : load64 s.proc.mm.mem (arena.ctxBase.add 0xE0) =
-                BitVec.ofNat 64 (arena.regionWriteLen .heap)
   inputWptr : load64 s.proc.mm.mem (arena.ctxBase.add 0xE8) = arena.inputPtr
-  inputWlen : load64 s.proc.mm.mem (arena.ctxBase.add 0xF0) =
-                BitVec.ofNat 64 (arena.regionWriteLen .input)
 
 /-- Access rights the emitted loads and stores rely on: guest regions readable, writable
     regions writable, host stack and context readable and writable. -/
@@ -412,9 +406,7 @@ theorem X64CtxMeta.of_frame {feat : Features} {zones : ZoneMap} {m : UInt32}
     (load64_of_frame hf _).trans h.stackPtr, (load64_of_frame hf _).trans h.stackLen,
     (load64_of_frame hf _).trans h.heapPtr, (load64_of_frame hf _).trans h.heapLen,
     (load64_of_frame hf _).trans h.inputPtr, (load64_of_frame hf _).trans h.inputLen,
-    (load64_of_frame hf _).trans h.stackWptr, (load64_of_frame hf _).trans h.stackWlen,
-    (load64_of_frame hf _).trans h.heapWptr, (load64_of_frame hf _).trans h.heapWlen,
-    (load64_of_frame hf _).trans h.inputWptr, (load64_of_frame hf _).trans h.inputWlen⟩
+    (load64_of_frame hf _).trans h.stackWptr, (load64_of_frame hf _).trans h.heapWptr, (load64_of_frame hf _).trans h.inputWptr⟩
 
 theorem X64Perms.of_frame {feat : Features} {zones : ZoneMap} {m : UInt32} {z : UInt8}
     {s t : ZellicX86.State} (hf : X64Frame feat zones m z s t) {arena : NativeArena}
@@ -545,7 +537,7 @@ set_option maxRecDepth 20000 in
 theorem x64Rel_inhabited :
     X64Rel X64Machine.zellicBaseProfile.feat demoSite demoHost { vm := demoVm } 0 := by
   refine ⟨⟨⟨?_, ?_, ?_⟩, ?_⟩, ⟨?_, .entry ⟨?_, ?_, ?_, ?_⟩, ?_,
-    ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, demo_perms, demo_procInv⟩⟩
+    ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, demo_perms, demo_procInv⟩⟩
   any_goals decide +kernel
   · refine ⟨rfl, rfl, ?_, rfl, rfl, ?_, rfl, rfl, ?_, rfl, rfl, ?_⟩ <;>
       exact fun i hi => absurd hi (Nat.not_lt_zero i)

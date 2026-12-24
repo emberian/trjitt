@@ -198,7 +198,7 @@ theorem Between.below {k' m p u : Nat} {s' : State} {g : Gprs} {F : List Fact} (
   have hm : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ h.depth
   have hst := hwf.stack_lt
   obtain ⟨p1, p2, p3⟩ := hostParts_of_wrote hwf hpl (by omega) hi hw
-  obtain ⟨e1, e2⟩ := entryFrame_of_wrote (ver := ver) (cfg := cfg) (vmE := vmE) hwf (by omega) hw
+  obtain ⟨e1, e2⟩ := entryFrame_of_wrote (ver := ver) (cfg := cfg) hwf (by omega) hw
     h.saved h.tables
   have ne : ∀ r : X64Reg, r ≠ rax → r ≠ rcx → r ≠ rdx → r ≠ r15 →
       s'.cpu.gpr.get r = s.cpu.gpr.get r := fun r h1 h2 h3 h4 => by rw [hc.gpr]; exact hg r h1 h2 h3 h4
@@ -314,7 +314,7 @@ theorem ret_returns {off : UInt32 → Nat} {kX : Nat} {s0 : State}
   have he := hc.env z
   have hg := hc.gpr
   obtain ⟨p1, p2, p3⟩ := hostParts_of_wrote hwf hpl (by omega) hi hw
-  obtain ⟨e1, e2⟩ := entryFrame_of_wrote (ver := ver) (cfg := cfg) (vmE := vmE) hwf (by omega) hw
+  obtain ⟨e1, e2⟩ := entryFrame_of_wrote (ver := ver) (cfg := cfg) hwf (by omega) hw
     h.saved h.tables
   have h11 := h.rel.1.1.2.1
   have r11 := returnedVm_size st cf h11

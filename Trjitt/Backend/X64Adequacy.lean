@@ -179,6 +179,8 @@ structure X64Abi where
   extCount     : Nat := 0
   /-- The host leaves the memory system calls to the image: `HostEnv.answers`. -/
   answers      : Bool := false
+  /-- How far stores to a flat region go straight to it when the image is entered. A limit past the region opens all of it. -/
+  opened       : MemRegionId → Nat := fun _ => 2 ^ 32
 
 namespace X64Abi
 
@@ -295,6 +297,16 @@ theorem Placed.arenaDisjoint {a : X64Abi} {m : GuestMem} (h : Placed a (.ofMem m
 
 /-! ## Entry memory -/
 
+/-- The part of a region below `limit` that is open to stores: nothing of a region that may not be written. -/
+def openLen (g : MemRegion) (limit : Nat) : Nat := if g.writable then min limit g.data.size else 0
+
+theorem openLen_le (g : MemRegion) (limit : Nat) : openLen g limit ≤ if g.writable then g.data.size else 0 := by
+  unfold openLen; split <;> omega
+
+/-- A limit past the region opens all that may be written. -/
+theorem openLen_all {g : MemRegion} {limit : Nat} (h : g.data.size ≤ limit) : openLen g limit = if g.writable then g.data.size else 0 := by
+  unfold openLen; rw [Nat.min_eq_right h]
+
 /-- The 35 little-endian words of `TrjittNativeCtx` as the host fills them before the call:
     guest registers, meter, region pointers and lengths, the rodata address, the two syscall
     words, the store views and the account table. The word of the halt pc says whether the image may
@@ -315,11 +327,11 @@ def ctxWord (a : X64Abi) (vm : VmState) (k : Nat) : BitVec 64 :=
   else if k = 23 then a.userData
   else if k = 24 then (if a.answers then 0xFFFFFFFFFFFFFFFE#64 else 0)
   else if k = 25 then a.stackPtr
-  else if k = 26 then BitVec.ofNat 64 (if vm.mem.stack.writable then vm.mem.stack.data.size else 0)
+  else if k = 26 then BitVec.ofNat 64 (openLen vm.mem.stack (a.opened .stack))
   else if k = 27 then a.heapPtr
-  else if k = 28 then BitVec.ofNat 64 (if vm.mem.heap.writable then vm.mem.heap.data.size else 0)
+  else if k = 28 then BitVec.ofNat 64 (openLen vm.mem.heap (a.opened .heap))
   else if k = 29 then a.inputPtr
-  else if k = 30 then BitVec.ofNat 64 (if vm.mem.input.writable then vm.mem.input.data.size else 0)
+  else if k = 30 then BitVec.ofNat 64 (openLen vm.mem.input (a.opened .input))
   else if k = 33 then a.extPtr
   else if k = 34 then BitVec.ofNat 64 a.extCount
   else 0

@@ -181,7 +181,7 @@ theorem HostMem.stored {T : Nat} {m' : GuestMem} {t u : ArmState} (h : HostMem v
     (hlo : env.stack.base.toNat ≤ T) (hhi : T + 160 ≤ env.stack.base.toNat + env.stack.len)
     (S : Stored ver env L m m' t u) : HostMem ver env L m' T u := by
   refine ⟨S.mapped,
-    (h.tables.congr (fun x h1 h2 => S.mem x (fun sp ho => ?_))).relayout rfl (layout_flat S.layout),
+    (h.tables.congr (fun x h1 h2 => S.mem x (fun sp ho => ?_))).relayout rfl rfl (layout_flat S.layout),
     h.ready.congr hwf (fun x hx => S.mem x (fun sp ho => h.mapped.ready_apart hx ho))⟩
   have hd := (h.mapped.owned_sep sp ho).2
   unfold HostSpan.disjoint at hd

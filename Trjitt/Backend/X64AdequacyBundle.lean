@@ -35,10 +35,12 @@ structure SiteWf (s : Site) : Prop where
   code   : 2 ^ 20 ≤ s.abi.codeLen
   room   : ∀ cfg : AgaveConfig, cfg.maxCallDepth < 2 ^ 31 → StackRoom s.abi cfg
   placed : ∀ S, S ≤ 2 ^ 20 → Placed s.abi ⟨0, S, 0, 0⟩
-  ptrs   : ∀ rid, (plainLayout s.abi).flatPtr rid ≠ 0
+  ptrs   : ∀ m rid, (plainLayout s.abi m).flatPtr rid ≠ 0
   tramp  : s.abi.syscallTramp ≠ 0 ∧ (∀ la57, Addr.canonical la57 s.abi.syscallTramp = true) ∧
     ¬ (s.abi.codeBase.toNat ≤ s.abi.syscallTramp.toNat ∧ s.abi.syscallTramp.toNat < s.abi.codeBase.toNat + s.abi.codeLen)
   noExt  : s.abi.extPtr = 0 ∧ s.abi.extCount = 0
+  /-- The flat regions are open to stores as wholes. -/
+  opens  : ∀ rid, 2 ^ 32 ≤ s.abi.opened rid
   /-- The image asks the host for every system call, so any handler will do. -/
   asks   : s.abi.answers = false
 
@@ -48,7 +50,7 @@ theorem siteWf_inhabited (arch : X64Arch) : SiteWf ⟨arch, callAbi (2 ^ 31 - 1)
   code := show 2 ^ 20 ≤ 2 ^ 31 - 4096 by decide
   room := fun cfg h => show 264 + 112 * cfg.maxCallDepth + 304 ≤ 112 * (2 ^ 31 - 1) + 4088 by omega
   placed := fun S h => callAbi_placed _ S (by decide) (by omega)
-  ptrs := fun rid => by
+  ptrs := fun _ rid => by
     cases rid with
     | rodata => show BitVec.ofNat 64 (2 ^ 39) ≠ 0; decide
     | stack => show BitVec.ofNat 64 (2 ^ 40) ≠ 0; decide
@@ -58,6 +60,7 @@ theorem siteWf_inhabited (arch : X64Arch) : SiteWf ⟨arch, callAbi (2 ^ 31 - 1)
     fun la57 => show Addr.canonical la57 0x500000#64 = true by cases la57 <;> decide,
     show ¬ (2 ^ 32 ≤ 0x500000 ∧ _) by omega⟩
   noExt := ⟨rfl, rfl⟩
+  opens := fun _ => Nat.le_refl _
   asks := rfl
 
 /-- **A host** for the image `art` of a version `ver` program compiled for `cfg`: what its callbacks do, and that the placement has room. -/
@@ -241,8 +244,14 @@ theorem host_entered {s : Site} (hs : SiteWf s) {art : CompiledArtifact} (hsz : 
   generalize cfg.maxCallDepth * cfg.stackFrameSize = S at hm hS
   have hst : vm.mem.stack.data.size = S := by rw [hm]; exact canonicalStackGuestMem_stack_size ver S
   have hlens : RegionLens.ofMem vm.mem = ⟨0, S, 0, 0⟩ := by unfold RegionLens.ofMem; rw [hst, hm]; rfl
-  refine abiCall_of_placed hs.wf (hs.room cfg hL) (by rw [hlens]; exact hs.placed S hS) ?_ (by omega) hs.ptrs hs.tramp.1 hs.tramp.2.1 hs.tramp.2.2
-    hs.noExt.1 hs.noExt.2
+  refine abiCall_of_placed hs.wf (hs.room cfg hL) (by rw [hlens]; exact hs.placed S hS) ?_ (by omega) (hs.ptrs _) hs.tramp.1 hs.tramp.2.1 hs.tramp.2.2
+    hs.noExt.1 hs.noExt.2 fun rid => Nat.le_trans ?_ (hs.opens rid)
+  rotate_left
+  · cases rid with
+    | stack => show vm.mem.stack.data.size ≤ _; omega
+    | rodata => rw [hm]; exact Nat.zero_le _
+    | heap => rw [hm]; exact Nat.zero_le _
+    | input => rw [hm]; exact Nat.zero_le _
   refine ⟨by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, fun rid => ?_, by rw [hm]; rfl⟩
   cases rid with
   | stack => show vm.mem.stack.data.size ≤ _; omega

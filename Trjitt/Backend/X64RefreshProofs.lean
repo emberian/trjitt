@@ -953,25 +953,25 @@ def roEntry (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (vm : VmState) (tag
   else if tag = 4 then (slotAdj 4 a.inputPtr, effLenWord (BitVec.ofNat 64 vm.mem.input.data.size))
   else (0, 0)
 
-/-- Entry `tag` of the write table: the stack, heap and input store views, whose length is zero
+/-- Entry `tag` of the write table when the image is entered: the open parts of stack, heap and input, whose length is zero
     for a region that is not writable; zero for tags 0 and 1. -/
 def wrEntry (a : X64Abi) (cfg : AgaveConfig) (vm : VmState) (tag : Nat) : BitVec 64 × BitVec 64 :=
   if tag = 2 then
     (if cfg.enableStackFrameGaps then (0, 0)
      else (slotAdj 2 a.stackPtr, effLenWord (BitVec.ofNat 64
-       (if vm.mem.stack.writable then vm.mem.stack.data.size else 0))))
+       (openLen vm.mem.stack (a.opened .stack)))))
   else if tag = 3 then
     (slotAdj 3 a.heapPtr, effLenWord (BitVec.ofNat 64
-      (if vm.mem.heap.writable then vm.mem.heap.data.size else 0)))
+      (openLen vm.mem.heap (a.opened .heap))))
   else if tag = 4 then
     (slotAdj 4 a.inputPtr, effLenWord (BitVec.ofNat 64
-      (if vm.mem.input.writable then vm.mem.input.data.size else 0)))
+      (openLen vm.mem.input (a.opened .input))))
   else (0, 0)
 
-/-- The two five-entry window tables in the entry frame hold the region metadata of `vm`:
+/-- The two five-entry window tables in the entry frame hold the region metadata of `vm`, as the image is entered with it:
     the read table at `[frameBase + 56, +136)`, the write table at `[frameBase + 136, +216)`,
     16 bytes per tag. -/
-structure WinTables (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (vm : VmState)
+structure TableRows (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (vm : VmState)
     (m : ZellicX86.Memory) : Prop where
   ro : ∀ tag, tag < 5 →
     load64 m (a.frameBase.add (56 + 16 * tag)) = (roEntry a ver cfg vm tag).1 ∧
@@ -1018,9 +1018,9 @@ theorem tblWords_zeroed (ver : Version) (cfg : AgaveConfig) (cw f : Nat → BitV
 def tblFinal (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (vm : VmState) : Nat → BitVec 64 :=
   tblWords ver cfg (ctxWord a vm)
 
-theorem winTables_of_tbl {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
+theorem tableRows_of_tbl {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
     {m : ZellicX86.Memory} (hwf : AbiWf a) (h : Tbl a (tblFinal a ver cfg vm) m) :
-    WinTables a ver cfg vm m := by
+    TableRows a ver cfg vm m := by
   have hD := hwf.stackRoom
   refine ⟨fun tag ht => ?_, fun tag ht => ?_⟩
   · have e1 : a.frameBase.add (56 + 16 * tag) = tblWord a (2 * tag) := by
@@ -1052,7 +1052,33 @@ theorem winTables_of_tbl {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : 
       rcases hc with rfl | rfl | rfl | rfl | rfl <;>
       simp [upd, rodataTagOf, hl, hg, ctxWord]
 
-#trjitt_verify_axioms winTables_of_tbl
+#trjitt_verify_axioms tableRows_of_tbl
+
+/-- **The two window tables in the entry frame are those of the context**: word `j` is what the helper makes of the region
+    fields that the context holds now. -/
+def WinTables (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (m : ZellicX86.Memory) : Prop :=
+  Tbl a (tblWords ver cfg fun k => load64 m (a.ctx.add (8 * k))) m
+
+/-- The context words the window tables are made of: region pointers and lengths, the rodata
+    address and the store views. -/
+abbrev RegionWord (k : Nat) : Prop := (13 ≤ k ∧ k ≤ 21) ∨ (25 ≤ k ∧ k ≤ 30)
+
+theorem tblWords_congr {ver : Version} {cfg : AgaveConfig} {cw cw' : Nat → BitVec 64}
+    (h : ∀ k, RegionWord k → cw k = cw' k) : tblWords ver cfg cw = tblWords ver cfg cw' := by
+  unfold tblWords tblOver
+  rw [h 13 (by decide), h 14 (by decide), h 15 (by decide), h 16 (by decide), h 17 (by decide),
+    h 18 (by decide), h 19 (by decide), h 20 (by decide), h 21 (by decide), h 25 (by decide),
+    h 26 (by decide), h 27 (by decide), h 28 (by decide), h 29 (by decide), h 30 (by decide)]
+
+/-- Tables stay those of the context while neither changes. -/
+theorem WinTables.congr {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {m m' : ZellicX86.Memory} (h : WinTables a ver cfg m)
+    (ht : ∀ o, 56 ≤ o → o + 8 ≤ 216 → load64 m' (a.frameBase.add o) = load64 m (a.frameBase.add o))
+    (hc : ∀ k, RegionWord k → load64 m' (a.ctx.add (8 * k)) = load64 m (a.ctx.add (8 * k))) : WinTables a ver cfg m' := by
+  intro j hj
+  have e : tblWord a j = a.frameBase.add (56 + 8 * j) := (addr_add_add _ _ _).symm
+  have h1 : rd64 m' (tblWord a j) = rd64 m (tblWord a j) := by
+    rw [e]; exact ht _ (by omega) (by omega)
+  exact h1.trans ((h j hj).trans (congrFun (tblWords_congr fun k hk => (hc k hk).symm) j))
 
 /-! ## The helper -/
 
@@ -1163,25 +1189,36 @@ theorem refreshHelper_words (prof : Profile) (a : X64Abi) (img : ByteArray)
     simp only [List.mem_cons, List.not_mem_nil, or_false] at h ⊢
     rcases h with h | h | h <;> simp [h]))
 
-/-- The context words the window tables are made of: region pointers and lengths, the rodata
-    address and the store views. -/
-abbrev RegionWord (k : Nat) : Prop := (13 ≤ k ∧ k ≤ 21) ∨ (25 ≤ k ∧ k ≤ 30)
+/-- The 272 host stack bytes below the return address: saved registers, entry frame and one
+    helper return address. -/
+def stkW (a : X64Abi) : Addr → Prop := fun x =>
+  a.stackBase.toNat + (a.stackDepth - 272) ≤ x.toNat ∧ x.toNat < a.stackBase.toNat + a.stackDepth
 
-/-- The region metadata of the context is that of `vm`. Unlike `EntryCtx` this holds after every
-    host call, whatever the call left in the registers, exit code and fault fields. -/
-structure RegionCtx (a : X64Abi) (vm : VmState) (m : ZellicX86.Memory) : Prop where
-  word : ∀ k, RegionWord k → load64 m (a.ctx.add (8 * k)) = ctxWord a vm k
+theorem tblW_stkW {a : X64Abi} (hwf : AbiWf a) (x : Addr) (hx : tblW a x) : stkW a x := by
+  have hD := hwf.stackRoom
+  unfold tblW at hx
+  rw [X64Abi.frameBase_toNat hwf] at hx
+  unfold stkW; omega
 
-theorem tblWords_congr {ver : Version} {cfg : AgaveConfig} {cw cw' : Nat → BitVec 64}
-    (h : ∀ k, RegionWord k → cw k = cw' k) : tblWords ver cfg cw = tblWords ver cfg cw' := by
-  unfold tblWords tblOver
-  rw [h 13 (by decide), h 14 (by decide), h 15 (by decide), h 16 (by decide), h 17 (by decide),
-    h 18 (by decide), h 19 (by decide), h 20 (by decide), h 21 (by decide), h 25 (by decide),
-    h 26 (by decide), h 27 (by decide), h 28 (by decide), h 29 (by decide), h 30 (by decide)]
+/-- The context is outside of what the prologue and its helper write. -/
+theorem ctx_of_stkW {a : X64Abi} {W : Addr → Prop} {s s' : State} (hwf : AbiWf a) (hw : Wrote W s s') (hW : ∀ x, W x → stkW a x) {k : Nat} (hk : k < 35) :
+    load64 s'.proc.mm.mem (a.ctx.add (8 * k)) = load64 s.proc.mm.mem (a.ctx.add (8 * k)) := by
+  have hb := hwf.ctx_lt
+  have hs := hwf.stack_lt
+  have hd := hwf.ctx_stack_nat
+  refine hw.load64 fun i hi hx => ?_
+  have hst := hW _ hx
+  unfold stkW at hst
+  rw [addr_add_add, addr_add_toNat _ _ (by omega)] at hst
+  omega
 
-/-- **The helper as a call from any stack depth, for the regions of a guest state.** Only the
-    region words of the context matter. -/
-theorem refreshHelper_call (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
+/-- What the helper leaves are the tables of the context. -/
+theorem WinTables.of_tbl {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {s s' : State} (hwf : AbiWf a) (hw : Wrote (tblW a) s s')
+    (h : Tbl a (tblWords ver cfg fun k => load64 s.proc.mm.mem (a.ctx.add (8 * k))) s'.proc.mm.mem) : WinTables a ver cfg s'.proc.mm.mem := fun j hj =>
+  (h j hj).trans (congrFun (tblWords_congr fun k hk => (ctx_of_stkW hwf hw (tblW_stkW hwf) (by unfold RegionWord at hk; omega)).symm) j)
+
+/-- **The helper as a call from any stack depth.** -/
+theorem refreshHelper_call (prof : Profile) (a : X64Abi) (img : ByteArray)
     (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (off ro : Nat) (hwf : AbiWf a)
     (hem : EmittedAt b (emitRet (emitX64InitRegionTables ver cfg b rdi
       frameOffRoWinTbl frameOffWrWinTbl rsi)) img off)
@@ -1190,13 +1227,12 @@ theorem refreshHelper_call (prof : Profile) (a : X64Abi) (img : ByteArray) (vm :
     (hframeReg : s.cpu.gpr.get rsi = a.frameBase)
     (hsp0 : s.cpu.gpr.get rsp = a.stackBase.add ro) (hro : ro + 208 + 8 ≤ a.stackDepth)
     (hret0 : load64 s.proc.mm.mem (a.stackBase.add ro) = retIp)
-    (hcan : Addr.canonical prof.feat.la57 retIp = true)
-    (hregion : RegionCtx a vm s.proc.mm.mem) :
+    (hcan : Addr.canonical prof.feat.la57 retIp = true) :
     ExecReach prof s (fun s' => HostEnv prof a img s' ∧ s'.cpu.rip = retIp ∧
       s'.cpu.gpr.get rsp = a.stackBase.add (ro + 8) ∧
       (∀ r : X64Reg, r ≠ rax → r ≠ rcx → r ≠ rdx → r ≠ rsp →
         s'.cpu.gpr.get r = s.cpu.gpr.get r) ∧
-      Wrote (tblW a) s s' ∧ WinTables a ver cfg vm s'.proc.mm.mem ∧
+      Wrote (tblW a) s s' ∧ WinTables a ver cfg s'.proc.mm.mem ∧
       s'.cpu.rflags.df = s.cpu.rflags.df) := by
   refine (refreshHelper_words prof a img (fun k => load64 s.proc.mm.mem (a.ctx.add (8 * k))) b ver
     cfg off ro hwf.refresh hem retIp s hrip henv (fun _ _ => rfl) hctxReg hframeReg (by omega) hsp0
@@ -1208,14 +1244,13 @@ theorem refreshHelper_call (prof : Profile) (a : X64Abi) (img : ByteArray) (vm :
   refine ⟨t9.env hwf.refresh hX, t9.is.rip, by rw [eg]; exact hsp9, fun r h1 h2 h3 h4 => ?_, t9.wrote,
     ?_, t9.is.df⟩
   · rw [eg]; exact k9 r (by simp [h1, h2, h3, h4])
-  · rw [em]
-    rw [tblWords_congr hregion.word] at hT
-    exact winTables_of_tbl hwf hT
+  · refine .of_tbl hwf t9.wrote ?_
+    rw [em]; exact hT
 
 /-- **The production window-table helper.** Wherever `emitRet (emitX64InitRegionTables ...)`
     sits in a loaded image, calling it with `rdi = ctx` and `rsi = frameBase` returns to the
     caller having changed only `rax`, `rcx`, `rdx`, `rsp` and the 160 table bytes, and leaves
-    the two tables holding the region metadata of `vm`: for every placement, guest state,
+    the two tables of the context: for every placement, guest state,
     version and configuration. -/
 theorem refreshHelper_run (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
     (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (off : Nat) (hwf : AbiWf a)
@@ -1224,10 +1259,10 @@ theorem refreshHelper_run (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : 
     (retIp : Addr) (s : State) (hrip : s.cpu.rip = a.codeBase.add off)
     (hpre : RefreshPre prof a img vm retIp s) :
     ExecReach prof s (fun s' => RefreshPost prof a img retIp s s' ∧ Wrote (tblW a) s s' ∧
-      WinTables a ver cfg vm s'.proc.mm.mem ∧ s'.cpu.rflags.df = s.cpu.rflags.df) := by
+      WinTables a ver cfg s'.proc.mm.mem ∧ s'.cpu.rflags.df = s.cpu.rflags.df) := by
   have hD := hwf.stackRoom
-  refine (refreshHelper_words prof a img (ctxWord a vm) b ver cfg off (a.stackDepth - 272)
-    hwf.refresh hem retIp s hrip hpre.env hpre.ctx.words hpre.ctxReg hpre.frameReg (by omega)
+  refine (refreshHelper_words prof a img (fun k => load64 s.proc.mm.mem (a.ctx.add (8 * k))) b ver cfg off (a.stackDepth - 272)
+    hwf.refresh hem retIp s hrip hpre.env (fun _ _ => rfl) hpre.ctxReg hpre.frameReg (by omega)
     hpre.sp hpre.ret hpre.retCanon).mono ?_
   rintro s9 ⟨g9, m9, cf9, zf9, t9, k9, hsp9, hT⟩
   have hX : ActIn prof a img ⟨s, tblW a, a.stackSpan⟩ := ⟨hpre.env, tblW_inStack hwf.refresh⟩
@@ -1243,8 +1278,8 @@ theorem refreshHelper_run (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : 
   · intro x hx
     rw [em]
     exact t9.frame.read x hx
-  · rw [em]
-    exact winTables_of_tbl hwf hT
+  · refine .of_tbl hwf t9.wrote ?_
+    rw [em]; exact hT
 
 /-- `RefreshSpec` holds of the production helper. -/
 theorem refreshHelper_spec (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
@@ -1315,11 +1350,6 @@ end KX
 #trjitt_verify_axioms KX.jmp8
 #trjitt_verify_axioms KX.lea64Sib
 
-/-- The 272 host stack bytes below the return address: saved registers, entry frame and one
-    helper return address. -/
-def stkW (a : X64Abi) : Addr → Prop := fun x =>
-  a.stackBase.toNat + (a.stackDepth - 272) ≤ x.toNat ∧ x.toNat < a.stackBase.toNat + a.stackDepth
-
 /-- The frame word caching guest `r10` (`[frameBase + 32]`). -/
 def r10W (a : X64Abi) : Addr → Prop := fun x =>
   a.stackBase.toNat + (a.stackDepth - 232) ≤ x.toNat ∧
@@ -1328,12 +1358,6 @@ def r10W (a : X64Abi) : Addr → Prop := fun x =>
 theorem stkW_inStack {a : X64Abi} (x : Addr) (hx : stkW a x) :
     a.stackBase.toNat ≤ x.toNat ∧ x.toNat < a.stackBase.toNat + (a.stackDepth + 8) := by
   unfold stkW at hx; omega
-
-theorem tblW_stkW {a : X64Abi} (hwf : AbiWf a) (x : Addr) (hx : tblW a x) : stkW a x := by
-  have hD := hwf.stackRoom
-  unfold tblW at hx
-  rw [X64Abi.frameBase_toNat hwf] at hx
-  unfold stkW; omega
 
 theorem r10W_stkW {a : X64Abi} (hwf : AbiWf a) (x : Addr) (hx : r10W a x) : stkW a x := by
   have hD := hwf.stackRoom
@@ -1379,21 +1403,12 @@ theorem Slots.wr {a : X64Abi} {vm : VmState} {m : ZellicX86.Memory} {S : List Na
 
 theorem EntryCtx.of_wrote {a : X64Abi} {vm : VmState} {W : Addr → Prop} {s s' : State}
     (hwf : AbiWf a) (h : EntryCtx a vm s.proc.mm.mem) (hw : Wrote W s s')
-    (hW : ∀ x, W x → stkW a x) : EntryCtx a vm s'.proc.mm.mem := by
-  have hb := hwf.ctx_lt
-  have hs := hwf.stack_lt
-  have hd := hwf.ctx_stack_nat
-  refine ⟨fun k hk => ?_⟩
-  rw [hw.load64 (fun i hi hx => ?_)]
-  · exact h.word k hk
-  · have hst := hW _ hx
-    unfold stkW at hst
-    rw [addr_add_add, addr_add_toNat _ _ (by omega)] at hst
-    omega
+    (hW : ∀ x, W x → stkW a x) : EntryCtx a vm s'.proc.mm.mem :=
+  ⟨fun k hk => (ctx_of_stkW hwf hw hW hk).trans (h.word k hk)⟩
 
-theorem WinTables.of_wrote {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
-    {s s' : State} (hwf : AbiWf a) (h : WinTables a ver cfg vm s.proc.mm.mem)
-    (hw : Wrote (r10W a) s s') : WinTables a ver cfg vm s'.proc.mm.mem := by
+theorem WinTables.of_wrote {a : X64Abi} {ver : Version} {cfg : AgaveConfig}
+    {s s' : State} (hwf : AbiWf a) (h : WinTables a ver cfg s.proc.mm.mem)
+    (hw : Wrote (r10W a) s s') : WinTables a ver cfg s'.proc.mm.mem := by
   have hD := hwf.stackRoom
   have hb := hwf.stack_lt
   have hF := X64Abi.frameBase_toNat hwf
@@ -1404,11 +1419,7 @@ theorem WinTables.of_wrote {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm 
     unfold r10W at hx
     rw [addr_add_add, addr_add_toNat _ _ (by omega), hF] at hx
     omega
-  refine ⟨fun tag ht => ?_, fun tag ht => ?_⟩
-  · rw [key _ (by omega) (by omega), key _ (by omega) (by omega)]
-    exact h.ro tag ht
-  · rw [key _ (by omega) (by omega), key _ (by omega) (by omega)]
-    exact h.wr tag ht
+  exact h.congr key fun k hk => ctx_of_stkW hwf hw (r10W_stkW hwf) (by unfold RegionWord at hk; omega)
 
 section Pro
 
@@ -1559,7 +1570,7 @@ theorem prologue_ready (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef :
     (hpre : AbiEntryPre prof a img off vm s) :
     ExecReach prof s (fun s' =>
       FrameReady prof a img vm bias (off + 46 + (prologueTailInsns bias).flatten.length) s' ∧
-      Wrote (stkW a) s s' ∧ WinTables a ver cfg vm s'.proc.mm.mem ∧
+      Wrote (stkW a) s s' ∧ WinTables a ver cfg s'.proc.mm.mem ∧
       s'.cpu.rflags.df = s.cpu.rflags.df) := by
   have hslH := slicesAt_of_flatten img prologueHeadInsns off
     (hemHead.to_sliceAt (prologueHead_bytes b)).1
@@ -1978,9 +1989,8 @@ theorem entry_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
        hready.ctx.word 15 (by decide), hready.ctx.word 16 (by decide),
        hready.ctx.word 17 (by decide), hready.ctx.word 18 (by decide),
        hready.ctx.word 19 (by decide), hready.ctx.word 20 (by decide),
-       hready.ctx.word 25 (by decide), hready.ctx.word 26 (by decide),
-       hready.ctx.word 27 (by decide), hready.ctx.word 28 (by decide),
-       hready.ctx.word 29 (by decide), hready.ctx.word 30 (by decide)⟩,
+       hready.ctx.word 25 (by decide), hready.ctx.word 27 (by decide),
+       hready.ctx.word 29 (by decide)⟩,
       ⟨fun rid => hw.perm (hreg.regionR rid), fun rid h => hw.perm (hreg.regionW rid h),
        hready.env.stackR, hready.env.stackW, hready.env.ctxR, hready.env.ctxW⟩,
       ⟨hready.env.ac, hready.env.shstk, hready.env.noAlias⟩⟩
@@ -2029,7 +2039,7 @@ theorem prologue_enters (prof : Profile) (a : X64Abi) (img : ByteArray) (b bRef 
       X64Rel.X64Rel prof.feat (a.site vm bias ret thunk) s' { vm := vm } 0 ∧
       X64Rel.X64ProcInv s' ∧
       (s'.cpu.rip = a.codeBase.add entry ∧ CodeBuf.LoadedX64 prof.feat s' a.codeBase img) ∧
-      FrameReady prof a img vm bias entry s' ∧ WinTables a ver cfg vm s'.proc.mm.mem ∧
+      FrameReady prof a img vm bias entry s' ∧ WinTables a ver cfg s'.proc.mm.mem ∧
       Wrote (stkW a) s s' ∧ s'.cpu.rflags.df = s.cpu.rflags.df) := by
   refine ExecReach.trans (prologue_ready prof a img b bRef ver cfg refreshTgt bias off refreshOff
     rel vm s hwf hbias hemHead hcall hemTail hrel hroff hemRef hpre) ?_
@@ -2110,8 +2120,8 @@ theorem tbl_addr (a : X64Abi) (m : GuestMem) (o : Nat) :
   (addr_add_add a.stackBase (a.stackDepth - 264) o).symm
 
 /-- The read table the helper leaves is the one the window guards are proved against. -/
-theorem WinTables.indexedRo {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
-    {m : ZellicX86.Memory} (h : WinTables a ver cfg vm m) (hc : CanonRegions ver cfg vm.mem) :
+theorem TableRows.indexedRo {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
+    {m : ZellicX86.Memory} (h : TableRows a ver cfg vm m) (hc : CanonRegions ver cfg vm.mem) :
     X64IndexedTableLoaded ver cfg (a.arena vm.mem) vm.mem false (a.stackDepth - 264) 56 m := by
   intro tag ht
   show load64 m (Addr.add (a.arena vm.mem).hostSpSpan.base (a.stackDepth - 264 + 56 + tag * 16)) =
@@ -2141,10 +2151,10 @@ theorem WinTables.indexedRo {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm
       hiv, hrS, hhS, hiS, hsv, hss, effLenWord_ofNat, regionId_bne, u64_ofNat_toBitVec]
 
 /-- The write table the helper leaves is the one the window guards are proved against, when
-    the stack, heap and input regions are writable. -/
-theorem WinTables.indexedWr {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
-    {m : ZellicX86.Memory} (h : WinTables a ver cfg vm m) (hc : CanonRegions ver cfg vm.mem)
-    (hw : WritableRegions cfg vm.mem) :
+    the stack, heap and input regions are writable and open. -/
+theorem TableRows.indexedWr {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
+    {m : ZellicX86.Memory} (h : TableRows a ver cfg vm m) (hc : CanonRegions ver cfg vm.mem)
+    (hw : WritableRegions cfg vm.mem) (ho : ∀ rid, 2 ^ 32 ≤ a.opened rid) :
     X64IndexedTableLoaded ver cfg (a.arena vm.mem) vm.mem true (a.stackDepth - 264) 136 m := by
   intro tag ht
   show load64 m (Addr.add (a.arena vm.mem).hostSpSpan.base (a.stackDepth - 264 + 136 + tag * 16)) =
@@ -2165,10 +2175,13 @@ theorem WinTables.indexedWr {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm
   have hsw := hw.stack
   have hhw := hw.heap
   have hiw := hw.input
+  have os : cfg.enableStackFrameGaps = false → openLen vm.mem.stack (a.opened .stack) = if vm.mem.stack.writable then vm.mem.stack.data.size else 0 := fun hg => openLen_all (Nat.le_trans (hc.stackS hg) (ho .stack))
+  have oh : openLen vm.mem.heap (a.opened .heap) = if vm.mem.heap.writable then vm.mem.heap.data.size else 0 := openLen_all (Nat.le_trans hc.heapS (ho .heap))
+  have oi : openLen vm.mem.input (a.opened .input) = if vm.mem.input.writable then vm.mem.input.data.size else 0 := openLen_all (Nat.le_trans hc.inputS (ho .input))
   have hcases : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
     rcases hcases with rfl | rfl | rfl | rfl | rfl <;>
-    simp [wrEntry, mkRegionTableEntry, tagToRegion?, hl, hg, getRegion,
+    simp [wrEntry, mkRegionTableEntry, tagToRegion?, hl, hg, getRegion, os, oh, oi,
       NativeArena.regionPtr, X64Abi.arena, slotAdj_eq, hhs, his, hhv,
       hiv, hhS, hiS, hsv, hss, hsw, hhw, hiw, effLenWord_ofNat, regionId_bne, u64_ofNat_toBitVec]
 
@@ -2179,11 +2192,11 @@ theorem wrEntry_heap_readonly (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (
     wrEntry a cfg vm 3 = (a.heapPtr - (canonicalTagVaddr 3).toBitVec, 0) ∧
     mkRegionTableEntry ver cfg (a.arena vm.mem) vm.mem true 3 = ⟨0, 0⟩ := by
   constructor
-  · simp [wrEntry, h, slotAdj_eq, effLenWord]
+  · simp [wrEntry, openLen, h, slotAdj_eq, effLenWord]
   · simp [mkRegionTableEntry, tagToRegion?, getRegion, h, regionId_bne]
 
-#trjitt_verify_axioms WinTables.indexedRo
-#trjitt_verify_axioms WinTables.indexedWr
+#trjitt_verify_axioms TableRows.indexedRo
+#trjitt_verify_axioms TableRows.indexedWr
 #trjitt_verify_axioms wrEntry_heap_readonly
 
 /-- The empty guest memory of `abi_entry_nonvacuous` has canonical, writable regions. -/

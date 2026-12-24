@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64StoreCallback
 import Trjitt.Backend.X64SyscallFar
 
 /-!
@@ -44,7 +45,7 @@ theorem syscallResult_common {HL : HostLayout} {vm : VmState} {hash : UInt32} {s
           (HL.Servable arch.profile.feat (oracleEnv a) vm.mem s →
             HL'.Servable arch.profile.feat (oracleEnv a) vm'.mem t) ∧ HL'.flatPtr .stack = HL.flatPtr .stack ∧
           ((oracleEnv a).faultKind t.proc.mm.mem = 0x80000000 →
-            HL'.flatPtr = HL.flatPtr ∧
+            HL'.flatPtr = HL.flatPtr ∧ HL'.opened = HL.opened ∧
             ∀ rid, (getRegion vm'.mem rid).data.size = (getRegion vm.mem rid).data.size ∧
               (getRegion vm'.mem rid).writable = (getRegion vm.mem rid).writable)
       | .halt ec vm' => vm' = vmN ∧ (oracleEnv a).exitCode t.proc.mm.mem ≠ 0 ∧
@@ -190,7 +191,7 @@ theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     (ver := ver) (cfg := cfg) (kR := kR)
     (v := fun i => (vmN.getReg i.toUInt8).toBitVec) (pcv := pc32.toBitVec.setWidth 64)
     (r10v := (st.vm.getReg 10).toBitVec) (cu := vmN.cu.toBitVec) (spv := HL'.flatPtr .stack)
-    (ec := (oracleEnv a).exitCode t.proc.mm.mem) (fk := (oracleEnv a).faultKind t.proc.mm.mem) hwf' he2' hp1 hrip2 hrsp2 (held_moved hF2) (regionCtx_of_mapped hgmN) htramp hrf
+    (ec := (oracleEnv a).exitCode t.proc.mm.mem) (fk := (oracleEnv a).faultKind t.proc.mm.mem) hwf' he2' hp1 hrip2 hrsp2 (held_moved hF2) htramp hrf
     hemR)) _) ?_
   rintro s3 _ ⟨⟨e3, r3, i3, p3, F3, w3, d3, t3, n3⟩, rfl⟩
   have z3 : RunIn arch.profile (movedAbi a HL') img (q + 24) s3 :=
@@ -253,64 +254,22 @@ theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
       exact resumeGprs_regs (v := fun i => (vm'.getReg i.toUInt8).toBitVec) (fun _ _ => rfl) i
     · -- the window tables: refilled, or the old ones when the host promised nothing moved
       have hz34 : Wrote (Zone (movedAbi a HL') q (q + 24) true) s3 s4 := h4.wrote
-      have tz : ∀ {u u' : State}, Wrote (Zone a q (q + 24) true) u u' → ∀ o, 56 ≤ o → o + 8 ≤ 216 →
-          load64 u'.proc.mm.mem (a.frameBase.add o) = load64 u.proc.mm.mem (a.frameBase.add o) := by
-        intro u u' hw o h5 h6
-        have e : a.frameBase.add o = a.stackBase.add (a.stackDepth - 264 + o) := addr_add_add _ _ _
-        rw [e]
-        exact zone_stack hwf hw (by omega) (by omega)
-      have move : ∀ {b : X64Abi} {vmX : VmState} {m m' : ZellicX86.Memory},
-          b.frameBase = a.frameBase →
-          (∀ o, 56 ≤ o → o + 8 ≤ 216 → load64 m' (a.frameBase.add o) = load64 m (a.frameBase.add o)) →
-          WinTables b ver cfg vmX m → WinTables b ver cfg vmX m' := by
-        intro b vmX m m' hb hx ht
-        refine ⟨fun tag hlt => ?_, fun tag hlt => ?_⟩
-        · rw [hb, hx _ (by omega) (by omega), hx _ (by omega) (by omega), ← hb]; exact ht.ro tag hlt
-        · rw [hb, hx _ (by omega) (by omega), hx _ (by omega) (by omega), ← hb]; exact ht.wr tag hlt
       by_cases hk : (oracleEnv a).faultKind t.proc.mm.mem = 0x80000000#32
-      · obtain ⟨hflat, hsz⟩ := hhint hk
-        have h02 : ∀ o, 56 ≤ o → o + 8 ≤ 216 → load64 t.proc.mm.mem (a.frameBase.add o) =
-            load64 s0.proc.mm.mem (a.frameBase.add o) := by
-          intro o h5 h6
-          have e : a.frameBase.add o = a.stackBase.add (a.stackDepth - 264 + o) := addr_add_add _ _ _
-          rw [e]
-          refine Eq.trans ?_ (w1.load64 fun i hi' hx => ?_ : load64 s1.proc.mm.mem (a.stackBase.add (a.stackDepth - 264 + o)) = _)
-          rotate_left
-          · have h8 := hwf.ctx_stack_nat
-            have h9 := hwf.ctx_lt
-            unfold SysW Zone at hx
-            rw [addr_add_add, addr_add_toNat _ _ (by omega)] at hx
-            omega
-          exact word2 _ _ (by omega) (by omega) rfl
-        have h04 := move (b := a) rfl (fun o h5 h6 =>
-          (tz hz34 o h5 h6).trans ((tz (n3 hk) o h5 h6).trans (h02 o h5 h6))) h.tables
-        obtain ⟨g1, -, -, g4, g5, -, g7, g8, -, g10, g11, -⟩ := hi.gmem
-        refine winTables_congr h04 ⟨rfl, rfl⟩ ?_ (fun rid => ?_) (Or.inr (k5.trans h.rodata))
-        · exact ⟨(congrFun hflat .rodata).trans hHL.1, (congrFun hflat .stack).trans hHL.2.1,
-            (congrFun hflat .heap).trans hHL.2.2.1, (congrFun hflat .input).trans hHL.2.2.2⟩
-        · obtain ⟨y1, y2⟩ := hsz rid
-          refine ⟨y1.trans ?_, fun hr => y2.trans ?_⟩
-          · cases rid
-            · exact g4
-            · exact g10
-            · exact g7
-            · exact g1
-          · cases rid
-            · exact g5
-            · exact g11
-            · exact g8
-            · exact absurd rfl hr
-      · have ht3 := move (b := movedAbi a HL') rfl (tz hz34) (t3 hk hec)
-        refine winTables_congr ht3 ⟨rfl, rfl⟩ ⟨rfl, rfl, rfl, rfl⟩
-          (fun rid => ⟨by cases rid <;> rfl, fun _ => by cases rid <;> rfl⟩) ?_
-        have hrv := hgmN.rodata_vaddr
-        by_cases hl : ver.lowerRodataVaddr = true
-        · exact Or.inl hl
-        · right
-          rw [ite_eq_right hl] at hrv
-          show vm'.mem.rodata.vaddr = UInt64.ofBitVec (load64 t.proc.mm.mem (a.ctx.add (8 * 21)))
-          have hrv' : load64 t.proc.mm.mem (a.ctx.add (8 * 21)) = vm'.mem.rodata.vaddr.toBitVec := hrv
-          rw [hrv']
+      · obtain ⟨hflat, hopen, hsz⟩ := hhint hk
+        have ht : WinTables a ver cfg t.proc.mm.mem := fun j hj => by
+          have h02 : load64 t.proc.mm.mem (tblWord a j) = load64 s0.proc.mm.mem (tblWord a j) := by
+            unfold tblWord
+            refine Eq.trans ?_ (w1.load64 fun i hi' hx => ?_ : load64 s1.proc.mm.mem (a.stackBase.add (a.stackDepth - 264 + (56 + 8 * j))) = _)
+            rotate_left
+            · have h8 := hwf.ctx_stack_nat
+              have h9 := hwf.ctx_lt
+              unfold SysW Zone at hx
+              rw [addr_add_add, addr_add_toNat _ _ (by omega)] at hx
+              omega
+            exact word2 _ _ (by omega) (by omega) rfl
+          exact h02.trans ((h.tables j hj).trans (congrFun (X64StoreFault.tblWords_mapped hgm hgmN hflat hopen (fun rid => (hsz rid).1) k5) j).symm)
+        exact winTables_of_zone (a := a) hwf (by omega) hz34 (winTables_of_zone hwf (by omega) (n3 hk) ht)
+      · exact winTables_of_zone (a := a) hwf (by omega) hz34 (t3 hk hec)
   | halt ec vm' =>
     rw [hs] at hcase
     obtain ⟨rfl, hec, hcode⟩ := hcase

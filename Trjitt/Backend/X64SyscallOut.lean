@@ -213,11 +213,10 @@ def OutZone (a : X64Abi) (q : Nat) : Addr → Prop := fun x => Zone a q (q + 24)
 
 /-- The refill: `rsi := frameBase`, the window-table helper, and back to the resume block. -/
 theorem sysRefill_run {q K bias kR : Nat} {s0 s5 : State} {refresh epi : UInt32}
-    {v : Nat → BitVec 64} {pcv r10v cu spv : BitVec 64} {ec : BitVec 32} {vm : VmState}
+    {v : Nat → BitVec 64} {pcv r10v cu spv : BitVec 64} {ec : BitVec 32}
     {ver : Version} {cfg : AgaveConfig} {bR : CodeBuf} {g : Gprs} {F : List Fact} (hwf : AbiWf a)
     (z : RunIn prof a img (q + 24) s0) (hP : q + 24 + 264 ≤ a.stackDepth)
     (h5 : CS a q (q + 24) true s0 (oRefill K bias) g F s5)
-    (hreg : RegionCtx a vm s0.proc.mm.mem)
     (htr : TrampAt img off K bias refresh epi) (hrf : off refresh < img.size)
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi
       frameOffRoWinTbl frameOffWrWinTbl rsi)) img (off refresh))
@@ -228,7 +227,7 @@ theorem sysRefill_run {q K bias kR : Nat} {s0 s5 : State} {refresh epi : UInt32}
       s.cpu.gpr.get rdi = a.ctx ∧ s.cpu.gpr.get rsp = a.stackBase.add (q + 8) ∧
       Held a s.proc.mm.mem (resumeFacts a q kR v pcv r10v cu spv ec) ∧
       Wrote (OutZone a q) s0 s ∧ s.cpu.rflags.df = s0.cpu.rflags.df ∧
-      WinTables a ver cfg vm s.proc.mm.mem) := by
+      WinTables a ver cfg s.proc.mm.mem) := by
   have hbnd := htr.bound
   have or : oResume K < img.size := Nat.lt_of_le_of_lt (by
     unfold oAbort oNull jBack oRefill jFailed oRefresh oReturn jAbort; omega) hbnd
@@ -243,21 +242,10 @@ theorem sysRefill_run {q K bias kR : Nat} {s0 s5 : State} {refresh epi : UInt32}
   have hw7 := h7.wrote
   have ojb : jBack K bias refresh < img.size := Nat.lt_of_le_of_lt (by
     unfold oAbort oNull; omega) hbnd
-  have hreg7 : RegionCtx a vm s7.proc.mm.mem := by
-    refine ⟨fun k hk => ?_⟩
-    have hk' := hk
-    have hc := hwf.ctx_lt
-    have hs := hwf.stack_lt
-    have hd := hwf.ctx_stack_nat
-    unfold RegionWord at hk'
-    refine (hw7.load64 fun i hi hx => ?_).trans (hreg.word k hk)
-    unfold Zone at hx
-    rw [addr_add_add, addr_add_toNat _ _ (by omega)] at hx
-    omega
   have hret7 := (h7.held (.w64 (.stk q) _) (by kmem)).2
-  refine ExecReach.trans (refreshHelper_call prof a img vm bR ver cfg (off refresh) q hwf hemR
+  refine ExecReach.trans (refreshHelper_call prof a img bR ver cfg (off refresh) q hwf hemR
     _ s7 h7.rip (h7.env z) (by rw [h7.gpr]; exact hrdi) (by rw [h7.gpr]; rfl) (by rw [h7.gpr]; rfl)
-    (by omega) hret7 (by rw [kb]; exact code_canon z ojb) hreg7) ?_
+    (by omega) hret7 (by rw [kb]; exact code_canon z ojb)) ?_
   rintro s8 ⟨e8, r8', p8, k8, w8, t8, d8⟩
   have hF8 : Held a s8.proc.mm.mem (resumeFacts a q kR v pcv r10v cu spv ec) := by
     exact held_of_tables hwf w8 (h7.held.sub fun f hf => List.mem_cons_of_mem _ (hsub f hf))
@@ -266,39 +254,23 @@ theorem sysRefill_run {q K bias kR : Nat} {s0 s5 : State} {refresh epi : UInt32}
   have h80 := CS.start (lo := q) (c := true) z8 (r8'.trans (by rw [kb])) hF8
   refine ExecReach.step (h80.jmp z8 (oResume K) or htr.back) fun s9 h9 => ExecReach.refl ?_
   have w9 : Wrote (Zone a q (q + 24) true) s8 s9 := h9.wrote
-  have m9 : s9.proc.mm.mem = s8.proc.mm.mem → WinTables a ver cfg vm s9.proc.mm.mem :=
-    fun e => by rw [e]; exact t8
   refine ⟨h9.env z8, h9.rip, ?_, ?_, h9.held, ?_, h9.df.trans (d8.trans h7.df), ?_⟩
   · rw [h9.gpr, k8 rdi (by decide) (by decide) (by decide) (by decide), h7.gpr]; exact hrdi
   · rw [h9.gpr]; exact p8
   · exact ((hw7.mono fun _ => Or.inl).trans (w8.mono fun _ => Or.inr)).trans
       (w9.mono fun _ => Or.inl)
-  · have hs := hwf.stack_lt
-    have hc := hwf.ctx_lt
-    have hd := hwf.ctx_stack_nat
-    have hfb := X64Abi.frameBase_toNat hwf
-    have t : ∀ o, 56 ≤ o → o + 8 ≤ 216 → load64 s9.proc.mm.mem (a.frameBase.add o) =
-        load64 s8.proc.mm.mem (a.frameBase.add o) := by
-      intro o h3' h4'
-      refine w9.load64 fun i hi hx => ?_
-      unfold Zone at hx
-      rw [addr_add_add, addr_add_toNat _ _ (by omega), hfb] at hx
-      omega
-    refine ⟨fun tag ht => ?_, fun tag ht => ?_⟩
-    · rw [t _ (by omega) (by omega), t _ (by omega) (by omega)]; exact t8.ro tag ht
-    · rw [t _ (by omega) (by omega), t _ (by omega) (by omega)]; exact t8.wr tag ht
+  · exact winTables_of_zone hwf (by omega) w9 t8
 
 /-- **After the callback**: consume the host's hint, or refill the window tables from the
     context unless the call failed, and reach the resume block. -/
 theorem sysBack_run {q K bias kR : Nat} {s0 : State} {refresh epi : UInt32} {v : Nat → BitVec 64}
-    {pcv r10v cu spv : BitVec 64} {ec fk : BitVec 32} {vm : VmState} {ver : Version}
+    {pcv r10v cu spv : BitVec 64} {ec fk : BitVec 32} {ver : Version}
     {cfg : AgaveConfig} {bR : CodeBuf} (hwf : AbiWf a)
     (henv : HostEnv prof a img s0) (hP : q + 24 + 264 ≤ a.stackDepth)
     (hrip : s0.cpu.rip = a.codeBase.add (oHint K))
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 8))
     (hF : Held a s0.proc.mm.mem (.w32 (.ctx 0x104) fk :: .w64 (.stk (q + 32)) a.ctx ::
       .w64 (.stk (q + 72)) a.frameBase :: resumeFacts a q kR v pcv r10v cu spv ec))
-    (hreg : RegionCtx a vm s0.proc.mm.mem)
     (htr : TrampAt img off K bias refresh epi) (hrf : off refresh < img.size)
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi
       frameOffRoWinTbl frameOffWrWinTbl rsi)) img (off refresh)) :
@@ -306,7 +278,7 @@ theorem sysBack_run {q K bias kR : Nat} {s0 : State} {refresh epi : UInt32} {v :
       s.cpu.gpr.get rdi = a.ctx ∧ s.cpu.gpr.get rsp = a.stackBase.add (q + 8) ∧
       Held a s.proc.mm.mem (resumeFacts a q kR v pcv r10v cu spv ec) ∧
       Wrote (OutZone a q) s0 s ∧ s.cpu.rflags.df = s0.cpu.rflags.df ∧
-      (fk ≠ 0x80000000#32 → ec = 0#32 → WinTables a ver cfg vm s.proc.mm.mem) ∧
+      (fk ≠ 0x80000000#32 → ec = 0#32 → WinTables a ver cfg s.proc.mm.mem) ∧
       (fk = 0x80000000#32 → Wrote (Zone a q (q + 24) true) s0 s)) := by
   have hbnd := htr.bound
   have z : RunIn prof a img (q + 24) s0 := ⟨hwf, henv, by omega⟩
@@ -385,7 +357,7 @@ theorem sysBack_run {q K bias kR : Nat} {s0 : State} {refresh epi : UInt32} {v :
     · replace h5 := h5.cast (k' := oRefill K bias) (Eq.trans (ite_eq_left (show
         (ec.setWidth 64).setWidth 32 = 0#32 by rw [hec]; exact h00)) (by rw [ef]; rfl)) rfl
         (fun _ hf => hf)
-      exact (sysRefill_run hwf z hP h5 hreg htr hrf hemR rfl rfl (by kmem) (by kclear) sub3).mono
+      exact (sysRefill_run hwf z hP h5 htr hrf hemR rfl rfl (by kmem) (by kclear) sub3).mono
         fun s ⟨x1, x2, x3, x4, x5, x6, x7, x8⟩ => ⟨x1, x2, x3, x4, x5, x6, x7, fun _ _ => x8,
           fun hx => absurd hx hh⟩
     · replace h5 := h5.cast (ite_eq_right (show ¬ (ec.setWidth 64).setWidth 32 = 0#32 by

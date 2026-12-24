@@ -905,15 +905,14 @@ theorem sliceGuard_indexed (zones : ZoneMap) (env : EmitEnv) (useIdx : env.useIn
       (env.coldDeoptOf g.coldDeoptSliceId) true)
     (hl : AtWord base code i s) :
     let start := vm.getReg g.baseReg + sext32To64 g.minOff
-    let hit := indexedWinHits env.ver env.cfg a vm.mem g start
     ∃ k t, StepN arm64HostMachine k s t ∧ Arm64RegRel vm t ∧ GuestMemMapped a vm.mem t ∧
       CodeBuf.LoadedArm64 t base code ∧
-      (hit → r .PC t = wordAddr base (i + ((emitSliceGuardToBuf b env (.guarded1 g)).bytes.size -
-        b.bytes.size) / 4) ∧ CheckedWinPtrValid a vm g (r (.GPR (winRegOf g.winSlot)) t)) ∧
-      (¬hit → r .PC t = wordAddr base miss ∧ r (.GPR (winRegOf g.winSlot)) t = start.toBitVec) := by
-  obtain ⟨k,_,hl',hv',hm',_,_,_,_,hh,hmiss⟩ := emitArm64IndexedWinGuard_spec zones env.ver env.cfg
+      ((r .PC t = wordAddr base (i + ((emitSliceGuardToBuf b env (.guarded1 g)).bytes.size -
+        b.bytes.size) / 4) ∧ CheckedWinPtrValid a vm g (r (.GPR (winRegOf g.winSlot)) t)) ∨
+       (r .PC t = wordAddr base miss ∧ r (.GPR (winRegOf g.winSlot)) t = start.toBitVec)) := by
+  obtain ⟨k,_,hl',hv',hm',_,_,_,_,hends⟩ := emitArm64IndexedWinGuard_spec zones env.ver env.cfg
     a vm base code b i miss g _ _ true s hr hs (by split <;> decide) hb hv hm ht hc hl.1 hl.2
-  refine ⟨k,_,stepN_arm64HostMachine_of_runSteps k s,hv',hm',hl',?_,hmiss⟩
+  refine ⟨k,_,stepN_arm64HostMachine_of_runSteps k s,hv',hm',hl',hends.imp_left fun hh => ?_⟩
   simpa [emitSliceGuardToBuf_size, measureSliceGuardWords, useIdx] using hh
 
 /-! ## Calls and EXIT dispatch -/

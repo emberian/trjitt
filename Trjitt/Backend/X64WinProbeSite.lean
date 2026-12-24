@@ -61,7 +61,7 @@ theorem tables_of_fastFrame {m : GuestMem} (henv : EnvOk feat env s) (hle : hi �
   unfold HostSpan.disjoint HostEnv.ctxSpan at hdis
   dsimp only at hdis
   refine TablesHold.of_bytes henv htop hm
-    (mapped_of_frame hm henv (show hi ≤ env.stack.len by omega) hpk hf) rfl (fun a ha => ?_) h
+    (mapped_of_frame hm henv (show hi ≤ env.stack.len by omega) hpk hf) rfl rfl (fun a ha => ?_) h
   unfold X64StoreFault.TableBytes at ha
   refine hf.read a ?_
   unfold FastW StackBelow

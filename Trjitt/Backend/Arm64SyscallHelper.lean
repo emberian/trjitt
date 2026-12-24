@@ -617,8 +617,8 @@ theorem trampolineHelper (H : HostCallContract ver env sys) (base : BitVec 64) (
       | cont vm' =>
         rw [hs] at hres
         obtain ⟨-, -, L', hmap, -, hh⟩ := hres
-        obtain ⟨h1, h2⟩ := hh ek
-        exact ⟨L', vm'.mem, hmap.frame (fun _ _ a _ _ => congrFun m9 a) (fun _ _ => congrFun m9 _), (htab.congr at9).relayout h1 h2⟩)
+        obtain ⟨h1, h1', h2⟩ := hh ek
+        exact ⟨L', vm'.mem, hmap.frame (fun _ _ a _ _ => congrFun m9 a) (fun _ _ => congrFun m9 _), (htab.congr at9).relayout h1 h1' h2⟩)
   have out10 : ∀ x : BitVec 64, x.toNat < env.stack.base.toNat ∨ env.stack.base.toNat + env.stack.len ≤ x.toNat →
       x.toNat < env.ctx.toNat + 0x104 ∨ env.ctx.toNat + 0x108 ≤ x.toNat → t10.mem x = t8.mem x := fun x hx hk => (h10.mem x (by omega) hk).trans (congrFun m9 x)
   have p10 : t10.program = s.program := h10.prog.trans p9
@@ -763,7 +763,7 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img
     rw [← hF, BitVec.ofNat_toNat, BitVec.setWidth_eq], al, show env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧ _ from ⟨by omega, hSF, hhi⟩⟩
   -- the handler the routine is measured by
   obtain ⟨c, hg, hc⟩ : ∃ c : SvmSyscalls.SyscallCfg, c.vm.enableStackFrameGaps = false ∧
-      (env.answers = true → ∀ hash ∈ MemSyscalls.memHashes, ∀ vm, sys hash vm = SvmSyscalls.solanaBuiltinSyscallHandler c hash vm) := by
+      (env.answers = true → ∀ hash ∈ MemSyscalls.memHashes, ∀ vm vm', SvmSyscalls.solanaBuiltinSyscallHandler c hash vm = .cont vm' → sys hash vm = .cont vm') := by
     by_cases ha : env.answers = true
     · obtain ⟨cfg, hg, c, rfl, h⟩ := H.mem ha
       exact ⟨c, hg, fun _ => h⟩
@@ -802,7 +802,7 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img
     rintro (rfl | rfl | rfl | rfl) <;> decide
   · -- answered
     have ans : env.answers = true := hm.leave ((Arm64Walk.read_state _ _ _).trans leave)
-    have hsys := (hc ans hash hmem vm).trans hh
+    have hsys := hc ans hash hmem vm _ hh
     have off : ∀ {x : BitVec 64}, ReadyByte env x → u.mem x = s.mem x := fun {x} hx => by
       have h1 := hwf.ready_apart hx
       have h2 := hwf.ctx_code
@@ -820,7 +820,7 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img
     · unfold SysEnd
       rw [hsys]
       have hz : 11 ≤ vm.regs.size := hrw
-      refine ⟨A.code, ⟨fun k => ?_, A.cu.trans ?_⟩, rfl, L, A.mapped, rfl, (htab.congr (fun x h1 h2 => stk x (by omega) (by omega))).relayout rfl A.layout, ?_⟩
+      refine ⟨A.code, ⟨fun k => ?_, A.cu.trans ?_⟩, rfl, L, A.mapped, rfl, (htab.congr (fun x h1 h2 => stk x (by omega) (by omega))).relayout rfl rfl A.layout, ?_⟩
       · by_cases e : k = 0
         · subst e
           refine A.r0.trans ?_

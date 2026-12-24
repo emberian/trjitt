@@ -174,10 +174,10 @@ theorem check_run (X : Setting ir plan H base fb) (L : Live ir plan env base sp 
   have T := tables_loaded (cfg := ir.cfg) hM.mapped (by rw [hfp]; exact hM.tables) hp hg g.writable
   have hrel : Arm64IsaLemmas.Arm64RegRel st.vm s := ⟨L.rel.1, L.size, fun i => (L.rel.2.2 i).trans (by
     apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat]; exact (Nat.mod_eq_of_lt (UInt64.toNat_lt _)).symm)⟩
-  obtain ⟨k, hf, hl, -, -, -, -, -, -, hh, hm⟩ := emitArm64IndexedWinGuard_spec defaultZoneMap ir.version ir.cfg a st.vm base (image ir plan) b q (wordOf (fin ir plan).2 miss) g
+  obtain ⟨k, hf, hl, -, -, -, -, -, -, ends⟩ := emitArm64IndexedWinGuard_spec defaultZoneMap ir.version ir.cfg a st.vm base (image ir plan) b q (wordOf (fin ir plan).2 miss) g
     (if g.writable then 80 else 0) miss true s W.base W.span (by split <;> decide) (bands_of_mapped hM.mapped) hrel I.inv.gmem T (check_placed X.cov.reloc hw hz g _ miss ext) L.at'.1 L.at'.2
   have run := stepN_arm64HostMachine_of_runSteps k s
-  generalize runSteps stepi_arm64_ext k s = t at hf hl hh hm run
+  generalize runSteps stepi_arm64_ext k s = t at hf hl ends run
   have hme : t.mem = s.mem := hf.mem_eq_of_pure
   have key : ∀ f : Fin 32, BitVec.ofFin f ∉ ([xTmp1, xTmp2, xTmp3, xWin0, xWin1, 31#5] : List (BitVec 5)) → ((arm64IndexedWinGuardMask g.winSlot &&& regBit f.val) == 0) = true := by
     unfold arm64IndexedWinGuardMask
@@ -196,14 +196,12 @@ theorem check_run (X : Setting ir plan H base fb) (L : Live ir plan env base sp 
     unfold arm64IndexedWinGuardMask
     rcases winRegOf_cases g.winSlot with e | e <;> rcases winRegOf_cases ws with e' | e' <;> rw [e, e'] at hne ⊢ <;> first | exact absurd rfl hne | decide
   refine ⟨k, t, run, Held.low hgs hd (fun g' hg' => hf.gpr _ (hmask _ (hd g' hg'))) map, ?_⟩
-  by_cases hit : indexedWinHits ir.version ir.cfg a st.vm.mem g (st.vm.getReg g.baseReg + sext32To64 g.minOff)
-  · obtain ⟨p, v⟩ := hh hit
-    obtain ⟨w1, w2⟩ := winPtr_checked hp v
+  rcases ends with ⟨p, v⟩ | ⟨p, v⟩
+  · obtain ⟨w1, w2⟩ := winPtr_checked hp v
     refine .inl ⟨live p, fun g' hg' => ?_⟩
     obtain rfl := List.mem_singleton.mp hg'
     exact ⟨HL, map _ hM.mapped, w1, w2⟩
-  · obtain ⟨p, v⟩ := hm hit
-    exact .inr ⟨live p, by rw [v, sext32To64_eq_sextInt64]⟩
+  · exact .inr ⟨live p, by rw [v, sext32To64_eq_sextInt64]⟩
 
 /-! ## The miss stub -/
 

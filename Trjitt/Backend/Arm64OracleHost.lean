@@ -17,7 +17,7 @@ open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.LnsymSim
 open Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64Adequacy (writeWords writeWords_program r_writeWords read_writeWords contextWord)
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout HostSide SideResult GuestExtStoreOk)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide SideResult GuestStoreOk)
 
 variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : HostLayout} {m : GuestMem} {s : ArmState}
 
@@ -125,14 +125,12 @@ theorem registerCall_returns (hw : EnvWf env) (hsys : RegisterSyscalls sys) : �
   have split : ∀ {L m v width cu L' vm hash} {P : Prop}, FaultEntry ver env L m v width cu s →
       SyscallEntry ver env L' vm hash s → P := fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
   by_cases hc : CanTake ver env s
-  · obtain ⟨L, m, v, width, cu, c, he, ht⟩ := id hc
-    refine ⟨_, g, served_aapcs hw he ht, fun L' m' v' width' cu' he' => ?_, fun _ _ _ he' _ => split he he', fun _ => (served_result hw he ht).2⟩
-    obtain ⟨ht', e1, e2⟩ := takes_transfer he ht he'
-    rw [← e1, ← e2]
-    exact ⟨(served_result hw he' ht').1, rfl⟩
+  · obtain ⟨t, ht⟩ := id hc
+    obtain ⟨_, _, _, _, _, he⟩ := ht.fault
+    exact ⟨t, g, ht.aapcs hw, fun _ _ _ _ _ he' => ⟨(ht.result hw he').1, rfl⟩, fun _ _ _ he' _ => split he he', fun _ => (ht.result hw he).2⟩
   rcases h with ⟨L0, m0, v0, w0, cu0, he0⟩ | ⟨L0, vm0, hash0, he0, hg⟩
   · refine ⟨refuseState env s, g, refuse_aapcs hw he0.abi, fun L m v width cu he => ?_, fun _ _ _ he' _ => split he0 he', fun h => absurd h hc⟩
-    refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw s (.inl (by omega)), L, rfl, refuse_mapped hw he.mapped, fun h0 => ?_⟩, rfl⟩
+    refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw s (.inl (by omega)), L, rfl, refuse_mapped hw he.mapped, fun h0 => ?_, fun _ => rfl⟩, rfl⟩
     rw [refuse_exit hw] at h0
     exact absurd h0 (by decide)
   · -- every guest this entry state may stand for gets the same answer
@@ -154,7 +152,7 @@ theorem registerCall_returns (hw : EnvWf env) (hsys : RegisterSyscalls sys) : �
         refine ⟨?_, fun vm3 h3 => ?_⟩
         · unfold SyscallResult
           rw [hv]
-          refine ⟨answer_exit hw, holds_of_agree (answer_holds hw) hs.1 hs.2, L, ?_, rfl, fun _ => ⟨rfl, fun _ => ?_⟩⟩
+          refine ⟨answer_exit hw, holds_of_agree (answer_holds hw) hs.1 hs.2, L, ?_, rfl, fun _ => ⟨rfl, rfl, fun _ => ?_⟩⟩
           · rw [hq.1]; exact answer_mapped hw he.mapped
           · rw [hq.1]; exact ⟨rfl, rfl, rfl⟩
         · rw [hv] at h3
@@ -184,17 +182,15 @@ theorem registerCall_returns (hw : EnvWf env) (hsys : RegisterSyscalls sys) : �
 
 /-- A store the guest accepts can be served. -/
 theorem takes_served : ∀ (L : HostLayout) (m : GuestMem) (v : UInt64) (width : Nat) (cu : BitVec 64) (u : ArmState), FaultEntry ver env L m v width cu u →
-    ∀ L m v width cu, FaultEntry ver env L m v width cu u → GuestExtStoreOk m v width → CanTake ver env u := by
-  intro L m v width cu u _ L' m' v' width' cu' he' hok
-  obtain ⟨c, hc⟩ := takes_of_ok he'.mapped he'.width_pos he'.width_le hok
-  exact ⟨L', m', v', width', cu', c, he', hc⟩
+    ∀ L m v width cu, FaultEntry ver env L m v width cu u → GuestStoreOk m v width → CanTake ver env u :=
+  fun _ _ _ _ _ _ _ _ _ _ _ _ he hok => canTake_of_ok he hok
 
 /-- **A host for every register-only handler.** -/
 def registerHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : RegisterSyscalls sys)
     (hmem : env.answers = true → MemSyscalls.BuiltinMem sys := by exact fun h => (Bool.false_ne_true h).elim) : HostCallContract ver env sys where
   call := RegisterCall ver env sys
   mem := hmem
-  canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestExtStoreOk m v width → CanTake ver env s
+  canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestStoreOk m v width → CanTake ver env s
   aapcs h := h.1
   fault_sound h he := h.2.1 _ _ _ _ _ he
   fault_live h he hok hs := h.2.2.2 (hs _ _ _ _ _ he hok)

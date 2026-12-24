@@ -264,7 +264,7 @@ theorem StepN.mono {M M' : HostMachine HostedState} (h : ∀ s t, M.step s t →
 theorem answers_mem {d : Nat} {c : γ} {cfg : AgaveConfig} (h : ∀ hash ∈ X64MemRoutine.memHashes, K.calls hash = false) (own : X64OpSimCall.AnswersMem (K.base d c) cfg) :
     X64OpSimCall.AnswersMem (cpi (progs X) K d c) cfg := by
   obtain ⟨sc, h1, h2⟩ := own
-  exact ⟨sc, h1, fun hash hm vm => (cpi_base (h hash hm)).trans (h2 hash hm vm)⟩
+  exact ⟨sc, h1, fun hash hm vm vm' e => (cpi_base (h hash hm)).trans (h2 hash hm vm vm' e)⟩
 
 /-- What the images and the runtime have to be. -/
 structure Setting (arch : X64Arch) (X : γ → Program) (K : Runtime γ) (R : Hosts arch X K) : Prop where
@@ -544,7 +544,7 @@ theorem StepN.mono {M M' : HostMachine ArmHostedState} (h : ∀ s t, M.step s t 
 theorem builtin_mem {d : Nat} {c : γ} (h : ∀ hash ∈ MemSyscalls.memHashes, K.calls hash = false) (own : MemSyscalls.BuiltinMem (K.base d c)) :
     MemSyscalls.BuiltinMem (cpi (progs X) K d c) := by
   obtain ⟨cfg, h0, sc, h1, h2⟩ := own
-  exact ⟨cfg, h0, sc, h1, fun hash hm vm => (cpi_base (h hash hm)).trans (h2 hash hm vm)⟩
+  exact ⟨cfg, h0, sc, h1, fun hash hm vm vm' e => (cpi_base (h hash hm)).trans (h2 hash hm vm vm' e)⟩
 
 /-- What the images and the runtime have to be. -/
 structure Setting (X : γ → Program) (K : Runtime γ) (R : Hosts X K) : Prop where

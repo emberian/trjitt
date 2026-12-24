@@ -78,6 +78,6 @@ structure StoreTranslated (ver : Version) (feat : Features) (cfg : AgaveConfig) 
 def ServesFaults {ver : Version} {prof : Profile} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver prof env sys) : Prop :=
   ∀ {s L m vaddr width cu}, FaultEntry ver prof.feat env L m vaddr width cu s →
-    L.Servable prof.feat env m s → GuestExtStoreOk m vaddr width → H.canServe s
+    L.Servable prof.feat env m s → GuestStoreOk m vaddr width → H.canServe s
 
 end Trjitt.Backend.X64StoreFault

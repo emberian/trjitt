@@ -17,6 +17,7 @@ open Trjitt.Emit.Arm64BranchFrames Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64MemCallProofs Trjitt.Backend.Arm64SlowMem Trjitt.Backend.Arm64HostOracle
 open Trjitt.Backend.Arm64Call Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Adequacy
 open Trjitt.Backend.X64HostOracle (HostLayout HostSide)
+open Trjitt.Backend.X64Adequacy (openLen openLen_all)
 open Trjitt.Backend.Arm64IsaLemmas (xCtx)
 
 /-- Where the call puts the image, the context, the native stack and the guest stack. -/
@@ -52,11 +53,11 @@ def callWord (vm : VmState) (k : Nat) : BitVec 64 :=
   else if k = 21 then vm.mem.rodata.vaddr.toBitVec
   else if k = 22 then 0x500000#64
   else if k = 25 then guestAt
-  else if k = 26 then BitVec.ofNat 64 (if vm.mem.stack.writable then vm.mem.stack.data.size else 0)
+  else if k = 26 then BitVec.ofNat 64 (openLen vm.mem.stack (2 ^ 32))
   else if k = 27 then 0x100000000000#64
-  else if k = 28 then BitVec.ofNat 64 (if vm.mem.heap.writable then vm.mem.heap.data.size else 0)
+  else if k = 28 then BitVec.ofNat 64 (openLen vm.mem.heap (2 ^ 32))
   else if k = 29 then 0x200000000000#64
-  else if k = 30 then BitVec.ofNat 64 (if vm.mem.input.writable then vm.mem.input.data.size else 0)
+  else if k = 30 then BitVec.ofNat 64 (openLen vm.mem.input (2 ^ 32))
   else 0#64
 
 /-- **The state in which the C caller enters the image.** -/
@@ -66,9 +67,10 @@ def callState (D : Nat) (img : ByteArray) (ra : BitVec 64) (vm : VmState) : ArmS
     (w .PC codeAt (w (.GPR 31#5) (frameBase D + 192#64) (w (.GPR 30#5) ra (w (.GPR xCtx) ctxAt s))))
 
 /-- The layout of guest memory in this call. -/
-def callLayout : HostLayout where
+def callLayout (m : GuestMem) : HostLayout where
   flatPtr := fun rid => match rid with
     | .rodata => 0x80000000000#64 | .stack => guestAt | .heap => 0x100000000000#64 | .input => 0x200000000000#64
+  opened := fun rid => openLen (getRegion m rid) (2 ^ 32)
   acct := fun _ => 0
   extPtr := 0
   count := 0
@@ -130,7 +132,7 @@ theorem canonicalStackGuestMem_stack_data (ver : Version) (S : Nat) :
   simp [canonicalStackGuestMem]
 
 theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size < 2 ^ 31) (hS : S ≤ 2 ^ 32) (hm : vm.mem = canonicalStackGuestMem ver S) :
-    GuestMapped ver (callEnv D img) callLayout vm.mem (callState D img ra vm) := by
+    GuestMapped ver (callEnv D img) (callLayout vm.mem) vm.mem (callState D img ra vm) := by
   have e1 : ctxAt.toNat = 0x200000000 := rfl
   have e2 : codeAt.toNat = 0x100000000 := rfl
   have e3 : nativeAt.toNat = 0x10000000000 := rfl
@@ -139,15 +141,21 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
   have hext : vm.mem.extRegions.size = 0 := by rw [hm]; rfl
   have w := fun {k : Nat} (hk : k < 35) => call_field (D := D) (img := img) (ra := ra) (vm := vm) hk
   have hn : ∀ i, ¬ i < vm.mem.extRegions.size := by rw [hext]; exact fun i => Nat.not_lt_zero i
+  have lens : ∀ rid, (getRegion vm.mem rid).data.size ≤ 2 ^ 32 := fun rid => by
+    cases rid with
+    | stack => show vm.mem.stack.data.size ≤ _; omega
+    | rodata => rw [hm]; exact Nat.zero_le _
+    | heap => rw [hm]; exact Nat.zero_le _
+    | input => rw [hm]; exact Nat.zero_le _
   -- the four flat regions: pointer and length
-  have flat : ∀ rid, 0x40000000000 ≤ (callLayout.flatPtr rid).toNat ∧ (callLayout.flatPtr rid).toNat + (getRegion vm.mem rid).data.size ≤ 0x200000000001 := by
+  have flat : ∀ rid, 0x40000000000 ≤ ((callLayout vm.mem).flatPtr rid).toNat ∧ ((callLayout vm.mem).flatPtr rid).toNat + (getRegion vm.mem rid).data.size ≤ 0x200000000001 := by
     intro rid
     cases rid with
     | stack => exact ⟨Nat.le_refl _, by show guestAt.toNat + vm.mem.stack.data.size ≤ _; omega⟩
-    | rodata => rw [hm]; exact ⟨by decide, show (0x80000000000#64 : BitVec 64).toNat + 0 ≤ _ by decide⟩
-    | heap => rw [hm]; exact ⟨by decide, show (0x100000000000#64 : BitVec 64).toNat + 0 ≤ _ by decide⟩
-    | input => rw [hm]; exact ⟨by decide, show (0x200000000000#64 : BitVec 64).toNat + 0 ≤ _ by decide⟩
-  have own : ∀ sp, callLayout.Owns vm.mem sp → (sp = ⟨0, 0⟩ ∨ ∃ rid, sp = ⟨callLayout.flatPtr rid, (getRegion vm.mem rid).data.size⟩) := by
+    | rodata => rw [hm]; exact ⟨show 0x40000000000 ≤ (0x80000000000#64 : BitVec 64).toNat by decide, show (0x80000000000#64 : BitVec 64).toNat + 0 ≤ _ by decide⟩
+    | heap => rw [hm]; exact ⟨show 0x40000000000 ≤ (0x100000000000#64 : BitVec 64).toNat by decide, show (0x100000000000#64 : BitVec 64).toNat + 0 ≤ _ by decide⟩
+    | input => rw [hm]; exact ⟨show 0x40000000000 ≤ (0x200000000000#64 : BitVec 64).toNat by decide, show (0x200000000000#64 : BitVec 64).toNat + 0 ≤ _ by decide⟩
+  have own : ∀ sp, (callLayout vm.mem).Owns vm.mem sp → (sp = ⟨0, 0⟩ ∨ ∃ rid, sp = ⟨(callLayout vm.mem).flatPtr rid, (getRegion vm.mem rid).data.size⟩) := by
     intro sp h
     cases h with
     | flat rid => exact .inr ⟨rid, rfl⟩
@@ -159,7 +167,7 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
       leave := fun h => absurd (Eq.trans (show (0#64 : BitVec 64) = _ from rfl) ((w (k := 24) (by decide)).symm.trans h)) (show ¬ (0#64 = memLeaveWord) by decide)
       flat_ptr := fun rid => ?_, flat_len := fun rid => ?_, flat_wptr := fun rid hr => ?_, flat_wlen := fun rid hr => ?_
       flat_sync := fun rid i hi => ?_, ext_count := ?_, ext_ptr := w (k := 33) (by decide), ext_ptr_ne := fun h => absurd rfl h
-      ext_at := fun i hi => absurd hi (Nat.not_lt_zero i), ext_ok := .empty rfl hext, ext_sync := fun i _ hi => absurd hi (hn i), ext_sorted := fun _ j _ hj => absurd hj (hn j)
+      ext_at := fun i hi => absurd hi (Nat.not_lt_zero i), ext_ok := .empty rfl hext fun rid => openLen_all (lens rid), ext_sync := fun i _ hi => absurd hi (hn i), ext_sorted := fun _ j _ hj => absurd hj (hn j)
       ext_nowrap := fun i hi => absurd hi (hn i), ext_flat_disj := fun i hi => absurd hi (hn i)
       owned_canon := fun sp h => ?_, owned_sep := fun sp h => ?_, owned_code := fun sp h => ?_, owned_nonnull := fun sp h => ?_, apart := ?_ }
   · cases rid with
@@ -199,7 +207,7 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
     | heap => exact w (k := 28) (by decide)
     | input => exact w (k := 30) (by decide)
   · have hf := flat rid
-    have ea : (callLayout.flatPtr rid + BitVec.ofNat 64 i).toNat = (callLayout.flatPtr rid).toNat + i := add_toNat (by omega)
+    have ea : ((callLayout vm.mem).flatPtr rid + BitVec.ofNat 64 i).toNat = ((callLayout vm.mem).flatPtr rid).toNat + i := add_toNat (by omega)
     rw [call_mem (.inr (by omega))]
     unfold imageMem
     rw [ite_eq_right (by omega)]
@@ -220,22 +228,22 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
     · exact ⟨.inl (Nat.zero_le _), .inl (Nat.zero_le _)⟩
     · have := flat rid
       refine ⟨.inr ?_, .inr ?_⟩
-      · show ctxAt.toNat + 0x918 ≤ (callLayout.flatPtr rid).toNat; omega
-      · show nativeAt.toNat + (80 * D + 4096) ≤ (callLayout.flatPtr rid).toNat; omega
+      · show ctxAt.toNat + 0x918 ≤ ((callLayout vm.mem).flatPtr rid).toNat; omega
+      · show nativeAt.toNat + (80 * D + 4096) ≤ ((callLayout vm.mem).flatPtr rid).toNat; omega
   · rcases own sp h with rfl | ⟨rid, rfl⟩
     · exact .inl (Nat.zero_le _)
     · have := flat rid
       refine .inr ?_
-      show codeAt.toNat + img.size ≤ (callLayout.flatPtr rid).toNat; omega
+      show codeAt.toNat + img.size ≤ ((callLayout vm.mem).flatPtr rid).toNat; omega
   · rcases own sp h with rfl | ⟨rid, rfl⟩
     · exact fun h => absurd rfl h
     · intro _ e
       have := (flat rid).1
-      have e : callLayout.flatPtr rid = 0 := e
+      have e : (callLayout vm.mem).flatPtr rid = 0 := e
       rw [e] at this
       exact absurd this (by decide)
   · intro o o' h h' hne
-    have ht : X64HostOracle.span callLayout vm.mem .table = ⟨0, 0⟩ := rfl
+    have ht : X64HostOracle.span (callLayout vm.mem) vm.mem .table = ⟨0, 0⟩ := rfl
     cases o with
     | ext i => exact absurd h (hn i)
     | table => rw [ht]; exact .inl (Nat.zero_le _)
@@ -244,7 +252,7 @@ theorem call_mapped {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.size <
       | ext i => exact absurd h' (hn i)
       | table => rw [ht]; exact .inr (Nat.zero_le _)
       | flat r' =>
-        show HostSpan.disjoint ⟨callLayout.flatPtr r, _⟩ ⟨callLayout.flatPtr r', _⟩
+        show HostSpan.disjoint ⟨(callLayout vm.mem).flatPtr r, _⟩ ⟨(callLayout vm.mem).flatPtr r', _⟩
         have z : ∀ r, r ≠ .stack → (getRegion vm.mem r).data.size = 0 := fun r hr => by cases r <;> first | exact absurd rfl hr | (rw [hm]; rfl)
         have hstk : (getRegion vm.mem .stack).data.size = S := hz
         unfold HostSpan.disjoint
@@ -264,7 +272,7 @@ theorem callState_call {ver : Version} {S : Nat} (hD : D < 2 ^ 31) (hs : img.siz
   have hw := call_wf hD hs
   have reg : ∀ f, r f (callState D img ra vm) = r f (w .PC codeAt (w (.GPR 31#5) (frameBase D + 192#64) (w (.GPR 30#5) ra (w (.GPR xCtx) ctxAt
       (set_program { ArmState.default with mem := imageMem img } (wordsToProgram codeAt (imageWords img))))))) := fun f => by unfold callState; exact r_writeWords _ _ _ _ _
-  refine { err := ?_, ctx := ?_, link := ?_, sp := ?_, align := ?_, wf := hw, room := ?_, regs := ⟨fun i => ?_, ?_⟩, memory := ⟨callLayout, call_mapped hD hs hS hm⟩, ready := ⟨?_, ?_, ?_⟩ }
+  refine { err := ?_, ctx := ?_, link := ?_, sp := ?_, align := ?_, wf := hw, room := ?_, regs := ⟨fun i => ?_, ?_⟩, memory := ⟨callLayout vm.mem, call_mapped hD hs hS hm⟩, ready := ⟨?_, ?_, ?_⟩ }
   · rw [reg, r_of_w_different (by decide), r_of_w_different (by decide), r_of_w_different (by decide), r_of_w_different (by decide)]
     with_unfolding_all rfl
   · rw [reg, r_of_w_different (by decide), r_of_w_different (by decide), r_of_w_different (by decide), r_of_w_same]; rfl

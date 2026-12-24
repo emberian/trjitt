@@ -36,6 +36,7 @@ structure TxPlacement extends X64Abi where
 def TxPlacement.places (P : TxPlacement) : TxPlaces where
   flat := fun rid => match rid with
     | .rodata => P.rodataPtr | .stack => P.stackPtr | .heap => P.heapPtr | .input => P.inputPtr
+  opened := P.opened
   table := P.extPtr
   account := P.account
   count := P.extCount
@@ -54,8 +55,8 @@ def TxPlacement.own (P : TxPlacement) : List HostSpan := [P.codeSpan, P.ctxSpan,
 def TxPlacement.spans (P : TxPlacement) (m : GuestMem) : List HostSpan :=
   P.own ++ ((owners m).map (P.places.span m) ++ P.spares m)
 
-/-- **A placement a host may choose** for guest memory `m` under the configuration `cfg`. -/
-structure TxPlacement.Wf (P : TxPlacement) (cfg : AgaveConfig) (m : GuestMem) : Prop where
+/-- Where the memory of the call lies, whatever the region table shows. -/
+structure TxPlacement.Lies (P : TxPlacement) (cfg : AgaveConfig) (m : GuestMem) : Prop where
   /-- Everything is in user space, and nothing overlaps. -/
   canon        : ∀ sp ∈ P.spans m, sp.canonicalLa48
   apart        : (P.spans m).Pairwise HostSpan.disjoint
@@ -73,7 +74,10 @@ structure TxPlacement.Wf (P : TxPlacement) (cfg : AgaveConfig) (m : GuestMem) : 
   /-- What is not empty is not at address 0. -/
   nonnull      : ∀ o ∈ owners m, (P.places.span m o).len ≠ 0 → (P.places.span m o).base ≠ 0
   spareNe      : ∀ i, i < m.extRegions.size → P.places.pendingB i = true → P.spare i ≠ 0
-  /-- The region table shows the accounts, whole or in pieces. -/
+
+/-- **A placement a host may choose** for guest memory `m` under the configuration `cfg`. -/
+structure TxPlacement.Wf (P : TxPlacement) (cfg : AgaveConfig) (m : GuestMem) : Prop extends P.Lies cfg m where
+  /-- The region table shows the accounts, whole or in pieces, and what is not open of the flat regions. -/
   table        : TableOk (P.places.layout m) m
 
 section
@@ -495,7 +499,7 @@ theorem txPlacement_wf {cfg : AgaveConfig} {ver : Version} {m : GuestMem} (hD : 
       codeReach := show 2 ^ 31 - 4096 < 2 ^ 31 by omega, stackAligned := show (2 ^ 34 + (112 * cfg.maxCallDepth + 4088)) % 16 = 8 by omega
       room := show 264 + 112 * cfg.maxCallDepth + 304 ≤ 112 * cfg.maxCallDepth + 4088 by omega, retCanon := show 0x500000 < 2 ^ 47 by omega
       tramp := ⟨show (0x500000#64 : BitVec 64) ≠ 0 by decide, show 0x500000 + 1 < 2 ^ 47 by omega, show ¬ (2 ^ 32 ≤ 0x500000 ∧ _) by omega⟩
-      nonnull := ?_, spareNe := ?_, table := whole_table hm cow rfl fun _ _ => rfl }
+      nonnull := ?_, spareNe := ?_, table := whole_table hm cow (fun _ => Nat.le_refl _) rfl fun _ _ => rfl }
   · intro sp h
     rw [eqs] at h
     unfold HostSpan.canonicalLa48 la48UserLimit
@@ -560,7 +564,7 @@ theorem txPlacement_wf {cfg : AgaveConfig} {ver : Version} {m : GuestMem} (hD : 
 /-- Whether the image may answer memory system calls itself changes nothing about a placement. -/
 theorem TxPlacement.Wf.answering {P : TxPlacement} {cfg : AgaveConfig} {m : GuestMem} (h : P.Wf cfg m) (b : Bool) :
     TxPlacement.Wf { P with answers := b } cfg m :=
-  ⟨h.canon, h.apart, h.codeAligned, h.codePages, h.codeReach, h.stackAligned, h.room, h.retCanon, h.tramp, h.nonnull, h.spareNe, h.table⟩
+  ⟨⟨h.canon, h.apart, h.codeAligned, h.codePages, h.codeReach, h.stackAligned, h.room, h.retCanon, h.tramp, h.nonnull, h.spareNe⟩, h.table⟩
 
 /-- In `txPlacement` the image asks the host for every system call. -/
 theorem txPlacement_asks {D : Nat} {m : GuestMem} {cow : Nat → Bool} {p : Prop} (h : (txPlacement D m cow).answers = true) : p := Bool.noConfusion (show false = true from h)

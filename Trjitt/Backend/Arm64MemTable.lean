@@ -59,15 +59,16 @@ theorem canon_nat {tag : Nat} (h : tag < 5) : (canonicalTagVaddr tag).toNat = ta
   have : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   rcases this with rfl | rfl | rfl | rfl | rfl <;> decide
 
-/-- **A slice inside a table entry is a slice of that region.** `adj` and `lim` are the entry of the band of `va`. -/
+/-- **A slice inside a table entry is a slice of that region.** `adj` and `lim` are the entry of the band of `va`, which may stop short of the
+    region. -/
 theorem entry_win {wr : Bool} {cfg : AgaveConfig} {a : NativeArena} (hp : ∀ rid, L.flatPtr rid = a.regionPtr rid) {va n : Nat} (hv : va < 2 ^ 64) (ht : va / 2 ^ 32 < 5) (hn : 0 < n)
     {adj lim : BitVec 64} (h1 : (mkRegionTableEntry ver cfg a m wr (va / 2 ^ 32)).effLen ≠ 0 → adj = (mkRegionTableEntry ver cfg a m wr (va / 2 ^ 32)).adjBase)
-    (h2 : lim = (mkRegionTableEntry ver cfg a m wr (va / 2 ^ 32)).effLen.toBitVec) (hl : va % 2 ^ 32 + n ≤ lim.toNat) :
+    (h2 : lim.toNat ≤ (mkRegionTableEntry ver cfg a m wr (va / 2 ^ 32)).effLen.toBitVec.toNat) (hl : va % 2 ^ 32 + n ≤ lim.toNat) :
     WinPtr L m va n wr (adj + BitVec.ofNat 64 va) := by
   have hne : (mkRegionTableEntry ver cfg a m wr (va / 2 ^ 32)).effLen ≠ 0 := by
-    intro h; rw [h2, h] at hl; have : (0 : UInt64).toBitVec.toNat = 0 := rfl; omega
+    intro h; rw [h] at h2; have : (0 : UInt64).toBitVec.toNat = 0 := rfl; omega
   rw [h1 hne]
-  rw [h2] at hl
+  replace hl := Nat.le_trans hl h2
   clear h1 h2
   unfold mkRegionTableEntry at hl ⊢
   cases hr : tagToRegion? ver (va / 2 ^ 32) with

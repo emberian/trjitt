@@ -68,7 +68,7 @@ theorem between_of_entry {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : 
     (hfr : vm.frames = #[])
     (h : X64Rel.X64Rel prof.feat (a.site vm bias ret thunk) s { vm := vm } 0 ∧ X64ProcInv s ∧
       (s.cpu.rip = a.codeBase.add entry ∧ CodeBuf.LoadedX64 prof.feat s a.codeBase img) ∧
-      FrameReady prof a img vm bias entry s ∧ WinTables a ver cfg vm s.proc.mm.mem ∧
+      FrameReady prof a img vm bias entry s ∧ WinTables a ver cfg s.proc.mm.mem ∧
       Wrote (stkW a) s0 s ∧ s.cpu.rflags.df = s0.cpu.rflags.df)
     (hdf : s0.cpu.rflags.df = false) (hR : X86SpanPerm prof.feat s0 a.codeSpan .read) :
     Between prof a img ver cfg vm bias ret thunk entry { vm := vm } 0 s := by

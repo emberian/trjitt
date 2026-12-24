@@ -209,7 +209,7 @@ theorem between_of_farSide {q kS kR refund : Nat} {s0 t s : State} {HL' : HostLa
       HL'.flatPtr .stack - BitVec.ofNat 64 bias)
     (hrsp : s.cpu.gpr.get rsp = a.stackBase.add (q + 24))
     (hdf : t.cpu.rflags.df = false)
-    (htab : WinTables (movedAbi a HL') ver cfg vm' s.proc.mm.mem) :
+    (htab : WinTables a ver cfg s.proc.mm.mem) :
     Between arch.profile (movedAbi a HL') img ver cfg vm' bias ret thunk kR { vm := vm' } 0 s := by
   have hi : X64HostInv arch.profile.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
     (st.vm.getReg 10) s0 := h.rel.2

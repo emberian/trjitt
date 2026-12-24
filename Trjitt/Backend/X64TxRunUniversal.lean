@@ -65,7 +65,7 @@ theorem solana_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry 
   have e1 : (liftVerifiedProgramWithRaw prog text).version = ver := h1
   have e2 : (liftVerifiedProgramWithRaw prog text).cfg = cfg := h2
   have h := image_tx_run_mem_at (verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ verified hsz) order hcode arch (solanaBuiltin_memorySyscalls c) (solanaBuiltin_targetWf c) fuel
-    (P := P) (by rw [e2]; exact hP) (fun h => ⟨c, (hmem h).trans e2.symm, fun _ _ _ => rfl⟩) hsize S pos ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry cfg prog verified (by omega) _ fuel vm).trans hrun)
+    (P := P) (by rw [e2]; exact hP) (fun h => ⟨c, (hmem h).trans e2.symm, fun _ _ _ _ h => h⟩) hsize S pos ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry cfg prog verified (by omega) _ fuel vm).trans hrun)
   rw [e1] at h; exact h
 
 /-- **Every verified program through the Quick pipeline**, for any syscalls that write guest memory only. -/
@@ -103,7 +103,7 @@ theorem quick_solana_run_mem_at (verified : verifyProgramWithConfig ver text ent
     (hmem : P.answers = true → c.vm = cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen) (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
     TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code (solanaBuiltin_memorySyscalls c) vm code vmF pos :=
-  quick_tx_run_mem_at verified hcfg hsz hir order hcode arch _ (solanaBuiltin_targetWf c) fuel hP (fun h => ⟨c, hmem h, fun _ _ _ => rfl⟩) hsize S pos hrun
+  quick_tx_run_mem_at verified hcfg hsz hir order hcode arch _ (solanaBuiltin_targetWf c) fuel hP (fun h => ⟨c, hmem h, fun _ _ _ _ h => h⟩) hsize S pos hrun
 
 /-- **A Solana program through the full pipeline**, with the built-in syscalls. -/
 theorem full_solana_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
@@ -112,7 +112,7 @@ theorem full_solana_run_mem_at (verified : verifyProgramWithConfig ver text entr
     (hmem : P.answers = true → c.vm = cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen) (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
     TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code (solanaBuiltin_memorySyscalls c) vm code vmF pos :=
-  full_tx_run_mem_at verified hcfg hsz hir order hcode arch _ (solanaBuiltin_targetWf c) fuel hP (fun h => ⟨c, hmem h, fun _ _ _ => rfl⟩) hsize S pos hrun
+  full_tx_run_mem_at verified hcfg hsz hir order hcode arch _ (solanaBuiltin_targetWf c) fuel hP (fun h => ⟨c, hmem h, fun _ _ _ _ h => h⟩) hsize S pos hrun
 
 /-! ## In the placement that serves every transaction -/
 

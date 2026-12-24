@@ -39,6 +39,18 @@ theorem TableOk.same {L : HostLayout} {m n : GuestMem} (T : TableOk L m) (e : Sa
   seen := by rw [← e.ext]; exact T.seen
   order := by rw [← e.ext]; exact T.order
   full := by rw [← e.ext]; exact T.full
+  opened rid := by
+    have q := e.region rid
+    have h := T.opened rid
+    rw [← q.data]
+    by_cases hz : (getRegion m rid).data.size = 0
+    · rw [hz] at h ⊢; split at h <;> split <;> omega
+    · rw [← q.writable hz]; exact h
+  shut rid hr h1 h2 a n h3 h4 h5 h6 := by
+    have q := e.region rid
+    rw [← q.data] at h2 h6
+    rw [← q.vaddr] at h5 h6
+    exact T.shut rid hr ((q.writable (by omega)).trans h1) h2 a n h3 h4 h5 h6
 
 #trjitt_verify_axioms TableOk.same
 

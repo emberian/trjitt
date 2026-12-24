@@ -28,12 +28,13 @@ open Trjitt.Backend.X64CallKit
 open Trjitt.Backend.X64MemRoutine
 open Trjitt.SvmSyscalls (SyscallCfg solanaBuiltinSyscallHandler)
 
-/-- The handler answers the memory system calls as the built-in one does. -/
+/-- Where the built-in handler goes on after a memory system call, this one goes on in the same way. What it does where the built-in one
+    stops is its own affair: a host may make an account longer when a call writes past its end. -/
 def AnswersMem (sys : SyscallHandler) (cfg : AgaveConfig) : Prop :=
-  ∃ c : SyscallCfg, c.vm = cfg ∧ ∀ hash ∈ memHashes, ∀ vm, sys hash vm = solanaBuiltinSyscallHandler c hash vm
+  ∃ c : SyscallCfg, c.vm = cfg ∧ ∀ hash ∈ memHashes, ∀ vm vm', solanaBuiltinSyscallHandler c hash vm = .cont vm' → sys hash vm = .cont vm'
 
 /-- The built-in handler is one. -/
-theorem builtin_answers (c : SyscallCfg) : AnswersMem (solanaBuiltinSyscallHandler c) c.vm := ⟨c, rfl, fun _ _ _ => rfl⟩
+theorem builtin_answers (c : SyscallCfg) : AnswersMem (solanaBuiltinSyscallHandler c) c.vm := ⟨c, rfl, fun _ _ _ _ h => h⟩
 
 /-! ## The routine in the image -/
 

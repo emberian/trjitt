@@ -28,8 +28,8 @@ set_option autoImplicit false
 
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState} {arena : NativeArena} {cfg : AgaveConfig}
 
-/-- The table entry `tag` of the specification is the stored pair `(adj, eff)`. -/
-def SameEntry (e : RegionTableEntry) (adj eff : BitVec 64) : Prop := (e.effLen ≠ 0 → adj = e.adjBase) ∧ eff = e.effLen.toBitVec
+/-- The stored pair `(adj, eff)` is the table entry `tag` of the specification, or stops short of it. -/
+def SameEntry (e : RegionTableEntry) (adj eff : BitVec 64) : Prop := (e.effLen ≠ 0 → adj = e.adjBase) ∧ eff.toNat ≤ e.effLen.toNat
 
 theorem canon_ne (tag : Nat) (h : tag ≤ 4) (p : BitVec 64) : slotAdj tag p = p - (canonicalTagVaddr tag).toBitVec := by
   unfold slotAdj
@@ -37,14 +37,17 @@ theorem canon_ne (tag : Nat) (h : tag ≤ 4) (p : BitVec 64) : slotAdj tag p = p
   · next h => subst h; rw [show (canonicalTagVaddr 0).toBitVec = 0#64 by decide, BitVec.sub_zero]
   · rfl
 
-/-- A flat region at its band's start. -/
+/-- A flat region at its band's start; `o` bytes of it are open. -/
 theorem entry_flat {wr : Bool} {tag : Nat} {rid : MemRegionId} (ht : tag ≤ 4) (hr : tagToRegion? ver tag = some rid) (hg : cfg.enableStackFrameGaps = false)
-    (hv : (getRegion m rid).vaddr = canonicalTagVaddr tag) (hz : (getRegion m rid).data.size ≤ 2 ^ 32) (hw : wr = true → rid ≠ .rodata) :
+    (hv : (getRegion m rid).vaddr = canonicalTagVaddr tag) (hz : (getRegion m rid).data.size ≤ 2 ^ 32) (hw : wr = true → rid ≠ .rodata)
+    {o : Nat} (ho : wr = true → o ≤ if (getRegion m rid).writable = true then (getRegion m rid).data.size else 0) :
     SameEntry (mkRegionTableEntry ver cfg arena m wr tag) (slotAdj tag (arena.regionPtr rid))
-      (effLenWord (BitVec.ofNat 64 (if wr = true then (if (getRegion m rid).writable = true then (getRegion m rid).data.size else 0) else (getRegion m rid).data.size))) := by
+      (effLenWord (BitVec.ofNat 64 (if wr = true then o else (getRegion m rid).data.size))) := by
   have hz' : (getRegion m rid).data.size ≤ 0x100000000 := hz
-  have eff : ∀ n, n ≤ 2 ^ 32 → effLenWord (BitVec.ofNat 64 n) = BitVec.ofNat 64 n := fun n hn => by
-    unfold effLenWord; exact ite_eq_left (by rw [BitVec.toNat_ofNat]; omega)
+  have eff : ∀ n, n ≤ 2 ^ 32 → (effLenWord (BitVec.ofNat 64 n)).toNat = n := fun n hn => by
+    unfold effLenWord; rw [ite_eq_left (by rw [BitVec.toNat_ofNat]; omega), BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+  have size : (UInt64.ofNat (getRegion m rid).data.size).toNat = (getRegion m rid).data.size := by
+    rw [UInt64.toNat_ofNat']; exact Nat.mod_eq_of_lt (by omega)
   unfold SameEntry mkRegionTableEntry
   rw [hr]
   dsimp only
@@ -52,22 +55,23 @@ theorem entry_flat {wr : Bool} {tag : Nat} {rid : MemRegionId} (ht : tag ≤ 4) 
   | false =>
     rw [ite_eq_left (by simp [hg, hv, hz'])]
     simp only [Bool.false_eq_true, ↓reduceIte]
-    exact ⟨fun _ => canon_ne tag ht _, eff _ hz⟩
+    exact ⟨fun _ => canon_ne tag ht _, by rw [eff _ hz, size]; exact Nat.le_refl _⟩
   | true =>
     have hb : (rid != .rodata) = true := by
       have := hw rfl
       cases rid <;> first | rfl | exact absurd rfl this
+    have ho := ho rfl
     cases hwr : (getRegion m rid).writable with
     | true =>
       rw [ite_eq_left (by simp [hg, hv, hz', hb])]
-      simp only [↓reduceIte]
-      exact ⟨fun _ => canon_ne tag ht _, eff _ hz⟩
+      simp only [hwr, ↓reduceIte] at ho ⊢
+      exact ⟨fun _ => canon_ne tag ht _, by rw [eff _ (Nat.le_trans ho hz), size]; exact ho⟩
     | false =>
       rw [ite_eq_right (by simp)]
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      exact ⟨fun h => absurd rfl h, eff 0 (by decide)⟩
+      simp only [hwr, Bool.false_eq_true, ↓reduceIte] at ho ⊢
+      exact ⟨fun h => absurd rfl h, by rw [eff _ (by omega)]; exact ho⟩
 
-/-- **The stored tables are the specified ones.** -/
+/-- **The stored tables are the specified ones**, as far as the regions are open. -/
 theorem tables_loaded (hm : GuestMapped ver env L m s) (ht : RegionTables ver L m (r (.GPR 29#5) s).toNat s) (hp : ∀ rid, L.flatPtr rid = arena.regionPtr rid)
     (hg : cfg.enableStackFrameGaps = false) (wr : Bool) : Arm64IndexedTableLoaded ver cfg arena m wr (if wr then 80 else 0) s := by
   obtain ⟨W, hW, hc⟩ := ht
@@ -76,7 +80,7 @@ theorem tables_loaded (hm : GuestMapped ver env L m s) (ht : RegionTables ver L 
       SameEntry (mkRegionTableEntry ver cfg arena m wr tag) (BitVec.extractLsb' 0 64 (it.val W)) (BitVec.extractLsb' 64 64 (it.val W)) →
       let entry := mkRegionTableEntry ver cfg arena m wr tag
       let full := read_mem_bytes 16 (r (.GPR 29#5) s + BitVec.ofNat 64 ((if wr then 80 else 0) + tag * 16)) s
-      (entry.effLen ≠ 0 → BitVec.extractLsb' 0 64 full = entry.adjBase) ∧ BitVec.extractLsb' 64 64 full = entry.effLen.toBitVec := by
+      (entry.effLen ≠ 0 → BitVec.extractLsb' 0 64 full = entry.adjBase) ∧ (BitVec.extractLsb' 64 64 full).toNat ≤ entry.effLen.toNat := by
     intro tag it hi hd he
     obtain ⟨h1, h2, h3⟩ := hc (it.cell W (r (.GPR 29#5) s).toNat) (List.mem_reverse.mpr (List.mem_map_of_mem hi))
     have e : r (.GPR 29#5) s + BitVec.ofNat 64 ((if wr then 80 else 0) + tag * 16) = BitVec.ofNat 64 ((r (.GPR 29#5) s).toNat + it.d) := by
@@ -105,7 +109,7 @@ theorem tables_loaded (hm : GuestMapped ver env L m s) (ht : RegionTables ver L 
       SameEntry (mkRegionTableEntry ver cfg arena m wr tag) (slotAdj tag (W (if wr then flatWptrOff rid else flatPtrOff rid)))
         (slotEff tag false (W (if wr then flatWlenOff rid else flatLenOff rid)) (W 0xA8)) := by
     intro tag rid h1 h2 h3 h4
-    have h := entry_flat (arena := arena) (wr := wr) h1 h2 hg ((hm.flat_vaddr rid h3).trans h4.symm) (hm.flat_size rid h3) (fun _ => h3)
+    have h := entry_flat (arena := arena) (wr := wr) h1 h2 hg ((hm.flat_vaddr rid h3).trans h4.symm) (hm.flat_size rid h3) (fun _ => h3) (fun _ => hm.ext_ok.opened rid)
     rw [X64Adequacy.slotEff_false]
     cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
     · rw [hW.ptr, hW.len, hp]; exact h
@@ -125,7 +129,7 @@ theorem tables_loaded (hm : GuestMapped ver env L m s) (ht : RegionTables ver L 
         dsimp only
         have hr : tagToRegion? ver 1 = some .rodata := by simp [tagToRegion?, hl]
         by_cases hv : (getRegion m .rodata).vaddr = canonicalTagVaddr 1
-        · have h := entry_flat (arena := arena) (wr := false) (tag := 1) (by decide) hr hg hv hz (fun h => absurd h (by decide))
+        · have h := entry_flat (arena := arena) (wr := false) (tag := 1) (by decide) hr hg hv hz (fun h => absurd h (by decide)) (o := 0) (fun h => absurd h (by decide))
           have e : slotEff 1 true (W (0x68 + 8)) (W 0xA8) = effLenWord (W (0x68 + 8)) := by
             unfold slotEff
             refine ite_eq_right fun h => h.2 ?_
@@ -143,7 +147,7 @@ theorem tables_loaded (hm : GuestMapped ver env L m s) (ht : RegionTables ver L 
           dsimp only
           have hb : ((getRegion m .rodata).vaddr == canonicalTagVaddr 1) = false := beq_eq_false_iff_ne.mpr hv
           rw [ite_eq_right (by simp [hb])]
-          exact ⟨fun h => absurd rfl h, rfl⟩
+          exact ⟨fun h => absurd rfl h, Nat.le_refl _⟩
       · exact get 2 ⟨32, true, 2, 15#7, 0x78, false⟩ (by simp [tableItems]) rfl (used rfl (flat 2 .stack (by decide) rfl (by decide) (by decide)))
       · exact get 3 ⟨48, true, 3, 17#7, 0x88, false⟩ (by simp [tableItems]) rfl (used rfl (flat 3 .heap (by decide) rfl (by decide) (by decide)))
       · exact get 4 ⟨64, true, 4, 19#7, 0x98, false⟩ (by simp [tableItems]) rfl (used rfl (flat 4 .input (by decide) rfl (by decide) (by decide)))
@@ -158,7 +162,7 @@ theorem tables_loaded (hm : GuestMapped ver env L m s) (ht : RegionTables ver L 
     cases wr
     · rcases hcases with rfl | rfl | rfl | rfl | rfl
       · refine get 0 ⟨0, true, 0, 13#7, 0x68, false⟩ (by simp [tableItems, hl]) rfl (used rfl ?_)
-        have h := entry_flat (arena := arena) (wr := false) (tag := 0) (ver := ver) (by decide) (by simp [tagToRegion?, hl]) hg hv hz (fun h => absurd h (by decide))
+        have h := entry_flat (arena := arena) (wr := false) (tag := 0) (ver := ver) (by decide) (by simp [tagToRegion?, hl]) hg hv hz (fun h => absurd h (by decide)) (o := 0) (fun h => absurd h (by decide))
         dsimp only
         rw [X64Adequacy.slotEff_false, show W 0x68 = _ from hW.ptr .rodata, show W (0x68 + 8) = _ from hW.len .rodata, hp]
         exact h

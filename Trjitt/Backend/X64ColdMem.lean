@@ -263,7 +263,7 @@ theorem load_step (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts p
     have t1 : a.stackBase.toNat + (a.stackDepth + 8) + 56 ≤ x.toNat := ht.1
     omega
   have hm9 : ColdMem ver cfg prof a HL m s9 := ⟨LT.mapped, A.mem.serv.frame hr.pkru hchk (fun _ => rfl) rfl,
-    TablesHold.of_bytes A.entry.env A.ready.room A.mem.mapped LT.mapped rfl hbytes A.mem.tables, hr.tramp A.mem.tramp⟩
+    TablesHold.of_bytes A.entry.env A.ready.room A.mem.mapped LT.mapped rfl rfl hbytes A.mem.tables, hr.tramp A.mem.tramp⟩
   obtain ⟨h9, hrax, hk⟩ := h.back (HL' := HL) P hG h8 (fun f hf hx => List.mem_cons_of_mem _ hf)
     (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) (pc' := pc) (md' := md) (rf' := payRf md rf) (cu' := payCu md cu)
     (rd' := rd') ⟨L2.rbx, rfl, L2.rsi, L2.r8, L2.r9, L2.r15, L2.rdi⟩ A.retA hr rfl hm9

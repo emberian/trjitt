@@ -239,13 +239,8 @@ theorem ctxMeta_of_mapped {m : GuestMem} (hc : env.ctx = L.arena.ctxBase)
     rw [← hc, ← (hg.region_synced rid).1]; exact hm.flat_len rid
   have hwp : ∀ rid, rid ≠ .rodata → rd64 t.proc.mm.mem (L.arena.ctxBase.add (flatWptrOff rid)) =
       L.arena.regionPtr rid := fun rid hr => by rw [← hc, ← hf]; exact hm.flat_wptr rid hr
-  have hwl : ∀ rid, rid ≠ .rodata → rd64 t.proc.mm.mem (L.arena.ctxBase.add (flatWlenOff rid)) =
-      BitVec.ofNat 64 (L.arena.regionWriteLen rid) := fun rid hr => by
-    unfold NativeArena.regionWriteLen
-    rw [← hc, ← (hg.region_synced rid).1, ← gmem_writable hg rid]; exact hm.flat_wlen rid hr
   exact ⟨hp .rodata, hl .rodata, hp .stack, hl .stack, hp .heap, hl .heap, hp .input, hl .input,
-    hwp .stack (by decide), hwl .stack (by decide), hwp .heap (by decide), hwl .heap (by decide),
-    hwp .input (by decide), hwl .input (by decide)⟩
+    hwp .stack (by decide), hwp .heap (by decide), hwp .input (by decide)⟩
 
 theorem perms_of_mapped {m : GuestMem} (hctx : env.ctx = L.arena.ctxBase)
     (hst : env.stack = L.arena.hostSpSpan) (henv : EnvOk feat env t)

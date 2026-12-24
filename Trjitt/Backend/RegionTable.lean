@@ -73,6 +73,18 @@ theorem Regions.unique {m : GuestMem} (R : Regions m) {o o' : Owner} (h : Shown 
       · rfl
       · have := R.ext_sorted j i hgt h.1; omega
 
+theorem TableOk.opened_le {L : HostLayout} {m : GuestMem} (T : TableOk L m) (rid : MemRegionId) : L.opened rid ≤ (getRegion m rid).data.size := by
+  have := T.opened rid
+  split at this <;> omega
+
+/-- What is open may be written. -/
+theorem TableOk.opened_rw {L : HostLayout} {m : GuestMem} (T : TableOk L m) {rid : MemRegionId} (h : 0 < L.opened rid) :
+    (getRegion m rid).writable = true := by
+  have := T.opened rid
+  split at this
+  · assumption
+  · omega
+
 /-- An entry with bytes shows its first one. -/
 theorem TableOk.first {L : HostLayout} {m : GuestMem} (T : TableOk L m) {k : Nat} (hk : k < L.count) (h : 0 < (L.ext k).len.toNat) :
     Has (regionOf m (L.home k)) (L.ext k).vmAddr.toNat := by
@@ -245,6 +257,33 @@ theorem OneTable.home (h : OneTable L m L' m') : ∀ k, k < L.count → L'.home 
         rw [e', h.ext k hk] at f'
         exact h.R'.unique (o := .flat rid') (o' := .flat rid) ⟨trivial, by simp, by simpa using hr'⟩ ⟨trivial, by simp, by simpa using hr⟩ f' (h.flat_has hr f)
 
+theorem OneTable.flat_le (h : OneTable L m L' m') {rid : MemRegionId} (hr : rid ≠ .rodata) (ho : L'.opened rid = L.opened rid)
+    (hz : (getRegion m rid).data.size ≠ 0) (hw : (getRegion m rid).writable = true) : (getRegion m' rid).writable = true := by
+  by_cases h0 : L.opened rid = 0
+  · have nw : (getRegion m rid).vaddr.toNat + (getRegion m rid).data.size ≤ 2 ^ 64 := by
+      have h1 := h.R.flat_size rid hr
+      have h2 : (flatBase rid).toNat ≤ 4 * 2 ^ 32 := by cases rid <;> decide
+      rw [h.R.flat_vaddr rid hr]; omega
+    obtain ⟨k, c, hk, -⟩ := h.T.shut rid hr hw (by omega) (getRegion m rid).vaddr 1 (by omega) (by omega) (Nat.le_refl _) (by omega)
+    have p := h.T.piece k c.lt
+    have p' := h.T'.piece k (by rw [h.count]; exact c.lt)
+    rw [h.home k c.lt, hk, h.ext k c.lt] at p'
+    rw [hk] at p
+    exact p'.writable_iff.mpr (p.writable_iff.mp hw)
+  · exact h.T'.opened_rw (by omega)
+
+/-- **A flat region with bytes has one access right in both**: it is open, or the table tells. -/
+theorem OneTable.flat_rw (h : OneTable L m L' m') {rid : MemRegionId} (hr : rid ≠ .rodata) (ho : L'.opened rid = L.opened rid)
+    (hz : (getRegion m rid).data.size ≠ 0) : (getRegion m' rid).writable = (getRegion m rid).writable := by
+  have h1 := h.flat_le hr ho hz
+  have h2 := h.symm.flat_le hr ho.symm (by rw [h.flat rid hr]; exact hz)
+  cases x : (getRegion m rid).writable with
+  | true => exact h1 x
+  | false =>
+    cases y : (getRegion m' rid).writable with
+    | false => rfl
+    | true => exact absurd (h2 y) (by rw [x]; decide)
+
 theorem OneTable.size (h : OneTable L m L' m') : m'.extRegions.size = m.extRegions.size := by
   have key : ∀ {L L' : HostLayout} {m m' : GuestMem}, OneTable L m L' m' → m.extRegions.size ≤ m'.extRegions.size := by
     intro L L' m m' h
@@ -334,8 +373,9 @@ theorem TableOk.owned {L : HostLayout} {m : GuestMem} (T : TableOk L m) {k : Nat
   · exact p.at_ hle
   · have := p.lo; have := p.hi; show _ ≤ (regionOf m (L.home k)).data.size; omega
 
-/-- An empty table serves a guest without accounts. -/
-theorem TableOk.empty {L : HostLayout} {m : GuestMem} (hc : L.count = 0) (hm : m.extRegions.size = 0) : TableOk L m where
+/-- An empty table serves a guest without accounts whose flat regions are open. -/
+theorem TableOk.empty {L : HostLayout} {m : GuestMem} (hc : L.count = 0) (hm : m.extRegions.size = 0)
+    (ho : ∀ rid, L.opened rid = if (getRegion m rid).writable then (getRegion m rid).data.size else 0) : TableOk L m where
   home k hk := absurd hk (by omega)
   piece k hk := absurd hk (by omega)
   mono _ k _ hk := absurd hk (by omega)
@@ -343,6 +383,8 @@ theorem TableOk.empty {L : HostLayout} {m : GuestMem} (hc : L.count = 0) (hm : m
   seen i hi := absurd hi (by omega)
   order _ k _ _ _ hk := absurd hk (by omega)
   full k hk := absurd hk (by omega)
+  opened rid := Nat.le_of_eq (ho rid)
+  shut rid hr hw h := by rw [ho rid, hw] at h; exact absurd h (Nat.lt_irrefl _)
 
 /-! ## What a store leaves alone -/
 
@@ -393,6 +435,11 @@ theorem TableOk.congr {L : HostLayout} {m m' : GuestMem} (T : TableOk L m) (h : 
     have v := (T.home k hk).1
     rw [h1] at v
     exact ⟨i, h1, by rw [(h.ext i v).2.1]; exact h2⟩
+  opened rid := by rw [(h.flat rid).2.1, (h.flat rid).2.2]; exact T.opened rid
+  shut rid hr h1 h2 a n h3 h4 h5 h6 := by
+    have s := h.flat rid
+    rw [s.1] at h5 h6; rw [s.2.1] at h6 h2; rw [s.2.2] at h1
+    exact T.shut rid hr h1 h2 a n h3 h4 h5 h6
 
 theorem Regions.congr {m m' : GuestMem} (R : Regions m) (h : SameShape m m') : Regions m' where
   flat_vaddr rid hr := (h.flat rid).1.trans (R.flat_vaddr rid hr)
@@ -410,6 +457,41 @@ theorem Regions.congr {m m' : GuestMem} (R : Regions m) (h : SameShape m m') : R
     rw [(h.ext i hi').1, (h.ext i hi').2.1, (h.flat rid).1, (h.flat rid).2.1]; exact this
 
 #trjitt_verify_axioms TableOk.congr
+/-! ## Opening a flat region -/
+
+/-- `L` with the first `n` bytes of flat region `rid` open to stores. -/
+def openAll (L : HostLayout) (rid : MemRegionId) (n : Nat) : HostLayout := { L with opened := fun r => if r = rid then n else L.opened r }
+
+section
+variable {L : HostLayout} {m : GuestMem} {rid : MemRegionId} {n : Nat}
+
+theorem openAll_owns {sp : HostSpan} (h : (openAll L rid n).Owns m sp) : L.Owns m sp := by
+  cases h with
+  | flat r => exact .flat r
+  | table => exact .table
+  | ext i hi => exact .ext i hi
+
+theorem openAll_table (T : TableOk L m) (hr : rid ≠ .rodata) (hw : (getRegion m rid).writable = true) (hn : n = (getRegion m rid).data.size) :
+    TableOk (openAll L rid n) m := by
+  have cand : ∀ {a k}, Candidate L a k → Candidate (openAll L rid n) a k := fun c => Candidate.of_eq (L := L) (L' := openAll L rid n) rfl (fun _ _ => rfl) c
+  refine ⟨T.home, T.piece, T.mono, fun i hi a w h1 h2 h3 h4 => ?_, T.seen, T.order, T.full, fun r => ?_, fun r hr' hw' h a w h1 h2 h3 h4 => ?_⟩
+  · obtain ⟨k, c, h5, h6⟩ := T.covers i hi a w h1 h2 h3 h4
+    exact ⟨k, cand c, h5, h6⟩
+  · show (if r = rid then n else L.opened r) ≤ _
+    split
+    · next e => subst e; rw [hw, hn]; exact Nat.le_refl _
+    · exact T.opened r
+  · have h : (if r = rid then n else L.opened r) < (getRegion m r).data.size := h
+    by_cases e : r = rid
+    · rw [ite_eq_left e, hn, e] at h; exact absurd h (Nat.lt_irrefl _)
+    · rw [ite_eq_right e] at h
+      obtain ⟨k, c, h5, h6⟩ := T.shut r hr' hw' h a w h1 h2 h3 h4
+      exact ⟨k, cand c, h5, h6⟩
+
+end
+
+#trjitt_verify_axioms openAll_table
+
 /-! ## Reading the accounts off the table -/
 
 /-- **The host holds the accounts of `m`**, as the layout `L` has them: `entry k e` says that entry `k` of the table in host memory is `e`,
@@ -477,6 +559,7 @@ end
 #trjitt_verify_axioms AccountsAt.unique
 #trjitt_verify_axioms Regions.unique
 #trjitt_verify_axioms OneTable.home
+#trjitt_verify_axioms OneTable.flat_rw
 #trjitt_verify_axioms OneTable.same
 
 end Trjitt.Backend.X64HostOracle

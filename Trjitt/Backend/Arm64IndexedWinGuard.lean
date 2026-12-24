@@ -453,14 +453,15 @@ theorem emitArm64SubSpanFlagsToBuf_spec (zones : ZoneMap) (base : BitVec 64) (fi
 
 /-- Memory predicate asserting that the 5-entry `(adj_base, eff_len)` table for `writable`
     resides at `[x29 + tblOff .. x29 + tblOff + 80)` inside ARMv8-A state `s` (anchored at
-    permanent entry frame pointer `x29`, valid across all call depths!). -/
+    permanent entry frame pointer `x29`, valid across all call depths!). An entry may stop short of the
+    region: a host opens as much of a region to stores as it likes. -/
 def Arm64IndexedTableLoaded (ver : Version) (cfg : AgaveConfig) (arena : NativeArena)
     (m : GuestMem) (writable : Bool) (tblOff : Nat) (s : ArmState) : Prop :=
   ∀ tag : Nat, tag ≤ 4 →
     let entry := mkRegionTableEntry ver cfg arena m writable tag
     let full := read_mem_bytes 16 (r (.GPR 29#5) s + BitVec.ofNat 64 (tblOff + tag * 16)) s
     (entry.effLen ≠ 0 → BitVec.extractLsb' 0 64 full = entry.adjBase) ∧
-    BitVec.extractLsb' 64 64 full = entry.effLen.toBitVec
+    (BitVec.extractLsb' 64 64 full).toNat ≤ entry.effLen.toNat
 
 /-- Preservation of `Arm64IndexedTableLoaded` across any pure (`zoneMod = 0`) `Arm64Frame`
     that does not modify `x29` (`FP`). -/
@@ -697,11 +698,11 @@ private theorem tag_shl4_eq_mul16 (tag : BitVec 64) (_ht : tag.toNat ≤ 4) :
 /-- **Full `LNSym` / `stepi_arm64_ext` Specification of `emitArm64IndexedWinGuard`:**
     Proves directly on the production ARMv8-A indexed `WinGuard` (zero mirror functions, zero
     4-region branch waterfall) that:
-    - On fast-path HIT (`indexedWinHits`): lands at `wOff + measureArm64IndexedWinGuardWords g near`
+    - On fast-path HIT: lands at `wOff + measureArm64IndexedWinGuardWords g near`
       with `r (.GPR wReg) s' = host_ptr + off32` and full `CheckedWinPtrValid` (`WinValid` for
       `[minOff, minOff + span)`), while preserving ALL 11 guest GPRs (`Arm64RegRel`), `xCu`,
       `xFrameTop`, `xCtx`, sibling window reg, `SP`, `GuestMemMapped`, and `Arm64IndexedTableLoaded`!
-    - On MISS (`¬ indexedWinHits`, i.e., `tag > 4` or `eff_len < span` or `off32 > eff_len - span`):
+    - On MISS (`tag > 4`, or the entry does not hold the window):
       branches cleanly to `wordAddr base missW` (`slow_or_deopt`) with `wReg = winStart` and ALL
       guest GPRs, `xCu`, `xFrameTop`, `xCtx`, sibling window reg, `SP`, and `GuestMemMapped` intact! -/
 theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : AgaveConfig)
@@ -729,18 +730,17 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
       r (.GPR xCu) s' = r (.GPR xCu) s ∧
       r (.GPR xFrameTop) s' = r (.GPR xFrameTop) s ∧
       r (.GPR 31#5) s' = r (.GPR 31#5) s ∧
-      (indexedWinHits ver cfg arena vm.mem g winStart →
-        r .PC s' = wordAddr base (wOff + measureArm64IndexedWinGuardWords g near) ∧
-        CheckedWinPtrValid arena vm g (r (.GPR (winRegOf g.winSlot)) s')) ∧
-      (¬ indexedWinHits ver cfg arena vm.mem g winStart →
-        r .PC s' = wordAddr base missW ∧
-        r (.GPR (winRegOf g.winSlot)) s' = winStart.toBitVec) := by
+      ((r .PC s' = wordAddr base (wOff + measureArm64IndexedWinGuardWords g near) ∧
+        CheckedWinPtrValid arena vm g (r (.GPR (winRegOf g.winSlot)) s')) ∨
+       (r .PC s' = wordAddr base missW ∧
+        r (.GPR (winRegOf g.winSlot)) s' = winStart.toBitVec)) := by
   dsimp only
   let wReg := winRegOf g.winSlot
   let winStart : UInt64 := vm.getReg g.baseReg + sext32To64 g.minOff
   let tag : Nat := (winStart.toBitVec >>> 32).toNat
   let off32 : Nat := (winStart.toBitVec.setWidth 32).toNat
   let entry := mkRegionTableEntry ver cfg arena vm.mem g.writable tag
+  let lw : BitVec 64 := BitVec.extractLsb' 64 64 (read_mem_bytes 16 (r (.GPR 29#5) s + BitVec.ofNat 64 (tblOff + tag * 16)) s)
   let mask := arm64IndexedWinGuardMask g.winSlot
   let nDelta := measureAddImm64DeltaWords wReg (gprOf g.baseReg) g.minOff
   let nBr := measureBcondWords near
@@ -750,12 +750,10 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
       (hm : ((m &&& mask) == m) = true)
       (hwp : Arm64Wp stepi_arm64_ext zones k m 0 (fun s' =>
         CodeBuf.LoadedArm64 s' base finalBuf ∧
-        (indexedWinHits ver cfg arena vm.mem g winStart →
-          r .PC s' = wordAddr base (wOff + measureArm64IndexedWinGuardWords g near) ∧
-          CheckedWinPtrValid arena vm g (r (.GPR wReg) s')) ∧
-        (¬ indexedWinHits ver cfg arena vm.mem g winStart →
-          r .PC s' = wordAddr base missW ∧
-          r (.GPR wReg) s' = winStart.toBitVec)) s),
+        ((r .PC s' = wordAddr base (wOff + measureArm64IndexedWinGuardWords g near) ∧
+          CheckedWinPtrValid arena vm g (r (.GPR wReg) s')) ∨
+         (r .PC s' = wordAddr base missW ∧
+          r (.GPR wReg) s' = winStart.toBitVec))) s),
       ∃ k' : Nat,
         let s' := runSteps stepi_arm64_ext k' s
         Arm64Frame zones mask 0 s s' ∧
@@ -766,20 +764,18 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
         r (.GPR xCu) s' = r (.GPR xCu) s ∧
         r (.GPR xFrameTop) s' = r (.GPR xFrameTop) s ∧
         r (.GPR 31#5) s' = r (.GPR 31#5) s ∧
-        (indexedWinHits ver cfg arena vm.mem g winStart →
-          r .PC s' = wordAddr base (wOff + measureArm64IndexedWinGuardWords g near) ∧
-          CheckedWinPtrValid arena vm g (r (.GPR wReg) s')) ∧
-        (¬ indexedWinHits ver cfg arena vm.mem g winStart →
-          r .PC s' = wordAddr base missW ∧
-          r (.GPR wReg) s' = winStart.toBitVec) := by
-    intro k m hm ⟨hf, hl', hhit', hmiss'⟩
+        ((r .PC s' = wordAddr base (wOff + measureArm64IndexedWinGuardWords g near) ∧
+          CheckedWinPtrValid arena vm g (r (.GPR wReg) s')) ∨
+         (r .PC s' = wordAddr base missW ∧
+          r (.GPR wReg) s' = winStart.toBitVec)) := by
+    intro k m hm ⟨hf, hl', hends⟩
     have hfw : Arm64Frame zones mask 0 s (runSteps stepi_arm64_ext k s) := hf.weaken hm (by decide)
     exact ⟨k, hfw, hl', arm64RegRel_of_indexedGuardFrame hfw hrel,
            hfw.preserve_guestMemMapped_pure hmem,
            arm64IndexedTableLoaded_of_frame hfw (arm64IndexedWinGuardMask_disj_x29 g.winSlot) htbl,
            hfw.gpr xCu (arm64IndexedWinGuardMask_disj_xCu g.winSlot),
            hfw.gpr xFrameTop (arm64IndexedWinGuardMask_disj_xFrameTop g.winSlot),
-           hfw.sp, hhit', hmiss'⟩
+           hfw.sp, hends⟩
   -- Mask subset lemmas (decidable over `g.winSlot == 0` split)
   have hm_delta : (((regBit wReg.toNat ||| regBit xTmp1.toNat) &&& mask) ==
       (regBit wReg.toNat ||| regBit xTmp1.toNat)) = true := by
@@ -870,17 +866,16 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
   -- Branch 1: `B.HI missTarget` (`tag > 4` -> MISS!)
   by_cases htagHi : 4 < tag
   · -- Miss at Branch 1: `tag > 4`
-    have hnotHit : ¬ indexedWinHits ver cfg arena vm.mem g winStart := fun ⟨hle, _, _⟩ => by omega
     refine finish (by simp) (bindMask (k₂ := if near then 1 else 2) wp3 fun s3 hf3 ⟨hl3, hpc3, hw3, _, hhi3⟩ => ?_)
     have hcondT : ConditionHolds Cond.hi s3 = true := by rw [hhi3, decide_eq_true htagHi]
     have hbr := arm64PatchedBcond_exec zones base finalBuf (wOff + nDelta + 2) missW Cond.hi
       (Or.inl rfl) near s3 hcode.br1 hl3 hf3.err hpc3
     simp only [hcondT, ↓reduceIte] at hbr
     exact Arm64Wp.weaken hbr (by simp) (by decide) fun s4 hf4 ⟨hl4, hpc4⟩ =>
-      ⟨hl4, fun hh => absurd hh hnotHit,
-       fun _ => ⟨hpc4, by rw [hf4.gpr wReg (by simp), hw3]⟩⟩
+      ⟨hl4, .inr ⟨hpc4, by rw [hf4.gpr wReg (by simp), hw3]⟩⟩
   · -- Fallthrough Branch 1: `tag ≤ 4`
     have htagLe : tag ≤ 4 := by omega
+    have hlw : lw.toNat ≤ entry.effLen.toNat := (htbl tag htagLe).2
     have wp4 : Arm64Wp stepi_arm64_ext zones (nDelta + 1 + 1 + 1) mask 0
         (fun s4 => CodeBuf.LoadedArm64 s4 base finalBuf ∧
           r .PC s4 = wordAddr base (wOff + nDelta + 2 + nBr) ∧
@@ -918,7 +913,7 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
           r .PC s7 = wordAddr base (wOff + nDelta + 4 + nBr) ∧
           r (.GPR wReg) s7 = winStart.toBitVec ∧
           (entry.effLen ≠ 0 → r (.GPR xTmp1) s7 = entry.adjBase) ∧
-          r (.GPR xTmp3) s7 = entry.effLen.toBitVec) s := by
+          r (.GPR xTmp3) s7 = lw) s := by
       refine bindMask wp6 fun s6 hf6 ⟨hl6, hpc6, hw6, ht2_6⟩ => ?_
       have hldpOff : (BitVec.signExtend 64 (BitVec.ofNat 7 (tblOff / 8)) <<< 3) =
           BitVec.ofNat 64 tblOff := by rcases htblOff with rfl | rfl <;> decide
@@ -934,7 +929,7 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
                    by rw [hpc7, wordAddr_succ]; congr 1; omega,
                    by rw [hf7.gpr wReg (u32_disj_or_intro (regBit_disj_of_ne hwReg_ne_t1.symm)
                             (regBit_disj_of_ne hwReg_ne_t3.symm)), hw6],
-                   fun hl => ht1_7.trans (hread.1 hl), ht3_7.trans hread.2⟩)
+                   fun hl => ht1_7.trans (hread.1 hl), ht3_7⟩)
         hm_t13 (by decide) (fun _ _ h => h)
     -- Step 5: `SUBS xTmp3, xTmp3, #span`
     have wp8 : Arm64Wp stepi_arm64_ext zones (nDelta + 1 + 1 + 1 + 1 + 1 + nSub) mask 0
@@ -942,8 +937,8 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
           r .PC s8 = wordAddr base (wOff + nDelta + 4 + nBr + nSub) ∧
           r (.GPR wReg) s8 = winStart.toBitVec ∧
           (entry.effLen ≠ 0 → r (.GPR xTmp1) s8 = entry.adjBase) ∧
-          r (.GPR xTmp3) s8 = entry.effLen.toBitVec - g.span.toUInt64.toBitVec ∧
-          ConditionHolds Cond.cc s8 = decide (entry.effLen.toNat < g.span.toNat)) s := by
+          r (.GPR xTmp3) s8 = lw - g.span.toUInt64.toBitVec ∧
+          ConditionHolds Cond.cc s8 = decide (lw.toNat < g.span.toNat)) s := by
       refine bindMask wp7 fun s7 hf7 ⟨hl7, hpc7, hw7, ht1_7, ht3_7⟩ => ?_
       have hspSub := emitArm64SubSpanFlagsToBuf_spec zones base finalBuf
         (arm64IdxGuardBufs b g tblOff missTarget near).2.2.2.2.2.1
@@ -964,7 +959,7 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
           r .PC s11 = wordAddr base (wOff + nDelta + 5 + nBr + nSub) ∧
           r (.GPR wReg) s11 = winStart.toBitVec ∧
           (entry.effLen ≠ 0 → r (.GPR xTmp1) s11 = entry.adjBase) ∧
-          ConditionHolds Cond.lt s11 = decide (entry.effLen.toNat < g.span.toNat + off32)) s := by
+          ConditionHolds Cond.lt s11 = decide (lw.toNat < g.span.toNat + off32)) s := by
       refine bindMask wp8 fun s8 hf8 ⟨hl8, hpc8, hw8, ht1_8, ht3_8, _⟩ => ?_
       refine Arm64Wp.weaken
         (Arm64Wp.of_spec (stepSpec_cmpWindow zones (wordAddr base (wOff + nDelta + 4 + nBr + nSub))
@@ -977,22 +972,17 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
              fun hl => by rw [hf11.gpr xTmp1 (by decide), ht1_8 hl],
              by
                rw [hcmp11, ht3_8, hw8]
-               exact signedWindowMiss _ _ _ (mkRegionTableEntry_effLen_le ver cfg arena vm.mem g.writable tag)⟩)
+               exact signedWindowMiss ⟨lw⟩ _ _ (Nat.le_trans hlw (mkRegionTableEntry_effLen_le ver cfg arena vm.mem g.writable tag))⟩)
         hm_fl (by decide) (fun _ _ h => h)
     -- Branch 2: `B.LT missTarget` (`off32 > eff_len - span` -> MISS!)
-    by_cases hoffHi : entry.effLen.toNat < g.span.toNat + off32
-    · have hnotHit : ¬ indexedWinHits ver cfg arena vm.mem g winStart := by
-        intro ⟨_, he, hle⟩
-        dsimp only [entry, tag, off32] at hoffHi
-        omega
-      refine finish (by simp) (bindMask (k₂ := if near then 1 else 2) wp11 fun s11 hf11 ⟨hl11, hpc11, hw11, _, hhi11⟩ => ?_)
+    by_cases hoffHi : lw.toNat < g.span.toNat + off32
+    · refine finish (by simp) (bindMask (k₂ := if near then 1 else 2) wp11 fun s11 hf11 ⟨hl11, hpc11, hw11, _, hhi11⟩ => ?_)
       have hcondT : ConditionHolds Cond.lt s11 = true := by rw [hhi11, decide_eq_true hoffHi]
       have hbr := arm64PatchedBcond_exec zones base finalBuf (wOff + nDelta + 5 + nBr + nSub)
         missW Cond.lt (Or.inr rfl) near s11 hcode.br2 hl11 hf11.err hpc11
       simp only [hcondT, ↓reduceIte] at hbr
       exact Arm64Wp.weaken hbr (by simp) (by decide) fun s12 hf12 ⟨hl12, hpc12⟩ =>
-        ⟨hl12, fun hh => absurd hh hnotHit,
-         fun _ => ⟨hpc12, by rw [hf12.gpr wReg (by simp), hw11]⟩⟩
+        ⟨hl12, .inr ⟨hpc12, by rw [hf12.gpr wReg (by simp), hw11]⟩⟩
     · -- FAST-PATH HIT!! Fallthrough Branch 2 -> `ADD wReg, wReg, xTmp1`!
       have hspanLe : g.span.toNat ≤ entry.effLen.toNat := by omega
       have hoffLe : off32 ≤ entry.effLen.toNat - g.span.toNat := by omega
@@ -1020,9 +1010,8 @@ theorem emitArm64IndexedWinGuard_spec (zones : ZoneMap) (ver : Version) (cfg : A
           hf12.err ⟨hpc12, fetch_inst_of_emittedAt_word hl12 hcode.emAddW⟩
           fun s13 hf13 ⟨hpc13, hw13⟩ =>
             ⟨loadedArm64_of_program_eq hl12 hf13.prog,
-             fun _ => ⟨by rw [hpc13, wordAddr_succ]; unfold measureArm64IndexedWinGuardWords; dsimp only [nDelta, nBr, nSub, wReg]; congr 1; omega,
-                       by rw [hw13, hw12, ht1_12]; exact hvalid⟩,
-             fun hnh => absurd hhit hnh⟩)
+             .inl ⟨by rw [hpc13, wordAddr_succ]; unfold measureArm64IndexedWinGuardWords; dsimp only [nDelta, nBr, nSub, wReg]; congr 1; omega,
+                       by rw [hw13, hw12, ht1_12]; exact hvalid⟩⟩)
         hm_w (by decide) (fun _ _ h => h)
 
 end Arm64IndexedWinGuard

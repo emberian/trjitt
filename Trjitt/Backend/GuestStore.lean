@@ -10,7 +10,7 @@ Which region decides a guest store depends only on where the guest's regions lie
 namespace Trjitt.Backend.GuestStore
 
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim Trjitt.Ir
-open Trjitt.Backend.X64HostOracle (flatBase guestDisjoint GuestExtStoreOk Regions)
+open Trjitt.Backend.X64HostOracle (flatBase guestDisjoint GuestStoreOk Regions)
 open Trjitt.Backend.X64StoreFaultGuest (Within offsetOf_eq_some_iff offsetOf_eq_none_iff offsetOf_of_within
   flatTag flatBase_toNat storeWithCfg_eq_store findExtRegionIdxGo_none findExtRegionIdx_none_of_not_within)
 
@@ -179,9 +179,7 @@ theorem store_none (hm : Regions m)
 theorem store_isSome_iff (hm : Regions m)
     (hcfg : cfg.enableStackFrameGaps = false) (w : MemWidth) (addr v : UInt64) :
     (m.storeWithCfg cfg w addr v).isSome = true ↔
-      ((∃ rid, rid ≠ .rodata ∧ (getRegion m rid).writable = true ∧
-          Within (getRegion m rid) addr w.bytes.toNat) ∨
-        GuestExtStoreOk m addr w.bytes.toNat) := by
+      GuestStoreOk m addr w.bytes.toNat := by
   constructor
   · intro h
     by_cases hf : ∃ rid, rid ≠ .rodata ∧ Within (getRegion m rid) addr w.bytes.toNat

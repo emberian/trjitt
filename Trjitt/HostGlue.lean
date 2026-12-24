@@ -45,7 +45,7 @@ def Item.show_ (A : Item) (m : GuestMem) (p : Piece) : Show :=
 
 /-- The pieces of all regions, in address order. They do not depend on where the host keeps the bytes. -/
 def pieces (items : List Item) (m : GuestMem) : List (Item × Piece) :=
-  items.flatMap fun A => (A.account ⟨fun _ => 0, 0, fun _ => 0, 0, fun _ => ⟨.table, 0, 0, 0⟩⟩ m).pieces.map fun p => (A, p)
+  items.flatMap fun A => (A.account ⟨fun _ => 0, fun _ => 0, 0, fun _ => 0, 0, fun _ => ⟨.table, 0, 0, 0⟩⟩ m).pieces.map fun p => (A, p)
 
 /-- **The table.** -/
 def shows (items : List Item) (m : GuestMem) : List Show := (pieces items m).map fun q => q.1.show_ m q.2
@@ -103,8 +103,8 @@ theorem entry_eq {k : Nat} (hk : k < (shows items m).length) (hs : Q.shows k = (
     simp only [shows, List.getElem_map, Item.show_, Account.entry, Item.account]
     rfl
 
-/-- **The table serves the guest**, whatever is marked. -/
-theorem shows_table (hR : Regions m) (h : Lists items m) (hc : Q.count = (shows items m).length)
+/-- **The table serves the guest**, whatever is marked. A flat region is open to its end, or the host lists it. -/
+theorem shows_table (ho : ∀ rid, rid ≠ .rodata → (getRegion m rid).data.size ≤ Q.opened rid ∨ ∃ A ∈ items, A.home = .flat rid) (hR : Regions m) (h : Lists items m) (hc : Q.count = (shows items m).length)
     (hs : ∀ k (hk : k < (shows items m).length), Q.shows k = (shows items m)[k]) : TableOk (Q.layout m) m := by
   have hw : ∀ A ∈ items, (regionOf m A.home).vaddr.toNat + (regionOf m A.home).data.size ≤ 2 ^ 64 := fun A hA => by
     have hh := h.home A hA
@@ -148,7 +148,44 @@ theorem shows_table (hR : Regions m) (h : Lists items m) (hc : Q.count = (shows 
     refine ⟨_, h1, _, h2, hom k hk, ?_⟩
     rw [ent k hk]; simp only [tab, List.getElem_map]
   have srt := List.pairwise_iff_getElem.mp coh.sorted
-  refine ⟨fun k hk => ?_, fun k hk => ?_, fun j k h1 h2 => ?_, fun i hi a n h1 h2 h3 h4 => ?_, fun i hi => ?_, fun j k i i' h1 h2 h3 h4 => ?_, fun k hk => ?_⟩
+  -- an access inside a listed region ends at the last entry at or below it
+  have cov : ∀ o, (∃ A ∈ items, A.home = o) → ∀ (a : UInt64) (n : Nat), 1 ≤ n → n ≤ 8 → (regionOf m o).vaddr.toNat ≤ a.toNat →
+      a.toNat + n ≤ (regionOf m o).vaddr.toNat + (regionOf m o).data.size →
+      ∃ k, Candidate (Q.layout m) a k ∧ (Q.layout m).home k = o ∧ a.toNat + n ≤ ((Q.layout m).ext k).vmAddr.toNat + ((Q.layout m).ext k).len.toNat := by
+    intro o hA a n h1 h2 h3 h4
+    obtain ⟨A, hA, hh⟩ := hA
+    have hv := h.home A hA
+    rw [hh] at hv
+    have hAa : A.account Q m ∈ accts := List.mem_map_of_mem hA
+    have hin : (A.account Q m).Inside a.toNat n := by
+      refine ⟨?_, ?_⟩
+      · show (regionOf m A.home).vaddr.toNat ≤ _; rw [hh]; exact h3
+      · rw [A.stop_eq (h.size A hA), hh]; exact h4
+    obtain ⟨e0, he0, hv0, -⟩ := coh.head _ hAa (by rw [A.len_toNat (h.size A hA), hh]; omega)
+    obtain ⟨c, hl⟩ := lastAt_exists (a := a.toNat) ⟨e0, he0, by have := hin.1; omega⟩
+    obtain ⟨hcl, hho⟩ := last_holds coh hAa (by omega) h2 hin hl
+    have hc' : c < (Q.layout m).count := by rw [← len]; exact hcl
+    have e := ent c hc'
+    refine ⟨c, ⟨hc', by rw [e]; exact hho.1, fun j h5 h6 => by rw [ent j h6]; exact hl.2.2 j (by rw [len]; exact h6) h5⟩, ?_, by rw [e]; exact hho.2⟩
+    -- the entry shows this region and no other
+    obtain ⟨B, hB, p, hp, e1, e2⟩ := src c hc'
+    have q := (ok hB).pieceOf hp
+    rw [← e, e2] at hho
+    have b1 := q.lo
+    have b2 := q.hi
+    rw [B.stop_eq (h.size B hB)] at b2
+    have hho1 := hho.1
+    have hho2 := hho.2
+    rw [e1]
+    refine hR.unique (h.home B hB) hv (b := a.toNat) ⟨?_, ?_⟩ ⟨h3, by omega⟩
+    · exact Nat.le_trans b1 hho1
+    · omega
+  refine ⟨fun k hk => ?_, fun k hk => ?_, fun j k h1 h2 => ?_, fun i hi => cov (.ext i) (h.all i hi), fun i hi => ?_, fun j k i i' h1 h2 h3 h4 => ?_, fun k hk => ?_,
+    fun rid => X64Adequacy.openLen_le _ _, fun rid hr hw hlt => ?_⟩
+  rotate_right
+  · refine cov (.flat rid) ((ho rid hr).resolve_left fun hle => ?_)
+    have e : (Q.layout m).opened rid = _ := X64Adequacy.openLen_all hle
+    rw [e, hw] at hlt; exact absurd hlt (Nat.lt_irrefl _)
   · obtain ⟨A, hA, p, -, e, -⟩ := src k hk
     rw [e]; exact h.home A hA
   · obtain ⟨A, hA, p, hp, e1, e2⟩ := src k hk
@@ -188,32 +225,6 @@ theorem shows_table (hR : Regions m) (h : Lists items m) (hc : Q.count = (shows 
   · rcases Nat.eq_or_lt_of_le h1 with rfl | hlt
     · exact Nat.le_refl _
     · rw [ent j (by omega), ent k h2]; exact (srt j k _ _ hlt).1
-  · -- an access inside an account ends at the last entry at or below it
-    obtain ⟨A, hA, hh⟩ := h.all i hi
-    have hAa : A.account Q m ∈ accts := List.mem_map_of_mem hA
-    have hin : (A.account Q m).Inside a.toNat n := by
-      refine ⟨?_, ?_⟩
-      · show (regionOf m A.home).vaddr.toNat ≤ _; rw [hh]; exact h3
-      · rw [A.stop_eq (h.size A hA), hh]; exact h4
-    obtain ⟨e0, he0, hv0, -⟩ := coh.head _ hAa (by rw [A.len_toNat (h.size A hA), hh]; simp only [regionOf]; omega)
-    obtain ⟨c, hl⟩ := lastAt_exists (a := a.toNat) ⟨e0, he0, by have := hin.1; omega⟩
-    obtain ⟨hcl, hho⟩ := last_holds coh hAa (by omega) h2 hin hl
-    have hc' : c < (Q.layout m).count := by rw [← len]; exact hcl
-    have e := ent c hc'
-    refine ⟨c, ⟨hc', by rw [e]; exact hho.1, fun j h5 h6 => by rw [ent j h6]; exact hl.2.2 j (by rw [len]; exact h6) h5⟩, ?_, by rw [e]; exact hho.2⟩
-    -- the entry shows this account and no other
-    obtain ⟨B, hB, p, hp, e1, e2⟩ := src c hc'
-    have q := (ok hB).pieceOf hp
-    rw [← e, e2] at hho
-    have b1 := q.lo
-    have b2 := q.hi
-    rw [B.stop_eq (h.size B hB)] at b2
-    have hho1 := hho.1
-    have hho2 := hho.2
-    rw [e1]
-    refine hR.unique (h.home B hB) ⟨hi, by simp, by simp⟩ (b := a.toNat) ⟨?_, ?_⟩ ⟨h3, by simp only [regionOf]; omega⟩
-    · exact Nat.le_trans b1 hho1
-    · omega
   · obtain ⟨A, hA, hh⟩ := h.all i hi
     have hne : ∃ p, p ∈ (A.account Q m).pieces := by
       by_cases h0 : (A.account Q m).len.toNat = 0
@@ -228,7 +239,7 @@ theorem shows_table (hR : Regions m) (h : Lists items m) (hc : Q.count = (shows 
       refine List.pairwise_flatMap.mpr ⟨fun A hA => ?_, h.ordered.imp fun hAB x hx y hy i i' e1 e2 => ?_⟩
       · refine List.pairwise_map.mpr ?_
         by_cases h0 : (A.account Q m).len.toNat = 0
-        · have : (A.account ⟨fun _ => 0, 0, fun _ => 0, 0, fun _ => ⟨.table, 0, 0, 0⟩⟩ m).pieces = [⟨0, 0, A.marked 0⟩] := by
+        · have : (A.account ⟨fun _ => 0, fun _ => 0, 0, fun _ => 0, 0, fun _ => ⟨.table, 0, 0, 0⟩⟩ m).pieces = [⟨0, 0, A.marked 0⟩] := by
             unfold Account.pieces; exact ite_eq_left h0
           rw [this]; exact List.pairwise_singleton _ _
         · refine List.pairwise_of_forall fun p q i i' e1 e2 => .inr ⟨Owner.ext.inj (e1.symm.trans e2), fun hz => h0 ?_⟩
@@ -268,7 +279,7 @@ def Mark.item (m : GuestMem) (i : Nat) (growable : Bool) : Mark → Item
   | .own => whole m (.ext i) true growable
   | .tracked chunk cnt marked => ⟨.ext i, chunk, cnt, fun c => marked c && (m.extRegions[i]!).writable, growable⟩
 
-/-- What a host decides besides the guest's memory. -/
+/-- What a host decides besides the guest's memory and how far it opens stack and heap (`Choice.Opens`). -/
 structure Choice where
   /-- Stack and heap are listed, to ask before a store past their open part. -/
   lead     : Bool
@@ -421,10 +432,21 @@ theorem items_lists (hR : Regions m) (hF : C.Fits m) : Lists (C.items m) m := by
       · cases hA
   · exact ⟨_, List.mem_append_right _ (List.mem_append_right _ (List.mem_map_of_mem (List.mem_range.mpr hi))), mark_home _ _ _⟩
 
-/-- **The table of every host serves the guest.** -/
-theorem host_table {Q : TxPlaces} (hR : Regions m) (hF : C.Fits m) (hc : Q.count = (shows (C.items m) m).length)
+/-- How far a host opens the flat regions: stack and heap as far as it likes if it lists them, and to the end otherwise. The input region is
+    always open to its end. -/
+def Choice.Opens (C : Choice) (m : GuestMem) (opened : MemRegionId → Nat) : Prop :=
+  ∀ rid, rid ≠ .rodata → (getRegion m rid).data.size ≤ opened rid ∨ (C.lead = true ∧ rid ≠ .input)
+
+/-- **The table of every host serves the guest**, however far it opened stack and heap. -/
+theorem host_table {Q : TxPlaces} (hR : Regions m) (hF : C.Fits m) (hO : C.Opens m Q.opened) (hc : Q.count = (shows (C.items m) m).length)
     (hs : ∀ k (hk : k < (shows (C.items m) m).length), Q.shows k = (shows (C.items m) m)[k]) : TableOk (Q.layout m) m :=
-  shows_table hR (items_lists hR hF) hc hs
+  shows_table (fun rid hr => (hO rid hr).imp_right fun ⟨hl, hi⟩ => by
+    cases rid with
+    | rodata => exact absurd rfl hr
+    | input => exact absurd rfl hi
+    | stack => exact ⟨whole m (.flat .stack) false false, by unfold Choice.items; rw [ite_eq_left hl]; exact List.mem_append_left _ (.head _), rfl⟩
+    | heap => exact ⟨whole m (.flat .heap) false false, by unfold Choice.items; rw [ite_eq_left hl]; exact List.mem_append_left _ (.tail _ (.head _)), rfl⟩)
+    hR (items_lists hR hF) hc hs
 
 end
 

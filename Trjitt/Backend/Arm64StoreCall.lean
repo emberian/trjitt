@@ -18,7 +18,7 @@ open Trjitt.Emit.Arm64BranchFrames
 open Trjitt.Backend.Arm64IsaLemmas Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.Arm64ProofBase
 open Trjitt.Backend.Arm64HostOracle
-open Trjitt.Backend.X64HostOracle (HostLayout HostSide GuestExtStoreOk)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide)
 
 /-- The host serves every store fault that the guest accepts. -/
 def ServesFaults {ver : Version} {env : HostEnv} {sys : SyscallHandler} (H : HostCallContract ver env sys) : Prop :=
@@ -187,12 +187,6 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
   | cow =>
     rintro - ⟨u, cu⟩
     have lu := live1.run hwf cu (by decide)
-    have hmiss : serve [viewOf L m .stack, viewOf L m .input, viewOf L m .heap] v.toBitVec
-        (BitVec.ofNat 64 w.bytes.toNat) = none := by
-      unfold storeAll at hs
-      split at hs
-      · cases hs
-      · assumption
     have spu : (r (.GPR 31#5) u).toNat = (r (.GPR 31#5) s).toNat - 48 := by
       rw [lu.inside.sp]; exact sp_sub 48 (by omega)
     have cnt : r (.GPR 21#5) u = 0#64 :=
@@ -210,16 +204,16 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
         (getRegion m rid).writable = (getRegion m rid).writable := fun _ => ⟨rfl, rfl, rfl⟩
     cases res with
     | refused kept pc code mapped tables =>
-      obtain ⟨L2, hp2, hm2⟩ := mapped
+      obtain ⟨L2, hp2, ho2, hm2⟩ := mapped
       rw [show j + 83 - 11 = j + 72 by omega] at pc
       have l2 : Live ver env L L2 m F v s t :=
         ⟨lu.inside.cow rfl (by omega) hSF hhi hx kept, hp2, hm2,
-          (lu.tables.congr tables).relayout hp2 flatEq, kept.ready, kept.addr⟩
+          (lu.tables.congr tables).relayout hp2 ho2 flatEq, kept.ready, kept.addr⟩
       obtain ⟨k, t', hk, out⟩ := exitMiss (j := j) (w := w) l2 hwf pc hsp wmiss (fun cfg x hg => by
         cases hst : m.storeWithCfg cfg w v x with
         | none => rfl
         | some m' =>
-          have hok := ext_of_miss (x := x) hm hg hmiss (by rw [hst]; rfl)
+          have hok := (GuestStore.store_isSome_iff (GuestMapped.regions hm) hg w v x).mp (by rw [hst]; rfl)
           exact absurd (pc.symm.trans (ok hok (fun cu u hu => hserve _ _ _ _ _ _ hu))) (far_apart base j))
       exact ⟨_, t', run2.trans (stepN_oracle H g hk), out⟩
     | served kept pc len count mapped tables =>
@@ -231,8 +225,7 @@ theorem storeHelper (H : HostCallContract ver env sys) (hserve : ServesFaults H)
           regionTables_of_fields hm2 hW cells, kept.ready, kept.addr⟩
       have h2 := search l2 pc len
       have found := store_found l2.mapped w v
-      obtain ⟨h0, he⟩ := storeAll_of_storeHit hhit
-        [viewOf L2 m .stack, viewOf L2 m .input, viewOf L2 m .heap]
+      obtain ⟨h0, he⟩ := storeAll_of_storeHit hm2 hhit
       rw [he] at h2 found
       obtain ⟨u3, c3, hu3⟩ := h2
       obtain ⟨kl3, rl3⟩ := c3.run

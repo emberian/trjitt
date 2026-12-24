@@ -258,7 +258,7 @@ structure Between (prof : Profile) (a : X64Abi) (img : ByteArray) (ver : Version
   rip    : s.cpu.rip = a.codeBase.add k
   loaded : CodeBuf.LoadedX64 prof.feat s a.codeBase img
   saved  : SavedFrame a s.proc.mm.mem
-  tables : WinTables a ver cfg vmE s.proc.mm.mem
+  tables : WinTables a ver cfg s.proc.mm.mem
   depth  : st.vm.frames.size ≤ cfg.maxCallDepth
   /-- The direction flag is clear, as the System V ABI asks at every host call. -/
   df     : s.cpu.rflags.df = false
@@ -384,31 +384,38 @@ theorem hostParts_of_wrote {lo hi : Nat} {s' : State} {frames : Array CallFrame}
       (w _ (by decide)).trans c.stackPtr, (w _ (by decide)).trans c.stackLen,
       (w _ (by decide)).trans c.heapPtr, (w _ (by decide)).trans c.heapLen,
       (w _ (by decide)).trans c.inputPtr, (w _ (by decide)).trans c.inputLen,
-      (w _ (by decide)).trans c.stackWptr, (w _ (by decide)).trans c.stackWlen,
-      (w _ (by decide)).trans c.heapWptr, (w _ (by decide)).trans c.heapWlen,
-      (w _ (by decide)).trans c.inputWptr, (w _ (by decide)).trans c.inputWlen⟩
+      (w _ (by decide)).trans c.stackWptr, (w _ (by decide)).trans c.heapWptr, (w _ (by decide)).trans c.inputWptr⟩
   · exact ⟨fun rid => hw.perm (h.perms.regionR rid), fun rid hr => hw.perm (h.perms.regionW rid hr),
       hw.perm h.perms.stackR, hw.perm h.perms.stackW, hw.perm h.perms.ctxR, hw.perm h.perms.ctxW⟩
+
+/-- **The window tables stay those of the context** over writes below them and in the scratch fields of the context. -/
+theorem winTables_of_zone {lo hi : Nat} {c : Bool} {s0 : State} (hwf : AbiWf a) (hhi : hi + 208 ≤ a.stackDepth) (hw : Wrote (Zone a lo hi c) s0 s)
+    (h : WinTables a ver cfg s0.proc.mm.mem) : WinTables a ver cfg s.proc.mm.mem := by
+  have hD := hwf.stackRoom
+  have h1 := hwf.stack_lt
+  have h2 := hwf.ctx_lt
+  have hd := hwf.ctx_stack_nat
+  refine h.congr (fun o h3 h4 => hw.load64 fun i hi' hx => ?_) (fun k hk => hw.load64 fun i hi' hx => ?_)
+  · have e : a.frameBase.add o = a.stackBase.add (a.stackDepth - 264 + o) := addr_add_add _ _ _
+    unfold Zone at hx
+    rw [e, addr_add_add, addr_add_toNat _ _ (by omega)] at hx
+    omega
+  · unfold RegionWord at hk
+    unfold Zone at hx
+    rw [addr_add_add, addr_add_toNat _ _ (by omega)] at hx
+    omega
 
 /-- The saved registers and the window tables survive writes below the entry frame's tables. -/
 theorem entryFrame_of_wrote {lo hi : Nat} {s' : State} (hwf : AbiWf a)
     (hhi : hi + 208 ≤ a.stackDepth) (hw : Wrote (Zone a lo hi false) s s')
-    (h1 : SavedFrame a s.proc.mm.mem) (h2 : WinTables a ver cfg vmE s.proc.mm.mem) :
-    SavedFrame a s'.proc.mm.mem ∧ WinTables a ver cfg vmE s'.proc.mm.mem := by
+    (h1 : SavedFrame a s.proc.mm.mem) (h2 : WinTables a ver cfg s.proc.mm.mem) :
+    SavedFrame a s'.proc.mm.mem ∧ WinTables a ver cfg s'.proc.mm.mem := by
   have hD := hwf.stackRoom
   have w : ∀ o, hi ≤ o → o + 8 ≤ a.stackDepth + 8 → _ := fun o => zone_load (o := o) hwf hw
   refine ⟨⟨(w _ (by omega) (by omega)).trans h1.r15, (w _ (by omega) (by omega)).trans h1.r14,
     (w _ (by omega) (by omega)).trans h1.r13, (w _ (by omega) (by omega)).trans h1.r12,
     (w _ (by omega) (by omega)).trans h1.rbp, (w _ (by omega) (by omega)).trans h1.rbx,
-    (w _ (by omega) (by omega)).trans h1.ret⟩, ?_⟩
-  have t : ∀ o, 56 ≤ o → o + 8 ≤ 216 → load64 s'.proc.mm.mem (a.frameBase.add o) =
-      load64 s.proc.mm.mem (a.frameBase.add o) := by
-    intro o h3 h4
-    have e : a.frameBase.add o = a.stackBase.add (a.stackDepth - 264 + o) := addr_add_add _ _ _
-    rw [e]; exact w _ (by omega) (by omega)
-  refine ⟨fun tag ht => ?_, fun tag ht => ?_⟩
-  · rw [t _ (by omega) (by omega), t _ (by omega) (by omega)]; exact h2.ro tag ht
-  · rw [t _ (by omega) (by omega), t _ (by omega) (by omega)]; exact h2.wr tag ht
+    (w _ (by omega) (by omega)).trans h1.ret⟩, winTables_of_zone hwf hhi hw h2⟩
 
 /-! ## Entering a callee -/
 
@@ -471,7 +478,7 @@ theorem Between.called {ir : PackedIrProg} {kd : CallKind} {lo q kS kT tgt refun
   have hD := hwf.stack_lt
   have hfb := X64Abi.frameBase_toNat hwf
   obtain ⟨p1, p2, p3⟩ := hostParts_of_wrote hwf hpl (by omega) hi hw
-  obtain ⟨e1, e2⟩ := entryFrame_of_wrote (ver := ver) (cfg := cfg) (vmE := vmE) hwf (by omega) hw
+  obtain ⟨e1, e2⟩ := entryFrame_of_wrote (ver := ver) (cfg := cfg) hwf (by omega) hw
     h.saved h.tables
   have hr11 : 11 ≤ st.vm.regs.size := h.rel.1.1.2.1
   have h10 : (calledVm ir st tgt).getReg 10 = st.vm.getReg 10 + callFrameBump ir.version ir.cfg :=

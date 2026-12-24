@@ -196,7 +196,7 @@ theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : 
     hlen hfast hE hrip hrax hm)) ?_
   rintro s1 (⟨res, h1, -, h3⟩ | ⟨hf, hE1, hm1, hload1, hpk, hchk⟩)
   · have hret := h1 top
-    refine X64Arch.OReach.refl ⟨HL, res, hret, h3, TablesHold.of_bytes hE.env hC.room hm h3.trans.mapped rfl
+    refine X64Arch.OReach.refl ⟨HL, res, hret, h3, TablesHold.of_bytes hE.env hC.room hm h3.trans.mapped rfl rfl
       (fun x hx => ?_) htab⟩
     have h1' := (h1 env.stack.len).frames x
     have := hC.below
@@ -207,7 +207,7 @@ theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : 
     rw [storeHelperBytes_length] at hb
     have hserv1 : HL.Servable a.profile.feat env m s1 := hserv.frame hpk hchk (fun _ => rfl) rfl
     have htab1 : TablesHold ver cfg env top s1.proc.mm.mem :=
-      TablesHold.of_bytes hE.env hC.room hm hm1 rfl (fun x hx => hf.frame.read x (by
+      TablesHold.of_bytes hE.env hC.room hm hm1 rfl rfl (fun x hx => hf.frame.read x (by
         have := hC.below
         have := hC.room
         have hc := hE.env.ctx_stack
@@ -220,7 +220,7 @@ theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : 
       hat hem (X64SlowExec.relDisp_add _ (by omega) (by omega)) hE1 (callbackReady_of_fall hf hE hC) hf.rip
       (by rw [hf.gpr]; exact hrax) hm1 hserv1 hS) ?_
     rintro s' ⟨HL', res, r1, r2, r3⟩
-    exact ⟨HL', res, returned_of_fall hf hE r1, ⟨r2.flat, fun _ => r2.serv hserv1, r2.trans⟩, (r3 htab1).1⟩
+    exact ⟨HL', res, returned_of_fall hf hE r1, ⟨r2.flat, fun _ => r2.serv hserv1, r2.trans⟩, r3 htab1⟩
 
 /-! ## In a compiled program -/
 

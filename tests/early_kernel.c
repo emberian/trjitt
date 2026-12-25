@@ -28,6 +28,14 @@ int main(int argc, char **argv) {
             tables++, answers[want == UINT64_MAX ? 0 : want == 0 ? 1 : 2]++, wrong += got != want;
             continue;
         }
+        if (kind == 'O') {
+            uint64_t a[3][16];
+            const uint64_t n = number();
+            for (int t = 0; t < 3; t++) for (uint64_t i = 0; i < n; i++) a[t][i] = number();
+            const uint64_t want = number(), got = trjitt_early_changed_ov(a[0], a[1], a[2], n);
+            tables++, answers[want == UINT64_MAX ? 0 : want == 0 ? 1 : 2]++, wrong += got != want;
+            continue;
+        }
         const uint64_t start = number(), steps = number();
         uint64_t now = start, least = 0, most = UINT64_MAX;
         for (uint64_t i = 0; i <= steps; i++) { /* the last question is for 0 */

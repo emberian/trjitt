@@ -624,15 +624,135 @@ def balanceFn : CFn where
   body :=
     .ret (.bin .addU64 (.var 2) (.bin .subU64 (.var 1) (.var 0)))
 
+def differOvFn : CFn where
+  name := "trjitt_early_differ_ov"
+  doc := "/* Like trjitt_early_differ, but an entry with name[j] == UINT64_MAX - 1 (overlay-fed from an uncommitted predecessor or\n * predicted sysvar) holds iff ov_eq[j] != 0. */"
+  params := [("name", .table), ("now", .table), ("ov_eq", .table), ("n", .u64), ("i", .u64)]
+  retTy := .u64
+  body :=
+    .ite (.bin .ltU64 (.var 4) (.var 3))
+      (.ite (.mux (.bin .eqU64 (.loadWord (.var 0) (.var 4)) (.litU64 EarlyKernel.overlay_))
+                  (.bin .neU64 (.loadWord (.var 2) (.var 4)) (.litU64 0))
+                  (.bin .eqU64 (.loadWord (.var 0) (.var 4)) (.loadWord (.var 1) (.var 4))))
+        (.again [.var 0, .var 1, .var 2, .var 3, .bin .addU64 (.var 4) (.litU64 1)])
+        (.ret (.var 4)))
+      (.ret (.litU64 EarlyKernel.none_))
+
+def changedOvFn : CFn where
+  name := "trjitt_early_changed_ov"
+  doc := "/* Which of the n accounts (some possibly overlay-fed with name[i] == UINT64_MAX - 1 and witness ov_eq[i]) does not hold.\n * 0 only if the fee payer is the only one. UINT64_MAX: every account holds (`all_take_ov` / `first_take_ov`). */"
+  params := [("name", .table), ("now", .table), ("ov_eq", .table), ("n", .u64)]
+  retTy := .u64
+  body :=
+    .let_ "i" .u64 (.call "trjitt_early_differ_ov" [.var 0, .var 1, .var 2, .var 3, .litU64 1])
+      (.ite (.bin .neU64 (.var 4) (.litU64 EarlyKernel.none_))
+        (.ret (.var 4))
+        (.ite (.bin .neU64 (.var 3) (.litU64 0))
+          (.ite (.notB (.mux (.bin .eqU64 (.loadWord (.var 0) (.litU64 0)) (.litU64 EarlyKernel.overlay_))
+                             (.bin .neU64 (.loadWord (.var 2) (.litU64 0)) (.litU64 0))
+                             (.bin .eqU64 (.loadWord (.var 0) (.litU64 0)) (.loadWord (.var 1) (.litU64 0)))))
+            (.ret (.litU64 0))
+            (.ret (.litU64 EarlyKernel.none_)))
+          (.ret (.litU64 EarlyKernel.none_))))
+
 def earlyHeader : CHeader where
   guard := "TRJITT_EARLY_H"
-  about := "/* Written by scripts/kernel_c.py from Trjitt/Decompile/CKernel.lean. Do not edit.\n *\n * A transaction ran before its turn, on copies of its accounts. May its result be taken at the turn?\n *\n *   i = trjitt_early_changed(names of the copies, names now, n);\n *   if (i == UINT64_MAX) store the accounts as the run left them;\n *   else if (i == 0 && trjitt_early_payer(same, least, most, balance now))\n *     store them so, with trjitt_early_balance(start, left, balance now) for the fee payer;\n *   else run the transaction.\n *\n * `all_take` and `first_take` in Trjitt/Decompile/EarlyKernelSound.lean: this is what running it now gives. The caller\n * answers for the rest, which is `Named` and `Noted` there and `VersionTurn` in EarlyHost.lean:\n *   - an account with the same name is the same account, and all that the run read is an account in the table or fixed for\n *     the block. The status cache and the limits of the block are asked at the turn;\n *   - every question about the fee payer's balance is in the room, and so is everything else that saw it, a line in a log\n *     among it. A question that every balance answers alike, such as whether two sums that both have it in them are equal,\n *     need not be;\n *   - at the end of the run, with `left`, the questions x = 0 and x = 1 are too, or the rent minimum for 1: an account\n *     that is left with nothing is gone, its owner and data with it.\n * No allocation, no lock, no state. tests/early_kernel.c holds it against the definitions of EarlyRun.lean. */"
-  fns := [differFn, changedFn, leastFn, mostFn, payerFn, balanceFn]
+  about := "/* Written by scripts/kernel_c.py from Trjitt/Decompile/CKernel.lean. Do not edit.\n *\n * A transaction ran before its turn, on copies of its accounts. May its result be taken at the turn?\n *\n *   i = trjitt_early_changed(names of the copies, names now, n);\n *   if (i == UINT64_MAX) store the accounts as the run left them;\n *   else if (i == 0 && trjitt_early_payer(same, least, most, balance now))\n *     store them so, with trjitt_early_balance(start, left, balance now) for the fee payer;\n *   else run the transaction.\n *\n * `all_take` / `first_take` (and `all_take_ov` / `first_take_ov` for overlay-fed inputs with name[i] == UINT64_MAX - 1)\n * in Trjitt/Decompile/EarlyKernelSound.lean: this is what running it now gives. The caller answers for the rest, which is\n * `Named` / `NamedOv` and `Noted` there and `VersionTurn` in EarlyHost.lean:\n *   - an account with the same name is the same account, an overlay-fed account with ov_eq[i] != 0 is byte-for-byte equal\n *     to the account now, and all that the run read is an account in the table or fixed for the block. The status cache and\n *     the limits of the block are asked at the turn;\n *   - every question about the fee payer's balance is in the room, and so is everything else that saw it, a line in a log\n *     among it. A question that every balance answers alike, such as whether two sums that both have it in them are equal,\n *     need not be;\n *   - at the end of the run, with `left`, the questions x = 0 and x = 1 are too, or the rent minimum for 1: an account\n *     that is left with nothing is gone, its owner and data with it.\n * No allocation, no lock, no state. tests/early_kernel.c holds it against the definitions of EarlyRun.lean. */"
+  fns := [differFn, changedFn, differOvFn, changedOvFn, leastFn, mostFn, payerFn, balanceFn]
 
 theorem earlyHeader_wf : earlyHeader.wf = true := rfl
 
 def earlyCallees : Callees :=
-  [("trjitt_early_differ", differFn.eval [])]
+  [ ("trjitt_early_differ", differFn.eval []),
+    ("trjitt_early_differ_ov", differOvFn.eval []) ]
+
+theorem differOvFn_run (name now ovEq : ByteArray) (n : UInt64) :
+    ∀ (k : Nat) (i : UInt64) (fuel : Nat), n.toNat - i.toNat = k → k < fuel →
+      differOvFn.run [] fuel [.table name, .table now, .table ovEq, .u64 n, .u64 i] =
+        some (.u64 (EarlyKernel.differOv name now ovEq n i)) := by
+  intro k
+  induction k with
+  | zero =>
+    intro i fuel hk hf
+    obtain ⟨fuel, rfl⟩ : ∃ m, fuel = m + 1 := ⟨fuel - 1, by omega⟩
+    have hn : ¬ i < n := fun h => by have := UInt64.lt_iff_toNat_lt.mp h; omega
+    rw [EarlyKernel.differOv, dite_eq_right hn]
+    simp [CFn.run, differOvFn, typesMatch, CVal.ty, lookupVar, evalStmt, evalExpr, evalBin, hn]
+  | succ k ih =>
+    intro i fuel hk hf
+    obtain ⟨fuel, rfl⟩ : ∃ m, fuel = m + 1 := ⟨fuel - 1, by omega⟩
+    have hi : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    have hs : (i + 1).toNat = i.toNat + 1 := by
+      have h1 := UInt64.lt_iff_toNat_lt.mp hi
+      have h2 := n.toNat_lt
+      rw [UInt64.toNat_add]
+      exact Nat.mod_eq_of_lt (by simp only [UInt64.reduceToNat]; omega)
+    rw [EarlyKernel.differOv, dite_eq_left hi]
+    have hcond :
+        evalExpr [] [.table name, .table now, .table ovEq, .u64 n, .u64 i]
+          (.mux (.bin .eqU64 (.loadWord (.var 0) (.var 4)) (.litU64 EarlyKernel.overlay_))
+                (.bin .neU64 (.loadWord (.var 2) (.var 4)) (.litU64 0))
+                (.bin .eqU64 (.loadWord (.var 0) (.var 4)) (.loadWord (.var 1) (.var 4)))) =
+        some (.bool (EarlyKernel.acctOk name now ovEq i)) := by
+      unfold EarlyKernel.acctOk
+      dsimp only [evalExpr, lookupVar, evalBin, CVal.ty]
+      cases (EarlyKernel.word name i == EarlyKernel.overlay_) <;> rfl
+    cases hok : EarlyKernel.acctOk name now ovEq i with
+    | true =>
+      rw [ite_eq_left rfl]
+      have hstep :
+          differOvFn.run [] (fuel + 1) [.table name, .table now, .table ovEq, .u64 n, .u64 i] =
+            differOvFn.run [] fuel [.table name, .table now, .table ovEq, .u64 n, .u64 (i + 1)] := by
+        rw [CFn.run]
+        have htm : typesMatch (differOvFn.params.map Prod.snd)
+            [.table name, .table now, .table ovEq, .u64 n, .u64 i] = true := rfl
+        have hlt : evalExpr [] [.table name, .table now, .table ovEq, .u64 n, .u64 i]
+            (.bin .ltU64 (.var 4) (.var 3)) = some (.bool true) := by
+          simp [evalExpr, lookupVar, evalBin, hi]
+        rw [htm]; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, differOvFn, evalStmt]
+        rw [hlt]; simp only [↓reduceIte]
+        rw [hcond, hok]; simp only [↓reduceIte, evalExprs, evalExpr, lookupVar, evalBin, Option.map]
+      rw [hstep]
+      exact ih (i + 1) fuel (by omega) (by omega)
+    | false =>
+      rw [ite_eq_right (by decide)]
+      rw [CFn.run]
+      have htm : typesMatch (differOvFn.params.map Prod.snd)
+          [.table name, .table now, .table ovEq, .u64 n, .u64 i] = true := rfl
+      have hlt : evalExpr [] [.table name, .table now, .table ovEq, .u64 n, .u64 i]
+          (.bin .ltU64 (.var 4) (.var 3)) = some (.bool true) := by
+        simp [evalExpr, lookupVar, evalBin, hi]
+      rw [htm]; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, differOvFn, evalStmt]
+      rw [hlt]; simp only [↓reduceIte]
+      rw [hcond, hok]; simp only [Bool.false_eq_true, ↓reduceIte, evalExpr, lookupVar, Option.map, CVal.ty, beq_self_eq_true]
+
+theorem differOvFn_sound (name now ovEq : ByteArray) (n i : UInt64) :
+    differOvFn.eval [] [.table name, .table now, .table ovEq, .u64 n, .u64 i] =
+      some (.u64 (EarlyKernel.differOv name now ovEq n i)) :=
+  differOvFn_run name now ovEq n (n.toNat - i.toNat) i (UInt64.size + 1) rfl
+    (Nat.lt_of_le_of_lt (Nat.sub_le n.toNat i.toNat) (Nat.lt_succ_of_lt n.toNat_lt))
+
+theorem changedOvFn_sound (name now ovEq : ByteArray) (n : UInt64) :
+    changedOvFn.eval earlyCallees [.table name, .table now, .table ovEq, .u64 n] =
+      some (.u64 (EarlyKernel.changedOv name now ovEq n)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · have hcall :
+        evalExpr earlyCallees [.table name, .table now, .table ovEq, .u64 n]
+          (.call "trjitt_early_differ_ov" [.var 0, .var 1, .var 2, .var 3, .litU64 1]) =
+        some (.u64 (EarlyKernel.differOv name now ovEq n 1)) :=
+      differOvFn_sound name now ovEq n 1
+    unfold changedOvFn EarlyKernel.changedOv
+    dsimp only [evalStmt]
+    rw [hcall]
+    dsimp only [CVal.ty, pushVar, lookupVar, evalStmt, evalExpr, evalBin, Option.map]
+    unfold EarlyKernel.acctOk
+    cases (EarlyKernel.differOv name now ovEq n 1 != EarlyKernel.none_) <;>
+      cases (n != 0) <;>
+      cases (EarlyKernel.word name 0 == EarlyKernel.overlay_) <;>
+      cases (EarlyKernel.word ovEq 0 != 0) <;>
+      cases (EarlyKernel.word name 0 == EarlyKernel.word now 0) <;> rfl
+  · rfl
 
 theorem differFn_run (a b : ByteArray) (n : UInt64) :
     ∀ (k : Nat) (i : UInt64) (fuel : Nat), n.toNat - i.toNat = k → k < fuel →
@@ -763,6 +883,8 @@ def cli (args : List String) : IO UInt32 := do
 #trjitt_verify_axioms earlyHeader_wf
 #trjitt_verify_axioms differFn_sound
 #trjitt_verify_axioms changedFn_sound
+#trjitt_verify_axioms differOvFn_sound
+#trjitt_verify_axioms changedOvFn_sound
 #trjitt_verify_axioms leastFn_sound
 #trjitt_verify_axioms mostFn_sound
 #trjitt_verify_axioms payerFn_sound

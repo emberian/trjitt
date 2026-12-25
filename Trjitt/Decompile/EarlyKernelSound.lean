@@ -313,6 +313,121 @@ theorem first_take {t : Tx} {q : Look (Option (Change × Receipt))} (hq : Runs t
     obtain ⟨i, hi, rfl⟩ := hN.every g hg
     exact hN.names i hi (changed_payer h i hi fun e' => e (by rw [e']))) rest yes
 
+/-! ## Overlay-fed inputs (uncommitted predecessor chaining and cross-block sysvar prediction) -/
+
+theorem differOv_spec (name now ovEq : ByteArray) (n : UInt64) : ∀ (k : Nat) (i : UInt64), n.toNat - i.toNat = k →
+    (differOv name now ovEq n i = none_ ∧ ∀ j : UInt64, i ≤ j → j < n → acctOk name now ovEq j = true) ∨
+      (i ≤ differOv name now ovEq n i ∧ differOv name now ovEq n i < n ∧ acctOk name now ovEq (differOv name now ovEq n i) = false ∧
+        ∀ j : UInt64, i ≤ j → j < differOv name now ovEq n i → acctOk name now ovEq j = true) := by
+  intro k
+  induction k with
+  | zero =>
+    intro i hk
+    have hn : ¬ i < n := fun h => by have := UInt64.lt_iff_toNat_lt.mp h; omega
+    rw [differOv, dite_eq_right hn]
+    refine .inl ⟨rfl, fun j h1 h2 => ?_⟩
+    rw [UInt64.le_iff_toNat_le] at h1; rw [UInt64.lt_iff_toNat_lt] at h2 hn; omega
+  | succ k ih =>
+    intro i hk
+    have hi : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    have hs := succ_toNat hi
+    rw [differOv, dite_eq_left hi]
+    cases hok : acctOk name now ovEq i with
+    | true =>
+      rw [ite_eq_left rfl]
+      have step : ∀ j : UInt64, i ≤ j → j = i ∨ i + 1 ≤ j := fun j h => by
+        rw [UInt64.le_iff_toNat_le] at h
+        by_cases e : j.toNat = i.toNat
+        · exact .inl (UInt64.toNat_inj.mp e)
+        · exact .inr (UInt64.le_iff_toNat_le.mpr (by omega))
+      rcases ih (i + 1) (by omega) with ⟨h1, h2⟩ | ⟨h1, h2, h3, h4⟩
+      · exact .inl ⟨h1, fun j a1 a2 => (step j a1).elim (fun e => e ▸ hok) fun e => h2 j e a2⟩
+      · refine .inr ⟨?_, h2, h3, fun j a1 a2 => (step j a1).elim (fun e => e ▸ hok) fun e => h4 j e a2⟩
+        rw [UInt64.le_iff_toNat_le] at h1 ⊢; omega
+    | false =>
+      rw [ite_eq_right (by decide)]
+      refine .inr ⟨UInt64.le_refl _, hi, hok, fun j h1 h2 => ?_⟩
+      rw [UInt64.le_iff_toNat_le] at h1; rw [UInt64.lt_iff_toNat_lt] at h2; omega
+
+theorem changedOv_none {name now ovEq : ByteArray} {n : UInt64} :
+    changedOv name now ovEq n = none_ ↔ ∀ i : UInt64, i < n → acctOk name now ovEq i = true := by
+  have zero : ∀ i : UInt64, i = 0 ∨ 1 ≤ i := fun i => by
+    by_cases e : i.toNat = 0
+    · exact .inl (UInt64.toNat_inj.mp e)
+    · exact .inr (UInt64.le_iff_toNat_le.mpr (by simp only [UInt64.reduceToNat]; omega))
+  have pos : ∀ i : UInt64, i < n → n ≠ 0 := fun i h e => by
+    have := UInt64.lt_iff_toNat_lt.mp h; rw [e] at this; simp at this
+  unfold changedOv
+  dsimp only
+  rcases differOv_spec name now ovEq n _ 1 rfl with ⟨h1, h2⟩ | ⟨h1, h2, h3, h4⟩
+  · rw [h1, ite_eq_right (by simp)]
+    by_cases hc : (n != 0 && !acctOk name now ovEq 0) = true
+    · rw [ite_eq_left hc]
+      simp only [Bool.and_eq_true, bne_iff_ne, Bool.not_eq_true'] at hc
+      refine ⟨fun h => by simp [none_] at h, fun h => ?_⟩
+      have h0 : (0 : UInt64) < n := by
+        rw [UInt64.lt_iff_toNat_lt]
+        have : n.toNat ≠ 0 := fun e => hc.1 (UInt64.toNat_inj.mp e)
+        simp only [UInt64.reduceToNat]; omega
+      have := h 0 h0
+      rw [hc.2] at this; cases this
+    · rw [ite_eq_right hc]
+      refine ⟨fun _ i hi => (zero i).elim (fun e => ?_) fun e => h2 i e hi, fun _ => rfl⟩
+      subst e
+      simp only [Bool.and_eq_true, bne_iff_ne, Bool.not_eq_true', not_and] at hc
+      cases h0 : acctOk name now ovEq 0
+      · exact absurd h0 (hc (pos _ hi))
+      · rfl
+  · have := none_top _ _ h2
+    rw [ite_eq_left (by simpa using this)]
+    exact ⟨fun h => absurd h this, fun h => by have := h _ h2; rw [h3] at this; cases this⟩
+
+theorem changedOv_payer {name now ovEq : ByteArray} {n : UInt64} (h : changedOv name now ovEq n = 0) :
+    ∀ i : UInt64, i < n → i ≠ 0 → acctOk name now ovEq i = true := by
+  intro i hi h0
+  unfold changedOv at h
+  dsimp only at h
+  have h1i : (1 : UInt64) ≤ i := UInt64.le_iff_toNat_le.mpr (by
+    have : i.toNat ≠ 0 := fun e => h0 (UInt64.toNat_inj.mp e)
+    simp only [UInt64.reduceToNat]; omega)
+  rcases differOv_spec name now ovEq n _ 1 rfl with ⟨_, h2⟩ | ⟨h1, h2, h3, h4⟩
+  · exact h2 i h1i hi
+  · rw [ite_eq_left (by simpa using none_top _ _ h2)] at h
+    rw [h, UInt64.le_iff_toNat_le] at h1; simp at h1
+
+/-- **What the tables of names and overlay witnesses say.** Each account `i` either came from `accdb` (verified by version name equality) or from an uncommitted overlay / predicted sysvar (`word name i = overlay_`, verified by exact content witness `word ovEq i ≠ 0`). -/
+structure NamedOv (t : Tx) (key : UInt64 → Nat) (name now ovEq : ByteArray) (n : UInt64) (A B : Bank) : Prop where
+  every : ∀ g, t.names g = true → ∃ i, i < n ∧ key i = g
+  names : ∀ i, i < n → word name i ≠ overlay_ → word name i = word now i → B (key i) = A (key i)
+  overlays : ∀ i, i < n → word name i = overlay_ → word ovEq i ≠ 0 → B (key i) = A (key i)
+
+theorem NamedOv.eq_of_ok {t : Tx} {key : UInt64 → Nat} {name now ovEq : ByteArray} {n : UInt64} {A B : Bank}
+    (hN : NamedOv t key name now ovEq n A B) {i : UInt64} (hi : i < n) (hok : acctOk name now ovEq i = true) :
+    B (key i) = A (key i) := by
+  unfold acctOk at hok
+  by_cases hov : word name i = overlay_
+  · rw [ite_eq_left (by simpa using hov)] at hok
+    exact hN.overlays i hi hov (by simpa using hok)
+  · rw [ite_eq_right (by simpa using hov)] at hok
+    exact hN.names i hi hov (by simpa using hok)
+
+/-- **`changedOv` answers that all accounts hold (by version name or overlay witness)**: the early run's images are exact. -/
+theorem all_take_ov {t : Tx} {q : Look (Option (Change × Receipt))} (hq : Runs t q) {key : UInt64 → Nat} {name now ovEq : ByteArray} {n : UInt64} {A B image : Bank} {r : Receipt}
+    (hN : NamedOv t key name now ovEq n A B) (hr : t.run A = some (image, r)) (h : changedOv name now ovEq n = none_) :
+    t.run B = some (fun g => if t.names g then image g else B g, r) :=
+  hq.take_named (fun g hg => by obtain ⟨i, hi, rfl⟩ := hN.every g hg; exact hN.eq_of_ok hi (changedOv_none.mp h i hi)) hr
+
+/-- **`changedOv` answers 0 and `payer` yes**: every non-payer account holds (by version name or overlay witness) and the fee payer shifts validly. -/
+theorem first_take_ov {t : Tx} {q : Look (Option (Change × Receipt))} (hq : Runs t q) {key : UInt64 → Nat} {name now ovEq : ByteArray} {n : UInt64} {A B : Bank} {c : Change} {r : Receipt}
+    (hN : NamedOv t key name now ovEq n A B) (hr : (q.run A fun _ => 0).val = some (c, r)) (h : changedOv name now ovEq n = 0) (hp : t.names (key 0) = true) {left : UInt64} {cs : List Check} {lo hi : UInt64}
+    (hn : Noted q A (key 0) left cs lo hi) (hw : c.wr (key 0) .lam = false) {same : Bool} (rest : same = true → ∀ a, a ≠ .lam → (B (key 0)).at a = (A (key 0)).at a)
+    (yes : payer same lo hi (B (key 0)).lam = true) :
+    ∃ image, t.run A = some (image, r) ∧ t.run B =
+      some (fun g => if g = key 0 then { image (key 0) with lam := balance (A (key 0)).lam left (B (key 0)).lam } else if t.names g then image g else B g, r) :=
+  payer_take hq hr hp hn hw (fun g hg e => by
+    obtain ⟨i, hi, rfl⟩ := hN.every g hg
+    exact hN.eq_of_ok hi (changedOv_payer h i hi fun e' => e (by rw [e']))) rest yes
+
 /-! ## The premises hold together -/
 
 namespace Witness
@@ -336,10 +451,14 @@ end Witness
 
 #trjitt_verify_axioms changed_none
 #trjitt_verify_axioms changed_payer
+#trjitt_verify_axioms changedOv_none
+#trjitt_verify_axioms changedOv_payer
 #trjitt_verify_axioms room_iff
 #trjitt_verify_axioms payer_take
 #trjitt_verify_axioms all_take
 #trjitt_verify_axioms first_take
+#trjitt_verify_axioms all_take_ov
+#trjitt_verify_axioms first_take_ov
 #trjitt_verify_axioms Witness.taken
 
 end Trjitt.Decompile.EarlyKernel

@@ -9,10 +9,12 @@
  *     store them so, with trjitt_early_balance(start, left, balance now) for the fee payer;
  *   else run the transaction.
  *
- * `all_take` and `first_take` in Trjitt/Decompile/EarlyKernelSound.lean: this is what running it now gives. The caller
- * answers for the rest, which is `Named` and `Noted` there and `VersionTurn` in EarlyHost.lean:
- *   - an account with the same name is the same account, and all that the run read is an account in the table or fixed for
- *     the block. The status cache and the limits of the block are asked at the turn;
+ * `all_take` / `first_take` (and `all_take_ov` / `first_take_ov` for overlay-fed inputs with name[i] == UINT64_MAX - 1)
+ * in Trjitt/Decompile/EarlyKernelSound.lean: this is what running it now gives. The caller answers for the rest, which is
+ * `Named` / `NamedOv` and `Noted` there and `VersionTurn` in EarlyHost.lean:
+ *   - an account with the same name is the same account, an overlay-fed account with ov_eq[i] != 0 is byte-for-byte equal
+ *     to the account now, and all that the run read is an account in the table or fixed for the block. The status cache and
+ *     the limits of the block are asked at the turn;
  *   - every question about the fee payer's balance is in the room, and so is everything else that saw it, a line in a log
  *     among it. A question that every balance answers alike, such as whether two sums that both have it in them are equal,
  *     need not be;
@@ -50,6 +52,43 @@ static inline uint64_t trjitt_early_changed(uint64_t const *name, uint64_t const
     } else {
         if (n != 0ULL) {
             if (name[0ULL] != now[0ULL]) {
+                return 0ULL;
+            } else {
+                return 18446744073709551615ULL;
+            }
+        } else {
+            return 18446744073709551615ULL;
+        }
+    }
+}
+
+/* Like trjitt_early_differ, but an entry with name[j] == UINT64_MAX - 1 (overlay-fed from an uncommitted predecessor or
+ * predicted sysvar) holds iff ov_eq[j] != 0. */
+static inline uint64_t trjitt_early_differ_ov(uint64_t const *name, uint64_t const *now, uint64_t const *ov_eq, uint64_t n, uint64_t i) {
+    for (;;) {
+        if (i < n) {
+            if ((name[i] == 18446744073709551614ULL) ? (ov_eq[i] != 0ULL) : (name[i] == now[i])) {
+                const uint64_t _next_i = i + 1ULL;
+                i = _next_i;
+                continue;
+            } else {
+                return i;
+            }
+        } else {
+            return 18446744073709551615ULL;
+        }
+    }
+}
+
+/* Which of the n accounts (some possibly overlay-fed with name[i] == UINT64_MAX - 1 and witness ov_eq[i]) does not hold.
+ * 0 only if the fee payer is the only one. UINT64_MAX: every account holds (`all_take_ov` / `first_take_ov`). */
+static inline uint64_t trjitt_early_changed_ov(uint64_t const *name, uint64_t const *now, uint64_t const *ov_eq, uint64_t n) {
+    const uint64_t i = trjitt_early_differ_ov(name, now, ov_eq, n, 1ULL);
+    if (i != 18446744073709551615ULL) {
+        return i;
+    } else {
+        if (n != 0ULL) {
+            if (!((name[0ULL] == 18446744073709551614ULL) ? (ov_eq[0ULL] != 0ULL) : (name[0ULL] == now[0ULL]))) {
                 return 0ULL;
             } else {
                 return 18446744073709551615ULL;

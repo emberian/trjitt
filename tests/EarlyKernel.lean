@@ -84,12 +84,24 @@ def tables : G String := do
   let answer := match diff.filter (· ≠ 0), diff with | i :: _, _ => i | [], _ :: _ => 0 | [], [] => 2 ^ 64 - 1
   return s!"N {n}" ++ String.join ((a ++ b).map fun x => s!" {x}") ++ s!" {answer}"
 
+def tablesOv : G String := do
+  let n ← below 10
+  let ov : Nat := 2 ^ 64 - 2
+  let a ← (List.range n).mapM fun _ => do
+    if (← below 3) == 0 then return ov else below 3
+  let b ← a.mapM fun x => do if (← below 8) == 0 then below 3 else return x
+  let eq ← (List.range n).mapM fun _ => do if (← below 4) == 0 then return 0 else return 1
+  let ok := fun i => if a[i]! == ov then eq[i]! != 0 else a[i]! == b[i]!
+  let diff := (List.range n).filter fun i => !ok i
+  let answer := match diff.filter (· ≠ 0), diff with | i :: _, _ => i | [], _ :: _ => 0 | [], [] => 2 ^ 64 - 1
+  return s!"O {n}" ++ String.join ((a ++ b ++ eq).map fun x => s!" {x}") ++ s!" {answer}"
+
 def main (args : List String) : IO Unit := do
   let n := (args[1]?.bind String.toNat?).getD 20000
   let seed := ((args[2]?.bind String.toNat?).getD 1).toUInt64
   IO.FS.withFile args[0]! .write fun h => do
     let mut s := seed
     for i in List.range n do
-      let (l, s') := (if i % 4 == 3 then tables else run).run s
+      let (l, s') := (if i % 5 == 3 then tables else if i % 5 == 4 then tablesOv else run).run s
       s := s'
       h.putStrLn l

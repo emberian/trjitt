@@ -19,9 +19,26 @@ def word (b : @& ByteArray) (i : UInt64) : UInt64 := Sbpf.readU64LE b (8 * i.toN
 
 def none_ : UInt64 := 0xFFFFFFFFFFFFFFFF
 
+/-- Sentinel version name marking an account read from an uncommitted overlay or predicted sysvar rather than `accdb`. -/
+def overlay_ : UInt64 := 0xFFFFFFFFFFFFFFFE
+
+/-- Account `i` holds if either its committed version name is unchanged, or it was read from an overlay whose exact contents match. -/
+def acctOk (name now ovEq : @& ByteArray) (i : UInt64) : Bool :=
+  if word name i == overlay_ then word ovEq i != 0 else word name i == word now i
+
 /-- The first index from `i` on, and below `n`, at which the tables differ. -/
 def differ (a b : @& ByteArray) (n i : UInt64) : UInt64 :=
   if h : i < n then if word a i == word b i then differ a b n (i + 1) else i else none_
+termination_by n.toNat - i.toNat
+decreasing_by
+  have h1 := UInt64.lt_iff_toNat_lt.mp h
+  have h2 := n.toNat_lt
+  have : (i + 1).toNat = i.toNat + 1 := by rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt (by simp only [UInt64.reduceToNat]; omega)
+  omega
+
+/-- The first index from `i` on, and below `n`, at which an account does not hold (by version name or overlay content witness). -/
+def differOv (name now ovEq : @& ByteArray) (n i : UInt64) : UInt64 :=
+  if h : i < n then if acctOk name now ovEq i then differOv name now ovEq n (i + 1) else i else none_
 termination_by n.toNat - i.toNat
 decreasing_by
   have h1 := UInt64.lt_iff_toNat_lt.mp h
@@ -33,6 +50,11 @@ decreasing_by
 def changed (name now : @& ByteArray) (n : UInt64) : UInt64 :=
   let i := differ name now n 1
   if i != none_ then i else if n != 0 && word name 0 != word now 0 then 0 else none_
+
+/-- **Which of `n` accounts (some possibly overlay-fed) does not hold.** Account 0, the fee payer, is named only if it is the only one. All ones: every account holds. -/
+def changedOv (name now ovEq : @& ByteArray) (n : UInt64) : UInt64 :=
+  let i := differOv name now ovEq n 1
+  if i != none_ then i else if n != 0 && !acctOk name now ovEq 0 then 0 else none_
 
 /-- The least of the room after the question whether there is at least `x`, when there was `now`, `start` at the start of the run. -/
 @[export trjitt_early_least]

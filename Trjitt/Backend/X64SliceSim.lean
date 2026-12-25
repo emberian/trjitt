@@ -341,13 +341,14 @@ structure SliceEnv where
   win1Spilled  : Bool
   forceSlowWin : Bool
   xmm          : X64Xmm.Plan
+  memStart     : Option Nat := none
 
 /-- What `emitX64SliceBody` emits for the single slot `pc` from the cursor `b`: its loop run
     for one iteration. -/
 abbrev sliceOp (ir : PackedIrProg) (env : SliceEnv) (pc cuCur : Nat) (tk : EmitTasks)
     (b : CodeBuf) : EmitState :=
   emitX64SliceBody.go ir env.plan env.endPc env.blockMaxCu env.win0Spilled env.win1Spilled
-    env.forceSlowWin env.xmm pc cuCur 1 tk b
+    env.forceSlowWin env.xmm env.memStart pc cuCur 1 tk b
 
 theorem sliceOp_lddw {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : Nat} {tk : EmitTasks}
     {b : CodeBuf} {dst : Sbpf.Reg} {imm : UInt64} (hlt : pc < env.endPc)

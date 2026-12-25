@@ -1,5 +1,6 @@
 import Trjitt.Backend.ParallelEmit
 import Trjitt.Backend.X64DirectPro
+import Trjitt.Backend.X64MemCall
 import Trjitt.Backend.WindowEdges
 import Trjitt.Backend.X64Xmm
 import Trjitt.Backend.HostSim
@@ -184,6 +185,7 @@ structure ExitStubTask where
 inductive SharedStub where
   | singleton (write : Bool) (span : UInt32)
   | window (slot : UInt8) (write : Bool) (span : UInt32)
+  | mem (key : X64MemCall.Key) (deepest : UInt8)
   deriving BEq, Hashable, Inhabited
 
 /-- Target bindings, shared stubs and cold work survive runs of ordinary ALU ops intact. -/
@@ -289,8 +291,14 @@ def stubFor (st : EmitState) (key : SharedStub) : EmitState × UInt32 :=
     let (st, tid) := st.allocTarget
     match st with
     | ⟨⟨tgts, toffs, fds, fss, ess, cds, stubs, pool, hwl, hws⟩, cb⟩ =>
-      let load := match key with | .window _ false _ => true | _ => false
-      let store := match key with | .window _ true _ => true | _ => false
+      let load := match key with
+        | .window _ false _ => true
+        | .mem k _ => k.len == 0 && k.kind != .set
+        | _ => false
+      let store := match key with
+        | .window _ true _ => true
+        | .mem k _ => k.len == 0 && k.kind != .cmp
+        | _ => false
       (⟨⟨tgts, toffs, fds, fss, ess, cds, stubs.insert key tid,
         pool, hwl || load, hws || store⟩, cb⟩, tid)
 
@@ -886,7 +894,7 @@ def emitSsePubkey (b : CodeBuf) (wa wb : UInt8) (da db : UInt16) : CodeBuf :=
     `cuBefore` = CUs consumed before `pc` inside the enclosing block (`blockMaxCu` pre-deducted at entry). -/
 def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView)
     (blockMaxCu cuBefore : Nat) (win0Spilled win1Spilled : Bool) (forceSlowWin : Bool := false)
-    (redirect : Option (UInt32 × Bool) := none) :
+    (redirect : Option (UInt32 × Bool) := none) (memStart : Option Nat := none) :
     EmitState :=
   let conditional (b : CodeBuf) (cond : JmpCond) (id : UInt32) (refund : Nat) (off : UInt32) :=
     let cc := jmpCondToX64 cond
@@ -1051,12 +1059,20 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
     if tgtPc.toNat ≥ ir.numSlots || ir.getSlot tgtPc.toNat == .empty || pro == 0xFFFFFFFF then
       let (st, invTgt) := st.allocFaultStub pcU32 trapRefund .invalidCallTarget 0 faultKindUnsupported
       st.withCb fun b => emitJmpFixup b invTgt
+    else if trapRefund == 0 then
+      match memStart.bind (fun start => X64MemCall.callAt ir start pc) with
+      | some key =>
+        let deepest : UInt8 := (if cfg.maxCallDepth > 0 then cfg.maxCallDepth - 1 else 0).toUInt8
+        let (st, tid) := st.stubFor (.mem key deepest)
+        st.withCb fun b => emitCallFixup (emitMov32ri b rcx pcU32) tid
+      | none =>
+        st.withCb fun b => emitCallFixup (emitMov32ri b rcx pcU32) pro
     else
       st.withCb fun b =>
         let b := emitMov32ri b rcx pcU32
-        let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
+        let b := emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
         let b := emitCallFixup b pro
-        if trapRefund == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt trapRefund)
+        emitAlu64ri32 b .sub x64Cu (Int32.ofInt trapRefund)
   | .callReg reg =>
     -- Agave / `PackedSem` exact consensus order:
     -- (a) `callDepthExceeded` (`depth + 1 >= maxCallDepth`) BEFORE `vaddr` bounds!
@@ -1222,7 +1238,8 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
 /-- Emit straight-line ops `[startPc, endPc)` inside one `MachSlice`. -/
 def emitX64SliceBody (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (startPc endPc blockMaxCu cuStart : Nat)
-    (win0Spilled win1Spilled forceSlowWin : Bool) (xmm : X64Xmm.Plan := #[]) : EmitState :=
+    (win0Spilled win1Spilled forceSlowWin : Bool) (xmm : X64Xmm.Plan := #[])
+    (memStart : Option Nat := none) : EmitState :=
   -- Ordinary operations thread the cursor directly. Only operations that
   -- can schedule cold work or consult labels reassemble the full state.
   let rec go (pc cuCur fuel : Nat) (tasks : EmitTasks) (cb : CodeBuf) : EmitState :=
@@ -1237,7 +1254,7 @@ def emitX64SliceBody (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
         let step (out : CodeBuf) := go next cu fuel' tasks out
         let slow (_ : Unit) :=
           let ⟨ts, out⟩ := emitX64Op ir plan ⟨tasks, cb⟩ pc op blockMaxCu cuCur
-            win0Spilled win1Spilled forceSlowWin
+            win0Spilled win1Spilled forceSlowWin none memStart
           go next cu fuel' ts out
         match op with
         | .fastFrameStoreReg .b8 src off =>
@@ -1419,7 +1436,7 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
   let h := X64Xmm.hint xmm sPc
   match sl.kind with
   | .plain =>
-    emitX64SliceBody ir plan st sPc ePc bMax cuBef false false false xmm
+    emitX64SliceBody ir plan st sPc ePc bMax cuBef false false false xmm (some blk.startPc.toNat)
   | .guarded1 g0 =>
     let single := route.isNone && body.isNone && h.repair.isEmpty && X64Xmm.singletonHead ir sPc ePc
     let refund := bMax - (cuBef + 1)
@@ -1429,7 +1446,7 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
       let st := st.withCb fun b =>
         let b := emitX64WinStart b rdx g0.baseReg g0.minOff
         emitCallFixup (emitMov32ri b rcx (packColdArgs sl.startPc refund.toUInt32)) tid
-      emitX64SliceBody ir plan (saveWindows st h) sPc ePc bMax cuBef false false false xmm
+      emitX64SliceBody ir plan (saveWindows st h) sPc ePc bMax cuBef false false false xmm (some blk.startPc.toNat)
     else
     let stop := if single then sPc + 1 else ePc
     let (sc0, sc1) := sliceClobbersWinRegs ir sPc stop
@@ -1450,7 +1467,7 @@ def emitX64Slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
       startPc := sl.startPc, endPc := stop.toUInt32, cuConsumedBefore := sl.cuConsumedBefore,
       rejoinTgt := rejoinTgt
     }
-    if single then emitX64SliceBody ir plan st stop ePc bMax (cuBef+1) false false false xmm
+    if single then emitX64SliceBody ir plan st stop ePc bMax (cuBef+1) false false false xmm (some blk.startPc.toNat)
     else st
   | .guarded2 g0 g1 =>
     let (sc0, sc1) := sliceClobbersWinRegs ir sPc ePc
@@ -1530,7 +1547,7 @@ def emitOrdinaryBlock (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
   -- Emit all slices of `blk` (or direct body if `blk.slices` is empty).
   let st :=
     if blk.slices.isEmpty then
-      emitX64SliceBody ir plan st startPc blk.endPc.toNat blk.blockMaxCu.toNat 0 false false false xmm
+      emitX64SliceBody ir plan st startPc blk.endPc.toNat blk.blockMaxCu.toNat 0 false false false xmm (some startPc)
     else
       blk.slices.foldl (fun acc sl =>
         if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } body route xmm
@@ -2175,6 +2192,10 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
       match key with
       | .singleton wr span => s := emitSingleton s wr span
       | .window slot wr span => s := emitProbe s slot wr span
+      | .mem k deepest =>
+        s := s.withCb fun b =>
+          X64MemCall.emit b k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
+            (s.targets.directProFor k.callee.toNat)
     s := s.markTargetHere depthFault
     return s.withCb fun b =>
       let b := emitAlu64ri32 b .add rsp 8

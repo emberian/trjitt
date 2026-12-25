@@ -154,6 +154,10 @@ def sharedNext (key : SharedStub) (tid : UInt32) (s : EmitState) : EmitState :=
   match key with
   | .singleton wr span => emitSingleton s wr span
   | .window slot wr span => emitProbe s slot wr span
+  | .mem k deepest =>
+    s.withCb fun b =>
+      X64MemCall.emit b k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
+        (s.targets.directProFor k.callee.toNat)
 
 def sharedPhase (st : EmitState) : EmitState :=
   let s := (stubList st).foldl (fun s kt => sharedNext kt.1 kt.2 s) st

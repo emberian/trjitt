@@ -1,4 +1,5 @@
 import Trjitt.Backend.X64DriverWalk
+import Trjitt.Backend.X64MemCallEmit
 
 /-!
 # The growth law for emitter states: ops, slices and blocks
@@ -225,31 +226,24 @@ instance grew_emitX64FusedAndTest {b₀ : CodeBuf} (b : CodeBuf) (is32 isImm : B
 /-- Every arm of `emitX64Op` satisfies the growth law. -/
 instance grew_emitX64Op {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (pc : Nat) (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool)
-    (redirect : Option (UInt32 × Bool)) [Grew b₀ st.cb] :
-    Grew b₀ (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect).cb := by
+    (redirect : Option (UInt32 × Bool)) (memStart : Option Nat := none) [Grew b₀ st.cb] :
+    Grew b₀ (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart).cb := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
-    | (split
-       · split <;> infer_instance
-       · split
-         · split <;> infer_instance
-         · split
-           · split
-             · split
-               · generalize hX : Id.run _ = X
-                 have hG : Grew b₀ X.cb := by
-                   rw [← hX]
-                   show Grew b₀ (forIn _ _ _ : Id EmitState).run.cb
-                   grew_loop
-                 infer_instance
-               · infer_instance
-             · infer_instance
-           · infer_instance)
+    | ((repeat' split) <;> first
+        | infer_instance
+        | (generalize hX : Id.run _ = X
+           have hG : Grew b₀ X.cb := by
+             rw [← hX]
+             show Grew b₀ (forIn _ _ _ : Id EmitState).run.cb
+             grew_loop
+           infer_instance))
 
 theorem grows_emitX64Op (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) (op : IrOpView)
-    (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) :
-    Grows fun st => emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect :=
+    (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (memStart : Option Nat := none) :
+    Grows fun st => emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart :=
   fun _ => inferInstance
 
 /-! ## The slice loop -/
@@ -281,14 +275,14 @@ theorem grew_goE {b₀ : CodeBuf} (ir : PackedIrProg) (env : SliceEnv) :
 
 instance grew_emitX64SliceBody {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
-    [h : Grew b₀ st.cb] :
-    Grew b₀ (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm).cb := by
+    (memStart : Option Nat := none) [h : Grew b₀ st.cb] :
+    Grew b₀ (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart).cb := by
   rw [emitX64SliceBody_eq]
-  exact grew_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm⟩ _ _ _ _ _ h
+  exact grew_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _ h
 
 theorem grows_emitX64SliceBody (ir : PackedIrProg) (plan : MachPlan) (sPc ePc bMax cuStart : Nat)
-    (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) :
-    Grows fun st => emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm :=
+    (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) (memStart : Option Nat := none) :
+    Grows fun st => emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart :=
   fun _ => inferInstance
 
 /-! ## Folds over emitter states -/

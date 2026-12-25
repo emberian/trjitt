@@ -548,6 +548,15 @@ import Trjitt.Backend.X64MemFront
 import Trjitt.Backend.X64MemCycle
 import Trjitt.Backend.X64MemFrontEmit
 import Trjitt.Backend.X64MemServe
+import Trjitt.Backend.X64MemCall
+import Trjitt.Backend.X64MemCallEmit
+import Trjitt.Backend.X64MemCallAsm
+import Trjitt.Backend.X64MemCallVals
+import Trjitt.Backend.X64MemCallFind
+import Trjitt.Backend.X64MemCallBodies
+import Trjitt.Backend.X64MemCallWhole
+import Trjitt.Backend.X64MemCallExec
+import Trjitt.Backend.X64MemCallSim
 import Trjitt.Backend.X64FrontImage
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64WindowCache

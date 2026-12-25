@@ -267,8 +267,8 @@ instance tidy_emitAluAt {s : EmitState} (st : EmitState) (ver : Version) (pc : U
     Tidy s (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := h.trans (tidy_aluAt ..)
 
 theorem tidy_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (bmax cuB : Nat)
-    (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) :
-    Tidy st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect) := by
+    (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) (memStart : Option Nat) :
+    Tidy st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -277,8 +277,9 @@ theorem tidy_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat
         | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance tidy_emitX64Op {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) [h : Tidy s st] :
-    Tidy s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect) := h.trans (tidy_op ..)
+    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (memStart : Option Nat := none) [h : Tidy s st] :
+    Tidy s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := h.trans (tidy_op ..)
 
 theorem tidy_sliceOp (ir : PackedIrProg) (env : SliceEnv) (pc cu : Nat) (tk : EmitTasks) (b : CodeBuf) :
     Tidy ⟨tk, b⟩ (sliceOp ir env pc cu tk b) := by
@@ -309,10 +310,11 @@ theorem tidy_goE (ir : PackedIrProg) (env : SliceEnv) : ∀ (fuel pc cu : Nat) (
     · rw [go_done ir env pc cu (fuel + 1) tk b (by omega)]; exact .refl _
 
 instance tidy_body {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) [h : Tidy s st] :
-    Tidy s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm) := by
+    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (memStart : Option Nat := none) [h : Tidy s st] :
+    Tidy s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := by
   rw [emitX64SliceBody_eq]
-  exact h.trans (tidy_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm⟩ _ _ _ _ _)
+  exact h.trans (tidy_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
 
 /-! ## Windows -/
 

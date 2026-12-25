@@ -92,18 +92,18 @@ theorem flags_guardOut (s : EmitState) (sl : MachSlice) (g0 : WindowGuardPlan) (
 
 /-- What every step of the emission satisfies, the rest of a block satisfies. -/
 theorem Chain.lift {R : EmitState → EmitState → Prop} (refl : ∀ s, R s s) (trans : ∀ {s t u}, R s t → R t u → R s u)
-    (slot : ∀ s pc cu, R s (slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s))
+    (slot : ∀ s pc cu ms, R s (slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s ms))
     (code : ∀ (s : EmitState) f, R s (s.withCb f)) (stub : ∀ (s : EmitState) k, R s (s.stubFor k).1)
     (guards : ∀ s sl g0 g1, R s (guardOut ir plan i s sl g0 g1))
     {Q : Nat → IrOpView → Prop} {s e : EmitState} {pc cu pcE cuE : Nat} (h : Chain ir plan i fast Q s pc cu e pcE cuE) : R s e := by
   induction h with
   | nil => exact refl _
-  | slot _ _ _ _ ih => exact trans (slot _ _ _) ih
+  | slot _ _ _ _ ih => exact trans (slot _ _ _ _) ih
   | item _ hi _ ih =>
     refine trans ?_ ih
     cases hi with
     | lone sl g h =>
-      refine trans ?_ (slot _ _ _)
+      refine trans ?_ (slot _ _ _ _)
       unfold loneIn saveWindows
       split
       · exact trans (stub _ _) (code _ _)
@@ -140,7 +140,7 @@ theorem leaves_behind {s e : EmitState} {Q : Nat → IrOpView → Prop} {pc cu p
     clear ht
     induction h with
     | nil => exact .refl _ _
-    | @slot s e pc cu _ _ _ _ _ _ ih => exact (inferInstance : Leaves [] s (slotOut _ _ _ _ _ _ _ s)).trans (ih (by omega))
+    | @slot s e pc cu _ _ _ _ _ _ ih => exact (inferInstance : Leaves [] s (slotOut _ _ _ _ _ _ _ s _)).trans (ih (by omega))
     | item _ hi _ ih =>
       refine Leaves.trans ?_ (ih (by have := hi.span.1; omega))
       cases hi with
@@ -165,12 +165,12 @@ structure After (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (s : EmitState) 
 theorem after_of_rest {s e : EmitState} {Q : Nat → IrOpView → Prop} {pc cu pcE cuE : Nat}
     (h : Chain ir plan i fast Q s pc cu e pcE cuE) (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s)
     (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e) : After ir plan i s where
-  leaves := (Chain.lift (R := Leaves (bodyIds ir plan i)) (.refl _) (fun h h' => h.trans h') (fun _ _ _ => inferInstance) (fun _ _ => inferInstance)
+  leaves := (Chain.lift (R := Leaves (bodyIds ir plan i)) (.refl _) (fun h h' => h.trans h') (fun _ _ _ _ => inferInstance) (fun _ _ => inferInstance)
     (fun _ _ => inferInstance) (fun s sl g0 g1 => leaves_guardOut s sl g0 g1 fun _ h => slBody_mem ir plan i h) h).trans (by
       rw [ht]; unfold blockTail; infer_instance)
-  tidy := (Chain.lift (R := Tidy) .refl (fun h h' => h.trans h') (fun _ _ _ => inferInstance) (fun _ _ => inferInstance)
+  tidy := (Chain.lift (R := Tidy) .refl (fun h h' => h.trans h') (fun _ _ _ _ => inferInstance) (fun _ _ => inferInstance)
     (fun _ _ => inferInstance) tidy_guardOut h).trans (by rw [ht]; unfold blockTail; infer_instance)
-  flags := (Chain.lift (R := Flags) .refl (fun h h' => h.trans h') (fun _ _ _ => inferInstance) (fun _ _ => inferInstance)
+  flags := (Chain.lift (R := Flags) .refl (fun h h' => h.trans h') (fun _ _ _ _ => inferInstance) (fun _ _ => inferInstance)
     (fun _ _ => inferInstance) flags_guardOut h).trans (by rw [ht]; unfold blockTail; infer_instance)
   walk := (h.walk w).trans (by rw [ht]; unfold blockTail; infer_instance)
 

@@ -521,7 +521,7 @@ theorem close_moves (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.si
       rwa [hop.stride.1] at this
     rw [← hen] at hS
     rw [ee] at ext tk tx w2 hS
-    exact transfer_moves X hi (m := (mt, m.2)) (cu := 0) (bmax := 1) hd hE hop rfl h0 hcold hT St.good.wf ext tk tx rfl (.copy i j hi hj w2 hS hen) G hL
+    exact transfer_moves X hi (m := (mt, m.2)) (cu := 0) (bmax := 1) hd hE hop rfl h0 hcold hT St.good.wf ext tk tx rfl (.copy i j hi hj w2 hS hen) G hL (fun _ h => nomatch h) (fun _ h => nomatch h)
   · rw [ee] at ext tx
     have trap : ∀ {vm' : VmState}, slotOut ir (hotPlan (drvInp plan)) 1 false false st.vm.pc 0 (tick s st.vm.pc) =
           ((tick s st.vm.pc).allocFaultStub st.vm.pc.toUInt32 (refundOf 1 0) .invalidCallTarget 0 faultKindUnsupported).1.withCb (fun b => emitJmpFixup b

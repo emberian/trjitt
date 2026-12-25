@@ -48,12 +48,12 @@ open Trjitt.Backend.Arm64SliceSim (ContPath)
 abbrev goE (ir : PackedIrProg) (env : SliceEnv) (pc cu fuel : Nat) (tk : EmitTasks)
     (b : CodeBuf) : EmitState :=
   emitX64SliceBody.go ir env.plan env.endPc env.blockMaxCu env.win0Spilled env.win1Spilled
-    env.forceSlowWin env.xmm pc cu fuel tk b
+    env.forceSlowWin env.xmm env.memStart pc cu fuel tk b
 
 theorem emitX64SliceBody_eq (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) :
-    emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm =
-      goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm⟩ sPc cuStart (ePc - sPc + 1) st.toEmitTasks
+    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) (memStart : Option Nat) :
+    emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart =
+      goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ sPc cuStart (ePc - sPc + 1) st.toEmitTasks
         st.cb := rfl
 
 /-- **One iteration of the slice loop.** Below the slice end, the loop emits the slot at `pc`
@@ -458,7 +458,7 @@ theorem emitOrdinaryBlock_empty (ir : PackedIrProg) (plan : MachPlan) (st : Emit
     (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan)
     (hs : blk.slices.isEmpty = true) (hcost : 0 < blk.blockMaxCu.toNat) :
     emitOrdinaryBlock ir plan st blk (some ooc) kind body route xmm =
-      goE ir ⟨plan, blk.endPc.toNat, blk.blockMaxCu.toNat, false, false, false, xmm⟩
+      goE ir ⟨plan, blk.endPc.toNat, blk.blockMaxCu.toNat, false, false, false, xmm, some blk.startPc.toNat⟩
         blk.startPc.toNat 0 (blk.endPc.toNat - blk.startPc.toNat + 1) st.toEmitTasks
         (emitJccRelaxFixup (emitAlu64ri32 st.cb .sub x64Cu (Int32.ofUInt32 blk.blockMaxCu)) .l
           ooc) := by
@@ -477,7 +477,7 @@ theorem endsUnit_ja {ir : PackedIrProg} (plan : MachPlan) {pc : Nat} {off : Int1
 
 /-- The slice parameters of the single body of a block without explicit slices. -/
 abbrev blockEnv (plan : MachPlan) (blk : MachBlock) (xmm : X64Xmm.Plan) : SliceEnv :=
-  ⟨plan, blk.endPc.toNat, blk.blockMaxCu.toNat, false, false, false, xmm⟩
+  ⟨plan, blk.endPc.toNat, blk.blockMaxCu.toNat, false, false, false, xmm, some blk.startPc.toNat⟩
 
 /-- The cursor after the block's debit: the header mark, `sub r15, blockMaxCu`, `jl ooc`. -/
 abbrev debitBuf (st : EmitState) (blk : MachBlock) (ooc : UInt32) : CodeBuf :=

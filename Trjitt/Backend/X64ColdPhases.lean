@@ -306,6 +306,10 @@ theorem grown_stub (key : SharedStub) (tid : UInt32) :
     dsimp only
     exact (pooled (pooled hm (grown_alloc s)) (pooled (grown_codeP _ _ (Costs.mono (m := 384) inferInstance (by decide)))
       (grown_label _ _ _ (Costs.mono (m := 768) inferInstance (by decide))))).imp (fun h => h.mono (by decide)) id
+  | mem k deepest =>
+    exact (pooled hm (grown_codeP _ _
+      ⟨X64MemCall.memCall_size_le s.cb k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
+        (s.targets.directProFor k.callee.toNat)⟩)).imp (fun h => h.mono (by decide)) id
 
 local instance sameSize_patchI32 {x y : ByteArray} (k : Nat) (v : Int32) [h : SameSize x y] : SameSize x (CodeBuf.patchI32LE y k v) :=
   ⟨by unfold CodeBuf.patchI32LE; rw [CodeBuf.patchU32LE_size]; exact h.eq⟩

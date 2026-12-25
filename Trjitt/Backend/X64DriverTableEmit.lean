@@ -41,8 +41,8 @@ instance walk_emitAluAt {B : Nat} {s : EmitState} (st : EmitState) (ver : Versio
 /-- Every arm of `emitX64Op` binds only ids it allocated. -/
 instance walk_emitX64Op {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (pc : Nat) (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool)
-    (redirect : Option (UInt32 × Bool)) [Walk B s st] :
-    Walk B s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect) := by
+    (redirect : Option (UInt32 × Bool)) (memStart : Option Nat := none) [Walk B s st] :
+    Walk B s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -52,8 +52,9 @@ instance walk_emitX64Op {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : Ma
         | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance len_emitX64Op {s : EmitState} (st : EmitState) (ir : PackedIrProg) (plan : MachPlan) (pc : Nat)
-    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) [h : Len s st] :
-    Len s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect) := h.walk (B := 0) inferInstance
+    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (memStart : Option Nat := none) [h : Len s st] :
+    Len s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := h.walk (B := 0) inferInstance
 
 /-! ## The slice loop -/
 
@@ -94,14 +95,15 @@ theorem walk_goE {B : Nat} {s : EmitState} (ir : PackedIrProg) (env : SliceEnv) 
 
 instance walk_emitX64SliceBody {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
     (st : EmitState) (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
-    [h : Walk B s st] :
-    Walk B s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm) := by
+    (memStart : Option Nat := none) [h : Walk B s st] :
+    Walk B s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := by
   rw [emitX64SliceBody_eq]
-  exact walk_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm⟩ _ _ _ _ _ h
+  exact walk_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _ h
 
 instance len_emitX64SliceBody {s : EmitState} (st : EmitState) (ir : PackedIrProg) (plan : MachPlan)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) [h : Len s st] :
-    Len s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm) := h.walk (B := 0) inferInstance
+    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (memStart : Option Nat := none) [h : Len s st] :
+    Len s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := h.walk (B := 0) inferInstance
 
 instance len_fst_ite {s : EmitState} {α : Type} {c : Prop} [Decidable c] {p q : EmitState × α}
     [h1 : Len s p.1] [h2 : Len s q.1] : Len s (if c then p else q).1 := by

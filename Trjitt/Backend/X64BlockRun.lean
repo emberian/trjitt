@@ -169,8 +169,8 @@ section Emission
 variable (ir : PackedIrProg) (plan : MachPlan) (bmax : Nat) (w0 w1 : Bool) (Q : Nat → IrOpView → Prop)
 
 /-- The state behind slot `pc`, emitted from `s` with `cu` units of the block debit used. -/
-abbrev slotOut (pc cu : Nat) (s : EmitState) : EmitState :=
-  emitX64Op ir plan s pc (ir.getSlot pc) bmax cu w0 w1 false none
+abbrev slotOut (pc cu : Nat) (s : EmitState) (memStart : Option Nat := none) : EmitState :=
+  emitX64Op ir plan s pc (ir.getSlot pc) bmax cu w0 w1 false none memStart
 
 /-- `len` slots emitted one after the other, from state `s` at `pc` with `cu` units used to state `e`
     at `pcE` with `cuE` units used. -/
@@ -240,12 +240,12 @@ theorem slots_of_run {G : Frag} {env : SliceEnv} (hG : EmittedByOp G ir env)
 
 /-- `emitX64SliceBody` over a run is a `Slots` run from the state it is entered with. -/
 theorem sliceBody_slots {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {sPc ePc : Nat} (s : EmitState)
-    (hr : Run (blockFrag fast F) ir ⟨plan, ePc, bmax, w0, w1, false, xmm⟩ sPc cu pcE cuE len)
+    (hr : Run (blockFrag fast F) ir ⟨plan, ePc, bmax, w0, w1, false, xmm, none⟩ sPc cu pcE cuE len)
     (hend : ePc ≤ pcE) :
     Slots ir plan bmax w0 w1 (InBlock fast F xmm ePc) s sPc cu
       (emitX64SliceBody ir plan s sPc ePc bmax cu w0 w1 false xmm) pcE cuE len := by
   rw [emitX64SliceBody_eq]
-  exact slots_of_run (env := ⟨plan, ePc, bmax, w0, w1, false, xmm⟩) (blockFrag_emitted rfl) hr hend _ s (by simp only; omega)
+  exact slots_of_run (env := ⟨plan, ePc, bmax, w0, w1, false, xmm, none⟩) (blockFrag_emitted rfl) hr hend _ s (by simp only; omega)
 
 /-! ## Where the run sits in the final buffer -/
 
@@ -536,12 +536,12 @@ theorem slot_step {xmm : X64Xmm.Plan} (X : BlockCtx ver ir L T bmax)
     have hn : bmax - cu = bmax - min bmax (cu + 1) + 1 := by omega
     rw [hn] at hrel hfund
     have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded hfund
-    have eS := sliceOp_block (ir := ir) (env := ⟨plan, st.vm.pc + 1, bmax, w0, w1, false, xmm⟩) (cu := cu)
+    have eS := sliceOp_block (ir := ir) (env := ⟨plan, st.vm.pc + 1, bmax, w0, w1, false, xmm, none⟩) (cu := cu)
       (fast := fast) (F := F) ⟨tk, b⟩ (Nat.lt_succ_self _) rfl (by rw [hopv]; exact .ja off)
     rw [hopv] at eS
     have t := ht (jumpTargetPc st.vm.pc off)
     have h := sim_ja_emitted a env.code.base (sys := sys)
-      (env := ⟨plan, st.vm.pc + 1, bmax, w0, w1, false, xmm⟩) (tk := tk) (cuCur := cu) hcu hlt
+      (env := ⟨plan, st.vm.pc + 1, bmax, w0, w1, false, xmm, none⟩) (tk := tk) (cuCur := cu) hcu hlt
       (Nat.lt_succ_self _) C.cold hopv (by show bmax - min bmax (cu + 1) < 2 ^ 31; omega) hrel G.wf I.wf
       (by rw [eS]; exact ext) P.buf t.lt t.valid
       (fun hne => by

@@ -90,8 +90,8 @@ theorem callImm_emits {t : UInt32}
         if R == 0 then site b else emitAlu64ri32 (site b) .sub x64Cu (Int32.ofInt R) := by
     show (if (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty || st.targets.directProFor t.toNat == 0xFFFFFFFF) = true then _
       else _) = _
-    rw [hvalid]
-    rfl
+    simp only [hvalid, Option.bind_none, Bool.false_eq_true, ↓reduceIte]
+    split <;> (rename_i h; simp only [R, refundOf, site, h, Bool.false_eq_true, ↓reduceIte])
   rw [e, withCb_cb]
   exact (callSite_emits st.cb pc.toUInt32 _ R).trans (callBack_emits _ R)
 

@@ -151,8 +151,8 @@ instance leaves_emitAluAt {L : List Nat} {s : EmitState} (st : EmitState) (ver :
     Leaves L s (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := h.trans (leaves_aluAt ..)
 
 theorem leaves_op (L : List Nat) (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (bmax cuB : Nat)
-    (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) :
-    Leaves L st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect) := by
+    (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) (memStart : Option Nat) :
+    Leaves L st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -161,8 +161,9 @@ theorem leaves_op (L : List Nat) (ir : PackedIrProg) (plan : MachPlan) (st : Emi
         | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance leaves_emitX64Op {L : List Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) [h : Leaves L s st] :
-    Leaves L s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect) := h.trans (leaves_op ..)
+    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (memStart : Option Nat := none) [h : Leaves L s st] :
+    Leaves L s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := h.trans (leaves_op ..)
 
 theorem leaves_sliceOp (L : List Nat) (ir : PackedIrProg) (env : SliceEnv) (pc cu : Nat) (tk : EmitTasks) (b : CodeBuf) :
     Leaves L ⟨tk, b⟩ (sliceOp ir env pc cu tk b) := by
@@ -193,10 +194,11 @@ theorem leaves_goE (L : List Nat) (ir : PackedIrProg) (env : SliceEnv) : ∀ (fu
     · rw [go_done ir env pc cu (fuel + 1) tk b (by omega)]; exact .refl L _
 
 instance leaves_body {L : List Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) [h : Leaves L s st] :
-    Leaves L s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm) := by
+    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (memStart : Option Nat := none) [h : Leaves L s st] :
+    Leaves L s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := by
   rw [emitX64SliceBody_eq]
-  exact h.trans (leaves_goE L ir ⟨plan, ePc, bMax, w0, w1, slow, xmm⟩ _ _ _ _ _)
+  exact h.trans (leaves_goE L ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
 
 instance leaves_clear {L : List Nat} {s : EmitState} (st : EmitState) (mask : UInt16) [h : Leaves L s st] : Leaves L s (clearWindows st mask) :=
   h.of_tasks (clearWindows_tasks st mask)

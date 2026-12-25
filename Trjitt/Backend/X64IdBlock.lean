@@ -263,6 +263,7 @@ theorem owes_sharedNext (key : SharedStub) (tid : UInt32) (st : EmitState) :
   cases key <;> dsimp only
   · exact (inferInstance : Owes 0 st (st.markTargetHere tid)).after (owes_singleton ..)
   · exact (inferInstance : Owes 0 st (st.markTargetHere tid)).after (owes_emitProbe ..)
+  · infer_instance
 
 theorem owes_shared (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Owes 0 st (sharedPhase ir inp st) := by
   unfold sharedPhase

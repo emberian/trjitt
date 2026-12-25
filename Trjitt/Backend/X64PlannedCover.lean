@@ -888,7 +888,7 @@ theorem covered_of_planned (wf : TargetIrWf ir) (flags : CallFlagsWf ir { cfg wi
   have F := wf.heads entry
   have hsz : (drvInp (buildMachPlan ir cfg)).headers.size = (buildMachPlan ir cfg).blocks.size := ofPlan_headers_size _
   have key := fun i hi => block_ok (cfg := cfg) wf F (i := i) hi
-  refine ⟨⟨wf, canon, entry, fits, ?_, fun i hi hp => ?_, fun h => wf.frameSafe (by simpa using h), fun i hi => (key i hi).1, fun hc => ?_⟩, fun i hi => (key i hi).2⟩
+  refine ⟨⟨wf, canon, entry, fits, ?_, fun i hi hp => ?_, fun h => wf.frameSafe (by simpa using h), fun h => by unfold fastOf; simp [h], fun i hi => (key i hi).1, fun hc => ?_⟩, fun i hi => (key i hi).2⟩
   · by_cases h0 : 0 < (buildMachPlan ir cfg).blocks.size
     · exact (view (cfg := cfg) wf F h0).front rfl
     · have : (buildMachPlan ir cfg).blocks.size = 0 := by omega

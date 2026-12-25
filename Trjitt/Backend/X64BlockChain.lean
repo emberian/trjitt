@@ -430,7 +430,8 @@ inductive Chain (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (fast : Bool) (Q
   | nil (s : EmitState) (pc cu : Nat) : Chain ir plan i fast Q s pc cu s pc cu
   | slot {s e : EmitState} {pc cu pcE cuE : Nat} (hE : pc < ((drvInp plan).block i).endPc.toNat) (hq : Q pc (ir.getSlot pc))
       (hlt : pc < ir.numSlots)
-      (hr : Chain ir plan i fast Q (slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s)
+      (hr : Chain ir plan i fast Q (slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s
+        (some ((drvInp plan).block i).startPc.toNat))
         (pc + (ir.getSlot pc).slotSpan) (cu + opCuMax (ir.getSlot pc)) e pcE cuE) : Chain ir plan i fast Q s pc cu e pcE cuE
   | item {s s' e : EmitState} {pc cu pc' cu' pcE cuE : Nat} (hE : pc' ≤ ((drvInp plan).block i).endPc.toNat)
       (h : WinItem ir plan i fast s pc cu s' pc' cu') (hr : Chain ir plan i fast Q s' pc' cu' e pcE cuE) :
@@ -452,7 +453,7 @@ theorem Chain.walk (h : Chain ir plan i fast Q s pc cu e pcE cuE) (w : Walk (fix
     Walk (fixedIds ir (drvInp plan)) s e := by
   induction h with
   | nil => exact Walk.refl _ _
-  | slot _ _ _ _ ih => exact (inferInstance : Walk _ _ (slotOut _ _ _ _ _ _ _ _)).trans (ih inferInstance)
+  | slot _ _ _ _ ih => exact (inferInstance : Walk _ _ (slotOut _ _ _ _ _ _ _ _ _)).trans (ih inferInstance)
   | item _ hi _ ih => exact (hi.from w).trans (ih (w.trans (hi.from w)))
 
 theorem Chain.cu_le (h : Chain ir plan i fast Q s pc cu e pcE cuE) : cu ≤ cuE := by
@@ -470,12 +471,19 @@ theorem Chain.done (h : Chain ir plan i fast Q s pc cu e pcE cuE) (hpc : ((drvIn
   | item hE hi => have := hi.span.1; omega
 
 theorem Slots.chain {Q' : Nat → IrOpView → Prop} {len : Nat}
-    (hQ : ∀ q op, Q' q op → q < ((drvInp plan).block i).endPc.toNat ∧ Q q op)
+    (hQ : ∀ q op, Q' q op → q < ((drvInp plan).block i).endPc.toNat ∧ Q q op ∧ ∀ t, op ≠ .callImm t)
     (h : Slots ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false Q' s pc cu e pcE cuE len) :
     Chain ir plan i fast Q s pc cu e pcE cuE := by
   induction h with
   | nil => exact .nil _ _ _
-  | cons hq hlt _ ih => exact .slot (hQ _ _ hq).1 (hQ _ _ hq).2 hlt ih
+  | @cons s _ pc cu _ _ _ hq hlt _ ih =>
+    have hnc := (hQ _ _ hq).2.2
+    have eq : slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s
+        (some ((drvInp plan).block i).startPc.toNat) =
+        slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false pc cu s := by
+      unfold slotOut
+      cases hop : ir.getSlot pc <;> first | exact absurd hop (hnc _) | rfl
+    exact .slot (hQ _ _ hq).1 (hQ _ _ hq).2.1 hlt (eq ▸ ih)
 
 end ChainFacts
 
@@ -510,13 +518,20 @@ inductive SlicesOk (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (fast : Bool)
       SlicesOk ir plan i fast Q (sl :: l) sl.startPc.toNat sl.cuConsumedBefore.toNat
 
 abbrev loneEnv (ir : PackedIrProg) (plan : MachPlan) (i e : Nat) : SliceEnv :=
-  ⟨hotPlan (drvInp plan), e, ((drvInp plan).block i).blockMaxCu.toNat, false, false, false, drvXmm ir (drvInp plan)⟩
+  ⟨hotPlan (drvInp plan), e, ((drvInp plan).block i).blockMaxCu.toNat, false, false, false, drvXmm ir (drvInp plan),
+    some ((drvInp plan).block i).startPc.toNat⟩
+
+/-- Like `EmittedByOp`, preserving `env.memStart`. -/
+def EmittedByOpMem (G : Frag) (ir : PackedIrProg) (env : SliceEnv) : Prop :=
+  ∀ (s : EmitState) (pc cu : Nat), pc < env.endPc → G ir env pc (ir.getSlot pc) →
+    sliceOp ir env pc cu s.toEmitTasks s.cb =
+      emitX64Op ir env.plan s pc (ir.getSlot pc) env.blockMaxCu cu env.win0Spilled env.win1Spilled false none env.memStart
 
 variable {Q : Nat → IrOpView → Prop}
 
 /-- A stretch of ordinary slots, as the slice loop emits it. -/
 theorem body_chain {e : Nat} (hn : e ≤ ir.numSlots) (hE : e ≤ ((drvInp plan).block i).endPc.toNat)
-    (hG : EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
+    (hG : EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu) :
     ∀ (fuel pc cu : Nat), e - pc < fuel → Strides ir pc e → (∀ q, Strides ir pc q → q < e → Simple ir plan fast Q q) →
     ∀ s : EmitState,
@@ -685,7 +700,7 @@ theorem blockCuSum_split {a b c : Nat} (h : Strides ir a c) (h1 : Strides ir a b
     rw [blockCuSum_of_lt ir (show a < c by omega), blockCuSum_of_lt ir (show a < b by omega), ih h' hb, Nat.add_assoc]
 
 theorem slice_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
-    (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
+    (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu) {sl : MachSlice} (h : SliceOk ir plan i fast Q sl)
     (hlt : sl.startPc.toNat < sl.endPc.toNat) (hE : sl.endPc.toNat ≤ ((drvInp plan).block i).endPc.toNat)
     (hs : Strides ir sl.startPc.toNat sl.endPc.toNat) (s : EmitState) :
@@ -732,7 +747,7 @@ theorem slice_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     exact .item (by omega) (.lone s sl g h) (body_chain (Nat.le_trans hE hn) hE (hG _) hmeta _ _ _ (by omega) hr hq _)
 
 theorem slices_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
-    (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
+    (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu) {l : List MachSlice} {pc cu : Nat}
     (h : SlicesOk ir plan i fast Q l pc cu) : ∀ s : EmitState,
     Chain ir plan i fast Q s pc cu (l.foldl (emitSl ir plan i) s) ((drvInp plan).block i).endPc.toNat
@@ -743,7 +758,7 @@ theorem slices_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
 
 /-- **A block without slices is a chain of ordinary slots behind its debit**, and `blockTail` closes the block. -/
 theorem plain_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
-    (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
+    (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
     (hs : ((drvInp plan).block i).slices.isEmpty = true) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
@@ -761,7 +776,7 @@ theorem plain_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤
 
 /-- **The slices of a block are a chain behind its debit**, and `blockTail` closes the block. -/
 theorem block_chain {ooc : UInt32} (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
-    (hG : ∀ e, EmittedByOp (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
+    (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
     (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
     (hs : ((drvInp plan).block i).slices.isEmpty = false) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)

@@ -58,10 +58,11 @@ theorem owes_goE (ir : PackedIrProg) (env : SliceEnv) : ∀ (fuel pc cu : Nat) (
     · rw [go_done ir env pc cu (fuel + 1) tk b (by omega)]; exact owes_refl 0 _
 
 instance owes_body {k : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) [h : Owes k s st] :
-    Owes k s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm) := by
+    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (memStart : Option Nat := none) [h : Owes k s st] :
+    Owes k s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := by
   rw [emitX64SliceBody_eq]
-  exact h.after (owes_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm⟩ _ _ _ _ _)
+  exact h.after (owes_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
 
 /-! ## Windows -/
 

@@ -77,7 +77,8 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
     (hr : Rest ir plan fast i (slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false
       sl.startPc.toNat sl.cuConsumedBefore.toNat (loneIn ir plan i s sl g)) (sl.startPc.toNat + 1)
       (sl.cuConsumedBefore.toNat + 1) e)
-    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e) (G : Guest ir plan fast sys vm0 vmE st m.2)
+    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e)
+    (hd : Strides ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat) (G : Guest ir plan fast sys vm0 vmE st m.2)
     (C : Cur arch a ir plan fast vmE (offAt ir plan s) (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat)
       sl.startPc.toNat st m.1.1) (hK : Certified arch a ir plan vmE st m.1.1) :
     (∃ (c : Nat) (st' : PackedIrState) (k : Nat) (m' : X64Arch.MachineState × HostSide), Goes ir sys c st st' ∧
@@ -85,7 +86,9 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
       Cur arch a ir plan fast vmE (offAt ir plan (slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat
         false false sl.startPc.toNat sl.cuConsumedBefore.toNat (loneIn ir plan i s sl g)))
         (((drvInp plan).block i).blockMaxCu.toNat - (sl.cuConsumedBefore.toNat + 1)) (sl.startPc.toNat + 1) st' m'.1.1 ∧
-      Certified arch a ir plan vmE st' m'.1.1) ∨
+      Certified arch a ir plan vmE st' m'.1.1 ∧
+      (X64MemCall.ValsHold ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat st.vm →
+        X64MemCall.ValsHold ir ((drvInp plan).block i).startPc.toNat (sl.startPc.toNat + 1) st'.vm)) ∨
     Moves arch a ir plan fast H vm0 st m := by
   obtain ⟨out, ho⟩ := h.op
   have hF := X.cov.fits
@@ -151,7 +154,10 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
       G.step hcuS (by rw [hpc]; exact hlt) C.cold (by rw [hpc]; exact lone_local ho) T
     rw [href] at g6a
     have g6 : LiveIn arch a ir plan vmE _ st' _ mt.1 := ⟨g6a, g6b, HL', gM⟩
-    refine .inl ⟨1, st', k, (mt, m.2), T.goes, g5, G', ?_, HL', gM, fun c hc => ?_⟩
+    refine .inl ⟨1, st', k, (mt, m.2), T.goes, g5, G', ?_, ⟨HL', gM, fun c hc => ?_⟩, fun hV => by
+      have hst1 : (ir.getSlot st.vm.pc).slotStride = 1 := by rw [hpc]; exact (lone_meta ho).1
+      have hV' := X64MemCall.valsHold_step (hpc.symm ▸ hd) C.cold C.rel.1.2.1 (hpc.symm ▸ hV) T (by rw [g2, hst1])
+      rwa [g2, hpc] at hV'⟩
     rotate_left
     · -- the saved pointer is the window's; a load kept the layout and the registers
       rw [show st'.vm.pc = sl.startPc.toNat + 1 by rw [g2, hpc]] at hc

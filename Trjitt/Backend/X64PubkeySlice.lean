@@ -330,7 +330,9 @@ theorem ride_pubkey (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
       StepN (arch.oracleMachine H) k m m' ∧ Guest ir plan fast sys vm0 vmE st' m'.2 ∧
       Cur arch a ir plan fast vmE (offAt ir plan (guardOut ir plan i s sl g0 (some g1))) (((drvInp plan).block i).blockMaxCu.toNat -
         (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat)) sl.endPc.toNat st' m'.1.1 ∧
-      Certified arch a ir plan vmE st' m'.1.1) ∨
+      Certified arch a ir plan vmE st' m'.1.1 ∧
+      (X64MemCall.ValsHold ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat st.vm →
+        X64MemCall.ValsHold ir ((drvInp plan).block i).startPc.toNat sl.endPc.toNat st'.vm)) ∨
     Moves arch a ir plan fast H vm0 st m := by
   have hF := X.cov.fits
   have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
@@ -370,11 +372,15 @@ theorem ride_pubkey (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
       (∃ (c : Nat) (st' : PackedIrState) (k : Nat) (m' : X64Arch.MachineState × HostSide), Goes ir sys c st st' ∧
         StepN (arch.oracleMachine H) k m m' ∧ Guest ir plan fast sys vm0 vmE st' m'.2 ∧
         Cur arch a ir plan fast vmE (offAt ir plan (edgePart ir plan i s sl g0 (some g1))) (((drvInp plan).block i).blockMaxCu.toNat -
-          (sl.cuConsumedBefore.toNat + 16)) sl.endPc.toNat st' m'.1.1 ∧ Certified arch a ir plan vmE st' m'.1.1) := fun {st' mt k} T run hg G' hp hc h0 hL => by
+          (sl.cuConsumedBefore.toNat + 16)) sl.endPc.toNat st' m'.1.1 ∧ Certified arch a ir plan vmE st' m'.1.1 ∧
+        (X64MemCall.ValsHold ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat st.vm →
+          X64MemCall.ValsHold ir ((drvInp plan).block i).startPc.toNat sl.endPc.toNat st'.vm)) := fun {st' mt k} T run hg G' hp hc h0 hL => by
     have hp' : st'.vm.pc = sl.endPc.toNat := by omega
-    refine ⟨16, st', k, mt, T.goes, run, by rw [hg]; exact G', ?_, .none hL (by rw [hp']; exact h.certs)⟩
-    rw [n0]
-    exact ⟨hp', hc, h0, hL.1, hL.2.1, hL.2.2, fun hq => G'.framePos X hL hq⟩
+    refine ⟨16, st', k, mt, T.goes, run, by rw [hg]; exact G', ?_, .none hL (by rw [hp']; exact h.certs), fun hV => ?_⟩
+    · rw [n0]
+      exact ⟨hp', hc, h0, hL.1, hL.2.1, hL.2.2, fun hq => G'.framePos X hL hq⟩
+    · have hV' := X64MemCall.valsHold_step hd' C.cold C.rel.1.2.1 (hpc.symm ▸ hV) T (by rw [hp, hop']; rfl)
+      rwa [hp'] at hV'
   refine ride_head X hi h.toHeadOk hw0 hr ht C hK (fun {k mt HL} run hin => ?_) fun {k mt HL} run hin hH _ => ?_
   · -- a check failed for good
     obtain ⟨l1, l2, hl⟩ := List.append_of_mem (Array.mem_toList_iff.mpr GP.queued)
@@ -396,7 +402,7 @@ theorem ride_pubkey (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
       rw [emitX64SliceBody_eq, go_succ ir _ _ _ _ _ _ (show sl.startPc.toNat < sl.endPc.toNat by omega), go_done ir _ _ _ _ _ _ (by
         show sl.endPc.toNat ≤ _
         rw [opSlotAdvance_eq_slotSpan, hop, hstop]; exact Nat.le_refl _)]
-      show sliceOp ir ⟨_, sl.endPc.toNat, _, _, _, _, _⟩ _ _ _ _ = _
+      show sliceOp ir ⟨_, sl.endPc.toNat, _, _, _, _, _, none⟩ _ _ _ _ = _
       rw [sliceOp_macro (show sl.startPc.toNat < sl.endPc.toNat by omega) hop, hpc]
     have wq : Walk (fixedIds ir (drvInp plan)) s (guardsPart ir plan i s sl g0 (some g1)) := inferInstance
     have wE : Walk (fixedIds ir (drvInp plan)) (guardsPart ir plan i s sl g0 (some g1)) (edgePart ir plan i s sl g0 (some g1)) :=

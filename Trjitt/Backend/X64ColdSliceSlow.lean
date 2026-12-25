@@ -106,7 +106,7 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
   {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} {vmE : VmState}
 
 /-- What the emitter's loop is told for the copy. -/
-abbrev slowEnv (ir : PackedIrProg) (plan : MachPlan) (e bmax : Nat) : SliceEnv := ⟨(drvInp plan).info, e, bmax, false, false, true, #[]⟩
+abbrev slowEnv (ir : PackedIrProg) (plan : MachPlan) (e bmax : Nat) : SliceEnv := ⟨(drvInp plan).info, e, bmax, false, false, true, #[], none⟩
 
 /-- **The copy, slot by slot.** The host is behind the last slot with the guest behind the slice, or the guest halts at an access and the
     host is back in the C caller. -/

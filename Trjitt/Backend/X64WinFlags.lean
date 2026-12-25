@@ -30,6 +30,7 @@ def flagOf (t : EmitState) (wr : Bool) : Bool := if wr then t.hasWinExtStore els
 /-- The stubs that call the resolver. -/
 def asks (wr : Bool) : SharedStub → Bool
   | .window _ w _ => w == wr
+  | .mem k _ => k.len == 0 && (if wr then k.kind != .cmp else k.kind != .set)
   | _ => false
 
 /-- A known stub that calls the resolver has its flag up. -/
@@ -86,6 +87,7 @@ theorem stubFor_new (t : EmitState) (key : SharedStub) (h : t.sharedStubs[key]? 
   refine ⟨⟨_, rfl⟩, ?_, ?_, rfl⟩ <;> cases key <;> first
     | rfl
     | (rename_i w _; cases w <;> rfl)
+    | (dsimp only [asks]; rfl)
 
 instance flags_stubFor {s : EmitState} (t : EmitState) (key : SharedStub) [h : Flags s t] : Flags s (t.stubFor key).1 := by
   refine h.trans ?_
@@ -154,8 +156,8 @@ instance flags_emitAluAt {s : EmitState} (st : EmitState) (ver : Version) (pc : 
     Flags s (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := h.trans (flags_aluAt ..)
 
 theorem flags_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (bmax cuB : Nat)
-    (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) :
-    Flags st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect) := by
+    (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) (memStart : Option Nat) :
+    Flags st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -164,8 +166,9 @@ theorem flags_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Na
         | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance flags_emitX64Op {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) [h : Flags s st] :
-    Flags s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect) := h.trans (flags_op ..)
+    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (memStart : Option Nat := none) [h : Flags s st] :
+    Flags s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := h.trans (flags_op ..)
 
 theorem flags_sliceOp (ir : PackedIrProg) (env : SliceEnv) (pc cu : Nat) (tk : EmitTasks) (b : CodeBuf) :
     Flags ⟨tk, b⟩ (sliceOp ir env pc cu tk b) := by
@@ -196,10 +199,11 @@ theorem flags_goE (ir : PackedIrProg) (env : SliceEnv) : ∀ (fuel pc cu : Nat) 
     · rw [go_done ir env pc cu (fuel + 1) tk b (by omega)]; exact .refl _
 
 instance flags_body {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) [h : Flags s st] :
-    Flags s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm) := by
+    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (memStart : Option Nat := none) [h : Flags s st] :
+    Flags s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := by
   rw [emitX64SliceBody_eq]
-  exact h.trans (flags_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm⟩ _ _ _ _ _)
+  exact h.trans (flags_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
 
 /-! ## Windows -/
 
@@ -389,6 +393,7 @@ theorem flags_shared (key : SharedStub) (tid : UInt32) (st : EmitState) :
   cases key with
   | singleton wr span => unfold emitSingleton; dsimp only; infer_instance
   | window slot wr span => unfold emitProbe; dsimp only; infer_instance
+  | mem k deepest => dsimp only; infer_instance
 
 /-- **From behind a block to where the resolvers are emitted no flag goes down.** -/
 theorem flags_tail (ir : PackedIrProg) (inp : X64Stream.Input) {i : Nat} (hi : i ≤ inp.headers.size) :

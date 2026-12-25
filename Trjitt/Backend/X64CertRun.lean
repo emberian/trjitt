@@ -118,7 +118,7 @@ theorem Body.cu_le {s e : EmitState} {pc cu cuE : Nat} (h : Body ir plan bmax w0
 /-- **The slice loop emits a body**, when every slot it meets is one of the three kinds. -/
 theorem body_of_go (hn : E ≤ ir.numSlots) : ∀ (fuel pc cu : Nat) (s : EmitState), E - pc < fuel → Strides ir pc E →
     (∀ q, Strides ir pc q → q < E → Behind ir fast F xmm gs q (ir.getSlot q) ∨ MirrorOp fast F xmm (K q) q (ir.getSlot q)) →
-    Body ir plan bmax w0 w1 fast F xmm gs K E s pc cu (goE ir ⟨plan, E, bmax, w0, w1, false, xmm⟩ pc cu fuel s.toEmitTasks s.cb)
+    Body ir plan bmax w0 w1 fast F xmm gs K E s pc cu (goE ir ⟨plan, E, bmax, w0, w1, false, xmm, none⟩ pc cu fuel s.toEmitTasks s.cb)
       (cu + blockCuSum ir pc E)
   | 0, _, _, _, h, _, _ => by omega
   | fuel + 1, pc, cu, s, hf, hs, hq => by

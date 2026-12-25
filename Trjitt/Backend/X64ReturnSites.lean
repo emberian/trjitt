@@ -7,6 +7,8 @@ import Trjitt.Backend.X64OpEmitArms
 import Trjitt.Backend.X64ColdMidCalls
 import Trjitt.Backend.X64FrontImage
 import Trjitt.Backend.X64ColdMidCompiled
+import Trjitt.Backend.X64MemCallSim
+import Trjitt.Backend.X64WinStubs
 
 /-!
 # The calls, returns and syscalls of a compiled program
@@ -219,13 +221,21 @@ theorem retSites (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (a : 
   tail := fun _ _ ⟨kT, h1, h2, h3, _⟩ => ⟨kT, h1, h2, h3⟩
   site := fun _ _ ⟨e, R, hx⟩ => ⟨offAt ir plan e, hx, R.inside h hs⟩
 
-theorem hot_tasks_mid (ir : PackedIrProg) (p : MachPlan) {i : Nat} (hi : i < (drvInp p).headers.size) :
-    TasksLe (hot ir (drvInp p) (i + 1)).1 (sMid ir (drvInp p)).1 := by
+theorem hot_tasks_hot (ir : PackedIrProg) (p : MachPlan) {i : Nat} (hi : i < (drvInp p).headers.size) :
+    TasksLe (hot ir (drvInp p) (i + 1)).1 (sHot ir (drvInp p)) := by
   have h1 := (hotW ir (drvInp p) (i + 1) ((drvInp p).headers.size - (i + 1))).tasks
   rw [Nat.add_sub_cancel' hi] at h1
+  exact h1
+
+theorem hot_end_tasks_mid (ir : PackedIrProg) (p : MachPlan) :
+    TasksLe (sHot ir (drvInp p)) (sMid ir (drvInp p)).1 := by
   have h3 := (oocW ir (drvInp p) 0 (drvInp p).info.coldOocDescs.size).tasks
   rw [Nat.zero_add] at h3
-  exact ((h1.trans (deoptW ir (drvInp p)).tasks).trans h3).trans (walk_midPhase 0 ir (drvInp p) _).tasks
+  exact ((deoptW ir (drvInp p)).tasks.trans h3).trans (walk_midPhase 0 ir (drvInp p) _).tasks
+
+theorem hot_tasks_mid (ir : PackedIrProg) (p : MachPlan) {i : Nat} (hi : i < (drvInp p).headers.size) :
+    TasksLe (hot ir (drvInp p) (i + 1)).1 (sMid ir (drvInp p)).1 :=
+  (hot_tasks_hot ir p hi).trans (hot_end_tasks_mid ir p)
 
 theorem mid_tasks_shared (ir : PackedIrProg) (inp : X64Stream.Input) :
     TasksLe (sMid ir inp).1 (sShared ir inp) := by
@@ -326,7 +336,7 @@ theorem call_run {t : UInt32} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp
   have eS : slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s =
       s.withCb fun b => emitCallFixup (emitMov32ri b rcx st.vm.pc.toUInt32) (s.targets.directProFor t.toNat) := by
     unfold slotOut; rw [hop]; unfold emitX64Op
-    simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+    simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, Option.bind_none]
   rw [eS] at ext hret
   rw [offAt, X64LayoutProofs.withCb_cb] at hret
   rw [X64LayoutProofs.withCb_cb] at ext
@@ -350,6 +360,252 @@ theorem call_run {t : UInt32} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp
     (by rw [hir.noGaps]; exact hir.frameSize_lt) (by decide) hcu hpc hcold hop
     (toUInt32_toNat_of_lt (by omega)).symm hok hL I hproI D1 hpidIn D2 hepi
     ⟨eR, RR, hre⟩ ⟨offAt ir plan eR, hre, RR.inside h hs, trivial, fun hx => (by cases hx)⟩ (epilogueAt_compiled h)
+
+private theorem callAt_callee {ir : PackedIrProg} {start pc : Nat} {t : UInt32} {k : X64MemCall.Key}
+    (hop : ir.getSlot pc = .callImm t) (hca : X64MemCall.callAt ir start pc = some k) :
+    k.callee = t ∧ 1 ≤ ir.cfg.maxCallDepth ∧ ir.cfg.maxCallDepth ≤ 128 := by
+  unfold X64MemCall.callAt at hca
+  cases hka : X64MemCall.kindAt ir pc with
+  | none => rw [hka] at hca; cases hca
+  | some p =>
+    rw [hka] at hca
+    rcases p with ⟨kd, cal⟩
+    unfold X64MemCall.kindAt at hka
+    rw [hop] at hka; dsimp only at hka
+    split at hka
+    · cases hka
+    · rename_i hcfg
+      simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq, _root_.not_or, Bool.not_eq_true] at hcfg
+      have hcal : cal = t := by
+        cases hs : X64MemCall.shapeAt ir t.toNat <;> rw [hs] at hka
+        · cases hka
+        · simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hka; exact hka.2.symm
+      subst cal
+      simp only at hca
+      have hk : k.callee = t := by
+        cases hv3 : (X64MemCall.valuesAt ir start pc)[3]! with
+        | none | frame _ => rw [hv3] at hca; cases hca; rfl
+        | const n =>
+          rw [hv3] at hca; dsimp only at hca
+          split at hca
+          · cases hca; rfl
+          · cases kd <;> (try dsimp only at hca)
+            · cases hca; rfl
+            · cases hca; rfl
+            · cases hv2 : (X64MemCall.valuesAt ir start pc)[2]! with
+              | none | frame _ => rw [hv2] at hca; cases hca; rfl
+              | const c => rw [hv2] at hca; dsimp only at hca; split at hca <;> (cases hca; rfl)
+            · cases hca; rfl
+      exact ⟨hk, by omega, by omega⟩
+
+/-- **A direct call at the end of its block**, with optional memory-wrapper specialization
+    (`memStart = some start` in hot blocks, `none` in cold OOC copies). -/
+theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
+    (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
+    (hpro0 : ∀ i, i < (drvInp plan).headers.size → proIdAt ir (drvInp plan) i ≠ none → clearAt ir (drvInp plan) i = 0)
+    (hblk : ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = t.toNat)
+    (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir)
+    (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
+    (hFS : ir.version.manualStackFrameBump = false → FrameSafe ir)
+    (hsysWf : TargetSyscallWf sys)
+    (hmem : a.answers = true → AnswersMem sys ir.cfg)
+    (hregs0 : RegsWf vm0) (hfr0 : vm0.frames = #[])
+    (hcov : ir.version.manualStackFrameBump = false →
+      StackCovers ir.version ir.cfg FrameGuest.stackBase.toNat vm0.mem.stack.data.size (vm0.getReg 10) ∧
+      vm0.mem.stack.writable = true ∧ vm0.mem.stack.data.size < 2 ^ 32)
+    (hreach : PackedReach ir sys { vm := vm0 } st)
+    (hstk : st.vm.mem.stack.data.size = vm0.mem.stack.data.size ∧
+            st.vm.mem.stack.writable = vm0.mem.stack.writable)
+    (hFpos : ir.version.manualStackFrameBump = false → FramePos ir.cfg.stackFrameSize st)
+    (hvals : ∀ start, memStart = some start → X64MemCall.ValsHold ir start st.vm.pc st.vm)
+    {cu bmax : Nat} (hlast : cu + 1 = bmax)
+    (hop : ir.getSlot st.vm.pc = .callImm t)
+    (hok : (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty) = false)
+    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hT : s.targets = drvTargets ir (drvInp plan)) (hw : CodeBufFixupsWf s.cb)
+    (ext : X64Ext (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s memStart).cb (compileX64CodeBuf ir plan).1)
+    (htk : TasksLe (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s memStart) (sMid ir (drvInp plan)).1)
+    (htkHot : ∀ start, memStart = some start →
+      TasksLe (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s memStart) (sHot ir (drvInp plan)))
+    (hret : RetAt ir plan a.codeBase (st.vm.pc + 1)
+      (a.codeBase.add (offAt ir plan (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s memStart))))
+    (hin : offAt ir plan (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s memStart) <
+      (compileX64 ir plan).code.size)
+    (hL : LiveIn arch a ir plan vmE (offAt ir plan s) st 1 ms.1) :
+    ExecReach arch.profile ms.1 fun s' =>
+      (stepPackedIr ir sys st = .halt .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } ∧
+        HaltRel a .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } s') ∨
+      (stepPackedIr ir sys st = .cont (PackedIrState.clearWins (calledVm ir st t.toNat)) ∧
+        LiveIn arch a ir plan vmE (finalAt ir plan t.toNat) { vm := calledVm ir st t.toNat } 0 s') ∨
+      (∃ steps vm', 1 ≤ steps ∧ GPath ir sys steps st (PackedIrState.clearWins vm') ∧
+        vm'.pc = st.vm.pc + 1 ∧ vm'.frames = st.vm.frames ∧ HostSide.of vm' = HostSide.of st.vm ∧
+        vm'.mem.stack.data.size = st.vm.mem.stack.data.size ∧
+        vm'.mem.stack.writable = st.vm.mem.stack.writable ∧
+        LiveIn arch a ir plan vmE
+          (offAt ir plan (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s memStart))
+          { vm := vm' } 0 s') := by
+  have hn : ir.numSlots < 2 ^ 32 := hir.numSlots_lt
+  have htn : t.toNat < ir.numSlots := by
+    have := (Bool.or_eq_false_iff.mp hok).1; simpa using this
+  have hrf : bmax - min bmax (cu + 1) = 0 := by omega
+  have hne : (ir.getSlot t.toNat == .empty) = false := (Bool.or_eq_false_iff.mp hok).2
+  obtain ⟨hpr, idx, hidx, hsp, hpid⟩ := directProFor_valid h hs hpc hop htn hne hblk
+  cases memStart with
+  | none =>
+    rcases call_run h hs hpro0 hblk hcfg hir hwf hroom himg hlast hop hok hcu hpc hcold hT hw ext htk hret hL with
+      ⟨g1, g2⟩ | ⟨g1, g2⟩
+    · exact g2.mono fun _ h => .inl ⟨g1, h⟩
+    · exact g2.mono fun _ h => .inr (.inl ⟨g1, h⟩)
+  | some start =>
+    cases hca : X64MemCall.callAt ir start st.vm.pc with
+    | none =>
+      have eEq : slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s (some start) =
+          slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s none := by
+        unfold slotOut; rw [hop]; unfold emitX64Op
+        rw [hT]
+        simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
+          Option.bind_some, Option.bind_none, hca]
+      rw [eEq] at ext htk hret
+      rcases call_run h hs hpro0 hblk hcfg hir hwf hroom himg hlast hop hok hcu hpc hcold hT hw ext htk hret hL with
+        ⟨g1, g2⟩ | ⟨g1, g2⟩
+      · exact g2.mono fun _ h => .inl ⟨g1, h⟩
+      · exact g2.mono fun _ h => .inr (.inl ⟨g1, h⟩)
+    | some k =>
+      obtain ⟨hcallee, hmd1, hmd2⟩ := callAt_callee hop hca
+      have hcfgHot : (hotPlan (drvInp plan)).cfg = ir.cfg := hcfg
+      let deepest : UInt8 := (if (hotPlan (drvInp plan)).cfg.maxCallDepth > 0 then
+        (hotPlan (drvInp plan)).cfg.maxCallDepth - 1 else 0).toUInt8
+      have hdeep : deepest.toNat = ir.cfg.maxCallDepth - 1 := by
+        show (if (hotPlan (drvInp plan)).cfg.maxCallDepth > 0 then
+          (hotPlan (drvInp plan)).cfg.maxCallDepth - 1 else 0).toUInt8.toNat = ir.cfg.maxCallDepth - 1
+        rw [hcfgHot, ite_eq_left (show ir.cfg.maxCallDepth > 0 by omega)]
+        show (BitVec.ofNat 8 (ir.cfg.maxCallDepth - 1)).toNat = ir.cfg.maxCallDepth - 1
+        rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+      have eS : slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s (some start) =
+          (s.stubFor (SharedStub.mem k deepest)).1.withCb fun b =>
+            emitCallFixup (emitMov32ri b rcx st.vm.pc.toUInt32) (s.stubFor (SharedStub.mem k deepest)).2 := by
+        unfold slotOut; rw [hop]; unfold emitX64Op
+        rw [hT]
+        simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
+          Option.bind_some, hca]
+        rfl
+      have hstubKnown : (s.stubFor (SharedStub.mem k deepest)).1.sharedStubs[SharedStub.mem k deepest]? =
+          some (s.stubFor (SharedStub.mem k deepest)).2 := by
+        unfold EmitState.stubFor; split
+        · assumption
+        · exact Std.HashMap.getElem?_insert_self
+      have htkHot' : TasksLe (s.stubFor (SharedStub.mem k deepest)).1 (sHot ir (drvInp plan)) := by
+        have h1 := htkHot start rfl
+        rw [eS] at h1
+        exact (Walk.tasks (B := 0) (s := (s.stubFor (SharedStub.mem k deepest)).1)
+          (t := (s.stubFor (SharedStub.mem k deepest)).1.withCb _)).trans h1
+      have hkHot : (sHot ir (drvInp plan)).sharedStubs[SharedStub.mem k deepest]? =
+          some (s.stubFor (SharedStub.mem k deepest)).2 :=
+        htkHot'.shared _ _ hstubKnown
+      have hkMid : (sMid ir (drvInp plan)).1.sharedStubs[SharedStub.mem k deepest]? =
+          some (s.stubFor (SharedStub.mem k deepest)).2 :=
+        (hot_end_tasks_mid ir plan).shared _ _ hkHot
+      let tid := (s.stubFor (SharedStub.mem k deepest)).2
+      obtain ⟨u, U⟩ := compiled_sharedAt h hkMid
+      have hL_u := U.label
+      have ev : sharedNext (.mem k deepest) tid u = (u.markTargetHere tid).withCb fun b =>
+          X64MemCall.emit b k deepest u.targets.frameBias u.targets.winExtLoad u.targets.winExtStore
+            (u.targets.directProFor k.callee.toNat) := by
+        unfold sharedNext; dsimp only; rw [markTargetHere_targets]
+      rw [ev, X64LayoutProofs.withCb_cb, markTargetHere_cb, U.targets] at hL_u
+      obtain ⟨D1, D2⟩ := compiled_depthPad h
+      have hepi : land ir plan (ir.numSlots + 0).toUInt32 < (compileX64 ir plan).code.size := by
+        rw [land_fixed h (by decide)]; exact (compiled_epilogue h).inside
+      obtain ⟨hproI, hpidIn, hfall, hpidLt, hpidVal⟩ := compiled_directPro h hs hidx hpid (hpro0 idx hidx (by rw [hpid]; simp))
+      rw [hcfg] at hproI hfall
+      rw [hsp] at hfall
+      have hload_id : (drvTargets ir (drvInp plan)).winExtLoad = (ir.numSlots + 10).toUInt32 := rfl
+      have hstore_id : (drvTargets ir (drvInp plan)).winExtStore = (ir.numSlots + 11).toUInt32 := rfl
+      have hbias_id : (drvTargets ir (drvInp plan)).frameBias = x64FrameBias ir plan.cfg := rfl
+      have hpro_id : (drvTargets ir (drvInp plan)).directProFor k.callee.toNat =
+          (drvTargets ir (drvInp plan)).directProFor t.toNat := by rw [hcallee]
+      have hmemE := X64MemCall.memCall_emits u.cb k deepest (x64FrameBias ir plan.cfg)
+        (ir.numSlots + 10).toUInt32 (ir.numSlots + 11).toUInt32 ((drvTargets ir (drvInp plan)).directProFor t.toNat)
+      rw [hbias_id, hload_id, hstore_id, hpro_id] at hL_u
+      obtain ⟨hmemI, -⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2)
+        (ptid := (mkFixedTargets ir.numSlots).pcTable) hmemE hL_u.wf (wf_compiled h) hL_u.ext (fun opc x hx => by
+          rcases X64MemCall.memCall_callees k deepest (x64FrameBias ir plan.cfg)
+              (ir.numSlots + 10).toUInt32 (ir.numSlots + 11).toUInt32 ((drvTargets ir (drvInp plan)).directProFor t.toNat)
+              opc x hx with rfl | rfl | rfl
+          · exact ⟨(fixedId_lt h (by decide)).2, (compiled_valid h _ (fixedId_lt h (by decide)).2).1⟩
+          · exact ⟨(fixedId_lt h (by decide)).2, (compiled_valid h _ (fixedId_lt h (by decide)).2).1⟩
+          · exact ⟨hpidLt, hpidVal⟩)
+      have hstubAt : land ir plan tid = x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 u.cb.bytes.size := by
+        unfold land landing; rw [hL_u.offset]
+      rw [← hstubAt] at hmemI
+      have hstubIn : land ir plan tid < (compileX64 ir plan).code.size := by
+        unfold land landing; exact hL_u.inside
+      -- Call-site emission
+      have hExtSite : X64Ext (emitCallFixup (emitMov32ri s.cb rcx st.vm.pc.toUInt32) tid) (compileX64CodeBuf ir plan).1 := by
+        rw [eS, X64LayoutProofs.withCb_cb, X64DriverWalk.stubFor_cb] at ext; exact ext
+      have hSiteE := callSite_emits s.cb st.vm.pc.toUInt32 tid 0
+      simp only [beq_self_eq_true, ↓reduceIte] at hSiteE
+      obtain ⟨hSiteI, eO⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2)
+        (ptid := (mkFixedTargets ir.numSlots).pcTable) hSiteE hw (wf_compiled h) hExtSite (fun opc x hx => by
+          have : x = tid := by
+            simp only [callSiteItems, optIns, beq_self_eq_true, ↓reduceIte, List.nil_append, List.mem_cons,
+              reduceCtorEq, List.not_mem_nil, or_false, false_or, Item.rel.injEq] at hx
+            exact hx.2
+          rw [this]; exact ⟨hL_u.lt, hL_u.valid.1⟩)
+      have eOff : offAt ir plan (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s (some start)) =
+          offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid) := by
+        rw [eS, offAt, X64LayoutProofs.withCb_cb, X64DriverWalk.stubFor_cb]; exact eO
+      obtain ⟨eR, RR, hre⟩ := hret
+      rw [eOff] at hre
+      -- Resolvers for `k.len = 0`
+      have hresL : k.len.toNat = 0 → k.kind ≠ .set →
+          land ir plan (ir.numSlots + 10).toUInt32 < (compileX64 ir plan).code.size ∧
+          X64StoreFault.ResolvesAt arch.profile ir.version (oracleEnv a) (compileX64 ir plan).code
+            (land ir plan (ir.numSlots + 10).toUInt32) false := fun hl0 hns => by
+        have ha : asks false (.mem k deepest) = true := by
+          simp only [asks, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq]
+          exact ⟨UInt32.toNat_inj.mp hl0, hns⟩
+        have hfl := resolver_flag ir (drvInp plan) (Nat.le_refl _) hkHot ha
+        have R := X64WinProbeSite.resolver_ok h arch.profile (env := oracleEnv a) himg hfl
+        exact ⟨R.ins, R.code⟩
+      have hresS : k.len.toNat = 0 → k.kind ≠ .cmp →
+          land ir plan (ir.numSlots + 11).toUInt32 < (compileX64 ir plan).code.size ∧
+          X64StoreFault.ResolvesAt arch.profile ir.version (oracleEnv a) (compileX64 ir plan).code
+            (land ir plan (ir.numSlots + 11).toUInt32) true := fun hl0 hnc => by
+        have ha : asks true (.mem k deepest) = true := by
+          simp only [asks, ↓reduceIte, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq]
+          exact ⟨UInt32.toNat_inj.mp hl0, hnc⟩
+        have hfl := resolver_flag ir (drvInp plan) (Nat.le_refl _) hkHot ha
+        have R := X64WinProbeSite.resolver_ok h arch.profile (env := oracleEnv a) himg hfl
+        exact ⟨R.ins, R.code⟩
+      -- Invoke `X64MemCall.memCall_live`
+      have hkR : offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid) < (compileX64 ir plan).code.size := by
+        rw [← eOff]; exact hin
+      have hret' : RetAt ir plan a.codeBase (st.vm.pc + 1)
+          (a.codeBase.add (offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid))) := ⟨eR, RR, hre⟩
+      have hth' : ThunkAt ir plan a.codeBase .direct
+          (a.codeBase.add (offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid))) :=
+        ⟨offAt ir plan eR, hre, RR.inside h hs, trivial, fun hx => by cases hx⟩
+      have hLive := X64MemCall.memCall_live (arch := arch) (a := a) (ir := ir) (ver := ir.version) (cfg := ir.cfg)
+        (vmE := vmE) (bias := x64FrameBias ir plan.cfg) (ret := RetAt ir plan a.codeBase) (thunk := ThunkAt ir plan a.codeBase)
+        (img := (compileX64 ir plan).code) (off := land ir plan) (sys := sys) (st := st) (vm0 := vm0)
+        (kS := offAt ir plan s) (start := start) (s0 := ms.1)
+        (k := k) (deepest := deepest) (pc32 := st.vm.pc.toUInt32) (stub := tid)
+        (load := (ir.numSlots + 10).toUInt32) (store := (ir.numSlots + 11).toUInt32)
+        (pro := (drvTargets ir (drvInp plan)).directProFor t.toNat)
+        (fault := (ir.numSlots + 15).toUInt32) (epi := (ir.numSlots + 0).toUInt32)
+        hwf hroom himg rfl rfl (Nat.le_trans (x64FrameBias_bound ir plan.cfg) (by decide))
+        hFS hsysWf hmem hregs0 hfr0 hcov hreach hstk hFpos (hvals start rfl) hca hdeep
+        hcu hpc hcold (toUInt32_toNat_of_lt (by omega)).symm hL
+        hSiteI hstubIn hmemI hresL hresS hproI D1 hpidIn D2 hepi hkR hret' hth'
+        (epilogueAt_compiled h)
+      refine hLive.mono fun s' hs' => ?_
+      rcases hs' with h1 | ⟨h1, h2⟩ | ⟨steps, vm', h1, h2, h3, h4, h5, h6, h7, h8⟩
+      · exact .inl h1
+      · rw [hcallee] at h1 h2; rw [hfall] at h2
+        exact .inr (.inl ⟨h1, h2⟩)
+      · rw [← eOff] at h8
+        exact .inr (.inr ⟨steps, vm', h1, h2, h3, h4, h5, h6, h7, h8⟩)
 
 theorem epi_inside (h : DriverFits ir plan) :
     land ir plan (ir.numSlots + 0).toUInt32 < (compileX64 ir plan).code.size := by
@@ -563,6 +819,7 @@ end Compiled
 
 #trjitt_verify_axioms stepOpView_side
 #trjitt_verify_axioms call_run
+#trjitt_verify_axioms call_mem_run
 #trjitt_verify_axioms exit_run
 #trjitt_verify_axioms syscall_run
 #trjitt_verify_axioms trap_run

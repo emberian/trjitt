@@ -154,6 +154,7 @@ theorem shared_step :
     cases kt.1 <;> dsimp only
     · unfold emitSingleton; dsimp only; infer_instance
     · unfold emitProbe; dsimp only; infer_instance
+    · infer_instance
   grew := fun s kt => by
     unfold sharedNext
     cases kt.1 <;> dsimp only <;> infer_instance

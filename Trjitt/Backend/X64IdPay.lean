@@ -151,8 +151,8 @@ instance owes_emitAluAt {k : Nat} {s : EmitState} (st : EmitState) (ver : Versio
 
 /-- No arm of `emitX64Op` allocates an id it does not pay for. -/
 theorem owes_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (bmax cuB : Nat)
-    (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) :
-    Owes 0 st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect) := by
+    (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) (memStart : Option Nat) :
+    Owes 0 st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -161,8 +161,9 @@ theorem owes_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat
         | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance owes_emitX64Op {k : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) [h : Owes k s st] :
-    Owes k s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect) := h.after (owes_op ..)
+    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (memStart : Option Nat := none) [h : Owes k s st] :
+    Owes k s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := h.after (owes_op ..)
 
 #trjitt_verify_axioms owes_op
 

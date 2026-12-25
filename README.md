@@ -290,11 +290,11 @@ Slot `482,653,434`, 106 programs, warm, one Zen 5 core at `4.000 GHz` ([docs/mai
 
 ### The audit
 
-[`Trjitt/EnvAudit.lean`](Trjitt/EnvAudit.lean) loads the compiled library and looks at every declaration in it, private helpers and generated lemmas included, so nothing depends on somebody remembering a tag. The last audit of a complete build, at `82ee1e7` (24 December 2026), covered `1,008` modules, `156,482` declarations, `102,986` theorems and `45,264` definitions. It found no axiom beyond the three, two unused premises, and 36 marks for two type classes without a global instance: 35 for one whose instances the ARM64 driver's proof builds where it needs them, one for a class that wraps `a ≤ b`. The audit checks that
+[`Trjitt/EnvAudit.lean`](Trjitt/EnvAudit.lean) loads the compiled library and looks at every declaration in it, private helpers and generated lemmas included, so nothing depends on somebody remembering a tag. The last audit of a complete build, at `53db6dc` (24 December 2026), covered `1,024` modules, `158,602` declarations, `104,086` theorems and `46,096` definitions, with `0` P0 findings and `0` warnings. The audit checks that
 
 1. every declaration depends on `propext`, `Classical.choice` and `Quot.sound` at most (`axiom.illegal`);
 2. no theorem speaks of a `partial` function or an opaque loop, about which nothing could be proved (`proof.opaque_loop_in_spec`);
-3. no result has a premise that is the constant `False`, repeats the conclusion, or is not used (`spec.vacuous_trivial`, `spec.unused`). Results are the public theorems called `*_sound`, `*_spec` or `*_e2e`, and every theorem that this README or [the paper](docs/paper/main.pdf) names: `2,685` of the `102,986` theorems, with no finding beyond the two;
+3. no result has a premise that is the constant `False`, repeats the conclusion, or is not used (`spec.vacuous_trivial`, `spec.unused`). Results are the public theorems called `*_sound`, `*_spec` or `*_e2e`, and every theorem that this README or [the paper](docs/paper/main.pdf) names: `2,732` of the `104,086` theorems, with no findings;
 4. it lists type classes that nobody has instantiated (`spec.uninhabited_class`).
 
 It does not show that the premises of a theorem hold together somewhere. For that there are witnesses: `txPlacement` for the placement, model hosts for the host contracts, and [whole programs](#whole-programs-proved-on-models-of-x86-64-and-armv8-a) with nothing left to assume.

@@ -51,6 +51,7 @@ import Trjitt.Ir.DeadStoreAndCopyDce
 import Trjitt.Ir.SymbolicMacroRule
 import Trjitt.Ir.MacroRules
 import Trjitt.Ir.FusedPipeline
+import Trjitt.Ir.RodataFold
 import Trjitt.Ir.FrameBounds
 import Trjitt.Ir.FrameBoundsPasses
 import Trjitt.Lcnf.ParallelMoves

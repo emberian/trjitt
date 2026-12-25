@@ -507,6 +507,11 @@ void             trjitt_path_store_unproved_memos(TrjittPathStore *s);
 /* `trjitt_path_run` with a memo, and with a stamp for each account or NULL. Without a memo it is `trjitt_path_run`. */
 int  trjitt_path_run_memo(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts, TrjittPathStamp *stamps,
                           const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathOutcome *out);
+/* `trjitt_path_run_memo` for a host whose accounts are read in place and copied only when a path holds (`write` as in `TrjittPathCall`). */
+int  trjitt_path_run_write(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts, TrjittPathStamp *stamps,
+                           const TrjittSimClock *clock, TrjittPathMemo *memo,
+                           void (*write)(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len), void *user,
+                           TrjittPathOutcome *out);
 
 /* ---- one call and what is below it ----
  *

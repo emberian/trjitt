@@ -4651,7 +4651,8 @@ static void fx_kept_outcome(const TrjittPathStore *s, uint32_t pi, const FxNorm 
 }
 
 /* Run path `pi` on a transaction of its structure. */
-typedef struct FxWith { TrjittPathMemo *memo; TrjittPathStamp *stamps; TrjittPathCall *call; TrjittPathReceipt *receipt; size_t room; } FxWith;
+typedef void (*FxWriteFn)(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len);
+typedef struct FxWith { TrjittPathMemo *memo; TrjittPathStamp *stamps; TrjittPathCall *call; FxWriteFn write; void *write_user; TrjittPathReceipt *receipt; size_t room; } FxWith;
 /* Path or tree `m` with a memo, if it can be and there is one: 1, 0, or -1 when it has to be run without. */
 static int fx_with_memo(const FxMemoPlan *m, const FxWith *with, const FxNorm *z, const FxSlots *slots, uint64_t *left) {
     if (!m || !with->memo) return -1;
@@ -4676,12 +4677,12 @@ static inline void fx_put_run(uint8_t *to, const uint8_t *from, uint32_t n) {
 /* A path held: its stores (`l`, by leaf) go from the log behind `left` to the accounts. */
 static void fx_store(const FxLog *l, uint64_t leaf, const uint64_t *left, const FxNorm *z, const FxWith *with) {
     const uint8_t *const log = (const uint8_t *)left + FX_LOG_AT;
-    const TrjittPathCall *const c = with->call;
+    const FxWriteFn write = with->write;
     for (const FxLogRun *r = &l->run[l->first[leaf]], *end = r + l->n[leaf]; r < end; r++) {
         uint64_t off = r->off, moved;
         if (r->moves) { memcpy(&moved, log + r->at - 8U, 8U); off += moved; }
         const int lam = !r->moves && r->off < 8U;
-        if (c && c->write && (!lam || r->len == 8U)) { c->write(c->user, z->tx == &z->own ? z->from[r->acct] : r->acct, lam ? TRJITT_PATH_LAMPORTS : off - 8U, log + r->at, r->len); continue; }
+        if (write && (!lam || r->len == 8U)) { write(with->write_user, z->tx == &z->own ? z->from[r->acct] : r->acct, lam ? TRJITT_PATH_LAMPORTS : off - 8U, log + r->at, r->len); continue; }
         fx_put_run(lam ? (uint8_t *)z->ac[r->acct].lamports + off : z->ac[r->acct].data + (off - 8U), log + r->at, r->len);
     }
 }
@@ -4773,12 +4774,17 @@ int trjitt_path_run(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathA
 int trjitt_path_run_memo(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, TrjittPathStamp *stamps, const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathOutcome *out) {
     return trjitt_path_run_call(s, tx, ac, stamps, clock, memo, NULL, out);
 }
+int trjitt_path_run_write(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, TrjittPathStamp *stamps, const TrjittSimClock *clock, TrjittPathMemo *memo,
+                          void (*write)(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len), void *user, TrjittPathOutcome *out) {
+    const FxWith with = { s && s->memos ? memo : NULL, stamps, NULL, write, user, NULL, 0U };
+    return fx_path_run(s, tx, ac, clock, with, out);
+}
 int trjitt_path_run_call(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, TrjittPathStamp *stamps, const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathCall *call, TrjittPathOutcome *out) {
-    const FxWith with = { s && s->memos ? memo : NULL, stamps, call, NULL, 0U };
+    const FxWith with = { s && s->memos ? memo : NULL, stamps, call, call ? call->write : NULL, call ? call->user : NULL, NULL, 0U };
     return fx_path_run(s, tx, ac, clock, with, out);
 }
 int trjitt_path_run_receipt(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathReceipt *r, size_t room) {
-    const FxWith with = { NULL, NULL, NULL, r, room };
+    const FxWith with = { NULL, NULL, NULL, NULL, NULL, r, room };
     TrjittPathOutcome out;
     if (!r || room < sizeof(*r) || !fx_path_run(s, tx, ac, clock, with, &out)) return 0;
     r->out = out;
@@ -4831,7 +4837,7 @@ int trjitt_path_try_call(TrjittPathStore *s, uint32_t path, const TrjittSimTx *t
     FxEnv env;
     env.clock = *clock;
     fx_slots(&z, &env, &slots);
-    const FxWith without = { NULL, NULL, call, NULL, 0U };
+    const FxWith without = { NULL, NULL, call, call ? call->write : NULL, call ? call->user : NULL, NULL, 0U };
     return fx_kept_run(s, path, &z, &env, &slots, &without, out);
 }
 

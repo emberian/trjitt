@@ -132,6 +132,7 @@ only "command -v llvm-mc-19 llvm-mc > /dev/null && $oleans" "no llvm-mc, or $noo
 c pool_fission_clmm ""
 only "$oleans" "$nooleans" add ClmmVectors "" clmm_vectors
 c pool_fission_synthetic "$FISSION"
+c complected_defi_slot "$FISSION -Wextra -Werror"
 only "$corpus" "$nocorpus" add exact_division_conformance "" divisions
 add kind_memory "" kind_memory
 only '[ -d "${TEST_ELF:-}" ] && [ -n "${TEST_POOL:-}" ]' "needs TEST_ELF and TEST_POOL" c pool_fission_conformance "$FISSION" "${TEST_ELF:-}" ${TEST_POOL:-}

@@ -34,10 +34,26 @@ typedef struct FxIn  { uint32_t off, bytes; uint16_t word, n; uint8_t slot, lam;
  * is moved, which goes in front of it. To an entry that is no account, `slot`: right there. */
 typedef struct FxOut { uint64_t x, d; uint32_t at; uint8_t slot, w, kind, moves; } FxOut;
 typedef struct FxLeafOut { const FxOut *put; uint32_t n; uint8_t kind; uint64_t units; } FxLeafOut;
+
+/* Zero-copy in-place pre-guard micro-ops evaluated directly against `FxSlots` before copying input words
+ * into `FxProvedTls.stack` or zeroing `TrjittNativeCtx`. Pointer-free so shared-memory stores (`TrjittPathRegion`)
+ * execute them across processes without relocation. */
+#define FX_PRE_MAX_OPS 96U
+enum { FX_PRE_CONST = 0U, FX_PRE_LOAD = 1U, FX_PRE_OP = 2U, FX_PRE_GUARD = 3U };
+typedef struct FxPreOp {
+    uint8_t  kind;      /* FX_PRE_* */
+    uint8_t  op;        /* LOAD: width (1,2,4,8); OP: TRJITT_FX_*; GUARD: expected (0 or 1) */
+    uint16_t a, b;      /* value indices in v[0 .. n_pre) */
+    uint32_t imm;       /* LOAD: FX_AT(slot, off); GUARD: bitmask of joined leaves requiring this guard */
+    uint64_t c;         /* CONST: literal */
+} FxPreOp;
+
 struct FxProved {
     trjitt_fn_t     fn;
     uint32_t        base;                   /* the frame's offset in the stack */
     uint32_t        n_in, n_leaf, n_map;
+    uint32_t        joined_mask, n_pre;
+    const FxPreOp  *pre;
     const FxIn     *in;
     const FxLeafOut *leaf;
     const TrjittExtRegion *map;             /* `region_index`: the slot, for an account; the host's pointer is filled in for each run */
@@ -101,7 +117,45 @@ void fx_proved_warm(void) {
     t->stack[0] = 0U;
 }
 
+static inline int fx_pre_holds(const FxProved *p, const FxSlots *slots) {
+    uint32_t live = p->joined_mask;
+    if (!live) return 0;
+    const uint32_t n = p->n_pre;
+    if (!n) return 1;
+    uint64_t v[FX_PRE_MAX_OPS];
+    const FxPreOp *const ops = p->pre;
+    for (uint32_t i = 0U; i < n; i++) {
+        const FxPreOp *o = &ops[i];
+        switch (o->kind) {
+            case FX_PRE_CONST:
+                v[i] = o->c;
+                break;
+            case FX_PRE_LOAD: {
+                const uint8_t *src = fx_slot_at(slots, o->imm >> 24, o->imm & 0xFFFFFFU);
+                uint64_t x = 0ULL;
+                switch (o->op) {
+                    case 8U: memcpy(&x, src, 8U); break;
+                    case 4U: { uint32_t w4; memcpy(&w4, src, 4U); x = w4; break; }
+                    case 2U: { uint16_t w2; memcpy(&w2, src, 2U); x = w2; break; }
+                    default: x = *src; break;
+                }
+                v[i] = x;
+                break;
+            }
+            case FX_PRE_OP:
+                v[i] = fx_eval_op(o->op, v[o->a], fx_op_is_binary(o->op) ? v[o->b] : 0ULL);
+                break;
+            default:
+                if (((v[o->a] != 0ULL) != (o->op != 0U)) && (live &= ~o->imm) == 0U) return 0;
+                v[i] = 0ULL;
+                break;
+        }
+    }
+    return 1;
+}
+
 int fx_proved_run(const FxProved *p, const FxSlots *slots, uint64_t *left, int say) {
+    if (!say && !fx_pre_holds(p, slots)) return 0;
     FxProvedTls *const t = &fx_proved_tls;
     uint8_t *const f = t->stack + p->base;
     for (uint32_t i = 0U; i < p->n_in; i++) {
@@ -161,6 +215,146 @@ int fx_proved_run(const FxProved *p, const FxSlots *slots, uint64_t *left, int s
 static int by_address(const void *a, const void *b) {
     const uint64_t x = ((const uint64_t *)a)[1], y = ((const uint64_t *)b)[1];
     return (x > y) - (x < y);
+}
+
+static inline int fx_pre_is_bin(uint8_t op) {
+    switch (op) {
+        case TRJITT_FX_ADD: case TRJITT_FX_SUB: case TRJITT_FX_MUL:
+        case TRJITT_FX_OR:  case TRJITT_FX_AND: case TRJITT_FX_XOR:
+        case TRJITT_FX_SHL: case TRJITT_FX_SHR: case TRJITT_FX_SAR:
+        case TRJITT_FX_UMULH: case TRJITT_FX_SMULH:
+        case TRJITT_FX_SHL32: case TRJITT_FX_SHR32: case TRJITT_FX_SAR32:
+        case TRJITT_FX_EQ:  case TRJITT_FX_NE:
+        case TRJITT_FX_LTU: case TRJITT_FX_LEU: case TRJITT_FX_LTS: case TRJITT_FX_LES:
+        case TRJITT_FX_SET: case TRJITT_FX_CMP8:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static uint16_t fx_pre_intern(const FxTapeX *t, uint32_t v, FxPreOp *buf, uint32_t *n_buf, uint32_t depth) {
+    if (!depth) return UINT16_MAX;
+    if (v < t->n_consts) {
+        const uint64_t c = t->consts[v];
+        for (uint32_t i = 0U; i < *n_buf; i++) if (buf[i].kind == FX_PRE_CONST && buf[i].c == c) return (uint16_t)i;
+        if (*n_buf >= FX_PRE_MAX_OPS) return UINT16_MAX;
+        buf[*n_buf] = (FxPreOp){ .kind = FX_PRE_CONST, .c = c };
+        return (uint16_t)(*n_buf)++;
+    }
+    const TrjittFissionOp *o = &t->ops[v - t->n_consts];
+    if (o->op == TRJITT_FX_LOAD) {
+        for (uint32_t i = 0U; i < *n_buf; i++) if (buf[i].kind == FX_PRE_LOAD && buf[i].op == o->aux && buf[i].imm == o->imm) return (uint16_t)i;
+        if (*n_buf >= FX_PRE_MAX_OPS) return UINT16_MAX;
+        buf[*n_buf] = (FxPreOp){ .kind = FX_PRE_LOAD, .op = o->aux, .imm = o->imm };
+        return (uint16_t)(*n_buf)++;
+    }
+    if (fx_op_is_unary(o->op)) {
+        const uint16_t ia = fx_pre_intern(t, o->a, buf, n_buf, depth - 1U);
+        if (ia == UINT16_MAX) return UINT16_MAX;
+        for (uint32_t i = 0U; i < *n_buf; i++) if (buf[i].kind == FX_PRE_OP && buf[i].op == o->op && buf[i].a == ia && buf[i].b == 0U) return (uint16_t)i;
+        if (*n_buf >= FX_PRE_MAX_OPS) return UINT16_MAX;
+        buf[*n_buf] = (FxPreOp){ .kind = FX_PRE_OP, .op = o->op, .a = ia, .b = 0U };
+        return (uint16_t)(*n_buf)++;
+    }
+    if (fx_pre_is_bin(o->op)) {
+        const uint16_t ia = fx_pre_intern(t, o->a, buf, n_buf, depth - 1U);
+        if (ia == UINT16_MAX) return UINT16_MAX;
+        const uint16_t ib = fx_pre_intern(t, o->b, buf, n_buf, depth - 1U);
+        if (ib == UINT16_MAX) return UINT16_MAX;
+        for (uint32_t i = 0U; i < *n_buf; i++) if (buf[i].kind == FX_PRE_OP && buf[i].op == o->op && buf[i].a == ia && buf[i].b == ib) return (uint16_t)i;
+        if (*n_buf >= FX_PRE_MAX_OPS) return UINT16_MAX;
+        buf[*n_buf] = (FxPreOp){ .kind = FX_PRE_OP, .op = o->op, .a = ia, .b = ib };
+        return (uint16_t)(*n_buf)++;
+    }
+    return UINT16_MAX;
+}
+
+typedef struct FxPreCand { uint32_t op_idx; uint8_t leaf, prio; } FxPreCand;
+
+static void fx_build_pre(FxProved *p, const FxTapeX *const *x, uint32_t n_x, const uint64_t len[FX_SLOTS], uint32_t joined, void *(*take)(void *user, size_t n), void *user) {
+    p->joined_mask = joined;
+    p->n_pre = 0U;
+    p->pre = NULL;
+    if (!joined) return;
+    FxPreCand cand[512];
+    uint32_t n_cand = 0U;
+    for (uint32_t leaf = 0U; leaf < n_x; leaf++) {
+        if (!((joined >> leaf) & 1U)) continue;
+        const FxTapeX *t = x[leaf];
+        if (!t || t->n_params != 0U) continue;
+        const uint32_t nc = t->n_consts, nv = nc + t->n_ops;
+        uint8_t *pure = (uint8_t *)calloc((size_t)nv + 1U, 1U);
+        uint8_t *prio = (uint8_t *)malloc((size_t)nv + 1U);
+        uint8_t *dep  = (uint8_t *)calloc((size_t)nv + 1U, 1U);
+        if (!pure || !prio || !dep) { free(pure); free(prio); free(dep); return; }
+        for (uint32_t c = 0U; c < nc; c++) { pure[c] = 1U; prio[c] = 4U; dep[c] = 1U; }
+        uint32_t leaf_guards = 0U;
+        for (uint32_t i = 0U; i < t->n_ops; i++) {
+            const TrjittFissionOp *o = &t->ops[i];
+            const uint32_t v = nc + i;
+            prio[v] = 4U;
+            if (o->op == TRJITT_FX_LOAD) {
+                const uint32_t slot = o->imm >> 24, off = o->imm & 0xFFFFFFU, w = o->aux;
+                if ((w == 1U || w == 2U || w == 4U || w == 8U) && slot < FX_SLOTS && (uint64_t)off + w <= len[slot] &&
+                    (!fx_is_lamports(slot, off) || off + w <= 8U) &&
+                    (slot != FX_SLOT_CLOCK || (uint64_t)off + w <= offsetof(FxEnv, by))) {
+                    pure[v] = 1U;
+                    dep[v] = 1U;
+                    prio[v] = slot >= FX_SLOT_IX ? 0U : slot == FX_SLOT_CLOCK ? 1U : (slot == FX_SLOT_KEYS || off < 24U) ? 2U : 3U;
+                }
+            } else if (fx_op_is_unary(o->op)) {
+                if (o->a < v && pure[o->a] && dep[o->a] < 14U) {
+                    pure[v] = 1U;
+                    dep[v] = (uint8_t)(dep[o->a] + 1U);
+                    prio[v] = prio[o->a];
+                }
+            } else if (fx_pre_is_bin(o->op)) {
+                if (o->a < v && o->b < v && pure[o->a] && pure[o->b]) {
+                    const uint8_t d = dep[o->a] > dep[o->b] ? dep[o->a] : dep[o->b];
+                    if (d < 14U) {
+                        pure[v] = 1U;
+                        dep[v] = (uint8_t)(d + 1U);
+                        prio[v] = prio[o->a] < prio[o->b] ? prio[o->a] : prio[o->b];
+                    }
+                }
+            } else if (o->op == TRJITT_FX_GUARD) {
+                if (o->a < v && pure[o->a] && leaf_guards < 48U && n_cand < 512U) {
+                    cand[n_cand++] = (FxPreCand){ .op_idx = i, .leaf = (uint8_t)leaf, .prio = prio[o->a] };
+                    leaf_guards++;
+                }
+            }
+        }
+        free(pure); free(prio); free(dep);
+    }
+    FxPreOp buf[FX_PRE_MAX_OPS];
+    uint32_t n_buf = 0U;
+    for (uint8_t pr = 0U; pr <= 4U; pr++) {
+        for (uint32_t ci = 0U; ci < n_cand; ci++) {
+            if (cand[ci].prio != pr) continue;
+            const FxTapeX *t = x[cand[ci].leaf];
+            const TrjittFissionOp *g = &t->ops[cand[ci].op_idx];
+            const uint8_t expect = (uint8_t)(g->aux != 0U);
+            const uint32_t saved = n_buf;
+            const uint16_t ia = fx_pre_intern(t, g->a, buf, &n_buf, 16U);
+            if (ia == UINT16_MAX) { n_buf = saved; continue; }
+            uint32_t found = UINT32_MAX;
+            for (uint32_t i = 0U; i < n_buf; i++) if (buf[i].kind == FX_PRE_GUARD && buf[i].a == ia && buf[i].op == expect) { found = i; break; }
+            if (found != UINT32_MAX) {
+                buf[found].imm |= 1U << cand[ci].leaf;
+            } else if (n_buf < FX_PRE_MAX_OPS) {
+                buf[n_buf++] = (FxPreOp){ .kind = FX_PRE_GUARD, .op = expect, .a = ia, .imm = 1U << cand[ci].leaf };
+            } else {
+                n_buf = saved;
+            }
+        }
+    }
+    if (!n_buf) return;
+    FxPreOp *pre = (FxPreOp *)take(user, (size_t)n_buf * sizeof(*pre));
+    if (!pre) return;
+    memcpy(pre, buf, (size_t)n_buf * sizeof(*pre));
+    p->pre = pre;
+    p->n_pre = n_buf;
 }
 
 /* What `w[0 .. n)` says, where the runs of all threads and processes find it. `x[0 .. n_x)`: the tapes it was made of. `len[s]`: how long the memory of
@@ -228,6 +422,7 @@ const FxProved *fx_proved_load(FxCode *code, uint64_t *w, uint64_t n, const FxTa
     }
     if (at + (native + 7U) / 8U > n) return NULL;
     p->in = in; p->leaf = leaf; p->map = map; p->n_leaf = (uint32_t)n_leaf; p->base = (uint32_t)(4096U * nest);
+    fx_build_pre(p, x, n_x, len, *joined, take, user);
     p->fn = (trjitt_fn_t)(uintptr_t)fx_code_publish(code, (const uint8_t *)(w + at), (size_t)native);
     if (fx_proved_tls.last_map == p) fx_proved_tls.last_map = NULL;
     return p->fn ? p : NULL;

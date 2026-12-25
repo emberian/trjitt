@@ -657,8 +657,14 @@ void trjitt_host_free(TrjittHostProgram *prog);
 typedef struct TrjittBlockProfile TrjittBlockProfile;
 TrjittBlockProfile *trjitt_profile_new(void);
 void     trjitt_profile_free(TrjittBlockProfile *p);
-/* Adds one run: the starts of the blocks it entered, each once, in the order of first entry.
- * Returns 0, or -1 without memory (the profile stays usable). */
+/* Tells the profile, new or read, which program its runs are of: the text and the function registry as
+ * `trjitt_host_compile_with_registries` takes them. Needed once before the first run is added. The text is not kept.
+ * Returns 0, or -1 without memory. */
+int      trjitt_profile_program(TrjittBlockProfile *p, const uint8_t *text, uint64_t text_len, uint32_t sbpf_ver,
+                                const uint32_t *func_keys_and_pcs, uint64_t num_funcs);
+/* Adds one run: the slots at which it entered a block by a jump, a call or a return, taken or not, and where it began, in
+ * the order of first entry. Blocks that it fell into from the code in front of them need not be listed: they are added here.
+ * Returns 0, or -1 without memory or a program (the profile stays usable). */
 int      trjitt_profile_add_run(TrjittBlockProfile *p, uint32_t kind, const uint32_t *starts, uint32_t cnt);
 uint32_t trjitt_profile_runs(const TrjittBlockProfile *p);
 /* Writes the order if `cap` is large enough. Returns the number of starts, or -1 without memory. */

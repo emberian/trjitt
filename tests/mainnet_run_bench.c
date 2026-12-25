@@ -116,22 +116,16 @@ static uint64_t stands(Call *k, int64_t u) {
     memcpy(buf, k->r->in, k->r->n); memset(stack, 0, STACK); memset(heap, 0, k->r->heap);     /* a run cut short leaves what a whole run would have put back itself */
     return c->exit_code == TRJITT_HOST_EXIT_OOC ? c->halt_pc : UINT64_MAX;
 }
-static int64_t target(const uint8_t *i) { int16_t o; memcpy(&o, i + 2, 2U); return o; }
-static int64_t wide(const uint8_t *i) { int32_t o; memcpy(&o, i + 4, 4U); return o; }
-/* The blocks a call enters. With a budget of u units it stops in front of the instruction it cannot pay for. From there to the next jump or call the way is
- * known, and what a system call takes is found by halving. */
+/* Where a call enters a block by a jump, a call or a return. With a budget of u units it stops in front of the instruction it cannot pay for. From there to
+ * the next jump or call the way is known, and what a system call takes is found by halving. */
 static void trace(Call *k) {
-    const uint8_t *t = k->g->p.text; const uint64_t slots = k->g->p.text_len / 8U; uint8_t *lead = calloc(slots + 1U, 1U); uint32_t *s = malloc(4U * (slots + 1U)), n = 0;
-    for (uint64_t i = 0; i < slots; i++) {
-        const uint8_t op = t[8U * i], c = op & 7U; if (op == 0x18U) { i++; continue; } if (c != 5U && c != 6U) continue;
-        lead[i + 1U] = 1U; const int64_t to = (int64_t)i + 1 + (op == 0x85U ? wide(t + 8U * i) : target(t + 8U * i));
-        if (op != 0x95U && op != 0x8dU && to >= 0 && to < (int64_t)slots && !(op == 0x85U && t[8U * i + 1U] >> 4 != 1U)) lead[to] = 1U;
-    }
+    const uint8_t *t = k->g->p.text; const uint64_t slots = k->g->p.text_len / 8U; uint8_t *seen = calloc(slots + 1U, 1U); uint32_t *s = malloc(4U * (slots + 1U)), n = 0;
     const int64_t used = (int64_t)k->r->units - k->cu;
     for (int64_t u = 0; u < used;) {
         uint64_t pc = stands(k, u); if (pc >= slots) break;
-        for (int first = 1;; first = 0) {
-            const uint8_t op = t[8U * pc], c = op & 7U; if ((first || lead[pc]) && lead[pc] != 2U) { lead[pc] = 2U; s[n++] = (uint32_t)pc; }
+        if (!seen[pc]) { seen[pc] = 1U; s[n++] = (uint32_t)pc; }
+        for (;;) {
+            const uint8_t op = t[8U * pc], c = op & 7U;
             u++; if (op != 0x18U && (c == 5U || c == 6U)) break;
             pc += op == 0x18U ? 2U : 1U; if (pc >= slots) break;
         }
@@ -142,7 +136,7 @@ static void trace(Call *k) {
         }
     }
     if (n) (void)trjitt_profile_add_run(k->g->seen, k->r->tag[0], s, n);
-    free(lead); free(s);
+    free(seen); free(s);
 }
 static int build(const Prog *g, uint32_t flags, const TrjittBlockOrder *o, TrjittHostProgram **out) {
     const TrjittHostConfig c = { .text_vaddr = g->p.text_vaddr, .max_call_depth = 64U, .flags = flags, .order = o };
@@ -206,7 +200,7 @@ int main(int argc, char **argv) {
         if (!g) {
             g = &G[ng++]; memcpy(g->pid, r->pid, 32U); address(r->pid, g->name, 9U); char path[4200], hex[65]; for (int j = 0; j < 32; j++) snprintf(hex + 2 * j, 3U, "%02x", r->pid[j]);
             snprintf(path, sizeof(path), "%s/%s", argv[1], hex); g->elf = slurp(path, &g->elf_len); g->seen = trjitt_profile_new();
-            const char *e = g->elf ? load_program(g->elf, g->elf_len, &g->p) : "no file"; if (e) { g->p.text = NULL; fprintf(stderr, "%s: %s\n", g->name, e); }
+            const char *e = g->elf ? load_program(g->elf, g->elf_len, &g->p) : "no file"; if (e) { g->p.text = NULL; fprintf(stderr, "%s: %s\n", g->name, e); } else if (trjitt_profile_program(g->seen, g->p.text, g->p.text_len, g->p.sbpf_ver, NULL, 0U)) return 1;
         }
         r->kind = (int)(g - G); if (g->runs++ >= most) { free(r->in); free(r); continue; }
         R[nr++] = r;

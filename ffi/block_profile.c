@@ -4,8 +4,12 @@
  * Nothing here has to be right for the compiled code to be right: the compiler takes the order as a
  * hint and places every block exactly once whatever it holds (`BlockOrder.arrange_spec`).
  *
- * A run is the list of block starts it entered, each once, in the order of first entry. A block is
- * usual for a kind if at least a third of the runs of that kind entered it. The layout is:
+ * A host notes a block when a jump, a call or a return leads to it, which costs it nothing in straight
+ * code. A block that a run falls into from the code in front of it is not noted. Which ones those are
+ * follows from the text: from a noted start the run goes on to the next jump, call or exit, past every
+ * block start on the way. `trjitt_profile_add_run` adds them, so a run here is all block starts it
+ * reached, each once, in the order of first entry. (One that ends with a fault in straight code counts
+ * the starts behind the fault, too.) A block is usual for a kind if at least a third of the runs of that kind entered it. The layout is:
  *   1. blocks usual for several kinds that make up half of all runs,
  *   2. the usual blocks of each kind, the most frequent kind first,
  *   3. everything else that ran.
@@ -17,7 +21,7 @@
 
 #define KINDS_MAX   64U
 #define KIND_OTHER  (KINDS_MAX - 1U)       /* kinds past the first 63 share a column */
-#define PROFILE_MAGIC 0x3150424aU          /* "JBP1" */
+#define PROFILE_MAGIC 0x3250424aU          /* "JBP2"; in "JBP1" the blocks that runs fell into were missing */
 
 typedef struct { uint32_t pc, runs; } Block;
 typedef struct { uint64_t key; uint32_t cnt; } Edge;        /* from<<32 | to, as block indices; cnt==0: empty */
@@ -30,7 +34,11 @@ struct TrjittBlockProfile {
     uint32_t *cnt;                                          /* block_cap rows of KINDS_MAX */
     uint32_t *slot;                                         /* hash of pc -> block index + 1 */
     Edge     *edge;
+    uint8_t  *at;                                           /* of the program: what each slot is */
+    uint32_t slots, run_cap;
+    uint32_t *run;                                          /* the run being added */
 };
+enum { START = 1, END = 2, WIDE = 4, SEEN = 8 };            /* a block starts here; it ends with this; two slots; in this run already */
 
 static uint32_t mix32(uint32_t x) { x *= 0x9e3779b1U; return x ^ (x >> 15); }
 static uint64_t mix64(uint64_t x) { x *= 0x9e3779b97f4a7c15ULL; return x ^ (x >> 29); }
@@ -39,7 +47,7 @@ TrjittBlockProfile *trjitt_profile_new(void) { return calloc(1, sizeof(TrjittBlo
 
 void trjitt_profile_free(TrjittBlockProfile *p) {
     if (!p) return;
-    free(p->block); free(p->cnt); free(p->slot); free(p->edge); free(p);
+    free(p->block); free(p->cnt); free(p->slot); free(p->edge); free(p->at); free(p->run); free(p);
 }
 
 static int slots_grow(TrjittBlockProfile *p) {
@@ -108,8 +116,63 @@ static uint32_t kind_column(TrjittBlockProfile *p, uint32_t kind) {
     return KIND_OTHER;
 }
 
+/* The block starts are those of the compiler (`verifyRawMarkLeadersStepExact`): where a jump or a call goes, and behind each
+ * jump, call and exit. */
+int trjitt_profile_program(TrjittBlockProfile *p, const uint8_t *text, uint64_t text_len, uint32_t sbpf_ver, const uint32_t *func_keys_and_pcs, uint64_t num_funcs) {
+    if (!p || (!text && text_len) || text_len / 8U >= UINT32_MAX || (!func_keys_and_pcs && num_funcs)) return -1;
+    const uint32_t slots = (uint32_t)(text_len / 8U);
+    uint8_t *at = calloc((size_t)slots + 1U, 1U);
+    if (!at) return -1;
+    for (uint32_t i = 0; i < slots; i++) {
+        const uint8_t *w = text + 8U * (size_t)i, op = w[0];
+        if (op == 0x18U) { at[i++] |= WIDE; continue; }
+        if ((op & 7U) != 5U && ((op & 7U) != 6U || sbpf_ver < 3U)) continue;      /* class 6: 32-bit jumps from v3 on, products in v2 */
+        at[i] |= END; at[i + 1U] |= START;
+        int64_t to = -1;
+        if (op == 0x85U) { int32_t imm; memcpy(&imm, w + 4, 4U); if (w[1] >> 4 == 1U && !num_funcs) to = (int64_t)i + 1 + imm; }
+        else if (op != 0x8dU && op != 0x95U && op != 0x9dU) { int16_t off; memcpy(&off, w + 2, 2U); to = (int64_t)i + 1 + off; }
+        if (to >= 0 && to < (int64_t)slots) at[to] |= START;
+    }
+    for (uint64_t j = 0; j < num_funcs; j++) if (func_keys_and_pcs[2U * j + 1U] < slots) at[func_keys_and_pcs[2U * j + 1U]] |= START;
+    free(p->at); p->at = at; p->slots = slots;
+    return 0;
+}
+
+static int run_push(TrjittBlockProfile *p, uint32_t n, uint32_t pc) {
+    if (n == p->run_cap) {
+        uint32_t cap = p->run_cap ? 2U * p->run_cap : 1024U, *r = realloc(p->run, cap * sizeof *r);
+        if (!r) return 0;
+        p->run = r; p->run_cap = cap;
+    }
+    p->run[n] = pc; p->at[pc] |= SEEN;
+    return 1;
+}
+
+/* Every block start that a run with these noted ones reached, to p->run. Returns their number, UINT32_MAX without memory. */
+static uint32_t run_whole(TrjittBlockProfile *p, const uint32_t *starts, uint32_t cnt) {
+    uint32_t n = 0; int ok = 1;
+    for (uint32_t i = 0; ok && i < cnt; i++) {
+        uint32_t pc = starts[i];
+        if (pc >= p->slots || p->at[pc] & SEEN) continue;   /* seen: its way on is in the run as well */
+        for (;;) {
+            if (!(ok = run_push(p, n, pc))) break;
+            n++;
+            do {
+                if (p->at[pc] & END) { pc = p->slots; break; }
+                pc += p->at[pc] & WIDE ? 2U : 1U;
+            } while (pc < p->slots && !(p->at[pc] & START));
+            if (pc >= p->slots || p->at[pc] & SEEN) break;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) p->at[p->run[i]] &= (uint8_t)~SEEN;
+    return ok ? n : UINT32_MAX;
+}
+
 int trjitt_profile_add_run(TrjittBlockProfile *p, uint32_t kind, const uint32_t *starts, uint32_t cnt) {
-    if (!p || (!starts && cnt)) return -1;
+    if (!p || !p->at || (!starts && cnt)) return -1;
+    cnt = run_whole(p, starts, cnt);
+    if (cnt == UINT32_MAX) return -1;
+    starts = p->run;
     uint32_t col = kind_column(p, kind), prev = UINT32_MAX;
     p->kind_runs[col]++;
     for (uint32_t i = 0; i < cnt; i++) {

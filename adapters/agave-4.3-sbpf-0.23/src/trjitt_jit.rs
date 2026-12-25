@@ -404,6 +404,7 @@ struct TrjittBlockOrder {
 struct ProfileFns {
     new: unsafe extern "C" fn() -> *mut c_void,
     free: unsafe extern "C" fn(*mut c_void),
+    program: unsafe extern "C" fn(*mut c_void, *const u8, u64, u32, *const u32, u64) -> libc::c_int,
     add_run: unsafe extern "C" fn(*mut c_void, u32, *const u32, u32) -> libc::c_int,
     runs: unsafe extern "C" fn(*const c_void) -> u32,
     order: unsafe extern "C" fn(*const c_void, *mut u32, u64) -> i64,
@@ -428,7 +429,7 @@ struct ProfileHandle {
 unsafe impl Send for ProfileHandle {}
 
 impl BlockProfile {
-    fn open(lib: &TrjittLib, ver: u32, entry_pc: u64, text: &[u8]) -> Option<Self> {
+    fn open(lib: &TrjittLib, ver: u32, entry_pc: u64, text: &[u8], func_keys_and_pcs: &[u32]) -> Option<Self> {
         static SETTINGS: OnceLock<Option<(PathBuf, u32)>> = OnceLock::new();
         let (dir, wanted) = SETTINGS
             .get_or_init(|| {
@@ -458,6 +459,15 @@ impl BlockProfile {
             if read.is_null() { (fns.new)() } else { read }
         };
         if raw.is_null() {
+            return None;
+        }
+        // The library adds the blocks that a run falls into, for which it needs the text.
+        let funcs = (func_keys_and_pcs.len() / 2) as u64;
+        let known = unsafe {
+            (fns.program)(raw, text.as_ptr(), text.len() as u64, ver, func_keys_and_pcs.as_ptr(), funcs)
+        };
+        if known != 0 {
+            unsafe { (fns.free)(raw) };
             return None;
         }
         let had = unsafe { (fns.runs)(raw) };
@@ -903,6 +913,7 @@ fn try_open_library(path: &str) -> Result<TrjittLib, String> {
                     Some(ProfileFns {
                         new: opt_sym(handle, "trjitt_profile_new")?,
                         free: opt_sym(handle, "trjitt_profile_free")?,
+                        program: opt_sym(handle, "trjitt_profile_program")?,
                         add_run: opt_sym(handle, "trjitt_profile_add_run")?,
                         runs: opt_sym(handle, "trjitt_profile_runs")?,
                         order: opt_sym(handle, "trjitt_profile_order")?,
@@ -1676,7 +1687,7 @@ impl TrjittJitProgram {
         let (text_vaddr, text) = executable.get_text_bytes();
         let (syscall_keys, func_keys_and_pcs) = collect_legacy_registries(executable);
         let entry_pc = executable.get_entrypoint_instruction_offset() as u64;
-        let profile = (!is_semantics).then(|| BlockProfile::open(lib, ver, entry_pc, text)).flatten();
+        let profile = (!is_semantics).then(|| BlockProfile::open(lib, ver, entry_pc, text, &func_keys_and_pcs)).flatten();
         let order = profile.as_ref().map_or_else(Vec::new, BlockProfile::order);
         let block_order = TrjittBlockOrder { starts: order.as_ptr(), count: order.len() as u64 };
         let host_cfg = TrjittHostConfig {

@@ -23,6 +23,10 @@ together.
 
 A host interprets a run now and then, lists the blocks it entered, and passes the list to
 `trjitt_profile_add_run` with the kind of instruction (the first byte of its data).
+A host notes a block behind every jump, call and return, taken or not, which costs nothing in straight code. A block that a run
+falls into from the code in front of it is not noted. The library adds those: `trjitt_profile_program` gives it the text, and
+from each noted start it goes on to the next jump, call or exit, past every block start on the way. Without them such blocks stayed
+in the tail, pages from the code that runs into them.
 `trjitt_profile_order` puts blocks that most runs use first, then the usual blocks of each kind, then
 what ran at all; within a part, a block is followed by the one that most often came next. A profile can
 be written out and read back, so what was learned survives a restart (`ffi/block_profile.c`).

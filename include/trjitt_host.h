@@ -669,6 +669,49 @@ int64_t trjitt_host_specialize_slot_ext(const uint8_t *code, uint64_t code_len,
                                         uint8_t *stack_snapshot, uint8_t *heap_snapshot,
                                         TrjittHostProgram **out);
 
+/* Pre-lifted sBPF program handle and sparse prefix plan for sub-millisecond (< 0.4 ms)
+ * pool- and user-general prefix specialization (`Trjitt.Ir.SlotSpecFast`).
+ *
+ * `trjitt_slot_prog_prepare` verifies and lifts `code` once per program load.
+ * `trjitt_slot_prog_fast_prefix` runs a single O(prefix_steps) provenance scan across flat
+ * `input` and/or direct-mapped `template_ctx->ext_regions_ptr` (supporting both unknown user
+ * accounts and mutating pool reserves, plus skipped nested calls and syscalls when
+ * `TRJITT_SLOT_SPEC_SKIP_SYSCALLS` is set in `spec->flags`), emitting verified sparse register
+ * and memory delta patches (`Trjitt.Ir.SlotSpecFast.sparseFastPrefix_sound`) with zero
+ * whole-program re-optimization and no `TRJITT_SLOT_SPEC_CALLS_LAND` requirement. */
+typedef struct TrjittSlotProg   TrjittSlotProg;
+typedef struct TrjittFastPrefix TrjittFastPrefix;
+
+typedef struct TrjittFastPrefixInfo {
+    uint32_t ok;                 /* 1: specialized prefix active; 0: runs base program */
+    uint32_t skipped_steps;      /* sBPF instructions skipped */
+    uint32_t resume_pc;          /* slot index entered after sparse patching */
+    uint32_t total_slots;        /* slots in the verified program */
+    uint64_t cu_cost;            /* exact compute units debited for the skipped prefix */
+    uint32_t n_skipped_syscalls; /* skipped memory/sysvar/log/PDA syscalls */
+    uint32_t n_reg_patches;      /* sparse register-byte patches */
+    uint32_t n_mem_patches;      /* sparse coalesced const/copy memory patches */
+    uint32_t patch_bytes;        /* total bytes written by sparse patches per call */
+    uint32_t skipped_log_len;
+    uint8_t  skipped_log[TRJITT_SLOT_MAX_LOG];
+} TrjittFastPrefixInfo;
+
+int64_t trjitt_slot_prog_prepare(const uint8_t *code, uint64_t code_len,
+                                 uint64_t entry_pc, uint32_t sbpf_ver,
+                                 const TrjittHostConfig *cfg,
+                                 TrjittSlotProg **out);
+void    trjitt_slot_prog_free(TrjittSlotProg *prog);
+
+int64_t trjitt_slot_prog_fast_prefix(const TrjittSlotProg *prog,
+                                     const TrjittNativeCtx *template_ctx,
+                                     const uint8_t *unknown_input_mask,
+                                     const uint8_t *const *unknown_ext_masks,
+                                     const TrjittSlotSpecConfig *spec,
+                                     TrjittFastPrefixInfo *info,
+                                     TrjittFastPrefix **out);
+int64_t trjitt_fast_prefix_exec(const TrjittFastPrefix *fp, TrjittNativeCtx *ctx);
+void    trjitt_fast_prefix_free(TrjittFastPrefix *fp);
+
 /* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);
 

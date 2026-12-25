@@ -99,23 +99,33 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
   have hue : r.state.mem.extRegions = #[] := Array.eq_empty_of_size_eq_zero g4
   have huf : r.state.frames = #[] := Array.eq_empty_of_size_eq_zero g2
   -- both runs up to where they meet
-  have o1 : On st.mem.input.data st { vm := st } ⟨env.template, env.marks, .start env.template env.marks, 0⟩ :=
-    ⟨hm, .start (by rw [hm.frames.size]; exact g1), rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have ha0 : a.t.mem.extRegions = #[] := by
+    have hk3 := k3
+    simp only [agreeBy, Bool.and_eq_true, decide_eq_true_eq] at hk3
+    exact Array.eq_empty_of_size_eq_zero hk3.1.2
+  have o1 : On (srcBytes st.mem) st { vm := st } ⟨env.template, env.marks, .start env.template env.marks, 0⟩ :=
+    ⟨hm, .startAll hm.mem (by rw [hm.frames.size]; exact g1), rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   have hdd : (reentryState st r.state cu).cu.toInt = st.cu.toInt - r.debit := hd
   rw [k5] at hcu
   obtain ⟨s1, p1, l1⟩ := (phaseRun_run hh.model hh.exact hh.poor r.steps _ a _ k1 ha o1 (by show ((0 : Nat) : Int) ≤ _; omega)).1 hcu
-  have ha0 : a.t.mem.extRegions = #[] := by
-    have hab' := agreeBy_agree k3
-    simp only [agree, Bool.and_eq_true, decide_eq_true_eq] at hab'
-    exact Array.eq_empty_of_size_eq_zero hab'.1.2
-  have hste : st.mem.extRegions = #[] := p1.ext.symm.trans (p1.rel.mem.extA_of_empty ha0)
-  have z := fun n i => get!_zeros n i
+  have hste : st.mem.extRegions = #[] := by
+    have hs1e : s1.vm.mem.extRegions = #[] := p1.rel.mem.extA_of_empty ha0
+    have hsz : (extMeta s1.vm.mem).size = (extMeta st.mem).size := congrArg Array.size p1.ext
+    rw [extMeta_size, extMeta_size, hs1e] at hsz
+    exact Array.eq_empty_of_size_eq_zero hsz.symm
+  have hte : env.template.mem.extRegions = #[] :=
+    Array.eq_empty_of_size_eq_zero (by rw [← hm.mem.extSize, hste]; rfl)
   have hrel : PrefixRel (env.marks.onlyInput r.state) (reentryState st r.state cu) r.state := by
     refine ⟨rfl, ⟨by rw [huf]; rfl, by rw [huf]; rfl, fun i hi => by rw [huf] at hi; exact absurd hi (Nat.not_lt_zero _)⟩, ⟨rfl, by rw [g3]; decide, rfl, fun _ _ => rfl⟩,
-      MemRel.mkFlat ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩ (by rw [hui]; exact hm.mem.input) ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩
-        (hm.mem.rodata.trans hro.symm) hste hue rfl⟩
-  have o2 : On st.mem.input.data (reentryState st r.state cu) { vm := reentryState st r.state cu } ⟨r.state, env.marks.onlyInput r.state, .start r.state env.marks, 0⟩ :=
-    ⟨hrel, Copy.start (s := reentryState st r.state cu) rfl, rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      ⟨⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩, by rw [hui]; exact hm.mem.input,
+       ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩, hm.mem.rodata.trans hro.symm,
+       by show st.mem.extRegions.size = r.state.mem.extRegions.size; rw [hste, hue],
+       by show env.marks.ext.size = r.state.mem.extRegions.size; rw [hue, hm.mem.mkExt, hte],
+       fun i hi => by rw [hue] at hi; exact absurd hi (Nat.not_lt_zero _)⟩⟩
+  have hsrcEq : srcBytes (reentryState st r.state cu).mem = srcBytes st.mem := srcBytes_congr rfl rfl
+  have hstEq : Prov.start r.state (env.marks.onlyInput r.state) = Prov.start r.state env.marks := rfl
+  have o2 : On (srcBytes st.mem) (reentryState st r.state cu) { vm := reentryState st r.state cu } ⟨r.state, env.marks.onlyInput r.state, .start r.state env.marks, 0⟩ :=
+    ⟨hrel, hstEq ▸ hsrcEq ▸ Copy.startAll hrel.mem (s := reentryState st r.state cu) rfl, rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   obtain ⟨s2, p2, l2⟩ := (phaseRun_run hh.model hh.exact hh.poor r.extra _ b _ k2 hb o2 (by show ((0 : Nat) : Int) ≤ _; rw [hdd]; omega)).1 (by rw [hdd]; omega)
   have e := agree_sound (agreeBy_agree k3) p1 (p2.relabel r.cert.φ.at) rfl (by rw [hdd]; show _ - (a.k : Int) = _ - (b.k : Int); omega) rfl rfl rfl rfl rfl
   have es : s2 = { vm := s2.vm } := by

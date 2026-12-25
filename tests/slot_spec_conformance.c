@@ -1848,6 +1848,265 @@ int main(int argc, char **argv) {
         free(elf);
     }
 
+    /* 7. Sub-millisecond pool- & user-general sparse prefix specializer (`TrjittSlotProg` /
+     *    `TrjittFastPrefix`) over direct-mapped `extRegions` on BOTH `spl_token.so` AND
+     *    `callx`-heavy `spl_token_2022.so` (`TransferFeeConfig`, ZERO `CALLS_LAND` flag!),
+     *    varying trader signer/account pubkeys (`--any-user`), balances, amounts, AND mint
+     *    `supply` reserves across calls while skipping nested calls and syscalls. */
+    for (int t22 = 0; t22 < 2; t22++) {
+        const char *path = t22 ? "corpus/mainnet/spl_token_2022.so" : "corpus/mainnet/spl_token.so";
+        uint64_t elf_len = 0;
+        uint8_t *elf = read_entire_file(path, &elf_len);
+        LoadedProgram lp;
+        const char *err = elf ? load_program(elf, elf_len, &lp) : "cannot read corpus ELF";
+        if (err != NULL) {
+            fail("fast_prefix %s load: %s", path, err);
+            free(elf);
+            continue;
+        }
+        uint8_t *tmpl_buf = (uint8_t *)xcalloc(INPUT_CAP);
+        uint8_t *work_buf = (uint8_t *)xcalloc(INPUT_CAP);
+        uint8_t *gen_buf  = (uint8_t *)xcalloc(INPUT_CAP);
+        uint8_t *mask_buf = (uint8_t *)xcalloc(INPUT_CAP);
+        uint8_t *stk      = (uint8_t *)xcalloc(STACK_CAP);
+        uint8_t *hp       = (uint8_t *)xcalloc(HEAP_CAP);
+
+        int fee_ext = t22;
+        size_t tok_len  = fee_ext ? 182U : 165U;
+        size_t mint_len = fee_ext ? 278U : 82U;
+        size_t al_tok   = (tok_len  + 7U) & ~(size_t)7U;
+        size_t al_mint  = (mint_len + 7U) & ~(size_t)7U;
+
+        InputLayout lay = build_transfer_checked_input(
+            tmpl_buf, t22, fee_ext, 2500ULL, 100000ULL, 50000ULL, 6U);
+
+        size_t r0 = 0U;
+        size_t r1 = 96U;
+        size_t r2 = r1 + al_tok + 10240U;
+        size_t r3 = r2 + 96U;
+        size_t r4 = r3 + al_mint + 10240U;
+        size_t r5 = r4 + 96U;
+        size_t r6 = r5 + al_tok + 10240U;
+        size_t r7 = r6 + 96U + 10240U;
+
+        /* Mark `--any-user` pubkeys, owners, lamports, balances, withheld fees, amount, AND mint supply! */
+        memset(mask_buf + r0 + 16U, 1, 32U);              /* src pubkey */
+        memset(mask_buf + r0 + 80U, 1, 8U);               /* src lamports */
+        memset(mask_buf + r1 + 32U, 1, 32U);              /* src token owner (= auth_pk) */
+        memset(mask_buf + r1 + 64U, 1, 8U);               /* src balance */
+        if (fee_ext) memset(mask_buf + r1 + 174U, 1, 8U); /* src withheld_amount */
+        memset(mask_buf + r3 + 36U, 1, 8U);               /* mint supply (mutating reserve!) */
+        memset(mask_buf + r4 + 16U, 1, 32U);              /* dst pubkey */
+        memset(mask_buf + r4 + 80U, 1, 8U);               /* dst lamports */
+        memset(mask_buf + r5 + 32U, 1, 32U);              /* dst token owner */
+        memset(mask_buf + r5 + 64U, 1, 8U);               /* dst balance */
+        if (fee_ext) memset(mask_buf + r5 + 174U, 1, 8U); /* dst withheld_amount */
+        memset(mask_buf + r6 + 16U, 1, 32U);              /* authority signer pubkey */
+        memset(mask_buf + r6 + 80U, 1, 8U);               /* authority lamports */
+        memset(mask_buf + lay.ix_data_off + 1U, 1, 8U);   /* transfer amount */
+
+        const size_t offs[8] = { r0, r1, r2, r3, r4, r5, r6, r7 };
+        const size_t lens[8] = { 96U, tok_len, 96U, mint_len, 96U, tok_len, 96U, lay.len - r7 };
+        /* ABIv1 metadata headers (r0, r2, r4, r6, r7) are writable in direct mapping
+         * (for in-header `borrow_state` / `original_data_len`), while mint data (r3) is read-only. */
+        const uint32_t flgs[8] = {
+            TRJITT_EXT_REGION_WRITABLE, TRJITT_EXT_REGION_WRITABLE,
+            TRJITT_EXT_REGION_WRITABLE, 0U,
+            TRJITT_EXT_REGION_WRITABLE, TRJITT_EXT_REGION_WRITABLE,
+            TRJITT_EXT_REGION_WRITABLE, TRJITT_EXT_REGION_WRITABLE
+        };
+        TrjittExtRegion exts[8];
+        const uint8_t *ext_masks[8];
+        for (int r = 0; r < 8; r++) {
+            exts[r] = (TrjittExtRegion){
+                .vm_addr = MM_INPUT + offs[r],
+                .len = lens[r],
+                .host_ptr = work_buf + offs[r],
+                .flags = flgs[r],
+                .region_index = (uint32_t)r,
+            };
+            ext_masks[r] = mask_buf + offs[r];
+        }
+
+        const TrjittHostConfig cfg = {
+            .text_vaddr = lp.text_vaddr,
+            .max_call_depth = 64U,
+            .stack_frame_size = 4096U,
+        };
+        TrjittHostProgram *generic = NULL;
+        TrjittSlotProg    *sprog   = NULL;
+        TrjittFastPrefix  *fp      = NULL;
+
+        int64_t rc = trjitt_host_compile_with_config(lp.text, lp.text_len, lp.entry_pc, lp.sbpf_ver,
+                                                     &cfg, &generic);
+        uint64_t tp0 = now_ns();
+        int64_t prc = trjitt_slot_prog_prepare(lp.text, lp.text_len, lp.entry_pc, lp.sbpf_ver,
+                                               &cfg, &sprog);
+        double prep_ms = (double)(now_ns() - tp0) / 1e6;
+
+        if (rc != 0 || generic == NULL || prc != 0 || sprog == NULL) {
+            fail("fast_prefix %s compile/prepare rc=%" PRId64 "/%" PRId64, path, rc, prc);
+        } else {
+            memcpy(work_buf, tmpl_buf, lay.len);
+            memset(stk, 0, STACK_CAP);
+            memset(hp, 0, HEAP_CAP);
+            HostEnv env = {0};
+            TrjittNativeCtx tctx;
+            memset(&tctx, 0, sizeof(tctx));
+            tctx.regs[1]  = MM_INPUT;
+            tctx.regs[10] = MM_STACK + ((lp.sbpf_ver == 1U || lp.sbpf_ver == 2U) ? STACK_CAP : 4096U);
+            tctx.cu = 200000;
+            tctx.rodata_ptr = lp.rodata; tctx.rodata_len = lp.rodata_len; tctx.rodata_vaddr = lp.rodata_vaddr;
+            tctx.stack_ptr = tctx.stack_wptr = stk; tctx.stack_len = tctx.stack_wlen = STACK_CAP;
+            tctx.heap_ptr  = tctx.heap_wptr  = hp;  tctx.heap_len  = tctx.heap_wlen  = HEAP_CAP;
+            tctx.ext_regions_ptr = exts;
+            tctx.ext_regions_count = 8U;
+            tctx.syscall_trampoline = host_syscall_cb;
+            tctx.user_data = &env;
+            trjitt_host_guess_regions(&tctx);
+
+            uint8_t clock[40];
+            clock_image(clock);
+            TrjittSlotSysvar sv = { .data = clock, .data_len = sizeof(clock) };
+            memcpy(sv.id, CLOCK_ID, 32);
+            /* Note: ZERO TRJITT_SLOT_SPEC_CALLS_LAND flag even on callx-heavy spl_token_2022.so! */
+            const TrjittSlotSpecConfig sc = {
+                .struct_size = sizeof(sc),
+                .flags = TRJITT_SLOT_SPEC_STD_SYSCALLS | TRJITT_SLOT_SPEC_SKIP_SYSCALLS,
+                .max_prefix_steps = 50000U,
+                .sysvars = &sv,
+                .n_sysvars = 1U,
+            };
+            TrjittFastPrefixInfo finfo;
+            uint64_t tf0 = now_ns();
+            int64_t frc = trjitt_slot_prog_fast_prefix(sprog, &tctx, NULL, ext_masks, &sc, &finfo, &fp);
+            double fast_us = (double)(now_ns() - tf0) / 1e3;
+
+            if (frc != 0 || fp == NULL || finfo.ok != 1U || finfo.skipped_steps == 0U ||
+                finfo.cu_cost < (uint64_t)finfo.skipped_steps) {
+                fail("trjitt_slot_prog_fast_prefix (%s) rc=%" PRId64 " ok=%u skipped=%u cu=%" PRIu64,
+                     path, frc, finfo.ok, finfo.skipped_steps, finfo.cu_cost);
+            } else {
+                printf("=== fast_prefix extRegions (%s, fee_ext=%d, --any-user + mutating supply) ===\n",
+                       path, fee_ext);
+                printf("  prepare_once=%.2f ms  fast_prefix=%.1f us  ok=%u skipped_steps=%u resume_pc=%u"
+                       " cu_cost=%" PRIu64 " skipped_syscalls=%u reg_patches=%u mem_patches=%u patch_bytes=%u B\n",
+                       prep_ms, fast_us, finfo.ok, finfo.skipped_steps, finfo.resume_pc,
+                       finfo.cu_cost, finfo.n_skipped_syscalls, finfo.n_reg_patches,
+                       finfo.n_mem_patches, finfo.patch_bytes);
+
+                const uint64_t amts[5] = { 2500ULL, 0ULL, 99999ULL, 4200ULL, 150000ULL }; /* call 4: insufficient funds error parity! */
+                const uint64_t srcs[5] = { 100000ULL, 777ULL, 100000ULL, 50000ULL, 10000ULL };
+                const uint64_t dsts[5] = { 50000ULL, 888ULL, 1ULL, 1000ULL, 2000ULL };
+                for (int c = 0; c < 5; c++) {
+                    build_transfer_checked_input(gen_buf, t22, fee_ext, amts[c], srcs[c], dsts[c], 6U);
+                    /* Vary trader pubkeys, owners, lamports, AND mint supply on every call! */
+                    uint8_t user_auth[32], user_src[32], user_dst[32], dst_owner[32];
+                    for (int b = 0; b < 32; b++) {
+                        user_auth[b] = (uint8_t)(0xA0U + 13U * c + b);
+                        user_src[b]  = (uint8_t)(0x30U + 17U * c + b);
+                        user_dst[b]  = (uint8_t)(0x60U + 19U * c + b);
+                        dst_owner[b] = (uint8_t)(0x90U + 23U * c + b);
+                    }
+                    memcpy(gen_buf + r0 + 16U, user_src, 32U);
+                    wr_u64(gen_buf + r0 + 80U, 2039280ULL + (uint64_t)c * 1000ULL);
+                    memcpy(gen_buf + r1 + 32U, user_auth, 32U);
+                    wr_u64(gen_buf + r3 + 36U, 9000000000ULL + (uint64_t)c * 777777ULL); /* mutating mint supply! */
+                    memcpy(gen_buf + r4 + 16U, user_dst, 32U);
+                    wr_u64(gen_buf + r4 + 80U, 2039280ULL + (uint64_t)c * 2000ULL);
+                    memcpy(gen_buf + r5 + 32U, dst_owner, 32U);
+                    if (fee_ext) {
+                        wr_u64(gen_buf + r1 + 174U, (uint64_t)c * 11ULL);
+                        wr_u64(gen_buf + r5 + 174U, (uint64_t)c * 29ULL);
+                    }
+                    memcpy(gen_buf + r6 + 16U, user_auth, 32U);
+                    wr_u64(gen_buf + r6 + 80U, 50000000ULL + (uint64_t)c * 3333ULL);
+
+                    /* Generic run */
+                    memcpy(work_buf, gen_buf, lay.len);
+                    memset(stk, 0, STACK_CAP); memset(hp, 0, HEAP_CAP); memset(&env, 0, sizeof(env));
+                    TrjittNativeCtx cg = tctx;
+                    cg.cu = 100000;
+                    int64_t grc = trjitt_host_exec(generic, &cg);
+                    uint8_t *snap_g = (uint8_t *)xmalloc(lay.len);
+                    memcpy(snap_g, work_buf, lay.len);
+
+                    /* FastPrefix run (zero stack_snapshot copy — starts from clean zeroed stack/heap!) */
+                    memcpy(work_buf, gen_buf, lay.len);
+                    memset(stk, 0, STACK_CAP); memset(hp, 0, HEAP_CAP); memset(&env, 0, sizeof(env));
+                    TrjittNativeCtx cs = tctx;
+                    cs.cu = 100000;
+                    int64_t src2 = trjitt_fast_prefix_exec(fp, &cs);
+
+                    if (grc != 0 || src2 != 0 || cs.exit_code != cg.exit_code ||
+                        cs.cu != cg.cu || cs.regs[0] != cg.regs[0] ||
+                        memcmp(work_buf, snap_g, lay.len) != 0) {
+                        fail("fast_prefix (%s) call %d mismatch: exit %u/%u cu %" PRId64 "/%" PRId64
+                             " r0 %" PRIu64 "/%" PRIu64 " memcmp=%d",
+                             path, c, cg.exit_code, cs.exit_code, cg.cu, cs.cu,
+                             cg.regs[0], cs.regs[0], memcmp(work_buf, snap_g, lay.len));
+                    }
+                    free(snap_g);
+                }
+
+                /* OOC budget sweep from 0 (below cu_cost!) through cu_cost up to used + 2 */
+                int64_t used = 0;
+                {
+                    memcpy(work_buf, tmpl_buf, lay.len);
+                    memset(stk, 0, STACK_CAP); memset(hp, 0, HEAP_CAP); memset(&env, 0, sizeof(env));
+                    TrjittNativeCtx cg = tctx; cg.cu = 100000;
+                    (void)trjitt_host_exec(generic, &cg);
+                    used = 100000 - cg.cu;
+                }
+                int64_t step = used > 500 ? used / 40 : 13;
+                for (int64_t b = 0; b <= used + 2; b += step) {
+                    memcpy(work_buf, tmpl_buf, lay.len);
+                    memset(stk, 0, STACK_CAP); memset(hp, 0, HEAP_CAP); memset(&env, 0, sizeof(env));
+                    TrjittNativeCtx cg = tctx; cg.cu = b;
+                    (void)trjitt_host_exec(generic, &cg);
+
+                    memcpy(work_buf, tmpl_buf, lay.len);
+                    memset(stk, 0, STACK_CAP); memset(hp, 0, HEAP_CAP); memset(&env, 0, sizeof(env));
+                    TrjittNativeCtx cs = tctx; cs.cu = b;
+                    (void)trjitt_fast_prefix_exec(fp, &cs);
+
+                    if (cs.exit_code != cg.exit_code || cs.cu != cg.cu ||
+                        (cg.exit_code == TRJITT_HOST_EXIT_OK && cs.regs[0] != cg.regs[0])) {
+                        fail("fast_prefix (%s) budget %" PRId64 " mismatch: exit %u/%u cu %" PRId64 "/%" PRId64,
+                             path, b, cg.exit_code, cs.exit_code, cg.cu, cs.cu);
+                        break;
+                    }
+                }
+                /* Exact boundary budgets around cu_cost */
+                for (int64_t d = -2; d <= 2; d++) {
+                    int64_t b = (int64_t)finfo.cu_cost + d;
+                    if (b < 0) continue;
+                    memcpy(work_buf, tmpl_buf, lay.len);
+                    memset(stk, 0, STACK_CAP); memset(hp, 0, HEAP_CAP); memset(&env, 0, sizeof(env));
+                    TrjittNativeCtx cg = tctx; cg.cu = b;
+                    (void)trjitt_host_exec(generic, &cg);
+
+                    memcpy(work_buf, tmpl_buf, lay.len);
+                    memset(stk, 0, STACK_CAP); memset(hp, 0, HEAP_CAP); memset(&env, 0, sizeof(env));
+                    TrjittNativeCtx cs = tctx; cs.cu = b;
+                    (void)trjitt_fast_prefix_exec(fp, &cs);
+
+                    if (cs.exit_code != cg.exit_code || cs.cu != cg.cu) {
+                        fail("fast_prefix (%s) boundary budget %" PRId64 " mismatch: exit %u/%u cu %" PRId64 "/%" PRId64,
+                             path, b, cg.exit_code, cs.exit_code, cg.cu, cs.cu);
+                    }
+                }
+            }
+        }
+        trjitt_fast_prefix_free(fp);
+        trjitt_slot_prog_free(sprog);
+        if (generic) trjitt_host_free(generic);
+        free(hp); free(stk);
+        free(mask_buf); free(gen_buf); free(work_buf); free(tmpl_buf);
+        free_program(&lp);
+        free(elf);
+    }
+
     printf("slot_spec_conformance: %s\n", g_failures == 0 ? "PASS" : "FAIL");
     return g_failures == 0 ? 0 : 1;
 }

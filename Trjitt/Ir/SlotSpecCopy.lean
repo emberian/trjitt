@@ -18,7 +18,7 @@ a marked value is not an obstacle: what it writes has no source.
 
 namespace Trjitt.Ir.SlotSpec
 
-open Trjitt.Sbpf Trjitt.Backend
+open Trjitt.Sbpf Trjitt.SvmSyscalls Trjitt.Backend
 open Trjitt.Decompile.FissionCert (byteOf word_ext)
 set_option linter.deprecated false
 
@@ -172,6 +172,172 @@ theorem loadSrc_ok {I : ByteArray} {a : Array Nat} {mk : ByteArray} {r t : MemRe
 
 /-! ## 3. The sources of a state -/
 
+/-- Starting byte offset of `extRegions[idx]` inside `srcBytes m` (`input.data` followed by
+    `extRegions[0 .. n)`). -/
+def extSrcBase (m : GuestMem) : Nat → Nat
+  | 0 => m.input.data.size
+  | idx + 1 => extSrcBase m idx + (if idx < m.extRegions.size then (m.extRegions[idx]!).data.size else 0)
+
+theorem extSrcBase_mono (m : GuestMem) : ∀ {j k : Nat}, j ≤ k → extSrcBase m j ≤ extSrcBase m k
+  | _, 0, h => by obtain rfl : _ = 0 := Nat.eq_zero_of_le_zero h; exact Nat.le_refl _
+  | j, k + 1, h => by
+    rcases (by omega : j ≤ k ∨ j = k + 1) with hle | rfl
+    · exact Nat.le_trans (extSrcBase_mono m hle) (Nat.le_add_right _ _)
+    · exact Nat.le_refl _
+
+def srcByteGo (m : GuestMem) (p : Nat) : Nat → UInt8
+  | 0 => m.input.data.get! p
+  | k + 1 =>
+    let b := extSrcBase m k
+    if b ≤ p then (m.extRegions[k]!).data.get! (p - b)
+    else srcByteGo m p k
+
+theorem srcByteGo_lt (m : GuestMem) (p : Nat) :
+    ∀ {j k : Nat}, j ≤ k → p < extSrcBase m j → srcByteGo m p k = srcByteGo m p j
+  | _, 0, h, _ => by obtain rfl : _ = 0 := Nat.eq_zero_of_le_zero h; rfl
+  | j, k + 1, h, hp => by
+    rcases (by omega : j ≤ k ∨ j = k + 1) with hle | rfl
+    · have hlt : p < extSrcBase m k := Nat.lt_of_lt_of_le hp (extSrcBase_mono m hle)
+      show (let b := extSrcBase m k; if b ≤ p then (m.extRegions[k]!).data.get! (p - b) else srcByteGo m p k) = srcByteGo m p j
+      dsimp only
+      rw [if_neg (by omega)]
+      exact srcByteGo_lt m p hle hp
+    · rfl
+
+/-- Concatenated initial call bytes referenced by provenance tags `257 + k`:
+    flat `input.data` at `[0, input.data.size)`, followed by `extRegions[0 .. n)`.
+    Equals `m.input.data` when `m.extRegions = #[]`. -/
+def srcBytes (m : GuestMem) : ByteArray :=
+  ⟨(Array.range (extSrcBase m m.extRegions.size)).map (fun p => srcByteGo m p m.extRegions.size)⟩
+
+theorem srcBytes_size (m : GuestMem) : (srcBytes m).size = extSrcBase m m.extRegions.size := by
+  show ((Array.range _).map _).size = _
+  rw [Array.size_map, Array.size_range]
+
+theorem srcBytes_get! (m : GuestMem) (p : Nat) (hp : p < extSrcBase m m.extRegions.size) :
+    (srcBytes m).get! p = srcByteGo m p m.extRegions.size := by
+  show ((Array.range _).map _)[p]! = _
+  rw [getElem!_pos _ _ (by rw [Array.size_map, Array.size_range]; exact hp), Array.getElem_map, Array.getElem_range]
+
+theorem srcBytes_input_get! (m : GuestMem) (i : Nat) (hi : i < m.input.data.size) :
+    (srcBytes m).get! i = m.input.data.get! i := by
+  have h0 : i < extSrcBase m 0 := hi
+  have htot : i < extSrcBase m m.extRegions.size := Nat.lt_of_lt_of_le h0 (extSrcBase_mono m (Nat.zero_le _))
+  rw [srcBytes_get! m i htot, srcByteGo_lt m i (Nat.zero_le _) h0]
+  rfl
+
+theorem srcBytes_ext_get! (m : GuestMem) (idx i : Nat) (hidx : idx < m.extRegions.size)
+    (hi : i < (m.extRegions[idx]!).data.size) :
+    (srcBytes m).get! (extSrcBase m idx + i) = (m.extRegions[idx]!).data.get! i := by
+  have h1 : extSrcBase m idx + i < extSrcBase m (idx + 1) := by
+    simp only [extSrcBase, hidx, ↓reduceIte]; omega
+  have htot : extSrcBase m idx + i < extSrcBase m m.extRegions.size :=
+    Nat.lt_of_lt_of_le h1 (extSrcBase_mono m hidx)
+  rw [srcBytes_get! m _ htot, srcByteGo_lt m _ hidx h1]
+  unfold srcByteGo
+  rw [if_pos (Nat.le_add_right _ _), Nat.add_sub_cancel_left]
+
+theorem srcBytes_empty (m : GuestMem) (h : m.extRegions = #[]) : srcBytes m = m.input.data := by
+  apply byteArray_ext_get!
+  · rw [srcBytes_size, h]; rfl
+  · intro i hi
+    exact srcBytes_input_get! m i hi
+
+theorem extSrcBase_congr {a b : GuestMem} (hi : a.input = b.input) (he : a.extRegions = b.extRegions) :
+    ∀ k, extSrcBase a k = extSrcBase b k
+  | 0 => by simp [extSrcBase, hi]
+  | k + 1 => by simp [extSrcBase, extSrcBase_congr hi he k, he]
+
+theorem srcByteGo_congr {a b : GuestMem} (hi : a.input = b.input) (he : a.extRegions = b.extRegions)
+    (p : Nat) : ∀ k, srcByteGo a p k = srcByteGo b p k
+  | 0 => by simp [srcByteGo, hi]
+  | k + 1 => by simp [srcByteGo, extSrcBase_congr hi he k, he, srcByteGo_congr hi he p k]
+
+theorem srcBytes_congr {a b : GuestMem} (hi : a.input = b.input) (he : a.extRegions = b.extRegions) :
+    srcBytes a = srcBytes b := by
+  simp only [srcBytes, he, extSrcBase_congr hi he]
+  congr 2
+  funext p
+  exact srcByteGo_congr hi he p _
+
+theorem MemRel.extSrcBase_eq {T : Marks} {a t : GuestMem} (h : MemRel T a t) :
+    ∀ k, extSrcBase a k = extSrcBase t k
+  | 0 => h.input.size
+  | k + 1 => by
+    simp only [extSrcBase, h.extSrcBase_eq k, h.extSize]
+    split
+    · rename_i hk; rw [(h.ext k hk).size]
+    · rfl
+
+/-- Structural layout `(vaddr, writable, size)` of `m.extRegions`, preserved by data writes. -/
+def extMeta (m : GuestMem) : Array (UInt64 × Bool × Nat) :=
+  m.extRegions.map fun r => (r.vaddr, r.writable, r.data.size)
+
+theorem extMeta_size (m : GuestMem) : (extMeta m).size = m.extRegions.size := Array.size_map
+
+theorem extMeta_set! (m : GuestMem) (idx : Nat) (da : ByteArray)
+    (hidx : idx < m.extRegions.size) (hsz : da.size = (m.extRegions[idx]!).data.size) :
+    extMeta { m with extRegions := m.extRegions.set! idx { m.extRegions[idx]! with data := da } } = extMeta m := by
+  unfold extMeta
+  apply Array.ext
+  · simp [array_set_bang_size]
+  · intro k hk1 hk2
+    rw [Array.size_map] at hk2
+    rw [Array.getElem_map, Array.getElem_map]
+    by_cases heq : idx = k
+    · subst heq
+      have hget : (m.extRegions.set! idx { m.extRegions[idx]! with data := da })[idx]'
+          (by rw [array_set_bang_size]; exact hk2) = { m.extRegions[idx]! with data := da } := by
+        rw [← getElem!_pos _ idx (by rw [array_set_bang_size]; exact hk2),
+            getElem_bang_set_bang_self _ idx _ hk2]
+      rw [hget, ← getElem!_pos m.extRegions idx hk2]
+      simp [hsz]
+    · have hget : (m.extRegions.set! idx { m.extRegions[idx]! with data := da })[k]'
+          (by rw [array_set_bang_size]; exact hk2) = m.extRegions[k]'hk2 := by
+        rw [← getElem!_pos _ k (by rw [array_set_bang_size]; exact hk2),
+            getElem_bang_set_bang_ne _ idx k _ heq, getElem!_pos m.extRegions k hk2]
+      rw [hget]
+
+def padZeros (a : Array Nat) (sz : Nat) : Array Nat :=
+  if a.size < sz then (Array.range sz).map (fun i => a.getD i 0) else a
+
+theorem padZeros_size (a : Array Nat) (sz : Nat) : sz ≤ (padZeros a sz).size := by
+  unfold padZeros; split
+  · rw [Array.size_map, Array.size_range]; exact Nat.le_refl _
+  · omega
+
+theorem padZeros_getD (a : Array Nat) (sz j : Nat) : (padZeros a sz).getD j 0 = a.getD j 0 := by
+  unfold padZeros; split
+  · rename_i hlt
+    rw [Array.getD_eq_getD_getElem?, Array.getElem?_map, Array.getElem?_range]
+    split
+    · rfl
+    · rename_i hge
+      symm; rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]; rfl
+  · rfl
+
+theorem MemOk.pad {I : ByteArray} {a : Array Nat} {d : ByteArray} (h : MemOk I a d) (sz : Nat) :
+    MemOk I (padZeros a sz) d := fun i hi => by rw [padZeros_getD]; exact h i hi
+
+def ensureExt (ext : Array (Array Nat)) (cnt : Nat) : Array (Array Nat) :=
+  if ext.size < cnt then (Array.range cnt).map (fun k => ext.getD k #[]) else ext
+
+theorem ensureExt_size (ext : Array (Array Nat)) (cnt : Nat) : cnt ≤ (ensureExt ext cnt).size := by
+  unfold ensureExt; split
+  · rw [Array.size_map, Array.size_range]; exact Nat.le_refl _
+  · omega
+
+theorem ensureExt_getD (ext : Array (Array Nat)) (cnt k : Nat) :
+    (ensureExt ext cnt).getD k #[] = ext.getD k #[] := by
+  unfold ensureExt; split
+  · rename_i hlt
+    rw [Array.getD_eq_getD_getElem?, Array.getElem?_map, Array.getElem?_range]
+    split
+    · rfl
+    · rename_i hge
+      symm; rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]; rfl
+  · rfl
+
 /-- Sources of the registers, of the bytes of the writable regions and of the registers each frame of the call stack saves. -/
 structure Prov where
   regs  : Array Srcs
@@ -179,6 +345,7 @@ structure Prov where
   heap  : Array Nat
   input : Array Nat
   fr    : Array (Srcs × Srcs × Srcs × Srcs) := #[]
+  ext   : Array (Array Nat) := #[]
   deriving Inhabited
 
 namespace Prov
@@ -193,11 +360,37 @@ def region (S : Prov) : MemRegionId → Array Nat
   | .rodata => #[]
 
 def put (S : Prov) (rid : MemRegionId) (o n : Nat) (f : Nat → Nat) : Prov :=
-  match S, rid with
-  | ⟨r, s, h, i, fr⟩, .stack => ⟨r, putSrc s o n f, h, i, fr⟩
-  | ⟨r, s, h, i, fr⟩, .input => ⟨r, s, h, putSrc i o n f, fr⟩
-  | ⟨r, s, h, i, fr⟩, .heap => ⟨r, s, putSrc h o n f, i, fr⟩
-  | S, .rodata => S
+  match rid with
+  | .stack => { S with stack := putSrc S.stack o n f }
+  | .input => { S with input := putSrc S.input o n f }
+  | .heap => { S with heap := putSrc S.heap o n f }
+  | .rodata => S
+
+def loc (S : Prov) : SlotLoc → Array Nat
+  | .flat rid => S.region rid
+  | .ext idx  => S.ext.getD idx #[]
+
+def putExtAt (S : Prov) (idx sz o n : Nat) (f : Nat → Nat) : Prov :=
+  let ext1 := ensureExt S.ext (idx + 1)
+  { S with ext := ext1.set! idx (putSrc (padZeros (ext1.getD idx #[]) sz) o n f) }
+
+def putLoc (S : Prov) (m : GuestMem) (l : SlotLoc) (o n : Nat) (f : Nat → Nat) : Prov :=
+  match l with
+  | .flat rid => S.put rid o n f
+  | .ext idx  => S.putExtAt idx (m.extRegions[idx]!).data.size o n f
+
+def dst (S : Prov) : SliceDst → Array Nat
+  | .stack => S.stack
+  | .input => S.input
+  | .heap  => S.heap
+  | .ext i => S.ext.getD i #[]
+
+def putDst (S : Prov) (m : GuestMem) (d : SliceDst) (o n : Nat) (f : Nat → Nat) : Prov :=
+  match d with
+  | .stack => S.put .stack o n f
+  | .input => S.put .input o n f
+  | .heap  => S.put .heap o n f
+  | .ext i => S.putExtAt i (m.extRegions[i]!).data.size o n f
 
 end Prov
 
@@ -210,6 +403,7 @@ structure Copy (S : Prov) (I : ByteArray) (s : VmState) : Prop where
   frSize : S.fr.size = s.frames.size
   fr     : ∀ k, k < s.frames.size → RegOk I S.fr[k]!.1 s.frames[k]!.savedR6 ∧ RegOk I S.fr[k]!.2.1 s.frames[k]!.savedR7 ∧
     RegOk I S.fr[k]!.2.2.1 s.frames[k]!.savedR8 ∧ RegOk I S.fr[k]!.2.2.2 s.frames[k]!.savedR9
+  ext    : ∀ idx, idx < s.mem.extRegions.size → MemOk I (S.ext.getD idx #[]) (s.mem.extRegions[idx]!).data
 
 theorem Copy.reg {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) (r : Reg) : RegOk I (S.reg r) (s.getReg r) := by
   unfold Prov.reg
@@ -218,11 +412,12 @@ theorem Copy.reg {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) (r : 
   · exact RegOk.none
 
 theorem Copy.congr {S : Prov} {I : ByteArray} {s s' : VmState} (h : Copy S I s) (h1 : s'.regs = s.regs) (h2 : s'.mem = s.mem) (h3 : s'.frames = s.frames) : Copy S I s' :=
-  ⟨by rw [h1]; exact h.regs, by rw [h2]; exact h.stack, by rw [h2]; exact h.heap, by rw [h2]; exact h.input, by rw [h3]; exact h.frSize, by rw [h3]; exact h.fr⟩
+  ⟨by rw [h1]; exact h.regs, by rw [h2]; exact h.stack, by rw [h2]; exact h.heap, by rw [h2]; exact h.input, by rw [h3]; exact h.frSize, by rw [h3]; exact h.fr,
+   by rw [h2]; exact h.ext⟩
 
 theorem Copy.setReg {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) (hsz : 11 ≤ s.regs.size) {r : Reg} (hr : r.toNat < 11) {a : Srcs} {v : UInt64} (hv : RegOk I a v) :
     Copy (S.setReg r a) I (s.setReg r v) := by
-  refine ⟨fun q hq => ?_, h.stack, h.heap, h.input, h.frSize, h.fr⟩
+  refine ⟨fun q hq => ?_, h.stack, h.heap, h.input, h.frSize, h.fr, h.ext⟩
   show RegOk I ((S.regs.set! r.toNat a).getD q #[]) (s.regs.set! r.toNat v)[q]!
   rw [getD_set!]
   by_cases e : r.toNat = q
@@ -241,15 +436,58 @@ theorem Copy.region {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) (r
   · exact h.heap
   · exact fun _ _ => SrcOk.none
 
-/-- A located store. -/
+theorem Copy.loc {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) (l : SlotLoc)
+    (hl : ∀ idx, l = .ext idx → idx < s.mem.extRegions.size) :
+    MemOk I (S.loc l) (getLoc s.mem l).data := by
+  cases l with
+  | flat rid => exact h.region rid
+  | ext idx => exact h.ext idx (hl idx rfl)
+
+/-- A located flat store. -/
 theorem Copy.store {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) {rid : MemRegionId} {o : Nat} {w : MemWidth} {v : UInt64} {x : Srcs} {m' : GuestMem}
     (hs : storeAt s.mem rid o w v = some m') (hb : o + w.bytes.toNat ≤ (getRegion s.mem rid).data.size) (hx : RegOk I x v) :
     Copy (S.put rid o w.bytes.toNat fun i => x.getD i 0) I { s with mem := m' } := by
   cases rid <;> simp only [storeAt] at hs
-  · split at hs <;> cases hs; exact ⟨h.regs, h.stack.store hb hx, h.heap, h.input, h.frSize, h.fr⟩
-  · split at hs <;> cases hs; exact ⟨h.regs, h.stack, h.heap, h.input.store hb hx, h.frSize, h.fr⟩
-  · split at hs <;> cases hs; exact ⟨h.regs, h.stack, h.heap.store hb hx, h.input, h.frSize, h.fr⟩
+  · split at hs <;> cases hs; exact ⟨h.regs, h.stack.store hb hx, h.heap, h.input, h.frSize, h.fr, h.ext⟩
+  · split at hs <;> cases hs; exact ⟨h.regs, h.stack, h.heap, h.input.store hb hx, h.frSize, h.fr, h.ext⟩
+  · split at hs <;> cases hs; exact ⟨h.regs, h.stack, h.heap.store hb hx, h.input, h.frSize, h.fr, h.ext⟩
   · cases hs
+
+theorem Copy.putExt {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s)
+    {idx sz o n : Nat} {f : Nat → Nat} {da : ByteArray}
+    (hidx : idx < s.mem.extRegions.size)
+    (hm : MemOk I (putSrc (padZeros (S.ext.getD idx #[]) sz) o n f) da) :
+    Copy (S.putExtAt idx sz o n f) I
+      { s with mem := { s.mem with extRegions := s.mem.extRegions.set! idx { s.mem.extRegions[idx]! with data := da } } } := by
+  refine ⟨h.regs, h.stack, h.heap, h.input, h.frSize, h.fr, fun k hk => ?_⟩
+  rw [array_set_bang_size] at hk
+  simp only [Prov.putExtAt]
+  have hszE := ensureExt_size S.ext (idx + 1)
+  rw [getD_set!]
+  by_cases heq : idx = k
+  · subst heq
+    rw [if_pos ⟨rfl, by omega⟩, getElem_bang_set_bang_self _ idx _ hk, ensureExt_getD]
+    exact hm
+  · rw [if_neg (fun hh => heq hh.1), getElem_bang_set_bang_ne _ idx k _ heq, ensureExt_getD]
+    exact h.ext k hk
+
+/-- A located store (flat or direct-mapped external account subregion). -/
+theorem Copy.storeAll {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s)
+    {mt : GuestMem} {l : SlotLoc} {o : Nat} {w : MemWidth} {v : UInt64} {x : Srcs} {m' : GuestMem}
+    (hl : ∀ idx, l = .ext idx → idx < s.mem.extRegions.size ∧ (mt.extRegions[idx]!).data.size = (s.mem.extRegions[idx]!).data.size)
+    (hs : storeAtAll s.mem l o w v = some m') (hb : o + w.bytes.toNat ≤ (getLoc s.mem l).data.size) (hx : RegOk I x v) :
+    Copy (S.putLoc mt l o w.bytes.toNat fun i => x.getD i 0) I { s with mem := m' } := by
+  cases l with
+  | flat rid => exact h.store hs hb hx
+  | ext idx =>
+    obtain ⟨hidx, htsz⟩ := hl idx rfl
+    simp only [storeAtAll] at hs
+    split at hs
+    rotate_left
+    · cases hs
+    cases hs
+    simp only [Prov.putLoc, htsz]
+    exact h.putExt hidx ((h.ext idx hidx |>.pad _).store hb hx)
 
 /-! ## 4. One operation -/
 
@@ -259,17 +497,17 @@ def provStep (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) (S : P
   | .alu64Reg .mov dst src => S.setReg dst (S.reg src)
   | .alu64Imm _ dst _ | .alu64Reg _ dst _ | .alu32Imm _ dst _ | .alu32Reg _ dst _ | .endian _ dst | .lddw dst _ => S.setReg dst #[]
   | .ldx w dst src off =>
-    match locate P.cfg t.mem w.bytes (t.getReg src + sextInt64 off.toInt) with
-    | some (rid, o) =>
-      if anyMarked (T.region rid) o w then S.setReg dst (loadSrc (S.region rid) (T.region rid) (getRegion t.mem rid).data o w) else S.setReg dst #[]
+    match locateAll P.cfg t.mem w.bytes (t.getReg src + sextInt64 off.toInt) with
+    | some (loc, o) =>
+      if anyMarked (T.loc loc) o w then S.setReg dst (loadSrc (S.loc loc) (T.loc loc) (getLoc t.mem loc).data o w) else S.setReg dst #[]
     | none => S.setReg dst #[]
   | .stx w dst src off =>
-    match locate P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
-    | some (rid, o) => let x := S.reg src; S.put rid o w.bytes.toNat fun i => x.getD i 0
+    match locateAll P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+    | some (loc, o) => let x := S.reg src; S.putLoc t.mem loc o w.bytes.toNat fun i => x.getD i 0
     | none => S
   | .stImm w dst off _ =>
-    match locate P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
-    | some (rid, o) => S.put rid o w.bytes.toNat fun _ => 0
+    match locateAll P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+    | some (loc, o) => S.putLoc t.mem loc o w.bytes.toNat fun _ => 0
     | none => S
   | .callImm _ | .callReg _ => { S.setReg 10 #[] with fr := S.fr.push (S.reg 6, S.reg 7, S.reg 8, S.reg 9) }
   | .exit =>
@@ -283,7 +521,7 @@ theorem Copy.call {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) (hsz
     Copy { S.setReg 10 #[] with fr := S.fr.push (S.reg 6, S.reg 7, S.reg 8, S.reg 9) } I
       { s.setReg 10 v with frames := s.frames.push { savedR6 := s.getReg 6, savedR7 := s.getReg 7, savedR8 := s.getReg 8, savedR9 := s.getReg 9, savedR10 := r10, returnPc := ret }, pc := pc } := by
   have h1 := h.setReg hsz (r := 10) (by decide) (v := v) RegOk.none
-  refine ⟨h1.regs, h1.stack, h1.heap, h1.input, by simp [h.frSize], fun k hk => ?_⟩
+  refine ⟨h1.regs, h1.stack, h1.heap, h1.input, by simp [h.frSize], fun k hk => ?_, h1.ext⟩
   simp only [Array.size_push] at hk
   by_cases g : k < s.frames.size
   · rw [getElem!_push_lt _ _ _ g, getElem!_push_lt _ _ _ (by rw [h.frSize]; exact g)]; exact h.fr k g
@@ -307,16 +545,15 @@ theorem Copy.exit {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) (hsz
   have z9 := z _ 9 s.frames.back!.savedR9 z8
   have h1 := ((((h.setReg hsz (r := 6) (by decide) hb.1).setReg z6 (r := 7) (by decide) hb.2.1).setReg z7 (r := 8) (by decide) hb.2.2.1).setReg z8 (r := 9) (by decide) hb.2.2.2).setReg z9
     (r := 10) (by decide) (v := v) RegOk.none
-  refine ⟨h1.regs, h1.stack, h1.heap, h1.input, by simp [h.frSize], fun k hk => ?_⟩
+  refine ⟨h1.regs, h1.stack, h1.heap, h1.input, by simp [h.frSize], fun k hk => ?_, h1.ext⟩
   simp only [Array.size_pop] at hk
   rw [getElem!_pop _ _ hk, getElem!_pop _ _ (by rw [h.frSize]; exact hk)]
   exact h.fr k (by omega)
 
-/-- **One operation moves the sources along.** -/
+/-- **One operation moves the sources along (across flat and direct-mapped `extRegions`).** -/
 theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op : IrOpView} {s s' : PackedIrState} {t t' : VmState} {T T' : Marks} {S : Prov} {I : ByteArray}
-    (hc : Copy S I s.vm) (hrel : PrefixRel T s.vm t) (ht : t.mem.extRegions = #[]) (hns : ∀ h, op ≠ .callSyscall h) (h : cstepOp M P op t T = some (t', T')) (hms : mayStop T op = false)
+    (hc : Copy S I s.vm) (hrel : PrefixRel T s.vm t) (hns : ∀ h, op ≠ .callSyscall h) (h : cstepOp M P op t T = some (t', T')) (hms : mayStop T op = false)
     (hs : stepOpView P sys op s false = .cont s') : Copy (provStep P op t T S) I s'.vm := by
-  have hextA : s.vm.mem.extRegions = #[] := hrel.mem.extA_of_empty ht
   have hsz : 11 ≤ s.vm.regs.size := by rw [hrel.regs.size]; exact hrel.regs.wf
   have hc1 : Copy S I { s.vm with cu := s.vm.cu - 1 } := hc.congr rfl rfl rfl
   have put : ∀ {dst : Reg} {a : Srcs} {v : UInt64} (st : PackedIrState) (n : Nat), st.vm = { s.vm with cu := s.vm.cu - 1 } → dst.toNat < 11 → RegOk I a v →
@@ -367,7 +604,7 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
     · rename_i hd; cases hs; exact put _ _ rfl hd RegOk.none
     · cases h
   | ldx w dst src off =>
-    simp only [cstepOp, locateAll_eq_locate _ _ _ _ ht] at h
+    simp only [cstepOp] at h
     simp only [stepOpView] at hs
     split at h
     · rename_i hd
@@ -377,22 +614,24 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
       cases hs
       rw [show ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg src = t.getReg src from hrel.getReg_eq src hd.2 _] at hv
       have hv : s.vm.mem.loadWithCfg P.cfg w (t.getReg src + sextInt64 off.toInt) = some v := hv
-      rw [loadWithCfg_eq_locate _ _ _ _ hextA, hrel.mem.locate_eq] at hv
-      cases hl : locate P.cfg t.mem w.bytes (t.getReg src + sextInt64 off.toInt) with
+      rw [loadWithCfg_eq_locateAll, hrel.mem.locateAll_eq] at hv
+      cases hl : locateAll P.cfg t.mem w.bytes (t.getReg src + sextInt64 off.toInt) with
       | none => simp only [hl, Option.map] at h; cases h
       | some p =>
-        obtain ⟨rid, o⟩ := p
-        have hb := locate_bound _ _ _ _ _ _ hl
+        obtain ⟨loc, o⟩ := p
+        obtain ⟨hb, hlB⟩ := locateAll_bound P.cfg t.mem w.bytes _ loc o hl
         rw [hl] at hv
         cases hv
         simp only [provStep, hl]
-        obtain ⟨e1, e2⟩ := hrel.mem.srcAgree rid
+        obtain ⟨e1, _, e2⟩ := hrel.mem.srcAgree_all loc hlB
+        have hlS : ∀ idx, loc = .ext idx → idx < s.vm.mem.extRegions.size := fun idx he => by
+          rw [hrel.mem.extSize]; exact hlB idx he
         split
-        · exact put _ _ rfl hd.1 (loadSrc_ok (hc.region rid) (by rw [e1]; exact hb) fun i hi hm => e2 i (by rw [← e1]; exact hi) hm)
+        · exact put _ _ rfl hd.1 (loadSrc_ok (hc.loc loc hlS) (by rw [e1]; exact hb) fun i hi hm => e2 i (by rw [← e1]; exact hi) hm)
         · exact put _ _ rfl hd.1 RegOk.none
     · rw [hms] at h; simp only [Bool.false_eq_true, and_false, ↓reduceIte] at h; cases h
   | stx w dst src off =>
-    simp only [cstepOp, locateAll_eq_locate _ _ _ _ ht] at h
+    simp only [cstepOp] at h
     simp only [stepOpView] at hs
     split at h
     · rename_i hd
@@ -401,19 +640,27 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
       rename_i m' hv
       cases hs
       rw [show ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg dst = t.getReg dst from hrel.getReg_eq dst hd _] at hv
-      rw [storeWithCfg_eq_locate _ _ _ _ _ hextA] at hv
-      rw [show locate P.cfg ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem w.bytes (t.getReg dst + sextInt64 off.toInt) = _ from hrel.mem.locate_eq _ _ _] at hv
-      cases hl : locate P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
-      | none => simp only [hl, Option.map] at h; cases h
+      rw [storeWithCfg_eq_locateAll] at hv
+      rw [show locateAll P.cfg ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem w.bytes (t.getReg dst + sextInt64 off.toInt) = _ from hrel.mem.locateAll_eq _ _ _] at hv
+      cases hl : locateAll P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+      | none => simp only [hl, Option.bind] at h; cases h
       | some p =>
-        obtain ⟨rid, o⟩ := p
-        have hb := locate_bound _ _ _ _ _ _ hl
+        obtain ⟨loc, o⟩ := p
+        obtain ⟨hb, hlB⟩ := locateAll_bound P.cfg t.mem w.bytes _ loc o hl
         rw [hl] at hv
         simp only [provStep, hl]
-        exact (hc1.store (x := S.reg src) hv (by rw [show (getRegion ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem rid).data.size = _ from (hrel.mem.srcAgree rid).1]; exact hb) (hc1.reg src)).congr rfl rfl rfl
+        obtain ⟨e1, _, _⟩ := hrel.mem.srcAgree_all loc hlB
+        have hlS : ∀ idx, loc = .ext idx →
+            idx < ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem.extRegions.size ∧
+            (t.mem.extRegions[idx]!).data.size = (({ s.vm with cu := s.vm.cu - 1 } : VmState).mem.extRegions[idx]!).data.size := fun idx he => by
+          have hi := hlB idx he
+          exact ⟨by show idx < s.vm.mem.extRegions.size; rw [hrel.mem.extSize]; exact hi, (hrel.mem.ext idx hi).size.symm⟩
+        exact (hc1.storeAll (mt := t.mem) (x := S.reg src) hlS hv
+          (by show o + w.bytes.toNat ≤ (getLoc s.vm.mem loc).data.size; rw [e1]; exact hb)
+          (hc1.reg src)).congr rfl rfl rfl
     · cases h
   | stImm w dst off imm =>
-    simp only [cstepOp, locateAll_eq_locate _ _ _ _ ht] at h
+    simp only [cstepOp] at h
     simp only [stepOpView] at hs
     split at h
     · rename_i hd
@@ -422,16 +669,24 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
       rename_i m' hv
       cases hs
       rw [show ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg dst = t.getReg dst from hrel.getReg_eq dst hd _] at hv
-      rw [storeWithCfg_eq_locate _ _ _ _ _ hextA] at hv
-      rw [show locate P.cfg ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem w.bytes (t.getReg dst + sextInt64 off.toInt) = _ from hrel.mem.locate_eq _ _ _] at hv
-      cases hl : locate P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
-      | none => simp only [hl, Option.map] at h; cases h
+      rw [storeWithCfg_eq_locateAll] at hv
+      rw [show locateAll P.cfg ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem w.bytes (t.getReg dst + sextInt64 off.toInt) = _ from hrel.mem.locateAll_eq _ _ _] at hv
+      cases hl : locateAll P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+      | none => simp only [hl, Option.bind] at h; cases h
       | some p =>
-        obtain ⟨rid, o⟩ := p
-        have hb := locate_bound _ _ _ _ _ _ hl
+        obtain ⟨loc, o⟩ := p
+        obtain ⟨hb, hlB⟩ := locateAll_bound P.cfg t.mem w.bytes _ loc o hl
         rw [hl] at hv
         simp only [provStep, hl]
-        exact (hc1.store (x := #[]) hv (by rw [show (getRegion ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem rid).data.size = _ from (hrel.mem.srcAgree rid).1]; exact hb) RegOk.none).congr rfl rfl rfl
+        obtain ⟨e1, _, _⟩ := hrel.mem.srcAgree_all loc hlB
+        have hlS : ∀ idx, loc = .ext idx →
+            idx < ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem.extRegions.size ∧
+            (t.mem.extRegions[idx]!).data.size = (({ s.vm with cu := s.vm.cu - 1 } : VmState).mem.extRegions[idx]!).data.size := fun idx he => by
+          have hi := hlB idx he
+          exact ⟨by show idx < s.vm.mem.extRegions.size; rw [hrel.mem.extSize]; exact hi, (hrel.mem.ext idx hi).size.symm⟩
+        exact (hc1.storeAll (mt := t.mem) (x := #[]) hlS hv
+          (by show o + w.bytes.toNat ≤ (getLoc s.vm.mem loc).data.size; rw [e1]; exact hb)
+          RegOk.none).congr rfl rfl rfl
     · cases h
   | ja off | jcc64Imm c dst off imm | jcc64Reg c dst src off | jcc32Imm c dst off imm | jcc32Reg c dst src off =>
     simp only [stepOpView] at hs

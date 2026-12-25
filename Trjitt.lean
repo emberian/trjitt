@@ -691,6 +691,7 @@ import Trjitt.Ir.SlotSpecPhaseMain
 import Trjitt.Ir.SlotSpecPhaseHost
 import Trjitt.Ir.SlotSpecPlan
 import Trjitt.Ir.SlotSpecPhaseBehind
+import Trjitt.Ir.SlotSpecFast
 import Trjitt.SlotSpecBench
 import Trjitt.SlotSpecEnvelope
 import Trjitt.Gpu.Rdna2.Encode

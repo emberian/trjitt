@@ -35,13 +35,13 @@ def skipStep (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : Pack
     if t.pc < P.numSlots then
       match P.getSlot t.pc with
       | .callSyscall h =>
-        if allow h && t.mem.extRegions.isEmpty then
+        if allow h then
           match sysSkip c h { t with pc := t.pc + 1 } T S with
           | none => none
           | some (n, S') => (M h { t with pc := t.pc + 1 } T).map fun p => ⟨p.1, p.2, S', k + 1 + n.toNat⟩
         else none
       | op =>
-        if mayStop T op || !t.mem.extRegions.isEmpty then none
+        if mayStop T op then none
         else
           let S' := provStep P op t T S
           (cstepOp M P op t T).map fun p => ⟨p.1, p.2, S', k + 1⟩
@@ -69,30 +69,42 @@ structure On (I : ByteArray) (st : VmState) (s : PackedIrState) (a : Trail) : Pr
   rd   : s.vm.returnData = st.returnData
   rp   : s.vm.returnProgramId = st.returnProgramId
   ro   : s.vm.mem.rodata = st.mem.rodata
-  ext  : s.vm.mem.extRegions = st.mem.extRegions
+  ext  : extMeta s.vm.mem = extMeta st.mem
 
 theorem sub_one_toInt {c : Int64} (h : 0 < c.toInt) : (c - 1).toInt = c.toInt - 1 := by
   have h1 : (1 : Int64).toInt = 1 := rfl
   have := Int64.toInt_lt c
   rw [Int64.toInt_sub, h1, Int.bmod_eq_of_le (by omega) (by omega)]
 
-theorem store_rest {cfg : AgaveConfig} {m m' : GuestMem} {w : MemWidth} {a v : UInt64} (he : m.extRegions = #[]) (h : m.storeWithCfg cfg w a v = some m') :
-    m'.rodata = m.rodata ∧ m'.extRegions = m.extRegions := by
-  rw [storeWithCfg_eq_locate _ _ _ _ _ he] at h
-  obtain ⟨p, -, h⟩ := Option.bind_eq_some_iff.mp h
-  obtain ⟨h1, h2, -⟩ := storeAt_frame _ _ _ _ _ _ h
-  exact ⟨h1, h2⟩
+theorem store_rest_all {cfg : AgaveConfig} {m m' : GuestMem} {w : MemWidth} {a v : UInt64}
+    (h : m.storeWithCfg cfg w a v = some m') :
+    m'.rodata = m.rodata ∧ extMeta m' = extMeta m := by
+  rw [storeWithCfg_eq_locateAll] at h
+  obtain ⟨⟨loc, o⟩, hl, hs⟩ := Option.bind_eq_some_iff.mp h
+  cases loc with
+  | flat rid =>
+    obtain ⟨h1, h2, -⟩ := storeAt_frame _ _ _ _ _ _ hs
+    exact ⟨h1, by unfold extMeta; rw [h2]⟩
+  | ext idx =>
+    obtain ⟨_, hlB⟩ := locateAll_bound cfg m w.bytes a (.ext idx) o hl
+    have hidx : idx < m.extRegions.size := hlB idx rfl
+    simp only [storeAtAll] at hs
+    split at hs
+    rotate_left
+    · cases hs
+    cases hs
+    exact ⟨rfl, extMeta_set! m idx _ hidx (writeBytesLE_size' _ _ _ _)⟩
 
 /-- What an operation the template follows leaves alone. -/
 theorem plain_rest {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op : IrOpView} {s s' : PackedIrState} {t : VmState} {T : Marks} {r : VmState × Marks}
-    (hns : ∀ h, op ≠ .callSyscall h) (h : cstepOp M P op t T = some r) (he : s.vm.mem.extRegions = #[]) (h0 : s.win0 = none) (h1 : s.win1 = none)
+    (hns : ∀ h, op ≠ .callSyscall h) (h : cstepOp M P op t T = some r) (h0 : s.win0 = none) (h1 : s.win1 = none)
     (hs : stepOpView P sys op s false = .cont s') :
     s'.vm.cu = s.vm.cu - 1 ∧ s'.win0 = none ∧ s'.win1 = none ∧ s'.vm.faultVaddr = s.vm.faultVaddr ∧ s'.vm.faultLen = s.vm.faultLen ∧ s'.vm.faultKind = s.vm.faultKind ∧
-      s'.vm.returnData = s.vm.returnData ∧ s'.vm.returnProgramId = s.vm.returnProgramId ∧ s'.vm.mem.rodata = s.vm.mem.rodata ∧ s'.vm.mem.extRegions = s.vm.mem.extRegions := by
+      s'.vm.returnData = s.vm.returnData ∧ s'.vm.returnProgramId = s.vm.returnProgramId ∧ s'.vm.mem.rodata = s.vm.mem.rodata ∧ extMeta s'.vm.mem = extMeta s.vm.mem := by
   have put : ∀ (st : PackedIrState) (d : Reg) (v : UInt64) (n : Nat), st.vm = { s.vm with cu := s.vm.cu - 1 } → st.win0 = none → st.win1 = none →
       (st.setReg d v n).vm.cu = s.vm.cu - 1 ∧ (st.setReg d v n).win0 = none ∧ (st.setReg d v n).win1 = none ∧ (st.setReg d v n).vm.faultVaddr = s.vm.faultVaddr ∧
       (st.setReg d v n).vm.faultLen = s.vm.faultLen ∧ (st.setReg d v n).vm.faultKind = s.vm.faultKind ∧ (st.setReg d v n).vm.returnData = s.vm.returnData ∧
-      (st.setReg d v n).vm.returnProgramId = s.vm.returnProgramId ∧ (st.setReg d v n).vm.mem.rodata = s.vm.mem.rodata ∧ (st.setReg d v n).vm.mem.extRegions = s.vm.mem.extRegions := by
+      (st.setReg d v n).vm.returnProgramId = s.vm.returnProgramId ∧ (st.setReg d v n).vm.mem.rodata = s.vm.mem.rodata ∧ extMeta (st.setReg d v n).vm.mem = extMeta s.vm.mem := by
     intro st d v n e e0 e1
     simp only [PackedIrState.setReg, PackedIrState.invalidateWin, VmState.setReg, e, e0, e1, and_self]
   cases op with
@@ -107,7 +119,7 @@ theorem plain_rest {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op 
     split at hs
     · cases hs
     · rename_i m' hm; cases hs
-      obtain ⟨e1, e2⟩ := store_rest (by exact he) hm
+      obtain ⟨e1, e2⟩ := store_rest_all hm
       exact ⟨rfl, h0, h1, rfl, rfl, rfl, rfl, rfl, e1, e2⟩
   | ja _ | jcc64Imm _ _ _ _ | jcc64Reg _ _ _ _ | jcc32Imm _ _ _ _ | jcc32Reg _ _ _ _ =>
     simp only [stepOpView] at hs; cases hs; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
@@ -171,13 +183,11 @@ theorem skipStep_run (hM : M.Sound sys) (hX : Exact c allow sys) {s : PackedIrSt
     obtain ⟨⟨t', T'⟩, hm, rfl⟩ := hk
     dsimp only at hb hcu
     have hp : 0 < s.vm.cu.toInt := by omega
-    obtain ⟨hal1, hext0⟩ := Bool.and_eq_true_iff.mp hal
-    have ht0 : t.mem.extRegions = #[] := by simpa using hext0
     have hrel1 : PrefixRel T { s.vm with cu := s.vm.cu - 1, pc := s.vm.pc + 1 } { t with pc := t.pc + 1 } := PrefixRel.jump (T := T) (t := t) h.rel (s.vm.cu - 1) _ _ (congrArg (· + 1) hpc)
     have hc1 : Copy S I { s.vm with cu := s.vm.cu - 1, pc := s.vm.pc + 1 } := h.copy.congr rfl rfl rfl
     have h1 := sub_one_toInt hp
-    obtain ⟨v, hv, hcv, hcu', q⟩ := sysSkip_sound hrel1 ht0 hc1 hs (by show _ ≤ (s.vm.cu - 1).toInt; omega)
-    have hv := hX _ _ _ hal1 hv
+    obtain ⟨v, hv, hcv, hcu', q⟩ := sysSkip_sound hrel1 hc1 hs (by show _ ≤ (s.vm.cu - 1).toInt; omega)
+    have hv := hX _ _ _ hal hv
     refine ⟨PackedIrState.clearWins v false, ?_, ?_⟩
     · rw [hB hp, hop]
       simp only [stepOpView]
@@ -194,18 +204,13 @@ theorem skipStep_run (hM : M.Sound sys) (hX : Exact c allow sys) {s : PackedIrSt
       cases hm0 : mayStop T (P.getSlot t.pc)
       · rfl
       · simp [hm0] at hms_raw
-    have hext0 : t.mem.extRegions.isEmpty = true := by
-      cases he0 : t.mem.extRegions.isEmpty
-      · simp [he0] at hms_raw
-      · rfl
-    have ht0 : t.mem.extRegions = #[] := by simpa using hext0
     rw [Option.map_eq_some_iff] at hk
     obtain ⟨⟨t', T'⟩, hm, rfl⟩ := hk
     dsimp only at hb hcu
     have hp : 0 < s.vm.cu.toInt := by omega
     obtain ⟨s', hs', hrel', hw'⟩ := cstepOp_plain M P sys (P.getSlot t.pc) { s with coldMidBlock := false } t T t' T' h.rel hns hms hm
-    obtain ⟨r1, r2, r3, r4, r5, r6, r7, r8, r9, r10⟩ := plain_rest (s := { s with coldMidBlock := false }) hns hm (h.rel.mem.extA_of_empty ht0) h.win0 h.win1 hs'
-    exact ⟨s', (hB hp).trans hs', hrel', h.copy.step (s := { s with coldMidBlock := false }) h.rel ht0 hns hm hms hs', hw', r2, r3,
+    obtain ⟨r1, r2, r3, r4, r5, r6, r7, r8, r9, r10⟩ := plain_rest (s := { s with coldMidBlock := false }) hns hm h.win0 h.win1 hs'
+    exact ⟨s', (hB hp).trans hs', hrel', h.copy.step (s := { s with coldMidBlock := false }) h.rel hns hm hms hs', hw', r2, r3,
       by rw [r1]; show (s.vm.cu - 1).toInt = _; rw [sub_one_toInt hp, hcu]; dsimp only; omega,
       r4.trans h.fv, r5.trans h.fl, r6.trans h.fk, r7.trans h.rd, r8.trans h.rp, r9.trans h.ro, r10.trans h.ext⟩
 
@@ -299,7 +304,7 @@ def sameFrame (a b : Trail) (k : Nat) : Bool :=
   decide (f.returnPc = g.returnPc) && decide (f.savedR10 = g.savedR10) && sameWord m.m6 x.1 f.savedR6 n.m6 y.1 g.savedR6 && sameWord m.m7 x.2.1 f.savedR7 n.m7 y.2.1 g.savedR7 &&
     sameWord m.m8 x.2.2.1 f.savedR8 n.m8 y.2.2.1 g.savedR8 && sameWord m.m9 x.2.2.2 f.savedR9 n.m9 y.2.2.2 g.savedR9
 
-/-- The two trails leave every call in one state. -/
+/-- The two trails leave every call in one state (including direct-mapped `extRegions`). -/
 def agree (a b : Trail) : Bool :=
   decide (a.t.pc = b.t.pc) && decide (a.t.regs.size = 11) && decide (b.t.regs.size = 11) &&
   allBelow (fun r => sameWord (a.T.regs.get! r != 0) (a.S.regs.getD r #[]) a.t.regs[r]! (b.T.regs.get! r != 0) (b.S.regs.getD r #[]) b.t.regs[r]!) 11 &&
@@ -307,7 +312,11 @@ def agree (a b : Trail) : Bool :=
   sameBytes a.T.stack a.S.stack a.t.mem.stack b.T.stack b.S.stack b.t.mem.stack &&
   sameBytes a.T.heap a.S.heap a.t.mem.heap b.T.heap b.S.heap b.t.mem.heap &&
   sameBytes a.T.input a.S.input a.t.mem.input b.T.input b.S.input b.t.mem.input &&
-  decide (a.t.mem.extRegions.size = 0) && decide (b.t.mem.extRegions.size = 0)
+  decide (a.t.mem.extRegions.size = b.t.mem.extRegions.size) &&
+  allBelow (fun idx =>
+    sameBytes (a.T.ext[idx]!) (a.S.ext.getD idx #[]) (a.t.mem.extRegions[idx]!)
+              (b.T.ext[idx]!) (b.S.ext.getD idx #[]) (b.t.mem.extRegions[idx]!))
+    a.t.mem.extRegions.size
 
 theorem agree_sound {I : ByteArray} {st su : VmState} {s u : PackedIrState} {a b : Trail} (h : agree a b = true) (hs : On I st s a) (hu : On I su u b) (hro : su.mem.rodata = st.mem.rodata) (hcu : st.cu.toInt - a.k = su.cu.toInt - b.k) (hfv : su.faultVaddr = st.faultVaddr) (hfl : su.faultLen = st.faultLen)
     (hfk : su.faultKind = st.faultKind) (hrd : su.returnData = st.returnData) (hrp : su.returnProgramId = st.returnProgramId) : u = s := by
@@ -352,9 +361,17 @@ theorem agree_sound {I : ByteArray} {st su : VmState} {s u : PackedIrState} {a b
   have m2 := sameBytes_sound g7 hs.rel.mem.heap hu.rel.mem.heap hs.copy.heap hcu2.heap
   have m3 := sameBytes_sound g8 hs.rel.mem.input hu.rel.mem.input hs.copy.input hcu2.input
   have m4 : s.vm.mem.rodata = u.vm.mem.rodata := by rw [hs.ro, hu.ro, hro]
-  have m5 : s.vm.mem.extRegions = u.vm.mem.extRegions :=
-    (hs.rel.mem.extA_of_empty (Array.eq_empty_of_size_eq_zero g9)).trans
-      (hu.rel.mem.extA_of_empty (Array.eq_empty_of_size_eq_zero g10)).symm
+  have m5 : s.vm.mem.extRegions = u.vm.mem.extRegions := by
+    have zs := hs.rel.mem.extSize
+    have zu := hu.rel.mem.extSize
+    apply Array.ext (by omega)
+    intro idx h1 h2
+    have hidxA : idx < a.t.mem.extRegions.size := by omega
+    have hidxB : idx < b.t.mem.extRegions.size := by omega
+    have hsb := allBelow_spec _ _ g10 idx hidxA
+    have eq := sameBytes_sound hsb (hs.rel.mem.ext idx hidxA) (hu.rel.mem.ext idx hidxB)
+      (hs.copy.ext idx h1) (hcu2.ext idx h2)
+    rwa [getElem!_pos s.vm.mem.extRegions idx h1, getElem!_pos u.vm.mem.extRegions idx h2] at eq
   have n1 : s.vm.pc = u.vm.pc := by rw [hs.rel.pc, hu.rel.pc, g1]
   have n2 : s.vm.cu = u.vm.cu := Int64.toInt_inj.mp (by rw [hs.cu, hu.cu, hcu])
   have o1 := hs.fv.trans (hfv.symm.trans hu.fv.symm)
@@ -373,17 +390,60 @@ theorem agree_sound {I : ByteArray} {st su : VmState} {s u : PackedIrState} {a b
 
 /-! ## 3. Where the two begin -/
 
-/-- Before the first operation only the marked bytes of the input have sources, each its own. -/
+/-- Before the first operation only the marked bytes of `input` and `extRegions` have sources, each its own. -/
 def Prov.start (t : VmState) (T : Marks) : Prov where
   regs := Array.replicate 11 #[]
   stack := Array.replicate t.mem.stack.data.size 0
   heap := Array.replicate t.mem.heap.data.size 0
   input := (Array.range t.mem.input.data.size).map fun i => if T.input.get! i = 0 then 0 else 257 + i
+  ext := (Array.range t.mem.extRegions.size).map fun idx =>
+    let base := extSrcBase t.mem idx
+    let sz := (t.mem.extRegions[idx]!).data.size
+    let mk := T.ext[idx]!
+    (Array.range sz).map fun i => if mk.get! i = 0 then 0 else 257 + base + i
 
-theorem Copy.start {t s : VmState} {T : Marks} (hf : s.frames.size = 0) : Copy (.start t T) s.mem.input.data s := by
+theorem Copy.startAll {t s : VmState} {T : Marks} (hm : MemRel T s.mem t.mem) (hf : s.frames.size = 0) :
+    Copy (.start t T) (srcBytes s.mem) s := by
   have z : ∀ n i : Nat, (Array.replicate n 0).getD i 0 = 0 := fun n i => by
     rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]; split <;> rfl
-  refine ⟨fun r _ i _ => ?_, fun i _ => ?_, fun i _ => ?_, fun i _ => ?_, hf.symm, fun k hk => by omega⟩
+  refine ⟨fun r _ i _ => ?_, fun i _ => ?_, fun i _ => ?_, fun i hi => ?_, hf.symm, fun k hk => by omega, fun idx hidx i hi => ?_⟩
+  · have : (Prov.start t T).regs.getD r #[] = #[] := by
+      show (Array.replicate 11 #[]).getD r #[] = _
+      rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]; split <;> rfl
+    rw [this]; exact SrcOk.none
+  · show SrcOk _ ((Array.replicate _ 0).getD i 0) _; rw [z]; exact SrcOk.none
+  · show SrcOk _ ((Array.replicate _ 0).getD i 0) _; rw [z]; exact SrcOk.none
+  · show SrcOk _ (((Array.range _).map _).getD i 0) _
+    rw [Array.getD_eq_getD_getElem?, Array.getElem?_map, Array.getElem?_range]
+    split
+    · show SrcOk _ (if _ then 0 else 257 + i) _
+      split
+      · exact SrcOk.none
+      · exact .inr (.inr ⟨Nat.lt_of_lt_of_le (by decide) (Nat.le_add_right 257 i),
+          by rw [Nat.add_sub_cancel_left, srcBytes_input_get! s.mem i hi]⟩)
+    · exact SrcOk.none
+  · have hidxT : idx < t.mem.extRegions.size := by rw [← hm.extSize]; exact hidx
+    have hextD : (Prov.start t T).ext.getD idx #[] =
+        ((Array.range (t.mem.extRegions[idx]!).data.size).map fun j =>
+          if (T.ext[idx]!).get! j = 0 then 0 else 257 + extSrcBase t.mem idx + j) := by
+      show ((Array.range t.mem.extRegions.size).map _).getD idx #[] = _
+      rw [Array.getD_eq_getD_getElem?, Array.getElem?_map, Array.getElem?_range, if_pos hidxT]
+      rfl
+    rw [hextD]
+    have hiT : i < (t.mem.extRegions[idx]!).data.size := by rw [← (hm.ext idx hidxT).size]; exact hi
+    rw [Array.getD_eq_getD_getElem?, Array.getElem?_map, Array.getElem?_range, if_pos hiT]
+    show SrcOk _ (if _ then 0 else 257 + extSrcBase t.mem idx + i) _
+    split
+    · exact SrcOk.none
+    · rw [← hm.extSrcBase_eq idx, Nat.add_assoc]
+      exact .inr (.inr ⟨Nat.lt_of_lt_of_le (by decide) (Nat.le_add_right 257 _),
+        by rw [Nat.add_sub_cancel_left, srcBytes_ext_get! s.mem idx i hidx hi]⟩)
+
+theorem Copy.start {t s : VmState} {T : Marks} (hf : s.frames.size = 0) (he : s.mem.extRegions = #[]) :
+    Copy (.start t T) s.mem.input.data s := by
+  have z : ∀ n i : Nat, (Array.replicate n 0).getD i 0 = 0 := fun n i => by
+    rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]; split <;> rfl
+  refine ⟨fun r _ i _ => ?_, fun i _ => ?_, fun i _ => ?_, fun i _ => ?_, hf.symm, fun k hk => by omega, fun idx hidx => by rw [he] at hidx; exact absurd hidx (Nat.not_lt_zero _)⟩
   · have : (Prov.start t T).regs.getD r #[] = #[] := by
       show (Array.replicate 11 #[]).getD r #[] = _
       rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]; split <;> rfl
@@ -399,14 +459,15 @@ theorem Copy.start {t s : VmState} {T : Marks} (hf : s.frames.size = 0) : Copy (
       · exact .inr (.inr ⟨Nat.lt_of_lt_of_le (by decide) (Nat.le_add_right 257 i), by rw [Nat.add_sub_cancel_left]⟩)
     · exact SrcOk.none
 
-/-- The marks at re-entry: only the call's own input may differ. -/
+/-- The marks at re-entry: only the call's own input and external accounts may differ. -/
 def Marks.onlyInput (T : Marks) (t : VmState) : Marks where
   regs := ⟨Array.replicate 16 0⟩
   stack := ⟨Array.replicate t.mem.stack.data.size 0⟩
   heap := ⟨Array.replicate t.mem.heap.data.size 0⟩
   input := T.input
+  ext := T.ext
 
-/-- The state a host enters the residual in: the snapshot `t`, with the call's own input and budget `cu`. -/
+/-- The state a host enters the residual in: the snapshot `t`, with the call's own input/accounts and budget `cu`. -/
 def reentryState (st t : VmState) (cu : Int64) : VmState :=
   { st with regs := t.regs, pc := t.pc, cu := cu, frames := #[], mem := { st.mem with stack := t.mem.stack, heap := t.mem.heap } }
 
@@ -416,30 +477,30 @@ theorem get!_zeros (n i : Nat) : (⟨Array.replicate n 0⟩ : ByteArray).get! i 
   · rw [getElem!_pos _ i (by simpa using h)]; simp
   · rw [getElem!_neg _ i (by simpa using h)]; rfl
 
-/-- **Starting behind the prefix.** `a` is where the template gets, in the units `a.k`, `b` where the snapshot `u` gets with the program `R`, and both agree. A matching call that
-can pay `a.k` units is in one state after the prefix and after `R` from the snapshot, if the host debits `a.k - b.k` units. -/
+/-- **Starting behind the prefix (across flat and direct-mapped `extRegions`).**
+    `a` is where the template gets, in the units `a.k`, `b` where the snapshot `u` gets with the program `R`, and both agree.
+    A matching call that can pay `a.k` units is in one state after the prefix and after `R` from the snapshot, if the host debits `a.k - b.k` units. -/
 theorem reentry_run {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {P R : PackedIrProg} {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys)
     {t u : VmState} {T : Marks} {n m : Nat} {a b : Trail} (ha : skipRun c allow M P n ⟨t, T, .start t T, 0⟩ = some a)
     (hb : skipRun c allow M R m ⟨u, T.onlyInput u, .start u T, 0⟩ = some b) (hab : agree a b = true) (hle : b.k ≤ a.k) (hf : t.frames.size = 0) (huf : u.frames = #[]) (hur : u.regs.size = 11)
-    (hui : u.mem.input = t.mem.input) (hro : u.mem.rodata = t.mem.rodata) (hue : u.mem.extRegions = #[]) {st : VmState} (hm : PrefixRel T st t) (hcu : (a.k : Int) ≤ st.cu.toInt) {cu : Int64} (hd : cu.toInt = st.cu.toInt - (a.k - b.k : Nat)) :
+    (hui : u.mem.input = t.mem.input) (hro : u.mem.rodata = t.mem.rodata) (hue : u.mem.extRegions = t.mem.extRegions) {st : VmState} (hm : PrefixRel T st t) (hcu : (a.k : Int) ≤ st.cu.toInt) {cu : Int64} (hd : cu.toInt = st.cu.toInt - (a.k - b.k : Nat)) :
     ∃ s : VmState, PrefixRel a.T s a.t ∧ (∀ f, packedSemantics.runFuel P sys (n + f) st = packedSemantics.runFuel P sys f s) ∧
       ∀ f, packedSemantics.runFuel R sys (m + f) (reentryState st u cu) = packedSemantics.runFuel R sys f s := by
-  have h1 : On st.mem.input.data st { vm := st } ⟨t, T, .start t T, 0⟩ :=
-    ⟨hm, .start (by rw [hm.frames.size]; exact hf), rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have h1 : On (srcBytes st.mem) st { vm := st } ⟨t, T, .start t T, 0⟩ :=
+    ⟨hm, .startAll hm.mem (by rw [hm.frames.size]; exact hf), rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   have hdd : (reentryState st u cu).cu.toInt = st.cu.toInt - (a.k - b.k : Nat) := hd
   obtain ⟨s1, o1, r1⟩ := skipRun_run hM hX n _ a _ ha h1 hcu
-  have ha0 : a.t.mem.extRegions = #[] := by
-    have hab' := hab
-    simp only [agree, Bool.and_eq_true, decide_eq_true_eq] at hab'
-    exact Array.eq_empty_of_size_eq_zero hab'.1.2
-  have hste : st.mem.extRegions = #[] := o1.ext.symm.trans (o1.rel.mem.extA_of_empty ha0)
-  have z := fun n i => get!_zeros n i
   have hrel : PrefixRel (T.onlyInput u) (reentryState st u cu) u := by
     refine ⟨rfl, ⟨by rw [huf]; rfl, by rw [huf]; rfl, fun i hi => by rw [huf] at hi; exact absurd hi (Nat.not_lt_zero _)⟩, ⟨rfl, by rw [hur]; decide, rfl, fun _ _ => rfl⟩,
-      MemRel.mkFlat ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩ (by rw [hui]; exact hm.mem.input) ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩
-        (hm.mem.rodata.trans hro.symm) hste hue rfl⟩
-  have h2 : On st.mem.input.data (reentryState st u cu) { vm := reentryState st u cu } ⟨u, T.onlyInput u, .start u T, 0⟩ :=
-    ⟨hrel, Copy.start (s := reentryState st u cu) rfl, rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      ⟨⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩, by rw [hui]; exact hm.mem.input,
+       ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩, hm.mem.rodata.trans hro.symm,
+       by show st.mem.extRegions.size = u.mem.extRegions.size; rw [hue]; exact hm.mem.extSize,
+       by show T.ext.size = u.mem.extRegions.size; rw [hue]; exact hm.mem.mkExt,
+       fun idx hidx => by show RegionRel (T.ext[idx]!) (st.mem.extRegions[idx]!) (u.mem.extRegions[idx]!); rw [hue] at hidx ⊢; exact hm.mem.ext idx hidx⟩⟩
+  have hsrcEq : srcBytes (reentryState st u cu).mem = srcBytes st.mem := srcBytes_congr rfl rfl
+  have hstEq : Prov.start u (T.onlyInput u) = Prov.start u T := rfl
+  have h2 : On (srcBytes st.mem) (reentryState st u cu) { vm := reentryState st u cu } ⟨u, T.onlyInput u, .start u T, 0⟩ :=
+    ⟨hrel, hstEq ▸ hsrcEq ▸ Copy.startAll hrel.mem (s := reentryState st u cu) rfl, rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   obtain ⟨s2, o2, r2⟩ := skipRun_run hM hX m _ b _ hb h2 (by rw [hdd]; omega)
   have e := agree_sound hab o1 o2 rfl (by rw [hdd]; omega) rfl rfl rfl rfl rfl
   subst e

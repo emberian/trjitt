@@ -28,6 +28,7 @@ import Trjitt.Backend.X64Simd8Emit
 import Trjitt.Ir.SlotSpecialize
 import Trjitt.Ir.SlotSpecBehind
 import Trjitt.Ir.SlotSpecPhaseBehind
+import Trjitt.Ir.SlotSpecFast
 import Trjitt.Analysis.CAbi
 import Trjitt.Decompile.ShiftTape
 import Trjitt.Decompile.TapeKeep
@@ -1218,6 +1219,115 @@ def specializeSlotExtCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt3
           let out := (snap.mem.stack.data, snap.mem.heap.data, use.callees.foldl (· ++ ·) ByteArray.empty)
           if bytes.isEmpty then (info, out, (((-7 : Int64)).toUInt64, ByteArray.empty))
           else (info, out, (0, bytes))
+
+/-! ## Sub-millisecond pool- & user-general prefix specializer (`Trjitt.Ir.SlotSpecFast`) -/
+
+/-- Pre-lifted program bundle cached once per ELF/bytecode load for `< 0.4 ms` `planSparseFastPrefix`. -/
+structure PreppedSlotProg where
+  ir1      : PackedIrProg
+  lazyIr   : PackedIrProg
+  frameUse : UInt32
+  sbpfVer  : UInt32
+
+@[inline] private def pushU32LE (b : ByteArray) (v : UInt32) : ByteArray :=
+  (((b.push v.toUInt8).push (v >>> 8).toUInt8).push (v >>> 16).toUInt8).push (v >>> 24).toUInt8
+
+@[inline] private def pushU64LE (b : ByteArray) (v : UInt64) : ByteArray :=
+  pushU32LE (pushU32LE b v.toUInt32) (v >>> 32).toUInt32
+
+@[inline] private def srcLocTag : Trjitt.Ir.SlotSpecFast.SrcLoc → UInt32
+  | .input   => 0xFFFF_FFFF
+  | .ext idx => idx.toUInt32
+
+private def encodeRegionPatches (dstTag : UInt32) (ps : Array Trjitt.Ir.SlotSpecFast.RegionPatch)
+    (b : ByteArray) : ByteArray :=
+  ps.foldl (init := b) fun acc p =>
+    match p with
+    | .constRun dstOff bs =>
+      let hdr := pushU64LE (pushU32LE (pushU32LE (pushU64LE (pushU32LE (((acc.push 1).push 0).push 0 |>.push 0) dstTag) dstOff.toUInt64) 0) bs.size.toUInt32) 0
+      hdr ++ bs
+    | .copyRun dstOff sl so len =>
+      pushU64LE (pushU32LE (pushU32LE (pushU64LE (pushU32LE (((acc.push 2).push 0).push 0 |>.push 0) dstTag) dstOff.toUInt64) (srcLocTag sl)) len.toUInt32) so.toUInt64
+
+private def encodeSparseFastPlan (sp : Trjitt.Ir.SlotSpecFast.SparseFastPlan) : ByteArray := Id.run do
+  let mut b := ByteArray.empty
+  for rp in sp.regPatches do
+    b := pushU64LE (pushU32LE (((b.push rp.reg).push rp.byte).push 0 |>.push 0) (srcLocTag rp.srcLoc)) rp.srcOff.toUInt64
+  b := encodeRegionPatches 0xFFFF_FFFD sp.stackPatches b
+  b := encodeRegionPatches 0xFFFF_FFFE sp.heapPatches b
+  b := encodeRegionPatches 0xFFFF_FFFF sp.inputPatches b
+  for idx in [:sp.extPatches.size] do
+    b := encodeRegionPatches idx.toUInt32 (sp.extPatches[idx]!) b
+  return b
+
+/-- Verify and lift `code` once per ELF/bytecode load for repeated sub-millisecond `fastPrefixCAbi` calls. -/
+@[export trjitt_cabi_prepare_slot_prog]
+def prepareSlotProgCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) :
+    UInt64 × Option PreppedSlotProg :=
+  match Version.ofFlags sbpfVer with
+  | none => (((-2 : Int64)).toUInt64, none)
+  | some ver =>
+    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+    match FastFrontend.verifyAndLiftPacked ver cfg code startPc.toNat,
+          X64Lazy.verify ver cfg code startPc.toNat with
+    | .ok ir0, .ok lazyIr =>
+      if lazyIr.numSlots >= 0xffffff00 then (((-8 : Int64)).toUInt64, none)
+      else
+        let ir1 := DirectEntries.specialize.run ir0
+        let fu := Trjitt.FrameUse.frameUse ver code
+        (0, some ⟨ir1, lazyIr, fu, sbpfVer⟩)
+    | .error e, _ => ((verifyErrorToCode e).toUInt64, none)
+    | _, .error e => ((verifyErrorToCode e).toUInt64, none)
+
+/-- Sub-millisecond pool- & user-general sparse prefix specializer over a pre-lifted `PreppedSlotProg`
+    (supporting both flat `input` and direct-mapped `extBlob`, with zero `OptPreset.full` / `codeFor`
+    whole-program re-compilation and zero `CallsLand` premise). -/
+@[export trjitt_cabi_fast_prefix]
+def fastPrefixCAbi (prog : PreppedSlotProg)
+    (regs rodata stack heap input mask extBlob cpiMask sysvars : ByteArray) (rodataVaddr : UInt64)
+    (writable : UInt8) (maxSteps flags : UInt32) :
+    Array UInt64 × (ByteArray × ByteArray) × PackedIrProg :=
+  let fail := fun (rc : Int64) =>
+    (#[0, rc.toUInt64], (ByteArray.empty, ByteArray.empty), prog.lazyIr)
+  if mask.size != input.size || regs.size != 88 || !(cpiMask.isEmpty || cpiMask.size == input.size) then
+    fail (-1)
+  else
+    match parseExtRegions extBlob (extBlob.size / 24 + 1) 0 #[] #[] with
+    | none => fail (-1)
+    | some (exts, extMasks) =>
+      let ir1 := prog.ir1
+      let baseTmpl := slotTemplate ir1.entryPc regs rodata stack heap input rodataVaddr writable
+      let template := { baseTmpl with mem := { baseTmpl.mem with extRegions := exts } }
+      let env : Trjitt.Ir.SlotSpecialize.SlotEnv := {
+        template
+        marks := { regs := zeroByteArray 16, stack := zeroByteArray stack.size,
+                   heap := zeroByteArray heap.size, input := mask, ext := extMasks }
+        maxSteps := maxSteps.toNat
+        maxForks := 0 }
+      let host : SvmSyscalls.SyscallCfg :=
+        { vm := ir1.cfg, sysvars := parseSysvars sysvars sysvars.size 0 [] }
+      let M := Trjitt.Ir.SlotSpec.SysModel.only (slotAllow flags (!cpiMask.isEmpty))
+        (Trjitt.Ir.SlotSpec.hostModel host cpiMask)
+      let allow := if flags &&& 16 != 0 then slotAllow flags false else fun _ => false
+      match Trjitt.Ir.SlotSpecFast.planSparseFastPrefix host allow M env ir1 with
+      | none =>
+        let info : Array UInt64 := #[
+          0, 0, ir1.entryPc.toUInt64, 0, ir1.numSlots.toUInt64, 0, 0] ++
+          (Array.range 11).map (fun i => template.regs[i]!)
+        (info, (ByteArray.empty, ByteArray.empty), prog.lazyIr)
+      | some (_, sp) =>
+        let (log, nCalls) :=
+          Trjitt.Ir.SlotSpecialize.skippedCalls host allow M
+            (Trjitt.Ir.SlotSpecialize.openBase ir1) sp.steps
+            ⟨template, env.marks, .start template env.marks, 0⟩ (ByteArray.empty, 0)
+        let patchBlob := encodeSparseFastPlan sp
+        let resumeLazy : PackedIrProg :=
+          { prog.lazyIr with entryPc := sp.resumePc, leaders := prog.lazyIr.leaders.set sp.resumePc }
+        let info : Array UInt64 := #[
+          1, sp.steps.toUInt64, sp.resumePc.toUInt64, sp.cuCost.toUInt64,
+          ir1.numSlots.toUInt64, nCalls.toUInt64, sp.regPatches.size.toUInt64] ++ sp.baseRegs
+        (info, (patchBlob, log), resumeLazy)
 
 /-! ## 8-lane AVX-512 lockstep backend (`Trjitt.Backend.X64Simd8Emit`) -/
 

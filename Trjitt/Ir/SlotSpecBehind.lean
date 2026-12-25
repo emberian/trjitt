@@ -244,12 +244,32 @@ structure Behind where
   spec   : SpecResult
   deriving Inhabited
 
+def memRegionsEq (xs ys : Array MemRegion) : Bool :=
+  decide (xs.size = ys.size) &&
+  allBelow (fun i =>
+    let a := xs[i]!; let b := ys[i]!
+    decide (a.vaddr = b.vaddr) && decide (a.writable = b.writable) && decide (a.data = b.data)) xs.size
+
+theorem memRegionsEq_sound {xs ys : Array MemRegion} (h : memRegionsEq xs ys = true) : xs = ys := by
+  simp only [memRegionsEq, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨hsz, hall⟩ := h
+  apply Array.ext hsz
+  intro i h1 h2
+  have hi := allBelow_spec _ _ hall i h1
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hi
+  obtain ⟨⟨hv, hw⟩, hd⟩ := hi
+  rw [getElem!_pos xs i h1, getElem!_pos ys i h2] at hv hw hd
+  cases hx : xs[i]'h1; cases hy : ys[i]'h2
+  rw [hx, hy] at hv hw hd
+  simp only at hv hw hd
+  subst hv hw hd; rfl
+
 /-- Everything the theorem needs: the prefix ends in `a`, the entry code leads to the same state, and the residual is certified from there on. -/
 def certifyBehind (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (F : Finder (asProg P)) (n m : Nat) (a : SlotSpec.Trail) (u : VmState)
     (L : BitSet) (ns : ByteArray) (S : BitSet) (use : SysUse) : Option SlotSpec.Trail :=
   let B : PackedIrProg := { P with entryPc := u.pc }
   let R : PackedIrProg := { withLandings B L with slots := ns }
-  if env.template.frames.size = 0 ∧ u.frames.size = 0 ∧ u.regs.size = 11 ∧ u.mem.extRegions.size = 0 then
+  if env.template.frames.size = 0 ∧ u.frames.size = 0 ∧ u.regs.size = 11 ∧ memRegionsEq u.mem.extRegions env.template.mem.extRegions = true then
     match skipRun c allow M R m ⟨u, env.marks.onlyInput u, .start u env.marks, 0⟩ with
     | none => none
     | some b => if agree a b && decide (b.k ≤ a.k) && certifyAll M B F L ns S use ⟨env.maxSteps, env.maxForks⟩ a.t a.T then some b else none
@@ -265,7 +285,7 @@ def behindAt (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : Sl
   if entry == P.entryPc then none
   let callxFree := noKeptCallx P pl.S
   let L := (pl.acc.targets.push entry).foldl BitSet.set (if callxFree then BitSet.empty P.numSlots else addressTaken P env.template.mem.rodata)
-  let u := { snapshotOf env a entry with mem := { (snapshotOf env a entry).mem with input := env.template.mem.input, rodata := env.template.mem.rodata, extRegions := #[] } }
+  let u := { snapshotOf env a entry with mem := { (snapshotOf env a entry).mem with input := env.template.mem.input, rodata := env.template.mem.rodata, extRegions := env.template.mem.extRegions } }
   let b ← certifyBehind c allow M env P F n p.n a u L p.R.slots pl.S pl.use
   return { ok := true, needs := a.k, debit := a.k - b.k, steps := n, extra := p.n, state := u, trail := a,
            spec := ⟨{ withLandings { P with entryPc := entry } L with slots := p.R.slots }, true, callxFree, pl.use, pl.acc.steps, pl.S, pl.acc.path, pl.acc.forks, pl.acc.joins, pl.acc.leaves⟩ }
@@ -318,7 +338,7 @@ theorem certifyBehind_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysM
   cases h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hk
   obtain ⟨⟨k1, k2⟩, k3⟩ := hk
-  obtain ⟨s, hs, r1, r2⟩ := reentry_run hM hX ha hb k1 k2 g1 (Array.eq_empty_of_size_eq_zero g2) g3 hui hro (Array.eq_empty_of_size_eq_zero g4) hm hcu hd
+  obtain ⟨s, hs, r1, r2⟩ := reentry_run hM hX ha hb k1 k2 g1 (Array.eq_empty_of_size_eq_zero g2) g3 hui hro (memRegionsEq_sound g4) hm hcu hd
   simp only [certifyAll, Bool.and_eq_true] at k3
   obtain ⟨⟨c1, c2⟩, c3⟩ := k3
   have hag : ∀ i, i < P.numSlots → DirectEntries.agrees P i = true := fun i hi => certifyStatic_agrees M.stops _ ns S c1 i hi

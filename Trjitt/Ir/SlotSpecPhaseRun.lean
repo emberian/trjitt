@@ -44,7 +44,7 @@ theorem PrefixRel.relabel {T : Marks} {s t : VmState} (h : PrefixRel T s t) (f :
     exact ⟨congrArg f r.ret, r.r10, r.r6, r.r7, r.r8, r.r9⟩
 
 theorem Copy.relabel {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) (f : Nat → Nat) : Copy S I (relabel f s) := by
-  refine ⟨h.regs, h.stack, h.heap, h.input, ?_, fun k hk => ?_⟩
+  refine ⟨h.regs, h.stack, h.heap, h.input, ?_, fun k hk => ?_, h.ext⟩
   · show _ = (Array.map _ _).size; rw [Array.size_map]; exact h.frSize
   · have hk : k < s.frames.size := by
       have : k < (Array.map _ s.frames).size := hk
@@ -241,7 +241,7 @@ theorem phaseStep_run (hM : M.Sound sys) (hX : Exact c allow sys) (hY : ExactPoo
       have hrel1 : PrefixRel T { s.vm with cu := s.vm.cu - 1, pc := s.vm.pc + 1 } { t with pc := t.pc + 1 } := PrefixRel.jump (T := T) (t := t) h.rel (s.vm.cu - 1) _ _ (congrArg (· + 1) hpc)
       have h1 := sub_one_toInt hp
       obtain ⟨v, hv⟩ := sysSkip_poor hrel1 hs (by show 0 ≤ (s.vm.cu - 1).toInt; omega) (by show (s.vm.cu - 1).toInt < _; push_cast at hb; omega)
-      obtain ⟨v', hv'⟩ := hY _ _ _ (Bool.and_eq_true_iff.mp hal).1 hv
+      obtain ⟨v', hv'⟩ := hY _ _ _ hal hv
       refine dies_halt (v := { v' with pc := s.vm.pc }) ?_
       rw [step_warm P sys s (by rw [int64_le_zero]; omega) (by rw [hpc]; exact hlt) h.warm, hpc, hop]
       simp only [stepOpView, IrOpView.slotSpan]
@@ -371,10 +371,18 @@ theorem On.relabel {I : ByteArray} {st : VmState} {s : PackedIrState} {a : Trail
 
 theorem agreeBy_agree {φ : Origin} {a b : Trail} (h : agreeBy φ a b = true) : agree a { b with t := φ.map b.t } = true := by
   unfold agreeBy at h
+  obtain ⟨h1, hb0⟩ := Bool.and_eq_true_iff.mp h
+  obtain ⟨hrest, ha0⟩ := Bool.and_eq_true_iff.mp h1
+  replace ha0 : a.t.mem.extRegions.size = 0 := of_decide_eq_true ha0
+  replace hb0 : b.t.mem.extRegions.size = 0 := of_decide_eq_true hb0
   unfold agree
   have e : (φ.map b.t).frames.size = b.t.frames.size := Array.size_map
-  simp only [e]
-  exact h
+  have em : (φ.map b.t).mem = b.t.mem := rfl
+  have er : (φ.map b.t).regs = b.t.regs := rfl
+  have ep : (φ.map b.t).pc = φ.at b.t.pc := rfl
+  have hall0 : ∀ f, allBelow f 0 = true := fun _ => rfl
+  simp only [e, em, er, ep, ha0, hb0, decide_true, hall0, Bool.and_true]
+  exact hrest
 
 /-! ## 4. The state a phase begins in names its own bytes -/
 
@@ -431,7 +439,7 @@ theorem Copy.here {T : Marks} {s t : VmState} (h : PrefixRel T s t) : Copy (.her
     split
     · exact SrcOk.none
     · rw [Nat.add_assoc]; exact srcOk_at (hd i (by omega)).1 (hd i (by omega)).2
-  refine ⟨fun r hr => ?_, ?_, ?_, ?_, ?_, fun k hk => ?_⟩
+  refine ⟨fun r hr => ?_, ?_, ?_, ?_, ?_, fun k hk => ?_, fun _ _ _ _ => SrcOk.none⟩
   · show RegOk _ (((Array.range 11).map _).getD r #[]) _
     rw [Array.getD_eq_getD_getElem?, Array.getElem?_map, Array.getElem?_range, if_pos hr]
     rw [← hl]

@@ -12,6 +12,8 @@
     trjitt_lower_tapes;
     trjitt_kind_*;
     trjitt_profile_*;
+    trjitt_slot_prog_*;
+    trjitt_fast_prefix_*;
     trjitt_token_transfer;
   local:
     *;

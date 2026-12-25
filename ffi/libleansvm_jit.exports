@@ -10,4 +10,6 @@ _trjitt_keep_run
 _trjitt_lower_tapes
 _trjitt_kind_*
 _trjitt_profile_*
+_trjitt_slot_prog_*
+_trjitt_fast_prefix_*
 _trjitt_token_transfer

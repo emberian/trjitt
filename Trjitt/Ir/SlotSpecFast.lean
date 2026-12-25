@@ -1,0 +1,1039 @@
+-- SPDX-License-Identifier: Apache-2.0
+import Trjitt.AxiomGate
+import Trjitt.Ir.SlotSpecBehind
+
+/-!
+# Sub-millisecond pool- and user-general prefix specialization (`Trjitt.Ir.SlotSpecFast`)
+
+`SlotSpecialize.specialize` and `specializeBehind` construct a pruned residual program and run the
+whole-program optimizer and native backend on every specialization (`O(numSlots)` across `60k..240k`
+slots). Most of the runtime gain of specialization, however, comes from skipping the invariant
+validation and deserialization prefix — entrypoint account-table checks, discriminator dispatch,
+owner/authority checks, sysvar reads, memory copies/comparisons, and PDA derivations — while keeping
+both user accounts (`--any-user`) and mutating pool reserve words marked unknown and tracked by
+provenance (`SlotSpec.Prov` over `srcBytes m`, covering flat `input` and direct-mapped `extRegions`).
+
+`planFastPrefix` runs a single linear `skipStep` pass (`O(prefix_steps)`, zero `JoinExplore` forks,
+zero `Finder.make`, zero `OptPreset.full`, zero re-JIT) over a pre-lifted program `P` and produces a
+certified `FastPrefixPlan`. Whenever `covered a` (`agree a a = true`) holds at the cut-point `a`,
+every register, stack frame, stack byte, heap byte, input byte, and direct-mapped external subregion
+byte of the post-prefix state is uniquely determined by `a` and `srcBytes st.mem`
+(`materializeTrail_eq`).
+
+Because the resumed program `resumeBase P plan.resumePc` retains every slot of `P` unchanged,
+`fastPrefix_sound` requires **no `CallsLand` hypothesis** even when `P` executes indirect `callx`
+instructions after the prefix.
+-/
+
+namespace Trjitt.Ir.SlotSpecFast
+
+open Trjitt.Sbpf Trjitt.SvmSyscalls Trjitt.Backend
+open Trjitt.Ir.SlotSpec Trjitt.Ir.SlotSpecialize
+open Trjitt.Decompile.FissionCert (byteOf word_ext)
+set_option linter.deprecated false
+
+/-! ## 1. Exact state materialization from a covered `Trail` -/
+
+/-- Value of one post-prefix byte from its mark, provenance source `x`, and template byte `tmpl`. -/
+@[inline] def evalSrc (I : ByteArray) (marked : Bool) (x : Nat) (tmpl : UInt8) : UInt8 :=
+  if !marked then tmpl
+  else if x ≤ 256 then (x - 1).toUInt8
+  else I.get! (x - 257)
+
+theorem evalSrc_eq {I : ByteArray} {marked : Bool} {x : Nat} {tmpl actual : UInt8}
+    (hcov : same (srcAt marked x tmpl) (srcAt marked x tmpl) = true)
+    (hunm : marked = false → actual = tmpl)
+    (hsrc : SrcOk I x actual) :
+    actual = evalSrc I marked x tmpl := by
+  unfold evalSrc
+  cases marked with
+  | false => simp [hunm rfl]
+  | true =>
+    simp only [same, srcAt, ↓reduceIte, Bool.and_eq_true, bne_iff_ne, ne_eq, beq_self_eq_true, and_true] at hcov
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    rcases hsrc with rfl | ⟨_, h2, rfl⟩ | ⟨h2, rfl⟩
+    · exact absurd rfl hcov
+    · rw [if_pos h2]
+    · rw [if_neg (by omega)]
+
+/-- Pack 8 little-endian bytes `f 0 .. f 7` into a `UInt64`. -/
+def packWord (f : Nat → UInt8) : UInt64 :=
+  readRegionBytes ⟨0, ⟨(Array.range 8).map f⟩, false⟩ .b8 0
+
+theorem byteOf_packWord (f : Nat → UInt8) {i : Nat} (hi : i < 8) :
+    byteOf (packWord f) i = f i := by
+  unfold packWord
+  rw [read_byte _ .b8 0 hi, bytes_toNat_b8, if_pos hi, Nat.zero_add]
+  show ((Array.range 8).map f)[i]! = f i
+  rw [getElem!_pos _ i (by rw [Array.size_map, Array.size_range]; exact hi),
+      Array.getElem_map, Array.getElem_range]
+
+/-- Materialize an 8-byte register or saved-register word from `(marked, srcs, tmpl)`. -/
+def evalWord (I : ByteArray) (marked : Bool) (a : Srcs) (tmpl : UInt64) : UInt64 :=
+  if !marked then tmpl
+  else packWord (fun i => evalSrc I true (a.getD i 0) (byteOf tmpl i))
+
+theorem evalWord_eq {I : ByteArray} {marked : Bool} {a : Srcs} {tmpl actual : UInt64}
+    (hcov : sameWord marked a tmpl marked a tmpl = true)
+    (hunm : marked = false → actual = tmpl)
+    (hsrc : RegOk I a actual) :
+    actual = evalWord I marked a tmpl := by
+  unfold evalWord
+  cases marked with
+  | false => simp [hunm rfl]
+  | true =>
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    refine word_ext fun i hi => ?_
+    rw [byteOf_packWord _ hi]
+    exact evalSrc_eq (allBelow_spec _ _ hcov i hi) (fun h => by cases h) (hsrc i hi)
+
+/-- Materialize one call-stack frame from `(FMark, savedSrcs, templateFrame)`. -/
+def evalFrame (I : ByteArray) (m : FMark) (x : Srcs × Srcs × Srcs × Srcs) (f : CallFrame) : CallFrame :=
+  { f with
+    savedR6 := evalWord I m.m6 x.1 f.savedR6
+    savedR7 := evalWord I m.m7 x.2.1 f.savedR7
+    savedR8 := evalWord I m.m8 x.2.2.1 f.savedR8
+    savedR9 := evalWord I m.m9 x.2.2.2 f.savedR9 }
+
+/-- Materialize one memory region from `(markBytes, srcArray, templateRegion)`. -/
+def evalRegion (I : ByteArray) (mk : ByteArray) (a : Array Nat) (r : MemRegion) : MemRegion :=
+  { r with
+    data := ⟨(Array.range r.data.size).map fun i =>
+      evalSrc I (mk.get! i != 0) (a.getD i 0) (r.data.get! i)⟩ }
+
+theorem evalRegion_eq {I : ByteArray} {mk : ByteArray} {a : Array Nat} {tmpl actual : MemRegion}
+    (hcov : sameBytes mk a tmpl mk a tmpl = true)
+    (hrel : RegionRel mk actual tmpl)
+    (hsrc : MemOk I a actual.data) :
+    actual = evalRegion I mk a tmpl := by
+  simp only [sameBytes, Bool.and_eq_true, decide_eq_true_eq] at hcov
+  obtain ⟨⟨⟨_, _⟩, _⟩, hall⟩ := hcov
+  have hsz := hrel.size
+  have hd : actual.data = (evalRegion I mk a tmpl).data := by
+    apply byteArray_ext_get!
+    · show actual.data.size = ((Array.range tmpl.data.size).map _).size
+      rw [Array.size_map, Array.size_range, hsz]
+    · intro i hi
+      have hiT : i < tmpl.data.size := by
+        change i < ((Array.range tmpl.data.size).map _).size at hi
+        rwa [Array.size_map, Array.size_range] at hi
+      have hiA : i < actual.data.size := by omega
+      have hrhs : (evalRegion I mk a tmpl).data.get! i =
+          evalSrc I (mk.get! i != 0) (a.getD i 0) (tmpl.data.get! i) := by
+        show ((Array.range tmpl.data.size).map _)[i]! = _
+        rw [getElem!_pos _ i (by rw [Array.size_map, Array.size_range]; exact hiT),
+            Array.getElem_map, Array.getElem_range]
+      rw [hrhs]
+      exact evalSrc_eq (allBelow_spec _ _ hall i hiT)
+        (fun hm => hrel.bytes i hiT (by simpa using hm))
+        (hsrc i hiA)
+  have hv : actual.vaddr = (evalRegion I mk a tmpl).vaddr := hrel.vaddr
+  have hw : actual.writable = (evalRegion I mk a tmpl).writable := hrel.writable
+  cases actual; cases tmpl
+  simp only [evalRegion] at hd hv hw ⊢
+  subst hd hv hw; rfl
+
+/-- Exact post-prefix `VmState` materialized for call `st` at remaining budget `cu`. -/
+def materializeTrail (st : VmState) (a : Trail) (cu : Int64) : VmState :=
+  let I := srcBytes st.mem
+  { st with
+    regs := (Array.range 11).map fun r =>
+      evalWord I (a.T.regs.get! r != 0) (a.S.regs.getD r #[]) a.t.regs[r]!
+    pc := a.t.pc
+    cu := cu
+    frames := (Array.range a.t.frames.size).map fun k =>
+      evalFrame I a.T.fm[k]! a.S.fr[k]! a.t.frames[k]!
+    mem := {
+      rodata := st.mem.rodata
+      stack  := evalRegion I a.T.stack a.S.stack a.t.mem.stack
+      heap   := evalRegion I a.T.heap a.S.heap a.t.mem.heap
+      input  := evalRegion I a.T.input a.S.input a.t.mem.input
+      extRegions := (Array.range a.t.mem.extRegions.size).map fun idx =>
+        evalRegion I (a.T.ext[idx]!) (a.S.ext.getD idx #[]) (a.t.mem.extRegions[idx]!)
+    } }
+
+/-- **Every covered `Trail` uniquely determines the post-prefix `VmState`.** -/
+theorem materializeTrail_eq {st : VmState} {s : PackedIrState} {a : Trail}
+    (hon : On (srcBytes st.mem) st s a) (hcov : covered a = true) :
+    s.vm = materializeTrail st a s.vm.cu := by
+  unfold covered at hcov
+  simp only [agree, Bool.and_eq_true, decide_eq_true_eq] at hcov
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, gr⟩, _⟩, g3⟩, _⟩, g5⟩, g6⟩, g7⟩, g8⟩, _⟩, g10⟩ := hcov
+  have hregs : s.vm.regs =
+      ((Array.range 11).map fun r =>
+        evalWord (srcBytes st.mem) (a.T.regs.get! r != 0) (a.S.regs.getD r #[]) a.t.regs[r]!) := by
+    have z1 := hon.rel.regs.size
+    apply Array.ext
+    · rw [Array.size_map, Array.size_range, z1, gr]
+    · intro i h1 h2
+      have hi : i < 11 := by rw [z1, gr] at h1; exact h1
+      rw [Array.getElem_map, Array.getElem_range, ← getElem!_pos s.vm.regs i h1]
+      have e : i.toUInt8.toNat = i := by
+        simp [Nat.toUInt8, UInt8.toNat_ofNat', Nat.mod_eq_of_lt (show i < 256 by omega)]
+      exact evalWord_eq (allBelow_spec _ _ g3 i hi)
+        (fun m => by have := hon.rel.regs.vals i.toUInt8 (by unfold Marks.reg; rw [e]; exact m); rwa [e] at this)
+        (hon.copy.regs i hi)
+  have hframes : s.vm.frames =
+      ((Array.range a.t.frames.size).map fun k =>
+        evalFrame (srcBytes st.mem) a.T.fm[k]! a.S.fr[k]! a.t.frames[k]!) := by
+    have zf := hon.rel.frames.size
+    apply Array.ext
+    · rw [Array.size_map, Array.size_range, zf]
+    · intro k h1 h2
+      have hk : k < a.t.frames.size := by rw [← zf]; exact h1
+      rw [Array.getElem_map, Array.getElem_range, ← getElem!_pos s.vm.frames k h1]
+      have hf := allBelow_spec _ _ g5 k hk
+      simp only [sameFrame, Bool.and_eq_true, decide_eq_true_eq] at hf
+      obtain ⟨⟨⟨⟨⟨_, _⟩, f6⟩, f7⟩, f8⟩, f9⟩ := hf
+      have rf := hon.rel.frames.rel k hk
+      obtain ⟨c6, c7, c8, c9⟩ := hon.copy.fr k h1
+      have k6 := evalWord_eq f6 rf.r6 c6
+      have k7 := evalWord_eq f7 rf.r7 c7
+      have k8 := evalWord_eq f8 rf.r8 c8
+      have k9 := evalWord_eq f9 rf.r9 c9
+      have k10 := rf.r10
+      have kret := rf.ret
+      cases hsf : s.vm.frames[k]!
+      cases htf : a.t.frames[k]!
+      rw [hsf] at k6 k7 k8 k9 k10 kret
+      rw [htf] at k6 k7 k8 k9 k10 kret
+      dsimp only [evalFrame] at k6 k7 k8 k9 k10 kret ⊢
+      subst k6 k7 k8 k9 k10 kret; rfl
+  have mStack := evalRegion_eq g6 hon.rel.mem.stack hon.copy.stack
+  have mHeap  := evalRegion_eq g7 hon.rel.mem.heap hon.copy.heap
+  have mInput := evalRegion_eq g8 hon.rel.mem.input hon.copy.input
+  have mRo    := hon.ro
+  have mExt : s.vm.mem.extRegions =
+      ((Array.range a.t.mem.extRegions.size).map fun idx =>
+        evalRegion (srcBytes st.mem) (a.T.ext[idx]!) (a.S.ext.getD idx #[]) (a.t.mem.extRegions[idx]!)) := by
+    have ze := hon.rel.mem.extSize
+    apply Array.ext
+    · rw [Array.size_map, Array.size_range, ze]
+    · intro idx h1 h2
+      have hidx : idx < a.t.mem.extRegions.size := by rw [← ze]; exact h1
+      rw [Array.getElem_map, Array.getElem_range, ← getElem!_pos s.vm.mem.extRegions idx h1]
+      exact evalRegion_eq (allBelow_spec _ _ g10 idx hidx) (hon.rel.mem.ext idx hidx) (hon.copy.ext idx h1)
+  have hpc := hon.rel.pc
+  have hfv := hon.fv; have hfl := hon.fl; have hfk := hon.fk
+  have hrd := hon.rd; have hrp := hon.rp
+  cases s with
+  | mk vm w0 w1 wm =>
+    cases vm with
+    | mk r1 pc1 cu1 fr1 m1 fv1 fl1 fk1 rd1 rp1 =>
+      cases m1 with
+      | mk ro1 st1 hp1 in1 ex1 =>
+        dsimp only [materializeTrail] at hregs hframes mStack mHeap mInput mRo mExt hpc hfv hfl hfk hrd hrp ⊢
+        subst hregs hframes mStack mHeap mInput mRo mExt hpc hfv hfl hfk hrd hrp
+        rfl
+
+/-! ## 2. Pre-lifted program handle & linear `< 0.4 ms` prefix planner -/
+
+/-- A certified zero-re-JIT prefix plan over flat `input` and direct-mapped `extRegions`. -/
+structure FastPrefixPlan where
+  /-- Number of sBPF instructions skipped. -/
+  steps  : Nat
+  /-- Post-prefix abstract trail (`trail.t.pc` is `resumePc`, `trail.k` is exact CU cost). -/
+  trail  : Trail
+  deriving Inhabited
+
+@[inline] def FastPrefixPlan.resumePc (p : FastPrefixPlan) : Nat := p.trail.t.pc
+@[inline] def FastPrefixPlan.cuCost (p : FastPrefixPlan) : Nat := p.trail.k
+@[inline] def FastPrefixPlan.apply (p : FastPrefixPlan) (st : VmState) (cu : Int64) : VmState :=
+  materializeTrail st p.trail cu
+
+/-- Conservative `O(1)` update of the lowest stack byte offset possibly written by one step from `t`. -/
+@[inline] private def stepStackLo (P : @& PackedIrProg) (t : @& VmState) (lo : Nat) : Nat :=
+  if t.pc < P.numSlots then
+    match P.getSlot t.pc with
+    | .stx w dst _ off | .stImm w dst off _ =>
+      match locateAll P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+      | some (.flat .stack, o) => Nat.min lo o
+      | _ => lo
+    | .callSyscall _ => 0
+    | _ => lo
+  else lo
+
+private def fastMemCovered (mk : @& ByteArray) (src : @& Array Nat) (lo hi : Nat) : Bool := Id.run do
+  let stop := Nat.min mk.size hi
+  let mut i := lo
+  while i < stop do
+    if mk.get! i != 0 && src.getD i 0 == 0 then
+      return false
+    i := i + 1
+  return true
+
+private def fastWordCovered (mk : Bool) (src : @& Srcs) : Bool :=
+  if !mk then true
+  else Id.run do
+    for i in [:8] do
+      if src.getD i 0 == 0 then return false
+    return true
+
+/-- Borrowed `O(dirty)` coverage test for `scanFastPrefix`: avoids bumping `Trail` refcounts
+    (keeping the 256 KiB stack `ByteArray` unique for in-place `O(1)` updates) and checks only
+    `[stackLo, S.stack.size)` / `[0, S.heap.size)` instead of scanning 320 KiB on every step.
+    The resulting cut-point `steps` is independently verified by `evalFastPrefix` (`covered a`). -/
+private def fastCovered (a : @& Trail) (stackLo : Nat) : Bool := Id.run do
+  for r in [:11] do
+    if !fastWordCovered (a.T.regs.get! r != 0) (a.S.regs.getD r #[]) then return false
+  for k in [:a.t.frames.size] do
+    let fm := a.T.fm[k]!
+    let fs := a.S.fr[k]!
+    if !fastWordCovered fm.m6 fs.1 || !fastWordCovered fm.m7 fs.2.1 ||
+       !fastWordCovered fm.m8 fs.2.2.1 || !fastWordCovered fm.m9 fs.2.2.2 then return false
+  if !fastMemCovered a.T.stack a.S.stack stackLo a.S.stack.size then return false
+  if !fastMemCovered a.T.heap a.S.heap 0 a.S.heap.size then return false
+  if !fastMemCovered a.T.input a.S.input 0 a.T.input.size then return false
+  for idx in [:a.T.ext.size] do
+    if !fastMemCovered (a.T.ext[idx]!) (a.S.ext.getD idx #[]) 0 (a.T.ext[idx]!).size then
+      return false
+  return true
+
+/-- Linear `O(fuel)` prefix scan recording the farthest covered top-level cut-point (`frames.size = 0`)
+    when `topLevelOnly = true`, or any covered cut-point when `topLevelOnly = false`. -/
+def scanFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : PackedIrProg)
+    (topLevelOnly : Bool) : Nat → Nat → Nat → Trail → Option Nat → Option Nat
+  | 0, _, _, _, best => best
+  | fuel + 1, steps, stackLo, a, best =>
+    let stackLo' := stepStackLo P a.t stackLo
+    match skipStep c allow M P a with
+    | none => best
+    | some b =>
+      let ok := (!topLevelOnly || b.t.frames.isEmpty) && fastCovered b stackLo'
+      let best' := if ok then some (steps + 1) else best
+      scanFastPrefix c allow M P topLevelOnly fuel (steps + 1) stackLo' b best'
+
+/-- Construct and check a `FastPrefixPlan` at `steps` in `O(steps)` steps: `P` has valid
+    `DirectEntries`, `env.template` starts at call depth `0`, `skipRun` reaches a covered trail `a`
+    in `steps > 0` steps (at call depth `0` when `topLevelOnly = true`). -/
+def evalFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel)
+    (env : SlotEnv) (P : PackedIrProg) (topLevelOnly : Bool) (steps : Nat) : Option FastPrefixPlan :=
+  if (DirectEntries.scan P P.numSlots 0 (BitSet.empty P.numSlots)).isSome &&
+     decide (env.template.frames.size = 0) && decide (0 < steps) then
+    match skipRun c allow M (openBase P) steps
+        ⟨env.template, env.marks, .start env.template env.marks, 0⟩ with
+    | none => none
+    | some a =>
+      if (!topLevelOnly || decide (a.t.frames.size = 0)) && covered a then
+        some ⟨steps, a⟩
+      else none
+  else none
+
+/-- Sub-millisecond linear prefix specializer over a pre-lifted `PackedIrProg`
+    (e.g. `DirectEntries.specialize.run ir0` cached once per ELF). -/
+def planFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel)
+    (env : SlotEnv) (P : PackedIrProg) (topLevelOnly : Bool := true) : Option FastPrefixPlan :=
+  let init : Trail := ⟨env.template, env.marks, .start env.template env.marks, 0⟩
+  let initLo := env.template.mem.stack.data.size
+  (scanFastPrefix c allow M (openBase P) topLevelOnly env.maxSteps 0 initLo init none).bind
+    (evalFastPrefix c allow M env P topLevelOnly)
+
+/-! ## 3. Mechanized Soundness (Zero `CallsLand` Premise, Full `extRegions` Generality) -/
+
+theorem evalFastPrefix_run {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel}
+    {env : SlotEnv} {P : PackedIrProg} {topLevelOnly : Bool} {steps : Nat} {plan : FastPrefixPlan}
+    (hok : evalFastPrefix c allow M env P topLevelOnly steps = some plan)
+    {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys)
+    {st : VmState} (hm : env.Matches st) (hcu : (plan.cuCost : Int) ≤ st.cu.toInt)
+    {cu : Int64} (hd : cu.toInt = st.cu.toInt - plan.cuCost) :
+    (∀ i, i < P.numSlots → DirectEntries.agrees P i = true) ∧
+    (topLevelOnly = true → plan.trail.t.frames.size = 0) ∧
+    PrefixRel plan.trail.T (plan.apply st cu) plan.trail.t ∧
+    ∀ f, packedSemantics.runFuel (openBase P) sys (plan.steps + f) st =
+         packedSemantics.runFuel (openBase P) sys f (plan.apply st cu) := by
+  unfold evalFastPrefix at hok
+  split at hok
+  rotate_left
+  · cases hok
+  rename_i hg0
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hg0
+  obtain ⟨⟨gScan, gFr0⟩, _⟩ := hg0
+  split at hok
+  · cases hok
+  rename_i a hrun
+  split at hok
+  rotate_left
+  · cases hok
+  rename_i hg1
+  injection hok with hok; subst hok
+  obtain ⟨gTop, gCov⟩ := Bool.and_eq_true_iff.mp hg1
+  have hm' : PrefixRel env.marks st env.template := hm
+  have hon0 : On (srcBytes st.mem) st { vm := st }
+      ⟨env.template, env.marks, .start env.template env.marks, 0⟩ :=
+    ⟨hm', .startAll hm'.mem (by rw [hm'.frames.size]; exact gFr0),
+     rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  obtain ⟨s', hon', hsteps⟩ := skipRun_run hM hX steps _ a { vm := st } hrun hon0 hcu
+  have hcuEq : s'.vm.cu = cu := Int64.toInt_inj.mp (by rw [hon'.cu, hd]; rfl)
+  have hvmEq : s'.vm = FastPrefixPlan.apply ⟨steps, a⟩ st cu := by
+    unfold FastPrefixPlan.apply
+    dsimp only
+    rw [← hcuEq]
+    exact materializeTrail_eq hon' gCov
+  have hsEq : s' = { vm := FastPrefixPlan.apply ⟨steps, a⟩ st cu } := by
+    have w0 := hon'.win0; have w1 := hon'.win1; have wm := hon'.warm
+    obtain ⟨v, _, _, _⟩ := s'
+    simp only at w0 w1 wm hvmEq
+    subst w0 w1 wm hvmEq; rfl
+  refine ⟨scan_agrees P gScan, fun ht => ?_, hvmEq ▸ hon'.rel, fun f => ?_⟩
+  · simp only [ht, Bool.not_true, Bool.false_or, decide_eq_true_eq] at gTop
+    exact gTop
+  · rw [hsEq] at hsteps
+    exact hsteps f
+
+/-- **Top-level zero-re-JIT prefix specialization (`fastPrefix_sound`).**
+    For every call `st` matching `env` (across flat `input` and direct-mapped `extRegions`, with
+    both user accounts and mutating pool reserves allowed to vary) whose budget covers `plan.cuCost`,
+    entering `resumeBase P plan.resumePc` in `plan.apply st cu` gives the exact `OutcomeObsEq`
+    result of running `P` from `st` at fuel `plan.steps + f` — with **no `CallsLand` premise**. -/
+theorem fastPrefix_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel}
+    {env : SlotEnv} {P : PackedIrProg} {plan : FastPrefixPlan}
+    (h : planFastPrefix c allow M env P true = some plan)
+    {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys)
+    {st : VmState} (hm : env.Matches st) (hcu : (plan.cuCost : Int) ≤ st.cu.toInt)
+    {cu : Int64} (hd : cu.toInt = st.cu.toInt - plan.cuCost) (f : Nat) :
+    OutcomeObsEq
+      (packedSemantics.runFuel (resumeBase P plan.resumePc) sys f (plan.apply st cu))
+      (packedSemantics.runFuel P sys (plan.steps + f) st) := by
+  obtain ⟨steps, _, heval⟩ := Option.bind_eq_some_iff.mp h
+  obtain ⟨hag, _, _, hsteps⟩ := evalFastPrefix_run heval hM hX hm hcu hd
+  have h1 := resumeBase_run P plan.resumePc hag sys f (plan.apply st cu)
+  have h2 := DirectEntries.run_eq P sys (everywhere P.numSlots) hag f (plan.apply st cu)
+  have h3 := DirectEntries.run_eq P sys (everywhere P.numSlots) hag (plan.steps + f) st
+  refine OutcomeObsEq.trans h1 (OutcomeObsEq.trans (OutcomeObsEq.symm h2) ?_)
+  show OutcomeObsEq (packedSemantics.runFuel (openBase P) sys f (plan.apply st cu)) _
+  rw [← hsteps f]
+  exact h3
+
+/-- **Arbitrary-depth prefix specialization (`fastPrefixDeep_sound`).**
+    Sound even when the cut-point lies inside nested internal sBPF function calls (`frames.size > 0`). -/
+theorem fastPrefixDeep_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel}
+    {env : SlotEnv} {P : PackedIrProg} {plan : FastPrefixPlan}
+    (h : planFastPrefix c allow M env P false = some plan)
+    {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys)
+    {st : VmState} (hm : env.Matches st) (hcu : (plan.cuCost : Int) ≤ st.cu.toInt)
+    {cu : Int64} (hd : cu.toInt = st.cu.toInt - plan.cuCost) (f : Nat) :
+    OutcomeObsEq
+      (packedSemantics.runFuel (openBase P) sys f (plan.apply st cu))
+      (packedSemantics.runFuel P sys (plan.steps + f) st) := by
+  obtain ⟨steps, _, heval⟩ := Option.bind_eq_some_iff.mp h
+  obtain ⟨hag, _, _, hsteps⟩ := evalFastPrefix_run heval hM hX hm hcu hd
+  rw [← hsteps f]
+  exact DirectEntries.run_eq P sys (everywhere P.numSlots) hag (_ + f) st
+
+/-! ## 4. Proved Sparse Delta Patch Plan (`< 15 ns` C application, zero full-stack copy) -/
+
+/-- Source buffer of a copied initial call byte (`input` or `extRegions[idx]`). -/
+inductive SrcLoc where
+  | input
+  | ext (idx : Nat)
+  deriving DecidableEq, Inhabited
+
+@[inline] def SrcLoc.data (m : GuestMem) : SrcLoc → ByteArray
+  | .input   => m.input.data
+  | .ext idx => (m.extRegions[idx]!).data
+
+@[inline] def SrcLoc.base (m : GuestMem) : SrcLoc → Nat
+  | .input   => 0
+  | .ext idx => extSrcBase m idx
+
+@[inline] def SrcLoc.valid (m : GuestMem) : SrcLoc → Bool
+  | .input   => true
+  | .ext idx => decide (idx < m.extRegions.size)
+
+theorem SrcLoc.valid_size_eq {T : Marks} {a t : GuestMem} (hm : MemRel T a t) {sl : SrcLoc}
+    (hv : sl.valid t = true) :
+    sl.valid a = true ∧ (sl.data a).size = (sl.data t).size ∧ sl.base a = sl.base t := by
+  cases sl with
+  | input => exact ⟨rfl, hm.input.size, rfl⟩
+  | ext idx =>
+    have hidx : idx < t.extRegions.size := of_decide_eq_true hv
+    have hidxA : idx < a.extRegions.size := by rw [hm.extSize]; exact hidx
+    exact ⟨decide_eq_true hidxA, (hm.ext idx hidx).size, hm.extSrcBase_eq idx⟩
+
+theorem SrcLoc.srcOk {m : GuestMem} {sl : SrcLoc} {off : Nat}
+    (hv : sl.valid m = true) (ho : off < (sl.data m).size) :
+    SrcOk (srcBytes m) (257 + sl.base m + off) ((sl.data m).get! off) := by
+  cases sl with
+  | input =>
+    dsimp only [SrcLoc.base, SrcLoc.data] at ho ⊢
+    rw [Nat.add_zero]
+    exact .inr (.inr ⟨by omega, by rw [Nat.add_sub_cancel_left, srcBytes_input_get! m off ho]⟩)
+  | ext idx =>
+    have hidx : idx < m.extRegions.size := of_decide_eq_true hv
+    dsimp only [SrcLoc.base, SrcLoc.data] at ho ⊢
+    rw [Nat.add_assoc]
+    exact .inr (.inr ⟨by omega, by rw [Nat.add_sub_cancel_left, srcBytes_ext_get! m idx off hidx ho]⟩)
+
+/-- Resolve provenance offset `p` (`x - 257`) back to `(SrcLoc, off)`. -/
+def resolveSrcGo (m : GuestMem) (p : Nat) : Nat → Option (SrcLoc × Nat)
+  | 0 => if p < m.input.data.size then some (.input, p) else none
+  | k + 1 =>
+    let b := extSrcBase m k
+    if b ≤ p then
+      if k < m.extRegions.size && p - b < (m.extRegions[k]!).data.size then
+        some (.ext k, p - b)
+      else none
+    else resolveSrcGo m p k
+
+def resolveSrc (m : GuestMem) (p : Nat) : Option (SrcLoc × Nat) :=
+  resolveSrcGo m p m.extRegions.size
+
+/-- One byte patch into a guest register `0 .. 10`. -/
+structure RegBytePatch where
+  reg    : UInt8
+  byte   : UInt8
+  srcLoc : SrcLoc
+  srcOff : Nat
+  deriving Inhabited
+
+/-- Replace byte `b` (`< 8`) of 64-bit word `w` with `val`. -/
+def setWordByte (w : UInt64) (b : Nat) (val : UInt8) : UInt64 :=
+  packWord (fun i => if i = b then val else byteOf w i)
+
+theorem byteOf_setWordByte (w : UInt64) (b : Nat) (val : UInt8) {i : Nat} (hi : i < 8) :
+    byteOf (setWordByte w b val) i = if i = b then val else byteOf w i :=
+  byteOf_packWord _ hi
+
+/-- Coalesced sparse patch on one memory region (`stack`, `heap`, `input`, or `extRegions[idx]`). -/
+inductive RegionPatch where
+  | constRun (dstOff : Nat) (bytes : ByteArray)
+  | copyRun  (dstOff : Nat) (srcLoc : SrcLoc) (srcOff : Nat) (len : Nat)
+  deriving Inhabited
+
+def applyRegionPatch (m0 : GuestMem) (r : MemRegion) : RegionPatch → MemRegion
+  | .constRun dstOff bs => { r with data := blitBytesSlice r.data dstOff bs 0 bs.size }
+  | .copyRun dstOff sl so len => { r with data := blitBytesSlice r.data dstOff (sl.data m0) so len }
+
+def applyRegionPatches (m0 : GuestMem) (r : MemRegion) (ps : Array RegionPatch) : MemRegion :=
+  ps.foldl (applyRegionPatch m0) r
+
+def applyRegPatch (m0 : GuestMem) (regs : Array UInt64) (p : RegBytePatch) : Array UInt64 :=
+  let r := p.reg.toNat
+  let b := p.byte.toNat
+  let val := (p.srcLoc.data m0).get! p.srcOff
+  regs.set! r (setWordByte (regs.getD r 0) b val)
+
+/-- Certified sparse delta plan: writes only base registers + sparse register/memory deltas. -/
+structure SparseFastPlan where
+  steps        : Nat
+  resumePc     : Nat
+  cuCost       : Nat
+  baseRegs     : Array UInt64
+  regPatches   : Array RegBytePatch
+  stackPatches : Array RegionPatch
+  heapPatches  : Array RegionPatch
+  inputPatches : Array RegionPatch
+  extPatches   : Array (Array RegionPatch)
+  deriving Inhabited
+
+/-- Apply `SparseFastPlan` to concrete pre-call state `st` at remaining budget `cu`. -/
+def SparseFastPlan.apply (sp : SparseFastPlan) (st : VmState) (cu : Int64) : VmState :=
+  let m0 := st.mem
+  { st with
+    regs := sp.regPatches.foldl (applyRegPatch m0) sp.baseRegs
+    pc := sp.resumePc
+    cu := cu
+    frames := #[]
+    mem := {
+      rodata := m0.rodata
+      stack  := applyRegionPatches m0 m0.stack sp.stackPatches
+      heap   := applyRegionPatches m0 m0.heap sp.heapPatches
+      input  := applyRegionPatches m0 m0.input sp.inputPatches
+      extRegions := (Array.range m0.extRegions.size).map fun idx =>
+        applyRegionPatches m0 (m0.extRegions[idx]!) (sp.extPatches.getD idx #[])
+    } }
+
+/-! ### 4.1 Symbolic checker for sparse patches -/
+
+def stepRegionPatchSym (mTmpl : GuestMem) (sym : ByteArray × Array Nat × MemRegion)
+    (p : RegionPatch) : Option (ByteArray × Array Nat × MemRegion) :=
+  let (mk, src, tmpl) := sym
+  match p with
+  | .constRun dstOff bs =>
+    if decide (mk.size = tmpl.data.size) && decide (dstOff + bs.size ≤ tmpl.data.size) then
+      some (fillBytes mk dstOff bs.size 0,
+            putSrc (padZeros src tmpl.data.size) dstOff bs.size (fun _ => 0),
+            { tmpl with data := blitBytesSlice tmpl.data dstOff bs 0 bs.size })
+    else none
+  | .copyRun dstOff sl so len =>
+    if sl.valid mTmpl && decide (mk.size = tmpl.data.size) &&
+       decide (so + len ≤ (sl.data mTmpl).size) && decide (dstOff + len ≤ tmpl.data.size) then
+      some (fillBytes mk dstOff len 1,
+            putSrc (padZeros src tmpl.data.size) dstOff len (fun k => 257 + sl.base mTmpl + so + k),
+            tmpl)
+    else none
+
+theorem stepRegionPatchSym_sound {T0 : Marks} {m0 mTmpl : GuestMem} (hm0 : MemRel T0 m0 mTmpl)
+    {cur : MemRegion} {sym sym' : ByteArray × Array Nat × MemRegion} {p : RegionPatch}
+    (hrel : RegionRel sym.1 cur sym.2.2) (hsrc : MemOk (srcBytes m0) sym.2.1 cur.data)
+    (hstep : stepRegionPatchSym mTmpl sym p = some sym') :
+    RegionRel sym'.1 (applyRegionPatch m0 cur p) sym'.2.2 ∧
+    MemOk (srcBytes m0) sym'.2.1 (applyRegionPatch m0 cur p).data := by
+  rcases sym with ⟨mk, src, tmpl⟩
+  cases p with
+  | constRun dstOff bs =>
+    simp only [stepRegionPatchSym, Bool.and_eq_true, decide_eq_true_eq] at hstep
+    split at hstep
+    rotate_left
+    · cases hstep
+    rename_i hg
+    injection hstep with hstep; subst hstep
+    obtain ⟨_, hb⟩ := hg
+    refine ⟨?_, ?_⟩
+    · exact hrel.blit dstOff 0 bs.size bs bs (fillBytes mk dstOff bs.size 0)
+        (by omega) (by omega) hb (fillBytes_size _ _ _ _)
+        (fun _ _ _ => rfl) (fun i _ hr => fill_marks_out _ _ _ _ hr)
+    · refine (hsrc.pad tmpl.data.size).put (blitBytesSlice_size _ _ _ _ _)
+        (fun _ _ _ => SrcOk.none) (fun i hi hn => ?_)
+      rw [blit_get! _ _ _ _ _ _ (by omega) (by rw [hrel.size]; exact hb) hi, ite_of_not hn]
+  | copyRun dstOff sl so len =>
+    simp only [stepRegionPatchSym, Bool.and_eq_true, decide_eq_true_eq] at hstep
+    split at hstep
+    rotate_left
+    · cases hstep
+    rename_i hg
+    injection hstep with hstep; subst hstep
+    obtain ⟨⟨⟨hvT, hmkSz⟩, hso⟩, hdst⟩ := hg
+    obtain ⟨hv0, hsz0, hbase0⟩ := SrcLoc.valid_size_eq hm0 hvT
+    have hso0 : so + len ≤ (sl.data m0).size := by rw [hsz0]; exact hso
+    have hdst0 : dstOff + len ≤ cur.data.size := by rw [hrel.size]; exact hdst
+    refine ⟨?_, ?_⟩
+    · refine hrel.update (blitBytesSlice cur.data dstOff (sl.data m0) so len) tmpl.data
+        (fillBytes mk dstOff len 1) (blitBytesSlice_size _ _ _ _ _) rfl (fillBytes_size _ _ _ _) ?_
+      intro i hi hm
+      by_cases hr : dstOff ≤ i ∧ i < dstOff + len
+      · rw [fill_get!, ite_of_pos ⟨hr.1, hr.2, by rw [hmkSz]; exact hi⟩] at hm
+        exact absurd hm (by decide)
+      · rw [blit_get! _ _ _ _ _ _ hso0 hdst0 (by rw [hrel.size]; exact hi), ite_of_not hr]
+        refine hrel.bytes i hi ?_
+        rwa [fill_get!, ite_of_not (fun hh => hr ⟨hh.1, hh.2.1⟩)] at hm
+    · refine (hsrc.pad tmpl.data.size).put (blitBytesSlice_size _ _ _ _ _)
+        (fun k hk hi => ?_) (fun i hi hn => ?_)
+      · rw [blit_get! _ _ _ _ _ _ hso0 hdst0 hi, ite_of_pos ⟨by omega, by omega⟩,
+            Nat.add_sub_cancel_left, ← hbase0, Nat.add_assoc]
+        exact SrcLoc.srcOk hv0 (by omega)
+      · rw [blit_get! _ _ _ _ _ _ hso0 hdst0 hi, ite_of_not hn]
+
+theorem foldl_regionPatchSym_sound {T0 : Marks} {m0 mTmpl : GuestMem} (hm0 : MemRel T0 m0 mTmpl) :
+    ∀ (ps : List RegionPatch) (cur : MemRegion) (sym sym' : ByteArray × Array Nat × MemRegion),
+      RegionRel sym.1 cur sym.2.2 →
+      MemOk (srcBytes m0) sym.2.1 cur.data →
+      ps.foldlM (stepRegionPatchSym mTmpl) sym = some sym' →
+      RegionRel sym'.1 (ps.foldl (applyRegionPatch m0) cur) sym'.2.2 ∧
+      MemOk (srcBytes m0) sym'.2.1 (ps.foldl (applyRegionPatch m0) cur).data
+  | [], cur, sym, sym', hrel, hsrc, h => by injection h with h; subst h; exact ⟨hrel, hsrc⟩
+  | p :: ps, cur, sym, sym', hrel, hsrc, h => by
+    simp only [List.foldlM, bind, Option.bind_eq_some_iff] at h
+    obtain ⟨sym1, hs1, hrest⟩ := h
+    obtain ⟨hr1, hc1⟩ := stepRegionPatchSym_sound hm0 hrel hsrc hs1
+    exact foldl_regionPatchSym_sound hm0 ps (applyRegionPatch m0 cur p) sym1 sym' hr1 hc1 hrest
+
+def checkRegionPatches (mTmpl : GuestMem) (initSym : ByteArray × Array Nat × MemRegion)
+    (postMk : ByteArray) (postSrc : Array Nat) (postTmpl : MemRegion)
+    (ps : Array RegionPatch) : Bool :=
+  match ps.toList.foldlM (stepRegionPatchSym mTmpl) initSym with
+  | none => false
+  | some (mkF, srcF, tmplF) => sameBytes postMk postSrc postTmpl mkF srcF tmplF
+
+theorem checkRegionPatches_sound {T0 : Marks} {m0 mTmpl : GuestMem} (hm0 : MemRel T0 m0 mTmpl)
+    {initCur postCur : MemRegion} {initSym : ByteArray × Array Nat × MemRegion}
+    {postMk : ByteArray} {postSrc : Array Nat} {postTmpl : MemRegion} {ps : Array RegionPatch}
+    (hInitRel : RegionRel initSym.1 initCur initSym.2.2)
+    (hInitSrc : MemOk (srcBytes m0) initSym.2.1 initCur.data)
+    (hPostRel : RegionRel postMk postCur postTmpl)
+    (hPostSrc : MemOk (srcBytes m0) postSrc postCur.data)
+    (hchk : checkRegionPatches mTmpl initSym postMk postSrc postTmpl ps = true) :
+    applyRegionPatches m0 initCur ps = postCur := by
+  unfold checkRegionPatches at hchk
+  cases hf : ps.toList.foldlM (stepRegionPatchSym mTmpl) initSym with
+  | none => simp [hf] at hchk
+  | some symF =>
+    rcases symF with ⟨mkF, srcF, tmplF⟩
+    rw [hf] at hchk
+    obtain ⟨hrF, hcF⟩ := foldl_regionPatchSym_sound hm0 ps.toList initCur initSym (mkF, srcF, tmplF)
+      hInitRel hInitSrc hf
+    unfold applyRegionPatches
+    rw [← Array.foldl_toList]
+    exact (sameBytes_sound hchk hPostRel hrF hPostSrc hcF).symm
+
+def stepRegPatchSym (mTmpl : GuestMem) (sym : ByteArray × Array Srcs × Array UInt64)
+    (p : RegBytePatch) : Option (ByteArray × Array Srcs × Array UInt64) :=
+  let (rmk, rsrc, rvals) := sym
+  let r := p.reg.toNat
+  let b := p.byte.toNat
+  if decide (r < 11) && decide (b < 8) && decide (rvals.size = 11) && decide (rsrc.size = 11) &&
+     decide (rmk.size = 11) && p.srcLoc.valid mTmpl && decide (p.srcOff < (p.srcLoc.data mTmpl).size) then
+    let oldS := rsrc[r]!
+    let curW := rvals[r]!
+    let baseS : Srcs :=
+      if rmk.get! r == 0 then (Array.range 8).map fun i => (byteOf curW i).toNat + 1
+      else padZeros oldS 8
+    let newS := baseS.set! b (257 + p.srcLoc.base mTmpl + p.srcOff)
+    some (rmk.set! r 1, rsrc.set! r newS, rvals)
+  else none
+
+theorem stepRegPatchSym_sound {T0 : Marks} {m0 mTmpl : GuestMem} (hm0 : MemRel T0 m0 mTmpl)
+    {regs : Array UInt64} {sym sym' : ByteArray × Array Srcs × Array UInt64} {p : RegBytePatch}
+    (hrSz : regs.size = 11)
+    (hrel : ∀ r, r < 11 → sym.1.get! r = 0 → regs[r]! = sym.2.2[r]!)
+    (hsrc : ∀ r, r < 11 → RegOk (srcBytes m0) (sym.2.1[r]!) regs[r]!)
+    (hstep : stepRegPatchSym mTmpl sym p = some sym') :
+    (applyRegPatch m0 regs p).size = 11 ∧
+    (∀ r, r < 11 → sym'.1.get! r = 0 → (applyRegPatch m0 regs p)[r]! = sym'.2.2[r]!) ∧
+    (∀ r, r < 11 → RegOk (srcBytes m0) (sym'.2.1[r]!) (applyRegPatch m0 regs p)[r]!) := by
+  rcases sym with ⟨rmk, rsrc, rvals⟩
+  simp only [stepRegPatchSym, Bool.and_eq_true, decide_eq_true_eq] at hstep
+  split at hstep
+  rotate_left
+  · cases hstep
+  rename_i hg
+  injection hstep with hstep; subst hstep
+  obtain ⟨⟨⟨⟨⟨⟨hrLt, hbLt⟩, hvSz⟩, hsSz⟩, hmSz⟩, hvT⟩, hsoT⟩ := hg
+  obtain ⟨hv0, hsz0, hbase0⟩ := SrcLoc.valid_size_eq hm0 hvT
+  have hso0 : p.srcOff < (p.srcLoc.data m0).size := by rw [hsz0]; exact hsoT
+  refine ⟨by simp [applyRegPatch, array_set_bang_size, hrSz], fun q hq hmq => ?_, fun q hq => ?_⟩
+  · by_cases heq : p.reg.toNat = q
+    · subst heq
+      rw [get!_set!, if_pos ⟨rfl, by omega⟩] at hmq
+      exact absurd hmq (by decide)
+    · rw [get!_set!, if_neg (fun hh => heq hh.1)] at hmq
+      simp only [applyRegPatch]
+      rw [getElem_bang_set_bang_ne _ _ _ _ heq]
+      exact hrel q hq hmq
+  · simp only [applyRegPatch]
+    by_cases heq : p.reg.toNat = q
+    · subst heq
+      have hgetR : regs.getD p.reg.toNat 0 = regs[p.reg.toNat]! := by
+        rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by omega), getElem!_pos _ _ (by omega)]; rfl
+      rw [getElem_bang_set_bang_self _ _ _ (by omega), getElem_bang_set_bang_self _ _ _ (by omega), hgetR]
+      intro i hi
+      rw [byteOf_setWordByte _ _ _ hi]
+      have hbaseSz : ((if rmk.get! p.reg.toNat == 0 then
+          (Array.range 8).map fun j => (byteOf rvals[p.reg.toNat]! j).toNat + 1
+        else padZeros rsrc[p.reg.toNat]! 8) : Srcs).size ≥ 8 := by
+        split
+        · rw [Array.size_map, Array.size_range]; exact Nat.le_refl _
+        · exact padZeros_size _ 8
+      rw [getD_set!]
+      by_cases hib : p.byte.toNat = i
+      · subst hib
+        rw [if_pos ⟨rfl, by omega⟩, if_pos rfl, ← hbase0]
+        exact SrcLoc.srcOk hv0 hso0
+      · rw [if_neg (fun hh => hib hh.1)]
+        rw [show (if i = p.byte.toNat then (p.srcLoc.data m0).get! p.srcOff else byteOf regs[p.reg.toNat]! i) =
+              byteOf regs[p.reg.toNat]! i from if_neg (fun hh => hib hh.symm)]
+        cases hmk0 : rmk.get! p.reg.toNat == 0
+        · simp only [Bool.false_eq_true, ↓reduceIte, padZeros_getD]
+          exact hsrc p.reg.toNat hrLt i hi
+        · simp only [↓reduceIte]
+          have hmk0' : rmk.get! p.reg.toNat = 0 := eq_of_beq hmk0
+          rw [Array.getD_eq_getD_getElem?, Array.getElem?_map, Array.getElem?_range, if_pos hi,
+              hrel p.reg.toNat hrLt hmk0']
+          exact SrcOk.known
+    · rw [getElem_bang_set_bang_ne _ _ _ _ heq, getElem_bang_set_bang_ne _ _ _ _ heq]
+      exact hsrc q hq
+
+theorem foldl_regPatchSym_sound {T0 : Marks} {m0 mTmpl : GuestMem} (hm0 : MemRel T0 m0 mTmpl) :
+    ∀ (ps : List RegBytePatch) (regs : Array UInt64) (sym sym' : ByteArray × Array Srcs × Array UInt64),
+      regs.size = 11 →
+      (∀ r, r < 11 → sym.1.get! r = 0 → regs[r]! = sym.2.2[r]!) →
+      (∀ r, r < 11 → RegOk (srcBytes m0) (sym.2.1[r]!) regs[r]!) →
+      ps.foldlM (stepRegPatchSym mTmpl) sym = some sym' →
+      (ps.foldl (applyRegPatch m0) regs).size = 11 ∧
+      (∀ r, r < 11 → sym'.1.get! r = 0 → (ps.foldl (applyRegPatch m0) regs)[r]! = sym'.2.2[r]!) ∧
+      (∀ r, r < 11 → RegOk (srcBytes m0) (sym'.2.1[r]!) (ps.foldl (applyRegPatch m0) regs)[r]!)
+  | [], regs, sym, sym', hsz, hrel, hsrc, h => by injection h with h; subst h; exact ⟨hsz, hrel, hsrc⟩
+  | p :: ps, regs, sym, sym', hsz, hrel, hsrc, h => by
+    simp only [List.foldlM, bind, Option.bind_eq_some_iff] at h
+    obtain ⟨sym1, hs1, hrest⟩ := h
+    obtain ⟨hsz1, hr1, hc1⟩ := stepRegPatchSym_sound hm0 hsz hrel hsrc hs1
+    exact foldl_regPatchSym_sound hm0 ps (applyRegPatch m0 regs p) sym1 sym' hsz1 hr1 hc1 hrest
+
+def checkSparseFastPlan (env : SlotEnv) (plan : FastPrefixPlan) (sp : SparseFastPlan) : Bool :=
+  let a := plan.trail
+  let t0 := env.template
+  let T0 := env.marks
+  let S0 := Prov.start t0 T0
+  decide (sp.steps = plan.steps) &&
+  decide (sp.resumePc = plan.resumePc) &&
+  decide (sp.cuCost = plan.cuCost) &&
+  decide (a.t.frames.size = 0) &&
+  decide (sp.baseRegs.size = 11) &&
+  decide (t0.mem.extRegions.size = a.t.mem.extRegions.size) &&
+  (match sp.regPatches.toList.foldlM (stepRegPatchSym t0.mem)
+      (⟨Array.replicate 11 0⟩, Array.replicate 11 #[], sp.baseRegs) with
+   | none => false
+   | some (rmk, rsrc, rvals) =>
+     decide (rmk.size = 11) && decide (rsrc.size = 11) && decide (rvals.size = 11) &&
+     allBelow (fun r =>
+       sameWord (a.T.regs.get! r != 0) (a.S.regs.getD r #[]) a.t.regs[r]!
+                (rmk.get! r != 0) (rsrc[r]!) (rvals[r]!)) 11) &&
+  checkRegionPatches t0.mem (T0.stack, S0.stack, t0.mem.stack) a.T.stack a.S.stack a.t.mem.stack sp.stackPatches &&
+  checkRegionPatches t0.mem (T0.heap, S0.heap, t0.mem.heap) a.T.heap a.S.heap a.t.mem.heap sp.heapPatches &&
+  checkRegionPatches t0.mem (T0.input, S0.input, t0.mem.input) a.T.input a.S.input a.t.mem.input sp.inputPatches &&
+  allBelow (fun idx =>
+    checkRegionPatches t0.mem (T0.ext[idx]!, S0.ext.getD idx #[], t0.mem.extRegions[idx]!)
+      (a.T.ext[idx]!) (a.S.ext.getD idx #[]) (a.t.mem.extRegions[idx]!)
+      (sp.extPatches.getD idx #[])) t0.mem.extRegions.size
+
+/-! ### 4.2 Untrusted sparse run extractor -/
+
+/-- Extract coalesced sparse `RegionPatch`es turning `(preMk, d0)` into `(postMk, postSrc, d1)`. -/
+def extractRegionPatches (mTmpl : GuestMem) (selfLoc : Option SrcLoc)
+    (preMk d0 postMk : ByteArray) (postSrc : Array Nat) (d1 : ByteArray) : Array RegionPatch := Id.run do
+  let n := d1.size
+  let mut out : Array RegionPatch := #[]
+  let mut i : Nat := 0
+  while i < n do
+    let mk := postMk.get! i != 0
+    let s  := postSrc.getD i 0
+    let constVal? : Option UInt8 :=
+      if !mk then some (d1.get! i)
+      else if s != 0 && s ≤ 256 then some (s - 1).toUInt8
+      else none
+    match constVal? with
+    | some v =>
+      if preMk.get! i == 0 && i < d0.size && d0.get! i == v then
+        i := i + 1
+      else
+        let start := i
+        let mut bs := ByteArray.empty.push v
+        i := i + 1
+        while i < n do
+          let mk2 := postMk.get! i != 0
+          let s2  := postSrc.getD i 0
+          let cv2 : Option UInt8 :=
+            if !mk2 then some (d1.get! i)
+            else if s2 != 0 && s2 ≤ 256 then some (s2 - 1).toUInt8
+            else none
+          match cv2 with
+          | some v2 =>
+            if preMk.get! i == 0 && i < d0.size && d0.get! i == v2 then break
+            bs := bs.push v2
+            i := i + 1
+          | none => break
+        out := out.push (.constRun start bs)
+    | none =>
+      if s ≥ 257 then
+        match resolveSrc mTmpl (s - 257) with
+        | some (sl, so) =>
+          if selfLoc == some sl && so == i && preMk.get! i != 0 then
+            i := i + 1
+          else
+            let start := i
+            let mut len := 1
+            i := i + 1
+            while i < n do
+              let mk2 := postMk.get! i != 0
+              let s2  := postSrc.getD i 0
+              if mk2 && s2 == s + len && so + len < (sl.data mTmpl).size then
+                if selfLoc == some sl && so + len == i && preMk.get! i != 0 then break
+                len := len + 1
+                i := i + 1
+              else break
+            out := out.push (.copyRun start sl so len)
+        | none => i := i + 1
+      else i := i + 1
+  return out
+
+/-- Extract base registers + sparse `RegBytePatch`es from `(a.t, a.T, a.S)`. -/
+def extractRegPatches (mTmpl : GuestMem) (a : Trail) : Array UInt64 × Array RegBytePatch := Id.run do
+  let mut base := Array.emptyWithCapacity 11
+  let mut ps : Array RegBytePatch := #[]
+  for r in [:11] do
+    let mk := a.T.regs.get! r != 0
+    let tmplW := a.t.regs[r]!
+    if !mk then
+      base := base.push tmplW
+    else
+      let srcs := a.S.regs.getD r #[]
+      let mut w : UInt64 := 0
+      for b in [:8] do
+        let s := srcs.getD b 0
+        if s != 0 && s ≤ 256 then
+          w := w ||| ((s - 1).toUInt64 <<< (8 * b).toUInt64)
+        else if s ≥ 257 then
+          match resolveSrc mTmpl (s - 257) with
+          | some (sl, so) => ps := ps.push ⟨r.toUInt8, b.toUInt8, sl, so⟩
+          | none => pure ()
+      base := base.push w
+  return (base, ps)
+
+/-- Build and certify a `SparseFastPlan` from a `FastPrefixPlan`. -/
+def buildSparseFastPlan (env : SlotEnv) (plan : FastPrefixPlan) : Option SparseFastPlan :=
+  let a := plan.trail
+  let t0 := env.template
+  let T0 := env.marks
+  let (baseRegs, regPatches) := extractRegPatches t0.mem a
+  let sp : SparseFastPlan := {
+    steps := plan.steps
+    resumePc := plan.resumePc
+    cuCost := plan.cuCost
+    baseRegs
+    regPatches
+    stackPatches := extractRegionPatches t0.mem none T0.stack t0.mem.stack.data a.T.stack a.S.stack a.t.mem.stack.data
+    heapPatches  := extractRegionPatches t0.mem none T0.heap t0.mem.heap.data a.T.heap a.S.heap a.t.mem.heap.data
+    inputPatches := extractRegionPatches t0.mem (some .input) T0.input t0.mem.input.data a.T.input a.S.input a.t.mem.input.data
+    extPatches   := (Array.range t0.mem.extRegions.size).map fun idx =>
+      extractRegionPatches t0.mem (some (.ext idx)) (T0.ext[idx]!) (t0.mem.extRegions[idx]!).data
+        (a.T.ext[idx]!) (a.S.ext.getD idx #[]) (a.t.mem.extRegions[idx]!).data
+  }
+  if checkSparseFastPlan env plan sp then some sp else none
+
+/-- Full linear `< 0.4 ms` sparse prefix specializer: plans the prefix and emits verified sparse patches. -/
+def planSparseFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel)
+    (env : SlotEnv) (P : PackedIrProg) : Option (FastPrefixPlan × SparseFastPlan) :=
+  match planFastPrefix c allow M env P true with
+  | none => none
+  | some plan => (buildSparseFastPlan env plan).map fun sp => (plan, sp)
+
+/-! ### 4.3 End-to-end Sparse Patch Soundness -/
+
+theorem checkSparseFastPlan_apply_eq {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel}
+    {env : SlotEnv} {P : PackedIrProg} {plan : FastPrefixPlan} {sp : SparseFastPlan}
+    (hplan : planFastPrefix c allow M env P true = some plan)
+    (hsp : checkSparseFastPlan env plan sp = true)
+    {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys)
+    {st : VmState} (hm : env.Matches st) (hcu : (sp.cuCost : Int) ≤ st.cu.toInt)
+    {cu : Int64} (hd : cu.toInt = st.cu.toInt - sp.cuCost) :
+    sp.apply st cu = plan.apply st cu := by
+  obtain ⟨steps, _, heval⟩ := Option.bind_eq_some_iff.mp hplan
+  have hsp' := hsp
+  unfold checkSparseFastPlan at hsp'
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hsp'
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨eSteps, ePc⟩, eCu⟩, eFr0⟩, eBaseSz⟩, eExtSz⟩, hRegFold⟩, hStack⟩, hHeap⟩, hInput⟩, hExt⟩ := hsp'
+  have hcuPlan : (plan.cuCost : Int) ≤ st.cu.toInt := by rw [← eCu]; exact hcu
+  have hdPlan : cu.toInt = st.cu.toInt - plan.cuCost := by rw [← eCu]; exact hd
+  obtain ⟨_, _, hPostRel, _⟩ := evalFastPrefix_run heval hM hX hm hcuPlan hdPlan
+  -- Also obtain `On` at `plan.trail` for `Copy plan.trail.S`
+  have hm0 : PrefixRel env.marks st env.template := hm
+  unfold evalFastPrefix at heval
+  split at heval; rotate_left; · cases heval
+  rename_i hg0
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hg0
+  split at heval; · cases heval
+  rename_i a hrun
+  split at heval; rotate_left; · cases heval
+  injection heval with heval; subst heval
+  have hon0 : On (srcBytes st.mem) st { vm := st }
+      ⟨env.template, env.marks, .start env.template env.marks, 0⟩ :=
+    ⟨hm0, .startAll hm0.mem (by rw [hm0.frames.size]; exact hg0.1.2),
+     rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  obtain ⟨s', hon', _⟩ := skipRun_run hM hX steps _ a { vm := st } hrun hon0 hcuPlan
+  have hcuEq : s'.vm.cu = cu := Int64.toInt_inj.mp (by rw [hon'.cu, hdPlan]; rfl)
+  have hvmEq : FastPrefixPlan.apply ⟨steps, a⟩ st cu = s'.vm := by
+    unfold FastPrefixPlan.apply; dsimp only
+    rw [← hcuEq]
+    exact (materializeTrail_eq hon' (Bool.and_eq_true_iff.mp (by assumption)).2).symm
+  rw [hvmEq]
+  have hStartCopy := Copy.startAll hm0.mem (s := st) (by rw [hm0.frames.size]; exact hg0.1.2)
+  -- 1. Registers
+  split at hRegFold
+  · cases hRegFold
+  rename_i rmk rsrc rvals hrFold
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hRegFold
+  obtain ⟨⟨⟨hrmkSz, hrsrcSz⟩, hrvalsSz⟩, hrSame⟩ := hRegFold
+  obtain ⟨hOutRegSz, hOutRegRel, hOutRegSrc⟩ := foldl_regPatchSym_sound hm0.mem
+    sp.regPatches.toList sp.baseRegs (⟨Array.replicate 11 0⟩, Array.replicate 11 #[], sp.baseRegs)
+    (rmk, rsrc, rvals) eBaseSz (fun _ _ _ => rfl)
+    (fun r hr => by
+      have : (Array.replicate 11 (#[] : Srcs))[r]! = #[] := by
+        rw [getElem!_pos _ r (by simp [hr])]; simp
+      rw [this]; exact RegOk.none) hrFold
+  have eqRegs : (sp.regPatches.foldl (applyRegPatch st.mem) sp.baseRegs) = s'.vm.regs := by
+    rw [← Array.foldl_toList]
+    have zS := hon'.rel.regs.size
+    have zT : a.t.regs.size = 11 := by
+      have hc := (Bool.and_eq_true_iff.mp (by assumption : (!true || decide (a.t.frames.size = 0)) && covered a = true)).2
+      unfold covered at hc; simp only [agree, Bool.and_eq_true, decide_eq_true_eq] at hc
+      exact hc.1.1.1.1.1.1.1.1.1.2
+    apply Array.ext (by omega)
+    intro r h1 h2
+    have hr : r < 11 := by omega
+    have e : r.toUInt8.toNat = r := by
+      simp [Nat.toUInt8, UInt8.toNat_ofNat', Nat.mod_eq_of_lt (show r < 256 by omega)]
+    have hw := sameWord_sound (allBelow_spec _ _ hrSame r hr)
+      (fun m => by have := hon'.rel.regs.vals r.toUInt8 (by unfold Marks.reg; rw [e]; exact m); rwa [e] at this)
+      (fun m => hOutRegRel r hr (by dsimp only; simpa using m))
+      (hon'.copy.regs r hr) (hOutRegSrc r hr)
+    rw [← getElem!_pos _ r h1, ← getElem!_pos s'.vm.regs r h2]
+    exact hw.symm
+  -- 2. Stack, Heap, Input, ExtRegions
+  have eqStack := checkRegionPatches_sound hm0.mem hm0.mem.stack hStartCopy.stack
+    hon'.rel.mem.stack hon'.copy.stack hStack
+  have eqHeap := checkRegionPatches_sound hm0.mem hm0.mem.heap hStartCopy.heap
+    hon'.rel.mem.heap hon'.copy.heap hHeap
+  have eqInput := checkRegionPatches_sound hm0.mem hm0.mem.input hStartCopy.input
+    hon'.rel.mem.input hon'.copy.input hInput
+  have eqExt : ((Array.range st.mem.extRegions.size).map fun idx =>
+      applyRegionPatches st.mem (st.mem.extRegions[idx]!) (sp.extPatches.getD idx #[])) =
+      s'.vm.mem.extRegions := by
+    have z0 := hm0.mem.extSize
+    have z1 := hon'.rel.mem.extSize
+    dsimp only at eExtSz
+    apply Array.ext (by rw [Array.size_map, Array.size_range]; omega)
+    intro idx h1 h2
+    rw [Array.size_map, Array.size_range] at h1
+    have hidxT0 : idx < env.template.mem.extRegions.size := by omega
+    have hidxT1 : idx < a.t.mem.extRegions.size := by omega
+    rw [Array.getElem_map, Array.getElem_range, ← getElem!_pos s'.vm.mem.extRegions idx h2]
+    exact checkRegionPatches_sound hm0.mem (hm0.mem.ext idx hidxT0) (hStartCopy.ext idx h1)
+      (hon'.rel.mem.ext idx hidxT1) (hon'.copy.ext idx h2)
+      (allBelow_spec _ _ hExt idx hidxT0)
+  have eqFr : s'.vm.frames = #[] :=
+    Array.eq_empty_of_size_eq_zero (by rw [hon'.rel.frames.size]; exact eFr0)
+  have eqPc : sp.resumePc = s'.vm.pc := by rw [ePc, hon'.rel.pc]; rfl
+  have eqRo := hon'.ro.symm
+  have eqFv := hon'.fv.symm; have eqFl := hon'.fl.symm; have eqFk := hon'.fk.symm
+  have eqRd := hon'.rd.symm; have eqRp := hon'.rp.symm
+  cases s' with
+  | mk vm w0 w1 wm =>
+    cases vm with
+    | mk r1 pc1 cu1 fr1 m1 fv1 fl1 fk1 rd1 rp1 =>
+      cases m1 with
+      | mk ro1 st1 hp1 in1 ex1 =>
+        dsimp only [SparseFastPlan.apply] at eqRegs eqStack eqHeap eqInput eqExt eqFr eqPc hcuEq eqRo eqFv eqFl eqFk eqRd eqRp ⊢
+        subst eqRegs eqStack eqHeap eqInput eqExt eqFr eqPc hcuEq eqRo eqFv eqFl eqFk eqRd eqRp
+        rfl
+
+/-- **Sparse delta fast-prefix soundness (`sparseFastPrefix_sound`).**
+    Applying ONLY the sparse register and memory patches `sp.apply st cu` (`< 15 ns` in C, zero
+    256 KiB stack snapshot copy) and entering `resumeBase P sp.resumePc` produces the exact
+    `OutcomeObsEq` outcome of `P` at fuel `sp.steps + f`, with **no `CallsLand` premise** and full
+    direct-mapped `extRegions` + `--any-user` + mutating pool-reserve generality. -/
+theorem sparseFastPrefix_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel}
+    {env : SlotEnv} {P : PackedIrProg} {plan : FastPrefixPlan} {sp : SparseFastPlan}
+    (h : planSparseFastPrefix c allow M env P = some (plan, sp))
+    {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys)
+    {st : VmState} (hm : env.Matches st) (hcu : (sp.cuCost : Int) ≤ st.cu.toInt)
+    {cu : Int64} (hd : cu.toInt = st.cu.toInt - sp.cuCost) (f : Nat) :
+    OutcomeObsEq
+      (packedSemantics.runFuel (resumeBase P sp.resumePc) sys f (sp.apply st cu))
+      (packedSemantics.runFuel P sys (sp.steps + f) st) := by
+  unfold planSparseFastPrefix at h
+  cases hp : planFastPrefix c allow M env P true with
+  | none => simp [hp] at h
+  | some p =>
+    rw [hp] at h
+    simp only [Option.map_eq_some_iff] at h
+    obtain ⟨sp', hbuild, heq⟩ := h
+    injection heq with e1 e2
+    subst e1; subst e2
+    unfold buildSparseFastPlan at hbuild
+    dsimp only at hbuild
+    split at hbuild
+    rotate_left
+    · cases hbuild
+    rename_i hchk
+    injection hbuild with hbuild
+    subst hbuild
+    have happly := checkSparseFastPlan_apply_eq hp hchk hM hX hm hcu hd
+    rw [happly]
+    exact fastPrefix_sound hp hM hX hm hcu hd f
+
+#trjitt_verify_axioms materializeTrail_eq
+#trjitt_verify_axioms fastPrefix_sound
+#trjitt_verify_axioms fastPrefixDeep_sound
+#trjitt_verify_axioms sparseFastPrefix_sound
+
+end Trjitt.Ir.SlotSpecFast

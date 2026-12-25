@@ -1,0 +1,2004 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+/*
+ * tests/diff_fuzz_gate.c
+ *
+ * Canonical hardened differential fuzzer gate across Quick, Full, Lazy (on x86-64),
+ * formal Lean semantics (TRJITT_HOST_FLAG_EXEC_SEMANTICS), and a bit-exact C reference
+ * interpreter over sBPF v0..v3:
+ *
+ *   - Exercises sBPF v0, v1, v2, and v3 encodings:
+ *       * v3 dst-encoded `callx` (`0x8d`, reg in `dst`), v2 src-encoded `callx`,
+ *         and v0/v1 imm-encoded `callx`;
+ *       * internal `.callImm` (`0x85`, `src = 1`) DAGs and recursion up to depth 64
+ *         (plus depth-overflow `TRJITT_HOST_EXIT_CALL_DEPTH`);
+ *       * caller/callee stack-argument `[r10 + 0..+120]` and frame `[r10 - 256..-8]`
+ *         loads/stores across fixed (`v0`/`v3`) and dynamic (`v1`/`v2`) frames;
+ *       * `.rodata` constant and affine-offset loads (`0x0` on v3, `0x100000000` on v0..v2);
+ *       * v2 moved memory classes, PQR (`uhmul`, `shmul`, `sdiv`, `smod`, `hor64`),
+ *         `swapSubImm`, `explicitSignExt`, and v3 `JMP32`.
+ *   - Exercises real host syscalls (`sol_memcpy_`, `sol_memmove_`, `sol_memset_`,
+ *     `sol_memcmp_`, plus general C syscalls with deterministic argument and
+ *     remaining-CU transcript hashing) and Copy-on-Write store retry (`wr_len = 0` /
+ *     `TRJITT_EXT_REGION_COW` -> host stages private copy & opens writable view).
+ *   - Sweeps CU budgets `0..max` verifying exact `OutOfCompute` (at instruction boundary)
+ *     vs `SyscallAbort` (inside syscall) distinction, `halt_pc`, `fault_kind`, `r0`,
+ *     remaining CUs, syscall transcript hash, and full writable guest memory.
+ *   - `--self-test-mutations`: plants 4 synthetic faults (bad indirect-entry meter refund,
+ *     callee-saved register clobber -> wrong `r0`, wrong syscall `OOC` vs `SyscallAbort`,
+ *     and stale CoW store view) and asserts 100% are killed within < 1 s.
+ */
+
+#include "trjitt_host.h"
+
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MM_RODATA_LEGACY UINT64_C(0x100000000)
+#define MM_STACK_START   UINT64_C(0x200000000)
+#define MM_HEAP_START    UINT64_C(0x300000000)
+#define MM_INPUT_START   UINT64_C(0x400000000)
+
+#define SYS_SOL_MEMCPY      0x717cc4a3U
+#define SYS_SOL_MEMMOVE     0x434371f8U
+#define SYS_SOL_MEMSET      0x3770fb22U
+#define SYS_SOL_MEMCMP      0x5fdcde31U
+#define SYS_TRANSCRIPT_MIX  0x11223344U
+#define SYS_CALLEE_MUT      0x55667788U
+#define SYS_COND_ABORT      0x99aabbccU
+
+enum {
+    MAX_SLOTS       = 512,
+    MAX_FUNCS       = 8,
+    FRAME_SIZE      = 4096,
+    MAX_DEPTH       = 64,
+    MAX_STACK_BYTES = (MAX_DEPTH + 1) * FRAME_SIZE,
+    RO_BYTES        = 256,
+    HEAP_BYTES      = 512,
+    ACCT_BYTES      = 256,
+    NUM_ACCTS       = 3,
+    INPUT_TOTAL     = NUM_ACCTS * ACCT_BYTES,
+    MAX_EXT_REGIONS = 4
+};
+
+enum {
+    MUT_NONE             = 0,
+    MUT_BAD_CALLX_REFUND = 1,
+    MUT_CLOBBER_CALLEE   = 2,
+    MUT_WRONG_SYS_OOC    = 3,
+    MUT_STALE_COW        = 4
+};
+
+static uint64_t mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= UINT64_C(0xBF58476D1CE4E5B9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94D049BB133111EB);
+    return x ^ (x >> 31);
+}
+
+static uint64_t prng_next(uint64_t *state) {
+    *state += UINT64_C(0x9E3779B97F4A7C15);
+    return mix64(*state);
+}
+
+static uint32_t prng_u32(uint64_t *state, uint32_t bound) {
+    return bound ? (uint32_t)(prng_next(state) % (uint64_t)bound) : 0U;
+}
+
+static double monotonic_sec(void) {
+    struct timespec ts = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+typedef struct {
+    uint8_t  code[MAX_SLOTS * 8];
+    uint8_t  is_lddw_hi[MAX_SLOTS];
+    uint32_t n_slots;
+    uint32_t sbpf_ver;
+    uint32_t max_depth;
+    uint64_t text_vaddr;
+    uint64_t rodata_vaddr;
+    uint32_t stack_len;
+    int      flat_input_cow;
+    int      heap_cow;
+    int      use_answer_mem;
+    int      has_callx;
+    uint8_t  ro_init[RO_BYTES];
+    uint8_t  heap_init[HEAP_BYTES];
+    uint8_t  in_init[INPUT_TOTAL];
+    uint64_t reg_init[11];
+} FuzzProg;
+
+typedef struct {
+    TrjittHostCtx   hctx;
+    TrjittExtRegion ext[MAX_EXT_REGIONS];
+    uint32_t        ext_count;
+    _Alignas(16) uint8_t ro[RO_BYTES];
+    _Alignas(16) uint8_t stack[MAX_STACK_BYTES];
+    _Alignas(16) uint8_t heap_shared[HEAP_BYTES];
+    _Alignas(16) uint8_t heap_priv[HEAP_BYTES];
+    _Alignas(16) uint8_t in_shared[INPUT_TOTAL];
+    _Alignas(16) uint8_t in_priv[INPUT_TOTAL];
+    _Alignas(16) uint8_t blackhole[INPUT_TOTAL];
+    uint32_t        stack_len;
+    int             heap_upgraded;
+    int             flat_in_upgraded;
+    int             acct0_upgraded;
+    uint64_t        transcript;
+    uint32_t        cow_faults;
+    uint32_t        sys_calls;
+    int             mutation;
+    int             saw_callx_target;
+} ExecWorld;
+
+typedef struct {
+    uint32_t exit_code;
+    int64_t  cu;
+    uint64_t halt_pc;
+    uint32_t fault_kind;
+    uint64_t fault_vaddr;
+    uint32_t fault_len;
+    uint64_t r0;
+    uint64_t transcript;
+} ExecSummary;
+
+static void emit_raw(FuzzProg *p, uint8_t opc, uint8_t dst, uint8_t src, int16_t off, int32_t imm) {
+    if (p->n_slots >= MAX_SLOTS) return;
+    uint8_t *w = p->code + (size_t)p->n_slots * 8U;
+    uint8_t regs = (uint8_t)(((src & 0x0FU) << 4) | (dst & 0x0FU));
+    uint32_t uimm = (uint32_t)imm;
+    w[0] = opc;
+    w[1] = regs;
+    memcpy(w + 2, &off, 2);
+    memcpy(w + 4, &uimm, 4);
+    p->is_lddw_hi[p->n_slots] = 0U;
+    p->n_slots++;
+}
+
+static void emit_lddw(FuzzProg *p, uint8_t dst, uint64_t val) {
+    if (p->sbpf_ver == 2U) {
+        emit_raw(p, 0xb4U, dst, 0U, 0, (int32_t)(uint32_t)(val & UINT64_C(0xFFFFFFFF)));
+        emit_raw(p, 0xf7U, dst, 0U, 0, (int32_t)(uint32_t)(val >> 32));
+        return;
+    }
+    if (p->n_slots + 2U > MAX_SLOTS) return;
+    emit_raw(p, 0x18U, dst, 0U, 0, (int32_t)(uint32_t)(val & UINT64_C(0xFFFFFFFF)));
+    emit_raw(p, 0x00U, 0U, 0U, 0, (int32_t)(uint32_t)(val >> 32));
+    p->is_lddw_hi[p->n_slots - 1U] = 1U;
+}
+
+static uint8_t opc_ldx(uint32_t ver, unsigned w_idx) {
+    static const uint8_t classic[4] = {0x71U, 0x69U, 0x61U, 0x79U};
+    static const uint8_t moved[4]   = {0x2cU, 0x3cU, 0x8cU, 0x9cU};
+    return (ver == 2U) ? moved[w_idx & 3U] : classic[w_idx & 3U];
+}
+
+static uint8_t opc_stx(uint32_t ver, unsigned w_idx) {
+    static const uint8_t classic[4] = {0x73U, 0x6bU, 0x63U, 0x7bU};
+    static const uint8_t moved[4]   = {0x2fU, 0x3fU, 0x8fU, 0x9fU};
+    return (ver == 2U) ? moved[w_idx & 3U] : classic[w_idx & 3U];
+}
+
+static uint8_t opc_stimm(uint32_t ver, unsigned w_idx) {
+    static const uint8_t classic[4] = {0x72U, 0x6aU, 0x62U, 0x7aU};
+    static const uint8_t moved[4]   = {0x27U, 0x37U, 0x87U, 0x97U};
+    return (ver == 2U) ? moved[w_idx & 3U] : classic[w_idx & 3U];
+}
+
+static void emit_callx(FuzzProg *p, uint8_t reg) {
+    p->has_callx = 1;
+    if (p->sbpf_ver == 3U) {
+        emit_raw(p, 0x8dU, reg, 0U, 0, 0);
+    } else if (p->sbpf_ver == 2U) {
+        emit_raw(p, 0x8dU, 0U, reg, 0, 0);
+    } else {
+        emit_raw(p, 0x8dU, 0U, 0U, 0, (int32_t)reg);
+    }
+}
+
+/* Prepare `ExecWorld` identically before running either the C reference interpreter or `trjitt_host_exec`. */
+static void init_world(ExecWorld *w, const FuzzProg *p, int64_t cu, int mutation) {
+    memset(w, 0, sizeof(*w));
+    w->stack_len = p->stack_len;
+    w->mutation  = mutation;
+    w->transcript = UINT64_C(0xCBF29CE484222325);
+
+    memcpy(w->ro, p->ro_init, RO_BYTES);
+    memcpy(w->heap_shared, p->heap_init, HEAP_BYTES);
+    memcpy(w->in_shared, p->in_init, INPUT_TOTAL);
+    memset(w->stack, 0, w->stack_len);
+    /* Seed caller stack-argument slots at entry frame so `[r10 + 0..+120]` loads see deterministic data. */
+    uint64_t entry_r10 = p->reg_init[10];
+    if (entry_r10 >= MM_STACK_START && (entry_r10 - MM_STACK_START) + 128ULL <= (uint64_t)w->stack_len) {
+        size_t off = (size_t)(entry_r10 - MM_STACK_START);
+        for (size_t i = 0; i < 128U; i++) {
+            w->stack[off + i] = (uint8_t)(0xA5U ^ (uint8_t)(i * 13U));
+        }
+    }
+
+    TrjittNativeCtx *c = &w->hctx.native;
+    for (int i = 0; i < 11; i++) c->regs[i] = p->reg_init[i];
+    c->cu           = cu;
+    c->rodata_ptr   = w->ro;
+    c->rodata_len   = RO_BYTES;
+    c->rodata_vaddr = p->rodata_vaddr;
+    c->stack_ptr    = w->stack;
+    c->stack_len    = w->stack_len;
+    c->stack_wptr   = w->stack;
+    c->stack_wlen   = w->stack_len;
+
+    uint32_t n_ext = 0U;
+    if (p->heap_cow) {
+        c->heap_ptr  = NULL;
+        c->heap_len  = 0ULL;
+        c->heap_wptr = NULL;
+        c->heap_wlen = 0ULL;
+        w->ext[n_ext] = (TrjittExtRegion){
+            .vm_addr      = MM_HEAP_START,
+            .len          = HEAP_BYTES,
+            .host_ptr     = w->heap_shared,
+            .flags        = TRJITT_EXT_REGION_COW,
+            .region_index = n_ext
+        };
+        n_ext++;
+    } else {
+        memcpy(w->heap_priv, p->heap_init, HEAP_BYTES);
+        w->heap_upgraded = 1;
+        c->heap_ptr  = w->heap_priv;
+        c->heap_len  = HEAP_BYTES;
+        c->heap_wptr = w->heap_priv;
+        c->heap_wlen = HEAP_BYTES;
+    }
+
+    if (p->flat_input_cow) {
+        c->input_ptr  = NULL;
+        c->input_len  = 0ULL;
+        c->input_wptr = NULL;
+        c->input_wlen = 0ULL;
+        w->ext[n_ext] = (TrjittExtRegion){
+            .vm_addr      = MM_INPUT_START,
+            .len          = INPUT_TOTAL,
+            .host_ptr     = w->in_shared,
+            .flags        = TRJITT_EXT_REGION_COW,
+            .region_index = n_ext
+        };
+        n_ext++;
+    } else {
+        c->input_ptr  = NULL;
+        c->input_len  = 0ULL;
+        c->input_wptr = NULL;
+        c->input_wlen = 0ULL;
+        /* Acct 0: pending COW at `0x400000000` (`256 B`) */
+        w->ext[n_ext] = (TrjittExtRegion){
+            .vm_addr      = MM_INPUT_START,
+            .len          = ACCT_BYTES,
+            .host_ptr     = w->in_shared,
+            .flags        = TRJITT_EXT_REGION_COW,
+            .region_index = n_ext
+        };
+        n_ext++;
+        /* Acct 1: directly writable at `0x400001000` (`256 B`) */
+        memcpy(w->in_priv + ACCT_BYTES, w->in_shared + ACCT_BYTES, ACCT_BYTES);
+        w->ext[n_ext] = (TrjittExtRegion){
+            .vm_addr      = MM_INPUT_START + UINT64_C(0x1000),
+            .len          = ACCT_BYTES,
+            .host_ptr     = w->in_priv + ACCT_BYTES,
+            .flags        = TRJITT_EXT_REGION_WRITABLE,
+            .region_index = n_ext
+        };
+        n_ext++;
+        /* Acct 2: read-only at `0x400002000` (`256 B`) */
+        w->ext[n_ext] = (TrjittExtRegion){
+            .vm_addr      = MM_INPUT_START + UINT64_C(0x2000),
+            .len          = ACCT_BYTES,
+            .host_ptr     = w->in_shared + 2U * ACCT_BYTES,
+            .flags        = 0U,
+            .region_index = n_ext
+        };
+        n_ext++;
+    }
+
+    w->ext_count         = n_ext;
+    c->ext_regions_ptr   = (n_ext > 0U) ? w->ext : NULL;
+    c->ext_regions_count = n_ext;
+    w->hctx.host_data    = w;
+    c->user_data         = w;
+    if (n_ext > 0U) trjitt_host_guess_regions(c);
+}
+
+static const uint8_t *active_heap_bytes(const ExecWorld *w) {
+    return w->heap_upgraded ? w->heap_priv : w->heap_shared;
+}
+
+static const uint8_t *active_acct_bytes(const ExecWorld *w, int flat_input_cow, unsigned idx) {
+    if (flat_input_cow) {
+        const uint8_t *base = w->flat_in_upgraded ? w->in_priv : w->in_shared;
+        return base + (size_t)idx * ACCT_BYTES;
+    }
+    if (idx == 0U) return w->acct0_upgraded ? w->in_priv : w->in_shared;
+    if (idx == 1U) return w->in_priv + ACCT_BYTES;
+    return w->in_shared + 2U * ACCT_BYTES;
+}
+
+static int upgrade_cow_entry(ExecWorld *w, TrjittNativeCtx *c, uint32_t idx) {
+    TrjittExtRegion *r = &w->ext[idx];
+    if ((r->flags & TRJITT_EXT_REGION_COW) == 0U) return 0;
+    w->cow_faults++;
+
+    if (w->mutation == MUT_STALE_COW) {
+        /* Synthetic fault 4: flip flag to WRITABLE on a throwaway scratch buffer without
+         * refreshing the committed private backing buffer, losing the CoW store! */
+        memcpy(w->blackhole, r->host_ptr, (size_t)r->len);
+        r->host_ptr = w->blackhole;
+        r->flags    = TRJITT_EXT_REGION_WRITABLE;
+        trjitt_host_guess_regions(c);
+        return 1;
+    }
+
+    if (r->vm_addr == MM_HEAP_START && r->len == HEAP_BYTES) {
+        memcpy(w->heap_priv, w->heap_shared, HEAP_BYTES);
+        w->heap_upgraded = 1;
+        r->host_ptr      = w->heap_priv;
+        r->flags         = TRJITT_EXT_REGION_WRITABLE;
+        trjitt_host_guess_regions(c);
+        return 1;
+    }
+    if (r->vm_addr == MM_INPUT_START && r->len == INPUT_TOTAL) {
+        memcpy(w->in_priv, w->in_shared, INPUT_TOTAL);
+        w->flat_in_upgraded = 1;
+        r->host_ptr         = w->in_priv;
+        r->flags            = TRJITT_EXT_REGION_WRITABLE;
+        trjitt_host_guess_regions(c);
+        return 1;
+    }
+    if (r->vm_addr == MM_INPUT_START && r->len == ACCT_BYTES) {
+        memcpy(w->in_priv, w->in_shared, ACCT_BYTES);
+        w->acct0_upgraded = 1;
+        r->host_ptr       = w->in_priv;
+        r->flags          = TRJITT_EXT_REGION_WRITABLE;
+        return 1;
+    }
+    return 0;
+}
+
+static uint8_t *translate_slice(ExecWorld *w, TrjittNativeCtx *c, uint64_t vaddr, uint64_t len,
+                                int is_store, int allow_cow_upgrade) {
+    if (len == 0ULL) return NULL;
+    if (vaddr >= MM_STACK_START && vaddr - MM_STACK_START <= c->stack_len &&
+        len <= c->stack_len - (vaddr - MM_STACK_START)) {
+        if (is_store && (c->stack_wptr == NULL || vaddr - MM_STACK_START > c->stack_wlen ||
+                         len > c->stack_wlen - (vaddr - MM_STACK_START))) {
+            return NULL;
+        }
+        return (is_store ? c->stack_wptr : c->stack_ptr) + (vaddr - MM_STACK_START);
+    }
+    if (c->input_len > 0ULL && vaddr >= MM_INPUT_START && vaddr - MM_INPUT_START <= c->input_len &&
+        len <= c->input_len - (vaddr - MM_INPUT_START)) {
+        if (!is_store) return c->input_ptr + (vaddr - MM_INPUT_START);
+        if (c->input_wptr != NULL && vaddr - MM_INPUT_START <= c->input_wlen &&
+            len <= c->input_wlen - (vaddr - MM_INPUT_START)) {
+            return c->input_wptr + (vaddr - MM_INPUT_START);
+        }
+    }
+    if (c->heap_len > 0ULL && vaddr >= MM_HEAP_START && vaddr - MM_HEAP_START <= c->heap_len &&
+        len <= c->heap_len - (vaddr - MM_HEAP_START)) {
+        if (!is_store) return c->heap_ptr + (vaddr - MM_HEAP_START);
+        if (c->heap_wptr != NULL && vaddr - MM_HEAP_START <= c->heap_wlen &&
+            len <= c->heap_wlen - (vaddr - MM_HEAP_START)) {
+            return c->heap_wptr + (vaddr - MM_HEAP_START);
+        }
+    }
+    if (!is_store && c->rodata_len > 0ULL && vaddr >= c->rodata_vaddr &&
+        vaddr - c->rodata_vaddr <= c->rodata_len &&
+        len <= c->rodata_len - (vaddr - c->rodata_vaddr)) {
+        return c->rodata_ptr + (vaddr - c->rodata_vaddr);
+    }
+    for (uint32_t i = 0U; i < w->ext_count; i++) {
+        TrjittExtRegion *r = &w->ext[i];
+        if (vaddr >= r->vm_addr && vaddr - r->vm_addr <= r->len &&
+            len <= r->len - (vaddr - r->vm_addr)) {
+            if (!is_store) return r->host_ptr + (vaddr - r->vm_addr);
+            if ((r->flags & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) ==
+                TRJITT_EXT_REGION_WRITABLE) {
+                return r->host_ptr + (vaddr - r->vm_addr);
+            }
+            if (allow_cow_upgrade && (r->flags & TRJITT_EXT_REGION_COW) != 0U) {
+                if (upgrade_cow_entry(w, c, i)) return r->host_ptr + (vaddr - r->vm_addr);
+            }
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static void record_transcript(ExecWorld *w, uint32_t sys_id, const uint64_t regs[11], int64_t cu) {
+    uint64_t h = w->transcript;
+    h = mix64(h ^ (uint64_t)sys_id);
+    h = mix64(h ^ regs[1]);
+    h = mix64(h ^ regs[2]);
+    h = mix64(h ^ regs[3]);
+    h = mix64(h ^ regs[4]);
+    h = mix64(h ^ regs[5]);
+    h = mix64(h ^ (uint64_t)cu);
+    w->transcript = h;
+}
+
+static int64_t stop_with(TrjittNativeCtx *c, uint32_t code) {
+    c->exit_code = code;
+    return (int64_t)code;
+}
+
+static int64_t host_syscall_cb(TrjittNativeCtx *c) {
+    ExecWorld *w = (ExecWorld *)c->user_data;
+    if (w == NULL || (uintptr_t)w > UINT64_C(0x00007FFFFFFFFFFF)) {
+        w = (ExecWorld *)trjitt_host_ctx_data(c);
+    }
+
+    if (c->fault_kind == TRJITT_FAULT_LOAD_AV) {
+        return stop_with(c, TRJITT_HOST_EXIT_ACCESS_VIOL);
+    }
+    if (c->fault_kind == TRJITT_FAULT_STORE_AV) {
+        uint8_t *p = translate_slice(w, c, c->fault_vaddr, c->fault_len, 1, 1);
+        if (p == NULL) return stop_with(c, TRJITT_HOST_EXIT_ACCESS_VIOL);
+        c->fault_kind  = 0U;
+        c->fault_vaddr = 0ULL;
+        c->fault_len   = 0U;
+        c->exit_code   = 0U;
+        return 0;
+    }
+
+    w->sys_calls++;
+    uint32_t id = c->syscall_id;
+    uint64_t a = c->regs[1], b = c->regs[2], n = c->regs[3], o = c->regs[4];
+
+    if (id == SYS_SOL_MEMCPY || id == SYS_SOL_MEMMOVE ||
+        id == SYS_SOL_MEMSET || id == SYS_SOL_MEMCMP) {
+        uint64_t cost = (n / 250ULL > 10ULL) ? (n / 250ULL) : 10ULL;
+        if (c->cu < 0 || (uint64_t)c->cu < cost) {
+            if (w->mutation == MUT_WRONG_SYS_OOC) {
+                /* Synthetic fault 3: report OOC instead of SYSCALL_ABORT on insufficient inside-syscall CU. */
+                c->cu = 0;
+                return stop_with(c, TRJITT_HOST_EXIT_OOC);
+            }
+            return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        }
+        c->cu -= (int64_t)cost;
+        if (id == SYS_SOL_MEMCMP) {
+            const uint8_t *px = NULL, *py = NULL;
+            if (n > 0ULL) {
+                px = translate_slice(w, c, a, n, 0, 0);
+                py = translate_slice(w, c, b, n, 0, 0);
+                if (px == NULL || py == NULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            }
+            if ((o & 3ULL) != 0ULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            uint8_t *out = translate_slice(w, c, o, 4ULL, 1, 1);
+            if (out == NULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            int32_t diff = 0;
+            for (uint64_t i = 0ULL; i < n; i++) {
+                if (px[i] != py[i]) {
+                    diff = (int32_t)px[i] - (int32_t)py[i];
+                    break;
+                }
+            }
+            memcpy(out, &diff, 4);
+            c->regs[0] = 0ULL;
+            return 0;
+        }
+        if (n > 0ULL) {
+            if (id == SYS_SOL_MEMCPY && ((a >= b ? a - b : b - a) < n)) {
+                return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            }
+            const uint8_t *src = NULL;
+            if (id != SYS_SOL_MEMSET) {
+                src = translate_slice(w, c, b, n, 0, 0);
+                if (src == NULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            }
+            uint8_t *dst = translate_slice(w, c, a, n, 1, 1);
+            if (dst == NULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            if (id == SYS_SOL_MEMSET) {
+                memset(dst, (int)(b & 0xFFULL), (size_t)n);
+            } else {
+                /* Re-translate `src` after potential CoW upgrade of `dst` on shared backing memory. */
+                src = translate_slice(w, c, b, n, 0, 0);
+                memmove(dst, src, (size_t)n);
+            }
+        }
+        c->regs[0] = 0ULL;
+        return 0;
+    }
+
+    if (id == SYS_TRANSCRIPT_MIX) {
+        if (w->mutation == MUT_BAD_CALLX_REFUND && w->saw_callx_target) {
+            /* Synthetic fault 1: mis-account indirect-entry meter refund by +1 CU. */
+            c->cu += 1;
+        }
+        record_transcript(w, id, c->regs, c->cu);
+        uint64_t cost = 5ULL + (a & 7ULL);
+        if (c->cu < 0 || (uint64_t)c->cu < cost) {
+            return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        }
+        c->cu -= (int64_t)cost;
+        c->regs[0] = mix64(w->transcript ^ a ^ b ^ (uint64_t)c->cu);
+        c->regs[1] = mix64(a + 1ULL);
+        c->regs[2] = mix64(b + 2ULL);
+        c->regs[3] = 0ULL;
+        if (w->mutation == MUT_CLOBBER_CALLEE) {
+            /* Synthetic fault 2: unexpected callee-saved register clobber across call/syscall. */
+            c->regs[7] ^= UINT64_C(0xDEAD0000BEEF0001);
+        }
+        return 0;
+    }
+
+    if (id == SYS_CALLEE_MUT) {
+        record_transcript(w, id, c->regs, c->cu);
+        if (c->cu < 4) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        c->cu -= 4;
+        uint64_t k = mix64(c->regs[1] ^ c->regs[6] ^ c->regs[8] ^ (uint64_t)c->cu);
+        c->regs[0] = k;
+        c->regs[6] = mix64(k + 6ULL);
+        c->regs[9] = mix64(k + 9ULL);
+        return 0;
+    }
+
+    if (id == SYS_COND_ABORT) {
+        record_transcript(w, id, c->regs, c->cu);
+        if (c->cu < 3) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        c->cu -= 3;
+        if ((a & 3ULL) == 0ULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        c->regs[0] = a + 1ULL;
+        return 0;
+    }
+
+    return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+}
+
+/* ============================================================================
+ * Bit-Exact C Reference Interpreter for sBPF v0..v3 (matching Trjitt.Sbpf.runFuel)
+ * ============================================================================ */
+
+static uint64_t bswap16_u64(uint64_t x) {
+    return ((x & 0x00FFULL) << 8) | ((x & 0xFF00ULL) >> 8);
+}
+
+static uint64_t bswap32_u64(uint64_t x) {
+    return ((x & UINT64_C(0x000000FF)) << 24) |
+           ((x & UINT64_C(0x0000FF00)) << 8)  |
+           ((x & UINT64_C(0x00FF0000)) >> 8)  |
+           ((x & UINT64_C(0xFF000000)) >> 24);
+}
+
+static uint64_t bswap64_u64(uint64_t x) {
+    return (bswap32_u64(x & UINT64_C(0xFFFFFFFF)) << 32) | bswap32_u64(x >> 32);
+}
+
+static uint64_t arsh64_u64(uint64_t x, uint64_t sh) {
+    uint64_t s = sh & 63ULL;
+    uint64_t hi = x >> s;
+    if ((x & UINT64_C(0x8000000000000000)) != 0ULL && s > 0ULL) {
+        hi |= (~UINT64_C(0) << (64ULL - s));
+    }
+    return hi;
+}
+
+static uint64_t arsh32_u64(uint64_t x, uint64_t sh) {
+    uint32_t x32 = (uint32_t)x;
+    uint32_t s = (uint32_t)(sh & 31ULL);
+    uint32_t hi = x32 >> s;
+    if ((x32 & 0x80000000U) != 0U && s > 0U) {
+        hi |= (~0U << (32U - s));
+    }
+    return (uint64_t)hi;
+}
+
+static int eval_jcc64(uint8_t hi_nib, uint64_t a, uint64_t b) {
+    switch (hi_nib) {
+    case 0x10U: return a == b;
+    case 0x20U: return a > b;
+    case 0x30U: return a >= b;
+    case 0x40U: return (a & b) != 0ULL;
+    case 0x50U: return a != b;
+    case 0x60U: return (int64_t)a > (int64_t)b;
+    case 0x70U: return (int64_t)a >= (int64_t)b;
+    case 0xa0U: return a < b;
+    case 0xb0U: return a <= b;
+    case 0xc0U: return (int64_t)a < (int64_t)b;
+    case 0xd0U: return (int64_t)a <= (int64_t)b;
+    default:    return 0;
+    }
+}
+
+static int eval_jcc32(uint8_t hi_nib, uint64_t a, uint64_t b) {
+    uint32_t a32 = (uint32_t)a, b32 = (uint32_t)b;
+    switch (hi_nib) {
+    case 0x10U: return a32 == b32;
+    case 0x20U: return a32 > b32;
+    case 0x30U: return a32 >= b32;
+    case 0x40U: return (a32 & b32) != 0U;
+    case 0x50U: return a32 != b32;
+    case 0x60U: return (int32_t)a32 > (int32_t)b32;
+    case 0x70U: return (int32_t)a32 >= (int32_t)b32;
+    case 0xa0U: return a32 < b32;
+    case 0xb0U: return a32 <= b32;
+    case 0xc0U: return (int32_t)a32 < (int32_t)b32;
+    case 0xd0U: return (int32_t)a32 <= (int32_t)b32;
+    default:    return 0;
+    }
+}
+
+static ExecSummary run_ref_interp(const FuzzProg *p, ExecWorld *w) {
+    typedef struct {
+        uint64_t r6, r7, r8, r9, r10;
+        uint32_t ret_pc;
+    } RefFrame;
+
+    RefFrame frames[MAX_DEPTH];
+    memset(frames, 0, sizeof(frames));
+    uint32_t depth = 0U;
+    uint32_t pc = 0U;
+    TrjittNativeCtx *c = &w->hctx.native;
+    uint32_t ver = p->sbpf_ver;
+    uint64_t frame_bump = (ver == 1U || ver == 2U) ? 0ULL : (uint64_t)FRAME_SIZE;
+
+    for (;;) {
+        if (c->cu <= 0) {
+            c->exit_code = TRJITT_HOST_EXIT_OOC;
+            c->halt_pc   = pc;
+            break;
+        }
+        if (pc >= p->n_slots) {
+            c->cu -= 1;
+            c->exit_code = TRJITT_HOST_EXIT_OVERRUN;
+            c->halt_pc   = pc;
+            break;
+        }
+        if (p->is_lddw_hi[pc]) {
+            c->cu -= 1;
+            c->exit_code  = TRJITT_HOST_EXIT_INVALID_CALL;
+            c->fault_kind = TRJITT_FAULT_UNSUPPORTED_INSN;
+            c->halt_pc    = pc;
+            break;
+        }
+
+        const uint8_t * raw = p->code + (size_t)pc * 8U;
+        uint8_t opc = raw[0];
+        uint8_t dst = raw[1] & 0x0FU;
+        uint8_t src = (raw[1] >> 4) & 0x0FU;
+        int16_t off = 0;
+        int32_t simm = 0;
+        memcpy(&off, raw + 2, 2);
+        memcpy(&simm, raw + 4, 4);
+        uint32_t uimm = (uint32_t)simm;
+        uint64_t sext_imm = (uint64_t)(int64_t)simm;
+
+        c->cu -= 1;
+
+        if (opc == 0x18U) {
+            uint32_t hi = 0U;
+            memcpy(&hi, raw + 12, 4);
+            c->regs[dst] = (uint64_t)uimm | ((uint64_t)hi << 32);
+            pc += 2U;
+            continue;
+        }
+
+        uint32_t next_pc = pc + 1U;
+
+        /* Memory loads & stores (classic v0/v1/v3 and moved v2). */
+        int mem_kind = 0; /* 1=ldx, 2=stx, 3=stimm */
+        uint32_t width = 0U;
+        if (ver != 2U) {
+            if (opc == 0x71U || opc == 0x69U || opc == 0x61U || opc == 0x79U) {
+                mem_kind = 1;
+                width = (opc == 0x71U) ? 1U : (opc == 0x69U) ? 2U : (opc == 0x61U) ? 4U : 8U;
+            } else if (opc == 0x73U || opc == 0x6bU || opc == 0x63U || opc == 0x7bU) {
+                mem_kind = 2;
+                width = (opc == 0x73U) ? 1U : (opc == 0x6bU) ? 2U : (opc == 0x63U) ? 4U : 8U;
+            } else if (opc == 0x72U || opc == 0x6aU || opc == 0x62U || opc == 0x7aU) {
+                mem_kind = 3;
+                width = (opc == 0x72U) ? 1U : (opc == 0x6aU) ? 2U : (opc == 0x62U) ? 4U : 8U;
+            }
+        } else {
+            if (opc == 0x2cU || opc == 0x3cU || opc == 0x8cU || opc == 0x9cU) {
+                mem_kind = 1;
+                width = (opc == 0x2cU) ? 1U : (opc == 0x3cU) ? 2U : (opc == 0x8cU) ? 4U : 8U;
+            } else if (opc == 0x2fU || opc == 0x3fU || opc == 0x8fU || opc == 0x9fU) {
+                mem_kind = 2;
+                width = (opc == 0x2fU) ? 1U : (opc == 0x3fU) ? 2U : (opc == 0x8fU) ? 4U : 8U;
+            } else if (opc == 0x27U || opc == 0x37U || opc == 0x87U || opc == 0x97U) {
+                mem_kind = 3;
+                width = (opc == 0x27U) ? 1U : (opc == 0x37U) ? 2U : (opc == 0x87U) ? 4U : 8U;
+            }
+        }
+
+        if (mem_kind == 1) {
+            uint64_t addr = c->regs[src] + (uint64_t)(int64_t)off;
+            uint8_t *ptr = translate_slice(w, c, addr, width, 0, 0);
+            if (ptr == NULL) {
+                c->exit_code   = TRJITT_HOST_EXIT_ACCESS_VIOL;
+                c->fault_kind  = TRJITT_FAULT_LOAD_AV;
+                c->fault_vaddr = addr;
+                c->fault_len   = width;
+                c->halt_pc     = pc;
+                break;
+            }
+            uint64_t val = 0ULL;
+            if (width == 1U) val = ptr[0];
+            else if (width == 2U) { uint16_t t = 0; memcpy(&t, ptr, 2); val = t; }
+            else if (width == 4U) { uint32_t t = 0; memcpy(&t, ptr, 4); val = t; }
+            else { memcpy(&val, ptr, 8); }
+            c->regs[dst] = val;
+            pc = next_pc;
+            continue;
+        }
+        if (mem_kind == 2 || mem_kind == 3) {
+            uint64_t addr = c->regs[dst] + (uint64_t)(int64_t)off;
+            uint64_t val  = (mem_kind == 2) ? c->regs[src] : sext_imm;
+            uint8_t *ptr  = translate_slice(w, c, addr, width, 1, 0);
+            if (ptr == NULL) {
+                /* Attempt CoW store retry via `host_syscall_cb` (refunding 1 CU on retry). */
+                c->fault_kind  = TRJITT_FAULT_STORE_AV;
+                c->fault_vaddr = addr;
+                c->fault_len   = width;
+                c->exit_code   = 0U;
+                int64_t cb_rc  = host_syscall_cb(c);
+                if (cb_rc == 0 && c->exit_code == 0U) {
+                    ptr = translate_slice(w, c, addr, width, 1, 0);
+                }
+                if (ptr == NULL) {
+                    c->exit_code   = TRJITT_HOST_EXIT_ACCESS_VIOL;
+                    c->fault_kind  = TRJITT_FAULT_STORE_AV;
+                    c->fault_vaddr = addr;
+                    c->fault_len   = width;
+                    c->halt_pc     = pc;
+                    break;
+                }
+            }
+            if (width == 1U) ptr[0] = (uint8_t)val;
+            else if (width == 2U) { uint16_t t = (uint16_t)val; memcpy(ptr, &t, 2); }
+            else if (width == 4U) { uint32_t t = (uint32_t)val; memcpy(ptr, &t, 4); }
+            else { memcpy(ptr, &val, 8); }
+            pc = next_pc;
+            continue;
+        }
+
+        /* Endianness (`0xd4` LE, `0xdc` BE). */
+        if (opc == 0xd4U || opc == 0xdcU) {
+            uint64_t x = c->regs[dst];
+            if (opc == 0xd4U) {
+                c->regs[dst] = (uimm == 16U) ? (x & 0xFFFFULL)
+                             : (uimm == 32U) ? (x & UINT64_C(0xFFFFFFFF)) : x;
+            } else {
+                c->regs[dst] = (uimm == 16U) ? bswap16_u64(x)
+                             : (uimm == 32U) ? bswap32_u64(x) : bswap64_u64(x);
+            }
+            pc = next_pc;
+            continue;
+        }
+
+        /* Branches (`JA`, `JCC64`, and v3 `JCC32`). */
+        if (opc == 0x05U) {
+            pc = (uint32_t)((int32_t)next_pc + (int32_t)off);
+            continue;
+        }
+        uint8_t cls = opc & 0x07U;
+        if (cls == 0x05U && opc != 0x85U && opc != 0x95U && opc != 0x8dU) {
+            int is_reg = (opc & 0x08U) != 0U;
+            uint64_t rhs = is_reg ? c->regs[src] : sext_imm;
+            if (eval_jcc64(opc & 0xF0U, c->regs[dst], rhs)) {
+                pc = (uint32_t)((int32_t)next_pc + (int32_t)off);
+            } else {
+                pc = next_pc;
+            }
+            continue;
+        }
+        if (cls == 0x06U && ver == 3U) {
+            int is_reg = (opc & 0x08U) != 0U;
+            uint64_t rhs = is_reg ? c->regs[src] : sext_imm;
+            if (eval_jcc32(opc & 0xF0U, c->regs[dst], rhs)) {
+                pc = (uint32_t)((int32_t)next_pc + (int32_t)off);
+            } else {
+                pc = next_pc;
+            }
+            continue;
+        }
+
+        /* Calls & Exit. */
+        if (opc == 0x85U) {
+            if (src == 1U) {
+                int64_t tgt_s = (int64_t)next_pc + (int64_t)simm;
+                if (tgt_s < 0 || (uint64_t)tgt_s >= p->n_slots || p->is_lddw_hi[tgt_s]) {
+                    c->exit_code  = TRJITT_HOST_EXIT_INVALID_CALL;
+                    c->fault_kind = TRJITT_FAULT_UNSUPPORTED_INSN;
+                    c->halt_pc    = pc;
+                    break;
+                }
+                if (depth + 1U >= p->max_depth) {
+                    c->exit_code = TRJITT_HOST_EXIT_CALL_DEPTH;
+                    c->halt_pc   = pc;
+                    break;
+                }
+                frames[depth] = (RefFrame){
+                    c->regs[6], c->regs[7], c->regs[8], c->regs[9], c->regs[10], next_pc
+                };
+                depth++;
+                c->regs[10] += frame_bump;
+                pc = (uint32_t)tgt_s;
+                continue;
+            } else {
+                c->syscall_id = uimm;
+                c->fault_kind = 0U;
+                c->exit_code  = 0U;
+                int64_t cb_rc = host_syscall_cb(c);
+                c->fault_kind = 0U;
+                if (cb_rc != 0 || c->exit_code != 0U) {
+                    if (c->exit_code == 0U) c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+                    c->halt_pc = pc;
+                    break;
+                }
+                pc = next_pc;
+                continue;
+            }
+        }
+        if (opc == 0x8dU) {
+            uint8_t r = (ver == 3U) ? dst : (ver == 2U) ? src : (uint8_t)uimm;
+            if (depth + 1U >= p->max_depth) {
+                c->exit_code = TRJITT_HOST_EXIT_CALL_DEPTH;
+                c->halt_pc   = pc;
+                break;
+            }
+            uint64_t vaddr = c->regs[r];
+            if (vaddr < p->text_vaddr) {
+                c->exit_code = TRJITT_HOST_EXIT_INVALID_CALL;
+                c->halt_pc   = pc;
+                break;
+            }
+            uint64_t tgt = (vaddr - p->text_vaddr) / 8ULL;
+            if (tgt >= p->n_slots) {
+                c->exit_code = TRJITT_HOST_EXIT_INVALID_CALL;
+                c->halt_pc   = pc;
+                break;
+            }
+            w->saw_callx_target = 1;
+            frames[depth] = (RefFrame){
+                c->regs[6], c->regs[7], c->regs[8], c->regs[9], c->regs[10], next_pc
+            };
+            depth++;
+            c->regs[10] += frame_bump;
+            pc = (uint32_t)tgt;
+            continue;
+        }
+        if (opc == 0x95U) {
+            if (depth > 0U) {
+                depth--;
+                c->regs[6]  = frames[depth].r6;
+                c->regs[7]  = frames[depth].r7;
+                c->regs[8]  = frames[depth].r8;
+                c->regs[9]  = frames[depth].r9;
+                c->regs[10] = frames[depth].r10;
+                pc = frames[depth].ret_pc;
+                continue;
+            }
+            c->exit_code = TRJITT_HOST_EXIT_OK;
+            c->halt_pc   = pc;
+            break;
+        }
+
+        /* v2 PQR class (`cls == 0x06`, `ver == 2`). */
+        if (cls == 0x06U && ver == 2U) {
+            int is_imm = (opc & 0x08U) == 0U;
+            uint8_t hi = opc & 0xF0U;
+            uint64_t a = c->regs[dst];
+            uint64_t b = is_imm ? sext_imm : c->regs[src];
+            uint32_t a32 = (uint32_t)a, b32 = (uint32_t)b;
+            if (hi == 0x30U) {
+                uint64_t d = is_imm ? (uint64_t)uimm : b;
+                unsigned __int128 prod = (unsigned __int128)a * (unsigned __int128)d;
+                c->regs[dst] = (uint64_t)(prod >> 64);
+            } else if (hi == 0x40U) {
+                if (b32 == 0U) {
+                    c->exit_code = TRJITT_HOST_EXIT_DIV_ZERO;
+                    c->fault_kind = TRJITT_FAULT_DIV_BY_ZERO;
+                    c->halt_pc = pc;
+                    break;
+                }
+                c->regs[dst] = (uint64_t)(a32 / b32);
+            } else if (hi == 0x50U) {
+                uint64_t d = is_imm ? (uint64_t)uimm : b;
+                if (d == 0ULL) {
+                    c->exit_code = TRJITT_HOST_EXIT_DIV_ZERO;
+                    c->fault_kind = TRJITT_FAULT_DIV_BY_ZERO;
+                    c->halt_pc = pc;
+                    break;
+                }
+                c->regs[dst] = a / d;
+            } else if (hi == 0x60U) {
+                if (b32 == 0U) {
+                    c->exit_code = TRJITT_HOST_EXIT_DIV_ZERO;
+                    c->fault_kind = TRJITT_FAULT_DIV_BY_ZERO;
+                    c->halt_pc = pc;
+                    break;
+                }
+                c->regs[dst] = (uint64_t)(a32 % b32);
+            } else if (hi == 0x70U) {
+                uint64_t d = is_imm ? (uint64_t)uimm : b;
+                if (d == 0ULL) {
+                    c->exit_code = TRJITT_HOST_EXIT_DIV_ZERO;
+                    c->fault_kind = TRJITT_FAULT_DIV_BY_ZERO;
+                    c->halt_pc = pc;
+                    break;
+                }
+                c->regs[dst] = a % d;
+            } else if (hi == 0x80U) {
+                c->regs[dst] = (uint64_t)(a32 * b32);
+            } else if (hi == 0x90U) {
+                c->regs[dst] = a * b;
+            } else if (hi == 0xb0U) {
+                __int128 prod = (__int128)(int64_t)a * (__int128)(int64_t)b;
+                c->regs[dst] = (uint64_t)((unsigned __int128)prod >> 64);
+            } else if (hi == 0xc0U || hi == 0xe0U) {
+                if (b32 == 0U) {
+                    c->exit_code = TRJITT_HOST_EXIT_DIV_ZERO;
+                    c->fault_kind = TRJITT_FAULT_DIV_BY_ZERO;
+                    c->halt_pc = pc;
+                    break;
+                }
+                if (a32 == 0x80000000U && b32 == 0xFFFFFFFFU) {
+                    c->exit_code = TRJITT_HOST_EXIT_DIV_ZERO;
+                    c->fault_kind = TRJITT_FAULT_DIV_OVERFLOW;
+                    c->halt_pc = pc;
+                    break;
+                }
+                int32_t res = (hi == 0xc0U) ? ((int32_t)a32 / (int32_t)b32)
+                                            : ((int32_t)a32 % (int32_t)b32);
+                c->regs[dst] = (uint64_t)(uint32_t)res;
+            } else if (hi == 0xd0U || hi == 0xf0U) {
+                if (b == 0ULL) {
+                    c->exit_code = TRJITT_HOST_EXIT_DIV_ZERO;
+                    c->fault_kind = TRJITT_FAULT_DIV_BY_ZERO;
+                    c->halt_pc = pc;
+                    break;
+                }
+                if (a == UINT64_C(0x8000000000000000) && b == UINT64_C(0xFFFFFFFFFFFFFFFF)) {
+                    c->exit_code = TRJITT_HOST_EXIT_DIV_ZERO;
+                    c->fault_kind = TRJITT_FAULT_DIV_OVERFLOW;
+                    c->halt_pc = pc;
+                    break;
+                }
+                int64_t res = (hi == 0xd0U) ? ((int64_t)a / (int64_t)b)
+                                            : ((int64_t)a % (int64_t)b);
+                c->regs[dst] = (uint64_t)res;
+            }
+            pc = next_pc;
+            continue;
+        }
+
+        /* Standard ALU32 (`cls == 0x04`) and ALU64 (`cls == 0x07`). */
+        int is_imm = (opc & 0x08U) == 0U;
+        uint8_t hi = opc & 0xF0U;
+        if (cls == 0x04U) {
+            uint32_t a32 = (uint32_t)c->regs[dst];
+            uint32_t b32 = is_imm ? uimm : (uint32_t)c->regs[src];
+            uint64_t out = 0ULL;
+            if (hi == 0x00U) {
+                uint32_t r = a32 + b32;
+                out = (ver == 2U) ? (uint64_t)r : (uint64_t)(int64_t)(int32_t)r;
+            } else if (hi == 0x10U) {
+                uint32_t r = (is_imm && ver == 2U) ? (b32 - a32) : (a32 - b32);
+                out = (ver == 2U) ? (uint64_t)r : (uint64_t)(int64_t)(int32_t)r;
+            } else if (hi == 0x20U) {
+                uint32_t r = a32 * b32;
+                out = (ver == 2U) ? (uint64_t)r : (uint64_t)(int64_t)(int32_t)r;
+            } else if (hi == 0x30U || hi == 0x90U) {
+                if (b32 == 0U) {
+                    c->exit_code = TRJITT_HOST_EXIT_DIV_ZERO;
+                    c->fault_kind = TRJITT_FAULT_DIV_BY_ZERO;
+                    c->halt_pc = pc;
+                    break;
+                }
+                out = (uint64_t)((hi == 0x30U) ? (a32 / b32) : (a32 % b32));
+            } else if (hi == 0x40U) {
+                out = (uint64_t)(a32 | b32);
+            } else if (hi == 0x50U) {
+                out = (uint64_t)(a32 & b32);
+            } else if (hi == 0x60U) {
+                out = (uint64_t)(a32 << (b32 & 31U));
+            } else if (hi == 0x70U) {
+                out = (uint64_t)(a32 >> (b32 & 31U));
+            } else if (hi == 0x80U) {
+                out = (uint64_t)(uint32_t)(0U - a32);
+            } else if (hi == 0xa0U) {
+                out = (uint64_t)(a32 ^ b32);
+            } else if (hi == 0xb0U) {
+                out = (!is_imm && ver == 2U) ? (uint64_t)(int64_t)(int32_t)b32 : (uint64_t)b32;
+            } else if (hi == 0xc0U) {
+                out = arsh32_u64(a32, b32);
+            }
+            c->regs[dst] = out;
+            pc = next_pc;
+            continue;
+        }
+        if (cls == 0x07U) {
+            uint64_t a = c->regs[dst];
+            uint64_t b = is_imm ? sext_imm : c->regs[src];
+            uint64_t out = 0ULL;
+            if (hi == 0x00U) {
+                out = a + b;
+            } else if (hi == 0x10U) {
+                out = (is_imm && ver == 2U) ? (b - a) : (a - b);
+            } else if (hi == 0x20U) {
+                out = a * b;
+            } else if (hi == 0x30U || hi == 0x90U) {
+                if (b == 0ULL) {
+                    c->exit_code = TRJITT_HOST_EXIT_DIV_ZERO;
+                    c->fault_kind = TRJITT_FAULT_DIV_BY_ZERO;
+                    c->halt_pc = pc;
+                    break;
+                }
+                out = (hi == 0x30U) ? (a / b) : (a % b);
+            } else if (hi == 0x40U) {
+                out = a | b;
+            } else if (hi == 0x50U) {
+                out = a & b;
+            } else if (hi == 0x60U) {
+                out = a << (b & 63ULL);
+            } else if (hi == 0x70U) {
+                out = a >> (b & 63ULL);
+            } else if (hi == 0x80U) {
+                out = 0ULL - a;
+            } else if (hi == 0xa0U) {
+                out = a ^ b;
+            } else if (hi == 0xb0U) {
+                out = b;
+            } else if (hi == 0xc0U) {
+                out = arsh64_u64(a, b);
+            } else if (hi == 0xf0U) {
+                out = a | ((uint64_t)uimm << 32);
+            }
+            c->regs[dst] = out;
+            pc = next_pc;
+            continue;
+        }
+
+        fprintf(stderr, "diff_fuzz_gate: unhandled opcode 0x%02x at pc=%u ver=%u\n", opc, pc, ver);
+        abort();
+    }
+
+    return (ExecSummary){
+        .exit_code   = c->exit_code,
+        .cu          = c->cu,
+        .halt_pc     = c->halt_pc,
+        .fault_kind  = c->fault_kind,
+        .fault_vaddr = c->fault_vaddr,
+        .fault_len   = c->fault_len,
+        .r0          = c->regs[0],
+        .transcript  = w->transcript
+    };
+}
+
+static ExecSummary run_jit_prog(const TrjittHostProgram *prog, const FuzzProg *p, ExecWorld *w,
+                                int use_region_mem_wrap) {
+    TrjittNativeCtx *c = &w->hctx.native;
+    c->syscall_trampoline = host_syscall_cb;
+    if (use_region_mem_wrap) {
+        (void)trjitt_host_enable_region_mem(&w->hctx, 10ULL, 250ULL);
+    }
+    if (p->use_answer_mem) {
+        c->halt_pc = TRJITT_HOST_ANSWER_MEM;
+    }
+    w->saw_callx_target = p->has_callx;
+    int64_t rc = trjitt_host_exec(prog, c);
+    if (rc < 0) {
+        return (ExecSummary){ .exit_code = UINT32_MAX, .cu = rc };
+    }
+    return (ExecSummary){
+        .exit_code   = c->exit_code,
+        .cu          = c->cu,
+        .halt_pc     = c->halt_pc,
+        .fault_kind  = c->fault_kind,
+        .fault_vaddr = c->fault_vaddr,
+        .fault_len   = c->fault_len,
+        .r0          = c->regs[0],
+        .transcript  = w->transcript
+    };
+}
+
+static int compare_outcomes(const FuzzProg *p, const ExecSummary *ref, const ExecWorld *rw,
+                            const ExecSummary *got, const ExecWorld *gw,
+                            char *why, size_t why_cap) {
+    if (got->exit_code != ref->exit_code) {
+        snprintf(why, why_cap, "exit_code got=%u ref=%u (cu got=%" PRId64 " ref=%" PRId64 ")",
+                 got->exit_code, ref->exit_code, got->cu, ref->cu);
+        return 0;
+    }
+    if (got->cu != ref->cu) {
+        snprintf(why, why_cap, "cu got=%" PRId64 " ref=%" PRId64 " (exit=%u)",
+                 got->cu, ref->cu, got->exit_code);
+        return 0;
+    }
+    if (got->halt_pc != ref->halt_pc) {
+        snprintf(why, why_cap, "halt_pc got=%" PRIu64 " ref=%" PRIu64 " (exit=%u)",
+                 got->halt_pc, ref->halt_pc, got->exit_code);
+        return 0;
+    }
+    if (ref->exit_code == TRJITT_HOST_EXIT_OK && got->r0 != ref->r0) {
+        snprintf(why, why_cap, "r0 got=0x%" PRIx64 " ref=0x%" PRIx64, got->r0, ref->r0);
+        return 0;
+    }
+    if ((ref->exit_code == TRJITT_HOST_EXIT_ACCESS_VIOL ||
+         ref->exit_code == TRJITT_HOST_EXIT_DIV_ZERO) &&
+        got->fault_kind != ref->fault_kind) {
+        snprintf(why, why_cap, "fault_kind got=%u ref=%u", got->fault_kind, ref->fault_kind);
+        return 0;
+    }
+    if (ref->exit_code == TRJITT_HOST_EXIT_ACCESS_VIOL &&
+        (got->fault_vaddr != ref->fault_vaddr || got->fault_len != ref->fault_len)) {
+        snprintf(why, why_cap, "fault_addr/len got=(0x%" PRIx64 ",%u) ref=(0x%" PRIx64 ",%u)",
+                 got->fault_vaddr, got->fault_len, ref->fault_vaddr, ref->fault_len);
+        return 0;
+    }
+    if (got->transcript != ref->transcript) {
+        snprintf(why, why_cap, "syscall transcript got=0x%" PRIx64 " ref=0x%" PRIx64,
+                 got->transcript, ref->transcript);
+        return 0;
+    }
+    if (memcmp(gw->stack, rw->stack, p->stack_len) != 0) {
+        for (uint32_t i = 0U; i < p->stack_len; i++) {
+            if (gw->stack[i] != rw->stack[i]) {
+                snprintf(why, why_cap, "stack[0x%x] got=0x%02x ref=0x%02x",
+                         i, gw->stack[i], rw->stack[i]);
+                break;
+            }
+        }
+        return 0;
+    }
+    const uint8_t *gh = active_heap_bytes(gw);
+    const uint8_t *rh = active_heap_bytes(rw);
+    if (memcmp(gh, rh, HEAP_BYTES) != 0) {
+        snprintf(why, why_cap, "heap memory mismatch (upgraded got=%d ref=%d)",
+                 gw->heap_upgraded, rw->heap_upgraded);
+        return 0;
+    }
+    for (unsigned a = 0U; a < NUM_ACCTS; a++) {
+        const uint8_t *ga = active_acct_bytes(gw, p->flat_input_cow, a);
+        const uint8_t *ra = active_acct_bytes(rw, p->flat_input_cow, a);
+        if (memcmp(ga, ra, ACCT_BYTES) != 0) {
+            snprintf(why, why_cap, "acct[%u] memory mismatch", a);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* ============================================================================
+ * Structured sBPF v0..v3 Program Generator
+ * ============================================================================ */
+
+static void emit_mem_syscall_seq(FuzzProg *p, uint64_t *rng, uint32_t ver) {
+    uint32_t which = prng_u32(rng, 4U);
+    uint64_t dst_va = (prng_u32(rng, 3U) == 0U)
+                        ? (MM_HEAP_START + 8ULL * (uint64_t)prng_u32(rng, 24U))
+                        : (p->flat_input_cow
+                             ? (MM_INPUT_START + 8ULL * (uint64_t)prng_u32(rng, 48U))
+                             : (MM_INPUT_START + (prng_u32(rng, 2U) ? UINT64_C(0x1000) : 0ULL) +
+                                8ULL * (uint64_t)prng_u32(rng, 16U)));
+    uint64_t src_va = (prng_u32(rng, 3U) == 0U)
+                        ? (p->rodata_vaddr + 8ULL * (uint64_t)prng_u32(rng, 16U))
+                        : (p->flat_input_cow
+                             ? (MM_INPUT_START + 8ULL * (uint64_t)prng_u32(rng, 48U))
+                             : (MM_INPUT_START + UINT64_C(0x2000) + 8ULL * (uint64_t)prng_u32(rng, 16U)));
+    uint32_t len = 8U * (1U + prng_u32(rng, 6U));
+
+    /* Occasionally force overlapping `sol_memmove_` or `sol_memcpy_` or RO write refusal. */
+    if (prng_u32(rng, 10U) == 0U) {
+        src_va = dst_va + 4ULL;
+    } else if (prng_u32(rng, 16U) == 0U && !p->flat_input_cow) {
+        dst_va = MM_INPUT_START + UINT64_C(0x2000) + 8ULL; /* read-only acct 2 */
+    }
+
+    if (which == 0U || which == 1U) {
+        emit_lddw(p, 1U, dst_va);
+        emit_lddw(p, 2U, src_va);
+        emit_raw(p, 0xb7U, 3U, 0U, 0, (int32_t)len);
+        emit_raw(p, 0x85U, 0U, 0U, 0,
+                 (int32_t)((which == 0U) ? SYS_SOL_MEMCPY : SYS_SOL_MEMMOVE));
+    } else if (which == 2U) {
+        emit_lddw(p, 1U, dst_va);
+        emit_raw(p, 0xb7U, 2U, 0U, 0, (int32_t)(0x11U + prng_u32(rng, 200U)));
+        emit_raw(p, 0xb7U, 3U, 0U, 0, (int32_t)len);
+        emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMSET);
+    } else {
+        emit_lddw(p, 1U, dst_va);
+        emit_lddw(p, 2U, src_va);
+        emit_raw(p, 0xb7U, 3U, 0U, 0, (int32_t)len);
+        emit_raw(p, 0xbfU, 4U, 10U, 0, 0);
+        emit_raw(p, 0x07U, 4U, 0U, 0, -16);
+        emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMCMP);
+        emit_raw(p, opc_ldx(ver, 2U), 0U, 10U, -16, 0);
+    }
+}
+
+static void generate_deep_recursion_prog(FuzzProg *p, uint64_t *rng, uint32_t prog_idx) {
+    uint32_t ver = prog_idx & 3U;
+    memset(p, 0, sizeof(*p));
+    p->sbpf_ver      = ver;
+    p->max_depth     = MAX_DEPTH;
+    p->text_vaddr    = (ver == 3U && (prog_idx & 4U)) ? 0ULL : MM_RODATA_LEGACY;
+    p->rodata_vaddr  = (ver == 3U) ? 0ULL : MM_RODATA_LEGACY;
+    p->stack_len     = (ver == 1U || ver == 2U) ? (32U * FRAME_SIZE) : ((MAX_DEPTH + 1U) * FRAME_SIZE);
+    p->flat_input_cow = (int)(prng_u32(rng, 2U));
+    p->heap_cow       = 1;
+    p->use_answer_mem = 0;
+
+    for (size_t i = 0; i < RO_BYTES; i++) p->ro_init[i] = (uint8_t)prng_next(rng);
+    for (size_t i = 0; i < HEAP_BYTES; i++) p->heap_init[i] = (uint8_t)prng_next(rng);
+    for (size_t i = 0; i < INPUT_TOTAL; i++) p->in_init[i] = (uint8_t)prng_next(rng);
+
+    /* Target recursion depth: either 63 calls (64 active frames -> OK!) or 64 calls (65 -> CALL_DEPTH!). */
+    uint32_t target_calls = (prog_idx & 64U) ? 64U : 63U;
+    for (int r = 1; r < 10; r++) p->reg_init[r] = mix64((uint64_t)prog_idx * 17ULL + (uint64_t)r);
+    p->reg_init[1]  = target_calls;
+    p->reg_init[10] = (ver == 1U || ver == 2U)
+                        ? (MM_STACK_START + (uint64_t)p->stack_len - 256ULL)
+                        : (MM_STACK_START + (uint64_t)FRAME_SIZE);
+
+    /* Recursive function at pc=0:
+     *   if v1/v2: add64 r10, -256
+     *   save r6, store caller arg `[r10 + 16]` & frame `[r10 - 8]`,
+     *   if r1 == 0 goto base_case
+     *   r1 -= 1; call self (either `.callImm 0` or `callx`); r0 += r6
+     *   base_case: if v1/v2: add64 r10, +256; exit */
+    if (ver == 1U || ver == 2U) emit_raw(p, 0x07U, 10U, 0U, 0, -256);
+    emit_raw(p, 0xbfU, 6U, 1U, 0, 0);
+    emit_raw(p, opc_stx(ver, 3U), 10U, 6U, -8, 0);
+    emit_raw(p, opc_stx(ver, 3U), 10U, 6U, 16, 0);
+    uint32_t jcc_pc = p->n_slots;
+    emit_raw(p, 0x15U, 1U, 0U, 0, 0); /* patched to base_pc */
+    emit_raw(p, 0x07U, 1U, 0U, 0, -1);
+    if (prng_u32(rng, 2U) == 0U) {
+        int32_t rel = -(int32_t)p->n_slots - 1;
+        emit_raw(p, 0x85U, 0U, 1U, 0, rel);
+    } else {
+        emit_lddw(p, 5U, p->text_vaddr);
+        emit_callx(p, 5U);
+    }
+    emit_raw(p, opc_ldx(ver, 3U), 7U, 10U, -8, 0);
+    emit_raw(p, 0x0fU, 0U, 7U, 0, 0);
+    emit_raw(p, 0x0fU, 0U, 6U, 0, 0);
+    uint32_t jmp_done_pc = p->n_slots;
+    emit_raw(p, 0x05U, 0U, 0U, 0, 0); /* patched to epilogue */
+
+    uint32_t base_pc = p->n_slots;
+    /* At deepest leaf, write to CoW heap & CoW account 0 and invoke transcript syscall! */
+    emit_lddw(p, 8U, MM_HEAP_START + 16ULL);
+    emit_raw(p, opc_stimm(ver, 3U), 8U, 0U, 0, 0x13572468);
+    emit_lddw(p, 8U, MM_INPUT_START + 24ULL);
+    emit_raw(p, opc_stx(ver, 3U), 8U, 6U, 0, 0);
+    emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_TRANSCRIPT_MIX);
+
+    uint32_t epi_pc = p->n_slots;
+    if (ver == 1U || ver == 2U) emit_raw(p, 0x07U, 10U, 0U, 0, 256);
+    emit_raw(p, 0x95U, 0U, 0U, 0, 0);
+
+    int16_t jcc_off = (int16_t)((int32_t)base_pc - (int32_t)jcc_pc - 1);
+    int16_t jmp_off = (int16_t)((int32_t)epi_pc - (int32_t)jmp_done_pc - 1);
+    memcpy(p->code + (size_t)jcc_pc * 8U + 2U, &jcc_off, 2);
+    memcpy(p->code + (size_t)jmp_done_pc * 8U + 2U, &jmp_off, 2);
+}
+
+static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
+    uint64_t rng = mix64(base_seed ^ ((uint64_t)prog_idx * UINT64_C(0x9E3779B97F4A7C15))) | 1ULL;
+    if ((prog_idx % 32U) == 0U) {
+        generate_deep_recursion_prog(p, &rng, prog_idx);
+        return;
+    }
+
+    uint32_t ver = prog_idx & 3U;
+    memset(p, 0, sizeof(*p));
+    p->sbpf_ver       = ver;
+    p->max_depth      = 8U;
+    p->text_vaddr     = (ver == 3U && (prog_idx & 4U)) ? 0ULL : MM_RODATA_LEGACY;
+    p->rodata_vaddr   = (ver == 3U) ? 0ULL : MM_RODATA_LEGACY;
+    p->stack_len      = (ver == 1U || ver == 2U) ? (16U * FRAME_SIZE) : ((p->max_depth + 1U) * FRAME_SIZE);
+    p->flat_input_cow = (int)(prng_u32(&rng, 3U) == 0U);
+    p->heap_cow       = (int)(prng_u32(&rng, 2U) == 0U);
+    p->use_answer_mem = (!p->heap_cow && !p->flat_input_cow) ? (int)(prng_u32(&rng, 2U) == 0U) : 0;
+
+    for (size_t i = 0; i < RO_BYTES; i++) p->ro_init[i] = (uint8_t)prng_next(&rng);
+    /* Plant a valid in-bounds `.rodata` offset in `ro_init[0..8)` for chained rodata load tests. */
+    uint64_t chained_ro_va = p->rodata_vaddr + 64ULL + 8ULL * (uint64_t)prng_u32(&rng, 16U);
+    memcpy(p->ro_init, &chained_ro_va, 8);
+
+    for (size_t i = 0; i < HEAP_BYTES; i++) p->heap_init[i] = (uint8_t)prng_next(&rng);
+    for (size_t i = 0; i < INPUT_TOTAL; i++) p->in_init[i] = (uint8_t)prng_next(&rng);
+    for (int r = 1; r < 10; r++) p->reg_init[r] = mix64(rng + (uint64_t)r * 31ULL);
+    p->reg_init[10] = (ver == 1U || ver == 2U)
+                        ? (MM_STACK_START + (uint64_t)p->stack_len - 256ULL)
+                        : (MM_STACK_START + (uint64_t)FRAME_SIZE);
+
+    uint32_t n_funcs = 2U + prng_u32(&rng, 3U); /* 2..4 functions in topological call DAG */
+    uint32_t fn_start[MAX_FUNCS] = {0};
+
+    typedef struct {
+        uint32_t slot;
+        uint32_t target_fn;
+        int      is_callx_addr;
+    } CallPatch;
+    CallPatch patches[64];
+    memset(patches, 0, sizeof(patches));
+    uint32_t n_patches = 0U;
+
+    typedef struct {
+        uint32_t slot;
+        uint32_t max_skip;
+    } FwdJmp;
+
+    for (uint32_t fn = 0U; fn < n_funcs; fn++) {
+        fn_start[fn] = p->n_slots;
+        if (ver == 1U || ver == 2U) {
+            emit_raw(p, 0x07U, 10U, 0U, 0, -256);
+        }
+
+        /* Optional standard 4/5-slot memcpy/memset wrapper as the last leaf function. */
+        if (fn + 1U == n_funcs && prng_u32(&rng, 3U) == 0U && ver != 1U && ver != 2U) {
+            if (prng_u32(&rng, 2U) == 0U) {
+                emit_raw(p, 0xbfU, 6U, 1U, 0, 0);
+                emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMCPY);
+                emit_raw(p, 0xbfU, 0U, 6U, 0, 0);
+                emit_raw(p, 0x95U, 0U, 0U, 0, 0);
+            } else {
+                emit_raw(p, 0xbfU, 6U, 1U, 0, 0);
+                emit_raw(p, 0x57U, 2U, 0U, 0, 255);
+                emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMSET);
+                emit_raw(p, 0xbfU, 0U, 6U, 0, 0);
+                emit_raw(p, 0x95U, 0U, 0U, 0, 0);
+            }
+            continue;
+        }
+
+        /* Stage 3 base pointers in `r7` (heap), `r8` (CoW/writable input), `r9` (rodata)
+         * to stress overlapping `.fastWin*` window allocation alongside `[r10 + off]`! */
+        emit_lddw(p, 7U, MM_HEAP_START + 8ULL * (uint64_t)prng_u32(&rng, 16U));
+        uint64_t acct_base = p->flat_input_cow
+                               ? (MM_INPUT_START + 8ULL * (uint64_t)prng_u32(&rng, 16U))
+                               : (MM_INPUT_START + (prng_u32(&rng, 2U) ? UINT64_C(0x1000) : 0ULL));
+        emit_lddw(p, 8U, acct_base);
+        emit_lddw(p, 9U, p->rodata_vaddr);
+
+        FwdJmp jmps[16];
+        memset(jmps, 0, sizeof(jmps));
+        uint32_t n_jmps = 0U;
+
+        uint32_t body_ops = 6U + prng_u32(&rng, 10U);
+        for (uint32_t k = 0U; k < body_ops && p->n_slots + 24U < MAX_SLOTS; k++) {
+            uint32_t choice = prng_u32(&rng, 16U);
+            uint8_t dst = (uint8_t)prng_u32(&rng, 7U); /* r0..r6, keeping r7..r9 mostly as pointers */
+            uint8_t src = (uint8_t)prng_u32(&rng, 10U);
+
+            switch (choice) {
+            case 0: { /* Caller outgoing / incoming stack-argument `[r10 + 0..+120]` load & store! */
+                int16_t pos_off = (int16_t)(8 * (int)prng_u32(&rng, 16U)); /* 0..120 */
+                unsigned w_idx = prng_u32(&rng, 4U);
+                if (prng_u32(&rng, 2U) == 0U) {
+                    emit_raw(p, opc_stx(ver, w_idx), 10U, src, pos_off, 0);
+                } else {
+                    emit_raw(p, opc_ldx(ver, w_idx), dst, 10U, pos_off, 0);
+                }
+                break;
+            }
+            case 1: { /* Own stack frame `[r10 - 128 .. -8]` load / store / stImm. */
+                int16_t neg_off = (int16_t)(-8 * (int)(1U + prng_u32(&rng, 16U)));
+                unsigned w_idx = prng_u32(&rng, 4U);
+                uint32_t sub = prng_u32(&rng, 3U);
+                if (sub == 0U) emit_raw(p, opc_stx(ver, w_idx), 10U, src, neg_off, 0);
+                else if (sub == 1U) emit_raw(p, opc_stimm(ver, w_idx), 10U, 0U, neg_off, (int32_t)prng_next(&rng));
+                else emit_raw(p, opc_ldx(ver, w_idx), dst, 10U, neg_off, 0);
+                break;
+            }
+            case 2: { /* `.rodata` direct + chained constant load (exercising RodataFold & runtime rodata). */
+                int16_t ro_off = (int16_t)(8 * (int)prng_u32(&rng, 20U));
+                unsigned w_idx = prng_u32(&rng, 4U);
+                emit_raw(p, opc_ldx(ver, w_idx), dst, 9U, ro_off, 0);
+                if (prng_u32(&rng, 2U) == 0U) {
+                    /* Chained rodata load via `ro_init[0..8)`! */
+                    emit_raw(p, opc_ldx(ver, 3U), 5U, 9U, 0, 0);
+                    emit_raw(p, opc_ldx(ver, 2U), dst, 5U, 4, 0);
+                }
+                break;
+            }
+            case 3: { /* CoW / writable heap `[r7 + 0..64]` store & loadback. */
+                int16_t hoff = (int16_t)(8 * (int)prng_u32(&rng, 8U));
+                unsigned w_idx = prng_u32(&rng, 4U);
+                emit_raw(p, opc_stx(ver, w_idx), 7U, src, hoff, 0);
+                emit_raw(p, opc_ldx(ver, w_idx), dst, 7U, hoff, 0);
+                break;
+            }
+            case 4: { /* CoW / writable account `[r8 + 0..120]` store & loadback. */
+                int16_t aoff = (int16_t)(8 * (int)prng_u32(&rng, 15U));
+                unsigned w_idx = prng_u32(&rng, 4U);
+                if (prng_u32(&rng, 3U) == 0U) {
+                    emit_raw(p, opc_stimm(ver, w_idx), 8U, 0U, aoff, (int32_t)prng_next(&rng));
+                } else {
+                    emit_raw(p, opc_stx(ver, w_idx), 8U, src, aoff, 0);
+                }
+                emit_raw(p, opc_ldx(ver, w_idx), dst, 8U, aoff, 0);
+                break;
+            }
+            case 5: { /* ALU64 reg & imm (including v2 `swapSubImm` on `0x17`). */
+                static const uint8_t alu64_imms[] = {0x07U, 0x17U, 0x47U, 0x57U, 0xa7U, 0xb7U};
+                static const uint8_t alu64_regs[] = {0x0fU, 0x1fU, 0x4fU, 0x5fU, 0xafU, 0xbfU};
+                if (prng_u32(&rng, 2U) == 0U) {
+                    uint8_t op = alu64_imms[prng_u32(&rng, sizeof(alu64_imms))];
+                    emit_raw(p, op, dst, 0U, 0, (int32_t)prng_next(&rng));
+                } else {
+                    uint8_t op = alu64_regs[prng_u32(&rng, sizeof(alu64_regs))];
+                    emit_raw(p, op, dst, src, 0, 0);
+                }
+                uint8_t sh_op = (prng_u32(&rng, 3U) == 0U) ? 0x67U : (prng_u32(&rng, 2U) ? 0x77U : 0xc7U);
+                emit_raw(p, sh_op, dst, 0U, 0, (int32_t)prng_u32(&rng, 64U));
+                break;
+            }
+            case 6: { /* ALU32 sign/zero extension & shifts (`v2` vs `v0/v1/v3`). */
+                static const uint8_t alu32_imms[] = {0x04U, 0x14U, 0x44U, 0x54U, 0xa4U, 0xb4U};
+                static const uint8_t alu32_regs[] = {0x0cU, 0x1cU, 0x4cU, 0x5cU, 0xacU, 0xbcU};
+                if (prng_u32(&rng, 2U) == 0U) {
+                    uint8_t op = alu32_imms[prng_u32(&rng, sizeof(alu32_imms))];
+                    emit_raw(p, op, dst, 0U, 0, (int32_t)prng_next(&rng));
+                } else {
+                    uint8_t op = alu32_regs[prng_u32(&rng, sizeof(alu32_regs))];
+                    emit_raw(p, op, dst, src, 0, 0);
+                }
+                uint8_t sh_op = (prng_u32(&rng, 2U) == 0U) ? 0x64U : 0xc4U;
+                emit_raw(p, sh_op, dst, 0U, 0, (int32_t)prng_u32(&rng, 32U));
+                break;
+            }
+            case 7: { /* Multiply / Divide / Modulo / v2 PQR / Endian / Neg. */
+                if (ver == 2U) {
+                    static const uint8_t pqr_imm[] = {0x36U, 0x46U, 0x56U, 0x66U, 0x76U, 0x86U, 0x96U, 0xb6U, 0xc6U, 0xd6U, 0xe6U, 0xf6U};
+                    static const uint8_t pqr_reg[] = {0x3eU, 0x4eU, 0x5eU, 0x6eU, 0x7eU, 0x8eU, 0x9eU, 0xbeU, 0xceU, 0xdeU, 0xeeU, 0xfeU};
+                    if (prng_u32(&rng, 2U) == 0U) {
+                        uint8_t op = pqr_imm[prng_u32(&rng, sizeof(pqr_imm))];
+                        int32_t imm = (int32_t)(1U + prng_u32(&rng, 10000U));
+                        if (prng_u32(&rng, 2U) == 0U) imm = -imm;
+                        emit_raw(p, op, dst, 0U, 0, imm);
+                    } else {
+                        uint8_t op = pqr_reg[prng_u32(&rng, sizeof(pqr_reg))];
+                        emit_raw(p, op, dst, src, 0, 0);
+                    }
+                } else {
+                    uint32_t sub = prng_u32(&rng, 4U);
+                    if (sub == 0U) {
+                        emit_raw(p, 0x2fU, dst, src, 0, 0); /* mul64 reg */
+                    } else if (sub == 1U) {
+                        int32_t d = (int32_t)(1U + prng_u32(&rng, 997U));
+                        emit_raw(p, prng_u32(&rng, 2U) ? 0x37U : 0x97U, dst, 0U, 0, d);
+                    } else if (sub == 2U) {
+                        emit_raw(p, prng_u32(&rng, 2U) ? 0x87U : 0x84U, dst, 0U, 0, 0); /* neg64/32 */
+                    } else {
+                        static const int32_t widths[3] = {16, 32, 64};
+                        uint8_t eop = prng_u32(&rng, 2U) ? 0xd4U : 0xdcU;
+                        emit_raw(p, eop, dst, 0U, 0, widths[prng_u32(&rng, 3U)]);
+                    }
+                }
+                break;
+            }
+            case 8: { /* Conditional forward branch (`JCC64`, plus `JMP32` on v3). */
+                if (n_jmps < 16U) {
+                    static const uint8_t hi_conds[] = {
+                        0x10U, 0x20U, 0x30U, 0x40U, 0x50U, 0x60U, 0x70U, 0xa0U, 0xb0U, 0xc0U, 0xd0U
+                    };
+                    uint8_t hi = hi_conds[prng_u32(&rng, sizeof(hi_conds))];
+                    uint8_t cls_j = (ver == 3U && prng_u32(&rng, 2U) == 0U) ? 0x06U : 0x05U;
+                    int is_reg = (int)prng_u32(&rng, 2U);
+                    uint8_t op = (uint8_t)(hi | (is_reg ? 0x08U : 0x00U) | cls_j);
+                    jmps[n_jmps++] = (FwdJmp){ .slot = p->n_slots, .max_skip = 1U + prng_u32(&rng, 5U) };
+                    emit_raw(p, op, dst, is_reg ? src : 0U, 0, is_reg ? 0 : (int32_t)prng_u32(&rng, 256U));
+                }
+                break;
+            }
+            case 9:
+            case 10: { /* Direct `.callImm` (`0x85, src=1`) to a higher-index function in the DAG. */
+                if (fn + 1U < n_funcs && n_patches < 64U) {
+                    uint32_t callee = fn + 1U + prng_u32(&rng, n_funcs - fn - 1U);
+                    emit_lddw(p, 1U, MM_HEAP_START + 8ULL * (uint64_t)prng_u32(&rng, 16U));
+                    emit_lddw(p, 2U, p->rodata_vaddr + 8ULL * (uint64_t)prng_u32(&rng, 8U));
+                    emit_raw(p, 0xb7U, 3U, 0U, 0, 16);
+                    patches[n_patches++] = (CallPatch){
+                        .slot = p->n_slots, .target_fn = callee, .is_callx_addr = 0
+                    };
+                    emit_raw(p, 0x85U, 0U, 1U, 0, 0);
+                    /* Re-establish `r7..r9` base pointers after callee returns & fold `r6` into `r0`. */
+                    emit_lddw(p, 7U, MM_HEAP_START);
+                    emit_lddw(p, 8U, acct_base);
+                    emit_lddw(p, 9U, p->rodata_vaddr);
+                    emit_raw(p, 0xafU, 0U, 6U, 0, 0);
+                }
+                break;
+            }
+            case 11:
+            case 12: { /* Indirect `callx` / `.callReg` (`0x8d`) — v3 `dst`, v2 `src`, v0/v1 `imm`! */
+                if (fn + 1U < n_funcs && n_patches < 64U) {
+                    uint32_t callee = fn + 1U + prng_u32(&rng, n_funcs - fn - 1U);
+                    uint8_t call_reg = (uint8_t)(4U + prng_u32(&rng, 2U)); /* r4..r5 */
+                    emit_lddw(p, 1U, MM_HEAP_START + 8ULL * (uint64_t)prng_u32(&rng, 16U));
+                    emit_lddw(p, 2U, p->rodata_vaddr + 8ULL * (uint64_t)prng_u32(&rng, 8U));
+                    emit_raw(p, 0xb7U, 3U, 0U, 0, 16);
+                    uint32_t hi32 = (uint32_t)(p->text_vaddr >> 32);
+                    emit_raw(p, 0xb7U, call_reg, 0U, 0, (int32_t)hi32);
+                    emit_raw(p, 0x67U, call_reg, 0U, 0, 32);
+                    patches[n_patches++] = (CallPatch){
+                        .slot = p->n_slots, .target_fn = callee, .is_callx_addr = 1
+                    };
+                    emit_raw(p, 0x07U, call_reg, 0U, 0, 0); /* patched to `8 * target_slot` */
+                    emit_callx(p, call_reg);
+                    emit_lddw(p, 7U, MM_HEAP_START);
+                    emit_lddw(p, 8U, acct_base);
+                    emit_lddw(p, 9U, p->rodata_vaddr);
+                    emit_raw(p, 0x0fU, 0U, 6U, 0, 0);
+                }
+                break;
+            }
+            case 13: { /* Real memory syscall (`sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_`). */
+                emit_mem_syscall_seq(p, &rng, ver);
+                break;
+            }
+            case 14: { /* General C syscall with argument + remaining-CU transcript hashing. */
+                uint32_t sys_id = (prng_u32(&rng, 4U) == 0U) ? SYS_CALLEE_MUT
+                                : (prng_u32(&rng, 6U) == 0U) ? SYS_COND_ABORT
+                                                             : SYS_TRANSCRIPT_MIX;
+                emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)sys_id);
+                if (sys_id == SYS_CALLEE_MUT) {
+                    emit_lddw(p, 9U, p->rodata_vaddr);
+                }
+                break;
+            }
+            default: { /* Intentional edge-case fault probe (1 in 12: RO store AV, OOB load AV, or bad callx). */
+                uint32_t rare = prng_u32(&rng, 12U);
+                if (rare == 0U && !p->flat_input_cow) {
+                    /* Store to read-only account 2 -> TRJITT_FAULT_STORE_AV */
+                    emit_lddw(p, 5U, MM_INPUT_START + UINT64_C(0x2000) + 8ULL);
+                    emit_raw(p, opc_stx(ver, 3U), 5U, 0U, 0, 0);
+                } else if (rare == 1U) {
+                    /* Load from unmapped inter-region hole -> TRJITT_FAULT_LOAD_AV */
+                    emit_lddw(p, 5U, MM_INPUT_START + UINT64_C(0x9000));
+                    emit_raw(p, opc_ldx(ver, 3U), dst, 5U, 0, 0);
+                } else {
+                    emit_raw(p, 0x0fU, 0U, src, 0, 0);
+                }
+                break;
+            }
+            }
+        }
+
+        uint32_t epi_slot = p->n_slots;
+        /* Fold live registers & pointer-loaded data into `r0` before epilogue so every computation is observable! */
+        emit_raw(p, 0xafU, 0U, 6U, 0, 0);
+        if (ver == 1U || ver == 2U) {
+            emit_raw(p, 0x07U, 10U, 0U, 0, 256);
+        }
+        emit_raw(p, 0x95U, 0U, 0U, 0, 0);
+
+        /* Patch intra-function forward branches so none land on LDDW slot 2 or past `epi_slot`. */
+        for (uint32_t j = 0U; j < n_jmps; j++) {
+            uint32_t from = jmps[j].slot;
+            uint32_t tgt  = from + 1U + jmps[j].max_skip;
+            if (tgt > epi_slot) tgt = epi_slot;
+            if (p->is_lddw_hi[tgt]) {
+                tgt = (tgt + 1U <= epi_slot) ? (tgt + 1U) : (tgt - 1U);
+            }
+            int16_t off = (int16_t)((int32_t)tgt - (int32_t)from - 1);
+            memcpy(p->code + (size_t)from * 8U + 2U, &off, 2);
+        }
+    }
+
+    /* Resolve inter-function `.callImm` and `callx` target patches. */
+    for (uint32_t i = 0U; i < n_patches; i++) {
+        uint32_t slot = patches[i].slot;
+        uint32_t tgt  = fn_start[patches[i].target_fn];
+        if (patches[i].is_callx_addr) {
+            /* For fixed-frame v0/v3, occasionally enter 1..2 instructions inside the target function
+             * (skipping LDDW slot 2) to exercise arbitrary mid-function indirect `callx` entries! */
+            if ((ver == 0U || ver == 3U) && prng_u32(&rng, 3U) == 0U && tgt + 2U < p->n_slots) {
+                uint32_t cand = tgt + 1U;
+                if (!p->is_lddw_hi[cand] && p->code[(size_t)cand * 8U] != 0x95U) tgt = cand;
+            }
+            int32_t byte_off = (int32_t)(tgt * 8U);
+            memcpy(p->code + (size_t)slot * 8U + 4U, &byte_off, 4);
+        } else {
+            int32_t rel = (int32_t)tgt - (int32_t)slot - 1;
+            memcpy(p->code + (size_t)slot * 8U + 4U, &rel, 4);
+        }
+    }
+}
+
+/* ============================================================================
+ * Synthetic Fault Self-Test (`--self-test-mutations`, < 1 s, 100% kill rate)
+ * ============================================================================ */
+
+static int run_one_mutation_probe(int mutation, const char *name) {
+    FuzzProg p;
+    memset(&p, 0, sizeof(p));
+    p.sbpf_ver       = 3U;
+    p.max_depth      = 8U;
+    p.text_vaddr     = MM_RODATA_LEGACY;
+    p.rodata_vaddr   = 0ULL;
+    p.stack_len      = 9U * FRAME_SIZE;
+    p.flat_input_cow = 0;
+    p.heap_cow       = 1;
+    p.use_answer_mem = 0;
+    for (size_t i = 0; i < RO_BYTES; i++) p.ro_init[i] = (uint8_t)(i + 1U);
+    for (size_t i = 0; i < HEAP_BYTES; i++) p.heap_init[i] = (uint8_t)(0x40U + (i & 63U));
+    for (size_t i = 0; i < INPUT_TOTAL; i++) p.in_init[i] = (uint8_t)(0x80U + (i & 63U));
+    for (int r = 1; r < 10; r++) p.reg_init[r] = UINT64_C(0x1000) + (uint64_t)r;
+    p.reg_init[7]  = UINT64_C(0x777788889999AAAA);
+    p.reg_init[10] = MM_STACK_START + FRAME_SIZE;
+
+    /* Function 0 (pc=0):
+     *   store to CoW acct 0 (`0x400000000`),
+     *   call `sol_memcpy_` (`cost = 10`),
+     *   callx r5 -> Function 1 (v3 dst-encoded `0x8d, dst=5`),
+     *   fold callee-saved `r7` into `r0`, exit. */
+    emit_lddw(&p, 1U, MM_INPUT_START);
+    emit_raw(&p, 0x7bU, 1U, 7U, 0, 0);              /* CoW store `[0x400000000] = r7` */
+    emit_lddw(&p, 1U, MM_HEAP_START);
+    emit_lddw(&p, 2U, MM_INPUT_START);
+    emit_raw(&p, 0xb7U, 3U, 0U, 0, 16);
+    emit_raw(&p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMCPY);
+    emit_lddw(&p, 5U, p.text_vaddr + 16ULL * 8ULL); /* Function 1 at slot 16 */
+    emit_callx(&p, 5U);                             /* v3 dst-encoded callx r5 */
+    emit_raw(&p, 0x0fU, 0U, 7U, 0, 0);              /* r0 += r7 (callee-saved) */
+    emit_raw(&p, 0x95U, 0U, 0U, 0, 0);
+    while (p.n_slots < 16U) emit_raw(&p, 0x07U, 0U, 0U, 0, 1);
+    /* Function 1 (slot 16): invokes SYS_TRANSCRIPT_MIX, folds callee-saved `r7`, and returns r0. */
+    emit_raw(&p, 0xb7U, 1U, 0U, 0, 3);
+    emit_raw(&p, 0x85U, 0U, 0U, 0, (int32_t)SYS_TRANSCRIPT_MIX);
+    emit_raw(&p, 0x0fU, 0U, 7U, 0, 0);
+    emit_raw(&p, 0x95U, 0U, 0U, 0, 0);
+
+    TrjittHostConfig cfg = {
+        .text_vaddr      = p.text_vaddr,
+        .max_call_depth  = p.max_depth,
+        .stack_frame_size = FRAME_SIZE,
+        .flags           = 0U
+    };
+    TrjittHostProgram *prog = NULL;
+    if (trjitt_host_compile_with_config(p.code, (uint64_t)p.n_slots * 8ULL, 0ULL, p.sbpf_ver, &cfg, &prog) != 0) {
+        fprintf(stderr, "self-test: failed to compile probe for %s\n", name);
+        return 0;
+    }
+
+    ExecWorld *rw = (ExecWorld *)calloc(1, sizeof(*rw));
+    ExecWorld *gw = (ExecWorld *)calloc(1, sizeof(*gw));
+    if (!rw || !gw) abort();
+
+    int killed = 0;
+    char why[160] = {0};
+    for (int64_t cu = 0; cu <= 40 && !killed; cu++) {
+        init_world(rw, &p, cu, MUT_NONE);
+        ExecSummary ref = run_ref_interp(&p, rw);
+
+        init_world(gw, &p, cu, mutation);
+        ExecSummary got = run_jit_prog(prog, &p, gw, 0);
+        if (!compare_outcomes(&p, &ref, rw, &got, gw, why, sizeof(why))) {
+            killed = 1;
+        }
+    }
+
+    free(rw);
+    free(gw);
+    trjitt_host_free(prog);
+
+    if (!killed) {
+        fprintf(stderr, "SELF-TEST FAILED: mutation `%s` escaped undetected!\n", name);
+        return 0;
+    }
+    printf("[self-test] KILLED %-28s (%s)\n", name, why);
+    return 1;
+}
+
+static int run_self_test_mutations(void) {
+    double t0 = monotonic_sec();
+    static const struct {
+        int         kind;
+        const char *name;
+    } cases[4] = {
+        { MUT_BAD_CALLX_REFUND, "bad-callx-meter-refund"    },
+        { MUT_CLOBBER_CALLEE,   "callee-saved-r7-clobber"   },
+        { MUT_WRONG_SYS_OOC,    "wrong-syscall-ooc-vs-abort"},
+        { MUT_STALE_COW,        "stale-cow-region-view"     }
+    };
+    int killed = 0;
+    for (size_t i = 0; i < 4U; i++) {
+        killed += run_one_mutation_probe(cases[i].kind, cases[i].name);
+    }
+    double dt = monotonic_sec() - t0;
+    printf("[self-test] killed %d/4 synthetic faults in %.3f s\n", killed, dt);
+    if (killed != 4) return 1;
+    if (dt >= 1.0 && getenv("TRJITT_TEST_TIMING") != NULL) {
+        fprintf(stderr, "SELF-TEST TIMING FAILED: %.3f s >= 1.0 s\n", dt);
+        return 1;
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * Multi-Threaded Differential Fuzz Worker Pool (Quick / Full / Lazy / ExecSem)
+ * ============================================================================ */
+
+typedef struct {
+    const char *name;
+    uint32_t    flag;
+} ModeSpec;
+
+typedef struct {
+    uint32_t          total_progs;
+    uint64_t          seed;
+    int               only_prog;
+    volatile uint32_t next_idx;
+    volatile uint32_t failures;
+    pthread_mutex_t   io_lock;
+    uint64_t          total_runs;
+    uint64_t          total_cow;
+    uint64_t          total_sys;
+    uint64_t          sem_checks;
+    uint64_t          exit_hist[8];
+    uint64_t          ver_hist[4];
+} FuzzShared;
+
+static void *fuzz_worker(void *arg) {
+    FuzzShared *sh = (FuzzShared *)arg;
+    static const ModeSpec modes[] = {
+        { "Quick", TRJITT_HOST_FLAG_QUICK },
+        { "Full",  0U                     },
+#if defined(__x86_64__)
+        { "Lazy",  TRJITT_HOST_FLAG_LAZY  },
+#endif
+    };
+    const size_t n_modes = sizeof(modes) / sizeof(modes[0]);
+
+    FuzzProg  *p  = (FuzzProg *)calloc(1, sizeof(*p));
+    ExecWorld *rw = (ExecWorld *)calloc(1, sizeof(*rw));
+    ExecWorld *gw = (ExecWorld *)calloc(1, sizeof(*gw));
+    if (!p || !rw || !gw) abort();
+
+    uint64_t loc_runs = 0ULL, loc_cow = 0ULL, loc_sys = 0ULL, loc_sem = 0ULL;
+    uint64_t loc_exits[8] = {0}, loc_vers[4] = {0};
+
+    for (;;) {
+        if (__atomic_load_n(&sh->failures, __ATOMIC_RELAXED) != 0U) break;
+        uint32_t idx = __atomic_fetch_add(&sh->next_idx, 1U, __ATOMIC_RELAXED);
+        if (idx >= sh->total_progs) break;
+        if (sh->only_prog >= 0 && (int)idx != sh->only_prog) continue;
+
+        generate_prog(p, idx, sh->seed);
+        loc_vers[p->sbpf_ver & 3U]++;
+
+        /* Probe full budget on C reference interpreter to determine `used_cu` for the 0..max CU sweep. */
+        int64_t probe_max = ((idx % 32U) == 0U) ? 1600 : 400;
+        init_world(rw, p, probe_max, MUT_NONE);
+        ExecSummary full_ref = run_ref_interp(p, rw);
+        int64_t used_cu = probe_max - full_ref.cu;
+        if (used_cu < 0) used_cu = 0;
+
+        int64_t budgets[64];
+        size_t n_budgets = 0U;
+        if (idx < 64U || (idx % 256U) == 0U) {
+            /* Exhaustive unit-by-unit CU sweep `0 .. min(used_cu + 2, 62)`! */
+            int64_t lim = used_cu + 2;
+            if (lim > 62) lim = 62;
+            for (int64_t b = 0; b <= lim; b++) budgets[n_budgets++] = b;
+            if (used_cu + 2 > lim) budgets[n_budgets++] = used_cu + 2;
+        } else {
+            budgets[n_budgets++] = 0;
+            budgets[n_budgets++] = 1;
+            if (used_cu > 3) budgets[n_budgets++] = used_cu / 3;
+            if (used_cu > 1) budgets[n_budgets++] = (used_cu * 2) / 3;
+            if (used_cu > 0) budgets[n_budgets++] = used_cu - 1;
+            budgets[n_budgets++] = used_cu + 4;
+        }
+
+        TrjittHostProgram *compiled[4] = {NULL, NULL, NULL, NULL};
+        int compile_bad = 0;
+        for (size_t m = 0U; m < n_modes; m++) {
+            TrjittHostConfig cfg = {
+                .text_vaddr       = p->text_vaddr,
+                .max_call_depth   = p->max_depth,
+                .stack_frame_size = FRAME_SIZE,
+                .flags            = modes[m].flag
+            };
+            int64_t rc = trjitt_host_compile_with_config(
+                p->code, (uint64_t)p->n_slots * 8ULL, 0ULL, p->sbpf_ver, &cfg, &compiled[m]);
+            if (rc != 0) {
+                pthread_mutex_lock(&sh->io_lock);
+                if (__atomic_fetch_add(&sh->failures, 1U, __ATOMIC_RELAXED) < 5U) {
+                    fprintf(stderr, "COMPILE FAIL prog=%u ver=v%u mode=%s slots=%u rc=%" PRId64 "\n",
+                            idx, p->sbpf_ver, modes[m].name, p->n_slots, rc);
+                }
+                pthread_mutex_unlock(&sh->io_lock);
+                compile_bad = 1;
+                break;
+            }
+        }
+
+        /* Stratified 4-way check against formal Lean `TRJITT_HOST_FLAG_EXEC_SEMANTICS`. */
+        TrjittHostProgram *sem_prog = NULL;
+        if (!compile_bad && (idx % 64U) == 0U) {
+            TrjittHostConfig scfg = {
+                .text_vaddr       = p->text_vaddr,
+                .max_call_depth   = p->max_depth,
+                .stack_frame_size = FRAME_SIZE,
+                .flags            = TRJITT_HOST_FLAG_EXEC_SEMANTICS
+            };
+            if (trjitt_host_compile_with_config(
+                    p->code, (uint64_t)p->n_slots * 8ULL, 0ULL, p->sbpf_ver, &scfg, &sem_prog) != 0) {
+                pthread_mutex_lock(&sh->io_lock);
+                fprintf(stderr, "EXEC_SEMANTICS PREPARE FAIL prog=%u ver=v%u\n", idx, p->sbpf_ver);
+                pthread_mutex_unlock(&sh->io_lock);
+                __atomic_fetch_add(&sh->failures, 1U, __ATOMIC_RELAXED);
+                compile_bad = 1;
+            }
+        }
+
+        if (!compile_bad) {
+            int use_rm_wrap = ((idx & 7U) == 0U) && !p->heap_cow && !p->flat_input_cow;
+            for (size_t bi = 0U; bi < n_budgets; bi++) {
+                int64_t cu = budgets[bi];
+                init_world(rw, p, cu, MUT_NONE);
+                ExecSummary ref = run_ref_interp(p, rw);
+                if (ref.exit_code < 8U) loc_exits[ref.exit_code]++;
+                loc_cow += rw->cow_faults;
+                loc_sys += rw->sys_calls;
+
+                if (sem_prog != NULL && (bi == 0U || bi + 1U == n_budgets || bi == n_budgets / 2U)) {
+                    char why[160] = {0};
+                    init_world(gw, p, cu, MUT_NONE);
+                    ExecSummary sem = run_jit_prog(sem_prog, p, gw, 0);
+                    loc_sem++;
+                    if (!compare_outcomes(p, &ref, rw, &sem, gw, why, sizeof(why))) {
+                        pthread_mutex_lock(&sh->io_lock);
+                        if (__atomic_fetch_add(&sh->failures, 1U, __ATOMIC_RELAXED) < 5U) {
+                            fprintf(stderr, "MISMATCH prog=%u ver=v%u mode=ExecSem cu=%" PRId64 ": %s\n",
+                                    idx, p->sbpf_ver, cu, why);
+                        }
+                        pthread_mutex_unlock(&sh->io_lock);
+                        break;
+                    }
+                }
+
+                for (size_t m = 0U; m < n_modes; m++) {
+                    char why[160] = {0};
+                    init_world(gw, p, cu, MUT_NONE);
+                    ExecSummary got = run_jit_prog(compiled[m], p, gw, use_rm_wrap);
+                    loc_runs++;
+                    if (!compare_outcomes(p, &ref, rw, &got, gw, why, sizeof(why))) {
+                        pthread_mutex_lock(&sh->io_lock);
+                        if (__atomic_fetch_add(&sh->failures, 1U, __ATOMIC_RELAXED) < 5U) {
+                            fprintf(stderr, "MISMATCH prog=%u ver=v%u mode=%s cu=%" PRId64 ": %s\n",
+                                    idx, p->sbpf_ver, modes[m].name, cu, why);
+                        }
+                        pthread_mutex_unlock(&sh->io_lock);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (sem_prog != NULL) trjitt_host_free(sem_prog);
+        for (size_t m = 0U; m < n_modes; m++) {
+            if (compiled[m] != NULL) trjitt_host_free(compiled[m]);
+        }
+    }
+
+    pthread_mutex_lock(&sh->io_lock);
+    sh->total_runs += loc_runs;
+    sh->total_cow  += loc_cow;
+    sh->total_sys  += loc_sys;
+    sh->sem_checks += loc_sem;
+    for (size_t i = 0; i < 8U; i++) sh->exit_hist[i] += loc_exits[i];
+    for (size_t i = 0; i < 4U; i++) sh->ver_hist[i]  += loc_vers[i];
+    pthread_mutex_unlock(&sh->io_lock);
+
+    free(p);
+    free(rw);
+    free(gw);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    uint32_t programs = 50000U;
+    uint64_t seed     = UINT64_C(0x20261225A11CE001);
+    uint32_t threads  = 0U;
+    int      only_idx = -1;
+    int      self_mut = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--self-test-mutations") == 0) {
+            self_mut = 1;
+        } else if (strcmp(argv[i], "--programs") == 0 && i + 1 < argc) {
+            programs = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            seed = strtoull(argv[++i], NULL, 0);
+        } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            threads = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+            only_idx = atoi(argv[++i]);
+        } else {
+            fprintf(stderr,
+                    "usage: %s [--self-test-mutations] [--programs N] [--seed S] [--threads T] [--only IDX]\n",
+                    argv[0]);
+            return 1;
+        }
+    }
+
+    if (self_mut) {
+        return run_self_test_mutations();
+    }
+
+    if (threads == 0U) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        threads = (ncpu > 1L) ? (uint32_t)ncpu : 4U;
+        if (threads > 16U) threads = 16U;
+    }
+    if (only_idx >= 0) {
+        if ((uint32_t)only_idx >= programs) programs = (uint32_t)only_idx + 1U;
+        threads = 1U;
+    }
+
+    FuzzShared sh;
+    memset(&sh, 0, sizeof(sh));
+    sh.total_progs = programs;
+    sh.seed        = seed;
+    sh.only_prog   = only_idx;
+    pthread_mutex_init(&sh.io_lock, NULL);
+
+    double t0 = monotonic_sec();
+    pthread_t tids[32];
+    memset(tids, 0, sizeof(tids));
+    if (threads > 32U) threads = 32U;
+    for (uint32_t t = 0U; t < threads; t++) {
+        if (pthread_create(&tids[t], NULL, fuzz_worker, &sh) != 0) {
+            fprintf(stderr, "diff_fuzz_gate: pthread_create failed\n");
+            return 1;
+        }
+    }
+    for (uint32_t t = 0U; t < threads; t++) {
+        (void)pthread_join(tids[t], NULL);
+    }
+    pthread_mutex_destroy(&sh.io_lock);
+    double dt = monotonic_sec() - t0;
+
+    printf("diff_fuzz_gate: progs=%u (v0=%" PRIu64 " v1=%" PRIu64 " v2=%" PRIu64 " v3=%" PRIu64 ") "
+           "jit_runs=%" PRIu64 " exec_sem_runs=%" PRIu64 " cow_retries=%" PRIu64 " syscalls=%" PRIu64 " "
+           "exits[ok=%" PRIu64 " ooc=%" PRIu64 " div0=%" PRIu64 " av=%" PRIu64 " depth=%" PRIu64 " "
+           "badcall=%" PRIu64 " abort=%" PRIu64 "] failures=%u in %.2f s\n",
+           programs, sh.ver_hist[0], sh.ver_hist[1], sh.ver_hist[2], sh.ver_hist[3],
+           sh.total_runs, sh.sem_checks, sh.total_cow, sh.total_sys,
+           sh.exit_hist[TRJITT_HOST_EXIT_OK],
+           sh.exit_hist[TRJITT_HOST_EXIT_OOC],
+           sh.exit_hist[TRJITT_HOST_EXIT_DIV_ZERO],
+           sh.exit_hist[TRJITT_HOST_EXIT_ACCESS_VIOL],
+           sh.exit_hist[TRJITT_HOST_EXIT_CALL_DEPTH],
+           sh.exit_hist[TRJITT_HOST_EXIT_INVALID_CALL],
+           sh.exit_hist[TRJITT_HOST_EXIT_SYSCALL_ABORT],
+           sh.failures, dt);
+
+    if (sh.failures != 0U) return 1;
+    if (only_idx < 0 && programs >= 1000U) {
+        if (!sh.ver_hist[0] || !sh.ver_hist[1] || !sh.ver_hist[2] || !sh.ver_hist[3] ||
+            !sh.exit_hist[TRJITT_HOST_EXIT_OK] || !sh.exit_hist[TRJITT_HOST_EXIT_OOC] ||
+            !sh.exit_hist[TRJITT_HOST_EXIT_SYSCALL_ABORT] || !sh.exit_hist[TRJITT_HOST_EXIT_CALL_DEPTH] ||
+            !sh.total_cow || !sh.total_sys || !sh.sem_checks) {
+            fprintf(stderr, "diff_fuzz_gate: insufficient coverage in exit/version/CoW/syscall histogram\n");
+            return 1;
+        }
+    }
+    return 0;
+}

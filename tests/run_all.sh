@@ -74,6 +74,10 @@ bundle() { env -u LEAN_PATH scripts/package_runtime.sh "$OUT/bundle" "$LIB/lible
     env -u LEAN_PATH -u LD_LIBRARY_PATH "$OUT/bin/churn" "$OUT/bundle/lib/libleansvm_jit.$so"; }
 kernel_headers() { python3 scripts/kernel_c.py --check; }
 early_rule() { $LEAN --run tests/EarlyKernel.lean "$OUT/early.txt" && run_c early_kernel "" "$OUT/early.txt"; }
+diff_fuzz() {
+  run_c diff_fuzz_gate "-ftrivial-auto-var-init=zero -Werror=uninitialized -Wall -Wextra -Werror" --self-test-mutations &&
+    "$OUT/bin/diff_fuzz_gate"
+}
 
 corpus='[ -f corpus/mainnet/spl_token.so ]'; nocorpus="no corpus/mainnet (scripts/fetch_mainnet_corpus.py)"
 captured='[ -d "${TEST_ELF:-}" ] && [ -d "${TEST_FIXTURES:-}" ]'; nocaptured="needs TEST_ELF and TEST_FIXTURES"
@@ -90,6 +94,7 @@ c callee_saves ""
 c cold_replay ""
 c compile_callees ""
 c compile_deep ""
+add diff_fuzz_gate "" diff_fuzz
 only "$corpus" "$nocorpus" c exit_while_compiling ""
 c ext_load_fast ""
 c fast_mem ""
@@ -149,7 +154,7 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
 BELONGS=" run_all run_lean lean_ffi clmm_world elf_image kind_host sim_test_util conformance \
  Arm64ImageMem Arm64Pubkey Avx512EncoderVectors EarlyKernel fission_cert_mutations account_roles_conformance \
- mainnet_run_bench simd_batch "   # the last line: benchmarks, not tests
+ mainnet_run_bench simd_batch kind_handover_bench "   # the last line: benchmarks, not tests
 missing=0
 for f in tests/*; do
   n=$(basename "$f"); n=${n%.*}

@@ -106,6 +106,15 @@ theorem winReindexSlotRel_calls {op' op : IrOpView} (h : WinReindexSlotRel op' o
   · rfl
   all_goals rcases hc with hc | hc <;> cases hc
 
+theorem optimizePackedForwardWin_calls (p : PackedIrProg) : KeepsCalls (optimizePackedForwardWin.run p) p :=
+  .of_slots (optimizePackedForwardWin_hdr p) (optimizePackedForwardWin_flow p) fun q hq hc => by
+    obtain ⟨mid, h1, h2⟩ := optimizePackedForwardWin_slotRel p q hq
+    rcases hc with hc | hc
+    · have e := fusedFrameWinSlotRel_calls h2 (.inl hc)
+      exact e.trans (forwardSlotRel_calls h1 (.inl (e ▸ hc)))
+    · have e := forwardSlotRel_calls h1 (.inr hc)
+      exact (fusedFrameWinSlotRel_calls h2 (.inr (by rw [e]; exact hc))).trans e
+
 theorem optimizePackedQuick_calls (p : PackedIrProg) : KeepsCalls (optimizePackedQuick.run p) p :=
   .of_slots (optimizePackedQuick_hdr p) (optimizePackedQuick_flow p) fun q hq hc => by
     obtain ⟨mid, h1, h2⟩ := optimizePackedQuick_slotRel p q hq
@@ -241,9 +250,9 @@ theorem optimizePackedFusedFull_calls (p : PackedIrProg) (hwf : PackedIrWf p) : 
   have w1 := DirectEntries.specialize.wf p hwf
   have h1 := directEntries_calls p
   generalize DirectEntries.specialize.run p = p1 at w1 h1 ⊢
-  have w2 := optimizePackedQuick.wf p1 w1
-  have h2 := (optimizePackedQuick_calls p1).trans h1
-  generalize optimizePackedQuick.run p1 = p2 at w2 h2 ⊢
+  have w2 := optimizePackedForwardWin.wf p1 w1
+  have h2 := (optimizePackedForwardWin_calls p1).trans h1
+  generalize optimizePackedForwardWin.run p1 = p2 at w2 h2 ⊢
   have w3 := chainWindowPass.wf p2 w2
   have h3 := (chainWindowPass_calls p2).trans h2
   generalize chainWindowPass.run p2 = p3 at w3 h3 ⊢
@@ -257,7 +266,7 @@ theorem optimizePackedFusedFull_calls (p : PackedIrProg) (hwf : PackedIrWf p) : 
 -- The statements below compare programs the optimizer returns. Unfolding a stage would make Lean
 -- evaluate it.
 attribute [local irreducible] optimizePackedFusedFull macroAndBranchFusionPass deadDefElimPass
-  chainWindowPass optimizePackedQuick DirectEntries.specialize
+  chainWindowPass optimizePackedForwardWin optimizePackedQuick DirectEntries.specialize
 
 /-- A pass that keeps the header, the slot-wise contracts and every `callx` keeps `TargetIrWf`. -/
 theorem TargetIrWf.of_pass {p' p : PackedIrProg} (h : TargetIrWf p) (hh : SameHeader p' p)

@@ -5446,13 +5446,17 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
               | _ => (acc, false)
             else (acc, false)
           else (acc, false)
-        -- Record all remaining `r0..r10` memory candidate runs (lazily initializing `regRun` on first hit)
+        -- Record all remaining `r0..r10` memory candidate runs (lazily initializing `regRun` on first hit).
+        -- When `enableStackFrameGaps = true` (legacy gapped `v0`), region 2 (`roTbl[2]`/`wrTbl[2]`) has
+        -- `eff_len = 0`, so `r10` accesses stay raw `.ldx`/`.stx` rather than missing to `coldDeopt`.
+        let winBaseOk : Reg → Bool := fun r =>
+          r.toNat < 10 || (r == 10 && !acc.prog.cfg.enableStackFrameGaps)
         let (isWinCand, base, off, wBytes) : Bool × Reg × Int16 × Nat :=
           if loweredFrame || mprot.test cur then (false, 0, 0, 0)
           else match op with
-            | .ldx w _ src off => (src.toNat < 11, src, off, w.bytes.toNat)
-            | .stx w dst _ off => (dst.toNat < 11, dst, off, w.bytes.toNat)
-            | .stImm w dst off _ => (dst.toNat < 11, dst, off, w.bytes.toNat)
+            | .ldx w _ src off => (winBaseOk src, src, off, w.bytes.toNat)
+            | .stx w dst _ off => (winBaseOk dst, dst, off, w.bytes.toNat)
+            | .stImm w dst off _ => (winBaseOk dst, dst, off, w.bytes.toNat)
             | _ => (false, 0, 0, 0)
         let (regRun1, runs1, winPcs1, winRunIds1) :=
           if isWinCand then
@@ -5500,28 +5504,36 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
       (acc, runs, winPcs, winRunIds)
 
 private def assignFusedRunWinsLoop (runs : Array FusedWinRun) :
-    Nat → Nat → ByteArray → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → ByteArray
-  | 0, _, runWin, _, _, _, _, _, _ => runWin
-  | rem + 1, rid, runWin, w0Start, w0End, w0Rid, w1Start, w1End, w1Rid =>
+    Nat → Nat → ByteArray →
+    UInt32 → UInt32 → UInt32 → UInt32 →
+    UInt32 → UInt32 → UInt32 → UInt32 → ByteArray
+  | 0, _, runWin, _, _, _, _, _, _, _, _ => runWin
+  | rem + 1, rid, runWin, w0Start, w0End, w0Cnt, w0Rid, w1Start, w1End, w1Cnt, w1Rid =>
     let r := runs[rid]!
     if r.count ≥ 1 then
       if w0Rid == noFusedRunId || w0End < r.firstPc then
-        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1) r.firstPc r.lastPc rid.toUInt32 w1Start w1End w1Rid
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1)
+          r.firstPc r.lastPc r.count rid.toUInt32 w1Start w1End w1Cnt w1Rid
       else if w1Rid == noFusedRunId || w1End < r.firstPc then
-        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2) w0Start w0End w0Rid r.firstPc r.lastPc rid.toUInt32
-      else if w0Start ≤ w1Start then
-        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1) r.firstPc r.lastPc rid.toUInt32 w1Start w1End w1Rid
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2)
+          w0Start w0End w0Cnt w0Rid r.firstPc r.lastPc r.count rid.toUInt32
+      else if w0Cnt < w1Cnt || (w0Cnt == w1Cnt && w0Start ≤ w1Start) then
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1)
+          r.firstPc r.lastPc r.count rid.toUInt32 w1Start w1End w1Cnt w1Rid
       else
-        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2) w0Start w0End w0Rid r.firstPc r.lastPc rid.toUInt32
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2)
+          w0Start w0End w0Cnt w0Rid r.firstPc r.lastPc r.count rid.toUInt32
     else
-      assignFusedRunWinsLoop runs rem (rid + 1) runWin w0Start w0End w0Rid w1Start w1End w1Rid
+      assignFusedRunWinsLoop runs rem (rid + 1) runWin
+        w0Start w0End w0Cnt w0Rid w1Start w1End w1Cnt w1Rid
 
-/-- Non-evicting LRU 2-slot (`win0`, `win1`) interval coloring over one block's `r0..r10` memory runs.
-    Every run receives `1` (`win0`) or `2` (`win1`) without ever zeroing an earlier overlapping run
-    back to slow `translateLoad`/`translateStore`, and every adjacent pair of overlapping runs is
-    guaranteed opposite window slots. -/
+/-- Non-evicting count-aware LRU 2-slot (`win0`, `win1`) interval coloring over one block's
+    `r0..r10` memory runs. Every run receives `1` (`win0`) or `2` (`win1`) without ever zeroing an
+    earlier overlapping run back to slow `translateLoad`/`translateStore`; when both slots are live,
+    the lower-count slot (tie-broken by older start PC) is displaced so short runs never starve
+    hot multi-access runs. -/
 private def assignFusedRunWins (runs : Array FusedWinRun) : ByteArray :=
-  assignFusedRunWinsLoop runs runs.size 0 (zeroByteArray runs.size) 0 0 noFusedRunId 0 0 noFusedRunId
+  assignFusedRunWinsLoop runs runs.size 0 (zeroByteArray runs.size) 0 0 0 noFusedRunId 0 0 0 noFusedRunId
 
 /-- Pass 2 (ONLY runs on the few candidate PCs `winPcs` when `runs.size > 0`):
     rewrites selected non-`r10` memory accesses to `.fastWin*` IN PLACE (`RC = 1`). -/
@@ -5854,13 +5866,71 @@ private theorem fusedPass_numSlots_eq (quick : Bool) (p : PackedIrProg) :
     rw [DeadStoreAndCopyDce.deadDefElimPass_numSlots_eq, hrel3.hdr.numSlots_eq, acc2.hdr.numSlots_eq, hhdr1.numSlots_eq]
   · rfl
 
-/-- One fused forward RPO walk and local frame/window lowering. No dominator
-    recoloring, backward liveness, dead-definition removal or macro search. -/
-def optimizePackedQuick := fusedPass true
+/-- One fused forward RPO walk and local frame/window lowering (Stage 2 of `OptPreset.full`). -/
+def optimizePackedForwardWin := fusedPass true
+
+theorem optimizePackedForwardWin_numSlots_eq (p : PackedIrProg) :
+    (optimizePackedForwardWin.run p).numSlots = p.numSlots :=
+  fusedPass_numSlots_eq true p
+
+/-- Single linear pass over `p.isLeader` producing `(blockStart, blockEnd)` for `OptPreset.quick`
+    without allocating `pcToBlock`, successor edges, RPO order, or `ExactFlow`. -/
+private def quickBlockBoundsLoop (p : PackedIrProg) :
+    Nat → Nat → Array UInt32 → Array UInt32 → Array UInt32 × Array UInt32
+  | 0, _, starts, ends => (starts, ends)
+  | rem + 1, pc, starts, ends =>
+    if p.isLeader pc then
+      let ends1 := if starts.size > 0 then ends.set! (starts.size - 1) pc.toUInt32 else ends
+      quickBlockBoundsLoop p rem (pc + 1) (starts.push pc.toUInt32) (ends1.push p.numSlots.toUInt32)
+    else
+      quickBlockBoundsLoop p rem (pc + 1) starts ends
+
+@[inline] private def runQuickFrameWinAcc (p : PackedIrProg) (mprot : BitSet)
+    (hsz : p.slots.size = 16 * p.numSlots) : FusedFrameWinAcc p mprot :=
+  let (starts, ends) := quickBlockBoundsLoop p p.numSlots 0 #[] #[]
+  lowerBlocks p starts ends starts.size mprot hsz
+
+private def runOptimizePackedQuickLinear (p : PackedIrProg) : PackedIrProg :=
+  if h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32 then
+    let mprot := buildFusedMacroProt p
+    (runQuickFrameWinAcc p mprot h.1).prog
+  else p
+
+/-- Single-pass linear frame and dual-window lowering for `OptPreset.quick`.
+    Skips CFG construction, `ExactFlow`, forward RPO dataflow, dominator recoloring,
+    backward liveness, dead-definition removal, and macro search. -/
+def optimizePackedQuick : VerifiedPackedPass packedSemantics.runFuel where
+  name       := "optimizePackedQuick"
+  run        := runOptimizePackedQuickLinear
+  entryPc_eq := fun p => by
+    unfold runOptimizePackedQuickLinear
+    split
+    · rename_i h
+      exact (runQuickFrameWinAcc p (buildFusedMacroProt p) h.1).hdr.entryPc_eq
+    · rfl
+  wf         := fun p hwf => by
+    unfold runOptimizePackedQuickLinear
+    split
+    · rename_i h
+      exact (runQuickFrameWinAcc p (buildFusedMacroProt p) h.1).hdr.wf hwf
+    · exact hwf
+  sound      := fun p sys _hsys fuel vm _hentry => by
+    unfold runOptimizePackedQuickLinear
+    split
+    · rename_i h
+      let mprot := buildFusedMacroProt p
+      exact fusedFrameWinAcc_sound p mprot (buildFusedMacroProt_spec p) h.1
+        (runQuickFrameWinAcc p mprot h.1) sys fuel vm
+    · exact OutcomeObsEq.refl _
 
 theorem optimizePackedQuick_numSlots_eq (p : PackedIrProg) :
-    (optimizePackedQuick.run p).numSlots = p.numSlots :=
-  fusedPass_numSlots_eq true p
+    (optimizePackedQuick.run p).numSlots = p.numSlots := by
+  change (runOptimizePackedQuickLinear p).numSlots = p.numSlots
+  unfold runOptimizePackedQuickLinear
+  split
+  · rename_i h
+    exact (runQuickFrameWinAcc p (buildFusedMacroProt p) h.1).hdr.numSlots_eq
+  · rfl
 
 def optimizePackedFused := fusedPass false
 
@@ -5868,6 +5938,8 @@ theorem optimizePackedFused_numSlots_eq (p : PackedIrProg) :
     (optimizePackedFused.run p).numSlots = p.numSlots :=
   fusedPass_numSlots_eq false p
 
+#trjitt_verify_axioms optimizePackedForwardWin
+#trjitt_verify_axioms optimizePackedForwardWin_numSlots_eq
 #trjitt_verify_axioms optimizePackedQuick
 #trjitt_verify_axioms optimizePackedQuick_numSlots_eq
 
@@ -5954,7 +6026,7 @@ theorem eliminateAndFuse_eq (p : PackedIrProg) : eliminateAndFuse p = runMacroAn
     run when a second base dies, and can widen a singleton across disjoint
     input regions. The standalone hoisting pass remains available for clients
     with different entry and mapping policies. -/
-def fullWindows := VerifiedPackedPass.compose optimizePackedQuick chainWindowPass
+def fullWindows := VerifiedPackedPass.compose optimizePackedForwardWin chainWindowPass
 
 private def fullSpec :=
   VerifiedPackedPass.compose
@@ -5977,7 +6049,7 @@ theorem optimizePackedFusedFull_numSlots_eq (p : PackedIrProg) :
     (optimizePackedFusedFull.run p).numSlots = p.numSlots := by
   dsimp only [optimizePackedFusedFull, runFull, fullSpec, fullWindows, VerifiedPackedPass.compose]
   rw [macroAndBranchFusionPass_numSlots_eq, deadDefElimPass_numSlots_eq,
-    chainWindowPass_numSlots_eq, optimizePackedQuick_numSlots_eq]
+    chainWindowPass_numSlots_eq, optimizePackedForwardWin_numSlots_eq]
   rfl
 
 #trjitt_verify_axioms runFull_eq_shared
@@ -6284,36 +6356,76 @@ private theorem runOptimizePackedFused_quick_hdr (p : PackedIrProg) :
       acc2.hdr.slotsSz_eq.trans hhdr1.slotsSz_eq⟩
   · exact ProgHeaderEq.refl p
 
-theorem optimizePackedQuick_hdr (p : PackedIrProg) : ProgHeaderEq (optimizePackedQuick.run p) p :=
+theorem optimizePackedForwardWin_hdr (p : PackedIrProg) :
+    ProgHeaderEq (optimizePackedForwardWin.run p) p :=
   runOptimizePackedFused_quick_hdr p
+
+theorem optimizePackedForwardWin_frameOps (p : PackedIrProg)
+    (q : Nat) (hq : q < p.numSlots)
+    (hf : FrameOpOk p.version p.cfg (p.getSlot q)) :
+    FrameOpOk p.version p.cfg ((optimizePackedForwardWin.run p).getSlot q) :=
+  runOptimizePackedFused_quick_frame p q hq hf
+
+theorem optimizePackedForwardWin_version_eq (p : PackedIrProg) :
+    (optimizePackedForwardWin.run p).version = p.version :=
+  (runOptimizePackedFused_quick_spec true rfl p).1
+
+theorem optimizePackedForwardWin_slotRel (p : PackedIrProg) (q : Nat) (hq : q < p.numSlots) :
+    ∃ mid, ForwardSlotRel mid (p.getSlot q) ∧
+      FusedFrameWinSlotRel ((optimizePackedForwardWin.run p).getSlot q) mid :=
+  (runOptimizePackedFused_quick_spec true rfl p).2 q hq
+
+theorem optimizePackedQuick_hdr (p : PackedIrProg) : ProgHeaderEq (optimizePackedQuick.run p) p := by
+  change ProgHeaderEq (runOptimizePackedQuickLinear p) p
+  unfold runOptimizePackedQuickLinear
+  split
+  · rename_i h
+    exact (runQuickFrameWinAcc p (buildFusedMacroProt p) h.1).hdr
+  · exact ProgHeaderEq.refl p
 
 /-- The quick pipeline emits unchecked frame accesses only for fixed-frame programs and only
     inside the current frame. -/
 theorem optimizePackedQuick_frameOps (p : PackedIrProg)
     (q : Nat) (hq : q < p.numSlots)
     (hf : FrameOpOk p.version p.cfg (p.getSlot q)) :
-    FrameOpOk p.version p.cfg ((optimizePackedQuick.run p).getSlot q) :=
-  runOptimizePackedFused_quick_frame p q hq hf
+    FrameOpOk p.version p.cfg ((optimizePackedQuick.run p).getSlot q) := by
+  change FrameOpOk p.version p.cfg ((runOptimizePackedQuickLinear p).getSlot q)
+  unfold runOptimizePackedQuickLinear
+  split
+  · rename_i h
+    let acc := runQuickFrameWinAcc p (buildFusedMacroProt p) h.1
+    rcases acc.frameOk q with h2 | h2
+    · rw [h2]; exact hf
+    · exact h2
+  · exact hf
 
 theorem optimizePackedQuick_version_eq (p : PackedIrProg) :
     (optimizePackedQuick.run p).version = p.version :=
-  (runOptimizePackedFused_quick_spec true rfl p).1
+  (optimizePackedQuick_hdr p).version_eq
 
-/-- Every slot of the quick pipeline's output is the forward transducer's image of the input
-    slot, then lowered by the frame and window pass. -/
+/-- Every slot of the quick pipeline's output is lowered directly by the frame and window pass. -/
 theorem optimizePackedQuick_slotRel (p : PackedIrProg) (q : Nat) (hq : q < p.numSlots) :
     ∃ mid, ForwardSlotRel mid (p.getSlot q) ∧
-      FusedFrameWinSlotRel ((optimizePackedQuick.run p).getSlot q) mid :=
-  (runOptimizePackedFused_quick_spec true rfl p).2 q hq
+      FusedFrameWinSlotRel ((optimizePackedQuick.run p).getSlot q) mid := by
+  refine ⟨p.getSlot q, ForwardSlotRel.refl _, ?_⟩
+  change FusedFrameWinSlotRel ((runOptimizePackedQuickLinear p).getSlot q) (p.getSlot q)
+  unfold runOptimizePackedQuickLinear
+  split
+  · rename_i h
+    exact (runQuickFrameWinAcc p (buildFusedMacroProt p) h.1).slotRel q hq
+  · exact Or.inl rfl
 
 /-- The full pipeline is its five stages in order. -/
 theorem optimizePackedFusedFull_run_eq (p : PackedIrProg) :
     optimizePackedFusedFull.run p =
       macroAndBranchFusionPass.run (deadDefElimPass.run
-        (chainWindowPass.run (optimizePackedQuick.run (DirectEntries.specialize.run p)))) := by
+        (chainWindowPass.run (optimizePackedForwardWin.run (DirectEntries.specialize.run p)))) := by
   (dsimp only [optimizePackedFusedFull, runFull, fullSpec, fullWindows, VerifiedPackedPass.compose]) <;> rfl
 
 #trjitt_verify_axioms fusedForwardSpec_rewriteOp_rel
+#trjitt_verify_axioms optimizePackedForwardWin_version_eq
+#trjitt_verify_axioms optimizePackedForwardWin_frameOps
+#trjitt_verify_axioms optimizePackedForwardWin_slotRel
 #trjitt_verify_axioms optimizePackedQuick_version_eq
 #trjitt_verify_axioms optimizePackedQuick_frameOps
 #trjitt_verify_axioms optimizePackedQuick_slotRel
@@ -6523,18 +6635,23 @@ private def witnessR10StackArgAnd3WayProg : PackedIrProg :=
     .exit
   ] [0]
 
-private def witnessR10StackArgAnd3WayQuick : PackedIrProg :=
+private def witnessR10StackArgAnd3WayFwd : PackedIrProg :=
+  optimizePackedForwardWin.run witnessR10StackArgAnd3WayProg
+
+private def witnessR10StackArgLinearQuick : PackedIrProg :=
   optimizePackedQuick.run witnessR10StackArgAnd3WayProg
 
 set_option maxRecDepth 8192 in
 theorem witness_r10_stack_arg_and_3way_wins :
-    witnessR10StackArgAnd3WayQuick.getSlot 0 = .fastFrameStoreReg .b8 1 (-8) ∧
-    witnessR10StackArgAnd3WayQuick.getSlot 1 = .fastWinLoad 0 .b8 4 6 0 0 ∧
-    witnessR10StackArgAnd3WayQuick.getSlot 2 = .fastWinLoad 1 .b8 5 7 0 0 ∧
-    witnessR10StackArgAnd3WayQuick.getSlot 3 = .fastWinStoreReg 0 .b8 10 4 0 0 ∧
-    witnessR10StackArgAnd3WayQuick.getSlot 6 = .fastWinStoreReg 0 .b8 10 5 8 8 ∧
-    witnessR10StackArgAnd3WayQuick.getSlot 7 = .fastWinLoad 0 .b8 8 6 8 8 ∧
-    witnessR10StackArgAnd3WayQuick.getSlot 8 = .fastWinLoad 1 .b8 9 7 8 8 := by
+    witnessR10StackArgAnd3WayFwd.getSlot 0 = .fastFrameStoreReg .b8 1 (-8) ∧
+    witnessR10StackArgAnd3WayFwd.getSlot 1 = .fastWinLoad 0 .b8 4 6 0 0 ∧
+    witnessR10StackArgAnd3WayFwd.getSlot 2 = .fastWinLoad 1 .b8 5 7 0 0 ∧
+    witnessR10StackArgAnd3WayFwd.getSlot 3 = .fastWinStoreReg 0 .b8 10 4 0 0 ∧
+    witnessR10StackArgAnd3WayFwd.getSlot 6 = .fastWinStoreReg 0 .b8 10 5 8 8 ∧
+    witnessR10StackArgAnd3WayFwd.getSlot 7 = .fastWinLoad 0 .b8 8 6 8 8 ∧
+    witnessR10StackArgAnd3WayFwd.getSlot 8 = .fastWinLoad 1 .b8 9 7 8 8 ∧
+    witnessR10StackArgLinearQuick.getSlot 0 = .fastFrameStoreReg .b8 1 (-8) ∧
+    witnessR10StackArgLinearQuick.getSlot 3 = .fastWinStoreReg 0 .b8 10 4 0 0 := by
   decide
 
 /-- **Witness 5 (`v1`/`v2` Dynamic Stack Frame `[r10 + off]` Coalescing Across `.frameBump`):**
@@ -6553,15 +6670,22 @@ private def witnessV1DynStackWinProg : PackedIrProg :=
       .exit
     ] [0]) with version := .v1 }
 
+private def witnessV1DynStackWinFwd : PackedIrProg :=
+  optimizePackedForwardWin.run witnessV1DynStackWinProg
+
 private def witnessV1DynStackWinQuick : PackedIrProg :=
   optimizePackedQuick.run witnessV1DynStackWinProg
 
 set_option maxRecDepth 8192 in
 theorem witness_v1_dyn_stack_win :
+    witnessV1DynStackWinFwd.getSlot 0 = .frameBump (-32) ∧
+    witnessV1DynStackWinFwd.getSlot 1 = .fastWinStoreReg 0 .b8 10 1 0 0 ∧
+    witnessV1DynStackWinFwd.getSlot 2 = .fastWinStoreReg 0 .b8 10 2 8 8 ∧
+    witnessV1DynStackWinFwd.getSlot 3 = .alu64Reg .mov 0 1 ∧
+    witnessV1DynStackWinFwd.getSlot 4 = .fastWinLoad 0 .b8 4 10 16 16 ∧
+    witnessV1DynStackWinFwd.getSlot 6 = .frameBump 32 ∧
     witnessV1DynStackWinQuick.getSlot 0 = .frameBump (-32) ∧
-    witnessV1DynStackWinQuick.getSlot 1 = .fastWinStoreReg 0 .b8 10 1 0 0 ∧
-    witnessV1DynStackWinQuick.getSlot 2 = .fastWinStoreReg 0 .b8 10 2 8 8 ∧
-    witnessV1DynStackWinQuick.getSlot 3 = .alu64Reg .mov 0 1 ∧
+    witnessV1DynStackWinQuick.getSlot 3 = .fastWinLoad 0 .b8 0 10 0 0 ∧
     witnessV1DynStackWinQuick.getSlot 4 = .fastWinLoad 0 .b8 4 10 16 16 ∧
     witnessV1DynStackWinQuick.getSlot 6 = .frameBump 32 := by
   decide

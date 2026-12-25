@@ -89,6 +89,15 @@ theorem _root_.Trjitt.Backend.Reach.HeadsWf.of_hdr {p' p : PackedIrProg} (F : He
   F.of_slots hwf h.numSlots_eq h.entryPc_eq (by rw [h.leaders_eq]; exact F.bits)
     (fun i hi hl => F.leader hi (by rwa [h.isLeader_eq] at hl)) hs
 
+theorem optimizePackedForwardWin_flow (p : PackedIrProg) (q : Nat) (hq : q < p.numSlots) :
+    FlowSub ((optimizePackedForwardWin.run p).getSlot q) (p.getSlot q) := by
+  obtain ⟨mid, h1, h2⟩ := optimizePackedForwardWin_slotRel p q hq
+  exact (fusedFrameWinSlotRel_flow h2).trans (forwardSlotRel_flow h1)
+
+theorem optimizePackedForwardWin_heads (p : PackedIrProg) (hwf : PackedIrWf p) (F : HeadsWf p) :
+    HeadsWf (optimizePackedForwardWin.run p) :=
+  F.of_hdr hwf (optimizePackedForwardWin_hdr p) (optimizePackedForwardWin_flow p)
+
 theorem optimizePackedQuick_flow (p : PackedIrProg) (q : Nat) (hq : q < p.numSlots) :
     FlowSub ((optimizePackedQuick.run p).getSlot q) (p.getSlot q) := by
   obtain ⟨mid, h1, h2⟩ := optimizePackedQuick_slotRel p q hq

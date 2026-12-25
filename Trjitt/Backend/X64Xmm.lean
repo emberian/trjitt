@@ -1,5 +1,6 @@
 import Trjitt.Backend.WindowEdges
 import Trjitt.Backend.HostSim
+import Trjitt.Backend.MachPlanBounds
 
 /-! # What the x86-64 emitter keeps in vector registers
 
@@ -278,6 +279,140 @@ def walkSlots (ir : PackedIrProg) (stop : Nat) : Nat → Nat → Live → List M
     match r.2 with
     | some m => walkSlots ir stop k (pc + op.slotStride) r.1 (m :: ms)
     | none => walkSlots ir stop k (pc + op.slotStride) r.1 ms
+
+/-- Unboxed raw-word filter identifying slots where `L.slot pc (ir.getSlot pc) = (L, none)`
+    without decoding or boxing an `IrOpView`. -/
+@[inline] private def rawIdleSlot (lo : UInt64) (L : Live) : Bool :=
+  if L.wins.isEmpty && L.copies.isEmpty then
+    IrOpView.byte0 lo != 22
+  else
+    let dst := IrOpView.byte2 lo
+    match IrOpView.byte0 lo with
+    | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 25 => dst < 10 && winsKept (IrOpView.regBit dst) L.wins
+    | 21 => L.copies.isEmpty && dst < 10 && winsKept (IrOpView.regBit dst) L.wins
+    | 11 | 12 | 13 | 14 | 19 => true
+    | _ => false
+
+private theorem winsKept_zero : ∀ ws : List Window, winsKept 0 ws = true
+  | [] => rfl
+  | _ :: ws => by simp [winsKept, winsKept_zero ws]
+
+private theorem copiesKept_eq_true (op : IrOpView) (cs : List Copy)
+    (h10 : (op.defRegMask &&& IrOpView.regBit 10 == 0) = true)
+    (hm : (match op with
+      | .stx .. | .stImm .. | .callImm .. | .callReg .. | .callSyscall .. | .exit | .ja .. => false
+      | .fastWinStoreReg .. | .fastWinStoreImm .. | .macroOp .winStorePair64 .. => false
+      | .fastFrameStoreImm .. | .fastFrameStoreReg .. => false
+      | _ => true) = true) :
+    copiesKept op cs = true := by
+  induction cs with
+  | nil => rfl
+  | cons c cs ih =>
+    have hk : keptOp c.off op = true := by
+      cases op with
+      | macroOp k =>
+        cases k <;> first | (cases hm; done) | simp [keptOp, h10]
+      | _ => first | (cases hm; done) | simp [keptOp, h10]
+    simp [copiesKept, hk, ih]
+
+private theorem regBit_lt10_facts {dst : UInt8} (h : dst < 10) :
+    (IrOpView.regBit dst &&& IrOpView.regBit 10 == 0) = true ∧ (dst != 10) = true := by
+  have hfin : ∀ i : Fin 10,
+      (IrOpView.regBit (UInt8.ofNat i.val) &&& IrOpView.regBit 10 == 0) = true ∧
+      (UInt8.ofNat i.val != 10) = true := by decide
+  have hlt : dst.toNat < 10 := UInt8.lt_iff_toNat_lt.mp h
+  simpa [UInt8.ofNat_toNat] using hfin ⟨dst.toNat, hlt⟩
+
+private theorem rawIdleSlot_spec {lo hi : UInt64} (pc : Nat) (L : Live)
+    (h : rawIdleSlot lo L = true) :
+    L.slot pc (IrOpView.decodeSlot lo hi) = (L, none) := by
+  unfold rawIdleSlot at h
+  by_cases he : (L.wins.isEmpty && L.copies.isEmpty) = true
+  · rw [ite_eq_left he] at h
+    have hne : IrOpView.byte0 lo ≠ 22 := bne_iff_ne.mp h
+    have hnot22 : ∀ w src off, IrOpView.decodeSlot lo hi ≠ .fastFrameStoreReg w src off := by
+      unfold IrOpView.decodeSlot
+      generalize IrOpView.byte0 lo = t at hne
+      split <;> intro w src off heq <;> first | exact False.elim (hne rfl) | cases heq
+    unfold Live.slot
+    rw [ite_eq_left he]
+    split
+    · rename_i src off heq
+      exact False.elim (hnot22 .b8 src off heq)
+    · rfl
+  · rw [ite_eq_right he] at h
+    have hef : (L.wins.isEmpty && L.copies.isEmpty) = false := Bool.eq_false_iff.mpr he
+    unfold IrOpView.decodeSlot
+    split at h
+    case h_15 => cases h
+    case h_9 =>
+      rename_i htag
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      obtain ⟨⟨hce, hdst⟩, hwk⟩ := h
+      obtain ⟨hno10, _⟩ := regBit_lt10_facts hdst
+      have hnil : L.copies = [] := List.isEmpty_iff.mp hce
+      rw [htag]; dsimp only
+      simp only [Live.slot, hef, Bool.false_eq_true, ↓reduceIte, carries, Bool.not_true,
+        Live.drop, IrOpView.defRegMask, hwk]
+      rw [copiesKept_eq_true _ L.copies (by simp [IrOpView.defRegMask, hno10]) rfl]
+      cases memWidthOfU8 (IrOpView.byte1 lo) <;> simp [hnil]
+    case h_10 | h_11 | h_12 | h_13 | h_14 =>
+      rename_i htag
+      rw [htag]; dsimp only
+      simp only [Live.slot, hef, Bool.false_eq_true, ↓reduceIte, carries, Bool.not_true,
+        Live.drop, IrOpView.defRegMask, winsKept_zero]
+      rw [copiesKept_eq_true _ L.copies (by dsimp only [IrOpView.defRegMask]; decide) rfl]
+      rfl
+    all_goals
+      rename_i htag
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      obtain ⟨hdst, hwk⟩ := h
+      obtain ⟨hno10, hne10⟩ := regBit_lt10_facts hdst
+      rw [htag]; dsimp only
+      simp only [Live.slot, hef, Bool.false_eq_true, ↓reduceIte, carries, hne10, Bool.not_true,
+        Live.drop, IrOpView.defRegMask, hwk]
+      rw [copiesKept_eq_true _ L.copies (by simp [IrOpView.defRegMask, hno10]) rfl]
+      rfl
+
+private def walkSlotsFast (ir : PackedIrProg) (stop : Nat) :
+    Nat → Nat → Live → List Mark → Live × List Mark
+  | 0, _, L, ms => (L, ms)
+  | k + 1, pc, L, ms => if stop ≤ pc then (L, ms) else
+    let lo := rawLoAt ir pc
+    if rawIdleSlot lo L then
+      walkSlotsFast ir stop k (pc + rawStrideOf lo) L ms
+    else
+      let op := ir.getSlot pc
+      let r := L.slot pc op
+      match r.2 with
+      | some m => walkSlotsFast ir stop k (pc + op.slotStride) r.1 (m :: ms)
+      | none => walkSlotsFast ir stop k (pc + op.slotStride) r.1 ms
+
+@[csimp] theorem walkSlots_eq_fast : @walkSlots = @walkSlotsFast := by
+  funext ir stop k pc L ms
+  induction k generalizing pc L ms with
+  | zero => rfl
+  | succ k ih =>
+    unfold walkSlots walkSlotsFast
+    by_cases hstop : stop ≤ pc
+    · simp [hstop]
+    · simp only [hstop, ↓reduceIte]
+      by_cases hidle : rawIdleSlot (rawLoAt ir pc) L = true
+      · rw [ite_eq_left hidle, rawStrideOf_rawLoAt]
+        have hsl : L.slot pc (ir.getSlot pc) = (L, none) := by
+          rw [rawLoAt_eq_getSlotRaw] at hidle
+          unfold PackedIrProg.getSlot
+          cases hr : ir.getSlotRaw pc with
+          | mk lo hi =>
+            rw [hr] at hidle
+            exact rawIdleSlot_spec pc L hidle
+        rw [hsl]
+        dsimp only
+        exact ih _ _ _
+      · rw [ite_eq_right hidle]
+        split <;> exact ih _ _ _
+
+#trjitt_verify_axioms walkSlots_eq_fast
 
 /-- Over slice `sl`. -/
 def walkSlice (ir : PackedIrProg) (blk : MachBlock) (r : Live × List Mark) (sl : MachSlice) : Live × List Mark :=

@@ -170,9 +170,17 @@ theorem directEntries_operandWf (p : PackedIrProg) (h : OperandWf p) :
     OperandWf (DirectEntries.specialize.run p) :=
   fun pc hpc => h pc hpc
 
-/-- Stage 2 (`optimizePackedQuick`): copy propagation, affine-origin propagation, spill
-    forwarding and redundant frame-store elimination in one forward walk, then frame and
-    window lowering. -/
+/-- Stage 2 of `OptPreset.full` (`optimizePackedForwardWin`): copy propagation, affine-origin
+    propagation, spill forwarding and redundant frame-store elimination in one forward walk, then
+    frame and window lowering. -/
+theorem optimizePackedForwardWin_operandWf (p : PackedIrProg) (h : OperandWf p) :
+    OperandWf (optimizePackedForwardWin.run p) :=
+  OperandWf.of_slots (optimizePackedForwardWin_version_eq p) (optimizePackedForwardWin_numSlots_eq p)
+    (fun q hq hok => by
+      obtain ⟨mid, hfwd, hlow⟩ := optimizePackedForwardWin_slotRel p q hq
+      exact fusedFrameWinSlotRel_operandOk hlow _ _ _ (forwardSlotRel_operandOk hfwd _ _ _ hok)) h
+
+/-- Quick preset (`optimizePackedQuick`): single-pass linear frame and window lowering. -/
 theorem optimizePackedQuick_operandWf (p : PackedIrProg) (h : OperandWf p) :
     OperandWf (optimizePackedQuick.run p) :=
   OperandWf.of_slots (optimizePackedQuick_version_eq p) (optimizePackedQuick_numSlots_eq p)
@@ -739,7 +747,7 @@ theorem optimizePackedFusedFull_operandWf (p : PackedIrProg) (h : OperandWf p) :
     OperandWf (optimizePackedFusedFull.run p) := by
   rw [optimizePackedFusedFull_run_eq]
   exact macroAndBranchFusionPass_operandWf _ (deadDefElimPass_operandWf _ (chainWindowPass_operandWf _
-    (optimizePackedQuick_operandWf _ (directEntries_operandWf _ h))))
+    (optimizePackedForwardWin_operandWf _ (directEntries_operandWf _ h))))
 
 /-- **Optimized IR of a verified program is operand-well-formed.** -/
 theorem verifyProgramWithConfig_optimized_operandWf (ver : Version) (text : ByteArray)

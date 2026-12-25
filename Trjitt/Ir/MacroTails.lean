@@ -359,6 +359,11 @@ theorem winReindexSlotRel_fresh {op' op : IrOpView} (h : WinReindexSlotRel op' o
   rcases h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ <;>
     first | exact ho | exact ⟨rfl, rfl⟩
 
+theorem optimizePackedForwardWin_fresh (p : PackedIrProg) (h : Fresh p) : Fresh (optimizePackedForwardWin.run p) := fun q hq => by
+  have hq : q < p.numSlots := by rw [optimizePackedForwardWin_numSlots_eq p] at hq; exact hq
+  obtain ⟨mid, h1, h2⟩ := optimizePackedForwardWin_slotRel p q hq
+  exact fusedFrameWinSlotRel_fresh h2 (forwardSlotRel_fresh h1 (h q hq))
+
 theorem optimizePackedQuick_fresh (p : PackedIrProg) (h : Fresh p) : Fresh (optimizePackedQuick.run p) := fun q hq => by
   have hq : q < p.numSlots := by rw [optimizePackedQuick_numSlots_eq p] at hq; exact hq
   obtain ⟨mid, h1, h2⟩ := optimizePackedQuick_slotRel p q hq
@@ -388,9 +393,9 @@ theorem optimizePackedFusedFull_shape (p : PackedIrProg) (hwf : PackedIrWf p) (h
   have w := DirectEntries.specialize.wf p hwf
   have h : Fresh (DirectEntries.specialize.run p) := fun q hq => h q hq
   generalize DirectEntries.specialize.run p = p at w h ⊢
-  have w := optimizePackedQuick.wf p w
-  have h := optimizePackedQuick_fresh p h
-  generalize optimizePackedQuick.run p = p at w h ⊢
+  have w := optimizePackedForwardWin.wf p w
+  have h := optimizePackedForwardWin_fresh p h
+  generalize optimizePackedForwardWin.run p = p at w h ⊢
   have w := chainWindowPass.wf p w
   have h := chainWindowPass_fresh p h
   generalize chainWindowPass.run p = p at w h ⊢

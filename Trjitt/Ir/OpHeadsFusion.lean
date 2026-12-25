@@ -644,10 +644,10 @@ theorem optimizePackedFusedFull_heads (p : PackedIrProg) (hwf : PackedIrWf p) (h
   have h1 := directEntries_heads p hwf F
   generalize e1 : DirectEntries.specialize.run p = p1 at w1 h1 ⊢
   have n1 : p1.numSlots = p.numSlots := by rw [← e1]; rfl
-  have w2 := optimizePackedQuick.wf p1 w1
-  have h2 := optimizePackedQuick_heads p1 w1 h1
-  have n2 := optimizePackedQuick_numSlots_eq p1
-  generalize optimizePackedQuick.run p1 = p2 at w2 h2 n2 ⊢
+  have w2 := optimizePackedForwardWin.wf p1 w1
+  have h2 := optimizePackedForwardWin_heads p1 w1 h1
+  have n2 := optimizePackedForwardWin_numSlots_eq p1
+  generalize optimizePackedForwardWin.run p1 = p2 at w2 h2 n2 ⊢
   have w3 := chainWindowPass.wf p2 w2
   have h3 := chainWindowPass_heads p2 w2 h2
   have n3 := chainWindowPass_numSlots_eq p2
@@ -662,9 +662,9 @@ theorem optimizePackedFusedFull_heads (p : PackedIrProg) (hwf : PackedIrWf p) (h
 theorem optimizePackedFusedFull_empty (p : PackedIrProg) (hwf : PackedIrWf p) {i : Nat} (hi : i < p.numSlots) :
     ((optimizePackedFusedFull.run p).getSlot i == .empty) = (p.getSlot i == .empty) := by
   rw [optimizePackedFusedFull_run_eq]
-  have w := deadDefElimPass.wf _ (chainWindowPass.wf _ (optimizePackedQuick.wf _ (DirectEntries.specialize.wf p hwf)))
+  have w := deadDefElimPass.wf _ (chainWindowPass.wf _ (optimizePackedForwardWin.wf _ (DirectEntries.specialize.wf p hwf)))
   exact (macroAndBranchFusionPass_empty _ w i).trans ((deadDefElimPass_flow _ i).empty.trans
-    ((chainWindowPass_flow _ i).empty.trans (optimizePackedQuick_flow (DirectEntries.specialize.run p) i hi).empty))
+    ((chainWindowPass_flow _ i).empty.trans (optimizePackedForwardWin_flow (DirectEntries.specialize.run p) i hi).empty))
 
 #trjitt_verify_axioms macroAndBranchFusionPass_heads
 #trjitt_verify_axioms directEntries_heads

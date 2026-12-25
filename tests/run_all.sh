@@ -87,6 +87,7 @@ c block_profile ffi/block_profile.c
 c cache_clock ""
 c callee_saves ""
 c cold_replay ""
+c compile_callees ""
 c compile_deep ""
 only "$corpus" "$nocorpus" c exit_while_compiling ""
 c ext_load_fast ""
@@ -146,7 +147,7 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
 
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
 BELONGS=" run_all run_lean lean_ffi clmm_world elf_image kind_host sim_test_util conformance \
- Arm64ImageMem Arm64Pubkey Avx512EncoderVectors fission_cert_mutations account_roles_conformance \
+ Arm64ImageMem Arm64Pubkey Avx512EncoderVectors EarlyKernel fission_cert_mutations account_roles_conformance \
  mainnet_run_bench simd_batch "   # the last line: benchmarks, not tests
 missing=0
 for f in tests/*; do

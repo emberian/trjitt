@@ -109,6 +109,22 @@ Compile cost of the 106 programs of slot 482,653,434, one thread, verification t
 * **Byte primitives inlined.** `ffi/trjitt_inline.h` goes in front of every generated C file. As calls the slab reads and writes took 4 to 7% of the
   instructions.
 
+### A table copied once for every function
+
+For part of 24 December 2026 x86-64 compiles took time in proportion to a program's length times the number of functions it calls directly. The step that
+writes a prologue's label took a function that still read the emitter's state from before the write. So that state was alive, the table of label
+offsets had two owners, and each write copied all of it. One number read in front of the write removes the copies. Machine code of the three programs is the
+same to the byte in both presets. CPU seconds for a compile through the C interface, one thread, one run, shared machine:
+
+| Program | Functions called | Full before | after | Quick before | after |
+|---|---:|---:|---:|---:|---:|
+| 527,653 slots | 2,157 | 10.2 | 2.5 | 9.5 | 1.6 |
+| 601,084 slots | 2,982 | 14.2 | 1.8 | 14.5 | 1.1 |
+| 931,219 slots | 30 | 3.9 | 4.1 | 3.3 | 3.5 |
+
+`tests/compile_callees.c` compiles two programs with the same blocks, one whose calls all go to one function and one whose calls go to 5,000, and wants
+about the same time for both. Before the change the second took 23 and 36 times as long.
+
 ### Why Full is larger than Quick, and what dropping the difference does
 
 Full's images are 30.2% larger than Quick's, and nearly all of the excess is cold. A branch around a move (`cond ? 1 : 0`, a conditional move,

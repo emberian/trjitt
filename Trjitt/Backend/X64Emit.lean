@@ -1551,8 +1551,10 @@ def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx 
     (s.withCb (fun b => emitJmpRelaxFixup b id), some id)
   let st := match proId? with
     | some pid =>
+      -- Read in front of the write: a function that holds `st` would make `markTargetHere` copy the whole target table.
+      let depthFault := st.targets.directDepthFault
       (st.markTargetHere pid).withCb fun b =>
-        emitX64CalleePrologue ir.version plan.cfg st.targets.directDepthFault b
+        emitX64CalleePrologue ir.version plan.cfg depthFault b
     | none => st
   let st := st.markTargetHere blk.startPc
   let st := st.withCb fun b => b.markPc startPc

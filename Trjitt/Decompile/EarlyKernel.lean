@@ -4,8 +4,8 @@ import Trjitt.Sbpf
 /-!
 # Whether a result that waits may be taken
 
-What a host decides at the turn of a transaction that ran early, in functions of machine words. `scripts/kernel_c.py` puts them into `include/trjitt_early.h` as the Lean compiler
-writes them in C, for a process that has no Lean runtime. They allocate nothing. What the answers mean is `all_take` and `first_take` in `EarlyKernelSound.lean`.
+What a host decides at the turn of a transaction that ran early, in functions of machine words. `Trjitt/Decompile/CKernel.lean` proves a first-order C99 kernel model equal to them and
+`scripts/kernel_c.py` emits `include/trjitt_early.h` from it, for a process that has no Lean runtime. They allocate nothing. What the answers mean is `all_take` and `first_take` in `EarlyKernelSound.lean`.
 
 A *room* is the least and the most that a balance may have been at the start of the run for all of the run's questions about it to be answered as they were.
 A run that sees the balance itself has the room of that one balance.

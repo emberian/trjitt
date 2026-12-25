@@ -647,6 +647,7 @@ import Trjitt.Decompile.EarlyRun
 import Trjitt.Decompile.EarlyHost
 import Trjitt.Decompile.EarlyKernel
 import Trjitt.Decompile.EarlyKernelSound
+import Trjitt.Decompile.CKernel
 import Trjitt.Decompile.TapeRun
 import Trjitt.Decompile.TapeMachine
 import Trjitt.Decompile.TapeKept

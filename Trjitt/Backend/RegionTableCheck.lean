@@ -124,7 +124,7 @@ structure EntryIs (S : Shape) (L : HostLayout) (m : GuestMem) (k : Nat) : Prop w
             ∀ rid, rid ≠ .rodata → (L.ext k).vmAddr.toNat ≠ (flatBase rid).toNat ∨ (getRegion m rid).data.size = 0
   order : ∀ j i i', j < k → L.home j = .ext i → L.home k = .ext i' → i < i' ∨ (i = i' ∧ (m.extRegions[i]!).data.size ≠ 0)
 
-theorem entryB_sound (h : S.Of m) {k : Nat} (hk : k < L.count) (hc : entryB S L k = true) : EntryIs S L m k := by
+theorem entryB_sound (h : S.Of m) {k : Nat} (hc : entryB S L k = true) : EntryIs S L m k := by
   unfold entryB at hc
   simp only [Bool.and_eq_true] at hc
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨c1, c2⟩, c3⟩, c4⟩, c5⟩, c6⟩, c7⟩, c8⟩, c9⟩ := hc
@@ -206,7 +206,7 @@ theorem tableB_sound (h : S.Of m) (hc : tableB S L = true) : TableOk L m ∧ Reg
   rw [Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, every_iff, every_iff, decide_eq_true_eq, List.all_eq_true] at hc
   obtain ⟨⟨⟨⟨c1, c2⟩, c3⟩, c4⟩, c5⟩ := hc
   have R := Shape.regionsB_sound h c1
-  have E : ∀ k, k < L.count → EntryIs S L m k := fun k hk => entryB_sound h hk (c2 k hk)
+  have E : ∀ k, k < L.count → EntryIs S L m k := fun k hk => entryB_sound h (c2 k hk)
   have mono : ∀ j k, j ≤ k → k < L.count → (L.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat := by
     intro j k hjk
     induction hjk with

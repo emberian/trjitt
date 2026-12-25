@@ -368,7 +368,7 @@ theorem div_exit {ρ : Nat → UInt64} (hk : s.kind = .divmod) (hlow : ∀ i, i 
 /-- The loop, by induction on the passes that are left. -/
 theorem loop_sound (hl : AllCertified W l) (hbump : bumpOk p = true) (hk : s.kind = .divmod)
     (hp : (ctx W s st R0 m0).Pre) (hok : s.ok R0) (h0 : 0 < bot2 s R0) {f head n1 : Nat} {F0 : Facts} {Ld : T} {H : Sy} {B : Cost}
-    (hH : H.pc = head) (hLd : Ld.under 6 = true) (hfl : B.way.flat = true)
+    (hLd : Ld.under 6 = true) (hfl : B.way.flat = true)
     (hx : explore (env p l s) (some head) (divExit s loopView) (divBack H Ld) (fun _ _ => false) (n1 + 1) true n1 (loopFacts F0 Ld) H = some B) :
     ∀ (c j : Nat) (ρ : Nat → UInt64) (R : Regs) (m : W.Mem), (∀ i, i < 6 → ρ i = args s R0 i) → j + c * n1 ≤ s.bound →
       64 ≤ (ρ 10).toNat + 30 * c → AtHead ρ (top2 s R0) (bot2 s R0) Ld → Lz (Ld.den ρ).toNat (bot2 s R0) → Holds ρ (loopFacts F0 Ld) →
@@ -501,8 +501,7 @@ theorem certDiv_sound (hl : AllCertified W l) {f head n0 n1 : Nat} {cands : Fact
           have e := uniq _ _ _ h0 hd hx
           show (lu.den (args s R0)).toNat + 32 ≤ x
           omega⟩, by rw [eLd]; exact a2, a3⟩
-    have hHpc : H.pc = head := by rw [epc]; exact (Option.some.inj hh).symm
-    refine loop_sound hl hbump hk hp hok h0 hHpc u6 hfl hH.2 3 j (r.env (args s R0)) R m (env_low r _) (by omega) (by omega) ha
+    refine loop_sound hl hbump hk hp hok h0 u6 hfl hH.2 3 j (r.env (args s R0)) R m (env_low r _) (by omega) (by omega) ha
       (by rw [eLd]; exact hd) (loopFacts_hold hF (env_low r _) ha.lu ha.small) ?_ hr2 ?_
     · rw [epc]; exact reach
     · have : ({ way := .loop { u := N, q := P2.nil, lu } B.k B.w B.way } : Cost).eval (fun _ => 0) (loops (args s R0)) (args s R0) =

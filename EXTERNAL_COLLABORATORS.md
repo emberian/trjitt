@@ -195,12 +195,11 @@ A count of blocks is a native evaluation of a check that is proved sound, not a 
 ## 4. Open work
 
 1. **ARM64: branches that do not reach.** In an image over 1 MiB the reach of conditional branches is tested and not proved: an island's stubs are not counted in its budget, and a block longer than an island needs far branches to its stubs. A program with one that does not reach is not compiled (`-7`).
-2. **ARM64: an instance of `VerifiedTarget`** for arbitrary programs of the intermediate form. There is only the statement for every output of the pipelines.
-3. **`Lazy`, `Compact` and 8-lane code, end to end.** The last needs a machine model of AVX-512. ARM64 has no generator for `Lazy` or `Compact`.
-4. **Specialization on real DeFi traffic.** Synthesized traces for more concentrated-liquidity swaps, and for transactions that create, resize or close accounts. Merged trace graphs that are much faster than the programs, and a validator that runs them. Partial evaluation for any trader and not one wallet, in less than seconds, and for Raydium CLMM and Meteora DAMM v2, where it prunes nothing. How the methods relate: [README](README.md#specializing-defi-four-methods-and-how-they-fit-together).
-5. **Speed.** Fang is still faster inside programs ([below](#5-contributors-external-benchmarks--acknowledgments)). Inside Agave, much of the clock is the host's work around inner calls.
-6. **C, Rust and GLSL** around the generated code are trusted and tested, not proved.
-7. **[emberdancer](https://github.com/emberian/emberdancer).** It replays 200 consecutive mainnet slots with `200 / 200` signed bank hashes, on 8 tiles `3.2×` as fast as upstream with compiled programs. How the faster rows were measured, and with what: [README](README.md#in-emberdancer). It has not voted on mainnet. Open there: passing account descriptors through inner calls without copying, and GPU help for hashing and signatures.
+2. **`Lazy`, `Compact` and 8-lane code, end to end.** The last needs a machine model of AVX-512. ARM64 has no generator for `Lazy` or `Compact`.
+3. **Specialization on real DeFi traffic.** Synthesized traces for more concentrated-liquidity swaps, and for transactions that create, resize or close accounts. Merged trace graphs that are much faster than the programs, and a validator that runs them. Partial evaluation for any trader and not one wallet, in less than seconds, and for Raydium CLMM and Meteora DAMM v2, where it prunes nothing. How the methods relate: [README](README.md#specializing-defi-four-methods-and-how-they-fit-together).
+4. **Speed.** Fang is still faster inside programs ([below](#5-contributors-external-benchmarks--acknowledgments)). Inside Agave, much of the clock is the host's work around inner calls.
+5. **C, Rust and GLSL** around the generated code are trusted and tested, not proved.
+6. **[emberdancer](https://github.com/emberian/emberdancer).** It replays 200 consecutive mainnet slots with `200 / 200` signed bank hashes, on 8 tiles `3.2×` as fast as upstream with compiled programs. How the faster rows were measured, and with what: [README](README.md#in-emberdancer). It has not voted on mainnet. Open there: passing account descriptors through inner calls without copying, and GPU help for hashing and signatures.
 
 ---
 

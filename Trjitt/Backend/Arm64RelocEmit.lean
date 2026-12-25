@@ -88,6 +88,12 @@ class EnvOk (C : UInt32 → Prop) (N : Nat) (e : EmitEnv) : Prop where
   stub : ∀ pc, ∀ t ∈ [e.divZeroStubOf pc, e.divOvfStubOf pc, e.avLoadStubOf pc, e.avStoreStubOf pc, e.callDepthStubOf pc, e.invalidCallOf pc, e.syscallAbortOf pc],
     t.toNat < N ∧ C t
 
+instance (priority := low) (e : EmitEnv) : EnvOk (fun _ => True) UInt32.size e where
+  ep t _ := t.toNat_lt
+  blk pc := (e.pcToBlockId pc).toNat_lt
+  near _ _ := trivial
+  stub _ t _ := ⟨t.toNat_lt, trivial⟩
+
 /-- The ids it holds near enough for a `TBZ`. -/
 class BitOk (T : UInt32 → Prop) (e : EmitEnv) : Prop where bit : ∀ pc, e.bitNear (e.pcToBlockId pc) = true → T (e.pcToBlockId pc)
 

@@ -220,6 +220,8 @@ theorem Step.done {y : Cur} {Q : Fixup → Prop} (h : Step C n m S x y) (hC : �
 
 class Le (a b : Nat) : Prop where le : a ≤ b
 
+instance (n : Nat) : Le n n := ⟨Nat.le_refl n⟩
+
 /-- Peel the last binding with the code behind it. -/
 macro "peel" N:term : tactic => `(tactic| refine Step.emit (N := $N) (Step.bind _ ?_ (by (try simp only [Array.size_push, set_size]); omega)) (by (try dsimp only); infer_instance) (by (try simp only [Array.size_push, set_size]); omega))
 

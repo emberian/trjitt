@@ -255,7 +255,7 @@ theorem knownParts_spec (hX : XOk E F.X δ) (hF : FOk F) (h : Sim F E c0 τ s) {
     · rw [e2]; exact hb.1.symm
 
 theorem hashTo_spec (hX : XOk E F.X δ) (hF : FOk F) {τ1 : XSt} (h : Sim F E c0 τ1 s) (hch : charge E τ1 = charge E τ) {cost : Nat} {hh : ByteArray} {out : UInt64}
-    (hr3 : s.getReg 3 = out) (hi : At F s (.callSyscall SYS_SOL_SHA256))
+    (hi : At F s (.callSyscall SYS_SOL_SHA256))
     (hcall : (cost : Int) ≤ (Contract.args s).cu.toInt → Contract.Clean (Contract.args s) → hh.size = 32 →
       (∃ d off, locateWrite F.P.p.cfg s.mem out 32 = some (d, off) ∧ (d.region s.mem).writable = true) →
       ∃ t', sys SYS_SOL_SHA256 (Contract.args s) = .cont t' ∧ Sym.SvRes F.P.p.cfg (Contract.args s) t' cost out hh 0 ∧
@@ -297,7 +297,7 @@ theorem sysSha_spec (hX : XOk E F.X δ) (hF : FOk F) (hS : SysFor F E.M sys) (h 
   obtain ⟨hal, buf, o, hres, hDb⟩ := hD
   rw [desc_len hn] at hDb
   refine Spec.bind (knownParts_spec hX hF h3 hDb b.1.toNat 0 (by omega)) fun bs hbs => ?_
-  refine hashTo_spec hX hF h3 (by rw [hc.2.2.1, hb.2.2.1, ha.2.2.1]) hc.1 hi fun hroom hclean hsz hdst => ?_
+  refine hashTo_spec hX hF h3 (by rw [hc.2.2.1, hb.2.2.1, ha.2.2.1]) hi fun hroom hclean hsz hdst => ?_
   have := hS.sha (Contract.args s) hclean (by rw [hr2]; exact hn) (fun g => by rw [hr1, hr2]; rw [hr2] at g; exact hal (desc_ne hn g)) buf o (by rw [hr1, hr2]; exact hres)
     bs (by rw [hr2]; exact hbs.1) hbs.2 hroom hsz (by rw [hr3]; exact hdst)
   rw [hr3] at this

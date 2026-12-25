@@ -83,36 +83,56 @@ stop:
 
 /* ---- a run ---- */
 
-/* The guest's stack lies in this function's frame and not in memory of the thread: a run makes no system call, not even the first in a thread, because a
- * validator's tile may not make one. Its pages are touched only where the code uses them, and what is in them does not matter. */
-int fx_proved_run(const FxProved *p, const FxSlots *slots, uint64_t *left, int say) {
-    uint8_t stack[FX_IMG_STACK] __attribute__((aligned(64)));
+/* Persistent per-thread scratch, warmed before seccomp (`fx_proved_warm` via `trjitt_path_attach` / `fx_store_new`) so a run
+ * makes no system call and does not touch 258 KiB of fresh stack frame or leave `region_guess` uninitialized. */
+typedef struct FxProvedTls {
+    uint8_t         stack[FX_IMG_STACK] __attribute__((aligned(64)));
     TrjittNativeCtx ctx;
     TrjittExtRegion map[TRJITT_SIM_MAX_TX_ACCOUNTS + 8U];
-    uint8_t *const f = stack + p->base;
+    const FxProved *last_map;
+} FxProvedTls;
+
+static _Thread_local FxProvedTls fx_proved_tls;
+
+void fx_proved_warm(void) {
+    FxProvedTls *t = &fx_proved_tls;
+    t->last_map = NULL;
+    memset(&t->ctx, 0, sizeof(t->ctx));
+    t->stack[0] = 0U;
+}
+
+int fx_proved_run(const FxProved *p, const FxSlots *slots, uint64_t *left, int say) {
+    FxProvedTls *const t = &fx_proved_tls;
+    uint8_t *const f = t->stack + p->base;
     for (uint32_t i = 0U; i < p->n_in; i++) {
         const FxIn *q = &p->in[i];
         uint8_t *to = f + 8U * q->word;
         if (q->lam) { memcpy(to, &slots->lamports[q->slot], 8U); continue; }
         const uint8_t *from = (const uint8_t *)((uintptr_t)slots->at[q->slot] + q->off);
-        if (q->bytes == 8U * q->n) { for (uint32_t k = 0U; k < q->n; k++) memcpy(to + 8U * k, from + 8U * k, 8U); continue; }
+        if (q->bytes == 8U * q->n) { memcpy(to, from, q->bytes); continue; }
         memset(to, 0, 8U * q->n);
-        memcpy(to, from, q->bytes);
+        if (q->bytes) memcpy(to, from, q->bytes);
     }
-    TrjittNativeCtx *c = &ctx;
-    memset(c, 0, offsetof(TrjittNativeCtx, region_guess));      /* a guess is looked at before it is used */
+    TrjittNativeCtx *c = &t->ctx;
+    memset(c, 0, offsetof(TrjittNativeCtx, region_guess));
     c->regs[10] = 0x200001000ULL;
     c->cu = FX_IMG_CU;
     c->fault_kind = TRJITT_FAULT_NONE;
-    c->stack_ptr = c->stack_wptr = stack; c->stack_len = c->stack_wlen = FX_IMG_STACK;
+    c->stack_ptr = c->stack_wptr = t->stack; c->stack_len = c->stack_wlen = FX_IMG_STACK;
     c->rodata_ptr = (uint8_t *)(uintptr_t)p->data; c->rodata_len = p->data_len; c->rodata_vaddr = p->data ? p->data_at : 0x100000000ULL;
     c->syscall_trampoline = derive;
     if (p->n_map) {
-        memcpy(map, p->map, p->n_map * sizeof(*map));
-        for (uint32_t i = 0U; i < p->n_map; i++) if (map[i].region_index < FX_SLOTS)
-            map[i].host_ptr = (uint8_t *)((uintptr_t)slots->at[map[i].region_index] + (map[i].region_index < FX_SLOT_KEYS ? 8U : 0U));
-        c->ext_regions_ptr = map; c->ext_regions_count = p->n_map;
-        trjitt_host_guess_regions(c);
+        if (t->last_map != p) {
+            memcpy(t->map, p->map, p->n_map * sizeof(*t->map));
+            memset(c->region_guess, 0, sizeof(c->region_guess));
+            c->ext_regions_ptr = t->map; c->ext_regions_count = p->n_map;
+            trjitt_host_guess_regions(c);
+            t->last_map = p;
+        } else {
+            c->ext_regions_ptr = t->map; c->ext_regions_count = p->n_map;
+        }
+        for (uint32_t i = 0U; i < p->n_map; i++) if (t->map[i].region_index < FX_SLOTS)
+            t->map[i].host_ptr = (uint8_t *)((uintptr_t)slots->at[t->map[i].region_index] + (t->map[i].region_index < FX_SLOT_KEYS ? 8U : 0U));
     }
     p->fn(c);
     const uint64_t n = c->regs[0] - 1ULL;
@@ -209,5 +229,6 @@ const FxProved *fx_proved_load(FxCode *code, uint64_t *w, uint64_t n, const FxTa
     if (at + (native + 7U) / 8U > n) return NULL;
     p->in = in; p->leaf = leaf; p->map = map; p->n_leaf = (uint32_t)n_leaf; p->base = (uint32_t)(4096U * nest);
     p->fn = (trjitt_fn_t)(uintptr_t)fx_code_publish(code, (const uint8_t *)(w + at), (size_t)native);
+    if (fx_proved_tls.last_map == p) fx_proved_tls.last_map = NULL;
     return p->fn ? p : NULL;
 }

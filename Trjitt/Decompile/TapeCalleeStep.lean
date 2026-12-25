@@ -38,7 +38,7 @@ structure Runs (X : Site) (iv : Array UInt64) (s0 : VmState) (a : ASt) (k : Nat)
 
 theorem Mems.same {X : Site} {iv : Array UInt64} {S0 S : Mem} {own : List (Nat × MemWidth × AV)} {outs : List Nat} {r r' : RSt} (h : Mems X iv S0 own outs r S)
     (h1 : r'.own = r.own) (h2 : r'.out = r.out) : Mems X iv S0 own outs r' S :=
-  ⟨h.high, by rw [h1]; exact h.own, by rw [h2]; exact h.size, by rw [h2]; exact h.outv, by rw [h2]; exact h.outs, by rw [h2]; exact h.ins, h.low⟩
+  ⟨h.high, h.apart, by rw [h1]; exact h.own, by rw [h2]; exact h.size, by rw [h2]; exact h.outv, by rw [h2]; exact h.outs, by rw [h2]; exact h.ins, h.low⟩
 
 section
 variable {X : Site} {iv : Array UInt64} {s0 s : VmState} {a : ASt} {k : Nat} {r : RSt}
@@ -151,15 +151,15 @@ theorem caddr_sound (h : Runs X iv s0 a k r s) {d : Reg} {off : Int16} {va : UIn
       · cases ha
     · cases ha
 
-theorem cnt_apart (hX : Placed X) {S : Mem} {o : Nat} {w : MemWidth} {v : UInt64} (h : rel X.low ≤ o) : readM (writeM S o w v) (rel X.cnt) .b8 = readM S (rel X.cnt) .b8 :=
-  readM_off (.inl (by
-    have p := hX.cnt
-    have p2 := hX.low
+theorem cnt_apart (hX : Placed X) {S : Mem} {o : Nat} {w : MemWidth} {v : UInt64} (h : o + w.bytes.toNat ≤ rel X.cnt ∨ rel X.cnt + 8 ≤ o) :
+    readM (writeM S o w v) (rel X.cnt) .b8 = readM S (rel X.cnt) .b8 :=
+  readM_off (by
     have : MemWidth.b8.bytes.toNat = 8 := by decide
-    unfold rel at *; omega))
+    rw [this]; omega)
 
 /-- A store in both. -/
-theorem Runs.store (hX : Placed X) (h : Runs X iv s0 a k r s) (hc : ¬ s.cu ≤ 0) {b : ASt} {r' : RSt} {o : Nat} {w : MemWidth} {y : UInt64} (hlow : rel X.low ≤ o)
+theorem Runs.store (hX : Placed X) (h : Runs X iv s0 a k r s) (hc : ¬ s.cu ≤ 0) {b : ASt} {r' : RSt} {o : Nat} {w : MemWidth} {y : UInt64}
+    (hlow : o + w.bytes.toNat ≤ rel X.cnt ∨ rel X.cnt + 8 ≤ o)
     (hf : o + w.bytes.toNat ≤ stackLen) (hm : Mems X iv (stk s0) b.own b.outs r' (writeM (stk s) o w y)) (hb : b = { a with own := b.own, outs := b.outs })
     (hr : r' = { r with own := r'.own, out := r'.out }) :
     Runs X iv s0 (b.to (a.pc + 1) (a.cpc + 1)) (k + 1) (r'.go (r.pc + 1)) (stored s o w y (s.pc + 1)) := by
@@ -271,22 +271,28 @@ theorem r_step (h : Runs X iv s0 a k r s) {i : Insn} (hi : X.P.p.insns[a.pc]! = 
   rw [ite_eq_right (by rw [h.pc]; omega), h.pc, hi]
 
 
-theorem stored_low (hX : Placed X) {b : ASt} {va : UInt64} {w : MemWidth} {v : AV} (h : astore X a va w v = some b) {o : Nat} (ho : va.toNat = stackAt + o) : rel X.low ≤ o := by
-  have p1 := hX.own; have p2 := hX.low
+theorem stored_low (hX : Placed X) {b : ASt} {va : UInt64} {w : MemWidth} {v : AV} (h : astore X a va w v = some b) {o : Nat} (ho : va.toNat = stackAt + o) :
+    o + w.bytes.toNat ≤ rel X.cnt ∨ rel X.cnt + 8 ≤ o := by
+  have p2 := hX.low; have p3 := hX.cnt
   unfold astore at h
   split at h
   · cases h
   split at h
   · cases h
-  · rename_i hp
-    have := own_place hp
-    unfold rel; omega
+  · split at h
+    · rename_i hscr
+      unfold Site.scratchApart at hscr
+      rw [decide_eq_true_eq] at hscr
+      unfold rel; omega
+    · cases h
   · rw [Option.map_eq_some_iff] at h
     obtain ⟨i, hi, -⟩ := h
     obtain ⟨g1, g2⟩ := cellIdx_some hi
-    have := hX.cell _ (mem_outs g1)
-    rw [g2] at this
-    dsimp only at this
+    have hscr := hX.apart _ (mem_outs g1)
+    rw [g2] at hscr
+    unfold Site.scratchApart at hscr
+    rw [decide_eq_true_eq] at hscr
+    dsimp only at hscr
     unfold rel; omega
 
 /-- A call in both. -/

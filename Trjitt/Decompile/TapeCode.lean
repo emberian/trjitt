@@ -285,6 +285,11 @@ structure Copy where
   c : CallSpec
   args : List AV
   pc : Nat
+  /-- Calls before the copy's body so its frame matches the callee's. -/
+  nest : Nat := 0
+  /-- The addresses of the counter and of the spare word. -/
+  cnt : Nat := 0
+  tmp : Nat := 0
   nodes : Array Node
   deriving Inhabited
 
@@ -328,13 +333,9 @@ structure PathCode where
 
 def PathCode.base (C : PathCode) : Nat := 4096 * C.nest
 
-/-- The words of the counter and of the spare one lie in the frame of the path's code, or behind it, in the frame that a copy is entered with and does not use: there its own
-code reaches them without a look at where they are. -/
-def PathCode.inCopy (C : PathCode) : Bool := decide (512 ≤ C.cw ∧ 512 ≤ C.tw)
-
-/-- Where the copies of callees find their things. -/
-def siteOf (P : Prog) (Q : VerifiedProgram) (C : PathCode) (c : CallSpec) : Site :=
-  { P := P, Q := Q, c := c, fp0 := stackAt + C.base + 8192, low := stackAt + C.base + (if C.inCopy then 8192 else 4096), cnt := stackAt + C.base + 8 * C.cw, tmp := stackAt + C.base + 8 * C.tw, mapped := decide (C.data = some c.prog) }
+/-- Where a callee's copy finds its things. -/
+def siteOf (P : Prog) (Q : VerifiedProgram) (C : PathCode) (K : Copy) : Site :=
+  { P := P, Q := Q, c := K.c, fp0 := stackAt + C.base + 8192 + 4096 * K.nest, low := stackAt + C.base + 4096, cnt := K.cnt, tmp := K.tmp, mapped := decide (C.data = some K.c.prog) }
 
 /-- `mov64 r0, v; exit` lies at `pc`. -/
 def endsWith (prog : VerifiedProgram) (pc : Nat) (v : Int32) : Bool :=
@@ -405,29 +406,23 @@ def setRets (D : Dag) (rs : List Nat) : Nat → List Reg → SSt → SSt
   | k, q :: l, σ => setRets D rs (k + 1) l (σ.set q (some (.v (D.nc + rs.getD k 0))))
 
 /-- What the places hold behind the call. -/
-def afterCall (D : Dag) (C : PathCode) (σ : SSt) (i : Nat) (r : Reg) (st : Nat) (rs : List Nat) (c : CallSpec) (g : Bool) : SSt :=
+def afterCall (D : Dag) (_C : PathCode) (σ : SSt) (i : Nat) (r : Reg) (st : Nat) (rs : List Nat) (c : CallSpec) (g : Bool) : SSt :=
   { regs := (setRets D rs c.outs.size c.rets (σ.behind D i r st g)).regs
-    frame := ((σ.setWord C.cw none).setWord C.tw none).frame
+    frame := σ.frame
     cells := outCells D c rs }
 
-/-- `[r10 + off]` is word `j`, of the frame or of the next one. -/
-def wordAt (j : Nat) (off : Int16) : Bool := decide (placeOf .b8 off = some (j, 0)) || decide (512 ≤ j ∧ j < 1024 ∧ 0 ≤ off.toInt ∧ off.toInt + 4096 = 8 * j)
-
-/-- Word `j` holds 1. -/
-def oneAt (base : Nat) (σ : SSt) (j : Nat) : Bool := decide (σ.word j = some (.lit 1)) || σ.cells.any fun e => decide (e.1 = base + 8 * j ∧ e.2.1 = .b8 ∧ e.2.2 = .lit 1)
-
-/-- A call by its copy: `call; ldxdw r, [cnt]; jgt r, limit, fail`. -/
+/-- A call by its copy: `call; lddw r, cnt; ldxdw r, [r]; jgt r, limit, fail`. -/
 def callStep (Ps : Array Prog) (Q : VerifiedProgram) (D : Dag) (C : PathCode) (pc : Nat) (σ : SSt) (i n : Nat) (r : Reg) (st : Nat) (rs : List Nat) : Option SSt :=
   let P := C.copies.getD n default
-  match D.nds[i]!, Ps[P.c.prog]?, Q.insns[pc]!, Q.insns[pc + 1]!, Q.insns[pc + 2]! with
-  | .call c, some prog, some (.callImm t), some (.ldx .b8 a 10 o), some (.jcc64Imm .gt b off m) =>
-    if i < D.nds.size ∧ n < C.copies.size ∧ renamed #[] c = P.c ∧ c.regs.size = 5 ∧ t = P.pc ∧ a = r ∧ b = r ∧ r.toNat < 10 ∧ wordAt C.cw o = true ∧
-        jumpTargetPc (pc + 2) off = C.fail ∧ sext32To64 m = replayLimit.toUInt64 ∧ oneAt C.base σ C.cw = true ∧ argsOk D σ c.regs P.args ∧ cellsHold D σ c.ins ∧
+  match D.nds[i]!, Ps[P.c.prog]?, Q.insns[pc]!, Q.insns[pc + 1]!, Q.insns[pc + 3]!, Q.insns[pc + 4]! with
+  | .call c, some prog, some (.callImm t), some (.lddw a ca), some (.ldx .b8 b d 0), some (.jcc64Imm .gt e off m) =>
+    if i < D.nds.size ∧ n < C.copies.size ∧ renamed #[] c = P.c ∧ c.regs.size = 5 ∧ t = P.pc ∧ a = r ∧ b = r ∧ d = r ∧ e = r ∧ r.toNat < 10 ∧ ca = P.cnt.toUInt64 ∧
+        jumpTargetPc (pc + 4) off = C.fail ∧ sext32To64 m = replayLimit.toUInt64 ∧ argsOk D σ c.regs P.args ∧ cellsHold D σ c.ins ∧
         st < D.nds.size ∧ D.nds[st]! = .res c.nres i ∧ resultsAre D i rs c.nres = true ∧
-        (c.rets.all fun q => decide (1 ≤ q.toNat ∧ q.toNat ≤ 5 ∧ q ≠ r) && gives (siteOf prog Q C P.c) P.nodes q) = true then
-      some (afterCall D C σ i r st rs c (gives (siteOf prog Q C P.c) P.nodes 0))
+        (c.rets.all fun q => decide (1 ≤ q.toNat ∧ q.toNat ≤ 5 ∧ q ≠ r) && gives (siteOf prog Q C P) P.nodes q) = true then
+      some (afterCall D C σ i r st rs c (gives (siteOf prog Q C P) P.nodes 0))
     else none
-  | _, _, _, _, _ => none
+  | _, _, _, _, _, _ => none
 
 /-- Slices of at most 32 bytes that make up `n` bytes. -/
 def slicesOf (n : Nat) : List (Nat × Nat) := (List.range ((n + 31) / 32)).map fun k => (32 * k, min 32 (n - 32 * k))
@@ -478,7 +473,7 @@ def actStep (Ps : Array Prog) (Q : VerifiedProgram) (D : Dag) (C : PathCode) (pc
       | some x => if i < D.nds.size ∧ d.toNat < 10 ∧ farOk Ps D fs i w (x.sum.1, x.sum.2 + offU off) = true ∧ (x.sum ≠ (none, 0)) then some (pc + 1, σ.set d (some (.v (D.nc + i))), fs) else none
       | none => none
     | _ => none
-  | .call i n r st rs => (callStep Ps Q D C pc σ i n r st rs).map fun σ' => (pc + 3, σ', .called i :: fs)
+  | .call i n r st rs => (callStep Ps Q D C pc σ i n r st rs).map fun σ' => (pc + 5, σ', .called i :: fs)
   | .derive i sw tw ow bw rs => (deriveStep Q D C pc σ i sw tw ow bw rs).map fun σ' => (pc + 2, σ', .called i :: fs)
 
 def walk (Ps : Array Prog) (Q : VerifiedProgram) (D : Dag) (C : PathCode) : Acts → Nat → SSt → List Fact → Option (List End)
@@ -543,10 +538,17 @@ def nestOk (Q : VerifiedProgram) : Nat → Nat → Bool
   | 0, _ => true
   | n + 1, pc => decide (Q.insns[pc]! = some (.callImm (pc + 2)) ∧ Q.insns[pc + 1]! = some .exit) && nestOk Q n (pc + 2)
 
+def copyOk (Ps : Array Prog) (Q : VerifiedProgram) (C : PathCode) (K : Copy) : Bool :=
+  match Ps[K.c.prog]?, Q.insns[K.pc + 2 * K.nest]! with
+  | some P, some (.stImm .b8 10 o 1) =>
+    let X := siteOf P Q C K
+    decide (C.nest + K.nest ≤ 36) && nestOk Q K.nest K.pc && X.at' 0 o X.cnt && calleeOk X K.args (K.pc + 2 * K.nest + 1) K.nodes
+  | _, _ => false
+
 /-- **The check.** -/
 def codeOk (Ps : Array Prog) (Q : VerifiedProgram) (D : Dag) (paths : Array Path) (C : PathCode) : Bool :=
   D.ok && decide (Q.version = .v0 ∧ C.nest ≤ 8 ∧ C.cw < 1024 ∧ C.tw < 1024 ∧ paths.size ≤ 1000) && !Q.cfg.enableStackFrameGaps && decide (Q.cfg.stackFrameSize = 4096) && nestOk Q C.nest Q.entryPc && endsWith Q C.fail 0 &&
-    C.copies.all (fun K => match Ps[K.c.prog]? with | some P => calleeOk (siteOf P Q C K.c) K.args K.pc K.nodes | none => false) &&
+    C.copies.all (copyOk Ps Q C) &&
     match walk Ps Q D C C.acts (Q.entryPc + 2 * C.nest) C.start [] with
     | none => false
     | some l => l.all (endOk D paths C)

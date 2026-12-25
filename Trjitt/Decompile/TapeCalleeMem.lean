@@ -81,37 +81,39 @@ def OwnIs (own : Std.HashMap Nat UInt8) (S : Mem) (e : Nat × MemWidth × AV) : 
   (∀ j, j < e.2.1.bytes.toNat → own[e.1 + j]? = some (S (rel (e.1 + j)))) ∧ ∀ c, e.2.2 = .k c → WordIs c (fun j => S (rel (e.1 + j))) e.2.1.bytes.toNat
 
 structure Mems (X : Site) (iv : Array UInt64) (S0 : Mem) (own : List (Nat × MemWidth × AV)) (outs : List Nat) (r : RSt) (S : Mem) : Prop where
-  high : ∀ e ∈ own, X.c.ownLo.toNat ≤ e.1
-  own  : ∀ e ∈ own, OwnIs r.own S e
-  size : r.out.size = X.c.outs.size
-  outv : ∀ i v, i < X.c.outs.size → r.out.getD i none = some v → readM S (rel X.c.outs[i]!.1.toNat) X.c.outs[i]!.2 = v
-  outs : ∀ i ∈ outs, (r.out.getD i none).isSome = true
-  ins  : ∀ i, i < X.c.ins.size → (∀ j, cellIdx X.c.outs (inCells X.c)[i]!.1 (inCells X.c)[i]!.2 = some j → r.out.getD j none = none) →
+  high  : ∀ e ∈ own, X.c.ownLo.toNat ≤ e.1
+  apart : ∀ e ∈ own, X.scratchApart e.1 e.2.1.bytes.toNat = true
+  own   : ∀ e ∈ own, OwnIs r.own S e
+  size  : r.out.size = X.c.outs.size
+  outv  : ∀ i v, i < X.c.outs.size → r.out.getD i none = some v → readM S (rel X.c.outs[i]!.1.toNat) X.c.outs[i]!.2 = v
+  outs  : ∀ i ∈ outs, (r.out.getD i none).isSome = true
+  ins   : ∀ i, i < X.c.ins.size → (∀ j, cellIdx X.c.outs (inCells X.c)[i]!.1 (inCells X.c)[i]!.2 = some j → r.out.getD j none = none) →
     readM S (rel (inCells X.c)[i]!.1.toNat) (inCells X.c)[i]!.2 = iv.getD i 0
-  low  : ∀ j, j < rel X.low → ¬ (rel X.cnt ≤ j ∧ j < rel X.cnt + 8) → ¬ (rel X.tmp ≤ j ∧ j < rel X.tmp + 8) → S j = S0 j
+  low   : ∀ j, j < rel X.low → ¬ (rel X.cnt ≤ j ∧ j < rel X.cnt + 8) → ¬ (rel X.tmp ≤ j ∧ j < rel X.tmp + 8) → S j = S0 j
 
 section
 variable {X : Site} {iv : Array UInt64} {S0 S : Mem} {own : List (Nat × MemWidth × AV)} {outs : List Nat} {r : RSt}
 
 /-- What `Site.ok` says, taken apart. -/
 structure Placed (X : Site) : Prop where
-  ver  : X.P.p.version ≠ .v2
-  qver : X.Q.version = .v0
-  gap  : X.Q.cfg.enableStackFrameGaps = false
-  fsz  : X.Q.cfg.stackFrameSize = 4096
-  low  : stackAt + 4096 ≤ X.low ∧ X.low ≤ X.fp0 ∧ X.fp0 ≤ X.low + 4096 ∧ X.fp0 ≤ stackAt + 65536
-  cnt  : stackAt ≤ X.cnt ∧ X.cnt + 8 ≤ X.low ∧ stackAt ≤ X.tmp ∧ X.tmp + 8 ≤ X.low ∧ (X.cnt + 8 ≤ X.tmp ∨ X.tmp + 8 ≤ X.cnt)
-  own  : X.low ≤ X.c.ownLo.toNat ∧ X.c.ownLo.toNat + 65536 ≤ stackAt + stackLen
-  cell : ∀ p ∈ cellsOf X.c, X.low ≤ p.1.toNat ∧ p.1.toNat + p.2.bytes.toNat ≤ X.c.ownLo.toNat
-  uniq : ∀ i, i < X.c.outs.size → cellIdx X.c.outs X.c.outs[i]!.1 X.c.outs[i]!.2 = some i
-  two  : ∀ p ∈ cellsOf X.c, ∀ q ∈ cellsOf X.c, p = q ∨ p.1.toNat + p.2.bytes.toNat ≤ q.1.toNat ∨ q.1.toNat + q.2.bytes.toNat ≤ p.1.toNat
+  ver   : X.P.p.version ≠ .v2
+  qver  : X.Q.version = .v0
+  gap   : X.Q.cfg.enableStackFrameGaps = false
+  fsz   : X.Q.cfg.stackFrameSize = 4096
+  low   : stackAt + 4096 ≤ X.low ∧ X.low ≤ X.fp0 ∧ X.fp0 ≤ stackAt + 172032
+  cnt   : X.low ≤ X.cnt ∧ X.cnt + 8 ≤ stackAt + stackLen ∧ X.low ≤ X.tmp ∧ X.tmp + 8 ≤ stackAt + stackLen ∧ (X.cnt + 8 ≤ X.tmp ∨ X.tmp + 8 ≤ X.cnt)
+  own   : X.low ≤ X.c.ownLo.toNat ∧ X.c.ownLo.toNat + 65536 ≤ stackAt + stackLen
+  cell  : ∀ p ∈ cellsOf X.c, X.low ≤ p.1.toNat ∧ p.1.toNat + p.2.bytes.toNat ≤ X.c.ownLo.toNat
+  apart : ∀ p ∈ cellsOf X.c, X.scratchApart p.1.toNat p.2.bytes.toNat = true
+  uniq  : ∀ i, i < X.c.outs.size → cellIdx X.c.outs X.c.outs[i]!.1 X.c.outs[i]!.2 = some i
+  two   : ∀ p ∈ cellsOf X.c, ∀ q ∈ cellsOf X.c, p = q ∨ p.1.toNat + p.2.bytes.toNat ≤ q.1.toNat ∨ q.1.toNat + q.2.bytes.toNat ≤ p.1.toNat
 
 theorem Site.ok_placed (h : X.ok = true) : Placed X := by
   have es : stackAt = 0x200000000 := by unfold stackAt; rfl
   unfold Site.ok Site.ok.stackAt' at h
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨h1, h2, h3, h4, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩ := h
-  exact ⟨h1, h2, h3, h4, by omega, by omega, by unfold stackLen; omega, fun p hp => (h8 p hp).1, fun i hi => h9 i (by simpa using hi), fun p hp q hq => (h8 p hp).2 q hq⟩
+  exact ⟨h1, h2, h3, h4, by omega, by unfold stackLen; omega, by unfold stackLen; omega, fun p hp => (h8 p hp).1.1, fun p hp => (h8 p hp).1.2, fun i hi => h9 i (by simpa using hi), fun p hp q hq => (h8 p hp).2 q hq⟩
 
 theorem mem_ins {i : Nat} (hi : i < X.c.ins.size) : (inCells X.c)[i]! ∈ cellsOf X.c := by
   have : i < (inCells X.c).size := by simpa [inCells] using hi
@@ -177,6 +179,120 @@ theorem ownGet_high {own : List (Nat × MemWidth × AV)} {L : Nat} (H : ∀ e �
       have := H e h1
       omega
     · cases h
+
+theorem ownGet_apart {own : List (Nat × MemWidth × AV)} (H : ∀ e ∈ own, X.scratchApart e.1 e.2.1.bytes.toNat = true) {a : Nat} {w : MemWidth} {v : AV}
+    (h : ownGet own a w = some v) : X.scratchApart a w.bytes.toNat = true := by
+  unfold ownGet at h
+  split at h
+  · rename_i e he
+    have h2 := List.find?_some he
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h2
+    rw [← h2.1, ← h2.2]; exact H e (List.mem_of_find?_eq_some he)
+  · split at h
+    · rename_i hc
+      rw [List.all_eq_true] at hc
+      have hp := width_pos w
+      have hl := width_le w
+      have byte_out : ∀ j, j < w.bytes.toNat → ¬ (X.cnt ≤ a + j ∧ a + j < X.cnt + 8) ∧ ¬ (X.tmp ≤ a + j ∧ a + j < X.tmp + 8) := fun j hj => by
+        have hj' := hc j (List.mem_range.mpr hj)
+        simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hj'
+        obtain ⟨e, h1, h2, h3⟩ := hj'
+        have ha := H e h1
+        unfold Site.scratchApart at ha
+        rw [decide_eq_true_eq] at ha
+        omega
+      unfold Site.scratchApart
+      rw [decide_eq_true_eq]
+      refine ⟨?_, ?_⟩
+      · by_cases h1 : a + w.bytes.toNat ≤ X.cnt; · exact .inl h1
+        by_cases h2 : X.cnt + 8 ≤ a; · exact .inr h2
+        by_cases h3 : X.cnt ≤ a
+        · exact ((byte_out 0 hp).1 ⟨by omega, by omega⟩).elim
+        · exact ((byte_out (X.cnt - a) (by omega)).1 ⟨by omega, by omega⟩).elim
+      · by_cases h1 : a + w.bytes.toNat ≤ X.tmp; · exact .inl h1
+        by_cases h2 : X.tmp + 8 ≤ a; · exact .inr h2
+        by_cases h3 : X.tmp ≤ a
+        · exact ((byte_out 0 hp).2 ⟨by omega, by omega⟩).elim
+        · exact ((byte_out (X.tmp - a) (by omega)).2 ⟨by omega, by omega⟩).elim
+    · cases h
+
+theorem mem_ownIns {p q : Nat × MemWidth × AV} : ∀ {l : List (Nat × MemWidth × AV)}, q ∈ ownIns p l ↔ q = p ∨ q ∈ l
+  | [] => by simp [ownIns]
+  | e :: l => by
+    unfold ownIns
+    split
+    · simp
+    · simp only [List.mem_cons, mem_ownIns]
+      exact ⟨fun | .inl h => .inr (.inl h) | .inr (.inl h) => .inl h | .inr (.inr h) => .inr (.inr h),
+             fun | .inl h => .inr (.inl h) | .inr (.inl h) => .inl h | .inr (.inr h) => .inr (.inr h)⟩
+
+theorem ownGet_skip {e : Nat × MemWidth × AV} {as : List (Nat × MemWidth × AV)} {a : Nat} {w : MemWidth}
+    (he : e.1 + e.2.1.bytes.toNat ≤ a) : ownGet (e :: as) a w = ownGet as a w := by
+  have hw := width_pos e.2.1
+  have hne : (decide (e.1 = a) && decide (e.2.1 = w)) = false := by
+    rw [Bool.and_eq_false_iff]; left; exact decide_eq_false (by omega)
+  have hany : ∀ j : Nat, (decide (e.1 ≤ a + j) && decide (a + j < e.1 + e.2.1.bytes.toNat)) = false := fun j => by
+    rw [Bool.and_eq_false_iff]; right; exact decide_eq_false (by omega)
+  simp only [ownGet, List.find?_cons, hne, List.any_cons, hany, Bool.false_or]
+
+theorem ownGet_head {e : Nat × MemWidth × AV} {as : List (Nat × MemWidth × AV)} {a : Nat} {w : MemWidth}
+    (h1 : e.1 = a) (h2 : e.2.1 = w) : ownGet (e :: as) a w = some e.2.2 := by
+  have heq : (decide (e.1 = a) && decide (e.2.1 = w)) = true := by simp [h1, h2]
+  simp only [ownGet, List.find?_cons, heq]
+
+theorem ownSorted_cons {g : Nat × MemWidth × AV} {bs : List (Nat × MemWidth × AV)} (h : ownSorted (g :: bs) = true) :
+    ownSorted bs = true ∧ ∀ q ∈ bs, g.1 ≤ q.1 := by
+  induction bs generalizing g with
+  | nil => exact ⟨rfl, fun _ hq => absurd hq List.not_mem_nil⟩
+  | cons g2 bs ih =>
+    simp only [ownSorted, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨h1, h2⟩ := h
+    obtain ⟨_, le2⟩ := ih h2
+    refine ⟨h2, fun q hq => ?_⟩
+    rcases List.mem_cons.mp hq with rfl | hq
+    · exact h1
+    · exact Nat.le_trans h1 (le2 q hq)
+
+theorem ownLeGo_sound : ∀ (a b : List (Nat × MemWidth × AV)), ownSorted b = true → ownLeGo a b = true →
+    ∀ q ∈ b, ownCellLe a q = true
+  | _, [], _, _, _, hq => absurd hq List.not_mem_nil
+  | [], _ :: _, _, h, _, _ => by simp [ownLeGo] at h
+  | e :: as, g :: bs, hs, h, q, hq => by
+    obtain ⟨hs', hle⟩ := ownSorted_cons hs
+    unfold ownLeGo at h
+    split at h
+    · rename_i hskip
+      have hrec := ownLeGo_sound as (g :: bs) hs h q hq
+      have hqle : g.1 ≤ q.1 := by
+        rcases List.mem_cons.mp hq with rfl | hq'
+        · exact Nat.le_refl _
+        · exact hle q hq'
+      unfold ownCellLe at hrec ⊢
+      rwa [ownGet_skip (Nat.le_trans hskip hqle)]
+    · rw [Bool.and_eq_true] at h
+      rcases List.mem_cons.mp hq with rfl | hq'
+      · have h1 := h.1
+        split at h1
+        · rename_i hm
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hm
+          unfold ownCellLe
+          rw [ownGet_head hm.1 hm.2]
+          exact h1
+        · exact h1
+      · exact ownLeGo_sound (e :: as) bs hs' h.2 q hq'
+
+theorem ownLe_sound {a b : List (Nat × MemWidth × AV)} (h : ownLe a b = true) :
+    ∀ q ∈ b, ∃ v, ownGet a q.1 q.2.1 = some v ∧ v.le q.2.2 = true := by
+  intro q hq
+  have hc : ownCellLe a q = true := by
+    unfold ownLe at h
+    split at h
+    · rename_i hs; exact ownLeGo_sound a b hs h q hq
+    · rw [List.all_eq_true] at h; exact h q hq
+  unfold ownCellLe at hc
+  split at hc
+  · rename_i v hv; exact ⟨v, hv, hc⟩
+  · cases hc
 
 /-- **Loads agree.** -/
 theorem aload_sound (hX : Placed X) (H : Mems X iv S0 own outs r S) {va : UInt64} {w : MemWidth} {v : AV} {a : ASt} (ha : a.own = own) (ho : a.outs = outs)
@@ -285,7 +401,7 @@ theorem write_out {S : Mem} {a b : Nat} {w : MemWidth} {x : UInt64} (ha : stackA
 
 /-- A store to the callee's own frames. -/
 theorem Mems.store_own (hX : Placed X) (H : Mems X iv S0 own outs r S) {va : UInt64} {w : MemWidth} {v : AV} {x : UInt64} (hv : v.Is x x)
-    (hp : ownPlace X.P X.c va w = some true) :
+    (hp : ownPlace X.P X.c va w = some true) (hscr : X.scratchApart va.toNat w.bytes.toNat = true) :
     Mems X iv S0 (ownSet own va.toNat w v) outs { r with own := ownWrite r.own va.toNat x w.bytes.toNat } (writeM S (rel va.toNat) w x) := by
   obtain ⟨b1, b2⟩ := own_place hp
   have p1 := hX.own; have p2 := hX.low; have p3 := hX.cnt
@@ -297,12 +413,13 @@ theorem Mems.store_own (hX : Placed X) (H : Mems X iv S0 own outs r S) {va : UIn
       (ownWrite r.own va.toNat x w.bytes.toNat)[a]? = some (writeM S (rel va.toNat) w x (rel a)) := fun a ha hn h => by
     rw [ownWrite_get, ite_eq_right hn, h]
     rw [write_out (by omega) ha hn]
-  refine ⟨fun e he => ?_, fun e he => ?_, H.size, fun i u hi hu => by rw [far _ (mem_outs hi)]; exact H.outv i u hi hu, H.outs,
+  refine ⟨fun e he => ?_, fun e he => ?_, fun e he => ?_, H.size, fun i u hi hu => by rw [far _ (mem_outs hi)]; exact H.outv i u hi hu, H.outs,
     fun i hi hn => by rw [far _ (mem_ins hi)]; exact H.ins i hi hn, fun j h1 h2 h3 => ?_⟩
   · unfold ownSet at he
-    rcases List.mem_cons.mp he with rfl | he
+    rcases mem_ownIns.mp he with rfl | he
     · dsimp only; omega
-    · rw [List.mem_flatMap] at he
+    · unfold ownCut at he
+      rw [List.mem_flatMap] at he
       obtain ⟨e', he', hm⟩ := he
       have := H.high e' he'
       split at hm
@@ -311,7 +428,23 @@ theorem Mems.store_own (hX : Placed X) (H : Mems X iv S0 own outs r S) {va : UIn
         obtain ⟨j, -, rfl⟩ := hm
         dsimp only; omega
   · unfold ownSet at he
-    rcases List.mem_cons.mp he with rfl | he
+    rcases mem_ownIns.mp he with rfl | he
+    · exact hscr
+    · unfold ownCut at he
+      rw [List.mem_flatMap] at he
+      obtain ⟨e', he', hm⟩ := he
+      have ha := H.apart e' he'
+      split at hm
+      · rw [List.mem_singleton] at hm; subst hm; exact ha
+      · rw [List.mem_map] at hm
+        obtain ⟨j, hj, rfl⟩ := hm
+        simp only [List.mem_filter, List.mem_range] at hj
+        unfold Site.scratchApart at ha ⊢
+        rw [decide_eq_true_eq] at ha ⊢
+        have : MemWidth.b1.bytes.toNat = 1 := by decide
+        dsimp only; rw [this]; omega
+  · unfold ownSet at he
+    rcases mem_ownIns.mp he with rfl | he
     · refine ⟨fun j hj => ?_, fun c hc => ?_⟩
       · replace hj : j < w.bytes.toNat := hj
         show (ownWrite r.own va.toNat x w.bytes.toNat)[va.toNat + j]? = some (writeM S (rel va.toNat) w x (rel (va.toNat + j)))
@@ -323,7 +456,8 @@ theorem Mems.store_own (hX : Placed X) (H : Mems X iv S0 own outs r S) {va : UIn
         split
         · rename_i hj; exact (write_in (by omega) hj).symm
         · rfl
-    · rw [List.mem_flatMap] at he
+    · unfold ownCut at he
+      rw [List.mem_flatMap] at he
       obtain ⟨e', he', hm⟩ := he
       obtain ⟨g1, g2⟩ := H.own e' he'
       split at hm
@@ -365,7 +499,7 @@ theorem Mems.store_cell (hX : Placed X) (H : Mems X iv S0 own outs r S) {va : UI
     by_cases e : i = j
     · subst e; simp [H.size, g1]
     · rw [ite_eq_right e, ite_eq_right (Ne.symm e)]
-  refine ⟨H.high, fun e he => ?_, by simpa using H.size, fun j v hj hv => ?_, fun j hj => ?_, fun j hj hn => ?_, fun j h1 h2 h3 => ?_⟩
+  refine ⟨H.high, H.apart, fun e he => ?_, by simpa using H.size, fun j v hj hv => ?_, fun j hj => ?_, fun j hj hn => ?_, fun j h1 h2 h3 => ?_⟩
   · have hz := H.high e he
     obtain ⟨q1, q2⟩ := H.own e he
     have out : ∀ j, writeM S (rel va.toNat) w x (rel (e.1 + j)) = S (rel (e.1 + j)) := fun j => write_out (by omega) (by omega) (by omega)
@@ -423,9 +557,12 @@ theorem astore_sound (hX : Placed X) {a b : ASt} (H : Mems X iv S0 a.own a.outs 
   split at h
   · cases h
   · rename_i hp
-    cases h
-    obtain ⟨b1, b2⟩ := own_place hp
-    exact ⟨rel va.toNat, _, by unfold rel; omega, by unfold rel; omega, by simp only [rstore, hp], H.store_own hX hv hp, rfl, rfl⟩
+    split at h
+    · rename_i hscr
+      cases h
+      obtain ⟨b1, b2⟩ := own_place hp
+      exact ⟨rel va.toNat, _, by unfold rel; omega, by unfold rel; omega, by simp only [rstore, hp], H.store_own hX hv hp hscr, rfl, rfl⟩
+    · cases h
   · rename_i hp
     rw [Option.map_eq_some_iff] at h
     obtain ⟨i, hi, rfl⟩ := h

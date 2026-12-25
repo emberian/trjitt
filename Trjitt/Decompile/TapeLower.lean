@@ -197,8 +197,8 @@ structure LowEnv where
   known : Array Explored
   /-- Words of the frame for inputs: what is more than these is loaded from where the accounts are mapped. -/
   room : Nat
-  /-- Nothing that callees read or write lies in the frame their copies are entered with, so the counter can. -/
-  apart : Bool
+  /-- Result node index for `(callNode, resIdx)` in `O(1)`. -/
+  resAt : Std.HashMap (Nat × Nat) Nat := {}
 
 def LowEnv.base (E : LowEnv) : Nat := 4096 * E.nest
 
@@ -587,10 +587,10 @@ def lowCond (n : Now) (a : Nat) (pol : Bool) (to : Option Nat) : PieceM Unit := 
     | none => whole
   | none => whole
 
-/-- `[r10 + off]` for the stack offset `o`, above the frame. -/
-def aboveOff (o : Nat) : PieceM Int16 := do
+/-- `[r10 + off]` for the stack offset `o` above the frame, when within signed 16-bit reach. -/
+def aboveOff? (o : Nat) : Option Int16 :=
   let d : Int := (o : Int) - (E.base + 4096)
-  if 0 ≤ d ∧ d + 8 ≤ 32767 then return Int16.ofInt d else throw s!"at depth {E.nest} the cell {o} is out of reach"
+  if 0 ≤ d ∧ d + 8 ≤ 32767 then some (Int16.ofInt d) else none
 
 /-- Everything that is read later and lies in `r0 .. r5` goes to the frame. -/
 def clearLow (n : Now) : PieceM Unit := do for r in List.range 6 do vacate E { n with i := n.i + 1 } r
@@ -607,7 +607,7 @@ def ofCallee {α : Type} (c : CallSpec) (x : Except String α) : Except String �
   | .ok a => .ok a
   | .error e => .error s!"callee {c.prog} {c.entry}: {e}"
 
-/-- The same callee on the same known arguments has one copy. -/
+/-- The same callee on the same known arguments has one copy, written once at slot 0 and relocated when placed. -/
 def copyFor (c : CallSpec) (args : List AV) : PieceM Nat := do
   let k := renamed #[] c
   let s ← getThe LowSt
@@ -615,13 +615,8 @@ def copyFor (c : CallSpec) (args : List AV) : PieceM Nat := do
   | some j => return j
   | none =>
     let some P := E.Ps[c.prog]? | throw "no such program"
-    let cw ← match s.cw with | some w => pure w | none => do
-      let w ← if E.apart then pure 1022 else freshWords 2
-      modifyThe LowSt fun s => { s with cw := some w, tw := w + 1 }
-      pure w
-    -- it is written to lie at 0, and again when its place is known
     let some x := E.known.find? fun x => x.c = k && x.args = args | throw "a callee that was not explored"
-    let o ← ofCallee c (copyOf P x 0 (stackAt + E.base + 8192) (stackAt + E.base + 8 * cw) (stackAt + E.base + 8 * (cw + 1)))
+    let o ← ofCallee c (copyOf P x E.nest (stackAt + E.base + 4096))
     let s ← getThe LowSt
     if o.reads && s.data.isSome && s.data ≠ some c.prog then throw "data of two programs"
     set { s with copies := s.copies.push o.copy, tails := s.tails.push o.code, data := if o.reads then some c.prog else s.data }
@@ -629,51 +624,55 @@ def copyFor (c : CallSpec) (args : List AV) : PieceM Nat := do
 
 def lowCall (n : Now) (i : Nat) (c : CallSpec) : PieceM Unit := do
   let D := E.D
-  let node (k : Nat) : Option Nat := (List.range D.nds.size).find? fun j => D.nds[j]! = .res k i
+  let node (k : Nat) : Option Nat := E.resAt[(i, k)]?
   let some st := node c.nres | throw "a call that nobody counts"
   let some rs := (List.range c.nres).mapM node | throw "a call without its results"
   -- a register for the count that has no result
   let some q := [1, 2, 3, 4, 5].find? fun q : Nat => !c.rets.contains q.toUInt8 | ofCallee c (.error "results in all registers")
   let args := argsOf D c
   let k ← copyFor E c args
-  let some cw := (← getThe LowSt).cw | throw "no counter"
   -- what goes in through the caller's cells
-  for q in c.ins do
-    if q.2.1 ≠ .b8 then ofCallee c (.error "a narrow cell")
-    let r ← valReg E n [] q.2.2
-    emitStep (.stx .b8 10 r.toUInt8 (← aboveOff E (q.1.toNat - stackAt)))
+  for cell in c.ins do
+    if cell.2.1 ≠ .b8 then ofCallee c (.error "a narrow cell")
+    if cell.1.toNat < stackAt + E.base + 4096 then throw s!"at depth {E.nest} the cell {cell.1.toNat - stackAt} is out of reach"
+    let r ← valReg E n [] cell.2.2
+    match aboveOff? E (cell.1.toNat - stackAt) with
+    | some off => emitStep (.stx .b8 10 r.toUInt8 off)
+    | none =>
+      let b ← litReg E n [r] cell.1
+      emitStep (.stx .b8 b.toUInt8 r.toUInt8 0)
   -- arguments that lie in registers the others go to are put away first
   for r in List.range 6 do
     if let .val v ← heldBy r then if c.regs.contains v && (E.load? v).isNone then let _ ← save E n v r
   clearLow E n
   for j in List.range 5 do unless c.unread.contains j do loadInto E (j + 1) (c.regs.getD j 0)
-  if cw < 512 then emitStep (.stImm .b8 10 (wordOff cw 0) 1) else
-    -- `r0` is free: the call gives it a new value
-    emitStep (.alu64Imm .mov 0 1)
-    emitStep (.stx .b8 10 0 (wordOff cw 0))
-  let s ← getThe LowSt
+  let K := (← getThe LowSt).copies[k]!
   modifyThe LowSt fun s => { s with calls := s.calls.push (s.code.size, k) }
   emit (.callImm 0)
-  emit (.ldx .b8 q.toUInt8 10 (wordOff cw 0))
+  emit (.lddw q.toUInt8 K.cnt.toUInt64)
+  emit (.ldx .b8 q.toUInt8 q.toUInt8 0)
   modifyThe LowSt fun t => { t with jumps := t.jumps.push (t.code.size, t.pc, none) }
   emit (.jcc64Imm .gt q.toUInt8 0 (Int32.ofNat replayLimit))
   note (.call i k q.toUInt8 st rs)
-  let _ := s
   let later (v : Nat) := (E.nextUse v (n.i + 1) n.hi).isSome
   if later (E.nc + st) then setReg q (.val (E.nc + st))
   for j in List.range c.rets.length do
     let v := E.nc + rs.getD (c.outs.size + j) 0
     if later v then setReg (c.rets.getD j 0).toNat (.val v)
-  let P := (← getThe LowSt).copies[k]!
   if later (E.nc + i) then
     let some prog := E.Ps[c.prog]? | throw "no such program"
-    if gives { P := prog, Q := prog.p, c := P.c, fp0 := 0, low := 0, cnt := 0, tmp := 0 } P.nodes 0 then setReg 0 (.val (E.nc + i)) else throw "a result that the callee does not give"
+    if gives { P := prog, Q := prog.p, c := K.c, fp0 := 0, low := 0, cnt := 0, tmp := 0 } K.nodes 0 then setReg 0 (.val (E.nc + i)) else throw "a result that the callee does not give"
   for j in List.range c.outs.size do
     let v := E.nc + rs.getD j 0
     if later v then
       let (va, w) := c.outs[j]!
+      if va.toNat < stackAt + E.base + 4096 then throw s!"at depth {E.nest} the cell {va.toNat - stackAt} is out of reach"
       let d ← alloc E { n with i := n.i + 1 } []
-      emitStep (.ldx w d.toUInt8 10 (← aboveOff E (va.toNat - stackAt)))
+      match aboveOff? E (va.toNat - stackAt) with
+      | some off => emitStep (.ldx w d.toUInt8 10 off)
+      | none =>
+        putLit d va
+        emitStep (.ldx w d.toUInt8 d.toUInt8 0)
       setReg d (.val v)
 
 /-- Word `j` of the frame has the constant `c`. -/
@@ -687,8 +686,7 @@ def litWord (n : Now) (j : Nat) (c : UInt64) : PieceM Unit := do
   modifyThe LowSt fun s => { s with here := { s.here with lits := s.here.lits.insert j c } }
 
 def lowDerive (n : Now) (i : Nat) (c : CallSpec) (find : Bool) (len : Nat) : PieceM Unit := do
-  let D := E.D
-  let node (k : Nat) : Option Nat := (List.range D.nds.size).find? fun j => D.nds[j]! = .res k i
+  let node (k : Nat) : Option Nat := E.resAt[(i, k)]?
   let some rs := (List.range 4).mapM node | throw "a derivation without its address"
   let sl := slicesOf len
   let shared (get : LowSt → Option Nat) (put : LowSt → Nat → LowSt) (k : Nat) : PieceM Nat := do
@@ -837,26 +835,31 @@ def lower (Ps : Array Prog) (p : Plan) (known : Array Explored) (room nest : Nat
     | .fact f => (factReads D whole f).foldl add m
     | .fork a pol _ => (factReads D whole (.cond a pol)).foldl add m
     | .leaf k => (leafReads p.paths[k]!).foldl add m
-  let above (a : UInt64) : Bool := stackAt + 4096 * nest + 8192 ≤ a.toNat
-  let apart := D.nds.all fun n => match n with
-    | .call c => c.derive.isSome || (above c.ownLo && c.ins.all (above ·.1) && c.outs.all (above ·.1))
-    | _ => true
-  let E : LowEnv := { Ps, D, paths := p.paths, nest, todo, uses, whole, known, room, apart }
+  let resAt : Std.HashMap (Nat × Nat) Nat := (Array.range D.nds.size).foldl (init := {}) fun m j => match D.nds[j]! with
+    | .res k i => m.insert (i, k) j
+    | _ => m
+  -- pre-order account words that are read so adjacent words of an account share one `memcpy` in `fx_proved_run`
+  let loadAddrs : Array Nat := ((Array.range D.nds.size).foldl (init := ({} : Std.HashMap Nat Unit)) fun m j =>
+    if (uses.getD (D.nc + j) #[]).isEmpty then m else match D.nds[j]! with
+      | .op (.load w a) =>
+        let i := a % 8
+        m.insert (if i + w.bytes.toNat ≤ 8 then a - i else a) ()
+      | _ => m).toList.map (·.1) |>.toArray.qsort (· < ·)
+  let (inWord0, inputs0, words0) := loadAddrs.foldl (init := (({} : Std.HashMap Nat Nat), (#[] : Array (Nat × Nat)), 0)) fun (iw, ins, w) a =>
+    if (ins.size < room || isLamports a) && w < 512 then (iw.insert a w, ins.push (w, a), w + 1) else (iw, ins, w)
+  let E : LowEnv := { Ps, D, paths := p.paths, nest, todo, uses, whole, known, room, resAt }
   let head : Array Insn := (Array.range nest).flatMap fun k => #[Insn.callImm (2 * k + 2), .exit]
-  let (acts, s) ← (lowWay E 0 todo.size).run { code := head, pc := 2 * nest, leaves := Array.replicate p.paths.size { puts := [], units := .lit 0 } }
+  let (acts, s) ← (lowWay E 0 todo.size).run { code := head, pc := 2 * nest, inWord := inWord0, inputs := inputs0, words := words0, leaves := Array.replicate p.paths.size { puts := [], units := .lit 0 } }
   let fail := s.pc
   let mut code := s.code ++ #[.alu64Imm .mov 0 0, .exit]
   let mut pc := s.pc + 2
-  -- the copies, now that their places are known
+  -- relocate each copy once to its slot
   let mut copies : Array Copy := #[]
-  for K in s.copies do
-    let some P := Ps[K.c.prog]? | throw "no such program"
-    let cw := s.cw.getD 0
-    let some x := known.find? fun x => x.c = K.c && x.args = K.args | throw "a callee that was not explored"
-    let o ← copyOf P x pc (stackAt + 4096 * nest + 8192) (stackAt + 4096 * nest + 8 * cw) (stackAt + 4096 * nest + 8 * s.tw)
-    copies := copies.push o.copy
-    code := code ++ o.code
-    pc := o.code.foldl (fun n i => n + i.slots) pc
+  for idx in [:s.copies.size] do
+    let (cCode, cCopy) := relocateCopy s.tails[idx]! s.copies[idx]! pc
+    copies := copies.push cCopy
+    code := code ++ cCode
+    pc := cCode.foldl (fun n i => n + i.slots) pc
   for (i, at', to) in s.jumps do
     let t := match to with | none => fail | some k => s.starts.getD k 0
     let off := (t : Int) - at' - 1

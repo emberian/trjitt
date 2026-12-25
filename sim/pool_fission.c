@@ -5556,7 +5556,10 @@ static TrjittPathStore *fx_store_new(const TrjittSimOptions *sim, uint32_t keep_
         const void **calls = (const void **)r->calls;
         trjitt_path_attach(calls);
         b->code = fx_code_new_shared(r->code_w, r->code_x, r->code_size, calls, &s->arena);
-    } else b->code = fx_code_new();
+    } else {
+        fx_proved_warm();
+        b->code = fx_code_new();
+    }
     s->cap_kept = max_paths ? max_paths : 4096U;
     s->kept = (FxKept *)fx_store_zalloc(s, (size_t)s->cap_kept * sizeof(FxKept));
     b->fam = (FxFam *)fx_store_zalloc(s, sizeof(FxFam));
@@ -5572,6 +5575,7 @@ TrjittPathStore *trjitt_path_store_new_shared(const TrjittSimOptions *sim, uint3
     return fx_store_new(sim, keep_rent_exempt, max_paths, r);
 }
 void trjitt_path_attach(const void **calls) {
+    fx_proved_warm();
     fx_code_calls(calls);
     calls[FX_FN_CALL] = (const void *)(uintptr_t)fx_call_site_native;
 }

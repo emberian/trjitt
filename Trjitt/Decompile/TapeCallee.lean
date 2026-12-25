@@ -73,6 +73,10 @@ structure Site where
 
 def Site.cfp (X : Site) (n : Nat) : UInt64 := (X.fp0 + 4096 * n).toUInt64
 
+/-- `[a, a + n)` touches neither `cnt` nor `tmp`. -/
+def Site.scratchApart (X : Site) (a n : Nat) : Bool :=
+  decide ((a + n ≤ X.cnt ∨ X.cnt + 8 ≤ a) ∧ (a + n ≤ X.tmp ∨ X.tmp + 8 ≤ a))
+
 def trunc (w : MemWidth) (v : UInt64) : UInt64 := readM (fun j => byteOf v j) 0 w
 def AV.trunc (w : MemWidth) : AV → AV
   | .k x => .k (TapeCode.trunc w x)
@@ -85,11 +89,18 @@ def ownGet (own : List (Nat × MemWidth × AV)) (a : Nat) (w : MemWidth) : Optio
   | some e => some e.2.2
   | none => if (List.range w.bytes.toNat).all fun j => own.any fun e => decide (e.1 ≤ a + j) && decide (a + j < e.1 + e.2.1.bytes.toNat) then some .any else none
 
-/-- A store: what it overwrites in part is known by bytes from then on. -/
+def ownIns (p : Nat × MemWidth × AV) : List (Nat × MemWidth × AV) → List (Nat × MemWidth × AV)
+  | [] => [p]
+  | e :: l => if p.1 ≤ e.1 then p :: e :: l else e :: ownIns p l
+
+def ownCut (a n : Nat) (own : List (Nat × MemWidth × AV)) : List (Nat × MemWidth × AV) :=
+  own.flatMap fun e =>
+    if e.1 + e.2.1.bytes.toNat ≤ a ∨ a + n ≤ e.1 then [e]
+    else ((List.range e.2.1.bytes.toNat).filter fun j => decide (e.1 + j < a) || decide (a + n ≤ e.1 + j)).map fun j => (e.1 + j, .b1, .any)
+
+/-- A store: what it overwrites in part is known by bytes from then on, kept in address order. -/
 def ownSet (own : List (Nat × MemWidth × AV)) (a : Nat) (w : MemWidth) (v : AV) : List (Nat × MemWidth × AV) :=
-  (a, w, v.trunc w) :: own.flatMap fun e =>
-    if e.1 + e.2.1.bytes.toNat ≤ a ∨ a + w.bytes.toNat ≤ e.1 then [e]
-    else ((List.range e.2.1.bytes.toNat).filter fun j => decide (e.1 + j < a) || decide (a + w.bytes.toNat ≤ e.1 + j)).map fun j => (e.1 + j, .b1, .any)
+  ownIns (a, w, v.trunc w) (ownCut a w.bytes.toNat own)
 
 def inCells (c : CallSpec) : Array (UInt64 × MemWidth) := c.ins.map fun q => (q.1, q.2.1)
 
@@ -119,7 +130,7 @@ def astore (X : Site) (a : ASt) (va : UInt64) (w : MemWidth) (v : AV) : Option A
   if v = .unset then none else
   match ownPlace X.P X.c va w with
   | none => none
-  | some true => some { a with own := ownSet a.own va.toNat w v }
+  | some true => if X.scratchApart va.toNat w.bytes.toNat then some { a with own := ownSet a.own va.toNat w v } else none
   | some false => (cellIdx X.c.outs va w).map fun i => { a with outs := i :: a.outs }
 
 /-! ## One instruction -/
@@ -286,10 +297,27 @@ def framesLe : List AFrame → List AFrame → Bool
   | f :: fs, g :: gs => f.le g && framesLe fs gs
   | _, _ => false
 
+def ownSorted : List (Nat × MemWidth × AV) → Bool
+  | [] | [_] => true
+  | e :: g :: l => decide (e.1 ≤ g.1) && ownSorted (g :: l)
+
+def ownCellLe (a : List (Nat × MemWidth × AV)) (q : Nat × MemWidth × AV) : Bool :=
+  match ownGet a q.1 q.2.1 with | some v => v.le q.2.2 | none => false
+
+def ownLeGo : List (Nat × MemWidth × AV) → List (Nat × MemWidth × AV) → Bool
+  | _, [] => true
+  | [], _ :: _ => false
+  | e :: as, g :: bs =>
+    if e.1 + e.2.1.bytes.toNat ≤ g.1 then ownLeGo as (g :: bs)
+    else (if e.1 = g.1 && e.2.1 = g.2.1 then e.2.2.le g.2.2 else ownCellLe (e :: as) g) && ownLeGo (e :: as) bs
+
+def ownLe (a b : List (Nat × MemWidth × AV)) : Bool :=
+  if ownSorted b then ownLeGo a b else b.all (ownCellLe a)
+
 /-- `b` says no more than `a`. -/
 def ASt.le (a b : ASt) : Bool :=
   decide (a.pc = b.pc ∧ a.cpc = b.cpc ∧ a.fp = b.fp ∧ a.due = b.due) && (List.range 10).all (fun i => (a.regs.getD i .unset).le (b.regs.getD i .unset)) && decide (b.regs.size = 10) &&
-    framesLe a.frames b.frames && b.own.all (fun e => match ownGet a.own e.1 e.2.1 with | some v => v.le e.2.2 | none => false) && b.outs.all (a.outs.contains ·)
+    framesLe a.frames b.frames && ownLe a.own b.own && b.outs.all (a.outs.contains ·)
 
 def follow (nodes : Array Node) : List ASt → List Nat → Bool
   | [], [] => true
@@ -306,9 +334,10 @@ def cellsOf (c : CallSpec) : List (UInt64 × MemWidth) := (inCells c).toList ++ 
 /-- The callee's cells lie between the frame of the path's code and the callee's own frames, and two of them are one or apart. -/
 def Site.ok (X : Site) : Bool :=
   decide (X.P.p.version ≠ .v2 ∧ X.Q.version = .v0 ∧ X.Q.cfg.enableStackFrameGaps = false ∧ X.Q.cfg.stackFrameSize = 4096 ∧ X.c.derive = none) &&
-  decide (stackAt' + 4096 ≤ X.low ∧ X.low ≤ X.fp0 ∧ X.fp0 ≤ X.low + 4096 ∧ X.fp0 ≤ stackAt' + 65536 ∧ stackAt' ≤ X.cnt ∧ X.cnt + 8 ≤ X.low ∧ stackAt' ≤ X.tmp ∧ X.tmp + 8 ≤ X.low ∧ (X.cnt + 8 ≤ X.tmp ∨ X.tmp + 8 ≤ X.cnt)) &&
+  decide (stackAt' + 4096 ≤ X.low ∧ X.low ≤ X.fp0 ∧ X.fp0 ≤ stackAt' + 172032 ∧ X.low ≤ X.cnt ∧ X.cnt + 8 ≤ stackAt' + 262144 ∧ X.low ≤ X.tmp ∧ X.tmp + 8 ≤ stackAt' + 262144 ∧ (X.cnt + 8 ≤ X.tmp ∨ X.tmp + 8 ≤ X.cnt)) &&
   decide (X.low ≤ X.c.ownLo.toNat ∧ X.c.ownLo.toNat + 65536 ≤ stackAt' + 262144) &&
   (cellsOf X.c).all (fun p => decide (X.low ≤ p.1.toNat ∧ p.1.toNat + p.2.bytes.toNat ≤ X.c.ownLo.toNat) &&
+    X.scratchApart p.1.toNat p.2.bytes.toNat &&
     (cellsOf X.c).all fun q => decide (p = q ∨ p.1.toNat + p.2.bytes.toNat ≤ q.1.toNat ∨ q.1.toNat + q.2.bytes.toNat ≤ p.1.toNat)) &&
   (List.range X.c.outs.size).all fun i => decide (cellIdx X.c.outs X.c.outs[i]!.1 X.c.outs[i]!.2 = some i)
 where stackAt' : Nat := 0x200000000

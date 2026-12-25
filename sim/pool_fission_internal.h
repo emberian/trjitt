@@ -560,6 +560,7 @@ uint64_t  *fx_lower_paths(FxProver *v, const FxTapeX *const *x, const uint8_t (*
                            FxCallee *of);
 
 const FxProved *fx_proved_load(FxCode *code, uint64_t *w, uint64_t n, const FxTapeX *const *x, uint32_t n_x, const uint64_t len[FX_SLOTS], uint32_t *joined, void *(*take)(void *user, size_t n), void *user);
+void       fx_proved_warm(void);
 /* 1 when a path held. `left[0]`: its units, `left[1]`: which one; behind them its log, as `x->log` of its tape says. `say`: how it ended, if none did. */
 int        fx_proved_run(const FxProved *p, const FxSlots *slots, uint64_t *left, int say);
 

@@ -17,11 +17,26 @@ def AV.join : AV → AV → AV
   | .k x, .k y => if x = y then .k x else .any
   | _, _ => .any
 
+def ownStrict : List (Nat × MemWidth × AV) → Bool
+  | [] | [_] => true
+  | e :: g :: l => decide (e.1 + e.2.1.bytes.toNat ≤ g.1) && ownStrict (g :: l)
+
+def ownJoinGo : List (Nat × MemWidth × AV) → List (Nat × MemWidth × AV) → List (Nat × MemWidth × AV)
+  | [], _ | _, [] => []
+  | e :: as, g :: bs =>
+    if g.1 + g.2.1.bytes.toNat ≤ e.1 then ownJoinGo (e :: as) bs
+    else if e.1 + e.2.1.bytes.toNat ≤ g.1 then ownJoinGo as (g :: bs)
+    else if e.1 = g.1 && e.2.1 = g.2.1 then (e.1, e.2.1, e.2.2.join g.2.2) :: ownJoinGo as bs
+    else match (ownGet (g :: bs) e.1 e.2.1).map fun v => (e.1, e.2.1, e.2.2.join v) with
+      | some x => x :: ownJoinGo as (g :: bs)
+      | none => ownJoinGo as (g :: bs)
+
 def ASt.join (a b : ASt) : ASt :=
   { a with
     regs := (Array.range 10).map fun i => (a.regs.getD i .unset).join (b.regs.getD i .unset)
     frames := (a.frames.zip b.frames).map fun (f, g) => { f with r6 := f.r6.join g.r6, r7 := f.r7.join g.r7, r8 := f.r8.join g.r8, r9 := f.r9.join g.r9 }
-    own := a.own.filterMap fun e => (ownGet b.own e.1 e.2.1).map fun v => (e.1, e.2.1, e.2.2.join v)
+    own := if ownStrict a.own && ownStrict b.own then ownJoinGo a.own b.own
+      else a.own.filterMap fun e => (ownGet b.own e.1 e.2.1).map fun v => (e.1, e.2.1, e.2.2.join v)
     outs := a.outs.filter b.outs.contains }
 
 /-- An address in the stack. -/
@@ -41,10 +56,20 @@ inductive Same where
 And they have set the `cells`, too: a function leaves a result only if it says so in another cell, and what is known of the two belongs together. -/
 def ASt.alike (cells : Same) (a b : ASt) : Bool :=
   let same (x y : AV) : Bool := !(x.pointer || y.pointer) || x == y || x == .unset || y == .unset
-  let has (l m : List (Nat × MemWidth × AV)) : Bool := l.all fun e => !(cells = .all || (cells = .outer && e.1 + 4096 < a.fp.toNat) || e.2.2.pointer) || m.any fun g => g.1 == e.1 && g.2.1 == e.2.1 && (!(e.2.2.pointer || g.2.2.pointer) || g.2.2 == e.2.2)
+  let must (fp : Nat) (e : Nat × MemWidth × AV) : Bool := cells = .all || (cells = .outer && e.1 + 4096 < fp) || e.2.2.pointer
+  let pairOk (e g : Nat × MemWidth × AV) : Bool := g.1 == e.1 && g.2.1 == e.2.1 && (!(e.2.2.pointer || g.2.2.pointer) || g.2.2 == e.2.2)
+  let rec scan : List (Nat × MemWidth × AV) → List (Nat × MemWidth × AV) → Bool
+    | [], bs => bs.all fun g => !must b.fp.toNat g
+    | as, [] => as.all fun e => !must a.fp.toNat e
+    | e :: as, g :: bs =>
+      if e.1 < g.1 then !must a.fp.toNat e && scan as (g :: bs)
+      else if g.1 < e.1 then !must b.fp.toNat g && scan (e :: as) bs
+      else (!(must a.fp.toNat e || must b.fp.toNat g) || pairOk e g) && scan as bs
+  let has (fp : Nat) (l m : List (Nat × MemWidth × AV)) : Bool := l.all fun e => !must fp e || m.any (pairOk e)
   (List.range 10).all (fun i => same (a.regs.getD i .unset) (b.regs.getD i .unset)) && a.frames.length == b.frames.length &&
     (a.frames.zip b.frames).all (fun (f, g) => f.ret == g.ret && same f.r6 g.r6 && same f.r7 g.r7 && same f.r8 g.r8 && same f.r9 g.r9) &&
-    (cells ≠ .all || a.own.length == b.own.length) && has a.own b.own && has b.own a.own
+    (cells ≠ .all || a.own.length == b.own.length) &&
+    (if ownStrict a.own && ownStrict b.own then scan a.own b.own else has a.fp.toNat a.own b.own && has b.fp.toNat b.own a.own)
 
 /-- When states of one place are made one. -/
 inductive Merge where
@@ -253,22 +278,39 @@ def countCode (cntOff tmpOff : Int16) (n : Nat) : Option Nat → Array Insn
 def off16 (a b : Int) : Except String Int16 :=
   if -32768 ≤ a - b ∧ a - b ≤ 32767 then .ok (Int16.ofInt (a - b)) else .error "out of reach"
 
-/-- Registers that may still be read, for every place, going around until nothing changes. -/
-def liveness (P : Prog) (rets : List Reg) (keys : Array Key) (edges : Std.HashMap Key (List Key)) : Nat → Std.HashMap Key (List Nat) → Std.HashMap Key (List Nat)
-  | 0, _ => keys.foldl (fun m k => m.insert k (List.range 10)) {}
-  | n + 1, live =>
-    let (live, changed) := keys.foldr (init := (live, false)) fun k (live, ch) =>
-      let i := (P.p.insns[k.2.2]!).getD .exit
-      let after := (edges.getD k []).foldl (fun (s : List Nat) j => (live.getD j []).foldl (fun s r => if s.contains r then s else r :: s) s) []
-      let out := match i with
-        -- what is read where it returns to, but for the registers it gives back; and the result
-        | .exit => if k.1 = 0 then 0 :: (rets.map fun (r : Reg) => r.toNat).eraseDups else after.filter (· ≤ 5)
-        -- what the function that is called reads, and what is read of the registers that are kept when it is back
-        | .callImm _ => ((live.getD (k.1, k.2.1, k.2.2 + 1) []).filter (· ≥ 6)).foldl (fun s r => if s.contains r then s else r :: s) after
+def bits16 (l : List Nat) : UInt16 := l.foldl (fun (m : UInt16) r => if r < 10 then m ||| ((1 : UInt16) <<< r.toUInt16) else m) 0
+
+def free16 (m : UInt16) : Option Nat := (List.range 10).find? fun r => (m &&& ((1 : UInt16) <<< r.toUInt16)) == 0
+
+/-- Registers that may still be read, as a 10-bit mask per place, going around until nothing changes. -/
+def liveness (P : Prog) (rets : List Reg) (keys : Array Key) (keyId : Std.HashMap Key Nat) (edges : Std.HashMap Key (List Key)) : Array UInt16 := Id.run do
+  let n := keys.size
+  let insns : Array Insn := keys.map fun k => (P.p.insns[k.2.2]!).getD .exit
+  let succs : Array (List Nat) := keys.map fun k => (edges.getD k []).filterMap (keyId[·]?)
+  let retAfter : Array (Option Nat) := keys.map fun k => keyId[(k.1, k.2.1, k.2.2 + 1)]?
+  let rdMask : Array UInt16 := insns.map fun i => bits16 (readsOf i)
+  let clrMask : Array UInt16 := insns.map fun i => (0x03ff : UInt16) ^^^ bits16 (setsOf i)
+  let exit0 : UInt16 := (1 : UInt16) ||| bits16 (rets.map (·.toNat))
+  let mut live : Array UInt16 := Array.replicate n (0x03ff : UInt16)
+  for _ in [:400] do
+    let mut changed := false
+    let mut idx := n
+    while idx > 0 do
+      idx := idx - 1
+      let i := insns[idx]!
+      let after : UInt16 := succs[idx]!.foldl (fun (s : UInt16) j => s ||| live[j]!) 0
+      let out : UInt16 := match i with
+        | .exit => if keys[idx]!.1 = 0 then exit0 else after &&& 0x003f
+        | .callImm _ => match retAfter[idx]! with
+          | some j => after ||| (live[j]! &&& 0x03c0)
+          | none => after
         | _ => after
-      let new := (readsOf i).foldl (fun s r => if s.contains r || r ≥ 10 then s else r :: s) (out.filter fun r => !(setsOf i).contains r)
-      if new.length != (live.getD k []).length then (live.insert k new, true) else (live, ch)
-    if changed then liveness P rets keys edges n live else live
+      let new : UInt16 := (out &&& clrMask[idx]!) ||| rdMask[idx]!
+      if new != live[idx]! then
+        live := live.set! idx new
+        changed := true
+    if !changed then break
+  return live
 
 structure Lay where
   P : Prog
@@ -367,13 +409,44 @@ def exploreCallee (P : Prog) (c : CallSpec) (args : List AV) : Except String Exp
   let (E, tables) ← settle 6 ways {}
   return { c, args, E, tables }
 
-/-- The copy of an explored callee, to lie at slot `start` of the code; frame and words as in `Site`. -/
-def copyOf (P : Prog) (x : Explored) (start fp0 cnt tmp : Nat) : Except String CopyOut := do
+/-- Shift a copy written at slot 0 to slot `delta`. -/
+def relocateCopy (code : Array Insn) (K : Copy) (delta : Nat) : Array Insn × Copy :=
+  let code' := code.map fun
+    | .callImm t => .callImm (t + delta)
+    | i => i
+  let nodes' := K.nodes.map fun nd =>
+    { nd with st := { nd.st with cpc := nd.st.cpc + delta, frames := nd.st.frames.map fun f => { f with cret := f.cret + delta } } }
+  (code', { K with pc := K.pc + delta, nodes := nodes' })
+
+/-- The copy of an explored callee at slot 0, aligning its frame to `c.r10` and placing its counter in `[-4096, 0)` where free. -/
+def copyOf (P : Prog) (x : Explored) (cNest low : Nat) : Except String CopyOut := do
   let { c, args, E, tables } := x
   let some k0 := E.mets[0]?.map (·.st.key) | throw "nothing"
+  let baseFp := low + 4096
+  let knest :=
+    if baseFp ≤ c.r10.toNat && (c.r10.toNat - baseFp) % 4096 == 0 then
+      let d := (c.r10.toNat - baseFp) / 4096
+      if cNest + d ≤ 36 && baseFp + 4096 * d ≤ stackAt + 172032 then d else 0
+    else 0
+  let fp0 := baseFp + 4096 * knest
   -- the places, one behind the other as in the program
   let keys := (E.at'.toList.map (·.1)).toArray.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && (a.2.1 < b.2.1 || (a.2.1 == b.2.1 && a.2.2 < b.2.2)))
   let insnAt (k : Key) : Insn := (P.p.insns[k.2.2]!).getD .exit
+  let mut busy : Array (Nat × Nat) := (cellsOf c).foldl (fun a p => a.push (p.1.toNat, p.2.bytes.toNat)) #[]
+  for m in E.mets do
+    if !m.trap then
+      match insnAt m.st.key with
+      | .stx w d _ off | .stImm w d off _ =>
+        if let some va := m.st.addr d off then busy := busy.push (va.toNat, w.bytes.toNat)
+      | _ => pure ()
+  let freeAt (a : Nat) : Bool :=
+    low ≤ a && a + 16 ≤ stackAt + 262144 && busy.all fun (b, n) => a + 16 ≤ b || b + n ≤ a
+  let cands := (List.range 256).map (fun j => fp0 - 4096 + 16 * j) ++
+    (List.range 1024).map (fun j => fp0 + 16 * j) ++
+    (List.range (knest * 256)).map (fun j => low + 16 * j)
+  let some cnt := cands.find? freeAt | throw "no room for the counter"
+  let tmp := cnt + 8
+  let initOff ← off16 cnt fp0
   let trapAt : Std.HashMap Key Unit := E.mets.foldl (fun m x => if x.trap then m.insert x.st.key () else m) {}
   let edges : Std.HashMap Key (List Key) := E.mets.foldl (init := {}) fun m x =>
     x.next.foldl (fun m j => let k := E.mets[j]!.st.key; let l := m.getD x.st.key []; if l.contains k then m else m.insert x.st.key (k :: l)) m
@@ -394,25 +467,28 @@ def copyOf (P : Prog) (x : Explored) (start fp0 cnt tmp : Nat) : Except String C
       | none => pure m
     | _ => pure m
   let reads := data.fold (fun b _ v => b || v.isNone) (!tables.isEmpty)
-  let live := liveness P c.rets keys edges 400 {}
-  let free (l : List Nat) : Option Nat := (List.range 10).find? fun r => !l.contains r
+  let keyId : Std.HashMap Key Nat := (Array.range keys.size).foldl (fun m i => m.insert keys[i]! i) {}
+  let live := liveness P c.rets keys keyId edges
+  let liveAt (k : Key) : UInt16 := match keyId[k]? with | some i => live[i]! | none => 0
   let mut pieces : Array Piece := #[]
   let mut num : Std.HashMap Key Nat := {}
   let mut dues : Std.HashMap Key Nat := ({} : Std.HashMap Key Nat).insert k0 0
-  let mut pc := start
-  for k in keys do
+  let head : Array Insn := ((Array.range knest).flatMap fun j => #[Insn.callImm (2 * j + 2), .exit]).push (.stImm .b8 10 initOff 1)
+  let mut pc := 2 * knest + 1
+  for idx in [:keys.size] do
+    let k := keys[idx]!
     let trap := trapAt.contains k
     let i := insnAt k
     let due := if k == k0 then 0 else if leaders.contains k then 1 else dues.getD k 1
     let next := edges.getD k []
-    let after := next.foldl (fun s j => s ++ live.getD j []) []
+    let afterMask : UInt16 := next.foldl (fun (s : UInt16) j => s ||| liveAt j) 0
     let table : Option (Nat × Bool) ← match tables.contains k, i with
-      | true, .ldx _ d r _ => pure (some (if d ≠ r then (d.toNat, false) else match free (r.toNat :: after) with
+      | true, .ldx _ d r _ => pure (some (if d ≠ r then (d.toNat, false) else match free16 (afterMask ||| ((1 : UInt16) <<< r.toNat.toUInt16)) with
         | some t => (t, false)
         | none => (if r = 0 then 1 else 0, true)))
       | _, _ => pure none
-    let p : Piece := { key := k, insn := i, table, due, before := !trap && isLeave i && due > 0, after := false, freeBefore := free (live.getD k []), trap, data := if table.isSome then none else data.getD k none
-                       freeAfter := free (next.foldl (fun s j => s ++ live.getD j []) []), cpc := pc }
+    let p : Piece := { key := k, insn := i, table, due, before := !trap && isLeave i && due > 0, after := false, freeBefore := free16 live[idx]!, trap, data := if table.isSome then none else data.getD k none
+                       freeAfter := free16 afterMask, cpc := pc }
     -- a place that jumps lead to has one instruction due
     let p := { p with after := !isLeave i && !trap && p.behind > 1 && next.any leaders.contains }
     for n in next do if !leaders.contains n then dues := dues.insert n p.behind
@@ -420,18 +496,19 @@ def copyOf (P : Prog) (x : Explored) (start fp0 cnt tmp : Nat) : Except String C
     pieces := pieces.push p
     pc := pc + p.size
   let L : Lay := { P, fp0, cnt, tmp, pieces, num, trapPc := pc }
-  let mut code : Array Insn := #[]
+  let mut code : Array Insn := head
   for p in pieces do code := code ++ (← L.code p)
   code := code ++ #[.alu64Imm .mov 0 0, .alu64Reg .div 0 0]
   -- the states: one where a place is reached, one behind the counting before, one per way behind the counting after
   let pieceOf (m : Met) : Piece := (L.at' m.st.key).getD default
   let width (m : Met) : Nat := let p := pieceOf m; if p.trap then 1 else 1 + (if p.before then 1 else 0) + (if p.after then m.next.length else 0)
   let first : Array Nat := (E.mets.foldl (fun (a, n) m => (a.push n, n + width m)) ((#[] : Array Nat), 0)).1
-  let mask (k : Key) (a : ASt) : ASt := let l := live.getD k []; { a with regs := (Array.range 10).map fun i => if l.contains i then a.regs.getD i .unset else .unset }
+  let hasBit (m : UInt16) (r : Nat) : Bool := (m &&& ((1 : UInt16) <<< r.toUInt16)) != 0
+  let mask (k : Key) (a : ASt) : ASt := let l := liveAt k; { a with regs := (Array.range 10).map fun i => if hasBit l i then a.regs.getD i .unset else .unset }
   let framed (a : ASt) : ASt := { a with frames := (List.range a.frames.length).map fun i =>
     let f := a.frames[i]!
-    let l := live.getD (a.frames.length - 1 - i, f.fp, f.ret) []
-    let keep (r : Nat) (v : AV) : AV := if l.contains r then v else .unset
+    let l := liveAt (a.frames.length - 1 - i, f.fp, f.ret)
+    let keep (r : Nat) (v : AV) : AV := if hasBit l r then v else .unset
     { f with r6 := keep 6 f.r6, r7 := keep 7 f.r7, r8 := keep 8 f.r8, r9 := keep 9 f.r9, cret := ((L.at' (a.frames.length - 1 - i, f.fp, f.ret - 1)).map Piece.end').getD 0 } }
   let mut nodes : Array Node := #[]
   for m in E.mets do
@@ -451,6 +528,6 @@ def copyOf (P : Prog) (x : Explored) (start fp0 cnt tmp : Nat) : Except String C
           let b := E.mets[j]!.st
           nodes := nodes.push { st := { framed (mask b.key b) with cpc := p.end', due := p.behind }, kind := .count (p.freeAfter.getD 1).toUInt8 p.freeAfter.isNone 1, next := [first[j]!] }
       else nodes := nodes.push { st := run, kind := how, next := m.next.map (first[·]!) }
-  return { code, copy := { c, args, pc := start, nodes }, reads }
+  return { code, copy := { c, args, pc := 0, nest := knest, cnt, tmp, nodes }, reads }
 
 end Trjitt.Decompile.TapeCode

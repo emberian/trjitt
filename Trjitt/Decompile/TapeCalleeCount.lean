@@ -33,27 +33,37 @@ theorem Runs.quiet {b : ASt} {s' : VmState} (h : Runs X iv s0 a k r s) (hb : b.p
   exact ⟨hs, b7, by rw [b1]; exact h.pc, hpc, h.rsz, hr, by rw [b2]; exact h.fp, by rw [h10, b3]; exact h.cfp, by rw [b3]; exact h.depth, by rw [b3, hf]; exact h.frames,
     by rw [b4, b5]; exact hm, ⟨b6, hcnt⟩, by have := h.room; omega, hrest⟩
 
-/-- A word below the callee's memory changes nothing that is known. -/
+/-- A scratch word changes nothing that is known. -/
 theorem Mems.scratch (hX : Placed X) {S0 S : Mem} {own : List (Nat × MemWidth × AV)} {outs : List Nat} (H : Mems X iv S0 own outs r S) {va : Nat} (hv : va = X.cnt ∨ va = X.tmp) (x : UInt64) :
     Mems X iv S0 own outs r (writeM S (rel va) .b8 x) := by
   have p1 := hX.own; have p2 := hX.low; have p3 := hX.cnt
   have b8 : MemWidth.b8.bytes.toNat = 8 := by decide
-  have hlo : stackAt ≤ va ∧ va + 8 ≤ X.low := by
-    rcases hv with e | e
-    · rw [e]; exact ⟨p3.1, p3.2.1⟩
-    · rw [e]; exact ⟨p3.2.2.1, p3.2.2.2.1⟩
+  have hlo : stackAt ≤ va ∧ X.low ≤ va := by
+    have s_lo : stackAt ≤ X.low := Nat.le_trans (Nat.le_add_right stackAt 4096) p2.1
+    rcases hv with rfl | rfl
+    · exact ⟨Nat.le_trans s_lo p3.1, p3.1⟩
+    · exact ⟨Nat.le_trans s_lo p3.2.2.1, p3.2.2.1⟩
+  have apart_of : ∀ a n, X.scratchApart a n = true → a + n ≤ va ∨ va + 8 ≤ a := fun a n hs => by
+    unfold Site.scratchApart at hs
+    rw [decide_eq_true_eq] at hs
+    rcases hv with e | e <;> rw [e]
+    · exact hs.1
+    · exact hs.2
   have far : ∀ p ∈ cellsOf X.c, readM (writeM S (rel va) .b8 x) (rel p.1.toNat) p.2 = readM S (rel p.1.toNat) p.2 := fun p hp => by
-    have := hX.cell p hp
-    exact readM_off (.inr (by rw [b8]; unfold rel; omega))
-  have out : ∀ a, X.c.ownLo.toNat ≤ a → writeM S (rel va) .b8 x (rel a) = S (rel a) := fun a ha => write_out hlo.1 (by omega) (by rw [b8]; omega)
-  refine ⟨H.high, fun e he => ?_, H.size, fun i v hi hv => by rw [far _ (mem_outs hi)]; exact H.outv i v hi hv, H.outs, fun i hi hn => by rw [far _ (mem_ins hi)]; exact H.ins i hi hn,
+    have hc := hX.cell p hp
+    have hs := apart_of p.1.toNat p.2.bytes.toNat (hX.apart p hp)
+    exact readM_off (by rw [b8]; unfold rel; omega)
+  refine ⟨H.high, H.apart, fun e he => ?_, H.size, fun i v hi hv => by rw [far _ (mem_outs hi)]; exact H.outv i v hi hv, H.outs, fun i hi hn => by rw [far _ (mem_ins hi)]; exact H.ins i hi hn,
     fun j h1 h2 h3 => ?_⟩
   · have hz := H.high e he
+    have hs := apart_of e.1 e.2.1.bytes.toNat (H.apart e he)
+    have out : ∀ j, j < e.2.1.bytes.toNat → writeM S (rel va) .b8 x (rel (e.1 + j)) = S (rel (e.1 + j)) := fun j hj =>
+      write_out hlo.1 (by omega) (by rw [b8]; omega)
     obtain ⟨q1, q2⟩ := H.own e he
-    refine ⟨fun j hj => by rw [out _ (by omega)]; exact q1 j hj, fun c hc i hi => ?_⟩
+    refine ⟨fun j hj => by rw [out j hj]; exact q1 j hj, fun c hc i hi => ?_⟩
     rw [q2 c hc i hi]
     split
-    · exact (out _ (by omega)).symm
+    · rename_i hlt; exact (out i hlt).symm
     · rfl
   · rw [← H.low j h1 h2 h3]
     unfold writeM
@@ -116,9 +126,12 @@ theorem counts (hX : Placed X) {sys : SyscallHandler} {n : Nat} {due : Nat} (hs 
     {m : Nat} {sF : VmState} (he : Ends X.Q sys m s sF) :
     ∃ m' t, m' < m ∧ Ends X.Q sys m' t sF ∧ Moved q 3 s t ∧ stk t = writeM (stk s) (rel X.cnt) .b8 (readM (stk s) (rel X.cnt) .b8 + due.toUInt64) := by
   have p1 := hX.own; have p2 := hX.low; have p3 := hX.cnt
-  have fit : rel X.cnt + MemWidth.b8.bytes.toNat ≤ stackLen := by rw [bytes_b8]; unfold rel stackLen; omega
+  have s_lo : stackAt ≤ X.low := Nat.le_trans (Nat.le_add_right stackAt 4096) p2.1
+  have fit : rel X.cnt + MemWidth.b8.bytes.toNat ≤ stackLen := by
+    rw [bytes_b8]; have h1 := p3.1; have h2 := p3.2.1; unfold rel; omega
   have ne : (10 : Reg) ≠ q := fun e => by rw [← e] at hq; exact absurd hq (by decide)
-  have big : stackAt ≤ X.cnt ∧ X.cnt < 0x300000000 := ⟨p3.1, by have := stackAt_eq; omega⟩
+  have big : stackAt ≤ X.cnt ∧ X.cnt < 0x300000000 :=
+    ⟨Nat.le_trans s_lo p3.1, by have h2 := p3.2.1; have es := stackAt_eq; unfold stackLen at h2; omega⟩
   unfold countsAt at hc
   split at hc
   · rename_i a1 o1 b1 m1 c1 o2 h1 h2 h3

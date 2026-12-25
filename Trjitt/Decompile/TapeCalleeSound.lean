@@ -36,14 +36,12 @@ theorem Runs.le {b : ASt} (h : Runs X iv s0 a k r s) (hl : a.le b = true) : Runs
   obtain ⟨⟨⟨⟨⟨⟨l1, l2, l3, l4⟩, l5⟩, l6⟩, l7⟩, l8⟩, l9⟩ := hl
   obtain ⟨f1, f2⟩ := framesLe_sound l7 h.frames
   refine ⟨h.sane, l6, h.pc.trans l1, h.cpc.trans l2, h.rsz, fun d hd => (h.regs d hd).le (l5 _ hd), h.fp.trans l3, by rw [f2]; exact h.cfp, by rw [f2]; exact h.depth, f1, ?_, by rw [← l4]; exact h.cnt, h.room, h.rest⟩
-  have get : ∀ e ∈ b.own, ∃ v, ownGet a.own e.1 e.2.1 = some v ∧ v.le e.2.2 = true := fun e he => by
-    have := l8 e he
-    split at this
-    · rename_i v hv; exact ⟨v, hv, this⟩
-    · cases this
-  refine ⟨fun e he => ?_, fun e he => ?_, h.mems.size, h.mems.outv, fun i hi => h.mems.outs i (by simpa using l9 i hi), h.mems.ins, h.mems.low⟩
+  have get := ownLe_sound l8
+  refine ⟨fun e he => ?_, fun e he => ?_, fun e he => ?_, h.mems.size, h.mems.outv, fun i hi => h.mems.outs i (by simpa using l9 i hi), h.mems.ins, h.mems.low⟩
   · obtain ⟨v, hv, -⟩ := get e he
     exact ownGet_high h.mems.high hv
+  · obtain ⟨v, hv, -⟩ := get e he
+    exact ownGet_apart h.mems.apart hv
   · obtain ⟨v, hv, hle⟩ := get e he
     obtain ⟨g1, g2⟩ := ownGet_sound h.mems.own hv
     refine ⟨g1, fun c hc => ?_⟩
@@ -244,8 +242,11 @@ theorem list_sound {sys : SyscallHandler} {nodes : Array Node} (hX : Placed X) (
         obtain ⟨hm, hn, hne, ht, hq, hu, q2, q3, q4, q5, hlook, hld⟩ := hh
         rw [q2] at i1; rw [q3] at i2
         have p2 := hX.low; have p3 := hX.cnt; have es := stackAt_eq
-        have big : stackAt ≤ X.tmp ∧ X.tmp < 0x300000000 := ⟨by omega, by omega⟩
-        have fit : rel X.tmp + MemWidth.b8.bytes.toNat ≤ stackLen := by rw [bytes_b8]; unfold rel stackLen; omega
+        have s_lo : stackAt ≤ X.low := Nat.le_trans (Nat.le_add_right stackAt 4096) p2.1
+        have big : stackAt ≤ X.tmp ∧ X.tmp < 0x300000000 :=
+          ⟨Nat.le_trans s_lo p3.2.2.1, by have h2 := p3.2.2.2.1; unfold stackLen at h2; omega⟩
+        have fit : rel X.tmp + MemWidth.b8.bytes.toNat ≤ stackLen := by
+          rw [bytes_b8]; have h1 := p3.2.2.1; have h2 := p3.2.2.2.1; unfold rel; omega
         have ne := ten_ne ht
         obtain ⟨m1, t1, l1, e1, g1, r1, k1⟩ := run_stx hX.gap (by rw [h.cpc]; exact i1) h.sane t (o := rel X.tmp) (by rw [h.cfp]; exact at_sound q4 big) fit he
         obtain ⟨m3, u, l3, e3, mv, ks, v, hv⟩ := looks hX g1.sane ht hne (by rw [g1.pc, h.cpc]; exact hlook) e1
@@ -296,8 +297,11 @@ theorem list_sound {sys : SyscallHandler} {nodes : Array Node} (hX : Placed X) (
         cases hl
         rw [q2] at h1; rw [q3] at h2
         have p2 := hX.low; have p3 := hX.cnt; have es := stackAt_eq
-        have big : stackAt ≤ X.tmp ∧ X.tmp < 0x300000000 := ⟨by omega, by omega⟩
-        have fit : rel X.tmp + MemWidth.b8.bytes.toNat ≤ stackLen := by rw [bytes_b8]; unfold rel stackLen; omega
+        have s_lo : stackAt ≤ X.low := Nat.le_trans (Nat.le_add_right stackAt 4096) p2.1
+        have big : stackAt ≤ X.tmp ∧ X.tmp < 0x300000000 :=
+          ⟨Nat.le_trans s_lo p3.2.2.1, by have h2 := p3.2.2.2.1; unfold stackLen at h2; omega⟩
+        have fit : rel X.tmp + MemWidth.b8.bytes.toNat ≤ stackLen := by
+          rw [bytes_b8]; have h1 := p3.2.2.1; have h2 := p3.2.2.2.1; unfold rel; omega
         have ne := ten_ne q1
         obtain ⟨m1, t1, l1, e1, g1, r1, k1⟩ := run_stx hX.gap (by rw [h.cpc]; exact h1) h.sane q (o := rel X.tmp) (by rw [h.cfp]; exact at_sound q4 big) fit he
         obtain ⟨m2, t2, l2, e2, g2, k2⟩ := counts hX g1.sane (by rw [g1.regs 10 ne]; exact h.cfp) q1 (by rw [g1.pc, h.cpc]; exact q6) e1
@@ -360,6 +364,7 @@ theorem callee_sound {sys : SyscallHandler} {args : List AV} {cpc : Nat} {nodes 
     all_goals trivial
   have hm : Mems X iv (stk s0) [] [] (begun X.c rv) (stk s0) :=
     { high := fun _ he => absurd he List.not_mem_nil
+      apart := fun _ he => absurd he List.not_mem_nil
       own := fun _ he => absurd he List.not_mem_nil
       size := by simp [begun]
       outv := fun i v hi hv => by

@@ -172,13 +172,8 @@ theorem code_run {Q : VerifiedProgram} {paths : Array Path} {C : PathCode} (hc :
   have hb : C.base = 4096 * C.nest := rfl
   obtain ⟨m', t, e1, g2, g3, g4, g5, g6⟩ := nest_goes c2 c6 c7 C.nest Q.entryPc s m sF 0 c8 h.pc h.sane (by rw [h.r10]; rfl) (by omega) (by rw [h.frames]; intro f hf; simp at hf) hrun
   have hl : stackLen = 262144 := by unfold stackLen; rfl
-  have hK : ∀ K ∈ C.copies, ∃ P, Ps[K.c.prog]? = some P ∧ calleeOk (siteOf P Q C K.c) K.args K.pc K.nodes = true := fun K hK => by
-    have := c10 K hK
-    split at this
-    · rename_i P hP; exact ⟨P, hP, this⟩
-    · cases this
   have hS : Sound Ps Q C ⟨C.base, s.mem, t.frames⟩ :=
-    { ver := c2, gap := c6, fsz := c7, fail := c9, base := ⟨rfl, by show C.base ≤ _; omega⟩, cw := ⟨c4, c5⟩, copy := hK, rets := g5, data := h.data, m0 := ⟨h.sane.base, h.sane.size⟩ }
+    { ver := c2, gap := c6, fsz := c7, fail := c9, base := ⟨rfl, by show C.base ≤ _; omega⟩, cw := ⟨c4, c5⟩, copy := c10, rets := g5, data := h.data, m0 := ⟨h.sane.base, h.sane.size⟩ }
   have hH : Holds ⟨C.base, s.mem, t.frames⟩ M T C.start t :=
     { sane := g3, room := by show C.base + 8192 ≤ stackLen; omega, sregs := by simp [PathCode.start]
       regs := fun r x hx => by

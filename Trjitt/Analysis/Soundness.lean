@@ -452,12 +452,14 @@ theorem joinNode_good (prog : VerifiedProgram) (sys : SyscallHandler) (res : Sum
   obtain ⟨hb, hg⟩ := hz
   dsimp only at hb hg
   obtain ⟨h1, h2⟩ := joinState_sound hj
+  obtain ⟨ht_eq, hext_sz⟩ := joinState_ext_size hj
   have hx : x.spent ≤ max x.spent y.spent := Nat.le_max_left _ _
   have hy : y.spent ≤ max x.spent y.spent := Nat.le_max_right _ _
   exact ⟨⟨by omega, fun s hrel hcu hsys => Trace.mono (fun _ hh => hh) _ _ s (by omega)
-      (hg s (h1 s hrel) (by omega) hsys)⟩,
+      (hg s ⟨h1 s hrel.toPrefixRel, by rw [ht_eq]; exact hrel.extT⟩ (by omega) hsys)⟩,
     ⟨by omega, fun s hrel hcu hsys => Trace.mono (fun _ hh => hh) _ _ s (by omega)
-      (hg s (h2 s hrel) (by omega) hsys)⟩⟩
+      (hg s ⟨h2 s hrel.toPrefixRel, Array.eq_empty_of_size_eq_zero (by rw [ht_eq, hext_sz, hrel.extT]; rfl)⟩
+        (by omega) hsys)⟩⟩
 
 /-- **Soundness of the exploration.** The handler's contract is needed only when the summary
     counts a host-call node. -/

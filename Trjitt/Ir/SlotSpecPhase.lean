@@ -84,7 +84,8 @@ def agreeBy (φ : Origin) (a b : Trail) : Bool :=
   allBelow (fun k => sameFrame a { b with t := φ.map b.t } k) a.t.frames.size &&
   sameBytes a.T.stack a.S.stack a.t.mem.stack b.T.stack b.S.stack b.t.mem.stack &&
   sameBytes a.T.heap a.S.heap a.t.mem.heap b.T.heap b.S.heap b.t.mem.heap &&
-  sameBytes a.T.input a.S.input a.t.mem.input b.T.input b.S.input b.t.mem.input
+  sameBytes a.T.input a.S.input a.t.mem.input b.T.input b.S.input b.t.mem.input &&
+  decide (a.t.mem.extRegions.size = 0) && decide (b.t.mem.extRegions.size = 0)
 
 /-- From the state `x` of the residual, `m` of its steps lead where `n` steps of the original lead, in the same units. -/
 def glue (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (φ : Origin) (B R : PackedIrProg) (n m : Nat) (x : PrefixState) : Option PrefixState :=
@@ -109,11 +110,11 @@ structure PhState where
 /-- The operation faults in every call: it accesses memory at a known address outside of every region. -/
 def faults (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) : Bool :=
   match op with
-  | .ldx w _ r o => !T.reg r && (locate P.cfg t.mem w.bytes (t.getReg r + sextInt64 o.toInt)).isNone
+  | .ldx w _ r o => !T.reg r && (locateAll P.cfg t.mem w.bytes (t.getReg r + sextInt64 o.toInt)).isNone
   | .stx w r _ o | .stImm w r o _ =>
-    !T.reg r && (match locate P.cfg t.mem w.bytes (t.getReg r + sextInt64 o.toInt) with
+    !T.reg r && (match locateAll P.cfg t.mem w.bytes (t.getReg r + sextInt64 o.toInt) with
       | none => true
-      | some (rid, _) => !(getRegion t.mem rid).writable || (match rid with | .rodata => true | _ => false))
+      | some (loc, _) => !(getLoc t.mem loc).writable || (match loc with | .flat .rodata => true | _ => false))
   | _ => false
 
 /-- The program ends here in every call. -/

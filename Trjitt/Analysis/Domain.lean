@@ -19,8 +19,13 @@ open Trjitt.Sbpf Trjitt.Ir.SlotSpec
 abbrev AState := PrefixState
 
 /-- The concrete state `s` is denoted by the abstract state `A`: same pc and call-stack shape as
-    the template, registers, saved registers and memory equal wherever unmarked. -/
-abbrev ARel (A : AState) (s : VmState) : Prop := PrefixRel A.T s A.t
+    the template, registers, saved registers and memory equal wherever unmarked, with no external
+    subregions. -/
+structure ARel (A : AState) (s : VmState) : Prop extends PrefixRel A.T s A.t where
+  extT : A.t.mem.extRegions = #[]
+
+theorem ARel.extA {A : AState} {s : VmState} (h : ARel A s) : s.mem.extRegions = #[] :=
+  h.mem.extA_of_empty h.extT
 
 /-! ## Relation transport -/
 
@@ -29,21 +34,21 @@ def AState.jump (A : AState) (p : Nat) : AState := { A with t := { A.t with pc :
 
 theorem ARel.jump {A : AState} {s : VmState} (h : ARel A s) (c : Int64) (pS pT : Nat)
     (hp : pS = pT) : ARel (AState.jump A pT) { ({ s with cu := c } : VmState) with pc := pS } :=
-  PrefixRel.jump h c pS pT hp
+  ⟨PrefixRel.jump h.toPrefixRel c pS pT hp, h.extT⟩
 
 theorem ARel.setReg_next {A : AState} {s : VmState} (h : ARel A s) (dst : Reg)
     (hd : dst.toNat < 11) (va vt : UInt64) (x : Bool) (hv : x = false → va = vt)
     (c : Int64) (pS pT : Nat) (hp : pS = pT) :
     ARel ⟨{ A.t.setReg dst vt with pc := pT }, A.T.setReg dst x⟩
       { ({ s with cu := c } : VmState).setReg dst va with pc := pS } :=
-  PrefixRel.setReg_next h dst hd va vt x hv c pS pT hp
+  ⟨PrefixRel.setReg_next h.toPrefixRel dst hd va vt x hv c pS pT hp, h.extT⟩
 
 theorem ARel.store_next {A : AState} {s : VmState} (h : ARel A s)
     (T' : Marks) (hregs : T'.regs = A.T.regs) (hfm : T'.fm = A.T.fm) (ma mt : GuestMem)
-    (hm : MemRel T' ma mt) (c : Int64) (pS pT : Nat) (hp : pS = pT) :
+    (hm : MemRel T' ma mt) (hextT : mt.extRegions = #[]) (c : Int64) (pS pT : Nat) (hp : pS = pT) :
     ARel ⟨{ A.t with mem := mt, pc := pT }, T'⟩
       { ({ s with cu := c } : VmState) with mem := ma, pc := pS } :=
-  PrefixRel.store_next h T' hregs hfm ma mt hm c pS pT hp
+  ⟨PrefixRel.store_next h.toPrefixRel T' hregs hfm ma mt hm c pS pT hp, hextT⟩
 
 theorem ARel.getReg_eq {A : AState} {s : VmState} (h : ARel A s) (r : Reg)
     (hr : A.T.reg r = false) : s.getReg r = A.t.getReg r :=

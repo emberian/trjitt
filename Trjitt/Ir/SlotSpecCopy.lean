@@ -314,8 +314,9 @@ theorem Copy.exit {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) (hsz
 
 /-- **One operation moves the sources along.** -/
 theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op : IrOpView} {s s' : PackedIrState} {t t' : VmState} {T T' : Marks} {S : Prov} {I : ByteArray}
-    (hc : Copy S I s.vm) (hrel : PrefixRel T s.vm t) (hns : ∀ h, op ≠ .callSyscall h) (h : cstepOp M P op t T = some (t', T')) (hms : mayStop T op = false)
+    (hc : Copy S I s.vm) (hrel : PrefixRel T s.vm t) (ht : t.mem.extRegions = #[]) (hns : ∀ h, op ≠ .callSyscall h) (h : cstepOp M P op t T = some (t', T')) (hms : mayStop T op = false)
     (hs : stepOpView P sys op s false = .cont s') : Copy (provStep P op t T S) I s'.vm := by
+  have hextA : s.vm.mem.extRegions = #[] := hrel.mem.extA_of_empty ht
   have hsz : 11 ≤ s.vm.regs.size := by rw [hrel.regs.size]; exact hrel.regs.wf
   have hc1 : Copy S I { s.vm with cu := s.vm.cu - 1 } := hc.congr rfl rfl rfl
   have put : ∀ {dst : Reg} {a : Srcs} {v : UInt64} (st : PackedIrState) (n : Nat), st.vm = { s.vm with cu := s.vm.cu - 1 } → dst.toNat < 11 → RegOk I a v →
@@ -366,7 +367,7 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
     · rename_i hd; cases hs; exact put _ _ rfl hd RegOk.none
     · cases h
   | ldx w dst src off =>
-    simp only [cstepOp] at h
+    simp only [cstepOp, locateAll_eq_locate _ _ _ _ ht] at h
     simp only [stepOpView] at hs
     split at h
     · rename_i hd
@@ -376,21 +377,22 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
       cases hs
       rw [show ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg src = t.getReg src from hrel.getReg_eq src hd.2 _] at hv
       have hv : s.vm.mem.loadWithCfg P.cfg w (t.getReg src + sextInt64 off.toInt) = some v := hv
-      rw [loadWithCfg_eq_locate _ _ _ _ hrel.mem.extA, hrel.mem.locate_eq] at hv
-      split at h
-      · cases h
-      rename_i rid o hl
-      have hb := locate_bound _ _ _ _ _ _ hl
-      rw [hl] at hv
-      cases hv
-      simp only [provStep, hl]
-      obtain ⟨e1, e2⟩ := hrel.mem.srcAgree rid
-      split
-      · exact put _ _ rfl hd.1 (loadSrc_ok (hc.region rid) (by rw [e1]; exact hb) fun i hi hm => e2 i (by rw [← e1]; exact hi) hm)
-      · exact put _ _ rfl hd.1 RegOk.none
+      rw [loadWithCfg_eq_locate _ _ _ _ hextA, hrel.mem.locate_eq] at hv
+      cases hl : locate P.cfg t.mem w.bytes (t.getReg src + sextInt64 off.toInt) with
+      | none => simp only [hl, Option.map] at h; cases h
+      | some p =>
+        obtain ⟨rid, o⟩ := p
+        have hb := locate_bound _ _ _ _ _ _ hl
+        rw [hl] at hv
+        cases hv
+        simp only [provStep, hl]
+        obtain ⟨e1, e2⟩ := hrel.mem.srcAgree rid
+        split
+        · exact put _ _ rfl hd.1 (loadSrc_ok (hc.region rid) (by rw [e1]; exact hb) fun i hi hm => e2 i (by rw [← e1]; exact hi) hm)
+        · exact put _ _ rfl hd.1 RegOk.none
     · rw [hms] at h; simp only [Bool.false_eq_true, and_false, ↓reduceIte] at h; cases h
   | stx w dst src off =>
-    simp only [cstepOp] at h
+    simp only [cstepOp, locateAll_eq_locate _ _ _ _ ht] at h
     simp only [stepOpView] at hs
     split at h
     · rename_i hd
@@ -399,18 +401,19 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
       rename_i m' hv
       cases hs
       rw [show ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg dst = t.getReg dst from hrel.getReg_eq dst hd _] at hv
-      rw [storeWithCfg_eq_locate _ _ _ _ _ hrel.mem.extA] at hv
+      rw [storeWithCfg_eq_locate _ _ _ _ _ hextA] at hv
       rw [show locate P.cfg ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem w.bytes (t.getReg dst + sextInt64 off.toInt) = _ from hrel.mem.locate_eq _ _ _] at hv
-      split at h
-      · cases h
-      rename_i rid o hl
-      have hb := locate_bound _ _ _ _ _ _ hl
-      rw [hl] at hv
-      simp only [provStep, hl]
-      exact (hc1.store (x := S.reg src) hv (by rw [show (getRegion ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem rid).data.size = _ from (hrel.mem.srcAgree rid).1]; exact hb) (hc1.reg src)).congr rfl rfl rfl
+      cases hl : locate P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+      | none => simp only [hl, Option.map] at h; cases h
+      | some p =>
+        obtain ⟨rid, o⟩ := p
+        have hb := locate_bound _ _ _ _ _ _ hl
+        rw [hl] at hv
+        simp only [provStep, hl]
+        exact (hc1.store (x := S.reg src) hv (by rw [show (getRegion ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem rid).data.size = _ from (hrel.mem.srcAgree rid).1]; exact hb) (hc1.reg src)).congr rfl rfl rfl
     · cases h
   | stImm w dst off imm =>
-    simp only [cstepOp] at h
+    simp only [cstepOp, locateAll_eq_locate _ _ _ _ ht] at h
     simp only [stepOpView] at hs
     split at h
     · rename_i hd
@@ -419,15 +422,16 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
       rename_i m' hv
       cases hs
       rw [show ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg dst = t.getReg dst from hrel.getReg_eq dst hd _] at hv
-      rw [storeWithCfg_eq_locate _ _ _ _ _ hrel.mem.extA] at hv
+      rw [storeWithCfg_eq_locate _ _ _ _ _ hextA] at hv
       rw [show locate P.cfg ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem w.bytes (t.getReg dst + sextInt64 off.toInt) = _ from hrel.mem.locate_eq _ _ _] at hv
-      split at h
-      · cases h
-      rename_i rid o hl
-      have hb := locate_bound _ _ _ _ _ _ hl
-      rw [hl] at hv
-      simp only [provStep, hl]
-      exact (hc1.store (x := #[]) hv (by rw [show (getRegion ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem rid).data.size = _ from (hrel.mem.srcAgree rid).1]; exact hb) RegOk.none).congr rfl rfl rfl
+      cases hl : locate P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+      | none => simp only [hl, Option.map] at h; cases h
+      | some p =>
+        obtain ⟨rid, o⟩ := p
+        have hb := locate_bound _ _ _ _ _ _ hl
+        rw [hl] at hv
+        simp only [provStep, hl]
+        exact (hc1.store (x := #[]) hv (by rw [show (getRegion ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem rid).data.size = _ from (hrel.mem.srcAgree rid).1]; exact hb) RegOk.none).congr rfl rfl rfl
     · cases h
   | ja off | jcc64Imm c dst off imm | jcc64Reg c dst src off | jcc32Imm c dst off imm | jcc32Reg c dst src off =>
     simp only [stepOpView] at hs

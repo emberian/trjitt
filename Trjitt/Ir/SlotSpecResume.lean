@@ -107,6 +107,12 @@ theorem Marks.Clean.markRegion {T : Marks} (h : T.Clean) (rid : MemRegionId) (o 
   | heap => exact ⟨h.regs, h.stack, markBytes_zero _ _ _ h.heap, h.fm⟩
   | rodata => exact h
 
+theorem Marks.Clean.markLoc {T : Marks} (h : T.Clean) (l : SlotLoc) (o : Nat)
+    (w : MemWidth) : (T.markLoc l o w false).Clean := by
+  cases l with
+  | flat rid => exact h.markRegion rid o w
+  | ext _ => exact ⟨h.regs, h.stack, h.heap, h.fm⟩
+
 /-! ## 2. Clean steps -/
 
 /-- Operations of the clean prefix: every operation `cstepOp` steps except syscalls. -/
@@ -117,22 +123,22 @@ def plainOp : IrOpView → Bool
   | .callImm _ | .exit => true
   | _ => false
 
-/-- A plain operation that loads no marked byte and does not store into the input region. -/
+/-- A plain operation that loads no marked byte and stores only into the stack or heap. -/
 def cleanStep (P : PackedIrProg) (op : IrOpView) (t : VmState) (T : Marks) : Bool :=
   plainOp op &&
   match op with
   | .ldx w _ src off =>
-    match locate P.cfg t.mem w.bytes (t.getReg src + sextInt64 off.toInt) with
-    | some (rid, o) => !anyMarked (T.region rid) o w
+    match locateAll P.cfg t.mem w.bytes (t.getReg src + sextInt64 off.toInt) with
+    | some (loc, o) => !anyMarked (T.loc loc) o w
     | none => false
   | .stx w dst _ off =>
-    match locate P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
-    | some (rid, _) => (match rid with | .input => false | _ => true)
-    | none => false
+    match locateAll P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+    | some (.flat .stack, _) | some (.flat .heap, _) => true
+    | _ => false
   | .stImm w dst off _ =>
-    match locate P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
-    | some (rid, _) => (match rid with | .input => false | _ => true)
-    | none => false
+    match locateAll P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+    | some (.flat .stack, _) | some (.flat .heap, _) => true
+    | _ => false
   | _ => true
 
 /-- A clean step keeps the marks clean. -/
@@ -191,7 +197,7 @@ theorem cstepOp_clean (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmS
         · cases h
         · injection h with h; injection h with h1 h2; subst h1; subst h2
           simp only [hc.reg]
-          exact hc.markRegion _ _ _
+          exact hc.markLoc _ _ _
     · cases h
   | stImm w dst off imm =>
     simp only [cstepOp] at h
@@ -201,7 +207,7 @@ theorem cstepOp_clean (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmS
       · split at h
         · cases h
         · injection h with h; injection h with h1 h2; subst h1; subst h2
-          exact hc.markRegion _ _ _
+          exact hc.markLoc _ _ _
     · cases h
   | ja off =>
     simp only [cstepOp] at h
@@ -305,6 +311,16 @@ theorem storeAt_frame (m m' : GuestMem) (rid : MemRegionId) (o : Nat) (w : MemWi
     · cases h
   · cases h
 
+theorem storeAtAll_frame (m m' : GuestMem) (loc : SlotLoc) (o : Nat) (w : MemWidth) (v : UInt64)
+    (h : storeAtAll m loc o w v = some m')
+    (hloc : loc = .flat .stack ∨ loc = .flat .heap) :
+    m'.input = m.input ∧ m'.rodata = m.rodata ∧ m'.extRegions = m.extRegions := by
+  rcases hloc with rfl | rfl
+  · obtain ⟨hro, hex, hin⟩ := storeAt_frame m m' .stack o w v h
+    exact ⟨hin (by decide), hro, hex⟩
+  · obtain ⟨hro, hex, hin⟩ := storeAt_frame m m' .heap o w v h
+    exact ⟨hin (by decide), hro, hex⟩
+
 /-- A clean step leaves the input region, `.rodata` and the external regions alone. -/
 theorem cleanStep_mem (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (op : IrOpView)
     (s : PackedIrState) (t : VmState) (T : Marks) (t' : VmState) (T' : Marks)
@@ -322,7 +338,7 @@ theorem cleanStep_mem (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     rename_i hdst
     split at h
     · cases h
-    rename_i rid o hl
+    rename_i loc o hl
     simp only [cleanStep, plainOp, hl, Bool.true_and] at hcs
     simp only [stepOpView] at hs
     split at hs
@@ -331,16 +347,16 @@ theorem cleanStep_mem (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     injection hs with hs; subst hs
     have haddr : ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg dst + sextInt64 off.toInt =
         t.getReg dst + sextInt64 off.toInt := by rw [hrel.getReg_eq dst hdst]
-    rw [haddr, storeWithCfg_eq_locate P.cfg _ w _ _ hrel.mem.extA] at hst
-    have hlA : locate P.cfg ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem w.bytes
-        (t.getReg dst + sextInt64 off.toInt) = some (rid, o) := by
-      show locate P.cfg s.vm.mem _ _ = _
-      rw [hrel.mem.locate_eq]; exact hl
+    rw [haddr, storeWithCfg_eq_locateAll P.cfg _ w _ _] at hst
+    have hlA : locateAll P.cfg ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem w.bytes
+        (t.getReg dst + sextInt64 off.toInt) = some (loc, o) := by
+      show locateAll P.cfg s.vm.mem _ _ = _
+      rw [hrel.mem.locateAll_eq]; exact hl
     rw [hlA] at hst
-    obtain ⟨hro, hex, hin⟩ := storeAt_frame _ _ rid o w _ hst
-    refine ⟨hin (fun he => ?_), hro, hex⟩
-    subst he
-    cases hcs
+    refine storeAtAll_frame _ _ loc o w _ hst ?_
+    cases loc with
+    | flat rid => cases rid <;> first | exact Or.inl rfl | exact Or.inr rfl | cases hcs
+    | ext _ => cases hcs
   | stImm w dst off imm =>
     simp only [cstepOp] at h
     split at h
@@ -349,7 +365,7 @@ theorem cleanStep_mem (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     rename_i hdst
     split at h
     · cases h
-    rename_i rid o hl
+    rename_i loc o hl
     simp only [cleanStep, plainOp, hl, Bool.true_and] at hcs
     simp only [stepOpView] at hs
     split at hs
@@ -358,16 +374,16 @@ theorem cleanStep_mem (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     injection hs with hs; subst hs
     have haddr : ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg dst + sextInt64 off.toInt =
         t.getReg dst + sextInt64 off.toInt := by rw [hrel.getReg_eq dst hdst]
-    rw [haddr, storeWithCfg_eq_locate P.cfg _ w _ _ hrel.mem.extA] at hst
-    have hlA : locate P.cfg ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem w.bytes
-        (t.getReg dst + sextInt64 off.toInt) = some (rid, o) := by
-      show locate P.cfg s.vm.mem _ _ = _
-      rw [hrel.mem.locate_eq]; exact hl
+    rw [haddr, storeWithCfg_eq_locateAll P.cfg _ w _ _] at hst
+    have hlA : locateAll P.cfg ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem w.bytes
+        (t.getReg dst + sextInt64 off.toInt) = some (loc, o) := by
+      show locateAll P.cfg s.vm.mem _ _ = _
+      rw [hrel.mem.locateAll_eq]; exact hl
     rw [hlA] at hst
-    obtain ⟨hro, hex, hin⟩ := storeAt_frame _ _ rid o w _ hst
-    refine ⟨hin (fun he => ?_), hro, hex⟩
-    subst he
-    cases hcs
+    refine storeAtAll_frame _ _ loc o w _ hst ?_
+    cases loc with
+    | flat rid => cases rid <;> first | exact Or.inl rfl | exact Or.inr rfl | cases hcs
+    | ext _ => cases hcs
   | _ =>
     first
       | (simp only [cleanStep, plainOp, Bool.false_and, Bool.false_eq_true] at hcs; done)

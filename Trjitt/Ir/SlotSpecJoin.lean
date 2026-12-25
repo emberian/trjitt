@@ -325,6 +325,53 @@ theorem sameRegion_eq {a b : MemRegion} (h : sameRegion a b = true) : a = b := b
   obtain ⟨⟨h1, h2⟩, h3⟩ := h
   subst h1; subst h2; subst h3; rfl
 
+/-- All external subregions `[0, n)` match in shape and marker sizes. -/
+def extShapesOk (ea eb : Array MemRegion) (ma mb : Array ByteArray) : Nat → Bool
+  | 0 => true
+  | n + 1 =>
+    sameShape ea[n]! eb[n]! && decide ((ma[n]!).size = (ea[n]!).data.size) &&
+      decide ((mb[n]!).size = (eb[n]!).data.size) && extShapesOk ea eb ma mb n
+
+theorem extShapesOk_spec (ea eb : Array MemRegion) (ma mb : Array ByteArray) :
+    ∀ n, extShapesOk ea eb ma mb n = true → ∀ i, i < n →
+      sameShape ea[i]! eb[i]! = true ∧ (ma[i]!).size = (ea[i]!).data.size ∧
+        (mb[i]!).size = (eb[i]!).data.size
+  | 0, _, i, hi => by omega
+  | n + 1, h, i, hi => by
+    simp only [extShapesOk, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+    by_cases hin : i = n
+    · subst hin; exact ⟨h1, h2, h3⟩
+    · exact extShapesOk_spec ea eb ma mb n h4 i (by omega)
+
+/-- Merged marker arrays of the first `n` external subregions. -/
+def joinExtMarks (ea eb : Array MemRegion) (ma mb : Array ByteArray) : Nat → Array ByteArray
+  | 0 => #[]
+  | n + 1 =>
+    (joinExtMarks ea eb ma mb n).push
+      (joinMarks (ea[n]!).data (eb[n]!).data (ma[n]!) (mb[n]!))
+
+theorem joinExtMarks_size (ea eb : Array MemRegion) (ma mb : Array ByteArray) :
+    ∀ n, (joinExtMarks ea eb ma mb n).size = n
+  | 0 => rfl
+  | n + 1 => by rw [joinExtMarks, Array.size_push, joinExtMarks_size ea eb ma mb n]
+
+theorem joinExtMarks_get! (ea eb : Array MemRegion) (ma mb : Array ByteArray) :
+    ∀ n i, i < n →
+      (joinExtMarks ea eb ma mb n)[i]! =
+        joinMarks (ea[i]!).data (eb[i]!).data (ma[i]!) (mb[i]!)
+  | 0, i, hi => by omega
+  | n + 1, i, hi => by
+    rw [joinExtMarks]
+    by_cases hlt : i < n
+    · rw [getElem!_push_lt _ _ _ (by rw [joinExtMarks_size]; exact hlt)]
+      exact joinExtMarks_get! ea eb ma mb n i hlt
+    · have hin : i = n := by omega
+      subst hin
+      have := getElem!_push_eq (joinExtMarks ea eb ma mb i)
+        (joinMarks (ea[i]!).data (eb[i]!).data (ma[i]!) (mb[i]!))
+      rwa [joinExtMarks_size] at this
+
 /-- The merge of two template states: the first template, with everything marked that is
     marked in either or differs. -/
 def joinState (ta : VmState) (Ta : Marks) (tb : VmState) (Tb : Marks) : Option (VmState × Marks) :=
@@ -335,7 +382,9 @@ def joinState (ta : VmState) (Ta : Marks) (tb : VmState) (Tb : Marks) : Option (
       Ta.stack.size = ta.mem.stack.data.size ∧ Tb.stack.size = tb.mem.stack.data.size ∧
       Ta.input.size = ta.mem.input.data.size ∧ Tb.input.size = tb.mem.input.data.size ∧
       Ta.heap.size = ta.mem.heap.data.size ∧ Tb.heap.size = tb.mem.heap.data.size ∧
-      ta.mem.extRegions.size = 0 then
+      ta.mem.extRegions.size = tb.mem.extRegions.size ∧
+      Ta.ext.size = ta.mem.extRegions.size ∧ Tb.ext.size = tb.mem.extRegions.size ∧
+      extShapesOk ta.mem.extRegions tb.mem.extRegions Ta.ext Tb.ext ta.mem.extRegions.size = true then
     match joinFrames Ta.fm Tb.fm ta.frames tb.frames ta.frames.size with
     | none => none
     | some fm =>
@@ -344,7 +393,8 @@ def joinState (ta : VmState) (Ta : Marks) (tb : VmState) (Tb : Marks) : Option (
           stack := joinMarks ta.mem.stack.data tb.mem.stack.data Ta.stack Tb.stack
           heap := joinMarks ta.mem.heap.data tb.mem.heap.data Ta.heap Tb.heap
           input := joinMarks ta.mem.input.data tb.mem.input.data Ta.input Tb.input
-          fm })
+          fm
+          ext := joinExtMarks ta.mem.extRegions tb.mem.extRegions Ta.ext Tb.ext ta.mem.extRegions.size })
   else none
 
 /-- **The merge is an upper bound.** -/
@@ -356,27 +406,40 @@ theorem joinState_sound {ta tb t : VmState} {Ta Tb T : Marks}
   rotate_left
   · cases h
   rename_i hc
-  obtain ⟨hpc, hra, hrb, hfs, hmr, hst, hin, hhp, hro, hs1, hs2, hi1, hi2, hh1, hh2, hext⟩ := hc
+  obtain ⟨hpc, hra, hrb, hfs, hmr, hst, hin, hhp, hro, hs1, hs2, hi1, hi2, hh1, hh2,
+    hextSz, -, -, hextOk⟩ := hc
   split at h
   · cases h
   rename_i fm hfm
   injection h with h; injection h with h1 h2; subst h1; subst h2
-  have hext' : ta.mem.extRegions = #[] := Array.eq_empty_of_size_eq_zero hext
   obtain ⟨fa, fb⟩ := FramesRel.join hfs hfm
   obtain ⟨ra, rb⟩ := RegsRel.join (Ta := Ta) (Tb := Tb)
     { regs := joinRegs ta.regs tb.regs Tb.regs 11 Ta.regs
       stack := joinMarks ta.mem.stack.data tb.mem.stack.data Ta.stack Tb.stack
       heap := joinMarks ta.mem.heap.data tb.mem.heap.data Ta.heap Tb.heap
       input := joinMarks ta.mem.input.data tb.mem.input.data Ta.input Tb.input
-      fm := fm } hra hrb hmr rfl
+      fm := fm
+      ext := joinExtMarks ta.mem.extRegions tb.mem.extRegions Ta.ext Tb.ext ta.mem.extRegions.size }
+    hra hrb hmr rfl
   obtain ⟨sa, sb⟩ := RegionRel.join hst hs1 hs2
   obtain ⟨ia, ib⟩ := RegionRel.join hin hi1 hi2
   obtain ⟨ha, hb⟩ := RegionRel.join hhp hh1 hh2
+  have hextSpec := extShapesOk_spec ta.mem.extRegions tb.mem.extRegions Ta.ext Tb.ext
+    ta.mem.extRegions.size hextOk
   refine ⟨fun s hr => ⟨hr.pc, fa _ hr.frames, ra _ hr.regs, ⟨sa _ hr.mem.stack, ia _ hr.mem.input,
-    ha _ hr.mem.heap, hr.mem.rodata, hr.mem.extA, hr.mem.extT⟩⟩,
+    ha _ hr.mem.heap, hr.mem.rodata, hr.mem.extSize, joinExtMarks_size _ _ _ _ _, fun i hi => ?_⟩⟩,
     fun s hr => ⟨hr.pc.trans hpc.symm, fb _ hr.frames, rb _ hr.regs, ⟨sb _ hr.mem.stack,
-      ib _ hr.mem.input, hb _ hr.mem.heap, ?_, hr.mem.extA, hext'⟩⟩⟩
-  rw [sameRegion_eq hro]; exact hr.mem.rodata
+      ib _ hr.mem.input, hb _ hr.mem.heap, ?_, hr.mem.extSize.trans hextSz.symm,
+      joinExtMarks_size _ _ _ _ _, fun i hi => ?_⟩⟩⟩
+  · show RegionRel ((joinExtMarks _ _ _ _ _)[i]!) _ _
+    rw [joinExtMarks_get! _ _ _ _ _ i hi]
+    obtain ⟨hsh, he1, he2⟩ := hextSpec i hi
+    exact (RegionRel.join hsh he1 he2).1 _ (hr.mem.ext i hi)
+  · rw [sameRegion_eq hro]; exact hr.mem.rodata
+  · show RegionRel ((joinExtMarks _ _ _ _ _)[i]!) _ _
+    rw [joinExtMarks_get! _ _ _ _ _ i hi]
+    obtain ⟨hsh, he1, he2⟩ := hextSpec i hi
+    exact (RegionRel.join hsh he1 he2).2 _ (hr.mem.ext i (by rw [← hextSz]; exact hi))
 
 /-! ## 5. Control flow of one slot (untrusted, for `JoinExplore`) -/
 
@@ -463,6 +526,15 @@ def framesCost (ta tb : Array CallFrame) (ma mb : Array FMark) : Nat → Nat →
       (s + wordCost (!x.m6) (!y.m6) a.savedR6 b.savedR6 + wordCost (!x.m7) (!y.m7) a.savedR7 b.savedR7 +
         wordCost (!x.m8) (!y.m8) a.savedR8 b.savedR8 + wordCost (!x.m9) (!y.m9) a.savedR9 b.savedR9)
 
+def extRegionsCost (ea eb : Array MemRegion) (ma mb : Array ByteArray) (lim : Nat) :
+    Nat → Nat → Nat
+  | 0, s => s
+  | n + 1, s =>
+    if s ≥ lim then s
+    else
+      let da := (ea[n]!).data
+      extRegionsCost ea eb ma mb lim n (regionCost da (eb[n]!).data (ma[n]!) (mb[n]!) da.size lim s)
+
 /-- Cost of merging two templates. Dead registers and the stack above the current frame do not
     count. -/
 def joinCost (live : UInt16) (ta : VmState) (Ta : Marks) (tb : VmState) (Tb : Marks) (lim : Nat) :
@@ -474,9 +546,23 @@ def joinCost (live : UInt16) (ta : VmState) (Ta : Marks) (tb : VmState) (Tb : Ma
     let top := (ta.getReg 10 - ta.mem.stack.vaddr).toNat
     let s := regionCost ta.mem.heap.data tb.mem.heap.data Ta.heap Tb.heap ta.mem.heap.data.size lim s
     let s := regionCost ta.mem.stack.data tb.mem.stack.data Ta.stack Tb.stack top lim s
-    regionCost ta.mem.input.data tb.mem.input.data Ta.input Tb.input ta.mem.input.data.size lim s
+    let s := regionCost ta.mem.input.data tb.mem.input.data Ta.input Tb.input ta.mem.input.data.size lim s
+    extRegionsCost ta.mem.extRegions tb.mem.extRegions Ta.ext Tb.ext lim ta.mem.extRegions.size s
 
 #trjitt_verify_axioms joinMarks_spec
 #trjitt_verify_axioms joinState_sound
+
+theorem joinState_ext_size {ta tb t : VmState} {Ta Tb T : Marks}
+    (h : joinState ta Ta tb Tb = some (t, T)) :
+    t = ta ∧ ta.mem.extRegions.size = tb.mem.extRegions.size := by
+  unfold joinState at h
+  split at h
+  rotate_left
+  · cases h
+  rename_i hc
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hextSz, _, _, _⟩ := hc
+  split at h
+  · cases h
+  · injection h with h; injection h with h1 _; exact ⟨h1.symm, hextSz⟩
 
 end Trjitt.Ir.SlotSpec

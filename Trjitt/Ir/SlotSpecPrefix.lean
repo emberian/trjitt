@@ -33,15 +33,16 @@ structure FMark where
   m9 : Bool
   deriving Inhabited, BEq, DecidableEq, Repr
 
-/-- One marker byte per register (16 entries) and per stack, heap and input byte (`0` means the
-    actual value is known to equal the template value), and one marker set per saved call
-    frame. -/
+/-- One marker byte per register (16 entries), per stack, heap and input byte, and per external
+    subregion byte (`0` means the actual value is known to equal the template value), plus one
+    marker set per saved call frame. -/
 structure Marks where
   regs  : ByteArray
   stack : ByteArray
   heap  : ByteArray
   input : ByteArray
   fm    : Array FMark := #[]
+  ext   : Array ByteArray := #[]
   deriving Inhabited
 
 namespace Marks
@@ -54,7 +55,7 @@ def setReg (T : Marks) (r : Reg) (x : Bool) : Marks :=
 /-- In-place twin of `setReg`. -/
 def setRegFast (T : Marks) (r : Reg) (x : Bool) : Marks :=
   match T with
-  | ⟨regs, st, hp, inp, fm⟩ => ⟨regs.set! r.toNat (if x then 1 else 0), st, hp, inp, fm⟩
+  | ⟨regs, st, hp, inp, fm, ext⟩ => ⟨regs.set! r.toNat (if x then 1 else 0), st, hp, inp, fm, ext⟩
 
 @[csimp] theorem setReg_eq_fast : @setReg = @setRegFast := by
   funext T r x; cases T; rfl
@@ -64,6 +65,10 @@ def setRegFast (T : Marks) (r : Reg) (x : Bool) : Marks :=
   | .input  => T.input
   | .heap   => T.heap
   | .rodata => ByteArray.empty
+
+@[inline] def loc (T : Marks) : SlotLoc → ByteArray
+  | .flat rid => T.region rid
+  | .ext idx  => T.ext[idx]!
 
 def markRegion (T : Marks) (rid : MemRegionId) (off : Nat) (w : MemWidth) (x : Bool) :
     Marks :=
@@ -77,15 +82,36 @@ def markRegion (T : Marks) (rid : MemRegionId) (off : Nat) (w : MemWidth) (x : B
 def markRegionFast (T : Marks) (rid : MemRegionId) (off : Nat) (w : MemWidth) (x : Bool) :
     Marks :=
   match T with
-  | ⟨regs, st, hp, inp, fm⟩ =>
+  | ⟨regs, st, hp, inp, fm, ext⟩ =>
     match rid with
-    | .stack  => ⟨regs, markBytes st off w (if x then 1 else 0), hp, inp, fm⟩
-    | .input  => ⟨regs, st, hp, markBytes inp off w (if x then 1 else 0), fm⟩
-    | .heap   => ⟨regs, st, markBytes hp off w (if x then 1 else 0), inp, fm⟩
-    | .rodata => ⟨regs, st, hp, inp, fm⟩
+    | .stack  => ⟨regs, markBytes st off w (if x then 1 else 0), hp, inp, fm, ext⟩
+    | .input  => ⟨regs, st, hp, markBytes inp off w (if x then 1 else 0), fm, ext⟩
+    | .heap   => ⟨regs, st, markBytes hp off w (if x then 1 else 0), inp, fm, ext⟩
+    | .rodata => ⟨regs, st, hp, inp, fm, ext⟩
 
 @[csimp] theorem markRegion_eq_fast : @markRegion = @markRegionFast := by
   funext T rid off w x; cases T; cases rid <;> rfl
+
+def markLoc (T : Marks) (l : SlotLoc) (off : Nat) (w : MemWidth) (x : Bool) : Marks :=
+  match l with
+  | .flat rid => T.markRegion rid off w x
+  | .ext idx  => { T with ext := T.ext.set! idx (markBytes (T.ext[idx]!) off w (if x then 1 else 0)) }
+
+/-- In-place twin of `markLoc`. -/
+def markLocFast (T : Marks) (l : SlotLoc) (off : Nat) (w : MemWidth) (x : Bool) : Marks :=
+  match l with
+  | .flat rid => T.markRegionFast rid off w x
+  | .ext idx =>
+    match T with
+    | ⟨regs, st, hp, inp, fm, ext⟩ =>
+      ⟨regs, st, hp, inp, fm, ext.set! idx (markBytes (ext[idx]!) off w (if x then 1 else 0))⟩
+
+@[csimp] theorem markLoc_eq_fast : @markLoc = @markLocFast := by
+  funext T l off w x
+  cases l with
+  | flat rid =>
+    exact congrFun (congrFun (congrFun (congrFun (congrFun markRegion_eq_fast T) rid) off) w) x
+  | ext idx => cases T; rfl
 
 /-- Markers after an internal call: the callee-saved registers keep their markers in the pushed
     frame, and the new frame pointer is known. -/
@@ -208,15 +234,42 @@ theorem FramesRel.pop {fm : Array FMark} {sf tf : Array CallFrame} (h : FramesRe
         getElem!_pop tf i hi]
     exact h.rel i (by omega)
 
-/-- Memories of the same shape agreeing off the marked bytes; `rodata` is identical and there
-    are no external subregions. -/
+/-- Memories of the same shape agreeing off the marked bytes (`rodata` is identical; external
+    subregions match in count, shape and unmarked bytes). -/
 structure MemRel (T : Marks) (a t : GuestMem) : Prop where
-  stack  : RegionRel T.stack a.stack t.stack
-  input  : RegionRel T.input a.input t.input
-  heap   : RegionRel T.heap a.heap t.heap
-  rodata : a.rodata = t.rodata
-  extA   : a.extRegions = #[]
-  extT   : t.extRegions = #[]
+  stack   : RegionRel T.stack a.stack t.stack
+  input   : RegionRel T.input a.input t.input
+  heap    : RegionRel T.heap a.heap t.heap
+  rodata  : a.rodata = t.rodata
+  extSize : a.extRegions.size = t.extRegions.size
+  mkExt   : T.ext.size = t.extRegions.size
+  ext     : ∀ i, i < t.extRegions.size → RegionRel (T.ext[i]!) (a.extRegions[i]!) (t.extRegions[i]!)
+
+theorem MemRel.mkFlat {T : Marks} {a t : GuestMem}
+    (hstack : RegionRel T.stack a.stack t.stack)
+    (hinput : RegionRel T.input a.input t.input)
+    (hheap : RegionRel T.heap a.heap t.heap)
+    (hrodata : a.rodata = t.rodata)
+    (ha : a.extRegions = #[]) (ht : t.extRegions = #[]) (hmk : T.ext = #[]) :
+    MemRel T a t where
+  stack := hstack
+  input := hinput
+  heap := hheap
+  rodata := hrodata
+  extSize := by rw [ha, ht]
+  mkExt := by rw [hmk, ht]; rfl
+  ext := fun i hi => by rw [ht] at hi; exact absurd hi (Nat.not_lt_zero _)
+
+theorem MemRel.extA_of_empty {T : Marks} {a t : GuestMem} (h : MemRel T a t)
+    (ht : t.extRegions = #[]) : a.extRegions = #[] :=
+  Array.eq_empty_of_size_eq_zero (by rw [h.extSize, ht]; rfl)
+
+theorem MemRel.extLayout {T : Marks} {a t : GuestMem} (h : MemRel T a t) :
+    ExtRegionsLayoutEq a.extRegions t.extRegions := by
+  refine ⟨h.extSize, fun i hi1 hi2 => ?_⟩
+  have hr := h.ext i hi2
+  rw [getElem!_pos a.extRegions i hi1, getElem!_pos t.extRegions i hi2] at hr
+  exact ⟨hr.vaddr, hr.size, hr.writable⟩
 
 /-- The actual state `s` follows the template `t`: same pc, call stacks related frame by frame,
     registers and memory equal off the marks. Compute units are deliberately unconstrained. -/
@@ -232,7 +285,7 @@ theorem RegsRel.setFm {T : Marks} {sr tr : Array UInt64} (h : RegsRel T sr tr)
 
 theorem MemRel.setFm {T : Marks} {a t : GuestMem} (h : MemRel T a t) (fm : Array FMark) :
     MemRel { T with fm := fm } a t :=
-  ⟨h.stack, h.input, h.heap, h.rodata, h.extA, h.extT⟩
+  ⟨h.stack, h.input, h.heap, h.rodata, h.extSize, h.mkExt, h.ext⟩
 
 /-- A template state with its marks: an abstract state of the evaluators built on `PrefixRel`. -/
 structure PrefixState where
@@ -242,22 +295,47 @@ structure PrefixState where
 
 theorem MemRel.setReg {T : Marks} {a t : GuestMem} (h : MemRel T a t) (r : Reg) (x : Bool) :
     MemRel (T.setReg r x) a t :=
-  ⟨h.stack, h.input, h.heap, h.rodata, h.extA, h.extT⟩
+  ⟨h.stack, h.input, h.heap, h.rodata, h.extSize, h.mkExt, h.ext⟩
 
 theorem MemRel.locate_eq {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : AgaveConfig)
     (len addr : UInt64) : locate cfg a len addr = locate cfg t len addr :=
   locate_congr cfg a t len addr ⟨h.stack.vaddr, h.stack.size⟩ ⟨h.input.vaddr, h.input.size⟩
     ⟨h.heap.vaddr, h.heap.size⟩ ⟨by rw [h.rodata], by rw [h.rodata]⟩
 
-/-- A located template load succeeds in the actual memory too, with the same value when no
-    byte of the access is marked. -/
+theorem MemRel.locateAll_eq {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : AgaveConfig)
+    (len addr : UInt64) : locateAll cfg a len addr = locateAll cfg t len addr :=
+  locateAll_congr cfg a t len addr ⟨h.stack.vaddr, h.stack.size⟩ ⟨h.input.vaddr, h.input.size⟩
+    ⟨h.heap.vaddr, h.heap.size⟩ ⟨by rw [h.rodata], by rw [h.rodata]⟩ h.extLayout
+
+/-- A located template load (flat or external) succeeds in the actual memory too, with the same
+    value when no byte of the access is marked. -/
+theorem MemRel.loadAll {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : AgaveConfig)
+    (w : MemWidth) (addr : UInt64) (loc : SlotLoc) (o : Nat)
+    (hl : locateAll cfg t w.bytes addr = some (loc, o)) :
+    ∃ va, a.loadWithCfg cfg w addr = some va ∧
+      (anyMarked (T.loc loc) o w = false → va = readRegionBytes (getLoc t loc) w o) := by
+  refine ⟨readRegionBytes (getLoc a loc) w o, ?_, ?_⟩
+  · rw [loadWithCfg_eq_locateAll cfg a w addr, h.locateAll_eq, hl]; rfl
+  · intro hm
+    obtain ⟨hb, hidx⟩ := locateAll_bound cfg t w.bytes addr loc o hl
+    cases loc with
+    | flat rid =>
+      cases rid with
+      | stack  => exact h.stack.read_eq w o hb hm
+      | input  => exact h.input.read_eq w o hb hm
+      | heap   => exact h.heap.read_eq w o hb hm
+      | rodata => show readRegionBytes a.rodata w o = readRegionBytes t.rodata w o; rw [h.rodata]
+    | ext idx =>
+      exact (h.ext idx (hidx idx rfl)).read_eq w o hb hm
+
+/-- Flat-only specialization of `MemRel.loadAll`. -/
 theorem MemRel.load {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : AgaveConfig)
     (w : MemWidth) (addr : UInt64) (rid : MemRegionId) (o : Nat)
-    (hl : locate cfg t w.bytes addr = some (rid, o)) :
+    (ht : t.extRegions = #[]) (hl : locate cfg t w.bytes addr = some (rid, o)) :
     ∃ va, a.loadWithCfg cfg w addr = some va ∧
       (anyMarked (T.region rid) o w = false → va = readRegionBytes (getRegion t rid) w o) := by
   refine ⟨readRegionBytes (getRegion a rid) w o, ?_, ?_⟩
-  · rw [loadWithCfg_eq_locate cfg a w addr h.extA, h.locate_eq, hl]; rfl
+  · rw [loadWithCfg_eq_locate cfg a w addr (h.extA_of_empty ht), h.locate_eq, hl]; rfl
   · intro hm
     have hb := locate_bound cfg t w.bytes addr rid o hl
     cases rid with
@@ -275,46 +353,95 @@ theorem RegionRel.store {mk : ByteArray} {a t : MemRegion} (h : RegionRel mk a t
   | false => rw [hv rfl]; exact h.store_same off w vt
   | true => exact h.store_diff off w va vt
 
-/-- A located template store succeeds in the actual memory too; the written bytes are marked
-    exactly when the stored values may differ. -/
+/-- A located template store (flat or external) succeeds in the actual memory too; the written
+    bytes are marked exactly when the stored values may differ. -/
+theorem MemRel.storeAll {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : AgaveConfig)
+    (w : MemWidth) (addr va vt : UInt64) (x : Bool) (hv : x = false → va = vt)
+    (loc : SlotLoc) (o : Nat) (m' : GuestMem)
+    (hl : locateAll cfg t w.bytes addr = some (loc, o)) (hs : storeAtAll t loc o w vt = some m') :
+    ∃ ma', a.storeWithCfg cfg w addr va = some ma' ∧ MemRel (T.markLoc loc o w x) ma' m' := by
+  rw [storeWithCfg_eq_locateAll cfg a w addr va, h.locateAll_eq, hl]
+  cases loc with
+  | flat rid =>
+    cases rid with
+    | stack =>
+      simp only [storeAtAll, storeAt] at hs
+      split at hs
+      · rename_i hw
+        injection hs with hs; subst hs
+        have hwa : a.stack.writable = true := h.stack.writable.trans hw
+        refine ⟨{ a with stack := { a.stack with data := writeBytesLE a.stack.data o w va } },
+          by simp only [Option.bind, storeAtAll, storeAt, hwa, ↓reduceIte], ?_⟩
+        exact ⟨h.stack.store o w va vt x hv, h.input, h.heap, h.rodata, h.extSize, h.mkExt, h.ext⟩
+      · cases hs
+    | input =>
+      simp only [storeAtAll, storeAt] at hs
+      split at hs
+      · rename_i hw
+        injection hs with hs; subst hs
+        have hwa : a.input.writable = true := h.input.writable.trans hw
+        refine ⟨{ a with input := { a.input with data := writeBytesLE a.input.data o w va } },
+          by simp only [Option.bind, storeAtAll, storeAt, hwa, ↓reduceIte], ?_⟩
+        exact ⟨h.stack, h.input.store o w va vt x hv, h.heap, h.rodata, h.extSize, h.mkExt, h.ext⟩
+      · cases hs
+    | heap =>
+      simp only [storeAtAll, storeAt] at hs
+      split at hs
+      · rename_i hw
+        injection hs with hs; subst hs
+        have hwa : a.heap.writable = true := h.heap.writable.trans hw
+        refine ⟨{ a with heap := { a.heap with data := writeBytesLE a.heap.data o w va } },
+          by simp only [Option.bind, storeAtAll, storeAt, hwa, ↓reduceIte], ?_⟩
+        exact ⟨h.stack, h.input, h.heap.store o w va vt x hv, h.rodata, h.extSize, h.mkExt, h.ext⟩
+      · cases hs
+    | rodata => simp only [storeAtAll, storeAt] at hs; cases hs
+  | ext idx =>
+    obtain ⟨_, hidx⟩ := locateAll_bound cfg t w.bytes addr (.ext idx) o hl
+    have hilt : idx < t.extRegions.size := hidx idx rfl
+    have hidxA : idx < a.extRegions.size := by rw [h.extSize]; exact hilt
+    have hidxM : idx < T.ext.size := by rw [h.mkExt]; exact hilt
+    have hreg := h.ext idx hilt
+    simp only [storeAtAll] at hs
+    split at hs
+    · rename_i hw
+      injection hs with hs; subst hs
+      have hwa : (a.extRegions[idx]!).writable = true := hreg.writable.trans hw
+      refine ⟨{ a with extRegions := a.extRegions.set! idx ({ a.extRegions[idx]! with data := writeBytesLE (a.extRegions[idx]!).data o w va }) },
+        by simp only [Option.bind, storeAtAll, hwa, ↓reduceIte], ?_⟩
+      refine ⟨h.stack, h.input, h.heap, h.rodata, ?_, ?_, ?_⟩
+      · show (a.extRegions.set! idx _).size = (t.extRegions.set! idx _).size
+        rw [array_set_bang_size, array_set_bang_size]; exact h.extSize
+      · show (T.ext.set! idx _).size = (t.extRegions.set! idx _).size
+        rw [array_set_bang_size, array_set_bang_size]; exact h.mkExt
+      · intro i hi
+        have hi' : i < t.extRegions.size := by
+          simpa only [array_set_bang_size] using hi
+        by_cases hieq : idx = i
+        · subst hieq
+          show RegionRel ((T.ext.set! idx _)[idx]!) ((a.extRegions.set! idx _)[idx]!)
+            ((t.extRegions.set! idx _)[idx]!)
+          rw [getElem_bang_set_bang_self _ _ _ hidxM,
+              getElem_bang_set_bang_self _ _ _ hidxA,
+              getElem_bang_set_bang_self _ _ _ hilt]
+          exact hreg.store o w va vt x hv
+        · show RegionRel ((T.ext.set! idx _)[i]!) ((a.extRegions.set! idx _)[i]!)
+            ((t.extRegions.set! idx _)[i]!)
+          rw [getElem_bang_set_bang_ne _ _ _ _ hieq,
+              getElem_bang_set_bang_ne _ _ _ _ hieq,
+              getElem_bang_set_bang_ne _ _ _ _ hieq]
+          exact h.ext i hi'
+    · cases hs
+
+/-- Flat-only specialization of `MemRel.storeAll`. -/
 theorem MemRel.store {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : AgaveConfig)
     (w : MemWidth) (addr va vt : UInt64) (x : Bool) (hv : x = false → va = vt)
     (rid : MemRegionId) (o : Nat) (m' : GuestMem)
+    (ht : t.extRegions = #[])
     (hl : locate cfg t w.bytes addr = some (rid, o)) (hs : storeAt t rid o w vt = some m') :
     ∃ ma', a.storeWithCfg cfg w addr va = some ma' ∧ MemRel (T.markRegion rid o w x) ma' m' := by
-  rw [storeWithCfg_eq_locate cfg a w addr va h.extA, h.locate_eq, hl]
-  cases rid with
-  | stack =>
-    simp only [storeAt] at hs
-    split at hs
-    · rename_i hw
-      injection hs with hs; subst hs
-      have hwa : a.stack.writable = true := h.stack.writable.trans hw
-      refine ⟨{ a with stack := { a.stack with data := writeBytesLE a.stack.data o w va } },
-        by simp only [Option.bind, storeAt, hwa, ↓reduceIte], ?_⟩
-      exact ⟨h.stack.store o w va vt x hv, h.input, h.heap, h.rodata, h.extA, h.extT⟩
-    · cases hs
-  | input =>
-    simp only [storeAt] at hs
-    split at hs
-    · rename_i hw
-      injection hs with hs; subst hs
-      have hwa : a.input.writable = true := h.input.writable.trans hw
-      refine ⟨{ a with input := { a.input with data := writeBytesLE a.input.data o w va } },
-        by simp only [Option.bind, storeAt, hwa, ↓reduceIte], ?_⟩
-      exact ⟨h.stack, h.input.store o w va vt x hv, h.heap, h.rodata, h.extA, h.extT⟩
-    · cases hs
-  | heap =>
-    simp only [storeAt] at hs
-    split at hs
-    · rename_i hw
-      injection hs with hs; subst hs
-      have hwa : a.heap.writable = true := h.heap.writable.trans hw
-      refine ⟨{ a with heap := { a.heap with data := writeBytesLE a.heap.data o w va } },
-        by simp only [Option.bind, storeAt, hwa, ↓reduceIte], ?_⟩
-      exact ⟨h.stack, h.input, h.heap.store o w va vt x hv, h.rodata, h.extA, h.extT⟩
-    · cases hs
-  | rodata => simp only [storeAt] at hs; cases hs
+  have hl' : locateAll cfg t w.bytes addr = some (.flat rid, o) := by
+    rw [locateAll_eq_locate cfg t w.bytes addr ht, hl]; rfl
+  exact h.storeAll cfg w addr va vt x hv (.flat rid) o m' hl' hs
 
 /-! ## 2. ALU non-interference -/
 
@@ -515,31 +642,31 @@ def cstepOp (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) (T :
     else none
   | .ldx w dst src off =>
     if dst.toNat < 11 ∧ T.reg src = false then
-      match locate P.cfg t.mem w.bytes (t.getReg src + sextInt64 off.toInt) with
+      match locateAll P.cfg t.mem w.bytes (t.getReg src + sextInt64 off.toInt) with
       | none => none
-      | some (rid, o) =>
-        some ({ t.setReg dst (readRegionBytes (getRegion t.mem rid) w o) with pc := t.pc + 1 },
-              T.setReg dst (anyMarked (T.region rid) o w))
+      | some (loc, o) =>
+        some ({ t.setReg dst (readRegionBytes (getLoc t.mem loc) w o) with pc := t.pc + 1 },
+              T.setReg dst (anyMarked (T.loc loc) o w))
     else if dst.toNat < 11 ∧ mayStop T (.ldx w dst src off) = true then
       some ({ t.setReg dst 0 with pc := t.pc + 1 }, T.setReg dst true)
     else none
   | .stx w dst src off =>
     if T.reg dst = false then
-      match locate P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+      match locateAll P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
       | none => none
-      | some (rid, o) =>
-        match storeAt t.mem rid o w (t.getReg src) with
+      | some (loc, o) =>
+        match storeAtAll t.mem loc o w (t.getReg src) with
         | none => none
-        | some m' => some ({ t with mem := m', pc := t.pc + 1 }, T.markRegion rid o w (T.reg src))
+        | some m' => some ({ t with mem := m', pc := t.pc + 1 }, T.markLoc loc o w (T.reg src))
     else none
   | .stImm w dst off imm =>
     if T.reg dst = false then
-      match locate P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
+      match locateAll P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
       | none => none
-      | some (rid, o) =>
-        match storeAt t.mem rid o w (sext32To64 imm) with
+      | some (loc, o) =>
+        match storeAtAll t.mem loc o w (sext32To64 imm) with
         | none => none
-        | some m' => some ({ t with mem := m', pc := t.pc + 1 }, T.markRegion rid o w false)
+        | some m' => some ({ t with mem := m', pc := t.pc + 1 }, T.markLoc loc o w false)
     else none
   | .ja off => some ({ t with pc := jumpTargetPc t.pc off }, T)
   | .jcc64Imm c dst off imm =>
@@ -649,31 +776,31 @@ def cstepOpFast (M : SysModel) (P : PackedIrProg) (op : IrOpView) (t : VmState) 
       else none
     | .ldx w dst src off =>
       if dst.toNat < 11 ∧ T.reg src = false then
-        match locate P.cfg mem w.bytes (regs[src.toNat]! + sextInt64 off.toInt) with
+        match locateAll P.cfg mem w.bytes (regs[src.toNat]! + sextInt64 off.toInt) with
         | none => none
-        | some (rid, o) =>
-          some (⟨regs.set! dst.toNat (readRegionBytes (getRegion mem rid) w o), pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
-                T.setReg dst (anyMarked (T.region rid) o w))
+        | some (loc, o) =>
+          some (⟨regs.set! dst.toNat (readRegionBytes (getLoc mem loc) w o), pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩,
+                T.setReg dst (anyMarked (T.loc loc) o w))
       else if dst.toNat < 11 ∧ mayStop T (.ldx w dst src off) = true then
       some (⟨regs.set! dst.toNat 0, pc + 1, cu, frames, mem, fv, fl, fk, rd, rp⟩, T.setReg dst true)
     else none
     | .stx w dst src off =>
       if T.reg dst = false then
-        match locate P.cfg mem w.bytes (regs[dst.toNat]! + sextInt64 off.toInt) with
+        match locateAll P.cfg mem w.bytes (regs[dst.toNat]! + sextInt64 off.toInt) with
         | none => none
-        | some (rid, o) =>
-          match storeAt mem rid o w (regs[src.toNat]!) with
+        | some (loc, o) =>
+          match storeAtAll mem loc o w (regs[src.toNat]!) with
           | none => none
-          | some m' => some (⟨regs, pc + 1, cu, frames, m', fv, fl, fk, rd, rp⟩, T.markRegion rid o w (T.reg src))
+          | some m' => some (⟨regs, pc + 1, cu, frames, m', fv, fl, fk, rd, rp⟩, T.markLoc loc o w (T.reg src))
       else none
     | .stImm w dst off imm =>
       if T.reg dst = false then
-        match locate P.cfg mem w.bytes (regs[dst.toNat]! + sextInt64 off.toInt) with
+        match locateAll P.cfg mem w.bytes (regs[dst.toNat]! + sextInt64 off.toInt) with
         | none => none
-        | some (rid, o) =>
-          match storeAt mem rid o w (sext32To64 imm) with
+        | some (loc, o) =>
+          match storeAtAll mem loc o w (sext32To64 imm) with
           | none => none
-          | some m' => some (⟨regs, pc + 1, cu, frames, m', fv, fl, fk, rd, rp⟩, T.markRegion rid o w false)
+          | some m' => some (⟨regs, pc + 1, cu, frames, m', fv, fl, fk, rd, rp⟩, T.markLoc loc o w false)
       else none
     | .ja off => some (⟨regs, jumpTargetPc pc off, cu, frames, mem, fv, fl, fk, rd, rp⟩, T)
     | .jcc64Imm c dst off imm =>
@@ -780,6 +907,18 @@ theorem Marks.markRegion_fm (T : Marks) (rid : MemRegionId) (off : Nat) (w : Mem
     (x : Bool) : (T.markRegion rid off w x).fm = T.fm := by
   cases rid <;> rfl
 
+theorem Marks.markLoc_regs (T : Marks) (l : SlotLoc) (off : Nat) (w : MemWidth)
+    (x : Bool) : (T.markLoc l off w x).regs = T.regs := by
+  cases l with
+  | flat rid => exact T.markRegion_regs rid off w x
+  | ext _ => rfl
+
+theorem Marks.markLoc_fm (T : Marks) (l : SlotLoc) (off : Nat) (w : MemWidth)
+    (x : Bool) : (T.markLoc l off w x).fm = T.fm := by
+  cases l with
+  | flat rid => exact T.markRegion_fm rid off w x
+  | ext _ => rfl
+
 /-- Relation after an internal call from related states. -/
 theorem PrefixRel.call_next {T : Marks} {vm1 t : VmState} (h : PrefixRel T vm1 t)
     (h10 : T.reg 10 = false) (bump : UInt64) (tgtS tgtT retS retT : Nat) (htgt : tgtS = tgtT)
@@ -803,7 +942,7 @@ theorem PrefixRel.call_next {T : Marks} {vm1 t : VmState} (h : PrefixRel T vm1 t
       frames := h.frames.push _ _ _ ⟨hret, e10, h.regs.vals 6, h.regs.vals 7, h.regs.vals 8,
         h.regs.vals 9⟩
       regs := ⟨hr.size, hr.wf, hr.mkSize, hr.vals⟩
-      mem := ⟨h.mem.stack, h.mem.input, h.mem.heap, h.mem.rodata, h.mem.extA, h.mem.extT⟩ }
+      mem := ⟨h.mem.stack, h.mem.input, h.mem.heap, h.mem.rodata, h.mem.extSize, h.mem.mkExt, h.mem.ext⟩ }
 
 theorem PrefixRel.setReg_rel {T : Marks} {s t : VmState} (h : PrefixRel T s t) (r : Reg)
     (hr : r.toNat < 11) (va vt : UInt64) (x : Bool) (hv : x = false → va = vt) :
@@ -970,9 +1109,9 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
       obtain ⟨hd, hsrc⟩ := hg
       split at h
       · cases h
-      · rename_i rid o hl
+      · rename_i loc o hl
         injection h with h; injection h with h1 h2; subst h1; subst h2
-        obtain ⟨va, hva, hveq⟩ := hrel.mem.load P.cfg w _ rid o hl
+        obtain ⟨va, hva, hveq⟩ := hrel.mem.loadAll P.cfg w _ loc o hl
         have haddr : ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg src + sextInt64 off.toInt =
             t.getReg src + sextInt64 off.toInt := by
           rw [hrel.getReg_eq src hsrc]
@@ -988,13 +1127,13 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     · rename_i hdst
       split at h
       · cases h
-      · rename_i rid o hl
+      · rename_i loc o hl
         split at h
         · cases h
         · rename_i m' hs
           injection h with h; injection h with h1 h2; subst h1; subst h2
-          obtain ⟨ma, hma, hmrel⟩ := hrel.mem.store P.cfg w _ (s.vm.getReg src) (t.getReg src)
-            (T.reg src) (fun hr => hrel.regs.vals src hr) rid o m' hl hs
+          obtain ⟨ma, hma, hmrel⟩ := hrel.mem.storeAll P.cfg w _ (s.vm.getReg src) (t.getReg src)
+            (T.reg src) (fun hr => hrel.regs.vals src hr) loc o m' hl hs
           have haddr : ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg dst + sextInt64 off.toInt =
               t.getReg dst + sextInt64 off.toInt := by
             rw [hrel.getReg_eq dst hdst]
@@ -1003,8 +1142,8 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
               (({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg src) = some ma := by
             rw [haddr]; exact hma
           simp only [stepOpView, hma']
-          exact ⟨_, rfl, hrel.store_next _ (Marks.markRegion_regs _ _ _ _ _)
-            (Marks.markRegion_fm _ _ _ _ _) ma m' hmrel (s.vm.cu - 1) _ _
+          exact ⟨_, rfl, hrel.store_next _ (Marks.markLoc_regs _ _ _ _ _)
+            (Marks.markLoc_fm _ _ _ _ _) ma m' hmrel (s.vm.cu - 1) _ _
             (congrArg (· + 1) hpc), rfl⟩
     · cases h
   | stImm w dst off imm =>
@@ -1013,13 +1152,13 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
     · rename_i hdst
       split at h
       · cases h
-      · rename_i rid o hl
+      · rename_i loc o hl
         split at h
         · cases h
         · rename_i m' hs
           injection h with h; injection h with h1 h2; subst h1; subst h2
-          obtain ⟨ma, hma, hmrel⟩ := hrel.mem.store P.cfg w _ (sext32To64 imm) (sext32To64 imm)
-            false (fun _ => rfl) rid o m' hl hs
+          obtain ⟨ma, hma, hmrel⟩ := hrel.mem.storeAll P.cfg w _ (sext32To64 imm) (sext32To64 imm)
+            false (fun _ => rfl) loc o m' hl hs
           have haddr : ({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg dst + sextInt64 off.toInt =
               t.getReg dst + sextInt64 off.toInt := by
             rw [hrel.getReg_eq dst hdst]
@@ -1028,8 +1167,8 @@ theorem cstepOp_plain (M : SysModel) (P : PackedIrProg) (sys : SyscallHandler) (
               (sext32To64 imm) = some ma := by
             rw [haddr]; exact hma
           simp only [stepOpView, hma']
-          exact ⟨_, rfl, hrel.store_next _ (Marks.markRegion_regs _ _ _ _ _)
-            (Marks.markRegion_fm _ _ _ _ _) ma m' hmrel (s.vm.cu - 1) _ _
+          exact ⟨_, rfl, hrel.store_next _ (Marks.markLoc_regs _ _ _ _ _)
+            (Marks.markLoc_fm _ _ _ _ _) ma m' hmrel (s.vm.cu - 1) _ _
             (congrArg (· + 1) hpc), rfl⟩
     · cases h
   | ja off =>

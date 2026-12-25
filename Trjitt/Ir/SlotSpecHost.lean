@@ -64,7 +64,7 @@ theorem toNat_ofNat_size {n : Nat} (h : ¬ n ≥ UInt64.size) : (UInt64.ofNat n)
 
 theorem writeSpot_spec {cfg : AgaveConfig} {T : Marks} {a t : GuestMem} (hrel : MemRel T a t)
     {vaddr : UInt64} {n : Nat} {d : SliceDst} {od : Nat} (h : writeSpot cfg t vaddr n = some (d, od)) :
-    (d = .stack ∨ d = .input ∨ d = .heap) ∧ od + n ≤ (d.region t).data.size ∧
+    d.Valid t ∧ od + n ≤ (d.region t).data.size ∧
     ∀ bs : ByteArray, bs.size = n → writeGuestSlice cfg a vaddr bs =
       some (a.setSlice d (blitBytesSlice (d.region a).data od bs 0 n)) := by
   unfold writeSpot at h
@@ -81,10 +81,10 @@ theorem writeSpot_spec {cfg : AgaveConfig} {T : Marks} {a t : GuestMem} (hrel : 
   rename_i hw
   injection h with h; injection h with h1 h2; subst h1; subst h2
   have hlen := toNat_ofNat_size hn.2
-  obtain ⟨hd, hb⟩ := locateWrite_cases cfg t _ _ _ _ hrel.extT hl
+  obtain ⟨hd, hb⟩ := locateWrite_cases_all cfg t _ _ _ _ hl
   rw [hlen] at hb
   refine ⟨hd, hb, fun bs hsz => ?_⟩
-  have hwA : (d'.region a).writable = true := (hrel.dstRel d' hd).writable.trans hw
+  have hwA : (d'.region a).writable = true := (hrel.dstRel_all d' hd).writable.trans hw
   have hlA : locateWrite cfg a vaddr (UInt64.ofNat n) = some (d', od') := by
     rw [hrel.locateWrite_eq]; exact hl
   have h0 : (UInt64.ofNat n == 0) = false := by
@@ -111,21 +111,21 @@ theorem putAt_sound {cfg : AgaveConfig} {T T' : Marks} {a t t' : GuestMem} (hrel
   rw [hwr bs rfl] at hw
   injection hw with hw; subst hw
   refine ⟨?_, T.put_regs _ _ _ _, T.put_fm _ _ _ _⟩
-  refine hrel.setSlice d hd _ _ _ ?_
-  exact (hrel.dstRel d hd).blit od 0 bs.size _ _ _ (by omega) (by omega) hb
+  refine hrel.setSlice_all d hd _ _ _ ?_
+  exact (hrel.dstRel_all d hd).blit od 0 bs.size _ _ _ (by omega) (by omega) hb
     (fillBytes_size _ _ _ _) (fun _ _ _ => rfl) (fun i _ hr' => fill_marks_out _ _ _ _ hr')
 
 /-- Marking a range covers any rewrite of it. -/
 theorem MemRel.havoc {T : Marks} {a t : GuestMem} (hrel : MemRel T a t) (d : SliceDst)
-    (hd : d = .stack ∨ d = .input ∨ d = .heap) (od n : Nat) (da : ByteArray)
+    (hd : d.Valid t) (od n : Nat) (da : ByteArray)
     (hsz : da.size = (d.region a).data.size)
     (hout : ∀ i, i < (d.region t).data.size → ¬ (od ≤ i ∧ i < od + n) →
       da.get! i = (d.region a).data.get! i) :
     MemRel (T.put d od n true) (a.setSlice d da) t := by
-  have hD := hrel.dstRel d hd
-  have hself : t = t.setSlice d (d.region t).data := by rcases hd with rfl | rfl | rfl <;> rfl
+  have hD := hrel.dstRel_all d hd
+  have hself : t = t.setSlice d (d.region t).data := (setSlice_self hd).symm
   rw [hself]
-  refine hrel.setSlice d hd _ _ _ (hD.update da _ _ hsz rfl (fillBytes_size _ _ _ _) ?_)
+  refine hrel.setSlice_all d hd _ _ _ (hD.update da _ _ hsz rfl (fillBytes_size _ _ _ _) ?_)
   intro i hi hm
   by_cases hr : od ≤ i ∧ i < od + n
   · rw [fill_get!, ite_of_pos ⟨hr.1, hr.2, by rw [hD.mkSize]; exact hi⟩] at hm
@@ -144,13 +144,13 @@ theorem havocAt_sound {cfg : AgaveConfig} {T T' : Marks} {a t : GuestMem} (hrel 
   obtain ⟨⟨d, od⟩, hs, he⟩ := h
   subst he
   obtain ⟨hd, hb, hwr⟩ := writeSpot_spec hrel hs
-  have hself : a = a.setSlice d (d.region a).data := by rcases hd with rfl | rfl | rfl <;> rfl
+  have hself : a = a.setSlice d (d.region a).data := (setSlice_self (hd.of_memRel hrel)).symm
   refine ⟨?_, T.put_regs _ _ _ _, T.put_fm _ _ _ _, fun bs a' hsz hw => ?_⟩
   · have := hrel.havoc d hd od n _ rfl (fun _ _ _ => rfl)
     rwa [← hself] at this
   · rw [hwr bs hsz] at hw
     injection hw with hw; subst hw
-    have hszD := (hrel.dstRel d hd).size
+    have hszD := (hrel.dstRel_all d hd).size
     refine hrel.havoc d hd od n _ (blitBytesSlice_size _ _ _ _ _) (fun i hi hr => ?_)
     rw [blit_get! _ _ _ _ _ _ (by omega) (by omega) (by omega), ite_of_not hr]
 
@@ -174,11 +174,11 @@ theorem PrefixRel.ret {T T' : Marks} {s t s' : VmState} (h : PrefixRel T s t) {m
 def readKnown (cfg : AgaveConfig) (m : GuestMem) (T : Marks) (vaddr len : UInt64) : Option ByteArray :=
   if len == 0 then some ByteArray.empty
   else
-    match locR cfg m vaddr len with
+    match locRAll cfg m vaddr len with
     | none => none
     | some (r, o) =>
-      if anyMarkedN (T.region r) o len.toNat then none
-      else some ((getRegion m r).data.extract o (o + len.toNat))
+      if anyMarkedN (T.loc r) o len.toNat then none
+      else some ((getLoc m r).data.extract o (o + len.toNat))
 
 theorem extract_congr {a b : ByteArray} {o n : Nat} (ha : o + n ≤ a.size) (hb : o + n ≤ b.size)
     (h : ∀ k, k < n → a.get! (o + k) = b.get! (o + k)) :
@@ -213,10 +213,10 @@ theorem readKnown_sound {cfg : AgaveConfig} {T : Marks} {a t : GuestMem} (hrel :
     · cases h
     rename_i hm
     injection h with h; subst h
-    rw [resolveReadSlice_eq cfg a _ _ hrel.extA hz', hrel.locR_eq, hl]
+    rw [resolveReadSlice_eq_all cfg a _ _ hz', hrel.locRAll_eq, hl]
     simp only [Option.map, hz', Bool.false_eq_true, ↓reduceIte]
-    have hb := locR_bound cfg t _ _ r o hl
-    obtain ⟨hsz, hag⟩ := hrel.srcAgree r
+    obtain ⟨hb, hrB⟩ := locRAll_bound cfg t _ _ r o hl
+    obtain ⟨hsz, _, hag⟩ := hrel.srcAgree_all r hrB
     rw [extract_congr (by rw [hsz]; exact hb) hb (fun k hk => hag (o + k) (by omega)
       (anyMarkedN_false _ _ _ (by simpa using hm) k hk))]
 
@@ -226,10 +226,10 @@ def descsKnown (cfg : AgaveConfig) (m : GuestMem) (T : Marks) (vaddr len : UInt6
     Option (ByteArray × Nat) :=
   if len == 0 then some (ByteArray.empty, 0)
   else
-    match locR cfg m vaddr len with
+    match locRAll cfg m vaddr len with
     | none => none
     | some (r, o) =>
-      if anyMarkedN (T.region r) o len.toNat then none else some ((getRegion m r).data, o)
+      if anyMarkedN (T.loc r) o len.toNat then none else some ((getLoc m r).data, o)
 
 theorem descsKnown_sound {cfg : AgaveConfig} {T : Marks} {a t : GuestMem} (hrel : MemRel T a t)
     {vaddr len : UInt64} {dt : ByteArray} {o : Nat} (h : descsKnown cfg t T vaddr len = some (dt, o)) :
@@ -249,11 +249,11 @@ theorem descsKnown_sound {cfg : AgaveConfig} {T : Marks} {a t : GuestMem} (hrel 
     · cases h
     rename_i hm
     injection h with h; injection h with h1 h2; subst h1; subst h2
-    have hb := locR_bound cfg t _ _ r o' hl
-    obtain ⟨hsz, hag⟩ := hrel.srcAgree r
-    refine ⟨(getRegion a r).data, ?_, fun j hj => hag (o' + j) (by omega)
+    obtain ⟨hb, hrB⟩ := locRAll_bound cfg t _ _ r o' hl
+    obtain ⟨hsz, _, hag⟩ := hrel.srcAgree_all r hrB
+    refine ⟨(getLoc a r).data, ?_, fun j hj => hag (o' + j) (by omega)
       (anyMarkedN_false _ _ _ (by simpa using hm) j hj)⟩
-    rw [resolveReadSlice_eq cfg a _ _ hrel.extA hz', hrel.locR_eq, hl]; rfl
+    rw [resolveReadSlice_eq_all cfg a _ _ hz', hrel.locRAll_eq, hl]; rfl
 
 theorem word_congr {a b : ByteArray} {o : Nat} (h : ∀ k, k < 8 → a.get! (o + k) = b.get! (o + k)) :
     readU64LE a o = readU64LE b o :=
@@ -1106,12 +1106,47 @@ theorem sliceOffset_mono {cfg : AgaveConfig} {r : MemRegion} {v : UInt64} {a b :
     · cases h
     · rw [ite_of_not (by omega)]
 
+theorem findExtRegionIdxGo_ge {exts : Array MemRegion} {v len : UInt64} :
+    ∀ {start j o}, findExtRegionIdxGo exts v len start = some (j, o) → start ≤ j := by
+  intro start
+  fun_induction findExtRegionIdxGo exts v len start with
+  | case1 i _ _ _ => intro j o h; injection h with h; injection h with h _; omega
+  | case2 i _ _ ih => intro j o h; have := ih h; omega
+  | case3 _ _ => intro _ _ h; cases h
+
+theorem findExtRegionIdxGo_mid {exts : Array MemRegion} {v a k b : UInt64}
+    (h1 : a.toNat ≤ k.toNat) (h2 : k.toNat ≤ b.toNat) :
+    ∀ {start : Nat} {p : Nat × Nat},
+      findExtRegionIdxGo exts v a start = some p →
+      findExtRegionIdxGo exts v b start = some p →
+      findExtRegionIdxGo exts v k start = some p := by
+  intro start
+  fun_induction findExtRegionIdxGo exts v b start with
+  | case1 i hi ob hmatch =>
+    intro p ha hb
+    injection hb with hb; subst hb
+    conv => lhs; unfold findExtRegionIdxGo
+    simp only [hi, ↓reduceDIte, (offsetOf_mono h2).1 ob hmatch]
+  | case2 i hi hnone ih =>
+    intro ⟨j, o⟩ ha hb
+    have hge : i + 1 ≤ j := findExtRegionIdxGo_ge hb
+    unfold findExtRegionIdxGo at ha
+    simp only [hi, ↓reduceDIte] at ha
+    cases hoa : (exts[i]).offsetOf v a with
+    | some oa =>
+      rw [hoa] at ha; injection ha with ha; injection ha with hij _; omega
+    | none =>
+      rw [hoa] at ha
+      conv => lhs; unfold findExtRegionIdxGo
+      simp only [hi, ↓reduceDIte, (offsetOf_mono h1).2 hoa]
+      exact ih ha hb
+  | case3 _ _ => intro _ _ hb; cases hb
+
 theorem locateWrite_mid {cfg : AgaveConfig} {m : GuestMem} {v : UInt64} {a k b : UInt64}
-    (hext : m.extRegions = #[]) (h1 : a.toNat ≤ k.toNat) (h2 : k.toNat ≤ b.toNat)
+    (h1 : a.toNat ≤ k.toNat) (h2 : k.toNat ≤ b.toNat)
     {p : SliceDst × Nat} (ha : locateWrite cfg m v a = some p) (hb : locateWrite cfg m v b = some p) :
     locateWrite cfg m v k = some p := by
   unfold locateWrite at ha hb ⊢
-  simp only [hext, findExt_empty, Option.map] at ha hb ⊢
   cases sb : m.stack.sliceOffset cfg v b with
   | some o =>
     rw [sb] at hb; rw [(sliceOffset_mono h2).1 o sb]; exact hb
@@ -1122,7 +1157,8 @@ theorem locateWrite_mid {cfg : AgaveConfig} {m : GuestMem} {v : UInt64} {a k b :
       rw [sa] at ha
       injection ha with ha; subst ha
       exfalso; revert hb
-      cases m.input.offsetOf v b <;> cases m.heap.offsetOf v b <;> cases m.rodata.offsetOf v b <;> simp
+      cases m.input.offsetOf v b <;> cases m.heap.offsetOf v b <;>
+        cases m.rodata.offsetOf v b <;> cases findExtRegionIdx m.extRegions v b <;> simp
     | none =>
       rw [sa] at ha
       rw [(sliceOffset_mono h1).2 sa]
@@ -1136,7 +1172,8 @@ theorem locateWrite_mid {cfg : AgaveConfig} {m : GuestMem} {v : UInt64} {a k b :
           rw [ia] at ha
           injection ha with ha; subst ha
           exfalso; revert hb
-          cases m.heap.offsetOf v b <;> cases m.rodata.offsetOf v b <;> simp
+          cases m.heap.offsetOf v b <;> cases m.rodata.offsetOf v b <;>
+            cases findExtRegionIdx m.extRegions v b <;> simp
         | none =>
           rw [ia] at ha
           rw [(offsetOf_mono h1).2 ia]
@@ -1145,8 +1182,33 @@ theorem locateWrite_mid {cfg : AgaveConfig} {m : GuestMem} {v : UInt64} {a k b :
           | some o => rw [hb'] at hb; rw [(offsetOf_mono h2).1 o hb']; exact hb
           | none =>
             rw [hb'] at hb
-            exfalso; revert hb
-            cases m.rodata.offsetOf v b <;> simp
+            cases ha' : m.heap.offsetOf v a with
+            | some o =>
+              rw [ha'] at ha
+              injection ha with ha; subst ha
+              exfalso; revert hb
+              cases m.rodata.offsetOf v b <;> cases findExtRegionIdx m.extRegions v b <;> simp
+            | none =>
+              rw [ha'] at ha
+              rw [(offsetOf_mono h1).2 ha']
+              dsimp only at ha hb ⊢
+              cases rb : m.rodata.offsetOf v b with
+              | some o => rw [rb] at hb; cases hb
+              | none =>
+                rw [rb] at hb
+                cases ra : m.rodata.offsetOf v a with
+                | some o => rw [ra] at ha; cases ha
+                | none =>
+                  rw [ra] at ha
+                  rw [(offsetOf_mono h1).2 ra]
+                  dsimp only at ha hb ⊢
+                  rw [Option.map_eq_some_iff] at ha hb
+                  obtain ⟨⟨ja, oa⟩, hfa, hea⟩ := ha
+                  obtain ⟨⟨jb, ob⟩, hfb, heb⟩ := hb
+                  unfold findExtRegionIdx at hfa hfb ⊢
+                  subst hea
+                  injection heb with heb1 heb2; injection heb1 with heb1; subst heb1; subst heb2
+                  rw [findExtRegionIdxGo_mid h1 h2 hfa hfb]; rfl
 
 /-- At most `n` bytes at `vaddr` may be overwritten. The slice of one byte must land where the slice
     of `n` bytes does, so that every length in between does too. -/
@@ -1193,14 +1255,14 @@ theorem havocUpTo_sound {cfg : AgaveConfig} {T T' : Marks} {a t : GuestMem} (hre
   injection hs' with hs'; injection hs' with e1 e2; subst e1; subst e2
   rw [UInt64.ofNat_toNat] at hl
   obtain ⟨hd, hb, _⟩ := writeSpot_spec hrel hs
-  have hself : a = a.setSlice d' (d'.region a).data := by rcases hd with rfl | rfl | rfl <;> rfl
+  have hself : a = a.setSlice d' (d'.region a).data := (setSlice_self (hd.of_memRel hrel)).symm
   refine ⟨?_, T.put_regs _ _ _ _, T.put_fm _ _ _ _, fun src so k a' hk hkn hw => ?_⟩
   · have := hrel.havoc d' hd od' n.toNat _ rfl (fun _ _ _ => rfl)
     rwa [← hself] at this
   · have hk0 : k.toNat ≠ 0 := fun h0 => by
       have : k = 0 := UInt64.toNat_inj.mp h0
       subst this; exact absurd hk (by decide)
-    have hlk := locateWrite_mid hrel.extT (show (1 : UInt64).toNat ≤ k.toNat by
+    have hlk := locateWrite_mid (show (1 : UInt64).toNat ≤ k.toNat by
       show 1 ≤ k.toNat; omega) hkn hone hl
     unfold blitGuestSliceFrom at hw
     simp only [hk, Bool.false_eq_true, ↓reduceIte, hrel.locateWrite_eq, hlk] at hw
@@ -1571,7 +1633,7 @@ theorem modelCpi_sound (cfg : AgaveConfig) (W : ByteArray) (h : UInt32) (s t : V
   have key := joinMarks_spec t.mem.input.data t.mem.input.data T.input W rfl hW.symm hi.mkSize
   have hrel1 : MemRel (cpiMarks t T W) { s.mem with input := { s.mem.input with data := d } } t.mem := by
     refine ⟨hrel.mem.stack, ⟨hi.vaddr, hi.writable, hdsz.trans hi.size, ?_, fun i hlt hm0 => ?_⟩,
-      hrel.mem.heap, hrel.mem.rodata, hrel.mem.extA, hrel.mem.extT⟩
+      hrel.mem.heap, hrel.mem.rodata, hrel.mem.extSize, hrel.mem.mkExt, hrel.mem.ext⟩
     · exact (joinMarks_size _ _ _ _).trans hi.mkSize
     · obtain ⟨h1, h2, _⟩ := key i hlt hm0
       exact (hdg i h2).trans (hi.bytes i hlt h1)

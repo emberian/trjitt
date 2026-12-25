@@ -124,6 +124,13 @@ extern lean_obj_res trjitt_cabi_specialize_slot(
     lean_obj_arg regs, lean_obj_arg rodata, lean_obj_arg stack, lean_obj_arg heap,
     lean_obj_arg input, lean_obj_arg mask, lean_obj_arg cpi_mask, lean_obj_arg sysvars,
     uint64_t rodata_vaddr, uint8_t writable, uint32_t max_steps, uint32_t max_forks, uint32_t flags);
+extern lean_obj_res trjitt_cabi_specialize_slot_ext(
+    lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch, uint64_t text_vaddr,
+    uint32_t max_call_depth, uint32_t stack_frame_size, uint8_t enable_stack_frame_gaps,
+    lean_obj_arg regs, lean_obj_arg rodata, lean_obj_arg stack, lean_obj_arg heap,
+    lean_obj_arg input, lean_obj_arg mask, lean_obj_arg ext_blob, lean_obj_arg cpi_mask,
+    lean_obj_arg sysvars, uint64_t rodata_vaddr, uint8_t writable, uint32_t max_steps,
+    uint32_t max_forks, uint32_t flags);
 extern lean_obj_res trjitt_cabi_compile_code_with_registries_preset_workers(
     uint32_t workers, uint8_t quick,
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver, uint32_t arch,
@@ -3247,9 +3254,42 @@ static lean_object *cabi_sysvar_table(const TrjittSlotSysvar *v, uint32_t n) {
     return res;
 }
 
-static int64_t cabi_specialize(
+static lean_object *cabi_ext_regions_blob(const TrjittExtRegion *exts, uint64_t n,
+                                          const uint8_t *const *masks) {
+    size_t total = 0U;
+    for (uint64_t i = 0; i < n; i++) {
+        if (exts[i].len > (1ULL << 26) || (exts[i].len != 0ULL && exts[i].host_ptr == NULL))
+            return NULL;
+        size_t add = 24U + 2U * (size_t)exts[i].len;
+        if (SIZE_MAX - total < add) return NULL;
+        total += add;
+    }
+    if (total == 0U) return trjitt_mk_lean_byte_array(NULL, 0U);
+    uint8_t *buf = (uint8_t *)calloc(1U, total);
+    if (buf == NULL) return NULL;
+    uint8_t *p = buf;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t va = exts[i].vm_addr, len = exts[i].len;
+        for (int b = 0; b < 8; b++) p[b]     = (uint8_t)(va  >> (8 * b));
+        for (int b = 0; b < 8; b++) p[8 + b] = (uint8_t)(len >> (8 * b));
+        p[16] = (exts[i].flags & TRJITT_EXT_REGION_WRITABLE) != 0U ? 1U : 0U;
+        if (len != 0ULL) {
+            memcpy(p + 24, exts[i].host_ptr, (size_t)len);
+            if (masks != NULL && masks[i] != NULL) {
+                memcpy(p + 24 + (size_t)len, masks[i], (size_t)len);
+            }
+        }
+        p += 24U + 2U * (size_t)len;
+    }
+    lean_object *res = trjitt_mk_lean_byte_array(buf, total);
+    free(buf);
+    return res;
+}
+
+static int64_t cabi_specialize_impl(
     const uint8_t *code, uint64_t code_len, uint64_t entry_pc, uint32_t sbpf_ver,
     const TrjittHostConfig *cfg, const TrjittNativeCtx *t, const uint8_t *unknown_input_mask,
+    int allow_ext, const uint8_t *const *unknown_ext_masks,
     const TrjittSlotSpecConfig *spec, uint32_t flags, TrjittSlotResumeInfo *info,
     TrjittSlotFacts *facts, uint32_t *path_slots, uint8_t *stack_snapshot, uint8_t *heap_snapshot,
     TrjittHostProgram **out
@@ -3258,7 +3298,9 @@ static int64_t cabi_specialize(
     if (info != NULL) memset(info, 0, sizeof(*info));
     if (facts != NULL) memset(facts, 0, sizeof(*facts));
     if (code == NULL || out == NULL || t == NULL || info == NULL || code_len == 0ULL ||
-        (code_len & 7ULL) != 0ULL || sbpf_ver > 3U || t->ext_regions_count != 0ULL ||
+        (code_len & 7ULL) != 0ULL || sbpf_ver > 3U ||
+        (!allow_ext && t->ext_regions_count != 0ULL) ||
+        (t->ext_regions_count != 0ULL && (t->ext_regions_ptr == NULL || t->ext_regions_count > 4096ULL)) ||
         (t->input_len != 0ULL && unknown_input_mask == NULL) ||
         (spec->n_sysvars != 0U && spec->sysvars == NULL) || spec->n_sysvars > 1024U ||
         (cfg != NULL && cfg->flags != 0U)) {
@@ -3267,6 +3309,10 @@ static int64_t cabi_specialize(
     for (uint32_t i = 0; i < spec->n_sysvars; i++) {
         if (spec->sysvars[i].data_len > (1ULL << 24) ||
             (spec->sysvars[i].data_len != 0ULL && spec->sysvars[i].data == NULL)) return -1;
+    }
+    for (uint64_t i = 0; i < t->ext_regions_count; i++) {
+        if (t->ext_regions_ptr[i].len > (1ULL << 26) ||
+            (t->ext_regions_ptr[i].len != 0ULL && t->ext_regions_ptr[i].host_ptr == NULL)) return -1;
     }
     uint32_t arch = trjitt_wx_host_arch();
     if (arch == TRJITT_ARCH_UNKNOWN) return -1;
@@ -3287,21 +3333,42 @@ static int64_t cabi_specialize(
     }
     lean_object *sysvars = cabi_sysvar_table(spec->sysvars, spec->n_sysvars);
     if (sysvars == NULL) return -10;
+    lean_object *ext_blob = NULL;
+    if (allow_ext && t->ext_regions_count != 0ULL) {
+        ext_blob = cabi_ext_regions_blob(t->ext_regions_ptr, t->ext_regions_count, unknown_ext_masks);
+        if (ext_blob == NULL) {
+            lean_dec_ref(sysvars);
+            return -10;
+        }
+    }
     lean_object *text = trjitt_mk_lean_byte_array(code, (size_t)code_len);
     uint32_t frame_use = cabi_frame_use(sbpf_ver, text, 0);
-    lean_object *res = trjitt_cabi_specialize_slot(
-        text, entry_pc, sbpf_ver, arch,
-        text_vaddr, max_call_depth, stack_frame_size, enable_gaps,
-        trjitt_mk_lean_byte_array(regs_le, sizeof(regs_le)),
-        trjitt_mk_lean_byte_array(t->rodata_ptr, (size_t)t->rodata_len),
-        trjitt_mk_lean_byte_array(t->stack_ptr, (size_t)t->stack_len),
-        trjitt_mk_lean_byte_array(t->heap_ptr, (size_t)t->heap_len),
-        trjitt_mk_lean_byte_array(t->input_ptr, (size_t)t->input_len),
-        trjitt_mk_lean_byte_array(unknown_input_mask, (size_t)t->input_len),
-        trjitt_mk_lean_byte_array(spec->cpi_write_mask,
-                                  spec->cpi_write_mask != NULL ? (size_t)t->input_len : 0U),
-        sysvars, t->rodata_vaddr, writable, spec->max_prefix_steps, spec->max_forks, flags
-    );
+    lean_object *res = (ext_blob != NULL)
+        ? trjitt_cabi_specialize_slot_ext(
+            text, entry_pc, sbpf_ver, arch,
+            text_vaddr, max_call_depth, stack_frame_size, enable_gaps,
+            trjitt_mk_lean_byte_array(regs_le, sizeof(regs_le)),
+            trjitt_mk_lean_byte_array(t->rodata_ptr, (size_t)t->rodata_len),
+            trjitt_mk_lean_byte_array(t->stack_ptr, (size_t)t->stack_len),
+            trjitt_mk_lean_byte_array(t->heap_ptr, (size_t)t->heap_len),
+            trjitt_mk_lean_byte_array(t->input_ptr, (size_t)t->input_len),
+            trjitt_mk_lean_byte_array(unknown_input_mask, (size_t)t->input_len),
+            ext_blob,
+            trjitt_mk_lean_byte_array(spec->cpi_write_mask,
+                                      spec->cpi_write_mask != NULL ? (size_t)t->input_len : 0U),
+            sysvars, t->rodata_vaddr, writable, spec->max_prefix_steps, spec->max_forks, flags)
+        : trjitt_cabi_specialize_slot(
+            text, entry_pc, sbpf_ver, arch,
+            text_vaddr, max_call_depth, stack_frame_size, enable_gaps,
+            trjitt_mk_lean_byte_array(regs_le, sizeof(regs_le)),
+            trjitt_mk_lean_byte_array(t->rodata_ptr, (size_t)t->rodata_len),
+            trjitt_mk_lean_byte_array(t->stack_ptr, (size_t)t->stack_len),
+            trjitt_mk_lean_byte_array(t->heap_ptr, (size_t)t->heap_len),
+            trjitt_mk_lean_byte_array(t->input_ptr, (size_t)t->input_len),
+            trjitt_mk_lean_byte_array(unknown_input_mask, (size_t)t->input_len),
+            trjitt_mk_lean_byte_array(spec->cpi_write_mask,
+                                      spec->cpi_write_mask != NULL ? (size_t)t->input_len : 0U),
+            sysvars, t->rodata_vaddr, writable, spec->max_prefix_steps, spec->max_forks, flags);
     lean_object *stats   = lean_ctor_get(res, 0);
     lean_object *rest    = lean_ctor_get(res, 1);
     lean_object *snaps   = lean_ctor_get(rest, 0);
@@ -3363,8 +3430,10 @@ static int64_t cabi_specialize(
     if (!log_fits) {
         /* More than the host can be told: the call keeps its system calls. */
         lean_dec_ref(pair);
-        return cabi_specialize(code, code_len, entry_pc, sbpf_ver, cfg, t, unknown_input_mask, spec, flags & ~(TRJITT_SLOT_SPEC_SKIP_SYSCALLS | TRJITT_SLOT_SPEC_PHASES),
-                               info, facts, path_slots, stack_snapshot, heap_snapshot, out);
+        return cabi_specialize_impl(code, code_len, entry_pc, sbpf_ver, cfg, t, unknown_input_mask,
+                                    allow_ext, unknown_ext_masks, spec,
+                                    flags & ~(TRJITT_SLOT_SPEC_SKIP_SYSCALLS | TRJITT_SLOT_SPEC_PHASES),
+                                    info, facts, path_slots, stack_snapshot, heap_snapshot, out);
     }
     if (!snap_ok) {
         rc = (int64_t)lean_unbox_uint64(lean_ctor_get(pair, 0));
@@ -3404,6 +3473,43 @@ fail:
     memset(info, 0, sizeof(*info));
     if (facts != NULL) memset(facts, 0, sizeof(*facts));
     return rc;
+}
+
+static int64_t cabi_specialize(
+    const uint8_t *code, uint64_t code_len, uint64_t entry_pc, uint32_t sbpf_ver,
+    const TrjittHostConfig *cfg, const TrjittNativeCtx *t, const uint8_t *unknown_input_mask,
+    const TrjittSlotSpecConfig *spec, uint32_t flags, TrjittSlotResumeInfo *info,
+    TrjittSlotFacts *facts, uint32_t *path_slots, uint8_t *stack_snapshot, uint8_t *heap_snapshot,
+    TrjittHostProgram **out
+) {
+    return cabi_specialize_impl(code, code_len, entry_pc, sbpf_ver, cfg, t, unknown_input_mask,
+                                0, NULL, spec, flags, info, facts, path_slots, stack_snapshot,
+                                heap_snapshot, out);
+}
+
+TRJITT_CABI_API int64_t trjitt_host_specialize_slot_ext(
+    const uint8_t *code, uint64_t code_len, uint64_t entry_pc, uint32_t sbpf_ver,
+    const TrjittHostConfig *cfg, const TrjittNativeCtx *t, const uint8_t *unknown_input_mask,
+    const uint8_t *const *unknown_ext_masks, const TrjittSlotSpecConfig *spec,
+    TrjittSlotResumeInfo *info, TrjittSlotFacts *facts,
+    uint8_t *stack_snapshot, uint8_t *heap_snapshot, TrjittHostProgram **out
+) {
+    const uint32_t known = TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS | TRJITT_SLOT_SPEC_STD_SYSCALLS |
+                           TRJITT_SLOT_SPEC_CALLS_LAND;
+    if (spec == NULL || spec->struct_size != sizeof(*spec) || (spec->flags & ~known) != 0U ||
+        spec->reserved != 0U || t == NULL ||
+        (t->ext_regions_count != 0ULL && unknown_ext_masks == NULL) ||
+        (t->stack_len != 0ULL && stack_snapshot == NULL) ||
+        (t->heap_len != 0ULL && heap_snapshot == NULL)) {
+        if (out != NULL) *out = NULL;
+        return -1;
+    }
+    TrjittSlotSpecConfig c = *spec;
+    if (c.max_prefix_steps == 0U) c.max_prefix_steps = 200000U;
+    if (c.max_forks == 0U) c.max_forks = 16384U;
+    return cabi_specialize_impl(code, code_len, entry_pc, sbpf_ver, cfg, t, unknown_input_mask,
+                                1, unknown_ext_masks, &c, c.flags | CABI_SLOT_RESUME,
+                                info, facts, NULL, stack_snapshot, heap_snapshot, out);
 }
 
 TRJITT_CABI_API int64_t trjitt_host_specialize_slot(

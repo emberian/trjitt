@@ -1135,6 +1135,90 @@ def specializeSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) 
         if bytes.isEmpty then (info, out, (((-7 : Int64)).toUInt64, ByteArray.empty))
         else (info, out, (0, bytes))
 
+/-- Decode packed direct-mapped external subregions from `b`:
+    each record is `[vaddr : u64 LE, len : u64 LE, writable : u8, pad : 7B, data : len B, mask : len B]`.
+    Returns `none` if any record header or payload is truncated. -/
+def parseExtRegions (b : ByteArray) : Nat → Nat → Array MemRegion → Array ByteArray →
+    Option (Array MemRegion × Array ByteArray)
+  | 0, o, regs, masks => if o == b.size then some (regs, masks) else none
+  | n + 1, o, regs, masks =>
+    if o == b.size then some (regs, masks)
+    else if o + 24 > b.size then none
+    else
+      let vaddr := readU64LE b o
+      let len := (readU64LE b (o + 8)).toNat
+      let wr := b.get! (o + 16) != 0
+      if o + 24 + 2 * len > b.size then none
+      else
+        let data := b.extract (o + 24) (o + 24 + len)
+        let mask := b.extract (o + 24 + len) (o + 24 + 2 * len)
+        parseExtRegions b n (o + 24 + 2 * len)
+          (regs.push { vaddr, data, writable := wr })
+          (masks.push mask)
+
+/-- Direct-mapped `extRegions` variant of `trjitt_cabi_specialize_slot`: specializes `code` directly
+    over non-contiguous external account subregions (`extBlob`, preserving 10,240-byte growth gaps
+    and per-subregion `writable` permissions) without serializing accounts into a flat input buffer. -/
+@[export trjitt_cabi_specialize_slot_ext]
+def specializeSlotExtCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (regs rodata stack heap input mask extBlob cpiMask sysvars : ByteArray) (rodataVaddr : UInt64)
+    (writable : UInt8) (maxSteps maxForks flags : UInt32) :
+    Array UInt64 × (ByteArray × ByteArray × ByteArray) × (UInt64 × ByteArray) :=
+  let fail := fun (rc : Int64) =>
+    ((#[] : Array UInt64), (ByteArray.empty, ByteArray.empty, ByteArray.empty), (rc.toUInt64, ByteArray.empty))
+  match Version.ofFlags sbpfVer with
+  | none => fail (-2)
+  | some ver =>
+    if mask.size != input.size || regs.size != 88 || !(cpiMask.isEmpty || cpiMask.size == input.size) then
+      fail (-1)
+    else
+      match parseExtRegions extBlob (extBlob.size / 24 + 1) 0 #[] #[] with
+      | none => fail (-1)
+      | some (exts, extMasks) =>
+        let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+        match FastFrontend.verifyAndLiftPacked ver cfg code startPc.toNat with
+        | .error e => fail (verifyErrorToCode e)
+        | .ok ir0 =>
+          let baseTmpl := slotTemplate startPc.toNat regs rodata stack heap input rodataVaddr writable
+          let template := { baseTmpl with mem := { baseTmpl.mem with extRegions := exts } }
+          let env : Trjitt.Ir.SlotSpecialize.SlotEnv := {
+            template
+            marks := { regs := zeroByteArray 16, stack := zeroByteArray stack.size,
+                       heap := zeroByteArray heap.size, input := mask, ext := extMasks }
+            maxSteps := maxSteps.toNat
+            maxForks := maxForks.toNat }
+          let host : SvmSyscalls.SyscallCfg :=
+            { vm := cfg, sysvars := parseSysvars sysvars sysvars.size 0 [] }
+          let M := Trjitt.Ir.SlotSpec.SysModel.only (slotAllow flags (!cpiMask.isEmpty))
+            (Trjitt.Ir.SlotSpec.hostModel host cpiMask)
+          let ir1 := DirectEntries.specialize.run ir0
+          let rs : Trjitt.Ir.SlotSpecialize.ResumeSpec :=
+            if flags &&& 8 != 0 then
+              Trjitt.Ir.SlotSpecialize.specializeResume M env ir1
+            else
+              let spec := Trjitt.Ir.SlotSpecialize.specialize M env ir1
+              ⟨spec.certified, 0, template, env.marks, spec⟩
+          let spec := rs.spec
+          let ok := rs.ok && (spec.callxFree || flags &&& 4 != 0)
+          let prog := if ok then spec.prog else ir1
+          let snap := if ok then rs.state else template
+          let irOpt := OptPreset.full.pass.run prog
+          let bytes := codeFor arch #[] irOpt
+            (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
+          let b (x : Bool) : UInt64 := if ok && x then 1 else 0
+          let n (x : Nat) : UInt64 := if ok then x.toUInt64 else 0
+          let use : Trjitt.Ir.SlotSpec.SysUse := if ok then spec.use else {}
+          let info : Array UInt64 := #[
+            b true, n rs.steps, snap.pc.toUInt64, n spec.steps,
+            (countKept spec.keep prog.numSlots 0).toUInt64, prog.numSlots.toUInt64,
+            b use.cpiFree, b use.syscallFree, (countKept spec.path ir0.numSlots 0).toUInt64,
+            b (!spec.callxFree), b use.openCpi, use.callees.size.toUInt64, use.hashes.size.toUInt64] ++
+            (Array.range 11).map (fun i => snap.regs[i]!) ++ use.hashes.map (·.toUInt64) ++ #[0, 0]
+          let out := (snap.mem.stack.data, snap.mem.heap.data, use.callees.foldl (· ++ ·) ByteArray.empty)
+          if bytes.isEmpty then (info, out, (((-7 : Int64)).toUInt64, ByteArray.empty))
+          else (info, out, (0, bytes))
+
 /-! ## 8-lane AVX-512 lockstep backend (`Trjitt.Backend.X64Simd8Emit`) -/
 
 /-- `trjitt_host_compile_simd8` backing export: verify `code` under the given `AgaveConfig` and

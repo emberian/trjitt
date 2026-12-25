@@ -400,6 +400,287 @@ theorem locate_congr (cfg : AgaveConfig) (a t : GuestMem) (len addr : UInt64)
   simp only [locate, MemRegion.offsetOf, MemRegion.offsetOfGapped, MemRegion.isStackGapFault,
     hs.1, hs.2, hi.1, hi.2, hh.1, hh.2, hr.1, hr.2]
 
+/-! ### `locateAll` and `storeAtAll`: flat regions and direct-mapped `extRegions` -/
+
+/-- A guest memory region: one of the four canonical flat regions or external subregion `idx`. -/
+inductive SlotLoc where
+  | flat (rid : MemRegionId)
+  | ext (idx : Nat)
+  deriving DecidableEq, Repr, Inhabited
+
+@[inline] def getLoc (m : GuestMem) : SlotLoc → MemRegion
+  | .flat rid => getRegion m rid
+  | .ext idx  => m.extRegions[idx]!
+
+/-- Region (flat or external) and host offset of `[addr, addr + len)` in Solana priority order
+    (`stack → input → heap → rodata → extRegions`), honouring v0 stack frame gaps. -/
+def locateAll (cfg : AgaveConfig) (m : GuestMem) (len addr : UInt64) : Option (SlotLoc × Nat) :=
+  let rest : Option (SlotLoc × Nat) :=
+    match m.input.offsetOf addr len with
+    | some o => some (.flat .input, o)
+    | none =>
+      match m.heap.offsetOf addr len with
+      | some o => some (.flat .heap, o)
+      | none =>
+        match m.rodata.offsetOf addr len with
+        | some o => some (.flat .rodata, o)
+        | none => (findExtRegionIdx m.extRegions addr len).map fun p => (.ext p.1, p.2)
+  if !cfg.enableStackFrameGaps then
+    match m.stack.offsetOf addr len with
+    | some o => some (.flat .stack, o)
+    | none => rest
+  else
+    match m.stack.offsetOfGapped cfg.stackFrameSize addr len with
+    | some o => some (.flat .stack, o)
+    | none => if m.stack.isStackGapFault cfg addr len then none else rest
+
+/-- Store at an already located flat or external host offset (`rodata` and read-only regions reject). -/
+def storeAtAll (m : GuestMem) (loc : SlotLoc) (off : Nat) (w : MemWidth) (val : UInt64) :
+    Option GuestMem :=
+  match loc with
+  | .flat rid => storeAt m rid off w val
+  | .ext idx =>
+    let r := m.extRegions[idx]!
+    if r.writable then
+      some { m with extRegions := m.extRegions.set! idx { r with data := writeBytesLE r.data off w val } }
+    else none
+
+/-- In-place twin of `storeAtAll`. -/
+def storeAtAllFast (m : GuestMem) (loc : SlotLoc) (off : Nat) (w : MemWidth) (val : UInt64) :
+    Option GuestMem :=
+  match loc with
+  | .flat rid => storeAtFast m rid off w val
+  | .ext idx =>
+    match m with
+    | ⟨ro, st, hp, inp, ext⟩ =>
+      let r := ext[idx]!
+      if r.writable then
+        some ⟨ro, st, hp, inp, ext.set! idx { r with data := writeBytesLE r.data off w val }⟩
+      else none
+
+@[csimp] theorem storeAtAll_eq_fast : @storeAtAll = @storeAtAllFast := by
+  funext m loc off w val
+  cases loc with
+  | flat rid =>
+    exact congrFun (congrFun (congrFun (congrFun (congrFun storeAt_eq_fast m) rid) off) w) val
+  | ext idx =>
+    obtain ⟨ro, st, hp, inp, ext⟩ := m
+    rfl
+
+theorem findExtRegionIdx_empty (vaddr len : UInt64) :
+    findExtRegionIdx #[] vaddr len = none := by
+  unfold findExtRegionIdx findExtRegionIdxGo
+  rfl
+
+theorem loadExtRegions_eq_find (exts : Array MemRegion) (w : MemWidth) (addr : UInt64) :
+    (if exts.isEmpty then none else loadExtRegions exts w addr) =
+      (findExtRegionIdx exts addr w.bytes).map (fun p => readRegionBytes exts[p.1]! w p.2) := by
+  by_cases he : exts.isEmpty = true
+  · have h0 : exts = #[] := by simpa using he
+    subst h0
+    simp [findExtRegionIdx_empty]
+  · simp only [he, Bool.false_eq_true, ↓reduceIte, loadExtRegions]
+    cases findExtRegionIdx exts addr w.bytes with
+    | none => rfl
+    | some p => cases w <;> rfl
+
+theorem storeExtRegions_eq_find (m : GuestMem) (w : MemWidth) (addr val : UInt64) :
+    (if m.extRegions.isEmpty then none
+     else
+       match m.rodata.offsetOf addr w.bytes with
+       | some _ => none
+       | none =>
+         match storeExtRegions m.extRegions w addr val with
+         | some exts' => some { m with extRegions := exts' }
+         | none => none) =
+    ((match m.rodata.offsetOf addr w.bytes with
+      | some o => some (SlotLoc.flat .rodata, o)
+      | none => (findExtRegionIdx m.extRegions addr w.bytes).map fun (p : Nat × Nat) => (SlotLoc.ext p.1, p.2)).bind
+      fun (p : SlotLoc × Nat) => storeAtAll m p.1 p.2 w val) := by
+  by_cases he : m.extRegions.isEmpty = true
+  · have h0 : m.extRegions = #[] := by simpa using he
+    simp only [he, ↓reduceIte]
+    cases m.rodata.offsetOf addr w.bytes with
+    | some o => rfl
+    | none => simp [h0, findExtRegionIdx_empty]
+  · simp only [he, Bool.false_eq_true, ↓reduceIte, storeExtRegions]
+    cases m.rodata.offsetOf addr w.bytes with
+    | some o => rfl
+    | none =>
+      cases findExtRegionIdx m.extRegions addr w.bytes with
+      | none => rfl
+      | some p =>
+        dsimp only [Option.map, Option.bind, storeAtAll]
+        cases (m.extRegions[p.1]!).writable <;> rfl
+
+theorem loadWithCfg_eq_locateAll (cfg : AgaveConfig) (m : GuestMem) (w : MemWidth) (addr : UInt64) :
+    m.loadWithCfg cfg w addr =
+      (locateAll cfg m w.bytes addr).map (fun p => readRegionBytes (getLoc m p.1) w p.2) := by
+  have hx := loadExtRegions_eq_find m.extRegions w addr
+  unfold GuestMem.loadWithCfg GuestMem.load locateAll
+  dsimp only
+  rw [hx]
+  cases hg : cfg.enableStackFrameGaps <;> simp only [Bool.not_false, Bool.not_true, ↓reduceIte,
+    Bool.false_eq_true]
+  · cases h1 : m.stack.offsetOf addr w.bytes with
+    | some o => cases w <;> rfl
+    | none =>
+      cases h2 : m.input.offsetOf addr w.bytes with
+      | some o => cases w <;> rfl
+      | none =>
+        cases h3 : m.heap.offsetOf addr w.bytes with
+        | some o => cases w <;> rfl
+        | none =>
+          cases h4 : m.rodata.offsetOf addr w.bytes with
+          | some o => cases w <;> rfl
+          | none =>
+            cases findExtRegionIdx m.extRegions addr w.bytes <;> rfl
+  · cases h1 : m.stack.offsetOfGapped cfg.stackFrameSize addr w.bytes with
+    | some o => cases w <;> rfl
+    | none =>
+      cases hf : m.stack.isStackGapFault cfg addr w.bytes
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        cases h2 : m.input.offsetOf addr w.bytes with
+        | some o => cases w <;> rfl
+        | none =>
+          cases h3 : m.heap.offsetOf addr w.bytes with
+          | some o => cases w <;> rfl
+          | none =>
+            cases h4 : m.rodata.offsetOf addr w.bytes with
+            | some o => cases w <;> rfl
+            | none =>
+              cases findExtRegionIdx m.extRegions addr w.bytes <;> rfl
+      · rfl
+
+theorem storeWithCfg_eq_locateAll (cfg : AgaveConfig) (m : GuestMem) (w : MemWidth)
+    (addr val : UInt64) :
+    m.storeWithCfg cfg w addr val =
+      (locateAll cfg m w.bytes addr).bind (fun p => storeAtAll m p.1 p.2 w val) := by
+  have hx := storeExtRegions_eq_find m w addr val
+  unfold GuestMem.storeWithCfg GuestMem.store locateAll
+  dsimp only
+  cases hg : cfg.enableStackFrameGaps <;> simp only [Bool.not_false, Bool.not_true, ↓reduceIte,
+    Bool.false_eq_true]
+  · cases h1 : m.stack.offsetOf addr w.bytes with
+    | some o => rfl
+    | none =>
+      cases h2 : m.input.offsetOf addr w.bytes with
+      | some o => rfl
+      | none =>
+        cases h3 : m.heap.offsetOf addr w.bytes with
+        | some o => rfl
+        | none => exact hx
+  · cases h1 : m.stack.offsetOfGapped cfg.stackFrameSize addr w.bytes with
+    | some o => rfl
+    | none =>
+      cases hf : m.stack.isStackGapFault cfg addr w.bytes
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        cases h2 : m.input.offsetOf addr w.bytes with
+        | some o => rfl
+        | none =>
+          cases h3 : m.heap.offsetOf addr w.bytes with
+          | some o => rfl
+          | none => exact hx
+      · rfl
+
+theorem locateAll_bound (cfg : AgaveConfig) (m : GuestMem) (len addr : UInt64)
+    (loc : SlotLoc) (o : Nat) (h : locateAll cfg m len addr = some (loc, o)) :
+    o + len.toNat ≤ (getLoc m loc).data.size ∧
+      (∀ idx, loc = .ext idx → idx < m.extRegions.size) := by
+  have hrest : ∀ r : Option (SlotLoc × Nat),
+      r = (match m.input.offsetOf addr len with
+        | some o => some (.flat .input, o)
+        | none =>
+          match m.heap.offsetOf addr len with
+          | some o => some (.flat .heap, o)
+          | none =>
+            match m.rodata.offsetOf addr len with
+            | some o => some (.flat .rodata, o)
+            | none => (findExtRegionIdx m.extRegions addr len).map fun p => (.ext p.1, p.2)) →
+      r = some (loc, o) →
+        o + len.toNat ≤ (getLoc m loc).data.size ∧
+          (∀ idx, loc = .ext idx → idx < m.extRegions.size) := by
+    intro r hr hs
+    subst hr
+    cases h2 : m.input.offsetOf addr len with
+    | some o2 =>
+      simp only [h2] at hs; injection hs with hs; injection hs with ha hb; subst ha; subst hb
+      exact ⟨offsetOf_bound _ _ _ _ h2, fun _ he => by cases he⟩
+    | none =>
+      simp only [h2] at hs
+      cases h3 : m.heap.offsetOf addr len with
+      | some o3 =>
+        simp only [h3] at hs; injection hs with hs; injection hs with ha hb; subst ha; subst hb
+        exact ⟨offsetOf_bound _ _ _ _ h3, fun _ he => by cases he⟩
+      | none =>
+        simp only [h3] at hs
+        cases h4 : m.rodata.offsetOf addr len with
+        | some o4 =>
+          simp only [h4] at hs; injection hs with hs; injection hs with ha hb; subst ha; subst hb
+          exact ⟨offsetOf_bound _ _ _ _ h4, fun _ he => by cases he⟩
+        | none =>
+          simp only [h4, Option.map_eq_some_iff] at hs
+          obtain ⟨⟨idx, o5⟩, h5, heq⟩ := hs
+          injection heq with ha hb; subst ha; subst hb
+          obtain ⟨hilt, hhit, _⟩ := findExtRegionIdx_bounds h5
+          exact ⟨offsetOf_bound _ _ _ _ hhit, fun _ he => by injection he with he; subst he; exact hilt⟩
+  unfold locateAll at h
+  cases hg : cfg.enableStackFrameGaps <;> simp only [hg, Bool.not_false, Bool.not_true, ↓reduceIte,
+    Bool.false_eq_true] at h
+  · cases h1 : m.stack.offsetOf addr len with
+    | some o1 =>
+      simp only [h1] at h; injection h with h; injection h with ha hb; subst ha; subst hb
+      exact ⟨offsetOf_bound _ _ _ _ h1, fun _ he => by cases he⟩
+    | none => simp only [h1] at h; exact hrest _ rfl h
+  · cases h1 : m.stack.offsetOfGapped cfg.stackFrameSize addr len with
+    | some o1 =>
+      simp only [h1] at h; injection h with h; injection h with ha hb; subst ha; subst hb
+      exact ⟨offsetOfGapped_bound _ _ _ _ _ h1, fun _ he => by cases he⟩
+    | none =>
+      simp only [h1] at h
+      split at h
+      · cases h
+      · exact hrest _ rfl h
+
+theorem locateAll_congr (cfg : AgaveConfig) (a t : GuestMem) (len addr : UInt64)
+    (hs : a.stack.vaddr = t.stack.vaddr ∧ a.stack.data.size = t.stack.data.size)
+    (hi : a.input.vaddr = t.input.vaddr ∧ a.input.data.size = t.input.data.size)
+    (hh : a.heap.vaddr = t.heap.vaddr ∧ a.heap.data.size = t.heap.data.size)
+    (hr : a.rodata.vaddr = t.rodata.vaddr ∧ a.rodata.data.size = t.rodata.data.size)
+    (he : ExtRegionsLayoutEq a.extRegions t.extRegions) :
+    locateAll cfg a len addr = locateAll cfg t len addr := by
+  simp only [locateAll, MemRegion.offsetOf, MemRegion.offsetOfGapped, MemRegion.isStackGapFault,
+    hs.1, hs.2, hi.1, hi.2, hh.1, hh.2, hr.1, hr.2, findExtRegionIdx_congr_layout he]
+
+theorem locateAll_eq_locate (cfg : AgaveConfig) (m : GuestMem) (len addr : UInt64)
+    (hext : m.extRegions = #[]) :
+    locateAll cfg m len addr = (locate cfg m len addr).map (fun p => (.flat p.1, p.2)) := by
+  unfold locateAll locate
+  simp only [hext, findExtRegionIdx_empty, Option.map]
+  cases cfg.enableStackFrameGaps <;> simp only [Bool.not_false, Bool.not_true, ↓reduceIte,
+    Bool.false_eq_true]
+  · cases m.stack.offsetOf addr len with
+    | some _ => rfl
+    | none =>
+      cases m.input.offsetOf addr len with
+      | some _ => rfl
+      | none =>
+        cases m.heap.offsetOf addr len with
+        | some _ => rfl
+        | none => cases m.rodata.offsetOf addr len <;> rfl
+  · cases m.stack.offsetOfGapped cfg.stackFrameSize addr len with
+    | some _ => rfl
+    | none =>
+      cases m.stack.isStackGapFault cfg addr len
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        cases m.input.offsetOf addr len with
+        | some _ => rfl
+        | none =>
+          cases m.heap.offsetOf addr len with
+          | some _ => rfl
+          | none => cases m.rodata.offsetOf addr len <;> rfl
+      · rfl
+
 /-! ## 4. Regions equal off the marked bytes -/
 
 /-- `a` and `t` have the same shape and agree on every byte whose marker is `0`. -/
@@ -458,10 +739,15 @@ theorem RegionRel.store_diff {mk : ByteArray} {a t : MemRegion} (h : RegionRel m
       exact h.bytes i hi hm
 
 #trjitt_verify_axioms storeAt_eq_fast
+#trjitt_verify_axioms storeAtAll_eq_fast
 #trjitt_verify_axioms loadWithCfg_eq_locate
 #trjitt_verify_axioms storeWithCfg_eq_locate
+#trjitt_verify_axioms loadWithCfg_eq_locateAll
+#trjitt_verify_axioms storeWithCfg_eq_locateAll
 #trjitt_verify_axioms locate_bound
 #trjitt_verify_axioms locate_congr
+#trjitt_verify_axioms locateAll_bound
+#trjitt_verify_axioms locateAll_congr
 #trjitt_verify_axioms RegionRel.read_eq
 #trjitt_verify_axioms RegionRel.store_same
 #trjitt_verify_axioms RegionRel.store_diff

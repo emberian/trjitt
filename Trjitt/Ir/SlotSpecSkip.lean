@@ -75,7 +75,8 @@ theorem Copy.blit {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) {d :
 theorem MemRel.hostAligned_eq {T : Marks} {a t : GuestMem} (h : MemRel T a t) (c : SyscallCfg) (vaddr len : UInt64) (n : Nat) :
     hostAligned c a vaddr len n = hostAligned c t vaddr len n := by
   simp only [hostAligned, hostOffset, MemRegion.sliceOffset, MemRegion.offsetOf, h.stack.vaddr, h.stack.size,
-    h.input.vaddr, h.input.size, h.heap.vaddr, h.heap.size, h.rodata, h.extA, h.extT]
+    h.input.vaddr, h.input.size, h.heap.vaddr, h.heap.size, h.rodata,
+    findExtRegionIdx_congr_layout h.extLayout]
 
 theorem MemRel.outsApart_eq {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : AgaveConfig) (x y : UInt64) : pdaOutsApart cfg a x y = pdaOutsApart cfg t x y := by
   simp only [pdaOutsApart, h.locateWrite_eq]
@@ -272,7 +273,7 @@ theorem skips_of {h : UInt32} {S1 : Prov} (hsz : 11 ≤ s.regs.size) (cu : Int64
     ∃ s', slotHandler c h s = .cont s' ∧ Copy (S1.setReg 0 #[]) I s' ∧ s'.cu.toInt = s.cu.toInt - k.toNat ∧ Quiet s s' :=
   ⟨_, hrun, (hc.congr (s' := { s with cu := cu, mem := s.mem.setSlice d da }) rfl rfl rfl).setReg hsz (r := 0) (by decide) RegOk.none, hcu, quiet_slice hd _ _ _⟩
 
-theorem skipCopy_sound {h : UInt32} (hh : h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMMOVE) (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipCopy c h t T S = some (k, S')) :
+theorem skipCopy_sound {h : UInt32} (hh : h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMMOVE) (hrel : PrefixRel T s t) (ht : t.mem.extRegions = #[]) (hc : Copy S I s) (hk : skipCopy c h t T S = some (k, S')) :
     Skips c h I s k S' := by
   intro hcu
   have hsz : 11 ≤ s.regs.size := by rw [hrel.regs.size]; exact hrel.regs.wf
@@ -295,10 +296,10 @@ theorem skipCopy_sound {h : UInt32} (hh : h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEM
   have e2 : s.getReg 2 = t.getReg 2 := hrel.regs.vals 2 g2
   have e3 : s.getReg 3 = t.getReg 3 := hrel.regs.vals 3 g3
   obtain ⟨cu, hcu1, hcu2⟩ := consumeCu_ok s _ hcu
-  obtain ⟨hd, hb⟩ := locateWrite_cases _ _ _ _ _ _ hrel.mem.extT hw
+  obtain ⟨hd, hb⟩ := locateWrite_cases _ _ _ _ _ _ ht hw
   have hsrc := locR_bound _ _ _ _ _ _ hr
   have hres : resolveReadSlice c.vm s.mem (t.getReg 2) (t.getReg 3) = some ((getRegion s.mem rs).data, os) := by
-    rw [resolveReadSlice_eq _ _ _ _ hrel.mem.extA g5, hrel.mem.locR_eq, hr]; rfl
+    rw [resolveReadSlice_eq _ _ _ _ (hrel.mem.extA_of_empty ht) g5, hrel.mem.locR_eq, hr]; rfl
   have hblit := blitGuestSliceFrom_some c.vm s.mem (t.getReg 1) (getRegion s.mem rs).data os (t.getReg 3) g5 d od (by rw [hrel.mem.locateWrite_eq]; exact hw)
     ((hrel.mem.dstRel d hd).writable.trans hwr)
   have hrun : slotHandler c h s = .cont (({ s with cu := cu, mem := s.mem.setSlice d (blitBytesSlice (d.region s.mem).data od (getRegion s.mem rs).data os (t.getReg 3).toNat) } : VmState).setReg 0 0) := by
@@ -326,7 +327,7 @@ theorem skipCopy_sound {h : UInt32} (hh : h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEM
   exact skips_of hsz cu d hd _ hrun hcu2 (hc.blit hd (by rw [hs1]; exact hsrc) (by rw [(hrel.mem.dstRel d hd).size]; exact hb)
     fun j hj => hc.region rs _ (by rw [hs1]; omega))
 
-theorem skipSet_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipSet c t T S = some (k, S')) : Skips c SYS_SOL_MEMSET I s k S' := by
+theorem skipSet_sound (hrel : PrefixRel T s t) (ht : t.mem.extRegions = #[]) (hc : Copy S I s) (hk : skipSet c t T S = some (k, S')) : Skips c SYS_SOL_MEMSET I s k S' := by
   intro hcu
   have hsz : 11 ≤ s.regs.size := by rw [hrel.regs.size]; exact hrel.regs.wf
   unfold skipSet at hk
@@ -347,7 +348,7 @@ theorem skipSet_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipSet c
   have e1 : s.getReg 1 = t.getReg 1 := hrel.regs.vals 1 g1
   have e3 : s.getReg 3 = t.getReg 3 := hrel.regs.vals 3 g3
   obtain ⟨cu, hcu1, hcu2⟩ := consumeCu_ok s _ hcu
-  obtain ⟨hd, hb⟩ := locateWrite_cases _ _ _ _ _ _ hrel.mem.extT hw
+  obtain ⟨hd, hb⟩ := locateWrite_cases _ _ _ _ _ _ ht hw
   have hwa : (d.region s.mem).writable = true := (hrel.mem.dstRel d hd).writable.trans hwr
   have hfill : fillGuestSlice c.vm s.mem (t.getReg 1) (t.getReg 3) (s.getReg 2).toUInt8 =
       some (s.mem.setSlice d (fillBytes (d.region s.mem).data od (t.getReg 3).toNat (s.getReg 2).toUInt8)) := by
@@ -372,15 +373,23 @@ theorem skipSet_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipSet c
   rw [fill_get!, ite_of_not fun h => hn ⟨h.1, h.2.1⟩]
 
 /-- A write of known length: where it lands, and that the bytes there lose their sources. -/
-theorem write_spot {S : Prov} {T : Marks} {a t : GuestMem} (hm : MemRel T a t) {vaddr : UInt64} {n : Nat} {d : SliceDst} {od : Nat} (hw : writeSpot c.vm t vaddr n = some (d, od))
+theorem write_spot {S : Prov} {T : Marks} {a t : GuestMem} (hm : MemRel T a t) (ht : t.extRegions = #[]) {vaddr : UInt64} {n : Nat} {d : SliceDst} {od : Nat} (hw : writeSpot c.vm t vaddr n = some (d, od))
     {s : VmState} (hs : s.mem = a) (hc : Copy S I s) (bs : ByteArray) (hbs : bs.size = n) :
     (d = .stack ∨ d = .input ∨ d = .heap) ∧ writeGuestSlice c.vm a vaddr bs = some (a.setSlice d (blitBytesSlice (d.region a).data od bs 0 n)) ∧
       Copy (S.put (ridOf d) od n fun _ => 0) I { s with mem := a.setSlice d (blitBytesSlice (d.region a).data od bs 0 n) } := by
   subst hs
-  obtain ⟨hd, hb, H⟩ := writeSpot_spec hm hw
+  obtain ⟨hdv, hb, H⟩ := writeSpot_spec hm hw
+  have hd : d = .stack ∨ d = .input ∨ d = .heap := by
+    cases d with
+    | stack => exact Or.inl rfl
+    | input => exact Or.inr (Or.inl rfl)
+    | heap => exact Or.inr (Or.inr rfl)
+    | ext i =>
+      have hi : i < t.extRegions.size := hdv
+      rw [ht] at hi; exact absurd hi (Nat.not_lt_zero _)
   exact ⟨hd, H bs hbs, hc.blit hd (by omega) (by rw [(hm.dstRel d hd).size]; exact hb) fun _ _ => SrcOk.none⟩
 
-theorem skipCmp_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipCmp c t T S = some (k, S')) : Skips c SYS_SOL_MEMCMP I s k S' := by
+theorem skipCmp_sound (hrel : PrefixRel T s t) (ht : t.mem.extRegions = #[]) (hc : Copy S I s) (hk : skipCmp c t T S = some (k, S')) : Skips c SYS_SOL_MEMCMP I s k S' := by
   intro hcu
   have hsz : 11 ≤ s.regs.size := by rw [hrel.regs.size]; exact hrel.regs.wf
   unfold skipCmp at hk
@@ -400,10 +409,10 @@ theorem skipCmp_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipCmp c
   have e4 : s.getReg 4 = t.getReg 4 := hrel.regs.vals 4 g4
   obtain ⟨cu, hcu1, hcu2⟩ := consumeCu_ok s _ hcu
   have res : ∀ v p, locR c.vm t.mem v (t.getReg 3) = some p → resolveReadSlice c.vm s.mem v (t.getReg 3) = some ((getRegion s.mem p.1).data, p.2) := fun v p hp => by
-    rw [resolveReadSlice_eq _ _ _ _ hrel.mem.extA g5, hrel.mem.locR_eq, hp]; rfl
+    rw [resolveReadSlice_eq _ _ _ _ (hrel.mem.extA_of_empty ht) g5, hrel.mem.locR_eq, hp]; rfl
   have r1 := res _ _ hr1
   have r2 := res _ _ hr2
-  obtain ⟨hd, hwr, hcp⟩ := write_spot hrel.mem hw rfl hc
+  obtain ⟨hd, hwr, hcp⟩ := write_spot hrel.mem ht hw rfl hc
     (le32Bytes (compareBytesDiffAt (getRegion s.mem p1.1).data p1.2 (getRegion s.mem p2.1).data p2.2 (t.getReg 3).toNat).toUInt32) rfl
   have g6 : hostAligned c s.mem (t.getReg 4) 4 4 = true := by rw [hrel.mem.hostAligned_eq]; exact g6
   refine skips_of hsz cu d hd _ ?_ hcu2 hcp
@@ -419,7 +428,7 @@ theorem skipCmp_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipCmp c
   dsimp only
   simp only [h1, h2, h3, h4, h5, h6, h7, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, e1, e2, e3, e4, hcu1, r1, r2, hwr, g6, Bool.not_true]
 
-theorem skipTyped_sound {h : UInt32} (hh : isTypedGetter h = true) (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipTyped c h t T S = some (k, S')) :
+theorem skipTyped_sound {h : UInt32} (hh : isTypedGetter h = true) (hrel : PrefixRel T s t) (ht : t.mem.extRegions = #[]) (hc : Copy S I s) (hk : skipTyped c h t T S = some (k, S')) :
     Skips c h I s k S' := by
   intro hcu
   have hsz : 11 ≤ s.regs.size := by rw [hrel.regs.size]; exact hrel.regs.wf
@@ -443,7 +452,7 @@ theorem skipTyped_sound {h : UInt32} (hh : isTypedGetter h = true) (hrel : Prefi
   cases hk
   have e1 : s.getReg 1 = t.getReg 1 := hrel.regs.vals 1 g1
   obtain ⟨cu, hcu1, hcu2⟩ := consumeCu_ok s _ hcu
-  obtain ⟨hd, hwr, hcp⟩ := write_spot hrel.mem hw rfl hc bs rfl
+  obtain ⟨hd, hwr, hcp⟩ := write_spot hrel.mem ht hw rfl hc bs rfl
   rw [← hrel.mem.hostAligned_eq] at hal
   refine skips_of hsz cu d hd _ ?_ hcu2 hcp
   have typed : ∀ (id : ByteArray) (sz n : Nat) (cost : UInt64) (e : ByteArray), c.sysvars.find id = some e → e.size = sz → bs = e ++ zeroBytes (n - sz) → UInt64.ofNat bs.size = n.toUInt64 →
@@ -490,7 +499,7 @@ theorem pda_inputs (hrel : PrefixRel T s t) {mx : UInt64} {p : ByteArray × Byte
   simp only [Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
   exact hr
 
-theorem skipCreate_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipCreate c t T S = some (k, S')) : Skips c SYS_SOL_CREATE_PROGRAM_ADDRESS I s k S' := by
+theorem skipCreate_sound (hrel : PrefixRel T s t) (ht : t.mem.extRegions = #[]) (hc : Copy S I s) (hk : skipCreate c t T S = some (k, S')) : Skips c SYS_SOL_CREATE_PROGRAM_ADDRESS I s k S' := by
   intro hcu
   have hsz : 11 ≤ s.regs.size := by rw [hrel.regs.size]; exact hrel.regs.wf
   unfold skipCreate at hk
@@ -512,14 +521,14 @@ theorem skipCreate_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipCr
   cases hk
   have e4 : s.getReg 4 = t.getReg 4 := hrel.regs.vals 4 hg.1
   obtain ⟨cu, hcu1, hcu2⟩ := consumeCu_ok s _ hcu
-  obtain ⟨hd, hwr, hcp⟩ := write_spot hrel.mem hw rfl hc _ rfl
+  obtain ⟨hd, hwr, hcp⟩ := write_spot hrel.mem ht hw rfl hc _ rfl
   refine skips_of hsz cu d hd _ ?_ hcu2 hcp
   rw [slotHandler_builtin (by decide)]
   show handlePdaSyscall c SYS_SOL_CREATE_PROGRAM_ADDRESS s = _
   unfold handlePdaSyscall sysvarWrite
   simp only [beq_self_eq_true, ↓reduceIte, pda_inputs hrel hp hg.2, hcu1, hcv, Bool.false_eq_true, e4, hwr]
 
-theorem skipFind_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipFind c t T S = some (k, S')) : Skips c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS I s k S' := by
+theorem skipFind_sound (hrel : PrefixRel T s t) (ht : t.mem.extRegions = #[]) (hc : Copy S I s) (hk : skipFind c t T S = some (k, S')) : Skips c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS I s k S' := by
   intro hcu
   have hsz : 11 ≤ s.regs.size := by rw [hrel.regs.size]; exact hrel.regs.wf
   unfold skipFind at hk
@@ -546,9 +555,13 @@ theorem skipFind_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipFind
   have e4 : s.getReg 4 = t.getReg 4 := hrel.regs.vals 4 g4
   have e5 : s.getReg 5 = t.getReg 5 := hrel.regs.vals 5 g5
   obtain ⟨cu, hcu1, hcu2⟩ := consumeCu_ok s _ hcu
-  obtain ⟨hd, hwr, hcp⟩ := write_spot hrel.mem hw rfl hc h rfl
+  obtain ⟨hd, hwr, hcp⟩ := write_spot hrel.mem ht hw rfl hc h rfl
   obtain ⟨hm1, -, -⟩ := putAt_sound hrel.mem hput hwr
-  obtain ⟨he, hwr2, hcp2⟩ := write_spot (s := { s with mem := s.mem.setSlice d (blitBytesSlice (d.region s.mem).data od h 0 h.size) }) hm1 hw2 rfl hcp
+  have hm1_ext : m1.extRegions = #[] := by
+    have hs1 : (s.mem.setSlice d (blitBytesSlice (d.region s.mem).data od h 0 h.size)).extRegions = #[] := by
+      rcases hd with rfl | rfl | rfl <;> exact hrel.mem.extA_of_empty ht
+    exact Array.eq_empty_of_size_eq_zero (by rw [← hm1.extSize, hs1]; rfl)
+  obtain ⟨he, hwr2, hcp2⟩ := write_spot (s := { s with mem := s.mem.setSlice d (blitBytesSlice (d.region s.mem).data od h 0 h.size) }) hm1 hm1_ext hw2 rfl hcp
     (ByteArray.mk #[(255 - n).toUInt8]) rfl
   have hne : (SYS_SOL_TRY_FIND_PROGRAM_ADDRESS == SYS_SOL_CREATE_PROGRAM_ADDRESS) = false := by decide
   have g7 : pdaOutsApart c.vm s.mem (t.getReg 4) (t.getReg 5) = true := by rw [hrel.mem.outsApart_eq]; exact g7
@@ -560,22 +573,22 @@ theorem skipFind_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipFind
   · rcases hd with rfl | rfl | rfl <;> rcases he with rfl | rfl | rfl <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- **The calls `sysSkip` accepts go the same way whatever the unknown bytes are.** -/
-theorem sysSkip_sound {h : UInt32} (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : sysSkip c h t T S = some (k, S')) : Skips c h I s k S' := by
+theorem sysSkip_sound {h : UInt32} (hrel : PrefixRel T s t) (ht : t.mem.extRegions = #[]) (hc : Copy S I s) (hk : sysSkip c h t T S = some (k, S')) : Skips c h I s k S' := by
   unfold sysSkip at hk
   split at hk
-  · rename_i hh; exact skipCopy_sound hh hrel hc hk
+  · rename_i hh; exact skipCopy_sound hh hrel ht hc hk
   split at hk
-  · rename_i hh; subst hh; exact skipSet_sound hrel hc hk
+  · rename_i hh; subst hh; exact skipSet_sound hrel ht hc hk
   split at hk
-  · rename_i hh; subst hh; exact skipCmp_sound hrel hc hk
+  · rename_i hh; subst hh; exact skipCmp_sound hrel ht hc hk
   split at hk
   · rename_i hh; subst hh; exact skipLog_sound hrel hc hk
   split at hk
-  · rename_i hh; exact skipTyped_sound hh hrel hc hk
+  · rename_i hh; exact skipTyped_sound hh hrel ht hc hk
   split at hk
-  · rename_i hh; subst hh; exact skipCreate_sound hrel hc hk
+  · rename_i hh; subst hh; exact skipCreate_sound hrel ht hc hk
   split at hk
-  · rename_i hh; subst hh; exact skipFind_sound hrel hc hk
+  · rename_i hh; subst hh; exact skipFind_sound hrel ht hc hk
   · cases hk
 
 end

@@ -67,7 +67,7 @@ theorem callShape_holds (base : VmState) (pid : ByteArray) (A B : Array SolanaAc
     (callShape base pid A ixA known).Holds
       { withInput base (serializeSolanaInput pid B ixB).1 with cu := cu } := by
   have hsize := serialize_congr_size 10240 pid pid ixA ixB hs hix
-  refine ⟨rfl, ?_, ?_, ?_⟩
+  refine ⟨⟨rfl, ?_, ?_, ?_⟩, hext⟩
   · refine ⟨rfl, ?_, ?_⟩
     · show (#[] : Array FMark).size = base.frames.size
       rw [hframes]; rfl
@@ -75,7 +75,7 @@ theorem callShape_holds (base : VmState) (pid : ByteArray) (A B : Array SolanaAc
       have : base.frames.size = 0 := by rw [hframes]; rfl
       exact absurd hi (by show ¬ i < base.frames.size; omega)
   · exact ⟨rfl, hregs, zeroByteArray_size 16, fun _ _ => rfl⟩
-  · refine ⟨regionRel_zero _, ?_, regionRel_zero _, rfl, hext, hext⟩
+  · refine MemRel.mkFlat (regionRel_zero _) ?_ (regionRel_zero _) rfl hext hext rfl
     refine ⟨rfl, rfl, hsize.symm, shapeMask_size _ _ _ _, ?_⟩
     intro i hi hm
     have hi' : i < (serializeSolanaInputWithSlack 10240 pid A ixA).1.size := hi

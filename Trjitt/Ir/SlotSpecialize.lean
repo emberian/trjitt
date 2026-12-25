@@ -746,6 +746,83 @@ theorem specializeResume_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
     rw [← h3]
     exact OutcomeObsEq.trans h1 h2
 
+/-! ## 6. Direct-mapped `extRegions` account environments -/
+
+/-- Build a `SlotEnv` whose template maps direct-mapped account subregions (`extRegions`, e.g.
+    `[88B header, account data]` separated by 10,240-byte unmapped growth gaps with per-region
+    `writable` flags) paired with per-subregion marker arrays `extMarks`. -/
+def SlotEnv.ofExtRegions (template : VmState) (inputMask : ByteArray)
+    (extRegions : Array MemRegion) (extMarks : Array ByteArray)
+    (maxSteps : Nat := 4096) (maxForks : Nat := 0) (rewriteBranches : Bool := false) : SlotEnv :=
+  { template := { template with mem := { template.mem with extRegions := extRegions } }
+    marks := {
+      regs  := ⟨Array.replicate 16 0⟩
+      stack := ⟨Array.replicate template.mem.stack.data.size 0⟩
+      heap  := ⟨Array.replicate template.mem.heap.data.size 0⟩
+      input := inputMask
+      ext   := extMarks }
+    maxSteps
+    maxForks
+    rewriteBranches }
+
+/-- A concrete call `st` with direct-mapped `extRegions` matches `SlotEnv.ofExtRegions` whenever
+    its flat regions agree off `inputMask` and each external subregion agrees in `(vaddr, writable,
+    size)` and unmarked bytes. -/
+theorem SlotEnv.matches_ofExtRegions (template st : VmState) (inputMask : ByteArray)
+    (extRegions : Array MemRegion) (extMarks : Array ByteArray)
+    (maxSteps maxForks : Nat) (rewriteBranches : Bool)
+    (hpc : st.pc = template.pc)
+    (hfr : st.frames = #[]) (htfr : template.frames = #[])
+    (hregs : st.regs = template.regs) (hrwf : 11 ≤ template.regs.size)
+    (hstack : st.mem.stack = template.mem.stack)
+    (hheap : st.mem.heap = template.mem.heap)
+    (hro : st.mem.rodata = template.mem.rodata)
+    (hinp : RegionRel inputMask st.mem.input template.mem.input)
+    (hextSz : st.mem.extRegions.size = extRegions.size)
+    (hmkSz : extMarks.size = extRegions.size)
+    (hext : ∀ i, i < extRegions.size →
+      RegionRel (extMarks[i]!) (st.mem.extRegions[i]!) (extRegions[i]!)) :
+    (SlotEnv.ofExtRegions template inputMask extRegions extMarks maxSteps maxForks rewriteBranches).Matches st := by
+  unfold SlotEnv.Matches SlotEnv.ofExtRegions
+  dsimp only
+  refine ⟨hpc, ?_, ?_, ?_⟩
+  · refine ⟨by rw [hfr, htfr], by rw [htfr]; rfl, fun i hi => by rw [htfr] at hi; exact absurd hi (Nat.not_lt_zero _)⟩
+  · refine ⟨by rw [hregs], hrwf, Array.size_replicate, fun r _ => by rw [hregs]⟩
+  · refine ⟨?_, hinp, ?_, hro, hextSz, hmkSz, hext⟩
+    · rw [hstack]; exact ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩
+    · rw [hheap]; exact ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩
+
+/-- **Per-slot specialization over direct-mapped `extRegions` accounts.** Every call `st` whose
+    direct-mapped account subregions match the slot environment runs step-for-step identically on
+    the specialized residual `(specialize M env P).prog` and on `P` at every compute-unit budget,
+    preserving unmapped growth-gap faults and per-region read-only enforcement without flat-buffer
+    copying. -/
+theorem specializeProg_ext_sound (M : SysModel) (template : VmState) (inputMask : ByteArray)
+    (extRegions : Array MemRegion) (extMarks : Array ByteArray)
+    (maxSteps maxForks : Nat) (rewriteBranches : Bool) (P : PackedIrProg)
+    (sys : SyscallHandler) (hM : M.Sound sys) (hsys : SyscallPcWf sys) (st : VmState)
+    (hpc : st.pc = template.pc) (hfr : st.frames = #[]) (htfr : template.frames = #[])
+    (hregs : st.regs = template.regs) (hrwf : 11 ≤ template.regs.size)
+    (hstack : st.mem.stack = template.mem.stack) (hheap : st.mem.heap = template.mem.heap)
+    (hro : st.mem.rodata = template.mem.rodata)
+    (hinp : RegionRel inputMask st.mem.input template.mem.input)
+    (hextSz : st.mem.extRegions.size = extRegions.size)
+    (hmkSz : extMarks.size = extRegions.size)
+    (hext : ∀ i, i < extRegions.size →
+      RegionRel (extMarks[i]!) (st.mem.extRegions[i]!) (extRegions[i]!))
+    (hland :
+      let env := SlotEnv.ofExtRegions template inputMask extRegions extMarks maxSteps maxForks rewriteBranches
+      (specialize M env P).Lands P sys st)
+    (n : Nat) :
+    let env := SlotEnv.ofExtRegions template inputMask extRegions extMarks maxSteps maxForks rewriteBranches
+    OutcomeObsEq
+      (packedSemantics.runFuel (specialize M env P).prog sys n st)
+      (packedSemantics.runFuel P sys n st) :=
+  specializeProg_sound M _ P sys hM hsys st
+    (SlotEnv.matches_ofExtRegions template st inputMask extRegions extMarks maxSteps maxForks
+      rewriteBranches hpc hfr htfr hregs hrwf hstack hheap hro hinp hextSz hmkSz hext)
+    hland n
+
 #trjitt_verify_axioms certifyStatic_sound
 #trjitt_verify_axioms certified_sound
 #trjitt_verify_axioms specializeProg_sound
@@ -755,5 +832,7 @@ theorem specializeResume_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
 #trjitt_verify_axioms resumeBase_run
 #trjitt_verify_axioms budget_covers
 #trjitt_verify_axioms specializeResume_sound
+#trjitt_verify_axioms SlotEnv.matches_ofExtRegions
+#trjitt_verify_axioms specializeProg_ext_sound
 
 end Trjitt.Ir.SlotSpecialize

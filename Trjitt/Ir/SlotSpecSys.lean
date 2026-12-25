@@ -227,39 +227,166 @@ theorem MemRel.locR_eq {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : Ag
   simp only [locR, MemRegion.sliceOffset, MemRegion.offsetOf, h.stack.vaddr, h.stack.size,
     h.input.vaddr, h.input.size, h.heap.vaddr, h.heap.size, h.rodata]
 
-theorem MemRel.locateWrite_eq {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : AgaveConfig)
-    (vaddr len : UInt64) : locateWrite cfg a vaddr len = locateWrite cfg t vaddr len := by
-  simp only [locateWrite, MemRegion.sliceOffset, MemRegion.offsetOf, h.stack.vaddr, h.stack.size,
-    h.input.vaddr, h.input.size, h.heap.vaddr, h.heap.size, h.rodata, h.extA, h.extT]
+/-- Region (flat or external) and offset of a readable non-empty syscall slice. -/
+def locRAll (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) : Option (SlotLoc × Nat) :=
+  match m.stack.sliceOffset cfg vaddr len with
+  | some o => some (.flat .stack, o)
+  | none =>
+    match m.input.offsetOf vaddr len with
+    | some o => some (.flat .input, o)
+    | none =>
+      match m.heap.offsetOf vaddr len with
+      | some o => some (.flat .heap, o)
+      | none =>
+        match m.rodata.offsetOf vaddr len with
+        | some o => some (.flat .rodata, o)
+        | none => (findExtRegionIdx m.extRegions vaddr len).map fun p => (.ext p.1, p.2)
 
-/-- Without external regions a located write lands in the stack, input or heap, in bounds. -/
-theorem locateWrite_cases (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) (d : SliceDst)
-    (o : Nat) (hext : m.extRegions = #[]) (h : locateWrite cfg m vaddr len = some (d, o)) :
-    (d = .stack ∨ d = .input ∨ d = .heap) ∧ o + len.toNat ≤ (d.region m).data.size := by
-  unfold locateWrite at h
+theorem resolveReadSlice_eq_all (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64)
+    (hl : (len == 0) = false) :
+    resolveReadSlice cfg m vaddr len =
+      (locRAll cfg m vaddr len).map (fun p => ((getLoc m p.1).data, p.2)) := by
+  unfold resolveReadSlice locRAll
+  simp only [hl, Bool.false_eq_true, ↓reduceIte]
+  cases m.stack.sliceOffset cfg vaddr len with
+  | some _ => rfl
+  | none =>
+    cases m.input.offsetOf vaddr len with
+    | some _ => rfl
+    | none =>
+      cases m.heap.offsetOf vaddr len with
+      | some _ => rfl
+      | none =>
+        cases m.rodata.offsetOf vaddr len with
+        | some _ => rfl
+        | none => cases findExtRegionIdx m.extRegions vaddr len <;> rfl
+
+theorem locRAll_bound (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) (loc : SlotLoc)
+    (o : Nat) (h : locRAll cfg m vaddr len = some (loc, o)) :
+    o + len.toNat ≤ (getLoc m loc).data.size ∧
+      (∀ idx, loc = .ext idx → idx < m.extRegions.size) := by
+  unfold locRAll at h
   cases h1 : m.stack.sliceOffset cfg vaddr len with
   | some o1 =>
     simp only [h1] at h; injection h with h; injection h with ha hb; subst ha; subst hb
-    exact ⟨Or.inl rfl, MemRegion.sliceOffset_fit h1⟩
+    exact ⟨MemRegion.sliceOffset_fit h1, fun _ he => by cases he⟩
   | none =>
     simp only [h1] at h
     cases h2 : m.input.offsetOf vaddr len with
     | some o2 =>
       simp only [h2] at h; injection h with h; injection h with ha hb; subst ha; subst hb
-      exact ⟨Or.inr (Or.inl rfl), offsetOf_bound _ _ _ _ h2⟩
+      exact ⟨offsetOf_bound _ _ _ _ h2, fun _ he => by cases he⟩
     | none =>
       simp only [h2] at h
       cases h3 : m.heap.offsetOf vaddr len with
       | some o3 =>
         simp only [h3] at h; injection h with h; injection h with ha hb; subst ha; subst hb
-        exact ⟨Or.inr (Or.inr rfl), offsetOf_bound _ _ _ _ h3⟩
+        exact ⟨offsetOf_bound _ _ _ _ h3, fun _ he => by cases he⟩
+      | none =>
+        simp only [h3] at h
+        cases h4 : m.rodata.offsetOf vaddr len with
+        | some o4 =>
+          simp only [h4] at h; injection h with h; injection h with ha hb; subst ha; subst hb
+          exact ⟨offsetOf_bound _ _ _ _ h4, fun _ he => by cases he⟩
+        | none =>
+          simp only [h4, Option.map_eq_some_iff] at h
+          obtain ⟨⟨idx, o5⟩, h5, heq⟩ := h
+          injection heq with ha hb; subst ha; subst hb
+          obtain ⟨hilt, hhit, _⟩ := findExtRegionIdx_bounds h5
+          exact ⟨offsetOf_bound _ _ _ _ hhit, fun _ he => by injection he with he; subst he; exact hilt⟩
+
+theorem MemRel.locRAll_eq {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : AgaveConfig)
+    (vaddr len : UInt64) : locRAll cfg a vaddr len = locRAll cfg t vaddr len := by
+  simp only [locRAll, MemRegion.sliceOffset, MemRegion.offsetOf, h.stack.vaddr, h.stack.size,
+    h.input.vaddr, h.input.size, h.heap.vaddr, h.heap.size, h.rodata,
+    findExtRegionIdx_congr_layout h.extLayout]
+
+theorem MemRel.locateWrite_eq {T : Marks} {a t : GuestMem} (h : MemRel T a t) (cfg : AgaveConfig)
+    (vaddr len : UInt64) : locateWrite cfg a vaddr len = locateWrite cfg t vaddr len := by
+  simp only [locateWrite, MemRegion.sliceOffset, MemRegion.offsetOf, h.stack.vaddr, h.stack.size,
+    h.input.vaddr, h.input.size, h.heap.vaddr, h.heap.size, h.rodata,
+    findExtRegionIdx_congr_layout h.extLayout]
+
+/-- Well-scoped write destination in `m`. -/
+def _root_.Trjitt.SvmSyscalls.SliceDst.Valid (d : SliceDst) (m : GuestMem) : Prop :=
+  match d with
+  | .stack | .input | .heap => True
+  | .ext i => i < m.extRegions.size
+
+theorem _root_.Trjitt.SvmSyscalls.SliceDst.Valid.of_memRel {T : Marks} {a t : GuestMem} {d : SliceDst}
+    (hd : d.Valid t) (h : MemRel T a t) : d.Valid a := by
+  cases d with
+  | stack | input | heap => trivial
+  | ext i => show i < a.extRegions.size; rw [h.extSize]; exact hd
+
+theorem setSlice_self {m : GuestMem} {d : SliceDst} (hd : d.Valid m) :
+    m.setSlice d (d.region m).data = m := by
+  obtain ⟨ro, st, hp, inp, ext⟩ := m
+  cases d with
+  | stack => cases st; rfl
+  | input => cases inp; rfl
+  | heap => cases hp; rfl
+  | ext i =>
+    have hi : i < ext.size := hd
+    simp only [GuestMem.setSlice, SliceDst.region, GuestMem.mk.injEq, true_and]
+    apply Array.ext
+    · exact array_set_bang_size ext i _
+    · intro j hj1 hj2
+      have e1 : (ext.set! i { ext[i]! with data := (ext[i]!).data })[j] =
+          (ext.set! i { ext[i]! with data := (ext[i]!).data })[j]! := (getElem!_pos _ j hj1).symm
+      have e2 : ext[j] = ext[j]! := (getElem!_pos ext j hj2).symm
+      rw [e1, e2]
+      by_cases hij : i = j
+      · subst hij
+        exact getElem_bang_set_bang_self _ _ _ hi
+      · exact getElem_bang_set_bang_ne _ _ _ _ hij
+
+/-- A located write lands in the stack, input, heap or an in-bounds external region. -/
+theorem locateWrite_cases_all (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) (d : SliceDst)
+    (o : Nat) (h : locateWrite cfg m vaddr len = some (d, o)) :
+    d.Valid m ∧ o + len.toNat ≤ (d.region m).data.size := by
+  unfold locateWrite at h
+  cases h1 : m.stack.sliceOffset cfg vaddr len with
+  | some o1 =>
+    simp only [h1] at h; injection h with h; injection h with ha hb; subst ha; subst hb
+    exact ⟨trivial, MemRegion.sliceOffset_fit h1⟩
+  | none =>
+    simp only [h1] at h
+    cases h2 : m.input.offsetOf vaddr len with
+    | some o2 =>
+      simp only [h2] at h; injection h with h; injection h with ha hb; subst ha; subst hb
+      exact ⟨trivial, offsetOf_bound _ _ _ _ h2⟩
+    | none =>
+      simp only [h2] at h
+      cases h3 : m.heap.offsetOf vaddr len with
+      | some o3 =>
+        simp only [h3] at h; injection h with h; injection h with ha hb; subst ha; subst hb
+        exact ⟨trivial, offsetOf_bound _ _ _ _ h3⟩
       | none =>
         simp only [h3] at h
         cases h4 : m.rodata.offsetOf vaddr len with
         | some o4 => simp only [h4] at h; cases h
         | none =>
-          simp only [h4, hext, findExt_empty, Option.map] at h
-          cases h
+          simp only [h4, Option.map_eq_some_iff] at h
+          obtain ⟨⟨idx, o5⟩, h5, heq⟩ := h
+          injection heq with ha hb; subst ha; subst hb
+          obtain ⟨hilt, hhit, _⟩ := findExtRegionIdx_bounds h5
+          exact ⟨hilt, offsetOf_bound _ _ _ _ hhit⟩
+
+/-- Without external regions a located write lands in the stack, input or heap, in bounds. -/
+theorem locateWrite_cases (cfg : AgaveConfig) (m : GuestMem) (vaddr len : UInt64) (d : SliceDst)
+    (o : Nat) (hext : m.extRegions = #[]) (h : locateWrite cfg m vaddr len = some (d, o)) :
+    (d = .stack ∨ d = .input ∨ d = .heap) ∧ o + len.toNat ≤ (d.region m).data.size := by
+  obtain ⟨hval, hb⟩ := locateWrite_cases_all cfg m vaddr len d o h
+  refine ⟨?_, hb⟩
+  cases d with
+  | stack => exact Or.inl rfl
+  | input => exact Or.inr (Or.inl rfl)
+  | heap => exact Or.inr (Or.inr rfl)
+  | ext i =>
+    have hi : i < m.extRegions.size := hval
+    rw [hext] at hi
+    exact absurd hi (Nat.not_lt_zero _)
 
 /-! ## 3. Marks and relations under a slice update -/
 
@@ -270,14 +397,14 @@ def dst (T : Marks) : SliceDst → ByteArray
   | .stack => T.stack
   | .input => T.input
   | .heap => T.heap
-  | .ext _ => ByteArray.empty
+  | .ext i => T.ext[i]!
 
 /-- Replace the marks of the region a write destination names. -/
 def setDst (T : Marks) : SliceDst → ByteArray → Marks
   | .stack, bs => { T with stack := bs }
   | .input, bs => { T with input := bs }
   | .heap, bs => { T with heap := bs }
-  | .ext _, _ => T
+  | .ext i, bs => { T with ext := T.ext.set! i bs }
 
 theorem setDst_regs (T : Marks) (d : SliceDst) (bs : ByteArray) : (T.setDst d bs).regs = T.regs := by
   cases d <;> rfl
@@ -349,21 +476,60 @@ theorem RegionRel.fill {mk : ByteArray} {a t : MemRegion} (h : RegionRel mk a t)
     rw [hout i hi hr] at hm
     exact h.bytes i hi hm
 
+theorem MemRel.dstRel_all {T : Marks} {a t : GuestMem} (h : MemRel T a t) (d : SliceDst)
+    (hd : d.Valid t) : RegionRel (T.dst d) (d.region a) (d.region t) := by
+  cases d with
+  | stack => exact h.stack
+  | input => exact h.input
+  | heap => exact h.heap
+  | ext i => exact h.ext i hd
+
 theorem MemRel.dstRel {T : Marks} {a t : GuestMem} (h : MemRel T a t) (d : SliceDst)
     (hd : d = .stack ∨ d = .input ∨ d = .heap) : RegionRel (T.dst d) (d.region a) (d.region t) := by
-  rcases hd with rfl | rfl | rfl
-  · exact h.stack
-  · exact h.input
-  · exact h.heap
+  rcases hd with rfl | rfl | rfl <;> exact h.dstRel_all _ trivial
+
+theorem MemRel.setSlice_all {T : Marks} {a t : GuestMem} (h : MemRel T a t) (d : SliceDst)
+    (hd : d.Valid t) (da dt mk' : ByteArray)
+    (hrel : RegionRel mk' { d.region a with data := da } { d.region t with data := dt }) :
+    MemRel (T.setDst d mk') (a.setSlice d da) (t.setSlice d dt) := by
+  cases d with
+  | stack => exact ⟨hrel, h.input, h.heap, h.rodata, h.extSize, h.mkExt, h.ext⟩
+  | input => exact ⟨h.stack, hrel, h.heap, h.rodata, h.extSize, h.mkExt, h.ext⟩
+  | heap => exact ⟨h.stack, h.input, hrel, h.rodata, h.extSize, h.mkExt, h.ext⟩
+  | ext idx =>
+    have hilt : idx < t.extRegions.size := hd
+    have hidxA : idx < a.extRegions.size := by rw [h.extSize]; exact hilt
+    have hidxM : idx < T.ext.size := by rw [h.mkExt]; exact hilt
+    refine ⟨h.stack, h.input, h.heap, h.rodata, ?_, ?_, ?_⟩
+    · show (a.extRegions.set! idx _).size = (t.extRegions.set! idx _).size
+      rw [array_set_bang_size, array_set_bang_size]; exact h.extSize
+    · show (T.ext.set! idx _).size = (t.extRegions.set! idx _).size
+      rw [array_set_bang_size, array_set_bang_size]; exact h.mkExt
+    · intro i hi
+      have hi' : i < t.extRegions.size := by simpa only [GuestMem.setSlice, array_set_bang_size] using hi
+      by_cases hieq : idx = i
+      · subst hieq
+        show RegionRel ((T.ext.set! idx mk')[idx]!) ((a.extRegions.set! idx _)[idx]!)
+          ((t.extRegions.set! idx _)[idx]!)
+        rw [getElem_bang_set_bang_self _ _ _ hidxM,
+            getElem_bang_set_bang_self _ _ _ hidxA,
+            getElem_bang_set_bang_self _ _ _ hilt]
+        exact hrel
+      · show RegionRel ((T.ext.set! idx mk')[i]!) ((a.extRegions.set! idx _)[i]!)
+          ((t.extRegions.set! idx _)[i]!)
+        rw [getElem_bang_set_bang_ne _ _ _ _ hieq,
+            getElem_bang_set_bang_ne _ _ _ _ hieq,
+            getElem_bang_set_bang_ne _ _ _ _ hieq]
+        exact h.ext i hi'
 
 theorem MemRel.setSlice {T : Marks} {a t : GuestMem} (h : MemRel T a t) (d : SliceDst)
     (hd : d = .stack ∨ d = .input ∨ d = .heap) (da dt mk' : ByteArray)
     (hrel : RegionRel mk' { d.region a with data := da } { d.region t with data := dt }) :
     MemRel (T.setDst d mk') (a.setSlice d da) (t.setSlice d dt) := by
   rcases hd with rfl | rfl | rfl
-  · exact ⟨hrel, h.input, h.heap, h.rodata, h.extA, h.extT⟩
-  · exact ⟨h.stack, hrel, h.heap, h.rodata, h.extA, h.extT⟩
-  · exact ⟨h.stack, h.input, hrel, h.rodata, h.extA, h.extT⟩
+  · exact h.setSlice_all .stack trivial da dt mk' hrel
+  · exact h.setSlice_all .input trivial da dt mk' hrel
+  · exact h.setSlice_all .heap trivial da dt mk' hrel
 
 /-- Source bytes of a located read agree wherever the source marks are clear. -/
 theorem MemRel.srcAgree {T : Marks} {a t : GuestMem} (h : MemRel T a t) (rs : MemRegionId) :
@@ -378,6 +544,25 @@ theorem MemRel.srcAgree {T : Marks} {a t : GuestMem} (h : MemRel T a t) (rs : Me
     refine ⟨by show a.rodata.data.size = t.rodata.data.size; rw [h.rodata], fun j _ _ => ?_⟩
     show a.rodata.data.get! j = t.rodata.data.get! j
     rw [h.rodata]
+
+theorem MemRel.srcAgree_all {T : Marks} {a t : GuestMem} (h : MemRel T a t) (rs : SlotLoc)
+    (hrs : ∀ idx, rs = .ext idx → idx < t.extRegions.size) :
+    (getLoc a rs).data.size = (getLoc t rs).data.size ∧
+    ((rs ≠ .flat .rodata → (T.loc rs).size = (getLoc t rs).data.size)) ∧
+    ∀ j, j < (getLoc t rs).data.size → (T.loc rs).get! j = 0 →
+      (getLoc a rs).data.get! j = (getLoc t rs).data.get! j := by
+  cases rs with
+  | flat rid =>
+    obtain ⟨hsz, hbytes⟩ := h.srcAgree rid
+    refine ⟨hsz, fun hne => ?_, hbytes⟩
+    cases rid with
+    | stack => exact h.stack.mkSize
+    | input => exact h.input.mkSize
+    | heap => exact h.heap.mkSize
+    | rodata => exact absurd rfl hne
+  | ext idx =>
+    have hr := h.ext idx (hrs idx rfl)
+    exact ⟨hr.size, fun _ => hr.mkSize, hr.bytes⟩
 
 /-- Related states stay related when compute units change and `r0` is set to the same value. -/
 theorem PrefixRel.ret0 {T : Marks} {s t : VmState} (h : PrefixRel T s t) (c : Int64) :
@@ -568,10 +753,10 @@ theorem builtin_log_cont (c : SyscallCfg) (h : UInt32)
 /-! ## 5. The models -/
 
 /-- New marks of a copy destination: the source marks, or clear when the source is `.rodata`. -/
-def copyMarks (T : Marks) (d : SliceDst) (od : Nat) (rs : MemRegionId) (os n : Nat) : ByteArray :=
+def copyMarks (T : Marks) (d : SliceDst) (od : Nat) (rs : SlotLoc) (os n : Nat) : ByteArray :=
   match rs with
-  | .rodata => fillBytes (T.dst d) od n 0
-  | _ => blitBytesSlice (T.dst d) od (T.region rs) os n
+  | .flat .rodata => fillBytes (T.dst d) od n 0
+  | _ => blitBytesSlice (T.dst d) od (T.loc rs) os n
 
 /-- Memory after copying `n` bytes of `src` at `os` into the region `d` names, at `od`. -/
 def copyData (m : GuestMem) (d : SliceDst) (od : Nat) (src : ByteArray) (os n : Nat) : GuestMem :=
@@ -586,14 +771,14 @@ def modelCopy (c : SyscallCfg) (t : VmState) (T : Marks) : Option (VmState × Ma
   if T.reg 1 = false ∧ T.reg 2 = false ∧ T.reg 3 = false then
     if t.getReg 3 == 0 then some (t.setReg 0 0, T.setReg 0 false)
     else
-      match locR c.vm t.mem (t.getReg 2) (t.getReg 3) with
+      match locRAll c.vm t.mem (t.getReg 2) (t.getReg 3) with
       | none => none
       | some (rs, os) =>
         match locateWrite c.vm t.mem (t.getReg 1) (t.getReg 3) with
         | none => none
         | some (d, od) =>
           if (d.region t.mem).writable then
-            some (({ t with mem := copyData t.mem d od (getRegion t.mem rs).data os (t.getReg 3).toNat }
+            some (({ t with mem := copyData t.mem d od (getLoc t.mem rs).data os (t.getReg 3).toNat }
                     : VmState).setReg 0 0,
                   (T.setDst d (copyMarks T d od rs os (t.getReg 3).toNat)).setReg 0 false)
           else none
@@ -615,17 +800,17 @@ def modelSet (c : SyscallCfg) (t : VmState) (T : Marks) : Option (VmState × Mar
   else none
 
 /-- The four result bytes `sol_memcmp_` writes for two located ranges. -/
-def cmpBytes (m : GuestMem) (r1 : MemRegionId) (o1 : Nat) (r2 : MemRegionId) (o2 n : Nat) : ByteArray :=
-  le32Bytes (compareBytesDiffAt (getRegion m r1).data o1 (getRegion m r2).data o2 n).toUInt32
+def cmpBytes (m : GuestMem) (r1 : SlotLoc) (o1 : Nat) (r2 : SlotLoc) (o2 n : Nat) : ByteArray :=
+  le32Bytes (compareBytesDiffAt (getLoc m r1).data o1 (getLoc m r2).data o2 n).toUInt32
 
 /-- `sol_memcmp_`. The result is unmarked when unmarked bytes settle it. -/
 def modelCmp (c : SyscallCfg) (t : VmState) (T : Marks) : Option (VmState × Marks) :=
   if T.reg 1 = false ∧ T.reg 2 = false ∧ T.reg 3 = false ∧ T.reg 4 = false ∧
       (t.getReg 3 == 0) = false then
-    match locR c.vm t.mem (t.getReg 1) (t.getReg 3) with
+    match locRAll c.vm t.mem (t.getReg 1) (t.getReg 3) with
     | none => none
     | some (r1, o1) =>
-      match locR c.vm t.mem (t.getReg 2) (t.getReg 3) with
+      match locRAll c.vm t.mem (t.getReg 2) (t.getReg 3) with
       | none => none
       | some (r2, o2) =>
         match locateWrite c.vm t.mem (t.getReg 4) 4 with
@@ -635,8 +820,8 @@ def modelCmp (c : SyscallCfg) (t : VmState) (T : Marks) : Option (VmState × Mar
             some (({ t with mem := copyData t.mem d od (cmpBytes t.mem r1 o1 r2 o2 (t.getReg 3).toNat) 0 4 }
                     : VmState).setReg 0 0,
                   (T.setDst d (fillBytes (T.dst d) od 4
-                    (if cmpDecided (getRegion t.mem r1).data (getRegion t.mem r2).data (T.region r1)
-                      (T.region r2) o1 o2 (t.getReg 3).toNat then 0 else 1))).setReg 0 false)
+                    (if cmpDecided (getLoc t.mem r1).data (getLoc t.mem r2).data (T.loc r1)
+                      (T.loc r2) o1 o2 (t.getReg 3).toNat then 0 else 1))).setReg 0 false)
           else none
   else none
 
@@ -703,22 +888,24 @@ theorem modelCopy_sound (c : SyscallCfg) (h : UInt32)
         · cases hm
         rename_i hw
         injection hm with hm; injection hm with ha hb'; subst ha; subst hb'
-        rw [resolveReadSlice_eq c.vm s.mem _ _ hrel.mem.extA hz', hrel.mem.locR_eq, hlr] at hr
+        rw [resolveReadSlice_eq_all c.vm s.mem _ _ hz', hrel.mem.locRAll_eq, hlr] at hr
         injection hr with hr; injection hr with hr1 hr2
         subst hr1; subst hr2
         have hlwA : locateWrite c.vm s.mem (t.getReg 1) (t.getReg 3) = some (d, od) := by
           rw [hrel.mem.locateWrite_eq]; exact hlw
-        obtain ⟨hd, hbD⟩ := locateWrite_cases c.vm t.mem _ _ d od hrel.mem.extT hlw
-        have hD := hrel.mem.dstRel d hd
+        obtain ⟨hd, hbD⟩ := locateWrite_cases_all c.vm t.mem _ _ d od hlw
+        have hD := hrel.mem.dstRel_all d hd
         have hwA : (d.region s.mem).writable = true := hD.writable.trans hw
         rw [blitGuestSliceFrom_some c.vm s.mem _ _ _ _ hz' d od hlwA hwA] at hb
         injection hb with hb; subst hb
-        have hbS := locR_bound c.vm t.mem _ _ rs os hlr
-        obtain ⟨hSsz, hSag⟩ := hrel.mem.srcAgree rs
-        refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
+        obtain ⟨hbS, hrsBound⟩ := locRAll_bound c.vm t.mem _ _ rs os hlr
+        obtain ⟨hSsz, hmkS_fn, hSag⟩ := hrel.mem.srcAgree_all rs hrsBound
+        refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _
+          (hrel.mem.setSlice_all d hd _ _ _ ?_)
         have hmkD : (T.dst d).size = (d.region t.mem).data.size := hD.mkSize
-        cases rs with
-        | rodata =>
+        by_cases hro : rs = .flat .rodata
+        · subst hro
+          simp only [copyMarks]
           refine hD.blit od os (t.getReg 3).toNat _ _ _ (by rw [hSsz]; exact hbS) hbS hbD
             (fillBytes_size _ _ _ _) (fun k hk _ => hSag (os + k) (by omega) ?_) (fun i hi hr' => ?_)
           · show (ByteArray.empty).get! (os + k) = 0
@@ -728,45 +915,22 @@ theorem modelCopy_sound (c : SyscallCfg) (h : UInt32)
             have hc : ¬ (od ≤ i ∧ i < od + (t.getReg 3).toNat ∧ i < (T.dst d).size) :=
               fun hh => hr' ⟨hh.1, hh.2.1⟩
             simp only [hc, ↓reduceIte]
-        | stack =>
-          have hmkS : (T.region .stack).size = (getRegion t.mem .stack).data.size := hrel.mem.stack.mkSize
+        · have hcm : copyMarks T d od rs os (t.getReg 3).toNat =
+              blitBytesSlice (T.dst d) od (T.loc rs) os (t.getReg 3).toNat := by
+            cases rs with
+            | flat rid => cases rid <;> first | rfl | exact absurd rfl hro
+            | ext _ => rfl
+          rw [hcm]
+          have hmkS : (T.loc rs).size = (getLoc t.mem rs).data.size := hmkS_fn hro
           refine hD.blit od os (t.getReg 3).toNat _ _ _ (by rw [hSsz]; exact hbS) hbS hbD
             (blitBytesSlice_size _ _ _ _ _) (fun k hk hmk => hSag (os + k) (by omega) ?_)
             (fun i hi hr' => ?_)
-          · have := blit_get! (T.dst d) od (T.region .stack) os (t.getReg 3).toNat (od + k)
+          · have := blit_get! (T.dst d) od (T.loc rs) os (t.getReg 3).toNat (od + k)
               (by rw [hmkS]; exact hbS) (by rw [hmkD]; exact hbD) (by rw [hmkD]; omega)
             have hy : od ≤ od + k ∧ od + k < od + (t.getReg 3).toNat := by omega
             simp only [hy, and_self, ↓reduceIte, Nat.add_sub_cancel_left] at this
             rw [← this]; exact hmk
-          · have := blit_get! (T.dst d) od (T.region .stack) os (t.getReg 3).toNat i
-              (by rw [hmkS]; exact hbS) (by rw [hmkD]; exact hbD) (by rw [hmkD]; exact hi)
-            simp only [hr', ↓reduceIte] at this
-            exact this
-        | input =>
-          have hmkS : (T.region .input).size = (getRegion t.mem .input).data.size := hrel.mem.input.mkSize
-          refine hD.blit od os (t.getReg 3).toNat _ _ _ (by rw [hSsz]; exact hbS) hbS hbD
-            (blitBytesSlice_size _ _ _ _ _) (fun k hk hmk => hSag (os + k) (by omega) ?_)
-            (fun i hi hr' => ?_)
-          · have := blit_get! (T.dst d) od (T.region .input) os (t.getReg 3).toNat (od + k)
-              (by rw [hmkS]; exact hbS) (by rw [hmkD]; exact hbD) (by rw [hmkD]; omega)
-            have hy : od ≤ od + k ∧ od + k < od + (t.getReg 3).toNat := by omega
-            simp only [hy, and_self, ↓reduceIte, Nat.add_sub_cancel_left] at this
-            rw [← this]; exact hmk
-          · have := blit_get! (T.dst d) od (T.region .input) os (t.getReg 3).toNat i
-              (by rw [hmkS]; exact hbS) (by rw [hmkD]; exact hbD) (by rw [hmkD]; exact hi)
-            simp only [hr', ↓reduceIte] at this
-            exact this
-        | heap =>
-          have hmkS : (T.region .heap).size = (getRegion t.mem .heap).data.size := hrel.mem.heap.mkSize
-          refine hD.blit od os (t.getReg 3).toNat _ _ _ (by rw [hSsz]; exact hbS) hbS hbD
-            (blitBytesSlice_size _ _ _ _ _) (fun k hk hmk => hSag (os + k) (by omega) ?_)
-            (fun i hi hr' => ?_)
-          · have := blit_get! (T.dst d) od (T.region .heap) os (t.getReg 3).toNat (od + k)
-              (by rw [hmkS]; exact hbS) (by rw [hmkD]; exact hbD) (by rw [hmkD]; omega)
-            have hy : od ≤ od + k ∧ od + k < od + (t.getReg 3).toNat := by omega
-            simp only [hy, and_self, ↓reduceIte, Nat.add_sub_cancel_left] at this
-            rw [← this]; exact hmk
-          · have := blit_get! (T.dst d) od (T.region .heap) os (t.getReg 3).toNat i
+          · have := blit_get! (T.dst d) od (T.loc rs) os (t.getReg 3).toNat i
               (by rw [hmkS]; exact hbS) (by rw [hmkD]; exact hbD) (by rw [hmkD]; exact hi)
             simp only [hr', ↓reduceIte] at this
             exact this
@@ -809,12 +973,13 @@ theorem modelSet_sound (c : SyscallCfg) (s t : VmState) (T : Marks) (t' : VmStat
       · cases hm
       rename_i hw
       injection hm with hm; injection hm with ha hb'; subst ha; subst hb'
-      obtain ⟨hd, hbD⟩ := locateWrite_cases c.vm t.mem _ _ d od hrel.mem.extT hlw
-      have hD := hrel.mem.dstRel d hd
+      obtain ⟨hd, hbD⟩ := locateWrite_cases_all c.vm t.mem _ _ d od hlw
+      have hD := hrel.mem.dstRel_all d hd
       have hwA : (d.region s.mem).writable = true := hD.writable.trans hw
       simp only [hz', Bool.false_eq_true, ↓reduceIte, hrel.mem.locateWrite_eq, hlw, hwA] at hf
       injection hf with hf; subst hf
-      refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
+      refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _
+        (hrel.mem.setSlice_all d hd _ _ _ ?_)
       exact hD.fill od _ _ _ (fillBytes_size _ _ _ _) (fun i _ hr' => fill_marks_out _ _ _ _ hr')
 
 theorem le32Bytes_size (v : UInt32) : (le32Bytes v).size = 4 := rfl
@@ -850,16 +1015,16 @@ theorem modelCmp_sound (c : SyscallCfg) (s t : VmState) (T : Marks) (t' : VmStat
   · cases hm
   rename_i hwr
   injection hm with hm; injection hm with ha hb'; subst ha; subst hb'
-  rw [resolveReadSlice_eq c.vm s.mem _ _ hrel.mem.extA hz, hrel.mem.locR_eq, hl1] at hr1
-  rw [resolveReadSlice_eq c.vm s.mem _ _ hrel.mem.extA hz, hrel.mem.locR_eq, hl2] at hr2
+  rw [resolveReadSlice_eq_all c.vm s.mem _ _ hz, hrel.mem.locRAll_eq, hl1] at hr1
+  rw [resolveReadSlice_eq_all c.vm s.mem _ _ hz, hrel.mem.locRAll_eq, hl2] at hr2
   injection hr1 with hr1; injection hr1 with ha1 hb1; subst ha1; subst hb1
   injection hr2 with hr2; injection hr2 with ha2 hb2; subst ha2; subst hb2
-  have hb1 := locR_bound c.vm t.mem _ _ r1 o1 hl1
-  have hb2 := locR_bound c.vm t.mem _ _ r2 o2 hl2
-  obtain ⟨_, hag1⟩ := hrel.mem.srcAgree r1
-  obtain ⟨_, hag2⟩ := hrel.mem.srcAgree r2
-  obtain ⟨hd, hbD⟩ := locateWrite_cases c.vm t.mem _ _ d od hrel.mem.extT hlw
-  have hD := hrel.mem.dstRel d hd
+  obtain ⟨hb1, hr1B⟩ := locRAll_bound c.vm t.mem _ _ r1 o1 hl1
+  obtain ⟨hb2, hr2B⟩ := locRAll_bound c.vm t.mem _ _ r2 o2 hl2
+  obtain ⟨_, _, hag1⟩ := hrel.mem.srcAgree_all r1 hr1B
+  obtain ⟨_, _, hag2⟩ := hrel.mem.srcAgree_all r2 hr2B
+  obtain ⟨hd, hbD⟩ := locateWrite_cases_all c.vm t.mem _ _ d od hlw
+  have hD := hrel.mem.dstRel_all d hd
   have hwA : (d.region s.mem).writable = true := hD.writable.trans hwr
   have hlwA : locateWrite c.vm s.mem (t.getReg 4) 4 = some (d, od) := by
     rw [hrel.mem.locateWrite_eq]; exact hlw
@@ -870,16 +1035,17 @@ theorem modelCmp_sound (c : SyscallCfg) (s t : VmState) (T : Marks) (t' : VmStat
   have h4c : ∀ v, UInt64.ofNat (le32Bytes v).size = 4 := fun _ => rfl
   rw [h4c, blitGuestSliceFrom_some c.vm s.mem _ _ _ 4 (by decide) d od hlwA hwA] at hw
   injection hw with hw; subst hw
-  refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _ (hrel.mem.setSlice d hd _ _ _ ?_)
+  refine hrel.ret0_mem cu _ (Marks.setDst_regs _ _ _) (Marks.setDst_fm _ _ _) _ _
+    (hrel.mem.setSlice_all d hd _ _ _ ?_)
   have hbD4 : od + 4 ≤ (d.region t.mem).data.size := hbD
   have hmkD : (T.dst d).size = (d.region t.mem).data.size := hD.mkSize
   refine hD.blit od 0 4 _ _ _ (Nat.le_refl 4) (Nat.le_refl 4) hbD4
     (fillBytes_size _ _ _ _) (fun k hk hmk => ?_) (fun i _ hr' => ?_)
   · split at hmk
     · rename_i hdec
-      have hdiff : compareBytesDiffAt (getRegion s.mem r1).data o1 (getRegion s.mem r2).data o2
+      have hdiff : compareBytesDiffAt (getLoc s.mem r1).data o1 (getLoc s.mem r2).data o2
             (t.getReg 3).toNat =
-          compareBytesDiffAt (getRegion t.mem r1).data o1 (getRegion t.mem r2).data o2
+          compareBytesDiffAt (getLoc t.mem r1).data o1 (getLoc t.mem r2).data o2
             (t.getReg 3).toNat :=
         compareGo_decided _ _ _ _ _ _ _ o1 o2 (fun k hk hz => hag1 (o1 + k) (by omega) hz)
           (fun k hk hz => hag2 (o2 + k) (by omega) hz) hdec
@@ -925,6 +1091,35 @@ theorem memModel_sound (c : SyscallCfg) :
     injection hm with hm; injection hm with ha hb; subst ha; subst hb
     obtain ⟨cu, rfl⟩ := builtin_log_cont c h hh s s' hs
     exact hrel.ret0 cu
+  · cases hm
+
+theorem setSlice_ext_size (m : GuestMem) (d : SliceDst) (bs : ByteArray) :
+    (m.setSlice d bs).extRegions.size = m.extRegions.size := by
+  cases d with
+  | stack | input | heap => rfl
+  | ext i => exact array_set_bang_size m.extRegions i _
+
+theorem setReg_mem_eq (s : VmState) (r : Reg) (v : UInt64) : (s.setReg r v).mem = s.mem := rfl
+
+theorem memModel_ext_size (c : SyscallCfg) (h : UInt32) (t t' : VmState) (T T' : Marks)
+    (hm : memModel c h t T = some (t', T')) :
+    t'.mem.extRegions.size = t.mem.extRegions.size := by
+  simp only [memModel] at hm
+  unfold memStep at hm
+  split at hm
+  · unfold modelCopy at hm
+    repeat' (split at hm)
+    all_goals (cases hm <;> simp only [setReg_mem_eq, copyData, setSlice_ext_size])
+  split at hm
+  · unfold modelSet at hm
+    repeat' (split at hm)
+    all_goals (cases hm <;> simp only [setReg_mem_eq, fillData, setSlice_ext_size])
+  split at hm
+  · unfold modelCmp at hm
+    repeat' (split at hm)
+    all_goals (cases hm <;> simp only [setReg_mem_eq, copyData, setSlice_ext_size])
+  split at hm
+  · cases hm; rfl
   · cases hm
 
 #trjitt_verify_axioms memModel_sound

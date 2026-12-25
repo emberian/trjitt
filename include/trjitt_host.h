@@ -45,15 +45,20 @@ extern "C" {
 #define TRJITT_EXT_REGION_WRITABLE       (1U << 0)
 #define TRJITT_EXT_REGION_COW            (1U << 1)
 #define TRJITT_EXT_REGION_GROWABLE       (1U << 2)
+#define TRJITT_EXT_REGION_LAZY_READ      (1U << 3)
 
 /* Optional multi-region descriptor (`0x20` = 32 bytes) for hosts with non-contiguous
- * subregions (`direct_mapping` / copy-on-write account regions).
+ * subregions (`direct_mapping` / copy-on-write / lazy-read account regions).
  *
- * The table is sorted by `vm_addr`. An access has to lie inside one entry, and a load that does
- * not is an access violation without a callback. Entries may overlap if they give an address in
- * both the same host address. A load is served by any entry that holds it. A store calls back or
- * not by the last entry that starts at or below its address, or goes through any other that holds
- * it and can be stored to directly: see `Trjitt/OverlapRegionLookup.lean`. */
+ * The table is sorted by `vm_addr`. An access has to lie inside one entry. Entries may overlap
+ * if they give an address in both the same host address. A load is served by any entry that holds
+ * it; when the last entry at or below `vaddr` does not cover `[vaddr, vaddr + len)` and carries
+ * `TRJITT_EXT_REGION_LAZY_READ` (`0x8`), native code invokes `ctx->syscall_trampoline(ctx)` with
+ * `fault_kind = TRJITT_FAULT_LOAD_AV` (`1`), `fault_vaddr = vaddr`, `fault_len = len`,
+ * `exit_code = 0`, refreshes the window tables once the host populates `host_ptr`/`len` and clears
+ * `TRJITT_EXT_REGION_LAZY_READ`, and retries once. A store calls back or not by the last entry
+ * that starts at or below its address, or goes through any other that holds it and can be stored
+ * to directly: see `Trjitt/OverlapRegionLookup.lean`. */
 typedef struct TrjittExtRegion {
     uint64_t vm_addr;        /* 0x00: guest virtual base address */
     uint64_t len;            /* 0x08: byte length of this subregion */
@@ -646,6 +651,23 @@ int64_t trjitt_host_specialize_slot(const uint8_t *code, uint64_t code_len,
                                     TrjittSlotResumeInfo *info, TrjittSlotFacts *facts,
                                     uint8_t *stack_snapshot, uint8_t *heap_snapshot,
                                     TrjittHostProgram **out);
+
+/* Direct-mapped `ext_regions` variant of `trjitt_host_specialize_slot`: specializes `code` directly
+ * over `template_ctx->ext_regions_ptr[0 .. ext_regions_count)` without serializing accounts into a
+ * flat input buffer, preserving unmapped growth gaps and per-subregion `TRJITT_EXT_REGION_WRITABLE`
+ * permissions. `unknown_ext_masks[i]` points to `ext_regions_ptr[i].len` marker bytes (`0` = frozen,
+ * non-zero = varies per call; NULL is allowed for a zero-length subregion or treated as all-frozen
+ * when `unknown_ext_masks` itself is non-NULL and `unknown_ext_masks[i] == NULL`). */
+int64_t trjitt_host_specialize_slot_ext(const uint8_t *code, uint64_t code_len,
+                                        uint64_t entry_pc, uint32_t sbpf_ver,
+                                        const TrjittHostConfig *cfg,
+                                        const TrjittNativeCtx *template_ctx,
+                                        const uint8_t *unknown_input_mask,
+                                        const uint8_t *const *unknown_ext_masks,
+                                        const TrjittSlotSpecConfig *spec,
+                                        TrjittSlotResumeInfo *info, TrjittSlotFacts *facts,
+                                        uint8_t *stack_snapshot, uint8_t *heap_snapshot,
+                                        TrjittHostProgram **out);
 
 /* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);

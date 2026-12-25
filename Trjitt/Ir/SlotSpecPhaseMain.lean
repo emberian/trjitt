@@ -26,31 +26,45 @@ theorem ends_halt {o : IrOpView} {s : PackedIrState} {t : VmState} {T : Marks} (
       simp only [Bool.and_eq_true, Bool.not_eq_true', Option.isNone_iff_eq_none] at h
       have e : ({ s.vm with cu := s.vm.cu - 1 } : VmState).mem.loadWithCfg R.cfg w (({ s.vm with cu := s.vm.cu - 1 } : VmState).getReg r + sextInt64 f.toInt) = none := by
         show s.vm.mem.loadWithCfg R.cfg w (s.vm.regs[r.toNat]! + _) = none
-        rw [hreg r h.1, loadWithCfg_eq_locate _ _ _ _ hr.mem.extA, hr.mem.locate_eq, h.2]; rfl
+        rw [hreg r h.1, loadWithCfg_eq_locateAll _ _ _ _, hr.mem.locateAll_eq, h.2]; rfl
       simp only [stepOpView, e]; exact ⟨_, _, rfl⟩
     · rename_i w r q f
       simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
       have e : ∀ v, s.vm.mem.storeWithCfg R.cfg w (s.vm.regs[r.toNat]! + sextInt64 f.toInt) v = none := fun v => by
-        rw [hreg r h.1, storeWithCfg_eq_locate _ _ _ _ _ hr.mem.extA, hr.mem.locate_eq]
+        rw [hreg r h.1, storeWithCfg_eq_locateAll _ _ _ _ _, hr.mem.locateAll_eq]
         have h2 := h.2
         split at h2
         · rename_i hl; rw [hl]; rfl
-        · rename_i rid o hl
+        · rename_i loc o hl
           rw [hl]
-          cases rid <;> simp only [getRegion, Bool.or_false, Bool.or_true, Bool.not_eq_true'] at h2 <;> simp only [Option.bind, storeAt, hr.mem.stack.writable, hr.mem.input.writable, hr.mem.heap.writable, h2,
-            Bool.false_eq_true, ↓reduceIte]
+          cases loc with
+          | flat rid =>
+            cases rid <;> simp only [getLoc, getRegion, Bool.or_false, Bool.or_true, Bool.not_eq_true'] at h2 <;>
+              simp only [Option.bind, storeAtAll, storeAt, hr.mem.stack.writable, hr.mem.input.writable, hr.mem.heap.writable, h2, Bool.false_eq_true, ↓reduceIte]
+          | ext idx =>
+            obtain ⟨_, hidx⟩ := locateAll_bound _ _ _ _ _ _ hl
+            have hwr := (hr.mem.ext idx (hidx idx rfl)).writable
+            simp only [getLoc, Bool.or_false, Bool.not_eq_true'] at h2
+            simp only [Option.bind, storeAtAll, hwr, h2, Bool.false_eq_true, ↓reduceIte]
       simp only [stepOpView, VmState.getReg, e]; exact ⟨_, _, rfl⟩
     · rename_i w r f i
       simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
       have e : ∀ v, s.vm.mem.storeWithCfg R.cfg w (s.vm.regs[r.toNat]! + sextInt64 f.toInt) v = none := fun v => by
-        rw [hreg r h.1, storeWithCfg_eq_locate _ _ _ _ _ hr.mem.extA, hr.mem.locate_eq]
+        rw [hreg r h.1, storeWithCfg_eq_locateAll _ _ _ _ _, hr.mem.locateAll_eq]
         have h2 := h.2
         split at h2
         · rename_i hl; rw [hl]; rfl
-        · rename_i rid o hl
+        · rename_i loc o hl
           rw [hl]
-          cases rid <;> simp only [getRegion, Bool.or_false, Bool.or_true, Bool.not_eq_true'] at h2 <;> simp only [Option.bind, storeAt, hr.mem.stack.writable, hr.mem.input.writable, hr.mem.heap.writable, h2,
-            Bool.false_eq_true, ↓reduceIte]
+          cases loc with
+          | flat rid =>
+            cases rid <;> simp only [getLoc, getRegion, Bool.or_false, Bool.or_true, Bool.not_eq_true'] at h2 <;>
+              simp only [Option.bind, storeAtAll, storeAt, hr.mem.stack.writable, hr.mem.input.writable, hr.mem.heap.writable, h2, Bool.false_eq_true, ↓reduceIte]
+          | ext idx =>
+            obtain ⟨_, hidx⟩ := locateAll_bound _ _ _ _ _ _ hl
+            have hwr := (hr.mem.ext idx (hidx idx rfl)).writable
+            simp only [getLoc, Bool.or_false, Bool.not_eq_true'] at h2
+            simp only [Option.bind, storeAtAll, hwr, h2, Bool.false_eq_true, ↓reduceIte]
       simp only [stepOpView, VmState.getReg, e]; exact ⟨_, _, rfl⟩
     · cases h
   · split at h

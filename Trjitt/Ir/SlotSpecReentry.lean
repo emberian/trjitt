@@ -35,13 +35,13 @@ def skipStep (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : Pack
     if t.pc < P.numSlots then
       match P.getSlot t.pc with
       | .callSyscall h =>
-        if allow h then
+        if allow h && t.mem.extRegions.isEmpty then
           match sysSkip c h { t with pc := t.pc + 1 } T S with
           | none => none
           | some (n, S') => (M h { t with pc := t.pc + 1 } T).map fun p => ⟨p.1, p.2, S', k + 1 + n.toNat⟩
         else none
       | op =>
-        if mayStop T op then none
+        if mayStop T op || !t.mem.extRegions.isEmpty then none
         else
           let S' := provStep P op t T S
           (cstepOp M P op t T).map fun p => ⟨p.1, p.2, S', k + 1⟩
@@ -171,11 +171,13 @@ theorem skipStep_run (hM : M.Sound sys) (hX : Exact c allow sys) {s : PackedIrSt
     obtain ⟨⟨t', T'⟩, hm, rfl⟩ := hk
     dsimp only at hb hcu
     have hp : 0 < s.vm.cu.toInt := by omega
+    obtain ⟨hal1, hext0⟩ := Bool.and_eq_true_iff.mp hal
+    have ht0 : t.mem.extRegions = #[] := by simpa using hext0
     have hrel1 : PrefixRel T { s.vm with cu := s.vm.cu - 1, pc := s.vm.pc + 1 } { t with pc := t.pc + 1 } := PrefixRel.jump (T := T) (t := t) h.rel (s.vm.cu - 1) _ _ (congrArg (· + 1) hpc)
     have hc1 : Copy S I { s.vm with cu := s.vm.cu - 1, pc := s.vm.pc + 1 } := h.copy.congr rfl rfl rfl
     have h1 := sub_one_toInt hp
-    obtain ⟨v, hv, hcv, hcu', q⟩ := sysSkip_sound hrel1 hc1 hs (by show _ ≤ (s.vm.cu - 1).toInt; omega)
-    have hv := hX _ _ _ hal hv
+    obtain ⟨v, hv, hcv, hcu', q⟩ := sysSkip_sound hrel1 ht0 hc1 hs (by show _ ≤ (s.vm.cu - 1).toInt; omega)
+    have hv := hX _ _ _ hal1 hv
     refine ⟨PackedIrState.clearWins v false, ?_, ?_⟩
     · rw [hB hp, hop]
       simp only [stepOpView]
@@ -187,15 +189,23 @@ theorem skipStep_run (hM : M.Sound sys) (hX : Exact c allow sys) {s : PackedIrSt
   · rename_i hns
     split at hk
     · cases hk
-    rename_i hms
-    have hms : mayStop T (P.getSlot t.pc) = false := by simpa using hms
+    rename_i hms_raw
+    have hms : mayStop T (P.getSlot t.pc) = false := by
+      cases hm0 : mayStop T (P.getSlot t.pc)
+      · rfl
+      · simp [hm0] at hms_raw
+    have hext0 : t.mem.extRegions.isEmpty = true := by
+      cases he0 : t.mem.extRegions.isEmpty
+      · simp [he0] at hms_raw
+      · rfl
+    have ht0 : t.mem.extRegions = #[] := by simpa using hext0
     rw [Option.map_eq_some_iff] at hk
     obtain ⟨⟨t', T'⟩, hm, rfl⟩ := hk
     dsimp only at hb hcu
     have hp : 0 < s.vm.cu.toInt := by omega
     obtain ⟨s', hs', hrel', hw'⟩ := cstepOp_plain M P sys (P.getSlot t.pc) { s with coldMidBlock := false } t T t' T' h.rel hns hms hm
-    obtain ⟨r1, r2, r3, r4, r5, r6, r7, r8, r9, r10⟩ := plain_rest (s := { s with coldMidBlock := false }) hns hm h.rel.mem.extA h.win0 h.win1 hs'
-    exact ⟨s', (hB hp).trans hs', hrel', h.copy.step (s := { s with coldMidBlock := false }) h.rel hns hm hms hs', hw', r2, r3,
+    obtain ⟨r1, r2, r3, r4, r5, r6, r7, r8, r9, r10⟩ := plain_rest (s := { s with coldMidBlock := false }) hns hm (h.rel.mem.extA_of_empty ht0) h.win0 h.win1 hs'
+    exact ⟨s', (hB hp).trans hs', hrel', h.copy.step (s := { s with coldMidBlock := false }) h.rel ht0 hns hm hms hs', hw', r2, r3,
       by rw [r1]; show (s.vm.cu - 1).toInt = _; rw [sub_one_toInt hp, hcu]; dsimp only; omega,
       r4.trans h.fv, r5.trans h.fl, r6.trans h.fk, r7.trans h.rd, r8.trans h.rp, r9.trans h.ro, r10.trans h.ext⟩
 
@@ -296,12 +306,13 @@ def agree (a b : Trail) : Bool :=
   decide (a.t.frames.size = b.t.frames.size) && allBelow (sameFrame a b) a.t.frames.size &&
   sameBytes a.T.stack a.S.stack a.t.mem.stack b.T.stack b.S.stack b.t.mem.stack &&
   sameBytes a.T.heap a.S.heap a.t.mem.heap b.T.heap b.S.heap b.t.mem.heap &&
-  sameBytes a.T.input a.S.input a.t.mem.input b.T.input b.S.input b.t.mem.input
+  sameBytes a.T.input a.S.input a.t.mem.input b.T.input b.S.input b.t.mem.input &&
+  decide (a.t.mem.extRegions.size = 0) && decide (b.t.mem.extRegions.size = 0)
 
 theorem agree_sound {I : ByteArray} {st su : VmState} {s u : PackedIrState} {a b : Trail} (h : agree a b = true) (hs : On I st s a) (hu : On I su u b) (hro : su.mem.rodata = st.mem.rodata) (hcu : st.cu.toInt - a.k = su.cu.toInt - b.k) (hfv : su.faultVaddr = st.faultVaddr) (hfl : su.faultLen = st.faultLen)
     (hfk : su.faultKind = st.faultKind) (hrd : su.returnData = st.returnData) (hrp : su.returnProgramId = st.returnProgramId) : u = s := by
   simp only [agree, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨g1, g2⟩, g2'⟩, g3⟩, g4⟩, g5⟩, g6⟩, g7⟩, g8⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨g1, g2⟩, g2'⟩, g3⟩, g4⟩, g5⟩, g6⟩, g7⟩, g8⟩, g9⟩, g10⟩ := h
   have hcu2 := hu.copy
   have regs : s.vm.regs = u.vm.regs := by
     have z1 := hs.rel.regs.size
@@ -341,7 +352,9 @@ theorem agree_sound {I : ByteArray} {st su : VmState} {s u : PackedIrState} {a b
   have m2 := sameBytes_sound g7 hs.rel.mem.heap hu.rel.mem.heap hs.copy.heap hcu2.heap
   have m3 := sameBytes_sound g8 hs.rel.mem.input hu.rel.mem.input hs.copy.input hcu2.input
   have m4 : s.vm.mem.rodata = u.vm.mem.rodata := by rw [hs.ro, hu.ro, hro]
-  have m5 : s.vm.mem.extRegions = u.vm.mem.extRegions := hs.rel.mem.extA.trans hu.rel.mem.extA.symm
+  have m5 : s.vm.mem.extRegions = u.vm.mem.extRegions :=
+    (hs.rel.mem.extA_of_empty (Array.eq_empty_of_size_eq_zero g9)).trans
+      (hu.rel.mem.extA_of_empty (Array.eq_empty_of_size_eq_zero g10)).symm
   have n1 : s.vm.pc = u.vm.pc := by rw [hs.rel.pc, hu.rel.pc, g1]
   have n2 : s.vm.cu = u.vm.cu := Int64.toInt_inj.mp (by rw [hs.cu, hu.cu, hcu])
   have o1 := hs.fv.trans (hfv.symm.trans hu.fv.symm)
@@ -413,15 +426,20 @@ theorem reentry_run {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {P
       ∀ f, packedSemantics.runFuel R sys (m + f) (reentryState st u cu) = packedSemantics.runFuel R sys f s := by
   have h1 : On st.mem.input.data st { vm := st } ⟨t, T, .start t T, 0⟩ :=
     ⟨hm, .start (by rw [hm.frames.size]; exact hf), rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hdd : (reentryState st u cu).cu.toInt = st.cu.toInt - (a.k - b.k : Nat) := hd
+  obtain ⟨s1, o1, r1⟩ := skipRun_run hM hX n _ a _ ha h1 hcu
+  have ha0 : a.t.mem.extRegions = #[] := by
+    have hab' := hab
+    simp only [agree, Bool.and_eq_true, decide_eq_true_eq] at hab'
+    exact Array.eq_empty_of_size_eq_zero hab'.1.2
+  have hste : st.mem.extRegions = #[] := o1.ext.symm.trans (o1.rel.mem.extA_of_empty ha0)
   have z := fun n i => get!_zeros n i
   have hrel : PrefixRel (T.onlyInput u) (reentryState st u cu) u := by
     refine ⟨rfl, ⟨by rw [huf]; rfl, by rw [huf]; rfl, fun i hi => by rw [huf] at hi; exact absurd hi (Nat.not_lt_zero _)⟩, ⟨rfl, by rw [hur]; decide, rfl, fun _ _ => rfl⟩,
-      ⟨⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩, by rw [hui]; exact hm.mem.input, ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩,
-        hm.mem.rodata.trans hro.symm, hm.mem.extA, hue⟩⟩
+      MemRel.mkFlat ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩ (by rw [hui]; exact hm.mem.input) ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩
+        (hm.mem.rodata.trans hro.symm) hste hue rfl⟩
   have h2 : On st.mem.input.data (reentryState st u cu) { vm := reentryState st u cu } ⟨u, T.onlyInput u, .start u T, 0⟩ :=
     ⟨hrel, Copy.start (s := reentryState st u cu) rfl, rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  have hdd : (reentryState st u cu).cu.toInt = st.cu.toInt - (a.k - b.k : Nat) := hd
-  obtain ⟨s1, o1, r1⟩ := skipRun_run hM hX n _ a _ ha h1 hcu
   obtain ⟨s2, o2, r2⟩ := skipRun_run hM hX m _ b _ hb h2 (by rw [hdd]; omega)
   have e := agree_sound hab o1 o2 rfl (by rw [hdd]; omega) rfl rfl rfl rfl rfl
   subst e

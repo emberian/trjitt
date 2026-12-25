@@ -241,7 +241,7 @@ theorem phaseStep_run (hM : M.Sound sys) (hX : Exact c allow sys) (hY : ExactPoo
       have hrel1 : PrefixRel T { s.vm with cu := s.vm.cu - 1, pc := s.vm.pc + 1 } { t with pc := t.pc + 1 } := PrefixRel.jump (T := T) (t := t) h.rel (s.vm.cu - 1) _ _ (congrArg (· + 1) hpc)
       have h1 := sub_one_toInt hp
       obtain ⟨v, hv⟩ := sysSkip_poor hrel1 hs (by show 0 ≤ (s.vm.cu - 1).toInt; omega) (by show (s.vm.cu - 1).toInt < _; push_cast at hb; omega)
-      obtain ⟨v', hv'⟩ := hY _ _ _ hal hv
+      obtain ⟨v', hv'⟩ := hY _ _ _ (Bool.and_eq_true_iff.mp hal).1 hv
       refine dies_halt (v := { v' with pc := s.vm.pc }) ?_
       rw [step_warm P sys s (by rw [int64_le_zero]; omega) (by rw [hpc]; exact hlt) h.warm, hpc, hop]
       simp only [stepOpView, IrOpView.slotSpan]

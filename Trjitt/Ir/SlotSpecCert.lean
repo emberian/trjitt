@@ -209,7 +209,7 @@ def covers (v x : PrefixState) : Bool :=
   match joinState v.t v.T x.t x.T with
   | none => false
   | some (_, T) => T.regs == v.T.regs && decide (T.fm = v.T.fm) && T.stack == v.T.stack && T.heap == v.T.heap &&
-      T.input == v.T.input
+      T.input == v.T.input && T.ext == v.T.ext
 
 theorem joinState_left {ta tb t : VmState} {Ta Tb T : Marks} (h : joinState ta Ta tb Tb = some (t, T)) :
     t = ta := by
@@ -229,13 +229,13 @@ theorem covers_sound {v x : PrefixState} (h : covers v x = true) (s : VmState)
   have := (joinState_sound hj).2 s hr
   rw [joinState_left hj] at this
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := h
+  obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩ := h
   have hT : T = v.T := by
-    obtain ⟨a, b, c, d, e⟩ := T
+    obtain ⟨a, b, c, d, e, f⟩ := T
     cases hv : v.T
-    rw [hv] at h1 h2 h3 h4 h5
-    simp only at h1 h2 h3 h4 h5
-    subst h1; subst h2; subst h3; subst h4; subst h5; rfl
+    rw [hv] at h1 h2 h3 h4 h5 h6
+    simp only at h1 h2 h3 h4 h5 h6
+    subst h1; subst h2; subst h3; subst h4; subst h5; subst h6; rfl
   rwa [hT] at this
 
 /-- States recorded at one head and call stack before widening is forced. -/

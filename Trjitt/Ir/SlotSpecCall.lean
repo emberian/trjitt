@@ -247,7 +247,8 @@ def sureDivisor (s : Spec) (T : Marks) : Bool := T.regs.get! ((if s.regs then 1 
 /-- What has to hold at the call. A divisor of zero is out, where it is known. `o`: where the function's frames begin in the stack. -/
 def Ready (B : PackedIrProg) (s : Spec) (t : VmState) (T : Marks) (o : Nat) : Prop :=
   Plain B.cfg t.mem ∧ (frameBump B).toNat = (if B.cfg.enableStackFrameGaps then 8192 else 4096) ∧ t.regs.size = 11 ∧ t.frames.size + 1 + s.depth < B.cfg.maxCallDepth ∧
-    T.reg 10 = false ∧ o + 4096 * (s.depth + 1) ≤ t.mem.stack.data.size ∧ (s.kind.divides = true → sureDivisor s T = true → bot2 s (Regs.ofArray t.regs) ≠ 0)
+    T.reg 10 = false ∧ o + 4096 * (s.depth + 1) ≤ t.mem.stack.data.size ∧ (s.kind.divides = true → sureDivisor s T = true → bot2 s (Regs.ofArray t.regs) ≠ 0) ∧
+    t.mem.extRegions.size = 0
 
 instance (B : PackedIrProg) (s : Spec) (t : VmState) (T : Marks) (o : Nat) : Decidable (Ready B s t T o) := by unfold Ready; infer_instance
 
@@ -417,7 +418,10 @@ theorem sumUp_behind (hS : Closed stops B S) {t t' : VmState} {T T' : Marks} {σ
   rotate_left
   · cases h
   rename_i hready
-  obtain ⟨hplain, hbump, hsize, -, h10, hfit, -⟩ := hready
+  obtain ⟨hplain, hbump, hsize, -, h10, hfit, -, hext0⟩ := hready
+  have hextT : t.mem.extRegions = #[] := Array.eq_empty_of_size_eq_zero hext0
+  have hextA : σ.mem.extRegions = #[] := hrel.mem.extA_of_empty hextT
+  have hextM : T.ext = #[] := Array.eq_empty_of_size_eq_zero (by rw [hrel.mem.mkExt]; exact hext0)
   rw [frameBump_eq] at ho hbump
   have hsz : σ.regs.size = 11 := hregs.size.trans hsize
   have ga : ∀ {a : Array UInt64}, a.size = 11 → ∀ i, (Regs.ofArray a).get i = a[i]! := fun ha i => by rw [← Regs.arr_get, Regs.ofArray_arr ha]
@@ -431,12 +435,12 @@ theorem sumUp_behind (hS : Closed stops B S) {t t' : VmState} {T T' : Marks} {σ
   have r10 : R1.get 10 = (Regs.ofArray t.regs).get 10 + bump (asProg B) := by rw [hR1]; exact congrArg (· + bump (asProg B)) (rv 10 h10)
   have r1 : R1.get 1 = (Regs.ofArray σ.regs).get 1 := by rw [hR1]; rfl
   have hF : Frames B s σ.mem R1 o := by
-    refine ⟨.of_layout hl hplain, hrel.mem.extA, hbump, ?_, fun hg => by have := e2 hg; omega, by omega⟩
+    refine ⟨.of_layout hl hplain, hextA, hbump, ?_, fun hg => by have := e2 hg; omega, by omega⟩
     rw [r10]
     generalize (Regs.ofArray t.regs).get 10 + bump (asProg B) = x at e1
     have hx : x = (x - 4096) + 4096 := by simp
     rw [hx, UInt64.toNat_add, e1, show (4096 : UInt64).toNat = 4096 from rfl]; omega
-  obtain ⟨hl', hro', hx'⟩ := hs hrel.mem.extA
+  obtain ⟨hl', hro', hx'⟩ := hs hextA
   -- what is left to show: the registers and the stack
   have fin : ∀ (rg st d : ByteArray) (tr : Array UInt64), (s.regs = true ∨ ∃ r, Output B s R1 o r) → RegsRel { T with regs := rg, stack := st } (back R' (Regs.ofArray σ.regs)).arr tr →
       d.size = t.mem.stack.data.size → st.size = d.size → (∀ i, i < d.size → st.get! i = 0 → m'.stack.data.get! i = d.get! i) →
@@ -447,8 +451,8 @@ theorem sumUp_behind (hS : Closed stops B S) {t t' : VmState} {T T' : Marks} {σ
     refine ⟨congrArg (· + 1) hrel.pc, hrel.frames, hr, ?_⟩
     have other : ∀ rid : MemRegionId, rid = .input ∨ rid = .heap → ∀ i, i < (getRegion σ.mem rid).data.size → (getRegion m' rid).data.get! i = (getRegion σ.mem rid).data.get! i :=
       fun rid h i hi => byte_other hS hF hP hs h hi hO
-    refine ⟨⟨hl'.1.symm.trans hrel.mem.stack.vaddr, hl'.2.2.1.symm.trans hrel.mem.stack.writable, by rw [hd]; exact hl'.2.1.symm.trans hsta, hst, hb⟩, ?_, ?_,
-      hro'.trans hrel.mem.rodata, hx', hrel.mem.extT⟩
+    refine MemRel.mkFlat ⟨hl'.1.symm.trans hrel.mem.stack.vaddr, hl'.2.2.1.symm.trans hrel.mem.stack.writable, by rw [hd]; exact hl'.2.1.symm.trans hsta, hst, hb⟩ ?_ ?_
+      (hro'.trans hrel.mem.rodata) hx' hextT hextM
     · have hi := hrel.mem.input
       exact ⟨hl'.2.2.2.1.symm.trans hi.vaddr, hl'.2.2.2.2.2.1.symm.trans hi.writable, hl'.2.2.2.2.1.symm.trans hi.size, hi.mkSize,
         fun i h1 h2 => (other .input (.inl rfl) i (by have := hi.size; have h1 : i < t.mem.input.data.size := h1; simp only [getRegion]; omega)).trans (hi.bytes i h1 h2)⟩
@@ -751,7 +755,7 @@ theorem sumUp_sound (hS : Closed stops B S) {f : Nat} (k : Known (asProg B) f) {
     refine ⟨hd.1, ?_, hbot.symm.trans hd.2⟩
     cases hsure : sureDivisor k.spec T
     · rfl
-    · exact absurd ((divisor_eq hrel hsize hsure).symm.trans (hbot.symm.trans hd.2)) (hready.2.2.2.2.2.2 hd.1 hsure)
+    · exact absurd ((divisor_eq hrel hsize hsure).symm.trans (hbot.symm.trans hd.2)) (hready.2.2.2.2.2.2.1 hd.1 hsure)
 
 /-! ## A divisor of zero -/
 
@@ -772,7 +776,7 @@ theorem zeroDivisor_rel {s : Spec} {t σ : VmState} {T : Marks} (hrel : PrefixRe
   dsimp only
   generalize (if s.regs then 1 else 2) = b at z2 z3 hb
   refine ⟨hrel.pc, hrel.frames, ⟨by rw [array_set_bang_size, array_set_bang_size]; exact hrel.regs.size, by rw [array_set_bang_size, array_set_bang_size]; exact hrel.regs.wf,
-    by simp only [ByteArray.size_set!]; exact hrel.regs.mkSize, fun r hr => ?_⟩, ⟨hrel.mem.stack, hrel.mem.input, hrel.mem.heap, hrel.mem.rodata, hrel.mem.extA, hrel.mem.extT⟩⟩
+    by simp only [ByteArray.size_set!]; exact hrel.regs.mkSize, fun r hr => ?_⟩, ⟨hrel.mem.stack, hrel.mem.input, hrel.mem.heap, hrel.mem.rodata, hrel.mem.extSize, hrel.mem.mkExt, hrel.mem.ext⟩⟩
   by_cases h3 : b + 3 = r.toNat
   · rw [← h3, z3]; exact (getElem_bang_set_bang_self _ _ _ (by rw [array_set_bang_size]; omega)).symm
   · rw [getElem_bang_set_bang_ne _ _ _ _ h3]

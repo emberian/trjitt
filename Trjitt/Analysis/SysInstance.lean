@@ -442,7 +442,8 @@ theorem shape_holds (cu : Int64) : shape.Holds { shape.tmpl with cu := cu } wher
   regs := ⟨rfl, by decide, rfl, fun _ _ => rfl⟩
   mem :=
     ⟨⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩, ⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩,
-     ⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩, rfl, rfl, rfl⟩
+     ⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩, rfl, rfl, rfl, fun i hi => absurd hi (Nat.not_lt_zero i)⟩
+  extT := rfl
 
 /-- Under the reference handler, `prog` started from the template with at least 32 compute
     units halts within 32 steps, with `ExitCode.ok` or inside one of its memory calls. -/

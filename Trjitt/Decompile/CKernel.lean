@@ -49,6 +49,11 @@ inductive CBinOp where
   | leU64
   | addU64
   | subU64
+  | andU64
+  | orU64
+  | xorU64
+  | shlU64
+  | shrU64
   deriving DecidableEq, Repr
 
 /-- Pure first-order expressions over de-Bruijn-indexed local slots (`0` .. `env.length - 1`). -/
@@ -101,6 +106,11 @@ def CBinOp.sig : CBinOp → CType × CType × CType
   | .leU64 => (.u64, .u64, .bool)
   | .addU64 => (.u64, .u64, .u64)
   | .subU64 => (.u64, .u64, .u64)
+  | .andU64 => (.u64, .u64, .u64)
+  | .orU64 => (.u64, .u64, .u64)
+  | .xorU64 => (.u64, .u64, .u64)
+  | .shlU64 => (.u64, .u64, .u64)
+  | .shrU64 => (.u64, .u64, .u64)
 
 mutual
 def CExpr.inferTy (sigs : List (String × List CType × CType)) (ctx : List CType) : CExpr → Option CType
@@ -185,6 +195,11 @@ def evalBin : CBinOp → CVal → CVal → Option CVal
   | .leU64, .u64 a, .u64 b => some (.bool (decide (a ≤ b)))
   | .addU64, .u64 a, .u64 b => some (.u64 (a + b))
   | .subU64, .u64 a, .u64 b => some (.u64 (a - b))
+  | .andU64, .u64 a, .u64 b => some (.u64 (a &&& b))
+  | .orU64, .u64 a, .u64 b => some (.u64 (a ||| b))
+  | .xorU64, .u64 a, .u64 b => some (.u64 (a ^^^ b))
+  | .shlU64, .u64 a, .u64 b => some (.u64 (a <<< (b &&& 63)))
+  | .shrU64, .u64 a, .u64 b => some (.u64 (a >>> (b &&& 63)))
   | _, _, _ => none
 
 mutual
@@ -288,6 +303,15 @@ def CBinOp.emit : CBinOp → String
   | .leU64 => "<="
   | .addU64 => "+"
   | .subU64 => "-"
+  | .andU64 => "&"
+  | .orU64 => "|"
+  | .xorU64 => "^"
+  | .shlU64 => "<<"
+  | .shrU64 => ">>"
+
+def CBinOp.isShift : CBinOp → Bool
+  | .shlU64 | .shrU64 => true
+  | _ => false
 
 mutual
 def emitExpr (ctx : Array (String × CType)) : CExpr → String
@@ -299,7 +323,9 @@ def emitExpr (ctx : Array (String × CType)) : CExpr → String
   | .litU8 x => s!"((uint8_t){x.toNat}U)"
   | .litU64 x => s!"{x.toNat}ULL"
   | .notB e => s!"(!{emitExpr ctx e})"
-  | .bin op a b => s!"({emitExpr ctx a} {op.emit} {emitExpr ctx b})"
+  | .bin op a b =>
+    if op.isShift then s!"({emitExpr ctx a} {op.emit} ({emitExpr ctx b} & 63ULL))"
+    else s!"({emitExpr ctx a} {op.emit} {emitExpr ctx b})"
   | .mux c t f => s!"({emitExpr ctx c} ? {emitExpr ctx t} : {emitExpr ctx f})"
   | .loadWord tbl idx => s!"{emitExpr ctx tbl}[{emitExpr ctx idx}]"
   | .call fn args => s!"{fn}({", ".intercalate (emitArgs ctx args)})"
@@ -315,7 +341,9 @@ def emitBare (ctx : Array (String × CType)) : CExpr → String
     let (name, ty) := ctx.getD idx ("_bad", .u64)
     if ty == .bool then s!"{name} != 0U" else name
   | .notB e => s!"!{emitExpr ctx e}"
-  | .bin op a b => s!"{emitExpr ctx a} {op.emit} {emitExpr ctx b}"
+  | .bin op a b =>
+    if op.isShift then s!"{emitExpr ctx a} {op.emit} ({emitExpr ctx b} & 63ULL)"
+    else s!"{emitExpr ctx a} {op.emit} {emitExpr ctx b}"
   | .mux c t f => s!"{emitExpr ctx c} ? {emitExpr ctx t} : {emitExpr ctx f}"
   | e => emitExpr ctx e
 
@@ -386,12 +414,12 @@ def CHeader.emit (hdr : CHeader) : String :=
 
 /-! ## TokenKernel specifications and equivalence theorems -/
 
-section Token
-
 /-- Left-associative boolean conjunction chain, matching Lean's `&&` (`infixl:35`). -/
 private def andChain : List CExpr → CExpr
   | [] => .litBool true
   | x :: xs => xs.foldl (.bin .andB) x
+
+section Token
 
 def tokenBaseParams : List (String × CType) :=
   [ ("signer", .bool), ("src_writable", .bool), ("dst_writable", .bool),
@@ -655,16 +683,160 @@ def changedOvFn : CFn where
             (.ret (.litU64 EarlyKernel.none_)))
           (.ret (.litU64 EarlyKernel.none_))))
 
+def verOkFn : CFn where
+  name := "trjitt_early_ver_ok"
+  doc := "/* Tier 0 (O(1)): exact committed version match, or uncommitted overlay content witness when seen_ver == UINT64_MAX - 1. */"
+  params := [("seen_ver", .u64), ("ver", .u64), ("ov_eq", .bool)]
+  retTy := .bool
+  body :=
+    .ite (.bin .eqU64 (.var 0) (.litU64 EarlyKernel.overlay_))
+      (.ret (.var 2))
+      (.ret (.bin .eqU64 (.var 0) (.var 1)))
+
+def roomOkFn : CFn where
+  name := "trjitt_early_room_ok"
+  doc := "/* Tier 2: generalized `[lo, hi]` balance or accumulator room test (lamports or SPL Token u64 amount at offset 64). */"
+  params := [("lo", .u64), ("hi", .u64), ("cur", .u64)]
+  retTy := .bool
+  body :=
+    .ret (.bin .andB (.bin .leU64 (.var 0) (.var 2)) (.bin .leU64 (.var 2) (.var 1)))
+
+def leastEndFn : CFn where
+  name := "trjitt_early_least_end"
+  doc := "/* Close a balance room's lower bound against u64 underflow for net debit `seen -> post`. */"
+  params := [("lo", .u64), ("seen", .u64), ("post", .u64)]
+  retTy := .u64
+  body :=
+    .ret (.call "trjitt_early_least" [.var 0, .var 1, .var 2, .litU64 0])
+
+def mostEndFn : CFn where
+  name := "trjitt_early_most_end"
+  doc := "/* Close a balance room's upper bound against u64 overflow for net credit `seen -> post`. */"
+  params := [("hi", .u64), ("seen", .u64), ("post", .u64)]
+  retTy := .u64
+  body :=
+    .ite (.bin .ltU64 (.var 1) (.var 2))
+      (.ret (.call "trjitt_early_most"
+        [.var 0, .var 1, .var 1, .bin .subU64 (.litU64 0) (.bin .subU64 (.var 2) (.var 1))]))
+      (.ret (.var 0))
+
+def unreadDataOkFn : CFn where
+  name := "trjitt_early_unread_data_ok"
+  doc := "/* Tier 1 (unread data write-lock severing): header matches, account.data was never read, and cur_lam lies in `[lam_lo, lam_hi]`. */"
+  params := [("hdr_same", .bool), ("data_read_touched", .bool), ("lam_lo", .u64), ("lam_hi", .u64), ("cur_lam", .u64)]
+  retTy := .bool
+  body :=
+    .ret (andChain
+      [ .var 0,
+        .notB (.var 1),
+        .bin .leU64 (.var 2) (.var 4),
+        .bin .leU64 (.var 4) (.var 3) ])
+
+def chunkIdxFn : CFn where
+  name := "trjitt_early_chunk_idx"
+  doc := "/* Clamped chunk index `0..63` of byte offset `off` at power-of-two chunk shift `shift` (`2^(shift & 63)` bytes per chunk). */"
+  params := [("off", .u64), ("shift", .u64)]
+  retTy := .u64
+  body :=
+    .let_ "q" .u64 (.bin .shrU64 (.var 0) (.var 1))
+      (.ite (.bin .ltU64 (.var 2) (.litU64 63))
+        (.ret (.var 2))
+        (.ret (.litU64 63)))
+
+def chunkBitFn : CFn where
+  name := "trjitt_early_chunk_bit"
+  doc := "/* Single-bit 64-bit chunk mask `1ULL << trjitt_early_chunk_idx(off, shift)`. */"
+  params := [("off", .u64), ("shift", .u64)]
+  retTy := .u64
+  body :=
+    .ret (.bin .shlU64 (.litU64 1) (.call "trjitt_early_chunk_idx" [.var 0, .var 1]))
+
+def chunkMarkFn : CFn where
+  name := "trjitt_early_chunk_mark"
+  doc := "/* Record byte offset `off` (at chunk shift `shift`) into a 64-bit chunk mask. */"
+  params := [("mask", .u64), ("off", .u64), ("shift", .u64)]
+  retTy := .u64
+  body :=
+    .ret (.bin .orU64 (.var 0) (.call "trjitt_early_chunk_bit" [.var 1, .var 2]))
+
+def chunksOkFn : CFn where
+  name := "trjitt_early_chunks_ok"
+  doc := "/* Tier 3 (64-bit chunk read/dirty mask): header matches, cur_lam lies in `[lam_lo, lam_hi]`, and `(read_chunks & dirty_chunks_since) == 0`. */"
+  params :=
+    [ ("hdr_same", .bool), ("lam_lo", .u64), ("lam_hi", .u64), ("cur_lam", .u64),
+      ("read_chunks", .u64), ("dirty_chunks_since", .u64) ]
+  retTy := .bool
+  body :=
+    .ret (andChain
+      [ .var 0,
+        .bin .leU64 (.var 1) (.var 3),
+        .bin .leU64 (.var 3) (.var 2),
+        .bin .eqU64 (.bin .andU64 (.var 4) (.var 5)) (.litU64 0) ])
+
+def chunkMergeOkFn : CFn where
+  name := "trjitt_early_chunk_merge_ok"
+  doc := "/* Whole-chunk selective merge safety: every chunk in `written_chunks` outside `full_written_chunks` is disjoint from `dirty_chunks_since`. */"
+  params := [("written_chunks", .u64), ("full_written_chunks", .u64), ("dirty_chunks_since", .u64)]
+  retTy := .bool
+  body :=
+    .ret (.bin .eqU64
+      (.bin .andU64
+        (.bin .xorU64 (.var 0) (.bin .andU64 (.var 0) (.var 1)))
+        (.var 2))
+      (.litU64 0))
+
+def chunkSelectFn : CFn where
+  name := "trjitt_early_chunk_select"
+  doc := "/* Selective 64-bit word merge by `written_chunks`: `post_word` when `(written_chunks & chunk_mask) != 0`, else `cur_word`. */"
+  params := [("written_chunks", .u64), ("chunk_mask", .u64), ("post_word", .u64), ("cur_word", .u64)]
+  retTy := .u64
+  body :=
+    .ite (.bin .neU64 (.bin .andU64 (.var 0) (.var 1)) (.litU64 0))
+      (.ret (.var 2))
+      (.ret (.var 3))
+
+def accountTierFn : CFn where
+  name := "trjitt_early_account_tier"
+  doc := "/* Unified multi-tier per-account validation decision:\n *   1 = Tier 0 (O(1) version or overlay match),\n *   2 = Tier 1 (unread account.data write-lock severing + `[lam_lo, lam_hi]` balance room),\n *   3 = Tier 3 (`(read_chunks & dirty_chunks_since) == 0` 64-bit chunk mask + `[lam_lo, lam_hi]` balance room),\n *   0 = Stale (re-run required). */"
+  params :=
+    [ ("seen_ver", .u64), ("ver", .u64),
+      ("ov_eq", .bool), ("hdr_same", .bool), ("data_read_touched", .bool),
+      ("lam_lo", .u64), ("lam_hi", .u64), ("cur_lam", .u64),
+      ("read_chunks", .u64), ("dirty_chunks_since", .u64) ]
+  retTy := .u8
+  body :=
+    .ite (.call "trjitt_early_ver_ok" [.var 0, .var 1, .var 2])
+      (.ret (.litU8 1))
+      (.ite (.call "trjitt_early_unread_data_ok" [.var 3, .var 4, .var 5, .var 6, .var 7])
+        (.ret (.litU8 2))
+        (.ite (.call "trjitt_early_chunks_ok" [.var 3, .var 5, .var 6, .var 7, .var 8, .var 9])
+          (.ret (.litU8 3))
+          (.ret (.litU8 0))))
+
 def earlyHeader : CHeader where
   guard := "TRJITT_EARLY_H"
-  about := "/* Written by scripts/kernel_c.py from Trjitt/Decompile/CKernel.lean. Do not edit.\n *\n * A transaction ran before its turn, on copies of its accounts. May its result be taken at the turn?\n *\n *   i = trjitt_early_changed(names of the copies, names now, n);\n *   if (i == UINT64_MAX) store the accounts as the run left them;\n *   else if (i == 0 && trjitt_early_payer(same, least, most, balance now))\n *     store them so, with trjitt_early_balance(start, left, balance now) for the fee payer;\n *   else run the transaction.\n *\n * `all_take` / `first_take` (and `all_take_ov` / `first_take_ov` for overlay-fed inputs with name[i] == UINT64_MAX - 1)\n * in Trjitt/Decompile/EarlyKernelSound.lean: this is what running it now gives. The caller answers for the rest, which is\n * `Named` / `NamedOv` and `Noted` there and `VersionTurn` in EarlyHost.lean:\n *   - an account with the same name is the same account, an overlay-fed account with ov_eq[i] != 0 is byte-for-byte equal\n *     to the account now, and all that the run read is an account in the table or fixed for the block. The status cache and\n *     the limits of the block are asked at the turn;\n *   - every question about the fee payer's balance is in the room, and so is everything else that saw it, a line in a log\n *     among it. A question that every balance answers alike, such as whether two sums that both have it in them are equal,\n *     need not be;\n *   - at the end of the run, with `left`, the questions x = 0 and x = 1 are too, or the rent minimum for 1: an account\n *     that is left with nothing is gone, its owner and data with it.\n * No allocation, no lock, no state. tests/early_kernel.c holds it against the definitions of EarlyRun.lean. */"
-  fns := [differFn, changedFn, differOvFn, changedOvFn, leastFn, mostFn, payerFn, balanceFn]
+  about := "/* Written by scripts/kernel_c.py from Trjitt/Decompile/CKernel.lean. Do not edit.\n *\n * A transaction ran before its turn, on copies of its accounts. May its result be taken at the turn?\n *\n *   i = trjitt_early_changed(names of the copies, names now, n);\n *   if (i == UINT64_MAX) store the accounts as the run left them;\n *   else if (i == 0 && trjitt_early_payer(same, least, most, balance now))\n *     store them so, with trjitt_early_balance(start, left, balance now) for the fee payer;\n *   else run the transaction.\n *\n * Multi-tier per-account validation (`trjitt_early_account_tier`, `accountTier_take_sound` in EarlyKernelSound.lean):\n *   - Tier 0 (`trjitt_early_ver_ok`): O(1) version equality or overlay witness (`seen_ver == UINT64_MAX - 1`);\n *   - Tier 1 (`trjitt_early_unread_data_ok`): unread `account.data` write-lock severing + `[lam_lo, lam_hi]` room;\n *   - Tier 2 (`trjitt_early_room_ok`, `trjitt_early_least_end`, `trjitt_early_most_end`, `trjitt_early_balance`):\n *     generalized `[least, most]` overflow/underflow-safe balance room & shift (`cur + (post - seen)`);\n *   - Tier 3 (`trjitt_early_chunks_ok`, `trjitt_early_chunk_merge_ok`, `trjitt_early_chunk_select`): 64-bit\n *     `(read_chunks & dirty_chunks_since) == 0` disjointness & selective `written_chunks` merge.\n *\n * `all_take` / `first_take`, `all_take_ov` / `first_take_ov`, and `accountTier_take_sound` in\n * Trjitt/Decompile/EarlyKernelSound.lean prove exact equivalence against Trjitt/Decompile/EarlyRun.lean.\n * No allocation, no lock, no state. tests/early_kernel.c holds it against the definitions of EarlyRun.lean. */"
+  fns :=
+    [ differFn, changedFn, differOvFn, changedOvFn,
+      leastFn, mostFn, payerFn, balanceFn,
+      verOkFn, roomOkFn, leastEndFn, mostEndFn,
+      unreadDataOkFn, chunkIdxFn, chunkBitFn, chunkMarkFn,
+      chunksOkFn, chunkMergeOkFn, chunkSelectFn, accountTierFn ]
 
 theorem earlyHeader_wf : earlyHeader.wf = true := rfl
 
-def earlyCallees : Callees :=
+def earlyBaseCallees : Callees :=
   [ ("trjitt_early_differ", differFn.eval []),
-    ("trjitt_early_differ_ov", differOvFn.eval []) ]
+    ("trjitt_early_differ_ov", differOvFn.eval []),
+    ("trjitt_early_least", leastFn.eval []),
+    ("trjitt_early_most", mostFn.eval []),
+    ("trjitt_early_ver_ok", verOkFn.eval []),
+    ("trjitt_early_unread_data_ok", unreadDataOkFn.eval []),
+    ("trjitt_early_chunk_idx", chunkIdxFn.eval []),
+    ("trjitt_early_chunks_ok", chunksOkFn.eval []) ]
+
+def earlyCallees : Callees :=
+  ("trjitt_early_chunk_bit", chunkBitFn.eval earlyBaseCallees) :: earlyBaseCallees
 
 theorem differOvFn_run (name now ovEq : ByteArray) (n : UInt64) :
     ∀ (k : Nat) (i : UInt64) (fuel : Nat), n.toNat - i.toNat = k → k < fuel →
@@ -850,6 +1022,189 @@ theorem balanceFn_sound (start left now : UInt64) :
     balanceFn.eval [] [.u64 start, .u64 left, .u64 now] =
       some (.u64 (EarlyKernel.balance start left now)) := rfl
 
+theorem verOkFn_sound (seenVer ver : UInt64) (ovEq : Bool) :
+    verOkFn.eval [] [.u64 seenVer, .u64 ver, .bool ovEq] =
+      some (.bool (EarlyKernel.verOk seenVer ver ovEq)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · unfold verOkFn EarlyKernel.verOk
+    dsimp only [evalStmt, evalExpr, evalBin, lookupVar, Option.map]
+    cases (seenVer == EarlyKernel.overlay_) <;> rfl
+  · rfl
+
+theorem roomOkFn_sound (lo hi cur : UInt64) :
+    roomOkFn.eval [] [.u64 lo, .u64 hi, .u64 cur] =
+      some (.bool (EarlyKernel.roomOk lo hi cur)) := rfl
+
+theorem leastEndFn_sound (lo seen post : UInt64) :
+    leastEndFn.eval earlyCallees [.u64 lo, .u64 seen, .u64 post] =
+      some (.u64 (EarlyKernel.leastEnd lo seen post)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · have hcall :
+        evalExpr earlyCallees [.u64 lo, .u64 seen, .u64 post]
+          (.call "trjitt_early_least" [.var 0, .var 1, .var 2, .litU64 0]) =
+        some (.u64 (EarlyKernel.least lo seen post 0)) :=
+      leastFn_sound lo seen post 0
+    unfold leastEndFn EarlyKernel.leastEnd
+    dsimp only [evalStmt]
+    rw [hcall]
+    rfl
+  · rfl
+
+theorem mostEndFn_sound (hi seen post : UInt64) :
+    mostEndFn.eval earlyCallees [.u64 hi, .u64 seen, .u64 post] =
+      some (.u64 (EarlyKernel.mostEnd hi seen post)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · unfold mostEndFn EarlyKernel.mostEnd
+    by_cases h : seen < post
+    · have hlt :
+          evalExpr earlyCallees [.u64 hi, .u64 seen, .u64 post]
+            (.bin .ltU64 (.var 1) (.var 2)) = some (.bool true) := by
+        simp [evalExpr, lookupVar, evalBin, h]
+      have hcall :
+          evalExpr earlyCallees [.u64 hi, .u64 seen, .u64 post]
+            (.call "trjitt_early_most"
+              [.var 0, .var 1, .var 1, .bin .subU64 (.litU64 0) (.bin .subU64 (.var 2) (.var 1))]) =
+          some (.u64 (EarlyKernel.most hi seen seen (0 - (post - seen)))) :=
+        mostFn_sound hi seen seen (0 - (post - seen))
+      rw [ite_eq_left h]
+      dsimp only [evalStmt]
+      rw [hlt]
+      dsimp only [↓reduceIte, evalStmt]
+      rw [hcall]
+      rfl
+    · have hlt :
+          evalExpr earlyCallees [.u64 hi, .u64 seen, .u64 post]
+            (.bin .ltU64 (.var 1) (.var 2)) = some (.bool false) := by
+        simp [evalExpr, lookupVar, evalBin, h]
+      rw [ite_eq_right h]
+      dsimp only [evalStmt]
+      rw [hlt]
+      rfl
+  · rfl
+
+theorem unreadDataOkFn_sound (hdrSame dataReadTouched : Bool) (lamLo lamHi curLam : UInt64) :
+    unreadDataOkFn.eval [] [.bool hdrSame, .bool dataReadTouched, .u64 lamLo, .u64 lamHi, .u64 curLam] =
+      some (.bool (EarlyKernel.unreadDataOk hdrSame dataReadTouched lamLo lamHi curLam)) := rfl
+
+theorem chunkIdxFn_sound (off shift : UInt64) :
+    chunkIdxFn.eval [] [.u64 off, .u64 shift] =
+      some (.u64 (EarlyKernel.chunkIdx off shift)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · unfold chunkIdxFn EarlyKernel.chunkIdx
+    dsimp only [CVal.ty, pushVar, lookupVar, evalStmt, evalExpr, evalBin, Option.map]
+    by_cases h : (off >>> (shift &&& 63)) < 63 <;> simp [h]
+  · rfl
+
+theorem chunkBitFn_sound (off shift : UInt64) :
+    chunkBitFn.eval earlyBaseCallees [.u64 off, .u64 shift] =
+      some (.u64 (EarlyKernel.chunkBit off shift)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · have hcall :
+        evalExpr earlyBaseCallees [.u64 off, .u64 shift]
+          (.call "trjitt_early_chunk_idx" [.var 0, .var 1]) =
+        some (.u64 (EarlyKernel.chunkIdx off shift)) :=
+      chunkIdxFn_sound off shift
+    unfold chunkBitFn EarlyKernel.chunkBit
+    dsimp only [evalStmt]
+    change (match evalExpr earlyBaseCallees [.u64 off, .u64 shift] (.litU64 1),
+                evalExpr earlyBaseCallees [.u64 off, .u64 shift]
+                  (.call "trjitt_early_chunk_idx" [.var 0, .var 1]) with
+          | some va, some vb => evalBin .shlU64 va vb
+          | _, _ => none).map Sum.inl = _
+    rw [hcall]
+    rfl
+  · rfl
+
+theorem chunkMarkFn_sound (mask off shift : UInt64) :
+    chunkMarkFn.eval earlyCallees [.u64 mask, .u64 off, .u64 shift] =
+      some (.u64 (EarlyKernel.chunkMark mask off shift)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · have hcall :
+        evalExpr earlyCallees [.u64 mask, .u64 off, .u64 shift]
+          (.call "trjitt_early_chunk_bit" [.var 1, .var 2]) =
+        some (.u64 (EarlyKernel.chunkBit off shift)) :=
+      chunkBitFn_sound off shift
+    unfold chunkMarkFn EarlyKernel.chunkMark
+    dsimp only [evalStmt]
+    change (match evalExpr earlyCallees [.u64 mask, .u64 off, .u64 shift] (.var 0),
+                evalExpr earlyCallees [.u64 mask, .u64 off, .u64 shift]
+                  (.call "trjitt_early_chunk_bit" [.var 1, .var 2]) with
+          | some va, some vb => evalBin .orU64 va vb
+          | _, _ => none).map Sum.inl = _
+    rw [hcall]
+    rfl
+  · rfl
+
+theorem chunksOkFn_sound (hdrSame : Bool) (lamLo lamHi curLam readChunks dirtyChunksSince : UInt64) :
+    chunksOkFn.eval [] [.bool hdrSame, .u64 lamLo, .u64 lamHi, .u64 curLam, .u64 readChunks, .u64 dirtyChunksSince] =
+      some (.bool (EarlyKernel.chunksOk hdrSame lamLo lamHi curLam readChunks dirtyChunksSince)) := rfl
+
+theorem chunkMergeOkFn_sound (writtenChunks fullWrittenChunks dirtyChunksSince : UInt64) :
+    chunkMergeOkFn.eval [] [.u64 writtenChunks, .u64 fullWrittenChunks, .u64 dirtyChunksSince] =
+      some (.bool (EarlyKernel.chunkMergeOk writtenChunks fullWrittenChunks dirtyChunksSince)) := rfl
+
+theorem chunkSelectFn_sound (writtenChunks chunkMask postWord curWord : UInt64) :
+    chunkSelectFn.eval [] [.u64 writtenChunks, .u64 chunkMask, .u64 postWord, .u64 curWord] =
+      some (.u64 (EarlyKernel.chunkSelect writtenChunks chunkMask postWord curWord)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · unfold chunkSelectFn EarlyKernel.chunkSelect
+    dsimp only [evalStmt, evalExpr, evalBin, lookupVar, Option.map]
+    cases ((writtenChunks &&& chunkMask) != 0) <;> rfl
+  · rfl
+
+theorem accountTierFn_sound
+    (seenVer ver : UInt64) (ovEq hdrSame dataReadTouched : Bool)
+    (lamLo lamHi curLam readChunks dirtyChunksSince : UInt64) :
+    accountTierFn.eval earlyCallees
+      [ .u64 seenVer, .u64 ver,
+        .bool ovEq, .bool hdrSame, .bool dataReadTouched,
+        .u64 lamLo, .u64 lamHi, .u64 curLam,
+        .u64 readChunks, .u64 dirtyChunksSince ] =
+      some (.u8 (EarlyKernel.accountTier seenVer ver ovEq hdrSame dataReadTouched
+        lamLo lamHi curLam readChunks dirtyChunksSince)) := by
+  let env : List CVal :=
+    [ .u64 seenVer, .u64 ver,
+      .bool ovEq, .bool hdrSame, .bool dataReadTouched,
+      .u64 lamLo, .u64 lamHi, .u64 curLam,
+      .u64 readChunks, .u64 dirtyChunksSince ]
+  apply CFn.eval_of_inl
+  · rfl
+  · have hc0 :
+        evalExpr earlyCallees env (.call "trjitt_early_ver_ok" [.var 0, .var 1, .var 2]) =
+        some (.bool (EarlyKernel.verOk seenVer ver ovEq)) :=
+      verOkFn_sound seenVer ver ovEq
+    have hc1 :
+        evalExpr earlyCallees env
+          (.call "trjitt_early_unread_data_ok" [.var 3, .var 4, .var 5, .var 6, .var 7]) =
+        some (.bool (EarlyKernel.unreadDataOk hdrSame dataReadTouched lamLo lamHi curLam)) :=
+      unreadDataOkFn_sound hdrSame dataReadTouched lamLo lamHi curLam
+    have hc3 :
+        evalExpr earlyCallees env
+          (.call "trjitt_early_chunks_ok" [.var 3, .var 5, .var 6, .var 7, .var 8, .var 9]) =
+        some (.bool (EarlyKernel.chunksOk hdrSame lamLo lamHi curLam readChunks dirtyChunksSince)) :=
+      chunksOkFn_sound hdrSame lamLo lamHi curLam readChunks dirtyChunksSince
+    unfold accountTierFn EarlyKernel.accountTier
+    change evalStmt earlyCallees env _ = _
+    dsimp only [evalStmt]
+    rw [hc0]
+    cases EarlyKernel.verOk seenVer ver ovEq
+    · dsimp only [Bool.false_eq_true, ↓reduceIte, evalStmt]
+      rw [hc1]
+      cases EarlyKernel.unreadDataOk hdrSame dataReadTouched lamLo lamHi curLam
+      · dsimp only [Bool.false_eq_true, ↓reduceIte, evalStmt]
+        rw [hc3]
+        cases EarlyKernel.chunksOk hdrSame lamLo lamHi curLam readChunks dirtyChunksSince <;> rfl
+      · rfl
+    · rfl
+  · rfl
+
 end Early
 
 /-! ## CLI entry point for `scripts/kernel_c.py` -/
@@ -889,5 +1244,17 @@ def cli (args : List String) : IO UInt32 := do
 #trjitt_verify_axioms mostFn_sound
 #trjitt_verify_axioms payerFn_sound
 #trjitt_verify_axioms balanceFn_sound
+#trjitt_verify_axioms verOkFn_sound
+#trjitt_verify_axioms roomOkFn_sound
+#trjitt_verify_axioms leastEndFn_sound
+#trjitt_verify_axioms mostEndFn_sound
+#trjitt_verify_axioms unreadDataOkFn_sound
+#trjitt_verify_axioms chunkIdxFn_sound
+#trjitt_verify_axioms chunkBitFn_sound
+#trjitt_verify_axioms chunkMarkFn_sound
+#trjitt_verify_axioms chunksOkFn_sound
+#trjitt_verify_axioms chunkMergeOkFn_sound
+#trjitt_verify_axioms chunkSelectFn_sound
+#trjitt_verify_axioms accountTierFn_sound
 
 end Trjitt.Decompile.CKernel

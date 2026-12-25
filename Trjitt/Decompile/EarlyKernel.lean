@@ -78,4 +78,76 @@ def payer (same : Bool) (lo hi balance : UInt64) : Bool := same && lo ≤ balanc
 @[export trjitt_early_balance]
 def balance (start left now : UInt64) : UInt64 := now + (left - start)
 
+/-! ## Multi-tier per-account validation and selective chunk commit -/
+
+/-- Tier 0 (`O(1)`): exact committed version match, or uncommitted overlay content witness (`seenVer == overlay_`). -/
+@[export trjitt_early_ver_ok]
+def verOk (seenVer ver : UInt64) (ovEq : Bool) : Bool :=
+  if seenVer == overlay_ then ovEq else seenVer == ver
+
+/-- Tier 2: generalized `[lo, hi]` balance or accumulator room check (`lamports` or SPL Token `u64 amount` at offset 64). -/
+@[export trjitt_early_room_ok]
+def roomOk (lo hi cur : UInt64) : Bool :=
+  lo ≤ cur && cur ≤ hi
+
+/-- Close a balance room's lower bound against `u64` underflow for net debit `seen -> post`. -/
+@[export trjitt_early_least_end]
+def leastEnd (lo seen post : UInt64) : UInt64 :=
+  least lo seen post 0
+
+/-- Close a balance room's upper bound against `u64` overflow for net credit `seen -> post`. -/
+@[export trjitt_early_most_end]
+def mostEnd (hi seen post : UInt64) : UInt64 :=
+  if seen < post then most hi seen seen (0 - (post - seen)) else hi
+
+/-- Tier 1 (unread data write-lock severing): header `(owner, exec, data_len)` matches, `account.data` was never read (`!dataReadTouched`), and `curLam` lies in `[lamLo, lamHi]`. -/
+@[export trjitt_early_unread_data_ok]
+def unreadDataOk (hdrSame dataReadTouched : Bool) (lamLo lamHi curLam : UInt64) : Bool :=
+  hdrSame && !dataReadTouched && lamLo ≤ curLam && curLam ≤ lamHi
+
+/-- Clamped chunk index `0..63` of byte offset `off` at power-of-two chunk shift `shift` (`2^(shift & 63)` bytes per chunk; offsets in chunk 63 or above map to bit 63). -/
+@[export trjitt_early_chunk_idx]
+def chunkIdx (off shift : UInt64) : UInt64 :=
+  let q := off >>> (shift &&& 63)
+  if q < 63 then q else 63
+
+/-- Single-bit 64-bit chunk mask `1ULL << chunkIdx(off, shift)`. -/
+@[export trjitt_early_chunk_bit]
+def chunkBit (off shift : UInt64) : UInt64 :=
+  (1 : UInt64) <<< (chunkIdx off shift &&& 63)
+
+/-- Record byte offset `off` (at chunk shift `shift`) into a 64-bit chunk mask (`mask | chunkBit(off, shift)`). -/
+@[export trjitt_early_chunk_mark]
+def chunkMark (mask off shift : UInt64) : UInt64 :=
+  mask ||| chunkBit off shift
+
+/-- Tier 3 (64-bit chunk read/dirty mask): header matches, `curLam` lies in `[lamLo, lamHi]`, and no read data chunk was dirtied since `seenVer` (`(readChunks & dirtyChunksSince) == 0`). -/
+@[export trjitt_early_chunks_ok]
+def chunksOk (hdrSame : Bool) (lamLo lamHi curLam readChunks dirtyChunksSince : UInt64) : Bool :=
+  hdrSame && lamLo ≤ curLam && curLam ≤ lamHi && (readChunks &&& dirtyChunksSince) == 0
+
+/-- Whole-chunk selective merge safety: every chunk in `writtenChunks` outside `fullWrittenChunks` is disjoint from `dirtyChunksSince`. -/
+@[export trjitt_early_chunk_merge_ok]
+def chunkMergeOk (writtenChunks fullWrittenChunks dirtyChunksSince : UInt64) : Bool :=
+  ((writtenChunks ^^^ (writtenChunks &&& fullWrittenChunks)) &&& dirtyChunksSince) == 0
+
+/-- Selective 64-bit word choice by `writtenChunks`: `postWord` when `(writtenChunks & chunkMask) != 0`, else `curWord`. -/
+@[export trjitt_early_chunk_select]
+def chunkSelect (writtenChunks chunkMask postWord curWord : UInt64) : UInt64 :=
+  if (writtenChunks &&& chunkMask) != 0 then postWord else curWord
+
+/-- Unified multi-tier per-account validation decision:
+    - `1`: Tier 0 (`O(1)` exact version or overlay match),
+    - `2`: Tier 1 (unread `account.data` write-lock severing + `[lamLo, lamHi]` balance room),
+    - `3`: Tier 3 (`(readChunks & dirtyChunksSince) == 0` 64-bit chunk mask + `[lamLo, lamHi]` balance room),
+    - `0`: Stale (re-run required). -/
+@[export trjitt_early_account_tier]
+def accountTier
+    (seenVer ver : UInt64) (ovEq hdrSame dataReadTouched : Bool)
+    (lamLo lamHi curLam readChunks dirtyChunksSince : UInt64) : UInt8 :=
+  if verOk seenVer ver ovEq then 1
+  else if unreadDataOk hdrSame dataReadTouched lamLo lamHi curLam then 2
+  else if chunksOk hdrSame lamLo lamHi curLam readChunks dirtyChunksSince then 3
+  else 0
+
 end Trjitt.Decompile.EarlyKernel

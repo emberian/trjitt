@@ -31,6 +31,7 @@ def rdTape : RM FissionTape := do
   let calls ← many ncall do
     let kind ← rdN
     let seeds ← rdN
+    let mask ← rdN
     let derive ← match kind with
       | 0 => pure none
       | 1 => pure (some (true, seeds))
@@ -45,7 +46,10 @@ def rdTape : RM FissionTape := do
     let nout ← rdN
     let ins ← many ni do return (← rd, ← rdW, ← rdN)
     let outs ← many nout do return (← rd, ← rdW)
-    return { prog, entry, r10, ownLo, regs, ins, outs, derive }
+    if derive.isSome then return { prog, entry, r10, ownLo, regs, ins, outs, derive }
+    -- an output at an address up to 5 is what the callee leaves in that register; those come last
+    return { prog, entry, r10, ownLo, regs, ins, outs := outs.filter (5 < ·.1), derive
+             rets := ((outs.filter (·.1 ≤ 5)).map (·.1.toUInt8)).toList, unread := (List.range 5).filter mask.testBit }
   let ros ← many nro rdN
   return { consts, ops, calls, ros }
 

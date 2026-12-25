@@ -721,8 +721,23 @@ def cond (w32 : Bool) (c : JmpCond) (a b : Atom) : TM Atom := do
   | .slt => bin .lts a b
   | .sle => bin .les a b
 
+/-- It gives a value whatever its operands are. -/
+def neverFaults (w32 : Bool) (op : AluOp) : Bool :=
+  !(isDiv op || (w32 && (op == .uhmul || op == .shmul || op == .hor64)))
+
+/-- The register that an instruction sets to something that is not known, for it cannot fail and what it computes from is not known. -/
+def blurs (τ : XSt) : Insn → Option Reg
+  | .alu64Imm op d _ => if op ≠ .mov ∧ neverFaults false op = true ∧ τ.regs.getD d.toNat none = none then some d else none
+  | .alu32Imm op d _ => if op ≠ .mov ∧ neverFaults true op = true ∧ τ.regs.getD d.toNat none = none then some d else none
+  | .alu64Reg op d s => if neverFaults false op = true ∧ ((op ≠ .mov ∧ τ.regs.getD d.toNat none = none) ∨ τ.regs.getD s.toNat none = none) then some d else none
+  | .alu32Reg op d s => if neverFaults true op = true ∧ ((op ≠ .mov ∧ τ.regs.getD d.toNat none = none) ∨ τ.regs.getD s.toNat none = none) then some d else none
+  | _ => none
+
 /-- An instruction that only computes, on registers alone. -/
 def aluStep (F : FEnv) (i : Insn) (τ : XSt) : TM XSt :=
+  match blurs τ i with
+  | some d => pure { τ with regs := τ.regs.set! d.toNat none }
+  | none =>
   match i with
   | .alu64Imm op d imm => do
     if op = .mov then return τ.put d (.k (sext32To64 imm))
@@ -810,12 +825,16 @@ def sameIns (F : FEnv) (τ : XSt) (c : CanonCall) : List Nat → TM Bool
           let x ← word F cs
           if x = c.ins[i]! then sameIns F τ c l else pure false
 
+/-- The registers `as` hold the call's arguments `rs`, but for those that it does not use. -/
+def argsAre (un : List Nat) (rs : List Atom) (as : List (Option Atom)) : Bool :=
+  (List.range 5).all fun i => un.contains i || decide (as.getD i none = some (rs.getD i (.k 0)))
+
 /-- The tape's call this one is, if it is one. -/
 def findCall (F : FEnv) (τ : XSt) (tgt : Nat) (r10 : UInt64) (args : List (Option Atom)) : Nat → TM (Option Nat)
   | 0 => pure none
   | j + 1 =>
     let c := F.X.calls[j]!
-    if c.spec.derive = none ∧ c.spec.entry = tgt ∧ c.spec.prog = F.pi ∧ c.spec.r10 = r10 ∧ c.regs.toList.map some = args ∧ c.ins.size = c.spec.ins.size then do
+    if c.spec.derive = none ∧ c.spec.entry = tgt ∧ c.spec.prog = F.pi ∧ c.spec.r10 = r10 ∧ argsAre c.spec.unread c.regs.toList args = true ∧ c.ins.size = c.spec.ins.size then do
       if ← sameIns F τ c (List.range c.spec.ins.size) then return some j
       findCall F τ tgt r10 args j
     else findCall F τ tgt r10 args j
@@ -908,10 +927,6 @@ def absStore (C : CalleeEnv) (A : Abs) (va : UInt64) (w : MemWidth) (v : AV) : O
       some (some { A with c := match w, v with | .b8, .const x => if C.fine = false ∨ 0x100000000 ≤ x then (va, x) :: c else c | _, _ => c })
     else none
   | some false => some (some A)
-
-/-- It gives a value whatever its operands are. -/
-def neverFaults (w32 : Bool) (op : AluOp) : Bool :=
-  !(isDiv op || (w32 && (op == .uhmul || op == .shmul || op == .hor64)))
 
 def absAlu (ver : Version) (w32 imm : Bool) (op : AluOp) (a b : AV) : Option (Option AV) :=
   if b = .undef ∨ (op ≠ .mov ∧ a = .undef) then
@@ -1037,7 +1052,7 @@ def succsOf (C : CalleeEnv) (d pc : Nat) (A : Abs) : Insn → Option (List Stand
     | _ => none
   | .exit =>
     match A.k with
-    | [] => if A.reg 0 = .undef ∧ C.quiet = false then none else some []
+    | [] => if (A.reg 0 = .undef ∧ C.quiet = false) ∨ (C.spec.rets.any fun r => decide (A.reg r = .undef)) = true then none else some []
     | q :: k => some [(d - 1, q.pc, A.back q k)]
   | .callSyscall _ | .callReg _ => some []
 
@@ -1120,18 +1135,29 @@ def cellsOk (C : CalleeEnv) : Bool :=
     ins.all (fun q => (cellAt C q).isSome) && decide (outs.Pairwise fun p q => cellsApart C p q = true) &&
     ins.all fun p => outs.all fun q => p = q ∨ cellsApart C p q
 
-def avOf (args : List Atom) (i : Nat) : AV :=
+def avOf (un : List Nat) (args : List Atom) (i : Nat) : AV :=
+  if un.contains i then .undef else
   match args.getD i (.k 0) with
   | .k v => .const v
   | .v _ => .defd
 
+/-- Only `r1 .. r5` are results: the others a call gives back. -/
+def retsOk (c : CallSpec) : Bool := c.rets.all fun r => decide (1 ≤ r.toNat ∧ r.toNat ≤ 5)
+
 /-- The callee does in the program what its re-run does. -/
 def calleeOk (C : CalleeEnv) (args : List Atom) : Bool :=
-  let A : Abs := { r := [.undef, avOf args 0, avOf args 1, avOf args 2, avOf args 3, avOf args 4, .undef, .undef, .undef, .undef, .const C.spec.r10] }
+  let A : Abs := { r := [.undef, avOf C.spec.unread args 0, avOf C.spec.unread args 1, avOf C.spec.unread args 2, avOf C.spec.unread args 3, avOf C.spec.unread args 4, .undef, .undef, .undef, .undef, .const C.spec.r10] }
   let k := standKey C (0, C.spec.entry, A)
   -- a tick array's search has more than 100,000 ways through it; told apart more finely (`fine`) they are too many
   let m := explore C (if C.fine then 40000 else 200000) [k] (({} : Stands).insert k A)
-  m[k]?.any (fun B => A.le B) && closed C m && cellsOk C && args.length = 5
+  m[k]?.any (fun B => A.le B) && closed C m && cellsOk C && args.length = 5 && retsOk C.spec
+
+/-- The registers `l` get the tape's values from number `i` on. -/
+def putRets (i : Nat) : List Reg → Array (Option Atom) → TM (Array (Option Atom))
+  | [], rs => pure rs
+  | r :: l, rs => do
+    let x ← node (.raw i)
+    putRets (i + 1) l (rs.set! r.toNat (some x))
 
 def applyCall (F : FEnv) (τ : XSt) (j : Nat) : TM XSt := do
   let c := F.X.calls[j]!
@@ -1144,9 +1170,10 @@ def applyCall (F : FEnv) (τ : XSt) (j : Nat) : TM XSt := do
     stk0 := min τ.stk0 own }
   let τ ← putOuts F c.at' (List.range c.spec.outs.size) τ
   let r0 ← node (.raw c.at')
-  let k ← node (.raw (c.at' + 1 + c.spec.outs.size))
+  let k ← node (.raw (c.at' + 1 + c.spec.nres))
   let rs := (List.range 6).foldl (fun a i => a.set! i none) τ.regs
-  return { τ with regs := rs.set! 0 (if quiet then none else some r0), pc := τ.pc + 1, used := τ.used + 1, calls := k :: τ.calls }
+  let rs ← putRets (c.at' + 1 + c.spec.outs.size) c.spec.rets (rs.set! 0 (if quiet then none else some r0))
+  return { τ with regs := rs, pc := τ.pc + 1, used := τ.used + 1, calls := k :: τ.calls }
 where
   /-- The callee's results, in its caller's cells. -/
   putOuts (F : FEnv) (at' : Nat) : List Nat → XSt → TM XSt

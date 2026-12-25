@@ -53,13 +53,14 @@ export PATHS_UNPROVED=${PATHS_UNPROVED:-2} CALLS_UNPROVED=${CALLS_UNPROVED:-2}
 # Paths recorded anew and proved, then their certificates changed, then the roles of their accounts.
 traces() {
   local certs=$OUT/certs; mkdir -p "$certs"; local f; mapfile -t f < <(fixtures)
-  TRJITT_FISSION_CERT_DUMP=$certs run_c path_store_conformance "$FISSION" "$TEST_ELF" 8 "${f[@]}"
+  TRJITT_FISSION_CERT_DUMP=$certs run_c path_store_conformance "$FISSION" "$TEST_ELF" 8 "${f[@]}" &&
+    PATHS_HOST=1 PATHS_NONCE=1 run_c path_store_conformance "$FISSION" "$TEST_ELF" 8 "$TEST_FIXTURES"/pumpswap/*.bin
 }
 shared_store() { # the store of a validator's tiles, with the memory they give it: paths of one structure must be joined there too
   PATHS_SHARED=1 PATHS_CODE_MIB=32 PATHS_JOINED=1 run_c path_store_conformance "$FISSION" "$TEST_ELF" 8 "$TEST_FIXTURES"/pumpswap/*.bin
 }
 certificates() { find "$OUT/certs" -name '*.cert' ! -name '*refused*' 2>/dev/null | sort; }
-mutations() { local k; mapfile -t k < <(certificates); [ ${#k[@]} -gt 0 ] || { echo "no certificate was written"; return 1; }; run_c fission_cert_mutations "" 42 "${k[@]:0:40}"; }
+mutations() { local k; mapfile -t k < <(certificates); [ ${#k[@]} -gt 0 ] || { echo "no certificate was written"; return 1; }; run_c fission_cert_mutations "" 45 "${k[@]:0:40}"; }
 roles() { local k f; mapfile -t k < <(certificates); mapfile -t f < <(fixtures); [ ${#k[@]} -gt 0 ] || { echo "no certificate was written"; return 1; }
   run_c account_roles_conformance "$FISSION" "$TEST_ELF" "${k[@]}" -- "${f[@]}"; }
 all_traces() { traces && mutations && roles; }

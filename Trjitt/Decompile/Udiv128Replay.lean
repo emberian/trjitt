@@ -268,6 +268,7 @@ structure Site (P : Prog) (c : CallSpec) (d : Nat) (ret : UInt64) : Prop where
   gaps : P.p.cfg.enableStackFrameGaps = false ∨
     P.p.cfg.stackFrameSize = 4096 ∧ (bump P.p).toNat = 8192 ∧ (c.ownLo.toNat - 0x200000000) % 8192 = 0
   size : c.outs.size = 4
+  rets : c.rets = []
   cells : ∀ i, i < 4 → ∃ j, cellIdx c.outs (ret + UInt64.ofNat (8 * i)) .b8 = some j
   each : ∀ j, j < 4 → ∃ i, i < 4 ∧ cellIdx c.outs (ret + UInt64.ofNat (8 * i)) .b8 = some j
 
@@ -388,7 +389,8 @@ theorem replay_divmod {s : Spec} (hc : CertIn (rerun P c iv) c.entry s) (hk : s.
     have e0 : RSt.mk c.entry #[0, rv.getD 0 0, rv.getD 1 0, rv.getD 2 0, rv.getD 3 0, rv.getD 4 0, 0, 0, 0, 0, c.r10] #[] {} (Array.replicate c.outs.size none) =
         rst #[] c.entry (callRegs c rv) ({}, Array.replicate c.outs.size none) := rfl
     rw [e0, hgo, show replayLimit - n = (replayLimit - n - 1) + 1 by omega, rrun, hend]
-    simp only [Option.map_some, Nat.zero_add, h1]
+    simp only [Option.map_some, Nat.zero_add, h1, h.rets, List.map_nil]
+    simp only [Array.append_empty]
     rfl
   · rw [← hcell i j hi hj]
     obtain ⟨x, hx⟩ := hsome j (by have := (cellIdx_spec hj).1; rw [h.size] at this; exact this)

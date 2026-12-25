@@ -38,7 +38,7 @@ def ndVal (Ps : Array Prog) (D : Dag) (M : Mem) (T : Nat → UInt64) : Nd → UI
   | .call c => match callVal Ps T c with | some r => r.2.1 | none => 0
   | .res k i => match D.nds[i]! with
     | .call c => match callVal Ps T c with
-      | some r => if k < c.outs.size then r.2.2.getD k 0 else r.1.toUInt64
+      | some r => if k < c.nres then r.2.2.getD k 0 else r.1.toUInt64
       | none => 0
     | _ => 0
   | .ro w a p => match (Ps[p]?).bind fun P => dataAt P w (T a) with | some v => v | none => 0
@@ -166,7 +166,7 @@ structure Stands (Ps : Array Prog) (D : Dag) (T : Nat → UInt64) (t : FissionTa
   vals : ∀ j, j < k → s.vals.getD j 0 = T (at! num j)
   suma : s.acca = total T m.a
   sumb : s.accb = total T m.b
-  cur  : ∀ j n, m.cur = some (j, n) → ∃ c c' r, t.calls[j]? = some c ∧ D.nds[n]! = .call c' ∧ c'.outs = c.outs ∧ callVal Ps T c' = some r ∧ s.outs = r.2.2 ∧ s.steps = r.1
+  cur  : ∀ j n, m.cur = some (j, n) → ∃ c c' r, t.calls[j]? = some c ∧ D.nds[n]! = .call c' ∧ c'.nres = c.nres ∧ callVal Ps T c' = some r ∧ s.outs = r.2.2 ∧ s.steps = r.1
 
 variable {T : Nat → UInt64} {t : FissionTape} {num : Num} {fs : List Fact}
 

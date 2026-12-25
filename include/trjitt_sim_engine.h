@@ -201,6 +201,8 @@ typedef struct TrjittSimCompiledIx {
  * it carries its limits and its fee in the header. */
 #define TRJITT_SIM_HOST_LIMITS 1U       /* `cu_limit` and `heap_bytes` are the limits */
 #define TRJITT_SIM_HOST_FEE    2U       /* the fee payer has paid already: nothing is charged or reported */
+#define TRJITT_SIM_HOST_NONCE  0x80000000U /* kept paths only (`trjitt_path_*`), with both others: the first instruction advances a durable nonce, and the host has done that:
+                                             * the accounts are as it left them. It still counts as an instruction and takes its units. */
 /* The message is no transaction but one instruction out of one, with whatever it calls: a program that is entered at
  * stack height `h` (1 for a transaction's own instruction, up to TRJITT_SIM_MAX_CPI_DEPTH), on accounts as they are then and
  * with the rights they have there. For one signature or more. */

@@ -382,6 +382,60 @@ theorem Sim.regsOnly (h : Sim F E c0 τ s) (hc : (charge E τ : Int) + 1 ≤ c0)
 
 /-! ## Arithmetic instructions -/
 
+/-- What `blurs` says is so: the instruction sets that register to some value and does nothing else. -/
+theorem blurs_step {i : Insn} {τ : XSt} {d : Reg} (h : blurs τ i = some d) (sys : SyscallHandler) (s : VmState) (h1 : s.pc < F.P.p.numSlots) (h2 : F.P.p.insns[s.pc]! = some i)
+    (h3 : ¬ s.cu ≤ 0) : ∃ v, stepInsn F.P.p sys s = .cont { s with pc := s.pc + 1, cu := s.cu - 1, regs := s.regs.set! d.toNat v } := by
+  cases i with
+  | alu64Imm op d' m =>
+    simp only [blurs] at h
+    split at h
+    · rename_i hh
+      cases h
+      obtain ⟨u, hu⟩ := neverFaults_sound (ver := F.P.p.version) (imm := true) (x := ({ s with cu := s.cu - 1 } : VmState).getReg d) (y := sext32To64 m) hh.2.1
+      refine ⟨u, ?_⟩
+      rw [stepInsn, if_neg h3, if_neg (Nat.not_le.mpr h1), h2]
+      simp only [Bool.false_eq_true, if_false] at hu
+      simp only [hu]
+      rfl
+    · cases h
+  | alu64Reg op d' q =>
+    simp only [blurs] at h
+    split at h
+    · rename_i hh
+      cases h
+      obtain ⟨u, hu⟩ := neverFaults_sound (ver := F.P.p.version) (imm := false) (x := ({ s with cu := s.cu - 1 } : VmState).getReg d) (y := ({ s with cu := s.cu - 1 } : VmState).getReg q) hh.1
+      refine ⟨u, ?_⟩
+      rw [stepInsn, if_neg h3, if_neg (Nat.not_le.mpr h1), h2]
+      simp only [Bool.false_eq_true, if_false] at hu
+      simp only [hu]
+      rfl
+    · cases h
+  | alu32Imm op d' m =>
+    simp only [blurs] at h
+    split at h
+    · rename_i hh
+      cases h
+      obtain ⟨u, hu⟩ := neverFaults_sound (ver := F.P.p.version) (imm := true) (x := ({ s with cu := s.cu - 1 } : VmState).getReg d) (y := sext32To64 m) hh.2.1
+      refine ⟨u, ?_⟩
+      rw [stepInsn, if_neg h3, if_neg (Nat.not_le.mpr h1), h2]
+      simp only [if_true] at hu
+      simp only [hu]
+      rfl
+    · cases h
+  | alu32Reg op d' q =>
+    simp only [blurs] at h
+    split at h
+    · rename_i hh
+      cases h
+      obtain ⟨u, hu⟩ := neverFaults_sound (ver := F.P.p.version) (imm := false) (x := ({ s with cu := s.cu - 1 } : VmState).getReg d) (y := ({ s with cu := s.cu - 1 } : VmState).getReg q) hh.1
+      refine ⟨u, ?_⟩
+      rw [stepInsn, if_neg h3, if_neg (Nat.not_le.mpr h1), h2]
+      simp only [if_true] at hu
+      simp only [hu]
+      rfl
+    · cases h
+  | _ => simp only [blurs, reduceCtorEq] at h
+
 theorem aluStep_spec (hX : XOk E F.X δ) (i : Insn) (τ : XSt) :
     Spec E (aluStep F i τ) fun τ' => ∃ rs, τ' = { τ with regs := rs } ∧ rs.size = τ.regs.size ∧
       ∀ (sys : SyscallHandler) (s : VmState), RegsRel E τ.regs s.regs → s.pc < F.P.p.numSlots → F.P.p.insns[s.pc]! = some i →
@@ -396,7 +450,12 @@ theorem aluStep_spec (hX : XOk E F.X δ) (i : Insn) (τ : XSt) :
       ⟨_, h sys s hr h1 h2 h3, hr.set _ fun a ha => by cases ha; rfl⟩⟩
   unfold aluStep
   split
-  · rename_i op d imm
+  · rename_i d hd
+    exact Spec.pure ⟨_, rfl, by simp, fun sys s hr h1 h2 h3 => by
+      obtain ⟨v, hv⟩ := blurs_step hd sys s h1 h2 h3
+      exact ⟨_, hv, hr.set _ fun a ha => by cases ha⟩⟩
+  split
+  · rename_i op d imm _
     split
     · rename_i hm
       subst hm
@@ -409,7 +468,7 @@ theorem aluStep_spec (hX : XOk E F.X δ) (i : Insn) (τ : XSt) :
       have hg : ({ s with cu := s.cu - 1 } : VmState).getReg d = a.val E := hr.get ha
       simp only [hg, hx]
       rfl
-  · rename_i op d r
+  · rename_i op d r _
     split
     · rename_i hm
       subst hm
@@ -426,7 +485,7 @@ theorem aluStep_spec (hX : XOk E F.X δ) (i : Insn) (τ : XSt) :
       have hg' : ({ s with cu := s.cu - 1 } : VmState).getReg r = b.val E := hr.get hb
       simp only [hg, hg', hx]
       rfl
-  · rename_i op d imm
+  · rename_i op d imm _
     split
     · rename_i hm
       subst hm
@@ -442,7 +501,7 @@ theorem aluStep_spec (hX : XOk E F.X δ) (i : Insn) (τ : XSt) :
       have hg : ({ s with cu := s.cu - 1 } : VmState).getReg d = a.val E := hr.get ha
       simp only [hg, hx]
       rfl
-  · rename_i op d r
+  · rename_i op d r _
     split
     · rename_i hm
       subst hm

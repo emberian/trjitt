@@ -379,8 +379,8 @@ theorem callsEval {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = 
     (hrun : trun Ps t M t.ops.toList { vals := t.consts } = some fin) (hT : E.T = fin.vals) {vals : Array Atom}
     (hn : vals.size = t.consts.size + t.ops.size) (hv : Canon E vals) {X : XEnv} (hX : X.calls = (callsOf t vals).toArray) :
     ∀ m, m < X.calls.size → ∃ k r0 outs, (X.calls[m]!.spec).eval Ps (X.calls[m]!.regs.map (Atom.val E)) (X.calls[m]!.ins.map (Atom.val E)) = some (k, r0, outs) ∧
-      E.T.getD X.calls[m]!.at' 0 = r0 ∧ (∀ i, i < X.calls[m]!.spec.outs.size → E.T.getD (X.calls[m]!.at' + 1 + i) 0 = outs.getD i 0) ∧
-      E.T.getD (X.calls[m]!.at' + 1 + X.calls[m]!.spec.outs.size) 0 = k.toUInt64 ∧ (X.calls[m]!.spec.derive.isNone || X.calls[m]!.spec.outs.size == 4) = true := by
+      E.T.getD X.calls[m]!.at' 0 = r0 ∧ (∀ i, i < X.calls[m]!.spec.nres → E.T.getD (X.calls[m]!.at' + 1 + i) 0 = outs.getD i 0) ∧
+      E.T.getD (X.calls[m]!.at' + 1 + X.calls[m]!.spec.nres) 0 = k.toUInt64 ∧ (X.calls[m]!.spec.derive.isNone || (X.calls[m]!.spec.outs.size == 4 && X.calls[m]!.spec.rets.isEmpty)) = true := by
   intro m hm
   have hmem : X.calls[m]! ∈ callsOf t vals := by
     have := getElem!_mem' hm
@@ -426,7 +426,7 @@ theorem callsEval {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = 
         show (opnd vals a.2.2).val E = _
         rw [hv _ (by omega), h1.v this]
       -- the results that follow
-      have after : ∀ q, q ≤ c.outs.size + 1 → ∃ s2, Before Ps t M E.T (i + 1 + q) s2 ∧ s2.outs = outs ∧ s2.steps = k := by
+      have after : ∀ q, q ≤ c.nres + 1 → ∃ s2, Before Ps t M E.T (i + 1 + q) s2 ∧ s2.outs = outs ∧ s2.steps = k := by
         intro q
         induction q with
         | zero => intro _; exact ⟨_, h2, rfl, rfl⟩
@@ -443,7 +443,7 @@ theorem callsEval {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = 
           cases b3
           rw [← hT] at b2
           exact ⟨_, b2, g2, g3⟩
-      have value : ∀ q, q ≤ c.outs.size → E.T.getD (t.consts.size + i + 1 + q) 0 = if q < c.outs.size then outs.getD q 0 else k.toUInt64 := by
+      have value : ∀ q, q ≤ c.nres → E.T.getD (t.consts.size + i + 1 + q) 0 = if q < c.nres then outs.getD q 0 else k.toUInt64 := by
         intro q hq
         obtain ⟨s2, g1, g2, g3⟩ := after q (by omega)
         have hop2 := k3 q (List.mem_range.mpr (by omega))
@@ -918,7 +918,9 @@ theorem derivesOk {E : World} (hP : E.Ps = Ps) (hM : E.M = M) (hok : tapeOk t = 
   obtain ⟨k, r0, outs, h1, h2, h3, h4, h5⟩ := callsEval hP hM hok hrun hT hn hv hX m hm
   unfold CallSpec.eval at h1
   rw [hd] at h1 h5
-  have h5 : X.calls[m]!.spec.outs.size = 4 := by simpa using h5
+  have h5 : X.calls[m]!.spec.nres = 4 := by
+    simp only [Option.isNone_some, Bool.false_or, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff] at h5
+    unfold CallSpec.nres; rw [h5.1, h5.2]; rfl
   rw [h5] at h3 h4
   exact ⟨k, r0, outs, h1, h2, h3, h4⟩
 
@@ -990,7 +992,7 @@ theorem isSteps_le {E : World} {tb : Tab} (ok : Ok E tb) {fin : TSt} (hrun : tru
     obtain ⟨⟨h1, h2⟩, h3⟩ := h
     split at h3
     · rename_i k j hop
-      have hk : (t.calls.getD j default).outs.size ≤ k := by simpa using h3
+      have hk : (t.calls.getD j default).nres ≤ k := by simpa using h3
       obtain ⟨s, s', b1, b2, b3⟩ := before hrun (i := i - t.consts.size) (by omega)
       rw [hop] at b3
       simp only [tstep, if_neg (Nat.not_lt.mpr hk), Option.some.injEq] at b3

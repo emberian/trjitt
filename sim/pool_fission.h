@@ -367,6 +367,9 @@ uint32_t trjitt_fission_callees(const TrjittFissionBatch *b, TrjittFissionCallee
  * message as it is: its instruction's number, its account positions, and 150 compute units for every
  * ComputeBudget instruction that ran.
  *
+ * A transaction with a durable nonce begins with an instruction that advances it. A host that has done that says so
+ * (TRJITT_SIM_HOST_NONCE), and the instruction is left out like the others: a path is the same for both kinds of message.
+ *
  * The limit of compute units is no part of the structure. A path holds for every limit that what it takes
  * fits in, and for no lower one.
  *

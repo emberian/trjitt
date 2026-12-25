@@ -48,6 +48,8 @@ theorem aluStep_keeps (i : Insn) : Spec E (aluStep F i τ) fun τ' => Keeps τ �
   have k : ∀ (d : Reg) (x : Atom), Keeps τ (τ.put d x) := fun _ _ => ⟨Nat.le_refl _, rfl, [], rfl⟩
   unfold aluStep
   split
+  · exact Spec.pure ⟨Nat.le_refl _, rfl, [], rfl⟩
+  split
   · split
     · exact Spec.pure (k _ _)
     · exact Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.pure (k _ _)
@@ -295,7 +297,7 @@ theorem step_grows (hg : Grows F E) : Spec E (step F τ) fun n => charge E τ �
         split
         · split
           case h_2 => exact Spec.fail
-          refine Spec.bind (putOuts_keeps _ _ _ _) fun τ1 h1 => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.pure ?_
+          refine Spec.bind (putOuts_keeps _ _ _ _) fun τ1 h1 => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.bind Spec.trivial fun _ _ => Spec.pure ?_
           have h2 := h1.charge (E := E)
           simp only [charge, List.map_cons, List.sum_cons] at h2 ⊢
           omega
@@ -331,8 +333,8 @@ theorem run_grows (hg : Grows F E) : ∀ (n : Nat) (τ : XSt), Spec E (run F n �
 def CallsOk (E : World) (X : XEnv) : Prop :=
   ∀ j, j < X.calls.size → X.calls[j]!.spec.derive = none → ∀ P, X.Ps[X.calls[j]!.spec.prog]? = some P →
     ∃ k r0 outs, replay P X.calls[j]!.spec (X.calls[j]!.regs.map (Atom.val E)) (X.calls[j]!.ins.map (Atom.val E)) = some (k, r0, outs) ∧
-      E.T.getD X.calls[j]!.at' 0 = r0 ∧ (∀ i, i < X.calls[j]!.spec.outs.size → E.T.getD (X.calls[j]!.at' + 1 + i) 0 = outs.getD i 0) ∧
-      E.T.getD (X.calls[j]!.at' + 1 + X.calls[j]!.spec.outs.size) 0 = k.toUInt64
+      E.T.getD X.calls[j]!.at' 0 = r0 ∧ (∀ i, i < X.calls[j]!.spec.nres → E.T.getD (X.calls[j]!.at' + 1 + i) 0 = outs.getD i 0) ∧
+      E.T.getD (X.calls[j]!.at' + 1 + X.calls[j]!.spec.nres) 0 = k.toUInt64
 
 variable {δ : Nat → Int} {c0 : Int} {s : VmState} {sys : SyscallHandler}
 
@@ -343,7 +345,7 @@ structure Found (F : FEnv) (E : World) (s : VmState) (τ : XSt) (tgt : Nat) (r10
   entry : F.X.calls[j]!.spec.entry = tgt
   prog : F.X.calls[j]!.spec.prog = F.pi
   r10 : F.X.calls[j]!.spec.r10 = r10
-  regs : F.X.calls[j]!.regs.toList.map some = args
+  regs : argsAre F.X.calls[j]!.spec.unread F.X.calls[j]!.regs.toList args = true
   ins : F.X.calls[j]!.ins.size = F.X.calls[j]!.spec.ins.size
   vals : ∀ i, i < F.X.calls[j]!.spec.ins.size → ∃ r o, Sym.loadRegion F.cx F.X.calls[j]!.spec.ins[i]!.1 F.X.calls[j]!.spec.ins[i]!.2.1.bytes = some (r, o) ∧
     (F.X.calls[j]!.ins[i]!).val E = readInput (rgnData s.mem r) F.X.calls[j]!.spec.ins[i]!.2.1 o
@@ -413,14 +415,14 @@ theorem rrun_le {P : Prog} {c : CallSpec} {iv : Array UInt64} : ∀ (fuel k : Na
 /-- What `calleeOk` found, as the simulation needs it. -/
 theorem calleeOk_spec {C : CalleeEnv} {args : List Atom} (h : calleeOk C args = true) : args.length = 5 ∧
     ∃ S : Stand → Prop, (∀ d pc A, S (d, pc, A) → ∃ l, succs C d pc A = some l ∧ ∀ q ∈ l, Within S q) ∧
-      Within S (0, C.spec.entry, { r := [.undef, avOf args 0, avOf args 1, avOf args 2, avOf args 3, avOf args 4, .undef, .undef, .undef, .undef, .const C.spec.r10] }) ∧
-      cellsOk C = true := by
+      Within S (0, C.spec.entry, { r := [.undef, avOf C.spec.unread args 0, avOf C.spec.unread args 1, avOf C.spec.unread args 2, avOf C.spec.unread args 3, avOf C.spec.unread args 4, .undef, .undef, .undef, .undef, .const C.spec.r10] }) ∧
+      cellsOk C = true ∧ retsOk C.spec = true := by
   unfold calleeOk at h
   dsimp only at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+  obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := h
   generalize explore C _ _ _ = m at h1 h2
-  refine ⟨h4, fun q => ∃ t : UInt64, m[(q.1, q.2.1, t)]? = some q.2.2, fun d pc A hA => ?_, ?_, h3⟩
+  refine ⟨h4, fun q => ∃ t : UInt64, m[(q.1, q.2.1, t)]? = some q.2.2, fun d pc A hA => ?_, ?_, h3, h5⟩
   · obtain ⟨t, hA⟩ := hA
     unfold closed at h2
     rw [List.all_eq_true] at h2
@@ -589,21 +591,22 @@ structure Called (F : FEnv) (E : World) (c : CanonCall) (own : Nat) (quiet : Boo
       Sym.storeRegion F.cx c.spec.outs[i]!.1 c.spec.outs[i]!.2.bytes = some (g, o) ∧ o ≤ q ∧ q < o + c.spec.outs[i]!.2.bytes.toNat) ∨
     bytesOf s2.mem g q = bytesOf s.mem g q
   rd : s2.returnData = s.returnData ∧ s2.returnProgramId = s.returnProgramId
+  rets : ∀ q, q < c.spec.rets.length → s2.regs[(c.spec.rets.getD q 0).toNat]! = E.T.getD (c.at' + 1 + c.spec.outs.size + q) 0
 
 theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : Nat} {quiet fine : Bool} (hi : At F s (.callImm tgt))
     (ht : tgt < F.P.p.numSlots ∧ F.P.p.insns[tgt]!.isNone = false) (hd : τ.frames.size + 1 < F.P.p.cfg.maxCallDepth) {r10 : UInt64}
     (hr : r10 = s.regs[10]! + callFrameBump F.P.p.version F.P.p.cfg) (jentry : c.spec.entry = tgt) (jr10 : c.spec.r10 = r10)
-    (jregs : c.regs.toList.map some = (τ.regs.toList.drop 1 |>.take 5)) (jins : c.ins.size = c.spec.ins.size)
+    (jregs : argsAre c.spec.unread c.regs.toList (τ.regs.toList.drop 1 |>.take 5) = true) (jins : c.ins.size = c.spec.ins.size)
     (jvals : ∀ i, i < c.spec.ins.size → ∃ r o, Sym.loadRegion F.cx c.spec.ins[i]!.1 c.spec.ins[i]!.2.1.bytes = some (r, o) ∧
       (c.ins[i]!).val E = readInput (rgnData s.mem r) c.spec.ins[i]!.2.1 o)
     (hok : calleeOk { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := quiet, fine := fine } c.regs.toList = true)
     {k' : Nat} {r0 : UInt64} {outs : Array UInt64}
     (hrep : replay F.P c.spec (c.regs.map (Atom.val E)) (c.ins.map (Atom.val E)) = some (k', r0, outs))
-    (hT0 : E.T.getD c.at' 0 = r0) (hTo : ∀ i, i < c.spec.outs.size → E.T.getD (c.at' + 1 + i) 0 = outs.getD i 0)
+    (hT0 : E.T.getD c.at' 0 = r0) (hTo : ∀ i, i < c.spec.nres → E.T.getD (c.at' + 1 + i) 0 = outs.getD i 0)
     (hroom : ((charge E τ + 1 + k' : Nat) : Int) ≤ c0) :
     ∃ s2, (∀ fuel, runFuel F.P.p sys (k' + 1 + fuel) s = runFuel F.P.p sys fuel s2) ∧ Called F E c own quiet s s2 k' := by
   let C : CalleeEnv := { F := F, spec := c.spec, ins := c.ins, depth := τ.frames.size, own := own, quiet := quiet, fine := fine }
-  obtain ⟨h5, S, hclosed, hstand, hcells⟩ := calleeOk_spec (C := C) hok
+  obtain ⟨h5, S, hclosed, hstand, hcells, hrets⟩ := calleeOk_spec (C := C) hok
   unfold replay at hrep
   rw [Option.map_eq_some_iff] at hrep
   obtain ⟨⟨k', t⟩, hrun, he⟩ := hrep
@@ -658,16 +661,24 @@ theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : N
       cases hq : c.ins[i]? with
       | none => rw [hq] at hv; cases hv
       | some a => rw [hq] at hv; obtain rfl : a = .k v := hv; rfl }
-  have hreg : ∀ i, i < 5 → AVIs (avOf c.regs.toList i) ((c.regs.map (Atom.val E)).getD i 0) s.regs[i + 1]! := fun i hi' => by
+  have hreg : ∀ i, i < 5 → AVIs (avOf c.spec.unread c.regs.toList i) ((c.regs.map (Atom.val E)).getD i 0) s.regs[i + 1]! := fun i hi' => by
     have hi2 : i < c.regs.size := by simpa using (show i < c.regs.toList.length by omega)
-    have e1 : (c.regs.toList.map some)[i]? = some (some c.regs[i]) := by simp [hi2]
-    rw [jregs, List.getElem?_take, if_pos hi', List.getElem?_drop, Nat.add_comm 1 i] at e1
+    unfold argsAre at jregs
+    rw [List.all_eq_true] at jregs
+    have e1 := jregs i (List.mem_range.mpr hi')
+    unfold avOf
+    split
+    · trivial
+    rename_i hun
+    rw [Bool.or_eq_true, decide_eq_true_eq] at e1
+    replace e1 := e1.resolve_left hun
     have e2 : τ.regs.getD (i + 1) none = some c.regs[i] := by
-      rw [Array.getD_eq_getD_getElem?, ← Array.getElem?_toList, e1]; rfl
+      rw [List.getD_eq_getElem?_getD, List.getElem?_take, if_pos hi', List.getElem?_drop, Nat.add_comm 1 i] at e1
+      rw [Array.getD_eq_getD_getElem?, ← Array.getElem?_toList, e1]
+      simp [List.getD_eq_getElem?_getD, hi2]
     have e3 := h.rr.get e2
     have e4 : (c.regs.map (Atom.val E)).getD i 0 = c.regs[i].val E := by simp [Array.getD_eq_getD_getElem?, hi2]
     have e5 : c.regs.toList.getD i (.k 0) = c.regs[i] := by simp [List.getD_eq_getElem?_getD, hi2]
-    unfold avOf
     rw [e4, e3, e5]
     cases c.regs[i] with
     | k v => exact ⟨rfl, rfl⟩
@@ -719,7 +730,7 @@ theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : N
       simp at hv
     same := fun g q => .inr (.inr rfl)
     rd := ⟨rfl, rfl⟩ }
-  obtain ⟨s2, q1, q2, q3, qr, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15, q16⟩ := callee_sound (sys := sys) hC' hrel hrun (by
+  obtain ⟨s2, q1, q2, q3, qr, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15, q16, q17⟩ := callee_sound (sys := sys) hC' hrel hrun (by
     show _ ≤ (s.cu - 1).toInt; rw [ht1.2]; omega)
   have run2 : ∀ fuel, runFuel F.P.p sys (k' + 1 + fuel) s = runFuel F.P.p sys fuel s2 := fun fuel => by
     rw [show k' + 1 + fuel = (k' + fuel) + 1 by omega, runFuel, hstep]
@@ -741,10 +752,9 @@ theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : N
       rw [e4'] at hg
       cases hg
       have : E.T.getD (c.at' + 1 + i) 0 = v := by
-        rw [hTo i hi', ← hout]
         have hi2 : i < t.out.size := by rw [q14]; exact hi'
-        rw [getElem!_pos t.out i hi2] at e1
-        simp [Array.getD_eq_getD_getElem?, hi2, e1]
+        rw [hTo i (Nat.lt_of_lt_of_le hi' (Nat.le_add_right _ _)), ← hout, results_cell _ _ hi2, e1]
+        rfl
       rw [this]
       exact e2 _ _ e3
     same := fun g q => by
@@ -754,16 +764,70 @@ theorem call_run (hF : FOk F) (h : Sim F E c0 τ s) {c : CanonCall} {tgt own : N
         rw [h2] at e3
         cases e3
         exact .inr (.inl ⟨i, o, h1, e4, h3⟩)
-      · exact .inr (.inr e) }
+      · exact .inr (.inr e)
+    rets := fun q hq => by
+      have hq2 : c.spec.outs.size + q < c.spec.nres := Nat.add_lt_add_left hq _
+      have hmem : c.spec.rets.getD q 0 ∈ c.spec.rets := by
+        rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hq]; exact List.getElem_mem hq
+      unfold retsOk at hrets
+      have hr := List.all_eq_true.mp hrets _ hmem
+      rw [decide_eq_true_eq] at hr
+      have e : outs.getD (c.spec.outs.size + q) 0 = t.regs[(c.spec.rets.getD q 0).toNat]! := by
+        have hs : t.out.size = c.spec.outs.size := q14
+        rw [← hout, ← hs, results_reg]
+        simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hq, Option.map_some, Option.getD_some]
+        rfl
+      rw [show c.at' + 1 + c.spec.outs.size + q = c.at' + 1 + (c.spec.outs.size + q) by omega, hTo _ hq2, e]
+      exact q17 _ hmem (by omega) }
+
+/-- The registers get what the machine has there. -/
+theorem putRets_spec {ms : Array UInt64} : ∀ (l : List Reg) (i : Nat) (rs : Array (Option Atom)), rs.size = 11 → (∀ q, q < l.length → ms[(l.getD q 0).toNat]! = E.T.getD (i + q) 0) →
+    (∀ k, k < 11 → RegIs E (rs.getD k none) ms[k]!) → Spec E (putRets i l rs) fun rs' => rs'.size = 11 ∧ ∀ k, k < 11 → RegIs E (rs'.getD k none) ms[k]!
+  | [], _, _, hs, _, h => Spec.pure ⟨hs, h⟩
+  | r :: l, i, rs, hs, hv, h => by
+    unfold putRets
+    refine Spec.bind (node_spec _) fun x hx => putRets_spec l (i + 1) _ (by simp [hs]) (fun q hq => ?_) fun k hk => ?_
+    · have := hv (q + 1) (by simpa using hq)
+      rw [show i + 1 + q = i + (q + 1) by omega]; simpa using this
+    · rw [getD_set! _ _ _ _ _ (by omega)]
+      split
+      · rename_i e
+        intro a ha; cases ha
+        have := hv 0 (by simp)
+        rw [← e, hx]; simpa [Node.val] using this
+      · exact h k hk
+
+/-- The registers behind the call, but for those that are results: `r0`, and the ones it gives back. -/
+theorem called_regs (h : Sim F E c0 τ s) {c : CanonCall} {own k' : Nat} {quiet : Bool} {s2 : VmState} (hq : Called F E c own quiet s s2 k') {a0 : Atom}
+    (ha0 : a0.val E = E.T.getD c.at' 0) {rs : Array (Option Atom)}
+    (hget : ∀ i, i < 11 → rs.getD i none = if i = 0 then (if quiet then none else some a0) else if i < 6 then none else τ.regs.getD i none) :
+    ∀ i, i < 11 → RegIs E (rs.getD i none) s2.regs[i]! := fun i hi' => by
+  rw [hget i hi']
+  by_cases i0 : i = 0
+  · subst i0
+    intro x hx
+    cases hqu : quiet with
+    | true => rw [hqu] at hx; cases hx
+    | false => rw [hqu] at hx; cases hx; rw [hq.r0 hqu, ha0]
+  · rw [if_neg i0]
+    by_cases i6 : i < 6
+    · rw [if_pos i6]; intro x hx; cases hx
+    · rw [if_neg i6]
+      rcases (by omega : i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10) with rfl | rfl | rfl | rfl | rfl
+      · rw [hq.r6]; exact h.regs 6 (by omega)
+      · rw [hq.r7]; exact h.regs 7 (by omega)
+      · rw [hq.r8]; exact h.regs 8 (by omega)
+      · rw [hq.r9]; exact h.regs 9 (by omega)
+      · rw [hq.r10]; exact h.regs 10 (by omega)
 
 /-- The checker's state after the call says what the machine's says. -/
 theorem called_sim (h : Sim F E c0 τ s) {c : CanonCall} {own k' : Nat} {quiet : Bool} {s2 : VmState} (hq : Called F E c own quiet s s2 k') {τ1 : XSt} {Mc : Mem}
     (s' : SameRest { τ with stack := τ.stack.filter fun o _ => o < own, stk0 := min τ.stk0 own } τ1) (m' : MemRel F E τ1 (bytesOf s2.mem) Mc)
-    {a0 ak : Atom} (ha0 : a0.val E = E.T.getD c.at' 0) (hak : (ak.val E).toNat = k') {rs : Array (Option Atom)} (hrs : rs.size = 11)
-    (hget : ∀ i, i < 11 → rs.getD i none = if i = 0 then (if quiet then none else some a0) else if i < 6 then none else τ.regs.getD i none) :
+    {ak : Atom} (hak : (ak.val E).toNat = k') {rs : Array (Option Atom)} (hrs : rs.size = 11)
+    (hregs : ∀ i, i < 11 → RegIs E (rs.getD i none) s2.regs[i]!) :
     charge E { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls } = charge E τ + 1 + k' ∧
     Sim F E c0 { τ1 with regs := rs, pc := τ1.pc + 1, used := τ1.used + 1, calls := ak :: τ1.calls } s2 := by
-  have hcharge := applyCall_charge (E := E) (c := c) (r0 := a0) (k := ak) (rs := rs) (pc := τ1.pc + 1) s' s'.used
+  have hcharge := applyCall_charge (E := E) (c := c) (r0 := ak) (k := ak) (rs := rs) (pc := τ1.pc + 1) s' s'.used
   rw [hak] at hcharge
   have sframes : τ1.frames = τ.frames := s'.frames
   have hcu := h.cu
@@ -772,25 +836,7 @@ theorem called_sim (h : Sim F E c0 τ s) {c : CanonCall} {own k' : Nat} {quiet :
     pc := by rw [hq.pc]; show s.pc + 1 = τ1.pc + 1; rw [h.pc, s'.pc]
     nregs := hq.nregs
     nsym := hrs
-    regs := fun i hi' => by
-      show RegIs E (rs.getD i none) _
-      rw [hget i hi']
-      by_cases i0 : i = 0
-      · subst i0
-        intro x hx
-        cases hqu : quiet with
-        | true => rw [hqu] at hx; cases hx
-        | false => rw [hqu] at hx; cases hx; rw [hq.r0 hqu, ha0]
-      · rw [if_neg i0]
-        by_cases i6 : i < 6
-        · rw [if_pos i6]; intro x hx; cases hx
-        · rw [if_neg i6]
-          rcases (by omega : i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10) with rfl | rfl | rfl | rfl | rfl
-          · rw [hq.r6]; exact h.regs 6 (by omega)
-          · rw [hq.r7]; exact h.regs 7 (by omega)
-          · rw [hq.r8]; exact h.regs 8 (by omega)
-          · rw [hq.r9]; exact h.regs 9 (by omega)
-          · rw [hq.r10]; exact h.regs 10 (by omega)
+    regs := hregs
     nframes := by rw [hq.nframes]; show _ = τ1.frames.size; rw [sframes]; exact h.nframes
     frames := fun i hi' => by
       have hi' : i < τ.frames.size := by rw [← sframes]; exact hi'
@@ -833,7 +879,7 @@ theorem applyCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hC : CallsOk E F.X) (hP
       obtain ⟨⟨k2, t⟩, hrun, he⟩ := hrep
       cases he
       simpa using rrun_le _ _ _ _ _ hrun
-    have hknat : (E.T.getD (c.at' + 1 + c.spec.outs.size) 0).toNat = k' := by
+    have hknat : (E.T.getD (c.at' + 1 + c.spec.nres) 0).toNat = k' := by
       rw [hTk, Nat.toUInt64_eq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by unfold replayLimit at hkl; omega)]
     by_cases hroom : ((charge E τ + 1 + k' : Nat) : Int) ≤ c0
     · obtain ⟨s2, run2, hq⟩ := call_run (sys := sys) hF h hi ht hd hr jentry jr10 jregs jins jvals hok hrep hT0 hTo hroom
@@ -853,7 +899,7 @@ theorem applyCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hC : CallsOk E F.X) (hP
         acct := m.acct
         out := m.out }
       refine Spec.bind (outsSpec s2 c.at' hq.outs (List.range c.spec.outs.size) _ _ Mc (fun i hi' => List.mem_range.mp hi') m1) fun τ1 h1 =>
-        Spec.bind (node_spec _) fun a0 ha0 => Spec.bind (node_spec _) fun ak hak => Spec.pure fun hch => ?_
+        Spec.bind (node_spec _) fun a0 ha0 => Spec.bind (node_spec _) fun ak hak => ?_
       obtain ⟨B', Mc', m', s', e'⟩ := h1
       simp only [Node.val] at ha0 hak
       have hB : B' = bytesOf s2.mem := by
@@ -871,12 +917,13 @@ theorem applyCall_spec (hX : XOk E F.X δ) (hF : FOk F) (hC : CallsOk E F.X) (hP
       rw [hB] at m'
       have sregs : τ1.regs = τ.regs := s'.regs
       have hr6 : List.range 6 = [0, 1, 2, 3, 4, 5] := by decide
-      obtain ⟨g1, g2⟩ := called_sim h hq s' m' ha0 (by rw [hak]; exact hknat)
-        (rs := ((List.range 6).foldl (fun a i => a.set! i none) τ1.regs).set! 0 (if quiet then none else some a0)) (by simp [hr6, sregs, h.nsym])
+      have base := called_regs h hq ha0 (rs := ((List.range 6).foldl (fun a i => a.set! i none) τ1.regs).set! 0 (if quiet then none else some a0))
         (fun i hi' => by rw [sregs]; exact clear6 _ h.nsym _ i hi')
+      refine Spec.bind (putRets_spec c.spec.rets _ _ (by simp [hr6, sregs, h.nsym]) hq.rets base) fun rs hrs => Spec.pure fun hch => ?_
+      obtain ⟨g1, g2⟩ := called_sim h hq s' m' (by rw [hak]; exact hknat) hrs.1 hrs.2
       exact ⟨s2, k' + 1, run2, g2, by omega⟩
     · -- it costs more than there is
-      refine Spec.bind (outsKeep _ _ _) fun τ1 h1 => Spec.bind (node_spec _) fun a0 ha0 => Spec.bind (node_spec _) fun ak hak => Spec.pure fun hch => ?_
+      refine Spec.bind (outsKeep _ _ _) fun τ1 h1 => Spec.bind (node_spec _) fun a0 ha0 => Spec.bind (node_spec _) fun ak hak => Spec.bind Spec.trivial fun _ _ => Spec.pure fun hch => ?_
       exfalso
       simp only [Node.val] at hak
       have hu := h1.used

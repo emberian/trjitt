@@ -27,13 +27,16 @@
 #define FX_MAX_NODES  (1U << 16)
 #define FX_MAX_GUARDS (1U << 14)
 #define FX_MAX_SINKS  2048U
-#define FX_MAX_CALLS  48U
+#define FX_MAX_CALLS  128U
 #define FX_MAX_SUMS   96U
 #define FX_SUM_POOL   4096U
 #define FX_MAX_CAND   6U
 #define FX_CALL_STEPS 6000U
 #define FX_CAND_OWN   160U
-#define FX_POISON     1U        /* node 1: a value a summarized call left behind */
+/* node 1: a value that nobody knows, for it was left in a summarized call's own frames or registers. Copies of it and what is
+ * computed from it are not known either, as in the checker (`Cell.unk`, a register that is `none`); a path that uses one (an
+ * address, a branch, something stored to an account) is given up. */
+#define FX_POISON     1U
 #define FX_STACK_BYTES 262144U
 #define FX_HEAP_BYTES  262144U
 #define FX_IX_BYTES    1536U
@@ -214,7 +217,7 @@ typedef struct FxCand {
     uint32_t   inner;       /* a call inside it was summarized: it stays a sequence of operations */
     uint32_t   n_own;       /* stores to its own frames, or UINT32_MAX when there were too many to list */
     FxCandCell in[FX_CAND_MAX_IN];
-    FxCandCell out[FX_CALL_MAX_OUT];
+    FxCandCell out[FX_CAND_MAX_OUT];
     struct { uint32_t phys, width; } own[FX_CAND_OWN];
 } FxCand;
 
@@ -241,7 +244,15 @@ typedef struct FxFrame {
     FxCallFrame              calls[TRJITT_SIMD_MAX_CALL_DEPTH];
 } FxFrame;
 
+/* What `fx_reads` found. */
+#define FX_READS 1024U
+#define FX_AVOID 512U
+typedef struct FxReads { const TrjittSimdProgram *prog; uint64_t entry; uint32_t mask; } FxReads;
+
 struct FxSlicer {
+    FxReads reads[FX_READS];
+    struct { uint8_t elf_sha256[32]; uint64_t entry_pc; } avoid[FX_AVOID];     /* functions that are followed wherever they are called; the oldest make room */
+    uint32_t n_avoid;
     TrjittSimWorker *w;
     const TrjittSimSnapshot *snap;
     FxHotSet         hot;
@@ -364,6 +375,12 @@ static void fx_guard(FxSlicer *S, uint32_t node, uint32_t expect) {
     S->guards[S->n_guards].node = node;
     S->guards[S->n_guards].expect = expect;
     S->n_guards++;
+}
+
+/* Is one of these bytes not known? */
+static inline int fx_unknown(const uint32_t *e, uint32_t w) {
+    for (uint32_t k = 0U; k < w; k++) if (e[k] >> 3 == FX_POISON) return 1;
+    return 0;
 }
 
 /* The value of a compare node is 0 or 1; `expect` is what it was on this run. */
@@ -1438,15 +1455,82 @@ static void fx_cand_store(FxSlicer *S, FxFrame *F, uint64_t va, uint32_t w) {
             if (va < c->out[j].va + c->out[j].width && c->out[j].va < va + w) { fx_cand_drop(S, c); break; }
         }
         if (c->impure || j < c->n_out) continue;
-        if (c->n_out == FX_CALL_MAX_OUT) { fx_cand_drop(S, c); continue; }
+        if (c->n_out == FX_CAND_MAX_OUT) { fx_cand_drop(S, c); continue; }
         c->out[j].va = va; c->out[j].width = w;
         c->n_out++;
     }
 }
 
+/* The registers r1 .. r5 that the function at `entry` may read before it writes them: a mask. A guess that costs nothing when it is
+ * wrong: a value that is not known and is used after all ends the recording. */
+static uint32_t fx_reads(FxSlicer *S, const TrjittSimdProgram *p, uint64_t entry, uint32_t deep) {
+    enum { PCS = 1024 };
+    if (deep > 3U || entry >= p->num_slots) return 31U;
+    FxReads *m = &S->reads[(entry * 0x9E3779B1ULL ^ (uint64_t)(uintptr_t)p >> 6) % FX_READS];
+    if (m->prog == p && m->entry == entry) return m->mask;
+    uint32_t pc[PCS], n = 0U, todo = 0U, mask = 0U;
+    uint8_t wrote[PCS];                         /* on every way here */
+    pc[n] = (uint32_t)entry; wrote[n++] = 0U;
+    uint8_t open[PCS] = { 1U };
+    while (todo < n && mask != 31U) {
+        if (!open[todo]) { todo++; continue; }
+        open[todo] = 0U;
+        const uint32_t at = pc[todo];
+        const TrjittSimdInsn *q = &p->insns[at];
+        uint32_t w = wrote[todo], rd = 0U, wr = 0U, to[2] = { at + 1U, UINT32_MAX };
+        #define R(x) ((x) >= 1U && (x) <= 5U ? 1U << ((x) - 1U) : 0U)
+        switch ((TrjittSimdKind)q->kind) {
+            case SIMD_OP_ALU64_IMM: case SIMD_OP_ALU32_IMM: if (q->subop != SIMD_ALU_MOV) rd = R(q->dst); wr = R(q->dst); break;
+            case SIMD_OP_ALU64_REG: case SIMD_OP_ALU32_REG: rd = R(q->src) | (q->subop != SIMD_ALU_MOV ? R(q->dst) : 0U); wr = R(q->dst); break;
+            case SIMD_OP_ENDIAN: rd = wr = R(q->dst); break;
+            case SIMD_OP_LDDW: wr = R(q->dst); to[0] = at + 2U; break;
+            case SIMD_OP_LDX: rd = R(q->src); wr = R(q->dst); break;
+            case SIMD_OP_STX: rd = R(q->src) | R(q->dst); break;
+            case SIMD_OP_ST_IMM: rd = R(q->dst); break;
+            case SIMD_OP_JA: to[0] = (uint32_t)((int64_t)at + 1 + q->off); break;
+            case SIMD_OP_JCC64_IMM: case SIMD_OP_JCC32_IMM: rd = R(q->dst); to[1] = (uint32_t)((int64_t)at + 1 + q->off); break;
+            case SIMD_OP_JCC64_REG: case SIMD_OP_JCC32_REG: rd = R(q->dst) | R(q->src); to[1] = (uint32_t)((int64_t)at + 1 + q->off); break;
+            case SIMD_OP_CALL_IMM: rd = fx_reads(S, p, q->hash, deep + 1U); break;
+            case SIMD_OP_EXIT: to[0] = UINT32_MAX; break;
+            default: rd = 31U; break;
+        }
+        #undef R
+        mask |= rd & ~w;
+        w |= wr;
+        for (uint32_t k = 0U; k < 2U; k++) {
+            if (to[k] == UINT32_MAX || to[k] >= p->num_slots) continue;
+            uint32_t j = 0U;
+            while (j < n && pc[j] != to[k]) j++;
+            if (j == n) {
+                if (n == PCS) { mask = 31U; break; }
+                pc[n] = to[k]; wrote[n] = (uint8_t)w; open[n++] = 1U;
+            } else if ((wrote[j] & w) != wrote[j]) { wrote[j] &= (uint8_t)w; open[j] = 1U; if (j < todo) todo = j; }
+        }
+    }
+    *m = (FxReads){ p, entry, mask };
+    return mask;
+}
+
+static int fx_avoided(const FxSlicer *S, const uint8_t *sha, uint64_t entry) {
+    for (uint32_t i = 0U; sha && i < S->n_avoid && i < FX_AVOID; i++) if (S->avoid[i].entry_pc == entry && memcmp(S->avoid[i].elf_sha256, sha, 32U) == 0) return 1;
+    return 0;
+}
+int fx_slicer_avoid(FxSlicer *S, const uint8_t elf_sha256[32], uint64_t entry_pc) {
+    if (fx_avoided(S, elf_sha256, entry_pc)) return 0;
+    const uint32_t at = S->n_avoid++ % FX_AVOID;
+    memcpy(S->avoid[at].elf_sha256, elf_sha256, 32U);
+    S->avoid[at].entry_pc = entry_pc;
+    return 1;
+}
+
 static void fx_cand_push(FxSlicer *S, FxFrame *F, const uint64_t *r, uint64_t entry_pc, uint32_t frame_idx) {
     if (S->bail || S->n_cand == FX_MAX_CAND || !fx_cand_ok(F->prog) || fx_debug == 2) return;
-    if (!(F->rs[1] | F->rs[2] | F->rs[3] | F->rs[4] | F->rs[5])) return;
+    const uint32_t reads = fx_reads(S, F->prog, entry_pc, 0U);
+    uint32_t any = 0U;
+    for (uint32_t i = 0U; i < 5U; i++) if ((reads >> i) & 1U) any |= F->rs[1U + i];
+    if (!any || fx_avoided(S, F->fi->elf_sha256, entry_pc)) return;
+    /* what lies in the other registers does not enter, and is not anything when it comes back */
+    for (uint32_t i = 0U; i < 5U; i++) if (!((reads >> i) & 1U)) F->rs[1U + i] = FX_POISON;
     if (!F->stamp) {
         F->stamp = (uint32_t *)calloc(FX_STACK_BYTES, 4U);
         if (!F->stamp) return;
@@ -1474,7 +1558,14 @@ static void fx_cand_pop(FxSlicer *S, FxFrame *F, uint64_t *r) {
     if (c->impure || c->inner || S->bail || S->n_guards - c->guard_mark < S->summarize_guards || steps > FX_CALL_STEPS ||
         c->call_mark >= FX_MAX_CALLS) return;
     for (uint32_t i = S->cand_lo; i < S->n_cand; i++) S->cand[i].inner = 1U;
-    for (uint32_t i = 0U; i < 5U; i++) if (c->rs[i] == FX_POISON) return;
+    uint32_t unread = 0U;
+    for (uint32_t i = 0U; i < 5U; i++) if (c->rs[i] == FX_POISON) unread |= 1U << i;
+    for (uint32_t i = 0U; i < c->n_in; i++) if (fx_unknown(c->in[i].e, c->in[i].width)) return;
+    for (uint32_t i = 0U; i < c->n_out; i++) {
+        uint32_t e[8];
+        fx_get_entries(S, F, c->out[i].va, e, c->out[i].width);
+        if (fx_unknown(e, c->out[i].width)) return;
+    }
 
     S->n_nodes = c->node_mark; S->n_guards = c->guard_mark; S->n_sums = c->sum_mark;
     S->n_sum_pool = c->sumpool_mark; S->n_calls = c->call_mark;
@@ -1485,8 +1576,8 @@ static void fx_cand_pop(FxSlicer *S, FxFrame *F, uint64_t *r) {
     memset(k, 0, sizeof(*k));
     k->prog = F->prog; k->entry_pc = c->entry_pc; k->r10 = c->r10; k->own_lo = c->own_va_lo;
     if (F->fi->elf_sha256) memcpy(k->elf_sha256, F->fi->elf_sha256, 32U);
-    k->r0 = r[0]; k->steps = (uint32_t)steps;
-    for (uint32_t i = 0U; i < 5U; i++) { k->reg[i].node = c->rs[i]; k->reg[i].val = c->reg[i]; }
+    k->r0 = r[0]; memcpy(k->left, r + 1, sizeof(k->left)); k->steps = (uint32_t)steps; k->unread = unread;
+    for (uint32_t i = 0U; i < 5U; i++) if (!((unread >> i) & 1U)) { k->reg[i].node = c->rs[i]; k->reg[i].val = c->reg[i]; }
     k->n_in = c->n_in; k->n_out = c->n_out;
     for (uint32_t i = 0U; i < c->n_in; i++) {
         k->in[i].va = c->in[i].va; k->in[i].width = c->in[i].width;
@@ -1535,8 +1626,8 @@ static void fx_cand_pop(FxSlicer *S, FxFrame *F, uint64_t *r) {
     }
     /* the compute units the callee took are a value of the path too */
     (void)fx_node(S, TRJITT_FX_CALLOUT, 0xFFU, fx_n(S, callf), fx_c(0), ki, steps);
-    F->rs[0] = callf;
-    for (uint32_t i = 1U; i <= 5U; i++) F->rs[i] = FX_POISON;
+    if (F->rs[0] != FX_POISON) F->rs[0] = callf;
+    for (uint32_t i = 1U; i <= 5U; i++) if (F->rs[i] != FX_POISON) F->rs[i] = fx_node(S, TRJITT_FX_CALLOUT, (uint8_t)(FX_OUT_REG + i), fx_n(S, callf), fx_c(0), ki, r[i]);
     S->summarized++;
 }
 
@@ -1646,9 +1737,9 @@ static void fx_cpi_pre(FxSlicer *S, FxFrame *F, const uint64_t *r, int is_rust, 
     }
     if (infos_n <= TRJITT_SIM_MAX_IX_ACCOUNTS) {
         const uint64_t isz = is_rust ? 48ULL : 56ULL;
-        fx_conc_range(S, F, infos_va, infos_n * isz);
         for (uint64_t j = 0ULL; j < infos_n; j++) {
             const uint64_t q = infos_va + j * isz;
+            fx_conc_range(S, F, q, 40ULL);      /* after its five words flags that nobody looks at (`parseIx`), and nothing */
             if (is_rust) {
                 const uint64_t lam_rc = fx_peek64(F, q + 8ULL), slice_rc = fx_peek64(F, q + 16ULL);
                 fx_conc_range(S, F, lam_rc + 24ULL, 8ULL);
@@ -1806,7 +1897,10 @@ static void fx_sys_post(FxSlicer *S, FxFrame *F, uint32_t id, const uint64_t *a,
         case SYS_MEMCPY: case SYS_MEMMOVE: fx_shadow_copy(S, F, a[1], a[2], a[3]); break;
         case SYS_MEMSET:
             if (a[3]) {
-                if (F->rs[2]) {
+                if (F->rs[2] == FX_POISON) {
+                    const uint32_t e[1] = { SH_NODE(FX_POISON, 0U) };
+                    for (uint64_t i = 0ULL; i < a[3]; i++) fx_put_entries(S, F, a[1] + i, e, 1ULL);
+                } else if (F->rs[2]) {
                     uint32_t byte = fx_bin(S, TRJITT_FX_AND, fx_n(S, F->rs[2]), fx_c(0xFFULL));
                     if (a[3] <= 4096ULL) {
                         uint32_t e[1] = { SH_NODE(byte, 0U) };
@@ -1987,7 +2081,8 @@ static inline int fx_alu(FxSlicer *S, const TrjittSimdInsn *ins, uint64_t *r, ui
                 break;
             }
         }
-        if (sa | sb) {
+        if (sb == FX_POISON || (sa == FX_POISON && ins->subop != SIMD_ALU_MOV)) rs[dst] = FX_POISON;     /* a division has bailed */
+        else if (sa | sb) {
             FxOpnd oa = { sa, a }, ob = { sb, b };
             rs[dst] = fx_alu64(S, ins->subop, is_imm && swap_sub, oa, ob, res);
             S->tainted++;
@@ -2001,7 +2096,10 @@ static inline int fx_alu(FxSlicer *S, const TrjittSimdInsn *ins, uint64_t *r, ui
     FxOpnd oa = { sa, r[dst] }, ob = { sb, is_imm ? (uint64_t)(uint32_t)ins->imm32 : r[src] };
     uint64_t res;
     uint32_t sh = 0U;
-    const int t = (sa | sb) != 0U;
+    const int unknown = sb == FX_POISON || (sa == FX_POISON && ins->subop != SIMD_ALU_MOV);
+    const int is_div = ins->subop == SIMD_ALU_DIV || ins->subop == SIMD_ALU_MOD || ins->subop == SIMD_ALU_SDIV || ins->subop == SIMD_ALU_SMOD;
+    if (unknown && !is_div) { oa.node = ob.node = 0U; sh = FX_POISON; }
+    const int t = (oa.node | ob.node) != 0U;
     switch ((TrjittSimdAluOp)ins->subop) {
         case SIMD_ALU_ADD: {
             uint32_t v = a32 + b32;
@@ -2028,9 +2126,9 @@ static inline int fx_alu(FxSlicer *S, const TrjittSimdInsn *ins, uint64_t *r, ui
         case SIMD_ALU_XOR: res = (uint64_t)(a32 ^ b32); if (t) sh = fx_un(S, TRJITT_FX_ZEXT32, fx_n(S, fx_bin(S, TRJITT_FX_XOR, oa, ob))); break;
         case SIMD_ALU_MOV:
             res = (!is_imm && explicit_sext) ? (uint64_t)(int64_t)(int32_t)b32 : (uint64_t)b32;
-            if (sb) sh = fx_un(S, (!is_imm && explicit_sext) ? TRJITT_FX_SEXT32 : TRJITT_FX_ZEXT32, ob);
+            if (ob.node) sh = fx_un(S, (!is_imm && explicit_sext) ? TRJITT_FX_SEXT32 : TRJITT_FX_ZEXT32, ob);
             break;
-        case SIMD_ALU_NEG:  res = (uint64_t)(uint32_t)(0U - a32); if (sa) sh = fx_un(S, TRJITT_FX_ZEXT32, fx_n(S, fx_un(S, TRJITT_FX_NEG, oa))); break;
+        case SIMD_ALU_NEG:  res = (uint64_t)(uint32_t)(0U - a32); if (oa.node) sh = fx_un(S, TRJITT_FX_ZEXT32, fx_n(S, fx_un(S, TRJITT_FX_NEG, oa))); break;
         case SIMD_ALU_LSH:  res = (uint64_t)(a32 << (b32 & 31U)); if (t) sh = fx_bin(S, TRJITT_FX_SHL32, oa, ob); break;
         case SIMD_ALU_RSH:  res = (uint64_t)(a32 >> (b32 & 31U)); if (t) sh = fx_bin(S, TRJITT_FX_SHR32, oa, ob); break;
         case SIMD_ALU_ARSH: res = (uint64_t)(uint32_t)((int32_t)a32 >> (b32 & 31U)); if (t) sh = fx_bin(S, TRJITT_FX_SAR32, oa, ob); break;
@@ -2177,7 +2275,7 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
                     case SIMD_END_BE64: res = __builtin_bswap64(x); op = TRJITT_FX_BSWAP64; break;
                     default: res = x; break;
                 }
-                if (rs[dst]) {
+                if (rs[dst] && rs[dst] != FX_POISON) {
                     FxOpnd o = { rs[dst], x };
                     if (ins->subop == SIMD_END_LE16) rs[dst] = fx_bin(S, TRJITT_FX_AND, o, fx_c(0xFFFFULL));
                     else if (op) rs[dst] = fx_un(S, op, o);
@@ -2259,12 +2357,12 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
                     if (sh && sh_any(sh, off, width)) {
                         uint32_t e[8];
                         for (uint32_t k = 0U; k < width; k++) e[k] = sh_get(sh, off + k);
-                        sh_node = fx_entries_node(S, e, width, val);
+                        sh_node = fx_unknown(e, width) ? FX_POISON : fx_entries_node(S, e, width, val);
                     }
                 } else if (fx_any(S, F, va, width)) {
                     uint32_t e[8];
                     fx_get_entries(S, F, va, e, width);
-                    sh_node = fx_entries_node(S, e, width, val);
+                    sh_node = fx_unknown(e, width) ? FX_POISON : fx_entries_node(S, e, width, val);
                 }
                 if (sh_node) S->tainted++;
                 r[dst] = val; rs[dst] = (uint32_t)sh_node;
@@ -2401,6 +2499,7 @@ static void fx_exec(FxSlicer *S, FxFrame *F) {
                         for (uint32_t k = 1U; k <= hop; k++) (void)fx_alu(S, &insns[pc + k], fr, fs, ver == 2U);
                         for (uint32_t g = 0U; g < 10U; g++) {
                             if (fr[g] == r[g] && fs[g] == rs[g]) continue;
+                            if (fs[g] == FX_POISON || rs[g] == FX_POISON) { rs[g] = FX_POISON; r[g] = tk ? r[g] : fr[g]; continue; }
                             /* taken ? r : fr  ==  fr + taken * (r - fr) */
                             FxOpnd ot = { rs[g], r[g] }, of = { fs[g], fr[g] };
                             FxOpnd d = (ot.node || of.node) ? fx_n(S, fx_bin(S, TRJITT_FX_SUB, ot, of)) : fx_c(ot.val - of.val);
@@ -2883,6 +2982,7 @@ static void fx_guard_rent(FxSlicer *S, const TrjittSimTx *tx, const TrjittSimRes
         }
         const uint64_t least = (uint64_t)((double)((128ULL + len) * rent.lamports_per_byte_year) * rent.exemption_threshold);
         const FxOpnd v = k->v;
+        if (v.val == 0ULL && k->width == 8U && !k->shift) { fx_guard_cmp(S, TRJITT_FX_EQ, v, fx_c(0ULL)); continue; }     /* an account that is gone pays no rent */
         if (k->width != 8U || k->shift || v.val < least) { fx_bail(S, TRJITT_FISSION_BAIL_RENT); return; }
         fx_guard_cmp(S, TRJITT_FX_LEU, fx_c(least), v);
     }
@@ -3169,6 +3269,7 @@ int fx_call_replay(const FxCall *k, const uint64_t reg[5], const uint64_t *in, u
                     for (uint32_t b = 0U; b < w; b++) R->gen[o + b] = gen;
                 } else {
                     uint32_t j = 0U;
+                    if (va < FX_MM_STACK) return -1;
                     for (; j < k->n_out; j++) if (k->out[j].va == va && k->out[j].width == w) break;
                     if (j == k->n_out) return -1;
                     out[j] = (w == 8U) ? v : (v & ((1ULL << (8U * w)) - 1ULL));
@@ -3219,6 +3320,7 @@ int fx_call_replay(const FxCall *k, const uint64_t reg[5], const uint64_t *in, u
             }
             case SIMD_OP_EXIT:
                 if (depth == 0U) {
+                    for (uint32_t j = k->n_out; j-- > 0U && k->out[j].va <= 5ULL;) { out[j] = r[k->out[j].va]; wrote |= 1U << j; }
                     if (wrote != ((k->n_out >= 32U) ? UINT32_MAX : ((1U << k->n_out) - 1U))) return -1;
                     *r0 = r[0];
                     return (int)steps;

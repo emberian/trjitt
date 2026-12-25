@@ -58,7 +58,7 @@ def eff (Ps : Array Prog) (t : FissionTape) (M : Mem) (v : Nat → UInt64) (acc 
       match c.eval Ps (c.regs.map v) (c.ins.map fun q => v q.2.2) with
       | none => none
       | some (k, r0, o) => some { val := r0, call := some (o, k) }
-  | .callout k i => some { val := if k < (t.calls.getD i default).outs.size then outs.1.getD k 0 else outs.2.toUInt64 }
+  | .callout k i => some { val := if k < (t.calls.getD i default).nres then outs.1.getD k 0 else outs.2.toUInt64 }
   | .accz => some { val := 0, acc := some (0, 0) }
   | .acca a => some { val := 0, acc := some ((acc.1 + (v a).toNat) % 2 ^ 128, acc.2) }
   | .accb a => some { val := 0, acc := some (acc.1, (acc.2 + (v a).toNat) % 2 ^ 128) }

@@ -118,7 +118,7 @@ def setsOf : Insn → List Nat
 def bits (l : List Nat) : Nat := l.foldl (fun m r => m ||| (1 <<< r)) 0
 
 /-- What may still be read of the registers in front of every instruction that function `entry` and those it calls have: by address in the program. -/
-partial def liveIn (P : Prog) (entry : Nat) : Std.HashMap Nat Nat :=
+partial def liveIn (P : Prog) (entry : Nat) (rets : List Reg := []) : Std.HashMap Nat Nat :=
   let insn (pc : Nat) : Insn := (P.p.insns[pc]!).getD .exit
   let next (pc : Nat) : List Nat := match insn pc with
     | .exit => []
@@ -141,7 +141,7 @@ partial def liveIn (P : Prog) (entry : Nat) : Std.HashMap Nat Nat :=
       let i := insn pc
       let at' (q : Nat) : Nat := live.getD q 0
       let (new, back, ch) := match i with
-        | .exit => (1 ||| back.getD f.1 0, back, ch)
+        | .exit => (1 ||| (if f.1 = entry then bits (rets.map (·.toNat)) else 0) ||| back.getD f.1 0, back, ch)
         | .callImm t =>
           let b := back.getD t 0 ||| (at' (pc + 1) &&& bits [1, 2, 3, 4, 5])
           (at' t ||| (at' (pc + 1) &&& bits [6, 7, 8, 9]), back.insert t b, ch || b != back.getD t 0)
@@ -254,7 +254,7 @@ def off16 (a b : Int) : Except String Int16 :=
   if -32768 ≤ a - b ∧ a - b ≤ 32767 then .ok (Int16.ofInt (a - b)) else .error "out of reach"
 
 /-- Registers that may still be read, for every place, going around until nothing changes. -/
-def liveness (P : Prog) (keys : Array Key) (edges : Std.HashMap Key (List Key)) : Nat → Std.HashMap Key (List Nat) → Std.HashMap Key (List Nat)
+def liveness (P : Prog) (rets : List Reg) (keys : Array Key) (edges : Std.HashMap Key (List Key)) : Nat → Std.HashMap Key (List Nat) → Std.HashMap Key (List Nat)
   | 0, _ => keys.foldl (fun m k => m.insert k (List.range 10)) {}
   | n + 1, live =>
     let (live, changed) := keys.foldr (init := (live, false)) fun k (live, ch) =>
@@ -262,13 +262,13 @@ def liveness (P : Prog) (keys : Array Key) (edges : Std.HashMap Key (List Key)) 
       let after := (edges.getD k []).foldl (fun (s : List Nat) j => (live.getD j []).foldl (fun s r => if s.contains r then s else r :: s) s) []
       let out := match i with
         -- what is read where it returns to, but for the registers it gives back; and the result
-        | .exit => if k.1 = 0 then [0] else after.filter (· ≤ 5)
+        | .exit => if k.1 = 0 then 0 :: (rets.map fun (r : Reg) => r.toNat).eraseDups else after.filter (· ≤ 5)
         -- what the function that is called reads, and what is read of the registers that are kept when it is back
         | .callImm _ => ((live.getD (k.1, k.2.1, k.2.2 + 1) []).filter (· ≥ 6)).foldl (fun s r => if s.contains r then s else r :: s) after
         | _ => after
       let new := (readsOf i).foldl (fun s r => if s.contains r || r ≥ 10 then s else r :: s) (out.filter fun r => !(setsOf i).contains r)
       if new.length != (live.getD k []).length then (live.insert k new, true) else (live, ch)
-    if changed then liveness P keys edges n live else live
+    if changed then liveness P rets keys edges n live else live
 
 structure Lay where
   P : Prog
@@ -345,7 +345,7 @@ structure Explored where
 
 def exploreCallee (P : Prog) (c : CallSpec) (args : List AV) : Except String Explored := do
   let start := startOf c args 0
-  let live := liveIn P c.entry
+  let live := liveIn P c.entry c.rets
   let behind := behindCalls P live
   -- loops that count to a known number are followed to their end, unless that makes too many ways. What it calls is followed anew for every place it is called from,
   -- so a callee with many calls inside of calls is given up
@@ -394,7 +394,7 @@ def copyOf (P : Prog) (x : Explored) (start fp0 cnt tmp : Nat) : Except String C
       | none => pure m
     | _ => pure m
   let reads := data.fold (fun b _ v => b || v.isNone) (!tables.isEmpty)
-  let live := liveness P keys edges 400 {}
+  let live := liveness P c.rets keys edges 400 {}
   let free (l : List Nat) : Option Nat := (List.range 10).find? fun r => !l.contains r
   let mut pieces : Array Piece := #[]
   let mut num : Std.HashMap Key Nat := {}

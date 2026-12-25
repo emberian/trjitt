@@ -90,6 +90,10 @@ theorem Facts.value_sound {E : World} {f : Facts} (hf : FactsOk E f) {t : Tab} (
 
 /-! ## Arithmetic -/
 
+theorem neverFaults_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {x y : UInt64} (h : neverFaults w32 op = true) :
+    ∃ u, (if w32 then evalAlu32 ver op imm x y else evalAlu64 ver op imm x y) = some u := by
+  cases w32 <;> cases op <;> first | (exact absurd h (by decide)) | (simp only [evalAlu32, evalAlu64, Bool.false_eq_true, if_false, if_true]; split <;> exact ⟨_, rfl⟩) | exact ⟨_, rfl⟩
+
 theorem toInt64_zero {b : UInt64} (h : b ≠ 0) : ((Int64.ofUInt64 b).toInt == 0) = false := by
   rw [beq_eq_false_iff_ne]
   intro e

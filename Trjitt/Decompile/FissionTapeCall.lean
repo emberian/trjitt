@@ -1083,10 +1083,6 @@ theorem CRel.storeAny (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) (
   obtain ⟨m', k1, k2⟩ := h.store hC ha hv (show AVIs .defd v v from rfl) (by simp) (Within.recall (q := (r.frames.size, pc)) hs c)
   exact ⟨m', _, k1, k2⟩
 
-theorem neverFaults_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {x y : UInt64} (h : neverFaults w32 op = true) :
-    ∃ u, (if w32 then evalAlu32 ver op imm x y else evalAlu64 ver op imm x y) = some u := by
-  cases w32 <;> cases op <;> first | (exact absurd h (by decide)) | (simp only [evalAlu32, evalAlu64, Bool.false_eq_true, if_false, if_true]; split <;> exact ⟨_, rfl⟩) | exact ⟨_, rfl⟩
-
 theorem absAlu_sound {ver : Version} {w32 imm : Bool} {op : AluOp} {a b c : AV} {x x' y y' v : UInt64}
     (h : absAlu ver w32 imm op a b = some (some c)) (ha : AVIs a x x') (hb : AVIs b y y')
     (hv : (if w32 then evalAlu32 ver op imm x y else evalAlu64 ver op imm x y) = some v) :
@@ -1272,6 +1268,11 @@ theorem retRegs_vals {α : Type} [Inhabited α] (rs : Array α) (a b c d e : α)
     (retRegs rs a b c d e)[0]! = rs[0]! ∧ (retRegs rs a b c d e)[6]! = a ∧ (retRegs rs a b c d e)[7]! = b ∧
       (retRegs rs a b c d e)[8]! = c ∧ (retRegs rs a b c d e)[9]! = d ∧ (retRegs rs a b c d e)[10]! = e := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> rw [retRegs_get rs a b c d e h (by omega)] <;> simp
+
+theorem retRegs_low {α : Type} [Inhabited α] (rs : Array α) (a b c d e : α) (h : rs.size = 11) {i : Nat} (hi : i < 6) : (retRegs rs a b c d e)[i]! = rs[i]! := by
+  rw [retRegs_get rs a b c d e h (by omega)]
+  have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 := by omega
+  rcases this with rfl | rfl | rfl | rfl | rfl | rfl <;> simp
 
 theorem CRel.ret (hC : CallOk C S iv sm f0) (h : CRel C S iv sm f0 A r s) {sys : SyscallHandler} (hpos : ¬ s.cu ≤ 0) {r' : RSt}
     (hlt : s.pc < C.F.P.p.numSlots) (hi : C.F.P.p.insns[s.pc]! = some .exit) (hx : rexec C.F.P C.spec iv r .exit = some (.inl r')) 
@@ -1699,8 +1700,9 @@ theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs}
       s'.regs[9]! = f0.savedR9 ∧ s'.regs[10]! = f0.savedR10 ∧ Shaped C.F s'.mem ∧ t.out.size = C.spec.outs.size ∧
       (∀ i, i < C.spec.outs.size → ∃ v, t.out[i]! = some v ∧ ∀ g o, cellAt C C.spec.outs[i]! = some (g, o) →
         WordIs v (fun j => bytesOf s'.mem g (o + j)) C.spec.outs[i]!.2.bytes.toNat) ∧
-      ∀ g j, (g = .stack ∧ C.own ≤ j) ∨ (∃ i o, i < C.spec.outs.size ∧ cellAt C C.spec.outs[i]! = some (g, o) ∧ o ≤ j ∧
-        j < o + C.spec.outs[i]!.2.bytes.toNat) ∨ bytesOf s'.mem g j = bytesOf sm.mem g j := by
+      (∀ g j, (g = .stack ∧ C.own ≤ j) ∨ (∃ i o, i < C.spec.outs.size ∧ cellAt C C.spec.outs[i]! = some (g, o) ∧ o ≤ j ∧
+        j < o + C.spec.outs[i]!.2.bytes.toNat) ∨ bytesOf s'.mem g j = bytesOf sm.mem g j) ∧
+      ∀ r ∈ C.spec.rets, r.toNat < 6 → s'.regs[r.toNat]! = t.regs[r.toNat]! := by
   obtain ⟨hk, A', s1, g1, g2, g3, g4⟩ := CRel.run (sys := sys) hC _ _ _ _ _ _ _ h hr (by simpa using hcu)
   obtain ⟨A', hA', g2⟩ := g2.within
   simp only [Nat.sub_zero, Int.sub_zero, Int.natCast_zero] at g1 g3
@@ -1715,13 +1717,16 @@ theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs}
       split at hx
       · rename_i hall
         have hf0 : t.frames.size = 0 := by omega
-        have h0 : C.quiet = false → A'.reg 0 ≠ .undef := fun hq e => by
+        have hgives : ¬ ((A'.reg 0 = .undef ∧ C.quiet = false) ∨ (C.spec.rets.any fun r => decide (A'.reg r = .undef)) = true) := fun e => by
           obtain ⟨l, hl, -⟩ := hC.closed _ _ _ hA'
           unfold succs at hl
           rw [if_neg (by omega)] at hl
           have hk : A'.k = [] := List.eq_nil_of_length_eq_zero (by rw [g2.calls, hf0])
-          simp only [hi, succsOf, hk, e, hq, if_true, and_self] at hl
+          simp only [hi, succsOf, hk] at hl
+          rw [if_pos e] at hl
           cases hl
+        have h0 : C.quiet = false → A'.reg 0 ≠ .undef := fun hq e => hgives (.inl ⟨e, hq⟩)
+        have h1 : ∀ r ∈ C.spec.rets, A'.reg r ≠ .undef := fun r hr e => hgives (.inr (List.any_eq_true.mpr ⟨r, hr, by simpa using e⟩))
         have hsz : s1.frames.size = C.depth + 1 := by rw [g2.nframes, hf0]
         have hback : s1.frames.back! = f0 := by
           have : s1.frames.back! = s1.frames[C.depth]! := by simp [Array.back!, hsz]
@@ -1729,9 +1734,10 @@ theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs}
         have hstep := exit_step (F := C.F) (sys := sys) ⟨by rw [g2.pc]; exact hlt, by rw [g2.pc]; exact hi⟩ (by omega) hpos f0 hback
         have e0 := fun hq => (g2.regs 0 (by omega)).eq (h0 hq)
         obtain ⟨v0, v6, v7, v8, v9, v10⟩ := retRegs_vals s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10 g2.sn
+        have vl := fun i (hi : i < 6) => retRegs_low s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10 g2.sn hi
         have vs : (retRegs s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10).size = 11 := by simp [retRegs, g2.sn]
-        generalize retRegs s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10 = R at hstep v0 v6 v7 v8 v9 v10 vs
-        refine ⟨{ s1 with cu := s1.cu - 1, frames := s1.frames.pop, pc := f0.returnPc, regs := R }, fun n => ?_, ?_, rfl, g2.rd, by show (s1.frames.pop).size = _; rw [Array.size_pop, hsz]; rfl, fun i hi' => ?_, vs, fun hq => v0.trans (e0 hq), v6, v7, v8, v9, v10, g2.shape, g2.outn, fun i hi' => ?_, fun g j => ?_⟩
+        generalize retRegs s1.regs f0.savedR6 f0.savedR7 f0.savedR8 f0.savedR9 f0.savedR10 = R at hstep v0 v6 v7 v8 v9 v10 vs vl
+        refine ⟨{ s1 with cu := s1.cu - 1, frames := s1.frames.pop, pc := f0.returnPc, regs := R }, fun n => ?_, ?_, rfl, g2.rd, by show (s1.frames.pop).size = _; rw [Array.size_pop, hsz]; rfl, fun i hi' => ?_, vs, fun hq => v0.trans (e0 hq), v6, v7, v8, v9, v10, g2.shape, g2.outn, fun i hi' => ?_, fun g j => ?_, fun r hr hr6 => ?_⟩
         · rw [g1 n, Nat.add_comm, runFuel, hstep]
         · show (s1.cu - 1).toInt = _
           rw [Sym.cu_pred hpos, g3]; omega
@@ -1747,6 +1753,7 @@ theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs}
           · exact .inl k
           · exact .inr (.inl ⟨i, o, k1, k3⟩)
           · exact .inr (.inr k)
+        · exact (vl _ hr6).trans ((g2.regs _ (by omega)).eq (h1 r hr))
       · cases hx
 
 end

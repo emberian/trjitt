@@ -1371,7 +1371,9 @@ static void cl_run(Cl *c, uint32_t bi, int emit) {
             }
             if (emit) {
                 /* a way out that leaves an output alone is not what was recorded: the interpreter says what to make of it */
-                if (s->wrote != ((1U << c->k->n_out) - 1U)) { cl_bail(c); break; }
+                uint32_t no = c->k->n_out;
+                for (; no && c->k->out[no - 1U].va <= 5ULL; no--) a_store(a, x_mem(RDI, (int32_t)offsetof(FxCallBlk, out) + 8 * (int32_t)(no - 1U)), CL_REG[c->k->out[no - 1U].va]);
+                if (s->wrote != ((1U << no) - 1U)) { cl_bail(c); break; }
                 a_store(a, x_mem(RDI, (int32_t)offsetof(FxCallBlk, r0)), CL_REG[0]);
                 a_mov(a, RAX, x_reg(CL_STEPS));
                 size_t f;

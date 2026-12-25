@@ -83,7 +83,7 @@ structure DeriveNotes (Q : VerifiedProgram) (D : Dag) (C : PathCode) (pc : Nat) 
   node : i < D.nds.size ∧ D.nds[i]! = .call c
   derive : c.derive = some (find, n)
   code : Q.insns[pc]! = some (.callSyscall (if find then SYS_SOL_TRY_FIND_PROGRAM_ADDRESS else SYS_SOL_CREATE_PROGRAM_ADDRESS)) ∧ ∃ off, Q.insns[pc + 1]! = some (.jcc64Imm .ne 0 off 0) ∧ jumpTargetPc (pc + 1) off = C.fail
-  outs : c.outs.size = 4
+  outs : c.nres = 4
   fits : n + 32 ≤ 8 * c.ins.size ∧ (n + 31) / 32 ≤ 15 ∧ 0 < n ∧ sw + c.ins.size ≤ 512 ∧ tw + 2 * ((n + 31) / 32) ≤ 512 ∧ ow + 4 ≤ 512 ∧ bw < 512 ∧ (bw < ow ∨ ow + 4 ≤ bw)
   seeds : ∀ k, k < c.ins.size → ∃ x, σ.word (sw + k) = some x ∧ isRef D c.ins[k]!.2.2 x = true
   table : ∀ k, k < (n + 31) / 32 → σ.word (tw + 2 * k) = some (.lit (0x200000000 + (C.base + (8 * sw + 32 * k)).toUInt64)) ∧ σ.word (tw + 2 * k + 1) = some (.lit (min 32 (n - 32 * k)).toUInt64)

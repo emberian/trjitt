@@ -204,8 +204,8 @@ def isNd (D : Dag) (n : Nd) (x : Sx) : Bool :=
   -- a derivation's units: 1500 for every bump it tried, down from 255
   | .res k i => match D.nds[i]! with
     | .call c => match c.derive with
-      | some (true, _) => decide (k = c.outs.size) && x.strip == bin' .mul (bin' .sub (.lit 256) (.v (D.nc + i))) (.lit 1500)
-      | some (false, _) => decide (k = c.outs.size) && x == .lit 1500
+      | some (true, _) => decide (k = c.nres) && x.strip == bin' .mul (bin' .sub (.lit 256) (.v (D.nc + i))) (.lit 1500)
+      | some (false, _) => decide (k = c.nres) && x == .lit 1500
       | none => false
     | _ => false
   | _ => false
@@ -396,9 +396,17 @@ def outCells (D : Dag) (c : CallSpec) (rs : List Nat) : List (Nat × MemWidth ×
 /-- `r0` as the callee left it, and `r1 .. r5` unknown. -/
 def SSt.returned (σ : SSt) (x : Option Sx) : SSt := (((((σ.set 0 x).set 1 none).set 2 none).set 3 none).set 4 none).set 5 none
 
+/-- The registers behind the call of a copy, but for further results: `r` has the count. -/
+def SSt.behind (σ : SSt) (D : Dag) (i : Nat) (r : Reg) (st : Nat) (g : Bool) : SSt := (σ.returned (if g then some (.v (D.nc + i)) else none)).set r (some (.v (D.nc + st)))
+
+/-- The registers `l` have the results from the `k`-th on. -/
+def setRets (D : Dag) (rs : List Nat) : Nat → List Reg → SSt → SSt
+  | _, [], σ => σ
+  | k, q :: l, σ => setRets D rs (k + 1) l (σ.set q (some (.v (D.nc + rs.getD k 0))))
+
 /-- What the places hold behind the call. -/
 def afterCall (D : Dag) (C : PathCode) (σ : SSt) (i : Nat) (r : Reg) (st : Nat) (rs : List Nat) (c : CallSpec) (g : Bool) : SSt :=
-  { regs := ((σ.returned (if g then some (.v (D.nc + i)) else none)).set r (some (.v (D.nc + st)))).regs
+  { regs := (setRets D rs c.outs.size c.rets (σ.behind D i r st g)).regs
     frame := ((σ.setWord C.cw none).setWord C.tw none).frame
     cells := outCells D c rs }
 
@@ -415,8 +423,9 @@ def callStep (Ps : Array Prog) (Q : VerifiedProgram) (D : Dag) (C : PathCode) (p
   | .call c, some prog, some (.callImm t), some (.ldx .b8 a 10 o), some (.jcc64Imm .gt b off m) =>
     if i < D.nds.size ∧ n < C.copies.size ∧ renamed #[] c = P.c ∧ c.regs.size = 5 ∧ t = P.pc ∧ a = r ∧ b = r ∧ r.toNat < 10 ∧ wordAt C.cw o = true ∧
         jumpTargetPc (pc + 2) off = C.fail ∧ sext32To64 m = replayLimit.toUInt64 ∧ oneAt C.base σ C.cw = true ∧ argsOk D σ c.regs P.args ∧ cellsHold D σ c.ins ∧
-        st < D.nds.size ∧ D.nds[st]! = .res c.outs.size i ∧ resultsAre D i rs c.outs.size then
-      some (afterCall D C σ i r st rs c (givesR0 (siteOf prog Q C P.c) P.nodes))
+        st < D.nds.size ∧ D.nds[st]! = .res c.nres i ∧ resultsAre D i rs c.nres = true ∧
+        (c.rets.all fun q => decide (1 ≤ q.toNat ∧ q.toNat ≤ 5 ∧ q ≠ r) && gives (siteOf prog Q C P.c) P.nodes q) = true then
+      some (afterCall D C σ i r st rs c (gives (siteOf prog Q C P.c) P.nodes 0))
     else none
   | _, _, _, _, _ => none
 
@@ -432,7 +441,7 @@ def deriveStep (Q : VerifiedProgram) (D : Dag) (C : PathCode) (pc : Nat) (σ : S
     | some (find, n) =>
       let sl := slicesOf n
       if i < D.nds.size ∧ h = (if find then SvmSyscalls.SYS_SOL_TRY_FIND_PROGRAM_ADDRESS else SvmSyscalls.SYS_SOL_CREATE_PROGRAM_ADDRESS) ∧
-          jumpTargetPc (pc + 1) off = C.fail ∧ c.outs.size = 4 ∧ n + 32 ≤ 8 * c.ins.size ∧ sl.length ≤ 15 ∧ 0 < n ∧
+          jumpTargetPc (pc + 1) off = C.fail ∧ c.nres = 4 ∧ n + 32 ≤ 8 * c.ins.size ∧ sl.length ≤ 15 ∧ 0 < n ∧
           sw + c.ins.size ≤ 512 ∧ tw + 2 * sl.length ≤ 512 ∧ ow + 4 ≤ 512 ∧ bw < 512 ∧ (bw < ow ∨ ow + 4 ≤ bw) ∧
           (List.range c.ins.size).all (fun k => match σ.word (sw + k) with | some x => isRef D c.ins[k]!.2.2 x | none => false) ∧
           (List.range sl.length).all (fun k => decide (σ.word (tw + 2 * k) = some (at' (8 * sw + sl[k]!.1)) ∧ σ.word (tw + 2 * k + 1) = some (.lit sl[k]!.2.toUInt64))) ∧

@@ -36,6 +36,8 @@
  *   PATHS_MEMO (0; 1: every run is made twice, on a copy without and then with a memo (`trjitt_path_run_memo`), which has to
  *                 make no difference; 2: with stamps for the accounts too, some of which are only marked dirty where they changed; 3: with stamps
  *                 that do not say when an account has changed, which the test has to notice)
+ *   PATHS_NONCE (0; 1, with PATHS_HOST: every run is made once more as a message with a durable nonce, which begins with an instruction that the
+ *                 host has done (TRJITT_SIM_HOST_NONCE). It has to come out the same, one instruction later and 150 units dearer; and without that instruction not at all)
  *   PATHS_ENTRIES (4; how many entries the memo has)
  *   PATHS_UNPROVED (0; paths that may be given up because the certificate checker does not accept them, reason 103)
  */
@@ -174,7 +176,66 @@ static void named_keep(Named *q, const uint8_t key[32], const TrjittPathAccount 
 }
 static uint64_t differing(const uint8_t *x, const uint8_t *y, uint64_t n) { uint64_t m = 0ULL; for (uint64_t i = 0ULL; i < n; i++) if (x[i] != y[i]) m |= 1ULL << (i / 8U & 63U); return m; }
 
+/* ---- as a message with a nonce ---- */
+static uint64_t nonce_runs, nonce_held, nonce_bad;
+static void as_nonce(TrjittPathStore *ps, const TrjittSimTx *tx, const TrjittPathAccount *before, const TrjittPathAccount *after, const TrjittSimClock *clock, int held, const TrjittPathOutcome *want) {
+    static const uint8_t SYSTEM[32] = { 0 }, ADVANCE[4] = { 4, 0, 0, 0 };
+    const uint32_t n = tx->static_accounts_len, ro = tx->num_readonly_unsigned, at = n - ro;   /* the nonce goes behind the last writable account */
+    if (n + 3U > TRJITT_SIM_MAX_TX_ACCOUNTS || tx->instructions_len >= 64U) return;
+    static uint8_t keys[TRJITT_SIM_MAX_TX_ACCOUNTS][32], refs[64][256], nonce[88], sysvar[16], sys[16], owner[32];
+    TrjittPathAccount ac[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    TrjittSimCompiledIx ix[64];
+    TrjittSimTx t = *tx;
+    uint32_t sy = 0U;
+    while (sy < n && memcmp(tx->static_accounts[sy], SYSTEM, 32U) != 0) sy++;
+    #define TO(a_) ((uint8_t)((a_) < at ? (a_) : (a_) + 1U))
+    for (uint32_t a = 0U; a < n; a++) {
+        memcpy(keys[TO(a)], tx->static_accounts[a], 32U); ac[TO(a)] = before[a];
+        mem_is(&ac[TO(a)], (uint8_t *)malloc(8U + (size_t)before[a].data_len)); memcpy(MEM(ac[TO(a)]), MEM(before[a]), 8U + (size_t)before[a].data_len);
+    }
+    memset(ac + at, 0, sizeof(ac[0])); memset(ac + n + 1U, 0, 2U * sizeof(ac[0]));
+    memset(keys[at], 0xA1, 32U); memset(keys[n + 1U], 0xA2, 32U); memset(keys[n + 2U], 0, 32U);
+    mem_is(&ac[at], nonce); ac[at].data_len = 80U; ac[at].owner = owner; *ac[at].lamports = 1500000U;
+    mem_is(&ac[n + 1U], sysvar); ac[n + 1U].owner = owner; mem_is(&ac[n + 2U], sys); ac[n + 2U].owner = owner; ac[n + 2U].executable = 1U;
+    const uint8_t adv[3] = { (uint8_t)at, (uint8_t)(n + 1U), 0U };
+    ix[0] = (TrjittSimCompiledIx){ .program_id_index = sy < n ? TO(sy) : (uint8_t)(n + 2U), .accounts = adv, .accounts_len = 3U, .data = ADVANCE, .data_len = 4U };
+    for (uint32_t k = 0U; k < tx->instructions_len; k++) {
+        ix[k + 1U] = tx->instructions[k]; ix[k + 1U].program_id_index = TO(tx->instructions[k].program_id_index);
+        for (uint32_t q = 0U; q < tx->instructions[k].accounts_len; q++) refs[k][q] = TO(tx->instructions[k].accounts[q]);
+        ix[k + 1U].accounts = refs[k];
+    }
+    t.static_accounts = (const uint8_t (*)[32])keys; t.static_accounts_len = (uint8_t)(n + (sy < n ? 2U : 3U)); t.num_readonly_unsigned = (uint8_t)(ro + (sy < n ? 1U : 2U));
+    t.instructions = ix; t.instructions_len = tx->instructions_len + 1U; t.cu_limit = tx->cu_limit + 150U; t.host_rules |= TRJITT_SIM_HOST_NONCE;
+    TrjittPathOutcome out;
+    memset(&out, 0, sizeof(out));
+    const int h = trjitt_path_run(ps, &t, ac, clock, &out);
+    int bad = h != held;
+    if (h && held) {
+        bad |= out.err.kind != want->err.kind || out.units_consumed != want->units_consumed + 150U || (out.err.kind == TRJITT_SIM_IX_ERR_CUSTOM && (out.err.ix_index != want->err.ix_index + 1U || out.err.custom_code != want->err.custom_code));
+        for (uint32_t a = 0U; a < n; a++) bad |= memcmp(MEM(ac[TO(a)]), MEM(after[a]), 8U + (size_t)after[a].data_len) != 0;
+        bad |= *ac[at].lamports != 1500000U;
+    }
+    ix[0].data = SYSTEM;        /* an instruction that is no such advance: no path may leave it out */
+    bad |= trjitt_path_run(ps, &t, ac, clock, &out) != 0;
+    for (uint32_t a = 0U; a < n; a++) free(MEM(ac[TO(a)]));
+    #undef TO
+    nonce_runs++; nonce_held += (uint64_t)h;
+    if (bad) { nonce_bad++; if (nonce_bad < 10U) printf("with a nonce: another result (%d, %d)\n", h, held); }
+}
+
+static int path_run_memo(TrjittPathStore *ps, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathOutcome *out);
 static int path_run(TrjittPathStore *ps, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathOutcome *out) {
+    static int on = -1;
+    if (on < 0) on = env_u("PATHS_NONCE", 0U) != 0U;
+    if (!on || !(tx->host_rules & TRJITT_SIM_HOST_FEE)) return path_run_memo(ps, tx, ac, clock, out);
+    TrjittPathAccount cp[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) { cp[a] = ac[a]; mem_is(&cp[a], (uint8_t *)malloc(8U + (size_t)ac[a].data_len)); memcpy(MEM(cp[a]), MEM(ac[a]), 8U + (size_t)ac[a].data_len); }
+    const int h = path_run_memo(ps, tx, ac, clock, out);
+    as_nonce(ps, tx, cp, ac, clock, h, out);
+    for (uint32_t a = 0U; a < tx->static_accounts_len; a++) free(MEM(cp[a]));
+    return h;
+}
+static int path_run_memo(TrjittPathStore *ps, const TrjittSimTx *tx, const TrjittPathAccount *ac, const TrjittSimClock *clock, TrjittPathOutcome *out) {
     static void *mem;
     if (!mem) {
         memo_mode = (uint32_t)env_n("PATHS_MEMO", 0U);
@@ -217,6 +278,8 @@ static int path_run(TrjittPathStore *ps, const TrjittSimTx *tx, const TrjittPath
 }
 /* the end of a test: did a memo ever make a difference? */
 static uint64_t memo_verdict(void) {
+    if (nonce_runs) printf("with a nonce: %" PRIu64 " runs, %" PRIu64 " on a path; %" PRIu64 " differ\n", nonce_runs, nonce_held, nonce_bad);
+    if (nonce_bad || (env_u("PATHS_NONCE", 0U) && !nonce_held)) return 1ULL;
     if (!memo_mode) return 0ULL;
     TrjittPathMemoStats m;
     trjitt_path_memo_stats(memo, &m);

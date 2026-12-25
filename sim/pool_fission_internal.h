@@ -90,7 +90,9 @@ uint32_t fx_exact_way_end(const FxExact *x, uint32_t at);
 #define FX_MAX_WIN 48U
 #define FX_CALL_MAX_IN  32U     /* of a callee at most FX_CAND_MAX_IN; words of seeds and program of a derivation */
 #define FX_CAND_MAX_IN  12U
-#define FX_CALL_MAX_OUT 4U
+#define FX_CAND_MAX_OUT 4U      /* cells of its caller's that a callee may store to, */
+#define FX_CALL_MAX_OUT 9U      /* and what it leaves in r1 .. r5 that its caller reads: a function gives 16 bytes in two registers. Those outputs come last, at the "addresses" 1 .. 5 */
+#define FX_OUT_REG 0xF0U        /* `aux` of the CALLOUT of register r, more by r, until it is known whether anything reads it (`fx_keep_raw`) */
 typedef struct FxCallCell { uint64_t va; uint32_t width; FxOpnd v; } FxCallCell;
 typedef struct FxCall {
     const TrjittSimdProgram *prog;
@@ -101,8 +103,9 @@ typedef struct FxCall {
     uint32_t   n_in, n_out;
     FxCallCell in[FX_CALL_MAX_IN];
     FxCallCell out[FX_CALL_MAX_OUT];
-    uint64_t   r0;
+    uint64_t   r0, left[5];     /* `left`: r1 .. r5 when it returned */
     uint32_t   steps;
+    uint32_t   unread;          /* argument registers that held something not known, which the callee does not use: a mask */
     uint32_t   intrinsic;       /* TRJITT_FX_UDIVMOD128: proved to be that (`fx_divides`); or 0 */
     const FxExact *exact;       /* ... and how many instructions it takes; or NULL */
     uint8_t    elf_sha256[32];  /* of the callee's program */
@@ -281,6 +284,8 @@ void      fx_slicer_set_rent(FxSlicer *s, int on);
 /* Record for any later state, not for one batch: the clock is a value, and so are addresses in
  * windows. Every account that is not a program has to be in the hot set. */
 void      fx_slicer_set_keep(FxSlicer *s, int on);
+/* From now on the function at `entry_pc` of the program with this hash is followed where it is called, and not made one operation. 0 when that was known. */
+int       fx_slicer_avoid(FxSlicer *s, const uint8_t elf_sha256[32], uint64_t entry_pc);
 
 /* Have a tape checked against the programs it stands for (`pool_fission_cert.c`): 1 when the checker
  * proved it, 0 when it did not, below 0 when it could not read the certificate or (FX_CERT_OUTSIDE) was
@@ -549,7 +554,11 @@ FxCalleeFn fx_jit_exact(FxCode *c, const FxExact *x, const uint8_t out[4]);
 typedef struct FxProved FxProved;
 /* The tapes of `n` paths of one structure as code that is proved to do what they do: what `trjitt_lower_tapes` says of them, in
  * memory of `malloc`, or NULL (`why`, when not NULL). `ro[i]`: the hashes of the programs whose data tape i reads. */
-uint64_t  *fx_lower_paths(FxProver *v, const FxTapeX *const *x, const uint8_t (*const *ro)[32], uint32_t n, const TrjittPathAccount *ac, uint32_t n_ac, uint64_t *n_words, char why[128]);
+/* `of`, or NULL: the function whose copy could not be written, when it is that; else its `known` is 0. */
+typedef struct FxCallee { uint8_t elf_sha256[32]; uint64_t entry_pc; int known; } FxCallee;
+uint64_t  *fx_lower_paths(FxProver *v, const FxTapeX *const *x, const uint8_t (*const *ro)[32], uint32_t n, const TrjittPathAccount *ac, uint32_t n_ac, uint64_t *n_words, char why[128],
+                           FxCallee *of);
+
 const FxProved *fx_proved_load(FxCode *code, uint64_t *w, uint64_t n, const FxTapeX *const *x, uint32_t n_x, const uint64_t len[FX_SLOTS], uint32_t *joined, void *(*take)(void *user, size_t n), void *user);
 /* 1 when a path held. `left[0]`: its units, `left[1]`: which one; behind them its log, as `x->log` of its tape says. `say`: how it ended, if none did. */
 int        fx_proved_run(const FxProved *p, const FxSlots *slots, uint64_t *left, int say);

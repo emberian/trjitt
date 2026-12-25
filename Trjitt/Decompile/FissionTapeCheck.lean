@@ -53,8 +53,8 @@ def opOk (t : FissionTape) (i : Nat) : Bool :=
     | .call j =>
       match t.calls[j]? with
       | none => false
-      | some c => (c.derive.isNone || c.outs.size == 4) && c.regs.toList.all (fun a => a < t.consts.size + i) && c.ins.toList.all (fun q => q.2.2 < t.consts.size + i) &&
-          (List.range (c.outs.size + 1)).all fun k => t.ops[i + 1 + k]? = some (.callout k j)
+      | some c => (c.derive.isNone || (c.outs.size == 4 && c.rets.isEmpty)) && c.regs.toList.all (fun a => a < t.consts.size + i) && c.ins.toList.all (fun q => q.2.2 < t.consts.size + i) &&
+          (List.range (c.nres + 1)).all fun k => t.ops[i + 1 + k]? = some (.callout k j)
     | _ => true
 
 def tapeOk (t : FissionTape) : Bool := (List.range t.ops.size).all (opOk t)
@@ -258,7 +258,7 @@ def isSteps (t : FissionTape) (tab : Tab) (x : Atom) : Bool :=
   match tab.get x with
   | some (.raw i) => t.consts.size ≤ i && i < t.consts.size + t.ops.size &&
       match t.ops[i - t.consts.size]! with
-      | .callout k j => (t.calls.getD j default).outs.size ≤ k
+      | .callout k j => (t.calls.getD j default).nres ≤ k
       | _ => false
   | _ => false
 
@@ -510,7 +510,7 @@ def rdIx : RM Ix := do
 
 def parse (w : ByteArray) : Except String Cert := (·.1) <$> (go.run { w })
 where go : RM Cert := do
-  unless (← rd) = 4 do throw "version"
+  unless (← rd) = 5 do throw "version"
   let limit ← rdN
   let heap ← rdN
   let code ← rd
@@ -547,6 +547,7 @@ where go : RM Cert := do
   let calls ← many ncall do
     let kind ← rdN
     let seeds ← rdN
+    let mask ← rdN
     let derive ← match kind with
       | 0 => pure none
       | 1 => pure (some (true, seeds))
@@ -561,7 +562,10 @@ where go : RM Cert := do
     let nout ← rdN
     let ins ← many ni do return (← rd, ← rdW, ← rdN)
     let outs ← many nout do return (← rd, ← rdW)
-    return { prog, entry, r10, ownLo, regs, ins, outs, derive }
+    if derive.isSome then return { prog, entry, r10, ownLo, regs, ins, outs, derive }
+    -- an output at an address up to 5 is what the callee leaves in that register; those come last
+    return { prog, entry, r10, ownLo, regs, ins, outs := outs.filter (5 < ·.1), derive
+             rets := ((outs.filter (·.1 ≤ 5)).map (·.1.toUInt8)).toList, unread := (List.range 5).filter mask.testBit }
   let ros ← many nro rdN
   return { tape := { consts, ops, calls, ros }, shape := { accts, ixs, heap, rentVar, depth, ret := if rets = 0 then none else some (retLen, if retLen = 0 then .empty else retPid) }, wins, limit, code }
 

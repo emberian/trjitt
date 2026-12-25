@@ -153,7 +153,7 @@ theorem table_load {sys : SyscallHandler} (hX : Placed X) (hs0 : s0.mem.stack.va
 theorem list_sound {sys : SyscallHandler} {nodes : Array Node} (hX : Placed X) (h0 : 0 < s0.frames.size) (hs0 : s0.mem.stack.vaddr = 0x200000000) (hD : X.mapped = true → DataAt X.P X.Q.cfg s0.mem) (hN : ∀ nd ∈ nodes, nodeOk X nodes nd = true) : ∀ (n : Nat) (nd : Node) (k : Nat) (r : RSt) (s sF : VmState),
     nd ∈ nodes → Runs X iv s0 nd.st k r s → Ends X.Q sys n s sF →
       ∃ m k' r' s', m < n ∧ Back X iv s0 k' r' s' ∧ Ends X.Q sys m (returned s' s'.frames.back!) sF ∧ k ≤ k' ∧ (∀ N, k' ≤ k + N → rrun X.P X.c iv N k r = some (k', r')) ∧
-        (givesR0 X nodes = true → r'.reg 0 = s'.getReg 0) := by
+        (∀ q : Reg, q.toNat < 10 → gives X nodes q = true → r'.reg q = s'.getReg q) := by
   intro n
   induction n using Nat.strongRecOn with
   | _ n ih =>
@@ -170,7 +170,7 @@ theorem list_sound {sys : SyscallHandler} {nodes : Array Node} (hX : Placed X) (
   -- on to a state of the list
   have go : ∀ {m : Nat} {b : ASt} {k1 : Nat} {r1 : RSt} {s1 : VmState}, m < n → b ∈ l → Runs X iv s0 b k1 r1 s1 → Ends X.Q sys m s1 sF →
       ∃ m' k' r' s', m' < m ∧ Back X iv s0 k' r' s' ∧ Ends X.Q sys m' (returned s' s'.frames.back!) sF ∧ k1 ≤ k' ∧ (∀ N, k' ≤ k1 + N → rrun X.P X.c iv N k1 r1 = some (k', r')) ∧
-        (givesR0 X nodes = true → r'.reg 0 = s'.getReg 0) := fun {m b k1 r1 s1} hm hb hr1 he1 => by
+        (∀ q : Reg, q.toNat < 10 → gives X nodes q = true → r'.reg q = s'.getReg q) := fun {m b k1 r1 s1} hm hb hr1 he1 => by
     obtain ⟨j, hj, hle⟩ := follow_sound hnd b hb
     exact ih m hm nodes[j]! k1 r1 s1 sF (by rw [getElem!_pos nodes j hj]; exact Array.getElem_mem hj) (hr1.le hle) he1
   unfold Node.succ at hl
@@ -192,20 +192,20 @@ theorem list_sound {sys : SyscallHandler} {nodes : Array Node} (hX : Placed X) (
           cases N with
           | zero => omega
           | succ N => rw [rrun, hr1]; exact w5 N (by omega)
-        · refine ⟨m, k + 1, r, s, by omega, ⟨h.sane, g3, fun i hi => ?_, h.mems.size, h.mems.low, g4, ?_, h.rest⟩, by rw [← g2]; exact e1, by omega, fun N hN' => ?_, fun hz => ?_⟩
+        · refine ⟨m, k + 1, r, s, by omega, ⟨h.sane, g3, fun i hi => ?_, h.mems.size, h.mems.low, g4, ?_, h.rest⟩, by rw [← g2]; exact e1, by omega, fun N hN' => ?_, fun q hq10 hz => ?_⟩
           · obtain ⟨v, hv⟩ := Option.isSome_iff_exists.mp (g5 i hi)
             exact ⟨v, hv, h.mems.outv i v hi hv⟩
           · have := h.room; have := live_cu he; omega
           · cases N with
             | zero => omega
             | succ N => rw [rrun, g1]
-          · unfold givesR0 at hz
+          · unfold gives at hz
             rw [Array.all_eq_true_iff_forall_mem] at hz
             have hz := hz nd hmem
             obtain ⟨x1, x2⟩ := at_exit h hi hn g1
             simp only [x1, x2, hi, List.isEmpty_nil, decide_true, Bool.and_true, Bool.true_and, Bool.not_eq_true', decide_eq_false_iff_not] at hz
-            have := h.regs 0 (by decide)
-            cases hv : nd.st.av 0 with
+            have := h.regs q hq10
+            cases hv : nd.st.av q with
             | unset => exact absurd hv hz
             | any => rw [hv] at this; exact this
             | k c => rw [hv] at this; exact this.1.trans this.2.symm
@@ -343,8 +343,8 @@ theorem callee_sound {sys : SyscallHandler} {args : List AV} {cpc : Nat} {nodes 
     (hins : ∀ i, i < X.c.ins.size → readM (stk s0) (rel (inCells X.c)[i]!.1.toNat) (inCells X.c)[i]!.2 = iv.getD i 0) (hcnt : readM (stk s0) (rel X.cnt) .b8 = 1)
     (hD : X.mapped = true → DataAt X.P X.Q.cfg s0.mem)
     {n : Nat} {sF : VmState} (he : Ends X.Q sys n s0 sF) :
-    ∃ m k' r' s', m < n ∧ Back X iv s0 k' r' s' ∧ Ends X.Q sys m (returned s' s0.frames.back!) sF ∧ (k' ≤ replayLimit → replay X.P X.c rv iv = some (k', r'.reg 0, r'.out.map fun v => v.getD 0)) ∧
-      (givesR0 X nodes = true → r'.reg 0 = s'.getReg 0) := by
+    ∃ m k' r' s', m < n ∧ Back X iv s0 k' r' s' ∧ Ends X.Q sys m (returned s' s0.frames.back!) sF ∧ (k' ≤ replayLimit → replay X.P X.c rv iv = some (k', r'.reg 0, (r'.out.map fun v => v.getD 0) ++ (X.c.rets.map r'.reg).toArray)) ∧
+      (∀ q : Reg, q.toNat < 10 → gives X nodes q = true → r'.reg q = s'.getReg q) := by
   simp only [calleeOk, Bool.and_eq_true, decide_eq_true_eq] at hok
   obtain ⟨⟨⟨o1, o2, o3⟩, o4⟩, o5⟩ := hok
   have hX := Site.ok_placed o1
@@ -376,7 +376,7 @@ theorem callee_sound {sys : SyscallHandler} {args : List AV} {cpc : Nat} {nodes 
       rest := rfl }
   obtain ⟨m, k', r', s', w1, w2, w3, w4, w5, w6⟩ := list_sound (sys := sys) hX h0 hs.base hD (fun nd hnd => o5 nd hnd) n nodes[0]! 0 (begun X.c rv) s0 sF (by rw [getElem!_pos nodes 0 o3]; exact Array.getElem_mem o3) (start.le o4) he
   refine ⟨m, k', r', s', w1, w2, by rw [← w2.frames]; exact w3, fun hk => ?_, w6⟩
-  have : replay X.P X.c rv iv = (rrun X.P X.c iv replayLimit 0 (begun X.c rv)).map fun (k, s) => (k, s.regs[0]!, s.out.map fun v => v.getD 0) := rfl
+  have : replay X.P X.c rv iv = (rrun X.P X.c iv replayLimit 0 (begun X.c rv)).map fun (k, s) => (k, s.regs[0]!, (s.out.map fun v => v.getD 0) ++ (X.c.rets.map s.reg).toArray) := rfl
   rw [this, w5 replayLimit (by omega)]
   rfl
 

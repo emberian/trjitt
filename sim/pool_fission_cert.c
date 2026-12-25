@@ -18,9 +18,9 @@
  *   per window   root as recorded, range (`FX_RANGE_VAL`), first and last address, written, and which
  *                it is of the RANGEs with these bounds and that recorded root, in the tape's order
  *   the constants; the operations, two words each
- *   per call     what it derives (0: a callee is run; 1, 2: an address, `FX_PDA_*`), seed bytes,
+ *   per call     what it derives (0: a callee is run; 1, 2: an address, `FX_PDA_*`), seed bytes, argument registers it does not use,
  *                program, entry, r10, lowest own address, five registers, inputs, outputs,
- *                (address, width, value) per input, (address, width) per output
+ *                (address, width, value) per input, (address, width) per output; at an address from 1 to 5: what the callee leaves in that register
  *   the programs whose data ROLOAD reads
  * Programs are numbered as in the list of programs that goes with it.
  */
@@ -133,7 +133,7 @@ static void put_tape(FxWords *w, const FxTapeX *x, FxElves *e, const uint8_t *co
     for (uint32_t i = 0U; i < x->n_calls; i++) {
         const FxTapeCall *t = &x->calls[i];
         const FxCall *k = (const FxCall *)t->ctx;      /* the first member of a call site */
-        put(w, k->derive); put(w, k->seed_len);
+        put(w, k->derive); put(w, k->seed_len); put(w, k->unread);
         put(w, k->derive ? 0ULL : number(e, k->elf_sha256, ac, n_ac)); put(w, k->entry_pc); put(w, k->r10); put(w, k->own_lo);
         for (uint32_t j = 0U; j < 5U; j++) put(w, t->reg[j]);
         put(w, t->n_in); put(w, t->n_out);
@@ -150,7 +150,7 @@ int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const T
     FxWords w = { NULL, 0U, 0U, 0 };
     FxElves e = { .n = 0U };
     const uint32_t n_ro = programs_read(x), call = TRJITT_SIM_HOST_CALL_OF(tx->host_rules);
-    const uint64_t first[7] = { 4ULL, rp->cu_limit, c->heap, c->r0, call ? call : 1ULL, call != 0U, rp->ret_len };
+    const uint64_t first[7] = { 5ULL, rp->cu_limit, c->heap, c->r0, call ? call : 1ULL, call != 0U, rp->ret_len };
     const uint64_t head[7] = { n_ac, tx->instructions_len, c->n_wins, x->n_consts, x->n_ops, x->n_calls, n_ro };
     for (uint32_t i = 0U; i < 7U; i++) put(&w, first[i]);
     put_bytes(&w, rp->ret_program, 32U);
@@ -267,10 +267,12 @@ int fx_divides(const TrjittSimProgram *program, uint64_t entry_pc, const FxExact
     return yes;
 }
 
-uint64_t *fx_lower_paths(FxProver *v, const FxTapeX *const *x, const uint8_t (*const *ro)[32], uint32_t n, const TrjittPathAccount *ac, uint32_t n_ac, uint64_t *n_words, char why[128]) {
+uint64_t *fx_lower_paths(FxProver *v, const FxTapeX *const *x, const uint8_t (*const *ro)[32], uint32_t n, const TrjittPathAccount *ac, uint32_t n_ac, uint64_t *n_words, char why[128],
+                         FxCallee *of) {
     FxWords w = { NULL, 0U, 0U, 0 };
     FxElves e = { .n = 0U };
     if (why) why[0] = '\0';
+    if (of) of->known = 0;
     put(&w, n);
     for (uint32_t i = 0U; i < n; i++) {
         const uint8_t *sha[FX_CERT_PROGS];
@@ -291,6 +293,10 @@ uint64_t *fx_lower_paths(FxProver *v, const FxTapeX *const *x, const uint8_t (*c
         if (got > 0 && (uint64_t)got > cap) { free(out); cap = (uint64_t)got; continue; }
         if (got > 0 && out[0] == 1ULL) { *n_words = (uint64_t)got; break; }
         if (got > 1 && why) snprintf(why, 128U, "%.*s", (int)((got - 1) * 8 > 127 ? 127 : (got - 1) * 8), (const char *)(out + 1));
+        /* `ofCallee`, Trjitt/Decompile/TapeLower.lean */
+        unsigned prog;
+        unsigned long long pc;
+        if (got > 1 && of && why && sscanf(why, "callee %u %llu:", &prog, &pc) == 2 && prog < e.n) { memcpy(of->elf_sha256, e.sha[prog], 32U); of->entry_pc = pc; of->known = 1; }
         free(out); out = NULL;
         break;
     }

@@ -118,7 +118,7 @@ inductive FissionOp where
   | un (op : UnOp) (a : Nat)
   /-- Re-run callee `i`; defines its `r0`. -/
   | call (i : Nat)
-  /-- Result `k` of the call before it (call `i`), or, past the last, the instructions it took. -/
+  /-- Result `k` of the call before it (call `i`): its cells, then its registers; or, past the last, the instructions it took. -/
   | callout (k i : Nat)
   | accz
   | acca (a : Nat)
@@ -203,7 +203,14 @@ structure CallSpec where
   /-- Not a callee, but a program address derived from values: whether its bump is searched for, and how many
   bytes of seeds the words `ins` hold before the program's address. -/
   derive : Option (Bool × Nat) := none
+  /-- Registers of `r1 .. r5` that are results too, as the callee leaves them: a function gives 16 bytes in two registers. They come after `outs`. -/
+  rets : List Reg := []
+  /-- Arguments (0 to 4) that the callee does not use: what lies in their registers is nobody's business. -/
+  unread : List Nat := []
   deriving Repr, Inhabited
+
+/-- How many results a call has, but for its `r0`. -/
+def CallSpec.nres (c : CallSpec) : Nat := c.outs.size + c.rets.length
 
 /-- The state of a re-run callee (`fx_call_replay`). `own`: bytes it stored in its own frames, by
 address; `out`: the caller's cells it has written. -/
@@ -344,7 +351,19 @@ def replay (P : Prog) (c : CallSpec) (rv iv : Array UInt64) : Option (Nat × UIn
     { pc := c.entry
       regs := #[0, rv.getD 0 0, rv.getD 1 0, rv.getD 2 0, rv.getD 3 0, rv.getD 4 0, 0, 0, 0, 0, c.r10]
       frames := #[], own := {}, out := Array.replicate c.outs.size none }).map
-    fun (k, s) => (k, s.regs[0]!, s.out.map fun v => v.getD 0)
+    fun (k, s) => (k, s.regs[0]!, (s.out.map fun v => v.getD 0) ++ (c.rets.map s.reg).toArray)
+
+/-- A result in a cell. -/
+theorem results_cell (out : Array (Option UInt64)) (l : List UInt64) {i : Nat} (h : i < out.size) :
+    ((out.map fun v => v.getD 0) ++ l.toArray).getD i 0 = (out[i]!).getD 0 := by
+  rw [Array.getD_eq_getD_getElem?, Array.getElem?_append_left (by simpa using h)]
+  simp [h]
+
+/-- A result in a register. -/
+theorem results_reg (out : Array (Option UInt64)) (l : List UInt64) (j : Nat) :
+    ((out.map fun v => v.getD 0) ++ l.toArray).getD (out.size + j) 0 = l.getD j 0 := by
+  rw [Array.getD_eq_getD_getElem?, Array.getElem?_append_right (by simp)]
+  simp [List.getD_eq_getElem?_getD]
 
 /-! ### Addresses -/
 
@@ -414,7 +433,7 @@ def tstep (Ps : Array Prog) (t : FissionTape) (M : Mem) (s : TSt) : FissionOp �
       | none => none
       | some (k, r0, outs) => some { s.push r0 with outs := outs, steps := k }
   | .callout k i =>
-    some (s.push (if k < (t.calls.getD i default).outs.size then s.outs.getD k 0 else s.steps.toUInt64))
+    some (s.push (if k < (t.calls.getD i default).nres then s.outs.getD k 0 else s.steps.toUInt64))
   | .accz => some { s.push 0 with acca := 0, accb := 0 }
   | .acca a => some { s.push 0 with acca := (s.acca + (s.v a).toNat) % 2 ^ 128 }
   | .accb a => some { s.push 0 with accb := (s.accb + (s.v a).toNat) % 2 ^ 128 }

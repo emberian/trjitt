@@ -100,7 +100,7 @@ theorem resultsAre_get {i n : Nat} {rs : List Nat} (h : resultsAre D i rs n = tr
 
 /-- The values around a call that was made. -/
 theorem res_val (hV : Values Ps D M T) {i j k : Nat} (hj : j < D.nds.size) (hn : D.nds[j]! = .res k i) {c : CallSpec} (hc : D.nds[i]! = .call c) {r : Nat × UInt64 × Array UInt64} (hr : callVal Ps T c = some r) :
-    T (D.nc + j) = if k < c.outs.size then r.2.2.getD k 0 else r.1.toUInt64 := by
+    T (D.nc + j) = if k < c.nres then r.2.2.getD k 0 else r.1.toUInt64 := by
   rw [hV.node j hj, hn]; simp only [ndVal, hc, hr]
 
 theorem call_val (hV : Values Ps D M T) {i : Nat} (hi : i < D.nds.size) {c : CallSpec} (hc : D.nds[i]! = .call c) {r : Nat × UInt64 × Array UInt64} (hr : callVal Ps T c = some r) : T (D.nc + i) = r.2.1 := by
@@ -155,23 +155,27 @@ structure CallNotes (Ps : Array Prog) (Q : VerifiedProgram) (D : Dag) (C : PathC
   one  : oneAt C.base σ C.cw = true
   args : argsOk D σ c.regs K.args = true
   ins  : cellsHold D σ c.ins = true
-  took : st < D.nds.size ∧ D.nds[st]! = .res c.outs.size i
-  outs : resultsAre D i rs c.outs.size = true
+  took : st < D.nds.size ∧ D.nds[st]! = .res c.nres i
+  outs : resultsAre D i rs c.nres = true
+  rets : ∀ q ∈ c.rets, (1 ≤ q.toNat ∧ q.toNat ≤ 5 ∧ q ≠ r) ∧ gives (siteOf P Q C K.c) K.nodes q = true
   copy : K ∈ C.copies
 
 theorem callStep_notes {pc i n : Nat} {r : Reg} {st : Nat} {rs : List Nat} (hc : callStep Ps Q D C pc σ i n r st rs = some σ') :
-    ∃ c P K, CallNotes Ps Q D C pc σ i r st rs c P K ∧ σ' = afterCall D C σ i r st rs c (givesR0 (siteOf P Q C K.c) K.nodes) := by
+    ∃ c P K, CallNotes Ps Q D C pc σ i r st rs c P K ∧ σ' = afterCall D C σ i r st rs c (gives (siteOf P Q C K.c) K.nodes 0) := by
   unfold callStep at hc
   dsimp only at hc
   split at hc
   · rename_i c prog t a o b off lim hn hP hi1 hi2 hi3
     split at hc
     · rename_i hh
-      obtain ⟨c1, c2, c3, c5, c4, ca, cb, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16⟩ := hh
+      obtain ⟨c1, c2, c3, c5, c4, ca, cb, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17⟩ := hh
+      have c17 : ∀ q ∈ c.rets, (1 ≤ q.toNat ∧ q.toNat ≤ 5 ∧ q ≠ r) ∧ gives (siteOf prog Q C (C.copies.getD n default).c) (C.copies.getD n default).nodes q = true := fun q hq => by
+        have := List.all_eq_true.mp c17 q hq
+        rwa [Bool.and_eq_true, decide_eq_true_eq] at this
       have hK : C.copies.getD n default = C.copies[n] := by simp [Array.getD_eq_getD_getElem?, c2]
       have hm : C.copies.getD n default ∈ C.copies := by rw [hK]; exact Array.getElem_mem c2
       rw [c4] at hi1; rw [ca] at hi2; rw [cb] at hi3
-      exact ⟨c, prog, C.copies.getD n default, ⟨⟨c1, hn⟩, hP, c3, c5, ⟨hi1, o, off, lim, hi2, hi3, c8, c9, c10⟩, c7, c11, c12, c13, ⟨c14, c15⟩, c16, hm⟩, (Option.some.inj hc).symm⟩
+      exact ⟨c, prog, C.copies.getD n default, ⟨⟨c1, hn⟩, hP, c3, c5, ⟨hi1, o, off, lim, hi2, hi3, c8, c9, c10⟩, c7, c11, c12, c13, ⟨c14, c15⟩, c16, c17, hm⟩, (Option.some.inj hc).symm⟩
     · nomatch hc
   · nomatch hc
 
@@ -220,7 +224,7 @@ theorem oneAt_sound (h : Holds G M T σ s) {j : Nat} (hj : oneAt G.base σ j = t
     exact this
 
 /-- The machine behind the copy's return: `k'` instructions later by the callee's count. -/
-structure CameBack (Ps : Array Prog) (D : Dag) (T : Nat → UInt64) (C : PathCode) (G : Ground) (c : CallSpec) (g : Bool) (s t : VmState) (k' : Nat) (r : Nat × UInt64 × Array UInt64) : Prop where
+structure CameBack (Ps : Array Prog) (D : Dag) (T : Nat → UInt64) (C : PathCode) (G : Ground) (c : CallSpec) (g : Reg → Bool) (s t : VmState) (k' : Nat) (r : Nat × UInt64 × Array UInt64) : Prop where
   sane : Sane t
   pc : t.pc = s.pc + 1
   regs : ∀ q : Reg, 6 ≤ q.toNat → q.toNat ≤ 10 → t.getReg q = s.getReg q
@@ -232,11 +236,12 @@ structure CameBack (Ps : Array Prog) (D : Dag) (T : Nat → UInt64) (C : PathCod
   val : k' ≤ replayLimit → callVal Ps T c = some r
   took : r.1 = k'
   outs : ∀ i, i < c.outs.size → readM (stk t) (rel c.outs[i]!.1.toNat) c.outs[i]!.2 = r.2.2.getD i 0 ∧ G.base + 4096 ≤ rel c.outs[i]!.1.toNat ∧ rel c.outs[i]!.1.toNat + c.outs[i]!.2.bytes.toNat ≤ stackLen
-  r0 : g = true → t.getReg 0 = r.2.1
+  r0 : g 0 = true → t.getReg 0 = r.2.1
+  rets : ∀ j, j < c.rets.length → 1 ≤ (c.rets.getD j 0).toNat → (c.rets.getD j 0).toNat ≤ 5 → g (c.rets.getD j 0) = true → t.getReg (c.rets.getD j 0) = r.2.2.getD (c.outs.size + j) 0
 
 theorem copy_back (hS : Sound Ps Q C G) (hV : Values Ps D M T) (h : Holds G M T σ s) {i : Nat} {r : Reg} {st : Nat} {rs : List Nat} {c : CallSpec} {P : Prog} {K : Copy}
     (N : CallNotes Ps Q D C s.pc σ i r st rs c P K) {m : Nat} {sF : VmState} (he : Ends Q sys m s sF) :
-    ∃ m' t k' x, m' < m ∧ Ends Q sys m' t sF ∧ CameBack Ps D T C G c (givesR0 (siteOf P Q C K.c) K.nodes) s t k' x := by
+    ∃ m' t k' x, m' < m ∧ Ends Q sys m' t sF ∧ CameBack Ps D T C G c (gives (siteOf P Q C K.c) K.nodes) s t k' x := by
   obtain ⟨P', hP', hok⟩ := hS.copy K N.copy
   rw [N.prog] at hP'; cases hP'
   have XI := site_is hS P K
@@ -280,7 +285,9 @@ theorem copy_back (hS : Sound Ps Q C G) (hV : Values Ps D M T) (h : Holds G M T 
   have back : (called s 4096 K.pc).frames.back! = frameOf s (s.pc + 1) := by show (s.frames.push _).back! = _; simp [Array.back!]
   rw [back, XI.Q] at w3
   have oc : X.c.outs = c.outs := by rw [XI.c, ← N.same]; rfl
-  refine ⟨m2, _, k', (k', r'.reg 0, r'.out.map fun v => v.getD 0), by omega, w3, returned_sane w2.sane, rfl, fun q h1 h2 => ?_, ?_, by have := w2.cnt; rw [cntrel] at this; exact this, w2.small, fun j hj h1 h2 => ?_, fun g => ?_, fun hk => ?_, rfl, fun j hj => ?_, fun hg => ?_⟩
+  have orets : X.c.rets = c.rets := by rw [XI.c, ← N.same]; rfl
+  rw [orets] at w4
+  refine ⟨m2, _, k', (k', r'.reg 0, (r'.out.map fun v => v.getD 0) ++ (c.rets.map r'.reg).toArray), by omega, w3, returned_sane w2.sane, rfl, fun q h1 h2 => ?_, ?_, by have := w2.cnt; rw [cntrel] at this; exact this, w2.small, fun j hj h1 h2 => ?_, fun g => ?_, fun hk => ?_, rfl, fun j hj => ?_, fun hg => ?_, fun j hj h1 h2 hg => ?_⟩
   · rw [returned_reg w2.sane]
     have : q.toNat = 6 ∨ q.toNat = 7 ∨ q.toNat = 8 ∨ q.toNat = 9 ∨ q.toNat = 10 := by omega
     rcases this with e | e | e | e | e
@@ -302,32 +309,70 @@ theorem copy_back (hS : Sound Ps Q C G) (hV : Values Ps D M T) (h : Holds G M T 
     have hlo := XI.low
     have ho := hX.own.2
     refine ⟨?_, by unfold rel; omega, by unfold rel; omega⟩
-    have : (r'.out.map fun v => v.getD 0).getD j 0 = v := by
+    have : ((r'.out.map fun v => v.getD 0) ++ (c.rets.map r'.reg).toArray).getD j 0 = v := by
       have hs : j < r'.out.size := by rw [w2.size, oc]; exact hj
-      simp only [Array.getD_eq_getD_getElem?, hs, Array.getElem?_eq_getElem, Option.getD_some, Array.getElem?_map, Option.map_some] at hv ⊢
+      rw [results_cell _ _ hs, getElem!_pos r'.out j hs]
+      simp only [Array.getD_eq_getD_getElem?, hs, Array.getElem?_eq_getElem, Option.getD_some] at hv
       rw [hv]; rfl
     rw [this]; exact hr
-  · rw [returned_reg w2.sane]; exact (w5 hg).symm
+  · rw [returned_reg w2.sane]; exact (w5 0 (by decide) hg).symm
+  · have hs : r'.out.size = c.outs.size := by rw [w2.size, oc]
+    show _ = ((r'.out.map fun v => v.getD 0) ++ (c.rets.map r'.reg).toArray).getD (c.outs.size + j) 0
+    rw [← hs, results_reg]
+    have e : (c.rets.map r'.reg).getD j 0 = r'.reg (c.rets.getD j 0) := by simp [List.getD_eq_getElem?_getD, hj]
+    rw [e]
+    generalize c.rets.getD j 0 = q at *
+    rw [w5 q (by omega) hg, returned_reg w2.sane]
+    have : q.toNat = 1 ∨ q.toNat = 2 ∨ q.toNat = 3 ∨ q.toNat = 4 ∨ q.toNat = 5 := by omega
+    rcases this with e | e | e | e | e
+    · rw [show q = 1 from UInt8.toNat_inj.mp e]; rfl
+    · rw [show q = 2 from UInt8.toNat_inj.mp e]; rfl
+    · rw [show q = 3 from UInt8.toNat_inj.mp e]; rfl
+    · rw [show q = 4 from UInt8.toNat_inj.mp e]; rfl
+    · rw [show q = 5 from UInt8.toNat_inj.mp e]; rfl
 
 
 theorem reg_regs {σ τ : SSt} (h : σ.regs = τ.regs) {q : Reg} : σ.reg q = τ.reg q := by unfold SSt.reg; rw [h]
 theorem word_frame {σ τ : SSt} (h : σ.frame = τ.frame) {j : Nat} : σ.word j = τ.word j := by unfold SSt.word; rw [h]
 
+/-- What `setRets` says of the registers is so when the machine has the results there. -/
+theorem setRets_holds {V : Reg → UInt64} {rs : List Nat} : ∀ (l : List Reg) (k : Nat) (σ : SSt), σ.regs.size = 10 → (∀ q ∈ l, q.toNat < 10) →
+    (∀ j, j < l.length → V (l.getD j 0) = T (D.nc + rs.getD (k + j) 0)) → (∀ q y, σ.reg q = some y → V q = y.eval M T) →
+    (setRets D rs k l σ).regs.size = 10 ∧ ∀ q y, (setRets D rs k l σ).reg q = some y → V q = y.eval M T
+  | [], _, _, h, _, _, hv => ⟨h, hv⟩
+  | r :: l, k, σ, h, hl, hr, hv => by
+    refine setRets_holds l (k + 1) _ (by simp [SSt.set, h]) (fun q hq => hl q (List.mem_cons_of_mem _ hq)) (fun j hj => ?_) fun q y hy => ?_
+    · have := hr (j + 1) (by simpa using hj)
+      rw [show k + 1 + j = k + (j + 1) by omega]; simpa using this
+    · rw [sreg_set h (hl r (List.mem_cons_self ..))] at hy
+      split at hy
+      · rename_i e; subst e; cases hy
+        show V _ = T _
+        have := hr 0 (by simp)
+        simpa using this
+      · exact hv q y hy
+
+theorem behind_size {σ : SSt} (h : σ.regs.size = 10) {i st : Nat} {r : Reg} {g : Bool} : (σ.behind D i r st g).regs.size = 10 := by
+  simp [SSt.behind, SSt.returned, SSt.set, h]
+theorem setRets_size {rs : List Nat} : ∀ (l : List Reg) (k : Nat) (σ : SSt), σ.regs.size = 10 → (setRets D rs k l σ).regs.size = 10
+  | [], _, _, h => h
+  | _ :: l, k, σ, h => setRets_size l (k + 1) _ (by simp [SSt.set, h])
+
 theorem after_size {σ : SSt} (h : σ.regs.size = 10) {c : CallSpec} {i st : Nat} {r : Reg} {rs : List Nat} {g : Bool} : (afterCall D C σ i r st rs c g).regs.size = 10 := by
-  unfold afterCall; simp [SSt.returned, SSt.set, h]
+  unfold afterCall; exact setRets_size _ _ _ (behind_size h)
 theorem after_word {c : CallSpec} {i st : Nat} {r : Reg} {rs : List Nat} {g : Bool} {j : Nat} : (afterCall D C σ i r st rs c g).word j = ((σ.setWord C.cw none).setWord C.tw none).word j :=
   word_frame (by unfold afterCall; with_reducible rfl)
 theorem after_cells {c : CallSpec} {i st : Nat} {r : Reg} {rs : List Nat} {g : Bool} : (afterCall D C σ i r st rs c g).cells = outCells D c rs := by unfold afterCall; with_reducible rfl
 
 theorem after_registers {c : CallSpec} {i st : Nat} {r : Reg} {rs : List Nat} {g : Bool} :
-    (afterCall D C σ i r st rs c g).regs = ((σ.returned (if g then some (.v (D.nc + i)) else none)).set r (some (.v (D.nc + st)))).regs := by unfold afterCall; with_reducible rfl
+    (afterCall D C σ i r st rs c g).regs = (setRets D rs c.outs.size c.rets (σ.behind D i r st g)).regs := by unfold afterCall; with_reducible rfl
 
-theorem after_regs {σ : SSt} (h : σ.regs.size = 10) {c : CallSpec} {i st : Nat} {r : Reg} (hr : r.toNat < 10) {rs : List Nat} {g : Bool} {q : Reg} :
-    (afterCall D C σ i r st rs c g).reg q = if q = r then some (.v (D.nc + st)) else if q = 5 then none else if q = 4 then none else if q = 3 then none else if q = 2 then none else if q = 1 then none else
+theorem behind_regs {σ : SSt} (h : σ.regs.size = 10) {i st : Nat} {r : Reg} (hr : r.toNat < 10) {g : Bool} {q : Reg} :
+    (σ.behind D i r st g).reg q = if q = r then some (.v (D.nc + st)) else if q = 5 then none else if q = 4 then none else if q = 3 then none else if q = 2 then none else if q = 1 then none else
       if q = 0 then (if g then some (.v (D.nc + i)) else none) else σ.reg q := by
   have z : (σ.returned (if g then some (.v (D.nc + i)) else none)).regs.size = 10 := by simp [SSt.returned, SSt.set, h]
-  have e := reg_regs (q := q) (after_registers (D := D) (C := C) (σ := σ) (c := c) (i := i) (st := st) (r := r) (rs := rs) (g := g))
-  rw [e, sreg_set z hr, setSix h]
+  unfold SSt.behind
+  rw [sreg_set z hr, setSix h]
 
 /-- **A call of a copy.** The run gives up, or goes on behind the call with the values of its nodes. -/
 theorem callStep_sound (hS : Sound Ps Q C G) (hV : Values Ps D M T) (h : Holds G M T σ s) {i n : Nat} {r : Reg} {st : Nat} {rs : List Nat} (hc : callStep Ps Q D C s.pc σ i n r st rs = some σ')
@@ -335,7 +380,8 @@ theorem callStep_sound (hS : Sound Ps Q C G) (hV : Values Ps D M T) (h : Holds G
     sF.getReg 0 = 0 ∨ ∃ m' t, m' < m ∧ Ends Q sys m' t sF ∧ t.pc = s.pc + 3 ∧ Holds G M T σ' t ∧ (Fact.called i).Holds Ps D T := by
   obtain ⟨c, P, K, N, rfl⟩ := callStep_notes hc
   obtain ⟨m1, t1, k', x, l1, e1, B⟩ := copy_back hS hV h N he
-  generalize givesR0 (siteOf P Q C K.c) K.nodes = g at *
+  have hrets := N.rets
+  generalize gives (siteOf P Q C K.c) K.nodes = g at *
   have hroom := h.room
   obtain ⟨hi1, o, off, lim, hi2, hi3, c8, c9, c10⟩ := N.code
   have r10 : t1.getReg 10 = s.getReg 10 := B.regs 10 (by decide) (by decide)
@@ -365,10 +411,9 @@ theorem callStep_sound (hS : Sound Ps Q C G) (hV : Values Ps D M T) (h : Holds G
     refine ⟨m3, _, by omega, e3, by show t2.pc + 1 = _; rw [g2.pc, B.pc], ?_, c, x, hn, hval⟩
     have k3 : stk (jumped t2 (t2.pc + 1)) = stk t1 := k2
     have regs : ∀ q : Reg, q ≠ r → (jumped t2 (t2.pc + 1)).getReg q = t1.getReg q := fun q hq => g2.regs q hq
-    refine ⟨jumped_sane g2.sane, h.room, ?_, fun q y hy => ?_, ?_, fr2, fun j y hy => ?_, fun e he => ?_, ?_⟩
-    · exact after_size h.sregs
-    · have hq := reg_lt hy
-      rw [after_regs h.sregs N.small] at hy
+    have base : ∀ q y, (σ.behind D i r st (g 0)).reg q = some y → (jumped t2 (t2.pc + 1)).getReg q = y.eval M T := fun q y hy => by
+      have hq := reg_lt hy
+      rw [behind_regs h.sregs N.small] at hy
       split at hy
       · rename_i e; subst e
         cases hy
@@ -394,6 +439,17 @@ theorem callStep_sound (hS : Sound Ps Q C G) (hV : Values Ps D M T) (h : Holds G
           · have z : ∀ k : Reg, q ≠ k → q.toNat ≠ k.toNat := fun k h e => h (UInt8.toNat_inj.mp e)
             have a0 := z 0 e0; have a1 := z 1 e1; have a2 := z 2 e2; have a3 := z 3 e3; have a4 := z 4 e4; have a5 := z 5 e5
             simp at a0 a1 a2 a3 a4 a5; omega
+    have retv : ∀ j, j < c.rets.length → (jumped t2 (t2.pc + 1)).getReg (c.rets.getD j 0) = T (D.nc + rs.getD (c.outs.size + j) 0) := fun j hj => by
+      have hmem : c.rets.getD j 0 ∈ c.rets := by rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj]; exact List.getElem_mem hj
+      obtain ⟨⟨a1, a2, a3⟩, a4⟩ := hrets _ hmem
+      have hk : c.outs.size + j < c.nres := Nat.add_lt_add_left hj _
+      obtain ⟨z1, z2⟩ := resultsAre_get N.outs hk
+      rw [regs _ a3, B.rets j hj a1 a2 a4, res_val hV z1 z2 hn hval, ite_eq_left hk]
+    refine ⟨jumped_sane g2.sane, h.room, ?_, fun q y hy => ?_, ?_, fr2, fun j y hy => ?_, fun e he => ?_, ?_⟩
+    · exact after_size h.sregs
+    · have e := reg_regs (q := q) (after_registers (D := D) (C := C) (σ := σ) (c := c) (i := i) (st := st) (r := r) (rs := rs) (g := g 0))
+      rw [e] at hy
+      exact (setRets_holds (V := fun q => (jumped t2 (t2.pc + 1)).getReg q) c.rets c.outs.size _ (behind_size h.sregs) (fun q hq => by have := (hrets q hq).1; omega) retv base).2 q y hy
     · rw [regs 10 (ten_ne N.small), r10]; exact h.r10
     · rw [after_word] at hy
       rw [k3]
@@ -413,10 +469,11 @@ theorem callStep_sound (hS : Sound Ps Q C G) (hV : Values Ps D M T) (h : Holds G
       dsimp only
       rw [er, k3]
       refine ⟨b2, b3, ?_⟩
-      obtain ⟨z1, z2⟩ := resultsAre_get N.outs hk
+      have hk' : k < c.nres := Nat.lt_of_lt_of_le hk (Nat.le_add_right _ _)
+      obtain ⟨z1, z2⟩ := resultsAre_get N.outs hk'
       rw [b1]
       show _ = T (D.nc + rs.getD k 0)
-      rw [res_val hV z1 z2 hn hval, ite_eq_left hk]
+      rw [res_val hV z1 z2 hn hval, ite_eq_left hk']
     · exact ((g2.rest G.m0.stack).trans (B.rest G.m0.stack)).trans h.rest
 
 #trjitt_verify_axioms callStep_sound

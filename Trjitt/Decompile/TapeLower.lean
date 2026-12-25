@@ -73,7 +73,7 @@ structure Sched where
 /-- A node whose value its fact brings: calls with what they give, but for a derivation's units. -/
 def byFact (D : Dag) (i : Nat) : Bool := match D.nds[i]! with
   | .call _ => true
-  | .res k j => match D.nds[j]! with | .call c => !(c.derive.isSome && k = c.outs.size) | _ => true
+  | .res k j => match D.nds[j]! with | .call c => !(c.derive.isSome && k = c.nres) | _ => true
   | _ => false
 
 /-- The operands of a comparison that code compares in its place (`asWords`). -/
@@ -86,11 +86,11 @@ def isCompare : BinOp → Bool
 /-- What computing a node reads. -/
 def ndReads (D : Dag) (i : Nat) : List Nat := match D.nds[i]! with
   | .op (.bin op a b) => let p := compared D op a b; [p.1, p.2]
-  | .res k j => match D.nds[j]! with | .call c => if c.derive.isSome && k = c.outs.size then [D.nc + j] else [] | _ => []
+  | .res k j => match D.nds[j]! with | .call c => if c.derive.isSome && k = c.nres then [D.nc + j] else [] | _ => []
   | n => n.refs
 
 /-- What is known of a callee's arguments. -/
-def argsOf (D : Dag) (c : CallSpec) : List AV := c.regs.toList.map fun a => if a < D.nc then .k (D.consts.getD a 0) else .any
+def argsOf (D : Dag) (c : CallSpec) : List AV := c.regs.toList.mapIdx fun j a => if c.unread.contains j then .unset else if a < D.nc then .k (D.consts.getD a 0) else .any
 
 /-- The comparison a test makes itself, when nothing else wants its value. -/
 def fusedAt (D : Dag) (whole : Std.HashMap Nat Unit) (a : Nat) : Option (BinOp × Nat × Nat) :=
@@ -601,6 +601,12 @@ def loadInto (r v : Nat) : PieceM Unit := do
   | some q => emitStep (.alu64Reg .mov r.toUInt8 q.toUInt8)
   | none => bring E r v
 
+/-- An error that comes of a callee names it: the recorder can follow it instead of re-running it (`fx_slicer_avoid`). -/
+def ofCallee {α : Type} (c : CallSpec) (x : Except String α) : Except String α :=
+  match x with
+  | .ok a => .ok a
+  | .error e => .error s!"callee {c.prog} {c.entry}: {e}"
+
 /-- The same callee on the same known arguments has one copy. -/
 def copyFor (c : CallSpec) (args : List AV) : PieceM Nat := do
   let k := renamed #[] c
@@ -615,7 +621,7 @@ def copyFor (c : CallSpec) (args : List AV) : PieceM Nat := do
       pure w
     -- it is written to lie at 0, and again when its place is known
     let some x := E.known.find? fun x => x.c = k && x.args = args | throw "a callee that was not explored"
-    let o ← copyOf P x 0 (stackAt + E.base + 8192) (stackAt + E.base + 8 * cw) (stackAt + E.base + 8 * (cw + 1))
+    let o ← ofCallee c (copyOf P x 0 (stackAt + E.base + 8192) (stackAt + E.base + 8 * cw) (stackAt + E.base + 8 * (cw + 1)))
     let s ← getThe LowSt
     if o.reads && s.data.isSome && s.data ≠ some c.prog then throw "data of two programs"
     set { s with copies := s.copies.push o.copy, tails := s.tails.push o.code, data := if o.reads then some c.prog else s.data }
@@ -624,21 +630,23 @@ def copyFor (c : CallSpec) (args : List AV) : PieceM Nat := do
 def lowCall (n : Now) (i : Nat) (c : CallSpec) : PieceM Unit := do
   let D := E.D
   let node (k : Nat) : Option Nat := (List.range D.nds.size).find? fun j => D.nds[j]! = .res k i
-  let some st := node c.outs.size | throw "a call that nobody counts"
-  let some rs := (List.range c.outs.size).mapM node | throw "a call without its results"
+  let some st := node c.nres | throw "a call that nobody counts"
+  let some rs := (List.range c.nres).mapM node | throw "a call without its results"
+  -- a register for the count that has no result
+  let some q := [1, 2, 3, 4, 5].find? fun q : Nat => !c.rets.contains q.toUInt8 | ofCallee c (.error "results in all registers")
   let args := argsOf D c
   let k ← copyFor E c args
   let some cw := (← getThe LowSt).cw | throw "no counter"
   -- what goes in through the caller's cells
   for q in c.ins do
-    if q.2.1 ≠ .b8 then throw "a narrow cell"
+    if q.2.1 ≠ .b8 then ofCallee c (.error "a narrow cell")
     let r ← valReg E n [] q.2.2
     emitStep (.stx .b8 10 r.toUInt8 (← aboveOff E (q.1.toNat - stackAt)))
   -- arguments that lie in registers the others go to are put away first
   for r in List.range 6 do
     if let .val v ← heldBy r then if c.regs.contains v && (E.load? v).isNone then let _ ← save E n v r
   clearLow E n
-  for j in List.range 5 do loadInto E (j + 1) (c.regs.getD j 0)
+  for j in List.range 5 do unless c.unread.contains j do loadInto E (j + 1) (c.regs.getD j 0)
   if cw < 512 then emitStep (.stImm .b8 10 (wordOff cw 0) 1) else
     -- `r0` is free: the call gives it a new value
     emitStep (.alu64Imm .mov 0 1)
@@ -646,17 +654,20 @@ def lowCall (n : Now) (i : Nat) (c : CallSpec) : PieceM Unit := do
   let s ← getThe LowSt
   modifyThe LowSt fun s => { s with calls := s.calls.push (s.code.size, k) }
   emit (.callImm 0)
-  emit (.ldx .b8 1 10 (wordOff cw 0))
+  emit (.ldx .b8 q.toUInt8 10 (wordOff cw 0))
   modifyThe LowSt fun t => { t with jumps := t.jumps.push (t.code.size, t.pc, none) }
-  emit (.jcc64Imm .gt 1 0 (Int32.ofNat replayLimit))
-  note (.call i k 1 st rs)
+  emit (.jcc64Imm .gt q.toUInt8 0 (Int32.ofNat replayLimit))
+  note (.call i k q.toUInt8 st rs)
   let _ := s
   let later (v : Nat) := (E.nextUse v (n.i + 1) n.hi).isSome
-  if later (E.nc + st) then setReg 1 (.val (E.nc + st))
+  if later (E.nc + st) then setReg q (.val (E.nc + st))
+  for j in List.range c.rets.length do
+    let v := E.nc + rs.getD (c.outs.size + j) 0
+    if later v then setReg (c.rets.getD j 0).toNat (.val v)
   let P := (← getThe LowSt).copies[k]!
   if later (E.nc + i) then
     let some prog := E.Ps[c.prog]? | throw "no such program"
-    if givesR0 { P := prog, Q := prog.p, c := P.c, fp0 := 0, low := 0, cnt := 0, tmp := 0 } P.nodes then setReg 0 (.val (E.nc + i)) else throw "a result that the callee does not give"
+    if gives { P := prog, Q := prog.p, c := P.c, fp0 := 0, low := 0, cnt := 0, tmp := 0 } P.nodes 0 then setReg 0 (.val (E.nc + i)) else throw "a result that the callee does not give"
   for j in List.range c.outs.size do
     let v := E.nc + rs.getD j 0
     if later v then
@@ -874,7 +885,7 @@ def lowerDeep (Ps : Array Prog) (p : Plan) : Except String Lowered := do
       let k := renamed #[] c
       let args := argsOf p.dag c
       if c.derive.isSome || l.any (fun x => x.c = k && x.args = args) then pure l else match Ps[c.prog]? with
-        | some P => do pure (l.push (← exploreCallee P k args))
+        | some P => do pure (l.push (← ofCallee c (exploreCallee P k args)))
         | none => throw "no such program"
     | _ => pure l
   lowerAt Ps p known 10 224 0

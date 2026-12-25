@@ -322,8 +322,8 @@ def startOf (c : CallSpec) (args : List AV) (cpc : Nat) : ASt :=
 def calleeOk (X : Site) (args : List AV) (cpc : Nat) (nodes : Array Node) : Bool :=
   X.ok && decide (args.length = 5 ∧ 0 < nodes.size) && (startOf X.c args cpc).le nodes[0]!.st && nodes.all (nodeOk X nodes)
 
-/-- The copy leaves in `r0` what the re-run does. A function that gives nothing may leave anything there. -/
-def givesR0 (X : Site) (nodes : Array Node) : Bool :=
-  nodes.all fun nd => !(nd.st.frames.isEmpty && decide (X.P.p.insns[nd.st.pc]! = some .exit) && decide (nd.st.av 0 = .unset))
+/-- The copy leaves in register `r` what the re-run does. A function that gives nothing there may leave anything. -/
+def gives (X : Site) (nodes : Array Node) (r : Reg) : Bool :=
+  nodes.all fun nd => !(nd.st.frames.isEmpty && decide (X.P.p.insns[nd.st.pc]! = some .exit) && decide (nd.st.av r = .unset))
 
 end Trjitt.Decompile.TapeCode

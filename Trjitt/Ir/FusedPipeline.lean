@@ -5366,12 +5366,13 @@ private def fusedCloseDefRunsLoop (defMask : UInt16) : Nat → Array UInt32 → 
     fusedCloseDefRunsLoop defMask r rr1
 
 @[inline] private def fusedCloseDefRuns (regRun : Array UInt32) (defMask : UInt16) : Array UInt32 :=
-  if defMask != 0 && regRun.size == 10 then fusedCloseDefRunsLoop defMask 10 regRun else regRun
+  if defMask != 0 && regRun.size == 11 then fusedCloseDefRunsLoop defMask 11 regRun else regRun
 
 /-- Pass 1 over one basic block `[cur, endPc)`:
     - Reads `acc.prog.getSlot cur` ONCE (`0` `p` retention at runtime!),
-    - Lowers `r10` frame ops and `.frameBump` immediately IN PLACE (`RC = 1`),
-    - Lazily allocates `regRun`/`runs`/`winPcs`/`winRunIds` ONLY if a non-`r10` memory op appears! -/
+    - Lowers fixed-frame `r10` ops in `[-stackFrameSize, -w]` to `.fastFrame*` and `.frameBump` IN PLACE (`RC = 1`),
+    - Coalesces all remaining `r0..r10` memory ops (including `[r10 + off >= 0]` caller stack-arg accesses
+      and `v1`/`v2` dynamic-frame `[r10 + off]` accesses) into dual-window runs! -/
 private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
     (hsz : p.slots.size = 16 * p.numSlots) (endPc : Nat) :
     Nat → Nat → FusedFrameWinAcc p mprot →
@@ -5388,17 +5389,17 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
       let tag := IrOpView.byte0 lo
       let dst := IrOpView.byte2 lo
       if (tag == 1 && dst != 10) || (2 ≤ tag && tag ≤ 6) then
-        let regRun := if regRun.size == 10 then fusedCloseDefRuns regRun (regBit dst) else regRun
+        let regRun := if regRun.size == 11 then fusedCloseDefRuns regRun (regBit dst) else regRun
         let stride := if tag == 6 then 2 else 1
         fusedScanAndLowerFrameLoop hsz endPc rem (cur + stride) acc regRun runs winPcs winRunIds
       else if 10 ≤ tag && tag ≤ 18 then
-        let regRun := if regRun.size == 10 then Array.replicate 10 noFusedRunId else regRun
+        let regRun := if regRun.size == 11 then Array.replicate 11 noFusedRunId else regRun
         fusedScanAndLowerFrameLoop hsz endPc rem (cur + 1) acc regRun runs winPcs winRunIds
       else
         let op := acc.prog.getSlot cur
         let stride := op.slotSpan
         -- Immediate in-place `r10` frame lowering (reads ONLY `acc.prog`!)
-        let acc1 : FusedFrameWinAcc p mprot :=
+        let (acc1, loweredFrame) : FusedFrameWinAcc p mprot × Bool :=
           if hpc : cur < acc.prog.numSlots then
             if hunp : mprot.test cur = false then
               have hpcP : cur < p.numSlots := by rw [← acc.hdr.numSlots_eq]; exact hpc
@@ -5408,49 +5409,54 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
                 if hman : acc.prog.version.manualStackFrameBump then
                   have horig : p.getSlot cur = .alu64Imm .add 10 delta :=
                     fusedFrameWinSlotRel_inv_add10 (hop ▸ acc.slotRel cur hpcP)
-                  fusedFrameWinWrite acc cur (.frameBump delta) hslot hunp trivial
-                    (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨delta, horig, rfl⟩))))) (acc.hdr.version_eq ▸ hman)
-                else acc
+                  (fusedFrameWinWrite acc cur (.frameBump delta) hslot hunp trivial
+                    (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨delta, horig, rfl⟩))))) (acc.hdr.version_eq ▸ hman),
+                   false)
+                else (acc, false)
               | .ldx w dst src off =>
                 if h10 : src = 10 then
                   if hel : fusedIsFastFrameEligible acc.prog off w then
                     have horig : p.getSlot cur = .ldx w dst 10 off :=
                       fusedFrameWinSlotRel_inv_ldx (h10 ▸ hop ▸ acc.slotRel cur hpcP)
-                    fusedFrameWinWrite acc cur (.fastFrameLoad w dst off) hslot hunp trivial
-                      (Or.inr (Or.inl ⟨w, dst, off, horig, rfl⟩)) (fusedIsFastFrameEligible_bounds acc.hdr hel)
-                  else acc
-                else acc
+                    (fusedFrameWinWrite acc cur (.fastFrameLoad w dst off) hslot hunp trivial
+                      (Or.inr (Or.inl ⟨w, dst, off, horig, rfl⟩)) (fusedIsFastFrameEligible_bounds acc.hdr hel),
+                     true)
+                  else (acc, false)
+                else (acc, false)
               | .stx w dst src off =>
                 if h10 : dst = 10 then
                   if hel : fusedIsFastFrameEligible acc.prog off w then
                     have horig : p.getSlot cur = .stx w 10 src off :=
                       fusedFrameWinSlotRel_inv_stx (h10 ▸ hop ▸ acc.slotRel cur hpcP)
-                    fusedFrameWinWrite acc cur (.fastFrameStoreReg w src off) hslot hunp trivial
-                      (Or.inr (Or.inr (Or.inl ⟨w, src, off, horig, rfl⟩))) (fusedIsFastFrameEligible_bounds acc.hdr hel)
-                  else acc
-                else acc
+                    (fusedFrameWinWrite acc cur (.fastFrameStoreReg w src off) hslot hunp trivial
+                      (Or.inr (Or.inr (Or.inl ⟨w, src, off, horig, rfl⟩))) (fusedIsFastFrameEligible_bounds acc.hdr hel),
+                     true)
+                  else (acc, false)
+                else (acc, false)
               | .stImm w dst off imm =>
                 if h10 : dst = 10 then
                   if hel : fusedIsFastFrameEligible acc.prog off w then
                     have horig : p.getSlot cur = .stImm w 10 off imm :=
                       fusedFrameWinSlotRel_inv_stImm (h10 ▸ hop ▸ acc.slotRel cur hpcP)
-                    fusedFrameWinWrite acc cur (.fastFrameStoreImm w off imm) hslot hunp trivial
-                      (Or.inr (Or.inr (Or.inr (Or.inl ⟨w, off, imm, horig, rfl⟩)))) (fusedIsFastFrameEligible_bounds acc.hdr hel)
-                  else acc
-                else acc
-              | _ => acc
-            else acc
-          else acc
-        -- Record non-`r10` memory candidate runs (lazily initializing `regRun` on first hit)
+                    (fusedFrameWinWrite acc cur (.fastFrameStoreImm w off imm) hslot hunp trivial
+                      (Or.inr (Or.inr (Or.inr (Or.inl ⟨w, off, imm, horig, rfl⟩)))) (fusedIsFastFrameEligible_bounds acc.hdr hel),
+                     true)
+                  else (acc, false)
+                else (acc, false)
+              | _ => (acc, false)
+            else (acc, false)
+          else (acc, false)
+        -- Record all remaining `r0..r10` memory candidate runs (lazily initializing `regRun` on first hit)
         let (isWinCand, base, off, wBytes) : Bool × Reg × Int16 × Nat :=
-          match op with
-          | .ldx w _ src off => (src.toNat < 10, src, off, w.bytes.toNat)
-          | .stx w dst _ off => (dst.toNat < 10, dst, off, w.bytes.toNat)
-          | .stImm w dst off _ => (dst.toNat < 10, dst, off, w.bytes.toNat)
-          | _ => (false, 0, 0, 0)
+          if loweredFrame || mprot.test cur then (false, 0, 0, 0)
+          else match op with
+            | .ldx w _ src off => (src.toNat < 11, src, off, w.bytes.toNat)
+            | .stx w dst _ off => (dst.toNat < 11, dst, off, w.bytes.toNat)
+            | .stImm w dst off _ => (dst.toNat < 11, dst, off, w.bytes.toNat)
+            | _ => (false, 0, 0, 0)
         let (regRun1, runs1, winPcs1, winRunIds1) :=
           if isWinCand then
-            let rr0 := if regRun.size == 10 then regRun else Array.replicate 10 noFusedRunId
+            let rr0 := if regRun.size == 11 then regRun else Array.replicate 11 noFusedRunId
             let bIdx := base.toNat
             let curRid := rr0[bIdx]!
             let offI := off.toInt
@@ -5481,10 +5487,10 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
           else
             (regRun, runs, winPcs, winRunIds)
         let regRun2 :=
-          if regRun1.size == 10 then
+          if regRun1.size == 11 then
             let defM := fusedWinOpDefMask op
             if cfgOpIsTerminator op || (match op with | .callImm _ | .callSyscall _ | .callReg _ => true | _ => false) then
-              Array.replicate 10 noFusedRunId
+              Array.replicate 11 noFusedRunId
             else if defM != 0 then
               fusedCloseDefRuns regRun1 defM
             else regRun1
@@ -5496,25 +5502,24 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
 private def assignFusedRunWinsLoop (runs : Array FusedWinRun) :
     Nat → Nat → ByteArray → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → ByteArray
   | 0, _, runWin, _, _, _, _, _, _ => runWin
-  | rem + 1, rid, runWin, w0End, w0Cnt, w0Rid, w1End, w1Cnt, w1Rid =>
+  | rem + 1, rid, runWin, w0Start, w0End, w0Rid, w1Start, w1End, w1Rid =>
     let r := runs[rid]!
     if r.count ≥ 1 then
       if w0Rid == noFusedRunId || w0End < r.firstPc then
-        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1) r.lastPc r.count rid.toUInt32 w1End w1Cnt w1Rid
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1) r.firstPc r.lastPc rid.toUInt32 w1Start w1End w1Rid
       else if w1Rid == noFusedRunId || w1End < r.firstPc then
-        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2) w0End w0Cnt w0Rid r.lastPc r.count rid.toUInt32
-      else if r.count > w0Cnt && w0Cnt ≤ w1Cnt then
-        let rw1 := (runWin.set! w0Rid.toNat 0).set! rid 1
-        assignFusedRunWinsLoop runs rem (rid + 1) rw1 r.lastPc r.count rid.toUInt32 w1End w1Cnt w1Rid
-      else if r.count > w1Cnt then
-        let rw1 := (runWin.set! w1Rid.toNat 0).set! rid 2
-        assignFusedRunWinsLoop runs rem (rid + 1) rw1 w0End w0Cnt w0Rid r.lastPc r.count rid.toUInt32
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2) w0Start w0End w0Rid r.firstPc r.lastPc rid.toUInt32
+      else if w0Start ≤ w1Start then
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1) r.firstPc r.lastPc rid.toUInt32 w1Start w1End w1Rid
       else
-        assignFusedRunWinsLoop runs rem (rid + 1) runWin w0End w0Cnt w0Rid w1End w1Cnt w1Rid
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2) w0Start w0End w0Rid r.firstPc r.lastPc rid.toUInt32
     else
-      assignFusedRunWinsLoop runs rem (rid + 1) runWin w0End w0Cnt w0Rid w1End w1Cnt w1Rid
+      assignFusedRunWinsLoop runs rem (rid + 1) runWin w0Start w0End w0Rid w1Start w1End w1Rid
 
-/-- Greedy 2-slot (`win0`, `win1`) interval assignment over one block's non-`r10` memory runs. -/
+/-- Non-evicting LRU 2-slot (`win0`, `win1`) interval coloring over one block's `r0..r10` memory runs.
+    Every run receives `1` (`win0`) or `2` (`win1`) without ever zeroing an earlier overlapping run
+    back to slow `translateLoad`/`translateStore`, and every adjacent pair of overlapping runs is
+    guaranteed opposite window slots. -/
 private def assignFusedRunWins (runs : Array FusedWinRun) : ByteArray :=
   assignFusedRunWinsLoop runs runs.size 0 (zeroByteArray runs.size) 0 0 noFusedRunId 0 0 noFusedRunId
 
@@ -6498,6 +6503,69 @@ theorem witness_fused_full_macro :
   rw [hrun, hfirst]
   decide
 
+/-- **Witness 4 (`[r10 + off >= 0]` Caller-Stack-Arg & 3-Pointer Non-Evicting Window Lowering):**
+    - `[r10 - 8]` stays `.fastFrameStoreReg .b8 1 (-8)`,
+    - `[r10 + 0]` and affine-folded `r3 = r10 + 8; [r3 + 0]` coalesce into `.fastWinStoreReg` on `r10`,
+    - 3 overlapping pointer runs (`r6`, `r7`, `r10+0`) in one block ALL lower to `.fastWin*` (`0` runs evicted)! -/
+private def witnessR10StackArgAnd3WayProg : PackedIrProg :=
+  mkFusedWitnessProg [
+    .stx .b8 10 1 (-8),
+    .ldx .b8 4 6 0,
+    .ldx .b8 5 7 0,
+    .stx .b8 10 4 0,
+    .alu64Reg .mov 3 10,
+    .alu64Imm .add 3 8,
+    .stx .b8 3 5 0,
+    .ldx .b8 8 6 8,
+    .ldx .b8 9 7 8,
+    .alu64Reg .add 8 9,
+    .alu64Reg .mov 0 8,
+    .exit
+  ] [0]
+
+private def witnessR10StackArgAnd3WayQuick : PackedIrProg :=
+  optimizePackedQuick.run witnessR10StackArgAnd3WayProg
+
+set_option maxRecDepth 8192 in
+theorem witness_r10_stack_arg_and_3way_wins :
+    witnessR10StackArgAnd3WayQuick.getSlot 0 = .fastFrameStoreReg .b8 1 (-8) ∧
+    witnessR10StackArgAnd3WayQuick.getSlot 1 = .fastWinLoad 0 .b8 4 6 0 0 ∧
+    witnessR10StackArgAnd3WayQuick.getSlot 2 = .fastWinLoad 1 .b8 5 7 0 0 ∧
+    witnessR10StackArgAnd3WayQuick.getSlot 3 = .fastWinStoreReg 0 .b8 10 4 0 0 ∧
+    witnessR10StackArgAnd3WayQuick.getSlot 6 = .fastWinStoreReg 0 .b8 10 5 8 8 ∧
+    witnessR10StackArgAnd3WayQuick.getSlot 7 = .fastWinLoad 0 .b8 8 6 8 8 ∧
+    witnessR10StackArgAnd3WayQuick.getSlot 8 = .fastWinLoad 1 .b8 9 7 8 8 := by
+  decide
+
+/-- **Witness 5 (`v1`/`v2` Dynamic Stack Frame `[r10 + off]` Coalescing Across `.frameBump`):**
+    On `Version.v1` (`manualStackFrameBump = true`), `add64 r10, -32` lowers to `.frameBump (-32)`
+    (closing any prior `r10` run), `[r10 + 0]` spill-forwards to `mov64 r0, r1`, and `[r10 + 0]`,
+    `[r10 + 8]`, `[r10 + 16]` coalesce into `.fastWin*`! -/
+private def witnessV1DynStackWinProg : PackedIrProg :=
+  { (mkFusedWitnessProg [
+      .alu64Imm .add 10 (-32),
+      .stx .b8 10 1 0,
+      .stx .b8 10 2 8,
+      .ldx .b8 0 10 0,
+      .ldx .b8 4 10 16,
+      .alu64Reg .add 0 4,
+      .alu64Imm .add 10 32,
+      .exit
+    ] [0]) with version := .v1 }
+
+private def witnessV1DynStackWinQuick : PackedIrProg :=
+  optimizePackedQuick.run witnessV1DynStackWinProg
+
+set_option maxRecDepth 8192 in
+theorem witness_v1_dyn_stack_win :
+    witnessV1DynStackWinQuick.getSlot 0 = .frameBump (-32) ∧
+    witnessV1DynStackWinQuick.getSlot 1 = .fastWinStoreReg 0 .b8 10 1 0 0 ∧
+    witnessV1DynStackWinQuick.getSlot 2 = .fastWinStoreReg 0 .b8 10 2 8 8 ∧
+    witnessV1DynStackWinQuick.getSlot 3 = .alu64Reg .mov 0 1 ∧
+    witnessV1DynStackWinQuick.getSlot 4 = .fastWinLoad 0 .b8 4 10 16 16 ∧
+    witnessV1DynStackWinQuick.getSlot 6 = .frameBump 32 := by
+  decide
+
 end NonVacuityWitnesses
 
 /-! ## 6. Axiom-Purity Gates (`[propext, Classical.choice, Quot.sound]` Only) -/
@@ -6522,5 +6590,7 @@ end NonVacuityWitnesses
 #trjitt_verify_axioms witness_fused_all_passes_fire
 #trjitt_verify_axioms witness_fused_diamond_meet
 #trjitt_verify_axioms witness_fused_full_macro
+#trjitt_verify_axioms witness_r10_stack_arg_and_3way_wins
+#trjitt_verify_axioms witness_v1_dyn_stack_win
 
 end Trjitt.Ir.FusedPipeline

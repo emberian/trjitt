@@ -102,8 +102,8 @@ namespace RpoDomInfo
 
 end RpoDomInfo
 
-/-- Bitmask of window-eligible base registers `r0..r9` (excluding frame pointer `r10`). -/
-abbrev winRegsMask : UInt16 := 0x03FF
+/-- Bitmask of window-eligible base registers `r0..r10` (including non-fastFrame `r10` stack windows). -/
+abbrev winRegsMask : UInt16 := 0x07FF
 
 /-- Sentinel segment / group ID (`0xFFFFFFFF`). -/
 abbrev noSegId : UInt32 := 0xFFFFFFFF
@@ -740,12 +740,12 @@ private structure Phase1State where
   blockTailDefMask : ByteArray
   domOutSeg        : ByteArray
 
-/-- Extract `(isFastWin, baseReg, origOff, widthBytes)` for `.fastWin*` ops on `r0..r9`. -/
+/-- Extract `(isFastWin, baseReg, origOff, widthBytes)` for `.fastWin*` ops on `r0..r10`. -/
 @[inline] private def extractFastWinOp (op : IrOpView) : Bool × Reg × Int16 × Nat :=
   match op with
-  | .fastWinLoad _ w _ base origOff _     => (base.toNat < 10, base, origOff, w.bytes.toNat)
-  | .fastWinStoreReg _ w base _ origOff _ => (base.toNat < 10, base, origOff, w.bytes.toNat)
-  | .fastWinStoreImm _ w base origOff _ _ => (base.toNat < 10, base, origOff, w.bytes.toNat)
+  | .fastWinLoad _ w _ base origOff _     => (base.toNat < 11, base, origOff, w.bytes.toNat)
+  | .fastWinStoreReg _ w base _ origOff _ => (base.toNat < 11, base, origOff, w.bytes.toNat)
+  | .fastWinStoreImm _ w base origOff _ _ => (base.toNat < 11, base, origOff, w.bytes.toNat)
   | _                                     => (false, 0, 0, 0)
 
 /-- Total structurally-recursive intra-block maximal-segment scanner over `[cur, endPc)`. -/
@@ -758,7 +758,7 @@ private def scanBlockSegsLoop (p : PackedIrProg) (inSeg : Array UInt32) (ep : Na
       let st1 : SegBuildState :=
         match op with
         | .checkedWindow _ _ base _ _ =>
-          if base.toNat < 10 then
+          if base.toNat < 11 then
             { st with
               validSeg    := st.validSeg &&& ~~~(regBit base)
               explicitWin := st.explicitWin ||| regBit base }
@@ -855,14 +855,14 @@ private def mergeSegsBottomUpLoop (segParent : Array UInt32) :
 @[inline] private def killSlotIfDef (segBase : Array UInt8) (killMask : UInt16) (slot : UInt32) : UInt32 :=
   if slot != noSegId && slot.toNat < segBase.size then
     let br := segBase[slot.toNat]!
-    if br.toNat < 10 && ((killMask &&& ((1 : UInt16) <<< br.toUInt16)) != 0) then noSegId else slot
+    if br.toNat < 11 && ((killMask &&& ((1 : UInt16) <<< br.toUInt16)) != 0) then noSegId else slot
   else slot
 
 /-- Keep an inherited window group only if its base register is present in `cleanMask`. -/
 @[inline] private def keepSlotIfClean (segBase : Array UInt8) (cleanMask : UInt16) (slot : UInt32) : UInt32 :=
   if slot != noSegId && slot.toNat < segBase.size then
     let br := segBase[slot.toNat]!
-    if br.toNat < 10 && ((cleanMask &&& ((1 : UInt16) <<< br.toUInt16)) != 0) then slot else noSegId
+    if br.toNat < 11 && ((cleanMask &&& ((1 : UInt16) <<< br.toUInt16)) != 0) then slot else noSegId
   else noSegId
 
 /-- Compute whole-block maximal unmodified segments, bottom-up + top-down RPO dominator span
@@ -880,7 +880,7 @@ private def planDomWindows (p : PackedIrProg) (cfg : CfgSummary) (dom : RpoDomIn
       blockSiteStart := zeroByteArray (4 * nb),
       blockSiteEnd := zeroByteArray (4 * nb),
       blockTailDefMask := zeroByteArray (2 * nb),
-      domOutSeg := fillU32Loop noSegId (10 * nb) 0 (zeroByteArray (4 * 10 * nb))
+      domOutSeg := fillU32Loop noSegId (11 * nb) 0 (zeroByteArray (4 * 11 * nb))
     }
     let ph1 :=
       forRange nb ph1Init fun rpoIdx st =>
@@ -893,18 +893,18 @@ private def planDomWindows (p : PackedIrProg) (cfg : CfgSummary) (dom : RpoDomIn
           let inSeg :=
             if d != noBlockId && d.toNat < nb then
               let dn := d.toNat
-              forRange 10 (Array.replicate 10 noSegId) fun r arr =>
+              forRange 11 (Array.replicate 11 noSegId) fun r arr =>
                 if (cleanM &&& ((1 : UInt16) <<< r.toUInt16)) != 0 then
-                  arr.set! r (baReadU32LE st.domOutSeg (4 * (10 * dn + r)))
+                  arr.set! r (baReadU32LE st.domOutSeg (4 * (11 * dn + r)))
                 else arr
-            else Array.replicate 10 noSegId
+            else Array.replicate 11 noSegId
           let sStart := st.sitePcs.size.toUInt32
           let bStart' := baWriteU32LE st.blockSiteStart (4 * b) sStart
           let initBlk : SegBuildState := {
             segBase := st.segBase, segMinOff := st.segMinOff, segMaxEnd := st.segMaxEnd,
             segCount := st.segCount, segParent := st.segParent,
             sitePcs := st.sitePcs, siteSegs := st.siteSegs, siteDefsBefore := st.siteDefsBefore,
-            curSeg := Array.replicate 10 noSegId,
+            curSeg := Array.replicate 11 noSegId,
             validSeg := 0, wroteReg := 0,
             explicitWin := 0,
             pendingDef := 0
@@ -914,13 +914,13 @@ private def planDomWindows (p : PackedIrProg) (cfg : CfgSummary) (dom : RpoDomIn
           let bEnd' := baWriteU32LE st.blockSiteEnd (4 * b) sEnd
           let bTail' := baWriteU16LE st.blockTailDefMask (2 * b) finBlk.pendingDef
           let outSeg' :=
-            forRange 10 st.domOutSeg fun r buf =>
+            forRange 11 st.domOutSeg fun r buf =>
               let bit := (1 : UInt16) <<< r.toUInt16
               let outS : UInt32 :=
                 if finBlk.validSeg &&& bit != 0 && finBlk.curSeg[r]! != noSegId then finBlk.curSeg[r]!
                 else if finBlk.wroteReg &&& bit == 0 then inSeg[r]!
                 else noSegId
-              baWriteU32LE buf (4 * (10 * b + r)) outS
+              baWriteU32LE buf (4 * (11 * b + r)) outS
           { segBase := finBlk.segBase, segMinOff := finBlk.segMinOff, segMaxEnd := finBlk.segMaxEnd,
             segCount := finBlk.segCount, segParent := finBlk.segParent,
             sitePcs := finBlk.sitePcs, siteSegs := finBlk.siteSegs, siteDefsBefore := finBlk.siteDefsBefore,

@@ -41,8 +41,9 @@ def SlotEnv.Matches (env : SlotEnv) (st : VmState) : Prop :=
 ```
 
 `Matches`: same pc and call stack as the template, same region bases, lengths and write
-permissions, no external regions, identical `.rodata`, and registers and stack, heap and input
-bytes equal to the template wherever unmarked. Compute units are free.
+permissions (including any direct-mapped `extRegions` via `Marks.ext` and
+`SlotEnv.matches_ofExtRegions`), identical `.rodata`, and registers and stack, heap, input and
+external-subregion bytes equal to the template wherever unmarked. Compute units are free.
 
 ```lean
 theorem specializeProg_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
@@ -635,8 +636,13 @@ experiment, not a transpiler option.
    prefix, better than one built per slot. The cost of `recertify` on swaps has not been measured.
 5. **`CallsLand` is an assertion of the host.** It is not checked at run time. It holds for programs that
    do not compute function addresses.
-6. **Flat input only.** A context with external regions (`ext_regions_count != 0`) is refused. A host that
-   maps account data directly has to build a flat template and run matching calls from a flat buffer.
+6. **Direct-mapped `extRegions` need the `_ext` entry point.** The older `trjitt_host_specialize_slot`
+   and `trjitt_host_specialize_for_slot` entry points expect a flat input buffer
+   (`ext_regions_count == 0`). Hosts that map account data directly use
+   `trjitt_host_specialize_slot_ext` (`SlotSpecMem` / `SlotEnv.matches_ofExtRegions` /
+   `specializeProg_ext_sound` / `snapshotResume_sound`), which specializes and snapshot-resumes
+   directly over `ext_regions_ptr[0 .. ext_regions_count)` with per-subregion `unknown_ext_masks`,
+   preserving unmapped 10 KiB growth-gap faults and per-subregion `TRJITT_EXT_REGION_WRITABLE` flags.
 7. **Per-account facts come from another entry point.** `TrjittSlotFacts` has callees and system calls.
    Never-written accounts, unobserved balances and write spans are computed only by
    `trjitt_host_analyze_elf` ([static contract analysis](static-contract-analysis.md)).

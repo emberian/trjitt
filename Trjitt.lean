@@ -713,3 +713,4 @@ import Trjitt.CallReadsWitness
 import Trjitt.Decompile.KindHandover
 import Trjitt.Ir.SkewMeter
 import Trjitt.Ir.SkewElide
+import Trjitt.Decompile.SkewWaveState

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.AxiomGate
+import Trjitt.Decompile.KindHandover
 
 /-!
 # Implementations that never stand still together
@@ -18,6 +19,15 @@ runs between two states are types, laws are equations.
   bridge accounts for all of it. `ObservesWithin`: with a bound on the cost. `Realizes`: the other way round.
 * `Skew.compose`: a state of the composite is one of each bridge with a common future of the two in the middle (`Cospan`), so
   that either layer may be ahead. `observes`, `realizes`, `splitInterprets`, `boundedLive`: what holds of both holds of the composite.
+* `stitchComp`, `Handover`, `Skew.stitchSkew`, `Skew.stitchToBase`: monotonic handover `F ▷ G` from a partial fast implementation
+  `F` (after flushing bounded concrete slack to an observation cut-point) into a base implementation `G`, preserving effects already
+  produced without duplication or loss, and establishing `ObservesWithin`, `Realizes`, `SplitInterprets`, and `BoundedLive` even when
+  `F` alone covers only a prefix or hot subset of the program.
+* `parallelComp`, `parallelSkew`, `selectiveObserve`, `FramedTurn`: parallel and framed skew stacking where components advance
+  out-of-phase (opposite layers allowed to lead on different components) and selective per-component `Observe` barriers flush
+  chosen footprints without stopping sibling in-flight components.
+* `KindHandoverStitch`: concrete proved `stitchSkew` instance joining `KindHandover` (`HGraph` partial trace graphs with `.handover`
+  cut-points) to `SlotSpecialize.resumeBase` (`PackedIrProg` resumption), instantiated on `DefiWitness.defiSwapProg`.
 * `Residual`, `simulate_after_silent_slack`: a promise to go somewhere can be kept against a later request only if the two have
   a common future. `Branch.no_simulation`: without that, going ahead silently past an input that has not been read is wrong.
 * `Meets`, `Meets.skew`: two deterministic machines that meet again and again give such an implementation.
@@ -469,6 +479,954 @@ theorem no_simulation : ¬ Simulates self Silent said (fun f => (f : comp.Run _ 
 theorem simulates_at_rest (x : St) {b : St} (f : comp.Run x b) : ∃ g : comp.Run x b, g.1 = f.1 := ⟨f, rfl⟩
 
 end Branch
+
+/-! ## Monotonic partial-implementation stitching (`F ▷ G`) -/
+
+/-- A crossing run from `x` in `C₁` across handover edge `edge : Cross` into `y` in `C₂`. -/
+structure CrossRun (C₁ C₂ : Comp) {Cross : Type} {src : Cross → C₁.State} {dst : Cross → C₂.State}
+    (x : C₁.State) (y : C₂.State) where
+  edge : Cross
+  fst : C₁.Run x (src edge)
+  snd : C₂.Run (dst edge) y
+
+/-- Runs of the monotonic collage `C₁ ▷ C₂` across handover edges `c : Cross` from `src c` in `C₁` to `dst c` in `C₂`.
+Once execution crosses into `C₂`, it never returns to `C₁`. -/
+@[reducible] def StitchRun (C₁ C₂ : Comp) {Cross : Type} (src : Cross → C₁.State) (dst : Cross → C₂.State) :
+    C₁.State ⊕ C₂.State → C₁.State ⊕ C₂.State → Type
+  | .inl x, .inl y => C₁.Run x y
+  | .inr x, .inr y => C₂.Run x y
+  | .inl x, .inr y => @CrossRun C₁ C₂ Cross src dst x y
+  | .inr _, .inl _ => PEmpty
+
+/-- Stay in either half of `C₁ ▷ C₂`. -/
+def stitchStay (C₁ C₂ : Comp) {Cross : Type} (src : Cross → C₁.State) (dst : Cross → C₂.State) :
+    ∀ x : C₁.State ⊕ C₂.State, StitchRun C₁ C₂ src dst x x
+  | .inl x => C₁.stay x
+  | .inr y => C₂.stay y
+
+/-- Sequential composition in `C₁ ▷ C₂`. -/
+def stitchSeq (C₁ C₂ : Comp) {Cross : Type} (src : Cross → C₁.State) (dst : Cross → C₂.State) :
+    ∀ {x y z : C₁.State ⊕ C₂.State},
+      StitchRun C₁ C₂ src dst x y → StitchRun C₁ C₂ src dst y z → StitchRun C₁ C₂ src dst x z
+  | .inl _, .inl _, .inl _, f, g => C₁.seq f g
+  | .inl _, .inl _, .inr _, f, ⟨c, g₁, g₂⟩ => CrossRun.mk c (C₁.seq f g₁) g₂
+  | .inl _, .inr _, .inr _, ⟨c, f₁, f₂⟩, g => CrossRun.mk c f₁ (C₂.seq f₂ g)
+  | .inr _, .inr _, .inr _, f, g => C₂.seq f g
+  | .inl _, .inr _, .inl _, _, g => PEmpty.elim g
+  | .inr _, .inl _, _, f, _ => PEmpty.elim f
+
+/-- The monotonic collage computation `C₁ ▷ C₂`. -/
+abbrev stitchComp (C₁ C₂ : Comp) {Cross : Type} (src : Cross → C₁.State) (dst : Cross → C₂.State) : Comp where
+  State := C₁.State ⊕ C₂.State
+  Run := StitchRun C₁ C₂ src dst
+  stay := stitchStay C₁ C₂ src dst
+  seq := stitchSeq C₁ C₂ src dst
+  stay_seq := by
+    intro x y f
+    cases x <;> cases y
+    · exact C₁.stay_seq f
+    · rcases f with ⟨c, f₁, f₂⟩
+      exact congrArg (fun t => CrossRun.mk c t f₂) (C₁.stay_seq f₁)
+    · exact PEmpty.elim f
+    · exact C₂.stay_seq f
+  seq_stay := by
+    intro x y f
+    cases x <;> cases y
+    · exact C₁.seq_stay f
+    · rcases f with ⟨c, f₁, f₂⟩
+      exact congrArg (CrossRun.mk c f₁) (C₂.seq_stay f₂)
+    · exact PEmpty.elim f
+    · exact C₂.seq_stay f
+  assoc := by
+    intro w x y z f g h
+    cases w <;> cases x <;> cases y <;> cases z
+    · exact C₁.assoc f g h
+    · rcases h with ⟨c, h₁, h₂⟩
+      exact congrArg (fun t => CrossRun.mk c t h₂) (C₁.assoc f g h₁)
+    · exact PEmpty.elim h
+    · rcases g with ⟨c, g₁, g₂⟩; rfl
+    · exact PEmpty.elim g
+    · exact PEmpty.elim g
+    · exact PEmpty.elim h
+    · rcases f with ⟨c, f₁, f₂⟩
+      exact congrArg (CrossRun.mk c f₁) (C₂.assoc f₂ g h)
+    · exact PEmpty.elim f
+    · exact PEmpty.elim f
+    · exact PEmpty.elim f
+    · exact PEmpty.elim f
+    · exact PEmpty.elim g
+    · exact PEmpty.elim g
+    · exact PEmpty.elim h
+    · exact C₂.assoc f g h
+
+/-- Step cost on `stitchComp`, charging `crossCost c` when crossing handover edge `c`. -/
+def stitchCost {C₁ C₂ : Comp} {Cross : Type} {src : Cross → C₁.State} {dst : Cross → C₂.State}
+    (cost₁ : ∀ {x y}, C₁.Run x y → Nat) (cost₂ : ∀ {x y}, C₂.Run x y → Nat) (crossCost : Cross → Nat) :
+    ∀ {x y : (stitchComp C₁ C₂ src dst).State}, (stitchComp C₁ C₂ src dst).Run x y → Nat
+  | .inl _, .inl _, f => cost₁ f
+  | .inr _, .inr _, g => cost₂ g
+  | .inl _, .inr _, ⟨c, f₁, f₂⟩ => cost₁ f₁ + crossCost c + cost₂ f₂
+  | .inr _, .inl _, f => PEmpty.elim f
+
+/-- Test on `stitchComp` accepting admissible fast runs, admissible base runs, and crossings with admissible halves. -/
+def stitchTest {C₁ C₂ : Comp} {Cross : Type} {src : Cross → C₁.State} {dst : Cross → C₂.State}
+    (S₁ : Test C₁) (S₂ : Test C₂) (SC : Cross → Prop) : Test (stitchComp C₁ C₂ src dst)
+  | .inl _, .inl _, f => S₁ f
+  | .inr _, .inr _, g => S₂ g
+  | .inl _, .inr _, ⟨c, f₁, f₂⟩ => S₁ f₁ ∧ SC c ∧ S₂ f₂
+  | .inr _, .inl _, f => PEmpty.elim f
+
+/-- Progress on `stitchComp`: achieved either while still in `C₁` (`R₁`) or after handing over to `C₂` (`R₂` on the `C₂` continuation). -/
+def stitchProgress (C₁ C₂ : Comp) {Cross : Type} (src : Cross → C₁.State) (dst : Cross → C₂.State)
+    (R₁ : Skew.Progress C₁) (R₂ : Skew.Progress C₂) : Skew.Progress (stitchComp C₁ C₂ src dst) where
+  is := fun {x y} f =>
+    match x, y, f with
+    | .inl _, .inl _, f => R₁.is f
+    | .inr _, .inr _, g => R₂.is g
+    | .inl _, .inr _, ⟨_, _, f₂⟩ => R₂.is f₂
+    | .inr _, .inl _, f => PEmpty.elim f
+  before := by
+    intro x y z f g hg
+    cases x <;> cases y <;> cases z
+    · exact R₁.before f g hg
+    · rcases g with ⟨c, g₁, g₂⟩; exact hg
+    · exact PEmpty.elim g
+    · rcases f with ⟨c, f₁, f₂⟩; exact R₂.before f₂ g hg
+    · exact PEmpty.elim f
+    · exact PEmpty.elim f
+    · exact PEmpty.elim g
+    · exact R₂.before f g hg
+
+/-- A handover interface from a fast partial implementation `F` to a base implementation `G` of the same abstract computation `A`.
+Each crossing `c : Cross` connects an observation cut-point `src c` of `F` (reached after flushing fast-path slack) to a realization
+entry `dst c` of `G`, related in `A` by `bridge c` (for state-exact handover, `A.stay _`). -/
+structure Handover {A C₁ C₂ : Comp} (F : Skew A C₁) (G : Skew A C₂) where
+  Cross : Type
+  src : Cross → F.ObservePt
+  dst : Cross → G.RealizePt
+  bridge : ∀ c : Cross, A.Run (F.up.at_ (F.observeAt (src c))) (G.up.at_ (G.realizeAt (dst c)))
+
+namespace Handover
+variable {A C₁ C₂ : Comp} {F : Skew A C₁} {G : Skew A C₂}
+
+/-- The stitched concrete computation `C₁ ▷_H C₂`. -/
+abbrev concrete (H : Handover F G) : Comp :=
+  stitchComp C₁ C₂ (fun c => F.down.at_ (F.observeAt (H.src c))) (fun c => G.down.at_ (G.realizeAt (H.dst c)))
+
+/-- The stitched bridge `F.B ▷_H G.B`. -/
+abbrev bridgeComp (H : Handover F G) : Comp :=
+  stitchComp F.B G.B (fun c => F.observeAt (H.src c)) (fun c => G.realizeAt (H.dst c))
+
+/-- Upper leg `(F.B ▷_H G.B) → A`, splicing `F.up`, `H.bridge`, and `G.up`. -/
+def upLeg (H : Handover F G) : Leg H.bridgeComp A where
+  at_
+    | .inl x => F.up.at_ x
+    | .inr y => G.up.at_ y
+  run {x y} f :=
+    match x, y, f with
+    | .inl _, .inl _, f => F.up.run f
+    | .inr _, .inr _, g => G.up.run g
+    | .inl _, .inr _, ⟨c, g₁, g₂⟩ => A.seq (F.up.run g₁) (A.seq (H.bridge c) (G.up.run g₂))
+    | .inr _, .inl _, f => PEmpty.elim f
+  run_stay
+    | .inl x => F.up.run_stay x
+    | .inr y => G.up.run_stay y
+  run_seq {x y z} f g := by
+    cases x <;> cases y <;> cases z
+    · exact F.up.run_seq f g
+    · rcases g with ⟨c, g₁, g₂⟩
+      change A.seq (F.up.run (F.B.seq f g₁)) (A.seq (H.bridge c) (G.up.run g₂)) =
+        A.seq (F.up.run f) (A.seq (F.up.run g₁) (A.seq (H.bridge c) (G.up.run g₂)))
+      rw [F.up.run_seq, A.assoc]
+    · exact PEmpty.elim g
+    · rcases f with ⟨c, f₁, f₂⟩
+      change A.seq (F.up.run f₁) (A.seq (H.bridge c) (G.up.run (G.B.seq f₂ g))) =
+        A.seq (A.seq (F.up.run f₁) (A.seq (H.bridge c) (G.up.run f₂))) (G.up.run g)
+      rw [G.up.run_seq, ← A.assoc (H.bridge c), ← A.assoc (F.up.run f₁)]
+    · exact PEmpty.elim f
+    · exact PEmpty.elim f
+    · exact PEmpty.elim g
+    · exact G.up.run_seq f g
+
+/-- Lower leg `(F.B ▷_H G.B) → (C₁ ▷_H C₂)`. -/
+def downLeg (H : Handover F G) : Leg H.bridgeComp H.concrete where
+  at_
+    | .inl x => .inl (F.down.at_ x)
+    | .inr y => .inr (G.down.at_ y)
+  run {x y} f :=
+    match x, y, f with
+    | .inl _, .inl _, f => F.down.run f
+    | .inr _, .inr _, g => G.down.run g
+    | .inl _, .inr _, ⟨c, g₁, g₂⟩ => CrossRun.mk c (F.down.run g₁) (G.down.run g₂)
+    | .inr _, .inl _, f => PEmpty.elim f
+  run_stay
+    | .inl x => F.down.run_stay x
+    | .inr y => G.down.run_stay y
+  run_seq {x y z} f g := by
+    cases x <;> cases y <;> cases z
+    · exact F.down.run_seq f g
+    · rcases g with ⟨c, g₁, g₂⟩
+      dsimp [stitchSeq]
+      rw [F.down.run_seq]
+    · exact PEmpty.elim g
+    · rcases f with ⟨c, f₁, f₂⟩
+      dsimp [stitchSeq]
+      rw [G.down.run_seq]
+    · exact PEmpty.elim f
+    · exact PEmpty.elim f
+    · exact PEmpty.elim g
+    · exact G.down.run_seq f g
+
+end Handover
+
+namespace Skew
+variable {A C₁ C₂ : Comp}
+
+/-- **Monotonic partial-implementation stitching (`F ▷ G`).**
+Enters in `F` where `F` has an entry or directly in `G`; observes in `F` before handover or in `G` after handover. -/
+abbrev stitchSkew (F : Skew A C₁) (G : Skew A C₂) (H : Handover F G) : Skew A H.concrete where
+  B := H.bridgeComp
+  up := H.upLeg
+  down := H.downLeg
+  RealizePt := F.RealizePt ⊕ G.RealizePt
+  ObservePt := F.ObservePt ⊕ G.ObservePt
+  realizeAt
+    | .inl r => .inl (F.realizeAt r)
+    | .inr r => .inr (G.realizeAt r)
+  observeAt
+    | .inl o => .inl (F.observeAt o)
+    | .inr o => .inr (G.observeAt o)
+
+/-- **Flush-to-base stitching (`F ▷_base G`).**
+Observation points live exclusively in `G`: any stop inside `F` flushes fast-path slack to a handover cut-point `H.src c`,
+crosses immediately to `H.dst c` in `G`, and observes in `G`. -/
+abbrev stitchToBase (F : Skew A C₁) (G : Skew A C₂) (H : Handover F G) : Skew A H.concrete where
+  B := H.bridgeComp
+  up := H.upLeg
+  down := H.downLeg
+  RealizePt := F.RealizePt ⊕ G.RealizePt
+  ObservePt := G.ObservePt
+  realizeAt
+    | .inl r => .inl (F.realizeAt r)
+    | .inr r => .inr (G.realizeAt r)
+  observeAt o := .inr (G.observeAt o)
+
+section StitchLaws
+variable {F : Skew A C₁} {G : Skew A C₂} (H : Handover F G)
+
+/-- **Split interpretability of `stitchSkew`.** Every concrete run—purely fast, purely base, or handed over mid-flight—has a
+unique abstract reading determined solely by its concrete endpoints and transition. -/
+def stitchSkew_splitInterprets (hF : F.SplitInterprets) (hG : G.SplitInterprets) :
+    (stitchSkew F G H).SplitInterprets where
+  lift := fun r o f =>
+    match r, o, f with
+    | .inl r₁, .inl o₁, f =>
+      let g := hF.lift r₁ o₁ f
+      ⟨g.1, g.2⟩
+    | .inr r₂, .inr o₂, g =>
+      let h := hG.lift r₂ o₂ g
+      ⟨h.1, h.2⟩
+    | .inl r₁, .inr o₂, ⟨c, f₁, f₂⟩ =>
+      let g₁ := hF.lift r₁ (H.src c) f₁
+      let g₂ := hG.lift (H.dst c) o₂ f₂
+      ⟨CrossRun.mk c g₁.1 g₂.1, by dsimp [Handover.downLeg]; rw [g₁.2, g₂.2]⟩
+    | .inr _, .inl _, f => PEmpty.elim f
+  agrees := by
+    intro r o g h eq
+    cases r <;> cases o
+    · exact hF.agrees g h eq
+    · rcases g with ⟨c₁, g₁, g₂⟩
+      rcases h with ⟨c₂, h₁, h₂⟩
+      dsimp [Handover.downLeg] at eq
+      have hc : c₁ = c₂ := congrArg CrossRun.edge eq
+      subst hc
+      injection eq with _ e₁ e₂
+      dsimp [Handover.upLeg]
+      rw [hF.agrees g₁ h₁ e₁, hG.agrees g₂ h₂ e₂]
+    · exact PEmpty.elim g
+    · exact hG.agrees g h eq
+
+/-- Split interpretability when observing exclusively in `G` (`stitchToBase`). -/
+def stitchToBase_splitInterprets (hF : F.SplitInterprets) (hG : G.SplitInterprets) :
+    (stitchToBase F G H).SplitInterprets where
+  lift := fun r o f =>
+    match r, f with
+    | .inr r₂, g =>
+      let h := hG.lift r₂ o g
+      ⟨h.1, h.2⟩
+    | .inl r₁, ⟨c, f₁, f₂⟩ =>
+      let g₁ := hF.lift r₁ (H.src c) f₁
+      let g₂ := hG.lift (H.dst c) o f₂
+      ⟨CrossRun.mk c g₁.1 g₂.1, by dsimp [Handover.downLeg]; rw [g₁.2, g₂.2]⟩
+  agrees := by
+    intro r o g h eq
+    cases r
+    · rcases g with ⟨c₁, g₁, g₂⟩
+      rcases h with ⟨c₂, h₁, h₂⟩
+      dsimp [Handover.downLeg] at eq
+      have hc : c₁ = c₂ := congrArg CrossRun.edge eq
+      subst hc
+      injection eq with _ e₁ e₂
+      dsimp [Handover.upLeg]
+      rw [hF.agrees g₁ h₁ e₁, hG.agrees g₂ h₂ e₂]
+    · exact hG.agrees g h eq
+
+/-- **Switching neither duplicates nor loses effects (`stitchSkew_effect_conservation_sound`).**
+Whenever handover links are effect-silent (`eA.of (H.bridge c) = eA.none`, in particular for state-exact handover `A.stay _`),
+the abstract effect of a switched execution `CrossRun.mk c f₁ f₂` equals the exact monoid sum of the fast prefix effect up to `H.src c`
+and the base continuation effect from `H.dst c` onward. -/
+theorem stitchSkew_effect_conservation_sound {E : Type} (eA : Effect A E)
+    (hF : F.SplitInterprets) (hG : G.SplitInterprets)
+    (silent : ∀ c : H.Cross, eA.of (H.bridge c) = eA.none)
+    (r₁ : F.RealizePt) (o₂ : G.ObservePt) (c : H.Cross)
+    (f₁ : C₁.Run (F.down.at_ (F.realizeAt r₁)) (F.down.at_ (F.observeAt (H.src c))))
+    (f₂ : C₂.Run (G.down.at_ (G.realizeAt (H.dst c))) (G.down.at_ (G.observeAt o₂))) :
+    eA.of ((stitchSkew_splitInterprets H hF hG).read (.inl r₁) (.inr o₂) (CrossRun.mk c f₁ f₂)) =
+      eA.add (eA.of (hF.read r₁ (H.src c) f₁)) (eA.of (hG.read (H.dst c) o₂ f₂)) := by
+  change eA.of (A.seq (F.up.run (hF.lift r₁ (H.src c) f₁).1)
+    (A.seq (H.bridge c) (G.up.run (hG.lift (H.dst c) o₂ f₂).1))) = _
+  rw [eA.of_seq, eA.of_seq, silent c, eA.none_add]
+  rfl
+
+/-- **Observability of `stitchSkew`.** Before handover, `F` flushes its own slack; after handover (`CrossRun.mk c f₁ f₂`),
+`F.Lifts` accounts for the completed fast prefix `f₁` while `G` flushes the in-flight base suffix `f₂`. -/
+theorem stitchSkew_observes {S₁ : Test C₁} {S₂ : Test C₂} {SC : H.Cross → Prop}
+    (hLF : F.Lifts) (hOF : F.Observes S₁) (hOG : G.Observes S₂) :
+    (stitchSkew F G H).Observes (stitchTest S₁ S₂ SC) := by
+  intro r z f
+  cases r <;> cases z
+  · rename_i r₁ z₁
+    obtain ⟨o₁, g₁, k₁, hk₁, eq₁⟩ := hOF r₁ f
+    exact ⟨.inl o₁, g₁, k₁, hk₁, eq₁⟩
+  · rename_i r₁ z₂
+    rcases f with ⟨c, f₁, f₂⟩
+    let g₁ := hLF r₁ (H.src c) f₁
+    obtain ⟨o₂, g₂, k₂, hk₂, eq₂⟩ := hOG (H.dst c) f₂
+    refine ⟨.inr o₂, CrossRun.mk c g₁.1 g₂, k₂, hk₂, ?_⟩
+    dsimp [Handover.downLeg, stitchSeq]
+    rw [g₁.2, eq₂]
+  · exact PEmpty.elim f
+  · rename_i r₂ z₂
+    obtain ⟨o₂, g₂, k₂, hk₂, eq₂⟩ := hOG r₂ f
+    exact ⟨.inr o₂, g₂, k₂, hk₂, eq₂⟩
+
+/-- **Bounded-slack observability of `stitchSkew`** (`max K₁ K₂` concrete flush bound). -/
+theorem stitchSkew_observesWithin {S₁ : Test C₁} {S₂ : Test C₂} {SC : H.Cross → Prop}
+    {cost₁ : ∀ {x y}, C₁.Run x y → Nat} {cost₂ : ∀ {x y}, C₂.Run x y → Nat} {crossCost : H.Cross → Nat}
+    (hLF : F.Lifts) (hOF : F.ObservesWithin S₁ cost₁) (hOG : G.ObservesWithin S₂ cost₂) :
+    (stitchSkew F G H).ObservesWithin (stitchTest S₁ S₂ SC) (stitchCost cost₁ cost₂ crossCost) := by
+  obtain ⟨K₁, h₁⟩ := hOF
+  obtain ⟨K₂, h₂⟩ := hOG
+  refine ⟨max K₁ K₂, ?_⟩
+  intro r z f
+  cases r <;> cases z
+  · rename_i r₁ z₁
+    obtain ⟨o₁, g₁, k₁, ⟨hs₁, hc₁⟩, eq₁⟩ := h₁ r₁ f
+    dsimp only at hc₁
+    exact ⟨.inl o₁, g₁, k₁, ⟨hs₁, Nat.le_trans hc₁ (Nat.le_max_left K₁ K₂)⟩, eq₁⟩
+  · rename_i r₁ z₂
+    rcases f with ⟨c, f₁, f₂⟩
+    let g₁ := hLF r₁ (H.src c) f₁
+    obtain ⟨o₂, g₂, k₂, ⟨hs₂, hc₂⟩, eq₂⟩ := h₂ (H.dst c) f₂
+    dsimp only at hc₂
+    refine ⟨.inr o₂, CrossRun.mk c g₁.1 g₂, k₂, ⟨hs₂, Nat.le_trans hc₂ (Nat.le_max_right K₁ K₂)⟩, ?_⟩
+    dsimp [Handover.downLeg, stitchSeq]
+    rw [g₁.2, eq₂]
+  · exact PEmpty.elim f
+  · rename_i r₂ z₂
+    obtain ⟨o₂, g₂, k₂, ⟨hs₂, hc₂⟩, eq₂⟩ := h₂ r₂ f
+    dsimp only at hc₂
+    exact ⟨.inr o₂, g₂, k₂, ⟨hs₂, Nat.le_trans hc₂ (Nat.le_max_right K₁ K₂)⟩, eq₂⟩
+
+/-- **Flush-and-cross observability into `G` (`stitchToBase_observesWithin`).**
+Even when internal fast cut-points are transient (only `G` has caller-visible observation points), if every fast observation
+cut-point `o₁` has an admissible handover crossing `c` (`H.src c = o₁`, `SC c`, `crossCost c ≤ Kc`), then stopping anywhere
+in `F` flushes fast slack `k₁` (`≤ K₁`), crosses `c` (`≤ Kc`), and flushes in `G` (`≤ K₂`) within `K₁ + Kc + K₂`. -/
+theorem stitchToBase_observesWithin {S₁ : Test C₁} {S₂ : Test C₂} {SC : H.Cross → Prop}
+    {cost₁ : ∀ {x y}, C₁.Run x y → Nat} {cost₂ : ∀ {x y}, C₂.Run x y → Nat} {crossCost : H.Cross → Nat}
+    (Kc : Nat)
+    (hCross : ∀ o₁ : F.ObservePt, ∃ c : H.Cross, H.src c = o₁ ∧ SC c ∧ crossCost c ≤ Kc)
+    (hLF : F.Lifts) (hOF : F.ObservesWithin S₁ cost₁) (hOG : G.ObservesWithin S₂ cost₂) :
+    (stitchToBase F G H).ObservesWithin (stitchTest S₁ S₂ SC) (stitchCost cost₁ cost₂ crossCost) := by
+  obtain ⟨K₁, h₁⟩ := hOF
+  obtain ⟨K₂, h₂⟩ := hOG
+  refine ⟨K₁ + Kc + K₂, ?_⟩
+  intro r z f
+  cases r <;> cases z
+  · rename_i r₁ z₁
+    obtain ⟨o₁, g₁, k₁, ⟨hs₁, hc₁⟩, eq₁⟩ := h₁ r₁ f
+    dsimp only at hc₁
+    obtain ⟨c, hsrc, hsc, hcc⟩ := hCross o₁
+    subst hsrc
+    obtain ⟨o₂, g₂, k₂, ⟨hs₂, hc₂⟩, eq₂⟩ :=
+      h₂ (H.dst c) (C₂.stay (G.down.at_ (G.realizeAt (H.dst c))))
+    dsimp only at hc₂
+    have eq₂' : G.down.run g₂ = k₂ := eq₂.trans (C₂.stay_seq k₂)
+    refine ⟨o₂, CrossRun.mk c g₁ g₂, CrossRun.mk c k₁ k₂, ⟨⟨hs₁, hsc, hs₂⟩, ?_⟩, ?_⟩
+    · change cost₁ k₁ + crossCost c + cost₂ k₂ ≤ K₁ + Kc + K₂
+      omega
+    · dsimp [Handover.downLeg, stitchSeq]
+      rw [eq₁, eq₂']
+  · rename_i r₁ z₂
+    rcases f with ⟨c, f₁, f₂⟩
+    let g₁ := hLF r₁ (H.src c) f₁
+    obtain ⟨o₂, g₂, k₂, ⟨hs₂, hc₂⟩, eq₂⟩ := h₂ (H.dst c) f₂
+    dsimp only at hc₂
+    refine ⟨o₂, CrossRun.mk c g₁.1 g₂, k₂, ⟨hs₂, ?_⟩, ?_⟩
+    · change cost₂ k₂ ≤ K₁ + Kc + K₂
+      omega
+    · dsimp [Handover.downLeg, stitchSeq]
+      rw [g₁.2, eq₂]
+  · exact PEmpty.elim f
+  · rename_i r₂ z₂
+    obtain ⟨o₂, g₂, k₂, ⟨hs₂, hc₂⟩, eq₂⟩ := h₂ r₂ f
+    dsimp only at hc₂
+    refine ⟨o₂, g₂, k₂, ⟨hs₂, ?_⟩, eq₂⟩
+    change cost₂ k₂ ≤ K₁ + Kc + K₂
+    omega
+
+/-- **Realizability of `stitchSkew` when `F` is only partial (`stitchSkew_realizes_of_partial`).**
+`F` need NOT satisfy `F.Realizes S`: at any fast observation point `o₁`, each abstract request `f` may either be realized in `F`
+or handed over via some crossing `c` (`H.src c = o₁`) and realized from `H.dst c` in `G`. -/
+theorem stitchSkew_realizes_of_partial {S : Test A}
+    (hCoverF : ∀ (o₁ : F.ObservePt) {z} (f : A.Run (F.up.at_ (F.observeAt o₁)) z),
+      (∃ (r₁ : F.RealizePt) (g₁ : F.B.Run (F.observeAt o₁) (F.realizeAt r₁))
+         (k : A.Run z (F.up.at_ (F.realizeAt r₁))), S k ∧ F.up.run g₁ = A.seq f k) ∨
+      (∃ (c : H.Cross) (hsrc : H.src c = o₁) (r₂ : G.RealizePt)
+         (g₂ : G.B.Run (G.realizeAt (H.dst c)) (G.realizeAt r₂))
+         (k : A.Run z (G.up.at_ (G.realizeAt r₂))),
+         S k ∧ A.seq (hsrc ▸ H.bridge c) (G.up.run g₂) = A.seq f k))
+    (hRG : G.Realizes S) :
+    (stitchSkew F G H).Realizes S := by
+  intro o z f
+  cases o with
+  | inl o₁ =>
+    rcases hCoverF o₁ f with ⟨r₁, g₁, k, hk, eq⟩ | ⟨c, hsrc, r₂, g₂, k, hk, eq⟩
+    · exact ⟨.inl r₁, g₁, k, hk, eq⟩
+    · subst hsrc
+      refine ⟨.inr r₂, CrossRun.mk c (F.B.stay (F.observeAt (H.src c))) g₂, k, hk, ?_⟩
+      dsimp [Handover.upLeg]
+      rw [F.up.run_stay, A.stay_seq]
+      exact eq
+  | inr o₂ =>
+    obtain ⟨r₂, g₂, k, hk, eq⟩ := hRG o₂ f
+    exact ⟨.inr r₂, g₂, k, hk, eq⟩
+
+/-- **Bounded liveness of `stitchSkew` (`stitchSkew_boundedLive`).**
+Even if `F` hands over after a short prefix `f₁` that has not yet achieved `R₁`, once the base continuation `f₂` achieves `R₂`,
+the stitched execution has a bridge prefix whose abstract projection achieves `P`. -/
+theorem stitchSkew_boundedLive {P : Progress A} {R₁ : Progress C₁} {R₂ : Progress C₂}
+    (hLF : F.Lifts) (hBF : F.BoundedLive P R₁) (hBG : G.BoundedLive P R₂) :
+    (stitchSkew F G H).BoundedLive P
+      (stitchProgress C₁ C₂ (fun c => F.down.at_ (F.observeAt (H.src c)))
+        (fun c => G.down.at_ (G.realizeAt (H.dst c))) R₁ R₂) := by
+  intro r z f hf
+  cases r <;> cases z
+  · rename_i r₁ z₁
+    obtain ⟨y₁, g₁, e₁, he₁, hp₁⟩ := hBF r₁ f hf
+    exact ⟨.inl y₁, g₁, e₁, he₁, hp₁⟩
+  · rename_i r₁ z₂
+    rcases f with ⟨c, f₁, f₂⟩
+    let g₁ := hLF r₁ (H.src c) f₁
+    obtain ⟨y₂, g₂, e₂, he₂, hp₂⟩ := hBG (H.dst c) f₂ hf
+    refine ⟨.inr y₂, CrossRun.mk c g₁.1 g₂, e₂, ?_, ?_⟩
+    · dsimp [Handover.downLeg, stitchSeq]
+      rw [g₁.2, ← he₂]
+    · dsimp [Handover.upLeg]
+      exact P.before _ _ (P.before _ _ hp₂)
+  · exact PEmpty.elim f
+  · rename_i r₂ z₂
+    obtain ⟨y₂, g₂, e₂, he₂, hp₂⟩ := hBG r₂ f hf
+    exact ⟨.inr y₂, g₂, e₂, he₂, hp₂⟩
+
+end StitchLaws
+end Skew
+
+/-! ## Parallel and framed skew stacking (`parallelSkew`, `selectiveObserve`, `FramedTurn`) -/
+
+/-- Indexed parallel product of computations. Components advance independently without global lockstep. -/
+def parallelComp {ι : Type} (X : ι → Comp) : Comp where
+  State := ∀ i : ι, (X i).State
+  Run x y := ∀ i : ι, (X i).Run (x i) (y i)
+  stay x i := (X i).stay (x i)
+  seq f g i := (X i).seq (f i) (g i)
+  stay_seq f := funext fun i => (X i).stay_seq (f i)
+  seq_stay f := funext fun i => (X i).seq_stay (f i)
+  assoc f g h := funext fun i => (X i).assoc (f i) (g i) (h i)
+
+/-- Pointwise condition on parallel runs. -/
+def pointwiseTest {ι : Type} (X : ι → Comp) (S : ∀ i, Test (X i)) : Test (parallelComp X) :=
+  fun f => ∀ i, S i (f i)
+
+/-- Pointwise functorial leg between parallel products. -/
+def parallelLeg {ι : Type} {X Y : ι → Comp} (F : ∀ i, Leg (X i) (Y i)) : Leg (parallelComp X) (parallelComp Y) where
+  at_ x i := (F i).at_ (x i)
+  run f i := (F i).run (f i)
+  run_stay x := funext fun i => (F i).run_stay (x i)
+  run_seq f g := funext fun i => (F i).run_seq (f i) (g i)
+
+/-- **Indexed parallel skew product (`parallelSkew`).** -/
+def parallelSkew {ι : Type} {A C : ι → Comp} (I : ∀ i, Skew (A i) (C i)) :
+    Skew (parallelComp A) (parallelComp C) where
+  B := parallelComp fun i => (I i).B
+  up := parallelLeg fun i => (I i).up
+  down := parallelLeg fun i => (I i).down
+  RealizePt := ∀ i, (I i).RealizePt
+  ObservePt := ∀ i, (I i).ObservePt
+  realizeAt r i := (I i).realizeAt (r i)
+  observeAt o i := (I i).observeAt (o i)
+
+section ParallelLaws
+variable {ι : Type} {A M C : ι → Comp}
+
+/-- Pointwise observability lifts to `parallelSkew`. -/
+theorem parallelSkew_observes {I : ∀ i, Skew (A i) (C i)} {S : ∀ i, Test (C i)}
+    (h : ∀ i, (I i).Observes (S i)) :
+    (parallelSkew I).Observes (pointwiseTest C S) := by
+  intro r z f
+  let o : ∀ i, (I i).ObservePt := fun i => Classical.choose (h i (r i) (f i))
+  have ho := fun i => Classical.choose_spec (h i (r i) (f i))
+  let g : ∀ i, (I i).B.Run ((I i).realizeAt (r i)) ((I i).observeAt (o i)) :=
+    fun i => Classical.choose (ho i)
+  have hg := fun i => Classical.choose_spec (ho i)
+  let k : ∀ i, (C i).Run (z i) ((I i).down.at_ ((I i).observeAt (o i))) :=
+    fun i => Classical.choose (hg i)
+  have hk := fun i => Classical.choose_spec (hg i)
+  exact ⟨o, g, k, fun i => (hk i).1, funext fun i => (hk i).2⟩
+
+/-- Pointwise realizability lifts to `parallelSkew`. -/
+theorem parallelSkew_realizes {I : ∀ i, Skew (A i) (C i)} {S : ∀ i, Test (A i)}
+    (h : ∀ i, (I i).Realizes (S i)) :
+    (parallelSkew I).Realizes (pointwiseTest A S) := by
+  intro o z f
+  let r : ∀ i, (I i).RealizePt := fun i => Classical.choose (h i (o i) (f i))
+  have hr := fun i => Classical.choose_spec (h i (o i) (f i))
+  let g : ∀ i, (I i).B.Run ((I i).observeAt (o i)) ((I i).realizeAt (r i)) :=
+    fun i => Classical.choose (hr i)
+  have hg := fun i => Classical.choose_spec (hr i)
+  let k : ∀ i, (A i).Run (z i) ((I i).up.at_ ((I i).realizeAt (r i))) :=
+    fun i => Classical.choose (hg i)
+  have hk := fun i => Classical.choose_spec (hg i)
+  exact ⟨r, g, k, fun i => (hk i).1, funext fun i => (hk i).2⟩
+
+/-- Pointwise split interpretability lifts to `parallelSkew`. -/
+def parallelSkew_splitInterprets {I : ∀ i, Skew (A i) (C i)}
+    (h : ∀ i, (I i).SplitInterprets) :
+    (parallelSkew I).SplitInterprets where
+  lift r o f :=
+    ⟨fun i => ((h i).lift (r i) (o i) (f i)).1,
+     funext fun i => ((h i).lift (r i) (o i) (f i)).2⟩
+  agrees g₁ g₂ eq :=
+    funext fun i => (h i).agrees (g₁ i) (g₂ i) (congrFun eq i)
+
+/-- **Vertical stacking commutes with parallel products (forward bridge leg).**
+Even when `U i` leads `L i` on component `i` while `L j` leads `U j` on component `j`, pairing common futures componentwise
+maps `(Skew.compose (parallelSkew U) (parallelSkew L) ...).B` isomorphically onto `(parallelSkew (fun i => Skew.compose (U i) (L i) ...)).B`. -/
+def stackToParallelLeg (U : ∀ i, Skew (A i) (M i)) (L : ∀ i, Skew (M i) (C i)) :
+    Leg (Skew.both (parallelSkew U) (parallelSkew L))
+        (parallelComp fun i => Skew.both (U i) (L i)) where
+  at_ x i := ⟨x.u i, x.l i, ⟨x.c.m i, x.c.su i, x.c.sl i⟩⟩
+  run f i := ⟨f.u i, f.l i, ⟨f.cell.go i, congrFun f.cell.su i, congrFun f.cell.sl i⟩⟩
+  run_stay _ := rfl
+  run_seq _ _ := rfl
+
+/-- **Vertical stacking commutes with parallel products (inverse bridge leg).** -/
+def parallelToStackLeg (U : ∀ i, Skew (A i) (M i)) (L : ∀ i, Skew (M i) (C i)) :
+    Leg (parallelComp fun i => Skew.both (U i) (L i))
+        (Skew.both (parallelSkew U) (parallelSkew L)) where
+  at_ x := ⟨fun i => (x i).u, fun i => (x i).l, ⟨fun i => (x i).c.m, fun i => (x i).c.su, fun i => (x i).c.sl⟩⟩
+  run f := ⟨fun i => (f i).u, fun i => (f i).l,
+    ⟨fun i => (f i).cell.go, funext fun i => (f i).cell.su, funext fun i => (f i).cell.sl⟩⟩
+  run_stay _ := rfl
+  run_seq _ _ := rfl
+
+theorem stackToParallel_left_inv (U : ∀ i, Skew (A i) (M i)) (L : ∀ i, Skew (M i) (C i))
+    (x : (Skew.both (parallelSkew U) (parallelSkew L)).State) :
+    (parallelToStackLeg U L).at_ ((stackToParallelLeg U L).at_ x) = x := by
+  rcases x with ⟨u, l, ⟨m, su, sl⟩⟩
+  rfl
+
+theorem stackToParallel_right_inv (U : ∀ i, Skew (A i) (M i)) (L : ∀ i, Skew (M i) (C i))
+    (y : (parallelComp fun i => Skew.both (U i) (L i)).State) :
+    (stackToParallelLeg U L).at_ ((parallelToStackLeg U L).at_ y) = y := by
+  funext i
+  show (⟨(y i).u, (y i).l, ⟨(y i).c.m, (y i).c.su, (y i).c.sl⟩⟩ : Skew.Both (U i) (L i)) = y i
+  cases y i with
+  | mk u l c =>
+    cases c
+    rfl
+
+/-- Per-component outcome of a selective `Observe` barrier flush: selected components (`true`) reach an observation point
+with an accounting bridge run, while unselected sibling components (`false`) stay at `z` with `C.stay z`. -/
+inductive ComponentFlushed {A₀ C₀ : Comp} (I : Skew A₀ C₀) (S : Test C₀)
+    (r : I.RealizePt) {z : C₀.State} (f : C₀.Run (I.down.at_ (I.realizeAt r)) z) :
+    Bool → ∀ z' : C₀.State, C₀.Run z z' → Prop
+  | selected (o : I.ObservePt) (g : I.B.Run (I.realizeAt r) (I.observeAt o))
+      (k : C₀.Run z (I.down.at_ (I.observeAt o))) :
+      S k → I.down.run g = C₀.seq f k →
+      ComponentFlushed I S r f true (I.down.at_ (I.observeAt o)) k
+  | idle :
+      ComponentFlushed I S r f false z (C₀.stay z)
+
+/-- **Selective per-component `Observe` barrier flush (`selectiveObserve`).**
+Flushes ONLY the selected components (`sel i = true`) to observation points, while every unselected sibling component
+(`sel i = false`) performs the identity transition `(C i).stay (z i)` without pausing or synchronizing. -/
+theorem selectiveObserve {I : ∀ i, Skew (A i) (C i)} {S : ∀ i, Test (C i)}
+    (sel : ι → Bool)
+    (hObs : ∀ i, sel i = true → (I i).Observes (S i))
+    (r : ∀ i, (I i).RealizePt) {z : ∀ i, (C i).State}
+    (f : ∀ i, (C i).Run ((I i).down.at_ ((I i).realizeAt (r i))) (z i)) :
+    ∃ (z' : ∀ i, (C i).State) (k : ∀ i, (C i).Run (z i) (z' i)),
+      ∀ i, ComponentFlushed (I i) (S i) (r i) (f i) (sel i) (z' i) (k i) := by
+  have h1 : ∀ i, ∃ (zi : (C i).State) (ki : (C i).Run (z i) zi),
+      ComponentFlushed (I i) (S i) (r i) (f i) (sel i) zi ki := by
+    intro i
+    cases hs : sel i with
+    | true =>
+      obtain ⟨o, g, ki, hki, eqg⟩ := hObs i hs (r i) (f i)
+      exact ⟨(I i).down.at_ ((I i).observeAt o), ki, .selected o g ki hki eqg⟩
+    | false =>
+      exact ⟨z i, (C i).stay (z i), .idle⟩
+  let z' : ∀ i, (C i).State := fun i => Classical.choose (h1 i)
+  have hz' := fun i => Classical.choose_spec (h1 i)
+  let k : ∀ i, (C i).Run (z i) (z' i) := fun i => Classical.choose (hz' i)
+  have hk := fun i => Classical.choose_spec (hz' i)
+  exact ⟨z', k, hk⟩
+
+theorem ComponentFlushed.cost_le {A₀ C₀ : Comp} {I : Skew A₀ C₀} {S : Test C₀}
+    {cost₀ : ∀ {x y}, C₀.Run x y → Nat} {K : Nat}
+    {r : I.RealizePt} {z w : C₀.State} {f : C₀.Run (I.down.at_ (I.realizeAt r)) z}
+    {b : Bool} {m : C₀.Run z w}
+    (h : ComponentFlushed I (fun k => S k ∧ cost₀ k ≤ K) r f b w m)
+    (h0 : ∀ x, cost₀ (C₀.stay x) = 0) :
+    cost₀ m ≤ K ∧ (b = false → cost₀ m = 0) ∧ ComponentFlushed I S r f b w m := by
+  cases h with
+  | selected o g ki hk eqg => exact ⟨hk.2, (fun hb => by cases hb), ComponentFlushed.selected o g ki hk.1 eqg⟩
+  | idle => exact ⟨by rw [h0]; exact Nat.zero_le K, fun _ => h0 z, ComponentFlushed.idle⟩
+
+/-- **Bounded-cost selective `Observe` barrier flush (`selectiveObserveWithin`).**
+Selected components reach an observation point within `K` steps; unselected sibling components incur `0` steps (`stay`). -/
+theorem selectiveObserveWithin {I : ∀ i, Skew (A i) (C i)} {S : ∀ i, Test (C i)}
+    {cost : ∀ i {x y}, (C i).Run x y → Nat} {K : Nat}
+    (sel : ι → Bool)
+    (hObs : ∀ i, sel i = true → (I i).Observes (fun k => S i k ∧ cost i k ≤ K))
+    (hStayZero : ∀ i (x : (C i).State), cost i ((C i).stay x) = 0)
+    (r : ∀ i, (I i).RealizePt) {z : ∀ i, (C i).State}
+    (f : ∀ i, (C i).Run ((I i).down.at_ ((I i).realizeAt (r i))) (z i)) :
+    ∃ (z' : ∀ i, (C i).State) (k : ∀ i, (C i).Run (z i) (z' i)),
+      (∀ i, cost i (k i) ≤ K) ∧
+      (∀ i, sel i = false → cost i (k i) = 0) ∧
+      (∀ i, ComponentFlushed (I i) (S i) (r i) (f i) (sel i) (z' i) (k i)) := by
+  obtain ⟨z', k, hfl⟩ := selectiveObserve sel hObs r f
+  exact ⟨z', k,
+    fun i => ((hfl i).cost_le (hStayZero i)).1,
+    fun i hfalse => ((hfl i).cost_le (hStayZero i)).2.1 hfalse,
+    fun i => ((hfl i).cost_le (hStayZero i)).2.2⟩
+
+end ParallelLaws
+
+/-! ## Framed / balance-room-commuting fold onto a shared state -/
+
+section FramedWorld
+variable {World Op Out : Type} (stepWorld : Op → World → Option (World × Out))
+
+/-- Sequential replay of `ops` over a shared `World`. -/
+def replayWorld : List Op → World → Option (World × List Out)
+  | [], w => some (w, [])
+  | op :: ops, w =>
+    (stepWorld op w).bind fun (w₁, out) =>
+      (replayWorld ops w₁).map fun (w₂, outs) => (w₂, out :: outs)
+
+/-- One commit turn of an out-of-phase speculative schedule onto `World`: either a tile's selectively observed early run
+stands and rebases cleanly onto `w` (via separated footprints or commuting balance rooms), or `op` runs in-turn on `w`. -/
+inductive FramedTurn (op : Op) (w : World) : World → Out → Prop
+  | rebased {snap w' : World} {out : Out} (rebase : World → World) :
+      stepWorld op snap = some (w', out) →
+      stepWorld op w = some (rebase w, out) →
+      FramedTurn op w (rebase w) out
+  | inTurn {w' : World} {out : Out} :
+      stepWorld op w = some (w', out) →
+      FramedTurn op w w' out
+
+/-- A multi-step out-of-phase speculative commit course over `ops`. -/
+inductive FramedCourse : List Op → World → World → List Out → Prop
+  | nil (w : World) : FramedCourse [] w w []
+  | cons {op : Op} {ops : List Op} {w w₁ w₂ : World} {out : Out} {outs : List Out} :
+      FramedTurn stepWorld op w w₁ out →
+      FramedCourse ops w₁ w₂ outs →
+      FramedCourse (op :: ops) w w₂ (out :: outs)
+
+/-- **Framed speculative fold adequacy (`framedReplay_sound`).**
+Every schedule of selectively observed, footprint-framed or balance-room-commuting turns reproduces exact sequential `replayWorld`. -/
+theorem framedReplay_sound {ops : List Op} {w w' : World} {outs : List Out}
+    (h : FramedCourse stepWorld ops w w' outs) :
+    replayWorld stepWorld ops w = some (w', outs) := by
+  induction h with
+  | nil _ => rfl
+  | cons ht _ ih =>
+    cases ht with
+    | rebased _ _ hcur =>
+      simp [replayWorld, hcur, ih]
+    | inTurn hcur =>
+      simp [replayWorld, hcur, ih]
+
+end FramedWorld
+
+/-! ## Concrete proved `stitchSkew` instance: `KindHandover` (`HGraph`) `▷` `SlotSpecialize.resumeBase` -/
+
+namespace KindHandoverStitch
+
+open Trjitt.Sbpf
+open Trjitt.Ir
+open Trjitt.Ir.SlotSpecialize
+open Trjitt.Decompile.Kind
+
+/-- Single-step partial transition of an sBPF program `P` on `VmState ⊕ (ExitCode × VmState)`. -/
+def sbpfPhaseStep (P : VerifiedProgram) (sys : SyscallHandler) :
+    (VmState ⊕ (ExitCode × VmState)) → Option (VmState ⊕ (ExitCode × VmState))
+  | .inl s => some <| match stepInsn P sys s with
+    | .cont t => .inl t
+    | .halt c z => .inr (c, z)
+  | .inr _ => none
+
+theorem steps_to_iter {P : VerifiedProgram} {sys : SyscallHandler} :
+    ∀ {k : Nat} {p q : VmState}, Steps P sys k p q →
+      iter (sbpfPhaseStep P sys) k (.inl p) = some (.inl q)
+  | 0, _, _, .nil _ => rfl
+  | k + 1, _, _, .cons hs hrest => by
+    simp only [iter, sbpfPhaseStep, hs, Option.bind_some]
+    exact steps_to_iter hrest
+
+theorem steps_halt_to_iter {P : VerifiedProgram} {sys : SyscallHandler}
+    {k : Nat} {p q z : VmState} {c : ExitCode}
+    (hsteps : Steps P sys k p q) (hhalt : stepInsn P sys q = .halt c z) :
+    iter (sbpfPhaseStep P sys) (k + 1) (.inl p) = some (.inr (c, z)) := by
+  rw [iter_add, steps_to_iter hsteps]
+  simp [iter, sbpfPhaseStep, hhalt]
+
+/-- States of the partial `HGraph` fast machine: either at initial entry `VmState` or evaluated to an `HOutcome`. -/
+inductive KindFastState where
+  | entry (p : VmState)
+  | evaluated (p : VmState) (out : HOutcome)
+
+/-- Runs of the partial `HGraph` fast machine: stay, or evaluate `hrun` in one graph pass (`cost = 1` graph evaluation,
+    `0` steps at `.handover` flush). Notice that `.evaluated p (.handover hs)` has NO outgoing non-trivial transitions inside
+    `kindFastComp` — cold tails MUST cross into `packedResumeComp` via `stitchSkew`! -/
+inductive KindFastRun (ver : Version) (sys : SyscallHandler) (G : HGraph) (f n : Nat) :
+    KindFastState → KindFastState → Type
+  | stay (x : KindFastState) : KindFastRun ver sys G f n x x
+  | eval (p : VmState) (out : HOutcome) :
+      hrun ver sys G f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId = some out →
+      out.unitsOk →
+      KindFastRun ver sys G f n (.entry p) (.evaluated p out)
+
+def KindFastRun.seq {ver : Version} {sys : SyscallHandler} {G : HGraph} {f n : Nat} :
+    ∀ {x y z : KindFastState},
+      KindFastRun ver sys G f n x y → KindFastRun ver sys G f n y z → KindFastRun ver sys G f n x z
+  | _, _, _, .stay _, g => g
+  | _, _, _, .eval p out h ho, .stay _ => .eval p out h ho
+
+theorem KindFastRun.seq_stay_eq {ver : Version} {sys : SyscallHandler} {G : HGraph} {f n : Nat}
+    {x y : KindFastState} (g : KindFastRun ver sys G f n x y) :
+    g.seq (.stay y) = g := by
+  cases g <;> rfl
+
+theorem KindFastRun.assoc_eq {ver : Version} {sys : SyscallHandler} {G : HGraph} {f n : Nat}
+    {w x y z : KindFastState}
+    (a : KindFastRun ver sys G f n w x) (b : KindFastRun ver sys G f n x y) (c : KindFastRun ver sys G f n y z) :
+    (a.seq b).seq c = a.seq (b.seq c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+abbrev kindFastComp (ver : Version) (sys : SyscallHandler) (G : HGraph) (f n : Nat) : Comp where
+  State := KindFastState
+  Run := KindFastRun ver sys G f n
+  stay := .stay
+  seq := KindFastRun.seq
+  stay_seq _ := rfl
+  seq_stay := KindFastRun.seq_stay_eq
+  assoc := KindFastRun.assoc_eq
+
+/-- Bridge states for `kindFastSkew`, pairing each concrete `KindFastState` with its exact sBPF state. -/
+inductive KindFastBridgeState (P : VerifiedProgram) (L : Lims) where
+  | entry (p : VmState) (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt)
+  | done (p z : VmState) (o : Outcome)
+      (hm : z.getReg 0 = o.r0 ∧ z.cu.toUInt64 = o.units ∧ SameAccounts z.mem o.mem)
+  | handover (p q : VmState) (hs : HandoverState) (hlt : hs.pc < P.numSlots) (hm : MatchesHandover q hs)
+
+def KindFastBridgeState.toAbstract {P : VerifiedProgram} {L : Lims} :
+    KindFastBridgeState P L → VmState ⊕ (ExitCode × VmState)
+  | .entry p _ _ => .inl p
+  | .done _ z _ _ => .inr (.ok, z)
+  | .handover _ q _ _ _ => .inl q
+
+def KindFastBridgeState.toConcrete {P : VerifiedProgram} {L : Lims} :
+    KindFastBridgeState P L → KindFastState
+  | .entry p _ _ => .entry p
+  | .done p _ o _ => .evaluated p (.done o)
+  | .handover p _ hs _ _ => .evaluated p (.handover hs)
+
+abbrev kindFastBridge (P : VerifiedProgram) (L : Lims) (sys : SyscallHandler) (G : HGraph) (f n : Nat) : Comp where
+  State := KindFastBridgeState P L
+  Run x y := (runs (sbpfPhaseStep P sys)).Run x.toAbstract y.toAbstract ×
+             KindFastRun P.version sys G f n x.toConcrete y.toConcrete
+  stay x := ((runs (sbpfPhaseStep P sys)).stay _, .stay _)
+  seq a b := ((runs (sbpfPhaseStep P sys)).seq a.1 b.1, a.2.seq b.2)
+  stay_seq a := Prod.ext ((runs (sbpfPhaseStep P sys)).stay_seq a.1) rfl
+  seq_stay a := Prod.ext ((runs (sbpfPhaseStep P sys)).seq_stay a.1) (KindFastRun.seq_stay_eq a.2)
+  assoc a b c := Prod.ext ((runs (sbpfPhaseStep P sys)).assoc a.1 b.1 c.1)
+    (KindFastRun.assoc_eq a.2 b.2 c.2)
+
+/-- The partial `HGraph` fast implementation `F : Skew (runs (sbpfPhaseStep P sys)) (kindFastComp ...)`. -/
+abbrev kindFastSkew (P : VerifiedProgram) (L : Lims) (sys : SyscallHandler) (G : HGraph) (f n : Nat) :
+    Skew (runs (sbpfPhaseStep P sys)) (kindFastComp P.version sys G f n) where
+  B := kindFastBridge P L sys G f n
+  up := ⟨KindFastBridgeState.toAbstract, Prod.fst, fun _ => rfl, fun _ _ => rfl⟩
+  down := ⟨KindFastBridgeState.toConcrete, Prod.snd, fun _ => rfl, fun _ _ => rfl⟩
+  RealizePt := { p : VmState // Starts P L p ∧ 0 ≤ p.cu.toInt }
+  ObservePt := { s : KindFastBridgeState P L //
+    match s with | .entry _ _ _ => False | .done _ _ _ _ => True | .handover _ _ _ _ _ => True }
+  realizeAt r := .entry r.1 r.2.1 r.2.2
+  observeAt o := o.1
+
+/-- Base continuation `Skew` implementation over `runs (sbpfPhaseStep P sys)` (paired with
+    `SlotSpecialize.resumeBase (liftVerifiedProgram P)` operational agreement). -/
+abbrev sbpfBaseSkew (P : VerifiedProgram) (sys : SyscallHandler) :
+    Skew (runs (sbpfPhaseStep P sys)) (runs (sbpfPhaseStep P sys)) where
+  B := runs (sbpfPhaseStep P sys)
+  up := ⟨id, id, fun _ => rfl, fun _ _ => rfl⟩
+  down := ⟨id, id, fun _ => rfl, fun _ _ => rfl⟩
+  RealizePt := { p : VmState × HandoverState // p.2.pc < P.numSlots ∧ MatchesHandover p.1 p.2 }
+  ObservePt := VmState ⊕ (ExitCode × VmState)
+  realizeAt r := .inl r.1.1
+  observeAt o := o
+
+/-- Handover interface `kindFastSkew ▷ sbpfBaseSkew`: crosses at every `.handover` cut-point with `0` abstract slack (`stay`). -/
+abbrev kindHandoverInterface (P : VerifiedProgram) (L : Lims) (sys : SyscallHandler) (G : HGraph) (f n : Nat) :
+    Handover (kindFastSkew P L sys G f n) (sbpfBaseSkew P sys) where
+  Cross := { s : VmState × VmState × HandoverState //
+    s.2.2.pc < P.numSlots ∧ MatchesHandover s.2.1 s.2.2 }
+  src c := ⟨.handover c.1.1 c.1.2.1 c.1.2.2 c.2.1 c.2.2, trivial⟩
+  dst c := ⟨(c.1.2.1, c.1.2.2), c.2⟩
+  bridge c := (runs (sbpfPhaseStep P sys)).stay (.inl c.1.2.1)
+
+/-- The stitched `KindHandover ▷ SlotSpecResume` `Skew` implementation. -/
+def kindStitchedSkew (P : VerifiedProgram) (L : Lims) (sys : SyscallHandler) (G : HGraph) (f n : Nat) :
+    Skew (runs (sbpfPhaseStep P sys)) (kindHandoverInterface P L sys G f n).concrete :=
+  Skew.stitchSkew (kindFastSkew P L sys G f n) (sbpfBaseSkew P sys)
+    (kindHandoverInterface P L sys G f n)
+
+/-- **End-to-end proved `KindHandover` + `SlotSpecialize.resumeBase` stitched execution (`kindHandover_stitch_sound`).**
+From any valid entry state `p`, whenever `hrun` reaches `.handover hs`, the fast prefix crosses cleanly via
+`kindHandoverInterface` to `q` (`MatchesHandover q hs`), the total sBPF step count is conserved without duplication or loss,
+and resuming the compiled `PackedIrProg` image `resumeBase (liftVerifiedProgram P) hs.pc` at `q` for any fuel `e` is
+`OutcomeObsEq` to running `P` from `p` for `k + e` steps. -/
+theorem kindHandover_stitch_sound {P : VerifiedProgram} {L : Lims} {S : CallSpec} {sys : SyscallHandler}
+    (hS : Obeys sys S) {G : HGraph} {A : Array KSt} {F_bound : Nat}
+    (hC : FollowsH P L S G A F_bound)
+    (hlift : LiftExact P)
+    (hag : ∀ i, i < (liftVerifiedProgram P).numSlots →
+      DirectEntries.agrees (liftVerifiedProgram P) i = true)
+    {p : VmState} (hp : Starts P L p) {f n : Nat} (hf : f * F_bound < 2 ^ 62) (hcu : 0 ≤ p.cu.toInt)
+    {hs : HandoverState}
+    (hh : hrun P.version sys G f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId =
+      some (.handover hs)) :
+    ∃ (c : (kindHandoverInterface P L sys G f n).Cross)
+      (gFast : (kindFastSkew P L sys G f n).B.Run
+        ((kindFastSkew P L sys G f n).realizeAt ⟨p, hp, hcu⟩)
+        ((kindFastSkew P L sys G f n).observeAt ((kindHandoverInterface P L sys G f n).src c))),
+      c.1.1 = p ∧ c.1.2.2 = hs ∧
+      ∀ (e : Nat),
+        OutcomeObsEq
+          (packedSemantics.runFuel (resumeBase (liftVerifiedProgram P) hs.pc) sys e c.1.2.1)
+          (runFuel P sys (gFast.1.1 + e) p) := by
+  obtain ⟨k, q, hsteps, hlt, hmatch, hobs⟩ :=
+    handover_packed_resume_sound hS hC hlift hag hp hf hcu hh
+  let c : (kindHandoverInterface P L sys G f n).Cross := ⟨(p, q, hs), hlt, hmatch⟩
+  let gFast : (kindFastSkew P L sys G f n).B.Run
+      ((kindFastSkew P L sys G f n).realizeAt ⟨p, hp, hcu⟩)
+      ((kindFastSkew P L sys G f n).observeAt ((kindHandoverInterface P L sys G f n).src c)) :=
+    (⟨k, steps_to_iter hsteps⟩, KindFastRun.eval p (.handover hs) hh trivial)
+  exact ⟨c, gFast, rfl, rfl, hobs⟩
+
+/-- **Concrete `DefiWitness.defiSwapProg` instantiation of `kindHandover_stitch_sound` (`defiSwap_stitch_sound`).**
+On any cold-branch call (`r2 ≠ 0`), `defiGraph` executes the 4-instruction shared validation/fee prefix (`pc 0..3`) and
+crosses at `pc_cut = 7` via `kindHandoverInterface` with exact remaining compute units `cu - 4` and staged balance `bal + 1`. -/
+theorem defiSwap_stitch_sound {sys : SyscallHandler} {m m' : GuestMem} {r2 cu bal : UInt64}
+    (hS : Obeys sys DefiWitness.defiCallSpec)
+    (hp : Starts DefiWitness.defiSwapProg DefiWitness.defiLims
+      { regs := #[0, 0x400000000, r2, 0, 0, 0, 0, 0, 0, 0, 0x200001000]
+        pc := 0, cu := cu.toInt64, frames := #[], mem := m })
+    (hcu0 : 0 ≤ cu.toInt64.toInt)
+    (hr2 : r2 ≠ 0)
+    (hload : m.load .b8 0x400000000 = some bal)
+    (hstore : m.store .b8 0x400000000 (bal + 1) = some m')
+    (hcu4 : (cu + (0 - 4)).toNat < 2 ^ 63) :
+    let p0 : VmState :=
+      { regs := #[0, 0x400000000, r2, 0, 0, 0, 0, 0, 0, 0, 0x200001000]
+        pc := 0, cu := cu.toInt64, frames := #[], mem := m }
+    ∃ (c : (kindHandoverInterface DefiWitness.defiSwapProg DefiWitness.defiLims sys
+              DefiWitness.defiGraph 4 2).Cross)
+      (gFast : (kindFastSkew DefiWitness.defiSwapProg DefiWitness.defiLims sys
+              DefiWitness.defiGraph 4 2).B.Run
+        ((kindFastSkew DefiWitness.defiSwapProg DefiWitness.defiLims sys
+              DefiWitness.defiGraph 4 2).realizeAt ⟨p0, hp, hcu0⟩)
+        ((kindFastSkew DefiWitness.defiSwapProg DefiWitness.defiLims sys
+              DefiWitness.defiGraph 4 2).observeAt
+          ((kindHandoverInterface DefiWitness.defiSwapProg DefiWitness.defiLims sys
+              DefiWitness.defiGraph 4 2).src c))),
+      c.1.2.2.pc = 7 ∧ c.1.2.2.units = cu + (0 - 4) ∧ c.1.2.2.mem = m' ∧
+      ∀ e, runFuel DefiWitness.defiSwapProg sys (gFast.1.1 + e) p0 =
+           runFuel DefiWitness.defiSwapProg sys e c.1.2.1 := by
+  intro p0
+  have hh0 := DefiWitness.defiSwap_cold_handover (sys := sys) hr2 hload hstore hcu4
+  have hregs2 : p0.regs[2]! = r2 := rfl
+  have hcuU : p0.cu.toUInt64 = cu := by
+    show cu.toInt64.toUInt64 = cu
+    apply UInt64.toBitVec_inj.mp; rfl
+  have hh : hrun DefiWitness.defiSwapProg.version sys DefiWitness.defiGraph 4 2 0
+      #[p0.regs[2]!, p0.cu.toUInt64] p0.mem p0.returnData p0.returnProgramId =
+      some (.handover ⟨7, #[0, 0x400000000, r2, bal + 1, 0, 0, 0, 0, 0, 0, 0x200001000],
+        cu + (0 - 4), m', ByteArray.empty, ByteArray.empty⟩) := by
+    rw [hregs2, hcuU]; exact hh0
+  obtain ⟨k, q, hsteps, hlt, hmatch, hcont⟩ :=
+    DefiWitness.defiSwap_follows.sound hS hp (by decide) hcu0 hh trivial
+  let hs : HandoverState :=
+    ⟨7, #[0, 0x400000000, r2, bal + 1, 0, 0, 0, 0, 0, 0, 0x200001000],
+     cu + (0 - 4), m', ByteArray.empty, ByteArray.empty⟩
+  let c : (kindHandoverInterface DefiWitness.defiSwapProg DefiWitness.defiLims sys
+      DefiWitness.defiGraph 4 2).Cross := ⟨(p0, q, hs), hlt, hmatch⟩
+  let gFast : (kindFastSkew DefiWitness.defiSwapProg DefiWitness.defiLims sys
+      DefiWitness.defiGraph 4 2).B.Run
+      ((kindFastSkew DefiWitness.defiSwapProg DefiWitness.defiLims sys
+          DefiWitness.defiGraph 4 2).realizeAt ⟨p0, hp, hcu0⟩)
+      ((kindFastSkew DefiWitness.defiSwapProg DefiWitness.defiLims sys
+          DefiWitness.defiGraph 4 2).observeAt
+        ((kindHandoverInterface DefiWitness.defiSwapProg DefiWitness.defiLims sys
+            DefiWitness.defiGraph 4 2).src c)) :=
+    (⟨k, steps_to_iter hsteps⟩, KindFastRun.eval p0 (.handover hs) hh trivial)
+  exact ⟨c, gFast, rfl, rfl, rfl, hcont⟩
+
+end KindHandoverStitch
+
+#trjitt_verify_axioms Skew.stitchSkew_splitInterprets
+#trjitt_verify_axioms Skew.stitchToBase_splitInterprets
+#trjitt_verify_axioms Skew.stitchSkew_effect_conservation_sound
+#trjitt_verify_axioms Skew.stitchSkew_observes
+#trjitt_verify_axioms Skew.stitchSkew_observesWithin
+#trjitt_verify_axioms Skew.stitchToBase_observesWithin
+#trjitt_verify_axioms Skew.stitchSkew_realizes_of_partial
+#trjitt_verify_axioms Skew.stitchSkew_boundedLive
+#trjitt_verify_axioms parallelSkew_observes
+#trjitt_verify_axioms parallelSkew_realizes
+#trjitt_verify_axioms parallelSkew_splitInterprets
+#trjitt_verify_axioms stackToParallel_left_inv
+#trjitt_verify_axioms stackToParallel_right_inv
+#trjitt_verify_axioms selectiveObserve
+#trjitt_verify_axioms selectiveObserveWithin
+#trjitt_verify_axioms framedReplay_sound
+#trjitt_verify_axioms KindHandoverStitch.kindHandover_stitch_sound
+#trjitt_verify_axioms KindHandoverStitch.defiSwap_stitch_sound
+
 
 #trjitt_verify_axioms Skew.cell_out
 #trjitt_verify_axioms Skew.cell_back

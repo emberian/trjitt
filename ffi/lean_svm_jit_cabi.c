@@ -998,11 +998,17 @@ static void cabi_set_frame_need(CabiCodeObj *obj, uint32_t use, const TrjittHost
     obj->frame_span = ((use & 2U) != 0U && depth > 1ULL) ? (depth - 1ULL) * step : 0ULL;
 }
 
+/* Trjitt.Ir.UnitsOk at native entry, including tracked and frameless calls. */
+static inline int cabi_units_ok(const TrjittNativeCtx *ctx) {
+    return 0 <= ctx->cu && ctx->cu < (1LL << 62);
+}
+
 /* `Trjitt.Ir.StackCovers`: the stack holds every frame from the one below the entry r10 to the
  * deepest one the call depth limit allows. Frame stores go through `stack_ptr` whatever
  * `stack_wlen` says (hosts use a short store view to learn how much stack a program dirties), so
  * a store view elsewhere cannot be honored. */
 static inline int cabi_stack_covers(const CabiCodeObj *obj, const TrjittNativeCtx *ctx) {
+    if (!cabi_units_ok(ctx)) return 0;
     if (obj->frame_size == 0ULL) return 1;
     uint64_t top = ctx->regs[10] - LEAN_SVM_MM_STACK_START;
     uint64_t len = ctx->stack_len;
@@ -4154,6 +4160,7 @@ static inline int64_t cabi_exec_plain(const TrjittHostProgram *prog, TrjittNativ
 
 TRJITT_CABI_API int64_t trjitt_fast_prefix_exec(const TrjittFastPrefix *fp, TrjittNativeCtx *ctx) {
     if (fp == NULL || ctx == NULL) return -1;
+    if (!cabi_units_ok(ctx)) return -10; /* before applying the prefix */
     if (!fp->ok || fp->resume_obj == NULL || ctx->cu < (int64_t)fp->cu_cost) {
         const TrjittHostProgram base_view = { .obj = fp->base_obj };
         return cabi_exec_plain(&base_view, ctx);
@@ -4527,7 +4534,10 @@ static inline int64_t cabi_exec_plain(const TrjittHostProgram *prog, TrjittNativ
 
 TRJITT_CABI_API int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx) {
     if (prog == NULL || ctx == NULL) return -1;
-    if (__builtin_expect(prog->live != NULL, 0)) return live_exec(prog, prog->live, ctx, NULL);
+    if (__builtin_expect(prog->live != NULL, 0)) {
+        if (!cabi_units_ok(ctx)) return -10;
+        return live_exec(prog, prog->live, ctx, NULL);
+    }
     return cabi_exec_plain(prog, ctx);
 }
 

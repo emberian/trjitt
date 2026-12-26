@@ -195,6 +195,11 @@ def verifySbpfCAbi (code : ByteArray) (sbpfVer : UInt32) : UInt64 :=
     | .ok _ => 0
     | .error e => (verifyErrorToCode e).toUInt64
 
+/-- x86-64 needs room for every displacement (`X64AdequacyBundle.codeFits`).
+    Check the emitted byte count in Nat before returning the image. -/
+@[inline] def rejectImage (arch : UInt32) (bytes : ByteArray) : Bool :=
+  bytes.isEmpty || (arch == 2 && decide (2 ^ 31 ≤ 3 * bytes.size))
+
 /-- `lean_svm_jit_compile_code()` backing export.
     `arch = 1` → ARMv8-A, `arch = 2` → SysV x86-64 (`compileFor`).
     Returns `(status_u64, machine_code_bytes)`. -/
@@ -207,7 +212,7 @@ def compileCodeCAbiPreset (preset : OptPreset) (code : ByteArray) (startPc : UIn
     match verifyAndCompilePackedWithPreset preset ver (AgaveConfig.forVersion ver) code startPc.toNat arch with
     | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
     | .ok bytes =>
-      if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
+      if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
       else (0, bytes)
 
 @[export trjitt_cabi_compile_code]
@@ -230,7 +235,7 @@ def compileCodeWithConfigCAbiPreset (preset : OptPreset)
     match verifyAndCompilePackedWithPreset preset ver cfg code startPc.toNat arch with
     | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
     | .ok bytes =>
-      if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
+      if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
       else (0, bytes)
 
 @[export trjitt_cabi_compile_code_with_config]
@@ -362,7 +367,7 @@ def compileCodeCAbiPresetWorkers (workers : UInt32) (preset : OptPreset)
         code startPc.toNat arch with
     | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
     | .ok bytes =>
-      if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
+      if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
       else (0, bytes)
 
 @[export trjitt_cabi_compile_code_with_config_preset_workers]
@@ -377,7 +382,7 @@ def compileCodeWithConfigCAbiPresetWorkers (workers : UInt32) (preset : OptPrese
     match verifyAndCompilePackedWithWorkers workers.toNat (orderOf order) preset ver cfg code startPc.toNat arch with
     | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
     | .ok bytes =>
-      if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
+      if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
       else (0, bytes)
 
 @[export trjitt_cabi_compile_code_with_registries_preset_workers]
@@ -474,7 +479,7 @@ theorem compileCodeWithConfigCAbiPresetWorkers_image {workers : UInt32} {preset 
       refine ⟨ver, prog, rfl, hp, ?_⟩
       split
       · rename_i he; rw [ite_eq_left he] at hOk; exact absurd hOk (by decide)
-      · rename_i he; exact ⟨rfl, fun h => he (by simp [ByteArray.isEmpty, h])⟩
+      · rename_i he; exact ⟨rfl, fun h => he (by simp [rejectImage, ByteArray.isEmpty, h])⟩
 
 #trjitt_verify_axioms compileCodeCAbiPresetWorkers_eq
 #trjitt_verify_axioms compileCodeWithConfigCAbiPresetWorkers_eq
@@ -749,8 +754,8 @@ theorem compileCodeCAbiPreset_ok_preserves_semantics (preset : OptPreset)
       exact absurd hOk (verifyErrorToCode_ne_zero e)
     | ok bytes =>
       simp only [hc] at hOk ⊢
-      have hne : bytes.isEmpty = false := by
-        cases hem : bytes.isEmpty with
+      have hne : rejectImage arch bytes = false := by
+        cases hem : rejectImage arch bytes with
         | false => rfl
         | true =>
           simp only [hem, ↓reduceIte] at hOk
@@ -821,8 +826,8 @@ theorem compileCodeWithConfigCAbiPreset_ok_preserves_semantics (preset : OptPres
       exact absurd hOk (verifyErrorToCode_ne_zero e)
     | ok bytes =>
       simp only [hc] at hOk ⊢
-      have hne : bytes.isEmpty = false := by
-        cases hem : bytes.isEmpty with
+      have hne : rejectImage arch bytes = false := by
+        cases hem : rejectImage arch bytes with
         | false => rfl
         | true =>
           simp only [hem, ↓reduceIte] at hOk

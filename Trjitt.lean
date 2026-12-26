@@ -758,3 +758,5 @@ import Trjitt.Decompile.Token2022Bank
 import Trjitt.Decompile.ClmmBytecodeCert
 import Trjitt.Backend.RegionTableLinear
 import Trjitt.SharedSpaceCpi
+import Trjitt.FaultObsProved
+import Trjitt.Backend.X64LazyWholeRun

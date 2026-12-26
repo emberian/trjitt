@@ -1256,6 +1256,9 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
                 }
                 mismatched++;
             } else if ((d & (D_STACK | D_HEAP)) != 0) {
+                /* Counted only. After a run that failed or ended nobody reads its stack and heap, and both hosts drop what a failed
+                 * transaction wrote: Agave 4.5.1 stores its rollback accounts alone (solana-runtime, account_saver.rs), Firedancer the
+                 * nonce account and the payer as they were before (fd_runtime.c, `txn_out->err.txn_err`). */
                 stack_heap_only++;
             }
             for (int v = 0; v < N_RESUME; v++) {

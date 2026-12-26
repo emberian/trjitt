@@ -1286,6 +1286,16 @@ def certifyResumePrune (B : PackedIrProg) (ns : ByteArray) (L : BitSet) (S : Bit
      isPlainNoCallxOp (B.getSlot pc) &&
      succsOk (fun _ => false) S B.numSlots pc (B.getSlot pc))) B.numSlots
 
+/-- What the code generators ask of the rest: outside of `S` a slot holds a plain operation of `B`, or an `.exit` in place of
+    an operation of one slot, and every block start of the result is one of `B`. -/
+def certifyShape (B : PackedIrProg) (ns : ByteArray) (L S : BitSet) : Bool :=
+  let R : PackedIrProg := { B with slots := ns, leaders := L }
+  decide ((B.numSlots + 7) / 8 ≤ L.bytes.size) &&
+  allBelow (fun pc => (!L.test pc || B.isLeader pc) &&
+    (S.test pc ||
+     (R.getSlotRaw pc == IrOpView.exit.encodeSlot && (B.getSlot pc).slotStride == 1 && !(B.getSlot pc == .empty)) ||
+     (R.getSlotRaw pc == B.getSlotRaw pc && isPlainNoCallxOp (B.getSlot pc)))) B.numSlots
+
 /-- Compute the reachable slot bitset from `resumePc`, overwrite unreachable non-`.empty`/non-`.lddw`
     slots with `.exit` (preserving `OpHeads` / `TargetIrWf`), prune unreachable `leaders`, and certify
     closure + `noKeptCallx`. Falls back to `resumeBase P resumePc` whenever any reachable indirect
@@ -1296,7 +1306,7 @@ def pruneResumeBase (P : PackedIrProg) (resumePc : Nat) : PackedIrProg :=
   if noKeptCallx B S then
     let ns := copyKeptSlots B.slots S B.numSlots
     let L := maskResumeLeaders B.leaders S B.numSlots resumePc
-    if certifyResumePrune B ns L S then { B with slots := ns, leaders := L } else B
+    if certifyResumePrune B ns L S && certifyShape B ns L S then { B with slots := ns, leaders := L } else B
   else B
 
 private theorem certifyResumePrune_step (B : PackedIrProg) (ns : ByteArray) (L S : BitSet)
@@ -1496,6 +1506,7 @@ theorem pruneResumeBase_run (P : PackedIrProg) (resumePc : Nat)
   split
   · split
     · rename_i hcert
+      replace hcert := (Bool.and_eq_true_iff.mp hcert).1
       have hEntryInS : inS (closureLoop (fun _ => false) (resumeBase P resumePc)
           (2 * (resumeBase P resumePc).numSlots + 2) #[resumePc]
           (BitSet.empty (resumeBase P resumePc).numSlots)) (resumeBase P resumePc).numSlots resumePc = true := by
@@ -1512,6 +1523,21 @@ theorem pruneResumeBase_run (P : PackedIrProg) (resumePc : Nat)
           rw [hst.frames] at hi; exact absurd hi (Nat.not_lt_zero _)⟩
     · exact OutcomeObsEq.refl _
   · exact OutcomeObsEq.refl _
+
+/-- Either nothing was pruned, or both certificates hold of what was. -/
+theorem pruneResumeBase_cases (P : PackedIrProg) (resumePc : Nat) :
+    pruneResumeBase P resumePc = resumeBase P resumePc ∨
+    ∃ (ns : ByteArray) (L S : BitSet), certifyResumePrune (resumeBase P resumePc) ns L S = true ∧
+      certifyShape (resumeBase P resumePc) ns L S = true ∧
+      pruneResumeBase P resumePc = { resumeBase P resumePc with slots := ns, leaders := L } := by
+  unfold pruneResumeBase; dsimp only
+  split
+  · split
+    · rename_i h
+      obtain ⟨h1, h2⟩ := Bool.and_eq_true_iff.mp h
+      exact .inr ⟨_, _, _, h1, h2, rfl⟩
+    · exact .inl rfl
+  · exact .inl rfl
 
 theorem pruneResumeBase_entryPc (P : PackedIrProg) (resumePc : Nat) :
     (pruneResumeBase P resumePc).entryPc = resumePc := by
@@ -1534,6 +1560,7 @@ theorem pruneResumeBase_wf (P : PackedIrProg) (resumePc : Nat)
   split
   · split
     · rename_i hcert
+      replace hcert := (Bool.and_eq_true_iff.mp hcert).1
       simp only [certifyResumePrune, Bool.and_eq_true, decide_eq_true_eq] at hcert
       obtain ⟨⟨⟨⟨hsz, hlead⟩, _⟩, _⟩, _⟩ := hcert
       have hlt : (resumeBase P resumePc).entryPc < (resumeBase P resumePc).numSlots := hwf.entryLt

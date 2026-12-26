@@ -649,10 +649,9 @@ structure LoadFaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : 
 /-- State `t` after a `FAULT_LOAD_AV` (`1`) callback entered in state `s` returned.
 
     `ctx.regs` and `ctx.cu` are unchanged and the same guest memory is still mapped, with the flat
-    regions where they were. If the callback reports success (`ctx.exit_code = 0`), either the retried
-    load hits directly (`L'.LoadHit m vaddr width`), or the candidate entry for `vaddr` no longer
-    carries `TRJITT_EXT_REGION_LAZY_READ` (`flags &&& 8 = 0`) so the retried pass returns `0` without
-    re-entering the host; and `fault_vaddr`, `fault_len`, `fault_kind` are cleared to zero. -/
+    regions where they were. If the callback reports success (`ctx.exit_code = 0`), it has opened the bytes:
+    the retried load hits (`L'.LoadHit m vaddr width`), and `fault_vaddr`, `fault_len`, `fault_kind` are zero. A host that took
+    `TRJITT_EXT_REGION_LAZY_READ` off the entry without opening it would make a load fail that the guest may do. -/
 structure LoadFaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : State) : Prop where
   cu    : env.cu t.proc.mm.mem = cu
@@ -660,7 +659,7 @@ structure LoadFaultResult (ver : Version) (feat : Features) (env : HostEnv) (L :
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L' m t ∧
             (L.Servable feat env m s → L'.Servable feat env m t) ∧
             (env.exitCode t.proc.mm.mem = 0 →
-              (L'.LoadHit m vaddr width ∨ ∀ c, Candidate L' vaddr c → (L'.ext c).flags &&& 8 = 0) ∧
+              L'.LoadHit m vaddr width ∧
               env.faultVaddr t.proc.mm.mem = 0 ∧
               env.faultLen t.proc.mm.mem = 0 ∧ env.faultKind t.proc.mm.mem = 0) ∧
             (env.exitCode t.proc.mm.mem ≠ 0 →

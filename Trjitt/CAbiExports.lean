@@ -1159,6 +1159,11 @@ def parseExtRegions (b : ByteArray) : Nat → Nat → Array MemRegion → Array 
           (regs.push { vaddr, data, writable := wr })
           (masks.push mask)
 
+/-- Where each mapped region starts on the host, modulo 16: where it starts for the guest. Agave (`Serializer::write_account`) and
+    Firedancer start the region behind an account's data in the padding, so that aligned guest addresses are aligned on the host.
+    A region of its own does not start at a multiple of 16, and a system call with an array of seeds asks for one of 8. -/
+def hostBases (exts : Array MemRegion) : Array Nat := exts.map fun r => r.vaddr.toNat % 16
+
 /-- Direct-mapped `extRegions` variant of `trjitt_cabi_specialize_slot`: specializes `code` directly
     over non-contiguous external account subregions (`extBlob`, preserving 10,240-byte growth gaps
     and per-subregion `writable` permissions) without serializing accounts into a flat input buffer. -/
@@ -1192,7 +1197,7 @@ def specializeSlotExtCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt3
             maxSteps := maxSteps.toNat
             maxForks := maxForks.toNat }
           let host : SvmSyscalls.SyscallCfg :=
-            { vm := cfg, sysvars := parseSysvars sysvars sysvars.size 0 [] }
+            { vm := cfg, extHostBase := hostBases exts, sysvars := parseSysvars sysvars sysvars.size 0 [] }
           let M := Trjitt.Ir.SlotSpec.SysModel.only (slotAllow flags (!cpiMask.isEmpty))
             (Trjitt.Ir.SlotSpec.hostModel host cpiMask)
           let ir1 := DirectEntries.specialize.run ir0
@@ -1336,7 +1341,7 @@ def fastPrefixCAbi (prog : PreppedSlotProg)
         maxSteps := maxSteps.toNat
         maxForks := 0 }
       let host : SvmSyscalls.SyscallCfg :=
-        { vm := ir1.cfg, sysvars := parseSysvars sysvars sysvars.size 0 [] }
+        { vm := ir1.cfg, extHostBase := hostBases exts, sysvars := parseSysvars sysvars sysvars.size 0 [] }
       let M := Trjitt.Ir.SlotSpec.SysModel.only (slotAllow flags (!cpiMask.isEmpty))
         (Trjitt.Ir.SlotSpec.hostModel host cpiMask)
       let allow := if flags &&& 16 != 0 then slotAllow flags false else fun _ => false

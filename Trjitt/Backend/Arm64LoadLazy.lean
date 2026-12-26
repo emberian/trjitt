@@ -22,10 +22,9 @@ followed by `[roTbl, wrTbl]` refresh (`tableFillWords`) and retry.
 * `slowLoadLazy_miss`: when `m.load w v = none`, the slow load runs on `oracleMachine H` (consulting
   the host once if the candidate entry carries `TRJITT_EXT_REGION_LAZY_READ`) and branches to the
   fault stub `F` with `xTmp3 = v`.
-* `unopened_lazy_account_needsHost`, `openLazyFlags`, `openLazyEntry_loadHit`, and
-  `clearedLazy_result`: mechanized upgrade theorems proving that opening an unopened `ro_len = 0`
-  `TRJITT_EXT_REGION_LAZY_READ` entry to its full length and clearing bit 3 satisfies
-  `LoadFaultResult` and `AapcsReturn` with `exitCode = 0`.
+* `unopened_lazy_account_needsHost`, `openLazyFlags`, `openLazyEntry_loadHit`: an unopened `ro_len = 0`
+  `TRJITT_EXT_REGION_LAZY_READ` entry asks the host, and opened to its full length it serves the load, as
+  `LoadFaultResult` demands of a callback that reports success.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
@@ -533,12 +532,6 @@ theorem not_armLoadNeedsHost_of_loadHit {L : HostLayout} {m : GuestMem} {v : UIn
   · have := hk.unique hc
     subst this
     exact hnotb hb
-
-theorem not_armLoadNeedsHost_of_cleared {L : HostLayout} {m : GuestMem} {v : UInt64} {width : Nat}
-    (h : ∀ c, Candidate L v c → (L.ext c).flags &&& 8 = 0) :
-    ¬ ArmLoadNeedsHost L m v width := by
-  rintro ⟨_, _, c, hc, _, hfl⟩
-  exact hfl (h c hc)
 
 theorem winPtr_of_armLoadOut {L : HostLayout} {m : GuestMem} {v : UInt64} {width : Nat}
     {res : BitVec 64} (h : ArmLoadOut L m v width res) (hne : res ≠ 0#64) :
@@ -1324,7 +1317,7 @@ inductive LazyResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : Guest
       (len : r (.GPR xWin1) t = BitVec.ofNat 64 width)
       (count : r (.GPR 21#5) t = r (.GPR 21#5) s + 1#64)
       (mapped : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t ∧
-        (ArmLoadHit L' m v width ∨ ∀ c, Candidate L' v c → (L'.ext c).flags &&& 8 = 0))
+        ArmLoadHit L' m v width)
       (tables : ∃ W : Nat → BitVec 64, (∀ o, o + 8 ≤ 0x118 → env.field64 t o = W o) ∧
         Cells t ((tableItems ver).map (Item.cell W F)).reverse)
 
@@ -1939,7 +1932,7 @@ theorem lazyLoadHelper {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L
         ⟨lu.inside.cow rfl (by omega) hSF hhi hx kept, hp2, hm2,
           regionTables_of_fields hm2 hW cells, kept.ready, kept.addr⟩
       have hquiet2 : ¬ ArmLoadNeedsHost L2 m v width :=
-        hpost.elim not_armLoadNeedsHost_of_loadHit not_armLoadNeedsHost_of_cleared
+        not_armLoadNeedsHost_of_loadHit hpost
       have found2 := loadAll_found l2.mapped v hw1 hw2 hnow
       have h2 := search l2 pc len
       revert h2 found2
@@ -2308,187 +2301,6 @@ theorem openLazyEntry_loadHit {L L' : HostLayout} {m : GuestMem} {c fullLen : Na
     ArmLoadHit L' m v width :=
   .inr ⟨c, hcand', by rw [hvm, hlen']; exact hin⟩
 
-/-- Concrete ARM64 host state transition clearing `TRJITT_EXT_REGION_LAZY_READ` (`flags &= ~8`) on
-    candidate entry `c`, clearing `fault_vaddr/len/kind`, and returning to `x30` with `exit_code = 0`. -/
-def clearedLazyState (env : HostEnv) (tab : BitVec 64) (c : Nat) (f : BitVec 32) (s : ArmState) : ArmState :=
-  w .PC (r (.GPR 30#5) s)
-    (write_mem_bytes 4 (BitVec.ofNat 64 (tab.toNat + 32 * c + 24)) (openLazyFlags f)
-      (write_mem_bytes 4 (BitVec.ofNat 64 (env.ctx.toNat + 0x104)) 0#32
-        (write_mem_bytes 4 (BitVec.ofNat 64 (env.ctx.toNat + 0x100)) 0#32
-          (write_mem_bytes 8 (BitVec.ofNat 64 (env.ctx.toNat + 0xF8)) 0#64 s))))
-
-def clearedLazyLayout (L : HostLayout) (c : Nat) : HostLayout :=
-  { L with ext := fun i => if i = c then { L.ext c with flags := openLazyFlags (L.ext c).flags } else L.ext i }
-
-theorem clearedLazy_table {L : HostLayout} {m : GuestMem} {c : Nat} (T : TableOk L m) :
-    TableOk (clearedLazyLayout L c) m := by
-  have o : ∀ i, ((clearedLazyLayout L c).ext i).vmAddr = (L.ext i).vmAddr ∧
-      ((clearedLazyLayout L c).ext i).len = (L.ext i).len ∧
-      ((clearedLazyLayout L c).ext i).hostPtr = (L.ext i).hostPtr ∧
-      ((clearedLazyLayout L c).ext i).flags = if i = c then openLazyFlags (L.ext i).flags else (L.ext i).flags := by
-    intro i; unfold clearedLazyLayout; by_cases h : i = c <;> simp [h]
-  refine ⟨T.home, fun k hk => ?_, fun j k h1 h2 => by rw [(o j).1, (o k).1]; exact T.mono j k h1 h2,
-    fun i hi a n h1 h2 h3 h4 => ?_, T.seen, T.order,
-    fun k hk => by rw [(o k).2.1]; exact T.full k hk, T.opened, fun rid hr hw h a n h1 h2 h3 h4 => ?_⟩
-  rotate_right
-  · obtain ⟨k, hc, h5, h6⟩ := T.shut rid hr hw h a n h1 h2 h3 h4
-    exact ⟨k, ⟨hc.lt, by rw [(o k).1]; exact hc.le, fun x h7 h8 => by rw [(o x).1]; exact hc.last x h7 h8⟩,
-      h5, by rw [(o k).1, (o k).2.1]; exact h6⟩
-  · have p := T.piece k hk
-    refine ⟨by rw [(o k).1]; exact p.lo, by rw [(o k).1, (o k).2.1]; exact p.hi,
-      by rw [(o k).1, (o k).2.2.1]; exact p.host, ?_⟩
-    rw [(o k).2.2.2]
-    by_cases hc : k = c
-    · subst hc; rw [ite_eq_left rfl, openLazyFlags_preserves_perm]; exact p.writable_iff
-    · rw [ite_eq_right hc]; exact p.writable_iff
-  · obtain ⟨k, hc, h5, h6⟩ := T.covers i hi a n h1 h2 h3 h4
-    exact ⟨k, ⟨hc.lt, by rw [(o k).1]; exact hc.le, fun x h7 h8 => by rw [(o x).1]; exact hc.last x h7 h8⟩,
-      h5, by rw [(o k).1, (o k).2.1]; exact h6⟩
-
-/-- **Serving a `FAULT_LOAD_AV` callback is sound and returns `exit_code = 0`.** -/
-theorem clearedLazy_result {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
-    (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
-    (he : LoadFaultEntry ver env L m v width cu s) (hcand : Candidate L v c) :
-    LoadFaultResult ver env L m v width cu s (clearedLazyState env L.extPtr c (L.ext c).flags s) ∧
-      AapcsReturn env s (clearedLazyState env L.extPtr c (L.ext c).flags s) ∧
-      env.exitCode (clearedLazyState env L.extPtr c (L.ext c).flags s) = 0 := by
-  have hm := he.mapped
-  have hcc := hwf.ctx_canon
-  have hcs := hwf.ctx_stack
-  have htc := hm.owned_canon _ .table
-  obtain ⟨hts, htk⟩ := hm.owned_sep _ .table
-  unfold HostSpan.canonicalLa48 la48UserLimit at hcc htc
-  unfold HostSpan.disjoint HostEnv.ctxSpan at hts hcs
-  unfold HostSpan.disjoint at htk
-  unfold HostEnv.ctxSpan at hcc
-  dsimp only at hcc htc hts hcs htk
-  have hlt := hcand.lt
-  have hsp := he.abi.sp_in
-  let Area := fun (C T c a : Nat) => (C + 0xF8 ≤ a ∧ a < C + 0x108) ∨ (T + 32 * c + 24 ≤ a ∧ a < T + 32 * c + 28)
-  obtain ⟨l1, m1⟩ := Track.store (P := Area env.ctx.toNat L.extPtr.toNat c) (Cells.nil s) (fun _ _ => rfl)
-    (t := write_mem_bytes 8 (BitVec.ofNat 64 (env.ctx.toNat + 0xF8)) 0#64 s) rfl (env.ctx.toNat + 0xF8) rfl
-    (by omega) (by simp) (fun x h1 h2 => .inl (by omega))
-  obtain ⟨l2, m2⟩ := Track.store l1 m1 (t := write_mem_bytes 4 (BitVec.ofNat 64 (env.ctx.toNat + 0x100)) 0#32 _) rfl
-    (env.ctx.toNat + 0x100) rfl (by omega) (by simp <;> omega) (fun x h1 h2 => .inl (by omega))
-  obtain ⟨l3, m3⟩ := Track.store l2 m2 (t := write_mem_bytes 4 (BitVec.ofNat 64 (env.ctx.toNat + 0x104)) 0#32 _) rfl
-    (env.ctx.toNat + 0x104) rfl (by omega) (by simp <;> omega) (fun x h1 h2 => .inl (by omega))
-  obtain ⟨l4, m4⟩ := Track.store l3 m3
-    (t := write_mem_bytes 4 (BitVec.ofNat 64 (L.extPtr.toNat + 32 * c + 24)) (openLazyFlags (L.ext c).flags) _) rfl
-    (L.extPtr.toNat + 32 * c + 24) rfl (by omega) (by simp <;> omega) (fun x h1 h2 => .inr (by omega))
-  have em : (clearedLazyState env L.extPtr c (L.ext c).flags s).mem = _ := ArmState.mem_w_eq_mem _ _ _
-  have cells := l4.keep em
-  have mem : ∀ x : BitVec 64, ¬ Area env.ctx.toNat L.extPtr.toNat c x.toNat →
-      (clearedLazyState env L.extPtr c (L.ext c).flags s).mem x = s.mem x :=
-    fun x hx => (congrFun em x).trans (m4 x hx)
-  have aapcs : AapcsReturn env s (clearedLazyState env L.extPtr c (L.ext c).flags s) := by
-    refine ⟨?_, ?_, fun i _ _ => ?_, ?_, ?_, fun a h1 h2 => mem a (by dsimp only [Area]; omega),
-      fun h => h.congr hwf (fun x hx => mem x (by
-        have h1 := hwf.ready_apart hx
-        have h2 := hm.ready_apart hx .table
-        dsimp only [Area] at h2 ⊢; omega))⟩
-    · unfold clearedLazyState; rw [r_of_w_same]
-    · unfold clearedLazyState; rw [r_of_w_different (by decide)]; simp only [r_of_write_mem_bytes]
-    · unfold clearedLazyState; rw [r_of_w_different (by simp)]; simp only [r_of_write_mem_bytes]
-    · unfold clearedLazyState; rw [r_of_w_different (by decide)]; simp only [r_of_write_mem_bytes]; exact he.abi.err
-    · unfold clearedLazyState; simp only [w_program, write_mem_bytes_program]
-  generalize clearedLazyState env L.extPtr c (L.ext c).flags s = t at cells mem aapcs ⊢
-  have ctxAt : ∀ d, env.ctx + BitVec.ofNat 64 d = BitVec.ofNat 64 (env.ctx.toNat + d) := fun d => by
-    rw [BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
-  have ctxMem : ∀ d, d < 0xF8 ∨ (0x108 ≤ d ∧ d < 0x118) →
-      t.mem (env.ctx + BitVec.ofNat 64 d) = s.mem (env.ctx + BitVec.ofNat 64 d) :=
-    fun d hd => mem _ (by dsimp only [Area]; rw [hwf.ctx_add (by omega)]; omega)
-  have field : ∀ (n off : Nat), off + n ≤ 0xF8 ∨ (0x108 ≤ off ∧ off + n ≤ 0x118) →
-      read_mem_bytes n (env.ctx + BitVec.ofNat 64 off) t = read_mem_bytes n (env.ctx + BitVec.ofNat 64 off) s :=
-    fun n off h => read_congr (by omega) (fun k hk => by
-      rw [BitVec.add_assoc, ← BitVec.ofNat_add]; exact ctxMem _ (by omega))
-  have tabMem : ∀ d, d < 32 * L.count → ¬ (32 * c + 24 ≤ d ∧ d < 32 * c + 28) →
-      t.mem (L.extPtr + BitVec.ofNat 64 d) = s.mem (L.extPtr + BitVec.ofNat 64 d) := fun d h1 h2 =>
-    mem _ (by dsimp only [Area]; rw [add_toNat (by omega)]; omega)
-  have tabRead : ∀ i j n, i < L.count → j + n ≤ 32 → (i ≠ c ∨ j + n ≤ 24) →
-      read_mem_bytes n (L.extPtr + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 j) t =
-        read_mem_bytes n (L.extPtr + BitVec.ofNat 64 (32 * i) + BitVec.ofNat 64 j) s := by
-    intro i j n hi hj hne
-    refine read_congr (by omega) (fun k hk => ?_)
-    rw [BitVec.add_assoc, BitVec.add_assoc, ← BitVec.ofNat_add, ← BitVec.ofNat_add]
-    exact tabMem _ (by omega) (by omega)
-  have data : ∀ o : Owner, o.Valid m → o ≠ .table → ∀ k, k < (span L m o).len →
-      t.mem ((span L m o).base + BitVec.ofNat 64 k) = s.mem ((span L m o).base + BitVec.ofNat 64 k) := by
-    intro o ho hne k hk
-    have hd := hm.apart o .table ho trivial hne
-    have hs := (hm.owned_sep _ (X64HostOracle.owns_of_valid ho)).1
-    have hc := hm.owned_canon _ (X64HostOracle.owns_of_valid ho)
-    unfold HostSpan.canonicalLa48 la48UserLimit at hc
-    unfold HostSpan.disjoint HostEnv.ctxSpan at hs
-    unfold HostSpan.disjoint at hd
-    dsimp only at hs
-    have ht1 : (span L m .table).base = L.extPtr := rfl
-    have ht2 : (span L m .table).len = 32 * L.count := rfl
-    rw [ht1, ht2] at hd
-    exact mem _ (by dsimp only [Area]; rw [add_toNat (by omega)]; omega)
-  have oext : ∀ i, ((clearedLazyLayout L c).ext i).vmAddr = (L.ext i).vmAddr ∧
-      ((clearedLazyLayout L c).ext i).len = (L.ext i).len ∧
-      ((clearedLazyLayout L c).ext i).hostPtr = (L.ext i).hostPtr ∧
-      ((clearedLazyLayout L c).ext i).flags = if i = c then openLazyFlags (L.ext i).flags else (L.ext i).flags := by
-    intro i; unfold clearedLazyLayout; by_cases h : i = c <;> simp [h]
-  have cowns : ∀ {sp : HostSpan}, (clearedLazyLayout L c).Owns m sp → L.Owns m sp := by
-    intro sp h; cases h with
-    | flat rid => exact .flat rid
-    | table => exact .table
-    | ext i hi => exact .ext i hi
-  have hmap : GuestMapped ver env (clearedLazyLayout L c) m t := by
-    refine
-      { hm with
-        rodata_vaddr := ?_
-        leave := fun e => hm.leave ((field 8 0xC0 (by decide)).symm.trans e)
-        flat_ptr := fun rid => (field 8 _ (by cases rid <;> decide)).trans (hm.flat_ptr rid)
-        flat_len := fun rid => (field 8 _ (by cases rid <;> decide)).trans (hm.flat_len rid)
-        flat_wptr := fun rid hr => (field 8 _ (by cases rid <;> decide)).trans (hm.flat_wptr rid hr)
-        flat_wlen := fun rid hr => (field 8 _ (by cases rid <;> decide)).trans (hm.flat_wlen rid hr)
-        flat_sync := fun rid k hk => (data (.flat rid) trivial (by intro h; cases h) k hk).trans (hm.flat_sync rid k hk)
-        ext_count := (field 8 0x110 (by decide)).trans hm.ext_count
-        ext_ptr := (field 8 0x108 (by decide)).trans hm.ext_ptr
-        ext_at := fun i hi => ?_
-        ext_ok := clearedLazy_table hm.ext_ok
-        ext_sync := fun i k hi hk => (data (.ext i) hi (by intro h; cases h) k hk).trans (hm.ext_sync i k hi hk)
-        owned_canon := fun sp h => hm.owned_canon sp (cowns h)
-        owned_sep := fun sp h => hm.owned_sep sp (cowns h)
-        owned_code := fun sp h => hm.owned_code sp (cowns h)
-        owned_nonnull := fun sp h => hm.owned_nonnull sp (cowns h)
-        apart := fun o o' h1 h2 h3 => by
-          have hs : ∀ o, span (clearedLazyLayout L c) m o = span L m o := fun o => by cases o <;> rfl
-          rw [hs, hs]; exact hm.apart o o' h1 h2 h3 }
-    · have h0 := hm.rodata_vaddr
-      split
-      · rename_i hv; simpa [hv] using h0
-      · rename_i hv; rw [show env.field64 t 0xA8 = env.field64 s 0xA8 from field 8 0xA8 (by decide)]; simpa [hv] using h0
-    · obtain ⟨a1, a2, a3, a4⟩ := hm.ext_at i hi
-      obtain ⟨o1, o2, o3, o4⟩ := oext i
-      have h0 := tabRead i 0 8 hi (by omega) (.inr (by omega))
-      simp only [BitVec.add_zero] at h0
-      refine ⟨by rw [o1]; exact h0.trans a1, by rw [o2]; exact (tabRead i 8 8 hi (by omega) (.inr (by omega))).trans a2,
-        by rw [o3]; exact (tabRead i 16 8 hi (by omega) (.inr (by omega))).trans a3, ?_⟩
-      rw [o4]
-      by_cases hc : i = c
-      · subst hc
-        rw [ite_eq_left rfl]
-        have hread := cells.get (lo := L.extPtr.toNat + 32 * i + 24) (List.mem_cons_self ..)
-        have ea : L.extPtr + BitVec.ofNat 64 (32 * i) + 24#64 = BitVec.ofNat 64 (L.extPtr.toNat + 32 * i + 24) := by
-          rw [show 24#64 = BitVec.ofNat 64 24 from rfl, BitVec.ofNat_add, BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
-        show read_mem_bytes 4 (L.extPtr + BitVec.ofNat 64 (32 * i) + 24#64) t = _
-        rw [ea]; exact hread
-      · rw [ite_eq_right hc]; exact (tabRead i 24 4 hi (by omega) (.inl hc)).trans a4
-  have hec : env.exitCode t = 0 := (field 4 0x60 (by decide)).trans he.exit0
-  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by dsimp only [Area]; omega),
-    clearedLazyLayout L c, rfl, hmap, fun _ => ⟨.inr fun k hk => ?_, ?_, ?_, ?_⟩, fun h => absurd hec h⟩,
-    aapcs, hec⟩
-  · have hkL : Candidate L v k :=
-      ⟨hk.lt, by rw [← (oext k).1]; exact hk.le, fun q hq hqn => by rw [← (oext q).1]; exact hk.last q hq hqn⟩
-    rw [hkL.unique hcand, (oext c).2.2.2, ite_eq_left rfl]
-    exact openLazyFlags_clears_lazy _
-  · show read_mem_bytes 8 _ t = _; rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0xF8) (by simp)
-  · show read_mem_bytes 4 _ t = _; rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0x100) (by simp)
-  · show read_mem_bytes 4 _ t = _; rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0x104) (by simp)
-
 #trjitt_verify_axioms ubfx_lazy
 #trjitt_verify_axioms loadEntry
 #trjitt_verify_axioms loadTable
@@ -2509,6 +2321,5 @@ theorem clearedLazy_result {ver : Version} {env : HostEnv} {L : HostLayout} {m :
 #trjitt_verify_axioms openLazyFlags_preserves_grow
 #trjitt_verify_axioms unopened_lazy_account_needsHost
 #trjitt_verify_axioms openLazyEntry_loadHit
-#trjitt_verify_axioms clearedLazy_result
 
 end Trjitt.Backend.Arm64SlowMem

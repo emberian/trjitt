@@ -624,6 +624,7 @@ import Trjitt.TransactionWitness
 import Trjitt.TieredProtocol
 import Trjitt.SkewSpan
 import Trjitt.TieredSound
+import Trjitt.ResumeImage
 import Trjitt.Backend.X64LazyExports
 import Trjitt.Backend.TargetBytes
 import Trjitt.DiffFuzz

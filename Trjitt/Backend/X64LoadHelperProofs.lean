@@ -730,12 +730,6 @@ theorem not_loadNeedsHost_of_loadHit {L : HostLayout} {m : GuestMem} {addr : UIn
     subst this
     exact hnotb hb
 
-theorem not_loadNeedsHost_of_cleared {L : HostLayout} {m : GuestMem} {addr : UInt64} {width : Nat}
-    (h : ∀ c, Candidate L addr c → (L.ext c).flags &&& 8 = 0) :
-    ¬ LoadNeedsHost L m addr width := by
-  rintro ⟨_, _, c, hc, _, hfl⟩
-  exact hfl (h c hc)
-
 theorem winPtr_of_loadOut {L : HostLayout} {m : GuestMem} {addr : UInt64} {width : Nat}
     {res : BitVec 64} (h : LoadOut L m addr width res) (hne : res ≠ 0) :
     X64OpSimMem.WinPtr L m addr.toNat width false res := by
@@ -2382,10 +2376,7 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
         omega).trans hregs
     have hservt := hsv hserv1
     by_cases hec : env.exitCode t.proc.mm.mem = 0
-    · have hquiet : ¬ LoadNeedsHost L' m addr width := by
-        rcases (hserved hec).1 with hhit | hclr
-        · exact not_loadNeedsHost_of_loadHit hhit
-        · exact not_loadNeedsHost_of_cleared hclr
+    · have hquiet : ¬ LoadNeedsHost L' m addr width := not_loadNeedsHost_of_loadHit (hserved hec).1
       refine X64Arch.OReach.trans (lift (lazy_served (cfg := cfg) hload hlen hat hem hdisp hE hR
         hrip hA hV henvt hcu hec)) ?_
       rintro s4 ⟨hr, hpk4, hf4, hT4⟩

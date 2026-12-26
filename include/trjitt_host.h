@@ -56,7 +56,8 @@ extern "C" {
  * `TRJITT_EXT_REGION_LAZY_READ` (`0x8`), native code invokes `ctx->syscall_trampoline(ctx)` with
  * `fault_kind = TRJITT_FAULT_LOAD_AV` (`1`), `fault_vaddr = vaddr`, `fault_len = len`,
  * `exit_code = 0`, refreshes the window tables once the host populates `host_ptr`/`len` and clears
- * `TRJITT_EXT_REGION_LAZY_READ`, and retries once. A store calls back or not by the last entry
+ * `TRJITT_EXT_REGION_LAZY_READ`, and retries. With `exit_code` 0 the host promises that the retried load hits. One that
+ * takes the flag off without opening the bytes makes a good load fail; one that leaves the flag on is asked again without end. A store calls back or not by the last entry
  * that starts at or below its address, or goes through any other that holds it and can be stored
  * to directly: see `Trjitt/OverlapRegionLookup.lean`. */
 typedef struct TrjittExtRegion {
@@ -682,7 +683,9 @@ int64_t trjitt_host_specialize_slot(const uint8_t *code, uint64_t code_len,
  * flat input buffer, preserving unmapped growth gaps and per-subregion `TRJITT_EXT_REGION_WRITABLE`
  * permissions. `unknown_ext_masks[i]` points to `ext_regions_ptr[i].len` marker bytes (`0` = frozen,
  * non-zero = varies per call; NULL is allowed for a zero-length subregion or treated as all-frozen
- * when `unknown_ext_masks` itself is non-NULL and `unknown_ext_masks[i] == NULL`). */
+ * when `unknown_ext_masks` itself is non-NULL and `unknown_ext_masks[i] == NULL`).
+ * On a matching call the host address of each region is its `vm_addr` modulo 8, as Agave's serializer has it: a system call that
+ * is skipped asks for alignment on the host. The template's own buffers may lie anywhere. */
 int64_t trjitt_host_specialize_slot_ext(const uint8_t *code, uint64_t code_len,
                                         uint64_t entry_pc, uint32_t sbpf_ver,
                                         const TrjittHostConfig *cfg,
@@ -703,7 +706,9 @@ int64_t trjitt_host_specialize_slot_ext(const uint8_t *code, uint64_t code_len,
  * accounts and mutating pool reserves, plus skipped nested calls and syscalls when
  * `TRJITT_SLOT_SPEC_SKIP_SYSCALLS` is set in `spec->flags`), emitting verified sparse register
  * and memory delta patches (`Trjitt.Ir.SlotSpecFast.sparseFastPrefix_sound`) with zero
- * whole-program re-optimization and no `TRJITT_SLOT_SPEC_CALLS_LAND` requirement. */
+ * whole-program re-optimization and no `TRJITT_SLOT_SPEC_CALLS_LAND` requirement.
+ * A call may use the patches only when the host address of each region is its `vm_addr` modulo 8 (see
+ * `trjitt_host_specialize_slot_ext`). */
 typedef struct TrjittSlotProg   TrjittSlotProg;
 typedef struct TrjittFastPrefix TrjittFastPrefix;
 

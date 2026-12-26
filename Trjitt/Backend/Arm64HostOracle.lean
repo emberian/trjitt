@@ -343,17 +343,15 @@ structure LoadFaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : G
   cu        : env.cu s = cu
   mapped    : GuestMapped ver env L m s
 
-/-- State after a `FAULT_LOAD_AV` (`1`) callback returned. On success (`ctx.exit_code = 0`), either
-    the retried load hits directly (`ArmLoadHit L' m vaddr width`), or the candidate entry for `vaddr`
-    no longer carries `TRJITT_EXT_REGION_LAZY_READ` (`flags &&& 8 = 0`) so the retried pass returns `0`
-    without re-entering the host; and `fault_vaddr`, `fault_len`, `fault_kind` are cleared to zero. -/
+/-- State after a `FAULT_LOAD_AV` (`1`) callback returned. On success (`ctx.exit_code = 0`) it has opened the bytes:
+    the retried load hits (`ArmLoadHit L' m vaddr width`), and `fault_vaddr`, `fault_len`, `fault_kind` are zero. -/
 structure LoadFaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : ArmState) : Prop where
   cu    : env.cu t = cu
   regs  : RegsHeld env s t
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t ∧
             (env.exitCode t = 0 →
-              (ArmLoadHit L' m vaddr width ∨ ∀ c, Candidate L' vaddr c → (L'.ext c).flags &&& 8 = 0) ∧
+              ArmLoadHit L' m vaddr width ∧
               env.faultVaddr t = 0 ∧ env.faultLen t = 0 ∧ env.faultKind t = 0) ∧
             (env.exitCode t ≠ 0 →
               L'.opened = L.opened ∧ L'.count = L.count ∧ L'.ext = L.ext)

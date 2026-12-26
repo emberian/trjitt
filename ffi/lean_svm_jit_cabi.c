@@ -3241,16 +3241,14 @@ TRJITT_CABI_API int64_t trjitt_host_compile_with_registries(
 static lean_object *cabi_sysvar_table(const TrjittSlotSysvar *v, uint32_t n) {
     size_t len = 0;
     for (uint32_t i = 0; i < n; i++) len += 40U + (size_t)v[i].data_len;
-    uint8_t *buf = malloc(len ? len : 1U), *p = buf;
-    if (!buf) return NULL;
+    lean_object *res = lean_alloc_sarray(1, len, len);
+    uint8_t *p = lean_sarray_cptr(res);
     for (uint32_t i = 0; i < n; i++) {
         memcpy(p, v[i].id, 32);
         for (int b = 0; b < 8; b++) p[32 + b] = (uint8_t)(v[i].data_len >> (8 * b));
         if (v[i].data_len) memcpy(p + 40, v[i].data, (size_t)v[i].data_len);
         p += 40U + (size_t)v[i].data_len;
     }
-    lean_object *res = trjitt_mk_lean_byte_array(buf, len);
-    free(buf);
     return res;
 }
 
@@ -3264,25 +3262,24 @@ static lean_object *cabi_ext_regions_blob(const TrjittExtRegion *exts, uint64_t 
         if (SIZE_MAX - total < add) return NULL;
         total += add;
     }
-    if (total == 0U) return trjitt_mk_lean_byte_array(NULL, 0U);
-    uint8_t *buf = (uint8_t *)calloc(1U, total);
-    if (buf == NULL) return NULL;
-    uint8_t *p = buf;
+    lean_object *res = lean_alloc_sarray(1, total, total);
+    uint8_t *p = lean_sarray_cptr(res);
     for (uint64_t i = 0; i < n; i++) {
         uint64_t va = exts[i].vm_addr, len = exts[i].len;
         for (int b = 0; b < 8; b++) p[b]     = (uint8_t)(va  >> (8 * b));
         for (int b = 0; b < 8; b++) p[8 + b] = (uint8_t)(len >> (8 * b));
         p[16] = (exts[i].flags & TRJITT_EXT_REGION_WRITABLE) != 0U ? 1U : 0U;
+        memset(p + 17, 0, 7);
         if (len != 0ULL) {
             memcpy(p + 24, exts[i].host_ptr, (size_t)len);
             if (masks != NULL && masks[i] != NULL) {
                 memcpy(p + 24 + (size_t)len, masks[i], (size_t)len);
+            } else {
+                memset(p + 24 + (size_t)len, 0, (size_t)len);
             }
         }
         p += 24U + 2U * (size_t)len;
     }
-    lean_object *res = trjitt_mk_lean_byte_array(buf, total);
-    free(buf);
     return res;
 }
 
@@ -3529,14 +3526,11 @@ extern lean_obj_res trjitt_cabi_fast_prefix(
     lean_obj_arg prog, lean_obj_arg regs, lean_obj_arg rodata, lean_obj_arg stack,
     lean_obj_arg heap, lean_obj_arg input, lean_obj_arg mask, lean_obj_arg ext_blob,
     lean_obj_arg cpi_mask, lean_obj_arg sysvars, uint64_t rodata_vaddr, uint8_t writable,
-    uint32_t max_steps, uint32_t flags);
+    uint32_t max_steps, uint32_t flags, uint32_t max_log);
 
 struct TrjittSlotProg {
     lean_object      *prepped;
-    uint8_t          *code;
-    uint64_t          code_len;
     uint64_t          entry_pc;
-    uint32_t          sbpf_ver;
     uint32_t          arch;
     uint32_t          frame_use;
     int               has_cfg;
@@ -3639,7 +3633,6 @@ static int64_t cabi_slot_prog_prepare_impl(
     uint8_t  enable_gaps = (cfg != NULL && cfg->enable_stack_frame_gaps != 0U) ? 1U : 0U;
 
     lean_object *text = trjitt_mk_lean_byte_array(code, (size_t)code_len);
-    lean_inc_ref(text);
     uint32_t frame_use = cabi_frame_use(sbpf_ver, text, use_registries ? 1 : 0);
     lean_object *res = use_registries
         ? trjitt_cabi_prepare_slot_prog_with_registries(
@@ -3660,18 +3653,12 @@ static int64_t cabi_slot_prog_prepare_impl(
     lean_dec_ref(res);
 
     TrjittSlotProg *sp = (TrjittSlotProg *)calloc(1U, sizeof(*sp));
-    uint8_t *code_copy = (uint8_t *)malloc((size_t)code_len);
-    if (!sp || !code_copy) {
-        free(sp); free(code_copy);
+    if (!sp) {
         lean_dec_ref(prepped);
         return -10;
     }
-    memcpy(code_copy, code, (size_t)code_len);
     sp->prepped   = prepped;
-    sp->code      = code_copy;
-    sp->code_len  = code_len;
     sp->entry_pc  = entry_pc;
-    sp->sbpf_ver  = sbpf_ver;
     sp->arch      = arch;
     sp->frame_use = frame_use;
     if (cfg != NULL) {
@@ -3700,7 +3687,6 @@ static int64_t cabi_slot_prog_prepare_impl(
     };
     int64_t brc = cabi_compile(base_in, LEAN_SVM_MODE_TIERED, &sp->base_obj, NULL);
     if (brc != 0) {
-        free(sp->code);
         lean_dec_ref(sp->prepped);
         free(sp);
         return brc;
@@ -3736,7 +3722,6 @@ TRJITT_CABI_API void trjitt_slot_prog_free(TrjittSlotProg *prog) {
         if (g_cabi_lean_ok) (void)cabi_ensure_lean_thread();
         lean_dec_ref(prog->prepped);
     }
-    free(prog->code);
     free(prog);
 }
 
@@ -3816,6 +3801,38 @@ static int cabi_patches_over_gaps(TrjittFastPrefix *fp, uint64_t frame) {
     return 1;
 }
 
+/* Compile the same registry-resolved IR that certified the prefix. */
+static int64_t cabi_compile_prepped_resume(
+    const TrjittSlotProg *prog, uint32_t resume_pc, uint8_t quick, CabiCodeObj **out
+) {
+    *out = NULL;
+    quick = quick != 0U;
+    lean_inc_ref(prog->prepped);
+    lean_object *pair = trjitt_cabi_fast_prefix_resume_code(
+        prog->prepped, (uint64_t)resume_pc, prog->arch, quick);
+    CabiCodeObj *obj = (CabiCodeObj *)calloc(1U, sizeof(*obj));
+    if (!obj) {
+        lean_dec_ref(pair);
+        return -10;
+    }
+    __atomic_store_n(&obj->refcnt, 1U, __ATOMIC_RELAXED);
+    cabi_set_frame_need(obj, prog->frame_use, prog->has_cfg ? &prog->cfg : NULL);
+    CabiGen *gen = NULL;
+    uint8_t *ro_buf = NULL;
+    uint64_t ro_len = 0ULL;
+    int64_t rc = cabi_materialize_gen(pair, /*elf=*/0, quick, /*is_final=*/1U,
+                                      obj, &gen, &ro_buf, &ro_len, NULL);
+    if (rc != 0 || gen == NULL) {
+        free(obj);
+        return rc != 0 ? rc : -10;
+    }
+    obj->active_gen = gen;
+    obj->rodata_buf = ro_buf;
+    obj->rodata_len = ro_len;
+    *out = obj;
+    return 0;
+}
+
 TRJITT_CABI_API int64_t trjitt_slot_prog_fast_prefix(
     const TrjittSlotProg *prog, const TrjittNativeCtx *t,
     const uint8_t *unknown_input_mask, const uint8_t *const *unknown_ext_masks,
@@ -3872,7 +3889,7 @@ TRJITT_CABI_API int64_t trjitt_slot_prog_fast_prefix(
         trjitt_mk_lean_byte_array(unknown_input_mask, (size_t)t->input_len),
         ext_blob,
         trjitt_mk_lean_byte_array(cpi_mask, cpi_mask != NULL ? (size_t)t->input_len : 0U),
-        sysvars, t->rodata_vaddr, writable, max_steps, flags);
+        sysvars, t->rodata_vaddr, writable, max_steps, flags, TRJITT_SLOT_MAX_LOG);
 
     lean_object *stats    = lean_ctor_get(res, 0);
     lean_object *rest     = lean_ctor_get(res, 1);
@@ -3901,6 +3918,14 @@ TRJITT_CABI_API int64_t trjitt_slot_prog_fast_prefix(
     if (!fp) {
         lean_dec_ref(res);
         return -10;
+    }
+    /* A prefix must reproduce whole records, even if the caller omits info. */
+    size_t log_len = lean_sarray_size(log_ba);
+    if (log_len > TRJITT_SLOT_MAX_LOG) {
+        ok = skipped = n_skip_calls = n_reg_p = 0U;
+        resume_pc = (uint32_t)prog->entry_pc;
+        cu_cost = 0ULL;
+        log_len = 0U;
     }
     fp->ok        = (int)ok;
     fp->resume_pc = resume_pc;
@@ -4012,16 +4037,7 @@ TRJITT_CABI_API int64_t trjitt_slot_prog_fast_prefix(
                 lazy_ir, (size_t)total_slots, prog->frame_use,
                 prog->has_cfg ? &prog->cfg : NULL, &fp->resume_obj);
         } else {
-            CabiInput rin = {
-                .bytes      = trjitt_mk_lean_byte_array(prog->code, (size_t)prog->code_len),
-                .entry_pc   = (uint64_t)resume_pc,
-                .sbpf_ver   = prog->sbpf_ver,
-                .arch       = prog->arch,
-                .elf        = 0,
-                .configured = 1,
-                .cfg        = prog->cfg,
-            };
-            rrc = cabi_compile(rin, LEAN_SVM_MODE_QUICK, &fp->resume_obj, NULL);
+            rrc = cabi_compile_prepped_resume(prog, resume_pc, 1U, &fp->resume_obj);
         }
         if (rrc != 0) {
             free(fp->const_pool); free(fp->mem_patches); free(fp->reg_patches); free(fp);
@@ -4034,8 +4050,6 @@ TRJITT_CABI_API int64_t trjitt_slot_prog_fast_prefix(
     fp->base_obj = prog->base_obj;
 
     if (info != NULL) {
-        size_t log_len = lean_sarray_size(log_ba);
-        if (log_len > sizeof(info->skipped_log)) log_len = sizeof(info->skipped_log);
         info->ok                 = ok;
         info->skipped_steps      = skipped;
         info->resume_pc          = resume_pc;
@@ -4198,28 +4212,9 @@ TRJITT_CABI_API const uint8_t *trjitt_fast_prefix_compile_resume(
     if (sprog == NULL || fp == NULL || !fp->ok || sprog->prepped == NULL) return NULL;
     if (!cabi_ensure_lean_thread()) return NULL;
 
-    lean_inc_ref(sprog->prepped);
-    lean_object *pair = trjitt_cabi_fast_prefix_resume_code(
-        sprog->prepped, (uint64_t)fp->resume_pc, sprog->arch, quick != 0U ? 1U : 0U);
-    CabiCodeObj *obj = (CabiCodeObj *)calloc(1U, sizeof(*obj));
-    if (!obj) {
-        lean_dec_ref(pair);
-        return NULL;
-    }
-    __atomic_store_n(&obj->refcnt, 1U, __ATOMIC_RELAXED);
-    cabi_set_frame_need(obj, sprog->frame_use, sprog->has_cfg ? &sprog->cfg : NULL);
-    CabiGen *gen = NULL;
-    uint8_t *ro_buf = NULL;
-    uint64_t ro_len = 0ULL;
-    int64_t rc = cabi_materialize_gen(pair, /*elf=*/0, quick != 0U ? 1U : 0U, /*is_final=*/1U,
-                                      obj, &gen, &ro_buf, &ro_len, NULL);
-    if (rc != 0 || gen == NULL) {
-        free(obj);
-        return NULL;
-    }
-    obj->active_gen = gen;
-    obj->rodata_buf = ro_buf;
-    obj->rodata_len = ro_len;
+    CabiCodeObj *obj = NULL;
+    if (cabi_compile_prepped_resume(sprog, fp->resume_pc, quick, &obj) != 0) return NULL;
+    CabiGen *gen = obj->active_gen;
     CabiCodeObj *old = fp->resume_obj;
     fp->resume_obj = obj;
     if (old != NULL) cabi_code_obj_release(old);

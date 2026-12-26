@@ -409,6 +409,16 @@ def putExtAt (S : Prov) (idx sz o n : Nat) (f : Nat → Nat) : Prov :=
   let ext1 := ensureExt S.ext (idx + 1)
   { S with ext := ext1.set! idx (putSrc (padZeros (ext1.getD idx #[]) sz) o n f) }
 
+def putExtAtFast (S : Prov) (idx sz o n : Nat) (f : Nat → Nat) : Prov :=
+  let ext := ensureExt S.ext (idx + 1)
+  { S with ext := ext.modify idx fun a => putSrc (padZeros a sz) o n f }
+
+@[csimp] theorem putExtAt_eq_fast : @putExtAt = @putExtAtFast := by
+  funext S idx sz o n f
+  have hi : idx < (ensureExt S.ext (idx + 1)).size := ensureExt_size _ _
+  simp only [putExtAt, putExtAtFast, modify_eq_set_bang, getElem!_pos (ensureExt S.ext (idx + 1)) idx hi,
+    Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hi, Option.getD_some]
+
 def putLoc (S : Prov) (m : GuestMem) (l : SlotLoc) (o n : Nat) (f : Nat → Nat) : Prov :=
   match l with
   | .flat rid => S.put rid o n f
@@ -758,6 +768,7 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
   | _ => simp only [cstepOp] at h; cases h
 
 #trjitt_verify_axioms padZeros_eq_fast
+#trjitt_verify_axioms Prov.putExtAt_eq_fast
 #trjitt_verify_axioms Copy.step
 
 end Trjitt.Ir.SlotSpec

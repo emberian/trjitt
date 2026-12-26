@@ -33,7 +33,7 @@ structure FMark where
   m9 : Bool
   deriving Inhabited, BEq, DecidableEq, Repr
 
-/-- One marker byte per register (16 entries), per stack, heap and input byte, and per external
+/-- One marker byte per register (at least 11 entries, normally padded to 16), per stack, heap and input byte, and per external
     subregion byte (`0` means the actual value is known to equal the template value), plus one
     marker set per saved call frame. -/
 structure Marks where
@@ -104,14 +104,14 @@ def markLocFast (T : Marks) (l : SlotLoc) (off : Nat) (w : MemWidth) (x : Bool) 
   | .ext idx =>
     match T with
     | ⟨regs, st, hp, inp, fm, ext⟩ =>
-      ⟨regs, st, hp, inp, fm, ext.set! idx (markBytes (ext[idx]!) off w (if x then 1 else 0))⟩
+      ⟨regs, st, hp, inp, fm, ext.modify idx fun mk => markBytes mk off w (if x then 1 else 0)⟩
 
 @[csimp] theorem markLoc_eq_fast : @markLoc = @markLocFast := by
   funext T l off w x
   cases l with
   | flat rid =>
     exact congrFun (congrFun (congrFun (congrFun (congrFun markRegion_eq_fast T) rid) off) w) x
-  | ext idx => cases T; rfl
+  | ext idx => cases T; simp only [markLoc, markLocFast, modify_eq_set_bang]
 
 /-- Markers after an internal call: the callee-saved registers keep their markers in the pushed
     frame, and the new frame pointer is known. -/
@@ -141,7 +141,7 @@ end Marks
 structure RegsRel (T : Marks) (sr tr : Array UInt64) : Prop where
   size   : sr.size = tr.size
   wf     : 11 ≤ tr.size
-  mkSize : T.regs.size = 16
+  mkSize : 11 ≤ T.regs.size
   vals   : ∀ r : Reg, T.reg r = false → sr[r.toNat]! = tr[r.toNat]!
 
 theorem RegsRel.set {T : Marks} {sr tr : Array UInt64} (h : RegsRel T sr tr) (dst : Reg)
@@ -154,7 +154,7 @@ theorem RegsRel.set {T : Marks} {sr tr : Array UInt64} (h : RegsRel T sr tr) (ds
     intro r hr
     by_cases hrd : r = dst
     · subst hrd
-      rw [Marks.reg_setReg_self T r x (by rw [h.mkSize]; omega)] at hr
+      rw [Marks.reg_setReg_self T r x (Nat.lt_of_lt_of_le hd h.mkSize)] at hr
       rw [getElem_bang_set_bang_self sr r.toNat va (by have := h.size; have := h.wf; omega),
           getElem_bang_set_bang_self tr r.toNat vt (by have := h.wf; omega)]
       exact hv hr

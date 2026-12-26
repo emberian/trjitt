@@ -295,18 +295,24 @@ def specializeBehind (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (
   let s := scan c allow M (openBase P) env.maxSteps 0 ⟨env.template, env.marks, .start env.template env.marks, 0⟩ {}
   s.places.findSome? (behindAt c allow M env P (Finder.make (asProg P)))
 
+/-- Record one instruction before consuming its trail, shared by both replay paths. -/
+def recordSkippedCall (c : SyscallCfg) (P : PackedIrProg) (a : Trail) (out : ByteArray × Nat) :
+    ByteArray × Nat :=
+  match P.getSlot a.t.pc with
+  | .callSyscall h =>
+    let (log, k) := out
+    (if h = SYS_SOL_LOG then
+      let b := (readGuestSlice c.vm a.t.mem (a.t.getReg 1) (a.t.getReg 2)).getD ByteArray.empty
+      log ++ le32Bytes b.size.toUInt32 ++ b
+    else log, k + 1)
+  | _ => out
+
 /-- What the prefix logs, for the host to log in its place (each line with its length before it), and how many system calls it makes. The state of a program says nothing of its log, and
 neither do the theorems. -/
 def skippedCalls (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : PackedIrProg) : Nat → SlotSpec.Trail → ByteArray × Nat → ByteArray × Nat
   | 0, _, out => out
-  | n + 1, a, (log, k) =>
-    let out := match P.getSlot a.t.pc with
-      | .callSyscall h =>
-        (if h = SYS_SOL_LOG then
-          let b := (readGuestSlice c.vm a.t.mem (a.t.getReg 1) (a.t.getReg 2)).getD ByteArray.empty
-          log ++ le32Bytes b.size.toUInt32 ++ b
-        else log, k + 1)
-      | _ => (log, k)
+  | n + 1, a, out =>
+    let out := recordSkippedCall c P a out
     match skipStep c allow M P a with
     | none => out
     | some b => skippedCalls c allow M P n b out

@@ -393,7 +393,7 @@ theorem MemRel.layout {T : Marks} {a t : GuestMem} (h : MemRel T a t) : MemLayou
   ⟨h.stack.vaddr, h.stack.size, h.stack.writable, h.input.vaddr, h.input.size, h.input.writable, h.heap.vaddr, h.heap.size, h.heap.writable,
     by rw [h.rodata], by rw [h.rodata], by rw [h.rodata]⟩
 
-theorem run_reg {T : Marks} {r : Reg} (hm : T.regs.size = 16) (h : (markRun T.regs 0 1 6).get! r.toNat = 0) : 6 ≤ r.toNat ∧ T.reg r = false := by
+theorem run_reg {T : Marks} {r : Reg} (hm : 11 ≤ T.regs.size) (h : (markRun T.regs 0 1 6).get! r.toNat = 0) : 6 ≤ r.toNat ∧ T.reg r = false := by
   by_cases h6 : r.toNat < 6
   · rw [markRun_in 1 6 _ _ _ (by omega) (by omega) (by omega)] at h; cases h
   · rw [markRun_out 1 6 _ _ _ (by omega)] at h

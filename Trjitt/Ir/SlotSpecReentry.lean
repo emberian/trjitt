@@ -772,7 +772,7 @@ theorem reentry_run {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {P
   have hdd : (reentryState st u cu).cu.toInt = st.cu.toInt - (a.k - b.k : Nat) := hd
   obtain ⟨s1, o1, r1⟩ := skipRun_run hM hX n _ a _ ha h1 hcu
   have hrel : PrefixRel (T.onlyInput u) (reentryState st u cu) u := by
-    refine ⟨rfl, ⟨by rw [huf]; rfl, by rw [huf]; rfl, fun i hi => by rw [huf] at hi; exact absurd hi (Nat.not_lt_zero _)⟩, ⟨rfl, by rw [hur]; decide, rfl, fun _ _ => rfl⟩,
+    refine ⟨rfl, ⟨by rw [huf]; rfl, by rw [huf]; rfl, fun i hi => by rw [huf] at hi; exact absurd hi (Nat.not_lt_zero _)⟩, ⟨rfl, by rw [hur]; decide, by change 11 ≤ 16; decide, fun _ _ => rfl⟩,
       ⟨⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩, by rw [hui]; exact hm.mem.input,
        ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩, hm.mem.rodata.trans hro.symm,
        by show st.mem.extRegions.size = u.mem.extRegions.size; rw [hue]; exact hm.mem.extSize,

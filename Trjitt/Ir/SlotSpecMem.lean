@@ -1,6 +1,7 @@
 import Trjitt.AxiomGate
 import Trjitt.Sbpf
 import Trjitt.SbpfSem
+import Trjitt.Ir.PackedIr
 
 /-!
 # Byte-level non-interference for guest memory (`Trjitt.Ir.SlotSpec`)
@@ -22,6 +23,29 @@ This file provides:
 namespace Trjitt.Ir.SlotSpec
 
 open Trjitt.Sbpf
+
+/-- Keep word reads visible to the compiler even though the original wrapper predates
+    the slab replacements in PackedIr. -/
+@[inline] def readRegionBytesFast (r : MemRegion) (w : MemWidth) (off : Nat) : UInt64 :=
+  match w with
+  | .b1 => (r.data.get! off).toUInt64
+  | .b2 => (readU16LEFast r.data off).toUInt64
+  | .b4 => (readU32LEFast r.data off).toUInt64
+  | .b8 => readU64LEFast r.data off
+
+@[csimp] theorem readRegionBytes_eq_fast : @readRegionBytes = @readRegionBytesFast := by
+  funext r w off
+  cases w <;> simp only [readRegionBytes, readRegionBytesFast, sbpf_readU16LE_eq_fast,
+    sbpf_readU32LE_eq_fast, sbpf_readU64LE_eq_fast]
+
+/-- Array.modify releases the array's reference to the element during the update. -/
+theorem modify_eq_set_bang {α : Type} [Inhabited α] (xs : Array α) (i : Nat) (f : α → α) :
+    xs.modify i f = xs.set! i (f xs[i]!) := by
+  by_cases h : i < xs.size
+  · simp only [Array.modify, Array.modifyM, h, ↓reduceDIte, getElem!_pos,
+      Array.set!_eq_setIfInBounds, Array.setIfInBounds]; rfl
+  · simp only [Array.modify, Array.modifyM, h, ↓reduceDIte,
+      Array.set!_eq_setIfInBounds, Array.setIfInBounds]; rfl
 
 /-! ## 1. Single-byte lemmas -/
 
@@ -98,6 +122,22 @@ def markBytes (b : ByteArray) (off : Nat) (w : MemWidth) (x : UInt8) : ByteArray
   | .b8 =>
     (((((((b.set! off x).set! (off + 1) x).set! (off + 2) x).set! (off + 3) x).set! (off + 4) x).set!
       (off + 5) x).set! (off + 6) x).set! (off + 7) x
+
+/-- The evaluator writes Boolean marks. Replicate the byte across a word to take the
+    same slab store as the data, retaining bytewise behavior for other marker values. -/
+def markBytesFast (b : ByteArray) (off : Nat) (w : MemWidth) (x : UInt8) : ByteArray :=
+  if x = 0 then writeBytesLE b off w 0
+  else if x = 1 then writeBytesLE b off w 0x0101010101010101
+  else markBytes b off w x
+
+@[csimp] theorem markBytes_eq_fast : @markBytes = @markBytesFast := by
+  funext b off w x
+  unfold markBytesFast
+  split
+  · subst x; cases w <;> rfl
+  split
+  · subst x; cases w <;> rfl
+  · rfl
 
 @[simp] theorem markBytes_size (b : ByteArray) (off : Nat) (w : MemWidth) (x : UInt8) :
     (markBytes b off w x).size = b.size := by
@@ -453,9 +493,8 @@ def storeAtAllFast (m : GuestMem) (loc : SlotLoc) (off : Nat) (w : MemWidth) (va
   | .ext idx =>
     match m with
     | ⟨ro, st, hp, inp, ext⟩ =>
-      let r := ext[idx]!
-      if r.writable then
-        some ⟨ro, st, hp, inp, ext.set! idx { r with data := writeBytesLE r.data off w val }⟩
+      if ext[idx]!.writable then
+        some ⟨ro, st, hp, inp, ext.modify idx fun r => { r with data := writeBytesLE r.data off w val }⟩
       else none
 
 @[csimp] theorem storeAtAll_eq_fast : @storeAtAll = @storeAtAllFast := by
@@ -465,7 +504,7 @@ def storeAtAllFast (m : GuestMem) (loc : SlotLoc) (off : Nat) (w : MemWidth) (va
     exact congrFun (congrFun (congrFun (congrFun (congrFun storeAt_eq_fast m) rid) off) w) val
   | ext idx =>
     obtain ⟨ro, st, hp, inp, ext⟩ := m
-    rfl
+    simp only [storeAtAll, storeAtAllFast, modify_eq_set_bang]
 
 theorem findExtRegionIdx_empty (vaddr len : UInt64) :
     findExtRegionIdx #[] vaddr len = none := by
@@ -738,6 +777,8 @@ theorem RegionRel.store_diff {mk : ByteArray} {a t : MemRegion} (h : RegionRel m
           writeBytesLE_get!_out t.data off w vt i (by omega)]
       exact h.bytes i hi hm
 
+#trjitt_verify_axioms markBytes_eq_fast
+#trjitt_verify_axioms readRegionBytes_eq_fast
 #trjitt_verify_axioms storeAt_eq_fast
 #trjitt_verify_axioms storeAtAll_eq_fast
 #trjitt_verify_axioms loadWithCfg_eq_locate

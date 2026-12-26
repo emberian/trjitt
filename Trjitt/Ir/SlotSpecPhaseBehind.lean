@@ -116,7 +116,7 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
   have hte : env.template.mem.extRegions = #[] :=
     Array.eq_empty_of_size_eq_zero (by rw [← hm.mem.extSize, hste]; rfl)
   have hrel : PrefixRel (env.marks.onlyInput r.state) (reentryState st r.state cu) r.state := by
-    refine ⟨rfl, ⟨by rw [huf]; rfl, by rw [huf]; rfl, fun i hi => by rw [huf] at hi; exact absurd hi (Nat.not_lt_zero _)⟩, ⟨rfl, by rw [g3]; decide, rfl, fun _ _ => rfl⟩,
+    refine ⟨rfl, ⟨by rw [huf]; rfl, by rw [huf]; rfl, fun i hi => by rw [huf] at hi; exact absurd hi (Nat.not_lt_zero _)⟩, ⟨rfl, by rw [g3]; decide, by change 11 ≤ 16; decide, fun _ _ => rfl⟩,
       ⟨⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩, by rw [hui]; exact hm.mem.input,
        ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩, hm.mem.rodata.trans hro.symm,
        by show st.mem.extRegions.size = r.state.mem.extRegions.size; rw [hste, hue],

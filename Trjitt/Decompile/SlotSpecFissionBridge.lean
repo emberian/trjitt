@@ -404,7 +404,7 @@ theorem aluW_eval {ver : Version} {w32 imm : Bool} {op : AluOp} {a b c : W} (h :
     c.eval M = (Sym.evalAlu ver w32 imm op (a.eval M) (b.eval M)).getD 0 := by
   unfold aluW at h
   unfold Sym.evalAlu
-  cases w32 <;> cases op <;> simp only [Bool.false_eq_true, if_true, if_false, reduceCtorEq] at h ⊢ <;>
+  cases w32 <;> cases op <;> simp only [Bool.false_eq_true, ite_true, ite_false, reduceCtorEq] at h ⊢ <;>
     (try split at h) <;> (try (cases h; done)) <;> injection h with h <;> subst h <;>
     simp_all [W.eval, BinOp.eval, UnOp.eval, evalAlu64, evalAlu32, ext32] <;> cases imm <;> (try simp_all) <;>
     cases he : ver.explicitSignExt <;> simp_all [sext, UnOp.eval, BinOp.eval, W.eval]
@@ -932,8 +932,8 @@ def guards (env : SlotEnv) (st : VmState) : Bool :=
   let t := env.template
   let T := env.marks
   decide (st.pc = t.pc) && decide (st.frames.size = 0) && decide (t.frames.size = 0) && decide (T.fm.size = 0) &&
-  decide (st.regs.size = t.regs.size) && decide (11 ≤ t.regs.size) && decide (T.regs.size = 16) &&
-  allBelow (fun r => T.regs.get! r != 0 || st.regs[r]! == t.regs[r]!) 256 &&
+  decide (st.regs.size = t.regs.size) && decide (t.regs.size = 11) && decide (11 ≤ T.regs.size) &&
+  allBelow (fun r => T.regs.get! r != 0 || st.regs[r]! == t.regs[r]!) 11 &&
   regionB T.stack st.mem.stack t.mem.stack && regionB T.input st.mem.input t.mem.input && regionB T.heap st.mem.heap t.mem.heap &&
   (decide (st.mem.rodata.vaddr = t.mem.rodata.vaddr) && decide (st.mem.rodata.data = t.mem.rodata.data) &&
     st.mem.rodata.writable == t.mem.rodata.writable) &&
@@ -943,10 +943,12 @@ def guards (env : SlotEnv) (st : VmState) : Bool :=
 theorem guards_sound {env : SlotEnv} {st : VmState} (h : guards env st = true) : env.Matches st := by
   simp only [guards, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, ⟨⟨r1, r2⟩, r3⟩⟩, h13⟩, h14⟩, h15⟩ := h
-  refine ⟨h1, ⟨by rw [h2, h3], by rw [h4, h3], fun i hi => absurd hi (by omega)⟩, ⟨h5, h6, h7, fun r hr => ?_⟩, ?_⟩
-  · have := allBelow_spec _ _ h8 r.toNat r.toNat_lt
-    unfold Marks.reg at hr
-    simpa [hr] using this
+  refine ⟨h1, ⟨by rw [h2, h3], by rw [h4, h3], fun i hi => absurd hi (by omega)⟩, ⟨h5, Nat.le_of_eq h6.symm, h7, fun r hr => ?_⟩, ?_⟩
+  · by_cases hi : r.toNat < 11
+    · have := allBelow_spec _ _ h8 r.toNat hi
+      unfold Marks.reg at hr
+      simpa [hr] using this
+    · rw [getElem!_neg st.regs r.toNat (by omega), getElem!_neg env.template.regs r.toNat (by omega)]
   · refine ⟨regionB_sound h9, regionB_sound h10, regionB_sound h11, ?_, h13, h14, fun i hi => regionB_sound (allBelow_spec _ _ h15 i hi)⟩
     cases hs : st.mem.rodata; cases ht : env.template.mem.rodata
     rw [hs, ht] at r1 r2 r3
@@ -1002,6 +1004,7 @@ end Batch
 
 end Trjitt.Decompile.SlotSpecFission
 
+#trjitt_verify_axioms Trjitt.Decompile.SlotSpecFission.guards_sound
 #trjitt_verify_axioms Trjitt.Decompile.SlotSpecFission.chkTree_sound
 #trjitt_verify_axioms Trjitt.Decompile.SlotSpecFission.Leaf.sound
 #trjitt_verify_axioms Trjitt.Decompile.SlotSpecFission.hostOk_builtin

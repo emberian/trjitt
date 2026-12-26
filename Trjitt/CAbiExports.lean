@@ -1222,11 +1222,12 @@ def specializeSlotExtCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt3
           if bytes.isEmpty then (info, out, (((-7 : Int64)).toUInt64, ByteArray.empty))
           else (info, out, (0, bytes))
 
-/-! ## Sub-millisecond pool- & user-general prefix specializer (`Trjitt.Ir.SlotSpecFast`) -/
+/-! ## Prepared pool- & user-general prefix specializer (`Trjitt.Ir.SlotSpecFast`) -/
 
-/-- Pre-lifted program bundle cached once per ELF/bytecode load for `< 0.4 ms` `planSparseFastPrefix`. -/
+/-- Lifted program and checked prefix data cached once per program load. -/
 structure PreppedSlotProg where
   ir1      : PackedIrProg
+  prepared : Option (Trjitt.Ir.SlotSpecFast.PreparedPrefix ir1)
   lazyIr   : PackedIrProg
   frameUse : UInt32
   sbpfVer  : UInt32
@@ -1262,7 +1263,7 @@ private def encodeSparseFastPlan (sp : Trjitt.Ir.SlotSpecFast.SparseFastPlan) : 
     b := encodeRegionPatches idx.toUInt32 (sp.extPatches[idx]!) b
   return b
 
-/-- Verify and lift `code` once per ELF/bytecode load for repeated sub-millisecond `fastPrefixCAbi` calls. -/
+/-- Verify and lift `code` once per ELF/bytecode load for repeated `fastPrefixCAbi` calls. -/
 @[export trjitt_cabi_prepare_slot_prog]
 def prepareSlotProgCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
     (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) :
@@ -1278,7 +1279,7 @@ def prepareSlotProgCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
       else
         let ir1 := DirectEntries.specialize.run ir0
         let fu := Trjitt.FrameUse.frameUse ver code
-        (0, some ⟨ir1, lazyIr, fu, sbpfVer⟩)
+        (0, some ⟨ir1, Trjitt.Ir.SlotSpecFast.preparePrefix ir1, lazyIr, fu, sbpfVer⟩)
     | .error e, _ => ((verifyErrorToCode e).toUInt64, none)
     | _, .error e => ((verifyErrorToCode e).toUInt64, none)
 
@@ -1296,11 +1297,12 @@ def prepareSlotProgWithRegistriesCAbi (code : ByteArray) (startPc : UInt64) (sbp
 
 /-- Compile contiguous position-independent native machine code for `pruneResumeBase prog.ir1 resumePc`
     (overwriting unreachable non-`.empty`/non-`.lddw` slots with `.exit` whenever no indirect `callReg`
-    is reachable from `resumePc`, preserving `OpHeads`/`TargetIrWf` across x86-64 and ARM64; otherwise
+    is reachable from `resumePc`, otherwise
     falling back to `resumeBase prog.ir1 resumePc` with full `.pc_table`). -/
 @[export trjitt_cabi_fast_prefix_resume_code]
 def fastPrefixResumeCodeCAbi (prog : PreppedSlotProg) (resumePc : UInt64)
     (arch : UInt32) (quick : UInt8) : UInt64 × ByteArray :=
+  if resumePc.toNat ≥ prog.ir1.numSlots then (((-1 : Int64)).toUInt64, ByteArray.empty) else
   let r0 := Trjitt.Ir.SlotSpecFast.pruneResumeBase prog.ir1 resumePc.toNat
   let preset : OptPreset := if quick != 0 then .quick else .full
   let rOpt := preset.pass.run r0
@@ -1308,13 +1310,13 @@ def fastPrefixResumeCodeCAbi (prog : PreppedSlotProg) (resumePc : UInt64)
   if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
   else (0, bytes)
 
-/-- Sub-millisecond pool- & user-general sparse prefix specializer over a pre-lifted `PreppedSlotProg`
+/-- Pool- & user-general sparse prefix specializer over a pre-lifted `PreppedSlotProg`
     (supporting both flat `input` and direct-mapped `extBlob`, with zero `OptPreset.full` / `codeFor`
     whole-program re-compilation and zero `CallsLand` premise). -/
 @[export trjitt_cabi_fast_prefix]
 def fastPrefixCAbi (prog : PreppedSlotProg)
     (regs rodata stack heap input mask extBlob cpiMask sysvars : ByteArray) (rodataVaddr : UInt64)
-    (writable : UInt8) (maxSteps flags : UInt32) :
+    (writable : UInt8) (maxSteps flags maxLog : UInt32) :
     Array UInt64 × (ByteArray × ByteArray) × PackedIrProg :=
   let fail := fun (rc : Int64) =>
     (#[0, rc.toUInt64], (ByteArray.empty, ByteArray.empty), prog.lazyIr)
@@ -1338,17 +1340,14 @@ def fastPrefixCAbi (prog : PreppedSlotProg)
       let M := Trjitt.Ir.SlotSpec.SysModel.only (slotAllow flags (!cpiMask.isEmpty))
         (Trjitt.Ir.SlotSpec.hostModel host cpiMask)
       let allow := if flags &&& 16 != 0 then slotAllow flags false else fun _ => false
-      match Trjitt.Ir.SlotSpecFast.planSparseFastPrefix host allow M env ir1 with
+      match prog.prepared.bind (fun pp =>
+          Trjitt.Ir.SlotSpecFast.planPrepared pp host allow M env maxLog.toNat) with
       | none =>
         let info : Array UInt64 := #[
           0, 0, ir1.entryPc.toUInt64, 0, ir1.numSlots.toUInt64, 0, 0] ++
           (Array.range 11).map (fun i => template.regs[i]!)
         (info, (ByteArray.empty, ByteArray.empty), prog.lazyIr)
-      | some (_, sp) =>
-        let (log, nCalls) :=
-          Trjitt.Ir.SlotSpecialize.skippedCalls host allow M
-            (Trjitt.Ir.SlotSpecialize.openBase ir1) sp.steps
-            ⟨template, env.marks, .start template env.marks, 0⟩ (ByteArray.empty, 0)
+      | some (sp, log, nCalls) =>
         let patchBlob := encodeSparseFastPlan sp
         let resumeLazy : PackedIrProg :=
           { prog.lazyIr with entryPc := sp.resumePc, leaders := prog.lazyIr.leaders.set sp.resumePc }

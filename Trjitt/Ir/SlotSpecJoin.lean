@@ -218,7 +218,7 @@ theorem RegsRel.join {Ta Tb : Marks} {ta tb : Array UInt64} (T : Marks) (ha : ta
     (hb : tb.size = 11) (hma : Ta.regs.size = 16)
     (hT : T.regs = joinRegs ta tb Tb.regs 11 Ta.regs) :
     (∀ a, RegsRel Ta a ta → RegsRel T a ta) ∧ (∀ a, RegsRel Tb a tb → RegsRel T a ta) := by
-  have hsz : T.regs.size = 16 := by rw [hT, joinRegs_size]; exact hma
+  have hsz : 11 ≤ T.regs.size := by rw [hT, joinRegs_size, hma]; decide
   have hreg : ∀ (U : Marks) (r : Reg), U.reg r = false ↔ U.regs.get! r.toNat = 0 := by
     intro U r; simp [Marks.reg]
   have key : ∀ r : Reg, T.reg r = false → r.toNat < 11 →

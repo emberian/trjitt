@@ -787,7 +787,7 @@ theorem SlotEnv.matches_ofExtRegions (template st : VmState) (inputMask : ByteAr
   dsimp only
   refine ⟨hpc, ?_, ?_, ?_⟩
   · refine ⟨by rw [hfr, htfr], by rw [htfr]; rfl, fun i hi => by rw [htfr] at hi; exact absurd hi (Nat.not_lt_zero _)⟩
-  · refine ⟨by rw [hregs], hrwf, Array.size_replicate, fun r _ => by rw [hregs]⟩
+  · refine ⟨by rw [hregs], hrwf, by change 11 ≤ (Array.replicate 16 (0 : UInt8)).size; simp, fun r _ => by rw [hregs]⟩
   · refine ⟨?_, hinp, ?_, hro, hextSz, hmkSz, hext⟩
     · rw [hstack]; exact ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩
     · rw [hheap]; exact ⟨rfl, rfl, rfl, Array.size_replicate, fun _ _ _ => rfl⟩

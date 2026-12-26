@@ -1300,6 +1300,13 @@ def prepareSlotProgWithRegistriesCAbi (code : ByteArray) (startPc : UInt64) (sbp
     let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
     prepareSlotProgCAbi resolved startPc sbpfVer textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
 
+/-- The x86 tier starts with exactly the lazy program already checked during preparation.
+    Return its *resolved* frame use without exposing the layout of `PreppedSlotProg` to C.
+    A registry-aware resume still uses the conservative analysis of the original text. -/
+@[export trjitt_cabi_slot_lazy]
+def slotLazyCAbi (prog : PreppedSlotProg) : PackedIrProg × UInt32 :=
+  (prog.lazyIr, prog.frameUse)
+
 /-- Compile contiguous position-independent native machine code for `pruneResumeBase prog.ir1 resumePc`
     (overwriting unreachable non-`.empty`/non-`.lddw` slots with `.exit` whenever no indirect `callReg`
     is reachable from `resumePc`, otherwise

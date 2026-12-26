@@ -1843,6 +1843,62 @@ static void check_recorded_runs(void) {
     if (!g_prefix_runs || !g_phased_runs) fail("no residual of one kind ran a recorded call to its end");
 }
 
+/* All masked bytes have the same value in the template. Each pair trades places, so the
+ * provenance changes even though neither the bytes nor the mask do. Snapshot both sources
+ * before either store, on both sides of the inline staging limit. The final internal call
+ * uses a registry key, and the prefix must still run after the slot handle is dropped. */
+static void check_staged_swaps(unsigned pairs) {
+    uint8_t text[(4 * 17 + 4) * 8] = {0}, data[17 * 16] = {0}, mask[sizeof(data)];
+    const uint32_t key = 0x11223344U;
+    const uint32_t functions[] = { key, 4U * pairs + 2U };
+    const uint32_t syscalls[] = { HASH_SOL_LOG };
+    const size_t len = pairs * 16U;
+    memset(mask, 1, len);
+    for (unsigned i = 0; i < pairs; i++) {
+        uint8_t *p = text + 32U * i;
+        uint16_t lo = (uint16_t)(16U * i), hi = lo + 8U;
+        p[0]  = 0x79; p[1]  = 0x12; wr_u16(p + 2,  lo);  /* r2 = [r1+lo] */
+        p[8]  = 0x79; p[9]  = 0x13; wr_u16(p + 10, hi);  /* r3 = [r1+hi] */
+        p[16] = 0x7b; p[17] = 0x31; wr_u16(p + 18, lo);  /* [r1+lo] = r3 */
+        p[24] = 0x7b; p[25] = 0x21; wr_u16(p + 26, hi);  /* [r1+hi] = r2 */
+    }
+    uint8_t *tail = text + 32U * pairs;
+    tail[0] = 0x85; wr_u32(tail + 4, key);
+    tail[8] = 0x95;
+    tail[16] = 0xb7; wr_u32(tail + 20, 23U); /* return 23 */
+    tail[24] = 0x95;
+
+    TrjittSlotProg *sp = NULL;
+    TrjittFastPrefix *fp = NULL;
+    TrjittFastPrefixInfo info;
+    TrjittNativeCtx ctx = {0};
+    ctx.regs[1] = MM_INPUT;
+    ctx.regs[10] = MM_STACK + 4096U;
+    ctx.stack_ptr = ctx.stack_wptr = xcalloc(STACK_CAP);
+    ctx.stack_len = ctx.stack_wlen = STACK_CAP;
+    ctx.input_ptr = ctx.input_wptr = data;
+    ctx.input_len = ctx.input_wlen = len;
+    ctx.cu = CU_LIMIT;
+    trjitt_host_guess_regions(&ctx);
+    int64_t rc = trjitt_slot_prog_prepare_with_registries(text, (4U * pairs + 4U) * 8U,
+        0, 0, NULL, syscalls, 1, functions, 1, &sp);
+    if (!rc) rc = trjitt_slot_prog_fast_prefix(sp, &ctx, mask, NULL, NULL, &info, &fp);
+    trjitt_slot_prog_free(sp);
+    if (rc || !info.ok || info.resume_pc != 4U * pairs + 1U || info.n_mem_patches != 2U * pairs) {
+        fail("plan %zu-byte masked swap, rc=%" PRId64, len, rc);
+    } else {
+        for (unsigned i = 0; i < len; i++) data[i] = (uint8_t)i;
+        rc = trjitt_fast_prefix_exec(fp, &ctx);
+        if (rc || ctx.exit_code || ctx.regs[0] != 23U || ctx.cu != CU_LIMIT - (4 * pairs + 4))
+            fail("execute %zu-byte masked swap, rc=%" PRId64, len, rc);
+        for (unsigned i = 0; i < len; i++) {
+            if (data[i] != (uint8_t)(i ^ 8U)) { fail("masked swap at byte %u of %zu", i, len); break; }
+        }
+    }
+    trjitt_fast_prefix_free(fp);
+    free(ctx.stack_ptr);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 3 && strcmp(argv[1], "--recorded") == 0) {
@@ -1874,6 +1930,8 @@ int main(int argc, char **argv) {
         fail("Murmur3-32 self-check");
     }
 
+    check_staged_swaps(16);
+    check_staged_swaps(17);
     run_envelope("spl_token.so/TransferChecked", "corpus/mainnet/spl_token.so", 0, 0);
     run_envelope("spl_token_2022.so/TransferChecked+TransferFeeConfig",
                  "corpus/mainnet/spl_token_2022.so", 1, 1);

@@ -542,11 +542,12 @@ theorem agree_sound {I : ByteArray} {st su : VmState} {s u : PackedIrState} {a b
 
 /-! ## 3. Where the two begin -/
 
-/-- Before the first operation only the marked bytes of `input` and `extRegions` have sources, each its own. -/
+/-- Before the first operation only the marked bytes of `input` and `extRegions` have sources, each its own.
+    Stack and heap carry an implicit zero suffix (see `putSrc_pad_getD`). -/
 def Prov.start (t : VmState) (T : Marks) : Prov where
   regs := Array.replicate 11 #[]
-  stack := Array.replicate t.mem.stack.data.size 0
-  heap := Array.replicate t.mem.heap.data.size 0
+  stack := #[]
+  heap := #[]
   input := (Array.range t.mem.input.data.size).map fun i => if T.input.get! i = 0 then 0 else 257 + i
   ext := (Array.range t.mem.extRegions.size).map fun idx =>
     let base := extSrcBase t.mem idx
@@ -577,8 +578,8 @@ termination_by m.extRegions.size - idx
     zero closure calls, zero `O(k²)` `extSrcBase` recomputation). -/
 def Prov.startFast (t : VmState) (T : Marks) : Prov where
   regs := Array.replicate 11 #[]
-  stack := Array.replicate t.mem.stack.data.size 0
-  heap := Array.replicate t.mem.heap.data.size 0
+  stack := #[]
+  heap := #[]
   input := initMarkedSrcFast T.input 257 t.mem.input.data.size
   ext := initExtSrcLoop t.mem T.ext 0 t.mem.input.data.size (Array.emptyWithCapacity t.mem.extRegions.size)
 
@@ -685,15 +686,14 @@ private theorem initExtSrcLoop_eq (m : GuestMem) (extMks : Array ByteArray) :
 
 theorem Copy.startAll {t s : VmState} {T : Marks} (hm : MemRel T s.mem t.mem) (hf : s.frames.size = 0) :
     Copy (.start t T) (srcBytes s.mem) s := by
-  have z : ∀ n i : Nat, (Array.replicate n 0).getD i 0 = 0 := fun n i => by
-    rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]; split <;> rfl
+  have z : ∀ i : Nat, (#[] : Array Nat).getD i 0 = 0 := fun i => by simp [Array.getD_eq_getD_getElem?]
   refine ⟨fun r _ i _ => ?_, fun i _ => ?_, fun i _ => ?_, fun i hi => ?_, hf.symm, fun k hk => by omega, fun idx hidx i hi => ?_⟩
   · have : (Prov.start t T).regs.getD r #[] = #[] := by
       show (Array.replicate 11 #[]).getD r #[] = _
       rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]; split <;> rfl
     rw [this]; exact SrcOk.none
-  · show SrcOk _ ((Array.replicate _ 0).getD i 0) _; rw [z]; exact SrcOk.none
-  · show SrcOk _ ((Array.replicate _ 0).getD i 0) _; rw [z]; exact SrcOk.none
+  · show SrcOk _ ((#[] : Array Nat).getD i 0) _; rw [z]; exact SrcOk.none
+  · show SrcOk _ ((#[] : Array Nat).getD i 0) _; rw [z]; exact SrcOk.none
   · show SrcOk _ (((Array.range _).map _).getD i 0) _
     rw [Array.getD_eq_getD_getElem?, Array.getElem?_map, Array.getElem?_range]
     split
@@ -722,15 +722,14 @@ theorem Copy.startAll {t s : VmState} {T : Marks} (hm : MemRel T s.mem t.mem) (h
 
 theorem Copy.start {t s : VmState} {T : Marks} (hf : s.frames.size = 0) (he : s.mem.extRegions = #[]) :
     Copy (.start t T) s.mem.input.data s := by
-  have z : ∀ n i : Nat, (Array.replicate n 0).getD i 0 = 0 := fun n i => by
-    rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]; split <;> rfl
+  have z : ∀ i : Nat, (#[] : Array Nat).getD i 0 = 0 := fun i => by simp [Array.getD_eq_getD_getElem?]
   refine ⟨fun r _ i _ => ?_, fun i _ => ?_, fun i _ => ?_, fun i _ => ?_, hf.symm, fun k hk => by omega, fun idx hidx => by rw [he] at hidx; exact absurd hidx (Nat.not_lt_zero _)⟩
   · have : (Prov.start t T).regs.getD r #[] = #[] := by
       show (Array.replicate 11 #[]).getD r #[] = _
       rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]; split <;> rfl
     rw [this]; exact SrcOk.none
-  · show SrcOk _ ((Array.replicate _ 0).getD i 0) _; rw [z]; exact SrcOk.none
-  · show SrcOk _ ((Array.replicate _ 0).getD i 0) _; rw [z]; exact SrcOk.none
+  · show SrcOk _ ((#[] : Array Nat).getD i 0) _; rw [z]; exact SrcOk.none
+  · show SrcOk _ ((#[] : Array Nat).getD i 0) _; rw [z]; exact SrcOk.none
   · show SrcOk _ (((Array.range _).map _).getD i 0) _
     rw [Array.getD_eq_getD_getElem?, Array.getElem?_map, Array.getElem?_range]
     split

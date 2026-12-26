@@ -391,6 +391,8 @@ typedef struct {
     uint64_t entry_pc;
     uint32_t sbpf_ver, arch;
     int elf, configured;
+    uint32_t frame_use;
+    int frame_use_known; /* slot preparation has already checked this text */
     TrjittHostConfig cfg;
 } CabiInput;
 
@@ -1468,8 +1470,9 @@ static int64_t cabi_compile_to_gen(
     uint32_t w = (workers < 1U) ? 1U : workers;
     lean_object *res;
     if (!in.elf && __atomic_load_n(&owner->active_gen, __ATOMIC_ACQUIRE) == NULL) {
-        cabi_set_frame_need(owner, cabi_frame_use(in.sbpf_ver, in.bytes, in.functions != NULL),
-                            (in.configured || in.syscalls) ? &in.cfg : NULL);
+        uint32_t use = in.frame_use_known ? in.frame_use
+                                          : cabi_frame_use(in.sbpf_ver, in.bytes, in.functions != NULL);
+        cabi_set_frame_need(owner, use, (in.configured || in.syscalls) ? &in.cfg : NULL);
     }
     if (in.elf) {
         res = trjitt_cabi_compile_elf_preset_workers(w, quick, in.bytes, in.arch);
@@ -3519,6 +3522,7 @@ extern lean_obj_res trjitt_cabi_prepare_slot_prog_with_registries(
     lean_obj_arg code, uint64_t start_pc, uint32_t sbpf_ver,
     uint64_t text_vaddr, uint32_t max_call_depth, uint32_t stack_frame_size,
     uint8_t enable_stack_frame_gaps, lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs);
+extern lean_obj_res trjitt_cabi_slot_lazy(lean_obj_arg prog);
 extern lean_obj_res trjitt_cabi_fast_prefix_resume_code(
     lean_obj_arg prog, uint64_t resume_pc, uint32_t arch, uint8_t quick);
 
@@ -3550,11 +3554,16 @@ struct TrjittFastPrefix {
     uint32_t      n_reg_patches;
     FastMemPatch *mem_patches;
     uint32_t      n_mem_patches;
+    size_t        need_stage;
     uint8_t      *const_pool;
     uint64_t      const_pool_len;
     CabiCodeObj  *resume_obj;
     CabiCodeObj  *base_obj;
 };
+
+static inline int cabi_needs_stage(const FastMemPatch *p) {
+    return p->kind == 2U && p->dst_tag != 0xFFFFFFFDU && p->dst_tag != 0xFFFFFFFEU;
+}
 
 static uint32_t cabi_rd_u32_le(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -3565,7 +3574,7 @@ static uint64_t cabi_rd_u64_le(const uint8_t *p) {
 }
 
 static int64_t cabi_lazy_obj_from_ir(
-    lean_object *lazy_ir, size_t slots, uint32_t frame_use,
+    lean_object *lazy_ir, size_t slots, uint32_t frame_use, uint8_t is_final,
     const TrjittHostConfig *cfg, CabiCodeObj **out
 ) {
     CabiCodeObj *obj  = (CabiCodeObj *)calloc(1U, sizeof(*obj));
@@ -3573,7 +3582,9 @@ static int64_t cabi_lazy_obj_from_ir(
     CabiLazy    *p    = (CabiLazy *)calloc(1U, sizeof(*p));
     LazyPage   **pages = (LazyPage **)calloc((slots + 255U) / 256U, sizeof(*pages));
     lean_object *ro   = lean_alloc_sarray(1, 0, 0);
-    if (!obj || !gen || !p || !pages || !ro || pthread_mutex_init(&p->lock, NULL) != 0) {
+    if (!obj || !gen || !p || !pages || !ro ||
+        !trjitt_wx_ptr_below_la48(lean_sarray_cptr(ro), lean_sarray_size(ro)) ||
+        pthread_mutex_init(&p->lock, NULL) != 0) {
         free(obj); free(gen); free(p); free(pages);
         if (ro) lean_dec_ref(ro);
         return -10;
@@ -3598,7 +3609,7 @@ static int64_t cabi_lazy_obj_from_ir(
     cabi_set_frame_need(obj, frame_use, cfg);
     __atomic_store_n(&obj->refcnt, 1U, __ATOMIC_RELAXED);
     gen->kind     = CABI_GEN_LAZY;
-    gen->is_final = 1U;
+    gen->is_final = is_final;
     gen->lazy     = p;
     gen->owner    = obj;
     obj->active_gen = gen;
@@ -3632,18 +3643,28 @@ static int64_t cabi_slot_prog_prepare_impl(
                                     ? cfg->stack_frame_size : 4096U;
     uint8_t  enable_gaps = (cfg != NULL && cfg->enable_stack_frame_gaps != 0U) ? 1U : 0U;
 
-    lean_object *text = trjitt_mk_lean_byte_array(code, (size_t)code_len);
-    uint32_t frame_use = cabi_frame_use(sbpf_ver, text, use_registries ? 1 : 0);
+    /* One owned copy of each host buffer. The Lean export consumes its references;
+     * the tier keeps the originals for later promotion, even after the slot is freed. */
+    CabiInput base_in = {
+        .bytes      = trjitt_mk_lean_byte_array(code, (size_t)code_len),
+        .syscalls   = use_registries ? cabi_mk_u32_le_byte_array(syscall_keys, syscall_keys_count) : NULL,
+        .functions  = use_registries ? cabi_mk_u32_le_byte_array(func_keys_and_pcs, func_pairs_count * 2ULL) : NULL,
+        .entry_pc   = entry_pc,
+        .sbpf_ver   = sbpf_ver,
+        .arch       = arch,
+        .configured = 1,
+    };
+    CabiInput slot = cabi_retain_input(&base_in);
     lean_object *res = use_registries
         ? trjitt_cabi_prepare_slot_prog_with_registries(
-              text, entry_pc, sbpf_ver, text_vaddr, max_call_depth, stack_frame_size, enable_gaps,
-              cabi_mk_u32_le_byte_array(syscall_keys, syscall_keys_count),
-              cabi_mk_u32_le_byte_array(func_keys_and_pcs, func_pairs_count * 2ULL))
+              slot.bytes, entry_pc, sbpf_ver, text_vaddr, max_call_depth, stack_frame_size, enable_gaps,
+              slot.syscalls, slot.functions)
         : trjitt_cabi_prepare_slot_prog(
-              text, entry_pc, sbpf_ver, text_vaddr, max_call_depth, stack_frame_size, enable_gaps);
+              slot.bytes, entry_pc, sbpf_ver, text_vaddr, max_call_depth, stack_frame_size, enable_gaps);
     int64_t status = (int64_t)lean_unbox_uint64(lean_ctor_get(res, 0));
     lean_object *opt = lean_ctor_get(res, 1);
     if (status != 0 || lean_is_scalar(opt)) {
+        cabi_drop_input_ptr(&base_in);
         lean_dec_ref(res);
         return status != 0 ? status : -10;
     }
@@ -3654,13 +3675,13 @@ static int64_t cabi_slot_prog_prepare_impl(
 
     TrjittSlotProg *sp = (TrjittSlotProg *)calloc(1U, sizeof(*sp));
     if (!sp) {
+        cabi_drop_input_ptr(&base_in);
         lean_dec_ref(prepped);
         return -10;
     }
     sp->prepped   = prepped;
     sp->entry_pc  = entry_pc;
     sp->arch      = arch;
-    sp->frame_use = frame_use;
     if (cfg != NULL) {
         sp->has_cfg = 1;
         sp->cfg     = *cfg;
@@ -3674,18 +3695,30 @@ static int64_t cabi_slot_prog_prepare_impl(
         };
     }
 
-    CabiInput base_in = {
-        .bytes      = trjitt_mk_lean_byte_array(code, (size_t)code_len),
-        .syscalls   = use_registries ? cabi_mk_u32_le_byte_array(syscall_keys, syscall_keys_count) : NULL,
-        .functions  = use_registries ? cabi_mk_u32_le_byte_array(func_keys_and_pcs, func_pairs_count * 2ULL) : NULL,
-        .entry_pc   = entry_pc,
-        .sbpf_ver   = sbpf_ver,
-        .arch       = arch,
-        .elf        = 0,
-        .configured = 1,
-        .cfg        = sp->cfg,
-    };
-    int64_t brc = cabi_compile(base_in, LEAN_SVM_MODE_TIERED, &sp->base_obj, NULL);
+    lean_inc_ref(prepped);
+    lean_object *lazy = trjitt_cabi_slot_lazy(prepped);
+    uint32_t resolved_use = lean_unbox_uint32(lean_ctor_get(lazy, 1));
+    /* The lazy base counts resolved internal calls. Resume and eager compilation
+     * count every raw CALL_IMM when a registry was supplied, even an empty one. */
+    sp->frame_use = use_registries ? cabi_frame_use(sbpf_ver, base_in.bytes, 1) : resolved_use;
+    base_in.cfg = sp->cfg;
+    int64_t brc;
+    if (arch == TRJITT_ARCH_X86_64) {
+        /* X64Lazy.verify sets numSlots to text.size / 8. Registry resolution preserves size. */
+        brc = cabi_lazy_obj_from_ir(lean_ctor_get(lazy, 0), (size_t)(code_len / 8U),
+                                    resolved_use, /*is_final=*/0U, &sp->cfg, &sp->base_obj);
+        if (brc != 0) {
+            cabi_drop_input_ptr(&base_in);
+        } else {
+            brc = cabi_attach_tier(sp->base_obj, base_in, PROMO_LAZY_IDLE);
+            if (brc != 0) cabi_code_obj_release(sp->base_obj);
+        }
+    } else {
+        base_in.frame_use = sp->frame_use;
+        base_in.frame_use_known = 1;
+        brc = cabi_compile(base_in, LEAN_SVM_MODE_TIERED, &sp->base_obj, NULL);
+    }
+    lean_dec_ref(lazy);
     if (brc != 0) {
         lean_dec_ref(sp->prepped);
         free(sp);
@@ -4029,12 +4062,17 @@ TRJITT_CABI_API int64_t trjitt_slot_prog_fast_prefix(
             return -10;
         }
         patch_bytes = n_reg_p;
-        for (uint32_t i = 0; i < fp->n_mem_patches; i++) patch_bytes += fp->mem_patches[i].len;
+        /* The plan is immutable after joining runs and splitting at frame gaps. */
+        for (uint32_t i = 0; i < fp->n_mem_patches; i++) {
+            const FastMemPatch *mp = &fp->mem_patches[i];
+            patch_bytes += mp->len;
+            if (cabi_needs_stage(mp)) fp->need_stage += (size_t)mp->len;
+        }
 
         int64_t rrc;
         if (prog->arch == TRJITT_ARCH_X86_64) {
             rrc = cabi_lazy_obj_from_ir(
-                lazy_ir, (size_t)total_slots, prog->frame_use,
+                lazy_ir, (size_t)total_slots, prog->frame_use, /*is_final=*/1U,
                 prog->has_cfg ? &prog->cfg : NULL, &fp->resume_obj);
         } else {
             rrc = cabi_compile_prepped_resume(prog, resume_pc, 1U, &fp->resume_obj);
@@ -4140,31 +4178,26 @@ TRJITT_CABI_API int64_t trjitt_fast_prefix_exec(const TrjittFastPrefix *fp, Trji
      * so `SparseFastPlan.apply` (which reads pre-patch `m0`) is preserved bit-exact. */
     uint8_t  inline_stage[256];
     uint8_t *heap_stage = NULL;
-    size_t   need_stage = 0U;
-    for (uint32_t i = 0; i < fp->n_mem_patches; i++) {
-        const FastMemPatch *mp = &fp->mem_patches[i];
-        if (mp->kind == 2U && mp->dst_tag != 0xFFFFFFFDU && mp->dst_tag != 0xFFFFFFFEU) {
-            need_stage += (size_t)mp->len;
-        }
-    }
     uint8_t *stage = inline_stage;
-    if (need_stage > sizeof(inline_stage)) {
-        heap_stage = (uint8_t *)malloc(need_stage);
+    if (fp->need_stage > sizeof(inline_stage)) {
+        heap_stage = (uint8_t *)malloc(fp->need_stage);
         if (!heap_stage) return -10;
         stage = heap_stage;
     }
     size_t soff = 0U;
-    for (uint32_t i = 0; i < fp->n_mem_patches; i++) {
-        const FastMemPatch *mp = &fp->mem_patches[i];
-        if (mp->kind == 2U && mp->dst_tag != 0xFFFFFFFDU && mp->dst_tag != 0xFFFFFFFEU) {
-            const uint8_t *sp = cabi_fast_src_ptr(ctx, mp->src_tag, mp->src_or_const_off, mp->len);
-            if (__builtin_expect(sp == NULL, 0)) {
-                free(heap_stage);
-                const TrjittHostProgram base_view = { .obj = fp->base_obj };
-                return cabi_exec_plain(&base_view, ctx);
+    if (fp->need_stage != 0U) {
+        for (uint32_t i = 0; i < fp->n_mem_patches; i++) {
+            const FastMemPatch *mp = &fp->mem_patches[i];
+            if (cabi_needs_stage(mp)) {
+                const uint8_t *sp = cabi_fast_src_ptr(ctx, mp->src_tag, mp->src_or_const_off, mp->len);
+                if (__builtin_expect(sp == NULL, 0)) {
+                    free(heap_stage);
+                    const TrjittHostProgram base_view = { .obj = fp->base_obj };
+                    return cabi_exec_plain(&base_view, ctx);
+                }
+                cabi_patch_copy(stage + soff, sp, mp->len);
+                soff += (size_t)mp->len;
             }
-            cabi_patch_copy(stage + soff, sp, mp->len);
-            soff += (size_t)mp->len;
         }
     }
 

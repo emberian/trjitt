@@ -354,6 +354,15 @@ def padZerosFast (a : Array Nat) (sz : Nat) : Array Nat :=
 theorem MemOk.pad {I : ByteArray} {a : Array Nat} {d : ByteArray} (h : MemOk I a d) (sz : Nat) :
     MemOk I (padZeros a sz) d := fun i hi => by rw [padZeros_getD]; exact h i hi
 
+/-- Memory provenance is zero outside the stored prefix. Padding through the last byte
+    written gives exactly the same observations as padding to the entire region. -/
+theorem putSrc_pad_getD (a : Array Nat) (o n : Nat) (f : Nat → Nat) (i : Nat) :
+    (putSrc (padZeros a (o + n)) o n f).getD i 0 =
+      if o ≤ i ∧ i < o + n then f (i - o) else a.getD i 0 := by
+  have := padZeros_size a (o + n)
+  rw [putSrc_getD, padZeros_getD]
+  split <;> split <;> first | rfl | omega
+
 def ensureExt (ext : Array (Array Nat)) (cnt : Nat) : Array (Array Nat) :=
   if ext.size < cnt then (Array.range cnt).map (fun k => ext.getD k #[]) else ext
 
@@ -396,9 +405,9 @@ def region (S : Prov) : MemRegionId → Array Nat
 
 def put (S : Prov) (rid : MemRegionId) (o n : Nat) (f : Nat → Nat) : Prov :=
   match rid with
-  | .stack => { S with stack := putSrc S.stack o n f }
-  | .input => { S with input := putSrc S.input o n f }
-  | .heap => { S with heap := putSrc S.heap o n f }
+  | .stack => { S with stack := putSrc (padZeros S.stack (o + n)) o n f }
+  | .input => { S with input := putSrc (padZeros S.input (o + n)) o n f }
+  | .heap => { S with heap := putSrc (padZeros S.heap (o + n)) o n f }
   | .rodata => S
 
 def loc (S : Prov) : SlotLoc → Array Nat
@@ -493,9 +502,9 @@ theorem Copy.store {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) {ri
     (hs : storeAt s.mem rid o w v = some m') (hb : o + w.bytes.toNat ≤ (getRegion s.mem rid).data.size) (hx : RegOk I x v) :
     Copy (S.put rid o w.bytes.toNat fun i => x.getD i 0) I { s with mem := m' } := by
   cases rid <;> simp only [storeAt] at hs
-  · split at hs <;> cases hs; exact ⟨h.regs, h.stack.store hb hx, h.heap, h.input, h.frSize, h.fr, h.ext⟩
-  · split at hs <;> cases hs; exact ⟨h.regs, h.stack, h.heap, h.input.store hb hx, h.frSize, h.fr, h.ext⟩
-  · split at hs <;> cases hs; exact ⟨h.regs, h.stack, h.heap.store hb hx, h.input, h.frSize, h.fr, h.ext⟩
+  · split at hs <;> cases hs; exact ⟨h.regs, (h.stack.pad _).store hb hx, h.heap, h.input, h.frSize, h.fr, h.ext⟩
+  · split at hs <;> cases hs; exact ⟨h.regs, h.stack, h.heap, (h.input.pad _).store hb hx, h.frSize, h.fr, h.ext⟩
+  · split at hs <;> cases hs; exact ⟨h.regs, h.stack, (h.heap.pad _).store hb hx, h.input, h.frSize, h.fr, h.ext⟩
   · cases hs
 
 theorem Copy.putExt {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s)
@@ -768,6 +777,7 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
   | _ => simp only [cstepOp] at h; cases h
 
 #trjitt_verify_axioms padZeros_eq_fast
+#trjitt_verify_axioms putSrc_pad_getD
 #trjitt_verify_axioms Prov.putExtAt_eq_fast
 #trjitt_verify_axioms Copy.step
 

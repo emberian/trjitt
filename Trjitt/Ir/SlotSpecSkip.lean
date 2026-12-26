@@ -59,38 +59,18 @@ theorem Copy.blitAll {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s)
     | input => exact h.input
     | heap  => exact h.heap
     | ext i => exact h.ext i hd
-  have hm : MemOk I (putSrc (padZeros (S.dst d) (d.region s.mem).data.size) o n f)
+  have hm (sz : Nat) : MemOk I (putSrc (padZeros (S.dst d) sz) o n f)
       (blitBytesSlice (d.region s.mem).data o src so n) := by
-    refine (hdst.pad (d.region s.mem).data.size).put (blitBytesSlice_size _ _ _ _ _) (fun k hk hi => ?_) fun i hi hn => ?_
+    refine (hdst.pad sz).put (blitBytesSlice_size _ _ _ _ _) (fun k hk hi => ?_) fun i hi hn => ?_
     · rw [blit_get! _ _ _ _ _ _ hs hb hi, ite_of_pos ⟨by omega, by omega⟩, Nat.add_sub_cancel_left]; exact hf k hk
     · rw [blit_get! _ _ _ _ _ _ hs hb hi, ite_of_not hn]
-  have hdrop : ∀ {a : Array Nat}, MemOk I (putSrc (padZeros a (d.region s.mem).data.size) o n f)
-      (blitBytesSlice (d.region s.mem).data o src so n) →
-      MemOk I (putSrc a o n f) (blitBytesSlice (d.region s.mem).data o src so n) := by
-    intro a hp j hj
-    have h1 := hp j hj
-    rw [blitBytesSlice_size] at hj
-    rw [putSrc_getD] at h1 ⊢
-    by_cases hr : o ≤ j ∧ j < o + n
-    · by_cases hlt : j < a.size
-      · rw [if_pos ⟨hr.1, hr.2, hlt⟩]
-        have hpz := padZeros_size a (d.region s.mem).data.size
-        rw [if_pos ⟨hr.1, hr.2, by omega⟩] at h1
-        exact h1
-      · rw [if_neg (fun hh => hlt hh.2.2)]
-        have h0 : a.getD j 0 = 0 := by
-          rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]; rfl
-        rw [h0]; exact SrcOk.none
-    · rw [if_neg (fun hh => hr ⟨hh.1, hh.2.1⟩)]
-      rw [if_neg (fun hh => hr ⟨hh.1, hh.2.1⟩), padZeros_getD] at h1
-      exact h1
   cases d with
-  | stack => exact ⟨h.regs, hdrop hm, h.heap, h.input, h.frSize, h.fr, h.ext⟩
-  | input => exact ⟨h.regs, h.stack, h.heap, hdrop hm, h.frSize, h.fr, h.ext⟩
-  | heap  => exact ⟨h.regs, h.stack, hdrop hm, h.input, h.frSize, h.fr, h.ext⟩
+  | stack => exact ⟨h.regs, hm (o + n), h.heap, h.input, h.frSize, h.fr, h.ext⟩
+  | input => exact ⟨h.regs, h.stack, h.heap, hm (o + n), h.frSize, h.fr, h.ext⟩
+  | heap  => exact ⟨h.regs, h.stack, hm (o + n), h.input, h.frSize, h.fr, h.ext⟩
   | ext idx =>
     simp only [Prov.putDst, htsz idx rfl]
-    exact h.putExt hd hm
+    exact h.putExt hd (hm _)
 
 theorem Copy.fillAll {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s)
     {mt : GuestMem} {d : SliceDst} (hd : d.Valid s.mem)
@@ -104,34 +84,17 @@ theorem Copy.fillAll {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s)
     | input => exact h.input
     | heap  => exact h.heap
     | ext i => exact h.ext i hd
-  have hm : MemOk I (putSrc (padZeros (S.dst d) (d.region s.mem).data.size) o n fun _ => 0)
+  have hm (sz : Nat) : MemOk I (putSrc (padZeros (S.dst d) sz) o n fun _ => 0)
       (fillBytes (d.region s.mem).data o n val) := by
-    refine (hdst.pad (d.region s.mem).data.size).put (fillBytes_size _ _ _ _) (fun _ _ _ => SrcOk.none) fun i _ hn => ?_
+    refine (hdst.pad sz).put (fillBytes_size _ _ _ _) (fun _ _ _ => SrcOk.none) fun i _ hn => ?_
     rw [fill_get!, ite_of_not fun hh => hn ⟨hh.1, hh.2.1⟩]
-  have hdrop : ∀ {a : Array Nat}, MemOk I (putSrc (padZeros a (d.region s.mem).data.size) o n fun _ => 0)
-      (fillBytes (d.region s.mem).data o n val) →
-      MemOk I (putSrc a o n fun _ => 0) (fillBytes (d.region s.mem).data o n val) := by
-    intro a hp j hj
-    have h1 := hp j hj
-    rw [fillBytes_size] at hj
-    rw [putSrc_getD] at h1 ⊢
-    by_cases hr : o ≤ j ∧ j < o + n
-    · by_cases hlt : j < a.size
-      · rw [if_pos ⟨hr.1, hr.2, hlt⟩]; exact SrcOk.none
-      · rw [if_neg (fun hh => hlt hh.2.2)]
-        have h0 : a.getD j 0 = 0 := by
-          rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]; rfl
-        rw [h0]; exact SrcOk.none
-    · rw [if_neg (fun hh => hr ⟨hh.1, hh.2.1⟩)]
-      rw [if_neg (fun hh => hr ⟨hh.1, hh.2.1⟩), padZeros_getD] at h1
-      exact h1
   cases d with
-  | stack => exact ⟨h.regs, hdrop hm, h.heap, h.input, h.frSize, h.fr, h.ext⟩
-  | input => exact ⟨h.regs, h.stack, h.heap, hdrop hm, h.frSize, h.fr, h.ext⟩
-  | heap  => exact ⟨h.regs, h.stack, hdrop hm, h.input, h.frSize, h.fr, h.ext⟩
+  | stack => exact ⟨h.regs, hm (o + n), h.heap, h.input, h.frSize, h.fr, h.ext⟩
+  | input => exact ⟨h.regs, h.stack, h.heap, hm (o + n), h.frSize, h.fr, h.ext⟩
+  | heap  => exact ⟨h.regs, h.stack, hm (o + n), h.input, h.frSize, h.fr, h.ext⟩
   | ext idx =>
     simp only [Prov.putDst, htsz idx rfl]
-    exact h.putExt hd hm
+    exact h.putExt hd (hm _)
 
 theorem MemRel.hostAligned_eq {T : Marks} {a t : GuestMem} (h : MemRel T a t) (c : SyscallCfg) (vaddr len : UInt64) (n : Nat) :
     hostAligned c a vaddr len n = hostAligned c t vaddr len n := by

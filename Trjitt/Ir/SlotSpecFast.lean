@@ -340,9 +340,9 @@ def scanFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P 
 
 /-- Every initially marked input or external byte has its own source. Only stack and
     heap marks can be uncovered at entry, and both masks start clear in the C ABI. -/
-private def discover (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv)
+private def discover (initial : Prov) (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv)
     (opened : PackedIrProg) (topLevelOnly : Bool) (maxLog : Option Nat) (missing : Nat) :=
-  let init : Trail := ⟨env.template, env.marks, .start env.template env.marks, 0⟩
+  let init : Trail := ⟨env.template, env.marks, initial, 0⟩
   scanFastPrefix c allow M opened topLevelOnly maxLog env.maxSteps 0 missing 0 init none
 
 /-- Check a `FastPrefixPlan` without cached program facts: `P` has valid
@@ -366,7 +366,7 @@ def planFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel)
     (env : SlotEnv) (P : PackedIrProg) (topLevelOnly : Bool := true) : Option FastPrefixPlan :=
   let T := env.marks
   let missing := missingBytes T.stack #[] 0 T.stack.size + missingBytes T.heap #[] 0 T.heap.size
-  (discover c allow M env (openBase P) topLevelOnly none missing).bind
+  (discover (.start env.template env.marks) c allow M env (openBase P) topLevelOnly none missing).bind
     (evalFastPrefix c allow M env P topLevelOnly)
 
 /-! ## 3. Mechanized Soundness (Zero `CallsLand` Premise, Full `extRegions` Generality) -/
@@ -606,7 +606,7 @@ def stepRegionPatchSym (mTmpl : GuestMem) (sym : ByteArray × Array Nat × MemRe
   | .constRun dstOff bs =>
     if decide (mk.size = tmpl.data.size) && decide (dstOff + bs.size ≤ tmpl.data.size) then
       some (fillBytes mk dstOff bs.size 0,
-            putSrc (padZeros src tmpl.data.size) dstOff bs.size (fun _ => 0),
+            putSrc (padZeros src (dstOff + bs.size)) dstOff bs.size (fun _ => 0),
             { tmpl with data := blitBytesSlice tmpl.data dstOff bs 0 bs.size })
     else none
   | .copyRun dstOff sl so len =>
@@ -614,7 +614,7 @@ def stepRegionPatchSym (mTmpl : GuestMem) (sym : ByteArray × Array Nat × MemRe
        decide (so + len ≤ (sl.data mTmpl).size) && decide (dstOff + len ≤ tmpl.data.size) then
       let start := 257 + sl.base mTmpl + so
       some (fillBytes mk dstOff len 1,
-            putSrc (padZeros src tmpl.data.size) dstOff len (fun k => start + k),
+            putSrc (padZeros src (dstOff + len)) dstOff len (fun k => start + k),
             tmpl)
     else none
 
@@ -638,7 +638,7 @@ theorem stepRegionPatchSym_sound {T0 : Marks} {m0 mTmpl : GuestMem} (hm0 : MemRe
     · exact hrel.blit dstOff 0 bs.size bs bs (fillBytes mk dstOff bs.size 0)
         (by omega) (by omega) hb (fillBytes_size _ _ _ _)
         (fun _ _ _ => rfl) (fun i _ hr => fill_marks_out _ _ _ _ hr)
-    · refine (hsrc.pad tmpl.data.size).put (blitBytesSlice_size _ _ _ _ _)
+    · refine (hsrc.pad _).put (blitBytesSlice_size _ _ _ _ _)
         (fun _ _ _ => SrcOk.none) (fun i hi hn => ?_)
       rw [blit_get! _ _ _ _ _ _ (by omega) (by rw [hrel.size]; exact hb) hi, ite_of_not hn]
   | copyRun dstOff sl so len =>
@@ -662,7 +662,7 @@ theorem stepRegionPatchSym_sound {T0 : Marks} {m0 mTmpl : GuestMem} (hm0 : MemRe
       · rw [blit_get! _ _ _ _ _ _ hso0 hdst0 (by rw [hrel.size]; exact hi), ite_of_not hr]
         refine hrel.bytes i hi ?_
         rwa [fill_get!, ite_of_not (fun hh => hr ⟨hh.1, hh.2.1⟩)] at hm
-    · refine (hsrc.pad tmpl.data.size).put (blitBytesSlice_size _ _ _ _ _)
+    · refine (hsrc.pad _).put (blitBytesSlice_size _ _ _ _ _)
         (fun k hk hi => ?_) (fun i hi hn => ?_)
       · rw [blit_get! _ _ _ _ _ _ hso0 hdst0 hi, ite_of_pos ⟨by omega, by omega⟩,
             Nat.add_sub_cancel_left, ← hbase0, Nat.add_assoc]
@@ -815,11 +815,10 @@ theorem foldl_regPatchSym_sound {T0 : Marks} {m0 mTmpl : GuestMem} (hm0 : MemRel
     obtain ⟨hsz1, hr1, hc1⟩ := stepRegPatchSym_sound hm0 hsz hrel hsrc hs1
     exact foldl_regPatchSym_sound hm0 ps (applyRegPatch m0 regs p) sym1 sym' hsz1 hr1 hc1 hrest
 
-def checkSparseFastPlan (env : SlotEnv) (plan : FastPrefixPlan) (sp : SparseFastPlan) : Bool :=
+private abbrev checkFrom (S0 : Prov) (env : SlotEnv) (plan : FastPrefixPlan) (sp : SparseFastPlan) : Bool :=
   let a := plan.trail
   let t0 := env.template
   let T0 := env.marks
-  let S0 := Prov.start t0 T0
   decide (sp.steps = plan.steps) &&
   decide (sp.resumePc = plan.resumePc) &&
   decide (sp.cuCost = plan.cuCost) &&
@@ -842,14 +841,29 @@ def checkSparseFastPlan (env : SlotEnv) (plan : FastPrefixPlan) (sp : SparseFast
       (a.T.ext[idx]!) (a.S.ext.getD idx #[]) (a.t.mem.extRegions[idx]!)
       (sp.extPatches.getD idx #[])) t0.mem.extRegions.size
 
+def checkSparseFastPlan (env : SlotEnv) (plan : FastPrefixPlan) (sp : SparseFastPlan) : Bool :=
+  checkFrom (.start env.template env.marks) env plan sp
+
 /-! ### 4.2 Untrusted sparse run extractor -/
+
+/-- The trail shares untouched vectors with the initial state. Equality of the data and
+    marks alone is insufficient: a copy can change a source without changing either. -/
+@[inline] private def unchanged (a b : Array Nat) (m n d e : ByteArray) : Bool :=
+  withPtrEq a b (fun _ => decide (a = b)) (fun h => by simp [h]) &&
+  withPtrEq m n (fun _ => decide (m = n)) (fun h => by simp [h]) &&
+  withPtrEq d e (fun _ => decide (d = e)) (fun h => by simp [h])
+
+private theorem unchanged_eq (a b : Array Nat) (m n d e : ByteArray) :
+    unchanged a b m n d e = true ↔ (a = b ∧ m = n) ∧ d = e := by
+  simp only [unchanged, withPtrEq, Bool.and_eq_true, decide_eq_true_eq]
 
 /-- Extract coalesced sparse `RegionPatch`es turning `(preMk, d0)` into `(postMk, postSrc, d1)`.
     Untrusted (independently verified by `checkSparseFastPlan`): uses an untouched-region fast path
     plus an 8-byte `baReadU64LE` word scan to skip zeroed stack prefixes and invariant buffers 8× faster. -/
 def extractRegionPatches (ix : SrcIndex) (mTmpl : GuestMem) (selfLoc : Option SrcLoc)
-    (preMk d0 postMk : ByteArray) (postSrc : Array Nat) (d1 : ByteArray) : Array RegionPatch := Id.run do
-  if postSrc.isEmpty && preMk == postMk && d0 == d1 then
+    (preMk d0 postMk : ByteArray) (postSrc : Array Nat) (d1 : ByteArray)
+    (preSrc : Array Nat := #[]) : Array RegionPatch := Id.run do
+  if unchanged preSrc postSrc preMk postMk d0 d1 then
     return #[]
   let selfBase := selfLoc.map fun loc => match loc with
     | .input => 0
@@ -941,7 +955,7 @@ def extractRegPatches (ix : SrcIndex) (a : Trail) : Array UInt64 × Array RegByt
   return (base, ps)
 
 /-- Build and certify a `SparseFastPlan` from a `FastPrefixPlan`. -/
-def buildSparseFastPlan (env : SlotEnv) (plan : FastPrefixPlan) : Option SparseFastPlan :=
+private def buildFrom (S0 : Prov) (env : SlotEnv) (plan : FastPrefixPlan) : Option SparseFastPlan :=
   let a := plan.trail
   let t0 := env.template
   let T0 := env.marks
@@ -953,14 +967,17 @@ def buildSparseFastPlan (env : SlotEnv) (plan : FastPrefixPlan) : Option SparseF
     cuCost := plan.cuCost
     baseRegs
     regPatches
-    stackPatches := extractRegionPatches ix t0.mem none T0.stack t0.mem.stack.data a.T.stack a.S.stack a.t.mem.stack.data
-    heapPatches  := extractRegionPatches ix t0.mem none T0.heap t0.mem.heap.data a.T.heap a.S.heap a.t.mem.heap.data
-    inputPatches := extractRegionPatches ix t0.mem (some .input) T0.input t0.mem.input.data a.T.input a.S.input a.t.mem.input.data
+    stackPatches := extractRegionPatches ix t0.mem none T0.stack t0.mem.stack.data a.T.stack a.S.stack a.t.mem.stack.data S0.stack
+    heapPatches  := extractRegionPatches ix t0.mem none T0.heap t0.mem.heap.data a.T.heap a.S.heap a.t.mem.heap.data S0.heap
+    inputPatches := extractRegionPatches ix t0.mem (some .input) T0.input t0.mem.input.data a.T.input a.S.input a.t.mem.input.data S0.input
     extPatches   := (Array.range t0.mem.extRegions.size).map fun idx =>
       extractRegionPatches ix t0.mem (some (.ext idx)) (T0.ext[idx]!) (t0.mem.extRegions[idx]!).data
-        (a.T.ext[idx]!) (a.S.ext.getD idx #[]) (a.t.mem.extRegions[idx]!).data
+        (a.T.ext[idx]!) (a.S.ext.getD idx #[]) (a.t.mem.extRegions[idx]!).data (S0.ext.getD idx #[])
   }
-  if checkSparseFastPlan env plan sp then some sp else none
+  if checkFrom S0 env plan sp then some sp else none
+
+def buildSparseFastPlan (env : SlotEnv) (plan : FastPrefixPlan) : Option SparseFastPlan :=
+  buildFrom (.start env.template env.marks) env plan
 
 /-- Plan the prefix and emit verified sparse patches without cached program facts. -/
 def planSparseFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel)
@@ -1005,16 +1022,21 @@ private theorem replay_eq (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysMod
     | none => rfl
     | some b => exact ih b _
 
-def evalPrepared {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallCfg)
+private def evalFrom (initial : Prov) {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallCfg)
     (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (steps : Nat) :
     Option (FastPrefixPlan × ByteArray × Nat) :=
   if decide (env.template.frames.size = 0) && decide (0 < steps) then
     match replay c allow M pp.opened steps
-        ⟨env.template, env.marks, .start env.template env.marks, 0⟩ (ByteArray.empty, 0) with
+        ⟨env.template, env.marks, initial, 0⟩ (ByteArray.empty, 0) with
     | none => none
     | some (a, out) =>
       if decide (a.t.frames.size = 0) && covered a then some (⟨steps, a⟩, out) else none
   else none
+
+def evalPrepared {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallCfg)
+    (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (steps : Nat) :
+    Option (FastPrefixPlan × ByteArray × Nat) :=
+  evalFrom (.start env.template env.marks) pp c allow M env steps
 
 theorem evalPrepared_eq {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallCfg)
     (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (steps : Nat) :
@@ -1022,7 +1044,7 @@ theorem evalPrepared_eq {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallC
       (evalFastPrefix c allow M env P true steps).map fun plan =>
         (plan, skippedCalls c allow M (openBase P) steps
           ⟨env.template, env.marks, .start env.template env.marks, 0⟩ (ByteArray.empty, 0)) := by
-  simp only [evalPrepared, replay_eq, pp.opened_eq, evalFastPrefix, pp.scanOk, Bool.true_and,
+  simp only [evalPrepared, evalFrom, replay_eq, pp.opened_eq, evalFastPrefix, pp.scanOk, Bool.true_and,
     Bool.not_true, Bool.false_or]
   split
   · cases skipRun c allow M (openBase P) steps
@@ -1036,10 +1058,23 @@ theorem evalPrepared_eq {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallC
 def planPrepared {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallCfg)
     (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (maxLog : Nat) :
     Option (SparseFastPlan × ByteArray × Nat) := do
-  let steps ← discover c allow M env pp.opened true (some maxLog) 0
+  let steps ← discover (.start env.template env.marks) c allow M env pp.opened true (some maxLog) 0
   let (plan, out) ← evalPrepared pp c allow M env steps
   let sp ← buildSparseFastPlan env plan
   if sp.resumePc < P.numSlots ∧ out.1.size ≤ maxLog then some (sp, out) else none
+
+/-- Keep a single initial provenance vector alive across discovery, replay, extraction and
+    certification. Copies of the trail share each untouched region with that vector. -/
+private def planShared {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallCfg)
+    (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (maxLog : Nat) :
+    Option (SparseFastPlan × ByteArray × Nat) := do
+  let initial := Prov.start env.template env.marks
+  let steps ← discover initial c allow M env pp.opened true (some maxLog) 0
+  let (plan, out) ← evalFrom initial pp c allow M env steps
+  let sp ← buildFrom initial env plan
+  if sp.resumePc < P.numSlots ∧ out.1.size ≤ maxLog then some (sp, out) else none
+
+@[csimp] private theorem planPrepared_eq_shared : @planPrepared = @planShared := rfl
 
 /-- A prepared result supplies the same two premises as the general handover proof,
     and the same records as a separate skippedCalls walk. -/
@@ -1058,7 +1093,7 @@ theorem planPrepared_checked {P : PackedIrProg} {pp : PreparedPrefix P} {c : Sys
   split at hr
   · rename_i hg
     cases hr
-    unfold buildSparseFastPlan at hb
+    unfold buildSparseFastPlan buildFrom at hb
     dsimp only at hb
     split at hb
     · rename_i hchk
@@ -1091,7 +1126,7 @@ theorem checkSparseFastPlan_apply_eq_of_eval {c : SyscallCfg} {allow : UInt32 �
     {cu : Int64} (hd : cu.toInt = st.cu.toInt - sp.cuCost) :
     sp.apply st cu = plan.apply st cu := by
   have hsp' := hsp
-  unfold checkSparseFastPlan foldPatches at hsp'
+  unfold checkSparseFastPlan checkFrom foldPatches at hsp'
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hsp'
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨eSteps, ePc⟩, eCu⟩, eFr0⟩, eBaseSz⟩, eExtSz⟩, hRegFold⟩, hStack⟩, hHeap⟩, hInput⟩, hExt⟩ := hsp'
   have hcuPlan : (plan.cuCost : Int) ≤ st.cu.toInt := by rw [← eCu]; exact hcu
@@ -1222,7 +1257,7 @@ theorem sparseFastPrefix_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : S
     obtain ⟨sp', hbuild, heq⟩ := h
     injection heq with e1 e2
     subst e1; subst e2
-    unfold buildSparseFastPlan at hbuild
+    unfold buildSparseFastPlan buildFrom at hbuild
     dsimp only at hbuild
     split at hbuild
     rotate_left
@@ -1598,11 +1633,11 @@ theorem sparseFastPrefix_pruned_sound {c : SyscallCfg} {allow : UInt32 → Bool}
       simp only [Option.map_eq_some_iff] at h
       obtain ⟨sp', hbuild, heq⟩ := h
       injection heq with e1 e2; subst e1; subst e2
-      unfold buildSparseFastPlan at hbuild; dsimp only at hbuild
+      unfold buildSparseFastPlan buildFrom at hbuild; dsimp only at hbuild
       split at hbuild; rotate_left; · cases hbuild
       rename_i hchk
       injection hbuild with hbuild; subst hbuild
-      unfold checkSparseFastPlan at hchk
+      unfold checkFrom at hchk
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hchk
       exact hchk.1.1.1.1.1.1.2
   have hentry : EntryState (resumeBase P sp.resumePc) (sp.apply st cu) :=
@@ -1616,6 +1651,8 @@ theorem sparseFastPrefix_pruned_sound {c : SyscallCfg} {allow : UInt32 → Bool}
     (pruneResumeBase_run P sp.resumePc sys hsys f (sp.apply st cu) hentry)
     (sparseFastPrefix_sound h hM hX hm hcu hd f)
 
+#trjitt_verify_axioms unchanged_eq
+#trjitt_verify_axioms planPrepared_eq_shared
 #trjitt_verify_axioms evalPrepared_eq
 #trjitt_verify_axioms planPrepared_checked
 #trjitt_verify_axioms foldPatches_eq_fast

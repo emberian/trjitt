@@ -777,3 +777,16 @@ import Trjitt.Ir.KnownBitsElide
 import Trjitt.Backend.Rv64Target
 import Trjitt.Decompile.SymTail
 import Trjitt.Decompile.TokenLifecycleBytecode
+import Trjitt.Backend.Arm64Funded
+import Trjitt.Backend.Arm64FundedDivCode
+import Trjitt.Backend.Arm64FundedDivMath
+import Trjitt.Backend.Arm64FundedDivMemory
+import Trjitt.Backend.Arm64FundedDivPaths
+import Trjitt.Backend.Arm64FundedDivReturn
+import Trjitt.Backend.Arm64FundedDivSim
+import Trjitt.Backend.Arm64FundedLayouts
+import Trjitt.Backend.Arm64FundedMulti3
+import Trjitt.Backend.Arm64FundedPaths
+import Trjitt.Backend.Arm64FundedTrace
+import Trjitt.Backend.Arm64FundedUdiv128
+import Trjitt.Backend.Arm64FundedWrapper

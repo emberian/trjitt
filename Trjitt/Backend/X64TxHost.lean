@@ -43,8 +43,8 @@ theorem sameMem_of_mapped {ver : Version} {feat : Features} {env : HostEnv} {L L
       have h1 := h.rodata_vaddr
       have h2 := h'.rodata_vaddr
       by_cases hv : ver.lowerRodataVaddr = true
-      · rw [if_pos hv] at h1 h2; rw [h1, h2]
-      · rw [if_neg hv] at h1 h2; exact UInt64.toBitVec_inj.mp (h1.symm.trans h2)
+      · rw [ite_eq_left hv] at h1 h2; rw [h1, h2]
+      · rw [ite_eq_right hv] at h1 h2; exact UInt64.toBitVec_inj.mp (h1.symm.trans h2)
     have ed : m.rodata.data = m'.rodata.data := data .rodata
     have ew : m.rodata.writable = m'.rodata.writable := h.rodata_ro.trans h'.rodata_ro.symm
     cases hx : m.rodata; cases hy : m'.rodata
@@ -337,8 +337,8 @@ theorem written_mapped (henv : EnvOk feat env s) (hm : GuestMapped ver feat env 
         have h0 := hm.rodata_vaddr
         rw [hw.rodata]
         by_cases hv : ver.lowerRodataVaddr = true
-        · rw [if_pos hv] at h0 ⊢; exact h0
-        · rw [if_neg hv] at h0 ⊢; exact (fld _ (by decide)).trans h0
+        · rw [ite_eq_left hv] at h0 ⊢; exact h0
+        · rw [ite_eq_right hv] at h0 ⊢; exact (fld _ (by decide)).trans h0
       rodata_ro := by rw [hw.rodata]; exact hm.rodata_ro
       rodata_nowrap := by rw [hw.rodata]; exact hm.rodata_nowrap
       rodata_low := by rw [hw.rodata]; exact hm.rodata_low
@@ -468,6 +468,7 @@ def memoryHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : SyscallHa
   sysv := fun h => h.1.1
   fault_sound := fun h he => h.1.2.1 _ _ _ _ _ he
   load_sound := fun h he => h.1.2.2.1 _ _ _ _ _ he
+  load_live := fun _ he ok => (he.missed (he.mapped.ext_ok.loadHit ok)).elim
   fault_live := fun h _ _ hc => h.2 hc
   sys_sound := fun h he => h.1.2.2.2 _ _ _ he rfl
   returns := by

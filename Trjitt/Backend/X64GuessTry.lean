@@ -317,9 +317,9 @@ local macro "try_ret0_steps " w:term:max o:term:max : tactic => `(tactic| (
     exact ⟨_, _, _, by unfold tryRegs pr; kit_norm_goal; exact h5, hf, winPtr_ext hi hle hb hfl⟩))
 
 /-- The primary (`row0`) return for an entry that serves the access. -/
-theorem try_ret0 (hwo : Pair w o) (henv : EnvOk prof.feat env s) (hq : q + 40 ≤ env.stack.len)
+theorem try_ret0 {policy : HostLayout → GuestMem → Prop} (hwo : Pair w o) (henv : EnvOk prof.feat env s) (hq : q + 40 ≤ env.stack.len)
     (hret : Addr.canonical prof.feat.la57 (rd64 s.proc.mm.mem (Addr.add env.stack.base (q + 8))) = true)
-    (hm : GuestMapped ver prof.feat env HL m s)
+    (hm : GuestMapped ver prof.feat env HL m s policy)
     (C : TryCode (fun k bs => CodeK prof.feat ⟨s, FastW env (q + 8), env.stack⟩ (Addr.add e k) bs) wr span w o)
     {i : Nat} (hi : i < HL.count) (hle : (HL.ext i).vmAddr.toNat ≤ va.toNat)
     (hb : va.toNat - (HL.ext i).vmAddr.toNat + span.toNat ≤ (HL.ext i).len.toNat)
@@ -398,10 +398,10 @@ local macro "try_ret1_steps " w:term:max o:term:max : tactic => `(tactic| (
     exact ⟨_, _, _, by unfold tryRegs pr; kit_norm_goal; exact h13, hf, winPtr_ext hi hle hb hfl⟩))
 
 /-- The secondary (`row1`) swap-and-return for an entry that serves the access. -/
-theorem try_ret1 (hwo : Pair w o) (henv : EnvOk prof.feat env s) (hq : q + 40 ≤ env.stack.len)
+theorem try_ret1 {policy : HostLayout → GuestMem → Prop} (hwo : Pair w o) (henv : EnvOk prof.feat env s) (hq : q + 40 ≤ env.stack.len)
     (hctx : rd64 s.proc.mm.mem (Addr.add env.stack.base (q + 24)) = env.ctx)
     (hret : Addr.canonical prof.feat.la57 (rd64 s.proc.mm.mem (Addr.add env.stack.base (q + 8))) = true)
-    (hm : GuestMapped ver prof.feat env HL m s)
+    (hm : GuestMapped ver prof.feat env HL m s policy)
     (C : TryCode (fun k bs => CodeK prof.feat ⟨s, FastW env (q + 8), env.stack⟩ (Addr.add e k) bs) wr span w o)
     {i : Nat} (hi : i < HL.count) (hle : (HL.ext i).vmAddr.toNat ≤ va.toNat)
     (hb : va.toNat - (HL.ext i).vmAddr.toNat + span.toNat ≤ (HL.ext i).len.toNat)
@@ -592,10 +592,10 @@ local macro "try_way_steps " w:term:max o:term:max : tactic => `(tactic| (
           (cc_ne_t (beq_eq_false_iff_ne.mpr hf)) hkt)).mono fun t ht => Or.inr ⟨_, _, _, _, ht⟩))
 
 /-- Run one 16-bit guess-way probe starting at `k0`. -/
-theorem try_way_run {k0 kt dOff : Nat} {disp : Int32}
+theorem try_way_run {policy : HostLayout → GuestMem → Prop} {k0 kt dOff : Nat} {disp : Int32}
     (hwo : Pair w o) (henv : EnvOk prof.feat env s) (hq : q + 40 ≤ env.stack.len)
     (hctx : rd64 s.proc.mm.mem (Addr.add env.stack.base (q + 24)) = env.ctx)
-    (hm : GuestMapped ver prof.feat env HL m s)
+    (hm : GuestMapped ver prof.feat env HL m s policy)
     (hd_sext : disp.toBitVec.signExtend 64 = BitVec.ofNat 64 dOff)
     (hd_in : dOff = 0x118 ∨ dOff = 0x11A)
     (hg_len : (k0 + 21) + (Trjitt.Emit.X64Encoder.movzx16rm rax rax disp).length = k0 + 28)
@@ -619,10 +619,10 @@ theorem try_way_run {k0 kt dOff : Nat} {disp : Int32}
   · try_way_steps rcx rdx
 
 /-- **The 2-way block.** Entered at the miss label, it returns the window's pointer or falls through. -/
-theorem try_run (hwo : Pair w o) (henv : EnvOk prof.feat env s) (hq : q + 40 ≤ env.stack.len)
+theorem try_run {policy : HostLayout → GuestMem → Prop} (hwo : Pair w o) (henv : EnvOk prof.feat env s) (hq : q + 40 ≤ env.stack.len)
     (hctx : rd64 s.proc.mm.mem (Addr.add env.stack.base (q + 24)) = env.ctx)
     (hret : Addr.canonical prof.feat.la57 (rd64 s.proc.mm.mem (Addr.add env.stack.base (q + 8))) = true)
-    (hm : GuestMapped ver prof.feat env HL m s) (hend : Addr.canonical prof.feat.la57 (Addr.add e (tryEnd wr)) = true)
+    (hm : GuestMapped ver prof.feat env HL m s policy) (hend : Addr.canonical prof.feat.la57 (Addr.add e (tryEnd wr)) = true)
     (C : TryCode (fun k bs => CodeK prof.feat ⟨s, FastW env (q + 8), env.stack⟩ (Addr.add e k) bs) wr span w o)
     {cx ax : BitVec 64}
     (h : Run ⟨s, FastW env (q + 8), env.stack⟩ s1 ⟨Addr.add e 0, tryRegs env s w o q cx ax va.toBitVec, mem, s.cpu.vec,

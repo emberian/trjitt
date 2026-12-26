@@ -86,10 +86,10 @@ theorem to_decode (P : ColdPlace a p) (C : CoreAt img off n pool tl ts epi mid d
     hpool L.rdi hr) fun s1 h1 => ?_
   exact word_decode P C z h.codeR h1 ⟨L.rbx, L.rsp, L.rsi, L.r8, L.r9, L.r15, rfl⟩ hfund hmid hW h0 rfl
 
-theorem Cold.of_next (P : ColdPlace a p) (hG : StackFacts p G) {rd rd' cu' rf' : BitVec 64} {k pc' : Nat} {R' : Nat → UInt64}
-    {s' : State} (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s)
+theorem Cold.of_next {policy : HostLayout → GuestMem → Prop} (P : ColdPlace a p) (hG : StackFacts p G) {rd rd' cu' rf' : BitVec 64} {k pc' : Nat} {R' : Nat → UInt64}
+    {s' : State} (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s policy)
     (hn : AtNext a 0 (p + 40) true s off n (p - 8) pc' md rf' cu' rd' R' (coldF HL G R) s') :
-    Cold ver cfg prof a img p G E HL m R' pc' md rf' cu' rd' (off (lid n 28)) s' := by
+    Cold ver cfg prof a img p G E HL m R' pc' md rf' cu' rd' (off (lid n 28)) s' policy := by
   obtain ⟨g', F', hc, L, hR, hF⟩ := hn
   exact h.of_cs P hG hc L hR hF
 

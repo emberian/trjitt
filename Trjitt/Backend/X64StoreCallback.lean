@@ -763,7 +763,7 @@ theorem cow_reach {lo hi : Nat} (hlo : hi = lo + 40)
   refine ExecReach.trans (cow_head F0 K0 (tr := env.tramp s.proc.mm.mem) rfl h1) ?_
   intro s2 h2
   rw [show gated (((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get r15)
-    (env.tramp s.proc.mm.mem) = env.tramp s.proc.mm.mem from if_neg hlow] at h2
+    (env.tramp s.proc.mm.mem) = env.tramp s.proc.mm.mem from ite_eq_right hlow] at h2
   refine (ExecReach.of_steps (Run.reg h2 (K.jcc32_fall h2.is .e (-42) 474
     (h2.code K0.jeNull) rfl (cc_e_f (and_self_ne hne))) rfl)).mono ?_
   intro s3 h3
@@ -1554,9 +1554,9 @@ end After
 
 /-- Two guest memories mapped with flat regions of the same sizes, in the same place and open as far, give the region fields the
     window tables are built from the same values. -/
-theorem tblWords_mapped {ver : Version} {feat : Features} {cfg : AgaveConfig} {env : HostEnv}
+theorem tblWords_mapped {P : HostLayout → GuestMem → Prop} {ver : Version} {feat : Features} {cfg : AgaveConfig} {env : HostEnv}
     {L L' : HostLayout} {m m' : GuestMem} {s s' : State}
-    (hm : GuestMapped ver feat env L m s) (hm' : GuestMapped ver feat env L' m' s')
+    (hm : GuestMapped ver feat env L m s P) (hm' : GuestMapped ver feat env L' m' s' P)
     (hflat : L'.flatPtr = L.flatPtr) (hopen : L'.opened = L.opened)
     (hsz : ∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size) (hrv : m'.rodata.vaddr = m.rodata.vaddr) :
     X64Adequacy.tblWords ver cfg (fun k => env.field64 s'.proc.mm.mem (8 * k)) =
@@ -1605,8 +1605,8 @@ variable {ver : Version} {feat : Features} {cfg : AgaveConfig} {env : HostEnv}
   {L L' : HostLayout} {m : GuestMem} {s s' : State} {top : Nat}
 
 /-- Tables that were right and are untouched stay right. -/
-theorem TablesHold.of_bytes (henv : EnvOk feat env s) (hroom : top + 272 ≤ env.stack.len)
-    (hm : GuestMapped ver feat env L m s) (hm' : GuestMapped ver feat env L' m s')
+theorem TablesHold.of_bytes {P : HostLayout → GuestMem → Prop} (henv : EnvOk feat env s) (hroom : top + 272 ≤ env.stack.len)
+    (hm : GuestMapped ver feat env L m s P) (hm' : GuestMapped ver feat env L' m s' P)
     (hflat : L'.flatPtr = L.flatPtr) (hopen : L'.opened = L.opened)
     (hb : ∀ a, TableBytes env top a → s'.proc.mm.mem.readByte a = s.proc.mm.mem.readByte a)
     (h : TablesHold ver cfg env top s.proc.mm.mem) :
@@ -1700,12 +1700,12 @@ theorem Resumed.returned (hr : Resumed prof.feat env hi top s s')
         (hrd a (by unfold StackBelow; omega)).trans (hr.frames a h1 h2 h3) }
 
 /-- Writes to the native stack keep the guest memory mapped. -/
-theorem mapped_of_stackFrame {W : Addr → Prop} (hm : GuestMapped ver prof.feat env L m s)
+theorem mapped_of_stackFrame {P : HostLayout → GuestMem → Prop} {W : Addr → Prop} (hm : GuestMapped ver prof.feat env L m s P)
     (henv : EnvOk prof.feat env s) (hpk : s'.cpu.pkru = s.cpu.pkru)
     (hf : MemFrame W s.proc.mm.mem s'.proc.mm.mem)
     (hW : ∀ a, W a → env.stack.base.toNat ≤ a.toNat ∧
       a.toNat < env.stack.base.toNat + env.stack.len) :
-    GuestMapped ver prof.feat env L m s' :=
+    GuestMapped ver prof.feat env L m s' P :=
   hm.frame henv hpk hf.check fun a ha =>
     hf.read a fun hw => (mappedBytes_not_scratch hm henv ha).2.2 (hW a hw)
 
@@ -1770,7 +1770,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
       omega
     by_cases hlow : (s.cpu.gpr.get r15).toInt < 0
     · refine X64Arch.OReach.mono (lift (cow_null (lo := q + 80) hE hrip hrax (storeCode_of_helperAt hload hlen hat)
-        (cowCode_of_helperAt hload hlen hat) hm hneed (if_pos hlow))) ?_
+        (cowCode_of_helperAt hload hlen hat) hm hneed (ite_eq_left hlow))) ?_
       rintro s5 hx
       have hm5 := exit_mapped hE hm hx
       have hbytes : ∀ b, TableBytes env top b →

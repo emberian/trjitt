@@ -519,8 +519,8 @@ theorem storeAcc_of_win {w : MemWidth} {va v : UInt64} {span : Nat} {t : State}
   rw [addr_add_zero] at h2
   exact ⟨h.sub (δ := 0) (by omega) (fun h => h) (addr_add_zero _), m', sp, o, h1, h2, h3⟩
 
-theorem loadAcc_of_helper {w : MemWidth} {va : UInt64} {HL' : HostLayout} {m : GuestMem} {feat : Features} {u t : State}
-    (h : LoadTranslated ver feat cfg env HL' m w va (t.cpu.gpr.get rdx) u) (hne : t.cpu.gpr.get rdx ≠ 0)
+theorem loadAcc_of_helper {policy : HostLayout → GuestMem → Prop} {w : MemWidth} {va : UInt64} {HL' : HostLayout} {m : GuestMem} {feat : Features} {u t : State}
+    (h : LoadTranslated ver feat cfg env HL' m w va (t.cpu.gpr.get rdx) u policy) (hne : t.cpu.gpr.get rdx ≠ 0)
     (hm : t.proc.mm.mem = u.proc.mm.mem) (hpk : t.cpu.pkru = u.cpu.pkru) : LoadAcc cfg feat m w va HL' t := by
   cases hl : m.loadWithCfg cfg w va with
   | none => exact absurd (h.fault hl) hne
@@ -540,8 +540,8 @@ theorem storeAcc_of_helper {w : MemWidth} {va v : UInt64} {HL' : HostLayout} {m 
       perm := spanPerm_frame hpk (fun _ _ _ _ => by rw [hm]) S.perm
       done := fun s'' k1 k2 => S.done s'' (by rw [← hm]; exact k1) (k2.trans hpk) }⟩
 
-theorem load_refused {w : MemWidth} {va : UInt64} {HL' : HostLayout} {m : GuestMem} {feat : Features} {u : State}
-    (h : LoadTranslated ver feat cfg env HL' m w va 0 u) : m.loadWithCfg cfg w va = none := by
+theorem load_refused {policy : HostLayout → GuestMem → Prop} {w : MemWidth} {va : UInt64} {HL' : HostLayout} {m : GuestMem} {feat : Features} {u : State}
+    (h : LoadTranslated ver feat cfg env HL' m w va 0 u policy) : m.loadWithCfg cfg w va = none := by
   cases hl : m.loadWithCfg cfg w va with
   | none => rfl
   | some v => exact absurd rfl (h.hit v hl).1

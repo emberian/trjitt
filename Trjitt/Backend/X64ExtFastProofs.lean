@@ -2272,7 +2272,7 @@ theorem fastW_other {sp : HostSpan} (hcan : sp.canonicalLa48) (hd : sp.disjoint 
 
 /-- `GuestMapped` does not read the guess table: whatever a lookup or the host writes there leaves the
     guest memory it describes alone. -/
-theorem mappedBytes_not_guess (hm : GuestMapped ver feat env L m s) (henv : EnvOk feat env s) {a : Addr}
+theorem mappedBytes_not_guess {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) (henv : EnvOk feat env s) {a : Addr}
     (ha : MappedBytes env L m a) :
     ¬ (env.ctx.toNat + 0x118 ≤ a.toNat ∧ a.toNat < env.ctx.toNat + 0x918) := by
   have hcs := henv.ctx_stack
@@ -2286,10 +2286,10 @@ theorem mappedBytes_not_guess (hm : GuestMapped ver feat env L m s) (henv : EnvO
   · omega
   · omega
 
-theorem mapped_of_frame (hm : GuestMapped ver feat env L m s) (henv : EnvOk feat env s)
+theorem mapped_of_frame {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) (henv : EnvOk feat env s)
     (hhi : hi ≤ env.stack.len) (hpk : s'.cpu.pkru = s.cpu.pkru)
     (hf : MemFrame (FastW env hi) s.proc.mm.mem s'.proc.mm.mem) :
-    GuestMapped ver feat env L m s' := by
+    GuestMapped ver feat env L m s' P := by
   refine hm.frame henv hpk hf.check (fun a ha => hf.read a ?_)
   have h1 := mappedBytes_not_guess hm henv ha
   have h3 := (mappedBytes_not_scratch hm henv ha).2.2
@@ -2319,8 +2319,8 @@ theorem FastFall.entry (h : FastFall env hi off' s s') (hE : FastEntry feat env 
       ret := by rw [hk _ (Nat.le_refl _) (by omega)]; exact hE.ret
       env := envOk_of_frame hE.env h.pkru h.frame }
 
-theorem FastFall.mapped (h : FastFall env hi off' s s') (hE : FastEntry feat env s hi width q)
-    (hm : GuestMapped ver feat env L m s) : GuestMapped ver feat env L m s' :=
+theorem FastFall.mapped {P : HostLayout → GuestMem → Prop} (h : FastFall env hi off' s s') (hE : FastEntry feat env s hi width q)
+    (hm : GuestMapped ver feat env L m s P) : GuestMapped ver feat env L m s' P :=
   mapped_of_frame hm hE.env (by have := hE.top; omega) h.pkru h.frame
 
 /-- The code image is as it was: a loaded image stays loaded. -/
@@ -2431,7 +2431,7 @@ theorem ctx_kept (hhi : hi ≤ env.stack.len) (henv : EnvOk feat env s) (off k :
   omega
 
 /-- The region table of a mapped guest memory, which the fast path does not write. -/
-theorem tabFrame_of_mapped (hhi : hi ≤ env.stack.len) (hm : GuestMapped ver feat env L m s) :
+theorem tabFrame_of_mapped {P : HostLayout → GuestMem → Prop} (hhi : hi ≤ env.stack.len) (hm : GuestMapped ver feat env L m s P) :
     TabFrame feat ⟨s, FastW env hi, env.stack⟩ L.count L.extPtr L.ext :=
   { canon := hm.owned_canon _ .table
     read := hm.owned_read _ .table
@@ -2442,8 +2442,8 @@ theorem tabFrame_of_mapped (hhi : hi ≤ env.stack.len) (hm : GuestMapped ver fe
 
 /-- The surroundings of the fast path entered at `rsp = stack.base + lo + 40` over a mapped
     guest memory. -/
-theorem fastFrame_of_entry {lo : Nat} (hE : FastEntry feat env s (lo + 40) width q)
-    (hm : GuestMapped ver feat env L m s) :
+theorem fastFrame_of_entry {P : HostLayout → GuestMem → Prop} {lo : Nat} (hE : FastEntry feat env s (lo + 40) width q)
+    (hm : GuestMapped ver feat env L m s P) :
     FastFrame feat ⟨s, FastW env (lo + 40), env.stack⟩ env.ctx lo L.count
       L.extPtr L.ext q := by
   have henv := hE.env
@@ -2494,20 +2494,20 @@ end Wrap
     `host_ptr + (addr - vm_addr)` for a table entry that holds the access (and is writable and
     not copy-on-write when `writable`), or falls through to the byte after it with the helper's
     precondition intact. Nothing is assumed of the guess table. -/
-theorem ext_fast (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
+theorem ext_fast {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (s : State) (off hi width : Nat) (addr : UInt64) (writable : Bool) {q : Bool}
     (hE : FastEntry prof.feat env s hi width q)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
     (hC : ExtFastCode (InsnAt prof.feat s env off) writable q)
-    (hm : GuestMapped ver prof.feat env L m s) :
+    (hm : GuestMapped ver prof.feat env L m s P) :
     ExecReach prof s (fun s' =>
       (∃ i, i < L.count ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
         addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat ∧
         (writable = true → (L.ext i).flags &&& 3 = 1) ∧
         FastExit env hi s ((L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr)) s') ∨
       (FastFall env hi (off + (extFastBytes writable q).length) s s' ∧
-        FastEntry prof.feat env s' hi width q ∧ GuestMapped ver prof.feat env L m s')) := by
+        FastEntry prof.feat env s' hi width q ∧ GuestMapped ver prof.feat env L m s' P)) := by
   obtain ⟨lo, rfl⟩ : ∃ lo, hi = lo + 40 := ⟨hi - 40, by have := hE.room; omega⟩
   have henv := hE.env
   have htop := hE.top
@@ -2540,7 +2540,7 @@ theorem ext_fast (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayou
 #trjitt_verify_axioms ext_fast
 
 /-- `ext_fast` where the fast path's bytes are loaded. -/
-theorem ext_fast_loaded (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout)
+theorem ext_fast_loaded {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (s : State) (buf : ByteArray) (off hi width : Nat) (addr : UInt64)
     (writable : Bool) {q : Bool}
     (hload : CodeBuf.LoadedX64 prof.feat s env.code.base buf) (hlen : buf.size ≤ env.code.len)
@@ -2548,14 +2548,14 @@ theorem ext_fast_loaded (prof : Profile) (ver : Version) (env : HostEnv) (L : Ho
     (hE : FastEntry prof.feat env s hi width q)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
-    (hm : GuestMapped ver prof.feat env L m s) :
+    (hm : GuestMapped ver prof.feat env L m s P) :
     ExecReach prof s (fun s' =>
       (∃ i, i < L.count ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
         addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat ∧
         (writable = true → (L.ext i).flags &&& 3 = 1) ∧
         FastExit env hi s ((L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr)) s') ∨
       (FastFall env hi (off + (extFastBytes writable q).length) s s' ∧
-        FastEntry prof.feat env s' hi width q ∧ GuestMapped ver prof.feat env L m s')) :=
+        FastEntry prof.feat env s' hi width q ∧ GuestMapped ver prof.feat env L m s' P)) :=
   ext_fast prof ver env L m s off hi width addr writable hE hrip hrax
     (extFastCode_of_at hload hlen hat) hm
 

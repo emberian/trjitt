@@ -53,8 +53,8 @@ theorem inRegion_nat {vm len v n : BitVec 64} :
     exact ⟨a, by omega, by omega⟩
 
 /-- Entries start in order. -/
-theorem raw_sorted (hm : GuestMapped ver env L m s) {j k : Nat} (hjk : j ≤ k) (hk : k < L.count) :
-    (L.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat := hm.ext_ok.mono j k hjk hk
+theorem raw_sorted {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) {j k : Nat} (hjk : j ≤ k) (hk : k < L.count) :
+    (L.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat := (X64HostOracle.ReadableTable.mono hm.ext_ok) j k hjk hk
 
 /-- The search ends at an entry of the table: the last one at or below the address, or the first if there is none. -/
 theorem find_ends (L : HostLayout) (v : UInt64) (n : BitVec 64) (h0 : 0 < L.count) :
@@ -146,7 +146,7 @@ theorem find_refuse (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64
   obtain ⟨c, hc, hwr, he⟩ := key
   have hle := hc.le
   rw [find_at n hc] at hf
-  have hw := (hm.ext_ok.piece c hc.lt).writable_iff
+  have hw := ((X64HostOracle.ReadableTable.piece hm.ext_ok) c hc.lt).writable_iff
   revert hf
   unfold StoreEntry.find
   have a1 : ¬ v.toBitVec.toNat < (rawEntry L c).vm.toNat := by

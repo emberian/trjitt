@@ -65,7 +65,7 @@ variable {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m :
 
 /-- `rodata` ends below the other flat regions, so an access inside it is inside none of
     them. -/
-theorem rodata_within_not_flat (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len : Nat}
+theorem rodata_within_not_flat {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {addr : UInt64} {len : Nat}
     (hlen : 1 ≤ len) (hin : Within (getRegion m .rodata) addr len) {rid' : MemRegionId}
     (hr : rid' ≠ .rodata) : ¬ Within (getRegion m rid') addr len := by
   intro hw
@@ -82,7 +82,7 @@ theorem rodata_within_not_flat (hm : GuestMapped ver feat env L m s) {addr : UIn
   omega
 
 /-- A load inside a flat region reads that region. -/
-theorem load_flat (hm : GuestMapped ver feat env L m s) (hcfg : cfg.enableStackFrameGaps = false)
+theorem load_flat {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) (hcfg : cfg.enableStackFrameGaps = false)
     {rid : MemRegionId} {w : MemWidth} {addr : UInt64}
     (hin : Within (getRegion m rid) addr w.bytes.toNat) :
     m.loadWithCfg cfg w addr =
@@ -119,7 +119,7 @@ theorem load_flat (hm : GuestMapped ver feat env L m s) (hcfg : cfg.enableStackF
     simp only [hself, h1, h2, h3]
 
 /-- A load inside an ext region reads that region. -/
-theorem load_ext (hm : GuestMapped ver feat env L m s) (hcfg : cfg.enableStackFrameGaps = false)
+theorem load_ext {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) (hcfg : cfg.enableStackFrameGaps = false)
     {i : Nat} (hi : i < m.extRegions.size) {w : MemWidth} {addr : UInt64}
     (hin : Within (m.extRegions[i]!) addr w.bytes.toNat) :
     m.loadWithCfg cfg w addr =
@@ -137,7 +137,7 @@ theorem load_ext (hm : GuestMapped ver feat env L m s) (hcfg : cfg.enableStackFr
   simp only [h1, h2, h3, h4, findExtRegionIdx_of_within hm hi hpos hin]
 
 /-- A load inside any owner's region reads that region. -/
-theorem load_owner (hm : GuestMapped ver feat env L m s) (hcfg : cfg.enableStackFrameGaps = false)
+theorem load_owner {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) (hcfg : cfg.enableStackFrameGaps = false)
     {o : Owner} (ho : o.Valid m) (hne : o ≠ .table) {w : MemWidth} {addr : UInt64}
     (hin : Within (regionOf m o) addr w.bytes.toNat) :
     m.loadWithCfg cfg w addr =

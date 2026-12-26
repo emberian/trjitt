@@ -35,21 +35,24 @@ open Trjitt.Backend.Arm64SliceSim (wrote stepPackedIr_hot)
 
 /-- Runs of the oracle machine from `s` that keep the host side, whatever it is. -/
 abbrev Reach (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) := X64Arch.OReach a H
+    {tables : HostLayout → GuestMem → Prop}
+    (H : HostCallContract ver a.profile env sys tables) := X64Arch.OReach a H
 
 theorem oreach_of_exec {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    {H : HostCallContract ver a.profile env sys} {s : State} {P : State → Prop}
+    {tables : HostLayout → GuestMem → Prop}
+    {H : HostCallContract ver a.profile env sys tables} {s : State} {P : State → Prop}
     (h : ExecReach a.profile s P) : Reach a H s P := by
   intro g pos
   obtain ⟨k, t, hs, hp⟩ := X64Adequacy.X64Arch.of_execReach a h pos
   exact ⟨k, (t, g), X64Arch.stepN_oracle_of_machine a H g hs, hp, rfl⟩
 
-/-- The code at image offset `T` translates load addresses: guest-accepted loads run in pure ISA
-    steps without touching `HL` or vector registers; misses run on the oracle machine, invoking the
+/-- The code at image offset `T` translates load addresses. The pure-ISA
+    specialization requires an eager map. The general path may invoke the
     `FAULT_LOAD_AV` callback when `TRJITT_EXT_REGION_LAZY_READ` is set, preserving all 16 `xmm` low
     qwords and refreshing the window tables. -/
 structure LoadsAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (img : ByteArray) (T : Nat) :
+    {tables : HostLayout → GuestMem → Prop}
+    (H : HostCallContract ver a.profile env sys tables) (cfg : AgaveConfig) (img : ByteArray) (T : Nat) :
     Prop where
   gaps : cfg.enableStackFrameGaps = false
   hit :
@@ -64,19 +67,68 @@ structure LoadsAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHa
         (∀ (feat : Features) (pk : BitVec 32) (acc : Access) (x : Addr),
           s'.proc.mm.mem.check feat pk acc x = s.proc.mm.mem.check feat pk acc x) ∧
         LoadTranslated ver a.profile.feat cfg env HL m w addr res s')
-  run :
+  resolve :
     ∀ (HL : HostLayout) (m : GuestMem) (s : State) (hi top width : Nat) (addr : UInt64),
       232 ≤ hi →
       Entry a.profile.feat env s hi width → CallbackReady a.profile.feat env hi top s →
       s.cpu.rip = Addr.add env.code.base T → s.cpu.gpr.get rax = addr.toBitVec →
       CodeBuf.LoadedX64 a.profile.feat s env.code.base img →
-      GuestMapped ver a.profile.feat env HL m s → HL.Servable a.profile.feat env m s →
+      GuestMapped ver a.profile.feat env HL m s tables → HL.Servable a.profile.feat env m s →
       Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
         (∀ x : Fin 16, xmmLo s' x = xmmLo s x) ∧
         HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
-        GuestMapped ver a.profile.feat env HL' m s' ∧
+        GuestMapped ver a.profile.feat env HL' m s' tables ∧
         (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem) ∧
-        (LoadOut HL' m addr width res ∨ (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0)))
+        ((LoadOut HL' m addr width res ∧
+          ∀ w : MemWidth, width = w.bytes.toNat → LoadTranslated ver a.profile.feat cfg env HL' m w addr res s' tables) ∨ (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0)))
+
+section LoadResults
+variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+  {tables : HostLayout → GuestMem → Prop} {H : HostCallContract ver a.profile env sys tables}
+  {cfg : AgaveConfig} {img : ByteArray} {T : Nat}
+
+/-- Bulk probes only need the returned window, and can fall back on a miss. -/
+theorem LoadsAt.run (h : LoadsAt a H cfg img T) :
+    ∀ (HL : HostLayout) (m : GuestMem) (s : State) (hi top width : Nat) (addr : UInt64),
+      232 ≤ hi →
+      Entry a.profile.feat env s hi width → CallbackReady a.profile.feat env hi top s →
+      s.cpu.rip = Addr.add env.code.base T → s.cpu.gpr.get rax = addr.toBitVec →
+      CodeBuf.LoadedX64 a.profile.feat s env.code.base img →
+      GuestMapped ver a.profile.feat env HL m s tables → HL.Servable a.profile.feat env m s →
+      Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
+        (∀ x : Fin 16, xmmLo s' x = xmmLo s x) ∧
+        HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
+        GuestMapped ver a.profile.feat env HL' m s' tables ∧
+        (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem) ∧
+        (LoadOut HL' m addr width res ∨ (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0))) := by
+  intro HL m s hi top width addr room E C rip ax code hm sv
+  refine X64Arch.OReach.mono (h.resolve HL m s hi top width addr room E C rip ax code hm sv) ?_
+  rintro u ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out⟩
+  exact ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out.imp_left And.left⟩
+
+/-- A scalar load either translates under the returned layout or the
+block debit is negative and the helper returns zero without calling. -/
+theorem LoadsAt.scalar (h : LoadsAt a H cfg img T) :
+    ∀ (HL : HostLayout) (m : GuestMem) (s : State) (hi top : Nat) (w : MemWidth) (addr : UInt64),
+      232 ≤ hi →
+      Entry a.profile.feat env s hi w.bytes.toNat → CallbackReady a.profile.feat env hi top s →
+      s.cpu.rip = Addr.add env.code.base T → s.cpu.gpr.get rax = addr.toBitVec →
+      CodeBuf.LoadedX64 a.profile.feat s env.code.base img →
+      GuestMapped ver a.profile.feat env HL m s tables → HL.Servable a.profile.feat env m s →
+      Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
+        (∀ x : Fin 16, xmmLo s' x = xmmLo s x) ∧
+        HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
+        GuestMapped ver a.profile.feat env HL' m s' tables ∧
+        (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem) ∧
+        (LoadTranslated ver a.profile.feat cfg env HL' m w addr res s' tables ∨
+          (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0))) := by
+  intro HL m s hi top w addr room E C rip ax code hm sv
+  refine X64Arch.OReach.mono (h.resolve HL m s hi top _ addr room E C rip ax code hm sv) ?_
+  rintro u ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out⟩
+  exact ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out.imp_left fun h => h.2 w rfl⟩
+
+#trjitt_verify_axioms LoadsAt.scalar
+end LoadResults
 
 /-- The code at image offset `T` translates store addresses, calling the host when it must. With the meter below 0 it
     may refuse instead. -/
@@ -96,8 +148,8 @@ def StoresAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler
 
 /-- One guest step from `st` matched on the oracle machine with host side `g`: `SlotStep` for a slot
     that may call the host. A store-fault callback keeps the host side. -/
-def OSlotStep (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) (E : Effect) (img : ByteArray) (ir : PackedIrProg)
+def OSlotStep (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler} {policy : HostLayout → GuestMem → Prop}
+    (H : HostCallContract ver a.profile env sys policy) (E : Effect) (img : ByteArray) (ir : PackedIrProg)
     (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) (n : Int) (next off' : Nat) : Prop :=
   ∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat),
     stepPackedIr ir sys st = .cont st' ∧ st'.vm.pc = next ∧ st'.vm.cu = st.vm.cu - 1 ∧
@@ -129,27 +181,27 @@ def LoadEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv
 /-- **A faulting access.** The guest halts with an access violation and the host reaches the
     slot's fault stub at image offset `F` in at least one step, with the invariant intact, `refund`
     units of the block debit outstanding and the faulting address in `ctx.fault_vaddr`. -/
-def MemTrap (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : X64Site) (top : Nat)
+def MemTrap (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler} {policy : HostLayout → GuestMem → Prop}
+    (H : HostCallContract ver a.profile env sys policy) (cfg : AgaveConfig) (L : X64Site) (top : Nat)
     (img : ByteArray) (ir : PackedIrProg) (st : PackedIrState) (ms : X64Arch.MachineState)
     (g : HostSide) (vm' : VmState) (addr : UInt64) (refund : Int) (F : Nat) : Prop :=
   ∃ (mt : X64Arch.MachineState) (k : Nat),
     stepPackedIr ir sys st = .halt .accessViolation vm' ∧ StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
     FaultStubEntry a.profile.feat env.code.base img F refund vm' mt.1 ∧
-    (∃ HL', MemInv ver cfg a.profile.feat env HL' L top st mt.1) ∧
+    (∃ HL', MemInv ver cfg a.profile.feat env HL' L top st mt.1 policy) ∧
     env.faultVaddr mt.1.proc.mm.mem = addr.toBitVec
 
 /-- **A refused store.** The helper saw the meter below 0 and returned `0`, so the host jumped to
     the slot's fault stub with the meter still below 0 and the state before the slot intact. -/
-def MemLost (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : X64Site) (top : Nat)
+def MemLost (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler} {policy : HostLayout → GuestMem → Prop}
+    (H : HostCallContract ver a.profile env sys policy) (cfg : AgaveConfig) (L : X64Site) (top : Nat)
     (img : ByteArray) (st : PackedIrState) (ms : X64Arch.MachineState)
     (g : HostSide) (d : Int) (F : Nat) : Prop :=
   ∃ (mt : X64Arch.MachineState) (k : Nat),
     StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
     X64Boundary mt.1 st d ∧ (mt.1.cpu.gpr.get x64Cu).toInt < 0 ∧
     X64At a.profile.feat env.code.base img F mt.1 ∧
-    (∃ HL', MemInv ver cfg a.profile.feat env HL' L top st mt.1)
+    (∃ HL', MemInv ver cfg a.profile.feat env HL' L top st mt.1 policy)
 
 section Guest
 
@@ -304,11 +356,11 @@ theorem load_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List By
     LT, hvec.trans A.vec⟩
 
 /-- What the callback path asks of the entry state, from the block invariant. -/
-theorem callbackReady_of {hi T ret : Nat} {w : MemWidth} {va : UInt64} {s1 : State}
-    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1)
+theorem callbackReady_of {policy : HostLayout → GuestMem → Prop} {hi T ret : Nat} {w : MemWidth} {va : UInt64} {s1 : State}
+    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1 policy)
     (hhi : ms.1.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hroom : helperRoom ≤ hi)
     (hle : hi ≤ top) (hal : (env.stack.base.toNat + hi) % 16 = 0)
-    (A : AtHelper a.profile.feat ver env HL st.vm.mem hi T ret w va img ms.1 s1) :
+    (A : AtHelper a.profile.feat ver env HL st.vm.mem hi T ret w va img ms.1 s1 policy) :
     CallbackReady a.profile.feat env (hi - 16) top s1 := by
   have henv := hI.env_ok
   have htop := hI.topIn

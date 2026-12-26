@@ -52,13 +52,14 @@ theorem Ground.lines (g : Ground env sp fb) : Lines env sp fb := by
   rw [BitVec.toNat_sub]; simp only [BitVec.toNat_ofNat]; have := sp.isLt; omega
 
 /-- **What memory holds.** `E` is memory at entry, `lr` the return address. -/
-structure Held (ver : Version) (env : HostEnv) (sp fb lr : BitVec 64) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64) (E : Memory) (t : ArmState) : Prop where
+structure Held (ver : Version) (env : HostEnv) (sp fb lr : BitVec 64) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64) (E : Memory) (t : ArmState)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
   link  : extractLsb' 0 64 (Memory.read_bytes 16 (sp - 16#64) t.mem) = lr
   regs  : RegsAt env.ctx R t.mem
-  host  : HostMem ver env HL m fb.toNat t
+  host  : HostMem ver env HL m fb.toNat t policy
   above : ∀ x : BitVec 64, sp.toNat ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < fb.toNat ∨ fb.toNat + 160 ≤ x.toNat) → t.mem x = E x
 
-theorem Held.congr (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb) (hm : t.mem = s.mem) : Held ver env sp fb lr HL m R E t :=
+theorem Held.congr {policy : HostLayout → GuestMem → Prop} (h : Held ver env sp fb lr HL m R E s policy) (g : Ground env sp fb) (hm : t.mem = s.mem) : Held ver env sp fb lr HL m R E t policy :=
   ⟨by rw [hm]; exact h.link, by rw [hm]; exact h.regs, h.host.congr g.wf hm, fun x a b c => (congrFun hm x).trans (h.above x a b c)⟩
 
 /-- The bytes a read covers. -/
@@ -114,15 +115,15 @@ theorem Held.quiet (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb)
     rw [read_keep (by decide) (by omega) (fun x a b => out x (by omega) (by omega))]; exact h.regs i hi
 
 /-- **The load helper**: a lazy-read callback may have opened or refreshed regions. -/
-theorem Held.lazyLoaded {v : UInt64} {width : Nat} (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb)
+theorem Held.lazyLoaded {policy : HostLayout → GuestMem → Prop} {v : UInt64} {width : Nat} (h : Held ver env sp fb lr HL m R E s policy) (g : Ground env sp fb)
     (hx : r (.GPR xCtx) s = env.ctx) (hsp : r (.GPR 31#5) s = sp - 16#64)
-    (o : LazyLoadOut ver env HL m fb.toNat v width s t) :
-    ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Held ver env sp fb lr HL' m R E t ∧ ArmLoadOut HL' m v width (r (.GPR xTmp1) t) := by
+    (o : LazyLoadOut ver env HL m fb.toNat v width s t policy) :
+    ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Held ver env sp fb lr HL' m R E t policy ∧ ArmLoadOut HL' m v width (r (.GPR xTmp1) t) := by
   obtain ⟨l1, l2, l3, l4⟩ := g.lines
   have g1 := g.lo
   have g2 := g.le
   have g3 := g.hi
-  obtain ⟨ret, ready, _, HL', e, mp, tb, ans⟩ := o
+  obtain ⟨ret, ready, _, _, HL', e, mp, tb, ans⟩ := o
   have up : ∀ x : BitVec 64, sp.toNat - 16 ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < fb.toNat ∨ fb.toNat + 160 ≤ x.toNat) → t.mem x = s.mem x :=
     fun x a b c => ret.above x (by rw [hsp, l4]; exact a) b c
   refine ⟨HL', e, ⟨?_, fun i hi => ?_, ⟨mp, tb, ready⟩, fun x a b c => (up x (by omega) b c).trans (h.above x a b c)⟩, ans⟩

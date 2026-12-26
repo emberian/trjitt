@@ -373,6 +373,40 @@ theorem TableOk.owned {L : HostLayout} {m : GuestMem} (T : TableOk L m) {k : Nat
   · exact p.at_ hle
   · have := p.lo; have := p.hi; show _ ≤ (regionOf m (L.home k)).data.size; omega
 
+/-- The physical table facts used by both load helpers, independently of how
+a host records the remaining readable extent. -/
+class ReadableTable (P : HostLayout → GuestMem → Prop) : Prop where
+  home : ∀ {L m}, P L m → ∀ k, k < L.count →
+    (L.home k).Valid m ∧ L.home k ≠ .table ∧ L.home k ≠ .flat .rodata
+  piece : ∀ {L m}, P L m → ∀ k, k < L.count →
+    Piece (regionOf m (L.home k)) (L.base (L.home k)) (L.ext k)
+  mono : ∀ {L m}, P L m → ∀ j k, j ≤ k → k < L.count →
+    (L.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat
+  covers : ∀ {L m}, P L m → ∀ i, i < m.extRegions.size → ∀ (a : UInt64) (n : Nat), 1 ≤ n → n ≤ 8 →
+    (m.extRegions[i]!).vaddr.toNat ≤ a.toNat →
+    a.toNat + n ≤ (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size →
+    ∃ k, Candidate L a k ∧ L.home k = .ext i ∧
+      (a.toNat + n ≤ (L.ext k).vmAddr.toNat + (L.ext k).len.toNat ∨ (L.ext k).flags &&& 8 ≠ 0)
+
+instance : ReadableTable TableOk where
+  home h := h.home
+  piece h := h.piece
+  mono h := h.mono
+  covers h i hi a n h1 h8 lo stop :=
+    let ⟨k, c, e, b⟩ := h.covers i hi a n h1 h8 lo stop
+    ⟨k, c, e, .inl b⟩
+
+theorem ReadableTable.owned {P : HostLayout → GuestMem → Prop} [ReadableTable P] {L : HostLayout} {m : GuestMem} (T : P L m) {k : Nat} (hk : k < L.count) {a n : Nat}
+    (hle : (L.ext k).vmAddr.toNat ≤ a) (hb : a - (L.ext k).vmAddr.toNat + n ≤ (L.ext k).len.toNat) :
+    L.Owns m (span L m (L.home k)) ∧ Addr.add (L.ext k).hostPtr (a - (L.ext k).vmAddr.toNat) =
+        Addr.add (span L m (L.home k)).base (a - (regionOf m (L.home k)).vaddr.toNat) ∧
+      a - (regionOf m (L.home k)).vaddr.toNat + n ≤ (span L m (L.home k)).len := by
+  have h := ReadableTable.home T k hk
+  have p := ReadableTable.piece T k hk
+  refine ⟨owns_of_valid h.1, ?_, ?_⟩ <;> rw [span_of_ne h.2.1]
+  · exact p.at_ hle
+  · have := p.lo; have := p.hi; show _ ≤ (regionOf m (L.home k)).data.size; omega
+
 /-- An empty table serves a guest without accounts whose flat regions are open. -/
 theorem TableOk.empty {L : HostLayout} {m : GuestMem} (hc : L.count = 0) (hm : m.extRegions.size = 0)
     (ho : ∀ rid, L.opened rid = if (getRegion m rid).writable then (getRegion m rid).data.size else 0) : TableOk L m where

@@ -28,10 +28,10 @@ theorem aligned4_mod {x : BitVec 64} (h : Aligned x 4) : x.toNat % 16 = 0 := by
   simpa [BitVec.extractLsb, BitVec.extractLsb'_toNat] using h
 
 /-- `SaveArea` avoids everything `GuestMapped` reads. -/
-theorem mapped_saveArea {s t : ArmState} (hm : GuestMapped ver env L m s) (hw : EnvWf env) {S : Nat}
+theorem mapped_saveArea {P : HostLayout → GuestMem → Prop} {s t : ArmState} (hm : GuestMapped ver env L m s P) (hw : EnvWf env) {S : Nat}
     (hlo : env.stack.base.toNat + 112 ≤ S) (hhi : S ≤ env.stack.base.toNat + env.stack.len)
     (hmem : ∀ x : BitVec 64, ¬ SaveArea env.ctx.toNat S x.toNat → t.mem x = s.mem x) :
-    GuestMapped ver env L m t := by
+    GuestMapped ver env L m t P := by
   have hcs := hw.ctx_stack
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   dsimp only at hcs

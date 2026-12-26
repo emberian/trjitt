@@ -1040,6 +1040,7 @@ def servingHost (ver : Version) (prof : Profile) (env : HostEnv) :
   sysv := fun h => h.1.1
   fault_sound := fun h he => h.1.2.1 _ _ _ _ _ he
   load_sound := fun h he => h.1.2.2.1 _ _ _ _ _ he
+  load_live := fun _ he ok => (he.missed (he.mapped.ext_ok.loadHit ok)).elim
   fault_live := fun h _ _ hc => h.2 hc
   sys_sound := fun h he => h.1.2.2.2 _ _ _ he rfl
   returns := by

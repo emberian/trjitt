@@ -32,8 +32,9 @@ theorem Calm.trans {ctx sp : BitVec 64} {M M' M'' : Memory} (h : Calm ctx sp M M
   fun a h1 h2 => (h' a h1 h2).trans (h a h1 h2)
 
 /-- What a lookup needs: the guest in host memory, the tables at `x29`, a ready trampoline, and room below `sp`. -/
-structure Ready (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (F : Nat) (z : Sy) (t : ArmState) : Prop where
-  mapped    : GuestMapped ver env L m t
+structure Ready (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (F : Nat) (z : Sy) (t : ArmState)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+  mapped    : GuestMapped ver env L m t policy
   tables    : RegionTables ver L m F t
   hostReady : HostReady env t
   wf        : EnvWf env
@@ -42,8 +43,8 @@ structure Ready (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) 
   align     : Aligned (z.G 31#5) 4
   room      : env.stack.base.toNat + 32 ≤ (z.G 31#5).toNat ∧ (z.G 31#5).toNat ≤ F ∧ F + 160 ≤ env.stack.base.toNat + env.stack.len
 
-theorem Ready.keep {F : Nat} (h : Ready ver env L m F z t) {z' : Sy} {t' : ArmState} (hm : t'.mem = t.mem) (h0 : z'.G 0#5 = z.G 0#5) (h29 : z'.G 29#5 = z.G 29#5) (h31 : z'.G 31#5 = z.G 31#5) :
-    Ready ver env L m F z' t' :=
+theorem Ready.keep {policy : HostLayout → GuestMem → Prop} {F : Nat} (h : Ready ver env L m F z t policy) {z' : Sy} {t' : ArmState} (hm : t'.mem = t.mem) (h0 : z'.G 0#5 = z.G 0#5) (h29 : z'.G 29#5 = z.G 29#5) (h31 : z'.G 31#5 = z.G 31#5) :
+    Ready ver env L m F z' t' policy :=
   ⟨h.mapped.frame (fun _ _ _ _ _ => congrFun hm _) (fun _ _ => congrFun hm _), h.tables.congr (fun _ _ _ => congrFun hm _),
     h.hostReady.congr h.wf (fun _ _ => congrFun hm _), h.wf, h0.trans h.ctx, h29.trans h.fp,
     by rw [h31]; exact h.align, by rw [h31]; exact h.room⟩

@@ -49,24 +49,25 @@ theorem coldAddr_bv (R : Nat → UInt64) (b : Nat) (o : Int16) :
 
 /-- At the helper's first instruction, one return address below the mode word. -/
 structure AtCall (ver : Version) (cfg : AgaveConfig) (prof : Profile) (a : X64Abi) (img : ByteArray) (p : Nat)
-    (E : State) (HL : HostLayout) (m : GuestMem) (kr : Nat) (w : MemWidth) (va : UInt64) (s1 : State) : Prop where
+    (E : State) (HL : HostLayout) (m : GuestMem) (kr : Nat) (w : MemWidth) (va : UInt64) (s1 : State)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
   entry  : Entry prof.feat (oracleEnv a) s1 (p - 16) w.bytes.toNat
   ready  : CallbackReady prof.feat (oracleEnv a) (p - 16) (topOff a) s1
   raxV   : s1.cpu.gpr.get rax = va.toBitVec
   retA   : rd64 s1.proc.mm.mem (Addr.add a.stackBase (p - 16)) = Addr.add a.codeBase kr
   loaded : CodeBuf.LoadedX64 prof.feat s1 a.codeBase img
-  mem    : ColdMem ver cfg prof a HL m s1
+  mem    : ColdMem ver cfg prof a HL m s1 policy
 
 /-- **The invariant behind the helper.** `Cold` with the registers of the call site: the helper returned
     `res`, moved `rsp` back and kept the rest. -/
-theorem Cold.back (P : ColdPlace a p) (hG : StackFacts p G)
-    (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {g : Gprs} {F : List Fact} {k1 kr : Nat}
+theorem Cold.back {policy : HostLayout → GuestMem → Prop} (P : ColdPlace a p) (hG : StackFacts p G)
+    (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s policy) {g : Gprs} {F : List Fact} {k1 kr : Nat}
     (hc : CS a 0 (p + 40) true s k1 g F s1) (hF : Stable (coldF HL G R) F) (hR : RegFacts R F) {md' rf' cu' rd' : BitVec 64}
     {pc' : Nat} (L : LoopRegs a (p - 16) g pc' md' rf' cu' rd')
     (hret : rd64 s1.proc.mm.mem (Addr.add a.stackBase (p - 16)) = Addr.add a.codeBase kr) {res : BitVec 64}
     (hr : Returned prof.feat (oracleEnv a) (p - 16) (topOff a) s1 res s2) (hfl : HL'.flatPtr = HL.flatPtr)
-    (hm : ColdMem ver cfg prof a HL' m s2) :
-    Cold ver cfg prof a img p G E HL' m R pc' md' rf' cu' rd' kr s2 ∧
+    (hm : ColdMem ver cfg prof a HL' m s2 policy) :
+    Cold ver cfg prof a img p G E HL' m R pc' md' rf' cu' rd' kr s2 policy ∧
       s2.cpu.gpr.get rax = res ∧ Keep [rax, rsp] g s2.cpu.gpr := by
   have z := P.runIn h.env
   have hwf := P.wf
@@ -139,11 +140,11 @@ theorem coldF_low (hp : 16 ≤ p) (hG : StackFacts p G) : Clear 8 (.stk (p - 16)
   · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hf; trivial
 
 /-- The entry of a translation helper, from a tracked run that has just called it. -/
-theorem Cold.atCall (P : ColdPlace a p) (hE : EntryFrame a p E) (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G)
-    (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {g : Gprs} {F : List Fact} {k1 kr : Nat} {w : MemWidth}
+theorem Cold.atCall {policy : HostLayout → GuestMem → Prop} (P : ColdPlace a p) (hE : EntryFrame a p E) (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G)
+    (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s policy) {g : Gprs} {F : List Fact} {k1 kr : Nat} {w : MemWidth}
     {va : UInt64} (hc : CS a 0 (p + 40) true s k1 g (.w64 (.stk (p - 16)) (a.codeBase.add kr) :: F) s1) (hF : Stable (coldF HL G R) F)
     (hkr : kr < img.size) (hrsp : g.rsp = a.stackBase.add (p - 16)) (hrax : g.rax = va.toBitVec)
-    (hrcx : g.rcx = BitVec.ofNat 64 w.bytes.toNat) : AtCall ver cfg prof a img p E HL m kr w va s1 := by
+    (hrcx : g.rcx = BitVec.ofNat 64 w.bytes.toNat) : AtCall ver cfg prof a img p E HL m kr w va s1 policy := by
   have z := P.runIn h.env
   have hwf := P.wf
   have htop := P.top
@@ -245,21 +246,21 @@ theorem back_bump (md rf cu : BitVec 64) :
   · rfl
 
 /-- **A guest load** into the destination register. With the meter below 0 the host may refuse a lazy-read load, whatever the guest does. -/
-theorem load_step {arch : X64Arch} {sys : SyscallHandler}
-    (H : HostCallContract ver arch.profile (oracleEnv a) sys)
+theorem load_step {policy : HostLayout → GuestMem → Prop} {arch : X64Arch} {sys : SyscallHandler}
+    (H : HostCallContract ver arch.profile (oracleEnv a) sys policy)
     (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts p G) (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G)
     (C : CoreAt img off n pool tl ts epi mid dict bias k0 kD) (htl : off tl < img.size)
     (hT : LoadsAt arch H cfg img (off tl)) {rd rd' : BitVec 64}
-    (h : Cold ver cfg arch.profile a img p G E HL m R pc md rf cu rd k s) {d b : UInt8} {o : Int16} {w : MemWidth} {q : Nat}
+    (h : Cold ver cfg arch.profile a img p G E HL m R pc md rf cu rd k s policy) {d b : UInt8} {o : Int16} {w : MemWidth} {q : Nat}
     (hW : WordAt img q ⟨ldxTag w ||| coldFlagReg, d, b, o, 0⟩) (hd : d.toNat < 11) (hb : b.toNat < 11)
     (hdec : AtDecode a p s off n (coldF HL G R) pc md rf cu rd' q (ldxTag w ||| coldFlagReg) s1) :
     X64Arch.OReach arch H s1 (fun s' => (match m.loadWithCfg cfg w (coldAddr R b.toNat o) with
       | some v => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver cfg arch.profile a img p G E HL' m (upd R d.toNat v) (pc + 1)
-          md (payRf md rf) (payCu md cu) rd' (off (lid n 28)) s'
+          md (payRf md rf) (payCu md cu) rd' (off (lid n 28)) s' policy
       | none => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver cfg arch.profile a img p G E HL' m R pc md (payRf md rf)
-          (payCu md cu) rd' (off (lid n 14)) s') ∨
+          (payCu md cu) rd' (off (lid n 14)) s' policy) ∨
       ((backCu md (payRf md rf) (payCu md cu)).toInt < 0 ∧ ∃ HL', HL'.flatPtr = HL.flatPtr ∧
-        Cold ver cfg arch.profile a img p G E HL' m R pc md (payRf md rf) (payCu md cu) rd' (off (lid n 14)) s')) := by
+        Cold ver cfg arch.profile a img p G E HL' m R pc md (payRf md rf) (payCu md cu) rd' (off (lid n 14)) s' policy)) := by
   have lift : ∀ {s0 : State} {Q : State → Prop}, ExecReach arch.profile s0 Q →
       X64Arch.OReach arch H s0 Q := X64OpSimSlow.oreach_of_exec
   obtain ⟨g0, hc, L, hrdx, h10⟩ := hdec
@@ -345,10 +346,10 @@ theorem load_step {arch : X64Arch} {sys : SyscallHandler}
   refine X64Arch.OReach.trans (lift hcall) ?_
   rintro s8 ⟨kr, g8, h8, hkin, hrest, hrax8, hrcx8, h118, L8⟩
   have A := h.atCall (w := w) (va := coldAddr R b.toNat o) P hE hGc h8 (fun _ hf _ => hf) hkin L8.rsp hrax8 hrcx8
-  refine X64Arch.OReach.trans (hT.run HL m s8 (p - 16) (topOff a) w.bytes.toNat _ (by omega)
+  refine X64Arch.OReach.trans (hT.scalar HL m s8 (p - 16) (topOff a) w _ (by omega)
     A.entry A.ready h8.rip A.raxV A.loaded A.mem.mapped A.mem.serv) ?_
   rintro s9 ⟨HL', res, hr, -, hflat, hserv', hm', htab', hout⟩
-  have hm9 : ColdMem ver cfg arch.profile a HL' m s9 :=
+  have hm9 : ColdMem ver cfg arch.profile a HL' m s9 policy :=
     ⟨hm', hserv', htab' A.mem.tables, hr.tramp A.mem.tramp⟩
   obtain ⟨h9, hrax, hk⟩ := h.back (HL' := HL') P hG h8 (fun f hf hx => List.mem_cons_of_mem _ hf)
     (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) L8 A.retA hr hflat hm9
@@ -370,7 +371,7 @@ theorem load_step {arch : X64Arch} {sys : SyscallHandler}
   have L9 : LoopRegs a (p - 8) { s9.cpu.gpr with r15 := payCu md cu } pc md (payRf md rf) (payCu md cu) rd' :=
     ⟨h9.regs.rbx, h9.regs.rsp, h9.regs.rsi, h9.regs.r8, h9.regs.r9, rfl, h9.regs.rdi⟩
   have fault : res = 0 → ExecReach arch.profile s10 (fun s' => ∃ HL', HL'.flatPtr = HL.flatPtr ∧
-      Cold ver cfg arch.profile a img p G E HL' m R pc md (payRf md rf) (payCu md cu) rd' (off (lid n 14)) s') := fun h0 => by
+      Cold ver cfg arch.profile a img p G E HL' m R pc md (payRf md rf) (payCu md cu) rd' (off (lid n 14)) s' policy) := fun h0 => by
     refine ExecReach.of_steps ((h10'.testJe_t z0 rax _ h14 c7 c8 (hrax.trans h0)).mono fun s11 h11 => ?_)
     exact ⟨HL', hflat, h9.of_cs P hG (h11.widen (hi := p + 40)).1 L9 (coldF_regs HL' G R) fun _ hf _ => hf⟩
   rcases hout with hout | ⟨h0, hlow⟩
@@ -378,7 +379,7 @@ theorem load_step {arch : X64Arch} {sys : SyscallHandler}
   · refine lift ((fault h0).mono fun s' h' => .inr ⟨?_, h'⟩)
     rwa [show s8.cpu.gpr.get Trjitt.Emit.X64Encoder.r15 = backCu md (payRf md rf) (payCu md cu) from by rw [h8.gpr]; exact L8.r15] at hlow
   refine X64Arch.OReach.mono ?_ fun s' h' => .inl h'
-  have LT := loadTranslated_of_out hm' hT.gaps hout
+  have LT := hout
   cases hv : m.loadWithCfg cfg w (coldAddr R b.toNat o) with
   | none => exact lift (fault (LT.fault hv))
   | some v =>

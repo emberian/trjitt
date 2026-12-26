@@ -228,6 +228,7 @@ theorem contract (W : K.Wf) (S : Starts X K) {R : Hosts arch X K} (d : Nat) (ih 
       · exact (R d c a).sysv (own h.1 hi)
     fault_sound := fun h he => (R d c a).fault_sound (own h.1 (not_invokes he)) he
     load_sound := fun h he => (R d c a).load_sound (own h.1 (not_invokes_load he)) he
+    load_live := fun h he => (R d c a).load_live (own h.1 (not_invokes_load he)) he
     fault_live := fun h he => (R d c a).fault_live (own h.1 (not_invokes he)) he
     sys_sound := fun {s t g' L vm hash} h he => by
       by_cases hi : Invokes K a s
@@ -514,6 +515,7 @@ theorem contract (W : K.Wf) (S : Starts X K) {R : Hosts X K} (d : Nat) (ih : ∀
       · exact (R d c env hw hb).aapcs (own h.1 hi)
     fault_sound := fun h he => (R d c env hw hb).fault_sound (own h.1 (not_invokes he)) he
     load_sound := fun h he => (R d c env hw hb).load_sound (own h.1 (not_invokes_load he)) he
+    load_live := fun h he => (R d c env hw hb).load_live (own h.1 (not_invokes_load he)) he
     fault_live := fun h he => (R d c env hw hb).fault_live (own h.1 (not_invokes he)) he
     sys_sound := fun {s t g' L vm hash} h he => by
       by_cases hi : Invokes K env s

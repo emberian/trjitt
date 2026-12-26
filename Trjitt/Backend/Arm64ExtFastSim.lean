@@ -119,9 +119,9 @@ def Quieted (ctx sp : BitVec 64) (s t : ArmState) : Prop :=
 
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem}
 
-theorem mapped_quieted {s t : ArmState} (hm : GuestMapped ver env L m s) (hwf : EnvWf env) {sp : BitVec 64}
+theorem mapped_quieted {P : HostLayout → GuestMem → Prop} {s t : ArmState} (hm : GuestMapped ver env L m s P) (hwf : EnvWf env) {sp : BitVec 64}
     (room : env.stack.base.toNat + 32 ≤ sp.toNat ∧ sp.toNat ≤ env.stack.base.toNat + env.stack.len)
-    (h : Quieted env.ctx sp s t) : GuestMapped ver env L m t := by
+    (h : Quieted env.ctx sp s t) : GuestMapped ver env L m t P := by
   have hcs := hwf.ctx_stack
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   dsimp only at hcs
@@ -137,7 +137,7 @@ theorem mapped_quieted {s t : ArmState} (hm : GuestMapped ver env L m s) (hwf : 
   · unfold Hint; rw [hwf.ctx_add (by omega)]; omega
 
 /-- Entry `i` of the table, as the helpers read it. -/
-theorem entry_of_mapped {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat} (hi : i < L.count) :
+theorem entry_of_mapped {P : HostLayout → GuestMem → Prop} {s : ArmState} (hm : GuestMapped ver env L m s P) {i : Nat} (hi : i < L.count) :
     EntryIs s (L.extPtr + BitVec.ofNat 64 (32 * i)) (L.ext i).vmAddr (L.ext i).len (L.ext i).hostPtr ∧
       read_mem_bytes 4 (L.extPtr + BitVec.ofNat 64 (32 * i) + 24#64) s = (L.ext i).flags := by
   obtain ⟨h1, h2, h3, h4⟩ := hm.ext_at i hi
@@ -435,10 +435,10 @@ theorem search (base : BitVec 64) (i N : Nat) (hN : N < 2 ^ 64) :
 
 /-- A call of the fast path at word `j`, entered at `s`. -/
 structure LookCall (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (writable : Bool)
-    (base : BitVec 64) (j : Nat) (s : ArmState) : Prop where
+    (base : BitVec 64) (j : Nat) (s : ArmState) (P : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
   words  : HasWords base j s (lookWords writable)
   align  : CheckSPAlignment s
-  mapped : GuestMapped ver env L m s
+  mapped : GuestMapped ver env L m s P
   wf     : EnvWf env
   ctx    : r (.GPR xCtx) s = env.ctx
   room   : env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧
@@ -467,7 +467,7 @@ theorem FastHit.after {writable : Bool} {k : Nat} {s u v : ArmState} (h : StepN 
 section
 variable {writable : Bool} {base : BitVec 64} {j : Nat} {s u : ArmState}
 
-theorem LookCall.parts (C : LookCall ver env L m writable base j s) :
+theorem LookCall.parts {P : HostLayout → GuestMem → Prop} (C : LookCall ver env L m writable base j s P) :
     HasWords base j s (fastHead (2 * fastExtra writable)) ∧ HasWords base (j + 9) s (hintWords writable) ∧
     HasWords base (j + fastExtra writable + 30) s [encodeMovz64 xCallDepth 0#16 0#2] ∧
     HasWords base (j + fastExtra writable + 31) s searchLoop ∧
@@ -486,11 +486,11 @@ theorem LookCall.parts (C : LookCall ver env L m writable base j s) :
   · exact ⟨w0, w1, w2, w3, w4, w5, w6, w7⟩
   · exact ⟨w0, w1, w2, w3, w4, w5, w6, w7⟩
 
-theorem LookCall.keep (C : LookCall ver env L m writable base j s) (h : Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s u) :
-    GuestMapped ver env L m u := mapped_quieted C.mapped C.wf C.room (C.ctx ▸ h)
+theorem LookCall.keep {P : HostLayout → GuestMem → Prop} (C : LookCall ver env L m writable base j s P) (h : Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s u) :
+    GuestMapped ver env L m u P := mapped_quieted C.mapped C.wf C.room (C.ctx ▸ h)
 
 /-- From the pop of `x19` and `x20`. -/
-theorem lowOut (C : LookCall ver env L m writable base j s) (h : Low s (r (.GPR xTmp1) s) u)
+theorem lowOut {P : HostLayout → GuestMem → Prop} (C : LookCall ver env L m writable base j s P) (h : Low s (r (.GPR xTmp1) s) u)
     (hpc : r .PC u = wordAddr base (j + fastExtra writable + 63 + fastExtra writable)) : LookedOn writable base j s u := by
   obtain ⟨-, -, -, -, -, -, -, w⟩ := C.parts
   obtain ⟨t, st, p, hp⟩ := h.pop hpc C.align
@@ -500,7 +500,7 @@ theorem lowOut (C : LookCall ver env L m writable base j s) (h : Low s (r (.GPR 
   cases writable <;> rfl
 
 /-- From the first pop. -/
-theorem midsOut (C : LookCall ver env L m writable base j s) (h : Mids s u) (h1 : r (.GPR xTmp1) u = r (.GPR xTmp1) s)
+theorem midsOut {P : HostLayout → GuestMem → Prop} (C : LookCall ver env L m writable base j s P) (h : Mids s u) (h1 : r (.GPR xTmp1) u = r (.GPR xTmp1) s)
     (hpc : r .PC u = wordAddr base (j + fastExtra writable + 62 + fastExtra writable)) : LookedOn writable base j s u := by
   obtain ⟨-, -, -, -, -, -, -, w⟩ := C.parts
   obtain ⟨t, st, p, hl⟩ := h.window hpc C.align (w 0 (by decide))
@@ -539,7 +539,7 @@ theorem flagTest (base : BitVec 64) (i : Nat) (u : ArmState) (hpc : r .PC u = wo
     exact not_congr bits
 
 /-- **An entry that serves the access**: its address in `x19`, the offset in `x16`. -/
-theorem atTake (C : LookCall ver env L m writable base j s) (h : Mids s u)
+theorem atTake {P : HostLayout → GuestMem → Prop} (C : LookCall ver env L m writable base j s P) (h : Mids s u)
     (hpc : r .PC u = wordAddr base (j + fastExtra writable + 57 + fastExtra writable))
     {i : Nat} (hi : i < L.count)
     (hx : r (.GPR xCallDepth) u = L.extPtr + BitVec.ofNat 64 (32 * i))
@@ -572,7 +572,7 @@ theorem atTake (C : LookCall ver env L m writable base j s) (h : Mids s u)
     fun a h1 h2 => (congrFun f5.mem_eq_of_pure a).trans (l4.mem a h1 h2)⟩
 
 /-- **An entry that holds the access**: its address in `x19`, the offset in `x16`. -/
-theorem atHit (C : LookCall ver env L m writable base j s) (h : Mids s u) (hpc : r .PC u = wordAddr base (j + fastExtra writable + 57))
+theorem atHit {P : HostLayout → GuestMem → Prop} (C : LookCall ver env L m writable base j s P) (h : Mids s u) (hpc : r .PC u = wordAddr base (j + fastExtra writable + 57))
     (h1 : r (.GPR xTmp1) u = r (.GPR xTmp1) s) {i : Nat} (hi : i < L.count)
     (hx : r (.GPR xCallDepth) u = L.extPtr + BitVec.ofNat 64 (32 * i))
     (ho : r (.GPR xWin0) u = r (.GPR xTmp1) s - (L.ext i).vmAddr)
@@ -621,7 +621,7 @@ theorem guess_page (a : BitVec 64) : ∃ p, p < 512 ∧
   omega
 
 /-- **The binary search**, and the check of the entry it ends at. -/
-theorem atSearch (C : LookCall ver env L m writable base j s) (h : Mids s u) (hpc : r .PC u = wordAddr base (j + fastExtra writable + 30))
+theorem atSearch {P : HostLayout → GuestMem → Prop} (C : LookCall ver env L m writable base j s P) (h : Mids s u) (hpc : r .PC u = wordAddr base (j + fastExtra writable + 30))
     (h1 : r (.GPR xTmp1) u = r (.GPR xTmp1) s) (h3 : r (.GPR xTmp3) u = L.extPtr) (hn : L.count ≠ 0)
     (hN : L.count < 2 ^ 64) (hc : r (.GPR xFrameTop) u = BitVec.ofNat 64 L.count) :
     LookedOn writable base j s u ∨ FastHit L m writable s u := by
@@ -778,7 +778,7 @@ theorem atSearch (C : LookCall ver env L m writable base j s) (h : Mids s u) (hp
 /-- **The guessed entry.** Its index comes from memory the caller does not control; it is used only
     when it is below the number of entries. On hit, rotates `(row0, row1) -> (row1, row0)` in
     `region_guess[page]` before branching to `hitWords`. -/
-theorem atHint (C : LookCall ver env L m writable base j s) (h : Mids s u) (hpc : r .PC u = wordAddr base (j + 9))
+theorem atHint {P : HostLayout → GuestMem → Prop} (C : LookCall ver env L m writable base j s P) (h : Mids s u) (hpc : r .PC u = wordAddr base (j + 9))
     (h1 : r (.GPR xTmp1) u = r (.GPR xTmp1) s) (h3 : r (.GPR xTmp3) u = L.extPtr) (hn : L.count ≠ 0)
     (hN : L.count < 2 ^ 64) : LookedOn writable base j s u ∨ FastHit L m writable s u := by
   obtain ⟨-, whs, -, -, -, -, -, -⟩ := C.parts
@@ -1016,7 +1016,7 @@ theorem atHint (C : LookCall ver env L m writable base j s) (h : Mids s u) (hpc 
 /-- **The fast path.** Called with a guest address in `xTmp1` and a width in `xTmp2`, it returns the host
     address inside an entry that holds the access, or it leaves for the helper behind it with every
     register but `xTmp3` as it was. -/
-theorem lookPath (C : LookCall ver env L m writable base j s) (hpc : r .PC s = wordAddr base j)
+theorem lookPath {P : HostLayout → GuestMem → Prop} (C : LookCall ver env L m writable base j s P) (hpc : r .PC s = wordAddr base j)
     (herr : r .ERR s = .None) : LookedOn writable base j s s ∨ FastHit L m writable s s := by
   obtain ⟨w0, -, -, -, -, -, -, -⟩ := C.parts
   have hx4 : fastExtra writable ≤ 4 := by cases writable <;> decide
@@ -1222,10 +1222,10 @@ variable {writable : Bool} {base : BitVec 64} {j : Nat} {s : ArmState}
 
 /-- A call of what stands in front of a helper, at word `j`, entered at `s`. -/
 structure FastCall (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (writable : Bool)
-    (base : BitVec 64) (j : Nat) (s : ArmState) : Prop where
+    (base : BitVec 64) (j : Nat) (s : ArmState) (P : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
   words  : HasWords base j s (fastWords writable)
   align  : CheckSPAlignment s
-  mapped : GuestMapped ver env L m s
+  mapped : GuestMapped ver env L m s P
   wf     : EnvWf env
   ctx    : r (.GPR xCtx) s = env.ctx
   room   : env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧
@@ -1237,7 +1237,7 @@ def FellThrough (writable : Bool) (base : BitVec 64) (j : Nat) (s u : ArmState) 
     Popped s (r (.GPR xTmp1) s) t
 
 /-- **The try.** It returns the address of the access inside the guessed entry, or goes on behind itself with every register but `xTmp3` as it was. -/
-theorem tryPath (C : FastCall ver env L m writable base j s) (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None) :
+theorem tryPath {P : HostLayout → GuestMem → Prop} (C : FastCall ver env L m writable base j s P) (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None) :
     (∃ k t, StepN arm64HostMachine k s t ∧ r .PC t = wordAddr base (j + (22 + fastExtra writable)) ∧ Popped s (r (.GPR xTmp1) s) t) ∨
       FastHit L m writable s s := by
   have hx4 : fastExtra writable ≤ 4 := by cases writable <;> decide
@@ -1504,13 +1504,13 @@ theorem Popped.trans {s t u : ArmState} {a : BitVec 64} (h : Popped s (r (.GPR x
 /-- **The fast path.** Called with a guest address in `xTmp1` and a width in `xTmp2`, it returns the host
     address inside an entry that holds the access, or it leaves for the helper behind it with every
     register but `xTmp3` as it was. -/
-theorem fastPath (C : FastCall ver env L m writable base j s) (hpc : r .PC s = wordAddr base j)
+theorem fastPath {tables : HostLayout → GuestMem → Prop} (C : FastCall ver env L m writable base j s tables) (hpc : r .PC s = wordAddr base j)
     (herr : r .ERR s = .None) : FellThrough writable base j s s ∨ FastHit L m writable s s := by
   rcases tryPath C hpc herr with ⟨k, t, hk, p, P⟩ | h
   · obtain ⟨-, w⟩ := C.words.append
     have w : HasWords base (j + (22 + fastExtra writable)) s (lookWords writable) := by cases writable <;> exact w
     have sp : r (.GPR 31#5) t = r (.GPR 31#5) s := P.gpr _ (by decide) (by decide)
-    have C' : LookCall ver env L m writable base (j + (22 + fastExtra writable)) t :=
+    have C' : LookCall ver env L m writable base (j + (22 + fastExtra writable)) t tables :=
       ⟨fun i hi => fetch_prog P.program (w i hi), CheckSPAlignment_of_r_sp_eq sp C.align, mapped_quieted C.mapped C.wf C.room (C.ctx ▸ P.mem), C.wf,
         (P.gpr _ (by decide) (by decide)).trans C.ctx, by rw [sp]; exact C.room⟩
     rcases lookPath C' p P.err with ⟨k', u, hk', p', Q⟩ | ⟨k', u, i, hk', p', hi, h1, h2, Q⟩

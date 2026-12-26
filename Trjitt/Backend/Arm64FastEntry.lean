@@ -37,16 +37,16 @@ theorem HelperAt.of_program {writable : Bool} {base : BitVec 64} {J : Nat} {s t 
 
 /-- **From the call's target**: the host is at the helper's first word as if it had been called there, or
     the fast path has already returned. -/
-theorem HelperAt.enter {writable : Bool} {base : BitVec 64} {J : Nat} {s : ArmState} {words : List (BitVec 32)}
+theorem HelperAt.enter {P : HostLayout → GuestMem → Prop} {writable : Bool} {base : BitVec 64} {J : Nat} {s : ArmState} {words : List (BitVec 32)}
     (h : HelperAt writable base J s words) (hpc : r .PC s = wordAddr base J) (herr : r .ERR s = .None)
-    (hsp : CheckSPAlignment s) (hm : GuestMapped ver env L m s) (hwf : EnvWf env) (hx : r (.GPR xCtx) s = env.ctx)
+    (hsp : CheckSPAlignment s) (hm : GuestMapped ver env L m s P) (hwf : EnvWf env) (hx : r (.GPR xCtx) s = env.ctx)
     (room : env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧
       (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len) :
     (∃ k t J', StepN arm64HostMachine k s t ∧ r .PC t = wordAddr base J' ∧ HasWords base J' t words ∧
       Popped s (r (.GPR xTmp1) s) t) ∨ FastHit L m writable s s := by
   rcases h with h | ⟨hf, hw⟩
   · exact .inl ⟨0, s, J, .zero s, hpc, h, herr, rfl, rfl, fun _ _ _ => rfl, fun _ _ _ => rfl⟩
-  · refine (fastPath ⟨hf, hsp, hm, hwf, hx, room⟩ hpc herr).imp ?_ id
+  · refine (fastPath (tables := P) ⟨hf, hsp, hm, hwf, hx, room⟩ hpc herr).imp ?_ id
     rintro ⟨k, t, hk, hp, h⟩
     exact ⟨k, t, _, hk, hp, fun i hi => fetch_prog h.program (hw i hi), h⟩
 

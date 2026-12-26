@@ -24,7 +24,7 @@ open Trjitt.Backend.X64StoreFaultGuest (Within)
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
 
 /-- A served access has a non-null host address: 0 means "no region" to the caller. -/
-theorem host_ne_zero (hm : GuestMapped ver env L m s) {p : MemRegion × BitVec 64}
+theorem host_ne_zero {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) {p : MemRegion × BitVec 64}
     (hp : p ∈ placed L m) {v : UInt64} {n : Nat} (hn : 1 ≤ n) (hin : Within p.1 v n) :
     p.2 + BitVec.ofNat 64 (v.toNat - p.1.vaddr.toNat) ≠ 0#64 := by
   -- the first byte lies in a span that the guest owns
@@ -40,7 +40,7 @@ theorem host_ne_zero (hm : GuestMapped ver env L m s) {p : MemRegion × BitVec 6
       dsimp only at h1 h2
       have h1 : (L.ext k).vmAddr.toNat ≤ v.toNat := h1
       have h2 : v.toNat - (L.ext k).vmAddr.toNat + n ≤ (L.ext k).len.toNat := by rw [← hz]; exact h2
-      obtain ⟨a, b, c⟩ := hm.ext_ok.owned hk h1 h2
+      obtain ⟨a, b, c⟩ := (X64HostOracle.ReadableTable.owned hm.ext_ok) hk h1 h2
       exact ⟨_, _, a, b, by omega⟩
   obtain ⟨sp, o, ho, he, hl⟩ := own
   have hc := hm.owned_canon sp ho
@@ -81,9 +81,9 @@ theorem stepSpec_loadWidth0 (zones : ZoneMap) (addr : BitVec 64) (w : MemWidth) 
     cases w <;> simp⟩
 
 /-- The invariant survives any write confined to the slow path's stack bytes and the remembered index. -/
-theorem mapped_below48 (hm : GuestMapped ver env L m s) (hwf : EnvWf env) {sp : BitVec 64}
+theorem mapped_below48 {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) (hwf : EnvWf env) {sp : BitVec 64}
     (room : env.stack.base.toNat + 48 ≤ sp.toNat ∧ sp.toNat ≤ env.stack.base.toNat + env.stack.len)
-    {t : ArmState} (hmem : ∀ a, ¬ Below48 sp a → ¬ Hint env.ctx a → t.mem a = s.mem a) : GuestMapped ver env L m t := by
+    {t : ArmState} (hmem : ∀ a, ¬ Below48 sp a → ¬ Hint env.ctx a → t.mem a = s.mem a) : GuestMapped ver env L m t P := by
   refine hm.frame (fun sp' hsp' a h1 h2 => hmem a ?_ ?_) (fun j hj => hmem _ ?_ ?_)
   · have hdj := (hm.owned_sep sp' hsp').2
     unfold HostSpan.disjoint at hdj

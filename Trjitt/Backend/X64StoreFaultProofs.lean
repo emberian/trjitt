@@ -1624,9 +1624,9 @@ theorem store_to_ext {prof : Profile} {ver : Version} {env : HostEnv} {L : HostL
 
 /-- The surroundings of the table search in a helper entered at `rsp = stack.base + lo + 40`
     over a mapped guest memory. -/
-theorem extFrame_of_entry {prof : Profile} {ver : Version} {env : HostEnv} {L : HostLayout}
+theorem extFrame_of_entry {P : HostLayout → GuestMem → Prop} {prof : Profile} {ver : Version} {env : HostEnv} {L : HostLayout}
     {m : GuestMem} {s : State} {lo width : Nat}
-    (hE : Entry prof.feat env s (lo + 40) width) (hm : GuestMapped ver prof.feat env L m s) :
+    (hE : Entry prof.feat env s (lo + 40) width) (hm : GuestMapped ver prof.feat env L m s P) :
     ExtFrame prof.feat ⟨s, StackBelow env (lo + 40), env.stack⟩ env.ctx lo L.count
       L.extPtr L.ext := by
   have henv := hE.env
@@ -1653,9 +1653,9 @@ theorem extFrame_of_entry {prof : Profile} {ver : Version} {env : HostEnv} {L : 
       tab_ne := hm.ext_ptr_ne }
 
 /-- The table's `vm_addr`s ascend. -/
-theorem ext_mono {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m : GuestMem}
-    {s : State} (hm : GuestMapped ver feat env L m s) :
-    ∀ i j, i ≤ j → j < L.count → (L.ext i).vmAddr.toNat ≤ (L.ext j).vmAddr.toNat := hm.ext_ok.mono
+theorem ext_mono {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m : GuestMem}
+    {s : State} (hm : GuestMapped ver feat env L m s P) :
+    ∀ i j, i ≤ j → j < L.count → (L.ext i).vmAddr.toNat ≤ (L.ext j).vmAddr.toNat := X64HostOracle.ReadableTable.mono hm.ext_ok
 
 /-- The helper's extended-region exit, entered from the prologue's register file, is the
     helper's exit. -/

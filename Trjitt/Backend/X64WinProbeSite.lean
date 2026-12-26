@@ -52,8 +52,8 @@ variable {ver : Version} {cfg : AgaveConfig} {feat : Features} {env : HostEnv} {
   {L : X64Site} {top hi : Nat} {st : PackedIrState} {s t : State}
 
 /-- The window tables survive a run that writes only below them and the remembered ext index. -/
-theorem tables_of_fastFrame {m : GuestMem} (henv : EnvOk feat env s) (hle : hi ≤ top)
-    (htop : top + 272 ≤ env.stack.len) (hm : GuestMapped ver feat env HL m s)
+theorem tables_of_fastFrame {policy : HostLayout → GuestMem → Prop} {m : GuestMem} (henv : EnvOk feat env s) (hle : hi ≤ top)
+    (htop : top + 272 ≤ env.stack.len) (hm : GuestMapped ver feat env HL m s policy)
     (hpk : t.cpu.pkru = s.cpu.pkru) (hf : MemFrame (FastW env hi) s.proc.mm.mem t.proc.mm.mem)
     (h : X64StoreFault.TablesHold ver cfg env top s.proc.mm.mem) :
     X64StoreFault.TablesHold ver cfg env top t.proc.mm.mem := by

@@ -117,7 +117,7 @@ variable {ver : Version} {cfg : AgaveConfig} {prof : Profile} {a : X64Abi} {img 
   {E : State} {HL : HostLayout} {m : GuestMem} {R : Nat → UInt64} {pc : Nat} {md rf cu rd : BitVec 64} {s : State}
   {off : UInt32 → Nat} {n k : Nat} {epi : UInt32} {bias : Nat} {β : Int}
 
-theorem Cold.word (P : ColdPlace a p) (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {o : Nat}
+theorem Cold.word {policy : HostLayout → GuestMem → Prop} (P : ColdPlace a p) (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s policy) {o : Nat}
     (h1 : p + 40 ≤ o) (h2 : o + 8 ≤ a.stackDepth + 8) (h3 : o + 8 ≤ a.stackDepth - 208 ∨ a.stackDepth - 48 ≤ o) :
     load64 s.proc.mm.mem (a.stackBase.add o) = load64 E.proc.mm.mem (a.stackBase.add o) := by
   have hst := P.wf.stack_lt

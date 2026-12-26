@@ -31,8 +31,9 @@ abbrev topOff (a : X64Abi) : Nat := a.stackDepth - 264
 
 /-- Guest memory `m`, held by the host under layout `HL`, with what the store helper asks. -/
 structure ColdMem (ver : Version) (cfg : AgaveConfig) (prof : Profile) (a : X64Abi) (HL : HostLayout) (m : GuestMem)
-    (s : State) : Prop where
-  mapped : GuestMapped ver prof.feat (oracleEnv a) HL m s
+    (s : State)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+  mapped : GuestMapped ver prof.feat (oracleEnv a) HL m s policy
   serv   : HL.Servable prof.feat (oracleEnv a) m s
   tables : TablesHold ver cfg (oracleEnv a) (topOff a) s.proc.mm.mem
   tramp  : TrampOk prof.feat (oracleEnv a) s.proc.mm.mem
@@ -49,14 +50,15 @@ def StackFacts (p : Nat) (G : List Fact) : Prop := ∀ f ∈ G, ∃ o v, f = .w6
 /-- **Between two words.** `E` is the state at entry; `G` lists known words of the frame. -/
 structure Cold (ver : Version) (cfg : AgaveConfig) (prof : Profile) (a : X64Abi) (img : ByteArray) (p : Nat)
     (G : List Fact) (E : State) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64) (pc : Nat) (md rf cu rd : BitVec 64)
-    (k : Nat) (s : State) : Prop where
+    (k : Nat) (s : State)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
   env   : HostEnv prof a img s
   codeR : X86SpanPerm prof.feat s a.codeSpan .read
   df    : s.cpu.rflags.df = false
   rip   : s.cpu.rip = a.codeBase.add k
   regs  : LoopRegs a (p - 8) s.cpu.gpr pc md rf cu rd
   held  : Held a s.proc.mm.mem (.w64 (.ctx 0x78) (HL.flatPtr .stack) :: (G ++ ctxRegs R))
-  mem   : ColdMem ver cfg prof a HL m s
+  mem   : ColdMem ver cfg prof a HL m s policy
   keep  : ∀ x : Addr, a.stackBase.toNat + (p + 40) ≤ x.toNat → x.toNat < a.stackBase.toNat + (a.stackDepth + 8) →
             ¬ TableBytes (oracleEnv a) (topOff a) x → s.proc.mm.mem.readByte x = E.proc.mm.mem.readByte x
 
@@ -76,20 +78,20 @@ variable {ver : Version} {cfg : AgaveConfig} {prof : Profile} {a : X64Abi} {img 
 theorem ColdPlace.runIn (P : ColdPlace a p) (he : HostEnv prof a img s) : RunIn prof a img (p + 40) s :=
   ⟨P.wf, he, by have := P.top; omega⟩
 
-theorem Cold.run (P : ColdPlace a p) (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) :
+theorem Cold.run {policy : HostLayout → GuestMem → Prop} (P : ColdPlace a p) (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s policy) :
     CS a 0 (p + 40) true s k s.cpu.gpr (.w64 (.ctx 0x78) (HL.flatPtr .stack) :: (G ++ ctxRegs R)) s :=
   CS.start (P.runIn h.env) h.rip h.held
 
 /-- Guest memory is outside the zone of a cold run. -/
-theorem ColdMem.of_wrote (P : ColdPlace a p) (he : HostEnv prof a img s) (h : ColdMem ver cfg prof a HL m s)
-    (hw : Wrote (Zone a 0 (p + 40) true) s s') : ColdMem ver cfg prof a HL m s' := by
+theorem ColdMem.of_wrote {policy : HostLayout → GuestMem → Prop} (P : ColdPlace a p) (he : HostEnv prof a img s) (h : ColdMem ver cfg prof a HL m s policy)
+    (hw : Wrote (Zone a 0 (p + 40) true) s s') : ColdMem ver cfg prof a HL m s' policy := by
   have hwf := P.wf
   have ho := envOk_of_hostEnv hwf he
   have hst := hwf.stack_lt
   have hct := hwf.ctx_lt
   have hcs := hwf.ctx_stack_nat
   have htop := P.top
-  have hm : GuestMapped ver prof.feat (oracleEnv a) HL m s' := h.mapped.frame ho hw.pkru hw.frame.check fun x hx =>
+  have hm : GuestMapped ver prof.feat (oracleEnv a) HL m s' policy := h.mapped.frame ho hw.pkru hw.frame.check fun x hx =>
     hw.frame.read x fun hz => by
       obtain ⟨n1, n2, n3⟩ := mappedBytes_not_scratch h.mapped ho hx
       have n1' : ¬ (a.ctx.toNat ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x68) := n1
@@ -113,11 +115,11 @@ theorem ColdMem.of_wrote (P : ColdPlace a p) (he : HostEnv prof a img s) (h : Co
   · exact ⟨by rw [hT]; exact h.tramp.ne, by rw [hT]; exact h.tramp.canon, by rw [hT]; exact h.tramp.out⟩
 
 /-- **The end of a tracked run.** -/
-theorem Cold.of_cs (P : ColdPlace a p) (hG : StackFacts p G)
-    (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {k' pc' : Nat} {md' rf' cu' rd' : BitVec 64} {R' : Nat → UInt64}
+theorem Cold.of_cs {policy : HostLayout → GuestMem → Prop} (P : ColdPlace a p) (hG : StackFacts p G)
+    (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s policy) {k' pc' : Nat} {md' rf' cu' rd' : BitVec 64} {R' : Nat → UInt64}
     {g : Gprs} {F' : List Fact} (hc : CS a 0 (p + 40) true s k' g F' s') (L : LoopRegs a (p - 8) g pc' md' rf' cu' rd')
     (hR : RegFacts R' F') (hF : Stable (.w64 (.ctx 0x78) (HL.flatPtr .stack) :: (G ++ ctxRegs R)) F') :
-    Cold ver cfg prof a img p G E HL m R' pc' md' rf' cu' rd' k' s' := by
+    Cold ver cfg prof a img p G E HL m R' pc' md' rf' cu' rd' k' s' policy := by
   have z := P.runIn h.env
   have hw := hc.wrote
   have htop := P.top

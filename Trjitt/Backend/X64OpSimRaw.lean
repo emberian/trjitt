@@ -34,8 +34,8 @@ variable {a : X64Arch} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL :
 
 /-- One instruction that writes only the register `r`, neither `rsp`, `rbp` nor a guest register,
     keeps the block invariant and the guest registers. -/
-theorem reg_step {ms : X64Arch.MachineState} {off off' : Nat} {r : X64Reg} {v : BitVec 64}
-    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hsim : X64SimRel st.vm ms.1)
+theorem reg_step {policy : HostLayout → GuestMem → Prop} {ms : X64Arch.MachineState} {off off' : Nat} {r : X64Reg} {v : BitVec 64}
+    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1 policy) (hsim : X64SimRel st.vm ms.1)
     (hat : X64At a.profile.feat env.code.base img off ms.1)
     (h1 : r ≠ rsp) (h2 : r ≠ rbp) (h3 : ∀ i : Fin 10, r ≠ hostReg i)
     (hrun : ∀ s' : State, Is ms.1.cpu.pkru ms.1.cpu.rflags.df s' ⟨Addr.add env.code.base off,
@@ -45,7 +45,7 @@ theorem reg_step {ms : X64Arch.MachineState} {off off' : Nat} {r : X64Reg} {v : 
         ⟨Addr.add env.code.base off', ms.1.cpu.gpr.set r v, ms.1.proc.mm.mem, ms.1.cpu.vec, cf,
           zf⟩)) :
     ∃ mt : X64Arch.MachineState, StepN a.machine 1 ms mt ∧
-      MemInv ver cfg a.profile.feat env HL L top st mt.1 ∧ X64SimRel st.vm mt.1 ∧
+      MemInv ver cfg a.profile.feat env HL L top st mt.1 policy ∧ X64SimRel st.vm mt.1 ∧
       X64At a.profile.feat env.code.base img off' mt.1 ∧ mt.1.cpu.gpr = ms.1.cpu.gpr.set r v ∧
       mt.1.cpu.vec = ms.1.cpu.vec := by
   have hp := hI.inv.proc
@@ -142,15 +142,15 @@ theorem reload_ext (b : CodeBuf) (w0 w1 : Bool) :
     exact CodeBuf.isPrefix_pushBytes _ _
 
 /-- A spilled second window comes back from `xmm6`. -/
-theorem reload_run {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {w0 w1 : Bool}
+theorem reload_run {policy : HostLayout → GuestMem → Prop} {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {w0 w1 : Bool}
     {ms : X64Arch.MachineState}
-    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hsim : X64SimRel st.vm ms.1)
+    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1 policy) (hsim : X64SimRel st.vm ms.1)
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (ext : X64Ext (reloadWindows b false true w0 w1) cb)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     ∃ (n : Nat) (mt : X64Arch.MachineState), StepN a.machine n ms mt ∧
-      MemInv ver cfg a.profile.feat env HL L top st mt.1 ∧ X64SimRel st.vm mt.1 ∧
+      MemInv ver cfg a.profile.feat env HL L top st mt.1 policy ∧ X64SimRel st.vm mt.1 ∧
       X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
         (x64RemapOff cb offs (reloadWindows b false true w0 w1).bytes.size) mt.1 ∧
       (w1 = true → mt.1.cpu.gpr.get x64Win1 = xmmLo ms.1 6) ∧

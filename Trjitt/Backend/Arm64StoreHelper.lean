@@ -84,7 +84,7 @@ def RegionTables (ver : Version) (L : HostLayout) (m : GuestMem) (F : Nat) (s : 
   ∃ W, CtxWords ver L m W ∧ Cells s ((tableItems ver).map (Item.cell W F)).reverse
 
 /-- A rebuild from the current context describes the mapped guest memory. -/
-theorem regionTables_of_fields (hm : GuestMapped ver env L m s) {W : Nat → BitVec 64} {F : Nat} {t : ArmState}
+theorem regionTables_of_fields {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) {W : Nat → BitVec 64} {F : Nat} {t : ArmState}
     (hW : ∀ o, o + 8 ≤ 0x118 → env.field64 s o = W o)
     (hc : Cells t ((tableItems ver).map (Item.cell W F)).reverse) : RegionTables ver L m F t := by
   refine ⟨W, ⟨fun rid => ?_, fun rid => ?_, fun rid hr => ?_, fun rid hr => ?_, fun hv => ?_⟩, hc⟩

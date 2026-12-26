@@ -209,6 +209,7 @@ def registerHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : Regist
   aapcs h := h.1
   fault_sound h he := h.2.1 _ _ _ _ _ he
   load_sound h he := h.2.2.1 _ _ _ _ _ he
+  load_live := fun _ he ok => (he.missed (he.mapped.ext_ok.loadHit ok)).elim
   fault_live h he hok hs := h.2.2.2.2 (hs _ _ _ _ _ he hok)
   sys_sound h he := h.2.2.2.1 _ _ _ he rfl
   returns := registerCall_returns hw hsys

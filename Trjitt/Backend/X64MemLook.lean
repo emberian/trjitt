@@ -75,7 +75,7 @@ section
 variable {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {m : GuestMem}
   {s0 s : State} {hp top J n : Nat} {img : ByteArray} {res : Bool → Nat} {x c b : BitVec 64} {k : Nat} {g : Gprs}
 
-theorem placed_code (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top) :
+theorem placed_code {policy : HostLayout → GuestMem → Prop} (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top policy) :
     Code prof s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) := by
   intro s k g o bs h hi
   have htop := hE.topIn
@@ -85,7 +85,7 @@ theorem placed_code (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver 
   rwa [← addr_add_add] at this
 
 /-- The stack above the return address is as it was. -/
-theorem Looking.above (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top) {mem : ZellicX86.Memory} {vec : VecRegs}
+theorem Looking.above {policy : HostLayout → GuestMem → Prop} (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top policy) {mem : ZellicX86.Memory} {vec : VecRegs}
     (h : Looking env s0 hp x c b mem vec) {q : Nat} (h1 : hp ≤ q) (h2 : q + 8 ≤ env.stack.len) :
     rd64 mem (Addr.add env.stack.base q) = rd64 s0.proc.mm.mem (Addr.add env.stack.base q) :=
   h.1.rd64 (fastW_above hE.env_ok h1 h2)
@@ -98,7 +98,7 @@ theorem at_perm (h : At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) 
   exact ⟨hcan, by rw [is.mem, is.pkru, fr.check]; exact hchk⟩
 
 /-- `mov d, [r + disp]` of a stack word at or above the return address. -/
-theorem At.loadStk (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
+theorem At.loadStk {policy : HostLayout → GuestMem → Prop} (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top policy)
     (h : At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) k g s) (d r : X64Reg) (disp : Int32) (q : Nat) (v : BitVec 64)
     (h1 : hp ≤ q) (h2 : q + 8 ≤ env.stack.len) (ea : g.get r + disp.toBitVec.signExtend 64 = Addr.add env.stack.base q)
     (hv : rd64 s0.proc.mm.mem (Addr.add env.stack.base q) = v) (ci : Ins k (mov64rm d r disp)) :
@@ -482,8 +482,8 @@ end
 /-! ## Lazy-read upgrade via `translateLoad` -/
 
 /-- `Placed`, together with the `translateLoad` helper that the three lazy-read fallbacks call. -/
-structure LazyPlaced (arch : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver arch.profile env sys) (cfg : AgaveConfig) (img : ByteArray)
+structure LazyPlaced (arch : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler} {policy : HostLayout → GuestMem → Prop}
+    (H : HostCallContract ver arch.profile env sys policy) (cfg : AgaveConfig) (img : ByteArray)
     (J : Nat) (res : Bool → Nat) (tl : Nat) (s0 : State) : Prop
     extends Placed arch.profile ver env img J res s0 where
   tlIn      : tl < img.size
@@ -491,8 +491,8 @@ structure LazyPlaced (arch : X64Arch) {ver : Version} {env : HostEnv} {sys : Sys
   lazyCalls : ∀ {o}, o ∈ [1242, 1372, 1437] →
     CodeBuf.SliceAt img (J + o) ((callRel32 (rel32Disp (J + o + 5) tl)).map byteToU8)
 
-theorem LazyPlaced.rebase {arch : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    {H : HostCallContract ver arch.profile env sys} {cfg : AgaveConfig} {img : ByteArray}
+theorem LazyPlaced.rebase {arch : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler} {policy : HostLayout → GuestMem → Prop}
+    {H : HostCallContract ver arch.profile env sys policy} {cfg : AgaveConfig} {img : ByteArray}
     {J : Nat} {res : Bool → Nat} {tl : Nat} {s0 s0' : State}
     (LP : LazyPlaced arch H cfg img J res tl s0)
     (hl : CodeBuf.LoadedX64 arch.profile.feat s0' env.code.base img) :
@@ -514,10 +514,11 @@ structure LazyReady (prof : Profile) (env : HostEnv) (HL : HostLayout) (m : Gues
     byte at or above `hp` outside `TableBytes` is preserved. -/
 structure Rebased (prof : Profile) (ver : Version) (cfg : AgaveConfig) (env : HostEnv)
     (img : ByteArray) (HL : HostLayout) (m : GuestMem) (hp top : Nat) (s0 : State)
-    (HL' : HostLayout) (s0' : State) : Prop where
+    (HL' : HostLayout) (s0' : State)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
   cpu    : s0'.cpu = s0.cpu
   thread : s0'.thread = s0.thread
-  probe  : ProbeEntry ver cfg prof.feat env HL' m s0' hp top
+  probe  : ProbeEntry ver cfg prof.feat env HL' m s0' hp top policy
   ready  : LazyReady prof env HL' m hp s0'
   loaded : CodeBuf.LoadedX64 prof.feat s0' env.code.base img
   flat   : HL'.flatPtr = HL.flatPtr
@@ -525,20 +526,20 @@ structure Rebased (prof : Profile) (ver : Version) (cfg : AgaveConfig) (env : Ho
              a.toNat < env.stack.base.toNat + env.stack.len → ¬ TableBytes env top a →
              s0'.proc.mm.mem.readByte a = s0.proc.mm.mem.readByte a
 
-theorem Rebased.refl {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv}
+theorem Rebased.refl {policy : HostLayout → GuestMem → Prop} {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv}
     {img : ByteArray} {HL : HostLayout} {m : GuestMem} {hp top : Nat} {s0 : State}
-    (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
+    (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top policy)
     (hR : LazyReady prof env HL m hp s0)
     (hl : CodeBuf.LoadedX64 prof.feat s0 env.code.base img) :
-    Rebased prof ver cfg env img HL m hp top s0 HL s0 :=
+    Rebased prof ver cfg env img HL m hp top s0 HL s0 policy :=
   ⟨rfl, rfl, hE, hR, hl, rfl, fun _ _ _ _ => rfl⟩
 
-theorem Rebased.trans {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv}
+theorem Rebased.trans {policy : HostLayout → GuestMem → Prop} {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv}
     {img : ByteArray} {HL HL₁ HL₂ : HostLayout} {m : GuestMem} {hp top : Nat}
     {s0 s1 s2 : State}
-    (h1 : Rebased prof ver cfg env img HL m hp top s0 HL₁ s1)
-    (h2 : Rebased prof ver cfg env img HL₁ m hp top s1 HL₂ s2) :
-    Rebased prof ver cfg env img HL m hp top s0 HL₂ s2 :=
+    (h1 : Rebased prof ver cfg env img HL m hp top s0 HL₁ s1 policy)
+    (h2 : Rebased prof ver cfg env img HL₁ m hp top s1 HL₂ s2 policy) :
+    Rebased prof ver cfg env img HL m hp top s0 HL₂ s2 policy :=
   ⟨h2.cpu.trans h1.cpu, h2.thread.trans h1.thread, h2.probe, h2.ready, h2.loaded,
     h2.flat.trans h1.flat,
     fun a q1 q2 q3 => (h2.frames a q1 q2 q3).trans (h1.frames a q1 q2 q3)⟩
@@ -560,13 +561,13 @@ structure LazyHeadAt (kl : Nat) (va out : X64Reg) : Prop where
 
 section LazyRun
 variable {arch : X64Arch} {ver : Version} {cfg : AgaveConfig} {env : HostEnv}
-  {sys : SyscallHandler} {H : HostCallContract ver arch.profile env sys}
+  {sys : SyscallHandler} {policy : HostLayout → GuestMem → Prop} {H : HostCallContract ver arch.profile env sys policy}
   {HL : HostLayout} {m : GuestMem} {s0 s : State} {hp top J tl n : Nat}
   {img : ByteArray} {res : Bool → Nat} {kl : Nat} {g : Gprs}
 
 theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
     (LP : LazyPlaced arch H cfg img J res tl s0)
-    (hE : ProbeEntry ver cfg arch.profile.feat env HL m s0 hp top)
+    (hE : ProbeEntry ver cfg arch.profile.feat env HL m s0 hp top policy)
     (hR : LazyReady arch.profile env HL m hp s0)
     (hc : kl + 12 ∈ [1242, 1372, 1437])
     (L : LazyHeadAt kl va out) (hn : 0 < n) (hn' : n < 2750)
@@ -575,7 +576,7 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
     (hva : g.get va = v.toBitVec) (h8 : g.get r8 = BitVec.ofNat 64 n)
     (hsp : g.get rsp = Addr.add env.stack.base (hp - 8)) :
     X64Arch.OReach arch H s (fun s' => ∃ HL' s0' g',
-      Rebased arch.profile ver cfg env img HL m hp top s0 HL' s0' ∧
+      Rebased arch.profile ver cfg env img HL m hp top s0 HL' s0' policy ∧
       Keep [rax, rcx, out] g g' ∧
       ((At s0' (Addr.add env.code.base J)
           (Looking env s0' hp (s0'.cpu.gpr.get rax) (s0'.cpu.gpr.get rcx) (s0'.cpu.gpr.get rbx))
@@ -700,7 +701,7 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
       unfold FastW StackBelow
       omega)
   have henv5 : EnvOk arch.profile.feat env s5 := envOk_of_frame henv is5.pkru fr5
-  have hm5 : GuestMapped ver arch.profile.feat env HL m s5 :=
+  have hm5 : GuestMapped ver arch.profile.feat env HL m s5 policy :=
     mapped_of_frame hE.mapped henv (by omega) is5.pkru fr5
   have htr5 : TrampOk arch.profile.feat env s5.proc.mm.mem :=
     TrampOk.of_eq (fr5.rd64 fun i hi => by
@@ -762,7 +763,7 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
     · unfold TableBytes
       rw [addr_add_add, span_add_toNat henv.stack_canon (by omega)]; omega
   have henv0' : EnvOk arch.profile.feat env s0' := envOk_of_sameMem Ret.env_ok rfl hpk0'
-  have hm0' : GuestMapped ver arch.profile.feat env HL' m s0' :=
+  have hm0' : GuestMapped ver arch.profile.feat env HL' m s0' policy :=
     hm6.frame Ret.env_ok hpk0' (fun _ _ _ _ => rfl) (fun _ _ => rfl)
   have hserv0' : HL'.Servable arch.profile.feat env m s0' :=
     hserv6.frame hpk0' (fun _ _ _ _ => rfl) (fun _ => rfl) rfl
@@ -776,7 +777,7 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
     intro i hi
     obtain ⟨c1, c2⟩ := hcodeR5 i hi
     exact ⟨c1, by rw [show s0'.cpu.pkru = s5.cpu.pkru from is5.pkru.symm, (Ret.code i hi).2]; exact c2⟩
-  have hE0' : ProbeEntry ver cfg arch.profile.feat env HL' m s0' hp top :=
+  have hE0' : ProbeEntry ver cfg arch.profile.feat env HL' m s0' hp top policy :=
     { tf := hE.tf, ac := hE.ac, df := hE.df, shstk := hE.shstk, rsp := hE.rsp
       room := hE.room, below := hE.below, topIn := hE.topIn
       ctx := (hrd_above (hp + 16) (by omega) (by omega)).trans hE.ctx
@@ -788,7 +789,7 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
   have hR0' : LazyReady arch.profile env HL' m hp s0' :=
     { room240 := hR.room240, align := hR.align, serv := hserv0', tramp := Ret.tramp htr5
       codeR := hcodeR0' }
-  have hReb : Rebased arch.profile ver cfg env img HL m hp top s0 HL' s0' :=
+  have hReb : Rebased arch.profile ver cfg env img HL m hp top s0 HL' s0' policy :=
     ⟨rfl, rfl, hE0', hR0', hload0', hflat, hframes⟩
   have P' : Placed arch.profile ver env img J res s0' := P.rebase hload0'
   have C' : Code arch.profile s0' (Addr.add env.code.base J)

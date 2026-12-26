@@ -48,8 +48,9 @@ theorem Loop.same (h : Loop env sp fb dep pc md rf cu G) {S : List (BitVec 5)} (
 
 /-- **The host inside a cold run**, at word `k`. -/
 def Cold (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64)
-    (pc : Nat) (md rf cu rd : BitVec 64) (k : Nat) (t : ArmState) : Prop :=
-  ∃ G, On base img k ⟨G, noF, t.mem⟩ t ∧ Loop env sp fb dep pc md rf cu G ∧ G 1#5 = rd ∧ Held ver env sp fb lr HL m R E t
+    (pc : Nat) (md rf cu rd : BitVec 64) (k : Nat) (t : ArmState)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop :=
+  ∃ G, On base img k ⟨G, noF, t.mem⟩ t ∧ Loop env sp fb dep pc md rf cu G ∧ G 1#5 = rd ∧ Held ver env sp fb lr HL m R E t policy
 
 /-- The pieces of the shared ends. -/
 structure NextAt (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (P : Par) : Prop where

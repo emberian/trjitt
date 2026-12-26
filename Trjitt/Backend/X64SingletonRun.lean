@@ -34,19 +34,19 @@ open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Emit.X64Ste
 /-- The code at image offset `T` translates an address for an access of `W` bytes: it returns the host
     pointer or 0 in `rax`, possibly under a new layout of guest memory, and `Q` relates them. Under `vk` it
     leaves the vector registers alone. With the meter below 0 it may refuse: 0, whatever the guest does there. -/
-def HelperAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (img : ByteArray) (T W : Nat)
+def HelperAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler} {policy : HostLayout → GuestMem → Prop}
+    (H : HostCallContract ver a.profile env sys policy) (cfg : AgaveConfig) (img : ByteArray) (T W : Nat)
     (vk : Prop) (Q : HostLayout → GuestMem → UInt64 → BitVec 64 → State → Prop) : Prop :=
   ∀ (HL : HostLayout) (m : GuestMem) (s : State) (hi top : Nat) (va : UInt64),
     232 ≤ hi →
     Entry a.profile.feat env s hi W → CallbackReady a.profile.feat env hi top s →
     s.cpu.rip = Addr.add env.code.base T → s.cpu.gpr.get rax = va.toBitVec →
     CodeBuf.LoadedX64 a.profile.feat s env.code.base img →
-    GuestMapped ver a.profile.feat env HL m s → HL.Servable a.profile.feat env m s →
+    GuestMapped ver a.profile.feat env HL m s policy → HL.Servable a.profile.feat env m s →
     TablesHold ver cfg env top s.proc.mm.mem →
     Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
       HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
-      GuestMapped ver a.profile.feat env HL' m s' ∧ TablesHold ver cfg env top s'.proc.mm.mem ∧
+      GuestMapped ver a.profile.feat env HL' m s' policy ∧ TablesHold ver cfg env top s'.proc.mm.mem ∧
       (res ≠ 0 → vk → s'.cpu.vec = s.cpu.vec ∧ HL' = HL) ∧
       (Q HL' m va res s' ∨ res = 0 ∧ (s.cpu.gpr.get x64Cu).toInt < 0))
 
@@ -54,6 +54,19 @@ section Helper
 
 variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
   {H : HostCallContract ver a.profile env sys} {cfg : AgaveConfig} {img : ByteArray} {T : Nat}
+
+/-- A successful singleton load may have refreshed its layout and the
+window tables. The caller keeps only the XMM words specified in Returned. -/
+theorem helper_load_oracle {policy : HostLayout → GuestMem → Prop}
+    {H : HostCallContract ver a.profile env sys policy} (h : LoadsAt a H cfg img T) (w : MemWidth) :
+    HelperAt a H cfg img T w.bytes.toNat False
+      (fun HL' m va res s' => LoadTranslated ver a.profile.feat cfg env HL' m w va res s' policy) := by
+  intro HL m s hi top va room E C rip ax load hm sv tab
+  refine X64Arch.OReach.mono (h.scalar HL m s hi top w va room E C rip ax load hm sv) ?_
+  rintro u ⟨L, res, ret, _, flat, srv, mapped, refresh, out⟩
+  exact ⟨L, res, ret, flat, srv, mapped, refresh tab, fun _ => False.elim, out⟩
+
+#trjitt_verify_axioms helper_load_oracle
 
 theorem helper_load (h : LoadsAt a H cfg img T) (w : MemWidth) :
     HelperAt a H cfg img T w.bytes.toNat True
@@ -135,7 +148,8 @@ structure LoneCode (img : ByteArray) (off : UInt32 → Nat) (d : Int32) (wr : Bo
 
 /-- What the stub keeps, from its first instruction in `s` to `t`, whether or not the host was called. -/
 structure After (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL HL' : HostLayout)
-    (m : GuestMem) (hp top : Nat) (img : ByteArray) (vk : Prop) (s t : State) : Prop where
+    (m : GuestMem) (hp top : Nat) (img : ByteArray) (vk : Prop) (s t : State)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
   tf     : t.cpu.rflags.tf = false
   ac     : t.cpu.rflags.ac = false
   df     : t.cpu.rflags.df = false
@@ -145,7 +159,7 @@ structure After (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : Hos
   env_ok : EnvOk feat env t
   flat   : HL'.flatPtr = HL.flatPtr
   serv   : HL'.Servable feat env m t
-  mapped : GuestMapped ver feat env HL' m t
+  mapped : GuestMapped ver feat env HL' m t policy
   tables : TablesHold ver cfg env top t.proc.mm.mem
   tramp  : TrampOk feat env t.proc.mm.mem
   codeR  : X86SpanPerm feat s env.code .read → X86SpanPerm feat t env.code .read
@@ -167,7 +181,7 @@ theorem low_zero {low : UInt32} (h : (low == 0) = true) : (Int32.ofUInt32 low).t
 section Run
 
 variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-  {H : HostCallContract ver a.profile env sys} {cfg : AgaveConfig} {img : ByteArray}
+  {policy : HostLayout → GuestMem → Prop} {H : HostCallContract ver a.profile env sys policy} {cfg : AgaveConfig} {img : ByteArray}
   {HL : HostLayout} {m : GuestMem} {s : State} {hp top T A B D F M J N : Nat}
   {vk : Prop} {Q : HostLayout → GuestMem → UInt64 → BitVec 64 → State → Prop}
   {d : Int32} {low span helper : UInt32} {off : UInt32 → Nat}
@@ -175,35 +189,36 @@ variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
 /-- How the stub ends. -/
 inductive LoneEnd (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL : HostLayout)
     (m : GuestMem) (hp top : Nat) (img : ByteArray) (low : UInt32) (span : Nat) (wr : Bool) (N : Nat) (va : UInt64) (vk : Prop)
-    (Q : HostLayout → GuestMem → UInt64 → BitVec 64 → State → Prop) (s t : State) : Prop
+    (Q : HostLayout → GuestMem → UInt64 → BitVec 64 → State → Prop) (s t : State)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop
   /-- Back at the call site with the window's pointer. -/
-  | hit (h : After ver cfg feat env HL HL m hp top img vk s t)
+  | hit (h : After ver cfg feat env HL HL m hp top img vk s t policy)
       (rip : t.cpu.rip = rd64 s.proc.mm.mem (Addr.add env.stack.base hp))
       (keep : Keep [rax, rcx, rdx, rsp] s.cpu.gpr t.cpu.gpr)
       (win : WinPtr HL m va.toNat span wr (t.cpu.gpr.get rdx))
   /-- Back at the call site with a pointer that is good for this access. -/
-  | done (HL' : HostLayout) (u : State) (h : After ver cfg feat env HL HL' m hp top img vk s t)
+  | done (HL' : HostLayout) (u : State) (h : After ver cfg feat env HL HL' m hp top img vk s t policy)
       (rip : t.cpu.rip = rd64 s.proc.mm.mem (Addr.add env.stack.base hp))
       (keep : Keep [rax, rcx, rdx, rsp] s.cpu.gpr t.cpu.gpr)
       (ne : t.cpu.gpr.get rdx ≠ 0) (q : Q HL' m va (t.cpu.gpr.get rdx) u)
       (mem : t.proc.mm.mem = u.proc.mm.mem) (pkru : t.cpu.pkru = u.cpu.pkru)
   /-- On the fault path, behind `add rsp, 8`: the address in `rdx`, the packed argument in `rcx`, and the
       block refund returned to the meter. The guest's access fails, or the meter is below 0. -/
-  | fault (HL' : HostLayout) (u : State) (h : After ver cfg feat env HL HL' m hp top img False s t)
+  | fault (HL' : HostLayout) (u : State) (h : After ver cfg feat env HL HL' m hp top img False s t policy)
       (rip : t.cpu.rip = Addr.add env.code.base (N + (alu64ri32 .add rsp 8).length))
       (keep : Keep [rax, rcx, rsp, x64Cu] s.cpu.gpr t.cpu.gpr)
       (packed : t.cpu.gpr.get rcx = s.cpu.gpr.get rcx)
       (cu : t.cpu.gpr.get x64Cu = s.cpu.gpr.get x64Cu + packedRefund low (s.cpu.gpr.get rcx))
       (q : Q HL' m va 0 u ∨ (t.cpu.gpr.get x64Cu).toInt < 0)
 
-theorem after_of_fast {hi : Nat} {t : State} (hE : ProbeEntry ver cfg a.profile.feat env HL m s hp top)
+theorem after_of_fast {hi : Nat} {t : State} (hE : ProbeEntry ver cfg a.profile.feat env HL m s hp top policy)
     (hsv : HL.Servable a.profile.feat env m s) (htr : TrampOk a.profile.feat env s.proc.mm.mem)
     (hload : CodeBuf.LoadedX64 a.profile.feat s env.code.base img) (hlen : img.size ≤ env.code.len)
     (hhi : hi ≤ hp) (htf : t.cpu.rflags.tf = false) (hac : t.cpu.rflags.ac = false)
     (hdf : t.cpu.rflags.df = false) (hss : t.thread.shstk = none)
     (hsp : t.cpu.gpr.get rsp = Addr.add env.stack.base (hp + 8)) (hpk : t.cpu.pkru = s.cpu.pkru)
     (hf : MemFrame (FastW env hi) s.proc.mm.mem t.proc.mm.mem) (hv : t.cpu.vec = s.cpu.vec) :
-    After ver cfg a.profile.feat env HL HL m hp top img vk s t := by
+    After ver cfg a.profile.feat env HL HL m hp top img vk s t policy := by
   have henv := hE.env_ok
   have hbel := hE.below
   have htop := hE.topIn
@@ -233,19 +248,19 @@ theorem after_of_fast {hi : Nat} {t : State} (hE : ProbeEntry ver cfg a.profile.
 
 /-- The same behind the helper, which returned in `u`: `t` has the memory of `u`. -/
 theorem after_of_returned {HL' : HostLayout} {res : BitVec 64} {s5 u t : State}
-    (hE : ProbeEntry ver cfg a.profile.feat env HL m s hp top)
+    (hE : ProbeEntry ver cfg a.profile.feat env HL m s hp top policy)
     (htr : TrampOk a.profile.feat env s.proc.mm.mem)
     (hload : CodeBuf.LoadedX64 a.profile.feat s env.code.base img) (hlen : img.size ≤ env.code.len)
     (hpk5 : s5.cpu.pkru = s.cpu.pkru) (hf : MemFrame (FastW env hp) s.proc.mm.mem s5.proc.mm.mem)
     (R : Returned a.profile.feat env (hp - 8) top s5 res u) (hflat : HL'.flatPtr = HL.flatPtr)
-    (hsv : HL'.Servable a.profile.feat env m u) (hm : GuestMapped ver a.profile.feat env HL' m u)
+    (hsv : HL'.Servable a.profile.feat env m u) (hm : GuestMapped ver a.profile.feat env HL' m u policy)
     (htab : TablesHold ver cfg env top u.proc.mm.mem)
     (htf : t.cpu.rflags.tf = false) (hac : t.cpu.rflags.ac = false)
     (hdf : t.cpu.rflags.df = false) (hss : t.thread.shstk = none)
     (hsp : t.cpu.gpr.get rsp = Addr.add env.stack.base (hp + 8)) (hpk : t.cpu.pkru = u.cpu.pkru)
     (hmem : t.proc.mm.mem = u.proc.mm.mem) (hv : t.cpu.vec = u.cpu.vec) (hvu : vk → u.cpu.vec = s5.cpu.vec ∧ HL' = HL)
     (hv5 : s5.cpu.vec = vecSetXmmLo s.cpu.vec 6 (s.cpu.gpr.get rcx)) :
-    After ver cfg a.profile.feat env HL HL' m hp top img vk s t := by
+    After ver cfg a.profile.feat env HL HL' m hp top img vk s t policy := by
   have henv := hE.env_ok
   have hbel := hE.below
   have htop := hE.topIn
@@ -425,7 +440,7 @@ theorem ask_run {q : Nat} {va : UInt64} {ov av : BitVec 64} {mem : ZellicX86.Mem
     return, or drop the return address. -/
 theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem : ZellicX86.Memory}
     {cf zf : Bool} {s1 : State}
-    (hE : ProbeEntry ver cfg a.profile.feat env HL m s (q + 8) top)
+    (hE : ProbeEntry ver cfg a.profile.feat env HL m s (q + 8) top policy)
     (hq232 : 232 ≤ q) (hal : (env.stack.base.toNat + q) % 16 = 0)
     (hsv : HL.Servable a.profile.feat env m s) (htr : TrampOk a.profile.feat env s.proc.mm.mem)
     (hs0 : 0 < span.toNat) (hlen : img.size ≤ env.code.len) (hsz : img.size < 2 ^ 31)
@@ -435,7 +450,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
     (h : Run ⟨s, FastW env (q + 8), env.stack⟩ s1 ⟨Addr.add env.code.base (M + tryEnd wr),
       pr rdx rcx s.cpu.gpr (Addr.add env.stack.base q) ov av va.toBitVec, mem, s.cpu.vec, cf, zf⟩
       q [s.cpu.gpr.get rcx]) :
-    Reach a H s1 (LoneEnd ver cfg a.profile.feat env HL m (q + 8) top img low sp wr N va vk Q s) := by
+    Reach a H s1 (fun t => LoneEnd ver cfg a.profile.feat env HL m (q + 8) top img low sp wr N va vk Q s t policy) := by
   have henv := hE.env_ok
   have hroom := hE.room
   have hbel := hE.below
@@ -625,9 +640,9 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
       exact gk r (by simp [n1, n2, n3, n4, n5])
 
 /-- **The stub.** Called with the guest address in `rdx`, it ends in one of the three ways of `LoneEnd`. -/
-theorem lone_run {wr : Bool} {va : UInt64}
+theorem lone_run [X64OpSimWinGuard.WindowBounds policy] {wr : Bool} {va : UInt64}
     (hd : d = if wr then frameOffWrWinTbl else frameOffRoWinTbl)
-    (hE : ProbeEntry ver cfg a.profile.feat env HL m s hp top)
+    (hE : ProbeEntry ver cfg a.profile.feat env HL m s hp top policy)
     (hhp : 240 ≤ hp) (hal : (env.stack.base.toNat + (hp - 8)) % 16 = 0)
     (hsv : HL.Servable a.profile.feat env m s) (htr : TrampOk a.profile.feat env s.proc.mm.mem)
     (hs0 : 0 < span.toNat) (hlen : img.size ≤ env.code.len) (hsz : img.size < 2 ^ 31)
@@ -635,7 +650,7 @@ theorem lone_run {wr : Bool} {va : UInt64}
     (C : LoneCode img off d wr low span helper A B D F M J N) (hT : off helper < img.size)
     (hH : HelperAt a H cfg img (off helper) span.toNat vk Q)
     (hrip : s.cpu.rip = Addr.add env.code.base A) (hw : s.cpu.gpr.get rdx = va.toBitVec) :
-    Reach a H s (LoneEnd ver cfg a.profile.feat env HL m hp top img low span.toNat wr N va vk Q s) := by
+    Reach a H s (fun t => LoneEnd ver cfg a.profile.feat env HL m hp top img low span.toNat wr N va vk Q s t policy) := by
   have hwo : Pair rdx rcx := .inl ⟨rfl, rfl⟩
   have henv := hE.env_ok
   have hbel := hE.below

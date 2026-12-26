@@ -25,11 +25,11 @@ set_option maxHeartbeats 400000
 set_option autoImplicit false
 
 /-- Steps of the machine with host calls that leave the host's side alone. -/
-def OGo {ver : Version} {env : HostEnv} {sys : SyscallHandler} (H : HostCallContract ver env sys) (g : HostSide) (s : ArmState) (Q : ArmState → Prop) : Prop :=
+def OGo {policy : HostLayout → GuestMem → Prop} {ver : Version} {env : HostEnv} {sys : SyscallHandler} (H : HostCallContract ver env sys policy) (g : HostSide) (s : ArmState) (Q : ArmState → Prop) : Prop :=
   ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Q t
 
 section
-variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {H : HostCallContract ver env sys} {g : HostSide} {sp fb lr dep : BitVec 64} {HL : HostLayout} {m : GuestMem}
+variable {ver : Version} {env : HostEnv} {sys : SyscallHandler}  {policy : HostLayout → GuestMem → Prop} {H : HostCallContract ver env sys policy} {g : HostSide} {sp fb lr dep : BitVec 64} {HL : HostLayout} {m : GuestMem}
   {R : Nat → UInt64} {E : Memory} {s t : ArmState}
   {base : BitVec 64} {img : ByteArray} {T : UInt32 → Nat} {n : Nat} {P : Par} {G G' : Regs} {pc : Nat} {md rf cu rd : BitVec 64} {k : Nat}
 
@@ -52,8 +52,8 @@ abbrev memRegs : List (BitVec 5) := [9#5, 10#5, 13#5, 14#5, 15#5, 18#5, 30#5]
 
 theorem width_word (w : MemWidth) : BitVec.partInstall ((0#2 : BitVec 2) ++ 0b0000#4).toNat 16 (BitVec.ofNat 16 w.bytes.toNat) 0#64 = BitVec.ofNat 64 w.bytes.toNat := by cases w <;> decide
 
-theorem Cold.of_on (g : Ground env sp fb) {F : BitVec 4 → Option Bool} (h : On base img k ⟨G, F, t.mem⟩ t) (L : Loop env sp fb dep pc md rf cu G) (h1 : G 1#5 = rd)
-    (H : Held ver env sp fb lr HL m R E t) : Cold ver env sp fb lr dep E base img HL m R pc md rf cu rd k t :=
+theorem Cold.of_on {policy : HostLayout → GuestMem → Prop} (g : Ground env sp fb) {F : BitVec 4 → Option Bool} (h : On base img k ⟨G, F, t.mem⟩ t) (L : Loop env sp fb dep pc md rf cu G) (h1 : G 1#5 = rd)
+    (H : Held ver env sp fb lr HL m R E t policy) : Cold ver env sp fb lr dep E base img HL m R pc md rf cu rd k t policy :=
   ⟨G, ⟨h.err, h.at', h.gpr, fun _ _ h => (by cases h), rfl⟩, L, h1, H⟩
 
 theorem Ground.align16 (g : Ground env sp fb) : Aligned (sp - 16#64) 4 := by
@@ -61,12 +61,13 @@ theorem Ground.align16 (g : Ground env sp fb) : Aligned (sp - 16#64) 4 := by
   exact aligned4_add_mul16 sp (-1) g.align
 
 /-- **A load.** A `TRJITT_EXT_REGION_LAZY_READ` region may open behind it. -/
-theorem load_step (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {w : MemWidth} {st av : UInt32}
+theorem load_step {policy : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable policy]
+    {H : HostCallContract ver env sys policy} (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {w : MemWidth} {st av : UInt32}
     (C : LAt base img T n k (ldL w av P.tl ++ [bTo st])) (h : On base img k ⟨G, noF, s.mem⟩ s) (L : Loop env sp fb dep pc md rf cu G) (h1 : G 1#5 = rd)
-    (Hd : Held ver env sp fb lr HL m R E s) {b : Nat} {o : Int16} (hb : b < 11) (h7 : G 7#5 = BitVec.ofNat 64 b) (h8 : G 8#5 = (sextInt64 o.toInt).toBitVec) :
+    (Hd : Held ver env sp fb lr HL m R E s policy) {b : Nat} {o : Int16} (hb : b < 11) (h7 : G 7#5 = BitVec.ofNat 64 b) (h8 : G 8#5 = (sextInt64 o.toInt).toBitVec) :
     OGo H g s (fun t => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ match m.load w (R b + sextInt64 o.toInt) with
-      | some x => ∃ G', On base img (T st) ⟨G', noF, t.mem⟩ t ∧ G' 10#5 = x.toBitVec ∧ Same memRegs G G' ∧ Held ver env sp fb lr HL' m R E t
-      | none => Cold ver env sp fb lr dep E base img HL' m R pc md rf cu rd (T av) t) := by
+      | some x => ∃ G', On base img (T st) ⟨G', noF, t.mem⟩ t ∧ G' 10#5 = x.toBitVec ∧ Same memRegs G G' ∧ Held ver env sp fb lr HL' m R E t policy
+      | none => Cold ver env sp fb lr dep E base img HL' m R pc md rf cu rd (T av) t policy) := by
   pieces [ldL] at C
   obtain ⟨c1, ⟨c2, c3, c4, -⟩, c5, -⟩ := C
   obtain ⟨l1, l2, l3, l4⟩ := g0.lines
@@ -83,7 +84,7 @@ theorem load_step (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P
   have s1 : Same memRegs G hu.sy.G := by same
   refine OGo.trans (hu.bl c2).lift fun u1 hu1 => ?_
   have s2 : Same memRegs G hu1.sy.G := s1.up (by decide) _
-  have H1 : Held ver env sp fb lr HL m R E u1 := Hd.congr g0 hu1.mem
+  have H1 : Held ver env sp fb lr HL m R E u1 policy := Hd.congr g0 hu1.mem
   have L1 : Loop env sp fb dep pc md rf cu hu1.sy.G := L.same s2 (by decide)
   have x0 : r (.GPR xCtx) u1 = env.ctx := (hu1.gpr _).trans L1.ctx
   have xs : r (.GPR 31#5) u1 = sp - 16#64 := (hu1.gpr _).trans L1.sp
@@ -102,7 +103,7 @@ theorem load_step (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P
   obtain ⟨HL', e, H2, ans⟩ := H1.lazyLoaded g0 x0 xs out
   refine OGo.trans ⟨kh, u2, r2, rfl⟩ fun u' eu => ?_
   subst eu
-  rcases armLoadOut_memWidth H2.host.mapped w v ans with ⟨zero, hnone⟩ | ⟨hne, p, hp, hin, hl, hhost⟩
+  rcases armLoadOut_settled H2.host.mapped w v out.live ans with ⟨zero, hnone⟩ | ⟨hne, p, hp, hin, hl, hhost⟩
   · refine (hu2.zero c3 zero).lift.mono fun u3 hu3 => ⟨HL', e, ?_⟩
     rw [hnone]
     exact Cold.of_on g0 (hu3.weak (z' := ⟨(here u2).G, noF, u3.mem⟩) (fun _ => rfl) hu3.mem.symm (fun _ _ h => h))
@@ -120,7 +121,7 @@ theorem load_step (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P
     exact placed_synced H2.host.mapped p hp _ (by have := hin.2; omega)
 
 /-- **A store.** The regions may have moved behind it. -/
-theorem store_step (hs : ServesFaults H) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {w : MemWidth} {nx av : UInt32}
+theorem store_step {H : HostCallContract ver env sys} (hs : ServesFaults H) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {w : MemWidth} {nx av : UInt32}
     (C : LAt base img T n k (stL w av P.ts ++ [bTo nx])) (h : On base img k ⟨G, noF, s.mem⟩ s) (L : Loop env sp fb dep pc md rf cu G) (h1 : G 1#5 = rd)
     (Hd : Held ver env sp fb lr HL m R E s) {b : Nat} {o : Int16} (h10 : G 10#5 = (R b).toBitVec) (h8 : G 8#5 = (sextInt64 o.toInt).toBitVec) {x : UInt64}
     (h11 : G 11#5 = x.toBitVec) {cfg : AgaveConfig} (hg : cfg.enableStackFrameGaps = false) :

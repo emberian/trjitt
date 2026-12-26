@@ -36,13 +36,13 @@ structure StoreKept (env : HostEnv) (T : Nat) (s t : ArmState) : Prop where
               x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < T ∨ T + 160 ≤ x.toNat) → t.mem x = s.mem x
 
 /-- The host side of the memory invariant for guest memory `m`. -/
-structure HostMem (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (T : Nat) (t : ArmState) : Prop where
-  mapped : GuestMapped ver env L m t
+structure HostMem (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (T : Nat) (t : ArmState) (P : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+  mapped : GuestMapped ver env L m t P
   tables : RegionTables ver L m T t
   ready  : HostReady env t
 
-theorem HostMem.congr {T : Nat} {s t : ArmState} (h : HostMem ver env L m T s) (hwf : EnvWf env)
-    (hmem : t.mem = s.mem) : HostMem ver env L m T t :=
+theorem HostMem.congr {P : HostLayout → GuestMem → Prop} {T : Nat} {s t : ArmState} (h : HostMem ver env L m T s P) (hwf : EnvWf env)
+    (hmem : t.mem = s.mem) : HostMem ver env L m T t P :=
   ⟨h.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
     h.tables.congr (fun x _ _ => congrFun hmem x), h.ready.congr hwf (fun x _ => congrFun hmem x)⟩
 
@@ -64,17 +64,17 @@ structure StoreOut (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMe
 
 /-- What the helper maintains between its pushes and its pops. -/
 structure Live (ver : Version) (env : HostEnv) (L L' : HostLayout) (m : GuestMem) (F : Nat) (v : UInt64)
-    (s u : ArmState) : Prop where
+    (s u : ArmState) (P : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
   inside : InStore env F s u
   flat   : L'.flatPtr = L.flatPtr
-  mapped : GuestMapped ver env L' m u
+  mapped : GuestMapped ver env L' m u P
   tables : RegionTables ver L' m F u
   ready  : HostReady env u
   addr   : r (.GPR xWin0) u = v.toBitVec
 
-theorem Live.run {base : BitVec 64} {mk : UInt32} {F i : Nat} {v : UInt64} {L' : HostLayout} {s u t : ArmState}
-    (h : Live ver env L L' m F v s u) (hwf : EnvWf env) (c : Cur base mk u i t)
-    (hk : ((mk &&& restMask) == mk) = true) : Live ver env L L' m F v s t := by
+theorem Live.run {P : HostLayout → GuestMem → Prop} {base : BitVec 64} {mk : UInt32} {F i : Nat} {v : UInt64} {L' : HostLayout} {s u t : ArmState}
+    (h : Live ver env L L' m F v s u P) (hwf : EnvWf env) (c : Cur base mk u i t)
+    (hk : ((mk &&& restMask) == mk) = true) : Live ver env L L' m F v s t P := by
   have cw : Cur base restMask u i t := c.widen hk
   have hmem : t.mem = u.mem := cw.frame.mem_eq_of_pure
   exact ⟨h.inside.run cw (by decide), h.flat,

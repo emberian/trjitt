@@ -75,7 +75,8 @@ def guestAddr (st : PackedIrState) (src : Sbpf.Reg) (disp : Int32) : UInt64 :=
     everything else as in the block state `s`. -/
 structure AtHelper (feat : Features) (ver : Version) (env : HostEnv) (HL : HostLayout)
     (m : GuestMem) (hi T ret : Nat) (w : MemWidth) (va : UInt64) (img : ByteArray)
-    (s s1 : State) : Prop where
+    (s s1 : State)
+    (policy : HostLayout → GuestMem → Prop := TableOk) : Prop where
   entry  : Entry feat env s1 (hi - 16) w.bytes.toNat
   rip    : s1.cpu.rip = Addr.add env.code.base T
   raxV   : s1.cpu.gpr.get rax = va.toBitVec
@@ -84,7 +85,7 @@ structure AtHelper (feat : Features) (ver : Version) (env : HostEnv) (HL : HostL
   keep   : Keep [rax, rcx, rsp] s.cpu.gpr s1.cpu.gpr
   vec    : s1.cpu.vec = s.cpu.vec
   pkru   : s1.cpu.pkru = s.cpu.pkru
-  mapped : GuestMapped ver feat env HL m s1
+  mapped : GuestMapped ver feat env HL m s1 policy
   loaded : CodeBuf.LoadedX64 feat s1 env.code.base img
   frame  : MemFrame (StackBelow env hi) s.proc.mm.mem s1.proc.mm.mem
 
@@ -154,16 +155,16 @@ theorem addr_run {X : Act} {src : Sbpf.Reg} {disp : Int32} {e : Addr} {k o : Nat
       rw [gprs_get_set_self, gprs_get_set_self, hva]
 
 /-- **From the block to the helper.** -/
-theorem site_call {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List Byte}
+theorem site_call {policy : HostLayout → GuestMem → Prop} {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List Byte}
     {off H T F : Nat} {n : Int} (hsrc : src.toNat < 11)
-    (hI : MemInv ver cfg prof.feat env HL L top st s) (hrel : X64Boundary s st n)
+    (hI : MemInv ver cfg prof.feat env HL L top st s policy) (hrel : X64Boundary s st n)
     (hhi : s.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hroom : helperRoom ≤ hi) (hle : hi ≤ top)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hload : CodeBuf.LoadedX64 prof.feat s env.code.base img) (hlen : img.size ≤ env.code.len)
     (hsz : img.size < 2 ^ 31) (hT : T < img.size)
     (S : SiteAt img off H T F (headBytes w src disp) tail) :
-    ExecReach prof s (AtHelper prof.feat ver env HL st.vm.mem hi T (off + H + 5) w
-      (guestAddr st src disp) img s) := by
+    ExecReach prof s (fun u => AtHelper prof.feat ver env HL st.vm.mem hi T (off + H + 5) w
+      (guestAddr st src disp) img s u policy) := by
   obtain ⟨lo, rfl⟩ : ∃ lo, hi = lo + 16 := ⟨hi - 16, by unfold helperRoom at hroom; omega⟩
   have henv := hI.env_ok
   have hp := hI.inv.proc
@@ -287,7 +288,8 @@ theorem site_call {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List By
     owns as in `s`. -/
 structure Back (feat : Features) (ver : Version) (cfg : AgaveConfig) (env : HostEnv)
     (HL' : HostLayout) (L : X64Site) (top hi off' : Nat) (st : PackedIrState) (img : ByteArray)
-    (va : UInt64) (res : BitVec 64) (s s' : State) : Prop where
+    (va : UInt64) (res : BitVec 64) (s s' : State)
+    (policy : HostLayout → GuestMem → Prop := TableOk) : Prop where
   is     : Is s.cpu.pkru false s' ⟨Addr.add env.code.base off', s'.cpu.gpr, s'.proc.mm.mem,
              s'.cpu.vec, s'.cpu.rflags.cf, s'.cpu.rflags.zf⟩
   raxV   : s'.cpu.gpr.get rax = res
@@ -301,21 +303,21 @@ structure Back (feat : Features) (ver : Version) (cfg : AgaveConfig) (env : Host
   env_ok : EnvOk feat env s'
   flat   : HL'.flatPtr = L.arena.regionPtr
   serv   : HL'.Servable feat env st.vm.mem s'
-  mapped : GuestMapped ver feat env HL' st.vm.mem s'
+  mapped : GuestMapped ver feat env HL' st.vm.mem s' policy
   tables : TablesHold ver cfg env top s'.proc.mm.mem
   tramp  : TrampOk feat env s'.proc.mm.mem
   codeR  : X86SpanPerm feat s' env.code .read
 
-theorem back_of_returned {HL' : HostLayout} {T ret : Nat} {w : MemWidth} {va : UInt64}
+theorem back_of_returned {policy : HostLayout → GuestMem → Prop} {HL' : HostLayout} {T ret : Nat} {w : MemWidth} {va : UInt64}
     {res : BitVec 64} {s1 s' : State}
-    (hI : MemInv ver cfg prof.feat env HL L top st s) (hroom : helperRoom ≤ hi) (hle : hi ≤ top)
+    (hI : MemInv ver cfg prof.feat env HL L top st s policy) (hroom : helperRoom ≤ hi) (hle : hi ≤ top)
     (hlen : img.size ≤ env.code.len)
-    (A : AtHelper prof.feat ver env HL st.vm.mem hi T ret w va img s s1)
+    (A : AtHelper prof.feat ver env HL st.vm.mem hi T ret w va img s s1 policy)
     (R : Returned prof.feat env (hi - 16) top s1 res s')
     (hflat : HL'.flatPtr = HL.flatPtr) (hserv : HL'.Servable prof.feat env st.vm.mem s')
-    (hm : GuestMapped ver prof.feat env HL' st.vm.mem s')
+    (hm : GuestMapped ver prof.feat env HL' st.vm.mem s' policy)
     (htab : TablesHold ver cfg env top s'.proc.mm.mem) :
-    Back prof.feat ver cfg env HL' L top hi ret st img va res s s' := by
+    Back prof.feat ver cfg env HL' L top hi ret st img va res s s' policy := by
   have henv := hI.env_ok
   have htop := hI.topIn
   have hcs := henv.stack_canon
@@ -359,10 +361,10 @@ theorem back_of_returned {HL' : HostLayout} {T ret : Nat} {w : MemWidth} {va : U
     exact ⟨g1, by rw [R.pkru, (R.code i hi).2]; exact g2⟩
 
 /-- The block invariant holds again once `rsp` is back. -/
-theorem Back.memInv {HL' : HostLayout} {off' : Nat} {va : UInt64} {res : BitVec 64} {s' t : State}
-    (hI : MemInv ver cfg prof.feat env HL L top st s)
+theorem Back.memInv {policy : HostLayout → GuestMem → Prop} {HL' : HostLayout} {off' : Nat} {va : UInt64} {res : BitVec 64} {s' t : State}
+    (hI : MemInv ver cfg prof.feat env HL L top st s policy)
     (hhi : s.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hle : hi ≤ top)
-    (B : Back prof.feat ver cfg env HL' L top hi off' st img va res s s')
+    (B : Back prof.feat ver cfg env HL' L top hi off' st img va res s s' policy)
     (hrsp : t.cpu.gpr.get rsp = Addr.add env.stack.base hi)
     (hrbp : t.cpu.gpr.get rbp = s'.cpu.gpr.get rbp)
     (hac : t.cpu.rflags.ac = false) (hdf : t.cpu.rflags.df = false)
@@ -373,10 +375,10 @@ theorem Back.memInv {HL' : HostLayout} {off' : Nat} {va : UInt64} {res : BitVec 
     (hread : ∀ a : Addr, env.stack.base.toNat + hi ≤ a.toNat →
       a.toNat < env.stack.base.toNat + top + 272 →
       t.proc.mm.mem.readByte a = s'.proc.mm.mem.readByte a)
-    (hm : GuestMapped ver prof.feat env HL' st.vm.mem t)
+    (hm : GuestMapped ver prof.feat env HL' st.vm.mem t policy)
     (htab : TablesHold ver cfg env top t.proc.mm.mem)
     (htr : TrampOk prof.feat env t.proc.mm.mem) :
-    MemInv ver cfg prof.feat env HL' L top st t := by
+    MemInv ver cfg prof.feat env HL' L top st t policy := by
   have hcs := hI.env_ok.stack_canon
   have htop := hI.topIn
   refine hI.rebuild (hrsp.trans hhi.symm) (hrbp.trans (B.keep rbp (by decide))) hac hdf hss henv rfl
@@ -387,13 +389,13 @@ theorem Back.memInv {HL' : HostLayout} {off' : Nat} {va : UInt64} {res : BitVec 
 
 /-- **Landing of a translated access**: `test; jne; add rsp, 8`. The block state is back, with the
     pointer in `rax`. -/
-theorem site_hit {HL' : HostLayout} {off H T F : Nat} {n : Int} {hd tail : List Byte} {va : UInt64}
+theorem site_hit {policy : HostLayout → GuestMem → Prop} {HL' : HostLayout} {off H T F : Nat} {n : Int} {hd tail : List Byte} {va : UInt64}
     {res : BitVec 64} {s' : State}
-    (hI : MemInv ver cfg prof.feat env HL L top st s) (hrel : X64Boundary s st n)
+    (hI : MemInv ver cfg prof.feat env HL L top st s policy) (hrel : X64Boundary s st n)
     (hhi : s.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hroom : helperRoom ≤ hi) (hle : hi ≤ top)
     (S : SiteAt img off H T F hd tail)
-    (B : Back prof.feat ver cfg env HL' L top hi (off + H + 5) st img va res s s') (hres : res ≠ 0) :
-    ExecReach prof s' (fun t => MemInv ver cfg prof.feat env HL' L top st t ∧ X64Boundary t st n ∧
+    (B : Back prof.feat ver cfg env HL' L top hi (off + H + 5) st img va res s s' policy) (hres : res ≠ 0) :
+    ExecReach prof s' (fun t => MemInv ver cfg prof.feat env HL' L top st t policy ∧ X64Boundary t st n ∧
       X64At prof.feat env.code.base img (off + H + 28 + (alu64ri32 .add rsp 8).length) t ∧
       t.cpu.gpr.get rax = res ∧ t.proc.mm.mem = s'.proc.mm.mem ∧ t.cpu.pkru = s'.cpu.pkru ∧
       t.cpu.vec = s'.cpu.vec ∧ Keep [rax, rcx] s.cpu.gpr t.cpu.gpr) := by
@@ -451,14 +453,14 @@ theorem site_hit {HL' : HostLayout} {off H T F : Nat} {n : Int} {hd tail : List 
 /-- **The miss path**: `test; jne; pop rax; mov rcx, [rsp + 8]; mov [rcx + 0xF8], rax; jmp`. The
     host stands at the fault stub with the block state back and the faulting address in
     `ctx.fault_vaddr`. -/
-theorem site_miss {HL' : HostLayout} {off H T F : Nat} {n : Int} {hd tail : List Byte} {va : UInt64}
+theorem site_miss {policy : HostLayout → GuestMem → Prop} {HL' : HostLayout} {off H T F : Nat} {n : Int} {hd tail : List Byte} {va : UInt64}
     {s' : State}
-    (hI : MemInv ver cfg prof.feat env HL L top st s) (hrel : X64Boundary s st n)
+    (hI : MemInv ver cfg prof.feat env HL L top st s policy) (hrel : X64Boundary s st n)
     (hhi : s.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hroom : helperRoom ≤ hi) (hle : hi ≤ top)
     (hlen : img.size ≤ env.code.len) (hsz : img.size < 2 ^ 31) (hF : F < img.size)
     (S : SiteAt img off H T F hd tail)
-    (B : Back prof.feat ver cfg env HL' L top hi (off + H + 5) st img va 0 s s') :
-    ExecReach prof s' (fun t => MemInv ver cfg prof.feat env HL' L top st t ∧ X64Boundary t st n ∧
+    (B : Back prof.feat ver cfg env HL' L top hi (off + H + 5) st img va 0 s s' policy) :
+    ExecReach prof s' (fun t => MemInv ver cfg prof.feat env HL' L top st t policy ∧ X64Boundary t st n ∧
       X64At prof.feat env.code.base img F t ∧ env.faultVaddr t.proc.mm.mem = va.toBitVec ∧
       t.cpu.vec = s'.cpu.vec ∧ Keep [rax, rcx] s.cpu.gpr t.cpu.gpr) := by
   have hcs := hI.env_ok.stack_canon
@@ -585,7 +587,7 @@ theorem site_miss {HL' : HostLayout} {off H T F : Nat} {n : Int} {hd tail : List
   have htr : TrampOk prof.feat env t.proc.mm.mem := by
     have e : env.tramp t.proc.mm.mem = env.tramp s'.proc.mm.mem := hfield 0xB0 (by decide)
     exact ⟨by rw [e]; exact B.tramp.ne, by rw [e]; exact B.tramp.canon, by rw [e]; exact B.tramp.out⟩
-  have hmap : GuestMapped ver prof.feat env HL' st.vm.mem t :=
+  have hmap : GuestMapped ver prof.feat env HL' st.vm.mem t policy :=
     B.mapped.frame henv hw'.pkru (hw'.check henv.noalias) (fun a ha => hbyte a (fun h => by
       have := (mappedBytes_not_scratch B.mapped henv ha).2.1
       omega))

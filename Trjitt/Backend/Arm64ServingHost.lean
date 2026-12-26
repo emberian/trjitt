@@ -564,6 +564,7 @@ def servingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.ans
     · obtain ⟨_, _, _, _, _, he1⟩ := h.fault
       exact absurd (he1.kind.symm.trans he.kind) (by decide)
     · exact (refusingHost ver env hw hmem).load_sound h he
+  load_live := fun _ he ok => (he.missed (he.mapped.ext_ok.loadHit ok)).elim
   fault_live := by
     rintro s g t g' L m v width cu ⟨hg, h | ⟨hno, _⟩⟩ he hok hs
     · exact (h.result hw he).2

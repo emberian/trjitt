@@ -80,7 +80,7 @@ variable {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m :
 
 /-- For a flat region with a store view, containment is the native test: the tag matches and
     the low 32 bits of the address fit. -/
-theorem flat_within_iff (hm : GuestMapped ver feat env L m s) {rid : MemRegionId}
+theorem flat_within_iff {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {rid : MemRegionId}
     (hrid : rid ≠ .rodata) {addr : UInt64} {len : Nat} (hlen : 1 ≤ len) :
     Within (getRegion m rid) addr len ↔
       addr.toNat / 2 ^ 32 = flatTag rid ∧
@@ -99,7 +99,7 @@ theorem flat_within_iff (hm : GuestMapped ver feat env L m s) {rid : MemRegionId
     constructor <;> omega
 
 /-- The offset of a contained access in a flat region is the low 32 bits of the address. -/
-theorem flat_within_off (hm : GuestMapped ver feat env L m s) {rid : MemRegionId}
+theorem flat_within_off {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {rid : MemRegionId}
     (hrid : rid ≠ .rodata) {addr : UInt64} {len : Nat} (hlen : 1 ≤ len)
     (h : Within (getRegion m rid) addr len) :
     addr.toNat - (getRegion m rid).vaddr.toNat = addr.toNat % 2 ^ 32 := by
@@ -122,7 +122,7 @@ theorem flat_native_hit_iff (hm : GuestMapped ver feat env L m s) {rid : MemRegi
   · simp only [↓reduceIte, and_true]
 
 /-- Two distinct flat regions with a store view never contain the same access. -/
-theorem flat_within_unique (hm : GuestMapped ver feat env L m s) {rid rid' : MemRegionId}
+theorem flat_within_unique {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {rid rid' : MemRegionId}
     (hrid : rid ≠ .rodata) (hrid' : rid' ≠ .rodata) (hne : rid ≠ rid') {addr : UInt64}
     {len : Nat} (hlen : 1 ≤ len) (h : Within (getRegion m rid) addr len) :
     ¬ Within (getRegion m rid') addr len := by
@@ -133,7 +133,7 @@ theorem flat_within_unique (hm : GuestMapped ver feat env L m s) {rid rid' : Mem
   cases rid <;> cases rid' <;> simp_all [flatTag]
 
 /-- An access inside an ext region is inside no flat region, `rodata` included. -/
-theorem ext_within_not_flat (hm : GuestMapped ver feat env L m s) {i : Nat}
+theorem ext_within_not_flat {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {i : Nat}
     (hi : i < m.extRegions.size) {addr : UInt64} {len : Nat} (hlen : 1 ≤ len)
     (h : Within (m.extRegions[i]!) addr len) (rid : MemRegionId) :
     ¬ Within (getRegion m rid) addr len := by
@@ -145,13 +145,13 @@ theorem ext_within_not_flat (hm : GuestMapped ver feat env L m s) {i : Nat}
   omega
 
 /-- An access inside a flat region is inside no ext region. -/
-theorem flat_within_not_ext (hm : GuestMapped ver feat env L m s) {rid : MemRegionId}
+theorem flat_within_not_ext {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {rid : MemRegionId}
     {addr : UInt64} {len : Nat} (hlen : 1 ≤ len) (h : Within (getRegion m rid) addr len)
     (i : Nat) (hi : i < m.extRegions.size) : ¬ Within (m.extRegions[i]!) addr len :=
   fun h' => ext_within_not_flat hm hi hlen h' rid h
 
 /-- At most one ext region contains an access. -/
-theorem ext_within_unique (hm : GuestMapped ver feat env L m s) {i j : Nat}
+theorem ext_within_unique {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {i j : Nat}
     (hi : i < m.extRegions.size) (hj : j < m.extRegions.size) {addr : UInt64} {len : Nat}
     (hlen : 1 ≤ len) (h : Within (m.extRegions[i]!) addr len)
     (h' : Within (m.extRegions[j]!) addr len) : i = j := by
@@ -183,7 +183,7 @@ theorem findExtRegionIdxGo_none (exts : Array MemRegion) (vaddr len : UInt64) :
   | case3 i hni => intro j hj1 hj2; omega
 
 /-- The linear scan of the guest semantics finds the region that contains the access. -/
-theorem findExtRegionIdx_of_within (hm : GuestMapped ver feat env L m s) {i : Nat}
+theorem findExtRegionIdx_of_within {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {i : Nat}
     (hi : i < m.extRegions.size) {addr len : UInt64} (hlen : 1 ≤ len.toNat)
     (h : Within (m.extRegions[i]!) addr len.toNat) :
     findExtRegionIdx m.extRegions addr len =
@@ -346,11 +346,11 @@ theorem store_wrap (hm : GuestMapped ver feat env L m s)
 
 /-! ## 3. The ext-table path -/
 
-theorem regions_of_mapped (hm : GuestMapped ver feat env L m s) : Regions m :=
+theorem regions_of_mapped {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) : Regions m :=
   ⟨hm.flat_vaddr, hm.flat_size, hm.ext_sorted, hm.ext_nowrap, hm.ext_flat_disj⟩
 
 /-- No region wraps. -/
-theorem region_nowrap (hm : GuestMapped ver feat env L m s) {o : Owner} (ho : o.Valid m) :
+theorem region_nowrap {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {o : Owner} (ho : o.Valid m) :
     (regionOf m o).vaddr.toNat + (regionOf m o).data.size ≤ 2 ^ 64 := by
   cases o with
   | flat rid =>
@@ -365,7 +365,7 @@ theorem region_nowrap (hm : GuestMapped ver feat env L m s) {o : Owner} (ho : o.
   | ext i => exact hm.ext_nowrap i ho
 
 /-- Every region's bytes are in step with the host. -/
-theorem owner_sync (hm : GuestMapped ver feat env L m s) {o : Owner} (ho : o.Valid m) :
+theorem owner_sync {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {o : Owner} (ho : o.Valid m) :
     X86RegionBytesSynced (L.base o) (regionOf m o) s.proc.mm.mem := by
   cases o with
   | flat rid => exact hm.flat_sync rid
@@ -389,7 +389,7 @@ theorem store_shown (hm : GuestMapped ver feat env L m s) (hcfg : cfg.enableStac
   | ext i => exact store_ext hm hcfg ho.1 v hin
 
 /-- The table fits below `2 ^ 47`, so it has fewer than `2 ^ 42` entries. -/
-theorem ext_table_bound (hm : GuestMapped ver feat env L m s) : L.extPtr.toNat + 32 * L.count < 2 ^ 47 :=
+theorem ext_table_bound {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) : L.extPtr.toNat + 32 * L.count < 2 ^ 47 :=
   hm.owned_canon _ .table
 
 /-- The index the search returns, as the count `lo` of keys at most `addr`. -/

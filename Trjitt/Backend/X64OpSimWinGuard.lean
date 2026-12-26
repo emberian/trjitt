@@ -103,10 +103,19 @@ theorem winPtr_of_region {m : GuestMem} {rid : MemRegionId} {tag lo span : Nat} 
   refine .flat rid (by omega) (by omega) hwr ?_
   rw [adj_add ht, hv, Nat.add_sub_cancel_left]
 
+/-- Flat store windows never extend past the writable part of a region. -/
+class WindowBounds (policy : HostLayout → GuestMem → Prop) : Prop where
+  bound : ∀ {L m}, policy L m → ∀ rid, L.opened rid ≤
+    if (getRegion m rid).writable then (getRegion m rid).data.size else 0
+
+instance : WindowBounds TableOk where
+  bound h := h.opened
+
 /-- **A passed table check is a window.** When `lo + span` is at most the length word of entry
     `tag`, the window of `span > 0` bytes at `tag * 2^32 + lo` lies in one flat region, writable
     for the write table, and address plus `adj_base` is its host pointer. -/
-theorem table_hit (hm : GuestMapped ver feat env HL st.vm.mem s) {tag lo span : Nat} {wr : Bool}
+theorem table_hit {policy : HostLayout → GuestMem → Prop} [WindowBounds policy]
+    (hm : GuestMapped ver feat env HL st.vm.mem s policy) {tag lo span : Nat} {wr : Bool}
     (ht : tag < 5) (h0 : 0 < span)
     (hle : lo + span ≤ (tblWords ver cfg (fun k => env.field64 s.proc.mm.mem (8 * k))
       (entryWord wr tag 1)).toNat) :
@@ -154,7 +163,10 @@ theorem table_hit (hm : GuestMapped ver feat env HL st.vm.mem s) {tag lo span : 
     | false => exact winPtr_of_region ht hv (Nat.le_trans hl hle) (fun h => nomatch h) hA
     | true =>
       have h1 : lo + span ≤ HL.opened rid := Nat.le_trans hl hle
-      exact winPtr_of_region ht hv (Nat.le_trans h1 (hm.ext_ok.opened_le rid)) (fun _ => hm.ext_ok.opened_rw (by omega)) hA
+      have bound := WindowBounds.bound hm.ext_ok rid
+      split at bound
+      · next rw => exact winPtr_of_region ht hv (Nat.le_trans h1 bound) (fun _ => rw) hA
+      · omega
   have hcases : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   cases wr <;> cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
     rcases hcases with rfl | rfl | rfl | rfl | rfl <;>

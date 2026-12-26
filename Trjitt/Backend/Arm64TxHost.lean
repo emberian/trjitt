@@ -48,8 +48,8 @@ theorem sameMem_of_mapped (h : GuestMapped ver env L m s) (h' : GuestMapped ver 
       have h1 := h.rodata_vaddr
       have h2 := h'.rodata_vaddr
       by_cases hv : ver.lowerRodataVaddr = true
-      · rw [if_pos hv] at h1 h2; rw [h1, h2]
-      · rw [if_neg hv] at h1 h2; exact UInt64.toBitVec_inj.mp (h1.symm.trans h2)
+      · rw [ite_eq_left hv] at h1 h2; rw [h1, h2]
+      · rw [ite_eq_right hv] at h1 h2; exact UInt64.toBitVec_inj.mp (h1.symm.trans h2)
     have ed : m.rodata.data = m'.rodata.data := data .rodata
     have ew : m.rodata.writable = m'.rodata.writable := h.rodata_ro.trans h'.rodata_ro.symm
     cases hx : m.rodata; cases hy : m'.rodata
@@ -136,7 +136,7 @@ variable {ι : Type} {mem : Memory} {valid : ι → Prop} {base len : ι → Nat
 
 theorem put_other (h : ∀ i, valid i → x.toNat < base i ∨ base i + len i ≤ x.toNat) : put mem valid base len f x = mem x := by
   unfold put
-  rw [dif_neg]
+  rw [dite_eq_right]
   rintro ⟨i, h1, h2, h3⟩
   have := h i h1
   omega
@@ -145,7 +145,7 @@ theorem put_hit (apart : ∀ i j, valid i → valid j → i ≠ j → base i + l
     (hk : k < len i) (hx : x.toNat = base i + k) : put mem valid base len f x = f i k := by
   have h : ∃ i, valid i ∧ base i ≤ x.toNat ∧ x.toNat < base i + len i := ⟨i, hi, by omega, by omega⟩
   unfold put
-  rw [dif_pos h]
+  rw [dite_eq_left h]
   obtain ⟨c1, c2, c3⟩ := h.choose_spec
   have e : h.choose = i := Classical.byContradiction fun hne => by
     have := apart _ _ c1 hi hne
@@ -269,8 +269,8 @@ theorem after_mapped (hwf : EnvWf env) {t : ArmState} (ht : t.mem = afterMem L m
       rodata_vaddr := by
         rw [hw.rodata]
         by_cases h : ver.lowerRodataVaddr = true
-        · rw [if_pos h] at hv ⊢; exact hv
-        · rw [if_neg h] at hv ⊢; exact (fld _ (by decide)).trans hv
+        · rw [ite_eq_left h] at hv ⊢; exact hv
+        · rw [ite_eq_right h] at hv ⊢; exact (fld _ (by decide)).trans hv
       rodata_ro := by rw [hw.rodata]; exact hm.rodata_ro
       rodata_nowrap := by rw [hw.rodata]; exact hm.rodata_nowrap
       rodata_low := by rw [hw.rodata]; exact hm.rodata_low
@@ -361,6 +361,7 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
   aapcs h := h.1
   fault_sound h he := h.2.1 _ _ _ _ _ he
   load_sound h he := h.2.2.1 _ _ _ _ _ he
+  load_live := fun _ he ok => (he.missed (he.mapped.ext_ok.loadHit ok)).elim
   fault_live h he hok hs := h.2.2.2.2 (hs _ _ _ _ _ he hok)
   sys_sound h he := h.2.2.2.1 _ _ _ he rfl
   returns := by

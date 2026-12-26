@@ -140,20 +140,20 @@ def placed (L : HostLayout) (m : GuestMem) : List (MemRegion × BitVec 64) :=
 
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
 
-theorem GuestMapped.regions (hm : GuestMapped ver env L m s) : Regions m :=
+theorem GuestMapped.regions {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) : Regions m :=
   ⟨hm.flat_vaddr, hm.flat_size, hm.ext_sorted, hm.ext_nowrap, hm.ext_flat_disj⟩
 
-theorem piece_size (hm : GuestMapped ver env L m s) {k : Nat} (hk : k < L.count) : (pieceRegion L m k).data.size = (L.ext k).len.toNat := by
-  have p := hm.ext_ok.piece k hk
+theorem piece_size {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) {k : Nat} (hk : k < L.count) : (pieceRegion L m k).data.size = (L.ext k).len.toNat := by
+  have p := (X64HostOracle.ReadableTable.piece hm.ext_ok) k hk
   have h1 := p.lo
   have h2 := p.hi
   show ((regionOf m (L.home k)).data.extract _ _).size = _
   rw [ByteArray.size_extract]; omega
 
-theorem piece_get (hm : GuestMapped ver env L m s) {k : Nat} (hk : k < L.count) {i : Nat} (hi : i < (L.ext k).len.toNat) :
+theorem piece_get {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) {k : Nat} (hk : k < L.count) {i : Nat} (hi : i < (L.ext k).len.toNat) :
     (pieceRegion L m k).data.get! i = (regionOf m (L.home k)).data.get! ((L.ext k).vmAddr.toNat - (regionOf m (L.home k)).vaddr.toNat + i) := by
   have hz := piece_size hm hk
-  have p := hm.ext_ok.piece k hk
+  have p := (X64HostOracle.ReadableTable.piece hm.ext_ok) k hk
   have h1 := p.lo
   have h2 := p.hi
   show ((regionOf m (L.home k)).data.extract _ _).data[i]! = (regionOf m (L.home k)).data.data[_]!
@@ -161,7 +161,7 @@ theorem piece_get (hm : GuestMapped ver env L m s) {k : Nat} (hk : k < L.count) 
   simp [ByteArray.data_extract]
 
 /-- Every region's bytes are in step with the host. -/
-theorem owner_sync (hm : GuestMapped ver env L m s) {o : Owner} (ho : o.Valid m) {i : Nat} (hi : i < (regionOf m o).data.size) :
+theorem owner_sync {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) {o : Owner} (ho : o.Valid m) {i : Nat} (hi : i < (regionOf m o).data.size) :
     s.mem (L.base o + BitVec.ofNat 64 i) = ((regionOf m o).data.get! i).toBitVec := by
   cases o with
   | flat rid => exact hm.flat_sync rid i hi
@@ -169,7 +169,7 @@ theorem owner_sync (hm : GuestMapped ver env L m s) {o : Owner} (ho : o.Valid m)
   | ext j => exact hm.ext_sync j i ho hi
 
 /-- No region wraps. -/
-theorem region_nowrap (hm : GuestMapped ver env L m s) {o : Owner} (ho : o.Valid m) :
+theorem region_nowrap {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) {o : Owner} (ho : o.Valid m) :
     (regionOf m o).vaddr.toNat + (regionOf m o).data.size ≤ 2 ^ 64 := by
   cases o with
   | flat rid =>
@@ -183,7 +183,7 @@ theorem region_nowrap (hm : GuestMapped ver env L m s) {o : Owner} (ho : o.Valid
   | table => show (0 : UInt64).toNat + 0 ≤ _; decide
   | ext i => exact hm.ext_nowrap i ho
 
-theorem placed_sized (hm : GuestMapped ver env L m s) :
+theorem placed_sized {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) :
     ∀ p ∈ placed L m, Sized p.1 := by
   have f1 := hm.flat_vaddr .stack (by decide)
   have f2 := hm.flat_vaddr .input (by decide)
@@ -209,15 +209,15 @@ theorem placed_sized (hm : GuestMapped ver env L m s) :
     omega
   · exact ⟨hm.rodata_nowrap, Nat.lt_of_le_of_lt hm.rodata_size (by decide)⟩
   · have hz := piece_size hm hi
-    have h1 := (hm.ext_ok.piece i hi).hi
-    have h2 := region_nowrap hm (hm.ext_ok.home i hi).1
+    have h1 := ((X64HostOracle.ReadableTable.piece hm.ext_ok) i hi).hi
+    have h2 := region_nowrap hm ((X64HostOracle.ReadableTable.home hm.ext_ok) i hi).1
     have h3 := (L.ext i).len.isLt
     refine ⟨?_, by dsimp only; omega⟩
     show (L.ext i).vmAddr.toNat + (pieceRegion L m i).data.size ≤ _
     omega
 
 /-- Every placed region is byte-synced at its host address. -/
-theorem placed_synced (hm : GuestMapped ver env L m s) :
+theorem placed_synced {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) :
     ∀ p ∈ placed L m, ∀ i, i < p.1.data.size →
       s.mem (p.2 + BitVec.ofNat 64 i) = (p.1.data.get! i).toBitVec := by
   intro p hp
@@ -229,14 +229,14 @@ theorem placed_synced (hm : GuestMapped ver env L m s) :
   · exact hm.flat_sync .rodata
   · intro i hi
     have hi : i < (L.ext j).len.toNat := by rw [← piece_size hm hj]; exact hi
-    have p := hm.ext_ok.piece j hj
+    have p := (X64HostOracle.ReadableTable.piece hm.ext_ok) j hj
     have h1 := p.lo
     have h2 := p.hi
     show s.mem ((L.ext j).hostPtr + BitVec.ofNat 64 i) = _
     rw [p.host, piece_get hm hj hi]
     show s.mem (L.base (L.home j) + BitVec.ofNat 64 _ + BitVec.ofNat 64 i) = _
     rw [BitVec.add_assoc, ← BitVec.ofNat_add]
-    exact owner_sync hm (hm.ext_ok.home j hj).1 (by omega)
+    exact owner_sync hm ((X64HostOracle.ReadableTable.home hm.ext_ok) j hj).1 (by omega)
 
 /-- **The search over flat regions and entries reads what the guest reads**: every entry shows the account's own bytes, and an access
     inside an account lies in some entry. -/

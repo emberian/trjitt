@@ -766,7 +766,7 @@ theorem not_loadNeedsHost_of_loadWithCfg (hm : GuestMapped ver feat env L m s)
     exact hnotb hb
 
 /-- The native test of a flat region with a tag, against its load view. -/
-theorem flat_load_iff (hm : GuestMapped ver feat env L m s) {rid : MemRegionId}
+theorem flat_load_iff {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {rid : MemRegionId}
     (hrid : rid ≠ .rodata) (hw1 : 1 ≤ width) (hw2 : width < 2 ^ 32) :
     (addr.toBitVec >>> 32 = BitVec.ofNat 64 (X64StoreFaultGuest.flatTag rid) ∧
       (BitVec.ofNat 64 width).toNat ≤
@@ -779,7 +779,7 @@ theorem flat_load_iff (hm : GuestMapped ver feat env L m s) {rid : MemRegionId}
   exact Iff.rfl
 
 /-- The result of a tag hit is the host address of the access. -/
-theorem flat_load_res (hm : GuestMapped ver feat env L m s) {rid : MemRegionId}
+theorem flat_load_res {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P) {rid : MemRegionId}
     (hrid : rid ≠ .rodata) (hw1 : 1 ≤ width)
     (hin : X64StoreFaultGuest.Within (getRegion m rid) addr width) :
     (addr.toBitVec.setWidth 32).setWidth 64 + L.flatPtr rid =
@@ -787,11 +787,11 @@ theorem flat_load_res (hm : GuestMapped ver feat env L m s) {rid : MemRegionId}
   rw [X64StoreFaultGuest.flat_within_off hm hrid hw1 hin, low32_eq, BitVec.add_comm]
   rfl
 
-theorem loadTranslated_flat (hm : GuestMapped ver feat env L m s)
+theorem loadTranslated_flat {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver feat env L m s P)
     (hcfg : cfg.enableStackFrameGaps = false) {rid : MemRegionId} {w : MemWidth}
     (hin : X64StoreFaultGuest.Within (getRegion m rid) addr w.bytes.toNat) :
     LoadTranslated ver feat cfg env L m w addr
-      (L.flatPtr rid + BitVec.ofNat 64 (addr.toNat - (getRegion m rid).vaddr.toNat)) s := by
+      (L.flatPtr rid + BitVec.ofNat 64 (addr.toNat - (getRegion m rid).vaddr.toNat)) s P := by
   have hg := X64StoreFaultGuest.load_flat hm hcfg hin
   have hb := hin.2
   have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
@@ -809,17 +809,22 @@ theorem loadTranslated_flat (hm : GuestMapped ver feat env L m s)
   rw [← addr_add_add] at this
   exact this
 
-theorem loadTranslated_ext (hm : GuestMapped ver feat env L m s)
+theorem loadTranslated_ext {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver feat env L m s P)
     (hcfg : cfg.enableStackFrameGaps = false) {i : Nat}
     (hi : i < L.count) {w : MemWidth} (hle : (L.ext i).vmAddr.toNat ≤ addr.toNat)
     (hb : addr.toNat - (L.ext i).vmAddr.toNat + w.bytes.toNat ≤ (L.ext i).len.toNat) :
     LoadTranslated ver feat cfg env L m w addr
-      ((L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr)) s := by
-  have hin := X64StoreFaultGuest.entry_within hm hi hle hb
-  have hh := hm.ext_ok.home i hi
+      ((L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr)) s P := by
+  have hin : X64StoreFaultGuest.Within (regionOf m (L.home i)) addr w.bytes.toNat := by
+    have p := ReadableTable.piece hm.ext_ok i hi
+    have := p.lo
+    have := p.hi
+    unfold X64StoreFaultGuest.Within
+    omega
+  have hh := (X64HostOracle.ReadableTable.home hm.ext_ok) i hi
   have hg := X64StoreFaultGuest.load_owner hm hcfg hh.1 hh.2.1 hin
   have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
-  obtain ⟨how, hat, hfit⟩ := hm.ext_ok.owned hi hle hb
+  obtain ⟨how, hat, hfit⟩ := (X64HostOracle.ReadableTable.owned hm.ext_ok) hi hle hb
   rw [toBitVec_sub_eq hle]
   refine ⟨hm, fun h => (by rw [hg] at h; cases h), fun v h => ?_, fun _ => .ext i hi hle hb (fun h => by cases h) rfl⟩
   rw [hg] at h
@@ -833,21 +838,38 @@ theorem loadTranslated_ext (hm : GuestMapped ver feat env L m s)
   intro k hk
   simp only [readBytes, byteAddrs, List.getElem_map, List.getElem_range]
   have := X64StoreFaultGuest.owner_sync hm hh.1 (addr.toNat - (regionOf m (L.home i)).vaddr.toNat + k) (by have := hin.2; omega)
-  rw [← addr_add_add, ← (hm.ext_ok.piece i hi).at_ hle] at this
+  rw [← addr_add_add, ← ((X64HostOracle.ReadableTable.piece hm.ext_ok) i hi).at_ hle] at this
   exact this
 
-theorem loadTranslated_of_out (hm : GuestMapped ver feat env L m s)
+theorem loadTranslated_of_settled {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P]
+    (hm : GuestMapped ver feat env L m s P)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {res : BitVec 64}
+    (settled : GuestLoadOk m addr w.bytes.toNat → ¬ LoadNeedsHost L m addr w.bytes.toNat)
     (h : LoadOut L m addr w.bytes.toNat res) :
-    LoadTranslated ver feat cfg env L m w addr res s := by
+    LoadTranslated ver feat cfg env L m w addr res s P := by
   rcases h with ⟨rid, hin, rfl⟩ | ⟨i, hi, hle, hb, rfl⟩ | ⟨rfl, hflat, hext⟩
   · exact loadTranslated_flat hm hcfg hin
   · exact loadTranslated_ext hm hcfg hi hle hb
   · have hg : m.loadWithCfg cfg w addr = none :=
       X64StoreFaultGuest.load_none hcfg hflat fun i hi hin => by
-        obtain ⟨c, hc, -, hb⟩ := X64StoreFaultGuest.candidate_holds hm (X64StoreFaultGuest.memWidth_bytes_pos w) (X64StoreFaultGuest.memWidth_bytes_le w) hi hin
-        exact hext c hc hb
+        exact settled ⟨X64StoreFaultGuest.memWidth_bytes_pos w, X64StoreFaultGuest.memWidth_bytes_le w, .inr ⟨i, hi, hin⟩⟩
+          (by
+            have := X64StoreFaultGuest.memWidth_bytes_pos w
+            have := hm.ext_nowrap i hi
+            have := hin.1
+            have := hin.2
+            obtain ⟨c, hc, _, hb⟩ := ReadableTable.covers hm.ext_ok i hi addr _ (X64StoreFaultGuest.memWidth_bytes_pos w)
+              (X64StoreFaultGuest.memWidth_bytes_le w) hin.1 (by omega)
+            exact ⟨by omega, hflat, c, hc, hext c hc, hb.resolve_left (by have := hc.le; have := hext c hc; omega)⟩)
     exact ⟨hm, fun _ => rfl, (fun v h => by rw [hg] at h; cases h), fun h => absurd rfl h⟩
+
+theorem loadTranslated_of_out (hm : GuestMapped ver feat env L m s)
+    (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {res : BitVec 64}
+    (h : LoadOut L m addr w.bytes.toNat res) :
+    LoadTranslated ver feat cfg env L m w addr res s :=
+  loadTranslated_of_settled hm hcfg (fun ok => not_loadNeedsHost_of_loadHit (hm.ext_ok.loadHit ok)) h
+
+#trjitt_verify_axioms loadTranslated_of_settled
 
 end Guest
 
@@ -870,7 +892,7 @@ theorem tailParams_roV : TailParams 236 245 264 0x68 0x70 0x68 0x70 := by
 
 /-- Single pass through the load helper up to either its return (` ¬ LoadNeedsHost`) or the
     callback block at `loadExtOff + 191` (`LoadNeedsHost`). -/
-theorem load_helper_step (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout)
+theorem load_helper_step {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (s : State) (off lo width : Nat) (addr : UInt64)
     (hE : Entry prof.feat env s (lo + 40) width)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
@@ -879,7 +901,7 @@ theorem load_helper_step (prof : Profile) (ver : Version) (env : HostEnv) (L : H
     (hlazy : LoadNeedsHost L m addr width →
       Addr.canonical prof.feat.la57
         (Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 191)) = true)
-    (hm : GuestMapped ver prof.feat env L m s) :
+    (hm : GuestMapped ver prof.feat env L m s P) :
     ExecReach prof s (fun s' =>
       (¬ LoadNeedsHost L m addr width ∧
         ∃ res, Exit env (lo + 40) s res s' ∧ LoadOut L m addr width res) ∨
@@ -914,8 +936,8 @@ theorem load_helper_step (prof : Profile) (ver : Version) (env : HostEnv) (L : H
       omega
     · rintro i hi h2
       have h1 := hi.le
-      have h3 := (hm.ext_ok.piece i hi.lt).hi
-      have h4 := X64StoreFaultGuest.region_nowrap hm (hm.ext_ok.home i hi.lt).1
+      have h3 := ((X64HostOracle.ReadableTable.piece hm.ext_ok) i hi.lt).hi
+      have h4 := X64StoreFaultGuest.region_nowrap hm ((X64HostOracle.ReadableTable.home hm.ext_ok) i hi.lt).1
       omega
   have hnowrap : addr.toNat + (width - 1) < 2 ^ 64 := by omega
   have C := hC.imp (codeK_of_insnAt (hi := lo + 40) henv (by omega))
@@ -1100,13 +1122,13 @@ theorem load_helper_step (prof : Profile) (ver : Version) (env : HostEnv) (L : H
     · exact table s5 m5 c5 z5 (hmiss fun hin => hb5 (hle_iff.mpr hin)) (by rw [hK]; exact h5)
 
 /-- The load helper when `¬ LoadNeedsHost L m addr width`: returns in pure `ExecReach` with `LoadOut`. -/
-theorem load_helper_quiet (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout)
+theorem load_helper_quiet {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (prof : Profile) (ver : Version) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (s : State) (off hi width : Nat) (addr : UInt64)
     (hE : Entry prof.feat env s hi width)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
     (hC : LoadHelperCode (InsnAt prof.feat s env off) ver.lowerRodataVaddr)
-    (hm : GuestMapped ver prof.feat env L m s)
+    (hm : GuestMapped ver prof.feat env L m s P)
     (hquiet : ¬ LoadNeedsHost L m addr width) :
     ExecReach prof s (fun s' => ∃ res, Exit env hi s res s' ∧ LoadOut L m addr width res) := by
   obtain ⟨lo, rfl⟩ : ∃ lo, hi = lo + 40 := ⟨hi - 40, by have := hE.room; omega⟩
@@ -1117,14 +1139,14 @@ theorem load_helper_quiet (prof : Profile) (ver : Version) (env : HostEnv) (L : 
   · exact absurd hn hquiet
 
 /-- A load that needs the host reaches the callback block at `loadExtOff + 191`. -/
-theorem load_to_lazy {prof : Profile} {ver : Version} {env : HostEnv} {L : HostLayout}
+theorem load_to_lazy {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] {prof : Profile} {ver : Version} {env : HostEnv} {L : HostLayout}
     {m : GuestMem} {s : State} {off lo width : Nat} {addr : UInt64}
     (hE : Entry prof.feat env s (lo + 40) width)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
     (hC : LoadHelperCode (InsnAt prof.feat s env off) ver.lowerRodataVaddr)
     (hK : LazyCodeP (InsnAt prof.feat s env off) (loadExtOff ver.lowerRodataVaddr))
-    (hm : GuestMapped ver prof.feat env L m s)
+    (hm : GuestMapped ver prof.feat env L m s P)
     (hneed : LoadNeedsHost L m addr width) :
     ExecReach prof s (fun s' => ∃ r10v r11v r12v r13v r14v mem' cf' zf',
       Run ⟨s, StackBelow env (lo + 40), env.stack⟩ s'
@@ -1698,13 +1720,13 @@ variable {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {L
   {buf : ByteArray} {disp : Int32} {bRef : Trjitt.Tactics.FrameSpec.CodeBuf}
 
 /-- With a null trampoline a lazy-read miss returns `0` without calling the host. -/
-theorem lazy_null
+theorem lazy_null {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P]
     (hE : Entry prof.feat env s (lo + 40) width)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = vaddr.toBitVec)
     (hC : LoadHelperCode (InsnAt prof.feat s env off) ver.lowerRodataVaddr)
     (hK : LazyCodeP (InsnAt prof.feat s env off) (loadExtOff ver.lowerRodataVaddr))
-    (hm : GuestMapped ver prof.feat env L m s)
+    (hm : GuestMapped ver prof.feat env L m s P)
     (hneed : LoadNeedsHost L m vaddr width)
     (htr : gated (s.cpu.gpr.get r15) (env.tramp s.proc.mm.mem) = 0) :
     ExecReach prof s (Exit env (lo + 40) s 0) := by
@@ -1728,13 +1750,13 @@ theorem lazy_null
   intro s3 h3
   exact (lext_fail F C.ext h3).mono fun s' hs => exit_of_extExit hs
 
-theorem lazy_reach {lo hi : Nat} (hlo : hi = lo + 40)
+theorem lazy_reach {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] {lo hi : Nat} (hlo : hi = lo + 40)
     (hE : Entry prof.feat env s hi width)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = vaddr.toBitVec)
     (hC : LoadHelperCode (InsnAt prof.feat s env off) ver.lowerRodataVaddr)
     (hK : LazyCodeP (InsnAt prof.feat s env off) (loadExtOff ver.lowerRodataVaddr))
-    (hm : GuestMapped ver prof.feat env L m s)
+    (hm : GuestMapped ver prof.feat env L m s P)
     (hneed : LoadNeedsHost L m vaddr width)
     (hne : env.tramp s.proc.mm.mem ≠ 0)
     (hcu : ¬ (s.cpu.gpr.get r15).toInt < 0) :
@@ -1757,7 +1779,7 @@ theorem lazy_reach {lo hi : Nat} (hlo : hi = lo + 40)
     rfl h1) ?_
   intro s2 h2
   have hgate : gated (((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get r15)
-      (env.tramp s.proc.mm.mem) = env.tramp s.proc.mm.mem := if_neg hcu
+      (env.tramp s.proc.mm.mem) = env.tramp s.proc.mm.mem := ite_eq_right hcu
   rw [hgate] at h2
   refine (ExecReach.of_steps (Run.reg h2 (K.jcc32_fall h2.is .e (-42)
     (loadExtOff ver.lowerRodataVaddr + 220)
@@ -1767,14 +1789,14 @@ theorem lazy_reach {lo hi : Nat} (hlo : hi = lo + 40)
   dsimp only [searchRegs]
   kit_keep
 
-theorem lazy_enter
+theorem lazy_enter {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P]
     (hE : Entry prof.feat env s (q + 232) width)
     (hR : CallbackReady prof.feat env (q + 232) top s)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = vaddr.toBitVec)
     (hC : LoadHelperCode (InsnAt prof.feat s env off) ver.lowerRodataVaddr)
     (hK : LazyCodeP (InsnAt prof.feat s env off) (loadExtOff ver.lowerRodataVaddr))
-    (hm : GuestMapped ver prof.feat env L m s)
+    (hm : GuestMapped ver prof.feat env L m s P)
     (hneed : LoadNeedsHost L m vaddr width)
     (hcu : ¬ (s.cpu.gpr.get r15).toInt < 0) :
     ExecReach prof s (fun s1 => ∃ g mem cf zf,
@@ -1821,18 +1843,18 @@ theorem lazy_enter
 
 /-- **The callback block up to the call.** A load that needs the host reaches the trampoline in
     a `LoadFaultEntry` state (`fault_kind = 1`) with all 16 `xmm` low qwords saved on the stack. -/
-theorem lazy_to_callee
+theorem lazy_to_callee {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P]
     (hE : Entry prof.feat env s (q + 232) width)
     (hR : CallbackReady prof.feat env (q + 232) top s)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = vaddr.toBitVec)
     (hC : LoadHelperCode (InsnAt prof.feat s env off) ver.lowerRodataVaddr)
     (hK : LazyCodeP (InsnAt prof.feat s env off) (loadExtOff ver.lowerRodataVaddr))
-    (hm : GuestMapped ver prof.feat env L m s)
+    (hm : GuestMapped ver prof.feat env L m s P)
     (hneed : LoadNeedsHost L m vaddr width)
     (hcu : ¬ (s.cpu.gpr.get r15).toInt < 0) :
     ExecReach prof s (fun s1 =>
-      LoadFaultEntry ver prof.feat env L m vaddr width (s.cpu.gpr.get r15) s1 ∧
+      LoadFaultEntry ver prof.feat env L m vaddr width (s.cpu.gpr.get r15) s1 P ∧
       AtCallback env s1 ∧
       LazyAtCallee env q
         (Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 365)) s s1) := by
@@ -1866,7 +1888,7 @@ theorem lazy_to_callee
   rw [← em] at a6
   have halign := hR.align
   have hwlt := hE.wlt
-  have hfe : LoadFaultEntry ver prof.feat env L m vaddr width (s.cpu.gpr.get r15) s6 :=
+  have hfe : LoadFaultEntry ver prof.feat env L m vaddr width (s.cpu.gpr.get r15) s6 P :=
     { abi := ⟨hdi, by rw [hrsp', hspN]; omega, by rw [hrsp', hspN]; omega,
         h6.is.df.trans hE.df⟩
       env_ok := henv6
@@ -1882,7 +1904,8 @@ theorem lazy_to_callee
       width_lt := hwlt
       exit0 := a6.exit0
       cu := a6.cu
-      mapped := hm6 }
+      mapped := hm6
+      missed := fun h => not_loadNeedsHost_of_loadHit h hneed }
   refine ⟨hfe, ⟨hdi, er.trans htr.symm, by rw [er]; exact hR.tramp.out⟩, ?_⟩
   exact
     { pkru := hpk6
@@ -2292,8 +2315,8 @@ end LazyHost
     When the candidate entry carries `TRJITT_EXT_REGION_LAZY_READ` (`0x8`) and is out of bounds, it
     calls the host once with `FAULT_LOAD_AV` (`1`), refreshes the window tables, preserves all 16
     `xmm` low qwords, retries once, and returns `LoadOut L' m addr width res`. -/
-theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : HostLayout)
+theorem load_helper_host {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    (H : HostCallContract ver a.profile env sys P) (cfg : AgaveConfig) (L : HostLayout)
     (m : GuestMem) (s : State) (buf : ByteArray) (bRef : Trjitt.Tactics.FrameSpec.CodeBuf)
     (off refOff hi top width : Nat) (disp : Int32) (addr : UInt64)
     (hload : CodeBuf.LoadedX64 a.profile.feat s env.code.base buf)
@@ -2308,15 +2331,15 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
     (hR : CallbackReady a.profile.feat env hi top s)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
-    (hm : GuestMapped ver a.profile.feat env L m s)
+    (hm : GuestMapped ver a.profile.feat env L m s P)
     (hserv : L.Servable a.profile.feat env m s) :
     X64Arch.OReach a H s (fun s' => ∃ L' res,
       Returned a.profile.feat env hi top s res s' ∧
       (∀ x : Fin 16, xmmLo s' x = xmmLo s x) ∧
       L'.flatPtr = L.flatPtr ∧ L'.Servable a.profile.feat env m s' ∧
-      GuestMapped ver a.profile.feat env L' m s' ∧
+      GuestMapped ver a.profile.feat env L' m s' P ∧
       (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem) ∧
-      (LoadOut L' m addr width res ∨ (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0))) := by
+      ((LoadOut L' m addr width res ∧ (GuestLoadOk m addr width → ¬ LoadNeedsHost L' m addr width)) ∨ (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0))) := by
   have hbelow := hR.below
   have hroom := hR.room
   have henv := hE.env
@@ -2334,10 +2357,10 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
       omega
     by_cases hlow : (s.cpu.gpr.get r15).toInt < 0
     · refine X64Arch.OReach.mono (lift (lazy_null (lo := q + 192) hE hrip hrax
-        (loadHelperCode_of_at hload hlen hat) (lazyCode_of_at hload hlen hat) hm hneed (if_pos hlow))) ?_
+        (loadHelperCode_of_at hload hlen hat) (lazyCode_of_at hload hlen hat) hm hneed (ite_eq_left hlow))) ?_
       rintro s5 hx
       obtain ⟨hpk5, hchk5, _, hrd5⟩ := exit_frame hx
-      have hm5 : GuestMapped ver a.profile.feat env L m s5 :=
+      have hm5 : GuestMapped ver a.profile.feat env L m s5 P :=
         mapped_of_stackFrame hm henv hpk5
           (by obtain ⟨_, _, _, _, his, _, _, _, hfr⟩ := hx; rw [his.mem]; exact hfr)
           (fun b hb => by unfold StackBelow at hb; omega)
@@ -2358,13 +2381,14 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
       hserv.frame hA.pkru hA.frame.check (fun _ => rfl) rfl
     refine X64Arch.OReach.trans (X64Arch.OReach.call (H := H)
       (P := fun t => SysVReturn a.profile.feat env s1 t ∧
-        LoadFaultResult ver a.profile.feat env L m addr width (s.cpu.gpr.get r15) s1 t)
+        LoadFaultResult ver a.profile.feat env L m addr width (s.cpu.gpr.get r15) s1 t P ∧
+        (GuestLoadOk m addr width → env.exitCode t.proc.mm.mem = 0))
       hAt (fun g => ?_)) ?_
     · obtain ⟨t, g', ht⟩ := H.returns (g := g) (Or.inl (Or.inr ⟨L, m, addr, width, _, hF⟩))
       obtain ⟨hr, hg⟩ := H.load_sound ht hF
       subst hg
-      exact ⟨t, ht, H.sysv ht, hr⟩
-    rintro t ⟨hV, hFR⟩
+      exact ⟨t, ht, H.sysv ht, hr, H.load_live ht hF⟩
+    rintro t ⟨hV, hFR, live⟩
     have henvt := hV.env_ok hF.env_ok
     obtain ⟨hcu, hregs, L', hflat, hmt, hsv, hserved, hshut⟩ := hFR
     have hkeep : RegsKept env s.proc.mm.mem t.proc.mm.mem :=
@@ -2388,7 +2412,7 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
         (loadHelperCode_of_at hload4 hlen hat) hm4 hquiet)) ?_
       rintro s5 ⟨res, hx, hout⟩
       obtain ⟨hpk5, hchk5, _, hrd5⟩ := exit_frame hx
-      have hm5 : GuestMapped ver a.profile.feat env L' m s5 :=
+      have hm5 : GuestMapped ver a.profile.feat env L' m s5 P :=
         mapped_of_stackFrame hm4 hE4.env hpk5
           (by obtain ⟨_, _, _, _, his, _, _, _, hfr⟩ := hx; rw [his.mem]; exact hfr)
           (fun b hb => by unfold StackBelow at hb; omega)
@@ -2402,7 +2426,7 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
           (hkeep.trans (regsKept_of_stack henvt fun a ha => hf4.read a fun hb => ha (hstkT a hb))) hx,
         fun x => (show xmmLo s5 x = xmmLo s4 x by unfold xmmLo; rw [hvec5]).trans (hr.xmms x),
         hflat, (hservt.frame hpk4 hf4.check (fun _ => rfl) rfl).frame hpk5 hchk5 (fun _ => rfl) rfl,
-        hm5, fun _ => hT5, Or.inl hout⟩
+        hm5, fun _ => hT5, Or.inl ⟨hout, fun _ => hquiet⟩⟩
     · obtain ⟨hopen, hcnt, hext⟩ := hshut hec
       obtain ⟨_, hflat_miss, c, hc, hnotb, _⟩ := hneed
       refine X64Arch.OReach.mono (lift (lazy_failed (top := top) hload hlen hat hE hA hV henvt hcu
@@ -2426,12 +2450,12 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
         rw [hext]
         exact hnotb
       exact ⟨L', 0, hret, hxmms, hflat, hservt.frame hpk5 hf5.check (fun _ => rfl) rfl, hm5,
-        fun hT => hT.of_bytes henv hroom hm hm5 hflat hopen hbytes, Or.inl hout⟩
+        fun hT => hT.of_bytes henv hroom hm hm5 hflat hopen hbytes, Or.inl ⟨hout, fun ok => (hec (live ok)).elim⟩⟩
   · refine X64Arch.OReach.mono (lift (load_helper_quiet a.profile ver env L m s off hi width addr
       hE hrip hrax (loadHelperCode_of_at hload hlen hat) hm hneed)) ?_
     rintro s5 ⟨res, hx, hout⟩
     obtain ⟨hpk5, hchk5, _, hrd5⟩ := exit_frame hx
-    have hm5 : GuestMapped ver a.profile.feat env L m s5 :=
+    have hm5 : GuestMapped ver a.profile.feat env L m s5 P :=
       mapped_of_stackFrame hm henv hpk5
         (by obtain ⟨_, _, _, _, his, _, _, _, hfr⟩ := hx; rw [his.mem]; exact hfr)
         (fun b hb => by have := hE.top; unfold StackBelow at hb; omega)
@@ -2444,7 +2468,7 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
     exact ⟨L, res, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx,
       fun x => by unfold xmmLo; rw [hvec5], rfl,
       hserv.frame hpk5 hchk5 (fun _ => rfl) rfl, hm5,
-      fun hT => hT.of_bytes henv hroom hm hm5 rfl rfl hbytes, Or.inl hout⟩
+      fun hT => hT.of_bytes henv hroom hm hm5 rfl rfl hbytes, Or.inl ⟨hout, fun _ => hneed⟩⟩
 
 #trjitt_verify_axioms load_helper_host
 
@@ -2513,7 +2537,7 @@ theorem load_target_translate_hit (prof : Profile) (ver : Version) (cfg : AgaveC
 
 /-- **The fast path in front of the load helper (`ext_fast_loaded false`)**, for any width
     `1 ≤ width < 2^32`. -/
-theorem load_prefix (prof : Profile) (ver : Version)
+theorem load_prefix {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (prof : Profile) (ver : Version)
     (env : HostEnv) (L : HostLayout) (m : GuestMem) (s : State) (buf : ByteArray)
     (off hi width : Nat) (addr : UInt64)
     (hload : CodeBuf.LoadedX64 prof.feat s env.code.base buf) (hlen : buf.size ≤ env.code.len)
@@ -2521,15 +2545,17 @@ theorem load_prefix (prof : Profile) (ver : Version)
     (hE : Entry prof.feat env s hi width)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
-    (hm : GuestMapped ver prof.feat env L m s) :
+    (hm : GuestMapped ver prof.feat env L m s P) :
     ExecReach prof s (fun s' =>
       (∃ res, (∀ top, Returned prof.feat env hi top s res s') ∧ s'.cpu.vec = s.cpu.vec ∧
         (∀ (feat : Features) (pk : BitVec 32) (acc : Access) (a : Addr),
           s'.proc.mm.mem.check feat pk acc a = s.proc.mm.mem.check feat pk acc a) ∧
-        GuestMapped ver prof.feat env L m s' ∧
-        LoadOut L m addr width res) ∨
+        GuestMapped ver prof.feat env L m s' P ∧
+        (∃ i, i < L.count ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
+          addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat ∧
+          res = (L.ext i).hostPtr + (addr.toBitVec - (L.ext i).vmAddr))) ∨
       (FastFall env hi (off + (extFastBytes false).length) s s' ∧
-        Entry prof.feat env s' hi width ∧ GuestMapped ver prof.feat env L m s' ∧
+        Entry prof.feat env s' hi width ∧ GuestMapped ver prof.feat env L m s' P ∧
         CodeBuf.LoadedX64 prof.feat s' env.code.base buf ∧ s'.cpu.pkru = s.cpu.pkru ∧
         (∀ (feat : Features) (pk : BitVec 32) (acc : Access) (a : Addr),
           s'.proc.mm.mem.check feat pk acc a = s.proc.mm.mem.check feat pk acc a))) := by
@@ -2539,7 +2565,7 @@ theorem load_prefix (prof : Profile) (ver : Version)
   rintro s' (⟨i, hi', hle, hb, _, hx⟩ | ⟨hfall, hE1, hm1⟩)
   · obtain ⟨hpk, hf⟩ := hx.frame
     exact Or.inl ⟨_, hx.returned hE, hx.vec, hf.check,
-      mapped_of_frame hm hE.env hhi hpk hf, Or.inr (Or.inl ⟨i, hi', hle, hb, rfl⟩)⟩
+      mapped_of_frame hm hE.env hhi hpk hf, i, hi', hle, hb, rfl⟩
   · exact Or.inr ⟨hfall, hE1.entry, hm1, hfall.loaded hE.fast hlen hload, hfall.pkru,
       hfall.frame.check⟩
 

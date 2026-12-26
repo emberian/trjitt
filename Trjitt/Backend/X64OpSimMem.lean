@@ -180,7 +180,8 @@ abbrev helperRoom : Nat := 304
     and `calls` are what a return to the C caller and the next call need of the state: the registers
     the prologue saved, the image readable as data, and a call depth the guest can reach. -/
 structure MemInv (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv)
-    (HL : HostLayout) (L : X64Site) (top : Nat) (st : PackedIrState) (s : State) : Prop where
+    (HL : HostLayout) (L : X64Site) (top : Nat) (st : PackedIrState) (s : State)
+    (policy : HostLayout → GuestMem → Prop := TableOk) : Prop where
   inv    : X64Rel.Inv feat L st s
   ctx    : env.ctx = L.arena.ctxBase
   code   : env.code = L.arena.codeSpan
@@ -194,7 +195,7 @@ structure MemInv (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : Ho
   depth  : 112 * st.vm.frames.size ≤ top
   flat   : HL.flatPtr = L.arena.regionPtr
   serv   : HL.Servable feat env st.vm.mem s
-  mapped : GuestMapped ver feat env HL st.vm.mem s
+  mapped : GuestMapped ver feat env HL st.vm.mem s policy
   tables : X64StoreFault.TablesHold ver cfg env top s.proc.mm.mem
   tramp  : TrampOk feat env s.proc.mm.mem
   saved  : ∀ i, i < 7 →
@@ -208,8 +209,8 @@ variable {ver : Version} {cfg : AgaveConfig} {feat : Features} {env : HostEnv} {
   {L : X64Site} {top : Nat} {st st' : PackedIrState} {s t : State}
 
 /-- The flat regions of a mapped guest memory, as the arena describes them. -/
-theorem gmem_of_mapped {m m' : GuestMem}
-    (hf : HL.flatPtr = L.arena.regionPtr) (hm : GuestMapped ver feat env HL m' t)
+theorem gmem_of_mapped {policy : HostLayout → GuestMem → Prop} {m m' : GuestMem}
+    (hf : HL.flatPtr = L.arena.regionPtr) (hm : GuestMapped ver feat env HL m' t policy)
     {mem : ZellicX86.Memory} (h : X86GuestMemMapped L.arena m mem)
     (hlay : ∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size ∧
       (getRegion m' rid).writable = (getRegion m rid).writable) :
@@ -228,8 +229,8 @@ theorem gmem_writable {m : GuestMem} {mem : ZellicX86.Memory} (h : X86GuestMemMa
   cases rid <;> assumption
 
 /-- The context words `X64CtxMeta` names are among those `GuestMapped` fixes. -/
-theorem ctxMeta_of_mapped {m : GuestMem} (hc : env.ctx = L.arena.ctxBase)
-    (hf : HL.flatPtr = L.arena.regionPtr) (hm : GuestMapped ver feat env HL m t)
+theorem ctxMeta_of_mapped {policy : HostLayout → GuestMem → Prop} {m : GuestMem} (hc : env.ctx = L.arena.ctxBase)
+    (hf : HL.flatPtr = L.arena.regionPtr) (hm : GuestMapped ver feat env HL m t policy)
     (hg : X86GuestMemMapped L.arena m t.proc.mm.mem) : X64CtxMeta L.arena t := by
   have hp : ∀ rid, rd64 t.proc.mm.mem (L.arena.ctxBase.add (flatPtrOff rid)) =
       L.arena.regionPtr rid := fun rid => by rw [← hc, ← hf]; exact hm.flat_ptr rid
@@ -241,9 +242,9 @@ theorem ctxMeta_of_mapped {m : GuestMem} (hc : env.ctx = L.arena.ctxBase)
   exact ⟨hp .rodata, hl .rodata, hp .stack, hl .stack, hp .heap, hl .heap, hp .input, hl .input,
     hwp .stack (by decide), hwp .heap (by decide), hwp .input (by decide)⟩
 
-theorem perms_of_mapped {m : GuestMem} (hctx : env.ctx = L.arena.ctxBase)
+theorem perms_of_mapped {policy : HostLayout → GuestMem → Prop} {m : GuestMem} (hctx : env.ctx = L.arena.ctxBase)
     (hst : env.stack = L.arena.hostSpSpan) (henv : EnvOk feat env t)
-    (hf : HL.flatPtr = L.arena.regionPtr) (hm : GuestMapped ver feat env HL m t)
+    (hf : HL.flatPtr = L.arena.regionPtr) (hm : GuestMapped ver feat env HL m t policy)
     (hg : X86GuestMemMapped L.arena m t.proc.mm.mem) : X64Perms feat L.arena t := by
   have hsp : ∀ rid, (⟨HL.flatPtr rid, (getRegion m rid).data.size⟩ : HostSpan) =
       L.arena.regionSpan rid := fun rid => by
@@ -257,7 +258,7 @@ theorem perms_of_mapped {m : GuestMem} (hctx : env.ctx = L.arena.ctxBase)
 /-- **How the invariant survives a memory change.** The new state has the same `rsp`, `rbp` and
     native-stack bytes from `rsp` up to the return address, the window tables excepted, and holds a
     guest memory of the same flat layout under some layout with the same flat regions. -/
-theorem MemInv.rebuild (hI : MemInv ver cfg feat env HL L top st s)
+theorem MemInv.rebuild {policy : HostLayout → GuestMem → Prop} (hI : MemInv ver cfg feat env HL L top st s policy)
     (hrsp : t.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp = s.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp)
     (hrbp : t.cpu.gpr.get Trjitt.Emit.X64Encoder.rbp = s.cpu.gpr.get Trjitt.Emit.X64Encoder.rbp)
     (hac : t.cpu.rflags.ac = false) (hdf : t.cpu.rflags.df = false)
@@ -270,9 +271,9 @@ theorem MemInv.rebuild (hI : MemInv ver cfg feat env HL L top st s)
     (hlay : ∀ rid, (getRegion st'.vm.mem rid).data.size = (getRegion st.vm.mem rid).data.size ∧
       (getRegion st'.vm.mem rid).writable = (getRegion st.vm.mem rid).writable)
     {HL' : HostLayout} (hf : HL'.flatPtr = L.arena.regionPtr) (hserv : HL'.Servable feat env st'.vm.mem t)
-    (hm : GuestMapped ver feat env HL' st'.vm.mem t)
+    (hm : GuestMapped ver feat env HL' st'.vm.mem t policy)
     (htab : X64StoreFault.TablesHold ver cfg env top t.proc.mm.mem)
-    (htr : TrampOk feat env t.proc.mm.mem) : MemInv ver cfg feat env HL' L top st' t := by
+    (htr : TrampOk feat env t.proc.mm.mem) : MemInv ver cfg feat env HL' L top st' t policy := by
   have hg := gmem_of_mapped hf hm hI.inv.gmem hlay
   refine ⟨?_, hI.ctx, hI.code, hI.stack, henv, hdf, hI.entry, hI.topIn, ?_,
     by rw [hfr]; exact hI.depth, hf, hserv, hm, htab, htr, fun i hi => ?_, hcode, by rw [hfr]; exact hI.calls⟩
@@ -316,14 +317,14 @@ theorem envOk_of_sameMem (h : EnvOk feat env s) (hm : t.proc.mm.mem = s.proc.mm.
     noalias := by rw [hm]; exact h.noalias }
 
 /-- A step that writes no memory and keeps `rsp` and `rbp`. -/
-theorem MemInv.sameMem (hI : MemInv ver cfg feat env HL L top st s)
+theorem MemInv.sameMem {policy : HostLayout → GuestMem → Prop} (hI : MemInv ver cfg feat env HL L top st s policy)
     (hmem : t.proc.mm.mem = s.proc.mm.mem) (hpk : t.cpu.pkru = s.cpu.pkru)
     (hrsp : t.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp = s.cpu.gpr.get Trjitt.Emit.X64Encoder.rsp)
     (hrbp : t.cpu.gpr.get Trjitt.Emit.X64Encoder.rbp = s.cpu.gpr.get Trjitt.Emit.X64Encoder.rbp)
     (hac : t.cpu.rflags.ac = false) (hdf : t.cpu.rflags.df = false)
     (hss : t.thread.shstk = none) (hm : st'.vm.mem = st.vm.mem)
     (hfr : st'.vm.frames = st.vm.frames) (h10 : st'.vm.getReg 10 = st.vm.getReg 10) :
-    MemInv ver cfg feat env HL L top st' t := by
+    MemInv ver cfg feat env HL L top st' t policy := by
   have h1 := hI.flat
   have h2 : HL.Servable feat env st.vm.mem t :=
     hI.serv.frame hpk (fun _ _ _ _ => by rw [hmem]) (fun _ => rfl) rfl
@@ -508,9 +509,9 @@ variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {
   {sys : SyscallHandler} {n : Int} {off : Nat}
 
 /-- **A load slot of one instruction** `dst := zext (w bytes at [base + disp])`. -/
-theorem slot_load {w : MemWidth} {d : Fin 10} {base : X64Reg} {disp : Int32} {sp : HostSpan}
+theorem slot_load {policy : HostLayout → GuestMem → Prop} {w : MemWidth} {d : Fin 10} {base : X64Reg} {disp : Int32} {sp : HostSpan}
     {o : Nat} {v : UInt64}
-    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hrel : X64Boundary ms.1 st (n + 1))
+    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1 policy) (hrel : X64Boundary ms.1 st (n + 1))
     (hat : X64At a.profile.feat env.code.base img off ms.1)
     (hc : BytesAt a.profile.feat ms.1 (Addr.add env.code.base off)
       (memLoadWidth w (hostReg d) base disp))
@@ -519,7 +520,8 @@ theorem slot_load {w : MemWidth} {d : Fin 10} {base : X64Reg} {disp : Int32} {sp
     (hv : (ofBytesLE (8 * w.bytes.toNat)
       (readBytes ms.1.proc.mm.mem (Addr.add sp.base o) w.bytes.toNat)).setWidth 64 = v.toBitVec)
     (guest : stepPackedIr ir sys st = .cont (wrote st d.val.toUInt8 v (st.vm.pc + 1))) :
-    SlotStep a (MemEff ver cfg a.profile.feat env HL L top [hostReg d]) env.code.base img ir sys st ms n
+    SlotStep a (fun _ s st' t => MemInv ver cfg a.profile.feat env HL L top st' t policy ∧
+      Keep [hostReg d] s.cpu.gpr t.cpu.gpr ∧ t.cpu.vec = s.cpu.vec) env.code.base img ir sys st ms n
       (st.vm.pc + 1) (off + (memLoadWidth w (hostReg d) base disp).length) := by
   have hp := hI.inv.proc
   have h0 := Is.of_state hrel.1.1 hp.ac hp.shstk
@@ -1229,7 +1231,8 @@ variable {ver : Version} {feat : Features} {cfg : AgaveConfig} {env : HostEnv} {
   {addr : UInt64} {δ : Nat}
 
 /-- The bytes at a window offset are a guest load. -/
-theorem WinPtr.load (h : WinPtr HL m va span wr p) (hm : GuestMapped ver feat env HL m s)
+theorem WinPtr.load {policy : HostLayout → GuestMem → Prop} [ReadableTable policy]
+    (h : WinPtr HL m va span wr p) (hm : GuestMapped ver feat env HL m s policy)
     (hcfg : cfg.enableStackFrameGaps = false) (hδ : δ + w.bytes.toNat ≤ span)
     (ha : addr.toNat = va + δ) :
     ∃ v, m.loadWithCfg cfg w addr = some v ∧
@@ -1250,16 +1253,21 @@ theorem WinPtr.load (h : WinPtr HL m va span wr p) (hm : GuestMapped ver feat en
     subst hp
     have hle : (HL.ext i).vmAddr.toNat ≤ addr.toNat := by omega
     have hb' : addr.toNat - (HL.ext i).vmAddr.toNat + w.bytes.toNat ≤ (HL.ext i).len.toNat := by omega
-    have hin := X64StoreFaultGuest.entry_within hm hi hle hb'
-    have hh := hm.ext_ok.home i hi
-    obtain ⟨how, hat, hfit⟩ := hm.ext_ok.owned hi hle hb'
+    have hin : Within (regionOf m (HL.home i)) addr w.bytes.toNat := by
+      have p := ReadableTable.piece hm.ext_ok i hi
+      have := p.lo
+      have := p.hi
+      unfold Within
+      omega
+    have hh := (X64HostOracle.ReadableTable.home hm.ext_ok) i hi
+    obtain ⟨how, hat, hfit⟩ := (X64HostOracle.ReadableTable.owned hm.ext_ok) hi hle hb'
     refine ⟨_, X64StoreFaultGuest.load_owner hm hcfg hh.1 hh.2.1 hin, ?_⟩
     have hp : X86SpanPerm feat s ⟨Addr.add (X64HostOracle.span HL m (HL.home i)).base (addr.toNat - (regionOf m (HL.home i)).vaddr.toNat), w.bytes.toNat⟩ .read :=
       X64StoreFault.subspan_perm (hm.owned_read _ how) hfit
     rw [← hat] at hp
     rw [addr_add_add, show va - (HL.ext i).vmAddr.toNat + δ = addr.toNat - (HL.ext i).vmAddr.toNat by omega]
     refine ⟨hp, ?_⟩
-    rw [(hm.ext_ok.piece i hi).at_ hle]
+    rw [((X64HostOracle.ReadableTable.piece hm.ext_ok) i hi).at_ hle]
     exact X64Lazy.readBytesW_of_regionSynced _ _ _ w _ (X64StoreFaultGuest.owner_sync hm hh.1) hin.2
 
 /-- A guest store at an offset of a writable window lands at the same offset of the pointer. -/

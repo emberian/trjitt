@@ -53,8 +53,8 @@ structure Returned (feat : Features) (env : HostEnv) (hi top : Nat) (s : State) 
     value. -/
 structure LoadTranslated (ver : Version) (feat : Features) (cfg : AgaveConfig) (env : HostEnv)
     (L : HostLayout) (m : GuestMem) (w : MemWidth) (addr : UInt64) (res : BitVec 64)
-    (s' : State) : Prop where
-  mapped : GuestMapped ver feat env L m s'
+    (s' : State) (P : HostLayout → GuestMem → Prop := TableOk) : Prop where
+  mapped : GuestMapped ver feat env L m s' P
   fault  : m.loadWithCfg cfg w addr = none → res = 0
   hit    : ∀ v, m.loadWithCfg cfg w addr = some v →
              res ≠ 0 ∧ X86SpanPerm feat s' ⟨res, w.bytes.toNat⟩ .read ∧

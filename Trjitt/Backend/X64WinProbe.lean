@@ -34,9 +34,10 @@ theorem low32_toNat (x : BitVec 64) : (x.setWidth 32).toNat = x.toNat % 2 ^ 32 :
 
 /-- **The table lookup.** The stub stands at the miss label with the sibling saved, or behind the
     restored sibling with the window's host pointer in the window register. -/
-theorem lookup_run {w o : X64Reg} {d : Int32} {span : UInt32} {A B D F M : Nat} {va : UInt64} {wr : Bool} (hwo : Pair w o)
+theorem lookup_run {policy : HostLayout → GuestMem → Prop} [X64OpSimWinGuard.WindowBounds policy]
+    {w o : X64Reg} {d : Int32} {span : UInt32} {A B D F M : Nat} {va : UInt64} {wr : Bool} (hwo : Pair w o)
     (hd : d = if wr then frameOffWrWinTbl else frameOffRoWinTbl)
-    (hE : ProbeEntry ver cfg prof.feat env HL m s hp top)
+    (hE : ProbeEntry ver cfg prof.feat env HL m s hp top policy)
     (hs0 : 0 < span.toNat)
     (C : LookCode (fun k bs => CodeK prof.feat ⟨s, FastW env hp, env.stack⟩
       (Addr.add env.code.base k) bs) w o d span A B D F M)

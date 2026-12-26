@@ -30,18 +30,18 @@ variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L0 L : HostLayo
   {base : Site} {z0 z : Sy} {t : ArmState}
 
 /-- Multi-step oracle-machine reachability preserving `g : HostSide`. -/
-def OGo (H : HostCallContract ver env sys) (g : HostSide) (s : ArmState) (Q : ArmState → Prop) : Prop :=
+def OGo {policy : HostLayout → GuestMem → Prop} (H : HostCallContract ver env sys policy) (g : HostSide) (s : ArmState) (Q : ArmState → Prop) : Prop :=
   ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Q t
 
-theorem _root_.Trjitt.Backend.Arm64Cold.Go.liftM {H : HostCallContract ver env sys} {g : HostSide} {s : ArmState} {Q : ArmState → Prop}
+theorem _root_.Trjitt.Backend.Arm64Cold.Go.liftM {policy : HostLayout → GuestMem → Prop} {H : HostCallContract ver env sys policy} {g : HostSide} {s : ArmState} {Q : ArmState → Prop}
     (h : Go s Q) : OGo H g s Q := by
   obtain ⟨k, t, a, q⟩ := h; exact ⟨k, t, stepN_oracle H g a, q⟩
 
-theorem OGo.trans {H : HostCallContract ver env sys} {g : HostSide} {s : ArmState} {Q Q' : ArmState → Prop}
+theorem OGo.trans {policy : HostLayout → GuestMem → Prop} {H : HostCallContract ver env sys policy} {g : HostSide} {s : ArmState} {Q Q' : ArmState → Prop}
     (h : OGo H g s Q) (h' : ∀ t, Q t → OGo H g t Q') : OGo H g s Q' := by
   obtain ⟨k, t, a, q⟩ := h; obtain ⟨k', t', a', q'⟩ := h' t q; exact ⟨k + k', t', a.trans a', q'⟩
 
-theorem OGo.mono {H : HostCallContract ver env sys} {g : HostSide} {s : ArmState} {Q Q' : ArmState → Prop}
+theorem OGo.mono {policy : HostLayout → GuestMem → Prop} {H : HostCallContract ver env sys policy} {g : HostSide} {s : ArmState} {Q Q' : ArmState → Prop}
     (h : OGo H g s Q) (h' : ∀ t, Q t → Q' t) : OGo H g s Q' := by
   obtain ⟨k, t, a, q⟩ := h; exact ⟨k, t, a, h' t q⟩
 
@@ -54,8 +54,9 @@ theorem read_same {n : Nat} {a : BitVec 64} {M M' : Memory} (hn : n < 2 ^ 64) (h
 abbrev inClob : List (BitVec 5) := [13#5, 14#5, 15#5, 16#5, 17#5, 18#5, 30#5, 31#5]
 
 /-- Inside the routine, entered with `z0` under layout `L0` and currently under layout `L`. -/
-structure In (ver : Version) (env : HostEnv) (L0 L : HostLayout) (m : GuestMem) (F : Nat) (z0 z : Sy) (t : ArmState) : Prop where
-  ready : Ready ver env L m F z t
+structure In (ver : Version) (env : HostEnv) (L0 L : HostLayout) (m : GuestMem) (F : Nat) (z0 z : Sy) (t : ArmState)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+  ready : Ready ver env L m F z t policy
   flat  : L.flatPtr = L0.flatPtr
   room  : env.stack.base.toNat + 160 ≤ (z0.G 31#5).toNat
   below : (z0.G 31#5).toNat ≤ F
@@ -70,9 +71,9 @@ theorem sub_sixteen {x : BitVec 64} (h : 16 ≤ x.toNat) : (x - 16#64).toNat = x
   rw [BitVec.toNat_sub]; have := x.isLt; simp only [BitVec.toNat_ofNat]; omega
 
 /-- Registers move, memory stays. -/
-theorem In.regs (I : In ver env L0 L m F z0 z t) {z' : Sy} {t' : ArmState} (hm : t'.mem = t.mem) (hM : z'.M = z.M)
+theorem In.regs {policy : HostLayout → GuestMem → Prop} (I : In ver env L0 L m F z0 z t policy) {z' : Sy} {t' : ArmState} (hm : t'.mem = t.mem) (hM : z'.M = z.M)
     (hs : Same [13#5, 14#5, 15#5, 16#5, 17#5, 18#5, 30#5] z.G z'.G) :
-    In ver env L0 L m F z0 z' t' where
+    In ver env L0 L m F z0 z' t' policy where
   ready := I.ready.keep hm (hs _ (by decide)) (hs _ (by decide)) (hs _ (by decide))
   flat  := I.flat
   room  := I.room
@@ -203,8 +204,9 @@ theorem find_run {k n : Nat} (wr : Bool) {rv : BitVec 5} (o : At base k z t)
   findTo_run wr o I hrv hrv' h1 h2 h3 ⟨hk, by decide⟩ hv hn h0 hlt cfg hg
 
 /-- **Cold `TRJITT_EXT_REGION_LAZY_READ` slice lookup via `lLoadSlow` (`498`).** -/
-theorem lazyCall_run (H : HostCallContract ver env sys) (g : HostSide) (hver : base.ver = ver)
-    {k n : Nat} {rv : BitVec 5} (o : At base k z t) (I : In ver env L0 L m F z0 z t)
+theorem lazyCall_run {policy : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable policy]
+    (H : HostCallContract ver env sys policy) (g : HostSide) (hver : base.ver = ver)
+    {k n : Nat} {rv : BitVec 5} (o : At base k z t) (I : In ver env L0 L m F z0 z t policy)
     (hrv : rv ≠ 31#5) (hrv' : rv ∉ inClob)
     (h1 : Sub k [(pop' 16#5 17#5 2#7).op, (movR 13#5 rv ⟨by decide, hrv⟩).op, (movR 14#5 4#5).op])
     (h2 : Sub (k + 3) [encodeBl (dist 26 (k + 3) 498)])
@@ -212,7 +214,7 @@ theorem lazyCall_run (H : HostCallContract ver env sys) (g : HostSide) (hver : b
     (h4 : Sub (k + 5) [encodeCbz64 13#5 (dist 19 (k + 5) 238)])
     (hk : k + 5 < 498)
     {va : UInt64} (hv : z0.G rv = va.toBitVec) (hn : z0.G 4#5 = BitVec.ofNat 64 n) (h0 : 1 ≤ n) (hlt : n < 4096) :
-    OGo H g t (fun u => ∃ L' z', In ver env L0 L' m F z0 z' u ∧
+    OGo H g t (fun u => ∃ L' z', In ver env L0 L' m F z0 z' u policy ∧
       (At base 238 z' u ∨ (At base (k + 6) z' u ∧ WinPtr L' m va.toNat n false (z'.G 13#5)))) := by
   have hr := I.ready.room
   have hroom := I.room
@@ -276,7 +278,7 @@ theorem lazyCall_run (H : HostCallContract ver env sys) (g : HostSide) (hver : b
   have hsp2 : CheckSPAlignment t2 := align_of o2 (by rw [g31]; exact al0)
   have hslow : HasWords base.B (base.J + 498) t2 (lazyLoadHelperWords ver) := by
     rw [← hver]; exact base.slowWords o2.at'.1
-  have hm_t2 : GuestMapped ver env L m t2 :=
+  have hm_t2 : GuestMapped ver env L m t2 policy :=
     I.ready.mapped.frame (fun _ _ _ _ _ => congrFun hm2 _) (fun _ _ => congrFun hm2 _)
   have htab_t2 : RegionTables ver L m F t2 :=
     I.ready.tables.congr (fun _ _ _ => congrFun hm2 _)
@@ -292,7 +294,7 @@ theorem lazyCall_run (H : HostCallContract ver env sys) (g : HostSide) (hver : b
   obtain ⟨kh, t3, r3, out⟩ := lazyLoadHelper H base.B (base.J + 498) F t2 g o2.at'.2 o2.err hsp2 hslow
     I.ready.wf hm_t2 htr_t2 htab_t2 hx_t2 hF_t2 (by rw [r31_t2]; exact hroom) (by rw [r31_t2]; exact hbel) hr.2.2
     va h0 (by omega) ((o2.gpr 13#5).trans g13) ((o2.gpr 14#5).trans g14)
-  obtain ⟨ret, htr3, _, L', hflat', hm3, htab3, hout3⟩ := out
+  obtain ⟨ret, htr3, _, _, L', hflat', hm3, htab3, hout3⟩ := out
   refine OGo.trans ⟨kh, t3, r3, rfl⟩ fun u' eu => ?_
   subst eu
   have a3 : AtWord base.B base.img (base.J + (k + 4)) t3 :=
@@ -328,7 +330,7 @@ theorem lazyCall_run (H : HostCallContract ver env sys) (g : HostSide) (hver : b
     rw [← hz4, ← ePush, ← r16_t3, ← r17_t3]; rfl
   have hq4 : ∀ a : BitVec 64, a.toNat < (z0.G 31#5).toNat - 16 ∨ (z0.G 31#5).toNat ≤ a.toNat → t4.mem a = t3.mem a :=
     fun a ha => by rw [o4.mem, hM4]; exact write_out (by omega) (by omega)
-  have I4 : In ver env L0 L' m F z0 z4 t4 := by
+  have I4 : In ver env L0 L' m F z0 z4 t4 policy := by
     refine ⟨⟨hm3.frame (fun sp hsp a h1 h2 => hq4 a ?_) (fun i hi => hq4 _ ?_),
       htab3.congr (fun a h1 h2 => hq4 a (.inr (by omega))),
       htr3.congr I.ready.wf (fun a hx => hq4 a (by have := I.ready.wf.ready_apart hx; omega)),

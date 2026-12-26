@@ -114,7 +114,8 @@ structure ProbeCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) 
 /-- The surroundings of the stub at its first instruction: the return address at `hp`, the block's
     frame header above it, and the window tables of the entry frame at `top`. -/
 structure ProbeEntry (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv)
-    (HL : HostLayout) (m : GuestMem) (s : State) (hp top : Nat) : Prop where
+    (HL : HostLayout) (m : GuestMem) (s : State) (hp top : Nat)
+    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
   tf     : s.cpu.rflags.tf = false
   ac     : s.cpu.rflags.ac = false
   df     : s.cpu.rflags.df = false
@@ -127,7 +128,7 @@ structure ProbeEntry (ver : Version) (cfg : AgaveConfig) (feat : Features) (env 
   entry  : rd64 s.proc.mm.mem (Addr.add env.stack.base (hp + 56)) = Addr.add env.stack.base top
   ret    : Addr.canonical feat.la57 (rd64 s.proc.mm.mem (Addr.add env.stack.base hp)) = true
   env_ok : EnvOk feat env s
-  mapped : GuestMapped ver feat env HL m s
+  mapped : GuestMapped ver feat env HL m s policy
   tables : TablesHold ver cfg env top s.proc.mm.mem
 
 /-- The stub has returned `res` in the window register, with `ZF` its test. -/

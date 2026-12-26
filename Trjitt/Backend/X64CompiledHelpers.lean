@@ -260,7 +260,8 @@ theorem callbackReady_of_fall {feat : Features} {env : HostEnv} {hi top off' wid
 
 /-- **The `translateLoad` label** wherever its code and the refresh helper lie. -/
 theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    {H : HostCallContract ver a.profile env sys} {cfg : AgaveConfig} {img : ByteArray} {T R : Nat}
+    {P : HostLayout → GuestMem → Prop} [ReadableTable P]
+    {H : HostCallContract ver a.profile env sys P} {cfg : AgaveConfig} {img : ByteArray} {T R : Nat}
     {bRef : CodeBuf} (hcfg : cfg.enableStackFrameGaps = false) (hlen : img.size ≤ env.code.len)
     (hsz : img.size < 2 ^ 31)
     (hat : LoadTargetAt ver.lowerRodataVaddr img T
@@ -277,11 +278,12 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
   · intro HL m s hi top width addr h232 hE hC hrip hrax hload hm hserv
     refine X64Arch.OReach.trans (oreach_of_exec (load_prefix a.profile ver env HL m s img T hi
       width addr hload hlen hat.1 hE hrip hrax hm)) ?_
-    rintro s1 (⟨res, h1, hvec, hchk, hm', hout⟩ | ⟨hf, hE1, hm1, hload1, hpk, hchk⟩)
+    rintro s1 (⟨res, h1, hvec, hchk, hm', ⟨i, hlt, lo, bound, rfl⟩⟩ | ⟨hf, hE1, hm1, hload1, hpk, hchk⟩)
     · have hret := h1 top
-      refine X64Arch.OReach.refl ⟨HL, res, hret, fun x => xmmLo_of_vec hvec x, rfl,
+      refine X64Arch.OReach.refl ⟨HL, _, hret, fun x => xmmLo_of_vec hvec x, rfl,
         hserv.frame hret.pkru hchk (fun _ => rfl) rfl, hm', fun htab =>
-          TablesHold.of_bytes hE.env hC.room hm hm' rfl rfl (fun x hx => ?_) htab, Or.inl hout⟩
+          TablesHold.of_bytes hE.env hC.room hm hm' rfl rfl (fun x hx => ?_) htab, Or.inl ⟨.inr (.inl ⟨i, hlt, lo, bound, rfl⟩),
+            fun w e => by subst width; exact loadTranslated_ext hm' hcfg hlt lo bound⟩⟩
       have h1' := (h1 env.stack.len).frames x
       have := hC.below
       have := hC.room
@@ -308,7 +310,11 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
       rintro s' ⟨HL', res, r1, rxmm, rflat, rserv, rm, rtab, rout⟩
       exact ⟨HL', res, returned_of_fall hf hE r1,
         fun x => (rxmm x).trans (xmmLo_of_vec hf.vec x), rflat, rserv, rm,
-        fun htab => rtab (htab1 htab), by rw [hf.gpr] at rout; exact rout⟩
+        fun htab => rtab (htab1 htab), by
+          rw [hf.gpr] at rout
+          exact rout.imp_left fun ⟨hout, quiet⟩ => ⟨hout, fun w e => by
+            subst width
+            exact loadTranslated_of_settled rm hcfg quiet hout⟩⟩
 
 /-- **The `translateStore` label** wherever its code and the refresh helper lie. -/
 theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
@@ -409,7 +415,8 @@ theorem compiled_refresh_emitted (h : DriverFits ir plan) :
 /-- **Every compiled program translates its loads**, the lazy-read callback and the relocated call of
     the window-table refresh included. -/
 theorem compiled_loadsAt (h : DriverFits ir plan) {a : X64Arch} {sys : SyscallHandler}
-    {H : HostCallContract ir.version a.profile env sys}
+    {P : HostLayout → GuestMem → Prop} [ReadableTable P]
+    {H : HostCallContract ir.version a.profile env sys P}
     (hgap : plan.cfg.enableStackFrameGaps = false)
     (hlen : (compileX64 ir plan).code.size ≤ env.code.len)
     (hsz : (compileX64 ir plan).code.size < 2 ^ 31) :

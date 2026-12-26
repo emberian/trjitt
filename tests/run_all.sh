@@ -190,7 +190,7 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenMintBurnBytecode
 
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
-BELONGS=" run_all run_ffi_extern_tcb_audit ffi_extern_tcb_audit run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \
+BELONGS=" run_all Arm64ExtIsaAudit arm64_ext_isa_audit run_ffi_extern_tcb_audit ffi_extern_tcb_audit run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \
  Arm64ImageMem Arm64Pubkey Avx512ByteParity Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
  mainnet_run_bench simd_batch kind_handover_bench LoopLicmCensus "   # the last line: benchmarks, not tests
 missing=0

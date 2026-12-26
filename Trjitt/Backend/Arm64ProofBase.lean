@@ -475,7 +475,7 @@ theorem stepi_ext_eq_stepi_of_decode {s : ArmState} {addr : BitVec 64} {w : BitV
     (hfull : IsLnsymNativeFull ai)
     (h2 : ∀ i, ai = .DPR (.Conditional_select i) → ¬ (i.op = 0#1 ∧ i.S = 0#1 ∧ i.op2 = 0b01#2))
     (h3 : ∀ i, ai = .LDST (.Reg_unscaled_imm i) → ¬ (i.VR = 0#1 ∧ (i.opc = 0b00#2 ∨ i.opc = 0b01#2)))
-    (h4 : ∀ i, ai = .DPR (.Data_processing_three_source i) → ¬ (i.sf = 1#1 ∧ i.op54 = 0b00#2 ∧ i.op31 = 0b010#3 ∧ i.o0 = 0#1)) :
+    (h4 : ∀ i, ai = .DPR (.Data_processing_three_source i) → ¬ (i.sf = 1#1 ∧ i.op54 = 0b00#2 ∧ i.op31 = 0b010#3 ∧ i.o0 = 0#1 ∧ i.Ra = 31#5)) :
     stepi_arm64_ext s = stepi s :=
   stepi_arm64_ext_eq_lnsym s addr w ai h_err h_pc h_fetch h_dec hfull h2 h3 h4
 

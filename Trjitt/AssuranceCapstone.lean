@@ -253,7 +253,7 @@ theorem kind_image_arm64 (k : KeptKind P L W) {T : Text} (hT : T.prog = k.synth.
   rcases image_arm64_ends T o hcode (kindSys_targetWf c hw W k.synth.lay) host (kind_starts hT hq) hm h with ⟨n, m', h1, h2, h3, R, hM⟩ | ⟨he, hz⟩
   · refine ⟨n, m', h1, h2, h3, fun h0 => ?_⟩
     have ok := (CpiNative.code_ok R.exit R.abort).mp h0
-    obtain ⟨a, b⟩ := hM ok (metered_units _ _).1 (metered_units _ _).2.2
+    obtain ⟨a, b⟩ := hM ok (metered_units _ _).1
     exact ⟨z, a, b, g2, fun hr => g1 ok ((R.r0 ok).symm.trans hr)⟩
   · exact absurd (ho he) hz
 end

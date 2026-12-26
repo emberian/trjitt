@@ -50,18 +50,15 @@ theorem HostReads.unique {env : HostEnv} {m m' : GuestMem} {t : ArmState} (h : H
 def ObservedMem (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (m : ArmState × HostSide) : Prop :=
   Observed env.ctx sp ra code vm m.1 ∧ (code = .ok → HostReads env vm.mem m.1 ∧ m.2 = .of vm)
 
-/-- The context and the memory, for any handler: the memory is the guest's if no system call ends the program with `ok`. -/
-def ObservedAs (sys : SyscallHandler) (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (t : ArmState) : Prop :=
-  Observed env.ctx sp ra code vm t ∧ (SyscallsNotOk sys → code = .ok → HostReads env vm.mem t)
-
-theorem ObservedAs.mem {sys : SyscallHandler} {env : HostEnv} {sp ra : BitVec 64} {code : ExitCode} {vm : VmState} {t : ArmState} (h : ObservedAs sys env sp ra code vm t)
-    (hsys : SyscallsNotOk sys) : Observed env.ctx sp ra code vm t ∧ (code = .ok → HostReads env vm.mem t) := ⟨h.1, h.2 hsys⟩
+/-- The context and the memory, including the guest bytes on every successful return. -/
+def ObservedAs (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (t : ArmState) : Prop :=
+  Observed env.ctx sp ra code vm t ∧ (code = .ok → HostReads env vm.mem t)
 
 /-- What is observed of a guest state is observed of any with the same halt, meter, memory and result. -/
-theorem ObservedAs.congr {sys : SyscallHandler} {env : HostEnv} {sp ra : BitVec 64} {code : ExitCode} {vm vm' : VmState} {t : ArmState} (h : ObservedAs sys env sp ra code vm t)
-    (hpc : vm'.pc = vm.pc) (hcu : vm'.cu = vm.cu) (hm : vm'.mem = vm.mem) (hr : code = .ok → vm'.getReg 0 = vm.getReg 0) : ObservedAs sys env sp ra code vm' t :=
+theorem ObservedAs.congr {env : HostEnv} {sp ra : BitVec 64} {code : ExitCode} {vm vm' : VmState} {t : ArmState} (h : ObservedAs env sp ra code vm t)
+    (hpc : vm'.pc = vm.pc) (hcu : vm'.cu = vm.cu) (hm : vm'.mem = vm.mem) (hr : code = .ok → vm'.getReg 0 = vm.getReg 0) : ObservedAs env sp ra code vm' t :=
   ⟨⟨h.1.err, h.1.pc, h.1.sp, h.1.exit, h.1.abort, by rw [hcu]; exact h.1.cu, by rw [hpc]; exact h.1.halt, fun e => by rw [hr e]; exact h.1.r0 e⟩,
-    fun hs e => by rw [hm]; exact h.2 hs e⟩
+    fun e => by rw [hm]; exact h.2 e⟩
 
 /-- One byte of a kept range. -/
 theorem EndKept.byte {ctx : BitVec 64} {M : Memory} {t : ArmState} (h : EndKept ctx M t) {a : BitVec 64}
@@ -133,23 +130,20 @@ theorem hostReads_of_mapped {ver : Version} {env : HostEnv} {L : HostLayout} {m 
 section
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {W : PackedIrState → ArmState → Prop}
 
-/-- Covered programs end with the guest's memory in the C caller's hands, if no syscall halts with `ok`. -/
-theorem endsMem (hsys : SyscallsNotOk sys) : Ends (ObservedMem env sp ra) ir plan env sys base sp ra fb where
+/-- Covered programs end with the guest's memory in the C caller's hands on success. -/
+theorem endsMem : Ends (ObservedMem env sp ra) ir plan env sys base sp ra fb where
   observed := fun h => h.1
   failed := fun hc ho => ⟨ho, fun e => absurd e hc⟩
-  other := fun hs hz hx ho => ⟨ho, fun _ => by
-    obtain ⟨h1, -, h2⟩ := stepPackedIr_ok hsys hz hs
-    exact absurd (hx h2) (by omega)⟩
   exit := fun hwf hm kept ho => ⟨ho, fun _ => ⟨hostReads_of_mapped hwf hm.mapped kept, rfl⟩⟩
 
 /-- **Whole runs, with the final memory.** -/
-theorem covered_run_mem {H : HostCallContract ir.version env sys} (X : Setting ir plan H base fb) (hsys : SyscallsNotOk sys)
+theorem covered_run_mem {H : HostCallContract ir.version env sys} (X : Setting ir plan H base fb)
     (hcold : ColdTo (ObservedMem env sp ra) ir plan H base sp ra fb W) (fuel : Nat) {vm vmF : VmState}
     {code : ExitCode} {m : ArmState × HostSide} (he : EntryState ir vm) (hz : 11 ≤ vm.regs.size) (hg : m.2 = .of vm) (hF : HasFrames ir → StackIn ir vm)
     (hsp : r (.GPR 31#5) m.1 = sp) (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ ObservedMem env sp ra code vmF m') ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
-  covered_ends X (endsMem hsys) hcold fuel he hz hg hF hsp hat C hrun
+  covered_ends X endsMem hcold fuel he hz hg hF hsp hat C hrun
 
 end
 

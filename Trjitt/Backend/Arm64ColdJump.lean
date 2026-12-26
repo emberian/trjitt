@@ -47,7 +47,7 @@ theorem On.skipn {i : Nat} {z : Sy} (o : On base img i z t) {d : BitVec 5} (hd :
 theorem On.br {i : Nat} {z : Sy} (o : On base img i z t) {d : BitVec 5} (hd : d ≠ 31#5) (h : WordIs base img i (encodeBr d)) {j : Nat} (hj : z.G d = wordAddr base j) :
     OGo H g t (On base img j ⟨z.G, noF, z.M⟩) := by
   have hf := h t o.at'.1
-  have step : (oracleMachine H).step (t, g) (w .PC (r (.GPR d) t) t, g) := .inl ⟨.inr ⟨o.err, d, hd, .inr ⟨by rw [o.at'.2]; exact hf, rfl⟩⟩, rfl⟩
+  have step : (oracleMachine H).step (t, g) (w .PC (r (.GPR d) t) t, g) := .inl ⟨.inr ⟨o.err, d, .inr ⟨by rw [o.at'.2]; exact hf, by simp [read_gpr_zr, read_gpr, hd]⟩⟩, rfl⟩
   refine ⟨1, w .PC (r (.GPR d) t) t, .succ step (.zero _), ?_⟩
   refine ⟨by rw [r_of_w_different (by decide)]; exact o.err, atWord_next o.at' (by simp only [w_program]) (r_of_w_same.trans ((o.gpr _).trans hj)), fun rn => by
     rw [r_of_w_different (by simp)]; exact o.gpr rn, fun _ _ h => (by cases h), by rw [ArmState.mem_w_eq_mem]; exact o.mem⟩
@@ -90,7 +90,7 @@ theorem resolve_run {k0 tgt j : Nat} {table cold : UInt32} {off : UInt64} {F : B
   unfold resolveL at C
   generalize BitVec.ofNat 16 (off.toNat % 65536) = i0, BitVec.ofNat 16 ((off.toNat / 65536) % 65536) = i1, BitVec.ofNat 16 ((off.toNat / 4294967296) % 65536) = i2,
     BitVec.ofNat 16 ((off.toNat / 281474976710656) % 65536) = i3 at C mp
-  simp only [lat_append, len_append, ws_len, len, L.len, List.length_cons, List.length_nil, Nat.zero_add, Nat.add_zero, Nat.reduceAdd, Nat.add_assoc, _root_.and_assoc, show ∀ a b c d, (hotI a b c d).length = 7 from fun _ _ _ _ => rfl] at C
+  simp only [lat_append, ws_len, len, L.len, List.length_cons, List.length_nil, Nat.zero_add, Nat.add_zero, Nat.reduceAdd, Nat.add_assoc, show ∀ a b c d, (hotI a b c d).length = 7 from fun _ _ _ _ => rfl] at C
   obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, c9⟩ := C
   refine Go.trans (h.adr (by decide) c1.1) fun u hu => ?_
   refine Go.trans (hu.run _ c2 ⟨trivial, trivial, trivial, trivial⟩) fun u1 hu1 => ?_

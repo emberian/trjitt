@@ -595,11 +595,11 @@ theorem one {R : Hosts X K} (Z : Setting X K R) (d : Nat) (ih : ∀ e, d = e + 1
       ExportsProved.Reads (readExitCode p m') (readRemCu p m') (readHaltPc p m') (readRetR0 p m') code vmF ∧
       (code = .ok → Arm64ProgramSim.HostReads env vmF.mem m'.1 ∧ m'.2 = .of vmF) := by
   obtain ⟨N, h1, h2⟩ := contract Z.runtime Z.starts d ih c env hm.placed.wf (fun h => (mem h).1) fun h => builtin_mem (mem h).2 (mem h).1
-  obtain ⟨hq, hb, hn⟩ := cpi_units (P := progs X) Z.runtime d c
+  obtain ⟨hq, hb, -⟩ := cpi_units (P := progs X) Z.runtime d c
   let host : Arm64Host p ((X c).image 1) (X c).text.ver (X c).text.cfg (cpi (progs X) K d c) :=
     ⟨env, N, h1 (Z.serves d c env _ _), hm.placed.wf, hm.placed.ctx, hm.placed.img, hm.placed.room, hm.placed.deep, hm.placed.place⟩
   rcases image_arm64_ends (X c).text (X c).opt (Z.made c) (cpi_targetWf Z.runtime d c) host hvm ⟨hm.call, hm.at', hm.side, fun _ => hm.stack⟩ hrun with ⟨k, m', r1, r2, r3, r4, r5⟩ | ⟨h3, h4⟩
-  · refine ⟨k, m', r1, StepN.mono (fun s t hs => ?_) r2, r3, r4, fun e => r5 e hq hn⟩
+  · refine ⟨k, m', r1, StepN.mono (fun s t hs => ?_) r2, r3, r4, fun e => r5 e hq⟩
     rcases hs with hs | ⟨hs, hs'⟩
     · exact .inl hs
     · exact .inr ⟨hs, h2 _ _ _ _ hs'⟩

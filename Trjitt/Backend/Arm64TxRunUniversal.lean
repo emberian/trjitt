@@ -39,7 +39,7 @@ theorem image_tx_run_mem_at {ir : PackedIrProg} {art : CompiledArtifact} (A : Ad
         omega⟩ }
   have E : Entered host vm (txState P art.code ra vm, .of vm) := ⟨C, tx_at hP, rfl, S.stack⟩
   exact ⟨hP.env, (packedSegmentSim_whole_run (A.sim _ host hwf) fuel vm _ (A.accepts _ host hwf S.entry E) hrun).imp_left
-    fun ⟨k, m', hk, hs, hh⟩ => ⟨k, m', hk, hs, (A.holds _ host hwf hh).mem (memorySyscalls_notOk hsys)⟩⟩
+    fun ⟨k, m', hk, hs, hh⟩ => ⟨k, m', hk, hs, A.holds _ host hwf hh⟩⟩
 
 section
 variable {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {prog : VerifiedProgram}

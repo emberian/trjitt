@@ -81,16 +81,16 @@ structure AdequateImage (art : CompiledArtifact) (ver : Version) (cfg : AgaveCon
     {st : PackedIrState} {m : ArmHostedState}, (sim s host hsys).entryRel st m → codeLoaded s m art
   /-- What the C caller finds: the results in the context, and after `ok` the guest's memory. -/
   holds : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys)
-    {code : ExitCode} {vm : VmState} {m : ArmHostedState}, (sim s host hsys).haltRel code vm m → ObservedAs sys host.env (s.fb + 192#64) s.ra code vm m.1
+    {code : ExitCode} {vm : VmState} {m : ArmHostedState}, (sim s host hsys).haltRel code vm m → ObservedAs host.env (s.fb + 192#64) s.ra code vm m.1
   /-- After `ok` the host's own side has the guest's return data. -/
-  side : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys), SyscallsNotOk sys → SyscallsMetered sys →
+  side : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys),
     ∀ {vm : VmState} {m : ArmHostedState}, (sim s host hsys).haltRel .ok vm m → m.2 = .of vm
 
 /-- After `ok` the guest's final memory is in the caller's hands, and its return data on the host's side. -/
 theorem AdequateImage.final {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} {ir : PackedIrProg} (A : AdequateImage art ver cfg ir)
-    (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys) (hn : SyscallsNotOk sys) (hq : SyscallsMetered sys)
+    (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys)
     {vm : VmState} {m : ArmHostedState} (h : (A.sim s host hsys).haltRel .ok vm m) : HostReads host.env vm.mem m.1 ∧ m.2 = .of vm :=
-  ⟨(A.holds s host hsys h).2 hn rfl, A.side s host hsys hn hq h⟩
+  ⟨(A.holds s host hsys h).2 rfl, A.side s host hsys h⟩
 
 /-- The results as the context's fields give them. -/
 theorem AdequateImage.observes {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig} {ir : PackedIrProg} (A : AdequateImage art ver cfg ir)
@@ -100,7 +100,7 @@ theorem AdequateImage.observes {art : CompiledArtifact} {ver : Version} {cfg : A
     readHaltPc s m = vm.pc.toUInt64 ∧ (code = .ok → readRetR0 s m = vm.getReg 0) := observed_reads host.ctx (A.holds s host hsys h).1
 
 def ofFor {ir : PackedIrProg} {plan : MachPlan} (A : AdequateFor ir plan) : AdequateImage (compileArm64 ir plan) ir.version ir.cfg ir :=
-  ⟨fun s => A.sim s, fun s => A.units s, fun s => A.accepts s, fun s => A.loads s, fun s => A.holds s, fun s _ host hsys hn _ => A.side s host hsys hn⟩
+  ⟨fun s => A.sim s, fun s => A.units s, fun s => A.accepts s, fun s => A.loads s, fun s => A.holds s, fun s => A.side s⟩
 
 /-- **What the compiler makes of a program is adequate**, if it makes anything. -/
 def targetAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan) (hcode : (compileLaid ir plan).code.size ≠ 0) :
@@ -139,6 +139,7 @@ def pipeline_adequate (hcfg : TargetConfigWf cfg) (h : verifyProgramWithConfig v
 
 end
 
+#trjitt_verify_axioms AdequateImage.final
 #trjitt_verify_axioms laidAdequate
 #trjitt_verify_axioms targetAdequate
 #trjitt_verify_axioms target_small

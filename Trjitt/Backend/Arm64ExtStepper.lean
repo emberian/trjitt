@@ -23,9 +23,9 @@ semantics for every instruction emitted by `Arm64EmitCore` / `Arm64Emit`:
    - `UXTB`, `UXTH`, `SXTB`, `SXTH`, `SXTW` (`DPI.Bitfield`) — `zextShift64`/`sextShift64`.
    - `ADR` (`stepi_encodeAdr`) — PC-relative `.pc_table` addressing.
 2. **Transparent `stepi_arm64_ext` Extension over `stepi_arm64_full`:**
-   - Adds exact ARMv8-A semantics strictly for the 3 instructions upstream `Arm/Decode.lean` already
-     decodes (`CSINC`/`CSET`, `SMULH`, and GPR `LDUR`/`STUR` reusing upstream `LDST.reg_imm_operation`),
-     delegating every other instruction identically to `exec_inst_arm64_full`.
+   - Handles decoded `CSINC`/`CSET`, `SMULH`, and GPR `LDUR`/`STUR` using upstream `LDST.reg_imm_operation`.
+     Other decoded instructions go to `exec_inst_arm64_full`. On a decoder miss, only `CMP UXTW`
+     and `TBZ`/`TBNZ` on bit zero get a step. See `Arm64IsaAuditSound.native_iff`.
    - Proves `stepi_arm64_ext_eq_lnsym`, `stepi_arm64_ext_eq_arm64`, and `arm64ExtNativeStepper : Arm64NativeStepper stepi_arm64_ext`.
 -/
 
@@ -540,8 +540,8 @@ def exec_inst_arm64_ext (ai : ArmInst) (s : ArmState) : ArmState :=
     else
       exec_inst_arm64_full ai s
   | .DPR (.Data_processing_three_source inst) =>
-    if inst.sf = 1#1 ∧ inst.op54 = 0b00#2 ∧ inst.op31 = 0b010#3 ∧ inst.o0 = 0#1 then
-      -- `SMULH Xd, Xn, Xm`
+    if inst.sf = 1#1 ∧ inst.op54 = 0b00#2 ∧ inst.op31 = 0b010#3 ∧ inst.o0 = 0#1 ∧ inst.Ra = 31#5 then
+      -- `SMULH Xd, Xn, Xm` has all five Ra bits set, as does UMULH.
       let a := (read_gpr_zr 64 inst.Rn s).toInt
       let b := (read_gpr_zr 64 inst.Rm s).toInt
       let prod := a * b
@@ -561,7 +561,7 @@ def stepi_arm64_ext (s : ArmState) : ArmState :=
     | some i =>
       match decode_raw_inst i with
       | none =>
-        -- CMP Xn, Wm, UXTW uses the extended-register form, with no shift.
+        -- CMP Xn|SP, Wm, UXTW uses SP for Rn = 31 and WZR for Rm = 31.
         match_bv i with
         | [11101011001, rm:5, 010000, rn:5, 11111] =>
           let lhs := r (.GPR rn) s
@@ -593,7 +593,7 @@ theorem stepi_arm64_ext_eq_lnsym (s : ArmState) (addr : BitVec 64) (rawInst : Bi
     (h_impl : IsLnsymNativeFull ai)
     (h_not_csinc : ∀ inst, ai = .DPR (.Conditional_select inst) → ¬ (inst.op = 0#1 ∧ inst.S = 0#1 ∧ inst.op2 = 0b01#2))
     (h_not_ldur : ∀ inst, ai = .LDST (.Reg_unscaled_imm inst) → ¬ (inst.VR = 0#1 ∧ (inst.opc = 0b00#2 ∨ inst.opc = 0b01#2)))
-    (h_not_smulh : ∀ inst, ai = .DPR (.Data_processing_three_source inst) → ¬ (inst.sf = 1#1 ∧ inst.op54 = 0b00#2 ∧ inst.op31 = 0b010#3 ∧ inst.o0 = 0#1)) :
+    (h_not_smulh : ∀ inst, ai = .DPR (.Data_processing_three_source inst) → ¬ (inst.sf = 1#1 ∧ inst.op54 = 0b00#2 ∧ inst.op31 = 0b010#3 ∧ inst.o0 = 0#1 ∧ inst.Ra = 31#5)) :
     stepi_arm64_ext s = stepi s := by
   rw [stepi_arm64_ext_eq_of_fetch_decode s addr rawInst ai h_err h_pc h_fetch h_decode]
   have hfull := stepi_arm64_full_eq_lnsym s addr rawInst ai h_err h_pc h_fetch h_decode h_impl
@@ -623,7 +623,7 @@ theorem stepi_arm64_ext_eq_arm64 (s : ArmState) (addr : BitVec 64) (rawInst : Bi
     (h_not_ldrh : ∀ inst, ai = .LDST (.Reg_unsigned_imm inst) → ¬ (inst.size = 0b01#2 ∧ inst.V = 0#1 ∧ (inst.opc = 0b00#2 ∨ inst.opc = 0b01#2)))
     (h_not_csinc : ∀ inst, ai = .DPR (.Conditional_select inst) → ¬ (inst.op = 0#1 ∧ inst.S = 0#1 ∧ inst.op2 = 0b01#2))
     (h_not_ldur : ∀ inst, ai = .LDST (.Reg_unscaled_imm inst) → ¬ (inst.VR = 0#1 ∧ (inst.opc = 0b00#2 ∨ inst.opc = 0b01#2)))
-    (h_not_smulh : ∀ inst, ai = .DPR (.Data_processing_three_source inst) → ¬ (inst.sf = 1#1 ∧ inst.op54 = 0b00#2 ∧ inst.op31 = 0b010#3 ∧ inst.o0 = 0#1)) :
+    (h_not_smulh : ∀ inst, ai = .DPR (.Data_processing_three_source inst) → ¬ (inst.sf = 1#1 ∧ inst.op54 = 0b00#2 ∧ inst.op31 = 0b010#3 ∧ inst.o0 = 0#1 ∧ inst.Ra = 31#5)) :
     stepi_arm64_ext s = stepi_arm64 s := by
   rw [stepi_arm64_ext_eq_of_fetch_decode s addr rawInst ai h_err h_pc h_fetch h_decode,
       stepi_arm64_eq_of_fetch_decode s addr rawInst ai h_err h_pc h_fetch h_decode]
@@ -650,7 +650,7 @@ def IsLnsymNativeExt (ai : ArmInst) : Prop :=
   IsLnsymNativeFull ai ∧
   (∀ inst, ai = .DPR (.Conditional_select inst) → ¬ (inst.op = 0#1 ∧ inst.S = 0#1 ∧ inst.op2 = 0b01#2)) ∧
   (∀ inst, ai = .LDST (.Reg_unscaled_imm inst) → ¬ (inst.VR = 0#1 ∧ (inst.opc = 0b00#2 ∨ inst.opc = 0b01#2))) ∧
-  (∀ inst, ai = .DPR (.Data_processing_three_source inst) → ¬ (inst.sf = 1#1 ∧ inst.op54 = 0b00#2 ∧ inst.op31 = 0b010#3 ∧ inst.o0 = 0#1))
+  (∀ inst, ai = .DPR (.Data_processing_three_source inst) → ¬ (inst.sf = 1#1 ∧ inst.op54 = 0b00#2 ∧ inst.op31 = 0b010#3 ∧ inst.o0 = 0#1 ∧ inst.Ra = 31#5))
 
 /-- 1-line bridge: lift any unmodified `LNSym.stepi` execution theorem to `stepi_arm64_ext`. -/
 theorem stepi_arm64_ext_eq_stepi {s : ArmState} {addr : BitVec 64} {rawInst : BitVec 32} {ai : ArmInst}

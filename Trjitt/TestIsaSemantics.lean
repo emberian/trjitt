@@ -7,7 +7,7 @@ import Trjitt.SbpfSem
 import Trjitt.Emit.Arm64Encoder
 import Trjitt.Backend.Arm64EmitCore
 import Trjitt.Backend.Arm64ExtStepper
-import Trjitt.Backend.Arm64HostOracle
+import Trjitt.Backend.Arm64IsaAuditSound
 import Trjitt.Backend.Arm64Select
 import Trjitt.Emit.X64Encoder
 import Trjitt.Emit.ConstDiv
@@ -278,32 +278,11 @@ private inductive Arm64EvalMode where
   deriving DecidableEq
 
 /-- `RegBranch` as a function: `BLR Xn` and `BR Xn`, which LNSym decodes and does not run. -/
-def regBranchStep (s : ArmState) : Option ArmState :=
-  match r .ERR s, fetch_inst (r .PC s) s with
-  | .None, some i =>
-    let rn := i.extractLsb' 5 5
-    if rn = 31#5 then none
-    else if i = encodeBlr rn then some (w .PC (r (.GPR rn) s) (w (.GPR 30#5) (r .PC s + 4#64) s))
-    else if i = encodeBr rn then some (w .PC (r (.GPR rn) s) s)
-    else none
-  | _, _ => none
+def regBranchStep := Trjitt.Backend.Arm64IsaAuditSound.branch?
 
 /-- What the tests run is a step of the machine that `image_arm64` is about. -/
-theorem regBranchStep_sound {s t : ArmState} (h : regBranchStep s = some t) : Trjitt.Backend.Arm64HostOracle.RegBranch s t := by
-  unfold regBranchStep at h
-  split at h
-  · rename_i i he hf
-    refine ⟨he, i.extractLsb' 5 5, ?_⟩
-    dsimp only at h
-    split at h
-    · cases h
-    · rename_i hn
-      split at h
-      · rename_i hb; cases h; exact ⟨hn, .inl ⟨hf.trans (congrArg some hb), rfl⟩⟩
-      · split at h
-        · rename_i hb; cases h; exact ⟨hn, .inr ⟨hf.trans (congrArg some hb), rfl⟩⟩
-        · cases h
-  · cases h
+theorem regBranchStep_sound {s t : ArmState} (h : regBranchStep s = some t) : Trjitt.Backend.Arm64HostOracle.RegBranch s t :=
+  (Trjitt.Backend.Arm64IsaAuditSound.branch_iff s t).mp h
 
 /-- Execute an ARM64 word array through unmodified `LNSym` (`Arm.Exec.run`) or
     `Arm64ExtStepper.stepi_arm64_ext`, stopping at `arm64RetAddr`. -/

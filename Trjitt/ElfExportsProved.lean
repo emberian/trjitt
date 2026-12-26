@@ -147,7 +147,7 @@ theorem elf_export_arm64_ends (hfit : ElfFits elf) (hok : (compileElfCAbi elf 1)
     (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ Arm64AdequacyBundle.atCleanReturn s m' ∧
       Reads (Arm64AdequacyBundle.readExitCode s m') (Arm64AdequacyBundle.readRemCu s m') (Arm64AdequacyBundle.readHaltPc s m')
         (Arm64AdequacyBundle.readRetR0 s m') code vmF ∧
-      (code = .ok → SyscallsMetered sys → SyscallsNotOk sys → Arm64ProgramSim.HostReads host.env vmF.mem m'.1 ∧ m'.2 = .of vmF)) ∨
+      (code = .ok → SyscallsMetered sys → Arm64ProgramSim.HostReads host.env vmF.mem m'.1 ∧ m'.2 = .of vmF)) ∨
     (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
   obtain ⟨i, hi⟩ := elf_export hok
   refine ⟨i, hi, ?_⟩

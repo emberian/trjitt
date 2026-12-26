@@ -527,12 +527,13 @@ abbrev HostedState := ArmState × HostSide
 
 /-- `BLR Xn` and `BR Xn` (Arm ARM C6.2.36, C6.2.38). LNSym decodes both and implements neither
     (`blr_unmodeled`), so the machine takes them from here: this is the one place where the ARM64
-    model goes beyond `stepi_arm64_ext`. `BLR` reads its target before it writes `x30`. -/
+    model goes beyond `stepi_arm64_ext`. Both read XZR for register 31. The target is
+    read in the original state, even for `BLR X30`. A target of zero can fault at the next fetch. -/
 def RegBranch (s t : ArmState) : Prop :=
-  r .ERR s = .None ∧ ∃ rn : BitVec 5, rn ≠ 31#5 ∧
-    ((fetch_inst (r .PC s) s = some (encodeBlr rn) ∧
-        t = w .PC (r (.GPR rn) s) (w (.GPR 30#5) (r .PC s + 4#64) s)) ∨
-      (fetch_inst (r .PC s) s = some (encodeBr rn) ∧ t = w .PC (r (.GPR rn) s) s))
+  r .ERR s = .None ∧ ∃ rn : BitVec 5,
+    (fetch_inst (r .PC s) s = some (encodeBlr rn) ∧
+        t = w .PC (read_gpr_zr 64 rn s) (w (.GPR 30#5) (r .PC s + 4#64) s)) ∨
+    (fetch_inst (r .PC s) s = some (encodeBr rn) ∧ t = w .PC (read_gpr_zr 64 rn s) s)
 
 /-- The stepper alone stops with an error at every `BLR`. -/
 theorem blr_unmodeled {s : ArmState} {rn : BitVec 5} (herr : r .ERR s = .None)
@@ -578,7 +579,7 @@ theorem blr_call {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (hc : H.call (w .PC (r (.GPR rn) s) (w (.GPR 30#5) (r .PC s + 4#64) s)) g t g') :
     StepN (oracleMachine H) 2 (s, g) (t, g') ∧ r .PC t = r .PC s + 4#64 := by
   refine ⟨.succ (ms₁ := (w .PC (r (.GPR rn) s) (w (.GPR 30#5) (r .PC s + 4#64) s), g))
-    (Or.inl ⟨Or.inr ⟨herr, rn, hrn, Or.inl ⟨hf, rfl⟩⟩, rfl⟩) (.succ (Or.inr ⟨⟨?_, ?_, ?_⟩, hc⟩) (.zero _)), ?_⟩
+    (Or.inl ⟨Or.inr ⟨herr, rn, Or.inl ⟨hf, by simp [read_gpr_zr, read_gpr, hrn]⟩⟩, rfl⟩) (.succ (Or.inr ⟨⟨?_, ?_, ?_⟩, hc⟩) (.zero _)), ?_⟩
   · rw [r_of_w_different (by decide), r_of_w_different (by decide)]; exact hx
   · rw [r_of_w_same, htr]
     unfold HostEnv.tramp HostEnv.field64

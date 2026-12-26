@@ -144,7 +144,7 @@ theorem image_x64 (T : Text) (o : OptPreset) {order : Array UInt32} (hcode : 3 *
         (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
   (image_x64_ends T o hcode hsys host hvm hm hrun).imp_left fun ⟨k, m', h1, h2, h3, h4, _⟩ => ⟨k, m', h1, h2, h3, h4⟩
 
-/-- **ARM64**, the same. The compiler gives no image where a branch would not reach, and the C interface answers that with a status that is not 0. A syscall that halts with `ok` would leave the memory open; `MemorySyscalls` has none. -/
+/-- **ARM64**, the same. The compiler gives no image where a branch would not reach, and the C interface answers that with a status that is not 0. A halting callback must report a nonzero status, so every successful return preserves the guest memory and return data. -/
 theorem image_arm64_ends (T : Text) (o : OptPreset) {order : Array UInt32} {s : Arm64AdequacyBundle.Arm64Site}
     (hcode : (compileFor 1 order (T.ir o) (planFor (T.ir o))).code.size ≠ 0) {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
     (host : Arm64AdequacyBundle.Arm64Host s (compileFor 1 order (T.ir o) (planFor (T.ir o))) T.ver T.cfg sys)
@@ -153,7 +153,7 @@ theorem image_arm64_ends (T : Text) (o : OptPreset) {order : Array UInt32} {s : 
     (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ Arm64AdequacyBundle.atCleanReturn s m' ∧
       Reads (Arm64AdequacyBundle.readExitCode s m') (Arm64AdequacyBundle.readRemCu s m') (Arm64AdequacyBundle.readHaltPc s m')
         (Arm64AdequacyBundle.readRetR0 s m') code vmF ∧
-      (code = .ok → SyscallsMetered sys → SyscallsNotOk sys → Arm64ProgramSim.HostReads host.env vmF.mem m'.1 ∧ m'.2 = .of vmF)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
+      (code = .ok → SyscallsMetered sys → Arm64ProgramSim.HostReads host.env vmF.mem m'.1 ∧ m'.2 = .of vmF)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
   rw [compileFor_arm64] at hcode
   have A := Arm64TargetCompile.pipeline_adequate T.hcfg T.ok T.small (some o) order (T.canon o).laid hcode
   obtain ⟨v, hv, obs⟩ := T.runs o hsys hvm hrun
@@ -163,9 +163,9 @@ theorem image_arm64_ends (T : Text) (o : OptPreset) {order : Array UInt32} {s : 
   intro host hm
   rcases packedSegmentSim_whole_run (A.sim s host hsys) fuel vm m (A.accepts s host hsys (T.entry_state o hvm) hm) hv with ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
   · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := A.observes s host hsys hh
-    refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, fun _ => r5, r6⟩ obs, fun e hq hn => ?_⟩
+    refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, fun _ => r5, r6⟩ obs, fun e hq => ?_⟩
     subst e
-    obtain ⟨f1, f2⟩ := A.final s host hsys hn hq hh
+    obtain ⟨f1, f2⟩ := A.final s host hsys hh
     exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (T.returns o hsys hq (.inl rfl) hvm hrun hv)⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
 

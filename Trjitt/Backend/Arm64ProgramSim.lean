@@ -156,18 +156,10 @@ abbrev Cold (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.versi
 structure Ends (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) : Prop where
   observed : ∀ {code vm m}, O code vm m → Observed env.ctx sp ra code vm m.1
   failed   : ∀ {code vm m}, code ≠ .ok → Observed env.ctx sp ra code vm m.1 → O code vm m
-  other    : ∀ {st vm m}, stepPackedIr ir sys st = .halt .ok vm → 11 ≤ st.vm.regs.size → (AtExit ir st → 0 < st.vm.frames.size) →
-               Observed env.ctx sp ra .ok vm m.1 → O .ok vm m
   exit     : ∀ {st : PackedIrState} {L : X64HostOracle.HostLayout} {s t : ArmState}, EnvWf env → HostMem ir.version env L st.vm.mem fb.toNat s → Arm64FaultPath.EndKept env.ctx s.mem t →
                Observed env.ctx sp ra .ok { st.vm with cu := st.vm.cu - 1 } t → O .ok { st.vm with cu := st.vm.cu - 1 } (t, .of st.vm)
 
-theorem Ends.refl : Ends (Seen (Observed env.ctx sp ra)) ir plan env sys base sp ra fb := ⟨id, fun _ h => h, fun _ _ _ h => h, fun _ _ _ h => h⟩
-
-theorem Ends.halted (hO : Ends O ir plan env sys base sp ra fb) {st : PackedIrState} {code : ExitCode} {vm : VmState} {m : ArmState × HostSide} (hs : stepPackedIr ir sys st = .halt code vm)
-    (hz : 11 ≤ st.vm.regs.size) (hx : code = .ok → AtExit ir st → 0 < st.vm.frames.size) (ho : Observed env.ctx sp ra code vm m.1) : O code vm m := by
-  by_cases e : code = .ok
-  · subst e; exact hO.other hs hz (hx rfl) ho
-  · exact hO.failed e ho
+theorem Ends.refl : Ends (Seen (Observed env.ctx sp ra)) ir plan env sys base sp ra fb := ⟨id, fun _ h => h, fun _ _ _ h => h⟩
 
 /-- Behind the last slot nothing ends with `ok`. -/
 theorem past_not_ok {st : PackedIrState} {code : ExitCode} {vm : VmState} (h : ir.numSlots ≤ st.vm.pc) (hs : stepPackedIr ir sys st = .halt code vm) : code ≠ .ok := by
@@ -602,17 +594,14 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     obtain ⟨_, -, hm⟩ := I.mapped
     exact .inr ⟨_, _, _, (t', m.2), .now hs, pos run ho, run, by rw [G.side]; exact hO.exit X.wf hm kept ho⟩
   have halts : ∀ {code : ExitCode} {vm : VmState} {k : Nat} {t' : ArmState} {g' : HostSide}, stepPackedIr ir sys st = .halt code vm →
-      StepN (oracleMachine H) k m (t', g') → Observed env.ctx sp ra code vm t' → Moves O ir plan H base sp ra fb W st m := fun hs run ho =>
-    .inr ⟨_, _, _, _, .now hs, pos run ho, run, hO.halted hs A.live.size (fun _ he => Nat.pos_of_ne_zero fun h0 => hex ⟨by
-      unfold AtExit at he
-      rw [A.live.cold, Bool.false_and, ite_eq_right (by decide), A.pc] at he
-      exact he, h0⟩) ho⟩
+      StepN (oracleMachine H) k m (t', g') → Observed env.ctx sp ra code vm t' → code ≠ .ok → Moves O ir plan H base sp ra fb W st m :=
+    fun hs run ho ne => .inr ⟨_, _, _, _, .now hs, pos run ho, run, hO.failed ne ho⟩
   by_cases hsc : ∃ h, ir.getSlot u.pc = .callSyscall h
   · obtain ⟨hash, hop⟩ := hsc
     have em : (m.1, HostSide.of st.vm) = m := by rw [← G.side]
     have hend := (A.last X (by rw [hop]; rfl)).1
     rw [hop] at hend
-    rcases A.syscall X hop with ⟨st', k, t', took, run, pc, stk, live⟩ | ⟨code, vm, k, t', g', hs, run, ho⟩
+    rcases A.syscall X hop with ⟨st', k, t', took, run, pc, stk, live⟩ | ⟨code, vm, k, t', g', hs, ne, run, ho⟩
     · rw [em] at run
       have G' : Guest ir sys st' (.of st'.vm) := by
         obtain ⟨vm0, f1, f2, f3, f4, f5⟩ := G.from'
@@ -622,7 +611,7 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       obtain ⟨k', m', r2, S⟩ := last_moves (W := W) X hO (m := (t', .of st'.vm)) A.blk.lt (fun _ => G'.reach) (by rw [pc, A.pc]; exact hend) live
       exact .inl ⟨_, _, _, (m', .of st'.vm), took, run.trans r2, S.rel G'⟩
     · rw [em] at run
-      exact halts hs run ho
+      exact halts hs run ho ne
   have hns : ∀ h, ir.getSlot u.pc ≠ .callSyscall h := fun h e => hsc ⟨h, e⟩
   have G' : ∀ {c : Nat} {st' : PackedIrState}, ExtMemLayoutEq st.vm.mem st'.vm.mem → Took ir sys c st st' → Guest ir sys st' m.2 :=
     fun lay took => G.step hcu (A.num X) A.live.cold (by rw [A.pc]; exact hns) lay took
@@ -712,7 +701,17 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     rename_i c k st' t'
     obtain ⟨k', t2, r2, w⟩ := hcold.back h m.2
     exact .inl ⟨_, _, _, (t2, m.2), took, run.trans r2, w.rel (G' lay took)⟩
-  | halt hs run ho => exact halts hs run ho
+  | halt hs run ho =>
+    refine halts hs run ho ?_
+    rintro rfl
+    -- Neither a callback nor the outermost exit. The guest step cannot be successful.
+    have step := hs
+    unfold stepPackedIr at step
+    rw [ite_eq_right (Nat.not_le.mpr (A.num X)), ite_eq_right hcu, A.live.cold] at step
+    obtain ⟨hop, hf, -⟩ := stepOpView_ok (st := { st with coldMidBlock := false })
+      (.inl (by rw [A.pc]; exact hns)) step
+    exact hex ⟨by rw [← A.pc]; exact hop, hf⟩
+
 /-- The word of the out-of-compute stub of block `i`. -/
 abbrev oocWord (ir : PackedIrProg) (plan : MachPlan) (t : HotSt) : Nat := wordOf (fin ir plan).2 t.offs.size.toUInt32
 

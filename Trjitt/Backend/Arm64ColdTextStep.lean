@@ -124,11 +124,11 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     have := g0.le
     rw [on.gpr, show Sy.G _ 31#5 = _ from L.sp, g0.lines.sp16]; omega
   -- a halt
-  have fin : ∀ {code : ExitCode} {vm : VmState}, stepPackedIr ir sys st = .halt code vm → (code = .ok → AtExit ir st → 0 < st.vm.frames.size) →
+  have fin : ∀ {code : ExitCode} {vm : VmState}, stepPackedIr ir sys st = .halt code vm → code ≠ .ok →
       (∃ k m', StepN (oracleMachine H) k (s, .of st.vm) m' ∧ Observed env.ctx sp ra code vm m'.1) → Moved O ir plan H base sp ra fb st s :=
-    fun hs hx ⟨k, m', run, ho⟩ => .inr ⟨_, _, k, m', hs, steps_pos X Rt.caller run hspl ho, run, hO.halted hs hz hx ho⟩
+    fun hs hx ⟨k, m', run, ho⟩ => .inr ⟨_, _, k, m', hs, steps_pos X Rt.caller run hspl ho, run, hO.failed hx ho⟩
   have fin1 : ∀ {code : ExitCode} {vm : VmState}, stepPackedIr ir sys st = .halt code vm → code ≠ .ok → Go s (Observed env.ctx sp ra code vm) → Moved O ir plan H base sp ra fb st s :=
-    fun hs hc ⟨k, t, run, ho⟩ => fin hs (fun e => absurd e hc) ⟨k, (t, .of st.vm), stepN_oracle H _ run, ho⟩
+    fun hs hc ⟨k, t, run, ho⟩ => fin hs hc ⟨k, (t, .of st.vm), stepN_oracle H _ run, ho⟩
   by_cases hcu : st.vm.cu ≤ 0
   · refine fin1 (stepPackedIr_cu_le_zero ir sys st hcu) (by decide) ?_
     refine Go.trans (leave_loop C X.img g0 tok.word.opc (by decide) hcu hw) fun u hu => Go.trans (halt_run halts g0 (code := .outOfCompute) (vm := st.vm) (.inl ⟨rfl, rfl⟩) (fun _ => by decide) (paid_other (by decide)).symm hu) fun u2 h2 =>
@@ -469,9 +469,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       rw [hans] at res es
       obtain ⟨hx13, hec, hcode, hholds⟩ := res
       obtain ⟨hz13, h14, on5⟩ := (q5.resolve_left fun h => hec (zext32_eq_zero.mp ((show r (.GPR 13#5) t4 = _ from hx13).symm.trans h.1)))
-      refine fin (hstep.trans es) (fun _ ha => by
-        simp only [AtExit, hcold, hl, hd, Bool.not_false, Bool.and_self, ↓reduceIte] at ha
-        cases ha) ?_
+      refine fin (hstep.trans es) (Arm64IsaAuditSound.status_ne_ok hec hcode) ?_
       obtain ⟨kh, Ch⟩ := M.halts
       obtain ⟨-, ⟨ka, a0, a1⟩, -⟩ := halts_at Ch
       obtain ⟨c1, c2⟩ := lat_append.mp a1

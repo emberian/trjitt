@@ -486,7 +486,7 @@ theorem whole_tx_run_mem_at {W : PackedIrState → ArmState → Prop} (hC : Cove
     (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf (compileArm64 ir plan).code ir.cfg vm.mem) (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys hmem ra vm code vmF := by
   have C := txState_call (ra := ra) S.mem hP
-  exact ⟨hP.env, Or.imp_left (fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩) (covered_run_mem (sp := P.frame + 192#64) (ra := ra) (tx_setting hC hP hsys hmem hwf hP.env) (memorySyscalls_notOk hsys) (cold hP.env) fuel
+  exact ⟨hP.env, Or.imp_left (fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩) (covered_run_mem (sp := P.frame + 192#64) (ra := ra) (tx_setting hC hP hsys hmem hwf hP.env) (cold hP.env) fuel
     (m := (txState P _ ra vm, .of vm)) S.entry S.entry.regsWf rfl hF C.sp (by rw [← compiled_image]; exact tx_at hP) C hrun)⟩
 
 /-- **Every checked program, on every transaction, in every placement**, with the final memory. -/
@@ -496,7 +496,7 @@ theorem checked_tx_run_mem_at (hC : Covered ir plan)
     (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMemAt P ir.version (compileArm64 ir plan).code hsys hmem ra vm code vmF :=
   whole_tx_run_mem_at (W := Arm64Cold.InText ir plan (P.env (compileArm64 ir plan).code) P.code (P.frame + 192#64) ra P.frame) hC hsys hwf ra hmem
-    (fun hw => cold_served (tx_setting hC hP hsys hmem hwf hw) (endsMem (memorySyscalls_notOk hsys))) fuel hP S hF hrun
+    (fun hw => cold_served (tx_setting hC hP hsys hmem hwf hw) endsMem) fuel hP S hF hrun
 
 /-- **Every checked program with a small image, on every transaction**, with the final memory. -/
 theorem checked_tx_run_mem (hC : Covered ir plan)

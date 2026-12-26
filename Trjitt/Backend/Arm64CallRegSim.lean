@@ -357,7 +357,7 @@ theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {r
     have fb9 : fetch_inst (r .PC u) u = some (encodeBlr xTmp1) := by
       rw [hu.at'.2]; exact fetch_emitted_word hu.wf hu.pos x7 hu.at'.1
     generalize ht : w .PC (r (.GPR xTmp1) u) (w (.GPR 30#5) (r .PC u + 4#64) u) = t
-    have step9 : (oracleMachine H).step (u, g) (t, g) := .inl ⟨.inr ⟨hu.err, xTmp1, by decide, .inl ⟨fb9, ht.symm⟩⟩, rfl⟩
+    have step9 : (oracleMachine H).step (u, g) (t, g) := .inl ⟨.inr ⟨hu.err, xTmp1, .inl ⟨fb9, ht.symm⟩⟩, rfl⟩
     have rt : ∀ rn : BitVec 5, rn ≠ 30#5 → r (.GPR rn) t = r (.GPR rn) u := by
       intro rn h; rw [← ht, r_of_w_different (by simp), r_of_w_different (by simp [h])]
     have err9 : r .ERR t = .None := by rw [← ht, r_of_w_different (by decide), r_of_w_different (by decide)]; exact hu.err

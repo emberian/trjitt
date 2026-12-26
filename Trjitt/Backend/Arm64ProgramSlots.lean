@@ -1,3 +1,4 @@
+import Trjitt.Backend.Arm64IsaAuditSound
 import Trjitt.Backend.Arm64Cover
 import Trjitt.Backend.Arm64Live
 import Trjitt.Backend.Arm64BranchLinks
@@ -1764,7 +1765,7 @@ theorem Observed.of_haltWord {ctx : BitVec 64} {ec : BitVec 32} {code : ExitCode
 theorem At.syscall (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t si u st s n) {hash : UInt32} (hop : ir.getSlot u.pc = .callSyscall hash) :
     (∃ st' k t', Took ir sys 1 st st' ∧ StepN (oracleMachine H) k (s, .of st.vm) (t', .of st'.vm) ∧ st'.vm.pc = st.vm.pc + 1 ∧
       (st'.vm.mem.stack.data.size = st.vm.mem.stack.data.size ∧ st'.vm.mem.stack.writable = st.vm.mem.stack.writable) ∧ Live ir plan env base sp ra fb st' 0 (behind ir plan i) t') ∨
-    ∃ code vm k t' g', stepPackedIr ir sys st = .halt code vm ∧ StepN (oracleMachine H) k (s, .of st.vm) (t', g') ∧ Observed env.ctx sp ra code vm t' := by
+    ∃ code vm k t' g', stepPackedIr ir sys st = .halt code vm ∧ code ≠ .ok ∧ StepN (oracleMachine H) k (s, .of st.vm) (t', g') ∧ Observed env.ctx sp ra code vm t' := by
   have H' := A.blk.here X.cov.fits A.inS A.one
   have hc : (ir.getSlot u.pc).maxCu = 1 ∧ trapUsed (ir.getSlot u.pc) u.cu = u.cu + (ir.getSlot u.pc).maxCu ∧ (ir.getSlot u.pc).isBlockTerminator = true := by
     rw [hop]; exact ⟨rfl, rfl, rfl⟩
@@ -1806,7 +1807,11 @@ theorem At.syscall (X : Setting ir plan H base fb) (A : At ir plan env base sp r
     have S : StubHere base (fin ir plan).1 (fin ir plan).2 env (wordOf (fin ir plan).2 (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1.sysAbort) (fidWord ir plan 14)
       st.vm.pc 0 .syscallAbort 0#8 := by rw [A.pc]; exact S
     obtain ⟨hg, k, t', g', ec, hk, hw, h0, hh⟩ := syscall_ends H O ho E S X.wf (by omega) X.room A.live.caller
-    exact .inr ⟨code, _, k, t', g', hg, hk, .of_haltWord hw h0 hh⟩
+    -- An abort stub preserves the nonzero callback status. An ok return would require zero.
+    have obs := Observed.of_haltWord hw h0 hh
+    have ne : code ≠ .ok := Arm64IsaAuditSound.status_ne_ok h0 fun h =>
+      hw.2.2.2.2.1.symm.trans (obs.exit h)
+    exact .inr ⟨code, _, k, t', g', hg, ne, hk, obs⟩
 
 end Slot
 

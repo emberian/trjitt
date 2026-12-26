@@ -768,3 +768,4 @@ import Trjitt.Frontend.StructuredImp
 import Trjitt.Ir.BaseOffsetFold
 import Trjitt.Ir.LoopLicm
 import Trjitt.Backend.LoopWindowHoist
+import Trjitt.Backend.Arm64IsaAuditSound

@@ -165,7 +165,7 @@ theorem call_out (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) (TT :
     rw [e18]
     exact (show kc + len [L.lab 18] + len (ws [push' 30#5 16#5 (BitVec.ofInt 7 (-2)), movR 13#5 17#5]) + len [blTo (theMc ir plan).helperResolvePc] + len (callPushL (theMc ir plan).ver (theMc ir plan).cfg) =
       kc + 3 + len (callPushL plan.version plan.cfg) from rfl) ▸ this
-  have step : (oracleMachine H).step (v, g) (t, g) := .inl ⟨.inr ⟨En.err, 13#5, by decide, .inl ⟨hblr, ht.symm⟩⟩, rfl⟩
+  have step : (oracleMachine H).step (v, g) (t, g) := .inl ⟨.inr ⟨En.err, 13#5, .inl ⟨hblr, ht.symm⟩⟩, rfl⟩
   have rt : ∀ rn : BitVec 5, rn ≠ 30#5 → r (.GPR rn) t = r (.GPR rn) v := fun rn h => by rw [← ht, r_of_w_different (by simp), r_of_w_different (by simp [h])]
   have err : r .ERR t = .None := by rw [← ht, r_of_w_different (by decide), r_of_w_different (by decide)]; exact En.err
   have mt : t.mem = v.mem := by rw [← ht]; simp only [ArmState.mem_w_eq_mem]

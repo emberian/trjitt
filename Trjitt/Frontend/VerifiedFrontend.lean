@@ -241,7 +241,7 @@ def Arm64Ends {s : Arm64Site} {art : CompiledArtifact} {ver : Version} {cfg : Ag
   (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ Arm64AdequacyBundle.atCleanReturn s m' ∧
     Reads (Arm64AdequacyBundle.readExitCode s m') (Arm64AdequacyBundle.readRemCu s m')
       (Arm64AdequacyBundle.readHaltPc s m') (Arm64AdequacyBundle.readRetR0 s m') c v ∧
-    (c = .ok → SyscallsMetered sys → SyscallsNotOk sys →
+    (c = .ok → SyscallsMetered sys →
       Arm64ProgramSim.HostReads host.env v.mem m'.1 ∧ m'.2 = .of v)) ∨
   (c = .outOfCompute ∧ ¬ v.cu ≤ 0)
 
@@ -287,9 +287,9 @@ theorem compile_to_arm64_ends (o : OptPreset) (workers : Nat) (order : Array UIn
     ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
   · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := A.observes s host hsys hh
     refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, fun _ => r5, r6⟩ obs,
-      fun eq hq hn => ?_⟩
+      fun eq hq => ?_⟩
     subst code
-    obtain ⟨f1, f2⟩ := A.final s host hsys hn hq hh
+    obtain ⟨f1, f2⟩ := A.final s host hsys hh
     exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (side hq (.inl rfl))⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
 

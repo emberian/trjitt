@@ -1545,11 +1545,11 @@ theorem stepi_encodeRorImm64 (s : ArmState) (addr : BitVec 64)
 
 private theorem read_gpr_zr_64 (rn : BitVec 5) (s : ArmState) (h : rn ≠ 31#5) :
     read_gpr_zr 64 rn s = r (.GPR rn) s := by
-  simp only [read_gpr_zr, if_pos h, read_gpr, BitVec.setWidth_eq]
+  simp only [read_gpr_zr, ite_eq_left h, read_gpr, BitVec.setWidth_eq]
 
 private theorem write_gpr_zr_64 (rd : BitVec 5) (v : BitVec 64) (s : ArmState) (h : rd ≠ 31#5) :
     write_gpr_zr 64 rd v s = w (.GPR rd) v s := by
-  simp only [write_gpr_zr, if_pos h, write_gpr, BitVec.setWidth_eq]
+  simp only [write_gpr_zr, ite_eq_left h, write_gpr, BitVec.setWidth_eq]
 
 private theorem getLsbD_rotateRight_64 (x : BitVec 64) (n i : Nat) (hi : i < 64) :
     (BitVec.rotateRight x n).getLsbD i = x.getLsbD ((i + n) % 64) := by
@@ -2439,7 +2439,7 @@ def exec_inst_arm64 (ai : ArmInst) (s : ArmState) : ArmState :=
       let result := op3 - (op1 * op2)
       let s := write_gpr_zr datasize inst.Rd result s
       write_pc ((read_pc s) + 4#64) s
-    else if inst.sf = 1#1 ∧ inst.op54 = 0b00#2 ∧ inst.op31 = 0b110#3 ∧ inst.o0 = 0#1 then
+    else if inst.sf = 1#1 ∧ inst.op54 = 0b00#2 ∧ inst.op31 = 0b110#3 ∧ inst.o0 = 0#1 ∧ inst.Ra = 31#5 then
       -- UMULH (64-bit): high 64 bits of unsigned 64x64->128 product (ARMv8-A DDI 0487 C6.2.408)
       let op1 := read_gpr_zr 64 inst.Rn s
       let op2 := read_gpr_zr 64 inst.Rm s
@@ -2496,7 +2496,7 @@ def IsLnsymNativeInst (ai : ArmInst) : Prop :=
     ¬ (i.S = 0#1 ∧ i.opcode = 0b000010#6) ∧ ¬ (i.S = 0#1 ∧ i.opcode = 0b000011#6)
   | .DPR (.Data_processing_three_source i) =>
     ¬ (i.op54 = 0b00#2 ∧ i.op31 = 0b000#3 ∧ i.o0 = 1#1) ∧
-    ¬ (i.sf = 1#1 ∧ i.op54 = 0b00#2 ∧ i.op31 = 0b110#3 ∧ i.o0 = 0#1)
+    ¬ (i.sf = 1#1 ∧ i.op54 = 0b00#2 ∧ i.op31 = 0b110#3 ∧ i.o0 = 0#1 ∧ i.Ra = 31#5)
   | _ => True
 
 /-- Whenever `IsLnsymNativeInst ai` holds, `exec_inst_arm64` is identical to unmodified `LNSym.exec_inst`. -/

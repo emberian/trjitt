@@ -761,3 +761,5 @@ import Trjitt.SharedSpaceCpi
 import Trjitt.FaultObsProved
 import Trjitt.Backend.X64LazyWholeRun
 import Trjitt.Avx512WholeRunSound
+import Trjitt.Backend.X64FundedUdiv128
+import Trjitt.Backend.Arm64MeterSim

@@ -1,5 +1,6 @@
 import Trjitt.Decompile.SymSound
 import Trjitt.Decompile.Contract
+import Std.Data.HashMap.Lemmas
 
 /-!
 # Soundness of the symbolic executor, part 2: the machine relation
@@ -82,6 +83,115 @@ def St.cell (cx : Ctx) (σ : St) : Rgn → Nat → E
     | some v => .k v.toUInt64
     | none => .k 0
   | .ext i, j => (extByteAt σ.ext i j).getD (inputByte cx (cx.extBase i + j))
+
+/-! ### Repeated reads of a fixed symbolic state
+
+Build the indexes once, outside the region/byte loops. First match wins in
+both association lists and logs, including partially overwritten words. -/
+
+def byteIndex (xs : List (Nat × UInt8)) : Std.HashMap Nat UInt8 :=
+  xs.foldr (fun p m => m.insert p.1 p.2) ∅
+
+theorem byteIndex_get (xs : List (Nat × UInt8)) (j : Nat) :
+    (byteIndex xs)[j]? = lookup xs j := by
+  induction xs with
+  | nil => simp [byteIndex, lookup]
+  | cons p xs ih =>
+    obtain ⟨i, v⟩ := p
+    change ((byteIndex xs).insert i v)[j]? = _
+    simp only [Std.HashMap.getElem?_insert, ih, lookup, beq_iff_eq]
+
+abbrev ByteWrites := Std.HashMap Nat E
+
+private def putWord (o : Nat) (v : E) : Nat → ByteWrites → ByteWrites
+  | 0, m => m
+  | n + 1, m => putWord o v n (m.insert (o + n) (mkBsel n v))
+
+private theorem putWord_get (o : Nat) (v : E) (n : Nat) (m : ByteWrites) (j : Nat) :
+    (putWord o v n m)[j]? =
+      if o ≤ j ∧ j < o + n then some (mkBsel (j - o) v) else m[j]? := by
+  induction n generalizing m with
+  | zero => rw [ite_eq_right (by omega)]; rfl
+  | succ n ih =>
+    rw [putWord, ih, Std.HashMap.getElem?_insert]
+    simp only [beq_iff_eq]
+    by_cases h : o + n = j
+    · subst j
+      rw [ite_eq_right (by omega), ite_eq_left rfl, ite_eq_left (by omega), Nat.add_sub_cancel_left]
+    · rw [ite_eq_right h]
+      split <;> split <;> first | rfl | omega
+
+def Log.index (l : Log) : ByteWrites :=
+  l.foldr (fun (o, w, v) m => putWord o v w.bytes.toNat m) ∅
+
+theorem Log.index_get (l : Log) (j : Nat) : (Log.index l)[j]? = Log.byteAt l j := by
+  induction l with
+  | nil => simp [Log.index, Log.byteAt]
+  | cons x l ih =>
+    obtain ⟨o, w, v⟩ := x
+    change (putWord o v w.bytes.toNat (Log.index l))[j]? = _
+    rw [putWord_get, ih, Log.byteAt]
+
+abbrev ExtWrites := Std.HashMap Nat ByteWrites
+
+def extIndex (xs : List (Nat × Nat × MemWidth × E)) : ExtWrites :=
+  xs.foldr (fun (i, o, w, v) m =>
+    m.alter i fun old => some (putWord o v w.bytes.toNat (old.getD ∅))) ∅
+
+theorem extIndex_get (xs : List (Nat × Nat × MemWidth × E)) (i j : Nat) :
+    ((extIndex xs)[i]?.getD ∅)[j]? = extByteAt xs i j := by
+  induction xs with
+  | nil => simp [extIndex, extByteAt]
+  | cons x xs ih =>
+    obtain ⟨r, o, w, v⟩ := x
+    change (((extIndex xs).alter r (fun old =>
+      some (putWord o v w.bytes.toNat (old.getD ∅))))[i]?.getD ∅)[j]? = _
+    rw [Std.HashMap.getElem?_alter, extByteAt]
+    by_cases h : r = i
+    · subst r
+      simp only [beq_self_eq_true, ↓reduceIte, Option.getD_some, putWord_get, ih, true_and]
+    · simp [h, ih]
+
+structure CellIndex where
+  stack : ByteWrites
+  heap : ByteWrites
+  input : ByteWrites
+  ext : ExtWrites
+  known : Std.HashMap Nat UInt8
+
+def St.index (σ : St) (known : List (Nat × UInt8)) : CellIndex :=
+  ⟨Log.index σ.stack, Log.index σ.heap, Log.index σ.input, extIndex σ.ext, byteIndex known⟩
+
+/-- Read one byte after selecting the region's log. `base = none` means
+    zero-initialized memory, otherwise the offset in the input space. -/
+def CellIndex.read (idx : CellIndex) (writes : ByteWrites) (base : Option Nat) (j : Nat) : E :=
+  match writes[j]? with
+  | some e => e
+  | none =>
+    match base with
+    | none => .k 0
+    | some b =>
+      match idx.known[b + j]? with
+      | some v => .k v.toUInt64
+      | none => .byte (b + j)
+
+def CellIndex.cell (idx : CellIndex) (extBase : Nat → Nat) (ro : Nat → Option UInt8) : Rgn → Nat → E
+  | .stack => idx.read idx.stack none
+  | .heap => idx.read idx.heap none
+  | .input => idx.read idx.input (some 0)
+  | .ext i => idx.read (idx.ext[i]?.getD ∅) (some (extBase i))
+  | .rodata => fun j => .k ((ro j).getD 0).toUInt64
+
+theorem St.index_cell (cx : Ctx) (σ : St) :
+    (σ.index cx.known).cell cx.extBase (fun j => (byteIndex cx.ro)[j]?) = σ.cell cx := by
+  funext r j
+  cases r <;> simp only [CellIndex.cell, CellIndex.read, St.index, Log.index_get, extIndex_get,
+    byteIndex_get, Nat.zero_add, St.cell, inputByte]
+  all_goals try rfl
+  case stack => cases Log.byteAt σ.stack j <;> rfl
+  case heap => cases Log.byteAt σ.heap j <;> rfl
+  case rodata => cases lookup cx.ro j <;> rfl
+  case ext i => cases extByteAt σ.ext i j <;> rfl
 
 theorem St.byte_rw (cx : Ctx) (σ : St) (r : Rgn) (hr : r ≠ .rodata) (j : Nat) :
     σ.byte cx r j = .ok (σ.cell cx r j) := by

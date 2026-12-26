@@ -1,4 +1,5 @@
 import Trjitt.AxiomGate
+import Std.Data.TreeMap.Lemmas
 import Trjitt.FastByteSlab
 import Trjitt.SbpfSem
 
@@ -259,10 +260,100 @@ structure Pending (σ : Type) where
   pos : Pos
   key : List Nat
 
-/-- Insert keeping the smallest position first; equal positions: newest first. -/
-def insert {σ : Type} (p : Pending σ) : List (Pending σ) → List (Pending σ)
-  | [] => [p]
-  | q :: r => if cmpKey p.key q.key == .gt then q :: insert p r else p :: q :: r
+/-- Pending states at a single position, newest first. The queue starts
+    as one stack at the empty key. After placement it holds one nonempty
+    bucket per position, ordered lexicographically by the tree. -/
+structure Work (σ : Type) where
+  size : Nat
+  buckets : Std.TreeMap (List Nat) (Pending σ × List (Pending σ))
+
+namespace Work
+variable {σ : Type}
+
+def empty : Work σ := ⟨0, ∅⟩
+
+def push (q : Work σ) (p : Pending σ) : Work σ :=
+  let tail := match q.buckets[p.key]? with
+    | none => []
+    | some (w, ws) => w :: ws
+  ⟨q.size + 1, q.buckets.insert p.key (p, tail)⟩
+
+/-- Replace one bucket after removing exactly one of its entries. -/
+def drop (q : Work σ) (key : List Nat) (rest : List (Pending σ)) : Work σ :=
+  ⟨q.size - 1, match rest with
+    | [] => q.buckets.erase key
+    | w :: ws => q.buckets.insert key (w, ws)⟩
+
+/-- Only collected once, at the transition from depth-first to ordered exploration. -/
+def items (q : Work σ) : List (Pending σ) :=
+  q.buckets.toList.flatMap fun (_, w, ws) => w :: ws
+
+instance : Membership (Pending σ) (Work σ) where
+  mem q p := ∃ k : List Nat, ∃ w ws, q.buckets[k]? = some (w, ws) ∧ p ∈ w :: ws
+
+theorem mem_items {q : Work σ} {p : Pending σ} (hp : p ∈ q) : p ∈ q.items := by
+  obtain ⟨k, w, ws, h, hp⟩ := hp
+  exact List.mem_flatMap.mpr ⟨(k, w, ws), Std.TreeMap.mem_toList_iff_getElem?_eq_some.mpr h, hp⟩
+
+/-- A reducible specification for kernel-evaluated analyses. Native runs
+    only descend the tree to the least key and look up its bucket. -/
+def top (q : Work σ) := q.buckets.toList.head?
+
+def topFast (q : Work σ) : Option (List Nat × Pending σ × List (Pending σ)) :=
+  q.buckets.minKey?.bind fun k => q.buckets[k]?.map (k, ·)
+
+@[csimp] theorem top_eq_fast : @top = @topFast := by
+  funext σ q
+  unfold top topFast
+  rw [Std.TreeMap.minKey?_eq_head?_keys, ← Std.TreeMap.map_fst_toList_eq_keys]
+  cases h : q.buckets.toList with
+  | nil => rfl
+  | cons e l =>
+    obtain ⟨k, v⟩ := e
+    have hk : q.buckets[k]? = some v :=
+      Std.TreeMap.mem_toList_iff_getElem?_eq_some.mp (by rw [h]; exact List.mem_cons_self)
+    simp [hk]
+
+theorem top_get {q : Work σ} {k : List Nat} {w : Pending σ} {ws : List (Pending σ)}
+    (h : q.top = some (k, w, ws)) : q.buckets[k]? = some (w, ws) :=
+  Std.TreeMap.mem_toList_iff_getElem?_eq_some.mp (List.mem_of_head? h)
+
+theorem no_min {q : Work σ} (h : q.top = none) (p : Pending σ) : p ∉ q := by
+  intro hp
+  have := mem_items hp
+  simp [items, List.head?_eq_none_iff.mp h] at this
+
+theorem mem_push (p : Pending σ) (q : Work σ) (x : Pending σ) (h : x = p ∨ x ∈ q) :
+    x ∈ q.push p := by
+  rcases h with rfl | ⟨k, w, ws, hk, hx⟩
+  · exact ⟨_, _, _, Std.TreeMap.getElem?_insert_self, List.mem_cons_self⟩
+  · by_cases he : p.key = k
+    · subst k
+      refine ⟨p.key, _, _, Std.TreeMap.getElem?_insert_self, List.mem_cons_of_mem _ ?_⟩
+      rwa [hk]
+    · refine ⟨k, w, ws, ?_, hx⟩
+      simp only [push, Std.TreeMap.getElem?_insert, Std.compare_eq_iff_eq, he, ↓reduceIte, hk]
+
+theorem mem_drop {q : Work σ} {k : List Nat} {w : Pending σ} {ws : List (Pending σ)}
+    (h : q.top = some (k, w, ws)) (x : Pending σ) (rest : List (Pending σ))
+    (hr : ∀ p ∈ w :: ws, p = x ∨ p ∈ rest) :
+    ∀ p ∈ q, p = x ∨ p ∈ q.drop k rest := by
+  rintro p ⟨i, y, ys, hi, hp⟩
+  by_cases he : k = i
+  · subst i
+    have hk : q.buckets[k]? = some (w, ws) := top_get h
+    rw [hk] at hi
+    cases hi
+    rcases hr _ hp with rfl | hm
+    · exact .inl rfl
+    · cases rest with
+      | nil => cases hm
+      | cons r rs => exact .inr ⟨k, r, rs, Std.TreeMap.getElem?_insert_self, hm⟩
+  · refine .inr ⟨i, y, ys, ?_, hp⟩
+    cases rest <;> simp only [drop, Std.TreeMap.getElem?_insert, Std.TreeMap.getElem?_erase,
+      Std.compare_eq_iff_eq, he, ↓reduceIte, hi]
+
+end Work
 
 /-- Remove the entry at index `i`. -/
 def takeAt {σ : Type} : Nat → List (Pending σ) → Option (Pending σ × List (Pending σ))
@@ -288,44 +379,45 @@ def best {σ : Type} (score : σ → Nat → Nat) (key : List Nat) :
 /-- Result of looking at the pending states on arrival at a join point. -/
 inductive Shuffle (σ : Type) where
   /-- Run the state. -/
-  | go (x : σ) (work : List (Pending σ))
+  | go (x : σ) (work : Work σ)
   /-- The state was joined into `x`: look again. -/
-  | again (x : σ) (work : List (Pending σ))
+  | again (x : σ) (work : Work σ)
   /-- An earlier position must run first. -/
-  | switch (x : σ) (pos : Pos) (work : List (Pending σ))
+  | switch (x : σ) (pos : Pos) (work : Work σ)
 
-def shuffle {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (tb : Tables) (x : σ) (pos : Pos) :
-    List (Pending σ) → Shuffle σ
-  | [] => .go x []
-  | w :: ws =>
+def shuffle {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (tb : Tables) (x : σ) (pos : Pos)
+    (work : Work σ) : Shuffle σ :=
+  match work.top with
+  | none => .go x work
+  | some (k, w, ws) =>
     let key := pos.key tb
     match cmpKey key w.key with
-    | .lt => .go x (w :: ws)
-    | .gt => .switch w.st w.pos (insert ⟨x, pos, key⟩ ws)
+    | .lt => .go x work
+    | .gt => .switch w.st w.pos ((work.drop k ws).push ⟨x, pos, key⟩)
     | .eq =>
       let live := (rd tb.live (M.pc x)).toUInt16
       let (n, bi, bs) := best (fun y lim => M.score live x y lim) key (w :: ws) 0 (0, 0, 1000000)
       if n > 0 && (bs == 0 || (n ≥ pol.soft && (bs < pol.dear || n ≥ pol.hard))) then
         match takeAt bi (w :: ws) with
-        | none => .go x (w :: ws)
+        | none => .go x work
         | some (q, rest) =>
           match M.join x q.st with
-          | none => .go x (w :: ws)
-          | some z => .again z rest
-      else .go x (w :: ws)
+          | none => .go x work
+          | some z => .again z (work.drop k rest)
+      else .go x work
 
 /-- Give every pending state its position and sort them. -/
-def placeAll {σ α ε : Type} (M : Machine σ α ε) : Tables → List (Pending σ) → Tables × List (Pending σ)
-  | tb, [] => (tb, [])
+def placeAll {σ α ε : Type} (M : Machine σ α ε) : Tables → List (Pending σ) → Tables × Work σ
+  | tb, [] => (tb, .empty)
   | tb, p :: ps =>
     let (tb, pos) := locate M.graph tb (M.sites p.st) (M.pc p.st)
     let (tb, ps) := placeAll M tb ps
-    (tb, insert ⟨p.st, pos, pos.key tb⟩ ps)
+    (tb, ps.push ⟨p.st, pos, pos.key tb⟩)
 
 /-- Explore from `x` and every pending state. `meet` says that `x` just arrived where paths may
     meet. `fuel` bounds steps, joins and switches together. -/
 def run {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) :
-    Nat → Tables → σ → Pos → Bool → List (Pending σ) → α → Except ε α
+    Nat → Tables → σ → Pos → Bool → Work σ → α → Except ε α
   | 0, _, x, _, _, _, _ => .error (M.outOfFuel x)
   | fuel + 1, tb, x, pos, true, work, a =>
     match shuffle M pol tb x pos work with
@@ -338,48 +430,30 @@ def run {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) :
     match M.step x a with
     | .error e => .error e
     | .ok (.done, a) =>
-      match work with
-      | [] => .ok a
-      | w :: ws => run M pol fuel tb w.st w.pos (!tb.isNone) ws a
+      match work.top with
+      | none => .ok a
+      | some (k, w, ws) => run M pol fuel tb w.st w.pos (!tb.isNone) (work.drop k ws) a
     | .ok (.one y, a) =>
       let (tb, pos, meet) := advance M.graph tb pos pc d (M.pc y) (M.depth y)
       run M pol fuel tb y pos meet work a
     | .ok (.two y z, a) =>
       if tb.isNone then
-        if work.length < pol.late then run M pol fuel tb y pos false (⟨z, pos, []⟩ :: work) a
+        if work.size < pol.late then run M pol fuel tb y pos false (work.push ⟨z, pos, []⟩) a
         else
           let (tb, pos) := locate M.graph (.zero M.graph.size) (M.sites y) (M.pc y)
-          let (tb, work) := placeAll M tb (⟨z, pos, []⟩ :: work)
+          let (tb, work) := placeAll M tb (⟨z, pos, []⟩ :: work.items)
           run M pol fuel tb y pos true work a
       else
         let (tb, pz) := advanceOther M.graph tb pos pc d (M.pc z) (M.depth z)
         let py := advanceArm tb pos (M.pc y)
-        run M pol fuel tb y py true (insert ⟨z, pz, pz.key tb⟩ work) a
+        run M pol fuel tb y py true (work.push ⟨z, pz, pz.key tb⟩) a
 
 /-- Explore from a single state. -/
 def explore {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (fuel : Nat) (x : σ) (a : α) :
     Except ε α :=
-  run M pol fuel .none x ⟨⟨[], M.pc x⟩, []⟩ false [] a
+  run M pol fuel .none x ⟨⟨[], M.pc x⟩, []⟩ false .empty a
 
 /-! ## 4. The induction principle -/
-
-theorem mem_insert {σ : Type} (p : Pending σ) : ∀ (l : List (Pending σ)) (q : Pending σ),
-    q = p ∨ q ∈ l → q ∈ insert p l
-  | [], q, h => by
-    rcases h with h | h
-    · subst h; exact List.mem_singleton.mpr rfl
-    · cases h
-  | r :: l, q, h => by
-    unfold insert
-    split
-    · rcases h with h | h
-      · exact List.mem_cons_of_mem _ (mem_insert p l q (Or.inl h))
-      · rcases List.mem_cons.mp h with h | h
-        · subst h; exact List.mem_cons_self
-        · exact List.mem_cons_of_mem _ (mem_insert p l q (Or.inr h))
-    · rcases h with h | h
-      · subst h; exact List.mem_cons_self
-      · exact List.mem_cons_of_mem _ h
 
 theorem placeAll_mem {σ α ε : Type} (M : Machine σ α ε) : ∀ (l : List (Pending σ)) (tb : Tables),
     ∀ p ∈ l, ∃ q ∈ (placeAll M tb l).2, q.st = p.st
@@ -387,9 +461,9 @@ theorem placeAll_mem {σ α ε : Type} (M : Machine σ α ε) : ∀ (l : List (P
   | x :: xs, tb, p, hp => by
     simp only [placeAll]
     rcases List.mem_cons.mp hp with hp | hp
-    · subst hp; exact ⟨_, mem_insert _ _ _ (Or.inl rfl), rfl⟩
+    · subst hp; exact ⟨_, Work.mem_push _ _ _ (Or.inl rfl), rfl⟩
     · obtain ⟨q, hq, he⟩ := placeAll_mem M xs _ p hp
-      exact ⟨q, mem_insert _ _ _ (Or.inr hq), he⟩
+      exact ⟨q, Work.mem_push _ _ _ (Or.inr hq), he⟩
 
 theorem takeAt_mem {σ : Type} : ∀ (i : Nat) (l rest : List (Pending σ)) (q : Pending σ),
     takeAt i l = some (q, rest) → ∀ p ∈ l, p = q ∨ p ∈ rest
@@ -413,39 +487,40 @@ theorem takeAt_mem {σ : Type} : ∀ (i : Nat) (l rest : List (Pending σ)) (q :
         · exact Or.inr (List.mem_cons_of_mem _ h)
 
 /-- All of `x` and the pending states satisfy `P`. -/
-def AllGood {σ : Type} (P : σ → Prop) (x : σ) (work : List (Pending σ)) : Prop :=
+def AllGood {σ : Type} (P : σ → Prop) (x : σ) (work : Work σ) : Prop :=
   P x ∧ ∀ p ∈ work, P p.st
 
 theorem shuffle_good {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (tb : Tables) (x : σ)
-    (pos : Pos) (work : List (Pending σ)) (P : σ → Prop)
+    (pos : Pos) (work : Work σ) (P : σ → Prop)
     (hjoin : ∀ x y z, M.join x y = some z → P z → P x ∧ P y) :
     (∀ y w, shuffle M pol tb x pos work = .go y w → AllGood P y w → AllGood P x work) ∧
     (∀ y w, shuffle M pol tb x pos work = .again y w → AllGood P y w → AllGood P x work) ∧
     (∀ y p w, shuffle M pol tb x pos work = .switch y p w → AllGood P y w → AllGood P x work) := by
-  cases work with
-  | nil =>
-    simp only [shuffle]
-    exact ⟨fun y w h hg => (by injection h with h1 h2; subst h1; subst h2; exact hg),
+  unfold shuffle
+  cases hm : work.top with
+  | none =>
+    exact ⟨fun y w h hg => (by cases h; exact hg),
       fun y w h => (by cases h), fun y p w h => (by cases h)⟩
-  | cons w ws =>
-    have hswitch : AllGood P w.st (insert ⟨x, pos, pos.key tb⟩ ws) → AllGood P x (w :: ws) := by
+  | some entry =>
+    obtain ⟨k, w, ws⟩ := entry
+    have hswitch : AllGood P w.st ((work.drop k ws).push ⟨x, pos, pos.key tb⟩) → AllGood P x work := by
       intro hg
-      refine ⟨hg.2 ⟨x, pos, pos.key tb⟩ (mem_insert _ _ _ (Or.inl rfl)), fun p hp => ?_⟩
-      rcases List.mem_cons.mp hp with hp | hp
+      refine ⟨hg.2 ⟨x, pos, pos.key tb⟩ (Work.mem_push _ _ _ (Or.inl rfl)), fun p hp => ?_⟩
+      rcases Work.mem_drop hm w ws (fun _ h => List.mem_cons.mp h) p hp with hp | hp
       · subst hp; exact hg.1
-      · exact hg.2 p (mem_insert _ _ _ (Or.inr hp))
+      · exact hg.2 p (Work.mem_push _ _ _ (Or.inr hp))
     have htake : ∀ i q rest z, takeAt i (w :: ws) = some (q, rest) → M.join x q.st = some z →
-        AllGood P z rest → AllGood P x (w :: ws) := by
+        AllGood P z (work.drop k rest) → AllGood P x work := by
       intro i q rest z ht hj hg
       obtain ⟨hx, hq⟩ := hjoin _ _ _ hj hg.1
       refine ⟨hx, fun p hp => ?_⟩
-      rcases takeAt_mem i _ _ _ ht p hp with h | h
+      rcases Work.mem_drop hm q rest (takeAt_mem i _ _ _ ht) p hp with h | h
       · subst h; exact hq
       · exact hg.2 p h
-    have hgo : ∀ y v, Shuffle.go x (w :: ws) = Shuffle.go y v → AllGood P y v →
-        AllGood P x (w :: ws) := by
+    have hgo : ∀ y v, Shuffle.go x work = Shuffle.go y v → AllGood P y v →
+        AllGood P x work := by
       intro y v h hg; injection h with h1 h2; subst h1; subst h2; exact hg
-    simp only [shuffle]
+    dsimp only
     refine ⟨fun y v h hg => ?_, fun y v h hg => ?_, fun y p v h hg => ?_⟩
     · split at h
       · exact hgo y v h hg
@@ -494,7 +569,7 @@ theorem run_good' {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : 
     (hstep : ∀ x a o a', M.step x a = .ok (o, a') → ∀ r, le a' r → (∀ y ∈ o.succs, Good r y) →
       le a r ∧ Good r x)
     (hjoin : ∀ x y z, M.join x y = some z → ∀ r, Good r z → Good r x ∧ Good r y) :
-    ∀ (fuel : Nat) (tb : Tables) (x : σ) (pos : Pos) (meet : Bool) (work : List (Pending σ))
+    ∀ (fuel : Nat) (tb : Tables) (x : σ) (pos : Pos) (meet : Bool) (work : Work σ)
       (a r : α), run M pol fuel tb x pos meet work a = .ok r →
       le a r ∧ AllGood (Good r) x work := by
   intro fuel
@@ -523,14 +598,15 @@ theorem run_good' {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : 
       · cases h
       · rename_i a' hs
         split at h
-        · injection h with h; subst h
+        · rename_i hm
+          injection h with h; subst h
           obtain ⟨g1, g2⟩ := hstep _ _ _ _ hs _ (hrefl _) (fun y hy => by cases hy)
-          exact ⟨g1, g2, fun p hp => by cases hp⟩
-        · rename_i w ws
+          exact ⟨g1, g2, fun p hp => absurd hp (Work.no_min hm p)⟩
+        · rename_i k w ws hm
           have := ih _ _ _ _ _ _ _ h
           obtain ⟨g1, g2⟩ := hstep _ _ _ _ hs _ this.1 (fun y hy => by cases hy)
           refine ⟨g1, g2, fun p hp => ?_⟩
-          rcases List.mem_cons.mp hp with hp | hp
+          rcases Work.mem_drop hm w ws (fun _ h => List.mem_cons.mp h) p hp with hp | hp
           · subst hp; exact this.2.1
           · exact this.2.2 p hp
       · rename_i y a' hs
@@ -550,17 +626,17 @@ theorem run_good' {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : 
         split at h
         · split at h
           · have := ih _ _ _ _ _ _ _ h
-            exact fin this.1 this.2.1 (this.2.2 _ List.mem_cons_self)
-              (fun p hp => this.2.2 p (List.mem_cons_of_mem _ hp))
+            exact fin this.1 this.2.1 (this.2.2 _ (Work.mem_push _ _ _ (Or.inl rfl)))
+              (fun p hp => this.2.2 p (Work.mem_push _ _ _ (Or.inr hp)))
           · have := ih _ _ _ _ _ _ _ h
-            have hall : ∀ p ∈ (⟨z, _, []⟩ :: work : List (Pending σ)), Good r p.st := fun p hp => by
+            have hall : ∀ p ∈ (⟨z, _, []⟩ :: work.items : List (Pending σ)), Good r p.st := fun p hp => by
               obtain ⟨q, hq, he⟩ := placeAll_mem M _ _ p hp
               rw [← he]; exact this.2.2 q hq
             exact fin this.1 this.2.1 (hall _ List.mem_cons_self)
-              (fun p hp => hall p (List.mem_cons_of_mem _ hp))
+              (fun p hp => hall p (List.mem_cons_of_mem _ (Work.mem_items hp)))
         · have := ih _ _ _ _ _ _ _ h
-          exact fin this.1 this.2.1 (this.2.2 _ (mem_insert _ _ _ (Or.inl rfl)))
-            (fun p hp => this.2.2 p (mem_insert _ _ _ (Or.inr hp)))
+          exact fin this.1 this.2.1 (this.2.2 _ (Work.mem_push _ _ _ (Or.inl rfl)))
+            (fun p hp => this.2.2 p (Work.mem_push _ _ _ (Or.inr hp)))
 
 /-- `run_good'` when steps increase the accumulator by themselves. -/
 theorem run_good {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : α → α → Prop)
@@ -570,7 +646,7 @@ theorem run_good {σ α ε : Type} (M : Machine σ α ε) (pol : Policy) (le : �
     (hstep : ∀ x a o a', M.step x a = .ok (o, a') → ∀ r, le a' r → (∀ y ∈ o.succs, Good r y) →
       Good r x)
     (hjoin : ∀ x y z, M.join x y = some z → ∀ r, Good r z → Good r x ∧ Good r y) :
-    ∀ (fuel : Nat) (tb : Tables) (x : σ) (pos : Pos) (meet : Bool) (work : List (Pending σ))
+    ∀ (fuel : Nat) (tb : Tables) (x : σ) (pos : Pos) (meet : Bool) (work : Work σ)
       (a r : α), run M pol fuel tb x pos meet work a = .ok r →
       le a r ∧ AllGood (Good r) x work :=
   run_good' M pol le Good hrefl htrans hnote

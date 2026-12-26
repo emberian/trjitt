@@ -20,7 +20,7 @@ the lamports and data it was serialized with (`never_writes_serialized_account`)
 namespace Trjitt.Analysis
 
 open Trjitt.Sbpf Trjitt.Ir.SlotSpec
-open Trjitt.SvmSyscalls (SolanaAccountInput serializeSolanaInput serializeSolanaInputWithSlack)
+open Trjitt.SvmSyscalls (SolanaAccountInput serializeSolanaInput serializeSolanaInputWithSlack rentOffset)
 
 /-- Marker of input position `p`: non-zero on account payload bytes and on instruction bytes
     past the first `known`. -/
@@ -41,6 +41,95 @@ theorem shapeMask_get! (accts : Array SolanaAccountInput) (ix : ByteArray) (know
   show ((Array.range n).map (shapeMaskByte accts ix known))[i]! = _
   rw [getElem!_pos _ i (by rw [Array.size_map, Array.size_range]; exact hi)]
   rw [Array.getElem_map, Array.getElem_range]
+
+/- The buffer is owned by the loop. The same duplicate decision determines the
+   payload and the next record offset. fillBytes clips to the requested size,
+   including when n ends in the middle of a record. -/
+private def maskLoop (a : Array SolanaAccountInput) (ix : ByteArray) (known : Nat) :
+    Nat → Nat → Nat → ByteArray → ByteArray
+  | 0, _, off, b => markRange b (off + 8 + known) (ix.size - known)
+  | k + 1, i, off, b =>
+    match dupIdx a i with
+    | some _ => maskLoop a ix known k (i + 1) (off + 8) b
+    | none =>
+      let len := a[i]!.data.size
+      let b := markRange b (off + 8) 72
+      let b := markRange b (off + 88) len
+      maskLoop a ix known k (i + 1) (off + (rentOffset 0 len 10240 + 8)) b
+
+def shapeMaskFast (a : Array SolanaAccountInput) (ix : ByteArray) (known n : Nat) : ByteArray :=
+  maskLoop a ix known a.size 0 8 (zeroByteArray n)
+
+private def payloadBefore (a : Array SolanaAccountInput) (i p : Nat) : Prop :=
+  ∃ j, j < i ∧ dupIdx a j = none ∧
+    ((acctOff 10240 a j + 8 ≤ p ∧ p < acctOff 10240 a j + 80) ∨
+     (acctOff 10240 a j + 88 ≤ p ∧ p < acctOff 10240 a j + 88 + a[j]!.data.size))
+
+private theorem payload_succ (a : Array SolanaAccountInput) (i p : Nat) :
+    payloadBefore a (i + 1) p ↔ payloadBefore a i p ∨
+      (dupIdx a i = none ∧
+        ((acctOff 10240 a i + 8 ≤ p ∧ p < acctOff 10240 a i + 80) ∨
+         (acctOff 10240 a i + 88 ≤ p ∧ p < acctOff 10240 a i + 88 + a[i]!.data.size))) := by
+  constructor
+  · rintro ⟨j, hj, h⟩
+    rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hj) with hj | rfl
+    · exact .inl ⟨j, hj, h⟩
+    · exact .inr h
+  · rintro (⟨j, hj, h⟩ | h)
+    · exact ⟨j, by omega, h⟩
+    · exact ⟨i, by omega, h⟩
+
+open scoped Classical in
+private theorem maskLoop_eq (a : Array SolanaAccountInput) (ix : ByteArray) (known n k i : Nat)
+    (b : ByteArray) (hi : i + k = a.size) (hs : b.size = n)
+    (hb : ∀ p < n, b.get! p = if payloadBefore a i p then 1 else 0) :
+    maskLoop a ix known k i (acctOff 10240 a i) b = shapeMask a ix known n := by
+  classical
+  induction k generalizing i b with
+  | zero =>
+    simp only [Nat.add_zero] at hi
+    subst i
+    rw [maskLoop]
+    apply ByteArray.ext_getElem
+    · rw [markRange_size, hs, shapeMask_size]
+    · intro p h1 h2
+      let m := markRange b (acctOff 10240 a a.size + 8 + known) (ix.size - known)
+      have e₁ : m.get! p = m[p] := getElem!_pos m.data p h1
+      have e₂ : (shapeMask a ix known n).get! p = (shapeMask a ix known n)[p] :=
+        getElem!_pos (shapeMask a ix known n).data p h2
+      change m[p] = _
+      rw [← e₁, ← e₂]
+      unfold m
+      have hp : p < n := by rw [shapeMask_size] at h2; exact h2
+      rw [shapeMask_get! _ _ _ _ _ hp]
+      unfold markRange shapeMaskByte ixOff ixLenOff
+      rw [fill_get!, hs, hb p hp]
+      have he : InAcctPayload 10240 a p ↔ payloadBefore a a.size p := Iff.rfl
+      simp only [he, hp, and_true]
+      by_cases h : payloadBefore a a.size p
+      · simp [h]
+      · simp only [h, false_or, ↓reduceIte]
+        split <;> split <;> first | rfl | omega
+  | succ k ih =>
+    rw [maskLoop]
+    cases hd : dupIdx a i with
+    | some j =>
+      have he := ih (i + 1) b (by omega) hs (fun p hp => by
+        simp only [payload_succ, hd, reduceCtorEq, false_and, or_false, hb p hp])
+      simpa only [acctOff, recSize, hd] using he
+    | none =>
+      let b' := markRange (markRange b (acctOff 10240 a i + 8) 72)
+        (acctOff 10240 a i + 88) a[i]!.data.size
+      have he := ih (i + 1) b' (by omega) (by simp only [b', markRange_size, hs]) (fun p hp => by
+        simp only [b', payload_succ, hd, true_and, markRange, fill_get!,
+          SvmSyscalls.fillBytes_size, hs, hb p hp]
+        grind)
+      simpa only [acctOff, recSize, hd, Nat.add_assoc] using he
+
+@[csimp] theorem shapeMask_eq_fast : shapeMask = shapeMaskFast := by
+  funext a ix known n
+  exact (maskLoop_eq a ix known n a.size 0 _ (Nat.zero_add _) (zeroByteArray_size n)
+    (fun p _ => by simp [payloadBefore, zeroByteArray_get!])).symm
 
 /-- The entry shape of the serialized call `(pid, accts, ix)` on top of the non-input state
     `base` (registers, pc, stack, heap, rodata), with the first `known` instruction bytes

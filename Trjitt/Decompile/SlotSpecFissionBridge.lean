@@ -361,6 +361,62 @@ def view (b : ByteArray) : FissionCert.Mem := fun a => b.get! a
 theorem readM_view (b : ByteArray) (a : Nat) (w : MemWidth) : readM (view b) a w = readInput b w a := by
   rw [Sym.readInput_window b w a]; rfl
 
+/-- Sparse interpretation of the logical image. Last region wins even on
+    overlapping layouts. Gaps and out-of-bounds probes both read zero. -/
+def sparseByte (m : GuestMem) (k : Nat) : Nat → UInt8
+  | 0 => if k < m.input.data.size then m.input.data.get! k else 0
+  | n + 1 =>
+    let b := baseOf m n
+    let r := m.extRegions[n]!
+    if b ≤ k ∧ k < b + r.data.size then r.data.get! (k - b) else sparseByte m k n
+
+def sparse (m : GuestMem) : FissionCert.Mem := fun k => sparseByte m k m.extRegions.size
+
+theorem sparse_eq (m : GuestMem) : sparse m = view (flat m) := by
+  funext k
+  have aux : ∀ n, sparseByte m k n = pick m k n ∧ (endOf m n ≤ k → pick m k n = 0) := by
+    intro n
+    induction n with
+    | zero =>
+      simp only [sparseByte, pick, endOf]
+      by_cases h : k < m.input.data.size
+      · exact ⟨ite_eq_left h, fun hn => by omega⟩
+      · simp [h, get!_oob _ _ h]
+    | succ n ih =>
+      simp only [sparseByte, pick, endOf, ih.1]
+      refine ⟨trivial, fun h => ?_⟩
+      rw [ite_eq_right (by omega)]
+      exact ih.2 (by omega)
+  change sparseByte m k _ = (flat m).get! k
+  rw [(aux _).1]
+  by_cases h : k < endOf m m.extRegions.size
+  · exact (flat_get! m h).symm
+  · rw [(aux _).2 (by omega), get!_oob]
+    show ¬ k < ((Array.range _).map _).size
+    rw [Array.size_map, Array.size_range]
+    exact h
+
+/-- The leaf expressions have no free variables. Only byte and word
+    reads depend on the representation of the input. -/
+private def evalAt (ver : Version) (M : FissionCert.Mem) : Sym.E → UInt64
+  | .k v => v
+  | .var _ => 0
+  | .byte j => (M j).toUInt64
+  | .bsel i e => (evalAt ver M e >>> (8 * i).toUInt64) &&& 255
+  | .cat w a b c d e f g h =>
+    readInput (Sym.window (evalAt ver M a).toUInt8 (evalAt ver M b).toUInt8
+      (evalAt ver M c).toUInt8 (evalAt ver M d).toUInt8 (evalAt ver M e).toUInt8
+      (evalAt ver M f).toUInt8 (evalAt ver M g).toUInt8 (evalAt ver M h).toUInt8) w 0
+  | .alu w32 imm op a b => (Sym.evalAlu ver w32 imm op (evalAt ver M a) (evalAt ver M b)).getD 0
+  | .endian kind e => evalEndian kind (evalAt ver M e)
+  | .rd w o => readM M o w
+
+private theorem evalAt_eq (p : VerifiedProgram) (st : VmState) :
+    evalAt p.version (sparse st.mem) = Sym.E.eval (envOf p st) := by
+  rw [sparse_eq]
+  funext e
+  induction e <;> simp only [evalAt, Sym.E.eval, envOf, readM_view, *] <;> rfl
+
 def sext (ver : Version) : UnOp := if ver.explicitSignExt then .zext32 else .sext32
 
 /-- An operation of the executor as one of the tree. -/
@@ -647,6 +703,96 @@ def Leaf.finish (env : SlotEnv) (p : VerifiedProgram) (L : Leaf) (st : VmState) 
       input := render ρ st.mem.input (L.final.cell cx .input)
       extRegions := (Array.range st.mem.extRegions.size).map fun i => render ρ (st.mem.extRegions[i]!) (L.final.cell cx (.ext i)) } }
 
+/- Build the known index directly from physical bytes. Inserting right to
+   left also works on deliberately overlapping, unchecked templates. -/
+private def addKnown (mk data : ByteArray) (b : Nat) :
+    Nat → Std.HashMap Nat UInt8 → Std.HashMap Nat UInt8
+  | 0, m => m
+  | j + 1, m => addKnown mk data b j (if mk.get! j == 0 then m.insert (b + j) (data.get! j) else m)
+
+private theorem addKnown_eq (mk data : ByteArray) (b : Nat) (xs : List (Nat × UInt8)) :
+    addKnown mk data b data.size (Sym.byteIndex xs) = Sym.byteIndex (knownOf mk data b ++ xs) := by
+  unfold knownOf
+  generalize data.size = n
+  induction n generalizing xs with
+  | zero => simp [addKnown]
+  | succ n ih =>
+    rw [addKnown, List.range_succ, List.filter_append, List.map_append, List.append_assoc]
+    by_cases h : mk.get! n == 0
+    · rw [ite_eq_left h]
+      simpa only [List.filter_cons, h, ↓reduceIte, List.filter_nil, List.map_cons, List.map_nil,
+        List.cons_append, List.nil_append, Sym.byteIndex, List.foldr_cons] using ih ((b + n, data.get! n) :: xs)
+    · simp [h, ih]
+
+private def knownIndex (env : SlotEnv) : Std.HashMap Nat UInt8 :=
+  let m := env.template.mem
+  let ext := (List.range m.extRegions.size).foldr (fun i acc =>
+    let data := m.extRegions[i]!.data
+    addKnown env.marks.ext[i]! data (baseOf m i) data.size acc) ∅
+  addKnown env.marks.input m.input.data 0 m.input.data.size ext
+
+private theorem knownIndex_eq (env : SlotEnv) (p : VerifiedProgram) :
+    knownIndex env = Sym.byteIndex (ctxOf env p).known := by
+  let m := env.template.mem
+  have aux : ∀ is : List Nat, is.foldr (fun i acc =>
+      let data := m.extRegions[i]!.data
+      addKnown env.marks.ext[i]! data (baseOf m i) data.size acc) (∅ : Std.HashMap Nat UInt8) =
+      Sym.byteIndex (is.flatMap fun i => knownOf env.marks.ext[i]! m.extRegions[i]!.data (baseOf m i)) := by
+    intro is
+    induction is with
+    | nil => rfl
+    | cons i is ih => rw [List.foldr_cons, ih, List.flatMap_cons]; exact addKnown_eq _ _ _ _
+  unfold knownIndex
+  dsimp only
+  rw [aux, addKnown_eq]
+  rfl
+
+private def renderAt (eval : Sym.E → UInt64) (r : MemRegion) (cell : Nat → Sym.E) : MemRegion :=
+  { r with data := ⟨Array.ofFn (n := r.data.size) fun j => (eval (cell j.val)).toUInt8⟩ }
+
+private theorem renderAt_eq (ρ : Sym.Env) : renderAt (Sym.E.eval ρ) = render ρ := by
+  funext r cell
+  have he : (Array.ofFn (n := r.data.size) fun j => ((cell j.val).eval ρ).toUInt8) =
+      (Array.range r.data.size).map fun j => ((cell j).eval ρ).toUInt8 := by
+    apply Array.ext
+    · simp
+    · intro i h₁ h₂; rw [Array.getElem_ofFn, Array.getElem_map, Array.getElem_range]
+  simp only [renderAt, render, he]
+
+/-- Finish uses only writable cells. No construction of code, rodata or
+    the dense input space; each log is indexed once for the whole leaf. -/
+def Leaf.finishFast (env : SlotEnv) (p : VerifiedProgram) (L : Leaf) (st : VmState) : VmState :=
+  let idx : Sym.CellIndex := ⟨Sym.Log.index L.final.stack, Sym.Log.index L.final.heap,
+    Sym.Log.index L.final.input, Sym.extIndex L.final.ext, knownIndex env⟩
+  let cell := idx.cell (fun i => if i < env.template.mem.extRegions.size then baseOf env.template.mem i else 0)
+    (fun _ => none)
+  let eval := evalAt p.version (sparse st.mem)
+  { st with
+    regs := L.final.regs.map eval
+    pc := L.final.pc
+    cu := Int64.ofInt (st.cu.toInt - L.final.used)
+    frames := #[]
+    mem := {
+      rodata := st.mem.rodata
+      stack := renderAt eval st.mem.stack (cell .stack)
+      heap := renderAt eval st.mem.heap (cell .heap)
+      input := renderAt eval st.mem.input (cell .input)
+      extRegions := (Array.range st.mem.extRegions.size).map fun i =>
+        renderAt eval st.mem.extRegions[i]! (cell (.ext i)) } }
+
+@[csimp] theorem Leaf.finish_eq_fast : Leaf.finish = Leaf.finishFast := by
+  funext env p L st
+  have he : (fun i => if i < env.template.mem.extRegions.size then baseOf env.template.mem i else 0) =
+      (ctxOf env p).extBase := by
+    funext i
+    split
+    · exact (ctxOf_extBase env p ‹_›).symm
+    · rename_i h
+      simp [Sym.Ctx.extBase, ctxOf, Array.getElem?_eq_none (Nat.le_of_not_gt h)]
+  simp only [Leaf.finishFast, Leaf.finish, evalAt_eq, renderAt_eq, he, knownIndex_eq env p,
+    ← Sym.St.index_cell (ctxOf env p) L.final]
+  rfl
+
 theorem render_eq {ρ : Sym.Env} {r s : MemRegion} {cell : Nat → Sym.E} (hv : s.vaddr = r.vaddr) (hz : s.data.size = r.data.size)
     (hw : s.writable = r.writable) (hb : ∀ j, j < r.data.size → s.data.get! j = ((cell j).eval ρ).toUInt8) : render ρ r cell = s := by
   have hd : (render ρ r cell).data = s.data := by
@@ -745,22 +891,39 @@ def HybridPlan.check (H : HybridPlan) (c : SyscallCfg) (allow : UInt32 → Bool)
   entryOk H.env && H.leaves.all (Leaf.ok H.env p) &&
   chkTree (H.leafOk p.version) H.tree (H.tape.consts.map fun x => some (.k x)) []
 
+/-- One shared residual per plan/program pair. The thunk is forced on the
+    first funded miss. Its type ties the cache to the exact resume PC. -/
+structure HybridPlan.Prepared (H : HybridPlan) (P : PackedIrProg) where
+  residual : Thunk PackedIrProg
+  correct : residual.get = pruneResumeBase P H.pre.resumePc
+
+def HybridPlan.prepare (H : HybridPlan) (P : PackedIrProg) : H.Prepared P :=
+  ⟨Thunk.mk fun _ => pruneResumeBase P H.pre.resumePc, rfl⟩
+
 /-- Behind the prefix, the pruned program; without the units for the prefix, the program. -/
-def HybridPlan.rest (H : HybridPlan) (P : PackedIrProg) (sys : SyscallHandler) (f : Nat) (st : VmState) : StepOutcome :=
+def HybridPlan.Prepared.rest {H : HybridPlan} {P : PackedIrProg} (R : H.Prepared P)
+    (sys : SyscallHandler) (f : Nat) (st : VmState) : StepOutcome :=
   if (H.pre.cuCost : Int) ≤ st.cu.toInt then
-    packedSemantics.runFuel (pruneResumeBase P H.pre.resumePc) sys f (H.pre.apply st (Int64.ofInt (st.cu.toInt - H.pre.cuCost)))
+    packedSemantics.runFuel R.residual.get sys f (H.pre.apply st (Int64.ofInt (st.cu.toInt - H.pre.cuCost)))
   else packedSemantics.runFuel P sys (H.pre.steps + f) st
+
+def HybridPlan.rest (H : HybridPlan) (P : PackedIrProg) : SyscallHandler → Nat → VmState → StepOutcome :=
+  (H.prepare P).rest
 
 /-- The leaf a call ends in, when the tree holds it and the units reach. -/
 def HybridPlan.hit (H : HybridPlan) (Ps : Array Prog) (st : VmState) : Option Nat :=
-  (runTree Ps H.tape (view (flat st.mem)) H.tree { vals := H.tape.consts }).bind fun q =>
+  (runTree Ps H.tape (sparse st.mem) H.tree { vals := H.tape.consts }).bind fun q =>
     if ((H.leaves.getD q.1 default).final.used : Int) ≤ st.cu.toInt then some q.1 else none
 
 /-- **The run of a call that the environment describes**, with fuel `f` behind the prefix. -/
-def HybridPlan.exec (H : HybridPlan) (P : PackedIrProg) (p : VerifiedProgram) (Ps : Array Prog) (sys : SyscallHandler) (f : Nat) (st : VmState) : StepOutcome :=
+def HybridPlan.Prepared.exec {H : HybridPlan} {P : PackedIrProg} (R : H.Prepared P)
+    (p : VerifiedProgram) (Ps : Array Prog) (sys : SyscallHandler) (f : Nat) (st : VmState) : StepOutcome :=
   match H.hit Ps st with
   | some i => .halt .ok ((H.leaves.getD i default).finish H.env p st)
-  | none => H.rest P sys f st
+  | none => R.rest sys f st
+
+def HybridPlan.exec (H : HybridPlan) (P : PackedIrProg) :=
+  (H.prepare P).exec
 
 /-- `P` does what `p` does. -/
 def Refines (P : PackedIrProg) (p : VerifiedProgram) (sys : SyscallHandler) : Prop :=
@@ -856,10 +1019,10 @@ theorem hybridSemisym_exec_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M :
     OutcomeObsEq (H.exec P p Ps sys f st) (runFuel p sys (H.pre.steps + f) st) := by
   simp only [HybridPlan.check, Bool.and_eq_true] at hH
   obtain ⟨⟨⟨hpre, hok⟩, hleaves⟩, htree⟩ := hH
-  unfold HybridPlan.exec
+  unfold HybridPlan.exec HybridPlan.Prepared.exec
   split
   rotate_left
-  · unfold HybridPlan.rest
+  · rw [HybridPlan.Prepared.rest, HybridPlan.Prepared.correct]
     split
     · rename_i hcu
       split at hpre
@@ -872,6 +1035,7 @@ theorem hybridSemisym_exec_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M :
     · exact hP _ _
   · rename_i i hhit
     unfold HybridPlan.hit at hhit
+    rw [sparse_eq] at hhit
     rw [Option.bind_eq_some_iff] at hhit
     obtain ⟨⟨i', r⟩, hr, hhit⟩ := hhit
     split at hhit
@@ -910,7 +1074,7 @@ theorem HybridPlan.exec_miss {H : HybridPlan} {Ps : Array Prog} {st : VmState} (
     (P : PackedIrProg) (p : VerifiedProgram) (sys : SyscallHandler) (f : Nat) :
     H.exec P p Ps sys f st = packedSemantics.runFuel (pruneResumeBase P H.pre.resumePc) sys f
       (H.pre.apply st (Int64.ofInt (st.cu.toInt - H.pre.cuCost))) := by
-  unfold HybridPlan.exec HybridPlan.rest
+  unfold HybridPlan.exec HybridPlan.Prepared.exec HybridPlan.Prepared.rest
   rw [h]
   exact ite_eq_left hcu
 
@@ -956,15 +1120,24 @@ theorem guards_sound {env : SlotEnv} {st : VmState} (h : guards env st = true) :
     subst r1 r2 r3; rfl
 
 /-- **Any call**: the plan where its guards hold, the program where not. -/
-def HybridPlan.run (H : HybridPlan) (P : PackedIrProg) (p : VerifiedProgram) (Ps : Array Prog) (sys : SyscallHandler) (f : Nat) (st : VmState) : StepOutcome :=
-  if guards H.env st then H.exec P p Ps sys f st else packedSemantics.runFuel P sys (H.pre.steps + f) st
+def HybridPlan.Prepared.run {H : HybridPlan} {P : PackedIrProg} (R : H.Prepared P)
+    (p : VerifiedProgram) (Ps : Array Prog) (sys : SyscallHandler) (f : Nat) (st : VmState) : StepOutcome :=
+  if guards H.env st then R.exec p Ps sys f st else packedSemantics.runFuel P sys (H.pre.steps + f) st
+
+def HybridPlan.run (H : HybridPlan) (P : PackedIrProg) :=
+  (H.prepare P).run
+
+theorem HybridPlan.Prepared.run_eq {H : HybridPlan} {P : PackedIrProg} (R : H.Prepared P) :
+    R.run = H.run P := by
+  funext p Ps sys f st
+  simp only [HybridPlan.run, Prepared.run, Prepared.exec, Prepared.rest, Prepared.correct]
 
 /-- **Any call ends as the program ends it.** -/
 theorem hybridSemisym_run_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {P : PackedIrProg} {p : VerifiedProgram} {H : HybridPlan}
     (hH : H.check c allow M P p = true) {sys : SyscallHandler} (hh : HostOk c allow M p sys) (hP : Refines P p sys) (Ps : Array Prog) (st : VmState)
     {f : Nat} (hf : H.fuel ≤ H.pre.steps + f) :
     OutcomeObsEq (H.run P p Ps sys f st) (runFuel p sys (H.pre.steps + f) st) := by
-  unfold HybridPlan.run
+  unfold HybridPlan.run HybridPlan.Prepared.run
   split
   · rename_i hg; exact hybridSemisym_exec_sound hH hh hP Ps (guards_sound hg) hf
   · exact hP _ _
@@ -981,6 +1154,15 @@ structure Marshal (τ O : Type) where
   leave : τ → BankState → StepOutcome → BankState × O
   leave_obs : ∀ t b o o', OutcomeObsEq o o' → leave t b o = leave t b o'
 
+/-- Bind the residual before constructing the per-transaction function.
+    Returning the fission record keeps preparation outside the closure even
+    after the compiler eta-expands function-valued declarations. -/
+def HybridPlan.batchFission (H : HybridPlan) (P : PackedIrProg) (p : VerifiedProgram)
+    (Ps : Array Prog) (sys : SyscallHandler) (f : Nat) (K : Marshal τ O) (L : Acc A)
+    (failed : O → Bool) (hotKeys : List Pubkey) :=
+  let R := H.prepare P
+  closureFission L (fun t b => some (K.leave t b (R.run p Ps sys f (K.enter t b)))) failed hotKeys
+
 /-- **A batch on shared accounts.** Phase 1 leaves for each transaction the plan's run as a function of the shared value, phase 2 passes that value
 through the transactions in their order, and each run ends at a leaf, in the pruned program behind the prefix, or in the program, as its own bytes say.
 The bank and the outcomes are those of the transactions executed one after another by the program. -/
@@ -993,8 +1175,9 @@ theorem hybridSemisym_batch_fission_sound {c : SyscallCfg} {allow : UInt32 → B
     (hdisj : txs.Pairwise fun a b => ∀ k, S.writes a k = true → S.reads b k = true → L.keys k = true) :
     seqExec S bank0 txs =
       fissionBatchExec S L Acc.none DeltaAlg.none
-        (closureFission L (fun t b => some (K.leave t b (H.run P p Ps sys f (K.enter t b)))) failed hotKeys)
+        (H.batchFission P p Ps sys f K L failed hotKeys)
         (onLensB L wfL hotKeys bank0) (fun _ _ => true) bank0 txs := by
+  unfold HybridPlan.batchFission
   refine closure_fission_batch_sound S L _ failed hotKeys wfL bank0 txs hwfL hkeys hdisj fun t _ s r hr => ?_
   cases hr
   rw [hS]

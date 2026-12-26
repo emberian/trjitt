@@ -500,6 +500,80 @@ def Frame.image (f : Frame) (M : Mem) : ByteArray :=
     | some a => M a
     | none => f.base.get! j.val⟩
 
+/- Apply the last span first, so the first matching span still wins even
+   for unordered, overlapping frames. Clip before iterating a span. -/
+private def copySpan (M : Mem) (s : Span) : Nat → ByteArray → ByteArray
+  | 0, b => b
+  | k + 1, b => copySpan M s k (b.set! (s.off + k) (M (s.at' + k)))
+
+private theorem copySpan_size (M : Mem) (s : Span) (k : Nat) (b : ByteArray) :
+    (copySpan M s k b).size = b.size := by
+  induction k generalizing b with
+  | zero => rfl
+  | succ k ih => rw [copySpan, ih, ByteArray.size_set!]
+
+private theorem copySpan_get (M : Mem) (s : Span) (k : Nat) (b : ByteArray) (j : Nat)
+    (hj : j < b.size) (hk : j < (copySpan M s k b).size) :
+    (copySpan M s k b)[j] =
+      if s.off ≤ j ∧ j < s.off + k then M (s.at' + (j - s.off)) else b[j] := by
+  induction k generalizing b with
+  | zero => rw [ite_eq_right (by omega)]; rfl
+  | succ k ih =>
+    simp only [copySpan] at hk ⊢
+    rw [ih _ (by rw [ByteArray.size_set!]; exact hj) hk]
+    have e : ∀ (i : Nat) (v : UInt8) (hi : j < (b.set! i v).size),
+        (b.set! i v)[j] = if i = j then v else b[j] := by
+      intro i v hi
+      exact Array.getElem_setIfInBounds (xs := b.data) (i := i) (a := v) hj
+    rw [e]
+    by_cases h : s.off + k = j
+    · subst j
+      rw [ite_eq_right (by omega), ite_eq_left rfl, ite_eq_left (by omega), Nat.add_sub_cancel_left]
+    · rw [ite_eq_right h]
+      split <;> split <;> first | rfl | omega
+
+private def paint (M : Mem) (s : Span) (b : ByteArray) : ByteArray :=
+  copySpan M s (min s.len (b.size - s.off)) b
+
+private theorem paint_size (M : Mem) (ss : List Span) (b : ByteArray) :
+    (ss.foldr (paint M) b).size = b.size := by
+  induction ss with
+  | nil => rfl
+  | cons s ss ih => rw [List.foldr_cons, paint, copySpan_size, ih]
+
+private theorem paint_get (M : Mem) (ss : List Span) (b : ByteArray) (j : Nat)
+    (hj : j < b.size) (hk : j < (ss.foldr (paint M) b).size) :
+    (ss.foldr (paint M) b)[j] =
+      match ss.find? (fun s => s.off ≤ j ∧ j < s.off + s.len) with
+      | some s => M (s.at' + (j - s.off))
+      | none => b.get! j := by
+  induction ss with
+  | nil => exact (getElem!_pos b.data j hj).symm
+  | cons s ss ih =>
+    simp only [List.foldr_cons, paint] at hk ⊢
+    have ht : j < (ss.foldr (paint M) b).size := by rw [paint_size]; exact hj
+    rw [copySpan_get M s _ _ _ ht, ih ht, List.find?_cons]
+    by_cases h : s.off ≤ j ∧ j < s.off + s.len
+    · rw [ite_eq_left (by omega), decide_eq_true h]
+    · rw [ite_eq_right (by omega), decide_eq_false h]
+
+def Frame.imageFast (f : Frame) (M : Mem) : ByteArray :=
+  f.spans.foldr (paint M) f.base
+
+@[csimp] theorem Frame.image_eq_fast : Frame.image = Frame.imageFast := by
+  funext f M
+  unfold Frame.image Frame.imageFast
+  rw [← Array.foldr_toList]
+  apply ByteArray.ext_getElem
+  · rw [paint_size]; exact Array.size_ofFn
+  · intro j h1 h2
+    have hj : j < f.base.size := by rw [paint_size] at h2; exact h2
+    rw [paint_get M _ _ _ hj]
+    change (Array.ofFn _)[j]'h1 = _
+    rw [Array.getElem_ofFn]
+    simp only [Frame.lay, Array.find?_toList]
+    cases f.spans.find? (fun s => decide (s.off ≤ j ∧ j < s.off + s.len)) <;> rfl
+
 def Frame.back (f : Frame) (M : Mem) (img : ByteArray) : Mem := fun a =>
   match f.pos a with
   | some j => img.get! j

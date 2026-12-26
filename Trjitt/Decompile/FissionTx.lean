@@ -127,6 +127,71 @@ def placeUses (len : Nat → Nat) : List Use → Nat → List Slot → List Slot
       let room := align8 (len u.t) + GROWTH
       placeUses len us (off + 88 + room + 8) (done ++ [⟨u, off, none, room⟩])
 
+private structure Placed where
+  slots : Array Slot
+  first : Std.HashMap Nat Nat
+
+private def Placed.push (p : Placed) (s : Slot) : Placed :=
+  let i := p.slots.size
+  ⟨p.slots.push s, p.first.insertIfNew s.use.t i⟩
+
+private def Placed.Valid (p : Placed) : Prop :=
+  ∀ t, p.first[t]? = firstOf p.slots.toList t
+
+private theorem firstOf_snoc (l : List Slot) (s : Slot) (t : Nat) :
+    firstOf (l ++ [s]) t =
+      (firstOf l t).or (if s.use.t = t then some l.length else none) := by
+  unfold firstOf
+  rw [List.findIdx?_append]
+  by_cases h : s.use.t = t <;> simp [h]
+
+private theorem Placed.Valid.push {p : Placed} (h : p.Valid) (s : Slot) : (p.push s).Valid := by
+  intro t
+  simp only [Placed.push, Array.toList_push, firstOf_snoc, Array.length_toList,
+    Std.HashMap.getElem?_insertIfNew, beq_iff_eq, h t]
+  by_cases he : s.use.t = t
+  · subst t
+    cases he : firstOf p.slots.toList s.use.t <;>
+      simp [Std.HashMap.mem_iff_isSome_getElem?, h s.use.t, he]
+  · simp [he]
+
+private theorem Placed.Valid.init (l : List Slot) (p : Placed) (hp : p.Valid) :
+    (l.foldl Placed.push p).Valid ∧ (l.foldl Placed.push p).slots.toList = p.slots.toList ++ l := by
+  induction l generalizing p with
+  | nil => exact ⟨hp, by simp⟩
+  | cons s l ih =>
+    obtain ⟨h, e⟩ := ih (p.push s) (hp.push s)
+    exact ⟨h, by rw [List.foldl_cons, e]; simp [Placed.push]⟩
+
+private def placeLoop (len : Nat → Nat) : List Use → Nat → Placed → List Slot × Nat
+  | [], off, p => (p.slots.toList, off)
+  | u :: us, off, p =>
+    match p.first[u.t]? with
+    | some i => placeLoop len us (off + 8) (p.push ⟨u, off, some i, 0⟩)
+    | none =>
+      let room := align8 (len u.t) + GROWTH
+      placeLoop len us (off + 88 + room + 8) (p.push ⟨u, off, none, room⟩)
+
+private theorem placeLoop_eq (len : Nat → Nat) (us : List Use) (off : Nat) (p : Placed)
+    (hp : p.Valid) : placeLoop len us off p = placeUses len us off p.slots.toList := by
+  induction us generalizing off p with
+  | nil => rfl
+  | cons u us ih =>
+    rw [placeLoop, placeUses, hp u.t]
+    split <;> rw [ih _ _ (hp.push _)] <;> simp only [Placed.push, Array.toList_push]
+
+/-- One push per use. The first index survives every duplicate, including
+    duplicates already present in the supplied prefix. -/
+def placeUsesFast (len : Nat → Nat) (us : List Use) (off : Nat) (done : List Slot) :=
+  placeLoop len us off (done.foldl Placed.push ⟨#[], ∅⟩)
+
+@[csimp] theorem placeUses_eq_fast : placeUses = placeUsesFast := by
+  funext len us off done
+  obtain ⟨h, e⟩ := Placed.Valid.init done ⟨#[], ∅⟩ (fun t => by simp [firstOf])
+  unfold placeUsesFast
+  rw [placeLoop_eq _ _ _ _ h, e]
+  rfl
+
 structure Lay where
   slots : Array Slot
   /-- Where the instruction data starts, and how long it is. -/
@@ -412,6 +477,14 @@ def giveBack (F : Frame) (cfg : AgaveConfig) (M : Mem) (back : List (Nat × UInt
     | some a => M a
     | none => g.input.data.get! j.val⟩ } }
   back.foldlM (fun g (t, p) => writeGuestSlice cfg g p (put64 (zeroByteArray 8) 0 (lenOf M t).toUInt64)) g
+
+/-- Reuse the span-driven image builder on return from a nested call.
+    Keep the literal image in the spec for clients reasoning under bind. -/
+def giveBackFast (F : Frame) (cfg : AgaveConfig) (M : Mem) (back : List (Nat × UInt64)) (g : GuestMem) : Option GuestMem :=
+  let g := { g with input := { g.input with data := ({ F with base := g.input.data } : Frame).image M } }
+  back.foldlM (fun g (t, p) => writeGuestSlice cfg g p (put64 (zeroByteArray 8) 0 (lenOf M t).toUInt64)) g
+
+@[csimp] theorem giveBack_eq_fast : giveBack = giveBackFast := rfl
 
 /-- The system calls of a program entered with `L`, in the frame `F`, on the accounts `M0`, `depth` deep in calls: `base`, inner
 calls, which `run` runs, and `sol_get_stack_height`, which gives the depth for 100 units. -/

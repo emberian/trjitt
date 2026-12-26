@@ -1,6 +1,7 @@
 import Trjitt.AxiomGate
 import Trjitt.Ir.JoinExplore
 import Trjitt.Ir.SlotSpecPrefix
+import Trjitt.Ir.DeadStoreAndCopyDce
 
 /-!
 # Upper bound of two templates (`Trjitt.Ir.SlotSpec`)
@@ -11,7 +12,7 @@ result. Every actual state related to one of the inputs is related to the result
 (`joinState_sound`). The merge exists only when the two templates have the same pc, the same
 return addresses and frame pointers, and regions of the same shape.
 
-Memory is compared in chunks through `ByteArray` equality, so equal parts cost a `memcmp`.
+Memory is compared in place, a word at a time for full chunks.
 -/
 
 namespace Trjitt.Ir.SlotSpec
@@ -21,7 +22,7 @@ open Trjitt.Sbpf
 /-! ## 1. Bytes -/
 
 /-- `[o, o + n)` holds the same bytes in both arrays. -/
-@[inline] def chunkEq (a b : ByteArray) (o n : Nat) : Bool := a.extract o (o + n) == b.extract o (o + n)
+def chunkEq (a b : ByteArray) (o n : Nat) : Bool := a.extract o (o + n) == b.extract o (o + n)
 
 theorem extract_get! (a : ByteArray) (o e k : Nat) (hk : o + k < e) (he : o + k < a.size) :
     (a.extract o e).get! k = a.get! (o + k) := by
@@ -30,6 +31,100 @@ theorem extract_get! (a : ByteArray) (o e k : Nat) (hk : o + k < e) (he : o + k 
   have e2 : a.get! (o + k) = a[o + k] := getElem!_pos a.data (o + k) he
   rw [e1, e2]
   exact ByteArray.getElem_extract h1
+
+private def rangeEq (a b : ByteArray) (o : Nat) : Nat → Bool
+  | 0 => true
+  | n + 1 => a.get! (o + n) == b.get! (o + n) && rangeEq a b o n
+
+private theorem rangeEq_iff (a b : ByteArray) (o n : Nat) :
+    rangeEq a b o n = true ↔ ∀ k < n, a.get! (o + k) = b.get! (o + k) := by
+  induction n with
+  | zero => simp [rangeEq]
+  | succ n ih =>
+    rw [rangeEq, Bool.and_eq_true, beq_iff_eq, ih]
+    exact ⟨fun ⟨e, h⟩ k hk => by
+      rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hk) with h' | rfl
+      · exact h k h'
+      · exact e, fun h => ⟨h n (by omega), fun k hk => h k (by omega)⟩⟩
+
+private def wordsEq (a b : ByteArray) (o : Nat) : Nat → Bool
+  | 0 => true
+  | n + 1 =>
+    let i := o + 8 * n
+    FastByteSlab.baReadU64LE a i == FastByteSlab.baReadU64LE b i && wordsEq a b o n
+
+private theorem word_eq_iff (a b : ByteArray) (hs : a.size = b.size) (i : Nat) (hi : i + 8 ≤ a.size) :
+    FastByteSlab.baReadU64LE a i = FastByteSlab.baReadU64LE b i ↔
+      ∀ j < 8, a.get! (i + j) = b.get! (i + j) := by
+  have hb : i + 8 ≤ b.size := by omega
+  have hr (x : ByteArray) (h : i + 8 ≤ x.size) :
+      FastByteSlab.baReadU64LE x i = readU64LE x i := by
+    rw [sbpf_readU64LE_eq_fast, readU64LEFast, ite_eq_left h]
+  rw [hr a hi, hr b hb]
+  constructor
+  · intro e j hj
+    have ha := DeadStoreAndCopyDce.writeBytesLE_b8_readU64LE_self a i hi
+    rw [e] at ha
+    have he := writeBytesLE_get!_same a b hs i .b8 (readU64LE b i) (i + j)
+      (.inr (by simp only [bytes_toNat_b8]; omega))
+    rwa [ha, DeadStoreAndCopyDce.writeBytesLE_b8_readU64LE_self b i hb] at he
+  · exact fun h => readRegionBytes_congr ⟨0, a, false⟩ ⟨0, b, false⟩ .b8 i h
+
+private theorem wordsEq_iff (a b : ByteArray) (hs : a.size = b.size) (o n : Nat)
+    (hn : o + 8 * n ≤ a.size) :
+    wordsEq a b o n = true ↔ ∀ j < 8 * n, a.get! (o + j) = b.get! (o + j) := by
+  induction n with
+  | zero => simp [wordsEq]
+  | succ n ih =>
+    rw [wordsEq, Bool.and_eq_true, beq_iff_eq, word_eq_iff a b hs _ (by omega), ih (by omega)]
+    constructor
+    · rintro ⟨last, prev⟩ j hj
+      by_cases h : j < 8 * n
+      · exact prev j h
+      · have h' := last (j - 8 * n) (by omega)
+        rwa [show o + 8 * n + (j - 8 * n) = o + j by omega] at h'
+    · intro h
+      exact ⟨fun j hj => by rw [Nat.add_assoc]; exact h _ (by omega), fun j hj => h j (by omega)⟩
+
+/-- Preserve extract's clipping even for unequal arrays and offsets past either end. -/
+@[inline] def chunkEqFast (a b : ByteArray) (o n : Nat) : Bool :=
+  let len := min n (a.size - o)
+  if a.size = b.size ∧ o + n ≤ a.size ∧ n % 8 = 0 then wordsEq a b o (n / 8)
+  else len == min n (b.size - o) && rangeEq a b o len
+
+private theorem chunkEqFast_iff (a b : ByteArray) (o n : Nat) :
+    chunkEqFast a b o n = true ↔ min n (a.size - o) = min n (b.size - o) ∧
+      ∀ k < min n (a.size - o), a.get! (o + k) = b.get! (o + k) := by
+  unfold chunkEqFast
+  split
+  · rename_i h
+    rw [wordsEq_iff a b h.1 _ _ (by omega), show 8 * (n / 8) = n by omega,
+      Nat.min_eq_left (show n ≤ a.size - o by omega), Nat.min_eq_left (show n ≤ b.size - o by omega)]
+    simp
+  · rw [Bool.and_eq_true, beq_iff_eq, rangeEq_iff]
+
+@[csimp] theorem chunkEq_eq_fast : chunkEq = chunkEqFast := by
+  funext a b o n
+  apply Bool.eq_iff_iff.mpr
+  rw [chunkEq, beq_iff_eq, chunkEqFast_iff]
+  constructor
+  · intro h
+    have hs := congrArg ByteArray.size h
+    simp only [ByteArray.size_extract] at hs
+    refine ⟨by omega, fun k hk => ?_⟩
+    rw [← extract_get! a o (o + n) k (by omega) (by omega),
+        ← extract_get! b o (o + n) k (by omega) (by omega), h]
+  · rintro ⟨hs, h⟩
+    apply ByteArray.ext_getElem
+    · rw [ByteArray.size_extract, ByteArray.size_extract]; omega
+    · intro k ha hb
+      rw [ByteArray.size_extract] at ha hb
+      rw [ByteArray.getElem_extract, ByteArray.getElem_extract]
+      have e := h k (by omega)
+      change a.data[o + k]! = b.data[o + k]! at e
+      rw [getElem!_pos _ _ (by change o + k < a.size; omega),
+          getElem!_pos _ _ (by change o + k < b.size; omega)] at e
+      exact e
 
 theorem chunkEq_spec (a b : ByteArray) (o n : Nat) (hsz : a.size = b.size)
     (h : chunkEq a b o n = true) (i : Nat) (h1 : o ≤ i) (h2 : i < o + n) : a.get! i = b.get! i := by

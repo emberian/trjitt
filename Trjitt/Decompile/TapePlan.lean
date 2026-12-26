@@ -27,7 +27,10 @@ structure DagSt where
   nds : Array Nd := #[]
   nidx : Std.HashMap Nd Nat := {}
 
-def DagSt.const (s : DagSt) (c : UInt64) : DagSt := if s.cidx.contains c then s else { s with consts := s.consts.push c, cidx := s.cidx.insert c s.consts.size }
+def DagSt.const (s : DagSt) (c : UInt64) : DagSt :=
+  if s.cidx.contains c then s else
+    let i := s.consts.size
+    { s with consts := s.consts.push c, cidx := s.cidx.insert c i }
 
 /-- The number of a node, a new one if it is not there. -/
 def nodeNum (n : Nd) : StateM DagSt Nat := do
@@ -35,8 +38,11 @@ def nodeNum (n : Nd) : StateM DagSt Nat := do
   match s.nidx[n]? with
   | some i => return s.consts.size + i
   | none =>
-    set { s with nds := s.nds.push n, nidx := s.nidx.insert n s.nds.size }
-    return s.consts.size + s.nds.size
+    -- the sizes first: who still has `s` behind `set` makes it copy all nodes
+    let i := s.nds.size
+    let nc := s.consts.size
+    set { s with nds := s.nds.push n, nidx := s.nidx.insert n i }
+    return nc + i
 
 /-- A tape in the graph: its numbers, and what it rests on, in order. -/
 def placeTape (t : FissionTape) (zero : Nat) : ExceptT String (StateM DagSt) (Num × Array Fact) := do

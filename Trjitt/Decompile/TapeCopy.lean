@@ -215,7 +215,8 @@ partial def explore (P : Prog) (c : CallSpec) (start : ASt) (limit : Nat) (merge
           | [] => let l := like .none; if l.length < n then [] else l
           | l => l
       let a := one.foldl (fun a j => a.join E.mets[j]!.st) a
-      ({ mets := E.mets.push { st := a }, at' := E.at'.insert a.key (E.mets.size :: E.at'.getD a.key []), from' := E.from'.insert k (E.mets.size :: seen) }, E.mets.size, true)
+      let n := E.mets.size
+      ({ mets := E.mets.push { st := a }, at' := E.at'.insert a.key (n :: E.at'.getD a.key []), from' := E.from'.insert k (n :: seen) }, n, true)
   let start := start.tidy live
   let rec go (E : Explorer) : List Nat → Except String Explorer
     | [] => pure E

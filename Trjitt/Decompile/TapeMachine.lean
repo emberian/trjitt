@@ -84,10 +84,13 @@ theorem lowerTapes_compiled {ts : Array FissionTape} {r : Ready} (h : lowerTapes
   | error e => rw [hp] at h; cases h
   | ok p =>
   rw [hp] at h
-  cases hl : lowerDeep Ps p with
-  | error e => simp only [bind, Except.bind, hl] at h; cases h
+  cases hk : exploredOf Ps p.dag with
+  | error e => simp only [bind, Except.bind, hk] at h; cases h
+  | ok known =>
+  cases hl : lowerWith Ps known p with
+  | error e => simp only [bind, Except.bind, hk, hl] at h; cases h
   | ok L =>
-  simp only [bind, Except.bind, hl] at h
+  simp only [bind, Except.bind, hk, hl] at h
   split at h
   · cases h
   · rename_i prog hv
@@ -113,10 +116,13 @@ theorem lowerTapes_stamped_compiled {ts : Array FissionTape} {r : Ready} {st : S
   | error e => rw [hp] at h; cases h
   | ok p =>
   rw [hp] at h
-  cases hl : lowerDeep Ps p with
-  | error e => simp only [bind, Except.bind, hl] at h; cases h
+  cases hk : exploredOf Ps p.dag with
+  | error e => simp only [bind, Except.bind, hk] at h; cases h
+  | ok known =>
+  cases hl : lowerWith Ps known p with
+  | error e => simp only [bind, Except.bind, hk, hl] at h; cases h
   | ok L =>
-  simp only [bind, Except.bind, hl] at h
+  simp only [bind, Except.bind, hk, hl] at h
   split at h
   · cases h
   · rename_i prog hv

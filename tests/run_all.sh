@@ -92,6 +92,7 @@ x86='[ $ARCH = x86 ]'; arm='[ $ARCH = arm ]'
 
 # The compiler and the runtime of its code.
 c cabi_conformance "-Wextra -Werror" --dlopen "$LIB/libleansvm_jit.$so"
+c agave_edges ""
 c block_order ""
 c block_profile ffi/block_profile.c
 only "$corpus && $oleans" "needs corpus/mainnet and the compiled Lean library" add block_profile_icache "" block_leaders
@@ -140,6 +141,7 @@ c pool_fission_clmm ""
 only "$oleans" "$nooleans" add ClmmVectors "" clmm_vectors
 c pool_fission_synthetic "$FISSION"
 c complected_defi_slot "$FISSION -Wextra -Werror"
+c path_stamp_words "$FISSION -Wextra -Werror"
 only "$corpus" "$nocorpus" add exact_division_conformance "" divisions
 add kind_memory "" kind_memory
 c kind_behind "-Wextra -Werror" 200
@@ -157,13 +159,13 @@ done
 only '[ -n "${TEST_ENVELOPES:-}" ]' "needs TEST_ENVELOPES" c kind_facts_replay "" ${TEST_ENVELOPES:-}
 # Lean tests, in Lean's interpreter.
 only "[ -x .lake/build/bin/trjitt-check-env ]" "no trjitt-check-env (lake build trjitt-check-env)" add check_env_audit "" lake env python3 tests/check_env_audit.py
-for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend LcnfBackendBench PairSelection PathWindow SimdBatch X64Xmm; do only "$oleans" "$nooleans" l $t; done
+for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend LcnfBackendBench PairSelection PathWindow SimdBatch TapeStampReads X64Xmm; do only "$oleans" "$nooleans" l $t; done
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l IntrinsicScan corpus/mainnet/raydium_cpmm.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainnet/spl_token.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
 
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
-BELONGS=" run_all run_lean lean_ffi clmm_world elf_image kind_host sim_test_util conformance \
+BELONGS=" run_all run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \
  Arm64ImageMem Arm64Pubkey Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
  mainnet_run_bench simd_batch kind_handover_bench "   # the last line: benchmarks, not tests
 missing=0

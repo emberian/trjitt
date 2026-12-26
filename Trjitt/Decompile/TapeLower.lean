@@ -209,6 +209,10 @@ abbrev Notes := Array Act
 abbrev PieceM := StateT Notes LowM
 
 def emit (i : Insn) : PieceM Unit := do modifyThe LowSt fun s => { s with code := s.code.push i, pc := s.pc + i.slots }
+/-- A jump, to be filled in. Where it is comes first: whoever still reads the old state behind the `push` makes it copy all the code. -/
+def emitJump (i : Insn) (to : Option Nat) : PieceM Unit := modifyThe LowSt fun s =>
+  let here := (s.code.size, s.pc, to)
+  { s with code := s.code.push i, pc := s.pc + i.slots, jumps := s.jumps.push here }
 def emitStep (i : Insn) : PieceM Unit := do emit i; modify (·.push .step)
 def note (a : Act) : PieceM Unit := modify (·.push a)
 
@@ -567,18 +571,15 @@ def lowNode (n : Now) (i : Nat) : PieceM Unit := do
 /-- A jump, to be filled in, that is taken when `if c x y`. -/
 def lowJump (n : Now) (c : JmpCond) (x y : Nat) (to : Option Nat) : PieceM Unit := do
   let r ← valReg E n [] x
-  let s ← match (E.const? y).bind imm32 with
-    | some v => do let s ← getThe LowSt; emit (.jcc64Imm c r.toUInt8 0 v); pure s
-    | none => do let q ← valReg E n [r] y; let s ← getThe LowSt; emit (.jcc64Reg c r.toUInt8 q.toUInt8 0); pure s
-  modifyThe LowSt fun t => { t with jumps := t.jumps.push (s.code.size, s.pc, to) }
+  match (E.const? y).bind imm32 with
+  | some v => emitJump (.jcc64Imm c r.toUInt8 0 v) to
+  | none => emitJump (.jcc64Reg c r.toUInt8 (← valReg E n [r] y).toUInt8 0) to
 
 /-- The jump that is taken when value `a` is not `pol`. -/
 def lowCond (n : Now) (a : Nat) (pol : Bool) (to : Option Nat) : PieceM Unit := do
   let whole : PieceM Unit := do
     let r ← valReg E n [] a
-    let s ← getThe LowSt
-    emit (.jcc64Imm (if pol then .eq else .ne) r.toUInt8 0 0)
-    modifyThe LowSt fun t => { t with jumps := t.jumps.push (s.code.size, s.pc, to) }
+    emitJump (.jcc64Imm (if pol then .eq else .ne) r.toUInt8 0 0) to
   match fusedAt E.D E.whole a with
   | some (op, p, q) =>
     let ways := leaves op pol
@@ -652,8 +653,7 @@ def lowCall (n : Now) (i : Nat) (c : CallSpec) : PieceM Unit := do
   emit (.callImm 0)
   emit (.lddw q.toUInt8 K.cnt.toUInt64)
   emit (.ldx .b8 q.toUInt8 q.toUInt8 0)
-  modifyThe LowSt fun t => { t with jumps := t.jumps.push (t.code.size, t.pc, none) }
-  emit (.jcc64Imm .gt q.toUInt8 0 (Int32.ofNat replayLimit))
+  emitJump (.jcc64Imm .gt q.toUInt8 0 (Int32.ofNat replayLimit)) none
   note (.call i k q.toUInt8 st rs)
   let later (v : Nat) := (E.nextUse v (n.i + 1) n.hi).isSome
   if later (E.nc + st) then setReg q (.val (E.nc + st))
@@ -717,8 +717,7 @@ def lowDerive (n : Now) (i : Nat) (c : CallSpec) (find : Bool) (len : Nat) : Pie
   putLit 4 (at' (8 * ow))
   if find then putLit 5 (at' (8 * bw))
   emit (.callSyscall (if find then SvmSyscalls.SYS_SOL_TRY_FIND_PROGRAM_ADDRESS else SvmSyscalls.SYS_SOL_CREATE_PROGRAM_ADDRESS))
-  modifyThe LowSt fun t => { t with jumps := t.jumps.push (t.code.size, t.pc, none) }
-  emit (.jcc64Imm .ne 0 0 0)
+  emitJump (.jcc64Imm .ne 0 0 0) none
   note (.derive i sw tw ow bw rs)
   modifyThe LowSt fun s => { s with here := { s.here with
     spill := let m := (List.range 4).foldl (fun m k => m.insert (E.nc + rs.getD k 0) (ow + k)) s.here.spill; if find then m.insert (E.nc + i) bw else m } }
@@ -733,10 +732,9 @@ def lowFact (n : Now) (f : Fact) : PieceM Unit := do
       let bv ← argOf E n y.keep b
       let d ← copyReg E n (y.keep ++ bv.keep) a
       emitArg .sub d bv
-      modifyThe LowSt fun t => { t with jumps := t.jumps.push (t.code.size, t.pc, none) }
       match y with
-      | .small v => emit (.jcc64Imm .gt d.toUInt8 0 v)
-      | .reg r => emit (.jcc64Reg .gt d.toUInt8 r.toUInt8 0)
+      | .small v => emitJump (.jcc64Imm .gt d.toUInt8 0 v) none
+      | .reg r => emitJump (.jcc64Reg .gt d.toUInt8 r.toUInt8 0) none
       setReg d .free
     note (.test f)
   | .inData i => match E.D.nds[i]! with
@@ -751,8 +749,7 @@ def lowFact (n : Now) (f : Fact) : PieceM Unit := do
         emitStep (.alu64Reg .mov d.toUInt8 r.toUInt8)
         emitStep (.alu64Reg .sub d.toUInt8 b.toUInt8)
         pure d
-      modifyThe LowSt fun t => { t with jumps := t.jumps.push (t.code.size, t.pc, none) }
-      emit (.jcc64Imm .gt d.toUInt8 0 last)
+      emitJump (.jcc64Imm .gt d.toUInt8 0 last) none
       if dataBase P ≠ 0 then setReg d .free
       note (.test f)
     | _ => throw "no data"
@@ -883,16 +880,20 @@ def lowerAt (Ps : Array Prog) (p : Plan) (known : Array Explored) : Nat → Nat 
       else if e = "the frame is full" && room > 0 then lowerAt Ps p known k (if room > 100 then 100 else 0) nest
       else .error e
 
-def lowerDeep (Ps : Array Prog) (p : Plan) : Except String Lowered := do
-  let known ← p.dag.nds.foldlM (init := (#[] : Array Explored)) fun l n => match n with
+/-- What the callees of the graph do, each looked at once. It does not depend on the tree. -/
+def exploredOf (Ps : Array Prog) (D : Dag) : Except String (Array Explored) :=
+  D.nds.foldlM (init := (#[] : Array Explored)) fun l n => match n with
     | .call c =>
       let k := renamed #[] c
-      let args := argsOf p.dag c
+      let args := argsOf D c
       if c.derive.isSome || l.any (fun x => x.c = k && x.args = args) then pure l else match Ps[c.prog]? with
         | some P => do pure (l.push (← ofCallee c (exploreCallee P k args)))
         | none => throw "no such program"
     | _ => pure l
-  lowerAt Ps p known 10 224 0
+
+def lowerWith (Ps : Array Prog) (known : Array Explored) (p : Plan) : Except String Lowered := lowerAt Ps p known 10 224 0
+
+def lowerDeep (Ps : Array Prog) (p : Plan) : Except String Lowered := do lowerWith Ps (← exploredOf Ps p.dag) p
 
 /-- The program the verifier makes of the code, when the code is right. -/
 def lowerChecked (Ps : Array Prog) (p : Plan) : Except String (Lowered × VerifiedProgram) := do

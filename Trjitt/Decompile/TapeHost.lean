@@ -70,12 +70,12 @@ structure Ready where
   prog : VerifiedProgram
   stamped : Option StampedReady := none
 
-/-- Build and verify the optional stamped entrypoint for `p` (full program `prog`/`L`). -/
-def buildStampedReady (Ps : Array Prog) (p : Plan) (prog : VerifiedProgram) (L : Lowered) : Option StampedReady :=
+/-- Build and verify the optional stamped entrypoint for `p` (full program `prog`/`L`; callees `known`). -/
+def buildStampedReady (Ps : Array Prog) (known : Array Explored) (p : Plan) (prog : VerifiedProgram) (L : Lowered) : Option StampedReady :=
   let (assumed, accts, stampedTree) := extractPurePrefix p.dag p.paths p.tree
   if assumed.isEmpty || accts.isEmpty then none
   else
-    match lowerDeep Ps { p with tree := stampedTree } with
+    match lowerWith Ps known { p with tree := stampedTree } with
     | .error _ => none
     | .ok Lst =>
       match verifyProgramWithConfig .v0 Lst.text 0 (.forVersion .v0) with
@@ -91,12 +91,13 @@ def buildStampedReady (Ps : Array Prog) (p : Plan) (prog : VerifiedProgram) (L :
 /-- **Tapes to checked code.** -/
 def lowerTapes (Ps : Array Prog) (ts : Array FissionTape) : Except String Ready := do
   let p ← mergeTapes ts
-  let L ← lowerDeep Ps p
+  let known ← exploredOf Ps p.dag
+  let L ← lowerWith Ps known p
   match verifyProgramWithConfig .v0 L.text 0 (.forVersion .v0) with
   | .error e => .error s!"verifier: {repr e}"
   | .ok prog =>
     if L.text.size / 8 < 2 ^ 23 ∧ codeOk Ps prog p.dag p.paths L.code = true ∧ p.paths.map (·.t) = ts then
-      .ok { plan := p, text := L.text, code := L.code, prog, stamped := buildStampedReady Ps p prog L }
+      .ok { plan := p, text := L.text, code := L.code, prog, stamped := buildStampedReady Ps known p prog L }
     else .error "code that is not the paths"
 
 /-- The slots of the accounts' memory that the code looks at itself, and the programs whose data it reads there. -/

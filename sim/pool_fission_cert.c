@@ -146,10 +146,10 @@ static void put_tape(FxWords *w, const FxTapeX *x, FxElves *e, const uint8_t *co
 int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const TrjittSimTx *tx, const TrjittPathAccount *ac, const FxSym *sym, uint64_t **foot, uint64_t *n_foot) {
     const FxCertRun *c = rp->cert;
     const uint32_t n_ac = tx->static_accounts_len, n_sig = tx->num_required_signatures;
-    if (!c || c->bad || !c->n_progs || x->n_params || rp->fee) return FX_CERT_OUTSIDE;
+    const uint32_t n_ro = programs_read(x), call = TRJITT_SIM_HOST_CALL_OF(tx->host_rules);
+    if (!c || c->bad || !c->n_progs || x->n_params || rp->fee || n_ro > FX_CERT_PROGS) return FX_CERT_OUTSIDE;
     FxWords w = { NULL, 0U, 0U, 0 };
     FxElves e = { .n = 0U };
-    const uint32_t n_ro = programs_read(x), call = TRJITT_SIM_HOST_CALL_OF(tx->host_rules);
     const uint64_t first[7] = { 5ULL, rp->cu_limit, c->heap, c->r0, call ? call : 1ULL, call != 0U, rp->ret_len };
     const uint64_t head[7] = { n_ac, tx->instructions_len, c->n_wins, x->n_consts, x->n_ops, x->n_calls, n_ro };
     for (uint32_t i = 0U; i < 7U; i++) put(&w, first[i]);
@@ -196,7 +196,7 @@ int32_t fx_cert_path(FxProver *v, const FxRawPath *rp, const FxTapeX *x, const T
         put(&w, q->root); put(&w, q->range); put(&w, q->lo); put(&w, q->hi); put(&w, q->wrote); put(&w, nth);
     }
     const uint8_t *ro[FX_CERT_PROGS];
-    for (uint32_t i = 0U; i < n_ro; i++) ro[i] = i < FX_CERT_PROGS ? sha_of(c, x->ro[i]) : NULL;
+    for (uint32_t i = 0U; i < n_ro; i++) ro[i] = sha_of(c, x->ro[i]);
     put_tape(&w, x, &e, ro, n_ro, ac, n_ac);
     int32_t rc = FX_CERT_OUTSIDE;
     if (!w.bad) {

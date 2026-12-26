@@ -540,6 +540,44 @@ theorem buildIdx_lt_spec (ir : PackedIrProg) (blocks : Array MachBlock) {pc : Na
     blocks[blockAt (buildIdx ir blocks) blocks.size pc]!.startPc.toNat = pc :=
   (fold_idx_bound ir blocks blocks.size (Nat.le_refl _) pc h).2
 
+theorem fold_idx_hits (ir : PackedIrProg) (blocks : Array MachBlock) :
+    ∀ (k : Nat), k ≤ blocks.size → ∀ (i : Nat), i < k → blocks[i]!.startPc.toNat ≤ ir.numSlots →
+      blockAt (Nat.fold k (fun i _ idx => idx.set! blocks[i]!.startPc.toNat i)
+        (Array.replicate (ir.numSlots + 1) blocks.size)) blocks.size blocks[i]!.startPc.toNat < k
+  | 0, _, i, hi, _ => absurd hi (Nat.not_lt_zero i)
+  | k + 1, hk, i, hi, hpc => by
+    dsimp only [Nat.fold]
+    have hsz := fold_idx_size ir blocks k (by omega)
+    have ih := fold_idx_hits ir blocks k (by omega) i
+    generalize Nat.fold k (fun i _ idx => idx.set! blocks[i]!.startPc.toNat i)
+      (Array.replicate (ir.numSlots + 1) blocks.size) = prev at hsz ih ⊢
+    dsimp only [blockAt] at ih ⊢
+    have hp : blocks[i]!.startPc.toNat < prev.size := by omega
+    by_cases heq : blocks[i]!.startPc.toNat = blocks[k]!.startPc.toNat
+    · rw [heq] at hp ⊢
+      rw [Array.set!_eq_setIfInBounds,
+          Array.getElem?_eq_getElem (by rw [Array.size_setIfInBounds]; exact hp),
+          Array.getElem_setIfInBounds_self]
+      exact Nat.lt_succ_self k
+    · have hik : i < k := by
+        rcases Nat.lt_or_ge i k with h | h
+        · exact h
+        · have : i = k := by omega
+          subst this
+          exact absurd rfl heq
+      rw [Array.set!_eq_setIfInBounds,
+          Array.getElem?_eq_getElem (by rw [Array.size_setIfInBounds]; exact hp),
+          Array.getElem_setIfInBounds_ne hp (Ne.symm heq)]
+      have h1 := ih hik hpc
+      rw [Array.getElem?_eq_getElem hp] at h1
+      exact Nat.lt_succ_of_lt h1
+
+/-- A slot at which a block starts has a block in the table. -/
+theorem buildIdx_hits (ir : PackedIrProg) (blocks : Array MachBlock) {i : Nat} (hi : i < blocks.size)
+    (hpc : blocks[i]!.startPc.toNat ≤ ir.numSlots) :
+    blockAt (buildIdx ir blocks) blocks.size blocks[i]!.startPc.toNat < blocks.size :=
+  fold_idx_hits ir blocks blocks.size (Nat.le_refl _) i hi hpc
+
 /-- Potential and cumulative-run agreement across an intra-function edge to slot `t`. -/
 def EdgeOk (blocks : Array MachBlock) (ms : Array MeterAt) (m : MeterAt)
     (behind : Int) (after t : Nat) : Prop :=
@@ -1682,6 +1720,27 @@ theorem chordFastStep_preserves_inv {ir : PackedIrProg} {blocks : Array MachBloc
   | handover => rw [hph] at hstep; cases hstep
   | halted _ _ => rw [hph] at hstep; cases hstep
 
+/-- **On a canonical plan the fast machine is entered at the entry.** The entry is a leader, the plan has a block
+    that starts there, and under `MeterOk` that block is a tested head of potential `0`: the first step of a run from
+    an entry state is the fast machine's, not a flush. -/
+theorem canonicalPlan_init_atHead {ir : PackedIrProg} {plan : MachPlan} (callee : Nat → Bool)
+    (hir : TargetIrWf ir) (hplan : CanonicalPlanWf packedSemantics ir plan)
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys) {vm : VmState} (hentry : EntryState ir vm) :
+    ∃ j, (ChordState.init ir plan.blocks (checkedMeter ir plan.blocks callee) vm).phase = .atHead j := by
+  have hmeter := canonicalPlan_checkedMeter_ok callee hir hplan
+  have hpcLt : vm.pc < ir.numSlots := by rw [hentry.pc]; exact hir.entryLt
+  have hlead : ir.isLeader vm.pc = true := by rw [hentry.pc]; exact hir.entryLead
+  obtain ⟨b, hb, hbpc⟩ := hplan.emitted (sys := sys) (s := { vm := vm }) hsys (.entry hentry) hpcLt hlead
+  obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hb
+  have hi' : i < plan.blocks.size := by simpa using hi
+  have hget : plan.blocks[i]! = plan.blocks.toList[i] := by
+    rw [getElem!_pos _ i hi']; rfl
+  have hstart : plan.blocks[i]!.startPc.toNat = ir.entryPc := by
+    rw [hget]; exact hbpc.trans hentry.pc
+  have hj := buildIdx_hits ir plan.blocks hi' (by rw [hstart]; exact Nat.le_of_lt hir.entryLt)
+  rw [hstart] at hj
+  exact ⟨_, chordInit_enters_fast_head hmeter hentry.pc _ hj rfl (buildIdx_lt_spec ir plan.blocks hj)⟩
+
 /-! ## 3. `SkewSpan` Bridge, `Handover`, `stitchSkew`, Effect Conservation & `YieldObsEq` -/
 
 /-- Elementary transitions of the fast chord computation `chordComp`: either a step of
@@ -2087,12 +2146,60 @@ theorem chord_stitchToBase_observesWithin (ir : PackedIrProg) (blocks : Array Ma
     (chordFastSkew_observesWithin ir blocks callee ms sys hmeter)
     (coldBaseSkew_observesWithin ir sys)
 
+/-- The compute units the guest has left at a cold state. In the middle of a span they are those of the state that is
+    shown if the fuel ends there. -/
+def ColdState.cu : ColdState → Int
+  | .running st => st.vm.cu.toInt
+  | .inContSpan _ done _ sv => (sv done).cu.toInt
+  | .inHaltSpan _ done _ _ sv => (sv done).cu.toInt
+  | .halted _ vm => vm.cu.toInt
+
+/-- **Units spent along a cold run**: what the guest had at its start less what it has at its end. -/
+def coldCuSpent (ir : PackedIrProg) (sys : SyscallHandler) : Effect (runs (packedColdStep ir sys)) Int where
+  none := 0
+  add := (· + ·)
+  none_add := Int.zero_add
+  add_none := Int.add_zero
+  of := fun {x y} _ => ColdState.cu x - ColdState.cu y
+  of_seq := fun {x y z} _ _ => by
+    show ColdState.cu x - ColdState.cu z = (ColdState.cu x - ColdState.cu y) + (ColdState.cu y - ColdState.cu z)
+    omega
+
+/-- The fast machine starts on the guest's own state. -/
+theorem chordInit_toColdState (ir : PackedIrProg) (blocks : Array MachBlock) (ms : Array MeterAt) (vm : VmState) :
+    (ChordState.init ir blocks ms vm).toColdState = .running { vm := vm } := by
+  unfold ChordState.init
+  dsimp only
+  split <;> rfl
+
+theorem chordRest_pot {blocks : Array MachBlock} {ms : Array MeterAt} {cs : ChordState}
+    (hinv : ChordInv blocks ms cs) (hrest : cs.IsRest) : cs.pot = 0 := by
+  unfold ChordInv at hinv
+  rcases hrest with hph | ⟨c, v, hph⟩
+  · rw [hph] at hinv; exact hinv.1
+  · rw [hph] at hinv; exact hinv.1
+
+/-- **At a rest point the meter register is what the guest has left**: no potential is outstanding there. -/
+theorem chordRest_cu {blocks : Array MachBlock} {ms : Array MeterAt} {cs : ChordState}
+    (hinv : ChordInv blocks ms cs) (hrest : cs.IsRest) : ColdState.cu cs.toColdState = cs.meterCu := by
+  unfold ChordInv at hinv
+  rcases hrest with hph | ⟨c, v, hph⟩
+  · rw [hph] at hinv
+    have e : cs.toColdState = .running cs.st := by unfold ChordState.toColdState; rw [hph]
+    rw [e]; exact hinv.2.symm
+  · rw [hph] at hinv
+    have e : cs.toColdState = .halted c v := by unfold ChordState.toColdState; rw [hph]
+    rw [e]; exact hinv.2.1.symm
+
 /-- **Step and compute-unit effect conservation across chord-to-cold handover (`chord_stitch_effect_conservation_sound`):**
-    1. Abstract `steps (packedColdStep ir sys)` of a switched run `⟨c, f₁, f₂⟩` equals the exact sum
-       of fast abstract steps and cold continuation steps (`0` steps duplicated or lost);
-    2. At the handover cut-point `c`, `c.1.pot = 0` and `c.1.meterCu = c.1.st.vm.cu.toInt`, so
-       total guest compute units consumed `(vm₀.cu.toInt - finalCu)` split additively as
-       `(vm₀.cu.toInt - c.1.meterCu) + (c.1.st.vm.cu.toInt - finalCu)` (`0` CUs duplicated or lost). -/
+    for a fast run `f₁` to a cut `c` and a cold run `f₂` from it to the cold state `o₂`,
+    1. the abstract `packedColdStep` steps of the switched run `⟨c, f₁, f₂⟩` are the steps that `f₁` stands for plus those
+       of `f₂` (`0` steps duplicated or lost);
+    2. at the cut the potential is `0` and the meter register `c.1.meterCu` is what the guest has left there
+       (`ColdState.cu (H.dst c)`);
+    3. the units spent (`coldCuSpent`: units at the start less units at the end) are, for the fast part, what the meter
+       register lost since `vm₀`; for the cold part, the meter register at the cut less the units at the endpoint `o₂` itself;
+       and for the switched run, `vm₀`'s units less those at `o₂`, which is the sum of the two. -/
 theorem chord_stitch_effect_conservation_sound (ir : PackedIrProg) (blocks : Array MachBlock)
     (callee : Nat → Bool) (ms : Array MeterAt) (sys : SyscallHandler)
     (hmeter : MeterOk ir blocks callee ms)
@@ -2108,9 +2215,9 @@ theorem chord_stitch_effect_conservation_sound (ir : PackedIrProg) (blocks : Arr
       ((coldBaseSkew ir sys).down.at_
         ((coldBaseSkew ir sys).realizeAt
           ((chordHandover ir blocks callee ms sys hmeter).dst c)))
-      ((coldBaseSkew ir sys).down.at_ ((coldBaseSkew ir sys).observeAt o₂)))
-    (finalCu : Int) :
+      ((coldBaseSkew ir sys).down.at_ ((coldBaseSkew ir sys).observeAt o₂))) :
     let eSteps := steps (packedColdStep ir sys)
+    let eCu := coldCuSpent ir sys
     let hF := chordFastSkew_splitInterprets ir blocks callee ms sys hmeter
     let hG := coldBaseSkew_splitInterprets ir sys
     let H := chordHandover ir blocks callee ms sys hmeter
@@ -2119,20 +2226,213 @@ theorem chord_stitch_effect_conservation_sound (ir : PackedIrProg) (blocks : Arr
       eSteps.add (eSteps.of (hF.read vm₀ (H.src c) f₁)) (eSteps.of (hG.read (H.dst c) o₂ f₂)) ∧
     c.1.pot = 0 ∧
     Int64.ofInt c.1.meterCu = c.1.st.vm.cu ∧
-    (vm₀.cu.toInt - c.1.meterCu) + (c.1.st.vm.cu.toInt - finalCu) = vm₀.cu.toInt - finalCu := by
+    ColdState.cu (H.dst c) = c.1.meterCu ∧
+    eCu.of (hF.read vm₀ (H.src c) f₁) = vm₀.cu.toInt - c.1.meterCu ∧
+    eCu.of (hG.read (H.dst c) o₂ f₂) = c.1.meterCu - ColdState.cu o₂ ∧
+    eCu.of ((chord_stitch_splitInterprets ir blocks callee ms sys hmeter).read
+        (.inl vm₀) (.inr o₂) ⟨c, f₁, f₂⟩) = vm₀.cu.toInt - ColdState.cu o₂ ∧
+    eCu.of ((chord_stitch_splitInterprets ir blocks callee ms sys hmeter).read
+        (.inl vm₀) (.inr o₂) ⟨c, f₁, f₂⟩) =
+      eCu.add (eCu.of (hF.read vm₀ (H.src c) f₁)) (eCu.of (hG.read (H.dst c) o₂ f₂)) := by
   have heff := Skew.stitchSkew_effect_conservation_sound
     (chordHandover ir blocks callee ms sys hmeter)
     (steps (packedColdStep ir sys))
     (chordFastSkew_splitInterprets ir blocks callee ms sys hmeter)
     (coldBaseSkew_splitInterprets ir sys)
     (fun _ => rfl) vm₀ o₂ c f₁ f₂
+  have heffCu := Skew.stitchSkew_effect_conservation_sound
+    (chordHandover ir blocks callee ms sys hmeter)
+    (coldCuSpent ir sys)
+    (chordFastSkew_splitInterprets ir blocks callee ms sys hmeter)
+    (coldBaseSkew_splitInterprets ir sys)
+    (fun c => Int.sub_self (ColdState.cu c.1.toColdState)) vm₀ o₂ c f₁ f₂
   have hpot0 : c.1.pot = 0 := c.2.2.1
   have hmcu : c.1.meterCu = c.1.st.vm.cu.toInt := by
     have h := c.2.1.meterCu_eq
     omega
-  refine ⟨heff, hpot0, ?_, by omega⟩
-  rw [hmcu]
-  exact int64_ofInt_toInt _
+  have hcut : ColdState.cu c.1.toColdState = c.1.meterCu := chordRest_cu c.2.1 c.2.2.2
+  have hinit := chordInit_toColdState ir blocks ms vm₀
+  refine ⟨heff, hpot0, ?_, hcut, ?_, ?_, ?_, heffCu⟩
+  · rw [hmcu]
+    exact int64_ofInt_toInt _
+  · show ColdState.cu (ChordState.init ir blocks ms vm₀).toColdState - ColdState.cu c.1.toColdState = _
+    rw [hinit, hcut]
+    rfl
+  · show ColdState.cu c.1.toColdState - ColdState.cu o₂ = _
+    rw [hcut]
+  · show ColdState.cu (ChordState.init ir blocks ms vm₀).toColdState - ColdState.cu o₂ = _
+    rw [hinit]
+    rfl
+
+/-! ### 3.0 The Fast Machine's Own Path to a Halt -/
+
+/-- A transition that the fast machine makes by itself (`chordFastStep`), not a flush put in from outside. -/
+def ChordEdge.IsStep {ir : PackedIrProg} {blocks : Array MachBlock} {ms : Array MeterAt}
+    {sys : SyscallHandler} {x y : ChordState} : ChordEdge ir blocks ms sys x y → Prop
+  | .step _ => True
+  | .flush _ => False
+
+/-- **The fast machine's own path**: every transition is a step of `chordFastStep`. On such a path the machine comes to
+    `.handover` only where its own meter sends it: a tested head that the units do not cover, a fault, a trap or an
+    operation the fast machine leaves to the cold one, or an edge whose potential does not agree. -/
+def ChordPath.Own {ir : PackedIrProg} {blocks : Array MachBlock} {ms : Array MeterAt}
+    {sys : SyscallHandler} :
+    ∀ {x y : ChordState}, ChordPath ir blocks ms sys x y → Prop
+  | _, _, .stay _ => True
+  | _, _, .cons e rest => e.IsStep ∧ rest.Own
+
+/-- How many steps without an abstract tick the machine can still take in a row. -/
+def ChordPhase.rank : ChordPhase → Nat
+  | .atHead _ => 2
+  | .inBlock _ _ => 1
+  | .inSpan .. => 1
+  | .handover => 0
+  | .halted _ _ => 0
+
+theorem ChordPhase.rank_le_two (p : ChordPhase) : p.rank ≤ 2 := by
+  cases p <;> simp [ChordPhase.rank]
+
+theorem isRest_of_chordFastStep_none {ir : PackedIrProg} {blocks : Array MachBlock} {ms : Array MeterAt}
+    {sys : SyscallHandler} {x : ChordState} (h : chordFastStep ir blocks ms sys x = none) : x.IsRest := by
+  unfold chordFastStep at h
+  cases hph : x.phase with
+  | atHead b => rw [hph] at h; cases h
+  | inBlock b u => rw [hph] at h; cases h
+  | inSpan rem done nextSt nm np nph sv =>
+    rw [hph] at h
+    cases rem with
+    | zero => cases h
+    | succ r => cases h
+  | handover => exact .inl hph
+  | halted c v => exact .inr ⟨c, v, hph⟩
+
+theorem chordStepAbstractTicks_le_one (ir : PackedIrProg) (blocks : Array MachBlock) (ms : Array MeterAt)
+    (sys : SyscallHandler) (x : ChordState) : chordStepAbstractTicks ir blocks ms sys x ≤ 1 := by
+  unfold chordStepAbstractTicks
+  cases x.phase with
+  | atHead _ => exact Nat.zero_le 1
+  | handover => exact Nat.zero_le 1
+  | halted _ _ => exact Nat.zero_le 1
+  | inSpan _ _ _ _ _ _ _ => exact Nat.le_refl 1
+  | inBlock b u =>
+    dsimp only
+    split <;> omega
+
+/-- **A step without an abstract tick brings the machine nearer to one or to a rest.** From a head it goes into the
+    block or to `.handover`; in a block a step without a tick is the machine's own flush to `.handover`. -/
+theorem chordFastStep_silent_rank {ir : PackedIrProg} {blocks : Array MachBlock}
+    {callee : Nat → Bool} {ms : Array MeterAt} {sys : SyscallHandler}
+    (hmeter : MeterOk ir blocks callee ms) {x y : ChordState} (hx : ChordInv blocks ms x)
+    (hs : chordFastStep ir blocks ms sys x = some y)
+    (ht : chordStepAbstractTicks ir blocks ms sys x = 0) : y.phase.rank < x.phase.rank := by
+  unfold chordFastStep at hs
+  unfold chordStepAbstractTicks at ht
+  cases hph : x.phase with
+  | atHead b =>
+    rw [hph] at hs
+    injection hs with hy; subst hy
+    unfold stepChordHead
+    dsimp only
+    repeat' split
+    all_goals first
+      | exact (show (0 : Nat) < 2 by decide)
+      | exact (show (1 : Nat) < 2 by decide)
+  | inBlock b u =>
+    rw [hph] at hs ht
+    injection hs with hy; subst hy
+    dsimp only at ht
+    have hsp := stepChordInBlock_spec sys hmeter hph hx
+    generalize stepChordInBlock ir blocks ms (buildIdx ir blocks) sys x b u = res at hsp ht ⊢
+    rcases res with ⟨cs2, consumed, yq⟩
+    obtain ⟨_, hbranch⟩ := hsp
+    cases consumed with
+    | true => simp at ht
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte] at hbranch
+      obtain ⟨rfl, _⟩ := hbranch
+      exact (show (0 : Nat) < 1 by decide)
+  | inSpan rem done nextSt nm np nph sv =>
+    rw [hph] at ht
+    have ht' : (1 : Nat) = 0 := ht
+    exact absurd ht' (by decide)
+  | handover => rw [hph] at hs; cases hs
+  | halted c v => rw [hph] at hs; cases hs
+
+/-- **The fast machine's own path to where it stops, and the cold steps that are left.** From a state whose cold image
+    halts after `k` steps, the fast machine runs by its own steps alone to a rest state `z` (`.handover` or `.halted`,
+    where `chordFastStep` has no step and the potential is `0`), which takes at least one step unless it starts at a rest,
+    and stands for no more than `k` cold steps; the rest of them lead from `z` to the same halt. -/
+theorem chord_own_run_to_halt {ir : PackedIrProg} {blocks : Array MachBlock}
+    {callee : Nat → Bool} {ms : Array MeterAt} {sys : SyscallHandler}
+    (hmeter : MeterOk ir blocks callee ms) {code : ExitCode} {v : VmState} :
+    ∀ (n k : Nat) (x : ChordState), 3 * k + x.phase.rank ≤ n → ChordInv blocks ms x →
+      iter (packedColdStep ir sys) k x.toColdState = some (.halted code v) →
+      ∃ (z : ChordState) (p : ChordPath ir blocks ms sys x z),
+        p.Own ∧ ChordInv blocks ms z ∧ z.pot = 0 ∧ z.IsRest ∧ (¬ x.IsRest → 1 ≤ p.cost) ∧
+        p.abstractSteps ≤ k ∧
+        iter (packedColdStep ir sys) (k - p.abstractSteps) z.toColdState = some (.halted code v) := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    intro k x hn hx hk
+    cases hs : chordFastStep ir blocks ms sys x with
+    | none =>
+      have hrest := isRest_of_chordFastStep_none hs
+      exact ⟨x, .stay x, trivial, hx, chordRest_pot hx hrest, hrest, fun h => absurd hrest h, Nat.zero_le _, hk⟩
+    | some y =>
+      have hy : ChordInv blocks ms y := chordFastStep_preserves_inv sys hmeter hx hs
+      have hcold : iter (packedColdStep ir sys) (chordStepAbstractTicks ir blocks ms sys x) x.toColdState =
+          some y.toColdState := (ChordEdge.step hs).toColdIter hmeter hx
+      have hle1 := chordStepAbstractTicks_le_one ir blocks ms sys x
+      rcases Nat.eq_zero_or_pos (chordStepAbstractTicks ir blocks ms sys x) with ht0 | htpos
+      · rw [ht0] at hcold
+        have heq : x.toColdState = y.toColdState := Option.some.inj hcold
+        have hrank := chordFastStep_silent_rank hmeter hx hs ht0
+        obtain ⟨z, p, hown, hz, hpot, hrest, -, hle, hit⟩ :=
+          ih (3 * k + y.phase.rank) (by omega) k y (Nat.le_refl _) hy (by rw [← heq]; exact hk)
+        refine ⟨z, .cons (.step hs) p, ⟨trivial, hown⟩, hz, hpot, hrest, fun _ => ?_, ?_, ?_⟩
+        · show 1 ≤ 1 + p.cost
+          omega
+        · show chordStepAbstractTicks ir blocks ms sys x + p.abstractSteps ≤ k
+          omega
+        · show iter (packedColdStep ir sys) (k - (chordStepAbstractTicks ir blocks ms sys x + p.abstractSteps))
+            z.toColdState = _
+          rw [ht0, Nat.zero_add]
+          exact hit
+      · have ht1 : chordStepAbstractTicks ir blocks ms sys x = 1 := by omega
+        rw [ht1] at hcold
+        have hk1 : 1 ≤ k := by
+          rcases Nat.eq_zero_or_pos k with h0 | h0
+          · subst h0
+            have hx0 : x.toColdState = .halted code v := Option.some.inj hk
+            rw [hx0] at hcold
+            exact absurd hcold (by simp [iter, packedColdStep])
+          · exact h0
+        have hrest' := iter_rest hcold hk hk1
+        have hr2 := y.phase.rank_le_two
+        obtain ⟨z, p, hown, hz, hpot, hrest, -, hle, hit⟩ :=
+          ih (3 * (k - 1) + y.phase.rank) (by omega) (k - 1) y (Nat.le_refl _) hy hrest'
+        refine ⟨z, .cons (.step hs) p, ⟨trivial, hown⟩, hz, hpot, hrest, fun _ => ?_, ?_, ?_⟩
+        · show 1 ≤ 1 + p.cost
+          omega
+        · show chordStepAbstractTicks ir blocks ms sys x + p.abstractSteps ≤ k
+          omega
+        · show iter (packedColdStep ir sys) (k - (chordStepAbstractTicks ir blocks ms sys x + p.abstractSteps))
+            z.toColdState = _
+          rw [ht1, show k - (1 + p.abstractSteps) = k - 1 - p.abstractSteps by omega]
+          exact hit
+
+/-- **A run of the stitched machine that the meter makes by itself.** Before the crossing it is the fast machine's own
+    path (`ChordPath.Own`: steps of `chordFastStep` and no flush from outside), with at least one step unless it starts
+    at a rest; the crossing is at the rest state where that path ends. -/
+def chordOwnTest (ir : PackedIrProg) (blocks : Array MachBlock)
+    (callee : Nat → Bool) (ms : Array MeterAt) (sys : SyscallHandler)
+    (hmeter : MeterOk ir blocks callee ms) :
+    Test (chordHandover ir blocks callee ms sys hmeter).concrete :=
+  stitchTest
+    (fun {x _} (f : ChordPath ir blocks ms sys x _) =>
+      ChordPath.Own f ∧ (¬ ChordState.IsRest x → 1 ≤ ChordPath.cost f))
+    (fun _ => True) (fun _ => True)
 
 /-! ### 3.1 Stitched Chord-to-Cold Runner (`runChordStitchedFuel`) & `YieldObsEq` Soundness -/
 
@@ -2611,52 +2911,32 @@ private theorem packedRunState_to_coldIter (ir : PackedIrProg) (sys : SyscallHan
           injection hrun with hc hveq; subst hc; subst hveq
           exact False.elim (hnot ⟨rfl, hshort (f + 1) (by omega) (by omega)⟩)
 
-private theorem chordInit_st_eq (ir : PackedIrProg) (blocks : Array MachBlock) (ms : Array MeterAt)
-    (vm : VmState) : (ChordState.init ir blocks ms vm).st = { vm := vm } := by
-  unfold ChordState.init; dsimp only; split <;> rfl
-
-private theorem chordInit_phase_dichotomy (ir : PackedIrProg) (blocks : Array MachBlock)
-    (ms : Array MeterAt) (vm : VmState) :
-    (ChordState.init ir blocks ms vm).phase = .handover ∨
-    ∃ j, (ChordState.init ir blocks ms vm).phase = .atHead j := by
-  unfold ChordState.init; dsimp only
-  split
-  · exact .inr ⟨_, rfl⟩
-  · exact .inl rfl
-
-private def buildStitchedHaltRun (ir : PackedIrProg) (blocks : Array MachBlock)
+/-- **The meter's own stitched run to a halt.** If the cold stepper halts from `vm`, the stitched machine has a run
+    from its initial state to that halt whose fast part is the fast machine's own path: it starts with the fast machine's
+    steps wherever `ChordState.init` enters it, and crosses only at the rest state that those steps reach. -/
+theorem ownStitchedHaltRun (ir : PackedIrProg) (blocks : Array MachBlock)
     (callee : Nat → Bool) (ms : Array MeterAt) (sys : SyscallHandler)
     (hmeter : MeterOk ir blocks callee ms) (vm : VmState) {code : ExitCode} {v : VmState}
     {kCold : Nat}
     (hcold : iter (packedColdStep ir sys) kCold (.running { vm := vm }) = some (.halted code v)) :
-    let H := chordHandover ir blocks callee ms sys hmeter
-    Σ (endSt : H.concrete.State)
-      (_ : H.concrete.Run (.inl (ChordState.init ir blocks ms vm)) endSt),
-      PLift (stitchedToCold endSt = .halted code v) :=
-  let cs0 := ChordState.init ir blocks ms vm
-  let hinv0 := chordInit_inv ir blocks ms vm
-  let hst0 := chordInit_st_eq ir blocks ms vm
-  let H := chordHandover ir blocks callee ms sys hmeter
-  let c : H.Cross := ⟨cs0.flushToHandover, hinv0.flush_inv, rfl, .inl rfl⟩
-  have hok : (match cs0.phase with | .inSpan .. | .halted .. => False | _ => True) := by
-    rcases chordInit_phase_dichotomy ir blocks ms vm with h1 | ⟨j, h2⟩
-    · change (match (ChordState.init ir blocks ms vm).phase with | .inSpan .. | .halted .. => False | _ => True)
-      rw [h1]; trivial
-    · change (match (ChordState.init ir blocks ms vm).phase with | .inSpan .. | .halted .. => False | _ => True)
-      rw [h2]; trivial
-  have htc0 : cs0.flushToHandover.toColdState = .running { vm := vm } := by
-    show ColdState.running cs0.st = ColdState.running { vm := vm }
-    rw [hst0]
-  let f1 : ChordPath ir blocks ms sys cs0 cs0.flushToHandover :=
-    .cons (.flush hok) (.stay _)
-  let f2 : (runs (packedColdStep ir sys)).Run (H.dst c) (.halted code v) :=
-    ⟨kCold, by show iter (packedColdStep ir sys) kCold cs0.flushToHandover.toColdState = _; rw [htc0]; exact hcold⟩
-  ⟨.inr (.halted code v), ⟨c, f1, f2⟩, .up rfl⟩
+    ∃ f : (chordHandover ir blocks callee ms sys hmeter).concrete.Run
+        (.inl (ChordState.init ir blocks ms vm)) (.inr (.halted code v)),
+      chordOwnTest ir blocks callee ms sys hmeter f := by
+  obtain ⟨z, p, hown, hz, hpot, hrest, hstep, _, hit⟩ :=
+    chord_own_run_to_halt (sys := sys) hmeter (3 * kCold + (ChordState.init ir blocks ms vm).phase.rank) kCold
+      (ChordState.init ir blocks ms vm) (Nat.le_refl _) (chordInit_inv ir blocks ms vm)
+      (by rw [chordInit_toColdState]; exact hcold)
+  exact ⟨⟨⟨z, hz, hpot, hrest⟩, p, ⟨kCold - p.abstractSteps, hit⟩⟩, ⟨hown, hstep⟩, trivial, trivial⟩
 
 /-- **Target-independent end-to-end composition of `SkewMeter` with any `VerifiedTarget` (`skewMeter_target_sound`):**
     Connects `Sbpf.runFuel` -> `SkewMeter` (`checkedMeter` + `chordStitchedSkew`) -> `vt.hostMachine`
     via `Skew.compose`, certifying `MeterOk`, `YieldObsEq` (exact pre-syscall `vm.cu` & OOC-vs-abort
-    separation), an explicit composite `Skew.compose` `BothRun` bridge witness, and native `Reads`. -/
+    separation), an explicit composite `Skew.compose` `BothRun` bridge witness, and native `Reads`.
+    The middle run of the bridge is the meter's own (`chordOwnTest`): the fast machine's steps from where
+    `ChordState.init` enters it to the rest state it reaches, and the cold stepper from there. It is entered at a
+    block head (`canonicalPlan_init_atHead`), so that run has at least one step of the fast machine.
+    The image that the host runs is `vt.compile s ir plan`. It does not take `callee` or the chord meter, so the
+    bridge ties it to the chord machine by the outcome and the yields of the IR, not charge by charge. -/
 theorem skewMeter_target_sound {Arch MState : Type}
     (vt : VerifiedTarget Arch MState packedSemantics)
     (T : Text) (o : OptPreset) (callee : Nat → Bool) {s : Arch}
@@ -2686,6 +2966,9 @@ theorem skewMeter_target_sound {Arch MState : Type}
         S.down.at_ (S.observeAt oF) = m' ∧
         1 ≤ kHost ∧
         (S.down.run g).1 = kHost ∧
+        chordOwnTest ir plan.blocks callee ms sys (canonicalPlan_checkedMeter_ok callee (T.wf o) (T.canon o))
+          ((skewMeterToTargetSkew vt T o callee hcode hsys host).up.run g.l) ∧
+        (∃ j, (ChordState.init ir plan.blocks ms vm).phase = .atHead j) ∧
         vt.adequacy.atCleanReturn s m' ∧
         Reads (vt.adequacy.readExitCode s m') (vt.adequacy.readRemCu s m')
           (vt.adequacy.readHaltPc s m') (vt.adequacy.readRetR0 s m') code vmF) ∨
@@ -2715,8 +2998,7 @@ theorem skewMeter_target_sound {Arch MState : Type}
       obtain ⟨kCold, _, _, hColdIter⟩ :=
         packedRunState_to_coldIter ir sys fuel { vm := vm } code v
           (packedIrStateValid_init vm) hv hnotV
-      let ⟨endSt, fM, .up hendCold⟩ :=
-        buildStitchedHaltRun ir plan.blocks callee ms sys hmeter vm hColdIter
+      obtain ⟨fM, hown⟩ := ownStitchedHaltRun ir plan.blocks callee ms sys hmeter vm hColdIter
       let U := sbpfToSkewMeterSkew T o callee sys
       let L := skewMeterToTargetSkew vt T o callee hcode hsys host
       let M := (chordHandover ir plan.blocks callee ms sys hmeter).concrete
@@ -2724,20 +3006,21 @@ theorem skewMeter_target_sound {Arch MState : Type}
       let ru : U.RealizePt := ⟨vm, hvm⟩
       let rl : L.RealizePt := ⟨(vm, m), hvm, hm⟩
       let r0 : S.RealizePt := ⟨rl, ru, ⟨M.stay _, trivial⟩⟩
-      let ou : U.ObservePt := ⟨((code, vmF), endSt), v, hendCold, obs⟩
-      let ol : L.ObservePt := ⟨(endSt, m'), code, v, hendCold, hhalt⟩
-      let oF : S.ObservePt := ⟨ol, ou, ⟨M.stay endSt, trivial⟩⟩
+      let ou : U.ObservePt := ⟨((code, vmF), .inr (.halted code v)), v, rfl, obs⟩
+      let ol : L.ObservePt := ⟨(.inr (.halted code v), m'), code, v, rfl, hhalt⟩
+      let oF : S.ObservePt := ⟨ol, ou, ⟨M.stay (.inr (.halted code v)), trivial⟩⟩
       let gu : U.B.Run (U.realizeAt ru) (U.observeAt ou) := (⟨kSbpf, hSbpfIter⟩, fM)
       let gl : L.B.Run (L.realizeAt rl) (L.observeAt ol) := (fM, ⟨kHost, hStepN⟩)
-      have hcellEq : M.seq (M.seq (M.stay _) (L.up.run gl)) (M.stay endSt) = U.down.run gu := by
-        change M.seq (M.seq (M.stay _) fM) (M.stay endSt) = fM
+      have hcellEq : M.seq (M.seq (M.stay _) (L.up.run gl)) (M.stay (.inr (.halted code v))) = U.down.run gu := by
+        change M.seq (M.seq (M.stay _) fM) (M.stay (.inr (.halted code v))) = fM
         rw [M.stay_seq, M.seq_stay]
-      obtain ⟨cell⟩ := (Skew.cell_out (M := M) (M.stay _) (M.stay endSt) (U.down.run gu) (L.up.run gl)).mpr hcellEq
+      obtain ⟨cell⟩ := (Skew.cell_out (M := M) (M.stay _) (M.stay (.inr (.halted code v))) (U.down.run gu) (L.up.run gl)).mpr hcellEq
       let g : S.B.Run (S.realizeAt r0) (S.observeAt oF) := ⟨gu, gl, cell⟩
       obtain ⟨r1, r2, r3, r4, r5, r6⟩ :=
         vt.adequacy.sim_observes_halt s ir plan sys host
           (T.wf o) (T.canon o) hsys hcode code v m' hhalt
-      exact .inl ⟨r0, oF, g, kHost, m', hStepN, rfl, rfl, rfl, rfl, hk1, rfl, r1,
+      exact .inl ⟨r0, oF, g, kHost, m', hStepN, rfl, rfl, rfl, rfl, hk1, rfl, hown,
+        canonicalPlan_init_atHead callee (T.wf o) (T.canon o) hsys.pcWf (T.entry_state o hvm), r1,
         Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
 
@@ -2771,6 +3054,9 @@ theorem skewMeter_x64_sound (T : Text) (o : OptPreset) (callee : Nat → Bool)
         S.down.at_ (S.observeAt oF) = m' ∧
         1 ≤ kHost ∧
         (S.down.run g).1 = kHost ∧
+        chordOwnTest ir plan.blocks callee ms sys (canonicalPlan_checkedMeter_ok callee (T.wf o) (T.canon o))
+          ((skewMeterToTargetSkew X64Safe.target T o callee hcode hsys host).up.run g.l) ∧
+        (∃ j, (ChordState.init ir plan.blocks ms vm).phase = .atHead j) ∧
         X64Adequacy.atCleanReturn s.abi m'.1.1 ∧
         Reads (X64Adequacy.readExitCode s.abi m'.1.1) (X64Adequacy.readRemCu s.abi m'.1.1)
           (X64Adequacy.readHaltPc s.abi m'.1.1) (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF) ∨
@@ -2807,6 +3093,9 @@ theorem skewMeter_arm64_sound (T : Text) (o : OptPreset) (callee : Nat → Bool)
         S.down.at_ (S.observeAt oF) = m' ∧
         1 ≤ kHost ∧
         (S.down.run g).1 = kHost ∧
+        chordOwnTest ir plan.blocks callee ms sys (canonicalPlan_checkedMeter_ok callee (T.wf o) (T.canon o))
+          ((skewMeterToTargetSkew Arm64Safe.target T o callee hcode hsys host).up.run g.l) ∧
+        (∃ j, (ChordState.init ir plan.blocks ms vm).phase = .atHead j) ∧
         Arm64AdequacyBundle.atCleanReturn s m' ∧
         Reads (Arm64AdequacyBundle.readExitCode s m') (Arm64AdequacyBundle.readRemCu s m')
           (Arm64AdequacyBundle.readHaltPc s m') (Arm64AdequacyBundle.readRetR0 s m') code vmF) ∨
@@ -2981,7 +3270,12 @@ theorem witness_skewMeter_sound :
 #trjitt_verify_axioms chord_stitch_splitInterprets
 #trjitt_verify_axioms chord_stitch_observesWithin
 #trjitt_verify_axioms chord_stitchToBase_observesWithin
+#trjitt_verify_axioms chordRest_cu
 #trjitt_verify_axioms chord_stitch_effect_conservation_sound
+#trjitt_verify_axioms chordFastStep_silent_rank
+#trjitt_verify_axioms canonicalPlan_init_atHead
+#trjitt_verify_axioms chord_own_run_to_halt
+#trjitt_verify_axioms ownStitchedHaltRun
 #trjitt_verify_axioms chord_syscall_yieldObsEq_sound
 #trjitt_verify_axioms skewMeter_target_sound
 #trjitt_verify_axioms skewMeter_x64_sound

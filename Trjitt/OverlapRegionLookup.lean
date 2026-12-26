@@ -26,6 +26,11 @@ holds the access, and `x64_pick`, `arm64_load` and `arm64_overlap_load_last` ins
 A store to marked chunks must also get through. The last entry at or below the address is the direct one
 (`last_direct`), and `arm64_overlap_store_last_direct` is that for the words of the ARM64 store helper.
 `first_match_refuses_marked` shows why a store must not take the first entry that holds it.
+
+A store that traps reaches the host, which marks the chunks of the store and of the 7 bytes after it (`markStore`)
+and publishes the table of the accounts as they then are. `StoreRun` is that protocol with the calls of the host it
+takes, and `store_traps_at_most_once` shows that it always ends, with no call or with one: the entry that decides the
+second try is direct. `run_end_traps_once` is a store that takes exactly one.
 -/
 
 namespace Trjitt.OverlapRegionLookup
@@ -944,15 +949,155 @@ theorem tooth_trapping_piece_stops :
       ⟨0x400001000#64, 4096#64, 0x10001000#64, 1#32⟩, ⟨0x400001ff9#64, 4103#64, 0x10001ff9#64, 2#32⟩]
     (demo 1).Inside 0x400000ffc 8 ∧ ∀ e ∈ t, ¬ Holds e 0x400000ffc 8 := by decide
 
-/-- A store to the last 7 bytes of a marked run calls the host although its chunk is marked: the last entry at or below offset 8186
-    is the trapping one from 8185 on. The host marks the 7 bytes after the store too, so the next chunk, and then the store is direct. -/
+/-! ## A store that traps: the host's step and the second try -/
+
+/-- **The host's answer to a trapped store of `k` bytes at `a`** (`mark` in `tests/overlap_cow.c`): the chunks of the store and of the 7
+    bytes after it, as far as the account goes, are now the program's. -/
+def Account.mark (A : Account) (a k : Nat) : Account :=
+  { A with marked := fun c => A.marked c ||
+      (decide ((a - A.base.toNat) / A.chunk ≤ c) && decide (c * A.chunk < min (a - A.base.toNat + k + 7) A.len.toNat)) }
+
+/-- The accounts after the host has answered: the writable account that holds the store is marked (`owner` and `mark` in
+    `tests/overlap_cow.c`), the others are as they were. -/
+def markStore (accts : List Account) (a k : Nat) : List Account :=
+  accts.map fun B => if B.Inside a k ∧ B.writable = true then B.mark a k else B
+
+/-- The entry that decides a store at `a`, the last that starts at or below it, is direct. -/
+def DirectAt (t : List ExtEntry) (a : Nat) : Prop := ∃ i, ∃ l : LastAt t a i, Direct (t[i]'l.1)
+
+/-- The entry that decides a store at `a` traps: native code calls the host. -/
+def TrapsAt (t : List ExtEntry) (a : Nat) : Prop := ∃ i, ∃ l : LastAt t a i, Traps (t[i]'l.1)
+
+/-- The deciding entry is one entry. -/
+theorem lastAt_unique {t : List ExtEntry} {a i j : Nat} (hi : LastAt t a i) (hj : LastAt t a j) : i = j := by
+  obtain ⟨h1, h2, h3⟩ := hi
+  obtain ⟨g1, g2, g3⟩ := hj
+  rcases Nat.lt_trichotomy i j with h | h | h
+  · have := h3 j g1 h; omega
+  · exact h
+  · have := g3 i h1 h; omega
+
+theorem not_directAt_of_trapsAt {t : List ExtEntry} {a : Nat} (h : TrapsAt t a) : ¬ DirectAt t a := by
+  rintro ⟨j, lj, hd⟩
+  obtain ⟨i, li, ht⟩ := h
+  have e := lastAt_unique li lj
+  subst e
+  exact not_direct_of_traps ht hd
+
+/-- **A store by native code and the host together**, with the calls of the host it takes. Where the entry that decides is direct the
+    store is done with no call. Where it traps, the host is called once, marks (`markStore`) and publishes the table of the accounts
+    as they then are, and the store is tried again: it is done if the entry that decides now is direct. There is no third case, so a
+    store that this relation does not describe is one that never gets through. -/
+inductive StoreRun (accts : List Account) (a k : Nat) : List Account → Nat → Prop
+  | direct : DirectAt (glue accts) a → StoreRun accts a k accts 0
+  | trapped : TrapsAt (glue accts) a → DirectAt (glue (markStore accts a k)) a → StoreRun accts a k (markStore accts a k) 1
+
+theorem mark_ok (hO : A.Ok) (hw : A.writable = true) (a k : Nat) : (A.mark a k).Ok where
+  fits := hO.fits
+  chunk := hO.chunk
+  cnt := hO.cnt
+  ro := fun h => by rw [show (A.mark a k).writable = A.writable from rfl, hw] at h; cases h
+
+theorem mark_marks (hO : A.Ok) (hk : 0 < k) (hlo : A.base.toNat ≤ a) {b : Nat} (h1 : a ≤ b) (h2 : b ≤ a + 7) (h3 : b < A.stop) :
+    (A.mark a k).MarkedAt b := by
+  have hc := hO.chunk
+  unfold Account.stop at h3
+  show (A.marked ((b - A.base.toNat) / A.chunk) ||
+    (decide ((a - A.base.toNat) / A.chunk ≤ (b - A.base.toNat) / A.chunk) &&
+      decide ((b - A.base.toNat) / A.chunk * A.chunk < min (a - A.base.toNat + k + 7) A.len.toNat))) = true
+  have e1 : (a - A.base.toNat) / A.chunk ≤ (b - A.base.toNat) / A.chunk := Nat.div_le_div_right (by omega)
+  have e2 : (b - A.base.toNat) / A.chunk * A.chunk ≤ b - A.base.toNat := Nat.div_mul_le_self _ _
+  have e3 : (b - A.base.toNat) / A.chunk * A.chunk < min (a - A.base.toNat + k + 7) A.len.toNat := by
+    rw [Nat.lt_min]; omega
+  rw [decide_eq_true e1, decide_eq_true e3]
+  simp
+
+theorem markStore_ok (hok : ∀ A ∈ accts, A.Ok) (a k : Nat) : ∀ B ∈ markStore accts a k, B.Ok := by
+  intro B hB
+  obtain ⟨C, hC, rfl⟩ := List.mem_map.mp hB
+  split
+  · rename_i h; exact mark_ok (hok C hC) h.2 a k
+  · exact hok C hC
+
+theorem markStore_apart (hap : accts.Pairwise fun A B => A.stop ≤ B.base.toNat) (a k : Nat) :
+    (markStore accts a k).Pairwise fun A B => A.stop ≤ B.base.toNat := by
+  have e : ∀ B : Account, (if B.Inside a k ∧ B.writable = true then B.mark a k else B).stop = B.stop ∧
+      (if B.Inside a k ∧ B.writable = true then B.mark a k else B).base = B.base := fun B => by
+    split <;> exact ⟨rfl, rfl⟩
+  refine List.pairwise_map.mpr (hap.imp fun {A B} h => ?_)
+  rw [(e A).1, (e B).2]
+  exact h
+
+/-- **After the host's step the store is direct.** The entry that decides a store of at most 8 bytes inside a writable account, in
+    the table of the accounts as the host has marked them, holds the store, is direct and is a part of that account. -/
+theorem marked_store_direct (hok : ∀ A ∈ accts, A.Ok) (hap : accts.Pairwise fun A B => A.stop ≤ B.base.toNat) (hA : A ∈ accts)
+    (hw : A.writable = true) (hk : 0 < k) (hk8 : k ≤ 8) (hin : A.Inside a k) :
+    ∃ i, ∃ l : LastAt (glue (markStore accts a k)) a i,
+      Holds ((glue (markStore accts a k))[i]'l.1) a k ∧ Direct ((glue (markStore accts a k))[i]'l.1) := by
+  have hok' := markStore_ok hok a k
+  have hap' := markStore_apart hap a k
+  have hA' : A.mark a k ∈ markStore accts a k :=
+    List.mem_map.mpr ⟨A, hA, by rw [ite_eq_left ⟨hin, hw⟩]⟩
+  have hin' : (A.mark a k).Inside a k := hin
+  obtain ⟨i, hl⟩ := lastAt_exists (exists_below (glue_coherent hok' hap') hA' hk hin')
+  obtain ⟨hi, hh, hd⟩ := last_direct hok' hap' hA' hk hk8 hin'
+    (fun b h1 h2 h3 => mark_marks (hok A hA) hk hin.1 h1 h2 h3) hl
+  exact ⟨i, hl, hh, hd⟩
+
+/-- **A store traps at most once.** A store of at most 8 bytes inside a writable account always gets through, with no call of the
+    host or with exactly one, and then the entry that decides it is direct and holds it. The count is 1 exactly when the deciding entry
+    of the table before it traps. -/
+theorem store_traps_at_most_once (hok : ∀ A ∈ accts, A.Ok) (hap : accts.Pairwise fun A B => A.stop ≤ B.base.toNat) (hA : A ∈ accts)
+    (hw : A.writable = true) (hk : 0 < k) (hk8 : k ≤ 8) (hin : A.Inside a k) :
+    ∃ accts' n, StoreRun accts a k accts' n ∧ n ≤ 1 ∧ (n = 1 ↔ TrapsAt (glue accts) a) ∧
+      ∃ i, ∃ l : LastAt (glue accts') a i, Holds ((glue accts')[i]'l.1) a k ∧ Direct ((glue accts')[i]'l.1) := by
+  have coh := glue_coherent hok hap
+  obtain ⟨i, hl⟩ := lastAt_exists (exists_below coh hA hk hin)
+  obtain ⟨hi, hh⟩ := last_holds coh hA hk hk8 hin hl
+  by_cases hd : Direct (glue accts)[i]
+  · have hD : DirectAt (glue accts) a := ⟨i, hl, hd⟩
+    refine ⟨accts, 0, .direct hD, Nat.zero_le _, ⟨fun h => absurd h (by decide), fun h => absurd hD (not_directAt_of_trapsAt h)⟩, i, hl, hh, hd⟩
+  · have hp := pieceOf_of_holds coh hA (List.getElem_mem hi) hk hin hh
+    have hT : TrapsAt (glue accts) a := ⟨i, hl, hp.traps hd hw⟩
+    obtain ⟨j, lj, hj, hdj⟩ := marked_store_direct hok hap hA hw hk hk8 hin
+    exact ⟨markStore accts a k, 1, .trapped hT ⟨j, lj, hdj⟩, Nat.le_refl _, ⟨fun _ => hT, fun _ => rfl⟩, j, lj, hj, hdj⟩
+
+theorem glue_demo1_marked : glue (markStore [demo 1] 0x400001ffa 8) =
+    [⟨0x400000000#64, 12288#64, 0x10000000#64, 2#32⟩, ⟨0x400001000#64, 8192#64, 0x10001000#64, 1#32⟩] := by
+  decide +kernel
+
+/-- **A store to the last 7 bytes of a marked run takes exactly one call of the host**, although its chunk is marked: the last entry
+    at or below offset 8186 is the trapping one from 8185 on. The host's step (`markStore`) marks the 7 bytes after the store too, so
+    the next chunk, and in the table it then publishes the store is direct. -/
 theorem run_end_traps_once :
-    LastAt (glue [demo 1]) 0x400001ffa 2 ∧ (demo 1).MarkedAt 0x400001ffa ∧ (∃ e, (glue [demo 1])[2]? = some e ∧ Traps e) ∧
-      glue [{ demo 1 with marked := fun x => x == 1 || x == 2 }] =
+    (demo 1).MarkedAt 0x400001ffa ∧ LastAt (glue [demo 1]) 0x400001ffa 2 ∧ (∃ e, (glue [demo 1])[2]? = some e ∧ Traps e) ∧
+      StoreRun [demo 1] 0x400001ffa 8 (markStore [demo 1] 0x400001ffa 8) 1 ∧
+      (∀ accts' n, StoreRun [demo 1] 0x400001ffa 8 accts' n → n = 1) ∧
+      glue (markStore [demo 1] 0x400001ffa 8) =
         [⟨0x400000000#64, 12288#64, 0x10000000#64, 2#32⟩, ⟨0x400001000#64, 8192#64, 0x10001000#64, 1#32⟩] := by
-  rw [glue_demo1]
-  refine ⟨⟨by decide, by decide, fun j hj h0 => ?_⟩, by decide, ⟨_, rfl, by decide⟩, by decide +kernel⟩
-  simp only [List.length_cons, List.length_nil] at hj; omega
+  have hl : LastAt (glue [demo 1]) 0x400001ffa 2 := by
+    rw [glue_demo1]
+    refine ⟨by decide, by decide, fun j hj h0 => ?_⟩
+    simp only [List.length_cons, List.length_nil] at hj; omega
+  have ht : TrapsAt (glue [demo 1]) 0x400001ffa := by
+    refine ⟨2, hl, ?_⟩
+    have key : ∀ (t : List ExtEntry) (h2 : 2 < t.length),
+        t = [⟨0x400000000#64, 12288#64, 0x10000000#64, 2#32⟩, ⟨0x400001000#64, 4096#64, 0x10001000#64, 1#32⟩,
+          ⟨0x400001ff9#64, 4103#64, 0x10001ff9#64, 2#32⟩] → Traps t[2] := by
+      intro t h2 e; subst e; decide +revert
+    exact key _ _ glue_demo1
+  obtain ⟨accts', n, hrun, -, hn, -⟩ := store_traps_at_most_once (accts := [demo 1]) (A := demo 1) (a := 0x400001ffa) (k := 8)
+    (fun A hA => by rw [List.mem_singleton.mp hA]; exact demo_ok 1) (List.pairwise_singleton ..) (List.mem_singleton.mpr rfl) rfl
+    (by decide) (by decide) (by decide)
+  have h1 : n = 1 := hn.mpr ht
+  subst h1
+  have hrun' : StoreRun [demo 1] 0x400001ffa 8 (markStore [demo 1] 0x400001ffa 8) 1 := by
+    cases hrun with
+    | trapped _ hd => exact .trapped ht hd
+  refine ⟨by decide, hl, ⟨_, by rw [glue_demo1]; rfl, by decide⟩, hrun', fun accts'' m hr => ?_, glue_demo1_marked⟩
+  cases hr with
+  | direct hd => exact absurd hd (not_directAt_of_trapsAt ht)
+  | trapped _ _ => rfl
 
 /-- **The first entry that holds a store can trap although its chunk is marked.** A helper that takes that
     entry asks the host, finds it again and reports an access violation. The last entry that starts at or
@@ -976,6 +1121,8 @@ theorem first_match_refuses_marked :
 #trjitt_verify_axioms arm64_overlap_load_last
 #trjitt_verify_axioms arm64_overlap_store
 #trjitt_verify_axioms arm64_overlap_store_last_direct
+#trjitt_verify_axioms marked_store_direct
+#trjitt_verify_axioms store_traps_at_most_once
 #trjitt_verify_axioms run_end_traps_once
 #trjitt_verify_axioms glue_coherent
 #trjitt_verify_axioms last_direct

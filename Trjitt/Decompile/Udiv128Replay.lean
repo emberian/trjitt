@@ -7,8 +7,12 @@ import Trjitt.Decompile.FissionTapeCall
 
 What a tape means by a call is `replay`: the callee run by itself, on what it is given (`FissionTape.lean`). It is stricter than the
 program's own run: a byte nobody stored, or a store that was not recorded, ends it. **`replay_divmod`**: for a
-function with a certificate it does end, and gives quotient, remainder and the certificate's count of instructions. So a host may compute
-the three instead of running the callee, and the tape means what it meant.
+function with a certificate it does end, and gives quotient, remainder and the certificate's count of instructions.
+
+A re-run also leaves a value for `r0`, which the tape keeps as the call's own value, and for a function that returns through memory the
+certificate does not say what it is. So the three alone do not replace the call. **`replay_divmod_tape`** says when they do: in a tape where
+no operation after the call reads that value (`Unread`, a test of the tape), the tape means the same with quotient and remainder in the four
+cells, the certificate's count, and any value whatever for `r0`. That is what a host that computes the division itself relies on.
 -/
 
 namespace Trjitt.Decompile.Udiv128
@@ -319,7 +323,9 @@ theorem site_pre {ret : UInt64} {d : Nat} (h : Site P c d ret) (hd : d ≤ 23) {
     rw [show 8 * (o / 8) = o by omega] at hj
     exact ⟨hp, UInt64.le_iff_toNat_le.mpr (by rw [e]; show 0x200000000 ≤ _; omega), by simp, j, hj⟩
 
-/-- **The re-run of a division with a certificate ends**, with quotient and remainder, after exactly the instructions the certificate says. -/
+/-- **The re-run of a division with a certificate ends**, with quotient and remainder, after exactly the instructions the certificate says.
+Its `r0` is whatever the callee leaves there: the certificate of a function that returns through memory does not name it (`Post.inRegs` is
+for the other kind). A tape keeps that value, so see `replay_divmod_tape` for what a host may put in its place. -/
 theorem replay_divmod {s : Spec} (hc : CertIn (rerun P c iv) c.entry s) (hk : s.kind = .divmod) (hr : s.regs = false) (hb : s.bound ≤ replayLimit)
     (hd : s.depth ≤ 23) {rv : Array UInt64} (h : Site P c s.depth (rv.getD 0 0)) (hin : c.ins = #[]) (hz : nat2 (rv.getD 3 0) (rv.getD 4 0) ≠ 0) :
     ∃ r0 outs, replay P c rv iv = some (s.cost.steps (operands (rv.getD 1 0) (rv.getD 2 0) (rv.getD 3 0) (rv.getD 4 0)), r0, outs) ∧ outs.size = 4 ∧
@@ -400,6 +406,280 @@ theorem replay_divmod {s : Spec} (hc : CertIn (rerun P c iv) c.entry s) (hk : s.
     simp only [Option.getD_some] at hx
     simp [Array.getD_eq_getD_getElem?, hj4, hx]
 
+/-! ## The call in its tape: `r0` that nobody reads -/
+
+/-- The values an operation of the tape `t` reads. A call reads its registers and the words it is given. -/
+def reads (t : FissionTape) : FissionOp → List Nat
+  | .bin _ a b => [a, b]
+  | .storex _ a b _ => [a, b]
+  | .range a b c => [a, b, c]
+  | .un _ a => [a]
+  | .acca a => [a]
+  | .accb a => [a]
+  | .guard a _ => [a]
+  | .store _ a _ => [a]
+  | .out a _ => [a]
+  | .roload _ a _ => [a]
+  | .loadx _ _ a => [a]
+  | .call i => match t.calls[i]? with
+    | some c => c.regs.toList ++ c.ins.toList.map (·.2.2)
+    | none => []
+  | .nop => []
+  | .load .. => []
+  | .callout .. => []
+  | .accz => []
+  | .acceq => []
+
+/-- No operation of `l` reads value `j`. -/
+def Unread (t : FissionTape) (j : Nat) (l : List FissionOp) : Bool := l.all fun o => (reads t o).all (· != j)
+
+theorem reads_call {t : FissionTape} {i : Nat} {c : CallSpec} (h : t.calls[i]? = some c) :
+    reads t (.call i) = c.regs.toList ++ c.ins.toList.map (·.2.2) := by
+  simp only [reads, h]
+
+/-- Two states of a tape that differ at most in value `j`. -/
+structure Alike (j : Nat) (s s' : TSt) : Prop where
+  size : s.vals.size = s'.vals.size
+  v : ∀ a, a ≠ j → s.v a = s'.v a
+  acca : s.acca = s'.acca
+  accb : s.accb = s'.accb
+  outs : s.outs = s'.outs
+  steps : s.steps = s'.steps
+  stores : s.stores = s'.stores
+  units : s.units = s'.units
+
+theorem Alike.push {j : Nat} {s s' : TSt} (h : Alike j s s') (x : UInt64) : Alike j (s.push x) (s'.push x) where
+  size := by show (s.vals.push x).size = (s'.vals.push x).size; rw [Array.size_push, Array.size_push, h.size]
+  v := fun a ha => by
+    have e := h.v a ha
+    unfold TSt.v at e
+    show (s.vals.push x).getD a 0 = (s'.vals.push x).getD a 0
+    rw [Array.getD_eq_getD_getElem?, Array.getD_eq_getD_getElem?] at e
+    rw [Array.getD_eq_getD_getElem?, Array.getD_eq_getD_getElem?, Array.getElem?_push, Array.getElem?_push, h.size]
+    split
+    · rfl
+    · exact e
+  acca := h.acca
+  accb := h.accb
+  outs := h.outs
+  steps := h.steps
+  stores := h.stores
+  units := h.units
+
+/-- Both end, alike, or neither does. -/
+def AlikeO (j : Nat) : Option TSt → Option TSt → Prop
+  | some u, some u' => Alike j u u'
+  | none, none => True
+  | _, _ => False
+
+theorem alikeO_ite {j : Nat} {p : Prop} [Decidable p] {u u' : TSt} (h : Alike j u u') :
+    AlikeO j (if p then some u else none) (if p then some u' else none) := by
+  split
+  · exact h
+  · exact True.intro
+
+/-- **One operation that does not read value `j` keeps two states alike.** -/
+theorem tstep_alike {Ps : Array Prog} {t : FissionTape} {M : Mem} {j : Nat} {s s' : TSt} (h : Alike j s s') (o : FissionOp)
+    (hr : ∀ a ∈ reads t o, a ≠ j) : AlikeO j (tstep Ps t M s o) (tstep Ps t M s' o) := by
+  have hv : ∀ a ∈ reads t o, s.v a = s'.v a := fun a ha => h.v a (hr a ha)
+  cases o with
+  | nop => exact h.push 0
+  | load w a => exact h.push _
+  | bin op a b =>
+    show Alike j (s.push (op.eval (s.v a) (s.v b))) (s'.push (op.eval (s'.v a) (s'.v b)))
+    rw [hv a (.head _), hv b (.tail _ (.head _))]
+    exact h.push _
+  | un op a =>
+    show Alike j (s.push (op.eval (s.v a))) (s'.push (op.eval (s'.v a)))
+    rw [hv a (.head _)]
+    exact h.push _
+  | call i =>
+    simp only [tstep]
+    cases hc : t.calls[i]? with
+    | none => exact True.intro
+    | some c =>
+      have hrd := reads_call hc
+      have e1 : c.regs.map s.v = c.regs.map s'.v :=
+        Array.ext' (by
+          rw [Array.toList_map, Array.toList_map]
+          exact List.map_congr_left fun a ha => hv a (by rw [hrd]; exact List.mem_append_left _ ha))
+      have e2 : (c.ins.map fun q => s.v q.2.2) = (c.ins.map fun q => s'.v q.2.2) :=
+        Array.ext' (by
+          rw [Array.toList_map, Array.toList_map]
+          exact List.map_congr_left fun q hq => hv q.2.2 (by
+            rw [hrd]; exact List.mem_append_right _ (List.mem_map_of_mem hq)))
+      dsimp only
+      rw [e1, e2]
+      cases c.eval Ps (c.regs.map s'.v) (c.ins.map fun q => s'.v q.2.2) with
+      | none => exact True.intro
+      | some r =>
+        exact ⟨(h.push r.2.1).size, (h.push r.2.1).v, h.acca, h.accb, rfl, rfl, h.stores, h.units⟩
+  | callout k i =>
+    show Alike j (s.push (if k < (t.calls.getD i default).nres then s.outs.getD k 0 else s.steps.toUInt64))
+      (s'.push (if k < (t.calls.getD i default).nres then s'.outs.getD k 0 else s'.steps.toUInt64))
+    rw [h.outs, h.steps]
+    exact h.push _
+  | accz => exact ⟨(h.push 0).size, (h.push 0).v, rfl, rfl, h.outs, h.steps, h.stores, h.units⟩
+  | acca a =>
+    exact ⟨(h.push 0).size, (h.push 0).v,
+      by show (s.acca + (s.v a).toNat) % 2 ^ 128 = (s'.acca + (s'.v a).toNat) % 2 ^ 128; rw [h.acca, hv a (.head _)],
+      h.accb, h.outs, h.steps, h.stores, h.units⟩
+  | accb a =>
+    exact ⟨(h.push 0).size, (h.push 0).v, h.acca,
+      by show (s.accb + (s.v a).toNat) % 2 ^ 128 = (s'.accb + (s'.v a).toNat) % 2 ^ 128; rw [h.accb, hv a (.head _)],
+      h.outs, h.steps, h.stores, h.units⟩
+  | acceq =>
+    show Alike j (s.push (bit (s.acca == s.accb))) (s'.push (bit (s'.acca == s'.accb)))
+    rw [h.acca, h.accb]
+    exact h.push _
+  | guard a pol =>
+    simp only [tstep]
+    rw [hv a (.head _)]
+    exact alikeO_ite (h.push 0)
+  | store w a at' =>
+    exact ⟨(h.push 0).size, (h.push 0).v, h.acca, h.accb, h.outs, h.steps,
+      by show (at', w, s.v a) :: s.stores = (at', w, s'.v a) :: s'.stores; rw [h.stores, hv a (.head _)], h.units⟩
+  | out a slot =>
+    exact ⟨(h.push 0).size, (h.push 0).v, h.acca, h.accb, h.outs, h.steps, h.stores,
+      by show (if slot = 0 then s.v a else s.units) = (if slot = 0 then s'.v a else s'.units); rw [h.units, hv a (.head _)]⟩
+  | roload w a p =>
+    simp only [tstep]
+    rw [hv a (.head _)]
+    cases Ps[t.ros.getD p 0]? with
+    | none => exact True.intro
+    | some P =>
+      dsimp only
+      exact alikeO_ite (h.push _)
+  | range a b c =>
+    simp only [tstep]
+    rw [hv a (.head _), hv b (.tail _ (.head _)), hv c (.tail _ (.tail _ (.head _)))]
+    exact alikeO_ite (h.push _)
+  | loadx w at' b =>
+    show Alike j (s.push (readM M (atx at' (s.v b)) w)) (s'.push (readM M (atx at' (s'.v b)) w))
+    rw [hv b (.head _)]
+    exact h.push _
+  | storex w a b at' =>
+    exact ⟨(h.push 0).size, (h.push 0).v, h.acca, h.accb, h.outs, h.steps,
+      by show (atx at' (s.v b), w, s.v a) :: s.stores = (atx at' (s'.v b), w, s'.v a) :: s'.stores
+         rw [h.stores, hv a (.head _), hv b (.tail _ (.head _))], h.units⟩
+
+/-- **Operations that do not read value `j` keep two states alike.** -/
+theorem trun_alike {Ps : Array Prog} {t : FissionTape} {M : Mem} {j : Nat} :
+    ∀ (l : List FissionOp) {s s' : TSt}, Alike j s s' → Unread t j l = true → AlikeO j (trun Ps t M l s) (trun Ps t M l s')
+  | [], _, _, h, _ => h
+  | o :: l, s, s', h, hu => by
+    have hu' : ((reads t o).all fun x => x != j) = true ∧ (l.all fun o => (reads t o).all (· != j)) = true := by
+      unfold Unread at hu
+      rwa [List.all_cons, Bool.and_eq_true] at hu
+    have h1 := tstep_alike (Ps := Ps) (M := M) h o fun a ha => bne_iff_ne.mp (List.all_eq_true.mp hu'.1 a ha)
+    show AlikeO j ((tstep Ps t M s o).bind (trun Ps t M l)) ((tstep Ps t M s' o).bind (trun Ps t M l))
+    cases e1 : tstep Ps t M s o with
+    | none =>
+      cases e2 : tstep Ps t M s' o with
+      | none => exact True.intro
+      | some u' => rw [e1, e2] at h1; exact False.elim h1
+    | some u =>
+      cases e2 : tstep Ps t M s' o with
+      | none => rw [e1, e2] at h1; exact False.elim h1
+      | some u' => rw [e1, e2] at h1; exact trun_alike l h1 hu'.2
+
+/-- States that are alike leave the same memory and the same units. -/
+theorem AlikeO.result {M : Mem} {j : Nat} : ∀ {a b : Option TSt}, AlikeO j a b →
+    a.map (fun u => (applyStores M u.stores, u.units)) = b.map (fun u => (applyStores M u.stores, u.units))
+  | none, none, _ => rfl
+  | some u, some u', h => by
+    have h' : Alike j u u' := h
+    show some (applyStores M u.stores, u.units) = some (applyStores M u'.stores, u'.units)
+    rw [h'.stores, h'.units]
+  | none, some _, h => False.elim h
+  | some _, none, h => False.elim h
+
+theorem trun_append {Ps : Array Prog} {t : FissionTape} {M : Mem} :
+    ∀ (l l' : List FissionOp) (s : TSt), trun Ps t M (l ++ l') s = (trun Ps t M l s).bind (trun Ps t M l')
+  | [], _, _ => rfl
+  | o :: l, l', s => by
+    show (tstep Ps t M s o).bind (trun Ps t M (l ++ l')) = ((tstep Ps t M s o).bind (trun Ps t M l)).bind (trun Ps t M l')
+    cases tstep Ps t M s o with
+    | none => rfl
+    | some u => exact trun_append l l' u
+
+/-- Every operation defines one value. -/
+theorem tstep_size {Ps : Array Prog} {t : FissionTape} {M : Mem} {s u : TSt} {o : FissionOp} (h : tstep Ps t M s o = some u) :
+    u.vals.size = s.vals.size + 1 := by
+  cases o <;> simp only [tstep] at h <;> (repeat' split at h) <;> first
+    | (cases h; exact Array.size_push ..)
+    | cases h
+
+theorem trun_size {Ps : Array Prog} {t : FissionTape} {M : Mem} :
+    ∀ (l : List FissionOp) {s u : TSt}, trun Ps t M l s = some u → u.vals.size = s.vals.size + l.length
+  | [], _, _, h => by cases h; rfl
+  | o :: l, s, u, h => by
+    have h' : (tstep Ps t M s o).bind (trun Ps t M l) = some u := h
+    cases e : tstep Ps t M s o with
+    | none => rw [e] at h'; cases h'
+    | some w =>
+      rw [e] at h'
+      rw [trun_size l h', tstep_size e, List.length_cons]
+      omega
+
+/-- **A certified division in its tape, with any `r0`.** The tape `t` calls a certified division after the operations `pre`, and no operation
+after the call reads the call's own value, which is the callee's `r0` (`Unread`; the value has the number `t.consts.size + pre.length`). Then
+the tape means what it means with the call replaced by its three results: quotient and remainder in the four cells (`outs`), the
+certificate's count of instructions, and any `x` in place of `r0`. So a host that divides natively does not have to know what the callee
+leaves in `r0`. -/
+theorem replay_divmod_tape {Ps : Array Prog} {t : FissionTape} {M : Mem} {pre post : List FissionOp} {i : Nat} {c : CallSpec} {P : Prog}
+    {s : Spec} {s0 : TSt} (hops : t.ops.toList = pre ++ FissionOp.call i :: post) (hci : t.calls[i]? = some c) (hder : c.derive = none)
+    (hP : Ps[c.prog]? = some P) (hpre : trun Ps t M pre { vals := t.consts } = some s0)
+    (hc : CertIn (rerun P c #[]) c.entry s) (hk : s.kind = .divmod) (hr : s.regs = false) (hb : s.bound ≤ replayLimit) (hd : s.depth ≤ 23)
+    (h : Site P c s.depth ((c.regs.map s0.v).getD 0 0)) (hin : c.ins = #[])
+    (hz : nat2 ((c.regs.map s0.v).getD 3 0) ((c.regs.map s0.v).getD 4 0) ≠ 0)
+    (hun : Unread t (t.consts.size + pre.length) post = true)
+    {outs : Array UInt64} (hsz : outs.size = 4)
+    (hcells : ∀ i j, i < 4 → cellIdx c.outs ((c.regs.map s0.v).getD 0 0 + UInt64.ofNat (8 * i)) .b8 = some j →
+      some (outs.getD j 0) = (Kind.divmod.words ((c.regs.map s0.v).getD 1 0) ((c.regs.map s0.v).getD 2 0) ((c.regs.map s0.v).getD 3 0)
+        ((c.regs.map s0.v).getD 4 0))[i]?)
+    (x : UInt64) :
+    evalTape Ps t M =
+      (trun Ps t M post { s0.push x with
+          outs := outs
+          steps := s.cost.steps (operands ((c.regs.map s0.v).getD 1 0) ((c.regs.map s0.v).getD 2 0) ((c.regs.map s0.v).getD 3 0)
+            ((c.regs.map s0.v).getD 4 0)) }).map
+        fun u => (applyStores M u.stores, u.units) := by
+  obtain ⟨r0, outs0, h1, h2, h3⟩ := replay_divmod (iv := #[]) hc hk hr hb hd h hin hz
+  have hout : outs0 = outs := Array.ext (h2.trans hsz.symm) fun j hj0 hj1 => by
+    obtain ⟨i', hi', hij⟩ := h.each j (by omega)
+    have e : outs0.getD j 0 = outs.getD j 0 := Option.some.inj ((h3 i' j hi' hij).trans (hcells i' j hi' hij).symm)
+    rw [Array.getD_eq_getD_getElem?, Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hj0, Array.getElem?_eq_getElem hj1] at e
+    exact e
+  subst hout
+  have hiv : (c.ins.map fun q => s0.v q.2.2) = #[] := by rw [hin]; simp
+  have he : c.eval Ps (c.regs.map s0.v) (c.ins.map fun q => s0.v q.2.2) = some (s.cost.steps (operands ((c.regs.map s0.v).getD 1 0)
+      ((c.regs.map s0.v).getD 2 0) ((c.regs.map s0.v).getD 3 0) ((c.regs.map s0.v).getD 4 0)), r0, outs0) := by
+    unfold CallSpec.eval
+    rw [hder, hiv]
+    show (Ps[c.prog]?).bind (fun P => replay P c (c.regs.map s0.v) #[]) = _
+    rw [hP]
+    exact h1
+  have hstep : tstep Ps t M s0 (.call i) = some { s0.push r0 with
+      outs := outs0
+      steps := s.cost.steps (operands ((c.regs.map s0.v).getD 1 0) ((c.regs.map s0.v).getD 2 0) ((c.regs.map s0.v).getD 3 0)
+        ((c.regs.map s0.v).getD 4 0)) } := by
+    simp only [tstep, hci, he]
+  have hsize : s0.vals.size = t.consts.size + pre.length := trun_size pre hpre
+  unfold evalTape
+  rw [hops, trun_append, hpre]
+  show ((tstep Ps t M s0 (.call i)).bind (trun Ps t M post)).map _ = _
+  rw [hstep]
+  refine AlikeO.result (trun_alike post ⟨?_, fun a ha => ?_, rfl, rfl, rfl, rfl, rfl, rfl⟩ hun)
+  · show (s0.vals.push r0).size = (s0.vals.push x).size
+    rw [Array.size_push, Array.size_push]
+  · show (s0.vals.push r0).getD a 0 = (s0.vals.push x).getD a 0
+    rw [Array.getD_eq_getD_getElem?, Array.getD_eq_getD_getElem?, Array.getElem?_push, Array.getElem?_push,
+      ite_eq_right (hsize ▸ ha), ite_eq_right (hsize ▸ ha)]
+
 #trjitt_verify_axioms replay_divmod
+#trjitt_verify_axioms tstep_alike
+#trjitt_verify_axioms trun_alike
+#trjitt_verify_axioms replay_divmod_tape
 
 end Trjitt.Decompile.Udiv128

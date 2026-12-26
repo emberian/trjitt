@@ -8,16 +8,24 @@ import Trjitt.Decompile.KindLower
 `synthesize` looks at what some runs of a program did and gives an sBPF program for the proved compiler, with the proof of what it is worth (`Synth.sound`).
 The graph follows the program because of how it was made (`build_answers`), and so does the code follow the graph (`written_follows`). The verifier's program is the code that was written (`script_lies`). Nothing is
 looked at a second time.
+
+A record carries what ties its parts together: `verified` says that `code` is the verifier's reading of the bytes `text`, so the bytes fix the program that `sound` speaks of
+(`Synth.code_of_text`), and a `SynthCut` also carries that its cut is the one the limits name (`cutOk`) and that the handover words fit on the stack (`stackOk`).
 -/
 
 namespace Trjitt.Decompile.Kind
 open Sbpf Sbpf.Encode
+
+/-- One frame that is as large as `r10` reaches. The code calls no function of its own. -/
+def codeConfig (ver : Version) : AgaveConfig := { AgaveConfig.forVersion ver with stackFrameSize := 32768 }
 
 /-- **Synthesized code for the program `P`.** -/
 structure Synth (P : VerifiedProgram) (L : Lims) (S : CallSpec) where
   text : ByteArray
   code : VerifiedProgram
   lay : Lay
+  /-- **The code is what the verifier makes of the text.** `sound` is about `code`; this is why it is about the bytes. -/
+  verified : verifyProgramWithConfig P.version text 0 (codeConfig P.version) = .ok code
   /-- For whoever wants to know: nodes and operations of the graph, rounds of the builder and of the writer, and why something is missing. -/
   nodes : Nat
   ops : Nat
@@ -38,14 +46,17 @@ theorem script_lies {ver : Version} {L : Lims} {S : CallSpec} {Y : Lay} {W : Scr
     obtain ⟨w, -, rfl⟩ := Array.mem_map.mp hc; exact link_fits _) h hQ
   exact ⟨h1, fun j w hw => h2 j _ (by rw [Array.getElem?_map, hw]; rfl)⟩
 
-/-- One frame that is as large as `r10` reaches. The code calls no function of its own. -/
-def codeConfig (ver : Version) : AgaveConfig := { AgaveConfig.forVersion ver with stackFrameSize := 32768 }
-
 /-- **Synthesized `G_pre` code with a verified handover cut (`L.cut = some cut`).** -/
 structure SynthCut (P : VerifiedProgram) (L : Lims) (cut : HandoverCut) (S : CallSpec) where
   text : ByteArray
   code : VerifiedProgram
   lay : Lay
+  /-- **The code is what the verifier makes of the text.** -/
+  verified : verifyProgramWithConfig P.version text 0 (codeConfig P.version) = .ok code
+  /-- **The cut is the one that the limits name**, which the graph was built for. -/
+  cutOk : L.cut = some cut
+  /-- The words of the handover lie on the stack. -/
+  stackOk : cut.stackOk L = true
   nodes : Nat
   ops : Nat
   rounds : Nat × Nat
@@ -78,7 +89,7 @@ def synthesize (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (ap
           | .error e => .error s!"verifier: {repr e}"
           | .ok Q =>
             if h : W.lay.wf L = true ∧ 0 < (B.graph K.extra K.ghost).nodes.size then
-              .ok { text, code := Q, lay := W.lay, nodes := B.whole.nodes.size, ops := B.ops, rounds := (B.rounds, W.rounds), why := B.why ++ W.why, layOk := h.1, flat := by rw [(verified_reads hQ).2.1]; rfl,
+              .ok { text, code := Q, lay := W.lay, verified := hQ, nodes := B.whole.nodes.size, ops := B.ops, rounds := (B.rounds, W.rounds), why := B.why ++ W.why, layOk := h.1, flat := by rw [(verified_reads hQ).2.1]; rfl,
                     sound := fun hS _ _ _ _ _ hp hcu hq hn hrun =>
                       synthesized_sound hS.wide (verified_reads hQ).1 (by rw [(verified_reads hQ).2.1]; rfl) h.1 (W.first h.2) (script_lies ha hQ)
                         (by rw [W.graph]; exact build_answers hg hS seen apart _ _ hcut 40 1000000 _ 0 _) hp hcu hq hn hrun }
@@ -107,7 +118,7 @@ def synthesizeCut (P : VerifiedProgram) (L : Lims) (cut : HandoverCut) (S : Call
             | .error e => .error s!"verifier: {repr e}"
             | .ok Q =>
               if h : W.lay.wf L = true ∧ W.lay.aboveCut L cut = true ∧ 0 < (B.graph K.extra K.ghost).nodes.size then
-                .ok { text, code := Q, lay := W.lay, nodes := B.whole.nodes.size, ops := B.ops, rounds := (B.rounds, W.rounds), why := B.why ++ W.why,
+                .ok { text, code := Q, lay := W.lay, verified := hQ, cutOk := hcut, stackOk := hstk, nodes := B.whole.nodes.size, ops := B.ops, rounds := (B.rounds, W.rounds), why := B.why ++ W.why,
                       layOk := h.1, aboveOk := h.2.1, flat := by rw [(verified_reads hQ).2.1]; rfl,
                       sound := fun hS _ _ _ _ _ hp hcu hq hn hrun =>
                         synthesized_sound_cut hS.wide (verified_reads hQ).1 (by rw [(verified_reads hQ).2.1]; rfl) h.1 hstk h.2.1 (W.first h.2.2) (script_lies ha hQ)
@@ -117,8 +128,56 @@ def synthesizeCut (P : VerifiedProgram) (L : Lims) (cut : HandoverCut) (S : Call
     else .error "missing handover cut in Lims"
   else .error "stack frames with gaps"
 
+/-! ## What a record certifies of its own bytes and cut -/
+
+/-- **The bytes fix the program.** Two records for one program with the same text carry the same code, so no record can keep the proof of one text beside the bytes of another. -/
+theorem Synth.code_of_text {P : VerifiedProgram} {L L' : Lims} {S S' : CallSpec} (k : Synth P L S) (k' : Synth P L' S') (h : k.text = k'.text) : k.code = k'.code :=
+  Except.ok.inj ((h ▸ k.verified).symm.trans k'.verified)
+
+/-- The text is whole instructions, as many as the code has, and the code has the version of the program and one flat frame of 32,768 bytes. -/
+theorem Synth.reads {P : VerifiedProgram} {L : Lims} {S : CallSpec} (k : Synth P L S) :
+    k.code.version = P.version ∧ k.code.cfg = codeConfig P.version ∧ k.code.entryPc = 0 ∧ k.code.numSlots = k.text.size / 8 :=
+  let h := verified_reads k.verified
+  ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1⟩
+
+theorem SynthCut.code_of_text {P : VerifiedProgram} {L L' : Lims} {c c' : HandoverCut} {S S' : CallSpec} (k : SynthCut P L c S) (k' : SynthCut P L' c' S')
+    (h : k.text = k'.text) : k.code = k'.code :=
+  Except.ok.inj ((h ▸ k.verified).symm.trans k'.verified)
+
+theorem SynthCut.reads {P : VerifiedProgram} {L : Lims} {c : HandoverCut} {S : CallSpec} (k : SynthCut P L c S) :
+    k.code.version = P.version ∧ k.code.cfg = codeConfig P.version ∧ k.code.entryPc = 0 ∧ k.code.numSlots = k.text.size / 8 :=
+  let h := verified_reads k.verified
+  ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1⟩
+
+/-- **A record is for one cut.** Under the same limits there is no record for another cut than the one they name. -/
+theorem SynthCut.cut_unique {P : VerifiedProgram} {L : Lims} {c c' : HandoverCut} {S S' : CallSpec} (k : SynthCut P L c S) (k' : SynthCut P L c' S') : c = c' :=
+  Option.some.inj (k.cutOk.symm.trans k'.cutOk)
+
+/-- What `synthesize` returns is a reading of its own text, and it is for limits that name no cut. -/
+theorem synthesize_verified {P : VerifiedProgram} {L : Lims} {S : CallSpec} {seen : Seen} {apart : Bool} {most : Nat} {busy : List (Nat × Nat)} {k : Synth P L S}
+    (h : synthesize P L S seen apart most busy = .ok k) : verifyProgramWithConfig P.version k.text 0 (codeConfig P.version) = .ok k.code ∧ L.cut = none := by
+  refine ⟨k.verified, ?_⟩
+  unfold synthesize at h
+  split at h
+  · split at h
+    · assumption
+    · cases h
+  · cases h
+
+/-- **What a record for a cut certifies**: its code is a reading of its own text, its cut is the one the limits name, the handover words lie on the stack, and the code's own words lie above them. -/
+theorem SynthCut.certifies {P : VerifiedProgram} {L : Lims} {cut : HandoverCut} {S : CallSpec} (k : SynthCut P L cut S) :
+    verifyProgramWithConfig P.version k.text 0 (codeConfig P.version) = .ok k.code ∧ L.cut = some cut ∧ cut.stackOk L = true ∧ k.lay.aboveCut L cut = true :=
+  ⟨k.verified, k.cutOk, k.stackOk, k.aboveOk⟩
+
 end Trjitt.Decompile.Kind
 
 #trjitt_verify_axioms Trjitt.Decompile.Kind.script_lies
+#trjitt_verify_axioms Trjitt.Decompile.Kind.Synth.code_of_text
+#trjitt_verify_axioms Trjitt.Decompile.Kind.Synth.reads
+#trjitt_verify_axioms Trjitt.Decompile.Kind.SynthCut.code_of_text
+#trjitt_verify_axioms Trjitt.Decompile.Kind.SynthCut.reads
+#trjitt_verify_axioms Trjitt.Decompile.Kind.SynthCut.cut_unique
+#trjitt_verify_axioms Trjitt.Decompile.Kind.synthesize_verified
+#trjitt_verify_axioms Trjitt.Decompile.Kind.SynthCut.certifies
 #trjitt_verify_axioms Trjitt.Decompile.Kind.synthesize
 #trjitt_verify_axioms Trjitt.Decompile.Kind.synthesizeCut

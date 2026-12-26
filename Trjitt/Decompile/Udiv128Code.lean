@@ -158,8 +158,9 @@ def intrinsicWords (p : VerifiedProgram) (f : UInt64) : ByteArray := match intri
   | some s => ((codeOf s.cost).getD #[]).foldl pushWord (record .empty (f.toNat, s))
   | none => .empty
 
-/-- **What a host may do with a certified division.** Where a tape calls it, the re-run of the call, which is what the tape means, gives the words
-of quotient and remainder and takes the instructions that the decoded cost says, for every dividend and every divisor but zero. -/
+/-- **The re-run of a certified division.** Where a tape calls it, the re-run of the call, which is what the tape means, gives the words
+of quotient and remainder and takes the instructions that the decoded cost says, for every dividend and every divisor but zero. The `r0` it leaves
+is not named: the tape keeps it as the call's value, and `replay_intrinsic_tape` is the statement for a host that does not compute it. -/
 theorem replay_intrinsic {P : FissionCert.Prog} {c : FissionCert.CallSpec} {s : Spec} {ws : Array UInt64} (h : intrinsicAt P.p c.entry = some s) (hw : codeOf s.cost = some ws)
     (hk : s.kind = .divmod) (hr : s.regs = false) (hb : s.bound ≤ FissionCert.replayLimit) (hd : s.depth ≤ 23) {rv iv : Array UInt64}
     (hs : Site P c s.depth (rv.getD 0 0)) (hin : c.ins = #[]) (hz : nat2 (rv.getD 3 0) (rv.getD 4 0) ≠ 0) :
@@ -170,7 +171,35 @@ theorem replay_intrinsic {P : FissionCert.Prog} {c : FissionCert.CallSpec} {s : 
   obtain ⟨r0, outs, h1, h2⟩ := replay_divmod (iv := iv) (intrinsicAt_in h P.p.cfg.enableStackFrameGaps (rerun P c iv)) hk hr hb hd hs hin hz
   exact ⟨s.cost, r0, outs, codeOf_sound hw, h1, h2⟩
 
+/-- **What a host may do with a certified division.** A tape calls it after the operations `pre`, and no operation after the call reads the
+call's own value (`Unread`). Then the tape means the same when the call is replaced by quotient and remainder in its four cells, the count that
+the decoded cost gives, and any value `x` for the callee's `r0`: for every dividend, every divisor but zero and every `x`. -/
+theorem replay_intrinsic_tape {Ps : Array FissionCert.Prog} {t : FissionCert.FissionTape} {M : FissionCert.Mem} {pre post : List FissionCert.FissionOp}
+    {i : Nat} {c : FissionCert.CallSpec} {P : FissionCert.Prog} {s : Spec} {ws : Array UInt64} {s0 : FissionCert.TSt}
+    (hops : t.ops.toList = pre ++ FissionCert.FissionOp.call i :: post) (hci : t.calls[i]? = some c) (hder : c.derive = none) (hP : Ps[c.prog]? = some P)
+    (hpre : FissionCert.trun Ps t M pre { vals := t.consts } = some s0)
+    (h : intrinsicAt P.p c.entry = some s) (hw : codeOf s.cost = some ws)
+    (hk : s.kind = .divmod) (hr : s.regs = false) (hb : s.bound ≤ FissionCert.replayLimit) (hd : s.depth ≤ 23)
+    (hs : Site P c s.depth ((c.regs.map s0.v).getD 0 0)) (hin : c.ins = #[])
+    (hz : nat2 ((c.regs.map s0.v).getD 3 0) ((c.regs.map s0.v).getD 4 0) ≠ 0)
+    (hun : Unread t (t.consts.size + pre.length) post = true)
+    {outs : Array UInt64} (hsz : outs.size = 4)
+    (hcells : ∀ i j, i < 4 → FissionCert.cellIdx c.outs ((c.regs.map s0.v).getD 0 0 + UInt64.ofNat (8 * i)) .b8 = some j →
+      some (outs.getD j 0) = (Kind.divmod.words ((c.regs.map s0.v).getD 1 0) ((c.regs.map s0.v).getD 2 0) ((c.regs.map s0.v).getD 3 0)
+        ((c.regs.map s0.v).getD 4 0))[i]?)
+    (x : UInt64) :
+    ∃ cost, decode ws = some cost ∧
+      FissionCert.evalTape Ps t M =
+        (FissionCert.trun Ps t M post { s0.push x with
+            outs := outs
+            steps := cost.steps (operands ((c.regs.map s0.v).getD 1 0) ((c.regs.map s0.v).getD 2 0) ((c.regs.map s0.v).getD 3 0)
+              ((c.regs.map s0.v).getD 4 0)) }).map
+          fun u => (FissionCert.applyStores M u.stores, u.units) :=
+  ⟨s.cost, codeOf_sound hw,
+    replay_divmod_tape hops hci hder hP hpre (intrinsicAt_in h P.p.cfg.enableStackFrameGaps (rerun P c #[])) hk hr hb hd hs hin hz hun hsz hcells x⟩
+
 #trjitt_verify_axioms codeOf_sound
 #trjitt_verify_axioms replay_intrinsic
+#trjitt_verify_axioms replay_intrinsic_tape
 
 end Trjitt.Decompile.Udiv128

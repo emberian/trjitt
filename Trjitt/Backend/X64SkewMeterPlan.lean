@@ -43,6 +43,13 @@ and proves real `ZellicX86` ISA machine-step soundness over `BitVec 64` `r15`:
      path) to **`1` tested header** (`18 B` total, **64% smaller**, **80% fewer OOC branches**, and
      **`0` bytes / `0` branches** on the interior diamond tree blocks `B1` and `B2`), plus a second
      witness over `SkewMeter.witnessIr` (7-block loop + diamond + `.callSyscall` + `.exit`).
+     These figures are bytes of block heads alone, from the folds `emitAllPlainHeaders` and `emitAllSkewHeaders`
+     into an empty buffer; they are not sizes of a compiled image.
+4. **The Same Plans in the Compiler (`witness_tickWalk_x64_production_meter`, `witness_skewMeter_syscall_x64_production_meter`):**
+   - the compiler's checker `X64Emit.Meter.check` accepts both chord plans, and its emitter `X64Emit.Meter.emit`
+     (what `emitOrdinaryBlock` calls at every block) writes the same head bytes for them and for its own fallback
+     `Meter.plain`: `50` against `18` and `70` against `44`, with one out-of-line second look for the tested loop head.
+     Which plan `Meter.checked` picks for a program is the production planner's business and is not stated here.
 -/
 
 set_option autoImplicit false
@@ -1095,7 +1102,11 @@ set_option maxRecDepth 16384 in
        **`0` bytes (`0` instructions, `0` branches)** on BOTH interior diamond tree blocks `B1` and `B2`,
        `4` bytes (`ADD r15, 1`, `0` branches) on chord arm `B3`, and `4` bytes (`ADD r15, 3`, `0` branches,
        `behind = 0`, `skewExitRefund = 0`) on exit `B4` — **`18` total header bytes (`14` relaxed) vs `50`
-       bytes (64% reduction) and `1` OOC branch vs `5` (80% elimination)**! -/
+       bytes (64% reduction) and `1` OOC branch vs `5` (80% elimination)**!
+    The byte counts are those of the block heads alone, written by the folds `emitAllPlainHeaders` and
+    `emitAllSkewHeaders` into an empty buffer: no body, no cold path, no image. The `14` counts the one branch as
+    short (`rel8`), which a compiled image decides by its layout. The compiler's own checker and emitter on these
+    plans are in `witness_tickWalk_x64_production_meter`. -/
 theorem witness_tickWalk_x64_skewMeter_elim :
     checkMeter tickWalkIr tickWalkPlan.blocks (fun _ => false)
       (planMeter tickWalkIr tickWalkPlan.blocks (fun _ => false)) = true ∧
@@ -1157,7 +1168,10 @@ set_option maxRecDepth 16384 in
     Standard per-block `X64Emit` emits `70` header bytes and `7` conditional OOC branches (`3` on
     the hot loop path `B1 → B2 → B4`), whereas `emitX64BlockMeterHeader` emits `44` bytes, `4` OOC
     branches total, **only `1` OOC branch on the hot loop path**, **`0` bytes** on tree blocks `B2`
-    and `B4`, and **`0` refund bytes** before `.callSyscall` (`B5`) and `.exit` (`B6`). -/
+    and `B4`, and **`0` refund bytes** before `.callSyscall` (`B5`) and `.exit` (`B6`).
+    As in `witness_tickWalk_x64_skewMeter_elim` these are bytes of block heads from the two folds, with the
+    baseline a `SUB` and a `JL` at every block; the compiler's own checker and emitter on this program are in
+    `witness_skewMeter_syscall_x64_production_meter`. -/
 theorem witness_skewMeter_syscall_x64_elim :
     (emitAllPlainHeaders SkewMeter.witnessBlocks 200).bytes.size = 70 ∧
     (emitAllPlainHeaders SkewMeter.witnessBlocks 200).fixupCount = 7 ∧
@@ -1186,6 +1200,81 @@ theorem witness_skewMeter_syscall_x64_elim :
   · rw [hSkew.1]; decide
   · rw [hSkew.2]; decide
 
+/-! ### 4.2 The Same Plans Through the Compiler's Checker and Emitter -/
+
+/-- A chord certificate as the compiler's record (`X64Emit.Meter.At`): the same seven fields. -/
+def toProductionMeter (m : MeterAt) : Meter.At :=
+  { phi := m.phi, charge := m.charge, test := m.test, sure := m.sure, run := m.run, out := m.out, leaf := m.leaf }
+
+/-- The blocks of a plan as the compiler's meter reads them. -/
+def productionHeaders (blocks : Array MachBlock) : Array X64Stream.Header :=
+  blocks.map X64Stream.header
+
+/-- The state in which `X64Emit.layout` begins to emit: the fixed targets of a program of `numSlots` slots, no task
+    and an empty buffer. -/
+def productionEmitStart (numSlots : Nat) : EmitState :=
+  { targets := mkFixedTargets numSlots, targetOffs := #[], faultDescs := #[], faultStubs := #[], exitStubs := #[],
+    coldDeopts := #[], cb := default }
+
+/-- **The heads of all blocks as the compiler writes them**: `X64Emit.Meter.emit`, which `emitOrdinaryBlock` calls at
+    every block, block after block. -/
+def emitAllProductionHeads (numSlots : Nat) (ms : Array Meter.At) : EmitState :=
+  Nat.fold ms.size (fun i _ st => Meter.emit st ms[i]!) (productionEmitStart numSlots)
+
+/-- A block that takes nothing and does not test has no head in the compiler's output. -/
+theorem meterEmit_tree_eq (st : EmitState) (m : Meter.At) (ht : m.test = false) (hc : m.charge = 0) :
+    Meter.emit st m = st := by
+  unfold Meter.emit
+  simp [ht, hc]
+
+set_option maxRecDepth 16384 in
+/-- **The tick-walk plan in the compiler.** With no function entered by a direct call, as in this program:
+    1. the compiler's checker `Meter.check` accepts the chord plan, so it is a plan the compiler may emit;
+    2. `Meter.emit` on the compiler's fallback `Meter.plain` writes `50` bytes of heads with `5` branches and no
+       second look, which is what the fold `emitAllPlainHeaders` counts;
+    3. `Meter.emit` on the chord plan writes `18` bytes with `1` branch, and for the tested loop head, whose guest
+       may still meet a fault before it runs out, one second look out of line (`coldDeopts`);
+    4. the two blocks inside the diamond have no head at all, whatever was emitted before them. -/
+theorem witness_tickWalk_x64_production_meter :
+    Meter.check tickWalkIr (productionHeaders tickWalkPlan.blocks) (fun _ => false)
+      ((productionHeaders tickWalkPlan.blocks).map (Meter.scanOf tickWalkIr))
+      (tickWalkMeter.map toProductionMeter) = true ∧
+    (emitAllProductionHeads 8 (Meter.plain tickWalkIr (productionHeaders tickWalkPlan.blocks))).cb.bytes.size = 50 ∧
+    (emitAllProductionHeads 8 (Meter.plain tickWalkIr (productionHeaders tickWalkPlan.blocks))).cb.fixupCount = 5 ∧
+    (emitAllProductionHeads 8 (Meter.plain tickWalkIr (productionHeaders tickWalkPlan.blocks))).coldDeopts.size = 0 ∧
+    (emitAllProductionHeads 8 (tickWalkMeter.map toProductionMeter)).cb.bytes.size = 18 ∧
+    (emitAllProductionHeads 8 (tickWalkMeter.map toProductionMeter)).cb.fixupCount = 1 ∧
+    (emitAllProductionHeads 8 (tickWalkMeter.map toProductionMeter)).coldDeopts.size = 1 ∧
+    (∀ st : EmitState,
+      Meter.emit st (toProductionMeter tickWalkMeter[1]!) = st ∧
+      Meter.emit st (toProductionMeter tickWalkMeter[2]!) = st) := by
+  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+    by decide +kernel, by decide +kernel, fun st => ⟨?_, ?_⟩⟩
+  · exact meterEmit_tree_eq st _ (by decide) (by decide)
+  · exact meterEmit_tree_eq st _ (by decide) (by decide)
+
+set_option maxRecDepth 16384 in
+/-- **The loop, diamond, syscall and exit plan in the compiler**, likewise: `Meter.check` accepts the chord plan;
+    `Meter.emit` writes `70` bytes and `7` branches for the fallback `Meter.plain` and `44` bytes and `4` branches for
+    the chord plan, with one second look out of line; the blocks `B2` and `B4` of the loop have no head. -/
+theorem witness_skewMeter_syscall_x64_production_meter :
+    Meter.check SkewMeter.witnessIr (productionHeaders SkewMeter.witnessBlocks) (fun _ => false)
+      ((productionHeaders SkewMeter.witnessBlocks).map (Meter.scanOf SkewMeter.witnessIr))
+      (SkewMeter.witnessMeter.map toProductionMeter) = true ∧
+    (emitAllProductionHeads 10 (Meter.plain SkewMeter.witnessIr (productionHeaders SkewMeter.witnessBlocks))).cb.bytes.size = 70 ∧
+    (emitAllProductionHeads 10 (Meter.plain SkewMeter.witnessIr (productionHeaders SkewMeter.witnessBlocks))).cb.fixupCount = 7 ∧
+    (emitAllProductionHeads 10 (Meter.plain SkewMeter.witnessIr (productionHeaders SkewMeter.witnessBlocks))).coldDeopts.size = 0 ∧
+    (emitAllProductionHeads 10 (SkewMeter.witnessMeter.map toProductionMeter)).cb.bytes.size = 44 ∧
+    (emitAllProductionHeads 10 (SkewMeter.witnessMeter.map toProductionMeter)).cb.fixupCount = 4 ∧
+    (emitAllProductionHeads 10 (SkewMeter.witnessMeter.map toProductionMeter)).coldDeopts.size = 1 ∧
+    (∀ st : EmitState,
+      Meter.emit st (toProductionMeter SkewMeter.witnessMeter[2]!) = st ∧
+      Meter.emit st (toProductionMeter SkewMeter.witnessMeter[4]!) = st) := by
+  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+    by decide +kernel, by decide +kernel, fun st => ⟨?_, ?_⟩⟩
+  · exact meterEmit_tree_eq st _ (by decide) (by decide)
+  · exact meterEmit_tree_eq st _ (by decide) (by decide)
+
 #trjitt_verify_axioms emitX64BlockMeterHeader_tree_eq
 #trjitt_verify_axioms emitX64BlockMeterHeader_bytes_size
 #trjitt_verify_axioms emitX64BlockMeterHeader_fixupCount
@@ -1213,5 +1302,8 @@ theorem witness_skewMeter_syscall_x64_elim :
 #trjitt_verify_axioms emitAllPlainHeaders_stats
 #trjitt_verify_axioms witness_tickWalk_x64_skewMeter_elim
 #trjitt_verify_axioms witness_skewMeter_syscall_x64_elim
+#trjitt_verify_axioms meterEmit_tree_eq
+#trjitt_verify_axioms witness_tickWalk_x64_production_meter
+#trjitt_verify_axioms witness_skewMeter_syscall_x64_production_meter
 
 end Trjitt.Backend.X64SkewMeterPlan

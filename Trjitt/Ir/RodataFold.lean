@@ -4,6 +4,7 @@ import Trjitt.Ir.PackedSem
 import Trjitt.Ir.PassBase
 import Trjitt.Ir.OperandWf
 import Trjitt.Ir.FrameOps
+import Trjitt.SvmSyscalls
 
 /-!
 # Compile-Time `.rodata` Constant Load Folding (`Trjitt.Ir.RodataFold`)
@@ -23,8 +24,13 @@ Proves:
 - `foldRodata_sound`: under `RodataPinned p.cfg ro vm.mem`, `RegsWf vm`, `SyscallPcWf sys`, and
   `SyscallKeepsRodata p.cfg ro sys`, `packedSemantics.runFuel (foldRodata ro p) sys fuel vm`
   is `OutcomeObsEq` to `packedSemantics.runFuel p sys fuel vm`.
+- `solanaBuiltinSyscallHandler_keepsRodata`: the Solana built-in handler, whose calls go on, is a
+  `SyscallKeepsRodata` handler, and `foldRodata_sound_solanaBuiltin` is `foldRodata_sound` for it
+  with no premise about the handler left.
 - `witness_rodata_fold`: kernel-checked non-vacuity theorem over 32-bit and affine-offset 8-bit
   `.rodata` loads.
+- `witness_builtin_cont_keepsRodata`: a `sol_memset_` that continues, changes the heap and keeps
+  the pin.
 -/
 
 set_option autoImplicit false
@@ -52,9 +58,17 @@ def SyscallKeepsRodata (cfg : AgaveConfig) (ro : MemRegion) (sys : SyscallHandle
   ∀ (hash : UInt32) (vm vm' : VmState),
     RodataPinned cfg ro vm.mem → sys hash vm = .cont vm' → RodataPinned cfg ro vm'.mem
 
-theorem defaultSyscallHandler_keepsRodata (cfg : AgaveConfig) (ro : MemRegion) :
+/-- `defaultSyscallHandler` halts on every call, so it has no state to go on from. -/
+theorem defaultSyscallHandler_never_continues (hash : UInt32) (vm vm' : VmState) :
+    defaultSyscallHandler hash vm ≠ .cont vm' :=
+  fun h => nomatch h
+
+/-- The instance for the handler that only aborts. It holds because `defaultSyscallHandler` never
+    continues (`defaultSyscallHandler_never_continues`), and says nothing about a handler that does:
+    for one, see `solanaBuiltinSyscallHandler_keepsRodata`. -/
+theorem defaultSyscallHandler_keepsRodata_abortOnly (cfg : AgaveConfig) (ro : MemRegion) :
     SyscallKeepsRodata cfg ro defaultSyscallHandler :=
-  fun _ _ _ _ h => nomatch h
+  fun hash vm vm' _ h => absurd h (defaultSyscallHandler_never_continues hash vm vm')
 
 /-- Read `w` little-endian bytes from compile-time `.rodata` region `ro` at guest address `vaddr`. -/
 def readRodataVal (ro : MemRegion) (w : MemWidth) (vaddr : UInt64) : Option UInt64 :=
@@ -116,6 +130,16 @@ theorem rodataPinned_of_memLayoutEq {cfg : AgaveConfig} {ro : MemRegion} {m1 m2 
            (isStackGapFault_congr s1 s2 cfg va w.bytes).symm.trans a3,
            (offsetOf_congr i1 i2 va w.bytes).symm.trans a4,
            (offsetOf_congr p1 p2 va w.bytes).symm.trans a5⟩
+
+/-- **The Solana built-in handler keeps the pin.** Its calls do go on (`sol_log_`, `sol_memcpy_`,
+    `sol_memset_`, the sysvar getters, ...), and a write of theirs lands in the stack, the input, the
+    heap or a further input region, never in the read-only image (`solanaBuiltin_invariants`). -/
+theorem solanaBuiltinSyscallHandler_keepsRodata (c : Trjitt.SvmSyscalls.SyscallCfg)
+    (cfg : AgaveConfig) (ro : MemRegion) :
+    SyscallKeepsRodata cfg ro (Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler c) :=
+  fun hash vm vm' hpin h =>
+    have hinv := Trjitt.SvmSyscalls.solanaBuiltin_invariants c hash vm vm' h
+    rodataPinned_of_memLayoutEq hpin hinv.1 hinv.2.1
 
 private theorem storeWithCfg_rodata_eq {cfg : AgaveConfig} {m m' : GuestMem} {w : MemWidth}
     {va val : UInt64} (h : m.storeWithCfg cfg w va val = some m') : m'.rodata = m.rodata := by
@@ -1673,6 +1697,18 @@ theorem foldRodata_sound (ro : MemRegion) (p : PackedIrProg) (sys : SyscallHandl
         exact ConstEnv.holds_top vm
     · rw [hentry.2] at hi; exact absurd hi (Nat.not_lt_zero _)
 
+/-- **`foldRodata_sound` for the Solana built-in handler.** Both premises about the handler are
+    theorems of it, so only the entry state is asked for. -/
+theorem foldRodata_sound_solanaBuiltin (ro : MemRegion) (p : PackedIrProg)
+    (c : Trjitt.SvmSyscalls.SyscallCfg)
+    (fuel : Nat) (vm : VmState) (hwf : RegsWf vm) (hpin : RodataPinned p.cfg ro vm.mem)
+    (hentry : (vm.pc < p.numSlots → vm.pc = p.entryPc ∨ p.isLeader vm.pc = true) ∧ vm.frames = #[]) :
+    OutcomeObsEq
+      (packedSemantics.runFuel (foldRodata ro p) (Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler c) fuel vm)
+      (packedSemantics.runFuel p (Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler c) fuel vm) :=
+  foldRodata_sound ro p _ (Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler_pcWf c)
+    (solanaBuiltinSyscallHandler_keepsRodata c p.cfg ro) fuel vm hwf hpin hentry
+
 /-! ## 7. Non-Vacuity Witness (`witness_rodata_fold`) -/
 
 private def sampleRodata : MemRegion where
@@ -1705,7 +1741,88 @@ theorem witness_rodata_fold :
       .alu64Imm .mov 2 42 := by
   decide
 
+/-- A guest about to call `sol_memset_(0x300000000, 0xAB, 4)`: `sampleRodata` as its read-only
+    image, a heap of 16 zero bytes, 1000 units. -/
+private def sampleContVm : VmState where
+  regs   := #[0, 0x300000000, 0xAB, 4, 0, 0, 0, 0, 0, 0, 0]
+  pc     := 0
+  cu     := 1000
+  frames := #[]
+  mem    := {
+    rodata := sampleRodata
+    stack  := { vaddr := 0x200000000, data := ByteArray.empty, writable := true }
+    heap   := { vaddr := 0x300000000, data := zeroByteArray 16, writable := true }
+    input  := { vaddr := 0x400000000, data := ByteArray.empty, writable := true } }
+
+private theorem sampleContVm_pinned : RodataPinned {} sampleRodata sampleContVm.mem where
+  rodata_eq := rfl
+  no_shadow := fun w va hs => by
+    have hlt : va.toNat < 0x200000000 := by
+      unfold MemRegion.offsetOf at hs
+      split at hs
+      · rename_i hge
+        dsimp only at hs
+        split at hs
+        · rename_i hfit
+          have h1 : (va - sampleRodata.vaddr).toNat = va.toNat - 0x100000000 := by
+            rw [UInt64.toNat_sub_of_le _ _ hge]; rfl
+          have h2 : sampleRodata.data.size = 8 := rfl
+          have h3 : (0x100000000 : Nat) ≤ va.toNat := UInt64.le_iff_toNat_le.mp hge
+          rw [h1, h2] at hfit
+          omega
+        · cases hs
+      · cases hs
+    have hno : ∀ b : UInt64, 0x200000000 ≤ b.toNat → ¬ b ≤ va := fun b hb h => by
+      have := UInt64.le_iff_toNat_le.mp h; omega
+    refine ⟨?_, ?_, rfl, ?_, ?_⟩
+    · unfold MemRegion.offsetOf
+      split
+      · rename_i h; exact absurd h (hno _ (by decide))
+      · rfl
+    · unfold MemRegion.offsetOfGapped
+      split
+      · rename_i h; exact absurd h (by decide)
+      · split
+        · rename_i h; exact absurd h (hno _ (by decide))
+        · rfl
+    · unfold MemRegion.offsetOf
+      split
+      · rename_i h; exact absurd h (hno _ (by decide))
+      · rfl
+    · unfold MemRegion.offsetOf
+      split
+      · rename_i h; exact absurd h (hno _ (by decide))
+      · rfl
+
+/-- **A call that goes on, writes, and keeps the pin.** On a pinned state the built-in handler's
+    `sol_memset_` continues, the first heap byte goes from 0 to `0xAB`, and the state it continues
+    in is pinned to the same read-only image: the premise of `SyscallKeepsRodata` is met by a real
+    call that changes memory. -/
+theorem witness_builtin_cont_keepsRodata :
+    RodataPinned {} sampleRodata sampleContVm.mem ∧
+    ∃ vm', Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler { vm := {} }
+        Trjitt.SvmSyscalls.SYS_SOL_MEMSET sampleContVm = .cont vm' ∧
+      sampleContVm.mem.heap.data.data[0]! = 0 ∧ vm'.mem.heap.data.data[0]! = 0xAB ∧
+      RodataPinned {} sampleRodata vm'.mem := by
+  have hc : (match Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler { vm := {} }
+        Trjitt.SvmSyscalls.SYS_SOL_MEMSET sampleContVm with
+      | .cont vm' => vm'.mem.heap.data.data[0]! == 0xAB
+      | .halt _ _ => false) = true := by decide +kernel
+  refine ⟨sampleContVm_pinned, ?_⟩
+  cases h : Trjitt.SvmSyscalls.solanaBuiltinSyscallHandler { vm := {} }
+      Trjitt.SvmSyscalls.SYS_SOL_MEMSET sampleContVm with
+  | cont vm' =>
+    rw [h] at hc
+    exact ⟨vm', rfl, by decide +kernel, beq_iff_eq.mp hc,
+      solanaBuiltinSyscallHandler_keepsRodata _ _ _ _ _ _ sampleContVm_pinned h⟩
+  | halt c v => rw [h] at hc; cases hc
+
 #trjitt_verify_axioms loadWithCfg_eq_of_rodataPinned
+#trjitt_verify_axioms defaultSyscallHandler_never_continues
+#trjitt_verify_axioms defaultSyscallHandler_keepsRodata_abortOnly
+#trjitt_verify_axioms solanaBuiltinSyscallHandler_keepsRodata
+#trjitt_verify_axioms foldRodata_sound_solanaBuiltin
+#trjitt_verify_axioms witness_builtin_cont_keepsRodata
 #trjitt_verify_axioms foldRodata_hdr
 #trjitt_verify_axioms foldRodata_wf
 #trjitt_verify_axioms foldRodata_operandWf

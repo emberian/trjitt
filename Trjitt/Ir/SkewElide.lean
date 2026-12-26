@@ -1798,19 +1798,33 @@ private theorem anyFactUsesId_false_spec {s : ElideAbsState} {id : UInt32}
     exact hf
   exact ⟨go h0, go h1, go hs0, go hs1, go hs2, go hs3⟩
 
-/-- At an `isEntryRootCert` entry state, `AbsInv` fields hold for EVERY `st : ElideState`! -/
-theorem absInv_of_isEntryRootCert (st : ElideState) (dst : ElideAbsState)
+/-- Core registers+facts invariant (without forcing `abs.regs.size = 11` since `getReg` bounds-checks `< 11 && < regs.size`). -/
+structure CertInv (E : UInt32 → UInt64) (st : ElideState) (abs : ElideAbsState) : Prop where
+  constZero : E idConst = 0
+  regInv    : ∀ r : Reg, r.toNat < 11 → (abs.getReg r).id ≠ noneId →
+                st.vm.getReg r = E (abs.getReg r).id + (abs.getReg r).off.toUInt64
+  win0Inv   : SlotMatchesFact E st.vm abs.win0 st.win0
+  win1Inv   : SlotMatchesFact E st.vm abs.win1 st.win1
+  s0Inv     : SlotMatchesFact E st.vm abs.spills.s0 st.spills.s0
+  s1Inv     : SlotMatchesFact E st.vm abs.spills.s1 st.spills.s1
+  s2Inv     : SlotMatchesFact E st.vm abs.spills.s2 st.spills.s2
+  s3Inv     : SlotMatchesFact E st.vm abs.spills.s3 st.spills.s3
+
+/-- `AbsInv` is `CertInv` and eleven registers. -/
+theorem AbsInv.toCertInv {E : UInt32 → UInt64} {st : ElideState} {abs : ElideAbsState} (h : AbsInv E st abs) :
+    CertInv E st abs :=
+  ⟨h.constZero, h.regInv, h.win0Inv, h.win1Inv, h.s0Inv, h.s1Inv, h.s2Inv, h.s3Inv⟩
+
+theorem CertInv.toAbsInv {E : UInt32 → UInt64} {st : ElideState} {abs : ElideAbsState} (h : CertInv E st abs)
+    (hsz : abs.regs.size = 11) : AbsInv E st abs :=
+  ⟨h.constZero, hsz, h.regInv, h.win0Inv, h.win1Inv, h.s0Inv, h.s1Inv, h.s2Inv, h.s3Inv⟩
+
+/-- At an `isEntryRootCert` entry state, `CertInv` holds for EVERY `st : ElideState`, under a valuation that
+    reads each tracked register's root from `st`. The test does not look at the size of `dst.regs`, so this
+    is `CertInv` and not `AbsInv` (`absInv_of_isEntryRootCert`, `isEntryRootCert_ignores_regs_size`). -/
+theorem certInv_of_isEntryRootCert (st : ElideState) (dst : ElideAbsState)
     (hroot : isEntryRootCert dst = true) :
-    ∃ E : UInt32 → UInt64,
-      E idConst = 0 ∧
-      (∀ r : Reg, r.toNat < 11 → (dst.getReg r).id ≠ noneId →
-        st.vm.getReg r = E (dst.getReg r).id + (dst.getReg r).off.toUInt64) ∧
-      SlotMatchesFact E st.vm dst.win0 st.win0 ∧
-      SlotMatchesFact E st.vm dst.win1 st.win1 ∧
-      SlotMatchesFact E st.vm dst.spills.s0 st.spills.s0 ∧
-      SlotMatchesFact E st.vm dst.spills.s1 st.spills.s1 ∧
-      SlotMatchesFact E st.vm dst.spills.s2 st.spills.s2 ∧
-      SlotMatchesFact E st.vm dst.spills.s3 st.spills.s3 := by
+    ∃ E, CertInv E st dst := by
   unfold isEntryRootCert at hroot
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hroot
   rcases hroot with ⟨⟨⟨⟨⟨⟨hw0, hw1⟩, hs0⟩, hs1⟩, hs2⟩, hs3⟩, hregs⟩
@@ -1882,23 +1896,21 @@ theorem absInv_of_isEntryRootCert (st : ElideState) (dst : ElideAbsState)
   show st.vm.getReg r = st.vm.getReg r + 0
   simp
 
-/-- Core registers+facts invariant (without forcing `abs.regs.size = 11` since `getReg` bounds-checks `< 11 && < regs.size`). -/
-structure CertInv (E : UInt32 → UInt64) (st : ElideState) (abs : ElideAbsState) : Prop where
-  constZero : E idConst = 0
-  regInv    : ∀ r : Reg, r.toNat < 11 → (abs.getReg r).id ≠ noneId →
-                st.vm.getReg r = E (abs.getReg r).id + (abs.getReg r).off.toUInt64
-  win0Inv   : SlotMatchesFact E st.vm abs.win0 st.win0
-  win1Inv   : SlotMatchesFact E st.vm abs.win1 st.win1
-  s0Inv     : SlotMatchesFact E st.vm abs.spills.s0 st.spills.s0
-  s1Inv     : SlotMatchesFact E st.vm abs.spills.s1 st.spills.s1
-  s2Inv     : SlotMatchesFact E st.vm abs.spills.s2 st.spills.s2
-  s3Inv     : SlotMatchesFact E st.vm abs.spills.s3 st.spills.s3
-
-theorem certInv_of_isEntryRootCert (st : ElideState) (dst : ElideAbsState)
+/-- **An accepted entry root with eleven registers gives the full `AbsInv`**, for every `st`. The size is a premise because
+    the test does not see it (`isEntryRootCert_ignores_regs_size`). -/
+theorem absInv_of_isEntryRootCert (st : ElideState) (dst : ElideAbsState) (hsz : dst.regs.size = 11)
     (hroot : isEntryRootCert dst = true) :
-    ∃ E, CertInv E st dst := by
-  obtain ⟨E, h0, hr, hw0, hw1, hs0, hs1, hs2, hs3⟩ := absInv_of_isEntryRootCert st dst hroot
-  exact ⟨E, h0, hr, hw0, hw1, hs0, hs1, hs2, hs3⟩
+    ∃ E, AbsInv E st dst := by
+  obtain ⟨E, h⟩ := certInv_of_isEntryRootCert st dst hroot
+  exact ⟨E, h.toAbsInv hsz⟩
+
+/-- **The entry test does not look at the size of `regs`.** A state with no register at all passes it, since `getReg`
+    answers "unknown" past the end of the array, and that state is no `AbsInv` state. The default state has eleven
+    registers and passes too. -/
+theorem isEntryRootCert_ignores_regs_size :
+    isEntryRootCert { regs := #[] } = true ∧ ({ regs := #[] } : ElideAbsState).regs.size ≠ 11 ∧
+    isEntryRootCert {} = true ∧ ({} : ElideAbsState).regs.size = 11 := by
+  decide
 
 /-- **Soundness of `certEntails` (`certEntails_sound`):**
     Transports `CertInv E st src` across any CFG / slot edge certified by `certEntails src dst = true`,
@@ -3476,9 +3488,21 @@ theorem elide_stitch_boundedLive (ir : PackedIrProg) (plan : ElidePlan)
   · intro r z f hf
     exact ⟨z, f, (packedPhaseComp ir sys).stay z, rfl, hf⟩
 
+/-- The abstract steps that a fast run stands for are as many as its own: the fast machine and `packedDeoptStep`
+    go in lockstep. -/
+theorem elideFast_read_steps (ir : PackedIrProg) (plan : ElidePlan)
+    (hchk : checkElide ir plan = true) (sys : SyscallHandler) (vm : VmState)
+    (o : (elideFastSkew ir plan hchk sys).ObservePt)
+    (f : (elideFastComp ir plan).Run (elideInit ir vm) o.1) :
+    (steps (packedDeoptStep ir sys)).of ((elideFast_splitInterprets ir plan hchk sys).read vm o f) = f.1 :=
+  ((elideFast_splitInterprets ir plan hchk sys).lift vm o f).1.2.trans
+    (congrArg Subtype.val ((elideFast_splitInterprets ir plan hchk sys).lift vm o f).2)
+
 /-- **Effect / Step-Count Conservation Across Fast-to-Cold Deopt Handover (`elide_stitch_effect_conservation_sound`).**
-    Switching from the dominator-elided fast path to the single shared cold deopt stepper at any
-    handover cut-point `c` neither duplicates nor loses a single guest execution step! -/
+    For a fast run `f₁` to a cut-point `c` and a cold run `f₂` from it, both given, the abstract steps of the
+    switched run are the sum of the two. This is the additive law of the stitch; that the executable runner
+    `elideRunPhase` hands over at such a cut, after as many steps as `f₁` has and with the rest of its fuel,
+    is `elideRunFuel_handover_accounts`. -/
 theorem elide_stitch_effect_conservation_sound (ir : PackedIrProg) (plan : ElidePlan)
     (hchk : checkElide ir plan = true) (sys : SyscallHandler)
     (vm : VmState) (o₂ : PackedPhaseState)
@@ -3555,6 +3579,80 @@ private theorem elideRunPhase_eq_deopt (ir : PackedIrProg) (plan : ElidePlan)
           rw [hpsC] at hps'
           simp only [hps']
           exact elideRunPhase_eq_deopt ir plan sys hchk fuel ps' st' hrel'
+
+/-- **How the stitched runner spends its fuel.** From any state, either it stays in the fast machine for all of
+    its run (`n` steps, to the end of the fuel or to a halt), or it takes exactly `n` fast steps to a state `z`
+    where the fast machine stops of itself, and goes on in the cold stepper from `z` with the `fuel - n` units
+    that are left. -/
+theorem elideRunPhase_split (ir : PackedIrProg) (plan : ElidePlan) (sys : SyscallHandler) :
+    ∀ (fuel : Nat) (st : ElideState),
+      (∃ n z, n ≤ fuel ∧ iter (elideFastStep ir plan) n st = some z ∧ (n = fuel ∨ z.halted ≠ none) ∧
+        elideRunPhase ir plan sys fuel st = z.toStepOutcome) ∨
+      (∃ n z, n < fuel ∧ iter (elideFastStep ir plan) n st = some z ∧ z.halted = none ∧
+        elideFastStep ir plan z = none ∧
+        elideRunPhase ir plan sys fuel st = runDeoptPhase ir sys (fuel - n) z.toPhaseState)
+  | 0, st => .inl ⟨0, st, Nat.le_refl 0, rfl, .inl rfl, rfl⟩
+  | fuel + 1, st => by
+    cases hh : st.halted with
+    | some c =>
+      refine .inl ⟨0, st, Nat.zero_le _, rfl, .inr (by rw [hh]; exact fun h => nomatch h), ?_⟩
+      unfold elideRunPhase ElideState.toStepOutcome
+      rw [hh]
+    | none =>
+      cases hf : elideFastStep ir plan st with
+      | none =>
+        refine .inr ⟨0, st, Nat.succ_pos _, rfl, hh, hf, ?_⟩
+        unfold elideRunPhase
+        rw [hh, hf]
+        rfl
+      | some st' =>
+        have hrun : elideRunPhase ir plan sys (fuel + 1) st = elideRunPhase ir plan sys fuel st' := by
+          rw [elideRunPhase, hh, hf]
+        have hit : ∀ n z, iter (elideFastStep ir plan) n st' = some z →
+            iter (elideFastStep ir plan) (n + 1) st = some z := by
+          intro n z h
+          show (elideFastStep ir plan st).bind (iter (elideFastStep ir plan) n) = some z
+          rw [hf]; exact h
+        rcases elideRunPhase_split ir plan sys fuel st' with
+          ⟨n, z, hn, hi, hend, hr⟩ | ⟨n, z, hn, hi, hz, hnone, hr⟩
+        · exact .inl ⟨n + 1, z, by omega, hit n z hi, hend.imp (fun h => by omega) id, hrun.trans hr⟩
+        · exact .inr ⟨n + 1, z, by omega, hit n z hi, hz, hnone, by rw [hrun, hr, Nat.add_sub_add_right]⟩
+
+/-- **The runner's handover is a cut of the stitch, and its fuel is the two run lengths.** Under a checked plan
+    the executable runner `elideRunFuel`, from `vm` with `fuel` units, either never leaves the fast machine, or
+    hands over: there are `n < fuel`, a cut-point `c` of `elideHandover` and a fast run `f₁` of exactly `n` steps
+    from `elideInit ir vm` to `c`, the fast machine stops at `c` of itself, and the runner's result is the cold
+    stepper's from `c` with the `fuel - n` units left. For every cold run `f₂` from `c`, the abstract steps of the
+    switched run `⟨c, f₁, f₂⟩` are `n + f₂.1`: the units the runner spent before the handover, and the cold steps. -/
+theorem elideRunFuel_handover_accounts (ir : PackedIrProg) (plan : ElidePlan)
+    (hchk : checkElide ir plan = true) (sys : SyscallHandler) (fuel : Nat) (vm : VmState) :
+    (∃ n z, n ≤ fuel ∧ iter (elideFastStep ir plan) n (elideInit ir vm) = some z ∧ (n = fuel ∨ z.halted ≠ none) ∧
+      elideRunFuel ir plan sys fuel vm = z.toStepOutcome) ∨
+    (∃ (n : Nat) (c : (elideHandover ir plan hchk sys).Cross)
+        (f₁ : (elideFastComp ir plan).Run (elideInit ir vm) c.1),
+      n < fuel ∧ f₁.1 = n ∧ elideFastStep ir plan c.1 = none ∧
+      elideRunFuel ir plan sys fuel vm =
+        runDeoptPhase ir sys (fuel - n) ((elideHandover ir plan hchk sys).dst c) ∧
+      ∀ (o₂ : PackedPhaseState)
+        (f₂ : (packedPhaseComp ir sys).Run (.running (PackedIrState.clearWins c.1.vm false)) o₂),
+        (steps (packedDeoptStep ir sys)).of
+          ((elide_stitch_splitInterprets ir plan hchk sys).read (.inl vm) (.inr o₂) ⟨c, f₁, f₂⟩) = n + f₂.1) := by
+  have hrf : elideRunFuel ir plan sys fuel vm = elideRunPhase ir plan sys fuel (elideInit ir vm) := by
+    unfold elideRunFuel
+    simp only [hchk, ↓reduceIte]
+  rcases elideRunPhase_split ir plan sys fuel (elideInit ir vm) with
+    ⟨n, z, hn, hi, hend, hr⟩ | ⟨n, z, hn, hi, hz, hnone, hr⟩
+  · exact .inl ⟨n, z, hn, hi, hend, hrf.trans hr⟩
+  · have hp := elideFastStep_none_isObserve ir plan z hz hnone
+    have hinv : ElideMachineInv ir plan z :=
+      (iter_elideFastStep_sim sys hchk n (elideInit_inv ir plan vm hchk) hi).2.2
+    have hdst : z.toPhaseState = .running (PackedIrState.clearWins z.vm false) := by
+      simp [ElideState.toPhaseState, hp, hz]
+    refine .inr ⟨n, ⟨z, hp, hz, hinv⟩, ⟨n, hi⟩, hn, rfl, hnone, ?_, fun o₂ f₂ => ?_⟩
+    · rw [hrf, hr, hdst]; rfl
+    · have e1 := elide_stitch_effect_conservation_sound ir plan hchk sys vm o₂ ⟨z, hp, hz, hinv⟩ ⟨n, hi⟩ f₂
+      have e2 := elideFast_read_steps ir plan hchk sys vm ⟨z, hp, hinv⟩ ⟨n, hi⟩
+      exact e1.trans (congrArg (· + f₂.1) e2)
 
 theorem elideRunFuel_eq_packedRunFuel (ir : PackedIrProg) (plan : ElidePlan)
     (sys : SyscallHandler) (fuel : Nat) (vm : VmState) :
@@ -4389,7 +4487,12 @@ theorem witness_skewElide_sound :
 #trjitt_verify_axioms elide_stitch_splitInterprets
 #trjitt_verify_axioms elide_stitch_observesWithin
 #trjitt_verify_axioms elide_stitch_boundedLive
+#trjitt_verify_axioms certInv_of_isEntryRootCert
+#trjitt_verify_axioms absInv_of_isEntryRootCert
+#trjitt_verify_axioms isEntryRootCert_ignores_regs_size
 #trjitt_verify_axioms elide_stitch_effect_conservation_sound
+#trjitt_verify_axioms elideRunPhase_split
+#trjitt_verify_axioms elideRunFuel_handover_accounts
 #trjitt_verify_axioms elideRunFuel_eq_packedRunFuel
 #trjitt_verify_axioms elide_runFuel_obsEq_sound
 #trjitt_verify_axioms skewElidePass

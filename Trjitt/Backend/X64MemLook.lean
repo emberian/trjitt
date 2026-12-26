@@ -56,12 +56,12 @@ structure Placed (prof : Profile) (ver : Version) (env : HostEnv) (img : ByteArr
   loaded : CodeBuf.LoadedX64 prof.feat s0 env.code.base img
   code   : ∀ {o bs}, Ins o bs → CodeBuf.SliceAt img (J + o) (bs.map byteToU8)
   inside : ∀ w, res w < img.size
-  after  : J + 1569 < img.size
+  after  : J + 1643 < img.size
   answers : ∀ w, ResolvesAt prof ver env img (res w) w
   /-- The seven calls of a resolver. -/
   calls  : ∀ {o w},
-    (o, w) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
-      (1333, true), (1542, false)] →
+    (o, w) ∈ [(1129, true), (1162, false), (1195, false), (1228, false), (1261, true),
+      (1407, true), (1616, false)] →
     CodeBuf.SliceAt img (J + o) ((callRel32 (rel32Disp (J + o + 5) (res w))).map byteToU8)
 
 theorem Placed.rebase {prof : Profile} {ver : Version} {env : HostEnv} {img : ByteArray}
@@ -303,13 +303,13 @@ structure ExtToAt (kx kl kb : Nat) (va out : X64Reg) : Prop where
   lazy : Tgt kl
   back : Tgt kb
 
-/-- `ExtToAt` when a miss goes straight to `lMiss` (`1214`). -/
-abbrev ExtAt (kx kb : Nat) (va out : X64Reg) : Prop := ExtToAt kx 1214 kb va out
+/-- `ExtToAt` when a miss goes straight to `lMiss` (`1288`). -/
+abbrev ExtAt (kx kb : Nat) (va out : X64Reg) : Prop := ExtToAt kx 1288 kb va out
 
 theorem extTo_run {va out : X64Reg} {kx kl kb : Nat} {wr : Bool} {v : UInt64} (R : Regs va out)
     (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
-    (hc : (kx + 6, wr) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
-      (1333, true), (1542, false)])
+    (hc : (kx + 6, wr) ∈ [(1129, true), (1162, false), (1195, false), (1228, false), (1261, true),
+      (1407, true), (1616, false)])
     (L : ExtToAt kx kl kb va out) (hn : 0 < n) (hn' : n < 2750)
     (h0 : At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kx g s)
     (hva : g.get va = v.toBitVec) (h8 : g.get r8 = BitVec.ofNat 64 n) (hsp : g.get rsp = Addr.add env.stack.base (hp - 8)) :
@@ -422,23 +422,23 @@ theorem extTo_run {va out : X64Reg} {kx kl kb : Nat} {wr : Bool} {v : UInt64} (R
 
 theorem ext_run {va out : X64Reg} {kx kb : Nat} {wr : Bool} {v : UInt64} (R : Regs va out)
     (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
-    (hc : (kx + 6, wr) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
-      (1333, true), (1542, false)])
+    (hc : (kx + 6, wr) ∈ [(1129, true), (1162, false), (1195, false), (1228, false), (1261, true),
+      (1407, true), (1616, false)])
     (L : ExtAt kx kb va out) (hn : 0 < n) (hn' : n < 2750)
     (h0 : At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kx g s)
     (hva : g.get va = v.toBitVec) (h8 : g.get r8 = BitVec.ofNat 64 n) (hsp : g.get rsp = Addr.add env.stack.base (hp - 8)) :
     ExecReach prof s (fun s' => ∃ g', Keep [rax, rcx, out] g g' ∧
       ((At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kb g' s' ∧ WinPtr HL m v.toNat n wr (g'.get out) ∧
           g'.get rcx = Addr.add env.stack.base top) ∨
-        At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) 1214 g' s')) :=
+        At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) 1288 g' s')) :=
   extTo_run R P hE hc L hn hn' h0 hva h8 hsp
 
 /-- **The lookup, branching to `kl` when the table and the resolver both miss.** -/
 theorem findTo_run {va out : X64Reg} {d : Int32} {kx kl kb : Nat} {wr : Bool} {v : UInt64} (R : Regs va out)
     (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
     (hd : d = if wr then 136 else 56) (L : LookAt k kx kb va out d) (X : ExtToAt kx kl kb va out)
-    (hc : (kx + 6, wr) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
-      (1333, true), (1542, false)])
+    (hc : (kx + 6, wr) ∈ [(1129, true), (1162, false), (1195, false), (1228, false), (1261, true),
+      (1407, true), (1616, false)])
     (hn : 0 < n) (hn' : n < 2750)
     (h0 : At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) k g s)
     (hva : g.get va = v.toBitVec) (h8 : g.get r8 = BitVec.ofNat 64 n) (hT : g.get rcx = Addr.add env.stack.base top)
@@ -465,8 +465,8 @@ theorem findTo_run {va out : X64Reg} {d : Int32} {kx kl kb : Nat} {wr : Bool} {v
 theorem find_run {va out : X64Reg} {d : Int32} {kx kb : Nat} {wr : Bool} {v : UInt64} (R : Regs va out)
     (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
     (hd : d = if wr then 136 else 56) (L : LookAt k kx kb va out d) (X : ExtAt kx kb va out)
-    (hc : (kx + 6, wr) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
-      (1333, true), (1542, false)])
+    (hc : (kx + 6, wr) ∈ [(1129, true), (1162, false), (1195, false), (1228, false), (1261, true),
+      (1407, true), (1616, false)])
     (hn : 0 < n) (hn' : n < 2750)
     (h0 : At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) k g s)
     (hva : g.get va = v.toBitVec) (h8 : g.get r8 = BitVec.ofNat 64 n) (hT : g.get rcx = Addr.add env.stack.base top)
@@ -474,7 +474,7 @@ theorem find_run {va out : X64Reg} {d : Int32} {kx kb : Nat} {wr : Bool} {v : UI
     ExecReach prof s (fun s' => ∃ g', Keep [rax, rcx, out] g g' ∧
       ((At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kb g' s' ∧ WinPtr HL m v.toNat n wr (g'.get out) ∧
           g'.get rcx = Addr.add env.stack.base top) ∨
-        At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) 1214 g' s')) :=
+        At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) 1288 g' s')) :=
   findTo_run R P hE hd L X hc hn hn' h0 hva h8 hT hsp
 
 end
@@ -488,7 +488,7 @@ structure LazyPlaced (arch : X64Arch) {ver : Version} {env : HostEnv} {sys : Sys
     extends Placed arch.profile ver env img J res s0 where
   tlIn      : tl < img.size
   loads     : LoadsAt arch H cfg img tl
-  lazyCalls : ∀ {o}, o ∈ [1242, 1372, 1437] →
+  lazyCalls : ∀ {o}, o ∈ [1316, 1446, 1511] →
     CodeBuf.SliceAt img (J + o) ((callRel32 (rel32Disp (J + o + 5) tl)).map byteToU8)
 
 theorem LazyPlaced.rebase {arch : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler} {policy : HostLayout → GuestMem → Prop}
@@ -553,8 +553,8 @@ structure LazyHeadAt (kl : Nat) (va out : X64Reg) : Prop where
   i6  : Ins (kl + 17) (movqGprFromXmmBytes rcx 0)
   i7  : Ins (kl + 22) (push64 rcx)
   i8  : Ins (kl + 23) (test64rr rax rax)
-  j8  : Ins (kl + 26) (jccRel32 .e (toward (kl + 32) 1214))
-  d8  : BitVec.ofNat 64 (kl + 32) + (toward (kl + 32) 1214).toBitVec.signExtend 64 = BitVec.ofNat 64 1214
+  j8  : Ins (kl + 26) (jccRel32 .e (toward (kl + 32) 1288))
+  d8  : BitVec.ofNat 64 (kl + 32) + (toward (kl + 32) 1288).toBitVec.signExtend 64 = BitVec.ofNat 64 1288
   i9  : Ins (kl + 32) (mov64rr out rax)
   i10 : Ins (kl + 35) (mov64rm rcx rsp 64)
   l10 : (mov64rm rcx rsp 64).length = 5
@@ -569,7 +569,7 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
     (LP : LazyPlaced arch H cfg img J res tl s0)
     (hE : ProbeEntry ver cfg arch.profile.feat env HL m s0 hp top policy)
     (hR : LazyReady arch.profile env HL m hp s0)
-    (hc : kl + 12 ∈ [1242, 1372, 1437])
+    (hc : kl + 12 ∈ [1316, 1446, 1511])
     (L : LazyHeadAt kl va out) (hn : 0 < n) (hn' : n < 2750)
     (h0 : At s0 (Addr.add env.code.base J)
       (Looking env s0 hp (s0.cpu.gpr.get rax) (s0.cpu.gpr.get rcx) (s0.cpu.gpr.get rbx)) kl g s)
@@ -585,7 +585,7 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
         g'.get rcx = Addr.add env.stack.base top) ∨
         At s0' (Addr.add env.code.base J)
           (Looking env s0' hp (s0'.cpu.gpr.get rax) (s0'.cpu.gpr.get rcx) (s0'.cpu.gpr.get rbx))
-          1214 g' s')) := by
+          1288 g' s')) := by
   have P := LP.toPlaced
   have henv := hE.env_ok
   have hbel := hE.below
@@ -801,7 +801,7 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
     rw [addr_add_add]
     exact bytesAt_of_sliceAt_x64 (loaded_of_frame (hi := hp) henv0' (by omega) P'.fits hpk hf
       P'.loaded) (P'.code hi)
-  -- 8..10: movq rcx, xmm0; push rcx; test rax, rax; je 1214; mov out, rax; frame
+  -- 8..10: movq rcx, xmm0; push rcx; test rax, rax; je 1288; mov out, rax; frame
   have hvec5 : s5.cpu.vec = vec2 := is5.vec
   have hxm0 : ((s6.cpu.vec.zmm (xmmOf (0 : Fin 16).val)).setWidth 64) = s0'.cpu.gpr.get rax := by
     change xmmLo s6 0 = s0.cpu.gpr.get rax
@@ -885,8 +885,8 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
         g'.get rcx = Addr.add env.stack.base top) ∨
         At s0' (Addr.add env.code.base J)
           (Looking env s0' hp (s0'.cpu.gpr.get rax) (s0'.cpu.gpr.get rcx) (s0'.cpu.gpr.get rbx))
-          1214 g' s')) := by
-    have t9 := h8_at.br C' .e 1214 (k1 := kl + 26) (g' := g8) (x := false)
+          1288 g' s')) := by
+    have t9 := h8_at.br C' .e 1288 (k1 := kl + 26) (g' := g8) (x := false)
       (y := g8.get rax &&& g8.get rax == 0)
       (fun mem vec cf zf is _ => K.test64rr is rax rax _ (C' h8_at L.i8) rfl) L.j8 L.d8
       (by decide +kernel) rfl

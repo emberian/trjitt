@@ -246,6 +246,18 @@ def cmpFind : List Asm :=
   .ins (cmp64rm rax rcx 176), .jcc .a lMiss, .ins (test64ri32 r9 3), .jcc .ne lMiss] ++
   look rdi rdx 56 24 25 ++ look rsi rbx 56 26 27
 
+/-- The dynamic syscall has already checked both spans. For a 32-byte key, compare
+    four unaligned words without pointer updates. A first-word mismatch has the
+    base and XOR ready for BSF. Later mismatches restart the ordered scan.
+    On equality the fourth XOR supplies the zero result directly. -/
+def cmpKey : List Asm := [
+  .ins (alu64ri32 .cmp r8 32), .jcc .ne 43,
+  .ins (mov64rm rax rdx 0), .ins (xor64rm rax rbx 0), .jcc .ne 41,
+  .ins (mov64rm rax rdx 8), .ins (xor64rm rax rbx 8), .jcc .ne 43,
+  .ins (mov64rm rax rdx 16), .ins (xor64rm rax rbx 16), .jcc .ne 43,
+  .ins (mov64rm rax rdx 24), .ins (xor64rm rax rbx 24), .jcc .e 42,
+  .lbl 43]
+
 /-- `rax :=` the difference of the first pair of bytes that differ. -/
 def cmpDiff : List Asm := [
   .ins (mov64rr rcx r8),
@@ -277,7 +289,9 @@ def setFill : List Asm := [
   .ins (alu64ri32 .add rdx 32), .ins (alu64ri32 .sub rcx 32), .jmp 50,
   .lbl 51, .ins (alu64ri32 .cmp rcx 8), .jcc .b 52] ++ set8 0 ++ [
   .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51,
-  .lbl 52, .ins (alu64rr .add rdx rcx)] ++ set8 (-8)
+  -- An exact multiple of eight has no partial tail.
+  .lbl 52, .ins (alu64ri32 .cmp rcx 0), .jcc .e lDone,
+  .ins (alu64rr .add rdx rcx)] ++ set8 (-8)
 
 /-- Charge the call, `r0 := 0`, and back to the site. -/
 def leave : List Asm := [
@@ -290,7 +304,7 @@ def refuse : List Asm := [
   .jmp 9]
 
 def memCode (extLoad extStore translateLoad : UInt32) : List Asm :=
-  dispatch ++ copyFind ++ copyMove ++ cmpFind ++ cmpDiff ++ cmpStore ++ setFind ++ setFill ++ leave ++
+  dispatch ++ copyFind ++ copyMove ++ cmpFind ++ cmpKey ++ cmpDiff ++ cmpStore ++ setFind ++ setFill ++ leave ++
   viaExt rdi rdx extStore 20 21 ++ viaExtLoad rsi rbx extLoad 22 62 23 ++
   viaExtLoad rdi rdx extLoad 24 64 25 ++ viaExtLoad rsi rbx extLoad 26 66 27 ++
   viaExt rdi rdx extStore 28 29 ++ refuse ++
@@ -315,7 +329,7 @@ def gateItems (len : Nat) : List Item := [
   .ins (jccRel32 .ne (Int32.ofInt len))]
 
 def frontItems (extLoad extStore translateLoad : UInt32) : List Item :=
-  gateItems 1569 ++ memItems extLoad extStore translateLoad
+  gateItems 1643 ++ memItems extLoad extStore translateLoad
 
 /-! ## Emission -/
 

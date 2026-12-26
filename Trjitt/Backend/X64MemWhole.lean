@@ -62,33 +62,33 @@ theorem ofNat_toNat (v : UInt64) : BitVec.ofNat 64 v.toNat = v.toBitVec :=
 theorem regsDi : Regs rdi rdx := by constructor <;> decide
 theorem regsSi : Regs rsi rbx := by constructor <;> decide
 
-theorem lookC1 : LookAt 126 1049 178 rdi rdx 136 := by constructor <;> decide +kernel
-theorem lookC2 : LookAt 178 1082 224 rsi rbx 56 := by constructor <;> decide +kernel
-theorem lookD1 : LookAt 638 1115 684 rdi rdx 56 := by constructor <;> decide +kernel
-theorem lookD2 : LookAt 684 1148 730 rsi rbx 56 := by constructor <;> decide +kernel
-theorem lookS1 : LookAt 889 1181 941 rdi rdx 136 := by constructor <;> decide +kernel
-theorem extC1 : ExtAt 1049 178 rdi rdx := by constructor <;> decide +kernel
-theorem extC2To : ExtToAt 1082 1230 224 rsi rbx := by constructor <;> decide +kernel
-theorem lazyC2 : LazyHeadAt 1230 rsi rbx := by constructor <;> decide +kernel
-theorem lookC2Re : LookAt 1270 1327 1322 rdi rdx 136 := by constructor <;> decide +kernel
-theorem extC2Re : ExtAt 1327 224 rdi rdx := by constructor <;> decide +kernel
-theorem extD1To : ExtToAt 1115 1360 684 rdi rdx := by constructor <;> decide +kernel
-theorem extD2To : ExtToAt 1148 1425 730 rsi rbx := by constructor <;> decide +kernel
-theorem lazyD1 : LazyHeadAt 1360 rdi rdx := by constructor <;> decide +kernel
-theorem lazyD2 : LazyHeadAt 1425 rsi rbx := by constructor <;> decide +kernel
-theorem lookD2Re : LookAt 1485 1536 1531 rdi rdx 56 := by constructor <;> decide +kernel
-theorem extD2Re : ExtAt 1536 730 rdi rdx := by constructor <;> decide +kernel
-theorem extS1 : ExtAt 1181 941 rdi rdx := by constructor <;> decide +kernel
+theorem lookC1 : LookAt 126 1123 178 rdi rdx 136 := by constructor <;> decide +kernel
+theorem lookC2 : LookAt 178 1156 224 rsi rbx 56 := by constructor <;> decide +kernel
+theorem lookD1 : LookAt 638 1189 684 rdi rdx 56 := by constructor <;> decide +kernel
+theorem lookD2 : LookAt 684 1222 730 rsi rbx 56 := by constructor <;> decide +kernel
+theorem lookS1 : LookAt 953 1255 1005 rdi rdx 136 := by constructor <;> decide +kernel
+theorem extC1 : ExtAt 1123 178 rdi rdx := by constructor <;> decide +kernel
+theorem extC2To : ExtToAt 1156 1304 224 rsi rbx := by constructor <;> decide +kernel
+theorem lazyC2 : LazyHeadAt 1304 rsi rbx := by constructor <;> decide +kernel
+theorem lookC2Re : LookAt 1344 1401 1396 rdi rdx 136 := by constructor <;> decide +kernel
+theorem extC2Re : ExtAt 1401 224 rdi rdx := by constructor <;> decide +kernel
+theorem extD1To : ExtToAt 1189 1434 684 rdi rdx := by constructor <;> decide +kernel
+theorem extD2To : ExtToAt 1222 1499 730 rsi rbx := by constructor <;> decide +kernel
+theorem lazyD1 : LazyHeadAt 1434 rdi rdx := by constructor <;> decide +kernel
+theorem lazyD2 : LazyHeadAt 1499 rsi rbx := by constructor <;> decide +kernel
+theorem lookD2Re : LookAt 1559 1610 1605 rdi rdx 56 := by constructor <;> decide +kernel
+theorem extD2Re : ExtAt 1610 730 rdi rdx := by constructor <;> decide +kernel
+theorem extS1 : ExtAt 1255 1005 rdi rdx := by constructor <;> decide +kernel
 theorem enterC : EnterAt 48 := by constructor <;> decide +kernel
 theorem enterD : EnterAt 539 := by constructor <;> decide +kernel
-theorem enterS : EnterAt 840 := by constructor <;> decide +kernel
+theorem enterS : EnterAt 904 := by constructor <;> decide +kernel
 
 /-- `cmp r, r'; jb lMiss`. -/
 theorem At.below (C : Code prof s0 (Addr.add env.code.base J) (Looks env s0 hp)) (h : At s0 (Addr.add env.code.base J) (Looks env s0 hp) k g s)
-    (r r' : X64Reg) (c : Ins k (alu64rr .cmp r r')) (cj : Ins (k + 3) (jccRel32 .b (toward (k + 3 + 6) 1214)))
-    (hd : BitVec.ofNat 64 (k + 3 + 6) + (toward (k + 3 + 6) 1214).toBitVec.signExtend 64 = BitVec.ofNat 64 1214) :
-    ExecSteps prof 2 s (At s0 (Addr.add env.code.base J) (Looks env s0 hp) (if (g.get r).toNat < (g.get r').toNat then 1214 else k + 9) g) := by
-  have := h.cmprr C r r' .b 1214 c cj hd (by decide +kernel) rfl
+    (r r' : X64Reg) (c : Ins k (alu64rr .cmp r r')) (cj : Ins (k + 3) (jccRel32 .b (toward (k + 3 + 6) 1288)))
+    (hd : BitVec.ofNat 64 (k + 3 + 6) + (toward (k + 3 + 6) 1288).toBitVec.signExtend 64 = BitVec.ofNat 64 1288) :
+    ExecSteps prof 2 s (At s0 (Addr.add env.code.base J) (Looks env s0 hp) (if (g.get r).toNat < (g.get r').toNat then 1288 else k + 9) g) := by
+  have := h.cmprr C r r' .b 1288 c cj hd (by decide +kernel) rfl
   simpa only [ccVal, decide_eq_true_eq] using this
 
 /-- `sol_memcpy_` and `sol_memmove_`: what an answer says. -/
@@ -138,7 +138,7 @@ theorem copy_whole {arch : X64Arch} {sys : SyscallHandler}
   have no : ∀ {HL' : HostLayout} {s0' t : State} {q : Gprs},
       Rebased arch.profile ver cfg env img HL m hp top s0 HL' s0' →
       Entered env s0' hp q →
-      At s0' (Addr.add env.code.base J) (Looks env s0' hp) 1214 q t →
+      At s0' (Addr.add env.code.base J) (Looks env s0' hp) 1288 q t →
       X64Arch.OReach arch H t (fun s' => ∃ HL' s0',
         Rebased arch.profile ver cfg env img HL m hp top s0 HL' s0' ∧
         (Refused env J s0' hp s' ∨ Copied arch.profile ver env HL' m s0' hp a b n s')) :=
@@ -157,7 +157,7 @@ theorem copy_whole {arch : X64Arch} {sys : SyscallHandler}
   have gs : ∀ {s0' : State} {q : Gprs}, s0'.cpu = s0.cpu → Entered env s0' hp q →
       q.get rsi = b.toBitVec := fun hc h => (h.reg rsi (by decide)).trans (by rw [hc]; exact hb)
   -- an empty slice
-  have t0 := h1.br C .e 1214 (k1 := 90) (g' := g1) (x := false)
+  have t0 := h1.br C .e 1288 (k1 := 90) (g' := g1) (x := false)
     (y := g1.get r8 &&& g1.get r8 == 0)
     (fun mem vec cf zf is _ => K.test64rr is r8 r8 _ (C h1 (by decide +kernel)) rfl)
     (by decide +kernel) (by decide +kernel) (by decide +kernel) rfl
@@ -225,7 +225,7 @@ theorem copy_whole {arch : X64Arch} {sys : SyscallHandler}
     have d10 : g10.get rdx = g9.get rdx := k10 rdx (by decide)
     exact (lift (copy_tail P hE (by omega) hlt hu hap e10 (g8 rfl e10) h10
       (by rw [d10]; exact w9) w10)).mono fun _ hc' => ⟨HL, s0, R0, .inr hc'⟩
-  -- cold lazy-read fallback at 1230: upgrade `rsi -> rbx`, then re-resolve `rdi -> rdx` on `HL'`
+  -- cold lazy-read fallback at 1304: upgrade `rsi -> rbx`, then re-resolve `rdi -> rdx` on `HL'`
   have e10 := e9.trans k10 (by simp)
   refine X64Arch.OReach.trans (lazyHead_run regsSi LP hE hR (by simp) lazyC2 (by omega) hlt h10
     (gs rfl e10) (g8 rfl e10) e10.2) ?_
@@ -246,7 +246,7 @@ theorem copy_whole {arch : X64Arch} {sys : SyscallHandler}
   · have e12 := e11.trans k12 (by simp)
     have b12 : g12.get rbx = g11.get rbx := k12 rbx (by decide)
     refine X64Arch.OReach.trans (lift (ExecReach.of_steps
-      (At.jmp C' (k := 1322) h12 224 (by decide +kernel) (by decide +kernel) (by decide +kernel))))
+      (At.jmp C' (k := 1396) h12 224 (by decide +kernel) (by decide +kernel) (by decide +kernel))))
       fun s13 h13 => ?_
     exact (lift (copy_tail P' hReb.probe (by omega) hlt hu' hap e12 (g8 hReb.cpu e12) h13 w12
       (by rw [b12]; exact w11))).mono fun _ hc' => ⟨HL', s0', hReb, .inr hc'⟩
@@ -268,10 +268,10 @@ def Set (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (m : 
 
 theorem set_whole (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top) {a b : UInt64}
     (ha : s0.cpu.gpr.get rdi = a.toBitVec) (hb : s0.cpu.gpr.get rsi = b.toBitVec) (hn : s0.cpu.gpr.get r8 = BitVec.ofNat 64 n) (hn64 : n < 2 ^ 64)
-    (h0 : ∃ vec cf zf, Is s0.cpu.pkru s0.cpu.rflags.df s ⟨Addr.add (Addr.add env.code.base J) 840, s0.cpu.gpr, s0.proc.mm.mem, vec, cf, zf⟩) :
+    (h0 : ∃ vec cf zf, Is s0.cpu.pkru s0.cpu.rflags.df s ⟨Addr.add (Addr.add env.code.base J) 904, s0.cpu.gpr, s0.proc.mm.mem, vec, cf, zf⟩) :
     ExecReach prof s (fun s' => Refused env J s0 hp s' ∨ Set prof ver env HL m s0 hp a b n s') := by
   have C : Code prof s0 (Addr.add env.code.base J) (Looks env s0 hp) := placed_code P hE
-  have no : ∀ {t : State} {q : Gprs}, Entered env s0 hp q → At s0 (Addr.add env.code.base J) (Looks env s0 hp) 1214 q t →
+  have no : ∀ {t : State} {q : Gprs}, Entered env s0 hp q → At s0 (Addr.add env.code.base J) (Looks env s0 hp) 1288 q t →
       ExecReach prof t (fun s' => Refused env J s0 hp s' ∨ Set prof ver env HL m s0 hp a b n s') := fun hq ht =>
     (refuse_run P hE hq ht).mono fun _ => Or.inl
   refine ExecReach.trans (enter_run P hE enterS h0) ?_
@@ -280,13 +280,13 @@ theorem set_whole (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cf
   have hn8 : (BitVec.ofNat 64 n).toNat = n := by rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt hn64
   rw [hn, hn8] at hlt
   have g8 : ∀ {q : Gprs}, Entered env s0 hp q → q.get r8 = BitVec.ofNat 64 n := fun h => (h.reg r8 (by decide)).trans hn
-  have t2 := At.cmpri C (k := 879) h1 r8 8 .b 1214 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) rfl
+  have t2 := At.cmpri C (k := 943) h1 r8 8 .b 1288 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) rfl
   refine ExecReach.trans (ExecReach.of_steps t2) fun s2 h2 => ?_
   rw [g8 e1, X64MemRoutine.below (c := 8) 8 (by decide +kernel) hn64] at h2
   by_cases h8 : n < 8
   · simp only [ccVal, h8, decide_true, ↓reduceIte] at h2; exact no e1 h2
   simp only [ccVal, h8, decide_false, Bool.false_eq_true, ↓reduceIte] at h2
-  replace h2 := h2.cast (k' := 889) (by decide +kernel) rfl
+  replace h2 := h2.cast (k' := 953) (by decide +kernel) rfl
   refine ExecReach.trans (find_run regsDi P hE (wr := true) rfl lookS1 extS1 (by simp) (by omega) hlt h2 ((e1.reg rdi (by decide)).trans ha) (g8 e1) hT e1.2) ?_
   rintro s3 ⟨g3, k3, ⟨h3, w3, -⟩ | h3⟩
   case inr => exact no (e1.trans k3 (by simp)) h3

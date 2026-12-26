@@ -78,7 +78,7 @@ theorem len_ja (z : FillOk prof s0 e Ins D n) {k : Nat} (h : Fill s0 e D n val k
 
 /-- What the copy ends in: at `leave`, every byte written, the guest's registers kept but `r0`. -/
 def Filled (s0 : State) (e D : Addr) (n : Nat) (val : Nat → Byte) (g : Gprs) (s : State) : Prop :=
-  ∃ g', Fill s0 e D n val 1038 g' (fun _ => True) s ∧ Keep [rax, rcx, rdx, rbx] g g'
+  ∃ g', Fill s0 e D n val 1112 g' (fun _ => True) s ∧ Keep [rax, rcx, rdx, rbx] g g'
 
 /-- One rule of a filling run; the new state is put at the literal offset. -/
 macro "frun " t:term " at " n:num " => " s:ident h:ident : tactic =>
@@ -103,13 +103,13 @@ theorem small_loop (z : FillOk prof s0 e Ins D n) (hs : SrcOk prof s0 D S n val)
   induction m with
   | zero =>
     intro i s g hi h hb hd hc
-    have h1 := At.subriJcc (fill_code z) h rcx 1 .b 1038 (by mc) (by mc) (by mc) (by mc) rfl
+    have h1 := At.subriJcc (fill_code z) h rcx 1 .b 1112 (by mc) (by mc) (by mc) (by mc) rfl
     refine ExecReach.mono (ExecReach.of_steps h1) fun s1 h1 => ?_
     rw [show g.get rcx = BitVec.ofNat 64 0 from hc] at h1
-    exact ⟨_, Fill.mono (k' := 1038) h1 (by decide +kernel) rfl (fun j hj _ => by omega), keep4 rfl⟩
+    exact ⟨_, Fill.mono (k' := 1112) h1 (by decide +kernel) rfl (fun j hj _ => by omega), keep4 rfl⟩
   | succ m ih =>
     intro i s g hi h hb hd hc
-    have h1 := At.subriJcc (fill_code z) h rcx 1 .b 1038 (by mc) (by mc) (by mc) (by mc) rfl
+    have h1 := At.subriJcc (fill_code z) h rcx 1 .b 1112 (by mc) (by mc) (by mc) (by mc) rfl
     rw [show g.get rcx = BitVec.ofNat 64 (m + 1) from hc, below (c := 1) 1 (by decide +kernel) (by omega),
       same (c := 1) 1 (by decide +kernel) (by omega), ofNat_minus (c := 1) (b := m) (by decide +kernel) rfl] at h1
     simp only [ccVal, show ¬ (m + 1 < 1) by omega, decide_false, Bool.false_eq_true, ↓reduceIte] at h1
@@ -136,7 +136,7 @@ theorem class8 (z : FillOk prof s0 e Ins D n) (hs : SrcOk prof s0 D S n val) (h1
   have eb : g.rbx + g.r8 = S.add n := by rw [hb, hc]; exact addr_plus (Nat.zero_add n)
   have ed : g.rdx + g.r8 = D.add n := by rw [hd, hc]; exact addr_plus (Nat.zero_add n)
   frunx (h3.copy8 z hs rbx rdx (-8) (n - 8) (by decide) (by omega) (by kit_norm_goal; rw [eb]; exact addr_down (c := 8) (by decide +kernel) (by omega)) (by kit_norm_goal; rw [ed]; exact addr_down (c := 8) (by decide +kernel) (by omega)) (by mc) (by mc)) at 329 => s4 h4
-  frun (At.jmp (fill_code z) h4 1038 (by mc) (by mc) (by mc)) at 1038 => sE hE
+  frun (At.jmp (fill_code z) h4 1112 (by mc) (by mc) (by mc)) at 1112 => sE hE
   exact ExecReach.refl ⟨_, hE.mono rfl rfl fun j hj _ => by omega, keep4 rfl⟩
 
 theorem class16 (z : FillOk prof s0 e Ins D n) (hs : SrcOk prof s0 D S n val) (h1 : 16 ≤ n) (h2 : n ≤ 32)
@@ -148,7 +148,7 @@ theorem class16 (z : FillOk prof s0 e Ins D n) (hs : SrcOk prof s0 D S n val) (h
   have eb : g.rbx + g.r8 = S.add n := by rw [hb, hc]; exact addr_plus (Nat.zero_add n)
   have ed : g.rdx + g.r8 = D.add n := by rw [hd, hc]; exact addr_plus (Nat.zero_add n)
   frun (h3.copy16 z hs rbx rdx (-16) (n - 16) (by decide) (by decide) (by omega) (by kit_norm_goal; rw [eb]; exact addr_down (c := 16) (by decide +kernel) (by omega)) (by kit_norm_goal; rw [ed]; exact addr_down (c := 16) (by decide +kernel) (by omega)) (by mc) (by mc)) at 354 => s4 h4
-  frun (At.jmp (fill_code z) h4 1038 (by mc) (by mc) (by mc)) at 1038 => sE hE
+  frun (At.jmp (fill_code z) h4 1112 (by mc) (by mc) (by mc)) at 1112 => sE hE
   exact ExecReach.refl ⟨_, hE.mono rfl rfl fun j hj _ => by omega, keep4 rfl⟩
 
 theorem class32 (z : FillOk prof s0 e Ins D n) (hs : SrcOk prof s0 D S n val) (h1 : 32 ≤ n) (h2 : n ≤ 64)
@@ -162,7 +162,7 @@ theorem class32 (z : FillOk prof s0 e Ins D n) (hs : SrcOk prof s0 D S n val) (h
   have ed : g.rdx + g.r8 = D.add n := by rw [hd, hc]; exact addr_plus (Nat.zero_add n)
   frun (h4.copy16 z hs rbx rdx (-32) (n - 32) (by decide) (by decide) (by omega) (by kit_norm_goal; rw [eb]; exact addr_down (c := 32) (by decide +kernel) (by omega)) (by kit_norm_goal; rw [ed]; exact addr_down (c := 32) (by decide +kernel) (by omega)) (by mc) (by mc)) at 387 => s5 h5
   frun (h5.copy16 z hs rbx rdx (-16) (n - 16) (by decide) (by decide) (by omega) (by kit_norm_goal; rw [eb]; exact addr_down (c := 16) (by decide +kernel) (by omega)) (by kit_norm_goal; rw [ed]; exact addr_down (c := 16) (by decide +kernel) (by omega)) (by mc) (by mc)) at 395 => s6 h6
-  frun (At.jmp (fill_code z) h6 1038 (by mc) (by mc) (by mc)) at 1038 => sE hE
+  frun (At.jmp (fill_code z) h6 1112 (by mc) (by mc) (by mc)) at 1112 => sE hE
   exact ExecReach.refl ⟨_, hE.mono rfl rfl fun j hj _ => by omega, keep4 rfl⟩
 
 theorem class64 (z : FillOk prof s0 e Ins D n) (hs : SrcOk prof s0 D S n val) (h1 : 64 ≤ n) (h2 : n ≤ 128)
@@ -180,7 +180,7 @@ theorem class64 (z : FillOk prof s0 e Ins D n) (hs : SrcOk prof s0 D S n val) (h
   frun (h7.copy16 z hs rbx rdx (-48) (n - 48) (by decide) (by decide) (by omega) (by kit_norm_goal; rw [eb]; exact addr_down (c := 48) (by decide +kernel) (by omega)) (by kit_norm_goal; rw [ed]; exact addr_down (c := 48) (by decide +kernel) (by omega)) (by mc) (by mc)) at 452 => s8 h8
   frun (h8.copy16 z hs rbx rdx (-32) (n - 32) (by decide) (by decide) (by omega) (by kit_norm_goal; rw [eb]; exact addr_down (c := 32) (by decide +kernel) (by omega)) (by kit_norm_goal; rw [ed]; exact addr_down (c := 32) (by decide +kernel) (by omega)) (by mc) (by mc)) at 460 => s9 h9
   frun (h9.copy16 z hs rbx rdx (-16) (n - 16) (by decide) (by decide) (by omega) (by kit_norm_goal; rw [eb]; exact addr_down (c := 16) (by decide +kernel) (by omega)) (by kit_norm_goal; rw [ed]; exact addr_down (c := 16) (by decide +kernel) (by omega)) (by mc) (by mc)) at 468 => s10 h10
-  frun (At.jmp (fill_code z) h10 1038 (by mc) (by mc) (by mc)) at 1038 => sE hE
+  frun (At.jmp (fill_code z) h10 1112 (by mc) (by mc) (by mc)) at 1112 => sE hE
   exact ExecReach.refl ⟨_, hE.mono rfl rfl fun j hj _ => by omega, keep4 rfl⟩
 
 /-- Blocks of 32 bytes, then the last 32. -/
@@ -219,7 +219,7 @@ theorem big_loop (z : FillOk prof s0 e Ins D n) (hs : SrcOk prof s0 D S n val) (
       rw [ed, ec]; exact addr_plus (by omega)
     frun (h8.copy16 z hs rbx rdx (-32) (n - 32) (by decide) (by decide) (by omega) (by kit_norm_goal; rw [fb]; exact addr_down (c := 32) (by decide +kernel) (by omega)) (by kit_norm_goal; rw [fd]; exact addr_down (c := 32) (by decide +kernel) (by omega)) (by mc) (by mc)) at 526 => s9 h9
     frun (h9.copy16 z hs rbx rdx (-16) (n - 16) (by decide) (by decide) (by omega) (by kit_norm_goal; rw [fb]; exact addr_down (c := 16) (by decide +kernel) (by omega)) (by kit_norm_goal; rw [fd]; exact addr_down (c := 16) (by decide +kernel) (by omega)) (by mc) (by mc)) at 534 => s10 h10
-    frun (At.jmp (fill_code z) h10 1038 (by mc) (by mc) (by mc)) at 1038 => sE hE
+    frun (At.jmp (fill_code z) h10 1112 (by mc) (by mc) (by mc)) at 1112 => sE hE
     exact ExecReach.refl ⟨_, hE.mono rfl rfl fun j hj _ => by omega, keep4 rfl⟩
 
 /-- **The copy.** From the host addresses of source and destination, which do not meet, every byte

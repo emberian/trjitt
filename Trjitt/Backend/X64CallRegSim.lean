@@ -238,10 +238,10 @@ theorem compiled_callx {s : EmitState} (h : DriverFits ir plan) (hcr : plan.hasC
     E L.wf (wf_compiled h) L.ext (fun opc x hx => by
       have : x = (ir.numSlots + 15).toUInt32 ∨ x = (ir.numSlots + 20).toUInt32 ∨ x = (ir.numSlots + 7).toUInt32 ∨
           x = (ir.numSlots + 19).toUInt32 := by
-        simp only [callxStub, callxChecks, targetCheck, thunkGuard, calleeItems, pushItems, proHead, lookupItems, dispatchItems, optIns,
+        unfold callxStub callxChecks at hx
+        split at hx <;> simp only [compactChecks, wideChecks, targetCheck, thunkGuard, calleeItems, pushItems, proHead, lookupItems, dispatchItems, optIns,
           List.mem_append, List.mem_cons, reduceCtorEq, List.not_mem_nil, List.map_cons, List.map_nil, or_false, false_or,
-          Item.rel.injEq] at hx
-        grind [drvTargets, mkFixedTargets]
+          Item.rel.injEq] at hx <;> grind [drvTargets, mkFixedTargets]
       rcases this with rfl | rfl | rfl | rfl
       · exact fixed_target h (by decide)
       · exact fixed_target h (by decide)

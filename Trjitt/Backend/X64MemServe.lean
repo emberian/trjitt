@@ -105,16 +105,16 @@ theorem itemsLen_aim3 (l s tl : UInt32) (is : List Item) :
   funext i
   cases i <;> rfl
 
-theorem memItems_len (l s tl : UInt32) : itemsLen (memItems l s tl) = 1569 := by
+theorem memItems_len (l s tl : UInt32) : itemsLen (memItems l s tl) = 1643 := by
   rw [← memItems_aim, itemsLen_aim3]
   decide +kernel
 
-theorem gateItems_len : itemsLen (gateItems 1569) = 22 := by decide +kernel
+theorem gateItems_len : itemsLen (gateItems 1643) = 22 := by decide +kernel
 
-theorem frontItems_len (l s tl : UInt32) : itemsLen (frontItems l s tl) = 1591 := by
+theorem frontItems_len (l s tl : UInt32) : itemsLen (frontItems l s tl) = 1665 := by
   unfold frontItems
-  rw [show itemsLen (gateItems 1569 ++ memItems l s tl) =
-      itemsLen (gateItems 1569) + itemsLen (memItems l s tl) by simp [itemsLen],
+  rw [show itemsLen (gateItems 1643 ++ memItems l s tl) =
+      itemsLen (gateItems 1643) + itemsLen (memItems l s tl) by simp [itemsLen],
     gateItems_len, memItems_len]
 
 /-- What a syscall site calls: the gate, the routine and the trampoline from offset `F` on,
@@ -124,7 +124,7 @@ structure FrontAt (arch : X64Arch) {ver : Version} {env : HostEnv} {sys : Syscal
     (img : ByteArray) (off : UInt32 → Nat) (F bias : Nat)
     (refresh epi l s tl : UInt32) : Prop where
   items   : ItemsAt img off F (frontItems l s tl)
-  tramp   : TrampAt img off (F + 1591) bias refresh epi
+  tramp   : TrampAt img off (F + 1665) bias refresh epi
   inside  : ∀ w, off (if w = true then s else l) < img.size
   answers : ∀ w, ResolvesAt arch.profile ver env img (off (if w = true then s else l)) w
   tlIn    : off tl < img.size
@@ -145,7 +145,7 @@ variable {arch : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
   {refresh epi l s tl : UInt32}
 
 theorem FrontAt.lt (h : FrontAt arch H cfg img off F bias refresh epi l s tl) :
-    F + 1591 < img.size := by
+    F + 1665 < img.size := by
   have := h.tramp.entry.1.1
   have hp : 0 < (Trjitt.Emit.X64Encoder.push64 rcx).length := by decide
   rw [List.length_map] at this
@@ -165,8 +165,8 @@ theorem FrontAt.lazyPlaced (h : FrontAt arch H cfg img off F bias refresh epi l 
   · intro o w ho
     have key : relAt (memItems l s tl) o = some ([0xE8#8], if w = true then s else l) := by
       rw [← memItems_aim, relAt_aim3]
-      have k : ∀ p ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
-            (1333, true), (1542, false)],
+      have k : ∀ p ∈ [(1129, true), (1162, false), (1195, false), (1228, false), (1261, true),
+            (1407, true), (1616, false)],
           relAt (memItems 0 1 2) p.1 = some ([0xE8#8], if p.2 = true then 1 else 0) := by
         decide +kernel
       have k' : relAt (memItems 0 1 2) o = some ([0xE8#8], if w = true then 1 else 0) :=
@@ -177,7 +177,7 @@ theorem FrontAt.lazyPlaced (h : FrontAt arch H cfg img off F bias refresh epi l 
   · intro o ho
     have key : relAt (memItems l s tl) o = some ([0xE8#8], tl) := by
       rw [← memItems_aim, relAt_aim3]
-      have k : ∀ p ∈ [1242, 1372, 1437],
+      have k : ∀ p ∈ [1316, 1446, 1511],
           relAt (memItems 0 1 2) p = some ([0xE8#8], 2) := by
         decide +kernel
       rw [k o ho]
@@ -196,8 +196,8 @@ variable {prof : Profile} {a : X64Abi} {img : ByteArray} {off : UInt32 → Nat}
 theorem gate_run {q F : Nat} {s0 s : State} {g : Gprs} {FF : List Fact} {w : BitVec 64} (z : RunIn prof a img (q + 24) s0)
     (h : CS a q (q + 24) true s0 F g FF s) (hsp : g.get rsp = a.stackBase.add (q + 16))
     (h1 : Fact.w64 (.stk (q + 32)) a.ctx ∈ FF) (h2 : Fact.w64 (.ctx 0xC0) w ∈ FF)
-    (hg : ItemsAt img off F (gateItems 1569)) (hF : F + 1591 < img.size) :
-    ExecReach prof s (CS a q (q + 24) true s0 (if w = memLeaveWord then F + 22 else F + 1591) (g.set rdx w) FF) := by
+    (hg : ItemsAt img off F (gateItems 1643)) (hF : F + 1665 < img.size) :
+    ExecReach prof s (CS a q (q + 24) true s0 (if w = memLeaveWord then F + 22 else F + 1665) (g.set rdx w) FF) := by
   obtain ⟨c1, c2, c3, c4, -⟩ := hg
   have l1 : (mov64rm rdx rsp 16).length = 5 := by decide +kernel
   have l2 : (mov64rm rdx rdx memLeave).length = 7 := by decide +kernel
@@ -209,10 +209,10 @@ theorem gate_run {q F : Nat} {s0 s : State} {g : Gprs} {FF : List Fact} {w : Bit
   rw [l1] at t2 c3 c4
   rw [l2] at t2 c3 c4
   rw [l3] at c4
-  have e : Int32.ofInt ((1569 : Nat) : Int) = rel32Disp (F + 5 + 7 + 4 + 6) (F + 1591) :=
+  have e : Int32.ofInt ((1643 : Nat) : Int) = rel32Disp (F + 5 + 7 + 4 + 6) (F + 1665) :=
     congrArg Int32.ofInt (by omega)
   rw [e] at c4
-  have t3 := t2.flagJcc z (alu64ri32 .cmp rdx (-2)) .ne (F + 1591) _ _ rfl hF
+  have t3 := t2.flagJcc z (alu64ri32 .cmp rdx (-2)) .ne (F + 1665) _ _ rfl hF
     (fun _ _ _ _ is => K.cmp64ri is rdx (-2) _ (t2.code z c3) rfl) (by rw [l3]; exact c4)
   refine ExecReach.of_steps (t3.mono fun s3 t => ?_)
   rw [gprs_get_set_self, show (-2 : Int32).toBitVec.signExtend 64 = memLeaveWord by decide +kernel, l3] at t
@@ -504,7 +504,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
   have henv := h.env himg
   have z : RunIn arch.profile a img (q + 24) s0 := ⟨hwf, henv, by omega⟩
   have hstk := hwf.stack_lt
-  -- the trampoline from any `(HLBase, sBase)` at `F + 1591`
+  -- the trampoline from any `(HLBase, sBase)` at `F + 1665`
   have goBase : ∀ {vmEB : VmState} {HLBase : HostLayout} {sBase sM : State} {gM : Gprs}
       {TB XB : BitVec 64},
       Between arch.profile a img ver cfg vmEB bias ret thunk kS st (refund + 1) sBase →
@@ -517,7 +517,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
       XB ≠ BitVec.allOnes 64 →
       HostEnv arch.profile a img sM → Wrote (SysW a q) sBase sM →
       sM.cpu.rflags.df = sBase.cpu.rflags.df → sM.cpu.gpr = gM →
-      sM.cpu.rip = a.codeBase.add (F + 1591) →
+      sM.cpu.rip = a.codeBase.add (F + 1665) →
       (∀ r : X64Reg, r ∉ [rdx] → gM.get r = (arrivedGprs a s0.cpu.gpr q refund hash pc32).get r) →
       Held a sM.proc.mm.mem (frameWords a q kR st TB XB) →
       arch.OReachSide H sM (.of st.vm)

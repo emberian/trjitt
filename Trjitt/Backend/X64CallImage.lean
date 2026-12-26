@@ -66,7 +66,7 @@ theorem compiled_front (h : DriverFits ir plan) (hsys : plan.hasSyscalls = true)
         (X64MemRoutine.frontItems (ir.numSlots + 10).toUInt32 (ir.numSlots + 11).toUInt32
           (ir.numSlots + 1).toUInt32) ∧
       TrampAt (compileX64 ir plan).code (land ir plan)
-        (land ir plan (ir.numSlots + 8).toUInt32 + 5 + 1591) (x64FrameBias ir plan.cfg)
+        (land ir plan (ir.numSlots + 8).toUInt32 + 5 + 1665) (x64FrameBias ir plan.cfg)
         (ir.numSlots + 18).toUInt32 (ir.numSlots + 0).toUInt32 := by
   rw [land_fixed h (by decide)]
   have L := compiled_syscallTramp h hsys

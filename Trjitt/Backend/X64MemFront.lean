@@ -26,8 +26,8 @@ def memHashes : List UInt32 := [SYS_SOL_MEMCPY, SYS_SOL_MEMCMP, SYS_SOL_MEMSET, 
 
 /-- Where the code of a hash starts. -/
 def startAt (hash : UInt32) : Nat :=
-  if hash = SYS_SOL_MEMCPY then 48 else if hash = SYS_SOL_MEMCMP then 539 else if hash = SYS_SOL_MEMSET then 840
-  else if hash = SYS_SOL_MEMMOVE then 48 else 1569
+  if hash = SYS_SOL_MEMCPY then 48 else if hash = SYS_SOL_MEMCMP then 539 else if hash = SYS_SOL_MEMSET then 904
+  else if hash = SYS_SOL_MEMMOVE then 48 else 1643
 
 theorem hash_test (hash v : UInt32) : (((hash.toBitVec.setWidth 64).setWidth 32) == (Int32.ofUInt32 v).toBitVec) = decide (hash = v) := by
   rw [show (hash.toBitVec.setWidth 64).setWidth 32 = hash.toBitVec by
@@ -72,7 +72,7 @@ theorem dispatch_run (P : Placed prof ver env img J res s0) (hc : env.code.canon
     (hax : s0.cpu.gpr.get rax = hash.toBitVec.setWidth 64) (h0 : At s0 (Addr.add env.code.base J) (Still s0) 0 s0.cpu.gpr s0) :
     ExecReach prof s0 (At s0 (Addr.add env.code.base J) (Still s0) (startAt hash) s0.cpu.gpr) := by
   have C : Code prof s0 (Addr.add env.code.base J) (Still s0) := still_code P
-  have can : ∀ {o}, o ≤ 1569 → Addr.canonical prof.feat.la57 ((Addr.add env.code.base J).add o) = true := fun h =>
+  have can : ∀ {o}, o ≤ 1643 → Addr.canonical prof.feat.la57 ((Addr.add env.code.base J).add o) = true := fun h =>
     place_canon P hc (by have := P.after; omega)
   unfold startAt
   refine ExecReach.trans (ExecReach.of_steps (At.hash C SYS_SOL_MEMCPY .e 48 hax h0 (by decide +kernel) rfl (by decide +kernel) (by decide +kernel) (can (by omega)) rfl)) fun s1 h1 => ?_
@@ -83,11 +83,11 @@ theorem dispatch_run (P : Placed prof ver env img J res s0) (hc : env.code.canon
   by_cases c2 : hash = SYS_SOL_MEMCMP
   · simp only [ccVal, c2, decide_true, ↓reduceIte] at h2 ⊢; exact ExecReach.refl h2
   simp only [ccVal, c2, decide_false, Bool.false_eq_true, ↓reduceIte] at h2 ⊢
-  refine ExecReach.trans (ExecReach.of_steps (At.hash C SYS_SOL_MEMSET .e 840 hax h2 (by decide +kernel) rfl (by decide +kernel) (by decide +kernel) (can (by omega)) rfl)) fun s3 h3 => ?_
+  refine ExecReach.trans (ExecReach.of_steps (At.hash C SYS_SOL_MEMSET .e 904 hax h2 (by decide +kernel) rfl (by decide +kernel) (by decide +kernel) (can (by omega)) rfl)) fun s3 h3 => ?_
   by_cases c3 : hash = SYS_SOL_MEMSET
   · simp only [ccVal, c3, decide_true, ↓reduceIte] at h3 ⊢; exact ExecReach.refl h3
   simp only [ccVal, c3, decide_false, Bool.false_eq_true, ↓reduceIte] at h3 ⊢
-  refine ExecReach.trans (ExecReach.of_steps (At.hash C SYS_SOL_MEMMOVE .ne 1569 hax h3 (by decide +kernel) rfl (by decide +kernel) (by decide +kernel) (can (by omega)) rfl)) fun s4 h4 => ?_
+  refine ExecReach.trans (ExecReach.of_steps (At.hash C SYS_SOL_MEMMOVE .ne 1643 hax h3 (by decide +kernel) rfl (by decide +kernel) (by decide +kernel) (can (by omega)) rfl)) fun s4 h4 => ?_
   by_cases c4 : hash = SYS_SOL_MEMMOVE
   · simp only [ccVal, c4, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h4 ⊢; exact ExecReach.refl h4
   · simp only [ccVal, c4, decide_false, Bool.not_false, ↓reduceIte] at h4 ⊢; exact ExecReach.refl h4

@@ -155,7 +155,7 @@ theorem At.ja (C : Code prof s0 e M) {k : Nat} (h : At s0 e M k g s) (r : X64Reg
 
 /-- What the compare ends in: at `cmpStore`, with the result in `eax`. -/
 def Compared (s0 : State) (e : Addr) (M : ZellicX86.Memory → VecRegs → Prop) (A B : Addr) (n : Nat) (g : Gprs) (s : State) : Prop :=
-  ∃ g', At s0 e M 818 g' s ∧ Keep [rax, rcx, rdx, rbx] g g' ∧
+  ∃ g', At s0 e M 882 g' s ∧ Keep [rax, rcx, rdx, rbx] g g' ∧
     Diff (fun i => s0.proc.mm.mem.readByte (A.add i)) (fun i => s0.proc.mm.mem.readByte (B.add i)) n (g'.rax.setWidth 32)
 
 theorem sub_bytes (x y : BitVec 8) : (x.setWidth 64 - y.setWidth 64).setWidth 32 = x.setWidth 32 - y.setWidth 32 := by
@@ -168,28 +168,28 @@ theorem sub_bytes (x y : BitVec 8) : (x.setWidth 64 - y.setWidth 64).setWidth 32
 /-- From a word that differs to the bytes that differ. -/
 theorem diff_found (z : CmpOk prof s0 e M A B n) (o : Nat) (hin : o + 8 ≤ n)
     (heq : ∀ j, j < o → s0.proc.mm.mem.readByte (A.add j) = s0.proc.mm.mem.readByte (B.add j))
-    (h0 : At s0 e M 795 g s) (hx : g.rax = rd64 s0.proc.mm.mem (A.add o) ^^^ rd64 s0.proc.mm.mem (B.add o)) (hne : g.rax ≠ 0)
+    (h0 : At s0 e M 859 g s) (hx : g.rax = rd64 s0.proc.mm.mem (A.add o) ^^^ rd64 s0.proc.mm.mem (B.add o)) (hne : g.rax ≠ 0)
     (hd : g.rdx = A.add o) (hb : g.rbx = B.add o) : ExecReach prof s (Compared s0 e M A B n g) := by
   obtain ⟨l1, l2, l3⟩ := lowest_spec hne
   let q := lowestSetBit g.rax / 8
   have hq : q < 8 := by show _ / 8 < 8; omega
-  mrun (h0.reg fun _ _ _ _ is _ => bsf_step is rcx rax hne (z.code h0 (by mc))) at 799 => s1 h1
-  mrun (h1.shift z.code .shr rcx 3 (by mc)) at 803 => s2 h2
+  mrun (h0.reg fun _ _ _ _ is _ => bsf_step is rcx rax hne (z.code h0 (by mc))) at 863 => s1 h1
+  mrun (h1.shift z.code .shr rcx 3 (by mc)) at 867 => s2 h2
   have e3 : evalX64Shift .shr (BitVec.ofNat 64 (lowestSetBit g.rax)) ((3 : UInt8).toNat % 64) = BitVec.ofNat 64 q := by
     show BitVec.ofNat 64 (lowestSetBit g.rax) >>> 3 = _
     apply BitVec.eq_of_toNat_eq
     rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
     show _ % _ / 2 ^ 3 = (_ / 8) % _
     omega
-  mrun (h2.addrr z.code rdx rcx (by mc)) at 806 => s3 h3
-  mrun (h3.addrr z.code rbx rcx (by mc)) at 809 => s4 h4
+  mrun (h2.addrr z.code rdx rcx (by mc)) at 870 => s3 h3
+  mrun (h3.addrr z.code rbx rcx (by mc)) at 873 => s4 h4
   have fa : g.rdx + evalX64Shift .shr (BitVec.ofNat 64 (lowestSetBit g.rax)) ((3 : UInt8).toNat % 64) = A.add (o + q) := by
     rw [e3, hd]; exact addr_plus rfl
   have fb : g.rbx + evalX64Shift .shr (BitVec.ofNat 64 (lowestSetBit g.rax)) ((3 : UInt8).toNat % 64) = B.add (o + q) := by
     rw [e3, hb]; exact addr_plus rfl
-  mrun (z.byte h4 rax rdx (o + q) (by omega) z.readA fa (by mc)) at 812 => s5 h5
-  mrun (z.byte h5 rcx rbx (o + q) (by omega) z.readB fb (by mc)) at 815 => s6 h6
-  mrun (h6.subrr z.code rax rcx (by mc)) at 818 => s7 h7
+  mrun (z.byte h4 rax rdx (o + q) (by omega) z.readA fa (by mc)) at 876 => s5 h5
+  mrun (z.byte h5 rcx rbx (o + q) (by omega) z.readB fb (by mc)) at 879 => s6 h6
+  mrun (h6.subrr z.code rax rcx (by mc)) at 882 => s7 h7
   refine ExecReach.refl ⟨_, h7, keep4 rfl, .inr ⟨o + q, by omega, fun j hj => ?_, fun heq' => ?_, ?_⟩⟩
   · by_cases hj' : j < o
     · exact heq j hj'
@@ -209,7 +209,7 @@ theorem diff_found (z : CmpOk prof s0 e M A B n) (o : Nat) (hin : o + 8 ≤ n)
 /-- The loop over words, all bytes before `i` equal. -/
 theorem cmp_loop (z : CmpOk prof s0 e M A B n) (hn : n < 2750) :
     ∀ m i s g, i + m = n → 8 ≤ m → (∀ j, j < i → s0.proc.mm.mem.readByte (A.add j) = s0.proc.mm.mem.readByte (B.add j)) →
-      At s0 e M 733 g s → g.rdx = A.add i → g.rbx = B.add i → g.rcx = BitVec.ofNat 64 m →
+      At s0 e M 797 g s → g.rdx = A.add i → g.rbx = B.add i → g.rcx = BitVec.ofNat 64 m →
       ExecReach prof s (Compared s0 e M A B n g) := by
   intro m
   induction m using Nat.strongRecOn with
@@ -221,51 +221,51 @@ theorem cmp_loop (z : CmpOk prof s0 e M A B n) (hn : n < 2750) :
     have := (byte_eq_iff (x := rd64 s0.proc.mm.mem (A.add o)) (y := rd64 s0.proc.mm.mem (B.add o)) (k := j - o)).mpr fun i hi => by
       rw [hz]; simp
     rwa [word_byte _ _ (by omega), word_byte _ _ (by omega), addr_add_add, addr_add_add, show o + (j - o) = j by omega] at this
-  have t1 := z.word h0 0 i .ne 795 (by omega) (by rw [hd]; exact addr_up (c := 0) (by decide +kernel) rfl)
+  have t1 := z.word h0 0 i .ne 859 (by omega) (by rw [hd]; exact addr_up (c := 0) (by decide +kernel) rfl)
     (by rw [hb]; exact addr_up (c := 0) (by decide +kernel) rfl) (by mc) (by mc) (by mc) (by mc) (by mc) rfl
   refine ExecReach.trans t1 fun s1 h1 => ?_
   by_cases hz : rd64 s0.proc.mm.mem (A.add i) ^^^ rd64 s0.proc.mm.mem (B.add i) = 0
   case neg =>
     rw [beq_eq_false_iff_ne.mpr hz] at h1
-    replace h1 := h1.cast (k' := 795) (by decide +kernel) rfl
+    replace h1 := h1.cast (k' := 859) (by decide +kernel) rfl
     refine (diff_found z i (by omega) heq h1 rfl hz hd hb).mono ?_
     rintro s' ⟨g', h', k', r'⟩
     exact ⟨g', h', (keep4 rfl).trans k', r'⟩
   have hz' := hz
   rw [beq_iff_eq.mpr hz] at h1
-  replace h1 := h1.cast (k' := 745) (by decide +kernel) rfl
+  replace h1 := h1.cast (k' := 809) (by decide +kernel) rfl
   have heq2 : ∀ j, j < i + 8 → s0.proc.mm.mem.readByte (A.add j) = s0.proc.mm.mem.readByte (B.add j) := fun j hj => by
     by_cases h : j < i
     · exact heq j h
     · exact up (by omega) hz j (by omega) hj
-  mrun (h1.addri z.code rdx 8 (by mc)) at 749 => s2 h2
-  mrun (h2.addri z.code rbx 8 (by mc)) at 753 => s3 h3
-  mrun (h3.subri z.code rcx 8 (by mc)) at 757 => s4 h4
+  mrun (h1.addri z.code rdx 8 (by mc)) at 813 => s2 h2
+  mrun (h2.addri z.code rbx 8 (by mc)) at 817 => s3 h3
+  mrun (h3.subri z.code rcx 8 (by mc)) at 821 => s4 h4
   have ed : g.rdx + (8 : Int32).toBitVec.signExtend 64 = A.add (i + 8) := by rw [hd]; exact addr_up (c := 8) (by decide +kernel) rfl
   have eb : g.rbx + (8 : Int32).toBitVec.signExtend 64 = B.add (i + 8) := by rw [hb]; exact addr_up (c := 8) (by decide +kernel) rfl
   have ec : g.rcx - (8 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 (m - 8) := by
     rw [hc]; exact ofNat_minus (c := 8) (by decide +kernel) (by omega)
-  have t2 := h4.ja z.code rcx 8 (m - 8) 8 733 ec (by omega) (by decide +kernel) (by mc) (by mc) (by mc) (by mc)
+  have t2 := h4.ja z.code rcx 8 (m - 8) 8 797 ec (by omega) (by decide +kernel) (by mc) (by mc) (by mc) (by mc)
   by_cases hm' : 8 < m - 8
   · rw [ite_eq_left hm'] at t2
-    mrun t2 at 733 => s5 h5
+    mrun t2 at 797 => s5 h5
     refine (ih (m - 8) (by omega) (i + 8) s5 _ (by omega) (by omega) heq2 h5 ed eb ec).mono ?_
     rintro s' ⟨g', h', k', r'⟩
     exact ⟨g', h', (keep4 rfl).trans k', r'⟩
   rw [ite_eq_right hm'] at t2
-  mrun t2 at 767 => s5 h5
-  mrun (h5.addrr z.code rdx rcx (by mc)) at 770 => s6 h6
-  mrun (h6.addrr z.code rbx rcx (by mc)) at 773 => s7 h7
+  mrun t2 at 831 => s5 h5
+  mrun (h5.addrr z.code rdx rcx (by mc)) at 834 => s6 h6
+  mrun (h6.addrr z.code rbx rcx (by mc)) at 837 => s7 h7
   have fd : g.rdx + (8 : Int32).toBitVec.signExtend 64 + (g.rcx - (8 : Int32).toBitVec.signExtend 64) = A.add n := by
     rw [ed, ec]; exact addr_plus (by omega)
   have fb : g.rbx + (8 : Int32).toBitVec.signExtend 64 + (g.rcx - (8 : Int32).toBitVec.signExtend 64) = B.add n := by
     rw [eb, ec]; exact addr_plus (by omega)
-  have t3 := z.word h7 (-8) (n - 8) .e 818 (by omega) (by kit_norm_goal; rw [fd]; exact addr_down (c := 8) (by decide +kernel) (by omega))
+  have t3 := z.word h7 (-8) (n - 8) .e 882 (by omega) (by kit_norm_goal; rw [fd]; exact addr_down (c := 8) (by decide +kernel) (by omega))
     (by kit_norm_goal; rw [fb]; exact addr_down (c := 8) (by decide +kernel) (by omega)) (by mc) (by mc) (by mc) (by mc) (by mc) rfl
   refine ExecReach.trans t3 fun s8 h8 => ?_
   by_cases hl : rd64 s0.proc.mm.mem (A.add (n - 8)) ^^^ rd64 s0.proc.mm.mem (B.add (n - 8)) = 0
   · rw [beq_iff_eq.mpr hl] at h8
-    replace h8 := h8.cast (k' := 818) (by decide +kernel) rfl
+    replace h8 := h8.cast (k' := 882) (by decide +kernel) rfl
     refine ExecReach.refl ⟨_, h8, keep4 rfl, .inl ⟨fun j hj => ?_, ?_⟩⟩
     · by_cases h : j < i + 8
       · exact heq2 j h
@@ -273,9 +273,9 @@ theorem cmp_loop (z : CmpOk prof s0 e M A B n) (hn : n < 2750) :
     · show BitVec.setWidth 32 (rd64 _ _ ^^^ rd64 _ _) = 0
       rw [hl]; rfl
   · rw [beq_eq_false_iff_ne.mpr hl] at h8
-    replace h8 := h8.cast (k' := 787) (by decide +kernel) rfl
-    mrun (h8.subri z.code rdx 8 (by mc)) at 791 => s9 h9
-    mrun (h9.subri z.code rbx 8 (by mc)) at 795 => s10 h10
+    replace h8 := h8.cast (k' := 851) (by decide +kernel) rfl
+    mrun (h8.subri z.code rdx 8 (by mc)) at 855 => s9 h9
+    mrun (h9.subri z.code rbx 8 (by mc)) at 859 => s10 h10
     have back : ∀ {X : Addr}, X.add n - (8 : Int32).toBitVec.signExtend 64 = X.add (n - 8) := fun {X} => by
       rw [show (8 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 8 by decide +kernel, ← addr_plus (X := X) (show n - 8 + 8 = n by omega),
         BitVec.add_sub_cancel]
@@ -285,13 +285,99 @@ theorem cmp_loop (z : CmpOk prof s0 e M A B n) (hn : n < 2750) :
     exact ⟨g', h', (keep4 rfl).trans k', r'⟩
 
 /-- **The compare.** -/
-theorem cmpDiff_run (z : CmpOk prof s0 e M A B n) (h8 : 8 ≤ n) (hn : n < 2750) (h0 : At s0 e M 730 g s)
+private theorem cmpScalar_run (z : CmpOk prof s0 e M A B n) (h8 : 8 ≤ n) (hn : n < 2750) (h0 : At s0 e M 794 g s)
     (hd : g.rdx = A.add 0) (hb : g.rbx = B.add 0) (hc : g.r8 = BitVec.ofNat 64 n) :
     ExecReach prof s (Compared s0 e M A B n g) := by
-  mrun (h0.movrr z.code rcx r8 (by mc)) at 733 => s1 h1
+  mrun (h0.movrr z.code rcx r8 (by mc)) at 797 => s1 h1
   refine (cmp_loop z hn n 0 s1 _ (by omega) h8 (fun j hj => by omega) h1 hd hb hc).mono ?_
   rintro s' ⟨g', h', k', r'⟩
   exact ⟨g', h', (keep4 rfl).trans k', r'⟩
+
+/-- **The dynamic compare.** All four independent word probes are in bounds
+    only on the exact-length arm. A restart sees the original operands. -/
+theorem cmpDiff_run (z : CmpOk prof s0 e M A B n) (h8 : 8 ≤ n) (hn : n < 2750) (h0 : At s0 e M 730 g s)
+    (hd : g.rdx = A.add 0) (hb : g.rbx = B.add 0) (hc : g.r8 = BitVec.ofNat 64 n) :
+    ExecReach prof s (Compared s0 e M A B n g) := by
+  have t := h0.cmpri z.code r8 32 .ne 794 (by mc) (by mc) (by mc) (by mc) rfl
+  rw [show g.get r8 = BitVec.ofNat 64 n from hc, same (c := 32) 32 (by decide +kernel) (by omega)] at t
+  by_cases hk : n = 32
+  case neg =>
+    simp only [ccVal, hk, decide_false, Bool.not_false, ↓reduceIte] at t
+    mrun t at 794 => s0' h0'
+    exact cmpScalar_run z h8 hn h0' hd hb hc
+  simp only [ccVal, hk, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at t
+  mrun t at 740 => s1 h1
+  have restart : ∀ {s' : State} {v : BitVec 64}, At s0 e M 794 { g with rax := v } s' →
+      ExecReach prof s' (Compared s0 e M A B n g) := by
+    intro s' v h
+    refine (cmpScalar_run z h8 hn h hd hb hc).mono ?_
+    rintro t' ⟨g', h', k', r'⟩
+    exact ⟨g', h', (keep4 rfl).trans k', r'⟩
+  have t1 := z.word h1 0 0 .ne 859 (by omega)
+    (by kit_norm_goal; rw [hd]; exact addr_up (c := 0) (by decide +kernel) rfl)
+    (by kit_norm_goal; rw [hb]; exact addr_up (c := 0) (by decide +kernel) rfl)
+    (by mc) (by mc) (by mc) (by mc) (by mc) rfl
+  refine ExecReach.trans t1 fun s2 h2 => ?_
+  by_cases hz1 : rd64 s0.proc.mm.mem (A.add 0) ^^^ rd64 s0.proc.mm.mem (B.add 0) = 0
+  case neg =>
+    rw [beq_eq_false_iff_ne.mpr hz1] at h2
+    refine (diff_found z 0 (by omega) (fun _ h => by omega) (h2.cast (k' := 859) (by decide +kernel) rfl)
+      rfl hz1 hd hb).mono ?_
+    rintro t' ⟨g', h', k', r'⟩
+    exact ⟨g', h', (keep4 rfl).trans k', r'⟩
+  rw [beq_iff_eq.mpr hz1] at h2
+  replace h2 := h2.cast (k' := 752) (by decide +kernel) rfl
+  have t2 := z.word h2 8 8 .ne 794 (by omega)
+    (by kit_norm_goal; rw [hd]; exact addr_up (c := 8) (by decide +kernel) rfl)
+    (by kit_norm_goal; rw [hb]; exact addr_up (c := 8) (by decide +kernel) rfl)
+    (by mc) (by mc) (by mc) (by mc) (by mc) rfl
+  refine ExecReach.trans t2 fun s3 h3 => ?_
+  by_cases hz2 : rd64 s0.proc.mm.mem (A.add 8) ^^^ rd64 s0.proc.mm.mem (B.add 8) = 0
+  case neg =>
+    rw [beq_eq_false_iff_ne.mpr hz2] at h3
+    exact restart (h3.cast (by decide +kernel) rfl)
+  rw [beq_iff_eq.mpr hz2] at h3
+  replace h3 := h3.cast (k' := 766) (by decide +kernel) rfl
+  have t3 := z.word h3 16 16 .ne 794 (by omega)
+    (by kit_norm_goal; rw [hd]; exact addr_up (c := 16) (by decide +kernel) rfl)
+    (by kit_norm_goal; rw [hb]; exact addr_up (c := 16) (by decide +kernel) rfl)
+    (by mc) (by mc) (by mc) (by mc) (by mc) rfl
+  refine ExecReach.trans t3 fun s4 h4 => ?_
+  by_cases hz3 : rd64 s0.proc.mm.mem (A.add 16) ^^^ rd64 s0.proc.mm.mem (B.add 16) = 0
+  case neg =>
+    rw [beq_eq_false_iff_ne.mpr hz3] at h4
+    exact restart (h4.cast (by decide +kernel) rfl)
+  rw [beq_iff_eq.mpr hz3] at h4
+  replace h4 := h4.cast (k' := 780) (by decide +kernel) rfl
+  have t4 := z.word h4 24 24 .e 882 (by omega)
+    (by kit_norm_goal; rw [hd]; exact addr_up (c := 24) (by decide +kernel) rfl)
+    (by kit_norm_goal; rw [hb]; exact addr_up (c := 24) (by decide +kernel) rfl)
+    (by mc) (by mc) (by mc) (by mc) (by mc) rfl
+  refine ExecReach.trans t4 fun s5 h5 => ?_
+  by_cases hz4 : rd64 s0.proc.mm.mem (A.add 24) ^^^ rd64 s0.proc.mm.mem (B.add 24) = 0
+  case neg =>
+    rw [beq_eq_false_iff_ne.mpr hz4] at h5
+    exact restart (h5.cast (by decide +kernel) rfl)
+  rw [beq_iff_eq.mpr hz4] at h5
+  replace h5 := h5.cast (k' := 882) (by decide +kernel) rfl
+  refine ExecReach.refl ⟨_, h5, keep4 rfl, .inl ⟨?_, ?_⟩⟩
+  · intro j hj
+    have one : ∀ o, rd64 s0.proc.mm.mem (A.add o) ^^^ rd64 s0.proc.mm.mem (B.add o) = 0 →
+        o ≤ j → j < o + 8 → s0.proc.mm.mem.readByte (A.add j) = s0.proc.mm.mem.readByte (B.add j) := by
+      intro o hz ho hlt
+      have hx := (byte_eq_iff (x := rd64 s0.proc.mm.mem (A.add o))
+        (y := rd64 s0.proc.mm.mem (B.add o)) (k := j - o)).mpr fun i hi => by rw [hz]; simp
+      rwa [word_byte _ _ (by omega), word_byte _ _ (by omega), addr_add_add, addr_add_add,
+        show o + (j - o) = j by omega] at hx
+    by_cases h : j < 8
+    · exact one _ hz1 (by omega) h
+    by_cases h : j < 16
+    · exact one _ hz2 (by omega) h
+    by_cases h : j < 24
+    · exact one _ hz3 (by omega) h
+    exact one _ hz4 (by omega) (by omega)
+  · show BitVec.setWidth 32 (rd64 _ _ ^^^ rd64 _ _) = 0
+    rw [hz4]; rfl
 
 end
 

@@ -659,22 +659,24 @@ private theorem setFill_loop8 (z : FillOk prof s0 e (ImgSlice img) D n) (hv : �
       .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51])
     (hk51 : k51 + asmLen [.lbl 51, .ins (alu64ri32 .cmp rcx 8), .jcc .b 52,
       .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51,
-      .lbl 52, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)] < 2 ^ 30)
+      .lbl 52, .ins (alu64ri32 .cmp rcx 0), .jcc .e lDone, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)] < 2 ^ 30)
     (hcan51 : Addr.canonical prof.feat.la57 (e.add (J + L 51)) = true)
+    (hdone : L lDone = L 52 + 17)
+    (hcanD : Addr.canonical prof.feat.la57 (e.add (J + L lDone)) = true)
     (hcan52 : Addr.canonical prof.feat.la57 (e.add (J + L 52)) = true)
     (hc : AsmAt img off L J k51 [.lbl 51, .ins (alu64ri32 .cmp rcx 8), .jcc .b 52,
       .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51,
-      .lbl 52, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)]) :
+      .lbl 52, .ins (alu64ri32 .cmp rcx 0), .jcc .e lDone, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)]) :
     ∀ (m i : Nat) (s : State) (g : Gprs),
       i + m = n → Fill s0 e D n val (J + k51) g (fun j => j < i) s →
       g.get rdx = D.add i → g.get rcx = BitVec.ofNat 64 m → Splat b (g.get rax) →
       ExecReach prof s (fun s' => ∃ g', Keep [rax, rcx, rdx, rbx] g g' ∧
         Fill s0 e D n val (J + (k51 + asmLen [.lbl 51, .ins (alu64ri32 .cmp rcx 8), .jcc .b 52,
           .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51,
-          .lbl 52, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)])) g' (fun _ => True) s') := by
+          .lbl 52, .ins (alu64ri32 .cmp rcx 0), .jcc .e lDone, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)])) g' (fun _ => True) s') := by
   rw [asmAt_cons_lbl, asmAt_cons_ins, asmAt_cons_jcc, asmAt_cons_ins, asmAt_cons_ins,
-      asmAt_cons_ins, asmAt_cons_jmp, asmAt_cons_lbl, asmAt_cons_ins, asmAt_cons_ins] at hc
-  obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, -⟩ := hc
+      asmAt_cons_ins, asmAt_cons_jmp, asmAt_cons_lbl, asmAt_cons_ins, asmAt_cons_jcc, asmAt_cons_ins, asmAt_cons_ins] at hc
+  obtain ⟨c1, c2, c3, c4, c5, c6, ct, cj, c7, c8, -⟩ := hc
   intro m
   induction m using Nat.strongRecOn with
   | ind m ih =>
@@ -697,8 +699,25 @@ private theorem setFill_loop8 (z : FillOk prof s0 e (ImgSlice img) D n) (hv : �
         (alu64ri32 .add rdx 8).length + (alu64ri32 .sub rcx 8).length + 5 := by
       simp only [asmLen, List.map, List.sum_cons, List.sum_nil, Asm.len]; omega
     rw [hpos52] at h1
-    refine ExecReach.trans (ExecReach.of_steps (h1.reg fun _ _ _ _ is => by
-      have st := K.add64rr is rdx rcx _ (h1.bytes z c7) rfl
+    have hLen : (alu64ri32 .cmp rcx 0).length + 6 + (alu64rr .add rdx rcx).length +
+        (mov64mr rdx (-8) rax).length = 17 := by decide +kernel
+    have ht := fill_jcc_step' z h1 (cc := .e) (l := lDone)
+      (fun _ _ _ _ is => by
+        have st := K.cmp64ri is rcx 0 _ (h1.bytes z ct) rfl
+        rw [Nat.add_assoc] at st; exact st) cj
+      (by simp only [asmLen, List.map, List.sum_cons, List.sum_nil, Asm.len] at hk51; omega)
+      (by rw [hdone, hL52, hpos52]; simp only [asmLen, List.map, List.sum_cons, List.sum_nil, Asm.len] at hk51; omega)
+      hcanD rfl
+    rw [hc_r, same (c := 0) 0 (by decide +kernel) (by omega)] at ht
+    refine ExecReach.trans (ExecReach.of_steps ht) fun sT hT => ?_
+    by_cases hz : m = 0
+    · simp only [ccVal, hz, decide_true, ↓reduceIte] at hT
+      refine ExecReach.refl ⟨_, Keep.refl _ _, hT.mono ?_ rfl fun j hj _ => by omega⟩
+      rw [hdone, hL52, hpos52]
+      simp only [asmLen, List.map, List.sum_cons, List.sum_nil, Asm.len]; omega
+    simp only [ccVal, hz, decide_false, Bool.false_eq_true, ↓reduceIte] at hT
+    refine ExecReach.trans (ExecReach.of_steps (hT.reg fun _ _ _ _ is => by
+      have st := K.add64rr is rdx rcx _ (hT.bytes z c7) rfl
       rw [hd, hc_r, addr_plus hi, show (3 : Nat) = (alu64rr .add rdx rcx).length from rfl, Nat.add_assoc] at st
       exact st.mono fun _ h => ⟨_, _, _, h⟩)) fun s2 h2 => ?_
     have hset := h2.set8 z rdx (-8) (n - 8) (b := b)
@@ -742,15 +761,17 @@ private theorem setFill_loop32 (z : FillOk prof s0 e (ImgSlice img) D n) (hv : �
       set8 0 ++ set8 8 ++ set8 16 ++ set8 24 ++ [.ins (alu64ri32 .add rdx 32), .ins (alu64ri32 .sub rcx 32), .jmp 50]) ++
       [.lbl 51, .ins (alu64ri32 .cmp rcx 8), .jcc .b 52,
        .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51,
-       .lbl 52, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)]) < 2 ^ 30)
+       .lbl 52, .ins (alu64ri32 .cmp rcx 0), .jcc .e lDone, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)]) < 2 ^ 30)
     (hcan50 : Addr.canonical prof.feat.la57 (e.add (J + L 50)) = true)
     (hcan51 : Addr.canonical prof.feat.la57 (e.add (J + L 51)) = true)
+    (hdone : L lDone = L 52 + 17)
+    (hcanD : Addr.canonical prof.feat.la57 (e.add (J + L lDone)) = true)
     (hcan52 : Addr.canonical prof.feat.la57 (e.add (J + L 52)) = true)
     (hc : AsmAt img off L J k50 (([.lbl 50, .ins (alu64ri32 .cmp rcx 32), .jcc .b 51] ++
       set8 0 ++ set8 8 ++ set8 16 ++ set8 24 ++ [.ins (alu64ri32 .add rdx 32), .ins (alu64ri32 .sub rcx 32), .jmp 50]) ++
       [.lbl 51, .ins (alu64ri32 .cmp rcx 8), .jcc .b 52,
        .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51,
-       .lbl 52, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)])) :
+       .lbl 52, .ins (alu64ri32 .cmp rcx 0), .jcc .e lDone, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)])) :
     ∀ (m i : Nat) (s : State) (g : Gprs),
       i + m = n → Fill s0 e D n val (J + k50) g (fun j => j < i) s →
       g.get rdx = D.add i → g.get rcx = BitVec.ofNat 64 m → Splat b (g.get rax) →
@@ -759,7 +780,7 @@ private theorem setFill_loop32 (z : FillOk prof s0 e (ImgSlice img) D n) (hv : �
           set8 0 ++ set8 8 ++ set8 16 ++ set8 24 ++ [.ins (alu64ri32 .add rdx 32), .ins (alu64ri32 .sub rcx 32), .jmp 50]) ++
           [.lbl 51, .ins (alu64ri32 .cmp rcx 8), .jcc .b 52,
            .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51,
-           .lbl 52, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)]))) g' (fun _ => True) s') := by
+           .lbl 52, .ins (alu64ri32 .cmp rcx 0), .jcc .e lDone, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)]))) g' (fun _ => True) s') := by
   rw [asmAt_append] at hc
   obtain ⟨hc50, hc51⟩ := hc
   rw [asmLen_append] at hk50
@@ -785,13 +806,13 @@ private theorem setFill_loop32 (z : FillOk prof s0 e (ImgSlice img) D n) (hv : �
   by_cases hm : m < 32
   · simp only [ccVal, hm, decide_true, ↓reduceIte, hL51] at h1
     rw [← hL51] at hc51
-    have h8_run := setFill_loop8 z hv h8 hn (L 51) rfl hL52 (by rw [hL51]; omega) hcan51 hcan52 hc51
+    have h8_run := setFill_loop8 z hv h8 hn (L 51) rfl hL52 (by rw [hL51]; omega) hcan51 hdone hcanD hcan52 hc51
       m i s1 g hi (by rw [← hL51] at h1; exact h1) hd hc_r hb
     have hlen_app := asmLen_append ([.lbl 50, .ins (alu64ri32 .cmp rcx 32), .jcc .b 51] ++
       set8 0 ++ set8 8 ++ set8 16 ++ set8 24 ++ [.ins (alu64ri32 .add rdx 32), .ins (alu64ri32 .sub rcx 32), .jmp 50])
       [.lbl 51, .ins (alu64ri32 .cmp rcx 8), .jcc .b 52,
        .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51,
-       .lbl 52, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)]
+       .lbl 52, .ins (alu64ri32 .cmp rcx 0), .jcc .e lDone, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)]
     exact h8_run.mono fun s' ⟨g', kg', hf'⟩ => ⟨g', kg', hf'.mono (by rw [hlen_app, hL51]; omega) rfl (fun _ _ h => h)⟩
   · simp only [ccVal, hm, decide_false, Bool.false_eq_true, ↓reduceIte] at h1
     refine ExecReach.trans (ExecReach.of_steps (h1.set8 z rdx 0 i (b := b) hb hv (by omega)
@@ -840,6 +861,8 @@ theorem setFill_asm_run (z : FillOk prof s0 e (ImgSlice img) D n)
       .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51])
     (hcan50 : Addr.canonical prof.feat.la57 (e.add (J + L 50)) = true)
     (hcan51 : Addr.canonical prof.feat.la57 (e.add (J + L 51)) = true)
+    (hdone : L lDone = L 52 + 17)
+    (hcanD : Addr.canonical prof.feat.la57 (e.add (J + L lDone)) = true)
     (hcan52 : Addr.canonical prof.feat.la57 (e.add (J + L 52)) = true)
     (hd : g.get rdx = D.add 0) (hr8 : g.get r8 = BitVec.ofNat 64 n)
     (h0 : Fill s0 e D n val (J + k) g (fun _ => False) s) :
@@ -851,7 +874,7 @@ theorem setFill_asm_run (z : FillOk prof s0 e (ImgSlice img) D n)
     set8 0 ++ set8 8 ++ set8 16 ++ set8 24 ++ [.ins (alu64ri32 .add rdx 32), .ins (alu64ri32 .sub rcx 32), .jmp 50]) ++
     [.lbl 51, .ins (alu64ri32 .cmp rcx 8), .jcc .b 52,
      .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51,
-     .lbl 52, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)]
+     .lbl 52, .ins (alu64ri32 .cmp rcx 0), .jcc .e lDone, .ins (alu64rr .add rdx rcx), .ins (mov64mr rdx (-8) rax)]
   have hsf : setFill = preAsm ++ loopAsm := by unfold setFill set8; rfl
   rw [hsf, asmAt_append] at hc
   obtain ⟨hpre, hloop⟩ := hc
@@ -916,7 +939,7 @@ theorem setFill_asm_run (z : FillOk prof s0 e (ImgSlice img) D n)
         gprs_get_set_ne _ (by decide), gprs_get_set_ne _ (by decide), hr8]
   change L 50 = k + asmLen preAsm at hL50
   have hrun := setFill_loop32 z hv h8 hn (k + asmLen preAsm) hL50
-    (by rw [hL51, hL50]) hL52 (by dsimp only [loopAsm] at hk; omega) hcan50 hcan51 hcan52 hloop n 0 s5 g5 (by omega) h5' hdx5 hcx5 hsp5
+    (by rw [hL51, hL50]) hL52 (by dsimp only [loopAsm] at hk; omega) hcan50 hcan51 hdone hcanD hcan52 hloop n 0 s5 g5 (by omega) h5' hdx5 hcx5 hsp5
   exact hrun.mono fun s' ⟨g', kg', hf'⟩ => ⟨g', k5.trans kg', hf'.mono (by dsimp only [loopAsm]; omega) rfl (fun _ _ h => h)⟩
 
 end SetFillAsm

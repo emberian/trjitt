@@ -482,18 +482,24 @@ theorem guest_alu64Reg_trap {ir : PackedIrProg} {sys : SyscallHandler} {st : Pac
   simp only [stepOpView, hv']
   rfl
 
+/-- Signed division uses the next id. Unsigned division has no overflow
+    edge and reuses the zero id as the unused second argument. -/
+def divOverflowId (tk : EmitTasks) (op : AluOp) : UInt32 :=
+  match op with
+  | .sdiv | .smod => ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32
+  | _ => (tk.targetOffs.size + tk.targets.skip).toUInt32
+
 /-- For a trapping 64-bit register operation `emitX64Op` allocates the divide-by-zero stub
-    and then the overflow stub from the incoming tasks and hands their ids to the ALU
-    emitter. -/
+    and, for signed operations, the overflow stub. The ALU emitter receives both ids. -/
 theorem emitX64Op_alu64Reg_trap {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks}
     {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst src : Sbpf.Reg} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} (ht : ¬ NoTrap aop) :
     (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) paid cuB w0 w1 slow redirect).cb =
       emitX64Alu64RegToBuf b aop dst src (tk.targetOffs.size + tk.targets.skip).toUInt32
-        ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32 w0 w1 := by
+        (divOverflowId tk aop) w0 w1 := by
   cases aop <;> first | exact absurd trivial ht | rfl
 
-/-- The two descriptors and stub tasks that emission appends: the first is the
+/-- The descriptors and stub tasks that emission appends. The first is the
     divide-by-zero stub's, with the slot's pc, the block debit left after the slot, the
     exit code, and fault kind 4 in the high nibble of `auxInfo`. -/
 theorem emitX64Op_alu64Reg_trap_tasks {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks}
@@ -501,14 +507,19 @@ theorem emitX64Op_alu64Reg_trap_tasks {ir : PackedIrProg} {plan : MachPlan} {tk 
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} (ht : ¬ NoTrap aop) :
     (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) paid cuB w0 w1 slow
         redirect).faultDescs =
-      (tk.faultDescs.push
+      (if aop == .sdiv || aop == .smod then
+        (tk.faultDescs.push
         { haltPc := pc.toUInt32, cuRefund := (Int16.ofInt (paid - (cuB + 1))).toUInt16,
           exitCode := ExitCode.divByZeroOrOverflow.toUInt32.toUInt8, auxInfo := 0x40 }).push
         { haltPc := pc.toUInt32, cuRefund := (Int16.ofInt (paid - (cuB + 1))).toUInt16,
-          exitCode := ExitCode.divByZeroOrOverflow.toUInt32.toUInt8, auxInfo := 0x50 } ∧
+          exitCode := ExitCode.divByZeroOrOverflow.toUInt32.toUInt8, auxInfo := 0x50 }
+      else tk.faultDescs.push
+        { haltPc := pc.toUInt32, cuRefund := (Int16.ofInt (paid - (cuB + 1))).toUInt16,
+          exitCode := ExitCode.divByZeroOrOverflow.toUInt32.toUInt8, auxInfo := 0x40 }) ∧
     (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) paid cuB w0 w1 slow
         redirect).faultStubs =
-      (tk.faultStubs.push
+      (if aop == .sdiv || aop == .smod then
+        (tk.faultStubs.push
         { targetId := (tk.targetOffs.size + tk.targets.skip).toUInt32,
           faultIdx := tk.faultDescs.size.toUInt32,
           refundHigh := (Int32.ofInt (paid - (cuB + 1) - (Int16.ofInt (paid - (cuB + 1))).toInt)).toUInt32 }).push
@@ -517,7 +528,11 @@ theorem emitX64Op_alu64Reg_trap_tasks {ir : PackedIrProg} {plan : MachPlan} {tk 
             { haltPc := pc.toUInt32, cuRefund := (Int16.ofInt (paid - (cuB + 1))).toUInt16,
               exitCode := ExitCode.divByZeroOrOverflow.toUInt32.toUInt8,
               auxInfo := 0x40 }).size.toUInt32,
-          refundHigh := (Int32.ofInt (paid - (cuB + 1) - (Int16.ofInt (paid - (cuB + 1))).toInt)).toUInt32 } := by
+          refundHigh := (Int32.ofInt (paid - (cuB + 1) - (Int16.ofInt (paid - (cuB + 1))).toInt)).toUInt32 }
+      else tk.faultStubs.push
+        { targetId := (tk.targetOffs.size + tk.targets.skip).toUInt32,
+          faultIdx := tk.faultDescs.size.toUInt32,
+          refundHigh := (Int32.ofInt (paid - (cuB + 1) - (Int16.ofInt (paid - (cuB + 1))).toInt)).toUInt32 }) := by
   cases aop <;> first | exact absurd trivial ht | exact ⟨rfl, rfl⟩
 
 theorem alu64RegToBuf_udiv (b : CodeBuf) {aop : AluOp} (hdm : aop = .div ∨ aop = .mod)
@@ -1158,7 +1173,7 @@ theorem emitX64Op_alu64Imm_trap {ir : PackedIrProg} {plan : MachPlan} {tk : Emit
     (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Imm aop dst imm) paid cuB w0 w1 slow redirect).cb =
       emitX64Alu64ImmToBuf ir.version b aop dst imm
         (tk.targetOffs.size + tk.targets.skip).toUInt32
-        ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32 w0 w1 := by
+        (divOverflowId tk aop) w0 w1 := by
   cases aop <;> first | exact absurd trivial ht | rfl
 
 /-- A zero divisor known at compile time: the slot is one jump to the divide-by-zero stub. -/

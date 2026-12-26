@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64RunSlots
-import Trjitt.Backend.X64OpSimFused
+import Trjitt.Backend.X64Inverted
 import Trjitt.Backend.X64DriverTotal
 
 /-!
@@ -26,7 +26,7 @@ open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep
 open Trjitt.Backend.X64Rel Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites
 open Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64DriverTotal
 open Trjitt.Backend.X64OpSim (SpanStep)
-open Trjitt.Backend.X64OpSimTrap (FaultStubEntry TrapStep)
+open Trjitt.Backend.X64OpSimTrap (divOverflowId FaultStubEntry TrapStep)
 open Trjitt.Backend.X64OpSimAluAll Trjitt.Backend.X64OpSimDivMacro Trjitt.Backend.X64RunKit
 open Trjitt.Backend.X64CondBranch Trjitt.Backend.X64OpSimLatch Trjitt.Backend.X64OpSimFused
 open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64SlowSite Trjitt.Backend.X64OpSimMem
@@ -300,12 +300,13 @@ theorem Placed.target (P : Placed cb offs tid T B N S0 S1) (h0 : Walk B S0 s) (h
 theorem slotIds_le {fast : Bool} {F : Nat} {op : IrOpView} (h : RunOp fast F op) (s : EmitState) (pc cu : Nat) :
     s.targetOffs.size + slotIds op ≤ (emitX64Op ir plan s pc op paid cu w0 w1 false none).targetOffs.size := by
   have two : ∀ (s : EmitState) (r : Int) (is32 isImm : Bool) (op : AluOp) (d src : Sbpf.Reg) (imm : Int32),
-      s.targetOffs.size + (if trapsOnDiv op then 2 else 0) ≤
+      s.targetOffs.size + divIds op ≤
         (emitAluAt s ir.version pc.toUInt32 r w0 w1 is32 isImm op d src imm).targetOffs.size := by
     intro s r is32 isImm op d src imm
     rcases s with ⟨⟨_, offs, _, _, _, _, _, _, _, _⟩, _⟩
     cases op <;> first
       | exact Nat.le_refl _
+      | (show offs.size + 1 ≤ (offs.push 0).size; rw [Array.size_push]; omega)
       | (show offs.size + 2 ≤ ((offs.push 0).push 0).size
          rw [Array.size_push, Array.size_push]; omega)
   cases h with
@@ -441,18 +442,19 @@ theorem fused_half_grew (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) (op : A
   simp only [hd, ↓reduceIte]
   infer_instance
 
-/-- A dividing half allocates its two stubs. -/
+/-- A dividing half allocates its fault ids. -/
 theorem fused_ids (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) {op : AluOp} (cond : JmpCond)
     (d src : Sbpf.Reg) (brOff : Int16) (aluImm cmpImm : Int32) (ht : ¬ NoTrap op) :
-    s.targetOffs.size + 2 ≤ (emitX64Op ir plan s pc (.fusedCmpBranch w32 isImm op cond d src brOff aluImm cmpImm)
+    s.targetOffs.size + divIds op ≤ (emitX64Op ir plan s pc (.fusedCmpBranch w32 isImm op cond d src brOff aluImm cmpImm)
       paid cu w0 w1 false none).targetOffs.size := by
   rcases s with ⟨⟨_, offs, _, _, _, _, _, _, _, _⟩, _⟩
   cases op <;> first
     | exact absurd trivial ht
+    | (show offs.size + 1 ≤ (offs.push 0).size; rw [Array.size_push]; omega)
     | (show offs.size + 2 ≤ ((offs.push 0).push 0).size
        rw [Array.size_push, Array.size_push]; omega)
 
-/-- A fused branch halts only at a dividing half, whose two stubs its emission allocated. -/
+/-- A fused branch halts only at a dividing half, whose stubs its emission allocated. -/
 theorem fused_traps {w32 isImm : Bool} {op : AluOp} {cond : JmpCond} {d : Fin 10} {src : Sbpf.Reg} {brOff : Int16}
     {aluImm cmpImm : Int32} {tk : EmitTasks} {b : CodeBuf} {E : EmitState} {r dT : Int} (hok : fusedOpOk w32 isImm op = true)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -460,9 +462,9 @@ theorem fused_traps {w32 isImm : Bool} {op : AluOp} {cond : JmpCond} {d : Fin 10
     (hfund : (2 : Int) ≤ st.vm.cu.toInt) (hr : r = paid - (cu + 1))
     (hE : TasksLe (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fusedCmpBranch w32 isImm op cond d.val.toUInt8 src brOff
       aluImm cmpImm) paid cu w0 w1 false none) E)
-    (h : FusedTraps a env.code.base cb offs tid tk ir sys st ms dT) :
+    (h : FusedTraps op a env.code.base cb offs tid tk ir sys st ms dT) :
     TrapOf E (stubZero tk) st.vm.pc.toUInt32 r .divByZeroOrOverflow ∧
-      TrapOf E (stubOvf tk) st.vm.pc.toUInt32 r .divByZeroOrOverflow := by
+      TrapOf E (divOverflowId tk op) st.vm.pc.toUInt32 r .divByZeroOrOverflow := by
   have ht : trapsOnDiv op = true := by
     have hhalt : ∃ vm', stepPackedIr ir sys st = .halt .divByZeroOrOverflow vm' := by
       rcases h with ⟨_, _, h, _⟩ | ⟨_, _, h, _⟩ <;> exact ⟨_, h⟩
@@ -597,16 +599,18 @@ theorem slot_step {xmm : X64Xmm.Plan} {β : Int} (X : BlockCtx ver ir L T paid)
         have h2 := fused_ids (ir := ir) (plan := plan) (paid := paid) (w0 := w0) (w1 := w1) ⟨tk, b⟩ st.vm.pc cu
           w32 isImm cond d.val.toUInt8 src off aluImm cmpImm hnt
         have hsk' : tk.targets.skip = 0 := hsk
-        have h2' : tk.targetOffs.size + 2 ≤ N := Nat.le_trans h2 hsz
+        have h2' : tk.targetOffs.size + divIds op ≤ N := Nat.le_trans h2 hsz
+        have ht : trapsOnDiv op = true := by cases op <;> first | rfl | exact absurd trivial hnt
+        obtain ⟨hp, j, hj, ej⟩ := divIndices tk ht
         have hb' : B ≤ tk.targetOffs.size := hBs
         have fr : ∀ i, B ≤ i → i < N → i.toUInt32.toNat = i := fun i _ hi =>
           toUInt32_toNat_of_lt (Nat.lt_of_lt_of_le hi I.id32)
         have e0 : (stubZero tk).toNat = tk.targetOffs.size := by
           unfold stubZero; rw [hsk']; exact fr _ hb' (by omega)
-        have e1 : (stubOvf tk).toNat = tk.targetOffs.size + 1 := by
-          unfold stubOvf; rw [hsk', Array.size_push]; exact fr _ (by omega) (by omega)
+        have e1 : (divOverflowId tk op).toNat = tk.targetOffs.size + j := by
+          rw [ej, hsk']; exact fr _ (by omega) (by omega)
         have b0 := I.bound tk.targetOffs.size hb' (by omega)
-        have b1 := I.bound (tk.targetOffs.size + 1) (by omega) (by omega)
+        have b1 := I.bound (tk.targetOffs.size + j) (by omega) (by omega)
         have hN := I.ids
         exact ⟨by rw [e0]; omega, by rw [e0]; exact b0.1, by rw [e0]; exact b0.2, by rw [e1]; omega,
           by rw [e1]; exact b1.1, by rw [e1]; exact b1.2, P.buf⟩)

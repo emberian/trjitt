@@ -41,7 +41,7 @@ open Trjitt.Backend.CfgTraceSim
 open Trjitt.Backend.X64SliceSim
 open Trjitt.Backend.X64OpSim
 open Trjitt.Backend.X64OpSimMacro
-open Trjitt.Backend.X64OpSimTrap (emitX64Op_alu64Imm_trap TrapStep jmpFixed_final
+open Trjitt.Backend.X64OpSimTrap (divOverflowId emitX64Op_alu64Imm_trap TrapStep jmpFixed_final
   faultStubEntry_of_stateAt guest_alu64Imm_trap)
 open Trjitt.Emit.ConstDiv
 open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg)
@@ -1884,7 +1884,7 @@ theorem sim_emitX64Op_alu64Imm_udivConst (a : X64Arch) (base : Addr) {b cb : Cod
     rfl
   have hform := alu64Imm_udivConst_form ir.version b d imm
     (tk.targetOffs.size + tk.targets.skip).toUInt32
-    ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32 pl hplan
+    (divOverflowId tk .div) pl hplan
   rw [hop, emitX64Op_alu64Imm_trap (aop := .div) (fun h => h),
     alu64ImmToBuf_clob0 ir.version b _ _ imm _ _ w0 w1 (congrArg Prod.snd hform), hform] at ext ⊢
   exact SpanStep.toSlot (sim_spanFixed a base (zones := defaultZoneMap) (xu := 5) (by decide)
@@ -1906,14 +1906,14 @@ theorem sliceOp_alu64Imm_trap {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : N
   cases aop <;> first | exact absurd trivial ht | rfl
 
 /-- For a 32-bit division with an immediate, `emitX64Op` appends what `emitX64Alu32ImmToBuf`
-    appends with the ids of the two fault stubs it allocates. -/
+    appends with the fault ids for this operation. -/
 theorem emitX64Op_alu32Imm_trap {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks}
     {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst : Sbpf.Reg} {imm : Int32} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} (ht : ¬ NoTrap aop) :
     (emitX64Op ir plan ⟨tk, b⟩ pc (.alu32Imm aop dst imm) paid cuB w0 w1 slow redirect).cb =
       emitX64Alu32ImmToBuf ir.version b aop dst imm
         (tk.targetOffs.size + tk.targets.skip).toUInt32
-        ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32 w0 w1 := by
+        (divOverflowId tk aop) w0 w1 := by
   cases aop <;> first | exact absurd trivial ht | rfl
 
 theorem sliceOp_alu32Imm_trap {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : Nat}
@@ -1989,7 +1989,7 @@ theorem sim_emitX64Op_alu32Imm_udivConst (a : X64Arch) (base : Addr) {b cb : Cod
     rfl
   have hform := alu32Imm_udivConst_form ir.version b d imm
     (tk.targetOffs.size + tk.targets.skip).toUInt32
-    ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32 pl hplan
+    (divOverflowId tk .div) pl hplan
   rw [hop, emitX64Op_alu32Imm_trap (aop := .div) (fun h => h),
     alu32ImmToBuf_clob0 ir.version b _ _ imm _ _ w0 w1 (congrArg Prod.snd hform), hform] at ext ⊢
   exact SpanStep.toSlot (sim_spanFixed a base (zones := defaultZoneMap) (xu := 5) (by decide)

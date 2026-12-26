@@ -1073,6 +1073,13 @@ private theorem wholeSet_exec {s3 : State}
     have h4 : asmLen [.lbl 51, .ins (alu64ri32 .cmp rcx 8), .jcc .b 52,
       .ins (mov64mr rdx 0 rax), .ins (alu64ri32 .add rdx 8), .ins (alu64ri32 .sub rcx 8), .jmp 51] = 26 := (by decide +kernel)
     omega
+  have hLDone : L lDone = kD := by
+    have heq : cs ++ [.lbl lOut] = (pfx ++ enter' ++ chk ++ lk1 ++ setFill) ++
+        .lbl lDone :: (tailDone.tail ++ vx1 ++ undo ++ [.lbl lOut]) := by
+      rw [hcs_w]; simp [tailDone, List.append_assoc]
+    dsimp only [L]; rw [heq, labelAt_at lDone _ _ (by simp only [hasLbl_append, hno_pfx, hno_ent,
+      hno_chk, hno_lk1 lDone (by decide), hno_sf lDone (by decide), Bool.or_self])]
+    simp only [asmLen_append, kD, kSF, k1, kB, kE]
   have hL28 : L 28 = kV1 := by
     have heq : cs ++ [.lbl lOut] = (pfx ++ enter' ++ chk ++ lk1 ++ setFill ++ tailDone) ++ .lbl 28 :: (vx1.tail ++ undo ++ [.lbl lOut]) := by
       rw [hcs_w]; simp [vx1, viaExt, List.append_assoc]
@@ -1154,7 +1161,7 @@ private theorem wholeSet_exec {s3 : State}
     ⟨s6.proc.mm.mem, s6.cpu.vec, s6.cpu.rflags.cf, s6.cpu.rflags.zf,
       ⟨isC.rip, isC.gpr, rfl, rfl, rfl, rfl, isC.tf, isC.ac, rfl, rfl, isC.shstk⟩,
       MemFrame.refl hEC.noalias, fun _ _ h => False.elim h⟩
-  have hlsf : asmLen setFill = 97 := by decide +kernel
+  have hlsf : asmLen setFill = 107 := by decide +kernel
   have hlp1 : asmLen [.ins (mov64rr rax rsi), .ins (alu32ri32 .and rax 255),
       .ins (mov64ri rcx 0x0101010101010101), .ins (imul64rr rax rcx), .ins (mov64rr rcx r8)] = 26 := by decide +kernel
   have hlp2 : asmLen ([.lbl 50, .ins (alu64ri32 .cmp rcx 32), .jcc .b 51] ++
@@ -1166,6 +1173,8 @@ private theorem wholeSet_exec {s3 : State}
     (by dsimp only [kSF, k1, kB, kE]; omega) hL50 hL51 hL52
     (hcanAt (by rw [hL50, hlp1]; dsimp only [kSF, k1, kB, kE]; omega))
     (hcanAt (by rw [hL51, hL50, hlp1, hlp2]; dsimp only [kSF, k1, kB, kE]; omega))
+    (by rw [hLDone, hL52, hL51, hL50, hlp1, hlp2, hlp3]; dsimp only [kD]; omega)
+    (hcanAt (by rw [hLDone]; dsimp only [kD, kSF, k1, kB, kE]; omega))
     (hcanAt (by rw [hL52, hL51, hL50, hlp1, hlp2, hlp3]; dsimp only [kSF, k1, kB, kE]; omega))
     (addr_add_zero D).symm (by rw [k6_all r8 (by decide), kg3 r8 (by decide)]; exact (ofNat_toNat64 _).symm)
     hFill0) fun s7 ⟨g7, k7, h7⟩ => ?_

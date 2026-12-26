@@ -13,6 +13,7 @@ or the guest halts and the host stands at the slot's stub.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64BlockRun
+open Trjitt.Backend.X64OpSimTrap (divOverflowId)
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -177,15 +178,16 @@ theorem trap_host (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hop : Tra
   generalize hopv : ir.getSlot st.vm.pc = op at hop ext hid hE done ⊢
   cases hop with
   | div h hs =>
-    have S : StubsOk cb offs tid (stubZero tk) (stubOvf tk) := by
-      have h2 : slotIds op = 2 := by cases h <;> rename_i sg q _ _ <;> cases sg <;> cases q <;> rfl
+    have S : StubsOk cb offs tid (stubZero tk) (divOverflowId tk (divAlu op)) := by
+      have ht : trapsOnDiv (divAlu op) = true := by cases h <;> rename_i sg q _ _ <;> cases sg <;> cases q <;> rfl
+      have h2 : slotIds op = divIds (divAlu op) := by cases h <;> rfl
+      obtain ⟨hp, j, hj, e⟩ := divIndices tk ht
       have i0 := fresh (tk.targetOffs.size + tk.targets.skip) (by omega) (by omega)
-      have i1 := fresh (tk.targetOffs.size + 1 + tk.targets.skip) (by omega) (by omega)
-      have e : stubOvf tk = (tk.targetOffs.size + 1 + tk.targets.skip).toUInt32 := by
-        unfold stubOvf; rw [Array.size_push]
-      exact ⟨i0.1, i0.2.1, i0.2.2, by rw [e]; exact i1.1, by rw [e]; exact i1.2.1, by rw [e]; exact i1.2.2, P.buf⟩
+      have i1 := fresh (tk.targetOffs.size + j + tk.targets.skip) (by omega) (by omega)
+      rw [e]
+      exact ⟨i0.1, i0.2.1, i0.2.2, i1.1, i1.2.1, i1.2.2, P.buf⟩
     have tr : TrapOf E (stubZero tk) st.vm.pc.toUInt32 n .divByZeroOrOverflow ∧
-        TrapOf E (stubOvf tk) st.vm.pc.toUInt32 n .divByZeroOrOverflow := by
+        TrapOf E (divOverflowId tk (divAlu op)) st.vm.pc.toUInt32 n .divByZeroOrOverflow := by
       rw [hn]
       cases h <;> rename_i sg q _ _ <;> exact traps_of_div (by cases sg <;> cases q <;> rfl) hE
     rcases div_emitX64Op a env.code.base (sys := sys) h hcu hpc hcold hopv (fun src he => srcOk_of hM (hs src he)) hrel hw wf

@@ -25,7 +25,7 @@ open Trjitt.Backend Trjitt.Backend.BitVecBridges Trjitt.Backend.X64IsaLemmas
 open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit
 open Trjitt.Backend.X64Proofs Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep
 open Trjitt.Backend.X64Rel Trjitt.Backend.X64SliceSim Trjitt.Backend.X64XmmProofs
-open Trjitt.Backend.X64OpSimTrap (FaultStubEntry TrapStep)
+open Trjitt.Backend.X64OpSimTrap (divOverflowId FaultStubEntry TrapStep)
 open Trjitt.Backend.X64OpSimAluAll Trjitt.Backend.X64OpSimDivMacro Trjitt.Backend.X64RunKit
 open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64SlowSite Trjitt.Backend.X64OpSimMem
 open Trjitt.Backend.X64SlowExec Trjitt.Backend.X64OpSimSlow Trjitt.Backend.X64OpSimRaw
@@ -265,23 +265,44 @@ theorem lost_of_mem {β : Int} {id : UInt32}
   · rwa [show (0 : Int) + 1 + β = β + 1 by omega]
   · simpa using hlow
 
-/-- The two stubs of a division, allocated first thing. -/
+/-- Both fault arguments name allocated stubs, including when they coincide. -/
 theorem traps_of_div {pc : UInt32} {refund : Int} {is32 isImm : Bool} {op : AluOp} {d src : Sbpf.Reg} {imm : Int32}
     (ht : trapsOnDiv op = true)
     (hE : TasksLe (emitAluAt ⟨tk, b⟩ ir.version pc refund w0 w1 is32 isImm op d src imm) E) :
-    TrapOf E (stubZero tk) pc refund .divByZeroOrOverflow ∧ TrapOf E (stubOvf tk) pc refund .divByZeroOrOverflow := by
+    TrapOf E (stubZero tk) pc refund .divByZeroOrOverflow ∧ TrapOf E (divOverflowId tk op) pc refund .divByZeroOrOverflow := by
   let z := (EmitState.mk tk b).allocFaultStub pc refund .divByZeroOrOverflow 0 faultKindDivZero
-  let o := z.1.allocFaultStub pc refund .divByZeroOrOverflow 0 faultKindDivOverflow
-  have ho : TasksLe o.1 E := by
+  have hz : TasksLe z.1 E := by
     refine TasksLe.trans ?_ hE
-    cases op <;> first | exact absurd ht (by decide) | exact .of_eq rfl rfl rfl rfl
-  exact ⟨⟨_, _, _, rfl, (tasksLe_alloc z.1 _ _ _ _ _).trans ho⟩, ⟨z.1, _, _, rfl, ho⟩⟩
+    cases op <;> first
+      | exact absurd ht (by decide)
+      | exact .of_eq rfl rfl rfl rfl
+      | exact (tasksLe_alloc z.1 pc refund .divByZeroOrOverflow 0 faultKindDivOverflow).trans (.of_eq rfl rfl rfl rfl)
+  have H : TrapOf E (stubZero tk) pc refund .divByZeroOrOverflow := ⟨_, _, _, rfl, hz⟩
+  refine ⟨H, ?_⟩
+  cases op <;> first
+    | exact H
+    | refine ⟨z.1, 0, faultKindDivOverflow, rfl, TasksLe.trans ?_ hE⟩; exact .of_eq rfl rfl rfl rfl
 
-/-- The ids a slot allocates for its trap stubs: two for a division, one for a general access. -/
+def divIds : AluOp → Nat
+  | .sdiv | .smod => 2
+  | .div | .mod => 1
+  | _ => 0
+
+/-- The ids a slot allocates for its trap stubs. -/
 def slotIds : IrOpView → Nat
-  | .alu64Imm op .. | .alu64Reg op .. | .alu32Imm op .. | .alu32Reg op .. => if trapsOnDiv op then 2 else 0
+  | .alu64Imm op .. | .alu64Reg op .. | .alu32Imm op .. | .alu32Reg op .. => divIds op
   | .ldx .. | .stx .. | .stImm .. => 1
   | _ => 0
+
+/-- The two arguments passed to the division simulation are inside the
+    allocation for this slot. Unsigned division needs exactly one id. -/
+theorem divIndices (tk : EmitTasks) {op : AluOp} (ht : trapsOnDiv op = true) :
+    0 < divIds op ∧ ∃ j, j < divIds op ∧
+      divOverflowId tk op = (tk.targetOffs.size + j + tk.targets.skip).toUInt32 := by
+  cases op <;> first
+    | exact absurd ht (by decide)
+    | exact ⟨by decide, 0, by decide, rfl⟩
+    | exact ⟨by decide, 1, by decide, by simp only [divOverflowId, Array.size_push]⟩
 
 /-- **One straight-line slot**, at the bytes `emitX64Op` appends to `b`. -/
 theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hwf : OperandWf ir)
@@ -330,15 +351,16 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hwf : Oper
   | div h hs =>
     have hspan : op.slotSpan = 1 := by cases h <;> rfl
     rw [hspan]
-    have S : StubsOk cb offs tid (stubZero tk) (stubOvf tk) := by
-      have h2 : slotIds op = 2 := by cases h <;> rename_i sg q _ _ <;> cases sg <;> cases q <;> rfl
+    have S : StubsOk cb offs tid (stubZero tk) (divOverflowId tk (divAlu op)) := by
+      have ht : trapsOnDiv (divAlu op) = true := by cases h <;> rename_i sg q _ _ <;> cases sg <;> cases q <;> rfl
+      have h2 : slotIds op = divIds (divAlu op) := by cases h <;> rfl
+      obtain ⟨hp, j, hj, e⟩ := divIndices tk ht
       have i0 := fresh (tk.targetOffs.size + tk.targets.skip) (by omega) (by omega)
-      have i1 := fresh (tk.targetOffs.size + 1 + tk.targets.skip) (by omega) (by omega)
-      have e : stubOvf tk = (tk.targetOffs.size + 1 + tk.targets.skip).toUInt32 := by
-        unfold stubOvf; rw [Array.size_push]
-      exact ⟨i0.1, i0.2.1, i0.2.2, by rw [e]; exact i1.1, by rw [e]; exact i1.2.1, by rw [e]; exact i1.2.2, P.buf⟩
+      have i1 := fresh (tk.targetOffs.size + j + tk.targets.skip) (by omega) (by omega)
+      rw [e]
+      exact ⟨i0.1, i0.2.1, i0.2.2, i1.1, i1.2.1, i1.2.2, P.buf⟩
     have tr : TrapOf E (stubZero tk) st.vm.pc.toUInt32 n .divByZeroOrOverflow ∧
-        TrapOf E (stubOvf tk) st.vm.pc.toUInt32 n .divByZeroOrOverflow := by
+        TrapOf E (divOverflowId tk (divAlu op)) st.vm.pc.toUInt32 n .divByZeroOrOverflow := by
       rw [hn]
       cases h <;> rename_i sg q _ _ <;> exact traps_of_div (by cases sg <;> cases q <;> rfl) hE
     rcases div_emitX64Op a env.code.base (sys := sys) h hcu hpc hcold hopv (fun src he => srcOk_of hM (hs src he)) hrel' hw wf
@@ -466,6 +488,7 @@ end Slot
 #trjitt_verify_axioms halt_of_trap
 #trjitt_verify_axioms halt_of_mem
 #trjitt_verify_axioms lost_of_mem
+#trjitt_verify_axioms divIndices
 #trjitt_verify_axioms traps_of_div
 #trjitt_verify_axioms memInv_quiet
 #trjitt_verify_axioms run_slot

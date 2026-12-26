@@ -253,7 +253,7 @@ theorem costs_callxStub (b : CodeBuf) (step maxD : Int32) (tv ns : UInt64) (t : 
     intro b₀ n b r t h; exact h.step (costs_lookup b r t).le
   haveI : ∀ {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (ok : X64Cond) (t : UInt32) [Costs b₀ b n], Costs b₀ (emitX64TargetCheck b ok t) (n + 64) := by
     intro b₀ n b ok t h; exact h.step (costs_targetCheck b ok t).le
-  unfold emitX64CallxStub; dsimp only; exact Costs.mono inferInstance (by decide)
+  unfold emitX64CallxStub; dsimp only; split <;> exact Costs.mono inferInstance (by decide)
 
 /-- One shared stub, whatever it is for. -/
 theorem grown_stub (key : SharedStub) (tid : UInt32) :

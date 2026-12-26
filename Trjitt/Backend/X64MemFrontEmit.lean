@@ -116,6 +116,7 @@ theorem dispatch_quiet3 : dispatch.map (aimAsm3 l s tl) = dispatch := map_aim3_q
 theorem copyFind_quiet3 : copyFind.map (aimAsm3 l s tl) = copyFind := map_aim3_quiet _ (by decide +kernel)
 theorem copyMove_quiet3 : copyMove.map (aimAsm3 l s tl) = copyMove := map_aim3_quiet _ (by decide +kernel)
 theorem cmpFind_quiet3 : cmpFind.map (aimAsm3 l s tl) = cmpFind := map_aim3_quiet _ (by decide +kernel)
+theorem cmpKey_quiet3 : cmpKey.map (aimAsm3 l s tl) = cmpKey := map_aim3_quiet _ (by decide +kernel)
 theorem cmpDiff_quiet3 : cmpDiff.map (aimAsm3 l s tl) = cmpDiff := map_aim3_quiet _ (by decide +kernel)
 theorem cmpStore_quiet3 : cmpStore.map (aimAsm3 l s tl) = cmpStore := map_aim3_quiet _ (by decide +kernel)
 theorem setFind_quiet3 : setFind.map (aimAsm3 l s tl) = setFind := map_aim3_quiet _ (by decide +kernel)
@@ -136,7 +137,7 @@ theorem memCode_aim (l s tl : UInt32) : (memCode 0 1 2).map (aimAsm3 l s tl) = m
   simp only [List.map_append, List.map_cons, List.map_nil, aimAsm3,
     viaExt_aim3, viaExtLoad_aim3, lazyHead_aim3, look_quiet3, stackRecheck_quiet3,
     h0, h1, h2, dispatch_quiet3, copyFind_quiet3, copyMove_quiet3, cmpFind_quiet3,
-    cmpDiff_quiet3, cmpStore_quiet3, setFind_quiet3, setFill_quiet3, leave_quiet3, refuse_quiet3]
+    cmpKey_quiet3, cmpDiff_quiet3, cmpStore_quiet3, setFind_quiet3, setFill_quiet3, leave_quiet3, refuse_quiet3]
 
 end Quiet
 

@@ -141,12 +141,12 @@ theorem leave_run {sC : State} {D : Addr} {V : Nat → Byte} {g : Gprs} {va : Na
     (k1 r (by simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or] at hr ⊢; exact ⟨hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1⟩)).trans (hg.1 r hr)
   have hsp1 : g1.get rsp = Addr.add env.stack.base (hp - 8) := (k1 rsp (by decide)).trans hg.2
   have hroom := hE.room
-  frun (At.addri (fill_code z) h1 rsp 8 (by mc)) at 1042 => s2 h2
-  frun (At.subri (fill_code z) h2 r15 memUnits (by mc)) at 1046 => s3 h3
-  frun (At.clear (fill_code z) h3 rbx (by mc)) at 1048 => s4 h4
+  frun (At.addri (fill_code z) h1 rsp 8 (by mc)) at 1116 => s2 h2
+  frun (At.subri (fill_code z) h2 r15 memUnits (by mc)) at 1120 => s3 h3
+  frun (At.clear (fill_code z) h3 rbx (by mc)) at 1122 => s4 h4
   have hsp4 : g1.rsp + (8 : Int32).toBitVec.signExtend 64 = Addr.add env.stack.base hp := by
     rw [show g1.rsp = _ from hsp1]; exact addr_up (c := 8) (by decide +kernel) (by omega)
-  have cd := Fill.bytes z h4 (k' := 1048) (bs := ret) (by decide +kernel)
+  have cd := Fill.bytes z h4 (k' := 1122) (bs := ret) (by decide +kernel)
   have hR : X86SpanPerm prof.feat sC env.stack .read := (envOk_of_frame henv hpk frC).stack_read
   have p := Fill.perm (prof := prof) h4 hR
   obtain ⟨mem, vec, cf, zf, is, fr, hv⟩ := h4

@@ -117,6 +117,12 @@ theorem items_inside {k' : Nat} {r b : X64Reg} {d : Int32} (h : CodeBuf.SliceAt 
   have h1 : 0 < (mov64rm r b d).length := by unfold mov64rm; simp
   omega
 
+theorem frame_inside {k' : Nat} {step : Int32}
+    (h : ItemsAt img off k' (calleeItems 5 step)) : k' < img.size := by
+  have h0 : CodeBuf.SliceAt img k' ((Trjitt.Emit.X64Encoder.push64 r11).map byteToU8) := h.1
+  have h1 : k' + 2 ≤ img.size := h0.1
+  omega
+
 /-- **From the callee's frame to its first instruction**: the lookup of the slot in `rdx` and the dispatch. `kR` is where the callee
     returns to, `s0` the state between two slots before the call. -/
 theorem calledLanding {ir : PackedIrProg} {kd : CallKind} {kS kL kR tgt K q : Nat} {refund : Int} {s0 s4 : State} {g : Gprs}
@@ -362,18 +368,16 @@ theorem callx_called {ir : PackedIrProg} {kS tgt K : Nat} {refund : Int} {s0 : S
     rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
   have hns : ir.numSlots.toUInt64.toNat = ir.numSlots := by show ir.numSlots % 2 ^ 64 = _; omega
   obtain ⟨cchk, crest⟩ := itemsAt_append.mp hstub
-  obtain ⟨cload, crest⟩ := crest
   obtain ⟨cframe, cland⟩ := itemsAt_append.mp crest
   have h0 := CS.start (lo := q - 8) (c := false) z h.rip hH
   refine ExecReach.trans (callxSite_run (v := st.vm.getReg reg) z h0 (by omega) hsp (by unfold callerHeader; kmem)
     (h.guestReg hreg) (by unfold callerHeader; kclear) hst hsite) fun s1 h1 => ?_
   rw [sext_ofInt refund hrefund] at h1
   refine ExecReach.trans (callxChecks_run (q := q) (v := st.vm.getReg reg) (d := BitVec.ofNat 64 st.vm.frames.size) z h1 rfl rfl
-    (by unfold callerHeader; kmem) hdf hepi (items_inside cload) cchk) fun s2 h2 => ?_
+    (by unfold callerHeader; kmem) hdf hepi (frame_inside cframe) cchk) fun s2 h2 => ?_
   rw [ite_eq_right (by rw [maxDepth_sext _ hmax, hdn]; omega),
     ite_eq_right (fun hh => hh.elim hlo (by rw [hns, ← htgt]; omega)), ← htgt] at h2
-  krun h2.load z rax rsp 48 (.stk (q + 112 + 40)) (BitVec.ofNat 64 st.vm.frames.size) (by unfold callerHeader; kmem) (eas 48) cload => s3 h3
-  refine ExecReach.trans (calleeFrame_run z (by omega) h3 rfl rfl cframe) fun s4 h4 => ?_
+  refine ExecReach.trans (calleeFrame_run z (by omega) h2 rfl rfl cframe) fun s4 h4 => ?_
   exact calledLanding (kd := .indirect) (.inl rfl) hwf hroom hpl himg hcfg hver hfs hslots h hdepth hhi hsp hq8 hp1
     (h4.cast rfl rfl indirectFrame_sub) (fun i => by
       match i with
@@ -426,13 +430,14 @@ theorem callx_fault {kS : Nat} {refund β : Int} {s0 : State} {reg : Sbpf.Reg} {
     have : pc32.toBitVec.toNat < 2 ^ 32 := pc32.toBitVec.isLt
     rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
     rfl
-  obtain ⟨cchk, cload, -⟩ := itemsAt_append.mp hstub
+  obtain ⟨cchk, crest⟩ := itemsAt_append.mp hstub
+  obtain ⟨cframe, -⟩ := itemsAt_append.mp crest
   have h0 := CS.start (lo := q + 104) (c := false) z h.rip hH
   refine ExecReach.trans (callxSite_run (v := st.vm.getReg reg) z h0 (Nat.le_refl _) hsp2 (by unfold callerHeader; kmem)
     (h.guestReg hreg) (by unfold callerHeader; kclear) hst hsite) fun s1 h1 => ?_
   rw [sext_ofInt refund hrefund] at h1
   refine ExecReach.trans (callxChecks_run (q := q) (v := st.vm.getReg reg) (d := BitVec.ofNat 64 st.vm.frames.size) z h1 rfl rfl
-    (by unfold callerHeader; kmem) hdf hT.testedIn (items_inside cload) cchk) fun s2 h2 => ?_
+    (by unfold callerHeader; kmem) hdf hT.testedIn (frame_inside cframe) cchk) fun s2 h2 => ?_
   rw [maxDepth_sext _ hmax, hdn] at h2
   have keep : ∀ (u v w y : BitVec 64) (i : Fin 10),
       ({ s0.cpu.gpr with rax := u, rcx := v, rdx := w, rsp := y, r15 := s0.cpu.gpr.r15 + BitVec.ofInt 64 refund } : Gprs).get (hostReg i) =
@@ -446,6 +451,7 @@ theorem callx_fault {kS : Nat} {refund β : Int} {s0 : State} {reg : Sbpf.Reg} {
   by_cases hdep : st.vm.frames.size + 1 ≥ cfg.maxCallDepth
   · rw [ite_eq_left hdep]
     rw [ite_eq_left (by omega)] at h2
+    obtain ⟨y, h2⟩ := h2
     simp only [depthFaultItems, ItemsAt] at hpad
     obtain ⟨d1, d2, d3, -⟩ := hpad
     krun h2.addri z rsp 8 d1 => s3 h3

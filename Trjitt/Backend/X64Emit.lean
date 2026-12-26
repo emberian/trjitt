@@ -709,6 +709,12 @@ def emitX64TargetCheck (b : CodeBuf) (ok : X64Cond) (epilogue : UInt32) : CodeBu
   let b := emitMov32ri b rax ExitCode.invalidCallTarget.toUInt32
   emitJmpFixup b epilogue
 
+/-- A signed imm32 encodes the positive slot limit, and the text interval
+    does not wrap. Subtraction below the base then yields a slot past the end. -/
+def compactCallx (text slots : UInt64) : Bool :=
+  decide (text.toNat + 8 * slots.toNat ≤ 2^64) &&
+    ((Int32.ofUInt32 slots.toUInt32).toBitVec.signExtend 64 == slots.toBitVec)
+
 /-- What all `callx` sites of an image share. A site calls it with the target address in `rdx` and its own pc in
     `ecx`, for the fault path, so the return address of the frame is the one its `CALL` pushed and the callee's
     `RET` is predicted. The checks come in the order of the interpreter: call depth, start of the text, end of the
@@ -716,15 +722,26 @@ def emitX64TargetCheck (b : CodeBuf) (ok : X64Cond) (epilogue : UInt32) : CodeBu
     the table (negative), or a word offset into the cold pool, which `coldMidShared` gets with the slot. -/
 def emitX64CallxStub (b : CodeBuf) (step maxD : Int32) (textVaddr numSlots : UInt64)
     (targets : FixedTargets) : CodeBuf :=
-  let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
-  let b := emitAlu64ri32 b .cmp rax maxD
-  let b := emitJccFixup b .ae targets.directDepthFault
-  let b := emitImm64Compact b rax textVaddr
-  let b := emitX64TargetCheck (emitAlu64rr b .sub rdx rax) .ae targets.epilogueTested
-  let b := emitShift64imm b .shr rdx 3
-  let b := emitImm64Compact b rax numSlots
-  let b := emitX64TargetCheck (emitAlu64rr b .cmp rdx rax) .b targets.epilogueTested
-  let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
+  -- Normalize the address before loading the depth. The depth branch still
+  -- comes first, and neither the range test nor the shift uses the PC in ecx.
+  let b := if compactCallx textVaddr numSlots then
+    let b := emitImm64Compact b rax textVaddr
+    let b := emitAlu64rr b .sub rdx rax
+    let b := emitShift64imm b .shr rdx 3
+    let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
+    let b := emitAlu64ri32 b .cmp rax maxD
+    let b := emitJccFixup b .ae targets.directDepthFault
+    emitX64TargetCheck (emitAlu64ri32 b .cmp rdx (Int32.ofUInt32 numSlots.toUInt32)) .b targets.epilogueTested
+  else
+    let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
+    let b := emitAlu64ri32 b .cmp rax maxD
+    let b := emitJccFixup b .ae targets.directDepthFault
+    let b := emitImm64Compact b rax textVaddr
+    let b := emitX64TargetCheck (emitAlu64rr b .sub rdx rax) .ae targets.epilogueTested
+    let b := emitShift64imm b .shr rdx 3
+    let b := emitImm64Compact b rax numSlots
+    let b := emitX64TargetCheck (emitAlu64rr b .cmp rdx rax) .b targets.epilogueTested
+    emitMov64rm b rax rsp (frameOffCallDepth + 8)
   let b := emitX64CalleeFrame 5 step b
   let b := lookupCallPc b rdx targets.pcTable
   let b := emitTest32rr b rax rax
@@ -925,7 +942,8 @@ def emitSsePubkey (b : CodeBuf) (wa wb : UInt8) (da db : UInt16) : CodeBuf :=
        |>.push 0x66 |>.push 0x48 |>.push 0x0f |>.push 0x7e |>.push 0xe0 -- MOVQ rax,xmm4
 
 /-- Shared ALU emission for a plain slot and the first half of a fused
-    branch. Both allocate the same two fault descriptors for division.
+    branch. Only signed division can overflow. Unsigned forms use the zero
+    id for both arguments, so no unused descriptor or stub enters the pool.
     Keeping this nonrecursive also makes the dispatcher kernel reducible. -/
 @[inline] def emitAluAt (st : EmitState) (ver : Version) (pc : UInt32) (refund : Int)
     (spill0 spill1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) : EmitState :=
@@ -937,7 +955,10 @@ def emitSsePubkey (b : CodeBuf) (wa wb : UInt8) (da db : UInt16) : CodeBuf :=
       if isImm then emitX64Alu64ImmToBuf ver b op dst imm zero overflow spill0 spill1
       else emitX64Alu64RegToBuf b op dst src zero overflow spill0 spill1
   match op with
-  | .div | .mod | .sdiv | .smod =>
+  | .div | .mod =>
+    let (st, zero) := st.allocFaultStub pc refund .divByZeroOrOverflow 0 faultKindDivZero
+    emit st zero zero
+  | .sdiv | .smod =>
     let (st, zero) := st.allocFaultStub pc refund .divByZeroOrOverflow 0 faultKindDivZero
     let (st, overflow) := st.allocFaultStub pc refund .divByZeroOrOverflow 0 faultKindDivOverflow
     emit st zero overflow
@@ -1592,11 +1613,57 @@ def emitOrdinaryBlock (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
         else emitX64Slice ir plan acc blk sl m.paid (xmm := xmm)) st
   st
 
+/-- The taken edge of a plain conditional. A fused branch consumes the second
+    slot for the jump. A pubkey macro has independent edge refunds. -/
+def condTarget (pc : Nat) : IrOpView → Option Nat
+  | .jcc64Imm _ _ off _ | .jcc32Imm _ _ off _ | .jcc64Reg _ _ _ off | .jcc32Reg _ _ _ off =>
+    some (jumpTargetPc pc off)
+  | .fusedCmpBranch _ _ _ _ _ _ off _ _ => some (jumpTargetPc (pc + 1) off)
+  | _ => none
+
+/-- The layout driver already suppresses `next?` before a direct prologue.
+    Only fall through to an ordinary public label. A window route or an incoming
+    clear has different semantics at the private and public entries. -/
+def invertAt (ir : PackedIrProg) (blk : MachBlock) (next? : Option Nat)
+    (kind : SliceKind) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) : Option Nat :=
+  let e := blk.endPc.toNat
+  match next? with
+  | none => none
+  | some next =>
+    if next != e && route.isNone && (X64Xmm.hint xmm next).incoming == 0 then
+      let start? := match blk.slices.back? with
+        | none => some blk.startPc.toNat
+        | some sl =>
+          match (if sl.startPc == blk.startPc then kind else sl.kind) with
+          | .plain => if sl.endPc == blk.endPc then some sl.startPc.toNat else none
+          | _ => none
+      match start? with
+      | none => none
+      | some s =>
+        let q := blockEndsUnconditional.go ir e s s (e - s + 1)
+        let op := ir.getSlot q
+        if q < e && q + opSlotAdvance op == e && condTarget q op == some next then some q else none
+    else none
+
+/-- Stop the final plain slice in front of its conditional. Retain the enclosing
+    block end for earlier deopt descriptors and the full debit for the meter. -/
+def beforeCond (blk : MachBlock) (pc : Nat) : MachBlock :=
+  if blk.slices.isEmpty then { blk with endPc := pc.toUInt32 }
+  else { blk with slices := blk.slices.modify (blk.slices.size - 1) fun sl => { sl with endPc := pc.toUInt32 } }
+
+/-- Branch to the lexical successor on the complement. The taken edge now
+    continues at the end of the instruction, even after relaxation. -/
+def emitInverted (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (pc endPc : Nat) (paid : Int) (cu : Nat) : EmitState :=
+  emitX64Op ir plan st pc (ir.getSlot pc) paid cu false false false
+    (some (resolveJumpTarget st.targets endPc, true))
+
 /-- Emit one hot `MachBlock`: its label, what the meter's plan has for its head, its slices. -/
 def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx : Nat)
     (blk : MachBlock) (nextBlockStartPc? : Option Nat) (m : Meter.At)
     (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × Meter.At))
-    (xmm : X64Xmm.Plan := #[]) (proId? : Option UInt32 := none) : EmitState :=
+    (xmm : X64Xmm.Plan := #[]) (proId? : Option UInt32 := none)
+    (invertNext : Bool := false) : EmitState :=
   let startPc := blk.startPc.toNat
   let incoming := (X64Xmm.hint xmm startPc).incoming
   -- Only physical fallthrough skips invalidation. The PC table, direct
@@ -1617,14 +1684,19 @@ def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx 
   let st := match direct with
     | some id => (clearWindows st incoming).markTargetHere id
     | none => st
-  let st := emitOrdinaryBlock ir plan st blk m kind body route xmm
-  -- Fallthrough handling: if next block in layout isn't `blk.endPc` and block didn't end with `ja`/`exit`, emit `JMP`.
-  let endPc := blk.endPc.toNat
-  if nextBlockStartPc? == some endPc || blockEndsUnconditional ir blk then st
-  else
-    let tgtId := resolveJumpTarget st.targets endPc
-    let target := boundOffset st tgtId
-    st.withCb fun b => emitLocalBranch b none tgtId target
+  match (match invertNext with | true => invertAt ir blk nextBlockStartPc? kind route xmm | false => none) with
+  | some pc =>
+    let st := emitOrdinaryBlock ir plan st (beforeCond blk pc) m kind body route xmm
+    emitInverted ir plan st pc blk.endPc.toNat m.paid (blk.blockMaxCu.toNat - opCuMax (ir.getSlot pc))
+  | none =>
+    let st := emitOrdinaryBlock ir plan st blk m kind body route xmm
+    -- Fallthrough handling: if next block in layout isn't `blk.endPc` and block didn't end with `ja`/`exit`, emit `JMP`.
+    let endPc := blk.endPc.toNat
+    if nextBlockStartPc? == some endPc || blockEndsUnconditional ir blk then st
+    else
+      let tgtId := resolveJumpTarget st.targets endPc
+      let target := boundOffset st tgtId
+      st.withCb fun b => emitLocalBranch b none tgtId target
 
 /-- Decode raw 8-byte sBPF instruction at slot `pc` from `ir.rawText` for mid-block `callx`. -/
 def decodeRawSlot (ir : PackedIrProg) (pc : Nat) : IrOpView :=
@@ -1803,7 +1875,7 @@ def streamEdges (ir : PackedIrProg) (hs : Array X64Stream.Header) (get : Nat →
       child := none
   return out
 
-def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
+def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (invertNext : Bool := false) :
     (CodeBuf × Array UInt32) × UInt32 :=
   let ⟨plan, headers, callx, getBlock⟩ := input
   let n := headers.size
@@ -1867,7 +1939,7 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
         route := some (dest, meter[i+1]!)
       let kind := if edge.reuseNext then edge.kind else WindowEdges.firstKind blk
       let proId? := X64DirectPro.proIdAt directProMap headers i
-      s := emitX64Block ir plan s i blk nextStart? meter[i]! kind body route (xmm := xmm) (proId? := proId?)
+      s := emitX64Block ir plan s i blk nextStart? meter[i]! kind body route (xmm := xmm) (proId? := proId?) (invertNext := invertNext)
       body := route.map Prod.fst
     return s
   let cut := ParallelEmit.afterChain (fun i => edges[i]!.reuseNext) n

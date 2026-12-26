@@ -38,7 +38,7 @@ theorem Diff.congr {a b a' b' : Nat → Byte} {n : Nat} {r : BitVec 32} (h : Dif
 
 theorem Compared.rebase {s0 sC s : State} {e A B : Addr} {M : ZellicX86.Memory → VecRegs → Prop} {n : Nat} {g : Gprs}
     (h : Compared sC e (fun mem vec => mem = sC.proc.mm.mem ∧ M mem vec) A B n g s) (hpk : sC.cpu.pkru = s0.cpu.pkru) (hdf : sC.cpu.rflags.df = s0.cpu.rflags.df) :
-    ∃ g', At s0 e M 818 g' s ∧ s.proc.mm.mem = sC.proc.mm.mem ∧ Keep [rax, rcx, rdx, rbx] g g' ∧
+    ∃ g', At s0 e M 882 g' s ∧ s.proc.mm.mem = sC.proc.mm.mem ∧ Keep [rax, rcx, rdx, rbx] g g' ∧
       Diff (fun i => sC.proc.mm.mem.readByte (A.add i)) (fun i => sC.proc.mm.mem.readByte (B.add i)) n (g'.rax.setWidth 32) := by
   obtain ⟨g', ⟨mem, vec, cf, zf, is, hm, hM⟩, k', d'⟩ := h
   rw [hpk, hdf] at is
@@ -83,13 +83,13 @@ structure StackRecheckAt (kr : Nat) : Prop where
   i3 : Ins (kr + 7) (cmp64rm rax rcx 176)
   l3 : (cmp64rm rax rcx 176).length = 7
   j3 : Ins (kr + 7 + (cmp64rm rax rcx 176).length)
-    (jccRel32 .a (toward (kr + 7 + (cmp64rm rax rcx 176).length + 6) 1214))
+    (jccRel32 .a (toward (kr + 7 + (cmp64rm rax rcx 176).length + 6) 1288))
   d3 : BitVec.ofNat 64 (kr + 7 + (cmp64rm rax rcx 176).length + 6) +
-    (toward (kr + 7 + (cmp64rm rax rcx 176).length + 6) 1214).toBitVec.signExtend 64 =
-      BitVec.ofNat 64 1214
+    (toward (kr + 7 + (cmp64rm rax rcx 176).length + 6) 1288).toBitVec.signExtend 64 =
+      BitVec.ofNat 64 1288
 
-theorem stackRecheck1 : StackRecheckAt 1400 := by constructor <;> decide +kernel
-theorem stackRecheck2 : StackRecheckAt 1465 := by constructor <;> decide +kernel
+theorem stackRecheck1 : StackRecheckAt 1474 := by constructor <;> decide +kernel
+theorem stackRecheck2 : StackRecheckAt 1539 := by constructor <;> decide +kernel
 
 private theorem stackRecheck_run {kr : Nat} {c : UInt64}
     (P : Placed prof ver env img J res s0)
@@ -102,7 +102,7 @@ private theorem stackRecheck_run {kr : Nat} {c : UInt64}
         WinPtr HL m c.toNat 4 true
           (rd64 s0.proc.mm.mem (Addr.add env.stack.base (top + 168)) + c.toBitVec) ∧
         c.toNat % 2 ^ 32 + 4 ≤ m.stack.data.size) ∨
-        At s0 (Addr.add env.code.base J) (Looks env s0 hp) 1214 g' s')) := by
+        At s0 (Addr.add env.code.base J) (Looks env s0 hp) 1288 g' s')) := by
   have C : Code prof s0 (Addr.add env.code.base J) (Looks env s0 hp) := placed_code P hE
   have hbel := hE.below
   have htop := hE.topIn
@@ -124,7 +124,7 @@ private theorem stackRecheck_run {kr : Nat} {c : UInt64}
   have a2 : g2.get rax = BitVec.ofNat 64 (c.toNat % 2 ^ 32 + 4) := gprs_get_set_self _ _ _
   have c2 : g2.get rcx = Addr.add env.stack.base top :=
     (k2 rcx (by decide)).trans hT
-  have t3 := At.cmpStk P hE (k := kr + 7) h2 rax rcx 176 (top + 176) 1214 _ (by omega) (by omega)
+  have t3 := At.cmpStk P hE (k := kr + 7) h2 rax rcx 176 (top + 176) 1288 _ (by omega) (by omega)
     (by rw [c2]; exact addr_up (c := 176) (by decide +kernel) rfl) rfl S.i3 S.j3 S.d3
     (by decide +kernel)
   refine ExecReach.of_steps (t3.mono fun s3 h3 => ?_)
@@ -186,12 +186,12 @@ private theorem cmp_tail {a b c : UInt64}
     (by rw [e12.2]; exact addr_up (c := 64) (by decide +kernel) (by omega)) hE.entry
     (by decide +kernel))) fun s13 h13 => ?_
   have e13 := st (Addr.add env.stack.base top) (r := rcx) (by simp) e12
-  refine ExecReach.trans (ExecReach.of_steps (At.loadStk P hE (k := 823) h13 rcx rcx 168 (top + 168)
+  refine ExecReach.trans (ExecReach.of_steps (At.loadStk P hE (k := 887) h13 rcx rcx 168 (top + 168)
     _ (by omega) (by omega)
     (by rw [gprs_get_set_self]; exact addr_up (c := 168) (by decide +kernel) rfl) rfl
     (by decide +kernel))) fun s14 h14 => ?_
   have e14 := st (rd64 s0.proc.mm.mem (Addr.add env.stack.base (top + 168))) (r := rcx) (by simp) e13
-  refine ExecReach.trans (ExecReach.of_steps (At.addrr C (k := 830) h14 rcx r9 (by decide +kernel)))
+  refine ExecReach.trans (ExecReach.of_steps (At.addrr C (k := 894) h14 rcx r9 (by decide +kernel)))
     fun s15 h15 => ?_
   rw [g9 e14, gprs_get_set_self] at h15
   have e15 := st (rd64 s0.proc.mm.mem (Addr.add env.stack.base (top + 168)) + c.toBitVec)
@@ -213,21 +213,21 @@ private theorem cmp_tail {a b c : UInt64}
     (D := rd64 s0.proc.mm.mem (Addr.add env.stack.base (top + 168)) + c.toBitVec)
     (V := fun i => ((g12.rax.setWidth 32) >>> (8 * i)).setWidth 8) S5.env_ok.noalias
   have hw := Fill.perm (prof := prof) f0 z.write
-  have bw := Fill.bytes z f0 (k' := 833) (bs := mov32mr rcx 0 rax) (by decide +kernel)
-  refine ExecReach.trans (ExecReach.of_steps (Fill.store z f0 (k' := 835) (o := 0) (m := 4)
+  have bw := Fill.bytes z f0 (k' := 897) (bs := mov32mr rcx 0 rax) (by decide +kernel)
+  refine ExecReach.trans (ExecReach.of_steps (Fill.store z f0 (k' := 899) (o := 0) (m := 4)
     (by omega) fun mem vec cf zf is _ =>
       ⟨toBytesLE ((g15.get rax).setWidth 32) 4, zellicX86_toBytesLE_length _ _, fun j hj => ?_, ?_⟩))
     fun s16 h16 => ?_
   · rw [toBytesLE_getElem, a15, Nat.zero_add]
-  · exact K.mov32mr is rcx 0 rax 835 ⟨_, 4⟩ 0 bw hw (by show 0 + 4 ≤ 4; omega)
+  · exact K.mov32mr is rcx 0 rax 899 ⟨_, 4⟩ 0 bw hw (by show 0 + 4 ≤ 4; omega)
       (by rw [c15]; exact (congrArg (· + (0 : Int32).toBitVec.signExtend 64)
         (addr_add_zero _).symm).trans (addr_up (c := 0) (by decide +kernel) rfl)) rfl
-  refine ExecReach.trans (ExecReach.of_steps (At.jmp (fill_code z) h16 1038 (by decide +kernel)
+  refine ExecReach.trans (ExecReach.of_steps (At.jmp (fill_code z) h16 1112 (by decide +kernel)
     (by decide +kernel) (by decide +kernel))) fun s17 h17 => ?_
   have hF : Filled s15 (Addr.add env.code.base J)
       (rd64 s0.proc.mm.mem (Addr.add env.stack.base (top + 168)) + c.toBitVec) 4
       (fun i => ((g12.rax.setWidth 32) >>> (8 * i)).setWidth 8) g15 s17 :=
-    ⟨g15, Fill.mono (k' := 1038) h17 rfl rfl fun j hj _ => .inr ⟨by omega, by omega⟩, Keep.refl _ _⟩
+    ⟨g15, Fill.mono (k' := 1112) h17 rfl rfl fun j hj _ => .inr ⟨by omega, by omega⟩, Keep.refl _ _⟩
   have same_bytes : ∀ {va : Nat} {wr : Bool} {X : Addr} {w : Owner} {o : Nat},
       Lies prof.feat env HL m s va n wr X w o → ∀ i, i < n →
       s.proc.mm.mem.readByte (Addr.add X i) = s15.proc.mm.mem.readByte (Addr.add X i) := by
@@ -265,7 +265,7 @@ theorem cmp_whole {arch : X64Arch} {sys : SyscallHandler}
   have no : ∀ {HL' : HostLayout} {s0' t : State} {q : Gprs},
       Rebased arch.profile ver cfg env img HL m hp top s0 HL' s0' →
       Entered env s0' hp q →
-      At s0' (Addr.add env.code.base J) (Looks env s0' hp) 1214 q t →
+      At s0' (Addr.add env.code.base J) (Looks env s0' hp) 1288 q t →
       X64Arch.OReach arch H t (fun s' => ∃ HL' s0',
         Rebased arch.profile ver cfg env img HL m hp top s0 HL' s0' ∧
         (Refused env J s0' hp s' ∨ Differed arch.profile ver env HL' m s0' hp a b c n s')) :=
@@ -295,7 +295,7 @@ theorem cmp_whole {arch : X64Arch} {sys : SyscallHandler}
     h.trans (rs := [r]) (keep_set (Keep.refl _ _) (by simp))
       (by intro q' hq'; rw [List.mem_singleton.mp hq']; exact hr)
   -- eight bytes or more
-  have t2 := At.cmpri C (k := 578) h1 r8 8 .b 1214 (by decide +kernel) (by decide +kernel)
+  have t2 := At.cmpri C (k := 578) h1 r8 8 .b 1288 (by decide +kernel) (by decide +kernel)
     (by decide +kernel) (by decide +kernel) rfl
   refine X64Arch.OReach.trans (lift (ExecReach.of_steps t2)) fun s2 h2 => ?_
   rw [g8 rfl e1, X64MemRoutine.below (c := 8) 8 (by decide +kernel) hn64] at h2
@@ -346,14 +346,14 @@ theorem cmp_whole {arch : X64Arch} {sys : SyscallHandler}
   generalize (((g1.set rax ((c.toBitVec.setWidth 32).setWidth 64)).set rax
     (BitVec.ofNat 64 (c.toNat % 2 ^ 32 + 4))).set rdx c.toBitVec).set rdx
     (BitVec.ofNat 64 (c.toNat / 2 ^ 32)) = g6 at h6 e6 o6 a6 T6
-  have t7 := At.cmpri C (k := 602) h6 rdx 2 .ne 1214 (by decide +kernel) (by decide +kernel)
+  have t7 := At.cmpri C (k := 602) h6 rdx 2 .ne 1288 (by decide +kernel) (by decide +kernel)
     (by decide +kernel) (by decide +kernel) rfl
   refine X64Arch.OReach.trans (lift (ExecReach.of_steps t7)) fun s7 h7 => ?_
   rw [o6, same (c := 2) 2 (by decide +kernel) (by omega)] at h7
   by_cases q2 : c.toNat / 2 ^ 32 = 2
   case neg => simp only [ccVal, q2, decide_false, Bool.not_false, ↓reduceIte] at h7; exact no R0 e6 h7
   simp only [ccVal, q2, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h7
-  have t8 := At.cmpStk P hE (k := 612) h7 rax rcx 176 (top + 176) 1214 _ (by omega) (by omega)
+  have t8 := At.cmpStk P hE (k := 612) h7 rax rcx 176 (top + 176) 1288 _ (by omega) (by omega)
     (by rw [T6]; exact addr_up (c := 176) (by decide +kernel) rfl) rfl (by decide +kernel)
     (by decide +kernel) (by decide +kernel) (by decide +kernel)
   refine X64Arch.OReach.trans (lift (ExecReach.of_steps t8)) fun s8 h8' => ?_
@@ -364,7 +364,7 @@ theorem cmp_whole {arch : X64Arch} {sys : SyscallHandler}
   rw [ite_eq_right q3] at h8'
   have wD0 := stack_row hE q2 (Nat.not_lt.mp q3)
   have q3_0 := Nat.le_trans (Nat.not_lt.mp q3) (stack_len hE)
-  have t9 := At.br C (k := 625) h8' .ne 1214 (k1 := 632) (g' := g6) (x := false)
+  have t9 := At.br C (k := 625) h8' .ne 1288 (k1 := 632) (g' := g6) (x := false)
     (y := g6.get r9 &&& (3 : Int32).toBitVec.signExtend 64 == 0)
     (fun mem vec cf zf is _ => K.test64ri is r9 3 _ (C h8' (by decide +kernel)) rfl)
     (by decide +kernel) (by decide +kernel) (by decide +kernel) rfl
@@ -405,7 +405,7 @@ theorem cmp_whole {arch : X64Arch} {sys : SyscallHandler}
       exact (lift (cmp_tail P₁ R₁.probe (by omega) hlt (by rw [R₁.cpu]; exact hu) q2 q3₁ q4 wD₁
         (by rw [R₁.cpu]; exact hc) (by rw [R₁.cpu]; exact hn) e11 h11
         (by rw [d11]; exact w10) w11)).mono fun _ hd' => ⟨HL₁, s0₁, R₁, .inr hd'⟩
-    -- cold lazy-read fallback at 1425 for operand 2 (`rsi -> rbx`)
+    -- cold lazy-read fallback at 1499 for operand 2 (`rsi -> rbx`)
     have e11 := e10.trans k11 (by simp)
     refine X64Arch.OReach.trans (lazyHead_run regsSi LP₁ R₁.probe R₁.ready (by simp) lazyD2
       (by omega) hlt h11 (gs R₁.cpu e11) (g8 R₁.cpu e11) e11.2) ?_
@@ -434,7 +434,7 @@ theorem cmp_whole {arch : X64Arch} {sys : SyscallHandler}
     · have e14 := e13.trans k14 (by simp)
       have b14 : g14.get rbx = g12.get rbx := (k14 rbx (by decide)).trans b13
       refine X64Arch.OReach.trans (lift (ExecReach.of_steps
-        (At.jmp C₂ (k := 1531) h14 730 (by decide +kernel) (by decide +kernel) (by decide +kernel))))
+        (At.jmp C₂ (k := 1605) h14 730 (by decide +kernel) (by decide +kernel) (by decide +kernel))))
         fun s15 h15 => ?_
       exact (lift (cmp_tail P₂ R₂.probe (by omega) hlt (by rw [R₂.cpu]; exact hu) q2 q3₂ q4 wD₂
         (by rw [R₂.cpu]; exact hc) (by rw [R₂.cpu]; exact hn) e14 h15 w14
@@ -455,7 +455,7 @@ theorem cmp_whole {arch : X64Arch} {sys : SyscallHandler}
     (by simp) (by omega) hlt h9 (gd rfl e6) (g8 rfl e6) T6 e6.2)) ?_
   rintro s10 ⟨g10, k10, ⟨h10, w10, T10⟩ | h10⟩
   · exact after1 HL s0 s10 g10 R0 (e6.trans k10 (by simp)) h10 w10 T10 wD0 q3_0
-  -- cold lazy-read fallback at 1360 for operand 1 (`rdi -> rdx`)
+  -- cold lazy-read fallback at 1434 for operand 1 (`rdi -> rdx`)
   have e10 := e6.trans k10 (by simp)
   refine X64Arch.OReach.trans (lazyHead_run regsDi LP hE hR (by simp) lazyD1 (by omega) hlt h10
     (gd rfl e10) (g8 rfl e10) e10.2) ?_
@@ -477,7 +477,7 @@ theorem cmp_whole {arch : X64Arch} {sys : SyscallHandler}
   have d12 : g12.get rdx = g11.get rdx := k12 rdx (by decide)
   have T12 : g12.get rcx = Addr.add env.stack.base top := (k12 rcx (by decide)).trans T11
   refine X64Arch.OReach.trans (lift (ExecReach.of_steps
-    (At.jmp C₁ (k := 1420) h12 684 (by decide +kernel) (by decide +kernel) (by decide +kernel))))
+    (At.jmp C₁ (k := 1494) h12 684 (by decide +kernel) (by decide +kernel) (by decide +kernel))))
     fun s13 h13 => ?_
   exact after1 HL₁ s0₁ s13 g12 R₁ e12 h13 (by rw [d12]; exact w11) T12 wD₁ q3₁
 

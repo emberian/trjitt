@@ -11,7 +11,7 @@ signed-overflow edge.
 
 The three axes of a division are parameters: `w32` for the 32-bit form, `sg` for the signed one
 and `q` for the quotient. `DivOutcome` is the result: the slot step, or the trap step to one of
-the slot's two fault stubs.
+the slot's allocated fault stubs.
 -/
 
 namespace Trjitt.Backend.X64OpSimDivMacro
@@ -528,7 +528,7 @@ theorem flag_cmpMin (prof : Profile) (w32 : Bool) {D : X64Reg} {G : Gprs} {x : U
 
 /-! ## Outcomes -/
 
-/-- The two fault stubs of a dividing slot are bound inside the image. -/
+/-- Both fault arguments of a dividing slot refer to stubs in the image. They may coincide. -/
 structure StubsOk (cb : CodeBuf) (offs : Array UInt32) (ptid zero ovf : UInt32) : Prop where
   zlt    : zero.toNat < offs.size
   zbound : offs[zero.toNat]!.toNat ≤ cb.bytes.size
@@ -1347,8 +1347,10 @@ theorem aluImmToBuf_div (ver : Version) (b : CodeBuf) (w32 sg q : Bool) (d : Fin
 /-- The id of the divide-by-zero stub `emitX64Op` allocates for a dividing slot. -/
 def stubZero (tk : EmitTasks) : UInt32 := (tk.targetOffs.size + tk.targets.skip).toUInt32
 
-/-- The id of the overflow stub it allocates next. -/
-def stubOvf (tk : EmitTasks) : UInt32 := ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32
+/-- Select the ALU operation for the proof of a scalar slot. -/
+def divAlu : IrOpView → AluOp
+  | .alu64Imm a .. | .alu64Reg a .. | .alu32Imm a .. | .alu32Reg a .. => a
+  | _ => .add
 
 /-- The dividing slots: `div`, `mod`, `sdiv`, `smod` in either width, by a register `r0..r10` or
     an immediate. -/
@@ -1379,7 +1381,7 @@ theorem emitX64Op_alu32Reg_trap {ir : PackedIrProg} {plan : MachPlan} {tk : Emit
     {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst src : Sbpf.Reg} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} (ht : ¬ NoTrap aop) :
     (emitX64Op ir plan ⟨tk, b⟩ pc (.alu32Reg aop dst src) paid cuB w0 w1 slow redirect).cb =
-      emitX64Alu32RegToBuf ir.version b aop dst src (stubZero tk) (stubOvf tk) w0 w1 := by
+      emitX64Alu32RegToBuf ir.version b aop dst src (stubZero tk) (divOverflowId tk aop) w0 w1 := by
   cases aop <;> first | exact absurd trivial ht | rfl
 
 /-- **Unsigned division by an immediate other than zero**: a multiply plan, which cannot trap. -/
@@ -1554,11 +1556,11 @@ theorem div_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array
     (hsrc : ∀ src, aluSrc op = some src → SrcOk a.profile.feat ms.1 st.vm src)
     (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op paid cuB w0 w1 slow redirect).cb cb)
-    (stubs : StubsOk cb offs ptid (stubZero tk) (stubOvf tk))
+    (stubs : StubsOk cb offs ptid (stubZero tk) (divOverflowId tk (divAlu op)))
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     DivOutcome a (WinsKept a.profile.feat (opClobbersWinRegs op).1 (opClobbersWinRegs op).2 w0 w1)
-      base cb offs ptid (stubZero tk) (stubOvf tk) ir sys st ms n
+      base cb offs ptid (stubZero tk) (divOverflowId tk (divAlu op)) ir sys st ms n
       (x64RemapOff cb offs
         (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op paid cuB w0 w1 slow redirect).cb.bytes.size) := by
   have weak : ∀ c1 : Bool, ∀ st s st' t, QuietWins a.profile.feat true c1 w0 w1 st s st' t →

@@ -111,8 +111,9 @@ instance (v : Version) (c : AgaveConfig) (x y : Nat) (r : BitVec 5) : Grew a (em
 instance (e : EmitEnv) (w : MemWidth) (d r : Reg) (o : Int16) (t : UInt32) : Grew a (emitSlowLoadToBuf b e w d r o t) := by unfold emitSlowLoadToBuf; grow
 instance (e : EmitEnv) (w : MemWidth) (d r : Reg) (o : Int16) (t : UInt32) : Grew a (emitSlowStoreRegToBuf b e w d r o t) := by unfold emitSlowStoreRegToBuf; grow
 instance (e : EmitEnv) (w : MemWidth) (d : Reg) (o : Int16) (i : Int32) (t : UInt32) : Grew a (emitSlowStoreImmToBuf b e w d o i t) := by unfold emitSlowStoreImmToBuf; grow
-instance (v : Version) (c : AgaveConfig) (t : UInt32) : Grew a (emitCallPushToBuf b v c t) := by unfold emitCallPushToBuf; grow
+instance (v : Version) (c : AgaveConfig) : Grew a (emitCallFrameToBuf b v c) := by unfold emitCallFrameToBuf; grow
 instance (c : AgaveConfig) (t : UInt32) : Grew a (emitCallDepthCheckToBuf b c t) := by unfold emitCallDepthCheckToBuf; grow
+instance (v : Version) (c : AgaveConfig) (t : UInt32) : Grew a (emitCallPushToBuf b v c t) := by unfold emitCallPushToBuf; grow
 instance (t : UInt32) : Grew a (emitMemCallRefuseTail b t) := by unfold emitMemCallRefuseTail; grow
 instance (t : UInt32) (k : X64MemCall.Key) : Grew a (emitArm64MemCallStub b t k) := by unfold emitArm64MemCallStub; grow
 instance : Grew a (emitCalleeRetHelperToBuf b) := by unfold emitCalleeRetHelperToBuf; grow

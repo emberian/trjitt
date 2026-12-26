@@ -59,7 +59,7 @@ def bumpLen (bump : Nat) : Nat :=
 theorem push_eq (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (stub : UInt32) :
     emitCallPushToBuf b ver cfg stub = bumpWords (frameWords (depthGuard b cfg stub)) (callStackBumpBytes ver cfg) ∧
       measureCallPushWords ver cfg = depthWords cfg + 5 + bumpLen (callStackBumpBytes ver cfg) :=
-  ⟨rfl, rfl⟩
+  ⟨rfl, Nat.add_assoc _ _ _ |>.symm⟩
 
 /-- A frame within a larger footprint. -/
 theorem within {m m' : UInt32} {s t : ArmState} (hf : Arm64Frame defaultZoneMap m 0 s t) (h : ((m &&& m') == m) = true) :
@@ -207,11 +207,11 @@ structure Entered (bump : Nat) (s t : ArmState) : Prop where
   top    : r (.GPR xFrameTop) t = r (.GPR xFrameTop) s + BitVec.ofNat 64 bump
   other  : ∀ rn, rn ≠ 31#5 → rn ≠ xCallDepth → rn ≠ sbpfGpr 10 → rn ≠ xFrameTop → rn ≠ xTmp2 → r (.GPR rn) t = r (.GPR rn) s
 
-theorem push_exts {ver : Version} {cfg : AgaveConfig} (e : CodeBufExtends (emitCallPushToBuf b ver cfg tgt) cb) :
-    CodeBufExtends (bumpWords (frameWords (depthGuard b cfg tgt)) (callStackBumpBytes ver cfg)) cb ∧
-      CodeBufExtends (frameWords (depthGuard b cfg tgt)) cb ∧ CodeBufExtends (depthGuard b cfg tgt) cb := by
-  have eb := (push_eq b ver cfg tgt).1 ▸ e
-  have ef : CodeBufExtends (frameWords (depthGuard b cfg tgt)) cb := by
+theorem frame_exts {ver : Version} {cfg : AgaveConfig} (e : CodeBufExtends (emitCallFrameToBuf b ver cfg) cb) :
+    CodeBufExtends (bumpWords (frameWords b) (callStackBumpBytes ver cfg)) cb ∧
+      CodeBufExtends (frameWords b) cb ∧ CodeBufExtends b cb := by
+  have eb : CodeBufExtends (bumpWords (frameWords b) (callStackBumpBytes ver cfg)) cb := e
+  have ef : CodeBufExtends (frameWords b) cb := by
     refine CodeBufExtends.trans ?_ eb
     unfold bumpWords
     split
@@ -226,6 +226,33 @@ theorem push_exts {ver : Version} {cfg : AgaveConfig} (e : CodeBufExtends (emitC
   exact ((((CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _)).trans
     (CodeBufExtends.emitArm64Word _ _)).trans (CodeBufExtends.emitArm64Word _ _)).trans (CodeBufExtends.emitArm64Word _ _)
 
+theorem push_exts {ver : Version} {cfg : AgaveConfig} (e : CodeBufExtends (emitCallPushToBuf b ver cfg tgt) cb) :
+    CodeBufExtends (bumpWords (frameWords (depthGuard b cfg tgt)) (callStackBumpBytes ver cfg)) cb ∧
+      CodeBufExtends (frameWords (depthGuard b cfg tgt)) cb ∧ CodeBufExtends (depthGuard b cfg tgt) cb :=
+  frame_exts (b := depthGuard b cfg tgt) (ver := ver) (cfg := cfg) e
+
+/-- The frame push after a successful depth test, shared with indirect calls. -/
+theorem frame_push_host {ver : Version} {cfg : AgaveConfig}
+    (hbump : callStackBumpBytes ver cfg < 2 ^ 64)
+    (hsp : CheckSPAlignment s) (room : 64 ≤ (r (.GPR 31#5) s).toNat) (h : Here base img b i s)
+    (ext : CodeBufExtends (emitCallFrameToBuf b ver cfg) cb) :
+    ∃ k t, StepN arm64HostMachine k s t ∧
+      Here base img (emitCallFrameToBuf b ver cfg) (i + measureCallFrameWords ver cfg) t ∧
+      Entered (callStackBumpBytes ver cfg) s t := by
+  obtain ⟨eb, ef, -⟩ := frame_exts ext
+  obtain ⟨k2, t2, st2, h2, P2, sp2, dp2, o2⟩ := frame_host h ef hsp room
+  obtain ⟨m3, t3, h3, x3, y3, o3⟩ := bump_host hbump h2 eb
+  obtain ⟨k3, rn3⟩ := h3.run
+  refine ⟨_, t3, st2.trans rn3, ?_, h3.here.err, P2.congr rfl h3.frame.mem_eq_of_pure (fun _ _ => rfl),
+    h3.frame.sp.trans sp2, ?_, ?_, ?_, fun rn a1 a2 a3 a4 a5 => ?_⟩
+  · change Here base img _ (i + (5 + bumpLen (callStackBumpBytes ver cfg))) t3
+    rw [← Nat.add_assoc]
+    exact h3.here
+  · rw [o3 _ (by decide) (by decide) (by decide), dp2]
+  · rw [x3, o2 _ (by decide) (by decide)]
+  · rw [y3, o2 _ (by decide) (by decide)]
+  · rw [o3 rn a3 a4 a5, o2 rn a1 a2]
+
 /-- **The call sequence up to the branch**, below the depth limit. -/
 theorem push_host {ver : Version} {cfg : AgaveConfig} {d : Nat} (hd : d < 2 ^ 64) (hm : cfg.maxCallDepth < 2 ^ 64)
     (hbump : callStackBumpBytes ver cfg < 2 ^ 64) (hx : r (.GPR xCallDepth) s = BitVec.ofNat 64 d) (hlt : d < maxDepth cfg)
@@ -233,8 +260,8 @@ theorem push_host {ver : Version} {cfg : AgaveConfig} {d : Nat} (hd : d < 2 ^ 64
     (ext : CodeBufExtends (emitCallPushToBuf b ver cfg tgt) cb) (L : Link cb offs tgt i (measureCallPushWords ver cfg) j 18) :
     ∃ k t, StepN arm64HostMachine k s t ∧
       Here base img (emitCallPushToBuf b ver cfg tgt) (i + measureCallPushWords ver cfg) t ∧ Entered (callStackBumpBytes ver cfg) s t := by
-  obtain ⟨pe, pw⟩ := push_eq b ver cfg tgt
-  obtain ⟨eb, ef, eg⟩ := push_exts ext
+  have pw := (push_eq b ver cfg tgt).2
+  have eg := (push_exts ext).2.2
   obtain ⟨m1, t1, hk1, h1⟩ := (depth_host hd hm hx h eg (L.sub (Nat.le_refl _) (by omega))).2 hlt
   have f1 := within h1.frame hk1
   have r1 : ∀ rn, rn ≠ xTmp2 → rn ≠ 31#5 → r (.GPR rn) t1 = r (.GPR rn) s := by
@@ -243,26 +270,25 @@ theorem push_host {ver : Version} {cfg : AgaveConfig} {d : Nat} (hd : d < 2 ^ 64
         (((regBit xTmp2.toNat ||| flagsBit) &&& regBit f.val) == 0) = true := by decide
     exact f1.gpr rn (key rn.toFin n1 n2)
   have sp1 : r (.GPR 31#5) t1 = r (.GPR 31#5) s := h1.frame.sp
-  obtain ⟨k2, t2, st2, h2, P2, sp2, dp2, o2⟩ := frame_host h1.here ef (CheckSPAlignment_of_r_sp_eq sp1 hsp) (by rw [sp1]; exact room)
-  obtain ⟨m3, t3, h3, x3, y3, o3⟩ := bump_host hbump h2 eb
+  have ext' : CodeBufExtends (emitCallFrameToBuf (depthGuard b cfg tgt) ver cfg) cb := ext
+  obtain ⟨k2, t2, st2, h2, E⟩ := frame_push_host hbump (CheckSPAlignment_of_r_sp_eq sp1 hsp)
+    (by rw [sp1]; exact room) h1.here ext'
   obtain ⟨k1, rn1⟩ := h1.run
-  obtain ⟨k3, rn3⟩ := h3.run
-  have m3' : t3.mem = t2.mem := h3.frame.mem_eq_of_pure
-  refine ⟨_, t3, (rn1.trans st2).trans rn3, ?_, h3.here.err, P2.congr h1.frame.mem_eq_of_pure m3' ?_, ?_, ?_, ?_, ?_, fun rn a1 a2 a3 a4 a5 => ?_⟩
-  · rw [pe, pw]
-    exact (show i + depthWords cfg + 5 + bumpLen (callStackBumpBytes ver cfg) =
-      i + (depthWords cfg + 5 + bumpLen (callStackBumpBytes ver cfg)) by omega) ▸ h3.here
+  refine ⟨_, t2, rn1.trans st2, ?_, E.err, E.pushed.congr h1.frame.mem_eq_of_pure rfl ?_,
+    ?_, ?_, ?_, ?_, fun rn a1 a2 a3 a4 a5 => ?_⟩
+  · rw [Nat.add_assoc] at h2
+    exact h2
   · intro rn hrn
     have key : ∀ rn ∈ ([sbpfGpr 6, sbpfGpr 7, sbpfGpr 8, sbpfGpr 9, sbpfGpr 10, xFrameTop, 30#5, 31#5] : List (BitVec 5)),
         rn = 31#5 ∨ (rn ≠ xTmp2 ∧ rn ≠ 31#5) := by decide
     rcases key rn hrn with rfl | ⟨n1, n2⟩
     · exact sp1
     · exact r1 rn n1 n2
-  · rw [h3.frame.sp, sp2, sp1]
-  · rw [o3 _ (by decide) (by decide) (by decide), dp2, r1 _ (by decide) (by decide)]
-  · rw [x3, o2 _ (by decide) (by decide), r1 _ (by decide) (by decide)]
-  · rw [y3, o2 _ (by decide) (by decide), r1 _ (by decide) (by decide)]
-  · rw [o3 rn a3 a4 a5, o2 rn a1 a2, r1 rn a5 a1]
+  · rw [E.sp, sp1]
+  · rw [E.depth, r1 _ (by decide) (by decide)]
+  · rw [E.r10, r1 _ (by decide) (by decide)]
+  · rw [E.top, r1 _ (by decide) (by decide)]
+  · rw [E.other rn a1 a2 a3 a4 a5, r1 rn a5 a1]
 
 end Host
 
@@ -820,6 +846,7 @@ end Slot
 
 #trjitt_verify_axioms depth_host
 #trjitt_verify_axioms bump_host
+#trjitt_verify_axioms frame_push_host
 #trjitt_verify_axioms push_host
 #trjitt_verify_axioms called_inv
 #trjitt_verify_axioms call_slot

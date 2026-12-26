@@ -50,10 +50,21 @@ structure QueuedMemCall where
   key      : X64MemCall.Key
   deriving BEq, DecidableEq, Inhabited, Repr
 
+@[inline] def canonicalSide : X64MemCall.Side → X64MemCall.Side
+  | .frame => .region 2
+  | s => s
+
+/-- ARM64 splats the live fill byte and always guards overlap. The refusal
+    branch still needs the original callee. Normalize before queue lookup. -/
+@[inline] def canonicalKey (k : X64MemCall.Key) : X64MemCall.Key :=
+  { k with
+    fill := 0, apart := false, dst := canonicalSide k.dst
+    src := match k.kind with | .set => .any | _ => canonicalSide k.src }
+
 /-- Recognize a specializable `.callImm tgt` at `pc` inside block starting at `blockStart`. -/
 def callKeyAt (ir : PackedIrProg) (blockStart pc : Nat) (tgt : UInt32) : Option X64MemCall.Key :=
   match X64MemCall.callAt ir blockStart pc with
-  | some k => if k.callee == tgt then some k else none
+  | some k => if k.callee == tgt then some (canonicalKey k) else none
   | none => none
 
 /-- Look up an already-queued routine for `k` in the current island chunk. -/
@@ -293,6 +304,10 @@ def copyUnrollWords (n : Nat) : List (BitVec 32) :=
 
 /-- Forward `64B/16B/8/4/2/1B` copy loop from `S = x13` to `D = x16` with count `x14 = x4`. -/
 def copyLoopWords (rest : List (BitVec 32)) : List (BitVec 32) :=
+  let pair (off : BitVec 7) :=
+    [encodeLdp64Signed 15#5 17#5 13#5 off, encodeStp64Signed 15#5 17#5 16#5 off]
+  let up64 := pair 0#7 ++ pair 2#7 ++ pair 4#7 ++ pair 6#7 ++
+    [encodeAddImm64 13#5 13#5 64#12, encodeAddImm64 16#5 16#5 64#12]
   let up16 : List (BitVec 32) :=
     [encodeLdp64Signed 15#5 17#5 13#5 0#7,
      encodeStp64Signed 15#5 17#5 16#5 0#7,
@@ -304,7 +319,7 @@ def copyLoopWords (rest : List (BitVec 32)) : List (BitVec 32) :=
      encodeAddImm64 13#5 13#5 imm,
      encodeAddImm64 16#5 16#5 imm]
   encodeMovReg64 14#5 4#5 ::
-  loopGe 64#12 (up16 ++ (up16 ++ (up16 ++ up16))) (
+  loopGe 64#12 up64 (
     loopGe 16#12 up16 (
       stepGe 8#12 (upOne .b8 8#12) (
         stepGe 4#12 (upOne .b4 4#12) (
@@ -332,6 +347,10 @@ def setUnrollWords (n : Nat) : List (BitVec 32) :=
 
 /-- Forward `64B/16B/8/4/2/1B` `memset` loop at `D = x16` (`x13 := x16`, `x14 := x4`). -/
 def setLoopWords (rest : List (BitVec 32)) : List (BitVec 32) :=
+  let fill64 :=
+    [encodeStp64Signed 15#5 15#5 13#5 0#7, encodeStp64Signed 15#5 15#5 13#5 2#7,
+     encodeStp64Signed 15#5 15#5 13#5 4#7, encodeStp64Signed 15#5 15#5 13#5 6#7,
+     encodeAddImm64 13#5 13#5 64#12]
   let fill16 : List (BitVec 32) :=
     [encodeStp64Signed 15#5 15#5 13#5 0#7,
      encodeAddImm64 13#5 13#5 16#12]
@@ -340,7 +359,7 @@ def setLoopWords (rest : List (BitVec 32)) : List (BitVec 32) :=
      encodeAddImm64 13#5 13#5 imm]
   spreadByteWords ++
   [encodeMovReg64 13#5 16#5, encodeMovReg64 14#5 4#5] ++
-  loopGe 64#12 (fill16 ++ (fill16 ++ (fill16 ++ fill16))) (
+  loopGe 64#12 fill64 (
     loopGe 16#12 fill16 (
       stepGe 8#12 (fillOne .b8 8#12) (
         stepGe 4#12 (fillOne .b4 4#12) (
@@ -472,6 +491,18 @@ def memCallBodyWords (k : X64MemCall.Key) : List (BitVec 32) :=
     brOut Cond.ne (
       Arm64Emit.encodeCmpImm64 12#5 (BitVec.ofNat 12 k.kind.units) ::
       brOut Cond.cc lenChecked)
+
+private theorem findSideWords_canonical (va out : BitVec 5) (s : X64MemCall.Side) (wr : Bool)
+    (rest : List (BitVec 32)) :
+    findSideWords va out (canonicalSide s) wr rest = findSideWords va out s wr rest := by
+  cases s <;> rfl
+
+theorem canonicalKey_body (k : X64MemCall.Key) :
+    memCallBodyWords (canonicalKey k) = memCallBodyWords k := by
+  obtain ⟨kind, len, dst, src, fill, apart, callee⟩ := k
+  cases kind <;> simp only [memCallBodyWords, canonicalKey, findSideWords_canonical] <;> rfl
+
+#trjitt_verify_axioms canonicalKey_body
 
 /-- Closed-form word count of `emitArm64MemCallStub`. -/
 @[inline] def measureArm64MemCallStubWords (k : X64MemCall.Key) : Nat :=

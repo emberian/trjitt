@@ -94,6 +94,21 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
                 if "lean_alloc_closure(" in body:
                     errors.append(f"C-IR {rel}:{fname}: unexpected `lean_alloc_closure` inside hot inner loop")
 
+            # A size read floated past emission pins the previous code slab.
+            # Match the same projected field on both sides of the call. Ignore
+            # increments released before the call (including reset/reuse).
+            if "Arm64Emit_compileArm64BodyWithWorkers" in fname and not fname.endswith("_boxed"):
+                for inc in re.finditer(r"lean_inc(?:_ref)?\((v_bytes_\d+_)\);", body):
+                    slab = inc.group(1)
+                    read = body.find(f"lean_byte_array_size({slab})", inc.end())
+                    if read < 0:
+                        continue
+                    span = body[inc.end():read]
+                    if re.search(rf"lean_dec(?:_ref)?\({slab}\)", span):
+                        continue
+                    if re.search(r"Arm64Emit_(?:IdxRange_forInLoop\w*|chainReplay|emit\w+)\(", span):
+                        errors.append(f"C-IR {rel}:{fname}: {slab} retained across emission for a delayed size read")
+
             # Audit the concrete workers. Generic walkers and match splitters
             # still exist for other callers and legitimately apply functions.
             if re.search(

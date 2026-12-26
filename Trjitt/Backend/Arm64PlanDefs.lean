@@ -126,7 +126,7 @@ abbrev slack : Nat := 32
 def slackOf (bits : Nat) : Nat := if bits = 13 then 3 else slack
 
 /-- One recorded word: its target is resolved, both are word aligned, and the distance fits. -/
-def reaches (offs : Array UInt32) (f : Fixup) : Bool :=
+@[inline] def reaches (offs : Array UInt32) (f : Fixup) : Bool :=
   let i := f.1.toNat / 4
   let j := offs[f.2.1.toNat]!.toNat / 4
   f.1.toNat % 4 == 0 && decide (f.2.1.toNat < offs.size) && offs[f.2.1.toNat]!.toNat % 4 == 0 &&
@@ -144,6 +144,48 @@ def chained (size : Nat) : List Fixup → Bool
 def relocOk (cb : CodeBuf) (offs : Array UInt32) : Bool :=
   decide (cb.bytes.size < 2 ^ 32) && chained cb.bytes.size cb.fixups.toList &&
     cb.fixups.toList.all (reaches offs)
+
+/-- Walk the packed records backwards. The next patch position (initially the end
+    of the buffer) bounds the current patch, so no adjacent record is read twice. -/
+private def checkPacked (s : FixupSlab) (offs : Array UInt32) : Nat → Nat → Bool
+  | 0, _ => true
+  | i + 1, limit =>
+    let f := s.read i
+    decide (f.1.toNat + 4 ≤ limit) && reaches offs f && checkPacked s offs i f.1.toNat
+
+private theorem chained_snoc (fs : List Fixup) (f : Fixup) (limit : Nat) :
+    chained limit (fs ++ [f]) = (chained f.1.toNat fs && decide (f.1.toNat + 4 ≤ limit)) := by
+  induction fs with
+  | nil => rfl
+  | cons a fs ih =>
+    cases fs with
+    | nil => rfl
+    | cons b bs =>
+      rw [List.cons_append] at ih
+      simp only [List.cons_append, chained, ih, Bool.and_assoc]
+
+private theorem checkPacked_spec (s : FixupSlab) (offs : Array UInt32) (n limit : Nat) :
+    let fs := List.ofFn (fun i : Fin n => s.read i.val)
+    checkPacked s offs n limit = (chained limit fs && fs.all (reaches offs)) := by
+  induction n generalizing limit with
+  | zero => rfl
+  | succ n ih =>
+    dsimp only
+    rw [checkPacked]
+    dsimp only
+    rw [ih, List.ofFn_succ_last, chained_snoc, List.all_append]
+    simp only [Fin.val_last, Fin.val_castSucc, List.all_cons, List.all_nil, Bool.and_true, Bool.true_and,
+      Bool.and_assoc, Bool.and_left_comm, Bool.and_comm]
+
+def relocOkPacked (cb : CodeBuf) (offs : Array UInt32) : Bool :=
+  decide (cb.bytes.size < 2 ^ 32) && checkPacked cb.fixupData offs cb.fixupData.size cb.bytes.size
+
+@[csimp] theorem relocOk_eq_packed : relocOk = relocOkPacked := by
+  funext cb offs
+  unfold relocOk relocOkPacked CodeBuf.fixups FixupSlab.toArray
+  rw [Array.toList_ofFn, checkPacked_spec, Bool.and_assoc]
+
+#trjitt_verify_axioms relocOk_eq_packed
 
 end Trjitt.Backend.Arm64Relocation
 

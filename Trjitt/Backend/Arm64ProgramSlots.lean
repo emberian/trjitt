@@ -1481,10 +1481,11 @@ theorem At.callReg (X : Setting ir plan H base fb) (A : At ir plan env base sp r
   obtain ⟨em, mm⟩ := callReg_emit u.buf (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1 (slotMc ir plan i u).1) st.vm.pc reg
   rw [H'.next, hop, ← A.pc] at hbe
   have hpush := push_le plan.version plan.cfg
+  unfold measureCallPushWords at hpush
   have hD : depthWords plan.cfg ≤ 6 := by have := mov_le (UInt64.ofNat (maxDepth plan.cfg)); unfold depthWords; split <;> omega
   have hlen : measureOpWords (slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1 (slotMc ir plan i u).1) st.vm.pc (.callReg reg) ≤ slack := by
     rw [mm]
-    show depthWords plan.cfg + 5 + measureCallPushWords plan.version plan.cfg + 2 ≤ 32
+    show depthWords plan.cfg + 5 + measureCallFrameWords plan.version plan.cfg + 2 ≤ 32
     omega
   have site : RetSite ir plan (st.vm.pc + 1) i := by
     have ext' := em ▸ ext

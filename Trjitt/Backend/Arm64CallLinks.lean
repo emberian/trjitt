@@ -147,7 +147,7 @@ theorem callReg_slot_linked (R : relocOk cb offs = true) (H : HostCallContract i
   have small := relocOk_small R
   have ext' := em ▸ ext
   have e7 := ((CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _)).trans ext'
-  have e6 := (push_ext (Nat.lt_of_le_of_lt e7.bytesPrefix.1 small)).trans e7
+  have e6 := (frame_exts e7).2.2
   -- sizes up to the branch on the answer
   have zg : (depthGuard b emv.cfg (emv.callDepthStubOf st.vm.pc)).bytes.size = 4 * (i + depthWords emv.cfg) := by
     unfold depthGuard depthWords
@@ -178,7 +178,7 @@ theorem callReg_slot_linked (R : relocOk cb offs = true) (H : HostCallContract i
 /-- The length hypothesis holds for the runtime's configurations. -/
 theorem callReg_short : ∀ v ∈ ([.v0, .v1, .v2, .v3] : List Version), ∀ gaps : Bool,
     depthWords { AgaveConfig.forVersion v with enableStackFrameGaps := gaps } + 5 +
-      measureCallPushWords v { AgaveConfig.forVersion v with enableStackFrameGaps := gaps } + 2 ≤ slack := by decide
+      measureCallFrameWords v { AgaveConfig.forVersion v with enableStackFrameGaps := gaps } + 2 ≤ slack := by decide
 
 /-- **The prologue in the relocated image.** -/
 theorem prologue_entry_linked (R : relocOk cb offs = true) {ver : Version} {cfg : AgaveConfig} {ra : BitVec 64} {vm : VmState}

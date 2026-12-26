@@ -490,7 +490,7 @@ private theorem copyUnrollWords_length_le {n : Nat} (hn : n ≤ 256) :
       split <;> simp <;> omega
 
 private theorem copyLoopWords_length (rest : List (BitVec 32)) :
-    (copyLoopWords rest).length = 57 + rest.length := by
+    (copyLoopWords rest).length = 51 + rest.length := by
   unfold copyLoopWords
   simp only [List.length_cons, loopGe_length, stepGe_length, List.length_append, List.length_nil]
   omega
@@ -504,7 +504,7 @@ private theorem setUnrollWords_length_le {n : Nat} (hn : n ≤ 256) :
   split <;> simp <;> omega
 
 private theorem setLoopWords_length (rest : List (BitVec 32)) :
-    (setLoopWords rest).length = 44 + rest.length := by
+    (setLoopWords rest).length = 41 + rest.length := by
   unfold setLoopWords
   have hs : spreadByteWords.length = 4 := rfl
   simp only [List.length_append, hs, List.length_cons, List.length_nil, loopGe_length, stepGe_length]
@@ -749,14 +749,38 @@ private theorem run_loopGe {base : BitVec 64} {img : ByteArray} {jStub m : Nat}
         omega
       exact ih (r - w.toNat) (by omega) (o5.cast (by omega) rfl) hr1 (by omega) (hc _ hi)
 
+/-- The pair offsets are scaled by eight. Keep the accesses in program order,
+    moving only the base-register updates to the end of the round. -/
+private def copy64 : List Arm64Cold.I :=
+  [ldp 15#5 13#5 17#5 0#7, stp 15#5 16#5 17#5 0#7,
+   ldp 15#5 13#5 17#5 2#7, stp 15#5 16#5 17#5 2#7,
+   ldp 15#5 13#5 17#5 4#7, stp 15#5 16#5 17#5 4#7,
+   ldp 15#5 13#5 17#5 6#7, stp 15#5 16#5 17#5 6#7,
+   addI 13#5 13#5 64#12, addI 16#5 16#5 64#12]
+
+private def fill64 : List Arm64Cold.I :=
+  [stp 15#5 13#5 15#5 0#7, stp 15#5 13#5 15#5 2#7,
+   stp 15#5 13#5 15#5 4#7, stp 15#5 13#5 15#5 6#7, addI 13#5 13#5 64#12]
+
+private theorem fill64_eq (z : Sy) : exec fill64 z = exec (four fill16) z := by
+  simp [fill64, four, fill16, exec, stp, addI, Arm64Cold.I.reg, up, BitVec.add_assoc]
+  funext rn
+  by_cases h : rn = 13#5 <;> simp [up, h]
+
+private theorem copy64_eq (z : Sy) : exec copy64 z = exec (four up16) z := by
+  simp [copy64, four, up16, exec, ldp, stp, addI, Arm64Cold.I.reg, up, BitVec.add_assoc]
+  funext rn
+  by_cases h : rn = 13#5 <;> by_cases k : rn = 16#5 <;> simp [up, h, k]
+
 private theorem run_rounds64 {base : BitVec 64} {img : ByteArray} {jStub m r : Nat}
     {full rest : List (BitVec 32)} {Inv : Nat → Regs → Memory → Prop}
-    {l16 : List Arm64Cold.I} {one : MemWidth → List Arm64Cold.I} {z : Sy} {t : ArmState}
+    {l16 l64 : List Arm64Cold.I} {one : MemWidth → List Arm64Cold.I} {z : Sy} {t : ArmState}
     (K : Keeps Inv l16 one)
+    (eq64 : ∀ z, exec l64 z = exec (four l16) z) (pre64 : ∀ z, pre l64 z) (h64 : l64.length < 100)
     (h16 : l16.length < 100) (h1 : ∀ w, (one w).length < 100)
     (o : On2 base img jStub full m z t)
     (hs : SubAt full m
-      (loopGe 64#12 ((four l16).map Arm64Cold.I.op)
+      (loopGe 64#12 (l64.map Arm64Cold.I.op)
         (loopGe 16#12 (l16.map Arm64Cold.I.op)
           (stepGe 8#12 ((one .b8).map Arm64Cold.I.op)
             (stepGe 4#12 ((one .b4).map Arm64Cold.I.op)
@@ -764,13 +788,16 @@ private theorem run_rounds64 {base : BitVec 64} {img : ByteArray} {jStub m r : N
                 (stepGe 1#12 ((one .b1).map Arm64Cold.I.op) rest)))))))
     (hr : z.G 14#5 = BitVec.ofNat 64 r) (hr' : r < 4096) (I0 : Inv r z.G z.M) :
     Go t (fun v => ∃ z' m', On2 base img jStub full m' z' v ∧ SubAt full m' rest ∧ Inv 0 z'.G z'.M) := by
-  have h64 : (four l16).length + 3 < 2 ^ 18 := by
-    unfold four; simp only [List.length_append]; omega
-  refine Go.trans (run_loopGe (Inv := Inv) (w := 64#12) (l := four l16) (by decide) K.count
-    (fun h => body_append (a := 16) (b := 48) K.pair
+  have round : ∀ {r z}, Inv (r + 64) z.G z.M →
+      pre l64 z ∧ Inv r (exec l64 z).G (exec l64 z).M ∧ (exec l64 z).G xTmp2 = z.G xTmp2 := by
+    intro r z h
+    rw [eq64]
+    refine ⟨pre64 z, ?_⟩
+    exact (body_append (a := 16) (b := 48) K.pair
       (fun h => body_append (a := 16) (b := 32) K.pair
-        (fun h => body_append (a := 16) (b := 16) K.pair K.pair h) h) h)
-    hs h64 r o hr hr' I0) fun t1 ⟨z1, r1, o1, hs1, hlt1, hr1, I1⟩ => ?_
+        (fun h => body_append (a := 16) (b := 16) K.pair K.pair h) h) h).2
+  refine Go.trans (run_loopGe (Inv := Inv) (w := 64#12) (l := l64) (by decide) K.count round
+    hs (by omega) r o hr hr' I0) fun t1 ⟨z1, r1, o1, hs1, hlt1, hr1, I1⟩ => ?_
   have hlt1' : r1 < 64 := hlt1
   refine Go.trans (run_loopGe (Inv := Inv) (w := 16#12) (l := l16) (by decide) K.count K.pair
     hs1 (by omega) r1 o1 hr1 (by omega) I1) fun t2 ⟨z2, r2, o2, hs2, hlt2, hr2, I2⟩ => ?_
@@ -2535,6 +2562,7 @@ private theorem memCall_copy_exec {ver : Version} {irCfg : AgaveConfig} {env : H
          by rw [g16_C1, Nat.sub_self, BitVec.add_zero],
          by rw [Nat.sub_self, MC1]; exact Done.none _ _ _ _, Same.refl _ _⟩
       refine Go.mono (run_rounds64 (up_keeps (G0 := zC1.G) (M0 := u.mem) fS fD (hdisj.imp (fun h => by omega) id))
+        copy64_eq (fun _ => by repeat' constructor) (by decide)
         (by decide) (fun w => by cases w <;> decide) oC1 hsLoop g14_C1 hlt4096 hI0)
         fun v ⟨zF, mE, oF, hsE, IF⟩ =>
           ⟨zF, mE, oF, hsE, sC1.trans IF.same, by simpa using IF.mem⟩
@@ -2686,6 +2714,7 @@ private theorem memCall_set_exec {ver : Version} {irCfg : AgaveConfig} {env : Ho
       have oS2' : On2 base img jStub body (mC + 6) zS2 t2 := oS2.cast (by simp [lM] <;> omega) rfl
       have hsLoop' := hsLoop.cast (m' := mC + 6) (by simp only [List.length_append, hsSp_len, List.length_cons, List.length_nil] <;> omega)
       refine Go.mono (run_rounds64 (fill_keeps (G0 := zS2.G) (M0 := u.mem) fD)
+        fill64_eq (fun _ => by repeat' constructor) (by decide)
         (by decide) (fun w => by cases w <;> decide) oS2' hsLoop' g14_S2 hlt4096 hI0)
         fun v ⟨zF, mE, oF, hsE, IF⟩ =>
           ⟨zF, mE, oF, hsE, sS2.trans IF.same, by simpa using IF.mem⟩

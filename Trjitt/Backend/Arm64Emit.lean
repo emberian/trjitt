@@ -59,6 +59,17 @@ open Trjitt.Tactics.FrameSpec
 abbrev arm64IslandHotCapWords : Nat := 140000
 abbrev arm64IslandMaxWords    : Nat := 163840
 
+/-- The fault targets of one slot, as `EmitEnv` names them. -/
+structure TrapTargets where
+  divZero : UInt32
+  divOvf : UInt32
+  avLoad : UInt32
+  avStore : UInt32
+  callDepth : UInt32
+  invalidCall : UInt32
+  sysAbort : UInt32
+  deriving Inhabited
+
 /-- Target-ID layout shared across block/op emission and single-pass `applyArm64Fixups`.
     Every jump/call/ADR target is a dense `UInt32` index into `targetWordOffs`. -/
 structure EmitEnv where
@@ -83,25 +94,30 @@ structure EmitEnv where
   helperCalleeRet  : UInt32
   helperCallx      : UInt32
   pcTableTarget    : UInt32
-  -- Per-op trap/branch target resolver hooks (pure functions so measure == emit structurally!)
+  -- Branch targets depend on the destination. Fault targets are already resolved for this slot.
   pcToBlockId      : Nat → UInt32
   isNearBlock      : UInt32 → Bool
   bitNear          : UInt32 → Bool := fun _ => false
-  divZeroStubOf    : Nat → UInt32
-  divOvfStubOf     : Nat → UInt32
-  avLoadStubOf     : Nat → UInt32
-  avStoreStubOf    : Nat → UInt32
-  callDepthStubOf  : Nat → UInt32
-  invalidCallOf    : Nat → UInt32
-  syscallAbortOf   : Nat → UInt32
-  coldDeoptOf      : UInt32 → UInt32
+  traps            : TrapTargets
+  coldDeopt        : UInt32
   -- Shared `ext_regions` window-guard fast-path targets (`useIndexedWin` selects 10-word table guard)
   helperWinExtLoad  : UInt32 := 0
   helperWinExtStore : UInt32 := 0
   useWinExt         : Bool := false
   useIndexedWin     : Bool := false
   isInvalidCallImm  : UInt32 → Bool := fun _ => false
-  memCallStubOf     : Nat → Option UInt32 := fun _ => none
+  memCallStub       : Option UInt32 := none
+
+-- Keep the PC-indexed interface used by the slot proofs. No function is stored per target.
+@[inline] def EmitEnv.divZeroStubOf (e : EmitEnv) (_ : Nat) := e.traps.divZero
+@[inline] def EmitEnv.divOvfStubOf (e : EmitEnv) (_ : Nat) := e.traps.divOvf
+@[inline] def EmitEnv.avLoadStubOf (e : EmitEnv) (_ : Nat) := e.traps.avLoad
+@[inline] def EmitEnv.avStoreStubOf (e : EmitEnv) (_ : Nat) := e.traps.avStore
+@[inline] def EmitEnv.callDepthStubOf (e : EmitEnv) (_ : Nat) := e.traps.callDepth
+@[inline] def EmitEnv.invalidCallOf (e : EmitEnv) (_ : Nat) := e.traps.invalidCall
+@[inline] def EmitEnv.syscallAbortOf (e : EmitEnv) (_ : Nat) := e.traps.sysAbort
+@[inline] def EmitEnv.memCallStubOf (e : EmitEnv) (_ : Nat) := e.memCallStub
+@[inline] def EmitEnv.coldDeoptOf (e : EmitEnv) (_ : UInt32) := e.coldDeopt
 
 /-- Compute `pubkeyEqBranch` target PC `((pc : Int) + spanSlots + branchOff.toInt).toNat`
     (pinned ABI: `= pc_last + 1 + branchOff`). -/
@@ -231,29 +247,19 @@ def emitSlowStoreImmToBuf (b : CodeBuf) (env : EmitEnv) (w : MemWidth) (dst : Re
   else if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize
   else cfg.stackFrameSize
 
-/-- Exact closed-form word count for pushing a 64B callee-pop call frame + bumping `r10`/`xFrameTop`. -/
-@[inline] def measureCallPushWords (ver : Version) (cfg : AgaveConfig) : Nat :=
-  let maxDepth := if cfg.maxCallDepth == 0 then 0 else cfg.maxCallDepth - 1
-  let depthW := (if maxDepth < 4096 then 1 else measureMovImm64Words (UInt64.ofNat maxDepth) + 1) + 1
+/-- Four paired stores, increment call depth, then advance the stack pointers. -/
+@[inline] def measureCallFrameWords (ver : Version) (cfg : AgaveConfig) : Nat :=
   let bump := callStackBumpBytes ver cfg
-  let bumpW :=
-    if bump == 0 then 0
-    else if bump < 4096 then 2
-    else if bump % 4096 == 0 && bump / 4096 < 4096 then 2
-    else measureMovImm64Words (UInt64.ofNat bump) + 2
-  -- depth check + 4 `STP` (64B frame) + `ADD xCallDepth, #1` + bump
-  depthW + 5 + bumpW
+  5 + (if bump == 0 then 0
+       else if bump < 4096 then 2
+       else if bump % 4096 == 0 && bump / 4096 < 4096 then 2
+       else measureMovImm64Words (UInt64.ofNat bump) + 2)
 
-/-- Emit call-depth check, 64B callee-pop frame push (`r6..r10, xFrameTop, x30`), `xCallDepth++`,
-    and `r10`/`xFrameTop` bump. Followed directly by `BL`/`BLR` and 1-word `LDP x30, xzr, [SP], #16`. -/
-def emitCallPushToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (depthStub : UInt32) : CodeBuf :=
-  let maxDepth := if cfg.maxCallDepth == 0 then 0 else cfg.maxCallDepth - 1
-  let b1 :=
-    if maxDepth < 4096 then
-      b.emitArm64Word (encodeCmpImm64 xCallDepth (BitVec.ofNat 12 maxDepth))
-    else
-      (emitMovImm64ToBuf b xTmp2 (UInt64.ofNat maxDepth)).emitArm64Word (encodeCmpReg64 xCallDepth xTmp2)
-  let b2 := emitBcondToTarget b1 Cond.cs depthStub true
+@[inline] def measureCallPushWords (ver : Version) (cfg : AgaveConfig) : Nat :=
+  measureCallDepthCheckWords cfg + measureCallFrameWords ver cfg
+
+/-- Push the callee-pop frame once the caller has checked depth. -/
+def emitCallFrameToBuf (b2 : CodeBuf) (ver : Version) (cfg : AgaveConfig) : CodeBuf :=
   -- Push 64-byte 16-byte-aligned frame (`[SP+0..47]` popped by callee, `[SP+48..63]` popped after `BL`)
   let b3 := b2.emitArm64Word (encodeStp64Pre (gprOf 6) (gprOf 7) 31#5 (BitVec.ofInt 7 (-8)))
   let b4 := b3.emitArm64Word (encodeStp64Signed (gprOf 8) (gprOf 9) 31#5 2#7)
@@ -275,24 +281,26 @@ def emitCallPushToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (depthSt
     let b9 := b8.emitArm64Word (encodeAddReg64 (gprOf 10) (gprOf 10) xTmp2)
     b9.emitArm64Word (encodeAddReg64 xFrameTop xFrameTop xTmp2)
 
+@[simp] theorem emitCallFrameToBuf_size (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) :
+    (emitCallFrameToBuf b ver cfg).bytes.size = b.bytes.size + 4 * measureCallFrameWords ver cfg := by
+  unfold emitCallFrameToBuf measureCallFrameWords
+  dsimp only
+  split
+  · simp
+  · split
+    · simp
+    · split <;> simp <;> omega
+
+/-- Direct calls check depth immediately before pushing. Indirect calls must
+    check it before resolving the target and only push on successful resolution. -/
+def emitCallPushToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (depthStub : UInt32) : CodeBuf :=
+  emitCallFrameToBuf (emitCallDepthCheckToBuf b cfg depthStub) ver cfg
+
 @[simp] theorem emitCallPushToBuf_size (b : CodeBuf) (ver : Version) (cfg : AgaveConfig)
     (ds : UInt32) :
     (emitCallPushToBuf b ver cfg ds).bytes.size = b.bytes.size + 4 * measureCallPushWords ver cfg := by
-  unfold emitCallPushToBuf measureCallPushWords
-  dsimp only
-  by_cases hmd : (if cfg.maxCallDepth == 0 then 0 else cfg.maxCallDepth - 1) < 4096
-  · simp only [hmd, ↓reduceIte]
-    split
-    · simp [measureBcondWords]
-    · split
-      · simp [measureBcondWords]
-      · split <;> simp [measureBcondWords] <;> omega
-  · simp only [hmd, ↓reduceIte]
-    split
-    · simp [measureBcondWords]; omega
-    · split
-      · simp [measureBcondWords]; omega
-      · split <;> simp [measureBcondWords] <;> omega
+  simp only [emitCallPushToBuf, emitCallFrameToBuf_size, emitCallDepthCheckToBuf_size, measureCallPushWords]
+  omega
 
 /-- Emit shared 5-word callee-pop return helper (`helperCalleeRet`, matching `LNSym` `stepper_RET`!). -/
 def emitCalleeRetHelperToBuf (b : CodeBuf) : CodeBuf :=
@@ -398,10 +406,7 @@ def measureOpWords (env : EmitEnv) (pc : Nat) (op : IrOpView) : Nat :=
     -- `STP x30, xzr, [SP, #-16]!` + `movImm xTmp1, shash` + `BL helperSyscall` + `LDP x30, xzr` + `CBNZ`
     measureMovImm64Words shash.toUInt64 + 4
   | .callReg _ =>
-    -- Check depth first (1..3w), resolve via `BL helperCallx` (5w), push frame + `BLR xTmp1` + `LDP`
-    let maxDepth := if env.cfg.maxCallDepth == 0 then 0 else env.cfg.maxCallDepth - 1
-    let depthW := (if maxDepth < 4096 then 1 else measureMovImm64Words (UInt64.ofNat maxDepth) + 1) + 1
-    depthW + 5 + measureCallPushWords env.ver env.cfg + 2
+    measureCallDepthCheckWords env.cfg + 5 + measureCallFrameWords env.ver env.cfg + 2
   | .exit =>
     -- Leaf exit (`!hasInternalCalls`): `movImm halt_pc` + `STR halt_pc` + `B epOk`
     -- Internal-call exit: `CBZ xCallDepth, +2; B helperCalleeRet` (2w) + leaf exit!
@@ -505,19 +510,13 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
     emitCbnzToTarget b4 xTmp1 (env.syscallAbortOf pc) true
   | .callReg reg =>
     -- Agave priority: check `callDepth` BEFORE target validation!
-    let maxDepth := if env.cfg.maxCallDepth == 0 then 0 else env.cfg.maxCallDepth - 1
-    let b0 :=
-      if maxDepth < 4096 then
-        b.emitArm64Word (encodeCmpImm64 xCallDepth (BitVec.ofNat 12 maxDepth))
-      else
-        (emitMovImm64ToBuf b xTmp2 (UInt64.ofNat maxDepth)).emitArm64Word (encodeCmpReg64 xCallDepth xTmp2)
-    let b1 := emitBcondToTarget b0 Cond.cs (env.callDepthStubOf pc) true
+    let b1 := emitCallDepthCheckToBuf b env.cfg (env.callDepthStubOf pc)
     let b2 := b1.emitArm64Word (encodeMovReg64 xTmp1 (gprOf reg))
     let b3 := b2.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))
     let b4 := emitBlToTarget b3 env.helperCallx
     let b5 := b4.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
     let b6 := emitCbzToTarget b5 xTmp1 (env.invalidCallOf pc) true
-    let b7 := emitCallPushToBuf b6 env.ver env.cfg (env.callDepthStubOf pc)
+    let b7 := emitCallFrameToBuf b6 env.ver env.cfg
     let b8 := b7.emitArm64Word (encodeBlr xTmp1)
     b8.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
   | .exit =>
@@ -593,9 +592,7 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
       cases env.memCallStubOf pc <;> simp <;> omega
     · simp
   · simp [measureBcondWords]; omega
-  · by_cases hmd : (if env.cfg.maxCallDepth == 0 then 0 else env.cfg.maxCallDepth - 1) < 4096
-    · simp only [hmd, ↓reduceIte]; simp [measureBcondWords]; omega
-    · simp only [hmd, ↓reduceIte]; simp [measureBcondWords]; omega
+  · simp [measureBcondWords]; omega
   · cases env.hasInternalCalls <;> simp <;> omega
   · simp
   · simp
@@ -1488,17 +1485,6 @@ structure QueuedFaultStub where
   faultLen  : UInt32
   deriving Inhabited
 
-/-- The fault targets of one slot, as `EmitEnv` names them. -/
-structure TrapTargets where
-  divZero : UInt32
-  divOvf : UInt32
-  avLoad : UInt32
-  avStore : UInt32
-  callDepth : UInt32
-  invalidCall : UInt32
-  sysAbort : UInt32
-  deriving Inhabited
-
 /-- Which field of `TrapTargets` a fault goes to. -/
 inductive TrapSite where
   | divZero | divOvf | avLoad | avStore | callDepth | invalidCall | sysAbort
@@ -1670,6 +1656,11 @@ private def parallelIsland (bodies lasts fixed width : Nat) (isl : Arm64Island)
     (bytes, { buf := ⟨ByteArray.empty,pcs,fs⟩, offsets }) chunks
   ⟨⟨out,h.buf.pcOffs,h.buf.fixupData⟩, h.offsets, h.ooc, h.faults, h.misses, h.deopts, h.memCalls, h.loads, h.stores⟩
 
+/-- Return the buffer with its current offset. The body offset is used after the
+    slot loop. Keep the size read here so the loop owns the byte array outright. -/
+@[noinline] private def sliceBodyStart (b : CodeBuf) : CodeBuf × UInt32 :=
+  (b, b.bytes.size.toUInt32)
+
 /-- Emit code and fixups. The first targets already contain the block offsets. -/
 def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
   let nBlks := plan.blocks.size
@@ -1736,10 +1727,8 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
     helperSyscall := helperSyscallId, helperCalleeRet := helperCalleeId
     helperCallx := helperCallxId, pcTableTarget := pcTableId
     pcToBlockId := pcToBlk, isNearBlock := fun _ => false
-    divZeroStubOf := fun _ => epDivId, divOvfStubOf := fun _ => epDivId
-    avLoadStubOf := fun _ => epAvId, avStoreStubOf := fun _ => epAvId
-    callDepthStubOf := fun _ => epCallDepthId, invalidCallOf := fun _ => epInvalidCallId
-    syscallAbortOf := fun _ => epSyscallAbortId, coldDeoptOf := fun _ => epOverrunId
+    traps := ⟨epDivId, epDivId, epAvId, epAvId, epCallDepthId, epInvalidCallId, epSyscallAbortId⟩
+    coldDeopt := epOverrunId
     helperWinExtLoad := helperWinExtLoadId, helperWinExtStore := helperWinExtStoreId
     useWinExt := true, useIndexedWin := true
     isInvalidCallImm := fun tgt => tgt.toNat ≥ nSlots || ir.getSlot tgt.toNat == .empty
@@ -1862,7 +1851,8 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
             (buf, targetOffs) := buf.recordTarget targetOffs afterTgt1
             islandWinMisses := islandWinMisses.push
               { targetId := missTgt1, deoptTarget := deoptTgt1, resumeAfterGuard := afterTgt1, guard := g1 }
-          let body := buf.bytes.size.toUInt32
+          let (start, body) := sliceBodyStart buf
+          buf := start
           -- Walk ops in slice, allocating compact per-trapping-op island-local stubs (total `for`, zero `partial`!)
           let mut curPc := sl.startPc.toNat
           let mut cuUsed := sl.cuConsumedBefore.toNat
@@ -1898,12 +1888,8 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
                 bitNear := fun tgt =>
                   isNearInIsland tgt &&
                     bounds[max bi tgt.toNat + 1]! - bounds[min bi tgt.toNat]! < 8192
-                divZeroStubOf := fun _ => traps.divZero, divOvfStubOf := fun _ => traps.divOvf
-                avLoadStubOf := fun _ => traps.avLoad, avStoreStubOf := fun _ => traps.avStore
-                callDepthStubOf := fun _ => traps.callDepth, invalidCallOf := fun _ => traps.invalidCall
-                syscallAbortOf := fun _ => traps.sysAbort
-                coldDeoptOf := fun _ => deoptTgt0
-                memCallStubOf := fun _ => mc?
+                traps := traps
+                memCallStub := mc?
               }
               match selectPair64 ir (fixedFrame4K plan.version plan.cfg) curPc endPc op with
               | some pair =>
@@ -1977,7 +1963,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
             oocStepBytes := t.table
             oocStepCount := t.count
       for wm in islandWinMisses do
-        targetOffs := targetOffs.set! wm.targetId.toNat buf.bytes.size.toUInt32
+        (buf, targetOffs) := buf.recordTarget targetOffs wm.targetId
         let wReg := winRegOf wm.guard.winSlot
         let extH := if wm.guard.writable then helperWinExtStoreId else helperWinExtLoadId
         buf := buf.emitArm64Word (encodeMovReg64 xTmp1 wReg)
@@ -1989,7 +1975,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
         buf := buf.emitArm64Word (encodeMovReg64 wReg xTmp1)
         buf := emitBToTarget buf wm.resumeAfterGuard
       for deopt in islandDeopts do
-        targetOffs := targetOffs.set! deopt.targetId.toNat buf.bytes.size.toUInt32
+        (buf, targetOffs) := buf.recordTarget targetOffs deopt.targetId
         let sp := deopt.slice.startPc.toNat
         let ep := deopt.slice.endPc.toNat
         let t := chainReplay ir coldEnv helperColdDeoptId deopt.resumeTarget ep (ep - sp + 1) sp (deopt.blockMaxCu - deopt.slice.cuConsumedBefore.toNat)
@@ -1999,7 +1985,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
         deoptStepBytes := t.table
         deoptStepCount := t.count
       for mc in islandMemCalls do
-        targetOffs := targetOffs.set! mc.targetId.toNat buf.bytes.size.toUInt32
+        (buf, targetOffs) := buf.recordTarget targetOffs mc.targetId
         buf := emitArm64MemCallStub buf (pcToBlk mc.key.callee.toNat) mc.key
     -- 3. Encode cold mid-block `callReg` (`callx`) runs & shared `.empty` descriptor into `coldRawPool`
     --    (ZERO interior native machine code, ZERO per-slot OOC stubs, ZERO interior fixups!)
@@ -2152,6 +2138,7 @@ def compileArm64 (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
 #trjitt_verify_axioms emitSlowLoadToBuf_size
 #trjitt_verify_axioms emitSlowStoreRegToBuf_size
 #trjitt_verify_axioms emitSlowStoreImmToBuf_size
+#trjitt_verify_axioms emitCallFrameToBuf_size
 #trjitt_verify_axioms emitCallPushToBuf_size
 #trjitt_verify_axioms emitCalleeRetHelperToBuf_size
 #trjitt_verify_axioms emitImmJcc_size

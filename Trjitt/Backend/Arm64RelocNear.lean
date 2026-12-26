@@ -55,7 +55,7 @@ theorem slot_far (isl : UInt32) (bi : Nat) (t : TrapTargets) (mc? : Option UInt3
       | none => exact Nat.le_refl _
       | some _ =>
         show measureCallDepthCheckWords plan.cfg + 3 ≤ measureCallPushWords plan.version plan.cfg + 2
-        unfold measureCallDepthCheckWords measureCallPushWords
+        unfold measureCallPushWords measureCallFrameWords
         dsimp only
         omega
   case fusedCmpBranch =>

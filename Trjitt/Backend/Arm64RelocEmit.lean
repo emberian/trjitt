@@ -208,8 +208,9 @@ instance (r : BitVec 5) (w : MemWidth) (n : Nat) (i : Int32) : Em C T N a (emitF
 instance (c : BitVec 4) (x y : UInt8) : Em C T N a (emitCuDeltaToBuf b c x y) := by unfold emitCuDeltaToBuf; em
 instance (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : Em C T N a (emitArm64InitRegionSlot b t g i c r) := by unfold emitArm64InitRegionSlot; em
 instance (v : Version) (c : AgaveConfig) (x y : Nat) (r : BitVec 5) : Em C T N a (emitArm64InitRegionTables b v c x y r) := by unfold emitArm64InitRegionTables; em
-instance (v : Version) (c : AgaveConfig) (t : UInt32) [Cnd C N t] : Em C T N a (emitCallPushToBuf b v c t) := by unfold emitCallPushToBuf; em
+instance (v : Version) (c : AgaveConfig) : Em C T N a (emitCallFrameToBuf b v c) := by unfold emitCallFrameToBuf; em
 instance (c : AgaveConfig) (t : UInt32) [Cnd C N t] : Em C T N a (emitCallDepthCheckToBuf b c t) := by unfold emitCallDepthCheckToBuf; em
+instance (v : Version) (c : AgaveConfig) (t : UInt32) [Cnd C N t] : Em C T N a (emitCallPushToBuf b v c t) := by unfold emitCallPushToBuf; em
 instance (t : UInt32) [Jmp C N t] : Em C T N a (emitMemCallRefuseTail b t) := by unfold emitMemCallRefuseTail; em
 instance (t : UInt32) (k : X64MemCall.Key) [Jmp C N t] : Em C T N a (emitArm64MemCallStub b t k) := by unfold emitArm64MemCallStub; em
 instance : Em C T N a (emitCalleeRetHelperToBuf b) := by unfold emitCalleeRetHelperToBuf; em

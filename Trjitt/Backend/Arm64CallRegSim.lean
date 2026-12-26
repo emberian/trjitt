@@ -120,25 +120,14 @@ theorem Landing.leader {jc : Nat} {e : BitVec 32} {tgt K : Nat} {t : ArmState} (
   apply BitVec.eq_of_toNat_eq
   rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat, hK]
 
-theorem push_ext {b : CodeBuf} {ver : Version} {cfg : AgaveConfig} {stub : UInt32}
-    (h : (emitCallPushToBuf b ver cfg stub).bytes.size < 2 ^ 32) : CodeBufExtends b (emitCallPushToBuf b ver cfg stub) := by
-  have e := (push_exts (b := b) (ver := ver) (cfg := cfg) (tgt := stub) (.refl _)).2.2
-  refine CodeBufExtends.trans ?_ e
-  have hs := Nat.lt_of_le_of_lt e.bytesPrefix.1 h
-  unfold depthGuard at hs ⊢
-  refine CodeBufExtends.trans ?_ (ext_bcond _ _ _ _ hs)
-  split
-  · exact CodeBufExtends.emitArm64Word _ _
-  · exact (ext_mov _ _ _).trans (CodeBufExtends.emitArm64Word _ _)
-
 /-- The slot's buffers, after the depth check. -/
 theorem callReg_emit (b : CodeBuf) (emv : EmitEnv) (pc : Nat) (reg : Reg) :
     emitOpToBuf b emv pc (.callReg reg) =
-      ((emitCallPushToBuf (emitCbzToTarget ((emitBlToTarget (((depthGuard b emv.cfg (emv.callDepthStubOf pc)).emitArm64Word
+      ((emitCallFrameToBuf (emitCbzToTarget ((emitBlToTarget (((depthGuard b emv.cfg (emv.callDepthStubOf pc)).emitArm64Word
         (encodeMovReg64 xTmp1 (gprOf reg))).emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))) emv.helperCallx).emitArm64Word
-        (encodeLdp64Post 30#5 31#5 31#5 2#7)) xTmp1 (emv.invalidCallOf pc) true) emv.ver emv.cfg (emv.callDepthStubOf pc)).emitArm64Word
+        (encodeLdp64Post 30#5 31#5 31#5 2#7)) xTmp1 (emv.invalidCallOf pc) true) emv.ver emv.cfg).emitArm64Word
         (encodeBlr xTmp1)).emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7) ∧
-    measureOpWords emv pc (.callReg reg) = depthWords emv.cfg + 5 + measureCallPushWords emv.ver emv.cfg + 2 := ⟨rfl, rfl⟩
+    measureOpWords emv pc (.callReg reg) = depthWords emv.cfg + 5 + measureCallFrameWords emv.ver emv.cfg + 2 := ⟨rfl, rfl⟩
 
 /-- **The `callReg` slot**, at every call depth, for every target address. `entry` is the pc table's word for
     each slot. -/
@@ -189,7 +178,7 @@ theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {r
   rw [em] at ext
   rw [mm] at Ld Lv Lh hret
   rw [hver, hcfg] at ext Ld Lv Lh hret
-  generalize hP : measureCallPushWords ir.version ir.cfg = P at *
+  generalize hP : measureCallFrameWords ir.version ir.cfg = P at *
   generalize hD : depthWords ir.cfg = D at *
   -- the buffers
   have zg : (depthGuard b ir.cfg (emv.callDepthStubOf st.vm.pc)).bytes.size = 4 * (i + D) := by
@@ -212,13 +201,13 @@ theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {r
   have z5 : (emitCbzToTarget b4 xTmp1 (emv.invalidCallOf st.vm.pc) true).bytes.size = 4 * (i + D + 5) := by
     simp [measureBcondWords, z4]; omega
   generalize hb5 : emitCbzToTarget b4 xTmp1 (emv.invalidCallOf st.vm.pc) true = b5 at ext z5
-  have z6 : (emitCallPushToBuf b5 ir.version ir.cfg (emv.callDepthStubOf st.vm.pc)).bytes.size = 4 * (i + D + 5 + P) := by
-    rw [emitCallPushToBuf_size, z5, hP]; omega
+  have z6 : (emitCallFrameToBuf b5 ir.version ir.cfg).bytes.size = 4 * (i + D + 5 + P) := by
+    rw [emitCallFrameToBuf_size, z5, hP]; omega
   have x7 := (CodeBufExtends.emitArm64Word _ _).trans ext
   have x6 := (CodeBufExtends.emitArm64Word _ _).trans x7
   have hle := x6.bytesPrefix.1
   rw [z6] at hle
-  have x5 : CodeBufExtends b5 cb := (push_ext (by rw [z6]; omega)).trans x6
+  have x5 : CodeBufExtends b5 cb := (frame_exts x6).2.2
   have x4 : CodeBufExtends b4 cb := by
     rw [← hb5] at x5
     exact (CodeBufExtends.emitFixupWord b4 (encodeCbz64 xTmp1 0#19) (emv.invalidCallOf st.vm.pc) fixupCbz64 (by omega)).trans x5
@@ -362,8 +351,7 @@ theorem callReg_slot (H : HostCallContract ir.version env sys) (g : HostSide) {r
       rw [← hb5]
       exact h6.wf.emitFixupWord (encodeCbz64 xTmp1 0#19) _ fixupCbz64 s7.fits
     -- the frame
-    obtain ⟨k8, u, r8, hu, E⟩ := push_host (d := st.vm.frames.size) (by omega) hmax hbump (I7.inv.depth rfl) hlt' I7.spAligned
-      (by rw [sp7]; omega) h7 x6 (Ld.sub (by omega) (by omega))
+    obtain ⟨k8, u, r8, hu, E⟩ := frame_push_host hbump I7.spAligned (by rw [sp7]; omega) h7 x6
     rw [hP] at hu
     -- the branch
     have fb9 : fetch_inst (r .PC u) u = some (encodeBlr xTmp1) := by
@@ -424,7 +412,6 @@ end Slot
 
 #trjitt_verify_axioms memInv_scratch
 #trjitt_verify_axioms guest_callReg
-#trjitt_verify_axioms push_ext
 #trjitt_verify_axioms Landing.leader
 #trjitt_verify_axioms callReg_slot
 #trjitt_verify_axioms callReg_halt

@@ -9,6 +9,7 @@
 #
 #   TEST_JOBS (4)  TEST_LIMIT (600 s a test)  TEST_OUT (a new directory; one log a test)  NO_SKIP (0)  LEAN_LIB_DIR (.lake/build/lib)
 #   LEAN ("lake env lean")
+#   ARM64_CC and ARM64_RUNNER (optional executables for cross-building and running arm64_image_mem)
 # Recordings that are not in this repository; without them the tests that replay them are skipped:
 #   TEST_ELF       programs by address, as gpu/elf_megakernel/capture.py writes them
 #   TEST_FIXTURES  a directory of captured transactions, VENUE/*.bin (capture.py --transaction)
@@ -78,7 +79,17 @@ avx512_bytes() {
       tests/avx512_byte_parity.c ffi/trjitt_ffi.c -o "$OUT/bin/avx512_byte_parity" &&
     "$OUT/bin/avx512_byte_parity" "$OUT/simd8.bin"
 }
-arm64_words() { $LEAN --run tests/Arm64ImageMem.lean "$OUT/plain.bin" "$OUT/fixed.bin" && run_c arm64_image_mem "" "$OUT/plain.bin" && "$OUT/bin/arm64_image_mem" "$OUT/fixed.bin" fixed; }
+arm64_words() {
+  $LEAN --run tests/Arm64ImageMem.lean "$OUT/plain.bin" "$OUT/fixed.bin" || return 1
+  if [ -n "${ARM64_CC:-}" ] && [ -n "${ARM64_RUNNER:-}" ]; then
+    # The image test is standalone. Only the C driver needs to target ARM64.
+    "$ARM64_CC" -O2 -Iinclude tests/arm64_image_mem.c -o "$OUT/bin/arm64_image_mem" &&
+      "$ARM64_RUNNER" "$OUT/bin/arm64_image_mem" "$OUT/plain.bin" &&
+      "$ARM64_RUNNER" "$OUT/bin/arm64_image_mem" "$OUT/fixed.bin" fixed
+  else
+    run_c arm64_image_mem "" "$OUT/plain.bin" && "$OUT/bin/arm64_image_mem" "$OUT/fixed.bin" fixed
+  fi
+}
 arm64_keys() { tests/run_lean.sh tests/Arm64Pubkey.lean "$OUT/pubkey.bin" && run_c arm64_pubkey "" "$OUT/pubkey.bin"; }
 kind_memory() { local t; t=$("${LEANC[@]}" --print-prefix); run_c kind_memory "-DTRJITT_KIND_CHECK -I$t/include -L$t/lib/lean -lleanshared -lInit_shared -Wl,-rpath,$t/lib/lean"; }
 bundle() { env -u LEAN_PATH scripts/package_runtime.sh "$OUT/bundle" "$LIB/libleansvm_jit.$so" &&
@@ -130,7 +141,9 @@ only "$corpus" "$nocorpus" c zero_stall_tiering ""
 only "$corpus" "$nocorpus" c slot_spec_conformance ""
 only "$corpus" "$nocorpus" c slotspec_fission_tree ""
 only "$corpus" "$nocorpus" c token_fast_path ""
-only "$arm && $oleans" "ARM64 only, with the compiled Lean library" add arm64_image_mem "" arm64_words
+arm_image=$arm
+if [ -n "${ARM64_CC:-}" ] && [ -n "${ARM64_RUNNER:-}" ]; then arm_image=true; fi
+only "$arm_image && $oleans" "needs ARM64 or ARM64_CC and ARM64_RUNNER, with the compiled Lean library" add arm64_image_mem "" arm64_words
 only "$arm && $oleans" "ARM64 only, with the compiled Lean library" add arm64_pubkey "" arm64_keys
 add runtime_bundle_churn "" bundle
 only "$oleans" "$nooleans" add kernel_c "" kernel_headers

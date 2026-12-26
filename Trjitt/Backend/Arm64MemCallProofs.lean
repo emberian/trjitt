@@ -935,7 +935,7 @@ theorem emitCallPushToBuf_guard {b cb : CodeBuf} {offs : Array UInt32} {tgt : UI
   have hmax : (if cfg.maxCallDepth == 0 then 0 else cfg.maxCallDepth - 1) = cfg.maxCallDepth - 1 := by
     split <;> simp only [beq_iff_eq] at * <;> omega
   have he : CodeBufExtends b2 cb := by
-    unfold emitCallPushToBuf at ext
+    unfold emitCallPushToBuf emitCallFrameToBuf Arm64MemCall.emitCallDepthCheckToBuf at ext
     simp only [hmax, small, ↓reduceIte] at ext
     -- The common prefix ends after the branch. Peel the optional bump
     -- and the five words that allocate the frame and advance the depth.
@@ -1339,7 +1339,7 @@ theorem emitCallPushToBuf_v3 {j : Nat} {tgt : UInt32}
       hpc, hf.err, hp2.1⟩
   have g2 : ∀ j, j ≠ 31#5 → r (.GPR j) s2 = r (.GPR j) s :=
     fun reg hj => hf.gpr reg (regBit_disj_of_ne (a := 31#5) (b := reg) (Ne.symm hj))
-  simp only [emitCallPushToBuf, AgaveConfig.forVersion, callStackBumpBytes,
+  simp only [emitCallPushToBuf, emitCallFrameToBuf, Arm64MemCall.emitCallDepthCheckToBuf, AgaveConfig.forVersion, callStackBumpBytes,
     Version.manualStackFrameBump, Nat.reduceSub, Nat.reduceDiv, Nat.reduceMod,
     Nat.reduceLT, Nat.reduceBEq, ↓reduceIte, Bool.false_eq_true, decide_true,
     Bool.true_and] at ext
